@@ -324,8 +324,8 @@ pub enum VkDesc {
     Partition(Box<PartitionKey>),
     /// A cell where providers serve a demand together.
     Dispatch(Box<CellKey>),
-    /// An agent without a key.
-    Agent(agent::Terms),
+    /// An agent's key names its terms. Admission also shows the mind it begins with.
+    Agent(agent::Terms, agent::Mind),
     BasketMarket(Box<MarketKey>),
     /// What a market of baskets holds of one good.
     BasketStore(Store),
@@ -378,7 +378,7 @@ impl VkDesc {
             VkDesc::PayWord(channel) => channel.digest(),
             VkDesc::Partition(key) => key.digest(),
             VkDesc::Dispatch(key) => key.digest(),
-            VkDesc::Agent(terms) => terms.digest(),
+            VkDesc::Agent(terms, _) => terms.digest(),
             VkDesc::BasketMarket(key) => key.digest(),
             VkDesc::BasketStore(key) => key.digest(),
             VkDesc::Gate => gate::key_digest(),
@@ -417,7 +417,7 @@ impl VkDesc {
             | VkDesc::PayWord(_)
             | VkDesc::Partition(_)
             | VkDesc::Dispatch(_)
-            | VkDesc::Agent(_)
+            | VkDesc::Agent(..)
             | VkDesc::BasketMarket(_)
             | VkDesc::BasketStore(_)
             | VkDesc::Gate
@@ -1434,6 +1434,8 @@ fn images_of(named: impl Iterator<Item = Address>, before: &[AccountInfoSnapshot
 #[derive(Default)]
 pub struct World {
     pub chains: BTreeMap<Digest, Chain>,
+    /// Receiver-approved DRGRIGHT openings, by instance digest and asset. Independent of proof order.
+    pub sub_assets: BTreeMap<(Digest, Asset), (Key, u64)>,
     pub registry: Option<RefCell<AdmittedVkRegistry>>,
     /// The circuits admitted for treasuries' floors.
     pub floors: Option<RefCell<FloorRegistry>>,
@@ -1465,6 +1467,19 @@ pub struct World {
 }
 
 impl World {
+    /// Register a single home and kind. A bearer right cannot also name an ordinary mint.
+    pub fn register_sub_asset(&mut self, chain: &Chain, home: Key, kind: u64) -> Result<Asset, String> {
+        let a = super::scoring_dealer::derive_drg_right_sub_asset(&home, kind);
+        let key = (chain.digest(), a);
+        if chain.is_bridged(a) || chain.assets.values().any(|&mint| mint == a)
+            || self.sub_assets.get(&key).is_some_and(|previous| *previous != (home, kind))
+        {
+            return Err("the asset already has another issuer".into());
+        }
+        self.sub_assets.insert(key, (home, kind));
+        Ok(a)
+    }
+
     /// Admit a Lean-emitted `Weth9BlockCircuit` for [`Proof::EvmAccount`] zero-knowledge settlement.
     pub fn add_evm_circuit(&mut self, circuit: LoadedSlabCircuit) -> Digest {
         let d = *circuit.digest50();
@@ -1804,10 +1819,10 @@ impl<'a> Verifier<'a> {
             return first.check(&mut self.world.verifiers.as_ref().ok_or("no statements about verifiers")?.borrow_mut());
         }
         let Some(Proof::Floor { desc, admission }) = p else { return Err("no proof of the floor".into()) };
-        if let VkDesc::Agent(terms) = desc {
+        if let VkDesc::Agent(terms, mind) = desc {
             // Every update is the rule's: there is nothing to prove of a key that is the rule's name and its terms.
             let same = self.name(&terms.digest()) == *vk && self.name(&terms.floor_digest()) == *floor;
-            return if same && terms.fits() { Ok(()) } else { Err("not the terms of an agent".into()) };
+            return if same && terms.fits() && terms.suits(mind) { Ok(()) } else { Err("not the terms of an agent".into()) };
         }
         if let VkDesc::KernelBounty(terms) = desc {
             let same = self.name(&terms.digest()) == *vk && self.name(&terms.floor_digest()) == *floor;
@@ -1838,6 +1853,12 @@ impl<'a> Verifier<'a> {
 }
 
 impl Backend<Proof> for Verifier<'_> {
+    fn sub_asset_owner(&self, a: Asset) -> Option<(Key, u64)> {
+        let Form::Kernel(chain) = self.form else { return None };
+        let owner = self.world.sub_assets.get(&(chain.digest(), a))?;
+        (!chain.is_bridged(a) && !chain.assets.values().any(|&mint| mint == a)).then_some(*owner)
+    }
+
     fn builtin(&self, st: &SvmStatement, p: &Proof) -> bool {
         self.ok(match p {
             Proof::Solana(p) if p.runs.is_empty() => self.solana(st, p),
@@ -1922,15 +1943,12 @@ impl Backend<Proof> for Verifier<'_> {
             Proof::KernelBounty(p) if self.name(&p.terms.digest()) == *vk => {
                 self.step_ledger().and_then(|_| p.check(&|d| self.name(d), st, &self.usage(vk, st)))
             }
-            Proof::ScoringDealer(p) if self.name(&p.key.digest()) == *vk => {
-                self.step_ledger().and_then(|_| p.check(&|d| self.name(d), st))
-            }
-            Proof::DarkLadder(p) if self.name(&p.key.digest()) == *vk => {
-                self.step_ledger().and_then(|_| p.check(&|d| self.name(d), st, &self.usage(vk, st)))
-            }
-            Proof::AutopoieticVenue(p) if self.name(&p.key.digest()) == *vk => {
-                self.step_ledger().and_then(|of| p.check(&|d| self.name(d), st, &of.instance(), &self.world.seen))
-            }
+            Proof::ScoringDealer(p) if self.name(&p.key.digest()) == *vk => p.check(&|d| self.name(d), st),
+            Proof::DarkLadder(p) if self.name(&p.key.digest()) == *vk => p.check(&|d| self.name(d), st, &self.usage(vk, st)),
+            Proof::AutopoieticVenue(p) if self.name(&p.key.digest()) == *vk => match self.form {
+                Form::Step(of) => p.check(&|d| self.name(d), st, &of.instance(), &self.world.seen),
+                Form::Kernel(chain) => p.check_kernel(st, &step::short(&chain.digest()), &self.world.seen),
+            },
             Proof::EvmAccount(p) if self.name(&p.terms.vk()) == *vk => {
                 p.verify(&|d| self.name(d), st, None, &self.world.evm_circuits)
                     .map(|_| ())

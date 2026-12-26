@@ -54,6 +54,8 @@ impl Mainnet {
             account: self.nodes("registry"),
             logic: vec![self.nodes("registry_logic")],
             anchor: self.nodes("registry_anchor"),
+            validity: std::array::from_fn(|i| self.nodes(&format!("validity{i}"))),
+            parent_header: self.one("l1_header"),
             game: self.nodes("game"),
             code: self.one("game_code"),
             state_root: header(&raw, &block_hash).unwrap().state,
@@ -135,7 +137,13 @@ fn an_anchor_is_of_its_contract_alone() {
     // A state that the receiver does not have.
     assert!(seen.clone().follow_rollup(&BASE, at + 1, &b, &[]).is_err());
 
-    let edits: [fn(&mut OpStackAnchorProof); 11] = [
+    for i in 0..13 {
+        let mut p = m.base();
+        p.validity[i].clear();
+        refused(&BASE, Anchor::OpStack(p));
+    }
+    let edits: [fn(&mut OpStackAnchorProof); 12] = [
+        |p| p.parent_header[20] ^= 1,
         |p| p.state_root[0] ^= 1,
         |p| p.message_passer_root[31] ^= 1,
         |p| p.block_hash[7] ^= 1,
@@ -264,6 +272,10 @@ impl Trie {
             }
             let to = t.shared(at);
             if to > at {
+                // An absence proof ends at the first divergent extension.
+                if digits[at..to] != t.0[0].0[at..to] {
+                    break;
+                }
                 at = to;
             } else {
                 t = t.under(at, digits[at]);
@@ -300,16 +312,51 @@ fn header_of(chain: u64, parent: &Word, state: &Word, receipts: &Word, number: u
 
 /// The state root of a parent chain whose contract holds the block with the header `raw` for final, and what shows it. `version`: that of an output root.
 fn settled(rollup: &Rollup, raw: &[u8], version: u8) -> (Word, Anchor) {
+    controlled(rollup, raw, version, false, 1, 0, 0)
+}
+
+fn controlled(rollup: &Rollup, raw: &[u8], version: u8, blacklisted: bool, retired: u8, global: u8, local: u8) -> (Word, Anchor) {
     let block_hash = keccak256_hash(raw);
     let state_root = header(raw, &block_hash).unwrap().state;
     match rollup.settlement {
-        Settlement::OpStack { registry, logic, anchor, clone } => {
+        Settlement::OpStack { registry, logic, anchor, clone, config } => {
             let passer = [6; 32];
             let claim = keccak256_hash(&[small(version), state_root, passer, block_hash].concat());
             let (game, code) = ([0x99; 20], [&clone[..], &[0xaa; 20], &claim, &[0xbb; 726]].concat());
-            let storage = stored(&[logic, &[(anchor, word_of(game))]].concat());
-            let state = Trie::hashed([(registry.to_vec(), account(&storage, &[1; 32])), (game.to_vec(), account(&stored(&[(small(0), small(2))]), &keccak256_hash(&code)))]);
+            let [black, retirement, system] = OpStackConfig::registry_slots(word_of(game));
+            let mut packed = small(109);
+            packed[27] = retired;
+            let mut config_word = small(2);
+            config_word[10..30].copy_from_slice(&config.system);
+            let mut slots = [logic, &[(anchor, word_of(game)), (retirement, packed), (system, config_word)]].concat();
+            if blacklisted {
+                slots.push((black, small(1)));
+            }
+            let storage = stored(&slots);
+            let game_storage = stored(&[(small(0), small(2))]);
+            let [implementation, sc, portal, feature] = OpStackConfig::system_slots();
+            let sys = stored(&[(implementation, word_of(config.system_logic)), (sc, word_of(config.superchain)), (portal, word_of(config.portal))]);
+            let [_, all, one] = config.superchain_slots();
+            let mut pauses = vec![(implementation, word_of(config.superchain_logic))];
+            for (slot, time) in [(all, global), (one, local)] {
+                if time != 0 {
+                    pauses.push((slot, small(time)));
+                }
+            }
+            let sup = stored(&pauses);
+            let state = Trie::hashed([
+                (registry.to_vec(), account(&storage, &[1; 32])),
+                (game.to_vec(), account(&game_storage, &keccak256_hash(&code))),
+                (config.system.to_vec(), account(&sys, &[2; 32])),
+                (config.superchain.to_vec(), account(&sup, &[3; 32])),
+            ]);
             let proof = OpStackAnchorProof {
+                parent_header: header_of(CHAIN_ID_BASE, &[0; 32], &state.root(), &[1; 32], 5, 9),
+                validity: [
+                    storage.hashed_path(&black), storage.hashed_path(&retirement), storage.hashed_path(&system), game_storage.hashed_path(&small(0)),
+                    state.hashed_path(&config.system), sys.hashed_path(&implementation), sys.hashed_path(&sc), sys.hashed_path(&portal), sys.hashed_path(&feature),
+                    state.hashed_path(&config.superchain), sup.hashed_path(&implementation), sup.hashed_path(&all), sup.hashed_path(&one),
+                ],
                 account: state.hashed_path(&registry),
                 logic: logic.iter().map(|(s, _)| storage.hashed_path(s)).collect(),
                 anchor: storage.hashed_path(&anchor),
@@ -435,6 +482,38 @@ fn receiver(root: &Word) -> Seen {
     let mut l1 = Blocks::default();
     l1.follow(&keccak256_hash(&raw), &[raw]).unwrap();
     Seen { evm: [(CHAIN_ID_ETHEREUM, l1)].into(), ..Seen::default() }
+}
+
+#[test]
+fn invalid_anchor_games_leave_no_block() {
+    let raw = &chain(BASE).headers[2];
+    for (blacklisted, retired, global, local, reason) in [
+        (true, 1, 0, 0, "blacklisted"),
+        (false, 2, 0, 0, "retired"),
+        (false, 3, 0, 0, "retired"),
+        (false, 1, 8, 0, "paused"),
+        (false, 1, 0, 8, "paused"),
+    ] {
+        let (root, proof) = controlled(&BASE, raw, 0, blacklisted, retired, global, local);
+        let mut seen = receiver(&root);
+        let before = seen.evm.clone();
+        let err = seen.follow_rollup(&BASE, 5, &proof, &[]).unwrap_err();
+        assert!(err.contains(reason), "{err}");
+        assert_eq!(seen.evm, before);
+    }
+}
+
+#[test]
+fn a_pause_expires_only_by_the_authenticated_parent_time() {
+    let (root, mut proof) = controlled(&BASE, &chain(BASE).headers[2], 0, false, 1, 8, 0);
+    let raw = header_of(CHAIN_ID_ETHEREUM, &[0; 32], &root, &[1; 32], 5, 7_884_008);
+    let Anchor::OpStack(p) = &mut proof else { unreachable!() };
+    p.parent_header = raw.clone();
+    assert!(receiver(&root).follow_rollup(&BASE, 5, &proof, &[]).is_err());
+    let mut blocks = Blocks::default();
+    blocks.follow(&keccak256_hash(&raw), &[raw]).unwrap();
+    let mut seen = Seen { evm: [(CHAIN_ID_ETHEREUM, blocks)].into(), ..Seen::default() };
+    seen.follow_rollup(&BASE, 5, &proof, &[]).unwrap();
 }
 
 #[test]

@@ -281,8 +281,16 @@ impl VenueKey {
 
     /// The address of the venue: of its key and of how it begins. So whoever knows the key knows that a venue there began with no shares, and what its shares are called.
     pub fn home(&self) -> Key {
-        let first = self.begins(KernelContract::new(vec![], vec![])).commitment_with(&self.first_kernel);
-        wide(&home_of(&short(&self.digest()), None, &short(&first), 0))
+        wide(&home_of(&short(&self.digest()), None, &short(&self.first_commitment()), 0))
+    }
+
+    fn first_commitment(&self) -> Digest {
+        self.begins(KernelContract::new(vec![], vec![])).commitment_with(&self.first_kernel)
+    }
+
+    /// Kernel accounts use full digests in the address derivation.
+    pub fn kernel_home(&self) -> Key {
+        super::evidence::home(&self.digest(), None, &self.first_commitment(), 0)
     }
 
     pub fn digest(&self) -> Digest {
@@ -740,7 +748,11 @@ impl AutopoieticVenue {
 
     /// The venue after `action` at `slot`, where `view` checks evidence (Lean `Venue.step`). Whom a prize goes to is not looked at.
     pub fn step(&self, key: &VenueKey, slot: u64, action: &AutopoieticMove, view: &dyn Fn(&Shown, &Rule) -> Result<Known, String>) -> Result<Stepped, String> {
-        let home = key.home();
+        self.step_at(key.home(), key, slot, action, view)
+    }
+
+    /// Use the issuer's ledger address when deriving bearer rights.
+    pub fn step_at(&self, home: Key, key: &VenueKey, slot: u64, action: &AutopoieticMove, view: &dyn Fn(&Shown, &Rule) -> Result<Known, String>) -> Result<Stepped, String> {
         let mut s = self.clone();
         s.touch(key, slot)?;
         let mut moved = Balances::new();
@@ -900,14 +912,22 @@ pub struct AutopoieticLeg {
 impl AutopoieticLeg {
     /// Whether the leg `st` of the ledger `here` is this move, for a receiver that has `seen` what it has of the chains.
     pub fn check(&self, name: &dyn Fn(&Digest) -> Digest, st: &LegStatement, here: &Root, seen: &Seen) -> Result<(), String> {
-        let (key, home) = (&self.key, self.key.home());
+        self.check_at(self.key.home(), name, st, here, seen)
+    }
+
+    pub(super) fn check_kernel(&self, st: &LegStatement, here: &Root, seen: &Seen) -> Result<(), String> {
+        self.check_at(self.key.kernel_home(), &|d| *d, st, here, seen)
+    }
+
+    fn check_at(&self, home: Key, name: &dyn Fn(&Digest) -> Digest, st: &LegStatement, here: &Root, seen: &Seen) -> Result<(), String> {
+        let key = &self.key;
         if !key.sound() || st.key != home {
             return Err("not where a venue with these terms begins".into());
         }
         if name(&self.before.commitment()) != st.before {
             return Err("not the venue as it is now".into());
         }
-        let done = self.before.step(key, st.slot, &self.action, &|shown, rule| shown.shows(rule, here, seen))?;
+        let done = self.before.step_at(home, key, st.slot, &self.action, &|shown, rule| shown.shows(rule, here, seen))?;
         if name(&done.after.commitment()) != st.after {
             return Err("the venue after it is another".into());
         }

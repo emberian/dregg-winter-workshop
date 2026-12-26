@@ -487,7 +487,7 @@ impl Env {
                 (_, Proof::Bounty(_)) => self.know_ratchets()?,
                 (_, Proof::Agile(_) | Proof::AgileFirst(_)) => self.know_verifiers()?,
                 // An agent's or kernel bounty's floor is its rule, which every node has without extra files.
-                (_, Proof::Floor { desc: VkDesc::Agent(_) | VkDesc::KernelBounty(_), .. }) => {}
+                (_, Proof::Floor { desc: VkDesc::Agent(..) | VkDesc::KernelBounty(_), .. }) => {}
                 (_, Proof::Floor { desc, admission }) => {
                     self.know_floors()?;
                     if matches!(desc, VkDesc::Bounty(_)) {
@@ -1142,7 +1142,7 @@ impl DeskState {
             return Err("an account with a verifier is not the ledger's".into());
         }
         let is = |(k, a): (&Root, &AgentKept)| {
-            self.ledger.get(k).and_then(Account::as_vk).is_some_and(|v| v.vk == wide(&vk_of(&VkDesc::Agent(a.terms.clone()))) && v.commitment == wide(&short(&a.agent.commitment())))
+            self.ledger.get(k).and_then(Account::as_vk).is_some_and(|v| v.vk == wide(&short(&a.terms.digest())) && v.commitment == wide(&short(&a.agent.commitment())))
         };
         if !self.agents.iter().all(is) {
             return Err("an agent is not the ledger's".into());
@@ -2423,7 +2423,7 @@ impl Work {
                 }
                 self.keep_brain(brain.as_ref(), &first.mind)?;
                 self.has_brain(env, &first.mind)?;
-                let (desc, floor) = (VkDesc::Agent(terms.clone()), short(&terms.floor_digest()));
+                let (desc, floor) = (VkDesc::Agent(terms.clone(), first.mind.clone()), short(&terms.floor_digest()));
                 let vk = vk_of(&desc);
                 self.register(vk);
                 let key = self.batch.create(vk, Some(floor), short(&first.commitment()), *number).map_err(why)?;

@@ -387,6 +387,7 @@ pub struct SoonResolutionWitness {
     pub causal_ancestor_commit48: Option<BinDigest>,
     pub stapled_pool5_commit48: Option<BinDigest>,
     pub rabe_policy_digest: Option<[u8; 32]>,
+    /// Legacy hints only. Conservation uses values already resolved in this table.
     pub peer_conserved_values: BTreeMap<SoonId, i128>,
 }
 
@@ -715,12 +716,9 @@ impl SoonTable {
             self.dependents.entry(dep).or_default().push(soon_id);
         }
         for c in &constraints {
-            if let SoonConstraint::CrossSoonRace { race_group_id, peer_soon_ids, .. } = c {
-                let grp = self.race_groups.entry(*race_group_id).or_default();
-                grp.insert(soon_id);
-                for &p in peer_soon_ids {
-                    grp.insert(p);
-                }
+            // Only a record's own 1-of-K declaration can enroll it. A sum is not a race.
+            if let SoonConstraint::CrossSoonRace { race_group_id, required_conserved_sum: None, .. } = c {
+                self.race_groups.entry(*race_group_id).or_default().insert(soon_id);
             }
         }
         let bucket = self.bucket_of(expiry_era);
@@ -918,12 +916,16 @@ impl SoonTable {
                 } => {
                     if let Some(req_sum) = required_conserved_sum {
                         let mut sum = scalar_value;
+                        let mut counted = BTreeSet::new();
                         for pid in peer_soon_ids {
                             if *pid != soon_id {
-                                let pv = witness.peer_conserved_values.get(pid).copied().ok_or(
-                                    SoonError::ConstraintRefused("missing cross-Soonvar peer value"),
-                                )?;
-                                sum = sum.checked_add(pv).ok_or(SoonError::ConstraintRefused(
+                                if !counted.insert(*pid) {
+                                    return Err(SoonError::ConstraintRefused("duplicate cross-Soonvar peer"));
+                                }
+                                let Some(SoonState::Resolved(peer)) = self.entries.get(pid).map(|p| &p.state) else {
+                                    return Err(SoonError::DependencyUnresolved(*pid));
+                                };
+                                sum = sum.checked_add(peer.scalar_value).ok_or(SoonError::ConstraintRefused(
                                     "cross-Soonvar conservation overflow",
                                 ))?;
                             }
@@ -934,8 +936,9 @@ impl SoonTable {
                                 actual_sum: sum,
                             });
                         }
+                    } else {
+                        race_groups_won.push(*race_group_id);
                     }
-                    race_groups_won.push(*race_group_id);
                 }
                 SoonConstraint::ConfluentLattice { initial_bound, .. } => {
                     if !initial_bound.contains(scalar_value) {
@@ -972,7 +975,9 @@ impl SoonTable {
                 .unwrap_or_default();
             for peer_id in peers {
                 if let Some(peer) = self.entries.get_mut(&peer_id) {
-                    if matches!(peer.state, SoonState::Narrowing { .. }) {
+                    if matches!(peer.state, SoonState::Narrowing { .. }) && peer.constraints.iter().any(|c| {
+                        matches!(c, SoonConstraint::CrossSoonRace { race_group_id, required_conserved_sum: None, .. } if *race_group_id == grp_id)
+                    }) {
                         peer.state = SoonState::Broken(BrokenReason::RaceLost(soon_id));
                         self.cascade_broken_from(peer_id);
                     }
@@ -1358,6 +1363,33 @@ mod tests {
     }
 
     #[test]
+    fn only_declared_racers_lose_and_conservation_never_wins_a_race() {
+        let reg = MembraneRegistry::new();
+        let mut table = SoonTable::new(64);
+        let mut add = |id, constraints| table.allocate_with_id(id, &reg, 1, 2, PipelineMode::Arg, [1; 50], vec![], vec![],
+            0, 100, [0; 32], IntervalBound::Unbounded, constraints, test_salt(id)).unwrap();
+        let race = |group, peers, sum| vec![SoonConstraint::CrossSoonRace {
+            race_group_id: group, peer_soon_ids: peers, required_conserved_sum: sum,
+        }];
+        let a = add(1, race(7, vec![2, 3, 4, 5], None));
+        add(2, vec![]);
+        add(3, race(8, vec![1], None));
+        add(4, race(7, vec![1], Some(42)));
+        add(5, race(7, vec![1], None));
+        let sum = add(6, race(7, vec![], Some(42)));
+        let resolve = |table: &mut SoonTable, record: &SoonRecord| {
+            table.resolve_staged(record.soon_id, &record.header, &[], &reg, 1, 42, [42, 0, 0, 0], None, &Default::default(),
+                |h, _| Ok(h.commit_port(BusPortDir::Export, test_salt(10))?.0)).unwrap()
+        };
+        resolve(&mut table, &sum);
+        resolve(&mut table, &a);
+        for id in [2, 3, 4] {
+            assert!(matches!(table.get(id).unwrap().state, SoonState::Narrowing { .. }));
+        }
+        assert_eq!(table.get(5).unwrap().state, SoonState::Broken(BrokenReason::RaceLost(1)));
+    }
+
+    #[test]
     fn soonvar_all_7_constraints_and_confluent_lattice_early_guard_and_unsat() {
         let mut reg = MembraneRegistry::new();
         reg.create_membrane(10, 1, [0xAA; 50]).unwrap();
@@ -1492,6 +1524,17 @@ mod tests {
             SoonError::MembraneStripped(10)
         );
 
+        // An invented 40 cannot replace an unresolved peer. Resolving the peer in race 77
+        // must leave the sum constraint in group 77 alone.
+        let check = |tbl: &mut SoonTable, value, wit: &SoonResolutionWitness| {
+            tbl.resolve_staged(1, &s1.header, &[10], &reg, 50, value, [0; 4], None, wit, |_, _| panic!("must refuse before staging"))
+        };
+        assert_eq!(check(&mut tbl, 60, &wit), Err(SoonError::DependencyUnresolved(2)));
+        tbl.resolve_staged(2, &s2.header, &[10], &reg, 50, 40, [40, 0, 0, 0], None, &Default::default(),
+            |hdr, _| Ok(hdr.commit_port(BusPortDir::Export, test_salt(8))?.0)).unwrap();
+        wit.peer_conserved_values.insert(2, 39);
+        assert_eq!(check(&mut tbl, 61, &wit), Err(SoonError::CrossSoonConservationViolation { expected_sum: 100, actual_sum: 101 }));
+
         // Tooth: proof staging failure leaves SoonTable completely untouched (H-5 rollback!).
         assert!(tbl
             .resolve_staged(
@@ -1527,8 +1570,8 @@ mod tests {
             Err(SoonError::IntervalViolation { .. })
         ));
 
-        // Honest resolution succeeds (60 + 40 = 100, inside [45, 80]) AND cancels 1-of-K loser `s2`!
-        wit.peer_conserved_values.insert(2, 40);
+        // The authenticated 40 suffices without any caller hint.
+        wit.peer_conserved_values.clear();
         let res = tbl
             .resolve_staged(
                 s1.soon_id,
@@ -1545,10 +1588,7 @@ mod tests {
             .unwrap();
         assert_eq!(res.scalar_value, 60);
         assert!(tbl.is_settled(s1.soon_id));
-        assert_eq!(
-            tbl.get(s2.soon_id).unwrap().state,
-            SoonState::Broken(BrokenReason::RaceLost(s1.soon_id))
-        );
+        assert!(tbl.get(s2.soon_id).unwrap().is_resolved());
 
         // Tooth: replaying resolution on `s1` is refused (H-5).
         assert_eq!(

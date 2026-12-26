@@ -604,3 +604,71 @@ fn a_venue_begins_with_nobodys_shares() {
         assert!(!bad.sound());
     }
 }
+
+#[test]
+fn kernel_dealer_and_venue_issue_only_registered_home_rights() {
+    use super::super::{Account, Action, Backend, Exec, Leg, Refused, Rules, State, VkAccount, evidence, scoring_dealer as dealer};
+    use crate::sbpf_zk_exec::cpi::{Programs, Reserved, RENT};
+    use crate::solana_slot::partial_zk::SPL_TOKEN_PROGRAM_ID;
+    use ed25519_dalek::{Signer as _, SigningKey};
+    use evidence::{Proof, Verifier, VkDesc};
+
+    let chain = evidence::Chain {
+        id: [1; 50], assets: Default::default(), bridged: Default::default(),
+        programs: Programs { deployed: vec![], token: SPL_TOKEN_PROGRAM_ID, reserved: Reserved::runtime(), rent: RENT },
+        profile: dsig_binfield::BinZkProfile::Everyday80,
+    };
+    let payer = SigningKey::from_bytes(&[3; 32]);
+    let desc = VkDesc::Signer(payer.verifying_key().to_bytes());
+    let account = [2; 50];
+    let mut world = evidence::World::default();
+    let mut apply = |vk, before, after, proof, moved: Balances, kind, qty: i128| {
+        let home = evidence::home(&vk, None, &before, 0);
+        let right = derive_drg_right_sub_asset(&home, kind);
+        assert_eq!(net(&moved, right), -qty);
+        let rules = Rules {
+            bridged: &|a| chain.is_bridged(a), asset_of: &|k| chain.asset_of(k), first: 0, deposits: &[], empty: chain.empty_account(),
+            place: None, names: &|_| Some(vec![account, home]), handover_tx: &|_, _, _| unreachable!(), home: &evidence::home,
+        };
+        let mut state = State { slot: START, ..State::default() };
+        let v = Verifier::new(&world, &chain);
+        state = state.apply(&rules, &v, &Action::Register(vk)).unwrap();
+        state = state.apply(&rules, &v, &Action::Create { vk, floor: None, commitment: before, number: 0, admission: None }).unwrap();
+        let user = VkAccount { vk: desc.digest(), commitment: [0; 50], nonce: 0, floor: None, port: vec![(NATIVE, PURSE), (DREGG, PURSE)] };
+        state.accounts.put(account, Account::Vk(user.clone())).unwrap();
+        let tx = [4; 50];
+        let deltas = |sign: i128| moved.iter().map(|&(asset, n)| Delta { asset, delta: (sign * n).try_into().unwrap() }).collect();
+        let issuer = Leg { key: home, commitment: after, deltas: deltas(1), proof, skip: 0 };
+        let mut pay = Leg { key: account, commitment: user.commitment, deltas: deltas(-1), proof: Proof::Signed { desc: desc.clone(), signature: [0; 64] }, skip: 0 };
+        let signature = payer.sign(&user.states(tx, START, &pay).digest()).to_bytes();
+        pay.proof = Proof::Signed { desc: desc.clone(), signature };
+        let act = Action::Exec(Exec { tx, writes: vec![], evidence: None, legs: vec![issuer, pay], exits: vec![], fee: 0 });
+        assert_eq!(state.apply(&rules, &v, &act).unwrap_err(), Refused::Port, "{:?}", v.why);
+        assert_eq!(world.register_sub_asset(&chain, home, kind), Ok(right));
+        let v = Verifier::new(&world, &chain);
+        assert_eq!(v.sub_asset_owner(right), Some((home, kind)));
+        let post = state.apply(&rules, &v, &act).unwrap();
+        for (who, expected) in [(account, qty), (home, -qty)] {
+            assert_eq!(net(&post.accounts.get(&who).unwrap().unwrap().as_vk().unwrap().port, right), expected);
+        }
+    };
+
+    let mut before = ScoringDealerState::founded(1 << 20, 10_000_000, 2, 12, 18).unwrap();
+    before.inventory[0] = 1_000;
+    let key_d = dealer::DealerKey::of([7; 4], &before, 0);
+    let fill = before.quote_fill(vec![0, 0], vec![100, 0]).unwrap();
+    let leg = dealer::ScoringDealerLeg { key: key_d, before, action: dealer::DealerMove::Trade { fill } };
+    let (after, gain) = leg.step().unwrap();
+    assert!(gain > 0);
+    let first = dealer::dealer_commitment(&leg.before);
+    let mut moved = leg.claims_moved(&evidence::home(&key_d.digest(), None, &first, 0));
+    moved.push((NATIVE, gain));
+    apply(key_d.digest(), first, dealer::dealer_commitment(&after), Proof::ScoringDealer(Box::new(leg)), moved, 0, 100);
+
+    let World { key, venue, .. } = World::new(key());
+    let action = open(10, 5);
+    let done = venue.step_at(key.kernel_home(), &key, START, &action, &no_view).unwrap();
+    let kind = lp_kind(START / key.epoch_slots);
+    let leg = AutopoieticLeg { key, before: venue, action };
+    apply(leg.key.digest(), leg.before.commitment(), done.after.commitment(), Proof::AutopoieticVenue(Box::new(leg)), done.moved, kind, 10);
+}

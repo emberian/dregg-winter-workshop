@@ -82,12 +82,14 @@ fn padded(out: &mut Vec<u64>, l: &[u64], n: usize) {
 
 /// The words of a prompt (Lean `inWords`).
 pub fn given(s: &Agent, cut: &Cut, seed: &Digest) -> Result<Vec<u64>, String> {
-    if s.memory.len() > MEMORY || cut.letters.len() > LETTERS || cut.letters.iter().any(|l| l.words.len() > WORDS) {
+    if cut.letters.len() > LETTERS || cut.letters.iter().any(|l| l.words.len() > WORDS) {
         return Err("more than a brain can read".into());
     }
+    // Reflex counters beyond the brain's eight input words stay in the agent until its next thought.
+    let memory = &s.memory[..s.memory.len().min(MEMORY)];
     let mut w: Vec<u64> = key_words(seed).collect();
-    w.extend([s.episode, cut.slot, s.spent, cut.budget, cut.places, cut.reward, u64::from(cut.woke), s.memory.len() as u64]);
-    padded(&mut w, &s.memory, MEMORY);
+    w.extend([s.episode, cut.slot, s.spent, cut.budget, cut.places, cut.reward, u64::from(cut.woke), memory.len() as u64]);
+    padded(&mut w, memory, MEMORY);
     w.push(cut.letters.len() as u64);
     let none = Letter { sender: [0; 50], words: vec![], fee: 0 };
     for l in cut.letters.iter().chain(std::iter::repeat(&none)).take(LETTERS) {

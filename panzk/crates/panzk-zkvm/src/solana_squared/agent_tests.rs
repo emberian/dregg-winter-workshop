@@ -257,6 +257,36 @@ fn a_mind_is_put_in_when_the_agent_chose_it() {
     assert!(put(&cut(), 29, later()).is_err());
 }
 
+#[test]
+fn floor_and_adoption_check_suitability_and_a_brain_reads_eight_counters() {
+    use super::super::Backend;
+    use super::super::evidence::{Form, Proof, StepChain, Stripped, Verifier, VkDesc, World};
+    let chain = StepChain { id: key(1), solana: None, floors: None, profile: dsig_binfield::BinZkProfile::Everyday80 };
+    let world = World::default();
+    let verifier = Verifier::of(&world, Form::Step(&chain), Stripped::Refuse);
+    let brain = Mind::Vk(key(BRAIN));
+    let t = Terms { words: 16, ..terms() };
+    let floor = |terms: &Terms, mind: &Mind| {
+        let p = Proof::Floor { desc: VkDesc::Agent(terms.clone(), mind.clone()), admission: None };
+        verifier.floor(&wide(&short(&terms.floor_digest())), &wide(&short(&terms.digest())), Some(&p))
+    };
+    let Mind::Reflex(rules) = later() else { unreachable!() };
+    let mut s = Agent::new(Mind::Reflex(vec![rules[0].clone(); 16]));
+    s.next = Some((brain.digest(), 5));
+    let adopt = |s: &Agent, t: &Terms| s.step(t, &key(ME), 5, &draws(), &Move::Adopt(brain.clone()));
+    let bad = Terms { lapse: LEAST_TO_PROVE - 1, ..t.clone() };
+    assert!(floor(&t, &brain) && !floor(&bad, &brain) && !floor(&terms(), &s.mind));
+    assert!(adopt(&s, &bad).is_err());
+    for len in 9..=16 {
+        s.memory = (1..=len).collect();
+        let (mut after, _) = adopt(&s, &t).unwrap();
+        let cut = cut().cut.unwrap();
+        let prompt = brain::given(&after, &cut, &key(1)).unwrap();
+        after.memory.truncate(8);
+        assert_eq!(prompt, brain::given(&after, &cut, &key(1)).unwrap());
+    }
+}
+
 /// Lean `Kat.gives`.
 fn gives() -> Vec<u64> {
     let act = |n: u64, k: u64, lamports: u64| [n, k, 0, 0, 0, 0, 0, 0, lamports, 0];

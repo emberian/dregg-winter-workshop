@@ -1117,6 +1117,9 @@ impl Agent {
                 if slot < from {
                     return Err(format!("the mind can be put in from slot {from} on"));
                 }
+                if !t.suits(mind) {
+                    return Err("the chosen mind does not fit these terms".into());
+                }
                 (s.mind, s.next) = (mind.clone(), None);
                 0
             }
@@ -1235,6 +1238,10 @@ wire!(AgentLeg);
 impl AgentLeg {
     /// Whether the leg `st` of an account with these terms is this move; `name` is how the ledger names a digest.
     pub fn check(&self, name: &dyn Fn(&Digest) -> Digest, out: &dyn Outside, st: &LegStatement) -> Result<(), String> {
+        // A floor claim names the terms. Check the mind in the actual committed state too.
+        if !self.terms.fits() || !self.terms.suits(&self.before.mind) {
+            return Err("the agent's mind does not fit these terms".into());
+        }
         if name(&self.before.commitment()) != st.before {
             return Err("not the agent as it is now".into());
         }

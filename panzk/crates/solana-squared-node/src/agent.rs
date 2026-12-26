@@ -18,8 +18,7 @@ use panzk_zkvm::solana_squared::agent::brain::letter;
 use panzk_zkvm::solana_squared::agent::call::{Call, context};
 use panzk_zkvm::residual_membrane::{BushelMembraneSpec, canonical_dark_fba_clearing_spec, canonical_vault_caveat_spec, capture_membrane};
 use panzk_zkvm::solana_squared::agent::{Act, Agent, Amount, Ask, AssetCap, AssetVault, Brain, Does, Due, Letter, Mind, Move, Receipt, Rule, Terms, Way, Whom, residual_mosaic_vk_digest};
-use panzk_zkvm::solana_squared::evidence::VkDesc;
-use panzk_zkvm::solana_squared::step::claims::{Claim, key_of, vk_of};
+use panzk_zkvm::solana_squared::step::claims::{Claim, key_of};
 use panzk_zkvm::solana_squared::step::{LIMIT, Moves, Root, home_of, narrow, short, wide};
 use panzk_zkvm::solana_squared::{Account, Asset, Digest, NATIVE, VkAccount, net};
 use panzk_zkvm::soonvar::{IntervalBound, PipelineMode, SoonPortHeader, full_membrane_stack_root};
@@ -252,7 +251,7 @@ impl GenesisAgentConfig {
     pub fn account(&self) -> Result<(Root, Account), String> {
         let (key, k) = self.first()?;
         let port = std::iter::once((NATIVE, 0)).chain(self.assets.iter().map(|&(a, n)| (a, i128::from(n)))).collect();
-        let (vk, floor) = (wide(&vk_of(&VkDesc::Agent(k.terms.clone()))), Some(wide(&short(&k.terms.floor_digest()))));
+        let (vk, floor) = (wide(&short(&k.terms.digest())), Some(wide(&short(&k.terms.floor_digest()))));
         Ok((key, Account::Vk(VkAccount { vk, floor, commitment: wide(&short(&k.agent.commitment())), port, nonce: 0 })))
     }
 

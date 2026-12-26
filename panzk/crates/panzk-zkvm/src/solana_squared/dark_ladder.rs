@@ -267,10 +267,10 @@ pub fn dark_ladder_mosaic_vk(slbc: &[u8], slrn: &[u8]) -> [u8; 50] {
 /// Maximum resting unit lots permitted in one serialized `DarkLadder` vault.
 pub const MAX_LADDER_LOTS: usize = 4_096;
 
-/// Canonical non-zero `u64` owner identifier derived from an LP's 32-byte pubkey.
+/// Nonzero 63-bit owner. The low bit of a bin's sub-asset kind is reserved for the side.
 pub fn owner_id_of(pubkey: &[u8; 32]) -> u64 {
     let d = digest50(b"solana-squared.dark-ladder.owner/v1", &[pubkey]);
-    u64::from_le_bytes(d[..8].try_into().expect("8 bytes")).max(1)
+    (u64::from_le_bytes(d[..8].try_into().expect("8 bytes")) & 0x7FFF_FFFF_FFFF_FFFF).max(1)
 }
 
 /// Insert `lots` unit [`LadderLot`]s for `owner_id` at `price` while preserving non-decreasing
@@ -637,6 +637,19 @@ mod tests {
     use super::super::Delta;
     use super::*;
     use ed25519_dalek::{Signer as _, SigningKey};
+
+    #[test]
+    fn high_bit_owner_survives_frozen_unwind() {
+        use super::super::frozen_subasset_unwind::Worth;
+        let pk = (0..=255).map(|n| [n; 32]).find(|p| digest50(b"solana-squared.dark-ladder.owner/v1", &[p])[7] & 128 != 0).unwrap();
+        let owner = owner_id_of(&pk);
+        let vault = DarkLadderVault::new(vec![LadderLot { owner, price: 37 }], 1).unwrap();
+        for side in [EntrySide::Base, EntrySide::Quote] {
+            let kind = bin_sub_asset_kind(owner, side);
+            assert_eq!(kind >> 1, owner);
+            assert_eq!(Worth::Ladder(&vault).rate(kind), Ok(37));
+        }
+    }
 
     #[test]
     fn dark_ladder_leg_post_sweep_and_signed_tap_out_roundtrip() {

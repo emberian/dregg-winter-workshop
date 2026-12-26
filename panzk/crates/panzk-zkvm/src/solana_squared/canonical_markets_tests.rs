@@ -403,6 +403,8 @@ fn base_and_robinhood_markets_settle_by_l2_storage_proofs() {
         account: recorded["registry"].clone(),
         logic: vec![recorded["registry_logic"].clone()],
         anchor: recorded["registry_anchor"].clone(),
+        validity: std::array::from_fn(|i| recorded[format!("validity{i}").as_str()].clone()),
+        parent_header: recorded["l1_header"][0].clone(),
         game: recorded["game"].clone(),
         code: recorded["game_code"][0].clone(),
         state_root: dreggference_wire::solana_fill::evidence::state::header(&base_raw, &base_hash).unwrap().state,

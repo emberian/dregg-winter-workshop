@@ -1014,9 +1014,10 @@ pub fn write_vk_desc(w: &mut BinWriter, d: &VkDesc) -> Result<(), String> {
             w.u8(7);
             write_bounty_terms(w, t);
         }
-        VkDesc::Agent(t) => {
-            w.u8(8);
+        VkDesc::Agent(t, mind) => {
+            w.u8(31);
             w.bytes(&t.to_bytes());
+            w.bytes(&mind.to_bytes());
         }
         VkDesc::WalletBook(book) => {
             w.u8(28);
@@ -1046,7 +1047,7 @@ pub fn read_vk_desc(r: &mut BinReader<'_>) -> Option<VkDesc> {
         6 => VkDesc::PrivateStep(r.fixed::<50>()?),
         23 => VkDesc::Child(Code { tree: r.root()? }),
         20 => VkDesc::Collection(CollectionKey { name: String::from_utf8(r.vec(64)?).ok()?, pieces: [r.fixed()?, r.fixed()?, r.fixed()?], moving: r.fixed()? }),
-        8 => VkDesc::Agent(agent::Terms::from_bytes(r.slice(agent::MOST_TERMS)?)?),
+        31 => VkDesc::Agent(agent::Terms::from_bytes(r.slice(agent::MOST_TERMS)?)?, agent::Mind::from_bytes(r.slice(agent::MOST_MIND)?)?),
         30 => VkDesc::NoteBox,
         24 => VkDesc::KernelBounty(read_kernel_bounty_terms(r)?),
         25 => VkDesc::EvmAccount(Box::new(evm_vk_account::Terms::from_bytes(r.slice(512)?)?)),

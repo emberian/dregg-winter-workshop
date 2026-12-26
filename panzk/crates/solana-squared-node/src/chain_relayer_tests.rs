@@ -274,7 +274,7 @@ impl World {
             s.block(of, &block_json(raw));
         }
         // The contracts on Ethereum, and the pool on Base.
-        let Settlement::OpStack { registry, logic, anchor, .. } = BASE.settlement else { unreachable!() };
+        let Settlement::OpStack { registry, logic, anchor, config, .. } = BASE.settlement else { unreachable!() };
         let Settlement::Orbit { rollup, logic: nitro, confirmed } = ROBINHOOD.settlement else { unreachable!() };
         let game = storage_word(
             &body_of(items(&l1)[3]).try_into().unwrap(),
@@ -289,6 +289,18 @@ impl World {
         put("l1", &registry, Some(&logic[0].0), "registry_logic");
         put("l1", &registry, Some(&anchor), "registry_anchor");
         put("l1", &game[12..], None, "game");
+        for (i, slot) in OpStackConfig::registry_slots(game).iter().enumerate() {
+            put("l1", &registry, Some(slot), &format!("validity{i}"));
+        }
+        put("l1", &game[12..], Some(&[0; 32]), "validity3");
+        put("l1", &config.system, None, "validity4");
+        for (i, slot) in OpStackConfig::system_slots().iter().enumerate() {
+            put("l1", &config.system, Some(slot), &format!("validity{}", 5 + i));
+        }
+        put("l1", &config.superchain, None, "validity9");
+        for (i, slot) in config.superchain_slots().iter().enumerate() {
+            put("l1", &config.superchain, Some(slot), &format!("validity{}", 10 + i));
+        }
         put("l1", &rollup, None, "rollup");
         put("l1", &rollup, Some(&nitro[0].0), "rollup_logic0");
         put("l1", &rollup, Some(&nitro[1].0), "rollup_logic1");

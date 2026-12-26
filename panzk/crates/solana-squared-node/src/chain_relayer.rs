@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use dreggference_wire::solana_fill::evidence::state::{header, storage_word};
 use dsig_solana_wire::keccak::{HostKeccak256, Keccak256Oracle};
 use panzk_zkvm::solana_slot::account_proof::LightClientSlotAnchor;
-use panzk_zkvm::solana_squared::l2_rollup_finality::{Anchor as Settled, ArbitrumOrbitConfirmProof, CLONE, OpStackAnchorProof, Rollup, Settlement};
+use panzk_zkvm::solana_squared::l2_rollup_finality::{Anchor as Settled, ArbitrumOrbitConfirmProof, CLONE, OpStackAnchorProof, OpStackConfig, Rollup, Settlement};
 use panzk_zkvm::solana_squared::market_evidence::Shown;
 use panzk_zkvm::solana_squared::market_rule::{Feed, Rule};
 use panzk_zkvm::solana_squared::step::Root;
@@ -826,7 +826,7 @@ impl<L: Ledger> ChainRelayer<L> {
             return Ok(());
         }
         let proof = match r.settlement {
-            Settlement::OpStack { .. } => Settled::OpStack(self.op_stack(&l1, &s.rpc_url, at, account, paths, last, &word)?),
+            Settlement::OpStack { config, .. } => Settled::OpStack(self.op_stack(&l1, &s.rpc_url, at, contract, &config, account, paths, last, &word)?),
             Settlement::Orbit { .. } => Settled::Orbit(self.orbit(&l1, &s.rpc_url, contract, at, account, paths, last, &word)?),
         };
         let hash = match &proof {
@@ -846,7 +846,7 @@ impl<L: Ledger> ChainRelayer<L> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn op_stack(&self, l1: &str, l2: &str, at: u64, account: Vec<Vec<u8>>, logic: Vec<Vec<Vec<u8>>>, anchor: Vec<Vec<u8>>, word: &Word) -> Got<OpStackAnchorProof> {
+    fn op_stack(&self, l1: &str, l2: &str, at: u64, registry: &[u8; 20], config: &OpStackConfig, account: Vec<Vec<u8>>, logic: Vec<Vec<Vec<u8>>>, anchor: Vec<Vec<u8>>, word: &Word) -> Got<OpStackAnchorProof> {
         const WHAT: &str = "the code of an anchor game";
         let game: [u8; 20] = word[12..].try_into().map_err(|_| Malformed(WHAT))?;
         let code = unhex(&self.http.call(l1, "eth_getCode", json!([hex0(&game), format!("{at:#x}")]))?, WHAT)?;
@@ -855,11 +855,22 @@ impl<L: Ledger> ChainRelayer<L> {
         let number = number[24..].iter().fold(0u64, |n, b| n << 8 | u64::from(*b));
         let block = self.http.block(l2, "eth_getBlockByNumber", format!("{number:#x}"))?.ok_or(NotThere("block that the game claims"))?;
         let (header, block_hash) = header_of(&block)?;
+        let (_, mut validity) = self.http.proof(l1, registry, &OpStackConfig::registry_slots(*word), at)?;
+        let (game, created) = self.http.proof(l1, &game, &[[0; 32]], at)?;
+        validity.extend(created);
+        for (address, slots) in [(&config.system, &OpStackConfig::system_slots()[..]), (&config.superchain, &config.superchain_slots()[..])] {
+            let (account, paths) = self.http.proof(l1, address, slots, at)?;
+            validity.push(account);
+            validity.extend(paths);
+        }
+        let parent = self.http.block(l1, "eth_getBlockByNumber", format!("{at:#x}"))?.ok_or(NotThere("parent of an anchor"))?;
         Ok(OpStackAnchorProof {
             account,
             logic,
             anchor,
-            game: self.http.proof(l1, &game, &[], at)?.0,
+            game,
+            validity: validity.try_into().map_err(|_| Malformed("anchor validity paths"))?,
+            parent_header: header_of(&parent)?.0,
             code,
             state_root: bytes(&block["stateRoot"], "a block")?,
             // A header of the chain has the root of that contract's storage in the place of the withdrawals.

@@ -432,9 +432,9 @@ impl Followed {
                 let chain = Chain::Ethereum(*chain_id);
                 let rollup = pins.rollup(*chain_id).ok_or(Refused::NotFollowed(chain))?;
                 let below = headers(headers_hex)?;
-                let state = self.ethereum.get(&rollup.parent).and_then(|p| p.blocks.state_root(*at)).ok_or(Refused::Unanchored(Chain::Ethereum(rollup.parent)))?;
+                let parent = self.ethereum.get(&rollup.parent).and_then(|p| p.blocks.block(*at)).ok_or(Refused::Unanchored(Chain::Ethereum(rollup.parent)))?;
                 let proof = proof.read().ok_or(Refused::Malformed("the anchor of a rollup"))?;
-                let (hash, h) = rollup.anchor(state, &proof).map_err(Refused::Rollup)?;
+                let (hash, h) = rollup.anchor_at(parent, &proof).map_err(Refused::Rollup)?;
                 let blocks = self.ethereum.get(chain_id).map(|e| &e.blocks);
                 if blocks.is_some_and(|b| b.state_root(h.number).is_some()) {
                     return Err(Refused::Again { chain, number: h.number });

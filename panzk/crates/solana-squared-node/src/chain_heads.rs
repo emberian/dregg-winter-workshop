@@ -456,7 +456,7 @@ type Nodes = Vec<Hex>;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "settles", rename_all = "snake_case")]
 pub enum RollupProof {
-    OpStack { account: Nodes, logic: Vec<Nodes>, anchor: Nodes, game: Nodes, code: Hex, state_root: Hex, message_passer_root: Hex, block_hash: Hex, header: Hex },
+    OpStack { account: Nodes, logic: Vec<Nodes>, anchor: Nodes, validity: [Nodes; 13], parent_header: Hex, game: Nodes, code: Hex, state_root: Hex, message_passer_root: Hex, block_hash: Hex, header: Hex },
     Orbit {
         account: Nodes,
         logic: Vec<Nodes>,
@@ -485,10 +485,12 @@ impl RollupProof {
     pub fn read(&self) -> Option<Settled> {
         let word = |h: &Hex| Word::try_from(&h.0[..]).ok();
         Some(match self {
-            RollupProof::OpStack { account, logic, anchor, game, code, state_root, message_passer_root, block_hash, header } => Settled::OpStack(OpStackAnchorProof {
+            RollupProof::OpStack { account, logic, anchor, validity, parent_header, game, code, state_root, message_passer_root, block_hash, header } => Settled::OpStack(OpStackAnchorProof {
                 account: plain(account),
                 logic: logic.iter().map(plain).collect(),
                 anchor: plain(anchor),
+                validity: validity.each_ref().map(plain),
+                parent_header: parent_header.0.clone(),
                 game: plain(game),
                 code: code.0.clone(),
                 state_root: word(state_root)?,
@@ -521,6 +523,8 @@ impl RollupProof {
                 account: hexed(&p.account),
                 logic: p.logic.iter().map(|l| hexed(l)).collect(),
                 anchor: hexed(&p.anchor),
+                validity: p.validity.each_ref().map(|path| hexed(path)),
+                parent_header: Hex(p.parent_header.clone()),
                 game: hexed(&p.game),
                 code: Hex(p.code.clone()),
                 state_root: word(&p.state_root),
