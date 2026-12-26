@@ -1131,8 +1131,8 @@ theorem slots_of_orders {m : Market} {c : Clear} {l : List Order} {slots : List 
       rw [ea, eb, ih tail]
       rfl
 
-/-- At height h the published block contains the order at index i together
-with its two output commitments at the very same index. -/
+/-- At height h the block serializes all slots. Slot i contains the escrow
+commitment and both output commitments of order i. -/
 def PlacedAt (chain : List (List Word)) (h : Nat) (m : Market) (c : Clear) (d : Border) (l : List Order) : Prop :=
   ∃ slots : List Slot, chain[h]? = some (publics m c d slots) ∧ slots = l.map (Order.slot m c) ∧
     ∀ (i : Nat) (o : Order), l[i]? = some o → slots[i]? = some (o.note m, (o.paidMoney m c).commit, (o.paidGoods m c).commit)
@@ -1146,6 +1146,38 @@ theorem ClearingStep.placed {m c d l before after} (step : ClearingStep m c d l 
     · intro i o e
       rw [slots_of_orders ok.each, List.getElem?_map, e]
       rfl
+
+/-- Extract the twelve words of a slot from the published block. The first
+nineteen words identify the market, clearing parameters and border. -/
+theorem PlacedAt.words {chain h m c d l} (posted : PlacedAt chain h m c d l) (hm : m.Shaped)
+    {i : Nat} {o : Order} (atIndex : l[i]? = some o) :
+    (chain[h]?.map fun block => (block.drop (19 + 12 * i)).take 12) =
+      some (o.note m ++ (o.paidMoney m c).commit ++ (o.paidGoods m c).commit) := by
+  obtain ⟨slots, published, rfl, byIndex⟩ := posted
+  have header : (m.venue ++ m.money ++ m.goods ++
+      [c.tick, c.price, c.size, c.kBuy, c.kSell, d.into, d.out]).length = 19 := by
+    simp [hm.venue, hm.money, hm.goods]
+  rw [published, Option.map_some, publics, ← List.drop_drop, List.drop_left' header]
+  apply congrArg some
+  let pack (s : Slot) := s.1 ++ s.2.1 ++ s.2.2
+  have width : ∀ x : Order, (pack (x.slot m c)).length = 12 := by
+    intro x
+    unfold pack
+    rw [List.length_append, List.length_append]
+    rfl
+  change (((l.map (Order.slot m c)).flatMap pack).drop (12 * i)).take 12 = pack (o.slot m c)
+  clear published byIndex
+  induction l generalizing i with
+  | nil => simp at atIndex
+  | cons x l ih =>
+    rw [List.map_cons, List.flatMap_cons]
+    cases i with
+    | zero =>
+      obtain rfl := Option.some.inj atIndex
+      rw [Nat.mul_zero, List.drop_zero, List.take_left' (width _)]
+    | succ i =>
+      rw [Nat.mul_succ, Nat.add_comm, ← List.drop_drop, List.drop_left' (width _)]
+      exact ih atIndex
 
 /-- Given clearing steps at equal heights, the placements of the two outputs
 coincide in height and slot across both batches. Scheduling a clearing step
@@ -1231,6 +1263,22 @@ theorem settles : SettleOk market clear ⟨0#64, 0#64⟩ (orders.map (Order.slot
     | cons o l ih => intro h; exact .cons (h o List.mem_cons_self) (ih fun o m => h o (List.mem_cons_of_mem _ m))
   exact all orders one
 
+/-- All four orders, including the refund, can settle in the clearing block.
+Delaying the same words by one block preserves their length but loses that placement. -/
+#tooth clearing_refuses_delayed_batch :
+    let d : Border := ⟨0#64, 0#64⟩
+    let block := publics market clear d (orders.map (Order.slot market clear))
+    ClearingStep market clear d orders [] [block] ∧
+    ¬ PlacedAt [[], block] 0 market clear d orders := by
+  intro d block
+  refine ⟨.post (tick := ⟨60, by decide⟩) rfl ?_ settles.1, ?_⟩
+  · unfold Clears
+    constructor <;> decide +kernel
+  · rintro ⟨slots, e, _⟩
+    have h := congrArg List.length (Option.some.inj (show some [] = some (publics market clear d slots) from e))
+    simp only [publics, List.length_append, List.length_nil, List.length_cons] at h
+    omega
+
 end Example
 
 end PanZk.Pool.FlowKeeperSettle
@@ -1239,6 +1287,7 @@ end PanZk.Pool.FlowKeeperSettle
   PanZk.Pool.FlowKeeperSettle.exact_fill_or_full_refund_conservation
   PanZk.Pool.FlowKeeperSettle.SettleOk.conserves
   PanZk.Pool.FlowKeeperSettle.keeper_zero_theft_authority
+  PanZk.Pool.FlowKeeperSettle.PlacedAt.words
   PanZk.Pool.FlowKeeperSettle.slots_of_orders PanZk.Pool.FlowKeeperSettle.ClearingStep.placed
   PanZk.Pool.FlowKeeperSettle.uniform_two_note_batch_shape PanZk.Pool.FlowKeeperSettle.uniform_two_note_batch_timing_hiding
   PanZk.Pool.FlowKeeperSettle.settleCircuit_sound
@@ -1250,4 +1299,5 @@ end PanZk.Pool.FlowKeeperSettle
   PanZk.Pool.FlowKeeperSettle.sold_of_aggregate
   PanZk.Pool.FlowKeeperSettle.clearing_tick_exists
   PanZk.Pool.FlowKeeperSettle.clears_most
+  PanZk.Pool.FlowKeeperSettle.Example.clearing_refuses_delayed_batch
   PanZk.Pool.FlowKeeperSettle.Example.settles
