@@ -2393,6 +2393,13 @@ pub struct HttpRpc {
 }
 
 impl HttpRpc {
+    fn transaction(&self, signature: &Value) -> Result<(VersionedTransaction, bool), String> {
+        let config = json!({ "encoding": "base64", "commitment": "confirmed", "maxSupportedTransactionVersion": 1 });
+        let t = self.call("getTransaction", json!([signature, config]))?;
+        let bytes = t["transaction"][0].as_str().and_then(|b| BASE64.decode(b).ok()).ok_or("getTransaction: no transaction")?;
+        Ok((decode_transaction(&bytes)?, t["meta"].get("err") == Some(&Value::Null)))
+    }
+
     fn program_accounts(&self, program: &Pubkey, config: Value) -> Result<Vec<(Pubkey, L1Account)>, String> {
         let r = self.call("getProgramAccounts", json!([program.to_string(), config]))?;
         let of = |v: &Value| {
@@ -2637,12 +2644,7 @@ impl L1Rpc for HttpRpc {
 
     fn naming(&self, key: &Pubkey, most: usize) -> Result<Vec<VersionedTransaction>, String> {
         let listed = self.call("getSignaturesForAddress", json!([key.to_string(), { "limit": most, "commitment": "confirmed" }]))?;
-        let config = json!({ "encoding": "base64", "commitment": "confirmed", "maxSupportedTransactionVersion": 1 });
-        let one = |s: &Value| {
-            let t = self.call("getTransaction", json!([s["signature"], config]))?;
-            let bytes = t["transaction"][0].as_str().and_then(|b| BASE64.decode(b).ok()).ok_or("getTransaction: no transaction")?;
-            decode_transaction(&bytes)
-        };
+        let one = |s: &Value| self.transaction(&s["signature"]).map(|(tx, _)| tx);
         listed.as_array().ok_or("getSignaturesForAddress: not a list")?.iter().map(one).collect()
     }
 
@@ -2701,6 +2703,42 @@ impl L1Rpc for HttpRpc {
 }
 
 impl VaultClient<HttpRpc> {
+    /// Exclusive end of the confirmed settlement starting at `first`. Even a batch
+    /// with no exits, or one whose last claim closed its record, names that PDA
+    /// in the transaction. The header is that of the last batch under the proof.
+    pub(crate) fn settlement_end(&self, first: u64) -> Result<u64, String> {
+        let record = self.record(vault::BATCH_SEED, first);
+        let mut config = json!({ "limit": 64, "commitment": "confirmed" });
+        loop {
+            let list = self.rpc.call("getSignaturesForAddress", json!([record.to_string(), config]))?;
+            let page = list.as_array().ok_or("getSignaturesForAddress: not a list")?;
+            for row in page.iter().filter(|s| s.get("err") == Some(&Value::Null)) {
+                let (tx, success) = self.rpc.transaction(&row["signature"])?;
+                if !success {
+                    continue;
+                }
+                let keys = tx.message.static_account_keys();
+                for ix in tx.message.instructions() {
+                    if ix.data.first() != Some(&vault::SETTLE) || keys.get(ix.program_id_index as usize) != Some(&self.program()) {
+                        continue;
+                    }
+                    let account = |n: usize| ix.accounts.get(n).and_then(|&i| keys.get(i as usize));
+                    if account(1) != Some(&self.vault()) || account(2) != Some(&record) {
+                        continue;
+                    }
+                    let header = Header::from_bytes(ix.data[1..].first_chunk().ok_or("short settlement header")?);
+                    if header.instance == self.vault_address && header.seq >= first {
+                        return header.seq.checked_add(1).ok_or_else(|| "settlement frontier overflow".into());
+                    }
+                }
+            }
+            if page.len() < 64 {
+                return Err(format!("no confirmed settlement history for batch {first}"));
+            }
+            config["before"] = page[63]["signature"].clone();
+        }
+    }
+
     /// A client of the manifest's cluster. The key files are 32 bytes in hex or the Solana CLI's JSON; without them it only observes.
     pub fn from_manifest(manifest: &NetworkManifest, payer_key_file: Option<&Path>, operator_key_file: Option<&Path>) -> Result<Self, String> {
         let load = |p: Option<&Path>| p.map(|p| load_solana_keypair(p).map(Arc::new)).transpose();

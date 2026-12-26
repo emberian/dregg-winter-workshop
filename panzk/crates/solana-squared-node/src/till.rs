@@ -112,12 +112,19 @@ pub(crate) struct Recorder {
     journal: Arc<Mutex<Journal>>,
     price: u64,
     wake: SyncSender<()>,
+    pub(crate) roots: bool,
 }
 
 impl Recorder {
     pub(crate) fn record(&self, e: Event<u32>, prover: Option<Asker>) -> Result<(), String> {
         let e = e.map(|by| prover.filter(|p| p.id == by).map(|p| p.key));
-        self.journal.lock().expect("prover journal").hears(e, self.price)?;
+        let mut journal = self.journal.lock().expect("prover journal");
+        let change = match e {
+            Event::Settled { next } if self.roots && journal.made.needs_history(next) => Event::Observed { next, price: self.price },
+            _ => e,
+        };
+        journal.hears(change, self.price)?;
+        drop(journal);
         if matches!(e, Event::Settled { .. }) {
             // Only the prompt to look for payments can be coalesced.
             let _ = self.wake.try_send(());
@@ -221,7 +228,7 @@ impl Till {
 
     pub(crate) fn recorder(&self, price: u64) -> (Recorder, Receiver<()>) {
         let (wake, events) = mpsc::sync_channel(1);
-        (Recorder { journal: self.journal.clone(), price, wake }, events)
+        (Recorder { journal: self.journal.clone(), price, wake, roots: false }, events)
     }
 }
 
@@ -325,6 +332,21 @@ impl Till {
         }
     }
 
+    /// Only this worker advances queued observations. Never hold the journal during RPC.
+    /// Each resolved span and its credits reach disk together, so a retry resumes at
+    /// the first unresolved batch, even after a restart or a log rewrite.
+    pub(crate) fn resolve(&mut self, mut end: impl FnMut(u64) -> Result<u64, String>) -> Result<(), String> {
+        loop {
+            let pending = self.journal.lock().expect("prover journal").made.pending();
+            let Some((first, until, price)) = pending else { return Ok(()) };
+            let next = if until - first == 1 { until } else { end(first)? };
+            if !(first < next && next <= until) {
+                return Err(format!("settlement from {first} ends at {next} outside the observed frontier {until}"));
+            }
+            self.hears(Event::Settled { next }, price)?;
+        }
+    }
+
     /// Pay whoever is due, if it is time to look: the lamports that are paid now. An error leaves everything owed.
     pub fn pay<R: L1Rpc>(&mut self, l1: &VaultClient<R>) -> Result<u64, String> {
         if self.sent.is_none() {
@@ -420,6 +442,40 @@ mod tests {
         assert_eq!(on_disk(dir.path())[1], (Event::Settled { next: 1 }, vec![(who.key, 17)]));
         drop((writer, t));
         assert_eq!(Till::open(dir.path()).unwrap().owes(&who.key), 17);
+    }
+
+    #[test]
+    fn competing_settlements_follow_confirmed_boundaries() {
+        for together in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut t = Till::open(dir.path()).unwrap();
+            let root = Task::Root { first: 0, last: 1 };
+            let tree = [Task::Child(0), Task::Child(1), Task::Fold { first: 0, mid: 1, last: 1 }, root];
+            for task in tree {
+                t.hears(Event::Proved { task, by: Some([1; 32]) }, 7).unwrap();
+            }
+            for task in [Task::Alone(0), Task::Alone(1)] {
+                t.hears(Event::Proved { task, by: Some([2; 32]) }, 7).unwrap();
+            }
+            let (mut writer, _wake) = t.recorder(7);
+            writer.roots = true;
+            writer.record(Event::Selected { task: if together { Task::Alone(0) } else { root } }, None).unwrap();
+            writer.record(Event::Settled { next: 2 }, None).unwrap();
+            assert!(t.resolve(|_| Err("history unavailable".into())).is_err());
+            assert_eq!((t.owes(&[1; 32]), t.owes(&[2; 32])), (0, 0));
+            t.journal.lock().unwrap().anew().unwrap();
+            drop((writer, t));
+            let mut t = Till::open(dir.path()).unwrap();
+            t.resolve(|first| {
+                assert_eq!(first, 0);
+                Ok(if together { 2 } else { 1 })
+            }).unwrap();
+            drop(t);
+            let mut t = Till::open(dir.path()).unwrap();
+            t.resolve(|_| panic!("already credited")).unwrap();
+            let amounts = if together { (7 * prover_market::pool(2), 0) } else { (0, 14) };
+            assert_eq!((t.owes(&[1; 32]), t.owes(&[2; 32])), amounts);
+        }
     }
 
     fn log_of(dir: &Path) -> std::path::PathBuf {

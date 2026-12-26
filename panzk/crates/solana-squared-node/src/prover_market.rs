@@ -16,7 +16,7 @@
 //! **What the fees add.** Beside the operator's price, the part of a batch's fees that is for its proving ([`Event::Collected`]) is shared by the same weights over all the proofs that settled it, the committee's
 //! among them: as many whole lamports a unit of work as it has. So no more is paid than was collected, and less than a lamport a unit is left over (`funded_pay_within_fees`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use panzk_zkvm::solana_squared::evidence::Address;
 
@@ -100,6 +100,9 @@ pub enum Event<W> {
     GivenUp { first: u64, last: u64 },
     /// L1 has settled the batches before this one.
     Settled { next: u64 },
+    /// A frontier observed on a network with roots. The payment worker still has
+    /// to read the individual settlements up to it, at the price then offered.
+    Observed { next: u64, price: u64 },
     /// The fees of the batch `seq` have so many lamports for whoever proves it.
     Collected { seq: u64, lamports: u64 },
 }
@@ -111,6 +114,7 @@ impl<W> Event<W> {
             Event::Selected { task } => Event::Selected { task },
             Event::GivenUp { first, last } => Event::GivenUp { first, last },
             Event::Settled { next } => Event::Settled { next },
+            Event::Observed { next, price } => Event::Observed { next, price },
             Event::Collected { seq, lamports } => Event::Collected { seq, lamports },
         }
     }
@@ -183,6 +187,10 @@ impl Event<Option<Address>> {
                 b.push(3);
                 b.extend(next.to_le_bytes());
             }
+            Event::Observed { next, price } => {
+                b.push(5);
+                [next, price].iter().for_each(|n| b.extend(n.to_le_bytes()));
+            }
             Event::Collected { seq, lamports } => {
                 b.push(4);
                 [seq, lamports].iter().for_each(|n| b.extend(n.to_le_bytes()));
@@ -214,6 +222,7 @@ impl Event<Option<Address>> {
             2 => Event::GivenUp { first: take_u64(b)?, last: take_u64(b)? },
             3 => Event::Settled { next: take_u64(b)? },
             4 => Event::Collected { seq: take_u64(b)?, lamports: take_u64(b)? },
+            5 => Event::Observed { next: take_u64(b)?, price: take_u64(b)? },
             _ => return None,
         })
     }
@@ -241,6 +250,7 @@ pub struct Attribution {
     fees: BTreeMap<u64, u64>,
     next: u64,
     selected: Option<Task>,
+    pending: VecDeque<(u64, u64)>,
 }
 
 // What a node kept before it kept a journal of events ([`Attribution::changes`]) was the whole of this at once, and such a
@@ -251,15 +261,29 @@ const ENTRY: usize = 1 + 3 * 8 + 1 + 1 + 32;
 const LEGACY_ENTRY: usize = ENTRY + 7;
 
 impl Attribution {
+    fn observed(&self) -> u64 {
+        self.pending.back().map_or(self.next, |p| p.0)
+    }
+
+    /// A single step has only one boundary. A fresh node with no outstanding
+    /// proofs can also advance immediately, however old the ledger is.
+    pub(crate) fn needs_history(&self, next: u64) -> bool {
+        !self.pending.is_empty() || (next.saturating_sub(self.next) > 1 && self.of.keys().any(|t| t.first() < next))
+    }
+
+    pub(crate) fn pending(&self) -> Option<(u64, u64, u64)> {
+        self.pending.front().map(|&(until, price)| (self.next, until, price))
+    }
+
     /// A proof reconstructed after a restart still belongs to its first prover.
     pub fn proved(&mut self, task: Task, by: Option<Address>) {
-        if task.first() >= self.next {
+        if task.first() >= self.observed() {
             self.of.entry(task).or_insert(by);
         }
     }
 
     fn has(&self, task: Task) -> bool {
-        task.first() < self.next || self.of.contains_key(&task)
+        task.first() < self.observed() || self.of.contains_key(&task)
     }
 
     pub fn selected(&mut self, task: Task) {
@@ -285,23 +309,34 @@ impl Attribution {
             return vec![];
         }
         let mut ways = BTreeMap::new();
-        for &t in self.of.keys() {
-            if t.last() < next && matches!(t, Task::Alone(_) | Task::Root { .. }) {
-                let rank = |x: Task| (self.selected == Some(x), x.last(), matches!(x, Task::Root { .. }));
-                let best = ways.entry(t.first()).or_insert(t);
-                if rank(t) > rank(*best) {
-                    *best = t;
+        // Inside a queued observation the worker supplies one confirmed boundary at a time.
+        // A multi-batch settlement is one root even if someone else submitted it and
+        // this node only has its children or a competing standalone proof.
+        let confirmed = !self.pending.is_empty();
+        if self.pending.front().is_some_and(|p| p.0 == next) {
+            self.pending.pop_front();
+        }
+        if confirmed && next - self.next > 1 {
+            ways.insert(self.next, Task::Root { first: self.next, last: next - 1 });
+        } else {
+            for &t in self.of.keys() {
+                if t.last() < next && matches!(t, Task::Alone(_) | Task::Root { .. }) {
+                    let rank = |x: Task| (self.selected == Some(x), x.last(), matches!(x, Task::Root { .. }));
+                    let best = ways.entry(t.first()).or_insert(t);
+                    if rank(t) > rank(*best) {
+                        *best = t;
+                    }
                 }
             }
+            let mut from = self.next;
+            ways.retain(|&first, t| {
+                if first < from {
+                    return false;
+                }
+                from = t.last() + 1;
+                true
+            });
         }
-        let mut from = self.next;
-        ways.retain(|&first, t| {
-            if first < from {
-                return false;
-            }
-            from = t.last() + 1;
-            true
-        });
         let later = self.fees.split_off(&next);
         let fees = std::mem::replace(&mut self.fees, later);
         // Lamports of the fees a unit of work, for the proofs of the batches `first` to `last` that settled together, and those the committee checked of each.
@@ -355,16 +390,17 @@ impl Attribution {
                 }
             }
             Event::GivenUp { first, last } if self.of.contains_key(&Task::Root { first, last }) => self.given_up(first, last),
+            Event::Observed { next, price } if next > self.observed() => self.pending.push_back((next, price)),
             Event::Settled { next } if next > self.next => return Some(self.settled(next)),
-            Event::Collected { seq, lamports } if seq >= self.next && lamports > 0 && !self.fees.contains_key(&seq) => drop(self.fees.insert(seq, lamports)),
+            Event::Collected { seq, lamports } if seq >= self.observed() && lamports > 0 && !self.fees.contains_key(&seq) => drop(self.fees.insert(seq, lamports)),
             _ => return None,
         }
         Some(vec![])
     }
 
-    /// The proofs it knows the makers of, and the batches it knows the fees of.
+    /// Outstanding proof makers, batch fees and observations waiting for history.
     pub(crate) fn len(&self) -> usize {
-        self.of.len() + self.fees.len()
+        self.of.len() + self.fees.len() + self.pending.len()
     }
 
     /// The events by which one that has heard nothing becomes this one: as many as [`Self::len`], and two more at most.
@@ -372,7 +408,8 @@ impl Attribution {
         let settled = (self.next > 0).then_some(Event::Settled { next: self.next });
         let proved = self.of.iter().map(|(&task, &by)| Event::Proved { by, task });
         let fees = self.fees.iter().map(|(&seq, &lamports)| Event::Collected { seq, lamports });
-        settled.into_iter().chain(fees).chain(proved).chain(self.selected.map(|task| Event::Selected { task }))
+        let pending = self.pending.iter().map(|&(next, price)| Event::Observed { next, price });
+        settled.into_iter().chain(fees).chain(proved).chain(self.selected.map(|task| Event::Selected { task })).chain(pending)
     }
 
     /// The snapshot that a node wrote which kept no journal.
@@ -637,6 +674,14 @@ mod tests {
             let mut singles = a.clone();
             singles.apply(Event::Selected { task: Task::Alone(0) });
             assert_eq!(work(journaled(&singles).settled(2)), [paid(4, 1), paid(5, 1)]);
+            // The other producer can win either race. Replay the same jump in both cases.
+            let mut one = singles.clone();
+            one.apply(Event::Observed { next: 2, price: 1 });
+            assert_eq!(work(journaled(&one).settled(2)), tree);
+            let mut two = a.clone();
+            two.apply(Event::Observed { next: 2, price: 1 });
+            assert_eq!(work(two.settled(1)), [paid(4, 1)]);
+            assert_eq!(work(journaled(&two).settled(2)), [paid(5, 1)]);
             a.apply(Event::GivenUp { first: 0, last: 1 });
             assert_eq!(work(journaled(&a).settled(2)), [paid(4, 1), paid(5, 1)]);
 

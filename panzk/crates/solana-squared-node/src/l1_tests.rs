@@ -229,6 +229,11 @@ fn a_committee_vault_over_http() {
     let records = [(vault::DEPOSIT_SEED, 0), (vault::DEPOSIT_SEED, 1), (vault::BATCH_SEED, 0)].map(|(seed, i)| l.record(seed, i));
     assert!(l.rpc.accounts(&records).unwrap().iter().all(|r| r.as_ref().is_none_or(|r| r.lamports == 0)));
 
+    // Claims and refusals also name the record. Only the confirmed settlement
+    // gives its end, still readable after the last claim closed the record.
+    assert_eq!(l.settlement_end(0).unwrap(), 1);
+    assert!(l.settlement_end(1).is_err());
+
     // A batch that is late ends no vault.
     l.warp_slots_rpc(n.manifest.lease_slots + 1).unwrap();
     refused(l.execute_action(&L1Action::WindOut), at(STATE, 583));

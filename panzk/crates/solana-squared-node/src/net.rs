@@ -2131,7 +2131,8 @@ async fn start_daemon(
     let (checks_tx, checks_rx) = std_mpsc::channel::<(u64, Checks)>();
     let (recorder, payments) = if (provers.any || !provers.keys.is_empty()) && cfg.prover_lamports > 0 {
         let till = crate::till::Till::open(&cfg.wal_dir.join("provers"))?;
-        let (writer, wake) = till.recorder(cfg.prover_lamports);
+        let (mut writer, wake) = till.recorder(cfg.prover_lamports);
+        writer.roots = manifest.custody.is_none() && manifest.execution.takes_roots();
         (Some(writer), Some((till, wake)))
     } else {
         (None, None)
@@ -2253,9 +2254,14 @@ async fn start_daemon(
     if let Some((till, wake)) = payments {
         let (payer, m) = (cfg.payer_key_file.clone(), manifest.clone());
         thread("ssq-till", &ended_tx, move || {
-            let mut client = None;
+            let mut client: Option<SolanaRpcL1Client> = None;
             till.payments(&wake, role.as_str(), |till| match &client {
-                Some(l1) => till.pay(l1),
+                Some(l1) => {
+                    if let Err(e) = till.resolve(|first| l1.settlement_end(first)) {
+                        eprintln!("[{}] waiting for settlement history: {e}", role.as_str());
+                    }
+                    till.pay(l1)
+                }
                 None => SolanaRpcL1Client::from_manifest(&m, payer.as_deref(), None).map(|l1| {
                     client = Some(l1);
                     0
