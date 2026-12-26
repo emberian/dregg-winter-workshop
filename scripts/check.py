@@ -1194,9 +1194,10 @@ def rust_loop():
         try:
             c = fetch()
             now = (c, (W / "extra").stat().st_mtime, (I.LOOP / "emitted.json").stat().st_mtime)
-            if now == done:
+            if now == done or heard_of() and time.time() - STATE.get("rust_at", 0) < 1200:      # on hbox once in 20 minutes: what is asked here needs hbox itself, and a red goes on at the tip
                 time.sleep(10)
                 continue
+            STATE["rust_at"] = time.time()
             I.checkout(src, c)
             artifacts(src)
             rc, s, lg = step("rust-lib", "cargo check --locked --workspace --lib --keep-going", src, 24, 3600, weight=2000)
@@ -1367,10 +1368,10 @@ def heard_of():
 
 
 def built_there():
-    """The Lean projects that the desk's second machine has built, while questions wait here: hbox does not build those beside them (one takes up to
-    48 GB, for which the questions stand in line). None when nothing waits, or when that machine has not been heard of for ten minutes (push)."""
+    """The Lean projects that another machine of the desk has built: hbox, which is for what it alone can do, does not build those (one takes up to
+    48 GB). None when no such machine has been heard of for ten minutes (push)."""
     with contextlib.suppress(OSError, ValueError, KeyError):
-        if (known := heard_of()) and any("born" in r and not r.get("began") and not r.get("leader") for w in VIEWS.parent.iterdir() for _, r in running(w)):
+        if known := heard_of():
             return {p for f in known for p in json.loads(f.read_text())["lean"]}
     return set()
 
@@ -1637,6 +1638,8 @@ def choose(req):
         return "hbox"
     wait, others, _, h = said[0]
     if wait == 0 and (ours(h) or req.get("moving")):          # at once there, whatever place it has here
+        return h
+    if ours(h) and wait <= 600 and not req.get("moving"):     # hbox is for what it alone can do: ten minutes of waiting there are better than a check here
         return h
     if req.get("moving") or a and a["mine"]:
         return "hbox"
