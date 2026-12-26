@@ -207,6 +207,17 @@ fn exit_of(net: &Net, mark: u64, n: u64, lamports: u64) -> Crossing {
 }
 
 #[test]
+fn entries_only_vault_refuses_account_departure_without_advancing_the_queue() {
+    let mut net = Net::new();
+    net.mover().unwrap();
+    net.vault_put(v::V_ENTRIES, &[1]);
+    let before = net.get(&net.vault);
+    refused(net.leave(), STATE);
+    assert_eq!(net.get(&net.vault), before);
+    assert_eq!(net.get(&COUNTER).data, net.at_count(3));
+}
+
+#[test]
 fn down_and_home_with_what_it_became() {
     let mut net = Net::new();
     let before = net.get(&net.vault).lamports;

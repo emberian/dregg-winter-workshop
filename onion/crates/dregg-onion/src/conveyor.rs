@@ -1420,7 +1420,7 @@ impl ConveyorEntryBatcher {
     fn ingest_packet_in_window(&mut self, min_allowed: u64, pkt: &mut ForwardPacket) -> Result<u32, ConveyorError> {
         let mut wire = pkt.to_wire();
         let (next_hop, _) = self.ingest_in_window(pkt.tick_id, min_allowed, &mut wire)?;
-        *pkt = ForwardPacket::from_wire(&wire)?;
+        pkt.update_from_hop(&wire);
         Ok(next_hop)
     }
 
@@ -1530,14 +1530,16 @@ impl ConveyorEntryBatcher {
     ) -> Result<Vec<ForwardPacket>, ConveyorError> {
         let _ = self.check_tick_window(batch_tick_id)?;
         let mut accepted = Vec::with_capacity(packets.len().min(self.batch_size));
-        for pkt in packets {
+        let mut wire = Vec::new();
+        for mut pkt in packets {
             if accepted.len() >= self.batch_size {
                 self.malformed_rejected += 1;
                 continue;
             }
-            let mut wire = pkt.to_wire();
+            pkt.write_wire(&mut wire);
             if self.ingest_batch_wire(batch_tick_id, &mut wire).is_ok() {
-                accepted.push(ForwardPacket::from_wire(&wire)?);
+                pkt.update_from_hop(&wire);
+                accepted.push(pkt);
             }
         }
         Ok(accepted)
@@ -2395,7 +2397,6 @@ impl LiveTcpConveyor {
             let _ = sin.set_nodelay(true);
             let Ok(mut sout) = TcpStream::connect(addr_w) else { return };
             let _ = sout.set_nodelay(true);
-            let mut raw = vec![0u8; fwd_wire_len];
             let mut seen = TickDedupSet::with_capacity(batch_size);
             let mut bwd_seen = TickDedupSet::with_capacity(batch_size);
             let mut r3_bwd_cursor = 0usize;
@@ -2428,24 +2429,20 @@ impl LiveTcpConveyor {
                     }
                 };
 
+                // Keep the batch barrier, but send from each unwrapped frame's own payload.
                 let mut unwrapped = Vec::with_capacity(batch_size);
                 for _ in 0..batch_size {
+                    let mut raw = vec![0u8; fwd_wire_len];
                     if sin.read_exact(&mut raw).is_err() {
                         return;
                     }
-                    if stale_batch {
+                    if stale_batch || wire_tick(&raw) != Ok(batch_tick_id)
+                        || r3.process_forward_wire(&mut raw, &mut seen).is_err()
+                    {
                         r3_drop_ctr.fetch_add(1, Ordering::Relaxed);
-                        unwrapped.push(pack_opaque_cover_cell(class));
-                        continue;
+                        OsRng.fill_bytes(&mut raw[FWD_WIRE_HDR_LEN..]);
                     }
-                    let ok = wire_tick(&raw) == Ok(batch_tick_id) && r3.process_forward_wire(&mut raw, &mut seen).is_ok();
-                    let cell = if ok {
-                        raw[FWD_WIRE_HDR_LEN..].to_vec()
-                    } else {
-                        r3_drop_ctr.fetch_add(1, Ordering::Relaxed);
-                        pack_opaque_cover_cell(class)
-                    };
-                    unwrapped.push(cell);
+                    unwrapped.push(raw);
                 }
                 if future_or_oob {
                     let cover_replies: Vec<BackwardPacket> = (0..batch_size)
@@ -2459,8 +2456,8 @@ impl LiveTcpConveyor {
                 if sout.write_all(&tick_hdr).is_err() {
                     break;
                 }
-                for cell in &unwrapped {
-                    if sout.write_all(cell).is_err() {
+                for frame in unwrapped {
+                    if sout.write_all(&frame[FWD_WIRE_HDR_LEN..]).is_err() {
                         return;
                     }
                 }
@@ -3295,11 +3292,7 @@ impl TcpConveyorClient {
                 });
             }
         }
-        self.stream.write_all(&tick_id.to_le_bytes())?;
-        self.stream.write_all(&(frames.len() as u32).to_le_bytes())?;
-        for f in frames {
-            self.stream.write_all(&f.to_wire())?;
-        }
+        write_fwd_batch(&mut self.stream, tick_id, frames)?;
         read_client_bwd_response(
             &mut self.stream,
             self.batch_size.max(256),
@@ -3308,15 +3301,50 @@ impl TcpConveyorClient {
     }
 }
 
-fn write_bwd_batch(w: &mut impl Write, packets: &[BackwardPacket]) -> io::Result<()> {
-    w.write_all(&(packets.len() as u32).to_le_bytes())?;
-    let mut wire = Vec::new();
-    for p in packets {
-        p.write_wire_into(&mut wire);
-        w.write_all(&(wire.len() as u32).to_le_bytes())?;
-        w.write_all(&wire)?;
+fn wire_count(len: usize) -> io::Result<[u8; 4]> {
+    u32::try_from(len).map(u32::to_le_bytes)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "wire length exceeds u32"))
+}
+
+fn write_fwd_batch(w: &mut impl Write, tick: u64, frames: &[ForwardPacket]) -> io::Result<()> {
+    let count = wire_count(frames.len())?;
+    w.write_all(&tick.to_le_bytes())?;
+    w.write_all(&count)?;
+    let mut header = Vec::new();
+    for f in frames {
+        f.write_header(&mut header);
+        w.write_all(&header)?;
+        w.write_all(&f.payload)?;
     }
     Ok(())
+}
+
+fn write_bwd_batch(w: &mut impl Write, packets: &[BackwardPacket]) -> io::Result<()> {
+    w.write_all(&wire_count(packets.len())?)?;
+    let mut header = Vec::new();
+    for p in packets {
+        p.write_header(&mut header);
+        w.write_all(&wire_count(header.len() + p.payload.len())?)?;
+        w.write_all(&header)?;
+        w.write_all(&p.payload)?;
+    }
+    Ok(())
+}
+
+// Both callers check their length cap first. Read the declared bytes even for a
+// short header, so a truncated stream still reports an I/O error before framing.
+fn read_bwd_packet<E: From<io::Error>>(
+    r: &mut impl Read,
+    len: usize,
+    invalid: impl FnOnce(HornetError) -> E,
+) -> Result<BackwardPacket, E> {
+    let mut header = [0; BWD_WIRE_HDR_LEN];
+    let used = len.min(header.len());
+    r.read_exact(&mut header[..used])?;
+    let mut packet = BackwardPacket::from_wire(&header[..used]).map_err(invalid)?;
+    packet.payload.resize(len - used, 0);
+    r.read_exact(&mut packet.payload)?;
+    Ok(packet)
 }
 
 fn write_client_stale_tick(w: &mut impl Write, tick: u64, current_tick: u64) -> io::Result<()> {
@@ -3352,7 +3380,6 @@ fn read_bwd_batch(
         ));
     }
     let mut out = Vec::with_capacity(count);
-    let mut wire = Vec::new();
     for _ in 0..count {
         let mut l_buf = [0u8; 4];
         r.read_exact(&mut l_buf)?;
@@ -3363,11 +3390,7 @@ fn read_bwd_batch(
                 "backward packet wire length exceeds limit",
             ));
         }
-        wire.resize(len, 0);
-        r.read_exact(&mut wire)?;
-        let pkt = BackwardPacket::from_wire(&wire)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-        out.push(pkt);
+        out.push(read_bwd_packet(r, len, |e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?);
     }
     Ok(out)
 }
@@ -3417,7 +3440,6 @@ fn read_client_bwd_response(
     }
     let mut wire_bytes = 4usize;
     let mut out = Vec::with_capacity(count);
-    let mut wire = Vec::new();
     for _ in 0..count {
         let mut l_buf = [0u8; 4];
         r.read_exact(&mut l_buf)?;
@@ -3428,11 +3450,8 @@ fn read_client_bwd_response(
                 want: max_wire_len,
             });
         }
-        wire.resize(len, 0);
-        r.read_exact(&mut wire)?;
+        out.push(read_bwd_packet(r, len, ConveyorError::Hornet)?);
         wire_bytes = wire_bytes.saturating_add(4).saturating_add(len);
-        let pkt = BackwardPacket::from_wire(&wire)?;
-        out.push(pkt);
     }
     Ok((out, wire_bytes))
 }
@@ -3448,6 +3467,77 @@ mod tests {
     use dregg_id::ed448::Ed448SigningKey;
     use dsig_mldsa::{ml_dsa_keygen_from_seed, MlDsaLevel};
     use std::sync::Barrier;
+
+    #[test]
+    fn conveyor_streams_payloads_directly_and_preserves_the_wire() {
+        struct Sink<'a> {
+            payload: &'a [u8],
+            direct: bool,
+            wire: Vec<u8>,
+        }
+        impl Write for Sink<'_> {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.direct |= std::ptr::eq(buf, self.payload);
+                let n = buf.len().min(4093);
+                self.wire.extend_from_slice(&buf[..n]);
+                Ok(n)
+            }
+            fn flush(&mut self) -> io::Result<()> { Ok(()) }
+        }
+        struct Fragmented<'a>(&'a [u8], bool);
+        impl Read for Fragmented<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.1 = !self.1;
+                if self.1 { return Err(io::ErrorKind::Interrupted.into()); }
+                let n = buf.len().min(509);
+                self.0.read(&mut buf[..n])
+            }
+        }
+        for class in [CellClass::Small4KiB, CellClass::Stream40KiB, CellClass::Large64KiB, CellClass::Stamped512KiB] {
+            let b = build_random_cover_backward(17, 7, class);
+            let f = ForwardPacket {
+                tick_id: 17, cohort_id: 7, iv: [3; 12],
+                ahdr: [4; crate::hornet::FWD_AHDR_LEN], payload: vec![5; class.payload_bytes()],
+            };
+            let mut sink = Sink { payload: &f.payload, direct: false, wire: vec![] };
+            write_fwd_batch(&mut sink, 17, std::slice::from_ref(&f)).unwrap();
+            assert!(sink.direct);
+            assert_eq!(&sink.wire[..8], &17u64.to_le_bytes());
+            assert_eq!(&sink.wire[8..12], &1u32.to_le_bytes());
+            assert_eq!(&sink.wire[12..], f.to_wire());
+            let mut sink = Sink { payload: &b.payload, direct: false, wire: vec![] };
+            write_bwd_batch(&mut sink, std::slice::from_ref(&b)).unwrap();
+            assert!(sink.direct);
+            assert_eq!(sink.wire.len(), 8 + class.backward_wire_bytes());
+            assert_eq!(&sink.wire[8..], b.to_wire());
+            let (read, bytes) = read_client_bwd_response(&mut Fragmented(&sink.wire, false), 1, MAX_BWD_WIRE_BYTES).unwrap();
+            assert_eq!(bytes, sink.wire.len());
+            assert_eq!(read, [b]);
+        }
+    }
+
+    #[test]
+    fn backward_lengths_and_statuses_remain_distinct() {
+        let mut wire = 1u32.to_le_bytes().to_vec();
+        wire.extend_from_slice(&2u32.to_le_bytes());
+        wire.push(0);
+        let read = |wire: &[u8]| read_client_bwd_response(&mut &wire[..], 1, MAX_BWD_WIRE_BYTES);
+        assert_eq!(read_bwd_batch(&mut wire.as_slice(), 1, MAX_BWD_WIRE_BYTES).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+        wire.push(0);
+        assert_eq!(read(&wire), Err(ConveyorError::Hornet(HornetError::TruncatedWirePacket { have: 2, min: BWD_WIRE_HDR_LEN })));
+        assert_eq!(read_bwd_batch(&mut wire.as_slice(), 1, MAX_BWD_WIRE_BYTES).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        wire[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(matches!(read(&wire), Err(ConveyorError::BadCellLength { .. })));
+        wire.clear();
+        write_client_stale_tick(&mut wire, 7, 9).unwrap();
+        assert_eq!(read(&wire), Err(ConveyorError::StaleTick { tick: 7, current_tick: 9 }));
+        wire.clear();
+        write_client_epoch_closed(&mut wire, 7, 6).unwrap();
+        assert_eq!(read(&wire), Err(ConveyorError::EpochClosed { tick: 7, t_end: 6 }));
+        wire.clear();
+        write_client_refused(&mut wire, BWD_SENTINEL_UNAUTHENTICATED, 7).unwrap();
+        assert_eq!(read(&wire), Err(ConveyorError::Unauthenticated { tick: 7 }));
+    }
 
     #[test]
     fn backward_batch_reuses_storage_across_cell_sizes() {

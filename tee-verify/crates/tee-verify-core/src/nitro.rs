@@ -54,9 +54,10 @@ const COSE_ALG_ES384: i128 = -35;
 /// RFC 9052 CBOR tag for `COSE_Sign1`.
 const CBOR_TAG_COSE_SIGN1: u64 = 18;
 
-/// Maximum `user_data` length permitted by the Nitro NSM specification.
-pub const NITRO_MAX_USER_DATA_LEN: usize = 1024;
-/// Maximum `nonce` / `public_key` length permitted by the Nitro NSM specification.
+/// AWS NSM attestation process §3.2.2 limits both user data and nonce to 512 bytes.
+pub const NITRO_MAX_USER_DATA_LEN: usize = 512;
+pub const NITRO_MAX_NONCE_LEN: usize = 512;
+/// Maximum present public key or DER certificate length.
 pub const NITRO_MAX_FIELD_LEN: usize = 1024;
 /// Maximum serialized Nitro `COSE_Sign1` document size accepted (DoS guard before CBOR decode).
 pub const MAX_NITRO_DOC_BYTES: usize = 64 * 1024;
@@ -108,6 +109,41 @@ struct AttDocWire {
     user_data: Option<ByteBuf>,
     #[serde(default)]
     nonce: Option<ByteBuf>,
+}
+
+impl AttDocWire {
+    fn validate_fields(&self) -> Result<(), NitroError> {
+        if self.module_id.is_empty() || self.timestamp == 0 {
+            return Err(NitroError::PayloadParse("empty module ID or zero timestamp".into()));
+        }
+        for (&idx, pcr) in &self.pcrs {
+            if idx >= 32 {
+                return Err(NitroError::PayloadParse(format!("invalid PCR index {idx}")));
+            }
+            if idx < 3 && pcr.len() != 48 {
+                return Err(NitroError::BadPcrLength { index: idx, len: pcr.len() });
+            }
+            if !matches!(pcr.len(), 32 | 48 | 64) {
+                return Err(NitroError::PayloadParse(format!("invalid PCR{idx} length {}", pcr.len())));
+            }
+        }
+        let valid = 1..=NITRO_MAX_FIELD_LEN;
+        if !valid.contains(&self.certificate.len()) || self.cabundle.iter().any(|c| !valid.contains(&c.len())) {
+            return Err(NitroError::PayloadParse("invalid certificate length".into()));
+        }
+        if self.public_key.as_ref().is_some_and(|k| !valid.contains(&k.len())) {
+            return Err(NitroError::PayloadParse("invalid public_key length".into()));
+        }
+        if self.nonce.as_ref().is_some_and(|n| n.len() > NITRO_MAX_NONCE_LEN) {
+            return Err(NitroError::PayloadParse("nonce exceeds 512 bytes".into()));
+        }
+        if let Some(data) = &self.user_data {
+            if data.len() > NITRO_MAX_USER_DATA_LEN {
+                return Err(NitroError::UserDataTooLong(data.len()));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Verified AWS Nitro Enclaves attestation document claims.
@@ -305,6 +341,7 @@ fn verify_nitro_inner(
     if doc.digest != "SHA384" {
         return Err(NitroError::UnsupportedDigest(doc.digest));
     }
+    doc.validate_fields()?;
 
     if let Some(VerifyTime {
         now_unix,
@@ -377,30 +414,9 @@ fn verify_nitro_inner(
     let pcr2 = get_pcr(2)?;
     let folded_measurement = fold_pcrs(&pcr0, &pcr1, &pcr2);
 
-    let user_data = doc.user_data.map(|u| u.into_vec());
-    if let Some(ref ud) = user_data {
-        if ud.len() > NITRO_MAX_USER_DATA_LEN {
-            return Err(NitroError::UserDataTooLong(ud.len()));
-        }
-    }
-    let nonce = doc.nonce.map(|n| n.into_vec());
-    if let Some(ref n) = nonce {
-        if n.len() > NITRO_MAX_FIELD_LEN {
-            return Err(NitroError::PayloadParse(format!(
-                "nonce length {} exceeds maximum {NITRO_MAX_FIELD_LEN}",
-                n.len()
-            )));
-        }
-    }
-    let public_key = doc.public_key.map(|p| p.into_vec());
-    if let Some(ref pk) = public_key {
-        if pk.len() > NITRO_MAX_FIELD_LEN {
-            return Err(NitroError::PayloadParse(format!(
-                "public_key length {} exceeds maximum {NITRO_MAX_FIELD_LEN}",
-                pk.len()
-            )));
-        }
-    }
+    let user_data = doc.user_data.map(ByteBuf::into_vec);
+    let nonce = doc.nonce.map(ByteBuf::into_vec);
+    let public_key = doc.public_key.map(ByteBuf::into_vec);
     let pcrs = doc
         .pcrs
         .into_iter()
@@ -506,6 +522,37 @@ mod tests {
 
     const DOC_MS: u64 = 1_700_000_000_000;
     const DOC_S: i64 = (DOC_MS / 1000) as i64;
+
+    #[test]
+    fn nitro_checks_all_pcr_indices_and_optional_field_boundaries() {
+        let bytes = |n| ByteBuf::from(vec![1; n]);
+        let base = || AttDocWire {
+            module_id: "test".into(), digest: "SHA384".into(), timestamp: DOC_MS,
+            pcrs: (0..3).map(|i| (i, bytes(48))).collect(),
+            certificate: bytes(1), cabundle: vec![bytes(1024)],
+            user_data: None, nonce: None, public_key: None,
+        };
+        let mut doc = base();
+        doc.module_id.clear();
+        assert!(doc.validate_fields().is_err());
+        assert!(AttDocWire { timestamp: 0, ..base() }.validate_fields().is_err());
+        for i in [0, 1, 2, 3, 31, 32] {
+            for len in [0, 32, 47, 48, 64, 65] {
+                let mut doc = base();
+                doc.pcrs.insert(i, bytes(len));
+                let valid = if i < 3 { len == 48 } else { i < 32 && matches!(len, 32 | 48 | 64) };
+                assert_eq!(doc.validate_fields().is_ok(), valid, "PCR{i} length {len}");
+            }
+        }
+        for n in [0, 1, 512, 513, 1024, 1025] {
+            let valid = (1..=1024).contains(&n);
+            assert_eq!(AttDocWire { public_key: Some(bytes(n)), ..base() }.validate_fields().is_ok(), valid);
+            assert_eq!(AttDocWire { certificate: bytes(n), ..base() }.validate_fields().is_ok(), valid);
+            assert_eq!(AttDocWire { cabundle: vec![bytes(n)], ..base() }.validate_fields().is_ok(), valid);
+            assert_eq!(AttDocWire { nonce: Some(bytes(n)), ..base() }.validate_fields().is_ok(), n <= 512);
+            assert_eq!(AttDocWire { user_data: Some(bytes(n)), ..base() }.validate_fields().is_ok(), n <= 512);
+        }
+    }
 
     #[test]
     fn pinned_nitro_root_fingerprint_matches_embedded_pem() {

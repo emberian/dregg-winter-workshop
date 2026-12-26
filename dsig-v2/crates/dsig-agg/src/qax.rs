@@ -225,29 +225,33 @@ pub fn digest(p: &Params, seed: &[u8], root: &[u8], msg: &[u8], counter: u32, t:
 
 /// Digit `j < v` of a digest read as a little-endian number, base `w` (`digits`).
 pub fn digits(p: &Params, d: &[u8; 32]) -> Vec<usize> {
-    (0..p.v)
-        .map(|j| {
-            let bit = j * p.log_w as usize;
-            (0..p.log_w as usize).filter(|&k| bit + k < 256 && (d[(bit + k) / 8] >> ((bit + k) % 8)) & 1 == 1).map(|k| 1 << k).sum()
-        })
-        .collect()
+    digit_iter(p, d).collect()
+}
+
+fn digit_iter<'a>(p: &'a Params, d: &'a [u8; 32]) -> impl Iterator<Item = usize> + 'a {
+    (0..p.v).map(move |j| {
+        let bit = j * p.log_w as usize;
+        (0..p.log_w as usize).filter(|&k| bit + k < 256 && (d[(bit + k) / 8] >> ((bit + k) % 8)) & 1 == 1).map(|k| 1 << k).sum()
+    })
 }
 
 /// Chain `j` of `leaf` from position `pos` for `k` steps (`chain`).
-fn chain(p: &Params, seed: &[u8], leaf: u128, j: usize, pos: usize, k: usize, x: &[u8], t: &mut impl KeccakTrace) -> Vec<u8> {
-    let mut x = x.to_vec();
+fn chain(p: &Params, seed: &[u8], leaf: u128, j: usize, pos: usize, k: usize, x: &mut [u8], t: &mut impl KeccakTrace) {
     for i in pos..pos + k {
-        x = th(p, seed, &adrs(ROLE_CHAIN, leaf, j as u128, i as u128), &x, t);
+        let a = adrs(ROLE_CHAIN, leaf, j as u128, i as u128);
+        let next = p.hash.eval(&[seed, &a, x], t);
+        x.copy_from_slice(&next[..p.n]);
     }
-    x
 }
 
 /// The root a leaf value and its path reach (`climb` from level 0).
-fn climb(p: &Params, seed: &[u8], leaf: u128, node: Vec<u8>, path: &[&[u8]], t: &mut impl KeccakTrace) -> Vec<u8> {
+fn climb<'a>(p: &Params, seed: &[u8], leaf: u128, node: Vec<u8>, path: impl Iterator<Item = &'a [u8]>, t: &mut impl KeccakTrace) -> Vec<u8> {
     let (mut idx, mut node) = (leaf, node);
-    for (lvl, sib) in path.iter().enumerate() {
+    for (lvl, sib) in path.enumerate() {
         let a = adrs(ROLE_NODE, lvl as u128, idx / 2, 0);
-        node = if idx % 2 == 0 { th(p, seed, &a, &[&node[..], sib].concat(), t) } else { th(p, seed, &a, &[*sib, &node[..]].concat(), t) };
+        let (left, right) = if idx % 2 == 0 { (node.as_slice(), sib) } else { (sib, node.as_slice()) };
+        let next = p.hash.eval(&[seed, &a, left, right], t);
+        node.copy_from_slice(&next[..p.n]);
         idx /= 2;
     }
     node
@@ -279,9 +283,9 @@ fn verify_opened(p: &Params, ks: &Kinds, msg: &[u8], key: &[u8], sig: &[u8], t: 
         if msg.len() != 9 || counter != 0 || sig.len() != p.zero_bit_sig_bytes() {
             return None;
         }
-        let path: Vec<&[u8]> = body[n..].chunks_exact(n).collect();
+        let path = body[n..].chunks_exact(n);
         let node = th(p, seed, &adrs(ROLE_ZERO, leaf, 0, 0), &body[..n], t);
-        (climb(p, seed, leaf, node, &path, t) == root).then_some(None)
+        (climb(p, seed, leaf, node, path, t) == root).then_some(None)
     } else {
         if sig.len() != p.full_sig_bytes() {
             return None;
@@ -293,11 +297,12 @@ fn verify_opened(p: &Params, ks: &Kinds, msg: &[u8], key: &[u8], sig: &[u8], t: 
         }
         let mut ends = Vec::with_capacity(p.v * n);
         for (j, (&x, val)) in ds.iter().zip(body.chunks_exact(n)).enumerate() {
-            ends.extend(chain(p, seed, leaf, j, x, p.w() - 1 - x, val, t));
+            ends.extend_from_slice(val);
+            chain(p, seed, leaf, j, x, p.w() - 1 - x, &mut ends[j * n..], t);
         }
         let node = th(p, seed, &adrs(ROLE_LEAF, leaf, 0, 0), &ends, t);
-        let path: Vec<&[u8]> = body[p.v * n..].chunks_exact(n).collect();
-        (climb(p, seed, leaf, node, &path, t) == root).then_some(Some(d))
+        let path = body[p.v * n..].chunks_exact(n);
+        (climb(p, seed, leaf, node, path, t) == root).then_some(Some(d))
     }
 }
 
@@ -343,7 +348,12 @@ impl KeyPair {
         if kind < 64 && self.kinds.is_zero_bit(kind as u64) {
             th(p, &self.seed, &adrs(ROLE_ZERO, leaf, 0, 0), &self.secret(leaf, 0), &mut ())
         } else {
-            let ends: Vec<u8> = (0..p.v).flat_map(|j| chain(p, &self.seed, leaf, j, 0, p.w() - 1, &self.secret(leaf, j), &mut ())).collect();
+            let mut ends = Vec::with_capacity(p.v * p.n);
+            for j in 0..p.v {
+                let mut x = self.secret(leaf, j);
+                chain(p, &self.seed, leaf, j, 0, p.w() - 1, &mut x, &mut ());
+                ends.extend_from_slice(&x);
+            }
             th(p, &self.seed, &adrs(ROLE_LEAF, leaf, 0, 0), &ends, &mut ())
         }
     }
@@ -358,7 +368,10 @@ impl KeyPair {
             let parents = below
                 .chunks_exact(2)
                 .enumerate()
-                .map(|(i, ab)| th(p, &self.seed, &adrs(ROLE_NODE, lvl as u128, i as u128, 0), &[&ab[0][..], &ab[1][..]].concat(), &mut ()))
+                .map(|(i, ab)| {
+                    let a = adrs(ROLE_NODE, lvl as u128, i as u128, 0);
+                    p.hash.eval(&[&self.seed, &a, &ab[0], &ab[1]], &mut ())[..p.n].to_vec()
+                })
                 .collect();
             levels.push(parents);
         }
@@ -379,15 +392,21 @@ impl KeyPair {
     /// The epoch key of a tree whose leaf `leaf` is this key pair's and whose path is `path`:
     /// the root `leaf_value(leaf)` climbs to.
     pub fn key_with_path(&self, leaf: u128, path: &[Vec<u8>]) -> Vec<u8> {
-        let refs: Vec<&[u8]> = path.iter().map(Vec::as_slice).collect();
-        let root = climb(&self.params, &self.seed, leaf, self.leaf_value(leaf), &refs, &mut ());
+        let root = climb(&self.params, &self.seed, leaf, self.leaf_value(leaf), path.iter().map(Vec::as_slice), &mut ());
         [&self.seed[..], &root].concat()
     }
 
     /// The first counter below `bound` whose digest has the target digit sum (`grind`).
     pub fn grind(&self, root: &[u8], msg: &[u8], bound: u64) -> Option<u32> {
+        self.grind_digest(root, msg, bound).map(|(c, _)| c)
+    }
+
+    fn grind_digest(&self, root: &[u8], msg: &[u8], bound: u64) -> Option<(u32, [u8; 32])> {
         let p = &self.params;
-        (0..bound.min(1 << 32)).map(|c| c as u32).find(|&c| digits(p, &digest(p, &self.seed, root, msg, c, &mut ())).iter().sum::<usize>() == p.target)
+        (0..bound.min(1 << 32)).map(|c| c as u32).find_map(|c| {
+            let d = digest(p, &self.seed, root, msg, c, &mut ());
+            (digit_iter(p, &d).try_fold(p.target, usize::checked_sub) == Some(0)).then_some((c, d))
+        })
     }
 
     /// The signature of a vote of `kind` at `slot` on `payload`, authenticated by `path` under
@@ -401,10 +420,17 @@ impl KeyPair {
             return Some([&le32(leaf)[..], &le32(0), &self.secret(leaf, 0), &path].concat());
         }
         let msg = message(kind, slot, payload);
-        let c = self.grind(root, &msg, bound)?;
-        let ds = digits(p, &digest(p, &self.seed, root, &msg, c, &mut ()));
-        let vals: Vec<u8> = ds.iter().enumerate().flat_map(|(j, &x)| chain(p, &self.seed, leaf, j, 0, x, &self.secret(leaf, j), &mut ())).collect();
-        Some([&le32(leaf)[..], &c.to_le_bytes(), &vals, &path].concat())
+        let (c, d) = self.grind_digest(root, &msg, bound)?;
+        let mut sig = Vec::with_capacity(p.full_sig_bytes());
+        sig.extend_from_slice(&le32(leaf));
+        sig.extend_from_slice(&c.to_le_bytes());
+        for (j, steps) in digit_iter(p, &d).enumerate() {
+            let mut x = self.secret(leaf, j);
+            chain(p, &self.seed, leaf, j, 0, steps, &mut x, &mut ());
+            sig.extend_from_slice(&x);
+        }
+        sig.extend_from_slice(&path);
+        Some(sig)
     }
 
     /// `Solana.QAx.sign`: the signature under the whole tree's key.
@@ -611,7 +637,7 @@ impl CertStatement {
     pub fn to_bytes(&self) -> Vec<u8> {
         let p = &self.params;
         let bit_bytes = self.bits.len().div_ceil(8);
-        let mut out = Vec::with_capacity(8 + 1 + 5 * 4 + 5 * 8 + 1 + 4 + self.payload.len() + 4 + bit_bytes + 32);
+        let mut out = Vec::with_capacity(8 + 1 + 5 * 4 + 6 * 8 + 1 + 4 + self.payload.len() + 4 + bit_bytes + 32);
         out.extend_from_slice(b"QAXSTMT1");
         out.push(match p.hash {
             Hash::Keccak256 => 0,
@@ -627,13 +653,13 @@ impl CertStatement {
         out.extend_from_slice(&(self.payload.len() as u32).to_le_bytes());
         out.extend_from_slice(&self.payload);
         out.extend_from_slice(&(self.bits.len() as u32).to_le_bytes());
-        let mut packed = vec![0u8; bit_bytes];
+        let start = out.len();
+        out.resize(start + bit_bytes, 0);
         for (i, &b) in self.bits.iter().enumerate() {
             if b {
-                packed[i / 8] |= 1u8 << (i % 8);
+                out[start + i / 8] |= 1u8 << (i % 8);
             }
         }
-        out.extend_from_slice(&packed);
         out.extend_from_slice(&self.roster);
         out.extend_from_slice(&self.num.to_le_bytes());
         out.extend_from_slice(&self.den.to_le_bytes());
@@ -716,7 +742,14 @@ impl CertStatement {
             return Err(CertError::Bitmap);
         }
         let (signed, total) = roster.tally(&self.bits);
-        if total == 0 || u128::from(self.num) * total > u128::from(self.den) * signed {
+        // Compare exact 192-bit products as (high 128 bits, low 64 bits).
+        let scaled = |stake: u128, factor: u64| {
+            let factor = u128::from(factor);
+            let low = u128::from(stake as u64) * factor;
+            let high = (stake >> 64) * factor + (low >> 64);
+            (high, low as u64)
+        };
+        if total == 0 || scaled(total, self.num) > scaled(signed, self.den) {
             return Err(CertError::Threshold { signed, total });
         }
         Ok(())

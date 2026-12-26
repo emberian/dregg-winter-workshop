@@ -64,6 +64,25 @@ fn sets() -> Vec<Set> {
     out
 }
 
+#[test]
+fn grinding_stops_at_the_first_matching_counter() {
+    use dsig_agg::qax::{ax192, digest, digits, q128, q160, tiny};
+    for hash in [Hash::Keccak256, Hash::TurboShake256] {
+        for p in [Params { hash, ..tiny() }, ax192(hash), q160(hash), q128(hash)] {
+            let kp = KeyPair { params: p, kinds: Kinds { zero_bit: 0 }, sk: vec![1; p.n], seed: vec![2; p.n] };
+            let root = vec![3; p.n];
+            let msg = message(0, 1, &[4; 32]);
+            let counter = (0..1 << 22).find(|&c| {
+                let d = digest(&p, &kp.seed, &root, &msg, c, &mut ());
+                digits(&p, &d).iter().sum::<usize>() == p.target
+            }).unwrap();
+            assert_eq!(kp.grind(&root, &msg, 0), None);
+            assert_eq!(kp.grind(&root, &msg, u64::from(counter)), None);
+            assert_eq!(kp.grind(&root, &msg, u64::from(counter) + 1), Some(counter));
+        }
+    }
+}
+
 /// The Rust signer makes the Lean signer's key and signatures, byte for byte.
 #[test]
 fn rust_signs_as_lean_signs() {

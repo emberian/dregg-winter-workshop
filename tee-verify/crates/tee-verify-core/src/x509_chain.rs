@@ -456,6 +456,18 @@ pub fn verify_chain_at_times(
     anchors: &[Vec<u8>],
     at_unix_times: &[(Option<&str>, i64)],
 ) -> Result<(), String> {
+    verify_path_at_times(chain, anchors, at_unix_times, check_attestation_extensions)
+}
+
+fn verify_path_at_times(
+    chain: &[&[u8]],
+    anchors: &[Vec<u8>],
+    at_unix_times: &[(Option<&str>, i64)],
+    check_extensions: fn(&X509Certificate<'_>, usize) -> Result<(), String>,
+) -> Result<(), String> {
+    if at_unix_times.is_empty() {
+        return Err("no certificate verification time".into());
+    }
     if chain.is_empty() {
         return Err("empty certificate chain".into());
     }
@@ -482,6 +494,9 @@ pub fn verify_chain_at_times(
         .map(|d| parse_cert(d))
         .collect::<Result<Vec<_>, _>>()?;
     for (i, cert) in parsed.iter().enumerate() {
+        if i + 1 < parsed.len() {
+            check_extensions(cert, i)?;
+        }
         for &(label, at) in &times {
             if !cert.validity().is_valid_at(at) {
                 return Err(match label {
@@ -508,10 +523,19 @@ pub fn verify_chain(chain: &[&[u8]], anchors: &[Vec<u8>], at_unix: i64) -> Resul
     verify_chain_at_times(chain, anchors, &[(None, at_unix)])
 }
 
+// Attestation verifies signing and CA constraints. Only the TLS path evaluates names and server EKU.
+pub(crate) fn check_attestation_extensions(cert: &X509Certificate<'_>, i: usize) -> Result<(), String> {
+    check_extensions(cert, i, false)
+}
+
 /// RFC 5280 §4.2: refuse any certificate carrying a critical extension this module does not
 /// evaluate. Evaluated: `basicConstraints`, `keyUsage`, `extendedKeyUsage`, `subjectAltName`,
 /// `nameConstraints`, and the two key identifiers (which carry no constraint).
 fn check_critical_extensions(cert: &X509Certificate<'_>, i: usize) -> Result<(), String> {
+    check_extensions(cert, i, true)
+}
+
+fn check_extensions(cert: &X509Certificate<'_>, i: usize, tls: bool) -> Result<(), String> {
     use x509_parser::extensions::ParsedExtension as P;
     for ext in cert.extensions() {
         if !ext.critical {
@@ -520,11 +544,9 @@ fn check_critical_extensions(cert: &X509Certificate<'_>, i: usize) -> Result<(),
         match ext.parsed_extension() {
             P::BasicConstraints(_)
             | P::KeyUsage(_)
-            | P::ExtendedKeyUsage(_)
-            | P::SubjectAlternativeName(_)
-            | P::NameConstraints(_)
             | P::SubjectKeyIdentifier(_)
             | P::AuthorityKeyIdentifier(_) => {}
+            P::ExtendedKeyUsage(_) | P::SubjectAlternativeName(_) | P::NameConstraints(_) if tls => {}
             _ => {
                 return Err(format!(
                     "certificate {i} carries an unhandled critical extension {}",
@@ -836,7 +858,7 @@ pub fn verify_server_auth_chain(
             }
         }
         for candidate in candidates {
-            let checked = verify_chain(&candidate, anchors, at_unix).and_then(|()| {
+            let checked = verify_path_at_times(&candidate, anchors, &[(None, at_unix)], check_critical_extensions).and_then(|()| {
                 let path = candidate
                     .iter()
                     .map(|d| parse_cert(d))
@@ -1269,6 +1291,42 @@ mod tests {
         );
         let err = server_auth(&dn, &root).unwrap_err();
         assert!(err.contains("could not be parsed"), "{err}");
+    }
+
+    #[test]
+    fn attestation_checks_critical_extensions_and_inclusive_validity() {
+        use crate::snp_chain::{SnpChainError, SnpProduct, SnpTrust, verify_snp_cert_chain_at};
+        let extension = |critical| {
+            let mut ext = rcgen::CustomExtension::from_oid_content(&[1, 3, 6, 1, 4, 1, 55555, 1], vec![5, 0]);
+            ext.set_criticality(critical);
+            ext
+        };
+        for index in 0..=1 {
+            let (path, root) = webpki_path(
+                None,
+                |ca| if index == 1 { ca.custom_extensions.push(extension(true)) },
+                "a.example",
+                |leaf| if index == 0 { leaf.custom_extensions.push(extension(true)) },
+            );
+            let chain = [path[0].as_slice(), &path[1], &root];
+            let err = verify_chain(&chain, std::slice::from_ref(&root), 1_800_000_000).unwrap_err();
+            assert!(err.contains(&format!("certificate {index}")) && err.contains("critical"), "{err}");
+            let trust = SnpTrust { ark_der: root, ask_der: path[1].clone(), product: SnpProduct::Milan, crls: vec![] };
+            assert!(matches!(
+                verify_snp_cert_chain_at(&path[0], &trust, 1_800_000_000),
+                Err(SnpChainError::Parse { what: "critical certificate extension", .. })
+            ));
+        }
+        let (path, root) = webpki_path(None, |_| {}, "a.example", |l| l.custom_extensions.push(extension(false)));
+        let chain = [path[0].as_slice(), &path[1], &root];
+        let anchors = std::slice::from_ref(&root);
+        assert!(verify_chain_at_times(&chain, anchors, &[]).is_err());
+        let leaf = parse_cert(&path[0]).unwrap();
+        let start = leaf.validity().not_before.timestamp();
+        let end = leaf.validity().not_after.timestamp();
+        verify_chain_at_times(&chain, anchors, &[(None, start), (None, end)]).unwrap();
+        assert!(verify_chain(&chain, anchors, start - 1).is_err());
+        assert!(verify_chain(&chain, anchors, end + 1).is_err());
     }
 
     #[test]

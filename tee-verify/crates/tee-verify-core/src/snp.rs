@@ -122,6 +122,14 @@ impl SnpReport {
             ));
         }
 
+        if rd_u32(bytes, 0x04c) != 0 {
+            return Err("SNP reserved word at 0x04c must be zero".into());
+        }
+        // Version 5 ends its mitigation vectors at 0x208 (AMD firmware ABI 1.58).
+        if version == 5 && bytes[0x208..OFF_SIGNATURE].iter().any(|&b| b != 0) {
+            return Err("SNP v5 reserved report bytes must be zero".into());
+        }
+
         let mut report_data = [0u8; REPORT_DATA_LEN];
         report_data.copy_from_slice(&bytes[OFF_REPORT_DATA..OFF_REPORT_DATA + REPORT_DATA_LEN]);
         let mut measurement = [0u8; MEASUREMENT_LEN];
@@ -599,6 +607,30 @@ impl Default for SnpVerifier {
 mod tests {
     use super::*;
     use crate::synthetic::{self, SnpFields, SnpPkiBundle};
+
+    #[test]
+    fn reserved_bytes_follow_the_report_version() {
+        let parse = |b: &[u8]| SnpReport::parse(b, SnpProduct::Milan);
+        let mut report = [0u8; REPORT_LEN + 1];
+        for version in 2u32..=5 {
+            report[..4].copy_from_slice(&version.to_le_bytes());
+            assert!(parse(&report[..REPORT_LEN - 1]).is_err());
+            assert!(parse(&report).is_err());
+            assert!(parse(&report[..REPORT_LEN]).is_ok());
+            for offset in 0x4c..0x50 {
+                report[offset] = 1;
+                assert!(parse(&report[..REPORT_LEN]).is_err());
+                report[offset] = 0;
+            }
+        }
+        report[0x1f8..0x208].fill(0xff);
+        assert!(parse(&report[..REPORT_LEN]).is_ok());
+        for offset in [0x208, OFF_SIGNATURE - 1] {
+            report[offset] = 1;
+            assert!(parse(&report[..REPORT_LEN]).is_err());
+            report[offset] = 0;
+        }
+    }
 
     const HONEST_TCB: TcbVersion = TcbVersion {
         fmc: 0,

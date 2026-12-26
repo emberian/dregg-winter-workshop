@@ -3411,8 +3411,6 @@ mod tests {
         assert!(latch_pool_spent(&mut wal, 7, &bind_a, false).is_err());
     }
 
-    /// A seat stopped between the log's record and the replacement of its frontier file comes back. One whose
-    /// frontier is an older file, with nothing beside it, does not: that file still has the slot's key.
     #[test]
     fn wots_signing_keeps_the_first_salt_and_digit_order() {
         let msg = [0x45; 32];
@@ -3439,6 +3437,8 @@ mod tests {
         }
     }
 
+    /// A seat stopped between the log's record and the replacement of its frontier file comes back. One whose
+    /// frontier is an older file, with nothing beside it, does not: that file still has the slot's key.
     #[test]
     fn a_wots_seat_survives_a_stop_at_each_point_of_a_puncture() {
         let dir = tempfile::tempdir().unwrap();
