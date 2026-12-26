@@ -18,6 +18,10 @@ use dreggference_wire::{
 };
 use std::collections::{BTreeMap, HashSet};
 
+#[cfg(unix)]
+#[path = "journal.rs"]
+pub(super) mod journal;
+
 type Word = [u8; 32];
 const MAGIC: &[u8; 8] = b"DRGPLD01";
 // Only states carrying outstanding reservations use this extension. The
@@ -217,18 +221,15 @@ fn pin(bytes: &[u8]) -> Word {
 // positions too, since a wrong head could pass today's lookup and evict a
 // different root on the very next append.
 fn rings(p: &ChainShieldedPool) -> Word {
-    let mut buf = Vec::new();
-    for (roots, head) in [
-        (&p.recent_roots, p.recent_root_head),
-        (&p.checkpoint_roots, p.checkpoint_head),
-    ] {
-        buf.extend((head as u32).to_le_bytes());
-        buf.extend((roots.len() as u32).to_le_bytes());
-        for root in roots {
-            buf.extend(root);
-        }
-    }
-    sha256(&[b"DREGGFI/LEDGER/RINGS/v1", &buf])
+    sha256(&[
+        b"DREGGFI/LEDGER/RINGS/v1",
+        &(p.recent_root_head as u32).to_le_bytes(),
+        &(p.recent_roots.len() as u32).to_le_bytes(),
+        p.recent_roots.as_flattened(),
+        &(p.checkpoint_head as u32).to_le_bytes(),
+        &(p.checkpoint_roots.len() as u32).to_le_bytes(),
+        p.checkpoint_roots.as_flattened(),
+    ])
 }
 
 fn write_set(out: &mut Vec<u8>, set: &HashSet<Word>) {
@@ -522,9 +523,7 @@ impl ChainShieldedPool {
         Ok(())
     }
 
-    /// Supply the pin to the next host through an authenticated channel.
-    /// The checkpoint contains the entire retained ledger and no embedded pin.
-    pub fn export_ledger(&self) -> Result<(Vec<u8>, [u8; 32]), String> {
+    fn ledger_header(&self) -> Result<Vec<u8>, String> {
         self.check_checkpoint()?;
         let ChainDomain::Solana {
             cluster_genesis,
@@ -549,10 +548,15 @@ impl ChainShieldedPool {
         ] {
             out.extend(field);
         }
+        Ok(out)
+    }
+
+    /// Supply the pin to the next host through an authenticated channel.
+    /// The checkpoint contains the entire retained ledger and no embedded pin.
+    pub fn export_ledger(&self) -> Result<(Vec<u8>, [u8; 32]), String> {
+        let mut out = self.ledger_header()?;
         out.extend((self.leaf_commitments.len() as u32).to_le_bytes());
-        for cm in &self.leaf_commitments {
-            out.extend(cm);
-        }
+        out.extend_from_slice(self.leaf_commitments.as_flattened());
         write_set(&mut out, &self.spent_nullifiers);
         write_set(&mut out, &self.consumed_auction_locks);
         out.extend((self.vault_balances.len() as u32).to_le_bytes());
