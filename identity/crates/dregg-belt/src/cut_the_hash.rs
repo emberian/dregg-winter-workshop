@@ -505,6 +505,7 @@ pub fn stage<L: LeafLog>(
     let mut ends = vec![0u8; active_leaves * profile.chains() * n];
     let mut leaves = vec![0u8; active_leaves * n];
     let mut coeffs = vec![Fe::ZERO; usize::from(threshold)];
+    let mut betas = vec![[Fe::ZERO; 2]; usize::from(parties)];
     let mut node = [0u8; MAX_N];
     for leaf in 0..active_leaves {
         let leaf_ends = &mut ends[leaf * profile.chains() * n..(leaf + 1) * profile.chains() * n];
@@ -514,8 +515,9 @@ pub fn stage<L: LeafLog>(
                 let at = slot(profile, leaf, chain, step);
                 let fields: [&[u8]; 3] = [&(leaf as u32).to_le_bytes(), &(chain as u32).to_le_bytes(), &(step as u32).to_le_bytes()];
                 let mut poly = xof(TAG_POLY, &poly_key, &fields);
-                let betas: Vec<[Fe; 2]> =
-                    (0..parties).map(|p| mac.beta(profile, p, leaf as u32, chain as u32, step as u32)).collect();
+                for (p, beta) in (0..parties).zip(&mut betas) {
+                    *beta = mac.beta(profile, p, leaf as u32, chain as u32, step as u32);
+                }
                 for limb in 0..per {
                     coeffs[0] = Fe::from_bytes(&node[16 * limb..(16 * limb + 16).min(n)]);
                     for c in coeffs.iter_mut().skip(1) {
@@ -540,11 +542,12 @@ pub fn stage<L: LeafLog>(
     }
     volatile_fill(&mut node, 0);
     volatile_fill(&mut coeffs, Fe::ZERO);
+    volatile_fill(&mut betas, [Fe::ZERO; 2]);
 
     let key = KeyMaterial::from_leaves(profile, &seed, &leaves)?;
     let mut logs = logs.into_iter();
     let holder = Holder {
-        key: key.clone(),
+        key,
         threshold,
         parties,
         ends,
@@ -557,7 +560,7 @@ pub fn stage<L: LeafLog>(
     for (party, (shares, tags)) in shares.into_iter().zip(tags).enumerate() {
         out.push(Party {
             party: party as u8,
-            public: key.public.clone(),
+            public: holder.key.public.clone(),
             active_leaves,
             mask_key: mask_key(party as u8),
             shares,

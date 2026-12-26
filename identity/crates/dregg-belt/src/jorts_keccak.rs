@@ -414,7 +414,7 @@ pub struct KeyMaterial {
     /// Leaves below this have chains; the others are [`Role::UnassignedLeaf`] digests no signature
     /// opens.
     pub active_leaves: usize,
-    /// `levels[l]` holds the `2^(height - l)` nodes of level `l`, `n` bytes each.
+    /// Levels below the root, which lives in `public`. Each node has `n` bytes.
     levels: Vec<Vec<u8>>,
 }
 
@@ -434,7 +434,7 @@ impl KeyMaterial {
             buf[16..16 + n].copy_from_slice(seed);
             level.extend_from_slice(&keccak256(&buf[..16 + n])[..n]);
         }
-        let mut levels = Vec::with_capacity(profile.height() + 1);
+        let mut levels = Vec::with_capacity(profile.height());
         for l in 0..profile.height() {
             let mut next = Vec::with_capacity(level.len() / 2);
             for (parent, pair) in level.chunks_exact(2 * n).enumerate() {
@@ -443,8 +443,7 @@ impl KeyMaterial {
             }
             levels.push(core::mem::replace(&mut level, next));
         }
-        let public = PublicKey { profile, seed: seed.to_vec(), root: level.clone() };
-        levels.push(level);
+        let public = PublicKey { profile, seed: seed.to_vec(), root: level };
         Some(Self { public, active_leaves, levels })
     }
 

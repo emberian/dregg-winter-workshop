@@ -141,17 +141,18 @@ impl<A: CallAuthenticator> Verifier<'_, A> {
     /// the grant before it and attenuates that grant. These are the facts `LinksChecked` names,
     /// and `links_checked_sound` says what follows from them.
     pub fn walk_chain(&self, root: PrincipalId, links: &[DelegationLink]) -> Result<AuthGrant, AuthFailure> {
-        let mut grant = AuthGrant::own(root);
+        let initial = AuthGrant::own(root);
+        let mut grant = &initial;
         for link in links {
-            if !self.tag_ok(grant.holder, &link_message(&grant, &link.grant), &link.tag) {
+            if !self.tag_ok(grant.holder, &link_message(grant, &link.grant), &link.tag) {
                 return Err(AuthFailure::BadLinkTag);
             }
-            if !link.grant.attenuates(&grant) {
+            if !link.grant.attenuates(grant) {
                 return Err(AuthFailure::NotAnAttenuation);
             }
-            grant = link.grant.clone();
+            grant = &link.grant;
         }
-        Ok(grant)
+        Ok(grant.clone())
     }
 
     /// The verified context of a presentation whose caller tag over `message` has been checked,

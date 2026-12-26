@@ -774,6 +774,8 @@ impl MerklePaywordPayer {
         }
         let r = 1u32 << self.log2_len;
         let (chain, depth) = merkle_tick_position(self.log2_len, tick);
+        let from_seed = r - depth;
+        let checkpoint = from_seed / CHAIN_CHECKPOINT_STRIDE;
         if self.checkpoint_chain != Some(chain) {
             for cp in &mut self.checkpoints {
                 wipe_bytes(cp);
@@ -781,21 +783,18 @@ impl MerklePaywordPayer {
             self.checkpoints.clear();
             let mut cur = fine_seed(&self.tab_seed, self.grant_index, chain);
             self.checkpoints.push(cur);
-            let mut s = 0u32;
-            // The last stride ends at the public chain root, which is not kept.
-            while s + 1 < r / CHAIN_CHECKPOINT_STRIDE {
+            // Later ticks in this chain are closer to the seed.
+            for _ in 0..checkpoint {
                 cur = payword_iterate(&self.tab_id, &self.seg_id, cur, CHAIN_CHECKPOINT_STRIDE);
                 self.checkpoints.push(cur);
-                s += 1;
             }
             wipe_bytes(&mut cur);
             self.checkpoint_chain = Some(chain);
         }
-        let from_seed = r - depth;
         let preimage = payword_iterate(
             &self.tab_id,
             &self.seg_id,
-            self.checkpoints[(from_seed / CHAIN_CHECKPOINT_STRIDE) as usize],
+            self.checkpoints[checkpoint as usize],
             from_seed % CHAIN_CHECKPOINT_STRIDE,
         );
         let (path_len, path) = if self.last_emitted_chain == Some(chain) {
@@ -861,6 +860,19 @@ mod tests {
         assert_eq!(merkle_tick_position(6, 64), (0, 64));
         assert_eq!(merkle_tick_position(6, 65), (1, 1));
         assert_eq!(merkle_tick_position(6, 4096), (63, 64));
+    }
+
+    #[test]
+    fn jumping_into_a_chain_keeps_only_reachable_checkpoints() {
+        for tick in [1, 65, 4032, 4096] {
+            let (mut p, _) = MerklePaywordPayer::new(TAB, ALLOWANCE, SEG, 12, 1, 8192, [0x44; 32], 7).unwrap();
+            let mut v = MerklePaywordVerifier::new(p.segment(), ALLOWANCE, 3).unwrap();
+            let first = p.issue_tick(tick).unwrap();
+            assert_eq!(p.checkpoints.len(), 1 + ((4096 - tick) / CHAIN_CHECKPOINT_STRIDE) as usize);
+            assert_eq!(v.verify_tick_with_path(&first.frame, first.path()).unwrap(), tick);
+            let next = p.next_tick().unwrap();
+            assert_eq!(v.verify_tick_with_path(&next.frame, next.path()).unwrap(), 1);
+        }
     }
 
     #[test]
