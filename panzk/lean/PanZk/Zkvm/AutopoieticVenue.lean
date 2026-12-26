@@ -479,6 +479,71 @@ theorem pool_is_vaults {v : DarkLadderVenue.Vault} (b : DarkLadderVenue.Backed v
   simp only [Ladder.Holds, Ladder.quote, Nat.zero_mul, Nat.add_zero]
   rw [← Int.natCast_mul, ← Int.natCast_mul, Int.ofNat_le, Int.ofNat_le]
 
+/-- Check the prices in one pass. Equal prices on consecutive lots are allowed. -/
+def Ladder.pricesFrom (last : Nat) : List Lot → Bool
+  | [] => true
+  | a :: rest => decide (last ≤ a.price) && pricesFrom a.price rest
+
+theorem Ladder.pricesFrom_iff (last : Nat) (book : List Lot) :
+    pricesFrom last book = true ↔
+      DarkLadderVenue.Ordered book ∧ ∀ a ∈ book, last ≤ a.price := by
+  induction book generalizing last with
+  | nil => simp [pricesFrom, DarkLadderVenue.Ordered]
+  | cons a rest ih =>
+    rw [pricesFrom, Bool.and_eq_true, decide_eq_true_eq, ih]
+    constructor
+    · rintro ⟨le, sorted, lower⟩
+      refine ⟨.cons lower sorted, fun b hb => ?_⟩
+      rcases List.mem_cons.mp hb with rfl | h
+      · exact le
+      · exact Nat.le_trans le (lower b h)
+    · rintro ⟨sorted, lower⟩
+      obtain ⟨above, tail⟩ := List.pairwise_cons.mp sorted
+      exact ⟨lower a List.mem_cons_self, tail, above⟩
+
+/-- At a bin boundary, the unsold base and the sold prefix must account for
+the entire book. The signed base check also rules out a cursor past the end. -/
+def Ladder.checkVault (v : DarkLadderVenue.Vault) : Bool :=
+  pricesFrom 0 v.book && decide (0 ≤ v.x) &&
+    decide (v.x + (v.k : Int) = (v.book.length : Int)) &&
+    decide (v.y = (cost (v.book.take v.k) : Int))
+
+theorem Ladder.checkVault_iff (v : DarkLadderVenue.Vault) :
+    checkVault v = true ↔ DarkLadderVenue.Backed v := by
+  simp only [checkVault, Bool.and_eq_true, decide_eq_true_eq, pricesFrom_iff,
+    DarkLadderVenue.Backed, List.length_drop]
+  constructor
+  · rintro ⟨⟨⟨⟨ord, _⟩, pos⟩, eq⟩, paid⟩
+    exact ⟨ord, by omega, by omega, paid⟩
+  · rintro ⟨ord, bound, eq, paid⟩
+    exact ⟨⟨⟨⟨ord, fun _ _ => Nat.zero_le _⟩, by omega⟩, by omega⟩, paid⟩
+
+/-- A checked vault supplies the pool's reserve test at every depth. Its
+recorded quote is a minimum among all selections of the same size, including
+after any sequence of trades and exits. -/
+theorem Ladder.checked_pool {v : DarkLadderVenue.Vault} (ok : checkVault v = true) :
+    DarkLadderVenue.Ordered v.book ∧ DarkLadderVenue.Backed v ∧
+    ∀ w, DarkLadderVenue.Run v w →
+      (∀ ys : List Lot, ys.Sublist w.book → ys.length = w.k → w.y ≤ (cost ys : Int)) ∧
+      (∀ depth base quote : Nat, (Ladder.mk w.book depth w.k 0).Holds base quote ↔
+        (depth : Int) * w.x ≤ base ∧ (depth : Int) * w.y ≤ quote) := by
+  have backed := (checkVault_iff v).mp ok
+  refine ⟨backed.1, backed, fun w run => ?_⟩
+  have bw := DarkLadderVenue.funded_run backed run
+  refine ⟨fun ys sub len => ?_, pool_is_vaults bw⟩
+  rw [bw.2.2.2, Int.ofNat_le]
+  exact (DarkLadderVenue.prefix_optimal bw.1 w.k bw.2.1).2 ys sub len
+
+/-- Swapping the lots preserves their total cost. A short quote and a
+negative balance hiding an excessive cursor are separate refusals. -/
+#tooth tooth_checked_pool :
+    let v : DarkLadderVenue.Vault := ⟨[⟨0, 10⟩, ⟨1, 20⟩], 2, 0, 30⟩
+    Ladder.checkVault v = true ∧
+    Ladder.checkVault { v with book := v.book.reverse } = false ∧
+    Ladder.checkVault { v with y := 29 } = false ∧
+    Ladder.checkVault { v with k := 3, x := -1 } = false := by
+  decide
+
 /-- The reserves after the ladder goes from one place to another. -/
 def Ladder.swap (a b : Ladder) (base quote base' quote' : Nat) : Prop :=
   b.book = a.book ∧ b.depth = a.depth ∧ base' + a.depth * (a.book.length - a.k) + b.part = base + b.depth * (b.book.length - b.k) + a.part ∧ quote' + a.quote = quote + b.quote
@@ -1453,6 +1518,7 @@ def demoMoves : List (Nat × Move ReplayProof Bool) :=
   Funded.earnFee Funded.earnInc total_issue total_retire feeStart_is incStart_is owed_issue owed_retire Funded.joinWith pot_after Funded.exit earned_in_pot
   atLeast_map zipWith_map_self join_scale exit_scale join_depth exit_depth shielded_lp_no_dilution_on_join_or_exit round_trip_never_profits
   tooth_unindexed_join_steals_prior_fees rescale_holds ladder_survives_join ladder_survives_exit pool_is_vaults Ladder.funded Ladder.move Ladder.swap.holds
+  Ladder.pricesFrom_iff Ladder.checkVault_iff Ladder.checked_pool tooth_checked_pool
   ladder_forgets_the_way net_column_other dealer_quote dealer_floor_survives_fee_split tooth_split_and_lock tooth_burn_distinguishes_holders Curve.mono Curve.strict Curve.healthy DepthCurve.mono DepthCurve.strict DepthCurve.healthy
   relay_in_parts relay_whole relay_step_tip relay_after_tip relay_no_drip lpKind_inj lpSubAsset_msg_inj lpSubAsset_ne_native Good.genesis net_column_add net_column_split net_issue net_retire
   Kept.refl Kept.trans stream_le touch_kept parts_le parts_sum own_trade_never_profits act_kept step_kept Run.kept
