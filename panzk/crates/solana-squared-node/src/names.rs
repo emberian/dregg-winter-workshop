@@ -226,7 +226,11 @@ pub fn studio_of(inst: &Root) -> [u8; 50] {
 
 /// What the account's state is. `doors` is [`crate::doors::Doors::digest`].
 pub fn commitment(names: &Names, studio: &Studio, doors: &[u8; 32]) -> Root {
-    key_of(&ledger::state(&names.digest(), &studio.state().commitment(), doors))
+    commitment_of(&names.digest(), studio, doors)
+}
+
+fn commitment_of(digest: &[u8; 32], studio: &Studio, doors: &[u8; 32]) -> Root {
+    key_of(&ledger::state(digest, &studio.state().commitment(), doors))
 }
 
 /// Whether the ledger's account has the state of these; an account that waits for its first root goes with a directory and a studio nobody has touched, and `closed`, the doors where nobody came.
@@ -341,12 +345,31 @@ impl Book {
         if self.is_empty() {
             return Ok(());
         }
-        let slot = batch.ledger().slot;
-        // A letter leaves the directory and its epoch as they are, so nobody makes the tables of look-ups again for it.
-        if self.moved {
-            Arc::make_mut(&mut Arc::make_mut(names).dir).finalize_epoch(slot).map_err(|e| format!("the directory: {e:?}"))?;
+        let root = if self.moved {
+            let dir = Arc::make_mut(&mut Arc::make_mut(names).dir);
+            dir.finalize_epoch(batch.ledger().slot).map_err(|e| format!("the directory: {e:?}"))?
+        } else {
+            names.dir.directory_root()
+        };
+        Self::seal_root(names, &root, studio, doors, batch, seq)
+    }
+
+    /// Apply the same ledger steps to a trial batch without copying or advancing the directory.
+    pub(crate) fn preview_seal(&self, names: &Names, studio: &Studio, doors: &[u8; 32], batch: &mut Batch, seq: u64) -> Result<(), String> {
+        if self.is_empty() {
+            return Ok(());
         }
-        let state = commitment(names, studio, doors);
+        let root = if self.moved {
+            names.dir.preview_epoch(batch.ledger().slot).map_err(|e| format!("the directory: {e:?}"))?
+        } else {
+            names.dir.directory_root()
+        };
+        Self::seal_root(names, &root, studio, doors, batch, seq)
+    }
+
+    fn seal_root(names: &Names, root: &oblivious_naming::DirectoryRoot, studio: &Studio, doors: &[u8; 32], batch: &mut Batch, seq: u64) -> Result<(), String> {
+        let digest = ledger::names(root, &names.mail, names.sent);
+        let state = commitment_of(&digest, studio, doors);
         let key = account();
         let v = held(batch.ledger()).ok_or("this ledger does not begin with the directory's account")?;
         let nonce = v.nonce;
@@ -454,7 +477,7 @@ mod tests {
             let mut b = Batch::new(inst, &l);
             b.tick();
             let mut preview = b.clone();
-            book.seal(&mut names.clone(), &studio, &doors, &mut preview, seq).unwrap();
+            book.preview_seal(&names, &studio, &doors, &mut preview, seq).unwrap();
             book.seal(&mut names, &studio, &doors, &mut b, seq).unwrap();
             assert_eq!(preview.proving_tape(), b.proving_tape());
             b.proving_tape().run().unwrap();
@@ -494,7 +517,12 @@ mod tests {
         let mut b = Batch::new(inst, &Ledger::genesis(genesis(), &[]).unwrap());
         let studio = studio();
         b.tick();
+        let before = names.dir.directory_root();
+        let mut preview = b.clone();
+        register.preview_seal(&names, &studio, &[0; 32], &mut preview, 0).unwrap();
+        assert_eq!(names.dir.directory_root(), before);
         register.seal(&mut names, &studio, &[0; 32], &mut b, 0).unwrap();
+        assert_eq!(preview.proving_tape(), b.proving_tape());
         let original = names.clone();
         let mut letters = Book::default();
         for i in 0..MOST {
@@ -504,7 +532,10 @@ mod tests {
             let mut preview = names.clone();
             let mut batch = Batch::new(inst, b.ledger());
             batch.tick();
+            let mut trial = batch.clone();
+            letters.preview_seal(&names, &studio, &[0; 32], &mut trial, 1).unwrap();
             letters.seal(&mut preview, &studio, &[0; 32], &mut batch, 1).unwrap();
+            assert_eq!(trial.proving_tape(), batch.proving_tape());
             assert!(Arc::ptr_eq(&preview, &names));
             assert!(Arc::ptr_eq(&preview.dir, &original.dir));
         }

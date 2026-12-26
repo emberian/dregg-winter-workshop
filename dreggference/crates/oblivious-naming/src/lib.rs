@@ -2327,6 +2327,10 @@ impl ObliviousDirectory {
 
     /// Compute the current authenticated [`DirectoryRoot`].
     pub fn directory_root(&self) -> DirectoryRoot {
+        self.root_at(self.epoch, self.current_slot)
+    }
+
+    fn root_at(&self, epoch: u64, slot: u64) -> DirectoryRoot {
         DirectoryRoot::of_parts(
             self.directory_scope,
             self.gap_tree.depth(),
@@ -2334,8 +2338,8 @@ impl ObliviousDirectory {
             self.gap_tree.next_free_idx(),
             self.record_tree.root(),
             self.forced_queue_root(),
-            self.epoch,
-            self.current_slot,
+            epoch,
+            slot,
         )
     }
 
@@ -2743,12 +2747,13 @@ impl ObliviousDirectory {
         out
     }
 
-    /// Advance the directory epoch to `new_slot`.
+    /// Compute the exact root of the next epoch without changing the directory
+    /// or invalidating transactions checked against this snapshot.
     ///
     /// **Anti-censorship invariant:** unconditionally fails with
     /// [`NamingError::ForcedInclusionOverdue`] if ANY pending item in `forced_box` has
     /// `deadline_slot <= new_slot`.
-    pub fn finalize_epoch(&mut self, new_slot: u64) -> Result<DirectoryRoot, NamingError> {
+    pub fn preview_epoch(&self, new_slot: u64) -> Result<DirectoryRoot, NamingError> {
         if new_slot < self.current_slot {
             return Err(NamingError::SlotRegression {
                 current_slot: self.current_slot,
@@ -2766,9 +2771,14 @@ impl ObliviousDirectory {
                 attempted_slot: new_slot,
             });
         }
+        Ok(self.root_at(self.epoch.saturating_add(1), new_slot))
+    }
+
+    /// Advance the directory epoch after the slot and forced queue checks in [`Self::preview_epoch`].
+    pub fn finalize_epoch(&mut self, new_slot: u64) -> Result<DirectoryRoot, NamingError> {
+        let root = self.preview_epoch(new_slot)?;
         self.current_slot = new_slot;
-        self.epoch = self.epoch.saturating_add(1);
-        let root = self.directory_root();
+        self.epoch = root.epoch;
         self.last_finalized_root = Some(root);
         self.advance_generation();
         Ok(root)
@@ -4497,8 +4507,12 @@ mod tests {
         // that snapshot (or its unchanged clone) can consume the result.
         let stale = dir.validate_tx(&tx_alice, ANY).unwrap();
         let mut fork = dir.clone();
-        fork.finalize_epoch(1).unwrap();
+        let original = fork.directory_root();
+        let preview = fork.preview_epoch(1).unwrap();
+        assert_eq!(fork.directory_root(), original);
+        assert_eq!(fork.finalize_epoch(1).unwrap(), preview);
         let root = fork.directory_root();
+        assert_eq!(root, preview);
         assert_eq!(fork.apply_checked(stale), Err(NamingError::StaleDirectory));
         assert_eq!(fork.directory_root(), root);
         let replay = dir.validate_tx(&tx_alice, ANY).unwrap();

@@ -1328,9 +1328,9 @@ impl Work {
         let pool = env.pool.as_ref().ok_or("no shielded account")?;
         let s = spend(&x.spend_wire_hex)?;
         crate::book::recorded(x.change.as_ref(), &s.made[0])?;
-        let there = self.state.notes.clone().ok_or("no shielded account")?;
+        let there = self.state.notes.as_deref().ok_or("no shielded account")?;
         let tx = tx_of(&salt, &[], opening.keys.iter().copied());
-        fresh(env, &self.state, &there, &s, out, &pay_binding(&there.scope(), &tx, out))?;
+        fresh(env, self, there, &s, out, &pay_binding(&there.scope(), &tx, out))?;
         let clean = self.passes(env, &s, x.admission_hex.as_deref(), false)?;
         let (made, nfs) = (s.made, s.nullifiers);
         let paid = there.paid(s, out, salt, opening, self.slot())?;

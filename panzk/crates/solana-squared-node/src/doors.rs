@@ -711,7 +711,21 @@ mod tests {
             for cm in &leaves {
                 oracle.push(cm).unwrap();
             }
-            let expected = serde_json::to_vec(&doors.sets(&env, oracle.root()).unwrap()).unwrap();
+            let mut clean = CleanAssociationTree::new(SETS_DEPTH).unwrap();
+            let mut list = vec![];
+            for (i, cm) in leaves.iter().enumerate() {
+                if (i + 1) % 3 != 0 {
+                    clean.insert_clean(i as u64, *cm).unwrap();
+                    list.push(json!([i.to_string(), hex::encode(cm)]));
+                }
+            }
+            let expected = serde_json::to_vec(&json!({
+                "depth": SETS_DEPTH, "clean": list, "bad": [],
+                "clean_root": hex::encode(clean.root()),
+                "bad_gap_root": hex::encode(BadDepositGapTree::new(SETS_DEPTH).unwrap().root()),
+                "scope": hex::encode(shielded_note::scope(&inst, &address)),
+                "anchor": hex::encode(oracle.root()),
+            })).unwrap();
             let restored = Shielded::restore(key, inst, address, 0, &leaves, notes.anchors().to_vec(), &[], 0).unwrap();
             let reopened = Doors::from_bytes(&env, &doors.to_bytes(), &leaves).unwrap();
             for (d, account) in [(&doors, &notes), (&reopened, &restored)] {
