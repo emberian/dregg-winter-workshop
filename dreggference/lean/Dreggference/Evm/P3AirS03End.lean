@@ -17,7 +17,8 @@ normally: the contract's last check held,
 with `C` the constant of `P3S03Program.system gateBasis pub` and `V` the multilinear extension of
 its weights, both at the transcript's challenges `u`, `γ`, `η` and the table point `(sel, v)`,
 `σ` and `W` the claim and weight the wiring rounds leave, and `y` the claimed reading at
-call-data byte 3168; or the ordinary evaluator's tape has an explicit Keccak-256 collision. So
+call-data byte 3168; or a frame of the ordinary evaluator in the frame's world fetched a second
+preimage of its tape from `tapeAt` (`FetchCollides`). So
 `P3S03Program.sound` applies to the deployed verifier's closing check.
 
 The proof runs the contract's own statements in order: `P3AirPrefix.prefix_spec`,
@@ -38,7 +39,7 @@ open Dreggference.Evm.P3WideTimes (word word_length)
 open Dreggference.Evm.P3GateField (F)
 open Dreggference.Evm.P3WideField (rep rep_lt)
 open Dreggference.Evm.P3OrdinaryTape (tight s03 tape plan)
-open Dreggference.Evm.P3OrdinaryEvm (Collides)
+open Dreggference.Evm.P3OrdinaryEvm (FetchCollides)
 open Dreggference.Evm.P3OrdinaryProg (bs)
 open Dreggference.Evm.P3MaskBasis (gateBasis)
 open Dreggference.Evm.P3AirS03
@@ -138,10 +139,12 @@ theorem xor_rep3 (r x y : Nat) (hr : r < 2 ^ 256) (m : F) (h : r ^^^ (x ^^^ y) =
 /-! ## The closing check -/
 
 /-- The S03 AIR verifier's closing check on call data `cd` for the program commitment `program`:
-`σ + W · C = V · y` at the transcript's challenges, or the ordinary tape has an explicit
-Keccak-256 collision. -/
-def Closing (cd : Bytes) (program : Nat) : Prop :=
-  Collides (bs (tape s03)) ∨
+`σ + W · C = V · y` at the transcript's challenges, or a frame of the ordinary evaluator's code
+`codeO`, started on an empty stack in the world `w`, fetched from `tapeAt` a second preimage of the
+ordinary tape. -/
+def Closing (w : World) (cd : Bytes) (program tapeAt : Nat) (codeO : ByteArray) : Prop :=
+  (∃ (ctxO : CallContext) (sO : Frame.State), ctxO.code = codeO ∧ sO.world = w ∧ sO.machine.stack = [] ∧
+    FetchCollides ctxO tapeAt (plan s03).size (plan s03).digest 1456 sO (bs (tape s03))) ∨
     add (sigIn (P3AirPrefix.salt 5) (P3AirPrefix.s0 cd program) cd)
         (mul (wtIn (P3AirPrefix.salt 5) (P3AirPrefix.s0 cd program) cd)
           ((P3S03Program.system gateBasis (pub cd)).program.constant
@@ -186,13 +189,11 @@ theorem main_spec (hsg : ctx.block.rules.stateGas = none) (ht : tight s03 = true
     (hdR : getDelegatedCodeAddress codeR = none) (hdO : getDelegatedCodeAddress codeO = none)
     (hpR : ¬ ctx.block.rules.isPrecompile (Nat.toU256 regular).toAddress)
     (hpO : ¬ ctx.block.rules.isPrecompile (Nat.toU256 ordinary).toAddress) (M : Nat → UInt8) :
-    EvmHoare P3Wide.fns ctx P3Wide.fns.size 0 (Line w M []) (fun _ => Closing ctx.calldata program)
-      (Ends (Closing ctx.calldata program)) (P3NativeAir.profile true program regular ordinary 0).main := by
-  by_cases hk : Collides (bs (tape s03))
-  · exact hoare_const (.inl hk) _ _
-  have hR : HaltOk (Ends (Closing ctx.calldata program)) := fun _ _ ⟨_, _, h⟩ => by cases h
-  have hE : ∀ e, Ends (Closing ctx.calldata program) (.error e) := fun _ ⟨_, _, h⟩ => by cases h
-  have hRev : ∀ o, IsRevertOrHalt o → Ends (Closing ctx.calldata program) o :=
+    EvmHoare P3Wide.fns ctx P3Wide.fns.size 0 (Line w M []) (fun _ => Closing w ctx.calldata program tapeAt codeO)
+      (Ends (Closing w ctx.calldata program tapeAt codeO)) (P3NativeAir.profile true program regular ordinary 0).main := by
+  have hR : HaltOk (Ends (Closing w ctx.calldata program tapeAt codeO)) := fun _ _ ⟨_, _, h⟩ => by cases h
+  have hE : ∀ e, Ends (Closing w ctx.calldata program tapeAt codeO) (.error e) := fun _ ⟨_, _, h⟩ => by cases h
+  have hRev : ∀ o, IsRevertOrHalt o → Ends (Closing w ctx.calldata program tapeAt codeO) o :=
     fun o h ⟨_, _, e⟩ => by subst e; exact h.elim
   have hfn : P3Wide.fns[0]? = some P3Wide.productFn := rfl
   have hrank : 0 < P3Wide.fns.size := by decide
@@ -227,7 +228,7 @@ theorem main_spec (hsg : ctx.block.rules.stateGas = none) (ht : tight s03 = true
     (us_length _ _ _) (vs_length _ _ _) (pub_length _) (by rw [hcdR, eR]; exact hcd)
     (by rw [hcdO, eO, eR]; exact hcd) codeR codeO tapeAt hcR hccR hcO hccO sR sO hsR hsO oR oO xR xO
     hrunR hrunO with hcol | ⟨A, B, A', B', h1, h2, h3, h4⟩
-  · exact absurd hcol hk
+  · exact hoare_const (.inl ⟨ctxO, sO, hccO, hwsO, hsO, hcol⟩) (fun _ => True) _ t trivial
   have t1 : oR.take 64 = word A ++ word B := by
     rw [h1, List.take_of_length_le (by simp [word_length])]
   have t2 : oO.take 64 = word A' ++ word B' := by
@@ -278,8 +279,8 @@ theorem main_spec (hsg : ctx.block.rules.stateGas = none) (ht : tight s03 = true
 /-- **The deployed S03 AIR verifier's closing check.** A frame of the compiled
 `P3NativeAir.profile true program regular ordinary 0` that returns normally had its closing check
 hold: `σ + W · C = V · y` with `C` the constant and `V` the weight extension of
-`P3S03Program.system gateBasis (pub cd)` at the transcript's challenges (`Closing`), or the ordinary
-tape has an explicit Keccak-256 collision.
+`P3S03Program.system gateBasis (pub cd)` at the transcript's challenges (`Closing`), or a frame of the
+ordinary evaluator's code in the world this frame started in fetched a second preimage of its tape.
 
 Hypotheses and who discharges them:
 * `hsg`: the chain's fork has no state gas (Sepolia and mainnet today);
@@ -305,9 +306,9 @@ theorem closing (hsg : ctx.block.rules.stateGas = none) (ht : tight s03 = true)
     (hpR : ¬ ctx.block.rules.isPrecompile (Nat.toU256 regular).toAddress)
     (hpO : ¬ ctx.block.rules.isPrecompile (Nat.toU256 ordinary).toAddress)
     {out : Bytes} {x : Frame.State} (hrun : Frame.run ⟨0, ctx, frame⟩ = .ok (.finished out x)) :
-    Closing ctx.calldata program := by
-  have hobs : ∀ e₁ e₂, ExitObsEq e₁ e₂ → Ends (Closing ctx.calldata program) e₂ →
-      Ends (Closing ctx.calldata program) e₁ := by
+    Closing frame.world ctx.calldata program tapeAt codeO := by
+  have hobs : ∀ e₁ e₂, ExitObsEq e₁ e₂ → Ends (Closing frame.world ctx.calldata program tapeAt codeO) e₂ →
+      Ends (Closing frame.world ctx.calldata program tapeAt codeO) e₁ := by
     rintro e₁ e₂ h h2 ⟨o, y, rfl⟩
     match e₂, h with
     | .ok (.finished _ _), _ => exact h2 ⟨_, _, rfl⟩

@@ -28,7 +28,7 @@ open Dreggference.Evm.P3WideTimes (word)
 open Dreggference.Evm.P3GateField (F)
 open Dreggference.Evm.P3WideField (rep)
 open Dreggference.Evm.P3OrdinaryTape
-open Dreggference.Evm.P3OrdinaryEvm (Calldata Collides exitWords)
+open Dreggference.Evm.P3OrdinaryEvm (Calldata FetchCollides exitWords)
 open Dreggference.Evm.P3OrdinaryProg (bs)
 open Dreggference.Evm.P3ExitTape (exitp)
 open Dreggference.Evm.P3MaskBasis (gateBasis)
@@ -42,7 +42,8 @@ variable {fns : Array EvmFn} {ctx : CallContext} {rank hidden : Nat}
 /-- **S03**: after the AIR contract's `maskWeight 22 71` on memory holding the gate point `u` at
 `0xd00`, the table point `v[0:22]` at `0x1000`, `γ` and `η`, the word it leaves at `mask`, XOR the
 deployed evaluators' second words, is the weight extension of `system gateBasis pub`, and the XOR
-of their first words is its constant (or the ordinary tape has an explicit Keccak collision). -/
+of their first words is its constant (or the bytes the ordinary run fetched are a second preimage of
+its tape). -/
 theorem s03_air_closing (hR : HaltOk R) (hE : ∀ e, R (.error e)) (hfn : fns[0]? = some P3Wide.productFn)
     (hrank : 0 < rank) (ht : tight s03 = true) (u v : List F) (γ η s0 : F)
     (pub : List (BitVec 64)) (hu : u.length = 22) (hv : v.length = 23) (hpub : pub.length = 44)
@@ -59,7 +60,7 @@ theorem s03_air_closing (hR : HaltOk R) (hE : ∀ e, R (.error e)) (hfn : fns[0]
     (hg : val M0 0x4c0 = rep γ) (he : val M0 0x4e0 = rep η) (hs : val M0 0x480 = rep s0) :
     EvmHoare fns ctx rank hidden (Line w M0 [])
       (fun st => ∃ G, Line w G [] st ∧ val G 0x480 = rep s0 ∧ Kept 22 M0 G ∧
-        (Collides (bs (tape s03)) ∨ ∃ A B A' B' : Nat, oR = word A ++ word B ∧ oO = word A' ++ word B' ∧
+        (FetchCollides ctxO addr (plan s03).size (plan s03).digest 1456 sO (bs (tape s03)) ∨ ∃ A B A' B' : Nat, oR = word A ++ word B ∧ oO = word A' ++ word B' ∧
           A ^^^ A' = rep ((P3S03Program.system gateBasis pub).program.constant u γ η) ∧
           val G 0x620 ^^^ (B ^^^ B') =
             rep (mle (NativePaymentSound.dup ((P3S03Program.system gateBasis pub).program.weight u γ η)).tab
@@ -92,7 +93,7 @@ theorem exit_air_closing (hR : HaltOk R) (hE : ∀ e, R (.error e)) (hfn : fns[0
     (hg : val M0 0x4c0 = rep γ) (he : val M0 0x4e0 = rep η) (hs : val M0 0x480 = rep s0) :
     EvmHoare fns ctx rank hidden (Line w M0 [])
       (fun st => ∃ G, Line w G [] st ∧ val G 0x480 = rep s0 ∧ Kept 20 M0 G ∧
-        (Collides (bs (tape exitp)) ∨ ∃ A B A' B' : Nat, oR = word A ++ word B ∧ oO = word A' ++ word B' ∧
+        (FetchCollides ctxO addr (plan exitp).size (plan exitp).digest 1144 sO (bs (tape exitp)) ∨ ∃ A B A' B' : Nat, oR = word A ++ word B ∧ oO = word A' ++ word B' ∧
           A ^^^ A' = rep ((P3ExitProgram.system gateBasis pub).program.constant u γ η) ∧
           val G 0x620 ^^^ (B ^^^ B') =
             rep (mle (NativePaymentSound.dup ((P3ExitProgram.system gateBasis pub).program.weight u γ η)).tab

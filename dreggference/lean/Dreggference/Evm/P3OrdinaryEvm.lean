@@ -16,8 +16,9 @@ ordinary gates of relation `S`: S03 as `P3NativeOrdinary.prog addr (plan s03)`
 `Jaune.Frame.run` from the first byte on an empty stack: if the frame returns normally, its output
 is exactly the two packed words of the ordinary gates' constant and matrix reading
 (`ordConst`/`ordMatrix`, `exitConst`/`exitMatrix`; `P3OrdinarySound.program_ordinary`,
-`P3ExitTape.exit_program_ordinary`), or else the tape `tape S` has an explicit Keccak-256
-collision (`Collides`: a different byte string of the same length and hash). Nothing is assumed
+`P3ExitTape.exit_program_ordinary`), or else the bytes this run fetched from `addr` are a second
+preimage of the tape `tape S` (`FetchCollides`: they are not the tape and have its Keccak-256).
+Nothing is assumed
 about the code at the book address `addr`: the fetch (`P3OrdinaryFetch.fetch_spec`) runs Jaune's
 `STATICCALL` as it is and its digest check is what puts the tape in memory (`holds_of_digest`).
 This is partial correctness: any exceptional halt, revert or fault is allowed, and gas is not
@@ -88,10 +89,33 @@ theorem proj_den {S : Shape} (hS : S.Ok) (inp : Nat → F) (hi : Inputs inp) (c 
 
 /-! ## The whole program -/
 
-/-- An explicit Keccak-256 collision with the byte string `x`: a different string of the same
-length with the same hash. -/
-def Collides (x : Bytes) : Prop :=
-  ∃ y : Bytes, y ≠ x ∧ y.length = x.length ∧ Bytes.keccak y = Bytes.keccak x
+/-- What `progLayout addr plan sb fb` runs before it reads the tape: the two call checks and the fetch. -/
+def front (addr size digest fb : Nat) : EvmStmt :=
+  .seq (P3NativeOrdinary.need (EvmDsl.eIsZero EvmDsl.eCallvalue))
+    (.seq (P3NativeOrdinary.need (EvmDsl.eEq EvmDsl.eCalldataSize (EvmDsl.pushNat fb)))
+      (P3NativeOrdinary.fetch addr size digest))
+
+/-- The `size` bytes at `0x30000` once the run from `s` has passed `front`, if it gets past it: what the
+code at `addr` returned to this run. -/
+def fetched (ctx : CallContext) (addr size digest fb : Nat) (s : Frame.State) : Option Bytes :=
+  match evalStmt P3Wide.fns ctx P3Wide.fns.size (front addr size digest fb) 0 s with
+  | .cont t => some (rd (mb t.machine.memory) 0x30000 (size % 2 ^ 256))
+  | .halt _ => none
+
+/-- **The run from `s` fetched a second preimage of `x`**: the bytes the code at `addr` returned to it
+(`fetched`) are not `x` and have its Keccak-256. -/
+def FetchCollides (ctx : CallContext) (addr size digest fb : Nat) (s : Frame.State) (x : Bytes) : Prop :=
+  match fetched ctx addr size digest fb s with
+  | some y => y ≠ x ∧ Bytes.keccak y = Bytes.keccak x
+  | none => False
+
+theorem eval_seq {fns : Array EvmFn} {ctx : CallContext} {rank hidden : Nat} (a b : EvmStmt) (s : Frame.State) :
+    evalStmt fns ctx rank (.seq a b) hidden s =
+      match evalStmt fns ctx rank a hidden s with
+      | .halt r => .halt r
+      | .cont m => evalStmt fns ctx rank b hidden m := by
+  simp only [evalStmt]
+  cases evalStmt fns ctx rank a hidden s <;> rfl
 
 theorem size_lt {p : Program} {n0 q : Nat} (wf : WF p n0 q) : (encode p).size < 2 ^ 256 := by
   have h := tapeEnd_le p
@@ -100,9 +124,11 @@ theorem size_lt {p : Program} {n0 q : Nat} (wf : WF p n0 q) : (encode p).size < 
   have : (encode p).size ≤ 6 * 16383 + 2 := by omega
   exact Nat.lt_of_le_of_lt this (by decide)
 
-/-- Bytes whose Keccak-256 is the plan's digest are the tape, unless they and the tape collide. -/
+/-- Bytes whose Keccak-256 is the plan's digest are the tape, unless these bytes are a second
+preimage of the tape. -/
 theorem holds_of_digest {p : Program} {n0 q : Nat} (wf : WF p n0 q) {F : Nat → UInt8}
-    (hk : ¬ Collides (bs (encode p)))
+    (hk : ¬ (rd F 0x30000 ((planOf n0 p).size % 2 ^ 256) ≠ bs (encode p) ∧
+      Bytes.keccak (rd F 0x30000 ((planOf n0 p).size % 2 ^ 256)) = Bytes.keccak (bs (encode p))))
     (h : (Bytes.keccak (rd F 0x30000 ((planOf n0 p).size % 2 ^ 256))).toNat =
       (planOf n0 p).digest % 2 ^ 256) :
     Holds F 0x30000 (bs (encode p)) := by
@@ -114,7 +140,8 @@ theorem holds_of_digest {p : Program} {n0 q : Nat} (wf : WF p n0 q) {F : Nat →
     exact Jaune.WordRepresentation.encode_toNat _
   rw [hs, hd] at h
   have he := U256.toNat_inj _ _ h
-  exact Classical.byContradiction fun hne => hk ⟨_, hne, P3OrdinaryRun.rd_length _ _ _, he⟩
+  rw [hs] at hk
+  exact Classical.byContradiction fun hne => hk ⟨hne, he⟩
 
 theorem returns_revert (out : Bytes) (o : Except Fault Frame.Exit) (h : IsRevertOrHalt o) :
     Returns out o := by
@@ -132,35 +159,57 @@ theorem returns_obs (out : Bytes) (e₁ e₂ : Except Fault Frame.Exit) (h : Exi
 
 /-- **From the first instruction.** Given what the program does after the fetch from any memory
 holding the tape, the whole of `progLayout` from an empty stack returns the same words, or halts
-exceptionally or reverts, when the tape has no Keccak-256 collision. The two call checks and the
-fetch are run as they are: the fetch's digest check is what places the tape in memory. -/
-theorem whole_of_rest {p : Program} {n0 q : Nat} (wf : WF p n0 q) (hk : ¬ Collides (bs (encode p)))
+exceptionally or reverts, unless the bytes the run fetched are a second preimage of the tape
+(`FetchCollides`). The two call checks and the fetch are run as they are: the fetch's digest check
+is what places the tape in memory. -/
+theorem whole_of_rest {p : Program} {n0 q : Nat} (wf : WF p n0 q)
     {ctx : CallContext} (addr sb fb : Nat) {out : Bytes}
     (hrest : ∀ (w : World) (T : Nat → UInt8), Holds T 0x30000 (bs (encode p)) →
       EvmHoare P3Wide.fns ctx P3Wide.fns.size 0 (fun s => ∃ F, Line w F [] s ∧ Above T F)
         (fun _ => False) (Returns out) (rest 3 (P3NativeOrdinary.progLayout addr (planOf n0 p) sb fb).main)) :
-    EvmHoare P3Wide.fns ctx P3Wide.fns.size 0 (fun s => s.machine.stack = []) (fun _ => False)
-      (Returns out) (P3NativeOrdinary.progLayout addr (planOf n0 p) sb fb).main := by
+    EvmHoare P3Wide.fns ctx P3Wide.fns.size 0
+      (fun s => s.machine.stack = [] ∧
+        ¬ FetchCollides ctx addr (planOf n0 p).size (planOf n0 p).digest fb s (bs (encode p)))
+      (fun _ => False) (Returns out) (P3NativeOrdinary.progLayout addr (planOf n0 p) sb fb).main := by
   have hR := returns_haltOk out
   have hE := returns_error out
   have hRev := returns_revert out
-  intro s hs
-  refine (show EvmHoare P3Wide.fns ctx P3Wide.fns.size 0 (Line s.world (mb s.machine.memory) [])
-    (fun _ => False) (Returns out)
-    (.seq (P3NativeOrdinary.need (EvmDsl.eIsZero EvmDsl.eCallvalue))
+  intro s ⟨hs, hnc⟩
+  have hfront : EvmHoare P3Wide.fns ctx P3Wide.fns.size 0 (Line s.world (mb s.machine.memory) [])
+      (fun t => t.machine.stack = [] ∧ (Bytes.keccak (rd (mb t.machine.memory) 0x30000
+        ((planOf n0 p).size % 2 ^ 256))).toNat = (planOf n0 p).digest % 2 ^ 256)
+      (Returns out) (front addr (planOf n0 p).size (planOf n0 p).digest fb) := by
+    refine hoare_seq (need_any hR hRev ?_) (hoare_seq (need_any hR hRev ?_) (fetch_line hR hE hRev _ _ _))
+    · exact hoare_seq (line_callvalue hR []) (hoare_ex fun v => hoare_weaken (fun _ h => h)
+        (fun t h => ⟨_, h⟩) (fun _ h => h)
+        (prun_sound hR (.prim (.coreOp 0x15)) (σ := (mb s.machine.memory, [if v = 0 then 1 else 0])) rfl))
+    · exact line_bin_ctx hR (fun st => line_calldatasize hR st)
+        (fun a c st => pcore_bin _ _ 0x14 (.inl rfl) a c st) []
+  have e : evalStmt P3Wide.fns ctx P3Wide.fns.size (P3NativeOrdinary.progLayout addr (planOf n0 p) sb fb).main 0 s =
+      evalStmt P3Wide.fns ctx P3Wide.fns.size (.seq (front addr (planOf n0 p).size (planOf n0 p).digest fb)
+        (rest 3 (P3NativeOrdinary.progLayout addr (planOf n0 p) sb fb).main)) 0 s := by
+    show evalStmt _ _ _ (.seq (P3NativeOrdinary.need (EvmDsl.eIsZero EvmDsl.eCallvalue))
       (.seq (P3NativeOrdinary.need (EvmDsl.eEq EvmDsl.eCalldataSize (EvmDsl.pushNat fb)))
         (.seq (P3NativeOrdinary.fetch addr (planOf n0 p).size (planOf n0 p).digest)
-          (rest 3 (P3NativeOrdinary.progLayout addr (planOf n0 p) sb fb).main)))) from ?_)
-    s ⟨rfl, rfl, by rw [hs]; rfl⟩
-  refine hoare_seq (need_any hR hRev ?_) (hoare_seq (need_any hR hRev ?_)
-    (hoare_seq (fetch_line hR hE hRev _ _ _) ?_))
-  · exact hoare_seq (line_callvalue hR []) (hoare_ex fun v => hoare_weaken (fun _ h => h)
-      (fun t h => ⟨_, h⟩) (fun _ h => h)
-      (prun_sound hR (.prim (.coreOp 0x15)) (σ := (mb s.machine.memory, [if v = 0 then 1 else 0])) rfl))
-  · exact line_bin_ctx hR (fun st => line_calldatasize hR st)
-      (fun a c st => pcore_bin _ _ 0x14 (.inl rfl) a c st) []
-  · intro t ⟨ht, hkk⟩
-    exact hrest t.world (mb t.machine.memory) (holds_of_digest wf hk hkk) t
+          (rest 3 (P3NativeOrdinary.progLayout addr (planOf n0 p) sb fb).main)))) _ _ = _
+    exact ((P3OrdinaryFront.eval_assoc _ _ _ s).trans
+      (P3OrdinaryFront.eval_right _ (fun t => P3OrdinaryFront.eval_assoc _ _ _ t) s)).symm
+  have h1 := hfront s ⟨rfl, rfl, by rw [hs]; rfl⟩
+  show match evalStmt P3Wide.fns ctx P3Wide.fns.size (P3NativeOrdinary.progLayout addr (planOf n0 p) sb fb).main 0 s
+    with | .cont _ => False | .halt o => Returns out o
+  rw [e, eval_seq]
+  cases hEv : evalStmt P3Wide.fns ctx P3Wide.fns.size (front addr (planOf n0 p).size (planOf n0 p).digest fb) 0 s with
+  | halt o => rw [hEv] at h1; exact h1
+  | cont t =>
+    rw [hEv] at h1
+    obtain ⟨ht, hkk⟩ := h1
+    have hnc' : ¬ (rd (mb t.machine.memory) 0x30000 ((planOf n0 p).size % 2 ^ 256) ≠ bs (encode p) ∧
+        Bytes.keccak (rd (mb t.machine.memory) 0x30000 ((planOf n0 p).size % 2 ^ 256)) =
+          Bytes.keccak (bs (encode p))) := fun c => hnc (by
+      unfold FetchCollides fetched
+      rw [hEv]
+      exact c)
+    exact hrest t.world (mb t.machine.memory) (holds_of_digest wf hnc' hkk) t
       ⟨_, ⟨rfl, rfl, by rw [ht]; rfl⟩, fun _ _ => rfl⟩
 
 #assert_std_axioms whole_of_rest
@@ -226,36 +275,37 @@ theorem s03_returns (ht : tight s03 = true) (u v : List F) (g : F)
 /-- **S03, the whole program.** From an empty stack, `P3NativeOrdinary.prog addr (plan s03)` (the
 contract `P3LocalLink` deploys, `progLayout addr (plan s03) 1104 1456`) returns the packed words
 of the ordinary S03 gates' constant and matrix reading, or halts exceptionally or reverts,
-whatever the code at `addr`, unless the tape `tape s03` has an explicit Keccak-256 collision. -/
+whatever the code at `addr`, unless the bytes the run fetched are a second preimage of `tape s03`. -/
 theorem whole_s03 (ht : tight s03 = true) (u v : List F) (g : F)
     (pub : List (BitVec 64)) (hu : u.length = 22) (hv : v.length = 23) (hpub : pub.length = 44)
-    (hcd : Calldata ctx.calldata (u ++ v ++ [g]) pub) (addr : Nat)
-    (hk : ¬ Collides (bs (tape s03))) :
-    EvmHoare P3Wide.fns ctx P3Wide.fns.size 0 (fun s => s.machine.stack = []) (fun _ => False)
+    (hcd : Calldata ctx.calldata (u ++ v ++ [g]) pub) (addr : Nat) :
+    EvmHoare P3Wide.fns ctx P3Wide.fns.size 0 (fun s => s.machine.stack = [] ∧
+        ¬ FetchCollides ctx addr (plan s03).size (plan s03).digest 1456 s (bs (tape s03))) (fun _ => False)
       (Returns (word (rep (ordConst pub u g)) ++ word (rep (ordMatrix pub u g (v.take 22)))))
       (P3NativeOrdinary.prog addr (plan s03)).main := by
   have hf := fits_of_tight ht
   rw [show s03.inputCount = 92 from rfl, show pubStart s03 = 48 from rfl] at hf
   have wf : WF (program s03) 92 48 := ⟨program_reads s03_ok, hf⟩
-  exact whole_of_rest wf hk addr 1104 1456 fun w T htape =>
+  exact whole_of_rest wf addr 1104 1456 fun w T htape =>
     s03_returns ht u v g pub hu hv hpub T htape hcd addr (w := w)
 
 /-- **S03 on the deployed bytes.** For the bytes `code` that `EvmProg.compile` gives for
 `P3NativeOrdinary.prog addr (plan s03)`, a Jaune frame running `code` from the first byte on an
 empty stack, with the call data laid out as `Calldata`, returns exactly
 `word (rep (ordConst pub u g)) ++ word (rep (ordMatrix pub u g (v.take 22)))` if it returns
-normally, or else `tape s03` has an explicit Keccak-256 collision (`Collides`). -/
+normally, or else the bytes this run fetched from `addr` are a second preimage of `tape s03`
+(`FetchCollides`). -/
 theorem s03_frame (ht : tight s03 = true) (u v : List F) (g : F)
     (pub : List (BitVec 64)) (hu : u.length = 22) (hv : v.length = 23) (hpub : pub.length = 44)
     (hcd : Calldata ctx.calldata (u ++ v ++ [g]) pub) (addr : Nat) (code : ByteArray)
     (hc : (P3NativeOrdinary.prog addr (plan s03)).compile = .ok code) (hCode : ctx.code = code)
     (s : Frame.State) (hEmpty : s.machine.stack = []) :
     Returns (word (rep (ordConst pub u g)) ++ word (rep (ordMatrix pub u g (v.take 22))))
-        (Frame.run ⟨0, ctx, s⟩) ∨ Collides (bs (tape s03)) := by
-  by_cases hk : Collides (bs (tape s03))
+        (Frame.run ⟨0, ctx, s⟩) ∨ FetchCollides ctx addr (plan s03).size (plan s03).digest 1456 s (bs (tape s03)) := by
+  by_cases hk : FetchCollides ctx addr (plan s03).size (plan s03).digest 1456 s (bs (tape s03))
   · exact .inr hk
   · exact .inl (Tactics.hoare_to_jaune_run hc hCode (returns_obs _) (fun _ h => h.elim)
-      (whole_s03 ht u v g pub hu hv hpub hcd addr hk) s hEmpty hEmpty)
+      (whole_s03 ht u v g pub hu hv hpub hcd addr) s hEmpty ⟨hEmpty, hk⟩)
 
 #assert_std_axioms whole_s03 s03_frame
 
@@ -332,18 +382,18 @@ theorem exitp_returns (ht : tight exitp = true) (u v : List F) (g : F)
 /-- **ExitP, the whole program.** From an empty stack, `progLayout addr (plan exitp) 984 1144` (the
 `exit_ordinary` contract `ExitP.linkAt` deploys) returns the packed words of the ordinary
 ExitP gates' constant and matrix reading, or halts exceptionally or reverts, whatever the code at
-`addr`, unless the tape `tape exitp` has an explicit Keccak-256 collision. -/
+`addr`, unless the bytes the run fetched are a second preimage of `tape exitp`. -/
 theorem whole_exitp (ht : tight exitp = true) (u v : List F) (g : F)
     (pub : List (BitVec 64)) (hu : u.length = 20) (hv : v.length = 20)
-    (hcd : Calldata ctx.calldata (u ++ v ++ [g]) (exitWords pub)) (addr : Nat)
-    (hk : ¬ Collides (bs (tape exitp))) :
-    EvmHoare P3Wide.fns ctx P3Wide.fns.size 0 (fun s => s.machine.stack = []) (fun _ => False)
+    (hcd : Calldata ctx.calldata (u ++ v ++ [g]) (exitWords pub)) (addr : Nat) :
+    EvmHoare P3Wide.fns ctx P3Wide.fns.size 0 (fun s => s.machine.stack = [] ∧
+        ¬ FetchCollides ctx addr (plan exitp).size (plan exitp).digest 1144 s (bs (tape exitp))) (fun _ => False)
       (Returns (word (rep (exitConst pub u g)) ++ word (rep (exitMatrix pub u g v))))
       (P3NativeOrdinary.progLayout addr (plan exitp) 984 1144).main := by
   have hf := fits_of_tight ht
   rw [show exitp.inputCount = 63 from rfl, show pubStart exitp = 43 from rfl] at hf
   have wf : WF (program exitp) 63 43 := ⟨program_reads exitp_ok, hf⟩
-  exact whole_of_rest wf hk addr 984 1144 fun w T htape =>
+  exact whole_of_rest wf addr 984 1144 fun w T htape =>
     exitp_returns ht u v g pub hu hv T htape hcd addr (w := w)
 
 /-- **ExitP on the deployed bytes**: the counterpart of `s03_frame`. -/
@@ -353,11 +403,11 @@ theorem exitp_frame (ht : tight exitp = true) (u v : List F) (g : F)
     (hc : (P3NativeOrdinary.progLayout addr (plan exitp) 984 1144).compile = .ok code)
     (hCode : ctx.code = code) (s : Frame.State) (hEmpty : s.machine.stack = []) :
     Returns (word (rep (exitConst pub u g)) ++ word (rep (exitMatrix pub u g v)))
-        (Frame.run ⟨0, ctx, s⟩) ∨ Collides (bs (tape exitp)) := by
-  by_cases hk : Collides (bs (tape exitp))
+        (Frame.run ⟨0, ctx, s⟩) ∨ FetchCollides ctx addr (plan exitp).size (plan exitp).digest 1144 s (bs (tape exitp)) := by
+  by_cases hk : FetchCollides ctx addr (plan exitp).size (plan exitp).digest 1144 s (bs (tape exitp))
   · exact .inr hk
   · exact .inl (Tactics.hoare_to_jaune_run hc hCode (returns_obs _) (fun _ h => h.elim)
-      (whole_exitp ht u v g pub hu hv hcd addr hk) s hEmpty hEmpty)
+      (whole_exitp ht u v g pub hu hv hcd addr) s hEmpty ⟨hEmpty, hk⟩)
 
 #assert_std_axioms whole_exitp exitp_frame
 
