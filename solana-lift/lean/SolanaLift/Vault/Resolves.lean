@@ -103,9 +103,11 @@ def turnJ : List Join := (Stm.all turnRest).branches.map fun s =>
 def progWord (o : Trail) : Bool := Sym.look .b8 0 (idAt - heap) o.at_.sym.cells = some (.ptr rProg 0)
 /-- As many entries wait as there are records. -/
 def waiting : Fact := ⟨.le, .bin .sub (.old .b8 0 (countAt - heap)) (.lit 2), .bin .sub (.old .b8 1 (aData + vDeposits)) (.old .b8 1 (aData + vResolved)), true⟩
+/-- No more are resolved than there are entries: the instruction asks it of the vault itself. -/
+def resolvedLeDeposits : Fact := ⟨.le, .old .b8 1 (aData + vResolved), .old .b8 1 (aData + vDeposits), true⟩
 /-- The account in place `r` is this program's. -/
 def oursAt (r : Nat) (o : Trail) : Bool := (List.range 4).all fun j => ([⟨.eq, .old .b8 r (aOwner + 8 * j), .old .b8 rProg (8 * j), true⟩] : List Fact) ∈ o.at_.sym.facts
-def preSays (o : Trail) : Bool := (oursAt 1 o && [waiting] ∈ o.at_.sym.facts && Sym.look .b8 0 (rAt - heap) o.at_.sym.cells = some (.old .b8 1 (aData + vResolved))) && progWord o && Sym.look .b8 0 (table - heap) o.at_.sym.cells = some (.ptr 1 0) && o.at_.sym.cells.all (·.free [8, 24, 32]) && vaultWord o && Sym.look .b8 0 (rI - heap) o.at_.sym.cells = some (.lit 2) && vaultTag.all (· ∈ o.at_.sym.facts)
+def preSays (o : Trail) : Bool := (oursAt 1 o && [waiting] ∈ o.at_.sym.facts && [resolvedLeDeposits] ∈ o.at_.sym.facts && Sym.look .b8 0 (rAt - heap) o.at_.sym.cells = some (.old .b8 1 (aData + vResolved))) && progWord o && Sym.look .b8 0 (table - heap) o.at_.sym.cells = some (.ptr 1 0) && o.at_.sym.cells.all (·.free [8, 24, 32]) && vaultWord o && Sym.look .b8 0 (rI - heap) o.at_.sym.cells = some (.lit 2) && vaultTag.all (· ∈ o.at_.sym.facts)
 theorem pre_runs : (match sweep [0, rData, rProg, 1] resolveJ 4000 ⟨⟨begins [0] id, [], resolvePre⟩, []⟩ with | some outs => outs.all preSays | none => false) = true := by decide +kernel
 
 /-- One round, the record at region 2. -/
@@ -156,7 +158,7 @@ structure Turning (S : Runtime) (g m : GuestMem) (c : Nat) (A : Nat → Nat) (D 
 
 /-- Where `n` more take their turns, no more are resolved than there are entries. -/
 def Queued (g m : GuestMem) (A : Nat → Nat) (D l n : Nat) : Prop :=
-  Open g D l → ∀ x y, dw g (A 0) vResolved = some x → dw g (A 0) vDeposits = some y → x.toNat ≤ y.toNat → ∃ z, wd m rAt = some z ∧ z.toNat + n ≤ y.toNat
+  Open g D l → ∀ x y, dw g (A 0) vResolved = some x → dw g (A 0) vDeposits = some y → ∃ z, wd m rAt = some z ∧ z.toNat + n ≤ y.toNat
 
 theorem mem_records {t : List Nat} {x : Nat × Nat} (h : x ∈ recordsW A t) : ∃ j ∈ t, x = (A j + (aData + dChain), 32) ∨ x = (A j + (aData + dKind), 40) := by
   obtain ⟨j, hj, h⟩ := List.mem_flatMap.1 h
@@ -510,7 +512,7 @@ theorem entry_turned (T : Tidy' S) (Y : SystemDoes S) (w : Walked g c A L D l) (
         rw [h0, pe] at this
         refine this.trans (congrArg some ?_)
         show V.val ε _ + 1 = _; rw [val b0, pe, hx1]; rfl
-      refine ⟨⟨(K01.mono fun x hx => ?_).trans (K2.mono fun x hx => List.mem_append_right _ hx), fun y hy => ?_, fun y hy => ?_, fun y hy => ?_, ?_, ht'⟩, fun y hy => ?_, fun op x y hx hy le => ?_⟩
+      refine ⟨⟨(K01.mono fun x hx => ?_).trans (K2.mono fun x hx => List.mem_append_right _ hx), fun y hy => ?_, fun y hy => ?_, fun y hy => ?_, ?_, ht'⟩, fun y hy => ?_, fun op x y hx hy => ?_⟩
       · rcases List.mem_append.1 hx with hx | hx
         · exact List.mem_append_left _ hx
         · refine List.mem_append_right _ ?_
@@ -529,18 +531,18 @@ theorem entry_turned (T : Tidy' S) (Y : SystemDoes S) (w : Walked g c A L D l) (
       · have := more (p := rI) (by omega) (by omega) (.inl (by omega)) mi hI
         rw [show m'.load .b8 (.ofNat rI) = _ from this] at hy
         cases hy; exact ofNat_add k 1
-      · obtain ⟨z, hz, le'⟩ := cn op x y hx hy le
+      · obtain ⟨z, hz, le'⟩ := cn op x y hx hy
         refine ⟨z + 1, more (p := rAt) (by omega) (by omega) (.inl (by omega)) ma hz, ?_⟩
         have := y.toNat_lt
         rw [UInt64.toNat_add, show (1 : UInt64).toNat = 1 from rfl]; omega
     · cases tn
 
 set_option maxRecDepth 8000 in
-/-- **All that the queue's turns write**, however many entries take theirs: the records of the accounts `t`, and the vault's number of resolved entries, which is at most that of its entries, and its chain. -/
+/-- **All that the queue's turns write**, however many entries take theirs: the records of the accounts `t`, and the vault's number of resolved entries, which is at most that of its entries whatever it was before, and its chain. -/
 theorem resolve_turns (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g c A L D l) {n d : Nat} (r : resolve.eval S statements (n + 1) d g = .ok g') :
     ∃ t, (∀ j ∈ t, j < c ∧ Turned S g A D l j) ∧ Keeps ([(heap, 32768)] ++ recordsW A t ++ partsAt vaultParts (A 0)) g g' ∧
       ((∀ i, i < 4 → ∀ x, wd g (A 0 + (aOwner + 8 * i)) = some x → ∀ y, wd g (D + l + 8 * i) = some y → x = y) ∧ (g.load .b8 (.ofNat (A 0 + (aData + 0)))).getD 0 = Kit.word "SSQVAULT") ∧
-      (Open g D l → ∀ x y, dw g (A 0) vResolved = some x → dw g (A 0) vDeposits = some y → x.toNat ≤ y.toNat → ∃ z, dw g' (A 0) vResolved = some z ∧ z.toNat ≤ y.toNat) ∧
+      (Open g D l → ∀ x y, dw g (A 0) vResolved = some x → dw g (A 0) vDeposits = some y → ∃ z, dw g' (A 0) vResolved = some z ∧ z.toNat ≤ y.toNat) ∧
       (∀ {P : Port} {rent : Nat}, Held P rent g (A 0) → Held P rent g' (A 0)) ∧ TagSame g g' := by
   have w := B.walked
   have F := B.flat
@@ -575,7 +577,7 @@ theorem resolve_turns (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g c A L D l
         ⟨fun i hi => ⟨hi, rfl, rfl⟩, fun i hi j hj _ _ ne => absurd ((List.mem_singleton.1 hi).trans (List.mem_singleton.1 hj).symm) ne⟩ hs r1
       have ok := List.all_eq_true.mp pr o ho
       simp only [preSays, oursAt, Bool.and_eq_true, List.all_eq_true, List.mem_range, vaultWord, progWord, decide_eq_true_eq] at ok
-      obtain ⟨⟨⟨⟨⟨⟨⟨⟨ow, wt⟩, aw⟩, pw⟩, tw⟩, cells⟩, vw⟩, iw⟩, tg⟩ := ok
+      obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨ow, wt⟩, ct⟩, aw⟩, pw⟩, tw⟩, cells⟩, vw⟩, iw⟩, tg⟩ := ok
       have b0 : ε.base 0 = heap := K.lay.heap
       have b1 : ε.base 1 = A 0 := by rw [eb]; exact base_acct (i := 0) (by decide)
       have m0 : 0 ∈ regionsOf [0] id := List.mem_cons_self
@@ -595,7 +597,7 @@ theorem resolve_turns (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g c A L D l
           · exact ⟨(heap + 32, 8), by simp, Nat.le_refl _, Nat.le_refl _⟩
       have old : ∀ {r o a : Nat} {x : UInt64}, ε.base r = a → wd g (a + o) = some x → (V.old .b8 r o).val ε = x := fun hb e => by
         show (ε.g0.load _ (.ofNat (ε.base _ + _))).getD 0 = _; rw [hb, e0, show g.load .b8 _ = _ from e]; rfl
-      refine ⟨⟨K1, ?_, ?_, ?_, ?_, fun _ h => by cases h⟩, say (by decide) (by decide) iw, fun ⟨R, _⟩ x y hx hy le => ?_, fun i hi x hx y hy => ?_⟩
+      refine ⟨⟨K1, ?_, ?_, ?_, ?_, fun _ h => by cases h⟩, say (by decide) (by decide) iw, fun ⟨R, _⟩ x y hx hy => ?_, fun i hi x hx y hy => ?_⟩
       · have := say (p := idAt) (by decide) (by decide) pw
         rwa [show (V.ptr rProg 0).val ε = .ofNat (D + l) by show UInt64.ofNat (ε.base rProg + 0) = _; rw [eb]; rfl] at this
       · have := say (p := table) (by decide) (by decide) tw
@@ -614,6 +616,10 @@ theorem resolve_turns (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g c A L D l
           · exact turns_off w (fun _ h => by cases h) (.inr (.inr (.inr (.inl ⟨0, c0, by omega, .inl (by have : dChain = 74 := rfl; omega)⟩)))) x hx]
         exact f
       · refine ⟨x, (K.heap_word m0 (by rw [e0]; exact R) (Nat.le_refl _) (p := rAt) (by decide) (by decide) aw).trans (congrArg some (old b1 hx)), ?_⟩
+        have le : x.toNat ≤ y.toNat := by
+          have f := K.fact ct
+          simp only [resolvedLeDeposits, Fact.holds, evalJcc64, decide_eq_true_eq, UInt64.le_iff_toNat_le] at f
+          rwa [old b1 hx, old b1 hy] at f
         have f := K.fact wt
         have := x.toNat_lt; have := y.toNat_lt
         have cw : (V.old .b8 0 (countAt - heap)).val ε = .ofNat c := old b0 (by rw [show heap + (countAt - heap) = countAt from rfl]; exact w.count)
@@ -705,12 +711,12 @@ theorem resolve_turns (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g c A L D l
       · exact ⟨x, List.mem_cons_of_mem _ hx, Nat.le_refl _, Nat.le_refl _⟩
     have vtag0 : (g.load .b8 (.ofNat (A 0 + (aData + 0)))).getD 0 = Kit.word "SSQVAULT" := by
       rw [← I.tag, show m2.load .b8 (.ofNat (A 0 + (aData + 0))) = g.load .b8 (.ofNat (A 0 + (aData + 0))) from I.keeps.wd F (by omega) fun x hx => by have := off0 x hx; omega]
-    refine ⟨t, I.turned, (K2.mono fun x hx => List.mem_append_left _ hx).trans (K3.mono fun x hx => ?_), ⟨ours, vtag0⟩, fun op x y hx hy le => ?_,
+    refine ⟨t, I.turned, (K2.mono fun x hx => List.mem_append_left _ hx).trans (K3.mono fun x hx => ?_), ⟨ours, vtag0⟩, fun op x y hx hy => ?_,
       fun hV => (untouched K eb e0 (i := 0) (by decide) m0 (by decide) un (hV.kept I.keeps F (by omega) off0)).1, fun t' ht' => ?_⟩
     · rcases List.mem_append.1 hx with hx | hx
       · exact List.mem_append_left _ (List.mem_append_left _ hx)
       · exact List.mem_append_right _ hx
-    · obtain ⟨z, hz, le'⟩ := cnt op x y hx hy le
+    · obtain ⟨z, hz, le'⟩ := cnt op x y hx hy
       refine ⟨z, ?_, by omega⟩
       have vr : aData + vResolved + 8 ≤ 10328 := by decide
       have hx2 : wd m2 (A 0 + (aData + vResolved)) = some x := (I.keeps.wd F (by omega) fun x hx => by have := off0 x hx; omega).trans hx

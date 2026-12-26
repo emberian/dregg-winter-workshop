@@ -199,7 +199,8 @@ def resolve : Stm := .all [
   must 110 (le (lit 3) (at_ countAt)), must 111 (le 3 ixl), put wVault (acct 0), put wSys (acct 1), isVault (at_ wVault),
   put wN (w1 ixd 2), put wHolders (ixd + 3), must 112 (le (at_ wN) 32), must 113 (le (3 + .bin .lsh (at_ wN) 5) ixl),
   put rOut (ixd + 3 + .bin .lsh (at_ wN) 5), put rEnd (ixd + ixl),
-  put rAt (field (at_ wVault) vResolved), must 114 (le (at_ countAt - 2) (field (at_ wVault) vDeposits - at_ rAt)),
+  -- The difference is of a count that is no more than the entries, whatever the vault says.
+  put rAt (field (at_ wVault) vResolved), must 114 (le (at_ rAt) (field (at_ wVault) vDeposits)), must 114 (le (at_ countAt - 2) (field (at_ wVault) vDeposits - at_ rAt)),
   put rSaid (at_ wN),
   .unless (eq (at_ wN) 0) <| .all [
     put wWord (.lit (word "SSQOPEN1")), copy 32 (lit (wWord + 8)) (at_ wVault) 0 aKey, put (wWord + 40) (at_ rAt),

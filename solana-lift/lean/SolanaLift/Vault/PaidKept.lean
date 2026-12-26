@@ -295,11 +295,11 @@ theorem resolve_kept (T : Tidy' S) (Y : SystemDoes S) : Kept H N vault S Tx K Q 
     (word (p := aData + o) c0 (by omega) (fun _ => by omega) fun ⟨j, hj, e⟩ => absurd e (ht j hj).2.other).trans e
   have seat' : Seat more P Bs g' (A 0) := by
     obtain ⟨x, x1, x2⟩ := seat.seq
-    obtain ⟨y, y1, y2⟩ := seat.resolved
+    obtain ⟨y, y1, -⟩ := seat.resolved
     obtain ⟨z, z1, z2⟩ := seat.claimed
     obtain ⟨u, u1, u2⟩ := seat.keys
     obtain ⟨m, m1, m2⟩ := hV.made
-    obtain ⟨y', h1, h2⟩ := cnt op y m y1 m1 (by rw [m2]; exact y2)
+    obtain ⟨y', h1, h2⟩ := cnt op y m y1 m1
     exact ⟨⟨x, vword (by decide) x1, x2⟩, ⟨y', h1, by rw [← m2]; exact h2⟩, ⟨z, vword (by decide) z1, z2⟩, seat.exits, ⟨u, vword (by decide) u1, u2⟩⟩
   exact .inr ⟨P, Bs, [], .inl rfl, mine, held hV, seat', same, fun i hi => (each i hi).1, fun _ _ _ r => r, fun i hi => (each i hi).2⟩
 
