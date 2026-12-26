@@ -227,6 +227,20 @@ theorem honest_responder_never_leaked {i : Fin n} {k : Nat} {a b : Bonds n}
 /-- None of the seats `W` has a valid share on record. -/
 def Withheld (R : Rule n ShareVk Batch Share) (W : Fin n → Bool) (r : Record n Batch Share) : Prop := ∀ j, W j = true → present R r j = false
 
+/-- An audit identifies the seats that really withheld. Any coalition
+whose members lost stake failed to supply valid shares on this record. -/
+theorem Withheld.of_losses {b b' : Bonds n} {r : Record n Batch Share} {W : Fin n → Bool}
+    (audit : auditMissingShares R b r = some b') (lost : ∀ j, W j = true → b'.stake j < b.stake j) :
+    Withheld R W r := by
+  obtain ⟨rfl, _⟩ := audit_is audit
+  intro j member
+  cases p : present R r j with
+  | false => rfl
+  | true =>
+    have loss : b.stake j - debit R b r j < b.stake j := lost j member
+    rw [present_pays_nothing p] at loss
+    omega
+
 /-- More than `n - t` seats that withhold leave fewer than `t`. -/
 theorem withheld_stalls {W : Fin n → Bool} (big : n < R.t + count W) {r : Record n Batch Share} (h : Withheld R W r) : count (present R r) < R.t := by
   have : count (present R r) + count W ≤ n := by
@@ -432,6 +446,39 @@ def Duty.Authenticates {P : Type} (D : Duty Proof) (H : Comp) (Q : Asked) (cfg :
       NextDeposits H Q cfg lo x.deposits ∧ hi = lo + x.deposits.length ∧
       x.acts = owes x.exits (w64 lo) x.deposits ∧ es = x.exits.map (fun e => (e.to, e.n.toNat))
 
+/-- A reader checks the proof against the prover, roots, and resolved deposits,
+returning the public crossings. The duty itself checks both counts and payouts. -/
+def Duty.fromBook (leader : Nat → Dg) (rate : Nat)
+    (read : Dg → Dg → Nat → List Deposit → Dg → Proof → Option Left) : Duty Proof where
+  leader := leader
+  rate := rate
+  verifies who pre lo hi ds es post proof :=
+    match read who pre lo ds post proof with
+    | none => false
+    | some x => decide (hi = lo + x.deposits.length ∧ ds.length = x.deposits.length ∧
+        x.acts = owes x.exits (w64 lo) x.deposits ∧ es = x.exits.map (fun e => (e.to, e.n.toNat)))
+
+/-- Local entry checks against the supplied slice become the book's absolute
+indices. No assumption about the reader is needed for the cursor or payouts. -/
+theorem Duty.fromBook_authenticates {P : Type} {be : Backend P} (cfg : Config)
+    (leader : Nat → Dg) (rate : Nat) (read : Dg → Dg → Nat → List Deposit → Dg → Proof → Option Left)
+    (sound : ∀ who pre lo ds post proof x, read who pre lo ds post proof = some x →
+      BookStep H Q pre vault post x ∧ (∀ y ∈ x.claims, Held H Q be vault y) ∧
+      ∀ i (h : i < x.deposits.length), ∃ d, ds[i]? = some d ∧ EntryIs H Q d x.deposits[i]) :
+    (Duty.fromBook leader rate read).Authenticates H Q cfg be vault := by
+  intro who pre lo hi es post proof ok
+  simp only [Duty.fromBook] at ok
+  split at ok
+  · cases ok
+  next x hx =>
+    obtain ⟨size, _, actions, exits⟩ := of_decide_eq_true ok
+    obtain ⟨step, held, entries⟩ := sound _ _ _ _ _ _ _ hx
+    refine ⟨x, step, held, ?_, size, actions, exits⟩
+    intro i h
+    obtain ⟨d, got, entry⟩ := entries i h
+    rw [slice, List.getElem?_take_of_lt (by omega), List.getElem?_drop] at got
+    exact ⟨d, got, entry⟩
+
 /-- The kernel assumptions and the opening of the root from which the batch starts. -/
 structure Opening {P : Type} (D : Duty Proof) (H : Comp) (Q : Asked) (cfg : Config) (be : Backend P)
     (law : Law) (vault pre : Dg) (lo : Nat) (s : L2State) : Prop where
@@ -447,6 +494,18 @@ structure Opening {P : Type} (D : Duty Proof) (H : Comp) (Q : Asked) (cfg : Conf
   root : RootIn H Q s
   opens : rootOf H s = pre
   cursor : s.inbox = lo
+
+/-- Reconstruct the opening at any settled cursor by replaying the certified
+prefix from the initial ledger. This includes the initial vault with no batches. -/
+theorem Opening.of_chain {P : Type} [Nonempty P] {D : Duty Proof} {cfg : Config} {be : Backend P}
+    {law : Law} {s₀ : L2State} {pre : Dg} {lo : Nat}
+    (auth : D.Authenticates H Q cfg be vault) (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg)
+    (honest : Honest H Q cfg be law) (faithful : Faithful cfg be law) (keeps : Keeps law)
+    (sigs : TakesSigs H Q be vault) (z : s₀.inbox = 0) (g : Good s₀) (w : StateIn H Q s₀) (ri : RootIn H Q s₀)
+    (chain : Chained H Q cfg be vault s₀ pre lo) :
+    Opening D H Q cfg be law vault pre lo (replay cfg law s₀ (cfg.deposits.take lo)) := by
+  obtain ⟨cursor, good, state, root, opens, _⟩ := chained_is_replay nb bc honest faithful keeps sigs z g w ri chain
+  exact ⟨auth, nb, bc, honest, faithful, keeps, sigs, good, state, root, opens, cursor⟩
 
 /-- The root and the entire kernel run are determined by the resolved slice. -/
 theorem Opening.executes {P : Type} [Nonempty P] {D : Duty Proof} {cfg : Config} {be : Backend P} {law : Law}
@@ -465,6 +524,29 @@ theorem Opening.executes {P : Type} [Nonempty P] {D : Duty Proof} {cfg : Config}
   change u = replay cfg law s (slice cfg.deposits lo hi) at eq
   rw [← eq]
   exact ⟨⟨as, ran⟩, atEnd, good, state, root, post'⟩
+
+/-- A verified continuation of a settled chain opens the replay of the longer
+prefix. The kernel run connects the two prefix states at exactly these cursors. -/
+theorem verified_continuation {P : Type} [Nonempty P] {D : Duty Proof} {cfg : Config} {be : Backend P}
+    {law : Law} {s₀ : L2State} {pre who post : Dg} {lo hi : Nat} {es : List (Dg × Nat)} {proof : Proof}
+    (auth : D.Authenticates H Q cfg be vault) (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg)
+    (honest : Honest H Q cfg be law) (faithful : Faithful cfg be law) (keeps : Keeps law)
+    (sigs : TakesSigs H Q be vault) (z : s₀.inbox = 0) (g : Good s₀) (w : StateIn H Q s₀) (ri : RootIn H Q s₀)
+    (chain : Chained H Q cfg be vault s₀ pre lo)
+    (proved : D.verifies who pre lo hi (slice cfg.deposits lo hi) es post proof = true) :
+    Chained H Q cfg be vault s₀ post hi ∧
+    Opening D H Q cfg be law vault post hi (replay cfg law s₀ (cfg.deposits.take hi)) ∧
+    ∃ as, Took cfg be law (replay cfg law s₀ (cfg.deposits.take lo)) as (replay cfg law s₀ (cfg.deposits.take hi)) := by
+  have before := Opening.of_chain auth nb bc honest faithful keeps sigs z g w ri chain
+  obtain ⟨⟨as, ran⟩, _⟩ := before.executes proved
+  obtain ⟨x, batch, held, entries, size, actions, _⟩ := auth _ _ _ _ _ _ _ proved
+  have after : Chained H Q cfg be vault s₀ post hi := size.symm ▸ Chained.batch chain batch held entries actions
+  refine ⟨after, Opening.of_chain auth nb bc honest faithful keeps sigs z g w ri after, as, ?_⟩
+  have join : cfg.deposits.take lo ++ slice cfg.deposits lo hi = cfg.deposits.take hi := by
+    rw [slice, ← List.take_add, Nat.add_sub_of_le (by omega)]
+  rw [← join]
+  simp only [replay, List.foldl_append]
+  exact ran
 
 /-- Changing just the settled root cannot preserve acceptance, even with another proof. -/
 #tooth tooth_replay_fixes_the_root : ∀ {P : Type} [Nonempty P] {D : Duty Proof} {cfg : Config} {be : Backend P} {law : Law}
@@ -907,9 +989,9 @@ def after : Nat → Option (Bonds 4)
       some ([1000, 1000, 307, 307], 90, 1296)] := by
   decide +kernel
 
-#assert_std_axioms over_le over_add over_one le_over leak_le leak_pos leak_all audit_is debit_le present_pays_nothing silent_pays honest_responder_never_leaked withheld_stalls streak_in_a_row
+#assert_std_axioms over_le over_add over_one le_over leak_le leak_pos leak_all audit_is debit_le present_pays_nothing silent_pays honest_responder_never_leaked Withheld.of_losses withheld_stalls streak_in_a_row
   ejected_in_a_row others_keep withholding_coalition_bounded_and_ejected every_stall_is_paid_for amt_each rebates_le_half exact_bond_and_rebate_conservation silence_never_pays once_an_epoch waits_iff
-  Opening.executes tooth_replay_fixes_the_root tooth_recorded_share_stays tooth_without_proofs_no_settlement takeover_step step_goes since_running since_facts live_until_the_window permissionless_takeover_keeps_vault_live_and_executes_entry alone_steps anybody_takes_over two_tier_liveness_refines_boundary
+  Duty.fromBook_authenticates Opening.of_chain Opening.executes verified_continuation tooth_replay_fixes_the_root tooth_recorded_share_stays tooth_without_proofs_no_settlement takeover_step step_goes since_running since_facts live_until_the_window permissionless_takeover_keeps_vault_live_and_executes_entry alone_steps anybody_takes_over two_tier_liveness_refines_boundary
   an_entry_is_taken_or_returned accountable_silence_never_freezes nothing_lapses_unaudited sum_between sum_set purse_is_conserved parts_earn_what_the_whole_does tooth_nobody_takes_over_early
   tooth_two_of_four_withhold
 
