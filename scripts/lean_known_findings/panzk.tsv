@@ -93,13 +93,11 @@ premise never established	PanZk.Pool.Pool5JoinSplitEvm.Ports.SixRoundPair	run: t
 premise never established	PanZk.Pool.RoutedNullifiersSlab.BlockOpened	run
 premise never established	PanZk.Pool.SwapClear.LotOk	run
 premise never established	PanZk.Solana.AccountMap.Consistent	run: the map and lattice vector the bank computes from its accounts
-premise never established	PanZk.Solana.ArxFill.TreeOrder	to prove: for all lengths; checked per keyed shape by treeOrderB only
 premise never established	PanZk.Solana.Blake3.Tree.OpensImage	run: the tree opens the image's chunks
 premise never established	PanZk.Solana.Poh.Agree	run: equal hash and mixin
 premise never established	PanZk.Solana.Poh.SameCounts	run: same shape and signature counts; decidable
 premise never established	PanZk.Solana.PohSlab.Joined	run: receipts hold and chain by their public words
 premise never established	PanZk.Solana.PohSlab.SlotReceipts	run: what the slot's receipts must be per entry, checked from public words
-premise never established	PanZk.Solana.TermComplete.TreeFill	to prove: from ArxFill.TreeOrder, which is itself checked per shape only
 premise never established	PanZk.ToolCall.Established	run: delegation, admission, shape and witnessed relation of a tool call
 premise never established	PanZk.ToolCall.JournalCell.Journals	run: the history's entries are the journal's records in order
 premise never established	PanZk.ToolCall.MeterChained	run: each record's spent is the running meter
