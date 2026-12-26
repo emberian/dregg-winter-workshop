@@ -129,6 +129,9 @@ pub struct Plan {
     pub first_epoch: u64,
     #[serde(default = "max_seqs")]
     pub max_seqs: u64,
+    /// Slots of Solana in one of the ledger's. Among many producers one of these in forty has a block, so there it is one unless the plan says otherwise: a block every 16 seconds.
+    #[serde(default)]
+    pub slot_len: Option<u64>,
     #[serde(default)]
     pub gather_ms: Option<u64>,
     /// How long a round of the members may take, at every node (default: as `keygen` has it).
@@ -364,6 +367,7 @@ impl Plan {
             first_epoch: self.producers.is_empty().then_some(self.first_epoch.min(self.max_seqs)),
             program_id: Some(at.vault),
             exit_verifier: Some(at.verifier),
+            slot_len: self.slot_len.unwrap_or(if self.producers.is_empty() { made.slot_len } else { 1 }),
             lease_slots: self.lease_slots,
             unbond_slots: self.lease_slots,
             wind_slots: self.wind_slots,

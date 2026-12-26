@@ -50,6 +50,7 @@ runs = ["committee-2..3", "prover-0", "watchtower", "follower-0", "outside-prove
 | `settled_by` | `proof` | Or `committee` |
 | `lease_slots`, `wind_slots` | 9,000 | As `keygen` has them. 9,000 is the least that it takes where Solana is not on the node's own machine |
 | `first_epoch`, `max_seqs` | 64, 1,024 | Batches until the committee hands over |
+| `slot_len` | 1 with many producers, else as `keygen` has it | Slots of Solana in one of the ledger's. One in forty of those has a block where producers are many: with 1 that is one every 16 seconds, with the 5 of a public network one every 80 |
 | `fault_bound` | the most that a third allows | Members that may be corrupt |
 | `gather_ms`, `round_timeout_ms` | as `keygen` has them | Of the sequencer, and of every node |
 | `purse` | 50 batches, then one in four minutes | What the sequencer [settles for nothing](operating.md#settings-of-the-sequencer): `{ burst = 100000, every_ms = 1000, settle_lamports = 1750000 }` for a network that is to be used hard. With the default people soon wait for minutes, as on a public one |
