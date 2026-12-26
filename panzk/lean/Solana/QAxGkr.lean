@@ -22,12 +22,10 @@ protocol's soundness, stated over bit tables and round constants; here it is sai
   its boundary claims are true of the table are at most a `gkrErr p Y L / |S|` fraction, `L` the number
   of rounds.
 
-What this does not give: `KeccakRows` itself. The bound is over the verifier's coins; that the two
-boundary claims are true of the committed table is the opening of that table (`BinPcs`), and that the
-coins are the transcript's is Fiat-Shamir. Both are outside this statement, and so is the wiring
-sumcheck that `CallsEqsHold` stands for, of which there is no Lean model: `Dsig.Spine.Wiring` treats
-copies and constants of single bits, and the equations of a chained block (`blockInfo`, `chain`) have
-three terms.
+This bound is over public coins and assumes both boundary claims are true of the committed
+table. The companion theorem `callsEqsHold_or_wiring_bound` in `Solana.QAxSumcheck` treats
+the wiring equations on that table, including the three terms of a chained digest copy.
+Both bounds leave authentication of the openings and Fiat-Shamir to the caller.
 -/
 
 namespace Solana.QAx

@@ -41,6 +41,36 @@ def boundary (m : Nat) (tin tout : Table Bool) : Table F :=
 def defects (dom : UInt8) (cs : List Call) (m : Nat) (tin tout : Table Bool) : Nat → F :=
   defect (equations dom cs (2^m)) (stacked (2^m) tin tout)
 
+/-- The bit sums behind `ConstWeights::of_perm`, weighted by the instance
+coordinates. At 11 low coordinates an input row begins at 2048*i and an
+output row at 2048*(i+N). The side factor has yet to be applied. -/
+def sideSum (es : Nat → Equation) (lo inst : List F) (side : Nat) : F :=
+  sumTo (fun i => mul (eqTab inst i)
+    (sumTo (fun j => mul (eqTab lo j)
+      (bitVal (es (j + 2^lo.length * (i + 2^inst.length * side))).rhs))
+      (2^lo.length))) (2^inst.length)
+
+/-- The public target of the verifier is the two sums combined by
+`ConstWeights::total`. The top coordinate selects the side. -/
+theorem target_sides (h2 : Char2 F) (es : Nat → Equation) (lo inst : List F) (b : F) :
+    target es (lo ++ (inst ++ [b])) =
+      add (mul (add one b) (sideSum es lo inst 0)) (mul b (sideSum es lo inst 1)) := by
+  let v := fun h => mle (fun j => (bitVal (es (j + 2^lo.length * h)).rhs : F)) lo
+  have he : ∀ side, mle (fun i => v (i + 2^inst.length * side)) inst = sideSum es lo inst side := by
+    intro side
+    rw [← sum_eq_mul_eq_mle]
+    apply sumTo_congr
+    intro i _
+    unfold v
+    rw [← sum_eq_mul_eq_mle]
+  rw [target, mle_append]
+  change mle v (inst ++ [b]) = _
+  rw [mle_append, ← he 0, ← he 1]
+  have single (f : Nat → F) : mle f [b] = add (mul (add one b) (f 0)) (mul b (f 1)) := by
+    change add (f 0) (mul b (sub (f 1) (f 0))) = _
+    rw [sub_char2 h2, left_distrib, right_distrib, one_mul, add_assoc, add_comm (mul b (f 1))]
+  exact single _
+
 theorem weighted_sum (h2 : Char2 F) (dom : UInt8) (cs : List Call) (m : Nat)
     (tin tout : Table Bool) (L : Layout F) (s : List F)
     (hf : fits dom cs (2^m) = true) (hl : L.Agrees dom cs m s) :
@@ -221,6 +251,6 @@ theorem chained_zero_test_nonzero (F : Type) [LawfulIntegralDomain F] :
 
 end Solana.QAx
 
-#assert_std_axioms Solana.QAx.Wiring.complete Solana.QAx.Wiring.weighted_sum
+#assert_std_axioms Solana.QAx.Wiring.target_sides Solana.QAx.Wiring.complete Solana.QAx.Wiring.weighted_sum
   Solana.QAx.callsEqsHold_of_verify Solana.QAx.Wiring.exceptional_bound
   Solana.QAx.callsEqsHold_or_wiring_bound Solana.QAx.chained_verified Solana.QAx.chained_zero_test_nonzero
