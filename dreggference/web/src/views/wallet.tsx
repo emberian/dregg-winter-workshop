@@ -14,6 +14,7 @@ import { Keys, Unsaved } from "./keys";
 import { Seen, askFor, linkTo, onDevnet } from "./links";
 import { People, To, Waits, Who, addressed } from "./names";
 import { type Directory, RECORDS, type Thing, directory, nameOf, objectHref } from "../objects";
+import { Discovery } from "./cash";
 import { TradeCash } from "./trade_cash";
 import { Crossing } from "./crossing";
 import { priceOf } from "./ranges";
@@ -35,7 +36,7 @@ export function You(p: Personal & { at: string }) {
     });
   });
   return <>
-    <nav ref={tabs} class="tabs" aria-label="You">
+    <nav ref={tabs} class="tabs" aria-label="You" style={{ "flex-wrap": "wrap", "column-gap": "clamp(10px, 3vw, 18px)" }}>
       <For each={SECTIONS}>{([path, label]) =>
         <a href={path ? "#/you/" + path : "#/you"} aria-current={path === p.at ? "page" : undefined}>{label}</a>}
       </For>
@@ -103,6 +104,7 @@ function Holdings(p: Personal & { me: Me }) {
   return <div class="columns">
     <div class="stack wide">
       <Panel title={chain.network()?.name ?? "Balances"} side={<a href="#/you/pay">Send or request SOL</a>}>
+        <h3>Public account</h3>
         <Switch fallback={<p class="empty">No public account yet. <a href="#/you/pay">Open an account</a></p>}>
           <Match when={bad(session.view()?.account)}>{e => <p class="outcome" role="alert" data-is="failed">
             Couldn’t read your public balance. {e()} <button type="button" class="text" onClick={() => void session.refresh()}>Retry</button>
@@ -123,8 +125,23 @@ function Holdings(p: Personal & { me: Me }) {
             </Show>
           </Show>}</Match>
         </Switch>
+        <Show when={chain.runs().notes && chain.state()?.of}>
+          <h3>Shielded pool notes</h3>
+          <Show when={!bad(session.view()?.batch)} fallback={<p role="alert" class="outcome" data-is="failed">Couldn’t verify notes. {bad(session.view()?.batch)}</p>}>
+          <Show when={session.showing() && show.state().is !== "busy"} fallback={
+            <Go of={show} name="Show private balance" busy="Reading notes…" quiet />
+          }>
+            <Show when={chain.state()?.of?.recordsWhole === false}><p class="notice">This node has a partial payment history. Some notes may be missing.</p></Show>
+            <Show when={notes().length} fallback={<p class="empty">No unspent notes found.</p>}>
+              <p class="balance">{notes().join(" + ")}</p>
+            </Show>
+            <a href="#/you/notes">Manage notes</a>
+          </Show></Show>
+          <Discovery chain={chain} session={session} />
+        </Show>
+        <h3>On Solana</h3>
         <Facts of={[
-          ["Solana address", <Copy text={me.address} what="your Solana address" />],
+          ["Address", <Copy text={me.address} what="your Solana address" />],
           ["Solana balance", <Show when={good(session.view()?.solana)} fallback={bad(session.view()?.solana) ?? "Reading…"}>{s => sol(s().balance)}</Show>],
         ]} />
         <Show when={second.latest}>{a => <>
@@ -133,19 +150,6 @@ function Holdings(p: Personal & { me: Me }) {
           <p class="fine">A second account of your wallet. Payment links that you make or take, contracts and agents are paid from it and pay into it. Everybody can see it. <a href={"#/network/account/" + base58(a().address)}>History</a></p>
           <Go of={out} name="Send it to Solana" busy="Sending…" quiet disabled={a().lamports <= FEE} />
         </>}</Show>
-        <Show when={chain.runs().notes && chain.state()?.of}>
-          <h3>Private notes</h3>
-          <Show when={!bad(session.view()?.batch)} fallback={<p role="alert" class="outcome" data-is="failed">Couldn’t verify notes. {bad(session.view()?.batch)}</p>}>
-          <Show when={session.showing() && show.state().is !== "busy"} fallback={
-            <Go of={show} name="Show private balance" busy="Reading notes…" quiet />
-          }>
-            <Show when={chain.state()?.of?.recordsWhole === false}><p class="notice">This node has a partial payment history. Some notes may be missing.</p></Show>
-            <Show when={notes().length} fallback={<p class="empty">No unspent notes found.</p>}>
-              <p class="amount">{notes().join(" + ")}</p>
-            </Show>
-            <a href="#/you/notes">Manage notes</a>
-          </Show></Show>
-        </Show>
       </Panel>
       <Positions chain={chain} session={session} objects={objects} here={here()} deals={second.latest?.address} />
     </div>
@@ -155,6 +159,9 @@ function Holdings(p: Personal & { me: Me }) {
       <Show when={session.view()?.activity.length} fallback={<Panel title="Activity"><p class="empty">No activity in this browser yet.</p></Panel>}>
         <Activity chain={chain} session={session} />
       </Show>
+      <Panel title="Access" side={<a href="#/you/keys">Keys and recovery</a>}>
+        <p class="fine">Check how to reopen this wallet before changing devices.</p>
+      </Panel>
       <Show when={chain.runs().names}>
         <Panel title="Names" side={<a href="#/apps/names">Manage names</a>}>
           <Show when={session.view()?.names.length} fallback={<p class="empty">No names registered in this browser.</p>}>

@@ -5,9 +5,10 @@ import { For, Show, createResource, createSignal } from "solid-js";
 import type { Chain } from "../chain";
 import { unhex } from "../../wallet-ext/src/wire";
 import { pqtr16 } from "../lib/pqtr16";
-import { sol, some } from "../format";
+import { parseNameLocator } from "../lib/zooko_resolver";
+import { sol, some, units } from "../format";
 import type { Session } from "../session";
-import { Copy, CopyButton, Sheet, Facts, Field, Go, Lenses, Panel, doing } from "../ui";
+import { Bar, Copy, CopyButton, Sheet, Facts, Field, Go, Lenses, Panel, doing } from "../ui";
 
 /** The names of the networks on which this wallet's key is good. */
 const Networks = (p: { chain: Chain }) => <>{p.chain.networks().length > 1 ? p.chain.networks().map(n => n.name).join(" and ") : p.chain.network()?.name}</>;
@@ -101,11 +102,133 @@ export function Keys(p: { chain: Chain; session: Session }) {
       </Panel>
       <IfItStops session={session} />
     </>}</Show>
-    <GuardianReview />
+    <Show when={session.me()?.address && !session.waits() && !session.elsewhere() && JSON.stringify([session.me()?.address, chain.network()?.vault])} keyed>
+      {_id => <GuardianReview session={session} />}
+    </Show>
+    <Show when={!session.me()}><GuardianReview session={session} /></Show>
+    <SpendingTiers />
   </div>;
 }
 
-export function GuardianReview() {
+// The guarded SOL account has three caps, shared exposure, and a drawdown
+// floor only on Standard. Quote a single payment with no earlier exposure.
+function SpendingTiers() {
+  const [peak, setPeak] = createSignal(""), [payment, setPayment] = createSignal("");
+  const [hot, setHot] = createSignal(""), [windowCap, setWindow] = createSignal(""), [tx, setTx] = createSignal("");
+  const [loss, setLoss] = createSignal(10);
+  const rows = () => {
+    const high = units(peak(), 9), amount = units(payment(), 9), limit = units(windowCap(), 9);
+    const quick = units(hot(), 9), one = units(tx(), 9);
+    if (!high || !amount || limit === undefined || quick === undefined || one === undefined) return;
+    if ([high, amount, limit, quick, one].some(n => n >= 1n << 64n)) return;
+    if (one > quick || quick > limit) return;
+    const min = (a: bigint, b: bigint) => a < b ? a : b;
+    return [
+      { name: "Hot", cap: min(one, high), why: "Per payment, within " + sol(quick) + " per window" },
+      { name: "Standard", cap: min(limit, high * BigInt(loss()) / 100n), why: "Keep at least " + (100 - loss()) + "% of peak value" },
+      { name: "Cold", cap: min(limit, high), why: "Full window cap, separate device approval" },
+    ].map(r => ({ ...r, amount }));
+  };
+  return <Panel title="Spending tiers" note="Test a SOL payment at peak balance, with no earlier spending in the window. This preview cannot change your wallet limits.">
+    <div class="form">
+      <Field name="Peak balance" numeric unit="SOL" value={peak()} set={setPeak} />
+      <Field name="Proposed payment" numeric unit="SOL" value={payment()} set={setPayment} />
+      <Field name="Hot per payment" numeric unit="SOL" value={tx()} set={setTx} />
+      <Field name="Hot per window" numeric unit="SOL" value={hot()} set={setHot} />
+      <Field name="Standard and Cold per window" numeric unit="SOL" value={windowCap()} set={setWindow} />
+      <label class="field">Standard drawdown limit, {loss()}%
+        <input style={{ width: "100%" }} type="range" min="0" max="100" value={loss()} onInput={e => setLoss(+e.currentTarget.value)} />
+      </label>
+      <Show when={rows()} fallback={<p class="fine">Enter a positive balance and payment. Set the three limits from smallest to largest.</p>}>
+        {list => <div aria-live="polite"><For each={list()}>{r =>
+          <div style={{ "margin-bottom": "12px" }}>
+            <strong>{r.name}</strong> {r.amount > r.cap ? "Over by " + sol(r.amount - r.cap) : sol(r.cap - r.amount) + " left"}
+            <div style={{ background: "var(--line)" }}>
+              <Bar of={r.cap ? Number(r.amount) / Number(r.cap) : 1} tone={r.amount > r.cap ? "bad" : "good"} />
+            </div>
+            <small>{sol(r.amount)} of {sol(r.cap)}. {r.why}.</small>
+          </div>
+        }</For></div>}
+      </Show>
+    </div>
+  </Panel>;
+}
+
+type Friend = { name: string; owner: string; changes: string };
+// PQTR16 has eight positions. A smaller group needs one clause for each
+// winning subset of size t. packed() has room for seven such clauses.
+function encodable(n: number, t: number) {
+  let groups = 1;
+  for (let k = 1; k <= t; ++k) groups = groups * (n - k + 1) / k;
+  return t > 0 && t <= n && (n === 8 || groups <= 7);
+}
+
+function Friends(p: { session: Session }) {
+  const [query, setQuery] = createSignal(""), [friends, setFriends] = createSignal<Friend[]>([]);
+  const [need, setNeed] = createSignal(1), [step, setStep] = createSignal(1);
+  const check = async (input: string) => {
+    const loc = parseNameLocator(input);
+    if (loc.kind !== "GlobalHandle" && !(loc.kind === "LocalPetname" && loc.explicit))
+      throw new Error("Enter @handle or ~ followed by a saved name.");
+    const f = await p.session.find(input);
+    if (!f || f.warning) throw new Error("Couldn’t verify this person. Check their handle in Names.");
+    if (p.session.view()?.names.includes(f.name) || f.account && f.account === await p.session.accountKey())
+      throw new Error("Choose someone outside your own wallet.");
+    return { name: f.name, owner: f.owner, changes: f.changes };
+  };
+  const add = doing(async () => {
+    const input = query().trim(), f = await check(input);
+    if (input !== query().trim()) return;
+    if (friends().some(x => x.owner === f.owner || x.name === f.name)) throw new Error("This person is already on your list.");
+    if (friends().length >= 8) throw new Error("Choose at most eight friends.");
+    setFriends([...friends(), f]); setQuery("");
+  });
+  const review = doing(async () => {
+    if (!encodable(friends().length, need())) throw new Error("Choose a supported threshold.");
+    for (const f of friends()) {
+      const now = await check("@" + f.name);
+      if (now.owner !== f.owner || now.changes !== f.changes) throw new Error("@" + f.name + " changed. Remove and check this friend again.");
+    }
+    setStep(3);
+  });
+  return <div class="form">
+    <p class="fine">Private draft for this page only. Adding friends here sends no invitations and does not activate recovery.</p>
+    <h3>{["1. Choose friends", "2. Set approvals", "3. Review your group"][step() - 1]}</h3>
+    <Show when={step() === 1 && friends().length < 8}>
+      <Field name="Friend’s handle or petname" value={query()} set={v => { setQuery(v); add.clear(); }} placeholder="@alice or ~Alex" />
+      <Go of={add} name="Check and add friend" busy="Checking directory…" disabled={!query().trim()} quiet />
+    </Show>
+    <ul class="rows"><For each={friends()}>{f =>
+      <li><b style={{ "overflow-wrap": "anywhere" }}>@{f.name}</b>
+        <Show when={step() === 1}><button type="button" disabled={add.state().is === "busy"}
+          onClick={() => { setFriends(list => list.filter(x => x !== f)); add.clear(); }}>Remove</button></Show>
+      </li>
+    }</For></ul>
+    <Show when={step() === 1}>
+      <button type="button" class="primary" disabled={friends().length < 2 || add.state().is === "busy"}
+        onClick={() => { setNeed(Math.ceil((friends().length + 1) / 2)); setStep(2); }}>Set approvals</button>
+      <small>Choose 2 to 8 different people. Confirm each handle with its owner.</small>
+    </Show>
+    <Show when={step() === 2}>
+      <label class="field">Friends required
+        <select value={String(need())} disabled={review.state().is === "busy"} onChange={e => { review.clear(); setNeed(+e.currentTarget.value); }}>
+          <For each={friends()}>{(_, i) => <option value={i() + 1}>{i() + 1} of {friends().length}</option>}</For>
+        </select>
+      </label>
+      <p>{friends().length - need()} friends could be unavailable. Any {need()} could act together.</p>
+      <Show when={!encodable(friends().length, need())}><p class="notice">This group needs more rules than the guardian proof supports. Change the threshold or use eight friends.</p></Show>
+      <Go of={review} name="Recheck and review" busy="Checking each friend…" disabled={!encodable(friends().length, need())} />
+    </Show>
+    <Show when={step() === 3}>
+      <strong>{need()} of {friends().length} friends required</strong>
+      <p>Complete enrollment with the custody signer. It needs eight distinct schedule commitments, including any unused seats. Verify each friend privately before installing the policy.</p>
+      <p class="notice">No policy installed. Keep your current way back into this wallet.</p>
+    </Show>
+    <Show when={step() !== 1}><button type="button" disabled={review.state().is === "busy"} onClick={() => { review.clear(); setStep(step() - 1); }}>Back</button></Show>
+  </div>;
+}
+
+export function GuardianReview(p: { session?: Session }) {
   const [raw, setRaw] = createSignal("");
   const [statement, show] = createSignal<ReturnType<typeof pqtr16>>();
   const inspect = doing(async () => {
@@ -113,15 +236,20 @@ export function GuardianReview() {
     if (value.length !== 240) throw new Error("PQTR16 public word width != 15. Enter 120 bytes in hex.");
     show(pqtr16(unhex(value)));
   });
-  return <Panel title="Anonymous guardian recovery" side={<code>PQTR16</code>}>
+  return <Panel title="Recovery with friends" note="Friends approve a change of devices privately. The chain checks one proof for the whole group.">
+    <p>On chain, the proof reveals 0 guardian identities and 0 per-guardian nullifiers. The verifier reconstructs 15 public words.</p>
+    <Show when={p.session?.me() && p.session} fallback={<p class="fine"><a href="#/you">Open a wallet</a> to choose friends by handle or petname.</p>}>
+      {session => <Friends session={session()} />}
+    </Show>
+    <details class="chapter"><summary>Inspect an anonymous guardian request</summary>
+    <p class="fine">PQTR16 verification</p>
     <Lenses verify={
       <Facts of={[["Words 0–6", "Guardian policy root"], ["Words 7–13", "Charter digest"], ["Word 14", "Recovery lane"]]} />
     } wire={<Facts of={[
       ["Wire", "SLP1 proof only"], ["Guardian identities", "0"], ["Guardian nullifiers", "0"],
       ["Replay controls", "Single open claim, timelock and seat counters"],
     ]} />}>
-      <Facts of={[["Public inputs", "15 words reconstructed locally"], ["On wire", "0 guardian identities · 0 per-guardian nullifiers"]]} />
-      <details class="chapter"><summary>Inspect an anonymous guardian request</summary>
+
         <p class="fine">Paste only the reconstructed public words. Keep recovery codes and guardian keys private. This check cannot authorize recovery.</p>
         <Field name="15 public words (little-endian hex)" area value={raw()} set={v => { show(undefined); inspect.clear(); setRaw(v); }} />
         <Go of={inspect} name="Read statement" quiet disabled={!raw().trim()} />
@@ -130,7 +258,7 @@ export function GuardianReview() {
           ["Charter", <Copy text={s().charterDigest} what="charter digest" />],
           ["Lane", String(s().lane)],
         ]} />}</Show>
-      </details>
     </Lenses>
+    </details>
   </Panel>;
 }

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Shielded notes: what the wallet holds, a private swap, an order in the open, a payment out to Solana, and an address to be paid at.
-import { For, type JSX, Match, Show, Switch, createEffect, createMemo, createSignal, on } from "solid-js";
+import { For, type JSX, Match, Show, Switch, createEffect, createMemo, createSignal, on, onCleanup } from "solid-js";
 import type { Chain } from "../chain";
-import { TOKEN, ago, base58, decimal, dial, money, plainly, size, sol, some, token, units } from "../format";
+import { TOKEN, ago, base58, decimal, dial, money, plainly, said, size, sol, some, token, units } from "../format";
 import type { Session } from "../session";
 import type { Cleared, ClearedFlow, NodeState } from "../../wallet-ext/src/node";
 import { InvoiceDrawer } from "./named_invoice";
@@ -12,7 +12,7 @@ import { ByPasskey, Locked } from "./passkey";
 import { flowLimit, lotSize } from "../flow-order";
 import { recordQuoteMs } from "../lens";
 import { quoteConstantProductLocal } from "../quoting";
-import { Choice, Copy, Facts, Field, Go, Lines, Panel, Rows, Sum, Tabs, Turn, bad, doing, good, type Doing, type Fact } from "../ui";
+import { Choice, Copy, CopyButton, Facts, Field, Go, Lines, Panel, Rows, Sum, Tabs, Turn, bad, doing, good, type Doing, type Fact } from "../ui";
 
 /** Lamports the network takes for a payment into notes. */
 const FEE = 5_000n;
@@ -96,9 +96,11 @@ export function Cash(p: { chain: Chain; session: Session; kind: "notes" | "pool"
       </Show>
       <Show when={kind === "balance"}>
         <Show when={chain.network()?.flow}><p><a href={notesURL()}>Trade with private notes</a></p></Show>
-      <Show when={session.me() && !session.elsewhere()}><Panel title="Your notes" side={<Show when={shown()}><small>{some(chain.state()?.of?.records.length ?? 0, "payment")} tried</small></Show>}>
+      <Show when={session.me() && !session.elsewhere()}><Panel title="Your notes">
+        <Discovery chain={chain} session={session} />
         <Switch fallback={<><Tabs name="Whose eyes" of={[["mine", "What you see"], ["all", "What everybody sees"]]} value={eyes()} set={setEyes} />
-          <Show when={eyes() === "mine"} fallback={<Outside chain={chain} session={session} />}><ul class="notes"><For each={session.view()!.notes}>{n => <li data-spent={n.spent || undefined}><strong>{money(n.asset, n.amount, asset())}</strong><span>note {n.leafIndex}{n.spent ? ", spent" : ""}</span><Copy text={n.commitment} what="the note's commitment" /></li>}</For></ul></Show></>}>
+          <Show when={eyes() === "mine"} fallback={<Outside chain={chain} session={session} />}><ul class="notes"><For each={session.view()!.notes}>{n => <li data-spent={n.spent || undefined}><strong>{money(n.asset, n.amount, asset())}</strong><span>note {n.leafIndex}{n.spent ? ", spent" : ""}</span><details><summary>Commitment</summary><Copy text={n.commitment} what="the note's commitment" /></details></li>}</For></ul></Show></>}>
+          <Match when={bad(session.view()?.batch)}>{error => <p class="banner" role="alert">Couldn’t verify notes. {error()}</p>}</Match>
           <Match when={!session.showing()}><p class="empty">Your wallet finds your notes by trying each payment on the ledger with its key. This page then sees which ones are yours.</p><Go of={show} name="Show my notes" quiet /></Match>
           <Match when={!session.view()}><p class="empty"><span class="skeleton wide" /></p></Match>
           <Match when={!session.view()!.notes.length}><p class="empty">No notes yet. {proved() ? "Add SOL from your public account." : "Test notes are free."}</p></Match>
@@ -160,7 +162,7 @@ function Waits(p: { session: Session }) {
 /** The visitor's own notes as the ledger has them for everybody else. */
 function Outside(p: { chain: Chain; session: Session }) {
   const of = () => p.chain.state()!.of!;
-  return <><ul class="notes"><For each={p.session.view()!.notes}>{n => <li><strong class="mono">{n.commitment.slice(0, 20)}…</strong><span>payment {n.leafIndex}</span></li>}</For></ul>
+  return <><ul class="notes"><For each={p.session.view()!.notes}>{n => <li><strong>Payment {n.leafIndex}</strong><details><summary>Commitment</summary><Copy text={n.commitment} what="the note commitment" /></details></li>}</For></ul>
     <p class="fine">Everybody has {some(of().records.length, "payment")}, with the amount and the owner sealed, and {some(of().spent.length, "mark")} of spent notes. A mark does not say which payment it is of, so nobody can tell from it that one of yours is spent. What the faucet pays in is different: that it paid, and how much, is public.</p></>;
 }
 
@@ -258,26 +260,93 @@ function Trade(p: { chain: Chain; session: Session; hand: Hand; is: "swap" | "li
   </div></>;
 }
 
-/** SOL of the public account into a private note. */
+export function Discovery(p: { chain: Chain; session: Session }) {
+  const history = () => p.chain.state()?.of;
+  return <details class="settings">
+    <summary>Note discovery, {bad(p.session.view()?.batch) ? "Verification failed" : !p.session.showing() ? "Hidden" :
+      history()?.recordsWhole === false ? "Partial history" : "Local scan"}</summary>
+    <Facts of={[
+      ["Shielded pool", "DRGPOOL5"],
+      ["Payment records", history() ? String(history()!.records.length) : "Unavailable"],
+      ["Split-key discovery", "Four mirrors unavailable in this wallet"],
+    ]} />
+    <p class="fine">This browser checks payment records locally. The node sees when you sync. <a href="#/docs/privacy">What stays private</a></p>
+  </details>;
+}
+
+// Round amounts for the editor, never a claim about the distribution in the pool.
+const denominations = [1_000_000n, 10_000_000n, 100_000_000n, 1_000_000_000n];
+
+/** Each shield pays its own fee and has a separate receipt. A later refusal
+ * cannot roll back the earlier deposits. Never retry an uncertain payment. */
 function Add(p: { session: Session }) {
-  const [amount, setAmount] = createSignal(""), account = () => good(p.session.view()?.account), open = doing(() => p.session.start("new"));
-  /** What the account can put in, less the fee. */
+  const [amount, setAmount] = createSignal(""), [split, setSplit] = createSignal(false);
+  const [completed, setCompleted] = createSignal(0);
+  const account = () => good(p.session.view()?.account), open = doing(() => p.session.start("new"));
   const most = () => { const a = account(); return a ? BigInt(a.lamports) > FEE ? BigInt(a.lamports) - FEE : 0n : undefined; };
-  const short = () => { const n = units(amount(), 9), m = most(); return !!n && m !== undefined && n > m; };
-  const go = doing(async () => {
-    const n = units(amount(), 9);
-    if (!n) throw new Error("Enter an amount of SOL above zero.");
-    const e = await p.session.act(x => x.shield(n));
-    if (!p.session.showing()) await p.session.show();
-    return e;
+  const plan = createMemo(() => {
+    const total = units(amount(), 9);
+    if (!total) return [];
+    if (!split()) return [total];
+    let left = total;
+    const notes: bigint[] = [];
+    for (const n of [...denominations].reverse()) {
+      while (left >= n && notes.length < 8) { notes.push(n); left -= n; }
+    }
+    return notes;
   });
-  return <><div class="form" onInput={go.clear}>
-    <Sum name="You add" label="Amount" of="SOL" value={amount()} set={setAmount} most={most()} has={most() === undefined ? undefined : dial(most()!, 9) + " SOL in your public account"} />
-    <Lines of={[["Fee", sol(FEE), "quiet"]]} />
+  const net = () => plan().reduce((a, b) => a + b, 0n);
+  const fees = () => BigInt(plan().length) * FEE;
+  const short = () => net() + fees() > BigInt(account()?.lamports ?? "0");
+  let active = true;
+  onCleanup(() => { active = false; });
+  const go = doing(async () => {
+    const notes = plan(), wallet = p.session.ledger();
+    if (!notes.length || short()) throw new Error("Check the amount and fees.");
+    setCompleted(0);
+    for (const n of notes) {
+      if (!active || p.session.ledger() !== wallet) break;
+      try {
+        const entry = await p.session.actEntry(x => x.shield(n), true);
+        if (entry.status !== "done") throw new Error(entry.detail || "Deposit unconfirmed.");
+        setCompleted(k => k + 1);
+      } catch (error) {
+        setAmount("");
+        throw new Error(completed() + " of " + notes.length + " confirmed. Check activity before trying again. " + said(error));
+      }
+    }
+    if (!active || p.session.ledger() !== wallet) return;
+    setAmount(""); setSplit(false);
+    if (!p.session.showing()) {
+      try { await p.session.show(); }
+      catch { return some(completed(), "note") + " added. Reopen Notes to check the balance."; }
+    }
+    return some(completed(), "note") + " added.";
+  });
+  const busy = () => go.state().is === "busy";
+  return <div class="form" onInput={go.clear}>
+    <fieldset class="balance-lookup" style={{ "grid-template-columns": "minmax(0, 1fr)", width: "100%" }} disabled={busy()}>
+      <Sum name="You add" label="Amount" of="SOL" value={amount()} set={v => { setAmount(v); setSplit(false); }} most={most()} has={most() === undefined ? undefined : dial(most()!, 9) + " SOL in your public account"} />
+      <button type="button" aria-pressed={split()} disabled={!units(amount(), 9)} onClick={() => { setSplit(!split()); go.clear(); }}>
+        {split() ? "Use one exact note" : "Split into standard notes"}
+      </button>
+    </fieldset>
+    <Show when={split()}>
+      <p class="fine">Up to eight separate deposits, largest first. Each needs approval. Confirmed deposits stay paid if you stop.</p>
+      <p role="status">{plan().map(sol).join(" + ") || "Enter at least 0.001 SOL."}</p>
+    </Show>
+    <Lines of={[
+      split() && ["Left out of this amount", sol((units(amount(), 9) ?? 0n) - net())],
+      ["Fee", sol(fees()), "quiet"], ["Total from public account", sol(net() + fees())],
+    ]} />
+    <p class="fine">Deposits and exit amounts are public. Round amounts can reduce exact matches. Timing can still link payments.</p>
     <Show when={p.session.me()} fallback={<Go of={open} name="Open a wallet to start" busy="Making your keys…" />}>
       <Show when={account()} fallback={<p class="empty">This comes out of your public account. <a href="#/you">Open it and add SOL</a>.</p>}>
-        <Go of={go} name={short() ? "Not enough SOL" : "Add to your private balance"} busy="Paying it in…" disabled={short()} /></Show></Show></div>
-    <p class="fine">Everybody sees that your account paid this in. After that, a swap or a payment from your private balance shows neither you nor how much you have.</p></>;
+        <Go of={go} name={short() ? "Not enough SOL for fees" : split() ? "Add " + some(plan().length, "note") : "Add to your private balance"}
+          busy={"Confirmed " + completed() + " of " + plan().length + "…"} disabled={short() || !plan().length} />
+      </Show>
+    </Show>
+  </div>;
 }
 
 function Send(p: { session: Session; hand: Hand }) {
@@ -290,6 +359,14 @@ function Send(p: { session: Session; hand: Hand }) {
   });
   return <><div class="form" onInput={go.clear}>
     <Sum name="You send" label="Amount" of="SOL" value={amount()} set={setAmount} most={p.hand.held(true)} has={p.hand.held(true) === undefined ? undefined : dial(p.hand.held(true)!, 9) + " SOL"} />
+    <Show when={p.hand.held(true)}>{held => <>
+      <Show when={p.session.view()?.notes.some(n => !n.spent && n.asset === "0" && BigInt(n.amount) === units(amount(), 9))}>
+        <p class="notice" role="status">This matches an entire note. A public deposit for the same amount could identify you.</p>
+      </Show>
+      <div class="actions"><For each={denominations.filter(n => n <= held())}>{n =>
+        <button type="button" onClick={() => { setAmount(decimal(n, 9)); go.clear(); }}>{sol(n)}</button>}</For></div>
+      <p class="fine">Choose a round amount to leave change in the pool. Timing and repeated transfers can still link deposits and exits.</p>
+    </>}</Show>
     <To session={p.session} of={to} name="To the Solana address" placeholder="Any address, or @name" />
     <Do session={p.session} hand={p.hand}><Go of={go} name="Send to Solana" busy="Proving on this device…" /></Do></div>
     <p class="fine">The amount and recipient are public on Solana. The payment must be collected after settlement. Collecting it yourself under <a href="#/you/crossing">Move SOL</a> also reveals your wallet address on Solana.</p></>;
@@ -301,7 +378,7 @@ function Receive(p: { session: Session; asset: string | null; hand: Hand }) {
   return <div class="form">
     <p class="fine">Give each payer an address of its own. Nothing in two of your addresses says that they are of one wallet.</p>
     <Do session={p.session} hand={p.hand} needs={false}><Go of={make} name="New address" busy="Making it…" /></Do>
-    <Show when={address()}>{a => <p class="address"><Copy text={a()} head={28} tail={12} what="the shielded address" /><small>{size(a().length / 2)}, for one payer.</small></p>}</Show>
+    <Show when={address()}>{a => <><CopyButton text={a()} name="Copy shielded address" /><details><summary>Address for one payer</summary><p class="code">{a()}</p><small>{size(a().length / 2)}</small></details></>}</Show>
     <Show when={p.asset !== null && p.session.me()}><Go of={p.hand.test} name="Get test notes" busy="Paying them to you, a few seconds…" quiet /><p class="fine">The network's faucet pays SOL and {TOKEN} as two new notes. They are worth nothing.</p></Show>
   </div>;
 }
