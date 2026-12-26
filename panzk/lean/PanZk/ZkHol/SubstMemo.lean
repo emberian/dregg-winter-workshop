@@ -328,9 +328,7 @@ private theorem memoPtr_eq : memoPtr W.memo.toArray = ptrOk W := by
   funext j p kind src env cut
   simp [memoPtr, ptrOk]
 
-def memoAllOkFast : Bool :=
-  let ar := W.ar.toArray
-  let rows := W.memo.toArray
+def memoAllOkRows (ar : Array Node) (rows : Array MRow) : Bool :=
   let tys := envIndex Prod.fst W.tyEnvs
   let fvs := envIndex (fun p => arrayView ar p.1) W.fvEnvs
   let check := memoWith (arrayView ar) (arrayRng ar) (memoDst rows) (memoPtr rows)
@@ -340,9 +338,11 @@ def memoAllOkFast : Bool :=
     | some q => check j q
     | none => false
 
+def memoAllOkFast : Bool := memoAllOkRows W W.ar.toArray W.memo.toArray
+
 @[csimp] theorem memoAllOk_eq_fast : memoAllOk = memoAllOkFast := by
   funext W
-  simp only [memoAllOkFast, List.size_toArray, List.getElem?_toArray, memoDst_eq,
+  simp only [memoAllOkFast, memoAllOkRows, List.size_toArray, List.getElem?_toArray, memoDst_eq,
     memoPtr_eq, arrayView_eq, arrayRng_eq, envIndex_eq]
   rfl
 
@@ -355,20 +355,20 @@ private theorem binderIndex_eq (rows : List MRow) (body bty : Nat) :
   rw [Bool.eq_iff_iff]
   simp [binderIndex, Std.HashSet.contains_ofList, List.any_eq_true, and_assoc]
 
-def absCoveredFast : Bool :=
-  let ar := W.ar.toArray
+def absCoveredRows (ar : Array Node) : Bool :=
   let covered := binderIndex W.memo
   (List.range ar.size).all fun h =>
     match arrayView ar h with
     | .abs bty body _ => covered.contains (3, body, bty, 0)
     | _ => true
 
+def absCoveredFast : Bool := absCoveredRows W W.ar.toArray
+
 @[csimp] theorem absCovered_eq_fast : absCovered = absCoveredFast := by
   funext W
-  simp only [absCovered, absCoveredFast, List.size_toArray, arrayView_eq, binderIndex_eq]
+  simp only [absCovered, absCoveredFast, absCoveredRows, List.size_toArray, arrayView_eq, binderIndex_eq]
 
-def envsOkFast : Bool :=
-  let ar := W.ar.toArray
+def envsOkRows (ar : Array Node) : Bool :=
   let n := W.tb.strs.length
   W.tyEnvs.all (fun env => env.all fun p =>
       decide (p.1 < n) && (arrayView ar p.2).isTy) &&
@@ -377,14 +377,31 @@ def envsOkFast : Bool :=
       | .fvar _ ty => (arrayView ar p.2).isTm && arrayTy ar p.2 == ty && arrayRng ar p.2 == 0
       | _ => false)
 
+def envsOkFast : Bool := envsOkRows W W.ar.toArray
+
 @[csimp] theorem envsOk_eq_fast : envsOk = envsOkFast := by
   funext W
-  simp only [envsOk, envsOkFast, arrayView_eq, arrayTy_eq, arrayRng_eq]
+  simp only [envsOk, envsOkFast, envsOkRows, arrayView_eq, arrayTy_eq, arrayRng_eq]
 
 #assert_std_axioms memoAllOk_eq_fast absCovered_eq_fast envsOk_eq_fast
 
 def baseOk : Bool :=
   arenaOk W.ar W.tb && tablesOk W.ar W.tb && envsOk W && memoAllOk W && absCovered W
+
+/-- Share the two indexes across the witness checks and the subsequent rule pass. -/
+def baseOkRows (ar : Array Node) (rows : Array MRow) : Bool :=
+  arenaOkRows ar W.tb && tablesOkFast W.ar W.tb && envsOkRows W ar &&
+    memoAllOkRows W ar rows && absCoveredRows W ar
+
+def baseOkFast : Bool := baseOkRows W W.ar.toArray W.memo.toArray
+
+@[csimp] theorem baseOk_eq_fast : baseOk = baseOkFast := by
+  funext W
+  rw [baseOk, arenaOk_eq_fast, tablesOk_eq_fast, envsOk_eq_fast, memoAllOk_eq_fast,
+    absCovered_eq_fast]
+  rfl
+
+#assert_std_axioms baseOk_eq_fast
 
 /-!
 ## Meaning of a memo row

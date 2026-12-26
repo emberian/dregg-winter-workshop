@@ -273,14 +273,15 @@ def checkSteps : Bool :=
     | some s => stepOk D k s
     | none => false
 
-def checkStepsFast : Bool :=
-  let d := indexDag D
+def IndexedDag.checkAll (d : IndexedDag) : Bool :=
   (List.range d.steps.size).all d.atRow
+
+def checkStepsFast : Bool := (indexDag D).checkAll
 
 @[csimp] theorem checkSteps_eq_fast : checkSteps = checkStepsFast := by
   funext D
   have h : (indexDag D).steps.size = D.steps.length := List.size_toArray
-  unfold checkStepsFast
+  unfold checkStepsFast IndexedDag.checkAll
   simp only [h, checkSteps, show (indexDag D).atRow = _ from funext (IndexedDag.atRow_eq D)]
 
 /-- The whole checker: the witness is well formed and every step checks. -/
@@ -290,12 +291,16 @@ def checkDag : Bool :=
     | some s => stepOk D k s
     | none => false
 
-def checkDagFast : Bool := baseOk D.w && checkStepsFast D
+def checkDagFast : Bool :=
+  let ar := D.w.ar.toArray
+  let rows := D.w.memo.toArray
+  baseOkRows D.w ar rows &&
+    IndexedDag.checkAll ⟨ar, rows, D.axs.toArray, D.steps.toArray⟩
 
 @[csimp] theorem checkDag_eq_fast : checkDag = checkDagFast := by
   funext D
-  rw [checkDagFast, ← checkSteps_eq_fast]
-  rfl
+  change (baseOk D.w && checkSteps D) = (baseOkFast D.w && checkStepsFast D)
+  rw [baseOk_eq_fast, checkSteps_eq_fast]
 
 #assert_std_axioms IndexedDag.rule_eq IndexedDag.atRow_eq checkSteps_eq_fast checkDag_eq_fast
 

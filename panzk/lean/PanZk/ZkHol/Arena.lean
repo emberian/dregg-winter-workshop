@@ -254,20 +254,23 @@ def tablesOk : Bool :=
     decide (tb.names[NAME_BOOL]? = some boolName) && decide tb.names.Nodup && decide tb.strs.Nodup &&
     decide (ar.map Node.view).Nodup
 
-/-- Build the view and count public names and strings once per batch. -/
-def arenaOkFast : Bool :=
-  let rows := ar.toArray
+/-- Count public names and strings once per batch. -/
+def arenaOkRows (rows : Array Node) (names : Tables) : Bool :=
   (List.range rows.size).all
-    (rowWith (arrayView rows) (arrayRng rows) (arrayTy rows) tb.names.length tb.strs.length)
+    (rowWith (arrayView rows) (arrayRng rows) (arrayTy rows) names.names.length names.strs.length)
+
+def arenaOkFast : Bool := arenaOkRows ar.toArray tb
 
 @[csimp] theorem arenaOk_eq_fast : arenaOk = arenaOkFast := by
   funext ar tb
-  simp only [arenaOkFast, List.size_toArray, arrayView_eq, arrayRng_eq, arrayTy_eq]
+  simp only [arenaOkFast, arenaOkRows, List.size_toArray, arrayView_eq, arrayRng_eq, arrayTy_eq]
   rfl
 
 /-- Right fold with a set for the suffix, including on rejected inputs. -/
 private def distinctRows {α : Type} [BEq α] [Hashable α] (xs : List α) : Std.HashSet α × Bool :=
-  xs.foldr (fun x s => (s.1.insert x, !s.1.contains x && s.2)) (∅, true)
+  xs.foldr (fun x s =>
+    let r := s.1.containsThenInsert x
+    (r.2, !r.1 && s.2)) (∅, true)
 
 private theorem distinctRows_eq {α : Type} [BEq α] [Hashable α] [LawfulBEq α] (xs : List α) :
     (∀ x, (distinctRows xs).1.contains x = true ↔ x ∈ xs) ∧
@@ -276,6 +279,7 @@ private theorem distinctRows_eq {α : Type} [BEq α] [Hashable α] [LawfulBEq α
   | nil => simp [distinctRows]
   | cons x xs ih =>
     rw [distinctRows, List.foldr_cons, ← distinctRows.eq_def xs]
+    simp only [Std.HashSet.containsThenInsert_fst, Std.HashSet.containsThenInsert_snd]
     simp only [Std.HashSet.contains_insert, Bool.or_eq_true, beq_iff_eq, ih.1, List.mem_cons,
       Bool.and_eq_true, Bool.not_eq_true', ← Bool.not_eq_true, ih.2, List.nodup_cons]
     simp [eq_comm]

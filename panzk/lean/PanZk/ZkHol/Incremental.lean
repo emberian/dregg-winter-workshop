@@ -107,6 +107,29 @@ theorem append_exact (d : Dag) (more : List Step) :
   rw [List.all_append, prefix_eq, Bool.and_assoc]
   rfl
 
+/-- Keep only the current index while checking a sequence of extensions. -/
+private def checkMore (d : IndexedDag) : List (List Step) → Bool
+  | [] => true
+  | batch :: rest =>
+    let next := pushBatch d batch
+    next.2 && checkMore next.1 rest
+
+/-- Check the prefix and every extension, constructing the prefix index once. -/
+def checkBatches (d : Dag) (batches : List (List Step)) : Bool :=
+  let idx := indexDag d
+  baseOkRows d.w idx.ar idx.memo && idx.checkAll && checkMore idx batches
+
+theorem checkBatches_eq (d : Dag) (batches : List (List Step)) :
+    checkBatches d batches = checkDag (batches.foldl extend d) := by
+  change (checkDagFast d && checkMore (indexDag d) batches) = _
+  rw [← checkDag_eq_fast]
+  induction batches generalizing d with
+  | nil => simp [checkMore]
+  | cons batch rest ih =>
+    rw [List.foldl_cons, ← ih, append_exact, checkMore, pushBatch_eq, Bool.and_assoc]
+
+#assert_std_axioms checkBatches_eq
+
 theorem delta_sound (d : Dag) (more : List Step)
     (old : checkDag d = true) (fresh : delta d more = true)
     (k : Nat) (s : Step) (hs : (extend d more).steps[k]? = some s) :

@@ -1076,7 +1076,9 @@ private def freshParamsFast (ts ps : List Nat) :=
 private def uniqueParams (ps : List Nat) := allDistinct ps
 
 private def paramSet (xs : List Nat) : Scope × Bool :=
-  xs.foldr (fun x s => (s.1.insert x, !s.1.contains x && s.2)) (∅, true)
+  xs.foldr (fun x s =>
+    let r := s.1.containsThenInsert x
+    (r.2, !r.1 && s.2)) (∅, true)
 
 private theorem paramSet_eq (xs : List Nat) :
     (∀ x, (paramSet xs).1.contains x = xs.contains x) ∧ (paramSet xs).2 = allDistinct xs := by
@@ -1084,6 +1086,7 @@ private theorem paramSet_eq (xs : List Nat) :
   | nil => simp [paramSet, allDistinct]
   | cons x xs ih =>
     rw [paramSet, List.foldr_cons, ← paramSet.eq_def xs]
+    simp only [Std.HashSet.containsThenInsert_fst, Std.HashSet.containsThenInsert_snd]
     constructor
     · intro y
       rw [Std.HashSet.contains_insert, ih.1, List.contains_cons, BEq.comm (a := x) (b := y)]
