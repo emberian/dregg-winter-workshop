@@ -3,8 +3,9 @@
 //! the vault queue. Rebuild the public openings from the same terms on replay.
 use super::*;
 use panzk_zkvm::solana_squared::{
-    autopoietic_venue::{AutopoieticLeg, AutopoieticMove, demo_kernel, lp_kind},
+    autopoietic_venue::{AutopoieticLeg, AutopoieticMove, lp_kind},
     bounty::{KernelContract, KernelMove, KernelTerms},
+    bounty_hunter::{Circuit, Order, Weights},
     scoring_dealer::subsidy_of,
     solana_key,
     step::{StepRightsBook, asset_of},
@@ -77,12 +78,18 @@ impl MarketsConfig {
             accounts.push((cell.key(), panzk_zkvm::solana_squared::step::account(&cell.vk(), &word)));
         }
 
-        let (slbc, slrn) = demo_kernel();
+        // Two ULEB128 loops, priced at the third input. A finder has a
+        // multiplication to save and can derive the witness from /bounties.
+        let slbc = include_bytes!("../../../../dsig-v2/crates/dsig-slab/descriptors/structured_priced_lengths.slbc");
+        let slrn = include_bytes!("../../../../dsig-v2/crates/dsig-slab/descriptors/structured_priced_lengths.slrn");
+        let circuit = Circuit::decode(slbc).map_err(why)?;
+        let order = Order::decode(slrn).map_err(why)?;
         let terms = KernelTerms {
-            owner: env.house, sponsor: env.house, reward: 100_000, given: 2, weights: Default::default(),
-            max_steps: 256, max_nodes: 256, number: 0,
+            owner: env.house, sponsor: env.house, reward: 100_000, given: 3,
+            weights: Weights { mul: 16, and: 0, shifted: 0, shout: 0 },
+            max_steps: order.defs.len() as u64, max_nodes: circuit.nodes(&order), number: 0,
         };
-        let first = KernelContract::new(slbc, slrn);
+        let first = KernelContract::new(slbc.to_vec(), slrn.to_vec());
         first.direct(&terms)?;
         let vk = vk_of(&VkDesc::KernelBounty(terms));
         let floor = short(&terms.floor_digest());
@@ -169,7 +176,14 @@ mod tests {
         assert_eq!(desk.agents.len(), 1);
         assert_eq!(desk.kernel_contracts.len(), 1);
         let (t, c) = &desk.kernel_contracts[&g.contract.0];
-        assert!(supercompile_slbc_slrn(&c.slbc, &c.slrn, &t.weights).unwrap().is_some());
+        let up = supercompile_slbc_slrn(&c.slbc, &c.slrn, &t.weights).unwrap().unwrap();
+        let finder = [7; 32];
+        let certificate = up.certificate(&c.slbc, &c.slrn, &finder);
+        let (after, gain, _) = c.after(t, &KernelMove::Improve {
+            slbc: up.slbc, slrn: up.slrn, certificate, finder,
+        }).unwrap();
+        assert!(gain < 0 && after.bounty < c.bounty);
+        assert_eq!(i128::from(c.bounty - after.bounty), -gain);
         assert!(cfg.claims.iter().filter(|c| c.rule_hex.is_some() && c.dealer.is_some()).count() >= 4);
         let cash = cfg.deposits().unwrap();
         for (to, n) in g.cash {
