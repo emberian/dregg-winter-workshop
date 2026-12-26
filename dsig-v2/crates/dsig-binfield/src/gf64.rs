@@ -276,6 +276,11 @@ impl dsig_field::Field for GF2_64 {
     fn append_bytes(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.to_bytes());
     }
+
+    #[inline(always)]
+    fn absorb_bytes(&self, sponge: &mut dsig_field::keccak::Sponge) {
+        sponge.absorb_u64(self.0);
+    }
 }
 
 impl dsig_field::FromXof for GF2_64 {

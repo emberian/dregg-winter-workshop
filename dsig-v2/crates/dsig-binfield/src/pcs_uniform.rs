@@ -376,18 +376,23 @@ pub(super) fn first_stage<E: ChallengeField>(
     (rounds, p_cur)
 }
 
+/// Write one 64-bit word per bit position of the challenge field.
+pub(super) fn pack_lanes_into<E: ChallengeField>(lanes: &[E; 64], out: &mut [GF2_64]) {
+    debug_assert_eq!(out.len(), E::BITS);
+    // One 64-by-64 transpose per limb. Bit k of input word u becomes
+    // bit u of output word k. Every output word is overwritten.
+    for (l, block) in crate::gf64::as_words_mut(out).as_chunks_mut::<64>().0.iter_mut().enumerate() {
+        for (word, lane) in block.iter_mut().zip(lanes) {
+            *word = lane.words()[l].0;
+        }
+        transpose64(block);
+    }
+}
+
 /// The `64 WORDS` words `c_k = sum_u bit_k(s_u) X^u` the verifier packs 64 lane values into.
 pub(super) fn pack_lanes<E: ChallengeField>(lanes: &[E; 64]) -> Vec<GF2_64> {
     let mut out = vec![GF2_64::ZERO; E::BITS];
-    for (u, s) in lanes.iter().enumerate() {
-        for (l, limb) in s.words().iter().enumerate() {
-            let mut bits = limb.0;
-            while bits != 0 {
-                out[64 * l + bits.trailing_zeros() as usize].0 |= 1 << u;
-                bits &= bits - 1;
-            }
-        }
-    }
+    pack_lanes_into(lanes, &mut out);
     out
 }
 
@@ -1202,8 +1207,8 @@ impl UniformPlan {
                 for (k, row) in part.chunks_exact_mut(unit_stride).enumerate() {
                     let at = off / unit_stride + k;
                     let (v, i) = (at / vw.len(), at % vw.len());
-                    let packed = pack_lanes(&lanes[i].map(|x| x * row_monos[v]));
-                    row[lane_off..lane_off + E::BITS].copy_from_slice(&packed);
+                    let scaled = lanes[i].map(|x| x * row_monos[v]);
+                    pack_lanes_into(&scaled, &mut row[lane_off..lane_off + E::BITS]);
                 }
             });
         }

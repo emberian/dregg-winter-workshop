@@ -584,24 +584,18 @@ pub(super) fn additive_fft_row_seq(
 ) -> Vec<GF2_64> {
     let m = coeffs_rev.len().trailing_zeros() as usize;
     assert_eq!(coeffs_rev.len(), 1 << m);
+    if d <= FFT_CACHE_BITS {
+        // The single-block encoder has no nested parallel passes.
+        return additive_fft_luts(coeffs_rev, d, luts, 0);
+    }
     let n = 1usize << d;
-    let c = d.min(FFT_CACHE_BITS);
+    let c = FFT_CACHE_BITS;
     let s_cache = (d - c).min(m);
     let mut cur = vec![GF2_64::ZERO; n];
     let mut a = vec![GF2_64::ZERO; 1 << c];
     let mut b = vec![GF2_64::ZERO; 1 << c];
     for (blk_idx, out) in cur.chunks_exact_mut(1 << c).enumerate() {
-        let off = blk_idx << c;
-        for (k, slot) in a.iter_mut().enumerate() {
-            *slot = coeffs_rev[(off + k) >> (d - m)];
-        }
-        let mut s = m;
-        while s > s_cache {
-            let g = fft_layers_in_one_pass(d, s, s_cache, false);
-            fft_pass(&a, &mut b, 0, d, s, g, luts, None);
-            core::mem::swap(&mut a, &mut b);
-            s -= g;
-        }
+        fft_cache_block(coeffs_rev, blk_idx << c, d, m, s_cache, luts, &mut a, &mut b);
         out.copy_from_slice(&a);
     }
     if s_cache > 0 {
@@ -951,14 +945,23 @@ pub(crate) fn prefix_lane_evals(
     let eq_row = eq_table(z_row);
     let mono_col = StreamingEq::new_monomial(z_col);
     let mut acc = [BinExt::ZERO; 64];
-    for (r_idx, &u) in plan.active_rows.iter().enumerate() {
-        let scale = eq_row[u];
-        if scale == BinExt::ZERO {
-            continue;
+    // Share the monomial bit maps across rows. A power-of-two stride
+    // keeps the coefficient address a shift and mask. Eight rows bound
+    // the live lane sums to 20 KiB per accumulator per worker.
+    let rows: Vec<_> = plan.active_rows.iter().enumerate()
+        .filter(|&(_, &u)| eq_row[u] != BinExt::ZERO)
+        .map(|(i, &u)| (&row_coeffs[i], eq_row[u]))
+        .collect();
+    let mut live = &rows[..];
+    while !live.is_empty() {
+        let bits = live.len().min(8).ilog2();
+        let stride = 1 << bits;
+        let (batch, tail) = live.split_at(stride);
+        let lanes = lane_evals_by(rw, stride, |i| batch[i & (stride - 1)].0[i >> bits].0, &mono_col);
+        for ((_, scale), values) in batch.iter().zip(lanes.iter()) {
+            mul_add_slice(*scale, values, &mut acc);
         }
-        let coeffs = &row_coeffs[r_idx];
-        let row_lanes = lane_evals_by(rw, 1, |c| coeffs[c].0, &mono_col)[0];
-        mul_add_slice(scale, &row_lanes, &mut acc);
+        live = tail;
     }
     acc
 }
@@ -1343,14 +1346,7 @@ fn open_prefix_core(
             combined_s[u] ^= ep * s[u];
         }
     }
-    let mut sigma = BinExt::ZERO;
-    for k in 0..320 {
-        let mut ck = 0u64;
-        for u in 0..64 {
-            ck |= combined_s[u].bit(k) << u;
-        }
-        sigma ^= pows[k].mul_gf64(GF2_64(ck));
-    }
+    let mut sigma = ring_sigma(&combined_s, &pows);
     if let Some(wc) = words {
         sigma ^= cur_eta * wc.value;
     }
@@ -1702,14 +1698,7 @@ pub(crate) fn verify_prefix_core(
             combined_s[u] ^= ep * s[u];
         }
     }
-    let mut sigma = BinExt::ZERO;
-    for k in 0..320 {
-        let mut ck = 0u64;
-        for u in 0..64 {
-            ck |= combined_s[u].bit(k) << u;
-        }
-        sigma ^= pows[k].mul_gf64(GF2_64(ck));
-    }
+    let mut sigma = ring_sigma(&combined_s, &pows);
     if let Some(wc) = words {
         sigma ^= cur_eta * wc.value;
     }
@@ -2524,14 +2513,7 @@ fn open_prefix_hiding_core(
             combined_s[u] ^= ep * s[u];
         }
     }
-    let mut sigma = BinExt::ZERO;
-    for k in 0..320 {
-        let mut ck = 0u64;
-        for u in 0..64 {
-            ck |= combined_s[u].bit(k) << u;
-        }
-        sigma ^= pows[k].mul_gf64(GF2_64(ck));
-    }
+    let mut sigma = ring_sigma(&combined_s, &pows);
     if let Some(wc) = words {
         sigma ^= cur_eta * wc.value;
     }
@@ -2621,14 +2603,7 @@ fn verify_prefix_hiding_core(
             combined_s[u] ^= ep * s[u];
         }
     }
-    let mut sigma = BinExt::ZERO;
-    for k in 0..320 {
-        let mut ck = 0u64;
-        for u in 0..64 {
-            ck |= combined_s[u].bit(k) << u;
-        }
-        sigma ^= pows[k].mul_gf64(GF2_64(ck));
-    }
+    let mut sigma = ring_sigma(&combined_s, &pows);
     if let Some(wc) = words {
         sigma ^= cur_eta * wc.value;
     }
@@ -3185,6 +3160,30 @@ mod tests {
         }
         assert_eq!((a, b, end), (p.remove(0), w.remove(0), claim));
         assert_eq!(tp.challenge_ext(), tv.challenge_ext());
+    }
+
+    #[test]
+    fn batched_prefix_lanes_match_individual_live_rows() {
+        let mut rng = SplitMix64::new(0x5052_4546);
+        let plan = PrefixBinPcs::for_target(16, 11, BinTarget::Qrom128).unwrap();
+        let rows: Vec<Vec<_>> = (0..plan.active_row_count())
+            .map(|_| (0..plan.row_words()).map(|_| GF2_64(rng.next_u64())).collect())
+            .collect();
+        let z_col: Vec<_> = (0..plan.row_word_vars()).map(|_| rand_ext(&mut rng)).collect();
+        let mono = StreamingEq::new_monomial(&z_col);
+        let mut z_row: Vec<_> = (0..plan.params.fold_schedule[0]).map(|_| rand_ext(&mut rng)).collect();
+        for fixed in 0..=z_row.len() {
+            if fixed > 0 {
+                z_row[fixed - 1] = BinExt::ONE;
+            }
+            let eq = eq_table(&z_row);
+            let mut expected = [BinExt::ZERO; 64];
+            for (&u, row) in plan.active_rows.iter().zip(&rows) {
+                let lanes = lane_evals_by(row.len(), 1, |i| row[i].0, &mono);
+                mul_add_slice(eq[u], &lanes[0], &mut expected);
+            }
+            assert_eq!(prefix_lane_evals(&plan, &rows, &z_col, &z_row), expected);
+        }
     }
 
     #[test]

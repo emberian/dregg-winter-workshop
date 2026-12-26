@@ -993,7 +993,14 @@ pub(crate) fn additive_fft_luts(coeffs_rev: &[GF2_64], d: usize, luts: &[[[GF2_6
             out.copy_from_slice(&a);
         }
     };
-    let cur = if n < (1 << 16) {
+    let cur = if d == c {
+        // The whole transform fits in one cache block. Return the buffer
+        // holding its last pass instead of copying it into a third vector.
+        let mut a = vec![GF2_64::ZERO; n];
+        let mut b = vec![GF2_64::ZERO; n];
+        fft_cache_block(coeffs_rev, 0, d, m, s_cache, luts, &mut a, &mut b);
+        a
+    } else if n < (1 << 16) {
         let mut out = vec![GF2_64::ZERO; n];
         blocks(0, &mut out);
         out
@@ -1111,6 +1118,17 @@ const FFT_TILE_ROW: usize = 1 << 8;
 /// Layers of one tile pass.
 const FFT_TILE_LAYERS: usize = 6;
 
+/// A pass visits at most six layers in reverse order. Only the first
+/// `g` references are used, including for a partial final group.
+#[inline]
+fn fft_layer_luts(luts: &[[[GF2_64; 256]; 4]], s: usize, g: usize) -> [&[[GF2_64; 256]; 4]; FFT_TILE_LAYERS] {
+    let mut layers = [&luts[s - 1]; FFT_TILE_LAYERS];
+    for (layer, lut) in layers[..g].iter_mut().zip(luts[s - g..s].iter().rev()) {
+        *layer = lut;
+    }
+    layers
+}
+
 /// Layers `s - 1` down to `s - g` (`3 < g <= 6`) of the transform from `src` to `out`, the part of
 /// the output at `out_off`, in one pass over memory. A layer with half `h` sends the pair at offset
 /// `j` of a block of `2h` words to `2j, 2j + 1`, so the `2^g` outputs `B b + 2^g j + q` (`B = half
@@ -1136,17 +1154,17 @@ fn fft_tile_pass(
     let (tile, block) = (row << g, half << g);
     assert!((4..=6).contains(&g), "three layers in place and up to three in the scratch");
     assert!(half >= row && out_off.is_multiple_of(tile) && out.len().is_multiple_of(tile), "whole tiles");
-    let first: Vec<&[[GF2_64; 256]; 4]> = (0..3).map(|t| &luts[s - 1 - t]).collect();
-    let rest: Vec<&[[GF2_64; 256]; 4]> = (3..g).map(|t| &luts[s - 1 - t]).collect();
+    let layers = fft_layer_luts(luts, s, g);
+    let (first, rest) = layers[..g].split_at(3);
     let run = 8 * row;
     let mut scratch = vec![GF2_64::ZERO; tile];
     for (n, dst) in out.chunks_exact_mut(tile).enumerate() {
         let at = out_off + n * tile;
         let (b, j0) = (at / block, (at % block) >> g);
         for (u, part) in scratch.chunks_exact_mut(run).enumerate() {
-            crate::clmul::additive_fft_group(src, part, 8 * half * ((b << (g - 3)) + u) + 8 * j0, half, &first, 0);
+            crate::clmul::additive_fft_group(src, part, 8 * half * ((b << (g - 3)) + u) + 8 * j0, half, first, 0);
         }
-        crate::clmul::additive_fft_group(&scratch, dst, 0, run, &rest, 8 * j0);
+        crate::clmul::additive_fft_group(&scratch, dst, 0, run, rest, 8 * j0);
         if let Some(h) = hook {
             h(at, dst);
         }
@@ -1173,8 +1191,8 @@ fn fft_pass(
     if g > 3 {
         return fft_tile_pass(src, out, out_off, d, s, g, luts, hook);
     } else if half >= lanes && out.len().is_multiple_of(lanes << g) {
-        let layer_luts: Vec<&[[GF2_64; 256]; 4]> = (0..g).map(|t| &luts[s - 1 - t]).collect();
-        crate::clmul::additive_fft_group(src, out, out_off, half, &layer_luts, 0);
+        let layers = fft_layer_luts(luts, s, g);
+        crate::clmul::additive_fft_group(src, out, out_off, half, &layers[..g], 0);
     } else {
         assert_eq!(g, 1, "a pass of one layer");
         let pairs: &mut [[GF2_64; 2]] = out.as_chunks_mut::<2>().0;
@@ -2202,16 +2220,10 @@ pub fn powers_alpha<E: ChallengeField>(alpha: E) -> E::Bits<E> {
 /// The ring-switching claim of the combined lane evaluations: `c_k = sum_{u=0..63} bit(s[u], k) X^u`
 /// in `GF2_64` and `sigma = sum_{k < BITS} c_k alpha^k`, `pows[k] = alpha^k`. Additive in `s`.
 fn ring_sigma<E: ChallengeField>(combined_s: &[E; 64], pows: &E::Bits<E>) -> E {
-    let pows = pows.as_ref();
-    let mut sigma = E::ZERO;
-    for (k, pk) in pows.iter().enumerate() {
-        let mut ck = 0u64;
-        for u in 0..64 {
-            ck |= combined_s[u].bit(k) << u;
-        }
-        sigma ^= pk.mul_gf64(GF2_64(ck));
-    }
-    sigma
+    let mut packed = E::bits_array(GF2_64::ZERO);
+    uniform::pack_lanes_into(combined_s, packed.as_mut());
+    dsig_field::opcount::count(dsig_field::opcount::Op::ExtScalarMul, E::BITS as u64);
+    dot_gf64(pows.as_ref(), packed.as_ref())
 }
 
 /// Apply an `F_2`-linear map `phi : E -> E` (`gamma_k -> pows[k]`) via one limb
@@ -4936,6 +4948,31 @@ mod tests {
     fn rand_e<E: ChallengeField>(rng: &mut SplitMix64) -> E {
         let words: Vec<GF2_64> = (0..E::WORDS).map(|_| GF2_64(rng.next_u64())).collect();
         E::from_words(&words)
+    }
+
+    #[test]
+    fn ring_sigma_and_packing_match_scalar_bits() {
+        fn check<E: ChallengeField>() {
+            let mut rng = SplitMix64::new(1809);
+            let pows = powers_alpha(rand_e::<E>(&mut rng));
+            let mut packed = vec![GF2_64(u64::MAX); E::BITS];
+            for lanes in [
+                [E::ZERO; 64],
+                core::array::from_fn(|u| E::basis((65 * u) % E::BITS)),
+                core::array::from_fn(|_| rand_e::<E>(&mut rng)),
+            ] {
+                uniform::pack_lanes_into(&lanes, &mut packed);
+                let mut expected = E::ZERO;
+                for (k, pk) in pows.as_ref().iter().enumerate() {
+                    let word = lanes.iter().enumerate().fold(0, |w, (u, x)| w | (x.bit(k) << u));
+                    assert_eq!(packed[k], GF2_64(word));
+                    expected ^= pk.mul_gf64(GF2_64(word));
+                }
+                assert_eq!(ring_sigma(&lanes, &pows), expected);
+            }
+        }
+        check::<BinExt192>();
+        check::<BinExt>();
     }
 
     /// The trace-dual basis the ring switch reads at 320 bits, computed from the field
