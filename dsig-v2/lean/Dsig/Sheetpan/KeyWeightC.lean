@@ -1224,18 +1224,23 @@ decreasing_by exact dyadic_dec b _h
       (segSel (rd H g) hb hn ⊠ wordWeight g 0 jn ib iN lb ln hb (min sv hn) gw ⊞
         wordCross g 0 jn ib iN lb ln hb hn gw)
   let tbb := oTb H
-  let tsb := tbb + nTb H
-  let tlb := tsb + nTs H
+  -- The slot and lane maxima scan all extensions. Share them between
+  -- the offsets and every summand, including the offset after the lanes.
+  let ntb := nTb H
+  let nts := nTs H
+  let ntl := nTl H
+  let tsb := tbb + ntb
+  let tlb := tsb + nts
   let exts := sum ne fun m =>
     let g := rd H 6 + 10 * m
     let rv := eRowVars H g
     let lv := rd H (g + 1)
     let sv := rd H (g + 2)
     Ops.mono alpha 8 (P + nw + m) ⊠ segSel (rd H g) hb hn ⊠
-      extWeight g 0 (min rv mo) rv (min lv (sub0 mo rv)) tbb (min 9 (nTb H)) tsb (min sv (nTs H))
-        tlb (min lv (nTl H)) hb (min (9 + sv + lv) hn) gb
+      extWeight g 0 (min rv mo) rv (min lv (sub0 mo rv)) tbb (min 9 ntb) tsb (min sv nts)
+        tlb (min lv ntl) hb (min (9 + sv + lv) hn) gb
   let N := nw + ne
-  let b := oB H
+  let b := tlb + ntl
   let rb := b + 6
   let rn := linkR H
   let lb := rb + rn
