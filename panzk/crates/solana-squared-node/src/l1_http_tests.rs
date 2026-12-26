@@ -30,8 +30,10 @@ fn epoch_hints_only_follow_finalized_inbox_records() {
     let rpc = Arc::new(HttpRpc::new(format!("http://{}", listener.local_addr().unwrap())));
     let dir = tempfile::tempdir().unwrap();
     let m = generate_cluster_configs(&KeygenOptions {
-        max_seqs: 1, max_rounds: 1, ticket_bits: 0, tickets: 0, pool: false,
-        execution: L1ExecutionKind::in_room("open"),
+        // The finalized bank below serves VaultV3. Its custody committee needs a
+        // batch for the next keys and another for the handover.
+        custody: true, max_seqs: 2, max_rounds: 1, ticket_bits: 0, tickets: 0, pool: false,
+        execution: L1ExecutionKind::in_room(format!("open:{}", hex::encode([7; 32]))),
         ..KeygenOptions::new(dir.path().join("net"))
     }).unwrap().manifest;
     let client = VaultClient::new(rpc, &m, None, None).unwrap();
