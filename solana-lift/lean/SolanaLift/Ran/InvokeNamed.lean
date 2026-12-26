@@ -60,15 +60,18 @@ structure Points (g : Sbpf.GuestMem) (ix infos metas n : Nat) (a : Nat → Nat) 
   info : ∀ i, i < n → Says g .b8 (infos + 56 * i) (.ofNat (a i + 8))
 
 /-- **Account `i` of the callee**, where the caller's pointers go. -/
-structure Is (callee : InstrInfo) (T : TxnCtx) (instr : InstrInfo) (n : Nat) (a : Nat → Nat) (w : Nat → Bool) (I : Nat → Nat) : Prop where
+structure Is (callee : InstrInfo) (T : TxnCtx) (instr : InstrInfo) (n : Nat) (a : Nat → Nat) (w : Nat → Bool) (I : Nat → Nat) (m : Memory) : Prop where
   size : callee.accounts.size = n
   idx : ∀ i, i < n → idxOf callee i = I i
   acct : ∀ i, i < n → ∃ x, callee.accounts[i]? = some x ∧ x.indexInTxn = I i ∧ (x.isWritable = true ↔ ∃ j, j < n ∧ w j = true ∧ a j = a i)
   same : ∀ i j, i < n → j < n → (I i = I j ↔ a i = a j)
+  caller : ∀ i, i < n → ∃ x k, callee.accounts[i]? = some x ∧ x.indexInCaller < instr.accounts.size ∧
+    Layout.Fresh instr x.indexInCaller ∧ idxOf instr x.indexInCaller = I i ∧ T.keys[I i]? = some k ∧
+    Has m (a i + 8) k.bytes
 
 theorem named_ {s s' : VmState} {e : InvokeCtx} {ci : CpiInstr} {M : Nat} {keys : Array ByteArray} {callee : InstrInfo} {cas : Array CallerAccount} {U : TxnCtx} {u : Nat} {m' : Memory} (o : One s.mem) (low : Lower c.rp.program.memCfg) (B : CameBack c s e s' ci M keys callee cas U u m')
     {ix infos metas n : Nat} {a : Nat → Nat} {w : Nat → Bool} (r1 : s.getReg 1 = .ofNat ix) (r2 : s.getReg 2 = .ofNat infos) (r3 : s.getReg 3 = .ofNat n) (P : Points (guest s.mem) ix infos metas n a w) (D : Distinct [s.getReg 1] (guest s.mem)) :
-    ∃ I : Nat → Nat, Is callee e.txn c.instr n a w I ∧ (∀ ca ∈ cas, ∃ i x, i < n ∧ callee.accounts[i]? = some x ∧ ca.writable = x.isWritable ∧ idxOf c.instr ca.indexInCaller = I i ∧ hd c.table c.instr ca.indexInCaller = a i ∧
+    ∃ I : Nat → Nat, Is callee e.txn c.instr n a w I s.mem ∧ (∀ ca ∈ cas, ∃ i x, i < n ∧ callee.accounts[i]? = some x ∧ ca.writable = x.isWritable ∧ idxOf c.instr ca.indexInCaller = I i ∧ hd c.table c.instr ca.indexInCaller = a i ∧
         ∃ j, j < n ∧ a j = a i ∧ wd (guest s.mem) (infos + 56 * j + 16) = some (.ofNat (claimed s.mem ca))) ∧
       ∀ i, i < n → (∃ x, e.txn.accounts[I i]? = some x ∧ x.executable = true) ∨ ∃ ca ∈ cas, idxOf c.instr ca.indexInCaller = I i ∧ hd c.table c.instr ca.indexInCaller = a i := by
   have K := B.asked
@@ -141,7 +144,7 @@ theorem named_ {s s' : VmState} {e : InvokeCtx} {ci : CpiInstr} {M : Nat} {keys 
     have L : wd (guest s.mem) ((s.getReg 2).toNat + 56 * j + 16) = some (.ofNat (claimed s.mem ca)) := word_le o (UInt64.toNat_lt _) (has_load o low (by have := C.low; omega) C.len)
     unfold wd at L ⊢
     rw [← ofNat_same (ofNat_same ei (56 * j)) 16]; exact L
-  refine ⟨I, ⟨by rw [K.prepared.size, cnt], fun _ _ => rfl, fun i hi => ?_, sames⟩, copy_, fun i hi => ?_⟩
+  refine ⟨I, ⟨by rw [K.prepared.size, cnt], fun _ _ => rfl, fun i hi => ?_, sames, fun i hi => ?_⟩, copy_, fun i hi => ?_⟩
   · obtain ⟨x, y, -, y1, h1, f1, -, -, wr⟩ := at_ i hi
     refine ⟨y, y1, (hI y1).symm, wr.trans ⟨?_, ?_⟩⟩
     · rintro ⟨j, z, z1, z2, z3⟩
@@ -155,6 +158,9 @@ theorem named_ {s s' : VmState} {e : InvokeCtx} {ci : CpiInstr} {M : Nat} {keys 
       have := (sames j i hj hi).2 aj
       rw [hI y2, hI y1] at this
       exact ⟨j, x', x1, by rw [f2, this], w2.2 wj⟩
+  · obtain ⟨x, y, -, y1, h1, f1, -⟩ := at_ i hi
+    obtain ⟨bound, fresh, ix_⟩ := K.allowed.first y (by simpa using Array.mem_of_getElem? y1)
+    exact ⟨y, x.key, y1, bound, fresh, ix_.trans (hI y1).symm, by rw [hI y1]; exact index_found f1, h1⟩
   · obtain ⟨x, y, -, y1, -⟩ := at_ i hi
     rcases K.taken.all i y (by rw [K.prepared.size, cnt]; exact hi) y1 with ⟨z, z1, z2⟩ | ⟨ca, mem, ic⟩
     · exact .inl ⟨z, by rw [hI y1]; exact z1, z2⟩

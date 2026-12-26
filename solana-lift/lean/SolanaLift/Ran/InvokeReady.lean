@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import SolanaLift.Ran.InvokeNamed
 import SolanaLift.Ran.InvokeSystem
+import Dsig.Tooth
 
 /-!
 # An invocation of the run, as the vault's proofs ask of it
@@ -30,7 +31,8 @@ structure Course.Careful (c : Course) : Prop where
 
 variable {c : Course}
 
-/-- **An invocation that came back**, with `n` accounts at the headers `a i`, that are `I i` in the table; `K` is the instruction. -/
+/-- An invocation that came back. The callee uses the keys in the caller's table.
+Each writable argument points to the header of its slot in the caller's instruction. -/
 structure Ready (c : Course) (g g' : Sbpf.GuestMem) (ix infos n : Nat) (a : Nat → Nat) (w : Nat → Bool) (ci : CpiInstr) (callee : InstrInfo) (U V : TxnCtx) (I : Nat → Nat) (m m' : Memory) : Prop where
   one : One m
   before : g = guest m
@@ -40,7 +42,9 @@ structure Ready (c : Course) (g g' : Sbpf.GuestMem) (ix infos n : Nat) (a : Nat 
   prog : U.programKey? callee = some ci.programId
   native : SystemNative U
   out : ∃ u, V = (executeInstrN c.n c.env U callee u).txn ∧ (executeInstrN c.n c.env U callee u).result = .ok () ∧ ∃ s e, c.Comes sysInvoke s e ∧ c.Asks s e callee U u
-  is : ∃ T, Is callee T c.instr n a w I
+  is : U.keys = c.table.keys ∧ Is callee c.table c.instr n a w I m
+  headers : ∀ i, i < n → (∃ j, j < n ∧ w j = true ∧ a j = a i) →
+    ∃ j, idxOf c.instr j = I i ∧ hd c.table c.instr j = a i
   /-- An account that is given to be written, before. -/
   given_ : ∀ i, i < n → (∃ j, j < n ∧ w j = true ∧ a j = a i) → 0x400000000 ≤ a i ∧ U.keys[I i]? ≠ some Pubkey.sysvarInstructions ∧ (∀ k, k < 88 → (memOf g).rd (.ofNat (a i + k))) ∧ ∃ y, U.accounts[I i]? = some y ∧ Agrees m (a i) y.data.size y ∧
     ∃ j, j < n ∧ a j = a i ∧ wd g (infos + 56 * j + 16) = some (.ofNat y.data.size)
@@ -107,7 +111,13 @@ theorem ready (o : c.Older) (l : c.Clean) (f : c.Careful) {ix infos metas n : Na
       refine sp (.ofNat ci.data.size) K.asks.len.1 ?_
       rw [z]; rfl
     · exact h
-  refine ⟨ci, callee, U, after c U callee u, I, s.mem, m', A.one, rfl, B.mem, K.prepared.data, ⟨⟨p, p3, ld (o := 0) p2⟩, ⟨d, d3, ld d2⟩, ld K.asks.len.1, K.asks.len.2, pos⟩, progs, B.native, ⟨u, rfl, B.ok, s, e, cm, B.asks⟩, ⟨_, Q⟩, fun i hi wi => ?_, fun W al => ?_⟩
+  have names : Is callee c.table c.instr n a w I s.mem := by
+    refine ⟨Q.size, Q.idx, Q.acct, Q.same, ?_⟩
+    rw [← A.kept.1.keys]
+    exact Q.caller
+  refine ⟨ci, callee, U, after c U callee u, I, s.mem, m', A.one, rfl, B.mem, K.prepared.data, ⟨⟨p, p3, ld (o := 0) p2⟩, ⟨d, d3, ld d2⟩, ld K.asks.len.1, K.asks.len.2, pos⟩, progs, B.native, ⟨u, rfl, B.ok, s, e, cm, B.asks⟩, ⟨B.keys, names⟩, fun i hi wi => ?_, fun i hi wi => ?_, fun W al => ?_⟩
+  · obtain ⟨ca, -, -, index, header, -⟩ := wrote i hi wi
+    exact ⟨ca.indexInCaller, index, header⟩
   · obtain ⟨ca, mem, c1, c2, c3, c4, c5⟩ := wrote i hi wi
     obtain ⟨y, y1, y2⟩ := B.given_ ca mem
     have e1 : claimed s.mem ca = y.data.size := y2.data.2.symm
@@ -133,5 +143,13 @@ theorem ready (o : c.Older) (l : c.Clean) (f : c.Careful) {ix infos metas n : Na
     rw [c3, show claimed s.mem ca = y.data.size from y2.data.2.symm] at this
     exact this
 
-#assert_std_axioms ready
+/-- A table missing an invoked slot cannot witness this invocation. -/
+#tooth tooth_missing_caller_key : ∀ {g g' ix infos n a w ci callee U V I m m' i},
+    i < n → c.table.keys[I i]? = none → ¬ Ready c g g' ix infos n a w ci callee U V I m m' := by
+  intro g g' ix infos n a w ci callee U V I m m' i hi missing R
+  obtain ⟨_, _, -, -, -, -, key, -⟩ := R.is.2.caller i hi
+  rw [missing] at key
+  cases key
+
+#assert_std_axioms ready tooth_missing_caller_key
 end SolanaLift.Ran

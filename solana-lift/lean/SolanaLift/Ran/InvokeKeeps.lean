@@ -2,6 +2,7 @@
 import SolanaLift.Ran.InvokeSizes
 import SolanaLift.Ran.Step
 import SolanaLift.Ran.Defs
+import Dsig.Tooth
 
 /-!
 # What a function of the runtime leaves of the memory
@@ -197,8 +198,27 @@ theorem translateMut (qs : List Query) : Safe L e₀ (Sys.translateMut qs) (Fit_
   · exact ite (fun _ => fail_bind _ _) fun _ => pure trivial
   · exact pure trivial
 
-theorem setMem_store (m : Memory) (h : ∀ s, Held L e₀ s → Shape m s.vm.mem) : Safe L e₀ (Sys.setMem m) fun _ => True := fun s a s' i e => by
-  cases e; exact ⟨i.mem (h s i) _ rfl rfl rfl, trivial⟩
+/-- Installing a fixed memory preserves the layout independently of the incoming resize counter. -/
+theorem setMem_store (m : Memory) (h : Shape m { L with resizeDelta := m.resizeDelta }) :
+    Safe L e₀ (Sys.setMem m) fun _ => True := fun s a s' i e => by
+  cases e
+  exact ⟨⟨i.flat, h, i.ctx⟩, trivial⟩
+
+/-- Every counter value works. A changed layout, by contrast, fails even on a fresh flat state. -/
+theorem setMem_store_iff (m : Memory) :
+    (Safe L e₀ (Sys.setMem m) fun _ => True) ↔ Shape m { L with resizeDelta := m.resizeDelta } := by
+  refine ⟨fun safe => ?_, setMem_store m⟩
+  let s : SysState := ⟨⟨⟨.replicate 16 0, 0, [], L⟩, 0⟩, e₀, ⟨false, false, false⟩⟩
+  have held : Held L e₀ s := ⟨rfl, .refl L, e₀.heapSz, e₀.txn, rfl⟩
+  exact (safe s () { s with vm := { s.vm with mem := m } } held rfl).1.shape
+
+#tooth tooth_setMem_changed_heap : ∀ (L : Memory) (e₀ : InvokeCtx),
+    ¬ Safe L e₀ (Sys.setMem { L with heap := L.heap.push 0 }) (fun _ => True) := by
+  intro L e₀ safe
+  have bad : (L.heap.push 0).size = L.heap.size := ((setMem_store_iff _).mp safe).heap
+  simp at bad
+
+#assert_std_axioms setMem_store setMem_store_iff tooth_setMem_changed_heap
 
 theorem storeU64 (l : Loc) (v : Nat) : Safe L e₀ (Sys.storeU64 l v) fun _ => True := fun s a s' i e => by
   cases e; exact ⟨i.mem (Cpi.shape_store _ _ _ _) _ rfl rfl rfl, trivial⟩
