@@ -105,6 +105,19 @@ impl Tokens {
 
 /// Alice's account and another's leave, she pays 30 there, and the other is home first, with more than it left with. The reserve is what is away at every moment.
 #[test]
+fn entries_only_vault_refuses_token_departure_without_transferring_tokens() {
+    for program in [TOKEN, TOKEN_2022] {
+        let mut t = Tokens::new(program);
+        let owner = t.net.alice.pubkey();
+        t.net.vault_put(v::V_ENTRIES, &[1]);
+        let before = t.net.get(&t.net.vault);
+        refused(t.leave(HERS, owner), STATE);
+        assert_eq!(t.net.get(&t.net.vault), before);
+        assert_eq!(t.tokens(&HERS), 100);
+    }
+}
+
+#[test]
 fn token_accounts_go_down_and_come_home_with_what_they_have_then() {
     for program in [TOKEN, TOKEN_2022] {
         let mut t = Tokens::new(program);

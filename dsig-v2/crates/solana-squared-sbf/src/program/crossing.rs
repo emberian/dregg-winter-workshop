@@ -168,8 +168,9 @@ fn sealed_in(id: &Address, key: &mut AccountView, payer: &AccountView, shell: &m
 }
 
 /// A vault of entries alone takes no account: who reads it has Solana's instructions, and an account's bytes are in none of them.
-fn takes_accounts(id: &Address, vault: &AccountView) -> ProgramResult {
-    if live(id, vault)?[V_ENTRIES] == 1 { Err(STATE) } else { Ok(()) }
+fn departure_mark(id: &Address, vault: &AccountView) -> Result<u64, ProgramError> {
+    let v = live(id, vault)?;
+    if v[V_ENTRIES] == 1 { Err(STATE) } else { Ok(rd_u64(&v, V_DEPOSITS)) }
 }
 
 /// What the shell has of the account `key` of `owner` is the vault's next entry, with `amount` lamports, which the caller moves in. It is away.
@@ -177,8 +178,7 @@ fn takes_accounts(id: &Address, vault: &AccountView) -> ProgramResult {
 pub(super) fn departs(
     id: &Address, key: &Address, owner: &Address, payer: &AccountView, shell: &mut AccountView, vault: &mut AccountView, record: &mut AccountView, amount: u64,
 ) -> ProgramResult {
-    takes_accounts(id, vault)?;
-    let mark = rd_u64(&live(id, vault)?, V_DEPOSITS);
+    let mark = departure_mark(id, vault)?;
     let x = marked(mark, owner.as_array(), &shell.try_borrow()?[S_DATA..]);
     let mut to = [0; 50];
     to[..32].copy_from_slice(key.as_ref());
