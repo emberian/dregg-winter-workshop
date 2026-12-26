@@ -44,7 +44,8 @@ BIN_TAG="${SSQ_BIN_TAG:-$REV}"
 BIN="${SOLANA_SQUARED_BIN:-}"
 WEB_TAG="${SSQ_WEB_TAG:-}"
 
-# Which vault settles the batches. `custody`: Lean's vault_node.so beside a program that verifies the network's two circuits (last_proof.so).
+# Which vault settles the batches. `custody`: Lean's vault_node.so beside a program that verifies the network's batches (last_proof.so) and one that
+# writes the receipts by which accounts leave it frozen (escape_item.so). An operator whose verifier writes those too names its circuit in SOLANA_SQUARED_ESCAPE_CIRCUIT.
 # `checks`: solana_squared_sbf.so, which checks each batch's proof itself, with dsig_solana_sbf.so for private notes that leave a frozen vault.
 VAULT_KIND="${SSQ_VAULT:-custody}"
 CHECKS_SO="${SSQ_CHECKS_SO:-$REPO_ROOT/dsig-v2/crates/solana-squared-sbf/target/deploy/solana_squared_sbf.so}"
@@ -57,6 +58,7 @@ STAKE_SO="${SOLANA_SQUARED_STAKE_SO:-$REPO_ROOT/dsig-v2/crates/crossing-counter-
 STAKE_OPCODES="${STAKE_OPCODES:-${STAKE_SO%.so}.opcodes}"
 TRAMPOLINE_SO="${SOLANA_SQUARED_TRAMPOLINE_SO:-${TRAMPOLINE_SO:-$REPO_ROOT/dsig-v2/crates/crossing-counter-sbf/artifacts/trampoline.so}}"
 LAST_PROOF_SO="${SOLANA_SQUARED_LAST_PROOF_SO:-$REPO_ROOT/dsig-v2/crates/dsig-lastproof/artifacts/last_proof.so}"
+ESCAPE_SO="${SOLANA_SQUARED_ESCAPE_SO:-$REPO_ROOT/dsig-v2/crates/crossing-counter-sbf/artifacts/escape_item.so}"
 
 # Solana CLI & RPC provider configuration (keys stay strictly in mode-0600 files)
 SOLANA_BIN_DIR="${SOLANA_BIN_DIR:-}"
@@ -124,8 +126,8 @@ Usage:
 
 Subcommands:
   plan          Preview network, program, bootstrap, up and stage (default).
-  program       After network, deploy vault_node.so, stake.so, trampoline.so
-                and the external last_proof.so at the generated addresses. With
+  program       After network, deploy vault_node.so, stake.so, trampoline.so,
+                escape_item.so and the external last_proof.so at the generated addresses. With
                 `--vault checks`: solana_squared_sbf.so, trampoline.so, dsig_solana_sbf.so.
   network       Run `solana-squared keygen` for a proof-settled multi-seat
                 network with DRGPOOL5 pool, GGM ticket slabs, 2 HORNET relays,
@@ -410,6 +412,9 @@ if chosen is None:
 PY
 }
 
+# Whether the vault takes escape_item.so's receipts: keygen pins that program where no circuit is named for the way out.
+own_way_out() { [[ "$VAULT_KIND" == custody && -z "${SOLANA_SQUARED_ESCAPE_CIRCUIT:-}" ]]; }
+
 validate_sbf_artifacts() {
   local f
   if [[ "$VAULT_KIND" == checks ]]; then
@@ -419,7 +424,9 @@ validate_sbf_artifacts() {
     done
     return
   fi
-  for f in "$VAULT_NODE_SO" "$STAKE_SO" "$TRAMPOLINE_SO" "$LAST_PROOF_SO"; do
+  local -a programs=("$VAULT_NODE_SO" "$STAKE_SO" "$TRAMPOLINE_SO" "$LAST_PROOF_SO")
+  if own_way_out; then programs+=("$ESCAPE_SO"); fi
+  for f in "${programs[@]}"; do
     note "program $f"
     if [[ "$EXECUTE" == 1 ]]; then [[ -s "$f" ]] || die "missing program $f"; fi
   done
@@ -536,7 +543,7 @@ PY
 
 render_node_env() {
   local vault="$VAULT_NODE_SO" batch="${SOLANA_SQUARED_BATCH_CIRCUIT:-}" escape="${SOLANA_SQUARED_ESCAPE_CIRCUIT:-}"
-  # keygen makes the vault beside a verifier for a network that names both circuits, and one that checks proofs itself for a network that names neither.
+  # keygen makes the vault beside a verifier for a network that names its batches' circuit, and one that checks proofs itself for a network that names none.
   if [[ "$VAULT_KIND" == checks ]]; then vault="$CHECKS_SO" batch="" escape=""; fi
   cat <<EOF
 SSQ_VAULT=${VAULT_KIND}
@@ -552,6 +559,7 @@ VAULT_NODE_OPCODES=${VAULT_NODE_OPCODES}
 STAKE_OPCODES=${STAKE_OPCODES}
 SOLANA_SQUARED_STAKE_SO=${STAKE_SO}
 SOLANA_SQUARED_LAST_PROOF_SO=${LAST_PROOF_SO}
+SOLANA_SQUARED_ESCAPE_SO=${ESCAPE_SO}
 SOLANA_SQUARED_BATCH_CIRCUIT=${batch}
 SOLANA_SQUARED_ESCAPE_CIRCUIT=${escape}
 SOLANA_SQUARED_EPOCH_KEY_HASH=${SOLANA_SQUARED_EPOCH_KEY_HASH:-}
@@ -617,6 +625,8 @@ if sys.argv[3] == "checks":
     ids["verifier"] = bytes.fromhex(m["genesis_pool"]["exit_verifier_hex"])
 else:
     ids |= {"stake": bytes(m["custody"]["stake"]), "decider": bytes(m["custody"]["decider"])}
+    if m["custody"].get("escape_verifier"):
+        ids["escape"] = bytes(m["custody"]["escape_verifier"])
 if len(set(ids.values())) != len(ids):
     sys.exit("the programs need distinct keys")
 for name, expected in ids.items():
@@ -641,6 +651,7 @@ PY
   deploy_sbf "$cli_cfg" "$tmp/stake.json" "$STAKE_SO" stake.so
   deploy_sbf "$cli_cfg" "$tmp/trampoline.json" "$TRAMPOLINE_SO" trampoline.so
   deploy_sbf "$cli_cfg" "$tmp/decider.json" "$LAST_PROOF_SO" last_proof.so
+  if own_way_out; then deploy_sbf "$cli_cfg" "$tmp/escape.json" "$ESCAPE_SO" escape_item.so; fi
 )
 
 load_node_env() {
@@ -658,6 +669,7 @@ load_node_env() {
   STAKE_SO="$SOLANA_SQUARED_STAKE_SO"
   TRAMPOLINE_SO="$SOLANA_SQUARED_TRAMPOLINE_SO"
   LAST_PROOF_SO="$SOLANA_SQUARED_LAST_PROOF_SO"
+  ESCAPE_SO="${SOLANA_SQUARED_ESCAPE_SO:-$ESCAPE_SO}"
   L1_RPC_NODES="$SOLANA_SQUARED_L1_RPC_URL"
   VAULT_NODE_OPCODES="${VAULT_NODE_OPCODES:-${VAULT_NODE_SO%.so}.opcodes}"
   STAKE_OPCODES="${STAKE_OPCODES:-${STAKE_SO%.so}.opcodes}"
@@ -672,6 +684,7 @@ cmd_network() {
     local pin
     for pin in SOLANA_SQUARED_BATCH_CIRCUIT SOLANA_SQUARED_ESCAPE_CIRCUIT SOLANA_SQUARED_EPOCH_KEY_HASH; do
       [[ "$VAULT_KIND" == custody ]] || break
+      if [[ "$pin" == SOLANA_SQUARED_ESCAPE_CIRCUIT ]] && own_way_out; then continue; fi
       [[ "${!pin:-}" =~ ^[[:xdigit:]]{64}$ && ! "${!pin}" =~ ^0+$ ]] || die "set $pin to the nonzero 32-byte digest in hex"
     done
     # keygen writes these ports into every node's file and into the manifest. The network that runs listens from its own base port on
