@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
-import Dreggference.Evm.WhirOrderGate
+import Dreggference.Evm.EscrowPayment
 import PanZk.Zkvm.SolanaSquaredBook.OrderFill
 import PanZk.Pool.NoteLedger
 
@@ -66,10 +66,14 @@ attribute [local irreducible] Jaune.Bytes.keccak
 /-- A string of each list, not the same, with one digest. -/
 def Clash (a b : List Bytes) : Prop := ∃ x ∈ a, ∃ y ∈ b, x ≠ y ∧ keccakNat x = keccakNat y
 
+theorem Clash.of_pair {a b : List Bytes} {x y : Bytes} (hx : x ∈ a) (hy : y ∈ b)
+    (different : x ≠ y) (same : keccakNat x = keccakNat y) : Clash a b :=
+  ⟨x, hx, y, hy, different, same⟩
+
 theorem same_or {a b : List Bytes} {x y : Bytes} (hx : x ∈ a) (hy : y ∈ b) (e : keccakNat x = keccakNat y) : x = y ∨ Clash a b := by
   by_cases h : x = y
   · exact .inl h
-  · exact .inr ⟨x, hx, y, hy, h, e⟩
+  · exact .inr (Clash.of_pair hx hy h e)
 
 theorem Clash.mono {a a' b b' : List Bytes} (h : Clash a b) (ha : ∀ x ∈ a, x ∈ a') (hb : ∀ x ∈ b, x ∈ b') : Clash a' b' := by
   obtain ⟨x, hx, y, hy, r⟩ := h
@@ -502,6 +506,28 @@ theorem paid_once {w' : World} (o : OrderEscrow.Outcome pe ctx w w') (was : slot
     refine ⟨last, inner, run, fun {ys z} more => ⟨(stays more).1, ?_⟩⟩
     have count := (EscrowHistory.seq run more).count (OrderEscrow.id_lt (ctx := ctx))
     simpa [was, (stays more).1] using count
+
+/-- No callback assumption is needed for code-free payout recipients.
+This also covers precompiles whose accounts have empty bytecode. -/
+theorem Callbacks.of_plain {w' : World} (d : Deployed pg ctx w pe.gate)
+    (held : w.state.Protected ctx.recipient)
+    (empty : ∀ to, OrderEscrow.Selected ctx to → (w.state.get (Nat.toU256 to).toAddress).code.size = 0) :
+    Callbacks pe ctx w w' := by
+  intro gate to read selected
+  dsimp only
+  intro paid
+  exact ⟨[], .frame (EscrowPayment.payout_slots d held (empty to selected) read paid)⟩
+
+/-- Closing an escrow and paying the selected code-free account keeps the
+order closed across any number of later calls, including reentrant calls. -/
+theorem paid_once_of_plain {w' : World} (o : OrderEscrow.Outcome pe ctx w w')
+    (was : slot ctx w (orderId ctx) = 1) (d : Deployed pg ctx w pe.gate)
+    (held : w.state.Protected ctx.recipient)
+    (empty : ∀ to, OrderEscrow.Selected ctx to → (w.state.get (Nat.toU256 to).toAddress).code.size = 0) :
+    PaidOnce pe ctx w w' :=
+  paid_once o was (Callbacks.of_plain d held empty)
+
+#assert_std_axioms Callbacks.of_plain paid_once_of_plain
 
 /-- **The ether is paid once, and either for the maker's own deposit or back to the maker.** A call of `settle` finished for a funded order. The gate it
 asked began empty and was sent `log`; the vault `d` came from an opened one by its program's instructions; `i` is the invoice that the maker hashed into the
@@ -1129,7 +1155,7 @@ end
 #assert_std_axioms Credits.then_land credit_stays credit_once
 #assert_std_axioms path_to_index Retained.member full_tree_refuses_outputs
 #assert_std_axioms climbs_tree raw_inj num_inj calls_shown shown_entry record_shown zero_sol_shielded_onboarding_atomic_conservation settled_once
-  one_note_an_order one_plan_an_order note_lands same_or Clash.mono word_inj pair_words be_length le_length raw_length le_inj payeeOf_length
+  one_note_an_order one_plan_an_order note_lands same_or Clash.of_pair Clash.mono word_inj pair_words be_length le_length raw_length le_inj payeeOf_length
   leafOf_lt at_top cut shown_parts spendAll_made act_made runs_kept runs_trans note_record_stays one_record direct_fill_lands terms_part
   one_step_direct_note_onboarding_atomic box_only_into_note box_lands keyless_box_onboarding
 

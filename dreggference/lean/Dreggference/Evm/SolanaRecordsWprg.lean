@@ -1708,7 +1708,67 @@ theorem anchorsBackedBy_of_finalized {B : Nat → Prop}
   obtain ⟨_, _, _, _, _, _, bank, f⟩ := checked x mem
   refine ⟨x.2, List.mem_map.mpr ⟨x, mem, rfl⟩, ?_⟩
   rw [← bank, f.digest, eq]
+
+open Dreggference.Evm.ShieldedIntentOnboarding (Bank Means Entry entryBytes leafOf)
+open Dreggference.Evm.OrderEscrow (at_)
+open Dreggference.Evm.WhirOrderGate (isAnchor Accepted)
+
+/-- A decoded bank covers exactly the live accounts selected for this
+receipt, in their committed order. Check the serialized account bytes,
+the payer width and the corresponding vault record at each position. -/
+def Decodes (p : Params) (pe : OrderEscrow.Params)
+    (kept : List (PanZk.Zkvm.SolanaSquared.Book.Dg × PanZk.Zkvm.SolanaSquared.Book.Outcome))
+    (records : List SlotRecord) (bank : Nat → Option Entry) : Prop :=
+  ∃ rows : List Entry, bank = (fun i => rows[i]?) ∧
+    rows.map (entryBytes pe) = records.map (fun a => "JSP2REV1/ACCOUNT/v1".toUTF8.toList ++ a.bytes p) ∧
+    ∀ e ∈ rows, e.payer.length = 32 ∧ (e.id, e.outcome) ∈ kept
+
+/-- Authorizing a batch discharges the onboarding bank interpretation once
+the caller has matched the decoded vault outcomes to the received account
+images. No sibling paths or bank-root equation are supplied by the decoder. -/
+theorem FinalizedRecords.bank_of_decode {pe : OrderEscrow.Params}
+    {kept : List (PanZk.Zkvm.SolanaSquared.Book.Dg × PanZk.Zkvm.SolanaSquared.Book.Outcome)}
+    {bank : Nat → Option Entry}
+    (f : FinalizedRecords cfg p seq root anchor h r st s wb records)
+    (parsed : Decodes p pe kept records bank) : Bank pe kept bank root := by
+  obtain ⟨rows, rfl, bytes, keptRows⟩ := parsed
+  have eq : (fun i => leafOf pe rows[i]?) = slotLeaves p records := by
+    funext i
+    have atIndex := congrArg (fun l => l[i]?) bytes
+    simp only [List.getElem?_map] at atIndex
+    unfold slotLeaves
+    cases a : rows[i]? <;> cases b : records[i]? <;> rw [a, b] at atIndex
+    · rfl
+    · cases atIndex
+    · cases atIndex
+    · exact congrArg Wp.keccakNat (Option.some.inj atIndex)
+  refine ⟨by rw [eq]; exact f.tree, fun _ e found => keptRows e (List.mem_of_getElem? found)⟩
+
+/-- Any logged gate admission covered by a received slot and a byte-checked
+decoding of its records has the bank meaning used by the escrow theorems. -/
+theorem means_of_finalized {pe : OrderEscrow.Params}
+    {kept : List (PanZk.Zkvm.SolanaSquared.Book.Dg × PanZk.Zkvm.SolanaSquared.Book.Outcome)}
+    {bank : Nat → Nat → Option Entry}
+    {log : List Jaune.CallContext}
+    (authorized : ∀ x ∈ log, ∀ ctx w seq anchor, isAnchor ctx w anchor →
+      Accepted p ctx w seq (at_ x 4) anchor →
+      ∃ h r st s wb records, FinalizedRecords cfg p seq (at_ x 4) anchor h r st s wb records ∧
+        Decodes p pe kept records (bank (at_ x 4))) :
+    Means p pe kept bank log := by
+  rintro x mem ⟨ctx, w, seq, anchor, registered, admitted⟩
+  obtain ⟨_, _, _, _, _, _, batch, parsed⟩ :=
+    authorized x mem ctx w seq anchor registered admitted
+  exact batch.bank_of_decode parsed
+
+#assert_std_axioms FinalizedRecords.bank_of_decode means_of_finalized
 end
+
+#assert_std_axioms digestWords_eq_limbs batchCompressFlags_eq bit63_eq_decide_ge not_and_not_neg_bit63
+  neg_eq_not_add_one maskOf_not maskOf_and_maskOf deMorgan4_eq_zero_iff maskLo32_bit ofNat_u32_bit
+  eval_srl32 eval_sll32 u_ofNat_shiftRight32 stepShape_bind stepShape_pure stepShape_defW stepShape_linW
+  stepShape_andW stepShape_addW stepShape_leW stepShape_isZero stepShape_eqW4 stepShape_eqW4Mask
+  stepShape_orMask stepShape_blake3 stepShape_eq stepShape_recordsCheckW vkDigest_lt
+  solanaRecordsProg_pub leW_any_sound maskOf_verdict_eq_one recordsVerdictW_sound
 
 #assert_std_axioms
   emptyRoot16_lt bswap64_invol natOfDigestWords_lt digestWords_natOfDigestWords digestWords_inj
