@@ -134,6 +134,69 @@ fn bounty_hunter_folds_masks_copies_powers_and_what_nothing_reads() {
 }
 
 #[test]
+fn bounty_hunter_shift_batch_matches_sequential_replay() {
+    let muls: Vec<_> = (0..128).map(|i| {
+        let mut m = Mul([con([0, 1, 2, 16, 1 << 63][i as usize % 5]), w(0), w(2 * i + 1), w(2 * i + 2)]);
+        if i % 2 == 1 {
+            m.0.swap(0, 1);
+        }
+        m
+    }).collect();
+    let passes: Vec<_> = muls.iter().enumerate().map(|(i, m)| Pass::Shift { m: m.clone(), swap: i % 2 == 1 }).collect();
+    let mut c = circuit(265, &[0, 257], vec![is(257, &w(0))], muls);
+    // Both copies disappear. Unrelated products and the original row keep their order.
+    c.muls.insert(0, c.muls[7].clone());
+    c.muls.insert(4, Mul([w(0), w(0), w(258), w(259)]));
+    c.muls.push(Mul([w(0), w(257), w(260), w(261)]));
+    c.muls.push(Mul([con(3), w(0), w(262), w(263)]));
+
+    let check = |ps: &[Pass]| {
+        let mut ops = Ops::default();
+        let expected = ps.iter().try_fold(c.clone(), |d, p| ops.run(&d, p).map(|step| step.0));
+        let actual = replay(&c, ps);
+        assert_eq!(actual, expected);
+        actual
+    };
+    let all = check(&passes).unwrap();
+    assert_eq!((all.rows.len(), all.muls.len()), (257, 3));
+    assert_eq!(all.rows.last(), c.rows.first());
+    assert_eq!(apply_passes(&mut Ops::default(), c.clone(), &passes, |_| panic!("shift remapped words")), Some(all));
+    // A substitution ends one run and starts another. It removes the trailing unused word.
+    let mut separated = passes.clone();
+    separated.insert(5, Pass::Subst(vec![]));
+    assert_eq!(check(&separated).unwrap().words, 264);
+
+    let pair = |p| assert!(check(&[passes[7].clone(), p]).is_none());
+    pair(passes[7].clone());
+    pair(Pass::Shift { m: Mul([con(1), w(0), w(258), w(259)]), swap: false });
+    pair(Pass::Shift { m: c.muls.last().unwrap().clone(), swap: false });
+    pair(Pass::Shift { m: c.muls[1].clone(), swap: true });
+}
+
+#[test]
+fn bounty_hunter_compaction_shares_public_tables_and_moves_witness_slices() {
+    let mut c = circuit(10, &[1, 3], vec![Row([w(1), w(3), w(4)])], vec![Mul([w(1), w(3), w(5), w(6)])]);
+    c.tables = vec![
+        Table { addr_bits: 12, tuple: 1, source: Ok(Arc::new((0..4096).collect())) },
+        Table { addr_bits: 1, tuple: 1, source: Err(8) },
+    ];
+    c.reads = vec![Read { table: 0, addr: w(1), vals: vec![w(3)] }, Read { table: 1, addr: w(4), vals: vec![w(5)] }];
+    let bytes = c.encode();
+    let original = Circuit::decode(&bytes).unwrap();
+    let d = replay(&original, &[Pass::Subst(vec![])]).unwrap();
+    assert!(Arc::ptr_eq(original.tables[0].source.as_ref().unwrap(), d.tables[0].source.as_ref().unwrap()));
+    assert_eq!(original.encode(), bytes);
+
+    let mut expected = circuit(7, &[0, 1], vec![Row([w(0), w(1), w(2)])], vec![Mul([w(0), w(1), w(3), w(4)])]);
+    expected.tables = c.tables;
+    expected.tables[1].source = Err(5);
+    expected.reads = vec![Read { table: 0, addr: w(0), vals: vec![w(1)] }, Read { table: 1, addr: w(2), vals: vec![w(3)] }];
+    assert_eq!(d.encode(), expected.encode());
+    let unchanged = apply_passes(&mut Ops::default(), d.clone(), &[Pass::Subst(vec![])], |_| panic!("identity renaming"));
+    assert_eq!(unchanged, Some(d));
+}
+
+#[test]
 fn bounty_hunter_makes_a_carry_and_its_sum_one_row() {
     let sum = w(0).xor(&w(1)).xor(&Form::doubled(2));
     let old = bytes(&circuit(4, &[0, 1, 3], vec![carry_row(&w(0), &w(1), &con(0), 2), is(3, &sum)], vec![]), &[0, 1]);

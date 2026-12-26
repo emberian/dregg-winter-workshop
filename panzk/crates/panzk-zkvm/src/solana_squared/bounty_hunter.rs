@@ -24,6 +24,7 @@
 //! Circuits with uniform blocks, sum rows, calls or 16-bit lane adders are refused ([`HuntError::Unsupported`]).
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 
 use dsig_slab::word_ops::{MaskCode, ShiftOp};
 
@@ -212,8 +213,9 @@ pub struct Mul(pub [Form; 4]);
 pub struct Table {
     addr_bits: u32,
     tuple: u32,
-    /// A public table's words, or where a witness table begins.
-    source: Result<Vec<u64>, u32>,
+    /// A public table never changes under renaming. Keep its allocation across search branches.
+    /// A witness table instead names the word where the slice begins.
+    source: Result<Arc<Vec<u64>>, u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -360,7 +362,7 @@ impl Circuit {
                 let cells = 1usize.checked_shl(addr_bits).and_then(|n| n.checked_mul(tuple as usize)).filter(|_| (1..=32).contains(&addr_bits) && tuple > 0);
                 let cells = cells.ok_or(HuntError::Malformed("a table's size"))?;
                 let source = match kind {
-                    0 if cells.checked_mul(8).is_some_and(|b| b <= r.0.len()) => Ok((0..cells).map(|_| r.u64()).collect::<Result<_, _>>()?),
+                    0 if cells.checked_mul(8).is_some_and(|b| b <= r.0.len()) => Ok(Arc::new((0..cells).map(|_| r.u64()).collect::<Result<_, _>>()?)),
                     1 => Err(Some(r.u32()?).filter(|o| (*o as usize).checked_add(cells).is_some_and(|e| e <= words as usize)).ok_or(HuntError::Malformed("a table past the words"))?),
                     _ => return Err(HuntError::Malformed("a table")),
                 };
@@ -417,17 +419,26 @@ impl Circuit {
         self.tables.iter().filter_map(|t| t.source.as_ref().err().map(|at| *at..at + (t.tuple << t.addr_bits))).flatten()
     }
 
-    /// The forms of a circuit under a renaming of its words.
-    fn renamed(&self, words: u32, to: &[u32]) -> Self {
-        let f = |f: &Form| Form { k: f.k, terms: f.terms.iter().map(|(i, o)| (to[*i as usize], *o)).collect() };
-        Circuit {
-            words,
-            public: self.public.iter().map(|i| to[*i as usize]).collect(),
-            rows: self.rows.iter().map(|r| Row(r.0.each_ref().map(f))).collect(),
-            muls: self.muls.iter().map(|m| Mul(m.0.each_ref().map(f))).collect(),
-            tables: self.tables.iter().map(|t| Table { source: t.source.clone().map_err(|at| to[at as usize]), ..t.clone() }).collect(),
-            reads: self.reads.iter().map(|r| Read { table: r.table, addr: f(&r.addr), vals: r.vals.iter().map(f).collect() }).collect(),
+    /// Compact the substitution result in place. Only witness tables have a word address.
+    fn renamed(mut self, words: u32, to: &[Option<u32>]) -> Option<Self> {
+        self.words = words;
+        let rename = |i: &mut u32| {
+            *i = to[*i as usize]?;
+            Some(())
+        };
+        self.public.iter_mut().try_for_each(rename)?;
+        for table in &mut self.tables {
+            if let Err(at) = &mut table.source {
+                rename(at)?;
+            }
         }
+        let forms = self.rows.iter_mut().flat_map(|r| &mut r.0)
+            .chain(self.muls.iter_mut().flat_map(|m| &mut m.0))
+            .chain(self.reads.iter_mut().flat_map(|r| std::iter::once(&mut r.addr).chain(&mut r.vals)));
+        for (i, _) in forms.flat_map(|f| &mut f.terms) {
+            rename(i)?;
+        }
+        Some(self)
     }
 
     pub fn cost(&self) -> Cost {
@@ -727,6 +738,13 @@ pub enum Pass {
 
 type Subst = Vec<Option<Form>>;
 
+/// Only compaction can move or drop words. The search can reuse its input and division
+/// indices unchanged after every other pass.
+enum Renaming {
+    Identity,
+    Compact(Vec<Option<u32>>),
+}
+
 /// Lean `applyOp?`.
 fn apply(op: ShiftOp, e: &Form) -> Option<Form> {
     if op == ShiftOp::Id {
@@ -815,6 +833,12 @@ impl Ops {
         if swap { self.powers(&m.0[1], &m.0[0]) } else { self.powers(&m.0[0], &m.0[1]) }
     }
 
+    fn shift_rows(&mut self, m: &Mul, swap: bool) -> Option<[Row; 2]> {
+        let [lo, hi] = self.powers_of(m, swap)?;
+        let linear = |a: &Form, b: &Form| Row([Form::default(), Form::default(), a.xor(b)]);
+        Some([linear(&m.0[2], &lo), linear(&m.0[3], &hi)])
+    }
+
     fn idle_row(&mut self, r: &Row) -> bool {
         self.row_form(r).is_some_and(|l| l.norm().is_zero())
     }
@@ -858,8 +882,7 @@ impl Ops {
     }
 
     /// Lean `Pass.run`, with the word that each old word is now.
-    fn run(&mut self, c: &Circuit, p: &Pass) -> Option<(Circuit, Vec<Option<u32>>)> {
-        let stay = || (0..c.words).map(Some).collect();
+    fn run(&mut self, c: &Circuit, p: &Pass) -> Option<(Circuit, Renaming)> {
         // Nothing of `ws` is read by what is left, nor by what a pass leaves alone.
         let unread = |rows: &[Row], muls: &[Mul], ws: &[u32]| {
             let left = Circuit { rows: rows.to_vec(), muls: muls.to_vec(), ..c.clone() };
@@ -894,27 +917,27 @@ impl Ops {
                 // Lean `Circuit.compact`: the words that something reads, in order.
                 let mut used = vec![false; c.words as usize];
                 left.public.iter().copied().chain(left.table_words()).chain(left.forms().flat_map(|f| f.terms.iter().map(|t| t.0))).for_each(|i| used[i as usize] = true);
+                if used.iter().all(|u| *u) {
+                    return Some((left, Renaming::Identity));
+                }
                 let mut places = 0..;
                 let to: Vec<Option<u32>> = used.iter().map(|u| if *u { places.next() } else { None }).collect();
                 let n = places.start;
-                let map: Vec<u32> = to.iter().map(|t| t.unwrap_or(0)).collect();
-                Some((left.renamed(n, &map), to))
+                Some((left.renamed(n, &to)?, Renaming::Compact(to)))
             }
             Pass::Shift { m, swap } => {
                 c.muls.contains(m).then_some(())?;
-                let [lo, hi] = self.powers_of(m, *swap)?;
-                let linear = |a: &Form, b: &Form| Row([Form::default(), Form::default(), a.xor(b)]);
-                let rows = [linear(&m.0[2], &lo), linear(&m.0[3], &hi)].into_iter().chain(c.rows.iter().cloned()).collect();
-                Some((Circuit { rows, muls: c.muls.iter().filter(|n| *n != m).cloned().collect(), ..c.clone() }, stay()))
+                let rows = self.shift_rows(m, *swap)?.into_iter().chain(c.rows.iter().cloned()).collect();
+                Some((Circuit { rows, muls: c.muls.iter().filter(|n| *n != m).cloned().collect(), ..c.clone() }, Renaming::Identity))
             }
             Pass::Dead { x, kind, row } => {
                 let rows: Vec<Row> = c.rows.iter().filter(|r| *r != row).cloned().collect();
-                (rows.len() < c.rows.len() && kind.defines(*x, row).is_some() && unread(&rows, &c.muls, &[*x])).then(|| (Circuit { rows, ..c.clone() }, stay()))
+                (rows.len() < c.rows.len() && kind.defines(*x, row).is_some() && unread(&rows, &c.muls, &[*x])).then(|| (Circuit { rows, ..c.clone() }, Renaming::Identity))
             }
             Pass::DeadMul { lo, hi, mul } => {
                 let muls: Vec<Mul> = c.muls.iter().filter(|m| *m != mul).cloned().collect();
                 let ok = muls.len() < c.muls.len() && product(mul).is_some_and(|p| p[2..] == [*lo, *hi]) && unread(&c.rows, &muls, &[*lo, *hi]);
-                ok.then(|| (Circuit { muls, ..c.clone() }, stay()))
+                ok.then(|| (Circuit { muls, ..c.clone() }, Renaming::Identity))
             }
             Pass::Fuse { q, x, a, b, k, carries, sum, one } => {
                 let cin = Form { k: u64::from(*k), terms: vec![] };
@@ -929,7 +952,7 @@ impl Ops {
                     && clear(b, &[*q])
                     && x != q
                     && unread(&rows[1..], &c.muls, &[*q]);
-                ok.then(|| (Circuit { rows, ..c.clone() }, stay()))
+                ok.then(|| (Circuit { rows, ..c.clone() }, Renaming::Identity))
             }
             Pass::Factor { c: f, a, b, lo1, hi1, lo2, hi2, x, m, n, sum, one } => {
                 let ws = [*lo1, *hi1, *lo2, *hi2];
@@ -950,7 +973,7 @@ impl Ops {
                     && !ws.contains(x)
                     && [f, a, b].into_iter().all(|f| clear(f, &ws))
                     && unread(&rows[1..], &muls[1..], &ws);
-                ok.then(|| (Circuit { rows, muls, ..c.clone() }, stay()))
+                ok.then(|| (Circuit { rows, muls, ..c.clone() }, Renaming::Identity))
             }
         }
     }
@@ -962,8 +985,42 @@ fn once<T: Clone + Eq + std::hash::Hash>(v: &mut Vec<T>) {
     v.retain(|x| seen.insert(x.clone()));
 }
 
-// Dead passes leave word indices unchanged. Remove a run together and
-// restore its references in reverse to check unreadness at each original step.
+// A shift removes *all* copies of its product, so a second shift of that product must fail.
+// Every other shift sees the same operands. Each prepends [low, high], reversing the order
+// of pairs but not their halves. Word indices stay fixed throughout the run.
+fn apply_shifts(ops: &mut Ops, c: &mut Circuit, shifts: &[Pass]) -> Option<()> {
+    if shifts.len() > c.muls.len() {
+        return None;
+    }
+    let mut removed = HashMap::with_capacity(shifts.len());
+    for pass in shifts {
+        let Pass::Shift { m, .. } = pass else { return None };
+        if removed.insert(m, false).is_some() {
+            return None;
+        }
+    }
+    c.muls.retain(|m| {
+        if let Some(found) = removed.get_mut(m) {
+            *found = true;
+            false
+        } else {
+            true
+        }
+    });
+    if !removed.values().all(|found| *found) {
+        return None;
+    }
+    let mut rows = Vec::with_capacity(c.rows.len() + shifts.len() * 2);
+    for pass in shifts.iter().rev() {
+        let Pass::Shift { m, swap } = pass else { return None };
+        rows.extend(ops.shift_rows(m, *swap)?);
+    }
+    rows.append(&mut c.rows);
+    c.rows = rows;
+    Some(())
+}
+
+// A failed run drops the entire private candidate, including any removals already made.
 fn apply_passes(
     ops: &mut Ops,
     mut c: Circuit,
@@ -971,13 +1028,24 @@ fn apply_passes(
     mut remap: impl FnMut(&[Option<u32>]) -> Option<()>,
 ) -> Option<Circuit> {
     while let Some((p, rest)) = ps.split_first() {
+        if matches!(p, Pass::Shift { .. }) {
+            let n = ps.iter().take_while(|p| matches!(p, Pass::Shift { .. })).count();
+            apply_shifts(ops, &mut c, &ps[..n])?;
+            ps = &ps[n..];
+            continue;
+        }
+
+        // Dead passes leave word indices unchanged. Remove a run together and
+        // restore its references in reverse to check unreadness at each original step.
         let n = ps.iter().take_while(|p| {
             matches!(p, Pass::Dead { .. } | Pass::DeadMul { .. })
         }).count();
 
         if n < 2 {
-            let (next, to) = ops.run(&c, p)?;
-            remap(&to)?;
+            let (next, renaming) = ops.run(&c, p)?;
+            if let Renaming::Compact(to) = renaming {
+                remap(&to)?;
+            }
             c = next;
             ps = rest;
             continue;
