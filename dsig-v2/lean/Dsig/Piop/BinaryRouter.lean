@@ -75,6 +75,24 @@ def shiftR (o u h : Nat) : Bool :=
   else if h / 64 = 2 then decide (u = min (o + h % 64) 63)
   else decide (o = (u + h % 64) % 64)
 
+/-- A 32-bit shift is a *zero-extended* word. An ISA that sign extends the result
+of a W instruction does that after the shift. Arithmetic fill uses source bit 31. -/
+def ShiftKind.apply32 (k : ShiftKind) (x : BitVec 64) (s : Nat) : BitVec 64 :=
+  let w := x.setWidth 32
+  (match k with
+    | .left => w <<< s
+    | .right => w >>> s
+    | .arithmeticRight => w.sshiftRight s
+    | .rotateLeft => w.rotateLeft s).setWidth 64
+
+/-- Neither the old upper half nor any upper output bit participates. -/
+def shiftR32 (o u h : Nat) : Bool :=
+  if o ≥ 32 then false
+  else if h / 32 = 0 then decide (o = u + h % 32)
+  else if h / 32 = 1 then decide (u = o + h % 32 ∧ u < 32)
+  else if h / 32 = 2 then decide (u = min (o + h % 32) 31)
+  else decide (u = (o + (32 - h % 32)) % 32)
+
 /-- Byte `o / 8` is written by a store of `2^(h % 4)` bytes from byte `h / 4`. -/
 def inStore (o h : Nat) : Bool := decide (h / 4 ≤ o / 8 ∧ o / 8 < h / 4 + 2 ^ (h % 4))
 
@@ -182,6 +200,46 @@ theorem shift64_routing_exact (k : ShiftKind) (x : BitVec 64) (s o : Nat) (hs : 
     by_cases h : o < s
     · simp only [h]; congr 1; omega
     · simp only [h, ho, decide_true, Bool.true_and]; congr 1; omega
+
+/-- Exact low-word semantics, including an arbitrary high half of the source. -/
+theorem shift32_routing_exact (k : ShiftKind) (x : BitVec 64) (s o : Nat) (hs : s < 32) (ho : o < 64)
+    (Q : Nat → R) (hQ : ∀ h, h < 128 → Q h = bitVal (decide (h = s + 32 * k.code))) :
+    routed shiftR32 64 128 x.getLsbD Q o = bitVal ((k.apply32 x s).getLsbD o) := by
+  rw [routed_selected shiftR32 64 128 x.getLsbD Q o (s + 32 * k.code)
+    (by cases k <;> simp only [ShiftKind.code] <;> omega) hQ]
+  unfold ShiftKind.apply32
+  rw [BitVec.getLsbD_setWidth, decide_eq_true ho, Bool.true_and]
+  by_cases low : o < 32
+  · have hm : (s + 32 * k.code) % 32 = s := by omega
+    have hd : (s + 32 * k.code) / 32 = k.code := by omega
+    simp only [shiftR32, ite_eq_right (Nat.not_le.mpr low), hm, hd]
+    cases k <;> simp only [ShiftKind.code, Nat.reduceEqDiff, ↓reduceIte]
+    · by_cases h : o < s
+      · rw [sum_none _ _ _ (fun _ _ => decide_eq_false (by omega))]
+        simp [BitVec.getLsbD_shiftLeft, h, bitVal]
+      · rw [sum_one _ _ (o - s) _ (by omega) (fun _ _ => decide_eq_decide.mpr (by omega))]
+        simp [BitVec.getLsbD_shiftLeft, low, h, BitVec.getLsbD_setWidth, show o - s < 32 by omega]
+    · by_cases h : o + s < 32
+      · rw [sum_one _ _ (o + s) _ (by omega) (fun _ _ => decide_eq_decide.mpr (by omega))]
+        simp [BitVec.getLsbD_ushiftRight, BitVec.getLsbD_setWidth, Nat.add_comm s o, h]
+      · rw [sum_none _ _ _ (fun _ _ => decide_eq_false (by omega))]
+        simp [BitVec.getLsbD_ushiftRight, BitVec.getLsbD_setWidth, Nat.add_comm s o, h, bitVal]
+    · rw [sum_one _ _ (min (o + s) 31) _ (by omega) (fun _ _ => rfl)]
+      rw [BitVec.getLsbD_sshiftRight, decide_eq_false (Nat.not_le.mpr low), Bool.not_false, Bool.true_and]
+      by_cases h : s + o < 32
+      · rw [ite_eq_left h, BitVec.getLsbD_setWidth, decide_eq_true h, Bool.true_and]
+        congr 2; omega
+      · rw [ite_eq_right h, BitVec.msb_eq_getLsbD_last, BitVec.getLsbD_setWidth]
+        rw [show min (o + s) 31 = 31 by omega]; rfl
+    · rw [sum_one _ _ ((o + (32 - s)) % 32) _ (by omega) (fun _ _ => rfl)]
+      rw [BitVec.getLsbD_rotateLeft, Nat.mod_eq_of_lt hs]
+      by_cases h : o < s
+      · simp only [h, BitVec.getLsbD_setWidth, decide_eq_true (show 32 - s + o < 32 by omega), Bool.true_and]
+        congr 2 <;> omega
+      · simp only [h, low, decide_true, Bool.true_and, BitVec.getLsbD_setWidth, show o - s < 32 by omega]
+        congr 2 <;> omega
+  · rw [sum_none _ _ _ (fun _ _ => by simp [shiftR32, Nat.le_of_not_lt low]),
+      BitVec.getLsbD_of_ge _ _ (by omega)]; rfl
 
 /-- The amount as two fields of eight positions and the kind as a field of four: the product of the
 three selectors is the selector of `lo + 8 hi + 64 kind`. -/
@@ -766,19 +824,22 @@ def selected (b : Nat → Bool) : List Selector → Nat → Bool
   | d :: ds, h => d.ind b (h % 2 ^ d.vars) && selected b ds (h / 2 ^ d.vars)
 
 inductive Routing where
-  | shift64 | store64
+  | shift64 | store64 | shift32
 
 def Routing.sourceVars : Routing → Nat
   | .shift64 => 0
   | .store64 => 1
+  | .shift32 => 0
 
 def Routing.indexVars : Routing → Nat
   | .shift64 => 8
   | .store64 => 5
+  | .shift32 => 7
 
 def Routing.table : Routing → Nat → Nat → Nat → Bool
   | .shift64 => shiftR
   | .store64 => storeR
+  | .shift32 => shiftR32
 
 /-- Lanes of `2^posVars` bits; the output and the sources are 64-bit words of the lane. -/
 structure Router where
@@ -1139,12 +1200,14 @@ variable {R : Type} [LawfulField R]
 def Routing.eval : Routing → List R → List R → List R → R
   | .shift64 => shiftEval
   | .store64 => storeEval
+  | .shift32 => fun o u h => tableExt shiftR32 6 o (u ++ h)
 
 theorem Routing.eval_eq (h2 : Char2 R) (ρ : Routing) (o u h : List R) (ho : o.length = 6) (hu : u.length = 6 + ρ.sourceVars)
     (hh : h.length = ρ.indexVars) : ρ.eval o u h = tableExt ρ.table (6 + ρ.sourceVars) o (u ++ h) := by
   cases ρ
   · exact (shiftEval_eq h2 o u h ho hu hh).symm
   · exact (storeEval_eq h2 o u h ho hu hh).symm
+  · rfl
 
 variable (C : Router)
 
@@ -1285,12 +1348,25 @@ def Checks [DecidableEq R] (P : Prover R) (ro rj rr g z : List R) : Prop :=
     ∧ scRun (P.lane ro rj rr g) (fun _ => laneDegree C.selectors) [] (P.routed ro rj rr) z
         = some (mul (eqPoints rj z) (C.summand ((rr.take C.srcVars).drop 6) (rr.drop C.srcVars) g (P.values ro rj rr g z)))
 
+/-- The remaining obligations of `verify_at`. The claimed output is supplied by the
+calling reduction, so it contributes no opening on the host. -/
+def Inputs (B : Nat → Bool) (P : Prover R) (ro rj rr g z : List R) : Prop :=
+  (∀ s, s < 2 ^ C.routing.sourceVars → (P.values ro rj rr g z).source s
+        = tableAt B (liftPt C.posVars (64 * C.sources.getD s 0) ((rr.take C.srcVars).take 6) z))
+    ∧ SelClaims B C.posVars z C.selectors (rr.drop C.srcVars) (P.values ro rj rr g z).sel (P.values ro rj rr g z).second
+
 /-- The claims `verify_in` returns, each on the committed table. -/
 def Claims (B : Nat → Bool) (P : Prover R) (ro rj rr g z : List R) : Prop :=
   P.output ro rj = tableAt B (liftPt C.posVars (64 * C.output) ro rj)
-    ∧ (∀ s, s < 2 ^ C.routing.sourceVars → (P.values ro rj rr g z).source s
-        = tableAt B (liftPt C.posVars (64 * C.sources.getD s 0) ((rr.take C.srcVars).take 6) z))
-    ∧ SelClaims B C.posVars z C.selectors (rr.drop C.srcVars) (P.values ro rj rr g z).sel (P.values ro rj rr g z).second
+    ∧ C.Inputs B P ro rj rr g z
+
+/-- Routing rounds, collision weights, lane rounds. The output point is already fixed. -/
+noncomputable def reduces [DecidableEq R] (B : Nat → Bool) (P : Prover R) (pre t : List R) : Bool :=
+  let rr := t.take (C.srcVars + C.routing.indexVars)
+  let tail := t.drop (C.srcVars + C.routing.indexVars)
+  let g := tail.take (oneHots C.selectors)
+  let z := tail.drop (oneHots C.selectors)
+  holds (C.Checks P (pre.take 6) (pre.drop 6) rr g z ∧ C.Inputs B P (pre.take 6) (pre.drop 6) rr g z)
 
 /-- Challenges in the order drawn: `r_o, r_j`, the routing point, the collision weights, the lane point. -/
 def challenges (n : Nat) : Nat := (6 + n) + ((C.srcVars + C.routing.indexVars) + (oneHots C.selectors + n))
@@ -1318,7 +1394,7 @@ variable (C : Router)
 
 /-- When the claims are true, the verifier's last value is the lane summand on the tables' extensions. -/
 theorem summand_true (h2 : Char2 R) (hfit : C.Fits) (B : Nat → Bool) (P : Prover R) (ro rj rr g z : List R)
-    (hrr : rr.length = C.srcVars + C.routing.indexVars) (hz : rj.length = z.length) (hc : C.Claims B P ro rj rr g z) :
+    (hrr : rr.length = C.srcVars + C.routing.indexVars) (hz : rj.length = z.length) (hc : C.Inputs B P ro rj rr g z) :
     mul (eqPoints rj z) (C.summand ((rr.take C.srcVars).drop 6) (rr.drop C.srcVars) g (P.values ro rj rr g z))
       = evalMle (laneTerms (C.lane B) (eqTab rj) (fun j => srcAt C (C.lane B j) ((rr.take C.srcVars).take 6) ((rr.take C.srcVars).drop 6))
           C.selectors (rr.drop C.srcVars) g) z := by
@@ -1327,7 +1403,7 @@ theorem summand_true (h2 : Char2 R) (hfit : C.Fits) (B : Nat → Bool) (P : Prov
   have l1 : ((rr.take C.srcVars).take 6).length = 6 := by rw [List.length_take]; omega
   have l2 : ((rr.take C.srcVars).drop 6).length = C.routing.sourceVars := by rw [List.length_drop]; omega
   have l3 : (rr.drop C.srcVars).length = varsOf C.selectors := by rw [List.length_drop, hfit.digits]; omega
-  obtain ⟨_, c2, c3⟩ := hc
+  obtain ⟨c2, c3⟩ := hc
   obtain ⟨e1, e2⟩ := sel_values h2 B C.posVars z C.selectors _ _ _ l3 hfit.oneHot hfit.bit c3
   rw [evalMle_eq, evalWith_lane (C.lane B) (fun f => mle f z), mle_eqTab rj z hz]
   unfold Router.summand
@@ -1462,6 +1538,19 @@ theorem coll_zero_count (h2 : Char2 R) (S : List R) (hS : S.Nodup) (b : Nat → 
         have : (a ++ s).take v' = a := List.take_left' hal
         simp only [this]
 
+/-- Dropping the output opening from a successful host proof gives an input-only reduction. -/
+theorem accepts_reduces (B : Nat → Bool) (n : Nat) (P : Prover R) (pre t : List R)
+    (hp : pre.length = 6 + n) (ha : C.accepts B n P (pre ++ t) = true) :
+    C.reduces B P pre t = true := by
+  have h := holds_iff.mp ha
+  have e1 : (pre ++ t).take 6 = pre.take 6 := List.take_append_of_le_length (by omega)
+  have e2 : ((pre ++ t).drop 6).take n = pre.drop 6 := by
+    rw [List.drop_append_of_le_length (by omega)]; exact List.take_left' (by rw [List.length_drop]; omega)
+  have e3 : (pre ++ t).drop (6 + n) = t := List.drop_left' hp
+  unfold Router.Accepts at h
+  simp only [e1, e2, e3] at h
+  exact holds_iff.mpr ⟨h.1, h.2.2⟩
+
 /-- **The end of a run**, from the routing point on: when the checks that precede the lane rounds leave a
 false lane claim, at most a `(1 + D n) / |S|` fraction of the rest is accepted. -/
 theorem tail_phase (h2 : Char2 R) (hfit : C.Fits) (S : List R) (hS : S.Nodup) (B : Nat → Bool) (n : Nat) (P : Prover R) (pre rr : List R)
@@ -1469,36 +1558,59 @@ theorem tail_phase (h2 : Char2 R) (hfit : C.Fits) (S : List R) (hS : S.Nodup) (B
     (hne : DigitsRegular C.selectors (rr.drop C.srcVars) →
       scRun (P.route (pre.take 6) (pre.drop 6)) (fun _ => 2) [] (P.output (pre.take 6) (pre.drop 6)) rr
         = some (mul (P.routed (pre.take 6) (pre.drop 6) rr) (C.routing.eval (pre.take 6) (rr.take C.srcVars) (rr.drop C.srcVars))) →
-      P.output (pre.take 6) (pre.drop 6) = tableAt B (liftPt C.posVars (64 * C.output) (pre.take 6) (pre.drop 6)) →
       P.routed (pre.take 6) (pre.drop 6) rr ≠ laneSum C B (pre.drop 6) ((rr.take C.srcVars).take 6) ((rr.take C.srcVars).drop 6) (rr.drop C.srcVars)
         ∨ ∃ x, x ∈ collSums (C.lane B) (pre.drop 6) C.selectors (rr.drop C.srcVars) ∧ x ≠ zero) :
-    ((tuples S (oneHots C.selectors + n)).filter (fun t => C.accepts B n P (pre ++ (rr ++ t)))).length * S.length
+    ((tuples S (oneHots C.selectors + n)).filter (fun t => C.reduces B P pre (rr ++ t))).length * S.length
       ≤ (1 + laneDegree C.selectors * n) * S.length ^ (oneHots C.selectors + n) := by
   have hrj : (pre.drop 6).length = n := by rw [List.length_drop]; omega
-  have cut : ∀ t, C.Accepts B n P (pre ++ (rr ++ t)) ↔
+  have cut : ∀ t, C.reduces B P pre (rr ++ t) = true ↔
       C.Checks P (pre.take 6) (pre.drop 6) rr (t.take (oneHots C.selectors)) (t.drop (oneHots C.selectors))
-        ∧ C.Claims B P (pre.take 6) (pre.drop 6) rr (t.take (oneHots C.selectors)) (t.drop (oneHots C.selectors)) := by
+        ∧ C.Inputs B P (pre.take 6) (pre.drop 6) rr (t.take (oneHots C.selectors)) (t.drop (oneHots C.selectors)) := by
     intro t
-    have e1 : (pre ++ (rr ++ t)).take 6 = pre.take 6 := List.take_append_of_le_length (by omega)
-    have e2 : ((pre ++ (rr ++ t)).drop 6).take n = pre.drop 6 := by
-      rw [List.drop_append_of_le_length (by omega)]; exact List.take_left' hrj
-    have e3 : (pre ++ (rr ++ t)).drop (6 + n) = rr ++ t := List.drop_left' hpre
-    unfold Router.Accepts
-    simp only [e1, e2, e3, List.take_left' hrr, List.drop_left' hrr]
+    simp only [Router.reduces, List.take_left' hrr, List.drop_left' hrr, holds_iff]
   by_cases hbefore : DigitsRegular C.selectors (rr.drop C.srcVars) ∧
       scRun (P.route (pre.take 6) (pre.drop 6)) (fun _ => 2) [] (P.output (pre.take 6) (pre.drop 6)) rr
-        = some (mul (P.routed (pre.take 6) (pre.drop 6) rr) (C.routing.eval (pre.take 6) (rr.take C.srcVars) (rr.drop C.srcVars))) ∧
-      P.output (pre.take 6) (pre.drop 6) = tableAt B (liftPt C.posVars (64 * C.output) (pre.take 6) (pre.drop 6))
+        = some (mul (P.routed (pre.take 6) (pre.drop 6) rr) (C.routing.eval (pre.take 6) (rr.take C.srcVars) (rr.drop C.srcVars)))
   · refine count_mono S _ _ _ _ (fun t ht h => ?_) (lane_phase C S hS B n (pre.drop 6) ((rr.take C.srcVars).take 6) ((rr.take C.srcVars).drop 6)
-      (rr.drop C.srcVars) hrj (P.routed (pre.take 6) (pre.drop 6) rr) (P.lane (pre.take 6) (pre.drop 6) rr) (hne hbefore.1 hbefore.2.1 hbefore.2.2))
+      (rr.drop C.srcVars) hrj (P.routed (pre.take 6) (pre.drop 6) rr) (P.lane (pre.take 6) (pre.drop 6) rr) (hne hbefore.1 hbefore.2))
     have htl := tuples_length S _ t ht
-    obtain ⟨hch, hcl⟩ := (cut t).mp (holds_iff.mp h)
+    obtain ⟨hch, hcl⟩ := (cut t).mp h
     apply decide_eq_true
     rw [hch.2.2, summand_true C h2 hfit B P _ _ _ _ _ hrr (by rw [hrj, List.length_drop]; omega) hcl]
   · refine count_none S _ _ _ (fun t _ => ?_)
-    refine holds_false.mpr (fun h => hbefore ?_)
-    obtain ⟨hch, hcl⟩ := (cut t).mp h
-    exact ⟨hch.1, hch.2.1, hcl.1⟩
+    exact Bool.eq_false_iff.mpr (fun h => hbefore ⟨((cut t).mp h).1.1, ((cut t).mp h).1.2.1⟩)
+
+/-- At *any* supplied point (bit ++ lane), a wrong value for the multilinear
+extension of the public routing survives at most `2(p+q)+1+D n` over the
+challenge set size. No hypothesis or claim about an output table occurs here. -/
+theorem binaryRouter_reduce_sound (h2 : Char2 R) (hfit : C.Fits) (S : List R) (hS : S.Nodup)
+    (n : Nat) (B : Nat → Bool) (P : Prover R) (pre : List R) (hpl : pre.length = 6 + n)
+    (hne : P.output (pre.take 6) (pre.drop 6) ≠
+      mle (fun j => mle (fun o => routed C.routing.table (2 ^ (6 + C.routing.sourceVars))
+        (2 ^ C.routing.indexVars) (C.srcBit (C.lane B j))
+        (fun h => bitVal (selected (C.lane B j) C.selectors h)) o) (pre.take 6)) (pre.drop 6)) :
+    ((tuples S ((C.srcVars + C.routing.indexVars) + (oneHots C.selectors + n))).filter
+      (C.reduces B P pre)).length * S.length ≤
+      (2 * (C.srcVars + C.routing.indexVars) + (1 + laneDegree C.selectors * n)) *
+        S.length ^ ((C.srcVars + C.routing.indexVars) + (oneHots C.selectors + n)) := by
+  have hsv : C.srcVars = 6 + C.routing.sourceVars := rfl
+  have hro : (pre.take 6).length = 6 := by rw [List.length_take]; omega
+  rw [routed_ext C B, ← hsv] at hne
+  have hr := sumcheck_sound_terms S hS (C.srcVars + C.routing.indexVars) _ (twoTerms_valid _ _) (fun _ => 2) (twoTerms_deg _ _)
+    (P.route (pre.take 6) (pre.drop 6)) _ hne
+  rw [degSum_const _ 2 _ 0 (fun _ _ => rfl), Nat.mul_comm _ 2] at hr
+  refine count_compose S _ _ _ _ _ _ hr (fun rr hrr hnot => ?_)
+  have hrl := tuples_length S _ rr hrr
+  refine tail_phase C h2 hfit S hS B n P pre rr hpl hrl (fun _ hrun => Or.inl (fun hw => ?_))
+  apply of_decide_eq_false hnot
+  have l0 : (rr.take C.srcVars).length = C.srcVars := by rw [List.length_take]; omega
+  have l1 : ((rr.take C.srcVars).take 6).length = 6 := by rw [List.length_take]; omega
+  have l2 : ((rr.take C.srcVars).drop 6).length = C.routing.sourceVars := by rw [List.length_drop]; omega
+  have l3 : (rr.drop C.srcVars).length = C.routing.indexVars := by rw [List.length_drop]; omega
+  have hW := mle_routedTab C B (pre.drop 6) ((rr.take C.srcVars).take 6) ((rr.take C.srcVars).drop 6) (rr.drop C.srcVars) l1 (by rw [l3, hfit.digits])
+  rw [l2, List.take_append_drop, List.take_append_drop] at hW
+  rw [hrun, hw, C.routing.eval_eq h2 _ _ _ hro (by rw [l0]; rfl) l3, List.take_append_drop, evalMle_eq, evalWith_two, ← hW]
+  rfl
 
 /-- **Soundness of the router.** If the committed table has a lane that is not `LaneOk` (a one-hot field
 with two bits set, or an output word that is not the routing of the lane's sources by its selector), then
@@ -1546,21 +1658,10 @@ theorem binaryRouter_sound (h2 : Char2 R) (hfit : C.Fits) (S : List R) (hS : S.N
       show sub (bitVal (C.outBit (C.lane B ((o + 2 ^ 6 * j) / 64)) ((o + 2 ^ 6 * j) % 64))) _ = _
       rw [show (o + 2 ^ 6 * j) / 64 = j by omega, show (o + 2 ^ 6 * j) % 64 = o by omega]
     by_cases hy : P.output (pre.take 6) (pre.drop 6) = tableAt B (liftPt C.posVars (64 * C.output) (pre.take 6) (pre.drop 6))
-    · have hr := sumcheck_sound_terms S hS (C.srcVars + C.routing.indexVars) _ (twoTerms_valid _ _) (fun _ => 2) (twoTerms_deg _ _)
-        (P.route (pre.take 6) (pre.drop 6)) _ (hy ▸ hne)
-      rw [degSum_const _ 2 _ 0 (fun _ _ => rfl), Nat.mul_comm _ 2] at hr
-      refine count_compose S _ _ _ _ _ _ hr (fun rr hrr hnot => ?_)
-      have hrl := tuples_length S _ rr hrr
-      refine tail_phase C h2 hfit S hS B n P pre rr hpl hrl (fun _ hrun _ => Or.inl (fun hw => ?_))
-      apply of_decide_eq_false hnot
-      have l0 : (rr.take C.srcVars).length = C.srcVars := by rw [List.length_take]; omega
-      have l1 : ((rr.take C.srcVars).take 6).length = 6 := by rw [List.length_take]; omega
-      have l2 : ((rr.take C.srcVars).drop 6).length = C.routing.sourceVars := by rw [List.length_drop]; omega
-      have l3 : (rr.drop C.srcVars).length = C.routing.indexVars := by rw [List.length_drop]; omega
-      have hW := mle_routedTab C B (pre.drop 6) ((rr.take C.srcVars).take 6) ((rr.take C.srcVars).drop 6) (rr.drop C.srcVars) l1 (by rw [l3, hfit.digits])
-      rw [l2, List.take_append_drop, List.take_append_drop] at hW
-      rw [hrun, hw, C.routing.eval_eq h2 _ _ _ hro (by rw [l0]; rfl) l3, List.take_append_drop, evalMle_eq, evalWith_two, ← hW]
-      rfl
+    · refine count_mono S _ _ _ _ (fun t _ => accepts_reduces C B n P pre t hpl)
+        (binaryRouter_reduce_sound C h2 hfit S hS n B P pre hpl ?_)
+      rw [hy, routed_ext C B, ← hsv]
+      exact hne
     · refine count_none S _ _ _ (fun t ht => ?_)
       refine holds_false.mpr (fun h => hy ?_)
       have e1 : (pre ++ t).take 6 = pre.take 6 := List.take_append_of_le_length (by omega)
@@ -1600,7 +1701,8 @@ theorem binaryRouter_sound (h2 : Char2 R) (hfit : C.Fits) (S : List R) (hS : S.N
     refine count_compose S _ _ (3 * C.routing.indexVars) _
       (fun rr => holds (DigitsRegular C.selectors (rr.drop C.srcVars) ∧ ∀ x, x ∈ collSums (C.lane B) (pre.drop 6) C.selectors (rr.drop C.srcVars) → x = zero)) _
       (count_pad_left S C.srcVars C.routing.indexVars _ _ _ (fun a ha s _ => by simp only [List.drop_left' (tuples_length S _ a ha)]) hz) (fun rr hrr hnot => ?_)
-    refine tail_phase C h2 hfit S hS B n P pre rr hpl (tuples_length S _ rr hrr) (fun hreg _ _ => Or.inr ?_)
+    refine count_mono S _ _ _ _ (fun t _ => accepts_reduces C B n P pre (rr ++ t) hpl)
+      (tail_phase C h2 hfit S hS B n P pre rr hpl (tuples_length S _ rr hrr) (fun hreg _ => Or.inr ?_))
     apply Classical.byContradiction
     intro hno
     exact holds_false.mp hnot ⟨hreg, fun x hx => Classical.byContradiction (fun h => hno ⟨x, hx, h⟩)⟩
@@ -1739,7 +1841,7 @@ theorem binaryRouter_complete (h2 : Char2 R) (hfit : C.Fits) (n : Nat) (B : Nat 
     show some (mul (mle (routedTab C B rj C.srcVars) rr) _) = some (mul (laneSum C B rj _ _ _) _)
     rw [← hW]
     rfl
-  · rw [summand_true C h2 hfit B _ _ _ _ _ _ lrr (by rw [lrj, lz]) hclaims]
+  · rw [summand_true C h2 hfit B _ _ _ _ _ _ lrr (by rw [lrj, lz]) hclaims.2]
     have hw : (honest C B n : Prover R).routed ro rj rr = cubeSum (laneTerms (C.lane B) (eqTab rj)
         (fun j => srcAt C (C.lane B j) ((rr.take C.srcVars).take 6) ((rr.take C.srcVars).drop 6)) C.selectors (rr.drop C.srcVars) g) n := by
       have e := lane_cubeSum C B rj ((rr.take C.srcVars).take 6) ((rr.take C.srcVars).drop 6) (rr.drop C.srcVars) g
@@ -1748,6 +1850,17 @@ theorem binaryRouter_complete (h2 : Char2 R) (hfit : C.Fits) (n : Nat) (B : Nat 
       exact e.symm
     rw [hw]
     exact scRun_honest _ (laneTerms_full _ _ _ _ _ _) _ (laneTerms_deg _ _ _ _ _ _) z n lz
+
+/-- The same honest messages at an externally supplied point, with no output opening. -/
+theorem binaryRouter_reduce_complete (h2 : Char2 R) (hfit : C.Fits) (n : Nat) (B : Nat → Bool)
+    (hok : ∀ j, j < 2 ^ n → C.LaneOk R (C.lane B j)) (pre t : List R) (hp : pre.length = 6 + n)
+    (ht : t.length = (C.srcVars + C.routing.indexVars) + (oneHots C.selectors + n))
+    (hreg : DigitsRegular C.selectors ((t.take (C.srcVars + C.routing.indexVars)).drop C.srcVars)) :
+    C.reduces B (honest C B n) pre t = true := by
+  apply accepts_reduces C B n _ pre t hp
+  apply binaryRouter_complete C h2 hfit n B hok
+  · rw [List.length_append, hp, ht]; rfl
+  · rwa [List.drop_left' hp]
 
 end Complete
 
@@ -1859,6 +1972,25 @@ theorem laneOk_shift (hfit : C.Fits) (hr : C.routing = .shift64) (b : Nat → Bo
   rw [← word_iff (R := R)]
   exact ⟨fun h o ho => (h.2 o ho).trans (hroute o ho), fun h => ⟨atMostOne_of_names b _ _ hn, fun o ho => (h o ho).trans (hroute o ho).symm⟩⟩
 
+theorem laneOk_shift32 (hfit : C.Fits) (hr : C.routing = .shift32) (b : Nat → Bool) (k : ShiftKind) (s : Nat) (hs : s < 32)
+    (hn : Names b C.selectors (s + 32 * k.code)) :
+    C.LaneOk R b ↔ wordAt b C.output = k.apply32 (wordAt b (C.sources.getD 0 0)) s := by
+  have hq : varsOf C.selectors = 7 := by rw [hfit.digits, hr]; rfl
+  have hlt : s + 32 * k.code < 2 ^ varsOf C.selectors := by rw [hq]; cases k <;> simp only [ShiftKind.code] <;> omega
+  have hsel := selected_of_names b C.selectors _ hlt hn
+  rw [hq] at hsel
+  have hroute : ∀ o, o < 64 → routed C.routing.table (2 ^ (6 + C.routing.sourceVars)) (2 ^ C.routing.indexVars) (C.srcBit b)
+      (fun h => (bitVal (selected b C.selectors h) : R)) o = bitVal ((k.apply32 (wordAt b (C.sources.getD 0 0)) s).getLsbD o) := by
+    intro o ho
+    rw [hr]
+    refine (routed_congr shiftR32 64 128 _ (wordAt b (C.sources.getD 0 0)).getLsbD _ o (fun u hu => ?_)).trans
+      (shift32_routing_exact k _ s o hs ho _ (fun h hh => by rw [hsel h hh]))
+    rw [wordAt_getLsbD _ _ _ hu]
+    unfold Router.srcBit
+    rw [Nat.div_eq_of_lt hu, Nat.mod_eq_of_lt hu]
+  rw [← word_iff (R := R)]
+  exact ⟨fun h o ho => (h.2 o ho).trans (hroute o ho), fun h => ⟨atMostOne_of_names b _ _ hn, fun o ho => (h o ho).trans (hroute o ho).symm⟩⟩
+
 /-- **A lane that names a store is `LaneOk` exactly when its output word is `old ^ new`.** -/
 theorem laneOk_store (h2 : Char2 R) (hfit : C.Fits) (hr : C.routing = .store64) (b : Nat → Bool) (log offset : Nat) (hlog : log < 4)
     (hin : offset + 2 ^ log ≤ 8) (hn : Names b C.selectors (log + 4 * offset)) :
@@ -1910,6 +2042,14 @@ theorem binaryRouter_sound_shift (F : ChallengeField) [DecidableEq F.E] (C : Rou
       ≤ C.error n * (2 ^ F.bits) ^ C.challenges n :=
   binaryRouter_sound_field F C hfit n B ⟨j, hj, fun h => hbad ((laneOk_shift C hfit hr _ k s hs hn).mp h)⟩ P
 
+theorem binaryRouter_sound_shift32 (F : ChallengeField) [DecidableEq F.E] (C : Router) (hfit : C.Fits) (hr : C.routing = .shift32)
+    (n : Nat) (B : Nat → Bool) (j : Nat) (hj : j < 2 ^ n) (k : ShiftKind) (s : Nat) (hs : s < 32)
+    (hn : Names (C.lane B j) C.selectors (s + 32 * k.code))
+    (hbad : wordAt (C.lane B j) C.output ≠ k.apply32 (wordAt (C.lane B j) (C.sources.getD 0 0)) s) (P : Prover F.E) :
+    ((tuples F.elems (C.challenges n)).filter (C.accepts B n P)).length * 2 ^ F.bits
+      ≤ C.error n * (2 ^ F.bits) ^ C.challenges n :=
+  binaryRouter_sound_field F C hfit n B ⟨j, hj, fun h => hbad ((laneOk_shift32 C hfit hr _ k s hs hn).mp h)⟩ P
+
 /-- The same for a store: the output has to be `old ^ new`. -/
 theorem binaryRouter_sound_store (F : ChallengeField) [DecidableEq F.E] (C : Router) (hfit : C.Fits) (hr : C.routing = .store64)
     (n : Nat) (B : Nat → Bool) (j : Nat) (hj : j < 2 ^ n) (log offset : Nat) (hlog : log < 4) (hin : offset + 2 ^ log ≤ 8)
@@ -1958,6 +2098,25 @@ theorem storeRouter_fits : storeRouter.Fits where
   oneHot := by intro p v h; simp [storeRouter] at h; rcases h with ⟨rfl, rfl⟩; decide
   bit := by intro p h; simp [storeRouter] at h; rcases h with rfl | rfl | rfl <;> decide
 
+/-- Two bytecode fields for the routing index, low four bits first. -/
+def shiftRouter64 : Router := ⟨.shift64, 9, 0, [1], [.oneHot 256 4, .oneHot 272 4]⟩
+def shiftRouter32 : Router := ⟨.shift32, 9, 0, [1], [.oneHot 256 4, .oneHot 272 3]⟩
+abbrev subwordStoreIncRouter64 := storeRouter
+
+theorem shiftRouter64_fits : shiftRouter64.Fits where
+  output := by decide
+  sources := by decide
+  digits := rfl
+  oneHot := by intro p v h; simp [shiftRouter64] at h; rcases h with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ <;> decide
+  bit := by intro p h; simp [shiftRouter64] at h
+
+theorem shiftRouter32_fits : shiftRouter32.Fits where
+  output := by decide
+  sources := by decide
+  digits := rfl
+  oneHot := by intro p v h; simp [shiftRouter32] at h; rcases h with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ <;> decide
+  bit := by intro p h; simp [shiftRouter32] at h
+
 /-- A lane of eight words. -/
 def laneOf (ws : List Nat) (p : Nat) : Bool := (ws.getD (p / 64) 0).testBit (p % 64)
 
@@ -1997,6 +2156,9 @@ the amount's field is what refuses the lane. -/
 
 end LaneTeeth
 
+#assert_std_axioms binaryRouter_reduce_complete binaryRouter_reduce_sound
+#assert_std_axioms shift32_routing_exact laneOk_shift32 shiftRouter32_fits shiftRouter64_fits
+  storeRouter_fits binaryRouter_sound_shift32
 #assert_std_axioms shiftEval_eq storeEval_eq binaryRouter_sound binaryRouter_complete laneOk_shift laneOk_store
   binaryRouter_sound_field binaryRouter_sound_shift binaryRouter_sound_store error_lt sraLane_ok
   tooth_zero_filled_sra_refused tooth_two_shift_sum_refused tooth_store_outside_its_bytes_refused

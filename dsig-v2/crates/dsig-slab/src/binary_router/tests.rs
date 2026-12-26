@@ -47,7 +47,7 @@ fn the_routings_are_the_shifts_and_the_stores() {
 /// The verifier's evaluation of `R~` is the extension of the table, at a random point.
 fn closed_forms<E: ChallengeField>() {
     let mut t = BinTranscript::new(b"R");
-    for routing in [Routing::Shift64, Routing::Store64] {
+    for routing in [Routing::Shift64, Routing::Shift32, Routing::Store64] {
         let o: Vec<E> = t.challenge_fields(6);
         let p = 6 + routing.source_vars();
         let x: Vec<E> = t.challenge_fields(p + routing.index_vars());
@@ -71,7 +71,12 @@ fn bit_shift() -> Vec<Selector> {
 }
 
 fn instances() -> Vec<(Routing, Vec<Selector>)> {
-    vec![(Routing::Shift64, ONE_HOT_SHIFT.to_vec()), (Routing::Shift64, bit_shift()), (Routing::Store64, ONE_HOT_STORE.to_vec())]
+    vec![
+        (Routing::Shift64, ONE_HOT_SHIFT.to_vec()),
+        (Routing::Shift64, bit_shift()),
+        (Routing::Shift32, vec![Selector::OneHot { at: 256, vars: 4 }, Selector::OneHot { at: 272, vars: 3 }]),
+        (Routing::Store64, ONE_HOT_STORE.to_vec()),
+    ]
 }
 
 fn fixture(routing: Routing, selectors: Vec<Selector>, seed: u8) -> (Layout, BinaryRouterCo, Vec<u64>) {
@@ -103,6 +108,7 @@ fn fixture_in(layout: Layout, routing: Routing, selectors: Vec<Selector>, seed: 
         let r = rng.next_u64() as usize;
         let h = match routing {
             Routing::Shift64 => r % 256,
+            Routing::Shift32 => r % 128,
             Routing::Store64 => {
                 let log = r % 4;
                 Routing::store(log, (r >> 8) % (9 - (1 << log)))
@@ -354,4 +360,44 @@ fn shapes_outside_the_lane_are_refused() {
     assert_eq!(new(Routing::Store64, 0, &[1, 2], &ONE_HOT_SHIFT).unwrap_err(), RouterError::Shape);
     let misaligned = [Selector::OneHot { at: 257, vars: 3 }, ONE_HOT_SHIFT[1], ONE_HOT_SHIFT[2]];
     assert_eq!(new(Routing::Shift64, 0, &[1], &misaligned).unwrap_err(), RouterError::Shape);
+}
+
+#[test]
+fn low_word_and_increment_known_answers() {
+    let x = 0x12345678_80000003;
+    for (kind, s, want) in [(ShiftKind::ArithmeticRight, 31, 0xffff_ffff), (ShiftKind::Right, 31, 1), (ShiftKind::Left, 1, 6)] {
+        assert_eq!(Routing::Shift32.apply(&[x], Routing::shift32(kind, s)), want);
+    }
+    assert_eq!(Routing::Store64.apply(&[x, 0xaabb], Routing::store(1, 4)), 0xfcc3_00000000);
+    for s in 0..32 {
+        for (k, y) in KINDS.into_iter().zip([(x as u32) << s, (x as u32) >> s, ((x as i32) >> s) as u32, (x as u32).rotate_left(s)]) {
+            assert_eq!(Routing::Shift32.apply(&[x], Routing::shift32(k, s as usize)), u64::from(y));
+        }
+    }
+}
+
+#[test]
+fn virtual_output_reduces_to_inputs_only() {
+    for (routing, selectors) in instances() {
+        let (layout, co, mut words) = fixture(routing, selectors, 91);
+        let co = co.over::<BinExt192>();
+        let p = BinTranscript::new(b"outer").challenge_fields::<BinExt192>(6 + LANE_VARS);
+        let y = mle_eval_bits(&words, &co.host.lift(&layout, 0, &p[..6], &p[6..]));
+        for lane in words[layout.word_range(co.host.seg)].chunks_exact_mut(8) {
+            lane[0] = 0;
+        }
+        let claim = (p.clone(), y);
+        let tx = || BinTranscript::new(b"external");
+        let table = Bits { layout: &layout, words: &words };
+        let (proof, claims) = co.prove_at(&table, &claim, &mut tx()).unwrap();
+        assert_eq!(claims.len(), co.values());
+        assert_eq!(co.verify_at(&layout, &claim, &proof, &mut tx()).unwrap(), claims);
+        for (z, value) in claims {
+            assert_eq!(mle_eval_bits(&words, &z), value);
+        }
+        let wrong = (p, y + BinExt192::ONE);
+        assert!(co.verify_at(&layout, &wrong, &proof, &mut tx()).is_err());
+        let (bad, _) = co.prove_at(&table, &wrong, &mut tx()).unwrap();
+        assert!(co.verify_at(&layout, &wrong, &bad, &mut tx()).is_err());
+    }
 }

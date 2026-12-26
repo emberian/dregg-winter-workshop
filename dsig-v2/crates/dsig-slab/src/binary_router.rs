@@ -80,6 +80,8 @@ pub enum ShiftKind {
 pub enum Routing {
     /// `h = amount + 64 kind`, one source word; the output is the shifted word.
     Shift64,
+    /// `h = amount + 32 kind`. The low 32 bits shift independently, then zero extend.
+    Shift32,
     /// `h = log2(bytes) + 4 offset`, sources the old memory word and the stored register; the output is
     /// `old ^ new`, `new` the old word with bytes `offset ..` replaced by the register's low bytes.
     Store64,
@@ -90,6 +92,7 @@ impl Routing {
     pub const fn index_vars(self) -> usize {
         match self {
             Self::Shift64 => 8,
+            Self::Shift32 => 7,
             Self::Store64 => 5,
         }
     }
@@ -97,7 +100,7 @@ impl Routing {
     /// `log2` of the number of source words.
     const fn source_vars(self) -> usize {
         match self {
-            Self::Shift64 => 0,
+            Self::Shift64 | Self::Shift32 => 0,
             Self::Store64 => 1,
         }
     }
@@ -117,6 +120,11 @@ impl Routing {
             }
     }
 
+    pub const fn shift32(kind: ShiftKind, amount: usize) -> usize {
+        assert!(amount < 32);
+        amount + Self::shift(kind, 0) / 2
+    }
+
     /// The index of a store of `2^log_bytes` bytes from byte `offset`.
     pub const fn store(log_bytes: usize, offset: usize) -> usize {
         assert!(log_bytes < 4 && offset < 8);
@@ -126,13 +134,15 @@ impl Routing {
     /// The sources `u` (bit `b` of source word `s` is `b + 64 s`) that output bit `o` sums under `h`.
     pub fn route(self, o: usize, h: usize) -> impl Iterator<Item = usize> {
         let (a, b) = match self {
-            Self::Shift64 => {
-                let (amount, kind) = (h % 64, h / 64);
+            Self::Shift32 if o >= 32 => (None, None),
+            Self::Shift64 | Self::Shift32 => {
+                let width = if self == Self::Shift32 { 32 } else { 64 };
+                let (amount, kind) = (h % width, h / width);
                 let u = match kind {
                     0 => o.checked_sub(amount),
-                    1 => Some(o + amount).filter(|&u| u < 64),
-                    2 => Some((o + amount).min(63)),
-                    _ => Some((o + 64 - amount) % 64),
+                    1 => Some(o + amount).filter(|&u| u < width),
+                    2 => Some((o + amount).min(width - 1)),
+                    _ => Some((o + width - amount) % width),
                 };
                 (u, None)
             }
@@ -154,13 +164,19 @@ impl Routing {
     /// width, an offset and a byte of the store inside the word for a store.
     pub fn eval<E: ChallengeField>(self, o: &[E], u: &[E], h: &[E]) -> E {
         match self {
-            Self::Shift64 => {
-                let (amount, kind) = h.split_at(WORD);
+            Self::Shift64 | Self::Shift32 => {
+                // The high bit of each 64-bit position must be zero for a low-word route.
+                let (bits, mask) = match self {
+                    Self::Shift32 => (5, (E::ONE + o[5]) * (E::ONE + u[5])),
+                    _ => (WORD, E::ONE),
+                };
+                let (o, u) = (&o[..bits], &u[..bits]);
+                let (amount, kind) = h.split_at(bits);
                 let [left, right, arithmetic, rotate] = pair_table(kind);
                 let (up, wrapped) = add_chain(u, amount, o);
                 let (down, _) = add_chain(o, amount, u);
                 let filled = carry_out(o, amount) * u.iter().fold(E::ONE, |acc, &x| acc * x);
-                (left + rotate) * up + rotate * wrapped + (right + arithmetic) * down + arithmetic * filled
+                mask * ((left + rotate) * up + rotate * wrapped + (right + arithmetic) * down + arithmetic * filled)
             }
             Self::Store64 => {
                 let (width, offset) = h.split_at(2);
@@ -470,10 +486,11 @@ impl<E: ChallengeField> BinaryRouterCo<E> {
         Some(h)
     }
 
-    fn bind(&self, h: &mut PublicHeader<'_>) -> (Vec<E>, Vec<E>) {
+    fn describe(&self, h: &mut PublicHeader<'_>) {
         let mut words = vec![match self.routing {
             Routing::Shift64 => 0,
             Routing::Store64 => 1,
+            Routing::Shift32 => 2,
         }];
         words.extend(self.host.describe());
         words.push(self.output as u64);
@@ -486,6 +503,10 @@ impl<E: ChallengeField> BinaryRouterCo<E> {
         }
         h.absorb_count(LABEL, words.len());
         h.absorb_words(LABEL, &words);
+    }
+
+    fn bind(&self, h: &mut PublicHeader<'_>) -> (Vec<E>, Vec<E>) {
+        self.describe(h);
         (h.draw_fields(WORD), h.draw_fields(self.host.lane_vars))
     }
 
@@ -595,9 +616,69 @@ impl<E: ChallengeField> Coprocessor<E> for BinaryRouterCo<E> {
             |acc, j| acc + output_map.eval(words[(j << self.host.word_vars) + self.output]) * eq[j],
             |a, b| a + b,
         );
-        let output = tx.send(LABEL_OUT, &[y])[0];
+        self.prove_rounds(table, &r_o, &r_j, y, eq, tx)
+    }
 
-        let mut tables = [self.routed_table(words, &eq), self.routing.table(&r_o)];
+    fn verify_in<A: Algebra<E>>(
+        &self,
+        layout: &Layout,
+        proof: &Self::Proof,
+        a: &mut A,
+        t: &mut BinTranscript,
+    ) -> Result<Vec<(Vec<E>, A::V)>, RouterError> {
+        if !self.fits(layout) || proof.evals.len() != self.values() {
+            return Err(RouterError::Shape);
+        }
+        let (r_o, r_j) = self.bind(&mut PublicHeader::new(t));
+        let output = a.recv(t, LABEL_OUT, &[proof.output]).remove(0);
+        self.verify_rounds(layout, proof, &r_o, &r_j, output, a, t)
+    }
+}
+
+impl<E: ChallengeField> BinaryRouterCo<E> {
+    fn bind_at(&self, layout: &Layout, claim: &Claim<E>, t: &mut BinTranscript) -> Result<(), RouterError> {
+        if !self.fits(layout) || claim.0.len() != WORD + self.host.lane_vars {
+            return Err(RouterError::Shape);
+        }
+        t.absorb_word(LABEL, u64::from_le_bytes(*b"BRCLAIM1"));
+        self.describe(&mut PublicHeader::new(t));
+        t.absorb_ext(LABEL, &claim.0);
+        Ok(())
+    }
+
+    /// Transparent reduction of an existing output claim at (bit, lane). The output slot
+    /// need not be populated. Only reads sources and selector fields. The returned claims
+    /// refer to the logical table and still require their own openings or owner reductions.
+    pub fn prove_at(&self, table: &Bits<'_>, claim: &Claim<E>, t: &mut BinTranscript) -> Result<(BinaryRouterProof<E>, Vec<Claim<E>>), RouterError> {
+        self.bind_at(table.layout, claim, t)?;
+        if table.words.len() != table.layout.words() {
+            return Err(RouterError::Shape);
+        }
+        let (o, j) = claim.0.split_at(WORD);
+        let (proof, mut claims) = self.prove_rounds(table, o, j, claim.1, eq_table(j), &mut Tx::plain(t))?;
+        claims.remove(0);
+        Ok((proof, claims))
+    }
+
+    /// Verify at the caller's point and value. A store increment must also be bound to
+    /// Twist. A virtual shift has no output opening. Never discard the remaining claims.
+    pub fn verify_at(&self, layout: &Layout, claim: &Claim<E>, proof: &BinaryRouterProof<E>, t: &mut BinTranscript) -> Result<Vec<Claim<E>>, RouterError> {
+        self.bind_at(layout, claim, t)?;
+        if proof.output != claim.1 || proof.evals.len() != self.values() {
+            return Err(RouterError::Shape);
+        }
+        let (o, j) = claim.0.split_at(WORD);
+        t.absorb_ext(LABEL_OUT, &[claim.1]);
+        let mut claims = self.verify_rounds(layout, proof, o, j, claim.1, &mut Plain, t)?;
+        claims.remove(0);
+        Ok(claims)
+    }
+
+    fn prove_rounds(&self, table: &Bits<'_>, r_o: &[E], r_j: &[E], y: E, eq: Vec<E>, tx: &mut Tx<'_, E>)
+        -> Result<(BinaryRouterProof<E>, Vec<Claim<E>>), RouterError> {
+        let words = table.segment(self.host.seg);
+        let output = tx.send(LABEL_OUT, &[y])[0];
+        let mut tables = [self.routed_table(words, &eq), self.routing.table(r_o)];
         let (mut route_rounds, mut point) = (Vec::new(), Vec::new());
         for _ in 0..self.route_vars() {
             route_rounds.push(tx.send_pair(LABEL_ROUTE, quadratic_message(&tables[0], &tables[1])));
@@ -615,36 +696,26 @@ impl<E: ChallengeField> Coprocessor<E> for BinaryRouterCo<E> {
         let summand = |v: &[E]| v[k] * self.summand(&mut Plain, &coins, &v[..k]);
         let (z, finals) = prove_multivariate_with(lane, self.lane_degree(), summand, tx.rounds(LABEL_LANE, &mut lane_rounds));
         let evals = tx.send(LABEL_EVALS, &finals[..k]);
-        let claims = self.claims(table.layout, &r_o, &r_j, y, &coins, &z, &finals[..k]);
+        let claims = self.claims(table.layout, r_o, r_j, y, &coins, &z, &finals[..k]);
         Ok((BinaryRouterProof { output, route_rounds, routed, lane_rounds, evals }, claims))
     }
 
-    fn verify_in<A: Algebra<E>>(
-        &self,
-        layout: &Layout,
-        proof: &Self::Proof,
-        a: &mut A,
-        t: &mut BinTranscript,
-    ) -> Result<Vec<(Vec<E>, A::V)>, RouterError> {
-        if !self.fits(layout) || proof.evals.len() != self.values() {
-            return Err(RouterError::Shape);
-        }
-        let (r_o, r_j) = self.bind(&mut PublicHeader::new(t));
-        let output = a.recv(t, LABEL_OUT, &[proof.output]).remove(0);
+    fn verify_rounds<A: Algebra<E>>(&self, layout: &Layout, proof: &BinaryRouterProof<E>, r_o: &[E], r_j: &[E], output: A::V, a: &mut A, t: &mut BinTranscript)
+        -> Result<Vec<(Vec<E>, A::V)>, RouterError> {
         let (point, last) = verify_quad_rounds(a, t, LABEL_ROUTE, output.clone(), &proof.route_rounds, self.route_vars()).ok_or(RouterError::Shape)?;
         let routed = a.recv(t, LABEL_ROUTE, &[proof.routed]).remove(0);
         let (source, index) = point.split_at(self.source_bit_vars());
-        if !a.zero(last + routed.clone() * self.routing.eval(&r_o, source, index)) {
+        if !a.zero(last + routed.clone() * self.routing.eval(r_o, source, index)) {
             return Err(RouterError::Route);
         }
         let coins = self.lane_coins(&point, |n| t.challenge_fields(n))?;
         let (z, last) = verify_rounds(a, t, LABEL_LANE, routed, &proof.lane_rounds, self.host.lane_vars, self.lane_degree()).ok_or(RouterError::Shape)?;
         let evals = a.recv(t, LABEL_EVALS, &proof.evals);
         let bracket = self.summand(a, &coins, &evals);
-        if !a.zero(last + bracket * eq_points(&r_j, &z)) {
+        if !a.zero(last + bracket * eq_points(r_j, &z)) {
             return Err(RouterError::Lane);
         }
-        Ok(self.claims(layout, &r_o, &r_j, output, &coins, &z, &evals))
+        Ok(self.claims(layout, r_o, r_j, output, &coins, &z, &evals))
     }
 }
 
