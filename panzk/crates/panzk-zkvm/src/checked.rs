@@ -13,7 +13,7 @@
 //! checked where it is made ([`here`]): each is made with new randomness, so in the next pass there is another one, and it would wait for its check for ever.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
 
 use dsig_binfield::{BinZkProfile, Destination};
@@ -84,15 +84,21 @@ impl Job {
     }
 }
 
+#[derive(Default)]
+struct Pending {
+    jobs: Vec<Job>,
+    keys: HashSet<Key>,
+}
+
 thread_local! {
-    static PUT_OFF: RefCell<Option<Vec<Job>>> = const { RefCell::new(None) };
+    static PUT_OFF: RefCell<Option<Pending>> = const { RefCell::new(None) };
 }
 
 /// Do `f`, and put off each check in it that nobody has made. What `f` says, where nothing was put off; and else the jobs that make the checks, for what `f` said then took proofs for good that nobody has checked.
 pub fn deferring<R>(f: impl FnOnce() -> R) -> Result<R, Vec<Job>> {
-    let was = PUT_OFF.replace(Some(vec![]));
+    let was = PUT_OFF.replace(Some(Pending::default()));
     let r = f();
-    let jobs = PUT_OFF.replace(was).unwrap_or_default();
+    let jobs = PUT_OFF.replace(was).unwrap_or_default().jobs;
     if jobs.is_empty() { Ok(r) } else { Err(jobs) }
 }
 
@@ -112,8 +118,8 @@ fn ask(key: Key, check: impl FnOnce() -> Result<(), String>, later: impl FnOnce(
     }
     let put_off = PUT_OFF.with_borrow_mut(|l| {
         let Some(l) = l else { return false };
-        if l.iter().all(|j| j.key != key) {
-            l.push(Job { key, run: later() });
+        if l.keys.insert(key) {
+            l.jobs.push(Job { key, run: later() });
         }
         true
     });
@@ -145,7 +151,7 @@ pub fn here<R>(f: impl FnOnce() -> R) -> R {
 
 /// Whether something was put off on this thread since [`deferring`] began. Then nothing that is found may be kept, signed or told: it may be another when the proofs are checked.
 pub fn pending() -> bool {
-    PUT_OFF.with_borrow(|l| l.as_ref().is_some_and(|l| !l.is_empty()))
+    PUT_OFF.with_borrow(|l| l.as_ref().is_some_and(|l| !l.jobs.is_empty()))
 }
 
 /// An error while something waits for its check ([`pending`]).
@@ -192,6 +198,33 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    #[test]
+    fn deferred_jobs_run_once_in_first_seen_order() {
+        let keys: Vec<_> = (0..128u8).map(|i| key("ordered deferred jobs", &[&[i]])).collect();
+        let mut made = 0;
+        let ran = Arc::new(AtomicUsize::new(0));
+        let jobs = deferring(|| {
+            for _ in 0..4 {
+                for &k in &keys {
+                    once(k, || panic!("deferred"), || {
+                        made += 1;
+                        let ran = ran.clone();
+                        Box::new(move || {
+                            ran.fetch_add(1, Relaxed);
+                            Ok(())
+                        })
+                    }).unwrap();
+                }
+            }
+            assert!(pending());
+        }).unwrap_err();
+        assert_eq!((made, ran.load(Relaxed)), (128, 0));
+        assert!(jobs.iter().map(Job::key).eq(keys.iter()));
+        jobs.into_iter().for_each(Job::run);
+        assert_eq!(ran.load(Relaxed), 128);
+        assert!(!pending());
+    }
 
     #[test]
     fn a_proof_is_checked_once_and_not_by_whoever_defers() {

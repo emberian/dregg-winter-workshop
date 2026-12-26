@@ -6,7 +6,7 @@
 //! dictionary ([`address`]), and it moves by [`super::BookLeg`] alone.
 
 use std::collections::BTreeMap;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use dsig_solana_wire::ledger_run::home_of;
 
@@ -70,22 +70,90 @@ impl Path {
     }
 }
 
-/// The dictionary, as whoever writes in it has it.
+type Link = Option<Arc<Node>>;
+
+#[derive(Debug)]
+struct Node {
+    hash: Root,
+    children: [Link; 2],
+}
+
+fn digest(node: &Link, depth: usize) -> Root {
+    node.as_ref().map_or_else(|| empties()[depth], |n| n.hash)
+}
+
+/// Copy only the path to the changed leaf. An absent link means an entirely
+/// empty subtree, even when a present leaf happens to hash to zero.
+fn replace(root: &Link, key: &Root, hash: Option<Root>) -> Link {
+    let mut beside = [None; LEVELS];
+    let mut at = root.as_deref();
+    for (d, other) in beside.iter_mut().enumerate() {
+        let Some(node) = at else { break };
+        let side = right(key, d) as usize;
+        *other = node.children[side ^ 1].as_ref();
+        at = node.children[side].as_deref();
+    }
+    let mut link = hash.map(|hash| Arc::new(Node { hash, children: [None, None] }));
+    for (d, other) in beside.into_iter().enumerate().rev() {
+        if link.is_none() && other.is_none() {
+            continue;
+        }
+        let sibling = other.cloned();
+        let children = if right(key, d) { [sibling, link] } else { [link, sibling] };
+        let hash = h(digest(&children[0], d + 1), digest(&children[1], d + 1));
+        link = Some(Arc::new(Node { hash, children }));
+    }
+    link
+}
+
+/// Entries in key order, with a persistent index of the hashes for openings.
 #[derive(Clone, Debug, Default)]
-pub struct Book(BTreeMap<Root, Vec<u8>>);
+pub struct Book {
+    entries: BTreeMap<Root, Vec<u8>>,
+    root: Link,
+}
 
 impl Book {
     pub fn get(&self, key: &Root) -> Option<&[u8]> {
-        self.0.get(key).map(Vec::as_slice)
+        self.entries.get(key).map(Vec::as_slice)
     }
 
     /// Whether it was free.
     pub fn write(&mut self, key: Root, value: Vec<u8>) -> bool {
-        let free = !self.0.contains_key(&key);
-        if free {
-            self.0.insert(key, value);
+        let std::collections::btree_map::Entry::Vacant(slot) = self.entries.entry(key) else { return false };
+        self.root = replace(&self.root, &key, Some(leaf(&key, &value)));
+        slot.insert(value);
+        true
+    }
+
+    pub fn root(&self) -> Root {
+        digest(&self.root, 0)
+    }
+
+    pub fn path(&self, key: &Root) -> Path {
+        let mut path = Path::default();
+        let mut at = self.root.as_deref();
+        for d in 0..LEVELS {
+            let Some(node) = at else { break };
+            let side = right(key, d) as usize;
+            if let Some(other) = &node.children[side ^ 1] {
+                path.there[d / 64] |= 1 << (d % 64);
+                path.beside.push(other.hash);
+            }
+            at = node.children[side].as_deref();
         }
-        free
+        path
+    }
+}
+
+// The original partitioning implementation, independent of the cached nodes.
+#[cfg(test)]
+impl Book {
+    // Exercise pruning without exposing deletion on the write-once ledger.
+    fn remove(&mut self, key: &Root) {
+        if self.entries.remove(key).is_some() {
+            self.root = replace(&self.root, key, None);
+        }
     }
 
     fn node(at: &[(&Root, &Vec<u8>)], depth: usize) -> Root {
@@ -99,12 +167,12 @@ impl Book {
         }
     }
 
-    pub fn root(&self) -> Root {
-        Self::node(&self.0.iter().collect::<Vec<_>>(), 0)
+    fn oracle_root(&self) -> Root {
+        Self::node(&self.entries.iter().collect::<Vec<_>>(), 0)
     }
 
-    pub fn path(&self, key: &Root) -> Path {
-        let (mut p, mut on) = (Path::default(), self.0.iter().collect::<Vec<_>>());
+    fn oracle_path(&self, key: &Root) -> Path {
+        let (mut p, mut on) = (Path::default(), self.entries.iter().collect::<Vec<_>>());
         for d in 0..LEVELS {
             let (same, other): (Vec<_>, Vec<_>) = on.into_iter().partition(|e| right(e.0, d) == right(key, d));
             if !other.is_empty() {
@@ -115,6 +183,43 @@ impl Book {
         }
         p
     }
+}
+
+#[test]
+fn atomic_trie_matches_partitioned_book() {
+    // Split at the first bit and at the final five, including neighbours
+    // which first differ at bit 255. Probe empty branches in every other limb.
+    let keys: Vec<_> = (0..64u64).map(|i| [i & 1, 0, 0, (i >> 1) << 59]).collect();
+    let check = |book: &Book| {
+        assert_eq!(book.root(), book.oracle_root());
+        for k in keys.iter().chain(&[[2, 0, 0, 0], [1, 1, 0, 0], [0, 0, 1, 0], [1, 0, 0, 1]]) {
+            assert_eq!(book.path(k), book.oracle_path(k), "key {k:?}");
+        }
+    };
+    let mut book = Book::default();
+    check(&book);
+    for (i, &key) in keys.iter().enumerate() {
+        let before = book.clone();
+        assert!(book.write(key, vec![i as u8; i]));
+        assert!(!book.write(key, vec![99]));
+        assert_eq!(book.get(&key).unwrap(), vec![i as u8; i]);
+        assert_eq!(before.get(&key), None);
+        if i > 0 {
+            let side = (i & 1) ^ 1;
+            let old = before.root.as_ref().unwrap().children[side].as_ref().unwrap();
+            let kept = book.root.as_ref().unwrap().children[side].as_ref().unwrap();
+            assert!(Arc::ptr_eq(old, kept));
+        }
+        check(&book);
+    }
+    let full = book.clone();
+    for key in &keys {
+        book.remove(key);
+        assert_eq!(book.get(key), None);
+        check(&book);
+    }
+    assert!(book.root.is_none());
+    check(&full);
 }
 
 // --- What is in it ---
