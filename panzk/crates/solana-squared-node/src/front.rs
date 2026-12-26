@@ -142,9 +142,12 @@ impl Default for Limits {
 }
 
 /// The kinds of action that strangers may hand in ([`crate::wire::MempoolAction`]).
-const KINDS: [&str; 15] = ["agile_move", "change_key", "create_account", "transfer_or_exit", "shield", "fission_order", "message", "bounty_fund", "agent_create", "agent_move", "name", "name_letter", "piece", "submit_blind_order", "sealed_gg_envelope"];
+const KINDS: [&str; 17] = [
+    "agile_move", "change_key", "create_account", "transfer_or_exit", "shield", "fission_order", "message", "bounty_fund", "agent_create", "agent_move", "name", "name_letter", "name_v2", "piece",
+    "submit_blind_order", "sealed_gg_envelope", "flow_self_settle",
+];
 /// The other kinds, and why `/submit` does not take them here. A new kind of action is in one of the two lists, or the test below fails.
-const NOT_HERE: [(&str, &str); 27] = [
+const NOT_HERE: [(&str, &str); 28] = [
     ("evm_account_create", "create the account at /evm/create"),
     ("evm_account_step", "advance the account at /evm/step"),
     ("land_note", "send the invoice to a node of the network"),
@@ -172,6 +175,7 @@ const NOT_HERE: [(&str, &str); 27] = [
     ("treasury_upgrade", "this front does not pass it on: it goes to a node of the network"),
     ("bounty_create", "this front does not pass it on: it goes to a node of the network"),
     ("bounty_pay", "this front does not pass it on: it goes to a node of the network"),
+    ("wallet_authority", "this front does not pass it on: it goes to a node of the network"),
 ];
 /// The largest action: a transfer with two one-time signatures in hex is 67 KB, a spend of notes 210 KB, and the mint of a
 /// piece 0.9 to 1.05 MB. A trade in a gated pool is 890 KB: its spend, and the four proofs of its admission.

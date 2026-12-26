@@ -144,6 +144,7 @@ The body of `/submit` is JSON with a `kind`. The type is `MempoolAction` in `pan
 | `agent_create`, `agent_move` | yes | An [agent that nobody has the key of](#agents) |
 | `bounty_improve` | at `/improve` | See [Paid improvement](replaceable-verifiers.md#paid-improvement) |
 | `name`, `name_letter` | yes | `tx_hex`: a handle registered or changed, with its proof; `envelope_hex`: a sealed payment link |
+| `name_v2` | yes | `tx_hex`: an operation of the certified directory with its part in the ledger, as onboarding makes it |
 | `piece` | yes | `given_hex`: a generative piece minted, or handed on, with its proof (`collection::Given::to_bytes`) |
 | `agile_create`, `agile_move` | at `/improve`; `agile_move` also here | See [Who may replace a verifier](replaceable-verifiers.md) |
 | `kernel_bounty_create`, `kernel_bounty_fund`, `kernel_bounty_pay`, `kernel_bounty_refund`, `kernel_bounty_improve` | no | [Kernel bounties](#kernel-bounties) |
@@ -157,6 +158,8 @@ The body of `/submit` is JSON with a `kind`. The type is `MempoolAction` in `pan
 | `private_l3_settle` | no | A batch of a private child ledger. No command sends this |
 | `across_instances` | no | One step of an exchange between ledgers that do not know each other |
 | `shielded_faucet`, `flow_curve_order`, `shielded_exit`, `shielded_renew`, `shielded_consolidate` | no | What `/faucet`, `/swap`, `/exit`, `/renew` and `/consolidate` make |
+| `flow_self_settle` | yes | `escrow_cm_hex`, `money_record`, `goods_record`, `proof_hex`: the owner of a cleared flow-curve order takes its escrow out by itself, as the two notes it pays |
+| `wallet_authority` | no | `turn_hex`: a turn of a wallet under guardians. This front does not pass it on |
 
 An exit is a `transfer_or_exit` with `exit_recipient_hex` and no `to`. To pay an address that has no account yet, give `to_new_vk` and `to_new_commitment`, and the account is made first.
 
