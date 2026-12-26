@@ -23,6 +23,19 @@ structure IsVault (g : GuestMem) (pid a : Nat) : Prop where
   len : wd g (a + aLen) = some 416
   name : wd g (a + aData) = some (word "SSQVAULT")
 
+/-- What lies before a word of the input that can be read can be read too. -/
+theorem there_before {g : GuestMem} (F : Flat g) {p q : Nat} {y : UInt64} (hy : wd g q = some y) (hq : q < 2 ^ 63) (h1 : input ≤ p) (h2 : p ≤ q) : ∃ x, wd g p = some x := by
+  have ci := input_eq
+  have := F.stackSize; have := F.inputSize; have := F.heapSize; have := F.roSize
+  have r := (load_some F hy).1 7 (by decide)
+  rw [ofNat_add] at r
+  refine ⟨_, load_word F fun k hk => ?_⟩
+  simp only [size] at hk
+  rw [ofNat_add]
+  simp only [memOf, inStack, inInput, inHeap, inRo] at r ⊢
+  rw [lit_toNat (by omega)] at r ⊢
+  omega
+
 /-- Places in a vault's account: the four words of the state root, how many batches were settled, how many inbox entries were taken. -/
 def cursorAt : List Nat := (List.range 4).map (fun j => aData + v3StateRoot + 8 * j) ++ [aData + v3BatchSeq, aData + v3ConsumedSeq]
 
