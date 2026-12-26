@@ -1228,17 +1228,22 @@ private def passThroughHead (env : Environment) (n : Name) : Bool :=
   n == ``And.left || n == ``And.right || n == ``id || n == ``Eq.mp || n == ``Eq.mpr ||
   n == ``cast || env.isProjectionFn n
 
+/-- Which variables in scope name direct proofs (`isDirectProof`): bit `i` is of the variable `i`, the innermost being 0. -/
+private abbrev Direct := Nat
+
+private def Direct.push (ctx : Direct) (b : Bool) : Direct := 2 * ctx + b.toNat
+
 /-- The argument is a proof built from a lemma or constructor, not a hypothesis handed on. `ctx` says
-the same of the variables in scope, innermost first: a `have` is as direct as what it names. -/
-private partial def isDirectProof (env : Environment) (ctx : List Bool) (e : Expr) : Bool :=
+the same of the variables in scope: a `have` is as direct as what it names. -/
+private partial def isDirectProof (env : Environment) (ctx : Direct) (e : Expr) : Bool :=
   let c := e.consumeMData
   match c with
-  | .lam _ _ b _ => isDirectProof env (false :: ctx) b
-  | .letE _ _ v b _ => isDirectProof env (isDirectProof env ctx v :: ctx) b
+  | .lam _ _ b _ => isDirectProof env (ctx.push false) b
+  | .letE _ _ v b _ => isDirectProof env (ctx.push (isDirectProof env ctx v)) b
   | .proj _ _ b => isDirectProof env ctx b
   | _ =>
     match c.getAppFn' with
-    | .bvar i => ctx.getD i false
+    | .bvar i => ctx.testBit i
     | f@(.lam ..) => underArgs f c.getAppArgs.toList ctx
     | .const n _ =>
       if vacuousHead n then false
@@ -1250,9 +1255,9 @@ private partial def isDirectProof (env : Environment) (ctx : List Bool) (e : Exp
     | _ => false
 where
   /-- The body of a redex `(fun h => b) v`, with `h` as direct as `v`. -/
-  underArgs (f : Expr) (args : List Expr) (inner : List Bool) : Bool :=
+  underArgs (f : Expr) (args : List Expr) (inner : Direct) : Bool :=
     match f.consumeMData, args with
-    | .lam _ _ b _, a :: rest => underArgs b rest (isDirectProof env ctx a :: inner)
+    | .lam _ _ b _, a :: rest => underArgs b rest (inner.push (isDirectProof env ctx a))
     | b, _ => isDirectProof env inner b
 
 structure PremiseThm where
@@ -1288,35 +1293,29 @@ private def assumedPreds (env : Environment) (isOurs : Name → Bool) (wanted : 
       out := out ++ collectPremisePreds env isOurs binder 8
   return some out
 
-/-- A place in a proof term: which variables in scope name direct proofs (`isDirectProof`), and a number
-that tells two scopes apart. Closed terms are all read in scope 0. -/
-private structure Scope where
-  id : Nat := 0
-  direct : List Bool := []
-
 /-- Applications of premise-carrying theorems inside `value`, each with its arguments and with which of
-them are direct proofs. -/
+them are direct proofs. A subterm is read once for each answer that its own free variables have to `isDirectProof`: nothing else
+of its place is asked, and a proof shares subterms that stand under many binders. -/
 private partial def premiseSites (env : Environment) (thms : Std.HashMap Name PremiseThm) (value : Expr) :
     Array (Name × Array Expr × (Expr → Bool)) := Id.run do
-  let mut todo : List (Expr × Scope) := [(value, {})]
-  let mut seen : Std.HashSet (Nat × Expr) := {}
+  let mut todo : List (Expr × Direct) := [(value, 0)]
+  let mut seen : Std.HashSet (Direct × Expr) := {}
   let mut out := #[]
-  let mut next := 1
   while true do
     match todo with
     | [] => break
     | (x, s) :: rest =>
       todo := rest
-      let s := if x.hasLooseBVars then s else {}
-      if seen.contains (s.id, x) then continue
-      seen := seen.insert (s.id, x)
+      let s : Direct := s % 2 ^ x.looseBVarRange
+      if seen.contains (s, x) then continue
+      seen := seen.insert (s, x)
       match x with
       | .app .. =>
         let fn := x.getAppFn'
         let args := x.getAppArgs
         if let .const n _ := fn then
           if let some t := thms[n]? then
-            if args.size ≥ t.arity then out := out.push (n, args, isDirectProof env s.direct)
+            if args.size ≥ t.arity then out := out.push (n, args, isDirectProof env s)
         for a in args do todo := (a, s) :: todo
         -- The body of a redex `(fun h => b) v` sees `h` as `v`.
         let mut body := fn
@@ -1324,17 +1323,13 @@ private partial def premiseSites (env : Environment) (thms : Std.HashMap Name Pr
         for a in args do
           let .lam _ t b _ := body.consumeMData | break
           todo := (t, inner) :: todo
-          inner := { id := next, direct := isDirectProof env s.direct a :: inner.direct }
-          next := next + 1
+          inner := inner.push (isDirectProof env s a)
           body := b
         todo := (body, inner) :: todo
       | .lam _ t b _ | .forallE _ t b _ =>
-        todo := (t, s) :: (b, { id := next, direct := false :: s.direct }) :: todo
-        next := next + 1
+        todo := (t, s) :: (b, s.push false) :: todo
       | .letE _ t v b _ =>
-        todo := (t, s) :: (v, s) ::
-          (b, { id := next, direct := isDirectProof env s.direct v :: s.direct }) :: todo
-        next := next + 1
+        todo := (t, s) :: (v, s) :: (b, s.push (isDirectProof env s v)) :: todo
       | .mdata _ b | .proj _ _ b => todo := (b, s) :: todo
       | _ => pure ()
   return out
