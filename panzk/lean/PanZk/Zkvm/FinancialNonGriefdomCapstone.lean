@@ -753,6 +753,35 @@ def RightSpent (P : PanZk.Pool.NoteLedger.Asked) (d : Nat) (scope : List Word) (
   ∃ (i₀ i₁ : Input d scope) (dropped : Nat), i₀.Hashed P ∧ i₁.Hashed P ∧ (i₀.anchor ∈ L₀.anchors ∧ i₁.anchor ∈ L₀.anchors) ∧ (i₀.nf = nf₀.words ∧ i₁.nf = nf₁.words) ∧
     (nf₀.words ∉ L₀.spent ∧ nf₁.words ∉ L₀.spent) ∧ (i₀.asset = noteAsset a ∧ i₁.asset = noteAsset a) ∧ i₀.value.toNat + i₁.value.toNat = q + dropped
 
+/-- A balanced two-input note leg that actually executes is a burn of
+the quantity withdrawn. The ledger checks both anchors and freshness,
+including the second nullifier against the first. -/
+theorem right_spent_of_act {L₀ L : Notes} {a : Asset} {q : Nat} {nf₀ nf₁ : Dg}
+    {t : PanZk.Pool.NoteLedger.Act d scope} {x y : Input d scope}
+    (ran : L₀.act t = some L) (hashed : t.Hashed P) (even : t.Even)
+    (ins : t.ins = [x, y]) (assets : x.asset = noteAsset a ∧ y.asset = noteAsset a)
+    (nfs : x.nf = nf₀.words ∧ y.nf = nf₁.words) (out : t.moved (noteAsset a) = -(q : Int)) :
+    RightSpent P d scope L₀ a q nf₀ nf₁ ∧ nf₀ ≠ nf₁ := by
+  simp only [Notes.act, ins, Option.map_eq_some_iff] at ran
+  obtain ⟨_, spent, _⟩ := ran
+  simp only [Notes.spendAll] at spent
+  split at spent
+  · rename_i first
+    split at spent
+    · rename_i second
+      have fresh : y.nf ∉ x.nf :: L₀.spent := second.2
+      rw [nfs.1, nfs.2] at fresh
+      have hx := hashed.ins x (by rw [ins]; exact List.mem_cons_self)
+      have hy := hashed.ins y (by rw [ins]; exact List.mem_cons_of_mem _ List.mem_cons_self)
+      have value := even (noteAsset a)
+      simp only [ins, PanZk.Pool.NoteLedger.taken, assets.1, assets.2, ite_true, out] at value
+      refine ⟨⟨x, y, PanZk.Pool.NoteLedger.total (noteAsset a) t.outs + t.rest (noteAsset a),
+        hx, hy, ⟨first.1, second.1⟩, nfs, ⟨?_, fun h => fresh (List.mem_cons_of_mem _ h)⟩, assets, by omega⟩, ?_⟩
+      · rw [← nfs.1]; exact first.2
+      · rintro rfl; exact fresh List.mem_cons_self
+    · cases spent
+  · cases spent
+
 /-- The notes behind what the vault keeps of a pool (`ShieldedFrozenExit.Behind`, of every asset): the settled ones `L₀`, with those spent that left. `left` says how many of each asset. -/
 structure NotesBehind (P : PanZk.Pool.NoteLedger.Asked) (d : Nat) (scope : List Word) (L₀ : Notes) (marks : List (List Word)) (left : Asset → Nat) (L : Notes) : Prop where
   good : PanZk.Pool.NoteLedger.Good P d scope L
@@ -1326,6 +1355,41 @@ open PanZk.Zkvm.AccountableLiveness (Desk Since' Audits auditMissingShares silen
 def Filled (P : Potential) (kappa kappa' bps : Nat) : DealerState → List FillWithFee → Prop
   | _, [] => True
   | s, f :: fs => f.admissible P kappa kappa' bps s ∧ Filled P kappa kappa' bps (f.effectiveFill.next s) fs
+
+/-- Check every coordinate of every fill in order, charging the fee
+before the next order is checked against the resulting inventory. -/
+def checkFills (P : Potential) (k k' bps : Nat) : DealerState → List FillWithFee → Bool
+  | _, [] => true
+  | s, f :: fs =>
+    let inventory := f.fill.nextInventory s.inventory
+    decide (0 < bps ∧ dispersionFee k k' bps f.netDeltaLegs ≤ f.fee ∧
+      f.fill.receive.length = s.inventory.length ∧ f.fill.deliver.length = s.inventory.length ∧
+      f.fill.debit ≤ P.value inventory - P.value s.inventory) &&
+    (List.range s.inventory.length).all (fun i =>
+      decide (valueAt f.fill.deliver i ≤ valueAt s.inventory i + valueAt f.fill.receive i)) &&
+    inventory.any (· == 0) && checkFills P k k' bps (f.effectiveFill.next s) fs
+
+theorem filled_of_checks {P : Potential} {k k' bps : Nat} {s : DealerState} {fs : List FillWithFee}
+    (ok : checkFills P k k' bps s fs = true) : Filled P k k' bps s fs := by
+  induction fs generalizing s with
+  | nil => exact True.intro
+  | cons f fs ih =>
+    rw [checkFills] at ok
+    simp only [Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true, List.mem_range,
+      List.any_eq_true, beq_iff_eq] at ok
+    obtain ⟨⟨⟨⟨_, fee, hr, hd, debit⟩, covered⟩, n, mem, rfl⟩, tail⟩ := ok
+    obtain ⟨i, bound, eq⟩ := List.getElem_of_mem mem
+    refine ⟨⟨fee, hr, hd, covered, ⟨i, bound, ?_⟩, debit⟩, ih tail⟩
+    simp [valueAt, List.getElem?_eq_getElem bound, eq]
+
+/-- Delivery of a thousand units of one leg needs a fee of four.
+Offering three for the identical delivery fails. -/
+#tooth tooth_checked_order_needs_fee :
+    let P : Potential := ⟨fun _ => 0, fun _ _ _ => by omega⟩
+    let s : DealerState := { cash := 20, inventory := [1000, 0] }
+    let f : Fill := ⟨[0, 0], [1000, 0], 0⟩
+    checkFills P 30 10 10000 s [⟨f, 4⟩] = true ∧ checkFills P 30 10 10000 s [⟨f, 3⟩] = false := by
+  kernel_decide
 
 def fees (fs : List FillWithFee) : Nat := (fs.map (·.fee)).sum
 
@@ -1977,7 +2041,19 @@ theorem rated : ∀ p to nf₀ nf₁ kind q n, q < 2 ^ 64 → n < 2 ^ 64 →
   exact ⟨by simp [terms, h.1], h.2⟩
 
 def sealing : Mempool.Sealing Nat Nat Nat Nat := ⟨Nat.add, Nat.mul, fun _ _ => none, 0#400⟩
-abbrev votes : Nat → Mempool.Word_ Nat Nat → Prop := fun _ _ => False
+/-- Recorded opening votes from the first three of four seats. A vote
+specifies the index, key and message. None of these seats signed a refusal. -/
+def signed (seat : Nat) : Mempool.Word_ Nat Nat → Bool
+  | .opens i key msg => [(0, 0, 7, 10), (1, 0, 7, 10), (2, 0, 7, 10)].contains (seat, i, key, msg)
+  | .none_ _ => false
+
+abbrev votes (seat : Nat) (w : Mempool.Word_ Nat Nat) : Prop := signed seat w = true
+
+#tooth tooth_votes_bind_message :
+    Mempool.Vouched 4 3 votes (.opens 0 7 10) ∧ ¬ Mempool.Vouched 4 3 votes (.opens 0 7 11) ∧
+    ¬ Mempool.Vouched 4 3 votes (.none_ 0) ∧ ¬ votes 3 (.opens 0 7 10) := by
+  unfold Mempool.Vouched
+  decide
 
 /-- This test verifier accepts the submitted deposit only at cursor zero,
 with the exact kernel execution and the root computed above. -/
@@ -2073,7 +2149,7 @@ obtained under the same native verifier as the live trace. -/
   refine ⟨history, rfl, beneath, issuance, checked, ?_, rfl, circ, y, paid, burnt, debit, left⟩
   exact checked.2.2.elim And.right (fun h => absurd h.1 (by decide))
 
-#assert_std_axioms issuance sound checkLevels tower sparse root ledger root_asked path_ne_zero shut rated history beneath ports rights tooth_capstone_pays
+#assert_std_axioms issuance sound checkLevels tower sparse root ledger root_asked path_ne_zero shut rated tooth_votes_bind_message history beneath ports rights tooth_capstone_pays
 end Example
 
 end Live
@@ -2081,8 +2157,8 @@ end Live
 #assert_std_axioms burntOf_same burntOf_other redeemed_same redeemed_other tooth_a_redemption_is_one takes_loosen moves_loosen reached_loosen unwind_moves charged_nil Charged.cons reached_charged under_beneath tag_vk
   owing_lamports rights_of_vk rights_le beneath_opens beneath_has charged_sum owing_stays beneath_solvent kept_at_freeze Kept.step Beneath.move Unwinds.kept counted_le_circulating circulating_nonneg get_of_mem_slots
   rights_within frozen_subasset_unwind_preserves_vault_solvency stand_unmoved keyless_is_quiet sum_drop Venue.home_ Venue.room Covers.step Unwinds.covers port_owing le_sum_map every_right_is_paid notes_at_freeze noteAsset_inj
-  right_note_fits every_right_note_is_paid ladder_rates_covered market_rates_covered settled_ledgers_owe_no_rights tooth_without_a_sole_issuer tooth_without_the_venues_debit two_in_one_hole tooth_two_kinds_have_one_id
-  ladder_check_sound RedemptionChecks.accepted tooth_ladder_empty_cost_refused ladder_book_checks ladder_key_pays dealer_check_sound dealer_book_checks dealer_key_accepts tooth_dealer_wrong_key tooth_dealer_tampered_fee band_key_accepts a_venue_key_there_is a_ledger_there_is filled_life orders_take_the_subsidy_less_the_fees tooth_small_orders_pay_no_fee live_fees_stay
+  right_spent_of_act right_note_fits every_right_note_is_paid ladder_rates_covered market_rates_covered settled_ledgers_owe_no_rights tooth_without_a_sole_issuer tooth_without_the_venues_debit two_in_one_hole tooth_two_kinds_have_one_id
+  ladder_check_sound RedemptionChecks.accepted tooth_ladder_empty_cost_refused ladder_book_checks ladder_key_pays dealer_check_sound dealer_book_checks dealer_key_accepts tooth_dealer_wrong_key tooth_dealer_tampered_fee band_key_accepts a_venue_key_there_is a_ledger_there_is filled_of_checks tooth_checked_order_needs_fee filled_life orders_take_the_subsidy_less_the_fees tooth_small_orders_pay_no_fee live_fees_stay
   PrepaidRun.since Prepaid.recorded_step PrepaidRun.recorded fee_in_purse settled_slice PrepaidRun.paid PrepaidRun.fresh PrepaidRun.return_order tooth_prepaid_fee_immutable tooth_prepaid_return
   financial_bounds no_free_option_and_prepaid_order_nongriefdom financial_solvency_and_nongriefdom_capstone
 
