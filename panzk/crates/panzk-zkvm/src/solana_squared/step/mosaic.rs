@@ -389,7 +389,8 @@ mod tests {
         let mut venue = account(&t.vk(), &t.before);
         if t.moves.amount < 0 {
             let crate::solana_squared::Account::Vk(a) = &mut venue else { unreachable!() };
-            a.port.push((t.moves.asset, -i128::from(t.moves.amount)));
+            // A token balance is the second port, even at zero lamports.
+            a.port = vec![(crate::solana_squared::NATIVE, 0), (t.moves.asset, -i128::from(t.moves.amount))];
         }
         let genesis = Ledger::genesis(vec![(KEY, venue), (PAYER, account(&payer.vk(), &ZERO))], &[]).unwrap();
         let mut batch = Batch::new(NAMES.instance(), &genesis);
