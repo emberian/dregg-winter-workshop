@@ -637,6 +637,9 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
             // The first process of a machine to compute keeps the cores it is pinned to until it ends. That is for whoever proves all day, and not for whichever
             // member or reader happened to verify a batch first.
             dsig_field::par::configure(role_cfg.threads, role_cfg.role == RoleKind::Prover);
+            if role_cfg.role != RoleKind::Prover {
+                few_heaps();
+            }
             runtime()?.block_on(crate::net::run_daemon(role_cfg, manifest))
         }
         Commands::Prove { sequencers, vault, key_file, gpu, threads, idle_s } => {
@@ -801,6 +804,16 @@ pub fn run_node_daemon_cli(args: NodeDaemonArgs) -> Result<(), String> {
             gpu: args.gpu,
         },
     })
+}
+
+/// Have the system's allocator make one heap beside the main one, for all threads. By itself it makes one for each, up to eight a core, and each keeps what it had once: `dsig_field::huge_alloc` tells it to, for
+/// the provers. A sequencer with 35 threads held 0.6 GB in 71 of them after 110 batches, and more with every one. To be called before there is another thread.
+fn few_heaps() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: it takes the allocator's own lock.
+    unsafe {
+        libc::mallopt(libc::M_ARENA_MAX, 2);
+    }
 }
 
 pub(crate) fn runtime() -> Result<tokio::runtime::Runtime, String> {

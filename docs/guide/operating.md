@@ -99,14 +99,14 @@ Read from the processes of the public Devnet network: memory and processor time 
 | Role | Memory, at most | Processor, of one core | Disk |
 |---|---|---|---|
 | A member of the committee | 280 MB | 1.4 minutes | 17 MB of log |
-| The sequencer | 143 MB | 2.4 minutes | 2 MB |
+| The sequencer | 143 MB, and 950 MB where there are private notes | 2.4 minutes | 2 MB |
 | The light client | 32 MB | 1.8 minutes | 15 MB |
 | The watchtower | 28 MB | 0.8 minutes | 1 MB |
 | The front | 60 MB | | none |
 | A prover for the room `open` | 880 MB | 15 minutes | 1 MB |
 | The same, where batches are [folded](provers.md#when-more-batches-come-than-solana-takes-one-by-one) | 8.5 GB | | |
 
-Those batches were nearly empty. A busier network costs its members and its sequencer more, and how much more is not measured: networks that run markets, agents and programs took up to 330 MB a member and 380 MB for the sequencer. A prover needs the same for an empty batch as for a full one; [what each room takes](provers.md#measure-a-machine).
+Those batches were nearly empty. A busier network costs its members and its sequencer more, and how much more is not measured: networks that run markets, agents and programs took up to 330 MB a member and 380 MB for the sequencer. The sequencer proves for the owners of private notes and for the faucet, and keeps the memory of its largest proof for the next one: 640 of those 950 MB, seen over 70 batches with some of everything. A prover needs the same for an empty batch as for a full one; [what each room takes](provers.md#measure-a-machine).
 
 * What is on the disk of a node: `node.wal`, its log; `states/`, whole states, of which it keeps the last few; `batches/`, every published batch, with a script beside the newest, in a member and in the light client; `notes`, the records of all notes, in the light client and the sequencer. The batches and the notes grow with the network. A state is as large as the ledger, and a node writes one every 64 batches.
 * **Give a prover 9 GB or more** in a network that settles by proof. It folds when batches wait, and for every batch that has a ledger inside. Under a limit of 8 GB one such proof took 283 seconds in place of 11, and all that everybody was to be paid waited for it. `solana-squared check` says when it has less.
