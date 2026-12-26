@@ -73,7 +73,9 @@ Files are named from the plan's own directory.
 
 ## A funded proof rehearsal
 
-Copy [rich.toml](rich.toml) to a private working directory beside the two programs it names. Set each machine's `dir` to a different existing absolute path. The example runs two groups of nodes on Linux loopback addresses and uses LiteSVM. For a local validator add `tools` under `[solana]` as above. Build the programs and emit the rooms from the same revision as the node.
+Copy [rich.toml](rich.toml) to a private working directory beside the two programs it names. Set each machine's `dir` to a different existing absolute path. The example runs two groups of nodes on Linux loopback addresses and uses LiteSVM. For a local validator add `tools` under `[solana]` as above. Build the programs and emit the rooms from the same revision as the node. Keep both program files fixed during startup. If the node reports a source mismatch, use `rehearse down` and replace the pair with the build that matches your node before retrying.
+
+For two physical hosts, start with the plan above and add `rich = true` before `[solana]`. Give each host its own `ssh` destination and an `addr` on their shared private network. The operator must reach the front, the light client and the Solana RPC at those addresses. Use the validator on the host named by `solana.machine`. Loopback addresses in `rich.toml` work only on one host.
 
 To include HOOD on Robinhood Chain 4663, export `SSQ_ROBINHOOD_EQUITY_ORACLE` and `SSQ_ROBINHOOD_EQUITY_SLOT` with the verified price contract address and storage slot, respectively 20 and 32 bytes in hex. Without them the plan omits HOOD. A single value is an error. The ETH/USD, SOL/USD and Base 8453 markets use the demo checkpoints. An operator still needs to relay observations for external outcomes to resolve.
 
@@ -81,7 +83,7 @@ To include HOOD on Robinhood Chain 4663, export `SSQ_ROBINHOOD_EQUITY_ORACLE` an
 solana-squared rehearse up --plan rich.toml
 ```
 
-The plan commits accounts at genesis and deposits the cash through the L1 vault. It seeds the Q62 scoring dealers, including a spline density, a dark ladder, a multi-asset agent, a reducible SLBC/SLRN kernel bounty and a venue with 64 LP shares. Test DREGG covering the gauge is set aside at an address without a signing key. It gives no voting stake and cannot be withdrawn. The combinatorial book opens with indicative bids and asks. These use public sample openings and reserve no spendable notes.
+The plan commits accounts at genesis and deposits the cash through the L1 vault. It seeds the Q62 scoring dealers, including a spline density, a dark ladder, a multi-asset agent, a funded SLBC/SLRN bounty for pricing two variable-length integers and a venue with 64 LP shares. Test DREGG covering the gauge is set aside at an address without a signing key. It gives no voting stake and cannot be withdrawn. The combinatorial book opens with indicative bids and asks. These use public sample openings and reserve no spendable notes.
 
 The operator signs the directory setup once. The three shares of its two-of-three committee are in `cohort/net/keys/directory/{0,1,2}/names-v2`. This rehearsal keeps them together. It does not start three independent responder services. Keep each responder's ticket log with its share. A disposable wallet checks PQTR16 guardian recovery locally. No participant wallet is enrolled by the operator.
 
@@ -93,7 +95,9 @@ solana-squared cohort-seed --dir cohort
 
 This command reads the existing manifest and keys. It cannot add genesis accounts to an older network. It never deposits a second time or replaces a directory. A changed bounty or a missing share fails the check. Run `solana-squared rehearse down --plan rich.toml` to stop the network and remove its keys.
 
-The default vault checks batch proofs itself. With `settled_by = "committee"` the report says `proof_settled: false`. The proof path admits deposits and directory updates. Moving market positions or paying the kernel prize needs committee execution. Agent episodes also need Samasika producers. Custody requires the separate verifier and circuit receipts below.
+The default vault checks batch proofs itself. A successful proof run reports `proof_settled` as true and nonzero `batches` and `inbox`. The `directory` field identifies the TOPRF committee. A retry on an idle network preserves the inbox count, directory, venue and kernel address.
+
+With `settled_by = "committee"` the report says `proof_settled: false`. The proof path admits deposits and directory updates. Moving market positions or paying the kernel prize needs committee execution. Agent episodes also need Samasika producers. Custody requires the separate verifier and circuit receipts below.
 
 ## A vault beside a verifier
 

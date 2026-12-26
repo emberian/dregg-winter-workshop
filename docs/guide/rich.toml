@@ -1,3 +1,4 @@
+# Single Linux host, two loopback addresses. See rehearsal.md for two physical hosts.
 # Run from a private directory containing the two .so files and this plan.
 # Create /srv/ssq/one and /srv/ssq/two, or set dir to two existing absolute paths.
 name = "cohort"
