@@ -48,6 +48,12 @@
 //! that the account's key names ([`super::shielded_note::WayOut`]), and shows the vault the key, the notes' state and, for each block of the
 //! nullifiers' ladder, that its two nullifiers are not in it ([`Shielded::shown_unspent`]). The vault reads these as
 //! `dsig_solana_wire::note_out` says, pays what the spend moves out, and keeps the two nullifiers.
+//!
+//! For an account whose spends keep the routed note key, birth and cover private, opt in at
+//! creation with [`ShieldedKey::hiding`]. See [`hiding`] for the receiver state and wire.
+
+pub mod hiding;
+pub use hiding::{HidingKey, HidingLeg, HidingShielded};
 
 use dsig_solana_wire::ledger_run::Crossing;
 use std::collections::BTreeMap;

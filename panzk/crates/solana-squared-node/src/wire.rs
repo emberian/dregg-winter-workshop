@@ -49,7 +49,7 @@ use panzk_zkvm::solana_squared::operator;
 use panzk_zkvm::solana_squared::private_l3::{Hidden, Pays, PrivateLeg};
 use panzk_zkvm::solana_squared::routed_nullifiers::{spend_from_bytes, spend_to_bytes};
 use panzk_zkvm::solana_squared::shielded_amm::{
-    Buy, Consolidation, FlowBatch, FlowSelfSettle, Op as ShieldedOp, Opening as TxOpening, Proven, Routed, SLOTS, ShieldedKey, ShieldedLeg, Spend, Swap as ShieldedSwap, View as ShieldedView, WayOut,
+    Buy, Consolidation, FlowBatch, FlowSelfSettle, HidingKey, HidingLeg, Op as ShieldedOp, Opening as TxOpening, Proven, Routed, SLOTS, ShieldedKey, ShieldedLeg, Spend, Swap as ShieldedSwap, View as ShieldedView, WayOut,
 };
 use panzk_zkvm::solana_squared::step::stuck::StuckProof;
 use panzk_zkvm::solana_squared::step::child::{ChildLeg, Code, Settles};
@@ -1024,6 +1024,11 @@ pub fn write_vk_desc(w: &mut BinWriter, d: &VkDesc) -> Result<(), String> {
             w.u8(4);
             write_pool_key(w, pk);
         }
+        VkDesc::HidingShielded(key) => {
+            w.u8(33);
+            w.u64(key.asset);
+            w.u64(key.epoch_slots);
+        }
         VkDesc::Shielded(sk) => {
             w.u8(5);
             write_shielded_key(w, sk);
@@ -1102,6 +1107,7 @@ pub fn read_vk_desc(r: &mut BinReader<'_>) -> Option<VkDesc> {
         },
         3 => VkDesc::Step(r.fixed::<50>()?),
         4 => VkDesc::FissionedPool(read_pool_key(r)?),
+        33 => VkDesc::HidingShielded(HidingKey { asset: r.u64()?, epoch_slots: r.u64()? }),
         5 => VkDesc::Shielded(read_shielded_key(r)?),
         6 => VkDesc::PrivateStep(r.fixed::<50>()?),
         23 => VkDesc::Child(Code { tree: r.root()? }),
@@ -1251,6 +1257,10 @@ pub fn write_claim_proof(w: &mut BinWriter, p: &Proof) -> Result<(), String> {
             w.u64(fl.order.until);
             w.fixed(&fl.signature);
             w.u64(fl.paid);
+        }
+        Proof::HidingShielded(leg) => {
+            w.u8(33);
+            w.bytes(&leg.to_bytes());
         }
         Proof::Shielded(sl) => {
             w.u8(5);
@@ -1841,6 +1851,29 @@ pub fn decode_child_leg(b: &[u8]) -> Option<ChildLeg> {
     read_child_leg(&mut r).filter(|_| r.is_empty())
 }
 
+#[test]
+fn hiding_account_wire_keeps_the_clear_tag() {
+    use panzk_zkvm::solana_squared::routed_nullifiers::hiding::routed_note;
+    let clear = ShieldedKey { asset: 7, pool: [3; 50], slack: [0; 2], floor: 1, epoch_slots: 10, out: None };
+    let hidden = clear.hiding().unwrap();
+    for (tag, desc) in [(5, VkDesc::Shielded(clear)), (33, VkDesc::HidingShielded(hidden))] {
+        let mut w = BinWriter::new();
+        write_vk_desc(&mut w, &desc).unwrap();
+        let encoded = w.finish();
+        assert_eq!(encoded[0], tag);
+        let mut r = BinReader::new(&encoded);
+        assert_eq!(read_vk_desc(&mut r), Some(desc));
+        assert!(r.is_empty());
+    }
+    let leg = HidingLeg::Shield { note: routed_note([0; 32], 42, [7; 32], 0, [9; 24]), payer: [11; 4], nonce: 1 };
+    let proof = Proof::HidingShielded(Box::new(leg));
+    let mut encoded = encode_claim_proof(&proof).unwrap();
+    assert_eq!(encoded[0], 33);
+    assert_eq!(encode_claim_proof(&decode_claim_proof(&encoded).unwrap()).unwrap(), encoded);
+    encoded.push(0);
+    assert!(decode_claim_proof(&encoded).is_none());
+}
+
 /// What shows a claim, by itself: as a prover's job has it.
 pub fn encode_claim_proof(p: &Proof) -> Result<Vec<u8>, String> {
     let mut w = BinWriter::new();
@@ -1910,6 +1943,7 @@ pub fn read_claim_proof(r: &mut BinReader<'_>) -> Option<Proof> {
             signature: r.fixed::<64>()?,
             paid: r.u64()?,
         })),
+        33 => Proof::HidingShielded(Box::new(HidingLeg::from_bytes(r.slice(32 << 20)?)?)),
         5 => {
             let key = read_shielded_key(r)?;
             let before = ShieldedView::from_bytes(r.slice(16 << 20)?)?;

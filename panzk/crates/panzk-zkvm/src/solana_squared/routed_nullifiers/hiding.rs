@@ -25,7 +25,7 @@
 //! the circuit ([`Circuit::witness`]).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use dreggference_wire::pool_spend::{QuadStep, quad_node_hash};
 use dreggference_wire::pool5::{DrgPool5Note, pool5_owner_root, pool5_pk_prf};
@@ -138,6 +138,11 @@ impl Circuit {
             let run = include_bytes!("../../../artifacts/routed_nullifiers/routed_spend_l8.slrn");
             Circuit::load(Shape::L8, slbc, run).expect("the emitted circuit")
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn counts(&self) -> (usize, usize, usize, usize, usize) {
+        self.slab.mosaic_cost_counts()
     }
 
     /// The digest a key that names this circuit holds.
@@ -528,7 +533,7 @@ impl RoutedSpend {
             let base = 144 + 2 * 32 * shape.l1() * i;
             Values { now: list(base), next: list(base + 32 * shape.l1()) }
         });
-        Some(RoutedSpend { anchor: at(0), horizon: n(32), asset: at(40), out: n(72), made: [at(80), at(112)], values, proof: SlabCircuitProof::from_bytes(proof)? })
+        Some(RoutedSpend { anchor: at(0), horizon: n(32), asset: at(40), out: n(72), made: [at(80), at(112)], values, proof: SlabCircuitProof::from_wire_bytes(proof).ok()? })
     }
 }
 
@@ -580,6 +585,25 @@ impl Ladder {
 
     pub fn epoch(&self) -> u64 {
         self.cur
+    }
+
+    /// The mutable verifier state, under an account key that pins the shape. The scope
+    /// comes from the ledger and address. Archive data is checked against these roots.
+    pub(crate) fn commitment(&self) -> Hash {
+        let mut data = self.cur.to_le_bytes().to_vec();
+        data.extend(self.closed_before);
+        data.extend(self.closed.root());
+        for (root, next) in &self.open {
+            data.extend(root);
+            data.extend(next.to_le_bytes());
+        }
+        for values in [&self.prev, &self.current] {
+            data.extend((values.len() as u64).to_le_bytes());
+            for value in values {
+                data.extend(value);
+            }
+        }
+        hash32(b"solana-squared.hiding-ladder/v1", &[&data])
     }
 
     /// The root of the table of closed blocks as a spend at horizon `h` names it: of the blocks closed by `h`.
@@ -704,7 +728,8 @@ impl Bucket {
 pub struct Trees {
     shape: Shape,
     cur: u64,
-    trees: BTreeMap<Block, GapTree>,
+    // An account snapshot shares closed blocks. Only an open block can be written.
+    trees: BTreeMap<Block, Arc<GapTree>>,
 }
 
 impl Trees {
@@ -714,7 +739,7 @@ impl Trees {
 
     fn tree(&mut self, b: Block) -> &mut GapTree {
         let depth = self.shape.gap_depth;
-        self.trees.entry(b).or_insert_with(|| GapTree::new(depth))
+        Arc::make_mut(self.trees.entry(b).or_insert_with(|| Arc::new(GapTree::new(depth))))
     }
 
     /// Put the values a spend mined now routes into the open blocks; the witnesses of each input's levels. `None`, and nothing
@@ -722,6 +747,9 @@ impl Trees {
     pub fn insert(&mut self, spend: &RoutedSpend) -> Option<[Vec<GapInsert>; 2]> {
         let (c, cap) = (self.cur, 1usize << self.shape.gap_depth);
         let vals = spend.mined(c)?;
+        if vals.iter().any(|v| v.len() != self.shape.l1()) {
+            return None;
+        }
         for l in 0..self.shape.l1() {
             let (a, b) = (vals[0].get(l)?, vals[1].get(l)?);
             let t = self.tree(Block { level: l as u32, run: c >> l });
@@ -992,6 +1020,11 @@ impl ObliviousHorizonSync {
     /// (public: [`Ladder::table`]). `None` when the table is not of that root.
     pub fn joining(shape: Shape, scope: Hash, epoch: u64, table: Table, table_root: &Hash) -> Option<Self> {
         (table.root() == *table_root).then(|| ObliviousHorizonSync { shape, scope, synced: epoch, table, notes: Vec::new() })
+    }
+
+    /// Reject a wallet for another account before changing which notes it holds.
+    pub(crate) fn belongs_to(&self, shape: Shape, scope: &Hash) -> bool {
+        self.shape == shape && self.scope == *scope
     }
 
     /// The epoch it has every closed block up to.

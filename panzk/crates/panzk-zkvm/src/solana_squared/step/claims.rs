@@ -23,6 +23,7 @@ use super::super::evidence::{
     step_consent, tx_digest,
 };
 use super::super::pq_wallet::{Aggregate, SigClaim};
+use super::super::shielded_amm::hiding::HidingAccounts;
 use super::super::{Account, Backend, Delta, Digest, Key, LegStatement, NATIVE, SvmStatement, solana_key};
 use super::{Moves, Root, StepLeg, Transaction, chain, narrow, record, short, tx_of, wide};
 use crate::checked;
@@ -246,6 +247,10 @@ fn check(v: &Verifier<'_>, solana: Option<&Chain>, claim: &Claim, p: &Proof) -> 
 /// The signatures the stripped legs of a bundle leave to its aggregate, once every claim is shown. While a proof waits for its check that is not known ([`checked::pending`]): a claim that fails then may fail
 /// for want of what the proof admits, and the ones after it are asked all the same, so that whatever waits is found at once.
 pub fn stripped(world: &World, of: &StepChain, claims: &[Claim], proofs: &[Proof]) -> Result<Vec<SigClaim>, String> {
+    collect_claims(world, of, claims, proofs).map(|(left, _)| left)
+}
+
+fn collect_claims(world: &World, of: &StepChain, claims: &[Claim], proofs: &[Proof]) -> Result<(Vec<SigClaim>, HidingAccounts), String> {
     if claims.len() != proofs.len() {
         return Err(format!("{} proofs of {} claims", proofs.len(), claims.len()));
     }
@@ -274,18 +279,31 @@ pub fn stripped(world: &World, of: &StepChain, claims: &[Claim], proofs: &[Proof
         v.orders.settle()?;
     }
     let Stripped::Collect(left) = v.stripped else { unreachable!("a collecting verifier") };
-    Ok(left.into_inner())
+    Ok((left.into_inner(), v.hiding.into_inner()))
 }
 
 /// Check each claim of a batch of `of` by its proof in `bundle` (Lean `Discharge.ok` of all of them).
 pub fn discharge(world: &World, of: &StepChain, claims: &[Claim], bundle: &ClaimBundle) -> Result<(), String> {
-    let left = stripped(world, of, claims, &bundle.proofs)?;
+    check_bundle(world, of, claims, bundle).map(drop)
+}
+
+/// The same checks as [`discharge`], returning the receiver snapshots to retain once
+/// the batch settles. Never export speculative state while any proof is deferred.
+pub fn discharge_and_follow(world: &World, of: &StepChain, claims: &[Claim], bundle: &ClaimBundle) -> Result<HidingAccounts, String> {
+    let after = check_bundle(world, of, claims, bundle)?;
+    checked::none_waits()?;
+    Ok(after)
+}
+
+fn check_bundle(world: &World, of: &StepChain, claims: &[Claim], bundle: &ClaimBundle) -> Result<HidingAccounts, String> {
+    let (left, after) = collect_claims(world, of, claims, &bundle.proofs)?;
     match (&bundle.pq, left.is_empty()) {
         (None, true) => Ok(()),
         (Some(a), false) => a.verify(&world.devices, &left),
         (None, false) => Err("stripped legs and no aggregate".into()),
         (Some(_), true) => Err("an aggregate of no leg".into()),
-    }
+    }?;
+    Ok(after)
 }
 
 /// The verifier key a step ledger names an engine's key by.

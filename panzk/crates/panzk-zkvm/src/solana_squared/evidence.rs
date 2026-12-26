@@ -102,7 +102,7 @@ use super::qwen_gate::{self, GateKey, GateLeg, Opening, Screens};
 use super::private_l3::{self, PrivateLeg};
 use super::scoring_dealer::{DealerKey, ScoringDealerLeg};
 use super::note_box::NoteBox;
-use super::shielded_amm::{ShieldedKey, ShieldedLeg};
+use super::shielded_amm::{HidingKey, HidingLeg, ShieldedKey, ShieldedLeg, hiding::HidingAccounts};
 use super::shielded_dispatch::{CellKey, CellLeg};
 use super::step::claims::{ClaimBundle, discharge};
 use super::step::child::{self, ChildLeg};
@@ -337,6 +337,7 @@ pub enum VkDesc {
     FissionedClmm(ClmmKey),
     FissionedOrderbook(LobKey),
     Shielded(ShieldedKey),
+    HidingShielded(HidingKey),
     /// An account whose lamports go into one note and nowhere else.
     NoteBox,
     Collection(CollectionKey),
@@ -390,6 +391,7 @@ impl VkDesc {
             VkDesc::FissionedClmm(key) => key.digest(),
             VkDesc::FissionedOrderbook(key) => key.digest(),
             VkDesc::Shielded(key) => key.digest(),
+            VkDesc::HidingShielded(key) => key.digest(),
             VkDesc::NoteBox => super::note_box::note_box_digest(),
             VkDesc::Collection(key) => key.digest(),
             VkDesc::PrivateStep(chain) => private_l3::vk_digest(chain),
@@ -430,6 +432,7 @@ impl VkDesc {
             | VkDesc::FissionedClmm(_)
             | VkDesc::FissionedOrderbook(_)
             | VkDesc::Shielded(_)
+            | VkDesc::HidingShielded(_)
             | VkDesc::NoteBox
             | VkDesc::Collection(_)
             | VkDesc::Lane(_)
@@ -561,6 +564,8 @@ pub enum Proof {
     LobMaker(Box<MakerFilled>),
     /// A leg of an account of shielded notes.
     Shielded(Box<ShieldedLeg>),
+    /// An opt-in routed account. Its receiver already holds the public trees.
+    HidingShielded(Box<HidingLeg>),
     /// The leg of a [`NoteBox`], by the note that the same transaction makes.
     NoteBox(NoteBox),
     /// A mint or a move of a collection of generative pieces.
@@ -1506,6 +1511,8 @@ fn images_of(named: impl Iterator<Item = Address>, before: &[AccountInfoSnapshot
 /// What a receiver knows: the instances it may meet, and the circuits admitted for programs.
 #[derive(Default)]
 pub struct World {
+    /// Public snapshots at the start of this batch. Speculative verification leaves them intact.
+    pub hiding: HidingAccounts,
     /// wallet-authority depends on this engine. Register its checker at
     /// the node boundary, failing closed in receivers without that crate.
     pub wallet_authority: Option<fn(&Verifier<'_>, &Root, &Digest, &LegStatement, &[u8]) -> Result<(), String>>,
@@ -1599,6 +1606,8 @@ impl World {
 
 /// The verifiers of one instance's kernel.
 pub struct Verifier<'a> {
+    /// Successive legs in this batch see the preceding verified state.
+    pub(super) hiding: RefCell<HidingAccounts>,
     pub world: &'a World,
     pub form: Form<'a>,
     /// Why the last proof was refused.
@@ -1640,7 +1649,7 @@ impl<'a> Verifier<'a> {
     pub fn of(world: &'a World, form: Form<'a>, stripped: Stripped) -> Self {
         let mut orders = fission::Book::default();
         orders.flow = RefCell::new(world.flow.clone());
-        Verifier { world, form, why: RefCell::default(), stripped, orders }
+        Verifier { hiding: RefCell::new(world.hiding.clone()), world, form, why: RefCell::default(), stripped, orders }
     }
 
     /// A digest of the engine as the ledger names it.
@@ -1987,6 +1996,9 @@ impl Backend<Proof> for Verifier<'_> {
             Proof::LobMaker(m) if self.name(&VkDesc::Signer(m.signer).digest()) == *vk => {
                 self.step_ledger().and_then(|of| self.orders.quoted(&step::wide(&of.instance()), st, m))
             }
+            Proof::HidingShielded(p) => self.step_ledger().and_then(|of| {
+                self.hiding.borrow_mut().verify(of, vk, st, p)
+            }),
             Proof::Shielded(p) if self.name(&p.key.digest()) == *vk => {
                 self.step_ledger().and_then(|of| super::note_box::verify_shield(p, &of.instance(), st, &self.orders, of.profile))
             }
