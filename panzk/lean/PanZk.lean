@@ -516,3 +516,9 @@ import PanZk.Zkvm.DispatchCircuit
 import PanZk.Zkvm.ShieldedDispatch
 import PanZk.Zkvm.BasketStores
 import PanZk.Zkvm.MosaicVkRegistry
+import PanZk.Zkvm.AccountableLivenessAndTakeover
+import PanZk.Zkvm.EpochKeyReplenishment
+import PanZk.Zkvm.FlowShareCheck
+import PanZk.Zkvm.NoStarvationClearing
+import PanZk.Zkvm.AutopoieticVenue
+import PanZk.ZkLean.AgileVerifierShards

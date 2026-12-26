@@ -7,9 +7,10 @@ import PanZk.Zkvm.CommitteeSeats
 
 A sealed order is under a ticket, and a ticket is used once (`SlotEncryption`, section 3). The tickets come in slabs: a
 slab is each member's keys of so many tickets, made of the secret that the member has for one epoch, and named by the
-root that the member signs (`Registration`). With the root of its ticket keys a member signs its share of the key that
-orders of the flow curve are encrypted to. A batch brings the registrations into the state, and a slab that every seat
-of its epoch has registered is whole: the sequencer gives tickets of whole slabs alone.
+root that the member signs (`Registration`). A batch brings the registrations into the state, and a slab that every seat
+of its epoch has registered is whole: the sequencer gives tickets of whole slabs alone. A registration here also has
+a share of the key that orders of the flow curve are encrypted to; the node registers the root of the ticket keys, and
+the flow key stays the manifest's until its members deal another.
 
 Three things are stated, for a committee of any numbers.
 
@@ -29,7 +30,7 @@ Three things are stated, for a committee of any numbers.
    and one for a seat and slab. `unauthorized_staker_registration_rejected` is a staker without a seat, and what its
    roots would open.
 
-Rust: `solana-squared-node`, `tickets` and `book::Seats`.
+Rust: `solana-squared-node`, `tickets` (`SlabKeys`, `Stock`, `Keys::forget`) and `book::Seats` (`wanted`, `take_slabs`).
 -/
 
 namespace PanZk.Zkvm.EpochKeyReplenishment

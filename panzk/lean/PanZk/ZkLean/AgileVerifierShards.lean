@@ -1,0 +1,311 @@
+-- SPDX-License-Identifier: AGPL-3.0-or-later
+import PanZk.ZkLean.AgileVerifierConsistency
+import PanZk.ZkLean.KernelLow
+import PanZk.ZkLean.ClosureNbeAndPropErasure
+import PanZk.ZkLean.SharedCert
+import PanZk.ZkLean.ShardedProof
+import PanZk.ZkLean.ReflectiveTacticBooks
+
+/-!
+# `PanZk.ZkLean.AgileVerifierShards` — sharded proofs, proof erasure, and shared prefixes for `AgileVerifier`
+
+Connects the proof-compression and composition theorems of `PanZk.ZkLean` directly to the agile
+verifier statements over `AgileVerifierEnv.env`:
+
+* **`agileShards_lowTyped_sound`** and **`agileShards_inhabited_sound`**: an acyclic DAG of closed
+  proposition shards linked by non-dependent implication (`A₁ → … → Aₙ → G`), where each parent
+  exports only `InhabitedProp` (proof-object erasure, M1) or `LowTyped` (`Below 3` sorts), proves
+  every goal in the DAG over `AgileVerifierEnv.env` — and hence makes Lean's actual
+  `AdmitsVerifier`, `CagedVerifier`, `Refines`, `Migrates`, and `ParetoEquiv` statements true
+  (`agileShards_admits_true`, `agileShards_caged_true`, `agileShards_refines_true`,
+  `agileShards_migrates_true`, `agileShards_pareto_true`).
+* **`linkBatch?_sound_and_budget`**: advancing one `SharedCert.Prefix` via `SharedCert.link?`
+  reuses every shared prefix slot across multiple goals without increasing cost and discharges all
+  goals simultaneously.
+* **`m6_abstractAt_shortcircuit`** and **`m4_sortEq_of_swar128`**: connect 64-bit `fvarBloom`
+  (`M6`) and 128-bit SWAR level normalization (`M4`) directly into `LowEq` / kernel rules.
+* **`reflectiveCutTable_of_tactic`**: lifts any sound reflective tactic checker (LRAT/Farkas/PAC/CC)
+  whose conclusion bridges to a closed `HasType` witness into a `ProofCompiler.ReflectionCutTable`.
+-/
+
+namespace PanZk.ZkLean.AgileVerifierShards
+
+open PanZk.ZkLean
+open PanZk.ZkLean.AgileVerifierEnv
+open PanZk.ZkLean.AgileVerifierConsistency
+open PanZk.ZkLean.ClosureNbeAndPropErasure
+open PanZk.ZkLean.ProofCompiler
+open PanZk.ZkLean.SharedCert
+open PanZk.ZkLean.NextSizeUpgrade (arrows Shard Linked arrows_closed)
+open PanZk.ZkLean.VaultFloor (Bits)
+open PanZk.ZkLean.AgileVerifier
+  (Tm Fm Code Tms Ports Lbls AdmitsVerifier CagedVerifier Refines Migrates ParetoEquiv)
+
+set_option autoImplicit false
+
+/-! ## 1. Sharded `LowTyped` & `InhabitedProp` Composition over Arbitrary Environments -/
+
+/-- Closed `LowTyped` (`Below 3`) inhabitation over any environment `env`. -/
+def LowProved (env : Env) (G : Expr) : Prop :=
+  ∃ pf, LowTyped ⟨env, []⟩ [] pf G
+
+theorem LowProved.cut {env : Env} {A G : Expr} (hG : G.bvarRange = 0)
+    (h : LowProved env (.forallE A G)) (hA : LowProved env A) : LowProved env G := by
+  obtain ⟨f, hf⟩ := h
+  obtain ⟨a, ha⟩ := hA
+  have happ : LowTyped ⟨env, []⟩ [] (.app f a) (Expr.inst1 G a) := EqIn.app hf ha
+  rw [show Expr.inst1 G a = G from Expr.instAt_of_range_le G 0 a (by omega)] at happ
+  exact ⟨.app f a, happ⟩
+
+theorem lowArrows_cut {env : Env} {G : Expr} (hG : G.bvarRange = 0) :
+    ∀ {As : List Expr}, (∀ A ∈ As, A.bvarRange = 0) →
+      LowProved env (arrows As G) → (∀ A ∈ As, LowProved env A) → LowProved env G
+  | [], _, h, _ => h
+  | _ :: _, hclo, h, hk =>
+    lowArrows_cut hG (fun B hB => hclo B (List.mem_cons_of_mem _ hB))
+      (h.cut (arrows_closed hG fun B hB => hclo B (List.mem_cons_of_mem _ hB))
+        (hk _ List.mem_cons_self))
+      (fun B hB => hk B (List.mem_cons_of_mem _ hB))
+
+/-- **Acyclic `LowTyped` shard composition (`agileShards_lowTyped_sound`):**
+If each shard in an acyclic DAG proves `A₁ → … → Aₙ → G` in `LowTyped ⟨env, []⟩ []` using only
+earlier shard goals, then every shard's goal is `LowProved env`. -/
+theorem agileShards_lowTyped_sound {env : Env} :
+    ∀ {ss : List Shard} {done : List Expr},
+      (∀ A ∈ done, LowProved env A) →
+      Linked done ss →
+      (∀ s ∈ ss, LowProved env s.stmt) →
+      ∀ s ∈ ss, LowProved env s.goal
+  | [], _, _, _, _ => by simp
+  | s :: ss, done, hd, hl, hp => by
+    have hs : LowProved env s.goal :=
+      lowArrows_cut hl.2.1 hl.2.2.1 (hp s List.mem_cons_self) fun A hA => hd A (hl.1 A hA)
+    intro t ht
+    rcases List.mem_cons.1 ht with rfl | ht
+    · exact hs
+    · refine agileShards_lowTyped_sound (done := s.goal :: done) (fun A hA => ?_) hl.2.2.2
+        (fun u hu => hp u (List.mem_cons_of_mem _ hu)) t ht
+      rcases List.mem_cons.1 hA with rfl | hA
+      · exact hs
+      · exact hd A hA
+
+/-- Discharge a chain of closed `Prop` imports (`InhabitedProp`, M1 proof-object erasure) against
+any `HasType T [] f (arrows As G)`. -/
+theorem inhabitedArrows_cut {T : TCtx} {G : Expr} (hG : G.bvarRange = 0)
+    (hGsort : HasType T [] G (.sort .zero)) :
+    ∀ {As : List Expr}, (∀ A ∈ As, A.bvarRange = 0) →
+      (∃ pf, HasType T [] pf (arrows As G)) →
+      (∀ A ∈ As, InhabitedProp T [] A) →
+      InhabitedProp T [] G
+  | [], _, ⟨pf, hpf⟩, _ => ⟨hGsort, ⟨⟨pf, hpf⟩⟩⟩
+  | A :: As, hclo, ⟨f, hf⟩, hk => by
+    have hAsClosed : ∀ B ∈ As, B.bvarRange = 0 := fun B hB => hclo B (List.mem_cons_of_mem _ hB)
+    have hRestClosed : (arrows As G).bvarRange = 0 := arrows_closed hG hAsClosed
+    rcases hk A List.mem_cons_self with ⟨_, ⟨⟨a, ha⟩⟩⟩
+    have happ : HasType T [] (.app f a) (arrows As G) := by
+      have h0 := HasType.app hf ha
+      rwa [show Expr.inst1 (arrows As G) a = arrows As G from Expr.instAt_of_range_le (arrows As G) 0 a (by omega)] at h0
+    exact inhabitedArrows_cut hG hGsort hAsClosed ⟨.app f a, happ⟩
+      (fun B hB => hk B (List.mem_cons_of_mem _ hB))
+
+/-- **Acyclic M1 `InhabitedProp` shard composition (`agileShards_inhabited_sound`):**
+Every shard exports only `InhabitedProp` (zero proof-object ASTs across shard boundaries); if every
+shard goal is a `Prop` and every shard proves `arrows s.uses s.goal`, every goal is `InhabitedProp`. -/
+theorem agileShards_inhabited_sound {T : TCtx} :
+    ∀ {ss : List Shard} {done : List Expr},
+      (∀ A ∈ done, InhabitedProp T [] A) →
+      Linked done ss →
+      (∀ s ∈ ss, HasType T [] s.goal (.sort .zero) ∧ InhabitedProp T [] s.stmt) →
+      ∀ s ∈ ss, InhabitedProp T [] s.goal
+  | [], _, _, _, _ => by simp
+  | s :: ss, done, hd, hl, hp => by
+    have hsPair := hp s List.mem_cons_self
+    have hs : InhabitedProp T [] s.goal := by
+      rcases hsPair.2 with ⟨_, ⟨⟨pf, hpf⟩⟩⟩
+      exact inhabitedArrows_cut hl.2.1 hsPair.1 hl.2.2.1 ⟨pf, hpf⟩ fun A hA => hd A (hl.1 A hA)
+    intro t ht
+    rcases List.mem_cons.1 ht with rfl | ht
+    · exact hs
+    · refine agileShards_inhabited_sound (done := s.goal :: done) (fun A hA => ?_) hl.2.2.2
+        (fun u hu => hp u (List.mem_cons_of_mem _ hu)) t ht
+      rcases List.mem_cons.1 hA with rfl | hA
+      · exact hs
+      · exact hd A hA
+
+/-! ## 2. End-to-End Sharded Soundness for All Five `AgileVerifier` Statements -/
+
+private theorem lowProved_to_below3 {G : Expr} (h : LowProved AgileVerifierEnv.env G) :
+    ∃ pf, EqIn (PanZk.ZkLean.KernelConsistency.Below 3) ⟨AgileVerifierEnv.env, []⟩ [] pf pf G :=
+  h
+
+/-- A sharded `LowTyped` DAG over `AgileVerifierEnv.env` concluding `goalE` implies Lean's
+`AdmitsVerifier`. -/
+theorem agileShards_admits_true
+    {ports : Ports} {exit : Nat} {permitted : Lbls} {code : Code} {vk : Tms}
+    {rounds : Nat} {bound : Bits} {com : Tm} {view : Tms} {inv : Fm} {labels : Lbls}
+    {ss : List Shard} {s : Shard}
+    (hl : Linked [] ss)
+    (hp : ∀ t ∈ ss, LowProved AgileVerifierEnv.env t.stmt)
+    (hs : s ∈ ss)
+    (hg : s.goal = goalE ports exit permitted code vk rounds bound com view inv labels) :
+    AdmitsVerifier ports exit permitted code vk rounds bound com view inv labels := by
+  have hlow := agileShards_lowTyped_sound (env := AgileVerifierEnv.env) (by simp) hl hp s hs
+  rw [hg] at hlow
+  obtain ⟨pf, hpf⟩ := lowProved_to_below3 hlow
+  exact agile_admits_consistent_below_three hpf
+
+theorem agileShards_caged_true
+    {ports : Ports} {permitted : Lbls} {code : Code} {vk : Tms}
+    {rounds : Nat} {bound : Bits} {com : Tm} {view : Tms} {inv : Fm} {labels : Lbls}
+    {ss : List Shard} {s : Shard}
+    (hl : Linked [] ss)
+    (hp : ∀ t ∈ ss, LowProved AgileVerifierEnv.env t.stmt)
+    (hs : s ∈ ss)
+    (hg : s.goal = goalCagedE ports permitted code vk rounds bound com view inv labels) :
+    CagedVerifier ports permitted code vk rounds bound com view inv labels := by
+  have hlow := agileShards_lowTyped_sound (env := AgileVerifierEnv.env) (by simp) hl hp s hs
+  rw [hg] at hlow
+  obtain ⟨pf, hpf⟩ := lowProved_to_below3 hlow
+  exact agile_caged_below_three hpf
+
+theorem agileShards_refines_true
+    {code : Code} {vk : Tms} {rounds : Nat} {bound : Bits} {spec : Code}
+    {ss : List Shard} {s : Shard}
+    (hl : Linked [] ss)
+    (hp : ∀ t ∈ ss, LowProved AgileVerifierEnv.env t.stmt)
+    (hs : s ∈ ss)
+    (hg : s.goal = goalRefinesE code vk rounds bound spec) :
+    Refines code vk rounds bound spec := by
+  have hlow := agileShards_lowTyped_sound (env := AgileVerifierEnv.env) (by simp) hl hp s hs
+  rw [hg] at hlow
+  obtain ⟨pf, hpf⟩ := lowProved_to_below3 hlow
+  exact agile_refines_below_three hpf
+
+theorem agileShards_migrates_true
+    {code : Code} {vk : Tms} {rounds : Nat} {bound : Bits}
+    {com : Tm} {view : Tms} {inv : Fm} {com' : Tm} {view' : Tms} {inv' : Fm}
+    {ss : List Shard} {s : Shard}
+    (hl : Linked [] ss)
+    (hp : ∀ t ∈ ss, LowProved AgileVerifierEnv.env t.stmt)
+    (hs : s ∈ ss)
+    (hg : s.goal = goalMigratesE code vk rounds bound com view inv com' view' inv') :
+    Migrates code vk rounds bound com view inv com' view' inv' := by
+  have hlow := agileShards_lowTyped_sound (env := AgileVerifierEnv.env) (by simp) hl hp s hs
+  rw [hg] at hlow
+  obtain ⟨pf, hpf⟩ := lowProved_to_below3 hlow
+  exact agile_migrates_below_three hpf
+
+theorem agileShards_pareto_true
+    {ports : Ports} {code : Code} {vk : Tms} {com : Tm} {view : Tms} {inv : Fm}
+    {code' : Code} {vk' : Tms} {com' : Tm} {view' : Tms} {inv' : Fm}
+    {to nxt wit back nxt' wit' : Tms}
+    {ss : List Shard} {s : Shard}
+    (hl : Linked [] ss)
+    (hp : ∀ t ∈ ss, LowProved AgileVerifierEnv.env t.stmt)
+    (hs : s ∈ ss)
+    (hg : s.goal = goalParetoE ports code vk com view inv code' vk' com' view' inv' to nxt wit back nxt' wit') :
+    ParetoEquiv ports code vk com view inv code' vk' com' view' inv' to nxt wit back nxt' wit' := by
+  have hlow := agileShards_lowTyped_sound (env := AgileVerifierEnv.env) (by simp) hl hp s hs
+  rw [hg] at hlow
+  obtain ⟨pf, hpf⟩ := lowProved_to_below3 hlow
+  exact agile_pareto_below_three hpf
+
+/-! ## 3. `SharedCert.Prefix` Multi-Certificate Batch Linking & Cost Non-Increase -/
+
+/-- Advance a `SharedCert.Prefix` across a list of `(CompiledCert, goal)` pairs via `SharedCert.link?`,
+returning the final prefix, every root index, and the total incremental suffix cost. -/
+def linkBatch? {T : TCtx} {cuts : ReflectionCutTable T} :
+    Prefix T cuts → List (CompiledCert × Expr) → Option (Prefix T cuts × List Nat × Nat)
+  | p, [] => some (p, [], 0)
+  | p, (D, g) :: rest => do
+    let ext ← SharedCert.link? p D g
+    let (pFinal, roots, restCost) ← linkBatch? ext.next rest
+    some (pFinal, ext.suffix.rootNode :: roots, compiledCertCost ext.suffix + restCost)
+
+/-- Linking a batch of agile certificates through one `SharedCert.Prefix` discharges every goal
+simultaneously and never exceeds the sum of standalone certificate costs. -/
+theorem linkBatch?_sound_and_budget {T : TCtx} {cuts : ReflectionCutTable T} :
+    ∀ (p : Prefix T cuts) (items : List (CompiledCert × Expr))
+      (pFinal : Prefix T cuts) (roots : List Nat) (totCost : Nat),
+      linkBatch? p items = some (pFinal, roots, totCost) →
+      (∀ i < p.slots.length, pFinal.slots[i]? = p.slots[i]?) ∧
+      totCost ≤ (items.map fun x => compiledCertCost x.1).sum ∧
+      ∀ item ∈ items, ∃ pf, HasType T [] pf item.2
+  | p, [], pFinal, roots, totCost, h => by
+    simp only [linkBatch?, Option.some.injEq, Prod.mk.injEq] at h
+    rcases h with ⟨rfl, rfl, rfl⟩
+    exact ⟨fun _ _ => rfl, Nat.le_refl 0, fun _ hm => nomatch hm⟩
+  | p, (D, g) :: rest, pFinal, roots, totCost, h => by
+    simp only [linkBatch?, Option.bind_eq_bind, Option.bind_eq_some_iff] at h
+    obtain ⟨ext, hext, ⟨pF, rRest, cRest⟩, hrest, hret⟩ := h
+    simp only [Option.some.injEq, Prod.mk.injEq] at hret
+    rcases hret with ⟨rfl, rfl, rfl⟩
+    obtain ⟨hkeepRest, hbudRest, hgoalsRest⟩ := linkBatch?_sound_and_budget ext.next rest pF rRest cRest hrest
+    refine ⟨fun i hi => ?_, ?_, fun item hmem => ?_⟩
+    · have h1 := SharedCert.retained ext.replay i hi
+      have hlen : p.slots.length ≤ ext.next.slots.length := by
+        have := (evalCompiledSteps_prefix T cuts _ _ _ (SharedCert.evaluated ext.replay)).1
+        omega
+      rw [hkeepRest i (Nat.lt_of_lt_of_le hi hlen), h1]
+    · simp only [List.map_cons, List.sum_cons]
+      have hb := ext.budget
+      omega
+    · rcases List.mem_cons.1 hmem with rfl | hmem
+      · exact ext.sound
+      · exact hgoalsRest item hmem
+
+/-! ## 4. Direct M6 (`fvarBloom`), M4 (`Swar128`), and `ReflectiveTacticBooks` Kernel Bridges -/
+
+/-- M6 (`fvarBloom`) `O(1)` abstraction bypass for `LowTyped` / `HasType` `lam`/`forallE` rules. -/
+theorem m6_abstractAt_shortcircuit {e : Expr} {x depth : Nat}
+    (h : (fvarBloom e &&& fvarBitMask x) = 0#64) :
+    Expr.abstractAt x depth e = e :=
+  fvarBloom_zero_implies_not_free (by simpa [fvarBitMask] using h)
+
+/-- M4 (`Swar128`) 2-word `SortEq` derivation in `LowEq`. -/
+theorem m4_sortEq_of_swar128 {T : TCtx} {Γ : LCtx} {l₁ l₂ : Level} {ty : Expr}
+    (hp₁ : l₁.paramsIn [0, 1, 2] = true)
+    (hp₂ : l₂.paramsIn [0, 1, 2] = true)
+    (hb₁ : l₁.eval (fun _ => 1) < 64)
+    (hb₂ : l₂.eval (fun _ => 1) < 64)
+    (hsw : swar128OfLevel l₁ = swar128OfLevel l₂)
+    (hvp : l₂.paramsIn T.lps = true)
+    (ht  : LowTyped T Γ (.sort l₁) ty) :
+    LowEq T Γ (.sort l₁) (.sort l₂) ty :=
+  LowEq.sortEq ((level_equiv_iff_swar128_eq hp₁ hp₂ hb₁ hb₂).2 hsw) hvp ht
+
+/-- Lift any verified reflective tactic family (e.g. `ReflectiveTacticBooks` `R_lrat_rup`,
+`R_farkas_lia`, `R_pac_grobner`, `R_cc_node`) into a `ProofCompiler.ReflectionCutTable`. -/
+def reflectiveCutTable_of_tactic (env : TCtx)
+    (decode : Expr → Nat → Option PanZk.ZkLean.ReflectiveTacticBooks.TacticProblem)
+    (check : PanZk.ZkLean.ReflectiveTacticBooks.TacticProblem → Nat → Bool)
+    (hCheck : ∀ prob cert, check prob cert = true → prob.Holds)
+    (hLift : ∀ Q cert prob, decode Q cert = some prob → prob.Holds → ∃ pf, HasType env [] pf Q)
+    (extract : Expr → Option Nat) :
+    ReflectionCutTable env where
+  fastCheck Q cert :=
+    match decode Q cert with
+    | some prob => check prob cert
+    | none => false
+  extractCert? := extract
+  hSound Q cert h := by
+    cases hd : decode Q cert with
+    | none => simp [hd] at h
+    | some prob =>
+      simp only [hd] at h
+      exact hLift Q cert prob hd (hCheck prob cert h)
+
+#assert_std_axioms
+  agileShards_lowTyped_sound
+  agileShards_inhabited_sound
+  agileShards_admits_true
+  agileShards_caged_true
+  agileShards_refines_true
+  agileShards_migrates_true
+  agileShards_pareto_true
+  linkBatch?_sound_and_budget
+  m6_abstractAt_shortcircuit
+  m4_sortEq_of_swar128
+  reflectiveCutTable_of_tactic
+
+end PanZk.ZkLean.AgileVerifierShards
