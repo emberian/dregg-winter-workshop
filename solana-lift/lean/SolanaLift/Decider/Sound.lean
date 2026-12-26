@@ -1434,8 +1434,11 @@ def frameWeight (i : Nat) : K192 :=
 
 /-- Test fixture. Row zero uses every frame word. The remaining rows test
 chained witness values with public words 4, 8 and 12. This example admits
-a witness for every frame. It does not check a ledger transition. -/
-def canonicalSettlementDemoCircuit : DeciderCircuit where
+a witness for every frame. It does not check a ledger transition, and no four rows do:
+of 32 free witness words they ask four quadratic equations. A vault settles by the
+last proof of a custody run (`SolanaLift.Whole.VaultReceipt`), and the node refuses
+this program as a network's verifier. -/
+def frameFixtureCircuit : DeciderCircuit where
   mA := (List.range 256).map fun idx =>
     let g := idx % 4
     let u := idx / 4
@@ -1465,9 +1468,9 @@ def canonicalSettlementDemoCircuit : DeciderCircuit where
   lenC := List.length_map .. |>.trans (List.length_range (n := 256))
   lenD := List.length_map .. |>.trans (List.length_range (n := 256))
 
-/-- Synthesize a canonical satisfying 32-element `K192` witness `w` for `canonicalSettlementDemoCircuit`
+/-- A witness of 32 elements for `frameFixtureCircuit`
 on any 256-byte `RootPublicFrame`. -/
-def synthesizeCanonicalWitness (frame : List UInt8) : List K192 :=
+def frameFixtureWitness (frame : List UInt8) : List K192 :=
   let xPub := framePubTable frame
   let frameLin := (List.range 32).foldl
     (fun acc i => add acc (mul (frameWeight i) (xPub.getD i zero)))
@@ -1492,20 +1495,20 @@ def sampleRootPublicFrame : List UInt8 :=
 theorem sampleRootPublicFrame_length : sampleRootPublicFrame.length = frameBytes := by
   decide +kernel
 
-/-- **Inhabited Circuit Satisfaction Witness (`canonicalSettlementDemoCircuit_sat_sample`)**:
-`synthesizeCanonicalWitness sampleRootPublicFrame` satisfies `canonicalSettlementDemoCircuit` on
-`sampleRootPublicFrame`! -/
-theorem canonicalSettlementDemoCircuit_sat_sample :
-    circuitSatisfied canonicalSettlementDemoCircuit sampleRootPublicFrame
-      (synthesizeCanonicalWitness sampleRootPublicFrame) := by
-  show checkCircuitSatisfied canonicalSettlementDemoCircuit sampleRootPublicFrame
-    (synthesizeCanonicalWitness sampleRootPublicFrame) = true
+/-- A frame and a witness that the fixture takes:
+`frameFixtureWitness sampleRootPublicFrame` satisfies `frameFixtureCircuit` on
+`sampleRootPublicFrame`. -/
+theorem frameFixtureCircuit_sat_sample :
+    circuitSatisfied frameFixtureCircuit sampleRootPublicFrame
+      (frameFixtureWitness sampleRootPublicFrame) := by
+  show checkCircuitSatisfied frameFixtureCircuit sampleRootPublicFrame
+    (frameFixtureWitness sampleRootPublicFrame) = true
   decide +kernel
 
 /-- Row zero has constant one and both B and C vanish on the zero witness. -/
 #tooth decider_zero_witness_forgery_impossible_tooth :
     ∀ (frame : List UInt8),
-      ¬ circuitSatisfied canonicalSettlementDemoCircuit frame (List.replicate 32 zero) := by
+      ¬ circuitSatisfied frameFixtureCircuit frame (List.replicate 32 zero) := by
   intro frame hSat
   unfold circuitSatisfied checkCircuitSatisfied at hSat
   simp only [Bool.and_eq_true, beq_iff_eq, List.all_eq_true, List.mem_range,
@@ -1535,11 +1538,11 @@ theorem canonicalSettlementDemoCircuit_sat_sample :
             show (zero :: y :: interleaveTables (List.replicate m zero) tl).getD (2 * i' + 2) zero = zero
             exact ih tl hYL i' (by omega)
     exact gen 32 xs hXLen
-  have hB0 : evalGateLin canonicalSettlementDemoCircuit.mB
+  have hB0 : evalGateLin frameFixtureCircuit.mB
       (interleaveTables (List.replicate 32 zero) (framePubTable frame)) 0 = zero := by
     unfold evalGateLin
     have hTerms : ∀ u ∈ List.range 64,
-        mul (canonicalSettlementDemoCircuit.mB.getD (0 + 4 * u) zero)
+        mul (frameFixtureCircuit.mB.getD (0 + 4 * u) zero)
             ((interleaveTables (List.replicate 32 zero) (framePubTable frame)).getD u zero) = zero := by
       intro u hu
       have huLt : u < 64 := List.mem_range.mp hu
@@ -1548,16 +1551,16 @@ theorem canonicalSettlementDemoCircuit_sat_sample :
         have hz2 := hZEven 1 (by decide)
         simp only [Nat.mul_one] at hz2
         rw [hz2, LawfulCommRing.mul_zero]
-      · have hM0 : canonicalSettlementDemoCircuit.mB.getD (0 + 4 * u) zero = zero := by
-          unfold canonicalSettlementDemoCircuit
+      · have hM0 : frameFixtureCircuit.mB.getD (0 + 4 * u) zero = zero := by
+          unfold frameFixtureCircuit
           rw [List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_range (by omega)]
           simp [Nat.mul_mod_right, show (4 * u) / 4 = u by omega, hu2]
         rw [hM0, zero_mul]
     clear hZEven hG0 hGates hFLen
     generalize interleaveTables (List.replicate 32 zero) (framePubTable frame) = z at hTerms
     have fold_zero : ∀ (l : List Nat),
-        (∀ u ∈ l, mul (canonicalSettlementDemoCircuit.mB.getD (0 + 4 * u) zero) (z.getD u zero) = zero) →
-        l.foldl (fun acc u => add acc (mul (canonicalSettlementDemoCircuit.mB.getD (0 + 4 * u) zero) (z.getD u zero))) zero = zero := by
+        (∀ u ∈ l, mul (frameFixtureCircuit.mB.getD (0 + 4 * u) zero) (z.getD u zero) = zero) →
+        l.foldl (fun acc u => add acc (mul (frameFixtureCircuit.mB.getD (0 + 4 * u) zero) (z.getD u zero))) zero = zero := by
       intro l hl
       induction l with
       | nil => rfl
@@ -1565,11 +1568,11 @@ theorem canonicalSettlementDemoCircuit_sat_sample :
         simp only [List.foldl_cons, hl x List.mem_cons_self, add_zero]
         exact ih (fun u hu => hl u (List.mem_cons_of_mem _ hu))
     exact fold_zero (List.range 64) hTerms
-  have hC0 : evalGateLin canonicalSettlementDemoCircuit.mC
+  have hC0 : evalGateLin frameFixtureCircuit.mC
       (interleaveTables (List.replicate 32 zero) (framePubTable frame)) 0 = zero := by
     unfold evalGateLin
     have hTerms : ∀ u ∈ List.range 64,
-        mul (canonicalSettlementDemoCircuit.mC.getD (0 + 4 * u) zero)
+        mul (frameFixtureCircuit.mC.getD (0 + 4 * u) zero)
             ((interleaveTables (List.replicate 32 zero) (framePubTable frame)).getD u zero) = zero := by
       intro u hu
       have huLt : u < 64 := List.mem_range.mp hu
@@ -1577,16 +1580,16 @@ theorem canonicalSettlementDemoCircuit_sat_sample :
       · subst hu4
         have hz4 := hZEven 2 (by decide)
         rw [hz4, LawfulCommRing.mul_zero]
-      · have hM0 : canonicalSettlementDemoCircuit.mC.getD (0 + 4 * u) zero = zero := by
-          unfold canonicalSettlementDemoCircuit
+      · have hM0 : frameFixtureCircuit.mC.getD (0 + 4 * u) zero = zero := by
+          unfold frameFixtureCircuit
           rw [List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_range (by omega)]
           simp [Nat.mul_mod_right, show (4 * u) / 4 = u by omega, hu4]
         rw [hM0, zero_mul]
     clear hZEven hG0 hGates hFLen hB0
     generalize interleaveTables (List.replicate 32 zero) (framePubTable frame) = z at hTerms
     have fold_zero : ∀ (l : List Nat),
-        (∀ u ∈ l, mul (canonicalSettlementDemoCircuit.mC.getD (0 + 4 * u) zero) (z.getD u zero) = zero) →
-        l.foldl (fun acc u => add acc (mul (canonicalSettlementDemoCircuit.mC.getD (0 + 4 * u) zero) (z.getD u zero))) zero = zero := by
+        (∀ u ∈ l, mul (frameFixtureCircuit.mC.getD (0 + 4 * u) zero) (z.getD u zero) = zero) →
+        l.foldl (fun acc u => add acc (mul (frameFixtureCircuit.mC.getD (0 + 4 * u) zero) (z.getD u zero))) zero = zero := by
       intro l hl
       induction l with
       | nil => rfl
@@ -1594,7 +1597,7 @@ theorem canonicalSettlementDemoCircuit_sat_sample :
         simp only [List.foldl_cons, hl x List.mem_cons_self, add_zero]
         exact ih (fun u hu => hl u (List.mem_cons_of_mem _ hu))
     exact fold_zero (List.range 64) hTerms
-  have hK0 : evalGateConst canonicalSettlementDemoCircuit.mD 0 = one := by
+  have hK0 : evalGateConst frameFixtureCircuit.mD 0 = one := by
     decide +kernel
   unfold gateDefect at hG0
   rw [hB0, hC0, hK0, LawfulCommRing.mul_zero, zero_add, zero_add] at hG0
@@ -1752,7 +1755,7 @@ theorem buildDecidedStateAccount_valid {proofPubkey openerPubkey payload : List 
   replay_satisfied_or_opening_wrong_or_coincidence
   decider_sound_binds_frame_and_mosvk
   decider_unsatisfied_opening_rejected_tooth
-  canonicalSettlementDemoCircuit_sat_sample
+  frameFixtureCircuit_sat_sample
   decider_zero_witness_forgery_impossible_tooth
   decider_half_cranked_rejected_tooth
   decider_nonzero_guard_rejected_tooth
