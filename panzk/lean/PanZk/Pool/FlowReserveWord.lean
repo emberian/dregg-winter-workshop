@@ -72,6 +72,45 @@ def settleNet (demand supply price size : Nat) (res : Nat × Nat)
       else (settleWord (n * price) res.1 paid).map (·, res.2)
   else none
 
+/-- A successful crossing keeps both counters in range. In the paid
+asset the reserve has exactly the shortfall or surplus, and the other
+asset is untouched. The quote and the debit use the same reserve. -/
+theorem settleNet_counters {d s price size : Nat} {res out : Nat × Nat} {payment : Option Nat}
+    (money : res.1 < 2 ^ 64) (goods : res.2 < 2 ^ 64)
+    (ok : settleNet d s price size res payment = some out) :
+    out.1 < 2 ^ 64 ∧ out.2 < 2 ^ 64 ∧
+    ((d = s ∧ payment = none ∧ out = res) ∨
+      ∃ paid, payment = some paid ∧
+        ((s < d ∧ out.1 = res.1 ∧ res.2 + paid = (d - s) * size + out.2 ∧
+            (res.2 - out.2) * parts ≤ (d - s) * size * reserveParts) ∨
+         (d < s ∧ out.2 = res.2 ∧ res.1 + paid = (s - d) * price + out.1 ∧
+            (res.1 - out.1) * parts ≤ (s - d) * price * reserveParts))) := by
+  dsimp only [settleNet] at ok
+  split at ok
+  · by_cases same : d = s
+    · rw [ite_eq_left same] at ok
+      cases payment with
+      | none =>
+        have e : res = out := Option.some.inj ok
+        subst out
+        exact ⟨money, goods, .inl ⟨same, rfl, rfl⟩⟩
+      | some p => cases ok
+    rw [ite_eq_right same] at ok
+    cases payment with
+    | none => cases ok
+    | some paid =>
+      dsimp only [Option.bind] at ok
+      by_cases buy : s < d
+      · rw [ite_eq_left buy, Nat.sub_eq_zero_of_le (Nat.le_of_lt buy), Nat.add_zero] at ok
+        obtain ⟨z, done, rfl⟩ := Option.map_eq_some_iff.mp ok
+        obtain ⟨eq, bound, small⟩ := settleWord_conserves goods done
+        exact ⟨money, small, .inr ⟨paid, rfl, .inl ⟨buy, rfl, eq, bound⟩⟩⟩
+      · rw [ite_eq_right buy, Nat.sub_eq_zero_of_le (Nat.le_of_not_gt buy), Nat.zero_add] at ok
+        obtain ⟨z, done, rfl⟩ := Option.map_eq_some_iff.mp ok
+        obtain ⟨eq, bound, small⟩ := settleWord_conserves money done
+        exact ⟨small, goods, .inr ⟨paid, rfl, .inr ⟨by omega, rfl, eq, bound⟩⟩⟩
+  · cases ok
+
 def settleHybrid (b : Hybrid) (c : Clear) (t : Fin 128) (res : Nat × Nat)
     (payment : Option Nat) : Option (Nat × Nat) :=
   settleNet (boughtOf b.sums t c.kBuy.toNat) (soldOf b.sums t c.kSell.toNat)
@@ -103,6 +142,6 @@ overflows. The last unit of cover can be drawn but no more. -/
 
 #assert_std_axioms cover_bound asked_pos settle_conserves settle_gives_le
   bought_crossing_conserves sold_crossing_conserves best_le best_first
-  settleWord_iff settleWord_conserves settleHybrid_perm tooth_reserve_carry tooth_crossing_direction
+  settleWord_iff settleWord_conserves settleNet_counters settleHybrid_perm tooth_reserve_carry tooth_crossing_direction
 
 end PanZk.Pool.FlowReserve
