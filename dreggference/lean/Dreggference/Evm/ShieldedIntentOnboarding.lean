@@ -29,7 +29,8 @@ What is proved here joins three things: the escrow's bytes, the gate's bytes wit
 * `record_shown`: when the gate knows the record that a call shows, the vault keeps that very record of the order with that call's terms.
 * `zero_sol_shielded_onboarding_atomic_conservation`: a call of `settle` that finishes paid the order's ether once, and either to the payee of a
   fill, and then the deposit of the maker's own invoice is in the vault's queue; or to the maker, and then no such deposit was or will be made.
-* `never_double_settled`: no order is shown filled to one call and expired to another. `settled_once`: a settled order settles no more.
+* `never_double_settled`: the escrow pays at most once per order across a history, including callbacks.
+* `conflicting_gate_reads`: no order is shown filled to one call and expired to another. `settled_once`: a settled order settles no more.
 * `one_note_an_order`, `one_plan_an_order`: one order names one note, one sealed record and one account.
 * `note_lands`: the payment into the note puts it in the account's tree, unspent, and the private balance grows by its amount.
 * `box_only_into_note`: over any instructions, what a box had and got is what it has and what its notes took, and each time it paid there is a note of its own.
@@ -408,6 +409,100 @@ theorem record_shown (dep : Deployed pg ctx w pe.gate) (hG : c.recipient = (Nat.
 
 variable {H : Book.Comp} {Q : Book.Asked} {M : Type} {N : Book.Native M} {vault here : Book.Dg} {a : Book.Desk'}
 
+/-- Committed activity at one escrow address. Each settlement contributes its
+order id once, before any calls made by the recipient. A frame segment is
+execution outside the escrow, with no committed writes to its storage. -/
+inductive EscrowHistory (pe : OrderEscrow.Params) (c : CallContext) : World → List Nat → World → Prop where
+  | frame {u v : World} (same : ∀ k, slot c v k = slot c u k) : EscrowHistory pe c u [] v
+  | fund {u v : World} {x : CallContext} (here : x.recipient = c.recipient)
+      (out : OrderEscrow.Outcome pe x u v) (fresh : slot x u (orderId x) = 0) :
+      EscrowHistory pe c u [] v
+  | pay {u gate mid v : World} {x : CallContext} {to : Nat} {inner : List Nat}
+      (here : x.recipient = c.recipient)
+      (known : Ran x true u gate pe.gate 0 (callInput OrderEscrow.Sel.known [leaf x] []) [1])
+      (own : at_ x 413 = pe.program ∧ at_ x 445 = pe.genesis ∧ recordOf x = orderId x)
+      (who : OrderEscrow.Selected x to) (written : mid = write x gate (orderId x) 2)
+      (open_ : slot x u (orderId x) = 1) (closed : slot x mid (orderId x) = 2)
+      (rest : ∀ k, k < 2 ^ 256 → k ≠ orderId x → slot x mid k = slot x u k)
+      (paid : Ran x false mid v to (amount x) [] []) (callbacks : EscrowHistory pe c mid inner v) :
+      EscrowHistory pe c u (orderId x :: inner) v
+  | seq {u v z : World} {xs ys : List Nat} (a : EscrowHistory pe c u xs v)
+      (b : EscrowHistory pe c v ys z) : EscrowHistory pe c u (xs ++ ys) z
+
+/-- The number of committed payouts for a key is exactly the change in its
+closed bit, including payouts during reentrant calls. -/
+theorem EscrowHistory.count {u v : World} {xs : List Nat} (run : EscrowHistory pe c u xs v)
+    {k : Nat} (lt : k < 2 ^ 256) :
+    xs.count k + (if slot c u k = 2 then 1 else 0) = (if slot c v k = 2 then 1 else 0) := by
+  induction run with
+  | frame same => simp [same]
+  | @fund u v x here out fresh =>
+    cases out with
+    | settled _ _ _ _ was => omega
+    | funded _ _ _ _ _ _ _ _ _ _ now rest =>
+      rw [← slot_congr here, ← slot_congr here v]
+      by_cases eq : k = orderId x
+      · simp [eq, fresh, now]
+      · simp [rest k lt eq]
+  | @pay u gate mid v x to inner here _ _ _ _ was closed rest _ _ ih =>
+    rw [← ih, ← slot_congr here u, ← slot_congr here mid]
+    by_cases eq : k = orderId x
+    · simp [eq, was, closed]
+    · simp [Ne.symm eq, rest k lt eq]
+  | seq _ _ left right => rw [List.count_append]; omega
+
+/-- Any history contains at most one payment of an order. After that payment
+every continuation keeps the slot closed and contains zero more payments. -/
+theorem never_double_settled {u v : World} {xs : List Nat} (run : EscrowHistory pe c u xs v)
+    {k : Nat} (lt : k < 2 ^ 256) :
+    xs.count k ≤ 1 ∧ ((slot c u k = 2 ∨ k ∈ xs) → slot c v k = 2 ∧
+      ∀ {ys z}, EscrowHistory pe c v ys z → slot c z k = 2 ∧ ys.count k = 0) := by
+  have count := run.count lt
+  refine ⟨?_, fun h => ?_⟩
+  · exact Nat.le_trans (Nat.le_trans (Nat.le_add_right _ _) (Nat.le_of_eq count)) (by split <;> decide)
+  have closed : slot c v k = 2 := by
+    apply Classical.byContradiction
+    intro open_
+    rw [ite_eq_right open_] at count
+    rcases h with h | h
+    · rw [ite_eq_left h] at count; omega
+    · have := List.count_pos_iff.mpr h; omega
+  refine ⟨closed, fun {ys z} more => ?_⟩
+  have later := more.count lt
+  rw [ite_eq_left closed] at later
+  split at later <;> omega
+
+/-- The payment recipient's committed escrow activity must be accounted for.
+In particular a child that leaves escrow storage alone has an empty trace.
+`Ran` alone describes an unrestricted non-static call. -/
+def Callbacks (pe : OrderEscrow.Params) (ctx : CallContext) (w w' : World) : Prop :=
+  ∀ gate to, Ran ctx true w gate pe.gate 0 (callInput OrderEscrow.Sel.known [leaf ctx] []) [1] →
+    OrderEscrow.Selected ctx to →
+    let mid := write ctx gate (orderId ctx) 2
+    Ran ctx false mid w' to (amount ctx) [] [] → ∃ inner, EscrowHistory pe ctx mid inner w'
+
+/-- The first payment, any callbacks, and every continuation together contain
+exactly one payment of this order at this escrow. -/
+structure PaidOnce (pe : OrderEscrow.Params) (ctx : CallContext) (w w' : World) : Prop where
+  closed : slot ctx w' (orderId ctx) = 2
+  history : ∃ inner, EscrowHistory pe ctx w (orderId ctx :: inner) w' ∧
+    ∀ {ys z}, EscrowHistory pe ctx w' ys z → slot ctx z (orderId ctx) = 2 ∧
+      ((orderId ctx :: inner) ++ ys).count (orderId ctx) = 1
+
+theorem paid_once {w' : World} (o : OrderEscrow.Outcome pe ctx w w') (was : slot ctx w (orderId ctx) = 1)
+    (tracked : Callbacks pe ctx w w') : PaidOnce pe ctx w w' := by
+  cases o with
+  | funded _ fresh => omega
+  | settled gate mid _ to _ known own who closed rest paid written =>
+    subst mid
+    obtain ⟨inner, h⟩ := tracked gate to known who paid
+    have run : EscrowHistory pe ctx w (orderId ctx :: inner) w' := .pay rfl known own who rfl was closed rest paid h
+    obtain ⟨_, done⟩ := never_double_settled run OrderEscrow.id_lt
+    obtain ⟨last, stays⟩ := done (.inr List.mem_cons_self)
+    refine ⟨last, inner, run, fun {ys z} more => ⟨(stays more).1, ?_⟩⟩
+    have count := (EscrowHistory.seq run more).count (OrderEscrow.id_lt (ctx := ctx))
+    simpa [was, (stays more).1] using count
+
 /-- **The ether is paid once, and either for the maker's own deposit or back to the maker.** A call of `settle` finished for a funded order. The gate it
 asked began empty and was sent `log`; the vault `d` came from an opened one by its program's instructions; `i` is the invoice that the maker hashed into the
 terms. Then the order is closed in the world from which the escrow pays, its amount went once, and
@@ -417,16 +512,17 @@ terms. Then the order is closed in the world from which the escrow pays, its amo
 * or to the maker, after an expiry: the vault keeps that record, and no instruction from here on makes a fill of this order.
 
 Otherwise two strings in the two lists of `Broke` clash, or two blocks that the vault's program hashed do. -/
-theorem zero_sol_shielded_onboarding_atomic_conservation {w' : World} (o : OrderEscrow.Outcome pe ctx w w') (was : slot ctx w (orderId ctx) = 1)
+theorem zero_sol_shielded_onboarding_atomic_conservation {w' : World} (o : OrderEscrow.Outcome pe ctx w w') (was : slot ctx w (orderId ctx) = 1) (tracked : Callbacks pe ctx w w')
     (dep : Deployed pg ctx w pe.gate) (hG : c.recipient = (Nat.toU256 pe.gate).toAddress) (new : ∀ k, slot c w₀ k = 0) (hist : Calls pg c w₀ log w)
     (means : Means pg pe d.records bank log) (tm : Terms said d.records)
     (op : Book.Opened a) (desk : Book.Then H Q N vault here (fun k => asks (said k)) (Book.program H) a d) {i : Book.Invoice}
     (names : Book.Names H (asks (cdRange ctx 18 376)) i) (hashed : Book.ChainIn H Q Book.Dg.zero i.blocks) :
-    Broke pe bank said log ctx ∨ Book.Broken H Q ∨ ∃ (w1 : World) (k : Book.Dg), slot ctx w1 (orderId ctx) = 2 ∧ Bytes.toNat (raw k) = orderId ctx ∧
+    Broke pe bank said log ctx ∨ Book.Broken H Q ∨ ∃ (w1 : World) (k : Book.Dg), slot ctx w1 (orderId ctx) = 2 ∧ PaidOnce pe ctx w w' ∧ Bytes.toNat (raw k) = orderId ctx ∧
       ((∃ p t j, Ran ctx false w1 w' (payee ctx) (amount ctx) [] [] ∧ payee ctx = Bytes.toNat ((raw p).take 20) ∧ (k, .filled p t j) ∈ d.records ∧
           (j, i) ∈ d.made ∧ d.v.deposits[j]? = some (i.back, i.amount.toNat)) ∨
         ∃ t, Ran ctx false w1 w' (maker ctx) (amount ctx) [] [] ∧ (k, .expired t) ∈ d.records ∧
           ∀ d', Book.Then H Q N vault here (fun k => asks (said k)) (Book.program H) d d' → ∀ p t' j, (k, .filled p t' j) ∉ d'.records) := by
+  have once := paid_once o was tracked
   cases o with
   | funded _ fresh => rw [fresh] at was; exact absurd was (by decide)
   | settled w0 w1 _ to _ known own who closed _ paid =>
@@ -439,12 +535,12 @@ theorem zero_sol_shielded_onboarding_atomic_conservation {w' : World} (o : Order
       | expired t => exact absurd (show (1 : UInt8) = 2 from kd) (by decide)
       | filled p t j =>
         refine (Book.filled_as_invoiced op desk mem (by rw [terms]; exact names) hashed).imp_right fun ⟨made, dp⟩ => ?_
-        exact ⟨w1, k, closed, id, .inl ⟨p, t, j, paid, py, mem, made, dp⟩⟩
+        exact ⟨w1, k, closed, once, id, .inl ⟨p, t, j, paid, py, mem, made, dp⟩⟩
     · rw [k2] at kd
       cases o with
       | filled p t j => exact absurd (show (2 : UInt8) = 1 from kd) (by decide)
       | expired t =>
-        exact .inr ⟨w1, k, closed, id, .inr ⟨t, paid, mem, fun d' more => (Book.expired_is_not_delivered op desk more mem).2⟩⟩
+        exact .inr ⟨w1, k, closed, once, id, .inr ⟨t, paid, mem, fun d' more => (Book.expired_is_not_delivered op desk more mem).2⟩⟩
 
 /-- **A settled order settles no more**: from a world where its word is 2 no call of the escrow for it finishes. -/
 theorem settled_once {w' : World} (was : slot ctx w (orderId ctx) = 2) : ¬ OrderEscrow.Outcome pe ctx w w' := by
@@ -456,7 +552,7 @@ theorem settled_once {w' : World} (was : slot ctx w (orderId ctx) = 2) : ¬ Orde
 /-- **No order is filled to one and expired to another.** Two calls show the gate's answers for records of one order, in whichever worlds, after whichever
 calls of the gate: not one of a fill and the other of an expiry. So the solver and the maker are not both paid, here or by another escrow with the
 same gate, vault and origin. -/
-theorem never_double_settled {ctx' : CallContext} {w' w0' : World} {log' : List CallContext} (dep : Deployed pg ctx w pe.gate)
+theorem conflicting_gate_reads {ctx' : CallContext} {w' w0' : World} {log' : List CallContext} (dep : Deployed pg ctx w pe.gate)
     (dep' : Deployed pg ctx' w' pe.gate) (hG : c.recipient = (Nat.toU256 pe.gate).toAddress) (new : ∀ k, slot c w₀ k = 0) (hist : Calls pg c w₀ log w)
     (hist' : Calls pg c w₀ log' w')
     (means : Means pg pe d.records bank log) (means' : Means pg pe d.records bank log') (tm : Terms said d.records)
@@ -755,24 +851,25 @@ escrow pays, its amount went once, and
 A closed order settles no more (`settled_once`). Otherwise two strings in the two lists of `Broke` clash. -/
 theorem one_step_direct_note_onboarding_atomic {pg : WhirOrderGate.Params} {pe : OrderEscrow.Params} {ctx c : CallContext} {w₀ w w' : World} {log : List CallContext}
     {bank : Nat → Nat → Option Entry} {said : Book.Dg → Bytes} {Q : Asked} {d : Nat} {scope : List PanZk.Pool.NoteLedger.Word} {here : Book.Dg} {A D : NoteDesk}
-    (o : OrderEscrow.Outcome pe ctx w w') (was : slot ctx w (orderId ctx) = 1) (dep : Deployed pg ctx w pe.gate)
+    (o : OrderEscrow.Outcome pe ctx w w') (was : slot ctx w (orderId ctx) = 1) (tracked : Callbacks pe ctx w w') (dep : Deployed pg ctx w pe.gate)
     (hG : c.recipient = (Nat.toU256 pe.gate).toAddress) (new : ∀ k, slot c w₀ k = 0) (hist : Calls pg c w₀ log w) (means : Means pg pe D.records bank log)
     (tm : Terms said D.records) (start : A.records = []) (rooted : Retained d A.notes)
     (desk : NoteRuns Q d scope here said A D) :
-    Broke pe bank said log ctx ∨ ∃ (w1 : World) (k : Book.Dg), slot ctx w1 (orderId ctx) = 2 ∧ Bytes.toNat (raw k) = orderId ctx ∧
+    Broke pe bank said log ctx ∨ ∃ (w1 : World) (k : Book.Dg), slot ctx w1 (orderId ctx) = 2 ∧ PaidOnce pe ctx w w' ∧ Bytes.toNat (raw k) = orderId ctx ∧
       ((∃ p t j n, Ran ctx false w1 w' (payee ctx) (amount ctx) [] [] ∧ payee ctx = Bytes.toNat ((raw p).take 20) ∧ (k, .filled p t j) ∈ D.records ∧
           D.notes.made[j]? = some n ∧ cmBytes n = noteOf ctx ∧ n.asset = List.replicate 4 0#64 ∧ n.amount.toNat = lamportsOf ctx ∧
           leavesOf D.notes.made j = some n.cm ∧ Retained d D.notes ∧
           QuadMemberAt d (pool5Root d (leavesOf D.notes.made)) n.cm j) ∨
         ∃ t, Ran ctx false w1 w' (maker ctx) (amount ctx) [] [] ∧ (k, .expired t) ∈ D.records ∧
           ∀ D', NoteRuns Q d scope here said D D' → ∀ p t' j, (k, .filled p t' j) ∉ D'.records) := by
+  have once := paid_once o was tracked
   cases o with
   | funded _ fresh => rw [fresh] at was; exact absurd was (by decide)
   | settled w0 w1 _ to _ known own who closed _ paid =>
     rcases record_shown dep hG new hist means tm known own.2.2 with br | ⟨k, o, mem, id, terms, kd, py⟩
     · exact .inl br
     have kept := runs_kept start rooted desk
-    refine .inr ⟨w1, k, closed, id, ?_⟩
+    refine .inr ⟨w1, k, closed, once, id, ?_⟩
     rcases who with ⟨k1, _, rfl, _⟩ | ⟨k2, _, rfl⟩
     · rw [k1] at kd
       cases o with
@@ -811,6 +908,7 @@ def DiscoveryRecord.preimage (r : DiscoveryRecord) : Bytes :=
 
 /-- An account without a key: the commitment of its note, the note's lamports, and the fee of landing it (`NoteBox`). -/
 structure Box where
+  address : Book.Dg
   note : Bytes
   lamports : Nat
   fee : Nat
@@ -828,6 +926,55 @@ structure Boxed where
   has : Nat
   notes : Notes
   published : List (Nat × DiscoveryRecord)
+  credited : List (Book.Dg × Nat)
+
+/-- Deposits are numbered within the issuing vault. Keep the receipt on
+the box even after its balance has been spent. -/
+def Boxed.credit (S : Boxed) (i : Book.Invoice) (j : Nat) : Boxed :=
+  { S with has := S.has + i.amount.toNat, credited := (i.scope, j) :: S.credited }
+
+/-- Redeem the particular queued invoice to its own address, once. -/
+structure Credits (v : Book.Desk') (i : Book.Invoice) (j : Nat) (b : Box) (S T : Boxed) : Prop where
+  destination : i.to = b.address
+  made : (j, i) ∈ v.made
+  queued : v.v.deposits[j]? = some (i.back, i.amount.toNat)
+  taken : j < v.v.inbox
+  unclaimed : j ∉ v.v.reclaimed
+  fresh : (i.scope, j) ∉ S.credited
+  result : T = S.credit i j
+
+/-- A queued deposit can be collected as soon as the vault's inbox cursor
+passes its index, even if that happens after the source escrow has paid. -/
+theorem credit_after_settlement
+    {H : Book.Comp} {q : Book.Asked} {M : Type} {N : Book.Native M}
+    {vault here : Book.Dg} {a v z : Book.Desk'} {terms : Book.Dg → Book.Asks}
+    {b : Box} {i : Book.Invoice} {j : Nat} {S : Boxed}
+    (op : Book.Opened a)
+    (desk : Book.Then H q N vault here terms (Book.program H) a v)
+    (made : (j, i) ∈ v.made) (dp : v.v.deposits[j]? = some (i.back, i.amount.toNat))
+    (destination : i.to = b.address)
+    (more : Book.Then H q N vault here terms (Book.program H) v z)
+    (taken : j < z.v.inbox) (fresh : (i.scope, j) ∉ S.credited) :
+    Credits z i j b S (S.credit i j) := by
+  have stays : Book.Then H q N vault here terms (Book.program H) a z ∧
+      (j, i) ∈ z.made ∧ z.v.deposits[j]? = some (i.back, i.amount.toNat) := by
+    clear taken
+    induction more with
+    | same => exact ⟨desk, made, dp⟩
+    | step now _ move ih =>
+      refine ⟨.step now ih.1 move, ?_⟩
+      cases move with
+      | fill => exact ⟨List.mem_cons_of_mem _ ih.2.1,
+          (List.getElem?_append_left (List.getElem?_eq_some_iff.1 ih.2.2).1).trans ih.2.2⟩
+      | expire => exact ih.2
+      | rest _ _ m => exact ⟨ih.2.1, PanZk.Zkvm.SolanaSquared.Book.deposits_stay m ih.2.2⟩
+  refine ⟨destination, stays.2.1, stays.2.2, taken, ?_, fresh, rfl⟩
+  intro reclaimed
+  exact Nat.not_le_of_gt taken
+    ((PanZk.Zkvm.SolanaSquared.Book.windout_no_double_claim
+      (PanZk.Zkvm.SolanaSquared.Book.order_vault op stays.1)).2.2 j reclaimed)
+
+#assert_std_axioms credit_after_settlement
 
 /-- Assign the new leaf's index at the same step that makes the note. -/
 def Boxed.publish (S : Boxed) (sent : Option DiscoveryRecord) : List (Nat × DiscoveryRecord) :=
@@ -835,13 +982,15 @@ def Boxed.publish (S : Boxed) (sent : Option DiscoveryRecord) : List (Nat × Dis
 
 /-- One instruction, with the lamports that come into the box by it and whether it lands a note. The box pays for its own note or not at all, and nobody is asked. -/
 inductive Lands (Q : Asked) (d : Nat) (scope : List PanZk.Pool.NoteLedger.Word) (b : Box) : Nat → Nat → Boxed → Boxed → Prop where
-  | comes (S : Boxed) (n : Nat) : Lands Q d scope b n 0 S ⟨S.has + n, S.notes, S.published⟩
+  | comes (S : Boxed) (n : Nat) : Lands Q d scope b n 0 S { S with has := S.has + n }
+  | credit {v : Book.Desk'} {i : Book.Invoice} {j : Nat} {S T : Boxed} (c : Credits v i j b S T) :
+      Lands Q d scope b i.amount.toNat 0 S T
   | land (S : Boxed) (n : Note) (L : Notes) (shaped : n.Shaped) (hashed : Q note5Tag n.block) (native : n.asset = List.replicate 4 0#64)
       (named : cmBytes n = b.note) (worth : n.amount.toNat = b.lamports) (enough : b.lamports + b.fee ≤ S.has) (made : Admits S.notes (shieldOf d scope n) L)
       (sent : Option DiscoveryRecord) (publication : b.accepts sent) :
-      Lands Q d scope b 0 1 S ⟨S.has - (b.lamports + b.fee), L, S.publish sent⟩
+      Lands Q d scope b 0 1 S { S with has := S.has - (b.lamports + b.fee), notes := L, published := S.publish sent }
   /-- Everything else that is done with notes. -/
-  | rest (S : Boxed) (t : Act d scope) (L : Notes) (did : Admits S.notes t L) : Lands Q d scope b 0 0 S ⟨S.has, L, S.published⟩
+  | rest (S : Boxed) (t : Act d scope) (L : Notes) (did : Admits S.notes t L) : Lands Q d scope b 0 0 S { S with notes := L }
 
 /-- Instructions, with all that came and how often a note was landed. -/
 inductive Landed (Q : Asked) (d : Nat) (scope : List PanZk.Pool.NoteLedger.Word) (b : Box) : Nat → Nat → Boxed → Boxed → Prop where
@@ -850,6 +999,31 @@ inductive Landed (Q : Asked) (d : Nat) (scope : List PanZk.Pool.NoteLedger.Word)
 
 section
 variable {Q : Asked} {d : Nat} {scope : List PanZk.Pool.NoteLedger.Word} {b : Box}
+
+/-- A credit and the subsequent debit form one history with exactly one landing. -/
+theorem Credits.then_land {v : Book.Desk'} {i : Book.Invoice} {j : Nat} {A S T : Boxed}
+    (credit : Credits v i j b A S) (land : Lands Q d scope b 0 1 S T) :
+    Landed Q d scope b i.amount.toNat 1 A T := by
+  have received : Landed Q d scope b i.amount.toNat 0 A S := by
+    simpa only [Nat.zero_add] using
+      (Landed.step (Q := Q) (d := d) (scope := scope) (.same A) (.credit credit))
+  exact .step received land
+
+theorem credit_stays {n k : Nat} {A S : Boxed} (h : Landed Q d scope b n k A S)
+    {key : Book.Dg × Nat} (old : key ∈ A.credited) : key ∈ S.credited := by
+  induction h with
+  | same => exact old
+  | step _ m ih =>
+    cases m with
+    | credit c => rw [c.result]; exact List.mem_cons_of_mem _ (ih old)
+    | comes | rest | land => exact ih old
+
+/-- A later credit of this deposit is impossible, even after landing. -/
+theorem credit_once {v v' : Book.Desk'} {i : Book.Invoice} {j n k : Nat} {A B S T : Boxed}
+    (first : Credits v i j b A B) (later : Landed Q d scope b n k B S) :
+    ∀ {i' : Book.Invoice}, i'.scope = i.scope → ¬ Credits v' i' j b S T := by
+  intro i' same again
+  exact again.fresh (credit_stays later (by rw [first.result, same]; exact List.mem_cons_self))
 
 /-- **A box pays for its note and nothing else.** All that it had and got is what it has and, each time it paid, the lamports of its note and the fee; and there are as
 many notes of its own, at different places of the tree, as times that it paid. -/
@@ -872,6 +1046,9 @@ theorem box_only_into_note {n k : Nat} {A S : Boxed} (h : Landed Q d scope b n k
         rw [e]; exact (List.getElem?_append_left (List.getElem?_eq_some_iff.1 h).1).trans h
       exact ⟨m, atIndex, name, worth, native, kept.member atIndex⟩
     cases m with
+    | credit c =>
+      rw [c.result]
+      exact ⟨prior, by simp only [Boxed.credit, Nat.add_zero]; omega, places, len, apart, there⟩
     | comes _ x => exact ⟨prior, by simp only [Nat.add_zero]; omega, places, len, apart, there⟩
     | rest _ t L did =>
       obtain ⟨e, kept⟩ := act_made did
@@ -892,7 +1069,7 @@ theorem box_only_into_note {n k : Nat} {A S : Boxed} (h : Landed Q d scope b n k
 theorem box_lands {S : Boxed} (g : PanZk.Pool.NoteLedger.Good Q d scope S.notes) {n : Note} (shaped : n.Shaped) (hashed : Q note5Tag n.block)
     (native : n.asset = List.replicate 4 0#64) (named : cmBytes n = b.note) (worth : n.amount.toNat = b.lamports) (enough : b.lamports + b.fee ≤ S.has)
     (room : S.notes.made.length < 4 ^ d) {sent : Option DiscoveryRecord} (publication : b.accepts sent) :
-    ∃ L, Lands Q d scope b 0 1 S ⟨S.has - (b.lamports + b.fee), L, S.publish sent⟩ ∧ PanZk.Pool.NoteLedger.Good Q d scope L ∧ L.made[S.notes.made.length]? = some n ∧
+    ∃ L, Lands Q d scope b 0 1 S { S with has := S.has - (b.lamports + b.fee), notes := L, published := S.publish sent } ∧ PanZk.Pool.NoteLedger.Good Q d scope L ∧ L.made[S.notes.made.length]? = some n ∧
       S.notes.made.length ∉ L.used ∧ Retained d L ∧
         QuadMemberAt d (pool5Root d (leavesOf L.made)) n.cm S.notes.made.length :=
   let ⟨_, L, did, good, there, unspent, root, path, _⟩ := note_lands g shaped hashed room
@@ -905,35 +1082,54 @@ the escrow paid the payee of a fill, the deposit is in the vault's queue as the 
 the terms can be landed. Neither needs the maker. -/
 theorem keyless_box_onboarding {pg : WhirOrderGate.Params} {pe : OrderEscrow.Params} {ctx c : CallContext} {w₀ w w' : World} {log : List CallContext} {v : Book.Desk'}
     {bank : Nat → Nat → Option Entry} {said : Book.Dg → Bytes} {H : Book.Comp} {q : Book.Asked} {M : Type} {N : Book.Native M} {vault here : Book.Dg} {a : Book.Desk'}
-    (o : OrderEscrow.Outcome pe ctx w w') (was : slot ctx w (orderId ctx) = 1)
+    (o : OrderEscrow.Outcome pe ctx w w') (was : slot ctx w (orderId ctx) = 1) (tracked : Callbacks pe ctx w w')
     (dep : Deployed pg ctx w pe.gate) (hG : c.recipient = (Nat.toU256 pe.gate).toAddress) (new : ∀ k, slot c w₀ k = 0) (hist : Calls pg c w₀ log w)
     (means : Means pg pe v.records bank log) (tm : Terms said v.records)
     (op : Book.Opened a) (desk : Book.Then H q N vault here (fun k => asks (said k)) (Book.program H) a v) {i : Book.Invoice}
     (names : Book.Names H (asks (cdRange ctx 18 376)) i) (hashed : Book.ChainIn H q Book.Dg.zero i.blocks)
-    {Q : Asked} {d : Nat} {scope : List PanZk.Pool.NoteLedger.Word} {b : Box} (mine : b.note = noteOf ctx) (takes : i.amount.toNat = b.lamports + b.fee)
+    {Q : Asked} {d : Nat} {scope : List PanZk.Pool.NoteLedger.Word} {b : Box} (mine : b.note = noteOf ctx)
+    (destination : i.to = b.address) (takes : i.amount.toNat = b.lamports + b.fee)
     {n : Note} (shaped : n.Shaped) (asked : Q note5Tag n.block) (native : n.asset = List.replicate 4 0#64) (named : cmBytes n = b.note)
     (worth : n.amount.toNat = b.lamports) {sent : Option DiscoveryRecord} (publication : b.accepts sent) :
-    Broke pe bank said log ctx ∨ Book.Broken H q ∨ ∃ (w1 : World) (k : Book.Dg), slot ctx w1 (orderId ctx) = 2 ∧ Bytes.toNat (raw k) = orderId ctx ∧
+    Broke pe bank said log ctx ∨ Book.Broken H q ∨ ∃ (w1 : World) (k : Book.Dg), slot ctx w1 (orderId ctx) = 2 ∧ PaidOnce pe ctx w w' ∧ Bytes.toNat (raw k) = orderId ctx ∧
       ((∃ p t j, Ran ctx false w1 w' (payee ctx) (amount ctx) [] [] ∧ payee ctx = Bytes.toNat ((raw p).take 20) ∧ (k, .filled p t j) ∈ v.records ∧
           (j, i) ∈ v.made ∧ v.v.deposits[j]? = some (i.back, i.amount.toNat) ∧
-          ∀ S : Boxed, PanZk.Pool.NoteLedger.Good Q d scope S.notes → i.amount.toNat ≤ S.has → S.notes.made.length < 4 ^ d →
-            ∃ L, Lands Q d scope b 0 1 S ⟨S.has - i.amount.toNat, L, S.publish sent⟩ ∧ L.made[S.notes.made.length]? = some n ∧ cmBytes n = noteOf ctx ∧
+          i.to = b.address ∧
+          (∀ z, Book.Then H q N vault here (fun k => asks (said k)) (Book.program H) v z →
+            j < z.v.inbox → ∀ S : Boxed, PanZk.Pool.NoteLedger.Good Q d scope S.notes → S.notes.made.length < 4 ^ d →
+            (i.scope, j) ∉ S.credited → Credits z i j b S (S.credit i j) ∧
+            ∃ L, Lands Q d scope b 0 1 (S.credit i j)
+                { S.credit i j with has := S.has, notes := L, published := S.publish sent } ∧
+              Landed Q d scope b i.amount.toNat 1 S
+                { S.credit i j with has := S.has, notes := L, published := S.publish sent } ∧
+              L.made[S.notes.made.length]? = some n ∧ cmBytes n = noteOf ctx ∧
               S.notes.made.length ∉ L.used ∧ Retained d L ∧
-              QuadMemberAt d (pool5Root d (leavesOf L.made)) n.cm S.notes.made.length) ∨
+              QuadMemberAt d (pool5Root d (leavesOf L.made)) n.cm S.notes.made.length)) ∨
         ∃ t, Ran ctx false w1 w' (maker ctx) (amount ctx) [] [] ∧ (k, .expired t) ∈ v.records ∧
           ∀ v', Book.Then H q N vault here (fun k => asks (said k)) (Book.program H) v v' → ∀ p t' j, (k, .filled p t' j) ∉ v'.records) := by
-  refine (zero_sol_shielded_onboarding_atomic_conservation o was dep hG new hist means tm op desk names hashed).imp_right (Or.imp_right ?_)
-  rintro ⟨w1, k, closed, id, ⟨p, t, j, paid, py, mem, made, dp⟩ | back⟩
-  · refine ⟨w1, k, closed, id, .inl ⟨p, t, j, paid, py, mem, made, dp, fun S g enough room => ?_⟩⟩
-    rw [takes] at enough ⊢
-    obtain ⟨L, did, _, there, unspent, root, path⟩ := box_lands g shaped asked native named worth enough room publication
-    exact ⟨L, did, there, named.trans mine, unspent, root, path⟩
-  · exact ⟨w1, k, closed, id, .inr back⟩
+  refine (zero_sol_shielded_onboarding_atomic_conservation o was tracked dep hG new hist means tm op desk names hashed).imp_right (Or.imp_right ?_)
+  rintro ⟨w1, k, closed, once, id, ⟨p, t, j, paid, py, mem, made, dp⟩ | back⟩
+  · refine ⟨w1, k, closed, once, id, .inl ⟨p, t, j, paid, py, mem, made, dp, destination,
+      fun z more taken S g room fresh => ?_⟩⟩
+    have credit := credit_after_settlement op desk made dp destination more taken fresh
+    have enough : b.lamports + b.fee ≤ (S.credit i j).has := by
+      change b.lamports + b.fee ≤ S.has + i.amount.toNat
+      omega
+    obtain ⟨L, did, _, there, unspent, root, path⟩ :=
+      box_lands (S := S.credit i j) g shaped asked native named worth enough room publication
+    have balance : (S.credit i j).has - (b.lamports + b.fee) = S.has := by
+      change S.has + i.amount.toNat - _ = _
+      omega
+    rw [balance] at did
+    exact ⟨credit, L, did, credit.then_land did, there, named.trans mine, unspent, root, path⟩
+  · exact ⟨w1, k, closed, once, id, .inr back⟩
 end
 
+#assert_std_axioms EscrowHistory.count never_double_settled paid_once conflicting_gate_reads
+#assert_std_axioms Credits.then_land credit_stays credit_once
 #assert_std_axioms path_to_index Retained.member full_tree_refuses_outputs
 #assert_std_axioms climbs_tree raw_inj num_inj calls_shown shown_entry record_shown zero_sol_shielded_onboarding_atomic_conservation settled_once
-  never_double_settled one_note_an_order one_plan_an_order note_lands same_or Clash.mono word_inj pair_words be_length le_length raw_length le_inj payeeOf_length
+  one_note_an_order one_plan_an_order note_lands same_or Clash.mono word_inj pair_words be_length le_length raw_length le_inj payeeOf_length
   leafOf_lt at_top cut shown_parts spendAll_made act_made runs_kept runs_trans note_record_stays one_record direct_fill_lands terms_part
   one_step_direct_note_onboarding_atomic box_only_into_note box_lands keyless_box_onboarding
 

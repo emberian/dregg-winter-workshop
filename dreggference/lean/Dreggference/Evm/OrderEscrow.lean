@@ -119,6 +119,10 @@ end
 
 variable {ctx : CallContext} {p : Params}
 
+/-- The payment branch selected by the record, including its time check. -/
+def Selected (ctx : CallContext) (to : Nat) : Prop :=
+  kind ctx = 1 ∧ time ctx ≤ expiry ctx ∧ to = payee ctx ∧ to ≠ 0 ∨ kind ctx = 2 ∧ expiry ctx < time ctx ∧ to = maker ctx
+
 /-- What a finished call of the escrow did. -/
 inductive Outcome (p : Params) (ctx : CallContext) (w : World) : World → Prop where
   /-- The maker sent the order's amount and the order is funded; it was not known. Its terms are ones the Solana program reads. -/
@@ -132,9 +136,9 @@ inductive Outcome (p : Params) (ctx : CallContext) (w : World) : World → Prop 
   | settled (w0 w1 w' : World) (to : Nat) (was : slot ctx w (orderId ctx) = 1)
       (known : Ran ctx true w w0 p.gate 0 (callInput Sel.known [leaf ctx] []) [1])
       (own : at_ ctx 413 = p.program ∧ at_ ctx 445 = p.genesis ∧ recordOf ctx = orderId ctx)
-      (who : kind ctx = 1 ∧ time ctx ≤ expiry ctx ∧ to = payee ctx ∧ to ≠ 0 ∨ kind ctx = 2 ∧ expiry ctx < time ctx ∧ to = maker ctx)
+      (who : Selected ctx to)
       (closed : slot ctx w1 (orderId ctx) = 2) (rest : ∀ k, k < 2 ^ 256 → k ≠ orderId ctx → slot ctx w1 k = slot ctx w k)
-      (paid : Ran ctx false w1 w' to (amount ctx) [] []) : Outcome p ctx w w'
+      (paid : Ran ctx false w1 w' to (amount ctx) [] []) (written : w1 = write ctx w0 (orderId ctx) 2) : Outcome p ctx w w'
 
 theorem id_lt : orderId ctx < 2 ^ 256 := U256.toNat_lt _
 
@@ -196,11 +200,11 @@ theorem settle_wp {σ : St} {Q : St → Prop} (pure : StaticPure ctx σ.w) :
     need t; need q
     refine ⟨trivial, fun w' r => ?_⟩
     simp (disch := decide) only [ev_shr, ev_at] at r
-    exact .settled w0 _ w' _ h7 ran' ⟨h3, h4, h6⟩ (.inl ⟨hk, t, rfl, q⟩) c o r
+    exact .settled w0 _ w' _ h7 ran' ⟨h3, h4, h6⟩ (.inl ⟨hk, t, rfl, q⟩) c o r rfl
   · need k2; need t
     refine ⟨trivial, fun w' r => ?_⟩
     simp (disch := decide) only [ev_shr, ev_at] at r
-    exact .settled w0 _ w' _ h7 ran' ⟨h3, h4, h6⟩ (.inr ⟨k2, t, rfl⟩) c o r
+    exact .settled w0 _ w' _ h7 ran' ⟨h3, h4, h6⟩ (.inr ⟨k2, t, rfl⟩) c o r rfl
 
 theorem escrow_ok (p : Params) : (escrow p).ok = true := rfl
 
@@ -333,6 +337,7 @@ theorem vouch_said {members : List Nat} {t : Nat} (small : ∀ m ∈ members, m 
   obtain ⟨l, h1, -, hz⟩ := g
   exact ⟨l, h1, hz⟩
 
+#assert_std_axioms id_lt ev_id ev_leaf ev_at fund_wp settle_wp escrow_ok bitOf_ev count_le countE_ev bits_lt
 #assert_std_axioms escrow_outcome settled_is_for_good vouch_said
 
 end Dreggference.Evm.OrderEscrow

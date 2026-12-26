@@ -114,8 +114,8 @@ structure BoxState where
 def NamedInvoice.state (x : NamedInvoice) : BoxState :=
   ⟨x.notes, x.noteCm, x.lamports, x.fee, x.memoDigest⟩
 
-def NamedInvoice.box (x : NamedInvoice) : ShieldedIntentOnboarding.Box :=
-  ⟨x.noteCm.toList, x.lamports, x.fee, x.memoDigest⟩
+def NamedInvoice.box (x : NamedInvoice) (home : BoxState → Book.Dg) : ShieldedIntentOnboarding.Box :=
+  ⟨home x.state, x.noteCm.toList, x.lamports, x.fee, x.memoDigest⟩
 
 def Matches (b : BoxState) (r : Record) : Prop :=
   r.cm = b.note ∧ r.sealed = none ∧ keccakNat r.preimage = Bytes.toNat b.memo.toList
@@ -153,26 +153,33 @@ theorem same_record {b : BoxState} {r s : Record} (hr : Matches b r) (hs : Match
   simp only at kc mc cm se
   rw [kc, mc, cm, se]
 
+/-- A named landing checks the record with the same fields that the box reads. -/
+theorem landNote_accepts {x : NamedInvoice} {home : BoxState → Book.Dg} {sent : Option Record}
+    (land : LandNote x.state x.noteCm sent) : (x.box home).accepts sent := by
+  rcases land.2 with ⟨zero, check⟩ | ⟨r, hr, cm, regular, digest⟩
+  · exact .inl ⟨zero, fun a h => congrArg Vector.toList (check a h)⟩
+  · exact .inr ⟨r, hr, congrArg Vector.toList cm, regular, digest⟩
+
 /-- Every successful landing from a named box publishes the matching
 frame at the index of the new note. This includes unsolicited relays. -/
 theorem landing_publishes_record
     {Q : Asked} {d : Nat} {scope : List PanZk.Pool.NoteLedger.Word} {x : NamedInvoice}
-    {S T : Boxed} {wanted : Record} (required : x.memoDigest ≠ Vector.replicate 32 0)
-    (original : Matches x.state wanted) (step : Lands Q d scope x.box 0 1 S T) :
+    {home : BoxState → Book.Dg} {S T : Boxed} {incoming : Nat} {wanted : Record} (required : x.memoDigest ≠ Vector.replicate 32 0)
+    (original : Matches x.state wanted) (step : Lands Q d scope (x.box home) incoming 1 S T) :
     ∃ r, T.published = S.published ++ [(S.notes.made.length, r)] ∧ Matches x.state r ∧
-      (r = wanted ∨ Clash [r.preimage] [wanted.preimage]) := by
+      LandNote x.state x.noteCm (some r) ∧ (r = wanted ∨ Clash [r.preimage] [wanted.preimage]) := by
   cases step with
   | land _ _ _ _ _ _ _ _ _ _ sent publication =>
     rcases publication with z | ⟨r, rfl, cm, ordinary, digest⟩
     · exact absurd z.1 required
     have matchesRecord : Matches x.state r :=
       ⟨Dreggference.Tactics.vector_eq_of_toList_eq cm, ordinary, digest⟩
-    exact ⟨r, rfl, matchesRecord, same_record matchesRecord original⟩
+    exact ⟨r, rfl, matchesRecord, ⟨rfl, .inr ⟨r, rfl, matchesRecord⟩⟩, same_record matchesRecord original⟩
 
 /-- A replacement presented for this payment must itself have been issued for the
 pinned principal and payment id. Even an unsigned relayer spending the funded address
 must publish the exact regular record, up to a box address or memo hash collision. -/
-theorem named_invoice_prevents_recipient_and_memo_substitution
+theorem reviewed_landing_agrees
     {verify : Bytes32 → NamedInvoice → Bytes → Prop} {issued : Bytes32 → NamedInvoice → Prop}
     {key : Digest50} {pin id : Bytes32} {floor : Nat} {shown : NamedInvoice}
     (review : Reviewed verify key pin floor id shown)
@@ -180,18 +187,19 @@ theorem named_invoice_prevents_recipient_and_memo_substitution
     {home : BoxState → Book.Dg} {b : BoxState} (funded : home b = home shown.state)
     {cm : Bytes32} {wanted : Record} {sent : Option Record}
     (original : Matches shown.state wanted) (land : LandNote b cm sent) :
-    issued pin shown ∧ ((cm = shown.noteCm ∧ sent = some wanted) ∨
+    issued pin shown ∧ shown.nameKey = key ∧ shown.principalPin = pin ∧ shown.nullifier = id ∧
+      ((b = shown.state ∧ cm = shown.noteCm ∧ sent = some wanted) ∨
       (b ≠ shown.state ∧ home b = home shown.state) ∨
       ∃ r, sent = some r ∧ Clash [r.preimage] [wanted.preimage]) := by
   obtain ⟨sig, ok⟩ := review.signature
   rw [review.signer] at ok
-  refine ⟨authentic sig ok, ?_⟩
+  refine ⟨authentic sig ok, review.name, review.signer, review.payment, ?_⟩
   by_cases e : b = shown.state
   · subst b
     rcases land.2 with z | ⟨r, hr, valid⟩
     · exact absurd z.1 review.required
     rcases same_record valid original with rfl | clash
-    · exact .inl ⟨land.1, hr⟩
+    · exact .inl ⟨rfl, land.1, hr⟩
     · exact .inr (.inr ⟨r, hr, clash⟩)
   · exact .inr (.inl ⟨e, funded⟩)
 
@@ -227,8 +235,10 @@ different landing instructions without a clash in the terms or the nonce. -/
 theorem compiled_order_binds_box {H : Book.Comp} {pe : OrderEscrow.Params}
     {ctx ctx' : CallContext} {home : BoxState → Book.Dg} {x y : NamedInvoice}
     (a : Compiled H pe ctx home x) (b : Compiled H pe ctx' home y)
-    (same : orderId ctx = orderId ctx') :
-    (x.noteCm = y.noteCm ∧ x.memoDigest = y.memoDigest ∧ home x.state = home y.state) ∨
+    (same : orderId ctx = orderId ctx')
+    (separate : home x.state = home y.state → x.state = y.state) :
+    (x.state = y.state ∧ x.notes = y.notes ∧ x.noteCm = y.noteCm ∧ x.memoDigest = y.memoDigest ∧
+      x.lamports = y.lamports ∧ x.fee = y.fee ∧ home x.state = home y.state ∧ x.nullifier = y.nullifier) ∨
     Clash [cdRange ctx 4 390] [cdRange ctx' 4 390] ∨ Clash [x.planInput home] [y.planInput home] := by
   rcases one_note_an_order same with ⟨_, _, nonce⟩ | clash
   · have h := one_plan_an_order (ctx := ctx)
@@ -238,11 +248,80 @@ theorem compiled_order_binds_box {H : Book.Comp} {pe : OrderEscrow.Params}
       (account' := raw (home y.state) ++ List.replicate 18 0)
       (nf := x.nullifier.toList) (nf' := y.nullifier.toList)
       (by simp) (by simp) (by simp [raw_length]) a.nonce (nonce.trans b.nonce)
-    rcases h with ⟨cm, memo, address, _⟩ | clash
-    · exact .inl ⟨Dreggference.Tactics.vector_eq_of_toList_eq cm,
-        Dreggference.Tactics.vector_eq_of_toList_eq memo,
-        raw_inj (List.append_inj address (by rw [raw_length, raw_length])).1⟩
+    rcases h with ⟨cm, memo, address, nf⟩ | clash
+    · have eq := raw_inj (List.append_inj address (by rw [raw_length, raw_length])).1
+      have state := separate eq
+      exact .inl ⟨state, congrArg BoxState.notes state, Dreggference.Tactics.vector_eq_of_toList_eq cm,
+        Dreggference.Tactics.vector_eq_of_toList_eq memo, congrArg BoxState.lamports state,
+        congrArg BoxState.fee state, eq, Dreggference.Tactics.vector_eq_of_toList_eq nf⟩
     · exact .inr (.inr clash)
+  · exact .inr (.inl clash)
+
+/-- Fields the payer supplies to the cross-chain invoice compiler. The
+directory authenticates the address digest. The recipient supplies the
+note commitment and memo, which together determine the landing plan. -/
+structure InvoiceRequest where
+  nameKey : Digest50
+  principalPin : Bytes32
+  minRecordSeq : Nat
+  srcChainId : Nat
+  token : Bytes20
+  amount : Nat
+  expiry : Nat
+  nullifier : Bytes32
+  notes : Book.Dg
+  lamports : Nat
+  fee : Nat
+  vaultScope : Book.Dg
+  back : Book.Dg
+  gate : Bytes20
+  escrow : Bytes20
+  payer : Bytes20
+
+def NamedInvoice.request (x : NamedInvoice) : InvoiceRequest :=
+  ⟨x.nameKey, x.principalPin, x.minRecordSeq, x.srcChainId, x.token, x.amount, x.expiry, x.nullifier,
+    x.notes, x.lamports, x.fee, x.vaultScope, x.back, x.gate, x.escrow, x.payer⟩
+
+def InvoiceRequest.complete (x : InvoiceRequest) (addressDigest note memo : Bytes32) : NamedInvoice :=
+  ⟨x.nameKey, x.principalPin, x.minRecordSeq, addressDigest, x.srcChainId, x.token, x.amount,
+    note, memo, x.expiry, x.nullifier, x.notes, x.lamports, x.fee, x.vaultScope, x.back, x.gate,
+    x.escrow, x.payer⟩
+
+/-- A relayer presenting a second invoice for the approved request, the
+same directory checkpoint and the funded order cannot replace the
+recipient or memo. The issuer may have signed multiple invoices. -/
+theorem named_invoice_prevents_recipient_and_memo_substitution
+    {verify : Bytes32 → NamedInvoice → Bytes → Prop} {issued : Bytes32 → NamedInvoice → Prop}
+    {checkpoint : Digest50 → Option DirectoryEntry} {key : Digest50}
+    {pin owner id : Bytes32} {floor era : Nat} {expected : InvoiceRequest}
+    {bill shown : NamedInvoice} {original entry : DirectoryEntry}
+    (a : DirectoryReview verify checkpoint key pin owner floor era id bill original)
+    (b : DirectoryReview verify checkpoint key pin owner floor era id shown entry)
+    (approved : bill.request = expected) (checked : shown.request = expected)
+    (authentic : ∀ sig, verify pin shown sig → issued pin shown)
+    {H : Book.Comp} {pe : OrderEscrow.Params} {ctx ctx' : CallContext} {home : BoxState → Book.Dg}
+    (plan : Compiled H pe ctx home bill) (presented : Compiled H pe ctx' home shown)
+    (same : orderId ctx = orderId ctx')
+    (separate : home bill.state = home shown.state → bill.state = shown.state)
+    {box : BoxState} (funded : home box = home bill.state)
+    {cm : Bytes32} {wanted : Record} {sent : Option Record}
+    (wantedRecord : Matches bill.state wanted) (land : LandNote box cm sent) :
+    Clash [cdRange ctx 4 390] [cdRange ctx' 4 390] ∨ Clash [bill.planInput home] [shown.planInput home] ∨
+    (shown = bill ∧ issued pin shown ∧ shown.nameKey = key ∧ shown.principalPin = pin ∧ shown.nullifier = id ∧
+      ((box = bill.state ∧ cm = bill.noteCm ∧ sent = some wanted) ∨
+      (box ≠ bill.state ∧ home box = home bill.state) ∨
+      ∃ r, sent = some r ∧ Clash [r.preimage] [wanted.preimage])) := by
+  rcases compiled_order_binds_box plan presented same separate with ⟨_, _, note, memo, _⟩ | clash | clash
+  · have found := Option.some.inj (b.found.symm.trans a.found)
+    have address : shown.addressDigest = bill.addressDigest :=
+      b.recipient.symm.trans ((congrArg DirectoryEntry.addressDigest found).trans a.recipient)
+    have eq : shown = bill := by
+      change shown.request.complete shown.addressDigest shown.noteCm shown.memoDigest =
+        bill.request.complete bill.addressDigest bill.noteCm bill.memoDigest
+      rw [checked, approved, address, note, memo]
+    subst shown
+    exact .inr (.inr ⟨rfl, reviewed_landing_agrees b.reviewed authentic funded wantedRecord land⟩)
+  · exact .inl clash
   · exact .inr (.inl clash)
 
 /-- A completed settlement closes the order. The solver gets the signed amount
@@ -259,6 +338,7 @@ theorem named_crosschain_fill_atomic_or_refund
     (review : Reviewed verify key pin floor id x) (plan : Compiled H pe ctx home x)
     (record : Matches x.state r)
     (o : OrderEscrow.Outcome pe ctx w w') (was : slot ctx w (orderId ctx) = 1)
+    (tracked : Callbacks pe ctx w w')
     (dep : Deployed pg ctx w pe.gate) (hG : c.recipient = (Nat.toU256 pe.gate).toAddress)
     (new : ∀ k, slot c w₀ k = 0) (hist : Calls pg c w₀ log w)
     (means : Means pg pe v.records bank log) (tm : Terms said v.records)
@@ -268,33 +348,41 @@ theorem named_crosschain_fill_atomic_or_refund
     (shaped : n.Shaped) (asked : Q note5Tag n.block) (native : n.asset = List.replicate 4 0#64)
     (named : cmBytes n = x.noteCm.toList) (worth : n.amount.toNat = x.lamports) :
     Broke pe bank said log ctx ∨ Book.Broken H q ∨
-    ∃ (w1 : World) (k : Book.Dg), slot ctx w1 (orderId ctx) = 2 ∧ Bytes.toNat (raw k) = orderId ctx ∧
+    ∃ (w1 : World) (k : Book.Dg), slot ctx w1 (orderId ctx) = 2 ∧ PaidOnce pe ctx w w' ∧ Bytes.toNat (raw k) = orderId ctx ∧
       ((∃ p t j, Ran ctx false w1 w' (payee ctx) x.amount [] [] ∧
           payee ctx = Bytes.toNat ((raw p).take 20) ∧ (k, .filled p t j) ∈ v.records ∧
           (j, x.deposit home) ∈ v.made ∧ v.v.deposits[j]? = some (x.back, x.lamports + x.fee) ∧
           LandNote x.state x.noteCm (some r) ∧ ¬ LandNote x.state x.noteCm none ∧
-          ∀ S : Boxed, PanZk.Pool.NoteLedger.Good Q d scope S.notes → x.lamports + x.fee ≤ S.has → S.notes.made.length < 4 ^ d →
-            ∃ L, Lands Q d scope x.box 0 1 S ⟨S.has - (x.lamports + x.fee), L, S.publish (some r)⟩ ∧
+          (x.deposit home).to = (x.box home).address ∧
+          (∀ z, Book.Then H q N vault here (fun k => asks (said k)) (Book.program H) v z →
+            j < z.v.inbox → ∀ S : Boxed, PanZk.Pool.NoteLedger.Good Q d scope S.notes → S.notes.made.length < 4 ^ d →
+            (x.vaultScope, j) ∉ S.credited →
+            Credits z (x.deposit home) j (x.box home) S (S.credit (x.deposit home) j) ∧
+            ∃ L, Lands Q d scope (x.box home) 0 1 (S.credit (x.deposit home) j)
+                { S.credit (x.deposit home) j with has := S.has, notes := L, published := S.publish (some r) } ∧
+              Landed Q d scope (x.box home) (x.lamports + x.fee) 1 S
+                { S.credit (x.deposit home) j with has := S.has, notes := L, published := S.publish (some r) } ∧
               L.made[S.notes.made.length]? = some n ∧ cmBytes n = x.noteCm.toList ∧
               S.notes.made.length ∉ L.used ∧ Retained d L ∧
-              PanZk.Pool.Pool5Spend.QuadMemberAt d (PanZk.Pool.Pool5Spend.pool5Root d (leavesOf L.made)) n.cm S.notes.made.length) ∨
+              PanZk.Pool.Pool5Spend.QuadMemberAt d (PanZk.Pool.Pool5Spend.pool5Root d (leavesOf L.made)) n.cm S.notes.made.length)) ∨
         ∃ t, Ran ctx false w1 w' (Bytes.toNat x.payer.toList) x.amount [] [] ∧ (k, .expired t) ∈ v.records ∧
           ∀ v', Book.Then H q N vault here (fun k => asks (said k)) (Book.program H) v v' →
             ∀ p t' j, (k, .filled p t' j) ∉ v'.records) := by
   have takes : (x.deposit home).amount.toNat = x.lamports + x.fee := by
     simp only [NamedInvoice.deposit, BitVec.toNat_ofNat, Nat.mod_eq_of_lt plan.fits]
-  have h := keyless_box_onboarding (b := x.box) (d := d) (scope := scope)
-    o was dep hG new hist means tm op desk plan.invoice hashed plan.note takes shaped asked native named worth
-    (sent := some r) (.inr ⟨r, rfl, congrArg Vector.toList record.1, record.2⟩)
+  have land : LandNote x.state x.noteCm (some r) := ⟨rfl, .inr ⟨r, rfl, record⟩⟩
+  have h := keyless_box_onboarding (b := x.box home) (d := d) (scope := scope)
+    o was tracked dep hG new hist means tm op desk plan.invoice hashed plan.note rfl takes shaped asked native named worth
+    (sent := some r) (landNote_accepts land)
   rw [takes, plan.wei, plan.from_, ← plan.note] at h
   refine h.imp_right (Or.imp_right ?_)
-  rintro ⟨w1, k, closed, order, ⟨p, t, j, paid, py, mem, made, dp, lands⟩ | back⟩
-  · exact ⟨w1, k, closed, order, .inl ⟨p, t, j, paid, py, mem, made, dp,
-      ⟨rfl, .inr ⟨r, rfl, record⟩⟩,
+  rintro ⟨w1, k, closed, once, order, ⟨p, t, j, paid, py, mem, made, dp, lands⟩ | back⟩
+  · exact ⟨w1, k, closed, once, order, .inl ⟨p, t, j, paid, py, mem, made, dp,
+      land,
       (tooth_unbound_landnote_record_strips_recipient_discovery x.state review.required).2, lands⟩⟩
-  · exact ⟨w1, k, closed, order, .inr back⟩
+  · exact ⟨w1, k, closed, once, order, .inr back⟩
 
-#assert_std_axioms directory_payment_current pre_rotation_record_refused landing_publishes_record
+#assert_std_axioms reviewed_landing_agrees landNote_accepts directory_payment_current pre_rotation_record_refused landing_publishes_record
 #assert_std_axioms tooth_unbound_landnote_record_strips_recipient_discovery same_record compiled_order_binds_box
   named_invoice_prevents_recipient_and_memo_substitution named_crosschain_fill_atomic_or_refund
 
