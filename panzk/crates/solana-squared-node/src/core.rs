@@ -2440,6 +2440,8 @@ impl NodeCore {
         let c = &self.common;
         let mut v = json!({
             "role": self.role.as_str(), "build": crate::BUILD, "peer": self.peer_id, "epoch": c.terms.as_ref().map_or(c.com.roster.epoch, |t| t.last().epoch), "next_entry_signed_by": c.terms.as_ref().map(Terms::signers), "epoch_ends": c.terms.as_ref().map(|t| c.env.shares.numbers(t.last().epoch).end), "certified_seq": c.views.last_key_value().map(|v| *v.0),
+            // Batches in the state that wallets are answered from, as `/state` has them, for whoever waits for one: `null` while there is no such state.
+            "batches": c.lacks_state().is_none().then(|| c.state().seq),
             // Batches that a quorum certified, as far as this node has them, and L1 has not settled: every node says it, also when who makes the batches is down.
             "certified_unsettled": c.views.last_key_value().zip(c.l1.as_ref()).map(|(v, l)| (*v.0 + 1).saturating_sub(l.seq)),
             // What the crossings of private orders have put into the shielded account beyond its notes, and draw on.

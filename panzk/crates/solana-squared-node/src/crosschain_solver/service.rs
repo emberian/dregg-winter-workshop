@@ -530,7 +530,7 @@ impl Solver {
             return Err("order paid by a competitor".into());
         }
         // From here on anybody may hand in the receipt, so the search for its batch begins here.
-        self.save(&id, "search", json!(num(&self.node.ask("/state", None)?, "batches")?))?;
+        self.save(&id, "search", json!(num(&self.node.ask("/status", None)?, "batches")?))?;
         self.save(&id, "paid", json!({"order":hex::encode(id), "slot":hex::encode(slot)}))?;
         Ok("paid, waiting for a final block with the receipt".into())
     }

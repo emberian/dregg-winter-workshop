@@ -1346,22 +1346,24 @@ impl Server {
         }
     }
 
-    /// Batches so far, as `/state` has them.
-    fn batches(v: &Value) -> Option<u64> {
-        v.get("batches")?.as_str()?.parse().ok()
-    }
-
-    /// Wait until this node has seen every batch the sequencer has, so that a wallet that reads `/state` next finds its notes.
+    /// Wait until this node has seen every batch the sequencer has, so that a wallet that reads `/state` next finds its notes. Both say how many in their status, whose size has nothing to do with
+    /// how many notes there are.
     async fn catch_up(&self) {
-        let (_, b) = self.forward(Method::GET, "/state", Vec::new()).await;
-        let Some(want) = serde_json::from_slice::<Value>(&b).ok().and_then(|v| Self::batches(v.get("ok")?)) else { return };
         let end = Instant::now() + CATCH_UP;
+        let mut want = None;
         while Instant::now() < end {
-            match self.ask(RpcRequest::GetDeskState).await {
-                Ok(RpcResponse::Ok(v)) if Self::batches(&v).is_some_and(|n| n >= want) => return,
-                Err(_) => return,
-                _ => tokio::time::sleep(Duration::from_millis(50)).await,
+            if want.is_none() {
+                let (_, b) = self.forward(Method::GET, "/status", Vec::new()).await;
+                want = serde_json::from_slice::<Value>(&b).ok().and_then(|v| v["ok"]["batches"].as_u64());
             }
+            if let Some(want) = want {
+                match self.ask(RpcRequest::Status).await {
+                    Ok(RpcResponse::Ok(v)) if v["batches"].as_u64().is_some_and(|n| n >= want) => return,
+                    Err(_) => return,
+                    _ => {}
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
 

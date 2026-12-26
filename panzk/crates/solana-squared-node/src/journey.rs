@@ -214,7 +214,7 @@ impl Journey {
     fn certified(&self) -> Result<(u64, u64), String> {
         self.until("the batches to be certified", || {
             let s = self.ask("/next", None)?;
-            let seen = num(&self.ask("/state", None)?["batches"])?;
+            let seen = num(&self.ask("/status", None)?["batches"])?;
             let next = num(&s["seq"])?;
             if seen != next || next < self.least.load(Ordering::Relaxed) {
                 return Ok(None);
@@ -278,7 +278,7 @@ impl Journey {
         // By a state that is no older than the last one it showed: it may have begun again since.
         let v = patiently(|| {
             let v = self.ask(&format!("/light/account/{}", hex::encode(address_of(&key))), None)?;
-            let (batches, seen) = (if v.is_null() { num(&self.ask("/state", None)?["batches"])? } else { num(&v["seq"])? + 1 }, self.next.load(Ordering::Relaxed));
+            let (batches, seen) = (if v.is_null() { num(&self.ask("/status", None)?["batches"])? } else { num(&v["seq"])? + 1 }, self.next.load(Ordering::Relaxed));
             if batches >= seen { Ok(v) } else { Err(format!("the light client shows the state after {batches} batches, and had shown the one after {seen}")) }
         })?;
         // It says so when nothing is at the address.
@@ -959,6 +959,47 @@ mod tests {
     use panzk_zkvm::solana_squared::batch::publish;
     use panzk_zkvm::solana_squared::operator::Certificate;
     use panzk_zkvm::solana_squared::step::Ledger;
+
+    /// Whoever waits for a batch asks for a number, and never for the history of the notes.
+    #[test]
+    fn waiting_for_a_batch_reads_no_notes() {
+        use std::io::{BufRead as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (asked, all) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            // The third batch is certified at the third look.
+            let mut looks = 0_usize;
+            for s in listener.incoming() {
+                let mut s = s.unwrap();
+                let mut r = std::io::BufReader::new(s.try_clone().unwrap());
+                let (mut first, mut line) = (String::new(), String::new());
+                r.read_line(&mut first).unwrap();
+                while r.read_line(&mut line).unwrap() > 2 {
+                    line.clear();
+                }
+                let path = first.split(' ').nth(1).unwrap().to_string();
+                let said = match &*path {
+                    "/next" => json!({ "ok": { "seq": "3", "slot": "9" } }),
+                    "/status" => {
+                        looks += 1;
+                        let batches = [Value::Null, json!(2), json!(3)][looks.min(3) - 1].clone();
+                        json!({ "ok": { "batches": batches } })
+                    }
+                    _ => json!({ "error": "not a small question" }),
+                };
+                asked.send(path).unwrap();
+                let said = said.to_string();
+                write!(s, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{said}", said.len()).unwrap();
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let made = crate::cli::generate_cluster_configs(&crate::cli::KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 0, tickets: 0, ..crate::cli::KeygenOptions::new(dir.path().join("net")) }).unwrap();
+        NetworkManifest { light_client_url: url, ..made.manifest }.save(&made.network).unwrap();
+        let j = Journey::open(&made.network, &made.keys_dir.join("payer.key"), Duration::from_secs(60)).unwrap();
+        assert_eq!(j.certified(), Ok((3, 9)));
+        assert_eq!(all.try_iter().collect::<Vec<_>>(), ["/next", "/status"].repeat(3));
+    }
 
     #[test]
     fn oblivious_l1_snapshot_payload_verifies_and_rejects_tampering() {

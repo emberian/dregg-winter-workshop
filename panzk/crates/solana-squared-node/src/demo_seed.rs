@@ -390,8 +390,7 @@ impl Seeder {
     fn certified(&self) -> Result<(u64, u64), String> {
         self.until("batches to be certified", || {
             let next = self.ask("/next", None)?;
-            let state = self.ask("/state", None)?;
-            let seen = json_u64(&state["batches"])?;
+            let seen = json_u64(&self.ask("/status", None)?["batches"])?;
             let seq = json_u64(&next["seq"])?;
             let slot = json_u64(&next["slot"])?;
             Ok((seen == seq && seen > 0).then_some((seq, slot)))

@@ -436,6 +436,15 @@ fn notes_trade_and_leave(n: &Net) {
     let s = state();
     let (mine, tree) = w.find(&s);
     assert_eq!(mine.iter().map(|m| m.1.note.amount).collect::<Vec<_>>(), [num(&paid["lamports"]), num(&paid["tokens"])]);
+    // What it waited by is the number of batches alone: no note is in the answer, of either node.
+    for at in [&n.gateway, &n.sequencer] {
+        let status = ask("GET", &format!("{at}/status"), None).unwrap();
+        assert!(num(&status["batches"]) >= num(&s["batches"]), "{status}");
+        let said = status.to_string();
+        let of = &s["of"];
+        let notes = of["leaves"].as_array().unwrap().iter().chain(of["records"].as_array().unwrap().iter().map(|r| &r["ciphertext"]));
+        assert!(notes.map(text).all(|x| !said.contains(x)), "{said}");
+    }
     light::verify(&n.m().handoff().unwrap().to_bytes(), &unhex(&s["light"])).unwrap();
 
     let (inst_scope, profile) = (amm::scope(&n.inst, &env.notes), n.m().bin_profile());
