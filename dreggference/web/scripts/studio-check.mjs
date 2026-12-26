@@ -25,7 +25,7 @@ async function person(who, at, phone = false) {
   const context = await browser.newContext({ viewport: phone ? { width: 390, height: 820 } : { width: Number(arg("--width") ?? 1280), height: 900 }, acceptDownloads: true });
   context.setDefaultTimeout(60_000);
   await context.addInitScript(() => { if (navigator.clipboard) navigator.clipboard.writeText = async t => { window.copied = t; }; });
-  if (arg("--node")) await context.addInitScript(n => { if (!localStorage.getItem("solana2/node")) localStorage.setItem("solana2/node", n); }, arg("--node"));
+  if (arg("--node")) await context.addInitScript(n => { if (location.protocol !== "about:" && !localStorage.getItem("solana2/node")) localStorage.setItem("solana2/node", n); }, arg("--node"));
   const page = await context.newPage(), sent = [];
   // Those of a worker too.
   context.on("request", r => sent.push({ what: r.method() + " " + new URL(r.url()).pathname, body: r.postDataBuffer() ?? Buffer.alloc(0) }));

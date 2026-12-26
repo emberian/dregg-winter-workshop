@@ -197,8 +197,8 @@ async function withNothing() {
   await cleo.shot("2-paid");
   await until("ben to have it", async () => { await ben.page.mouse.click(5, 5); return await ben.holds() === "0.007"; }, PATIENCE);
   step("cleo, who has no account here, paid ben's request from her Solana wallet");
-  for (const at of [link, SITE + "/#/take/12", SITE + "/#/ask/" + "1".repeat(32)]) {
-    const p = await person("late", at); await p.page.getByRole("heading", { level: 1, name: /This link is empty|This link is incomplete|Nobody has this account/ }).waitFor(); await p.page.context().close();
+  for (const [at, says] of [[link, /^This link is empty$/], [SITE + "/#/take/12", /^This link is incomplete$/], [SITE + "/#/ask/" + "1".repeat(32), /^This account cannot receive a deposit on /]]) {
+    const p = await person("late", at); await p.page.getByRole("heading", { level: 1, name: says }).waitFor(); await p.page.context().close();
   }
 }
 

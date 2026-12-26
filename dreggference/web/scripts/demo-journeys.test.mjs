@@ -4,7 +4,8 @@
 //   against a network that runs:   DEMO_SITE=http://127.0.0.1:4392 DEMO_NODE=http://127.0.0.1:18902 node --test scripts/demo-journeys.test.mjs
 //   starting one (`localnet up --demo`): SOLANA_SQUARED_BIN=<solana-squared> SOLANA_SQUARED_SBF_SO=<vault program> [DIST=dist] node --test scripts/demo-journeys.test.mjs
 // PLAYWRIGHT names Playwright's index.mjs where it is not installed. DEMO_ONLY=account,link runs some rows; DEMO_SHOTS=<dir> keeps a picture of the page where a row ends.
-// The rows: account, credential, link, withdraw, name, agent, passkey, request, crossing, pool, ladder, markets (hall, pool, books, claims: `markets-check.mjs`), senders. A row whose part the network does not run is skipped, and says so.
+// The rows: account, credential, link, withdraw, name, agent, passkey, request, crossing, pool, ladder, markets (hall, pool, books, claims: `markets-check.mjs`), pages, bridge, gauge, studio, senders; and where the network has one-time
+// keys, notes, payments and keys. For those DEMO_SITE is a front with the network at /node, by a name, since a passkey is of no numeric address; for keys it has a second network at /play. A row whose part the network does not run is skipped, and says so.
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { generateKeyPairSync, sign } from "node:crypto";
@@ -17,6 +18,7 @@ import { extname, join, resolve } from "node:path";
 import { after, before, test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { base58 } from "../wallet-ext/src/wire.ts";
+import { doneAgain } from "./demo-checks.mjs";
 
 const web = fileURLToPath(new URL("..", import.meta.url)), env = process.env;
 const { chromium } = env.PLAYWRIGHT ? await import(pathToFileURL(env.PLAYWRIGHT).href) : createRequire(import.meta.url)("playwright");
@@ -64,10 +66,6 @@ before(async () => {
   browser = await chromium.launch();
 });
 after(async () => { await browser?.close(); server?.close(); down?.(); });
-
-/** What a node may refuse of what the page sent, and the wallet then does again by itself: a signature is for one batch and one state of the account, and others may close that batch first;
- *  one address may be sending too much at once; a node may be a batch behind in what it shows. Anything else that is refused was offered and did not work. */
-const AGAIN = /\/market 400: .*(signature|closed|a nullifier's insertion)|\/(submit|improve) 400: .*(signature|not the lane of batch|locked without it: seal it for the next)| 429: .*sending too much at once| 400: .*does not have the state of this ledger yet: ask again/;
 
 /** A row of the table: what its visitors do. Where it fails, what each of their pages showed is in the failure, with what the node refused them, and a picture is kept. */
 function row(name, does, options = {}) {
@@ -188,7 +186,7 @@ async function visitor(t, who, all, { key } = {}) {
   };
   const end = async () => {
     // What was said until now: for a picture of the whole page Playwright gives it a style of its own, which the page's policy refuses, and says so.
-    const others = refused.filter(r => !AGAIN.test(r)), told = [...errors];
+    const others = refused.filter(r => !doneAgain(r)), told = [...errors];
     if (shots) await page.screenshot({ path: join(shots, `${t.name.split(":")[0]}-${who}.png`), fullPage: true }).catch(() => undefined);
     assert.deepEqual(others, [], `${who}: the node refused what the page sent`);
     const policy = told.length ? await page.evaluate(() => window.__refusedByPolicy ?? []).catch(() => []) : [];
@@ -446,17 +444,34 @@ row("ladder: a lot bought from the price ladder at the price quoted, and sold ba
   await v.end();
 });
 
+/** A journey that has a script of its own, which is red by its exit. */
+const check = (script, ...args) => new Promise((done, failed) => {
+  const out = [], p = spawn(process.execPath, [join(web, "scripts", script), ...args], { cwd: web, env, stdio: ["ignore", "pipe", "pipe"] });
+  p.stdout.on("data", d => out.push(d)); p.stderr.on("data", d => out.push(d));
+  p.on("close", code => code === 0 ? done() : failed(new Error(`${script} ${args.join(" ")}:\n` + Buffer.concat(out).toString().split("\n").filter(l => !/^\s+at /.test(l)).slice(-30).join("\n"))));
+});
+const pictures = (...before) => shots ? [...before, shots] : [], minutes = ["--minutes", String(T / 60_000)];
+/** `lacks` says what this network or site has not, and then the row is skipped. */
+const script = (name, lacks, run) => test(name, { skip: !runs(name.split(":")[0]), timeout: 4 * T }, async t => { const no = await lacks(); if (no) return t.skip(no); await run(); });
+/** The network that the site itself has under `at`. */
+const served = async at => (await fetch(SITE + at + "/node/network").then(r => r.json()).catch(() => undefined))?.ok;
+const oneTime = async () => !net.oneTime ? "the accounts of this network have an ordinary key" : (await served(""))?.vault !== net.vault && "the site does not have this network at /node";
+
 test("markets: the hall, the concentrated pool, the order books and the markets of claims", { skip: !runs("markets"), timeout: 4 * T }, async t => {
   if (!net.markets) return t.skip("this network has no markets");
   // One visitor for each venue, at once, as `markets-check.mjs` has them: a row for each.
-  const run = which => new Promise((done, failed) => {
-    const out = [], p = spawn(process.execPath, [join(web, "scripts/markets-check.mjs"), "--node", NODE, "--site", SITE, "--only", which, ...(shots ? ["--shots", shots] : [])], { cwd: web, env, stdio: ["ignore", "pipe", "pipe"] });
-    p.stdout.on("data", d => out.push(d)); p.stderr.on("data", d => out.push(d));
-    p.on("close", code => code === 0 ? done() : failed(new Error(`markets-check --only ${which}:\n` + Buffer.concat(out).toString().split("\n").filter(l => !/^\s+at /.test(l)).slice(-30).join("\n"))));
-  });
-  const ends = await Promise.allSettled(["hall", "pool", "books", "claims"].map(which => t.test(which, () => run(which))));
+  const ends = await Promise.allSettled(["hall", "pool", "books", "claims"].map(which => t.test(which, () => check("markets-check.mjs", "--node", NODE, "--site", SITE, "--only", which, ...pictures("--shots")))));
   assert.deepEqual(ends.filter(e => e.status === "rejected").map(e => String(e.reason)), []);
 });
+
+script("pages: every page has its heading, fits a desk and a phone, and says nothing on the console", () => undefined, () => check("pages-check.mjs", SITE, shots ?? "", NODE));
+script("bridge: a funding order for each chain and asset, and the least that the way back pays", () => !net.notes && "this network has no notes", () => check("bridge-check.mjs", SITE, NODE));
+script("gauge: what shares of a funded venue redeem for, as the node quotes it", async () => !(net.markets && (await ask("/markets")).autopoieticVenues?.some(v => BigInt(v.totalShares) > 0n)) && "this network has no funded venue",
+  () => check("lp-check.mjs", SITE, NODE));
+script("studio: a piece is minted, checked, one trait of it shown, and given away by a name", () => !(net.studio && net.names) && "this network has no studio", () => check("studio-check.mjs", "--site", SITE, "--node", NODE, ...minutes, ...pictures("--shots")));
+script("notes: SOL paid into notes, swapped, sent to Solana, and found again by the recovery code", oneTime, () => check("notes-check.mjs", "--site", SITE, ...minutes, ...pictures("--shots")));
+script("payments: links, requests, withdrawals and a passkey's account, among five visitors", oneTime, () => check("journey-check.mjs", "--site", SITE, ...minutes, ...pictures("--shots")));
+script("keys: no page takes a wallet's key away before its owner has the recovery code", async () => await oneTime() || !await served("/play") && "the site has no second network at /play", () => check("keys-check.mjs", SITE, ...pictures()));
 
 test("senders: the node reads each request that the pages of treasuries, bounties, agents, verifiers and ledgers below make", { skip: !runs("senders") }, async () => {
   const { prepare } = await import("../src/lib/protocol_actions.ts"), { vaultDescriptor } = await import("../src/lib/ledger_objects.ts");
