@@ -2262,7 +2262,8 @@ pub struct SemExecution {
 /// A lane that has ended in a chain whose head is still running: it answered an adjacent call.
 struct EndedLane {
     inputs: Vec<u64>,
-    record: Vec<u64>,
+    /// Only a region named as a static read source needs its completed records.
+    record: Option<Box<[u64]>>,
     /// Its adjacent callee, among its region's pending lanes.
     next: Option<usize>,
     /// The row it was run as, when it made a static read (whose rows are relative to it).
@@ -2280,7 +2281,7 @@ struct ExecState {
     /// ([`Self::lay_root_chain`]).
     region_lane_inputs: Vec<Vec<Vec<u64>>>,
     /// The records of those lanes, which a static read reads.
-    region_records: Vec<Vec<Vec<u64>>>,
+    region_records: Vec<Vec<Box<[u64]>>>,
     /// Per region, whether a row of its table is fixed: a lane of it made a static read (rows
     /// relative to its own), or a static read named a row of it.
     fixed_rows: Vec<bool>,
@@ -2295,6 +2296,21 @@ struct ExecState {
 }
 
 impl ExecState {
+    fn new(regions: usize, initial_arena: Vec<u64>, seat: Option<(usize, usize)>) -> Self {
+        Self {
+            arena_words: initial_arena,
+            arena_queries: Vec::new(),
+            hash_ops: Vec::new(),
+            region_lane_inputs: vec![Vec::new(); regions],
+            region_records: vec![Vec::new(); regions],
+            fixed_rows: vec![false; regions],
+            pending: (0..regions).map(|_| Vec::new()).collect(),
+            twist_mem: BTreeMap::new(),
+            allocs: 0,
+            seat,
+        }
+    }
+
     /// Lay out a finished chain of region `k` from its head. A lane that made a static read ran
     /// as the row its chain was predicted to start at plus its depth; it must land there.
     fn lay_chain(&mut self, k: usize, head: EndedLane) -> Result<(), SemVmError> {
@@ -2309,7 +2325,9 @@ impl ExecState {
             }
             self.fixed_rows[k] |= l.read_at.is_some();
             self.region_lane_inputs[k].push(l.inputs);
-            self.region_records[k].push(l.record);
+            if let Some(record) = l.record {
+                self.region_records[k].push(record);
+            }
             cur = l.next.map(|i| self.pending[k][i].take().expect("a lane is in one chain"));
         }
         Ok(())
@@ -2339,7 +2357,7 @@ impl ExecState {
             )));
         }
         self.region_lane_inputs[k].splice(0..0, lanes.iter_mut().map(|l| std::mem::take(&mut l.inputs)));
-        self.region_records[k].splice(0..0, lanes.into_iter().map(|l| l.record));
+        self.region_records[k].splice(0..0, lanes.into_iter().filter_map(|l| l.record));
         Ok(())
     }
 
@@ -2632,7 +2650,38 @@ pub struct SemChannelSpec {
     pub recv: Vec<SemChannelPort>,
 }
 
-///
+/// Facts about static reads of a region, indexed once when the immutable book is loaded.
+#[derive(Clone, Debug, Default)]
+struct StaticReads {
+    /// A keyed or unkeyed read names this region.
+    source: bool,
+    /// An unkeyed read names this region (Lean `SemBook.peeked`).
+    read_by_position: bool,
+    /// This region makes an unkeyed shift read of another region.
+    shift_reader: bool,
+    /// Live non-self row-0 anchors (caller, enable word), one entry per port in book order.
+    anchors: Vec<(usize, usize)>,
+}
+
+impl StaticReads {
+    fn needs_chain(&self) -> bool {
+        self.read_by_position || self.shift_reader
+    }
+
+    /// The single active anchor (caller, lane variables, enable word), or the number of active
+    /// anchors if not unique. Multiple ports on the same caller still count separately.
+    fn active_anchor(&self, shape: &SemTraceShape) -> Result<(usize, usize, usize), usize> {
+        let mut active = self.anchors.iter().filter_map(|&(caller, en)| {
+            shape.region_lane_vars.get(caller).copied().flatten().map(|lv| (caller, lv, en))
+        });
+        let first = active.next().ok_or(0usize)?;
+        match active.count() {
+            0 => Ok(first),
+            rest => Err(1 + rest),
+        }
+    }
+}
+
 /// Fields are private so post-load mutation cannot desync [`Self::book_digest`] from the active
 /// regions, name, or state-root mode; [`Self::with_hash_kind`] and [`Self::with_channel`] are the
 /// controlled overrides (and [`Self::statement_bytes`] binds `hash_kind` and any attached channels
@@ -2641,6 +2690,7 @@ pub struct SemChannelSpec {
 pub struct SemVmProgram {
     name: String,
     regions: Vec<SemRegion>,
+    static_reads: Vec<StaticReads>,
     hash_kind: HashSpongeKind,
     root_mode: StateRootMode,
     /// [`Self::book_digest`].
@@ -2909,7 +2959,8 @@ impl SemVmProgram {
                 )));
             }
         }
-        Ok(Self { name: name.into(), regions, hash_kind, root_mode, book_digest, channels: Vec::new(), own_entries: None })
+        let static_reads = Self::check_static_reads(&regions)?;
+        Ok(Self { name: name.into(), regions, static_reads, hash_kind, root_mode, book_digest, channels: Vec::new(), own_entries: None })
     }
 
     /// Override the 64-byte sponge hash primitive (e.g. `Keccak256` vs `TurboShake12`) for a
@@ -3269,7 +3320,6 @@ impl SemVmProgram {
         if rd.pos != bytes.len() {
             return Err(SemVmError::Codec);
         }
-        Self::check_static_reads(&regions)?;
         let mut book_digest: BinDigest = [0; BIN_DIGEST_BYTES];
         dsig_field::keccak::turboshake256(bytes, DOMAIN_SEM_BOOK, &mut book_digest);
         Self::new(book_name, regions, hash_kind, root_mode, book_digest)
@@ -3324,9 +3374,9 @@ impl SemVmProgram {
         Ok(prog)
     }
 
-    /// Return `true` iff `word` is statically constrained to `0` on every lane of `sys`
-    /// (propagating flat `A & B == C` rows where `A & B` is identically `0` and `C` isolates `word`).
-    fn word_statically_zero(sys: &WordSystem, word: usize) -> bool {
+    /// Find words constrained to zero on every lane by propagating flat `A & B == C` rows
+    /// where `A & B` is identically zero and `C` isolates one word.
+    fn statically_zero_words(sys: &WordSystem) -> Vec<bool> {
         let mut zeros = vec![false; sys.word_count];
         let mut changed = true;
         while changed {
@@ -3366,35 +3416,47 @@ impl SemVmProgram {
                 }
             }
         }
-        word < zeros.len() && zeros[word]
+        zeros
     }
 
-    /// All live non-self row-0 anchor ports `(caller_idx, en_word)` targeting `target_id`:
-    /// either a `CallPort` with `!c.adj && c.row0 == Some(target_id)` or a keyed `.row 0`
-    /// `LookPort`, excluding self-loops (`caller_idx == target_id`) and statically dead
-    /// `en = 0` guards (`word_statically_zero`).
-    fn row0_anchors_for(regions: &[SemRegion], target_id: usize) -> Vec<(usize, usize)> {
-        let mut anchors = Vec::new();
-        for (caller_idx, caller) in regions.iter().enumerate() {
-            if caller_idx == target_id {
-                continue;
-            }
-            for e in &caller.effects {
-                let en_word = match e {
-                    SemEffect::Call(c) if !c.adj && c.row0 == Some(target_id) => Some(c.en_word),
-                    SemEffect::Look(l) if l.keyed && l.src == target_id && l.target == StaticTarget::Row(0) => {
-                        Some(l.en_word)
-                    }
-                    _ => None,
-                };
-                if let Some(en_w) = en_word {
-                    if !Self::word_statically_zero(&caller.system, en_w) {
-                        anchors.push((caller_idx, en_w));
-                    }
+    /// Index static sources, chained readers and callers by region in two passes over effects.
+    /// An out-of-range source or target is rejected by `check_static_reads` below.
+    fn index_static_reads(regions: &[SemRegion]) -> Vec<StaticReads> {
+        let mut by_region = vec![StaticReads::default(); regions.len()];
+        for (k, reader) in regions.iter().enumerate() {
+            for e in &reader.effects {
+                let SemEffect::Look(p) = e else { continue };
+                if let Some(src) = by_region.get_mut(p.src) {
+                    src.source = true;
+                    src.read_by_position |= !p.keyed;
+                }
+                if !p.keyed && p.src != k && matches!(p.target, StaticTarget::Shift(_)) {
+                    by_region[k].shift_reader = true;
                 }
             }
         }
-        anchors
+        for (k, caller) in regions.iter().enumerate() {
+            let mut zeros = None;
+            for e in &caller.effects {
+                let (target, en) = match e {
+                    SemEffect::Call(c) if !c.adj => {
+                        let Some(target) = c.row0 else { continue };
+                        (target, c.en_word)
+                    }
+                    SemEffect::Look(p) if p.keyed && p.target == StaticTarget::Row(0) => (p.src, p.en_word),
+                    _ => continue,
+                };
+                let Some(dst) = by_region.get_mut(target) else { continue };
+                if target == k || !dst.needs_chain() {
+                    continue;
+                }
+                let dead = zeros.get_or_insert_with(|| Self::statically_zero_words(&caller.system));
+                if !dead.get(en).copied().unwrap_or(false) {
+                    dst.anchors.push((k, en));
+                }
+            }
+        }
+        by_region
     }
 
     /// What a book's static reads and row-0 calls need of the other regions:
@@ -3408,10 +3470,9 @@ impl SemVmProgram {
     ///   (`p.src != r.region_id`) must ALSO be a single-port chain (`r.adj_ports.len() == 1`) AND
     ///   have its physical row `0` origin anchored by a live non-self `callRow0` / keyed `.row 0`
     ///   read (or be the entry region `0`).
-    fn check_static_reads(regions: &[SemRegion]) -> Result<(), SemVmError> {
-        let has_row0_anchor = |target_id: usize| -> bool {
-            target_id == 0 || !Self::row0_anchors_for(regions, target_id).is_empty()
-        };
+    fn check_static_reads(regions: &[SemRegion]) -> Result<Vec<StaticReads>, SemVmError> {
+        let by_region = Self::index_static_reads(regions);
+        let has_row0_anchor = |target: usize| target == 0 || by_region.get(target).is_some_and(|r| !r.anchors.is_empty());
         for r in regions {
             for e in &r.effects {
                 match e {
@@ -3475,23 +3536,7 @@ impl SemVmProgram {
                 }
             }
         }
-        Ok(())
-    }
-
-    /// Whether some region reads region `k` by position (Lean `SemBook.peeked`): then `k`'s table
-    /// is held to one chain by the adjacent link.
-    fn read_by_position(&self, k: usize) -> bool {
-        self.regions.iter().flat_map(|r| &r.effects).any(|e| matches!(e, SemEffect::Look(p) if !p.keyed && p.src == k))
-    }
-
-    /// Whether single-port chain region `k` makes a cross-region unkeyed `StaticTarget::Shift`
-    /// read: holding `k` to one chain prevents spare reader rows before a floated reader chain.
-    fn shifts_by_position_across_regions(&self, k: usize) -> bool {
-        let r = &self.regions[k];
-        r.adj_ports.len() == 1
-            && r.effects
-                .iter()
-                .any(|e| matches!(e, SemEffect::Look(p) if !p.keyed && matches!(p.target, StaticTarget::Shift(_)) && p.src != k))
+        Ok(by_region)
     }
 
     fn from_pinned_sembook(bytes: &[u8], expected_sha256: &str, label: &str) -> Result<Self, SemVmError> {
@@ -3741,18 +3786,7 @@ impl SemVmProgram {
                 abi.map_or(0, |a| a.nargs)
             )));
         }
-        let mut st = ExecState {
-            arena_words: initial_arena,
-            arena_queries: Vec::new(),
-            hash_ops: Vec::new(),
-            region_lane_inputs: vec![Vec::new(); self.regions.len()],
-            region_records: vec![Vec::new(); self.regions.len()],
-            fixed_rows: vec![false; self.regions.len()],
-            pending: (0..self.regions.len()).map(|_| Vec::new()).collect(),
-            twist_mem: BTreeMap::new(),
-            allocs: 0,
-            seat,
-        };
+        let mut st = ExecState::new(self.regions.len(), initial_arena, seat);
         // A root-bound entry reads `pre_root` at `arg0` on every outcome.
         if self.opens_pre_root() {
             let ([a, b], [c, d]) = (st.read_cell(arg0)?, st.read_cell(arg0 ^ 1)?);
@@ -3905,7 +3939,7 @@ impl SemVmProgram {
             }
             let lane = EndedLane {
                 inputs,
-                record: region.record.iter().map(|&w| words[w]).collect(),
+                record: self.static_reads[done.region_id].source.then(|| region.record.iter().map(|&w| words[w]).collect()),
                 next: done.adj_child,
                 read_at: done.read.then_some(done.row),
             };
@@ -4278,32 +4312,15 @@ impl SemVmProgram {
             if opt_lv.is_none() {
                 continue;
             }
-            if (self.read_by_position(k) || self.shifts_by_position_across_regions(k)) && k != 0 {
-                let active_anchors: Vec<(usize, usize)> = Self::row0_anchors_for(&self.regions, k)
-                    .into_iter()
-                    .filter_map(|(caller, _)| {
-                        shape
-                            .region_lane_vars
-                            .get(caller)
-                            .copied()
-                            .flatten()
-                            .map(|lv_c| (caller, lv_c))
+            if self.static_reads[k].needs_chain() && k != 0 {
+                let (caller, lv_c, _) = self.static_reads[k].active_anchor(shape).map_err(|count| {
+                    let name = &self.regions[k].name;
+                    SemVmError::InvalidStatement(if count == 0 {
+                        format!("active chained region '{name}' lacks an active row-0 anchor caller in trace_shape")
+                    } else {
+                        format!("active chained region '{name}' has {count} active row-0 anchor callers; unique origin anchor required")
                     })
-                    .collect();
-                if active_anchors.is_empty() {
-                    return Err(SemVmError::InvalidStatement(format!(
-                        "active chained region '{}' lacks an active row-0 anchor caller in trace_shape",
-                        self.regions[k].name
-                    )));
-                }
-                if active_anchors.len() != 1 {
-                    return Err(SemVmError::InvalidStatement(format!(
-                        "active chained region '{}' has {} active row-0 anchor callers; unique origin anchor required",
-                        self.regions[k].name,
-                        active_anchors.len()
-                    )));
-                }
-                let (caller, lv_c) = active_anchors[0];
+                })?;
                 if caller != 0 && lv_c != 0 {
                     return Err(SemVmError::InvalidStatement(format!(
                         "active chained region '{}' has multi-lane non-entry anchor caller '{}' (lane_vars={lv_c}); row-0 origin cannot be uniquely pinned",
@@ -4649,7 +4666,7 @@ impl SemVmProgram {
                     source: RecordSource::Host,
                     record: r.record.clone(),
                     ports: r.adj_ports.clone(),
-                    chain: (self.read_by_position(k) || self.shifts_by_position_across_regions(k)) && !skip_check("chain"),
+                    chain: self.static_reads[k].needs_chain() && !skip_check("chain"),
                 });
             }
             if !skip_check("exec") {
@@ -5169,8 +5186,8 @@ impl SemVmProgram {
         Ok(ZkPlan { entry: entry.clone(), layout })
     }
 
-    /// Cryptographically pin row-0 activation of every active chained region (`read_by_position`
-    /// or `shifts_by_position_across_regions`) to its active row-0 anchor (`H-02`), closing
+    /// Cryptographically pin row-0 activation of every active chained region
+    /// ([`StaticReads::needs_chain`]) to its active row-0 anchor (`H-02`), closing
     /// runtime `en = 0` guarded-anchor bypasses:
     /// - The chained region `stmt.entry_region` needs nothing here: its lane `0` is the root,
     ///   whose record the wiring copies from the entry ([`Self::wire_root_call`]).
@@ -5189,37 +5206,20 @@ impl SemVmProgram {
     ) -> Result<(), SemVmError> {
         for (k, opt_lv) in shape.region_lane_vars.iter().enumerate() {
             let Some(lv_k) = *opt_lv else { continue };
-            if k as u64 == stmt.entry_region || !(self.read_by_position(k) || self.shifts_by_position_across_regions(k)) {
+            if k as u64 == stmt.entry_region || !self.static_reads[k].needs_chain() {
                 continue;
             }
             let r_k = &self.regions[k];
             let k_co = SimdWordAndCo::bound(layout, &format!("r{k}"), &r_k.system, lv_k)
                 .map_err(|e| SemVmError::Layout(format!("r{k} row0 pin: {e:?}")))?;
-            let active_anchors: Vec<(usize, usize, usize)> = Self::row0_anchors_for(&self.regions, k)
-                .into_iter()
-                .filter_map(|(caller, en_w)| {
-                    shape
-                        .region_lane_vars
-                        .get(caller)
-                        .copied()
-                        .flatten()
-                        .map(|lv_c| (caller, lv_c, en_w))
+            let (caller, lv_c, anchor_en_w) = self.static_reads[k].active_anchor(shape).map_err(|count| {
+                let name = &r_k.name;
+                SemVmError::InvalidStatement(if count == 0 {
+                    format!("active chained region '{name}' lacks an active row-0 anchor caller for entry_region {}", stmt.entry_region)
+                } else {
+                    format!("active chained region '{name}' has {count} active row-0 anchor callers; multi-anchor origin pinning is unsupported")
                 })
-                .collect();
-            if active_anchors.is_empty() {
-                return Err(SemVmError::InvalidStatement(format!(
-                    "active chained region '{}' lacks an active row-0 anchor caller for entry_region {}",
-                    r_k.name, stmt.entry_region
-                )));
-            }
-            if active_anchors.len() != 1 {
-                return Err(SemVmError::InvalidStatement(format!(
-                    "active chained region '{}' has {} active row-0 anchor callers; multi-anchor origin pinning is unsupported",
-                    r_k.name,
-                    active_anchors.len()
-                )));
-            }
-            let (caller, lv_c, anchor_en_w) = active_anchors[0];
+            })?;
             if caller as u64 != stmt.entry_region && lv_c != 0 {
                 return Err(SemVmError::InvalidStatement(format!(
                     "active chained region '{}' has multi-lane non-entry anchor caller '{}' (lane_vars={lv_c}); row-0 origin cannot be uniquely pinned",
@@ -6108,29 +6108,31 @@ impl SemVmProgram {
             b[1..].copy_from_slice(&f.to_le_bytes());
             b
         });
-        let mut words: Vec<u64> = Vec::new();
-        words.extend_from_slice(&exec.post_root);
-        words.push(exec.activation_counts.len() as u64);
-        words.extend(exec.activation_counts.iter().map(|&n| n as u64));
-        words.push(exec.region_lane_inputs.len() as u64);
-        for region in &exec.region_lane_inputs {
-            words.push(region.len() as u64);
-            for act in region {
-                words.push(act.len() as u64);
-                words.extend_from_slice(act);
+        let emit = |write: &mut dyn FnMut(&[u64])| {
+            write(&exec.post_root);
+            write(&[exec.activation_counts.len() as u64]);
+            for &n in &exec.activation_counts {
+                write(&[n as u64]);
             }
-        }
-        words.push(exec.arena_queries.len() as u64);
-        for (cell, pair) in &exec.arena_queries {
-            words.push(*cell);
-            words.extend_from_slice(pair);
-        }
-        words.push(exec.hash_ops.len() as u64);
-        for (input, out) in &exec.hash_ops {
-            words.extend_from_slice(input);
-            words.extend_from_slice(out);
-        }
-        XofRng::bound(seed, b"panzk-zkvm/sem_vm/prove_zk/rng/v1", &[&public, &private, &fuel], &[&words, &exec.arena_words])
+            write(&[exec.region_lane_inputs.len() as u64]);
+            for region in &exec.region_lane_inputs {
+                write(&[region.len() as u64]);
+                for act in region {
+                    write(&[act.len() as u64]);
+                    write(act);
+                }
+            }
+            write(&[exec.arena_queries.len() as u64]);
+            for (cell, pair) in &exec.arena_queries {
+                write(&[*cell, pair[0], pair[1]]);
+            }
+            write(&[exec.hash_ops.len() as u64]);
+            for (input, out) in &exec.hash_ops {
+                write(input);
+                write(out);
+            }
+        };
+        XofRng::bound_streaming(seed, b"panzk-zkvm/sem_vm/prove_zk/rng/v1", &[&public, &private, &fuel], emit, &[&exec.arena_words])
     }
 
     #[cfg(test)]
@@ -9533,7 +9535,7 @@ mod tests {
     #[test]
     fn a_reader_at_another_row_finds_no_second_chain() {
         let prog = SemVmProgram::embedded_static_reads().unwrap();
-        assert!(prog.read_by_position(1) && !prog.read_by_position(0) && !prog.read_by_position(2), "the state chain is the one region read by position");
+        assert_eq!(prog.static_reads.iter().map(|r| r.read_by_position).collect::<Vec<_>>(), [false, true, false]);
         let (n, s0, s1) =
             (2u64, 0x0123_4567_89ab_cdefu64, 0x0bad_0bad_0bad_0badu64);
 
@@ -9654,7 +9656,7 @@ mod tests {
     #[test]
     fn a_reader_displaced_by_a_spare_row_finds_no_second_chain() {
         let prog = SemVmProgram::embedded_static_reads().unwrap();
-        assert!(prog.shifts_by_position_across_regions(2) && !prog.shifts_by_position_across_regions(1));
+        assert!(prog.static_reads[2].shift_reader && !prog.static_reads[1].shift_reader);
         let (n, s0, fuel, x) = (2u64, 5u64, 100u64, 0xdead_beef_cafe_babeu64);
         let honest = prog.execute(0, n, s0, fuel, [0; 4], vec![]).unwrap();
         assert_eq!(honest.statement.ret0, 10_680_138_878_943_919_125);
@@ -9822,7 +9824,7 @@ mod tests {
             .effects
             .retain(|e| !matches!(e, SemEffect::Call(c) if c.row0 == Some(1)));
         dead_caller_prog.regions.push(helper_region);
-        SemVmProgram::check_static_reads(&dead_caller_prog.regions)
+        dead_caller_prog.static_reads = SemVmProgram::check_static_reads(&dead_caller_prog.regions)
             .expect("program with helper region 3 anchoring region 1 passes static read check");
         let dead_caller_shape = SemTraceShape {
             region_lane_vars: vec![Some(0), Some(0), Some(0), None],
@@ -9856,6 +9858,7 @@ mod tests {
         second_anchor.name = "second_anchor_caller".into();
         second_anchor.effects.retain(|e| matches!(e, SemEffect::Call(c) if c.row0 == Some(1)));
         two_anchor_prog.regions.push(second_anchor);
+        two_anchor_prog.static_reads = SemVmProgram::check_static_reads(&two_anchor_prog.regions).unwrap();
         let two_anchor_shape = SemTraceShape {
             region_lane_vars: vec![Some(0), Some(0), Some(0), Some(0)],
             arena: None,
@@ -9869,19 +9872,68 @@ mod tests {
     }
 
     #[test]
+    fn static_reads_keep_records_only_for_named_sources() {
+        let prog = SemVmProgram::embedded_static_reads().unwrap();
+        let mut st = ExecState::new(prog.regions.len(), vec![], None);
+        prog.exec_region(0, 4, 5, &[], 100, &mut st).unwrap();
+        assert_eq!(st.region_lane_inputs.iter().map(Vec::len).collect::<Vec<_>>(), [1, 4, 4]);
+        assert_eq!(st.region_records.iter().map(Vec::len).collect::<Vec<_>>(), [0, 4, 0]);
+        let all: usize = prog.regions.iter().zip(&st.region_lane_inputs).map(|(r, inputs)| r.record.len() * inputs.len()).sum();
+        let kept: usize = st.region_records.iter().flatten().map(|record| record.len()).sum();
+        assert_eq!((all, kept), (80, 36));
+        let src = &prog.regions[1];
+        for (input, record) in st.region_lane_inputs[1].iter().zip(&st.region_records[1]) {
+            let words = src.jit.eval_1_vec(input);
+            assert!(record.iter().copied().eq(src.record.iter().map(|&i| words[i])));
+        }
+
+        // Keyed reads still need records even when no positional read requires a single chain.
+        let mut keyed = prog.clone();
+        for effect in keyed.regions.iter_mut().flat_map(|r| &mut r.effects) {
+            if let SemEffect::Look(p) = effect {
+                p.keyed = true;
+            }
+        }
+        keyed.static_reads = SemVmProgram::check_static_reads(&keyed.regions).unwrap();
+        assert!(keyed.static_reads[1].source && !keyed.static_reads[1].needs_chain());
+        let mut st = ExecState::new(keyed.regions.len(), vec![], None);
+        // Prepend two completed chains before a read fixes row zero.
+        for seed in [6, 5] {
+            keyed.exec_region(1, 0, 4, &[seed], 100, &mut st).unwrap();
+        }
+        assert_eq!(st.region_records[1].len(), 8);
+        assert_eq!((st.region_records[1][0][8], st.region_records[1][4][8]), (5, 6));
+        let rd = &keyed.regions[2];
+        let eff = rd.effects.iter().find(|e| matches!(e, SemEffect::Look(p) if p.target == StaticTarget::Row(0))).unwrap();
+        let SemEffect::Look(port) = eff else { unreachable!() };
+        let mut words = vec![0; rd.system.word_count];
+        words[port.val_words[1]] = 4;
+        words[port.val_words[6]] = 5;
+        assert_eq!(keyed.perform(eff, &words, 0, 2, &mut st).unwrap(), [100, 5, 96, 0]);
+        words[port.val_words[6]] = 6;
+        assert!(keyed.perform(eff, &words, 0, 2, &mut st).is_err());
+    }
+
+    #[test]
+    fn static_reads_reject_duplicate_anchor_ports_on_one_caller() {
+        let mut prog = SemVmProgram::embedded_static_reads().unwrap();
+        let exec = prog.execute(0, 4, 5, 100, [0; 4], vec![]).unwrap();
+        let shape = prog.compute_shape(&exec, true, false);
+        let layout = prog.build_zk_systems_and_layout(&shape, false).unwrap().layout;
+        let port = prog.regions[0].effects.iter().find(|e| matches!(e, SemEffect::Call(c) if c.row0 == Some(1))).unwrap().clone();
+        prog.regions[0].effects.push(port);
+        prog.static_reads = SemVmProgram::check_static_reads(&prog.regions).unwrap();
+        for err in [
+            prog.validate_shape(&shape, true).unwrap_err(),
+            prog.pin_active_row0_anchors(&layout, &exec.statement, &shape, &mut Wiring::default()).unwrap_err(),
+        ] {
+            assert!(format!("{err:?}").contains("2 active row-0 anchor callers"), "{err:?}");
+        }
+    }
+
+    #[test]
     fn exec_state_read_cell_huge_index_returns_error_without_overflow_panic() {
-        let mut st = ExecState {
-            arena_words: vec![11, 22, 33, 44],
-            arena_queries: Vec::new(),
-            hash_ops: Vec::new(),
-            region_lane_inputs: Vec::new(),
-            region_records: Vec::new(),
-            fixed_rows: Vec::new(),
-            pending: Vec::new(),
-            twist_mem: BTreeMap::new(),
-            allocs: 0,
-            seat: None,
-        };
+        let mut st = ExecState::new(0, vec![11, 22, 33, 44], None);
         assert_eq!(st.read_cell(0).unwrap(), [11, 22]);
         assert_eq!(st.read_cell(1).unwrap(), [33, 44]);
         // First out-of-range cell:
@@ -10505,6 +10557,62 @@ mod tests {
         assert!(on > 0 && off > 0, "both kinds seen ({on} enabled, {off} disabled)");
     }
 
+    #[test]
+    fn zk_prover_rng_stream_matches_flat_trace_at_chunk_boundaries() {
+        let prog = SemVmProgram::embedded_recursive_tree().unwrap();
+        let mut exec = prog.execute(0, 3, 0, 100, [1, 2, 3, 4], vec![0, 10, 0, 15, 0, 1, 1, 2]).unwrap();
+        let shape = prog.compute_shape(&exec, true, false);
+        let mut public = exec.statement.clone();
+        public.fuel_limit += 1;
+        let seed = [0x5e; 32];
+        // Original, contiguous serialization. Include both a query and a hash crossing the
+        // trailing chunk boundary and vary the length by padding a single activation.
+        exec.hash_ops.push(([11; 8], [13; 4]));
+        let flat = |e: &SemExecution| {
+            let mut words = e.post_root.to_vec();
+            words.push(e.activation_counts.len() as u64);
+            words.extend(e.activation_counts.iter().map(|&n| n as u64));
+            words.push(e.region_lane_inputs.len() as u64);
+            for region in &e.region_lane_inputs {
+                words.push(region.len() as u64);
+                for act in region {
+                    words.push(act.len() as u64);
+                    words.extend_from_slice(act);
+                }
+            }
+            words.push(e.arena_queries.len() as u64);
+            for (cell, pair) in &e.arena_queries {
+                words.push(*cell);
+                words.extend_from_slice(pair);
+            }
+            words.push(e.hash_ops.len() as u64);
+            for (input, output) in &e.hash_ops {
+                words.extend_from_slice(input);
+                words.extend_from_slice(output);
+            }
+            words
+        };
+        let other = flat(&exec).len() - exec.region_lane_inputs[0][0].len();
+        let parts = [prog.statement_bytes(&public, &shape), prog.statement_bytes(&exec.statement, &shape)];
+        for n in [1 << 15, 8 << 15] {
+            for len in [n - 1, n, n + 1, n + 14, n + 64] {
+                exec.region_lane_inputs[0][0].resize(len - other, 23);
+                let words = flat(&exec);
+                assert_eq!(words.len(), len);
+                let fuel = [1u8, 42, 0, 0, 0, 0, 0, 0, 0];
+                let mut expected = XofRng::bound(seed, b"panzk-zkvm/sem_vm/prove_zk/rng/v1",
+                    &[&parts[0], &parts[1], &fuel], &[&words, &exec.arena_words]);
+                let mut actual = prog.zk_prover_rng(&exec, &public, &shape, Some(42), seed);
+                // position() includes the four seed words and the byte offset.
+                assert_eq!(actual.position(), expected.position(), "words={len}");
+                let first = actual.next_u64();
+                assert_eq!(first, expected.next_u64());
+                exec.hash_ops.last_mut().unwrap().1[3] ^= 1;
+                assert_ne!(first, prog.zk_prover_rng(&exec, &public, &shape, Some(42), seed).next_u64());
+            }
+        }
+    }
+
     /// The hiding prover's generator under one seed: the same for the same execution, unrelated
     /// for two executions of the same shape (whose segment blinds it draws before the table
     /// exists), and the proof it gives is reproducible.
@@ -10522,6 +10630,8 @@ mod tests {
         assert_eq!(first(&a), first(&a));
         assert_ne!(first(&a), first(&b), "one seed, two executions");
         let pa = prog.prove(&a, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(BinZkProfile::Everyday80, dsig_binfield::Destination::Offchain), seed)).unwrap();
+        // Fixed-seed proof produced by the original contiguous trace binding.
+        assert_eq!(sha256_hex(&pa.to_bytes()), "f200ea1aa29598cf0312be7016c270b6762881525d44efc82d7e74f4c22432d8");
         assert_eq!(
             pa,
             prog.prove(&a, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(BinZkProfile::Everyday80, dsig_binfield::Destination::Offchain), seed)).unwrap(),
