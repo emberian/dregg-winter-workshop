@@ -7,7 +7,7 @@
 use super::active::Records;
 use super::{sha256, Digest50, DirectoryRoot};
 
-pub use super::active::{Asked as Query, RecordServer as CompactServer};
+pub use super::active::{Asked as Query, Described, RecordServer as CompactServer};
 
 /// The certificate binds both the descriptor bytes and the directory state.
 /// Check both pins before any query, including for an empty snapshot.

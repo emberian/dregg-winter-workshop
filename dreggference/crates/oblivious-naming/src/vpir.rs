@@ -294,31 +294,41 @@ impl CapabilityBlobStore {
     }
 }
 
-/// Build compact `108 B`-item Phase-1 gap-bucket rows (`0` Merkle sibling paths).
-pub fn compact_gap_bucket_rows(tree: &SortedGapTree, bits: u8) -> Result<Vec<Vec<u8>>, NamingError> {
+/// How many gaps each bucket holds. A gap is counted in every bucket it overlaps.
+fn gap_bucket_counts(tree: &SortedGapTree, bits: u8) -> Result<Vec<u32>, NamingError> {
     if bits == 0 || bits > 16 {
         return Err(NamingError::PirConfig("bucket_bits must be in 1..=16"));
     }
-    // Count before replicating or padding. A skewed bucket can otherwise
-    // inflate the matrix far beyond the size of the directory itself.
     let mut counts = vec![0u32; 1usize << bits];
     for leaf in tree.live_leaves() {
         for i in overlapping_buckets(leaf, bits)? {
             counts[i] = counts[i].checked_add(1).ok_or(BAD)?;
         }
     }
-    let longest = counts.iter().copied().max().unwrap_or(1) as usize;
-    let padded = longest
+    Ok(counts)
+}
+
+fn gap_bucket_bytes(count: u32) -> Result<usize, NamingError> {
+    (count as usize)
         .checked_mul(COMPACT_GAP_ITEM_BYTES)
         .and_then(|n| n.checked_add(4))
-        .ok_or(BAD)?;
-    check_size(counts.len(), padded)?;
-    let mut rows: Vec<_> = counts
-        .into_iter()
-        .map(|n| {
-            let mut row = Vec::with_capacity(padded);
-            row.extend(n.to_le_bytes());
-            row
+        .ok_or(BAD)
+}
+
+/// The Phase-1 gap buckets: a count and that many `108 B` items each, with
+/// no Merkle paths and no padding. [`Packed`] lays them into rows.
+pub fn compact_gap_buckets(tree: &SortedGapTree, bits: u8) -> Result<Vec<Vec<u8>>, NamingError> {
+    // Count before replicating, and size the table from the counts alone.
+    let counts = gap_bucket_counts(tree, bits)?;
+    let lens = counts.iter().map(|&n| gap_bucket_bytes(n)).collect::<Result<Vec<_>, _>>()?;
+    packed_shape(lens.iter().copied())?;
+    let mut buckets: Vec<_> = counts
+        .iter()
+        .zip(&lens)
+        .map(|(n, &len)| {
+            let mut bucket = Vec::with_capacity(len);
+            bucket.extend(n.to_le_bytes());
+            bucket
         })
         .collect();
     for (index, &leaf) in tree.live_leaves().iter().enumerate() {
@@ -327,13 +337,10 @@ pub fn compact_gap_bucket_rows(tree: &SortedGapTree, bits: u8) -> Result<Vec<Vec
             leaf,
         };
         for bucket in overlapping_buckets(&leaf, bits)? {
-            item.encode_into(&mut rows[bucket]);
+            item.encode_into(&mut buckets[bucket]);
         }
     }
-    for row in &mut rows {
-        row.resize(padded, 0);
-    }
-    Ok(rows)
+    Ok(buckets)
 }
 
 /// Build compact fixed-width `340 B` Phase-2 record rows from an [`ObliviousDirectory`], storing
@@ -671,13 +678,13 @@ pub struct VpirSnapshot {
     pub history: AccountHistory,
 }
 
-struct Index {
+pub(crate) struct Index {
     gaps: SortedGapTree,
     records: SlotRecordMerkleTree,
     slots: BTreeMap<Digest50, usize>,
     headers: Vec<[u8; 32]>,
-    preimage: DirectoryPreimage,
-    state: Digest50,
+    pub(crate) preimage: DirectoryPreimage,
+    pub(crate) state: Digest50,
 }
 
 fn split_entry(bytes: &[u8]) -> Result<(CompactRecordHeaderRow, &[u8]), NamingError> {
@@ -843,7 +850,7 @@ impl VpirSnapshot {
         context: EpochContext,
         entries: Vec<Vec<u8>>,
     ) -> Result<Self, NamingError> {
-        Self::living_at(scope, epoch, context, AccountHistory::empty(0, 16), entries, None)
+        Ok(Self::living_at(scope, epoch, context, AccountHistory::empty(0, 16), entries, None)?.0)
     }
 
     fn living_at(
@@ -853,33 +860,18 @@ impl VpirSnapshot {
         history: AccountHistory,
         entries: Vec<Vec<u8>>,
         expected: Option<&DirectoryPreimage>,
-    ) -> Result<Self, NamingError> {
-        for e in &entries {
-            if split_entry(e)?.0.flags & ROW_FLAG_LIVING_RECORD == 0 {
-                return Err(BAD);
-            }
-        }
-        let index = Index::build(32, epoch, context, history, &entries)?;
-        if expected.is_some_and(|raw| *raw != index.preimage) {
-            return Err(NamingError::StaleDirectory);
-        }
-        let root = DirectoryRoot::of_parts(
-            scope,
-            32,
-            index.gaps.root(),
-            index.gaps.next_free_idx(),
-            index.records.root(),
-            [0; 32],
-            epoch,
-            history.slot,
-        );
-        Ok(Self {
-            root,
-            context,
-            entries,
-            account_epoch: epoch,
-            history,
-        })
+    ) -> Result<(Self, Index), NamingError> {
+        let (root, index) = living_index(scope, epoch, context, history, &entries, expected)?;
+        Ok((
+            Self {
+                root,
+                context,
+                entries,
+                account_epoch: epoch,
+                history,
+            },
+            index,
+        ))
     }
 
     /// Rebuild from the exact directory account preimage. The reader compares
@@ -889,8 +881,23 @@ impl VpirSnapshot {
         preimage: &DirectoryPreimage,
         entries: Vec<Vec<u8>>,
     ) -> Result<Self, NamingError> {
+        Ok(Self::from_account_indexed(scope, preimage, entries)?.0)
+    }
+
+    /// [`Self::from_account`] with the index it was checked by, which opens
+    /// the same snapshot to a reader or a server without a second build.
+    pub(crate) fn from_account_indexed(
+        scope: [u8; 32],
+        preimage: &DirectoryPreimage,
+        entries: Vec<Vec<u8>>,
+    ) -> Result<(Self, Index), NamingError> {
         let (context, epoch, history) = account_fields(preimage)?;
         Self::living_at(scope, epoch, context, history, entries, Some(preimage))
+    }
+
+    /// The index of this snapshot under its own root.
+    pub(crate) fn index(&self) -> Result<Index, NamingError> {
+        self.rebuild(&self.root)
     }
 
     /// Publisher computation. A reader must obtain this value independently.
@@ -922,6 +929,62 @@ impl VpirSnapshot {
     }
 }
 
+/// The compact root and index of living records under an account's fields.
+fn living_index(
+    scope: [u8; 32],
+    epoch: u64,
+    context: EpochContext,
+    history: AccountHistory,
+    entries: &[Vec<u8>],
+    expected: Option<&DirectoryPreimage>,
+) -> Result<(DirectoryRoot, Index), NamingError> {
+    for e in entries {
+        if split_entry(e)?.0.flags & ROW_FLAG_LIVING_RECORD == 0 {
+            return Err(BAD);
+        }
+    }
+    let index = Index::build(32, epoch, context, history, entries)?;
+    if expected.is_some_and(|raw| *raw != index.preimage) {
+        return Err(NamingError::StaleDirectory);
+    }
+    let root = DirectoryRoot::of_parts(
+        scope,
+        32,
+        index.gaps.root(),
+        index.gaps.next_free_idx(),
+        index.records.root(),
+        [0; 32],
+        epoch,
+        history.slot,
+    );
+    Ok((root, index))
+}
+
+/// What a publisher pins for the records of a certified account.
+pub struct AccountShape {
+    pub root: DirectoryRoot,
+    /// The account commitment the records were rebuilt to.
+    pub state: Digest50,
+    pub toprf_key_commit: Digest50,
+}
+
+/// Check `entries` against the account `preimage` and that their three tables
+/// fit, from one index and without compiling a table or copying a record.
+pub fn account_shape(
+    scope: [u8; 32],
+    preimage: &DirectoryPreimage,
+    entries: &[Vec<u8>],
+) -> Result<AccountShape, NamingError> {
+    let (context, epoch, history) = account_fields(preimage)?;
+    let (root, index) = living_index(scope, epoch, context, history, entries, Some(preimage))?;
+    table_shapes(entries, &index)?;
+    Ok(AccountShape {
+        root,
+        state: index.state,
+        toprf_key_commit: context.toprf_key_commit,
+    })
+}
+
 fn check_size(k: usize, bytes: usize) -> Result<(), NamingError> {
     let n = bytes.checked_mul(8).ok_or(BAD)?.div_ceil(7);
     if n > (1 << 15) || k.checked_mul(n).ok_or(BAD)? > MAX_MATRIX {
@@ -930,11 +993,89 @@ fn check_size(k: usize, bytes: usize) -> Result<(), NamingError> {
     Ok(())
 }
 
+/// Rows of a packed table that every lookup reads: the one where the item
+/// begins and the next, the first row following the last. An item is no
+/// wider than a row, so it lies within the two.
+const SPAN_ROWS: usize = 2;
+
+/// Rows read from the gap, header and sidecar tables by one lookup, whether
+/// or not the key is registered and whatever its sidecar's length.
+pub(crate) const READ_ROWS: [usize; 3] = [SPAN_ROWS, 1, SPAN_ROWS];
+
+/// Lookups that one reader key serves at one snapshot.
+pub const LOOKUPS_PER_KEY: usize = CONFIG.t_slots() / SPAN_ROWS;
+
+/// Width and row count of a packed table: items of unequal length laid end
+/// to end and cut into rows as wide as the longest. Each item adds its own
+/// length to the matrix, whatever the longest one is.
+fn packed_shape(lens: impl Iterator<Item = usize>) -> Result<(usize, usize), NamingError> {
+    let (mut width, mut total) = (4usize, 0usize);
+    for n in lens {
+        width = width.max(n);
+        total = total.checked_add(n).ok_or(BAD)?;
+    }
+    let rows = total.div_ceil(width).max(SPAN_ROWS);
+    check_size(rows, width)?;
+    Ok((width, rows))
+}
+
+struct Packed {
+    rows: Vec<Vec<u8>>,
+    /// Where each item begins in the stream, and its length.
+    spans: Vec<(usize, usize)>,
+}
+
+impl Packed {
+    fn new<'a>(items: impl Iterator<Item = &'a [u8]> + Clone) -> Result<Self, NamingError> {
+        let (width, count) = packed_shape(items.clone().map(<[u8]>::len))?;
+        let mut rows = vec![vec![0u8; width]; count];
+        let mut spans = Vec::new();
+        let mut at = 0usize;
+        for mut item in items {
+            // An empty item is read from the first rows, as any other is from its own.
+            spans.push((if item.is_empty() { 0 } else { at }, item.len()));
+            while !item.is_empty() {
+                let (row, column) = (at / width, at % width);
+                let n = item.len().min(width - column);
+                rows[row][column..column + n].copy_from_slice(&item[..n]);
+                item = &item[n..];
+                at += n;
+            }
+        }
+        Ok(Self { rows, spans })
+    }
+}
+
+/// A record's sidecar as the third table holds it. Slot zero has none, so a
+/// miss selects rows as a record without a sidecar does.
+fn sidecars(entries: &[Vec<u8>]) -> impl Iterator<Item = &[u8]> + Clone {
+    core::iter::once(&[][..]).chain(entries.iter().map(|e| &e[COMPACT_RECORD_ROW_BYTES..]))
+}
+
+fn header_rows(entries: &[Vec<u8>]) -> Result<usize, NamingError> {
+    let count = (1 + entries.len()).max(2);
+    check_size(count, COMPACT_RECORD_ROW_BYTES)?;
+    Ok(count)
+}
+
+/// Whether the three tables of `entries` fit their matrices. `index` is the
+/// one built from `entries`, so every entry has a whole header.
+fn table_shapes(entries: &[Vec<u8>], index: &Index) -> Result<(), NamingError> {
+    let counts = gap_bucket_counts(&index.gaps, bucket_bits(entries.len()))?;
+    let lens = counts.iter().map(|&n| gap_bucket_bytes(n)).collect::<Result<Vec<_>, _>>()?;
+    packed_shape(lens.into_iter())?;
+    header_rows(entries)?;
+    packed_shape(sidecars(entries).map(<[u8]>::len))?;
+    Ok(())
+}
+
 struct Table {
     layer: BsgsSubringServerLayer,
     weight: IntWeight,
     mask: BsgsPublicMask,
     width: usize,
+    /// Of a packed table: where each item lies. Empty for the header table.
+    spans: Vec<(usize, usize)>,
 }
 
 impl Table {
@@ -944,6 +1085,7 @@ impl Table {
         id: u64,
         name: &str,
         rows: &[Vec<u8>],
+        spans: Vec<(usize, usize)>,
     ) -> Result<Self, NamingError> {
         let (weight, width) = encode_rows_to_int_weight(name, rows)?;
         let (layer, mask) = BsgsSubringServerLayer::setup(cfg, crs, id, &weight)?;
@@ -952,6 +1094,7 @@ impl Table {
             weight,
             mask,
             width,
+            spans,
         })
     }
 
@@ -961,6 +1104,7 @@ impl Table {
             params: self.layer.public,
             mask: self.mask,
             width: self.width,
+            spans: self.spans,
             sketch,
         })
     }
@@ -977,36 +1121,31 @@ pub struct VpirCompactMirror {
 
 impl VpirCompactMirror {
     pub fn compile(snapshot: &VpirSnapshot) -> Result<Self, NamingError> {
-        let index = snapshot.rebuild(&snapshot.root)?;
-        Self::build(snapshot, &index, &CONFIG)
+        Self::compile_indexed(snapshot, &snapshot.index()?)
+    }
+
+    /// `index` is the one built from `snapshot`.
+    pub(crate) fn compile_indexed(snapshot: &VpirSnapshot, index: &Index) -> Result<Self, NamingError> {
+        Self::build(snapshot, index, &CONFIG)
     }
 
     fn build(snapshot: &VpirSnapshot, index: &Index, cfg: &BsgsSubringConfig) -> Result<Self, NamingError> {
         let crs = matrix_of(&snapshot.root.directory_scope);
         let bits = bucket_bits(snapshot.entries.len());
-        let buckets = compact_gap_bucket_rows(&index.gaps, bits)?;
-        let count = (1 + snapshot.entries.len()).max(2);
-        let width = 4 + snapshot
-            .entries
-            .iter()
-            .map(|e| e.len() - COMPACT_RECORD_ROW_BYTES)
-            .max()
-            .unwrap_or(0);
-        check_size(count, COMPACT_RECORD_ROW_BYTES)?;
-        check_size(count, width)?;
-        let mut headers = vec![vec![0; COMPACT_RECORD_ROW_BYTES]; count];
-        let mut blobs = vec![vec![0; width]; count];
+        let buckets = compact_gap_buckets(&index.gaps, bits)?;
+        let gaps = Packed::new(buckets.iter().map(Vec::as_slice))?;
+        let mut headers = vec![vec![0; COMPACT_RECORD_ROW_BYTES]; header_rows(&snapshot.entries)?];
         for (i, e) in snapshot.entries.iter().enumerate() {
-            let (header, blob) = e.split_at(COMPACT_RECORD_ROW_BYTES);
-            headers[i + 1].copy_from_slice(header);
-            blobs[i + 1][..4].copy_from_slice(&(blob.len() as u32).to_le_bytes());
-            blobs[i + 1][4..4 + blob.len()].copy_from_slice(blob);
+            headers[i + 1].copy_from_slice(&e[..COMPACT_RECORD_ROW_BYTES]);
         }
+        let blobs = Packed::new(sidecars(&snapshot.entries))?;
+        let gap = EpochPirMirror::LAYER_GAP_BUCKETS;
+        let slot = EpochPirMirror::LAYER_SLOT_RECORDS;
         Ok(Self {
             tables: [
-                Table::build(cfg, &crs, EpochPirMirror::LAYER_GAP_BUCKETS, "vpir-gaps", &buckets)?,
-                Table::build(cfg, &crs, EpochPirMirror::LAYER_SLOT_RECORDS, "vpir-headers", &headers)?,
-                Table::build(cfg, &crs, BLOB_LAYER, "vpir-blobs", &blobs)?,
+                Table::build(cfg, &crs, gap, "vpir-gaps", &gaps.rows, gaps.spans)?,
+                Table::build(cfg, &crs, slot, "vpir-headers", &headers, vec![])?,
+                Table::build(cfg, &crs, BLOB_LAYER, "vpir-blobs", &blobs.rows, blobs.spans)?,
             ],
         })
     }
@@ -1018,6 +1157,9 @@ impl VpirCompactMirror {
     pub(crate) fn respond(&self, key: &BsgsSubringKskUpload, queries: &Queries) -> Result<Replies, NamingError> {
         let answer = |i: usize| -> Result<_, NamingError> {
             let t = &self.tables[i];
+            if queries[i].active_rows != READ_ROWS[i] {
+                return Err(BAD);
+            }
             let masks = t.layer.prestage_ksk(key)?;
             Ok(t.layer.respond_slice(&t.weight, &queries[i], &masks)?)
         };
@@ -1030,6 +1172,9 @@ impl VpirCompactMirror {
     pub fn gap_matrix_bytes(&self) -> usize {
         self.tables[0].weight.w.len()
     }
+    pub fn sidecar_matrix_bytes(&self) -> usize {
+        self.tables[2].weight.w.len()
+    }
 }
 
 /// No serialization, debug representation, cloning or access to the
@@ -1038,7 +1183,22 @@ struct VerifierTable {
     params: BsgsSubringLayerParams,
     mask: BsgsPublicMask,
     width: usize,
+    spans: Vec<(usize, usize)>,
     sketch: BsgsSubringSketch,
+}
+
+impl VerifierTable {
+    /// The first of the rows that hold item `i` of a packed table.
+    fn row_of(&self, i: usize) -> Result<usize, NamingError> {
+        Ok(self.spans.get(i).ok_or(BAD)?.0 / self.width)
+    }
+
+    /// Item `i` out of the rows read for it.
+    fn item<'a>(&self, i: usize, rows: &'a [u8]) -> Result<&'a [u8], NamingError> {
+        let &(at, len) = self.spans.get(i).ok_or(BAD)?;
+        let start = at % self.width;
+        rows.get(start..start + len).ok_or(BAD)
+    }
 }
 
 pub struct VpirClientVerifierState {
@@ -1052,6 +1212,7 @@ pub struct VpirClientVerifierState {
 
 pub(crate) struct Pending {
     key: Digest50,
+    bucket: usize,
     slot: usize,
     queries: [BsgsSubringPending; 3],
 }
@@ -1062,12 +1223,9 @@ pub(crate) enum Verified {
 }
 
 impl VpirClientVerifierState {
-    pub(crate) fn new(
-        snapshot: &VpirSnapshot,
-        trusted_root: &DirectoryRoot,
-        trusted_dir_state_commit: &Digest50,
-        random: &[u8; 32],
-    ) -> Result<Self, NamingError> {
+    /// `index` is the one built from `snapshot`, and the caller has compared
+    /// the snapshot's root and `index.state` with its pins.
+    pub(crate) fn with_index(snapshot: &VpirSnapshot, index: Index, random: &[u8; 32]) -> Result<Self, NamingError> {
         // The WASM worker supplies fresh platform CSPRNG bytes. Drawn labels
         // separate the session from the sketches, which also absorb the layer.
         #[cfg(target_arch = "wasm32")]
@@ -1077,7 +1235,7 @@ impl VpirClientVerifierState {
             let _ = random;
             SeedSource::OsEntropy
         };
-        Self::setup(snapshot, trusted_root, trusted_dir_state_commit, &CONFIG, &entropy)
+        Self::assemble(snapshot, index, &CONFIG, &entropy)
     }
 
     fn setup(
@@ -1091,11 +1249,20 @@ impl VpirClientVerifierState {
         if index.state != *trusted_dir_state_commit {
             return Err(NamingError::StaleDirectory);
         }
+        Self::assemble(snapshot, index, cfg, entropy)
+    }
+
+    fn assemble(
+        snapshot: &VpirSnapshot,
+        index: Index,
+        cfg: &BsgsSubringConfig,
+        entropy: &SeedSource<'_>,
+    ) -> Result<Self, NamingError> {
         let [gap, header, blob] = VpirCompactMirror::build(snapshot, &index, cfg)?.tables;
         let tables = [gap.private(entropy)?, header.private(entropy)?, blob.private(entropy)?];
-        let session = BsgsSubringSession::new(cfg, &matrix_of(&trusted_root.directory_scope), entropy)?;
+        let session = BsgsSubringSession::new(cfg, &matrix_of(&snapshot.root.directory_scope), entropy)?;
         Ok(Self {
-            root: *trusted_root,
+            root: snapshot.root,
             context: snapshot.context,
             session,
             tables,
@@ -1117,20 +1284,28 @@ impl VpirClientVerifierState {
         }
         let bucket = bucket_of_name_key(&key, bucket_bits(self.index.slots.len()))?;
         let slot = self.index.slots.get(&key).copied().unwrap_or(0);
+        // Each table is asked for READ_ROWS consecutive rows from `row`, in
+        // as many of its layer's time slots.
         let select = |i: usize, row: usize| -> Result<_, NamingError> {
-            let p = &self.tables[i].params;
-            let mut x = vec![0i8; p.k];
-            *x.get_mut(row).ok_or(BAD)? = 1;
-            Ok(self.session.query_slice(p, &x, self.next, 1)?)
+            let (p, rows) = (&self.tables[i].params, READ_ROWS[i]);
+            if row >= p.k || rows > p.k {
+                return Err(BAD);
+            }
+            let mut x = vec![0i8; rows * p.k];
+            for j in 0..rows {
+                x[j * p.k + (row + j) % p.k] = 1;
+            }
+            Ok(self.session.query_slice(p, &x, rows * self.next, rows)?)
         };
-        let (g, pg) = select(0, bucket)?;
+        let (g, pg) = select(0, self.tables[0].row_of(bucket)?)?;
         let (r, pr) = select(1, slot)?;
-        let (b, pb) = select(2, slot)?;
+        let (b, pb) = select(2, self.tables[2].row_of(slot)?)?;
         self.next += 1;
         Ok((
             [g, r, b],
             Pending {
                 key,
+                bucket,
                 slot,
                 queries: [pg, pr, pb],
             },
@@ -1140,10 +1315,11 @@ impl VpirClientVerifierState {
     pub(crate) fn finish(&self, pending: Pending, replies: Replies) -> Result<Verified, NamingError> {
         let Pending {
             key,
+            bucket,
             slot,
             queries: [pg, pr, pb],
         } = pending;
-        let read = |i: usize, q| -> Result<_, NamingError> {
+        let read = |i: usize, q| -> Result<Vec<u8>, NamingError> {
             let t = &self.tables[i];
             // The engine checks session identity, layer, mask, ciphertext
             // copied into q and this session's KSK before reading v.
@@ -1151,20 +1327,28 @@ impl VpirClientVerifierState {
                 .session
                 .verify_and_decrypt_slice(q, &t.params, &replies[i], &t.mask, &t.sketch)
                 .map_err(NamingError::PirSketchRejected)?;
-            let used = (t.width * 8) % 7;
-            if used != 0 && (clear.last().ok_or(BAD)? + 64) >> used != 0 {
+            if clear.len() != READ_ROWS[i] * t.params.n_cols {
                 return Err(BAD);
             }
-            decode_pir_row_bytes(&clear, t.width)
+            let used = (t.width * 8) % 7;
+            let mut out = Vec::with_capacity(READ_ROWS[i] * t.width);
+            for row in clear.chunks_exact(t.params.n_cols) {
+                if used != 0 && (row.last().ok_or(BAD)? + 64) >> used != 0 {
+                    return Err(BAD);
+                }
+                out.extend(decode_pir_row_bytes(row, t.width)?);
+            }
+            Ok(out)
         };
-        let bucket = read(0, pg)?;
+        let bucket_rows = read(0, pg)?;
         let header = read(1, pr)?;
-        let blob_row = read(2, pb)?;
-        let item = open_gap(&bucket, &self.index.gaps, &self.root, &key)?;
+        let blob_rows = read(2, pb)?;
+        // The rest of the rows read belongs to other buckets and records.
+        // The sketches have checked it against the reader's own tables.
+        let item = open_gap(self.tables[0].item(bucket, &bucket_rows)?, &self.index.gaps, &self.root, &key)?;
         let h = CompactRecordHeaderRow::from_bytes(&header)?;
-        let n = u32::from_le_bytes(blob_row[..4].try_into().unwrap()) as usize;
-        let (blob, padding) = blob_row[4..].split_at_checked(n).ok_or(BAD)?;
-        if padding.iter().any(|&b| b != 0) || tshake32(&[&header]) != self.index.headers[slot] {
+        let blob = self.tables[2].item(slot, &blob_rows)?;
+        if tshake32(&[&header]) != self.index.headers[slot] {
             return Err(BAD);
         }
         if slot == 0 {
@@ -1649,6 +1833,8 @@ pub(crate) mod tests {
         let s = VpirSnapshot::from_account(SCOPE, &preimage, vec![remaining]).unwrap();
         let server = crate::remote::active::RecordServer::from_account(SCOPE, &preimage, None, &s.entries).unwrap();
         let descriptor = &server.descriptor;
+        let described = crate::remote::active::RecordServer::describe(SCOPE, &preimage, None, &s.entries).unwrap();
+        assert_eq!((&described.descriptor, described.root, described.state), (descriptor, s.root, tshake50(&[&preimage])));
         let records = crate::remote::active::Records::read(descriptor, &crate::sha256(descriptor), &SCOPE).unwrap();
         assert_eq!(*records.root(), s.root);
         assert!(records.matches_account(&tshake50(&[&preimage])));
@@ -1754,6 +1940,90 @@ pub(crate) mod tests {
             .lookup_mode(&mirror, &s.root, &KEY_MIN, &locator(1), None)
             .is_err());
         assert!(client.is_retired());
+    }
+
+    #[test]
+    fn one_long_sidecar_adds_its_own_bytes_to_the_tables() {
+        let cells = |(width, rows): (usize, usize)| rows * (width * 8).div_ceil(7);
+        let (small, long, names) = (192usize, MAX_LIVING_RECORD_BYTES + 64, 100_000usize);
+        let many = || core::iter::repeat(small).take(names);
+        let before = packed_shape(many()).unwrap();
+        let after = packed_shape(many().chain([long])).unwrap();
+        assert_eq!((before.0, after.0), (small, long));
+        // Rows of the longest sidecar's width for every record do not fit a matrix.
+        assert!(check_size(names + 1, 4 + long).is_err());
+        // Packed, the longest sidecar costs what it holds and less than two rows of slack.
+        assert!(cells(after) <= cells(before) + 2 * cells((long, 1)));
+        // The sidecar table is full by the bytes it holds, whatever the longest is:
+        // as many records again fit beside one of 16 KB.
+        assert!(packed_shape(many().chain(many()).chain([long])).is_ok());
+        assert!(packed_shape(core::iter::repeat(long).take(4_000)).is_err());
+        // A bucket of gaps is an item of the first table in the same way.
+        let buckets = || core::iter::repeat(4 + COMPACT_GAP_ITEM_BYTES).take(1 << 16);
+        let skewed = packed_shape(buckets().chain([4 + 200 * COMPACT_GAP_ITEM_BYTES])).unwrap();
+        assert!(cells(skewed) <= cells(packed_shape(buckets()).unwrap()) + 2 * cells((skewed.0, 1)));
+
+        // Three records: no sidecar, one slot, sixty-four slots. Every lookup, and a
+        // miss, sends and receives the same frames and opens its own record.
+        let wide = LivingPrincipalRecord {
+            slots: (0..64)
+                .map(|chain_id| RoutedCapSlot::ExternalChainVoucher {
+                    chain_id,
+                    scheme_tag: 1,
+                    external_addr: [7; 32],
+                    vk_digest: [9; 32],
+                })
+                .collect(),
+            ..record(false)
+        };
+        let records = [record(false), record(true), wide];
+        let entries: Vec<_> = (1..=3u8)
+            .map(|i| {
+                let (key, k) = locator(i).derive_zero_committee_keys().unwrap();
+                let r = &records[usize::from(i) - 1];
+                seal_living_record(&k, &SCOPE, &key, 0, u64::from(i - 1), 7, r, [i; 24]).unwrap()
+            })
+            .collect();
+        let lens: Vec<_> = entries.iter().map(|e| e.len() - COMPACT_RECORD_ROW_BYTES).collect();
+        let sidecar = |i: usize| lens[i];
+        assert!(sidecar(0) == 0 && sidecar(1) == 192 && sidecar(2) > 4_000);
+        let ctx = EpochContext {
+            queue_head: KEY_MIN,
+            toprf_key_commit: KEY_MIN,
+            batch_seq: 1,
+        };
+        let s = VpirSnapshot::living(SCOPE, 2, ctx, entries).unwrap();
+        let (mirror, mut client) = pair(&s);
+        let state = client.state.as_ref().unwrap();
+        let blobs = &state.tables[2];
+        assert_eq!(blobs.width, sidecar(2));
+        assert_eq!(blobs.spans, [(0, 0), (0, 0), (0, 192), (192, sidecar(2))]);
+        assert_eq!(blobs.params.k, SPAN_ROWS);
+        assert!(account_shape(SCOPE, &s.account_preimage().unwrap(), &s.entries).is_ok_and(|a| a.root == s.root));
+        let mut shape = None;
+        for i in [4u8, 3, 1, 2] {
+            let (key, _) = locator(i).derive_zero_committee_keys().unwrap();
+            let state = client.state.as_mut().unwrap();
+            let (q, pending) = state.begin(key).unwrap();
+            let a = mirror.respond(state.ksk(), &q).unwrap();
+            let current = (
+                q.each_ref().map(|q| (q.active_rows, q.wire_bytes())),
+                a.each_ref().map(|r| (r.active_rows, r.b_star.len())),
+            );
+            assert_eq!(*shape.get_or_insert(current), current);
+            assert_eq!(current.0.map(|q| q.0), READ_ROWS);
+            match state.finish(pending, a).unwrap() {
+                Verified::Missing(_) => assert_eq!(i, 4),
+                Verified::Row(h, blob) => {
+                    let (_, k) = locator(i).derive_zero_committee_keys().unwrap();
+                    assert_eq!(blob.len(), sidecar(usize::from(i) - 1));
+                    assert_eq!(h.open_living(&blob, &k, &SCOPE).unwrap(), records[usize::from(i) - 1]);
+                }
+            }
+        }
+        // The key's time slots are spent, two a lookup in the packed tables.
+        let (key, _) = locator(1).derive_zero_committee_keys().unwrap();
+        assert!(client.state.as_mut().unwrap().begin(key).is_err());
     }
 
     #[test]

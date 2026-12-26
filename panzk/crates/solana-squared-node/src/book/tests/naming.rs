@@ -150,6 +150,60 @@ fn forced_registration_and_both_active_readers_use_the_sealed_root() {
 }
 
 #[test]
+fn a_long_sidecar_takes_its_own_room_and_a_batch_closes_once() {
+    use panzk_zkvm::solana_squared::oblivious_directory_account as od;
+    let dir = tempfile::tempdir().unwrap();
+    let (mut t, scope, notary) = cluster(dir.path(), None, vec![]);
+    let (owner, other) = (principal(7), principal(8));
+    let (first, second) = ([17; 50], [19; 50]);
+    let pay = vec![RoutedCapSlot::ShieldedPay { mlkem1024_ek_digest: [4; 32], fmd_detect_tag: [5; 32], pool_home: [6; 32] }];
+    one(&mut t, register(&scope, &owner, &notary, first, pay.clone()));
+
+    // The first owner replaces its record with one of sixty-four routes. No notary signs an update.
+    let wide: Vec<_> = (0..64).map(|chain_id| RoutedCapSlot::ExternalChainVoucher {
+        chain_id, scheme_tag: 1, external_addr: [7; 32], vk_digest: [9; 32],
+    }).collect();
+    let record = LivingPrincipalRecord { record_seq: 2, principal_pin: owner_pin(&owner), edge_label: None, slots: wide.clone() };
+    let long = seal_living_record(&[6; 32], &scope, &first, 0, 0, 0, &record, [9; 24]).unwrap();
+    assert!(long.len() - COMPACT_RECORD_ROW_BYTES > 4_000);
+    let msg = names::v2::update(&scope, &long).unwrap().digest(&names::v2::home(&scope));
+    one(&mut t, Op::Register { record: hex::encode(&long), signature: owner_sig(&owner, &msg, od::UPDATE_CONTEXT), attestation: None });
+
+    // Another owner's registration is admitted after it, in the next slot.
+    let record = LivingPrincipalRecord { record_seq: 1, principal_pin: owner_pin(&other), edge_label: None, slots: pay.clone() };
+    let raw = seal_living_record(&[6; 32], &scope, &second, 0, 1, 0, &record, [8; 24]).unwrap();
+    one(&mut t, Op::Register { record: hex::encode(&raw),
+        signature: owner_sig(&other, &registration_message(&scope, &raw, None), names::v2::OWNER_CONTEXT),
+        attestation: Some(sig(&notary, &names::v2::locator_message(&scope, &[0; 50], &raw).unwrap())) });
+    let state = &t.state.names.v2;
+    assert_eq!(state.records, [long.clone(), raw.clone()]);
+
+    // A state closes once for a slot. Later acts of the batch and its seal read that state.
+    let slot = t.state.ledger.slot + 1;
+    let closed = state.closed(&scope, slot).unwrap();
+    assert!(Arc::ptr_eq(&closed, &state.closed(&scope, slot).unwrap()));
+    assert!(!Arc::ptr_eq(&closed, &state.closed(&scope, slot + 1).unwrap()));
+
+    // The pins of the ledger are those of the tables a desk compiles, and
+    // both records open through them with frames of one size.
+    let meta = t.state.names.v2_metadata(true).unwrap();
+    let pins = names::v2::Pins::read(&meta, &scope, &t.state.names.mail().0).unwrap();
+    let local = Local::new(dir.path(), None);
+    let descriptor = local.serve(&meta, "tables", &[]).unwrap();
+    let path = format!("query/{}", hex::encode(pins.descriptor));
+    let mut sizes = None;
+    for (key, expected) in [(first, Some(&long)), (second, Some(&raw)), ([18; 50], None)] {
+        let records = compact::read(&descriptor, &pins.descriptor, &pins.root, &pins.directory).unwrap();
+        let (q, pending) = records.ask(&key, &[31; 32]).unwrap();
+        let reply = local.serve(&meta, &path, &q).unwrap();
+        assert_eq!(*sizes.get_or_insert((q.len(), reply.len())), (q.len(), reply.len()));
+        assert_eq!(pending.finish(&reply).unwrap().as_ref(), expected);
+    }
+    let (header, blob) = long.split_at(COMPACT_RECORD_ROW_BYTES);
+    assert_eq!(CompactRecordHeaderRow::from_bytes(header).unwrap().open_living(blob, &[6; 32], &scope).unwrap().slots, wide);
+}
+
+#[test]
 fn metered_toprf_survives_a_seat_restart() {
     let dir = tempfile::tempdir().unwrap();
     let committee = ToprfCommitteeSetup::deal_deterministic(17, 1, 1, &[31; 32]).unwrap();

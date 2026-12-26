@@ -1,15 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Single-use compact reader. A pinned descriptor carries the complete
 //! encrypted snapshot, never projections or server-made evaluation masks.
-//! The three queries (gap, header, padded sidecar) travel together.
+//! The three queries travel together: two rows of the packed gap buckets, one
+//! header and two rows of the packed sidecars, for every key.
 use super::*;
 use crate::toprf::ToprfPublicParams;
 use crate::vpir::{
-    CompactRecordHeaderRow, EpochContext, Pending as ActivePending, Verified, VpirClientVerifierState,
-    VpirCompactMirror, VpirSnapshot, COMPACT_RECORD_ROW_BYTES, ROW_FLAG_LIVING_RECORD,
+    account_shape, CompactRecordHeaderRow, DirectoryPreimage, EpochContext, Index, Pending as ActivePending, Verified,
+    VpirClientVerifierState, VpirCompactMirror, VpirSnapshot, COMPACT_RECORD_ROW_BYTES, READ_ROWS,
+    ROW_FLAG_LIVING_RECORD,
 };
 
-const MAGIC: &[u8; 8] = b"DRGACT04";
+const MAGIC: &[u8; 8] = b"DRGACT05";
 pub(super) const MAX_DESCRIPTOR: usize = 64 << 20;
 const BAD: NamingError = NamingError::PirConfig("invalid compact directory");
 
@@ -50,40 +52,40 @@ impl RecordServer {
         if records.len() > MOST_ROWS {
             return Err(BAD);
         }
-        let snapshot = VpirSnapshot::from_account(scope, preimage, records.to_vec())?;
-        Self::from_snapshot(&snapshot, params)
+        let (snapshot, index) = VpirSnapshot::from_account_indexed(scope, preimage, records.to_vec())?;
+        Self::compile(&snapshot, &index, params)
     }
 
     pub fn from_snapshot(snapshot: &VpirSnapshot, params: Option<&ToprfPublicParams>) -> Result<Self, NamingError> {
-        if snapshot.entries.len() > MOST_ROWS {
-            return Err(BAD);
-        }
-        let mut out = MAGIC.to_vec();
-        out.extend(snapshot.root.to_bytes());
-        out.extend(snapshot.account_preimage()?);
-        let committee = params.map_or_else(Vec::new, ToprfPublicParams::to_bytes);
-        if check_committee(&committee, &snapshot.context.toprf_key_commit).is_none() {
-            return Err(BAD);
-        }
-        put(&mut out, committee.len());
-        out.extend(committee);
-        put(&mut out, snapshot.entries.len());
-        for entry in &snapshot.entries {
-            if CompactRecordHeaderRow::from_bytes(entry.get(..COMPACT_RECORD_ROW_BYTES).ok_or(BAD)?)?.flags
-                & ROW_FLAG_LIVING_RECORD
-                == 0
-            {
-                return Err(BAD);
-            }
-            put(&mut out, entry.len());
-            out.extend(entry);
-            if out.len() > MAX_DESCRIPTOR {
-                return Err(BAD);
-            }
-        }
+        Self::compile(snapshot, &snapshot.index()?, params)
+    }
+
+    /// `index` is the one built from `snapshot`.
+    fn compile(snapshot: &VpirSnapshot, index: &Index, params: Option<&ToprfPublicParams>) -> Result<Self, NamingError> {
+        let pin = &snapshot.context.toprf_key_commit;
+        let descriptor = descriptor(&snapshot.root, &index.preimage, pin, params, &snapshot.entries)?;
         Ok(Self {
-            mirror: VpirCompactMirror::compile(snapshot)?,
-            descriptor: out,
+            mirror: VpirCompactMirror::compile_indexed(snapshot, index)?,
+            descriptor,
+        })
+    }
+
+    /// What [`Self::from_account`] would publish for these records, and whether
+    /// its tables fit, from one pass over the records and with no table built.
+    /// A ledger pins the descriptor's hash with every batch; the tables are
+    /// compiled where they are served.
+    pub fn describe(
+        scope: [u8; 32],
+        preimage: &DirectoryPreimage,
+        params: Option<&ToprfPublicParams>,
+        records: &[Vec<u8>],
+    ) -> Result<Described, NamingError> {
+        let shape = account_shape(scope, preimage, records)?;
+        let descriptor = descriptor(&shape.root, preimage, &shape.toprf_key_commit, params, records)?;
+        Ok(Described {
+            descriptor,
+            root: shape.root,
+            state: shape.state,
         })
     }
 
@@ -91,12 +93,12 @@ impl RecordServer {
         let (key, body) = bytes.split_at_checked(KEY_BYTES).ok_or(BAD)?;
         let key = ReaderKey::from_bytes(key).ok_or(BAD)?;
         let mut r = Bytes(body);
-        let mut read = |p: BsgsSubringLayerParams| -> Result<_, NamingError> {
-            let w = words(&mut r, p.k).ok_or(BAD)?;
+        let mut read = |p: BsgsSubringLayerParams, rows: usize| -> Result<_, NamingError> {
+            let w = words(&mut r, rows * p.k).ok_or(BAD)?;
             Ok(BsgsSubringBatchQuery {
                 layer: p.layer,
                 k: p.k,
-                active_rows: 1,
+                active_rows: rows,
                 row_offset: 0,
                 b_packed: w
                     .into_iter()
@@ -111,7 +113,7 @@ impl RecordServer {
             })
         };
         let [g, h, b] = self.mirror.params();
-        let queries = [read(g)?, read(h)?, read(b)?];
+        let queries = [read(g, READ_ROWS[0])?, read(h, READ_ROWS[1])?, read(b, READ_ROWS[2])?];
         if !r.0.is_empty() {
             return Err(BAD);
         }
@@ -121,6 +123,50 @@ impl RecordServer {
         }
         Ok(out)
     }
+}
+
+/// The compact root, the account commitment and the descriptor of one account's records.
+pub struct Described {
+    pub descriptor: Vec<u8>,
+    pub root: DirectoryRoot,
+    pub state: Digest50,
+}
+
+/// The bytes a reader takes whole: both pins, the committee and every record with its sidecar.
+fn descriptor(
+    root: &DirectoryRoot,
+    preimage: &DirectoryPreimage,
+    committee_pin: &Digest50,
+    params: Option<&ToprfPublicParams>,
+    entries: &[Vec<u8>],
+) -> Result<Vec<u8>, NamingError> {
+    if entries.len() > MOST_ROWS {
+        return Err(BAD);
+    }
+    let mut out = MAGIC.to_vec();
+    out.extend(root.to_bytes());
+    out.extend(preimage);
+    let committee = params.map_or_else(Vec::new, ToprfPublicParams::to_bytes);
+    if check_committee(&committee, committee_pin).is_none() {
+        return Err(BAD);
+    }
+    put(&mut out, committee.len());
+    out.extend(committee);
+    put(&mut out, entries.len());
+    for entry in entries {
+        if CompactRecordHeaderRow::from_bytes(entry.get(..COMPACT_RECORD_ROW_BYTES).ok_or(BAD)?)?.flags
+            & ROW_FLAG_LIVING_RECORD
+            == 0
+        {
+            return Err(BAD);
+        }
+        put(&mut out, entry.len());
+        out.extend(entry);
+        if out.len() > MAX_DESCRIPTOR {
+            return Err(BAD);
+        }
+    }
+    Ok(out)
 }
 
 fn check_committee(bytes: &[u8], pin: &Digest50) -> Option<Option<ToprfPublicParams>> {
@@ -142,6 +188,8 @@ pub struct Records {
     pub epoch: u64,
     pub committee: Option<ToprfPublicParams>,
     snapshot: VpirSnapshot,
+    /// Built from `snapshot` when it was read, and spent by the one query.
+    index: Index,
     state: Digest50,
 }
 
@@ -188,7 +236,7 @@ impl Records {
         if !r.0.is_empty() {
             return None;
         }
-        let snapshot = VpirSnapshot::from_account(*scope, &preimage, entries).ok()?;
+        let (snapshot, index) = VpirSnapshot::from_account_indexed(*scope, &preimage, entries).ok()?;
         if snapshot.root != root {
             return None;
         }
@@ -197,6 +245,7 @@ impl Records {
             epoch: root.epoch,
             committee,
             snapshot,
+            index,
             state,
         })
     }
@@ -223,7 +272,9 @@ impl Records {
     }
 
     pub fn ask(self, key: &Digest50, random: &[u8; 32]) -> Result<(Vec<u8>, Asked), NamingError> {
-        let mut state = VpirClientVerifierState::new(&self.snapshot, &self.snapshot.root, &self.state, random)?;
+        // `parse` rebuilt this index to the descriptor's own account preimage,
+        // whose hash is `self.state`, and compared the root it gives.
+        let mut state = VpirClientVerifierState::with_index(&self.snapshot, self.index, random)?;
         let (queries, pending) = state.begin(*key)?;
         let mut out = state.ksk().to_bytes(&CONFIG);
         for query in queries {
@@ -247,16 +298,16 @@ impl Asked {
     /// Even a framing error consumes the session and drops every sketch.
     pub fn finish(self, b: &[u8]) -> Result<Option<Vec<u8>>, NamingError> {
         let mut r = Bytes(b);
-        let mut read = |p: BsgsSubringLayerParams| -> Result<_, NamingError> {
+        let mut read = |p: BsgsSubringLayerParams, rows: usize| -> Result<_, NamingError> {
             Ok(BsgsSubringResponse {
                 row_offset: 0,
-                active_rows: 1,
+                active_rows: rows,
                 n_cols: p.n_cols,
-                b_star: words(&mut r, p.n_cols).ok_or(BAD)?,
+                b_star: words(&mut r, rows * p.n_cols).ok_or(BAD)?,
             })
         };
         let [g, h, b] = self.state.params();
-        let replies = [read(g)?, read(h)?, read(b)?];
+        let replies = [read(g, READ_ROWS[0])?, read(h, READ_ROWS[1])?, read(b, READ_ROWS[2])?];
         if !r.0.is_empty() {
             return Err(BAD);
         }

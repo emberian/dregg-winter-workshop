@@ -337,13 +337,24 @@ pub struct State {
     log: Vec<(u64, bool, Arc<[u8]>)>,
     chain: Hash,
     pins: OnceLock<Result<(Hash, DirectoryRoot), String>>,
+    closed: Closed,
+}
+
+/// A state as its batch leaves it when it closes in one slot, with its pins,
+/// kept beside the state it closes. A copy of a state starts without one: it
+/// is copied to be changed.
+#[derive(Default)]
+struct Closed(std::sync::Mutex<Option<(u64, Arc<State>)>>);
+
+impl Clone for Closed {
+    fn clone(&self) -> Self { Self::default() }
 }
 
 impl Default for State {
     fn default() -> Self {
         Self {
             setup: None, machine: od::Directory::genesis([0; 50], od::FORCE_WINDOW), records: vec![], next_slot: 0, locks: BTreeMap::new(),
-            approvals: BTreeMap::new(), board: Default::default(), log: vec![], chain: [0; 32], pins: OnceLock::new(),
+            approvals: BTreeMap::new(), board: Default::default(), log: vec![], chain: [0; 32], pins: OnceLock::new(), closed: Closed::default(),
         }
     }
 }
@@ -493,15 +504,32 @@ impl State {
         Ok(())
     }
 
+    /// The state after its batch closes in `slot`, with its pins. It is made
+    /// once for a state and a slot: by the act that produced the state, then
+    /// read by every later act's trial seal and installed by the batch's own.
+    pub(crate) fn closed(&self, scope: &Hash, slot: u64) -> Result<Arc<State>, String> {
+        let mut kept = self.closed.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, state)) = kept.as_ref().filter(|(at, _)| *at == slot) {
+            return Ok(state.clone());
+        }
+        let mut next = self.clone();
+        next.close(slot)?;
+        next.pins(scope)?;
+        let next = Arc::new(next);
+        *kept = Some((slot, next.clone()));
+        Ok(next)
+    }
+
+    /// The descriptor's hash and the compact root, from one pass over the
+    /// records. The tables are checked to fit and compiled where they are served.
     fn pins(&self, scope: &Hash) -> Result<(Hash, DirectoryRoot), String> {
         self.pins.get_or_init(|| {
             let setup = self.setup.as_ref().ok_or("no directory setup")?;
-            let snapshot = VpirSnapshot::from_account(*scope, &self.machine.preimage(), self.records.clone()).map_err(err)?;
-            if snapshot.dir_state_commit().map_err(err)? != self.machine.commitment() {
+            let d = CompactServer::describe(*scope, &self.machine.preimage(), setup.committee()?.as_ref(), &self.records).map_err(err)?;
+            if d.state != self.machine.commitment() {
                 return Err("compact records disagree with directory account".into());
             }
-            let server = CompactServer::from_snapshot(&snapshot, setup.committee()?.as_ref()).map_err(err)?;
-            Ok((sha256(&server.descriptor), snapshot.root))
+            Ok((sha256(&d.descriptor), d.root))
         }).clone()
     }
 
@@ -587,10 +615,12 @@ impl Book {
         if !inbox && next.machine.receipts().len() != names.v2.machine.receipts().len() {
             return Err("registration refused".into());
         }
-        // A completed upload must never poison the batch by adding a
-        // key or blob which the pinned descriptors cannot represent.
-        if forced { next.pins(&names.dir.directory_scope())?; }
-        Arc::make_mut(names).v2 = Arc::new(next);
+        // No act leaves a state its batch cannot close. A key or a sidecar that
+        // the pinned tables cannot hold is refused here, with the act that
+        // brings it, whether it registers or updates.
+        let next = Arc::new(next);
+        next.closed(&names.dir.directory_scope(), slot)?;
+        Arc::make_mut(names).v2 = next;
         self.v2_ops.push(payload.to_vec());
         self.acts += 1;
         Ok(output)
@@ -602,10 +632,8 @@ impl Book {
 
     pub(super) fn close_v2(&self, names: &mut Arc<Names>, slot: u64) -> Result<(), String> {
         if !self.v2_ops.is_empty() || self.v2_expiry {
-            let mut next = (*names.v2).clone();
-            next.close(slot)?;
-            next.pins(&names.dir.directory_scope())?;
-            Arc::make_mut(names).v2 = Arc::new(next);
+            let next = names.v2.closed(&names.dir.directory_scope(), slot)?;
+            Arc::make_mut(names).v2 = next;
         }
         Ok(())
     }
