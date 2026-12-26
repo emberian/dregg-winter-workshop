@@ -6,8 +6,13 @@ import PanZk.Bushel.RefinementContract
 * `spineWordModel`: its word model for a `UmemHash`.
 * `demo_unwinding`: `Unwinding` for the behaviours of `Demo.B` and every adversary, with the projection
   lemmas it is built from.
+* `court_carriers`: `IntegrityCarriers` for `court B`, the ideal world's own court run as a chain runs it
+  (proof-carrying actions, a watcher's challenge inside the window, settlement after it), from every start.
+  `tooth_court_three_verdicts` has a run of each verdict: a challenged false claim is ruled against and
+  forfeits its bond; an unchallenged one finalises, and its end is no world the ideal rules reach
+  (`false_claim_past_window_stays`); a true one extracts.
 
-There is no instance of `IntegrityCarriers` here: it is an assumption about the real system. -/
+`IntegrityCarriers` of a deployed system stays an assumption about that system. -/
 
 namespace PanZk.Bushel.VatProofs
 
@@ -957,5 +962,437 @@ theorem demo_unwinding (A : Adversary) : Unwinding Demo.B A := by
     exact ⟨tick w2, rfl, by
       simp only [worldProject, tick, IdealVatWorld.mk.injEq, hera, hvats, hsoup, hpend, htr,
         and_self]⟩
+
+/-! ## A court that meets the integrity carriers
+
+`court B` is the ideal world held by a chain, with the two things a chain adds to the ideal rules: a
+docket of the claims a watcher challenged inside their windows, and a ledger of the bonds the court took.
+Every ideal action is a proof-carrying message. A claim whose window has passed is settled by one
+optimistic message, in one of three ways: the statement holds and the claim finalises (`finalizeStep`);
+it is false and on the docket, and the court rules against it, at whatever era that is
+(`ruleAgainst`, which is `slashStep` without its window guard, so no ideal rule); it is false and nobody
+challenged it, and it finalises as a true one would (`unrefutedFalseStep`). -/
+
+/-- The world, the claims challenged in time, and the rulings booked. -/
+structure CourtState where
+  world : IdealVatWorld
+  challenged : List PendingClaim
+  ruled : List PendingClaim
+
+inductive CourtMsg where
+  /-- A proof-carrying step of the ideal world. -/
+  | act (a : Action)
+  /-- A watcher who holds the claim's data shows, inside the window, that the statement is false. -/
+  | challenge (c : PendingClaim)
+  /-- The claim is settled once its window has passed. -/
+  | settle (c : PendingClaim)
+
+/-- What a ruling against `c` does: the effect of `slashStep`, at whatever era the ruling is booked. -/
+def ruleAgainst (w : IdealVatWorld) (c : PendingClaim) : Option IdealVatWorld :=
+  match IdealVat.credit w c.finder (finderShare c.bond) [] with
+  | none => none
+  | some w1 =>
+    (IdealVat.credit w1 c.worker c.payValue []).map fun w2 =>
+      { w2 with
+          pending := w2.pending.erase c
+          treasury := w2.treasury + (c.bond - finderShare c.bond) }
+
+def courtAccepts (B : Behaviors) (s : CourtState) : CourtMsg → CourtState → Prop
+  | .act a, s' =>
+    applyAction B s.world a = some s'.world ∧ s'.challenged = s.challenged ∧ s'.ruled = s.ruled
+  | .challenge c, s' =>
+    c ∈ s.world.pending ∧ s.world.era < c.deadline ∧ B.holds c.stmt = false ∧
+      s' = { s with challenged := c :: s.challenged }
+  | .settle c, s' =>
+    c.valueAtRisk ≤ c.bond ∧
+      ((finalizeStep B s.world c = some s'.world ∧ s'.challenged = s.challenged ∧ s'.ruled = s.ruled) ∨
+       (c ∉ s.challenged ∧ unrefutedFalseStep B s.world c = some s'.world ∧
+          s'.challenged = s.challenged ∧ s'.ruled = s.ruled) ∨
+       (c ∈ s.challenged ∧ 0 < c.bond ∧ c ∈ s.world.pending ∧ c.deadline ≤ s.world.era ∧
+          B.holds c.stmt = false ∧ ruleAgainst s.world c = some s'.world ∧
+          s'.challenged = s.challenged ∧ s'.ruled = c :: s.ruled))
+
+/-- The court as a `RealSystem`. A settlement is graded by the claim's own bond and puts the claim's
+own value at risk; the author's recorded loss is one bond per ruling. The watcher of a settlement is a
+challenge on the docket whenever the statement is false. Whoever challenged had the data, so
+`dataAvailable` has nothing left to say here. -/
+def court (B : Behaviors) : RealSystem where
+  State := CourtState
+  Msg := CourtMsg
+  accepts s m s' := courtAccepts B s m s'
+  cert m := match m with
+    | .settle c => .optimisticWindow c.bond 0
+    | _ => .immediateZk
+  valueAtRisk m := match m with
+    | .settle c => c.valueAtRisk
+    | _ => 0
+  forfeit s m := match m with
+    | .settle c => c.bond * s.ruled.count c
+    | _ => 0
+  honestWatcherWithin s m := match m with
+    | .settle c => B.holds c.stmt = false → c ∈ s.challenged
+    | _ => True
+  dataAvailable _ _ := True
+
+/-- The court's state realises the world it holds. -/
+def courtAbs (s : CourtState) (w : IdealVatWorld) : Prop := s.world = w
+
+theorem unrefutedFalseStep_guard {B : Behaviors} {w w' : IdealVatWorld} {c : PendingClaim}
+    (h : unrefutedFalseStep B w c = some w') :
+    c ∈ w.pending ∧ c.deadline ≤ w.era ∧ B.holds c.stmt = false := by
+  unfold unrefutedFalseStep at h
+  split at h
+  · assumption
+  · cases h
+
+/-- **The court meets the carriers, from every state and for every list of messages.** An action and a
+challenge extract. A settlement with a watcher extracts when the statement holds, cannot be the
+unchallenged finalisation of a false one, and otherwise books the whole bond against the author. The
+grade of a settlement admits its value at risk because the court checks it. -/
+theorem court_carriers (B : Behaviors) (s0 : CourtState) (ms : List CourtMsg) :
+    IntegrityCarriers B (court B) courtAbs s0 ms where
+  zk_extracts := by
+    intro pre post s s' m w _ _ hacc hcert habs
+    cases m with
+    | act a =>
+      obtain ⟨h, _, _⟩ : applyAction B s.world a = some s'.world ∧ _ ∧ _ := hacc
+      cases habs
+      exact ⟨s'.world, .tail (.refl _) ((idealStep_iff B _ _).mpr ⟨a, h⟩), rfl⟩
+    | challenge c =>
+      obtain ⟨_, _, _, rfl⟩ : _ ∧ _ ∧ _ ∧ s' = { s with challenged := c :: s.challenged } := hacc
+      exact ⟨w, .refl w, habs⟩
+    | settle c => cases hcert
+  optimistic_extracts := by
+    intro pre post s s' m w bond win _ _ hacc hcert habs hwatch _
+    cases m with
+    | act a => cases hcert
+    | challenge c => cases hcert
+    | settle c =>
+      have hb : c.bond = bond := by injection hcert
+      subst hb
+      have hacc' : courtAccepts B s (.settle c) s' := hacc
+      obtain ⟨_, hways⟩ := hacc'
+      rcases hways with ⟨hfin, _, _⟩ | ⟨hno, hun, _, _⟩ | ⟨_, hpos, _, _, _, _, _, hruled⟩
+      · cases habs
+        exact .inl ⟨s'.world, .tail (.refl _) (.step_optimistic_finalize c hfin), rfl⟩
+      · have hw : B.holds c.stmt = false → c ∈ s.challenged := hwatch
+        exact absurd (hw (unrefutedFalseStep_guard hun).2.2) hno
+      · refine .inr ?_
+        show c.bond * s.ruled.count c + max 1 c.bond ≤ c.bond * s'.ruled.count c
+        rw [hruled, List.count_cons_self, Nat.mul_add, Nat.mul_one, Nat.max_eq_right hpos]
+        exact Nat.le_refl _
+  cert_admits := by
+    intro s s' m hacc
+    cases m with
+    | act a => trivial
+    | challenge c => trivial
+    | settle c =>
+      have hacc' : courtAccepts B s (.settle c) s' := hacc
+      exact hacc'.1
+
+/-- **Once its window has passed, a false claim stays pending in the ideal world.** No rule finalises
+it (the statement does not hold), none slashes it (the window is closed), and no other rule removes a
+claim or turns the clock back. So a state of a real system in which such a claim is gone realises no
+world the ideal rules reach. -/
+theorem false_claim_past_window_stays {B : Behaviors} {w w' : IdealVatWorld} {c : PendingClaim}
+    (h : IdealStep B w w') (hc : c ∈ w.pending) (hd : c.deadline ≤ w.era)
+    (hf : B.holds c.stmt = false) : c ∈ w'.pending ∧ c.deadline ≤ w'.era := by
+  have turnLike : ∀ {v : VatId} {env : Envelope}, TurnLike B w v env w' →
+      c ∈ w'.pending ∧ c.deadline ≤ w'.era := by
+    intro v env ht
+    rcases ht with rfl | ⟨vs, vs', outs, hole, _, _, _, rfl⟩
+    · exact ⟨hc, hd⟩
+    · exact ⟨hc, hd⟩
+  cases h with
+  | step_turn v s env h => exact turnLike (turnStep_turnLike h)
+  | step_suspend v s env h => exact turnLike (suspendStep_turnLike h)
+  | step_resume v s hid env h => exact turnLike (resumeStep_turnLike h)
+  | step_tick => exact ⟨hc, Nat.le_succ_of_le hd⟩
+  | step_burst v s h =>
+    unfold burstStep at h
+    cases hv : w.vats[v]? with
+    | none => simp [hv] at h
+    | some vs =>
+      simp only [hv] at h
+      split at h
+      · cases hr : runOps (B.burst v vs.mem) vs.mem with
+        | none =>
+          simp only [hr, Option.some.injEq] at h
+          subst h; exact ⟨hc, hd⟩
+        | some mem' =>
+          simp only [hr, Option.some.injEq] at h
+          subst h; exact ⟨hc, hd⟩
+      · cases h
+  | step_confluent e h =>
+    obtain ⟨_, _, _, vs, vs', _, _, rfl⟩ := confluentStep_spec h
+    exact ⟨hc, hd⟩
+  | step_timeout v hid h =>
+    unfold timeoutStep at h
+    cases hv : w.vats[v]? with
+    | none => simp [hv] at h
+    | some vs =>
+      simp only [hv] at h
+      cases hlu : vs.pendingHoles.lookup hid with
+      | none => simp [hlu] at h
+      | some ph =>
+        simp only [hlu] at h
+        split at h
+        · simp only [Option.some.injEq] at h
+          subst h; exact ⟨hc, hd⟩
+        · cases h
+  | step_evict_bucket v stride b h =>
+    unfold evictBucketStep at h
+    split at h
+    · cases h
+    · cases hv : w.vats[v]? with
+      | none => simp [hv] at h
+      | some vs =>
+        simp only [hv] at h
+        split at h
+        · cases h
+        · simp only [Option.some.injEq] at h
+          subst h; exact ⟨hc, hd⟩
+  | step_notify cap badge h =>
+    unfold notifyStep at h
+    split at h
+    · cases hv : w.vats[cap.target]? with
+      | none => simp [hv] at h
+      | some vs =>
+        simp only [hv, Option.map_eq_some_iff] at h
+        obtain ⟨m, _, rfl⟩ := h
+        exact ⟨hc, hd⟩
+    · cases h
+  | step_optimistic_post v s c' h =>
+    unfold postStep at h
+    cases hv : w.vats[v]? with
+    | none => simp [hv] at h
+    | some vs =>
+      simp only [hv] at h
+      split at h
+      · simp only [Option.some.injEq] at h
+        subst h
+        exact ⟨List.mem_cons_of_mem _ hc, hd⟩
+      · cases h
+  | step_optimistic_finalize c' h =>
+    unfold finalizeStep at h
+    split at h
+    · rename_i hg
+      simp only [Option.map_eq_some_iff] at h
+      obtain ⟨w1, hcr, rfl⟩ := h
+      obtain ⟨_, _, _, hp, he, _⟩ := credit_sums hcr
+      have hne : c ≠ c' := fun e => by
+        rw [e, hg.2.2] at hf
+        cases hf
+      refine ⟨?_, ?_⟩
+      · show c ∈ w1.pending.erase c'
+        rw [hp]
+        exact (List.mem_erase_of_ne hne).mpr hc
+      · show c.deadline ≤ w1.era
+        rw [he]
+        exact hd
+    · cases h
+  | step_optimistic_slash c' h =>
+    unfold slashStep at h
+    split at h
+    · rename_i hg
+      cases hc1 : IdealVat.credit w c'.finder (finderShare c'.bond) [] with
+      | none => simp [hc1] at h
+      | some w1 =>
+        simp only [hc1, Option.map_eq_some_iff] at h
+        obtain ⟨w2, hc2, rfl⟩ := h
+        obtain ⟨_, _, _, hp1, he1, _⟩ := credit_sums hc1
+        obtain ⟨_, _, _, hp2, he2, _⟩ := credit_sums hc2
+        have hne : c ≠ c' := fun e => by
+          subst e
+          exact Nat.lt_irrefl _ (Nat.lt_of_lt_of_le hg.2.1 hd)
+        refine ⟨?_, ?_⟩
+        · show c ∈ w2.pending.erase c'
+          rw [hp2, hp1]
+          exact (List.mem_erase_of_ne hne).mpr hc
+        · show c.deadline ≤ w2.era
+          rw [he2, he1]
+          exact hd
+    · cases h
+  | step_bounce e h =>
+    unfold bounceStep at h
+    split at h
+    · simp only [Option.map_eq_some_iff] at h
+      obtain ⟨w1, hcr, rfl⟩ := h
+      obtain ⟨_, _, _, hp, he, _⟩ := credit_sums hcr
+      refine ⟨?_, ?_⟩
+      · show c ∈ w1.pending
+        rw [hp]
+        exact hc
+      · show c.deadline ≤ w1.era
+        rw [he]
+        exact hd
+    · cases h
+
+theorem false_claim_past_window_stays_steps {B : Behaviors} {w w' : IdealVatWorld} {c : PendingClaim}
+    (h : IdealSteps B w w') (hc : c ∈ w.pending) (hd : c.deadline ≤ w.era)
+    (hf : B.holds c.stmt = false) : c ∈ w'.pending ∧ c.deadline ≤ w'.era := by
+  induction h with
+  | refl => exact ⟨hc, hd⟩
+  | tail _ hs ih => exact false_claim_past_window_stays hs ih.1 ih.2 hf
+
+/-! ### Occurrences of a run, read from its head -/
+
+theorem not_occurs_nil {R : RealSystem} {start last u v : R.State} {m : R.Msg} :
+    ¬ Occurs R start [] last u m v := by
+  rintro ⟨pre, post, eq, _⟩
+  have len := congrArg List.length eq
+  simp at len
+
+theorem occurs_cons_inv {R : RealSystem} {start last u v : R.State} {m n : R.Msg} {ms : List R.Msg}
+    (h : Occurs R start (n :: ms) last u m v) :
+    (u = start ∧ m = n ∧ R.accepts start n v ∧ RealTrace R v ms last) ∨
+    ∃ next, R.accepts start n next ∧ Occurs R next ms last u m v := by
+  obtain ⟨pre, post, eq, before, edge, after⟩ := h
+  cases pre with
+  | nil =>
+    cases before
+    simp only [List.nil_append, List.cons.injEq] at eq
+    obtain ⟨rfl, rfl⟩ := eq
+    exact .inl ⟨rfl, rfl, edge, after⟩
+  | cons a pre =>
+    simp only [List.cons_append, List.cons.injEq] at eq
+    obtain ⟨rfl, rfl⟩ := eq
+    cases before with
+    | cons hacc rest => exact .inr ⟨_, hacc, pre, post, rfl, rest, edge, after⟩
+
+/-! ### One run of each verdict
+
+`lateClaim` is a false claim of `lyingB` with bond and value at risk `10`, an effect of `4` and its
+deadline at era `5`. -/
+
+/-- Era `4`: the window is open. -/
+def courtOpen : CourtState := ⟨{ lateWorld with era := 4 }, [], []⟩
+def courtChallenged : CourtState := ⟨{ lateWorld with era := 4 }, [lateClaim], []⟩
+def courtDue : CourtState := ⟨{ lateWorld with era := 5 }, [lateClaim], []⟩
+/-- The ruling: the finder has a tenth of the bond, the worker has the cancelled effect back and has
+lost the bond, the rest is in the treasury, and nothing was released. -/
+def courtRuled : CourtState :=
+  ⟨⟨5, [underVat 1, underVat 4], [], [], 9⟩, [lateClaim], [lateClaim]⟩
+
+/-- Era `9`, nobody challenged. -/
+def courtUnwatched : CourtState := ⟨lateWorld, [], []⟩
+/-- The false claim finalised: the bond is back with its author and the effect is in the soup. -/
+def courtLost : CourtState :=
+  ⟨⟨9, [underVat 0, underVat 10], [⟨1, 0, 7, 3, 4, [], 10⟩], [], 0⟩, [], []⟩
+
+/-- The same programs, with every statement true. -/
+def truthfulB : Behaviors := { lyingB with holds := fun _ => true }
+
+theorem court_watched_run :
+    RealTrace (court lyingB) courtOpen [.challenge lateClaim, .act .tick, .settle lateClaim] courtRuled :=
+  .cons (show courtAccepts lyingB courtOpen (.challenge lateClaim) courtChallenged from
+      ⟨by decide, by decide, rfl, rfl⟩)
+    (.cons (show courtAccepts lyingB courtChallenged (.act .tick) courtDue from ⟨rfl, rfl, rfl⟩)
+      (.cons (show courtAccepts lyingB courtDue (.settle lateClaim) courtRuled from
+          ⟨by decide, .inr (.inr ⟨by decide, by decide, by decide, by decide, rfl, by decide, rfl, rfl⟩)⟩)
+        (.nil _)))
+
+theorem court_unwatched_run :
+    RealTrace (court lyingB) courtUnwatched [.settle lateClaim] courtLost :=
+  .cons (show courtAccepts lyingB courtUnwatched (.settle lateClaim) courtLost from
+      ⟨by decide, .inr (.inl ⟨by decide, by decide, rfl, rfl⟩)⟩) (.nil _)
+
+theorem court_truthful_run :
+    RealTrace (court truthfulB) courtUnwatched [.settle lateClaim] courtLost :=
+  .cons (show courtAccepts truthfulB courtUnwatched (.settle lateClaim) courtLost from
+      ⟨by decide, .inl ⟨by decide, rfl, rfl⟩⟩) (.nil _)
+
+/-- **The three verdicts, each on a run of a court that meets the carriers.**
+
+* A watcher challenges the false claim inside its window, the clock passes the deadline, and the
+  settlement rules against it. Every optimistic occurrence of the run is watched, and the run is
+  `Forfeited`: the debit on the settlement is the whole bond, which covers the value at risk.
+* Nobody challenges. The same settlement finalises the false claim. The run is not `Watched`, books
+  no debit, and ends in a state that realises no world the ideal rules reach from where it started:
+  `real_trace_extracts_ideal_or_slashes` can give it the third verdict alone, and its guarantee of
+  conservation is gone with the effect that was released.
+* The statement holds. Nobody needs to challenge, the run is `Watched`, and it extracts. -/
+#tooth tooth_court_three_verdicts :
+    (Watched (court lyingB) courtOpen [.challenge lateClaim, .act .tick, .settle lateClaim] courtRuled ∧
+      Forfeited (court lyingB) courtOpen [.challenge lateClaim, .act .tick, .settle lateClaim] courtRuled ∧
+      (court lyingB).forfeit courtRuled (.settle lateClaim) =
+        (court lyingB).forfeit courtDue (.settle lateClaim) + lateClaim.bond ∧
+      lateClaim.valueAtRisk ≤ lateClaim.bond) ∧
+    (¬ Watched (court lyingB) courtUnwatched [.settle lateClaim] courtLost ∧
+      ¬ Forfeited (court lyingB) courtUnwatched [.settle lateClaim] courtLost ∧
+      ¬ ∃ w, IdealSteps lyingB courtUnwatched.world w ∧ courtAbs courtLost w) ∧
+    (Watched (court truthfulB) courtUnwatched [.settle lateClaim] courtLost ∧
+      ∃ w, IdealSteps truthfulB courtUnwatched.world w ∧ courtAbs courtLost w) := by
+  refine ⟨⟨?_, ?_, by decide, by decide⟩, ⟨?_, ?_, ?_⟩, ?_, ?_⟩
+  · intro u m v bond win occ hcert
+    rcases occurs_cons_inv occ with ⟨rfl, rfl, _, _⟩ | ⟨s1, h1, occ⟩
+    · cases hcert
+    obtain ⟨_, _, _, rfl⟩ : _ ∧ _ ∧ _ ∧ s1 = { courtOpen with challenged := lateClaim :: courtOpen.challenged } := h1
+    rcases occurs_cons_inv occ with ⟨rfl, rfl, _, _⟩ | ⟨s2, h2, occ⟩
+    · cases hcert
+    obtain ⟨_, hch, _⟩ : _ ∧ s2.challenged = [lateClaim] ∧ _ := h2
+    rcases occurs_cons_inv occ with ⟨rfl, rfl, _, _⟩ | ⟨s3, _, occ⟩
+    · exact ⟨fun _ => hch ▸ List.mem_cons_self, trivial⟩
+    · exact absurd occ not_occurs_nil
+  · exact ⟨courtDue, .settle lateClaim, courtRuled, 10, 0, 10,
+      ⟨[.challenge lateClaim, .act .tick], [], rfl,
+        .cons (show courtAccepts lyingB courtOpen (.challenge lateClaim) courtChallenged from
+            ⟨by decide, by decide, rfl, rfl⟩)
+          (.cons (show courtAccepts lyingB courtChallenged (.act .tick) courtDue from ⟨rfl, rfl, rfl⟩)
+            (.nil _)),
+        show courtAccepts lyingB courtDue (.settle lateClaim) courtRuled from
+          ⟨by decide, .inr (.inr ⟨by decide, by decide, by decide, by decide, rfl, by decide, rfl, rfl⟩)⟩,
+        .nil _⟩,
+      rfl, by decide, by decide, by decide, by decide⟩
+  · intro h
+    have hw : lyingB.holds lateClaim.stmt = false → lateClaim ∈ courtUnwatched.challenged :=
+      (h courtUnwatched (.settle lateClaim) courtLost 10 0
+        ⟨[], [], rfl, .nil _, (show courtAccepts lyingB courtUnwatched (.settle lateClaim) courtLost from
+          ⟨by decide, .inr (.inl ⟨by decide, by decide, rfl, rfl⟩)⟩), .nil _⟩ rfl).1
+    exact absurd (hw rfl) (by decide)
+  · rintro ⟨u, m, v, bond, win, paid, occ, _, debit, pos, _⟩
+    rcases occurs_cons_inv occ with ⟨rfl, rfl, _, after⟩ | ⟨s1, _, occ⟩
+    · cases after
+      have : (10 : Nat) * 0 = 10 * 0 + paid := debit
+      omega
+    · exact absurd occ not_occurs_nil
+  · rintro ⟨w, hsteps, habs⟩
+    have hstay := (false_claim_past_window_stays_steps hsteps
+      (show lateClaim ∈ lateWorld.pending by decide) (by decide) rfl).1
+    have hw : courtLost.world = w := habs
+    rw [← hw] at hstay
+    exact absurd hstay (by decide)
+  · intro u m v bond win occ hcert
+    rcases occurs_cons_inv occ with ⟨rfl, rfl, _, _⟩ | ⟨s1, _, occ⟩
+    · refine ⟨?_, trivial⟩
+      show truthfulB.holds lateClaim.stmt = false → lateClaim ∈ courtUnwatched.challenged
+      intro hfalse
+      exact absurd hfalse (by decide)
+    · exact absurd occ not_occurs_nil
+  · exact ⟨courtLost.world, .tail (.refl _) (.step_optimistic_finalize lateClaim (by decide)), rfl⟩
+
+/-- The contract, applied to the watched run: with the carriers the court was shown to meet, the run
+extracts or forfeits, and by the tooth it does forfeit. -/
+theorem court_watched_run_extracts_or_forfeits :
+    (∃ w, IdealSteps lyingB courtOpen.world w ∧ courtAbs courtRuled w) ∨
+    Forfeited (court lyingB) courtOpen [.challenge lateClaim, .act .tick, .settle lateClaim] courtRuled :=
+  real_trace_watched_extracts_ideal_or_forfeits (court_carriers lyingB _ _)
+    tooth_court_three_verdicts.1.1 court_watched_run _ rfl
+
+/-- The contract, applied to the unwatched run: it has the third verdict, and no other. -/
+theorem court_unwatched_run_has_the_third_verdict :
+    ∃ u m v bond win, Occurs (court lyingB) courtUnwatched [.settle lateClaim] courtLost u m v ∧
+      (court lyingB).cert m = .optimisticWindow bond win ∧
+      ¬ ((court lyingB).honestWatcherWithin u m ∧ (court lyingB).dataAvailable u m) := by
+  cases real_trace_extracts_ideal_or_slashes (court_carriers lyingB _ _) court_unwatched_run
+      courtUnwatched.world rfl with
+  | ideal w hw habs => exact absurd ⟨w, hw, habs⟩ tooth_court_three_verdicts.2.1.2.2
+  | forfeited loss => exact absurd loss tooth_court_three_verdicts.2.1.2.1
+  | unwatched u m v bond win occ hcert hno => exact ⟨u, m, v, bond, win, occ, hcert, hno⟩
+
+#assert_std_axioms court_carriers false_claim_past_window_stays false_claim_past_window_stays_steps
+  not_occurs_nil occurs_cons_inv court_watched_run court_unwatched_run court_truthful_run
+  tooth_court_three_verdicts court_watched_run_extracts_or_forfeits
+  court_unwatched_run_has_the_third_verdict
 
 end PanZk.Bushel.VatProofs
