@@ -228,7 +228,7 @@
       "package": "panzk/lean",
       "known": "scripts/lean_known_findings/panzk.tsv",
       "unread": 0,
-      "max_to_prove": 3,
+      "max_to_prove": 0,
       "max_vacuous": 0,
       "max_trust": 44,
       "max_cited": 0,

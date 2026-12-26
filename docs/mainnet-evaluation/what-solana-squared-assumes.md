@@ -360,9 +360,6 @@ These are no assumptions that are meant to stay. Until a theorem gives them, who
 | `Dreggference.Evm.TxSig.RecoverAgrees` | proved as DsigReal.Secp256k1Recover.recoverAgrees in lean-real, not imported |
 | `Dreggference.Evm.TxTreeStmt.RootEnd.Rest` | for a frame whose selected path makes a message call, whose logs are its own and those of its children; CallTree.published gives the logs of a path that makes none |
 | `Dsig.Crypto.UniformZkWholeProofHvzk.PadKernelReachesCoupling` | of the shipped claim coupling at the coins of an opening; shippedCoupling_of_eliminate takes the lifted kernel columns and their five pivots as premises, and the prover computes no rank of the coupling |
-| `PanZk.Zkvm.BlindSequencing.Recombines` | of the envelope that runs (blind_seq, ML-KEM wraps); Packed.envelope_recombines gives it for Shamir shares in the clear |
-| `PanZk.Zkvm.SlotEncryption.Reads` | of the cipher that runs (slot_encrypt); Packed.cipher_reads gives it for a body masked by a field element |
-| `PanZk.Zkvm.SlotEncryption.Recovers` | of the cipher that runs (slot_encrypt, module-LWE wraps of a Shamir sharing of the tape, correct within its noise bounds); Packed.cipher_recovers gives it for shares masked by exact field keys |
 | `SolanaLift.LastProof.OracleView.View.agrees` | that what the opening's emitted checks found is what the oracle protocol's verifier asks |
 | `SolanaLift.Ran.Course.Careful` | of the vault program, from its code: that every invocation it comes to is laid out as careful_of_headers asks (LaidCall) and gives no executable account to be written |
 | `SolanaLift.Ran.Distinct` | from the vault code, that the key pointers of every invocation are header keys of its input; distinct_of_headers gives Distinct from that |

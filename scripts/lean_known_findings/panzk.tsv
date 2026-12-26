@@ -196,7 +196,6 @@ premise never established	PanZk.ZkLean.SemVmBookSound.StepEntryCert	run: R_7's c
 premise never established	PanZk.ZkLean.SemVmBookSound.TypesLeft	run: decidable relation of two fact records
 premise never established	PanZk.ZkLean.SubstRow.Denotes	run: the substitution row's three outputs decode and instantiate
 premise never established	PanZk.Zkvm.AppGlue.GlueStmt.WF	run: syntactic well-formedness of the glue statement
-premise never established	PanZk.Zkvm.BlindSequencing.Recombines	to prove: of the envelope that runs (blind_seq, ML-KEM wraps); Packed.envelope_recombines gives it for Shamir shares in the clear
 premise never established	PanZk.Zkvm.BoundedMessages.Clash	run
 premise never established	PanZk.Zkvm.CredentialGate.Door.Admits	run
 premise never established	PanZk.Zkvm.CredentialGate.Door.Proved	run
@@ -294,8 +293,6 @@ premise never established	PanZk.Zkvm.ShieldedPublicLiquidity.ClearHashed	run: th
 premise never established	PanZk.Zkvm.ShieldedPublicLiquidity.IsSwap	run: the act is the swap's leg: ins, outs, moved, even, bounded rest
 premise never established	PanZk.Zkvm.ShieldedPublicLiquidity.Shown	run
 premise never established	PanZk.Zkvm.SignsOnce.Kept	trust [HONEST-SIGNER]: the operator's conduct, which no program gives: the program only answers requests and stops, and signs once a place while nobody puts an older record back or runs a second machine with the key (tooth_a_record_put_back_signs_twice)
-premise never established	PanZk.Zkvm.SlotEncryption.Reads	to prove: of the cipher that runs (slot_encrypt); Packed.cipher_reads gives it for a body masked by a field element
-premise never established	PanZk.Zkvm.SlotEncryption.Recovers	to prove: of the cipher that runs (slot_encrypt, module-LWE wraps of a Shamir sharing of the tape, correct within its noise bounds); Packed.cipher_recovers gives it for shares masked by exact field keys
 premise never established	PanZk.Zkvm.SolanaSquared.AllHomed	run
 premise never established	PanZk.Zkvm.SolanaSquared.Book.Agrees	run: L1's precompile accepted the holder's signature on the consent
 premise never established	PanZk.Zkvm.SolanaSquared.Book.Approved	run: the committee's keys signed the settlement; custodyBook_sound gives it of a run whose statement names a committee
