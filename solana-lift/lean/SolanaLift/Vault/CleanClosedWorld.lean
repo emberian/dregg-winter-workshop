@@ -1,6 +1,9 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import SolanaLift.Vault.Clean
 import Dsig.Tooth
+import Svm.Proof.Admission
+import SolanaLift.Ran.CourseRun
+import SolanaLift.Ran.InvokeHeaders
 import Svm.Proof.Exec.Context
 import Svm.Proof.Invocation
 import SolanaLift.Vault.Sends
@@ -276,29 +279,321 @@ theorem unique_programs {keys : Array Svm.Pubkey}
   exact Classical.byContradiction (fun ne =>
     distinct i j (bound i present) (bound j (same ▸ present)) ne same)
 
-/-- A spine of successful SVM pushes with the same transaction keys. A child
-of the vault must be justified by a call of the accepted image. Intermediate
-changes to accounts and the instruction trace are immaterial. The optional
-leaf policy restricts callers, independently of the SVM push check. -/
-inductive Active (I : List UInt64) (leaf : Bool) (keys : Array Svm.Pubkey) : List Svm.InstrFrame → Prop where
-  | root {t u : Svm.TxnCtx} {i : Svm.InstrInfo} (tableEq : t.keys = keys) (empty : t.stack = [])
-      (pushed : t.push i = .ok u) : Active I leaf keys u.stack
-  | child {t u : Svm.TxnCtx} {i : Svm.InstrInfo} {top : Svm.InstrFrame} {below : List Svm.InstrFrame}
-      (tableEq : t.keys = keys) (stackEq : t.stack = top :: below) (prev : Active I leaf keys t.stack)
-      (pushed : t.push i = .ok u)
-      (call : programAt keys top.instr.programIdx = I → CleanInvokes (programAt keys i.programIdx))
-      (policy : leaf = true → Clean.outside (programAt keys top.instr.programIdx) = false) :
-      Active I leaf keys u.stack
+section Execution
+open SolanaLift.Ran SolanaLift.Layout
 
-/-- A real dispatch from an empty stack starts either reachability derivation. -/
-theorem Active.topLevel {t : Svm.TxnCtx} {i : Svm.InstrInfo} {key : Svm.Pubkey}
-    (I : List UInt64) (leaf : Bool) (idx : Nat) (empty : t.stack = [])
-    (program : t.programKey? i = some key) (room : t.trace.size < Svm.maxInstructionTraceLength) :
-    Active I leaf (t.topLevelContext i idx).keys (t.topLevelContext i idx).stack := by
-  have push := Svm.TxnCtx.push_topLevel i idx empty program room
-  refine Active.root ?_ ?_ push
-  · rw [Svm.TxnCtx.topLevelContext, Svm.TxnCtx.markCurrentInstr_keys]
-  · exact empty
+def keyWords (k : Svm.Pubkey) : List UInt64 := (List.range 4).map (Ran.wordAt k.bytes)
+
+theorem keyWords_injective {k k' : Svm.Pubkey} (h : keyWords k = keyWords k') : k = k' := by
+  apply pubkey_of_words
+  intro j hj
+  have e := congrArg (fun l : List UInt64 => l[j]?) h
+  simpa [keyWords, List.getElem?_range, hj] using e
+
+set_option maxHeartbeats 600000 in
+theorem admitted_unique {bank : Svm.Bank} {tx : Svm.Txn} {a : Svm.Admitted}
+    (admitted : Svm.admitTxn bank tx = .ok a) : UniquePrograms a.keys := by
+  have nd := Svm.admitted_keys_nodup admitted
+  apply unique_programs
+  intro i j hi hj ne eq
+  rw [programAt, programAt, Array.getElem?_eq_getElem hi, Array.getElem?_eq_getElem hj] at eq
+  have same : a.keys[i] = a.keys[j] := keyWords_injective eq
+  have pi := nd.idxOf_getElem i hi
+  have pj := nd.idxOf_getElem j hj
+  simp only [Array.getElem_toList, same] at pi pj
+  exact ne (pi.symm.trans pj)
+
+/-- Keep the recorded answers on flat guest memories. Every successful
+SVM call below is shown to have such an answer in the actual course. -/
+private noncomputable def flatAnswers (S : Vault.Runtime) : Vault.Runtime := fun key vs g =>
+  open Classical in (S key vs g).bind fun p => if Flat p.2 then some p else none
+
+private theorem flatAnswers_lays (S : Vault.Runtime) : LaysOut (flatAnswers S) := by
+  intro key vs g r g' _ h
+  unfold flatAnswers at h
+  cases H : S key vs g with
+  | none => rw [H] at h; cases h
+  | some p =>
+    rw [H, Option.bind_some] at h
+    split at h
+    · cases h; assumption
+    · cases h
+
+private theorem flatAnswers_ok {S : Vault.Runtime} {key : UInt32} {vs : List UInt64}
+    {g : GuestMem} {r : UInt64} {m : Svm.Memory} (one : One m)
+    (eq : S key vs g = some (r, guest m)) : flatAnswers S key vs g = some (r, guest m) := by
+  simp [flatAnswers, eq, guest_flat one]
+
+/-- A replay of this course uses the answers observed by the specification.
+The only stability requirements concern two equal questions in one run. -/
+structure VaultCourse (c : Course) (out : Assembled) : Prop where
+  image : Clean.build = .ok out
+  older : c.Older
+  clean : c.Clean
+  file : Svm.Elf.load (Svm.Elf.configFor c.env.features false) out.elf = .ok c.rp.loaded
+  alike : Alike c.env.features out = true
+  hashed : c.Hashed
+  steady : c.Steady
+  returns : c.ReturnsStable
+  clock : c.env.sysvars.clock = some c.clock
+  rent : c.env.sysvars.rent = some c.rent
+
+private abbrev replay (S : Vault.Runtime) : SyscallHandler := handlerOf S (fun _ _ => 0)
+
+private def Replays (run : Svm.SyscallHandler Svm.InvokeCtx)
+    (atSite : UInt32 → Svm.VmState → Svm.InvokeCtx → Prop) (J : Svm.InvokeCtx → Prop) (prog : VerifiedProgram) (h : SyscallHandler) : Prop :=
+  ∀ key s e s' e', atSite key s e →
+    (∃ pc : Nat, prog.insns[pc]? = some (some (.callSyscall key))) →
+    One s.mem → J e → run key s e = ⟨.ok (), s', e'⟩ →
+    One s'.mem ∧ (inputOf_ s'.mem).size = (inputOf_ s.mem).size ∧ J e' ∧
+      ∀ j, SameVm j s → ∃ j', h key j = .cont j' ∧ SameVm j' { s' with cu := min s'.cu s.cu }
+
+set_option maxHeartbeats 800000 in
+private theorem VaultCourse.replays {c : Course} {out : Assembled} (fc : VaultCourse c out) :
+    Replays c.handler c.Comes c.Sees out.prog (replay (flatAnswers c.runtime)) := by
+  intro key s e s' e' comes here one sees back
+  obtain ⟨pc, present⟩ := here
+  obtain ⟨_, _, _, _, used⟩ := alike_reads fc.alike fc.file
+  have o := fc.older
+  have flat := (places o fc.clean).2.2
+  obtain ⟨o1, s1, -, -, z1⟩ := handler_one c o fc.hashed flat one sees back
+  refine ⟨o1, z1, s1, fun j sj => ?_⟩
+  rcases used pc key present with (rfl | rfl) | hu
+  · obtain ⟨r0, r1, r2, r3⟩ := invoke_registers (invoke_form rfl back) back
+    refine handler_goes (n := 5) rfl sj (flatAnswers_ok o1 ?_) r0 r1 r2 r3
+    show runtimeOf c.clock c.rent c.recorded sysInvoke _ _ = _
+    rw [runtime_invoke]
+    exact c.recorded_is fc.steady ⟨s, e, s', e', comes, rfl, rfl, back, rfl⟩
+  · obtain ⟨pc', fr, regs⟩ := return_registers (c := c) back
+    refine handler_goes (n := 3) rfl sj (flatAnswers_ok o1 ?_) rfl pc' fr regs
+    show c.returned _ _ = _
+    exact c.returned_is fc.returns ⟨s, e, s', e', comes, rfl, rfl, back, rfl⟩
+  · have ne : key ≠ returnDataKey := fun eq => absurd (eq ▸ hu : returnDataKey ∈ plainKeys) (by decide)
+    obtain ⟨n, ar⟩ : ∃ n, arity key = some n := by
+      simp only [plainKeys, List.mem_cons, List.not_mem_nil, or_false] at hu
+      rcases hu with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> exact ⟨_, rfl⟩
+    obtain ⟨h, t, rfl⟩ := sees
+    obtain ⟨p1, -, -, p2, p3, p4, -⟩ := plain_answers o ar hu c.recorded one
+      (clock := c.clock) (rent := c.rent) fc.clock fc.rent back
+    rw [← c.runtime_other ne] at p1
+    exact handler_goes ar sj (flatAnswers_ok o1 p1) rfl p2 p3 p4
+
+private theorem replay_only (S : Vault.Runtime) (q : List UInt64) (key : UInt32) (j : VmState) :
+    replay (S.only (· != q)) key j = .halt .syscallAbort j ∨
+    replay (S.only (· != q)) key j = replay S key j := by
+  have only (vs : List UInt64) : S.only (· != q) key vs j.mem = none ∨
+      S.only (· != q) key vs j.mem = S key vs j.mem := by
+    unfold Runtime.only
+    split
+    · split
+      · split
+        · split <;> first | exact .inl rfl | exact .inr rfl
+        · exact .inl rfl
+      · exact .inl rfl
+    · exact .inr rfl
+  unfold replay handlerOf
+  rcases only ((List.range ((arity key).getD 0)).map fun i => j.getReg (.ofNat (1 + i))) with a | a
+  · rw [a]; exact .inl rfl
+  · rw [a]; exact .inr rfl
+
+private theorem replay_denied {S : Vault.Runtime} {q : List UInt64} {s : Svm.VmState}
+    {j : VmState} (same : SameVm j s) (target : calleeOf (guest s.mem) (s.getReg 1) = some q) :
+    replay (S.only (· != q)) sysInvoke j = .halt .syscallAbort j := by
+  unfold replay handlerOf
+  rw [show arity sysInvoke = some 5 from rfl, Option.getD_some, args_same same (by decide),
+    args_five, same.mem]
+  simp [Runtime.only, target]
+
+/- Follow the actual prefix to the selected syscall. Refusing this key
+aborts there, or at an earlier invocation already asking for that key. -/
+set_option maxHeartbeats 1000000 in
+private theorem abort_prefix {p : Svm.Program} {run : Svm.SyscallHandler Svm.InvokeCtx}
+    {atSite : UInt32 → Svm.VmState → Svm.InvokeCtx → Prop} {J : Svm.InvokeCtx → Prop}
+    {prog : VerifiedProgram} {S : Vault.Runtime}
+    {target : Svm.VmState} {ctx : Svm.InvokeCtx} {q : List UInt64}
+    (P : Refine.ProgRel prog p) (W : Ran.Whole prog p) (L : Lower p.memCfg)
+    (H : Replays run atSite J prog (replay S)) (hit : calleeOf (guest target.mem) (target.getReg 1) = some q) :
+    ∀ (n : Nat) (s : Svm.VmState) (e : Svm.InvokeCtx) (j : VmState), One s.mem → SameVm j s → J e →
+      (∀ k t x, Meets p run (fun a b d => a = k ∧ b = t ∧ d = x) n s e → atSite k t x) →
+      Meets p run (fun a b d => a = sysInvoke ∧ b = target ∧ d = ctx) n s e →
+      ∃ k v, runFuel prog (replay (S.only (· != q))) k j = .halt .syscallAbort v := by
+  intro n
+  induction n with
+  | zero => exact fun _ _ _ _ _ _ _ m => m.elim
+  | succ n ih =>
+    intro s e j one same sees pre m
+    have b := step_back P W L (replay (S.only (· != q))) one same
+    unfold Meets at m pre
+    cases st : Svm.step p s with
+    | fault f t => rw [st] at m; exact m.elim
+    | exit t => rw [st] at m; exact m.elim
+    | next t =>
+      rw [st] at b m
+      obtain ⟨o, -, v, r, sv⟩ := b
+      obtain ⟨k, w, z⟩ := ih t e v o sv sees
+        (fun a b d mm => pre a b d (by rw [st]; exact mm)) m
+      exact ⟨k + 1, w, by simp only [runFuel, r, z]⟩
+    | syscall key t =>
+      rw [st] at b m
+      obtain ⟨pc, mem, sv, r⟩ := b
+      rcases m with ⟨rfl, rfl, rfl⟩ | more
+      · rw [replay_denied (S := S) sv hit] at r
+        exact ⟨1, { j with cu := j.cu - 1 }, by simp only [runFuel, r]⟩
+      · rcases hh : run key t e with ⟨x, t', e'⟩
+        rw [hh] at more
+        cases x with
+        | error err => exact more.elim
+        | ok _ =>
+          have cm := pre key t e (by rw [st]; exact .inl ⟨rfl, rfl, rfl⟩)
+          obtain ⟨o, -, sees', go⟩ := H key t e t' e' cm ⟨_, pc⟩ (mem.symm ▸ one) sees hh
+          obtain ⟨v, g, sv'⟩ := go _ sv
+          rcases replay_only S q key { j with cu := j.cu - 1, pc := j.pc + 1 } with abort | same'
+          · rw [abort] at r
+            exact ⟨1, { j with cu := j.cu - 1 }, by simp only [runFuel, r]⟩
+          · rw [same', g] at r
+            obtain ⟨k, w, z⟩ := ih { t' with cu := min t'.cu t.cu } e' v o sv' sees'
+              (fun a b d mm => pre a b d (by rw [st]; dsimp only; rw [hh]; exact .inr mm)) more
+            exact ⟨k + 1, w, by simp only [runFuel, r, z]⟩
+
+/-- Every invoke observed on a successful SVM course is essential to the
+interpreter run of the very same image, including before the callee returns. -/
+theorem VaultCourse.invoked {c : Course} {out : Assembled} (fc : VaultCourse c out)
+    {last : Svm.VmState} {end_ : Svm.InvokeCtx} (ran : c.out = ⟨.ok (), last, end_⟩)
+    (zero : last.getReg 0 = 0) {s : Svm.VmState} {e : Svm.InvokeCtx}
+    (comes : c.Comes sysInvoke s e) {q : List UInt64} (hit : calleeOf (guest s.mem) (s.getReg 1) = some q) :
+    CleanInvokes q := by
+  obtain ⟨P, Wh, first, -, -⟩ := alike_reads fc.alike fc.file
+  rw [← fc.older.program] at P Wh
+  obtain ⟨one, -, vm, same, entry⟩ := start_same c fc.older P first fc.clean.units
+  have sees : c.Sees c.ctx := ⟨_, _, rfl⟩
+  obtain ⟨-, -, -, k, v, h, fin⟩ := run_back P Wh fc.older.lower (H := c.handler)
+    (h := replay (flatAnswers c.runtime)) (J := c.Sees) one same sees fc.replays ran
+  have run : Accepts out.prog (replay (flatAnswers c.runtime)) k vm v :=
+    ⟨h, (fin.reg 0 (by decide)).trans zero⟩
+  refine CleanInvokes.of_denied fc.image (flatAnswers_lays _) (answers_handlerOf _ _) entry
+    (by rw [same.mem]; exact guest_flat one) run fun ok => ?_
+  obtain ⟨m, w, refused⟩ := abort_prefix (ctx := e) P Wh fc.older.lower fc.replays hit _ _ _ _ one same sees
+    (fun _ _ _ a => a) comes
+  rcases Clean.clean_taken fc.image (answers_handlerOf _ (fun _ _ => 0)) entry ok m with
+    ⟨_, h⟩ | ⟨_, ⟨h, -⟩, -⟩ <;> cases refused.symm.trans h
+
+end Execution
+
+section Actual
+open SolanaLift.Ran SolanaLift.Layout
+
+set_option maxHeartbeats 700000 in
+private theorem reached_instruction {p : Svm.Program} {run : Svm.SyscallHandler Svm.InvokeCtx}
+    {atSite : UInt32 → Svm.VmState → Svm.InvokeCtx → Prop} {J : Svm.InvokeCtx → Prop}
+    {prog : VerifiedProgram} {h : SyscallHandler}
+    {key : UInt32} {target : Svm.VmState} {ctx : Svm.InvokeCtx}
+    (P : Refine.ProgRel prog p) (W : Ran.Whole prog p) (L : Lower p.memCfg)
+    (H : Replays run atSite J prog h) :
+    ∀ (n : Nat) (s : Svm.VmState) (e : Svm.InvokeCtx) (j : VmState), One s.mem → SameVm j s → J e →
+      (∀ k t x, Meets p run (fun a b d => a = k ∧ b = t ∧ d = x) n s e → atSite k t x) →
+      Meets p run (fun a b d => a = key ∧ b = target ∧ d = ctx) n s e →
+      ∃ pc : Nat, prog.insns[pc]? = some (some (.callSyscall key)) := by
+  intro n
+  induction n with
+  | zero => exact fun _ _ _ _ _ _ _ m => m.elim
+  | succ n ih =>
+    intro s e j one same sees pre m
+    have b := step_back P W L h one same
+    unfold Meets at m pre
+    cases st : Svm.step p s with
+    | fault f t => rw [st] at m; exact m.elim
+    | exit t => rw [st] at m; exact m.elim
+    | next t =>
+      rw [st] at b m
+      obtain ⟨o, -, v, -, sv⟩ := b
+      exact ih t e v o sv sees
+        (fun a b d mm => pre a b d (by rw [st]; exact mm)) m
+    | syscall k t =>
+      rw [st] at b m
+      obtain ⟨pc, mem, sv, -⟩ := b
+      rcases m with ⟨rfl, -, -⟩ | more
+      · exact ⟨_, pc⟩
+      · rcases hh : run k t e with ⟨x, t', e'⟩
+        rw [hh] at more
+        cases x with
+        | error err => exact more.elim
+        | ok _ =>
+          have cm := pre k t e (by rw [st]; exact .inl ⟨rfl, rfl, rfl⟩)
+          obtain ⟨o, -, sees', go⟩ := H k t e t' e' cm ⟨_, pc⟩ (by rw [mem]; exact one) sees hh
+          obtain ⟨v, -, sv'⟩ := go _ sv
+          exact ih { t' with cu := min t'.cu t.cu } e' v o sv' sees'
+            (fun a b d mm => pre a b d (by rw [st]; dsimp only; rw [hh]; exact .inr mm)) more
+
+private theorem VaultCourse.cpi {c : Course} {out : Assembled} (fc : VaultCourse c out)
+    {s : Svm.VmState} {e : Svm.InvokeCtx} {key : UInt32} {abi : Svm.Sys.CpiAbi}
+    (cm : c.Comes key s e) (form : formOf c.env.features key = some abi) : key = sysInvoke := by
+  obtain ⟨P, W, first, -, used⟩ := alike_reads fc.alike fc.file
+  rw [← fc.older.program] at P W
+  obtain ⟨one, -, vm, same, -⟩ := start_same c fc.older P first fc.clean.units
+  obtain ⟨pc, here⟩ := reached_instruction (key := key) (target := s) (ctx := e)
+    P W fc.older.lower fc.replays _ _ _ vm one same ⟨_, _, rfl⟩ (fun _ _ _ a => a) cm
+  have kinds := used pc key here
+  unfold formOf at form
+  cases hn : Svm.syscallByKey c.env.features false (UInt32.ofNat key.toNat) with
+  | none => rw [hn] at form; cases form
+  | some name =>
+    rw [hn] at form
+    unfold Svm.syscallByKey at hn
+    have hk : Svm.symbolKey name = key := by simpa using List.find?_some hn
+    split at form
+    · rename_i eq
+      cases eq
+      exact hk.symm.trans (by decide +kernel)
+    · rename_i eq
+      cases eq
+      have rust : key = 0xd7449092 := hk.symm.trans (by decide +kernel)
+      rw [rust] at kinds
+      exact absurd kinds (by decide)
+    · cases form
+
+private theorem decoded_program {m : Svm.Memory} {v : UInt64} {p : Nat} {key : Svm.Pubkey}
+    (o : One m) (ptr : wd (guest m) v.toNat = some (.ofNat p)) (b : Has m p key.bytes) :
+    calleeOf (guest m) v = some (keyWords key) := by
+  have first := b.word o (k := 0) (by rw [Svm.Pubkey.size_eq]; decide)
+  have second := b.word o (k := 8) (by rw [Svm.Pubkey.size_eq]; decide)
+  have third := b.word o (k := 16) (by rw [Svm.Pubkey.size_eq]; decide)
+  have fourth := b.word o (k := 24) (by rw [Svm.Pubkey.size_eq]; decide)
+  unfold wd at ptr first second third fourth
+  rw [UInt64.ofNat_toNat] at ptr
+  rw [Nat.add_zero] at first
+  rw [← ofNat_plus, show UInt64.ofNat 8 = 8 from rfl] at second
+  rw [← ofNat_plus, show UInt64.ofNat 16 = 16 from rfl] at third
+  rw [← ofNat_plus, show UInt64.ofNat 24 = 24 from rfl] at fourth
+  unfold calleeOf
+  rw [ptr, Option.bind_some, first, Option.bind_some, second, Option.bind_some, third, Option.bind_some, fourth]
+  rfl
+
+/-- Match the four guest words to the instruction that the SVM actually
+prepared. The index is taken from the runtime lookup of the decoded key. -/
+theorem VaultCourse.invocation {c : Course} {out : Assembled} (fc : VaultCourse c out)
+    (ok : c.done.result = .ok ()) {s s' : Svm.VmState} {e e' : Svm.InvokeCtx}
+    {key : UInt32} {abi : Svm.Sys.CpiAbi} {callee : Svm.InstrInfo} {U : Svm.TxnCtx} {u : Nat}
+    (cm : c.Comes key s e) (form : formOf c.env.features key = some abi)
+    (back : c.handler key s e = ⟨.ok (), s', e'⟩)
+    (asks : CallsAt c.rp.program.memCfg abi s e callee U u) :
+    CleanInvokes (programAt c.table.keys callee.programIdx) := by
+  have eq := fc.cpi cm form
+  subst key
+  rw [invoke_form rfl back] at form
+  cases form
+  have A := at_call fc.older fc.clean fc.hashed cm
+  obtain ⟨ci, M, keys, i, cas, T, cu, m', B⟩ := came_back fc.older fc.clean A back
+  obtain ⟨rfl, -, -⟩ := calls_one asks (show CallsAt c.rp.program.memCfg .c s e i T cu from B.asks)
+  have prog := index_found B.asked.prepared.prog
+  rw [show (seen c s e).ctx.txn.keys = c.table.keys from A.kept.1.keys] at prog
+  obtain ⟨p, -, ptr, bytes⟩ := B.asked.asks.program
+  have hit := decoded_program (key := ci.programId) (v := s.getReg 1) A.one ptr bytes
+  obtain ⟨last, end_, ran, zero, -⟩ := bpf_back fc.older.laid (show
+    (Svm.bpfExecute (Svm.executeInstrN c.n c.env) c.env c.table c.instr c.cu c.rp false).result = .ok () from ok)
+  rw [programAt, prog]
+  exact fc.invoked ran (UInt64.toNat_inj.mp zero) cm hit
+
+end Actual
 
 private theorem pushed_frames {t u : Svm.TxnCtx} {i : Svm.InstrInfo} (h : t.push i = .ok u) :
     u.stack = ⟨i, t.instrLamports i⟩ :: t.stack := by
@@ -342,43 +637,423 @@ private theorem pushed_repeat {t u : Svm.TxnCtx} {i : Svm.InstrInfo} {top : Svm.
     rw [refused] at h
     cases h
 
-theorem Active.stack {I : List UInt64} {leaf : Bool} {keys : Array Svm.Pubkey} {st : List Svm.InstrFrame}
-    (a : Active I leaf keys st) (un : UniquePrograms keys) : Stack I (programs keys st) := by
+section Frames
+open SolanaLift.Ran SolanaLift.Layout
+
+/-- A frame immediately after dispatch pushed the instruction. Its remaining
+depth and budget determine the actual executor used for its children. -/
+structure Frame where
+  n : Nat
+  table : Svm.TxnCtx
+  instr : Svm.InstrInfo
+  cu : Nat
+
+def Frame.course (p : Frame) (env : Svm.ExecEnv) (rp : Svm.ReadyProgram) (sr : Svm.Serialized) : Course :=
+  ⟨env, p.n, { p.table with returnData := {} }, p.instr, p.cu, rp, sr⟩
+
+/-- The program and input selected by the SVM dispatcher. -/
+structure Selected (env : Svm.ExecEnv) (p : Frame) (rp : Svm.ReadyProgram) (d : Bool)
+    (sr : Svm.Serialized) : Prop where
+  program : env.bpfTarget? p.table p.instr = some (rp, d)
+  input : Svm.serializeParameters (.ofFeatures env.features) { p.table with returnData := {} } p.instr d = .ok sr
+
+/-- A syscall reached by the executor of this frame. Its handler includes
+the recursive execution of the invoked instruction. -/
+def Frame.atCall (p : Frame) (env : Svm.ExecEnv) (rp : Svm.ReadyProgram) (d : Bool)
+    (sr : Svm.Serialized) (key : UInt32) (s : Svm.VmState) (e : Svm.InvokeCtx) : Prop :=
+  let c := p.course env rp sr
+  Meets rp.program c.handler (fun k t x => k = key ∧ t = s ∧ x = e) (c.start.cu + 1) c.start
+    (firstCtx env c.table p.instr d sr)
+
+/-- At a reached syscall the handler's context still satisfies every
+invariant that the handler preserves. -/
+private theorem context_at_call {prog : Svm.Program} {handler : Svm.SyscallHandler Svm.InvokeCtx}
+    {J : Svm.InvokeCtx → Prop} (keep : ∀ k s e, J e → J (handler k s e).env)
+    {key : UInt32} {t : Svm.VmState} {x : Svm.InvokeCtx} :
+    ∀ n s e, J e → Meets prog handler (fun k v y => k = key ∧ v = t ∧ y = x) n s e → J x := by
+  intro n
+  induction n with
+  | zero => exact fun _ _ _ m => m.elim
+  | succ n ih =>
+    intro s e j m
+    unfold Meets at m
+    cases st : Svm.step prog s with
+    | fault f v => rw [st] at m; exact m.elim
+    | exit v => rw [st] at m; exact m.elim
+    | next v => rw [st] at m; exact ih v e j m
+    | syscall k v =>
+      rw [st] at m
+      rcases m with ⟨-, -, rfl⟩ | more
+      · exact j
+      · have after := keep k v e j
+        rcases hh : handler k v e with ⟨r, v', e'⟩
+        rw [hh] at more after
+        cases r with
+        | error err => exact more.elim
+        | ok _ => exact ih { v' with cu := min v'.cu v.cu } e' after more
+
+/-- The executor keeps the stack and key table through every earlier
+syscall, and through the account handoff to this child. -/
+private theorem Selected.handoff {env : Svm.ExecEnv} {p : Frame}
+    {rp : Svm.ReadyProgram} {d : Bool} {sr : Svm.Serialized}
+    {key : UInt32} {abi : Svm.Sys.CpiAbi} {s s' : Svm.VmState} {e e' : Svm.InvokeCtx}
+    {U : Svm.TxnCtx} {i : Svm.InstrInfo} {u : Nat}
+    (sel : Selected env p rp d sr) (top : ∃ f rest, p.table.stack = f :: rest ∧ f.instr = p.instr)
+    (cm : p.atCall env rp d sr key s e) (form : formOf env.features key = some abi)
+    (back : (p.course env rp sr).handler key s e = ⟨.ok (), s', e'⟩)
+    (asks : CallsAt rp.program.memCfg abi s e i U u) :
+    U.keys = p.table.keys ∧ U.stack = p.table.stack := by
+  let G : Svm.TxnCtx → Prop := fun T => T.keys = p.table.keys
+  let P := Svm.Framed G p.table.stack
+  have inv : Svm.AccountInv (Svm.SystemWrite (Svm.System.durableNonce env.lastBlockhash.1)) G :=
+    ⟨fun _ _ _ _ _ h => h, fun _ _ _ eq h => eq.trans h⟩
+  have running : Svm.Running P p.instr := by
+    obtain ⟨f, rest, hs, hi⟩ := top
+    have onTop : Svm.InstrOnTop P p.instr := fun t h => by rw [h.2, hs]; simp [hi]
+    refine ⟨onTop, fun ⟨_, pin⟩ t h r => ?_⟩
+    rw [Svm.TxnCtx.running_of_top (onTop t h)] at r
+    unfold Svm.TxnCtx.programKey? at r
+    rw [show t.keys = p.table.keys from h.1] at r
+    obtain ⟨k, acc, _, here, loader, _⟩ := target_key sel.program
+    rw [(pin p.table ⟨rfl, rfl⟩).native _ _ r here] at loader
+    exact absurd loader (by decide)
+  let c := p.course env rp sr
+  simp only [Frame.atCall, Frame.course, Course.handler] at cm
+  have atCall : Svm.InvokeInv P sr.regions p.instr e :=
+    context_at_call (prog := rp.program)
+      (handler := Svm.syscallHandler env.features rp.program.memCfg (Svm.executeInstrN p.n env))
+      (J := Svm.InvokeInv P sr.regions p.instr)
+      (fun k v x j => Svm.syscallHandler_keeps (r := sr.regions) (inv.framed p.table.stack) running
+        (Svm.executeInstrN_keeps env inv p.n p.table.stack) env.features rp.program.memCfg k v x j)
+      (key := key) (t := s) _ c.start (firstCtx env c.table p.instr d sr) ⟨⟨rfl, rfl⟩, rfl, rfl⟩ cm
+  obtain ⟨_, ran⟩ := form_runs form (Svm.executeInstrN p.n env) s e (m := rp.program.memCfg) back
+  obtain ⟨_, _, _, call, _, keep, -⟩ := halves ran
+  obtain ⟨rfl, rfl, rfl⟩ := calls_one asks call
+  have caller : Svm.Running P e.instr := by rw [atCall.2.2]; exact running
+  exact keep (inv.framed _) caller atCall.1
+
+/-- Reachability in a successful execution, indexed by the SVM dispatcher
+and the particular top-level frame. Each recursive edge is an actual C or Rust CPI
+at a reached syscall. No condition on vault or token addresses is imposed. -/
+inductive Active (env : Svm.ExecEnv) (start : Frame) : Frame → Prop where
+  | root {U : Svm.TxnCtx} (empty : U.stack = [])
+      (pushed : U.push start.instr = .ok start.table)
+      (ok : (Svm.executeInstrN (start.n + 1) env U start.instr start.cu).result = .ok ()) : Active env start start
+  | child {p q : Frame} {rp : Svm.ReadyProgram} {d : Bool} {sr : Svm.Serialized}
+      {key : UInt32} {abi : Svm.Sys.CpiAbi} {s s' : Svm.VmState} {e e' : Svm.InvokeCtx} {U : Svm.TxnCtx}
+      (prev : Active env start p) (selected : Selected env p rp d sr)
+      (cm : p.atCall env rp d sr key s e) (form : formOf env.features key = some abi)
+      (back : (p.course env rp sr).handler key s e = ⟨.ok (), s', e'⟩)
+      (asks : CallsAt rp.program.memCfg abi s e q.instr U q.cu)
+      (depth : p.n = q.n + 1)
+      (pushed : U.push q.instr = .ok q.table) : Active env start q
+
+variable {env : Svm.ExecEnv} {start : Frame} {p : Frame}
+
+private theorem pushed_keys {U V : Svm.TxnCtx} {i : Svm.InstrInfo} (hp : U.push i = .ok V) :
+    V.keys = U.keys := by
+  rw [Svm.TxnCtx.push_ok hp, Svm.TxnCtx.markCurrentInstr_keys]
+
+theorem Active.facts (a : Active env start p) :
+    p.table.keys = start.table.keys ∧ (∃ f rest, p.table.stack = f :: rest ∧ f.instr = p.instr) ∧
+    (Svm.dispatch (Svm.executeInstrN p.n env) env p.table p.instr p.cu).result = .ok () := by
   induction a with
-  | root eq empty h =>
+  | @root U empty pushed ok =>
+    exact ⟨rfl, ⟨_, _, pushed_frames pushed, rfl⟩,
+      (Svm.executeInstrN_succ _ _ _ _ _ _ pushed).2 ok⟩
+  | @child p q rp d sr key abi s s' e e' U _ sel cm form back asks depth pushed ih =>
+    obtain ⟨tableEq, -⟩ := sel.handoff ih.2.1 cm form back asks
+    obtain ⟨_, ran⟩ := form_runs form (Svm.executeInstrN p.n env) s e (m := rp.program.memCfg) back
+    obtain ⟨i, V, u, call, ok, -⟩ := halves ran
+    obtain ⟨ei, et, eu⟩ := calls_one asks call
+    rw [← ei, ← et, ← eu, depth] at ok
+    exact ⟨(pushed_keys pushed).trans (tableEq.trans ih.1), ⟨_, _, pushed_frames pushed, rfl⟩,
+      (Svm.executeInstrN_succ _ _ _ _ _ _ pushed).2 ok⟩
+
+/-- A successful top-level instruction really starts an active path. -/
+theorem Active.topLevel {U : Svm.TxnCtx} {i : Svm.InstrInfo} {key : Svm.Pubkey}
+    (idx n cu : Nat) (empty : U.stack = []) (program : U.programKey? i = some key)
+    (room : U.trace.size < Svm.maxInstructionTraceLength)
+    (ok : (Svm.executeInstrN (n + 1) env (U.beginTopLevel i idx) i cu).result = .ok ()) :
+    Active env ⟨n, U.topLevelContext i idx, i, cu⟩ ⟨n, U.topLevelContext i idx, i, cu⟩ :=
+  .root (U := U.beginTopLevel i idx) empty (Svm.TxnCtx.push_topLevel i idx empty program room) ok
+
+/- A successful handler at a reached C invoke in a vault course yields a
+second active frame. The pre-push table, successful push, callee, budget and
+caller stack all come from executing the syscall. -/
+set_option maxHeartbeats 700000 in
+theorem Active.called {rp : Svm.ReadyProgram} {sr : Svm.Serialized} {out : Assembled}
+    (a : Active env start p) (sel : Selected env p rp false sr)
+    (fc : VaultCourse (p.course env rp sr) out) {s s' : Svm.VmState} {e e' : Svm.InvokeCtx}
+    (cm : (p.course env rp sr).Comes sysInvoke s e)
+    (back : (p.course env rp sr).handler sysInvoke s e = ⟨.ok (), s', e'⟩) :
+    ∃ q : Frame, Active env start q ∧ p.n = q.n + 1 ∧
+      (∃ f, q.table.stack = f :: p.table.stack ∧ f.instr = q.instr) ∧
+      (∃ T, CallsAt rp.program.memCfg .c s e q.instr T q.cu ∧ T.push q.instr = .ok q.table) ∧
+      CleanInvokes (programAt p.table.keys q.instr.programIdx) := by
+  have form := invoke_form rfl back
+  obtain ⟨_, ran⟩ := form_runs form (Svm.executeInstrN p.n env) s e (m := rp.program.memCfg) back
+  obtain ⟨i, U, u, call, ok, -⟩ := halves ran
+  obtain ⟨_, stackEq⟩ := sel.handoff a.facts.2.1 cm form back call
+  cases depth : p.n with
+  | zero =>
+    rw [depth, Svm.executeInstrN] at ok
+    split at ok <;> cases ok
+  | succ n =>
+    rw [depth, Svm.executeInstrN] at ok
+    cases hp : U.push i with
+    | error err => rw [hp] at ok; cases ok
+    | ok V =>
+      refine ⟨⟨n, V, i, u⟩, .child a sel cm form back call depth hp,
+        rfl, ⟨⟨i, U.instrLamports i⟩, ?_, rfl⟩, ⟨U, call, hp⟩, ?_⟩
+      · rw [pushed_frames hp, stackEq]
+      · have good := a.facts.2.2
+        rw [Svm.dispatch_bpf sel.program] at good
+        exact fc.invocation good cm form back call
+
+/-- A successful logged top-level vault instruction supplies the active
+frame, the selected image, and all the replay facts. -/
+theorem logged_root {out : Assembled} {I : Svm.Pubkey} {Q : PanZk.Zkvm.SolanaSquared.Book.Asked}
+    {Vs : PanZk.Zkvm.SolanaSquared.Book.Dg → Prop} {B : Svm.Pubkey → Svm.Account}
+    {ours : Svm.Pubkey → Prop} {U : Svm.TxnCtx} {n cu : Nat} {i : Svm.InstrInfo} {l : List Course}
+    (image : Clean.build = .ok out) (empty : U.stack = []) (program : U.programKey? i = some I)
+    (ok : (Svm.executeInstrN (n + 1) env U i cu).result = .ok ())
+    (log : Log I ours env (n + 1) U i cu l) (fair : ∀ c ∈ l, Fair out Q I Vs ⟨B, c⟩) :
+    ∃ p : Frame, ∃ rp sr, U.push i = .ok p.table ∧ p.n = n ∧ p.instr = i ∧ p.cu = cu ∧
+      Active env p p ∧ Selected env p rp false sr ∧
+      l = [p.course env rp sr] ∧ VaultCourse (p.course env rp sr) out ∧ p.table.programKey? p.instr = some I := by
+  obtain ⟨V, pushed, rest⟩ := log
+  have own : V.programKey? i = some I := by rw [Svm.TxnCtx.programKey?, pushed_keys pushed]; exact program
+  rcases rest with ⟨-, no, -⟩ | ⟨rp, d, sr, target, input, self | other⟩
+  · exact (no own).elim
+  · obtain ⟨-, rfl, rfl⟩ := self
+    let p : Frame := ⟨n, V, i, cu⟩
+    have a : Active env p p := .root empty pushed ok
+    have success := a.facts.2.2
+    change (Svm.dispatch (Svm.executeInstrN n env) env V i cu).result = .ok () at success
+    rw [Svm.dispatch_bpf target] at success
+    obtain ⟨_, _, _, _, _, big, -⟩ := bpf_back input success
+    have fc := fair (p.course env rp sr) (List.mem_cons_self ..)
+    have set : (p.course env rp sr).Set := ⟨input, (target_key target).choose_spec.choose_spec.2.2.2⟩
+    exact ⟨p, rp, sr, pushed, rfl, rfl, rfl, a, ⟨target, input⟩, rfl, ⟨image, older fc set big (Clean.clean_loaded image).version,
+      fc.clean, fc.file, fc.alike, fc.careful.hashed, fc.steady, fc.returns, fc.clock.1, fc.rent.1⟩, own⟩
+  · exact (other.1 own).elim
+
+private theorem successful_call {prog : Svm.Program} {handler : Svm.SyscallHandler Svm.InvokeCtx} {s last : Svm.VmState} {e final : Svm.InvokeCtx}
+    {key : UInt32} : ∀ n v x,
+    Meets prog handler (fun k t y => k = key ∧ t = s ∧ y = e) n v x →
+    Svm.runFuel prog handler n v x = ⟨.ok (), last, final⟩ →
+    ∃ s' e', handler key s e = ⟨.ok (), s', e'⟩ := by
+  intro n
+  induction n with
+  | zero => exact fun _ _ m => m.elim
+  | succ n ih =>
+    intro v x m run
+    unfold Meets at m
+    rw [Refine.runFuel_succ] at run
+    cases st : Svm.step prog v with
+    | fault f t => rw [st] at m; exact m.elim
+    | exit t => rw [st] at m; exact m.elim
+    | next t => rw [st] at m run; exact ih t x m run
+    | syscall k t =>
+      rw [st] at run m
+      rcases hh : handler k t x with ⟨r, t', x'⟩
+      simp only [hh] at run
+      cases r with
+      | error err => cases run
+      | ok _ =>
+        rcases m with ⟨rfl, rfl, rfl⟩ | more
+        · exact ⟨_, _, hh⟩
+        · rw [hh] at more
+          exact ih { t' with cu := min t'.cu t.cu } x' more run
+
+/-- An invoke site reached while executing the top-level vault instruction
+in a successful log has an actual second frame. Its program is admitted by
+the vault's whitelist, with no premise about which program was called. -/
+theorem logged_child {out : Assembled} {I : Svm.Pubkey} {Q : PanZk.Zkvm.SolanaSquared.Book.Asked}
+    {Vs : PanZk.Zkvm.SolanaSquared.Book.Dg → Prop} {B : Svm.Pubkey → Svm.Account}
+    {ours : Svm.Pubkey → Prop} {U : Svm.TxnCtx} {n cu : Nat} {i : Svm.InstrInfo} {l : List Course}
+    (image : Clean.build = .ok out) (empty : U.stack = []) (program : U.programKey? i = some I)
+    (ok : (Svm.executeInstrN (n + 1) env U i cu).result = .ok ())
+    (log : Log I ours env (n + 1) U i cu l) (fair : ∀ c ∈ l, Fair out Q I Vs ⟨B, c⟩)
+    {c : Course} {s : Svm.VmState} {e : Svm.InvokeCtx} (mem : c ∈ l) (cm : c.Comes sysInvoke s e) :
+    ∃ p q : Frame, U.push i = .ok p.table ∧ p.n = n ∧ p.instr = i ∧ p.cu = cu ∧
+      c = p.course env c.rp c.sr ∧ Selected env p c.rp false c.sr ∧
+      Active env p q ∧ p.table.programKey? p.instr = some I ∧
+      (∃ f, q.table.stack = f :: p.table.stack ∧ f.instr = q.instr) ∧
+      (∃ T, CallsAt c.rp.program.memCfg .c s e q.instr T q.cu ∧ T.push q.instr = .ok q.table) ∧
+      CleanInvokes (programAt p.table.keys q.instr.programIdx) ∧
+      Clean.outside (programAt p.table.keys q.instr.programIdx) = true := by
+  obtain ⟨p, rp, sr, pushed, depth, instr, units, a, sel, rfl, fc, own⟩ :=
+    logged_root image empty program ok log fair
+  obtain rfl := List.mem_singleton.mp mem
+  have good := a.facts.2.2
+  rw [Svm.dispatch_bpf sel.program] at good
+  obtain ⟨last, final, ran, -⟩ := bpf_back sel.input good
+  obtain ⟨_, _, back⟩ := successful_call (prog := rp.program) (handler := (p.course env rp sr).handler) (key := sysInvoke) (s := s) (e := e)
+    (last := last) (final := final) _ _ _ cm ran
+  obtain ⟨q, active, _, frames, call, invoked⟩ := a.called sel fc cm back
+  exact ⟨p, q, pushed, depth, instr, units, rfl, sel, active, own, frames, call, invoked, invoked.outside⟩
+
+/-- Deployment and environmental facts on the courses at the vault
+address. They refer to the loader, runtime and serialized input only. -/
+def Installed (env : Svm.ExecEnv) (start : Frame) (I : Svm.Pubkey) (out : Assembled) : Prop :=
+  ∀ {p : Frame}, Active env start p → p.table.programKey? p.instr = some I →
+    ∀ {rp d sr}, Selected env p rp d sr → d = false ∧ VaultCourse (p.course env rp sr) out
+
+/-- The usual per-course checks in a successful history suffice to install
+the replay model. No claims about target programs enter this proof. -/
+theorem installed_of_fair {out : Assembled} {I : Svm.Pubkey} {Q : PanZk.Zkvm.SolanaSquared.Book.Asked}
+    {Vs : PanZk.Zkvm.SolanaSquared.Book.Dg → Prop} {B : Svm.Pubkey → Svm.Account}
+    (image : Clean.build = .ok out)
+    (fair : ∀ {p : Frame}, Active env start p → p.table.programKey? p.instr = some I →
+      ∀ {rp d sr}, Selected env p rp d sr → d = false ∧ Fair out Q I Vs ⟨B, p.course env rp sr⟩) :
+    Installed env start I out := by
+  intro p a own rp d sr sel
+  obtain ⟨rfl, fc⟩ := fair a own sel
+  have ok := a.facts.2.2
+  rw [Svm.dispatch_bpf sel.program] at ok
+  obtain ⟨_, _, _, _, _, big, -⟩ := bpf_back sel.input ok
+  have set : (p.course env rp sr).Set := ⟨sel.input, (target_key sel.program).choose_spec.choose_spec.2.2.2⟩
+  exact ⟨rfl, image, older fc set big (Clean.clean_loaded image).version, fc.clean, fc.file, fc.alike,
+    fc.careful.hashed, fc.steady, fc.returns, fc.clock.1, fc.rent.1⟩
+
+private theorem address_of_words {t : Svm.TxnCtx} {i : Svm.InstrInfo} {I : Svm.Pubkey}
+    (eq : programAt t.keys i.programIdx = keyWords I) : t.programKey? i = some I := by
+  unfold Svm.TxnCtx.programKey?
+  unfold programAt at eq
+  cases e : t.keys[i.programIdx]? with
+  | none => rw [e] at eq; cases eq
+  | some k => rw [e] at eq; exact congrArg some (keyWords_injective eq)
+
+theorem Active.invocation {I : Svm.Pubkey} {out : Assembled} (a : Active env start p)
+    (installed : Installed env start I out) {rp : Svm.ReadyProgram} {d : Bool} {sr : Svm.Serialized}
+    {key : UInt32} {abi : Svm.Sys.CpiAbi} {s s' : Svm.VmState} {e e' : Svm.InvokeCtx}
+    {U : Svm.TxnCtx} {i : Svm.InstrInfo} {u : Nat}
+    (sel : Selected env p rp d sr) (cm : p.atCall env rp d sr key s e)
+    (form : formOf env.features key = some abi)
+    (back : (p.course env rp sr).handler key s e = ⟨.ok (), s', e'⟩)
+    (asks : CallsAt rp.program.memCfg abi s e i U u)
+    (own : programAt start.table.keys p.instr.programIdx = keyWords I) :
+    CleanInvokes (programAt start.table.keys i.programIdx) := by
+  have k := a.facts.1
+  rw [← k] at own ⊢
+  obtain ⟨rfl, fc⟩ := installed a (address_of_words own) sel
+  have ok := a.facts.2.2
+  rw [Svm.dispatch_bpf sel.program] at ok
+  exact fc.invocation ok cm form back asks
+
+/-- A check on the actual executions of the outside programs. A token
+transfer with an outgoing hook fails this check. The general theorem does
+not need it. -/
+def NoOutgoing (env : Svm.ExecEnv) (start : Frame) : Prop :=
+  ∀ {p : Frame}, Active env start p → Clean.outside (programAt start.table.keys p.instr.programIdx) = true →
+    ∀ {rp d sr}, Selected env p rp d sr → ∀ {key s e}, p.atCall env rp d sr key s e →
+      formOf env.features key = none
+
+private theorem checked_call {p : Svm.Program} {h : Svm.SyscallHandler Svm.InvokeCtx}
+    {allow : UInt32 → Bool} (checked : p.callsOnly allow = true) {key : UInt32}
+    {t : Svm.VmState} {x : Svm.InvokeCtx} :
+    ∀ n s e, Meets p h (fun k u y => k = key ∧ u = t ∧ y = x) n s e → allow key = true
+  | 0, _, _, m => m.elim
+  | n + 1, s, e, m => by
+    unfold Meets at m
+    cases st : Svm.step p s with
+    | fault f v => rw [st] at m; exact m.elim
+    | exit v => rw [st] at m; exact m.elim
+    | next v => rw [st] at m; exact checked_call checked n v e m
+    | syscall k v =>
+      rw [st] at m
+      rcases m with ⟨rfl, -, -⟩ | more
+      · exact Svm.Program.callsOnly_step checked st
+      · rcases hh : h k v e with ⟨r, v', e'⟩
+        rw [hh] at more
+        cases r with
+        | error err => exact more.elim
+        | ok _ => exact checked_call checked n { v' with cu := min v'.cu v.cu } e' more
+
+/-- Static examination of the selected programs is sufficient for the
+leaf variant. Builtins with no BPF target require no code check. -/
+theorem noOutgoing_of_code
+    (checked : ∀ {p : Frame}, Active env start p → Clean.outside (programAt start.table.keys p.instr.programIdx) = true →
+      ∀ {rp d sr}, Selected env p rp d sr →
+        rp.program.callsOnly (fun k => (formOf env.features k).isNone) = true) : NoOutgoing env start := by
+  intro p a outside rp d sr sel key s e cm
+  exact Option.isNone_iff_eq_none.mp
+    (checked_call (key := key) (t := s) (x := e) (h := (p.course env rp sr).handler)
+      (checked a outside sel) _ (p.course env rp sr).start (firstCtx env (p.course env rp sr).table p.instr d sr) cm)
+
+theorem Active.stack {I : Svm.Pubkey} {out : Assembled} (a : Active env start p)
+    (un : UniquePrograms start.table.keys) (inst : Installed env start I out) :
+    Stack (keyWords I) (programs start.table.keys p.table.stack) := by
+  induction a with
+  | root empty h ok =>
     rw [pushed_frames h, empty]
     exact .sent _
-  | @child t u i top below tableEq stackEq prev pushed call policy ih =>
-    rw [pushed_frames pushed, stackEq]
-    rw [stackEq] at ih
-    apply Stack.call ih call
-    intro mem
-    rw [← tableEq] at un mem ⊢
-    exact pushed_repeat pushed stackEq un (by rw [stackEq]; exact mem)
+  | @child p q rp d sr key abi s s' e e' U prev sel cm form back asks depth pushed ih =>
+    obtain ⟨tableEq, stackEq⟩ := sel.handoff prev.facts.2.1 cm form back asks
+    obtain ⟨tbl, ⟨top, below, st, instr⟩, -⟩ := prev.facts
+    rw [pushed_frames pushed, stackEq, st]
+    rw [st] at ih
+    apply Stack.call ih
+    · dsimp only; rw [instr]; exact prev.invocation inst sel cm form back asks
+    · intro mem
+      have eq := tableEq.trans tbl
+      rw [← eq] at un mem ⊢
+      exact pushed_repeat pushed (stackEq.trans st) un (by rw [stackEq, st]; exact mem)
 
-theorem Active.leaves {I : List UInt64} {keys : Array Svm.Pubkey} {st : List Svm.InstrFrame}
-    (a : Active I true keys st) : Stack' I (programs keys st) := by
+theorem Active.leaves {I : Svm.Pubkey} {out : Assembled} (a : Active env start p)
+    (inst : Installed env start I out) (no : NoOutgoing env start) :
+    Stack' (keyWords I) (programs start.table.keys p.table.stack) := by
   induction a with
-  | root eq empty h =>
+  | root empty h ok =>
     rw [pushed_frames h, empty]
     exact .sent _
-  | child tableEq stackEq prev pushed call policy ih =>
-    rw [pushed_frames pushed, stackEq]
-    rw [stackEq] at ih
-    exact .call ih call (policy rfl)
+  | @child p q rp d sr key abi s s' e e' U prev sel cm form back asks depth pushed ih =>
+    obtain ⟨tableEq, stackEq⟩ := sel.handoff prev.facts.2.1 cm form back asks
+    obtain ⟨-, ⟨top, below, st, instr⟩, -⟩ := prev.facts
+    rw [pushed_frames pushed, stackEq, st]
+    rw [st] at ih
+    apply Stack'.call ih
+    · dsimp only; rw [instr]; exact prev.invocation inst sel cm form back asks
+    · dsimp only; rw [instr]
+      cases o : Clean.outside (programAt start.table.keys p.instr.programIdx) with
+      | false => rfl
+      | true => rw [no prev o sel cm] at form; cases form
 
-/-- No repeat of the vault in the current SVM frames of a traced invocation. -/
-theorem never_within_itself {I : List UInt64} (own : Clean.outside I = false) {t : Svm.TxnCtx}
-    (un : UniquePrograms t.keys) (active : Active I false t.keys t.stack) :
-    Stack I (programs t.keys t.stack) ∧ (programs t.keys t.stack).count I ≤ 1 :=
-  ⟨active.stack un, stack_count own (active.stack un)⟩
+/-- Every live frame stack along a successful execution on admitted keys
+contains the vault at most once. Outside programs may themselves invoke
+any program permitted by the SVM. -/
+theorem never_within_itself {I : Svm.Pubkey} {out : Assembled} {bank : Svm.Bank} {tx : Svm.Txn}
+    {ad : Svm.Admitted} (own : Clean.outside (keyWords I) = false)
+    (admitted : Svm.admitTxn bank tx = .ok ad) (tableEq : start.table.keys = ad.keys) (inst : Installed env start I out)
+    (active : Active env start p) : Stack (keyWords I) (programs start.table.keys p.table.stack) ∧
+    (programs start.table.keys p.table.stack).count (keyWords I) ≤ 1 := by
+  have stack := active.stack (by rw [tableEq]; exact admitted_unique admitted) inst
+  exact ⟨stack, stack_count own stack⟩
 
-/-- With the outside-leaf policy, the same exclusion and exact position follow
-from the pushed frames alone, without the index-uniqueness or repeat test. -/
-theorem never_within_itself' {I : List UInt64} (own : Clean.outside I = false) {t : Svm.TxnCtx}
-    (active : Active I true t.keys t.stack) : Stack' I (programs t.keys t.stack) ∧
-    LeafPosition I (programs t.keys t.stack) ∧ (programs t.keys t.stack).count I ≤ 1 :=
-  ⟨active.leaves, leaf_position active.leaves, leaf_count own active.leaves⟩
+/-- In executions in which the outside programs make no further calls,
+the vault is absent, on top, or just below its only live callee. -/
+theorem never_within_itself' {I : Svm.Pubkey} {out : Assembled} (own : Clean.outside (keyWords I) = false)
+    (inst : Installed env start I out) (no : NoOutgoing env start) (active : Active env start p) :
+    Stack' (keyWords I) (programs start.table.keys p.table.stack) ∧ LeafPosition (keyWords I) (programs start.table.keys p.table.stack) ∧
+    (programs start.table.keys p.table.stack).count (keyWords I) ≤ 1 := by
+  have stack := active.leaves inst no
+  exact ⟨stack, leaf_position stack, leaf_count own stack⟩
+
+/-- Even a direct self-invoke, which the SVM repeat check alone permits,
+is impossible on a successful run of this vault. -/
+#tooth tooth_active_self : ∀ {I : Svm.Pubkey} {out : Assembled} {bank : Svm.Bank} {tx : Svm.Txn}
+    {ad : Svm.Admitted} {env : Svm.ExecEnv} {start p : Frame} {below : List (List UInt64)},
+    Clean.outside (keyWords I) = false → Svm.admitTxn bank tx = .ok ad →
+    start.table.keys = ad.keys → Installed env start I out → Active env start p →
+    programs start.table.keys p.table.stack ≠ keyWords I :: keyWords I :: below := by
+  intro I out bank tx ad env start p below own admitted tableEq inst active twice
+  have h := (never_within_itself own admitted tableEq inst active).2
+  rw [twice, List.count_cons_self, List.count_cons_self] at h
+  omega
+
+end Frames
 
 /-- Even a single intervening frame cannot make a second vault frame legal. -/
 #tooth tooth_reentrant_frames : ∀ {I q : List UInt64} {st : List (List UInt64)}, Clean.outside I = false →
@@ -1129,6 +1804,18 @@ theorem no_immediate_receipt_replay {preRoot postRoot vaultRoot : List UInt64}
   stack_count
   leaf_position
   leaf_count
+  keyWords_injective
+  admitted_unique
+  VaultCourse.invoked
+  VaultCourse.invocation
+  Active.facts
+  Active.called
+  logged_root
+  logged_child
+  Active.invocation
+  installed_of_fair
+  noOutgoing_of_code
+  tooth_active_self
   Active.topLevel
   Active.stack
   Active.leaves
