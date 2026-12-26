@@ -468,7 +468,7 @@ pub fn open_l1_window_ticket(
         return Ok(GgmTicketVerdict::Void);
     };
     let (window, epoch) = (u64::from_le_bytes(prefix[..8].try_into().unwrap()), u64::from_le_bytes(prefix[8..].try_into().unwrap()));
-    if window != ticket.window || epoch != keys.epoch || envelope.len() < SingleUseTicketEnvelope::header_bytes_for(setup.n, t) + GGM_AEAD_TAG_BYTES {
+    if window != ticket.window || epoch != keys.epoch || envelope.len() < SingleUseTicketEnvelope::header_bytes_for_setup(setup, t) + GGM_AEAD_TAG_BYTES {
         return Ok(GgmTicketVerdict::Void);
     }
     let env = ticket.envelope(envelope.to_vec());

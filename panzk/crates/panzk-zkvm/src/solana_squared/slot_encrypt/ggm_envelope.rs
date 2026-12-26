@@ -16,7 +16,7 @@
 //! ticket slabs `(slab_id: u32, ticket_j: u32)` under the common public matrix `A`:
 //! - Single-use public column: `u_{i,j} = A^T x_{i,j} + x'_{i,j} (mod q)` (`||x_{i,j}||_inf <= 3`,
 //!   `||x'_{i,j}||_inf <= 3`), committed per rolling slab under a 32-byte [`TicketSlabTree::root`].
-//! - Shared `1,792 B` `14`-bit `c_1 = A r + e_1` + `10 B/seat` Peikert `Z_{8q}` reconciliation wrap
+//! - At rank four, shared `1,792 B` `14`-bit `c_1 = A r + e_1` + `10 B/seat` Peikert `Z_{8q}` reconciliation wrap
 //!   (`2,062 B` header at `N = 27`, `2,432 B` header at `N = 64`; and `24 B/seat` 8-lane Peikert
 //!   Exact128 wrap when `t < 16`, giving `1,888 B` at `N = 4, t = 3` and working at **every `N >= 4`**!).
 //! - Strict `S2` leave-out secrecy (`excluded_single_use_ticket_stays_sealed`): honest seats release
@@ -595,7 +595,7 @@ impl TicketSlab {
     }
 }
 
-/// Verify an opened [`SingleUseTicketColumn`] against `slab_root` and decode `u_{i,j} \in R_q^5`.
+/// Verify an opened [`SingleUseTicketColumn`] against `slab_root` and decode its `setup.k` polynomials.
 pub fn verify_single_use_column(
     setup: &Setup,
     epoch: u64,
@@ -687,7 +687,7 @@ pub(super) fn seals_to(setup: &Setup, t: usize, u_keys: &[Vector]) -> bool {
 // 2. Single-Use `2.1–2.4 kB` Peikert Envelope Cipher (`N >= 4` Universal)
 // ============================================================================
 
-/// Wrap mode selected automatically from `(N, t)`:
+/// Wrap mode selected by the threshold. Sizes below are for rank four. Rank five adds 448 bytes.
 /// - `Compact10` (`t >= 16`): `1,792 B` `c_1` + `10 B/seat` (`2,062 B` at `N = 27`, `2,432 B` at `N = 64`).
 /// - `SmallCommittee24` (`2 <= t < 16`): `1,792 B` `c_1` + `24 B/seat` (`1,888 B` at `N = 4, t = 3`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -713,8 +713,9 @@ impl GgmWrapProfile {
         }
     }
 
+    /// Header length for the default single-use rank.
     pub const fn header_bytes(self, n: usize) -> usize {
-        GGM_SHARED_C1_BYTES + n * self.wrap_bytes()
+        self.header_bytes_for_rank(GGM_RANK, n)
     }
 
     pub const fn header_bytes_for_rank(self, k: usize, n: usize) -> usize {
@@ -1007,7 +1008,7 @@ pub struct SingleUseTicketEnvelope {
     pub ticket_j: u32,
     /// Optional Chaumian pre-fetched anonymous ticket token (`0 ms` click latency).
     pub blind_token: Option<PreFetchedTicket>,
-    /// `header (1,792 + N * wrap_bytes) || ChaCha20-Poly1305(SealedPayload, 16 B tag)`.
+    /// `header (448 * rank + N * wrap_bytes) || ChaCha20-Poly1305(SealedPayload, 16 B tag)`.
     pub ciphertext: Vec<u8>,
     /// Whose the ticket is, and its owner's word on this envelope ([`Self::is_owned`]). The members' keys of a ticket open every envelope under it, so one without this is opened for
     /// nobody: whoever gave the ticket could have given it to two, and read the first by having the second opened.
@@ -1015,9 +1016,14 @@ pub struct SingleUseTicketEnvelope {
 }
 
 impl SingleUseTicketEnvelope {
-    /// Header overhead (`2,062 B` at `N = 27, t = 19`; `2,432 B` at `N = 64, t = 43`).
+    /// Header bytes for the rank-four [`Setup::new_single_use`], excluding the AEAD tag.
     pub const fn header_bytes_for(n: usize, t: usize) -> usize {
         GgmWrapProfile::for_threshold(t).header_bytes(n)
+    }
+
+    /// Header bytes for either supported setup rank, excluding the AEAD tag.
+    pub fn header_bytes_for_setup(setup: &Setup, t: usize) -> usize {
+        GgmWrapProfile::for_threshold(t).header_bytes_for_rank(setup.k, setup.n)
     }
 
     pub fn token_aad(&self) -> [u8; 32] {
@@ -1222,7 +1228,7 @@ pub fn reopen_single_use_ticket(
     if !seals_to(setup, t, u_keys) {
         return Err(GgmEnvelopeError::Parameters);
     }
-    if env.ciphertext.len() < GgmWrapProfile::for_threshold(t).header_bytes_for_rank(setup.k, setup.n) + GGM_AEAD_TAG_BYTES {
+    if env.ciphertext.len() < SingleUseTicketEnvelope::header_bytes_for_setup(setup, t) + GGM_AEAD_TAG_BYTES {
         return Err(GgmEnvelopeError::Ciphertext);
     }
     let ctx = TicketContext::new(setup, env.epoch, env.slab_id, env.ticket_j, t, u_keys);
@@ -1344,7 +1350,7 @@ pub(super) fn ticket_verdict(
             return Err(GgmEnvelopeError::DuplicateMember(r.member));
         }
     }
-    if env.ciphertext.len() < GgmWrapProfile::for_threshold(t).header_bytes_for_rank(setup.k, setup.n) + GGM_AEAD_TAG_BYTES {
+    if env.ciphertext.len() < SingleUseTicketEnvelope::header_bytes_for_setup(setup, t) + GGM_AEAD_TAG_BYTES {
         return Ok(GgmTicketVerdict::Void);
     }
     let ctx = TicketContext::new(setup, env.epoch, env.slab_id, env.ticket_j, t, u_keys);
@@ -1387,7 +1393,7 @@ pub fn open_single_use_ticket(
     if !seals_to(setup, t, u_keys) {
         return Err(GgmEnvelopeError::Parameters);
     }
-    if env.ciphertext.len() < GgmWrapProfile::for_threshold(t).header_bytes_for_rank(setup.k, setup.n) + GGM_AEAD_TAG_BYTES {
+    if env.ciphertext.len() < SingleUseTicketEnvelope::header_bytes_for_setup(setup, t) + GGM_AEAD_TAG_BYTES {
         return Err(GgmEnvelopeError::Ciphertext);
     }
 
@@ -2470,8 +2476,10 @@ mod tests {
         assert_eq!(SingleUseTicketEnvelope::header_bytes_for(27, 19), 2_062);
         assert_eq!(SingleUseTicketEnvelope::header_bytes_for(64, 43), 2_432);
 
-        for (n, t) in [(4usize, 3usize), (27, 19), (64, 43)] {
-            let setup = Setup::new_single_use([0x51; 32], n).unwrap();
+        for (n, t, rank) in [(4, 3), (27, 19), (64, 43)].into_iter().flat_map(|(n, t)| [(n, t, 4), (n, t, 5)]) {
+            let setup = Setup::with_rank([0x51; 32], n, rank).unwrap();
+            let header = SingleUseTicketEnvelope::header_bytes_for_setup(&setup, t);
+            assert_eq!(header, SingleUseTicketEnvelope::header_bytes_for(n, t) + (rank - 4) * 448);
             let epoch = 7u64;
             let slab_id = 3u32;
             let tickets_per_slab = 8u32;
@@ -2550,7 +2558,7 @@ mod tests {
 
             assert_eq!(
                 env_inc.ciphertext.len(),
-                SingleUseTicketEnvelope::header_bytes_for(n, t) + GGM_AEAD_TAG_BYTES + pt_bytes.len()
+                header + GGM_AEAD_TAG_BYTES + pt_bytes.len()
             );
             assert_eq!(
                 SingleUseTicketEnvelope::from_bytes(&env_inc.to_bytes()).unwrap(),
