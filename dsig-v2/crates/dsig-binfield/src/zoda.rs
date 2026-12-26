@@ -762,6 +762,14 @@ pub fn commit_zoda(
     TensorEncoder::new(plan)?.commit(data.into())
 }
 
+/// Like [`commit_zoda`], retaining the input allocation as the prover state's data matrix.
+pub fn commit_zoda_owned(
+    plan: &TensorZodaPlan,
+    data: Vec<GF2_64>,
+) -> Result<(ZodaCommitment, ZodaProverState), ZodaError> {
+    TensorEncoder::new(plan)?.commit(data.into())
+}
+
 /// Transpose encoded lines into disjoint strips of complete destination rows.
 /// In each 64-row strip a source line contributes up to 64 contiguous words.
 fn transpose_lines(lines: Vec<Vec<GF2_64>>, height: usize) -> Vec<GF2_64> {
@@ -1187,6 +1195,29 @@ mod tests {
             let odd_shares: Vec<(usize, GF2_64)> = (0..n).map(|i| (3 * i + 1, code[3 * i + 1])).collect();
             assert_eq!(lch_erasure_decode(msg_log, r, &odd_shares).unwrap(), msg);
         }
+    }
+
+    #[test]
+    fn owned_commit_keeps_the_matrix_and_matches_borrowed_openings() {
+        let plan = TensorZodaPlan::new(4, 6, 2, 1, ZodaSecurityTarget::Das128).unwrap();
+        let mut rng = SplitMix64::new(0x20DA_0A12);
+        let data: Vec<_> = (0..plan.total_data_words()).map(|_| GF2_64(rng.next_u64())).collect();
+        let ptr = data.as_ptr();
+        let (expected, borrowed) = commit_zoda(&plan, &data).unwrap();
+        let (com, owned) = commit_zoda_owned(&plan, data).unwrap();
+        assert_eq!(owned.data().as_ptr(), ptr);
+        assert_eq!(owned.data(), borrowed.data());
+        assert_eq!(com.to_bytes(), expected.to_bytes());
+        let sample = |state| {
+            let mut t = BinTranscript::new(b"owned-zoda");
+            let (proof, value) = sample_zoda_das(state, &mut t).unwrap();
+            (proof.to_bytes(), value, t.draw_word())
+        };
+        assert_eq!(sample(&owned), sample(&borrowed));
+        assert!(matches!(commit_zoda_owned(&plan, Vec::new()), Err(ZodaError::DataLength)));
+        let mut bad = plan;
+        bad.sample_cols += 1;
+        assert!(matches!(commit_zoda_owned(&bad, Vec::new()), Err(ZodaError::Params)));
     }
 
     #[test]

@@ -26,7 +26,7 @@
 
 use std::borrow::Cow;
 
-use dsig_binfield::zoda::{commit_zoda, TensorZodaPlan, ZodaCommitment, ZodaProverState, ZodaSecurityTarget};
+use dsig_binfield::zoda::{commit_zoda_owned, TensorZodaPlan, ZodaCommitment, ZodaProverState, ZodaSecurityTarget};
 use dsig_binfield::GF2_64;
 use dsig_field::merkle::{root_from_opening, MerkleTree};
 use dsig_field::rng::XofRng;
@@ -283,7 +283,7 @@ pub fn zoda_commit(
         b[..c.len()].copy_from_slice(c);
         *w = GF2_64(u64::from_le_bytes(b));
     }
-    commit_zoda(&plan, &words).map_err(|e| shape(format!("ZODA commit: {e:?}")))
+    commit_zoda_owned(&plan, words).map_err(|e| shape(format!("ZODA commit: {e:?}")))
 }
 
 /// The last tile is zero-padded. When one tile covers the entire matrix,

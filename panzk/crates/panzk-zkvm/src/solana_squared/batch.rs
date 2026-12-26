@@ -23,7 +23,7 @@ use dsig_solana_wire::claim_run::dg;
 use dsig_solana_wire::ledger_run::{Crossing, bytes};
 use std::collections::{BTreeMap, BTreeSet};
 
-use dsig_binfield::zoda::{ZodaProverState, commit_zoda, open_zoda_mle, verify_zoda_mle};
+use dsig_binfield::zoda::{ZodaProverState, commit_zoda_owned, open_zoda_mle, verify_zoda_mle};
 use dsig_binfield::{BinExt, BinTranscript, GF2_64, TensorZodaPlan, ZodaCommitment, ZodaSampleProof, ZodaSecurityTarget};
 use dsig_solana_wire::bridge_vault::{self as l1, EXIT_DEPTH, Handoff, Header, MAX_EXITS, cert_message};
 use dsig_solana_wire::keccak::HostKeccak256;
@@ -334,17 +334,23 @@ pub fn published(b: &BatchProof) -> Vec<u8> {
     out
 }
 
+/// Matrix size includes the length word, even for an empty or word-aligned payload.
+fn matrix_vars(byte_len: usize) -> usize {
+    (1 + byte_len.div_ceil(8)).next_power_of_two().ilog2().max(8) as usize
+}
+
 /// The bytes as words, their length first, filled up to a matrix.
-fn matrix(bytes: &[u8]) -> (usize, Vec<GF2_64>) {
-    let mut words = vec![GF2_64(bytes.len() as u64)];
+fn matrix(bytes: &[u8]) -> Vec<GF2_64> {
+    let size = 1 << matrix_vars(bytes.len());
+    let mut words = Vec::with_capacity(size);
+    words.push(GF2_64(bytes.len() as u64));
     words.extend(bytes.chunks(8).map(|c| {
         let mut w = [0; 8];
         w[..c.len()].copy_from_slice(c);
         GF2_64(u64::from_le_bytes(w))
     }));
-    let vars = (words.len().next_power_of_two().ilog2() as usize).max(8);
-    words.resize(1 << vars, GF2_64(0));
-    (vars, words)
+    words.resize(size, GF2_64(0));
+    words
 }
 
 /// The bytes of a matrix [`matrix`] made.
@@ -379,9 +385,8 @@ fn point(plan: &TensorZodaPlan, bound: &[u8], published: &Digest) -> (BinTranscr
 
 /// Commit to published bytes.
 pub fn publish(bytes: &[u8]) -> Result<([u8; 144], ZodaProverState), BatchError> {
-    let (vars, words) = matrix(bytes);
-    let plan = plan(vars).ok_or(BatchError::Availability)?;
-    let (com, state) = commit_zoda(&plan, &words).map_err(|_| BatchError::Availability)?;
+    let plan = plan(matrix_vars(bytes.len())).ok_or(BatchError::Availability)?;
+    let (com, state) = commit_zoda_owned(&plan, matrix(bytes)).map_err(|_| BatchError::Availability)?;
     Ok((com.to_bytes(), state))
 }
 
@@ -395,7 +400,7 @@ impl Availability {
         let published = digest50(b"solana-squared.published/v1", &[bytes]);
         let (mut t, row, col) = point(state.plan(), bound, &published);
         let (sample, _) = open_zoda_mle(state, &row, &col, &mut t).map_err(|_| BatchError::Availability)?;
-        Ok(Availability { word_vars: matrix(bytes).0 as u8, published, sample })
+        Ok(Availability { word_vars: matrix_vars(bytes.len()) as u8, published, sample })
     }
 
     /// The samples open under the header's commitment: the evaluation they show, and its point.
@@ -424,11 +429,37 @@ impl Availability {
 
     /// [`Self::binds`] for [`Self::open_under`].
     pub fn binds_under(&self, bound: &[u8], zoda: &[u8; 144], bytes: &[u8]) -> bool {
-        let (vars, words) = matrix(bytes);
-        vars == self.word_vars as usize
+        matrix_vars(bytes.len()) == self.word_vars as usize
             && self.published == digest50(b"solana-squared.published/v1", &[bytes])
-            && self.evaluation(bound, zoda).is_some_and(|(v, at)| v == dsig_binfield::poly::mle_eval_gf64(&words, &at))
+            && self.evaluation(bound, zoda).is_some_and(|(v, at)| v == dsig_binfield::poly::mle_eval_gf64(&matrix(bytes), &at))
     }
+}
+
+#[test]
+fn availability_matches_borrowed_publication_at_size_boundaries() {
+    use dsig_binfield::zoda::commit_zoda;
+    for (len, vars) in [(0, 8), (1, 8), (8, 8), (2040, 8), (2041, 9), (4088, 9), (4089, 10)] {
+        let bytes: Vec<_> = (0..len).map(|i| (i * 37 + 13) as u8).collect();
+        let mut frame = (len as u64).to_le_bytes().to_vec();
+        frame.extend_from_slice(&bytes);
+        frame.resize(8 << vars, 0);
+        let words: Vec<_> = frame.chunks_exact(8).map(|w| GF2_64(u64::from_le_bytes(w.try_into().unwrap()))).collect();
+        let (expected, reference) = commit_zoda(&plan(vars).unwrap(), &words).unwrap();
+        let (root, state) = publish(&bytes).unwrap();
+        assert_eq!(state.data(), words);
+        assert_eq!(root, expected.to_bytes());
+        let got = Availability::open_under(&root, &bytes, &state).unwrap();
+        assert_eq!(got.word_vars as usize, vars);
+        let digest = digest50(b"solana-squared.published/v1", &[&bytes]);
+        assert_eq!(got.published, digest);
+        let (mut t, row, col) = point(reference.plan(), &root, &digest);
+        let (sample, _) = open_zoda_mle(&reference, &row, &col, &mut t).unwrap();
+        assert_eq!(got.sample.to_bytes(), sample.to_bytes());
+        assert!(got.binds_under(&root, &root, &bytes));
+        assert!(!got.binds_under(b"other", &root, &bytes));
+    }
+    assert_eq!(matrix_vars((16 << 20) - 8), 21);
+    assert_eq!(matrix_vars(16 << 20), 22);
 }
 
 // --- Settlement on L1 ---
