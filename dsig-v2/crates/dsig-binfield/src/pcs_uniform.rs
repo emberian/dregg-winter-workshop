@@ -281,6 +281,7 @@ impl FlatMatrix {
 /// Forward elimination of `rows` on their first `n` columns to reduced echelon form; the pivot
 /// column of each leading row. Uses zero-clone `split_at_mut` borrowing and SIMD carryless
 /// row-XOR-FMA (`crate::clmul::gf64_mul_add_slice`).
+#[cfg(any(test, feature = "row-lab"))]
 pub(super) fn eliminate(rows: &mut [Vec<GF2_64>], n: usize) -> Vec<usize> {
     let mut pivots = Vec::with_capacity(rows.len().min(n));
     for c in 0..n {

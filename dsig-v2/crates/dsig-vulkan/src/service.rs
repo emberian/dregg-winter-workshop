@@ -1054,6 +1054,25 @@ impl AcceleratedPrefixProverState for ServicePrefixState {
             out
         })
     }
+
+    fn open_hiding_after_bind(
+        &self,
+        plan: &PrefixBinPcs,
+        claims: &[(Vec<BinExt>, BinExt)],
+        words: Option<&WordClaim>,
+        t: &mut BinTranscript,
+    ) -> Result<(PrefixBinPcsProof, PrefixOpeningCoins), BinPcsError> {
+        let (id, plan, claims, words) = (self.id, plan.clone(), claims.to_vec(), words.cloned());
+        let mut no_pow = |_: &mut BinTranscript, _: u32| -> Result<(u64, Vec<u8>), BinPcsError> {
+            unreachable!("a prefix opening grinds through the attached accelerator")
+        };
+        run_opening(&self.client, t, &mut no_pow, move |s, t, _| {
+            let (scope, state) = s.prefix.remove(&id).expect("PrefixBinPcs state live");
+            let out = s.in_scope(scope, || state.open_hiding_after_bind(&plan, &claims, words.as_ref(), t));
+            s.prefix.insert(id, (scope, state));
+            out
+        })
+    }
 }
 
 // ------------------------------------------------------------------------------------------------

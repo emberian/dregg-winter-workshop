@@ -3219,6 +3219,7 @@ fn open_prefix_core_gpu(
             final_coeffs,
             openings,
             pow_nonce,
+            zk_blind: None,
         },
         PrefixOpeningCoins { eta, ring_alpha: alpha, r_row, stage_folds, queries },
     ))
@@ -3252,6 +3253,51 @@ impl AcceleratedPrefixProverState for GpuPrefixProverState {
             Ok(out) => Ok(out),
             Err(e) => panic!("Vulkan PrefixBinPcs opening failed inside explicit GPU accelerator (no silent CPU fallback): {e}"),
         }
+    }
+
+    fn open_hiding_after_bind(
+        &self,
+        plan: &PrefixBinPcs,
+        claims: &[(Vec<BinExt>, BinExt)],
+        words: Option<&WordClaim>,
+        t: &mut BinTranscript,
+    ) -> Result<(PrefixBinPcsProof, PrefixOpeningCoins), BinPcsError> {
+        let l = plan.active_row_count();
+        let rw = plan.row_words();
+        let n_leaves = plan.row_code_len();
+        let coeffs_bytes = (l * rw * 8) as u64;
+        let flat_words = self
+            .dev
+            .run_with(&[Step::Download(&self.row_coeffs_buf, 0, coeffs_bytes)], |slices| {
+                copy_bytes_to_words(slices[0])
+            })
+            .unwrap_or_else(|e| {
+                panic!("Vulkan PrefixBinPcs hiding coefficient download failed inside explicit GPU accelerator: {e}")
+            });
+        let row_coeffs: Vec<Vec<GF2_64>> = flat_words
+            .chunks_exact(rw)
+            .map(|row| row.iter().copied().map(GF2_64).collect())
+            .collect();
+        let out = dsig_binfield::pcs::prefix::open_prefix_hiding_from_accelerated_coeffs(
+            plan,
+            &row_coeffs,
+            |queries| {
+                let fibers = gather_prefix_fibers_gpu(&self.dev, &self.row_codes_buf, l, n_leaves, queries)
+                    .unwrap_or_else(|e| panic!("Vulkan PrefixBinPcs hiding fiber gather failed: {e}"));
+                let sibs = self
+                    .tree0
+                    .open(&self.dev, queries)
+                    .unwrap_or_else(|e| panic!("Vulkan PrefixBinPcs hiding tree open failed: {e}"));
+                Ok((fibers, sibs))
+            },
+            claims,
+            words,
+            t,
+        )?;
+        let mut s = self.stats.get();
+        s.prefix_opens += 1;
+        self.stats.set(s);
+        Ok(out)
     }
 }
 
@@ -3474,7 +3520,7 @@ impl GpuBinPcsAccelerator {
         Ok(SplitPrefixBinPcsProof { inner, trace_siblings })
     }
 
-    /// Open a hiding [`PrefixProverState`] on the GPU, certifying `general_position_hiding`.
+    /// Open a hiding [`PrefixProverState`] on the GPU via straightline pad coupling.
     pub fn prefix_open_hiding(
         &self,
         state: &PrefixProverState,

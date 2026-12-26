@@ -15,11 +15,10 @@
 //!   `eq(r_row, active rows)` is the symbol of the folded row, the word the later stages open as
 //!   [`crate::pcs`] does.
 //! * **Hiding** ([`PrefixBinPcs::new_hiding`], [`open_prefix_hiding`]). `J >= 16` rows are uniform
-//!   throughout and each data row begins with `2^pad_bits` uniform words, as in [`uniform`]. The
-//!   uniform rows are not a block at one end: sixteen of them are a 4-dimensional linear code in
-//!   `GF(2)^f0`, half of which has a one in each row-index bit, and the rest are the highest indices
-//!   left ([`PrefixBinPcs::uniform_row_indices`]). [`PrefixBinPcs::general_position_hiding`] is the
-//!   prover's rank check that they explain the view.
+//!   throughout and each data row begins with `2^pad_bits` uniform words, while
+//!   [`open_prefix_hiding`] blinds `(lane_evals, stage0_sumcheck)` and the Stage-1 folded
+//!   polynomial straightline via prefix-causal pad coupling and Diamond's virtual mask combination
+//!   (`Dsig.Crypto.PadCouplingZk`), with zero runtime Gaussian elimination or retry loops.
 //! * **Split commitment** ([`commit_prefix_split_da`], [`commit_prefix_split_trace`]). The first
 //!   `da_rows` active rows have a stage-0 tree of their own, whose root is known before the other
 //!   rows are; one opening ([`open_prefix_split`]) folds both trees' rows into one stage-1 word.
@@ -36,6 +35,9 @@ pub const SPLIT_PREFIX_DESCRIPTOR_VERSION: u64 = u64::from_le_bytes(*b"sprfpc/1"
 /// Addressed Merkle tree ID for the trace half of a split-commitment Stage-0 pair (distinct from
 /// tree `0` used by the DA half and trees `1..64` used by inner BaseFold stages).
 pub const TREE_SPLIT_TRACE: u64 = 0x80;
+
+/// Addressed Merkle tree ID for the straightline hiding pad/mask commitment (`PrefixZkBlind`).
+pub const TREE_PREFIX_BLIND: u64 = 0x81;
 
 /// Configuration of a Row-Interleaved Prefix `BinPcs` instance (transparent or `UniformPlan`-style
 /// hiding).
@@ -306,20 +308,15 @@ impl PrefixBinPcs {
         Ok(())
     }
 
-    /// Check feasibility of the hiding `GF(2^64)` general-position rank test for `claims`
-    /// evaluation claims and `opened` opened stage-0 fibers: returns `(multiples, col_bits)`.
-    pub fn check_hiding_shape(&self, claims: usize, opened: usize) -> Option<(usize, usize)> {
-        if self.uniform_rows == 0 || opened > (1usize << self.pad_bits) {
+    /// Check feasibility of straightline hiding Stage-0 pad blocks for `opened` opened fibers.
+    pub fn check_hiding_shape(&self, _claims: usize, opened: usize) -> Option<(usize, usize)> {
+        if self.uniform_rows < uniform::MIN_UNIFORM_ROWS_128
+            || self.pad_bits >= self.row_word_vars()
+            || opened > (1usize << self.pad_bits)
+        {
             return None;
         }
-        let j = self.uniform_rows;
-        let per_col = j.checked_sub(5).filter(|&p| p > 0)?;
-        // View dimension over `GF(2^64)`: `320 * claims + 10 * f0 - 5` (5 words tied to `S`).
-        let need = 320usize.checked_mul(claims)?.checked_add(10usize.checked_mul(self.f0())?)?;
-        let multiples = need.checked_add(16)?.div_ceil(per_col);
-        let total = opened.checked_add(multiples)?;
-        let col_bits = total.checked_next_power_of_two()?.trailing_zeros() as usize;
-        (col_bits <= self.row_word_vars()).then_some((multiples, col_bits))
+        Some((1, self.row_word_vars()))
     }
 
     /// Expected stage-0 fiber bytes saved compared to full `2^f0`-row `BinPcs`.
@@ -332,6 +329,16 @@ impl PrefixBinPcs {
 pub trait AcceleratedPrefixProverState {
     /// Complete a [`PrefixBinPcs`] opening after `plan.validate()` and `bind_prefix_statement(...)`.
     fn open_after_bind(
+        &self,
+        plan: &PrefixBinPcs,
+        claims: &[(Vec<BinExt>, BinExt)],
+        words: Option<&WordClaim>,
+        t: &mut BinTranscript,
+    ) -> Result<(PrefixBinPcsProof, PrefixOpeningCoins), BinPcsError>;
+
+    /// Complete a straightline hiding [`PrefixBinPcs`] opening after `plan.validate()` and
+    /// `bind_prefix_statement(...)`.
+    fn open_hiding_after_bind(
         &self,
         plan: &PrefixBinPcs,
         claims: &[(Vec<BinExt>, BinExt)],
@@ -435,7 +442,7 @@ impl PrefixProverState {
     }
 }
 
-/// Coins drawn during a Prefix `BinPcs` opening (used by [`PrefixBinPcs::general_position_hiding`]).
+/// Coins drawn during a Prefix `BinPcs` opening.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PrefixOpeningCoins {
     pub eta: BinExt,
@@ -445,13 +452,53 @@ pub struct PrefixOpeningCoins {
     pub queries: Vec<usize>,
 }
 
+/// Straightline prefix-causal zero-knowledge blinding witness (`Dsig.Crypto.PadCouplingZk`)
+/// carried by hiding [`PrefixBinPcsProof`]s (and `None` on transparent openings).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrefixZkBlind {
+    /// Addressed Stage-0 Merkle root (`TREE_PREFIX_BLIND = 0x81`) committing the `L_otp` `GF(2^64)`
+    /// one-time-pad rows, the `2 * 5` `GF(2^64)` rows of `(M_sc_0, M_sc_1)`, and the `5` `GF(2^64)`
+    /// rows of the Diamond Stage-1 mask polynomial `M_stage1`.
+    pub blind_root: BinDigest,
+    /// `320 * claims.len()` trace-zero `GF(2^64)` Artin–Schreier masked column-sum claims.
+    pub u_trace: Vec<GF2_64>,
+    /// Linear Artin–Schreier batch response `r_tr ^ sum_{i, r} delta_{i, r} * t_{i, r}`.
+    pub a_trace: BinExt,
+    /// Masked Stage-0 inner product `<P_data, w_data> ^ sigma_pad`.
+    pub c_data_masked: BinExt,
+    /// Pre-challenge hypercube sum `<M_sc_0, W_sc_0> ^ <M_sc_1, W_sc_1>` of the dual-table mask.
+    pub sc_mask_sum: BinExt,
+    /// `m`-round `(W_sc_0, W_sc_1)`-masked weight-unification sumcheck rounds (`[c0, c2]`).
+    pub unif_sumcheck: Vec<[BinExt; 2]>,
+    /// Monomial evaluation `M_stage1(r_eval)` of the Diamond Stage-1 mask polynomial at `r_eval`.
+    pub m_stage1_eval: BinExt,
+    /// Queried Stage-0 `GF(2^64)` fibers (`|Q| * L_blind` symbols) and Octopus siblings of `blind_root`.
+    pub blind_opening: TreeOpening,
+}
+
+impl PrefixZkBlind {
+    pub fn byte_len(&self) -> usize {
+        BIN_DIGEST_BYTES
+            + COUNT_BYTES
+            + self.u_trace.len() * 8
+            + 4 * BIN_EXT_BYTES
+            + COUNT_BYTES
+            + self.unif_sumcheck.len() * 2 * BIN_EXT_BYTES
+            + 3 * COUNT_BYTES
+            + self.blind_opening.base_fibers.len() * 8
+            + self.blind_opening.ext_fibers.len() * BIN_EXT_BYTES
+            + self.blind_opening.siblings.len() * BIN_DIGEST_BYTES
+    }
+}
+
 /// Proof of a Row-Interleaved Prefix `BinPcs` opening.
 ///
 /// Compared to monolithic [`BinPcsProof`]:
 /// * `stage0_sumcheck` carries `f0` pure multilinear rounds `[c0, c2]` (`0` `fold_terms` in stage 0!),
 /// * `openings[0].base_fibers` has `L` `GF2_64` symbols per queried fiber instead of `2^f0`
 ///   (shrinking stage-0 fibers by `L / 2^f0`),
-/// * `inner_roots` and `openings[1..]` are identical BaseFold stages `1..S-1`.
+/// * `inner_roots` and `openings[1..]` are identical BaseFold stages `1..S-1`,
+/// * `zk_blind` carries the straightline pad-coupling / Diamond blinding witness in hiding mode.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PrefixBinPcsProof {
     pub lane_evals: Vec<[BinExt; 64]>,
@@ -467,6 +514,8 @@ pub struct PrefixBinPcsProof {
     /// Per stage (`0..S`): stage `0` holds `L`-symbol `base_fibers`, stages `1..S-1` hold elided `ext_fibers`.
     pub openings: Vec<TreeOpening>,
     pub pow_nonce: u64,
+    /// Present (`Some`) iff `plan.uniform_rows > 0`.
+    pub zk_blind: Option<PrefixZkBlind>,
 }
 
 impl PrefixBinPcsProof {
@@ -484,6 +533,9 @@ impl PrefixBinPcsProof {
                 + op.base_fibers.len() * 8
                 + op.ext_fibers.len() * BIN_EXT_BYTES
                 + op.siblings.len() * BIN_DIGEST_BYTES;
+        }
+        if let Some(b) = &self.zk_blind {
+            n += 1 + b.byte_len();
         }
         n + 8
     }
@@ -1032,8 +1084,9 @@ pub fn open_prefix_with_words(
     Ok((proof, coins))
 }
 
-/// Open `claims` (+ optional [`WordClaim`]) against a hiding [`PrefixProverState`], certifying
-/// honest-verifier zero knowledge via [`PrefixBinPcs::general_position_hiding`] before returning.
+/// Open `claims` (+ optional [`WordClaim`]) against a hiding [`PrefixProverState`] in one
+/// straightline pass via prefix-causal pad coupling and Diamond's virtual mask combination
+/// (`Dsig.Crypto.PadCouplingZk`), with zero Gaussian elimination and zero retries.
 pub fn open_prefix_hiding(
     state: &PrefixProverState,
     claims: &[(Vec<BinExt>, BinExt)],
@@ -1048,11 +1101,98 @@ pub fn open_prefix_hiding(
         return Err(PrefixHidingError::InfeasibleShape);
     }
     let mut t_cand = t.clone();
-    let (proof, coins) = open_prefix_with_words(state, claims, words, &mut t_cand)?;
-    if !plan.general_position_hiding(claims, words, &coins) {
-        return Err(PrefixHidingError::GeneralPosition);
-    }
+    plan.validate()?;
+    bind_prefix_statement(plan, &state.commitment, claims, words, &mut t_cand)?;
+    let (proof, coins) = if let Some(accel) = &state.accel {
+        accel.open_hiding_after_bind(plan, claims, words, &mut t_cand)?
+    } else {
+        let mut tape = derive_hiding_tape_from_coeffs(plan, &state.row_coeffs, &t_cand);
+        open_prefix_hiding_core(
+            plan,
+            &state.row_coeffs,
+            |q, out| out.extend_from_slice(state.stage0_fiber(q)),
+            |queries| state.tree0.as_ref().expect("CPU tree0 present").open(queries),
+            claims,
+            words,
+            &mut || tape.next_u64(),
+            &mut t_cand,
+        )?
+    };
     *t = t_cand;
+    Ok((proof, coins))
+}
+
+/// [`open_prefix_hiding`] driven by an explicit caller-supplied pad tape `uniform_tape`.
+pub fn open_prefix_hiding_with_tape(
+    state: &PrefixProverState,
+    claims: &[(Vec<BinExt>, BinExt)],
+    words: Option<&WordClaim>,
+    mut uniform_tape: impl FnMut() -> u64,
+    t: &mut BinTranscript,
+) -> Result<(PrefixBinPcsProof, PrefixOpeningCoins), PrefixHidingError> {
+    let plan = &state.plan;
+    if plan.uniform_rows == 0 {
+        return Err(BinPcsError::Shape.into());
+    }
+    if plan.check_hiding_shape(claims.len(), plan.params.queries).is_none() {
+        return Err(PrefixHidingError::InfeasibleShape);
+    }
+    if state.accel.is_some() {
+        return open_prefix_hiding(state, claims, words, t);
+    }
+    let mut t_cand = t.clone();
+    plan.validate()?;
+    bind_prefix_statement(plan, &state.commitment, claims, words, &mut t_cand)?;
+    let (proof, coins) = open_prefix_hiding_core(
+        plan,
+        &state.row_coeffs,
+        |q, out| out.extend_from_slice(state.stage0_fiber(q)),
+        |queries| state.tree0.as_ref().expect("CPU tree0 present").open(queries),
+        claims,
+        words,
+        &mut uniform_tape,
+        &mut t_cand,
+    )?;
+    *t = t_cand;
+    Ok((proof, coins))
+}
+
+/// Complete a straightline hiding [`PrefixBinPcs`] opening from device-downloaded active-row
+/// novel-basis coefficients `row_coeffs` and a batched Stage-0 `(base_fibers, siblings)` opener.
+pub fn open_prefix_hiding_from_accelerated_coeffs(
+    plan: &PrefixBinPcs,
+    row_coeffs: &[Vec<GF2_64>],
+    gather_stage0: impl FnOnce(&[usize]) -> Result<(Vec<GF2_64>, Vec<BinDigest>), BinPcsError>,
+    claims: &[(Vec<BinExt>, BinExt)],
+    words: Option<&WordClaim>,
+    t: &mut BinTranscript,
+) -> Result<(PrefixBinPcsProof, PrefixOpeningCoins), BinPcsError> {
+    let mut tape = derive_hiding_tape_from_coeffs(plan, row_coeffs, t);
+    let mut gather_err: Option<BinPcsError> = None;
+    let mut cached_fibers = Vec::new();
+    let (mut proof, coins) = open_prefix_hiding_core(
+        plan,
+        row_coeffs,
+        |_, _| {},
+        |queries| match gather_stage0(queries) {
+            Ok((fibers, sibs)) => {
+                cached_fibers = fibers;
+                sibs
+            }
+            Err(e) => {
+                gather_err = Some(e);
+                Vec::new()
+            }
+        },
+        claims,
+        words,
+        &mut || tape.next_u64(),
+        t,
+    )?;
+    if let Some(e) = gather_err {
+        return Err(e);
+    }
+    proof.openings[0].base_fibers = cached_fibers;
     Ok((proof, coins))
 }
 
@@ -1455,6 +1595,7 @@ pub(crate) fn finish_stage1_from_folded(
             final_coeffs,
             openings,
             pow_nonce,
+            zk_blind: None,
         },
         coins,
     ))
@@ -1559,6 +1700,10 @@ pub(crate) fn verify_prefix_core(
     let col_folds = m - params.final_vars;
     let n_stages = params.fold_schedule.len();
 
+    let is_hiding = plan.uniform_rows > 0;
+    if is_hiding != proof.zk_blind.is_some() {
+        return Err(BinPcsError::Shape);
+    }
     if proof.lane_evals.len() != claims.len()
         || proof.stage0_sumcheck.len() != f0
         || proof.col_sumcheck.len() != m
@@ -1568,6 +1713,10 @@ pub(crate) fn verify_prefix_core(
         || proof.openings.len() != n_stages
     {
         return Err(BinPcsError::Shape);
+    }
+
+    if let Some(blind) = &proof.zk_blind {
+        return verify_prefix_hiding_core(plan, claims, words, proof, blind, t, verify_stage0);
     }
 
     for (s, (z, expected)) in proof.lane_evals.iter().zip(claims) {
@@ -1751,224 +1900,1156 @@ pub(crate) fn verify_prefix_core(
 }
 
 // ------------------------------------------------------------------------------------------------
-// Hiding General-Position Rank Certification (`UniformPlan`-Compatible Hiding Rows!)
+// Straightline Pad-Coupling & Diamond Virtual-Combination Hiding Opening (`Dsig.Crypto.PadCouplingZk`)
 // ------------------------------------------------------------------------------------------------
 
-impl PrefixBinPcs {
-    /// Prover-side `GF(2^64)` general-position rank check for a hiding Prefix `BinPcs` opening:
-    ///
-    /// 1. **Surjectivity onto `S`**: the `J` uniform row weights `c_v = eq_{f0}(r_row, u_v)`,
-    ///    `u_v` the `v`-th of [`Self::uniform_row_indices`],
-    ///    form a `5 x J` matrix over `GF(2^64)` of full rank `5` (so the uniform rows span every
-    ///    post-stage-0 polynomial `S(w)` divisible by `V(w) = prod_{o in Q} (w - w_o)`).
-    /// 2. **Syzygy span of `(lane_evals, stage0_sumcheck)`**: the `J - 5` nullspace syzygies
-    ///    `sigma_v V(w) w^e` (which leave all opened stage-0 fibers AND `S(w)` identically zero!)
-    ///    span the full `320 * K + 10 * f0 - 5` `GF(2^64)` space of pre-stage-1 transcript messages.
-    pub fn general_position_hiding(
-        &self,
-        claims: &[(Vec<BinExt>, BinExt)],
-        words: Option<&WordClaim>,
-        coins: &PrefixOpeningCoins,
-    ) -> bool {
-        let Some((multiples, col_bits)) = self.check_hiding_shape(claims.len(), coins.queries.len()) else {
-            return false;
-        };
-        let j = self.uniform_rows;
-        let f0 = self.f0();
-        let total_rows = self.total_rows();
-        let eq_row = eq_table(&coins.r_row);
+pub(crate) struct HidingTape {
+    sponge: Sponge,
+    counter: u64,
+}
 
-        // Step 1: check `5 x J` row-weight matrix has full rank `5` over `GF(2^64)`.
-        let mut mat5 = vec![vec![GF2_64::ZERO; j]; 5];
-        for (v, &u) in self.uniform_row_indices.iter().enumerate() {
-            let c = eq_row[u];
-            for l in 0..5 {
-                mat5[l][v] = c.0[l];
+impl HidingTape {
+    pub(crate) fn next_u64(&mut self) -> u64 {
+        let mut sp = self.sponge.clone();
+        sp.absorb_u64(self.counter);
+        self.counter += 1;
+        let mut out = [0u8; 8];
+        sp.finalize_into(0x1F, &mut out);
+        u64::from_le_bytes(out)
+    }
+}
+
+pub(crate) fn derive_hiding_tape_from_coeffs(
+    plan: &PrefixBinPcs,
+    row_coeffs: &[Vec<GF2_64>],
+    bound_transcript: &BinTranscript,
+) -> HidingTape {
+    let mut sp = Sponge::new(12);
+    for c in b"prfpcs/pad-coupling-zk/v1\0\0\0\0\0\0\0".chunks_exact(8) {
+        sp.absorb_u64(u64::from_le_bytes(c.try_into().unwrap()));
+    }
+    let tag_chal = bound_transcript.clone().challenge_ext();
+    for limb in &tag_chal.0 {
+        sp.absorb_u64(limb.0);
+    }
+    for (r_idx, &u) in plan.active_rows.iter().enumerate() {
+        if plan.uniform_row_indices.binary_search(&u).is_ok() {
+            for c in &row_coeffs[r_idx] {
+                sp.absorb_u64(c.0);
             }
         }
-        let pivots = uniform::eliminate(&mut mat5, j);
-        if pivots.len() != 5 {
-            return false;
+    }
+    HidingTape { sponge: sp, counter: 0 }
+}
+
+const TRACE_ONE_GF64: GF2_64 = GF2_64(1u64 << 63);
+
+/// Bijective `GF(2)` transposition `GF(2^64)^{320} -> BinExt^{64}` (`ck(lanes)[k] == keys[k]`).
+pub(crate) fn lanes_from_key_words(keys: &[GF2_64]) -> [BinExt; 64] {
+    debug_assert_eq!(keys.len(), 320);
+    let mut lanes = [BinExt::ZERO; 64];
+    for (k, &kw) in keys.iter().enumerate() {
+        let limb = k / 64;
+        let bit_mask = GF2_64(1u64 << (k % 64));
+        let mut bits = kw.0;
+        while bits != 0 {
+            let u = bits.trailing_zeros() as usize;
+            lanes[u].0[limb] ^= bit_mask;
+            bits &= bits - 1;
         }
-        // Extract exact `J - 5` basis vectors of the nullspace `{sigma in GF(2^64)^J : sum_v c_v sigma_v = 0}`.
-        let mut is_pivot = vec![false; j];
-        for &c in &pivots {
-            is_pivot[c] = true;
-        }
-        let null_basis: Vec<Vec<GF2_64>> = (0..j)
-            .filter(|&c| !is_pivot[c])
-            .map(|free| {
-                let mut x = vec![GF2_64::ZERO; j];
-                x[free] = GF2_64::ONE;
-                for (i, &c) in pivots.iter().enumerate() {
-                    x[c] = mat5[i][free];
+    }
+    lanes
+}
+
+/// Build the `320 x 320` `GF(2^64)` dual-basis trace matrix `Theta[r][k]` for `eq_lo = eq_table(&z[..6])`
+/// such that `trace64(sum_{k < 320} Theta[r][k] * K[k]) == (sum_{u < 64} eq_lo[u] * m_lanes(K)[u]).bit(r)`.
+fn build_lane_trace_matrix(eq_lo: &[BinExt]) -> Vec<[GF2_64; 320]> {
+    debug_assert_eq!(eq_lo.len(), 64);
+    let mut theta = vec![[GF2_64::ZERO; 320]; 320];
+    for (u, &eu) in eq_lo.iter().enumerate() {
+        let dual_u = GF2_64(crate::trace192::DUAL64[u]);
+        for k in 0..320 {
+            let prod = eu * BinExt::basis(k);
+            for (limb_idx, limb) in prod.0.iter().enumerate() {
+                let mut bits = limb.0;
+                let base_r = 64 * limb_idx;
+                while bits != 0 {
+                    let b = bits.trailing_zeros() as usize;
+                    theta[base_r + b][k] ^= dual_u;
+                    bits &= bits - 1;
                 }
-                x
-            })
-            .collect();
-        if null_basis.is_empty() {
-            return false;
+            }
+        }
+    }
+    theta
+}
+
+#[inline]
+fn add_ext_otp_slot(slot_w: &mut [BinExt], base: usize, coeff: BinExt) {
+    let mut cur = coeff;
+    for l in 0..5 {
+        slot_w[base + l] ^= cur;
+        cur = cur.mul_y();
+    }
+}
+
+#[inline]
+fn read_ext_otp_slot(slots: &[GF2_64], base: usize) -> BinExt {
+    BinExt(core::array::from_fn(|l| slots[base + l]))
+}
+
+#[inline]
+fn write_ext_otp_slot(slots: &mut [GF2_64], base: usize, val: BinExt) {
+    for l in 0..5 {
+        slots[base + l] = val.0[l];
+    }
+}
+
+/// Monomial evaluation table `tab[c] = prod_{s : (c >> s) & 1 == 1} point[s]`.
+fn monomial_weights(point: &[BinExt]) -> Vec<BinExt> {
+    let mut tab = vec![BinExt::ONE; 1usize << point.len()];
+    for (s, &r) in point.iter().enumerate() {
+        let step = 1usize << s;
+        for base in (0..tab.len()).step_by(step << 1) {
+            for i in 0..step {
+                tab[base + step + i] = tab[base + i] * r;
+            }
+        }
+    }
+    tab
+}
+
+/// Dual-monomial evaluation of `w` (`len == 2^m`) at `point` under `w <- (w_e ^ w_o) ^ r_s * w_e`.
+fn dual_fold_eval(w: &[BinExt], point: &[BinExt]) -> BinExt {
+    let mut cur = w.to_vec();
+    for &r in point {
+        let half = cur.len() / 2;
+        for i in 0..half {
+            let (we, wo) = (cur[2 * i], cur[2 * i + 1]);
+            cur[i] = (we ^ wo) ^ (r * we);
+        }
+        cur.truncate(half);
+    }
+    cur[0]
+}
+
+fn dual_pair_msg(p: &[BinExt], w: &[BinExt]) -> [BinExt; 2] {
+    let half = p.len() / 2;
+    let mut c0 = BinExt::ZERO;
+    let mut c2 = BinExt::ZERO;
+    for i in 0..half {
+        let (pe, po) = (p[2 * i], p[2 * i + 1]);
+        let (we, wo) = (w[2 * i], w[2 * i + 1]);
+        c0 ^= pe * (we ^ wo);
+        c2 ^= po * we;
+    }
+    [c0, c2]
+}
+
+fn dual_pair_msg_gf64(p: &[GF2_64], w: &[BinExt]) -> [BinExt; 2] {
+    let half = p.len() / 2;
+    let mut c0 = BinExt::ZERO;
+    let mut c2 = BinExt::ZERO;
+    for i in 0..half {
+        let (pe, po) = (p[2 * i], p[2 * i + 1]);
+        let (we, wo) = (w[2 * i], w[2 * i + 1]);
+        c0 ^= (we ^ wo).mul_gf64(pe);
+        c2 ^= we.mul_gf64(po);
+    }
+    [c0, c2]
+}
+
+fn fold_poly_monomial(p: &[BinExt], r: BinExt) -> Vec<BinExt> {
+    let half = p.len() / 2;
+    (0..half).map(|i| p[2 * i] ^ (r * p[2 * i + 1])).collect()
+}
+
+fn fold_poly_monomial_gf64(p: &[GF2_64], r: BinExt) -> Vec<BinExt> {
+    let half = p.len() / 2;
+    (0..half).map(|i| BinExt::from_gf64(p[2 * i]) ^ r.mul_gf64(p[2 * i + 1])).collect()
+}
+
+fn fold_weight_dual(w: &[BinExt], r: BinExt) -> Vec<BinExt> {
+    let half = w.len() / 2;
+    (0..half).map(|i| (w[2 * i] ^ w[2 * i + 1]) ^ (r * w[2 * i])).collect()
+}
+
+fn build_sc_mask_weights(rw: usize, m: usize) -> (Vec<BinExt>, Vec<BinExt>) {
+    let mut w0 = vec![BinExt::ZERO; rw];
+    w0[rw - 1] = BinExt::ONE;
+    let mut w1 = vec![BinExt::ZERO; rw];
+    for t in 0..m {
+        w1[(rw - 1) ^ (1usize << t)] ^= BinExt::ONE;
+    }
+    (w0, w1)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_otp_slot_weights_and_targets(
+    k_claims: usize,
+    f0: usize,
+    thetas: &[Vec<[GF2_64; 320]>],
+    delta_vs: &[BinExt],
+    u_trace: &[GF2_64],
+    deltas: &[BinExt],
+    a_trace: BinExt,
+    eta_pows: &[BinExt],
+    pows: &[BinExt; 320],
+    r_row: &[BinExt],
+    masked_claim_f0: BinExt,
+    c_data_masked: BinExt,
+    gamma_otp: BinExt,
+) -> (Vec<BinExt>, BinExt, usize) {
+    let otp_words = 640 * k_claims + 10 * f0 + 15;
+    let off_k = 0usize;
+    let off_t = 320 * k_claims;
+    let off_r = 640 * k_claims;
+    let off_b = off_r + 5;
+    let off_mu = off_b + 5;
+    let off_sigma = off_mu + 10 * f0;
+
+    let mut slot_w = vec![BinExt::ZERO; otp_words];
+
+    // Equation 1 (weight 1): `r_tr ^ sum_{i, r} delta_{i, r} * t_{i, r} == a_trace`.
+    add_ext_otp_slot(&mut slot_w, off_r, BinExt::ONE);
+    for (idx, &d) in deltas.iter().enumerate() {
+        slot_w[off_t + idx] ^= d;
+    }
+    let mut target_otp = a_trace;
+
+    // Equation 2 (weight `gamma_otp`): Artin–Schreier squared trace check.
+    add_ext_otp_slot(&mut slot_w, off_b, gamma_otp);
+    let mut eq2_rhs = a_trace.square();
+    for i in 0..k_claims {
+        let dv = delta_vs[i];
+        let theta_i = &thetas[i];
+        for r in 0..320 {
+            let idx = 320 * i + r;
+            let d_sq = deltas[idx].square();
+            let g_dsq = gamma_otp * d_sq;
+            slot_w[off_t + idx] ^= g_dsq;
+            let u_adj = u_trace[idx] ^ if dv.bit(r) != 0 { TRACE_ONE_GF64 } else { GF2_64::ZERO };
+            eq2_rhs ^= d_sq.mul_gf64(u_adj);
+            let th_row = &theta_i[r];
+            for k in 0..320 {
+                let th = th_row[k];
+                if th != GF2_64::ZERO {
+                    slot_w[off_k + 320 * i + k] ^= g_dsq.mul_gf64(th);
+                }
+            }
+        }
+    }
+    target_otp ^= gamma_otp * eq2_rhs;
+
+    // Equation 3 (weight `gamma_otp^2`): telescoping Stage-0 sumcheck pad unmasking.
+    let g2 = gamma_otp.square();
+    add_ext_otp_slot(&mut slot_w, off_sigma, g2);
+    let mut cur_scale = g2;
+    for round in (0..f0).rev() {
+        let r = r_row[round];
+        add_ext_otp_slot(&mut slot_w, off_mu + 10 * round, cur_scale);
+        add_ext_otp_slot(&mut slot_w, off_mu + 10 * round + 5, cur_scale * (r ^ r.square()));
+        cur_scale *= r;
+    }
+    for (i, &ep) in eta_pows.iter().enumerate() {
+        let s_ie = cur_scale * ep;
+        for k in 0..320 {
+            slot_w[off_k + 320 * i + k] ^= s_ie * pows[k];
+        }
+    }
+    target_otp ^= g2 * (masked_claim_f0 ^ c_data_masked);
+
+    (slot_w, target_otp, off_sigma)
+}
+
+pub(crate) struct HidingBlindProver {
+    l_otp: usize,
+    l_blind: usize,
+    blind_root: BinDigest,
+    blind_coeffs: Vec<Vec<GF2_64>>,
+    blind_fibers: Vec<GF2_64>,
+    blind_tree: BinMerkleTree,
+    otp_slots: Vec<GF2_64>,
+    off_k: usize,
+    off_t: usize,
+    off_r: usize,
+    off_mu: usize,
+    off_sigma: usize,
+    m_sc_0: Vec<BinExt>,
+    m_sc_1: Vec<BinExt>,
+    m_stage1: Vec<BinExt>,
+    thetas: Vec<Vec<[GF2_64; 320]>>,
+    delta_vs: Vec<BinExt>,
+    u_trace: Vec<GF2_64>,
+    deltas: Vec<BinExt>,
+    a_trace: BinExt,
+}
+
+impl HidingBlindProver {
+    pub(crate) fn sample(
+        plan: &PrefixBinPcs,
+        k_claims: usize,
+        tape: &mut dyn FnMut() -> u64,
+    ) -> Self {
+        let f0 = plan.f0();
+        let m = plan.row_word_vars();
+        let rw = plan.row_words();
+        let pad_words = 1usize << plan.pad_bits;
+        let usable = rw - pad_words;
+        let otp_words = 640 * k_claims + 10 * f0 + 15;
+        let l_otp = otp_words.div_ceil(usable).max(1);
+        let l_blind = l_otp + 15;
+
+        let off_k = 0usize;
+        let off_t = 320 * k_claims;
+        let off_r = 640 * k_claims;
+        let off_b = off_r + 5;
+        let off_mu = off_b + 5;
+        let off_sigma = off_mu + 10 * f0;
+
+        let mut otp_slots: Vec<GF2_64> = (0..otp_words).map(|_| GF2_64(tape())).collect();
+        let r_tr = read_ext_otp_slot(&otp_slots, off_r);
+        write_ext_otp_slot(&mut otp_slots, off_b, r_tr.square());
+
+        let mut blind_coeffs: Vec<Vec<GF2_64>> = Vec::with_capacity(l_blind);
+        for j in 0..l_otp {
+            let mut row = vec![GF2_64::ZERO; rw];
+            for slot in &mut row[..pad_words] {
+                *slot = GF2_64(tape());
+            }
+            let s0 = j * usable;
+            let s1 = ((j + 1) * usable).min(otp_words);
+            if s0 < s1 {
+                row[pad_words..pad_words + (s1 - s0)].copy_from_slice(&otp_slots[s0..s1]);
+            }
+            blind_coeffs.push(row);
+        }
+        for _ in 0..15 {
+            blind_coeffs.push((0..rw).map(|_| GF2_64(tape())).collect());
         }
 
-        // Build `vw[e] = V(w) * w^e` (`e in 0..multiples`) on the first `2^{col_bits}` columns.
-        let cols = 1usize << col_bits;
-        let subs = self.stage1_subspaces();
-        let scales = subs.times_y_scales(0, col_bits);
-        let times_w = |p: &[GF2_64]| -> Vec<GF2_64> {
-            let lifted: Vec<BinExt> = p.iter().map(|&x| BinExt::from_gf64(x)).collect();
-            debug_assert_eq!(times_y_high(&lifted, &scales), BinExt::ZERO);
-            times_y(&lifted, &scales).iter().map(|e| e.0[0]).collect()
+        let assemble_ext_poly = |base_row: usize, coeffs: &[Vec<GF2_64>]| -> Vec<BinExt> {
+            (0..rw)
+                .map(|c| BinExt(core::array::from_fn(|l| coeffs[base_row + l][c])))
+                .collect()
         };
-        let mut v_poly = vec![GF2_64::ZERO; cols];
-        v_poly[0] = GF2_64::ONE;
-        for &o in &coins.queries {
-            let w_o = subs.point(0, o);
-            let shifted = times_w(&v_poly);
-            v_poly.iter_mut().zip(&shifted).for_each(|(a, &b)| *a = (*a * w_o) ^ b);
+        let m_sc_0 = assemble_ext_poly(l_otp, &blind_coeffs);
+        let m_sc_1 = assemble_ext_poly(l_otp + 5, &blind_coeffs);
+        let m_stage1 = assemble_ext_poly(l_otp + 10, &blind_coeffs);
+
+        let d_row = plan.row_code_bits();
+        let subs = plan.stage1_subspaces();
+        let luts: Vec<[[GF2_64; 256]; 4]> = (0..m).map(|s| subs.byte_luts(s)).collect();
+        let row_codes: Vec<Vec<GF2_64>> = par::map_range(l_blind, 1, |b_idx| {
+            let rev = bit_reversed_seq(&blind_coeffs[b_idx]);
+            additive_fft_row_seq(&rev, d_row, &luts)
+        });
+        let (blind_fibers, blind_tree) =
+            transpose_and_build_tree_simd(plan.params.merkle_hash(), TREE_PREFIX_BLIND, &row_codes, 1usize << d_row);
+        let blind_root = blind_tree.root();
+
+        Self {
+            l_otp,
+            l_blind,
+            blind_root,
+            blind_coeffs,
+            blind_fibers,
+            blind_tree,
+            otp_slots,
+            off_k,
+            off_t,
+            off_r,
+            off_mu,
+            off_sigma,
+            m_sc_0,
+            m_sc_1,
+            m_stage1,
+            thetas: Vec::new(),
+            delta_vs: Vec::new(),
+            u_trace: Vec::new(),
+            deltas: Vec::new(),
+            a_trace: BinExt::ZERO,
         }
-        let mut vw = vec![v_poly];
-        for _ in 1..multiples {
-            let next = times_w(vw.last().unwrap());
-            vw.push(next);
+    }
+
+    pub(crate) fn lane_mask(&self, claim_idx: usize) -> [BinExt; 64] {
+        let base = self.off_k + 320 * claim_idx;
+        lanes_from_key_words(&self.otp_slots[base..base + 320])
+    }
+
+    pub(crate) fn absorb_blinded_lanes(
+        &mut self,
+        claims: &[(Vec<BinExt>, BinExt)],
+        blinded_lanes: &[[BinExt; 64]],
+        t: &mut BinTranscript,
+    ) {
+        let k_claims = claims.len();
+        t.absorb_digest(b"prfpcs/blind_root", &self.blind_root);
+        let mut thetas = Vec::with_capacity(k_claims);
+        let mut delta_vs = Vec::with_capacity(k_claims);
+        let mut u_trace = Vec::with_capacity(320 * k_claims);
+
+        for (i, (s_hat, (z, expected))) in blinded_lanes.iter().zip(claims).enumerate() {
+            t.absorb_ext(b"prfpcs/lanes", s_hat);
+            let eq_lo = eq_table(&z[..6]);
+            let got = s_hat.iter().zip(&eq_lo).fold(BinExt::ZERO, |acc, (&su, &eu)| acc ^ (su * eu));
+            let dv = *expected ^ got;
+            let theta_i = build_lane_trace_matrix(&eq_lo);
+            let keys_i = &self.otp_slots[self.off_k + 320 * i..self.off_k + 320 * (i + 1)];
+            for (r, th_row) in theta_i.iter().enumerate() {
+                let mut z_ir = GF2_64::ZERO;
+                for (k, &th) in th_row.iter().enumerate() {
+                    z_ir ^= th * keys_i[k];
+                }
+                let t_ir = self.otp_slots[self.off_t + 320 * i + r];
+                let as_mask = (t_ir * t_ir) ^ t_ir;
+                let bit_shift = if dv.bit(r) != 0 { TRACE_ONE_GF64 } else { GF2_64::ZERO };
+                let u_ir = z_ir ^ bit_shift ^ as_mask;
+                debug_assert!(!crate::trace192::trace64(u_ir), "Artin-Schreier masked trace word must lie in ker(trace64)");
+                u_trace.push(u_ir);
+            }
+            thetas.push(theta_i);
+            delta_vs.push(dv);
         }
 
-        // Precompute the `2^{col_bits}` prefix of the stage-0 weight rows (at every folding depth `0..f0`)
-        // so we can read off `(lane_evals, stage0_sumcheck)` for every unit row `(v, e)` in `O(f0 * cols)`.
-        let phi = PhiLut::new(&powers_alpha(coins.ring_alpha));
-        let mut eta_pows = Vec::with_capacity(claims.len());
-        let mut cur_eta = BinExt::ONE;
-        for _ in 0..claims.len() {
-            eta_pows.push(cur_eta);
-            cur_eta *= coins.eta;
+        let u_words: Vec<u64> = u_trace.iter().map(|u| u.0).collect();
+        t.absorb_words(b"prfpcs/u_trace", &u_words);
+        let deltas: Vec<BinExt> = (0..320 * k_claims).map(|_| t.challenge_ext()).collect();
+        let mut a_trace = read_ext_otp_slot(&self.otp_slots, self.off_r);
+        for (idx, &d) in deltas.iter().enumerate() {
+            a_trace ^= d.mul_gf64(self.otp_slots[self.off_t + idx]);
         }
-        let monos_small: Vec<(Vec<BinExt>, Vec<BinExt>, BinExt)> = claims
-            .iter()
-            .zip(&eta_pows)
-            .map(|((z, _), &ep)| {
-                let st = StreamingEq::new_monomial(&z[6..6 + col_bits]);
-                let vals: Vec<BinExt> = (0..cols).map(|c| st.eval_at(c)).collect();
-                (vals, eq_table(&z[6 + self.row_word_vars()..]), ep)
-            })
-            .collect();
+        t.absorb_ext(b"prfpcs/a_trace", &[a_trace]);
 
-        // Build `w_levels[round][row][0..cols]` for `round = 0..f0`.
-        let mut w_cur: Vec<Vec<BinExt>> = (0..total_rows)
-            .map(|u| {
-                let mut raw = vec![BinExt::ZERO; cols];
-                for (mv, eq_r, ep) in &monos_small {
-                    let s = *ep * eq_r[u];
-                    if s != BinExt::ZERO {
-                        mul_add_slice(s, mv, &mut raw);
+        self.thetas = thetas;
+        self.delta_vs = delta_vs;
+        self.u_trace = u_trace;
+        self.deltas = deltas;
+        self.a_trace = a_trace;
+    }
+
+    #[inline]
+    pub(crate) fn stage0_round_mask(&self, round: usize) -> [BinExt; 2] {
+        [
+            read_ext_otp_slot(&self.otp_slots, self.off_mu + 10 * round),
+            read_ext_otp_slot(&self.otp_slots, self.off_mu + 10 * round + 5),
+        ]
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn finish_stage1(
+        self,
+        plan: &PrefixBinPcs,
+        eta: BinExt,
+        alpha: BinExt,
+        eta_pows: &[BinExt],
+        pows: &[BinExt; 320],
+        lane_evals: Vec<[BinExt; 64]>,
+        stage0_sumcheck: Vec<[BinExt; 2]>,
+        r_row: Vec<BinExt>,
+        masked_claim_f0: BinExt,
+        p_data: Vec<BinExt>,
+        w_data: Vec<BinExt>,
+        emit_stage0_fiber: impl FnMut(usize, &mut Vec<GF2_64>),
+        open_stage0_siblings: impl FnOnce(&[usize]) -> Vec<BinDigest>,
+        t: &mut BinTranscript,
+    ) -> Result<(PrefixBinPcsProof, PrefixOpeningCoins), BinPcsError> {
+        let f0 = plan.f0();
+        let m = plan.row_word_vars();
+        let rw = plan.row_words();
+        let pad_words = 1usize << plan.pad_bits;
+        let usable = rw - pad_words;
+        let k_claims = eta_pows.len();
+
+        let sigma_pad = read_ext_otp_slot(&self.otp_slots, self.off_sigma);
+        let c_data_masked = dot(&p_data, &w_data) ^ sigma_pad;
+        t.absorb_ext(b"prfpcs/c_data", &[c_data_masked]);
+
+        let gamma_otp = t.challenge_ext();
+        let (slot_w, target_otp, off_sigma) = build_otp_slot_weights_and_targets(
+            k_claims,
+            f0,
+            &self.thetas,
+            &self.delta_vs,
+            &self.u_trace,
+            &self.deltas,
+            self.a_trace,
+            eta_pows,
+            pows,
+            &r_row,
+            masked_claim_f0,
+            c_data_masked,
+            gamma_otp,
+        );
+
+        let (mut w_sc_0, mut w_sc_1) = build_sc_mask_weights(rw, m);
+        let sc_mask_sum = dot(&self.m_sc_0, &w_sc_0) ^ dot(&self.m_sc_1, &w_sc_1);
+        t.absorb_ext(b"prfpcs/sc_mask", &[sc_mask_sum]);
+
+        let gamma_unif = t.challenge_ext();
+        let gamma_unif_sq = gamma_unif.square();
+        let mut unif_claim = (gamma_unif * c_data_masked) ^ (gamma_unif_sq * target_otp) ^ sc_mask_sum;
+
+        let mut w_data_cur: Vec<BinExt> = w_data.iter().map(|&w| gamma_unif * w).collect();
+        let mut w_otp_rows: Vec<Vec<BinExt>> = (0..self.l_otp).map(|_| vec![BinExt::ZERO; rw]).collect();
+        for (s, &sw) in slot_w.iter().enumerate() {
+            if sw != BinExt::ZERO {
+                w_otp_rows[s / usable][pad_words + (s % usable)] ^= gamma_unif_sq * sw;
+            }
+        }
+        let mut cur_sig = gamma_unif;
+        for l in 0..5 {
+            let s = off_sigma + l;
+            w_otp_rows[s / usable][pad_words + (s % usable)] ^= cur_sig;
+            cur_sig = cur_sig.mul_y();
+        }
+
+        // Run `m`-round `(W_sc_0, W_sc_1)`-masked dual-monomial weight-unification sumcheck.
+        let mut unif_sumcheck = Vec::with_capacity(m);
+        let mut r_eval = Vec::with_capacity(m);
+        let mut p_data_cur = p_data.clone();
+        let mut p_otp_ext: Vec<Vec<BinExt>> = Vec::new();
+        let mut m_sc0_cur = self.m_sc_0.clone();
+        let mut m_sc1_cur = self.m_sc_1.clone();
+
+        for round in 0..m {
+            let mut msg = dual_pair_msg(&p_data_cur, &w_data_cur);
+            if round == 0 {
+                for j in 0..self.l_otp {
+                    let m_j = dual_pair_msg_gf64(&self.blind_coeffs[j], &w_otp_rows[j]);
+                    msg[0] ^= m_j[0];
+                    msg[1] ^= m_j[1];
+                }
+            } else {
+                for j in 0..self.l_otp {
+                    let m_j = dual_pair_msg(&p_otp_ext[j], &w_otp_rows[j]);
+                    msg[0] ^= m_j[0];
+                    msg[1] ^= m_j[1];
+                }
+            }
+            let m0 = dual_pair_msg(&m_sc0_cur, &w_sc_0);
+            let m1 = dual_pair_msg(&m_sc1_cur, &w_sc_1);
+            msg[0] ^= m0[0] ^ m1[0];
+            msg[1] ^= m0[1] ^ m1[1];
+
+            unif_sumcheck.push(msg);
+            let r = sumcheck_challenge(t, &mut unif_claim, msg);
+            r_eval.push(r);
+
+            p_data_cur = fold_poly_monomial(&p_data_cur, r);
+            w_data_cur = fold_weight_dual(&w_data_cur, r);
+            if round == 0 {
+                p_otp_ext = (0..self.l_otp)
+                    .map(|j| fold_poly_monomial_gf64(&self.blind_coeffs[j], r))
+                    .collect();
+            } else {
+                for p_j in &mut p_otp_ext {
+                    *p_j = fold_poly_monomial(p_j, r);
+                }
+            }
+            for w_j in &mut w_otp_rows {
+                *w_j = fold_weight_dual(w_j, r);
+            }
+            m_sc0_cur = fold_poly_monomial(&m_sc0_cur, r);
+            w_sc_0 = fold_weight_dual(&w_sc_0, r);
+            m_sc1_cur = fold_poly_monomial(&m_sc1_cur, r);
+            w_sc_1 = fold_weight_dual(&w_sc_1, r);
+        }
+
+        let alpha_data = w_data_cur[0];
+        let alpha_otp: Vec<BinExt> = w_otp_rows.iter().map(|w| w[0]).collect();
+        let alpha_sc1 = w_sc_1[0];
+        debug_assert_eq!(w_sc_0[0], BinExt::ONE);
+
+        // Diamond Construction 4.1 virtual combination on `P_comb` + `M_stage1` at `r_eval`.
+        let w_stage1 = monomial_weights(&r_eval);
+        let m_stage1_eval = dot(&self.m_stage1, &w_stage1);
+        t.absorb_ext(b"prfpcs/m_st1", &[m_stage1_eval]);
+        let beta_stage1 = t.challenge_ext();
+
+        let mut p_stage1 = vec![BinExt::ZERO; rw];
+        for c in 0..rw {
+            let mut comb = (alpha_data * p_data[c]) ^ self.m_sc_0[c] ^ (alpha_sc1 * self.m_sc_1[c]);
+            for (j, &ao) in alpha_otp.iter().enumerate() {
+                if ao != BinExt::ZERO {
+                    comb ^= ao.mul_gf64(self.blind_coeffs[j][c]);
+                }
+            }
+            p_stage1[c] = (beta_stage1 * comb) ^ self.m_stage1[c];
+        }
+        let stage1_claim = (beta_stage1 * unif_claim) ^ m_stage1_eval;
+
+        let (mut proof, coins) = finish_stage1_from_folded(
+            plan,
+            eta,
+            alpha,
+            lane_evals,
+            stage0_sumcheck,
+            r_row,
+            stage1_claim,
+            p_stage1,
+            w_stage1,
+            emit_stage0_fiber,
+            open_stage0_siblings,
+            t,
+        )?;
+
+        let mut blind_base_fibers = Vec::with_capacity(coins.queries.len() * self.l_blind);
+        for &q in &coins.queries {
+            blind_base_fibers.extend_from_slice(&self.blind_fibers[q * self.l_blind..(q + 1) * self.l_blind]);
+        }
+        let blind_siblings = self.blind_tree.open(&coins.queries);
+        proof.zk_blind = Some(PrefixZkBlind {
+            blind_root: self.blind_root,
+            u_trace: self.u_trace,
+            a_trace: self.a_trace,
+            c_data_masked,
+            sc_mask_sum,
+            unif_sumcheck,
+            m_stage1_eval,
+            blind_opening: TreeOpening {
+                base_fibers: blind_base_fibers,
+                ext_fibers: Vec::new(),
+                siblings: blind_siblings,
+            },
+        });
+        Ok((proof, coins))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_prefix_hiding_core(
+    plan: &PrefixBinPcs,
+    row_coeffs: &[Vec<GF2_64>],
+    emit_stage0_fiber: impl FnMut(usize, &mut Vec<GF2_64>),
+    open_stage0_siblings: impl FnOnce(&[usize]) -> Vec<BinDigest>,
+    claims: &[(Vec<BinExt>, BinExt)],
+    words: Option<&WordClaim>,
+    tape: &mut dyn FnMut() -> u64,
+    t: &mut BinTranscript,
+) -> Result<(PrefixBinPcsProof, PrefixOpeningCoins), BinPcsError> {
+    let f0 = plan.f0();
+    let m = plan.row_word_vars();
+    let rw = plan.row_words();
+    let total_rows = plan.total_rows();
+
+    let mut blind = HidingBlindProver::sample(plan, claims.len(), tape);
+
+    let mut lane_evals = Vec::with_capacity(claims.len());
+    for (i, (z, _)) in claims.iter().enumerate() {
+        let mut s_vec = prefix_lane_evals(plan, row_coeffs, &z[6..6 + m], &z[6 + m..]);
+        let mask = blind.lane_mask(i);
+        for (dst, &m_u) in s_vec.iter_mut().zip(&mask) {
+            *dst ^= m_u;
+        }
+        lane_evals.push(s_vec);
+    }
+    blind.absorb_blinded_lanes(claims, &lane_evals, t);
+
+    let eta = t.challenge_ext();
+    let alpha = t.challenge_ext();
+    let pows = powers_alpha(alpha);
+    let phi = PhiLut::new(&pows);
+
+    let mut eta_pows = Vec::with_capacity(claims.len());
+    let mut cur_eta = BinExt::ONE;
+    for _ in 0..claims.len() {
+        eta_pows.push(cur_eta);
+        cur_eta *= eta;
+    }
+    let mut combined_s = [BinExt::ZERO; 64];
+    for (s, &ep) in lane_evals.iter().zip(&eta_pows) {
+        for u in 0..64 {
+            combined_s[u] ^= ep * s[u];
+        }
+    }
+    let mut sigma = BinExt::ZERO;
+    for k in 0..320 {
+        let mut ck = 0u64;
+        for u in 0..64 {
+            ck |= combined_s[u].bit(k) << u;
+        }
+        sigma ^= pows[k].mul_gf64(GF2_64(ck));
+    }
+    if let Some(wc) = words {
+        sigma ^= cur_eta * wc.value;
+    }
+
+    let mut w_rows = build_stage0_weights(plan, claims, &eta_pows, &phi, words.map(|wc| (wc, cur_eta)));
+    let mut row_slot: Vec<Option<usize>> = vec![None; total_rows];
+    for (r_idx, &u) in plan.active_rows.iter().enumerate() {
+        row_slot[u] = Some(r_idx);
+    }
+
+    let mut claim = sigma;
+    let mut stage0_sumcheck = Vec::with_capacity(f0);
+    let mut r_row = Vec::with_capacity(f0);
+    let mut p_ext_rows: Vec<Option<Vec<BinExt>>> = Vec::new();
+
+    for round in 0..f0 {
+        let pairs = 1usize << (f0 - 1 - round);
+        let (c0, c2) = if round == 0 {
+            let pair_msgs: Vec<[BinExt; 2]> = par::map_range(pairs, 1, |u| {
+                let s0 = row_slot[2 * u];
+                let s1 = row_slot[2 * u + 1];
+                match (s0, s1) {
+                    (None, None) => [BinExt::ZERO; 2],
+                    (Some(i0), None) => {
+                        let p0 = &row_coeffs[i0];
+                        let w0 = &w_rows[2 * u];
+                        let w1 = &w_rows[2 * u + 1];
+                        let c0 = dot_gf64(w0, p0);
+                        let wd: Vec<BinExt> = w0.iter().zip(w1).map(|(&a, &b)| a ^ b).collect();
+                        let c2 = dot_gf64(&wd, p0);
+                        [c0, c2]
+                    }
+                    (None, Some(i1)) => {
+                        let p1 = &row_coeffs[i1];
+                        let w0 = &w_rows[2 * u];
+                        let w1 = &w_rows[2 * u + 1];
+                        let wd: Vec<BinExt> = w0.iter().zip(w1).map(|(&a, &b)| a ^ b).collect();
+                        let c2 = dot_gf64(&wd, p1);
+                        [BinExt::ZERO, c2]
+                    }
+                    (Some(i0), Some(i1)) => {
+                        let p0 = &row_coeffs[i0];
+                        let p1 = &row_coeffs[i1];
+                        let w0 = &w_rows[2 * u];
+                        let w1 = &w_rows[2 * u + 1];
+                        let c0 = dot_gf64(w0, p0);
+                        let pd: Vec<GF2_64> = p0.iter().zip(p1).map(|(&a, &b)| a ^ b).collect();
+                        let wd: Vec<BinExt> = w0.iter().zip(w1).map(|(&a, &b)| a ^ b).collect();
+                        let c2 = dot_gf64(&wd, &pd);
+                        [c0, c2]
                     }
                 }
-                let mut out = vec![BinExt::ZERO; cols];
-                phi.apply_xor_slice(&raw, &mut out);
-                out
+            });
+            pair_msgs
+                .into_iter()
+                .fold((BinExt::ZERO, BinExt::ZERO), |(a0, a2), [b0, b2]| (a0 ^ b0, a2 ^ b2))
+        } else {
+            let pair_msgs: Vec<[BinExt; 2]> = par::map_range(pairs, 1, |u| {
+                match (&p_ext_rows[2 * u], &p_ext_rows[2 * u + 1]) {
+                    (None, None) => [BinExt::ZERO; 2],
+                    (Some(p0), None) => {
+                        let w0 = &w_rows[2 * u];
+                        let w1 = &w_rows[2 * u + 1];
+                        let c0 = dot(p0, w0);
+                        let wd: Vec<BinExt> = w0.iter().zip(w1).map(|(&a, &b)| a ^ b).collect();
+                        let c2 = dot(p0, &wd);
+                        [c0, c2]
+                    }
+                    (None, Some(p1)) => {
+                        let w0 = &w_rows[2 * u];
+                        let w1 = &w_rows[2 * u + 1];
+                        let wd: Vec<BinExt> = w0.iter().zip(w1).map(|(&a, &b)| a ^ b).collect();
+                        let c2 = dot(p1, &wd);
+                        [BinExt::ZERO, c2]
+                    }
+                    (Some(p0), Some(p1)) => {
+                        let w0 = &w_rows[2 * u];
+                        let w1 = &w_rows[2 * u + 1];
+                        let c0 = dot(p0, w0);
+                        let pd: Vec<BinExt> = p0.iter().zip(p1).map(|(&a, &b)| a ^ b).collect();
+                        let wd: Vec<BinExt> = w0.iter().zip(w1).map(|(&a, &b)| a ^ b).collect();
+                        let c2 = dot(&pd, &wd);
+                        [c0, c2]
+                    }
+                }
+            });
+            pair_msgs
+                .into_iter()
+                .fold((BinExt::ZERO, BinExt::ZERO), |(a0, a2), [b0, b2]| (a0 ^ b0, a2 ^ b2))
+        };
+
+        let [mu0, mu2] = blind.stage0_round_mask(round);
+        let msg = [c0 ^ mu0, c2 ^ mu2];
+        stage0_sumcheck.push(msg);
+        let r = sumcheck_challenge(t, &mut claim, msg);
+        r_row.push(r);
+        let one_r = BinExt::ONE ^ r;
+
+        let next_p: Vec<Option<Vec<BinExt>>> = if round == 0 {
+            par::map_range(pairs, 1, |u| match (row_slot[2 * u], row_slot[2 * u + 1]) {
+                (None, None) => None,
+                (Some(i0), None) => {
+                    let p0 = &row_coeffs[i0];
+                    Some(p0.iter().map(|&v| one_r.mul_gf64(v)).collect())
+                }
+                (None, Some(i1)) => {
+                    let p1 = &row_coeffs[i1];
+                    Some(p1.iter().map(|&v| r.mul_gf64(v)).collect())
+                }
+                (Some(i0), Some(i1)) => {
+                    let p0 = &row_coeffs[i0];
+                    let p1 = &row_coeffs[i1];
+                    Some(
+                        p0.iter()
+                            .zip(p1)
+                            .map(|(&a, &b)| BinExt::from_gf64(a) ^ r.mul_gf64(a ^ b))
+                            .collect(),
+                    )
+                }
             })
-            .collect();
-        if let Some(wc) = words {
-            let col_mask = self.row_words() - 1;
-            let mut by_row: Vec<Vec<(usize, BinExt)>> = vec![Vec::new(); total_rows];
-            for &(idx, w) in &wc.terms {
-                let col = idx & col_mask;
-                if col < cols {
-                    by_row[idx >> self.row_word_vars()].push((col, w));
+        } else {
+            par::map_range(pairs, 1, |u| match (&p_ext_rows[2 * u], &p_ext_rows[2 * u + 1]) {
+                (None, None) => None,
+                (Some(p0), None) => {
+                    let mut out = vec![BinExt::ZERO; rw];
+                    scale_slice(one_r, p0, &mut out);
+                    Some(out)
                 }
-            }
-            for (u, terms) in by_row.into_iter().enumerate() {
-                if !terms.is_empty() {
-                    let wd = WordClaim { terms, value: BinExt::ZERO }.dual(cur_eta);
-                    wd.add_to_block(0, &mut w_cur[u]);
+                (None, Some(p1)) => {
+                    let mut out = vec![BinExt::ZERO; rw];
+                    scale_slice(r, p1, &mut out);
+                    Some(out)
                 }
-            }
-        }
-        let mut w_levels = Vec::with_capacity(f0);
-        for &r in &coins.r_row {
-            w_levels.push(w_cur.clone());
-            let pairs = w_cur.len() / 2;
-            w_cur = (0..pairs)
-                .map(|u| {
-                    let mut out = w_cur[2 * u].clone();
-                    let diff: Vec<BinExt> = w_cur[2 * u].iter().zip(&w_cur[2 * u + 1]).map(|(&a, &b)| a ^ b).collect();
+                (Some(p0), Some(p1)) => {
+                    let mut out = p0.clone();
+                    let diff: Vec<BinExt> = p0.iter().zip(p1).map(|(&a, &b)| a ^ b).collect();
                     mul_add_slice(r, &diff, &mut out);
-                    out
+                    Some(out)
+                }
+            })
+        };
+        let next_w: Vec<Vec<BinExt>> = par::map_range(pairs, 1, |u| {
+            let w0 = &w_rows[2 * u];
+            let w1 = &w_rows[2 * u + 1];
+            let mut out = w0.clone();
+            let diff: Vec<BinExt> = w0.iter().zip(w1).map(|(&a, &b)| a ^ b).collect();
+            mul_add_slice(r, &diff, &mut out);
+            out
+        });
+        p_ext_rows = next_p;
+        w_rows = next_w;
+    }
+
+    let p_data = p_ext_rows.pop().flatten().unwrap_or_else(|| vec![BinExt::ZERO; rw]);
+    let w_data = w_rows.pop().expect("one folded weight row");
+
+    blind.finish_stage1(
+        plan,
+        eta,
+        alpha,
+        &eta_pows,
+        &pows,
+        lane_evals,
+        stage0_sumcheck,
+        r_row,
+        claim,
+        p_data,
+        w_data,
+        emit_stage0_fiber,
+        open_stage0_siblings,
+        t,
+    )
+}
+
+fn verify_prefix_hiding_core(
+    plan: &PrefixBinPcs,
+    claims: &[(Vec<BinExt>, BinExt)],
+    words: Option<&WordClaim>,
+    proof: &PrefixBinPcsProof,
+    blind: &PrefixZkBlind,
+    t: &mut BinTranscript,
+    verify_stage0: impl FnOnce(&[usize], &[BinExt], &TreeOpening) -> Result<Vec<BinExt>, BinPcsError>,
+) -> Result<(), BinPcsError> {
+    let params = &plan.params;
+    let f0 = plan.f0();
+    let m = plan.row_word_vars();
+    let rw = plan.row_words();
+    let pad_words = 1usize << plan.pad_bits;
+    if pad_words >= rw {
+        return Err(BinPcsError::Shape);
+    }
+    let usable = rw - pad_words;
+    let tail_schedule = &params.fold_schedule[1..];
+    let col_folds = m - params.final_vars;
+    let k_claims = claims.len();
+
+    if blind.u_trace.len() != 320 * k_claims || blind.unif_sumcheck.len() != m {
+        return Err(BinPcsError::Shape);
+    }
+    if blind.u_trace.iter().any(|&u| crate::trace192::trace64(u)) {
+        return Err(BinPcsError::RingSwitch);
+    }
+
+    let otp_words = 640 * k_claims + 10 * f0 + 15;
+    let l_otp = otp_words.div_ceil(usable).max(1);
+    let l_blind = l_otp + 15;
+
+    t.absorb_digest(b"prfpcs/blind_root", &blind.blind_root);
+    let mut thetas = Vec::with_capacity(k_claims);
+    let mut delta_vs = Vec::with_capacity(k_claims);
+    for (s_hat, (z, expected)) in proof.lane_evals.iter().zip(claims) {
+        t.absorb_ext(b"prfpcs/lanes", s_hat);
+        let eq_lo = eq_table(&z[..6]);
+        let got = s_hat.iter().zip(&eq_lo).fold(BinExt::ZERO, |acc, (&su, &eu)| acc ^ (su * eu));
+        delta_vs.push(*expected ^ got);
+        thetas.push(build_lane_trace_matrix(&eq_lo));
+    }
+    let u_words: Vec<u64> = blind.u_trace.iter().map(|u| u.0).collect();
+    t.absorb_words(b"prfpcs/u_trace", &u_words);
+    let deltas: Vec<BinExt> = (0..320 * k_claims).map(|_| t.challenge_ext()).collect();
+    t.absorb_ext(b"prfpcs/a_trace", &[blind.a_trace]);
+
+    let eta = t.challenge_ext();
+    let alpha = t.challenge_ext();
+    let pows = powers_alpha(alpha);
+    let mut eta_pows = Vec::with_capacity(k_claims);
+    let mut cur_eta = BinExt::ONE;
+    for _ in 0..k_claims {
+        eta_pows.push(cur_eta);
+        cur_eta *= eta;
+    }
+    let mut combined_s = [BinExt::ZERO; 64];
+    for (s, &ep) in proof.lane_evals.iter().zip(&eta_pows) {
+        for u in 0..64 {
+            combined_s[u] ^= ep * s[u];
+        }
+    }
+    let mut sigma = BinExt::ZERO;
+    for k in 0..320 {
+        let mut ck = 0u64;
+        for u in 0..64 {
+            ck |= combined_s[u].bit(k) << u;
+        }
+        sigma ^= pows[k].mul_gf64(GF2_64(ck));
+    }
+    if let Some(wc) = words {
+        sigma ^= cur_eta * wc.value;
+    }
+
+    let mut masked_claim = sigma;
+    let mut r_row = Vec::with_capacity(f0);
+    for &msg in &proof.stage0_sumcheck {
+        r_row.push(sumcheck_challenge(t, &mut masked_claim, msg));
+    }
+
+    t.absorb_ext(b"prfpcs/c_data", &[blind.c_data_masked]);
+    let gamma_otp = t.challenge_ext();
+    let (slot_w, target_otp, off_sigma) = build_otp_slot_weights_and_targets(
+        k_claims,
+        f0,
+        &thetas,
+        &delta_vs,
+        &blind.u_trace,
+        &deltas,
+        blind.a_trace,
+        &eta_pows,
+        &pows,
+        &r_row,
+        masked_claim,
+        blind.c_data_masked,
+        gamma_otp,
+    );
+
+    t.absorb_ext(b"prfpcs/sc_mask", &[blind.sc_mask_sum]);
+    let gamma_unif = t.challenge_ext();
+    let gamma_unif_sq = gamma_unif.square();
+    let mut unif_claim = (gamma_unif * blind.c_data_masked) ^ (gamma_unif_sq * target_otp) ^ blind.sc_mask_sum;
+    let mut r_eval = Vec::with_capacity(m);
+    for &msg in &blind.unif_sumcheck {
+        r_eval.push(sumcheck_challenge(t, &mut unif_claim, msg));
+    }
+
+    t.absorb_ext(b"prfpcs/m_st1", &[blind.m_stage1_eval]);
+    let beta_stage1 = t.challenge_ext();
+    let mut claim = (beta_stage1 * unif_claim) ^ blind.m_stage1_eval;
+
+    // Replay stages `1..S-1` inner roots + BaseFold rounds + final polynomial + tail rounds.
+    let mut r_col = Vec::with_capacity(m);
+    let mut fold_challenges = Vec::with_capacity(col_folds);
+    let mut col_rounds = proof.col_sumcheck.iter();
+    let mut terms = proof.fold_terms.iter();
+    if !tail_schedule.is_empty() {
+        t.absorb_digest(b"prfpcs/inner_root", &proof.inner_roots[0]);
+    }
+    for (inner_idx, &k_fold) in tail_schedule.iter().enumerate() {
+        for _ in 0..k_fold {
+            let (a_fold, b_fold) = fold_challenge(
+                t,
+                &mut claim,
+                *col_rounds.next().expect("m col rounds"),
+                *terms.next().expect("col_folds terms"),
+            );
+            r_col.push(a_fold);
+            fold_challenges.push((a_fold, b_fold));
+        }
+        if inner_idx + 1 < tail_schedule.len() {
+            t.absorb_digest(b"prfpcs/inner_root", &proof.inner_roots[inner_idx + 1]);
+        }
+    }
+    t.absorb_ext(b"prfpcs/final", &proof.final_coeffs);
+    for &msg in col_rounds {
+        r_col.push(sumcheck_challenge(t, &mut claim, msg));
+    }
+
+    // Final Stage-1 BaseFold check: `claim == final_mle * prod_{s < m} (1 ^ r_eval[s] ^ r_col[s])`.
+    let low = 1usize << params.final_vars;
+    let mut final_hyp = proof.final_coeffs[..low].to_vec();
+    hypercube_monomial_transform(&mut final_hyp);
+    let final_mle = crate::poly::mle_eval(&final_hyp, &r_col[col_folds..]);
+    let w_stage1_eval = r_eval
+        .iter()
+        .zip(&r_col)
+        .fold(BinExt::ONE, |acc, (&re, &rc)| acc * (BinExt::ONE ^ re ^ rc));
+    if claim != final_mle * w_stage1_eval {
+        return Err(BinPcsError::Sumcheck);
+    }
+
+    // Verify pre-query PoW grinding.
+    if params.pow_bits == 0 && proof.pow_nonce != 0 {
+        return Err(BinPcsError::Shape);
+    }
+    t.absorb_word(b"prfpcs/pow", proof.pow_nonce);
+    let w_pow = t.draw_word();
+    if params.pow_bits > 0 && (w_pow & ((1u64 << params.pow_bits) - 1)) != 0 {
+        return Err(BinPcsError::Pow);
+    }
+
+    // Query phase on `0..2^{d_row}`: verify BOTH `tree0` (`verify_stage0`) and `blind_root`.
+    let d_row = plan.row_code_bits();
+    let subs_stage1 = plan.stage1_subspaces();
+    let final_cw = prefix_final_codeword(plan, &proof.final_coeffs, &subs_stage1);
+    let mut queries = draw_queries(params.queries, d_row, t);
+    queries.sort_unstable();
+    queries.dedup();
+
+    let eq_row_full = eq_table(&r_row);
+    let eq_active: Vec<BinExt> = plan.active_rows.iter().map(|&u| eq_row_full[u]).collect();
+    let data_folds = verify_stage0(&queries, &eq_active, &proof.openings[0])?;
+
+    if blind.blind_opening.base_fibers.len() != queries.len() * l_blind
+        || !blind.blind_opening.ext_fibers.is_empty()
+    {
+        return Err(BinPcsError::Shape);
+    }
+    MerkleOpeningCheck {
+        params,
+        tree_id: TREE_PREFIX_BLIND,
+        height: d_row,
+        positions: &queries,
+        width: l_blind,
+        siblings: &blind.blind_opening.siblings,
+        root: blind.blind_root,
+    }
+    .verify_gf64(&blind.blind_opening.base_fibers)?;
+
+    // Evaluate `(alpha_data, alpha_otp[0..l_otp], alpha_sc1)` at `(r_eval, r_row)` to form virtual Stage-1 folds!
+    let mut r_eval_full = Vec::with_capacity(params.word_vars);
+    r_eval_full.extend_from_slice(&r_eval);
+    r_eval_full.extend_from_slice(&r_row);
+    let frob = RingFrobCoeffs::new(&pows);
+    let mut w_data_at_reval = frob.eval_sum(
+        &r_eval_full,
+        claims.iter().zip(&eta_pows).map(|((z, _), &ep)| (&z[6..], ep)),
+    );
+    if let Some(wc) = words {
+        w_data_at_reval ^= cur_eta * wc.mle(&r_eval_full);
+    }
+    let alpha_data = gamma_unif * w_data_at_reval;
+
+    let mut w_otp_rows: Vec<Vec<BinExt>> = (0..l_otp).map(|_| vec![BinExt::ZERO; rw]).collect();
+    for (s, &sw) in slot_w.iter().enumerate() {
+        if sw != BinExt::ZERO {
+            w_otp_rows[s / usable][pad_words + (s % usable)] ^= gamma_unif_sq * sw;
+        }
+    }
+    let mut cur_sig = gamma_unif;
+    for l in 0..5 {
+        let s = off_sigma + l;
+        w_otp_rows[s / usable][pad_words + (s % usable)] ^= cur_sig;
+        cur_sig = cur_sig.mul_y();
+    }
+    let alpha_otp: Vec<BinExt> = w_otp_rows.iter().map(|w| dual_fold_eval(w, &r_eval)).collect();
+    let alpha_sc1 = r_eval.iter().fold(BinExt::ZERO, |acc, &re| acc ^ (BinExt::ONE ^ re));
+
+    let pack5 = |s: &[GF2_64]| BinExt([s[0], s[1], s[2], s[3], s[4]]);
+    let mut folds: Vec<BinExt> = data_folds
+        .iter()
+        .zip(blind.blind_opening.base_fibers.chunks_exact(l_blind))
+        .map(|(&df, bf)| {
+            let mut comb = (alpha_data * df)
+                ^ pack5(&bf[l_otp..l_otp + 5])
+                ^ (alpha_sc1 * pack5(&bf[l_otp + 5..l_otp + 10]));
+            for (j, &ao) in alpha_otp.iter().enumerate() {
+                if ao != BinExt::ZERO {
+                    comb ^= ao.mul_gf64(bf[j]);
+                }
+            }
+            (beta_stage1 * comb) ^ pack5(&bf[l_otp + 10..l_otp + 15])
+        })
+        .collect();
+
+    let fold_fiber = |fiber: Vec<BinExt>, q: usize, k: usize, step0: usize| {
+        let mut cur = fiber;
+        for local in 0..k {
+            let (a_fold, b_fold) = fold_challenges[step0 + local];
+            let base_j = q << (k - 1 - local);
+            cur = (0..cur.len() / 2)
+                .map(|u| {
+                    let j = base_j + u;
+                    fold_pair(
+                        cur[2 * u],
+                        cur[2 * u + 1],
+                        subs_stage1.twiddle(step0 + local, j),
+                        subs_stage1.point(step0 + local + 1, j),
+                        a_fold,
+                        b_fold,
+                    )
                 })
                 .collect();
         }
+        cur[0]
+    };
 
-        // Precompute column lane evaluations of each `vw[e]` for each claim `i`.
-        let vw_lanes: Vec<Vec<[BinExt; 64]>> = claims
-            .iter()
-            .map(|(z, _)| {
-                let mono = StreamingEq::new_monomial(&z[6..6 + col_bits]);
-                vw.iter()
-                    .map(|p| lane_evals_by(cols, 1, |c| p[c].0, &mono)[0])
-                    .collect()
-            })
-            .collect();
-
-        // Compute the `GF(2^64)` view vector (`320 * K + 10 * f0` words) of placing `vw[e]` in uniform row `u_start + v`.
-        let view_len = 320 * claims.len() + 10 * f0;
-        let unit_views: Vec<Vec<Vec<GF2_64>>> = self
-            .uniform_row_indices
-            .iter()
-            .map(|&u| {
-                // Precompute running scales `scale[round]` for unit row `u` across the `f0` rounds.
-                let mut scales_u = Vec::with_capacity(f0);
-                let mut sc = BinExt::ONE;
-                for (round, &r) in coins.r_row.iter().enumerate() {
-                    scales_u.push(sc);
-                    sc *= if ((u >> round) & 1) == 1 { r } else { BinExt::ONE ^ r };
-                }
-                (0..multiples)
-                    .map(|e| {
-                        let mut out = Vec::with_capacity(view_len);
-                        for (ci, (_, eq_r, _)) in monos_small.iter().enumerate() {
-                            let s = eq_r[u];
-                            let lanes: [BinExt; 64] = core::array::from_fn(|b| s * vw_lanes[ci][e][b]);
-                            out.extend_from_slice(&uniform::pack_lanes(&lanes));
-                        }
-                        let p = &vw[e];
-                        for (round, wl) in w_levels.iter().enumerate() {
-                            let idx = u >> round;
-                            let bit = idx & 1;
-                            let pair_base = idx & !1;
-                            let sc_r = scales_u[round];
-                            let c0 = if bit == 0 { sc_r * dot_gf64(&wl[pair_base], p) } else { BinExt::ZERO };
-                            let wd: Vec<BinExt> = wl[pair_base]
-                                .iter()
-                                .zip(&wl[pair_base + 1])
-                                .map(|(&a, &b)| a ^ b)
-                                .collect();
-                            let c2 = sc_r * dot_gf64(&wd, p);
-                            out.extend_from_slice(&c0.0);
-                            out.extend_from_slice(&c2.0);
-                        }
-                        out
-                    })
-                    .collect()
-            })
-            .collect();
-
-        // Combine unit views by each nullspace syzygy `sigma` into a flat row-major matrix and
-        // check rank == `view_len - 5` (accelerated by GPU blocked GF(2^64) elimination when active).
-        let target_rank = view_len - 5;
-        let total_rows = null_basis.len() * multiples;
-        let mut mat = uniform::FlatMatrix::zeros(total_rows, view_len);
-        let mut row_i = 0usize;
-        for e in 0..multiples {
-            for sigma in &null_basis {
-                let row = &mut mat.data[row_i * view_len..(row_i + 1) * view_len];
-                for (v, &s) in sigma.iter().enumerate() {
-                    if s != GF2_64::ZERO {
-                        crate::clmul::gf64_mul_add_slice(row, &unit_views[v][e], s);
-                    }
-                }
-                row_i += 1;
-            }
+    let mut prev_q = queries;
+    let mut d_cur = d_row;
+    let mut step = 0usize;
+    for (inner_idx, &k_fold) in tail_schedule.iter().enumerate() {
+        let stage_idx = inner_idx + 1;
+        let width = 1usize << k_fold;
+        let mut next_q: Vec<usize> = prev_q.iter().map(|&q| q >> k_fold).collect();
+        next_q.dedup();
+        let op = &proof.openings[stage_idx];
+        if !op.base_fibers.is_empty() || op.ext_fibers.len() != (next_q.len() << k_fold) - prev_q.len() {
+            return Err(BinPcsError::Shape);
         }
-        mat.forward_rank(view_len) == target_rank
+        let mut fibers = Vec::with_capacity(next_q.len() << k_fold);
+        let mut sent = op.ext_fibers.iter();
+        for_each_inner_symbol(&next_q, k_fold, &prev_q, |_, _, elided| {
+            fibers.push(match elided {
+                Some(rank) => folds[rank],
+                None => *sent.next().expect("length checked"),
+            });
+        });
+        MerkleOpeningCheck {
+            params,
+            tree_id: stage_idx as u64,
+            height: d_cur - k_fold,
+            positions: &next_q,
+            width,
+            siblings: &op.siblings,
+            root: proof.inner_roots[inner_idx],
+        }
+        .verify_ext(&fibers)?;
+        folds = next_q
+            .iter()
+            .zip(fibers.chunks_exact(width))
+            .map(|(&q, f)| fold_fiber(f.to_vec(), q, k_fold, step))
+            .collect();
+        prev_q = next_q;
+        d_cur -= k_fold;
+        step += k_fold;
     }
+
+    for (&pos, &folded) in prev_q.iter().zip(&folds) {
+        if final_cw[pos] != folded {
+            return Err(BinPcsError::FinalPoly);
+        }
+    }
+    Ok(())
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -2406,7 +3487,54 @@ mod tests {
         let z0: Vec<BinExt> = (0..20).map(|_| rand_ext(&mut rng)).collect();
         let claims = vec![(z0.clone(), mle_eval_bits(&full_words, &z0))];
         let (proof, _) = open_prefix_hiding(&state, &claims, None, &mut BinTranscript::new(b"prf-hide")).unwrap();
+        assert!(proof.zk_blind.is_some());
         verify_prefix(&plan, &comm, &claims, &proof, &mut BinTranscript::new(b"prf-hide")).unwrap();
+
+        // Also verify straightline hiding with an explicit pad tape and a valid data-word `WordClaim`.
+        let valid_data_idx = plan.data_rows()[0] * rw + pad_words + 3;
+        let wc_w = rand_ext(&mut rng);
+        let valid_wc = WordClaim {
+            terms: vec![(valid_data_idx, wc_w)],
+            value: wc_w.mul_gf64(GF2_64(full_words[valid_data_idx])),
+        };
+        let mut tape_rng = SplitMix64::new(0x5441_5045_0001);
+        let (proof_wc, _) = open_prefix_hiding_with_tape(
+            &state,
+            &claims,
+            Some(&valid_wc),
+            || tape_rng.next_u64(),
+            &mut BinTranscript::new(b"prf-hide-wc"),
+        )
+        .unwrap();
+        verify_prefix_with_words(
+            &plan,
+            &comm,
+            &claims,
+            Some(&valid_wc),
+            &proof_wc,
+            &mut BinTranscript::new(b"prf-hide-wc"),
+        )
+        .unwrap();
+
+        // Negative teeth: stripping `zk_blind`, trace-1 `u_trace`, or corrupting `blind_opening` rejected!
+        let mut stripped = proof.clone();
+        stripped.zk_blind = None;
+        assert_eq!(
+            verify_prefix(&plan, &comm, &claims, &stripped, &mut BinTranscript::new(b"prf-hide")),
+            Err(BinPcsError::Shape)
+        );
+        let mut bad_trace = proof.clone();
+        bad_trace.zk_blind.as_mut().unwrap().u_trace[0] ^= TRACE_ONE_GF64;
+        assert_eq!(
+            verify_prefix(&plan, &comm, &claims, &bad_trace, &mut BinTranscript::new(b"prf-hide")),
+            Err(BinPcsError::RingSwitch)
+        );
+        let mut bad_blind_fiber = proof.clone();
+        bad_blind_fiber.zk_blind.as_mut().unwrap().blind_opening.base_fibers[0] ^= GF2_64::ONE;
+        assert_eq!(
+            verify_prefix(&plan, &comm, &claims, &bad_blind_fiber, &mut BinTranscript::new(b"prf-hide")),
+            Err(BinPcsError::Merkle { tree: TREE_PREFIX_BLIND as usize })
+        );
 
         // WordClaim reading a uniform word MUST be rejected!
         let bad_idx = plan.uniform_row_indices()[0] * rw;

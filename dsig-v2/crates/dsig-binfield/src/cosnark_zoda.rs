@@ -17,9 +17,9 @@
 //!    malicious seats learns nothing about an honest seat's witness share `w_H` beyond the single
 //!    predicate `R(x, w) == 1`. Every seat independently blinds its own Stage-0 commitment using
 //!    fresh OS CSPRNG (`/dev/urandom`) uniform pad blocks (`2^pad_bits > queries`) and wholly
-//!    uniform rows (`>= 16`, certified by [`PrefixBinPcs::general_position_hiding`]), plus
-//!    characteristic-2 product masks ([`crate::zk_sumcheck::Char2Mask`]) and blinded quadratic
-//!    evaluation rows.
+//!    uniform rows (`>= 16`), plus straightline prefix-causal pad coupling and Diamond virtual
+//!    mask combination ([`crate::pcs::prefix::PrefixZkBlind`]), characteristic-2 product masks
+//!    ([`crate::zk_sumcheck::Char2Mask`]) and blinded quadratic evaluation rows.
 //! 3. **Malicious coSNARK Invariants (`ePrint 2025/1026`):**
 //!    * **OS CSPRNG Entropy Default:** All production entry points draw fresh per-seat blinding
 //!      pads, masks, and `BinExt` (`320`-bit) pairwise IT-MAC keys from `/dev/urandom` via
@@ -48,8 +48,8 @@ use crate::ext::{BinExt, dot, dot_gf64, mul_add_slice, scale_slice};
 use crate::gf64::GF2_64;
 use crate::merkle::{BIN_DIGEST_BYTES, BinDigest, bin_root_from_opening, hash_leaf_gf64};
 use crate::pcs::prefix::{
-    PrefixBinPcs, PrefixBinPcsProof, PrefixProverState, build_stage0_weights, commit_prefix_hiding,
-    finish_stage1_from_folded, prefix_lane_evals, verify_prefix_core,
+    HidingBlindProver, PrefixBinPcs, PrefixBinPcsProof, PrefixProverState, build_stage0_weights,
+    commit_prefix_hiding, prefix_lane_evals, verify_prefix_core,
 };
 use crate::pcs::{
     BinPcsError, BinTarget, MAX_CLAIMS, PhiLut, WORD_CLAIM_INDEX_BITS, WordClaim, powers_alpha,
@@ -1530,305 +1530,307 @@ fn prove_co_prefix_binpcs_inner(
         }
     }
 
-    // Retry loop for the rare `< 2^-252` `general_position_hiding` rank event (never emits a proof
-    // unless general position is certified).
-    for _attempt in 0..4usize {
-        let mut t_run = t.clone();
-        let mut seat_roots = Vec::with_capacity(n);
-        let mut seat_states: Vec<PrefixProverState> = Vec::with_capacity(n);
-        for i in 0..n {
-            let (com_i, st_i) = commit_prefix_hiding(plan, &seat_words[i], || rngs[i].next_u64())?;
-            if !st_i.has_cpu_stage0_state() {
-                return Err(CoSnarkError::UnsupportedAcceleratedState);
-            }
-            seat_roots.push(com_i.root);
-            seat_states.push(st_i);
+    // Straightline hiding collaborative opening (`0` Gaussian elimination, `0` retries!).
+    let mut t_run = t.clone();
+    let mut seat_roots = Vec::with_capacity(n);
+    let mut seat_states: Vec<PrefixProverState> = Vec::with_capacity(n);
+    for i in 0..n {
+        let (com_i, st_i) = commit_prefix_hiding(plan, &seat_words[i], || rngs[i].next_u64())?;
+        if !st_i.has_cpu_stage0_state() {
+            return Err(CoSnarkError::UnsupportedAcceleratedState);
         }
-        let commitment = CoPrefixCommitment { seat_roots };
-        if let Some(tel) = telemetry.as_deref_mut() {
-            tel.emitted_commitments += 1;
-        }
-        bind_co_prefix_header(stmt, &commitment, &mut t_run)?;
+        seat_roots.push(com_i.root);
+        seat_states.push(st_i);
+    }
+    let commitment = CoPrefixCommitment { seat_roots };
+    if let Some(tel) = telemetry.as_deref_mut() {
+        tel.emitted_commitments += 1;
+    }
+    bind_co_prefix_header(stmt, &commitment, &mut t_run)?;
 
-        // ----------------------------------------------------------------------------------------
-        // Phase 2: Optional per-round authenticated quadratic zero-check sumcheck.
-        // ----------------------------------------------------------------------------------------
-        let (quad_proof, quad_point) = if let Some(qb) = &stmt.quad_block {
-            let tau: Vec<BinExt> = (0..qb.log_len).map(|_| t_run.challenge_ext()).collect();
-            let (qp, pt) = prove_co_quad_sumcheck(
-                &net,
-                &tau,
-                &quad_a_shares,
-                &quad_b_shares,
-                &quad_c_shares,
-                &seat_masks,
-                rngs,
-                tamper,
-                telemetry.as_deref_mut(),
-                &mut t_run,
-            )?;
-            (Some(qp), Some(pt))
-        } else {
-            (None, None)
-        };
-
-        // ----------------------------------------------------------------------------------------
-        // Phase 3: Batch all data-word constraints + draw hiding anchor point + open Split-Root
-        // PrefixBinPcs with per-round pairwise IT-MAC checks!
-        // ----------------------------------------------------------------------------------------
-        let gamma = t_run.challenge_ext();
-        let word_claim = build_batched_word_claim(
-            stmt,
-            gamma,
-            match (&stmt.quad_block, &quad_proof, &quad_point) {
-                (Some(qb), Some(qp), Some(pt)) => {
-                    Some((qb, pt.as_slice(), qp.a_eval, qp.b_eval, qp.c_eval, qp.sumcheck.mask_evals.as_slice()))
-                }
-                _ => None,
-            },
-        )?;
-
-        let anchor_point: Vec<BinExt> = (0..plan.params().bit_vars).map(|_| t_run.challenge_ext()).collect();
-        let m = plan.row_word_vars();
-        let f0 = plan.f0();
-        let rw = plan.row_words();
-        let total_rows = plan.total_rows();
-        let l_active = plan.active_row_count();
-
-        // Compute per-seat `lane_evals` at `anchor_point` and authenticate all 64 lanes + `anchor_value`.
-        let seat_lanes: Vec<[BinExt; 64]> = seat_states
-            .iter()
-            .map(|st| prefix_lane_evals(plan, st.row_coeffs(), &anchor_point[6..6 + m], &anchor_point[6 + m..]))
-            .collect();
-        let eq_lo = eq_table(&anchor_point[..6]);
-        let mut combined_lanes = [BinExt::ZERO; 64];
-        for lane in 0..64usize {
-            let shares: Vec<BinExt> = (0..n).map(|i| seat_lanes[i][lane]).collect();
-            let lane_auth = net.authenticate(shares, rngs);
-            let (sf, mf) = match tamper {
-                TamperSpec::LaneEvalShare { culprit, lane: tl, delta } if tl == lane => {
-                    (Some((culprit, delta)), None)
-                }
-                TamperSpec::LaneEvalMac { culprit, lane: tl, delta } if tl == lane => {
-                    (None, Some((culprit, delta)))
-                }
-                _ => (None, None),
-            };
-            combined_lanes[lane] = net.open_and_verify(&lane_auth, sf, mf)?;
-        }
-        let anchor_value = combined_lanes
-            .iter()
-            .zip(&eq_lo)
-            .fold(BinExt::ZERO, |acc, (&su, &eu)| acc ^ (su * eu));
-
-        let claims = vec![(anchor_point.clone(), anchor_value)];
-        bind_co_prefix_pcs_stage(plan, &anchor_point, anchor_value, word_claim.as_ref(), &mut t_run)?;
-
-        t_run.absorb_ext(b"prfpcs/lanes", &combined_lanes);
-        if let Some(tel) = telemetry.as_deref_mut() {
-            tel.emitted_lane_evals += 1;
-        }
-        let lane_evals = vec![combined_lanes];
-
-        let eta = t_run.challenge_ext();
-        let alpha = t_run.challenge_ext();
-        let pows = powers_alpha(alpha);
-        let phi = PhiLut::new(&pows);
-        let eta_pows = vec![BinExt::ONE];
-        let cur_eta = eta;
-
-        let mut sigma = BinExt::ZERO;
-        for (k, &pk) in pows.iter().enumerate() {
-            let mut ck = 0u64;
-            for (u, &su) in combined_lanes.iter().enumerate() {
-                ck |= su.bit(k) << u;
-            }
-            sigma ^= pk.mul_gf64(GF2_64(ck));
-        }
-        if let Some(wc) = &word_claim {
-            sigma ^= cur_eta * wc.value;
-        }
-
-        // Authenticate every active row's `row_coeffs` under pairwise `BinExt` IT-MACs so ALL
-        // Stage-0 fold rounds and the Stage-1 hand-off inherit exact linear IT-MACs!
-        let mut w_rows = build_stage0_weights(
-            plan,
-            &claims,
-            &eta_pows,
-            &phi,
-            word_claim.as_ref().map(|wc| (wc, cur_eta)),
-        );
-        let mut row_slot: Vec<Option<usize>> = vec![None; total_rows];
-        for (r_idx, &u) in plan.active_rows().iter().enumerate() {
-            row_slot[u] = Some(r_idx);
-        }
-        let mut p_auth_rows: Vec<Option<AuthVec>> = (0..total_rows)
-            .map(|u| {
-                row_slot[u].map(|r_idx| {
-                    let per_seat: Vec<Vec<GF2_64>> =
-                        (0..n).map(|i| seat_states[i].row_coeffs()[r_idx].clone()).collect();
-                    AuthVec::authenticate_gf64_rows(&net, &per_seat, rngs)
-                })
-            })
-            .collect();
-
-        // Collaborative Stage-0 row-binding sumcheck (`f0` rounds) with per-round pairwise IT-MAC checks!
-        let mut claim = sigma;
-        let mut stage0_sumcheck = Vec::with_capacity(f0);
-        let mut r_row = Vec::with_capacity(f0);
-
-        for round in 0..f0 {
-            let pairs = 1usize << (f0 - 1 - round);
-            let mut c0_auth = net.zero();
-            let mut c2_auth = net.zero();
-            for u in 0..pairs {
-                let w0 = &w_rows[2 * u];
-                let w1 = &w_rows[2 * u + 1];
-                let wd: Vec<BinExt> = w0.iter().zip(w1).map(|(&a, &b)| a ^ b).collect();
-                match (&p_auth_rows[2 * u], &p_auth_rows[2 * u + 1]) {
-                    (None, None) => {}
-                    (Some(p0), None) => {
-                        c0_auth.add_assign(&p0.dot_public(w0));
-                        c2_auth.add_assign(&p0.dot_public(&wd));
-                    }
-                    (None, Some(p1)) => {
-                        c2_auth.add_assign(&p1.dot_public(&wd));
-                    }
-                    (Some(p0), Some(p1)) => {
-                        c0_auth.add_assign(&p0.dot_public(w0));
-                        let pd = AuthVec::xor_vecs(p0, p1);
-                        c2_auth.add_assign(&pd.dot_public(&wd));
-                    }
-                }
-            }
-
-            let (sf, mf) = match tamper {
-                TamperSpec::Stage0FoldRoundShare { round: tr, culprit, delta } if tr == round => {
-                    (Some((culprit, delta)), None)
-                }
-                TamperSpec::Stage0FoldRoundMac { round: tr, culprit, delta } if tr == round => {
-                    (None, Some((culprit, delta)))
-                }
-                _ => (None, None),
-            };
-            let c0 = net.open_and_verify(&c0_auth, sf, mf)?;
-            let c2 = net.open_and_verify(&c2_auth, None, None)?;
-
-            let msg = [c0, c2];
-            stage0_sumcheck.push(msg);
-            // Match `pcs.rs::sumcheck_challenge` bit-for-bit.
-            let c1 = claim ^ c2;
-            t_run.absorb_ext(b"binpcs/sumcheck", &msg);
-            if let Some(tel) = telemetry.as_deref_mut() {
-                tel.emitted_stage0_rounds += 1;
-            }
-            let r = t_run.challenge_ext();
-            claim = c0 ^ (r * (c1 ^ (r * c2)));
-            r_row.push(r);
-
-            let mut next_p = Vec::with_capacity(pairs);
-            let mut next_w = Vec::with_capacity(pairs);
-            for u in 0..pairs {
-                next_p.push(AuthVec::fold_pair(
-                    p_auth_rows[2 * u].as_ref(),
-                    p_auth_rows[2 * u + 1].as_ref(),
-                    r,
-                    n,
-                    rw,
-                ));
-                let w0 = &w_rows[2 * u];
-                let w1 = &w_rows[2 * u + 1];
-                let mut out_w = w0.clone();
-                let diff: Vec<BinExt> = w0.iter().zip(w1).map(|(&a, &b)| a ^ b).collect();
-                mul_add_slice(r, &diff, &mut out_w);
-                next_w.push(out_w);
-            }
-            p_auth_rows = next_p;
-            w_rows = next_w;
-        }
-
-        // Stage-1 hand-off: open the hiding-masked folded polynomial `p_cur = XOR_i p_cur_i` with
-        // pairwise IT-MAC verification on every coefficient!
-        let p_final_auth = p_auth_rows
-            .pop()
-            .flatten()
-            .unwrap_or_else(|| AuthVec::zero(n, rw));
-        let w_table = w_rows.pop().expect("single folded weight row");
-
-        let mut p_cur = Vec::with_capacity(rw);
-        for col in 0..rw {
-            let (sf, mf) = match tamper {
-                TamperSpec::Stage1HandOffShare { culprit, delta } if col == 0 => {
-                    (Some((culprit, delta)), None)
-                }
-                _ => (None, None),
-            };
-            p_cur.push(net.open_and_verify(&p_final_auth.get(col), sf, mf)?);
-        }
-        if let Some(tel) = telemetry.as_deref_mut() {
-            tel.emitted_stage1_handoffs += 1;
-        }
-
-        // Run shared Stage-1..S-1 BaseFold + PoW + correlated queries (single-source `pcs_prefix.rs`!).
-        let mut seat_base_fibers: Vec<Vec<GF2_64>> = (0..n).map(|_| Vec::new()).collect();
-        let mut seat_siblings: Vec<Vec<BinDigest>> = (0..n).map(|_| Vec::new()).collect();
-        let (inner, coins) = finish_stage1_from_folded(
-            plan,
-            eta,
-            alpha,
-            lane_evals,
-            stage0_sumcheck,
-            r_row,
-            claim,
-            p_cur,
-            w_table,
-            |q, out| {
-                // Emit XOR-combined fiber into `inner.openings[0]` and per-seat fibers into `seat_base_fibers`.
-                let mut combined = vec![GF2_64::ZERO; l_active];
-                for (i, st) in seat_states.iter().enumerate() {
-                    let f = st.stage0_fiber(q);
-                    seat_base_fibers[i].extend_from_slice(f);
-                    for (dst, &src) in combined.iter_mut().zip(f) {
-                        *dst ^= src;
-                    }
-                }
-                out.extend_from_slice(&combined);
-            },
-            |queries| {
-                for (i, st) in seat_states.iter().enumerate() {
-                    seat_siblings[i] = st.open_stage0_siblings(queries);
-                }
-                Vec::new()
-            },
+    // ----------------------------------------------------------------------------------------
+    // Phase 2: Optional per-round authenticated quadratic zero-check sumcheck.
+    // ----------------------------------------------------------------------------------------
+    let (quad_proof, quad_point) = if let Some(qb) = &stmt.quad_block {
+        let tau: Vec<BinExt> = (0..qb.log_len).map(|_| t_run.challenge_ext()).collect();
+        let (qp, pt) = prove_co_quad_sumcheck(
+            &net,
+            &tau,
+            &quad_a_shares,
+            &quad_b_shares,
+            &quad_c_shares,
+            &seat_masks,
+            rngs,
+            tamper,
+            telemetry.as_deref_mut(),
             &mut t_run,
         )?;
-        let seat_stage0: Vec<CoPrefixSeatStage0> = seat_base_fibers
-            .into_iter()
-            .zip(seat_siblings)
-            .map(|(base_fibers, siblings)| CoPrefixSeatStage0 { base_fibers, siblings })
-            .collect();
-        if let Some(tel) = telemetry.as_deref_mut() {
-            tel.emitted_fibers += coins.queries.len();
-        }
+        (Some(qp), Some(pt))
+    } else {
+        (None, None)
+    };
 
-        // Certify exact `GF(2^64)` general-position hiding BEFORE releasing proof!
-        if !plan.general_position_hiding(&claims, word_claim.as_ref(), &coins) {
-            continue;
-        }
+    // ----------------------------------------------------------------------------------------
+    // Phase 3: Batch all data-word constraints + draw hiding anchor point + open Split-Root
+    // PrefixBinPcs straightline with per-round pairwise IT-MAC checks!
+    // ----------------------------------------------------------------------------------------
+    let gamma = t_run.challenge_ext();
+    let word_claim = build_batched_word_claim(
+        stmt,
+        gamma,
+        match (&stmt.quad_block, &quad_proof, &quad_point) {
+            (Some(qb), Some(qp), Some(pt)) => {
+                Some((qb, pt.as_slice(), qp.a_eval, qp.b_eval, qp.c_eval, qp.sumcheck.mask_evals.as_slice()))
+            }
+            _ => None,
+        },
+    )?;
 
-        *t = t_run;
-        return Ok((
-            commitment,
-            CoPrefixProof {
-                anchor_value,
-                quad_sumcheck: quad_proof,
-                inner,
-                seat_stage0,
-            },
-        ));
+    let anchor_point: Vec<BinExt> = (0..plan.params().bit_vars).map(|_| t_run.challenge_ext()).collect();
+    let m = plan.row_word_vars();
+    let f0 = plan.f0();
+    let rw = plan.row_words();
+    let total_rows = plan.total_rows();
+    let l_active = plan.active_row_count();
+
+    // Sample joint straightline hiding blind by XORing fresh words across all `N` seat CSPRNGs.
+    let mut blind = HidingBlindProver::sample(plan, 1, &mut || {
+        rngs.iter_mut().fold(0u64, |acc, r| acc ^ r.next_u64())
+    });
+
+    // Compute per-seat `lane_evals` at `anchor_point` and authenticate all 64 lanes + `anchor_value`.
+    let seat_lanes: Vec<[BinExt; 64]> = seat_states
+        .iter()
+        .map(|st| prefix_lane_evals(plan, st.row_coeffs(), &anchor_point[6..6 + m], &anchor_point[6 + m..]))
+        .collect();
+    let eq_lo = eq_table(&anchor_point[..6]);
+    let mut combined_lanes = [BinExt::ZERO; 64];
+    for lane in 0..64usize {
+        let shares: Vec<BinExt> = (0..n).map(|i| seat_lanes[i][lane]).collect();
+        let lane_auth = net.authenticate(shares, rngs);
+        let (sf, mf) = match tamper {
+            TamperSpec::LaneEvalShare { culprit, lane: tl, delta } if tl == lane => {
+                (Some((culprit, delta)), None)
+            }
+            TamperSpec::LaneEvalMac { culprit, lane: tl, delta } if tl == lane => {
+                (None, Some((culprit, delta)))
+            }
+            _ => (None, None),
+        };
+        combined_lanes[lane] = net.open_and_verify(&lane_auth, sf, mf)?;
+    }
+    let anchor_value = combined_lanes
+        .iter()
+        .zip(&eq_lo)
+        .fold(BinExt::ZERO, |acc, (&su, &eu)| acc ^ (su * eu));
+
+    let claims = vec![(anchor_point.clone(), anchor_value)];
+    bind_co_prefix_pcs_stage(plan, &anchor_point, anchor_value, word_claim.as_ref(), &mut t_run)?;
+
+    let lane_mask = blind.lane_mask(0);
+    let mut blinded_lanes = combined_lanes;
+    for (dst, &m_u) in blinded_lanes.iter_mut().zip(&lane_mask) {
+        *dst ^= m_u;
+    }
+    blind.absorb_blinded_lanes(&claims, &[blinded_lanes], &mut t_run);
+    if let Some(tel) = telemetry.as_deref_mut() {
+        tel.emitted_lane_evals += 1;
+    }
+    let lane_evals = vec![blinded_lanes];
+
+    let eta = t_run.challenge_ext();
+    let alpha = t_run.challenge_ext();
+    let pows = powers_alpha(alpha);
+    let phi = PhiLut::new(&pows);
+    let eta_pows = vec![BinExt::ONE];
+    let cur_eta = eta;
+
+    let mut sigma = BinExt::ZERO;
+    for (k, &pk) in pows.iter().enumerate() {
+        let mut ck = 0u64;
+        for (u, &su) in blinded_lanes.iter().enumerate() {
+            ck |= su.bit(k) << u;
+        }
+        sigma ^= pk.mul_gf64(GF2_64(ck));
+    }
+    if let Some(wc) = &word_claim {
+        sigma ^= cur_eta * wc.value;
     }
 
-    Err(CoSnarkError::InsufficientHidingPadding)
+    // Authenticate every active row's `row_coeffs` under pairwise `BinExt` IT-MACs so ALL
+    // Stage-0 fold rounds and the Stage-1 hand-off inherit exact linear IT-MACs!
+    let mut w_rows = build_stage0_weights(
+        plan,
+        &claims,
+        &eta_pows,
+        &phi,
+        word_claim.as_ref().map(|wc| (wc, cur_eta)),
+    );
+    let mut row_slot: Vec<Option<usize>> = vec![None; total_rows];
+    for (r_idx, &u) in plan.active_rows().iter().enumerate() {
+        row_slot[u] = Some(r_idx);
+    }
+    let mut p_auth_rows: Vec<Option<AuthVec>> = (0..total_rows)
+        .map(|u| {
+            row_slot[u].map(|r_idx| {
+                let per_seat: Vec<Vec<GF2_64>> =
+                    (0..n).map(|i| seat_states[i].row_coeffs()[r_idx].clone()).collect();
+                AuthVec::authenticate_gf64_rows(&net, &per_seat, rngs)
+            })
+        })
+        .collect();
+
+    // Collaborative Stage-0 row-binding sumcheck (`f0` rounds) with per-round pairwise IT-MAC checks!
+    let mut claim = sigma;
+    let mut stage0_sumcheck = Vec::with_capacity(f0);
+    let mut r_row = Vec::with_capacity(f0);
+
+    for round in 0..f0 {
+        let pairs = 1usize << (f0 - 1 - round);
+        let mut c0_auth = net.zero();
+        let mut c2_auth = net.zero();
+        for u in 0..pairs {
+            let w0 = &w_rows[2 * u];
+            let w1 = &w_rows[2 * u + 1];
+            let wd: Vec<BinExt> = w0.iter().zip(w1).map(|(&a, &b)| a ^ b).collect();
+            match (&p_auth_rows[2 * u], &p_auth_rows[2 * u + 1]) {
+                (None, None) => {}
+                (Some(p0), None) => {
+                    c0_auth.add_assign(&p0.dot_public(w0));
+                    c2_auth.add_assign(&p0.dot_public(&wd));
+                }
+                (None, Some(p1)) => {
+                    c2_auth.add_assign(&p1.dot_public(&wd));
+                }
+                (Some(p0), Some(p1)) => {
+                    c0_auth.add_assign(&p0.dot_public(w0));
+                    let pd = AuthVec::xor_vecs(p0, p1);
+                    c2_auth.add_assign(&pd.dot_public(&wd));
+                }
+            }
+        }
+
+        let (sf, mf) = match tamper {
+            TamperSpec::Stage0FoldRoundShare { round: tr, culprit, delta } if tr == round => {
+                (Some((culprit, delta)), None)
+            }
+            TamperSpec::Stage0FoldRoundMac { round: tr, culprit, delta } if tr == round => {
+                (None, Some((culprit, delta)))
+            }
+            _ => (None, None),
+        };
+        let c0 = net.open_and_verify(&c0_auth, sf, mf)?;
+        let c2 = net.open_and_verify(&c2_auth, None, None)?;
+
+        let [mu0, mu2] = blind.stage0_round_mask(round);
+        let msg = [c0 ^ mu0, c2 ^ mu2];
+        stage0_sumcheck.push(msg);
+        // Match `pcs.rs::sumcheck_challenge` bit-for-bit.
+        let c1 = claim ^ msg[1];
+        t_run.absorb_ext(b"binpcs/sumcheck", &msg);
+        if let Some(tel) = telemetry.as_deref_mut() {
+            tel.emitted_stage0_rounds += 1;
+        }
+        let r = t_run.challenge_ext();
+        claim = msg[0] ^ (r * (c1 ^ (r * msg[1])));
+        r_row.push(r);
+
+        let mut next_p = Vec::with_capacity(pairs);
+        let mut next_w = Vec::with_capacity(pairs);
+        for u in 0..pairs {
+            next_p.push(AuthVec::fold_pair(
+                p_auth_rows[2 * u].as_ref(),
+                p_auth_rows[2 * u + 1].as_ref(),
+                r,
+                n,
+                rw,
+            ));
+            let w0 = &w_rows[2 * u];
+            let w1 = &w_rows[2 * u + 1];
+            let mut out_w = w0.clone();
+            let diff: Vec<BinExt> = w0.iter().zip(w1).map(|(&a, &b)| a ^ b).collect();
+            mul_add_slice(r, &diff, &mut out_w);
+            next_w.push(out_w);
+        }
+        p_auth_rows = next_p;
+        w_rows = next_w;
+    }
+
+    // Stage-1 hand-off: open the folded polynomial `p_cur = XOR_i p_cur_i` with pairwise IT-MAC
+    // verification on every coefficient before applying straightline Diamond masking!
+    let p_final_auth = p_auth_rows
+        .pop()
+        .flatten()
+        .unwrap_or_else(|| AuthVec::zero(n, rw));
+    let w_table = w_rows.pop().expect("single folded weight row");
+
+    let mut p_cur = Vec::with_capacity(rw);
+    for col in 0..rw {
+        let (sf, mf) = match tamper {
+            TamperSpec::Stage1HandOffShare { culprit, delta } if col == 0 => {
+                (Some((culprit, delta)), None)
+            }
+            _ => (None, None),
+        };
+        p_cur.push(net.open_and_verify(&p_final_auth.get(col), sf, mf)?);
+    }
+    if let Some(tel) = telemetry.as_deref_mut() {
+        tel.emitted_stage1_handoffs += 1;
+    }
+
+    // Run straightline Diamond Stage-1..S-1 BaseFold + PoW + correlated queries!
+    let mut seat_base_fibers: Vec<Vec<GF2_64>> = (0..n).map(|_| Vec::new()).collect();
+    let mut seat_siblings: Vec<Vec<BinDigest>> = (0..n).map(|_| Vec::new()).collect();
+    let (inner, coins) = blind.finish_stage1(
+        plan,
+        eta,
+        alpha,
+        &eta_pows,
+        &pows,
+        lane_evals,
+        stage0_sumcheck,
+        r_row,
+        claim,
+        p_cur,
+        w_table,
+        |q, out| {
+            let mut combined = vec![GF2_64::ZERO; l_active];
+            for (i, st) in seat_states.iter().enumerate() {
+                let f = st.stage0_fiber(q);
+                seat_base_fibers[i].extend_from_slice(f);
+                for (dst, &src) in combined.iter_mut().zip(f) {
+                    *dst ^= src;
+                }
+            }
+            out.extend_from_slice(&combined);
+        },
+        |queries| {
+            for (i, st) in seat_states.iter().enumerate() {
+                seat_siblings[i] = st.open_stage0_siblings(queries);
+            }
+            Vec::new()
+        },
+        &mut t_run,
+    )?;
+    let seat_stage0: Vec<CoPrefixSeatStage0> = seat_base_fibers
+        .into_iter()
+        .zip(seat_siblings)
+        .map(|(base_fibers, siblings)| CoPrefixSeatStage0 { base_fibers, siblings })
+        .collect();
+    if let Some(tel) = telemetry.as_deref_mut() {
+        tel.emitted_fibers += coins.queries.len();
+    }
+
+    *t = t_run;
+    Ok((
+        commitment,
+        CoPrefixProof {
+            anchor_value,
+            quad_sumcheck: quad_proof,
+            inner,
+            seat_stage0,
+        },
+    ))
 }
 
 /// Stateless single public verifier for [`CoPrefixProof`] (`0`-of-`N` `Qrom128` soundness).
@@ -3837,6 +3839,16 @@ mod tests {
         struct DummyAccelState;
         impl AcceleratedPrefixProverState for DummyAccelState {
             fn open_after_bind(
+                &self,
+                _plan: &PrefixBinPcs,
+                _claims: &[(Vec<BinExt>, BinExt)],
+                _words: Option<&WordClaim>,
+                _t: &mut BinTranscript,
+            ) -> Result<(PrefixBinPcsProof, PrefixOpeningCoins), BinPcsError> {
+                Err(BinPcsError::Shape)
+            }
+
+            fn open_hiding_after_bind(
                 &self,
                 _plan: &PrefixBinPcs,
                 _claims: &[(Vec<BinExt>, BinExt)],
