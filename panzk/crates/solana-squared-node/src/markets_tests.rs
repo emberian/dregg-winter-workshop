@@ -466,6 +466,7 @@ fn the_guide_has_the_fields_of_every_act() {
     let ticked = |s: &str| s.split('`').skip(1).step_by(2).map(str::to_owned).collect::<Vec<_>>();
     // A value of a field's kind, by its name.
     let value = |act: &str, f: &str| match (act, f) {
+        ("root_book_settle", "orders") => json!([{"signer_pubkey_hex":"00","lots":[1]}]),
         ("root_book_order", "lots" | "good_amounts") => json!([1]),
         ("root_book_order", "good_salts_hex") => json!(["00"]),
         (_, "salt") => json!([1, 2, 3, 4]),

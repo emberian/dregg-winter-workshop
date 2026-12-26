@@ -22,9 +22,14 @@
 #[path = "cohort_genesis.rs"]
 pub(crate) mod cohort;
 pub mod gauge;
+pub mod funded;
 pub mod ranges;
 #[cfg(test)]
 mod gauge_tests;
+
+#[cfg(all(test, feature = "litesvm-backend"))]
+#[path = "markets/venue_conformance.rs"]
+mod venue_conformance;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
@@ -426,7 +431,7 @@ pub struct Resolved {
 }
 
 // Bound the work each receiver repeats when it clears the queued orders.
-const MAX_ROOT_ORDERS: usize = 64;
+const MAX_ROOT_ORDERS: usize = panzk_zkvm::solana_squared::blind_combinatorial::funded::MAX_ORDERS;
 const MAX_ROOT_SEARCH: usize = 4_096;
 
 /// A public order for indicative clearing. Its openings describe hypothetical notes.
@@ -484,6 +489,8 @@ impl RootBookOrderRecord {
 /// Most recent verified `RootSystemFlowBook` combinatorial clearing batch.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RootBookClearingRecord {
+    #[serde(default)]
+    pub funded: bool,
     pub seq: u64,
     pub orders: usize,
     pub prices_num: Vec<u64>,
@@ -640,7 +647,8 @@ impl Markets {
         }
         w.opt(self.root_last.as_ref(), |w, r| {
             w.u64(r.seq);
-            w.u64(r.orders as u64);
+            // The high bit is clear in every earlier indicative record.
+            w.u64(r.orders as u64 | (u64::from(r.funded) << 63));
             w.u64_slice(&r.prices_num);
             w.u64(r.prices_denom);
             w.u64_slice(&r.fills);
@@ -716,8 +724,9 @@ impl Markets {
             .collect::<Option<_>>()?;
         let root_last = if !has_orders { None } else {
             r.opt(|r| {
+                let (seq, word) = (r.u64()?, r.u64()?);
                 let rec = RootBookClearingRecord {
-                    seq: r.u64()?, orders: usize::try_from(r.u64()?).ok()?, prices_num: r.u64_vec(8)?,
+                    seq, funded: word >> 63 == 1, orders: usize::try_from(word & (u64::MAX >> 1)).ok()?, prices_num: r.u64_vec(8)?,
                     prices_denom: r.u64()?, fills: r.u64_vec(256)?,
                 };
                 ((1..=MAX_ROOT_ORDERS).contains(&rec.orders) && rec.prices_denom != 0 && rec.prices_num.len() == e.root_book.goods()
@@ -1055,6 +1064,12 @@ pub fn write_proof(w: &mut BinWriter, p: &Proof) -> bool {
             b.root(&escrow.cover);
             b.u64(escrow.posted);
         }
+        Proof::RootFill(fill) => {
+            b.u8(15);
+            b.u16(fill.count);
+            b.fixed(&fill.signer);
+            b.fixed(&fill.signature);
+        }
         Proof::OwingPort(cell) => {
             b.u8(13);
             b.root(&cell.home);
@@ -1125,6 +1140,9 @@ fn read_one(r: &mut BinReader<'_>) -> Option<Proof> {
         7 => Proof::ClmmRange(Box::new(ranges::read_leg(r)?)),
         8 => Proof::ScoringDealer(Box::new(ScoringDealerLeg::from_bytes(r.slice(MOST)?)?)),
         9 => Proof::DarkLadder(Box::new(DarkLadderLeg::from_bytes(r.slice(MOST)?)?)),
+        15 => Proof::RootFill(Box::new(panzk_zkvm::solana_squared::blind_combinatorial::funded::RootFill {
+            count: r.u16()?, signer: r.fixed()?, signature: r.fixed()?,
+        })),
         // Early partial releases shared tag 13 with OwingPort. A framed
         // cell is exactly two roots and one word. A cover alone is longer.
         13 if r.0.len() == 32 + 8 + 32 => Proof::OwingPort(Box::new(panzk_zkvm::solana_squared::step::OwingPort {
@@ -1246,6 +1264,8 @@ pub enum MarketAct {
         #[serde(default)]
         search_budget: Option<usize>,
     },
+    /// All owners authorize this complete, funded batch in the quoted slot.
+    RootBookSettle { orders: Vec<funded::Order>, scale: u64, search_budget: usize, signatures: Vec<String> },
     /// Something with a market of claims.
     Claims { of: claims::Act },
 }
@@ -1280,6 +1300,9 @@ pub fn touches(env: &Env, a: &MarketAct) -> Vec<Root> {
         | MarketAct::DarkLadderTapOut { owner_key, .. }
         | MarketAct::DarkLadderSweep { owner_key, .. } => vec![*owner_key],
         MarketAct::Claims { of } => claims::touches(of),
+        MarketAct::RootBookSettle { orders, .. } => orders.iter().filter_map(|o| signer(&o.signer_pubkey_hex))
+            .flat_map(|s| std::iter::once(holding(&s, 0)).chain(env.markets.iter().flat_map(|e| &e.goods).map(move |g| holding(&s, g.asset))))
+            .collect(),
         MarketAct::BurnRange { .. } | MarketAct::Call {} | MarketAct::Basket { note: Some(_), .. } | MarketAct::RootBookOrder { .. } | MarketAct::RootBookClear { .. } => vec![],
         MarketAct::Basket { signer_pubkey_hex: s, sell, basket, .. } => {
             let goods = env.markets.as_ref().and_then(|m| m.goods.get(usize::from(basket[0])..=usize::from(basket[1]))).unwrap_or_default();
@@ -1578,7 +1601,7 @@ impl Work {
                 if lamports_delta > 0 && max_quote.is_some_and(|cap| lamports_delta as u64 > cap) {
                     return Err("dark ladder sweep quote exceeds max_quote".into());
                 }
-                if lamports_delta < 0 && min_quote.is_some_and(|floor| (-lamports_delta) as u64 > 0 && ((-lamports_delta) as u64) < floor) {
+                if *delta_lots < 0 && min_quote.is_some_and(|floor| -lamports_delta < i128::from(floor)) {
                     return Err("dark ladder sweep payout below min_quote".into());
                 }
                 let l_d = i64::try_from(lamports_delta).ok().filter(|n| n.unsigned_abs() < LIMIT).ok_or("an amount")?;
@@ -1640,77 +1663,18 @@ impl Work {
                 if m.root_orders.is_empty() {
                     return Err("no root-book orders queued to clear".into());
                 }
-                let clear_scale = scale.unwrap_or(100);
-                if clear_scale == 0 {
-                    return Err("root book price scale must be positive".into());
-                }
-                let budget = search_budget.unwrap_or(MAX_ROOT_SEARCH);
-                if !(1..=MAX_ROOT_SEARCH).contains(&budget) {
-                    return Err("root book search budget must be between 1 and 4096".into());
-                }
-                let seed = env.seed(b"root-book", &[&self.state.ledger.commitment(), &self.state.seq.to_le_bytes()]);
-                let deal = FlowKeyDeal::deal_seeded(seed, 3, 2, self.state.seq, 0).map_err(|err| format!("root book key deal: {err:?}"))?;
-                let key = &deal.epoch_key;
-                let mut admitted = Vec::with_capacity(m.root_orders.len());
-                let mut live_escrows = BTreeSet::new();
-                let mut openings = Vec::with_capacity(m.root_orders.len());
-                for (idx, o) in m.root_orders.iter().enumerate() {
-                    let (cash_note, good_notes) = o.notes(&e.root_book)?;
-                    live_escrows.extend(o.commitments());
-                    let coins = env.seed(b"root-order", &[&seed, &(idx as u64).to_le_bytes()]);
-                    let (ct, witness) = e
-                        .root_book
-                        .encrypt(key, &o.lots, cash_note, good_notes.clone(), &coins)
-                        .map_err(|err| format!("root book encrypt {idx}: {err:?}"))?;
-                    let ord = e.root_book.admit(key, ct, &witness).map_err(|err| format!("root book admit {idx}: {err:?}"))?;
-                    admitted.push(ord);
-                    let mut output_salts = Vec::with_capacity(1 + e.root_book.goods());
-                    for k in 0..(1 + e.root_book.goods()) {
-                        let s = env.seed(b"root-out", &[&seed, &(idx as u64).to_le_bytes(), &(k as u64).to_le_bytes()]);
-                        output_salts.push(s[..24].try_into().expect("24 bytes"));
-                    }
-                    openings.push(RootOrderSettlementOpening {
-                        owner: o.owner,
-                        lots: o.lots.clone(),
-                        cash_escrow: cash_note,
-                        good_escrows: good_notes,
-                        output_salts,
-                    });
-                }
-                let batch = e.root_book.batch(key, admitted, &live_escrows).map_err(|err| format!("root book batch: {err:?}"))?;
-                let shares: Vec<_> = deal
-                    .seat_secrets
-                    .iter()
-                    .map(|s| s.partial_decrypt(batch.aggregate(), self.state.seq))
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(|err| format!("root book share: {err:?}"))?;
-                let (price, fills) = e.root_book.clear(key, &batch, self.state.seq, &shares, clear_scale, budget)?;
-                e.root_book
-                    .verify_clearing(key, &batch, self.state.seq, &shares, clear_scale, &price, &fills)
-                    .map_err(|err| format!("root book verify clearing: {err:?}"))?;
-                let outputs = e
-                    .root_book
-                    .verify_settlement_escrows(&batch, &price, &fills, &openings)
-                    .map_err(|err| format!("root book settlement escrows: {err:?}"))?;
-                let order_count = m.root_orders.len();
+                let (rec, outputs) = funded::solve(env, e, &m.root_orders, self.state.seq, scale.unwrap_or(100),
+                    search_budget.unwrap_or(MAX_ROOT_SEARCH), false)?;
                 m.root_orders.clear();
-                let rec = RootBookClearingRecord {
-                    seq: self.state.seq,
-                    orders: order_count,
-                    prices_num: price.num.clone(),
-                    prices_denom: price.denom,
-                    fills: fills.clone(),
-                };
-                m.root_last = Some(rec.clone());
-                json!({
-                    "indicative": true,
-                    "seq": dec(rec.seq),
-                    "orders": rec.orders,
-                    "pricesNum": rec.prices_num.iter().map(|n| dec(*n)).collect::<Vec<_>>(),
-                    "pricesDenom": dec(rec.prices_denom),
-                    "fills": rec.fills.iter().map(|n| dec(*n)).collect::<Vec<_>>(),
-                    "outputNotes": outputs.iter().map(Vec::len).sum::<usize>(),
-                })
+                let result = funded::summary(&rec, outputs.len() * (e.root_book.goods() + 1));
+                m.root_last = Some(rec);
+                result
+            }
+            MarketAct::RootBookSettle { orders, scale, search_budget, signatures } => {
+                let plan = funded::plan(env, e, self.batch.ledger(), self.slot(), self.state.seq, orders, *scale, *search_budget)?;
+                let result = plan.view(true);
+                m.root_last = Some(plan.settle(self, signatures)?);
+                result
             }
             MarketAct::Claims { of } => self.claims(env, e, &mut m, of)?,
         };
@@ -2206,14 +2170,20 @@ pub fn view(env: &Env, state: &crate::book::DeskState) -> Value {
         },
         "polytopeCovers": m.polytope_covers.iter().map(claims::PolytopeCoverRecord::view).collect::<Vec<_>>(),
         "rootBook": {
-            "indicative": true,
+            "indicative": m.root_last.as_ref().is_none_or(|r| !r.funded),
+            "queueIndicative": true,
             "venue": hex::encode(e.root_book.venue()),
             "cash": hex::encode(e.root_book.cash()),
             "assets": e.root_book.assets().iter().map(hex::encode).collect::<Vec<_>>(),
             "channels": e.root_book.channels().len(),
+            "settlement": "root_book_settle",
+            "schedule": e.root_book.channels().iter().map(|c| json!({
+                "source": c.source, "target": c.target, "marginal": c.marginal,
+            })).collect::<Vec<_>>(),
             "tiers": e.root_book.tiers(),
             "queuedOrders": m.root_orders.len(),
             "lastClear": m.root_last.as_ref().map(|r| json!({
+                "indicative": !r.funded,
                 "seq": dec(r.seq),
                 "orders": r.orders,
                 "pricesNum": r.prices_num.iter().map(|n| dec(*n)).collect::<Vec<_>>(),
@@ -2257,6 +2227,8 @@ pub enum MarketQuote {
     DarkLadder { delta_lots: i64 },
     /// Quote required cash + source-good `DrgPool5Note` escrow terms for a root-system combinatorial order.
     RootBook { lots: Vec<u64> },
+    /// Verified next-slot settlement and the common signing message.
+    RootBookSettle { orders: Vec<funded::Order>, scale: u64, search_budget: usize },
     /// Solve cross-market `PolytopeMarginCert` over live claims markets (and optionally prove `bands4.slbc`).
     PortfolioMargin {
         markets: Vec<Root>,
@@ -2319,10 +2291,13 @@ pub fn quote(env: &Env, state: &crate::book::DeskState, q: &MarketQuote) -> Resu
         MarketQuote::AutopoieticVenue { address, position, tip, opening } =>
             gauge::quote(env, m, &state.ledger, address, position.as_ref(), tip.as_ref(), *opening),
         MarketQuote::DarkLadder { delta_lots } => {
-            let mut sim = m.dark_ladder.clone();
-            let buy = (*delta_lots).max(0) as u64;
-            let sell = (*delta_lots).min(0).unsigned_abs();
-            let res = sim.clear_against_net_demand(buy, sell).map_err(|e| format!("dark ladder quote: {e:?}"))?;
+            let (sim, cash, tokens, clear) = DarkLadderLeg {
+                key: e.dark_ladder_key, before: m.dark_ladder.clone(),
+                action: DarkLadderMove::Sweep { delta_lots: *delta_lots }, signature: None,
+            }.step()?;
+            signed(cash.unsigned_abs().try_into().map_err(|_| "an amount")?)?;
+            signed(tokens.unsigned_abs().try_into().map_err(|_| "an amount")?)?;
+            let res = clear.ok_or("dark ladder sweep produced no result")?;
             Ok(json!({
                 "cursorBefore": res.cursor_before,
                 "cursorAfter": res.cursor_after,
@@ -2334,6 +2309,11 @@ pub fn quote(env: &Env, state: &crate::book::DeskState, q: &MarketQuote) -> Resu
                 "certValid": res.cert.verify(&sim.book),
                 "current": dark_ladder_view(e, &m.dark_ladder, m.dark_ladder_last.as_ref()),
             }))
+        }
+        MarketQuote::RootBookSettle { orders, scale, search_budget } => {
+            let slot = state.ledger.slot.checked_add(1).ok_or("slot overflow")?;
+            let seq = state.seq;
+            Ok(funded::plan(env, e, &state.ledger, slot, seq, orders, *scale, *search_budget)?.quote())
         }
         MarketQuote::RootBook { lots } => {
             let terms = e.root_book.escrow_terms(lots).map_err(|err| format!("root book quote: {err:?}"))?;

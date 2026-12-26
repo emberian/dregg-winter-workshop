@@ -1303,4 +1303,54 @@ fn seeded_market_http_gauge_and_bounties() {
     assert_eq!(again["autopoieticVenues"][0], *v);
     assert_eq!(again["polytopeCovers"], markets["polytopeCovers"]);
     assert_eq!(house_account(), paid);
+
+    let submit = |body: Value| {
+        let (seq, _) = n.still();
+        n.post("/market", &body).unwrap();
+        until("the market action to settle", || (n.see().seq > seq).then_some(()));
+        n.still();
+    };
+    n.still();
+    let key = n.key("house.key");
+    let opening = n.post("/markets/quote", &json!({
+        "venue": "autopoietic_venue", "address": v["address"], "opening": true
+    })).unwrap();
+    let mut of = json!({
+        "do": "autopoietic_venue", "leg_hex": opening["opening"], "salt": n.salt(), "fee": 5000,
+        "payer": {"account": {"signer_pubkey_hex": hex::encode(addr(&key)), "signature_hex": ""}}
+    });
+    let signing = n.post("/markets/quote", &json!({"venue": "bearer_trade", "of": of})).unwrap();
+    assert_eq!(signing["slot"], opening["quoteSlot"]);
+    of["payer"]["account"]["signature_hex"] = json!(hex::encode(key.sign(&unhex(&signing["message_hex"])).to_bytes()));
+    submit(json!({"act": "claims", "of": of}));
+    assert_eq!(get("/markets")["autopoieticVenues"][0]["lastSlot"], opening["quoteSlot"]);
+
+    let buyer = SigningKey::from_bytes(&[87; 32]);
+    n.open_account(&buyer);
+    n.act(|slot| n.transfer(n.salt(), &key, To::Account(&buyer), 1_000_000, None, slot));
+    let book = &markets["rootBook"];
+    let mut bid = vec![0u64; (num(&book["channels"]) * num(&book["tiers"])) as usize];
+    let mut ask = bid.clone();
+    bid[0] = 2;
+    ask[num(&book["tiers"]) as usize] = 2;
+    let orders = json!([
+        {"signer_pubkey_hex": hex::encode(addr(&buyer)), "lots": bid},
+        {"signer_pubkey_hex": hex::encode(addr(&key)), "lots": ask}
+    ]);
+    let quote = n.post("/markets/quote", &json!({
+        "venue": "root_book_settle", "orders": orders, "scale": 100, "search_budget": 4096
+    })).unwrap();
+    let sign = |k: &SigningKey| hex::encode(k.sign(&unhex(&quote["message_hex"])).to_bytes());
+    submit(json!({
+        "act": "root_book_settle", "orders": orders, "scale": 100, "search_budget": 4096,
+        "signatures": [sign(&buyer), sign(&key)]
+    }));
+    let settled = &get("/markets")["rootBook"]["lastClear"];
+    assert_eq!(settled["indicative"], false);
+    assert_eq!(settled["fills"], quote["fills"]);
+    let good = num(&markets["hall"]["market"]["goods"][0]["asset"]);
+    let wallet = solana_squared_node::markets::holding(&addr(&buyer), good);
+    assert_eq!(n.shown(&wallet).holds(good), 2);
+    let price = num(&settled["pricesNum"][0]);
+    assert_eq!(n.shown(&account_of(&buyer)).lamports, 1_000_000 - 2 * price / num(&settled["pricesDenom"]));
 }
