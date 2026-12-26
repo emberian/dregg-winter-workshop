@@ -566,3 +566,149 @@ fn any_bundles_clear_without_a_venue() {
     }
     assert!(sold > 50 && back > 50, "{sold} bundles sold, {back} lots back");
 }
+
+fn tiered(m: &Market, who: u8, basket: (u8, u8), sell: bool, tiers: &[(u32, u64)]) -> TieredTerms {
+    TieredTerms { market: m.id(), batch: 0, owner: [who; 32], sell, basket, tiers: tiers.to_vec(), salt: [who; 32] }
+}
+
+fn tiered_deposit(m: &Market, t: &TieredTerms) -> Deposit {
+    let (asset, span, amount) = m.collateral_tiered(t).unwrap();
+    Deposit { batch: t.batch, asset, span, amount, owner: t.owner, tag: t.tag(), salt: [t.owner[0] ^ 2; 24] }
+}
+
+impl Held {
+    fn resolve_tiered(&mut self, now: u64, r: &TieredResolution) -> Result<(), ClearingError> {
+        let before = self.s.clone();
+        match self.s.resolve_tiered(&self.m, now, r) {
+            Ok(cross) => cross.iter().for_each(|(a, n)| *self.port.entry(*a).or_default() += *n as i128),
+            Err(e) => {
+                assert_eq!(self.s, before);
+                return Err(e);
+            }
+        }
+        self.even();
+        Ok(())
+    }
+}
+
+/// A buyer who pays 9 for each of two lots and 4 for each of three more, and a seller who keeps two of five lots unless they bring 6.
+#[test]
+fn an_order_of_two_steps_pays_the_price_and_has_the_rest_of_its_budget_back() {
+    let m = Market { facility: None, ..two_goods() };
+    let mut h = Held::new(m.clone());
+    let buyer = tiered(&m, 1, (0, 0), false, &[(9, 2), (4, 3)]);
+    let seller = tiered(&m, 2, (0, 0), true, &[(6, 2), (3, 3)]);
+    assert_eq!((m.collateral_tiered(&buyer), m.collateral_tiered(&seller)), (Ok((MONEY, 1, 30)), Ok((20, 1, 25))));
+    let names = [&buyer, &seller].map(|t| h.pay_in(1, tiered_deposit(&m, t)));
+    let idle = h.pay_in(1, tiered_deposit(&m, &tiered(&m, 3, (1, 1), false, &[(5, 1)])));
+    let opened = BTreeMap::from([(names[0], buyer.clone()), (names[1], seller.clone())]);
+
+    // Three lots are offered at 3 and wanted at 4; at 4 the third of them is as good to the buyer as none.
+    let r = h.s.clear_tiered(&m, 0, &opened).unwrap();
+    let fill = |r: &TieredResolution, n: &Hash| r.listed.iter().find(|l| l.deposit == *n).unwrap().fill;
+    assert_eq!((r.prices[0], fill(&r, &names[0]), fill(&r, &names[1])), (4, 3, 2));
+
+    // Refused, and the state as it was: outside the window, other fills, other prices, steps the deposit does not name.
+    let but = |f: &dyn Fn(&mut TieredResolution)| {
+        let mut r = r.clone();
+        f(&mut r);
+        r
+    };
+    assert_eq!(h.resolve_tiered(99, &r), Err(ClearingError::OutsideWindow));
+    assert_eq!(h.resolve_tiered(200, &r), Err(ClearingError::OutsideWindow));
+    let steps = but(&|r| r.listed.iter_mut().for_each(|l| l.terms.tiers[0].0 += 1));
+    assert_eq!(h.resolve_tiered(100, &steps), Err(ClearingError::InvalidNoteOpening));
+    for bad in [
+        but(&|r| r.listed[0].fill += 1),
+        but(&|r| r.prices[0] += 1),
+        but(&|r| r.prices.truncate(1)),
+        but(&|r| r.listed.swap(0, 1)),
+        but(&|r| r.left[0] = 1),
+    ] {
+        assert!(h.resolve_tiered(100, &bad).is_err());
+        assert_ne!(bad.digest(&m.id()), r.digest(&m.id()));
+    }
+    // That the prices are the least is a proof beside what is signed.
+    assert!(h.resolve_tiered(100, &but(&|r| r.least.clear())).is_err());
+
+    // Somebody who is shown a part of the state comes to the same.
+    let before = h.s.clone();
+    h.resolve_tiered(100, &r).unwrap();
+    let mut part = State::from_bytes(&m, &before.part(&[], &h.s).to_bytes()).unwrap();
+    part.resolve_tiered(&m, 100, &r).unwrap();
+    assert_eq!(part.committed(), h.s.committed());
+
+    assert_eq!(h.leave(100, &names[0]).unwrap(), [(MONEY, 30 - 3 * 4), (20, 15)]);
+    assert_eq!(h.leave(100, &names[1]).unwrap(), [(MONEY, 12), (20, 10)]);
+    assert_eq!(h.leave(100, &idle).unwrap(), [(MONEY, 5)]);
+    assert!(h.s.entries().next().is_none() && h.port.values().all(|n| *n == 0));
+}
+
+#[test]
+fn steps_that_rise_or_are_too_many_back_nothing() {
+    let m = two_goods();
+    let of = |tiers: &[(u32, u64)]| m.collateral_tiered(&tiered(&m, 1, (0, 0), false, tiers));
+    assert_eq!(of(&[(3, 1), (4, 1)]), Err(ClearingError::NonConcaveValuation));
+    assert_eq!(of(&[]), Err(ClearingError::InvalidEncoding));
+    assert_eq!(of(&[(3, 0)]), Err(ClearingError::InvalidEncoding));
+    assert_eq!(of(&[(51, 1)]), Err(ClearingError::InvalidEncoding));
+    assert_eq!(of(&[(3, m.shape.max_quantity()), (2, 1)]), Err(ClearingError::InvalidEncoding));
+    let t = tiered(&m, 1, (0, 0), false, &[(9, 2), (4, 3)]);
+    let d = tiered_deposit(&m, &t);
+    assert_eq!(m.backs_tiered(&d, &t), Ok(()));
+    assert_eq!(m.backs_tiered(&Deposit { amount: d.amount - 1, ..d }, &t), Err(ClearingError::CollateralMismatch));
+    // The same lots at the same cost in other steps are another order.
+    let other = TieredTerms { tiers: vec![(6, 5)], ..t };
+    assert_eq!(m.collateral_tiered(&other).unwrap().2, d.amount);
+    assert_eq!(m.backs_tiered(&d, &other), Err(ClearingError::InvalidNoteOpening));
+}
+
+/// Batches of random schedules: what the account holds is what its deposits may take out at every step, no lot trades past its own limit,
+/// and all that came goes out again. A batch of orders of one step has the prices it has as [`Terms`].
+#[test]
+fn random_schedules_pay_out_what_they_hold() {
+    let mut rng = Rng(11);
+    let (mut traded, mut split) = (0, 0);
+    for round in 0..200u64 {
+        let k = 1 + rng.below(5);
+        let facility = (rng.below(3) != 0).then(|| VenueSetFacility { set_price: rng.below(30 * k + 1) as i64, max_sets: rng.below(20) });
+        let m = Market { goods: (20..20 + k).collect(), facility, ..two_goods() };
+        let mut h = Held::new(m.clone());
+        let (mut opened, mut plain, mut twin) = (BTreeMap::new(), BTreeMap::new(), State::default());
+        let steps = 1 + rng.below(3);
+        for who in 0..1 + rng.below(16) as u8 {
+            let (a, b, sell) = (rng.below(k) as u8, rng.below(k) as u8, rng.below(2) == 0);
+            let mut tiers: Vec<(u32, u64)> = (0..steps).map(|_| (1 + rng.below(50) as u32, 1 + rng.below(12))).collect();
+            tiers.sort_by_key(|t| std::cmp::Reverse(t.0));
+            let t = tiered(&m, who, (a.min(b), a.max(b)), sell, &tiers);
+            if steps == 1 {
+                let t = terms(&m, who, t.basket, sell, u64::from(tiers[0].0), tiers[0].1);
+                plain.insert(twin.pay_in(&m, 1, deposit(&t, m.collateral(&t).unwrap()), None).unwrap(), t);
+            }
+            opened.insert(h.pay_in(1, tiered_deposit(&m, &t)), t);
+        }
+        let r = h.s.clear_tiered(&m, 0, &opened).unwrap();
+        if steps == 1 {
+            let p = twin.clear(&m, 0, &plain).unwrap();
+            assert_eq!(p.prices, r.prices);
+        }
+        h.resolve_tiered(100, &r).unwrap_or_else(|e| panic!("round {round}: {e:?}"));
+        for l in &r.listed {
+            let price: i64 = r.prices[l.terms.basket.0 as usize..=l.terms.basket.1 as usize].iter().sum();
+            let mut before = 0;
+            for &(limit, lots) in &l.terms.tiers {
+                assert!(l.fill <= before || price <= i64::from(limit));
+                before += lots;
+                assert!(l.fill >= before || price >= i64::from(limit));
+            }
+            traded += u32::from(!l.terms.sell && l.fill != 0);
+            split += u32::from(l.fill > l.terms.tiers[0].1 && l.fill < before);
+        }
+        let names: Vec<Hash> = h.s.entries().map(|(n, _)| *n).collect();
+        names.iter().for_each(|n| {
+            h.leave(100, n).unwrap();
+        });
+        assert!(h.s.entries().next().is_none() && h.port.values().all(|n| *n == 0));
+    }
+    assert!(traded > 100 && split > 50, "{traded} {split}");
+}

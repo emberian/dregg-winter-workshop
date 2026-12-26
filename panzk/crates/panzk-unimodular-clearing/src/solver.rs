@@ -23,9 +23,14 @@
 //! the `O(M + K)` certificate verifier before it is returned.
 
 use crate::ClearingError;
+use crate::no_starvation::{
+    NoStarveCert, NoStarveVerdict, SequencedOrder, Side, Window, check_no_starve_kkt_cert,
+    solve_no_starve_clearing,
+};
 use crate::unimodular::{
-    DualOrderWitness, OrderSide, TightArc, UnimodularOrder, VenueSetFacility, VerifiedEquilibrium,
-    WalrasianCertificate, verify_least_prefix_witness, verify_walrasian_certificate,
+    BasketShape, DualOrderWitness, OrderSide, TightArc, UnimodularOrder, ValuationTier,
+    VenueSetFacility, VerifiedEquilibrium, WalrasianCertificate, verify_least_prefix_witness,
+    verify_walrasian_certificate,
 };
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
@@ -632,10 +637,206 @@ pub fn solve_unimodular_equilibrium(
     })
 }
 
+/// Lift an aggregated tick-indexed excess-demand schedule (`buy_demand_by_tick`,
+/// `sell_supply_by_tick`, non-decreasing non-negative `tick_prices`) into exact multi-tier
+/// piecewise-concave [`UnimodularOrder`]s on `basket`.
+///
+/// Buyers and sellers each become one multi-tier concave order with tiers ordered from highest
+/// tick price downward (so marginal utility / seller reservation utility is non-increasing).
+pub fn orders_from_excess_demand_ticks(
+    buy_demand_by_tick: &[u64],
+    sell_supply_by_tick: &[u64],
+    tick_prices: &[i64],
+    basket: BasketShape,
+) -> Result<Vec<UnimodularOrder>, ClearingError> {
+    if buy_demand_by_tick.len() != sell_supply_by_tick.len()
+        || buy_demand_by_tick.len() != tick_prices.len()
+        || tick_prices.is_empty()
+    {
+        return Err(ClearingError::InvalidDimensions);
+    }
+    if tick_prices.iter().any(|&p| p < 0) || tick_prices.windows(2).any(|w| w[0] > w[1]) {
+        return Err(ClearingError::NonConcaveValuation);
+    }
+
+    let mut buy_tiers = Vec::new();
+    let mut sell_tiers = Vec::new();
+    for idx in (0..tick_prices.len()).rev() {
+        let price = tick_prices[idx];
+        let b_qty = buy_demand_by_tick[idx];
+        if b_qty > 0 {
+            buy_tiers.push(ValuationTier {
+                limit_price: price,
+                lots: b_qty,
+            });
+        }
+        let s_qty = sell_supply_by_tick[idx];
+        if s_qty > 0 {
+            sell_tiers.push(ValuationTier {
+                limit_price: price,
+                lots: s_qty,
+            });
+        }
+    }
+
+    let mut orders = Vec::new();
+    if !buy_tiers.is_empty() {
+        orders.push(UnimodularOrder::concave(basket, OrderSide::Buy, buy_tiers)?);
+    }
+    if !sell_tiers.is_empty() {
+        orders.push(UnimodularOrder::concave(basket, OrderSide::Sell, sell_tiers)?);
+    }
+    Ok(orders)
+}
+
+/// Clear a tick-indexed excess-demand schedule (such as `panzk-zkvm`'s `AggregateExcessDemand`)
+/// directly through [`solve_unimodular_equilibrium`], returning a verified least-prefix
+/// Walrasian equilibrium certificate.
+pub fn solve_excess_demand_ticks(
+    k_goods: usize,
+    basket: BasketShape,
+    buy_demand_by_tick: &[u64],
+    sell_supply_by_tick: &[u64],
+    tick_prices: &[i64],
+    external_supply: &[i64],
+    facility: Option<VenueSetFacility>,
+) -> Result<SolvedEquilibrium, ClearingError> {
+    let orders =
+        orders_from_excess_demand_ticks(buy_demand_by_tick, sell_supply_by_tick, tick_prices, basket)?;
+    solve_unimodular_equilibrium(k_goods, &orders, external_supply, facility)
+}
+
+/// A window of the log, cleared: the price and fills its orders decide, and the same as an equilibrium of the general book.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SolvedWindow {
+    pub cert: NoStarveCert,
+    pub verdict: NoStarveVerdict,
+    /// Accepted by [`verify_walrasian_certificate`]. A seller's allocation is what it keeps.
+    pub certificate: WalrasianCertificate,
+    pub verified: VerifiedEquilibrium,
+}
+
+/// The orders of `window` in its market as a book of one good. One of another market has no lots.
+fn window_book(window: &Window, orders: &[SequencedOrder]) -> Result<Vec<UnimodularOrder>, ClearingError> {
+    orders
+        .iter()
+        .map(|o| {
+            let side = match o.side {
+                Side::Buy => OrderSide::Buy,
+                Side::Sell => OrderSide::Sell,
+            };
+            let limit = i64::try_from(o.limit).map_err(|_| ClearingError::ArithmeticOutOfBounds)?;
+            let lots = if o.market == window.market { o.capacity } else { 0 };
+            UnimodularOrder::limit(BasketShape::SingleGood(0), side, limit, lots)
+        })
+        .collect()
+}
+
+/// Clear a window of the log by [`solve_no_starve_clearing`] and hold the result against the certificate every other book is held to.
+///
+/// [`solve_unimodular_equilibrium`] chooses among equilibria: it takes the least price, and which of the orders at the price are filled
+/// is up to the order they are listed in. Here the log, the price rule and the drawn tie order leave no choice.
+pub fn solve_sequenced_window(window: &Window, orders: &[SequencedOrder]) -> Result<SolvedWindow, ClearingError> {
+    let cert = solve_no_starve_clearing(window, orders)?;
+    let verdict = check_no_starve_kkt_cert(window, orders, &cert)?;
+    let book = window_book(window, orders)?;
+    let prices = vec![i64::try_from(cert.price).map_err(|_| ClearingError::ArithmeticOutOfBounds)?];
+    let dual = |o: &UnimodularOrder| Ok(DualOrderWitness { indirect_utility: o.evaluate_at_prices(&prices)?.0 });
+    let certificate = WalrasianCertificate {
+        dual_witnesses: book.iter().map(dual).collect::<Result<_, ClearingError>>()?,
+        lot_allocations: orders
+            .iter()
+            .zip(&book)
+            .zip(&cert.lots)
+            .map(|((o, b), &got)| if o.side == Side::Buy { got } else { b.total_lots() - got })
+            .collect(),
+        prices,
+        venue_minted_sets: 0,
+        free_disposal: vec![0],
+    };
+    let verified = verify_walrasian_certificate(1, &book, &[0], None, &certificate, false)?;
+    Ok(SolvedWindow { cert, verdict, certificate, verified })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::unimodular::{BasketShape, ValuationTier};
+    use crate::no_starvation::{NoStarveRefusal, fold_order_window};
+
+    /// Windows of random orders: the fills the log decides are an equilibrium of the book, with the welfare of the one the network
+    /// solver finds, whose price is the least and so no higher.
+    #[test]
+    fn a_sequenced_window_is_an_equilibrium_of_the_general_book() {
+        let mut rng = Rng(17);
+        let (mut traded, mut higher) = (0, 0);
+        for _ in 0..400 {
+            let scale = 40;
+            let orders: Vec<SequencedOrder> = (0..1 + rng.below(20))
+                .map(|i| SequencedOrder {
+                    log_seq: 90 + i,
+                    ticket_id: [rng.next(), i, 0, 0],
+                    market: 3 + rng.below(8) / 7,
+                    side: if rng.below(2) == 0 { Side::Buy } else { Side::Sell },
+                    limit: rng.below(scale + 1),
+                    capacity: rng.below(9),
+                })
+                .collect();
+            let window = Window {
+                settled: 90,
+                next: 90 + orders.len() as u64,
+                prev_chain: [1; 4],
+                chain: fold_order_window([1; 4], &orders),
+                beacon: [rng.next(); 4],
+                market: 3,
+                scale,
+            };
+            let solved = solve_sequenced_window(&window, &orders).unwrap();
+            let least = solve_unimodular_equilibrium(1, &window_book(&window, &orders).unwrap(), &[0], None).unwrap();
+            assert_eq!(solved.verified.total_primal_welfare, least.verified.total_primal_welfare);
+            assert!(least.certificate.prices[0] <= solved.certificate.prices[0]);
+            traded += u32::from(solved.verdict.volume > 0);
+            higher += u32::from(least.certificate.prices[0] < solved.certificate.prices[0]);
+        }
+        assert!(traded > 200 && higher > 30, "{traded} {higher}");
+    }
+
+    #[test]
+    fn a_window_that_does_not_clear_says_why() {
+        let order = SequencedOrder { log_seq: 0, ticket_id: [0; 4], market: 1, side: Side::Buy, limit: 11, capacity: 1 };
+        let window = Window {
+            settled: 0,
+            next: 1,
+            prev_chain: [0; 4],
+            chain: fold_order_window([0; 4], &[order]),
+            beacon: [0; 4],
+            market: 1,
+            scale: 10,
+        };
+        let refused = |w: &Window, e| assert_eq!(solve_sequenced_window(w, &[order]), Err(ClearingError::Window(e)));
+        refused(&window, NoStarveRefusal::NoClearingPrice);
+        refused(&Window { next: 2, ..window }, NoStarveRefusal::WindowMismatch { index: 1 });
+    }
+
+    #[test]
+    fn solve_excess_demand_ticks_clears_multi_tier_curve_with_verified_certificate() {
+        // 4 ticks at prices [10, 20, 30, 40]:
+        // Buyers: 2 @ 40, 3 @ 30, 4 @ 10. Sellers: 1 @ 10, 2 @ 20, 3 @ 40.
+        // At p = 20: buyers demand 5 (2@40 + 3@30), sellers supply 3 (1@10 + 2@20) -> excess +2.
+        // At p = 30: buyers demand 5 (or 2..5), sellers supply 3 -> excess 0..+2, clears 3 lots at p = 30!
+        let solved = solve_excess_demand_ticks(
+            1,
+            BasketShape::SingleGood(0),
+            &[4, 0, 3, 2],
+            &[1, 2, 0, 3],
+            &[10, 20, 30, 40],
+            &[0],
+            None,
+        )
+        .unwrap();
+        assert_eq!(solved.certificate.prices, vec![30]);
+        assert_eq!(solved.certificate.lot_allocations, vec![3, 3]); // buyer gets 3, seller retains 3 of 6 (sells 3)
+        assert_eq!(solved.certificate.free_disposal, vec![0]);
+    }
 
     /// SplitMix64: deterministic test instances without a dependency.
     struct Rng(u64);

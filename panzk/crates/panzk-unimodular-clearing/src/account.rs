@@ -26,7 +26,8 @@ use crate::bind::{Terms, hash};
 use crate::order::OrderShape;
 use crate::solver::solve_unimodular_equilibrium;
 use crate::unimodular::{
-    DualOrderWitness, OrderSide, TightArc, UnimodularOrder, VenueSetFacility, WalrasianCertificate, verify_least_prefix_witness,
+    BasketShape, DualOrderWitness, OrderSide, TightArc, UnimodularOrder, ValuationTier,
+    VenueSetFacility, WalrasianCertificate, verify_least_prefix_witness,
     verify_walrasian_certificate,
 };
 use crate::{ClearingError, Hash, MAX_GOODS};
@@ -142,14 +143,211 @@ impl Market {
     /// What an order takes out when `fill` lots of it are filled at `prices` and `back` lots of each good of its basket come back (Lean `owed`): the lots
     /// it has then, and the money it did not spend, or was paid.
     pub fn owed(&self, t: &Terms, fill: u64, prices: &[i64], back: &[u64]) -> Result<Vec<(Asset, u64)>, ClearingError> {
-        let (l, r) = t.shape().span(self.goods.len())?;
+        let budget = if t.sell { 0 } else { self.limit(t)? as i128 * t.lots as i128 };
+        self.pays(t.shape(), t.sell, t.lots, budget, fill, prices, back)
+    }
+
+    /// [`Self::owed`] of `lots` lots for which a buyer paid `budget` in.
+    #[allow(clippy::too_many_arguments)]
+    fn pays(&self, shape: BasketShape, sell: bool, lots: u64, budget: i128, fill: u64, prices: &[i64], back: &[u64]) -> Result<Vec<(Asset, u64)>, ClearingError> {
+        let (l, r) = shape.span(self.goods.len())?;
         let price: i128 = prices[l..=r].iter().map(|p| *p as i128).sum();
-        let (had, gained) = if t.sell { (0, fill as i128 - t.lots as i128) } else { (self.limit(t)? as i128 * t.lots as i128, fill as i128) };
+        let gained = if sell { fill as i128 - lots as i128 } else { fill as i128 };
         let amount = |n: i128| u64::try_from(n).ok().filter(|n| *n < LIMIT).ok_or(ClearingError::ArithmeticOutOfBounds);
-        let money = amount(price.checked_mul(gained).and_then(|p| had.checked_sub(p)).ok_or(ClearingError::ArithmeticOutOfBounds)?)?;
+        let money = amount(price.checked_mul(gained).and_then(|p| budget.checked_sub(p)).ok_or(ClearingError::ArithmeticOutOfBounds)?)?;
         let lots = |b: &u64| amount(self.lot as i128 * (fill as i128 + *b as i128));
         let goods = self.goods[l..=r].iter().zip(back).map(|(g, b)| Ok((*g, lots(b)?))).collect::<Result<Vec<_>, ClearingError>>()?;
         Ok(std::iter::once((self.money, money)).chain(goods).filter(|x| x.1 != 0).collect())
+    }
+
+    /// Resolve a tier table index into its unit price.
+    fn table_limit(&self, level: u32) -> Result<u64, ClearingError> {
+        usize::try_from(level)
+            .ok()
+            .and_then(|l| self.table.get(l))
+            .copied()
+            .ok_or(ClearingError::InvalidEncoding)
+    }
+
+    /// Worst-case collateral required for a multi-tier piecewise-concave order [`TieredTerms`]:
+    /// for buyers, `sum_i (table[tier_i.level] * tier_i.lots)` in money; for sellers,
+    /// `lot * total_lots` across the basket span.
+    pub fn collateral_tiered(&self, t: &TieredTerms) -> Result<(Asset, u8, u64), ClearingError> {
+        let (l, r) = t.shape().span(self.goods.len())?;
+        if t.tiers.is_empty() {
+            return Err(ClearingError::InvalidEncoding);
+        }
+        let mut total_lots = 0u64;
+        let mut total_budget = 0u128;
+        let mut prev_price: Option<u64> = None;
+        for &(level, lots) in &t.tiers {
+            if lots == 0 {
+                return Err(ClearingError::InvalidEncoding);
+            }
+            let p = self.table_limit(level)?;
+            if let Some(prev) = prev_price {
+                if p > prev {
+                    return Err(ClearingError::NonConcaveValuation);
+                }
+            }
+            prev_price = Some(p);
+            total_lots = total_lots
+                .checked_add(lots)
+                .ok_or(ClearingError::ArithmeticOutOfBounds)?;
+            total_budget = total_budget
+                .checked_add(u128::from(p) * u128::from(lots))
+                .ok_or(ClearingError::ArithmeticOutOfBounds)?;
+        }
+        if total_lots == 0 || total_lots > self.shape.max_quantity() {
+            return Err(ClearingError::InvalidEncoding);
+        }
+        if t.sell {
+            let amt = self
+                .lot
+                .checked_mul(total_lots)
+                .filter(|&a| a < LIMIT)
+                .ok_or(ClearingError::ArithmeticOutOfBounds)?;
+            Ok((self.goods[l], (r - l + 1) as u8, amt))
+        } else {
+            let amt = u64::try_from(total_budget)
+                .ok()
+                .filter(|&a| a < LIMIT)
+                .ok_or(ClearingError::ArithmeticOutOfBounds)?;
+            Ok((self.money, 1, amt))
+        }
+    }
+
+    /// Check that deposit `d` backs multi-tier order `t` under its domain-separated tag.
+    pub fn backs_tiered(&self, d: &Deposit, t: &TieredTerms) -> Result<(), ClearingError> {
+        if (t.tag(), t.market, t.batch, t.owner) != (d.tag, self.id(), d.batch, d.owner) {
+            return Err(ClearingError::InvalidNoteOpening);
+        }
+        if self.collateral_tiered(t)? != (d.asset, d.span, d.amount) {
+            return Err(ClearingError::CollateralMismatch);
+        }
+        Ok(())
+    }
+
+    /// Lift [`TieredTerms`] into a multi-tier piecewise-concave [`UnimodularOrder`].
+    pub fn order_tiered(&self, t: &TieredTerms) -> Result<UnimodularOrder, ClearingError> {
+        let mut tiers = Vec::with_capacity(t.tiers.len());
+        for &(level, lots) in &t.tiers {
+            let p = i64::try_from(self.table_limit(level)?)
+                .map_err(|_| ClearingError::ArithmeticOutOfBounds)?;
+            tiers.push(ValuationTier {
+                limit_price: p,
+                lots,
+            });
+        }
+        UnimodularOrder::concave(
+            t.shape(),
+            if t.sell { OrderSide::Sell } else { OrderSide::Buy },
+            tiers,
+        )
+    }
+
+    /// [`Self::owed`] of a multi-tier order. Its budget is what all its lots cost at their own limits, so a lot that is filled below its
+    /// limit gives the difference back.
+    pub fn owed_tiered(
+        &self,
+        t: &TieredTerms,
+        fill: u64,
+        prices: &[i64],
+        back: &[u64],
+    ) -> Result<Vec<(Asset, u64)>, ClearingError> {
+        let budget = if t.sell { 0 } else { i128::from(self.collateral_tiered(t)?.2) };
+        self.pays(t.shape(), t.sell, t.total_lots()?, budget, fill, prices, back)
+    }
+}
+
+/// Multi-tier piecewise-concave order terms (lifting 1-tier [`Terms`] to arbitrary descending
+/// `(table_level, lots)` schedules backed by one escrowed deposit).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TieredTerms {
+    pub market: Hash,
+    pub batch: u64,
+    pub owner: Hash,
+    pub sell: bool,
+    pub basket: (u8, u8),
+    /// `(price_table_index, lots)` steps ordered from highest marginal price downward.
+    pub tiers: Vec<(u32, u64)>,
+    pub salt: Hash,
+}
+
+impl TieredTerms {
+    pub fn shape(&self) -> BasketShape {
+        BasketShape::IntervalBasket {
+            start: usize::from(self.basket.0),
+            end: usize::from(self.basket.1),
+        }
+    }
+
+    pub fn total_lots(&self) -> Result<u64, ClearingError> {
+        self.tiers.iter().try_fold(0u64, |acc, &(_, lots)| {
+            acc.checked_add(lots)
+                .ok_or(ClearingError::ArithmeticOutOfBounds)
+        })
+    }
+
+    /// Domain-separated BLAKE3 tag bound into the deposit commitment.
+    pub fn tag(&self) -> Hash {
+        let mut tier_bytes = Vec::with_capacity(self.tiers.len() * 12);
+        for &(level, lots) in &self.tiers {
+            tier_bytes.extend(level.to_le_bytes());
+            tier_bytes.extend(lots.to_le_bytes());
+        }
+        let header = [
+            u8::from(self.sell),
+            self.basket.0,
+            self.basket.1,
+        ];
+        hash(&[
+            b"pqtr/settle/tiered-terms/v1",
+            &self.market,
+            &self.batch.to_le_bytes(),
+            &self.owner,
+            &header,
+            &(self.tiers.len() as u64).to_le_bytes(),
+            &tier_bytes,
+            &self.salt,
+        ])
+    }
+}
+
+/// One listed multi-tier order in a [`TieredResolution`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TieredListed {
+    pub deposit: Hash,
+    pub terms: TieredTerms,
+    pub fill: u64,
+}
+
+/// Verified multi-tier clearing resolution for one batch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TieredResolution {
+    pub batch: u64,
+    pub listed: Vec<TieredListed>,
+    pub prices: Vec<i64>,
+    pub sets: i64,
+    pub left: Vec<u64>,
+    pub least: Vec<TightArc>,
+}
+
+impl TieredResolution {
+    pub fn digest(&self, market: &Hash) -> Hash {
+        let mut listed = Vec::with_capacity(self.listed.len() * (64 + 8));
+        for l in &self.listed {
+            listed.extend([l.deposit, l.terms.tag()].concat());
+            listed.extend(l.fill.to_le_bytes());
+        }
+        let numbers = [self.batch, self.listed.len() as u64, self.sets as u64]
+            .into_iter()
+            .chain(self.prices.iter().map(|p| *p as u64));
+        let numbers: Vec<u8> = numbers
+            .chain(self.left.iter().copied())
+            .flat_map(u64::to_le_bytes)
+            .collect();
+        hash(&[b"pqtr/settle/tiered-result/v1", market, &numbers, &listed])
     }
 }
 
@@ -437,22 +635,26 @@ impl State {
     }
 
     /// The orders of a batch, checked against its deposits.
-    fn book(&self, market: &Market, batch: u64, listed: &[Listed]) -> Result<Vec<UnimodularOrder>, ClearingError> {
+    fn book<'a, T: Opened + 'a>(&self, market: &Market, batch: u64, listed: impl Iterator<Item = (&'a Hash, &'a T)>) -> Result<Vec<UnimodularOrder>, ClearingError> {
         let mut last = None;
         listed
-            .iter()
-            .map(|Listed { deposit, terms, .. }| {
+            .map(|(deposit, terms)| {
                 if last.replace(*deposit).is_some_and(|l| l >= *deposit) || !self.waits(deposit, batch) {
                     return Err(ClearingError::NoSuchDeposit);
                 }
-                market.backs(&self.waiting[deposit].deposit, terms)?;
-                market.order(terms)
+                terms.backed_by(market, &self.waiting[deposit].deposit)?;
+                terms.order(market)
             })
             .collect()
     }
 
     /// Lean `Step.resolve`: what comes into the account of each asset, for the venue's sets. The state is as it was when it is refused.
     pub fn resolve(&mut self, market: &Market, now: u64, r: &Resolution) -> Result<Vec<(Asset, i64)>, ClearingError> {
+        let listed: Vec<_> = r.listed.iter().map(|l| (&l.deposit, &l.terms, l.fill)).collect();
+        self.settle(market, now, &Outcome { batch: r.batch, listed, prices: &r.prices, sets: r.sets, left: &r.left, least: &r.least })
+    }
+
+    fn settle<T: Opened>(&mut self, market: &Market, now: u64, r: &Outcome<'_, T>) -> Result<Vec<(Asset, i64)>, ClearingError> {
         market.validate()?;
         if market.window(r.batch).is_none_or(|(closes, dead)| now < closes || now >= dead) {
             return Err(ClearingError::OutsideWindow);
@@ -461,31 +663,36 @@ impl State {
         if [r.prices.len(), r.left.len()] != [k; 2] {
             return Err(ClearingError::InvalidDimensions);
         }
-        let orders = self.book(market, r.batch, &r.listed)?;
-        let dual = |o: &UnimodularOrder| Ok(DualOrderWitness { indirect_utility: o.evaluate_at_prices(&r.prices)?.0 });
+        let orders = self.book(market, r.batch, r.listed.iter().map(|l| (l.0, l.1)))?;
+        let dual = |o: &UnimodularOrder| Ok(DualOrderWitness { indirect_utility: o.evaluate_at_prices(r.prices)?.0 });
         let cert = WalrasianCertificate {
-            prices: r.prices.clone(),
-            lot_allocations: r.listed.iter().map(|l| l.fill).collect(),
+            prices: r.prices.to_vec(),
+            lot_allocations: r.listed.iter().map(|l| l.2).collect(),
             dual_witnesses: orders.iter().map(dual).collect::<Result<_, ClearingError>>()?,
             venue_minted_sets: r.sets,
-            free_disposal: r.left.clone(),
+            free_disposal: r.left.to_vec(),
         };
         verify_walrasian_certificate(k, &orders, &vec![0; k], market.facility, &cert, false)?;
-        verify_least_prefix_witness(k, &orders, market.facility, &cert, &r.least)?;
-        let back = shared_back(&r.sales(), &r.left, r.sets).ok_or(ClearingError::InvalidDimensions)?;
-        let owed = r.listed.iter().zip(&back).map(|(l, b)| market.owed(&l.terms, l.fill, &r.prices, b)).collect::<Result<Vec<_>, _>>()?;
-        let cross = cross(market, r)?;
-        let mut s = self.clone();
-        let mut filled: BTreeMap<Hash, Vec<(Asset, u64)>> = r.listed.iter().map(|l| l.deposit).zip(owed).collect();
-        for name in self.waiting(r.batch) {
-            let Entry { deposit, .. } = s.out(name)?;
-            let stage = filled.remove(name).map_or(Stage::Passed, Stage::Filled);
-            // One that comes to nothing has nothing to wait for.
-            if !matches!(&stage, Stage::Filled(owed) if owed.is_empty()) {
-                s.others.put(*name, Entry { deposit, stage })?;
-            }
-        }
-        *self = s;
+        verify_least_prefix_witness(k, &orders, market.facility, &cert, r.least)?;
+        let sales = r.listed.iter().map(|(_, t, fill)| t.sale(*fill)).collect::<Result<Vec<_>, _>>()?;
+        let back = shared_back(&sales, r.left, r.sets).ok_or(ClearingError::InvalidDimensions)?;
+        let owed = r.listed.iter().zip(&back).map(|((_, t, fill), b)| t.owed(market, *fill, r.prices, b)).collect::<Result<Vec<_>, _>>()?;
+        let cross = cross(market, r.prices, r.sets, r.left)?;
+        let mut filled: BTreeMap<Hash, Vec<(Asset, u64)>> = r.listed.iter().map(|l| *l.0).zip(owed).collect();
+        let over: Vec<(Hash, Stage)> = self
+            .waiting(r.batch)
+            .map(|name| (*name, filled.remove(name).map_or(Stage::Passed, Stage::Filled)))
+            .collect();
+        // One that comes to nothing has nothing to wait for.
+        let kept = over
+            .iter()
+            .filter(|(_, stage)| !matches!(stage, Stage::Filled(owed) if owed.is_empty()))
+            .map(|(name, stage)| (*name, Entry { deposit: self.waiting[name].deposit, stage: stage.clone() }))
+            .collect();
+        self.others.put_all(kept)?;
+        over.iter().for_each(|(name, _)| {
+            self.waiting.remove(name);
+        });
         Ok(cross)
     }
 
@@ -551,25 +758,120 @@ impl State {
     pub fn clear(&self, market: &Market, batch: u64, opened: &BTreeMap<Hash, Terms>) -> Result<Resolution, ClearingError> {
         market.validate()?;
         let mut listed: Vec<Listed> = opened.iter().map(|(deposit, terms)| Listed { deposit: *deposit, terms: *terms, fill: 0 }).collect();
-        let orders = self.book(market, batch, &listed)?;
+        let orders = self.book(market, batch, opened.iter())?;
         let k = market.goods.len();
         let s = solve_unimodular_equilibrium(k, &orders, &vec![0; k], market.facility)?;
         listed.iter_mut().zip(&s.certificate.lot_allocations).for_each(|(l, z)| l.fill = *z);
         let c = s.certificate;
         Ok(Resolution { batch, listed, prices: c.prices, sets: c.venue_minted_sets, left: c.free_disposal, least: s.least_prefix_witness })
     }
+
+    /// Clear batch `batch` over multi-tier piecewise-concave [`TieredTerms`] schedules.
+    pub fn clear_tiered(
+        &self,
+        market: &Market,
+        batch: u64,
+        opened: &BTreeMap<Hash, TieredTerms>,
+    ) -> Result<TieredResolution, ClearingError> {
+        market.validate()?;
+        let mut listed: Vec<TieredListed> = opened
+            .iter()
+            .map(|(deposit, terms)| TieredListed {
+                deposit: *deposit,
+                terms: terms.clone(),
+                fill: 0,
+            })
+            .collect();
+        let orders = self.book(market, batch, opened.iter())?;
+        let k = market.goods.len();
+        let s = solve_unimodular_equilibrium(k, &orders, &vec![0; k], market.facility)?;
+        listed
+            .iter_mut()
+            .zip(&s.certificate.lot_allocations)
+            .for_each(|(l, z)| l.fill = *z);
+        let c = s.certificate;
+        Ok(TieredResolution {
+            batch,
+            listed,
+            prices: c.prices,
+            sets: c.venue_minted_sets,
+            left: c.free_disposal,
+            least: s.least_prefix_witness,
+        })
+    }
+
+    /// [`Self::resolve`] of a batch of multi-tier orders.
+    pub fn resolve_tiered(
+        &mut self,
+        market: &Market,
+        now: u64,
+        r: &TieredResolution,
+    ) -> Result<Vec<(Asset, i64)>, ClearingError> {
+        let listed: Vec<_> = r.listed.iter().map(|l| (&l.deposit, &l.terms, l.fill)).collect();
+        self.settle(market, now, &Outcome { batch: r.batch, listed, prices: &r.prices, sets: r.sets, left: &r.left, least: &r.least })
+    }
+}
+
+/// What a resolution says, whatever the kind of its orders: by rising commitments the deposit, its terms and its fill.
+struct Outcome<'a, T> {
+    batch: u64,
+    listed: Vec<(&'a Hash, &'a T, u64)>,
+    prices: &'a [i64],
+    sets: i64,
+    left: &'a [u64],
+    least: &'a [TightArc],
+}
+
+/// An order as it is opened to be cleared.
+trait Opened {
+    /// Whether `d` is its deposit.
+    fn backed_by(&self, market: &Market, d: &Deposit) -> Result<(), ClearingError>;
+    fn order(&self, market: &Market) -> Result<UnimodularOrder, ClearingError>;
+    /// As [`shared_back`] has it.
+    fn sale(&self, fill: u64) -> Result<(bool, (u8, u8), u64, u64), ClearingError>;
+    fn owed(&self, market: &Market, fill: u64, prices: &[i64], back: &[u64]) -> Result<Vec<(Asset, u64)>, ClearingError>;
+}
+
+impl Opened for Terms {
+    fn backed_by(&self, market: &Market, d: &Deposit) -> Result<(), ClearingError> {
+        market.backs(d, self)
+    }
+    fn order(&self, market: &Market) -> Result<UnimodularOrder, ClearingError> {
+        market.order(self)
+    }
+    fn sale(&self, fill: u64) -> Result<(bool, (u8, u8), u64, u64), ClearingError> {
+        Ok((self.sell, self.basket, self.lots, fill))
+    }
+    fn owed(&self, market: &Market, fill: u64, prices: &[i64], back: &[u64]) -> Result<Vec<(Asset, u64)>, ClearingError> {
+        market.owed(self, fill, prices, back)
+    }
+}
+
+impl Opened for TieredTerms {
+    fn backed_by(&self, market: &Market, d: &Deposit) -> Result<(), ClearingError> {
+        market.backs_tiered(d, self)
+    }
+    fn order(&self, market: &Market) -> Result<UnimodularOrder, ClearingError> {
+        market.order_tiered(self)
+    }
+    fn sale(&self, fill: u64) -> Result<(bool, (u8, u8), u64, u64), ClearingError> {
+        Ok((self.sell, self.basket, self.total_lots()?, fill))
+    }
+    fn owed(&self, market: &Market, fill: u64, prices: &[i64], back: &[u64]) -> Result<Vec<(Asset, u64)>, ClearingError> {
+        market.owed_tiered(self, fill, prices, back)
+    }
 }
 
 /// What comes into the account when a batch is resolved (Lean `cross`): the venue's sets, less those that nobody took, for their price.
-fn cross(market: &Market, r: &Resolution) -> Result<Vec<(Asset, i64)>, ClearingError> {
+fn cross(market: &Market, prices: &[i64], sets: i64, left: &[u64]) -> Result<Vec<(Asset, i64)>, ClearingError> {
     let amount = |n: Option<i128>| {
         n.and_then(|n| i64::try_from(n).ok()).filter(|n| n.unsigned_abs() < LIMIT).ok_or(ClearingError::ArithmeticOutOfBounds)
     };
-    let price: i128 = r.prices.iter().map(|p| *p as i128).sum();
-    let mut out = vec![(market.money, amount((r.sets as i128).checked_mul(-price))?)];
-    for (g, left) in market.goods.iter().zip(&r.left) {
-        let unsold = i128::from(*left).min(i128::from(r.sets).max(0));
-        out.push((*g, amount((r.sets as i128 - unsold).checked_mul(market.lot as i128))?));
+    let price: i128 = prices.iter().map(|p| *p as i128).sum();
+    let mut out = vec![(market.money, amount((sets as i128).checked_mul(-price))?)];
+    for (g, l) in market.goods.iter().zip(left) {
+        let unsold = i128::from(*l).min(i128::from(sets).max(0));
+        out.push((*g, amount((sets as i128 - unsold).checked_mul(market.lot as i128))?));
     }
     out.retain(|x| x.1 != 0);
     Ok(out)

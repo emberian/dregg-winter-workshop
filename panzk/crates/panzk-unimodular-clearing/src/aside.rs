@@ -83,6 +83,18 @@ impl<T: Thing> Aside<T> {
         Ok(())
     }
 
+    /// [`Self::put`] all of `things`, or none of them when one is in a part that is not here. The tree's nodes are shared, so the
+    /// one that is given up when that happens costs only the paths that were made.
+    pub fn put_all(&mut self, things: Vec<(Hash, T)>) -> Result<(), Unseen> {
+        let mut tree = self.tree.clone();
+        for (name, t) in &things {
+            tree.put(&key(name), leaf(t)).ok_or(Unseen)?;
+        }
+        self.tree = tree;
+        self.here.extend(things);
+        Ok(())
+    }
+
     /// Take out what is under `name`.
     pub fn take(&mut self, name: &Hash) -> Result<Option<T>, Unseen> {
         if self.get(name)?.is_none() {

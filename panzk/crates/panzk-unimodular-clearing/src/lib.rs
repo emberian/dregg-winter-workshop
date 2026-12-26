@@ -11,14 +11,27 @@
 //!   nothing;
 //! * [`ticket`]: an order of a market without a committee, and what its owner signs;
 //! * [`account`]: the account that holds the deposits, resolves a batch by a certificate it checks, and pays;
-//! * [`aside`]: what is over and waits for its owner, under one root of a [`trie`], so that it is in nobody's way.
+//! * [`aside`]: what is over and waits for its owner, under one root of a [`trie`], so that it is in nobody's way;
+//! * [`scoring_dealer`]: Q62 integer root-chain Base-2 LMSR `ScoringDealer`, NURBS (`deg 0..=3` with interior multiplicity),
+//!   Carathéodory `check_hull_price_cert`, and wash-invariant `κG + κ'R` risk-dispersion fee (`PanZk.Zkvm.ScoringDealer`);
+//! * [`dark_ladder`]: reversible min-plus tap-out LP bins (`DarkLadderVault`), bearer `(bin, side)` `"DRGRIGHT/v1"` sub-assets,
+//!   and `PrefixOptimalCert` (`PanZk.Zkvm.DarkLadderVenue`);
+//! * [`incidence`]: directed network-incidence root systems (`e_i - e_j` spreads), multi-tier piecewise-concave schedules,
+//!   and exact rational `RatPrice` weak-duality & Walrasian clearing (`PanZk.Zkvm.DarkLadderVenue`);
+//! * [`no_starvation`]: a window of the log cleared so that the clearer has nothing to choose: the price and who gets what follow from
+//!   the log and a drawn tie order (`PanZk.Zkvm.NoStarvationClearing`). [`solver::solve_sequenced_window`] clears one and holds it to the
+//!   certificate of every other book.
 #![forbid(unsafe_code)]
 
 pub mod account;
 pub mod aside;
 pub mod bind;
+pub mod dark_ladder;
+pub mod incidence;
+pub mod no_starvation;
 pub mod order;
 pub mod range_ticket;
+pub mod scoring_dealer;
 pub mod slots;
 pub mod solver;
 pub mod ticket;
@@ -44,6 +57,8 @@ pub enum ClearingError {
     InvalidBasketRange,
     /// A demand type with a determinant beyond one.
     NonUnimodularDemand { determinant: i128 },
+    /// Spreads mixed with runs of goods over too many goods for the determinants to be computed.
+    DemandTypeUndecided { goods: usize },
     AllocationExceedsCapacity { order_index: usize },
     /// A claimed indirect utility that is not the order's at the prices.
     DualWitnessMismatch { order_index: usize, got: i128, expected: i128 },
@@ -87,4 +102,12 @@ pub enum ClearingError {
     OutsideWindow,
     /// A deposit that still waits for its batch, or one of another owner than the first.
     NoExit,
+    /// A window of the log that is not cleared like this.
+    Window(no_starvation::NoStarveRefusal),
+}
+
+impl From<no_starvation::NoStarveRefusal> for ClearingError {
+    fn from(refusal: no_starvation::NoStarveRefusal) -> Self {
+        ClearingError::Window(refusal)
+    }
 }
