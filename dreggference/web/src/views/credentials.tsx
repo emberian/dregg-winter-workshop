@@ -38,18 +38,24 @@ export function Credentials(p: { chain: Chain; session: Session; at: string }) {
   const door = (): Door => doors().find(id => id === p.at) ?? "faucet";
   const setDoor = (id: Door) => { location.hash = recordLink({ kind: "door", id }).href; };
   const era = () => p.at.startsWith("era/") ? p.at.slice(4) : undefined;
-  const identity = createMemo(() => {
+  /** Whose credentials are asked for, and for what: another account, network, issuer or venue has others. */
+  const whose = createMemo(() => {
     const d = now(), account = session.me()?.address, network = chain.network();
     if (!d || !account || !network || session.elsewhere()) return;
-    return JSON.stringify([account, chain.url(), network.vault, d.issuer, d.venues[door()]!.schema, d.era, d.enrolled]);
+    return JSON.stringify([account, chain.url(), network.vault, d.issuer, d.venues[door()]!.schema]);
   });
-  const [held, { refetch: again }] = createResource(identity, async key => {
+  /** The same, as the issuer's list stands: the wallet is asked again in a new era and when somebody enrols. */
+  const identity = createMemo(() => { const w = whose(), d = now(); return w && d ? JSON.stringify([w, d.era, d.enrolled]) : undefined; });
+  const [held, { refetch: again }] = createResource(identity, async () => {
+    const of = whose();
     try {
       const [all, whole] = await Promise.all([session.credentials.list(), session.credentials.whole()]);
-      return { key, result: { all, whole } };
-    } catch (e) { return { key, result: { error: said(e) } }; }
+      return { of, result: { all, whole } };
+    } catch (e) { return { of, result: { error: said(e) } }; }
   });
-  const standing = () => held.latest?.key === identity() ? held.latest?.result : undefined;
+  // What the wallet said last stands while it is asked again. The issuer's count moves whenever anybody enrols, and the wallet answers late while it proves:
+  // a vote or a claim in progress keeps its form and what came of it.
+  const standing = () => held.latest?.of === whose() ? held.latest?.result : undefined;
   const mine = createMemo(() => {
     const h = good(standing()), d = now();
     if (!h?.all || !d) return;
