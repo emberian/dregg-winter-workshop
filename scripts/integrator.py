@@ -849,12 +849,14 @@ def followed():
     """What the follower of scripts/check.py last built: each Lean project, and the whole workspace's type check.
     They are built there once, for the checks and for this verdict."""
     st = json.loads((CHECKS / "state.json").read_text())
-    with contextlib.suppress(OSError, ValueError, KeyError):      # the desk's second machine, when it holds the Lean projects too: of each, the build begun last. Its logs are copied here
+    with contextlib.suppress(OSError, ValueError, KeyError):      # the desk's second machine, when it holds the Lean projects too: of each, and of the workspace's check, the build begun last. Its logs are copied here
         two = json.loads((CHECKS / "second-state.json").read_text())
         for part in ("lean", "read"):
             for p, x in two.get(part, {}).items():
                 if p not in st.get(part, {}) or two["stepped"].get(p, 0) > st["stepped"].get(p, 0) and x["status"] != "oom":
                     st.setdefault(part, {})[p] = x | {"log": x["log"].replace(f"{CHECKS}/logs/", f"{CHECKS}/logs/second/")}
+        if two.get("rust") and two.get("all_at", 0) > st.get("all_at", 0):
+            st["rust"] = two["rust"] | {"log": two["rust"]["log"].replace(f"{CHECKS}/logs/", f"{CHECKS}/logs/second/")}
     got = {f"lean:{p}": x for p, x in st["lean"].items()} | {f"read:{p}": x for p, x in st.get("read", {}).items()} | ({"cargo:workspace": st["rust"]} if st["rust"] else {})
     for n, g in got.items():
         if S["lean"].get(n, {}).get("log") != g["log"] or S["lean"][n]["commit"] != g["commit"]:
