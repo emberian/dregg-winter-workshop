@@ -8,7 +8,7 @@ import { THEMES, type ThemePref, proverPhase, setTheme, theme } from "./lens";
 import { type Session, createSession } from "./session";
 import { type Home, live } from "./explorer";
 import { KINDS, PLACES, type Thing, directory, doors, families, kinds, label, objectHref, recordLink } from "./objects";
-import { Outcome, doing } from "./ui";
+import { Outcome, bad, doing } from "./ui";
 import { Names } from "./views/names";
 import { Tagged } from "./views/links";
 import { Offline } from "./views/node";
@@ -18,6 +18,8 @@ import { ObjectPage } from "./views/explorer/account";
 import { Toasts } from "./views/toasts";
 import { Ask, Take } from "./views/take";
 
+/** The commit of this page's WebAssembly modules, which check what a node says (`scripts/commit.mjs`). */
+const MODULES = (import.meta.env.VITE_MODULES_COMMIT as string | undefined) ?? "";
 /** Whether the server did not give a part of the site. */
 const [missing, setMissing] = createSignal(false);
 /** A part of the site, fetched by who opens it. A browser may never ask again for a module that did not come, so the page itself begins again once the server answers: it is where it was, since the address
@@ -219,6 +221,11 @@ function App() {
     const family = families.find(f => f === section());
     document.title = (lookup() ? label(lookup()!) : family === undefined ? "Page not found" : PLACES[family]) + " - Solana²";
   });
+  /** The page's checking code and the node, where they are of different commits. It is said only beside a check that failed: most commits change no format. */
+  const builds = () => {
+    const node = chain.status()?.build ?? "";
+    return /^[0-9a-f]{40}/.test(MODULES) && /^[0-9a-f]{40}$/.test(node) && !MODULES.startsWith(node) ? { page: MODULES.slice(0, 9), node: node.slice(0, 9) } : undefined;
+  };
   const unavailable = () => <><h1>Page not found</h1><a href="#/">Return to overview</a></>;
   return <>
     <a class="skip" href="#main" onClick={e => { e.preventDefault(); document.getElementById("main")!.focus(); }}>Skip to content</a>
@@ -252,6 +259,7 @@ function App() {
       <Show when={proverPhase() === "proving"}><p role="status" class="banner news">Creating a proof on this device…</p></Show>
       <Outcome of={open} />
       <Show when={missing()}><p class="banner" role="alert">A part of this page did not load, because the server did not answer. It is asked for again. If nothing happens, reload the page.</p></Show>
+      <Show when={bad(chain.light()) ? builds() : undefined}>{b => <p class="banner" role="alert">This page cannot check what {chain.network()?.name ?? "the network"} signed last, so parts of it will fail or stay empty. Its checking code is of build <span class="mono">{b().page}</span> and the node runs <span class="mono">{b().node}</span>: one may not read the other’s formats. Reload the page. If this stays, the site is of another release than the network. <a href="#/network/node">Builds and header check</a></p>}</Show>
       <Show when={chain.link().is === "down" && chain.state()}><p class="banner" role="status">The network does not answer at the moment. This page keeps trying, and shows what it read last.</p></Show>
       <Show when={session.elsewhere()}>{name => <p class="banner" role="alert">Your wallet is set to {name()}, and this page reads {chain.network()?.name}. Open the wallet, choose “Another node”, and enter {chain.url()}.</p>}</Show>
       <Show when={chain.restarted()}><div class="banner news" role="status">{chain.network()?.name} has a new vault since you were here. What you had under the old one, balances, names and pieces, is not on it. Your wallet is still in this browser. <button type="button" class="text" onClick={() => chain.arrived()}>All right</button></div></Show>

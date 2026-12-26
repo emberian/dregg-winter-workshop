@@ -102,6 +102,16 @@ function begin(): string {
   return HOME;
 }
 
+/** The server gives another page by now than the one that is open: its first script has another name. A page left open through a new release reads the network with the code of the old one. */
+async function renewed(): Promise<boolean> {
+  const first = (d: Document) => d.querySelector('script[type="module"][src]')?.getAttribute("src");
+  const mine = first(document);
+  if (!import.meta.env.PROD || !mine) return false;
+  const html = await fetch(location.pathname, { cache: "no-store", signal: AbortSignal.timeout(10_000) }).then(r => r.ok ? r.text() : undefined, () => undefined);
+  const theirs = html === undefined ? undefined : first(new DOMParser().parseFromString(html, "text/html"));
+  return !!theirs && theirs !== mine;
+}
+
 export function createChain() {
   const [url, setUrl] = createSignal(begin());
   const [link, setLink] = createSignal<{ is: "connecting" | "up" } | { is: "down"; why: string }>({ is: "connecting" });
@@ -247,6 +257,8 @@ export function createChain() {
         if (mine === run) setLink({ is: "up" });
       } catch (e) { if (mine === run) setLink({ is: "down", why: said(e) }); }
       if (mine === run && (link().is === "down" || light()?.hasOwnProperty("error")) && await replaced() && mine === run) { location.reload(); return; }
+      // A header that this page cannot read, where the server has a newer page: the one that is open is of the release before. The newer one finds nothing newer, so this happens once.
+      if (mine === run && light()?.hasOwnProperty("error") && await renewed() && mine === run) { location.reload(); return; }
       if (mine !== run) break;
       // By relays each look sends and brings half a megabyte, whatever it is.
       const hidden = await behindRelays(node.url).catch(() => true);
