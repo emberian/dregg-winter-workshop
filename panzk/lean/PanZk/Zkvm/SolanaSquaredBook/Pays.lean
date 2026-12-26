@@ -120,7 +120,7 @@ theorem run_pays {k : Nat} {c : Cx} {x : Left} {r : Dg} (run : Run H Q k c x r) 
     | write _ k _ _ _ _ _ _ _ _ _ _ _ first _ _ _ _ _ _ _ _ _ _ _ hn =>
       have b : c.op ≠ 0#64 := by rw [first]; decide
       exact ⟨fun o => absurd o b, fun _ => inside (ks' := [k]) b rfl rfl rfl rfl ⟨hn, trivial⟩⟩
-    | leg _ k _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ opened _ _ _ _ _ _ _ _ _ _ _ hn =>
+    | leg _ k _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ opened _ _ _ _ _ _ _ _ _ _ _ _ _ hn =>
       exact ⟨fun o => absurd o opened, fun _ => inside (ks' := [k]) (by simp) rfl rfl rfl rfl ⟨hn, trivial⟩⟩
     | exit _ e rest opened _ _ _ _ _ _ hp owes _ =>
       refine ⟨fun o => absurd o opened, fun _ => ?_⟩

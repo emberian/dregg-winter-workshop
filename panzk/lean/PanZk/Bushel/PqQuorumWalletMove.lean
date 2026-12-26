@@ -63,7 +63,7 @@ theorem WalletKey.ofL1 {x : Dg} (book : BookSound H Q C N x)
   | signer => exact absurd h.2.1 (nativeKeys _ h.1)
   | program => exact absurd h.2.1 (nativeKeys _ h.1)
   | vault => exact absurd h.2.1 (nativeKeys _ h.1)
-  | oneTime => exact absurd h (trees _ _ _ _)
+  | oneTime => obtain ⟨_, _, h⟩ := h; exact absurd h (trees _ _ _ _)
   | tx => exact False.elim h
   | proof => exact ⟨_, _, _, _, _, _, _, _, _, rfl, asked _ _ _ _ _ _ _ _ _ h, h⟩
 

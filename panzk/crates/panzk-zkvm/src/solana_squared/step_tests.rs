@@ -909,6 +909,14 @@ impl Lived {
         Some(Transaction { salt, legs: vec![StepLeg { key: self.at, commitment: r(2), moves, auth }], ..Transaction::default() })
     }
 
+    /// The same payment signed once, for the nonce `nonce`, by a signature that names `last`: the last slot it is good in.
+    fn leg_until(&self, b: &Batch, salt: u64, nonce: u64, last: u64) -> Option<Transaction> {
+        let (salt, moves) = ([salt, 40, 0, 0], Moves::default());
+        let tx = tx_of(&salt, &[], [self.at].into_iter());
+        let auth = Auth::SignedUntil(self.keys.sign(nonce, &b.leg_digest_until(&tx, &self.at, &r(2), &moves, nonce, last)?)?, last);
+        Some(Transaction { salt, legs: vec![StepLeg { key: self.at, commitment: r(2), moves, auth }], ..Transaction::default() })
+    }
+
     /// What a holder does before a leg, by itself.
     fn change(&mut self, b: &mut Batch) {
         let nonce = self.nonce(b);
@@ -1090,6 +1098,81 @@ fn a_payment_is_signed_again_with_the_next_one_time_key() {
     b.transaction(&a.leg_for(&b, 4, 1_100).unwrap()).unwrap();
     a.settle(b);
     assert_eq!(a.ledger.get(&a.at).unwrap().as_vk().unwrap().nonce, 1_101);
+}
+
+/// **Whoever signs once is taken at the first try, while the ledger goes on.** A payment's signature names the last slot that it is good in. Four batches go by before one takes it, and the book and
+/// L1 take it there, in the last slot it names: one one-time key was used, and the account is at the next nonce. Nobody takes it twice, in that batch or in a later one within the slots it names,
+/// under its own nonce or under the one the account has come to. It is no signature in a slot after the one it names: its maker refuses it, and the program refuses a tape that gives it a later
+/// slot. Neither takes it for a slot that it does not name.
+#[test]
+fn a_signature_names_the_last_slot_it_is_good_in() {
+    let mut a = Lived::new(47, 5);
+    let from = a.ledger.slot;
+    let wait = |a: &mut Lived, batches: u64| {
+        for _ in 0..batches {
+            let mut b = Batch::new(INST, &a.ledger);
+            b.tick();
+            a.settle(b);
+        }
+    };
+    // Signed once, before any of these batches, for the account's nonce; and a second for the nonce after it, of the account as the first leaves it.
+    let mut then = Batch::new(INST, &a.ledger);
+    let once = a.leg_until(&then, 1, 5, from + 5).unwrap();
+    then.transaction(&once).unwrap();
+    let far = a.leg_until(&then, 2, 6, from + 9).unwrap();
+    wait(&mut a, 4);
+    // The fifth batch is of the last slot that the first names.
+    let mut b = Batch::new(INST, &a.ledger);
+    b.tick();
+    assert_eq!(b.ledger().slot, from + 5);
+    b.transaction(&once).unwrap();
+    assert!(b.clone().transaction(&once).is_err(), "twice in one batch");
+    // The second, signed for the nonce after it, goes in behind it though four slots are left to it.
+    b.transaction(&far).unwrap();
+    a.settle(b);
+    assert_eq!(a.ledger.get(&a.at).unwrap().as_vk().unwrap().nonce, 7);
+    // Again, in a slot that the second still names: its nonce is over and its transaction is done. A tape that says it is for the nonce the account has come to is no signature of that one.
+    let mut b = Batch::new(INST, &a.ledger);
+    b.tick();
+    assert_eq!(b.clone().transaction(&far), Err(StepError::Shape("a nonce that the account has gone past, or one that its key does not have")));
+    let mut again = far.clone();
+    let Auth::SignedUntil(s, _) = &mut again.legs[0].auth else { unreachable!() };
+    s.nonce = 7;
+    again.salt = [3, 40, 0, 0];
+    b.transaction(&again).unwrap();
+    assert!(both(&a.ledger, &b).is_err(), "a signature that was taken, under the next nonce");
+    // One slot after the last that a signature names it is none. The slot is from + 6 here.
+    let late = a.leg_until(&Batch::new(INST, &a.ledger), 4, 7, from + 6).unwrap();
+    wait(&mut a, 1);
+    let mut b = Batch::new(INST, &a.ledger);
+    b.tick();
+    assert_eq!(b.ledger().slot, from + 7);
+    assert_eq!(b.clone().transaction(&late), Err(StepError::Shape("a signature of a slot that is over")));
+    // Whoever makes the batch says that it names this slot, or a later one: the program reads the signature, which is of neither.
+    for named in [from + 7, from + 8] {
+        let mut forged = late.clone();
+        let Auth::SignedUntil(_, last) = &mut forged.legs[0].auth else { unreachable!() };
+        *last = named;
+        let mut c = b.clone();
+        c.transaction(&forged).unwrap();
+        assert!(both(&a.ledger, &c).is_err(), "a signature of slot {} taken as of slot {named}", from + 6);
+    }
+    // And one that names a slot is not taken as of the batch's own, which it would be without the slot it names.
+    let ahead = a.leg_until(&b, 5, 7, from + 9).unwrap();
+    let mut bare = ahead.clone();
+    bare.legs[0].auth = Auth::Signed(ahead.legs[0].auth.signature().unwrap().clone());
+    let mut c = b.clone();
+    c.transaction(&bare).unwrap();
+    assert!(both(&a.ledger, &c).is_err());
+    // As it was signed, it is taken.
+    b.transaction(&ahead).unwrap();
+    a.settle(b);
+    assert_eq!(a.ledger.get(&a.at).unwrap().as_vk().unwrap().nonce, 8);
+    // No change of key names a slot.
+    let mut b = Batch::new(INST, &a.ledger);
+    let next = a.keys.next(8, 0).unwrap();
+    let by = a.keys.changes(&a.at, &next.vk(), 8, &INST).unwrap();
+    assert_eq!(b.upgrade(a.at, next.vk(), Auth::SignedUntil(by, from + 20)), Err(StepError::Shape("a change of key names no slot")));
 }
 
 /// Whether the program itself takes the tape, whatever ledger its maker says it ends in.

@@ -137,7 +137,7 @@ theorem a_ledgers_leg_is_its_own (nb : ¬ Book.Broken H Q) {Says : Dg → (Nat �
   rcases inside_covered h with h | h
   · left
     classical
-    obtain ⟨tx, key, com, d0, a, d1, before, v, nonce, slot, ev, _, ⟨ps, path, o⟩ | ⟨S, l, terms, name, e, hc, _⟩ | ⟨o, _, _, _, _, _, _, _, _, _, good, ⟨e, _⟩, _⟩⟩ := of_decide_eq_true h
+    obtain ⟨tx, key, com, d0, a, d1, before, v, nonce, slot, ev, _, ⟨ps, path, _, _, o⟩ | ⟨S, l, terms, name, e, hc, _⟩ | ⟨o, _, _, _, _, _, _, _, _, _, good, ⟨e, _⟩, _⟩⟩ := of_decide_eq_true h
     · exact one (wide_inj ev ▸ o)
     · exact absurd ((wide_inj ev).trans e) (ledgerKey_is_no_program nb hk hc)
     · obtain ⟨s, path, o'⟩ := good.signed

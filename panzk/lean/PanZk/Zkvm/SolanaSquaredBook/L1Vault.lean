@@ -142,7 +142,7 @@ theorem l1_vault_leg (S : Sight H Q N circuitAt floorAt read) {f : Dg} {c owner 
     | signer pk => exact absurd (S.keys made h.1 (ev.trans h.2.1)) (by simp)
     | program prog c' o' i o => exact absurd (S.keys made h.1 (ev.trans h.2.1)) (by simp)
     | tx m => exact absurd h id
-    | oneTime ps path => subst ev; exact absurd h (S.trees made)
+    | oneTime ps path => subst ev; obtain ⟨_, _, h⟩ := h; exact absurd h (S.trees made)
     | proof => subst ev; simp only [S.proofs made] at h; exact absurd h (by decide)
     | vault f' c' o' i o ws =>
       obtain ⟨made', e, sat, rfl, rfl, ⟨rfl, rfl, moved⟩, _⟩ := h

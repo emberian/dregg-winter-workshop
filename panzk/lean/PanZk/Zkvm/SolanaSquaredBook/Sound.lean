@@ -94,10 +94,10 @@ theorem run_refines [Nonempty P] (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {in
       obtain ⟨it, l', e, h'⟩ := write_refines nb bc h first kind gone ok lamports out in_ old new put hw ha hn minted he
       refine .skip (go s salt _ _ _ _ h' nd) rfl ?_
       simp [List.filterMap_append, e]
-    | leg _ k vk m fl cm pt cm' pt' acc' d0 a d1 fn' fa' fv' signed opened n later tag room moved lamports flow old new put hl hn he sig =>
+    | leg _ k vk m fl cm pt cm' pt' acc' d0 a d1 fn' fa' fv' signed opened n later tag room moved lamports flow old new put u good hl hn he sig =>
       obtain ⟨_, go⟩ := ih rfl hy
       refine ⟨fun _ idle _ _ => absurd idle opened, fun s salt items gs l₁ l h nd => ?_⟩
-      obtain ⟨it, g, l', e, h'⟩ := leg_refines nb h sigs later tag room moved lamports flow old new put hl hn he sig
+      obtain ⟨it, g, l', e, h'⟩ := leg_refines nb h sigs later tag room moved lamports flow old new put good hl hn he sig
         hx
       refine .skip (go s salt _ _ _ _ h' nd) rfl ?_
       simp [List.filterMap_append, e]
@@ -706,20 +706,22 @@ theorem bookCfg_ok (nb : ¬ Broken H Q) (ds : List Deposit) : BookCfg H Q (bookC
   rw [nar_wide, nar_wide, w64_of]
 
 open Classical in
-/-- Verifiers that accept a leg and a change of key on a one-time signature of its statement, and nothing else. -/
+/-- Verifiers that accept a leg and a change of key on a one-time signature of its statement, and nothing else. A leg's signature is of the statement's slot or of a later one, the last that it
+is good in (`GoodIn`). -/
 noncomputable def sigBackend (H : Comp) (Q : Asked) (inst : Dg) : Backend (Sig × List Dg) where
   builtin _ _ := false
   bytecode _ _ := false
   leg vk st p := decide (∃ (tx key com : Dg) (d0 a d1 : Word) (before v : Dg) (nonce slot : Word), vk = wide v ∧
-    st = legSt tx key com d0 a d1 before nonce slot ∧ nonce.toNat % 2 ^ keyDepth < legKeys ∧ SigOk H Q v nonce.toNat (chain H (legOf tx key com d0 a d1 before v inst nonce slot)) p.1 p.2)
+    st = legSt tx key com d0 a d1 before nonce slot ∧ nonce.toNat % 2 ^ keyDepth < legKeys ∧
+      ∃ u : Word, slot.toNat ≤ u.toNat ∧ SigOk H Q v nonce.toNat (chain H (legOf tx key com d0 a d1 before v inst nonce u)) p.1 p.2)
   handover vk u key n next p := decide (∃ (v k x : Dg) (m : Word), vk = wide v ∧ key = wide k ∧ next = wide x ∧ n = m.toNat ∧
     u = wide (chain H (handoverOf k x m)) ∧ m.toNat % 2 ^ keyDepth < changeKeys ∧ SigOk H Q v m.toNat (chain H (changeOf H v k x m inst)) p.1 p.2)
   floor _ _ _ := false
 
 theorem sigBackend_ok (inst : Dg) : TakesSigs H Q (sigBackend H Q inst) inst where
-  leg tx key com d0 a d1 before vk nonce slot ps path few h := ⟨(ps, path), by
+  leg tx key com d0 a d1 before vk nonce slot u ps path few still h := ⟨(ps, path), by
     classical
-    exact decide_eq_true ⟨tx, key, com, d0, a, d1, before, vk, nonce, slot, rfl, rfl, few, h⟩⟩
+    exact decide_eq_true ⟨tx, key, com, d0, a, d1, before, vk, nonce, slot, rfl, rfl, few, u, still, h⟩⟩
   change vk key next n ps path few _ h := ⟨(ps, path), by
     classical
     exact decide_eq_true ⟨vk, key, next, n, rfl, rfl, rfl, rfl, rfl, few, h⟩⟩

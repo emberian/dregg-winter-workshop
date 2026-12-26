@@ -17,7 +17,7 @@ What a node answers. A wallet asks a light client, which answers reads itself an
 | `GET /networks` | the front itself, without `/node` | The networks of the site: `[{at, network}]`, where `network` is the answer of `GET /network` there |
 | `GET /state` | yes | The last batch's header with its certificate and a sample of its data. With a pool also the notes' account, the pool, the offers that wait (`window`: `{intent, until}`, and `shut` with the reason where no batch pays that offer any more) and the last clearing |
 | `GET /status` | yes | How the node stands: [fields](#status) |
-| `GET /next` | yes | `{seq, slot}` of the batch that an action sent now goes into. An account signs for one slot, so ask right before |
+| `GET /next` | yes | `{seq, slot}` of the batch that an action sent now goes into. An Ed25519 key or a program signs for that slot alone, so ask right before. A one-time key signs for the last slot that its signature is good in, some slots after this one ([`auth_hex`](#one-time-signatures)) |
 | `GET /health` | yes | The process runs |
 | `GET /light/notes?leaves=<n>&spent=<n>&records=<n>` | yes | The public history of the account of private notes, without that much of each list: with it an owner takes a note out of [a frozen vault](monitoring.md#the-end-of-a-vault) |
 | `GET /light/batch/<number>` | yes | One batch with all of its published data |
@@ -168,6 +168,16 @@ From a shell:
 ```sh
 solana-squared submit --manifest network.toml --action action.json
 ```
+
+### One-time signatures
+
+Where `signer_pubkey_hex` is null, `auth_hex` is the one-time signature of the account's key, or several with commas between them, one for each account that signs. Each is of one statement: the
+transaction, the account, what moves, the account's nonce, and a slot.
+
+* **The signature alone** (4,440 bytes) is of the slot that `/next` names, and of no other. A batch of another slot refuses it.
+* **The signature and eight bytes after it**, a slot in little-endian, is of that slot: the last that it is good in. Every batch up to that slot takes it, so sign for some slots after the one that
+  `/next` names (a batch is a slot; the node's own client signs for 64). Send the same action again as it is when the door was busy or the batch went without it: it needs no other one-time key.
+  A batch of a later slot refuses it, and so does any batch once the account has gone on, by this action or by another that was signed for a later nonce.
 
 ### Testing the v2 directory and custody
 

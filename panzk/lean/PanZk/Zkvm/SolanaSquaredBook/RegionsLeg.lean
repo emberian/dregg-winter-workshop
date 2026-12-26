@@ -43,6 +43,9 @@ theorem leg_paid (hs : IsComp H Q sponge) (budget : Option Nat) :
   bstep ks h14
   refine SemBWP.step (tagM_bwp (by wlt)) ?_
   intro _ _ _ _ ⟨_, _, h15, _⟩
+  bstep signed h32
+  bstep rest h17a
+  bstep low h17b
   bstep left h17
   bstep n h18
   bstep nonce h16
@@ -50,6 +53,12 @@ theorem leg_paid (hs : IsComp H Q sponge) (budget : Option Nat) :
   intro _ _ _ _ ⟨_, _, hless⟩
   refine SemBWP.step (ownM_bwp (by wlt) (by wlt)) ?_
   intro _ _ _ _ ⟨_, own⟩
+  bstep far hf0
+  bstep kept hf1
+  bstep same hfq
+  bstep last hf2
+  refine (SemBWP.of_semWP (wp_requireLeW (by wlt) (by wlt))).step ?_
+  intro _ _ _ _ ⟨_, _, hle⟩
   bfrag portM_bwp (by dlt) (by wlt) (by wlt) (by wlt) (by wlt) h0 with pt' h19
   bstep fn h20
   refine SemBWP.step (smallM_bwp (by wlt)) ?_
@@ -65,7 +74,6 @@ theorem leg_paid (hs : IsComp H Q sponge) (budget : Option Nat) :
   bstep seven h29
   bfrag chainM_bwp hs _ (by dlt) (by dall) with ev h30
   bfrag hashD_bwp hs (by dlt) (by dlt) with nm h31
-  bstep signed h32
   refine bwp_withGuard_bind (by wlt) fun g₁ _ _ _ _ => ?_
   refine (signedM_bwp (C := stepContractsAt H Q budget) rfl rfl hs (by dlt) (by dlt) (by wlt) (by wlt) (by wlt) (by wlt) (by wlt) h0 (by decide)).weaken ?_
   intro _ _ _ _ ⟨_, says⟩
@@ -88,10 +96,16 @@ theorem leg_paid (hs : IsComp H Q sponge) (budget : Option Nat) :
   have old_ : ChainIn H Q Dg.zero [k.v V, vk.v V, m.v V, fl.v V, cm.v V, pt.v V] := ChainIn.append.2 ⟨h23.2, h24.2⟩
   have new_ : ChainIn H Q Dg.zero [k.v V, vk.v V, ⟨(m.v V).a, V n.id + 1#64, (m.v V).c, (m.v V).d⟩, fl.v V, cm'.v V, pt'.v V] :=
     ChainIn.append.2 ⟨h23.2, h25.2⟩
-  have hl : ChainIn H Q Dg.zero (legOf (cw.tx.v V) (k.v V) (cm'.v V) (V x.1.id) (V x.2.id) (V y.1.id) (cm.v V) (vk.v V) (cw.inst.v V) (V n.id) (V cw.slot.id)) :=
+  have hl : ChainIn H Q Dg.zero (legOf (cw.tx.v V) (k.v V) (cm'.v V) (V x.1.id) (V x.2.id) (V y.1.id) (cm.v V) (vk.v V) (cw.inst.v V) (V n.id) (V last.id)) :=
     ChainIn.append.2 ⟨h27.2, h28.2⟩
-  have el : l.v V = chain H (legOf (cw.tx.v V) (k.v V) (cm'.v V) (V x.1.id) (V x.2.id) (V y.1.id) (cm.v V) (vk.v V) (cw.inst.v V) (V n.id) (V cw.slot.id)) :=
+  have el : l.v V = chain H (legOf (cw.tx.v V) (k.v V) (cm'.v V) (V x.1.id) (V x.2.id) (V y.1.id) (cm.v V) (vk.v V) (cw.inst.v V) (V n.id) (V last.id)) :=
     h28.1
+  -- What is claimed names the ledger's slot.
+  have eu : (V y.2.id).getLsbD 0 = false → V last.id = V cw.slot.id := fun w => by
+    have ahead : V far.id = 0#64 := by
+      rw [hfq, hf1, h32, maskOf_getLsbD_zero, w]
+      simp only [Bool.false_eq_true, ite_false, h0]
+    rw [hf2, ahead, BitVec.add_zero]
   rw [h24.1, h25.1] at h26
   rw [h32] at says h37 h35
   rw [h35, maskOf_not_eq] at h36
@@ -99,7 +113,7 @@ theorem leg_paid (hs : IsComp H Q sponge) (budget : Option Nat) :
   rw [el] at h36
   refine next.next' (.leg (cw.cx V) (k.v V) (vk.v V) (m.v V) (fl.v V) (cm.v V) (pt.v V) (cm'.v V) (pt'.v V) (acc.v V)
     (V x.1.id) (V x.2.id) (V y.1.id) (V fn.id) (V f.1.id) (V f.2.id) ((V y.2.id).getLsbD 0) op (V n.id) ⟨later, own⟩ h15 ne h19 ⟨h20, by rw [h20]; exact h21⟩ h22
-    old_ new_ h26 hl h31.2 h30.2 (fun t => ?_)) ?_ ?_ ⟨?_, trivial, trivial⟩
+    old_ new_ h26 (V last.id) ⟨hle rfl, eu⟩ hl h31.2 h30.2 (fun t => ?_)) ?_ ?_ ⟨?_, trivial, trivial⟩
   · have says := says (by simpa using t)
     rw [el] at says
     exact says
@@ -107,10 +121,12 @@ theorem leg_paid (hs : IsComp H Q sponge) (budget : Option Nat) :
   · simp only [CW.ac, Ac.after, h37, w64_zero]
     by_cases w : (V y.2.id).getLsbD 0 = true
     · simp only [w, ite_true]; rfl
-    · simp only [w, Bool.false_eq_true, ite_false, (h36 (by simpa using w)).1]; rfl
+    · rw [eu (by simpa using w)] at h36
+      simp only [w, Bool.false_eq_true, ite_false, (h36 (by simpa using w)).1]; rfl
   · by_cases w : (V y.2.id).getLsbD 0 = true
     · simp only [w, ite_true]; trivial
-    · simp only [w, Bool.false_eq_true, ite_false]; exact ⟨(h36 (by simpa using w)).2, trivial⟩
+    · rw [eu (by simpa using w)] at h36
+      simp only [w, Bool.false_eq_true, ite_false]; exact ⟨(h36 (by simpa using w)).2, trivial⟩
 
 theorem leg_region (hs : IsComp H Q sponge) :
     RegionSatisfiesContract solanaSquaredStepBook sponge (stepContracts H Q) legSrc := leg_paid hs none

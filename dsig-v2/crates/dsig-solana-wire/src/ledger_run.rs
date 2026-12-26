@@ -195,6 +195,12 @@ pub fn update_of(now: u64, skip: u64) -> Option<u64> {
     now.checked_add(skip).filter(|n| n >> KEY_DEPTH == now >> KEY_DEPTH && *n < u64::MAX)
 }
 
+/// How a leg is signed, as its item has it above the bit that says whether it is (Lean `legProg`): in the low ten bits how many of the account's nonces it leaves out, and above them how many
+/// slots after the ledger's the slot is that its signature names, the last it is good in (Lean `GoodIn`). Whoever signs does not know which batch takes the leg, and a one-time key signs once.
+pub fn leg_how(skip: u64, far: u64) -> Option<u64> {
+    (skip < GENERATION && far < 1 << (63 - KEY_DEPTH)).then_some(far << KEY_DEPTH | skip)
+}
+
 /// The first nonce of the generation after that of `nonce`, which an account has after a change of key (Lean `nextFirst`).
 pub fn next_first(nonce: u64) -> Option<u64> {
     ((nonce >> KEY_DEPTH) + 1).checked_mul(GENERATION)
@@ -740,15 +746,18 @@ impl Run {
         Ok(())
     }
 
-    /// The record, the commitment after, `(lamports, asset, amount)`, how many of the account's nonces it leaves out, the siblings, the signature's salt. The signature follows.
+    /// The record, the commitment after, `(lamports, asset, amount)`, how it is signed ([`leg_how`]), the siblings, the signature's salt. The signature follows.
     #[inline(never)]
     fn leg(&mut self, b: &mut Reader<'_>) -> Result<(), Refused> {
         self.inside()?;
         let [k, vk, m, fl, cm, pt] = record(b)?;
         let com = b.dg()?;
         let (d0, a, d1) = (b.word()?, b.word()?, b.word()?);
+        let how = b.word()?;
         // The nonce it is for, and the one after.
-        let n = update_of(m[1], b.word()?).ok_or(Refused::Amount)?;
+        let n = update_of(m[1], how % GENERATION).ok_or(Refused::Amount)?;
+        // The slot that the signature names: this one, or a later one.
+        let last = self.c.slot.checked_add(how >> KEY_DEPTH).ok_or(Refused::Amount)?;
         if place_of(n) >= LEG_KEYS {
             return Err(Refused::Signature);
         }
@@ -762,7 +771,7 @@ impl Run {
         let c = &mut self.c;
         c.nm = compress(&c.nm, &k);
         c.op = 2;
-        c.sign(&chain_from(ZERO, &[c.tx, k, com, [d0, a, d1, 0], cm, vk, c.inst, [1, n, c.slot, 0]]), salt, vk, n);
+        c.sign(&chain_from(ZERO, &[c.tx, k, com, [d0, a, d1, 0], cm, vk, c.inst, [1, n, last, 0]]), salt, vk, n);
         Ok(())
     }
 

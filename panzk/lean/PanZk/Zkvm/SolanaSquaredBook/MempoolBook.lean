@@ -323,10 +323,10 @@ theorem run_entries [Nonempty P] (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) (ho
       refine ⟨fun _ idle _ _ _ => by rw [idle] at first; exact absurd first (by decide), fun s salt items gs l₁ l e h mem _ nd => ?_⟩
       obtain ⟨it, l', _, h'⟩ := write_refines nb bc h first kind gone ok lamports out in_ old new put hw ha hn minted he
       exact go s salt _ _ _ _ (by simpa [Left.add] using e) h' (List.mem_append_left _ mem) (.inl rfl) nd
-    | leg _ k vk m fl cm pt cm' pt' acc' d0 a d1 fn' fa' fv' signed opened n later tag room moved lamports flow old new put hl hn he sig =>
+    | leg _ k vk m fl cm pt cm' pt' acc' d0 a d1 fn' fa' fv' signed opened n later tag room moved lamports flow old new put u good hl hn he sig =>
       obtain ⟨_, go⟩ := ih rfl hy
       refine ⟨fun _ idle _ _ _ => absurd idle opened, fun s salt items gs l₁ l e h mem w nd => ?_⟩
-      obtain ⟨it, g, l', _, h'⟩ := leg_refines nb h sigs later tag room moved lamports flow old new put hl hn he sig hx
+      obtain ⟨it, g, l', _, h'⟩ := leg_refines nb h sigs later tag room moved lamports flow old new put good hl hn he sig hx
       exact go s salt _ _ _ _ (by simpa [Left.add] using e) h' (List.mem_append_left _ mem) w nd
     | exit _ z rest_ opened amount small held_ told own _ hp owed_ he =>
       obtain ⟨_, go⟩ := ih rfl hy

@@ -481,9 +481,15 @@ impl Moves {
 
 /// How a leg or a change of key is authorized: a signature the program checks, or a claim. It says which nonce of the account it is for: the one the account has come to, or a later
 /// one of the same generation, and then those between are void.
+///
+/// The statement of a leg names a slot. What is claimed names the batch's own, since a key that is a program may read the time there, and so does a signature made for the batch it goes into
+/// ([`Auth::Signed`]). Whoever signs outside does not know which batch will take the leg, and a one-time key signs once: such a signature names the last slot that it is good in
+/// ([`Auth::SignedUntil`], Lean `GoodIn`). The account's nonce goes on with the leg, so it is taken once, in whichever of those slots.
 #[derive(Clone, Debug)]
 pub enum Auth {
     Signed(Signature),
+    /// A signature of a leg that names this slot, the batch's or a later one. No change of key has one: that names no slot.
+    SignedUntil(Signature, u64),
     /// For the nonce the account has.
     Claimed,
     /// For this one.
@@ -491,19 +497,58 @@ pub enum Auth {
 }
 
 impl Auth {
+    /// The one-time signature of a leg as an action carries it: [`Signature::to_bytes`], or [`Signature::to_bytes_until`] where it names the last slot that it is good in.
+    pub fn signed_from(b: &[u8]) -> Option<Auth> {
+        match b.len().checked_sub(Signature::BYTES)? {
+            0 => Signature::from_bytes(b).map(Auth::Signed),
+            8 => {
+                let (s, last) = b.split_at(Signature::BYTES);
+                Some(Auth::SignedUntil(Signature::from_bytes(s)?, u64::from_le_bytes(last.try_into().ok()?)))
+            }
+            _ => None,
+        }
+    }
+
+    /// The signature, where it is one.
+    pub fn signature(&self) -> Option<&Signature> {
+        match self {
+            Auth::Signed(s) | Auth::SignedUntil(s, _) => Some(s),
+            Auth::Claimed | Auth::ClaimedFor(_) => None,
+        }
+    }
+
     /// The nonce it is for, of an account with the nonce `now`.
     fn nonce(&self, now: u64) -> Result<u64, StepError> {
         let n = match self {
-            Auth::Signed(s) => s.nonce,
+            Auth::Signed(s) | Auth::SignedUntil(s, _) => s.nonce,
             Auth::Claimed => now,
             Auth::ClaimedFor(n) => *n,
         };
         n.checked_sub(now).and_then(|skip| wire::update_of(now, skip)).ok_or(StepError::Shape("a nonce that the account has gone past, or one that its key does not have"))
     }
 
-    /// The word of the tape: whether it is signed, and how many nonces it leaves out.
+    /// The slot that the statement of a leg names in a batch of the slot `now`: the batch's, or the one that its signature names when that is not over.
+    pub fn slot(&self, now: u64) -> Result<u64, StepError> {
+        match self {
+            Auth::SignedUntil(_, last) if *last < now => Err(StepError::Shape("a signature of a slot that is over")),
+            Auth::SignedUntil(_, last) => Ok(*last),
+            Auth::Signed(_) | Auth::Claimed | Auth::ClaimedFor(_) => Ok(now),
+        }
+    }
+
+    /// The word of the tape of a change of key: whether it is signed, and how many nonces it leaves out.
     fn word(&self, now: u64) -> Result<u64, StepError> {
-        Ok((self.nonce(now)? - now) << 1 | matches!(self, Auth::Signed(_)) as u64)
+        if matches!(self, Auth::SignedUntil(..)) {
+            return Err(StepError::Shape("a change of key names no slot"));
+        }
+        Ok((self.nonce(now)? - now) << 1 | self.signature().is_some() as u64)
+    }
+
+    /// The word of the tape of a leg ([`wire::leg_how`]) of an account with the nonce `now`, in a batch of the slot `slot`: whether it is signed, how many nonces it leaves out, and how many
+    /// slots after the batch's the slot is that its signature names.
+    fn leg_word(&self, now: u64, slot: u64) -> Result<u64, StepError> {
+        let how = wire::leg_how(self.nonce(now)? - now, self.slot(slot)? - slot).ok_or(StepError::Shape("a signature of a slot too far off"))?;
+        Ok(how << 1 | self.signature().is_some() as u64)
     }
 }
 
@@ -719,9 +764,14 @@ impl Batch {
 
     /// The same for the nonce `nonce`, which may be a later one than the account's.
     pub fn leg_digest_for(&self, tx: &Root, key: &Root, com: &Root, m: &Moves, nonce: u64) -> Option<Root> {
+        self.leg_digest_until(tx, key, com, m, nonce, self.ledger.slot)
+    }
+
+    /// The same, naming the slot `last` and not the ledger's: what a one-time key signs that is good in every batch up to that slot ([`Auth::SignedUntil`]).
+    pub fn leg_digest_until(&self, tx: &Root, key: &Root, com: &Root, m: &Moves, nonce: u64, last: u64) -> Option<Root> {
         let v = self.ledger.get(key)?;
         v.as_vk()?;
-        leg_claim(tx, self.ledger.slot, key, &record(key, v)?, com, m, nonce).digest(&self.inst)
+        leg_claim(tx, last, key, &record(key, v)?, com, m, nonce).digest(&self.inst)
     }
 
     pub fn tick(&mut self) {
@@ -984,13 +1034,13 @@ impl Batch {
         self.way(known);
         self.way(done);
         self.tape.push(how);
-        match auth {
-            Auth::Signed(s) => {
+        match auth.signature() {
+            Some(s) => {
                 self.far(s.shown.iter().copied());
                 self.far(s.path.iter().copied());
                 self.tape.extend([s.salt, 0]);
             }
-            Auth::Claimed | Auth::ClaimedFor(_) => {
+            None => {
                 self.tape.extend([0; 4]);
                 self.claims.push(Claim::Consent { vk: rec[1], key, next, nonce });
             }
@@ -1062,7 +1112,7 @@ impl Batch {
             let old = self.ledger.get(&g.key).ok_or(StepError::NoAccount)?;
             let mut v = old.as_vk().ok_or(StepError::NoAccount)?.clone();
             let rec = record(&g.key, old).ok_or(StepError::Shape("an account"))?;
-            let (nonce, how) = (g.auth.nonce(v.nonce)?, g.auth.word(v.nonce)?);
+            let (nonce, how) = (g.auth.nonce(v.nonce)?, g.auth.leg_word(v.nonce, self.ledger.slot)?);
             let claim = leg_claim(&tx, self.ledger.slot, &g.key, &rec, &g.commitment, &g.moves, nonce);
             super::bump(&mut v.port, NATIVE, g.moves.lamports as i128);
             if g.moves.asset != NATIVE {
@@ -1079,14 +1129,14 @@ impl Batch {
             self.tape.extend(g.commitment);
             self.tape.extend(&g.moves.words()[..3]);
             self.tape.push(how);
-            match &g.auth {
-                Auth::Signed(s) => {
+            match g.auth.signature() {
+                Some(s) => {
                     self.way(way);
                     self.far(s.shown.iter().copied());
                     self.far(s.path.iter().copied());
                     self.tape.push(s.salt);
                 }
-                Auth::Claimed | Auth::ClaimedFor(_) => {
+                None => {
                     self.way(way);
                     self.tape.extend([0; 3]);
                     self.claims.push(claim);

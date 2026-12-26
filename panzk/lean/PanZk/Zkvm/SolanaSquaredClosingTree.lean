@@ -315,8 +315,8 @@ noncomputable def insideBackend (H : Comp) (Q : Asked) (Says : Dg → (Nat → W
       decide (∃ y g program b, Inside H Q inst y g program b ∧ vk = wide (ledgerVk H program g.code) ∧ st = g.states H b ∧ Runs H Q Says b.inst b.pre b.post (saidOuts H b)) }
 
 theorem insideBackend_sigs (inst : Dg) : TakesSigs H Q (insideBackend H Q Says inst) inst where
-  leg tx key com d0 a d1 before vk nonce slot ps path small h :=
-    let ⟨p, ok⟩ := (provenBackend_sigs Says inst).leg tx key com d0 a d1 before vk nonce slot ps path small h
+  leg tx key com d0 a d1 before vk nonce slot u ps path small still h :=
+    let ⟨p, ok⟩ := (provenBackend_sigs Says inst).leg tx key com d0 a d1 before vk nonce slot u ps path small still h
     ⟨p, by show (_ || _) = true; rw [ok]; rfl⟩
   change vk key next n ps path small asked h := (provenBackend_sigs Says inst).change vk key next n ps path small asked h
 
@@ -387,8 +387,8 @@ theorem ShownBy.more {P : Type} [Nonempty P] {be : Backend P} {inst y : Dg} (h :
     rw [decide_eq_true (.inr ⟨y, g, program, b, i, rfl, rfl, r⟩), Bool.or_true]
 
 theorem TakesSigs.more {P : Type} {be : Backend P} (T : Digest → LegStatement → Prop) {inst : Dg} (h : TakesSigs H Q be inst) : TakesSigs H Q (withLegs be T) inst where
-  leg tx key com d0 a d1 before vk nonce slot ps path small o :=
-    let ⟨p, ok⟩ := h.leg tx key com d0 a d1 before vk nonce slot ps path small o
+  leg tx key com d0 a d1 before vk nonce slot u ps path small still o :=
+    let ⟨p, ok⟩ := h.leg tx key com d0 a d1 before vk nonce slot u ps path small still o
     ⟨p, by show (_ || _) = true; rw [ok]; rfl⟩
   change := h.change
 

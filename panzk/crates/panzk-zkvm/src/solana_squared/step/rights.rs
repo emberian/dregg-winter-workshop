@@ -192,7 +192,7 @@ impl Batch {
     /// Registration and creation precede the returned transaction.
     pub fn prepare_rights(&mut self, t: &Transaction, rights: &StepRightsBook) -> Result<(Transaction, Vec<Proof>), StepError> {
         rights.conserved()?;
-        if !t.writes.is_empty() || t.legs.iter().any(|g| matches!(g.auth, Auth::Signed(_))) {
+        if !t.writes.is_empty() || t.legs.iter().any(|g| g.auth.signature().is_some()) {
             return Err(StepError::Refused);
         }
         // conserved() ensures one issuer per asset within this transaction.

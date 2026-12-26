@@ -150,8 +150,8 @@ theorem Tree.Has.ok {t u : Tree M} (h : t.Has u) : t.Ok H Q N V Nm A → u.Ok H 
   | deeper i _ ih => intro o; exact ih (o.2.2.2.2.2 i).2.2
 
 theorem treeBackend_sigs (inst : Dg) {m : Nat} (leg : Fin m → ChildLeg) (kid : Fin m → Tree M) : TakesSigs H Q (treeBackend H Q N V inst leg kid) inst := by
-  refine ⟨fun tx key com d0 a d1 before vk nonce slot ps path few h => ?_, (l1Backend_sigs (H := H) (Q := Q) N inst).change⟩
-  obtain ⟨p, hp⟩ := (l1Backend_sigs (H := H) (Q := Q) N inst).leg tx key com d0 a d1 before vk nonce slot ps path few h
+  refine ⟨fun tx key com d0 a d1 before vk nonce slot u ps path few still h => ?_, (l1Backend_sigs (H := H) (Q := Q) N inst).change⟩
+  obtain ⟨p, hp⟩ := (l1Backend_sigs (H := H) (Q := Q) N inst).leg tx key com d0 a d1 before vk nonce slot u ps path few still h
   exact ⟨p, by simp only [treeBackend, hp, Bool.true_or]⟩
 
 /-- What L1 saw itself, the verifiers with the children take. -/
@@ -312,7 +312,7 @@ theorem leg_is_a_batch {vk : Dg} (own : Own H Q N vk) {st : LegStatement} {p : S
     | program => obtain ⟨_, _, _, _, _, _, _, v, _, _, e, _, a, q, _⟩ := of_decide_eq_true h; exact own.read _ a (q.symm.trans (wide_inj e).symm)
     | vault => obtain ⟨_, _, _, _, _, _, _, v, _, _, e, _, a, q, _⟩ := of_decide_eq_true h; exact own.read _ a (q.symm.trans (wide_inj e).symm)
     | tx => obtain ⟨_, _, _, _, _, _, _, v, _, _, e, _, a⟩ := of_decide_eq_true h; exact a
-    | oneTime => obtain ⟨_, _, _, _, _, _, _, v, _, _, e, _, a⟩ := of_decide_eq_true h; obtain rfl := wide_inj e; exact own.tree _ _ _ _ a
+    | oneTime => obtain ⟨_, _, _, _, _, _, _, v, _, _, e, _, _, _, a⟩ := of_decide_eq_true h; obtain rfl := wide_inj e; exact own.tree _ _ _ _ a
     | proof => obtain ⟨_, _, _, _, _, _, _, v, _, _, e, _, a⟩ := of_decide_eq_true h; obtain rfl := wide_inj e; rw [own.book] at a; cases a
   · exact ⟨i, e⟩
 
@@ -645,10 +645,11 @@ theorem run_leg_pays (nb : ¬ Broken H Q) {k : Nat} {c : Cx} {x : Left} {r : Dg}
     | write _ k _ _ _ _ _ _ _ _ _ _ _ first _ _ _ _ _ _ _ _ _ _ _ hn =>
       have b : c.op ≠ 0#64 := by rw [first]; decide
       exact ⟨fun o => absurd o b, fun _ => inside (ks' := [k]) b rfl rfl rfl rfl ⟨hn, trivial⟩ fun _ _ m => by cases m⟩
-    | leg _ k _ _ _ _ _ _ _ _ _ _ _ _ _ _ signed opened _ _ _ _ _ _ _ _ _ _ hl hn _ _ =>
+    | leg _ k _ _ _ _ _ _ _ _ _ _ _ _ _ _ signed opened _ _ _ _ _ _ _ _ _ _ _ good hl hn _ _ =>
       refine ⟨fun o => absurd o opened, fun _ => inside (ks' := [k]) (by simp) rfl rfl rfl rfl ⟨hn, trivial⟩ fun t z m l => ?_⟩
       cases signed
-      · simp only [Bool.false_eq_true, ite_false, List.mem_singleton] at m
+      · obtain rfl := good.claimed rfl
+        simp only [Bool.false_eq_true, ite_false, List.mem_singleton] at m
         subst m
         exact l.one nb ⟨_, _, _, _, _, _, _, _, _, _, rfl, hl⟩
       · simp at m

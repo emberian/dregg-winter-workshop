@@ -219,6 +219,13 @@ structure MayBe (b n : Word) : Prop where
   later : b.toNat ≤ n.toNat
   own : n.toNat / generation = b.toNat / generation
 
+/-- **The slot `u` that the statement of a leg names**, in a batch of the slot `now`. What is claimed names the ledger's own slot: a key that is a program may read the time there. A one-time
+signature may name a later slot, the last that it is good in: whoever signs does not know which batch will take it, and a one-time key signs once. The account's nonce goes on with the leg, so
+one signature is taken once, in whichever of those slots. -/
+structure GoodIn (signed : Bool) (now u : Word) : Prop where
+  still : now.toNat ≤ u.toNat
+  claimed : signed = false → u = now
+
 /-- What passes from item to item. Between actions `op` is `0`; in an execution `1`, and `2` once it has a leg. -/
 structure Cx where
   acc : Dg
@@ -308,17 +315,18 @@ inductive Step : Nat → Cx → Left → Cx → Prop where
                  ev := chainFrom H c.ev [⟨6#64, 0#64, 0#64, 0#64⟩,
                   chain H [if there then chain H (solRec k x m) else Dg.zero, chain H (solRec k x' m')]] }
   /-- An update of a key's account, for its nonce `n`: the one it has come to, or a later one of the same generation. The account goes on from `n`, so nothing that was signed for a nonce before it
-  is ever taken. -/
+  is ever taken. Its statement names the slot `u`: the ledger's, or under a one-time signature a later one, the last that the signature is good in (`GoodIn`). -/
   | leg (c : Cx) (k vk m fl cm pt cm' pt' acc' : Dg) (d0 a d1 fn' fa' fv' : Word) (signed : Bool) (opened : c.op ≠ 0#64)
       (n : Word) (turn : MayBe m.b n) (tag : m.a = tagPlain ∨ m.a = tagFloor) (room : n + 1#64 ≠ 0#64) (moved : PortAdd pt d0 a d1 pt')
       (lamports : fn' = c.fn + d0 ∧ Small fn') (flow : FlowAdd c.fa c.fv a d1 fa' fv')
       (old : ChainIn H Q Dg.zero [k, vk, m, fl, cm, pt])
       (new : ChainIn H Q Dg.zero [k, vk, ⟨m.a, n + 1#64, m.c, m.d⟩, fl, cm', pt'])
       (put : Put H Q (slotOf k) (chain H [k, vk, m, fl, cm, pt]) (chain H [k, vk, ⟨m.a, n + 1#64, m.c, m.d⟩, fl, cm', pt']) c.acc acc')
-      (hl : ChainIn H Q Dg.zero (legOf c.tx k cm' d0 a d1 cm vk c.inst n c.slot)) (hn : Q c.nm k)
+      (u : Word) (good : GoodIn signed c.slot u)
+      (hl : ChainIn H Q Dg.zero (legOf c.tx k cm' d0 a d1 cm vk c.inst n u)) (hn : Q c.nm k)
       (he : ChainIn H Q c.ev [⟨7#64, 0#64, 0#64, 0#64⟩, chain H (callOf c.tx k cm' d0 a d1)])
       (sig : signed = true → n.toNat % 2 ^ keyDepth < legKeys ∧
-        ∃ ps path, SigOk H Q vk n.toNat (chain H (legOf c.tx k cm' d0 a d1 cm vk c.inst n c.slot)) ps path) :
+        ∃ ps path, SigOk H Q vk n.toNat (chain H (legOf c.tx k cm' d0 a d1 cm vk c.inst n u)) ps path) :
       Step 8 c { claims := if signed then [] else [chain H (legOf c.tx k cm' d0 a d1 cm vk c.inst n c.slot)] }
         { c with acc := acc', nm := H c.nm k, fn := fn', fa := fa', fv := fv', op := 2#64
                  ev := chainFrom H c.ev [⟨7#64, 0#64, 0#64, 0#64⟩, chain H (callOf c.tx k cm' d0 a d1)] }
@@ -1184,7 +1192,8 @@ def ownM (b n : W .u64) : SemM Unit := do
   requireEqW x y
 
 /-- `8`: the record; the commitment after; `(lamports, asset)`, `(amount, how)`, `(siblings, signature)`, `(siblings of the
-one-time key, the signature's salt)`. The lowest bit of `how` says whether it is signed, and the others how many of the account's nonces it leaves out. -/
+one-time key, the signature's salt)`. The lowest bit of `how` says whether it is signed, the ten above it how many of the account's nonces it leaves out, and the rest how many slots after the
+ledger's the slot is that a signature names (`GoodIn`): none where the leg is claimed. -/
 def legProg : SemM (W .u64) := do
   let p ← arg0W
   let c := cw
@@ -1206,11 +1215,19 @@ def legProg : SemM (W .u64) := do
   let p₁₀ ← addKW p 17#64
   let (ksib, salt) ← consReadW p₁₀.toConsPtr
   let _ ← tagM m.a
-  let left ← shrW how 1
+  let signed ← bit0W how
+  let rest ← shrW how 1
+  let low ← constW 1023#64
+  let left ← rest &&w low
   let n ← m.b +w left
   let nonce ← n +w one
   requireLtW m.b nonce
   ownM m.b n
+  let far ← shrW how 11
+  let kept ← muxW signed far zero
+  requireEqW far kept
+  let last ← c.slot +w far
+  requireLeW c.slot last
   let pt' ← portM pt d0 a d1 zero
   let fn ← c.fn +w d0
   smallM fn
@@ -1220,11 +1237,10 @@ def legProg : SemM (W .u64) := do
   let new ← chainM head [⟨m.a, nonce, m.c, m.d⟩, fl, cm', pt']
   let acc ← putM sib k old new c.acc
   let call ← chainM z [c.tx, k, cm', ⟨d0, a, d1, zero⟩]
-  let l ← chainM call [cm, vk, c.inst, ⟨one, n, c.slot, zero⟩]
+  let l ← chainM call [cm, vk, c.inst, ⟨one, n, last, zero⟩]
   let seven ← constW 7#64
   let ev ← chainM c.ev [⟨seven, zero, zero, zero⟩, call]
   let nm ← hashD c.nm k
-  let signed ← bit0W how
   let _ ← withGuard signed (signedM l vk n salt sig ksib zero legKeys)
   let not ← ~w signed
   let cl ← withGuard not (hashD c.claims l)

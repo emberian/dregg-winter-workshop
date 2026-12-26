@@ -66,6 +66,9 @@ struct Journey {
 
 /// How long a node may be gone that starts again.
 const GONE: Duration = Duration::from_secs(30);
+/// For how many slots after the next one a payment's signature is good. A batch is a slot, and batches follow one another where somebody always waits: what took a while to sign, or
+/// waited at the door, is still taken, and with the one-time key that signed it.
+const GOOD_FOR: u64 = 64;
 
 /// `f`, tried again for as long as that when it fails: a node is killed and starts again while people use the network.
 fn patiently<T>(f: impl Fn() -> Result<T, String>) -> Result<T, String> {
@@ -76,6 +79,12 @@ fn patiently<T>(f: impl Fn() -> Result<T, String>) -> Result<T, String> {
             r => return r,
         }
     }
+}
+
+/// Whether the network says by `e` that what was signed is no signature for the account as it is: then another one-time key signs. Anything else is said of the door or of the batch, and what
+/// was signed is still good.
+fn void(e: &str) -> bool {
+    e.contains("signature") || e.contains("nonce")
 }
 
 fn num(v: &Value) -> Result<u64, String> {
@@ -215,12 +224,16 @@ impl Journey {
         })
     }
 
-    /// Submit what `make` makes for the slot of the next batch, again if the batch went without it: the number of its batch. It takes `spends` lamports from `who`, and nothing else does meanwhile.
+    /// Submit what `make` signs, good in every batch up to the slot that it is given: the number of its batch. It takes `spends` lamports from `who`, and nothing else does meanwhile.
+    ///
+    /// What was signed is sent again as it is while its slots last, whether the door was busy or the batch went without it: it is signed once, with one one-time key. It is signed anew when the
+    /// network says that this signature is none, or when its last slot is over.
     ///
     /// An answer can be lost though the network took the action, and whoever sends it again then pays twice or is refused. So what `who` has is looked at first, and `is_in` says of a batch whether
     /// it has the action.
     fn act(&self, who: &User, spends: u64, is_in: impl Fn(u64) -> Result<bool, String>, make: impl Fn(u64) -> Result<MempoolAction, String>) -> Result<u64, String> {
         let ((first, _), had, mut asked) = (self.certified()?, self.holds(who)?, false);
+        let mut signed: Option<(Value, u64)> = None;
         self.until("the action to be taken", || {
             let (next, slot) = self.certified()?;
             if asked && self.holds(who)? + spends == had {
@@ -231,9 +244,16 @@ impl Journey {
                 }
                 return Err("the account has paid, and no batch says for what".into());
             }
-            let body = serde_json::to_value(make(slot)?).map_err(|e| e.to_string())?;
+            let body = match signed.take().filter(|s| slot <= s.1) {
+                Some(s) => s,
+                None => (serde_json::to_value(make(slot + GOOD_FOR)?).map_err(|e| e.to_string())?, slot + GOOD_FOR),
+            };
             asked = true;
-            Ok(Some(num(&self.ask("/submit", Some(&body))?["seq"])?))
+            let answer = self.ask("/submit", Some(&body.0));
+            if !answer.as_ref().is_err_and(|e| void(e)) {
+                signed = Some(body);
+            }
+            Ok(Some(num(&answer?["seq"])?))
         })
     }
 
@@ -280,7 +300,7 @@ impl Journey {
         Ok(self.shown(k)?.map_or(0, |a| a.1))
     }
 
-    /// `from` pays `to` here, whose key signs too, or its own address on L1.
+    /// `from` pays `to` here, whose key signs too, or its own address on L1. Their signatures are good in every batch up to the slot `slot`.
     fn pays(&self, salt: Root, from: &User, to: Option<&User>, lamports: u64, slot: u64) -> Result<MempoolAction, String> {
         let above = from.address;
         let exits: Vec<Crossing> = if to.is_none() { vec![Crossing::value(key_of(&above), lamports)] } else { vec![] };
@@ -293,7 +313,7 @@ impl Journey {
             let before = narrow(&a.commitment).ok_or("a commitment")?;
             let turn = k.keys.turn(a, 0)?;
             let leg = Claim::Leg { tx, key: k.account(), commitment: COMMITMENT, moves: Moves::lamports(n), before, vk: turn.vk(), nonce: turn.nonce, slot };
-            let auth = turn.sign(&leg.digest(&inst).ok_or("a leg")?)?;
+            let auth = turn.sign_until(&leg.digest(&inst).ok_or("a leg")?, slot)?;
             turns.push(turn);
             Ok(auth)
         };
@@ -567,7 +587,8 @@ impl Journey {
             let given = given(&pinned_slab, &self.m.handoff()?, &v, &key)?;
             let ticket = given.ticket;
             let salt = [0x6767, u64::from_le_bytes(fresh_secret()?[..8].try_into().expect("8 bytes")), 0, 0];
-            let inner = self.pays(salt, alice, Some(bob), GGM_PAY, slot)?;
+            // The envelope is opened in a batch after the one that takes it: the payment inside is good until then and past it.
+            let inner = self.pays(salt, alice, Some(bob), GGM_PAY, slot + GOOD_FOR)?;
             let plain = serde_json::to_vec(&inner).map_err(|e| e.to_string())?;
             let env = given.seal(None, &plain, &fresh_secret()?, |word| owner.sign(word).to_bytes())?;
             let action = MempoolAction::SealedGgEnvelope {

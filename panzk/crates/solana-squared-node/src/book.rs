@@ -2060,14 +2060,15 @@ pub(crate) fn vk_account<'a>(l: &'a Ledger, k: &Root) -> Result<&'a panzk_zkvm::
     l.get(k).and_then(Account::as_vk).ok_or_else(|| "no account of a key there".into())
 }
 
-/// How a leg is shown: a one-time signature, or an Ed25519 signature with its key.
+/// How a leg is shown: a one-time signature, or an Ed25519 signature with its key. A one-time signature is of the slot of the batch that takes it and of no other, or it has after it the last
+/// slot that it is good in ([`Auth::SignedUntil`]): whoever signs it then need not know which batch that will be, and uses one one-time key.
 pub(crate) fn authority(auth: &str, signer: Option<&str>) -> Result<(Auth, Option<Proof>), String> {
     match signer.filter(|s| !s.is_empty()) {
         Some(pk) => {
             let desc = VkDesc::Signer(decode_hex_exact("a signer's key", pk)?);
             Ok((Auth::Claimed, Some(Proof::Signed { desc, signature: decode_hex_exact("a signature", auth)? })))
         }
-        None => Ok((Auth::Signed(Signature::from_bytes(&unhex("a signature", auth)?).ok_or("not a one-time signature")?), None)),
+        None => Ok((Auth::signed_from(&unhex("a signature", auth)?).ok_or("not a one-time signature")?, None)),
     }
 }
 
@@ -2158,16 +2159,24 @@ impl Work {
     fn not_signed(&self, t: &Transaction) -> Option<String> {
         let tx = t.digest();
         t.legs.iter().enumerate().find_map(|(i, g)| {
-            let Auth::Signed(s) = &g.auth else { return None };
+            let s = g.auth.signature()?;
             // A second leg of an account is signed for what the first leaves of it, which is not here yet.
             if t.legs[..i].iter().any(|h| h.key == g.key) {
                 return None;
             }
             let v = self.batch.ledger().get(&g.key).and_then(Account::as_vk)?;
-            let m = self.batch.leg_digest_for(&tx, &g.key, &g.commitment, &g.moves, s.nonce)?;
+            // The slot that it names: this batch's, or a later one. One that names a slot which is over is refused where the batch is made, and says so there.
+            let named = g.auth.slot(self.slot()).ok()?;
+            let m = self.batch.leg_digest_until(&tx, &g.key, &g.commitment, &g.moves, s.nonce, named)?;
             (!narrow(&v.vk).is_some_and(|vk| sig_ok(&vk, s.nonce, &m, s))).then(|| {
                 let of = hex::encode(address_of(&g.key));
-                format!("the signature with the number {} is not one of the account {of} for this transaction: the account is at {}, and the ledger at slot {}", s.nonce, v.nonce, self.slot())
+                let until = if matches!(g.auth, Auth::SignedUntil(..)) { format!(", which it is to be taken in up to slot {named}") } else { String::new() };
+                format!(
+                    "the signature with the number {} is not one of the account {of} for this transaction{until}: the account is at {}, and the ledger at slot {}",
+                    s.nonce,
+                    v.nonce,
+                    self.slot()
+                )
             })
         })
     }
@@ -5285,6 +5294,95 @@ mod tests {
             Err(e) => e,
         };
         assert!(why.contains("the vault's own address"), "{why}");
+    }
+
+    /// **A payment that is signed once is taken while the ledger goes on.** Its signatures name the last slot that they are good in. Whichever of the next batches it comes to would take it, and
+    /// four go by before one has it: that one takes it, and each account has used one one-time key. It is not taken again in a slot that it still names. One that names a slot which is over is
+    /// refused, and so is one whose action names a later slot than was signed.
+    #[test]
+    fn a_payment_signed_once_is_taken_in_a_later_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let made = generate_cluster_configs(&KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 0, pool: false, ..KeygenOptions::new(dir.path().join("net")) }).unwrap();
+        let env = |n: u8| Env::new(&made.manifest, None, &dir.path().join(n.to_string())).unwrap();
+        let (sequencer, member) = (env(1), env(2));
+        let state = DeskState::genesis(&member, &made.manifest).unwrap();
+        let mut t = Two::new(sequencer, member, state);
+        let (inst, plain) = (t.member.inst, [1, 0, 0, 0]);
+        let of = |n: u8| {
+            let k = Keys::new([n; 32]);
+            (home_of(&k.vk(), None, &plain, 0), k)
+        };
+        let (a, b) = (of(1), of(3));
+        // `a` pays `b`, each for its nonce. The signatures are of the slot `signed`: the one batch's, or with `names` the last that they are good in, which the action then says.
+        let pays = |nonces: [u64; 2], signed: u64, names: Option<u64>, n: u64, made: bool| {
+            let (salt, keys) = ([n, signed, 7, 9], [a.0, b.0]);
+            let tx = tx_of(&salt, &[], keys.into_iter());
+            let sign = |k: &(Root, Keys), nonce: u64, n: i64| {
+                let leg = Claim::Leg { tx, key: k.0, commitment: plain, moves: Moves::lamports(n), before: plain, vk: k.1.vk(), nonce, slot: signed };
+                let s = k.1.sign(nonce, &leg.digest(&inst).unwrap()).unwrap();
+                hex::encode(names.map_or_else(|| s.to_bytes(), |last| s.to_bytes_until(last)))
+            };
+            MempoolAction::TransferOrExit {
+                salt, from: a.0, from_new_commitment: plain, to: Some(b.0), to_new_commitment: Some(plain), to_new_vk: made.then(|| b.1.vk()), exit_recipient_hex: None,
+                lamports: n, asset: NATIVE, token_amount: 0, fee: 0, auth_hex: [sign(&a, nonces[0], -(n as i64)), sign(&b, nonces[1], n as i64)].join(","), signer_pubkey_hex: None,
+            }
+        };
+        // What the next batch would say of `action`, were it the one to have it. Nothing is kept.
+        let would = |t: &mut Two, action: &MempoolAction| {
+            let public = PublicPart { slot: t.state.tip.slot + 1, inbox: t.state.ledger.inbox, deposits: vec![], items: vec![action.clone().into()], prices: [1, 1, 1_000], ..PublicPart::default() };
+            match assemble(&mut t.sequencer, &t.state, &public, &[], true) {
+                Ok(a) => a.results[0].clone().map(drop),
+                Err(e) => Err(e),
+            }
+        };
+        let stands = |t: &Two| {
+            let at = |k: &Root| t.state.ledger.get(k).unwrap();
+            [&a.0, &b.0].map(|k| (panzk_zkvm::solana_squared::net(&at(k).holds(), NATIVE), at(k).as_vk().unwrap().nonce))
+        };
+        let create = MempoolAction::CreateAccount { vk: a.1.vk(), commitment: plain, number: 0, signer_pubkey_hex: None };
+        t.batch(&[], vec![create], &[]);
+        let slot = t.state.ledger.slot + 1;
+        t.batch(&[(address_of(&a.0), 9_000)], vec![pays([0, 0], slot, None, 1_000, true)], &[]);
+        assert_eq!(stands(&t), [(8_000, 1), (1_000, 1)]);
+        // Signed now, once: good in the next five slots.
+        let last = t.state.ledger.slot + 5;
+        let once = pays([1, 1], last, Some(last), 2_000, false);
+        // What is signed for the next batch alone is over when that has gone by.
+        let exact = pays([1, 1], slot + 1, None, 2_000, false);
+        assert_eq!(would(&mut t, &exact), Ok(()));
+        for gone in 0..4 {
+            assert_eq!(would(&mut t, &once), Ok(()), "after {gone} batches");
+            t.batch(&[], vec![], &[]);
+            assert!(would(&mut t, &exact).is_err());
+        }
+        assert_eq!((t.state.ledger.slot + 1, stands(&t)), (last, [(8_000, 1), (1_000, 1)]));
+        // The fifth batch, of the last slot that it names, has it.
+        let took = t.batch(&[], vec![once.clone()], &[]);
+        assert!(took.results.iter().all(Result::is_ok), "{:?}", took.results);
+        assert_eq!(stands(&t), [(6_000, 2), (3_000, 2)]);
+        // A second, good for five slots, goes into the next batch; in the slots that it still names it is not taken again.
+        let far = t.state.ledger.slot + 5;
+        let second = pays([2, 2], far, Some(far), 500, false);
+        let took = t.batch(&[], vec![second.clone()], &[]);
+        assert!(took.results.iter().all(Result::is_ok), "{:?}", took.results);
+        assert_eq!(stands(&t), [(5_500, 3), (3_500, 3)]);
+        for _ in 0..2 {
+            assert!(would(&mut t, &second).is_err());
+            let again = t.batch(&[], vec![second.clone()], &[]);
+            assert!(again.results.iter().all(Result::is_err));
+            assert_eq!(stands(&t), [(5_500, 3), (3_500, 3)]);
+        }
+        // One slot after the last that it names, a signature is none; and an action that names a later slot than was signed is refused by the program, which reads the signature.
+        let short = t.state.ledger.slot + 1;
+        let late = pays([3, 3], short, Some(short), 500, false);
+        let stretched = pays([3, 3], short, Some(short + 4), 500, false);
+        assert_eq!(would(&mut t, &late), Ok(()));
+        t.batch(&[], vec![], &[]);
+        let over = would(&mut t, &late).unwrap_err();
+        assert!(over.contains("a slot that is over"), "{over}");
+        let none = would(&mut t, &stretched).unwrap_err();
+        assert!(none.contains("is not one of the account"), "{none}");
+        assert_eq!(stands(&t), [(5_500, 3), (3_500, 3)]);
     }
 
     /// What L1 deposits to a note's box becomes that note by an action that nobody signs, once, for the fee in the box's address. The account need not be there before.

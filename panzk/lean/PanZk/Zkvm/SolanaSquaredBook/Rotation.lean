@@ -200,7 +200,7 @@ theorem signed_change_position (nb : ¬ Broken H Q) {inst : Dg} {acts : List (Ac
     | paid _ _ ih => exact ih
     | @leg v w l tx slot g ok _ ih =>
       refine List.forall_mem_cons.2 ⟨?_, ih⟩
-      obtain ⟨_, _, _, _, _, _, _, x, nonce, _, ev, st, few, sig⟩ := of_decide_eq_true ok
+      obtain ⟨_, _, _, _, _, _, _, x, nonce, _, ev, st, few, _, _, sig⟩ := of_decide_eq_true ok
       have en := legSt_nonce st
       have ex : x = nar v.vk := by rw [ev, nar_wide]
       rw [← en] at few sig
@@ -238,18 +238,19 @@ theorem a_change_is_taken (bc : BookCfg H Q cfg) {inst : Dg} {s : L2State} {k x 
   simp only [Bool.and_eq_true, Bool.not_eq_true', beq_iff_eq]
   exact ⟨⟨⟨⟨by simpa using fresh, List.contains_iff_mem.2 known⟩, ok⟩, by rw [free_]; rfl⟩, own⟩
 
-/-- **So with a leg.** The holder signs it for any nonce of the generation, from the account's on, that a leg may have; the account, if it can pay, stands where the leg says, and goes on from the nonce after. -/
-theorem a_leg_is_taken {inst : Dg} {l : Ledger} {tx k x com cm : Dg} {d0 a d1 slot : Word} {v : VkAccount} (g : get (wide k) l = some (.vk v)) (key : v.vk = wide x)
+/-- **So with a leg.** The holder signs it for any nonce of the generation, from the account's on, that a leg may have, and names the last slot `u` that the signature is good in. In every slot up
+to that one the account, if it can pay, stands where the leg says, and goes on from the nonce after: so whoever signs need not know which batch takes it, and signs once. -/
+theorem a_leg_is_taken {inst : Dg} {l : Ledger} {tx k x com cm : Dg} {d0 a d1 slot u : Word} {v : VkAccount} (g : get (wide k) l = some (.vk v)) (key : v.vk = wide x)
     (stands : v.commitment = wide cm) {n : Nat} (later : v.nonce ≤ n) (own : n / generation = v.nonce / generation) (small : n < 2 ^ 64) (left : n % 2 ^ keyDepth < legKeys)
-    (pays : solvent (adjust v.port (ofDeltas (deltasOf d0 a d1))) = true) {ps : Sig} {path : List Dg}
-    (sig : SigOk H Q x n (chain H (legOf tx k com d0 a d1 cm x inst (w64 n) slot)) ps path) :
+    (pays : solvent (adjust v.port (ofDeltas (deltasOf d0 a d1))) = true) (still : slot.toNat ≤ u.toNat) {ps : Sig} {path : List Dg}
+    (sig : SigOk H Q x n (chain H (legOf tx k com d0 a d1 cm x inst (w64 n) u)) ps path) :
     leg (sigBackend H Q inst) (wide tx) slot.toNat l ⟨wide k, wide com, deltasOf d0 a d1, (ps, path), n - v.nonce⟩ =
       some (put (wide k) (.vk { v with commitment := wide com, port := adjust v.port (ofDeltas (deltasOf d0 a d1)), nonce := n + 1 }) l) := by
   classical
   have e : (w64 n).toNat = n := w64_toNat small
   have count : v.nonce + (n - v.nonce) = n := Nat.add_sub_of_le later
   have ok : (sigBackend H Q inst).leg v.vk (legSt tx k com d0 a d1 cm (w64 n) slot) (ps, path) = true :=
-    decide_eq_true ⟨tx, k, com, d0, a, d1, cm, x, w64 n, slot, key, rfl, by rw [e]; exact left, by rw [e]; exact sig⟩
+    decide_eq_true ⟨tx, k, com, d0, a, d1, cm, x, w64 n, slot, key, rfl, by rw [e]; exact left, u, still, by rw [e]; exact sig⟩
   simp only [legSt, e] at ok
   have turn : inKey v.nonce (n - v.nonce) = true := inKey_iff.2 (by rw [count]; exact own)
   simp only [leg, g, VkAccount.states, VkAccount.after, count, stands, ok, pays, turn, Bool.and_self, ite_true]

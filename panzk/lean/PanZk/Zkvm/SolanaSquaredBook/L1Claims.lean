@@ -107,7 +107,7 @@ noncomputable def l1Backend (H : Comp) (Q : Asked) (N : Native M) (inst : Dg) : 
         N.signs owner (wide (chain H (legOf tx key com d0 a d1 before v inst nonce slot))) = true
     | .vault floor circuit owner i o ws => N.made (.vault floor circuit owner) = true ∧ v = N.vk (.vault floor circuit owner) ∧ N.satisfied circuit i o ws = true ∧ before = N.cell i ∧ com = N.cell o ∧
         (a = 0#64 ∧ d1 = 0#64 ∧ d0.toInt = (i : Int) - o) ∧ N.signs owner (wide (chain H (legOf tx key com d0 a d1 before v inst nonce slot))) = true
-    | .oneTime ps path => SigOk H Q v nonce.toNat (chain H (legOf tx key com d0 a d1 before v inst nonce slot)) ps path
+    | .oneTime ps path => ∃ u : Word, slot.toNat ≤ u.toNat ∧ SigOk H Q v nonce.toNat (chain H (legOf tx key com d0 a d1 before v inst nonce u)) ps path
     | .proof => N.proves v (chain H (legOf tx key com d0 a d1 before v inst nonce slot)) = true
     | .tx _ => False)
   handover vk u key n next p := match p with
@@ -124,9 +124,9 @@ noncomputable def l1Backend (H : Comp) (Q : Asked) (N : Native M) (inst : Dg) : 
     | _ => false
 
 theorem l1Backend_sigs (N : Native M) (inst : Dg) : TakesSigs H Q (l1Backend H Q N inst) inst where
-  leg tx key com d0 a d1 before vk nonce slot ps path _ h := ⟨.oneTime ps path, by
+  leg tx key com d0 a d1 before vk nonce slot u ps path _ still h := ⟨.oneTime ps path, by
     classical
-    exact decide_eq_true ⟨tx, key, com, d0, a, d1, before, vk, nonce, slot, rfl, rfl, h⟩⟩
+    exact decide_eq_true ⟨tx, key, com, d0, a, d1, before, vk, nonce, slot, rfl, rfl, u, still, h⟩⟩
   change vk key next n ps path _ _ h := ⟨.oneTime ps path, by
     classical
     exact decide_eq_true ⟨vk, key, next, n, rfl, rfl, rfl, rfl, rfl, h⟩⟩

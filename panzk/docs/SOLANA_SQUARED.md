@@ -131,7 +131,14 @@ signs it, and the program and L1's own run check that signature as they check a 
 only where the account's lamports go when the vault has ended. So whatever an account signed, a change is left to it and after that its way out, and no one-time key signs for two nonces, though an old key
 come back.
 
-**A one-time key signs one message, ever, in one ledger.** A leg names the slot of the batch it is for, so a payment that missed its batch is another message when it is signed for the next. It is signed for a
+**A one-time key signs one message, ever, in one ledger, and a payment needs one.** The statement of a leg names a slot. What a program's proof or an Ed25519 key shows is of the slot of its batch: a program may
+read the time there (a guardian's delay, a deadline). A one-time signature names the last slot that it is good in, and the program, L1's run and the verifiers take it in every batch up to that one
+(`Program.lean` `GoodIn`, `Step.leg`; `TakesSigs.leg`; `Rotation.a_leg_is_taken`). Whoever signs does not know which batch will have the leg: a wallet takes seconds to sign, batches follow one another, and
+with a signature of one slot most payments came too late and each try used a key (25 members, 19 people, five minutes: 141 signatures of a slot that was over). The item of a leg says how many slots
+after the batch's that slot is (`ledger_run::leg_how`), and an action carries it after the signature, in eight bytes (`Signature::to_bytes_until`); without them the signature is of the batch's own slot. It is
+taken once, since the account's nonce goes on with the leg and its transaction is done, and whoever signs again for a later nonce makes it void before its slot is over.
+
+A payment that did miss its last slot is another message when it is signed again. It is signed for a
 later nonce, with a one-time key that signed nothing: the program and L1's run take a leg or a change of key for any nonce of the key's generation from the account's on, the account goes on after that one, and whatever was signed for
 the nonces between is void (`ledger_run`'s item says how many are left out; the signature carries its nonce). The salt stays, so all the tries are one transaction, and it is done once whichever arrives.
 Whoever signs keeps the nonces it signed for before it gives a signature away, whether a batch takes it or not (`step/keys.rs` `plan`; `Holder.lean` `one_message_a_key`, `the_next_is_taken`). Each ledger has

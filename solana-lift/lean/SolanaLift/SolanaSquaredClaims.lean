@@ -39,8 +39,8 @@ noncomputable def withRuns (K : SbpfWordSem.Dig → SbpfWordSem.Dig → SbpfWord
 
 theorem withRuns_sigs {H : Comp} {Q : Asked} {env : ExecEnv} {r : Reading} {be : Backend P} {inst : Dg} (h : TakesSigs H Q be inst) :
     TakesSigs H Q (withRuns K env r be) inst where
-  leg tx key com d0 a d1 before vk nonce slot ps path few ok :=
-    let ⟨p, hp⟩ := h.leg tx key com d0 a d1 before vk nonce slot ps path few ok
+  leg tx key com d0 a d1 before vk nonce slot u ps path few still ok :=
+    let ⟨p, hp⟩ := h.leg tx key com d0 a d1 before vk nonce slot u ps path few still ok
     ⟨.inl p, hp⟩
   change vk key next n ps path few hu ok :=
     let ⟨p, hp⟩ := h.change vk key next n ps path few hu ok

@@ -144,11 +144,11 @@ theorem closedStepBook_sound (hs : IsComp H Q sponge) (hp : IsPerm P sponge) (ob
 def TakesOrders (H : Comp) (Q : Asked) (P : Permutation) (be : Backend E) (inst : Dg) : Prop :=
   ∀ o : Order, o.Runs H → RunsHere P inst o.here → o.Hashed H Q P → ∃ p, be.ordered (stOf (o.tx H P) o.slot feeW (o.items H P)) p = true
 
-/-- The verifiers take what a key says (`Says`): of a leg; of a change of key, for the instance; they take a leg that the program its key is takes (`Ran`); and
-they take a key that a floor lists. -/
+/-- The verifiers take what a key says (`Says`): of a leg, for the slot that it names and for every one before it (`GoodIn`); of a change of key, for the instance; they take a leg that the
+program its key is takes (`Ran`), which is of its own slot; and they take a key that a floor lists. -/
 structure TakesKeys (H : Comp) (Q : Asked) (be : Backend E) (inst : Dg) : Prop where
-  leg : ∀ (tx key com : Dg) (d0 a d1 : Word) (before vk : Dg) (nonce slot : Word),
-    Says H Q vk nonce.toNat (chain H (legOf tx key com d0 a d1 before vk inst nonce slot)) →
+  leg : ∀ (tx key com : Dg) (d0 a d1 : Word) (before vk : Dg) (nonce slot u : Word), slot.toNat ≤ u.toNat →
+    Says H Q vk nonce.toNat (chain H (legOf tx key com d0 a d1 before vk inst nonce u)) →
       ∃ p, be.leg (wide vk) (legSt tx key com d0 a d1 before nonce slot) p = true
   ran : ∀ (tx key com : Dg) (d0 a d1 : Word) (before vk : Dg) (nonce slot : Word),
     Ran H Q before com d0 a d1 vk (chain H (legOf tx key com d0 a d1 before vk inst nonce slot)) →
@@ -161,7 +161,7 @@ structure TakesKeys (H : Comp) (Q : Asked) (be : Backend E) (inst : Dg) : Prop w
 
 /-- Such verifiers take the one-time signatures that the step's own region reads. -/
 theorem TakesKeys.sigs {inst : Dg} (keys : TakesKeys H Q be inst) : TakesSigs H Q be inst where
-  leg tx key com d0 a d1 before vk nonce slot ps path _ h := keys.leg tx key com d0 a d1 before vk nonce slot (.one ps path h)
+  leg tx key com d0 a d1 before vk nonce slot u ps path _ still h := keys.leg tx key com d0 a d1 before vk nonce slot u still (.one ps path h)
   change vk key next n ps path _ hu h := keys.consent vk key next n hu (.one ps path h)
 
 theorem wallet_good {n : Word} (h : n.toNat < lim) : goodSol (wallet n) = true := by
@@ -233,7 +233,7 @@ theorem Shown.held {inst y : Dg} {here : Word × Word × Word} (takes : TakesOrd
     simp only [Discharge.ok, evidenceOk, Bool.and_eq_true, decide_eq_true_eq]
     exact ⟨⟨⟨shape.1, shape.2.1⟩, shape.2.2 p⟩, ok⟩
   | leg tx key com d0 a d1 before vk nonce slot _ hashed says =>
-    obtain ⟨p, ok⟩ := keys.leg tx key com d0 a d1 before vk nonce slot says
+    obtain ⟨p, ok⟩ := keys.leg tx key com d0 a d1 before vk nonce slot slot (Nat.le_refl _) says
     exact ⟨_, .leg tx key com d0 a d1 before vk nonce slot p ok, hashed, rfl⟩
   | ran tx key com d0 a d1 before vk nonce slot hashed took =>
     obtain ⟨p, ok⟩ := keys.ran tx key com d0 a d1 before vk nonce slot took
@@ -406,8 +406,9 @@ noncomputable def closedBackend (H : Comp) (Q : Asked) (P : Permutation) (inst :
   bytecode _ _ := false
   ordered st p := p.elim false fun o => decide (o.Runs H ∧ RunsHere P inst o.here ∧ o.Hashed H Q P ∧ st = stOf (o.tx H P) o.slot feeW (o.items H P))
   leg vk st _ := decide (∃ (tx key com : Dg) (d0 a d1 : Word) (before v : Dg) (nonce slot : Word), vk = wide v ∧
-    st = legSt tx key com d0 a d1 before nonce slot ∧ (Says H Q v nonce.toNat (chain H (legOf tx key com d0 a d1 before v inst nonce slot)) ∨
-      Ran H Q before com d0 a d1 v (chain H (legOf tx key com d0 a d1 before v inst nonce slot))))
+    st = legSt tx key com d0 a d1 before nonce slot ∧
+      ((∃ u : Word, slot.toNat ≤ u.toNat ∧ Says H Q v nonce.toNat (chain H (legOf tx key com d0 a d1 before v inst nonce u))) ∨
+        Ran H Q before com d0 a d1 v (chain H (legOf tx key com d0 a d1 before v inst nonce slot))))
   handover vk u key n next _ := decide (∃ (v k x : Dg) (m : Word), vk = wide v ∧ key = wide k ∧ next = wide x ∧ n = m.toNat ∧
     ChainIn H Q Dg.zero (handoverOf k x m) ∧ u = wide (chain H (handoverOf k x m)) ∧
     Says H Q v m.toNat (chain H (sealOf (chain H (consentOf v (chain H (handoverOf k x m)))) inst)))
@@ -418,8 +419,8 @@ theorem closedBackend_orders (inst : Dg) : TakesOrders H Q P (closedBackend H Q 
   fun o r c h => ⟨some o, by classical exact decide_eq_true ⟨r, c, h, rfl⟩⟩
 
 theorem closedBackend_keys (inst : Dg) : TakesKeys H Q (closedBackend H Q P inst) inst where
-  leg tx key com d0 a d1 before vk nonce slot says :=
-    ⟨none, by classical exact decide_eq_true ⟨tx, key, com, d0, a, d1, before, vk, nonce, slot, rfl, rfl, .inl says⟩⟩
+  leg tx key com d0 a d1 before vk nonce slot u still says :=
+    ⟨none, by classical exact decide_eq_true ⟨tx, key, com, d0, a, d1, before, vk, nonce, slot, rfl, rfl, .inl ⟨u, still, says⟩⟩⟩
   ran tx key com d0 a d1 before vk nonce slot took :=
     ⟨none, by classical exact decide_eq_true ⟨tx, key, com, d0, a, d1, before, vk, nonce, slot, rfl, rfl, .inr took⟩⟩
   consent vk key next n hu says := ⟨none, by classical exact decide_eq_true ⟨vk, key, next, n, rfl, rfl, rfl, rfl, hu, rfl, says⟩⟩

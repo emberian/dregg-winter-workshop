@@ -53,15 +53,15 @@ structure Takes (H : Comp) (Q : Asked) (π : Permutation) {P : Type} (be : Backe
 
 theorem everything_takes (π : Permutation) (N : Native M) (inst : Dg) : Takes H Q π (everything H Q π N inst) inst where
   sigs :=
-    { leg := fun tx key com d0 a d1 before vk nonce slot ps path few ok =>
-        let ⟨p, hp⟩ := (l1Backend_sigs N inst).leg tx key com d0 a d1 before vk nonce slot ps path few ok
+    { leg := fun tx key com d0 a d1 before vk nonce slot u ps path few still ok =>
+        let ⟨p, hp⟩ := (l1Backend_sigs N inst).leg tx key com d0 a d1 before vk nonce slot u ps path few still ok
         ⟨.inl p, hp⟩
       change := fun vk key next n ps path few hu ok =>
         let ⟨p, hp⟩ := (l1Backend_sigs N inst).change vk key next n ps path few hu ok
         ⟨.inl p, hp⟩ }
   keys :=
-    { leg := fun tx key com d0 a d1 before vk nonce slot says =>
-        let ⟨p, hp⟩ := (closedBackend_keys (P := π) inst).leg tx key com d0 a d1 before vk nonce slot says
+    { leg := fun tx key com d0 a d1 before vk nonce slot u still says =>
+        let ⟨p, hp⟩ := (closedBackend_keys (P := π) inst).leg tx key com d0 a d1 before vk nonce slot u still says
         ⟨.inr p, hp⟩
       ran := fun tx key com d0 a d1 before vk nonce slot took =>
         let ⟨p, hp⟩ := (closedBackend_keys (P := π) inst).ran tx key com d0 a d1 before vk nonce slot took

@@ -140,6 +140,11 @@ impl Signature {
         [&self.nonce.to_le_bytes()[..], &self.salt.to_le_bytes(), &(self.shown.len() as u32).to_le_bytes(), &words(&self.shown), &(self.path.len() as u32).to_le_bytes(), &words(&self.path)].concat()
     }
 
+    /// The same with the last slot `last` that it is good in after it, in eight bytes: how an action carries the signature of a leg that names that slot and not its batch's.
+    pub fn to_bytes_until(&self, last: u64) -> Vec<u8> {
+        [&self.to_bytes()[..], &last.to_le_bytes()].concat()
+    }
+
     /// Back, for one of the only shape there is.
     pub fn from_bytes(b: &[u8]) -> Option<Self> {
         let (nonce, b) = b.split_first_chunk::<8>()?;

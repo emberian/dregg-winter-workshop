@@ -1659,15 +1659,16 @@ noncomputable def provenBackend (H : Comp) (Q : Asked) (Says : Dg → (Nat → W
   bytecode _ _ := false
   ordered _ _ := false
   leg vk st _ := decide (∃ (tx key com : Dg) (d0 a d1 : Word) (before v : Dg) (nonce slot : Word), vk = wide v ∧
-    st = legSt tx key com d0 a d1 before nonce slot ∧ ((∃ ps path, SigOk H Q v nonce.toNat (chain H (legOf tx key com d0 a d1 before v inst nonce slot)) ps path) ∨
+    st = legSt tx key com d0 a d1 before nonce slot ∧
+      ((∃ ps path, ∃ u : Word, slot.toNat ≤ u.toNat ∧ SigOk H Q v nonce.toNat (chain H (legOf tx key com d0 a d1 before v inst nonce u)) ps path) ∨
       Proven H Q Says inst v key before com d0 a d1 nonce slot))
   handover vk u key n next _ := decide (∃ (v k x : Dg) (m : Word) (ps : Sig) (path : List Dg), vk = wide v ∧ key = wide k ∧ next = wide x ∧ n = m.toNat ∧
     u = wide (chain H (handoverOf k x m)) ∧ SigOk H Q v m.toNat (chain H (changeOf H v k x m inst)) ps path)
   floor _ _ _ := false
 
 theorem provenBackend_sigs (Says : Dg → (Nat → Word) → Prop) (inst : Dg) : TakesSigs H Q (provenBackend H Q Says inst) inst where
-  leg tx key com d0 a d1 before vk nonce slot ps path _ h :=
-    ⟨(), by classical exact decide_eq_true ⟨tx, key, com, d0, a, d1, before, vk, nonce, slot, rfl, rfl, .inl ⟨ps, path, h⟩⟩⟩
+  leg tx key com d0 a d1 before vk nonce slot u ps path _ still h :=
+    ⟨(), by classical exact decide_eq_true ⟨tx, key, com, d0, a, d1, before, vk, nonce, slot, rfl, rfl, .inl ⟨ps, path, u, still, h⟩⟩⟩
   change vk key next n ps path _ _ h := ⟨(), by classical exact decide_eq_true ⟨vk, key, next, n, ps, path, rfl, rfl, rfl, rfl, rfl, h⟩⟩
 
 theorem provenBackend_proofs (Says : Dg → (Nat → Word) → Prop) (inst : Dg) : TakesProofs H Q Says (provenBackend H Q Says inst) inst :=

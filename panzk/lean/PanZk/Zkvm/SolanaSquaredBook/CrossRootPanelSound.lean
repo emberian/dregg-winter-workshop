@@ -68,7 +68,7 @@ theorem panel_leg_of_closed_batch (nb : ¬ Broken H Q) {asset : Word} {t : Terms
     Chance H Q ∨ ∃ (tx key com : Dg) (d0 a d1 : Word) (before : Dg) (nonce slot : Word), st = legSt tx key com d0 a d1 before nonce slot ∧ (d1 = 0#64 ∨ a = asset) ∧
       Takes H Q t before com (chain H (legOf tx key com d0 a d1 before (panelKey H asset t) inst nonce slot)) (flowIn d0) (flowIn d1) (flowOut d0) (flowOut d1) := by
   classical
-  obtain ⟨tx, key, com, d0, a, d1, before, v, nonce, slot, ev, est, says | ran⟩ := of_decide_eq_true h
+  obtain ⟨tx, key, com, d0, a, d1, before, v, nonce, slot, ev, est, ⟨_, _, says⟩ | ran⟩ := of_decide_eq_true h
   · obtain rfl := wide_inj ev
     left
     cases says with

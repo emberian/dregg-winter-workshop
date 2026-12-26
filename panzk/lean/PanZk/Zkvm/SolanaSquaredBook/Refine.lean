@@ -30,10 +30,11 @@ structure BookCfg (H : Comp) (Q : Asked) (cfg : Config) : Prop where
   salt : ∀ (s pay : Dg) (ks : List Dg), Q s pay → ChainIn H Q Dg.zero (H s pay :: ks) →
     cfg.salt (wide (chain H (H s pay :: ks))) = some (wide s)
 
-/-- The verifiers take the one-time signatures the book reads: of a leg, and of a change of key, each by a one-time key that is for one. -/
+/-- The verifiers take the one-time signatures the book reads: of a leg, and of a change of key, each by a one-time key that is for one. A signature of a leg names the last slot `u` that it is
+good in (`GoodIn`), and the verifiers take it for the statement of every slot up to that one: the statement they are asked of is of the ledger's own slot, as a program's is. -/
 structure TakesSigs (H : Comp) (Q : Asked) (be : Backend P) (inst : Dg) : Prop where
-  leg : ∀ (tx key com : Dg) (d0 a d1 : Word) (before vk : Dg) (nonce slot : Word) ps path, nonce.toNat % 2 ^ keyDepth < legKeys →
-    SigOk H Q vk nonce.toNat (chain H (legOf tx key com d0 a d1 before vk inst nonce slot)) ps path →
+  leg : ∀ (tx key com : Dg) (d0 a d1 : Word) (before vk : Dg) (nonce slot u : Word) ps path, nonce.toNat % 2 ^ keyDepth < legKeys → slot.toNat ≤ u.toNat →
+    SigOk H Q vk nonce.toNat (chain H (legOf tx key com d0 a d1 before vk inst nonce u)) ps path →
       ∃ p, be.leg (wide vk) (legSt tx key com d0 a d1 before nonce slot) p = true
   change : ∀ (vk key next : Dg) (n : Word) ps path, n.toNat % 2 ^ keyDepth < changeKeys → ChainIn H Q Dg.zero (handoverOf key next n) →
     SigOk H Q vk n.toNat (chain H (changeOf H vk key next n inst)) ps path →

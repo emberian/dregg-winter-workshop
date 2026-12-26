@@ -244,9 +244,10 @@ theorem leg_refines (nb : ¬ Broken H Q) {c : Cx} {s : L2State} {salt : Dg} {ite
     (old : ChainIn H Q Dg.zero [k, vk, m, fl, cm, pt])
     (new : ChainIn H Q Dg.zero [k, vk, ⟨m.a, n + 1#64, m.c, m.d⟩, fl, cm', pt'])
     (put_ : Put H Q (slotOf k) (chain H [k, vk, m, fl, cm, pt]) (chain H [k, vk, ⟨m.a, n + 1#64, m.c, m.d⟩, fl, cm', pt']) c.acc acc')
-    (hl : ChainIn H Q Dg.zero (legOf c.tx k cm' d0 a d1 cm vk c.inst n c.slot)) (hn : Q c.nm k)
+    {u : Word} (good : GoodIn signed c.slot u)
+    (hl : ChainIn H Q Dg.zero (legOf c.tx k cm' d0 a d1 cm vk c.inst n u)) (hn : Q c.nm k)
     (he : ChainIn H Q c.ev [⟨7#64, 0#64, 0#64, 0#64⟩, chain H (callOf c.tx k cm' d0 a d1)])
-    (sig : signed = true → n.toNat % 2 ^ keyDepth < legKeys ∧ ∃ ps path, SigOk H Q vk n.toNat (chain H (legOf c.tx k cm' d0 a d1 cm vk c.inst n c.slot)) ps path)
+    (sig : signed = true → n.toNat % 2 ^ keyDepth < legKeys ∧ ∃ ps path, SigOk H Q vk n.toNat (chain H (legOf c.tx k cm' d0 a d1 cm vk c.inst n u)) ps path)
     (held : ∀ y ∈ (if signed then [] else [chain H (legOf c.tx k cm' d0 a d1 cm vk c.inst n c.slot)]), Held H Q be c.inst y) :
     ∃ it g l', it.exit? = none ∧ Mid H Q cfg be
       { c with acc := acc', nm := H c.nm k, fn := fn', fa := fa', fv := fv', op := 2#64
@@ -268,8 +269,10 @@ theorem leg_refines (nb : ¬ Broken H Q) {c : Cx} {s : L2State} {salt : Dg} {ite
   obtain ⟨_, _, gl, li, ha⟩ := ledger_put nb h.ledger h.within h.acc (.vk _ gnew) new (.inr ⟨_, rfl, by simp [solRec], old, rfl⟩) put_
   have acc_ : ∃ q, be.leg (wide vk) (legSt c.tx k cm' d0 a d1 cm n c.slot) q = true := by
     cases signed with
-    | true => obtain ⟨few, ps, path, ok⟩ := sig rfl; exact sigs.leg _ _ _ _ _ _ _ _ _ _ _ _ few ok
-    | false => exact leg_held (held_list nb hl (held _ (by simp)))
+    | true => obtain ⟨few, ps, path, ok⟩ := sig rfl; exact sigs.leg _ _ _ _ _ _ _ _ _ _ _ _ _ few good.still ok
+    | false =>
+      obtain rfl := good.claimed rfl
+      exact leg_held (held_list nb hl (held _ (by simp)))
   obtain ⟨q, hq⟩ := acc_
   let g : Leg P := ⟨wide k, wide cm', deltasOf d0 a d1, q, n.toNat - m.b.toNat⟩
   have hafter : v.after g = { v with vk := wide vk, commitment := wide cm', port := adjust v.port (ofDeltas (deltasOf d0 a d1)), nonce := v.nonce + (n.toNat - m.b.toNat) + 1 } := by

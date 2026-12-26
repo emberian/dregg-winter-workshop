@@ -998,7 +998,7 @@ theorem unread_key_never_moves {inst : Dg} {k : Key} {v : VkAccount} (none_ : �
     | signer pk => exact none_ _ h.1 h.2.1
     | program => exact none_ _ h.1 h.2.1
     | vault => exact none_ _ h.1 h.2.1
-    | oneTime ps path => exact tree _ _ _ _ h
+    | oneTime ps path => obtain ⟨_, _, h⟩ := h; exact tree _ _ _ _ h
     | tx m => exact h
     | proof => rw [unproved] at h; cases h
   · obtain ⟨m, fl, pt, e, keyed, _⟩ := keyed_vk k v

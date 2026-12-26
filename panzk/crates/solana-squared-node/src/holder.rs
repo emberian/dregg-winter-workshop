@@ -194,13 +194,18 @@ impl Turn {
         Ok(hex::encode(self.keys.sign(self.nonce, leg).ok_or("a nonce of another key")?.to_bytes()))
     }
 
+    /// The same for a leg whose digest names `last`, the last slot it is good in, and not the slot of one batch: whichever batch up to that slot takes the action, this one-time key was enough.
+    pub fn sign_until(&self, leg: &Root, last: u64) -> Result<String, String> {
+        Ok(hex::encode(self.keys.sign(self.nonce, leg).ok_or("a nonce of another key")?.to_bytes_until(last)))
+    }
+
     /// The next key, and the signature of the change to it, if one is due.
     pub fn change(&self) -> Option<(Root, &str)> {
         self.change.as_deref().map(|auth| (self.keys.vk(), auth))
     }
 
-    /// The payment of `note` and of `fee` out of the account into the shielded account `pool`, at `slot`. The salt of its transaction has the account's number in it, and not the signature's: the ledger
-    /// makes it from the account that it has.
+    /// The payment of `note` and of `fee` out of the account into the shielded account `pool`, good in every batch up to the slot `slot`. The salt of its transaction has the account's number in it, and
+    /// not the signature's: the ledger makes it from the account that it has.
     pub fn shields(self, inst: &Root, pool: Root, (note, record): (&DrgPool5Note, &NoteRecord), fee: u64, slot: u64) -> Result<MempoolAction, String> {
         if note.asset_id != note_asset(NATIVE) {
             return Err("a note of another asset than lamports".into());
@@ -216,7 +221,7 @@ impl Turn {
             nonce: self.nonce,
             slot,
         };
-        let auth_hex = self.sign(&leg.digest(inst).ok_or("a payment into a note")?)?;
+        let auth_hex = self.sign_until(&leg.digest(inst).ok_or("a payment into a note")?, slot)?;
         let action = MempoolAction::Shield {
             from: self.account,
             from_new_commitment: PLAIN,

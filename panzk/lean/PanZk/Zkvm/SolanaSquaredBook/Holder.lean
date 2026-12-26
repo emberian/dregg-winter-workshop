@@ -152,16 +152,17 @@ theorem nextOf_new (inst : Dg) (n : Nat) : ∀ (l : List Signed), ∀ y ∈ l, y
 
 /-- **There is always a next.** The ledger has the holder's account at some nonce, whatever the holder signed that nobody took. For the first nonce from there that nothing was signed for, it may sign any
 leg, by the rule, and the ledger takes it if the account can pay. (`own`, `left`: the generation has a leg left. A wallet changes its key long before it has not.) -/
-theorem the_next_is_taken {signed : List Signed} (rule : Signs signed) {inst : Dg} {l : Ledger} {tx k x com cm : Dg} {d0 a d1 slot : Word} {v : VkAccount}
+theorem the_next_is_taken {signed : List Signed} (rule : Signs signed) {inst : Dg} {l : Ledger} {tx k x com cm : Dg} {d0 a d1 slot u : Word} {v : VkAccount}
     (g : get (wide k) l = some (.vk v)) (key : v.vk = wide x) (stands : v.commitment = wide cm)
     (own : nextOf inst v.nonce signed / generation = v.nonce / generation)
     (small : nextOf inst v.nonce signed < 2 ^ 64)
-    (left : nextOf inst v.nonce signed % 2 ^ keyDepth < legKeys) (pays : solvent (adjust v.port (ofDeltas (deltasOf d0 a d1))) = true) {ps : Sig} {path : List Dg}
-    (sig : SigOk H Q x (nextOf inst v.nonce signed) (chain H (legOf tx k com d0 a d1 cm x inst (w64 (nextOf inst v.nonce signed)) slot)) ps path) :
-    Signs (⟨inst, nextOf inst v.nonce signed, chain H (legOf tx k com d0 a d1 cm x inst (w64 (nextOf inst v.nonce signed)) slot)⟩ :: signed) ∧
+    (left : nextOf inst v.nonce signed % 2 ^ keyDepth < legKeys) (pays : solvent (adjust v.port (ofDeltas (deltasOf d0 a d1))) = true) (still : slot.toNat ≤ u.toNat)
+    {ps : Sig} {path : List Dg}
+    (sig : SigOk H Q x (nextOf inst v.nonce signed) (chain H (legOf tx k com d0 a d1 cm x inst (w64 (nextOf inst v.nonce signed)) u)) ps path) :
+    Signs (⟨inst, nextOf inst v.nonce signed, chain H (legOf tx k com d0 a d1 cm x inst (w64 (nextOf inst v.nonce signed)) u)⟩ :: signed) ∧
       ∃ g l', leg (sigBackend H Q inst) (wide tx) slot.toNat l g = some l' ∧ get (wide k) l' =
         some (.vk { v with commitment := wide com, port := adjust v.port (ofDeltas (deltasOf d0 a d1)), nonce := nextOf inst v.nonce signed + 1 }) :=
-  ⟨.next rule _ fun y m e => nextOf_new inst v.nonce signed y m e, _, _, a_leg_is_taken g key stands (nextOf_ge _ _ _) own small left pays sig, by rw [get_put, ite_eq_left rfl]⟩
+  ⟨.next rule _ fun y m e => nextOf_new inst v.nonce signed y m e, _, _, a_leg_is_taken g key stands (nextOf_ge _ _ _) own small left pays still sig, by rw [get_put, ite_eq_left rfl]⟩
 
 /-- The nonce of a generation that signs a change of key and no leg. -/
 def changeNonce (n : Nat) : Nat := n / 2 ^ keyDepth * 2 ^ keyDepth + legKeys
