@@ -308,13 +308,19 @@ pub fn compact_gap_bucket_rows(tree: &SortedGapTree, bits: u8) -> Result<Vec<Vec
         }
     }
     let longest = counts.iter().copied().max().unwrap_or(1) as usize;
-    let padded = longest.checked_mul(COMPACT_GAP_ITEM_BYTES).and_then(|n| n.checked_add(4)).ok_or(BAD)?;
+    let padded = longest
+        .checked_mul(COMPACT_GAP_ITEM_BYTES)
+        .and_then(|n| n.checked_add(4))
+        .ok_or(BAD)?;
     check_size(counts.len(), padded)?;
-    let mut rows: Vec<_> = counts.into_iter().map(|n| {
-        let mut row = Vec::with_capacity(padded);
-        row.extend(n.to_le_bytes());
-        row
-    }).collect();
+    let mut rows: Vec<_> = counts
+        .into_iter()
+        .map(|n| {
+            let mut row = Vec::with_capacity(padded);
+            row.extend(n.to_le_bytes());
+            row
+        })
+        .collect();
     for (index, &leaf) in tree.live_leaves().iter().enumerate() {
         let item = CompactGapItem {
             slot_idx: index as u64,
@@ -423,8 +429,8 @@ fn pack_living_record_header_row(
 }
 
 /// The scope input to the living-record AEAD is an associated-data digest.
-/// A directory's wire record numbers start at zero. Gap slot zero is the
-/// sentinel, so wire record i lives in Merkle slot i + 1.
+/// The signed slot stays fixed across lease expiry. Dense Merkle positions
+/// start at one after the gap sentinel and can change between snapshots.
 fn record_scope(scope: &[u8; 32], mode: u8, slot: u64, key: &Digest50) -> [u8; 32] {
     tshake32(&[b"DRGVPIR/AD/v3", scope, &[mode], &slot.to_le_bytes(), key])
 }
@@ -528,19 +534,30 @@ impl CompactRecordHeaderRow {
         })
     }
 
+    /// The directory account commits to the same bytes that the registrant
+    /// signs. For an inline record the external slice must be empty.
+    pub fn living_ciphertext_digest(&self, blob: &[u8]) -> Result<[u8; 32], NamingError> {
+        if self.flags & ROW_FLAG_LIVING_RECORD == 0 {
+            return Err(BAD);
+        }
+        self.ciphertext(blob)?;
+        let mut wire = self.to_bytes();
+        wire.extend(blob);
+        Ok(crate::sha256(&wire))
+    }
+
     /// Compute the actual native leaf for an existing directory. A living
     /// leaf commits to the complete header, including its sidecar digest.
     fn leaf(&self, slot: u64, blob: &[u8]) -> Result<(Digest50, [u8; 32]), NamingError> {
         let living = self.flags & ROW_FLAG_LIVING_RECORD != 0;
-        if slot == 0 || self.slot_idx != slot - u64::from(living) {
+        if slot == 0 || (!living && self.slot_idx != slot) {
             return Err(BAD);
         }
         if !living {
             let entry = self.legacy_entry(blob)?;
             return Ok((entry.leaf_hash(), entry.sealed_record.ct_digest()));
         }
-        let ct = self.ciphertext(blob)?;
-        let digest = tshake32(&[crate::CT_DIGEST_TAG, &self.aead_nonce, &self.aead_tag, ct]);
+        let digest = self.living_ciphertext_digest(blob)?;
         let mut pre = b"DRGVPIR/LEAF/v3".to_vec();
         pre.extend(self.to_bytes());
         Ok((hash_leaf(&pre), digest))
@@ -618,11 +635,20 @@ impl Index {
         let mut headers = vec![tshake32(&[&CompactRecordHeaderRow::empty().to_bytes()])];
         let mut rec = KEY_MIN;
         let mut wheel = KEY_MIN;
+        let mut next_slot = None;
         // The account folds the registration list from the right. The two
         // sparse Merkle trees use insertion order, independent of key order.
         for (i, entry) in entries.iter().enumerate().rev() {
             let (h, blob) = split_entry(entry)?;
             let (leaf, ct) = h.leaf(i as u64 + 1, blob)?;
+            if h.flags & ROW_FLAG_LIVING_RECORD != 0 {
+                // The account signs and hashes the entire wire entry, including
+                // the stable slot. Expiration can leave holes in this numbering.
+                if next_slot.is_some_and(|n| h.slot_idx >= n) {
+                    return Err(BAD);
+                }
+                next_slot = Some(h.slot_idx);
+            }
             if slots.insert(h.name_key, i + 1).is_some() {
                 return Err(BAD);
             }
@@ -718,6 +744,31 @@ impl VpirSnapshot {
             0,
         );
         Ok(Self { root, context, entries })
+    }
+
+    /// Rebuild from the exact directory account preimage. Its five digests
+    /// are the sorted gaps, records, lease wheel, queue and committee. Recompute
+    /// the first three and require the resulting commitment to match.
+    pub fn from_account(scope: [u8; 32], preimage: &[u8; 281], entries: Vec<Vec<u8>>) -> Result<Self, NamingError> {
+        let mut r = crate::wire::Reader(preimage);
+        if r.take(15) != Some(b"DRGDIR/STATE/v2".as_slice()) {
+            return Err(BAD);
+        }
+        r.take(3 * DIGEST_BYTES).ok_or(BAD)?;
+        let queue_head = r.fixed().ok_or(BAD)?;
+        let toprf_key_commit = r.fixed().ok_or(BAD)?;
+        let epoch = r.u64().ok_or(BAD)?;
+        let batch_seq = r.u64().ok_or(BAD)?;
+        let context = EpochContext {
+            queue_head,
+            toprf_key_commit,
+            batch_seq,
+        };
+        let snapshot = Self::living(scope, epoch, context, entries)?;
+        if snapshot.dir_state_commit()? != tshake50(&[preimage]) {
+            return Err(NamingError::StaleDirectory);
+        }
+        Ok(snapshot)
     }
 
     /// Publisher computation. A reader must obtain this value independently.
@@ -1134,7 +1185,7 @@ impl VpirActiveClient {
                 (false, None) => locator.derive_zero_committee_keys()?,
                 (true, Some(c)) => {
                     let params = ToprfPublicParams::from_pinned_bytes(&c.params.to_bytes(), &s.context.toprf_key_commit)
-                        .filter(|p| p.epoch == s.root.epoch).ok_or(BAD)?;
+                        .ok_or(BAD)?;
                     let seed = Zeroizing::new(SeedSource::OsEntropy.draw(b"DRGVPIR/blind"));
                     locator.derive_keys_with_toprf(&params, c.seats, c.admission, c.token, &seed)
                         .map_err(|_| NamingError::InvalidScopeMode("TOPRF evaluation failed"))?
@@ -1382,6 +1433,53 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn expiry_preserves_the_signed_slot_and_account_opening() {
+        let mut s = snapshot();
+        let remaining = s.entries.pop().unwrap();
+        let (h, _) = split_entry(&remaining).unwrap();
+        assert_eq!(h.slot_idx, 1);
+        // After removing the first entry the remaining registration occupies
+        // the first live Merkle position, retaining its original signed slot.
+        let mut raw = b"DRGDIR/STATE/v2".to_vec();
+        let first = tshake50(&[b"DRGDIR/GAP/v2", &KEY_MIN, &KEY_MIN, &h.name_key]);
+        raw.extend(tshake50(&[b"DRGDIR/GAP/v2", &first, &h.name_key, &KEY_MAX]));
+        raw.extend(tshake50(&[
+            b"DRGDIR/REC/v2",
+            &KEY_MIN,
+            &h.name_key,
+            &[0],
+            &1u64.to_le_bytes(),
+            &h.owner_principal_commit,
+            &crate::sha256(&remaining),
+            &h.blob_digest,
+            &7u64.to_le_bytes(),
+        ]));
+        raw.extend(KEY_MIN);
+        raw.extend([22; 50]);
+        raw.extend(KEY_MIN);
+        raw.extend(2u64.to_le_bytes());
+        raw.extend(5u64.to_le_bytes());
+        let mut preimage: [u8; 281] = raw.try_into().unwrap();
+        let s = VpirSnapshot::from_account(SCOPE, &preimage, vec![remaining]).unwrap();
+        let server = crate::remote::active::RecordServer::from_account(SCOPE, &preimage, None, &s.entries).unwrap();
+        let descriptor = &server.descriptor;
+        let records = crate::remote::active::Records::read(descriptor, &crate::sha256(descriptor), &SCOPE).unwrap();
+        assert_eq!(*records.root(), s.root);
+        assert!(records.matches_account(&tshake50(&[&preimage])));
+        let (mirror, mut client) = pair(&s);
+        let commit = tshake50(&[&preimage]);
+        let got = client
+            .lookup_mode(&mirror, &s.root, &commit, &locator(2), None)
+            .unwrap();
+        assert!(matches!(got,VpirLookupOutcome::Living {slot_idx: 1, record: r, ..} if r == record(true)));
+        for i in [15, 65, 115] {
+            preimage[i] ^= 1;
+            assert!(VpirSnapshot::from_account(SCOPE, &preimage, s.entries.clone()).is_err());
+            preimage[i] ^= 1;
+        }
+    }
+
+    #[test]
     fn snapshot_roots_and_canonical_rows_before_query() {
         let s = snapshot();
         let commit = s.dir_state_commit().unwrap();
@@ -1533,7 +1631,8 @@ pub(crate) mod tests {
             toprf_key_commit: setup.public.toprf_key_commit,
             batch_seq: 0,
         };
-        let s = VpirSnapshot::living(SCOPE, 7, ctx, entries).unwrap();
+        // Provisioning epoch 7 is committed by the committee, independently of the account clock.
+        let s = VpirSnapshot::living(SCOPE, 3, ctx, entries).unwrap();
         let (mirror, mut client) = pair(&s);
         let state = s.dir_state_commit().unwrap();
         for (i, l) in locators.iter().enumerate() {

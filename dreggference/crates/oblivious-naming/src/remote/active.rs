@@ -39,6 +39,21 @@ impl RecordServer {
         Self::from_snapshot(&snapshot, params)
     }
 
+    /// Serve the exact registration list of a certified account. The caller
+    /// publishes the descriptor pin under the same authenticated account.
+    pub fn from_account(
+        scope: [u8; 32],
+        preimage: &[u8; 281],
+        params: Option<&ToprfPublicParams>,
+        records: &[Vec<u8>],
+    ) -> Result<Self, NamingError> {
+        if records.len() > MOST_ROWS {
+            return Err(BAD);
+        }
+        let snapshot = VpirSnapshot::from_account(scope, preimage, records.to_vec())?;
+        Self::from_snapshot(&snapshot, params)
+    }
+
     pub fn from_snapshot(snapshot: &VpirSnapshot, params: Option<&ToprfPublicParams>) -> Result<Self, NamingError> {
         if snapshot.entries.len() > MOST_ROWS {
             return Err(BAD);
@@ -50,7 +65,7 @@ impl RecordServer {
         out.extend(snapshot.context.toprf_key_commit);
         put(&mut out, snapshot.context.batch_seq);
         let committee = params.map_or_else(Vec::new, ToprfPublicParams::to_bytes);
-        if check_committee(&committee, &snapshot.context.toprf_key_commit, snapshot.root.epoch).is_none() {
+        if check_committee(&committee, &snapshot.context.toprf_key_commit).is_none() {
             return Err(BAD);
         }
         put(&mut out, committee.len());
@@ -111,12 +126,14 @@ impl RecordServer {
     }
 }
 
-fn check_committee(bytes: &[u8], pin: &Digest50, epoch: u64) -> Option<Option<ToprfPublicParams>> {
+fn check_committee(bytes: &[u8], pin: &Digest50) -> Option<Option<ToprfPublicParams>> {
     if bytes.is_empty() {
         return (*pin == [0; 50]).then_some(None);
     }
     let params = ToprfPublicParams::from_pinned_bytes(bytes, pin)?;
-    (params.epoch == epoch).then_some(Some(params))
+    // The committee key commitment includes its own provisioning epoch.
+    // The directory and committee clocks advance independently.
+    Some(Some(params))
 }
 
 fn words(r: &mut Bytes<'_>, n: usize) -> Option<Vec<u64>> {
@@ -160,7 +177,7 @@ impl Records {
             batch_seq: r.u64()?,
         };
         let len = usize::try_from(r.u64()?).ok()?;
-        let committee = check_committee(r.take(len)?, &context.toprf_key_commit, root.epoch)?;
+        let committee = check_committee(r.take(len)?, &context.toprf_key_commit)?;
         let n = usize::try_from(r.u64()?).ok()?;
         if n > MOST_ROWS || n as u64 + 1 != root.next_free_idx || n > r.0.len() / COMPACT_RECORD_ROW_BYTES {
             return None;
@@ -197,6 +214,15 @@ impl Records {
             &trusted_root.directory_scope,
             Some((trusted_root, trusted_dir_state_commit)),
         )
+    }
+
+    /// Compare the independently pinned descriptor with its ledger opening.
+    pub fn matches_account(&self, trusted_dir_state_commit: &Digest50) -> bool {
+        self.state == *trusted_dir_state_commit
+    }
+
+    pub fn root(&self) -> &DirectoryRoot {
+        &self.snapshot.root
     }
 
     pub fn ask(self, key: &Digest50, random: &[u8; 32]) -> Result<(Vec<u8>, Asked), NamingError> {
