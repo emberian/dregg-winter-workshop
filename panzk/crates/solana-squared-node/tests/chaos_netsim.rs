@@ -665,7 +665,7 @@ impl Sim {
             self.send(PeerId::Committee(i), SEQ, WireMsg::CastVote { vote_wire_hex: hex::encode(encode_vote(&v)) });
         }
         let release_wire_hex = Some(hex::encode(solana_squared_node::wire::encode_ticket_release(&leak).unwrap()));
-        self.send(PeerId::Committee(i), SEQ, WireMsg::TicketReleaseReply { member: i, seq: b.lane.seq, round: b.lane.round, release_wire_hex, slot_key_hex: None, signature_hex: None });
+        self.send(PeerId::Committee(i), SEQ, WireMsg::TicketReleaseReply { member: i, seq: b.lane.seq, round: b.lane.round, release_wire_hex, slot_key_hex: None, signature_hex: None, flow_share_hex: None, flow_proof_hex: None, tickets_hex: None });
     }
 
     /// Let `ms` pass.
@@ -938,7 +938,7 @@ fn partition(n: u32, f: u32) {
 
     // Somebody else has the votes. The lock is as good in its hands: a quorum gives it the seeds of batch A.
     let lock = Certificate::gather(&s.com, Ballot { lane: lane.into(), phase: Phase::Precommit, batch: root }, &precommits(&s)).unwrap();
-    let ask = WireMsg::RequestTicketRelease { batch_wire_hex: hex::encode(encode_blind_batch(&a)), lock_cert_hex: hex::encode(encode_blind_cert(&lock).unwrap()) };
+    let ask = WireMsg::RequestTicketRelease { batch_wire_hex: hex::encode(encode_blind_batch(&a)), lock_cert_hex: hex::encode(encode_blind_cert(&lock).unwrap()), public_hex: None };
     let honest = n - f;
     for i in 0..q as u32 {
         s.feed(PeerId::Committee(i), NodeIn::Net { from: PeerId::Prover(1), msg: ask.clone() });

@@ -2353,7 +2353,7 @@ impl Sequencer {
     }
 
     fn release_msg(b: &BlindBatch, lock: &BlindCert) -> Result<WireMsg, String> {
-        Ok(WireMsg::RequestTicketRelease { batch_wire_hex: hex::encode(encode_blind_batch(b)), lock_cert_hex: hex::encode(encode_blind_cert(lock)?) })
+        Ok(WireMsg::RequestTicketRelease { batch_wire_hex: hex::encode(encode_blind_batch(b)), lock_cert_hex: hex::encode(encode_blind_cert(lock)?), public_hex: None })
     }
 
     /// Send again what was not answered, and begin another round when this one had its time.
@@ -3714,10 +3714,11 @@ impl Sequencer {
     pub(super) fn on_msg(&mut self, c: &mut Common, wal: &mut Wal, from: PeerId, msg: WireMsg) -> Result<Effects, String> {
         match msg {
             WireMsg::CastVote { vote_wire_hex } => self.on_vote(c, wal, from, &vote_wire_hex),
-            WireMsg::TicketReleaseReply { member, seq, release_wire_hex, slot_key_hex, signature_hex, .. } => {
+            WireMsg::TicketReleaseReply { member, seq, release_wire_hex, slot_key_hex, signature_hex, flow_share_hex, tickets_hex, .. } => {
                 let bytes = |what, x: Option<String>| x.map(|x| unhex(what, &x)).transpose();
                 let signature = decode_hex_exact("a signature", &signature_hex.ok_or("an answer to a lock without its member's signature")?)?;
-                self.on_release(c, wal, from, seq, slots::Given { member, release: bytes("a release", release_wire_hex)?, slot_keys: bytes("keys", slot_key_hex)?, signature })
+                let opens = slots::encode_opens(bytes("a share", flow_share_hex)?.as_deref(), bytes("tickets' keys", tickets_hex)?.as_deref());
+                self.on_release(c, wal, from, seq, slots::Given { member, release: bytes("a release", release_wire_hex)?, slot_keys: bytes("keys", slot_key_hex)?, opens, signature })
             }
             WireMsg::TicketKeyReply { member, key_wire_hex } => self.on_key(c, wal, from, member, &key_wire_hex),
             WireMsg::HeaderSignatureReply { member, seq, signature_hex, after_signature_hex, .. } => self.on_signature(c, from, member, seq, [&signature_hex, &after_signature_hex]),

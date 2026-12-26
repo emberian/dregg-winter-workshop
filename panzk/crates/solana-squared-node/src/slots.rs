@@ -406,26 +406,51 @@ pub struct Given {
     pub release: Option<Vec<u8>>,
     /// [`encode_slot_keys`].
     pub slot_keys: Option<Vec<u8>>,
+    /// What it gives of the batch's sum of orders and of its envelopes, which the lock opens: [`encode_opens`]. Its signature is of the batch's root, so a share that it gave for one batch is its share
+    /// of no other.
+    pub opens: Option<Vec<u8>>,
     pub signature: [u8; 64],
+}
+
+/// A member's share of a locked batch's sum (`FlowBatchShare::to_bytes`) and its keys of the tickets of the batch's envelopes (`tickets::encode_releases`), as it signs them. `None` when it gives neither.
+pub fn encode_opens(share: Option<&[u8]>, tickets: Option<&[u8]>) -> Option<Vec<u8>> {
+    if share.is_none() && tickets.is_none() {
+        return None;
+    }
+    let mut w = BinWriter::new();
+    for part in [share, tickets] {
+        match part {
+            None => w.u8(0),
+            Some(x) => {
+                w.u8(1);
+                w.bytes(x);
+            }
+        }
+    }
+    Some(w.finish())
 }
 
 impl Given {
     /// What the member signs with its key in the roster: the batch, and all that it gives for it.
-    pub fn message(b: &BlindBatch, member: u32, release: Option<&[u8]>, slot_keys: Option<&[u8]>) -> Digest {
+    pub fn message(b: &BlindBatch, member: u32, release: Option<&[u8]>, slot_keys: Option<&[u8]>, opens: Option<&[u8]>) -> Digest {
         let part = |x: Option<&[u8]>| x.map_or(vec![0], |x| [&[1][..], &(x.len() as u64).to_le_bytes(), x].concat());
         let (lane, root) = (b.lane.bytes(), b.root());
-        dsig_field::keccak::digest50_framed(b"solana-squared.release/v1", &[&lane, &root, &member.to_le_bytes(), &part(release), &part(slot_keys)])
+        let (member, release, slot_keys, opens) = (member.to_le_bytes(), part(release), part(slot_keys), opens.map(|x| part(Some(x))));
+        let mut all: Vec<&[u8]> = vec![&lane[..], &root[..], &member[..], &release[..], &slot_keys[..]];
+        // An answer that opens nothing of a sum or an envelope is signed as it was before there were such answers.
+        all.extend(opens.as_deref());
+        dsig_field::keccak::digest50_framed(b"solana-squared.release/v1", &all)
     }
 
     /// The member's answer for the locked batch `b`, signed.
-    pub fn sign(key: &SigningKey, b: &BlindBatch, member: u32, release: Option<Vec<u8>>, slot_keys: Option<Vec<u8>>) -> Self {
-        let signature = key.sign(&Self::message(b, member, release.as_deref(), slot_keys.as_deref())).to_bytes();
-        Given { member, release, slot_keys, signature }
+    pub fn sign(key: &SigningKey, b: &BlindBatch, member: u32, release: Option<Vec<u8>>, slot_keys: Option<Vec<u8>>, opens: Option<Vec<u8>>) -> Self {
+        let signature = key.sign(&Self::message(b, member, release.as_deref(), slot_keys.as_deref(), opens.as_deref())).to_bytes();
+        Given { member, release, slot_keys, opens, signature }
     }
 
     /// Whether the member of `roster` signed this for `b`.
     pub fn signed(&self, roster: &[[u8; 32]], b: &BlindBatch) -> bool {
-        let m = Self::message(b, self.member, self.release.as_deref(), self.slot_keys.as_deref());
+        let m = Self::message(b, self.member, self.release.as_deref(), self.slot_keys.as_deref(), self.opens.as_deref());
         roster.get(self.member as usize).is_some_and(|k| signed_by(k, &m, &self.signature))
     }
 
@@ -454,12 +479,19 @@ impl Given {
         w.opt(self.release.as_ref(), |w, r| w.bytes(r));
         w.opt(self.slot_keys.as_ref(), |w, k| w.bytes(k));
         w.fixed(&self.signature);
+        // After the rest, so that an answer without it reads as it did.
+        if let Some(o) = &self.opens {
+            w.bytes(o);
+        }
         w.finish()
     }
 
     pub fn from_bytes(b: &[u8]) -> Option<Self> {
         let mut r = BinReader::new(b);
-        let of = Given { member: r.u32()?, release: r.opt(|r| r.vec(1 << 20))?, slot_keys: r.opt(|r| r.vec(1 << 22))?, signature: r.fixed()? };
+        let mut of = Given { member: r.u32()?, release: r.opt(|r| r.vec(1 << 20))?, slot_keys: r.opt(|r| r.vec(1 << 22))?, opens: None, signature: r.fixed()? };
+        if !r.is_empty() {
+            of.opens = Some(r.vec(1 << 24)?);
+        }
         r.is_empty().then_some(of)
     }
 }
@@ -543,7 +575,7 @@ pub fn slot_fees(prices: &Prices, key_set: u64, ciphertext: usize, bits: u64, ti
 
 #[cfg(test)]
 mod tests {
-    use super::{Given, Seating};
+    use super::{Given, Seating, encode_opens};
     use ed25519_dalek::SigningKey;
     use panzk_zkvm::solana_squared::blind_seq::{BlindBatch, Lane};
 
@@ -554,9 +586,16 @@ mod tests {
         let roster: Vec<[u8; 32]> = keys.iter().map(|k| k.verifying_key().to_bytes()).collect();
         let batch = |round| BlindBatch::new(Lane { instance: [9; 32], epoch: 0, seq: 4, round }, [3; 50], 0, vec![], vec![], [4; 50]).unwrap().0;
         let (b, other) = (batch(0), batch(1));
-        let g = Given::sign(&keys[1], &b, 1, Some(vec![7; 90]), Some(vec![8; 700]));
+        let g = Given::sign(&keys[1], &b, 1, Some(vec![7; 90]), Some(vec![8; 700]), None);
         assert!(g.signed(&roster, &b) && !g.signed(&roster, &other));
         assert_eq!(Given::from_bytes(&g.to_bytes()), Some(g.clone()));
+        // What it gives of a locked batch's sum and envelopes is under the same signature: of this batch, and of these bytes.
+        let opens = encode_opens(Some(&[5; 40]), Some(&[6; 30]));
+        let o = Given::sign(&keys[1], &b, 1, g.release.clone(), g.slot_keys.clone(), opens.clone());
+        assert!(opens.is_some() && encode_opens(None, None).is_none() && encode_opens(Some(&[5; 40]), None) != encode_opens(None, Some(&[5; 40])));
+        assert!(o.signed(&roster, &b) && !o.signed(&roster, &other) && o.signature != g.signature);
+        assert_eq!(Given::from_bytes(&o.to_bytes()), Some(o.clone()));
+        assert!(!Given { opens: None, ..o.clone() }.signed(&roster, &b) && !Given { opens: encode_opens(Some(&[5; 40]), None), ..o.clone() }.signed(&roster, &b) && !Given { opens, ..g.clone() }.signed(&roster, &b));
         for bent in [Given { member: 2, ..g.clone() }, Given { release: None, ..g.clone() }, Given { slot_keys: Some(vec![8; 701]), ..g.clone() }, Given { release: g.slot_keys.clone(), slot_keys: g.release.clone(), ..g.clone() }] {
             assert!(!bent.signed(&roster, &b));
         }

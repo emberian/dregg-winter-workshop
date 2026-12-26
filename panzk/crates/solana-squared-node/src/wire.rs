@@ -3062,6 +3062,10 @@ pub enum WireMsg {
     RequestTicketRelease {
         batch_wire_hex: String,
         lock_cert_hex: String,
+        /// The public part that the locked batch names (`book::PublicPart::to_bytes` in hex), where it has orders of a flow curve to sum or envelopes to open and nothing of them is opened: the lock
+        /// opens them. A member gives its share of that sum and its keys of those tickets to whoever shows it the lock, whether it voted for the batch or not (Lean `LockOpens`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        public_hex: Option<String>,
     },
     TicketReleaseReply {
         member: u32,
@@ -3074,6 +3078,14 @@ pub enum WireMsg {
         /// The member's signature of the batch and all it gives for it (`slots::Given::message`). An answer without one counts for nothing.
         #[serde(default)]
         signature_hex: Option<String>,
+        /// What the lock opens of the public part that was shown with it: `FlowBatchShare::to_bytes`, its `FlowShareProof::to_bytes` where the manifest has the members' keys for that, and
+        /// `tickets::encode_releases`. A share is signed by its seat, and a ticket's keys are checked against the member's column.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        flow_share_hex: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        flow_proof_hex: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tickets_hex: Option<String>,
     },
     /// Sequencer/Prover submits a proved `Settled` batch to Committee members for verification & L1 header signing.
     CertifySettledBatch {

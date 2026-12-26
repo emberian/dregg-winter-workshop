@@ -4,11 +4,12 @@
 //!     SOLANA_SQUARED_SBF_SO=solana_squared_sbf.so cargo test -p solana-squared-node --test chaos_netsim sealed:: -- --nocapture
 
 use panzk_zkvm::solana_squared::NATIVE;
-use panzk_zkvm::solana_squared::flow_curve::FlowSide;
+use panzk_zkvm::solana_squared::flow_curve::{FlowBatchShare, FlowSide, reconstruct_excess_demand};
 use panzk_zkvm::solana_squared::shielded_amm as amm;
 use panzk_zkvm::solana_squared::slot_encrypt::SingleUseTicketColumn;
 use solana_squared_node::anchor::{AnchorVote, SealWire, batch_seal};
 use solana_squared_node::book::{PublicItem, PublicPart, intent_of};
+use solana_squared_node::slots::{Given, encode_opens};
 use solana_squared_node::tickets;
 use solana_squared_node::wire::ShieldedRecordWire;
 
@@ -419,6 +420,160 @@ fn a_member_that_did_not_sign_opens_what_a_quorum_sealed() {
     assert!(sold["money"].is_string(), "{sold}");
     assert!(!s.audit.sealed.contains(&(2, n)), "it signed");
     assert!(s.audit.shares.contains(&(2, n)), "{:?}", s.audit.shares);
+}
+
+/// What the members answer from here on to whoever shows them a lock.
+fn hears_given(s: &mut Sim) -> Heard {
+    let said = Heard::default();
+    let to = said.clone();
+    s.cuts.push(Box::new(move |_, _, m| {
+        if matches!(m, WireMsg::TicketReleaseReply { .. }) {
+            to.borrow_mut().push(m.clone());
+        }
+        false
+    }));
+    said
+}
+
+/// What a member gave of a locked batch's sum and envelopes, by the member: its share and its keys, in hex.
+fn opened_by(all: &[WireMsg]) -> BTreeMap<u32, (Option<String>, Option<String>)> {
+    let one = |m: &WireMsg| {
+        let WireMsg::TicketReleaseReply { member, flow_share_hex, tickets_hex, .. } = m else { return None };
+        (flow_share_hex.is_some() || tickets_hex.is_some()).then(|| (*member, (flow_share_hex.clone(), tickets_hex.clone())))
+    };
+    all.iter().filter_map(one).collect()
+}
+
+impl Sim {
+    /// Show `msg` to the members `who` as the sequencer would, and their votes of `phase` for the batch `b` after that.
+    fn votes_for(&mut self, who: &[u32], b: &BlindBatch, phase: Phase, msg: &WireMsg) -> Vec<Vote> {
+        for i in who {
+            self.feed(PeerId::Committee(*i), NodeIn::Net { from: SEQ, msg: msg.clone() });
+        }
+        let root = b.root();
+        self.audit.votes.iter().filter(|v| v.ballot.phase == phase && v.ballot.batch == root).cloned().collect()
+    }
+
+    /// Show every member `msg` as `from` would, and what they gave for it of a batch's sum and envelopes in the time `ms`.
+    fn shown(&mut self, said: &Heard, from: PeerId, msg: &WireMsg, ms: u64) -> BTreeMap<u32, (Option<String>, Option<String>)> {
+        said.take();
+        (0..4).for_each(|i| self.feed(PeerId::Committee(i), NodeIn::Net { from, msg: msg.clone() }));
+        // The proofs of the orders are checked beside, and the answer comes after.
+        self.run(ms);
+        opened_by(&said.take())
+    }
+}
+
+/// What the members owe for Lean `LockOpens`. A batch has two orders to be summed and an envelope to be opened, and nothing of them is open; three members of four lock it, and the fourth never sees it
+/// proposed. Before there is a lock no member gives anything for it: not for a quorum's prevotes, not for the lock of another batch, and not for another batch of that number under this one's lock. With the
+/// lock every member gives its share of the sum and its keys of the ticket to whoever shows it, also the one that did not vote and one that started again from its log before it was asked. The shares
+/// of two members open nothing and those of a quorum open the sum; and whoever asks again, after more of them started again, is given the same.
+#[test]
+fn the_lock_opens_a_batch_for_whoever_shows_it_and_nothing_does_before() {
+    let c = cluster((4, 1), |_| ());
+    let mut s = Sim::new(&c, 71, 0, None);
+    let [mut buyer, mut seller] = two_traders(&mut s);
+    let (buy, _) = buyer.offer(s.sequencer().unwrap(), FlowSide::Buy, SOL, 80);
+    let (sell, _) = seller.offer(s.sequencer().unwrap(), FlowSide::Sell, 200_000_000, 50);
+    let (third, _) = buyer.offer(s.sequencer().unwrap(), FlowSide::Buy, SOL, 70);
+    let id = s.ask(SEQ, RpcRequest::GetTicket);
+    let told = s.told(id).unwrap();
+    let pay = serde_json::to_vec(&s.pay(&user(0), recipient(0xA1), SOL, 0)).unwrap();
+    let (ticket, sealed) = s.enclose(&told, &pay);
+    // The sequencer is gone, and somebody else has the members vote: what they give is the lock's to ask for, and nobody's in particular.
+    s.down(SEQ, false);
+    let (before, lock_before) = s.audit.locks.iter().max_by_key(|l| l.0.lane.seq).cloned().expect("a lock");
+    let seq = before.lane.seq + 1;
+    assert!(!s.audit.proposals.keys().any(|k| k.0 == seq), "the sequencer proposed batch {seq} itself");
+
+    let part = |items: Vec<PublicItem>, open_tickets: Vec<u64>| PublicPart { slot: 1, items, flow_items: vec![0, 1], open_tickets, ..PublicPart::default() };
+    let public = part(vec![bare(&buy), bare(&sell), sealed.clone().into()], vec![ticket.into()]);
+    let other = part(vec![bare(&buy), bare(&third)], vec![]);
+    assert_eq!(public.to_bytes(), public.inputs());
+    let lane = s.com.lane(seq, 0);
+    let batch_of = |p: &PublicPart| BlindBatch::new(lane, before.root(), before.next_pair(), vec![], vec![], PublicPart::digest(&p.to_bytes())).unwrap();
+    let ((b, availability), (rival, _)) = (batch_of(&public), batch_of(&other));
+    let shows = |b: &BlindBatch, l: &Certificate, p: Option<&PublicPart>| WireMsg::RequestTicketRelease {
+        batch_wire_hex: hex::encode(encode_blind_batch(b)),
+        lock_cert_hex: hex::encode(encode_blind_cert(l).unwrap()),
+        public_hex: p.map(|p| hex::encode(p.to_bytes())),
+    };
+    let (asker, voters) = (PeerId::Prover(1), [0u32, 1, 2]);
+    let said = hears_given(&mut s);
+    // Every member has the lock of the batch before, by which it checks this one.
+    assert!(s.shown(&said, asker, &shows(&before, &lock_before, None), 0).is_empty());
+
+    let ballot = |phase| Ballot { lane: lane.into(), phase, batch: b.root() };
+    let proposal = WireMsg::ProposeBlind {
+        lane_hex: hex::encode(lane.bytes()),
+        batch_wire_hex: hex::encode(encode_blind_batch(&b)),
+        availability_wire_hex: hex::encode(solana_squared_node::wire::encode_availability(&availability)),
+        valid_polka_hex: None,
+    };
+    let prevotes = s.votes_for(&voters, &b, Phase::Prevote, &proposal);
+    let polka = Certificate::gather(&s.com, ballot(Phase::Prevote), &prevotes).expect("a quorum's prevotes");
+    // A quorum prevoted it, and that is no lock: another batch may still be locked at this number.
+    assert!(s.shown(&said, asker, &shows(&b, &polka, Some(&public)), 3_000).is_empty(), "prevotes opened it");
+    assert!(s.shown(&said, asker, &shows(&b, &lock_before, Some(&public)), 3_000).is_empty(), "the lock of the batch before opened it");
+
+    let reached = WireMsg::PolkaReached { polka_cert_hex: hex::encode(encode_blind_cert(&polka).unwrap()) };
+    let precommits = s.votes_for(&voters, &b, Phase::Precommit, &reached);
+    let lock = Certificate::gather(&s.com, ballot(Phase::Precommit), &precommits).expect("a quorum's precommits");
+    // The lock is of one batch. Another of that number, with an order of this one beside a third, opens for nobody; and of this one nothing opens that it does not name.
+    assert!(s.shown(&said, asker, &shows(&rival, &lock, Some(&other)), 3_000).is_empty(), "a batch that is not locked was opened");
+    assert!(s.shown(&said, asker, &shows(&b, &lock, Some(&other)), 3_000).is_empty(), "something else than the locked batch has was opened");
+
+    // One that voted starts again before anybody asks it. Then all four give, the one that never saw the batch proposed among them.
+    s.down(PeerId::Committee(2), false);
+    s.up(PeerId::Committee(2));
+    let gave = s.shown(&said, asker, &shows(&b, &lock, Some(&public)), 20_000);
+    assert_eq!(gave.keys().copied().collect::<Vec<_>>(), [0, 1, 2, 3], "{gave:?}");
+    assert!(gave.values().all(|g| g.0.is_some() && g.1.is_some()), "{gave:?}");
+
+    let shares: Vec<FlowBatchShare> = gave.values().map(|g| FlowBatchShare::from_bytes(&hex::decode(g.0.as_ref().unwrap()).unwrap()).unwrap()).collect();
+    assert!(shares.iter().zip(gave.keys()).all(|(x, i)| u32::from(x.seat) == *i && x.log_seq == seq));
+    {
+        let env = s.nodes[&PeerId::Committee(0)].as_ref().unwrap().env();
+        let key = env.pool.as_ref().unwrap().flow_key.as_ref().unwrap();
+        let (sum, orders) = solana_squared_node::inputs::sum_of(env, &public).unwrap().expect("a sum");
+        assert_eq!(orders.len(), 2);
+        // What a maker has that shows the batch to one honest member beside its own is two shares: they open nothing.
+        assert!(reconstruct_excess_demand(key, &sum, seq, &shares[..2]).is_err(), "two members opened the sum");
+        reconstruct_excess_demand(key, &sum, seq, &shares[1..]).expect("three members open the sum");
+        reconstruct_excess_demand(key, &sum, seq, &shares).expect("all four open the sum");
+    }
+    let columns: Vec<SingleUseTicketColumn> = told["columns"].as_array().unwrap().iter().map(|k| {
+        let raw = |x: &Value| hex::decode(x.as_str().unwrap()).unwrap();
+        SingleUseTicketColumn { member: k["member"].as_u64().unwrap() as usize, slab_id: tickets::SLAB, ticket_j: ticket, u_bytes: raw(&k["key"]), path: raw(&k["path"]).as_chunks::<32>().0.to_vec() }
+    }).collect();
+    let releases: Vec<_> = gave.values().flat_map(|g| tickets::decode_releases(&hex::decode(g.1.as_ref().unwrap()).unwrap()).unwrap()).collect();
+    let (t, e) = (tickets::Tickets::of(&c.manifest).unwrap().unwrap(), solana_squared_node::book::envelope_of(&sealed).unwrap());
+    assert!(t.open(&e, &tickets::Opening { columns: columns.clone(), releases: releases[..2].to_vec() }).is_err(), "two members opened the envelope");
+    assert!(t.open(&e, &tickets::Opening { columns, releases }).unwrap().is_some(), "the envelope holds nothing");
+
+    // Each answer is signed for this batch, with what it gives: the share that a member gave of this batch's sum is its share of no other batch.
+    said.take();
+    (0..4).for_each(|i| s.feed(PeerId::Committee(i), NodeIn::Net { from: asker, msg: shows(&b, &lock, Some(&public)) }));
+    s.run(3_000);
+    let (roster, mut signed) = (c.manifest.member_pubkeys().unwrap(), 0);
+    for m in said.take() {
+        let WireMsg::TicketReleaseReply { member, release_wire_hex, slot_key_hex, signature_hex, flow_share_hex, tickets_hex, .. } = m else { continue };
+        let raw = |x: Option<String>| x.map(|x| hex::decode(x).unwrap());
+        let opens = encode_opens(raw(flow_share_hex).as_deref(), raw(tickets_hex).as_deref());
+        let signature = hex::decode(signature_hex.unwrap()).unwrap().try_into().unwrap();
+        let g = Given { member, release: raw(release_wire_hex), slot_keys: raw(slot_key_hex), opens, signature };
+        assert!(g.opens.is_some() && g.signed(&roster, &b) && !g.signed(&roster, &rival) && !Given { opens: None, ..g.clone() }.signed(&roster, &b), "member {member}");
+        signed += 1;
+    }
+    assert_eq!(signed, 4);
+
+    // Two more start again from their logs, one of them the member that did not vote. Whoever asks is given what was given before, and for the other batch still nothing.
+    for i in [1, 3] {
+        s.down(PeerId::Committee(i), false);
+        s.up(PeerId::Committee(i));
+    }
+    assert_eq!(s.shown(&said, PeerId::Prover(0), &shows(&b, &lock, Some(&public)), 20_000), gave);
+    assert!(s.shown(&said, asker, &shows(&rival, &lock, Some(&other)), 3_000).is_empty());
 }
 
 /// The sequencer starts again and has lost the members' keys of a ticket, and one member is away. The envelope is not sealed before that member's key is there, so its ticket is not lost.

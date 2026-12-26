@@ -1789,9 +1789,10 @@ impl Role {
 
 /// Whether two messages ask to have the same proofs checked.
 fn is_same(a: &NodeIn, b: &NodeIn) -> bool {
-    use WireMsg::{CertifySettledBatch as Certify, ProposeAnchor as Inputs, SubmitProverOutput as Submit};
+    use WireMsg::{CertifySettledBatch as Certify, ProposeAnchor as Inputs, RequestTicketRelease as Locked, SubmitProverOutput as Submit};
     use ProverOutput::OffchainStepBatch as Batch;
     match (a, b) {
+        (NodeIn::Net { from, msg: Locked { batch_wire_hex: x, public_hex: p @ Some(_), .. } }, NodeIn::Net { from: g, msg: Locked { batch_wire_hex: y, public_hex: q, .. } }) => (from, x, p) == (g, y, q),
         (NodeIn::Net { from, msg: Certify { settled_wire_hex: x, sequencing: s, .. } }, NodeIn::Net { from: g, msg: Certify { settled_wire_hex: y, sequencing: t, .. } }) => (from, x, s) == (g, y, t),
         (NodeIn::Net { from, msg: Submit { output: Batch { settled_wire_hex: x, .. } } }, NodeIn::Net { from: g, msg: Submit { output: Batch { settled_wire_hex: y, .. } } }) => (from, x) == (g, y),
         (NodeIn::Net { from, msg: Inputs { inputs_hex: x, seq, won_hex: w } }, NodeIn::Net { from: g, msg: Inputs { inputs_hex: y, seq: n, won_hex: v } }) => (from, x, seq, w) == (g, y, n, v),
@@ -1960,6 +1961,8 @@ impl NodeCore {
         // What has a stranger's proofs in it, and is taken whole or not at all.
         let waits = match &input {
             NodeIn::Net { msg: WireMsg::CertifySettledBatch { .. } | WireMsg::ProposeAnchor { .. } | WireMsg::SubmitProverOutput { .. }, .. } | NodeIn::ProverCompleted(_) => true,
+            // The orders of a locked batch have proofs, which a member checks before it gives a share of their sum.
+            NodeIn::Net { msg: WireMsg::RequestTicketRelease { public_hex: Some(_), .. }, .. } => true,
             NodeIn::ClientRpc { req, .. } => matches!(req, RpcRequest::JudgeVerifier { .. } | RpcRequest::JudgeImprovement { .. }),
             _ => false,
         };

@@ -899,12 +899,13 @@ fn orders_under_slot_encryption(s: &mut Sim, u: &[SigningKey]) {
     assert!(s.alerts.iter().all(|a| a.1 != "committee_bad_release"));
     let (b, seat) = (s.body(lane_seq).blind, s.manifest.slot_keys.as_ref().unwrap().seating.of(1).start);
     let member = load_ed25519_signing_key(s.made.keys_dir.join("committee-1.ed25519.key")).unwrap();
-    let bad = Given::sign(&member, &b, 1, None, Some(encode_slot_keys(&vec![(b.pair, Release { member: seat as usize, bytes: vec![0x44; 640] })])));
+    let bad = Given::sign(&member, &b, 1, None, Some(encode_slot_keys(&vec![(b.pair, Release { member: seat as usize, bytes: vec![0x44; 640] })])), None);
     let answer = |g: &Given| WireMsg::TicketReleaseReply {
         member: g.member, seq: lane_seq, round: b.lane.round, release_wire_hex: None, slot_key_hex: g.slot_keys.as_ref().map(hex::encode), signature_hex: Some(hex::encode(g.signature)),
+        flow_share_hex: None, flow_proof_hex: None, tickets_hex: None,
     };
     // Nobody's word but its own: the same keys under another's signature are refused and say nothing of the member.
-    let forged = Given { signature: Given::sign(&user(0), &b, 1, None, bad.slot_keys.clone()).signature, ..bad.clone() };
+    let forged = Given { signature: Given::sign(&user(0), &b, 1, None, bad.slot_keys.clone(), None).signature, ..bad.clone() };
     for (g, convicted) in [(&forged, false), (&bad, true)] {
         for p in 0..5 {
             s.feed(PeerId::Producer(p), NodeIn::Net { from: PeerId::Committee(1), msg: answer(g) });

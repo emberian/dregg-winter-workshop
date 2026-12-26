@@ -326,7 +326,7 @@ impl Storm {
         let to = PeerId::Committee(honest[n as usize % honest.len()]);
         // It checks a batch by the one before, whose lock everybody has.
         if let Some((b, l)) = self.s.audit.locks.iter().find(|l| l.0.lane.seq + 1 == seq) {
-            let before = WireMsg::RequestTicketRelease { batch_wire_hex: hex::encode(encode_blind_batch(b)), lock_cert_hex: hex::encode(encode_blind_cert(l).unwrap()) };
+            let before = WireMsg::RequestTicketRelease { batch_wire_hex: hex::encode(encode_blind_batch(b)), lock_cert_hex: hex::encode(encode_blind_cert(l).unwrap()), public_hex: None };
             self.s.feed(to, NodeIn::Net { from: SEQ, msg: before });
         }
         self.s.feed(to, NodeIn::Net { from: SEQ, msg });
