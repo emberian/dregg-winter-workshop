@@ -28,7 +28,7 @@ private theorem input_clear (s : VSt) (t n x : Nat)
   simp only [VSt.clear]
   rw [ite_eq_left (Or.inr (by omega))]
 
-private theorem query_input {p : Plan} {i cap at_ final : Nat} {w : Places} {second : Option Second}
+theorem query_input {p : Plan} {i cap at_ final : Nat} {w : Places} {second : Option Second}
     {I : Bytes} {s : VSt} (hn : QueriesNeed p i cap at_ final w second I s)
     (x : Nat) (hx : input â‰¤ x) :
     (queriesVal p i cap at_ final w second I s).elts x = s.elts x := by
@@ -354,7 +354,7 @@ theorem result_of_table_frame {p : Plan} {cap : ByteArray} {I : Bytes} (hp : p â
 
 end SolanaLift.LastProof.OpeningRun
 
-#assert_std_axioms SolanaLift.LastProof.OpeningRun.opening_value
+#assert_std_axioms SolanaLift.LastProof.OpeningRun.opening_value SolanaLift.LastProof.OpeningRun.query_input
   SolanaLift.LastProof.OpeningRun.opening_split SolanaLift.LastProof.OpeningRun.run_append
   SolanaLift.LastProof.OpeningRun.final_point SolanaLift.LastProof.OpeningRun.supported_layout
   SolanaLift.LastProof.OpeningRun.claim_separated SolanaLift.LastProof.OpeningRun.opening_reads
