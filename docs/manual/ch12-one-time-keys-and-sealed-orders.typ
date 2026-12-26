@@ -11,15 +11,15 @@ In each case the hard part is a crash, a rollback or a dishonest helper at the w
 
 A hash-based signature shows some values on hash chains. Two signatures by one leaf show two points on some chain, and whoever has the earlier one walks to every later one. So a signer has to remember which leaves it used, across power cuts and restored disks.
 
-`Dsig.Crypto.BeltWal` is that memory. A latch holds the next unused leaf and the digest last bound. It lives in two alternating slots of a disk and in a checkpoint that the disk's owner cannot roll back. Before a share of a signature is released, the latch must be readable and at that leaf, the write that burns the leaf must read back, and every share must pass its check.
+In `Dsig.Crypto.BeltWal` a latch holds the next unused leaf and the digest last bound. The model has two alternating disk slots and a checkpoint outside the disk owner's control. To release shares, `openPermit` requires a quorum of distinct committee members, a readable latch at the requested leaf, a readable record after burning it and a valid MAC check on every masked share.
 
 #invariant-box(
   "No leaf twice across crashes",
-  [Take any sequence of requests, restarts, torn writes and damaged slots, cut anywhere. The leaves released are strictly increasing, and at or above the checkpoint that the run started from. Nothing is assumed of the first state.],
+  [Start from any latch state. A request may be interrupted before the flush, before the checkpoint or before release. Through any sequence of these requests, restarts, torn writes and slot damage in the model, the released leaves increase strictly and stay at or above the initial checkpoint.],
   src: "Dsig/Crypto/BeltWal.lean (no_leaf_twice_across_crashes)",
 )
 
-A crash can lose a leaf. It cannot release two messages under one. A lost checkpoint is outside the theorem, and so is a forged slot. The crate `dregg-belt` keeps the record in a file (`FsBeltWal`) or in a browser's vault.
+A crash after burning a leaf can lose it. The theorem excludes loss of the checkpoint and forgery of a slot MAC. In `dregg-belt`, the file alone can be restored to an earlier version. `KeptWal` hands each new `FsBeltWal` checkpoint to an external keeper before counting the write as stored. On recovery, `open_existing_at_least` checks the file against the retained checkpoint.
 
 === Digits that add up
 
@@ -113,13 +113,16 @@ A signed list of attributes makes every presentation easy to recognize. Showing 
 
 === What the circuit proves
 
-The issuer never signs the credential directly. It hashes each holder's credential into a one-block blinded leaf,
-$ "leaf" = "TS256"("DRGVC/ATTR/v1" || "schema" || "epoch" || "pk_digest" || "attrs"[0..6] || "blind"[0..3]), $
-133 bytes of input, inserts the leaf into a 4-ary accumulator of depth 5 (1,024 credentials per epoch), and signs only the accumulator root with `ML-DSA-44` as an `IssuerRootAttestation` over `(issuer_pk_digest, issuer_epoch, cred_root)`. A fresh secret three-word blind hides the leaf from someone who knows only the attributes. Here `pk_digest` identifies the issuer. A policy that needs a particular person must separately establish that person’s relation to the enrolled credential.
+The holder chooses three secret 64-bit words and sends the issuer a 32-byte commitment. The issuer uses it to make the credential leaf. Each hash takes one block, with the words in little-endian order.
+$ "hold" &= "TS256"("DRGVC/HOLD/v1" || "blind"), \
+  "leaf" &= "TS256"("VCHL1" || "schema" || "epoch" || "pk_digest" || "attrs" || "hold"). $
+The first input is 37 bytes. The second is 133 bytes, including the issuer's key digest and six attribute words. These are `vcHold` and `vcHeldLeaf` in Lean. The separate `vcAttrLeaf` for standard credentials uses `DRGVC/ATTR/v1` and the blind directly.
+
+The issuer inserts the leaf into a 4-ary accumulator of depth 5 (1,024 places per epoch) and signs an `IssuerRootAttestation` over `(issuer_pk_digest, issuer_epoch, cred_root)` with `ML-DSA-44`. A policy that needs a particular person must separately establish that person’s relation to the enrolled credential.
 
 A presentation is a zero-knowledge proof that the holder knows a leaf and a path to the attested root, together with four further facts. Only the attributes selected by a public `disclose_mask` are revealed, the others reading as zero. A range predicate `range_lo <= attrs[0] <= range_hi` holds. Up to two delegation hops, each attenuating its parent, lead from a public root capability to a public leaf holder, with each hop present and unrevoked in a 4-ary grant registry. And, optionally, a scope pseudonym
 $ "tag" = "TS256"("DRGVC/SCOPE/v1" || "schema" || "blind" || "scope") $
-is computed correctly. The public statement is 47 64-bit words. The circuit has 7,943 witness words and 8,012 AND rows. The leaf holder then signs the statement digest and the verifier's challenge context with `ML-DSA-44`, binding the presentation to one request.
+is computed correctly. The trace of `uniformBlindVcCircuit 5 5 2` has 8,268 words, including the 47 public words, and 8,337 AND rows. Of its 24 hash slots, the last computes `hold` and the first uses that digest to compute the leaf. The leaf holder then signs the statement digest and the verifier's challenge context with `ML-DSA-44`, binding the presentation to one request.
 
 Attenuation is checked with overflow-free 64-bit arithmetic. Each child's budget interval $["offset", "offset" + "budget")$ must sit inside its parent's, its expiry must not exceed the parent's, and its operation bits must be a subset (`ops & !parent.ops == 0`). The circuit pads short chains. It publishes the effective holder and bounds while hiding the intermediate hops. Comparisons across presentations must account for public roots, disclosed attributes and the holder key.
 
@@ -142,6 +145,7 @@ Attenuation is checked with overflow-free 64-bit arithmetic. Each child's budget
       ("Verifier", "BushelHost / service", rgb("#f6f2fa")),
     ),
     (
+      ("msg", 1, 0, "Commitment to the blind", "holder keeps the blind"),
       ("note", 0, "Leaf into 4-ary accumulator"),
       ("msg", 0, 1, "Root attestation + path", "(pk digest, epoch, cred_root)"),
       ("msg", 2, 1, "Signed grants, attenuating", "registry.admit checks each hop"),
@@ -198,15 +202,17 @@ The fixture in `bushel_cap_fold/tests/cold.rs` uses test keys, local notaries an
 
 A venue on the ledger puts a door in front of a faucet, a poll or a pool. `CredentialGate` is what the door checks. A policy names an issuer and a schema, attributes with the values they must have, and bounds on the first. Whoever comes hands in a presentation for the venue's scope.
 
-- Whoever is admitted opened a credential in the issuer's tree of this era, with those attributes, that the issuer has not revoked (`admitted_holds_credential`). Of an attribute that was not asked for the statement has a zero (`hidden_attributes_not_in_statement`).
-- The book of a scope takes a tag once. So the acts of a scope are no more than the credentials enrolled, from however many addresses (`sybil_bound_by_enrolled_humans`).
-- Exchange the hash's values at two points that hold a blinding factor, and the tags of one credential in two scopes become those of two credentials, with every other value as it was (`unlinkable_across_scopes`). A venue cannot tell the two worlds apart. The issuer can: it knows the blinding factor.
+- Given matching trees, policy checks and a satisfying trace, `admitted_holds_credential` recovers attributes meeting the policy and a nonzero, unrevoked tag for this scope. It gives the credential's slot with either the enrolled leaf or an empty digest or path collision. Attributes whose disclosure bit is clear read as zero (`hidden_attributes_not_in_statement`).
+- The book of a scope takes a tag once. For trees whose occupied slots persist in a common tree, `sybil_bound_by_enrolled_humans` bounds accepted acts by its occupied slots or exhibits a hash failure (`SybilBreak`). Counting people also requires the issuer to enroll each person only once.
+- Fix the other public words and two distinct scopes. Exchanging two hash values in the second scope leaves the first statement unchanged and makes the second read as another credential's (`unlinkable_across_scopes`). The exchange leaves holder commitments and leaf hashes unchanged too (`unlinkable_by_issuer`). The privacy argument models the hash as a random function and requires the observer to query neither exchanged point. A distinctive disclosed value or holder key can still identify a presentation.
 
-At a door before shielded notes there is one more question. Is the note that is spent innocent, and is its owner the one who showed the credential? A JoinSplit's memo carries the presentation's port, and an association proof places the note in the clean set and in a gap of the bad one. Then both hold, and nobody learns which note it was (`gated_trade_sound`).
+How does a shielded spend refer to a presentation? For a scoped admission requiring a port, `gated_trade_sound` takes a real spend, a valid JoinSplit with the same first nullifier, the route binding and a valid association proof. The memo matches the credential port or the binding calls collide. The credential, clean note and bad-set gap have matching slots, with explicit alternatives for empty digests and path, nullifier or link collisions. The note's index plus one lies strictly between the gap endpoints. Identifying a common owner and hiding the note from an observer are separate questions.
+
+The node's `admit_spend` binds the request to the first nullifier. For a uniform credential it uses `UNLINKABLE_TRADE_SCOPE` and requires both scope and tag to be zero. This trade mode falls outside the nonzero-tag premise of the scoped theorem. A faucet or poll instead records the tag to prevent a second act.
 
 #counterexample-box(
   "Who checks the door",
-  [The sequencer of a gated pool checks admissions before it takes an offer into a batch. The batch's proof says that the offers cleared by the rules of the pool, and nothing of the door. The committee and Solana do not look again. So the door is as good as the sequencer. To make it the ledger's rule, the gate has to be a claim of the leg.],
+  [A sequencer alone cannot admit a trade against the configured policy. Producers, committee members and following nodes replay the batch, including `Doors::passes`. The directory account binds the digest of the door state. A reader with only the L1 proof cannot infer from that digest that the admission checks ran.],
 )
 
 #block(breakable: false, spec-card(
@@ -215,7 +221,7 @@ At a door before shielded notes there is one more question. Is the note that is 
   purpose: [Release one signature a leaf, open orders only when their place is fixed, and admit a credential once a scope.],
   inputs: [A latch with its checkpoint; a committee's registered keys and the identity of a locked batch; a presentation with the venue's scope and challenge.],
   outputs: [An ordinary hash signature; the opened orders or evidence that they are void; a tag and a port.],
-  law: [Released leaves increase strictly across crashes. An honest order is never void. A scope sees no more acts than credentials enrolled.],
+  law: [Released leaves increase strictly across modeled crashes. An honest order is never void. Scoped acts in the book are bounded by enrolled slots unless a hash check fails.],
   refusals: [A leaf below the checkpoint, a key for a batch that is not locked, an attribute outside its bounds, a tag that was seen.],
   proof: [Dsig/Crypto/{BeltWal,CutTheHash,JortsKeccak}.lean · PanZk/Bushel/{ConstructionS,SuccinctOpening}.lean · PanZk/Zkvm/{SlotEncryption,CredentialGate}.lean · PanZk/Authmesh/UniformBlindVcSlabEmit.lean],
 ))

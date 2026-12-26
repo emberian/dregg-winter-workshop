@@ -549,7 +549,13 @@ To show $abs(w) <= "max_abs"$ for a shared $w$, `coOuterLab71` commits to 32 Boo
 
 === Sharing binary field elements with coZoda
 
-`coZoda` (`dsig-binfield/src/cosnark_zoda.rs`) applies the pattern to the tensor ZODA commitment of Chapter 13. Seats hold XOR shares in $"GF"(2^(64))$. Reed–Solomon encoding and Merkle leaf preparation are linear over that field, and addition in characteristic 2 has no carries, so encoding commutes with sharing. The committee produces an ordinary `Qrom128` `TensorZodaPlan` or prefix `BinPcs` proof that a public verifier checks without knowing a committee existed. A `CoZodaStatement` fixes the plan, the evaluation point, the expected value and any linear constraints, and in hiding mode refuses constraints outside the data region. Before any commitment, a pre-opening gate checks a random combination of the witness relation and aborts with `InvalidWitnessRelation`, with pairwise 320-bit IT-MACs giving identifiable abort. Soundness does not depend on the committee behaving: the test `co_zoda_0ofn_colluding_committee_bypassing_precheck_rejected_by_verifier` has all seats skip the pre-check, and the public verifier still rejects. Zero knowledge holds against up to $N - 1$ colluding seats.
+In `coZoda` (`dsig-binfield/src/cosnark_zoda.rs`), $N >= 2$ seats hold XOR shares in $"GF"(2^(64))$. Reed–Solomon encoding commutes with that sharing. Each seat commits separately. The public verifier needs no secret shares or MAC keys, but the transcript binds $N$ and the proof carries evidence for every seat.
+
+For tensor ZODA, `CoZodaStatement` fixes the plan and its security target, the seat count, evaluation point, expected value, linear constraints and optional hiding dimensions. `verify_co_zoda` authenticates sampled rows and columns against each seat's roots and checks their XOR combination. Each seat contributes three 48-byte roots. The commitment payload alone is $144 N$ bytes, or $864 N$ with five additional commitments per seat for the hiding mask. The sampled data, paths and sumcheck messages cost extra. Hiding mode restricts constraints to the data rectangle and requires at least five more padding rows and columns than the corresponding sample counts.
+
+The prefix protocol has a different receipt. `verify_co_prefix_binpcs` checks the `Qrom128` hiding plan and one root and set of Stage-0 openings per seat. It checks the recombined fibers and uses the ordinary prefix verifier for the later stages.
+
+Before releasing commitments, the provers check a random combination of the witness relation with pairwise 320-bit MACs. A failed relation check returns `InvalidWitnessRelation`. The public verifier checks the relation independently. In `co_zoda_0ofn_colluding_committee_bypassing_precheck_rejected_by_verifier`, three seats skip this check under the `Das80` plan. The evaluation at zero is correct, but word 1 is one where the constraint requires zero. The verifier rejects. The hiding argument needs fresh masks and at least one honest seat.
 
 #spec-card(
   "Dragon's Breath row-and-column protocol",
@@ -587,10 +593,10 @@ To show $abs(w) <= "max_abs"$ for a shared $w$, `coOuterLab71` commits to 32 Boo
 #spec-card(
   "Committee proofs over shared witnesses",
   tag: "co_outerlab71 / cosnark_zoda",
-  purpose: [Produce one ordinary succinct proof from a witness that no single party holds.],
+  purpose: [Prove a public statement from a witness held in shares.],
   inputs: [$N$ seats with additive shares over $"GF"(p_(61))$ (`coOuterLab71`, $2 <= N <= 256$) or XOR shares in $"GF"(2^(64))$ (`coZoda`); public statement; anti-rushing commitments.],
-  outputs: [`coOuterLab71` receipt under 64 KiB at `Standard128`; a standard `Qrom128` ZODA or `BinPcs` proof for `coZoda`.],
-  law: [Commitments add homomorphically; the tightened box has zero pRHL loss; signed subset-sum range gate is sound for $"max_abs" <= 2^(30)$; soundness holds even if all seats collude.],
+  outputs: [A `coOuterLab71` receipt under 64 KiB at `Standard128` in the measured cases, or a collaborative `CoZodaProof` or `CoPrefixProof` with per-seat openings.],
+  law: [For `coOuterLab71` the commitments add, the tightened box has zero pRHL loss and the signed subset-sum range gate is sound for $"max_abs" <= 2^(30)$. The binary verifiers check the public statement and the seat evidence.],
   refusals: [Pre-opening gate failure (`InvalidWitnessRelation`), MAC failure with identified seat, constraints outside the data region in hiding mode.],
-  proof: [dsig-v2/lean/Dsig/Crypto/CoOuterLab71.lean (uniform shares, digit recomposition, shifted-box zero loss, range gate, pre-open check at $1 \/ p_(61)^5$)],
+  proof: [dsig-v2/lean/Dsig/Crypto/CoOuterLab71.lean (uniform shares, digit recomposition, shifted-box zero loss, range gate, pre-open check at $1 \/ p_(61)^5$). The binary protocols and their tests are in `dsig-binfield/src/cosnark_zoda.rs`.],
 )
