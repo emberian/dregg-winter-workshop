@@ -1447,7 +1447,7 @@ def follow():
     if (W / "state.json").exists():
         STATE.update(json.loads((W / "state.json").read_text()))
     os.environ.update({k: x for k, x in tool_env().items() if k in ("PATH", "HOME", "RUSTC")})
-    subprocess.run([*SYSTEMCTL, "set-property", "--runtime", *(["emberpool.slice", "MemoryMax=20G", "CPUQuota=1000%", "CPUWeight=20"] if POOL else [SLICE, f"MemoryMax={SLICE_GB}G", "MemorySwapMax=0"])], check=True)
+    subprocess.run([*SYSTEMCTL, "set-property", "--runtime", *(["emberpool.slice", "MemoryMax=20G", "CPUQuota=1000%", "CPUWeight=20"] if POOL else [SLICE, f"MemoryMax={SLICE_GB}G", "MemorySwapMax=0", *([f"CPUQuota={HERE['cpus']}00%"] if "cpus" in HERE else [])])], check=True)
 
     def leave(*_):
         LEAVING.append(True)
@@ -1549,7 +1549,7 @@ BUS = Path.home() / ".dww-xbus"
 HOSTS = {"hbox": [*SSH, f"python3 -I {BASE}/code/check.py"]}
 # {"ssh": the login there, "in": what enters the system with the trees, "at": their directory}, or a list of such, each with its "name" (one without is
 # `second`) and, in "here", the "letter" its tickets begin with. Without the file hbox is alone.
-# Of a server of our own also "here": its sizes (HERE), "mem", "limit", "jobs": the most a question may ask there, and the build jobs it has; and
+# Of a server of our own also "here": its sizes (HERE; "cpus": the threads that all of the desk may use there, for the machine has other tenants), "mem", "limit", "jobs": the most a question may ask there, and the build jobs it has; and
 # "from_hbox": {"ssh": the login as hbox reaches it, "key": the file on hbox that opens it}, for hbox to feed it.
 SECOND_AT = Path(os.environ.get("CHECK_SECOND") or Path.home() / "swarm/check-second.json")
 THERE = {}                                                    # name -> what the file says of it
