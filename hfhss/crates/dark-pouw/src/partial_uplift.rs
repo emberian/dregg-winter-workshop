@@ -1799,7 +1799,10 @@ impl<'r> PartialUpliftServer<'r> {
                 let mut t_ct = self.eng.add_bias_plain(&x_slot, &vec![shift; k]);
                 t_ct.slot_msg_bound = 1.02;
 
-                // Helper `T_next = 2 * a * b - sub` (`1` limb, every `T_{2k}` stays strictly in `[-1, 1]`!).
+                // Helper `T_next = 2 * a * b - sub` (`1` limb, every `T_{2k}` stays strictly in `[-1, 1]`!). `sub` is
+                // brought to the product's scale by a rescale of its own, for which it has a level to spare: an
+                // addition takes scales that differ by the primes between them, and the `r` squarings multiply what
+                // that costs by `4^r`.
                 let cheb_step = |a: &CkksChannelCt, b: &CkksChannelCt, sub_opt: Option<&CkksChannelCt>| -> Result<CkksChannelCt, String> {
                     let lv = a.level().min(b.level());
                     let aa = self.eng.drop_level_to(a, lv);
@@ -1808,9 +1811,8 @@ impl<'r> PartialUpliftServer<'r> {
                     let two_p = self.eng.try_add_channels(&p, &p)?;
                     let mut res = match sub_opt {
                         Some(s) => {
-                            let s_al = self.eng.drop_level_to(s, two_p.level());
-                            let neg_s = self.negate_channels(&s_al);
-                            self.eng.try_add_channels(&two_p, &neg_s)?
+                            let neg_s = self.mul_const_rescale_to_scale(s, -1.0, 0.0, two_p.scale);
+                            self.eng.try_add_channels(&two_p, &self.eng.drop_level_to(&neg_s, two_p.level()))?
                         }
                         None => self.eng.add_bias_plain(&two_p, &vec![-1.0; k]),
                     };
@@ -2840,7 +2842,7 @@ mod tests {
     /// `n_sub < n` subring ingress: the wire carries `18 n_sub` residues per channel (`144x` below the
     /// `18`-limb full chain at `n = 2048`, `n_sub = 256`), the server keys carry `log2(n_sub)` `Trace_X` keys,
     /// and the embedded uplift (`log2(n_sub)`-step trace, BSGS `CoeffToSlot_W`, wrap strip) recovers the
-    /// activations in every slot.
+    /// activations in every slot, as closely as the wrap strip's polynomial does in the clear.
     #[test]
     fn subring_1limb_ingress_uplifts_to_slots() {
         let prod = SubringIngress1Limb {
@@ -2856,7 +2858,7 @@ mod tests {
         assert_eq!(prod.wire_bytes(), 32 + 18 * 256 * 30 / 8);
         assert_eq!((18 * 2048 * 18 * 30) / (18 * 256 * 30), 144);
 
-        let profile = SingleServerProfile::SmokeTestOnly { ring_n: 16, l_data: 12, l_special: 3, limbs_per_rescale: 1 };
+        let profile = SingleServerProfile::SmokeTestOnly { ring_n: 16, l_data: 14, l_special: 3, limbs_per_rescale: 1 };
         let ring = profile.build_ring();
         let eng = CkksEngine::new(&ring);
         let seeds = SeedSource::FixedForBenchmark(b"uplift-subring-ingress");
@@ -2881,12 +2883,8 @@ mod tests {
         let vals = make_int6_values(channels, 0x5AB2_0004);
         let ct = client.encrypt_1limb_subring(&vals, channels, GAP_FULL_DENOM, &seeds).unwrap();
         assert_eq!(ct.b0_coeffs.len(), channels * 18 * n_sub);
-        assert!(ct.compression_ratio(&ring) > 12.0 * (ring.n / n_sub) as f64 * 0.9);
+        assert!(ct.compression_ratio(&ring) > 14.0 * (ring.n / n_sub) as f64 * 0.9);
 
-        let spec = WrapStripSpec::for_sparse_h32_p6_clipping();
-        assert!(deterministic_wrap_bound(4) <= spec.max_wrap());
-        let out = server.uplift_subring_to_fast30(&ct, &spec).unwrap();
-        let got = eng.try_decrypt_channels(&client.sk_dense, &out).unwrap();
         let (sc, half) = (eng.enc.slot_count(), eng.enc.seq_cap());
         let mut want = vec![0.0f64; channels * sc];
         for c in 0..channels {
@@ -2897,9 +2895,33 @@ mod tests {
                 }
             }
         }
-        let acc = AccuracyMetrics::compute(&got, &want);
-        assert!(acc.max_abs_err < 8e-2, "subring uplift max_err = {:.3e}", acc.max_abs_err);
-        assert!(acc.cosine_similarity > 0.997, "subring uplift cos = {:.6}", acc.cosine_similarity);
+        // What the ciphertexts add to the clear polynomial is small for every preset. `P_12` recovers the
+        // activations, with four squarings and with the six of the production floor; `P_6` is off by up to `0.046` in the clear on this grid, most of it where nothing wrapped,
+        // so its cosine follows the wraps that the key and the ciphertext happen to have: on this grid with the
+        // wraps of an `h = 4` key it lies between `0.995` and `0.9992`, about half of the draws below `0.997`.
+        let cur = server.raise_encap_trace_subring(&ct).unwrap();
+        for (spec, max_err, min_cos) in [
+            (WrapStripSpec::for_sparse_h32_p6_clipping(), 5e-2, 0.995),
+            (WrapStripSpec::for_sparse_h32(), 1e-2, 0.9999),
+            (WrapStripSpec::for_ingress_floor_h264(), 1e-2, 0.9999),
+        ] {
+            assert!(deterministic_wrap_bound(4) <= spec.max_wrap());
+            let out = server.uplift_subring_to_fast30(&ct, &spec).unwrap();
+            let got = eng.try_decrypt_channels(&client.sk_dense, &out).unwrap();
+            let x_slot = server.coeff_to_slot_w(&cur, keys.cts_plan, cts_w_diag_scale(n_sub, ct.q0, &spec)).unwrap();
+            let clear: Vec<f64> = eng
+                .try_decrypt_channels(&client.sk_dense, &x_slot)
+                .unwrap()
+                .iter()
+                .map(|x| GAP_FULL_DENOM * spec.eval_clear(x * spec.input_div_factor()))
+                .collect();
+            let noise = AccuracyMetrics::compute(&got, &clear);
+            let acc = AccuracyMetrics::compute(&got, &want);
+            println!("K = {}: against the clear polynomial {noise:?}, against the activations {acc:?}", spec.max_wrap());
+            assert!(noise.max_abs_err < 5e-3, "subring uplift is {:.3e} from its polynomial", noise.max_abs_err);
+            assert!(acc.max_abs_err < max_err, "subring uplift max_err = {:.3e}", acc.max_abs_err);
+            assert!(acc.cosine_similarity > min_cos, "subring uplift cos = {:.6}", acc.cosine_similarity);
+        }
     }
 
     /// The ingress floor: `(2048, 264)` passes, a smaller `n_sub` or `h` fails, and a production client refuses

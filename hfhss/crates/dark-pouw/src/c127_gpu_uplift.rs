@@ -168,18 +168,6 @@ impl<'s, 'r> GpuCkks<'s, 'r> {
         Ok(DevCt { b, a, meta: m })
     }
 
-    /// `PartialUpliftServer::negate_channels`.
-    pub fn negate(&self, g: &mut GpuFhe<'_>, x: &DevCt) -> Result<DevCt, String> {
-        let lvl = x.level();
-        let b = self.copy_limbs(g, &x.b, lvl)?;
-        let a = self.copy_limbs(g, &x.a, lvl)?;
-        for j in 0..lvl {
-            g.pw32("neg32", pw32::NEG, &b[j], None, None, j, j, 0, 0, 0)?;
-            g.pw32("neg32", pw32::NEG, &a[j], None, None, j, j, 0, 0, 0)?;
-        }
-        Ok(DevCt { b, a, meta: x.meta })
-    }
-
     /// `CkksEngine::drop_level_to`.
     pub fn drop_to(&self, g: &mut GpuFhe<'_>, x: &DevCt, lvl: usize) -> Result<DevCt, String> {
         let meta = self.eng.drop_meta(&x.meta, lvl)?;
@@ -835,11 +823,11 @@ impl<'s, 'r> GpuUplift<'s, 'r> {
         self.free_ct(g, p);
         let mut res = match sub {
             Some(s) => {
-                let s_al = self.drop_to(g, s, two_p.level())?;
-                let neg_s = self.negate(g, &s_al)?;
-                self.free_ct(g, s_al);
-                let r = self.add(g, &two_p, &neg_s)?;
+                let neg_s = self.mul_const_rescale_to_scale(g, s, -1.0, 0.0, two_p.meta.scale)?;
+                let s_al = self.drop_to(g, &neg_s, two_p.level())?;
                 self.free_ct(g, neg_s);
+                let r = self.add(g, &two_p, &s_al)?;
+                self.free_ct(g, s_al);
                 self.free_ct(g, two_p);
                 r
             }
@@ -1159,7 +1147,7 @@ mod tests {
     }
 
     /// Every stage of the device uplift (full-ring and subring ingress, `ModRaise` + `KS` + `Trace_X`, BSGS
-    /// `CoeffToSlot_W`, `P_6` wrap strip, the direct odd-polynomial strip) and of the `1`-scalar `RMSNorm`
+    /// `CoeffToSlot_W`, `P_6` and `P_12` wrap strips, the direct odd-polynomial strip) and of the `1`-scalar `RMSNorm`
     /// (blinded sum of squares + egress `ModSwitch`, `inv_rms` broadcast + gate) equals the CPU result bit for bit,
     /// residues and bookkeeping. Skips (with a message) only when no Vulkan device opens.
     #[test]
@@ -1196,6 +1184,14 @@ mod tests {
         let y = server.eval_wrap_strip(&x, &spec, ct1.gap_denom).unwrap();
         let d_y = gu.eval_wrap_strip(&mut g, &d_x, &spec, ct1.gap_denom).unwrap();
         assert_same("P_6 EvalWrapStrip", &gu.download_ct(&mut g, &d_y).unwrap(), &y);
+
+        // The Chebyshev basis up to `T_12`, with four squarings and with the six of the production floor.
+        for wide in [WrapStripSpec::for_sparse_h32(), WrapStripSpec::for_ingress_floor_h264()] {
+            let y_wide = server.eval_wrap_strip(&x, &wide, ct1.gap_denom).unwrap();
+            let d_y_wide = gu.eval_wrap_strip(&mut g, &d_x, &wide, ct1.gap_denom).unwrap();
+            assert_same("P_12 EvalWrapStrip", &gu.download_ct(&mut g, &d_y_wide).unwrap(), &y_wide);
+            gu.free_ct(&mut g, d_y_wide);
+        }
 
         let odd = WrapStripSpec::direct_deg7_k1();
         let y_odd = server.eval_wrap_strip(&x, &odd, ct1.gap_denom).unwrap();
