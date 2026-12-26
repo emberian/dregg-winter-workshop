@@ -201,7 +201,9 @@ fn qax_certificate_epoch_1117() {
         v.sort_by(f64::total_cmp);
         v[v.len() / 2]
     };
-    println!("proof bytes: total {} (hints {}, gkr {}, pcs {}, wiring {})", b.total(), b.hints, b.gkr, b.pcs, b.wiring);
+    let framing = 28 + proof.hints.len();
+    println!("wire proof {} bytes (hints {}, gkr {}, pcs {}, wiring {}, framing {})",
+        b.total() + framing, b.hints, b.gkr, b.pcs, b.wiring, framing);
     println!("prove: median {:.3} s of {:?}", median(&mut prove_times), prove_times);
     println!("verify: median {:.4} s of {:?}", median(&mut verify_times), verify_times);
     // The statement's commitment is over the roster, so a proof for these signers does not verify

@@ -29,6 +29,36 @@ fn vote(kp: &KeyPair, tree: &[Vec<Vec<u8>>], kind: u8, payload: &[u8]) -> Vec<u8
 
 const BLOCK: [u8; 32] = [0x5a; 32];
 
+#[test]
+fn scaled_thresholds_compare_the_full_stake_product() {
+    let n = u64::MAX - 1;
+    for (left, right, passes) in [(n - 1, n + 1, false), (n, n, true), (n + 1, n - 1, true)] {
+        let roster = Roster { keys: vec![vec![1], vec![2], vec![3]], stakes: vec![left, n, right] };
+        for scale in [1, u64::MAX / 3] {
+            let stmt = CertStatement {
+                params: PARAMS, kinds: KINDS, slot: SLOT, kind: 0, payload: BLOCK.to_vec(),
+                bits: vec![true, true, false], roster: roster.commitment(), num: 2 * scale, den: 3 * scale,
+            };
+            let (signed, total) = roster.tally(&stmt.bits);
+            assert_eq!(stmt.check(&roster), if passes { Ok(()) } else { Err(CertError::Threshold { signed, total }) });
+        }
+    }
+}
+
+#[test]
+fn statement_packs_bits_directly_in_the_canonical_wire_size() {
+    for len in [0usize, 1, 7, 8, 9, 65_536] {
+        let stmt = CertStatement {
+            params: PARAMS, kinds: KINDS, slot: SLOT, kind: 0, payload: BLOCK.to_vec(),
+            bits: (0..len).map(|i| i % 3 == 0).collect(), roster: [42; 32], num: 3, den: 5,
+        };
+        let wire = stmt.to_bytes();
+        assert_eq!(wire.len(), 118 + BLOCK.len() + len.div_ceil(8));
+        assert_eq!(wire.capacity(), wire.len());
+        assert_eq!(CertStatement::from_bytes(&wire), Some(stmt));
+    }
+}
+
 /// Every voter's notarisation, and every voter's zero-bit vote: each certificate proves and
 /// verifies; the notarisation proof does not verify another block hash, another bitmap or a
 /// changed hint.
@@ -41,6 +71,7 @@ fn certificates_of_every_voter_verify() {
     let proof = prove_certificate(&stmt, &roster, &sigs, TARGET, DEST).unwrap();
     verify_certificate(&stmt, &roster, &proof, TARGET, DEST).unwrap();
     assert_eq!(proof.hints.len(), 6);
+    assert_eq!(proof.to_bytes().len(), proof.bytes().total() + 28 + proof.hints.len());
 
     let other = CertStatement { payload: vec![0x5b; 32], ..stmt.clone() };
     assert!(matches!(verify_certificate(&other, &roster, &proof, TARGET, DEST), Err(CertError::Proof(_))));
@@ -54,6 +85,7 @@ fn certificates_of_every_voter_verify() {
     let (stmt, sigs) = collect(PARAMS, KINDS, &roster, SLOT, 3, &[], &skips, 3, 5).unwrap();
     let proof = prove_certificate(&stmt, &roster, &sigs, TARGET, DEST).unwrap();
     assert!(proof.hints.iter().all(Option::is_none));
+    assert_eq!(proof.to_bytes().len(), proof.bytes().total() + 28 + proof.hints.len());
     verify_certificate(&stmt, &roster, &proof, TARGET, DEST).unwrap();
 }
 
