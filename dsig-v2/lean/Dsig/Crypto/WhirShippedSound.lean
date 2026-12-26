@@ -1,4 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
+import Dsig.Tooth
 import Dsig.Crypto.WhirProtocolSound
 import Dsig.ConcreteSecurity.WhirShipped
 
@@ -19,7 +20,7 @@ calculator's own proximity parameters name (`anOf s (rads s)`):
   alone (`formsOkN`), so it is decided for a schedule.
 * `protocolOk s`: `check`, `shapeOk` at `mOf s` variables, and `formsOkN`.
   `protocol_rbr_of_ok`: for such a schedule, over a field of `|E|` elements in odd characteristic
-  with generators of the two-power orders, the protocol's round-by-round error is at most `2^-264`
+  with generators for its round domains, the protocol's round-by-round error is at most `2^-264`
   under `CodeBounds`; `protocol_state_of_ok` gives the state function with that error in every
   round.
 * `shippedPlain_ok`, `shippedPlain_rbr`, `shippedZk_ok`, `shippedZk_rbr`: every shipped schedule,
@@ -200,10 +201,11 @@ structure CodeBounds (S : List F) (P : Params F) (an : Ana) : Prop where
   mask : P.zk = true → LineMcaBound S (P.wk 0) (P.fibers 0) (an.Dk 0) (an.A 0) an.eMask
 
 /-- **The hypotheses of the state function hold for a schedule's protocol**: over a field listed
-without repeats by `S`, in odd characteristic, with generators of the two-power orders, for a
+without repeats by `S`, in odd characteristic, with generators for each round domain, for a
 schedule of the decided shape and the bounds on its round codes. -/
 theorem prox_paramsOf (S : List F) (hnd : S.Nodup) (h2 : (add one one : F) ≠ zero) (gen : Nat → F)
-    (hgen : ∀ d, 1 ≤ d → IsGen (gen d) d) (s : Schedule) (m : Nat) (h : shapeOk s m = true)
+    (s : Schedule) (hgen : ∀ r ∈ s.rounds, IsGen (gen r.logDomain) r.logDomain)
+    (m : Nat) (h : shapeOk s m = true)
     (hcode : CodeBounds S (paramsOf s gen m) (anOf s (rads s))) :
     Prox S (paramsOf s gen m) (anOf s (rads s)) := by
   obtain ⟨hn, hv, hpos⟩ := shapeOk_top h
@@ -215,7 +217,7 @@ theorem prox_paramsOf (S : List F) (hnd : S.Nodup) (h2 : (add one one : F) ≠ z
   · intro i hi
     rw [hlen] at hi
     rw [rd_paramsOf s gen m i hi]
-    exact hgen _ (by have := (shapeOk_round h i hi).1; omega)
+    exact hgen _ (List.mem_of_getElem? (rounds_get s i hi))
   · intro i hi
     rw [hlen] at hi
     rw [rd_paramsOf s gen m i hi]
@@ -259,15 +261,16 @@ theorem formsOk_paramsOf (s : Schedule) (gen : Nat → F) (m : Nat)
   rw [e]; exact h
 
 /-- **The protocol of a covered schedule has round-by-round error at most `2^-264`**, over a field
-of `|E|` elements in odd characteristic with generators of the two-power orders, under the bounds
+of `|E|` elements in odd characteristic with generators for the round domains, under the bounds
 on its round codes. -/
 theorem protocol_rbr_of_ok (S : List F) (hnd : S.Nodup) (hE : S.length = fieldE) (h2 : (add one one : F) ≠ zero)
-    (gen : Nat → F) (hgen : ∀ d, 1 ≤ d → IsGen (gen d) d) (s : Schedule) (hok : protocolOk s = true)
+    (gen : Nat → F) (s : Schedule) (hgen : ∀ r ∈ s.rounds, IsGen (gen r.logDomain) r.logDomain)
+    (hok : protocolOk s = true)
     (hcode : CodeBounds S (paramsOf s gen (mOf s)) (anOf s (rads s))) :
     protocolRbr S (paramsOf s gen (mOf s)) (anOf s (rads s)) ≤ Frac.twoNeg 264 := by
   simp only [protocolOk, Bool.and_eq_true] at hok
   obtain ⟨⟨hc, hs⟩, _⟩ := hok
-  exact protocolRbr_le_264 S hE s hc _ _ (prox_paramsOf S hnd h2 gen hgen s _ hs hcode)
+  exact protocolRbr_le_264 S hE s hc _ _ (prox_paramsOf S hnd h2 gen s hgen _ hs hcode)
     (linked_paramsOf s gen _ hs) (fits_anOf s (rads s))
 
 set_option exponentiation.threshold 512 in
@@ -276,7 +279,8 @@ open Classical in
 round-by-round state function in which every round has at most a `2^-264` fraction of challenges
 that can make a run live. -/
 theorem protocol_state_of_ok (S : List F) (hnd : S.Nodup) (hE : S.length = fieldE)
-    (h2 : (add one one : F) ≠ zero) (gen : Nat → F) (hgen : ∀ d, 1 ≤ d → IsGen (gen d) d) (s : Schedule)
+    (h2 : (add one one : F) ≠ zero) (gen : Nat → F) (s : Schedule)
+    (hgen : ∀ r ∈ s.rounds, IsGen (gen r.logDomain) r.logDomain)
     (hok : protocolOk s = true) (hcode : CodeBounds S (paramsOf s gen (mOf s)) (anOf s (rads s))) :
     ∃ sf : RbrStateFunction (whirIop S (paramsOf s gen (mOf s)) (anOf s (rads s))
         (fun ph _ => chal_pos S (by rw [hE]; exact fieldE_pos) _ ph)),
@@ -285,7 +289,7 @@ theorem protocol_state_of_ok (S : List F) (hnd : S.Nodup) (hE : S.length = field
             (fun ph _ => chal_pos S (by rw [hE]; exact fieldE_pos) _ ph)).challengeCard r := by
   simp only [protocolOk, Bool.and_eq_true] at hok
   obtain ⟨⟨hc, hs⟩, hf⟩ := hok
-  have hX := prox_paramsOf S hnd h2 gen hgen s _ hs hcode
+  have hX := prox_paramsOf S hnd h2 gen s hgen _ hs hcode
   have hforms := formsOk_paramsOf s gen (mOf s) hf
   exact ⟨whirRbr S _ _ hX hforms _, fun r =>
     whir_rbr_checked S hE s hc _ _ hX (linked_paramsOf s gen _ hs) (fits_anOf s (rads s)) hforms r⟩
@@ -315,31 +319,73 @@ theorem shippedZk_ok : shippedZk.all (fun p => protocolOk p.2) = true := by deci
 /-- The plan table, `with_regime` and `optimized` have 59 schedules with zero knowledge. -/
 theorem shippedZk_length : shippedZk.length = 59 := by decide +kernel
 
+/-- The domain of round `r` has `2 ^ r.logDomain` points. Its generator is
+chosen before folding and before the rate expansion is undone. -/
+def maxRoundDim (s : Schedule) : Nat := (0 :: s.rounds.map (·.logDomain)).max (by simp)
+
+theorem logDomain_le_maxRoundDim {s : Schedule} {r : CRound} (hr : r ∈ s.rounds) :
+    r.logDomain ≤ maxRoundDim s :=
+  List.le_max_of_mem (List.mem_cons_of_mem _ (List.mem_map.2 ⟨r, hr, rfl⟩))
+
+theorem shippedPlain_maxRoundDim :
+    shippedPlain.all (fun p => decide (maxRoundDim p.2 ≤ 32)) = true ∧
+    shippedPlain.any (fun p => decide (maxRoundDim p.2 = 32)) = true := by decide +kernel
+
+theorem shippedZk_maxRoundDim :
+    shippedZk.all (fun p => decide (maxRoundDim p.2 ≤ 31)) = true ∧
+    shippedZk.any (fun p => decide (maxRoundDim p.2 = 31)) = true := by decide +kernel
+
+/-- Two-adicity 27 would leave 16 schedules without a large enough domain. -/
+#tooth tooth_shipped_above_27 :
+    shippedPlain.countP (fun p => decide (27 < maxRoundDim p.2)) = 5 ∧
+    shippedZk.countP (fun p => decide (27 < maxRoundDim p.2)) = 11 := by decide +kernel
+
+/-- A single family of generators through order `2 ^ 32` covers every round. -/
+theorem shipped_logDomain {p : String × Schedule} (hp : p ∈ shippedPlain ++ shippedZk)
+    {r : CRound} (hr : r ∈ p.2.rounds) : 1 ≤ r.logDomain ∧ r.logDomain ≤ 32 := by
+  have h : protocolOk p.2 = true ∧ maxRoundDim p.2 ≤ 32 := by
+    rcases List.mem_append.1 hp with h | h
+    · exact ⟨List.all_eq_true.1 shippedPlain_ok _ h,
+        of_decide_eq_true (List.all_eq_true.1 shippedPlain_maxRoundDim.1 _ h)⟩
+    · exact ⟨List.all_eq_true.1 shippedZk_ok _ h,
+        Nat.le_trans (of_decide_eq_true (List.all_eq_true.1 shippedZk_maxRoundDim.1 _ h)) (by decide)⟩
+  refine ⟨?_, Nat.le_trans (logDomain_le_maxRoundDim hr) h.2⟩
+  have ok := h.1
+  simp only [protocolOk, Bool.and_eq_true] at ok
+  obtain ⟨i, hi, rfl⟩ := List.mem_iff_getElem.mp hr
+  have eq := rounds_get p.2 i hi
+  rw [List.getElem?_eq_getElem hi] at eq
+  rw [Option.some.inj eq]
+  exact Nat.lt_of_le_of_lt (Nat.zero_le _) (shapeOk_round ok.1.2 i hi).1
+
 section Shipped
 
 variable {F : Type} [LawfulField F] [DecidableEq F]
 
 /-- **The shipped schedules without zero knowledge.** Over a field of `|E|` elements in odd
-characteristic with generators of the two-power orders, the protocol of every such schedule has
+characteristic with generators for the round domains, the protocol of every such schedule has
 round-by-round error at most `2^-264`, under the bounds on its round codes. -/
 theorem shippedPlain_rbr (S : List F) (hnd : S.Nodup) (hE : S.length = fieldE) (h2 : (add one one : F) ≠ zero)
-    (gen : Nat → F) (hgen : ∀ d, 1 ≤ d → IsGen (gen d) d) (p : String × Schedule) (hp : p ∈ shippedPlain)
+    (gen : Nat → F) (p : String × Schedule) (hp : p ∈ shippedPlain)
+    (hgen : ∀ r ∈ p.2.rounds, IsGen (gen r.logDomain) r.logDomain)
     (hcode : CodeBounds S (paramsOf p.2 gen (mOf p.2)) (anOf p.2 (rads p.2))) :
     protocolRbr S (paramsOf p.2 gen (mOf p.2)) (anOf p.2 (rads p.2)) ≤ Frac.twoNeg 264 :=
-  protocol_rbr_of_ok S hnd hE h2 gen hgen p.2 (List.all_eq_true.mp shippedPlain_ok p hp) hcode
+  protocol_rbr_of_ok S hnd hE h2 gen p.2 hgen (List.all_eq_true.mp shippedPlain_ok p hp) hcode
 
 /-- **The shipped schedules with zero knowledge.** Over a field of `|E|` elements in odd
-characteristic with generators of the two-power orders, the protocol of every such schedule has
+characteristic with generators for the round domains, the protocol of every such schedule has
 round-by-round error at most `2^-264`, under the bounds on its round codes. -/
 theorem shippedZk_rbr (S : List F) (hnd : S.Nodup) (hE : S.length = fieldE) (h2 : (add one one : F) ≠ zero)
-    (gen : Nat → F) (hgen : ∀ d, 1 ≤ d → IsGen (gen d) d) (p : String × Schedule) (hp : p ∈ shippedZk)
+    (gen : Nat → F) (p : String × Schedule) (hp : p ∈ shippedZk)
+    (hgen : ∀ r ∈ p.2.rounds, IsGen (gen r.logDomain) r.logDomain)
     (hcode : CodeBounds S (paramsOf p.2 gen (mOf p.2)) (anOf p.2 (rads p.2))) :
     protocolRbr S (paramsOf p.2 gen (mOf p.2)) (anOf p.2 (rads p.2)) ≤ Frac.twoNeg 264 :=
-  protocol_rbr_of_ok S hnd hE h2 gen hgen p.2 (List.all_eq_true.mp shippedZk_ok p hp) hcode
+  protocol_rbr_of_ok S hnd hE h2 gen p.2 hgen (List.all_eq_true.mp shippedZk_ok p hp) hcode
 
 end Shipped
 
 #assert_std_axioms formsOk_eq linked_paramsOf prox_paramsOf protocol_rbr_of_ok protocol_state_of_ok
-  shippedPlain_ok shippedZk_ok shippedPlain_rbr shippedZk_rbr
+  shippedPlain_ok shippedZk_ok shippedPlain_rbr shippedZk_rbr shippedPlain_maxRoundDim
+  shippedZk_maxRoundDim shipped_logDomain tooth_shipped_above_27
 
 end Dsig.Crypto.Whir
