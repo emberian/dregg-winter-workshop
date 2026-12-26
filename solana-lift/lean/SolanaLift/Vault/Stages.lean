@@ -340,15 +340,262 @@ theorem comesTo.ok {K : List Nat} {J : (Nat → Nat) → List Join} {n : Nat} {y
   rw [List.take_of_length_le all] at h
   simp only [stagesOk, h, e, text, fit, decide_true, Bool.and_self]
 
-open Lean Elab Term in
-/-- The value of a term, evaluated and written out. Nothing takes it for the value but a proof that says so. -/
+section WrittenToExpr
+open Lean Elab Term
+
+private def boolToExpr (b : Bool) : Expr :=
+  if b then mkConst ``Bool.true else mkConst ``Bool.false
+
+private def uint8ToExpr (v : UInt8) : Expr :=
+  mkApp (mkConst ``UInt8.ofNat) (mkRawNatLit v.toNat)
+
+private def uint32ToExpr (v : UInt32) : Expr :=
+  mkApp (mkConst ``UInt32.ofNat) (mkRawNatLit v.toNat)
+
+private def uint64ToExpr (v : UInt64) : Expr :=
+  mkApp (mkConst ``UInt64.ofNat) (mkRawNatLit v.toNat)
+
+private def int16ToExpr (v : Int16) : Expr :=
+  mkApp (mkConst ``Int16.ofNat) (mkRawNatLit v.toUInt16.toNat)
+
+private def int32ToExpr (v : Int32) : Expr :=
+  mkApp (mkConst ``Int32.ofNat) (mkRawNatLit v.toUInt32.toNat)
+
+private def listToExpr {α : Type} (ty : Expr) (f : α → Expr) (l : List α) : Expr :=
+  let nilE := mkApp (mkConst ``List.nil [Level.zero]) ty
+  let consE := mkApp (mkConst ``List.cons [Level.zero]) ty
+  l.reverse.foldl (fun acc x => mkApp2 consE (f x) acc) nilE
+
+private def natPairTyExpr : Expr :=
+  mkApp2 (mkConst ``Prod [Level.zero, Level.zero]) (mkConst ``Nat) (mkConst ``Nat)
+
+private def natPairMkExpr : Expr :=
+  mkApp2 (mkConst ``Prod.mk [Level.zero, Level.zero]) (mkConst ``Nat) (mkConst ``Nat)
+
+private def natPairToExpr (p : Nat × Nat) : Expr :=
+  mkApp2 natPairMkExpr (mkRawNatLit p.1) (mkRawNatLit p.2)
+
+private def memWidthToExpr : MemWidth → Expr
+  | .b1 => mkConst ``MemWidth.b1
+  | .b2 => mkConst ``MemWidth.b2
+  | .b4 => mkConst ``MemWidth.b4
+  | .b8 => mkConst ``MemWidth.b8
+
+private def aluOpToExpr : AluOp → Expr
+  | .add => mkConst ``AluOp.add
+  | .sub => mkConst ``AluOp.sub
+  | .mul => mkConst ``AluOp.mul
+  | .div => mkConst ``AluOp.div
+  | .or => mkConst ``AluOp.or
+  | .and => mkConst ``AluOp.and
+  | .lsh => mkConst ``AluOp.lsh
+  | .rsh => mkConst ``AluOp.rsh
+  | .neg => mkConst ``AluOp.neg
+  | .mod => mkConst ``AluOp.mod
+  | .xor => mkConst ``AluOp.xor
+  | .mov => mkConst ``AluOp.mov
+  | .arsh => mkConst ``AluOp.arsh
+  | .sdiv => mkConst ``AluOp.sdiv
+  | .smod => mkConst ``AluOp.smod
+  | .uhmul => mkConst ``AluOp.uhmul
+  | .shmul => mkConst ``AluOp.shmul
+  | .hor64 => mkConst ``AluOp.hor64
+
+private def endianKindToExpr : EndianKind → Expr
+  | .le16 => mkConst ``EndianKind.le16
+  | .le32 => mkConst ``EndianKind.le32
+  | .le64 => mkConst ``EndianKind.le64
+  | .be16 => mkConst ``EndianKind.be16
+  | .be32 => mkConst ``EndianKind.be32
+  | .be64 => mkConst ``EndianKind.be64
+
+private def jmpCondToExpr : JmpCond → Expr
+  | .eq => mkConst ``JmpCond.eq
+  | .gt => mkConst ``JmpCond.gt
+  | .ge => mkConst ``JmpCond.ge
+  | .set => mkConst ``JmpCond.set
+  | .ne => mkConst ``JmpCond.ne
+  | .sgt => mkConst ``JmpCond.sgt
+  | .sge => mkConst ``JmpCond.sge
+  | .lt => mkConst ``JmpCond.lt
+  | .le => mkConst ``JmpCond.le
+  | .slt => mkConst ``JmpCond.slt
+  | .sle => mkConst ``JmpCond.sle
+
+private def insnToExpr : Insn → Expr
+  | .alu64Imm op dst imm => mkApp3 (mkConst ``Insn.alu64Imm) (aluOpToExpr op) (uint8ToExpr dst) (int32ToExpr imm)
+  | .alu64Reg op dst src => mkApp3 (mkConst ``Insn.alu64Reg) (aluOpToExpr op) (uint8ToExpr dst) (uint8ToExpr src)
+  | .alu32Imm op dst imm => mkApp3 (mkConst ``Insn.alu32Imm) (aluOpToExpr op) (uint8ToExpr dst) (int32ToExpr imm)
+  | .alu32Reg op dst src => mkApp3 (mkConst ``Insn.alu32Reg) (aluOpToExpr op) (uint8ToExpr dst) (uint8ToExpr src)
+  | .endian kind dst => mkApp2 (mkConst ``Insn.endian) (endianKindToExpr kind) (uint8ToExpr dst)
+  | .lddw dst imm => mkApp2 (mkConst ``Insn.lddw) (uint8ToExpr dst) (uint64ToExpr imm)
+  | .ldx w dst src off => mkApp4 (mkConst ``Insn.ldx) (memWidthToExpr w) (uint8ToExpr dst) (uint8ToExpr src) (int16ToExpr off)
+  | .stx w dst src off => mkApp4 (mkConst ``Insn.stx) (memWidthToExpr w) (uint8ToExpr dst) (uint8ToExpr src) (int16ToExpr off)
+  | .stImm w dst off imm => mkApp4 (mkConst ``Insn.stImm) (memWidthToExpr w) (uint8ToExpr dst) (int16ToExpr off) (int32ToExpr imm)
+  | .ja off => mkApp (mkConst ``Insn.ja) (int16ToExpr off)
+  | .jcc64Imm cond dst off imm => mkApp4 (mkConst ``Insn.jcc64Imm) (jmpCondToExpr cond) (uint8ToExpr dst) (int16ToExpr off) (int32ToExpr imm)
+  | .jcc64Reg cond dst src off => mkApp4 (mkConst ``Insn.jcc64Reg) (jmpCondToExpr cond) (uint8ToExpr dst) (uint8ToExpr src) (int16ToExpr off)
+  | .jcc32Imm cond dst off imm => mkApp4 (mkConst ``Insn.jcc32Imm) (jmpCondToExpr cond) (uint8ToExpr dst) (int16ToExpr off) (int32ToExpr imm)
+  | .jcc32Reg cond dst src off => mkApp4 (mkConst ``Insn.jcc32Reg) (jmpCondToExpr cond) (uint8ToExpr dst) (uint8ToExpr src) (int16ToExpr off)
+  | .callImm targetPc => mkApp (mkConst ``Insn.callImm) (mkRawNatLit targetPc)
+  | .callSyscall hash => mkApp (mkConst ``Insn.callSyscall) (uint32ToExpr hash)
+  | .callReg reg => mkApp (mkConst ``Insn.callReg) (uint8ToExpr reg)
+  | .exit => mkConst ``Insn.exit
+
+private def bopToExpr : Bop → Expr
+  | .add => mkConst ``Bop.add
+  | .sub => mkConst ``Bop.sub
+  | .mul => mkConst ``Bop.mul
+  | .and => mkConst ``Bop.and
+  | .or => mkConst ``Bop.or
+  | .xor => mkConst ``Bop.xor
+  | .lsh => mkConst ``Bop.lsh
+  | .rsh => mkConst ``Bop.rsh
+  | .arsh => mkConst ``Bop.arsh
+  | .div => mkConst ``Bop.div
+  | .mod => mkConst ``Bop.mod
+
+private def eToExpr : E → Expr
+  | .lit v => mkApp (mkConst ``E.lit) (uint64ToExpr v)
+  | .ld w a o => mkApp3 (mkConst ``E.ld) (memWidthToExpr w) (eToExpr a) (mkRawNatLit o)
+  | .bin op a b => mkApp3 (mkConst ``E.bin) (bopToExpr op) (eToExpr a) (eToExpr b)
+
+private def testToExpr (t : Test) : Expr :=
+  mkApp3 (mkConst ``Test.mk) (jmpCondToExpr t.op) (eToExpr t.a) (eToExpr t.b)
+
+private def stmToExpr : Stm → Expr
+  | .skip => mkConst ``Stm.skip
+  | .st w a o v => mkApp4 (mkConst ``Stm.st) (memWidthToExpr w) (eToExpr a) (mkRawNatLit o) (eToExpr v)
+  | .sys name args => mkApp2 (mkConst ``Stm.sys) (uint32ToExpr name) (listToExpr (mkConst ``E) eToExpr args)
+  | .ask name args out => mkApp3 (mkConst ``Stm.ask) (uint32ToExpr name) (listToExpr (mkConst ``E) eToExpr args) (mkRawNatLit out)
+  | .refuse n => mkApp (mkConst ``Stm.refuse) (mkRawNatLit n)
+  | .seq a b => mkApp2 (mkConst ``Stm.seq) (stmToExpr a) (stmToExpr b)
+  | .unless t s => mkApp2 (mkConst ``Stm.unless) (testToExpr t) (stmToExpr s)
+  | .loop s t => mkApp2 (mkConst ``Stm.loop) (stmToExpr s) (testToExpr t)
+  | .ite t a b => mkApp3 (mkConst ``Stm.ite) (testToExpr t) (stmToExpr a) (stmToExpr b)
+  | .call f => mkApp (mkConst ``Stm.call) (mkRawNatLit f)
+  | .raw is => mkApp (mkConst ``Stm.raw) (listToExpr (mkConst ``Insn) insnToExpr is)
+
+private def vToExpr : V → Expr
+  | .lit v => mkApp (mkConst ``V.lit) (uint64ToExpr v)
+  | .ptr r o => mkApp2 (mkConst ``V.ptr) (mkRawNatLit r) (mkRawNatLit o)
+  | .old w r o => mkApp3 (mkConst ``V.old) (memWidthToExpr w) (mkRawNatLit r) (mkRawNatLit o)
+  | .new k => mkApp (mkConst ``V.new) (mkRawNatLit k)
+  | .low w a => mkApp2 (mkConst ``V.low) (memWidthToExpr w) (vToExpr a)
+  | .bin op a b => mkApp3 (mkConst ``V.bin) (bopToExpr op) (vToExpr a) (vToExpr b)
+
+private def cellToExpr : Cell → Expr
+  | .word w r o v => mkApp4 (mkConst ``Cell.word) (memWidthToExpr w) (mkRawNatLit r) (mkRawNatLit o) (vToExpr v)
+  | .gone r o n => mkApp3 (mkConst ``Cell.gone) (mkRawNatLit r) (mkRawNatLit o) (mkRawNatLit n)
+  | .tail r o => mkApp2 (mkConst ``Cell.tail) (mkRawNatLit r) (mkRawNatLit o)
+
+private def factToExpr (f : Fact) : Expr :=
+  mkApp4 (mkConst ``Fact.mk) (jmpCondToExpr f.op) (vToExpr f.a) (vToExpr f.b) (boolToExpr f.is)
+
+private def listFactTyExpr : Expr :=
+  mkApp (mkConst ``List [Level.zero]) (mkConst ``Fact)
+
+private def symToExpr (s : Sym) : Expr :=
+  mkApp3 (mkConst ``Sym.mk)
+    (listToExpr (mkConst ``Cell) cellToExpr s.cells)
+    (listToExpr listFactTyExpr (listToExpr (mkConst ``Fact) factToExpr) s.facts)
+    (mkRawNatLit s.given)
+
+private def callToExpr (c : Call) : Expr :=
+  mkApp5 (mkConst ``Call.mk)
+    (uint32ToExpr c.name)
+    (listToExpr (mkConst ``V) vToExpr c.args)
+    (listToExpr (mkConst ``Cell) cellToExpr c.cells)
+    (mkRawNatLit c.given)
+    (listToExpr natPairTyExpr natPairToExpr c.notes)
+
+private def afterToExpr (a : After) : Expr :=
+  mkApp3 (mkConst ``After.mk)
+    (symToExpr a.sym)
+    (listToExpr (mkConst ``Call) callToExpr a.log)
+    (listToExpr (mkConst ``Stm) stmToExpr a.rest)
+
+private def actToExpr : Act → Expr
+  | .permute => mkConst ``Act.permute
+  | .count v => mkApp (mkConst ``Act.count) (mkRawNatLit v)
+  | .create p t k len => mkApp4 (mkConst ``Act.create) (mkRawNatLit p) (mkRawNatLit t) (mkRawNatLit k) (mkRawNatLit len)
+  | .grow p t k most => mkApp4 (mkConst ``Act.grow) (mkRawNatLit p) (mkRawNatLit t) (mkRawNatLit k) (mkRawNatLit most)
+  | .piece b => mkApp (mkConst ``Act.piece) (stmToExpr b)
+
+private def evToExpr (e : Ev) : Expr :=
+  mkApp4 (mkConst ``Ev.mk)
+    (actToExpr e.act)
+    (listToExpr (mkConst ``Cell) cellToExpr e.cells)
+    (mkRawNatLit e.given)
+    (listToExpr natPairTyExpr natPairToExpr e.notes)
+
+private def trailToExpr (t : Trail) : Expr :=
+  mkApp2 (mkConst ``Trail.mk)
+    (afterToExpr t.at_)
+    (listToExpr (mkConst ``Ev) evToExpr t.evs)
+
+instance : ToExpr Bop where toExpr := bopToExpr; toTypeExpr := mkConst ``Bop
+instance : ToExpr E where toExpr := eToExpr; toTypeExpr := mkConst ``E
+instance : ToExpr Test where toExpr := testToExpr; toTypeExpr := mkConst ``Test
+instance : ToExpr Stm where toExpr := stmToExpr; toTypeExpr := mkConst ``Stm
+instance : ToExpr V where toExpr := vToExpr; toTypeExpr := mkConst ``V
+instance : ToExpr Cell where toExpr := cellToExpr; toTypeExpr := mkConst ``Cell
+instance : ToExpr Fact where toExpr := factToExpr; toTypeExpr := mkConst ``Fact
+instance : ToExpr Sym where toExpr := symToExpr; toTypeExpr := mkConst ``Sym
+instance : ToExpr Call where toExpr := callToExpr; toTypeExpr := mkConst ``Call
+instance : ToExpr After where toExpr := afterToExpr; toTypeExpr := mkConst ``After
+instance : ToExpr Act where toExpr := actToExpr; toTypeExpr := mkConst ``Act
+instance : ToExpr Ev where toExpr := evToExpr; toTypeExpr := mkConst ``Ev
+instance : ToExpr Trail where toExpr := trailToExpr; toTypeExpr := mkConst ``Trail
+
+private def internLeaf (e : Expr) : StateM (Std.HashMap Expr Expr) Expr :=
+  modifyGet fun m =>
+    match m[e]? with
+    | some prev => (prev, m)
+    | none => (e, m.insert e e)
+
+private partial def internExprGo (e : Expr) : StateM (Std.HashMap Expr Expr) Expr := do
+  match e with
+  | .app f a =>
+    if e.isAppOfArity ``OfNat.ofNat 3 then
+      match e.getArg! 1 with
+      | n@(.lit (.natVal _)) =>
+        let ty := e.getArg! 0
+        if ty.isConstOf ``Nat then
+          return ← internLeaf n
+        else if ty.isConstOf ``UInt64 then
+          let fn ← internLeaf (mkConst ``UInt64.ofNat)
+          let n' ← internLeaf n
+          return ← internLeaf (mkApp fn n')
+        else if ty.isConstOf ``UInt32 then
+          let fn ← internLeaf (mkConst ``UInt32.ofNat)
+          let n' ← internLeaf n
+          return ← internLeaf (mkApp fn n')
+        else if ty.isConstOf ``UInt16 then
+          let fn ← internLeaf (mkConst ``UInt16.ofNat)
+          let n' ← internLeaf n
+          return ← internLeaf (mkApp fn n')
+        else if ty.isConstOf ``UInt8 then
+          let fn ← internLeaf (mkConst ``UInt8.ofNat)
+          let n' ← internLeaf n
+          return ← internLeaf (mkApp fn n')
+      | _ => pure ()
+    let f' ← internExprGo f
+    let a' ← internExprGo a
+    internLeaf (mkApp f' a')
+  | _ => internLeaf e
+
+/-- The value of a term, evaluated and written out as a kernel `Expr` via `Lean.ToExpr`. Nothing takes it for the value but a proof that says so. -/
 elab "written% " t:term : term <= ty => do
-  let e ← elabTermEnsuringType (← `(toString (repr $t))) (mkConst ``String)
+  let val ← elabTermEnsuringType t ty
   synthesizeSyntheticMVarsNoPostponing
-  let s ← unsafe Meta.evalExpr String (mkConst ``String) (← instantiateMVars e)
-  match Parser.runParserCategory (← getEnv) `term s with
-  | .ok stx => elabTermEnsuringType stx ty
-  | .error m => throwError m
+  let val ← instantiateMVars val
+  let e ← Meta.mkAppM ``Lean.toExpr #[val]
+  synthesizeSyntheticMVarsNoPostponing
+  let r ← unsafe Meta.evalExpr Expr (mkConst ``Expr) (← instantiateMVars e)
+  return (internExprGo r).run' {}
+
+end WrittenToExpr
 
 variable {who : Nat → Nat}
 
