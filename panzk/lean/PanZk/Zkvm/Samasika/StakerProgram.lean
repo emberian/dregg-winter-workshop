@@ -32,7 +32,8 @@ any time. What is asked of the signatures is that those of a staker on the rules
 * `the_program_locks_and_signs`: four stakers, one of them off the rules and voting for two blocks. Two rounds; the second locks a block of two, and three stakers sign its two statements, which are certified.
 
 **Where the node does more or otherwise.** It gives its vote again when it is asked again; here that is no step, as the vote is cast already. It asks at more places than are needed here (whether a round is to come, whether a round is an old one, how soon after its last vote), and
-a program that refuses more is on the rules as well. It checks that all blocks of a lock but the first are empty, which is for the keys. It holds back a chain whose batch it has not checked. When it was away it takes certified statements from the others and signs the ones after them
+a program that refuses more is on the rules as well. It checks that all blocks of a lock but the first are empty, which is for the keys. It holds back a chain whose batch it has not checked. It takes no chain without a block whose certificate it has, also when it
+lacks the lock (`Chain::certify`): what it holds is then the best of fewer chains than `Staker.holds` chooses among, and `reached_holds_viable` does not speak of a node in that state. When it was away it takes certified statements from the others and signs the ones after them
 (`Finals::show`), where the staker here signs by its own locks alone: a certified statement is one whose blocks are locked (`certified_is_locked`), and there is one a number.
 -/
 
