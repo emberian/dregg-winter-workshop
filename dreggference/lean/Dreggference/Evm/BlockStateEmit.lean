@@ -548,17 +548,17 @@ def defVal (dst : Nat) (r : SlabAndRow) (w : Nat → BitVec 64) : Option (BitVec
 def kf (ins : List UInt64) : List UInt64 := (Dsig.Emit.MlDsa.keccakF ins.toArray).toList
 
 /-- A template's definitions run on one lane's words. -/
-def runLane (c : Dsig.Compiler.SlabCall.Circuit) (ds : List Dsig.Compiler.SlabCall.Def) (L : Array UInt64) :
+def runLane (ix : Dsig.Compiler.SlabCall.Circuit.Ix) (ds : List Dsig.Compiler.SlabCall.Def) (L : Array UInt64) :
     Array UInt64 := Id.run do
   let mut L := L
   for d in ds do
     match d with
     | .row dst idx | .carry dst idx =>
-      if let some r := c.base.andRows[idx]? then
+      if let some r := ix.rows[idx]? then
         if let some v := defVal dst r (rd L) then L := L.set! dst (UInt64.ofBitVec v)
     | .call k f i =>
-      if let some b := c.calls[k]? then
-        if let some fam := b.families[f]? then
+      if let some (_, fams) := ix.calls[k]? then
+        if let some fam := fams[f]? then
           let outs := kf ((fam.inWords i).map fun j => L.getD j 0)
           for (o, v) in (fam.outWords i).zip outs do L := L.set! o v
     | _ => pure ()
@@ -584,6 +584,8 @@ def solve (circ : Dsig.Compiler.SlabCall.Circuit) (L : List Entry) (ins : Array 
     W := W.set! i v
     known := known.set! i true
   let es := L.toArray
+  -- Every lane runs the same indexed rows, call families and schedule.
+  let indices := es.map fun e => e.c.ix
   let scheds := es.map fun e => e.c.schedule (List.range e.t.nIn)
   let mut pendL : Array (Nat × Nat) := #[]
   for k in [0:es.size] do
@@ -614,7 +616,8 @@ def solve (circ : Dsig.Compiler.SlabCall.Circuit) (L : List Entry) (ins : Array 
       let e := es[k]!
       let o := e.base + r * e.n
       if (List.range e.t.nIn).all fun j => known.getD (o + j) false then
-        let L1 := runLane e.c scheds[k]! ((Array.range e.n).map fun j => W.getD (o + j) 0)
+        let ix := match indices[k]? with | some x => x | none => e.c.ix
+        let L1 := runLane ix scheds[k]! ((Array.range e.n).map fun j => W.getD (o + j) 0)
         for j in [0:e.n] do
           W := W.set! (o + j) (L1.getD j 0)
           known := known.set! (o + j) true
@@ -706,7 +709,7 @@ def receiveTimed (bytes : ByteArray) : IO (Option (BlockS × List Entry × Dsig.
     | Except.error e => e
   let Except.ok B2 := B2 | return none
   let B2 ← timed "leaves' depths after" (fun _ => B2.setDepths) fun B => s!"{B.accts.length} leaves"
-  let B ← timed "assign lanes" (fun _ => assignLanes B2) fun B => s!"{B.lib.length} templates"
+  let B ← timed "assign lanes" (fun _ => layoutLanes (fun _ => []) B2) fun B => s!"{B.lib.length} templates"
   let L ← timed "template layout (lanes, each template's call form)" (fun _ => B.lanes) fun L => s!"{L.length} entries"
   let B ← timed "label holes by their ports" (fun _ => labelHoles L B) fun B => s!"{B.tB.holes.length} holes in the state trie"
   let a1 ← timed "ok: accounts" (fun _ => (List.range B.accts.length).all (fun i => (B.acct i).ok)) toString
@@ -776,10 +779,9 @@ def run (dir : String) (out : Option String) (count : Option Nat) : IO UInt32 :=
   let c := b.census + censusOT B.tA
   let s := b.storCensus + ((B.accts.filterMap (·.sto)).map fun T => match T.tA with
     | some t => censusOT t | none => {}).foldl (· + ·) {}
-  let nSlots := recs.foldl (fun n a => n + a.slots.size) 0
   let nStor := (recs.filter (·.stor.isSome)).size
   let leafPerms := c.leaves + s.leaves
-  let keyPerms := recs.size + nSlots
+  let keyPerms := (L.map fun e => if e.t == .akey || e.t == .skey then e.count else 0).sum
   IO.println s!"state trie, before and after: {c.branches} branches, {c.exts} extensions, {c.leaves} leaves, {c.holes} holes; {c.perms} permutations"
   IO.println s!"storage tries ({nStor}), before and after: {s.branches} branches, {s.exts} extensions, {s.leaves} leaves, {s.holes} holes; {s.perms} permutations"
   IO.println s!"what the block needs: {b.inserts} accounts inserted, {b.removals} removed, {b.extrasA} extra account leaves (keys landing on another account's leaf), {b.extrasS} extra slot leaves"

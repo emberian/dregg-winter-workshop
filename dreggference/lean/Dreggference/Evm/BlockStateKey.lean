@@ -256,11 +256,30 @@ def derive (B : BlockS) : Except String BlockS := do
 structure LaneSt where
   lib : Array (Tmpl × Nat) := #[]
   at_ : Std.HashMap Tmpl Nat := {}
+  slotKeys : Std.HashMap (List (BitVec 64)) Nat := {}
 
 def LaneSt.next (s : LaneSt) (t : Tmpl) : LaneSt × Nat :=
   match s.at_[t]? with
   | some k => let n := (s.lib.getD k (t, 0)).2; ({ s with lib := s.lib.set! k (t, n + 1) }, n)
-  | none => ({ lib := s.lib.push (t, 1), at_ := s.at_.insert t s.lib.size }, 0)
+  | none => ({ s with lib := s.lib.push (t, 1), at_ := s.at_.insert t s.lib.size }, 0)
+
+/-- The slot hash is independent of the account. Reuse only its lane, keyed by
+the entire digest in the received shape. Each use still links all four slot
+words to that lane and checks the digest (`skeyUse`). Distinct preimages of
+a common digest cannot share a witness. Values and trie paths stay separate. -/
+def LaneSt.slotKeyLane (s : LaneSt) (key : List (BitVec 64)) : LaneSt × Nat :=
+  match s.slotKeys[key]? with
+  | some i => (s, i)
+  | none =>
+    let (s, i) := s.next .skey
+    ({ s with slotKeys := s.slotKeys.insert key i }, i)
+
+-- Intervening templates must preserve the index. A different final limb is a distinct key.
+#guard (let (s, a) := ({} : LaneSt).slotKeyLane [1, 2, 3, 4]
+        let (s, _) := s.next .akey
+        let (s, b) := s.slotKeyLane [1, 2, 3, 5]
+        let (s, c) := s.slotKeyLane [1, 2, 3, 4]
+        (a, b, c, s.lib.toList) == (0, 1, 0, [(.skey, 2), (.akey, 1)]))
 
 mutual
 partial def eqOT : OT → OT → Bool
@@ -343,7 +362,7 @@ def laneStor (s : LaneSt) (T : StorS) : LaneSt × StorS := Id.run do
       if T'.pA i != T'.pB i then
         let (s1, a) := s.next (sleafT (leafLen (T'.pA i)) S.len S.sm); s := s1; S := { S with lA := a }
     else
-      let (s1, k) := s.next .skey; s := s1; S := { S with lk := k }
+      let (s1, k) := s.slotKeyLane S.key; s := s1; S := { S with lk := k }
       if S.len != 0 then
         let (s1, b) := s.next (sleafT (leafLen (T'.pB i)) S.len S.sm); s := s1; S := { S with lB := b }
       if S.len' != 0 then
@@ -433,15 +452,18 @@ def labelHoles (L : List Entry) (B : BlockS) : BlockS :=
 
 /-! ## The receiver -/
 
-/-- **Everything the receiver computes from the bytes**: the shape and its template lanes, or why
-there is none; `extra` names templates and counts laid out after the shape's own (a circuit that adds
-rows of its own to the state's). -/
+/-- Use one layout for the emitter and the receiver. Frequently used templates
+come first because `NodeTmpl.lane` walks the library to find them. -/
+def layoutLanes (extra : BlockS → List (Tmpl × Nat)) (B : BlockS) : BlockS :=
+  let B := assignLanes B
+  { B with lib := (B.lib ++ extra B).mergeSort fun a b => b.2 ≤ a.2 }
+
+/-- Derive the shape and its template lanes from the received bytes.
+Include any additional templates in the same frequency ordering. -/
 def receiveWith (extra : BlockS → List (Tmpl × Nat)) (bs : ByteArray) : Except String (BlockS × List Entry) := do
   let B ← decode bs
   let B ← derive (place B).setDepths
-  let B := assignLanes B.setDepths
-  -- the most used first: `NodeTmpl.lane` finds a template by walking the layout
-  let B := { B with lib := (B.lib ++ extra B).mergeSort fun a b => b.2 ≤ a.2 }
+  let B := layoutLanes extra B.setDepths
   let L := B.lanes
   let B := labelHoles L B
   if B.okWith L then pure (B, L) else throw "BlockS.ok does not hold of the derived shape"
