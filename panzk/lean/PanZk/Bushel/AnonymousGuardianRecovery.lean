@@ -570,6 +570,27 @@ def publicRequests (p : Policy) (address : Words) (l r : Word) : Dist saltSpace 
     let q := p.draw coins
     ((q.request address l).words, (q.request address r).words)
 
+/-- The two private schedule coordinates consumed within a wallet. Each
+uses the same enrolled scope as `Response.root`. The public request
+contains the claim lane, never a guardian tag. -/
+def realTwoScopeNullifierDist (p : Policy) (l r : Word) : Dist saltSpace (Word × Word) :=
+  fun coins =>
+    let scope := (p.draw coins).scope
+    (walletLane scope l, walletLane scope r)
+
+/-- The private schedule and the verifier agree pointwise on repeated
+queries. Sampling a fresh independent answer on repetition is excluded. -/
+theorem repeated_request_iff (p : Policy) (address : Words) (l r : Word) (coins : Fin saltSpace) :
+    let pair := publicRequests p address l r coins
+    let lanes := realTwoScopeNullifierDist p l r coins
+    (pair.1 = pair.2 ↔ l = r) ∧ (lanes.1 = lanes.2 ↔ l = r) := by
+  intro pair lanes
+  refine ⟨⟨fun h => ?_, by rintro rfl; rfl⟩,
+    ⟨walletLane_inj (p.draw coins).scope l r, by rintro rfl; rfl⟩⟩
+  have hs : (p.draw coins).request address l = (p.draw coins).request address r :=
+    statement_inj (by rfl) (by rfl) h
+  exact congrArg Statement.lane hs
+
 theorem publicRequests_digest (p : Policy) (address : Words) (l r : Word) (coins : Fin saltSpace) :
     (publicRequests p address l r coins).1.take 7 = realGuardianPolicyRootDist p coins := by
   have h : (p.draw coins).digest.length = 7 := rfl
@@ -617,6 +638,7 @@ theorem anon_guardian_social_graph_hidden_pRHL (a b : Policy) (home : a.home = b
       q.salt.length = 4 ∧ (∀ i < 8, (q.leafSalt i).length = 4) ∧
       (digestBytes q.digest).length = 50 ∧ pair.1.length = 15 ∧ pair.2.length = 15 ∧
       pair.1 ≠ pair.2 ∧
+      (realTwoScopeNullifierDist p l r coins).1 ≠ (realTwoScopeNullifierDist p l r coins).2 ∧
       ∀ s t w v, Valid s w → Valid t v → w.toPolicy = q → v.toPolicy = q →
         w.address = address → v.address = address → s.lane = l → t.lane = r →
         (s.words, t.words) = pair := by
@@ -630,11 +652,9 @@ theorem anon_guardian_social_graph_hidden_pRHL (a b : Policy) (home : a.home = b
     intro lane
     simp only [Policy.request, Statement.words, List.length_append, hd, hc]
     rfl
-  refine ⟨rfl, fun _ _ => rfl, digestBytes_length hd, hw l, hw r, ?_, ?_⟩
-  · intro same
-    have eq : q.request address l = q.request address r :=
-      statement_inj (by rfl) (by rfl) same
-    exact different (congrArg Statement.lane eq)
+  have same := repeated_request_iff p address l r coins
+  refine ⟨rfl, fun _ _ => rfl, digestBytes_length hd, hw l, hw r,
+    fun h => different (same.1.mp h), fun h => different (same.2.mp h), ?_⟩
   · intro s t w v hs ht hw hv aw av sl tr
     have es := request_of_valid hs
     have et := request_of_valid ht
@@ -659,7 +679,7 @@ is visible on every salt draw. -/
   simp only [hall, countBadFin, countBad, ↓reduceIte, qsum_const, Nat.mul_one] at hbad
   exact Nat.not_le_of_lt he hbad
 
-#assert_std_axioms publicRequests_digest publicRequests_bound_iff request_of_valid
+#assert_std_axioms repeated_request_iff publicRequests_digest publicRequests_bound_iff request_of_valid
   anon_guardian_social_graph_hidden_pRHL tooth_publishing_gate_breaks_privacy
 
 end Privacy
@@ -1200,6 +1220,98 @@ in the initial state had malformed counters. -/
     rw [ht]
     exact List.getElem?_set_self (List.getElem?_eq_some_iff.mp he).1
   exact ⟨fun π' => by simp [anonStep, he'], n, _, he', hl, hv⟩
+
+/-- Two accepted openings, at any seats with arbitrary calls between
+them, cannot alias even after encoding their lane numbers in 64 bits. -/
+theorem accepted_openings_distinct {v : AnonSt} {j : Nat} {ρ : Pf}
+    (hp : Posted s.inner.seats)
+    (first : anonStep PS P s (.openAnonClaim i π) = some t)
+    (between : AnonRuns PS P (fun _ => True) t u)
+    (second : anonStep PS P u (.openAnonClaim j ρ) = some v) :
+    (P.statement (pendingLane s i)).lane ≠ (P.statement (pendingLane u j)).lane := by
+  obtain ⟨n, c, hc, -, lc, -, -⟩ := accepted_open first
+  obtain ⟨m, d, hd, -, ld, -, -⟩ := accepted_open second
+  have spent := spent_persists (opening_spends_lane hp hc first) between
+  rw [pendingLane_eq hc, pendingLane_eq hd]
+  intro he
+  have eq := congrArg BitVec.toNat he
+  simp only [AnonCharter.statement, BitVec.toNat_ofNat, Nat.mod_eq_of_lt lc,
+    Nat.mod_eq_of_lt ld] at eq
+  have hs : Spent d.lane u.inner.seats := eq ▸ spent
+  rw [spent_refused hd hs] at second
+  cases second
+
+theorem AnonRuns.trans {A : AnonCall Pf → Prop}
+    (h : AnonRuns PS P A s t) (k : AnonRuns PS P A t u) : AnonRuns PS P A s u := by
+  induction h with
+  | refl => exact k
+  | call ac ha step _ ih => exact .call ac ha step (ih k)
+
+/-- Read the lanes from two successful calls in one wallet history. For
+the actual enrollment draw the two public statements are exactly those
+of the experiment. For those fixed query lanes the observer inherits
+the policy bound. Both claims stay spent through any suffix. Their
+extracted openings use the enrolled gate and the same schedule domain
+unless one of the two witnesses exhibits a conflicting hash input. -/
+theorem accepted_openings_privacy {v : AnonSt} {j : Nat} {ρ : Pf}
+    {ks : Keys} {lim : Limits} {bal : Nat → Nat} {tm : Nat}
+    (before : AnonRuns PS P (fun _ => True) ⟨WalletAuthority.genesis P.publicView ks lim bal tm⟩ s)
+    (first : anonStep PS P s (.openAnonClaim i π) = some t)
+    (between : AnonRuns PS P (fun _ => True) t u)
+    (second : anonStep PS P u (.openAnonClaim j ρ) = some v)
+    {a b : Policy} {address : Words} {coins : Fin saltSpace}
+    (enrolled : Enrolled P (a.draw coins) address) (home : a.home = b.home) {ε : Nat}
+    (digestBound : PrhlTriple saltSpace (realGuardianPolicyRootDist a)
+      (realGuardianPolicyRootDist b) Eq ε) :
+    let x := P.statement (pendingLane s i)
+    let y := P.statement (pendingLane u j)
+    let slots := realTwoScopeNullifierDist a x.lane y.lane coins
+    let left := PS.extract x π
+    let right := PS.extract y ρ
+    x.lane ≠ y.lane ∧ x.words ≠ y.words ∧ slots.1 ≠ slots.2 ∧
+    (x.words, y.words) = publicRequests a address x.lane y.lane coins ∧
+    (∀ z, AnonRuns PS P (fun _ => True) v z →
+      Spent (pendingLane s i) z.inner.seats ∧ Spent (pendingLane u j) z.inner.seats) ∧
+    Valid x left ∧ Valid y right ∧
+    ((Opens (a.draw coins) left ∧ Opens (a.draw coins) right ∧
+       slots = (walletLane left.toPolicy.scope x.lane, walletLane right.toPolicy.scope y.lane)) ∨
+      CollisionAt left (a.draw coins) address ∨ CollisionAt right (a.draw coins) address) ∧
+    PrhlTriple saltSpace (publicRequests a address x.lane y.lane)
+      (publicRequests b address x.lane y.lane) Eq ε ∧
+    ∀ D, natAbsDiff ((publicRequests a address x.lane y.lane).mass D)
+      ((publicRequests b address x.lane y.lane).mass D) ≤ ε := by
+  intro x y slots left right
+  have ne := accepted_openings_distinct (posted_from_genesis before) first between second
+  obtain ⟨bound, obs, all⟩ :=
+    anon_guardian_social_graph_hidden_pRHL a b home address x.lane y.lane ne digestBound
+  obtain ⟨-, -, -, -, -, words, privateLanes, -⟩ := all a coins
+  have pair : (x.words, y.words) = publicRequests a address x.lane y.lane coins := by
+    simp only [x, y, AnonCharter.statement, publicRequests, Policy.request,
+      enrolled.root, enrolled.charter]
+  have posted := posted_from_genesis before
+  have next := posted_from_genesis (before.trans (.call _ trivial first between))
+  obtain ⟨_, _, hc, vl, hx, sx⟩ :=
+    anon_recovery_quorum_sound_and_unreplayable posted first enrolled
+  obtain ⟨_, _, hd, vr, hy, sy⟩ :=
+    anon_recovery_quorum_sound_and_unreplayable next second enrolled
+  rw [← pendingLane_eq hc] at vl
+  rw [← pendingLane_eq hd] at vr
+  refine ⟨ne, fun e => words ?_, privateLanes, pair, ?_, vl, vr, ?_, bound, obs⟩
+  · rw [← pair]; exact e
+  · intro z suffix
+    rw [pendingLane_eq hc, pendingLane_eq hd]
+    exact ⟨(sx z (between.trans (.call _ trivial second suffix))).1, (sy z suffix).1⟩
+  · rcases hx with ⟨hl, _⟩ | coll
+    · rcases hy with ⟨hr, _⟩ | coll
+      · refine .inl ⟨hl, hr, ?_⟩
+        have l : left.toPolicy.scope = (a.draw coins).scope := hl.domain
+        have r : right.toPolicy.scope = (a.draw coins).scope := hr.domain
+        rw [l, r]
+        rfl
+      · exact .inr (.inr coll)
+    · exact .inr (.inl coll)
+
+#assert_std_axioms AnonRuns.trans accepted_openings_distinct accepted_openings_privacy
 
 end Replay
 

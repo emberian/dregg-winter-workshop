@@ -587,6 +587,41 @@ theorem no_second_prize {next : Brain} {finder : Key} (h : Turns S (w.after S ne
     dsimp only [World.after] at *
     omega
 
+/-- Presenting a copy before the original cannot divert payment. A changed
+finder fails verification, even with different old and new brains. A copy
+that is taken pays the original finder and exhausts the improvement for
+every subsequent offer. This concerns copies of the same proof. -/
+theorem front_run_refused {x : Offer P} (accepted : Takes S w x) :
+    (∀ c : Claim, c.finder ≠ x.claim.finder → S.checker.accepts c x.proof = false) ∧
+    ∀ (a : World M) (y : Offer P), y.proof = x.proof → Takes S a y →
+      let paid := a.after S y.claim.new y.claim.finder
+      y.claim = x.claim ∧ y.owner = x.owner ∧ Turn S a paid ∧
+      paid.earned x.owner = a.earned x.owner + S.prize a x.claim.new ∧
+      (∀ k, k ≠ x.owner → paid.earned k = a.earned k) ∧
+      ∀ b, Turns S paid b → ∀ k p, S.checker.accepts ⟨b.brain, x.claim.new, k⟩ p = false := by
+  have fixed := (proof_names_one_finder (v := w) accepted).1
+  constructor
+  · intro c ne
+    cases h : S.checker.accepts c x.proof with
+    | false => rfl
+    | true => exact absurd (congrArg Claim.finder (fixed c h)) ne
+  intro a y copy takes paid
+  have check := takes.proved
+  rw [copy] at check
+  have claim := fixed _ check
+  have owner := (proof_names_one_finder accepted).2.1 y copy takes |>.1
+  obtain ⟨turn, _, credit, rest⟩ := finder_is_paid takes
+  refine ⟨claim, owner, turn, ?_, ?_, ?_⟩
+  · rw [owner, claim] at credit
+    simpa only [paid, claim] using credit
+  · intro k ne
+    exact rest k (by rw [owner]; exact ne)
+  · intro b suffix k p
+    rw [← claim]
+    exact no_second_prize suffix (Nat.le_refl _) k p
+
+#assert_std_axioms front_run_refused
+
 /-- A circuit whose order does not reach a word from the prompt is accepted from nobody, whatever its proof: the factors of a number are such words. -/
 theorem no_ransom {A : Asks} (K : Checker A P) {c : Claim} (locked : c.new.runs A.given = false) (p : P) : K.accepts c p = false := by
   cases e : K.accepts c p with

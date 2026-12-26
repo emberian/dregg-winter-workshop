@@ -758,6 +758,34 @@ theorem certificate_names_one_finder {old new : Kernel} {vk : Kernel → Digest}
   have same := (of_decide_eq_true first).trans (of_decide_eq_true second).symm
   exact ⟨congrArg Claim.finder same, same⟩
 
+/-- A receiver presented with the same certificate, even at another
+account and before the original presentation, rejects every redirection.
+Any accepted copy credits exactly the certified finder and drop, and is
+an executable improvement unless two different kernels share a key. -/
+theorem front_run_refused {old new : Kernel} {vk : Kernel → Digest}
+    {cert : ReifiedSkewRatchetCert W fns budgets old new} {c : Claim}
+    (checked : checks vk cert c = true) (reward : Nat) :
+    (∀ other : Claim, other.finder ≠ c.finder → checks vk cert other = false) ∧
+    ∀ (a : Contract) next finder drop,
+      Taken (fun claim => checks vk cert claim = true) vk a next finder drop →
+      finder = c.finder ∧ drop = c.costDrop ∧
+      (∀ sponsor, (Move.improve next finder drop).credit reward sponsor a =
+        some (c.finder, prize reward a c.costDrop)) ∧
+      ((∃ b, Leg W fns budgets reward a (.improve next c.finder c.costDrop) b) ∨
+        ∃ x y : Kernel, x ≠ y ∧ vk x = vk y ∧ (x = a.kernel ∨ x = next)) := by
+  constructor
+  · intro other ne
+    cases h : checks vk cert other with
+    | false => rfl
+    | true => exact absurd (certificate_names_one_finder h checked).1 ne
+  intro a next finder drop taken
+  have eq : (Claim.mk finder (vk a.kernel) (vk next) drop) = c :=
+    (certificate_names_one_finder taken checked).2
+  subst c
+  exact ⟨rfl, rfl, fun _ => rfl, taken_is_leg_or_collision taken⟩
+
+#assert_std_axioms front_run_refused
+
 /-- The admitted candidate proves a claim for its named finder. -/
 theorem claimed_of_checkSyntax {old new : Kernel} (cand : ReifiedSkewCandidate old new)
     (ok : checkSyntax W fns budgets old new cand.drop = true) (vk : Kernel → Digest) :
