@@ -210,6 +210,8 @@ choice! {
         Holdings { of: spend::Shielded, pins: intent::Pins },
         /// A note for the holder of `address`.
         Pay { address: json::Bytes, note: notes::Payment, random: Hex<32> },
+        /// The record of the note of `lamports` that this wallet makes for the order with this nullifier. Nothing is signed by it, and an order from another chain names its commitment.
+        OrderNote { order: Hex<32>, lamports: json::Num },
         /// The payment links among `letters` that are sealed to this wallet.
         Letters { letters: Vec<naming::Letter> },
         /// The generative pieces among `pieces` that this wallet holds.
@@ -220,6 +222,7 @@ choice! {
         Standing { credential: credentials::Credential, tree: credentials::Tree },
         /// What a passkey of the site `rp` is asked with ([`open_prf`]). It takes no wallet.
         PrfSalt { rp: String },
+        CheckPrfContext { rp: String, salt: Hex<32>, extension_origin: Option<String> },
         /// Where others find a wallet that a passkey opens.
         Directory,
         /// The note that an envelope says, if it was sealed to [`Call::Directory`].
@@ -306,11 +309,21 @@ pub fn call(request: &[u8], blob: &[u8]) -> Result<Value, String> {
         Call::HoldingsWithScope { of, pins } => with_keys(|k| out(of.holdings_with_scope(&pins, k.notes())?)),
         Call::Holdings { of, pins } => with_keys(|k| out(of.holdings(&pins, k.notes())?)),
         Call::Pay { address, note, random } => out(notes::pay(&address.0, &note, &random.0)?),
+        Call::OrderNote { order, lamports } => with_keys(|k| out(notes::Record::from(update::order_note(k.notes(), &order, lamports.0)?.1))),
         Call::Letters { letters } => with_keys(|k| out(naming::open(k, &letters))),
         Call::Pieces { pieces } => with_keys(|k| out(pieces::held(k.notes(), &pieces))),
         Call::Hold { blind } => out(Hex(credentials::Credential::hold(&blind.0))),
         Call::Standing { credential, tree } => out(credential.standing(&tree)?),
-        Call::PrfSalt { rp } => out(Hex(keys::prf_salt(&rp))),
+        Call::CheckPrfContext { rp, salt, extension_origin } => {
+            if salt.0 != keys::prf_salt(&rp)? { return Err("Unexpected PRF master salt.".into()); }
+            use panzk_passkey::prf_custody::{check_extension_rp_id_hash, check_rp_id_hash};
+            match extension_origin {
+                Some(origin) => check_extension_rp_id_hash(&rp, &origin, blob),
+                None => check_rp_id_hash(&rp, blob),
+            }.map_err(|e| format!("{e:?}"))?;
+            out(true)
+        }
+        Call::PrfSalt { rp } => out(Hex(keys::prf_salt(&rp)?)),
         Call::Directory => with_keys(|k| out(k.directory()?)),
         Call::Discover { envelope } => with_keys(|k| out(k.discover(&envelope.0)?)),
         Call::StoreKey => with_keys(|k| out(Hex(*k.store_key()))),

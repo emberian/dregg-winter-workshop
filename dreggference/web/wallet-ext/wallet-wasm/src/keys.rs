@@ -11,7 +11,7 @@ use dsig_field::keccak::TurboShake256;
 use dsig_realcrypto::mldsa65::{self, SIG_BYTES};
 use ed25519_dalek::{Signer as _, SigningKey};
 use ml_dsa::{B32, ExpandedSigningKey, MlDsa65, Seed};
-use panzk_passkey::prf_custody::{FaceIdPrfCustody, NoteDiscoveryEnvelope, PRF_TURBOSHAKE_DOMAIN, prf_master_salt};
+use panzk_passkey::prf_custody::{FaceIdPrfCustody, NoteDiscoveryEnvelope, PRF_TURBOSHAKE_DOMAIN, prf_master_salt_canonical};
 use sha2::{Digest as _, Sha512};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -66,8 +66,8 @@ const PRF_EPOCH: u64 = 0;
 const CREDENTIAL_ID: usize = 1023;
 
 /// What the authenticator is asked with, on the site `rp`.
-pub fn prf_salt(rp: &str) -> [u8; 32] {
-    prf_master_salt(rp.as_bytes(), PRF_EPOCH)
+pub fn prf_salt(rp: &str) -> Result<[u8; 32], String> {
+    prf_master_salt_canonical(rp, PRF_EPOCH).map_err(|e| format!("{e:?}"))
 }
 
 /// `TurboSHAKE256(tag ‖ |label| ‖ label ‖ |rest| ‖ rest ‖ secret)`, the lengths in two bytes: a key for one use.

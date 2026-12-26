@@ -173,24 +173,21 @@ fn fresh_custody_random_bytes<const N: usize>() -> Result<Zeroizing<[u8; N]>, Pa
     #[cfg(not(target_arch = "wasm32"))]
     {
         dsig_field::rng::XofRng::from_os()
-            .map_err(|e| PasskeyError::Rejected {
-                coprocessor: "faceid-prf",
-                reason: format!("operating-system CSPRNG unavailable: {e}"),
-            })?
+            .map_err(|e| PasskeyError::Entropy(format!("operating-system CSPRNG unavailable: {e}")))?
             .fill(&mut out[..]);
     }
     #[cfg(target_arch = "wasm32")]
     {
-        getrandom::getrandom(&mut out[..]).map_err(|e| PasskeyError::Rejected {
-            coprocessor: "faceid-prf",
-            reason: format!("WASM CSPRNG unavailable (use host-entropy entrypoint): {e}"),
+        getrandom::getrandom(&mut out[..]).map_err(|e| {
+            PasskeyError::Entropy(format!(
+                "WASM CSPRNG unavailable (require getrandom / crypto.getRandomValues): {e}"
+            ))
         })?;
     }
     if ct_is_zero(&out[..]) {
-        return Err(PasskeyError::Rejected {
-            coprocessor: "faceid-prf",
-            reason: "CSPRNG returned an all-zero random block".into(),
-        });
+        return Err(PasskeyError::Entropy(
+            "CSPRNG returned an all-zero random block".into(),
+        ));
     }
     Ok(out)
 }
@@ -245,6 +242,56 @@ pub fn canonical_assertion_rp(rp: &str) -> Result<String, PasskeyError> {
     } else {
         Err(PasskeyError::Witness("invalid Chrome extension RP".into()))
     }
+}
+
+/// Check the RP hash in the authenticator data before using an assertion for custody.
+pub fn check_rp_id_hash(rp: &str, auth_data: &[u8]) -> Result<(), PasskeyError> {
+    check_authenticator_hash(canonical_rp_id(rp)?.as_bytes(), auth_data)
+}
+
+/// Chrome scopes an extension's own WebAuthn credentials to its full origin. The PRF salt
+/// retains the extension host used at enrollment. The caller supplies its own browser origin.
+pub fn check_extension_rp_id_hash(rp: &str, extension_origin: &str, auth_data: &[u8]) -> Result<(), PasskeyError> {
+    let host = canonical_rp_id(rp)?;
+    if host.len() != 32 || !host.bytes().all(|c| (b'a'..=b'p').contains(&c))
+        || extension_origin.strip_prefix("chrome-extension://") != Some(host.as_str())
+    {
+        return Err(PasskeyError::Witness("invalid extension relying party".into()));
+    }
+    check_authenticator_hash(extension_origin.as_bytes(), auth_data)
+}
+
+pub(crate) fn check_authenticator_hash(rp: &[u8], auth_data: &[u8]) -> Result<(), PasskeyError> {
+    if auth_data.len() < 37 || auth_data[..32] != sha256(rp) {
+        return Err(PasskeyError::Witness("authenticator data has the wrong RP ID hash".into()));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn custody_rp_id_validation() {
+    for host in ["0x7f.0.0.1", "0x7f000001", "0177.0.1", "[::1]", "::1"] {
+        assert!(prf_master_salt_canonical(host, 0).is_err(), "{host}");
+    }
+    let mut data = [0; 37];
+    data[..32].copy_from_slice(&sha256(b"login.example"));
+    assert!(check_rp_id_hash("LOGIN.example.", &data).is_ok());
+    assert!(check_rp_id_hash("other.example", &data).is_err());
+    assert!(check_rp_id_hash("login.example", &data[..32]).is_err());
+    let extension = "abcdefghijklmnopabcdefghijklmnop";
+    let origin = format!("chrome-extension://{extension}");
+    data[..32].copy_from_slice(&sha256(origin.as_bytes()));
+    assert!(check_extension_rp_id_hash(extension, &origin, &data).is_ok());
+    assert!(check_extension_rp_id_hash("login.example", &origin, &data).is_err());
+    assert!(check_rp_id_hash(extension, &data).is_err());
+}
+
+/// Canonicalized WebAuthn `prf` master salt for `(rp, epoch)`: validates and normalizes `rp`
+/// via [`canonical_rp_id`] before computing [`prf_master_salt`].
+pub fn prf_master_salt_canonical(rp: &str, epoch: u64) -> Result<[u8; 32], PasskeyError> {
+    let canonical = canonical_rp_id(rp)?;
+    Ok(prf_master_salt(canonical.as_bytes(), epoch))
 }
 
 /// Deterministic WebAuthn `prf` salt for `(rp_id, epoch)`:

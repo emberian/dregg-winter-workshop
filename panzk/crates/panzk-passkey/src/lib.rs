@@ -32,6 +32,8 @@ pub enum PasskeyError {
     Artifact(String),
     /// The assertion does not fit the statement's shape, or no honest run exists for it.
     Witness(String),
+    /// Cryptographic entropy was unavailable or all-zero.
+    Entropy(String),
     Prove(String),
     Rejected { coprocessor: &'static str, reason: String },
 }

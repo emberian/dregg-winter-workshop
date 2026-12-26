@@ -49,14 +49,81 @@ pub mod pool5;
 #[path = "../../../../dreggference/crates/dreggference-sdk/src/uniform_memo.rs"]
 pub mod uniform_memo;
 
-// Host supplies all randomness (`rng_seed`, `seed`, nonces) from `crypto.getRandomValues`; fail
-// closed if any transitive dependency tries to draw ambient OS randomness on `wasm32`.
-#[cfg(target_arch = "wasm32")]
-fn wasm_no_ambient_entropy(_: &mut [u8]) -> Result<(), getrandom::Error> {
-    Err(getrandom::Error::UNSUPPORTED)
+// Host supplies randomness (`rng_seed`, `seed`, nonces) from `crypto.getRandomValues`; fail
+// closed with `UNSUPPORTED` whenever no host-seeded proof call is active on freestanding WASM.
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+mod wasm_entropy {
+    use core::cell::RefCell;
+    use dsig_realcrypto::sha256::sha256;
+    use zeroize::Zeroize;
+
+    thread_local! {
+        static ACTIVE_SEED: RefCell<Option<([u8; 32], u64)>> = const { RefCell::new(None) };
+    }
+
+    struct ResetGuard;
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            ACTIVE_SEED.with(|cell| {
+                if let Some((mut s, _)) = cell.borrow_mut().take() {
+                    s.zeroize();
+                }
+            });
+        }
+    }
+
+    pub fn with_seed<T>(host_seed: &[u8; 32], counter: u64, f: impl FnOnce() -> T) -> T {
+        let mut msg = [0u8; 24 + 32 + 8];
+        msg[..24].copy_from_slice(b"DRGZK/WASM-GETRANDOM/v1|");
+        msg[24..56].copy_from_slice(host_seed);
+        msg[56..64].copy_from_slice(&counter.to_le_bytes());
+        let derived = sha256(&msg);
+        msg.zeroize();
+        ACTIVE_SEED.with(|cell| {
+            *cell.borrow_mut() = Some((derived, 0));
+        });
+        let _guard = ResetGuard;
+        f()
+    }
+
+    pub fn fill(dest: &mut [u8]) -> Result<(), getrandom::Error> {
+        ACTIVE_SEED.with(|cell| {
+            let mut borrow = cell.borrow_mut();
+            let Some((seed, block)) = borrow.as_mut() else {
+                return Err(getrandom::Error::UNSUPPORTED);
+            };
+            for chunk in dest.chunks_mut(32) {
+                let mut msg = [0u8; 20 + 32 + 8];
+                msg[..20].copy_from_slice(b"DRGZK/WASM-BLOCK/v1|");
+                msg[20..52].copy_from_slice(seed);
+                msg[52..60].copy_from_slice(&block.to_le_bytes());
+                *block = block.wrapping_add(1);
+                let out = sha256(&msg);
+                msg.zeroize();
+                chunk.copy_from_slice(&out[..chunk.len()]);
+            }
+            Ok(())
+        })
+    }
 }
-#[cfg(target_arch = "wasm32")]
-getrandom::register_custom_getrandom!(wasm_no_ambient_entropy);
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+fn wasm_scoped_host_entropy(dest: &mut [u8]) -> Result<(), getrandom::Error> {
+    wasm_entropy::fill(dest)
+}
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+getrandom::register_custom_getrandom!(wasm_scoped_host_entropy);
+
+fn with_scoped_host_entropy<T>(host_seed: &[u8; 32], counter: u64, f: impl FnOnce() -> T) -> T {
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    {
+        wasm_entropy::with_seed(host_seed, counter, f)
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    {
+        let _ = (host_seed, counter);
+        f()
+    }
+}
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -348,9 +415,11 @@ fn statement(
     require_uv: bool,
     cdj_len: usize,
 ) -> Result<Statement, String> {
+    let rp = std::str::from_utf8(rp_id).map_err(|_| "invalid RP ID encoding")?;
+    let rp = panzk_passkey::prf_custody::canonical_assertion_rp(rp).map_err(|e| format!("{e:?}"))?;
     Ok(Statement {
         base: BASE,
-        rp_id: rp_id.to_vec(),
+        rp_id: rp.into_bytes(),
         challenge: challenge.to_vec(),
         origin: String::from_utf8(origin.to_vec()).map_err(|_| "the origin is not UTF-8".to_string())?,
         stored_sign_count,
@@ -407,12 +476,17 @@ pub fn prove(req: &[u8]) -> Result<Vec<u8>, String> {
     if seed == [0u8; 32] {
         return Err("rng_seed is all zero: fill it from crypto.getRandomValues".into());
     }
-    let seed = prover_seed(req, PROVE_COUNTER.fetch_add(1, Ordering::Relaxed));
+    let counter = PROVE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let raw_host_seed = seed;
+    let seed = prover_seed(req, counter);
     let cose = cose_key(xy[..32].try_into().unwrap(), xy[32..].try_into().unwrap());
     let stmt = statement(rp_id, origin, challenge, commitment(&cose, &blind), stored, require_uv, cdj.len())?;
     let assertion = Assertion { auth_data, client_data_json: cdj, cose_key: cose, blind, sig_r, sig_s };
     let sys = ZkPasskeySystem::new(&stmt).map_err(|e| format!("{e:?}"))?;
-    let proof = sys.prove_spine_with_profile(&stmt, &assertion, profile, seed).map_err(|e| format!("{e:?}"))?;
+    let proof = with_scoped_host_entropy(&raw_host_seed, counter, || {
+        sys.prove_spine_with_profile(&stmt, &assertion, profile, seed)
+    })
+    .map_err(|e| format!("{e:?}"))?;
     Ok(proof.to_bytes())
 }
 
@@ -1596,7 +1670,9 @@ pub unsafe extern "C" fn prf_rotation_salts(ptr: *const u8, len: usize) -> i32 {
         let rp_id = f.next()?;
         let epoch = le64(f.next()?, "epoch")?;
         f.finish()?;
-        let salts = chan::PrfRotationSalts::for_epoch(rp_id, epoch).map_err(|e| format!("{e:?}"))?;
+        let rp = std::str::from_utf8(rp_id).map_err(|_| "invalid RP ID encoding".to_string())?;
+        let rp = panzk_passkey::prf_custody::canonical_rp_id(rp).map_err(|e| format!("{e:?}"))?;
+        let salts = chan::PrfRotationSalts::for_epoch(rp.as_bytes(), epoch).map_err(|e| format!("{e:?}"))?;
         let mut out = Vec::with_capacity(64);
         out.extend_from_slice(&salts.first);
         out.extend_from_slice(&salts.second);

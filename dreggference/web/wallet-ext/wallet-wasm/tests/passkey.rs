@@ -122,5 +122,15 @@ fn its_one_time_keys_are_a_vaults_own() {
 fn a_site_asks_its_passkeys_with_a_salt_of_its_own() {
     let salt = |rp: &str| un(&ask(json!({ "prfSalt": { "rp": rp } })).unwrap());
     assert_eq!(salt("wallet.example"), Sha256::digest(b"DRGPOOL5/PRF-MASTER/v1|wallet.example|0").to_vec());
+    assert_eq!(salt("WALLET.EXAMPLE."), salt("wallet.example"));
     assert_ne!(salt("wallet.example"), salt("other.example"));
+    for rp in ["0x7f.0.0.1", "0x7f000001"] {
+        assert!(ask(json!({ "prfSalt": { "rp": rp } })).is_err());
+    }
+    let context = json!({ "checkPrfContext": { "rp": "wallet.example", "salt": hex(&salt("wallet.example")) } }).to_string();
+    let mut data = [0; 37];
+    data[..32].copy_from_slice(&Sha256::digest(b"wallet.example"));
+    assert!(call(context.as_bytes(), &data).is_ok());
+    data[0] ^= 1;
+    assert!(call(context.as_bytes(), &data).is_err());
 }

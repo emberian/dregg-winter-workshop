@@ -305,9 +305,19 @@ impl ZkPasskeySystem {
         Ok(Self { binary, spine_circuit, spine_layout, spine_claim_count })
     }
 
+    fn canonical_statement_rp(stmt: &Statement) -> Result<&str, PasskeyError> {
+        let rp = std::str::from_utf8(&stmt.rp_id)
+            .map_err(|_| PasskeyError::Witness("invalid RP ID encoding".into()))?;
+        if crate::prf_custody::canonical_assertion_rp(rp)? != rp || (rp.starts_with("chrome-extension://") && rp != stmt.origin) {
+            return Err(PasskeyError::Witness("the statement requires a canonical RP ID".into()));
+        }
+        Ok(rp)
+    }
+
     /// Build the zero-knowledge proof system for any valid `(cdj_len, prefix_len)` statement shape
     /// in pinned-key mode.
     pub fn new(stmt: &Statement) -> Result<Self, PasskeyError> {
+        Self::canonical_statement_rp(stmt)?;
         let binary = BinaryHalf::new(stmt)?;
         let (_, claims, _) = binary.instance(stmt);
         Self::from_binary_and_claims(binary, claims)
@@ -317,6 +327,7 @@ impl ZkPasskeySystem {
     /// mode** (`DEFAULT_POOL_DEPTH = 20` for `1,048,576` users, `FAST_POOL_DEPTH = 10` for `1,024`
     /// users). Keeps the `Circle-P256` half and 768-bit `MacLink` `(qx, qy, e)` 100% untouched.
     pub fn new_pool(stmt: &Statement, depth: usize) -> Result<Self, PasskeyError> {
+        Self::canonical_statement_rp(stmt)?;
         let binary = BinaryHalf::new_pool(stmt, depth)?;
         let dummy = PoolStatement {
             depth,
@@ -612,16 +623,34 @@ impl ZkPasskeySystem {
     fn split_prover_seeds(
         caller_entropy: [u8; 32],
     ) -> Result<(XofRng, XofRng, Zeroizing<[u128; mac::REPS]>), PasskeyError> {
-        #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+        if dregg_tab::ct_eq_32(&caller_entropy, &[0u8; 32]) {
+            return Err(PasskeyError::Entropy(
+                "prover caller entropy seed must be non-zero".into(),
+            ));
+        }
         let os = {
             let mut os = Zeroizing::new([0u8; 32]);
-            XofRng::from_os()
-                .map_err(|e| PasskeyError::Prove(format!("operating-system entropy unavailable: {e}")))?
-                .fill(&mut *os);
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                XofRng::from_os()
+                    .map_err(|e| {
+                        PasskeyError::Entropy(format!("operating-system entropy unavailable: {e}"))
+                    })?
+                    .fill(&mut *os);
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                getrandom::getrandom(&mut *os).map_err(|e| {
+                    PasskeyError::Entropy(format!("WASM cryptographic entropy unavailable: {e}"))
+                })?;
+            }
+            if dregg_tab::ct_eq_32(&os, &[0u8; 32]) {
+                return Err(PasskeyError::Entropy(
+                    "CSPRNG returned an all-zero entropy block".into(),
+                ));
+            }
             os
         };
-        #[cfg(all(target_family = "wasm", target_os = "unknown"))]
-        let os = Zeroizing::new([0u8; 32]);
         let mut master = XofRng::bound(*os, b"panzk-passkey/prove_spine/fresh-seed/v1", &[&caller_entropy], &[]);
         let mut bin_seed = Zeroizing::new([0u8; 32]);
         let mut p256_seed = Zeroizing::new([0u8; 32]);
@@ -669,6 +698,7 @@ impl ZkPasskeySystem {
             return Err(PasskeyError::Prove("use prove_pool_spine_with_profile for anonymous-pool system".into()));
         }
         self.binary.check_statement(stmt)?;
+        crate::prf_custody::check_authenticator_hash(Self::canonical_statement_rp(stmt)?.as_bytes(), &assertion.auth_data)?;
         self.with_spine_digest(|| {
             let (bin_rng, p256_rng, masks) = Self::split_prover_seeds(seed)?;
             let w_base = self.binary.witness_masked(stmt, assertion, *masks)?;
@@ -756,6 +786,7 @@ impl ZkPasskeySystem {
         seed: [u8; 32],
     ) -> Result<ZkSpinePasskeyProof, PasskeyError> {
         self.binary.check_pool_statement(stmt, pool_stmt)?;
+        crate::prf_custody::check_authenticator_hash(Self::canonical_statement_rp(stmt)?.as_bytes(), &assertion.auth_data)?;
         self.with_spine_digest(|| {
             let (bin_rng, p256_rng, masks) = Self::split_prover_seeds(seed)?;
             let w_base = self.binary.witness_pool_masked(stmt, pool_stmt, assertion, pool_witness, *masks)?;
@@ -832,5 +863,14 @@ mod codec_hardening_tests {
         legacy.extend_from_slice(b"ZKP2");
         legacy.push(PasskeyProfile::Standard128.tag());
         assert!(ZkSpinePasskeyProof::from_bytes(&legacy).is_err());
+    }
+
+    #[test]
+    fn zero_prover_entropy_seed_is_rejected_with_entropy_error() {
+        let res = ZkPasskeySystem::split_prover_seeds([0u8; 32]);
+        assert!(
+            matches!(res, Err(PasskeyError::Entropy(_))),
+            "expected PasskeyError::Entropy on all-zero seed"
+        );
     }
 }

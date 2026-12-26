@@ -23,7 +23,8 @@ use crate::engine::step::{self, GENERATION, Keys, Root, chain, change_of, place_
 use crate::engine::{Digest, solana_key};
 use crate::intent::{Effect, Level, Pins, effect, info, pinned, warn};
 use crate::json::{Bytes, Hex, Num};
-use crate::engine::shielded_note::{pay_to, shield_salt};
+use crate::engine::shielded_note::{NoteRecord, pay_to, shield_salt};
+use dreggference_wire::pool5::DrgPool5Note;
 use crate::keys::{Account, NO_VAULT, in_vault};
 use crate::notes::{NoteKeys, Record};
 use crate::solana::{account, sol};
@@ -72,8 +73,9 @@ choice! {
         Earn { contract: H32 },
         /// A move of the agent at this address, which the first eight bytes of the salt number.
         Agent { agent: H32, deed: Deed },
-        /// Lamports into a private note of this wallet, in the network's account of such notes at `account`.
-        Shield { account: H32 },
+        /// Lamports into a private note of this wallet, in the network's account of such notes at `account`. With `order`, the nullifier of an order from another chain, it
+        /// is the note that the order names ([`order_note`]).
+        Shield { account: H32, order: Option<H32> },
     }
 }
 
@@ -171,6 +173,17 @@ fn link_keys(vault: &[u8; 32], seed: &[u8; 32]) -> Keys {
     Keys::new(*in_vault("link", vault, seed))
 }
 
+/// The note of `lamports` for an order from another chain, and its record: a function of this wallet's secret and the order's nullifier, which its terms publish. So the
+/// commitment can be named in the order before anything is paid, and the wallet makes the note again wherever it is opened.
+pub fn order_note(notes: &NoteKeys, order: &H32, lamports: u64) -> Result<(DrgPool5Note, NoteRecord), String> {
+    note_of(notes, lamports, |what| notes.secret(what, &[b"order", &order.0, &lamports.to_le_bytes()]))
+}
+
+fn note_of(notes: &NoteKeys, lamports: u64, of: impl Fn(&[u8]) -> [u8; 32]) -> Result<(DrgPool5Note, NoteRecord), String> {
+    let to = notes.at(u64::from_le_bytes(of(b"shield/address")[..8].try_into().expect("8 bytes")));
+    pay_to(&to, 0, lamports, &of(b"shield"))
+}
+
 fn nonces(l: &Option<Vec<Num>>) -> Vec<u64> {
     l.iter().flatten().map(|n| n.0).collect()
 }
@@ -239,7 +252,8 @@ impl Update {
             What::Agent { agent, deed } => (5, [&agent.0[..], &deed.bytes(&[0; 50], self.lamports.0)].concat()),
             What::Fund { contract } => (3, contract.0.to_vec()),
             What::Earn { contract } => (4, contract.0.to_vec()),
-            What::Shield { account } => (6, account.0.to_vec()),
+            What::Shield { account, order: None } => (6, account.0.to_vec()),
+            What::Shield { account, order: Some(order) } => (7, [account.0, order.0].concat()),
         };
         let n = [self.nonce.0, self.lamports.0, self.fee.0].map(u64::to_le_bytes);
         digest50(b"solana2-wallet.update/v1", &[n.as_flattened(), &self.commitment.0, &[kind], &other])
@@ -282,8 +296,8 @@ impl Update {
                 "Be paid",
                 vec![effect(Level::Receive, "Receives", n), info("From", account(&solana_key(&contract.0), &me.public_key.0))],
             ),
-            What::Shield { account: at } => (
-                "Pay into your private balance",
+            What::Shield { account: at, order } => (
+                if order.is_some() { "Pay an order's lamports into your private balance" } else { "Pay into your private balance" },
                 vec![
                     effect(Level::Pay, "Pays", n),
                     effect(Level::Receive, "Receives", "the same amount, as a private note of this wallet"),
@@ -371,10 +385,11 @@ impl Update {
             What::Earn { contract } => keys.insert(0, short(&contract.0)),
             What::Agent { agent, deed } => keys.insert(usize::from(deed.pays()), short(&agent.0)),
             // The note is a function of the request, so the same payment tried again is of the same note.
-            What::Shield { account } => {
-                let of = |what: &[u8]| notes.secret(what, &[&self.salt.0, &self.nonce.0.to_le_bytes()]);
-                let to = notes.at(u64::from_le_bytes(of(b"shield/address")[..8].try_into().expect("8 bytes")));
-                let (note, record) = pay_to(&to, 0, self.lamports.0, &of(b"shield"))?;
+            What::Shield { account, order } => {
+                let (note, record) = match order {
+                    Some(order) => order_note(notes, order, self.lamports.0)?,
+                    None => note_of(notes, self.lamports.0, |what| notes.secret(what, &[&self.salt.0, &self.nonce.0.to_le_bytes()]))?,
+                };
                 // The ledger has the account's nonce in the transaction's salt, as it is when the leg comes: after a change of key.
                 let count = if plan.change.is_some() { step::next_first(self.nonce.0).ok_or("an account that has counted to its end")? } else { self.nonce.0 };
                 salt = shield_salt(&[note], count);
