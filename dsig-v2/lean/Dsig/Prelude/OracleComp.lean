@@ -1275,7 +1275,8 @@ structure SigScheme (KCoins : Nat) (PK SK Msg Sig : Type) where
   verify : PK → Msg → Sig → Bool
 
 /-- Multi-key `SignsOnce` signing oracle interface: query `(keyIdx, msg)`, receive `some sig` when
-the WAL at `place msg` permits signing and `none` when another message already occupies that place. -/
+that key's WAL at `place keyIdx msg` permits signing and `none` when another message already occupies
+that place. The place is the key's own: a key whose places are all distinct signs every message. -/
 abbrev multiSignSpec (N : Nat) (Msg Sig : Type) : OracleSpec :=
   OracleSpec.single (Fin N × Msg) (Option Sig)
 
@@ -1347,7 +1348,7 @@ private theorem walWrite_mono {Place Msg : Type} [DecidableEq Place] [DecidableE
 def runMultiSignsOnce {KCoins N : Nat} {PK SK Place Msg Sig : Type}
     {specAux : OracleSpec} {St_aux : Type}
     [DecidableEq Place] [DecidableEq Msg]
-    (S : SigScheme KCoins PK SK Msg Sig) (place : Msg → Place)
+    (S : SigScheme KCoins PK SK Msg Sig) (place : Fin N → Msg → Place)
     (sks : Fin N → SK) (H_aux : StatefulHandler specAux St_aux) :
     (Fin N → List (Place × Msg)) → St_aux →
     OracleComp (multiSignSpec N Msg Sig ⊕ₒ specAux) (Fin N × Msg × Sig) →
@@ -1357,7 +1358,7 @@ def runMultiSignsOnce {KCoins N : Nat} {PK SK Place Msg Sig : Type}
     let (stA', ans) := H_aux.handle stA dom ask
     runMultiSignsOnce S place sks H_aux recs stA' (cont ans)
   | recs, stA, .query (.inl ()) (j, m) cont =>
-    let (rj', ok) := walWrite place (recs j) m
+    let (rj', ok) := walWrite (place j) (recs j) m
     let recs' : Fin N → List (Place × Msg) := fun i => if i = j then rj' else recs i
     let resp : Option Sig := if ok then some (S.sign (sks j) m) else none
     runMultiSignsOnce S place sks H_aux recs' stA (cont resp)
@@ -1365,10 +1366,10 @@ def runMultiSignsOnce {KCoins N : Nat} {PK SK Place Msg Sig : Type}
 /-- Whether multi-key output `(i*, m*, σ*)` is an unlogged forgery (`SignsOnce.Forged`). -/
 def isMultiForged {KCoins N : Nat} {PK SK Place Msg Sig : Type}
     [DecidableEq Place] [DecidableEq Msg]
-    (S : SigScheme KCoins PK SK Msg Sig) (place : Msg → Place) (pks : Fin N → PK)
+    (S : SigScheme KCoins PK SK Msg Sig) (place : Fin N → Msg → Place) (pks : Fin N → PK)
     (res : (Fin N → List (Place × Msg)) × (Fin N × Msg × Sig)) : Bool :=
   let (recs, (iStar, mStar, sigStar)) := res
-  S.verify (pks iStar) mStar sigStar && !walMemBool (place mStar) mStar (recs iStar)
+  S.verify (pks iStar) mStar sigStar && !walMemBool (place iStar mStar) mStar (recs iStar)
 
 /-- Execute single-key `EUF-CMA` game on forger `F` under target key `(pk_t, sk_t)`. -/
 def runSingleEufCma {KCoins : Nat} {PK SK Msg Sig : Type}
@@ -1397,7 +1398,7 @@ with simulated keys, WAL-rejected double-sign queries at `idx` return `none` wit
 `EUF-CMA` oracle, and WAL-accepted queries at `idx` forward to `singleSignSpec`. -/
 def eufCmaReductionAux {KCoins N : Nat} {PK SK Place Msg Sig : Type}
     {specAux : OracleSpec} [DecidableEq Place] [DecidableEq Msg]
-    (S : SigScheme KCoins PK SK Msg Sig) (place : Msg → Place)
+    (S : SigScheme KCoins PK SK Msg Sig) (place : Fin N → Msg → Place)
     (idx : Fin N) (simSks : Fin N → SK) :
     (Fin N → List (Place × Msg)) →
     OracleComp (multiSignSpec N Msg Sig ⊕ₒ specAux) (Fin N × Msg × Sig) →
@@ -1406,7 +1407,7 @@ def eufCmaReductionAux {KCoins N : Nat} {PK SK Place Msg Sig : Type}
   | recs, .query (.inr dom) ask cont =>
     .query (.inr dom) ask (fun ans => eufCmaReductionAux S place idx simSks recs (cont ans))
   | recs, .query (.inl ()) (j, m) cont =>
-    let (rj', ok) := walWrite place (recs j) m
+    let (rj', ok) := walWrite (place j) (recs j) m
     let recs' : Fin N → List (Place × Msg) := fun i => if i = j then rj' else recs i
     if ok then
       if j = idx then
@@ -1420,7 +1421,7 @@ def eufCmaReductionAux {KCoins N : Nat} {PK SK Place Msg Sig : Type}
 and challenger target public key `pk_t`. -/
 def eufCmaReduction {KCoins N : Nat} {PK SK Place Msg Sig : Type}
     {specAux : OracleSpec} [DecidableEq Place] [DecidableEq Msg]
-    (S : SigScheme KCoins PK SK Msg Sig) (place : Msg → Place)
+    (S : SigScheme KCoins PK SK Msg Sig) (place : Fin N → Msg → Place)
     (idx : Fin N) (simCoins : Fin (powCoins KCoins N))
     (A : (Fin N → PK) → OracleComp (multiSignSpec N Msg Sig ⊕ₒ specAux) (Fin N × Msg × Sig))
     (pk_t : PK) :
@@ -1432,18 +1433,18 @@ def eufCmaReduction {KCoins N : Nat} {PK SK Place Msg Sig : Type}
 
 private theorem eufCmaReductionAux_simulates {KCoins N : Nat} {PK SK Place Msg Sig : Type}
     {specAux : OracleSpec} {St_aux : Type} [DecidableEq Place] [DecidableEq Msg]
-    (S : SigScheme KCoins PK SK Msg Sig) (place : Msg → Place)
+    (S : SigScheme KCoins PK SK Msg Sig) (place : Fin N → Msg → Place)
     (idx : Fin N) (simSks : Fin N → SK) (sk_t : SK)
     (H_aux : StatefulHandler specAux St_aux) :
     let fullSks : Fin N → SK := fun j => if j = idx then sk_t else simSks j
     ∀ (c : OracleComp (multiSignSpec N Msg Sig ⊕ₒ specAux) (Fin N × Msg × Sig))
       (recs : Fin N → List (Place × Msg)) (asked : List Msg) (stA : St_aux),
-      (∀ m, memBool m asked = true → walMemBool (place m) m (recs idx) = true) →
+      (∀ m, memBool m asked = true → walMemBool (place idx m) m (recs idx) = true) →
       let multiRes := runMultiSignsOnce S place fullSks H_aux recs stA c
       let singleRes := runSingleEufCma S sk_t H_aux asked stA
         (eufCmaReductionAux S place idx simSks recs c)
       singleRes.2 = (multiRes.2.2.1, multiRes.2.2.2) ∧
-      (∀ m, memBool m singleRes.1 = true → walMemBool (place m) m (multiRes.1 idx) = true) := by
+      (∀ m, memBool m singleRes.1 = true → walMemBool (place idx m) m (multiRes.1 idx) = true) := by
   intro fullSks c
   induction c with
   | pure out =>
@@ -1459,14 +1460,14 @@ private theorem eufCmaReductionAux_simulates {KCoins N : Nat} {PK SK Place Msg S
       cases u
       rcases ask with ⟨j, m⟩
       dsimp only [eufCmaReductionAux, runMultiSignsOnce]
-      let w := walWrite place (recs j) m
+      let w := walWrite (place j) (recs j) m
       let recs' : Fin N → List (Place × Msg) := fun i => if i = j then w.1 else recs i
-      have hSub' : ∀ q, memBool q asked = true → walMemBool (place q) q (recs' idx) = true := by
+      have hSub' : ∀ q, memBool q asked = true → walMemBool (place idx q) q (recs' idx) = true := by
         intro q hq
         dsimp only [recs', w]
         by_cases hji : idx = j
         · rw [ite_eq_left hji, ← hji]
-          exact walWrite_mono place (recs idx) m (place q) q (hSub q hq)
+          exact walWrite_mono (place idx) (recs idx) m (place idx q) q (hSub q hq)
         · rw [ite_eq_right hji]
           exact hSub q hq
       cases hok : w.2
@@ -1477,14 +1478,14 @@ private theorem eufCmaReductionAux_simulates {KCoins N : Nat} {PK SK Place Msg S
         · subst hj
           simp only [↓reduceIte, runSingleEufCma]
           have hAsked' : ∀ q, memBool q (m :: asked) = true →
-              walMemBool (place q) q (recs' j) = true := by
+              walMemBool (place j q) q (recs' j) = true := by
             intro q hq
             unfold memBool at hq
             by_cases hqm : q = m
             · rw [hqm]
               dsimp only [recs', w]
               rw [ite_eq_left rfl]
-              exact walWrite_true_mem place (recs j) m hok
+              exact walWrite_true_mem (place j) (recs j) m hok
             · simp only [hqm, ↓reduceIte] at hq
               exact hSub' q hq
           have hSk : fullSks j = sk_t := by dsimp [fullSks]; simp
@@ -1499,7 +1500,7 @@ private theorem eufCmaReductionAux_simulates {KCoins N : Nat} {PK SK Place Msg S
 def multiSignsOnceForgeProb {KCoins N : Nat} {PK SK Place Msg Sig : Type}
     {specAux : OracleSpec} {St_aux : Type}
     [DecidableEq Place] [DecidableEq Msg]
-    (S : SigScheme KCoins PK SK Msg Sig) (place : Msg → Place)
+    (S : SigScheme KCoins PK SK Msg Sig) (place : Fin N → Msg → Place)
     (H_aux : StatefulHandler specAux St_aux)
     (A : (Fin N → PK) → OracleComp (multiSignSpec N Msg Sig ⊕ₒ specAux) (Fin N × Msg × Sig)) :
     QProb where
@@ -1517,7 +1518,7 @@ def multiSignsOnceForgeProb {KCoins N : Nat} {PK SK Place Msg Sig : Type}
 def reducedSingleEufCmaForgeProb {KCoins N : Nat} (hN : 0 < N)
     {PK SK Place Msg Sig : Type} {specAux : OracleSpec} {St_aux : Type}
     [DecidableEq Place] [DecidableEq Msg]
-    (S : SigScheme KCoins PK SK Msg Sig) (place : Msg → Place)
+    (S : SigScheme KCoins PK SK Msg Sig) (place : Fin N → Msg → Place)
     (H_aux : StatefulHandler specAux St_aux)
     (A : (Fin N → PK) → OracleComp (multiSignSpec N Msg Sig ⊕ₒ specAux) (Fin N × Msg × Sig)) :
     QProb where
@@ -1548,7 +1549,7 @@ single-key `EUF-CMA` forger `eufCmaReduction` satisfying
 theorem eufCmaReduction_advantage_bound {KCoins N : Nat} (hN : 0 < N)
     {PK SK Place Msg Sig : Type} {specAux : OracleSpec} {St_aux : Type}
     [DecidableEq Place] [DecidableEq Msg]
-    (S : SigScheme KCoins PK SK Msg Sig) (place : Msg → Place)
+    (S : SigScheme KCoins PK SK Msg Sig) (place : Fin N → Msg → Place)
     (H_aux : StatefulHandler specAux St_aux)
     (A : (Fin N → PK) → OracleComp (multiSignSpec N Msg Sig ⊕ₒ specAux) (Fin N × Msg × Sig)) :
     QProb.le
@@ -2936,7 +2937,7 @@ probability (`1 / 2`) and the `eufCmaReduction` single-key forgery probability (
 `0 < ε < 1` and `eufCmaReduction_advantage_bound` holds with non-zero probabilities on both sides! -/
 theorem nonvacuous_eufCmaReduction_strict :
     let unitAux : StatefulHandler coinSpec Unit := ⟨1, Nat.zero_lt_one, fun _ => (), fun _ _ _ => ((), false)⟩
-    let place : Bool → Nat := fun b => if b then 1 else 0
+    let place : Fin 2 → Bool → Nat := fun _ b => if b then 1 else 0
     let adv : (Fin 2 → Bool) → OracleComp (multiSignSpec 2 Bool Bool ⊕ₒ coinSpec) (Fin 2 × Bool × Bool) :=
       fun _ => do
         -- Legitimate honest signature on `false` at place `0` for key `0`:

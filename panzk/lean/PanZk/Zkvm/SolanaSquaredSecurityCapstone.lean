@@ -34,11 +34,14 @@ signature `RO ⊕ₒ Sign ⊕ₒ KemRelease ⊕ₒ SvmHost`:
    (`lazyRo_rbr_fs_count_le`), and multi-key `SignsOnce` to single-key `EUF-CMA` reduction
    (`eufCmaReduction_advantage_bound`):
    `Pr[BadSafety] ≤ q_RO^2 / 2^256 + q_fs · ε_rbr + N_seats · Adv^{EUF-CMA}_{Sign}(B_sign)`.
+   The corrupt seats are in the game: each signs whatever it is asked (`seatPlace`), so two
+   conflicting certificates need a seat outside the corrupt set to have signed both, and
+   `tooth_quorum_bound_is_needed` shows the bound on `quorum_k` cannot be one less.
 
 2. **`censorship_and_exit` (Theorem 2):**
    Proves that even when `100%` of off-chain sequencers, provers, and committee seats halt or
    withhold shares, any holder with a valid settled state witness—covering untaken direct L1 forced
-   entries (`PositionFreeL1Envelope`), native/token/`Takes` accounts, floored `VkAccount`s,
+   entries (`PositionFreeL1Envelope`), native/token/`Takes` accounts, `VkAccount`s that leave by a proof under their key,
    Option B `PqQuorumWallet` device-quorum and guardian-recovered smart wallets, and settled
    shielded notes—unilaterally freezes an inactive vault and exits on L1 within the bounded
    `settledAt + lease + wind + 1` window with failure probability at most `q_RO^2 / 2^256`.
@@ -53,14 +56,15 @@ signature `RO ⊕ₒ Sign ⊕ₒ KemRelease ⊕ₒ SvmHost`:
    (with `Adv_{KemRelease}(B_kem) = M · Adv^{IND-CCA}_{KEM}(R(B_kem))` via
    `kemReleaseReduction_advantage_eq` and exact `ε_zk = 0` via `padCoupling_sampleDist_tv_zero`).
 
-4. **`inhabited_solanaSquared_capstone_world` & Three `#tooth` Mutation Gates:**
+4. **`inhabited_solanaSquared_capstone_world` & Four `#tooth` Mutation Gates:**
    Constructs a concrete 4-seat (`f = 1`, quorum `3`) settled-batch, shielded-note, and Option B
    `PqQuorumWallet` world over a `depth = 32` `SolanaSquared` state tree built inside `lazyRoRun`
-   at `2^256` digest cardinality, instantiating Theorems 1–3 simultaneously, alongside three
+   at `2^256` digest cardinality, instantiating Theorems 1–3 simultaneously, alongside four
    checked examples showing why the corresponding hypotheses matter. The example uses finite
    model handlers. It establishes joint satisfiability, without assigning concrete security levels
    to the signature or KEM implementations.
    - `tooth_without_signsOnce_zero_forgery_equivocation`
+   - `tooth_quorum_bound_is_needed`
    - `tooth_premature_kemRelease_breaks_privacy`
    - `tooth_omitted_direct_l1_exit_breaks_censorship`
 -/
@@ -576,6 +580,27 @@ structure AnchorVote where
 def AnchorVote.place (v : AnchorVote) : Nat × Nat × Nat :=
   (v.run, v.seq, v.round)
 
+/-- Where a seat's log holds a vote. -/
+abbrev SeatPlace : Type := (Nat × Nat × Nat) × Option AnchorVote
+
+/-- The place at which seat `j` records `v` before it signs. An honest seat records by
+`(run, seq, round)`, so it signs one vote there. A corrupt seat keeps no such rule: every vote has a
+place of its own, and the seat signs any number of votes at one `(run, seq, round)`. -/
+def seatPlace {N_seats : Nat} (isCorrupt : Fin N_seats → Bool) (j : Fin N_seats) (v : AnchorVote) :
+    SeatPlace :=
+  (v.place, if isCorrupt j then some v else none)
+
+theorem seatPlace_honest_same {N_seats : Nat} {isCorrupt : Fin N_seats → Bool} {j : Fin N_seats}
+    (hHon : isCorrupt j = false) {v₁ v₂ : AnchorVote} (h : v₁.place = v₂.place) :
+    seatPlace isCorrupt j v₁ = seatPlace isCorrupt j v₂ := by
+  simp [seatPlace, hHon, h]
+
+/-- A corrupt seat's places never collide: its log refuses nothing. -/
+theorem seatPlace_corrupt_inj {N_seats : Nat} {isCorrupt : Fin N_seats → Bool} {j : Fin N_seats}
+    (hBad : isCorrupt j = true) {v₁ v₂ : AnchorVote}
+    (h : seatPlace isCorrupt j v₁ = seatPlace isCorrupt j v₂) : v₁ = v₂ := by
+  exact (by simpa [seatPlace, hBad] using h : v₁.place = v₂.place ∧ v₁ = v₂).2
+
 /-- Projection into `HonestCoresCSound.WalEntry` (combining `inputsRoot` and `daRoot` by XOR for C
 header pre-check, paired with exact equality in `HonestCoresCSound.recordOnce`). -/
 def AnchorVote.kind : PanZk.Zkvm.NodeLogSigns.Kind (Nat × Nat × Nat) (Dg × Dg) AnchorVote where
@@ -833,7 +858,7 @@ theorem quorum_intersection_honest_seat {KCoins N_seats : Nat} {PK SK Sig : Type
 the honest committee's `SignsOnce` WAL state `recs`. -/
 def extractForgedFromCerts {KCoins N_seats : Nat} (hN : 0 < N_seats) {PK SK Sig : Type}
     (S : SigScheme KCoins PK SK AnchorVote Sig) (pks : Fin N_seats → PK)
-    (isCorrupt : Fin N_seats → Bool) (recs : Fin N_seats → List ((Nat × Nat × Nat) × AnchorVote))
+    (isCorrupt : Fin N_seats → Bool) (recs : Fin N_seats → List (SeatPlace × AnchorVote))
     (cert₁ cert₂ : AnchorCert N_seats Sig) : Fin N_seats × AnchorVote × Sig :=
   let q₁ := cert₁.sigs.map Prod.fst
   let q₂ := cert₂.sigs.map Prod.fst
@@ -841,7 +866,7 @@ def extractForgedFromCerts {KCoins N_seats : Nat} (hN : 0 < N_seats) {PK SK Sig 
   | some vStar =>
     match findSeatSig vStar cert₁.sigs, findSeatSig vStar cert₂.sigs with
     | some σ₁, some σ₂ =>
-      if !walMemBool cert₁.vote.place cert₁.vote (recs vStar) then
+      if !walMemBool (seatPlace isCorrupt vStar cert₁.vote) cert₁.vote (recs vStar) then
         (vStar, cert₁.vote, σ₁)
       else
         (vStar, cert₂.vote, σ₂)
@@ -855,14 +880,14 @@ theorem extractForgedFromCerts_isMultiForged {KCoins N_seats : Nat} (hN : 0 < N_
     (isCorrupt : Fin N_seats → Bool) (f quorum_k : Nat)
     (hCorrupt : countBadFin N_seats isCorrupt ≤ f)
     (hQuorum : N_seats + f < 2 * quorum_k)
-    (recs : Fin N_seats → List ((Nat × Nat × Nat) × AnchorVote))
-    (hWal : ∀ j : Fin N_seats, WalOnePerPlace AnchorVote.place (recs j))
+    (recs : Fin N_seats → List (SeatPlace × AnchorVote))
+    (hWal : ∀ j : Fin N_seats, WalOnePerPlace (seatPlace isCorrupt j) (recs j))
     (cert₁ cert₂ : AnchorCert N_seats Sig)
     (hV₁ : verifyAnchorCert S pks quorum_k cert₁ = true)
     (hV₂ : verifyAnchorCert S pks quorum_k cert₂ = true)
     (hSamePlace : cert₁.vote.place = cert₂.vote.place)
     (hConflict : cert₁.vote ≠ cert₂.vote) :
-    isMultiForged S AnchorVote.place pks
+    isMultiForged S (seatPlace isCorrupt) pks
       (recs, extractForgedFromCerts hN S pks isCorrupt recs cert₁ cert₂) = true := by
   unfold extractForgedFromCerts
   let q₁ := cert₁.sigs.map Prod.fst
@@ -899,7 +924,7 @@ theorem extractForgedFromCerts_isMultiForged {KCoins N_seats : Nat} (hN : 0 < N_
   | some vStar =>
     have hPred := findFin?_some hF
     simp only [Bool.and_eq_true, Bool.not_eq_true'] at hPred
-    obtain ⟨⟨_, hm₁⟩, hm₂⟩ := hPred
+    obtain ⟨⟨hHon, hm₁⟩, hm₂⟩ := hPred
     obtain ⟨σ₁, hf₁, hIn₁⟩ := findSeatSig_some_of_mem_fst vStar cert₁.sigs
       ((memBool_eq_true_iff vStar q₁).mp hm₁)
     obtain ⟨σ₂, hf₂, hIn₂⟩ := findSeatSig_some_of_mem_fst vStar cert₂.sigs
@@ -912,12 +937,13 @@ theorem extractForgedFromCerts_isMultiForged {KCoins N_seats : Nat} (hN : 0 < N_
     rw [hF]
     dsimp only
     rw [hf₁, hf₂]
-    have hNoBoth := walOnePerPlace_no_conflict (hWal vStar) hSamePlace hConflict
-    cases hW₁ : walMemBool cert₁.vote.place cert₁.vote (recs vStar)
+    have hNoBoth := walOnePerPlace_no_conflict (hWal vStar)
+      (seatPlace_honest_same hHon hSamePlace) hConflict
+    cases hW₁ : walMemBool (seatPlace isCorrupt vStar cert₁.vote) cert₁.vote (recs vStar)
     · simp [isMultiForged, hW₁, hv₁]
     · rw [hW₁] at hNoBoth
-      have hW₂ : walMemBool cert₂.vote.place cert₂.vote (recs vStar) = false := by
-        cases h2 : walMemBool cert₂.vote.place cert₂.vote (recs vStar)
+      have hW₂ : walMemBool (seatPlace isCorrupt vStar cert₂.vote) cert₂.vote (recs vStar) = false := by
+        cases h2 : walMemBool (seatPlace isCorrupt vStar cert₂.vote) cert₂.vote (recs vStar)
         · rfl
         · rw [h2] at hNoBoth; cases hNoBoth
       simp [isMultiForged, hW₁, hW₂, hv₂]
@@ -1061,7 +1087,7 @@ def trackWalAndExtractAux {KCoins N_seats : Nat} (hN : 0 < N_seats)
     {PK SK Sig Proof : Type} {auxSpec : OracleSpec} [DecidableEq Sig]
     (S : SigScheme KCoins PK SK AnchorVote Sig) (pks : Fin N_seats → PK)
     (isCorrupt : Fin N_seats → Bool) :
-    (Fin N_seats → List ((Nat × Nat × Nat) × AnchorVote)) →
+    (Fin N_seats → List (SeatPlace × AnchorVote)) →
     OracleComp (multiSignSpec N_seats AnchorVote Sig ⊕ₒ auxSpec) (SafetyAttempt N_seats Sig Proof) →
     OracleComp (multiSignSpec N_seats AnchorVote Sig ⊕ₒ auxSpec) (Fin N_seats × AnchorVote × Sig)
   | recs, .pure out =>
@@ -1069,8 +1095,8 @@ def trackWalAndExtractAux {KCoins N_seats : Nat} (hN : 0 < N_seats)
   | recs, .query (.inr dom) ask cont =>
     .query (.inr dom) ask (fun ans => trackWalAndExtractAux hN S pks isCorrupt recs (cont ans))
   | recs, .query (.inl ()) (j, m) cont =>
-    let (rj', _) := walWrite AnchorVote.place (recs j) m
-    let recs' : Fin N_seats → List ((Nat × Nat × Nat) × AnchorVote) :=
+    let (rj', _) := walWrite (seatPlace isCorrupt j) (recs j) m
+    let recs' : Fin N_seats → List (SeatPlace × AnchorVote) :=
       fun i => if i = j then rj' else recs i
     .query (.inl ()) (j, m) (fun resp => trackWalAndExtractAux hN S pks isCorrupt recs' (cont resp))
 
@@ -1118,19 +1144,20 @@ private theorem qsum_swap (A' B' : Nat) :
   | zero => intro _; simp [qsum_const]
   | succ B'' ih => intro g; simp only [qsum]; rw [qsum_add, ih (fun a b => g a b.castSucc)]
 
-/-- Stateful handler for `multiSignSpec N_seats AnchorVote Sig` driven by `walWrite` (`SignsOnce`),
-matching `runMultiSignsOnce` identically. -/
+/-- Stateful handler for `multiSignSpec N_seats AnchorVote Sig` driven by `walWrite` at each seat's
+own places (`seatPlace`): an honest seat signs one vote at a `(run, seq, round)`, a corrupt seat signs
+whatever it is asked. It matches `runMultiSignsOnce` identically. -/
 def multiSignsOnceHandler {KCoins N_seats : Nat} {PK SK Sig : Type}
-    (S : SigScheme KCoins PK SK AnchorVote Sig) :
+    (S : SigScheme KCoins PK SK AnchorVote Sig) (isCorrupt : Fin N_seats → Bool) :
     StatefulHandler (multiSignSpec N_seats AnchorVote Sig)
-      ((Fin N_seats → SK) × (Fin N_seats → List ((Nat × Nat × Nat) × AnchorVote))) where
+      ((Fin N_seats → SK) × (Fin N_seats → List (SeatPlace × AnchorVote))) where
   coins    := powCoins KCoins N_seats
   coinsPos := powCoins_pos S.kPos N_seats
   init     := fun kTuple =>
     (fun j => (S.keygen (tupleGet kTuple j)).2, fun _ => [])
   handle   := fun (sks, recs) () (j, m) =>
-    let (rj', ok) := walWrite AnchorVote.place (recs j) m
-    let recs' : Fin N_seats → List ((Nat × Nat × Nat) × AnchorVote) :=
+    let (rj', ok) := walWrite (seatPlace isCorrupt j) (recs j) m
+    let recs' : Fin N_seats → List (SeatPlace × AnchorVote) :=
       fun i => if i = j then rj' else recs i
     let resp : Option Sig := if ok then some (S.sign (sks j) m) else none
     ((sks, recs'), resp)
@@ -1140,7 +1167,7 @@ compression `RoTable`, Fiat–Shamir `RoTable`, WAL records, and `SafetyAttempt`
 def runFullSafetyGame {KCoins N_seats : Nat} {PK SK Sig Proof Q_fs : Type}
     [DecidableEq Q_fs] {R_fs M_slots SCoins : Nat} (hR_fs : 0 < R_fs)
     {DK CT Key HostAsk HostAns St_kh : Type}
-    (S : SigScheme KCoins PK SK AnchorVote Sig) (q_RO q_fs : Nat)
+    (S : SigScheme KCoins PK SK AnchorVote Sig) (isCorrupt : Fin N_seats → Bool) (q_RO q_fs : Nat)
     (H_kh : StatefulHandler (multiKemSpec M_slots SCoins DK CT Key ⊕ₒ svmHostSpec HostAsk HostAns) St_kh)
     (A : (Fin N_seats → PK) →
       OracleComp
@@ -1149,10 +1176,10 @@ def runFullSafetyGame {KCoins N_seats : Nat} {PK SK Sig Proof Q_fs : Type}
     (kTuple : Fin (powCoins KCoins N_seats))
     (auxCoin : Fin ((safetyAuxHandler (Q_fs := Q_fs) hR_fs q_RO q_fs H_kh).coins)) :
     RoTable (Dg × Dg) R256 × RoTable Q_fs R_fs ×
-      (Fin N_seats → List ((Nat × Nat × Nat) × AnchorVote)) × SafetyAttempt N_seats Sig Proof :=
+      (Fin N_seats → List (SeatPlace × AnchorVote)) × SafetyAttempt N_seats Sig Proof :=
   let pks : Fin N_seats → PK := fun j => (S.keygen (tupleGet kTuple j)).1
   let H_ro := StatefulHandler.sum (lazyRoHandler r256_pos q_RO) (lazyRoHandler hR_fs q_fs)
-  let H_sign := multiSignsOnceHandler S
+  let H_sign := multiSignsOnceHandler S isCorrupt
   let H_full := StatefulHandler.sum H_ro (StatefulHandler.sum H_sign H_kh)
   let pAux := finProdSplit auxCoin
   let st₀ := (H_ro.init pAux.1, (H_sign.init kTuple, H_kh.init pAux.2))
@@ -1164,7 +1191,7 @@ open Classical in
 noncomputable def badSafetyProb {KCoins N_seats : Nat} {PK SK Sig Proof Q_fs : Type}
     [DecidableEq Q_fs] {R_fs M_slots SCoins : Nat}
     {DK CT Key HostAsk HostAns St_kh : Type}
-    (S : SigScheme KCoins PK SK AnchorVote Sig) (quorum_k : Nat)
+    (S : SigScheme KCoins PK SK AnchorVote Sig) (isCorrupt : Fin N_seats → Bool) (quorum_k : Nat)
     (ctx : SettledBatchContext) (V : L1RbrVerifier Proof Q_fs R_fs ctx.P)
     (q_RO q_fs : Nat)
     (H_kh : StatefulHandler (multiKemSpec M_slots SCoins DK CT Key ⊕ₒ svmHostSpec HostAsk HostAns) St_kh)
@@ -1177,7 +1204,7 @@ noncomputable def badSafetyProb {KCoins N_seats : Nat} {PK SK Sig Proof Q_fs : T
   { num := countBadFin C_tot fun ω =>
       let (kTuple, auxCoin) := finProdSplit ω
       let pks := fun j => (S.keygen (tupleGet kTuple j)).1
-      let (tab_ro, tab_fs, _, out) := runFullSafetyGame V.rPos S q_RO q_fs H_kh A kTuple auxCoin
+      let (tab_ro, tab_fs, _, out) := runFullSafetyGame V.rPos S isCorrupt q_RO q_fs H_kh A kTuple auxCoin
       decide (BadSafetyProp S pks quorum_k ctx V tab_ro tab_fs out)
     den := C_tot
     denPos := Nat.mul_pos (powCoins_pos S.kPos N_seats) H_aux.coinsPos }
@@ -1191,20 +1218,20 @@ private theorem trackWalAndExtractAux_simulates {KCoins N_seats : Nat} (hN : 0 <
     (q_RO q_fs : Nat)
     (H_kh : StatefulHandler (multiKemSpec M_slots SCoins DK CT Key ⊕ₒ svmHostSpec HostAsk HostAns) St_kh) :
     let H_ro := StatefulHandler.sum (lazyRoHandler r256_pos q_RO) (lazyRoHandler hR_fs q_fs)
-    let H_sign := multiSignsOnceHandler S
+    let H_sign := multiSignsOnceHandler S isCorrupt
     let H_full := StatefulHandler.sum H_ro (StatefulHandler.sum H_sign H_kh)
     let H_aux := safetyAuxHandler (Q_fs := Q_fs) hR_fs q_RO q_fs H_kh
     ∀ (c : OracleComp
             (solanaSquaredOracleSpec Q_fs R_fs N_seats AnchorVote Sig M_slots SCoins DK CT Key HostAsk HostAns)
             (SafetyAttempt N_seats Sig Proof))
-      (recs : Fin N_seats → List ((Nat × Nat × Nat) × AnchorVote))
+      (recs : Fin N_seats → List (SeatPlace × AnchorVote))
       (stRo : LazyRoState (Dg × Dg) R256 × LazyRoState Q_fs R_fs)
       (stKh : St_kh),
-      (∀ j, WalOnePerPlace AnchorVote.place (recs j)) →
+      (∀ j, WalOnePerPlace (seatPlace isCorrupt j) (recs j)) →
       let fullRes := H_full.runFrom (stRo, ((sks, recs), stKh)) c
-      let multiRes := runMultiSignsOnce S AnchorVote.place sks H_aux recs (stRo, stKh)
+      let multiRes := runMultiSignsOnce S (seatPlace isCorrupt) sks H_aux recs (stRo, stKh)
         (trackWalAndExtractAux hN S pks isCorrupt recs (c.liftLens swapRoAndSignLens.toLens))
-      (∀ j, WalOnePerPlace AnchorVote.place (fullRes.1.2.1.2 j)) ∧
+      (∀ j, WalOnePerPlace (seatPlace isCorrupt j) (fullRes.1.2.1.2 j)) ∧
       multiRes = (fullRes.1.2.1.2,
         extractForgedFromCerts hN S pks isCorrupt fullRes.1.2.1.2 fullRes.2.cert₁ fullRes.2.cert₂) := by
   intro H_ro H_sign H_full H_aux c
@@ -1227,15 +1254,15 @@ private theorem trackWalAndExtractAux_simulates {KCoins N_seats : Nat} (hN : 0 <
         dsimp only [OracleComp.liftLens, swapRoAndSignLens, trackWalAndExtractAux,
           StatefulHandler.runFrom, H_full, StatefulHandler.sum, H_sign, multiSignsOnceHandler,
           runMultiSignsOnce]
-        let rj' := (walWrite AnchorVote.place (recs j) m).1
-        let ok := (walWrite AnchorVote.place (recs j) m).2
-        let recs' : Fin N_seats → List ((Nat × Nat × Nat) × AnchorVote) :=
+        let rj' := (walWrite (seatPlace isCorrupt j) (recs j) m).1
+        let ok := (walWrite (seatPlace isCorrupt j) (recs j) m).2
+        let recs' : Fin N_seats → List (SeatPlace × AnchorVote) :=
           fun i => if i = j then rj' else recs i
-        have hInv' : ∀ i, WalOnePerPlace AnchorVote.place (recs' i) := by
+        have hInv' : ∀ i, WalOnePerPlace (seatPlace isCorrupt i) (recs' i) := by
           intro i
           dsimp only [recs']
           by_cases hij : i = j
-          · subst hij; simp [rj', walWrite_preserves_onePerPlace AnchorVote.place (hInv i) m]
+          · subst hij; simp [rj', walWrite_preserves_onePerPlace (seatPlace isCorrupt i) (hInv i) m]
           · simp [hij, hInv i]
         exact ih (if ok then some (S.sign (sks j) m) else none) recs' stRo stKh hInv'
       | inr khDom =>
@@ -1252,7 +1279,8 @@ Over the unified 4-oracle model `RO ⊕ₒ Sign ⊕ₒ KemRelease ⊕ₒ SvmHost
 making at most `q_RO` 256-bit Random Oracle queries and `q_fs` Fiat–Shamir challenge queries,
 and any `(N_seats, f, quorum_k)` committee (`0 < N_seats`, `corruptCount ≤ f`,
 `N_seats + f < 2 * quorum_k`) whose honest seats enforce `HonestCoresC.decideSignsOnce` /
-`NodeLogSigns` write-ahead logging:
+`NodeLogSigns` write-ahead logging, and whose corrupt seats sign every vote the adversary asks of
+them, any number at one `(run, seq, round)` (`seatPlace`):
 $$\Pr[\text{BadSafety}(A)] \le \frac{q_{\mathrm{RO}}^2}{2^{256}} + q_{\mathrm{fs}} \cdot \varepsilon_{\mathrm{rbr}} + N_{\mathrm{seats}} \cdot \mathsf{Adv}^{\mathrm{EUF\text{-}CMA}}_{\mathsf{Sign}}(\mathcal{B}_{\mathrm{sign}}).$$ -/
 theorem safety_and_finality {KCoins N_seats : Nat} (hN : 0 < N_seats)
     {PK SK Sig Proof Q_fs : Type} [DecidableEq Q_fs] [DecidableEq Sig]
@@ -1277,13 +1305,13 @@ theorem safety_and_finality {KCoins N_seats : Nat} (hN : 0 < N_seats)
     let B_sign := safetyForgeryExtractor hN S isCorrupt A
     let eps_rbr : QProb := ⟨V.d_rbr, R_fs, V.rPos⟩
     QProb.le
-      (badSafetyProb S quorum_k ctx V q_RO q_fs H_kh A)
+      (badSafetyProb S isCorrupt quorum_k ctx V q_RO q_fs H_kh A)
       (QProb.add
         (QProb.add
           ⟨q_RO * q_RO, R256, r256_pos⟩
           (QProbAux.scaleNat q_fs eps_rbr))
         (QProbAux.scaleNat N_seats
-          (reducedSingleEufCmaForgeProb hN S AnchorVote.place H_aux B_sign))) := by
+          (reducedSingleEufCmaForgeProb hN S (seatPlace isCorrupt) H_aux B_sign))) := by
   classical
   intro H_aux B_sign eps_rbr
   let K_all := powCoins KCoins N_seats
@@ -1296,22 +1324,22 @@ theorem safety_and_finality {KCoins N_seats : Nat} (hN : 0 < N_seats)
   -- Pointwise decomposition: BadSafety implies Broken_RO ∨ RBR_FS ∨ MultiForged!
   let badRo : Fin C_tot → Bool := fun ω =>
     let (kTuple, auxCoin) := finProdSplit ω
-    let (tab_ro, _, _, _) := runFullSafetyGame V.rPos S q_RO q_fs H_kh A kTuple auxCoin
+    let (tab_ro, _, _, _) := runFullSafetyGame V.rPos S isCorrupt q_RO q_fs H_kh A kTuple auxCoin
     roZeroHit tab_ro || roCollision tab_ro
   let badFs : Fin C_tot → Bool := fun ω =>
     let (kTuple, auxCoin) := finProdSplit ω
-    let (_, tab_fs, _, _) := runFullSafetyGame V.rPos S q_RO q_fs H_kh A kTuple auxCoin
+    let (_, tab_fs, _, _) := runFullSafetyGame V.rPos S isCorrupt q_RO q_fs H_kh A kTuple auxCoin
     roRbrHit V.rbrBad tab_fs
   let badForge : Fin C_tot → Bool := fun ω =>
     let (kTuple, auxCoin) := finProdSplit ω
     let pks := fun j => (S.keygen (tupleGet kTuple j)).1
     let sks := fun j => (S.keygen (tupleGet kTuple j)).2
-    isMultiForged S AnchorVote.place pks
-      (runMultiSignsOnce S AnchorVote.place sks H_aux (fun _ => []) (H_aux.init auxCoin) (B_sign pks))
+    isMultiForged S (seatPlace isCorrupt) pks
+      (runMultiSignsOnce S (seatPlace isCorrupt) sks H_aux (fun _ => []) (H_aux.init auxCoin) (B_sign pks))
   have hPointwise : ∀ ω : Fin C_tot,
       let (kTuple, auxCoin) := finProdSplit ω
       let pks := fun j => (S.keygen (tupleGet kTuple j)).1
-      let (tab_ro, tab_fs, _, out) := runFullSafetyGame V.rPos S q_RO q_fs H_kh A kTuple auxCoin
+      let (tab_ro, tab_fs, _, out) := runFullSafetyGame V.rPos S isCorrupt q_RO q_fs H_kh A kTuple auxCoin
       decide (BadSafetyProp S pks quorum_k ctx V tab_ro tab_fs out) = true →
       (badRo ω || badFs ω || badForge ω) = true := by
     intro ω hBadB
@@ -1320,9 +1348,9 @@ theorem safety_and_finality {KCoins N_seats : Nat} (hN : 0 < N_seats)
     let pks := fun j => (S.keygen (tupleGet kTuple j)).1
     let sks := fun j => (S.keygen (tupleGet kTuple j)).2
     have hBad : BadSafetyProp S pks quorum_k ctx V
-        (runFullSafetyGame V.rPos S q_RO q_fs H_kh A kTuple auxCoin).1
-        (runFullSafetyGame V.rPos S q_RO q_fs H_kh A kTuple auxCoin).2.1
-        (runFullSafetyGame V.rPos S q_RO q_fs H_kh A kTuple auxCoin).2.2.2 :=
+        (runFullSafetyGame V.rPos S isCorrupt q_RO q_fs H_kh A kTuple auxCoin).1
+        (runFullSafetyGame V.rPos S isCorrupt q_RO q_fs H_kh A kTuple auxCoin).2.1
+        (runFullSafetyGame V.rPos S isCorrupt q_RO q_fs H_kh A kTuple auxCoin).2.2.2 :=
       of_decide_eq_true hBadB
     have hSim := trackWalAndExtractAux_simulates hN V.rPos S pks sks isCorrupt q_RO q_fs H_kh
       (A pks) (fun _ => [])
@@ -1335,13 +1363,13 @@ theorem safety_and_finality {KCoins N_seats : Nat} (hN : 0 < N_seats)
       have hForged := extractForgedFromCerts_isMultiForged hN S pks isCorrupt f quorum_k
         hCorrupt hQuorum _ hSim.1 _ _ hV₁ hV₂ hPl hNe
       have hForgeEq : badForge ω = true := by
-        exact (congrArg (isMultiForged S AnchorVote.place pks) hSim.2).trans hForged
+        exact (congrArg (isMultiForged S (seatPlace isCorrupt) pks) hSim.2).trans hForged
       simp [hForgeEq]
     · -- Invalid / non-conserving batch branch -> RBR_FS ∨ Broken_RO
       dsimp only at hRest
       obtain ⟨hHomed, hStIn, hRtIn, hNd, hd, he, hAcc, hNotValid⟩ := hRest
       rcases V.rbrSound _
-        (runFullSafetyGame V.rPos S q_RO q_fs H_kh A kTuple auxCoin).2.1
+        (runFullSafetyGame V.rPos S isCorrupt q_RO q_fs H_kh A kTuple auxCoin).2.1
         π _ ctx.inst postRoot nActs ds es hAcc with hRbr | hClosed
       · have hFsEq : badFs ω = true := hRbr
         simp [hFsEq]
@@ -1353,17 +1381,17 @@ theorem safety_and_finality {KCoins N_seats : Nat} (hN : 0 < N_seats)
         · exact absurd hValid hNotValid
   -- Bound Pr[BadSafety] ≤ Pr[badRo] + Pr[badFs] + Pr[badForge] on the common denominator C_tot
   have hUnionCount :
-      (badSafetyProb S quorum_k ctx V q_RO q_fs H_kh A).num ≤
+      (badSafetyProb S isCorrupt quorum_k ctx V q_RO q_fs H_kh A).num ≤
         countBadFin C_tot badRo + countBadFin C_tot badFs + countBadFin C_tot badForge := by
-    have hSub : (badSafetyProb S quorum_k ctx V q_RO q_fs H_kh A).num ≤
+    have hSub : (badSafetyProb S isCorrupt quorum_k ctx V q_RO q_fs H_kh A).num ≤
         countBadFin C_tot (fun ω => badRo ω || badFs ω || badForge ω) := by
       unfold badSafetyProb countBadFin countBad
       dsimp only [id_eq]
       apply qsum_le_qsum; intro ω
       by_cases h : decide (BadSafetyProp S (fun j => (S.keygen (tupleGet (finProdSplit ω).1 j)).1) quorum_k ctx V
-          (runFullSafetyGame V.rPos S q_RO q_fs H_kh A (finProdSplit ω).1 (finProdSplit ω).2).1
-          (runFullSafetyGame V.rPos S q_RO q_fs H_kh A (finProdSplit ω).1 (finProdSplit ω).2).2.1
-          (runFullSafetyGame V.rPos S q_RO q_fs H_kh A (finProdSplit ω).1 (finProdSplit ω).2).2.2.2) = true
+          (runFullSafetyGame V.rPos S isCorrupt q_RO q_fs H_kh A (finProdSplit ω).1 (finProdSplit ω).2).1
+          (runFullSafetyGame V.rPos S isCorrupt q_RO q_fs H_kh A (finProdSplit ω).1 (finProdSplit ω).2).2.1
+          (runFullSafetyGame V.rPos S isCorrupt q_RO q_fs H_kh A (finProdSplit ω).1 (finProdSplit ω).2).2.2.2) = true
       · rw [ite_eq_left h, ite_eq_left (hPointwise ω h)]; exact Nat.le_refl 1
       · simp [h]
     have hOr1 := countBad_or_le C_tot id (fun ω => badRo ω || badFs ω) badForge
@@ -1371,16 +1399,16 @@ theorem safety_and_finality {KCoins N_seats : Nat} (hN : 0 < N_seats)
     unfold countBadFin at hSub ⊢
     omega
   have hUnionProb :
-      QProb.le (badSafetyProb S quorum_k ctx V q_RO q_fs H_kh A)
+      QProb.le (badSafetyProb S isCorrupt quorum_k ctx V q_RO q_fs H_kh A)
         (QProb.add
           (QProb.add ⟨countBadFin C_tot badRo, C_tot, hCtotPos⟩
                      ⟨countBadFin C_tot badFs, C_tot, hCtotPos⟩)
           ⟨countBadFin C_tot badForge, C_tot, hCtotPos⟩) := by
     unfold QProb.le QProb.add
-    have hDen : (badSafetyProb S quorum_k ctx V q_RO q_fs H_kh A).den = C_tot := rfl
+    have hDen : (badSafetyProb S isCorrupt quorum_k ctx V q_RO q_fs H_kh A).den = C_tot := rfl
     rw [hDen]
     dsimp only
-    calc (badSafetyProb S quorum_k ctx V q_RO q_fs H_kh A).num * (C_tot * C_tot * C_tot)
+    calc (badSafetyProb S isCorrupt quorum_k ctx V q_RO q_fs H_kh A).num * (C_tot * C_tot * C_tot)
         ≤ (countBadFin C_tot badRo + countBadFin C_tot badFs + countBadFin C_tot badForge) *
             (C_tot * C_tot * C_tot) := Nat.mul_le_mul_right _ hUnionCount
       _ = ((countBadFin C_tot badRo * C_tot + countBadFin C_tot badFs * C_tot) * C_tot +
@@ -1398,8 +1426,8 @@ theorem safety_and_finality {KCoins N_seats : Nat} (hN : 0 < N_seats)
         (q_RO * q_RO) * ((C_ro * C_fs) * C_kh) := by
       intro kTuple
       let pks := fun j => (S.keygen (tupleGet kTuple j)).1
-      let H_sh := StatefulHandler.sum (multiSignsOnceHandler (N_seats := N_seats) S) H_kh
-      let st_sign := (multiSignsOnceHandler (N_seats := N_seats) S).init kTuple
+      let H_sh := StatefulHandler.sum (multiSignsOnceHandler (N_seats := N_seats) S isCorrupt) H_kh
+      let st_sign := (multiSignsOnceHandler (N_seats := N_seats) S isCorrupt).init kTuple
       rw [qsum_mul_prod (C_ro * C_fs) C_kh]
       have hSwap :
           qsum (C_ro * C_fs) (fun p1 => qsum C_kh (fun p2 =>
@@ -1488,8 +1516,8 @@ theorem safety_and_finality {KCoins N_seats : Nat} (hN : 0 < N_seats)
         (q_fs * V.d_rbr) * ((C_ro * C_fs) * C_kh) := by
       intro kTuple
       let pks := fun j => (S.keygen (tupleGet kTuple j)).1
-      let H_sh := StatefulHandler.sum (multiSignsOnceHandler (N_seats := N_seats) S) H_kh
-      let st_sign := (multiSignsOnceHandler (N_seats := N_seats) S).init kTuple
+      let H_sh := StatefulHandler.sum (multiSignsOnceHandler (N_seats := N_seats) S isCorrupt) H_kh
+      let st_sign := (multiSignsOnceHandler (N_seats := N_seats) S isCorrupt).init kTuple
       rw [qsum_mul_prod (C_ro * C_fs) C_kh]
       have hSw2 : ∀ (A' B' : Nat) (g : Fin A' → Fin B' → Nat),
           qsum A' (fun a => qsum B' (fun b => g a b)) =
@@ -1560,8 +1588,8 @@ theorem safety_and_finality {KCoins N_seats : Nat} (hN : 0 < N_seats)
   -- 3) Apply `eufCmaReduction_advantage_bound` to `badForge`:
   have hForgeProb :
       QProb.le ⟨countBadFin C_tot badForge, C_tot, hCtotPos⟩
-        (QProbAux.scaleNat N_seats (reducedSingleEufCmaForgeProb hN S AnchorVote.place H_aux B_sign)) :=
-    eufCmaReduction_advantage_bound hN S AnchorVote.place H_aux B_sign
+        (QProbAux.scaleNat N_seats (reducedSingleEufCmaForgeProb hN S (seatPlace isCorrupt) H_aux B_sign)) :=
+    eufCmaReduction_advantage_bound hN S (seatPlace isCorrupt) H_aux B_sign
   exact QProb.le_trans hUnionProb (QProb.add_le_add (QProb.add_le_add hRoProb hFsProb) hForgeProb)
 
 /-! ## 3. Theorem 2 — `censorship_and_exit` -/
@@ -1598,7 +1626,7 @@ theorem direct_l1_envelope_position_free (s : Scheme) (k : EpochKey)
   (assigned_entry_opens s k a r m seq hk hm).2
 
 /-- Unified settled-state holder witness covering every SolanaSquared custody class:
-untaken direct L1 log deposits, native/token/`Takes` accounts, floored `VkAccount`s, Option B
+untaken direct L1 log deposits, native/token/`Takes` accounts, `VkAccount`s that leave by a proof under their key, Option B
 `PqQuorumWallet` active-quorum and lost-device guardian-recovered smart wallets, and settled
 shielded `DRGPOOL5` notes. -/
 inductive SettledHolderWitness {M : Type} (H : Comp) (Q : Asked)
@@ -1617,16 +1645,14 @@ inductive SettledHolderWitness {M : Type} (H : Comp) (Q : Asked)
       (hTakes : Takes H Q N vault (enc k acc) (out v.escaped (slot k)) p to n)
       (hPos : 0 < n)
       (hFits : out v.escaped (slot k) + n ≤ lam acc)
-  /-- `VkAccount` with an L1-enforced `FloorHolds` policy exiting by proof (`Moves.leave`). -/
-  | flooredVkAccount (k : Key) (w : VkAccount) (com : Dg) (d0 : Word)
-      (allows : PanZk.Zkvm.SolanaSquared.Floors) (fl : PanZk.Zkvm.SolanaSquared.Digest)
+  /-- `VkAccount` leaving by a proof under its key (`Moves.leave`). Where the key has a floor, the
+  leg that proof is of is one the floor allows (`proved_exit_keeps_the_floor`). -/
+  | vkAccountByProof (k : Key) (w : VkAccount) (com : Dg) (d0 : Word)
       (hHere : (k, .vk w) ∈ s.accounts)
       (hUnshown : ∀ e ∈ v.shown, e.1 ≠ slot k)
-      (hWindow : v.lease + v.wind + 1 ≤ proofAge)
       (hSlotFits : s.slot + (v.lease + v.wind + 1) < 2 ^ 64)
       (hPos : 0 < n)
       (hMoves : d0.toInt = -(n : Int))
-      (hFloor : FloorHolds (l1Backend H Q N vault) allows fl (wide (nar w.vk)))
       (hProves : N.proves (nar w.vk)
         (exitLeg H vault (nar k) (nar w.vk) to (stand v.went (slot k) (nar w.commitment)) com d0
           (w64 w.nonce + w64 (legs v.went (slot k)))
@@ -1642,7 +1668,6 @@ inductive SettledHolderWitness {M : Type} (H : Comp) (Q : Asked)
       (hUnshown : ∀ e ∈ v.shown, e.1 ≠ slot k)
       (hStands : PanZk.Bushel.PqQuorumWallet.Stands H Q P ws (stand v.went (slot k) (nar w.commitment)))
       (hLive : ws.frozen = false)
-      (hWindow : v.lease + v.wind + 1 ≤ proofAge)
       (hSlotFits : s.slot + (v.lease + v.wind + 1) < 2 ^ 64)
       (hPos : 0 < n)
       (hMoves : d0.toInt = -(n : Int))
@@ -1671,7 +1696,6 @@ inductive SettledHolderWitness {M : Type} (H : Comp) (Q : Asked)
       (hReq : PanZk.Bushel.PqSmartWallet.standing ws.slots reqIdx = some req)
       (hAfter : PanZk.Bushel.PqQuorumWallet.Stands H Q P (PanZk.Bushel.PqQuorumWallet.finished ws req)
         (PanZk.Bushel.PqQuorumWallet.commit H P (PanZk.Bushel.PqQuorumWallet.finished ws req)))
-      (hWindow : v.lease + v.wind + 1 ≤ proofAge)
       (hSlotFits : s.slot + (v.lease + v.wind + 1) < 2 ^ 64)
       (hDelay : req.postedAt + P.delay ≤ s.slot + (v.lease + v.wind + 1))
       (hRel : PanZk.Bushel.PqSmartWallet.Formula.eval
@@ -1761,9 +1785,7 @@ theorem unilateral_l1_exit_of_not_broken {M : Type} {H : Comp} {Q : Asked}
     obtain ⟨vOut, hMvOut⟩ := ((no_permanent_lock_under_dead_committee nb hReachF now).2 hFroz hUnderF).2.2.1
       (k, acc) hHere p to n (hEscE ▸ hTakes) hPos (hEscE ▸ hFits)
     exact ⟨hPos, vF, vOut, hFroz, hStep0, Or.inl hMvOut⟩
-  | flooredVkAccount k w com d0 allows fl hHere hUnshown hWin hSlot hPos hMoves hFloor hProves hFits =>
-    have hFlOk := proved_exit_keeps_the_floor hFloor hProves
-    have _ := hFlOk
+  | vkAccountByProof k w com d0 hHere hUnshown hSlot hPos hMoves hProves hFits =>
     have hWhen : vF.settledAt ≤ now ∧ now ≤ now ∧ now ≤ now + proofAge := by
       rw [hSetE]; dsimp only [now]; omega
     have hAt : (w64 (s.slot + (v.lease + v.wind + 1))).toNat = s.slot + (now - vF.settledAt) := by
@@ -1773,7 +1795,7 @@ theorem unilateral_l1_exit_of_not_broken {M : Type} {H : Comp} {Q : Asked}
       hHere (by rw [hShE]; exact hUnshown) hWhen hAt hMoves
       (by rw [hWentE]; exact hProves) (by rw [hEscE]; exact hFits)
     exact ⟨hPos, vF, vOut, hFroz, hStep0, Or.inl hMvOut⟩
-  | optionBDeviceQuorum k w d0 P ws ap hMade hHere hUnd hUnshown hStands hLive hWin hSlot hPos hMoves hOutIn hQuo hFits =>
+  | optionBDeviceQuorum k w d0 P ws ap hMade hHere hUnd hUnshown hStands hLive hSlot hPos hMoves hOutIn hQuo hFits =>
     have hWhen : vF.settledAt ≤ now ∧ now ≤ now ∧ now ≤ now + proofAge := by
       rw [hSetE]; dsimp only [now]; omega
     have hAt : (w64 (s.slot + (v.lease + v.wind + 1))).toNat = s.slot + (now - vF.settledAt) := by
@@ -1786,7 +1808,7 @@ theorem unilateral_l1_exit_of_not_broken {M : Type} {H : Comp} {Q : Asked}
         (by rw [hWentE]; exact hOutIn) (by rw [hWentE]; exact hQuo) (by rw [hEscE]; exact hFits)
     exact ⟨hPos, vF, vOut, hFroz, hStep0, Or.inl hMvOut⟩
   | optionBGuardianRecovered k w to₀ d0 P ws reqIdx req rels ap hMade hHere hUnd hUnshown hStands hLive
-      hReq hAfter hWin hSlot hDelay hRel hOutIn₀ hPos hMoves hOutIn₁ hQuo hFits =>
+      hReq hAfter hSlot hDelay hRel hOutIn₀ hPos hMoves hOutIn₁ hQuo hFits =>
     have hWhen : vF.settledAt ≤ now ∧ now ≤ now ∧ now ≤ now + proofAge := by
       rw [hSetE]; dsimp only [now]; omega
     have hAt : (w64 (s.slot + (v.lease + v.wind + 1))).toNat = s.slot + (now - vF.settledAt) := by
@@ -2733,9 +2755,6 @@ theorem gradual_release_privacy
     let bwd (ω : Fin (C_kem * C_tail)) : Fin (C_kem * C_tail) :=
       let (wK, wT) := finProdSplit ω
       finProdJoin (permKem wK) (unmapTail wT)
-    -- Also touch `padCoupling_sampleDist_tv_zero` directly to witness `ε_zk = 0`:
-    have _hPadTv0 := (padCoupling_sampleDist_tv_zero G_pad zkProg hFixed stZk₀ S_pad
-      sec₁.zkWitness sec₂.zkWitness).1
     apply sampleDist_tv_zero_of_bijection dSim₁ dSimMid rfl fwd bwd
     · intro ω
       dsimp only [dSim₁, sealedViewDist] at ω
@@ -3193,8 +3212,6 @@ theorem gradual_release_privacy
       rw [Nat.mul_assoc, Nat.mul_comm d2 SaltCard, ← Nat.mul_assoc]
     rw [hEqL, hEqR]
     exact Nat.le_refl _
-  -- Also discharge the pre-seal exposure premise cleanly using `hk` so every hypothesis is live:
-  have _hkPos : 0 < k_thresh := hk
   exact ⟨wTail₁, wTail₂, hMain, hSingle, hTwoReal⟩
 
 /-- Pre-seal BFT share-exposure + `AmbientFlowPrivacy` composition:
@@ -3227,7 +3244,7 @@ theorem preSeal_exposure_and_ambient_flow_bound {n : Nat} {Slot Block : Type}
     hCorrupt hThresh hAgree hRule sStar (Or.inl hUnsealed)
   exact ⟨hExp.1, hExp.2, PanZk.Pool.AmbientFlowPrivacy.advantage M_cover D_flow hl⟩
 
-/-! ## 5. Inhabited 4-Seat (`f = 1`, Quorum `3`) Capstone World + Three `#tooth` Mutation Gates -/
+/-! ## 5. Inhabited 4-Seat (`f = 1`, Quorum `3`) Capstone World + Four `#tooth` Mutation Gates -/
 
 /-! ### Lazy-RO `depth = 32` Sparse Merkle State Builder for the Inhabited Capstone World -/
 
@@ -3776,7 +3793,8 @@ def capstoneSigScheme : SigScheme 2 Bool Bool AnchorVote Bool where
   sign   := fun sk m => xor sk (m.inputsRoot.a.getLsbD 0)
   verify := fun pk m sig => sig == xor pk (m.inputsRoot.a.getLsbD 0)
 
-/-- Seat `3` is corrupt (`corruptCount = 1 ≤ 1`); seats `0, 1, 2` run `HonestCoresC.decideSignsOnce`. -/
+/-- Seat `3` is corrupt (`corruptCount = 1 ≤ 1`): it signs any vote it is asked, two at one place when
+asked. Seats `0, 1, 2` run `HonestCoresC.decideSignsOnce`. -/
 def capstoneIsCorrupt : Fin 4 → Bool := fun v => v.val == 3
 
 /-- Symmetric threshold KEM (`k_thresh = 3`) over `Bool` keys (`Char2Group`). -/
@@ -3821,8 +3839,8 @@ def capstoneKemHostHandler :
 /-- Combined `(Sign ⊕ₒ SvmHost)` handler for `gradual_release_privacy`. -/
 def capstoneSignHostHandler :
     StatefulHandler (multiSignSpec 4 AnchorVote Bool ⊕ₒ svmHostSpec Nat Bool)
-      (((Fin 4 → Bool) × (Fin 4 → List ((Nat × Nat × Nat) × AnchorVote))) × Unit) :=
-  StatefulHandler.sum (multiSignsOnceHandler capstoneSigScheme) capstoneHostHandler
+      (((Fin 4 → Bool) × (Fin 4 → List (SeatPlace × AnchorVote))) × Unit) :=
+  StatefulHandler.sum (multiSignsOnceHandler capstoneSigScheme capstoneIsCorrupt) capstoneHostHandler
 
 def capstoneVaultAddr : Dg := ⟨99#64, 0#64, 0#64, 0#64⟩
 def capstoneWalletBookKey : Dg := ⟨77#64, 0#64, 0#64, 0#64⟩
@@ -4432,7 +4450,6 @@ theorem buildCapstoneRoWorld_all_invariants
       (fun _ hm => nomatch hm)
       hWalStands
       rfl
-      (by dsimp only [vM, mkCapstoneVault]; decide)
       (by dsimp only [vM, sM, mkCapstoneVault, mkCapstoneMultiState]; decide)
       (by decide)
       (by decide)
@@ -4665,8 +4682,8 @@ private theorem runHaltedOffChainGame_capstoneEnv_eq
 
 /-- Non-trivial 4-oracle adversary over `solanaSquaredOracleSpec` for Theorem 1 (`safety_and_finality`):
 queries `RO` (`2` hash queries + `1` FS challenge query), queries `Sign` (honest seat `0` signs
-`vote₀` at `(1, 10, 0)`, seat `1` signs `vote₀`, seat `3` signs `vote₀`), queries `SvmHost`, and
-attempts a forged conflicting vote `vote₁` at the same height `(1, 10, 0)`. -/
+`vote₀` at `(1, 10, 0)`, seat `1` signs `vote₀`, the corrupt seat `3` signs `vote₀` and `vote₁`),
+queries `SvmHost`, and attempts a forged conflicting vote `vote₁` at the same height `(1, 10, 0)`. -/
 def capstoneSafetyAdv (pks : Fin 4 → Bool) :
     OracleComp
       (solanaSquaredOracleSpec Nat 16 4 AnchorVote Bool 2 2 Bool Bool Bool Nat Bool)
@@ -4687,11 +4704,14 @@ def capstoneSafetyAdv (pks : Fin 4 → Bool) :
     (.inr (.inl ())) (⟨3, by decide⟩, vote₀)
   let s2₁Opt ← OracleComp.queryOne (spec := solanaSquaredOracleSpec Nat 16 4 AnchorVote Bool 2 2 Bool Bool Bool Nat Bool)
     (.inr (.inl ())) (⟨2, by decide⟩, vote₁)
+  let s3₁Opt ← OracleComp.queryOne (spec := solanaSquaredOracleSpec Nat 16 4 AnchorVote Bool 2 2 Bool Bool Bool Nat Bool)
+    (.inr (.inl ())) (⟨3, by decide⟩, vote₁)
   let cert₁ : AnchorCert 4 Bool :=
     ⟨vote₀, [(⟨0, by decide⟩, s0Opt.getD false), (⟨1, by decide⟩, s1Opt.getD false), (⟨3, by decide⟩, s3Opt.getD false)]⟩
-  -- Seat 2 signed `vote₁`, seat 3 (corrupt) signs `vote₁`, and adversary uses `pks 0` to forge seat 0's tag on `vote₁`:
+  -- Seat 2 signed `vote₁`, the corrupt seat 3 signed `vote₁` as well as `vote₀`, and the adversary
+  -- uses `pks 0` to forge seat 0's tag on `vote₁`:
   let cert₂ : AnchorCert 4 Bool :=
-    ⟨vote₁, [(⟨0, by decide⟩, !(pks ⟨0, by decide⟩)), (⟨2, by decide⟩, s2₁Opt.getD false), (⟨3, by decide⟩, !(s3Opt.getD false))]⟩
+    ⟨vote₁, [(⟨0, by decide⟩, !(pks ⟨0, by decide⟩)), (⟨2, by decide⟩, s2₁Opt.getD false), (⟨3, by decide⟩, s3₁Opt.getD false)]⟩
   return ⟨cert₁, cert₂, none⟩
 
 def capstoneSafetyBudget :
@@ -4699,14 +4719,15 @@ def capstoneSafetyBudget :
   perDom
     | .inl (.inl ())        => 2
     | .inl (.inr ())        => 1
-    | .inr (.inl ())        => 4
+    | .inr (.inl ())        => 5
     | .inr (.inr (.inl ())) => 0
     | .inr (.inr (.inr ())) => 1
-  steps := 8
+  steps := 9
 
 theorem withinBudget_capstoneSafetyAdv (pks : Fin 4 → Bool) :
     WithinBudget capstoneSafetyBudget (capstoneSafetyAdv pks) := by
   refine .query _ _ _ (by decide) (by decide) fun _ =>
+    .query _ _ _ (by decide) (by decide) fun _ =>
     .query _ _ _ (by decide) (by decide) fun _ =>
     .query _ _ _ (by decide) (by decide) fun _ =>
     .query _ _ _ (by decide) (by decide) fun _ =>
@@ -4806,12 +4827,12 @@ theorem inhabited_solanaSquared_capstone_world :
       [] [] 1#64 capstoneHashes.postRootBatch ∧
     -- 2. Theorem 1 (`safety_and_finality`) bound on the 4-seat committee:
     QProb.le
-      (badSafetyProb capstoneSigScheme 3 capstoneBatchContext (capstoneRbrVerifier id) 2 1
+      (badSafetyProb capstoneSigScheme capstoneIsCorrupt 3 capstoneBatchContext (capstoneRbrVerifier id) 2 1
         capstoneKemHostHandler capstoneSafetyAdv)
       (QProb.add
         (QProb.add ⟨2 * 2, R256, r256_pos⟩ (QProbAux.scaleNat 1 ⟨1, 16, by decide⟩))
         (QProbAux.scaleNat 4 (reducedSingleEufCmaForgeProb (by decide : 0 < 4)
-          capstoneSigScheme AnchorVote.place H_aux B_sign))) ∧
+          capstoneSigScheme (seatPlace capstoneIsCorrupt) H_aux B_sign))) ∧
     -- 3. Theorem 2 (`censorship_and_exit`) bounds + deterministic exits for Option B wallet & shielded note:
     HolderExitsWithinWindow capstoneH capstoneQ capstoneNative capstoneVaultAddr
       (mkCapstoneVault capstoneHashes.preRootMulti) capstoneRecipient 200 ∧
@@ -4907,7 +4928,7 @@ theorem inhabited_solanaSquared_capstone_world :
     hThm2OptB.1, hThm2OptB.2, hThm2Note.1, hThm2Note.2,
     hExpFlow.1, hExpFlow.2.1, ⟨wTail₁, hPrivMain, hPrivSingle⟩⟩
 
-/-! ### Three `#tooth` Mutation Necessity Gates -/
+/-! ### Four `#tooth` Mutation Necessity Gates -/
 
 /-- Mutated committee signing handler that replays `WriteThenSign` across restarts/forks without
 checking whether a conflicting digest was already signed at `(run, seq, round)`. -/
@@ -4970,6 +4991,47 @@ def runVolatileReplaySign {KCoins N_seats : Nat} {PK SK Msg Sig α : Type}
       (by decide)]
     decide
   exact ⟨hRefuse, by decide⟩
+
+/-- **Mutation Gate 1b (`tooth_quorum_bound_is_needed`):**
+With two corrupt seats of four and quorum `3`, `N_seats + f = 2 * quorum_k`: one short of the bound
+`safety_and_finality` asks. The game's own signing handler (`multiSignsOnceHandler`) then gives two
+conflicting quorum certificates at one place for every choice of keys. The honest seats `0` and `1`
+each sign one vote and hold one entry; the corrupt seats `2` and `3` sign both votes; every
+signature in both certificates is one its seat's log holds, so nothing was forged. -/
+#tooth tooth_quorum_bound_is_needed :
+    let twoCorrupt : Fin 4 → Bool := fun v => decide (2 ≤ v.val)
+    let vote₁ : AnchorVote := ⟨1, 7, 0, ⟨0#64, 0#64, 0#64, 0#64⟩, Dg.zero⟩
+    let vote₂ : AnchorVote := ⟨1, 7, 0, ⟨1#64, 0#64, 0#64, 0#64⟩, Dg.zero⟩
+    let adv : OracleComp (multiSignSpec 4 AnchorVote Bool) (AnchorCert 4 Bool × AnchorCert 4 Bool) := do
+      let s0 ← OracleComp.queryOne (spec := multiSignSpec 4 AnchorVote Bool) () (⟨0, by decide⟩, vote₁)
+      let s1 ← OracleComp.queryOne (spec := multiSignSpec 4 AnchorVote Bool) () (⟨1, by decide⟩, vote₂)
+      let s2a ← OracleComp.queryOne (spec := multiSignSpec 4 AnchorVote Bool) () (⟨2, by decide⟩, vote₁)
+      let s2b ← OracleComp.queryOne (spec := multiSignSpec 4 AnchorVote Bool) () (⟨2, by decide⟩, vote₂)
+      let s3a ← OracleComp.queryOne (spec := multiSignSpec 4 AnchorVote Bool) () (⟨3, by decide⟩, vote₁)
+      let s3b ← OracleComp.queryOne (spec := multiSignSpec 4 AnchorVote Bool) () (⟨3, by decide⟩, vote₂)
+      let c₁ : AnchorCert 4 Bool :=
+        ⟨vote₁, [(⟨0, by decide⟩, s0.getD false), (⟨2, by decide⟩, s2a.getD false), (⟨3, by decide⟩, s3a.getD false)]⟩
+      let c₂ : AnchorCert 4 Bool :=
+        ⟨vote₂, [(⟨1, by decide⟩, s1.getD false), (⟨2, by decide⟩, s2b.getD false), (⟨3, by decide⟩, s3b.getD false)]⟩
+      return (c₁, c₂)
+    countBadFin 4 twoCorrupt = 2 ∧
+    4 + 2 = 2 * 3 ∧
+    (∀ kTuple : Fin (powCoins 2 4),
+      let pks := fun j => (capstoneSigScheme.keygen (tupleGet kTuple j)).1
+      let sks := fun j => (capstoneSigScheme.keygen (tupleGet kTuple j)).2
+      let ((_, recs), (c₁, c₂)) :=
+        (multiSignsOnceHandler (N_seats := 4) capstoneSigScheme twoCorrupt).runFrom (sks, fun _ => []) adv
+      verifyAnchorCert capstoneSigScheme pks 3 c₁ = true ∧
+      verifyAnchorCert capstoneSigScheme pks 3 c₂ = true ∧
+      c₁.vote.place = c₂.vote.place ∧
+      c₁.vote ≠ c₂.vote ∧
+      (∀ p ∈ c₁.sigs,
+        isMultiForged capstoneSigScheme (seatPlace twoCorrupt) pks (recs, (p.1, c₁.vote, p.2)) = false) ∧
+      (∀ p ∈ c₂.sigs,
+        isMultiForged capstoneSigScheme (seatPlace twoCorrupt) pks (recs, (p.1, c₂.vote, p.2)) = false) ∧
+      (recs ⟨0, by decide⟩).length = 1 ∧
+      (recs ⟨1, by decide⟩).length = 1) := by
+  decide
 
 /-- Mutated KEM release game permitting threshold share reconstruction (`dk` recovery) *before*
 anchor commit / challenge seal! -/
@@ -5081,6 +5143,8 @@ end PanZk.Zkvm.SolanaSquaredSecurityCapstone
   PanZk.Zkvm.SolanaSquaredSecurityCapstone.walWrite_singleton_onePerPlace
   PanZk.Zkvm.SolanaSquaredSecurityCapstone.walWrite_preserves_onePerPlace
   PanZk.Zkvm.SolanaSquaredSecurityCapstone.walOnePerPlace_no_conflict
+  PanZk.Zkvm.SolanaSquaredSecurityCapstone.seatPlace_honest_same
+  PanZk.Zkvm.SolanaSquaredSecurityCapstone.seatPlace_corrupt_inj
   PanZk.Zkvm.SolanaSquaredSecurityCapstone.quorum_intersection_honest_seat
   PanZk.Zkvm.SolanaSquaredSecurityCapstone.extractForgedFromCerts_isMultiForged
   PanZk.Zkvm.SolanaSquaredSecurityCapstone.closedStep_imp_validConservingBatch_or_broken
@@ -5100,5 +5164,6 @@ end PanZk.Zkvm.SolanaSquaredSecurityCapstone
   PanZk.Zkvm.SolanaSquaredSecurityCapstone.withinBudget_capstonePrivacyAdv
   PanZk.Zkvm.SolanaSquaredSecurityCapstone.inhabited_solanaSquared_capstone_world
   PanZk.Zkvm.SolanaSquaredSecurityCapstone.tooth_without_signsOnce_zero_forgery_equivocation
+  PanZk.Zkvm.SolanaSquaredSecurityCapstone.tooth_quorum_bound_is_needed
   PanZk.Zkvm.SolanaSquaredSecurityCapstone.tooth_premature_kemRelease_breaks_privacy
   PanZk.Zkvm.SolanaSquaredSecurityCapstone.tooth_omitted_direct_l1_exit_breaks_censorship
