@@ -17,18 +17,24 @@ async function visit(name, viewport) {
   page.on("pageerror", e => errors.push(String(e)));
   page.on("console", m => { if (m.type() === "error" && !m.location().url.includes("solana.com")) errors.push(m.text() + " " + m.location().url); });
   const panel = title => page.getByRole("region", { name: title, exact: true });
-  const go = async (hash, heading) => { await page.goto(at + "/#/" + hash); await page.getByRole("heading", { name: heading, exact: true }).waitFor(); };
+  const go = async (hash, heading) => { await page.goto(at + "/#/" + hash); await page.getByRole("heading", { level: 1, name: heading, exact: true }).waitFor(); };
   const fits = async what => { assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), what + " is wider than the screen"); if (shots) await page.screenshot({ path: join(shots, `${what}-${name}.png`), fullPage: true }); };
-  const search = async text => { const box = page.getByRole("search").getByRole("textbox"); await box.fill(text); await box.press("Enter"); };
+  const search = async text => {
+    const box = page.getByRole("search").getByRole("textbox");
+    if (!await box.isVisible()) await page.getByRole("button", { name: "Search the network" }).click();
+    await box.fill(text);
+    await box.press("Enter");
+  };
 
   const home = await read(""), settled = home.newest.find(b => b.settled && b.did.exits && b.did.payments) ?? home.newest.find(b => b.settled), b = await read("/batch/" + settled.seq);
-  await go("ledger", "Explorer");
+  await go("network/batches", "Batches");
   await page.locator(".batches tbody tr").first().waitFor();
   assert.ok(await page.locator(".batches tbody tr").count() >= home.newest.length);
   if (home.newest.at(-1).seq > 0) { const n = await page.locator(".batches tbody tr").count(); await page.getByRole("button", { name: "Show older batches" }).click(); await page.waitForFunction(n => document.querySelectorAll(".batches tbody tr").length > n, n); }
   await fits("batches");
 
   await search(String(b.seq));
+  await page.waitForURL(at + "/#/network/batch/" + b.seq);
   await page.getByRole("heading", { name: "Batch " + b.seq.toLocaleString("en-US"), exact: true }).waitFor();
   await page.getByText("Your browser checked its signatures and all").waitFor();
   // Solana's own answer, and not the index's.
@@ -37,36 +43,53 @@ async function visit(name, viewport) {
   if (b.solana.length > 1) { await panel("How it settled").getByText(/^All .* on Solana$/).click(); assert.equal(await panel("How it settled").locator("tbody tr").count(), b.solana.length); }
   say(`${name}: batch ${b.seq}, checked here and by Solana's own answer`);
 
-  const digest = await page.locator('a[href^="#/ledger/tx/"]').first().getAttribute("href", { timeout: 2_000 }).catch(() => null);
+  const digest = await page.locator('a[href^="#/network/tx/"]').first().getAttribute("href", { timeout: 2_000 }).catch(() => null);
   if (digest) {
     await search(digest.split("/").at(-1));
+    await page.waitForURL(at + "/" + digest);
     await page.getByRole("heading", { name: "Transaction", exact: true }).waitFor(); await panel("What it did").waitFor(); await fits("transaction");
-    await panel("What it did").locator('a[href^="#/ledger/account/"]').first().click();
-    await page.getByRole("heading", { name: "Account", exact: true }).waitFor(); await panel("History").locator("tbody tr").first().waitFor();
-    await panel("Balance").getByText("Your browser checked this").waitFor(); await panel("Where it lives").getByText("On Solana").waitFor(); await fits("account");
+    await panel("What it did").locator('a[href^="#/network/account/"]').first().click();
+    await panel("History").locator("tbody tr").first().waitFor();
+    await panel("Balance").getByText("Your browser checked this").waitFor(); await panel("Where it lives").getByText("On Solana", { exact: true }).waitFor(); await fits("account");
     say(name + ": a transaction by its digest, and the account it moved");
   }
   await search(b.settled.signature);
   await page.getByRole("search").getByText("That is a transaction on Solana").waitFor();
-  await search("no such thing!"); await page.getByText("Enter a batch number, an address, or a transaction").waitFor();
+  await search("no such thing!"); await page.getByRole("search").getByText(/No match|Object names unavailable/).waitFor();
   await search("99999999"); await page.getByText("There is no batch 99999999 yet.").waitFor();
   say(name + ": a transaction on Solana, and searches that find nothing");
 
   // A page that is only open asks for nothing but its look every quarter of a minute, and keeps what it shows, so that a visitor can select it.
-  for (const [hash, row] of [["ledger", ".batches tbody tr"], ["ledger/" + b.seq, ".stages li"], ["ledger/vault", ".rights dd"]]) {
+  for (const [hash, row, endpoint] of [
+    ["network/batches", ".batches tbody tr", ""],
+    ["network/batch/" + b.seq, ".stages li", "/batch/" + b.seq],
+    ["network/vault", ".rights dd", "/vault"],
+  ]) {
     await page.goto(at + "/#/" + hash); const first = await page.locator(row).first().elementHandle(), moved = async () => { const s = await (await fetch(at + "/node/status")).json(); return s.ok.certified_seq + "/" + s.ok.vault.seq; };
     await page.waitForTimeout(3_000);
-    const was = await moved(), told = JSON.stringify(await read(hash === "ledger" ? "" : hash.slice(6).replace(/^\/(\d)/, "/batch/$1"))); let asks = 0; const count = q => { if (q.url().includes("/explore")) asks++; }; page.on("request", count);
+    const was = await moved(), told = JSON.stringify(await read(endpoint)); let asks = 0; const count = q => { if (q.url().includes("/explore")) asks++; }; page.on("request", count);
     await page.waitForTimeout(20_000); page.off("request", count);
     if (was === await moved()) assert.ok(asks <= 2, `${hash}: ${asks} questions in 20 s with nothing new`); else say(`${name}: ${hash} moved meanwhile`);
-    if (told === JSON.stringify(await read(hash === "ledger" ? "" : hash.slice(6).replace(/^\/(\d)/, "/batch/$1")))) assert.ok(await first.evaluate(e => e.isConnected), hash + ": what was shown is still the same row");
+    if (told === JSON.stringify(await read(endpoint))) assert.ok(await first.evaluate(e => e.isConnected), hash + ": what was shown is still the same row");
   }
   say(name + ": an idle page keeps still");
 
-  await go("ledger/moves", "Explorer"); await page.getByRole("region", { name: "Deposits and withdrawals" }).locator("tbody tr").first().waitFor(); await fits("moves");
-  await go("ledger/vault", "Explorer"); await panel("If the network stops").getByText("Freeze the vault").waitFor(); await fits("vault");
-  assert.deepEqual(errors, [], "nothing on the console");
+  await go("network/moves", "Transfers"); await page.getByRole("region", { name: "Deposits and withdrawals" }).locator("tbody tr").first().waitFor(); await fits("moves");
+  await go("network/vault", "Vault"); await panel("If the network stops").getByText("Freeze the vault").waitFor(); await fits("vault");
   say(name + ": deposits, payouts and the vault");
+
+  // An address from the public index and a global search open the same object.
+  await go("network/accounts", "Accounts");
+  await page.locator(".object-list").or(page.getByText(/No matching accounts|Missing object data/)).first().waitFor();
+  const object = page.locator('.object-list a[href^="#/markets/"], .object-list a[href^="#/apps/"]').first();
+  if (await object.count()) {
+    const href = await object.getAttribute("href"), address = href.split("/").at(-1);
+    await search(address);
+    await page.waitForURL(at + "/" + href);
+    await page.locator(`.address-line button[title="${address}"]`).waitFor();
+    await fits("object");
+  }
+  assert.deepEqual(errors, [], "nothing on the console");
 }
 
 try { await Promise.all([visit("desktop", { width: 1280, height: 800 }), visit("phone", { width: 390, height: 820 })]); say("good"); } finally { await browser.close(); }

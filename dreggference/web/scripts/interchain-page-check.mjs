@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// `#/interchain` in a browser, with no node behind it: both chains, the three lenses, both themes, a phone's width, and what is refused when a byte or a leg is changed.
+// `#/markets/interchain` in a browser, with no node behind it: both chains, local proof and API disclosures, both themes, a phone's width, and what is refused when a byte or a leg is changed.
 //   npm run build && node scripts/interchain-page-check.mjs [<directory for pictures>]
 // Playwright is where $PLAYWRIGHT names it (its index.mjs), or installed. $DIST is another build than dist/.
 import { createServer } from "node:http";
@@ -26,34 +26,49 @@ async function chain(id, symbol) {
   page.on("console", m => { if (m.type() === "error") errors.push(`${id}: ${m.text()}`); });
   page.on("pageerror", e => errors.push(`${id}: ${e.message}`));
   await page.route(u => u.origin !== origin, r => r.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ error: "no node in this check" }) }));
-  await page.goto(`${origin}/#/interchain/${id}`);
+  await page.goto(`${origin}/#/markets/interchain/${id}`);
+  await page.waitForSelector('[data-testid="ia-hops"]');
+  const snapshot = page.getByRole("region", { name: id === "base" ? "ETH on Uniswap" : "NVDA on Chainlink" });
+  const pending = /Pending/.test(await snapshot.innerText());
+  check(`${id}: the first view shows a dated price without a simulated trade`,
+    /\$[1-9][\d,.]+/.test(await snapshot.innerText()) && /UTC/.test(await snapshot.innerText()) &&
+    !(await page.locator('[data-testid="ia-flow"], [data-testid="evm-onboarding-card"]').count()));
+  await page.getByRole("button", { name: "Run simulation" }).click();
   await page.waitForSelector('[data-testid="ia-flow"]');
   const verdict = page.locator('[data-testid="ia-verdict"]:visible').first(), code = () => verdict.getAttribute("data-code"), state = () => page.locator('[data-testid="ia-state"]:visible').first().innerText();
-  const lens = name => page.locator(".df-lens button", { hasText: name }).click(), theme = t => page.locator(".df-theme select").selectOption(t), group = name => page.locator('[aria-label="What to change"] button', { hasText: name }).click();
+  const disclose = name => page.locator("main summary", { hasText: name }).click();
+  const group = name => page.locator('[aria-label="What to change"] button', { hasText: name }).click();
   const sums = async () => page.locator('[data-testid="ia-flow"] tfoot td.n').allInnerTexts(), shot = n => SHOTS && page.screenshot({ path: `${SHOTS}${id}-${n}.png`, fullPage: true });
   const wide = () => page.evaluate(() => document.documentElement.scrollWidth - innerWidth);
 
-  check(`${id}: the page is there, of its surface`, (await page.locator("main h1").innerText()) === "Interchain" && (await page.locator("header.top nav a[aria-current=page]").innerText()) === "Trade & Cash" && /Interchain/.test(await page.title()));
+  check(`${id}: canonical chain page under Markets`,
+    (await page.locator("main h1").innerText()) === (id === "base" ? "Base" : "Robinhood Chain") &&
+    await page.locator('main a[href="#/markets/interchain"]').isVisible() &&
+    await page.locator(`main a[href="#/markets/interchain/${id}"][aria-current=page]`).isVisible());
   check(`${id}: the transaction holds, and every sum is nothing`, (await code()) === "ok" && (await sums()).length > 1 && (await sums()).every(s => s === "0"), `${await code()} ${await sums()}`);
   const hops = page.locator('[data-testid="ia-hops"] > li');
   check(`${id}: every step from the beacon block holds`, (await hops.count()) >= 7 && (await page.locator('[data-testid="ia-hops"] > li[data-is=holds]').count()) === (await hops.count()));
-  check(`${id}: a price from the chain`, /\$[1-9][\d,.]+/.test(await page.locator(".bn-plate", { hasText: id === "base" ? "ETH, Uniswap" : "NVDA, Chainlink" }).innerText()));
   await page.locator(`input[aria-label="${id === "base" ? "Lots" : "NVDA"}"]`).focus();
   const flow = () => page.locator('[data-testid="ia-flow"]').innerText(), was = await flow();
   for (let k = 0; k < 6; k++) await page.keyboard.press("ArrowRight");
   check(`${id}: another size is another transaction, which holds`, (await flow()) !== was && (await code()) === "ok" && (await sums()).every(s => s === "0"));
+  const amount = await flow();
   for (const t of ["light", "dark"]) {
-    await theme(t);
-    for (const [name, short] of [["Trade", "trade"], ["Verify / Math", "verify"], ["Wire / Agent", "wire"]]) {
-      await lens(name);
-      check(`${id}, ${t}, ${name}: holds`, (await code()) === "ok" && (await wide()) <= 0, `${await code()}, ${await wide()} px too wide`);
+    await page.emulateMedia({ colorScheme: t });
+    for (const [name, short] of [["Proof rules for this block", "rules"], ["Proofs and limits of the simulation", "verify"], ["Transaction data and local API", "api"]]) {
+      await disclose(name);
+      const inside = page.locator("main details[open]").filter({ has: page.locator("summary", { hasText: name }) });
+      const source = short === "api" ? inside.locator("[data-intent]") : inside.locator('a[href*=".lean"]').first();
+      check(`${id}, ${t}, ${name}: controls remain local to the simulation`,
+        await source.isVisible() && (await flow()) === amount && (await code()) === "ok" && (await wide()) <= 0);
       await shot(`${short}-${t}`);
+      await disclose(name);
     }
   }
   const hook = page.locator("[data-intent]"), schema = JSON.parse(await hook.getAttribute("data-intent-schema"));
   check(`${id}: an intent with its schema`, schema.required.includes("chain") && schema.properties.chain.const === id);
 
-  await lens("Verify / Math");
+  await disclose("Test a changed transaction");
   const before = (await page.locator('[data-testid="ia-verdict"] .mono').first().innerText());
   for (const [where, part, byte, want] of [["L1", "beacon", 3, /^BeaconRootMismatch$/], ["L1", id === "base" ? "output" : "assertion.state", 40, id === "base" ? /^EvmOutputRootMismatch$/ : /^OrbitConfirmDataMismatch$/], ["L1", "l2.from[0]", 9, /^MptNodeHashMismatch$/], ["L1", "header[0]", 0, /^RlpNonCanonical$/],
     ["zkSVM", "svm", 40, /^AtomicFlow|^SvmWrite/], ["zkEVM", "evm", 100, /^EvmStateRoot/], ["pool", "pool", 170, /^PoolCommitment/], ["Market", "venue", 137, /^Venue/], ["Intent", "signature", 5, /^IntentSignature/]]) {
@@ -82,20 +97,39 @@ async function chain(id, symbol) {
     await back.getByRole("button").last().click();
     check("base: a changed path pays nobody", /refuse/.test(await back.innerText()));
   } else {
-    const only = page.locator("input[type=checkbox]"), pending = /Pending/i.test(await page.locator(".bn-plate", { hasText: "On Ethereum" }).innerText());
+    const only = page.getByRole("checkbox", { name: "Require a confirmed assertion" });
     await only.check(); check(`robinhood: only a confirmed assertion, and this one is ${pending ? "pending" : "confirmed"}`, (await code()) === (pending ? "OrbitAssertionUnconfirmed" : "ok"), await code());
   }
-  await page.setViewportSize({ width: 390, height: 844 }); await lens(/^Trade$/);
+  await disclose("Test a changed transaction");
+  await page.setViewportSize({ width: 390, height: 844 });
   check(`${id}: a phone's width`, (await wide()) <= 0, `${await wide()} px too wide`); await shot("phone");
+  const readable = await page.locator('[data-testid="ia-flow"]').evaluate(table =>
+    [...table.tBodies[0].rows].every(row => row.cells[0].clientHeight < 3 * parseFloat(getComputedStyle(row.cells[0]).lineHeight) &&
+      [...row.cells].slice(1).every((cell, i) => !cell.clientWidth || getComputedStyle(cell, "::before").content.includes(table.tHead.rows[0].cells[i + 1].innerText))));
+  check(`${id}: each phone transfer keeps its leg readable and names each visible asset`, readable);
+  await page.getByRole("button", { name: "Close simulation" }).click();
+  check(`${id}: closing the simulation restores the price`, await snapshot.isVisible() && !await page.locator('[data-testid="ia-flow"]').count());
   await context.close();
 }
 try {
   await Promise.all([chain("base", "WETH"), chain("robinhood", "NVDA")]);
   const page = await browser.newPage(); await page.route(u => u.origin !== origin, r => r.fulfill({ status: 200, contentType: "application/json", body: '{"error":"no node"}' }));
-  await page.goto(origin + "/"); await page.locator('main a[href="#/interchain"]').click(); await page.waitForSelector('[data-testid="ia-flow"]');
-  check("Trade & Cash leads here", (await page.locator("main h1").innerText()) === "Interchain");
-  await page.getByRole("button", { name: "Robinhood Chain (4663)" }).click();
-  check("and one chain leads to the other", (await page.locator(".bn-plate", { hasText: "NVDA, Chainlink" }).count()) === 1);
+  await page.goto(origin + "/#/markets/interchain");
+  const prices = page.getByRole("region", { name: "Recorded prices" });
+  await prices.waitFor();
+  check("Market index lists both captures, without a simulated order or wallet", await prices.locator("tbody tr").count() === 2 &&
+    await page.locator('main a[href="#/markets"]').isVisible() && !(await page.locator('[data-testid="ia-flow"], [data-testid="evm-onboarding-card"]').count()));
+  await prices.getByRole("link", { name: "Base" }).click();
+  await page.getByRole("heading", { name: "ETH on Uniswap" }).waitFor();
+  check("The Base row opens its block", page.url().endsWith("#/markets/interchain/base"));
+  await page.locator(".ia-chains").getByRole("link", { name: "Robinhood Chain" }).click();
+  await page.getByRole("heading", { name: "NVDA on Chainlink" }).waitFor();
+  check("The chain switch updates the URL", page.url().endsWith("#/markets/interchain/robinhood"));
+  await page.locator('main a[href="#/markets/interchain"]').click();
+  await prices.waitFor();
+  await page.locator("summary", { hasText: "Ethereum escrow preview" }).click();
+  await page.locator('[data-testid="evm-onboarding-card"]').waitFor();
+  check("Escrow preview opens only on request", await prices.isVisible());
 } finally { await browser.close(); server.close(); }
 check("no error in the console", errors.length === 0, errors.slice(0, 5).join(" | "));
 console.log(failed ? `${failed} of ${checks} failed` : `all ${checks} hold`);

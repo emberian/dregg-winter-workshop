@@ -43,11 +43,18 @@ async function person(who, at, phone = false) {
   });
   // Where notes hold the money, the page of the markets makes the public account and puts test money into it.
   const opens = async () => {
-    await go("");
-    const here = page.locator(".card").getByRole("button", { name: "Open an account", exact: true }), wallet = page.getByRole("button", { name: "Open wallet", exact: true });
-    await here.or(wallet).first().waitFor();
-    if (await here.count()) { await press("Open an account"); await press("Open an account here"); return shows(page.locator(".balance"), "an account"); }
-    await go("markets"); await press("Get test money"); await shows(page.getByText("3 SOL", { exact: true }), "test money");
+    await go("you");
+    const wallet = page.locator("header.top").getByRole("button", { name: "Open wallet", exact: true });
+    await page.getByRole("button", { name: "Open an account here", exact: true }).waitFor();
+    if (!await wallet.count()) {
+      await press("Open an account here");
+      return shows(page.locator(".balance"), "an account");
+    }
+    await go("markets");
+    await page.locator('.object-list a[href^="#/markets/hall/"]').first().click();
+    const account = page.getByRole("region", { name: "Your account", exact: true });
+    await press("Get test money", account);
+    await shows(account.getByText("3 SOL", { exact: true }), "test money");
   };
   return { who, page, sent, press, go, shot, shows, opens };
 }
@@ -64,13 +71,13 @@ try {
   await Promise.all([ana.opens(), ben.opens()]);
   step("ana and ben have accounts");
 
-  await ana.go("names");
+  await ana.go("apps/names");
   await ana.page.locator("section[aria-label=\"Take a name\"] input").first().fill(name); await ana.press("Take it");
   await ana.shows(ana.page.getByText("It is yours."), "her name"); await ana.shot("1-has-a-name");
   step(`ana is @${name}`);
 
   // --- Looking her up ---
-  await eve.go("names");
+  await eve.go("apps/names");
   const ask = async (u, who) => { await u.page.locator("section[aria-label=\"Look somebody up\"] input").first().fill("@" + who); await u.press("Look it up"); await u.shows(u.page.locator(".answer"), "an answer"); return looks(u); };
   await ask(eve, name); await eve.shows(eve.page.locator(".somebody strong", { hasText: "@" + name }), "ana"); await eve.shot("1-finds-ana");
   // The same requests, for a name that is there and for one that is not.
@@ -79,11 +86,11 @@ try {
   assert.deepEqual(there, gone, "the node cannot tell the two look-ups apart");
   nowhere(eve, [name, other]);
   step("eve looked two names up, and the node was asked the same both times:\n" + there.map(r => "             " + r.join("  ")).join("\n"));
-  await ben.go("names"); await ask(ben, name); await ben.page.getByLabel("Save as").fill("Ana K"); await ben.press("Save");
+  await ben.go("apps/names"); await ask(ben, name); await ben.page.getByLabel("Save as").fill("Ana K"); await ben.press("Save");
   await ben.shows(ben.page.getByText("Saved as Ana K"), "her in his book"); await ben.shot("1-saved-ana");
 
   // --- A piece ---
-  await ben.go("studio"); await until("a picture", async () => await ben.page.locator(".kinds canvas").count() === 3);
+  await ben.go("apps/studio"); await ben.press("Draw a piece"); await until("a picture", async () => await ben.page.locator(".kinds canvas").count() === 3);
   await ben.press("Bloom"); await ben.press("Reef"); await ben.page.getByRole("slider").fill("9");
   await ben.page.getByLabel(/^Keep the picture private/).check();
   await ben.press("Show the seed");
@@ -102,7 +109,7 @@ try {
   await ben.page.getByRole("link", { name: "See its page" }).click(); await ben.shows(ben.page.locator(".piece"), "his piece's page");
   await until("the picture", async () => alike(await ben.page.locator(".piece canvas").evaluate(pixels), drawn));
   const number = /studio\/(\d+)$/.exec(ben.page.url())[1];
-  assert.match(link, new RegExp(`#/studio/${number}/[0-9a-f]{8}$`));
+  assert.match(link, new RegExp(`#/apps/studio/${number}/[0-9a-f]{8}$`));
   await ben.press("Check the proof"); await ben.shows(ben.page.getByRole("heading", { name: "The proof holds" }), "the proof");
   step(`piece ${number}: ` + await ben.page.locator(".proof h2 + p").innerText());
 
@@ -124,10 +131,10 @@ try {
   // --- To ana, by her name ---
   await ben.page.getByLabel("To", { exact: true }).fill("@" + name); await ben.press("Look it up"); await ben.press(`Give it to @${name}`);
   await until("the piece to be hers", async () => await ben.page.getByText("Kept private").count()); await ben.shot("5-gave-it");
-  await ana.go("studio/" + number); await until("ana's picture", async () => await ana.page.locator("canvas").count() && alike(await ana.page.locator("canvas").first().evaluate(pixels), drawn)); await ana.shot("2-has-the-piece");
+  await ana.go("apps/studio/" + number); await until("ana's picture", async () => await ana.page.locator("canvas").count() && alike(await ana.page.locator("canvas").first().evaluate(pixels), drawn)); await ana.shot("2-has-the-piece");
   nowhere(ben, [seed, name]);
   step(`ana has piece ${number}, and sees the picture that ben drew`);
-  await ana.go("studio"); await ana.shows(ana.page.locator(".wall li"), "the wall"); await ana.shot("3-studio");
+  await ana.go("apps/studio"); await ana.shows(ana.page.locator(".wall li"), "the wall"); await ana.shot("3-studio");
   assert.deepEqual(errors.filter(e => !/WebSocket.*response code: 429|status of 400|WebGPU|powerPreference/.test(e)), [], "no error in any console");
   step("done");
 } catch (e) {

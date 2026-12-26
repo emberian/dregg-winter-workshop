@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// The page "Layers" as a visitor uses it, in Chromium, against a network that runs the demonstration (`solana-squared localnet up --layers`) with the built app in front of it:
+// The child ledger and interchain demonstrations as a visitor uses them, in Chromium, against a network that runs the demonstration (`solana-squared localnet up --layers`) with the built app in front of it:
 //   node scripts/layers-check.mjs http://127.0.0.1:8080 [directory for screenshots]
 import { join } from "node:path";
 const { chromium } = await import(process.env.PLAYWRIGHT ?? "playwright");
@@ -17,7 +17,8 @@ const sees = (p, text) => p.getByText(text).first().waitFor({ timeout: 90_000 })
 const shot = async name => { if (shots) await page.screenshot({ path: join(shots, name + ".png"), fullPage: true }); };
 
 try {
-  await page.goto(at + "/#/layers");
+  await page.goto(at + "/#/apps");
+  await page.locator('.object-list a[href^="#/apps/child/"]').first().click();
   const trip = panel("A counter that travels");
   await press(trip, "Send a counter from Solana");
   await sees(trip, "Made on Solana, counted to 3 there"); say("the counter is on Solana²");
@@ -59,7 +60,9 @@ try {
     }
   }
 
-  const order = panel("An order");
+  await page.getByRole("link", { name: "Try an order from Ethereum" }).click();
+  const order = panel("Order from Ethereum");
+  await order.getByLabel(/^Deposit/).fill("0.05");
   await press(order, "Make an order");
   await press(order, "Record that it expired");
   await sees(order, "Expire: refused by the vault program");

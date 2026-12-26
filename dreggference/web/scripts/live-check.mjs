@@ -88,8 +88,12 @@ try {
       return text;
     };
     const shot = async name => { if (shots) await page.screenshot({ path: join(shots, `${who}-${name}.png`), fullPage: true }); };
+    const venue = async kind => {
+      await go("markets", "Markets");
+      await page.locator(`main a[href^="#/markets/${kind}/"]`).first().click();
+    };
     const notes = async (...want) => until(who + "'s notes " + want, async () => { const l = await panel("Your notes").locator("li:not([data-spent]) strong").allInnerTexts(); return want.every(w => l.includes(w)) && l; });
-    return { who, page, context, go, panel, press, said, shot, notes, wallet: inWallet(page, context), choose: name => press(name, page.getByRole("group", { name: "What to do" })) };
+    return { who, page, context, go, venue, panel, press, said, shot, notes, wallet: inWallet(page, context) };
   }
 
   /** What a wallet asks before it signs says `like`. The one in the page asks nothing: what the user pressed there is their answer. */
@@ -101,9 +105,9 @@ try {
     const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
     await context.addInitScript(node => { localStorage.setItem("solana2/node", localStorage.getItem("solana2/node") ?? node); }, who === "ana" ? PROXY : NODE);
     const u = { ...await user(who, context, () => async () => ""), asks: false };
-    await u.go("", "Trade & Cash");
-    await u.page.getByRole("heading", { level: 2, name: "Swap in private" }).waitFor();
-    await u.press("Open wallet");
+    await u.page.goto(SITE + "/#/you/notes");
+    await u.panel("Manage private notes").waitFor();
+    await u.press("Open wallet", u.page.locator("header.top"));
     await u.page.getByRole("link", { name: /^Your wallet/ }).waitFor();
     return u;
   }
@@ -133,9 +137,9 @@ try {
     await own.getByRole("button", { name: "Connect" }).click();
     await inWindow("Pin this network", "Pin it");
     const u = { ...await user(who, context, () => inWindow), asks: true };
-    await u.go("", "Trade & Cash");
-    await u.page.getByRole("heading", { level: 2, name: "Swap in private" }).waitFor();
-    await u.press("Open wallet");
+    await u.page.goto(SITE + "/#/you/notes");
+    await u.panel("Manage private notes").waitFor();
+    await u.press("Open wallet", u.page.locator("header.top"));
     await u.wallet("Connect", "Allow");
     assert.equal(await u.page.evaluate(() => localStorage.getItem("solana2-cipherclerk/2/vault")), null, "the wallet in the page steps aside");
     return u;
@@ -143,10 +147,11 @@ try {
 
   /** Swap `give` SOL of a shielded note: for this wallet, or for the one at the address `pay`. */
   async function swaps(u, give, pay, asks) {
-    await u.choose("Swap");
-    await u.page.getByLabel("Give").fill(give);
-    if (pay) { await u.press("Pay the result to somebody else"); await u.page.getByLabel("Pay the result to").fill(pay); }
-    await u.page.getByText(/^1 SOL = [\d.]+ tUSD$/).waitFor();
+    await u.page.locator('main a[href^="#/markets/notes/"]').first().click();
+    await u.panel("Private order").waitFor();
+    await u.panel("Private order").getByLabel("Give").fill(give);
+    if (pay) { await u.press("Send proceeds to another wallet"); await u.page.getByLabel("Pay the result to").fill(pay); }
+    await u.panel("Private order").getByText(/^1 SOL = [\d.]+ tUSD$/).waitFor();
     const before = await ask("/state"), t = Date.now();
     await u.press("Swap", u.page.locator(".card .go"));
     if (asks) await u.wallet("Allow a site to ask", "Allow");
@@ -158,8 +163,8 @@ try {
   }
   /** Offer `give` SOL for more than the pool pays: it waits, its note stays, and its owner takes it back. */
   async function waits(u, give, want) {
-    await u.choose("Limit");
-    await u.page.getByLabel("Give").fill(give);
+    await u.press("Limit order", u.panel("Private order"));
+    await u.panel("Private order").getByLabel("Give").fill(give);
     await u.page.getByLabel("You want at least").fill(want);
     const before = await ask("/state");
     await u.press("Leave the offer");
@@ -177,7 +182,7 @@ try {
     step(`${u.who}: an offer above the price waited, and was taken back`);
   }
   async function receives(u) {
-    await u.choose("Receive");
+    await u.press("Receive", u.panel("Manage private notes"));
     await u.press("Get test notes");
     // A payment address, and then the sight of the notes.
     await u.wallet("Allow a site to ask", "Allow"); await u.wallet("Allow a site to ask", "Allow");
@@ -191,50 +196,49 @@ try {
   // --- Ana trades in private, sends out a note, brings SOL in, trades in the open, and takes it back ---
   async function works() {
     await receives(ana); await swaps(ana, "2", undefined, true);
-    assert(!(await ana.notes("3 SOL")).includes("5 SOL"), "the note that was given is spent, and its change is here");
     await ana.panel("Last private batch").getByText("Traded with the pool").waitFor();
     await waits(ana, "1", "900");
     await rpc("requestAirdrop", me, 10_000_000_000);
     const other = "9hSR6S7WPtxmTojgo6GG3k4yDPecgJY292j7xrsUGWBu";
     await rpc("requestAirdrop", other, 1_000_000_000);
-    await ana.choose("Send");
+    await ana.page.goto(SITE + "/#/you/notes");
+    assert(!(await ana.notes("3 SOL")).includes("5 SOL"), "the note that was given is spent, and its change is here");
+    await ana.press("Send to Solana", ana.panel("Manage private notes"));
     await ana.page.getByLabel("Amount").fill("0.5"); await ana.page.getByLabel("To the Solana address").fill(other);
-    await ana.press("Send to Solana");
+    await ana.press("Send to Solana", ana.page.locator(".card .go"));
     await shows(ana, "Take a shielded note out", "Approve", new RegExp(`0\\.5 SOL to ${other}`));
     await ana.page.getByRole("region", { name: "Activity" }).getByText("Shielded exit").waitFor();
-    await ana.go("crossing", "Trade & Cash");
-    await ana.page.getByRole("heading", { level: 2, name: "Move SOL between Solana and here" }).waitFor();
+    await ana.go("you/crossing", "Move SOL");
     await ana.press("Open a public account");
     const here = ana.panel("On Solana²");
     await here.getByText("public account under your key").waitFor();
     await ana.page.getByLabel("Amount").fill("2");
-    await ana.press("Bring here");
+    await ana.press("Deposit to Solana²");
     await ana.wallet("Allow a site to ask", "Allow");
     await shows(ana, "Sign a transaction", "Approve", /Deposit into SolanaSquared\s+2 SOL/);
-        await here.getByText("2 SOL", { exact: true }).waitFor();
+    await here.getByText("2 SOL", { exact: true }).waitFor();
     step("SOL came from Solana into the public account");
-    await ana.page.goto(SITE + "/#/cash");
-    await ana.choose("Public order"); await ana.page.getByLabel("Give").fill("0.25");
-    await ana.page.getByText(/^1 SOL = [\d.]+ tUSD$/).waitFor();
+    await ana.venue("pool");
+    await ana.panel("Public order").getByLabel("Give").fill("0.25");
+    await ana.panel("Public order").getByText(/^1 SOL = [\d.]+ tUSD$/).waitFor();
     await ana.press("Place the order");
     await ana.wallet("Allow a site to ask", "Allow");
     await shows(ana, "Swap with a public pool", "Approve", /Gives\s+0\.25 SOL/);
     await ana.said("Place the order", /^Filled: [\d.]+ tUSD/);
-    await ana.go("crossing", "Trade & Cash");
-    await ana.page.getByRole("heading", { level: 2, name: "Move SOL between Solana and here" }).waitFor();
+    await ana.go("you/crossing", "Move SOL");
     await ana.page.getByLabel("Amount").fill("0.75");
-    await ana.press("Take to Solana");
+    await ana.press("Withdraw to Solana");
     await ana.wallet("Approve an update of an account", "Approve");
-        await here.getByText("0.99999 SOL").waitFor();
+    await here.getByText("0.99999 SOL").waitFor();
     for (const [to, lamports, fee] of [[other, 500_000_000n, 0n], [me, 750_000_000n, 5_000n]]) {
       const row = ana.page.locator(".exits > li", { hasText: (Number(lamports) / 1e9) + " SOL" }), before = await balance(to);
-      await row.getByRole("button", { name: "Pay it out" }).click();
+      await row.getByRole("button", { name: to === other ? "Claim with my address visible" : "Pay it out", exact: true }).click();
       await ana.wallet("Sign a transaction", "Approve");
       await row.getByText("Paid out on Solana").waitFor();
       assert.equal(await balance(to), before + lamports - fee, "Solana paid the exit");
   }
   await ana.page.getByLabel("Address", { exact: true }).fill(me);
-  await ana.press("Look"); await ana.page.locator(".found").getByText("On Solana.").waitFor();
+  await ana.press("Look up address"); await ana.page.locator(".found").getByText("On Solana.").waitFor();
   await ana.shot("crossing");
   step("an order in the open, a withdrawal, and two exits claimed and paid on Solana");
   }
@@ -244,7 +248,7 @@ try {
     await receives(ben); await ben.press("New address");
     const address = await until("ben's address", async () => { await ben.page.locator(".address .copy").click(); const t = await ben.page.evaluate(() => window.copied); return /^[0-9a-f]{1000,}$/.test(t) && t; });
     step("the extension: notes, and an address to be paid at");
-    await ben.go("gate", "Withdrawals that a model approves");
+    await ben.go("apps/gate", "Withdrawals that a model approves");
     await ben.press("Judge and prove");
     await until("the rulings", async () => (await ben.page.locator("td[data-ruling]").allInnerTexts()).join() === "Pay now,Pay now,Hold for review,Hold for review");
     await ben.press("Check the receipt again"); await ben.said("Check the receipt again", /^Accepted/);
@@ -261,14 +265,14 @@ try {
 
   const [, address] = await Promise.all([works(), tries()]);
   // Ana pays Ben with a swap, and his wallet finds it.
-  await Promise.all([ana, ben].map(u => u.page.goto(SITE + "/#/cash")));
+  await Promise.all([ana, ben].map(u => u.page.goto(SITE + "/#/you/notes")));
   await swaps(ana, "1", address, false);
   assert.equal((await until("ana's payment, found by ben", async () => { const l = await ben.panel("Your notes").locator("li:not([data-spent]) strong").allInnerTexts(); return l.length === 3 && l; })).filter(t => t.endsWith("tUSD")).length, 2, "one from the faucet, and Ana's");
   await Promise.all([ana.shot("cash"), ben.shot("cash")]);
   step("a payment from one wallet to the other, found by its receiver");
 
   // --- The ledger, which any visitor's browser checks ---
-  await ana.go("ledger", "Explorer");
+  await ana.go("network/batches", "Batches");
   const total = Number((await ask("/state")).batches), rows = ana.page.locator(".batches tbody tr");
   await until("every batch", async () => await rows.count() === Math.min(total, 50));
   assert.match(await rows.last().innerText(), /2 deposits/);
@@ -278,8 +282,13 @@ try {
   await ana.page.getByText(/Your browser checked its signatures and all/).waitFor();
   assert.match(await ana.panel("What happened").innerText(), /Out\s+0\.75 SOL to \S+ on Solana/);
   await ana.shot("batch");
-  await ana.go("ledger/account/" + me, /…/);
-  await ana.page.getByText("0.99999 SOL").waitFor(); await ana.panel("Who can move it").waitFor();
+  // The signing key’s Solana address and its Solana² account address can differ.
+  await ana.go("you", "Your accounts");
+  const history = ana.page.getByRole("link", { name: "History", exact: true });
+  const holder = (await history.getAttribute("href")).split("/").at(-1);
+  await history.click();
+  await ana.page.locator(`.address-line button.copy[title="${holder}"]`).waitFor();
+  await ana.panel("Balance").getByText("0.99999 SOL").waitFor(); await ana.panel("Who can move it").waitFor();
   await ana.shot("account");
   step(`${total} batches in the list, one checked byte by byte, and an account opened under the last header`);
 
@@ -287,21 +296,26 @@ try {
 
   // --- A node that lies, and one that is gone ---
   lie = (path, b) => path.startsWith("/light/batch/") ? b.replace(/("data_hex":"[0-9a-f]{900})(.)/, (_, a, c) => a + (c === "0" ? "1" : "0")) : b;
-  await ana.go("ledger/0", "Batch 0"); await ana.page.reload();
+  await ana.go("network/batch/0", "Batch 0"); await ana.page.reload();
   await ana.page.getByRole("alert").filter({ hasText: "not what the header commits to" }).waitFor();
-  await ana.go("ledger", "Explorer");
+  await ana.go("network/batches", "Batches");
   lie = (path, b) => path === "/state" ? b.replace(/"commitment":"../, m => m.slice(0, -2) + (m.endsWith("00") ? "01" : "00")) : b;
   await ana.page.reload(); await ana.page.getByText("another state than the committee signed").first().waitFor();
   lie = undefined; cut = true;
-  await ana.page.reload(); await ana.page.getByRole("heading", { name: "The network does not answer" }).waitFor(); await ana.shot("offline");
+  await ana.page.reload(); await ana.page.getByRole("heading", { name: "Node unavailable" }).waitFor(); await ana.shot("offline");
   cut = false;
-  await ana.page.getByRole("heading", { name: "Explorer" }).waitFor();
+  await ana.page.getByRole("heading", { name: "Batches", level: 1 }).waitFor();
   assert.deepEqual(errors.filter(e => !/ERR_|WebSocket/.test(e)), [], "a browser logs the connections it lost, and nothing else");
   step("changed data and a changed state are refused, and the page comes back when its node does");
 
   if (shots) for (const [name, size, scheme] of [["phone", { width: 390, height: 844 }, "light"], ["dark", { width: 1280, height: 900 }, "dark"]]) {
     await ana.page.setViewportSize(size); await ana.page.emulateMedia({ colorScheme: scheme });
-    for (const v of ["", "crossing", "ledger", "gate", "node"]) { await ana.page.goto(SITE + "/#/" + v); await ana.page.locator("h1").waitFor(); assert(await ana.page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `${name}: ${v} is wider than the screen`); await ana.shot(`${name}-${v || "cash"}`); }
+    for (const v of ["", "you/notes", "you/crossing", "network/batches", "apps/gate", "network/node"]) {
+      await ana.page.goto(SITE + "/#/" + v);
+      await (v === "you/notes" ? ana.panel("Manage private notes") : ana.page.locator("main h1")).waitFor();
+      assert(await ana.page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `${name}: ${v} is wider than the screen`);
+      await ana.shot(`${name}-${v.replaceAll("/", "-") || "overview"}`);
+    }
   }
   console.log("The app, two wallets, a live network and Solana agree: ok");
 } catch (e) {

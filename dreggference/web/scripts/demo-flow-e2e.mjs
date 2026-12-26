@@ -7,7 +7,7 @@
 // Hint-MLWE `flow` epoch key, GGM single-use `tickets`, and 2 seat-vouched HORNET
 // `relays` (plus unified `/play/node` parity when served by `solana-squared front`),
 // installs the unpacked Cipherclerk Chrome extension in Chromium, opens `<FlowCurveInstrument />`
-// on Trade & Cash, shapes the interactive curve, proves & submits a real confidential
+// on Markets, shapes the interactive curve, proves & submits a real confidential
 // `FlowCurveOrder` swap (`POST /swap`), and submits a real single-use GGM sealed envelope
 // (`GET /ggm/ticket` -> `submitSealedEnvelope` -> `POST /submit` `sealed_gg_envelope`).
 //
@@ -417,7 +417,7 @@ try {
   await extPage.getByText("Pinned.").waitFor();
   step(`wallet-ext vault created and pinned to ${walletNodeUrl}`);
 
-  // --- Phase 3: Open Trade & Cash SPA, verify live FlowCurveInstrument & connect extension ---
+  // --- Phase 3: Open Markets SPA, verify live FlowCurveInstrument & connect extension ---
   const page = await context.newPage();
   attachErrorListeners("app", page);
 
@@ -450,71 +450,62 @@ try {
     }
   });
 
-  await page.goto(`${stageUrl}/#/cash`);
-  await page.getByRole("heading", { level: 1, name: "Trade & Cash" }).waitFor();
-  await until("telemetry link up", () => page.locator(".bn-metronome[data-link='up']").count().then(c => c > 0));
+  await page.goto(`${stageUrl}/#/`);
+  await page.getByRole("heading", { level: 1, name: net.name, exact: true }).waitFor();
+  await page.goto(`${stageUrl}/#/network/vault`);
+  await page.getByText("A proof of each batch, which the vault checks").waitFor();
 
-  const telemetryText = await page.locator(".bn-telemetry").innerText();
-  assert.match(telemetryText, /settled by proof|final by/i, `telemetry strip must reflect proof-settled/multi-seat network (got: ${telemetryText})`);
-
-  // Connect real wallet-ext extension
-  const openBtn = page.getByRole("button", { name: /Open wallet|Open a wallet to start/ }).first();
-  if (await openBtn.isVisible().catch(() => false)) {
-    const connecting = openBtn.click();
-    await approveAllWhile(connecting.then(() => page.getByRole("link", { name: /^Your wallet/ }).waitFor()));
+  // Opening a one-time account also requests public test funds from the faucet.
+  if (net.oneTime) {
+    await page.goto(`${stageUrl}/#/you`);
+    await approveAllWhile((async () => {
+      await page.getByRole("button", { name: "Connect the extension", exact: true }).click();
+      await until("public account funded", async () => {
+        const text = await page.locator("main .balance").first().innerText().catch(() => "");
+        return parseFloat(text.replaceAll(",", "")) >= Number(SHIELD_AMOUNT_SOL) + 0.000005;
+      });
+    })());
   } else {
-    await page.goto(`${stageUrl}/#/wallet`);
-    const beginBtn = page.getByRole("button", { name: /Open an account|Open it and get test SOL/ }).first();
-    await beginBtn.waitFor();
-    await approveAllWhile(beginBtn.click().then(() => page.getByRole("link", { name: /^Your wallet/ }).waitFor()));
-    await page.goto(`${stageUrl}/#/cash`);
+    await page.goto(`${stageUrl}/#/you/notes`);
+    await approveAllWhile((async () => {
+      await page.getByRole("button", { name: "Open a wallet to start", exact: true }).click();
+      await page.getByRole("button", { name: "Get test notes", exact: true }).waitFor();
+    })());
   }
   assert.equal(await page.evaluate(() => localStorage.getItem("solana2-cipherclerk/2/vault")), null, "real Chrome extension must take precedence over embedded wallet");
-  step("connected unpacked wallet-ext extension to Trade & Cash");
+  step("connected unpacked wallet-ext extension to Markets");
 
-  // Verify <FlowCurveInstrument /> is LIVE (never local-quoting fallback!)
-  const flowPanel = page.getByRole("region", { name: "Dark Swap & Hint-MLWE Flow Curve" });
-  await flowPanel.waitFor();
-  const badgeText = await flowPanel.innerText();
-  assert.match(badgeText, /Live Flow/i, "FlowCurveInstrument must show live flow badge, not Local Quoting Preview");
-  assert.doesNotMatch(badgeText, /Local Quoting Preview/i, "FlowCurveInstrument must not fall back to sample reserves");
-
-  // Shape the interactive Hint-MLWE step-demand curve SVG and verify local Q62 quote updates
-  const svgCurve = flowPanel.locator('svg[aria-label="Hint-MLWE encrypted flow curve"]');
-  await svgCurve.waitFor();
-  await svgCurve.locator("circle.viz-knot").nth(4).click();
-  const quotePlate = await page.getByRole("region", { name: "Unified balances and quoter" }).innerText();
-  assert.match(quotePlate, /\d+\.\d+\s*ms/, "local Q62 quoter latency plate must report measured sub-ms quote time");
-
-  const submitFlowBtn = flowPanel.getByRole("button", { name: "Submit Flow Order", exact: true });
+  // Only a funded pool offers the price editor. Check the split and the submitted order against this network.
+  await page.goto(`${stageUrl}/#/markets`);
+  await page.locator('.object-list a[href^="#/markets/notes/"]').first().click();
+  const tool = page.locator("details.chapter").filter({has:page.locator("summary",{hasText:"Split a private order"})});
+  const openLimits = async () => {
+    await tool.waitFor();
+    if (!(await tool.evaluate(d => d.open))) await tool.locator("summary").first().click();
+  };
+  await openLimits();
+  const flowPanel = page.getByRole("region", { name: "Order breakdown" });
+  const svgCurve = tool.locator('svg[aria-label="Order limits by price"]');
+  await svgCurve.locator("circle.viz-knot").nth(3).click();
+  await tool.getByLabel("Amount to split").fill(SWAP_AMOUNT_SOL);
+  await flowPanel.getByText("Total to send", {exact:false}).waitFor();
+  const submitFlowBtn = flowPanel.getByRole("button", { name: "Submit private order", exact: true });
   await submitFlowBtn.waitFor();
-  assert.equal(await submitFlowBtn.isDisabled(), false, "Submit Flow Order button must be enabled on flow-enabled proof-settled network");
+  assert.equal(await submitFlowBtn.isDisabled(), false, "The selected split must be executable");
   if (SHOTS) await page.screenshot({ path: join(SHOTS, "01-flow-curve-ready.png"), fullPage: true });
-  step("FlowCurveInstrument verified live with interactive Hint-MLWE curve & enabled Submit Flow Order");
+  step("Verified a live pool, interactive order limits and an executable split");
 
   // --- Phase 4A: Fund shielded DRGPOOL5 notes ---
-  const cashCard = page.locator("section.card[aria-label='Trade and pay']");
+  await page.goto(`${stageUrl}/#/you/notes`);
+  const cashCard = page.getByRole("region", { name: "Manage private notes", exact: true });
   await cashCard.waitFor();
   if (net.oneTime) {
-    // Proof-settled oneTime network: fund public account via faucet, then shield into a DRGPOOL5 note via Add tab
-    await page.goto(`${stageUrl}/#/wallet`);
-    const openAndFund = page.getByRole("button", { name: /Open it and get test SOL|Open an account/ }).first();
-    if (await openAndFund.isVisible().catch(() => false)) {
-      await approveAllWhile((async () => {
-        await openAndFund.click();
-        await until("public account funded", async () => {
-          const text = await page.locator("main").innerText();
-          return /0\.\d+\s+SOL/.test(text) && !/Your account is not open yet/.test(text);
-        });
-      })());
-    }
-    await page.goto(`${stageUrl}/#/cash`);
-    await cashCard.getByRole("group", { name: "What to do" }).getByRole("button", { name: "Add", exact: true }).click();
+    await cashCard.getByRole("button", { name: "Add SOL", exact: true }).click();
     await cashCard.getByLabel("Amount").fill(SHIELD_AMOUNT_SOL);
     const shieldBtn = cashCard.getByRole("button", { name: "Add to your private balance", exact: true });
     await approveAllWhile((async () => {
       await shieldBtn.click();
-      const goBox = cashCard.locator(".go", { has: shieldBtn });
+      const goBox = cashCard.locator(".go", { has: page.getByRole("button", { name: "Add to your private balance", exact: true }) });
       const out = goBox.locator(".outcome");
       const text = await until("shield into DRGPOOL5 note", async () => {
         const is = await out.getAttribute("data-is");
@@ -524,11 +515,11 @@ try {
     })());
     step(`funded public account & shielded ${SHIELD_AMOUNT_SOL} SOL into DRGPOOL5 private note`);
   } else {
-    await cashCard.getByRole("group", { name: "What to do" }).getByRole("button", { name: "Receive", exact: true }).click();
+    await cashCard.getByRole("button", { name: "Receive", exact: true }).click();
     const getTestBtn = cashCard.getByRole("button", { name: "Get test notes", exact: true });
     await approveAllWhile((async () => {
       await getTestBtn.click();
-      const goBox = cashCard.locator(".go", { has: getTestBtn });
+      const goBox = cashCard.locator(".go", { has: page.getByRole("button", { name: "Get test notes", exact: true }) });
       const out = goBox.locator(".outcome");
       const text = await until("faucet test notes", async () => {
         const is = await out.getAttribute("data-is");
@@ -550,19 +541,19 @@ try {
   });
 
   // --- Phase 4B: Drive confidential FlowCurveOrder swap end-to-end ---
+  await page.locator('main a[href^="#/markets/notes/"]').first().click();
   const beforeSwap = await fetchJson(`${nodeUrl}/state`);
-  await flowPanel.getByLabel("Escrowed note size").fill(SWAP_AMOUNT_SOL);
-  const flowGo = flowPanel.locator(".go", { has: submitFlowBtn });
-  const flowOut = flowGo.locator(".outcome");
+  await openLimits();
+  await tool.getByLabel("Amount to split").fill(SWAP_AMOUNT_SOL);
   const swapStart = Date.now();
-
   const { outcome: swapOutcomeText } = await approveAllWhile((async () => {
     await submitFlowBtn.click();
-    const text = await until("FlowCurveOrder swap settlement", async () => {
-      const is = await flowOut.getAttribute("data-is");
-      return is === "done" || is === "failed" ? flowOut.innerText() : undefined;
-    });
-    assert.equal(await flowOut.getAttribute("data-is"), "done", `FlowCurveOrder swap failed: ${text}`);
+    const receipt = flowPanel.getByRole("list", { name: "Order receipts" }).locator("li");
+    const failed = flowPanel.locator(".go .outcome[data-is=failed]");
+    await receipt.or(failed).first().waitFor();
+    if (await failed.count()) throw new Error(await failed.innerText());
+    const text = await receipt.innerText();
+    assert.doesNotMatch(text, /Unconfirmed/i);
     return text;
   })(), /Submit a shielded flow order/i);
 
@@ -584,12 +575,12 @@ try {
   // --- Phase 4C: Drive real single-use GGM sealed envelope (`sealed_gg_envelope`) via @name registration ---
   if (!SKIP_ENVELOPE) {
     const demoHandle = `flowdemo${Date.now().toString(36).slice(-6)}`;
-    await page.goto(`${stageUrl}/#/names`);
+    await page.goto(`${stageUrl}/#/apps/names`);
     const takePanel = page.getByRole("region", { name: /Take a name|Your name/ });
     await takePanel.waitFor();
     await takePanel.getByLabel(/Name|Another name/).fill(demoHandle);
     const takeBtn = takePanel.getByRole("button", { name: "Take it", exact: true });
-    const nameGo = takePanel.locator(".go", { has: takeBtn });
+    const nameGo = takePanel.locator(".go", { has: page.getByRole("button", { name: "Take it", exact: true }) });
     const nameOut = nameGo.locator(".outcome");
     const envStart = Date.now();
 

@@ -41,11 +41,10 @@ try {
     return { is: await said.getAttribute("data-is"), text: await text(said), ms: Date.now() - from };
   };
 
-  await page.goto(SITE + "/#/credentials");
-  await press("Open wallet");
-  await page.getByText("This wallet has none yet.").waitFor();
-  await page.locator(".menu summary").click();
-  assert.equal(await page.getByRole("link", { name: "Credentials" }).count(), 1, "a network with an issuer has the page in its menu");
+  await page.goto(SITE + "/#/apps");
+  await page.locator('main a[href="#/apps/credentials"]').first().click();
+  await press("Open wallet", page.locator("header.top"));
+  await page.getByRole("button", { name: "Get a test credential", exact: true }).waitFor();
   await shot("1-none");
 
   // --- Too young ---
@@ -59,7 +58,8 @@ try {
     return body;
   };
   const child = await enroll("17", "756");
-  await venue.getByText(/Your credential does not do here: the venue asks for age from 18 to 150/).waitFor();
+  await venue.getByText(/the venue asks for age from 18 to 150/i).waitFor();
+  await press("The poll", own);
   const before = sent.length, poll = panel("A poll, one vote for each credential");
   const refused = await outcome(poll.locator("li").first(), "Vote for this");
   assert.match(refused.text, /The venue asks for age from 18 to 150, and this credential has another/);
@@ -68,6 +68,7 @@ try {
   step("a credential of 17 years proves nothing at the poll, and the node is not asked");
 
   // --- Old enough ---
+  await press("The faucet", own);
   await press("Get another test credential", own);
   const adult = await enroll("34", "756"), at = async name => Object.fromEntries(await venue.locator("dl.facts").first().evaluate(d => { const t = [...d.children].map(c => c.textContent); return t.flatMap((x, i) => i % 2 ? [] : [[x, t[i + 1]]]); }).then(l => { assert(l.length, name); return l; }));
   await own.getByText(adult.attrs[5]).waitFor();
@@ -75,7 +76,7 @@ try {
   const faucetGets = await at("the faucet");
   assert.deepEqual([faucetGets.Region, faucetGets.Person, faucetGets.Accredited, faucetGets["Serial number"]], ["stays on this device", "shown as it is: yes", "stays on this device", "stays on this device"]);
   if (desk.venues.pool) {
-    await press("The gated pool", venue);
+    await press("The gated pool", own);
     await venue.getByText("shown as it is: 756 (ISO 3166-1)").waitFor();
     step("the pool would see the region too, and the page says so");
   }
@@ -90,6 +91,7 @@ try {
   const last = path => JSON.parse(sent.findLast(r => r.path === path).body);
 
   // --- One vote ---
+  await press("The poll", own);
   const first = await outcome(poll.locator("li").first(), "Vote for this");
   assert.equal(first.is, "done", first.text);
   const ballot = last("/credentials/vote");
@@ -108,6 +110,7 @@ try {
 
   // --- One payment a day, whatever the address ---
   if (desk.faucet.lamports !== null) {
+    await press("The faucet", own);
     const faucet = panel("The faucet, once a day for each credential");
     const paid = await outcome(faucet, "Claim for my account");
     assert.equal(paid.is, "done", paid.text);
@@ -121,11 +124,12 @@ try {
 
   // --- The gated pool ---
   if (desk.venues.pool) {
-    await page.goto(SITE + "/#/cash");
-    await press("Receive");
+    await page.goto(SITE + "/#/you/notes");
+    await press("Receive", panel("Manage private notes"));
     const got = await outcome(page.locator("main"), "Get test notes");
     assert.equal(got.is, "done", got.text);
-    await page.goto(SITE + "/#/credentials");
+    await page.goto(SITE + "/#/apps/credentials");
+    await press("The gated pool", own);
     const pool = panel("The gated pool"), traded = await outcome(pool, "Trade a private note");
     assert.equal(traded.is, "done", traded.text);
     const swap = last("/swap");

@@ -9,6 +9,7 @@
 //   NODE_PATH=~/tools/playwright/node_modules node scripts/markets-check.mjs --node URL [--site URL | --dist DIR] [--shots DIR] [--browser webkit|firefox] [--width 390]
 // The network is one of `solana-squared localnet up`, whose light client is at URL. With --site it is the app that is served there, and else the one built in DIR.
 import assert from "node:assert/strict";
+import { base58 } from "../wallet-ext/src/wire.ts";
 import { mkdir } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { join } from "node:path";
@@ -58,17 +59,28 @@ async function visitor(who, does) {
     return until(who + ": " + what, async () => { const x = await is(); if (x) return x; const bad = page.locator(".outcome[data-is=failed]"); if (await bad.count()) throw new Error(`${what}: ${await bad.first().innerText()}`); });
   };
 
-  await page.goto(SITE + "/#/markets");
-  await page.getByRole("heading", { level: 1, name: "Markets" }).waitFor();
+  // Enter through the catalog, then verify the object shown uses the address on its row.
+  const venue = async kind => {
+    await page.goto(SITE + "/#/markets");
+    await page.getByRole("heading", { level: 1, name: "Markets" }).waitFor();
+    const links = page.locator(`.object-list a[href^="#/markets/${kind}/"]`);
+    const link = kind === "book" ? links.filter({ hasText: "House order book" }) : links.first();
+    const href = await link.getAttribute("href");
+    await link.click();
+    await page.locator(`.address-line button[title="${href.split("/").at(-1)}"]`).waitFor();
+    assert.equal(new URL(page.url()).hash, href);
+  };
+  await venue("hall");
   await panel("Your account").getByRole("button", { name: "Get test money" }).click();
   // The balance, and not the words of the offer.
   await panel("Your account").locator("dd", { hasText: /^3 SOL$/ }).waitFor({ timeout: 300_000 });
   step("an account with test money, from one press");
-  await does({ page, panel, said, press, step, shot });
+  await does({ page, panel, said, press, step, shot, venue });
   for (const width of [390, 1280]) {
     await page.setViewportSize({ width, height: 900 });
-    for (const m of ["Bundle hall", "Concentrated pool", "Order books", "Claims and loans"]) {
-      await page.getByRole("button", { name: m, exact: true }).click();
+    for (const [m, section] of [["hall", "Place an order"], ["clmm", "Trade with the pool"], ["book", "Trade with this book"], ["claims", "Your claims"]]) {
+      await venue(m);
+      await panel(section).waitFor();
       assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `${m} is wider than ${width}`);
       await shot(`${who}-${width}-${m.replace(/ /g, "-").toLowerCase()}`);
     }
@@ -87,25 +99,26 @@ async function visitor(who, does) {
 const VISITS = {
  async hall({ page, panel, said, step, shot }) {
   // The hall: a bundle of all three goods, at the price that the page said.
-  const form = panel("Place an order"), sealed = (await ask("/network")).sealers !== null, placed = sealed ? /It was opened when batch \d+ of the hall closed/ : /It is in batch \d+ of the hall/;
+  const form = panel("Place an order"), sealed = (await ask("/network")).sealers != null, placed = sealed ? /It was opened when batch \d+ of the hall closed/ : /It is in batch \d+ of the hall/;
+  const submit = sealed ? "Place slot-encrypted order" : "Place public order";
   if (sealed) await form.getByText(/Your order is encrypted on this device/).waitFor();
-  // What the page asked the node about orders in the hall. Of a sealed one it may ask nothing: the question has the order in it.
+  // Changing an order must quote locally. A request for a quote would expose a sealed order too.
   const asked = [];
   page.on("request", r => { if (r.url().endsWith("/markets/quote") && /"venue":"hall"/.test(r.postData() ?? "")) asked.push(r.postData()); });
-  const estimate = says => sealed ? form.getByText(/no estimate for a sealed order/).waitFor() : form.getByText(says).waitFor();
+  const estimate = says => form.locator(".quote").filter({ hasText: says }).waitFor();
   await form.getByLabel("How many bundles").fill("2");
-  await estimate(/would be filled at 0\.07 SOL each/);
+  await estimate(/Estimated fill 2 of 2 at 0\.07 SOL each/);
   await form.getByText("0.15 SOL").waitFor();
   await shot("hall-order");
-  await said(form, "Place the order", placed);
+  await said(form, submit, placed);
   // A second order, for less than anybody sells at: it comes to its money alone, and the first to goods and money. They are taken out together.
   await form.getByRole("button", { name: "GPU hour", exact: true }).click();
   await form.getByLabel("How many").fill("1");
-  await form.getByLabel(/Pay at most/).fill("0.03");
-  await estimate(/would get nothing/);
-  await said(form, "Place the order", placed);
+  await form.getByLabel(/Maximum price each/).fill("0.03");
+  await estimate(/No fill at this limit/);
+  await said(form, submit, placed);
   step("two orders are in the hall");
-  const done = panel("Yours to take out"), cleared = panel("Cleared batches");
+  const done = panel("Collect from this hall"), cleared = panel("Clearing results");
   await until("both orders are done", async () => await done.locator("li").count() === 2, 300_000);
   await cleared.getByText(/Checked in this browser in/).first().waitFor();
   const { hall } = await ask("/markets"), mine = hall.resolved.flatMap(r => r.orders.filter(o => !o.house && !o.sell).map(o => ({ ...o, prices: r.prices.map(Number), house: r.orders.filter(o => o.house).length })));
@@ -115,7 +128,7 @@ const VISITS = {
   await cleared.getByText("The certificate").first().click();
   await shot("hall-cleared");
   step("it was cleared at one price a good, and this browser checked it");
-  await panel("Yours to take out").getByRole("button", { name: "Take it out" }).click();
+  await done.getByRole("button", { name: "Collect all" }).click();
   for (const good of hall.market.goods) await panel("Your account").getByText(good.name).waitFor();
   // Two at 0.07 SOL, and a fee for each order. A sealed one pays for its bytes.
   await panel("Your account").getByText(sealed ? /^2\.85\d+ SOL$/ : "2.85999 SOL", { exact: true }).waitFor();
@@ -125,71 +138,77 @@ const VISITS = {
   await form.getByRole("button", { name: "Sell", exact: true }).click();
   await form.getByRole("button", { name: "GPU hour + Memory hour", exact: true }).click();
   await form.getByLabel("How many bundles").fill("2");
-  await form.getByLabel(/Take at least/).fill("0.05");
-  await estimate(/all would sell at 0\.053 SOL each/);
+  await form.getByLabel(/Minimum price each/).fill("0.05");
+  await estimate(/Estimated fill 2 of 2 at 0\.053 SOL each/);
   await shot("hall-sell-bundle");
-  await said(form, "Place the order", placed);
+  await said(form, submit, placed);
   await until("the bundle is sold", async () => await done.locator("li").count() === 1, 300_000);
   const pair = (await ask("/markets")).hall.resolved.flatMap(r => r.orders.map(o => ({ ...o, prices: r.prices.map(Number) }))).find(o => !o.house && o.sell);
   assert.deepEqual([pair.basket, pair.fill, pair.prices[0] + pair.prices[1], pair.back], [[0, 1], "0", 53_000_000, ["0", "0"]]);
-  await done.getByRole("button", { name: "Take it out" }).click();
+  await done.getByRole("button", { name: "Collect all" }).click();
   await panel("Your account").getByText(sealed ? /^2\.9[56]\d+ SOL$/ : "2.96599 SOL", { exact: true }).waitFor();
-  assert(sealed ? asked.length === 0 : asked.length > 0, `the page asked the node of a sealed order: ${asked[0]}`);
+  assert.equal(asked.length, 0, "a local quote must not send the order to the node");
   step("two goods were sold together, at the sum of their prices");
  },
- async pool({ page, panel, said, step, shot }) {
-  await page.getByRole("button", { name: "Concentrated pool", exact: true }).click();
+ async pool({ page, panel, said, step, shot, venue }) {
+  await venue("clmm");
   await panel("Trade with the pool").getByText(/^1 SOL = [\d.]+ tUSD$/).waitFor();
+  const receipt = page.waitForResponse(r => r.ok() && r.url().endsWith("/market") && r.request().method() === "POST" && r.request().postDataJSON()?.act === "order");
   await said(panel("Trade with the pool"), "Place the order", /^Filled: 2\d\d\.\d+ tUSD\.$/);
-  await panel("One proof for everybody's orders").getByText(/Your last batch: \d+ orders?, proved in/).waitFor();
+  const { proof } = (await (await receipt).json()).ok;
+  assert.ok(proof?.orders > 0 && proof.micros > 0 && proof.bytes > 0, "the pool returned the batch proof measurements");
   await shot("pool");
   step("an order to the pool");
 
   // Liquidity of one's own: it goes in at the prices the page offers, others see it, and it comes out again.
-  const put = panel("Put liquidity in"), there = async id => (await ask("/markets")).clmm.ranges.some(r => String(r.id) === id);
-  await put.getByText(/your range would hold/).waitFor();
-  const id = (await said(put, "Put it in", /It is range \d+ of the pool/)).match(/range (\d+)/)[1];
+  const put = panel("Add liquidity"), there = async id => (await ask("/markets")).clmm.ranges.some(r => String(r.id) === id);
+  await put.getByText(/Estimated deposit/).waitFor();
+  const id = (await said(put, "Add liquidity", /It is range \d+ of the pool/)).match(/range (\d+)/)[1];
   const own = panel("Your ranges");
-  await own.getByText("earning").waitFor();
+  await own.getByText("Earning fees").waitFor();
   assert(await there(id));
   await shot("range");
-  await own.getByRole("button", { name: "Take it all out", exact: true }).click();
+  await own.getByRole("button", { name: "Withdraw all", exact: true }).click();
   await until("the range is out", async () => !await there(id));
   await own.waitFor({ state: "detached" });
   step("a range of one's own, in and out");
  },
- async books({ page, panel, said, press, step, shot }) {
-  await page.getByRole("button", { name: "Order books", exact: true }).click();
-  const take = panel("Take an offer");
+ async books({ panel, said, press, step, shot, venue }) {
+  await venue("book");
+  const take = panel("Trade with this book");
   await take.getByLabel("Give").fill("0.1"); await take.getByRole("button", { name: /% less$/ }).click();
-  // Under every offer there is: nothing is filled, and the page says so.
+  // A limit below every offer must never produce a fill.
   await take.getByLabel(/Do not take the price over/).fill("0.004");
-  await take.getByText(/^1 SOL = [\d.]+ tUSD$/).waitFor();
-  await said(take, "Place the order", /Not filled/);
+  await take.getByText(/No matching quote/).waitFor();
+  assert(await take.getByRole("button", { name: "Place the order" }).isDisabled(), "a limit below all offers must prevent submission");
   await take.getByLabel(/Do not take the price over/).fill("");
+  await take.getByText(/^1 SOL = [\d.]+ tUSD$/).waitFor();
   await said(take, "Place the order", /^Filled: 2\d\.\d+ tUSD\.$/);
   step("an order to a book, and one whose limit held");
-  const rest = panel("Leave an offer of your own");
-  await said(rest, "Leave the offer", /It rests in your book/);
-  await rest.getByText(/Sells 50 tUSD at/).waitFor();
+  const own = panel("Open your own book");
+  await own.getByRole("button", { name: "Leave the offer" }).click();
+  await panel("Your offers").getByRole("link", { name: "Open your book" }).click();
+  const rest = panel("Post an offer"), offers = rest.getByText(/Sells 50 tUSD at/);
+  await offers.waitFor();
   await shot("book");
-  const offers = rest.getByText(/Sells 50 tUSD at/);
   await press("an offer is taken out", rest.getByRole("button", { name: "Take it out", exact: true }), async () => await offers.count() === 0);
   step("an offer rested in a book of the account's own, and was taken out");
  },
  async claims({ page, panel, said, press, step, shot }) {
   // A market of claims that the visitor opens. Nobody says its number: the ledger ends it when the batch that it looks at is settled.
-  await page.getByRole("button", { name: "Claims and loans", exact: true }).click();
-  await page.getByRole("button", { name: "Open your own", exact: true }).click();
-  const opens = panel("Open a market"), asked = "Does it fall, " + Date.now().toString(36).slice(-5);
+  await page.goto(SITE + "/#/markets");
+  await page.locator('main a[href="#/markets/new"]').first().click();
+  const opens = panel("Market terms"), asked = "Does it fall, " + Date.now().toString(36).slice(-5);
   // Far enough for the batches of its hall, also while the others make some.
-  await opens.getByLabel("Begins after").fill(String(50 + Math.floor(Math.random() * 12) * 3 + (Number(arg("--width") ?? 1280) < 500 ? 1 : 0))); await opens.getByLabel("Looks at").fill("1"); await opens.getByLabel("A set costs").fill("0.01"); await opens.getByLabel(/Its name/).fill(asked);
+  await opens.getByLabel("Start after").fill(String(50 + Math.floor(Math.random() * 12) * 3 + (Number(arg("--width") ?? 1280) < 500 ? 1 : 0))); await opens.getByLabel(/^Observations/).fill("1"); await opens.getByLabel("Set price").fill("0.01"); await opens.getByLabel(/Market name/).fill(asked);
   const claim = async () => (await ask("/markets")).claims.find(c => c.name === asked);
-  await press("the market is open", opens.getByRole("button", { name: "Open it", exact: true }), claim);
-  await page.getByRole("button", { name: asked, exact: true }).click();
-  await panel(asked).waitFor();
-  await panel("Make sets").getByLabel("How many sets").fill("40");
-  await said(panel("Make sets"), "Make them", /40 of each leg/);
+  await press("the market is open", opens.getByRole("button", { name: "Open market", exact: true }), claim);
+  await page.getByRole("heading", { level: 1, name: asked, exact: true }).waitFor();
+  const address = await page.locator(".address-line button").getAttribute("title");
+  assert.equal(address, base58((await claim()).of.address));
+  assert.equal(new URL(page.url()).hash, "#/markets/claims/" + address);
+  await panel("Make sets").getByLabel("Number of sets").fill("40");
+  await said(panel("Make sets"), "Make sets", /40 of each leg/);
   const own = panel("Your claims");
   await own.getByText("40 of It is not").waitFor(); await own.getByText("40 of It is", { exact: true }).waitFor();
   await shot("claims");
@@ -201,13 +220,13 @@ const VISITS = {
   };
   // A leg changes hands in the market's own hall: sold from 30 hundredths of a set and bought up to 60, so both are filled at one price between. A batch of the hall takes orders for three slots:
   // where the others' batches part the two orders, both come back whole, and they are sent again, four times at most.
-  const trade = panel("Buy and sell legs"), hall = async () => (await claim()).hall;
+  const trade = panel("Trade claims"), hall = async () => (await claim()).hall;
   for (let tries = 1; ; tries++) {
     await trade.getByRole("button", { name: "Sell", exact: true }).click();
-    await trade.getByLabel("How many").fill("3"); await trade.getByLabel(/At least, for each/).fill("30");
+    await trade.getByLabel("Quantity").fill("3"); await trade.getByLabel(/Minimum price each/).fill("30");
     await said(trade, "Place the order", /batch \d+ of this market's hall/);
     await trade.getByRole("button", { name: "Buy", exact: true }).click();
-    await trade.getByLabel(/At most, for each/).fill("60");
+    await trade.getByLabel(/Maximum price each/).fill("60");
     await shot("claims-trade");
     await said(trade, "Place the order", /batch \d+ of this market's hall/);
     for (let n = 0; (await hall()).ended.length < 2; n++) { assert(n < 12, "the hall resolves its batches"); await back(); }
