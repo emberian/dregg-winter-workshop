@@ -1029,8 +1029,8 @@ fn confidential_flow_curve_ggm_s2_decider_settle_and_trampoline_exit() {
     assert_eq!(l.balance(bob.as_array()).unwrap(), 5_000_000);
     assert!(l.unclaimed(0, 3).unwrap().is_empty());
 
-    // The second proof advances the public queue without a committee. Its call
-    // matches the leaf exactly, so the refusal tests the target check.
+    // Leave the same reference slot and cursor in place until the deadline.
+    // A committee settlement must refresh wind-out without postponing self-proposal.
     l.enqueue(Kind::Public, alice, 0, None, b"public", None)
         .unwrap();
     let order = flow_terms(
@@ -1045,16 +1045,30 @@ fn confidential_flow_curve_ggm_s2_decider_settle_and_trampoline_exit() {
         .unwrap();
     assert_eq!(l.inbox_record(5).unwrap().kind, Kind::FlowOrder);
     l.warp_slots(head.force).unwrap();
-    assert!(!l.head().unwrap().can_self_propose());
+    let mut stalled = unchanged;
+    stalled.statement.l1_ref_slot = head.last_ref;
+    l.execute_action(&L1Action::SettleExternal {
+        frame: stalled,
+        proof: prove(&stalled),
+        state_size: size,
+    })
+    .unwrap();
+    let waiting = l.head().unwrap();
+    assert_eq!(waiting.last_settle, waiting.slot);
+    assert_eq!(waiting.last_inbox_progress_slot, head.last_settle);
+    assert!(!waiting.can_self_propose());
     l.warp_slots(1).unwrap();
     assert!(l.head().unwrap().can_self_propose());
     let bad = [&l.program_id[..], &[0, 0, 1]].concat();
-    let refused = [ExitLeaf {
-        call_hash: word_bytes(&v::call_digest(&from, &bad)),
-        ..sol
-    }];
+    // The trampoline refuses the first target. The second reaches the System
+    // program, which rejects its malformed instruction after the vault claim.
+    let revert = [&[0; 32][..], &[0, 0, 0xff]].concat();
+    let refused = [
+        ExitLeaf { call_hash: word_bytes(&v::call_digest(&from, &bad)), ..sol },
+        ExitLeaf { call_hash: word_bytes(&v::call_digest(&from, &revert)), ..sol },
+    ];
     let forced = l
-        .settlement_frame([0x72; 32], &refused, 6, None)
+        .settlement_frame([0x73; 32], &refused, 6, None)
         .unwrap();
     assert_eq!(forced.statement.proved_committee_root, [0; 32]);
     let receipt = l.verify_external(&prove(&forced), size, false).unwrap();
@@ -1072,21 +1086,29 @@ fn confidential_flow_curve_ggm_s2_decider_settle_and_trampoline_exit() {
             new.committee,
             new.epoch_key_hash
         ),
-        (2, 6, 1, rotation.committee, rotation.epoch_key_hash)
+        (3, 6, 1, rotation.committee, rotation.epoch_key_hash)
     );
     let error = l
-        .invoke_exit(1, &refused, 0, &from, &bad, l.program_id, vec![])
+        .invoke_exit(forced.batch, &refused, 0, &from, &bad, l.program_id, vec![])
         .unwrap_err();
     assert!(error.contains("Custom(885)") || error.contains("0x375"), "{error}");
-    assert_eq!(l.unclaimed(1, 1).unwrap(), [0]);
+    assert_eq!(new.last_inbox_progress_slot, new.last_settle);
+    let before = l.balance(&alice).unwrap();
+    let error = l.invoke_exit(forced.batch, &refused, 1, &from, &revert, [0; 32], vec![]).unwrap_err();
+    assert!(error.contains("InvalidInstructionData") || error.contains("invalid instruction data"), "{error}");
+    assert_eq!(l.balance(&alice).unwrap(), before);
+    assert_eq!(l.unclaimed(forced.batch, 2).unwrap(), [0, 1]);
 
     l.deposit(4_000_000, &solana_key(&alice), Some(alice))
         .unwrap();
     l.enqueue(Kind::Deposit, alice, 500, None, &[], Some((mint, source)))
         .unwrap();
     l.warp_slots(new.wind).unwrap();
+    assert!(l.claim_exit(forced.batch, &refused, 1, None).is_err());
     assert!(l.reclaim(6, None).is_err());
     l.warp_slots(1).unwrap();
+    let expired = l.head().unwrap();
+    assert!(expired.can_wind_out() && expired.can_self_propose() && !expired.frozen);
     let before = l.balance(&alice).unwrap();
     l.reclaim(6, None).unwrap();
     assert!(l.balance(&alice).unwrap() >= before + 4_000_000);
@@ -1094,6 +1116,14 @@ fn confidential_flow_curve_ggm_s2_decider_settle_and_trampoline_exit() {
     l.reclaim(7, Some(source)).unwrap();
     assert_eq!((tokens(&l, reserve), tokens(&l, source)), (1600, 3000));
     assert!(l.head().unwrap().frozen);
+
+    let before = l.balance(&alice).unwrap();
+    l.claim_exit(forced.batch, &refused, 1, None).unwrap();
+    assert_eq!(l.unclaimed(forced.batch, 2).unwrap(), [0]);
+    assert!(l.claim_exit(forced.batch, &refused, 1, None).is_err());
+    l.claim_exit(forced.batch, &refused, 0, None).unwrap();
+    assert_eq!(l.balance(&alice).unwrap(), before + 2 * sol.amount);
+    assert!(l.unclaimed(forced.batch, 2).unwrap().is_empty());
 
     // Escape uses a separate circuit. Inject only its checked output to test
     // the frozen custody instructions independently of that prover.

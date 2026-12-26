@@ -175,17 +175,23 @@ pub struct Head {
     pub consumed: u64,
     pub last_ref: u64,
     pub last_settle: u64,
+    pub last_inbox_progress_slot: u64,
     pub lag: u64,
     pub force: u64,
     pub wind: u64,
     pub reserve: u64,
+    /// Latched by reclaim or escape. Passing the wind deadline alone does not freeze the vault.
     pub frozen: bool,
     pub slot: u64,
 }
 
 impl Head {
+    pub fn can_wind_out(&self) -> bool {
+        self.frozen || self.slot.saturating_sub(self.last_settle) > self.wind
+    }
+
     pub fn can_self_propose(&self) -> bool {
-        !self.frozen && self.consumed < self.total && self.slot.saturating_sub(self.last_settle) > self.force
+        !self.frozen && self.consumed < self.total && self.slot.saturating_sub(self.last_inbox_progress_slot) > self.force
     }
 
     fn reference(&self, next: Option<u64>) -> Result<u64, String> {
@@ -359,11 +365,12 @@ impl<R: L1Rpc> VaultClient<R> {
             consumed: v.consumed_seq,
             last_ref: v.last_l1_ref_slot,
             last_settle: v.last_settle_slot,
+            last_inbox_progress_slot: v.last_inbox_progress_slot,
             lag: v.lag_slots,
             force: v.force_window,
             wind: v.wind_slots,
             reserve: v.sol_reserve,
-            frozen: v.frozen || slot.saturating_sub(v.last_settle_slot) > v.wind_slots,
+            frozen: v.frozen,
             slot,
         };
         if head.consumed > head.total || head.lag == 0 || head.force == 0 || head.force > head.wind || head.last_ref > slot {
@@ -571,7 +578,7 @@ impl<R: L1Rpc> VaultClient<R> {
 
     pub fn reclaim(&self, seq: u64, destination: Option<Address>) -> Result<u64, String> {
         let h = self.head()?;
-        if !h.frozen || !(h.consumed..h.total).contains(&seq) {
+        if !h.can_wind_out() || !(h.consumed..h.total).contains(&seq) {
             return Err("only a frozen, unconsumed inbox record can be reclaimed".into());
         }
         let r = self.inbox_record(seq)?;
@@ -597,7 +604,7 @@ impl<R: L1Rpc> VaultClient<R> {
         let payer = self.payer()?;
         let h = self.head()?;
         let d = self.receipt(receipt, true, &h)?;
-        if !h.frozen || d[312..392] != [0; 80] {
+        if !h.can_wind_out() || d[312..392] != [0; 80] {
             return Err("escape requires a frozen vault and an escape receipt".into());
         }
         let (mint, recipient): (Address, Address) = (bytes_at(&d, 232)?, bytes_at(&d, 264)?);
@@ -654,16 +661,17 @@ impl<R: L1Rpc> VaultClient<R> {
         if record.exits_merkle_root != root {
             return Err("exit list does not match outbox".into());
         }
-        let to = if x.recipient == vault::SETTLER_SENTINEL_V3 && x.call_hash == [0; 32] { record.opener } else { x.recipient };
+        let to = if x.recipient == vault::SETTLER_SENTINEL_V3 { record.opener } else { x.recipient };
         let accounts = metas(vault::claim_exit_sol_v3_accounts(self.vault_address, self.record(OUTBOX, seq).to_bytes(), to, record.opener));
         Ok((accounts, vault::encode_claim_exit_v3(seq, index as u64, x, &path)))
     }
 
+    /// For a call, recover only its SOL after wind-out. Live calls use `invoke_exit`.
     pub fn claim_exit(&self, seq: u64, exits: &[ExitLeaf], index: usize, destination: Option<Address>) -> Result<u64, String> {
         let (mut accounts, data) = self.claim_parts(seq, exits, index)?;
         let x = &exits[index];
-        if x.call_hash != [0; 32] {
-            return Err("call exits must go through the trampoline".into());
+        if x.call_hash != [0; 32] && (x.mint != [0; 32] || x.decimals != 0 || !self.head()?.can_wind_out()) {
+            return Err("only native call exits after wind-out can bypass the trampoline".into());
         }
         if x.mint != [0; 32] {
             let t = self.token(&x.mint)?;
@@ -884,6 +892,7 @@ impl<R: L1Rpc> VaultClient<R> {
                 wind_slots: h.wind,
                 window: h.lag,
                 last_settled_slot: h.last_settle,
+                last_inbox_progress_slot: h.last_inbox_progress_slot,
                 frozen: h.frozen,
                 reclaimed: 0,
                 escaped: 0,
@@ -1100,7 +1109,8 @@ mod tests {
             tip: [5; 32],
             consumed: 7,
             last_ref: 30,
-            last_settle: 35,
+            last_settle: 54,
+            last_inbox_progress_slot: 35,
             lag: 5,
             force: 20,
             wind: 100,
@@ -1121,6 +1131,10 @@ mod tests {
         assert_eq!(frame(late, 8, Some(33)).unwrap().statement.proved_committee_root, [0; 32]);
         assert_eq!(frame(late, 7, Some(33)).unwrap().statement.proved_committee_root, h.committee);
         assert_eq!(frame(late, 9, None).unwrap().statement.l1_ref_slot, 56);
+        // Equal windows must leave a chance to make progress until a reclaim freezes the vault.
+        let expired = Head { wind: h.force, last_settle: h.last_inbox_progress_slot, ..late };
+        assert!(expired.can_wind_out() && expired.can_self_propose());
+        assert!(!Head { frozen: true, ..expired }.can_self_propose());
         assert!(frame(Head { frozen: true, ..h }, 8, Some(33)).is_err());
         assert!(frame(Head { state: [4; 32], ..h }, 8, Some(33)).is_err());
     }

@@ -432,8 +432,8 @@ theorem l1_ref_slot_proving_delay_never_invalidates_valid_batch
 def settleCommitteeGate (v rcpt : E) : Stm :=
   .ite (eq (Clean.any32 rcpt (aData + 312)) 0)
     (.all [
-      must 317 (le (Clean.vf v Clean.v3LastSettleSlot) (.lit 0xffffffffffffffff - Clean.vf v Clean.v3ForceWindow)),
-      must 317 (lt (Clean.vf v Clean.v3LastSettleSlot + Clean.vf v Clean.v3ForceWindow) (at_ Clean.cNow)),
+      must 317 (le (Clean.lastInboxProgressSlot v) (.lit 0xffffffffffffffff - Clean.vf v Clean.v3ForceWindow)),
+      must 317 (lt (Clean.lastInboxProgressSlot v + Clean.vf v Clean.v3ForceWindow) (at_ Clean.cNow)),
       must 318 (lt (Clean.vf v Clean.v3ConsumedSeq) (at_ Clean.cConsTo))])
     (same 319 32 rcpt v (aData + 312) (aData + Clean.v3CommitteeRoot))
 
@@ -446,21 +446,21 @@ theorem settle_contains_committee_gate :
 When `proved_committee_root == [0; 32]` (`(Clean.any32 rcpt (aData + 312)).val g = some 0`),
 `settleCommitteeGate` evaluates to `.ok g'` (leaving memory `g' = g` and bypassing `vault.committee_root`!)
 **if and only if**:
-1. `last_settle_slot + force_window` does not overflow `u64`,
-2. `Clock::slot > last_settle_slot + force_window` (committee silence exceeded `force_window`), AND
+1. `last_inbox_progress_slot + force_window` does not overflow `u64`,
+2. `Clock::slot > last_inbox_progress_slot + force_window` (the wait for inbox progress exceeded `force_window`), AND
 3. `consumed_to > vault.consumed_seq` (the permissionless batch makes strictly positive forced-inbox progress). -/
 theorem force_window_unlocks_permissionless_self_propose
     {S : Runtime} {n d : Nat} {g : GuestMem} {v rcpt : E}
-    {lastSettle forceWin now consumedSeq consumedTo : UInt64}
+    {lastProgress forceWin now consumedSeq consumedTo : UInt64}
     (hZeroRoot : (Clean.any32 rcpt (aData + 312)).val g = some 0)
-    (hLast : (Clean.vf v Clean.v3LastSettleSlot).val g = some lastSettle)
+    (hLast : (Clean.lastInboxProgressSlot v).val g = some lastProgress)
     (hForce : (Clean.vf v Clean.v3ForceWindow).val g = some forceWin)
     (hNow : (at_ Clean.cNow).val g = some now)
     (hConsSeq : (Clean.vf v Clean.v3ConsumedSeq).val g = some consumedSeq)
     (hConsTo : (at_ Clean.cConsTo).val g = some consumedTo) :
     (settleCommitteeGate v rcpt).eval S Clean.statements (n + 1) d g = .ok g ↔
-      (lastSettle.toNat ≤ (0xffffffffffffffff : UInt64).toNat - forceWin.toNat ∧
-       (lastSettle + forceWin).toNat < now.toNat ∧
+      (lastProgress.toNat ≤ (0xffffffffffffffff : UInt64).toNat - forceWin.toNat ∧
+       (lastProgress + forceWin).toNat < now.toNat ∧
        consumedSeq.toNat < consumedTo.toNat) := by
   have hCond : (eq (Clean.any32 rcpt (aData + 312)) 0).val g = some true := by
     show ((Clean.any32 rcpt (aData + 312)).val g).bind (fun a => (some (0 : UInt64)).map (evalJcc64 .eq a)) = some true
@@ -469,22 +469,22 @@ theorem force_window_unlocks_permissionless_self_propose
       some (0xffffffffffffffff - forceWin) := by
     show (some (0xffffffffffffffff : UInt64)).bind (fun a => ((Clean.vf v Clean.v3ForceWindow).val g).map (a - ·)) = _
     rw [hForce]; rfl
-  have hAddVal : (Clean.vf v Clean.v3LastSettleSlot + Clean.vf v Clean.v3ForceWindow).val g =
-      some (lastSettle + forceWin) := by
-    show ((Clean.vf v Clean.v3LastSettleSlot).val g).bind (fun a => ((Clean.vf v Clean.v3ForceWindow).val g).map (a + ·)) = _
+  have hAddVal : (Clean.lastInboxProgressSlot v + Clean.vf v Clean.v3ForceWindow).val g =
+      some (lastProgress + forceWin) := by
+    show ((Clean.lastInboxProgressSlot v).val g).bind (fun a => ((Clean.vf v Clean.v3ForceWindow).val g).map (a + ·)) = _
     rw [hLast, hForce]; rfl
-  have hT1 : ∀ b, (le (Clean.vf v Clean.v3LastSettleSlot) (.lit 0xffffffffffffffff - Clean.vf v Clean.v3ForceWindow)).val g = some b ↔
-      b = decide (lastSettle.toNat ≤ (0xffffffffffffffff - forceWin).toNat) := by
+  have hT1 : ∀ b, (le (Clean.lastInboxProgressSlot v) (.lit 0xffffffffffffffff - Clean.vf v Clean.v3ForceWindow)).val g = some b ↔
+      b = decide (lastProgress.toNat ≤ (0xffffffffffffffff - forceWin).toNat) := by
     intro b
-    show ((Clean.vf v Clean.v3LastSettleSlot).val g).bind
+    show ((Clean.lastInboxProgressSlot v).val g).bind
       (fun a => ((E.lit 0xffffffffffffffff - Clean.vf v Clean.v3ForceWindow).val g).map (evalJcc64 .le a)) = some b ↔ _
     rw [hLast, hSubVal]
     simp only [Option.bind_some, Option.map_some, Option.some.injEq, evalJcc64]
     exact eq_comm.trans (by simp [UInt64.le_iff_toNat_le])
-  have hT2 : ∀ b, (lt (Clean.vf v Clean.v3LastSettleSlot + Clean.vf v Clean.v3ForceWindow) (at_ Clean.cNow)).val g = some b ↔
-      b = decide ((lastSettle + forceWin).toNat < now.toNat) := by
+  have hT2 : ∀ b, (lt (Clean.lastInboxProgressSlot v + Clean.vf v Clean.v3ForceWindow) (at_ Clean.cNow)).val g = some b ↔
+      b = decide ((lastProgress + forceWin).toNat < now.toNat) := by
     intro b
-    show ((Clean.vf v Clean.v3LastSettleSlot + Clean.vf v Clean.v3ForceWindow).val g).bind
+    show ((Clean.lastInboxProgressSlot v + Clean.vf v Clean.v3ForceWindow).val g).bind
       (fun a => ((at_ Clean.cNow).val g).map (evalJcc64 .lt a)) = some b ↔ _
     rw [hAddVal, hNow]
     simp only [Option.bind_some, Option.map_some, Option.some.injEq, evalJcc64]
@@ -505,8 +505,8 @@ theorem force_window_unlocks_permissionless_self_propose
   change (match (eq (Clean.any32 rcpt (aData + 312)) 0).val g with
     | none => Res.no
     | some true => (Stm.all [
-        must 317 (le (Clean.vf v Clean.v3LastSettleSlot) (E.lit 0xffffffffffffffff - Clean.vf v Clean.v3ForceWindow)),
-        must 317 (lt (Clean.vf v Clean.v3LastSettleSlot + Clean.vf v Clean.v3ForceWindow) (at_ Clean.cNow)),
+        must 317 (le (Clean.lastInboxProgressSlot v) (E.lit 0xffffffffffffffff - Clean.vf v Clean.v3ForceWindow)),
+        must 317 (lt (Clean.lastInboxProgressSlot v + Clean.vf v Clean.v3ForceWindow) (at_ Clean.cNow)),
         must 318 (lt (Clean.vf v Clean.v3ConsumedSeq) (at_ Clean.cConsTo))]).eval S Clean.statements (n + 1) d g
     | some false => _ ) = .ok g ↔ _
   rw [hCond]
@@ -524,25 +524,51 @@ theorem force_window_unlocks_permissionless_self_propose
     exact ⟨b1, b2, b3⟩
   · rintro ⟨b1, b2, b3⟩
     rw [← hSubNat] at b1
-    have v1 : (le (Clean.vf v Clean.v3LastSettleSlot) (E.lit 0xffffffffffffffff - Clean.vf v Clean.v3ForceWindow)).val g = some true :=
+    have v1 : (le (Clean.lastInboxProgressSlot v) (E.lit 0xffffffffffffffff - Clean.vf v Clean.v3ForceWindow)).val g = some true :=
       (hT1 true).mpr (decide_eq_true b1).symm
-    have v2 : (lt (Clean.vf v Clean.v3LastSettleSlot + Clean.vf v Clean.v3ForceWindow) (at_ Clean.cNow)).val g = some true :=
+    have v2 : (lt (Clean.lastInboxProgressSlot v + Clean.vf v Clean.v3ForceWindow) (at_ Clean.cNow)).val g = some true :=
       (hT2 true).mpr (decide_eq_true b2).symm
     have v3 : (lt (Clean.vf v Clean.v3ConsumedSeq) (at_ Clean.cConsTo)).val g = some true :=
       (hT3 true).mpr (decide_eq_true b3).symm
     show ((must 317 _).eval S Clean.statements (n + 1) d g).bind (fun m1 =>
       ((must 317 _).eval S Clean.statements (n + 1) d m1).bind (fun m2 =>
         (must 318 _).eval S Clean.statements (n + 1) d m2)) = .ok g
-    have e1 : (must 317 (le (Clean.vf v Clean.v3LastSettleSlot) (E.lit 0xffffffffffffffff - Clean.vf v Clean.v3ForceWindow))).eval S Clean.statements (n + 1) d g = .ok g := by
+    have e1 : (must 317 (le (Clean.lastInboxProgressSlot v) (E.lit 0xffffffffffffffff - Clean.vf v Clean.v3ForceWindow))).eval S Clean.statements (n + 1) d g = .ok g := by
       show (match (le _ _).val g with | none => Res.no | some true => .ok g | some false => _) = .ok g
       rw [v1]
-    have e2 : (must 317 (lt (Clean.vf v Clean.v3LastSettleSlot + Clean.vf v Clean.v3ForceWindow) (at_ Clean.cNow))).eval S Clean.statements (n + 1) d g = .ok g := by
+    have e2 : (must 317 (lt (Clean.lastInboxProgressSlot v + Clean.vf v Clean.v3ForceWindow) (at_ Clean.cNow))).eval S Clean.statements (n + 1) d g = .ok g := by
       show (match (lt _ _).val g with | none => Res.no | some true => .ok g | some false => _) = .ok g
       rw [v2]
     have e3 : (must 318 (lt (Clean.vf v Clean.v3ConsumedSeq) (at_ Clean.cConsTo))).eval S Clean.statements (n + 1) d g = .ok g := by
       show (match (lt _ _).val g with | none => Res.no | some true => .ok g | some false => _) = .ok g
       rw [v3]
     rw [e1]; simp only [Res.bind]; rw [e2]; simp only [Res.bind]; exact e3
+
+/-- The update in the emitted handler precedes the write of the new cursor. -/
+theorem settle_updates_progress_before_cursor :
+    [Clean.updateInboxProgress (acct 1),
+      .st .b8 (acct 1) (aData + Clean.v3ConsumedSeq) (at_ Clean.cConsTo)] <:+:
+      Clean.settle.flat := by
+  decide +kernel
+
+/-- With a pending record, an unchanged cursor makes the actual clock update
+a no-op on all guest memory, independently of both slot values. -/
+theorem off_chain_settlements_cannot_reset_inbox_progress_clock
+    {S : Runtime} {n d : Nat} {g : GuestMem} {v : E} {cursor inbox : UInt64}
+    (hOld : (Clean.vf v Clean.v3ConsumedSeq).val g = some cursor)
+    (hTo : (at_ Clean.cConsTo).val g = some cursor)
+    (hInbox : (Clean.vf v Clean.v3InboxSeq).val g = some inbox)
+    (hPending : cursor < inbox) :
+    (Clean.updateInboxProgress v).eval S Clean.statements (n + 1) d g = .ok g := by
+  have hNoAdvance : (lt (Clean.vf v Clean.v3ConsumedSeq) (at_ Clean.cConsTo)).val g = some false := by
+    simp [lt, Test.val, hOld, hTo, evalJcc64, UInt64.lt_iff_toNat_lt]
+  have hNotEmpty : (eq (at_ Clean.cConsTo) (Clean.vf v Clean.v3InboxSeq)).val g = some false := by
+    have hNe : cursor ≠ inbox := by
+      intro e
+      subst inbox
+      exact Nat.lt_irrefl _ (UInt64.lt_iff_toNat_lt.mp hPending)
+    simp [eq, Test.val, hTo, hInbox, evalJcc64, hNe]
+  simp only [Clean.updateInboxProgress, Stm.eval, Stm.evalWith, hNoAdvance, hNotEmpty]
 
 /-- **Closing Consumed Inbox Records (`seq < vault.consumed_seq`) Never Blocks Any Future `OP_SETTLE (3)`**:
 Neither `acct 5` (`InboxRecord(consumed_to - 1)`, read iff `consumed_seq < consumed_to < inbox_seq`) nor
@@ -598,6 +624,8 @@ theorem no_immediate_receipt_replay {preRoot postRoot vaultRoot : List UInt64}
   l1_ref_slot_proving_delay_never_invalidates_valid_batch
   settle_contains_committee_gate
   force_window_unlocks_permissionless_self_propose
+  settle_updates_progress_before_cursor
+  off_chain_settlements_cannot_reset_inbox_progress_clock
   closed_consumed_inbox_never_blocks_settle
   no_immediate_receipt_replay
 

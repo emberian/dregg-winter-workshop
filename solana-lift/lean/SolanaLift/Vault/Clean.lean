@@ -19,7 +19,7 @@ Implements the 7-opcode non-reentrant Solana² L1 custody vault (`[1, 2, 3, 4, 5
 4. `OP_CLAIM_EXIT (4)` — Verifies an 11-level `SSQEXIT3`/`SSQENOD3` Keccak Merkle path against
    `BatchOutbox.exits_merkle_root`, marks bit `exit_idx` claimed FIRST, pays SOL / SPL `TransferChecked`
    (with exact reserve delta `pre - post == amount`) / zero-CPI `[b"SSQTRAMP", vault]` signer check
-   on call exits, and closes `BatchOutbox` to `opener` once `claimed_count == exits_count`.
+   on call exits (or direct recovery after wind-out), and closes `BatchOutbox` to `opener` once `claimed_count == exits_count`.
 5. `OP_CLOSE_CONSUMED_INBOX (5)` — Refunds `InboxRecord` rent to `refund_to` once `seq < vault.consumed_seq`.
 6. `OP_RECLAIM_UNCONSUMED_INBOX (6)` — Freezes `vault` once `Clock::slot > last_settle_slot + wind_slots`
    (or when already frozen), refunds SOL or SPL `TransferChecked` for `seq >= consumed_seq`, and closes `InboxRecord`.
@@ -81,6 +81,8 @@ def v3WindSlots : Nat := 392
 def v3SolReserve : Nat := 400
 def v3Bump : Nat := 408
 def v3Frozen : Nat := 409
+-- Bytes 410..415 store the inbox clock in the high 48 bits of the same word.
+def maxProgressSlot : UInt64 := 0xffffffffffff
 
 -- `InboxRecord` v3 byte offsets (200 + payload_len bytes).
 def inSeq : Nat := 8
@@ -178,6 +180,19 @@ def isAllFf32 (a : E) (o : Nat) : Test :=
 
 def vf (v : E) (o : Nat) : E := w8 v (aData + o)
 
+def lastInboxProgressSlot (v : E) : E := .bin .rsh (vf v v3Bump) 16
+
+/-- Keep the bump and frozen flag intact. Never truncate an out-of-range slot. -/
+def stampInboxProgress (v : E) : Stm := .all [
+  must 113 (le (at_ cNow) (.lit maxProgressSlot)),
+  .st .b8 v (aData + v3Bump)
+    (.bin .or (.bin .and (vf v v3Bump) 0xffff) (.bin .lsh (at_ cNow) 16))]
+
+/-- Compare against the old cursor, before the settlement advances it. -/
+def updateInboxProgress (v : E) : Stm :=
+  .ite (lt (vf v v3ConsumedSeq) (at_ cConsTo)) (stampInboxProgress v)
+    (.ite (eq (at_ cConsTo) (vf v v3InboxSeq)) (stampInboxProgress v) .skip)
+
 /-- Verify `v` is a 416-byte `Vault` owned by `pid` with magic `SSQVAULT` and clean flag bytes. -/
 def isCleanVault (v : E) : Stm := .all [
   owned 10 v,
@@ -189,16 +204,20 @@ def isLiveCleanVault (v : E) : Stm := .all [
   must 13 (eq (w1 v (aData + v3Frozen)) 0),
   must 13 (ne (w1 v aWritable) 0)]
 
-/-- Latch `vault.frozen = 1` if `frozen == 0` and `Clock::slot > last_settle_slot + wind_slots`, or verify `frozen == 1`. -/
+/-- A call may be recovered past the wind deadline without freezing the vault. -/
+def checkFrozenOrPastWind (v : E) : Stm := .all [
+  must 14 (le (w1 v (aData + v3Frozen)) 1),
+  .unless (eq (w1 v (aData + v3Frozen)) 1) <| .all [
+    clock,
+    must 15 (le (vf v v3LastSettleSlot) (.lit 0xffffffffffffffff - vf v v3WindSlots)),
+    must 16 (lt (vf v v3LastSettleSlot + vf v v3WindSlots) slotNow)]]
+
+/-- Reclaim and escape latch the freeze, preventing further settlements. -/
 def ensureFrozenOrPastWind (v : E) : Stm := .all [
   isCleanVault v,
   must 14 (ne (w1 v aWritable) 0),
-  must 14 (le (w1 v (aData + v3Frozen)) 1),
-  .unless (ne (w1 v (aData + v3Frozen)) 0) <| .all [
-    clock,
-    must 15 (le (vf v v3LastSettleSlot) (.lit 0xffffffffffffffff - vf v v3WindSlots)),
-    must 16 (lt (vf v v3LastSettleSlot + vf v v3WindSlots) slotNow),
-    .st .b1 v (aData + v3Frozen) 1]]
+  checkFrozenOrPastWind v,
+  .st .b1 v (aData + v3Frozen) 1]
 
 /-- `Vault` v3 PDA signing seeds (`[b"SSQVAULT", authority, namespace, bump]` at `v3Bump = 408`). -/
 def cleanVaultSeeds (v : E) : Stm :=
@@ -344,7 +363,6 @@ def initVault : Stm :=
     must 112 (le (w8 ixd 273) (lit maxWindSlots)),
     clock,
     put cNow slotNow,
-    must 113 (le (at_ cNow) (.lit 0xffffffffffffffff - w8 ixd 273)),
     putName 0 "SSQVAULT",
     create payer v [(lit (nameAt 0), 8), (payer + lit aKey, 32), (ixd + 1, 32)] (lit vaultV3Len),
     .st .b8 v aData (.lit (word "SSQVAULT")),
@@ -362,7 +380,8 @@ def initVault : Stm :=
     c 8 257 v3LagSlots,
     c 8 265 v3ForceWindow,
     c 8 273 v3WindSlots,
-    .st .b1 v (aData + v3Bump) (w1 (lit bumpAt))]
+    .st .b1 v (aData + v3Bump) (w1 (lit bumpAt)),
+    stampInboxProgress v]
 
 /-! ## 2. `OP_ENQUEUE (2)` -/
 
@@ -497,8 +516,8 @@ def settle : Stm :=
     -- Committee authorization OR Stage-2 `force_window` permissionless self-propose (`proved_committee_root == [0; 32]`).
     .ite (eq (any32 rcpt (aData + 312)) 0)
       (.all [
-        must 317 (le (vf v v3LastSettleSlot) (.lit 0xffffffffffffffff - vf v v3ForceWindow)),
-        must 317 (lt (vf v v3LastSettleSlot + vf v v3ForceWindow) (at_ cNow)),
+        must 317 (le (lastInboxProgressSlot v) (.lit 0xffffffffffffffff - vf v v3ForceWindow)),
+        must 317 (lt (lastInboxProgressSlot v + vf v v3ForceWindow) (at_ cNow)),
         must 318 (lt (vf v v3ConsumedSeq) (at_ cConsTo))])
       (same 319 32 rcpt v (aData + 312) (aData + v3CommitteeRoot)),
     -- Verify `consumed_inbox_chain` (`rcpt[344..376)`) at `consumed_to`:
@@ -551,6 +570,7 @@ def settle : Stm :=
     -- Advance vault state.
     copy 32 v rcpt (aData + v3StateRoot) (aData + 200),
     .st .b8 v (aData + v3SolReserve) (vf v v3SolReserve - at_ cSolTot),
+    updateInboxProgress v,
     .st .b8 v (aData + v3ConsumedSeq) (at_ cConsTo),
     .st .b8 v (aData + v3LastL1RefSlot) (at_ cRefSlot),
     .st .b8 v (aData + v3LastSettleSlot) (at_ cNow),
@@ -558,20 +578,23 @@ def settle : Stm :=
 
 /-! ## 4. `OP_CLAIM_EXIT (4)` -/
 
-/-- Zero-CPI call-exit claim branch (`call_hash != [0; 32]`, `mint == [0; 32]`): verifies `[b"SSQTRAMP", vault]`
-PDA signature under `vault.trampoline_program` and transfers attached SOL without invoking any program. -/
+/-- Live calls require the trampoline signer. A four-account claim after wind-out
+pays only the committed SOL recipient and never runs the target. -/
 def claimCallBranch : Stm :=
   let v := at_ cVault
   let dest := at_ cDest
   .all [
-    must 420 (eq (at_ countAt) 5),
     allZero 421 32 ixd cxMint,
     must 422 (eq (at_ cDecimals) 0),
-    nonzero 423 32 v (aData + v3Trampoline),
-    signer 424 (acct 4),
-    putName 0 "SSQTRAMP",
-    Life.findPdaBy (v + lit (aData + v3Trampoline)) [(lit (nameAt 0), 8), (v + lit aKey, 32)],
-    isPda 425 (acct 4),
+    .ite (eq (at_ countAt) 4)
+      (checkFrozenOrPastWind v)
+      (.all [
+        must 420 (eq (at_ countAt) 5),
+        nonzero 423 32 v (aData + v3Trampoline),
+        signer 424 (acct 4),
+        putName 0 "SSQTRAMP",
+        Life.findPdaBy (v + lit (aData + v3Trampoline)) [(lit (nameAt 0), 8), (v + lit aKey, 32)],
+        isPda 425 (acct 4)]),
     same 426 32 dest (lit cEffRecip) aKey 0,
     paySolFromVault 427 v dest (at_ cAmount)]
 
@@ -617,11 +640,11 @@ def claimExit : Stm :=
     put cClaimed (w8 ob (aData + obClaimedCount) + 1),
     must 413 (le (at_ cClaimed) (at_ cExitsCnt)),
     .st .b8 ob (aData + obClaimedCount) (at_ cClaimed),
-    -- Resolve `SETTLER_SENTINEL` (`[0xFF; 32]`) to `BatchOutbox.opener` on plain value exits.
+    -- Resolve `SETTLER_SENTINEL` (`[0xFF; 32]`) to `BatchOutbox.opener` for value exits and four-account recovery.
     copy 32 (lit cEffRecip) ixd 0 cxRecipient,
     .ite (isAllFf32 ixd cxRecipient)
       (.all [
-        must 414 (eq (any32 ixd cxCallHash) 0),
+        need 414 [eq (any32 ixd cxCallHash) 0, eq (at_ countAt) 4],
         copy 32 (lit cEffRecip) ob 0 (aData + obOpener)])
       .skip,
     -- Dispatch payout: call exit (`call_hash != 0`) vs native SOL (`mint == 0`) vs SPL `TransferChecked`.

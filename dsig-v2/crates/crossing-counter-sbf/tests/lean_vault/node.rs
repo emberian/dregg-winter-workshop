@@ -313,6 +313,8 @@ fn vault_v3_sol_lifecycle_settle_lag_force_window_and_outbox_close() {
     let parsed_v0 = v::VaultV3::from_bytes(&b.get(&vault).data).unwrap();
     assert_eq!((parsed_v0.batch_seq, parsed_v0.inbox_seq, parsed_v0.last_l1_ref_slot, parsed_v0.sol_reserve), (0, 0, 100, 0));
 
+    assert_eq!(parsed_v0.last_inbox_progress_slot, 100);
+
     // Enqueue 2 SOL deposits at slots 110 and 120.
     b.clock(110, 1_010);
     let inbox_0 = at(&[v::INBOX_V3_SEED, vault.as_ref(), &0u64.to_le_bytes()]);
@@ -443,6 +445,8 @@ fn vault_v3_sol_lifecycle_settle_lag_force_window_and_outbox_close() {
 
     // Zero-advance `OP_SETTLE (3)` (`consumed_to == consumed_seq == 1`, `consumed_inbox_chain == [0; 32]`) + `SSQROT01` rotation
     // succeeds even though `inbox_0` was closed!
+    assert_eq!(v_b0.last_inbox_progress_slot, 195);
+    b.clock(290, 1_190);
     let comm_1 = [0x88u8; 32];
     let enc_1 = [0x99u8; 32];
     let rot_hash = v::rotation_update_hash_v3(&H, &comm_1, &enc_1);
@@ -458,7 +462,7 @@ fn vault_v3_sol_lifecycle_settle_lag_force_window_and_outbox_close() {
         proved_committee_root: comm_0,
         consumed_inbox_chain: [0; 32],
         consumed_to: 1,
-        l1_ref_slot: 140,
+        l1_ref_slot: v_b0.last_l1_ref_slot,
     };
     b.put(receipt_pk, DECIDER_PROGRAM, 10_000_000, b1_stmt.to_verified_receipt(&CIRCUIT_KEY_ID, &[1; 32], &[2; 32], opener.as_array()).to_vec());
     let settle_b1_accts = metas(&v::settle_v3_accounts(
@@ -474,8 +478,10 @@ fn vault_v3_sol_lifecycle_settle_lag_force_window_and_outbox_close() {
     let v_b1 = v::VaultV3::from_bytes(&b.get(&vault).data).unwrap();
     assert_eq!((v_b1.epoch, v_b1.committee_root, v_b1.epoch_enc_key_hash, v_b1.batch_seq), (1, comm_1, enc_1, 2));
 
-    // Stage-2 `force_window` permissionless self-propose (`proved_committee_root == [0; 32]`):
-    // `last_settle_slot = 195`, `force_window = 100` -> refused at slot `295` (check 317), and refused past `295` if `consumed_to == consumed_seq` (check 318).
+    // The committee rotated five slots before the deadline without advancing the inbox.
+    // A self-proposal must still be possible at 296, but only with progress.
+    assert_eq!((v_b1.last_inbox_progress_slot, v_b1.last_settle_slot), (195, 290));
+    assert_eq!(v_b1.bump, parsed_v0.bump);
     let (rec1, _) = v::InboxRecordV3::from_account_bytes(&b.get(&inbox_1).data).unwrap();
     let root_3 = [0x40u8; 32];
     let outbox_2 = at(&[v::OUTBOX_V3_SEED, vault.as_ref(), &2u64.to_le_bytes()]);
@@ -520,7 +526,21 @@ fn vault_v3_sol_lifecycle_settle_lag_force_window_and_outbox_close() {
     );
     b.put(receipt_pk, DECIDER_PROGRAM, 10_000_000, self_prop_stmt.to_verified_receipt(&CIRCUIT_KEY_ID, &[1; 32], &[2; 32], opener.as_array()).to_vec());
     send_lean(&mut b, PROGRAM, &[], settle_b2_accts, vec![v::OP_SETTLE], &[]).unwrap();
-    assert_eq!(v::VaultV3::from_bytes(&b.get(&vault).data).unwrap().state_root, root_3);
+    let advanced = v::VaultV3::from_bytes(&b.get(&vault).data).unwrap();
+    assert_eq!((advanced.state_root, advanced.last_inbox_progress_slot), (root_3, 296));
+
+    // With an empty inbox even an off-chain settlement refreshes both clocks.
+    let idle = v::SettleStatementV3 {
+        pre_root: root_3, post_root: [0x41; 32], proved_committee_root: comm_1,
+        consumed_inbox_chain: [0; 32], ..self_prop_stmt
+    };
+    b.clock(300, 1_200);
+    b.put(receipt_pk, DECIDER_PROGRAM, 10_000_000, idle.to_verified_receipt(&CIRCUIT_KEY_ID, &[1; 32], &[2; 32], opener.as_array()).to_vec());
+    let accounts = metas(&v::settle_v3_accounts(*me.as_array(), *vault.as_array(), *receipt_pk.as_array(),
+        *vault.as_array(), *SYSTEM.as_array(), *vault.as_array(), *vault.as_array()));
+    send_lean(&mut b, PROGRAM, &[], accounts, vec![v::OP_SETTLE], &[]).unwrap();
+    let empty = v::VaultV3::from_bytes(&b.get(&vault).data).unwrap();
+    assert_eq!((empty.last_inbox_progress_slot, empty.last_settle_slot), (300, 300));
 
     // `OP_CLAIM_EXIT (4)` on Batch 0 (`outbox_0`): claim exit 0 (Bob) and exit 1 (`SETTLER_SENTINEL` -> `opener`), closing `outbox_0`!
     let (_, sibs_0) = v::exit_v3_proof(&H, vault.as_array(), 0, &exits_b0, 0);
@@ -762,7 +782,7 @@ fn vault_v3_wind_out_reclaim_unconsumed_and_escape_frozen_sol_and_spl() {
         PROGRAM,
         &[],
         metas(&v::enqueue_sol_v3_accounts(*me.as_array(), *vault.as_array(), *inbox_0.as_array(), *SYSTEM.as_array())),
-        v::encode_enqueue_v3(&[0; 32], 6_000_000, alice.as_array(), alice.as_array(), v::INBOX_KIND_DEPOSIT, 0, b""),
+        v::encode_enqueue_v3(&[0; 32], 8_000_000, alice.as_array(), alice.as_array(), v::INBOX_KIND_DEPOSIT, 0, b""),
         &[],
     )
     .unwrap();
@@ -780,25 +800,37 @@ fn vault_v3_wind_out_reclaim_unconsumed_and_escape_frozen_sol_and_spl() {
     let v_mid = v::VaultV3::from_bytes(&b.get(&vault).data).unwrap();
     let root_1 = [0x25u8; 32];
     let rcpt = Address::new_from_array([0x85; 32]);
+    // Two SOL calls, one to the committed recipient and one to the outbox opener.
+    let outbox = at(&[v::OUTBOX_V3_SEED, vault.as_ref(), &0u64.to_le_bytes()]);
+    let opener = Keypair::new_from_array([0x86; 32]).pubkey();
+    b.put(opener, SYSTEM, 1_000_000, vec![]);
+    let call = v::ExitV3 { mint: [0; 32], amount: 1_000_000, decimals: 0, recipient: *alice.as_array(), call_hash: [7; 32] };
+    let exits = [call, v::ExitV3 { recipient: v::SETTLER_SENTINEL_V3, ..call }];
+    let (root, _) = v::exit_v3_proof(&H, vault.as_array(), 0, &exits, 0);
+    let claim = |i: usize| {
+        let (_, path) = v::exit_v3_proof(&H, vault.as_array(), 0, &exits, i);
+        v::encode_claim_exit_v3(0, i as u64, &exits[i], &path).to_vec()
+    };
+    let to = |dest: Address| metas(&v::claim_exit_sol_v3_accounts(*vault.as_array(), *outbox.as_array(), *dest.as_array(), *opener.as_array()));
     let stmt = v::SettleStatementV3 {
         instance_id: *vault.as_array(),
         pre_root: root_0,
         post_root: root_1,
         next_committee_or_enc_update: [0; 32],
-        exits_merkle_root: [0; 32],
-        exits_count: 0,
-        exits_sol_total: 0,
+        exits_merkle_root: root,
+        exits_count: 2,
+        exits_sol_total: 2_000_000,
         proved_committee_root: comm,
         consumed_inbox_chain: v_mid.inbox_chain,
         consumed_to: 2,
         l1_ref_slot: 100,
     };
-    b.put(rcpt, DECIDER_PROGRAM, 10_000_000, stmt.to_verified_receipt(&CIRCUIT_KEY_ID, &[1; 32], &[2; 32], me.as_array()).to_vec());
+    b.put(rcpt, DECIDER_PROGRAM, 10_000_000, stmt.to_verified_receipt(&CIRCUIT_KEY_ID, &[1; 32], &[2; 32], opener.as_array()).to_vec());
     send_lean(
         &mut b,
         PROGRAM,
         &[],
-        metas(&v::settle_v3_accounts(*me.as_array(), *vault.as_array(), *rcpt.as_array(), *vault.as_array(), *SYSTEM.as_array(), *vault.as_array(), *vault.as_array())),
+        metas(&v::settle_v3_accounts(*me.as_array(), *vault.as_array(), *rcpt.as_array(), *outbox.as_array(), *SYSTEM.as_array(), *vault.as_array(), *vault.as_array())),
         vec![v::OP_SETTLE],
         &[],
     )
@@ -827,17 +859,32 @@ fn vault_v3_wind_out_reclaim_unconsumed_and_escape_frozen_sol_and_spl() {
 
     // Before `last_settle_slot (100) + wind_slots (200) = 300`, reclaim is refused (check 16).
     b.clock(300, 1_300);
+    assert_eq!(send_lean(&mut b, PROGRAM, &[], to(alice), claim(0), &[]), Err(Some(16)));
+    assert_eq!(send_lean(&mut b, PROGRAM, &[], to(opener), claim(1), &[]), Err(Some(16)));
     let reclaim_sol_accts = metas(&v::reclaim_unconsumed_sol_v3_accounts(*vault.as_array(), *inbox_2.as_array(), *alice.as_array()));
     assert_eq!(send_lean(&mut b, PROGRAM, &[], reclaim_sol_accts.clone(), vec![v::OP_RECLAIM_UNCONSUMED_INBOX], &[]), Err(Some(16)));
 
     // At slot `301 > 300`, `OP_RECLAIM_UNCONSUMED_INBOX (6)` latches `frozen = 1`, refunds 2.5M SOL + rent, and closes `inbox_2`!
     b.clock(301, 1_301);
+    assert_eq!(send_lean(&mut b, PROGRAM, &[], to(opener), claim(0), &[]), Err(Some(426)));
+    let before = b.get(&alice).lamports;
+    send_lean(&mut b, PROGRAM, &[], to(alice), claim(0), &[]).unwrap();
+    assert_eq!(b.get(&alice).lamports - before, call.amount);
+    assert!(!v::VaultV3::from_bytes(&b.get(&vault).data).unwrap().frozen);
+    assert_eq!(send_lean(&mut b, PROGRAM, &[], to(alice), claim(0), &[]), Err(Some(412)));
     let alice_pre = b.get(&alice).lamports;
     let inbox2_rent = b.get(&inbox_2).lamports;
     send_lean(&mut b, PROGRAM, &[], reclaim_sol_accts.clone(), vec![v::OP_RECLAIM_UNCONSUMED_INBOX], &[]).unwrap();
     assert!(v::VaultV3::from_bytes(&b.get(&vault).data).unwrap().frozen);
     assert_eq!(b.get(&alice).lamports - alice_pre, 2_500_000 + inbox2_rent);
     assert!(b.lean.get_account(&inbox_2).is_none());
+    let rent = b.get(&outbox).lamports;
+    let before = b.get(&opener).lamports;
+    assert_eq!(send_lean(&mut b, PROGRAM, &[], to(alice), claim(1), &[]), Err(Some(426)));
+    send_lean(&mut b, PROGRAM, &[], to(opener), claim(1), &[]).unwrap();
+    assert_eq!(b.get(&opener).lamports - before, call.amount + rent);
+    assert!(b.lean.get_account(&outbox).is_none());
+    assert_eq!(v::VaultV3::from_bytes(&b.get(&vault).data).unwrap().last_inbox_progress_slot, 100);
     // Reclaiming already-closed `inbox_2` or consumed `inbox_0` is refused!
     assert!(send_lean(&mut b, PROGRAM, &[], reclaim_sol_accts, vec![v::OP_RECLAIM_UNCONSUMED_INBOX], &[]).is_err());
     assert_eq!(

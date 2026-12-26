@@ -2012,7 +2012,7 @@ impl NodeCore {
                 // A prover may already have published a checked prefix, even
                 // if no new signed header ever arrived here. Poll once a slot.
                 let self_propose = matches!(self.of, Role::Prover(_) | Role::Sequencer(_))
-                    && c.manifest.custody.as_ref().is_some_and(|p| l1.slot.saturating_sub(l1.last_settled_slot) > p.force_window)
+                    && c.manifest.custody.as_ref().is_some_and(|p| l1.slot.saturating_sub(l1.last_inbox_progress_slot) > p.force_window)
                     && !l1.frozen && l1.inbox < l1.deposits_total_count
                     && c.l1.as_ref().is_none_or(|old| old.slot != l1.slot);
                 c.l1 = Some(l1);

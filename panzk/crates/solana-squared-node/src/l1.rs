@@ -94,6 +94,9 @@ pub struct L1VaultSnapshot {
     /// Slots that an entry may wait: the vault takes no batch that leaves an older one behind.
     pub window: u64,
     pub last_settled_slot: u64,
+    /// Slot from which permissionless inbox advancement is timed.
+    #[serde(default)]
+    pub last_inbox_progress_slot: u64,
     pub frozen: bool,
     pub reclaimed: u64,
     pub escaped: u64,
@@ -1919,6 +1922,7 @@ impl<R: L1Rpc> L1Adapter for VaultClient<R> {
             wind_slots: word(vault::V_WIND_SLOTS)?,
             window: word(vault::V_WINDOW)?,
             last_settled_slot: word(vault::V_SETTLED)?,
+            last_inbox_progress_slot: word(vault::V_SETTLED)?,
             frozen,
             reclaimed: word(vault::V_RECLAIMED)?,
             escaped: word(vault::V_ESCAPED)?,

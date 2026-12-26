@@ -991,7 +991,7 @@ pub const EXIT_LEAF_TAG_V3: &[u8; 8] = b"SSQEXIT3";
 pub const EXIT_NODE_TAG_V3: &[u8; 8] = b"SSQENOD3";
 pub const STAKE_ROSTER_TAG_V3: &[u8; 8] = b"SSQROSTR";
 
-/// Sentinel recipient on plain value exits (`call_hash == [0; 32]`) paying `BatchOutboxV3::opener`.
+/// Sentinel recipient on value exits and direct call recovery, paying `BatchOutboxV3::opener`.
 pub const SETTLER_SENTINEL_V3: [u8; 32] = [0xFF; 32];
 
 /// Forced / deposit L1 inbox record kinds (`InboxRecordV3::kind`).
@@ -1133,6 +1133,8 @@ pub struct VaultV3 {
     pub sol_reserve: u64,
     pub bump: u8,
     pub frozen: bool,
+    /// Last settlement that advanced or emptied the inbox, or the creation slot.
+    pub last_inbox_progress_slot: u64,
 }
 
 impl VaultV3 {
@@ -1159,7 +1161,11 @@ impl VaultV3 {
         put(&mut b, &mut at, self.force_window.to_le_bytes());
         put(&mut b, &mut at, self.wind_slots.to_le_bytes());
         put(&mut b, &mut at, self.sol_reserve.to_le_bytes());
-        put(&mut b, &mut at, [self.bump, u8::from(self.frozen), 0, 0, 0, 0, 0, 0]);
+        assert!(self.last_inbox_progress_slot < 1 << 48, "inbox progress slot exceeds u48");
+        let mut tail = (self.last_inbox_progress_slot << 16).to_le_bytes();
+        tail[0] = self.bump;
+        tail[1] = u8::from(self.frozen);
+        put(&mut b, &mut at, tail);
         b
     }
 
@@ -1188,7 +1194,7 @@ impl VaultV3 {
         let wind_slots = u64::from_le_bytes(get(b, &mut at));
         let sol_reserve = u64::from_le_bytes(get(b, &mut at));
         let tail: [u8; 8] = get(b, &mut at);
-        (tail[1] <= 1 && tail[2..] == [0; 6]).then_some(Self {
+        (tail[1] <= 1).then_some(Self {
             authority,
             namespace,
             decider_program,
@@ -1211,6 +1217,7 @@ impl VaultV3 {
             sol_reserve,
             bump: tail[0],
             frozen: tail[1] == 1,
+            last_inbox_progress_slot: u64::from_le_bytes(tail) >> 16,
         })
     }
 }
@@ -2488,6 +2495,7 @@ mod tests {
             consumed_seq: 40,
             last_l1_ref_slot: 1000,
             last_settle_slot: 1005,
+            last_inbox_progress_slot: 1001,
             lag_slots: 64,
             force_window: 128,
             wind_slots: 512,
@@ -2496,6 +2504,12 @@ mod tests {
             frozen: false,
         };
         assert_eq!(VaultV3::from_bytes(&v.to_bytes()), Some(v));
+        let high = VaultV3 { frozen: true, last_inbox_progress_slot: 0xfedc_ba98_7654, ..v };
+        let mut bytes = high.to_bytes();
+        assert_eq!(&bytes[408..], &[253, 1, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe]);
+        assert_eq!(VaultV3::from_bytes(&bytes), Some(high));
+        bytes[409] = 2;
+        assert!(VaultV3::from_bytes(&bytes).is_none());
 
         let payload = [0x42u8; 37];
         let ph = inbox_payload_hash_v3(&H, &payload);
