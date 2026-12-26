@@ -103,13 +103,25 @@ private def products : Policy :=
   ⟨[], .mk 3 none [.simple (.mul (.input 0) (.input 2)), .simple (.mul (.input 1) (.input 2)),
     .simple (.add (.node 0) (.node 1))] [.node 2] none, []⟩
 
-private def lengths : Policy :=
-  ⟨[], lowerLcnfToRvsdg 2 StructuredKernels.lengths, []⟩
+/-- Two independently encoded ULEB128 lengths and a common unit price.
+The loop states precede the three arguments. After the second loop, the
+decoded lengths are variables 4 and 1, and the price is variable 8.
+Each let shifts the previous variables by one. -/
+def pricedLengths : LcnfCode Word64 :=
+  .jpLoop [.bvar 0, .const 0#64, .const 1#64] 8 StructuredKernels.varintBody <|
+  .jpLoop [.bvar 4, .const 0#64, .const 1#64] 8 StructuredKernels.varintBody <|
+  .letValue (.binOp .mul (.bvar 4) (.bvar 8)) <|
+  .letValue (.binOp .mul (.bvar 9) (.bvar 2)) <|
+  .letValue (.binOp .add (.bvar 0) (.bvar 1)) (.ret (.bvar 0))
 
--- The checked common factor, and two tail-controlled loops driven before publication.
+def lengthsAtPrice : Policy := ⟨[], lowerLcnfToRvsdg 3 pricedLengths, []⟩
+
+-- The slotted rewrite sees a common factor in the straight-line region.
+-- In the program with loops it is still available to the flat circuit finder.
 #guard StructuredKernels.size (compile 8 products) = some (1, 1, 0)
 #guard (listing 8 products).isSome
-#guard StructuredKernels.size (compile 64 lengths) = some (31, 0, 0)
-#guard (listing 64 lengths).isSome
+#guard (evalLcnf (wordEnv []) [0xAA268EE5#64, 0x7f#64, 13#64] [] pricedLengths).1 == 8119956#64
+#guard StructuredKernels.size (compile 64 lengthsAtPrice) = some (33, 2, 0)
+#guard (listing 64 lengthsAtPrice).isSome
 
 end Dsig.Compiler.SlabSupercompilePolicy
