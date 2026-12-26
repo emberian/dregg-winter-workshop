@@ -179,6 +179,43 @@ theorem lift_acc_flushed {cfg : Cfg} {pc : Word} {n : Nat} {dirs : List Bool} {L
   exact (lift_ok hL (s0 := s0) (P0 := s0.mem) (inp := cfg.srcs.map (srcVal s0) ++ List.replicate cfg.nport 0)
     ⟨⟨_, rfl⟩, fun _ _ => rfl⟩ (by simp)).unflushed h
 
+/-- Pull the receiver's checks on the finished program back through the final register
+materialization. In particular, the condition bits discharge the pending checks and the
+extra registers appended by the finisher do not change any port access. -/
+theorem facts_of_finish {cfg : Cfg} {s0 : State} {P0 : Mem} {inp : List Word} {σ σf : St}
+    (okσ : OkInv cfg inp σ) (hfin : σ.finish = some σf) (hap : codeApart cfg σ = true)
+    (hcode : ∀ p ∈ σf.pcs.toList, s0.mem.read32 p = cfg.code p)
+    (hrom : ∀ x ∈ σf.roms.toList, s0.mem x = (cfg.rom x).getD 0)
+    (hcond : ∀ q ∈ σf.conds.toList, (σf.b.vals inp).getD q 0 = 1)
+    (hport : PortOk cfg P0 inp σf) :
+    Facts cfg s0 P0 inp σ ∧ (∀ s, Agrees s0 P0 inp σ s → Agrees s0 P0 inp σf s) := by
+  obtain ⟨-, fpcs, -, fext, froms, fag, fc, facc, -⟩ := finish_ok (s0 := s0) (P0 := P0) okσ hfin
+  obtain ⟨hc1, hc2⟩ := fc hcond
+  simp only [codeApart, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true'] at hap
+  obtain ⟨hap1, hap2⟩ := hap
+  have hap' : ∀ p ∈ σ.pcs.toList, ∀ r ∈ σ.log, r.overlaps p 4 = false := by
+    intro p hp r hr
+    have := List.all_eq_true.1 hap1 r hr
+    rw [← Array.all_toList] at this
+    simpa using List.all_eq_true.1 this p hp
+  have hro : σ.flushed = true → ∀ p ∈ σ.pcs.toList, ∀ i < 4, cfg.ro (p + BitVec.ofNat 64 i) = true := by
+    intro hf p hp i hi
+    rcases hap2 with h2 | h2
+    · rw [hf] at h2; cases h2
+    · have := Array.all_eq_true.1 h2
+      obtain ⟨k, hk, rfl⟩ := List.getElem_of_mem hp
+      have := this k (by simpa using hk)
+      simp only [List.all_eq_true, List.mem_range] at this
+      simpa using this i hi
+  have hpσ : PortOk cfg P0 inp σ := by
+    obtain ⟨u, hu⟩ := fext.vals (inp := inp)
+    unfold PortOk at hport ⊢
+    rw [facc, hu, accW_append u okσ.acc] at hport
+    exact hport
+  exact ⟨⟨fun p hp => hcode p (by rw [fpcs]; exact hp),
+      fun p hp r hr i hi => byte_far r p 4 i hi (by decide) (hap' p hp r hr), hro, hc1, hc2,
+      fun x hx => hrom x (by rw [froms]; exact hx), hpσ⟩, fag⟩
+
 /-- **A lifted region runs as its program says.** For every configuration `cfg`, start `pc`,
 length `n`, directions and lifted region `L` (`lift cfg pc n dirs = some L`), and every machine
 state `s0` running at `pc`: let `inp` be the input words `cfg.srcs` names at `s0` followed by the
@@ -223,34 +260,7 @@ theorem lift_sound {cfg : Cfg} {pc : Word} {n : Nat} {dirs : List Bool} {L : Lif
       obtain ⟨o1, a1⟩ := start_ok (cfg := cfg) he hn pc
       have ln := liftN_lifts (s0 := s0) (P0 := P0) he n o1 hσ
       have okσ := ln.1
-      obtain ⟨-, fpcs, -, fext, froms, fag, fc, facc, -⟩ := finish_ok (s0 := s0) (P0 := P0) okσ hfin
-      obtain ⟨hc1, hc2⟩ := fc hcond
-      simp only [codeApart, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true'] at hap
-      obtain ⟨hap1, hap2⟩ := hap
-      have hap' : ∀ p ∈ σ.pcs.toList, ∀ r ∈ σ.log, r.overlaps p 4 = false := by
-        intro p hp r hr
-        have := List.all_eq_true.1 hap1 r hr
-        rw [← Array.all_toList] at this
-        simpa using List.all_eq_true.1 this p hp
-      have hro : σ.flushed = true → ∀ p ∈ σ.pcs.toList, ∀ i < 4, cfg.ro (p + BitVec.ofNat 64 i) = true := by
-        intro hf p hp i hi
-        rcases hap2 with h2 | h2
-        · rw [hf] at h2; cases h2
-        · have := Array.all_eq_true.1 h2
-          obtain ⟨k, hk, rfl⟩ := List.getElem_of_mem hp
-          have := this k (by simpa using hk)
-          simp only [List.all_eq_true, List.mem_range] at this
-          simpa using this i hi
-      have hpσ : PortOk cfg P0 inp σ := by
-        have hp' : PortOk cfg P0 inp σf := hport
-        obtain ⟨u, hu⟩ := fext.vals (inp := inp)
-        unfold PortOk at hp' ⊢
-        rw [facc, hu, accW_append u okσ.acc] at hp'
-        exact hp'
-      have hfacts : Facts cfg s0 P0 inp σ :=
-        ⟨fun p hp => hcode p (by simp only at hp ⊢; rw [fpcs]; exact hp),
-          fun p hp r hr i hi => byte_far r p 4 i hi (by decide) (hap' p hp r hr), hro, hc1, hc2,
-          fun x hx => hrom x (by simp only; rw [froms]; exact hx), hpσ⟩
+      obtain ⟨hfacts, fag⟩ := facts_of_finish (s0 := s0) okσ hfin hap hcode hrom hcond hport
       obtain ⟨s, l, ag⟩ := ln.2.2 s0 (a1 s0 rfl hrun hpc hknown) hfacts
       exact ⟨s, l, fag _ ag⟩
     · simp at hL
@@ -396,7 +406,7 @@ theorem lift_out {cfg : Cfg} {pc : Word} {n : Nat} {dirs : List Bool} {L : Lifte
   · rw [a.output]; congr 1; apply List.map_congr_left; intro y hy
     rw [hmem _ (Or.inr (Or.inr hy)), hp]; rfl
 
-#assert_std_axioms lift_sound lift_out lift_ok lift_acc_rd lift_acc_flushed finish_ok chks_res chk_sound addiw_offVal base_ro
+#assert_std_axioms facts_of_finish lift_sound lift_out lift_ok lift_acc_rd lift_acc_flushed finish_ok chks_res chk_sound addiw_offVal base_ro
   add_res sub_res or_res and_res cond_res srliw_eq slliw_eq sraiw_eq sext_lo ext_res lookup_ok assemble_bits
   block_res bits_res
 
