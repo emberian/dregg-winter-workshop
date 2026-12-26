@@ -9,6 +9,7 @@
 //! * [`Op::Shield`] makes notes of what another account of the transaction pays in;
 //! * [`Op::Swap`] trades many owners' notes with one public venue of the ledger, at once: a constant-product pool ([`super::fission`]),
 //!   a concentrated-liquidity pool ([`super::fission_clmm`]) or an order book ([`super::fission_lob`]), whichever account the key names;
+//! * [`Op::Flow`] pays every order of a flow curve that cleared, two notes each, whether it was filled or not ([`super::flow_keeper`]);
 //! * [`Op::Bought`] makes the notes that a private child's orders bought ([`super::private_l3`]);
 //! * [`Op::Exit`] spends a note to an address above;
 //! * [`Op::Renew`] spends a note into new ones of this account, and nothing moves: a payment inside it, or an owner that takes back an
@@ -58,7 +59,7 @@ use dreggference_wire::pool5_banked::{BankedCircuit, prove_banked_sbf};
 use dsig_binfield::{BinZkProfile, Destination};
 use dsig_field::rng::XofRng;
 use dsig_sheetpan::sorted_gap_nft::BatchInsertWitness;
-use dsig_slab::slab_circuit::{LoadedSlabCircuit, prove_slab_circuit};
+use dsig_slab::slab_circuit::{LoadedSlabCircuit, SlabCircuitProof, prove_slab_circuit};
 use dsig_solana_wire::claim_run::{self, Head, Refused, shielded as on_l1};
 use dsig_solana_wire::pcs::SolanaSecurityTier;
 use dsig_solana_wire::keccak::HostKeccak256;
@@ -70,8 +71,11 @@ use crate::checked;
 use super::fission::{self, Ask, Book, Order, Pool, PoolKey};
 use super::fission_clmm::{self, ClmmKey, ClmmPool};
 use super::fission_lob::{self, LobKey, Orderbook};
+use super::flow_curve::FlowSide;
+use super::flow_keeper::{FlowClear, KeeperFillCap};
+use super::flow_settle::{self, Settled, Terms};
 use super::routed_nullifiers::{self, Block, Refusal, RoutedArchive, RoutedParams, RoutedVerifier, SpendTx, closing, cover};
-use super::shielded_note::{LADDER_DEPTH, LADDER_LEVELS, NEAR, SPREAD, TERMS_TAG, exit_binding, exit_notes, intent_notes, pay_binding, renew_binding, renew_notes, swap_binding};
+use super::shielded_note::{LADDER_DEPTH, LADDER_LEVELS, NEAR, SPREAD, TERMS_TAG, exit_binding, exit_notes, flow_order_binding_of, flow_settle_binding, intent_notes, pay_binding, renew_binding, renew_notes, swap_binding};
 pub use super::shielded_note::{
     CIRCUITS, CLEAR_KEY_SBF, Hash, NoteRecord, Offer, Owned, Rate, SPEND_KEY_SBF, ShieldedKey, Spending, WayOut, bytes, note_asset, owner_of, pay_to, receive, scope, shield_salt, words,
 };
@@ -788,11 +792,211 @@ impl Swap {
     }
 }
 
+/// The spend that makes an order's escrow note, and what it is bound to beside the account and the venue.
+#[derive(Clone, Debug)]
+pub struct FlowSpend {
+    pub spend: Spend,
+    pub until: u64,
+    /// [`super::shielded_note::flow_ciphertext_digest`] of the order's ciphertext.
+    pub ciphertext: Hash,
+}
+
+/// The orders of a flow curve, paid in the block that clears them (Lean `PanZk.Pool.FlowKeeperSettle`).
+#[derive(Clone, Debug)]
+pub struct FlowBatch {
+    /// The orders, all that the batch's sums are of.
+    pub orders: Vec<FlowSpend>,
+    pub paid: FlowPaid,
+}
+
+/// How they are paid: what the batch cleared at, the notes and the proofs. A batch's public part has this, and its orders beside it.
+#[derive(Clone, Debug)]
+pub struct FlowPaid {
+    /// What the two notes of each order hold, for who has their salt alone ([`super::shielded_note::seal_flow_amount`]): the record by which an owner finds them is older than the amounts.
+    pub amounts: Vec<[[u8; 24]; 2]>,
+    pub clear: FlowClear,
+    /// The money note and the goods note of each order.
+    pub notes: Vec<[Hash; 2]>,
+    /// For each run of [`FLOW_RUN`] orders the grains that came from outside of it and went there, and the proof that it is paid.
+    pub runs: Vec<([u64; 2], SlabCircuitProof)>,
+    /// What the pool paid for the grains that the buyers and the sellers do not have of each other. `None` where there are none.
+    pub pool_paid: Option<u64>,
+}
+
+/// The orders that one proof settles.
+pub const FLOW_RUN: usize = flow_settle::SIZES[1];
+
+/// What a flow curve's venue is called in its orders: the pool's address.
+pub fn flow_venue(key: &ShieldedKey) -> Hash {
+    bytes(&short(&key.pool))
+}
+
+/// The order that gets the grains a batch lacks from the pool, or sells it those that are too many, at the batch's price or better. What the pool pays beyond that
+/// stays in the account's port and is nobody's, so whoever makes a batch gains nothing by its choice.
+pub fn flow_ask(clear: &FlowClear, into: u128, out: u128) -> Result<Option<Ask>, String> {
+    let n = u64::try_from(into.abs_diff(out)).map_err(|_| "an amount")?;
+    let of = |unit: u64| n.checked_mul(unit).filter(|x| *x < LIMIT).ok_or("an amount");
+    let (money, goods) = (of(clear.price)?, of(clear.size)?);
+    Ok(match into.cmp(&out) {
+        core::cmp::Ordering::Equal => None,
+        core::cmp::Ordering::Greater => Some(Ask { sell: false, amount: money, least: goods }),
+        core::cmp::Ordering::Less => Some(Ask { sell: true, amount: goods, least: money }),
+    })
+}
+
+impl FlowPaid {
+    /// Pay the orders that `caps` open, which cleared at `clear`, for the account `key` with the scope `scope`. `pool_paid` is what its pool pays for [`flow_ask`].
+    pub fn prove(
+        key: &ShieldedKey, scope: &Hash, clear: FlowClear, caps: &[KeeperFillCap], pool_paid: Option<u64>, profile: BinZkProfile, seed: [u8; 32],
+    ) -> Result<Self, String> {
+        let (mut notes, mut runs) = (Vec::with_capacity(caps.len()), Vec::new());
+        for (i, run) in caps.chunks(FLOW_RUN).enumerate() {
+            let [mut bought, mut sold] = [0u64; 2];
+            for c in run {
+                let n = c.fill(&clear).ok_or("an escrow that does not cover its order")?.0;
+                let side = if c.spec.side == FlowSide::Sell { &mut sold } else { &mut bought };
+                *side = side.checked_add(n).ok_or("an amount")?;
+            }
+            let (into, out) = (bought.saturating_sub(sold), sold.saturating_sub(bought));
+            let t = Terms { venue: flow_venue(key), money: note_asset(NATIVE), goods: note_asset(key.asset), clear, into, out };
+            let seed = digest50(b"solana-squared.flow-run/v1", &[&seed, &(i as u64).to_le_bytes()])[..32].try_into().expect("32 bytes");
+            let (orders, proof) = t.prove(run, &flow_settle_binding(scope), profile, seed)?;
+            notes.extend(orders.iter().map(|[_, m, g]| [*m, *g]));
+            runs.push(([into, out], proof));
+        }
+        let amounts = caps.iter().map(|cap| {
+            let mint = cap.mint(&clear, &note_asset(NATIVE), &note_asset(key.asset)).ok_or("Invalid flow mint.")?;
+            Ok::<_, String>([super::shielded_note::seal_flow_amount(&mint.money)?, super::shielded_note::seal_flow_amount(&mint.goods)?])
+        }).collect::<Result<Vec<_>, _>>()?;
+        Ok(FlowPaid { clear, notes, runs, pool_paid, amounts })
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut b = self.clear.to_bytes().to_vec();
+        b.push(self.pool_paid.is_some() as u8);
+        b.extend(self.pool_paid.unwrap_or(0).to_le_bytes());
+        b.extend((self.notes.len() as u32).to_le_bytes());
+        b.extend(self.notes.as_flattened().as_flattened());
+        for (crossed, proof) in &self.runs {
+            let p = proof.to_bytes();
+            crossed.iter().chain([&(p.len() as u64)]).for_each(|n| b.extend(n.to_le_bytes()));
+            b.extend(p);
+        }
+        b.extend(self.amounts.as_flattened().as_flattened());
+        b
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Option<Self> {
+        let (clear, b) = b.split_first_chunk::<33>()?;
+        let (has, b) = b.split_first()?;
+        let (paid, b) = b.split_first_chunk::<8>()?;
+        let (n, b) = b.split_first_chunk::<4>()?;
+        let (n, paid) = (u32::from_le_bytes(*n) as usize, u64::from_le_bytes(*paid));
+        let (notes, mut b) = b.split_at_checked(n.checked_mul(64)?)?;
+        let mut runs = Vec::new();
+        for _ in 0..n.div_ceil(FLOW_RUN) {
+            let (head, rest) = b.split_first_chunk::<24>()?;
+            let [into, out, len] = std::array::from_fn(|i| u64::from_le_bytes(head[8 * i..8 * i + 8].try_into().expect("8 bytes")));
+            let (p, rest) = rest.split_at_checked(usize::try_from(len).ok()?)?;
+            runs.push(([into, out], SlabCircuitProof::from_bytes(p)?));
+            b = rest;
+        }
+        let pool_paid = match has {
+            0 if paid == 0 => None,
+            1 => Some(paid),
+            _ => return None,
+        };
+        let notes = notes.as_chunks::<32>().0.as_chunks::<2>().0.to_vec();
+        let amounts = b.as_chunks::<24>().0.as_chunks::<2>().0.to_vec();
+        if b.len() != n.checked_mul(48)? {
+            return None;
+        }
+        Some(FlowPaid { clear: FlowClear::from_bytes(clear)?, notes, runs, pool_paid, amounts })
+    }
+
+    /// The grains that came from outside of the orders and went there.
+    pub fn crossed(&self) -> [u128; 2] {
+        [0, 1].map(|i| self.runs.iter().map(|r| u128::from(r.0[i])).sum())
+    }
+
+    /// The order to the pool, and what the account moves by it.
+    pub fn moves(&self, key: &ShieldedKey) -> Result<(Option<Ask>, [i64; 2]), String> {
+        let [into, out] = self.crossed();
+        let ask = flow_ask(&self.clear, into, out)?;
+        match (ask, self.pool_paid) {
+            (None, None) => Ok((None, [0, 0])),
+            (Some(a), Some(paid)) if paid >= a.least => {
+                let m = Order { pool: key.pool, asset: key.asset, ask: a, fee: 0, until: 0 }.moves(paid).ok_or("an amount")?;
+                Ok((ask, m))
+            }
+            _ => Err("a pool that does not pay the batch's price".into()),
+        }
+    }
+}
+
+impl FlowBatch {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut b = (self.orders.len() as u32).to_le_bytes().to_vec();
+        for o in &self.orders {
+            let s = o.spend.to_bytes();
+            b.extend(o.until.to_le_bytes());
+            b.extend(o.ciphertext);
+            b.extend((s.len() as u32).to_le_bytes());
+            b.extend(s);
+        }
+        b.extend(self.paid.to_bytes());
+        b
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Option<Self> {
+        let (n, mut b) = b.split_first_chunk::<4>()?;
+        let mut orders = Vec::new();
+        for _ in 0..u32::from_le_bytes(*n) {
+            let (head, rest) = b.split_first_chunk::<44>()?;
+            let (s, rest) = rest.split_at_checked(u32::from_le_bytes(head[40..].try_into().expect("4 bytes")) as usize)?;
+            let until = u64::from_le_bytes(head[..8].try_into().expect("8 bytes"));
+            orders.push(FlowSpend { spend: Spend::from_bytes(s)?, until, ciphertext: head[8..40].try_into().expect("32 bytes") });
+            b = rest;
+        }
+        Some(FlowBatch { orders, paid: FlowPaid::from_bytes(b)? })
+    }
+
+    /// The escrow and the two notes of each order.
+    fn settled(&self) -> Vec<Settled> {
+        self.orders.iter().zip(&self.paid.notes).map(|(o, [m, g])| [o.spend.made[0], *m, *g]).collect()
+    }
+
+    /// Check that every order is one of this account and is paid.
+    pub fn check(&self, key: &ShieldedKey, scope: &Hash, profile: BinZkProfile) -> Result<(), String> {
+        let n = self.orders.len();
+        if n == 0 || self.paid.notes.len() != n || self.paid.amounts.len() != n || self.paid.runs.len() != n.div_ceil(FLOW_RUN) {
+            return Err("a batch of no orders, or without two notes for each and a proof for each run".into());
+        }
+        let venue = flow_venue(key);
+        for (run, ([into, out], proof)) in self.settled().chunks(FLOW_RUN).zip(&self.paid.runs) {
+            let t = Terms { venue, money: note_asset(NATIVE), goods: note_asset(key.asset), clear: self.paid.clear, into: *into, out: *out };
+            t.check(run, &flow_settle_binding(scope), profile, proof)?;
+        }
+        self.orders.iter().try_for_each(|o| o.spend.check_for(scope, 0, &flow_order_binding_of(scope, &venue, o.until, &o.ciphertext), profile, false))
+    }
+
+    pub fn nullifiers(&self) -> Vec<Hash> {
+        self.orders.iter().flat_map(|o| o.spend.nullifiers).collect()
+    }
+
+    /// The notes it makes, in the tree's order: the two of each order, then each one's change.
+    pub fn made(&self) -> Vec<Hash> {
+        self.paid.notes.iter().flatten().copied().chain(self.orders.iter().flat_map(|o| [o.spend.made[1], o.spend.made[2]])).collect()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Op {
     /// Notes in the clear, paid for by the transaction's other accounts.
     Shield { notes: Vec<DrgPool5Note>, nonce: u64, opening: Opening },
     Swap(Box<Swap>),
+    /// Every order of a flow curve that cleared, paid.
+    Flow(Box<FlowBatch>),
     /// Children's orders, and what the pool paid for each.
     Bought(Vec<(Buy, u64)>),
     /// Lamports to an address above, and a fee.
@@ -896,6 +1100,25 @@ impl Op {
                 view.spend(&nfs, routed)?;
                 view.add(s.made())?;
                 book.order(st.tx, key.pool, key.asset, &s.ask, s.paid);
+                m
+            }
+            Op::Flow(f) => {
+                if key.on_l1() {
+                    return Err("a flow curve's orders, which L1 has no way yet to be shown".into());
+                }
+                if f.orders.iter().any(|o| st.slot > o.until) {
+                    return Err("an order past its last slot".into());
+                }
+                if f.orders.iter().any(|o| !view.anchors.contains(&o.spend.anchor)) {
+                    return Err("a spend under a root the account does not keep".into());
+                }
+                let (ask, m) = f.paid.moves(key)?;
+                f.check(key, scope, profile)?;
+                view.spend(&f.nullifiers(), routed)?;
+                view.add(f.made())?;
+                if let Some((ask, paid)) = ask.zip(f.paid.pool_paid) {
+                    book.order(st.tx, key.pool, key.asset, &ask, paid);
+                }
                 m
             }
             Op::Bought(buys) => {
@@ -1066,7 +1289,9 @@ impl ShieldedLeg {
                 let slots: Vec<_> = filled.chain(s.passed.iter().map(|x| (*x, [0; 32]))).collect();
                 proofs.push(slab(&s.proof, CLEAR_KEY_SBF, &clear_words(k, m, &s.rate, &s.back, &slots))?);
             }
-            Op::Bought(_) | Op::Pay { .. } => return Err("the orders of a private child, or a payment to a market, which L1 does not follow".into()),
+            Op::Bought(_) | Op::Pay { .. } | Op::Flow(_) => {
+                return Err("the orders of a private child or of a flow curve, or a payment to a market, which L1 does not follow".into());
+            }
         }
         let (account, active) = self.before.l1_image();
         let (mut v, mut witness) = (self.before.nullifiers.clone(), Vec::new());
@@ -1279,6 +1504,7 @@ impl Shielded {
         let (nfs, cms): (Vec<Hash>, Vec<Hash>) = match op {
             Op::Shield { notes, .. } => (vec![], notes.iter().map(DrgPool5Note::commitment).collect()),
             Op::Swap(s) => (s.intents.iter().flat_map(|x| x.nullifiers).collect(), s.made()),
+            Op::Flow(f) => (f.nullifiers(), f.made()),
             Op::Bought(buys) => (vec![], buys.iter().map(|(b, paid)| b.note(*paid).commitment()).collect()),
             Op::Exit { spend, .. } | Op::Pay { spend, .. } | Op::Renew { spend, .. } => (spend.nullifiers.to_vec(), spend.made.to_vec()),
         };
@@ -1345,6 +1571,18 @@ impl Shielded {
 
     fn back(&self, intents: &[Intent], c: &Clearing) -> Hash {
         intents[c.fills[0].at].offer.back(self.key.asset, c.left).commitment()
+    }
+
+    /// Pay the orders of a flow curve, at `slot`.
+    pub fn flowed(&self, f: FlowBatch, slot: u64) -> Result<Made, String> {
+        let (nfs, m) = (f.nullifiers(), f.paid.moves(&self.key)?.1);
+        self.made(Op::Flow(Box::new(f)), &nfs, m, slot)
+    }
+
+    /// The owner's part of an order of a flow curve: `owned` becomes the escrow note, change and an empty note.
+    pub fn escrow(&self, owned: &Owned, made: [DrgPool5Note; 3], until: u64, ciphertext: Hash, profile: BinZkProfile, seed: [u8; 32]) -> Result<FlowSpend, String> {
+        let binding = flow_order_binding_of(&self.scope(), &flow_venue(&self.key), until, &ciphertext);
+        Ok(FlowSpend { spend: self.spend(owned, made, 0, binding, profile, seed)?, until, ciphertext })
     }
 
     /// What a leg of this account states in the transaction `tx` of the ledger as `l` is.
@@ -1564,6 +1802,10 @@ pub fn proof_bytes(op: &Op) -> BTreeMap<&'static str, usize> {
         }
         Op::Exit { spend, .. } | Op::Pay { spend, .. } | Op::Renew { spend, .. } => {
             m.insert("spends", spend.proof.byte_len());
+        }
+        Op::Flow(f) => {
+            m.insert("spends", f.orders.iter().map(|o| o.spend.proof.byte_len()).sum());
+            m.insert("settlement", f.paid.runs.iter().map(|r| r.1.byte_len()).sum());
         }
         Op::Shield { .. } | Op::Bought(_) => {}
     }

@@ -1,0 +1,2853 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Hint-MLWE Homomorphic Flow Curves over `R_q = Z_q[X]/(X^256 + 1)` using the 122-bit 2-prime
+//! NTT CRT (`Q0 = 2^61 - 2^54 + 1`, `Q1 = 2^61 - 139263`), matching Lean `PanZk.Pool.FlowCurve`.
+//!
+//! ### Overview
+//! - **Exact Ring & 122-Bit 2-Prime NTT CRT**:
+//!   - `D = 256` (`0..127` buy step-deltas, `128..255` sell step-deltas).
+//!   - `Q0 = 0x1fc0_0000_0000_0001` (`Hfhss.Riesel61.p61`, `≡ 1 (mod 512)`).
+//!   - `Q1 = 0x1fff_ffff_fffd_e001` (`2^61 - 139263`, `≡ 1 (mod 8192)`).
+//!   - `Q = Q0 * Q1` (`~2^121.99`): `38`-bit aggregate volume headroom (`1,024 * 2^28` lots) plus
+//!     `64`-bit Hint-MLWE Gaussian flood (`2^30` batches) at rank `k = 4` (`N_lat = 1024`).
+//! - **5-NTT `Pool5Spend` Binding Hook** ([`verify_flow_order_ntt_relation`]):
+//!   Evaluates `4` matrix-row NTT products (`A_hat * r_hat`) and `1` inner-product NTT
+//!   (`<b_agg_hat, r_hat>`) tying `(side, lot_qty, limit_tick)` (or multi-tick step schedule) in
+//!   `escrow_note_cm` (`DRGPOOL5` 135-byte note commitment) to `(u_o, w_o)` with short
+//!   `(r_o, e_1, e_2)` — preventing malformed-vector batch poisoning in `O(1)` constraints
+//!   independent of validator count `N`.
+//! - **Homomorphic Batch Aggregation & `4,096 B` Partial Decryption**:
+//!   [`sum_flow_batch`] sums `1,000+` compressed orders in `u128` without individual decryption;
+//!   each validator emits one `4,096 B` [`FlowBatchShare`] (`d_i = s_i^T U + e_{hint, i}`) for
+//!   the entire batch, and [`reconstruct_excess_demand`] recovers the exact prefix-summed
+//!   [`AggregateExcessDemand`] (`buy_demand_by_tick`, `sell_supply_by_tick`) for `DarkLadder` and
+//!   `ScoringDealer`.
+//!
+//! Designed with zero filesystem/OS dependencies so `prover-wasm` / `wallet-wasm`
+//! (`cipherclerk.worker.ts`) can mount this file directly on `wasm32-unknown-unknown`.
+
+#![forbid(unsafe_code)]
+
+use super::flow_keeper::{FlowPayee, flow_terms};
+use dreggference_wire::pool5::DrgPool5Note;
+use dsig_field::keccak::{Sponge, TurboShake256};
+use zeroize::Zeroize;
+
+/// First 61-bit CRT prime: Riesel-61 `p61 = 2^61 - 2^54 + 1` (`Hfhss.Riesel61.p61`, `≡ 1 mod 512`).
+pub const Q0: u64 = 0x1fc0_0000_0000_0001;
+/// Second 61-bit CRT prime: `2^61 - 139263` (`≡ 1 mod 8192`).
+pub const Q1: u64 = 0x1fff_ffff_fffd_e001;
+
+/// Primitive 512th root of unity modulo [`Q0`]: `3^((Q0 - 1) / 512) mod Q0` (`PSI0^256 ≡ -1 mod Q0`).
+pub const PSI0: u64 = 0x1a2a_004f_1a88_74f6;
+/// Primitive 512th root of unity modulo [`Q1`]: `3^((Q1 - 1) / 512) mod Q1` (`PSI1^256 ≡ -1 mod Q1`).
+pub const PSI1: u64 = 0x1aa8_c38b_4bd5_0051;
+
+/// `256^{-1} mod Q0`.
+pub const INV256_Q0: u64 = 0x1fa0_4000_0000_0001;
+/// `256^{-1} mod Q1`.
+pub const INV256_Q1: u64 = 0x1fdf_ffff_fffd_e221;
+/// `Q0^{-1} mod Q1` for Garner CRT reconstruction into `[0, Q0 * Q1)`.
+pub const Q0_INV_MOD_Q1: u64 = 0x109a_74f8_6e8c_0721;
+
+/// Composite 122-bit modulus `Q = Q0 * Q1` (`5,275,373,608,271,066,263,017,014,779,029,872,641`).
+pub const FLOW_MODULUS_Q: u128 = (Q0 as u128) * (Q1 as u128);
+
+/// Cyclotomic ring degree `d = 256` (`R_q = Z_q[X]/(X^256 + 1)`).
+pub const FLOW_DEGREE: usize = 256;
+/// Number of price ticks per side (`0..127` buy step-deltas, `128..255` sell step-deltas).
+pub const FLOW_TICKS: usize = 128;
+/// Module-LWE rank `k = 4` (`N_lat = 4 * 256 = 1024`).
+pub const FLOW_RANK: usize = 4;
+
+/// Low bits dropped when compressing `u_o` in `Z_Q` (`122 - 16 = 106` bits retained per coeff).
+pub const FLOW_NU_U: u32 = 16;
+/// Bits retained per coefficient of compressed `u_o` (`106` bits; `4 * 106 = 424` bits = `53 B`).
+pub const FLOW_U_COMP_BITS: u32 = 122 - FLOW_NU_U;
+/// Exact byte length of compressed `u_o` (`4 * 256 * 106 / 8 = 13,568 B`).
+pub const FLOW_U_COMPRESSED_BYTES: usize = (FLOW_RANK * FLOW_DEGREE * FLOW_U_COMP_BITS as usize) / 8;
+
+/// Low bits dropped when compressing `w_o` in `Z_Q` (`122 - 18 = 104` bits = `13 B` per coeff).
+pub const FLOW_NU_W: u32 = 18;
+/// Bits retained per coefficient of compressed `w_o` (`104` bits = `13 B`).
+pub const FLOW_W_COMP_BITS: u32 = 122 - FLOW_NU_W;
+/// Exact byte length of compressed `w_o` (`256 * 13 = 3,328 B`).
+pub const FLOW_W_COMPRESSED_BYTES: usize = FLOW_DEGREE * (FLOW_W_COMP_BITS as usize / 8);
+
+/// Scaling shift `log2(Delta) = 82` (`Delta = 2^82`), leaving `> 38` bits of unsigned aggregate
+/// volume headroom per tick (`< Q / 2`) and `81` bits of rounding / Hint-MLWE flood margin.
+pub const FLOW_DELTA_SHIFT: u32 = 82;
+/// Message scaling factor `Delta = 2^82` in `Z_Q`.
+pub const FLOW_DELTA: u128 = 1u128 << FLOW_DELTA_SHIFT;
+/// `Delta mod Q0`.
+pub const FLOW_DELTA_MOD_Q0: u64 = (FLOW_DELTA % (Q0 as u128)) as u64;
+/// `Delta mod Q1`.
+pub const FLOW_DELTA_MOD_Q1: u64 = (FLOW_DELTA % (Q1 as u128)) as u64;
+
+/// Maximum aggregate lot volume per tick (`2^38 = 274,877,906,944` lots).
+pub const FLOW_MAX_AGGREGATE_LOTS: u64 = 1u64 << 38;
+/// Infinity-norm bound on freshly sampled encryption randomness/error `(r_o, e_1, e_2)`.
+pub const FLOW_SHORT_BOUND: i64 = 4;
+/// Effective infinity-norm bound on `u_o^{decomp} - A r_o` (`|e_1| + 2^{nu_u - 1}`).
+pub const FLOW_EFF_U_ERR_BOUND: i128 = (FLOW_SHORT_BOUND as i128) + (1i128 << (FLOW_NU_U - 1));
+/// Effective infinity-norm bound on `w_o^{decomp} - <b, r_o> - Delta * delta_o` (`|e_2| + 2^{nu_w - 1}`).
+pub const FLOW_EFF_W_ERR_BOUND: i128 = (FLOW_SHORT_BOUND as i128) + (1i128 << (FLOW_NU_W - 1));
+/// Maximum admissible centered residual `|rem| < 2^80` (`< Delta / 2 = 2^81`) during batch decode.
+pub const FLOW_MAX_DECRYPT_NOISE: i128 = 1i128 << 80;
+/// Exact byte size of `FlowBatchShare::d_share` (`256 * 2 * 8 = 4,096 B`).
+pub const FLOW_BATCH_SHARE_PAYLOAD_BYTES: usize = FLOW_DEGREE * 2 * 8;
+
+/// Domain tag for `DRGPOOL5` flow-curve escrow note `app_tag` (`11 B`, single-block `TurboSHAKE256`).
+pub const FLOW_ESCROW_APP_TAG_DOMAIN: &[u8; 11] = b"DRGFLOW5/v1";
+
+/// Polynomial over `R_q` in CRT representation (`[r_q0, r_q1]` per coefficient/slot).
+pub type CrtPoly = [[u64; 2]; FLOW_DEGREE];
+
+// ============================================================================
+// 1. Constant-Time 61-Bit Modular Arithmetic & Precomputed Shoup NTT Tables
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ShoupFactor {
+    w: u64,
+    shoup: u64,
+}
+
+#[inline(always)]
+const fn csub64(x: u64, m: u64) -> u64 {
+    let (diff, borrow) = x.overflowing_sub(m);
+    let keep = (borrow as u64).wrapping_neg();
+    (x & keep) | (diff & !keep)
+}
+
+#[inline(always)]
+pub const fn add_mod(a: u64, b: u64, q: u64) -> u64 {
+    csub64(a + b, q)
+}
+
+#[inline(always)]
+pub const fn sub_mod(a: u64, b: u64, q: u64) -> u64 {
+    let (diff, borrow) = a.overflowing_sub(b);
+    diff.wrapping_add(q & (borrow as u64).wrapping_neg())
+}
+
+#[inline(always)]
+pub const fn neg_mod(a: u64, q: u64) -> u64 {
+    if a == 0 { 0 } else { q - a }
+}
+
+#[inline(always)]
+pub const fn mul_mod(a: u64, b: u64, q: u64) -> u64 {
+    ((a as u128 * b as u128) % (q as u128)) as u64
+}
+
+#[inline(always)]
+const fn make_factor(w: u64, q: u64) -> ShoupFactor {
+    ShoupFactor {
+        w,
+        shoup: (((w as u128) << 64) / (q as u128)) as u64,
+    }
+}
+
+#[inline(always)]
+const fn mul_shoup_lazy(f: ShoupFactor, y: u64, q: u64) -> u64 {
+    let hi = ((f.shoup as u128 * y as u128) >> 64) as u64;
+    f.w.wrapping_mul(y).wrapping_sub(hi.wrapping_mul(q))
+}
+
+#[inline(always)]
+const fn mul_shoup(f: ShoupFactor, y: u64, q: u64) -> u64 {
+    csub64(mul_shoup_lazy(f, y, q), q)
+}
+
+pub const fn pow_mod(mut base: u64, mut exp: u64, q: u64) -> u64 {
+    let mut acc = 1u64;
+    base %= q;
+    while exp != 0 {
+        if (exp & 1) == 1 {
+            acc = mul_mod(acc, base, q);
+        }
+        base = mul_mod(base, base, q);
+        exp >>= 1;
+    }
+    acc
+}
+
+pub const fn inv_mod_prime(a: u64, q: u64) -> u64 {
+    assert!(a != 0 && a < q);
+    pow_mod(a, q - 2, q)
+}
+
+#[inline(always)]
+pub const fn bitrev8(x: u8) -> u8 {
+    x.reverse_bits()
+}
+
+const fn build_zeta_tables(q: u64, psi: u64) -> ([ShoupFactor; FLOW_DEGREE], [ShoupFactor; FLOW_DEGREE]) {
+    let mut zetas = [ShoupFactor { w: 0, shoup: 0 }; FLOW_DEGREE];
+    let mut zetas_inv = [ShoupFactor { w: 0, shoup: 0 }; FLOW_DEGREE];
+    let mut k = 0usize;
+    while k < FLOW_DEGREE {
+        let e = bitrev8(k as u8) as u64;
+        let z = pow_mod(psi, e, q);
+        let zi = inv_mod_prime(z, q);
+        zetas[k] = make_factor(z, q);
+        zetas_inv[k] = make_factor(zi, q);
+        k += 1;
+    }
+    (zetas, zetas_inv)
+}
+
+const TABLES_Q0: ([ShoupFactor; FLOW_DEGREE], [ShoupFactor; FLOW_DEGREE]) =
+    build_zeta_tables(Q0, PSI0);
+const TABLES_Q1: ([ShoupFactor; FLOW_DEGREE], [ShoupFactor; FLOW_DEGREE]) =
+    build_zeta_tables(Q1, PSI1);
+const FACTOR_INV256_Q0: ShoupFactor = make_factor(INV256_Q0, Q0);
+const FACTOR_INV256_Q1: ShoupFactor = make_factor(INV256_Q1, Q1);
+const FACTOR_Q0_INV_Q1: ShoupFactor = make_factor(Q0_INV_MOD_Q1, Q1);
+
+const _: () = {
+    assert!(pow_mod(PSI0, 256, Q0) == Q0 - 1);
+    assert!(pow_mod(PSI1, 256, Q1) == Q1 - 1);
+    assert!(mul_mod(256, INV256_Q0, Q0) == 1);
+    assert!(mul_mod(256, INV256_Q1, Q1) == 1);
+    assert!(mul_mod(Q0 % Q1, Q0_INV_MOD_Q1, Q1) == 1);
+};
+
+#[inline]
+fn ntt256_in_place(a: &mut [u64; FLOW_DEGREE], zetas: &[ShoupFactor; FLOW_DEGREE], q: u64) {
+    let two_q = 2 * q;
+    let mut k = 1usize;
+    let mut len = 128usize;
+    while len >= 1 {
+        let mut start = 0usize;
+        while start < FLOW_DEGREE {
+            let z = zetas[k];
+            k += 1;
+            let mut j = start;
+            while j < start + len {
+                let u = csub64(a[j], two_q);
+                let t = mul_shoup_lazy(z, a[j + len], q);
+                a[j] = u + t;
+                a[j + len] = u + two_q - t;
+                j += 1;
+            }
+            start += 2 * len;
+        }
+        len >>= 1;
+    }
+    for x in a.iter_mut() {
+        *x = csub64(csub64(*x, two_q), q);
+    }
+}
+
+#[inline]
+fn intt256_in_place(
+    a: &mut [u64; FLOW_DEGREE],
+    zetas_inv: &[ShoupFactor; FLOW_DEGREE],
+    inv256: ShoupFactor,
+    q: u64,
+) {
+    let two_q = 2 * q;
+    let mut len = 1usize;
+    while len <= 128 {
+        let mut k = 128 / len;
+        let mut start = 0usize;
+        while start < FLOW_DEGREE {
+            let zi = zetas_inv[k];
+            k += 1;
+            let mut j = start;
+            while j < start + len {
+                let u = a[j];
+                let v = a[j + len];
+                a[j] = csub64(u + v, two_q);
+                a[j + len] = mul_shoup_lazy(zi, u + two_q - v, q);
+                j += 1;
+            }
+            start += 2 * len;
+        }
+        len <<= 1;
+    }
+    for x in a.iter_mut() {
+        *x = mul_shoup(inv256, *x, q);
+    }
+}
+
+/// Forward 256-point radix-2 negacyclic NTT over [`Q0`].
+pub fn ntt256_q0(mut a: [u64; FLOW_DEGREE]) -> [u64; FLOW_DEGREE] {
+    ntt256_in_place(&mut a, &TABLES_Q0.0, Q0);
+    a
+}
+
+/// Inverse 256-point radix-2 negacyclic NTT over [`Q0`].
+pub fn intt256_q0(mut a: [u64; FLOW_DEGREE]) -> [u64; FLOW_DEGREE] {
+    intt256_in_place(&mut a, &TABLES_Q0.1, FACTOR_INV256_Q0, Q0);
+    a
+}
+
+/// Forward 256-point radix-2 negacyclic NTT over [`Q1`].
+pub fn ntt256_q1(mut a: [u64; FLOW_DEGREE]) -> [u64; FLOW_DEGREE] {
+    ntt256_in_place(&mut a, &TABLES_Q1.0, Q1);
+    a
+}
+
+/// Inverse 256-point radix-2 negacyclic NTT over [`Q1`].
+pub fn intt256_q1(mut a: [u64; FLOW_DEGREE]) -> [u64; FLOW_DEGREE] {
+    intt256_in_place(&mut a, &TABLES_Q1.1, FACTOR_INV256_Q1, Q1);
+    a
+}
+
+/// Forward 256-point negacyclic NTT across both CRT primes `([Q0, Q1])`.
+pub fn crt_ntt256(p: &CrtPoly) -> CrtPoly {
+    let mut limb0 = [0u64; FLOW_DEGREE];
+    let mut limb1 = [0u64; FLOW_DEGREE];
+    for i in 0..FLOW_DEGREE {
+        limb0[i] = p[i][0];
+        limb1[i] = p[i][1];
+    }
+    ntt256_in_place(&mut limb0, &TABLES_Q0.0, Q0);
+    ntt256_in_place(&mut limb1, &TABLES_Q1.0, Q1);
+    let mut out = [[0u64; 2]; FLOW_DEGREE];
+    for i in 0..FLOW_DEGREE {
+        out[i] = [limb0[i], limb1[i]];
+    }
+    out
+}
+
+/// Inverse 256-point negacyclic NTT across both CRT primes `([Q0, Q1])`.
+pub fn crt_intt256(p: &CrtPoly) -> CrtPoly {
+    let mut limb0 = [0u64; FLOW_DEGREE];
+    let mut limb1 = [0u64; FLOW_DEGREE];
+    for i in 0..FLOW_DEGREE {
+        limb0[i] = p[i][0];
+        limb1[i] = p[i][1];
+    }
+    intt256_in_place(&mut limb0, &TABLES_Q0.1, FACTOR_INV256_Q0, Q0);
+    intt256_in_place(&mut limb1, &TABLES_Q1.1, FACTOR_INV256_Q1, Q1);
+    let mut out = [[0u64; 2]; FLOW_DEGREE];
+    for i in 0..FLOW_DEGREE {
+        out[i] = [limb0[i], limb1[i]];
+    }
+    out
+}
+
+/// Reconstruct `[r0 mod Q0, r1 mod Q1]` into `[0, Q0 * Q1)` via Garner's formula.
+#[inline]
+pub fn crt_reconstruct_u128(r: [u64; 2]) -> u128 {
+    debug_assert!(r[0] < Q0 && r[1] < Q1);
+    // Q0 < Q1, so r[0] < Q0 < Q1 needs no mod Q1 reduction.
+    let diff = sub_mod(r[1], r[0], Q1);
+    let t = mul_shoup(FACTOR_Q0_INV_Q1, diff, Q1);
+    (r[0] as u128) + (Q0 as u128) * (t as u128)
+}
+
+/// Centered lift of `[r0 mod Q0, r1 mod Q1]` into `(-Q/2, Q/2]`.
+#[inline]
+pub fn crt_reconstruct_centered(r: [u64; 2]) -> i128 {
+    let x = crt_reconstruct_u128(r);
+    let half_q = FLOW_MODULUS_Q / 2;
+    if x > half_q {
+        (x as i128) - (FLOW_MODULUS_Q as i128)
+    } else {
+        x as i128
+    }
+}
+
+/// Reduce an unsigned integer `x` into canonical CRT residues `[x mod Q0, x mod Q1]`.
+#[inline]
+pub const fn u128_to_crt(x: u128) -> [u64; 2] {
+    [(x % (Q0 as u128)) as u64, (x % (Q1 as u128)) as u64]
+}
+
+/// Map a signed integer `x` (`|x| < Q0`) into canonical CRT residues `[x mod Q0, x mod Q1]`.
+#[inline]
+pub const fn i128_to_crt(x: i128) -> [u64; 2] {
+    let r0 = x.rem_euclid(Q0 as i128) as u64;
+    let r1 = x.rem_euclid(Q1 as i128) as u64;
+    [r0, r1]
+}
+
+#[inline]
+pub fn crt_poly_add(a: &CrtPoly, b: &CrtPoly) -> CrtPoly {
+    let mut out = [[0u64; 2]; FLOW_DEGREE];
+    for i in 0..FLOW_DEGREE {
+        out[i][0] = add_mod(a[i][0], b[i][0], Q0);
+        out[i][1] = add_mod(a[i][1], b[i][1], Q1);
+    }
+    out
+}
+
+#[inline]
+pub fn crt_poly_sub(a: &CrtPoly, b: &CrtPoly) -> CrtPoly {
+    let mut out = [[0u64; 2]; FLOW_DEGREE];
+    for i in 0..FLOW_DEGREE {
+        out[i][0] = sub_mod(a[i][0], b[i][0], Q0);
+        out[i][1] = sub_mod(a[i][1], b[i][1], Q1);
+    }
+    out
+}
+
+#[inline]
+pub fn crt_ntt_pointwise_mul_acc(acc: &mut CrtPoly, a_hat: &CrtPoly, b_hat: &CrtPoly) {
+    for i in 0..FLOW_DEGREE {
+        let p0 = mul_mod(a_hat[i][0], b_hat[i][0], Q0);
+        let p1 = mul_mod(a_hat[i][1], b_hat[i][1], Q1);
+        acc[i][0] = add_mod(acc[i][0], p0, Q0);
+        acc[i][1] = add_mod(acc[i][1], p1, Q1);
+    }
+}
+
+// ============================================================================
+// 2. CRT Compression (`nu_u = 16`, `nu_w = 18`) & Fast Vectorized Unpacking
+// ============================================================================
+
+/// Compress a CRT coefficient by dropping `nu` low bits of its `[0, Q)` integer lift.
+#[inline]
+pub fn compress_crt_coeff(r: [u64; 2], nu: u32) -> u128 {
+    let x = crt_reconstruct_u128(r);
+    let half = 1u128 << (nu - 1);
+    let mask = (1u128 << (122 - nu)) - 1;
+    let rounded = x + half;
+    if rounded >= FLOW_MODULUS_Q {
+        0
+    } else {
+        (rounded >> nu) & mask
+    }
+}
+
+/// Decompress a `122 - nu`-bit quantized integer back into `[0, Q)` (`<= Q - 2^nu`).
+#[inline]
+pub const fn decompress_crt_u128(comp: u128, nu: u32) -> u128 {
+    (comp << nu) % FLOW_MODULUS_Q
+}
+
+/// Pack `4 * 256 = 1,024` `106`-bit integers (`nu_u = 16`) into `13,568 B` (`53 B` per 4 coeffs).
+pub fn pack_u_compressed(u_comp: &[[u128; FLOW_DEGREE]; FLOW_RANK]) -> Vec<u8> {
+    let mut out = vec![0u8; FLOW_U_COMPRESSED_BYTES];
+    let mask106 = (1u128 << 106) - 1;
+    let mut chunk_idx = 0usize;
+    for row in u_comp {
+        for quad in row.chunks_exact(4) {
+            let c0 = quad[0] & mask106;
+            let c1 = quad[1] & mask106;
+            let c2 = quad[2] & mask106;
+            let c3 = quad[3] & mask106;
+
+            // 424 bits = 53 bytes: pack into three u128 limbs + 5 bytes.
+            let w0: u128 = c0 | (c1 << 106); // bits 0..128 (c0[0..106], c1[0..22])
+            let w1: u128 = (c1 >> 22) | (c2 << 84); // bits 128..256 (c1[22..106], c2[0..44])
+            let w2: u128 = (c2 >> 44) | (c3 << 62); // bits 256..384 (c2[44..106], c3[0..66])
+            let w3: u64 = (c3 >> 66) as u64; // bits 384..424 (c3[66..106] = 40 bits = 5 bytes)
+
+            let base = chunk_idx * 53;
+            out[base..base + 16].copy_from_slice(&w0.to_le_bytes());
+            out[base + 16..base + 32].copy_from_slice(&w1.to_le_bytes());
+            out[base + 32..base + 48].copy_from_slice(&w2.to_le_bytes());
+            out[base + 48..base + 53].copy_from_slice(&w3.to_le_bytes()[..5]);
+            chunk_idx += 1;
+        }
+    }
+    out
+}
+
+/// Unpack `13,568 B` into `[[u128; 256]; 4]` (`106`-bit integers).
+pub fn unpack_u_compressed(bytes: &[u8]) -> Result<[[u128; FLOW_DEGREE]; FLOW_RANK], FlowError> {
+    if bytes.len() != FLOW_U_COMPRESSED_BYTES {
+        return Err(FlowError::MalformedCiphertext);
+    }
+    let mask106 = (1u128 << 106) - 1;
+    let mut out = [[0u128; FLOW_DEGREE]; FLOW_RANK];
+    let mut chunk_idx = 0usize;
+    for row in &mut out {
+        for quad in row.chunks_exact_mut(4) {
+            let base = chunk_idx * 53;
+            let w0 = u128::from_le_bytes(bytes[base..base + 16].try_into().unwrap());
+            let w1 = u128::from_le_bytes(bytes[base + 16..base + 32].try_into().unwrap());
+            let w2 = u128::from_le_bytes(bytes[base + 32..base + 48].try_into().unwrap());
+            let mut tail = [0u8; 8];
+            tail[..5].copy_from_slice(&bytes[base + 48..base + 53]);
+            let w3 = u64::from_le_bytes(tail) as u128;
+
+            quad[0] = w0 & mask106;
+            quad[1] = ((w0 >> 106) | (w1 << 22)) & mask106;
+            quad[2] = ((w1 >> 84) | (w2 << 44)) & mask106;
+            quad[3] = ((w2 >> 62) | (w3 << 66)) & mask106;
+            chunk_idx += 1;
+        }
+    }
+    Ok(out)
+}
+
+/// Accumulate `13,568 B` of packed `u_o` directly into `[[u128; 256]; 4]` without intermediate copies.
+#[inline]
+fn accumulate_u_compressed(acc: &mut [[u128; FLOW_DEGREE]; FLOW_RANK], bytes: &[u8]) {
+    let mask106 = (1u128 << 106) - 1;
+    let mut chunk_idx = 0usize;
+    for row in acc.iter_mut() {
+        for quad in row.chunks_exact_mut(4) {
+            let base = chunk_idx * 53;
+            let w0 = u128::from_le_bytes(bytes[base..base + 16].try_into().unwrap());
+            let w1 = u128::from_le_bytes(bytes[base + 16..base + 32].try_into().unwrap());
+            let w2 = u128::from_le_bytes(bytes[base + 32..base + 48].try_into().unwrap());
+            let mut tail = [0u8; 8];
+            tail[..5].copy_from_slice(&bytes[base + 48..base + 53]);
+            let w3 = u64::from_le_bytes(tail) as u128;
+
+            quad[0] += w0 & mask106;
+            quad[1] += ((w0 >> 106) | (w1 << 22)) & mask106;
+            quad[2] += ((w1 >> 84) | (w2 << 44)) & mask106;
+            quad[3] += ((w2 >> 62) | (w3 << 66)) & mask106;
+            chunk_idx += 1;
+        }
+    }
+}
+
+/// Pack `256` `104`-bit integers (`nu_w = 18`) into `3,328 B` (`13 B` per coefficient).
+pub fn pack_w_compressed(w_comp: &[u128; FLOW_DEGREE]) -> Vec<u8> {
+    let mut out = vec![0u8; FLOW_W_COMPRESSED_BYTES];
+    for (i, &c) in w_comp.iter().enumerate() {
+        let le = c.to_le_bytes();
+        out[i * 13..i * 13 + 13].copy_from_slice(&le[..13]);
+    }
+    out
+}
+
+/// Unpack `3,328 B` into `[u128; 256]` (`104`-bit integers).
+pub fn unpack_w_compressed(bytes: &[u8]) -> Result<[u128; FLOW_DEGREE], FlowError> {
+    if bytes.len() != FLOW_W_COMPRESSED_BYTES {
+        return Err(FlowError::MalformedCiphertext);
+    }
+    let mut out = [0u128; FLOW_DEGREE];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let base = i * 13;
+        let lo = u64::from_le_bytes(bytes[base..base + 8].try_into().unwrap()) as u128;
+        let mid = u32::from_le_bytes(bytes[base + 8..base + 12].try_into().unwrap()) as u128;
+        let hi = bytes[base + 12] as u128;
+        *slot = lo | (mid << 64) | (hi << 96);
+    }
+    Ok(out)
+}
+
+#[inline]
+fn accumulate_w_compressed(acc: &mut [u128; FLOW_DEGREE], bytes: &[u8]) {
+    for (i, slot) in acc.iter_mut().enumerate() {
+        let base = i * 13;
+        let lo = u64::from_le_bytes(bytes[base..base + 8].try_into().unwrap()) as u128;
+        let mid = u32::from_le_bytes(bytes[base + 8..base + 12].try_into().unwrap()) as u128;
+        let hi = bytes[base + 12] as u128;
+        *slot += lo | (mid << 64) | (hi << 96);
+    }
+}
+
+// ============================================================================
+// 3. Domain-Separated XOF Matrix & Noise Samplers (`no_std` / WASM Pure)
+// ============================================================================
+
+fn shake256_xof(parts: &[&[u8]], out: &mut [u8]) {
+    let mut s = Sponge::new(24);
+    for p in parts {
+        s.absorb(p);
+    }
+    s.finalize_into(0x1F, out);
+}
+
+/// Expand the rank-4 public matrix `\hat{A} \in (\hat{R}_q)^{4 x 4}` directly in NTT form from `matrix_seed`.
+pub fn expand_flow_matrix_ntt(matrix_seed: &[u8; 32]) -> [[CrtPoly; FLOW_RANK]; FLOW_RANK] {
+    let mut mat = [[[[0u64; 2]; FLOW_DEGREE]; FLOW_RANK]; FLOW_RANK];
+    let mask61 = (1u64 << 61) - 1;
+    for (r, row) in mat.iter_mut().enumerate() {
+        for (c, poly) in row.iter_mut().enumerate() {
+            let mut ts = TurboShake256::new(0x1F);
+            ts.absorb(b"ssq/flow-curve/A-ntt/v1");
+            ts.absorb(matrix_seed);
+            ts.absorb(&[r as u8, c as u8]);
+            let mut buf = [0u8; 136];
+            let mut idx0 = 0usize;
+            let mut idx1 = 0usize;
+            while idx0 < FLOW_DEGREE || idx1 < FLOW_DEGREE {
+                ts.squeeze(&mut buf);
+                for chunk in buf.chunks_exact(8) {
+                    let v = u64::from_le_bytes(chunk.try_into().unwrap()) & mask61;
+                    if idx0 < FLOW_DEGREE {
+                        if v < Q0 {
+                            poly[idx0][0] = v;
+                            idx0 += 1;
+                        }
+                    } else if idx1 < FLOW_DEGREE && v < Q1 {
+                        poly[idx1][1] = v;
+                        idx1 += 1;
+                    }
+                }
+            }
+        }
+    }
+    mat
+}
+
+/// Sample a short centered-binomial polynomial in `[-4, 4]^{256}` from `(domain, seed, idx)`.
+pub fn sample_short_poly(domain: &[u8], seed: &[u8; 32], idx: u16) -> [i64; FLOW_DEGREE] {
+    let mut raw = [0u8; FLOW_DEGREE];
+    shake256_xof(&[domain, seed, &idx.to_le_bytes()], &mut raw);
+    let mut out = [0i64; FLOW_DEGREE];
+    for i in 0..FLOW_DEGREE {
+        let b = raw[i];
+        let pos = (b & 0x0F).count_ones() as i64;
+        let neg = (b >> 4).count_ones() as i64;
+        out[i] = pos - neg; // centered binomial CBD_4 in [-4, 4]
+    }
+    out
+}
+
+/// Sample a 64-bit Hint-MLWE flood polynomial `e_hint` (`|e_hint[j]| < 2^65`) from `(seed, venue, log_seq, tag)`.
+fn sample_hint_flood_poly(
+    seed: &[u8; 32],
+    venue_id: &[u8; 32],
+    log_seq: u64,
+    batch_u_digest: &[u8; 32],
+    tag: u32,
+) -> [i128; FLOW_DEGREE] {
+    let mut raw = [0u8; FLOW_DEGREE * 16];
+    shake256_xof(
+        &[
+            b"ssq/flow-curve/hint-flood/v2",
+            seed,
+            venue_id,
+            &log_seq.to_le_bytes(),
+            batch_u_digest,
+            &tag.to_le_bytes(),
+        ],
+        &mut raw,
+    );
+    let mut out = [0i128; FLOW_DEGREE];
+    for i in 0..FLOW_DEGREE {
+        // Centered difference of two independent 64-bit uniforms -> triangular distribution of std ~2^63.4
+        // strictly bounded in (-2^64, 2^64).
+        let base = i * 16;
+        let u = u64::from_le_bytes(raw[base..base + 8].try_into().unwrap());
+        let v = u64::from_le_bytes(raw[base + 8..base + 16].try_into().unwrap());
+        out[i] = i128::from(u) - i128::from(v);
+    }
+    out
+}
+
+#[inline]
+fn signed_poly_to_crt(p: &[i64; FLOW_DEGREE]) -> CrtPoly {
+    let mut out = [[0u64; 2]; FLOW_DEGREE];
+    for i in 0..FLOW_DEGREE {
+        out[i] = i128_to_crt(p[i] as i128);
+    }
+    out
+}
+
+// ============================================================================
+// 4. Types: Orders, Epoch Key, Ciphertext, 5-NTT Witness, Share & Demand Curve
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlowError {
+    InvalidParameters,
+    InvalidTick(u8),
+    ZeroQuantity,
+    AggregateVolumeOverflow,
+    MalformedCiphertext,
+    MalformedWireBytes,
+    VenueMismatch,
+    LogSeqMismatch,
+    ConflictingRelease,
+    HintUnavailable,
+    EscrowCommitmentMismatch,
+    InsufficientEscrowCollateral { have: u64, need: u64 },
+    NttRelationFailed,
+    WitnessNormExceeded,
+    DuplicateSeat(u16),
+    SeatOutOfRange(u16),
+    NonCanonicalResidue,
+    InvalidShareSignature(u16),
+    InsufficientQuorumWeight { got: u64, need: u64 },
+    InconsistentShareCodeword,
+    DecryptionNoiseOutOfBounds,
+    NegativeReconstructedStep,
+}
+
+/// Side of a single-limit flow order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum FlowSide {
+    /// Buyer willing to buy at any clearing tick `<= limit_tick` (encoded at slot `limit_tick` in `0..127`).
+    Buy = 0,
+    /// Seller willing to sell at any clearing tick `>= limit_tick` (encoded at slot `128 + limit_tick` in `128..255`).
+    Sell = 1,
+}
+
+impl FlowSide {
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Buy),
+            1 => Some(Self::Sell),
+            _ => None,
+        }
+    }
+}
+
+/// Single-tick limit order specification (`±q * X^{tick}` step-delta).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FlowOrderSpec {
+    pub side: FlowSide,
+    pub lot_qty: u64,
+    /// Price tick in `0..128`.
+    pub limit_tick: u8,
+}
+
+/// Multi-tick non-negative step-delta schedule supporting arbitrary monotone piecewise demand
+/// and supply curves in a single encrypted polynomial (`0..127` buy drop-off steps,
+/// `128..255` sell step-in increments).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FlowStepSchedule {
+    pub buy_steps: [u64; FLOW_TICKS],
+    pub sell_steps: [u64; FLOW_TICKS],
+}
+
+impl FlowStepSchedule {
+    /// Encode a single-limit [`FlowOrderSpec`] into its 256-slot step-delta schedule.
+    pub fn from_limit_order(spec: FlowOrderSpec) -> Result<Self, FlowError> {
+        if spec.limit_tick as usize >= FLOW_TICKS {
+            return Err(FlowError::InvalidTick(spec.limit_tick));
+        }
+        if spec.lot_qty == 0 || spec.lot_qty > FLOW_MAX_AGGREGATE_LOTS {
+            return Err(FlowError::ZeroQuantity);
+        }
+        let mut buy_steps = [0u64; FLOW_TICKS];
+        let mut sell_steps = [0u64; FLOW_TICKS];
+        match spec.side {
+            FlowSide::Buy => buy_steps[spec.limit_tick as usize] = spec.lot_qty,
+            FlowSide::Sell => sell_steps[spec.limit_tick as usize] = spec.lot_qty,
+        }
+        Ok(Self {
+            buy_steps,
+            sell_steps,
+        })
+    }
+
+    /// The limit order that this is the schedule of, when it has one step.
+    pub fn as_limit_order(&self) -> Option<FlowOrderSpec> {
+        let of = |side, steps: &[u64; FLOW_TICKS]| {
+            let mut at = (0u8..).zip(*steps).filter(|(_, n)| *n != 0);
+            let (limit_tick, lot_qty) = at.next()?;
+            at.next().is_none().then_some(FlowOrderSpec { side, lot_qty, limit_tick })
+        };
+        let none = |steps: &[u64; FLOW_TICKS]| steps.iter().all(|n| *n == 0);
+        if none(&self.sell_steps) { of(FlowSide::Buy, &self.buy_steps) } else { of(FlowSide::Sell, &self.sell_steps).filter(|_| none(&self.buy_steps)) }
+    }
+
+    /// Total maximum buy lots demanded at tick `0` (`sum_{j=0..128} buy_steps[j]`).
+    pub fn max_buy_lots(&self) -> Option<u64> {
+        let mut acc = 0u64;
+        for &x in &self.buy_steps {
+            acc = acc.checked_add(x)?;
+        }
+        (acc <= FLOW_MAX_AGGREGATE_LOTS).then_some(acc)
+    }
+
+    /// Total maximum sell lots supplied at tick `127` (`sum_{j=0..128} sell_steps[j]`).
+    pub fn max_sell_lots(&self) -> Option<u64> {
+        let mut acc = 0u64;
+        for &x in &self.sell_steps {
+            acc = acc.checked_add(x)?;
+        }
+        (acc <= FLOW_MAX_AGGREGATE_LOTS).then_some(acc)
+    }
+
+    /// Domain-separated `32 B` commitment to the step-delta curve for [`flow_escrow_app_tag`].
+    pub fn digest(&self) -> [u8; 32] {
+        let mut ts = TurboShake256::new(0x1F);
+        ts.absorb(b"ssq/flow-curve/schedule/v1");
+        for &b in &self.buy_steps {
+            ts.absorb(&b.to_le_bytes());
+        }
+        for &s in &self.sell_steps {
+            ts.absorb(&s.to_le_bytes());
+        }
+        let mut out = [0u8; 32];
+        ts.squeeze(&mut out);
+        out
+    }
+
+    /// Scaled CRT plaintext polynomial `\Delta * \delta_o \in R_{Q0} \times R_{Q1}`.
+    pub fn scaled_crt_poly(&self) -> CrtPoly {
+        let mut out = [[0u64; 2]; FLOW_DEGREE];
+        for t in 0..FLOW_TICKS {
+            let b = self.buy_steps[t];
+            if b != 0 {
+                out[t][0] = mul_mod(b % Q0, FLOW_DELTA_MOD_Q0, Q0);
+                out[t][1] = mul_mod(b % Q1, FLOW_DELTA_MOD_Q1, Q1);
+            }
+            let s = self.sell_steps[t];
+            if s != 0 {
+                out[FLOW_TICKS + t][0] = mul_mod(s % Q0, FLOW_DELTA_MOD_Q0, Q0);
+                out[FLOW_TICKS + t][1] = mul_mod(s % Q1, FLOW_DELTA_MOD_Q1, Q1);
+            }
+        }
+        out
+    }
+}
+
+/// Compute the 1-block `DRGPOOL5` `app_tag` (`85 B <= 135 B`) binding a shielded escrow note to a
+/// venue and flow-curve schedule.
+pub fn flow_escrow_app_tag(
+    venue_id: &[u8; 32],
+    schedule_digest: &[u8; 32],
+    collateral_per_lot: u64,
+) -> [u8; 32] {
+    let mut ts = TurboShake256::new(0x1F);
+    ts.absorb(FLOW_ESCROW_APP_TAG_DOMAIN);
+    ts.absorb(venue_id);
+    ts.absorb(schedule_digest);
+    ts.absorb(&collateral_per_lot.to_le_bytes());
+    let mut out = [0u8; 32];
+    ts.squeeze(&mut out);
+    out
+}
+
+/// Public epoch key for Hint-MLWE flow-curve encryption (`> 2/3` threshold collusion resistance).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FlowEpochKey {
+    /// Seed expanding `\hat{A} \in (\hat{R}_q)^{4 x 4}` in NTT form.
+    pub matrix_seed: [u8; 32],
+    /// Aggregated public key `\hat{b}_{agg} = \hat{A}^T \hat{s} + \hat{e}_{pk}` in NTT form.
+    pub b_agg: [CrtPoly; FLOW_RANK],
+    /// Minimum quorum stake/seat weight (`> 2/3`, i.e., `2f + 1` of `3f + 1`) required to reconstruct.
+    pub threshold_weight: u64,
+    /// Per-seat weights (`len == num_seats`).
+    pub seat_weights: Vec<u64>,
+    /// Per-seat Ed25519 (or deterministic tag) verifying keys (`len == num_seats`).
+    pub seat_pubkeys: Vec<[u8; 32]>,
+}
+
+impl FlowEpochKey {
+    pub fn num_seats(&self) -> usize {
+        self.seat_weights.len()
+    }
+
+    /// Sharing degree `d = t - 1` (`2f` when `threshold = 2f + 1` over equal unit-weight seats).
+    pub fn sharing_degree(&self) -> usize {
+        (self.threshold_weight as usize).saturating_sub(1)
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let n = self.seat_weights.len();
+        let mut out = Vec::with_capacity(32 + FLOW_RANK * FLOW_DEGREE * 16 + 8 + 4 + n * 40);
+        out.extend_from_slice(b"FLOWKEY1");
+        out.extend_from_slice(&self.matrix_seed);
+        for poly in &self.b_agg {
+            for coeff in poly {
+                out.extend_from_slice(&coeff[0].to_le_bytes());
+                out.extend_from_slice(&coeff[1].to_le_bytes());
+            }
+        }
+        out.extend_from_slice(&self.threshold_weight.to_le_bytes());
+        out.extend_from_slice(&(n as u32).to_le_bytes());
+        for (&w, pk) in self.seat_weights.iter().zip(&self.seat_pubkeys) {
+            out.extend_from_slice(&w.to_le_bytes());
+            out.extend_from_slice(pk);
+        }
+        out
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, FlowError> {
+        const FIXED: usize = 8 + 32 + FLOW_RANK * FLOW_DEGREE * 16 + 8 + 4;
+        if bytes.len() < FIXED || &bytes[..8] != b"FLOWKEY1" {
+            return Err(FlowError::MalformedWireBytes);
+        }
+        let matrix_seed: [u8; 32] = bytes[8..40].try_into().unwrap();
+        let mut at = 40usize;
+        let mut b_agg = [[[[0u64; 2]; FLOW_DEGREE]; FLOW_RANK]; 1][0];
+        for poly in &mut b_agg {
+            for coeff in poly.iter_mut() {
+                let c0 = u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+                let c1 = u64::from_le_bytes(bytes[at + 8..at + 16].try_into().unwrap());
+                if c0 >= Q0 || c1 >= Q1 {
+                    return Err(FlowError::NonCanonicalResidue);
+                }
+                *coeff = [c0, c1];
+                at += 16;
+            }
+        }
+        let threshold_weight = u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+        at += 8;
+        let n = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+        at += 4;
+        if bytes.len() != at + n * 40 {
+            return Err(FlowError::MalformedWireBytes);
+        }
+        let mut seat_weights = Vec::with_capacity(n);
+        let mut seat_pubkeys = Vec::with_capacity(n);
+        for _ in 0..n {
+            let w = u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+            let pk: [u8; 32] = bytes[at + 8..at + 40].try_into().unwrap();
+            seat_weights.push(w);
+            seat_pubkeys.push(pk);
+            at += 40;
+        }
+        Ok(Self {
+            matrix_seed,
+            b_agg,
+            threshold_weight,
+            seat_weights,
+            seat_pubkeys,
+        })
+    }
+}
+
+/// Compressed Hint-MLWE flow-curve ciphertext bound to a funded `DRGPOOL5` escrow note commitment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FlowOrderCiphertext {
+    pub escrow_note_cm: [u8; 32],
+    pub venue_id: [u8; 32],
+    /// Rank-4 compressed `u_o` (`nu_u = 16` dropped low bits -> `13,568 B`).
+    pub u_compressed: Vec<u8>,
+    /// Compressed `w_o` (`nu_w = 18` dropped low bits -> `3,328 B`).
+    pub w_compressed: Vec<u8>,
+}
+
+impl FlowOrderCiphertext {
+    pub const WIRE_BYTES: usize = 8 + 32 + 32 + FLOW_U_COMPRESSED_BYTES + FLOW_W_COMPRESSED_BYTES;
+
+    pub fn decompress_u(&self) -> Result<[CrtPoly; FLOW_RANK], FlowError> {
+        let comp = unpack_u_compressed(&self.u_compressed)?;
+        let mut out = [[[[0u64; 2]; FLOW_DEGREE]; FLOW_RANK]; 1][0];
+        for r in 0..FLOW_RANK {
+            for i in 0..FLOW_DEGREE {
+                out[r][i] = u128_to_crt(decompress_crt_u128(comp[r][i], FLOW_NU_U));
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn decompress_w(&self) -> Result<CrtPoly, FlowError> {
+        let comp = unpack_w_compressed(&self.w_compressed)?;
+        let mut out = [[0u64; 2]; FLOW_DEGREE];
+        for i in 0..FLOW_DEGREE {
+            out[i] = u128_to_crt(decompress_crt_u128(comp[i], FLOW_NU_W));
+        }
+        Ok(out)
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(Self::WIRE_BYTES);
+        out.extend_from_slice(b"FLOWORD1");
+        out.extend_from_slice(&self.escrow_note_cm);
+        out.extend_from_slice(&self.venue_id);
+        out.extend_from_slice(&self.u_compressed);
+        out.extend_from_slice(&self.w_compressed);
+        out
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, FlowError> {
+        if bytes.len() != Self::WIRE_BYTES || &bytes[..8] != b"FLOWORD1" {
+            return Err(FlowError::MalformedWireBytes);
+        }
+        let escrow_note_cm: [u8; 32] = bytes[8..40].try_into().unwrap();
+        let venue_id: [u8; 32] = bytes[40..72].try_into().unwrap();
+        let u_end = 72 + FLOW_U_COMPRESSED_BYTES;
+        let u_compressed = bytes[72..u_end].to_vec();
+        let w_compressed = bytes[u_end..].to_vec();
+        Ok(Self {
+            escrow_note_cm,
+            venue_id,
+            u_compressed,
+            w_compressed,
+        })
+    }
+}
+
+/// Witness for the 5-NTT `Pool5Spend` flow-order relation ([`verify_flow_order_ntt_relation`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FlowOrderWitness {
+    /// Short Module-LWE encryption randomness `r_o` (`||r_o||_inf <= 4`).
+    pub r_o: [[i64; FLOW_DEGREE]; FLOW_RANK],
+    /// Sampled pre-compression noise `e_1` (`||e_1||_inf <= 4`).
+    pub e_1: [[i64; FLOW_DEGREE]; FLOW_RANK],
+    /// Sampled pre-compression noise `e_2` (`||e_2||_inf <= 4`).
+    pub e_2: [i64; FLOW_DEGREE],
+    /// Step-delta schedule encoded in `w_o`.
+    pub schedule: FlowStepSchedule,
+    /// Collateral units required per lot (`>= 1`).
+    pub collateral_per_lot: u64,
+    /// Opening of the funded `DRGPOOL5` escrow note (`escrow_note.commitment() == escrow_note_cm`).
+    pub escrow_note: DrgPool5Note,
+    /// Who is paid when the order is settled in the block that clears it. `None` for a schedule of many ticks, whose escrow no
+    /// [`super::flow_keeper::KeeperFillCap`] opens.
+    pub payee: Option<FlowPayee>,
+}
+
+/// What the escrow's tag is of beside the venue and the collateral: a limit order and who is paid, or a schedule.
+fn escrow_terms(schedule: &FlowStepSchedule, payee: Option<&FlowPayee>) -> Result<[u8; 32], FlowError> {
+    let Some(to) = payee else { return Ok(schedule.digest()) };
+    Ok(flow_terms(&schedule.as_limit_order().ok_or(FlowError::EscrowCommitmentMismatch)?, to))
+}
+
+impl Drop for FlowOrderWitness {
+    fn drop(&mut self) {
+        for row in &mut self.r_o {
+            row.zeroize();
+        }
+        for row in &mut self.e_1 {
+            row.zeroize();
+        }
+        self.e_2.zeroize();
+    }
+}
+
+/// Encrypt a single-limit [`FlowOrderSpec`] and build its 5-NTT `Pool5Spend` witness.
+pub fn encrypt_flow_limit_order(
+    epoch_key: &FlowEpochKey,
+    venue_id: [u8; 32],
+    spec: FlowOrderSpec,
+    collateral_per_lot: u64,
+    escrow_note: DrgPool5Note,
+    payee: FlowPayee,
+    enc_seed: &[u8; 32],
+) -> Result<(FlowOrderCiphertext, FlowOrderWitness), FlowError> {
+    let schedule = FlowStepSchedule::from_limit_order(spec)?;
+    encrypt_flow_order(
+        epoch_key,
+        venue_id,
+        schedule,
+        collateral_per_lot,
+        escrow_note,
+        Some(payee),
+        enc_seed,
+    )
+}
+
+/// Encrypt a general multi-tick [`FlowStepSchedule`] under `epoch_key`, tying it to `escrow_note`.
+pub fn encrypt_flow_order(
+    epoch_key: &FlowEpochKey,
+    venue_id: [u8; 32],
+    schedule: FlowStepSchedule,
+    collateral_per_lot: u64,
+    escrow_note: DrgPool5Note,
+    payee: Option<FlowPayee>,
+    enc_seed: &[u8; 32],
+) -> Result<(FlowOrderCiphertext, FlowOrderWitness), FlowError> {
+    let buy_max = schedule
+        .max_buy_lots()
+        .ok_or(FlowError::AggregateVolumeOverflow)?;
+    let sell_max = schedule
+        .max_sell_lots()
+        .ok_or(FlowError::AggregateVolumeOverflow)?;
+    if buy_max == 0 && sell_max == 0 {
+        return Err(FlowError::ZeroQuantity);
+    }
+    let max_lots = buy_max.max(sell_max);
+    let required_collateral = max_lots
+        .checked_mul(collateral_per_lot)
+        .ok_or(FlowError::AggregateVolumeOverflow)?;
+    if escrow_note.amount < required_collateral {
+        return Err(FlowError::InsufficientEscrowCollateral {
+            have: escrow_note.amount,
+            need: required_collateral,
+        });
+    }
+    let expected_tag = flow_escrow_app_tag(&venue_id, &escrow_terms(&schedule, payee.as_ref())?, collateral_per_lot);
+    if escrow_note.app_tag != expected_tag {
+        return Err(FlowError::EscrowCommitmentMismatch);
+    }
+    let escrow_note_cm = escrow_note.commitment();
+
+    let a_hat = expand_flow_matrix_ntt(&epoch_key.matrix_seed);
+    let mut r_o = [[0i64; FLOW_DEGREE]; FLOW_RANK];
+    let mut e_1 = [[0i64; FLOW_DEGREE]; FLOW_RANK];
+    let mut r_hat = [[[[0u64; 2]; FLOW_DEGREE]; FLOW_RANK]; 1][0];
+    for i in 0..FLOW_RANK {
+        r_o[i] = sample_short_poly(b"ssq/flow-curve/r_o/v1", enc_seed, i as u16);
+        e_1[i] = sample_short_poly(b"ssq/flow-curve/e_1/v1", enc_seed, (16 + i) as u16);
+        r_hat[i] = crt_ntt256(&signed_poly_to_crt(&r_o[i]));
+    }
+    let e_2 = sample_short_poly(b"ssq/flow-curve/e_2/v1", enc_seed, 32);
+
+    // 4 matrix-vector NTT products: u_o = INTT(A_hat * r_hat) + e_1
+    let mut u_comp = [[0u128; FLOW_DEGREE]; FLOW_RANK];
+    for i in 0..FLOW_RANK {
+        let mut row_hat = [[0u64; 2]; FLOW_DEGREE];
+        for j in 0..FLOW_RANK {
+            crt_ntt_pointwise_mul_acc(&mut row_hat, &a_hat[i][j], &r_hat[j]);
+        }
+        let u_full = crt_poly_add(&crt_intt256(&row_hat), &signed_poly_to_crt(&e_1[i]));
+        for c in 0..FLOW_DEGREE {
+            u_comp[i][c] = compress_crt_coeff(u_full[c], FLOW_NU_U);
+        }
+    }
+
+    // 5th NTT product: w_o = INTT(<b_agg_hat, r_hat>) + e_2 + Delta * delta_o
+    let mut b_dot_r_hat = [[0u64; 2]; FLOW_DEGREE];
+    for j in 0..FLOW_RANK {
+        crt_ntt_pointwise_mul_acc(&mut b_dot_r_hat, &epoch_key.b_agg[j], &r_hat[j]);
+    }
+    let w_base = crt_poly_add(&crt_intt256(&b_dot_r_hat), &signed_poly_to_crt(&e_2));
+    let w_full = crt_poly_add(&w_base, &schedule.scaled_crt_poly());
+    let mut w_comp = [0u128; FLOW_DEGREE];
+    for c in 0..FLOW_DEGREE {
+        w_comp[c] = compress_crt_coeff(w_full[c], FLOW_NU_W);
+    }
+
+    let ct = FlowOrderCiphertext {
+        escrow_note_cm,
+        venue_id,
+        u_compressed: pack_u_compressed(&u_comp),
+        w_compressed: pack_w_compressed(&w_comp),
+    };
+    let witness = FlowOrderWitness {
+        r_o,
+        e_1,
+        e_2,
+        schedule,
+        collateral_per_lot,
+        escrow_note,
+        payee,
+    };
+    Ok((ct, witness))
+}
+
+/// **5-NTT `Pool5Spend` Witness/Check Helper** (`PanZk.Pool.FlowCurve.flowOrderNttSat`).
+///
+/// Evaluates in NTT domain the **5 NTT products** (`4` matrix-row NTT products `\hat{A}_i \cdot \hat{r}_o`
+/// + `1` inner-product NTT `\langle \hat{b}_{agg}, \hat{r}_o \rangle`) tying the funded `DRGPOOL5`
+/// escrow note `ct.escrow_note_cm` to `(u_o, w_o)` with short `(r_o, \tilde{e}_1, \tilde{e}_2)`.
+pub fn verify_flow_order_ntt_relation(
+    epoch_key: &FlowEpochKey,
+    ct: &FlowOrderCiphertext,
+    witness: &FlowOrderWitness,
+) -> Result<(), FlowError> {
+    // 1. Check DRGPOOL5 note commitment, app_tag binding, and funded collateral cover.
+    if witness.escrow_note.commitment() != ct.escrow_note_cm {
+        return Err(FlowError::EscrowCommitmentMismatch);
+    }
+    let buy_max = witness
+        .schedule
+        .max_buy_lots()
+        .ok_or(FlowError::AggregateVolumeOverflow)?;
+    let sell_max = witness
+        .schedule
+        .max_sell_lots()
+        .ok_or(FlowError::AggregateVolumeOverflow)?;
+    if buy_max == 0 && sell_max == 0 {
+        return Err(FlowError::ZeroQuantity);
+    }
+    let expected_tag = flow_escrow_app_tag(
+        &ct.venue_id,
+        &escrow_terms(&witness.schedule, witness.payee.as_ref())?,
+        witness.collateral_per_lot,
+    );
+    if witness.escrow_note.app_tag != expected_tag {
+        return Err(FlowError::EscrowCommitmentMismatch);
+    }
+    let need = buy_max
+        .max(sell_max)
+        .checked_mul(witness.collateral_per_lot)
+        .ok_or(FlowError::AggregateVolumeOverflow)?;
+    if witness.escrow_note.amount < need {
+        return Err(FlowError::InsufficientEscrowCollateral {
+            have: witness.escrow_note.amount,
+            need,
+        });
+    }
+
+    // 2. Check witness infinity norms ||r_o||_inf <= 4.
+    for row in &witness.r_o {
+        if row.iter().any(|&v| v.abs() > FLOW_SHORT_BOUND) {
+            return Err(FlowError::WitnessNormExceeded);
+        }
+    }
+
+    // 3. Transform r_o into NTT domain and evaluate the 5 NTT products:
+    //    - Products 0..4: y_hat[i] = sum_j A_hat[i][j] * r_hat[j]
+    //    - Product 4:     z_hat    = sum_j b_agg[j] * r_hat[j]
+    let a_hat = expand_flow_matrix_ntt(&epoch_key.matrix_seed);
+    let mut r_hat = [[[[0u64; 2]; FLOW_DEGREE]; FLOW_RANK]; 1][0];
+    for j in 0..FLOW_RANK {
+        r_hat[j] = crt_ntt256(&signed_poly_to_crt(&witness.r_o[j]));
+    }
+
+    let u_decomp = ct.decompress_u()?;
+    let w_decomp = ct.decompress_w()?;
+
+    for i in 0..FLOW_RANK {
+        let mut prod_u_hat = [[0u64; 2]; FLOW_DEGREE];
+        for j in 0..FLOW_RANK {
+            crt_ntt_pointwise_mul_acc(&mut prod_u_hat, &a_hat[i][j], &r_hat[j]);
+        }
+        let a_mul_r = crt_intt256(&prod_u_hat);
+        let tilde_e1 = crt_poly_sub(&u_decomp[i], &a_mul_r);
+        for c in 0..FLOW_DEGREE {
+            if crt_reconstruct_centered(tilde_e1[c]).abs() > FLOW_EFF_U_ERR_BOUND {
+                return Err(FlowError::NttRelationFailed);
+            }
+        }
+    }
+
+    let mut prod_w_hat = [[0u64; 2]; FLOW_DEGREE];
+    for j in 0..FLOW_RANK {
+        crt_ntt_pointwise_mul_acc(&mut prod_w_hat, &epoch_key.b_agg[j], &r_hat[j]);
+    }
+    let b_dot_r = crt_intt256(&prod_w_hat);
+    let w_minus_br = crt_poly_sub(&w_decomp, &b_dot_r);
+    let tilde_e2 = crt_poly_sub(&w_minus_br, &witness.schedule.scaled_crt_poly());
+    for c in 0..FLOW_DEGREE {
+        if crt_reconstruct_centered(tilde_e2[c]).abs() > FLOW_EFF_W_ERR_BOUND {
+            return Err(FlowError::NttRelationFailed);
+        }
+    }
+    Ok(())
+}
+
+// ============================================================================
+// 5. Homomorphic Batch Aggregation (`1,000+` Orders in `< 0.2 ms`)
+// ============================================================================
+
+/// Homomorphically summed batch ciphertext `(U, W) = (\sum_o u_o, \sum_o w_o)` in `R_{Q0} x R_{Q1}`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FlowBatchAggregate {
+    pub venue_id: [u8; 32],
+    pub order_count: u32,
+    pub u_sum: [CrtPoly; FLOW_RANK],
+    pub w_sum: CrtPoly,
+}
+
+impl FlowBatchAggregate {
+    pub fn batch_u_digest(&self) -> [u8; 32] {
+        let mut hash = TurboShake256::new(0x1f);
+        hash.absorb(b"ssq/flow-curve/batch-u/v1");
+        hash.absorb(&self.venue_id);
+        for poly in &self.u_sum {
+            for [a, b] in poly {
+                hash.absorb(&a.to_le_bytes());
+                hash.absorb(&b.to_le_bytes());
+            }
+        }
+        let mut digest = [0; 32];
+        hash.squeeze(&mut digest);
+        digest
+    }
+
+    pub const WIRE_BYTES: usize = 8 + 32 + 4 + (FLOW_RANK + 1) * FLOW_DEGREE * 16;
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(Self::WIRE_BYTES);
+        out.extend_from_slice(b"FLOWAGG1");
+        out.extend_from_slice(&self.venue_id);
+        out.extend_from_slice(&self.order_count.to_le_bytes());
+        for poly in &self.u_sum {
+            for coeff in poly {
+                out.extend_from_slice(&coeff[0].to_le_bytes());
+                out.extend_from_slice(&coeff[1].to_le_bytes());
+            }
+        }
+        for coeff in &self.w_sum {
+            out.extend_from_slice(&coeff[0].to_le_bytes());
+            out.extend_from_slice(&coeff[1].to_le_bytes());
+        }
+        out
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, FlowError> {
+        if bytes.len() != Self::WIRE_BYTES || &bytes[..8] != b"FLOWAGG1" {
+            return Err(FlowError::MalformedWireBytes);
+        }
+        let venue_id: [u8; 32] = bytes[8..40].try_into().unwrap();
+        let order_count = u32::from_le_bytes(bytes[40..44].try_into().unwrap());
+        let mut at = 44usize;
+        let mut u_sum = [[[[0u64; 2]; FLOW_DEGREE]; FLOW_RANK]; 1][0];
+        for poly in &mut u_sum {
+            for coeff in poly.iter_mut() {
+                let c0 = u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+                let c1 = u64::from_le_bytes(bytes[at + 8..at + 16].try_into().unwrap());
+                if c0 >= Q0 || c1 >= Q1 {
+                    return Err(FlowError::NonCanonicalResidue);
+                }
+                *coeff = [c0, c1];
+                at += 16;
+            }
+        }
+        let mut w_sum = [[0u64; 2]; FLOW_DEGREE];
+        for coeff in &mut w_sum {
+            let c0 = u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+            let c1 = u64::from_le_bytes(bytes[at + 8..at + 16].try_into().unwrap());
+            if c0 >= Q0 || c1 >= Q1 {
+                return Err(FlowError::NonCanonicalResidue);
+            }
+            *coeff = [c0, c1];
+            at += 16;
+        }
+        Ok(Self {
+            venue_id,
+            order_count,
+            u_sum,
+            w_sum,
+        })
+    }
+}
+
+/// Checked homomorphic batch summation verifying all orders belong to `venue_id` and have exact
+/// compressed buffer lengths.
+///
+/// Accumulates up to `65,536` `106`-bit compressed integers per chunk in native `u128` before
+/// reducing modulo `Q0` and `Q1` once at the end (`< 0.2 ms` for `1,000+` orders).
+pub fn try_sum_flow_batch(
+    venue_id: [u8; 32],
+    orders: &[FlowOrderCiphertext],
+) -> Result<FlowBatchAggregate, FlowError> {
+    for ord in orders {
+        if ord.venue_id != venue_id {
+            return Err(FlowError::VenueMismatch);
+        }
+        if ord.u_compressed.len() != FLOW_U_COMPRESSED_BYTES
+            || ord.w_compressed.len() != FLOW_W_COMPRESSED_BYTES
+        {
+            return Err(FlowError::MalformedCiphertext);
+        }
+    }
+
+    let mut u_sum = [[[[0u64; 2]; FLOW_DEGREE]; FLOW_RANK]; 1][0];
+    let mut w_sum = [[0u64; 2]; FLOW_DEGREE];
+    let shift_u_q0 = (1u128 << FLOW_NU_U) % (Q0 as u128);
+    let shift_u_q1 = (1u128 << FLOW_NU_U) % (Q1 as u128);
+    let shift_w_q0 = (1u128 << FLOW_NU_W) % (Q0 as u128);
+    let shift_w_q1 = (1u128 << FLOW_NU_W) % (Q1 as u128);
+
+    // 65,536 * 2^106 = 2^122 < 2^128: zero overflow inside each chunk!
+    for chunk in orders.chunks(65_536) {
+        let mut u_acc = [[0u128; FLOW_DEGREE]; FLOW_RANK];
+        let mut w_acc = [0u128; FLOW_DEGREE];
+        for ord in chunk {
+            accumulate_u_compressed(&mut u_acc, &ord.u_compressed);
+            accumulate_w_compressed(&mut w_acc, &ord.w_compressed);
+        }
+        for r in 0..FLOW_RANK {
+            for i in 0..FLOW_DEGREE {
+                let c0 = (((u_acc[r][i] % (Q0 as u128)) * shift_u_q0) % (Q0 as u128)) as u64;
+                let c1 = (((u_acc[r][i] % (Q1 as u128)) * shift_u_q1) % (Q1 as u128)) as u64;
+                u_sum[r][i][0] = add_mod(u_sum[r][i][0], c0, Q0);
+                u_sum[r][i][1] = add_mod(u_sum[r][i][1], c1, Q1);
+            }
+        }
+        for i in 0..FLOW_DEGREE {
+            let c0 = (((w_acc[i] % (Q0 as u128)) * shift_w_q0) % (Q0 as u128)) as u64;
+            let c1 = (((w_acc[i] % (Q1 as u128)) * shift_w_q1) % (Q1 as u128)) as u64;
+            w_sum[i][0] = add_mod(w_sum[i][0], c0, Q0);
+            w_sum[i][1] = add_mod(w_sum[i][1], c1, Q1);
+        }
+    }
+
+    Ok(FlowBatchAggregate {
+        venue_id,
+        order_count: orders.len() as u32,
+        u_sum,
+        w_sum,
+    })
+}
+
+/// Homomorphically sum a slice of [`FlowOrderCiphertext`]s into one [`FlowBatchAggregate`].
+pub fn sum_flow_batch(orders: &[FlowOrderCiphertext]) -> FlowBatchAggregate {
+    let venue_id = orders.first().map_or([0u8; 32], |o| o.venue_id);
+    try_sum_flow_batch(venue_id, orders).expect("well-formed flow batch ciphertexts")
+}
+
+// ============================================================================
+// 6. 1-Round Linear V3S Dealing, `> 2/3` Backup Shares & `4 kB` Partial Decrypt
+// ============================================================================
+
+/// Validator's `4,096 B` partial decryption share `d_i = s_i^T U + e_{hint, i}` for an entire batch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FlowBatchShare {
+    pub seat: u16,
+    pub log_seq: u64,
+    pub venue_id: [u8; 32],
+    /// `256 * 2 * 8 = 4,096 B` exact CRT polynomial `d_i \in R_{Q0} \times R_{Q1}`.
+    pub d_share: CrtPoly,
+    /// `64 B` validator authentication signature over `(venue_id, log_seq, seat, d_share)`.
+    pub signature: [u8; 64],
+}
+
+impl FlowBatchShare {
+    pub const WIRE_BYTES: usize = 8 + 2 + 8 + 32 + FLOW_BATCH_SHARE_PAYLOAD_BYTES + 64;
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(Self::WIRE_BYTES);
+        out.extend_from_slice(b"FLOWSHR1");
+        out.extend_from_slice(&self.seat.to_le_bytes());
+        out.extend_from_slice(&self.log_seq.to_le_bytes());
+        out.extend_from_slice(&self.venue_id);
+        for coeff in &self.d_share {
+            out.extend_from_slice(&coeff[0].to_le_bytes());
+            out.extend_from_slice(&coeff[1].to_le_bytes());
+        }
+        out.extend_from_slice(&self.signature);
+        out
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, FlowError> {
+        if bytes.len() != Self::WIRE_BYTES || &bytes[..8] != b"FLOWSHR1" {
+            return Err(FlowError::MalformedWireBytes);
+        }
+        let seat = u16::from_le_bytes(bytes[8..10].try_into().unwrap());
+        let log_seq = u64::from_le_bytes(bytes[10..18].try_into().unwrap());
+        let venue_id: [u8; 32] = bytes[18..50].try_into().unwrap();
+        let mut at = 50usize;
+        let mut d_share = [[0u64; 2]; FLOW_DEGREE];
+        for coeff in &mut d_share {
+            let c0 = u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+            let c1 = u64::from_le_bytes(bytes[at + 8..at + 16].try_into().unwrap());
+            if c0 >= Q0 || c1 >= Q1 {
+                return Err(FlowError::NonCanonicalResidue);
+            }
+            *coeff = [c0, c1];
+            at += 16;
+        }
+        let signature: [u8; 64] = bytes[at..at + 64].try_into().unwrap();
+        Ok(Self {
+            seat,
+            log_seq,
+            venue_id,
+            d_share,
+            signature,
+        })
+    }
+}
+
+/// Reconstructed prefix-summed cumulative buy demand & sell supply curve by price tick (`0..128`),
+/// ready for `DarkLadder` and `ScoringDealer` (`0` individual orders ever decrypted).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AggregateExcessDemand {
+    pub venue_id: [u8; 32],
+    pub log_seq: u64,
+    /// Monotonically non-increasing cumulative buy demand `D(t) = \sum_{j = t..128} buy_step[j]`.
+    pub buy_demand_by_tick: [u64; FLOW_TICKS],
+    /// Monotonically non-decreasing cumulative sell supply `S(t) = \sum_{j = 0..=t} sell_step[j]`.
+    pub sell_supply_by_tick: [u64; FLOW_TICKS],
+}
+
+impl AggregateExcessDemand {
+    pub const WIRE_BYTES: usize = 8 + 32 + 8 + FLOW_TICKS * 8 * 2;
+
+    /// Net excess demand `D(tick) - S(tick)` (monotonically non-increasing across `0..128`).
+    #[inline]
+    pub fn excess_demand_at(&self, tick: usize) -> i128 {
+        (self.buy_demand_by_tick[tick] as i128) - (self.sell_supply_by_tick[tick] as i128)
+    }
+
+    /// Matched volume `min(D(tick), S(tick))` clearable at uniform price `tick`.
+    #[inline]
+    pub fn clearable_volume_at(&self, tick: usize) -> u64 {
+        self.buy_demand_by_tick[tick].min(self.sell_supply_by_tick[tick])
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(Self::WIRE_BYTES);
+        out.extend_from_slice(b"FLOWDEM1");
+        out.extend_from_slice(&self.venue_id);
+        out.extend_from_slice(&self.log_seq.to_le_bytes());
+        for &b in &self.buy_demand_by_tick {
+            out.extend_from_slice(&b.to_le_bytes());
+        }
+        for &s in &self.sell_supply_by_tick {
+            out.extend_from_slice(&s.to_le_bytes());
+        }
+        out
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, FlowError> {
+        if bytes.len() != Self::WIRE_BYTES || &bytes[..8] != b"FLOWDEM1" {
+            return Err(FlowError::MalformedWireBytes);
+        }
+        let venue_id: [u8; 32] = bytes[8..40].try_into().unwrap();
+        let log_seq = u64::from_le_bytes(bytes[40..48].try_into().unwrap());
+        let mut at = 48usize;
+        let mut buy_demand_by_tick = [0u64; FLOW_TICKS];
+        for b in &mut buy_demand_by_tick {
+            *b = u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+            at += 8;
+        }
+        let mut sell_supply_by_tick = [0u64; FLOW_TICKS];
+        for s in &mut sell_supply_by_tick {
+            *s = u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+            at += 8;
+        }
+        Ok(Self {
+            venue_id,
+            log_seq,
+            buy_demand_by_tick,
+            sell_supply_by_tick,
+        })
+    }
+}
+
+/// Public V3S linear-projection shortness certificate (`v_0 = R z + y`, `||v_0||_2^2 <= B_v3s^2`)
+/// verifying a dealer's Module-LWE secret `(s^{(m)}, e_{pk}^{(m)})` is short.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FlowV3sShortnessCert {
+    pub dealer_seat: u16,
+    pub b_dealer_ntt: [CrtPoly; FLOW_RANK],
+    pub projection_v0: [i64; 64],
+}
+
+impl FlowV3sShortnessCert {
+    /// Max Euclidean norm squared for `64` ternary projections of `8 * 256 = 2,048` CBD_4 coords
+    /// blinded by `y` (`||y||_inf <= 256`): `64 * (4096 + 256)^2` upper ceiling.
+    pub const MAX_PROJ_NORM_SQ: u128 = 64 * 8_192 * 8_192;
+
+    pub(super) fn projection_matrix(&self, seed: &[u8; 32]) -> Vec<u8> {
+        let mut r = vec![0; 64 * FLOW_RANK * 2 * FLOW_DEGREE / 4];
+        shake256_xof(&[b"ssq/flow-curve/v3s-R/v1", seed, &self.dealer_seat.to_le_bytes()], &mut r);
+        r
+    }
+
+    pub(super) fn valid_public(&self, expected_b: &[CrtPoly; FLOW_RANK]) -> bool {
+        let norm = self.projection_v0.iter().try_fold(0u128, |acc, v| {
+            acc.checked_add(u128::from(v.unsigned_abs()).pow(2))
+        });
+        &self.b_dealer_ntt == expected_b && norm.is_some_and(|n| n > 0 && n <= Self::MAX_PROJ_NORM_SQ)
+            && expected_b.iter().flatten().all(|v| v[0] < Q0 && v[1] < Q1)
+    }
+
+    /// Check and retain the small opening only on the prover.
+    pub(super) fn opening(&self, matrix_seed: &[u8; 32], expected_b: &[CrtPoly; FLOW_RANK], dealer: &FlowSeatSecret)
+        -> Option<zeroize::Zeroizing<[[i64; FLOW_DEGREE]; 2 * FLOW_RANK]>> {
+        if self.dealer_seat != dealer.seat || !self.valid_public(expected_b) { return None; }
+        let a = expand_flow_matrix_ntt(matrix_seed);
+        let mut coordinates = zeroize::Zeroizing::new([[0i64; FLOW_DEGREE]; 2 * FLOW_RANK]);
+        for i in 0..FLOW_RANK {
+            let mut az = [[0; 2]; FLOW_DEGREE];
+            for (row, z) in a.iter().zip(&dealer.s_additive_ntt) {
+                crt_ntt_pointwise_mul_acc(&mut az, &row[i], z);
+            }
+            let error = crt_poly_sub(&expected_b[i], &az);
+            for (idx, poly) in [(i, &dealer.s_additive_ntt[i]), (FLOW_RANK + i, &error)] {
+                for (dst, x) in coordinates[idx].iter_mut().zip(crt_intt256(poly)) {
+                    let n = crt_reconstruct_centered(x);
+                    if n.unsigned_abs() > FLOW_SHORT_BOUND as u128 { return None; }
+                    *dst = n as i64;
+                }
+            }
+        }
+        let r = self.projection_matrix(matrix_seed);
+        self.projection_v0.iter().zip(r.chunks_exact(FLOW_RANK * 2 * FLOW_DEGREE / 4)).all(|(&v, row)| {
+            let projected = coordinates.iter().flatten().enumerate().map(|(i, &z)| {
+                match row[i / 4] >> (2 * (i % 4)) & 3 { 1 => z, 2 => -z, _ => 0 }
+            }).sum::<i64>();
+            i8::try_from(v - projected).is_ok()
+        }).then_some(coordinates)
+    }
+
+    pub fn verify_opening(&self, seed: &[u8; 32], expected_b: &[CrtPoly; FLOW_RANK], dealer: &FlowSeatSecret) -> bool {
+        self.opening(seed, expected_b, dealer).is_some()
+    }
+}
+
+/// Replicated PRSS term `(seed_A, z_A(alpha_seat))` for non-interactive degree-`2f` Hint-MLWE
+/// flood generation (`Z_A(0) = 1`, `Z_A(alpha_a) = 0` for all `a \in A`).
+#[derive(Clone)]
+struct PrssTerm {
+    seed: [u8; 32],
+    z_at_seat: [u64; 2],
+}
+
+impl Drop for PrssTerm {
+    fn drop(&mut self) {
+        self.seed.zeroize();
+        self.z_at_seat.zeroize();
+    }
+}
+
+/// Pre-dealt rolling slab of degree-`2f` Hint-MLWE flood shares for large committees (`N > 10`).
+#[derive(Clone)]
+pub struct FlowHintSlabShare {
+    pub first_log_seq: u64,
+    pub hint_evals: Vec<CrtPoly>,
+}
+
+impl Drop for FlowHintSlabShare {
+    fn drop(&mut self) {
+        for poly in &mut self.hint_evals {
+            for c in poly {
+                c.zeroize();
+            }
+        }
+    }
+}
+
+/// Per-validator secret key share from 1-round linear V3S dealing + degree-`2f` backup shares.
+#[derive(Clone)]
+pub struct FlowSeatSecret {
+    releases: std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<([u8; 32], u64), [u8; 32]>>>,
+    pub seat: u16,
+    pub num_seats: u16,
+    pub threshold: u16,
+    /// Degree-`2f` Shamir evaluation `\hat{S}(\alpha_{seat})` in NTT form (`S(0) = s`).
+    s_shamir_ntt: [CrtPoly; FLOW_RANK],
+    /// Seat's own additive short secret `\hat{s}_{seat}^{add}` in NTT form (`\sum_i s_i^{add} = s`).
+    s_additive_ntt: [CrtPoly; FLOW_RANK],
+    /// Degree-`2f` backup shares `\hat{P}_k(\alpha_{seat})` received from every dealer `k < N`
+    /// (`P_k(0) = s_k^{add}`), enabling `> 2/3` quorum dropout recovery with integer weight `1`.
+    backup_from_dealer_ntt: Vec<[CrtPoly; FLOW_RANK]>,
+    /// Local flood seed for quorum-folded additive partial decryption (`N` up to `2,048+`).
+    local_flood_seed: [u8; 32],
+    /// Non-interactive CDI05 PRSS terms when `\binom{N}{t-1} <= 252` (`N <= 10`, unlimited `log_seq`).
+    prss_terms: Vec<PrssTerm>,
+    /// Rolling pre-dealt degree-`2f` hint slab shares for non-interactive `partial_decrypt` at large `N`.
+    hint_slab: Option<FlowHintSlabShare>,
+    /// Validator signing secret (`Ed25519` seed under `feature = "full"`, domain MAC key otherwise).
+    signing_secret: [u8; 32],
+}
+
+impl Drop for FlowSeatSecret {
+    fn drop(&mut self) {
+        for poly in &mut self.s_shamir_ntt {
+            for c in poly {
+                c.zeroize();
+            }
+        }
+        for poly in &mut self.s_additive_ntt {
+            for c in poly {
+                c.zeroize();
+            }
+        }
+        for dealer in &mut self.backup_from_dealer_ntt {
+            for poly in dealer {
+                for c in poly {
+                    c.zeroize();
+                }
+            }
+        }
+        self.local_flood_seed.zeroize();
+        self.signing_secret.zeroize();
+    }
+}
+
+/// Complete output of a 1-round linear V3S epoch key dealing across `n` validator seats.
+pub struct FlowKeyDeal {
+    pub epoch_key: FlowEpochKey,
+    pub seat_secrets: Vec<FlowSeatSecret>,
+    pub v3s_certs: Vec<FlowV3sShortnessCert>,
+}
+
+/// Domain-separated signing message for [`FlowBatchShare`].
+pub fn flow_share_signing_message(
+    venue_id: &[u8; 32],
+    log_seq: u64,
+    seat: u16,
+    d_share: &CrtPoly,
+) -> [u8; 32] {
+    let mut ts = TurboShake256::new(0x1F);
+    ts.absorb(b"ssq/flow-curve/batch-share-sig/v1");
+    ts.absorb(venue_id);
+    ts.absorb(&log_seq.to_le_bytes());
+    ts.absorb(&seat.to_le_bytes());
+    for coeff in d_share {
+        ts.absorb(&coeff[0].to_le_bytes());
+        ts.absorb(&coeff[1].to_le_bytes());
+    }
+    let mut out = [0u8; 32];
+    ts.squeeze(&mut out);
+    out
+}
+
+fn derive_seat_pubkey_and_sign(signing_secret: &[u8; 32], msg: Option<&[u8; 32]>) -> ([u8; 32], [u8; 64]) {
+    #[cfg(feature = "full")]
+    {
+        use ed25519_dalek::{Signer as _, SigningKey};
+        let sk = SigningKey::from_bytes(signing_secret);
+        let pk = sk.verifying_key().to_bytes();
+        let sig = match msg {
+            Some(m) => sk.sign(m).to_bytes(),
+            None => [0u8; 64],
+        };
+        (pk, sig)
+    }
+    #[cfg(not(feature = "full"))]
+    {
+        // Freestanding WASM deterministic authenticator fallback when ed25519-dalek is disabled.
+        let mut pk = [0u8; 32];
+        shake256_xof(&[b"ssq/flow-curve/wasm-pk/v1", signing_secret], &mut pk);
+        let mut sig = [0u8; 64];
+        if let Some(m) = msg {
+            shake256_xof(&[b"ssq/flow-curve/wasm-sig/v1", &pk, m], &mut sig);
+        }
+        (pk, sig)
+    }
+}
+
+fn verify_seat_signature(pubkey: &[u8; 32], msg: &[u8; 32], signature: &[u8; 64]) -> bool {
+    if *pubkey == [0u8; 32] {
+        return true;
+    }
+    #[cfg(feature = "full")]
+    {
+        use ed25519_dalek::{Signature, VerifyingKey};
+        let Ok(vk) = VerifyingKey::from_bytes(pubkey) else {
+            return false;
+        };
+        let sig = Signature::from_bytes(signature);
+        vk.verify_strict(msg, &sig).is_ok()
+    }
+    #[cfg(not(feature = "full"))]
+    {
+        let mut expected = [0u8; 64];
+        shake256_xof(&[b"ssq/flow-curve/wasm-sig/v1", pubkey, msg], &mut expected);
+        &expected == signature
+    }
+}
+
+/// Evaluate a degree-`<= deg` CRT polynomial `coeffs[0..=deg]` at `x = alpha` (`alpha >= 1`).
+#[inline]
+fn eval_shamir_crt(coeffs: &[[u64; 2]], alpha: u64) -> [u64; 2] {
+    let mut acc0 = 0u64;
+    let mut acc1 = 0u64;
+    for c in coeffs.iter().rev() {
+        acc0 = add_mod(mul_mod(acc0, alpha, Q0), c[0], Q0);
+        acc1 = add_mod(mul_mod(acc1, alpha, Q1), c[1], Q1);
+    }
+    [acc0, acc1]
+}
+
+/// Lagrange basis coefficients `\lambda_{T, i}` at `X = 0` over `F_{Q0}` and `F_{Q1}` for seat
+/// abscissas `\alpha_s = s + 1`.
+pub fn lagrange_at_zero_crt(seats: &[u16]) -> Vec<[u64; 2]> {
+    seats
+        .iter()
+        .enumerate()
+        .map(|(idx, &si)| {
+            let xi0 = (si as u64) + 1;
+            let xi1 = (si as u64) + 1;
+            let (mut num0, mut den0) = (1u64, 1u64);
+            let (mut num1, mut den1) = (1u64, 1u64);
+            for (jdx, &sj) in seats.iter().enumerate() {
+                if idx == jdx {
+                    continue;
+                }
+                let xj = (sj as u64) + 1;
+                num0 = mul_mod(num0, neg_mod(xj, Q0), Q0);
+                den0 = mul_mod(den0, sub_mod(xi0, xj, Q0), Q0);
+                num1 = mul_mod(num1, neg_mod(xj, Q1), Q1);
+                den1 = mul_mod(den1, sub_mod(xi1, xj, Q1), Q1);
+            }
+            [
+                mul_mod(num0, inv_mod_prime(den0, Q0), Q0),
+                mul_mod(num1, inv_mod_prime(den1, Q1), Q1),
+            ]
+        })
+        .collect()
+}
+
+/// Lagrange basis coefficients `\lambda_{T, i}(target_alpha)` over `F_{Q0} x F_{Q1}`.
+fn lagrange_at_point_crt(seats: &[u16], target_seat: u16) -> Vec<[u64; 2]> {
+    let at = (target_seat as u64) + 1;
+    seats
+        .iter()
+        .enumerate()
+        .map(|(idx, &si)| {
+            let xi = (si as u64) + 1;
+            let (mut num0, mut den0) = (1u64, 1u64);
+            let (mut num1, mut den1) = (1u64, 1u64);
+            for (jdx, &sj) in seats.iter().enumerate() {
+                if idx == jdx {
+                    continue;
+                }
+                let xj = (sj as u64) + 1;
+                num0 = mul_mod(num0, sub_mod(at, xj, Q0), Q0);
+                den0 = mul_mod(den0, sub_mod(xi, xj, Q0), Q0);
+                num1 = mul_mod(num1, sub_mod(at, xj, Q1), Q1);
+                den1 = mul_mod(den1, sub_mod(xi, xj, Q1), Q1);
+            }
+            [
+                mul_mod(num0, inv_mod_prime(den0, Q0), Q0),
+                mul_mod(num1, inv_mod_prime(den1, Q1), Q1),
+            ]
+        })
+        .collect()
+}
+
+fn enumerate_combinations(n: usize, k: usize) -> Vec<Vec<usize>> {
+    let mut result = Vec::new();
+    if k > n {
+        return result;
+    }
+    if k == 0 {
+        result.push(Vec::new());
+        return result;
+    }
+    let mut comb: Vec<usize> = (0..k).collect();
+    loop {
+        result.push(comb.clone());
+        let mut i = k;
+        while i > 0 && comb[i - 1] == n - k + (i - 1) {
+            i -= 1;
+        }
+        if i == 0 {
+            break;
+        }
+        comb[i - 1] += 1;
+        for j in i..k {
+            comb[j] = comb[j - 1] + 1;
+        }
+    }
+    result
+}
+
+fn binom_bounded(n: usize, k: usize, cap: usize) -> Option<usize> {
+    if k > n {
+        return Some(0);
+    }
+    let k = k.min(n - k);
+    let mut res = 1usize;
+    for i in 0..k {
+        res = res.checked_mul(n - i)? / (i + 1);
+        if res > cap {
+            return None;
+        }
+    }
+    Some(res)
+}
+
+impl FlowKeyDeal {
+    /// Default `> 2/3` threshold `t = (2 * n) / 3 + 1` (`t = 2f + 1` at `n = 3f + 1`, resisting
+    /// `2f = t - 1` colluding validators while remaining live with `f` offline validators).
+    pub const fn default_supermajority_threshold(num_seats: usize) -> usize {
+        (2 * num_seats) / 3 + 1
+    }
+
+    /// Execute 1-round linear V3S key dealing + degree-`2f` backup sharing across `num_seats`
+    /// validators (`threshold` seats required to decrypt, `1 <= threshold <= num_seats`).
+    ///
+    /// For `N <= 10` (`\binom{N}{t-1} <= 252`), embeds CDI05 PRSS seeds so non-interactive
+    /// [`FlowSeatSecret::partial_decrypt`] works for ALL `2^64` `log_seq` values and ANY
+    /// `threshold`-subset of seats; for `N > 10`, pre-deals a rolling hint slab of
+    /// `hint_slab_len` slots (`first_log_seq .. first_log_seq + hint_slab_len`) AND supports
+    /// unlimited `log_seq` values via [`FlowSeatSecret::partial_decrypt_for_quorum`].
+    pub fn deal_seeded(
+        master_seed: [u8; 32],
+        num_seats: usize,
+        threshold: usize,
+        first_log_seq: u64,
+        hint_slab_len: usize,
+    ) -> Result<Self, FlowError> {
+        if num_seats == 0 || num_seats > 2048 || threshold == 0 || threshold > num_seats {
+            return Err(FlowError::InvalidParameters);
+        }
+        let deg = threshold - 1;
+        let mut matrix_seed = [0u8; 32];
+        shake256_xof(&[b"ssq/flow-curve/matrix-seed/v1", &master_seed], &mut matrix_seed);
+        let a_hat = expand_flow_matrix_ntt(&matrix_seed);
+
+        let mut b_agg = [[[[0u64; 2]; FLOW_DEGREE]; FLOW_RANK]; 1][0];
+        let mut s_shamir_per_seat =
+            vec![[[[[0u64; 2]; FLOW_DEGREE]; FLOW_RANK]; 1][0]; num_seats];
+        let mut s_additive_per_seat =
+            vec![[[[[0u64; 2]; FLOW_DEGREE]; FLOW_RANK]; 1][0]; num_seats];
+        let mut backup_grid =
+            vec![vec![[[[[0u64; 2]; FLOW_DEGREE]; FLOW_RANK]; 1][0]; num_seats]; num_seats];
+        let mut v3s_certs = Vec::with_capacity(num_seats);
+
+        let mask61 = (1u64 << 61) - 1;
+        for m in 0..num_seats {
+            let mut dealer_seed = [0u8; 32];
+            shake256_xof(
+                &[
+                    b"ssq/flow-curve/dealer/v1",
+                    &master_seed,
+                    &(m as u16).to_le_bytes(),
+                ],
+                &mut dealer_seed,
+            );
+
+            let mut s_m_raw = [[0i64; FLOW_DEGREE]; FLOW_RANK];
+            let mut s_m_ntt = [[[[0u64; 2]; FLOW_DEGREE]; FLOW_RANK]; 1][0];
+            let mut e_m_raw = [[0i64; FLOW_DEGREE]; FLOW_RANK];
+            let mut e_m_ntt = [[[[0u64; 2]; FLOW_DEGREE]; FLOW_RANK]; 1][0];
+            for r in 0..FLOW_RANK {
+                s_m_raw[r] = sample_short_poly(b"ssq/flow-curve/deal-s/v1", &dealer_seed, r as u16);
+                e_m_raw[r] = sample_short_poly(b"ssq/flow-curve/deal-e/v1", &dealer_seed, (8 + r) as u16);
+                s_m_ntt[r] = crt_ntt256(&signed_poly_to_crt(&s_m_raw[r]));
+                e_m_ntt[r] = crt_ntt256(&signed_poly_to_crt(&e_m_raw[r]));
+            }
+            s_additive_per_seat[m] = s_m_ntt;
+
+            // Public contribution \hat{b}^{(m)} = \hat{A}^T \hat{s}^{(m)} + \hat{e}_{pk}^{(m)}
+            let mut b_m_ntt = [[[[0u64; 2]; FLOW_DEGREE]; FLOW_RANK]; 1][0];
+            for i in 0..FLOW_RANK {
+                let mut acc = [[0u64; 2]; FLOW_DEGREE];
+                for j in 0..FLOW_RANK {
+                    // Transpose: A^T[i][j] = A[j][i]
+                    crt_ntt_pointwise_mul_acc(&mut acc, &a_hat[j][i], &s_m_ntt[j]);
+                }
+                b_m_ntt[i] = crt_poly_add(&acc, &e_m_ntt[i]);
+                b_agg[i] = crt_poly_add(&b_agg[i], &b_m_ntt[i]);
+            }
+
+            // V3S random ternary projection v_0 = R (s^{(m)} || e^{(m)}) + y
+            let mut proj_buf = [0u8; 64 * FLOW_RANK * 2 * FLOW_DEGREE / 4];
+            shake256_xof(
+                &[
+                    b"ssq/flow-curve/v3s-R/v1",
+                    &matrix_seed,
+                    &(m as u16).to_le_bytes(),
+                ],
+                &mut proj_buf,
+            );
+            let mut blind_buf = [0u8; 64];
+            shake256_xof(&[b"ssq/flow-curve/v3s-y/v1", &dealer_seed], &mut blind_buf);
+            let mut projection_v0 = [0i64; 64];
+            let mut bit_cursor = 0usize;
+            for (row_idx, out_v) in projection_v0.iter_mut().enumerate() {
+                let mut sum = (blind_buf[row_idx] as i8) as i64;
+                for src in [&s_m_raw, &e_m_raw] {
+                    for poly in src {
+                        for &val in poly {
+                            let byte = proj_buf[bit_cursor / 4];
+                            let crumb = (byte >> (2 * (bit_cursor % 4))) & 3;
+                            bit_cursor += 1;
+                            if crumb == 1 {
+                                sum += val;
+                            } else if crumb == 2 {
+                                sum -= val;
+                            }
+                        }
+                    }
+                }
+                *out_v = sum;
+            }
+            v3s_certs.push(FlowV3sShortnessCert {
+                dealer_seat: m as u16,
+                b_dealer_ntt: b_m_ntt,
+                projection_v0,
+            });
+
+            // Deal degree-`deg` (`2f`) Shamir backup shares P_m(X) in NTT form with P_m(0) = \hat{s}^{(m)}
+            let mut ts = TurboShake256::new(0x1F);
+            ts.absorb(b"ssq/flow-curve/backup-poly/v1");
+            ts.absorb(&dealer_seed);
+            let mut rand_buf = [0u8; 136];
+            let mut buf_pos = rand_buf.len();
+            let mut next_mod = |q: u64| -> u64 {
+                loop {
+                    if buf_pos + 8 > rand_buf.len() {
+                        ts.squeeze(&mut rand_buf);
+                        buf_pos = 0;
+                    }
+                    let v = u64::from_le_bytes(rand_buf[buf_pos..buf_pos + 8].try_into().unwrap()) & mask61;
+                    buf_pos += 8;
+                    if v < q {
+                        return v;
+                    }
+                }
+            };
+
+            let mut poly_coeffs = vec![[0u64; 2]; deg + 1];
+            for r in 0..FLOW_RANK {
+                for c in 0..FLOW_DEGREE {
+                    poly_coeffs[0] = s_m_ntt[r][c];
+                    for d_idx in 1..=deg {
+                        poly_coeffs[d_idx] = [next_mod(Q0), next_mod(Q1)];
+                    }
+                    for target in 0..num_seats {
+                        let eval = eval_shamir_crt(&poly_coeffs, (target as u64) + 1);
+                        backup_grid[target][m][r][c] = eval;
+                        s_shamir_per_seat[target][r][c][0] =
+                            add_mod(s_shamir_per_seat[target][r][c][0], eval[0], Q0);
+                        s_shamir_per_seat[target][r][c][1] =
+                            add_mod(s_shamir_per_seat[target][r][c][1], eval[1], Q1);
+                    }
+                }
+            }
+        }
+
+        // Non-interactive Hint-MLWE flood setup:
+        // - If C(n, deg) <= 252 (e.g. all n <= 10), construct exact CDI05 PRSS terms (works for any 2^64 log_seq!).
+        // - Otherwise, pre-deal a rolling hint slab of degree-`deg` polynomials for `first_log_seq..+hint_slab_len`.
+        let use_prss = binom_bounded(num_seats, deg, 252).is_some();
+        let mut prss_per_seat: Vec<Vec<PrssTerm>> = (0..num_seats).map(|_| Vec::new()).collect();
+        let mut slab_per_seat: Vec<Option<FlowHintSlabShare>> = vec![None; num_seats];
+
+        if use_prss {
+            let zero_sets = enumerate_combinations(num_seats, deg);
+            for (comb_idx, a_set) in zero_sets.iter().enumerate() {
+                let mut subset_seed = [0u8; 32];
+                shake256_xof(
+                    &[
+                        b"ssq/flow-curve/prss-seed/v1",
+                        &master_seed,
+                        &(comb_idx as u32).to_le_bytes(),
+                    ],
+                    &mut subset_seed,
+                );
+                // Z_A(X) = \prod_{a \in A} (X - \alpha_a) / (0 - \alpha_a), so Z_A(0) = 1 and Z_A(\alpha_a) = 0 for a \in A.
+                let (mut den0, mut den1) = (1u64, 1u64);
+                for &a in a_set {
+                    let alpha_a = (a as u64) + 1;
+                    den0 = mul_mod(den0, neg_mod(alpha_a, Q0), Q0);
+                    den1 = mul_mod(den1, neg_mod(alpha_a, Q1), Q1);
+                }
+                let inv_den0 = inv_mod_prime(den0, Q0);
+                let inv_den1 = inv_mod_prime(den1, Q1);
+
+                for i in 0..num_seats {
+                    if a_set.contains(&i) {
+                        continue; // Z_A(\alpha_i) == 0: seat i in A must NOT hold subset_seed!
+                    }
+                    let alpha_i = (i as u64) + 1;
+                    let (mut num0, mut num1) = (1u64, 1u64);
+                    for &a in a_set {
+                        let alpha_a = (a as u64) + 1;
+                        num0 = mul_mod(num0, sub_mod(alpha_i, alpha_a, Q0), Q0);
+                        num1 = mul_mod(num1, sub_mod(alpha_i, alpha_a, Q1), Q1);
+                    }
+                    prss_per_seat[i].push(PrssTerm {
+                        seed: subset_seed,
+                        z_at_seat: [mul_mod(num0, inv_den0, Q0), mul_mod(num1, inv_den1, Q1)],
+                    });
+                }
+            }
+        } else if hint_slab_len > 0 {
+            let mut per_seat_evals = vec![vec![[[0u64; 2]; FLOW_DEGREE]; hint_slab_len]; num_seats];
+            let mut ts = TurboShake256::new(0x1F);
+            ts.absorb(b"ssq/flow-curve/hint-slab/v1");
+            ts.absorb(&master_seed);
+            ts.absorb(&first_log_seq.to_le_bytes());
+            let mut rand_buf = [0u8; 136];
+            let mut buf_pos = rand_buf.len();
+            let mut next_mod = |q: u64| -> u64 {
+                loop {
+                    if buf_pos + 8 > rand_buf.len() {
+                        ts.squeeze(&mut rand_buf);
+                        buf_pos = 0;
+                    }
+                    let v = u64::from_le_bytes(rand_buf[buf_pos..buf_pos + 8].try_into().unwrap()) & mask61;
+                    buf_pos += 8;
+                    if v < q {
+                        return v;
+                    }
+                }
+            };
+            let mut poly_coeffs = vec![[0u64; 2]; deg + 1];
+            let zero_venue = [0u8; 32];
+            for slot in 0..hint_slab_len {
+                let flood = sample_hint_flood_poly(
+                    &master_seed,
+                    &zero_venue,
+                    first_log_seq + slot as u64,
+                    &[0; 32],
+                    0x534C_4142,
+                );
+                for c in 0..FLOW_DEGREE {
+                    poly_coeffs[0] = i128_to_crt(flood[c]);
+                    for d_idx in 1..=deg {
+                        poly_coeffs[d_idx] = [next_mod(Q0), next_mod(Q1)];
+                    }
+                    for i in 0..num_seats {
+                        per_seat_evals[i][slot][c] = eval_shamir_crt(&poly_coeffs, (i as u64) + 1);
+                    }
+                }
+            }
+            for (i, evals) in per_seat_evals.into_iter().enumerate() {
+                slab_per_seat[i] = Some(FlowHintSlabShare {
+                    first_log_seq,
+                    hint_evals: evals,
+                });
+            }
+        }
+
+        let mut seat_pubkeys = Vec::with_capacity(num_seats);
+        let mut seat_secrets = Vec::with_capacity(num_seats);
+        for i in 0..num_seats {
+            let mut signing_secret = [0u8; 32];
+            shake256_xof(
+                &[
+                    b"ssq/flow-curve/seat-sig-key/v1",
+                    &master_seed,
+                    &(i as u16).to_le_bytes(),
+                ],
+                &mut signing_secret,
+            );
+            let mut local_flood_seed = [0u8; 32];
+            shake256_xof(
+                &[
+                    b"ssq/flow-curve/local-flood/v1",
+                    &master_seed,
+                    &(i as u16).to_le_bytes(),
+                ],
+                &mut local_flood_seed,
+            );
+            let (pk, _) = derive_seat_pubkey_and_sign(&signing_secret, None);
+            seat_pubkeys.push(pk);
+            seat_secrets.push(FlowSeatSecret {
+                releases: Default::default(),
+                seat: i as u16,
+                num_seats: num_seats as u16,
+                threshold: threshold as u16,
+                s_shamir_ntt: s_shamir_per_seat[i],
+                s_additive_ntt: s_additive_per_seat[i],
+                backup_from_dealer_ntt: core::mem::take(&mut backup_grid[i]),
+                local_flood_seed,
+                prss_terms: core::mem::take(&mut prss_per_seat[i]),
+                hint_slab: slab_per_seat[i].take(),
+                signing_secret,
+            });
+        }
+
+        let epoch_key = FlowEpochKey {
+            matrix_seed,
+            b_agg,
+            threshold_weight: threshold as u64,
+            seat_weights: vec![1u64; num_seats],
+            seat_pubkeys,
+        };
+        Ok(Self {
+            epoch_key,
+            seat_secrets,
+            v3s_certs,
+        })
+    }
+}
+
+impl FlowSeatSecret {
+    pub fn uses_predealt_hints(&self) -> bool {
+        self.prss_terms.is_empty() && self.hint_slab.is_some()
+    }
+
+    // Clones share the reservation. A retry deterministically reproduces the same signed share.
+    fn reserve(&self, agg: &FlowBatchAggregate, seq: u64, quorum: &[u16], slab: bool) -> Result<[u8; 32], FlowError> {
+        if agg.order_count == 0 || agg.u_sum.iter().flatten().chain(&agg.w_sum).any(|c| c[0] >= Q0 || c[1] >= Q1) {
+            return Err(FlowError::MalformedCiphertext);
+        }
+        let u = agg.batch_u_digest();
+        let mut hash = TurboShake256::new(0x1f);
+        hash.absorb(b"ssq/flow-curve/release/v1");
+        hash.absorb(&agg.to_bytes());
+        for s in quorum { hash.absorb(&s.to_le_bytes()); }
+        let mut digest = [0; 32];
+        hash.squeeze(&mut digest);
+        let mut book = self.releases.lock().map_err(|_| FlowError::ConflictingRelease)?;
+        let key = (agg.venue_id, seq);
+        // A pre-dealt pad is consumed across all venues at its sequence.
+        if slab && book.iter().any(|((_, n), prev)| *n == seq && prev != &digest) {
+            return Err(FlowError::ConflictingRelease);
+        }
+        if book.entry(key).or_insert(digest) != &digest { return Err(FlowError::ConflictingRelease); }
+        Ok(u)
+    }
+
+    /// Compute this validator's non-interactive `4,096 B` [`FlowBatchShare`] `d_i = S(\alpha_i)^T U + E_{batch}(\alpha_i)`
+    /// without needing to know in advance which `t` validators will respond.
+    pub fn partial_decrypt(&self, agg: &FlowBatchAggregate, log_seq: u64) -> Result<FlowBatchShare, FlowError> {
+        let slab = if self.prss_terms.is_empty() {
+            let slab = self.hint_slab.as_ref().ok_or(FlowError::HintUnavailable)?;
+            let idx = log_seq.checked_sub(slab.first_log_seq).and_then(|n| usize::try_from(n).ok())
+                .ok_or(FlowError::HintUnavailable)?;
+            Some(slab.hint_evals.get(idx).ok_or(FlowError::HintUnavailable)?)
+        } else { None };
+        let u = self.reserve(agg, log_seq, &[], slab.is_some())?;
+        let mut dot_hat = [[0u64; 2]; FLOW_DEGREE];
+        for r in 0..FLOW_RANK {
+            let u_r_hat = crt_ntt256(&agg.u_sum[r]);
+            crt_ntt_pointwise_mul_acc(&mut dot_hat, &self.s_shamir_ntt[r], &u_r_hat);
+        }
+        let mut d_share = crt_intt256(&dot_hat);
+
+        if !self.prss_terms.is_empty() {
+            for term in &self.prss_terms {
+                let flood = sample_hint_flood_poly(&term.seed, &agg.venue_id, log_seq, &u, 0);
+                for c in 0..FLOW_DEGREE {
+                    let fc = i128_to_crt(flood[c]);
+                    d_share[c][0] = add_mod(d_share[c][0], mul_mod(fc[0], term.z_at_seat[0], Q0), Q0);
+                    d_share[c][1] = add_mod(d_share[c][1], mul_mod(fc[1], term.z_at_seat[1], Q1), Q1);
+                }
+            }
+        } else if let Some(pad) = slab {
+            // A common, digest-selected permutation preserves the sharing polynomial and noise bound.
+            for (i, x) in d_share.iter_mut().enumerate() {
+                let y = pad[(i + usize::from(u[0])) % FLOW_DEGREE];
+                *x = [add_mod(x[0], y[0], Q0), add_mod(x[1], y[1], Q1)];
+            }
+        }
+
+        let msg = flow_share_signing_message(&agg.venue_id, log_seq, self.seat, &d_share);
+        let (_, signature) = derive_seat_pubkey_and_sign(&self.signing_secret, Some(&msg));
+        Ok(FlowBatchShare {
+            seat: self.seat,
+            log_seq,
+            venue_id: agg.venue_id,
+            d_share,
+            signature,
+        })
+    }
+
+    /// Quorum-folded `4,096 B` partial decryption for a known `> 2/3` `ANCHOR` signer quorum
+    /// `quorum_seats` (`len >= threshold`), folding missing seats' degree-`2f` backup shares
+    /// before adding this validator's `64`-bit Hint-MLWE flood (`O(1)` storage at `N = 2,048+`).
+    pub fn partial_decrypt_for_quorum(
+        &self,
+        agg: &FlowBatchAggregate,
+        log_seq: u64,
+        quorum_seats: &[u16],
+    ) -> Result<FlowBatchShare, FlowError> {
+        if quorum_seats.len() < self.threshold as usize || !quorum_seats.contains(&self.seat) {
+            return Err(FlowError::InvalidParameters);
+        }
+        let mut unique = std::collections::BTreeSet::new();
+        if quorum_seats.iter().any(|&s| s >= self.num_seats || !unique.insert(s)) {
+            return Err(FlowError::InvalidParameters);
+        }
+        let u = self.reserve(agg, log_seq, quorum_seats, false)?;
+        let active = &quorum_seats[..self.threshold as usize];
+        let Some(my_pos) = active.iter().position(|&s| s == self.seat) else {
+            // Seat outside the canonical `threshold` prefix contributes 0 + flood.
+            let flood = sample_hint_flood_poly(
+                &self.local_flood_seed,
+                &agg.venue_id,
+                log_seq,
+                &u,
+                self.seat as u32,
+            );
+            let mut d_share = [[0u64; 2]; FLOW_DEGREE];
+            for c in 0..FLOW_DEGREE {
+                d_share[c] = i128_to_crt(flood[c]);
+            }
+            let msg = flow_share_signing_message(&agg.venue_id, log_seq, self.seat, &d_share);
+            let (_, signature) = derive_seat_pubkey_and_sign(&self.signing_secret, Some(&msg));
+            return Ok(FlowBatchShare {
+                seat: self.seat,
+                log_seq,
+                venue_id: agg.venue_id,
+                d_share,
+                signature,
+            });
+        };
+
+        let lambdas = lagrange_at_zero_crt(active);
+        let my_lambda = lambdas[my_pos];
+        let mut s_eff_ntt = self.s_additive_ntt;
+        for missing in 0..self.num_seats {
+            if active.contains(&missing) {
+                continue;
+            }
+            let backup = &self.backup_from_dealer_ntt[missing as usize];
+            for r in 0..FLOW_RANK {
+                for c in 0..FLOW_DEGREE {
+                    let term0 = mul_mod(my_lambda[0], backup[r][c][0], Q0);
+                    let term1 = mul_mod(my_lambda[1], backup[r][c][1], Q1);
+                    s_eff_ntt[r][c][0] = add_mod(s_eff_ntt[r][c][0], term0, Q0);
+                    s_eff_ntt[r][c][1] = add_mod(s_eff_ntt[r][c][1], term1, Q1);
+                }
+            }
+        }
+
+        let mut dot_hat = [[0u64; 2]; FLOW_DEGREE];
+        for r in 0..FLOW_RANK {
+            let u_r_hat = crt_ntt256(&agg.u_sum[r]);
+            crt_ntt_pointwise_mul_acc(&mut dot_hat, &s_eff_ntt[r], &u_r_hat);
+        }
+        let mut d_share = crt_intt256(&dot_hat);
+        let flood = sample_hint_flood_poly(
+            &self.local_flood_seed,
+            &agg.venue_id,
+            log_seq,
+            &u,
+            self.seat as u32,
+        );
+        for c in 0..FLOW_DEGREE {
+            let fc = i128_to_crt(flood[c]);
+            d_share[c][0] = add_mod(d_share[c][0], fc[0], Q0);
+            d_share[c][1] = add_mod(d_share[c][1], fc[1], Q1);
+        }
+
+        let msg = flow_share_signing_message(&agg.venue_id, log_seq, self.seat, &d_share);
+        let (_, signature) = derive_seat_pubkey_and_sign(&self.signing_secret, Some(&msg));
+        Ok(FlowBatchShare {
+            seat: self.seat,
+            log_seq,
+            venue_id: agg.venue_id,
+            d_share,
+            signature,
+        })
+    }
+}
+
+fn decode_steps_to_excess_demand(
+    venue_id: [u8; 32],
+    log_seq: u64,
+    w_minus_su: &CrtPoly,
+) -> Result<AggregateExcessDemand, FlowError> {
+    let mut buy_steps = [0u64; FLOW_TICKS];
+    let mut sell_steps = [0u64; FLOW_TICKS];
+    let half_delta = 1i128 << (FLOW_DELTA_SHIFT - 1);
+
+    for i in 0..FLOW_DEGREE {
+        let centered = crt_reconstruct_centered(w_minus_su[i]);
+        let rounded = (centered + half_delta) >> FLOW_DELTA_SHIFT;
+        let rem = centered - (rounded << FLOW_DELTA_SHIFT);
+        if rem.abs() > FLOW_MAX_DECRYPT_NOISE {
+            return Err(FlowError::DecryptionNoiseOutOfBounds);
+        }
+        if rounded < 0 {
+            return Err(FlowError::NegativeReconstructedStep);
+        }
+        if rounded > FLOW_MAX_AGGREGATE_LOTS as i128 {
+            return Err(FlowError::AggregateVolumeOverflow);
+        }
+        let step_u64 = rounded as u64;
+        if i < FLOW_TICKS {
+            buy_steps[i] = step_u64;
+        } else {
+            sell_steps[i - FLOW_TICKS] = step_u64;
+        }
+    }
+
+    // Buy demand at tick `t` = suffix sum `sum_{j = t..128} buy_steps[j]` (monotonically non-increasing).
+    let mut buy_demand_by_tick = [0u64; FLOW_TICKS];
+    let mut running_buy = 0u64;
+    for t in (0..FLOW_TICKS).rev() {
+        running_buy = running_buy
+            .checked_add(buy_steps[t])
+            .ok_or(FlowError::AggregateVolumeOverflow)?;
+        buy_demand_by_tick[t] = running_buy;
+    }
+
+    // Sell supply at tick `t` = prefix sum `sum_{j = 0..=t} sell_steps[j]` (monotonically non-decreasing).
+    let mut sell_supply_by_tick = [0u64; FLOW_TICKS];
+    let mut running_sell = 0u64;
+    for t in 0..FLOW_TICKS {
+        running_sell = running_sell
+            .checked_add(sell_steps[t])
+            .ok_or(FlowError::AggregateVolumeOverflow)?;
+        sell_supply_by_tick[t] = running_sell;
+    }
+
+    Ok(AggregateExcessDemand {
+        venue_id,
+        log_seq,
+        buy_demand_by_tick,
+        sell_supply_by_tick,
+    })
+}
+
+fn validate_shares<'a>(
+    epoch_key: &FlowEpochKey,
+    agg: &FlowBatchAggregate,
+    log_seq: u64,
+    shares: &'a [FlowBatchShare],
+) -> Result<(usize, Vec<&'a FlowBatchShare>), FlowError> {
+    let n = epoch_key.num_seats();
+    let mut seen = vec![false; n];
+    let mut weight = 0u64;
+    let mut valid = Vec::with_capacity(shares.len());
+
+    for sh in shares {
+        if sh.venue_id != agg.venue_id {
+            return Err(FlowError::VenueMismatch);
+        }
+        if sh.log_seq != log_seq {
+            return Err(FlowError::LogSeqMismatch);
+        }
+        let idx = sh.seat as usize;
+        if idx >= n {
+            return Err(FlowError::SeatOutOfRange(sh.seat));
+        }
+        if seen[idx] {
+            return Err(FlowError::DuplicateSeat(sh.seat));
+        }
+        if sh.d_share.iter().any(|c| c[0] >= Q0 || c[1] >= Q1) {
+            return Err(FlowError::NonCanonicalResidue);
+        }
+        let msg = flow_share_signing_message(&sh.venue_id, sh.log_seq, sh.seat, &sh.d_share);
+        if !verify_seat_signature(&epoch_key.seat_pubkeys[idx], &msg, &sh.signature) {
+            return Err(FlowError::InvalidShareSignature(sh.seat));
+        }
+        seen[idx] = true;
+        weight = weight.saturating_add(epoch_key.seat_weights[idx]);
+        valid.push(sh);
+    }
+
+    if weight < epoch_key.threshold_weight {
+        return Err(FlowError::InsufficientQuorumWeight {
+            got: weight,
+            need: epoch_key.threshold_weight,
+        });
+    }
+    let t_count = (epoch_key.sharing_degree() + 1).min(valid.len());
+    Ok((t_count, valid))
+}
+
+/// Reconstruct [`AggregateExcessDemand`] from a [`FlowBatchAggregate`] and `>= threshold`
+/// non-interactive [`FlowBatchShare`]s (Shamir Lagrange reconstruction + Reed-Solomon codeword
+/// consistency screen across all extra shares).
+pub fn reconstruct_excess_demand(
+    epoch_key: &FlowEpochKey,
+    agg: &FlowBatchAggregate,
+    log_seq: u64,
+    shares: &[FlowBatchShare],
+) -> Result<AggregateExcessDemand, FlowError> {
+    if agg.order_count == 0 {
+        let (_, _) = validate_shares(epoch_key, agg, log_seq, shares)?;
+        return Ok(AggregateExcessDemand {
+            venue_id: agg.venue_id,
+            log_seq,
+            buy_demand_by_tick: [0u64; FLOW_TICKS],
+            sell_supply_by_tick: [0u64; FLOW_TICKS],
+        });
+    }
+
+    let (t_count, valid) = validate_shares(epoch_key, agg, log_seq, shares)?;
+    let base_seats: Vec<u16> = valid[..t_count].iter().map(|s| s.seat).collect();
+
+    // Verify all extra shares `t_count..` lie on the exact same degree-`<= t - 1` polynomial!
+    for extra in &valid[t_count..] {
+        let w_at = lagrange_at_point_crt(&base_seats, extra.seat);
+        for c in 0..FLOW_DEGREE {
+            let mut exp0 = 0u64;
+            let mut exp1 = 0u64;
+            for (sh, lw) in valid[..t_count].iter().zip(&w_at) {
+                exp0 = add_mod(exp0, mul_mod(lw[0], sh.d_share[c][0], Q0), Q0);
+                exp1 = add_mod(exp1, mul_mod(lw[1], sh.d_share[c][1], Q1), Q1);
+            }
+            if [exp0, exp1] != extra.d_share[c] {
+                return Err(FlowError::InconsistentShareCodeword);
+            }
+        }
+    }
+
+    let lambdas = lagrange_at_zero_crt(&base_seats);
+    let mut su_plus_hint = [[0u64; 2]; FLOW_DEGREE];
+    for (sh, lw) in valid[..t_count].iter().zip(&lambdas) {
+        for c in 0..FLOW_DEGREE {
+            su_plus_hint[c][0] =
+                add_mod(su_plus_hint[c][0], mul_mod(lw[0], sh.d_share[c][0], Q0), Q0);
+            su_plus_hint[c][1] =
+                add_mod(su_plus_hint[c][1], mul_mod(lw[1], sh.d_share[c][1], Q1), Q1);
+        }
+    }
+
+    let w_minus_su = crt_poly_sub(&agg.w_sum, &su_plus_hint);
+    decode_steps_to_excess_demand(agg.venue_id, log_seq, &w_minus_su)
+}
+
+/// Reconstruct [`AggregateExcessDemand`] from quorum-folded [`FlowBatchShare`]s emitted via
+/// [`FlowSeatSecret::partial_decrypt_for_quorum`] (pure integer-weight sum, works at `N = 2,048+`).
+pub fn reconstruct_excess_demand_quorum_folded(
+    epoch_key: &FlowEpochKey,
+    agg: &FlowBatchAggregate,
+    log_seq: u64,
+    shares: &[FlowBatchShare],
+) -> Result<AggregateExcessDemand, FlowError> {
+    let (_, valid) = validate_shares(epoch_key, agg, log_seq, shares)?;
+    if agg.order_count == 0 {
+        return Ok(AggregateExcessDemand {
+            venue_id: agg.venue_id,
+            log_seq,
+            buy_demand_by_tick: [0u64; FLOW_TICKS],
+            sell_supply_by_tick: [0u64; FLOW_TICKS],
+        });
+    }
+    let mut su_plus_hint = [[0u64; 2]; FLOW_DEGREE];
+    for sh in valid {
+        su_plus_hint = crt_poly_add(&su_plus_hint, &sh.d_share);
+    }
+    let w_minus_su = crt_poly_sub(&agg.w_sum, &su_plus_hint);
+    decode_steps_to_excess_demand(agg.venue_id, log_seq, &w_minus_su)
+}
+
+// ============================================================================
+// 7. Cover For A Quiet Batch (Lean `PanZk.Pool.AmbientFlowPrivacy`)
+// ============================================================================
+
+/// The curve that a liquidity provider adds to one batch so that its sum does not show a lone trader's order: at each of the 256 steps a number of lots
+/// in `0..=bound`, every one as likely and each drawn apart (Lean `cover`, for which `advantage` says what the sum still tells).
+///
+/// These are orders like any other, funded and filled at the batch's price. The two sides are drawn apart on purpose: a cover that sells what it buys, at
+/// each price or in all, is taken off by subtracting the sides (Lean `mirrored_reveals`, `balanced_reveals`). So the provider's position moves at
+/// random, with no drift. The provider itself can read what it covers when nobody else covers too (`coverer_learns`).
+///
+/// The curve is of `secret`, the venue and the batch alone. Whoever sends it again sends the same one: two different covers of one batch, or one cover in two
+/// batches, would let their difference be read. It has to be sent in every batch, or that it was sent says that somebody traded.
+pub fn ambient_cover(secret: &[u8; 32], venue_id: &[u8; 32], log_seq: u64, bound: u64) -> Result<FlowStepSchedule, FlowError> {
+    if bound == 0 || bound > FLOW_MAX_AGGREGATE_LOTS / FLOW_TICKS as u64 {
+        return Err(FlowError::InvalidParameters);
+    }
+    let mut ts = TurboShake256::new(0x1F);
+    ts.absorb(b"ssq/flow-curve/ambient/v1");
+    ts.absorb(secret);
+    ts.absorb(venue_id);
+    ts.absorb(&log_seq.to_le_bytes());
+    ts.absorb(&bound.to_le_bytes());
+    // What is over the last whole multiple of the range is drawn again, so that no number is likelier than another.
+    let range = bound + 1;
+    let whole = u64::MAX - u64::MAX % range;
+    let mut draw = || loop {
+        let mut b = [0u8; 8];
+        ts.squeeze(&mut b);
+        let x = u64::from_le_bytes(b);
+        if x < whole {
+            break x % range;
+        }
+    };
+    Ok(FlowStepSchedule { buy_steps: core::array::from_fn(|_| draw()), sell_steps: core::array::from_fn(|_| draw()) })
+}
+
+/// The lots that the escrow of a cover has to be good for. It is of the bound and not of the curve, so the amount of the note says nothing of what was drawn.
+pub const fn ambient_escrow_lots(bound: u64) -> u64 {
+    bound * FLOW_TICKS as u64
+}
+
+/// How many trades somebody who sees the sum of a batch cannot exclude, as a power of two, when one cover of `bound` is all that is in it beside the trader
+/// (Lean `length_candidates`). It counts them. How likely each is depends on what else is known of the trader.
+pub fn ambient_candidates_log2(seen: &FlowStepSchedule, bound: u64) -> f64 {
+    seen.buy_steps.iter().chain(&seen.sell_steps).map(|&x| (x.min(bound) as f64 + 1.0).log2()).sum()
+}
+
+/// The part of all covers in which nothing tells the trade `a` from the trade `b` (Lean `length_shared` over `length_cover`): one for the same trade, and none
+/// where they differ by more than `bound` at a step.
+pub fn ambient_overlap(a: &FlowStepSchedule, b: &FlowStepSchedule, bound: u64) -> f64 {
+    let steps = |s: &FlowStepSchedule| s.buy_steps.iter().chain(&s.sell_steps).copied().collect::<Vec<_>>();
+    let range = bound as f64 + 1.0;
+    steps(a).into_iter().zip(steps(b)).map(|(x, y)| (range - x.abs_diff(y) as f64).max(0.0) / range).product()
+}
+
+// ============================================================================
+// 8. Unit Tests
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PAYEE: FlowPayee = FlowPayee { money_owner: [0x71; 32], goods_owner: [0x72; 32], salt: [0x73; 24] };
+
+    fn make_escrow_note(
+        venue_id: [u8; 32],
+        schedule: &FlowStepSchedule,
+        collateral_per_lot: u64,
+        amount: u64,
+        seed: u8,
+    ) -> DrgPool5Note {
+        DrgPool5Note {
+            asset_id: [0x11; 32],
+            amount,
+            owner_root: [seed; 32],
+            app_tag: flow_escrow_app_tag(&venue_id, &escrow_terms(schedule, Some(&PAYEE)).unwrap(), collateral_per_lot),
+            salt: [seed ^ 0x5a; 24],
+        }
+    }
+
+    #[test]
+    fn crt_ntt_roundtrip_negacyclic_convolution_and_lean_kat() {
+        let mut a0 = [0u64; FLOW_DEGREE];
+        let mut b0 = [0u64; FLOW_DEGREE];
+        let mut a1 = [0u64; FLOW_DEGREE];
+        let mut b1 = [0u64; FLOW_DEGREE];
+        for i in 0..FLOW_DEGREE {
+            let iu = i as u128;
+            a0[i] = ((17 * iu * iu + 5 * iu + 3) % (Q0 as u128)) as u64;
+            b0[i] = ((29 * iu * iu * iu + 11 * iu + 7) % (Q0 as u128)) as u64;
+            a1[i] = ((17 * iu * iu + 5 * iu + 3) % (Q1 as u128)) as u64;
+            b1[i] = ((29 * iu * iu * iu + 11 * iu + 7) % (Q1 as u128)) as u64;
+        }
+        let na0 = ntt256_q0(a0);
+        let na1 = ntt256_q1(a1);
+        // Exact KAT values pinned in Lean `PanZk.Pool.FlowCurve`:
+        assert_eq!(na0[0], 933_438_932_959_405_866);
+        assert_eq!(na0[1], 1_483_459_353_827_318_404);
+        assert_eq!(na1[0], 266_190_237_862_487_250);
+        assert_eq!(na1[1], 2_245_139_251_867_000_032);
+        assert_eq!(intt256_q0(na0), a0);
+        assert_eq!(intt256_q1(na1), a1);
+
+        let nb0 = ntt256_q0(b0);
+        let mut prod0 = [0u64; FLOW_DEGREE];
+        for i in 0..FLOW_DEGREE {
+            prod0[i] = mul_mod(na0[i], nb0[i], Q0);
+        }
+        let got0 = intt256_q0(prod0);
+        let mut want0 = [0u64; FLOW_DEGREE];
+        for i in 0..FLOW_DEGREE {
+            for j in 0..FLOW_DEGREE {
+                let p = mul_mod(a0[i], b0[j], Q0);
+                if i + j < FLOW_DEGREE {
+                    want0[i + j] = add_mod(want0[i + j], p, Q0);
+                } else {
+                    want0[i + j - FLOW_DEGREE] = sub_mod(want0[i + j - FLOW_DEGREE], p, Q0);
+                }
+            }
+        }
+        assert_eq!(got0, want0);
+    }
+
+    #[test]
+    fn five_ntt_proof_hook_rejects_malformed_and_underfunded_orders() {
+        let deal = FlowKeyDeal::deal_seeded([0x42; 32], 4, 3, 0, 0).unwrap();
+        for cert in &deal.v3s_certs {
+            let dealer = &deal.seat_secrets[usize::from(cert.dealer_seat)];
+            assert!(cert.verify_opening(&deal.epoch_key.matrix_seed, &cert.b_dealer_ntt, dealer));
+            assert!(!cert.verify_opening(&[0; 32], &cert.b_dealer_ntt, dealer));
+        }
+
+        let venue = [0xAA; 32];
+        let spec = FlowOrderSpec {
+            side: FlowSide::Buy,
+            lot_qty: 250,
+            limit_tick: 64,
+        };
+        let sched = FlowStepSchedule::from_limit_order(spec).unwrap();
+        let good_note = make_escrow_note(venue, &sched, 1_000, 250_000, 7);
+        let (ct, wit) = encrypt_flow_limit_order(
+            &deal.epoch_key,
+            venue,
+            spec,
+            1_000,
+            good_note,
+            PAYEE,
+            &[0x99; 32],
+        )
+        .unwrap();
+        verify_flow_order_ntt_relation(&deal.epoch_key, &ct, &wit).unwrap();
+
+        // Wire round-trip of ciphertext & epoch key
+        assert_eq!(
+            FlowOrderCiphertext::from_bytes(&ct.to_bytes()).unwrap(),
+            ct
+        );
+        assert_eq!(
+            FlowEpochKey::from_bytes(&deal.epoch_key.to_bytes()).unwrap(),
+            deal.epoch_key
+        );
+
+        // Underfunded escrow note rejected
+        let poor_note = make_escrow_note(venue, &sched, 1_000, 249_999, 8);
+        assert!(matches!(
+            encrypt_flow_limit_order(&deal.epoch_key, venue, spec, 1_000, poor_note, PAYEE, &[0x99; 32]),
+            Err(FlowError::InsufficientEscrowCollateral { .. })
+        ));
+
+        // Poisoning `w_compressed` to inject $0.0001 malformed volume is caught by 5-NTT relation!
+        let mut poisoned = ct.clone();
+        poisoned.w_compressed[64 * 13 + 12] ^= 0x40;
+        assert_eq!(
+            verify_flow_order_ntt_relation(&deal.epoch_key, &poisoned, &wit),
+            Err(FlowError::NttRelationFailed)
+        );
+    }
+
+    #[test]
+    fn thousand_order_homomorphic_batch_and_threshold_4kb_partial_decrypt() {
+        // Test 1: N = 7, f = 2, threshold = 2f + 1 = 5 (> 2/3 collusion resistance, non-interactive PRSS)
+        let deal = FlowKeyDeal::deal_seeded([0x77; 32], 7, 5, 0, 0).unwrap();
+        let venue = [0x33; 32];
+        let mut orders = Vec::with_capacity(1_024);
+        let mut expected_buy_steps = [0u64; FLOW_TICKS];
+        let mut expected_sell_steps = [0u64; FLOW_TICKS];
+
+        // Generate 64 distinct base ciphertexts and replicate/mix to 1,024 orders for fast test coverage
+        let mut templates = Vec::with_capacity(64);
+        for k in 0..64u64 {
+            let side = if k % 2 == 0 { FlowSide::Buy } else { FlowSide::Sell };
+            let tick = ((k * 19 + 7) % 128) as u8;
+            let qty = 100 + 17 * k;
+            let spec = FlowOrderSpec {
+                side,
+                lot_qty: qty,
+                limit_tick: tick,
+            };
+            let sched = FlowStepSchedule::from_limit_order(spec).unwrap();
+            let note = make_escrow_note(venue, &sched, 10, qty * 10, k as u8);
+            let mut seed = [0u8; 32];
+            seed[..8].copy_from_slice(&k.to_le_bytes());
+            let (ct, wit) =
+                encrypt_flow_limit_order(&deal.epoch_key, venue, spec, 10, note, PAYEE, &seed).unwrap();
+            if k < 4 {
+                verify_flow_order_ntt_relation(&deal.epoch_key, &ct, &wit).unwrap();
+            }
+            templates.push((spec, ct));
+        }
+
+        for idx in 0..1_024usize {
+            let (spec, ref ct) = templates[idx % 64];
+            match spec.side {
+                FlowSide::Buy => expected_buy_steps[spec.limit_tick as usize] += spec.lot_qty,
+                FlowSide::Sell => expected_sell_steps[spec.limit_tick as usize] += spec.lot_qty,
+            }
+            orders.push(ct.clone());
+        }
+
+        let agg = sum_flow_batch(&orders);
+        assert_eq!(agg.order_count, 1_024);
+
+        let log_seq = 9_876_543u64;
+        let all_shares: Vec<FlowBatchShare> = deal
+            .seat_secrets
+            .iter()
+            .map(|sk| sk.partial_decrypt(&agg, log_seq).unwrap())
+            .collect();
+        assert_eq!(all_shares[0].d_share.len() * 16, 4_096);
+        assert_eq!(
+            FlowBatchShare::from_bytes(&all_shares[0].to_bytes()).unwrap(),
+            all_shares[0]
+        );
+
+        // Fewer than t = 5 shares (2f = 4 colluding validators) is rejected!
+        assert!(matches!(
+            reconstruct_excess_demand(&deal.epoch_key, &agg, log_seq, &all_shares[..4]),
+            Err(FlowError::InsufficientQuorumWeight { got: 4, need: 5 })
+        ));
+
+        // Arbitrary 5-of-7 subset `[0, 2, 3, 5, 6]` reconstructs the exact 1,024-order curve!
+        let subset = vec![
+            all_shares[0].clone(),
+            all_shares[2].clone(),
+            all_shares[3].clone(),
+            all_shares[5].clone(),
+            all_shares[6].clone(),
+        ];
+        let curve = reconstruct_excess_demand(&deal.epoch_key, &agg, log_seq, &subset).unwrap();
+        assert_eq!(
+            AggregateExcessDemand::from_bytes(&curve.to_bytes()).unwrap(),
+            curve
+        );
+
+        // Verify prefix/suffix sums and monotonicity
+        let mut want_buy = [0u64; FLOW_TICKS];
+        let mut rb = 0u64;
+        for t in (0..FLOW_TICKS).rev() {
+            rb += expected_buy_steps[t];
+            want_buy[t] = rb;
+        }
+        let mut want_sell = [0u64; FLOW_TICKS];
+        let mut rs = 0u64;
+        for t in 0..FLOW_TICKS {
+            rs += expected_sell_steps[t];
+            want_sell[t] = rs;
+        }
+        assert_eq!(curve.buy_demand_by_tick, want_buy);
+        assert_eq!(curve.sell_supply_by_tick, want_sell);
+        for t in 0..(FLOW_TICKS - 1) {
+            assert!(curve.buy_demand_by_tick[t] >= curve.buy_demand_by_tick[t + 1]);
+            assert!(curve.sell_supply_by_tick[t] <= curve.sell_supply_by_tick[t + 1]);
+            assert!(curve.excess_demand_at(t) >= curve.excess_demand_at(t + 1));
+        }
+
+        // All 7 shares also verify and reconstruct identically; corrupting share 6's payload
+        // (even if re-signed by a Byzantine validator) is caught by the RS codeword screen!
+        let full_curve =
+            reconstruct_excess_demand(&deal.epoch_key, &agg, log_seq, &all_shares).unwrap();
+        assert_eq!(full_curve, curve);
+
+        let mut byzantine = all_shares.clone();
+        byzantine[6].d_share[0][0] = add_mod(byzantine[6].d_share[0][0], 1, Q0);
+        let msg6 = flow_share_signing_message(
+            &byzantine[6].venue_id,
+            byzantine[6].log_seq,
+            byzantine[6].seat,
+            &byzantine[6].d_share,
+        );
+        byzantine[6].signature =
+            derive_seat_pubkey_and_sign(&deal.seat_secrets[6].signing_secret, Some(&msg6)).1;
+        assert_eq!(
+            reconstruct_excess_demand(&deal.epoch_key, &agg, log_seq, &byzantine),
+            Err(FlowError::InconsistentShareCodeword)
+        );
+
+        // Test 2: Large committee N = 27, t = 19 (> 2/3) quorum-folded backup recovery with 8 dropouts!
+        let deal27 = FlowKeyDeal::deal_seeded([0x27; 32], 27, 19, 100, 4).unwrap();
+        let spec27 = FlowOrderSpec {
+            side: FlowSide::Sell,
+            lot_qty: 777,
+            limit_tick: 40,
+        };
+        let sched27 = FlowStepSchedule::from_limit_order(spec27).unwrap();
+        let note27 = make_escrow_note(venue, &sched27, 1, 777, 27);
+        let (ct27, _) =
+            encrypt_flow_limit_order(&deal27.epoch_key, venue, spec27, 1, note27, PAYEE, &[0x28; 32])
+                .unwrap();
+        let agg27 = sum_flow_batch(&[ct27]);
+
+        // Both non-interactive hint-slab partial_decrypt AND ANCHOR quorum-folded partial_decrypt work!
+        let slab_shares: Vec<_> = deal27.seat_secrets[8..27]
+            .iter()
+            .map(|sk| sk.partial_decrypt(&agg27, 102).unwrap())
+            .collect();
+        let c_slab =
+            reconstruct_excess_demand(&deal27.epoch_key, &agg27, 102, &slab_shares).unwrap();
+        assert_eq!(c_slab.sell_supply_by_tick[39], 0);
+        assert_eq!(c_slab.sell_supply_by_tick[40], 777);
+        assert_eq!(c_slab.sell_supply_by_tick[127], 777);
+
+        let quorum27: Vec<u16> = (4u16..23u16).collect(); // 19 surviving seats, 8 offline
+        let q_shares: Vec<_> = quorum27
+            .iter()
+            .map(|&s| {
+                deal27.seat_secrets[s as usize]
+                    .partial_decrypt_for_quorum(&agg27, 999_999, &quorum27)
+                    .unwrap()
+            })
+            .collect();
+        let c_quorum = reconstruct_excess_demand_quorum_folded(
+            &deal27.epoch_key,
+            &agg27,
+            999_999,
+            &q_shares,
+        )
+        .unwrap();
+        assert_eq!(c_quorum.sell_supply_by_tick, c_slab.sell_supply_by_tick);
+    }
+
+    /// A batch of one trader and one cover, opened as every batch is.
+    #[test]
+    fn a_lone_trader_is_one_of_many_under_a_cover() {
+        let (venue, bound, seq) = ([0x51; 32], 1_000u64, 9u64);
+        let deal = FlowKeyDeal::deal_seeded([0x15; 32], 4, 3, 0, 0).unwrap();
+        let trade = FlowStepSchedule::from_limit_order(FlowOrderSpec { side: FlowSide::Buy, lot_qty: 300, limit_tick: 70 }).unwrap();
+        let cover = ambient_cover(&[7; 32], &venue, seq, bound).unwrap();
+        let sent = |s: &FlowStepSchedule, lots: u64, seed: u8| {
+            let note = make_escrow_note(venue, s, 2, 2 * lots, seed);
+            let (ct, wit) = encrypt_flow_order(&deal.epoch_key, venue, s.clone(), 2, note, &[seed; 32]).unwrap();
+            verify_flow_order_ntt_relation(&deal.epoch_key, &ct, &wit).unwrap();
+            ct
+        };
+        let agg = sum_flow_batch(&[sent(&trade, 300, 1), sent(&cover, ambient_escrow_lots(bound), 2)]);
+        let shares: Vec<_> = deal.seat_secrets.iter().map(|s| s.partial_decrypt(&agg, seq).unwrap()).collect();
+        let shown = reconstruct_excess_demand(&deal.epoch_key, &agg, seq, &shares).unwrap();
+        // The steps that the published demand and supply say (Lean `steps_of_published`).
+        let (d, s) = (shown.buy_demand_by_tick, shown.sell_supply_by_tick);
+        let seen = FlowStepSchedule {
+            buy_steps: core::array::from_fn(|t| d[t] - d.get(t + 1).unwrap_or(&0)),
+            sell_steps: core::array::from_fn(|t| s[t] - if t == 0 { 0 } else { s[t - 1] }),
+        };
+        // The one who made the cover reads the trade, and nobody can say that it was not another.
+        let left: [u64; FLOW_TICKS] = core::array::from_fn(|t| seen.buy_steps[t] - cover.buy_steps[t]);
+        assert_eq!((left, seen.sell_steps), (trade.buy_steps, cover.sell_steps));
+        assert!(ambient_candidates_log2(&seen, bound) > 1_500.0);
+        // Without a cover the sum has the trade in it and nothing else.
+        assert_eq!(ambient_overlap(&trade, &trade, bound), 1.0);
+        let other = FlowStepSchedule::from_limit_order(FlowOrderSpec { side: FlowSide::Sell, lot_qty: 300, limit_tick: 70 }).unwrap();
+        let both = (701.0f64 / 1001.0).powi(2);
+        assert!((ambient_overlap(&trade, &other, bound) - both).abs() < 1e-12);
+        assert_eq!(ambient_overlap(&trade, &other, 299), 0.0, "a trade larger than the cover's bound is seen");
+    }
+
+    #[test]
+    fn a_cover_is_of_its_batch_and_its_sides_are_apart() {
+        let of = |seq, bound| ambient_cover(&[7; 32], &[1; 32], seq, bound).unwrap();
+        assert_eq!(of(3, 5), of(3, 5));
+        assert_ne!(of(3, 5), of(4, 5));
+        let c = of(3, 5);
+        assert!(c.buy_steps.iter().chain(&c.sell_steps).all(|x| *x <= 5));
+        assert_ne!(c.buy_steps, c.sell_steps);
+        assert_ne!(c.max_buy_lots(), c.max_sell_lots());
+        // Every number comes about as often as another: 256 draws of each of 400 batches over 6 numbers.
+        let mut n = [0u32; 6];
+        for seq in 0..400 {
+            let c = of(seq, 5);
+            c.buy_steps.iter().chain(&c.sell_steps).for_each(|x| n[*x as usize] += 1);
+        }
+        assert!(n.iter().all(|k| k.abs_diff(102_400 / 6) < 700), "{n:?}");
+        for bad in [0, FLOW_MAX_AGGREGATE_LOTS / FLOW_TICKS as u64 + 1] {
+            assert_eq!(ambient_cover(&[7; 32], &[1; 32], 0, bad), Err(FlowError::InvalidParameters));
+        }
+    }
+}

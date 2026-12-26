@@ -208,6 +208,44 @@ pub fn pay_binding(scope: &Hash, tx: &Root, out: u64) -> Hash {
     hash32(b"solana-squared.shielded-pay/v1", &[scope, &bytes(tx), &out.to_le_bytes()])
 }
 
+/// What the spend that makes a flow curve's escrow is bound to: the account, the venue, the last slot the order is good in, and its ciphertext (`FlowOrderCiphertext::to_bytes`).
+/// So the spend is good for nothing but this order: not for a renewal, which would leave the escrow in the account's tree where nothing spends it.
+pub fn flow_order_binding(scope: &Hash, venue_id: &Hash, until: u64, ciphertext_bytes: &[u8]) -> Hash {
+    flow_order_binding_of(scope, venue_id, until, &flow_ciphertext_digest(ciphertext_bytes))
+}
+
+/// The same, by the ciphertext's digest: a leg that pays the order names no more of it.
+pub fn flow_order_binding_of(scope: &Hash, venue_id: &Hash, until: u64, ciphertext: &Hash) -> Hash {
+    hash32(b"solana-squared.flow-order/v2", &[scope, venue_id, &until.to_le_bytes(), ciphertext])
+}
+
+pub fn flow_ciphertext_digest(wire: &[u8]) -> Hash {
+    hash32(b"solana-squared.flow-ciphertext/v1", &[wire])
+}
+
+/// What the settlement of a flow curve's orders is good for: this account.
+pub fn flow_settle_binding(scope: &Hash) -> Hash {
+    hash32(b"solana-squared.flow-settle/v1", &[scope])
+}
+
+/// Extract and authenticate the 50-byte `RoutedVerifier` commitment from a shielded account's
+/// `shown` bytes (`notes_hex`) against its certified ledger `account` root (`ObliviousSync`).
+pub fn nullifiers_commitment_of_shown(shown: &[u8], account: &Root) -> Option<Digest> {
+    let (growing, rest) = shown.split_at_checked(50)?;
+    let (n, rest) = rest.split_first_chunk::<2>()?;
+    let (anchors, rest) = rest.split_at_checked(32 * usize::from(u16::from_le_bytes(*n)))?;
+    let (head, rest) = rest.split_at_checked(32)?;
+    let (active, rest) = rest.split_at_checked(100)?;
+    let (open, closed) = rest.split_at_checked(66 * (LADDER_LEVELS as usize + 1))?;
+    let nullifiers = digest50(
+        b"solana-squared.routed-nullifiers/v2",
+        &[head, &active[..50], &active[50..], open, closed],
+    );
+    let root_bytes = bytes(account);
+    (digest50(b"solana-squared.shielded/v3", &[growing, anchors, &nullifiers])[..32] == root_bytes)
+        .then_some(nullifiers)
+}
+
 // --- Notes ---
 
 /// A note and what spends it.
@@ -222,6 +260,17 @@ pub struct Owned {
 /// Who owns the notes that `key` spends.
 pub fn owner_of(key: &Hash, guard: &Hash) -> Hash {
     pool5_owner_root(&pool5_pk_prf(key), guard)
+}
+
+/// Encrypt a cleared note's amount for the payee who can open its ML-KEM record. The commitment
+/// covers the asset, amount, owner and salt, giving distinct notes distinct nonces under this key.
+pub fn seal_flow_amount(note: &DrgPool5Note) -> Result<[u8; 24], String> {
+    use chacha20poly1305::{KeyInit, XChaCha20Poly1305, aead::{Aead, Payload}};
+    let cm = note.commitment();
+    let key = Zeroizing::new(hash32(b"solana-squared.flow-amount-key/v1", &[&note.salt]));
+    let cipher = XChaCha20Poly1305::new((&*key).into());
+    cipher.encrypt(cm.first_chunk::<24>().unwrap().into(), Payload { msg: &note.amount.to_le_bytes(), aad: &cm })
+        .map_err(|_| "Flow amount encryption failed.".to_string())?.try_into().map_err(|_| "Invalid flow amount length.".into())
 }
 
 /// What a batch pays: who gives `[0]` lamports is paid `[1]` tokens, and who gives `[3]` tokens is paid `[2]` lamports (Lean `SwapClear.Rate`).
@@ -358,6 +407,27 @@ impl NoteRecord {
         Some((o, (left != 0).then_some(back)))
     }
 
+    /// Open a versioned payout memo and check the resulting note against the published commitment.
+    pub fn open_payout(&self, wallet: &Wallet, sk: &Hash, memo: &[u8], assets: [Asset; 2]) -> Vec<Owned> {
+        use chacha20poly1305::{KeyInit, XChaCha20Poly1305, aead::{Aead, Payload}};
+        if let Ok(legacy) = <&[u8; 16]>::try_from(memo) {
+            return self.open_swap(wallet, sk, legacy, assets).into_iter()
+                .flat_map(|(paid, back)| [Some(paid), back]).flatten().collect();
+        }
+        if memo.len() != 24 { return Vec::new(); }
+        let Some(mut owned) = self.read(wallet, sk) else { return Vec::new() };
+        let key = Zeroizing::new(hash32(b"solana-squared.flow-amount-key/v1", &[&owned.note.salt]));
+        let cipher = XChaCha20Poly1305::new((&*key).into());
+        let Ok(raw) = cipher.decrypt(self.cm.first_chunk::<24>().unwrap().into(), Payload { msg: memo, aad: &self.cm }) else { return Vec::new() };
+        let Some(amount) = raw.first_chunk::<8>() else { return Vec::new() };
+        owned.note.amount = u64::from_le_bytes(*amount);
+        for asset in assets {
+            owned.note.asset_id = note_asset(asset);
+            if owned.note.commitment() == self.cm { return vec![owned]; }
+        }
+        Vec::new()
+    }
+
     /// What the record says, before anything is checked.
     fn read(&self, wallet: &Wallet, sk: &Hash) -> Option<Owned> {
         let (d, k) = wallet.decapsulate(&self.kem)?;
@@ -434,6 +504,33 @@ pub fn renew_notes(owned: &Owned, amount: u64, keep: (Hash, [u8; 24]), rest: (Ha
     none[0] ^= 1;
     let note = |n, (owner, salt)| DrgPool5Note::standard(owned.note.asset_id, n, owner, salt);
     Some([note(amount, keep), note(left, rest), note(0, (rest.0, none))])
+}
+
+/// The notes a dark Hint-MLWE flow-curve escrow spend makes: the funded escrow note bound to
+/// `escrow_app_tag` (`flow_escrow_app_tag`), the change note under `change`, and an empty note.
+pub fn flow_order_notes(
+    owned: &Owned,
+    escrow_amount: u64,
+    escrow_app_tag: Hash,
+    escrow_owner: Hash,
+    escrow_salt: [u8; 24],
+    (change_owner, change_salt): (Hash, [u8; 24]),
+) -> Option<[DrgPool5Note; 3]> {
+    let left = owned.note.amount.checked_sub(escrow_amount)?;
+    let mut none = change_salt;
+    none[0] ^= 1;
+    let escrow = DrgPool5Note {
+        asset_id: owned.note.asset_id,
+        amount: escrow_amount,
+        owner_root: escrow_owner,
+        app_tag: escrow_app_tag,
+        salt: escrow_salt,
+    };
+    Some([
+        escrow,
+        DrgPool5Note::standard(owned.note.asset_id, left, change_owner, change_salt),
+        DrgPool5Note::standard(owned.note.asset_id, 0, change_owner, none),
+    ])
 }
 
 /// A spend for a prover elsewhere on the owner's device, as the wallet hands it to `prover.wasm`. It has the owner's key.

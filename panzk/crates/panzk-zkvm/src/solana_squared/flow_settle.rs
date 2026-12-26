@@ -1,0 +1,245 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! The proof that a batch of a flow curve is paid as it cleared (Lean `PanZk.Pool.FlowKeeperSettle.settleKey`).
+//!
+//! Public are the venue, the two assets, what the batch cleared at, the grains the venue gave and took, and of each order three commitments:
+//! its escrow note's, and those of the two notes it is paid by. The proof says that the notes are what the rule makes of the escrows
+//! ([`super::flow_keeper::KeeperFillCap::mint`]) and that they come to no more than the escrows and the venue gave (Lean `SettleOk.conserves`).
+//! Which orders were filled, their sides, sizes, limits and owners are in the witness alone.
+//!
+//! Nothing here is taken from the orders' ciphertexts. Whoever checks a batch also compares its grains with the sums the ciphertexts open to
+//! ([`super::flow_keeper::FlowClear::bought`]): an order whose ciphertext says something else than its escrow fails that, and makes no money.
+
+use std::sync::OnceLock;
+
+use dsig_binfield::{BinZkProfile, Destination};
+use dsig_field::rng::XofRng;
+use dsig_slab::slab_circuit::{LoadedSlabCircuit, SlabCircuitProof, prove_slab_circuit};
+use zeroize::Zeroizing;
+
+use super::flow_curve::{FLOW_ESCROW_APP_TAG_DOMAIN, FlowSide};
+use super::flow_keeper::{FlowClear, GRAINS, KeeperFillCap, KeeperMint, TERMS_TAG};
+use super::shielded_note::{Hash, words};
+use super::tape::Tape;
+use crate::checked;
+
+/// The orders that each of the two circuits settles at most.
+pub const SIZES: [usize; 2] = [4, 16];
+const NOTE_TAG: &[u8] = b"DRGPN5\x01";
+
+/// A circuit, and for each of its words the word of Lean `settleCircuit` it is.
+struct Key {
+    circuit: LoadedSlabCircuit,
+    kept: Vec<usize>,
+}
+
+fn keys() -> &'static [Key; 2] {
+    static K: OnceLock<[Key; 2]> = OnceLock::new();
+    K.get_or_init(|| {
+        let all: [(&[u8], &[u8]); 2] = [
+            (include_bytes!("../../artifacts/private_defi/flow_settle_4.slbc"), include_bytes!("../../artifacts/private_defi/flow_settle_4.kept")),
+            (include_bytes!("../../artifacts/private_defi/flow_settle_16.slbc"), include_bytes!("../../artifacts/private_defi/flow_settle_16.kept")),
+        ];
+        all.map(|(c, kept)| Key {
+            circuit: LoadedSlabCircuit::from_slbc_bytes(c).expect("the settlement's circuit loads"),
+            kept: kept.as_chunks::<4>().0.iter().map(|k| u32::from_le_bytes(*k) as usize).collect(),
+        })
+    })
+}
+
+/// The commitments of an order: its escrow note, its money note and its goods note.
+pub type Settled = [Hash; 3];
+
+/// What a settlement is of (Lean `Market`, `Clear`, `Border`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Terms {
+    pub venue: Hash,
+    pub money: Hash,
+    pub goods: Hash,
+    pub clear: FlowClear,
+    /// Grains the venue gave to the orders, and took of them.
+    pub into: u64,
+    pub out: u64,
+}
+
+impl Terms {
+    /// The least circuit with room for the orders, and the public words (Lean `publics`).
+    fn statement(&self, orders: &[Settled]) -> Option<(&'static Key, usize, Vec<u64>)> {
+        let at = SIZES.iter().position(|n| orders.len() <= *n)?;
+        // A slot of zeros is an empty one, and the rations are the verifier's to bound.
+        if orders.is_empty() || !self.clear.well_formed() || self.money == self.goods || orders.iter().flatten().any(|h| *h == [0; 32]) {
+            return None;
+        }
+        let c = &self.clear;
+        let mut p: Vec<u64> = [&self.venue, &self.money, &self.goods].into_iter().flat_map(words).collect();
+        p.extend([c.tick.into(), c.price, c.size, c.k_buy, c.k_sell, self.into, self.out]);
+        p.extend(orders.iter().flatten().flat_map(words));
+        p.resize(p.len() + 12 * (SIZES[at] - orders.len()), 0);
+        Some((&keys()[at], SIZES[at], p))
+    }
+
+    /// Check that `orders` were paid by these terms. `binding` is what the proof is good for.
+    pub fn check(&self, orders: &[Settled], binding: &[u8], profile: BinZkProfile, proof: &SlabCircuitProof) -> Result<(), String> {
+        let (key, _, public) = self.statement(orders).ok_or("no settlement")?;
+        checked::slab(&key.circuit, &public, binding, profile, proof).map_err(|e| format!("the settlement: {e}"))
+    }
+
+    /// Settle the orders of `caps`: the commitments, in their order, and the proof.
+    pub fn prove(&self, caps: &[KeeperFillCap], binding: &[u8], profile: BinZkProfile, seed: [u8; 32]) -> Result<(Vec<Settled>, SlabCircuitProof), String> {
+        let paid = caps.iter().map(|c| c.mint(&self.clear, &self.money, &self.goods)).collect::<Option<Vec<_>>>().ok_or("an escrow that does not cover its order")?;
+        let orders: Vec<Settled> = caps
+            .iter()
+            .zip(&paid)
+            .map(|(c, m)| [c.escrow(&self.money, &self.goods).commitment(), m.money.commitment(), m.goods.commitment()])
+            .collect();
+        let (key, size, public) = self.statement(&orders).ok_or("no settlement")?;
+        let w = self.witness(caps, &paid, size, &public).ok_or("orders that these terms do not settle")?;
+        let w = Zeroizing::new(key.kept.iter().map(|k| w[*k]).collect::<Vec<_>>());
+        let mut rng = XofRng::bound(seed, b"solana-squared/flow-settle/v1", &[binding], &[&w]);
+        let proof = prove_slab_circuit(&key.circuit, &public, &w, binding, profile, Destination::Offchain, &mut rng).map_err(|e| format!("the settlement: {e:?}"))?;
+        Ok((orders, proof))
+    }
+
+    /// The words that Lean `settleM` allocates.
+    fn witness(&self, caps: &[KeeperFillCap], paid: &[KeeperMint], size: usize, public: &[u64]) -> Option<Zeroizing<Vec<u64>>> {
+        let mask = |b: bool| if b { u64::MAX } else { 0 };
+        let salt = |s: &[u8; 24]| -> [u64; 3] { std::array::from_fn(|i| u64::from_le_bytes(s[8 * i..8 * i + 8].try_into().expect("8 bytes"))) };
+        let c = &self.clear;
+        let (venue, money, goods) = (words(&self.venue), words(&self.money), words(&self.goods));
+        let mut t = Tape(public.to_vec());
+        // `constsM`.
+        t.words([0, 1, GRAINS]);
+        let none = t.words([0; 4]);
+        let (mut bought, mut sold) = (0, 0);
+        for i in 0..size {
+            let cap = caps.get(i);
+            let live = cap.is_some();
+            let sell = cap.is_some_and(|k| k.spec.side == FlowSide::Sell);
+            let (qty, limit) = cap.map_or((0, 0), |k| (k.spec.lot_qty, u64::from(k.spec.limit_tick)));
+            // `asksM`.
+            let tick = u64::from(c.tick);
+            let (far, near) = if sell { (tick, limit) } else { (limit, tick) };
+            let (inside, margin) = (live && near < far, live && near == far);
+            t.words([mask(live), mask(sell), mask(inside), mask(margin), mask(live && !inside && !margin), qty, limit, far, near, far + 1, near + 1]);
+            t.at_most(near + 1, far);
+            t.at_most(near, far);
+            t.at_most(far, near);
+            t.at_most(far + 1, near);
+            let [ration] = t.select(sell, [c.k_sell], [c.k_buy]);
+            let [some] = t.select(margin, [ration], [0]);
+            let [share] = t.select(inside, [GRAINS], [some]);
+            let fill = t.word(qty.checked_mul(share)?);
+            // `slotM`.
+            let amount = cap.map_or(0, |k| k.amount);
+            let (gives, gets) = if sell { (c.size, c.price) } else { (c.price, c.size) };
+            let (spent, got) = (fill.checked_mul(gives)?, fill.checked_mul(gets)?);
+            let left = amount.checked_sub(spent)?;
+            let collateral = cap.map_or(0, |k| k.collateral_per_lot);
+            t.words([amount, collateral, left]);
+            let owner = t.words(cap.map_or([0; 4], |k| words(&k.owner)));
+            let salt_in = t.words(cap.map_or([0; 3], |k| salt(&k.salt)));
+            let to_money = t.words(cap.map_or([0; 4], |k| words(&k.to.money_owner)));
+            let to_goods = t.words(cap.map_or([0; 4], |k| words(&k.to.goods_owner)));
+            let salt_out = t.words(cap.map_or([0; 3], |k| salt(&k.to.salt)));
+            t.words([gives, gets, spent, got]);
+            let [m] = t.select(sell, [got], [left]);
+            let [g] = t.select(sell, [left], [got]);
+            if let Some(p) = paid.get(i) && (p.money.amount, p.goods.amount) != (m, g) {
+                return None;
+            }
+            let asset = t.select(sell, goods, money);
+            let terms = t.sponge(TERMS_TAG, &[&to_money[..], &to_goods, &salt_out, &[mask(sell), limit, qty]].concat());
+            let tag = t.sponge(FLOW_ESCROW_APP_TAG_DOMAIN, &[&venue[..], &terms, &[collateral]].concat());
+            t.sponge(NOTE_TAG, &[&asset[..], &[amount], &owner, &tag, &salt_in].concat());
+            t.sponge(NOTE_TAG, &[&money[..], &[m], &to_money, &none, &salt_out].concat());
+            t.sponge(NOTE_TAG, &[&goods[..], &[g], &to_goods, &none, &salt_out].concat());
+            let [b] = t.select(sell, [0], [fill]);
+            let [o] = t.select(sell, [fill], [0]);
+            bought = t.add(bought, b)?;
+            sold = t.add(sold, o)?;
+        }
+        let all = t.add(bought, self.out)?;
+        (sold.checked_add(self.into)? == all).then_some(Zeroizing::new(t.0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::flow_curve::FlowOrderSpec;
+    use super::super::flow_keeper::{FlowLadder, FlowPayee};
+    use super::*;
+
+    const LADDER: FlowLadder = FlowLadder { base: 10, step: 1, size: 7 };
+
+    fn cap(side: FlowSide, lot_qty: u64, limit_tick: u8, n: u8) -> KeeperFillCap {
+        let collateral_per_lot = LADDER.collateral(side, limit_tick).unwrap();
+        KeeperFillCap {
+            venue_id: [9; 32],
+            spec: FlowOrderSpec { side, lot_qty, limit_tick },
+            collateral_per_lot,
+            amount: lot_qty * collateral_per_lot + 5,
+            owner: [n; 32],
+            salt: [n; 24],
+            to: FlowPayee { money_owner: [n ^ 0x40; 32], goods_owner: [n ^ 0x41; 32], salt: [n ^ 0x42; 24] },
+        }
+    }
+
+    /// Buyers of 1 lot at 70, 2 at 60 and 1 at 40, sellers of 2 at 50: at 60 the second buyer has half of what it asked for.
+    fn batch() -> (Terms, Vec<KeeperFillCap>) {
+        let caps = vec![cap(FlowSide::Buy, 1, 70, 1), cap(FlowSide::Buy, 2, 60, 2), cap(FlowSide::Sell, 2, 50, 3), cap(FlowSide::Buy, 1, 40, 4)];
+        let clear = FlowClear::new(&LADDER, 60, 128, GRAINS).unwrap();
+        (Terms { venue: [9; 32], money: [1; 32], goods: [2; 32], clear, into: 0, out: 0 }, caps)
+    }
+
+    /// The tape is a witness of the circuit Lean wrote, by the compiled Lean check, for both circuits; and one with an amount moved from an owner to another
+    /// is not.
+    #[test]
+    fn the_witness_is_one_by_the_lean_check() {
+        let (terms, caps) = batch();
+        let paid: Vec<_> = caps.iter().map(|c| c.mint(&terms.clear, &terms.money, &terms.goods).unwrap()).collect();
+        let orders: Vec<Settled> =
+            caps.iter().zip(&paid).map(|(c, m)| [c.escrow(&terms.money, &terms.goods).commitment(), m.money.commitment(), m.goods.commitment()]).collect();
+        for (at, size) in SIZES.into_iter().enumerate() {
+            let mut public = terms.statement(&orders).unwrap().2;
+            public.resize(19 + 12 * size, 0);
+            let key = &keys()[at];
+            let of = |w: &[u64]| key.kept.iter().map(|k| w[*k]).collect::<Vec<_>>();
+            let w = of(&terms.witness(&caps, &paid, size, &public).unwrap());
+            assert!(key.circuit.lean_check(&public, &w), "{size}");
+            // The first buyer's money note is said to be of the second's: another commitment than the witness has.
+            let mut stolen = public.clone();
+            stolen.copy_within(19 + 12 + 4..19 + 12 + 8, 19 + 4);
+            let mut v = w.clone();
+            v[..stolen.len()].copy_from_slice(&stolen);
+            assert!(!key.circuit.lean_check(&stolen, &v), "{size}");
+        }
+        // Terms by which the venue gives what it does not.
+        assert!(Terms { into: 1, ..terms }.witness(&caps, &paid, 4, &terms.statement(&orders).unwrap().2).is_none());
+    }
+
+    #[test]
+    fn a_settlement_is_proved_and_no_other_is() {
+        let (terms, caps) = batch();
+        let (orders, proof) = terms.prove(&caps, b"leg", BinZkProfile::Everyday80, [7; 32]).unwrap();
+        let check = |t: &Terms, o: &[Settled], b: &[u8]| t.check(o, b, BinZkProfile::Everyday80, &proof);
+        check(&terms, &orders, b"leg").unwrap();
+        assert!(check(&terms, &orders, b"another leg").is_err());
+        // Every order has two notes, also the one that got nothing, and no two notes are the same.
+        let mut all: Vec<Hash> = orders.concat();
+        all.sort_unstable();
+        all.dedup();
+        assert_eq!(all.len(), 3 * caps.len());
+        // Notes in another's place, an order left out, another price, another ration.
+        let mut swapped = orders.clone();
+        (swapped[0][1], swapped[1][1]) = (orders[1][1], orders[0][1]);
+        assert!(check(&terms, &swapped, b"leg").is_err());
+        assert!(check(&terms, &orders[..3], b"leg").is_err());
+        assert!(check(&Terms { clear: FlowClear { price: terms.clear.price + 1, ..terms.clear }, ..terms }, &orders, b"leg").is_err());
+        assert!(check(&Terms { clear: FlowClear { k_buy: 129, ..terms.clear }, ..terms }, &orders, b"leg").is_err());
+        // Two rations by which the venue would have to give or take what it does not.
+        let more = Terms { clear: FlowClear { k_buy: 200, ..terms.clear }, ..terms };
+        assert!(more.prove(&caps, b"leg", BinZkProfile::Everyday80, [7; 32]).is_err());
+        let into = 2 * (200 - 128);
+        let (o, p) = Terms { into, ..more }.prove(&caps, b"leg", BinZkProfile::Everyday80, [7; 32]).unwrap();
+        Terms { into, ..more }.check(&o, b"leg", BinZkProfile::Everyday80, &p).unwrap();
+    }
+}
