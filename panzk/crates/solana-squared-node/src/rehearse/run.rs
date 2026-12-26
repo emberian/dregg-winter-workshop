@@ -38,6 +38,9 @@ pub struct RunArgs {
     /// Then the operator is gone for good: the slots pass, a stranger freezes the vault, and everybody leaves with what `follower-0` kept.
     #[arg(long)]
     to_the_end: bool,
+    /// People bring no private orders. What such a run says is of everything else, and its result names what they left out.
+    #[arg(long)]
+    no_private_orders: bool,
     /// The slots of Solana within which whatever is owed has to come, where the vault's own lease and window are longer. It is this rehearsal's bound, and no rule of the protocol.
     #[arg(long, default_value_t = 1_500)]
     within: u64,
@@ -105,7 +108,7 @@ pub(super) fn faults(p: &Plan, seed: u64, minutes: u64) -> Vec<(u64, Fault)> {
     };
     // They are dealt and not drawn one by one: whatever the seed, all kinds come before one comes more often than here.
     let deck: Vec<Kind> = [Kind::Away, Kind::Away, Kind::Behind, Kind::Long, Kind::Blank, Kind::Cut, Kind::Far, Kind::Maker].into_iter().filter(can).collect();
-    let (mut all, mut at, mut dealt) = (vec![], 0, vec![]);
+    let (mut all, mut at, mut dealt, each) = (vec![], 0, vec![], a_batch_takes(p));
     while at < minutes * 60 {
         if dealt.is_empty() {
             dealt = deck.clone();
@@ -114,9 +117,9 @@ pub(super) fn faults(p: &Plan, seed: u64, minutes: u64) -> Vec<(u64, Fault)> {
         let (quiet, node) = (d.between(10, 40), d.of(&nodes).to_string());
         let (fault, takes) = match kind {
             Kind::Away => { let seconds = d.between(0, 5); (Fault::Away { node, seconds }, seconds) }
-            Kind::Behind => { let batches = d.between(3, 20); (Fault::Behind { node, batches }, 5 * batches) }
+            Kind::Behind => { let batches = d.between(3, 20); (Fault::Behind { node, batches }, each * batches) }
             // Longer than the others keep what it lacks: it has to begin from a state of theirs.
-            Kind::Long => { let batches = KEPT as u64 + d.between(2, 10); (Fault::Behind { node: d.of(&members).to_string(), batches }, 5 * batches) }
+            Kind::Long => { let batches = KEPT as u64 + d.between(2, 10); (Fault::Behind { node: d.of(&members).to_string(), batches }, each * batches) }
             Kind::Blank => (Fault::Blank { node: d.of(&forget).to_string() }, 5),
             Kind::Cut => { let seconds = d.between(10, 60); (Fault::Cut { machine: d.of(&cut).name.clone(), seconds }, seconds) }
             Kind::Far => { let seconds = d.between(30, 90); (Fault::Far { ms: d.between(100, 600), seconds }, seconds) }
@@ -132,8 +135,10 @@ pub(super) fn faults(p: &Plan, seed: u64, minutes: u64) -> Vec<(u64, Fault)> {
 
 /// How long a node that was started again may take until it can do its work.
 const BACK_WITHIN: Duration = Duration::from_secs(180);
-/// And the longest that the others are waited for to be some batches further.
-const FURTHER_WITHIN: Duration = Duration::from_secs(900);
+/// Seconds from a batch to the next, about. Among many producers one slot of the ledger in forty has a block.
+fn a_batch_takes(p: &Plan) -> u64 {
+    if p.producers.is_empty() { 5 } else { 16 * p.slot_len.unwrap_or(1) }
+}
 
 pub(super) struct Running<'a> {
     pub p: &'a Plan,
@@ -213,7 +218,7 @@ impl Running<'_> {
                 self.control(node, "kill")?;
                 let (t, from) = (Instant::now(), begun.unwrap_or(0));
                 // Without the sequencer, or a member too many, there are no batches to wait for.
-                let _ = until("the others further", FURTHER_WITHIN.min(Duration::from_secs(10 * batches)), || if self.settled()? >= from + batches { Ok(()) } else { Err("not yet".into()) });
+                let _ = until("the others further", Duration::from_secs(2 * a_batch_takes(self.p) * batches), || if self.settled()? >= from + batches { Ok(()) } else { Err("not yet".into()) });
                 said["away_s"] = json!(t.elapsed().as_secs());
                 said["behind_by"] = json!(self.settled().unwrap_or(from).saturating_sub(from));
                 self.control(node, "start")?;
@@ -301,10 +306,23 @@ const PURSE: u64 = 1_000_000_000_000;
 struct Been {
     good: Vec<f64>,
     failed: u32,
+    /// What each who went the whole way did, and in which batches.
+    each: Vec<Value>,
+}
+
+/// What a journey said last, which is what it did. A step that it left out without being told to is one that this network does not give people, and nobody else would say so.
+pub(super) fn did(log: &str, orders: bool) -> Result<Value, String> {
+    let v: Value = log.lines().last().and_then(|l| serde_json::from_str(l).ok()).ok_or("the journey did not say what it did")?;
+    let out = v["left_out"].as_array().ok_or("the journey did not say what it left out")?;
+    match out.iter().filter(|s| orders || *s != crate::journey::ORDERS).map(|s| s.to_string()).collect::<Vec<_>>() {
+        o if o.is_empty() => Ok(v),
+        o => Err(format!("went the way without {}: the network has not what it takes", o.join(", "))),
+    }
 }
 
 /// One person after another goes the whole way by the front, until `done`. Each has keys, and an address on the internet as the front sees it, of their own.
-fn line(r: &Running<'_>, n: u32, front: &str, dir: &Path, payer: &Path, done: &AtomicBool, been: &Mutex<Been>) -> Result<(), String> {
+#[allow(clippy::too_many_arguments)]
+fn line(r: &Running<'_>, n: u32, orders: bool, front: &str, dir: &Path, payer: &Path, done: &AtomicBool, been: &Mutex<Been>) -> Result<(), String> {
     let me = std::env::current_exe().map_err(|e| e.to_string())?;
     for i in 0u32.. {
         if done.load(Ordering::SeqCst) {
@@ -320,20 +338,27 @@ fn line(r: &Running<'_>, n: u32, front: &str, dir: &Path, payer: &Path, done: &A
         let t = Instant::now();
         let went = Command::new(&me)
             .args(["journey", "--patience-s", "600", "--manifest", &format!("http://{}/node", door.at), "--dir", &at.to_string_lossy(), "--payer-key", &payer.to_string_lossy()])
+            .args((!orders).then_some("--no-private-orders"))
             .stdin(Stdio::null()).stdout(log).stderr(too).status().map_err(|e| format!("journey: {e}"))?;
         drop(door);
+        let text = fs::read_to_string(at.join("log")).unwrap_or_default();
+        let went = if went.success() { did(&text, orders) } else { Err(text.lines().last().unwrap_or("said nothing").to_string()) };
         let mut b = been.lock().unwrap_or_else(|e| e.into_inner());
-        if went.success() {
-            b.good.push(t.elapsed().as_secs_f64());
-            drop(b);
-            let _ = fs::remove_file(at.join("log"));
-        } else {
-            b.failed += 1;
-            drop(b);
-            let text = fs::read_to_string(at.join("log")).unwrap_or_default();
-            r.fails(format!("person {n}-{i}: {} ({})", text.lines().last().unwrap_or("said nothing"), at.join("log").display()));
-            // Nobody comes sooner behind one who was turned away at the door.
-            std::thread::sleep(Duration::from_secs(10).saturating_sub(t.elapsed()));
+        match went {
+            Ok(mut v) => {
+                b.good.push(t.elapsed().as_secs_f64());
+                v["person"] = json!(format!("{n}-{i}"));
+                b.each.push(v);
+                drop(b);
+                let _ = fs::remove_file(at.join("log"));
+            }
+            Err(why) => {
+                b.failed += 1;
+                drop(b);
+                r.fails(format!("person {n}-{i}: {why} ({})", at.join("log").display()));
+                // Nobody comes sooner behind one who was turned away at the door.
+                std::thread::sleep(Duration::from_secs(10).saturating_sub(t.elapsed()));
+            }
         }
     }
     Ok(())
@@ -443,7 +468,7 @@ fn used(p: &Plan, a: &RunArgs, seed: u64, net: Net) -> Result<(), String> {
             let lines: Vec<_> = purses.iter().enumerate().map(|(n, payer)| {
                 let (r, front, people, done, been) = (&r, &front, &people, &done, &been);
                 s.spawn(move || {
-                    if let Err(e) = line(r, n as u32, front, people, payer, done, been) {
+                    if let Err(e) = line(r, n as u32, !a.no_private_orders, front, people, payer, done, been) {
                         r.fails(format!("line {n} of people: {e}"));
                     }
                 })
@@ -492,7 +517,8 @@ fn used(p: &Plan, a: &RunArgs, seed: u64, net: Net) -> Result<(), String> {
     let batches = last.as_ref().map(|l| l.saturating_sub(first)).ok();
     let summary = json!({
         "build": crate::BUILD, "plan": p.name, "seed": seed, "minutes": a.minutes, "batches": batches,
-        "people": { "good": b.good.len(), "failed": b.failed, "median_s": took.get(took.len() / 2).map(|t| t.round()), "longest_s": took.last().map(|t| t.round()) },
+        "people": { "good": b.good.len(), "failed": b.failed, "median_s": took.get(took.len() / 2).map(|t| t.round()), "longest_s": took.last().map(|t| t.round()), "each": b.each },
+        "kind": p.kind, "settled_by": p.settled_by, "producers": p.producers, "private_orders": !a.no_private_orders,
         "faults": happened, "machines_away": away, "end": end, "wrong": wrong,
     });
     fs::write(steps.dir.join("result.json"), serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())? + "\n").map_err(|e| e.to_string())?;

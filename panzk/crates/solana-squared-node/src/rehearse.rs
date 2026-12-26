@@ -83,7 +83,7 @@ pub fn run(cmd: RehearseCmd) -> Result<(), String> {
 
 // --- The plan ---
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Kind {
     /// One sequencer makes every batch and a committee certifies it.
@@ -93,7 +93,7 @@ pub enum Kind {
     Samasika,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SettledBy {
     /// L1 checks a proof of each batch.

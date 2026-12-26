@@ -418,6 +418,9 @@ pub enum Commands {
         /// The longest that one step may take, in seconds.
         #[arg(long, default_value_t = 1_200)]
         patience_s: u64,
+        /// Bring no private orders. The last line says that they were left out.
+        #[arg(long)]
+        no_private_orders: bool,
     },
 }
 
@@ -918,8 +921,8 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
             println!("{}", crate::demo_seed::cohort::seed(&args.dir, args.timeout_secs)?);
             Ok(())
         }
-        Commands::Journey { dir, manifest, payer_key, patience_s } => {
-            crate::journey::journey(&manifest.unwrap_or_else(|| dir.join("network.toml")), &dir, &payer_key, Duration::from_secs(patience_s))
+        Commands::Journey { dir, manifest, payer_key, patience_s, no_private_orders } => {
+            crate::journey::journey(&manifest.unwrap_or_else(|| dir.join("network.toml")), &dir, &payer_key, Duration::from_secs(patience_s), !no_private_orders)
         }
         Commands::DeploySystemd { manifest, out_dir } => {
             for p in crate::deploy::emit_systemd_deployment(&ClusterManifest::load(manifest)?, &out_dir)? {

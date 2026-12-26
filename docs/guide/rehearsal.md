@@ -130,7 +130,7 @@ solana-squared rehearse run --plan rehearsal.toml --minutes 30 --people 4 --seed
 
 This makes the network, has it used, breaks it and takes it down, whatever happens on the way. It fails when anything went wrong, and says what and in which file to read of it.
 
-* **People** come by the front, each with keys and an address of their own, so that the front's limits hold for each of them as for visitors. Each goes the way of `journey`. When one has finished the next one comes.
+* **People** come by the front, each with keys and an address of their own, so that the front's limits hold for each of them as for visitors. Each goes the way of `journey`. When one has finished the next one comes. A step that the network does not give them, a sealed envelope or private orders, is a failure, though everything else went well: `--no-private-orders` is for a run that leaves those out on purpose.
 * **Faults** come from the seed: the same number gives the same ones, and `--calm` none. They are dealt like cards, so a run that is long enough has every kind: ten minutes have most of them, half an hour has all. With `--every-fault` it goes on past its minutes until each fault of the seed has been there. A node is killed and starts again within seconds, or when the others are some batches past it. A member of the committee is away until the others keep no more what it lacks, 64 batches, and begins from a state of theirs. The light client, the watchtower or a follower starts with nothing on its disk. Whoever makes the batches is away for up to a minute. Every node of a machine without Solana and the front stands still, as if it were cut off. Requests to Solana take up to 0.6 seconds longer. A member or a producer never starts without its log: it could sign twice.
 * **The checker** is [`watch`](monitoring.md), which is told who is down on purpose and nothing else. A machine whose own ssh does not answer counts as cut off, with its nodes, until they can do their work again. The result says when that was. `--within` is the number of Solana's slots in which what is owed has to come, where the vault's lease is longer.
 * **`--to-the-end`** stops everything of the operator's for good. The slots of the lease and of `wind_slots` pass, by a restart of the validator in a later slot. A stranger freezes the vault, an entry that no batch took goes back, and everybody who was there leaves with what `follower-0` kept. What then left the vault has to be what they had, to the lamport.
@@ -143,7 +143,7 @@ This makes the network, has it used, breaks it and takes it down, whatever happe
 
 | File | |
 |---|---|
-| `result.json` | The build, the seed, batches, people, each fault and how long until the node was ready, when a whole machine did not answer, the end, and all that went wrong |
+| `result.json` | The build, the kind of network, the seed, batches, people and in which batch each step of each of them was, each fault and how long until the node was ready, when a whole machine did not answer, the end, and all that went wrong |
 | `steps.jsonl` | What the machines were like before, and how long each step took |
 | `faults.json`, `watch.json`, `watch.control` | What was to be broken, what the checker found, and what it was told |
 | `logs-<machine>.tar.gz`, `rollout-<machine>.log`, `people/` | The logs, at most 20 MB of each process |

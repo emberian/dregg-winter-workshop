@@ -297,6 +297,17 @@ fn the_gate_has_its_faults() {
     assert!(every(of("SEED")), "{:?}: the first seeds that have them are {:?}", faults(&p, of("SEED"), of("MINUTES")), (0..200_000).filter(|s| every(*s)).take(5).collect::<Vec<_>>());
 }
 
+/// A person who was let through without a step has not gone the whole way, though the journey ended well.
+#[test]
+fn a_step_that_was_left_out_is_said() {
+    let end = |out: &str| format!("    3s alice has an account\n{{\"left_out\":{out},\"envelope_seq\":12}}\n");
+    assert_eq!(run::did(&end("[]"), true).unwrap()["envelope_seq"], 12);
+    assert!(run::did(&end("[\"private orders\"]"), true).unwrap_err().contains("private orders"));
+    assert!(run::did(&end("[\"private orders\"]"), false).is_ok());
+    assert!(run::did(&end("[\"envelope\",\"private orders\"]"), false).unwrap_err().contains("envelope"));
+    assert!(run::did("L1 paid bob\n", true).is_err());
+}
+
 /// The front is told who asks by the door alone: what a visitor writes there itself is taken out.
 #[test]
 fn a_door_says_whose_it_is() {

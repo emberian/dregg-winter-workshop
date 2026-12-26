@@ -49,6 +49,11 @@ const DEFAULT_SHIELD_LAMPORTS: u64 = 2_000_000;
 const SHIELD_CHANGE_LAMPORTS: u64 = 1_000_000;
 const GGM_PAY: u64 = 500_000;
 
+/// The steps that a journey may leave out, as its last line names them.
+pub(crate) const NOTE: &str = "shielded note";
+pub(crate) const ENVELOPE: &str = "envelope";
+pub(crate) const ORDERS: &str = "private orders";
+
 struct Journey {
     m: NetworkManifest,
     l1: SolanaRpcL1Client,
@@ -535,7 +540,8 @@ impl Journey {
 
     /// Acquire a single-use GGM ticket via `GET /ggm/ticket`, verify every member's Merkle column against the slab of its epoch,
     /// seal a genuine `TransferOrExit` inside `SealedGgEnvelope`, verify it opens & executes, and verify ticket reuse is refused.
-    fn exercise_ggm_envelope(&self, alice: &User, bob: &User, network: &Value) -> Result<u32, String> {
+    /// The ticket, and the last batch in which its envelope can have been opened: the answer to it names one, and whoever lost that answer knows the batches there were when it looked.
+    fn exercise_ggm_envelope(&self, alice: &User, bob: &User, network: &Value) -> Result<(u32, u64), String> {
         let pinned_slab = self.m.ticket_slab.as_ref().ok_or("manifest has no ticket_slab")?.slab()?;
         let net_tickets = network["tickets"].as_str().ok_or("/network has no tickets digest")?;
         if hex::encode(pinned_slab.digest()) != net_tickets {
@@ -546,6 +552,7 @@ impl Journey {
         }
         let bob_before = self.holds(bob)?;
         let mut asked: Option<(u32, Value)> = None;
+        let mut named = None;
         let (ticket, envelope_body) = self.until("single-use GGM envelope to open and execute", || {
             let (_, slot) = self.certified()?;
             // The answer to the last one was lost, and it was opened.
@@ -575,9 +582,10 @@ impl Journey {
             if resp["opened"] != Value::Bool(true) || num(&resp["ticket_j"])? != u64::from(ticket) {
                 return Err(format!("unexpected GGM envelope response: {resp}"));
             }
+            named = num(&resp["seq"]).ok();
             Ok(Some((ticket, body)))
         })?;
-        self.certified()?;
+        let (next, _) = self.certified()?;
         is("bob after GGM sealed payment", self.holds(bob)?, bob_before + GGM_PAY)?;
         // Verify single-use GGM puncture: re-submitting the exact same ticket envelope must be refused.
         // Who was not heard, or was turned away at the door, has not been refused: that is asked again.
@@ -589,7 +597,7 @@ impl Journey {
         if let Some(v) = taken {
             return Err(format!("used GGM ticket {ticket} was accepted a second time: {v}"));
         }
-        Ok(ticket)
+        Ok((ticket, named.unwrap_or(next.saturating_sub(1))))
     }
 
     /// Build a confidential `FlowCurveOrder` (`Pool5Spend` + `FlowOrderCiphertext` + `KeeperFillCap`) and return `(swap_body, change_cm, spent_nullifier)`.
@@ -783,7 +791,10 @@ fn is(what: &str, got: u64, want: u64) -> Result<(), String> {
 /// When `manifest.genesis_pool` is present, this also verifies the confidential DeFi path end-to-end:
 /// `/v1/oblivious/l1-snapshot`, `/pool/buckets`, `MempoolAction::Shield` into `DRGPOOL5`, single-use GGM `/ggm/ticket` + `SealedGgEnvelope`,
 /// and crossing `FlowCurveOrder`s clearing via same-block `Op::Flow` into 2-output `DRGPOOL5` notes and settling on L1.
-pub fn journey(manifest: &Path, dir: &Path, payer_key: &Path, patience: Duration) -> Result<(), String> {
+///
+/// The last line it prints says in which batch each step was, and names the steps that were left out ([`ENVELOPE`], [`ORDERS`], [`NOTE`]): a network may lack what they need. `private_orders` is
+/// whether to bring any.
+pub fn journey(manifest: &Path, dir: &Path, payer_key: &Path, patience: Duration, private_orders: bool) -> Result<(), String> {
     let j = Journey::open(manifest, payer_key, patience)?;
     let (alice, bob) = (j.user(dir, "alice")?, j.user(dir, "bob")?);
     let salt = |n: u64| Ok::<Root, String>([n, u64::from_le_bytes(fresh_secret()?[..8].try_into().expect("8 bytes")), 0, 0]);
@@ -836,7 +847,8 @@ pub fn journey(manifest: &Path, dir: &Path, payer_key: &Path, patience: Duration
 
     // Confidential DeFi path when the network has a shielded pool (DRGPOOL5 + oblivious buckets + GGM + FlowCurve).
     let mut shielded_note_cm: Option<String> = None;
-    let mut ggm_ticket: Option<u32> = None;
+    let mut shielded_seq: Option<u64> = None;
+    let mut envelope: Option<(u32, u64)> = None;
     let mut flow_cleared: Option<(u64, Option<u64>)> = None;
     let mut bucket_count: Option<usize> = None;
     if let Some(pool_env) = PoolEnv::of(&j.m)? {
@@ -857,30 +869,37 @@ pub fn journey(manifest: &Path, dir: &Path, payer_key: &Path, patience: Duration
         let mut buyer = ShieldedWallet::open(dir, "shielded-buyer")?;
         let (shield_seq, cm) = j.shield_lamports(&alice, &mut buyer, &pool_env, shield_amt)?;
         shielded_note_cm = Some(hex::encode(cm));
+        shielded_seq = Some(shield_seq);
         j.say(format_args!("shielded {shield_amt} lamports into DRGPOOL5 note {} in batch {shield_seq}", hex::encode(cm)));
 
         if j.m.ticket_slab.is_some() && !network["tickets"].is_null() {
-            let ticket = j.exercise_ggm_envelope(&alice, &bob, &network)?;
-            ggm_ticket = Some(ticket);
-            j.say(format_args!("single-use GGM ticket {ticket} opened SealedGgEnvelope ({GGM_PAY} lamports to bob) and refused reuse"));
+            let (ticket, seq) = j.exercise_ggm_envelope(&alice, &bob, &network)?;
+            envelope = Some((ticket, seq));
+            j.say(format_args!("single-use GGM ticket {ticket} opened SealedGgEnvelope ({GGM_PAY} lamports to bob) in batch {seq} and refused reuse"));
         }
 
-        if flow_active {
+        if flow_active && private_orders {
             let (cleared_seq, tick) = j.exercise_flow_curve_clearing(dir, &mut buyer, cm, &pool_env, &network)?;
             flow_cleared = Some((cleared_seq, tick));
             j.say(format_args!("crossing FlowCurveOrders cleared via same-block Op::Flow in batch {cleared_seq}{} and settled on L1", tick.map_or(String::new(), |t| format!(" (tick {t})"))));
         }
     }
 
+    let left_out: Vec<&str> = [(NOTE, shielded_seq.is_none()), (ENVELOPE, envelope.is_none()), (ORDERS, flow_cleared.is_none())].into_iter().filter(|s| s.1).map(|s| s.0).collect();
     let end = j.l1.observe_vault()?;
     println!("{}", json!({
+        "left_out": left_out,
+        "paid_seq": seq,
+        "exit_seq": last,
+        "shielded_seq": shielded_seq,
+        "envelope_seq": envelope.map(|e| e.1),
         "batches_settled": end.seq,
         "vault": Pubkey::new_from_array(j.m.vault_address()?).to_string(),
         "vault_lamports": end.vault_lamports,
         "oblivious_snapshot_settled": snap_settled,
         "oblivious_pool_buckets": bucket_count,
         "shielded_note_cm": shielded_note_cm,
-        "ggm_ticket": ggm_ticket,
+        "ggm_ticket": envelope.map(|e| e.0),
         "flow_cleared_seq": flow_cleared.map(|(s, _)| s),
         "flow_clearing_tick": flow_cleared.and_then(|(_, t)| t),
         "seconds": j.begun.elapsed().as_secs(),
