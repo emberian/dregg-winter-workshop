@@ -302,6 +302,17 @@ theorem owned_own (W : Whole g D l) (B : Began g0 g c A L D l) {i : Nat} (hi : i
   obtain ⟨z, h1, h2⟩ := h j hj
   exact Option.some.inj (hx.symm.trans (h1.trans (h2.symm.trans hy)))
 
+/-- With a complete input the four owner words are readable. The symbolic
+test for an existing record therefore characterizes ownership in both directions. -/
+theorem owned_iff_own (W : Whole g D l) (B : Began g0 g c A L D l) {i : Nat} (hi : i < c) :
+    OwnedAt g (A i) (D + l) ↔ (Acc.mk g (A i)).own (progOf g D l) := by
+  refine ⟨owned_own W B hi, fun own j hj => ?_⟩
+  have big : aOwner + 32 ≤ aData + growth := by decide
+  obtain ⟨x, hx⟩ := W.there B hi (o := aOwner + 8 * j) (by omega)
+  obtain ⟨y, hy⟩ := W.prog B hj
+  have eq := (own_iff W B hi).1 own j hj x hx y hy
+  exact ⟨x, hx, by rw [eq]; exact hy⟩
+
 theorem home_kept (T : Tidy' S) (Y : SystemDoes S) {N : Native Unit} {vault : Dg} (nb : ¬ Broken turbo Q) : Kept turbo N vault S Tx K Q 1 Crossing.escape := by
   intro g0 g g' c D l n A L B run st nz _ P Bs rent more slot now _ _ since mine _ hV seat right
   have c7 := home_count B run
@@ -320,10 +331,10 @@ theorem home_kept (T : Tidy' S) (Y : SystemDoes S) {N : Native Unit} {vault : Dg
       · exact st.asked o p y h1 h2 h3 h4,
     fun i hi qi d => by
       have a : At S Q (progOf g D l) (keyOf_ g A 1) .places i (keyOf_ g A 2) := ⟨⟨hi, qi⟩, d⟩
-      exact ⟨fun own => (rec2.says a (owned_own st.whole B c2 own)).2.2.2, fun no => (rec2.unsaid a (Acc.nobodys.not_own (x := ⟨g, A 2⟩) no nz)).2⟩,
+      exact ⟨fun own => (rec2.says a ((owned_iff_own st.whole B c2).1 own)).2.2.2, fun no => (rec2.unsaid a (Acc.nobodys.not_own (x := ⟨g, A 2⟩) no nz)).2⟩,
     fun c8 i hi qi d => by
       have a : At S Q (progOf g D l) (keyOf_ g A 1) .went i (keyOf_ g A 7) := ⟨⟨hi, qi⟩, d⟩
-      exact ⟨fun own => ((right 7 (by omega)).says a (owned_own st.whole B (by omega) own)).2.2.is, fun no => ((right 7 (by omega)).unsaid a (Acc.nobodys.not_own (x := ⟨g, A 7⟩) no nz)).2⟩⟩
+      exact ⟨fun own => ((right 7 (by omega)).says a ((owned_iff_own st.whole B (by omega)).1 own)).2.2.is, fun no => ((right 7 (by omega)).unsaid a (Acc.nobodys.not_own (x := ⟨g, A 7⟩) no nz)).2⟩⟩
   obtain ⟨x, ds, sh, acts, held, tag, shown, hm⟩ := home_acts (Q := Q) (N := N) (vault := vault) (now := now) T Y B run c7 hV (by have := reached_kept (port_reached since); exact this) fit mine.2 nb
   obtain ⟨who, hw, q⟩ := fit.apart
   obtain ⟨dp, d2, dc, text, way⟩ := hm.way
@@ -405,6 +416,6 @@ theorem home_kept (T : Tidy' S) (Y : SystemDoes S) {N : Native Unit} {vault : Dg
     · obtain ⟨i, -, -, -, -, d⟩ := first h1; exact d
     · exact (second h2).2
 
-#assert_std_axioms apart_ran recAt_ok escape_kept home_apart portAt_ok home_kept
+#assert_std_axioms owned_iff_own apart_ran recAt_ok escape_kept home_apart portAt_ok home_kept
 end
 end SolanaLift.Vault

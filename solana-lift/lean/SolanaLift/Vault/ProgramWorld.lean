@@ -422,6 +422,26 @@ abbrev Stands (S₀ : Runtime) (Tx : Acc → Prop) (K : List UInt8 → Nat → U
 theorem StandsWith.weaken {J' : Dg → Nat → Port → Prop} (st : StandsWith J S₀ Tx K Q I Vs n clock W) (h : ∀ {V slot P}, J V slot P → J' V slot P) : StandsWith J' S₀ Tx K Q I Vs n clock W :=
   { st with vaults := fun V iv => let ⟨P, Bs, rent, more, slot, le, j, r⟩ := st.vaults V iv; ⟨P, Bs, rent, more, slot, le, h j, r⟩ }
 
+/-- The initial port has no entries or delegated places. -/
+theorem Mine.fresh (root : Dg) (start lease wind window gap : Nat) :
+    Mine (fresh_ root start lease wind window gap) :=
+  ⟨(fun _ h => by cases h), fun _ h => by cases h⟩
+
+/-- After OPEN the vault is funded and no record address is occupied.
+These facts initialize the books for both dispatch and transaction construction. -/
+theorem BooksOf.opened {root : Dg} {start lease wind window gap rent more : Nat} (nz : I ≠ Dg.zero)
+    (held : Held (fresh_ root start lease wind window gap) rent (W V).g (W V).a)
+    (seat : Seat more (fresh_ root start lease wind window gap) [] (W V).g (W V).a)
+    (rich : 0 < rent) (free : ∀ k, ∀ {t : Kind} {n : Nat}, At S₀ Q I V t n k → (W k).nobodys) :
+    BooksOf S₀ K Q I W V (fresh_ root start lease wind window gap) [] rent more := by
+  refine ⟨held, seat, fun k => ?_, Mine.fresh .., rich⟩
+  refine ⟨fun a o => absurd o ((free k a).not_own nz), fun {t n} a _ => ⟨free k a, ?_⟩⟩
+  cases t with
+  | entry => exact fun h => absurd h (Nat.not_lt_zero _)
+  | batch => exact fun _ h => by cases h
+  | places => exact fun q => by have := q.1; simp [placed, fresh_] at this
+  | went => exact fun _ => ⟨rfl, fun _ => rfl⟩
+
 theorem BooksOf.moved {rent more : Nat} (b : BooksOf S₀ K Q I W V P Bs rent more) (iv : IsVault (W V) I) (sound : ∀ k, Sound (W k)) (sound' : ∀ k, Sound (W' k)) (sp : ∀ k, Spares S₀ K Q I V k (W k) (W' k)) :
     IsVault (W' V) I ∧ ∃ rent', BooksOf S₀ K Q I W' V P Bs rent' more := by
   obtain ⟨z, hz, -⟩ := b.held.lamports
@@ -457,6 +477,15 @@ variable {g0 m g' : GuestMem} {c D l : Nat} {A L : Nat → Nat}
 theorem began_sound (B : Began g0 m c A L D l) {i : Nat} (hi : i < c) : Sound ⟨m, A i⟩ := by
   have := B.small hi
   exact ⟨B.flat, this.1, by dsimp only; omega⟩
+
+/-- Transport the books into the input of a handler. A repeated account
+uses the same world record. The runtime derives the same addresses as at deployment. -/
+theorem Turn.right (tn : Turn S₀ S K I Vs Q W W' m g' c A D l) (B : Began g0 m c A L D l)
+    (sound : ∀ k, Sound (W k)) (d : ∀ seeds x, Derived S I seeds x ↔ Derived S₀ I seeds x)
+    {v rent more : Nat} (key : keyOf_ m A v = V) (bk : BooksOf S₀ K Q I W V P Bs rent more) :
+    Right S K Q m m c A D l v P Bs := fun i hi => by
+  rw [tn.prog, key]
+  exact (rec_iff d).2 ((bk.recs _).like (tn.given_ i hi).1 (sound _).small (began_sound B hi).small)
 
 /-- **A run keeps the books of a vault that it was not of**, by what it did to each account that it was given. -/
 theorem Turn.spares (tn : Turn S₀ S K I Vs Q W W' m g' c A D l) (B : Began g0 m c A L D l) (lv : Leaves_ S m g') (nz : I ≠ Dg.zero) (sw : ∀ k, Sound (W k)) (hV : Vs V)
@@ -589,6 +618,25 @@ theorem Turn.claims {m g' : GuestMem} {c D l : Nat} {A : Nat → Nat} (tn : Turn
     rw [e] at own tag long ⊢
     exact ⟨own, .refl _⟩
 
+/-- The compiled dispatch selects a handler on the very layout the account
+walk found. The handler's memory is final when it keeps the saved opcode. -/
+theorem walked_handler {out : Assembled} (b : build = .ok out) {h : SyscallHandler}
+    (answers : Answers h S) {vm v : VmState} (V : Entry vm) (F : Flat vm.mem) {k : Nat}
+    (run : Accepts out.prog h k vm v) :
+    ∃ m c A L D l, Walks S vm.mem m ∧ Began vm.mem m c A L D l ∧
+      ∃ x ∈ handlers, (at_ tagAt).val m = some (.ofNat x.1) ∧
+        ∃ i g', x.2.eval S statements (i + 1) 1 m = .ok g' ∧ (TagSame m g' → v.mem = g') := by
+  obtain ⟨i, m0, m, tag, F1, h0, e1, K1, t, x, hx, rfl, g', r, fin⟩ := vault_runs b answers V F run
+  obtain ⟨c, A, L, D, l, K0, wk⟩ := walked F h0
+  have t0 : tagAt = heap + 1176 := rfl
+  have B : Began vm.mem m c A L D l := ⟨F1, wk.keeps K0.flat K1 (by intro x hx; cases List.mem_singleton.1 hx; simp only [t0, heap, input]; omega),
+    K0.trans (K1.widen (by intro x hx; cases List.mem_singleton.1 hx; exact ⟨_, List.mem_singleton_self _, by simp only [t0]; omega⟩))⟩
+  have wks : Walks S vm.mem m := ⟨_, m0, _, h0, e1, K1, t⟩
+  cases i with
+  | zero => cases r
+  | succ i =>
+    exact ⟨m, c, A, L, D, l, wks, B, x, hx, t, i, g', r, fun s => fin (by rw [at_val] at t ⊢; exact s _ t)⟩
+
 /-- **One run**: every vault's books are right after it and the accounts of claims are its instruction's or as they were, or it met a clash. The run's instruction is the one that some memory `m` names, which the
 walk of its accounts leaves. -/
 theorem ran_feet {out : Assembled} (b : build = .ok out) (names : Names S₀ Q I Vs) (hd : Handled Tx K Q N) (ck : Checked_ Tx) {rs : List Past_} {h : SyscallHandler} {vm v : VmState} {k : Nat}
@@ -597,18 +645,9 @@ theorem ran_feet {out : Assembled} (b : build = .ok out) (names : Names S₀ Q I
     (turn : ∀ {m : GuestMem} {c D l : Nat} {A L : Nat → Nat}, Walks S vm.mem m → Began vm.mem m c A L D l → Turn S₀ S K I Vs Q W W' m v.mem c A D l) (begun : ∀ k, IsVault (W' k) I → Vs k) :
     Met S₀ K Q I (⟨W, W', now, S, vm.mem⟩ :: rs) ∨ StandsWith J S₀ Tx K Q I Vs (n + 1) now W' ∧ ∃ m, Walks S vm.mem m ∧ ClaimsStay I W W' (ByClaims m) := by
   have T := host.tidy; have Y := host.system
-  obtain ⟨i, m0, m, tag, F1, h0, e1, K1, t, x, hx, rfl, g', r, fin⟩ := vault_runs b host.answers V F run
-  obtain ⟨c, A, L, D, l, K0, wk⟩ := walked F h0
-  have t0 : tagAt = heap + 1176 := rfl
-  have B : Began vm.mem m c A L D l := ⟨F1, wk.keeps K0.flat K1 (by intro x hx; cases List.mem_singleton.1 hx; simp only [t0, heap, input]; omega),
-    K0.trans (K1.widen (by intro x hx; cases List.mem_singleton.1 hx; exact ⟨_, List.mem_singleton_self _, by simp only [t0]; omega⟩))⟩
-  have wks : Walks S vm.mem m := ⟨_, m0, _, h0, e1, K1, t⟩
+  obtain ⟨m, c, A, L, D, l, wks, B, x, hx, t, i, g', r, ends⟩ := walked_handler b host.answers V F run
   have tn := turn wks B
-  cases i with
-  | zero => cases r
-  | succ i =>
   have lv : Leaves_ S m g' := ⟨x, hx, t, i, r⟩
-  have ends : TagSame m g' → v.mem = g' := fun s => fin (by rw [at_val] at t ⊢; exact s _ t)
   have nz := names.prog
   have eI := tn.prog
   have W0 := tn.whole
@@ -632,8 +671,7 @@ theorem ran_feet {out : Assembled} (b : build = .ok out) (names : Names S₀ Q I
     obtain ⟨rent1, le1, held⟩ := bk.held.like (st.sound _) (began_sound B lt) lk iw.len ⟨z, z, hz, lam.trans hz, Nat.le_refl _⟩
     have seat := bk.seat.like lk iw.len
     have d := host.derives
-    have right : Right S K Q m m c A D l v' P Bs := fun i hi => by
-      rw [eI]; exact (rec_iff d).2 ((bk.recs _).like (tn.given_ i hi).1 (st.sound _).small (began_sound B hi).small)
+    have right := tn.right B st.sound d (v := v') rfl bk
     have set : Setting S Q m g' c A D l v' :=
       { whole := W0, keys := tn.keys
         addresses := by rw [eI]; exact ⟨fun a b => names.one hV ((at_iff d).1 a) ((at_iff d).1 b), fun a b => (names.two hV hV ((at_iff d).1 a) ((at_iff d).1 b)).2⟩
@@ -707,27 +745,20 @@ theorem ran_feet {out : Assembled} (b : build = .ok out) (names : Names S₀ Q I
         have h4 : z.toNat = rent + 0 := h4
         have : z.toNat ≠ 0 := fun e => h2 (UInt64.toNat_inj.mp e)
         omega
-      suffices books : BooksOf S₀ K Q I W' (keyOf_ m A 1) ⟨⟨[], 0, [], root, start, lease, wind, false, [], [], [], [], 0, []⟩, [], window, gap⟩ [] rent more from
+      suffices books : BooksOf S₀ K Q I W' (keyOf_ m A 1) (fresh_ root start lease wind window gap) [] rent more from
         ⟨iv', _, [], rent, more, now', Nat.le_refl _, car.opened _ List.mem_cons_self was iv' le books, ⟨small, fun t (h : t ∈ ([] : List Nat)) => by cases h⟩, books⟩
-      refine ⟨by rw [we]; exact held, by rw [we]; exact seat, fun k => ?_, ⟨(fun _ h => by cases h), fun _ h => by cases h⟩, rich⟩
-      -- Nobody has an account at its addresses yet.
-      have none_ : ∀ {t : Kind} {n : Nat}, At S₀ Q I (keyOf_ m A 1) t n k → (W' k).nobodys := fun {t n} a => by
-        have old := st.free _ hV was t n k a
-        by_cases h : ∃ i, i < c ∧ k = keyOf_ m A i
-        · obtain ⟨i, hi, rfl⟩ := h
-          rw [tn.after i hi]
-          rcases rest_ i hi with e | ⟨lk, -⟩
-          · exfalso
-            rw [key e] at a
-            exact names_apart t vaultTag_ (by simp [otherNames]) (Option.some.inj ((tn.made g' lv 1 lt no iv.own _ hV a).symm.trans iv.tag))
-          · exact lk.nobodys_.2 ((tn.given_ i hi).1.nobodys_.2 old)
-        · rw [tn.rest k fun i hi e => h ⟨i, hi, e⟩]; exact old
-      refine ⟨fun a o => absurd o ((none_ a).not_own nz), fun {t n} a _ => ⟨none_ a, ?_⟩⟩
-      cases t with
-      | entry => exact fun h => absurd h (Nat.not_lt_zero _)
-      | batch => exact fun _ h => by cases h
-      | places => exact fun q => by have := q.1; simp [placed, fresh_] at this
-      | went => exact fun _ => ⟨rfl, fun _ => rfl⟩
+      refine BooksOf.opened nz (by rw [we]; exact held) (by rw [we]; exact seat) rich ?_
+      intro k t n a
+      have old := st.free _ hV was t n k a
+      by_cases h : ∃ i, i < c ∧ k = keyOf_ m A i
+      · obtain ⟨i, hi, rfl⟩ := h
+        rw [tn.after i hi]
+        rcases rest_ i hi with e | ⟨lk, -⟩
+        · exfalso
+          rw [key e] at a
+          exact names_apart t vaultTag_ (by simp [otherNames]) (Option.some.inj ((tn.made g' lv 1 lt no iv.own _ hV a).symm.trans iv.tag))
+        · exact lk.nobodys_.2 ((tn.given_ i hi).1.nobodys_.2 old)
+      · rw [tn.rest k fun i hi e => h ⟨i, hi, e⟩]; exact old
   · exact .inr (plain_ (check_close_foot T Y B W0 (by rw [eI]; exact nz) r))
   · exact .inr (plain_ (take_foot T Y B W0 r (ck.taken T B r)))
   · exact .inr (plain_ (back_foot T Y B W0 (by rw [eI]; exact nz) r))
@@ -857,6 +888,15 @@ theorem the_program_is_the_models {out : Assembled} (b : build = .ok out) (names
     obtain ⟨P, Bs, rent, more, slot, le, since, -, b⟩ := st.vaults V iv
     exact ⟨P, Bs, rent, more, slot, le, since, b⟩
 
+/-- Read the two port invariants together with the account they describe,
+after any number of runs, including sends and crossings. -/
+theorem port_invariants {out : Assembled} (b : build = .ok out) (names : Names S₀ Q I Vs)
+    (hd : Handled Tx K Q N) (ck : Checked_ Tx) {rs : List Past_} (life : Life S₀ K Q I Vs out rs clock W)
+    (few : rs.length < 2 ^ 36) (soon : clock < 2 ^ 62) (clear : ¬ Met S₀ K Q I rs) (iv : IsVault (W V) I) :
+    ∃ P rent, Held P rent (W V).g (W V).a ∧ Some_ P ∧ Crossing.Shown P ∧ 0 < rent := by
+  obtain ⟨P, _, rent, _, _, _, _, bk⟩ := (the_program_is_the_models b names hd ck life few soon).resolve_left clear V iv
+  exact ⟨P, rent, bk.held, bk.mine.1, bk.mine.2, bk.rich⟩
+
 /-- **So every vault can pay whom it owes, and pays nobody twice**: its lamports, beside its own rent, are what waits in the queue, what settled exits have still to be paid and what the ledger below has; no
 exit is claimed twice, and no entry goes back twice, nor one that a batch took. -/
 theorem every_vault_is_solvent {out : Assembled} (b : build = .ok out) (names : Names S₀ Q I Vs) (hd : Handled Tx K Q N) (ck : Checked_ Tx) {rs : List Past_} (life : Life S₀ K Q I Vs out rs clock W)
@@ -958,5 +998,6 @@ theorem empty_world_consistent (nz : I ≠ Dg.zero) (out : Assembled) : ∃ (S�
   cases there
 
 end
+#assert_std_axioms Mine.fresh BooksOf.opened Turn.right walked_handler port_invariants
 #assert_std_axioms claims_are_of_runs empty_world_consistent the_program_is_the_models every_vault_is_solvent the_closed_world the_closed_world_stands
 end SolanaLift.Vault

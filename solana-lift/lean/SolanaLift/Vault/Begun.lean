@@ -310,23 +310,16 @@ theorem anyone_opens {out : Assembled} (b : build = .ok out) (names : Names S₀
   have since : Since turbo Q Nt V now' (Settle.patient (fresh_ root start lease wind window gap) more) := .opened root now' start lease wind (window + more) gap le
   have early : Early (rs.length + 1) now' (fresh_ root start lease wind window gap) := ⟨small, fun t (h : t ∈ ([] : List Nat)) => by cases h⟩
   have books : BooksOf S₀ K Q I (afterOf W (openSlots who V bond) u.mem) V (fresh_ root start lease wind window gap) [] rent more := by
-    refine ⟨by rw [we]; exact held, by rw [we]; exact seat, fun k => ?_, ⟨(fun _ h => by cases h), fun _ h => by cases h⟩, rich⟩
-    -- Nobody has an account at its addresses yet.
-    have none_ : ∀ {t : Kind} {n : Nat}, At S₀ Q I V t n k → (afterOf W (openSlots who V bond) u.mem k).nobodys := fun {t n} a => by
-      have old := st.free _ vs was t n k a
-      by_cases h : ∃ i, i < (openSlots who V bond).length ∧ k = keyOf_ m (headOf W (openSlots who V bond)) i
-      · obtain ⟨i, hi, rfl⟩ := h
-        rw [tn.after i hi]
-        rcases rest_ i hi with e | ⟨lk, -⟩
-        · rw [key e] at a; exact absurd a (lone V vs t n)
-        · exact lk.nobodys_.2 ((tn.given_ i hi).1.nobodys_.2 old)
-      · rw [tn.rest k fun i hi e => h ⟨i, hi, e⟩]; exact old
-    refine ⟨fun a o => absurd o ((none_ a).not_own nz), fun {t n} a _ => ⟨none_ a, ?_⟩⟩
-    cases t with
-    | entry => exact fun h => absurd h (Nat.not_lt_zero _)
-    | batch => exact fun _ h => by cases h
-    | places => exact fun q => by have := q.1; simp [placed, fresh_] at this
-    | went => exact fun _ => ⟨rfl, fun _ => rfl⟩
+    refine BooksOf.opened nz (by rw [we]; exact held) (by rw [we]; exact seat) rich ?_
+    intro k t n a
+    have old := st.free _ vs was t n k a
+    by_cases h : ∃ i, i < (openSlots who V bond).length ∧ k = keyOf_ m (headOf W (openSlots who V bond)) i
+    · obtain ⟨i, hi, rfl⟩ := h
+      rw [tn.after i hi]
+      rcases rest_ i hi with e | ⟨lk, -⟩
+      · rw [key e] at a; exact absurd a (lone V vs t n)
+      · exact lk.nobodys_.2 ((tn.given_ i hi).1.nobodys_.2 old)
+    · rw [tn.rest k fun i hi e => h ⟨i, hi, e⟩]; exact old
   have still : Stands S₀ (WasTold K) K Q Nt I Vs (rs.length + 1) now' (afterOf W (openSlots who V bond) u.mem) := by
     refine st.next on tn.sound begun (· = V) (fun U hU ne k => tn.spares B lv nz st.sound hU (fun i hi => ⟨S, _, foot i hi, fun u a => ⟨fun t n e => ?_, fun e => ?_⟩⟩) k) (fun U e => ?_)
       (fun k => tn.told st checks_told.like nz (fun i hi => ⟨S, _, foot i hi⟩) k) (tn.paid lv st nz host.price fun i hi => ⟨_, foot i hi⟩)

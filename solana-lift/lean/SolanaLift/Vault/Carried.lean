@@ -98,6 +98,18 @@ theorem one_run {out : Assembled} (b : build = .ok out) (hS : Answers h S) (N : 
   · exact absurd e (pays v)
   · exact ⟨v, m, a, E, by rw [hm]; exact wk, B, Wm, tag, t⟩
 
+/-- For an input whose handler goes through, the precise remaining cost
+condition is equivalent to acceptance by the assembled file at the same fuel. -/
+theorem affords_iff_accepts {out : Assembled} (b : build = .ok out) (hS : Answers h S) (N : Allowed W ns) (d : data.length < 2 ^ 20) {op : Nat} {s : Stm} (hs : (op, s) ∈ handlers) (hd : data[0]? = some (.ofNat op))
+    (goes : ∀ {m : GuestMem}, Begins W I ns data m → Whole m (dataOf W ns) data.length → ∃ g', Thru S 1 s m g' ∧ Ends m g') {vm : VmState} (V : Entry vm) (hm : vm.mem = inputOf W I ns data) {k : Nat} :
+    Affords out.prog h k vm ↔ ∃ v, Accepts out.prog h k vm v := by
+  constructor
+  · intro pays
+    obtain ⟨v, _, ok, _⟩ := one_run b hS N d hs hd goes V hm pays
+    exact ⟨v, ok⟩
+  · rintro ⟨v, ok⟩ u no
+    cases ok.1.symm.trans no
+
 /-! ## The accounts afterwards -/
 
 /-- The account that is laid out for place `i`. -/
@@ -338,8 +350,7 @@ theorem one_more_using {out : Assembled} (b : build = .ok out) (names : Names S�
   obtain ⟨rent1, le1, held⟩ := bk.held.like (st.sound _) (began_sound B hvl) lk iv.len ⟨z, z, hz, lam.trans hz, Nat.le_refl _⟩
   have seat := bk.seat.like lk iv.len
   have dv := host.derives
-  have right : Right S K Q m m ns.length (headOf W ns) (dataOf W ns) data.length v P Bs := fun i hi => by
-    rw [eI, key]; exact (rec_iff dv).2 ((bk.recs _).like (tn.given_ i hi).1 (st.sound _).small (began_sound B hi).small)
+  have right := tn.right B st.sound dv key bk
   have set : Setting S Q m u.mem ns.length (headOf W ns) (dataOf W ns) data.length v :=
     { whole := Wm, keys := tn.keys
       addresses := by rw [eI, key]; exact ⟨fun a b => names.one hV ((at_iff dv).1 a) ((at_iff dv).1 b), fun a b => (names.two hV hV ((at_iff dv).1 a) ((at_iff dv).1 b)).2⟩
@@ -551,5 +562,5 @@ theorem anyone_freezes {out : Assembled} (b : build = .ok out) (names : Names S�
   · obtain ⟨v', sent', window', gap'⟩ := P'
     exact freezes_only (P := Settle.patient P more) (P' := Settle.patient ⟨v', sent', window', gap'⟩ more) live act shut_
 end
-#assert_std_axioms one_run sent_turn one_more_using one_more anyone_freezes
+#assert_std_axioms one_run affords_iff_accepts sent_turn one_more_using one_more anyone_freezes
 end SolanaLift.Vault
