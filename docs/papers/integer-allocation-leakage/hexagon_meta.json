@@ -1,0 +1,68 @@
+{
+  "title": "Randomized Integer Allocations and Minimax Part-Count Variation",
+  "abstract": "A budget of B units is cut into indivisible integer parts before the demand is known; then r recipients are owed non-negative integer amounts with sum B, and every part goes whole to one recipient so that each amount is paid exactly. With fewer than B parts, the number of parts that a recipient receives depends on the amounts owed to the others. The variation of a randomized assignment rule is the largest difference, over a recipient and two demand vectors that agree in its amount, between its expected numbers of parts. We prove that for r >= 3 and B > r every multiset of B - d parts and every rule have variation at least d / (2 ceil((B - r)/(r - 2))). We present a rule, systematic sampling with one uniform offset over d parts of size two and B - 2d of size one, that attains this bound when r - 2 divides B - r and 2d <= B - r, and when r is even, r - 2 divides B - r + 1 and 2d <= B - r + 1; the same value is optimal for the 1-Wasserstein distance between the laws of the part count. Outside these families the bound is not always attained (r = 5, B = 9), and parts of size three can be necessary (r = 3, B = 10). These results are machine-checked in Lean 4 for rational probabilities and proved here for all rules. Exact linear programming gives the optimum in 75 cases with r <= 6 and B <= 13.",
+  "comments": "13 pages, 2 figures, 4 tables. The Lean 4 sources, the program that prints the statements in the boxes from the compiled modules, and the exact linear-programming script are in the source archive.",
+  "subject": "math.CO",
+  "crossListSubjects": [
+    "cs.DM",
+    "math.PR",
+    "cs.CR",
+    "cs.LO"
+  ],
+  "mscCodes": [
+    "05A17",
+    "60C05",
+    "68Q60",
+    "90C05"
+  ],
+  "tags": [
+    "integer partitions",
+    "generating partitions",
+    "exact change",
+    "randomized allocation",
+    "minimax",
+    "systematic sampling",
+    "randomized rounding",
+    "Wasserstein distance",
+    "linear programming",
+    "Lean 4"
+  ],
+  "authorshipMode": "no-human-author-claimed",
+  "authors": [
+    {
+      "name": "Ember Arlynx",
+      "orcid": "0009-0002-3750-9516"
+    }
+  ],
+  "submittingContributorIndex": 0,
+  "sponsorName": "Ember Arlynx",
+  "aiSystems": [
+    {
+      "provider": "OpenAI",
+      "model": "GPT-6.3 Astra"
+    },
+    {
+      "provider": "Anthropic",
+      "model": "Claude Fable 5.2"
+    },
+    {
+      "provider": "Anthropic",
+      "model": "Claude Opus 5.6"
+    },
+    {
+      "provider": "Google",
+      "model": "Gemini 4 Carbon"
+    },
+    {
+      "provider": "Moonshot AI",
+      "model": "Kimi"
+    }
+  ],
+  "humanUnderstanding": "some",
+  "provenance": "The theorem, its proofs, the Lean 4 development, the linear-programming computations and the text of the paper were written with AI models under the direction of Ember Arlynx. The statements named in the paper are checked by the Lean 4 kernel for rules with rational probabilities. The paper's own proofs, the computed table entries and the account of related work have no such check.",
+  "correctnessConfirmed": false,
+  "communityInterestConfirmed": false,
+  "citationsConfirmed": false,
+  "license": "CC BY 4.0",
+  "rightsConfirmed": false
+}

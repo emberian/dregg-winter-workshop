@@ -1,0 +1,612 @@
+\documentclass[10pt,twocolumn,letterpaper]{article}
+\usepackage[top=0.95in,bottom=1.0in,left=0.82in,right=0.82in,columnsep=0.3in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{amsmath,amsthm}
+\usepackage{newtxtext,newtxmath}
+\usepackage{textcomp}
+\usepackage{microtype}
+\usepackage{booktabs,array,tabularx}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage{titlesec}
+\usepackage{caption}
+\usepackage[hyphens]{url}
+\definecolor{linkc}{rgb}{0.0,0.36,0.52}
+\usepackage[colorlinks=true,linkcolor=linkc,citecolor=linkc,urlcolor=linkc,
+  pdftitle={Randomized Integer Allocations and Minimax Part-Count Variation},
+  pdfauthor={Ember Arlynx},
+  pdfsubject={Draft (2026-12-26)}]{hyperref}
+\input{figures/preamble}
+
+\titleformat{\section}{\Large\bfseries}{\thesection}{0.8em}{}
+\titleformat{\subsection}{\large\bfseries}{\thesubsection}{0.7em}{}
+\titlespacing*{\section}{0pt}{2.2ex plus .6ex minus .2ex}{1.1ex}
+\titlespacing*{\subsection}{0pt}{1.7ex plus .5ex minus .2ex}{0.8ex}
+\captionsetup{font=small,labelfont=bf,labelsep=colon}
+\setlist{nosep,leftmargin=1.6em}
+\setlength{\emergencystretch}{2em}
+\raggedbottom
+
+\newtheoremstyle{result}{0.9ex}{0.6ex}{}{}{\bfseries}{.}{0.5em}{}
+\theoremstyle{result}
+\newtheorem{res}{Result}
+
+\newcommand{\N}{\mathbb{N}}
+\newcommand{\E}{\mathbf{E}}
+\newcommand{\eps}{\varepsilon}
+\newcommand{\X}{\mathcal{X}}
+\newcommand{\clip}[1]{\bigl[#1\bigr]_{0}^{1}}
+\newcommand{\fl}[1]{\lfloor #1\rfloor}
+\newcommand{\ce}[1]{\lceil #1\rceil}
+\newcommand{\lean}[1]{{\small\ttfamily\begingroup\def\_{\char`\_\allowbreak}#1\endgroup}}
+\newcommand{\tl}[1]{{\ttfamily\begingroup\def\_{\char`\_\allowbreak}\def\.{.\allowbreak}#1\endgroup}}
+\newcommand{\para}[1]{\smallskip\noindent\textbf{#1}\quad}
+\newcommand{\RR}{\raggedright\arraybackslash}
+\makeatletter\newcommand{\tabinput}[1]{\@@input #1 }\makeatother
+\newcommand{\rpart}[1]{\par\smallskip\noindent\emph{#1}\ }
+\newenvironment{leanbox}{\par\smallskip\noindent\begin{minipage}{\linewidth}\hrule height .3pt
+  \vskip3pt\fontsize{6.6}{8.0}\selectfont\ttfamily\raggedright\parindent=0pt
+  \hyphenpenalty=10000\relax\noindent\ignorespaces}
+  {\par\vskip3pt\hrule height .3pt\end{minipage}\par\smallskip}
+\input{allocation-theorems}
+\input{axioms}
+
+\begin{document}
+
+\twocolumn[{%
+\begin{center}
+{\LARGE\bfseries Randomized Integer Allocations and\\[0.25ex] Minimax Part-Count Variation\par}
+\vspace{1.6ex}
+{\large Ember Arlynx\par}
+\vspace{0.3ex}
+{\small \texttt{ember@ember.software} \quad$\cdot$\quad ORCID 0009-0002-3750-9516\par}
+\vspace{0.2ex}
+{\small 26 December 2026 \quad$\cdot$\quad \emph{IACR AI Policy: Predominantly AI-generated work}\par}
+\end{center}
+\vspace{0.6ex}
+{\small\noindent\textbf{Abstract.}\quad
+\input{abstract}\par}
+\vspace{2.5ex}
+}]
+
+\section{Introduction}\label{sec:intro}
+
+A payer holds a budget of $B$ units and has to cut it into indivisible parts before learning who is owed what.
+Afterwards a \emph{demand vector} arrives, one non-negative integer amount for each of $r$ recipients, with the
+amounts summing to $B$, and the payer hands every part whole to one recipient so that each receives exactly its
+amount. Coins of fixed denomination in an electronic-cash wallet~\cite{chaum1983blind,okamoto1992universal} and
+stock that is packed before the orders are known~\cite{jones2019generating} have this form. Which multisets of
+parts can pay every demand vector, and how few parts suffice, is
+known~\cite{pattshamir2000exact,jones2019generating}.
+
+This paper is about what a recipient learns from the parts it is handed. Take $r = 3$ recipients and $B = 4$.
+Four parts of one unit pay every demand vector, and so do the three parts $\{2, 1, 1\}$. With units, a recipient
+owed $v$ receives $v$ parts whatever the others are owed. With $\{2, 1, 1\}$ this fails. At the demand vector
+$(2, 1, 1)$ the two recipients owed~1 take the two units, so the recipient owed~2 receives the part of size two,
+which is one part. At $(2, 2, 0)$ only one of the two recipients owed~2 can have that part, and the other receives
+the two units, which is two parts. A recipient who is owed~2 and counts two parts therefore knows that the demand
+vector is not $(2, 1, 1)$. The payer can randomize. If a fair coin decides at $(2, 2, 0)$, a recipient owed~2
+expects $3/2$ parts there and one part at $(2, 1, 1)$. The difference of $1/2$ cannot be lowered by any way of
+assigning three parts (Section~\ref{sec:lower}).
+
+Two quantities are traded against each other. The \emph{compression} $d = B - m$ of a multiset of $m$ parts is
+the number of parts that it saves against $B$ units. The \emph{variation} of a randomized way of assigning the
+parts is the largest difference, over a recipient and two demand vectors in which that recipient is owed the same
+amount, between the expected numbers of parts that it receives; a stronger form replaces the difference of
+expectations by the 1-Wasserstein distance between the two laws of the number of parts. The randomization may be
+chosen separately for every demand vector. We ask for the least variation that a multiset of compression $d$ can
+have, and answer as follows.
+\begin{itemize}
+\item \emph{A lower bound for every multiset.} For $r \ge 3$ recipients and $B > r$, every multiset of $B - d$
+  parts that pays every demand vector, with parts of any sizes, and every randomized assignment have variation at
+  least $d / (2\ce{(B-r)/(r-2)})$ (Section~\ref{sec:lower}).
+\item \emph{A matching construction.} If $r - 2$ divides $B - r$ and $2d \le B - r$, the bound is attained by $d$
+  parts of size two and $B - 2d$ parts of size one. Each recipient's expected number of twos is kept in an
+  interval that depends on its own amount alone, and one uniform random number per demand vector turns the
+  expectations into an assignment. The 1-Wasserstein distance attains the same value
+  (Section~\ref{sec:upper}). A second family, even $r$ with $r - 2$ dividing $B - r + 1$, is settled by the same
+  construction with other intervals (Section~\ref{sec:beyond}).
+\item \emph{Limits of both.} For $r = 5$ and $B = 9$ the optimum is $2d/7$, above the bound $d/4$. For $r = 3$,
+  $B = 10$ and $d = 4$, twos and ones cannot go below $1/2$, and the multiset $\{3, 2, 2, 1, 1, 1\}$ attains
+  $2/7$ (Section~\ref{sec:beyond}).
+\end{itemize}
+For three recipients the first family is every $B \ge 4$, and the optimum is $d/(2(B-3))$ whenever
+$2d \le B - 3$: with a budget of seven, saving one part costs a variation of $1/8$ and saving two costs $1/4$.
+The statements of Sections~\ref{sec:lower} to~\ref{sec:beyond} are machine-checked in Lean~4~\cite{demoura2021lean4};
+Section~\ref{sec:proved} lists them with their assumptions and scope, and Appendix~\ref{app:lp} gives the optimum
+for every admissible $d$ up to $B = 13$, computed by exact linear programming.
+
+\section{Model and minimax objective}\label{sec:model}
+
+\para{Parts, demand vectors, assignments.} Fix the number $r$ of recipients and the budget $B$. A multiset $P$ of
+$m$ positive integers with sum $B$ is a multiset of \emph{parts}, and $d = B - m$ is its compression. A demand
+vector is an $x = (x_1, \dots, x_r) \in \N^r$ with $x_1 + \dots + x_r = B$, and $\X$ is the set of all of them. An
+\emph{assignment} gives every part of $P$ to one recipient. It \emph{pays} $x$ if the parts given to recipient $i$
+sum to $x_i$, for every $i$. We call $P$ \emph{generating} if every demand vector is paid by some assignment, the
+term of Jones and Carlsson~\cite{jones2019generating}; for $r = 2$ these are the complete partitions of
+Park~\cite{park1998complete}.
+
+\para{Generating multisets are known.} Write the parts in increasing order, $p_1 \le \dots \le p_m$. Then $P$ is
+generating for $r$ recipients if and only if
+\begin{equation}\label{eq:criterion}
+  (r - 1)\,(p_j - 1) \;\le\; p_1 + \dots + p_{j-1} \qquad\text{for every } j,
+\end{equation}
+which is the characterization of Patt-Shamir, Tsiounis and Frankel~\cite{pattshamir2000exact} for $r - 1$ exact
+payments from a set of coins, the last recipient taking what remains. We use two consequences. A generating
+multiset with a part larger than one has at least $r - 1$ parts of size one. And $d$ parts of size two with
+$B - 2d$ of size one are generating exactly when $2d \le B - r + 1$. In the example, $\{2, 1, 1\}$ satisfies
+\eqref{eq:criterion} for $r = 3$ because $2 \cdot (2 - 1) \le 1 + 1$, and no multiset of two parts does.
+
+If $B \le r$, the demand vector with $B$ ones is paid by units only, so $d = 0$. If $r = 2$, a recipient's amount
+determines the demand vector and there is nothing to compare. From here on $r \ge 3$ and $B > r$, and we abbreviate
+\[
+  n \;=\; \left\lceil \frac{B - r}{r - 2} \right\rceil .
+\]
+
+\para{Allocation rules and the recipient's observation.} An \emph{allocation rule} $\rho$ for $P$ gives, for every
+demand vector $x$, a probability law $\rho_x$ on the assignments that pay $x$. Nothing relates $\rho_x$ to
+$\rho_{x'}$ for $x \ne x'$: the payer sees the whole demand vector before choosing. Under $\rho_x$ the
+\emph{part count} $C_i$, the number of parts given to recipient $i$, is a random variable. Recipient $i$ observes
+its amount $x_i$ and its part count $C_i$.
+
+\para{Variation.} Write $x \sim_i x'$ if $x_i = x'_i$. The \emph{variation in mean} of $\rho$ is
+\[
+  \eps(\rho) \;=\; \max_{i}\ \max_{x \sim_i x'}\ \bigl|\E_x C_i - \E_{x'} C_i\bigr| ,
+\]
+where $\E_x$ is the expectation under $\rho_x$. The \emph{variation in 1-Wasserstein distance}, $\eps_W(\rho)$, is
+the same maximum of $W_1(\mu, \mu')$ for the laws $\mu$ and $\mu'$ of $C_i$ under $\rho_x$ and $\rho_{x'}$, where
+$W_1(\mu, \mu')$ is the least value of $\E|X - X'|$ over all pairs of random variables with $X$ distributed as
+$\mu$ and $X'$ as $\mu'$~\cite{villani2009optimal}. Every such pair has $|\E X - \E X'| \le \E|X - X'|$, so
+\begin{equation}\label{eq:meanw}
+  \eps(\rho) \;\le\; \eps_W(\rho).
+\end{equation}
+Lower bounds are therefore stated for $\eps$ and constructions for $\eps_W$. For integer-valued $X$ and $X'$ also
+$\Pr[X \ne X'] \le \E|X - X'|$, so $\eps_W(\rho)$ bounds the total variation distance between the two laws of the
+count as well. The optimum $\eps^*(B, r, d)$ is the least $\eps(\rho)$ over all generating multisets $P$ of $B - d$
+parts and all allocation rules $\rho$ for $P$, and $\eps^*_W(B, r, d)$ is the least $\eps_W(\rho)$.
+
+\para{Savings.} The quantity to follow is the \emph{saving} $S_i = x_i - C_i$ of recipient $i$: a part of size $p$
+contributes $p - 1$ to the saving of whoever receives it. Three facts hold for every multiset of positive parts
+and every assignment that pays $x$.
+\begin{enumerate}[label=(S\arabic*),leftmargin=2.4em]
+\item\label{s:sum} $S_i \ge 0$ for every $i$, and $S_1 + \dots + S_r = B - m = d$.
+\item\label{s:small} If $x_i \le 1$ then $S_i = 0$: amount~0 is paid by no part and amount~1 by one unit.
+\item\label{s:same} If $x \sim_i x'$ then $\E_x C_i - \E_{x'} C_i = \E_{x'} S_i - \E_x S_i$.
+\end{enumerate}
+For twos and ones, $S_i$ is the number of twos that recipient $i$ receives, and the sizes of its parts are
+determined by $x_i$ and $C_i$; the count is then everything that the recipient sees of the assignment.
+
+\begin{figure*}[t]
+\centering
+\input{figures/chain}
+\caption{The chain of Section~\ref{sec:lower} for $r = 3$ and $B = 7$. Each point is a demand vector, drawn at the
+height of the first recipient's expected saving under the rule of Section~\ref{sec:upper} for $d = 2$. A solid
+segment joins two vectors with the same first amount. A dashed segment joins two vectors with the same last
+amount; there the first recipient's saving moves by exactly what the last recipient's does, because the middle
+recipient is owed 0 or 1 and saves nothing. The two grey segments are free: a recipient owed~1 saves nothing. The
+saving rises by $d = 2$ over the eight black segments, so one of them rises by at least $1/4$.}\label{fig:chain}
+\end{figure*}
+
+\para{The example for the next two sections.} Let $r = 3$, $B = 7$ and $P = \{2, 2, 1, 1, 1\}$, so $m = 5$,
+$d = 2$ and $n = 4$. The demand vector $(2, 2, 3)$ is paid by giving one two to the first recipient and the other
+two with one unit to the third, which leaves two units for the second. The part counts are $(1, 2, 2)$ and the
+savings $(1, 0, 1)$. Giving the first two to the second recipient instead exchanges the roles of the first two
+recipients. An allocation rule chooses a probability for each.
+
+\section{Lower bound by demand-chain telescoping}\label{sec:lower}
+
+This section shows that no multiset of compression $d$ and no allocation rule can keep the variation below $d$
+divided by twice the number $n$ of steps in which units can be passed from one recipient to another.
+
+\para{Why the count must vary.} By~\ref{s:small}, a recipient owed 0 or 1 saves nothing. In a demand vector in
+which all recipients but the first and the last are owed 0 or 1, these two therefore share the whole compression:
+$S_1 + S_r = d$ by~\ref{s:sum}, and whatever one of them gains the other loses. If the first is owed~1 it saves
+nothing and the last saves $d$; if the last is owed~1 it is the other way round. Units can be moved from the last
+recipient to the first by way of the $r - 2$ recipients in between, a few at a time, in such a way that each move
+keeps the amount of one of the two fixed. The first recipient's expected saving has to rise from $0$ to $d$ along
+these moves, and a move that keeps a recipient's amount fixed changes that recipient's expected saving by at most
+the variation. Counting the moves gives the bound: every allocation rule $\rho$ for a generating multiset of
+compression $d$ satisfies
+\begin{equation}\label{eq:lower}
+  \eps(\rho) \;\ge\; \frac{d}{2n} \;=\; \frac{d}{2\,\ce{(B-r)/(r-2)}} .
+\end{equation}
+
+\para{The chain.} For $1 \le a \le B - 1$ let $A_a = (a, 0, \dots, 0, B - a)$, and for $1 \le s \le r - 2$ with
+$a + s \le B - 1$ let
+\[
+  M_a^s \;=\; (a,\ \underbrace{1, \dots, 1}_{s},\ \underbrace{0, \dots, 0}_{r-2-s},\ B - a - s).
+\]
+All of these are demand vectors, and in each of them the $r - 2$ middle amounts are at most~1. Fix a generating
+multiset of compression $d$ and an allocation rule $\rho$, put $\eps = \eps(\rho)$, and write $e(x) = \E_x S_1$.
+By \ref{s:sum} and \ref{s:small},
+\begin{equation}\label{eq:share}
+  e(x) + \E_x S_r = d \qquad\text{for } x = A_a \text{ and } x = M_a^s .
+\end{equation}
+A \emph{step} from $a$ to $a + s$ consists of two comparisons.
+\begin{enumerate}[label=(\roman*),leftmargin=2.2em]
+\item $A_a \sim_1 M_a^s$, both having first amount $a$. By~\ref{s:same}, $e(M_a^s) \le e(A_a) + \eps$.
+\item $M_a^s \sim_r A_{a+s}$, both having last amount $B - a - s$. By~\ref{s:same} the expected saving of the last
+  recipient differs by at most $\eps$ between them, and by~\eqref{eq:share} so does that of the first:
+  $e(A_{a+s}) \le e(M_a^s) + \eps$.
+\end{enumerate}
+A step thus raises $e$ by at most $2\eps$. Two comparisons are free. If $a = 1$, the first recipient is owed~1
+in both vectors of~(i), so $e(M_1^s) = e(A_1) = 0$. If $a + s = B - 1$, the last recipient is owed~1 in both
+vectors of~(ii), so $e(A_{B-1}) = e(M_a^s) = d$ by~\eqref{eq:share}. Now go from $a = 1$ to $a = B - 1$ in steps of
+at most $r - 2$. The least number of steps is $\ce{(B - 2)/(r - 2)} = n + 1$, which is at least two because
+$B > r$, so the first and the last step are different steps and each has one free comparison. Summing,
+\[
+  d \;=\; e(A_{B-1}) - e(A_1) \;\le\; \bigl(2(n + 1) - 2\bigr)\,\eps \;=\; 2n\,\eps .
+\]
+
+\begin{figure*}[t]
+\centering
+\input{figures/rounding}
+\caption{The construction for $r = 3$. (a)~Target intervals for $B = 7$ and $d = 2$: a recipient owed $v$ receives
+an expected number of twos between $L(v)$ and $U(v)$. (b)~Cyclic-offset rounding. The targets of a demand vector
+are laid end to end on $(0, d]$, and a recipient receives one two for each point of the grid $\{j - V\}$ in its
+interval. Two offsets are shown, for the demand vectors $(2,2,3)$ and $(2,0,5)$. The first recipient's number of
+twos differs between the two vectors exactly when a grid point falls in the hatched interval, which has length
+$1/4$. (c)~The optimum $\eps^*(B, 3, d)$ for $4 \le B \le 13$ and every $d \ge 1$ for which a generating multiset
+exists. White: twos and ones attain $d/(2(B-3))$ (Results~\ref{res:first} and~\ref{res:three}). Light grey:
+$d/(2(B-3))$ is attained, and only by a multiset with a part of size three. Dark grey: the optimum is $1/2$, above
+$d/(2(B-3))$. Grey cells other than $(B, d) = (10, 4)$ are computed (Appendix~\ref{app:lp}).}\label{fig:rounding}
+\end{figure*}
+
+\para{The example.} For $r = 3$ every step has $s = 1$, and for $B = 7$ the chain is
+$(1,0,6)$, $(1,1,5)$, $(2,0,5)$, $(2,1,4)$, \dots, $(5,1,1)$, $(6,0,1)$: five steps and ten comparisons, of which
+the first and the last are free (Figure~\ref{fig:chain}). For $\{2, 2, 1, 1, 1\}$ the bound reads $2 \le 8\eps$,
+so $\eps \ge 1/4$. For $B = 4$ the chain is $(1,0,3)$, $(1,1,2)$, $(2,0,2)$, $(2,1,1)$, $(3,0,1)$, and each of
+its two comparisons that cost is the comparison of the introduction: a recipient owed~2, once beside another
+recipient owed~2 and once beside two recipients owed~1.
+
+\para{What the argument uses.} It uses \ref{s:sum} to \ref{s:same} and nothing else about the multiset, so parts
+of size three or more do not help against it. It compares the counts of two recipients only, on $2n$ pairs of
+demand vectors. By~\eqref{eq:meanw} the same bound holds for $\eps_W$. And $\eps(\rho) = 0$ forces $d = 0$: the
+expected part count is a function of the amount only when every part is a unit.
+
+\section{Attaining the bound by cyclic-offset rounding}\label{sec:upper}
+
+This section reads off from the chain what a rule that meets the bound has to do, and constructs such a rule
+from parts of sizes two and one whenever $2d \le B - r$.
+
+\para{What equality in the chain asks for.} Suppose a rule attains~\eqref{eq:lower} and $r - 2$ divides $B - r$.
+Then all steps have size $r - 2$, every comparison of the chain that is not free is tight, and $e$ rises by
+exactly $\eps = d(r-2)/(2(B-r))$ at each. Starting from $e(M_1^{r-2}) = 0$ and adding $2\eps$ per step, the
+amounts $a$ that the chain visits have
+\[
+  e(M_a^{r-2}) = \frac{d\,(a - 1)}{B - r}, \qquad e(A_a) = \frac{d\,(a - r/2)}{B - r},
+\]
+the second for $1 < a < B - 1$, being the first less $\eps$; at the two ends $e(A_1) = 0$ and $e(A_{B-1}) = d$.
+Both formulas are shares in proportion. In $M_a^{r-2}$ every recipient is owed at
+least one, the amounts above one sum to $B - r$, and a recipient saves $d/(B-r)$ for each unit above one. In
+$A_a$ two recipients are owed something, the amounts above $r/2$ sum to $B - r$, and a recipient saves $d/(B - r)$
+for each unit above $r/2$. A demand vector with some zero amounts lies between these two cases, and the chain
+says nothing about amounts that it does not visit. The construction therefore extends both formulas to lines in
+every amount $v$, cuts them off at $0$ and at $d$, and lets the expected saving of a recipient owed $v$ lie
+anywhere between the two lines. Their vertical distance, $d(r-2)/(2(B-r))$, is the variation that it concedes: if
+$2d \le B - r$, there is an allocation rule $\rho$ for $d$ twos and $B - 2d$ ones with
+\begin{equation}\label{eq:upper}
+  \eps_W(\rho) \;\le\; \frac{d\,(r - 2)}{2\,(B - r)} .
+\end{equation}
+When $r - 2$ divides $B - r$, the right-hand side equals $d/(2n)$, and with~\eqref{eq:lower}
+and~\eqref{eq:meanw} this gives $\eps^*(B, r, d) = \eps^*_W(B, r, d) = d(r-2)/(2(B-r))$.
+
+\para{Why twos.} With $d$ twos and $B - 2d$ ones the saving of a recipient is its number of twos. An integer
+vector $z = (z_1, \dots, z_r)$ is the vector of savings of an assignment that pays $x$ exactly when
+\begin{equation}\label{eq:box}
+  z_1 + \dots + z_r = d \qquad\text{and}\qquad 0 \le z_i \le \fl{x_i/2} \ \text{ for every } i ,
+\end{equation}
+because recipient $i$ then takes $x_i - 2z_i$ ones and these sum to $B - 2d$. An allocation rule is a law on the
+integer points of~\eqref{eq:box} for every $x$, and the part count is $C_i = x_i - z_i$.
+
+\para{Step 1: target intervals.} Write $\clip{u} = \min(1, \max(0, u))$ and define, for an amount $v \ge 0$,
+\[
+  U(v) = d\,\clip{\frac{v - 1}{B - r}}, \qquad L(v) = d\,\clip{\frac{v - r/2}{B - r}} .
+\]
+Clipping is monotone and does not increase distances, so $0 \le U(v) - L(v) \le d(r-2)/(2(B-r))$. We claim that
+every demand vector $x$ has \emph{targets} $y = (y_1, \dots, y_r)$ with
+\begin{enumerate}[label=(T\arabic*),leftmargin=2.4em]
+\item\label{t:int} $L(x_i) \le y_i \le U(x_i)$ for every $i$,
+\item\label{t:sum} $y_1 + \dots + y_r = d$,
+\item\label{t:cap} $y_i \le \fl{x_i/2}$ for every $i$.
+\end{enumerate}
+\emph{The upper ends sum to at least $d$.} If some $x_i - 1 \ge B - r$ then $U(x_i) = d$. Otherwise no clipping
+from above occurs, and the amounts above one sum to $B$ minus the number of positive amounts, which is at least
+$B - r$. \emph{The lower ends sum to at most $d$.} If at most one lower end is positive, this holds because no end
+exceeds $d$. If $h \ge 2$ amounts exceed $r/2$, their excesses sum to at most $B - h\,r/2 \le B - r$. \emph{Each upper end is within
+capacity.} $U(0) = 0$, and for $v \ge 1$ we have $U(v) \le d(v-1)/(B-r) \le (v-1)/2 \le \fl{v/2}$ if
+$v - 1 \le B - r$, and $U(v) = d \le (B-r)/2 \le (v-1)/2$ otherwise; this is where $2d \le B - r$ is used. Starting
+from $y_i = L(x_i)$ and raising the coordinates in the order of the indices, each up to $U(x_i)$, until the sum
+is $d$ gives targets $y(x)$ that satisfy \ref{t:int} to \ref{t:cap}.
+
+In the example, $U(v) = (v-1)/2$ and $L(v) = (2v-3)/4$, clipped to $[0, 2]$:
+\begin{center}
+\small\setlength{\tabcolsep}{4.2pt}
+\begin{tabular}{@{}l*{8}{c}@{}}
+\toprule
+$v$    & 0 & 1 & 2 & 3 & 4 & 5 & 6 & 7 \\
+\midrule
+$L(v)$ & 0 & 0 & $1/4$ & $3/4$ & $5/4$ & $7/4$ & 2 & 2 \\
+$U(v)$ & 0 & 0 & $1/2$ & 1 & $3/2$ & 2 & 2 & 2 \\
+\bottomrule
+\end{tabular}
+\end{center}
+The demand vector $(2, 2, 3)$ has upper ends $1/2 + 1/2 + 1 = 2$, so its targets are $(1/2, 1/2, 1)$. The demand
+vector $(2, 0, 5)$ has lower ends $1/4 + 0 + 7/4 = 2$, so its targets are $(1/4, 0, 7/4)$. For three recipients
+every demand vector is of one of these two kinds, and the targets are determined
+(Figure~\ref{fig:rounding}(a)).
+
+\para{Step 2: one uniform offset.} Targets are expectations, and \eqref{eq:box} asks for integers that sum to $d$
+exactly. Systematic sampling~\cite{madow1949systematic} provides them. Let $P_i = y_1 + \dots + y_i$ be the
+partial sums, with $P_0 = 0$ and $P_r = d$, draw one number $V$ uniformly from $[0, 1)$, and give recipient $i$
+\begin{equation}\label{eq:round}
+  Z_i \;=\; \fl{P_i + V} - \fl{P_{i-1} + V}
+\end{equation}
+twos. In words: cut the segment $(0, d]$ into consecutive intervals of lengths $y_1, \dots, y_r$, lay over it the
+grid of points $j - V$ for integers $j$, which has unit spacing and a uniformly random offset, and count the grid
+points in each interval (Figure~\ref{fig:rounding}(b)). Four properties follow.
+\begin{enumerate}[label=(R\arabic*),leftmargin=2.4em]
+\item\label{r:sum} The sum telescopes: $Z_1 + \dots + Z_r = \fl{d + V} - \fl{V} = d$.
+\item\label{r:cap} An interval of length $y_i$ contains $\fl{y_i}$ or $\ce{y_i}$ grid points. Hence
+  $0 \le Z_i \le \ce{y_i} \le \fl{x_i/2}$ by~\ref{t:cap}, the capacity being an integer, and $Z$
+  satisfies~\eqref{eq:box}.
+\item\label{r:law} The offset of the grid against the left end of the $i$th interval is uniform, whatever the
+  earlier targets are. So $Z_i$ is distributed as $\fl{y_i + V}$: it equals $\fl{y_i} + 1$ with probability
+  $y_i - \fl{y_i}$ and $\fl{y_i}$ otherwise, and $\E Z_i = y_i$. We write $\tau(y_i)$ for this two-point law.
+\item\label{r:w1} For $y \le y'$ we have $\fl{y + V} \le \fl{y' + V}$ for every $V$. This pair of random variables
+  has laws $\tau(y)$ and $\tau(y')$ and expected distance $y' - y$, and no pair has less than the difference of
+  the means. Hence $W_1(\tau(y), \tau(y')) = |y - y'|$.
+\end{enumerate}
+By \ref{r:sum} and \ref{r:cap} this is an allocation rule. By \ref{r:law} the part count of recipient $i$ at $x$
+is $x_i$ minus a variable of law $\tau(y_i(x))$. By \ref{r:w1} and \ref{t:int}, two demand vectors $x \sim_i x'$
+give laws of $C_i$ at distance $|y_i(x) - y_i(x')| \le U(x_i) - L(x_i)$, which proves~\eqref{eq:upper}. The targets
+here are multiples of $1/D$ for $D = 2(B - r)$, and then $V$ may be drawn uniformly from the $D$ multiples of
+$1/D$ in $[0, 1)$ without changing any of \ref{r:sum} to \ref{r:w1}: the rule needs one uniform integer below
+$2(B - r)$ for each demand vector.
+
+\para{The example, concluded.} At $(2, 2, 3)$ the partial sums are $1/2$, $1$ and $2$. For $V < 1/2$ the twos go to
+the second and third recipients, and for $V \ge 1/2$ to the first and third: the two assignments of
+Section~\ref{sec:model}, with probability $1/2$ each. At $(2, 0, 5)$ the partial sums are $1/4$, $1/4$ and $2$, and
+the first recipient receives a two only for $V \ge 3/4$. A first recipient owed~2 thus counts one part with
+probability $1/2$ at $(2, 2, 3)$ and with probability $1/4$ at $(2, 0, 5)$, and two parts otherwise. The laws are
+at distance $1/4$, which is $U(2) - L(2)$ and the optimum for $B = 7$, $d = 2$. The rule of the introduction is the
+same construction for $B = 4$ with the interval $[1/2, 1]$ at every amount $v \ge 2$.
+
+\section{Non-divisible budgets and higher compression}\label{sec:beyond}
+
+The construction used the divisibility of $B - r$ by $r - 2$ only to meet the lower bound, and $2d \le B - r$ only
+for the capacity~\ref{t:cap}. This section removes each hypothesis in turn and finds that neither removal is
+free.
+
+\begin{table*}[t]
+\caption{Formal results, their status, their Lean~4 declarations, and the form of the Lean statement. MC:
+machine-checked. Axioms: $\emptyset$ none; P \texttt{propext}; C \texttt{Classical.choice}; Q \texttt{Quot.sound}.
+Declarations are in the namespace \texttt{Coordination.Denominations.Minimax}, except those of the last MC row,
+which are in \texttt{Coordination.Denominations}.}\label{tab:status}
+\footnotesize\setlength{\tabcolsep}{4pt}
+\begin{tabularx}{\textwidth}{@{}r>{\RR}p{3.3cm}>{\RR}p{1.1cm}>{\RR}p{4.6cm}l>{\RR}X@{}}
+\toprule
+ & Result & Status & Declarations & Axioms & The Lean statement \\
+\midrule
+\ref{res:lower} & Lower bound for every multiset and rule & MC &
+  \tl{lower\_short}, \tl{lower\_divisible}, \tl{lower\_succ}, \tl{zero\_iff} & \AxLower &
+  For a rule with $N$ equally likely assignments per demand vector and variation $\delta/N$:
+  $N d \le 2 n \delta$, with $n$ written in natural-number division \\
+\addlinespace[2pt]
+\ref{res:round} & Cyclic-offset rounding; two-point laws and their $W_1$ & MC &
+  \tl{sample\_spec}, \tl{cyclic\_grid}, \tl{cyclic\_mean}, \tl{GridLaw\.distance}, \tl{cyclic\_upper} & \AxRound &
+  Targets are numerators over $D$; the offset ranges over $0, \dots, D-1$; $W_1$ is a least cost over couplings
+  with rational weights \\
+\addlinespace[2pt]
+\ref{res:first} & First family: optimum $d(r-2)/(2(B-r))$ & MC &
+  \tl{linearTargets}, \tl{linear\_upper}, \tl{exact\_divisible} & \AxFirst &
+  \tl{Exact B r d w D}: both optima equal $w/D$. Divisibility is stated as $r - 2 \mid B - 2$ \\
+\addlinespace[2pt]
+\ref{res:second} & Second family: optimum $d(r-2)/(2(B-r+1))$ & MC &
+  \tl{parityTargets}, \tl{parity\_upper}, \tl{exact\_even}, \tl{four\_recipients} & \AxSecond &
+  As for Result~\ref{res:first}; parity of $B$ follows from the divisibility \\
+\addlinespace[2pt]
+\ref{res:nine} & $r = 5$, $B = 9$: optimum $2d/7$ & MC &
+  \tl{lower\_nine}, \tl{nineTargets}, \tl{exact\_nine} & \AxNine &
+  \tl{Exact 9 5 d (4*d) 14} for $d \le 2$ \\
+\addlinespace[2pt]
+\ref{res:three} & Twos and ones at their limit; size three at $B = 10$; $B = 4$ & MC &
+  \tl{twos\_boundary}, \tl{twos\_lower}, \tl{tenLaw}, \tl{ten\_transport}, \tl{exact\_ten}, \tl{separation},
+  \tl{four\_units} & \AxThree &
+  (a)~$N \le 2\delta$ for every rule on \tl{parts B d} with $2d = B - r + 1$; (b)~\tl{Exact 10 3 4 2 7} and
+  \tl{twos\_lower}; (c)~\tl{Exact 4 3 1 1 2} \\
+\addlinespace[2pt]
+ & Generating multisets, \eqref{eq:criterion} (known~\cite{pattshamir2000exact}) & MC &
+  \tl{criterion}, \tl{check\_iff}, \tl{sharp} & \AxKnown &
+  $n + 1$ recipients; the multiset is a list, sorted by the checker \\
+\addlinespace[2pt]
+ & Optima of Table~\ref{tab:lp} outside the results & computed &
+  \texttt{alloc\_lp.py} & & Exact rational linear programs with checked dual certificates
+  (Appendix~\ref{app:lp}) \\
+\bottomrule
+\end{tabularx}
+\end{table*}
+
+\para{A second family: even $r$.} If $r - 2$ does not divide $B - r$, the bounds \eqref{eq:lower} and
+\eqref{eq:upper} differ; for $r = 4$, $B = 7$ and $d = 1$ they are $1/4$ and $1/3$. For even $r$ and odd $B$ the
+lower one is right when $r - 2$ divides $B - r + 1$. The intervals change. Let $c(v) = \fl{v/2}$ be the capacity
+of an amount and $H = (B - r + 1)/2$, an integer. Among $r$ amounts with an odd sum the number of odd ones is odd,
+hence between $1$ and $r - 1$, and therefore
+\[
+  H \;\le\; c(x_1) + \dots + c(x_r) \;\le\; H + \frac{r - 2}{2} .
+\]
+The total capacity is at least $H$ and exceeds it by at most $(r-2)/2$. Accordingly put
+\[
+  U(v) = d\,\clip{\frac{c(v)}{H}}, \qquad L(v) = d\,\clip{\frac{c(v) - (r-2)/4}{H}} .
+\]
+For $d \le H$, that is $2d \le B - r + 1$, the three checks of Step~1 go through in the same way: the upper ends
+sum to at least $d$ because the capacities sum to at least $H$; two or more positive lower ends sum to at most
+$d\,(H + (r-2)/2 - 2(r-2)/4)/H = d$; and $U(v) \le d\,c(v)/H \le c(v)$. Step~2 is unchanged, with $D = 4H$. The
+resulting rule on $d$ twos and $B - 2d$ ones has
+\begin{equation}\label{eq:upper2}
+  \eps_W(\rho) \;\le\; \frac{d\,(r-2)}{4H} \;=\; \frac{d\,(r-2)}{2\,(B - r + 1)} ,
+\end{equation}
+and when $r - 2$ divides $B - r + 1$ this is $d/(2n)$. For four recipients and every odd $B \ge 5$ the optimum is
+therefore $d/(B - 3)$ for all $d$ with $2d \le B - 3$; at $B = 7$, $d = 1$ it is $1/4$.
+
+\para{The chain bound is not always attained.} For $r = 5$ and $B = 9$ the bound~\eqref{eq:lower} is $d/4$, and
+the optimum is $2d/7$. The chain lets two recipients share the compression; here three do. Let $\rho$ be a rule
+with variation $\eps$ in mean. At $(1, 1, 5, 1, 1)$ the third recipient saves $d$. At $(4, 0, 5, 0, 0)$ it
+therefore saves at least $d - \eps$, and the first at most $\eps$. At $(4, 2, 1, 1, 1)$ the first then saves at
+most $2\eps$, and the second, which shares $d$ with it, at least $d - 2\eps$. At $(2, 2, 5, 0, 0)$ the second
+saves at least $d - 3\eps$ by this, the first at least $d - 3\eps$ by the same argument with the first two
+recipients exchanged, and the third at least $d - \eps$. The three savings sum to $d$, so $d \ge 3d - 7\eps$ and
+$\eps \ge 2d/7$. The construction of Section~\ref{sec:upper} attains this with the intervals
+$[\,d\,v/14,\ d\,(v+4)/14\,]$ for $v = 2, 3, 4$, $[\,5d/7,\ d\,]$ for $v \ge 5$ and $\{0\}$ for $v \le 1$, of
+width $2d/7$, for $d = 1$ and $d = 2$, which are all the compressions that $B = 9$ admits for five recipients.
+The checks of Step~1 are these. If some amount is at least~5, its upper end is $d$, its lower end is $5d/7$, and
+the other amounts sum to at most~4, so their lower ends sum to at most $4d/14$. Otherwise the lower ends sum to at
+most $9d/14$; and $h \ge 2$ amounts are at least~2, these sum to at least $4 + h$, and their upper ends sum to at
+least $d\,(4 + 5h)/14 \ge d$. The upper ends $6d/14$, $7d/14$ and $8d/14$ at $v = 2, 3, 4$ are within the
+capacities $1$, $1$ and $2$ because $d \le 2$. The same effect appears for $r = 5$, $B = 6$: the single two of $\{2, 1, 1, 1, 1\}$ goes to one of three recipients at
+$(2, 2, 2, 0, 0)$ and to the only candidate at $(2, 1, 1, 1, 1)$, so the variation is at least $2/3$ where
+\eqref{eq:lower} gives $1/2$.
+
+\para{Twos and ones at their limit.} By Section~\ref{sec:model}, twos and ones are generating up to
+$2d \le B - r + 1$, one step beyond $2d \le B - r$ when $B - r$ is odd. At that step, $2d = B - r + 1$, every
+allocation rule for them has $\eps(\rho) \ge 1/2$. Choose even $v, w \ge 2$ with $v + w = B - r + 3$ and the
+demand vector $(v, w, 0, 1, \dots, 1)$. Its capacities sum to $(v + w)/2 = d + 1$, so by~\eqref{eq:box} exactly one
+unit of capacity stays unused, and it is the first or the second recipient's: one of them, say the first, has
+expected saving at most $v/2 - 1/2$. In the demand vector $(v, 1, \dots, 1, B - r + 2 - v)$ the last amount is odd,
+the capacities sum to $d$, and every recipient saves its full capacity; the first saves $v/2$. The two vectors
+agree in the first amount. For $r = 3$ and $B = 4$ these are the vectors $(2, 2, 0)$ and $(2, 1, 1)$ of the
+introduction.
+
+\para{A part of size three does better.} For $r = 3$ the lower bound at the same step is
+$d/(2(B-3)) = (B-2)/(4(B-3))$, which is below $1/2$ for $B > 4$. For $B = 10$ and $d = 4$ it is $2/7$, and
+$\{3, 2, 2, 1, 1, 1\}$ attains it. The targets are those of Section~\ref{sec:upper} continued past the capacity
+of twos: a recipient owed $v$ has expected saving $4\clip{(v-1)/7}$ if every amount is positive and
+$4\clip{(v-3/2)/7}$ if some amount is zero. A recipient owed~3 then saves $8/7$ on average beside two positive amounts,
+which twos cannot give, since at most one two fits into three, and a part of size three can, since it saves two.
+Appendix~\ref{app:lp} lists, for each demand vector, seven assignments that realize these expectations with
+two-point laws when one of them is drawn uniformly, so that $\eps^*(10, 3, 4) = \eps^*_W(10, 3, 4) = 2/7$.
+
+\para{Three recipients, all compressions.} Figure~\ref{fig:rounding}(c) shows the optimum for $r = 3$ and
+$B \le 13$ at every compression. Up to $2d \le B - 3$ it is $d/(2(B-3))$ with twos and ones. One step further it
+is still $d/(2(B-3))$ for $B = 10$, $12$ and $13$, each time only with a part of size three, and it is $1/2$ for
+$B = 6$, $7$, $8$, $9$ and $11$; for $B = 4$ the two values coincide. At every larger compression, down to the fewest parts that are generating, it is
+exactly $1/2$. We do not have a closed form that covers these cases.
+
+\section{Formal results}\label{sec:proved}
+
+Table~\ref{tab:status} lists the results. Results~\ref{res:lower} to~\ref{res:three} are machine-checked in
+Lean~4 without Mathlib, in the modules \texttt{Coordination.Denominations*}, without \texttt{sorry}; the axioms of
+each are named in the table and are among the three of Lean's standard library (\texttt{propext},
+\texttt{Classical.choice}, \texttt{Quot.sound}). The machine-checked statements are about rules with rational
+probabilities, and the proofs of Sections~\ref{sec:lower} to~\ref{sec:beyond} are for all rules; no result is
+proved on paper only. The optima of Appendix~\ref{app:lp} outside the results are computed. Appendix~\ref{app:statements} reproduces the
+Lean statements, printed from the compiled modules. The last column of the table and the list at the end of this
+section state how the Lean statements differ from those given here.
+
+\begin{res}[lower bound]\label{res:lower}
+Let $r \ge 3$ and $B > r$, let $P$ be a multiset of $m$ positive integers with sum $B$, and let $\rho$ be an
+allocation rule for $P$. Then $\eps(\rho) \ge (B - m) / (2\ce{(B-r)/(r-2)})$, and $\eps_W(\rho)$ satisfies the same
+bound. In particular $\eps(\rho) = 0$ if and only if every part is one.
+\rpart{Assumes.} Nothing beyond the model of Section~\ref{sec:model}. The proof of Section~\ref{sec:lower} is for
+arbitrary laws $\rho_x$.
+\rpart{Does not cover.} Whether the bound is attained, which is Results~\ref{res:first} to~\ref{res:three}. A
+payer that may leave some demand vector unpaid, or pay it inexactly.
+\end{res}
+
+\begin{res}[cyclic-offset rounding]\label{res:round}
+Let $2d \le B$, and for every demand vector $x$ let $y(x)$ be multiples of $1/D$ that satisfy \ref{t:sum}
+and \ref{t:cap}. For every offset $V \in \{0, 1/D, \dots, (D-1)/D\}$, giving recipient $i$ the number $Z_i$ of
+twos in~\eqref{eq:round} and $x_i - 2Z_i$ ones is an assignment of $d$ twos and $B - 2d$ ones that pays $x$. Under
+a uniform offset, $x_i - C_i$ has the law $\tau(y_i(x))$, with mean $y_i(x)$. For $x \sim_i x'$ the laws of $C_i$
+are at 1-Wasserstein distance $|y_i(x) - y_i(x')|$, which is also the difference of their means.
+\rpart{Assumes.} Targets with a common denominator, which the constructions of this paper have.
+\rpart{Does not cover.} The joint law of the counts of several recipients: the $Z_i$ are dependent, and two
+recipients who compare their counts are outside the model.
+\end{res}
+
+\begin{res}[first family]\label{res:first}
+Let $r \ge 3$, $B > r$ and $2d \le B - r$. Targets that satisfy \ref{t:int} to \ref{t:cap} exist for every demand
+vector, and the rule of Result~\ref{res:round} for them has $\eps_W(\rho) \le d(r-2)/(2(B-r))$. If moreover
+$r - 2$ divides $B - r$, then $\eps^*(B, r, d) = \eps^*_W(B, r, d) = d(r-2)/(2(B-r))$.
+\rpart{Assumes.} Nothing further.
+\rpart{Does not cover.} The optimum when $r - 2$ does not divide $B - r$, where the upper bound stands and may
+not be sharp, or when $2d > B - r$.
+\end{res}
+
+\begin{res}[second family]\label{res:second}
+Let $r \ge 4$ be even, $B > r$ odd and $2d \le B - r + 1$. The rule of Result~\ref{res:round} for the intervals of
+Section~\ref{sec:beyond} has $\eps_W(\rho) \le d(r-2)/(2(B-r+1))$. If moreover $r - 2$ divides $B - r + 1$, then
+$\eps^*(B, r, d) = \eps^*_W(B, r, d) = d(r-2)/(2(B-r+1))$. For $r = 4$ and every odd $B \ge 5$ this is
+$d/(B-3)$.
+\rpart{Assumes.} Nothing further.
+\rpart{Does not cover.} Odd $r$ with $r - 2$ not dividing $B - r$; even $r$ with $r - 2$ dividing neither $B - r$
+nor $B - r + 1$.
+\end{res}
+
+\begin{res}[a case above the chain bound]\label{res:nine}
+For $r = 5$, $B = 9$ and $d \in \{1, 2\}$: $\eps^*(9, 5, d) = \eps^*_W(9, 5, d) = 2d/7$, while
+Result~\ref{res:lower} gives $d/4$.
+\rpart{Assumes.} Nothing further.
+\rpart{Does not cover.} Any other pair $(r, B)$. For $r = 5$, $B = 6$ the bound $2/3$ of
+Section~\ref{sec:beyond} is proved there and its attainment is computed.
+\end{res}
+
+\begin{res}[twos and ones at their limit; a part of size three]\label{res:three}
+(a)~Let $2d = B - r + 1$. Every allocation rule for $d$ twos and $B - 2d$ ones has
+$\eps(\rho) \ge 1/2$. (b)~For $r = 3$, $B = 10$ and $d = 4$: $\eps^*(10, 3, 4) = \eps^*_W(10, 3, 4) = 2/7$, attained
+by a rule for $\{3, 2, 2, 1, 1, 1\}$ with seven equally likely assignments for each demand vector, while every rule
+for $\{2, 2, 2, 2, 1, 1\}$ has $\eps(\rho) \ge 1/2$. (c)~For $r = 3$ and $B = 4$: $\eps^*(4, 3, 1) =
+\eps^*_W(4, 3, 1) = 1/2$.
+\rpart{Assumes.} Nothing further.
+\rpart{Does not cover.} That $\{3, 2, 2, 1, 1, 1\}$ is the only multiset of six parts attaining $2/7$, which is
+computed. The other grey cells of Figure~\ref{fig:rounding}(c), which are computed. Whether twos and ones attain
+$1/2$ in~(a): they do in~(c), and for $r = 5$, $B = 6$ they have variation $2/3$.
+\end{res}
+
+\para{What binds the Lean statements to these.}
+\begin{itemize}
+\item \emph{Multisets and assignments.} A multiset is a list of parts and an assignment is the list of the
+  recipients of the parts, in the same order; \lean{Route ds x i} says that the assignment \lean{i} of the parts
+  \lean{ds} pays \lean{x}. The lower bounds are for every list, hence for every order of the parts; the
+  constructions fix one order.
+\item \emph{Rules.} A rule is a list of $N$ assignments for every demand vector, each drawn with probability
+  $1/N$, repetitions allowed, with one $N$ for all demand vectors (\lean{Law ds r N}). Every rule with rational
+  probabilities has this form. The machine-checked lower bounds are for such rules, and the proofs of
+  Sections~\ref{sec:lower} and~\ref{sec:beyond} are for all rules.
+\item \emph{Variation in mean.} \lean{Budget p }$\delta$ states $N\,\E_x C_i \le N\,\E_{x'} C_i + \delta$ for all
+  $x \sim_i x'$, that is $\eps(\rho) \le \delta/N$.
+\item \emph{1-Wasserstein distance.} A coupling of two lists of $D$ counts is a list of pairs whose two
+  projections are, up to order, each list repeated $k$ times, for some $k \ge 1$; \lean{OptimalCost} says that
+  one coupling with $k = 1$ has the stated cost and that none, for any $k$, has less. Couplings with irrational
+  weights are not quantified over in Lean. They cannot have less either: the cost of every coupling is at least
+  the difference of the means, and the coupling by a common offset attains exactly that difference.
+\item \emph{Optimum.} \lean{Exact B r d w D} says that every rule of the above form for every list of $B - d$
+  positive parts with sum $B$ has $N w \le D \delta$, and that one rule with $D$ outcomes for one such list has
+  variation at most $w/D$ in 1-Wasserstein distance.
+\end{itemize}
+
+\section{Related work}\label{sec:related}
+
+\input{related}
+
+\section{Conclusion}\label{sec:conclusion}
+
+Cutting a budget into fewer parts than units makes a recipient's part count depend on what the others are owed,
+and randomization bounds the dependence without removing it. For $B - d$ parts the expected count has to vary by
+$d / (2\ce{(B-r)/(r-2)})$, and in two families of parameters twos and ones with one random offset achieve
+exactly this, for the whole law of the count in 1-Wasserstein distance. Three questions remain open. The first is
+the optimum for the remaining pairs $(r, B)$ at low compression, where the case $r = 5$, $B = 9$ shows that more
+than two recipients have to be played against each other. The second is the optimum beyond the reach of twos and
+ones: for three recipients it is $d/(2(B-3))$ at some compressions and $1/2$ at all others up to $B = 13$, and we
+know neither which compressions are of the first kind nor whether $1/2$ is the largest value for every $B$. The
+third is a richer observation: the model gives each recipient its own count, and two recipients who pool what
+they see observe a pair of counts whose joint law the construction does not control.
+
+{\bibliographystyle{abbrvunsrt}
+\bibliography{refs}}
+
+\appendix
+\input{appendix}
+
+\end{document}
