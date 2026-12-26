@@ -66,6 +66,7 @@ import hashlib
 import io
 import json
 import os
+import queue
 import random
 import re
 import shlex
@@ -1561,7 +1562,7 @@ def critical(*lanes):
 # ---------------------------------------------------------------------------------------------
 # The caller's side
 # ---------------------------------------------------------------------------------------------
-SSH = ["ssh", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4", "hbox"]
+SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4", "hbox"]
 
 
 BUS = Path.home() / ".dww-xbus"
@@ -1578,7 +1579,7 @@ if sys.platform == "darwin" and SECOND_AT.exists():     # who asks is on the Mac
     said_ = json.loads(SECOND_AT.read_text())
     for m_ in said_ if isinstance(said_, list) else [said_]:
         THERE[m_.get("name", "second")] = m_
-        HOSTS[m_.get("name", "second")] = ["ssh", "-o", "ConnectTimeout=6", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4", "-o", "LogLevel=ERROR", m_["ssh"], f"{m_['in']} python3 -I {m_['at']}/code/check.py"]
+        HOSTS[m_.get("name", "second")] = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4", "-o", "LogLevel=ERROR", m_["ssh"], f"{m_['in']} python3 -I {m_['at']}/code/check.py"]
 
 
 def ours(host):
@@ -1591,6 +1592,17 @@ def on(host, *args, **kw):
     if host not in HOSTS:
         sys.exit(f"check: there is no {host} machine: {SECOND_AT} would say where")
     return subprocess.run([*HOSTS[host][:-1], " ".join([HOSTS[host][-1], *args])], **kw)
+
+
+def tell(host, *args, **kw):
+    """The same for one that is to answer within a minute: its exit code, 255 when the machine does not."""
+    try:
+        rc = on(host, *args, timeout=60, **kw).returncode
+    except subprocess.TimeoutExpired:
+        rc = 255
+    if rc == 255:
+        print(f"check: {host} does not answer", file=sys.stderr, flush=True)
+    return rc
 
 
 def quote(line):
@@ -1644,27 +1656,48 @@ def choose(req):
     if not can:
         return "hbox"
     q = base64.b64encode(json.dumps({k: req[k] for k in ("do", "kind", "crate", "target", "args", "filters", "files", "cmd", "limit", "lane", "after")}).encode()).decode()
-    with cf.ThreadPoolExecutor(1 + len(can)) as ex:
-        def one(h):
-            try:
-                return json.loads(on(h, "_quote", q, capture_output=True, text=True, timeout=12).stdout)
-            except (subprocess.TimeoutExpired, ValueError):
-                return None
-        a, *bs = ex.map(one, ["hbox", *can])
+    got, came = {}, queue.Queue()
+
+    def one(h):
+        try:                                                  # no pipe for stderr: what a login goes through holds it open after the ssh is ended
+            came.put((h, json.loads(on(h, "_quote", q, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=12).stdout)))
+        except (subprocess.TimeoutExpired, ValueError):
+            came.put((h, None))
+    for h in ["hbox", *can]:                                  # daemons: the answer does not wait for a machine that is away
+        threading.Thread(target=one, args=(h,), daemon=True).start()
+    until, to = None, None
+    while len(got) <= len(can):
+        try:
+            h, b = came.get(timeout=None if until is None else max(0, until - time.time()))
+        except queue.Empty:
+            break
+        got[h] = b
+        to = placed(req, got)
+        if to and all(h in got for h in can):
+            break
+        until = until or (time.time() + 3 if to else None)    # the others may have an earlier turn, or this lane's line; a machine that is away has neither
+    to, wait = placed(req, got) or ("hbox", 0)
+    if wait > 600:                                            # better than a check here, and a script, which may build for half an hour, waits whatever it takes
+        print(f"check: about {round(wait / 60)} min of waiting for a script; `lb run --lane <you> -- '<command>'` (~/swarm/bin/lb) begins at once", flush=True)
+    return to
+
+
+def placed(req, got):
+    """The machine by the quotes that have come, and the wait there when it is a server of ours that hbox's quote does not change; None while it takes hbox's, which has not come."""
     # Of those that have room now or will soonest, one where this lane has asked the same before, and then the one with the fewest questions.
-    said = sorted((b["wait"], not b["mine"], b.get("busy", 0), h) for h, b in zip(can, bs, strict=True) if b and b["wait"] < 1e8)
-    if not said:
-        return "hbox"
-    wait, others, _, h = said[0]
-    if wait == 0 and (ours(h) or req.get("moving")):          # at once there, whatever place it has here
-        return h
-    if ours(h) and wait <= (7200 if req["do"] == "run" else 600) and not req.get("moving"):     # hbox is for what it alone can do: ten minutes of waiting there are
-        if wait > 600:                                        # better than a check here, and a script, which may build for half an hour, waits whatever it takes
-            print(f"check: about {round(wait / 60)} min of waiting for a script; `lb run --lane <you> -- '<command>'` (~/swarm/bin/lb) begins at once", flush=True)
-        return h
-    if req.get("moving") or a and a["mine"]:
-        return "hbox"
-    return h if not a or not others or (wait <= a["wait"] + 60 if ours(h) else a["wait"] > wait + 45) else "hbox"
+    said = sorted((b["wait"], not b["mine"], b.get("busy", 0), h) for h, b in got.items() if h != "hbox" and b and b["wait"] < 1e8)
+    if said:
+        wait, others, _, h = said[0]
+        if wait == 0 and (ours(h) or req.get("moving")):      # at once there, whatever place it has here
+            return h, 0
+        if ours(h) and wait <= (7200 if req["do"] == "run" else 600) and not req.get("moving"):     # hbox is for what it alone can do: ten minutes of waiting there are
+            return h, wait
+    if "hbox" not in got:
+        return None
+    a = got["hbox"]
+    if not said or req.get("moving") or a and a["mine"]:
+        return "hbox", 0
+    return (h if not a or not others or (wait <= a["wait"] + 60 if ours(h) else a["wait"] > wait + 45) else "hbox"), 0
 
 
 def push(name="second"):
@@ -2098,7 +2131,9 @@ def send(req, data):
             print("check: the connection dropped; asking again, which takes up the same place or its answer", flush=True)
             time.sleep(20)
             return send(req | {"tries": req.get("tries", 0) + 1, "host": None}, data)      # the machine may be gone: chosen again
-        if host != "hbox" and p.returncode and bare and not lost:
+        if host != "hbox" and p.returncode and bare and not lost and tell("hbox", "_head", stdout=subprocess.DEVNULL):
+            print("check: that may be that machine's, which may lack a program or a file that hbox has; hbox is away, so ask again when it answers", flush=True)
+        elif host != "hbox" and p.returncode and bare and not lost:
             print("check: that may be that machine's, which may lack a program or a file that hbox has: asked there, and its answer is the one that counts", flush=True)
             return send(req | {"host": "hbox"}, data)
         return lost or p.returncode
@@ -2268,22 +2303,29 @@ if __name__ == "__main__":
     cmd, more = sys.argv[1] if len(sys.argv) > 1 else "--help", sys.argv[2:]
     if cmd in ("show", "log", "critical"):
         at_ = next((h for h, t in THERE.items() if cmd == "show" and more and more[0].startswith(t.get("here", {}).get("letter", "L"))), None)
-        rc = on(at_, "_show", *more, stderr=subprocess.DEVNULL).returncode if at_ else 1
-        rc = rc and on("hbox", f"_{cmd}", *more).returncode       # hbox has a copy of the others' logs
+        rc = tell(at_, "_show", *more, stderr=subprocess.DEVNULL) if at_ else 1
+        rc = rc and tell("hbox", f"_{cmd}", *more)       # hbox has a copy of the others' logs
         for h_ in filter(ours, THERE):
             if cmd == "log":
                 print(f"== {h_}", flush=True)
-                on(h_, "_log", *more)
+                tell(h_, "_log", *more)
             if cmd == "critical" and more:
-                on(h_, "_critical", *more, stdout=subprocess.DEVNULL)
+                tell(h_, "_critical", *more, stdout=subprocess.DEVNULL)
         sys.exit(rc)
     if "--later" in more:
         later([cmd, *(x for x in more if x != "--later")])
         sys.exit(0)
     if cmd == "status":
-        for h, r in (("hbox", ""), *(("hbox", o) for o in OTHERS), *((h, "") for h in THERE)):
-            print(f"== {h} {r}", flush=True)
-            on(h, "_status", r)
+        def state(at):
+            try:
+                r = on(at[0], "_status", at[1], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=10)
+            except subprocess.TimeoutExpired:
+                return "unreachable (timed out)\n"
+            return r.stdout + ("unreachable\n" if r.returncode == 255 else f"failed, exit {r.returncode}\n" if r.returncode else "")
+        places_ = [("hbox", ""), *(("hbox", o) for o in OTHERS), *((h, "") for h in THERE)]
+        with cf.ThreadPoolExecutor(len(places_)) as ex:       # all at once: one that is away holds up none
+            for (h, r), said in zip(places_, ex.map(state, places_), strict=True):
+                print(f"== {h} {r}\n{said}", end="", flush=True)
         sys.exit(0)
     f = {"_serve": serve, "_resume": resume, "_work": work, "_follow": follow, "_status": status, "_setup": setup, "_show": show, "_log": dispatch_log, "_critical": critical, "_trial": trial, "_pass": one_pass, "_quote": quote, "_feed": take_feed, "_head": head_of_feed, "_start": start, "_push": push, "feed": feed, "rules": rules, "deploy": deploy, "stop": stop}.get(cmd)
     if f:
