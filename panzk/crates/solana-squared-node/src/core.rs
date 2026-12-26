@@ -1679,7 +1679,7 @@ impl Common {
         match what {
             DoorsQuery::All => Ok(d.describe(e)),
             DoorsQuery::Tree => d.tree(),
-            DoorsQuery::Sets => d.sets(e, &s.leaves),
+            DoorsQuery::Sets => d.sets(e, s.notes.as_ref().ok_or("no pool of this network asks for an admission")?.note_root()),
             DoorsQuery::Claim { tag_hex } => d.claimed(&crate::config::decode_hex_exact("a tag", tag_hex)?),
             DoorsQuery::Issued => serde_json::to_value(d.told()).map_err(|e| e.to_string()),
         }

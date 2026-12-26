@@ -1447,6 +1447,11 @@ impl Shielded {
         Shielded { key, inst, address, tree, leaves: Vec::new(), view, archive: RoutedArchive::starting(LADDER, born) }
     }
 
+    /// The current note root from the append frontier, including the empty tree.
+    pub fn note_root(&self) -> Hash {
+        self.view.notes.root()
+    }
+
     /// The account's nullifier state in full.
     pub fn nullifiers(&self) -> &RoutedVerifier {
         &self.view.nullifiers
@@ -1548,18 +1553,22 @@ impl Shielded {
     /// The history of each of `nfs` in a leg at `slot`, and the closed blocks that leg reads or writes: those of the rollover to
     /// its epoch and the covers. `Err` if a note was spent before.
     fn history(&self, nfs: &[Hash], slot: u64) -> Result<(Vec<Routed>, Vec<Block>), String> {
-        let mut a = self.clone();
-        let mut blocks = closing(LADDER.levels, self.view.nullifiers.epoch(), self.key.epoch(slot));
-        a.advance(slot)?;
-        let (born, now) = (a.view.nullifiers.start(), a.view.nullifiers.epoch());
+        // Routing changes only the view and archive. The sparse tree and
+        // previous commitments stay with the account.
+        let (mut view, mut archive) = (self.view.clone(), self.archive.clone());
+        let epoch = self.key.epoch(slot);
+        let mut blocks = closing(LADDER.levels, self.view.nullifiers.epoch(), epoch);
+        view.advance(epoch)?;
+        archive.advance_to(epoch);
+        let (born, now) = (view.nullifiers.start(), view.nullifiers.epoch());
         let mut out = Vec::new();
         for nf in nfs {
-            let tx = a.archive.spend(nf, born, now).ok_or("a note spent before")?;
+            let tx = archive.spend(nf, born, now).ok_or("a note spent before")?;
             blocks.extend(cover(LADDER.levels, tx.born, tx.horizon));
-            a.view.nullifiers.accept(&tx).map_err(|e| format!("a note spent before, or its history: {e:?}"))?;
-            let inserts = a.archive.insert(&tx).map_err(|e| format!("a nullifier's insertion: {e:?}"))?;
+            view.nullifiers.accept(&tx).map_err(|e| format!("a note spent before, or its history: {e:?}"))?;
+            let inserts = archive.insert(&tx).map_err(|e| format!("a nullifier's insertion: {e:?}"))?;
             let r = Routed { inserts, tx };
-            a.view.spend(&[*nf], core::slice::from_ref(&r))?;
+            view.spend(&[*nf], core::slice::from_ref(&r))?;
             out.push(r);
         }
         Ok((out, blocks))

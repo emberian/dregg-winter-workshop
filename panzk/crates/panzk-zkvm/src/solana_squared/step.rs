@@ -547,6 +547,27 @@ impl Batch {
         &self.claims
     }
 
+    /// Try appending items and checking the resulting prefix. On error restore the
+    /// persistent ledger roots and discard all appended advice and outputs.
+    /// The closure must use the batch's append operations, never replace the batch.
+    pub fn try_append<E>(&mut self, append: impl FnOnce(&mut Self) -> Result<(), E>) -> Result<(), E> {
+        let (ledger, acts) = (self.ledger.clone(), self.acts);
+        let (tape, far, refs) = (self.tape.len(), self.far.len(), self.refs.len());
+        let (claims, deposits, exits) = (self.claims.len(), self.deposits.len(), self.exits.len());
+        if let Err(e) = append(self) {
+            self.ledger = ledger;
+            self.acts = acts;
+            self.tape.truncate(tape);
+            self.far.truncate(far);
+            self.refs.truncate(refs);
+            self.claims.truncate(claims);
+            self.deposits.truncate(deposits);
+            self.exits.truncate(exits);
+            return Err(e);
+        }
+        Ok(())
+    }
+
     fn tag(&mut self, t: u64) {
         self.tape.extend([t, 0, 0, 0]);
     }
@@ -741,6 +762,8 @@ impl Batch {
     }
 
     /// Register a verifier key, or a mint by its [`mint_entry`]. Anyone may.
+    /// Every error precedes mutation. Ledger::mark checks the place before
+    /// writing it, and appending the registration after that cannot fail.
     pub fn register(&mut self, entry: Root) -> Result<(), StepError> {
         if entry[0] == NATIVE {
             return Err(StepError::Shape("an entry of lamports"));
@@ -788,13 +811,12 @@ impl Batch {
         if !self.may_change(&key, &next, by.nonce) {
             return Err(StepError::Place);
         }
-        let mut b = self.clone();
-        if b.ledger.registry.leaf(place(&next)) != next {
-            b.register(next)?;
-        }
-        b.upgrade(key, next, Auth::Signed(by))?;
-        *self = b;
-        Ok(())
+        self.try_append(|b| {
+            if b.ledger.registry.leaf(place(&next)) != next {
+                b.register(next)?;
+            }
+            b.upgrade(key, next, Auth::Signed(by))
+        })
     }
 
     /// Give the account at `key` the registered key `next`, and the first nonce of the next generation. That its present key agrees is a one-time signature

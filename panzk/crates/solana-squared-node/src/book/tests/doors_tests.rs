@@ -168,7 +168,7 @@ fn a_credential_acts_once_in_a_scope_in_everybodys_batch() {
 /// The admission of `who`'s last offer, by the sets that everybody sees.
 fn admission(n: &Network, who: &Trader, c: &Credential, seed: u8) -> Result<String, String> {
     let e = n.t.member.doors.as_ref().unwrap();
-    let told = n.doors().sets(e, &n.t.state.leaves).unwrap();
+    let told = n.doors().sets(e, n.t.state.notes.as_ref().unwrap().note_root()).unwrap();
     let (mut clean, mut bad) = (CleanAssociationTree::new(SETS_DEPTH).unwrap(), BadDepositGapTree::new(SETS_DEPTH).unwrap());
     for x in told["clean"].as_array().unwrap() {
         clean.insert_clean(num(&x[0]), holder::hash(&x[1])).unwrap();
@@ -205,7 +205,7 @@ fn a_gated_pool_trades_in_nobodys_batch_without_an_admission() {
     let mut who: Vec<Trader> = (0..2).map(Trader::new).collect();
     let pays = who.iter_mut().map(|w| MempoolAction::ShieldedFaucet { payment_address_hex: hex::encode(w.payee().0) }).collect();
     assert!(n.t.batch(&[], pays, &[]).results.iter().all(Result::is_ok));
-    let clean = |n: &Network| n.doors().sets(n.t.member.doors.as_ref().unwrap(), &n.t.state.leaves).unwrap()["clean"].as_array().unwrap().iter().map(|x| num(&x[0])).collect::<Vec<_>>();
+    let clean = |n: &Network| n.doors().sets(n.t.member.doors.as_ref().unwrap(), n.t.state.notes.as_ref().unwrap().note_root()).unwrap()["clean"].as_array().unwrap().iter().map(|x| num(&x[0])).collect::<Vec<_>>();
     assert_eq!(clean(&n), [0, 1, 2, 3], "what the faucet pays is clean");
 
     let until = n.t.state.tip.slot + 40;

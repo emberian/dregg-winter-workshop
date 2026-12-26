@@ -26,7 +26,7 @@ use dsig_solana_wire::wind_out::MAX_WAY;
 use panzk_zkvm::solana_squared::evidence::StepChain;
 use panzk_zkvm::solana_squared::step::child::{self, ChildLeg, Code, Settles};
 use panzk_zkvm::solana_squared::step::claims::{Claim, key_of};
-use panzk_zkvm::solana_squared::step::{Ledger, Moves, Root, home_of, narrow, tx_of, wide};
+use panzk_zkvm::solana_squared::step::{Batch, Ledger, Moves, Root, home_of, narrow, tx_of, wide};
 use panzk_zkvm::solana_squared::evidence::Proof;
 use panzk_zkvm::solana_squared::{Account, NATIVE, VkAccount, net};
 use serde::{Deserialize, Serialize};
@@ -256,12 +256,93 @@ struct Above {
 #[derive(Default)]
 struct Waits {
     acts: Vec<Act>,
+    revision: u64,
+    /// Every prefix was accepted against this state at this queue revision.
+    checked: Option<(Kept, u64)>,
+    dirty: bool,
+    #[cfg(test)]
+    reconstructions: usize,
+    #[cfg(test)]
+    replacements: usize,
     /// Since when.
     since: Option<Instant>,
     joins: BTreeMap<u64, (Join, Joined)>,
     next: u64,
     /// Why the last batch did not settle, until one does.
     trouble: Option<String>,
+}
+
+impl Waits {
+    fn current(&self, kept: &Kept) -> bool {
+        self.checked.as_ref().is_some_and(|(k, revision)| *revision == self.revision && k == kept)
+    }
+
+    fn changed(&mut self) {
+        self.revision += 1;
+        self.dirty = true;
+        self.checked = None;
+    }
+
+    fn save(&mut self, file: &Path) {
+        if !self.dirty {
+            return;
+        }
+        let new = file.with_extension("new");
+        let done = std::fs::write(&new, serde_json::to_vec(&self.acts).expect("acts are JSON")).and_then(|()| std::fs::rename(&new, file));
+        match done {
+            Ok(()) => {
+                self.dirty = false;
+                #[cfg(test)]
+                { self.replacements += 1; }
+            }
+            Err(e) => eprintln!("{}: {e}: what waits would have to be signed again if this process ended", file.display()),
+        }
+    }
+
+    /// Recheck each surviving prefix once when the parent or queue changed.
+    /// A failed replacement still needs another attempt on an idle turn.
+    fn refresh(&mut self, kept: &Kept, net: &Network, path: &[Root], file: &Path, mut room: impl FnMut(&Batch) -> Result<(), String>) -> Result<(), String> {
+        if !self.current(kept) {
+            if !self.acts.is_empty() {
+                let of = net.chain(path);
+                let mut next = Next::of(&of, &net.code, kept, &[], &[])?;
+                #[cfg(test)]
+                { self.reconstructions += 1; }
+                let before = self.acts.len();
+                self.acts.retain(|a| match next.try_act(&of, &net.code, a, &mut room) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        eprintln!("an act that waited is let go: {e}");
+                        false
+                    }
+                });
+                if self.acts.len() != before {
+                    self.changed();
+                }
+            }
+            if self.acts.is_empty() {
+                self.since = None;
+            }
+            self.checked = Some((kept.clone(), self.revision));
+        }
+        self.save(file);
+        Ok(())
+    }
+
+    fn append(&mut self, kept: &Kept, a: Act, check: impl FnOnce(&[Act]) -> Result<(), String>) -> Result<(), String> {
+        let current = self.acts.is_empty() || self.current(kept);
+        self.acts.push(a);
+        if let Err(e) = check(&self.acts) {
+            self.acts.pop();
+            return Err(e);
+        }
+        self.changed();
+        if current {
+            self.checked = Some((kept.clone(), self.revision));
+        }
+        self.since.get_or_insert_with(Instant::now);
+        Ok(())
+    }
 }
 
 pub struct Operator {
@@ -349,14 +430,6 @@ impl Operator {
         Ok(next)
     }
 
-    fn save(&self, w: &Waits) {
-        let new = self.file.with_extension("new");
-        let done = std::fs::write(&new, serde_json::to_vec(&w.acts).expect("acts are JSON")).and_then(|()| std::fs::rename(&new, &self.file));
-        if let Err(e) = done {
-            eprintln!("{}: {e}: what waits would have to be signed again if this process ended", self.file.display());
-        }
-    }
-
     /// Take an act for the next batch.
     fn take(&self, a: Act) -> Result<Value, String> {
         let kept = lock(&self.kept).clone();
@@ -370,17 +443,14 @@ impl Operator {
         if w.acts.len() >= MOST_WAIT {
             return Err("too much waits already".into());
         }
-        let mut all = w.acts.clone();
-        all.push(a);
-        let next = self.batch(&kept, &[], &all)?;
-        if next.landed()?.is_some() {
-            return Err("lamports that land in the ledger above need a word of the account there: ask by /join".into());
-        }
-        // What one proof has room for.
-        next.settles(self.me(), kept.batches, vec![self.me()]).sound()?;
-        w.acts = all;
-        w.since.get_or_insert_with(Instant::now);
-        self.save(&w);
+        w.append(&kept, a, |all| {
+            let next = self.batch(&kept, &[], all)?;
+            if next.landed()?.is_some() {
+                return Err("lamports that land in the ledger above need a word of the account there: ask by /join".into());
+            }
+            next.settles(self.me(), kept.batches, vec![self.me()]).sound()
+        })?;
+        w.save(&self.file);
         Ok(json!({ "waiting": w.acts.len() }))
     }
 
@@ -433,19 +503,7 @@ impl Operator {
         let (acts, join) = {
             let mut w = lock(&self.waits);
             // What a batch of somebody else's did, or made impossible, waits no more.
-            let mut good: Vec<Act> = Vec::new();
-            for a in std::mem::take(&mut w.acts) {
-                good.push(a);
-                if let Err(e) = self.batch(&kept, &[], &good) {
-                    good.pop();
-                    eprintln!("an act that waited is let go: {e}");
-                }
-            }
-            if good.is_empty() {
-                w.since = None;
-            }
-            w.acts = good;
-            self.save(&w);
+            w.refresh(&kept, &self.net, &self.path, &self.file, |batch| lock(&self.env).has_room(batch, vec![]))?;
             let join = w.joins.iter().find(|(_, j)| matches!(j.1, Joined::Waits)).map(|(id, j)| (*id, j.0.clone()));
             let due = w.since.is_some_and(|s| s.elapsed() >= self.every);
             if join.is_none() && !due {
@@ -453,14 +511,18 @@ impl Operator {
             }
             (w.acts.clone(), join)
         };
-        let r = self.settle(&kept, &acts, join.as_ref());
+        let count = acts.len();
+        let r = self.settle(&kept, acts, join.as_ref());
         let mut w = lock(&self.waits);
         w.trouble = r.as_ref().err().cloned();
         match &r {
             Ok(n) => {
-                w.acts.drain(..acts.len());
+                if count != 0 {
+                    w.acts.drain(..count);
+                    w.changed();
+                }
                 w.since = (!w.acts.is_empty()).then(Instant::now);
-                self.save(&w);
+                w.save(&self.file);
                 if let Some(j) = join.and_then(|(id, _)| w.joins.get_mut(&id)) {
                     j.1 = Joined::Settled(*n);
                 }
@@ -480,9 +542,11 @@ impl Operator {
         }
     }
 
-    fn settle(&self, kept: &Kept, acts: &[Act], join: Option<&(u64, Join)>) -> Result<u64, String> {
+    fn settle(&self, kept: &Kept, mut all: Vec<Act>, join: Option<&(u64, Join)>) -> Result<u64, String> {
         let begun = Instant::now();
-        let all: Vec<Act> = acts.iter().chain(join.iter().flat_map(|j| &j.1.acts)).cloned().collect();
+        if let Some((_, j)) = join {
+            all.extend_from_slice(&j.acts);
+        }
         let entries = join.map_or(vec![], |j| self.entries(&j.1));
         let next = self.batch(kept, &entries, &all)?;
         if let Some((id, _)) = join {
@@ -491,7 +555,9 @@ impl Operator {
         let inside: Vec<(usize, ChildLeg)> = next.shown.iter().enumerate().filter_map(|(i, p)| if let Proof::Child(l) = p { Some((i, (**l).clone())) } else { None }).collect();
         let span = crate::core::prove_span(&next.batch.proving_tape(), crate::core::SPAN_ROOM, &inside, self.gpu)?;
         // What this proof has taken in goes no further.
-        let handed: Vec<Act> = all.iter().cloned().map(Act::taken_in).collect();
+        let count = all.len();
+        let handed: Vec<Act> = all.into_iter().map(Act::taken_in).collect();
+        let proof_hex = hex::encode(span.to_bytes());
         let proved = begun.elapsed();
 
         // Who is in the transaction above: whoever joins first, then the ledger, then this key's account for the fee. What lands leaves room for nobody else.
@@ -530,7 +596,7 @@ impl Operator {
                 with,
                 at,
                 fee,
-                proof_hex: hex::encode(span.to_bytes()),
+                proof_hex: proof_hex.clone(),
             };
             match self.hand_in(s) {
                 Ok(()) => break,
@@ -548,7 +614,7 @@ impl Operator {
             if let Ok(now) = now.as_ref().map(|k| (k.batches, k.ledger.root())) {
                 if now == (kept.batches + 1, next.after.ledger.root()) {
                     *lock(&self.kept) = next.after;
-                    println!("batch {}: {} acts, proved in {:.1} s, in the ledger above after {:.1} s", kept.batches, all.len(), proved.as_secs_f64(), begun.elapsed().as_secs_f64());
+                    println!("batch {}: {} acts, proved in {:.1} s, in the ledger above after {:.1} s", kept.batches, count, proved.as_secs_f64(), begun.elapsed().as_secs_f64());
                     return Ok(kept.batches);
                 }
                 if now.0 > kept.batches {
@@ -996,4 +1062,85 @@ pub fn ledger(c: LedgerCmd) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn network() -> Network {
+        let of = StepChain { id: [7; 50], profile: dsig_binfield::BinZkProfile::Everyday80, solana: None, floors: None };
+        Network { of, code: Code { tree: [8; 4] }, node: String::new() }
+    }
+
+    fn opens() -> Vec<Act> {
+        (1..=3).map(|n| Act::Open { vk: [n; 4], commitment: [9; 4], number: n }).collect()
+    }
+
+    #[test]
+    fn idle_polls_do_no_work_and_a_changed_parent_only_drops_the_bad_middle() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("waits.json");
+        let (net, kept) = (network(), Kept::default());
+        let mut w = Waits { acts: opens(), dirty: true, ..Waits::default() };
+        let mut checks = 0;
+        w.refresh(&kept, &net, &[], &file, |_| { checks += 1; Ok(()) }).unwrap();
+        assert_eq!((w.reconstructions, checks, w.replacements), (1, 3, 1));
+        for _ in 0..10 {
+            w.refresh(&kept, &net, &[], &file, |_| panic!("idle prefix")).unwrap();
+        }
+        assert_eq!((w.reconstructions, w.replacements), (1, 1));
+
+        let changed = Next::of(&net.of, &net.code, &kept, &[], &w.acts[1..2]).unwrap().after;
+        let mut good = vec![];
+        for a in opens() {
+            good.push(a);
+            if Next::of(&net.of, &net.code, &changed, &[], &good).is_err() {
+                good.pop();
+            }
+        }
+        let mut last = None;
+        w.refresh(&changed, &net, &[], &file, |b| {
+            checks += 1;
+            last = Some(b.proving_tape());
+            Ok(())
+        }).unwrap();
+        assert_eq!(good, [opens()[0].clone(), opens()[2].clone()]);
+        assert_eq!(w.acts, good);
+        assert_eq!(last.unwrap(), Next::of(&net.of, &net.code, &changed, &[], &good).unwrap().batch.proving_tape());
+        assert_eq!((w.reconstructions, checks, w.replacements), (2, 5, 2));
+        assert_eq!(std::fs::read(&file).unwrap(), serde_json::to_vec(&good).unwrap());
+    }
+
+    #[test]
+    fn room_refusal_rewinds_the_prefix_and_failed_rename_retries_without_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("waits.json");
+        std::fs::create_dir(&file).unwrap();
+        let (net, mut kept) = (network(), Kept::default());
+        let mut w = Waits { acts: opens(), ..Waits::default() };
+        let mut checks = 0;
+        let mut last = None;
+        w.refresh(&kept, &net, &[], &file, |b| {
+            checks += 1;
+            if checks == 2 { return Err("no room".into()); }
+            last = Some(b.proving_tape());
+            Ok(())
+        }).unwrap();
+        assert!(w.dirty);
+        assert_eq!((w.reconstructions, checks, w.replacements), (1, 3, 0));
+        assert_eq!(w.acts, [opens()[0].clone(), opens()[2].clone()]);
+        assert_eq!(last.unwrap(), Next::of(&net.of, &net.code, &kept, &[], &w.acts).unwrap().batch.proving_tape());
+        std::fs::remove_dir(&file).unwrap();
+        w.refresh(&kept, &net, &[], &file, |_| panic!("already checked")).unwrap();
+        assert!(!w.dirty);
+        assert_eq!((w.reconstructions, w.replacements), (1, 1));
+        let before = w.acts.clone();
+        assert!(w.append(&kept, opens().remove(1), |_| Err("refuse".into())).is_err());
+        assert_eq!(w.acts, before);
+        assert!(w.current(&kept) && !w.dirty);
+        kept.below.insert([2; 4], Arc::new(Kept::default()));
+        w.refresh(&kept, &net, &[], &file, |_| Ok(())).unwrap();
+        assert_eq!((w.reconstructions, w.replacements), (2, 1));
+    }
 }

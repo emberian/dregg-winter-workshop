@@ -179,24 +179,46 @@ impl Next {
             return Err("the place of an address that lamports go down to is taken by another account there".into());
         }
         for (i, a) in acts.iter().enumerate() {
-            n.act(of, code, a).map_err(|e| format!("act {i} there: {e}"))?;
+            Self::act(&mut n.batch, &mut n.shown, &mut n.after.below, of, code, a).map_err(|e| format!("act {i} there: {e}"))?;
         }
         (n.after.ledger, n.after.batches) = (n.batch.ledger().clone(), kept.batches + 1);
         Ok(n)
     }
 
-    fn act(&mut self, of: &StepChain, code: &Code, a: &Act) -> Result<(), String> {
-        if matches!(a, Act::Settle(_)) && self.shown.len() >= MOST_INSIDE {
+    /// Extend a previously accepted prefix. Only a settlement can replace a
+    /// child, and it changes just the entry for its account.
+    pub(crate) fn try_act(&mut self, of: &StepChain, code: &Code, a: &Act, room: impl FnOnce(&Batch) -> Result<(), String>) -> Result<(), String> {
+        let shown = self.shown.len();
+        let child = match a {
+            Act::Settle(s) => Some((s.account, self.after.below.get(&s.account).cloned())),
+            _ => None,
+        };
+        let result = self.batch.try_append(|batch| {
+            Self::act(batch, &mut self.shown, &mut self.after.below, of, code, a)?;
+            room(batch)
+        });
+        if let Err(e) = result {
+            self.shown.truncate(shown);
+            match child {
+                Some((key, Some(old))) => { self.after.below.insert(key, old); }
+                Some((key, None)) => { self.after.below.remove(&key); }
+                None => {}
+            }
+            return Err(e);
+        }
+        self.after.ledger = self.batch.ledger().clone();
+        Ok(())
+    }
+
+    fn act(batch: &mut Batch, shown: &mut Vec<Proof>, below: &mut Below, of: &StepChain, code: &Code, a: &Act) -> Result<(), String> {
+        if matches!(a, Act::Settle(_)) && shown.len() >= MOST_INSIDE {
             return Err(format!("{MOST_INSIDE} ledgers settle in one batch of another at most"));
         }
         match a {
             Act::Open { vk, commitment, number } => {
                 // A key that is there already is as good.
-                let mut b = self.batch.clone();
-                if b.register(*vk).is_ok() {
-                    self.batch = b;
-                }
-                self.batch.create(*vk, None, *commitment, *number).map(drop).map_err(why)
+                let _ = batch.register(*vk);
+                batch.create(*vk, None, *commitment, *number).map(drop).map_err(why)
             }
             Act::Move { salt, legs, exits, fee } => {
                 let read = legs.iter().map(Word::leg).collect::<Result<Vec<_>, _>>()?;
@@ -204,16 +226,16 @@ impl Next {
                 if shown.iter().any(Option::is_some) {
                     return Err("whoever holds an account in a ledger inside another signs with a one-time key: the ledger's program reads no other".into());
                 }
-                self.batch.transaction(&Transaction { salt: *salt, legs, exits: exits.iter().map(Out::crossing).collect(), fee: *fee, writes: vec![] }).map_err(why)
+                batch.transaction(&Transaction { salt: *salt, legs, exits: exits.iter().map(Out::crossing).collect(), fee: *fee, writes: vec![] }).map_err(why)
             }
             Act::ChangeKey { account, next, auth_hex } => {
                 let by = Signature::from_bytes(&unhex("a signature", auth_hex)?).ok_or("not a one-time signature")?;
-                if !self.batch.may_change(account, next, by.nonce) {
+                if !batch.may_change(account, next, by.nonce) {
                     return Err(crate::holder::TAKEN.into());
                 }
-                self.batch.change_key(*account, *next, by).map_err(why)
+                batch.change_key(*account, *next, by).map_err(why)
             }
-            Act::Settle(s) => s.run(of, code, &mut self.batch, &mut self.shown, &mut self.after.below),
+            Act::Settle(s) => s.run(of, code, batch, shown, below),
         }
     }
 }
@@ -381,4 +403,27 @@ pub fn of_told(v: &Value) -> Result<Kept, String> {
     let k = Kept::read(&mut r).filter(|_| r.is_empty()).ok_or("not a ledger's state")?;
     let com: [u8; 50] = decode_hex_exact("a commitment", v["commitment"].as_str().unwrap_or(""))?;
     if narrow(&com) == Some(k.ledger.root()) { Ok(k) } else { Err("another state than its account above has".into()) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refused_registration_preserves_the_ledger_and_all_advice() {
+        let mut b = Batch::new([7; 4], &Ledger::default());
+        b.tick();
+        b.deposit([9; 4], 12).unwrap();
+        let first = [1; 4];
+        let count = b.proving_tape().acts;
+        b.register(first).unwrap();
+        assert_eq!(b.proving_tape().acts, count + 1);
+        for refused in [[NATIVE, 0, 0, 0], [NATIVE, 2, 3, 4], first, [1, 2, 3, 4]] {
+            let (root, tape) = (b.ledger().root(), b.proving_tape());
+            assert!(b.register(refused).is_err());
+            assert_eq!(b.ledger().root(), root);
+            assert_eq!(b.proving_tape(), tape);
+        }
+        b.create(first, None, [3; 4], 0).unwrap();
+    }
 }

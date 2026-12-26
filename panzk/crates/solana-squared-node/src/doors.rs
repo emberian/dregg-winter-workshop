@@ -24,7 +24,7 @@ use panzk_zkvm::pool5_joinsplit_poi::{BadDepositGapTree, CleanAssociationTree};
 use panzk_zkvm::solana_squared::credentials::{
     Admission, CredentialPolicy, Issuer, ScopedActionBook, Sets, Standing, Venue, admit_spend, claim, claim_subject, no_grants, scope_id, vote_subject,
 };
-use panzk_zkvm::solana_squared::shielded_amm::{Frontier, Spend};
+use panzk_zkvm::solana_squared::shielded_amm::Spend;
 use panzk_zkvm::solana_squared::shielded_note;
 use panzk_zkvm::solana_squared::step::Root;
 use panzk_zkvm::tab::{PqSignature, PqVerifierKey};
@@ -641,15 +641,13 @@ impl Doors {
         }))
     }
 
-    /// `GET /credentials/sets`: the association sets, each in the order it was made in, of the ledger whose notes are `notes`.
-    pub fn sets(&self, env: &DoorsEnv, notes: &[Hash]) -> Result<Value, String> {
+    /// `GET /credentials/sets`: the association sets, each in the order it was made in, at the certified note root.
+    pub fn sets(&self, env: &DoorsEnv, anchor: Hash) -> Result<Value, String> {
         let scope = env.pool.as_ref().ok_or("no pool of this network asks for an admission")?.1;
-        let mut tree = Frontier::default();
-        notes.iter().try_for_each(|cm| tree.push(cm).map(drop)).ok_or("the account's tree has no room for its notes")?;
         Ok(json!({
             "depth": SETS_DEPTH, "clean": self.clean.list.iter().map(|(at, cm)| json!([dec(*at), hex::encode(cm)])).collect::<Vec<_>>(),
             "bad": self.bad_list.iter().map(|n| dec(*n)).collect::<Vec<_>>(), "clean_root": hex::encode(self.clean.set.root()), "bad_gap_root": hex::encode(self.bad.root()),
-            "scope": hex::encode(scope), "anchor": hex::encode(tree.root()),
+            "scope": hex::encode(scope), "anchor": hex::encode(anchor),
         }))
     }
 
@@ -681,3 +679,45 @@ pub const NOBODY: Hash = [0; 32];
 
 /// The attributes of a credential, as the issuer's schema has them.
 pub type Attributes = [u64; UNIFORM_VC_ATTRS];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dreggference_wire::pool5::DrgPool5Note;
+    use panzk_zkvm::solana_squared::shielded_amm::{Frontier, Opening, Shielded, ShieldedKey};
+
+    #[test]
+    fn sets_match_the_leaf_fold_at_carries_and_after_restore() {
+        let (inst, address) = ([7; 4], [8; 4]);
+        let PqVerifierKey::MlDsa44 { public_key } = Issuer::new([3; 32], SCHEMA, 0).unwrap().key() else { unreachable!() };
+        let config = DoorsConfig { issuer_pubkey_hex: hex::encode(public_key), gated_pool: true, region: 756, poll: PollConfig::default() };
+        let env = DoorsEnv::of(&config, &inst, Some(&address)).unwrap();
+        let mut doors = Doors::new(&env).unwrap();
+        let key = ShieldedKey { asset: 1, pool: [1; 50], slack: [0; 2], floor: 1, epoch_slots: 10, out: None };
+        let mut notes = Shielded::new(key, inst, address, 0);
+        let mut leaves = Vec::new();
+        for n in 0..=16u8 {
+            if n != 0 {
+                let note = DrgPool5Note { asset_id: [0; 32], amount: 1, owner_root: [5; 32], app_tag: [0; 32], salt: [n; 24] };
+                let cm = note.commitment();
+                doors.notes(&env, leaves.len() as u64, &[cm], n % 3 != 0);
+                leaves.push(cm);
+                notes = notes.shield(vec![note], n.into(), Opening { exits: vec![], keys: vec![address] }, 0).unwrap().after;
+            }
+            if !matches!(n, 0 | 3 | 4 | 15 | 16) {
+                continue;
+            }
+            let mut oracle = Frontier::default();
+            for cm in &leaves {
+                oracle.push(cm).unwrap();
+            }
+            let expected = serde_json::to_vec(&doors.sets(&env, oracle.root()).unwrap()).unwrap();
+            let restored = Shielded::restore(key, inst, address, 0, &leaves, notes.anchors().to_vec(), &[], 0).unwrap();
+            let reopened = Doors::from_bytes(&env, &doors.to_bytes(), &leaves).unwrap();
+            for (d, account) in [(&doors, &notes), (&reopened, &restored)] {
+                assert_eq!(account.note_root(), oracle.root());
+                assert_eq!(serde_json::to_vec(&d.sets(&env, account.note_root()).unwrap()).unwrap(), expected, "at {n}");
+            }
+        }
+    }
+}

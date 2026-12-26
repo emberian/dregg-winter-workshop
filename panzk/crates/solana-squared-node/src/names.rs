@@ -121,7 +121,7 @@ fn accepted(profile: BinZkProfile) -> &'static [ZeroRevealProofBackend] {
 /// The directory and the letters between two batches.
 #[derive(Clone)]
 pub struct Names {
-    pub dir: ObliviousDirectory,
+    pub dir: Arc<ObliviousDirectory>,
     letters: VecDeque<Letter>,
     sent: u64,
     /// The chain of all letters so far.
@@ -135,7 +135,7 @@ impl Names {
 
     pub fn new(inst: &Root) -> Result<Self, String> {
         let dir = ObliviousDirectory::new(Self::scope(inst), DEPTH, WINDOW).map_err(|e| format!("{e:?}"))?;
-        Ok(Names { dir, letters: VecDeque::new(), sent: 0, mail: [0; 32] })
+        Ok(Names { dir: Arc::new(dir), letters: VecDeque::new(), sent: 0, mail: [0; 32] })
     }
 
     /// The names' part of the account's state: of the directory's root digest, the letters' chain and their number.
@@ -150,11 +150,6 @@ impl Names {
     /// The letters' chain and number, which open [`Self::commitment`] beside the root.
     pub fn mail(&self) -> ([u8; 32], u64) {
         (self.mail, self.sent)
-    }
-
-    fn apply(&mut self, tx: &ZeroRevealTx, profile: BinZkProfile) -> Result<SealedDirectoryEntry, String> {
-        let slot = self.dir.apply_tx(tx, accepted(profile)).map_err(|e| format!("the directory refuses it: {e:?}"))?;
-        Ok(self.dir.entry_at_slot(slot).expect("the entry it just made").clone())
     }
 
     fn post(&mut self, envelope: &[u8]) -> Letter {
@@ -186,7 +181,7 @@ impl Names {
             return None;
         }
         let letters = (sent - n..sent).map(|number| Some(Letter { number, envelope: r.fixed::<ENVELOPE_BYTES>()?.to_vec() })).collect::<Option<_>>()?;
-        r.is_empty().then_some(Names { dir, letters, sent, mail })
+        r.is_empty().then_some(Names { dir: Arc::new(dir), letters, sent, mail })
     }
 
 }
@@ -242,9 +237,11 @@ impl Book {
             return Err("a name's transaction is not that long".into());
         }
         let tx = ZeroRevealTx::from_bytes(tx).ok_or("not a name's transaction")?;
-        // What does not check costs no copy of the directory.
-        oblivious_naming::verify_zero_reveal_action(&tx.statement, &tx.proof, accepted(profile)).map_err(|e| format!("the proof: {e:?}"))?;
-        self.entries.push(Arc::make_mut(names).apply(&tx, profile)?);
+        let refused = |e| format!("the directory refuses it: {e:?}");
+        let checked = names.dir.validate_tx(&tx, accepted(profile)).map_err(refused)?;
+        let dir = Arc::make_mut(&mut Arc::make_mut(names).dir);
+        let slot = dir.apply_checked(checked).map_err(refused)?;
+        self.entries.push(dir.entry_at_slot(slot).expect("the entry it just made").clone());
         self.moved = true;
         Ok(())
     }
@@ -303,10 +300,10 @@ impl Book {
             return;
         }
         self.moved = true;
-        let n = Arc::make_mut(names);
-        for o in n.dir.drain_all_forced(accepted(profile)) {
+        let dir = Arc::make_mut(&mut Arc::make_mut(names).dir);
+        for o in dir.drain_all_forced(accepted(profile)) {
             if let oblivious_naming::ForcedDrainOutcome::Included { slot_idx, .. } = o {
-                self.entries.extend(n.dir.entry_at_slot(slot_idx).cloned());
+                self.entries.extend(dir.entry_at_slot(slot_idx).cloned());
             }
         }
     }
@@ -317,12 +314,11 @@ impl Book {
             return Ok(());
         }
         let slot = batch.ledger().slot;
-        let n = Arc::make_mut(names);
         // A letter leaves the directory and its epoch as they are, so nobody makes the tables of look-ups again for it.
         if self.moved {
-            n.dir.finalize_epoch(slot).map_err(|e| format!("the directory: {e:?}"))?;
+            Arc::make_mut(&mut Arc::make_mut(names).dir).finalize_epoch(slot).map_err(|e| format!("the directory: {e:?}"))?;
         }
-        let state = commitment(n, studio, doors);
+        let state = commitment(names, studio, doors);
         let key = account();
         match held(batch.ledger()) {
             None => return Err("this ledger does not begin with the directory's account".into()),
@@ -429,6 +425,51 @@ mod tests {
             assert!(held_by(&names, &studio, &doors, &doors, &inst, &l));
         }
         assert_ne!(held(&l).unwrap().vk, wide(&first.vk()));
+    }
+
+    #[test]
+    fn refused_proofs_letters_and_preview_seals_share_the_directory() {
+        use dsig_realcrypto::mlkem_diversified::Wallet;
+        use oblivious_naming::job::Job;
+
+        let inst = [7; 4];
+        let mut names = Arc::new(Names::new(&inst).unwrap());
+        let genesis_names = names.clone();
+        let wallet = Wallet::from_seed(&[1; 32], &[1; 32]);
+        let job = Job {
+            secret: [1; 32], random: [65; 32], scope: Names::scope(&inst), guardians: [0; 32],
+            replaces: None, account: [1; 32], solana: [1; 32], payment: wallet.address(&wallet.index(&[0; 8])).0, name: "alice".into(),
+        };
+        let mut tx = ZeroRevealTx::of_job(&job, ZeroRevealProofBackend::MicroVoleith(MicroVoleithProfile::Qrom128)).unwrap();
+        let mut register = Book::default();
+        tx.statement.name_key[1] ^= 1;
+        assert!(register.name(&mut names, &tx.to_bytes(), BinZkProfile::Everyday80).is_err());
+        assert!(Arc::ptr_eq(&names, &genesis_names));
+        tx.statement.name_key[1] ^= 1;
+        register.name(&mut names, &tx.to_bytes(), BinZkProfile::Everyday80).unwrap();
+        assert_eq!(genesis_names.dir.registered_count(), 0);
+        assert_eq!(names.dir.registered_count(), 1);
+
+        let mut b = Batch::new(inst, &Ledger::genesis(genesis(), &[]).unwrap());
+        let studio = studio();
+        b.tick();
+        register.seal(&mut names, &studio, &[0; 32], &mut b, 0).unwrap();
+        let original = names.clone();
+        let mut letters = Book::default();
+        for i in 0..MOST {
+            let old = names.clone();
+            letters.letter(&mut names, &[i as u8; ENVELOPE_BYTES]).unwrap();
+            assert!(Arc::ptr_eq(&names.dir, &old.dir));
+            let mut preview = names.clone();
+            let mut batch = Batch::new(inst, b.ledger());
+            batch.tick();
+            letters.seal(&mut preview, &studio, &[0; 32], &mut batch, 1).unwrap();
+            assert!(Arc::ptr_eq(&preview, &names));
+            assert!(Arc::ptr_eq(&preview.dir, &original.dir));
+        }
+        assert_eq!(original.mail().1, 0);
+        assert_eq!(names.mail().1, MOST as u64);
+        assert_eq!(Names::from_bytes(&inst, &names.to_bytes()).unwrap().digest(), names.digest());
     }
 
     /// Letters are free, and a batch full of them still takes a name.
