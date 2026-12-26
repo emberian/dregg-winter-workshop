@@ -101,7 +101,7 @@ One JSON object a message, by its `event`:
 | Request | Front | |
 |---|---|---|
 | `POST /submit` | some kinds | Any [action](#actions). Answers with the operator's receipt at once |
-| `POST /faucet` | yes | Test lamports or notes for an address |
+| `POST /faucet` | yes | `{"address", "to"}`: test lamports for the account `address`, and for the Solana address `to`, both in hex. `{"address"}` alone, a payment address of private notes: notes of the network's own faucet. The faucet's process, where there is one, pays the first and has the node answer the second |
 | `POST /faucet/stake` | yes | The least bond of the network's test token, for `{"to": <a Solana address in hex>}` that has a token account for it: once. None on a network of many producers, whose stakes vote |
 | `GET`, `POST /pay/<account>/<lamports>` | yes | A transaction request of [Solana Pay](https://github.com/solana-foundation/pay/blob/main/typescript/packages/solana-pay/spec/SPEC.md): a wallet that scans `solana:https://<host>/node/pay/…` posts `{account}` and has the deposit to sign, in base 64. The faucet's process answers it, and `GET /faucet` says `pay` where it does |
 | `POST /swap` | yes | An encrypted order for the shielded pool. The committee opens the sum of a batch's orders and never one of them, so an order waits until there is another: `{waits: true, until, met: false}`. When its batch clears the answer has both notes that it was paid, `{money, goods, clearing_tick, price, size}`. `{waits: false, met: false}`: the sum was opened and no price served both sides. No order is in two sums, so offer it anew; its note is not spent |

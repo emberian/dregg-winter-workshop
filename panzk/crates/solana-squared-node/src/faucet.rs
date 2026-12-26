@@ -469,9 +469,9 @@ impl Faucet {
     async fn serve(self: Arc<Self>, req: Request<Incoming>) -> Reply {
         #[derive(Deserialize)]
         struct Asked {
-            /// The account of the ledger, and whose it is on L1.
+            /// The account of the ledger, and whose it is on L1. Or who is to have private notes, and then there is no other.
             address: String,
-            to: String,
+            to: Option<String>,
         }
         let done = |r: Result<Value, String>| match r {
             Ok(v) => reply(StatusCode::OK, json!({ "ok": v }).to_string().into_bytes(), true),
@@ -481,11 +481,14 @@ impl Faucet {
             (Method::GET, "/faucet") => done(Ok(self.offers())),
             (Method::GET, "/ready" | "/health") => done(Ok(Value::Null)),
             (Method::POST, "/faucet") => {
-                let Ok(Ok(body)) = tokio::time::timeout(Duration::from_secs(10), Limited::new(req.into_body(), 1024).collect()).await else {
+                let Ok(Ok(body)) = tokio::time::timeout(Duration::from_secs(10), Limited::new(req.into_body(), MOST_ASKED).collect()).await else {
                     return refuse(StatusCode::BAD_REQUEST, "a body that is no request");
                 };
-                let who = serde_json::from_slice::<Asked>(&body.to_bytes()).map_err(|e| e.to_string());
-                let who = who.and_then(|a| Ok((decode_hex_exact::<32>("address", &a.address)?, decode_hex_exact::<32>("to", &a.to)?)));
+                let asked = serde_json::from_slice::<Asked>(&body.to_bytes()).map_err(|e| e.to_string());
+                if let Ok(Asked { address, to: None }) = asked {
+                    return done(tokio::task::spawn_blocking(move || notes(&self.node, &address)).await.unwrap_or_else(|e| Err(e.to_string())));
+                }
+                let who = asked.and_then(|a| Ok((decode_hex_exact::<32>("address", &a.address)?, decode_hex_exact::<32>("to", &a.to.unwrap_or_default())?)));
                 match who {
                     Ok((who, to)) => done(tokio::task::spawn_blocking(move || self.pay(who, to)).await.unwrap_or_else(|e| Err(e.to_string()))),
                     Err(e) => refuse(StatusCode::BAD_REQUEST, &e),
@@ -535,6 +538,20 @@ impl Faucet {
             _ => refuse(StatusCode::NOT_FOUND, "no such thing here"),
         }
     }
+}
+
+/// The largest request for a payment: the address of private notes is 1,200 bytes and more, in hex.
+const MOST_ASKED: usize = 8 << 10;
+
+/// Have the node at `node` give private notes to `address`: the ledger has an account for those, and this process has no key to it. Whoever asks a network for either asks at one path. Blocks.
+fn notes(node: &str, address: &str) -> Result<Value, String> {
+    // The node answers when it has the batch, which may wait for others.
+    let r = ureq::post(&format!("{node}/faucet")).timeout(crate::net::ANSWER_TIMEOUT).send_json(json!({ "address": address }));
+    let mut v = match r {
+        Ok(a) | Err(ureq::Error::Status(_, a)) => a.into_json::<Value>().map_err(|e| format!("the node: {e}"))?,
+        Err(e) => return Err(format!("the node: {e}")),
+    };
+    v.get_mut("ok").map(Value::take).ok_or_else(|| v["error"].as_str().unwrap_or("the node gives no reason").into())
 }
 
 /// Serve until the process ends.
@@ -594,6 +611,31 @@ mod tests {
             r#"{"method":"getAccountInfo","params":["a",null]}"#, r#"{"method":"simulateTransaction","params":["a",{"accounts":{"addresses":["a"]}}]}"#] {
             assert!(wallet_call(b.as_bytes()).is_err(), "{b}");
         }
+    }
+
+    /// Who asks for private notes has what the node says, whether it gives any or not.
+    #[test]
+    fn a_request_for_notes_is_the_node_s_to_answer() {
+        use std::io::Read as _;
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let node = format!("http://{}", l.local_addr().unwrap());
+        let asked = std::thread::spawn(move || {
+            ["200 OK\r\n\r\n{\"ok\":{\"seq\":4}}", "400 Bad Request\r\n\r\n{\"error\":\"not an address\"}"].map(|answer| {
+                let (mut s, _) = l.accept().unwrap();
+                let (mut all, mut some) = (Vec::new(), [0; 4096]);
+                while !all.ends_with(b"}") {
+                    let n = s.read(&mut some).unwrap();
+                    all.extend_from_slice(&some[..n]);
+                }
+                write!(s, "HTTP/1.1 {}", answer.replacen("\r\n\r\n", "\r\nConnection: close\r\n\r\n", 1)).unwrap();
+                String::from_utf8(all).unwrap()
+            })
+        });
+        let address = "ab".repeat(1_300);
+        assert_eq!(notes(&node, &address).unwrap(), json!({ "seq": 4 }));
+        assert_eq!(notes(&node, "x").unwrap_err(), "not an address");
+        let [first, _] = asked.join().unwrap();
+        assert!(first.starts_with("POST /faucet ") && first.contains(&address) && first.len() < MOST_ASKED);
     }
 
     #[test]
