@@ -55,7 +55,9 @@ async function asked(url: string, what: string, body: string | undefined, wait: 
     // The node asks to be asked again, so a reading is: a page that showed this as an error would drop what it shows, and a form with it. What is sent is not sent twice.
     if (body === undefined && asks < 8 && typeof error === "string" && NOT_YET.test(error)) { await new Promise(done => setTimeout(done, 250)); continue; }
     if (typeof error === "string" && (error.startsWith(MAY_HAVE_RUN) || r.status === 429 || r.status >= 500)) throw new Unanswered(what + ": " + error);
-    if (!r.ok && typeof error !== "string") throw new Unanswered(what + " returned HTTP " + r.status + " without a receipt.");
+    // Solana says that it is busy with an object, not a sentence. `Solana.ask` waits and asks again: a transaction that comes twice runs once.
+    const busy = what === "Solana" && r.status === 429 && !!error;
+    if (!r.ok && typeof error !== "string" && !busy) throw new Unanswered(what + " returned HTTP " + r.status + " without a receipt.");
     return v as Record<string, unknown>;
   }
 }
