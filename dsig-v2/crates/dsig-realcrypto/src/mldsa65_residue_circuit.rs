@@ -18,7 +18,7 @@
 //! `h_j = P_{256+j}` and `k_j = (P_j - P_{j+256} - w'_j) / q`.
 
 use dsig_field::Fp;
-use dsig_piop::PiopDescriptor;
+use dsig_piop::{PiopDescriptor, PublicInputs};
 
 use crate::mldsa65::{self, BETA, GAMMA1, K, L, N, Q};
 use crate::mldsa65_circuit::{
@@ -62,8 +62,7 @@ pub(crate) fn check_layout(desc: &PiopDescriptor) {
     assert_eq!(names, RESIDUE_TABLES, "descriptor tables");
     let checks: Vec<&str> = desc.eval_checks().iter().map(|c| c.name()).collect();
     assert_eq!(checks, ["residue"], "one eval check");
-    let (z, h, hr, pa, pt) =
-        (Fill::new(desc, "z"), Fill::new(desc, "h"), Fill::new(desc, "hr"), Fill::new(desc, "pa"), Fill::new(desc, "pt"));
+    let [z, h, hr, pa, pt] = ["z", "h", "hr", "pa", "pt"].map(|name| Fill::preprocessed(desc, name));
     for s in 0..L {
         for j in 0..N {
             let row = N * s + j;
@@ -83,23 +82,25 @@ pub(crate) fn check_layout(desc: &PiopDescriptor) {
     }
 }
 
-/// The public tables: `pa` holds `A_rs[i]` on row `256 (5 r + s) + i`, `pt` holds `t1_r[i]` on
-/// row `256 r + i`.
-pub(crate) fn public_tables(desc: &PiopDescriptor, st: &Statement) -> (Fill, Fill) {
-    public_tables_of(desc, &mldsa65::a_from_a_hat(&st.a_hat), &st.t1)
+/// Fill just the two public columns, including zero padding to the descriptor's row counts.
+pub(crate) fn set_public_key(public: &mut PublicInputs<'_>, st: &Statement) {
+    let column = |name| vec![Fp::ZERO; public.descriptor().table(name).expect("key table").1.rows()];
+    let (mut pa, mut pt) = (column("pa"), column("pt"));
+    fill_key_columns(&mut pa, &mut pt, &mldsa65::a_from_a_hat(&st.a_hat), &st.t1);
+    public.set("pa", "a", pa).expect("pa.a");
+    public.set("pt", "t", pt).expect("pt.t");
 }
 
-fn public_tables_of(desc: &PiopDescriptor, a: &[[[i64; N]; L]], t1: &[[u16; N]]) -> (Fill, Fill) {
-    let (mut pa, mut pt) = (Fill::new(desc, "pa"), Fill::new(desc, "pt"));
+/// `pa` holds `A_rs[i]` on row `256 (5 r + s) + i`, `pt` holds `t1_r[i]` on row `256 r + i`.
+fn fill_key_columns(pa: &mut [Fp], pt: &mut [Fp], a: &[[[i64; N]; L]], t1: &[[u16; N]]) {
     for r in 0..K {
         for i in 0..N {
-            pt.set("t", N * r + i, t1[r][i] as u64);
+            pt[N * r + i] = Fp::new(t1[r][i] as u64);
             for s in 0..L {
-                pa.set("a", N * (L * r + s) + i, a[r][s][i] as u64);
+                pa[N * (L * r + s) + i] = Fp::new(a[r][s][i] as u64);
             }
         }
     }
-    (pa, pt)
 }
 
 /// The representative of `f` in `(-p/2, p/2]`.
@@ -161,7 +162,9 @@ impl MlDsaCircuit {
             }
         }
 
-        let (pa, pt) = public_tables_of(desc, &a, &st.t1);
+        let (mut pa, mut pt) = (Fill::new(desc, "pa"), Fill::new(desc, "pt"));
+        let (i, j) = (pa.col("a"), pt.col("t"));
+        fill_key_columns(&mut pa.cols[i], &mut pt.cols[j], &a, &st.t1);
         sh.fill_sponge(&st.mu, &w1);
         Assignment { fills: sh.into_fills(vec![z, hr, pa, pt]), tables: &RESIDUE_TABLES, closes, c, w_approx, w1 }
     }

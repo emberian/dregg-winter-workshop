@@ -166,12 +166,27 @@ fn ecdsa_regression_wrong_digest_rejected() {
 #[test]
 fn ecdsa_extracted_signature_is_rfc6979() {
     // The theorem's `(sigR, sigS)` read off the honest witness is the RFC 6979 A.2.5 signature.
-    let c = EcdsaCircuit::get();
     let (qx, qy, e, r, s) = rfc6979();
     let q = Pt::affine(qx, qy);
-    let a = c.assign(&q, &e, &Choices::honest(&q, &e, &r, &s));
-    assert!(a.closes && c.violations(&a).is_empty());
-    assert_eq!(c.signature(&a), (r, s));
+    let ch = Choices::honest(&q, &e, &r, &s);
+    for c in [EcdsaCircuit::get(), EcdsaCircuit::get_a(), EcdsaCircuit::get_a_shared()] {
+        let a = c.assign(&q, &e, &ch);
+        assert!(a.closes && c.violations(&a).is_empty());
+        assert_eq!(c.signature(&a), (r, s));
+        let public = c.public_inputs(&qx, &qy, &e);
+        for (name, fill) in [("ec", &a.ec), ("fin", &a.fin), ("key", &a.key)] {
+            for col in c.descriptor().table(name).unwrap().1.columns() {
+                let values = public.get(name, col.name());
+                if col.kind() == dsig_piop::ir::ColumnKind::Public {
+                    let values = values.unwrap();
+                    assert_eq!(values.len(), fill.rows());
+                    assert!(values.iter().enumerate().all(|(i, &x)| x == fill.get(col.name(), i)), "{name}.{}", col.name());
+                } else if col.kind() == dsig_piop::ir::ColumnKind::Committed {
+                    assert!(values.is_none());
+                }
+            }
+        }
+    }
 }
 
 #[test]

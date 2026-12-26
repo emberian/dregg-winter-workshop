@@ -422,10 +422,16 @@ impl Fill {
 
     /// The limb columns `<nm>_l*` of `v`.
     pub fn set_limbs(&mut self, nm: &str, row: usize, v: &Big, limbs: usize) {
+        self.set_limb_rows(nm, row..row + 1, v, limbs);
+    }
+
+    /// Resolve each limb once for a value repeated across a range of rows.
+    fn set_limb_rows(&mut self, nm: &str, rows: std::ops::Range<usize>, v: &Big, limbs: usize) {
         let w = self.w;
         assert!(v.bits() <= w * limbs, "{nm} does not fit {limbs} limbs");
         for i in 0..limbs {
-            self.set_u64(&format!("{nm}_l{i}"), row, v.window(w * i, w));
+            let col = self.col(&format!("{nm}_l{i}"));
+            self.cols[col][rows.clone()].fill(Fp::new(v.window(w * i, w)));
         }
     }
 
@@ -534,15 +540,6 @@ impl Fill {
         for (i, c) in t.columns().iter().enumerate() {
             if matches!(c.kind(), ColumnKind::Committed | ColumnKind::Public) {
                 wit.set(t.name(), c.name(), self.cols[i].clone()).expect("column");
-            }
-        }
-    }
-
-    fn fill_public(&self, desc: &PiopDescriptor, p: &mut PublicInputs<'_>) {
-        let t = &desc.tables()[self.table];
-        for (i, c) in t.columns().iter().enumerate() {
-            if c.kind() == ColumnKind::Public {
-                p.set(t.name(), c.name(), self.cols[i].clone()).expect("public column");
             }
         }
     }
@@ -772,10 +769,14 @@ impl EcdsaCircuit {
         let g = Pt::affine(GX, GY);
         let mut ec = self.fill("ec");
         let rows = ec.rows();
-        for row in 0..rows {
-            ec.set_limbs("qx", row, &big(&q.x), l);
-            ec.set_limbs("qy", row, &big(&q.y), l);
-        }
+        let (qxb, qyb) = (big(&q.x), big(&q.y));
+        ec.set_limb_rows("qx", 0..rows, &qxb, l);
+        ec.set_limb_rows("qy", 0..rows, &qyb, l);
+        // Row zero computes G + Q. Only the subsequent rows read the table entry.
+        ec.set_limb_rows("gqx", 1..rows, &big(&ch.gq.x), l);
+        ec.set_limb_rows("gqy", 1..rows, &big(&ch.gq.y), l);
+        let gqinf = ec.col("gqinf");
+        ec.cols[gqinf][1..].fill(Fp::new(ch.gq.inf as u64));
         let gq = self.ec_row(&mut ec, 0, &ch.g1, q, false, &mut ok);
         ec.set_u64("gqm", 0, K as u64);
         let mut acc = Pt::O;
@@ -802,9 +803,6 @@ impl EcdsaCircuit {
                     (true, true) => ch.gq,
                 }
             };
-            ec.set_limbs("gqx", row, &big(&ch.gq.x), l);
-            ec.set_limbs("gqy", row, &big(&ch.gq.y), l);
-            ec.set_u64("gqinf", row, ch.gq.inf as u64);
             for j in 0..ul {
                 ec.set_u64(&format!("ua{j}"), row, ua[j]);
                 ec.set_u64(&format!("ub{j}"), row, ub[j]);
@@ -825,7 +823,6 @@ impl EcdsaCircuit {
         let mut key = self.fill("key");
         let xcb = if ch.lift { big(&acc.x).add(&pb) } else { big(&acc.x) };
         let (sb, wb, u1b, u2b, eb) = (big(&ch.s), big(&ch.w), big(&ch.u1), big(&ch.u2), big(e));
-        let (qxb, qyb) = (big(&q.x), big(&q.y));
         let zero = Big::zero();
         let one = Big::from_u64(1);
         let t = big(&mulm(&q.x, &q.x, &P));
@@ -944,22 +941,22 @@ impl EcdsaCircuit {
 
     /// The statement `(q, e)` as the verifier's public columns.
     pub fn public_inputs(&self, qx: &U256, qy: &U256, e: &U256) -> PublicInputs<'_> {
-        let l = self.lay.l;
         let mut p = PublicInputs::new(&self.desc);
-        let mut ec = self.fill("ec");
-        let mut fin = self.fill("fin");
-        let mut key = self.fill("key");
-        for row in 0..ec.rows() {
-            ec.set_limbs("qx", row, &big(qx), l);
-            ec.set_limbs("qy", row, &big(qy), l);
+        let lay = self.lay;
+        for (name, value) in [("qx", big(qx)), ("qy", big(qy))] {
+            for i in 0..lay.l {
+                let column = format!("{name}_l{i}");
+                let limb = Fp::new(value.window(lay.w * i, lay.w));
+                p.set("key", &column, vec![limb; 2]).expect("key coordinate");
+                if !lay.key_pull {
+                    p.set("ec", &column, vec![limb; 2 * K]).expect("public EC coordinate");
+                }
+            }
         }
-        for row in 0..2 {
-            fin.set_limbs("e", row, &big(e), l);
-            key.set_limbs("qx", row, &big(qx), l);
-            key.set_limbs("qy", row, &big(qy), l);
-        }
-        for f in [&ec, &fin, &key] {
-            f.fill_public(&self.desc, &mut p);
+        let digest = big(e);
+        for i in 0..lay.l {
+            let limb = Fp::new(digest.window(lay.w * i, lay.w));
+            p.set("fin", &format!("e_l{i}"), vec![limb; 2]).expect("digest");
         }
         p
     }
@@ -1055,10 +1052,15 @@ impl ModmulCircuit {
     }
 
     pub fn verify(&self, rows: &[(Big, Big, Big); 2], proof: &ZkPiopProof) -> Result<(), ZkVerifyError> {
-        let mut f = Fill::new(&self.desc, "mm", W, 1, true);
-        Self::set_public(&mut f, rows);
         let mut p = PublicInputs::new(&self.desc);
-        f.fill_public(&self.desc, &mut p);
+        let [(a0, b0, r0), (a1, b1, r1)] = rows;
+        for (name, x, y) in [("a", a0, a1), ("b", b0, b1), ("r", r0, r1)] {
+            assert!(x.bits() <= W * L && y.bits() <= W * L, "{name} does not fit {L} limbs");
+            for i in 0..L {
+                let values = vec![Fp::new(x.window(W * i, W)), Fp::new(y.window(W * i, W))];
+                p.set("mm", &format!("{name}_l{i}"), values).expect("public operand");
+            }
+        }
         verify_zk_closed(&p, proof, &mut Transcript::new(MODMUL_PROTOCOL))
     }
 }

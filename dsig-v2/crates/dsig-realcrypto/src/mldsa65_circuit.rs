@@ -100,10 +100,21 @@ pub struct Fill {
 
 impl Fill {
     pub(crate) fn new(desc: &PiopDescriptor, name: &str) -> Fill {
+        let mut fill = Self::preprocessed(desc, name);
+        for col in &mut fill.cols {
+            if col.is_empty() {
+                *col = vec![Fp::ZERO; fill.rows];
+            }
+        }
+        fill
+    }
+
+    /// Descriptor layout checks only read fixed columns. Leave witness storage empty.
+    pub(crate) fn preprocessed(desc: &PiopDescriptor, name: &str) -> Fill {
         let (table, t) = desc.table(name).expect("table");
         let rows = t.rows();
         let index = t.columns().iter().enumerate().map(|(i, c)| (c.name().to_string(), i)).collect();
-        let cols = (0..t.columns().len()).map(|c| t.preprocessed_values(c).unwrap_or_else(|| vec![Fp::ZERO; rows])).collect();
+        let cols = (0..t.columns().len()).map(|c| t.preprocessed_values(c).unwrap_or_default()).collect();
         Fill { table, rows, index, cols }
     }
 
@@ -390,7 +401,7 @@ impl MlDsaCircuit {
             let desc = Pinned::MlDsa65Verify.load();
             let names: Vec<&str> = desc.tables().iter().map(|t| t.name()).collect();
             assert_eq!(names, TABLES, "descriptor tables");
-            let m = Fill::new(&desc, "m");
+            let m = Fill::preprocessed(&desc, "m");
             let sa: Vec<usize> = (0..m.rows()).filter(|&a| m.u("sa", a) == 1).collect();
             let mut want: Vec<usize> = (0..K)
                 .flat_map(|r| (0..N).flat_map(move |j| (0..L).map(move |s| pw_addr(r, j, s)).chain([ntt_addr(6 + r, 0, j)])))
@@ -554,26 +565,28 @@ impl MlDsaCircuit {
         let mut p = PublicInputs::new(&self.desc);
         match self.variant {
             MlDsaDescriptor::Verify => {
-                let mut m = Fill::new(&self.desc, "m");
+                let mut values = vec![Fp::ZERO; self.desc.table("m").expect("m").1.rows()];
                 for j in 0..N {
                     for r in 0..K {
-                        m.set("pub", ntt_addr(6 + r, 0, j), st.t1[r][j] as u64);
+                        values[ntt_addr(6 + r, 0, j)] = Fp::new(st.t1[r][j] as u64);
                         for s in 0..L {
-                            m.set("pub", pw_addr(r, j, s), st.a_hat[r][s][j] as u64);
+                            values[pw_addr(r, j, s)] = Fp::new(st.a_hat[r][s][j] as u64);
                         }
                     }
                 }
-                p.set("m", "pub", m.cols[m.col("pub")].clone()).expect("m.pub");
+                p.set("m", "pub", values).expect("m.pub");
             }
-            MlDsaDescriptor::Residue => {
-                let (pa, pt) = crate::mldsa65_residue_circuit::public_tables(&self.desc, st);
-                p.set("pa", "a", pa.cols[pa.col("a")].clone()).expect("pa.a");
-                p.set("pt", "t", pt.cols[pt.col("t")].clone()).expect("pt.t");
+            MlDsaDescriptor::Residue => crate::mldsa65_residue_circuit::set_public_key(&mut p, st),
+        }
+        // PublicInputs already holds the descriptor's fixed selector.
+        let is_mu = p.get("kin", "ismu").expect("kin.ismu");
+        let mut bits = vec![Fp::ZERO; is_mu.len()];
+        for (r, &selected) in is_mu.iter().take(512).enumerate() {
+            if selected == Fp::ONE {
+                bits[r] = Fp::new(((st.mu[r / 8] >> (r % 8)) & 1) as u64);
             }
         }
-        let mut kin = Fill::new(&self.desc, "kin");
-        set_mu(&mut kin, &st.mu);
-        p.set("kin", "mub", kin.cols[kin.col("mub")].clone()).expect("kin.mub");
+        p.set("kin", "mub", bits).expect("kin.mub");
         p
     }
 
@@ -640,22 +653,13 @@ fn eval_check_holds(fills: &[Fill], check: &EvalCheck) -> bool {
 
 /// The sponge rows of `kin`: only absorbed message bits are unfixed, and `mu` is the first 512.
 fn check_shared_layout(desc: &PiopDescriptor) {
-    let kin = Fill::new(desc, "kin");
+    let kin = Fill::preprocessed(desc, "kin");
     let msg_rows = (0..kin.rows()).all(|r| {
         let (p, i) = (r / STATE_ROWS, r % STATE_ROWS);
         (kin.u("isc", r) == 1 || (p < COMMIT_PERMS && i < RATE_BITS)) && (kin.u("ismu", r) == 0 || r < 512)
     });
     assert!(msg_rows, "only absorbed message bits are unfixed, and mu is the first 512");
     assert!(desc.keccak_gkr_calls().is_empty(), "Keccak-f is constrained by the kf tables, not by a coprocessor call");
-}
-
-/// `kin.mub`: the bits of `mu`.
-fn set_mu(kin: &mut Fill, mu: &[u8; 64]) {
-    for r in 0..kin.rows() {
-        if kin.u("ismu", r) == 1 {
-            kin.set("mub", r, ((mu[r / 8] >> (r % 8)) & 1) as u64);
-        }
-    }
 }
 
 /// `v` in `Fp` (`v` may be negative).

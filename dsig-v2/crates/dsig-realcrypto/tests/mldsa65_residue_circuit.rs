@@ -92,6 +92,13 @@ fn honest_kats_satisfy_the_descriptor() {
         let tr = verify_trace(&k.pk, &k.m_prime, &k.sig).expect("decodes");
         let st = Statement::for_message(&k.pk, &k.m_prime).expect("public key");
         let a = c.assign(&st, &Choices::honest(&tr));
+        let public = c.public_inputs(&st);
+        for (table, name) in [("pa", "a"), ("pt", "t"), ("kin", "mub")] {
+            let fill = a.fill(table);
+            let values = public.get(table, name).unwrap();
+            assert_eq!(values.len(), fill.rows());
+            assert!(values.iter().enumerate().all(|(r, &x)| x == fill.get(name, r)), "KAT {i}: {table}.{name}");
+        }
         assert!(a.closes, "KAT {i}: every derived equation closes");
         assert_eq!(c.violations(&a), Vec::<String>::new(), "KAT {i}");
         assert!(a.keccak_holds(), "KAT {i}");

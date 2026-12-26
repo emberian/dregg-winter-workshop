@@ -189,11 +189,9 @@ impl Linked {
     /// Verify that somebody holds a signature by `pk` on a message whose `mu` has the MACs `macs` under the
     /// returned link challenge, drawn after this proof's commitment and `external`.
     pub fn verify(&self, pk: &[u8], external: &[u8], macs: &[u128; REPS], proof: &ZkPiopProof) -> Result<[u8; 40], LinkedError> {
-        let columns = MlDsaCircuit::residue().public_inputs(&key_statement(pk)?);
+        let st = key_statement(pk)?;
         let mut public = PublicInputs::new(&self.desc);
-        for (table, column) in [("pa", "a"), ("pt", "t")] {
-            public.set(table, column, columns.get(table, column).expect("a column of the key").to_vec()).expect("a public column");
-        }
+        crate::mldsa65_residue_circuit::set_public_key(&mut public, &st);
         let mut drawn = None;
         let values = |c: Ext5, p: &mut Phase2Public<'_>| -> Result<(), WitnessError> {
             let link: [u8; 40] = c.to_bytes();
