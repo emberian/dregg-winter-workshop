@@ -242,6 +242,7 @@ import PanZk.Bushel.DelegatedOracle
 import PanZk.Bushel.CapGraph
 import PanZk.Bushel.Spec
 import PanZk.Bushel.Modality
+import PanZk.Bushel.CosignerProgram
 import PanZk.Bushel.SpineBridge
 import PanZk.Bushel.CoReceipt
 import PanZk.Bushel.Translate
