@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! A job as the wallet makes it, proved, and checked from its bytes as a receiver has them.
 
-use dreggference_wire::pool5::{DrgPool5Note, POOL5_QUAD_DEPTH, SparsePool5Tree, pool5_pk_prf};
+use dreggference_wire::pool5::{ConsolidateWidth, DrgPool5Note, POOL5_QUAD_DEPTH, SparsePool5Tree, pool5_pk_prf};
 use dsig_binfield::BinZkProfile;
 use dsig_realcrypto::mlkem_diversified::Wallet;
 use dsig_slab::slab_circuit::LoadedSlabCircuit;
 use solana2_prover::prove;
-use solana2_prover::shielded_consolidate::{Consolidation, consolidate_circuit};
+use solana2_prover::shielded_consolidate::{Consolidation, consolidate_circuit, consolidate_circuit_for};
 use solana2_prover::shielded_note::{
-    CIRCUITS, CONSOLIDATE_CIRCUIT, ConsolidateJob, Consolidating, Job, Offer, Spending,
+    CIRCUITS, CONSOLIDATE_CIRCUIT, CONSOLIDATE_FOUR_CIRCUIT, CONSOLIDATE_TWO_CIRCUIT,
+    ConsolidateJob, Consolidating, Job, Offer, Spending,
     consolidate_binding, exit_notes_from_total, intent_notes, note_asset, pay_to, receive,
 };
 use solana2_prover::shielded_spend::{Spend, spend_circuit};
@@ -42,6 +43,8 @@ fn the_wallet_knows_the_circuits() {
     let sealed = dreggference_wire::pool5_banked::banked_sbf_vk(dreggference_wire::pool5_banked::BankedCircuit::Spend, POOL5_QUAD_DEPTH).unwrap().1;
     assert_eq!(solana2_prover::shielded_note::SPEND_KEY_SBF, sealed);
     assert_eq!(CONSOLIDATE_CIRCUIT, *consolidate_circuit().digest50());
+    assert_eq!(CONSOLIDATE_TWO_CIRCUIT, *consolidate_circuit_for(ConsolidateWidth::Two).digest50());
+    assert_eq!(CONSOLIDATE_FOUR_CIRCUIT, *consolidate_circuit_for(ConsolidateWidth::Four).digest50());
 }
 
 #[test]
@@ -244,7 +247,7 @@ fn two_input_job_and_consolidate_job_prove_and_verify() {
     assert_eq!(s2.nullifiers[1], job2.spending.second_nullifier().unwrap());
     s2.check(&[1; 32], 500_000, &[2; 32], BinZkProfile::Everyday80).unwrap();
 
-    // 2. 8-to-1 Pool5Consolidate (`SSQCONS1`): merge 3 diversified notes -> 1 fresh diversified note.
+    // 2. Four-slot Pool5Consolidate (`SSQCONS1`): merge 3 diversified notes -> 1 fresh diversified note.
     let (_, out_guard) = addr(11);
     let binding = consolidate_binding(&[1; 32]);
     let inputs: Vec<_> = owned.iter().zip(ats.iter().copied()).collect();
@@ -252,13 +255,41 @@ fn two_input_job_and_consolidate_job_prove_and_verify() {
     let cjob = ConsolidateJob {
         profile: BinZkProfile::Everyday80,
         seed: [7; 32],
-        circuit: *consolidate_circuit().digest50(),
+        circuit: CONSOLIDATE_FOUR_CIRCUIT,
         consolidating: cons,
     };
+    let wrong_key = ConsolidateJob { circuit: CONSOLIDATE_TWO_CIRCUIT, ..cjob.clone() };
+    assert!(prove(&wrong_key.to_bytes().unwrap()).is_err());
     let cb = cjob.to_bytes().unwrap();
     let proved = Consolidation::from_bytes(&prove(&cb).unwrap()).unwrap();
+    assert_eq!(proved.width, ConsolidateWidth::Four);
+    let mut wrong_width = proved.to_bytes();
+    assert_eq!(wrong_width.remove(Consolidation::HEAD_BYTES), 4);
+    let untagged = Consolidation::from_bytes(&wrong_width).unwrap();
+    assert_eq!(untagged.width, ConsolidateWidth::Eight);
+    assert!(untagged.check(&[1; 32], &binding, BinZkProfile::Everyday80).is_err());
     assert_eq!(proved.active_nullifiers(), cjob.consolidating.nullifiers());
     assert_eq!(proved.out_cm, cjob.consolidating.out_note().unwrap().commitment());
     proved.check(&[1; 32], &binding, BinZkProfile::Everyday80).unwrap();
     assert!(proved.check(&[9; 32], &binding, BinZkProfile::Everyday80).is_err());
+
+    // Queued jobs from the previous wallet use the original key. Their
+    // proofs keep the old wire tag immediately after the statement header.
+    let queued = ConsolidateJob { circuit: CONSOLIDATE_CIRCUIT, ..cjob.clone() };
+    let bytes = prove(&queued.to_bytes().unwrap()).unwrap();
+    assert!(bytes[Consolidation::HEAD_BYTES..].starts_with(b"SLP1"));
+    let old = Consolidation::from_bytes(&bytes).unwrap();
+    assert_eq!(old.width, ConsolidateWidth::Eight);
+    assert_eq!(old.words(&[1; 32], &binding), proved.words(&[1; 32], &binding));
+    old.check(&[1; 32], &binding, queued.profile).unwrap();
+
+    let mut pair = cjob;
+    pair.consolidating.inputs.truncate(2);
+    pair.circuit = CONSOLIDATE_TWO_CIRCUIT;
+    let bytes = prove(&pair.to_bytes().unwrap()).unwrap();
+    assert_eq!(bytes[Consolidation::HEAD_BYTES], 2);
+    let two = Consolidation::from_bytes(&bytes).unwrap();
+    assert_eq!(two.width, ConsolidateWidth::Two);
+    assert_eq!(two.out_cm, pair.consolidating.out_note().unwrap().commitment());
+    two.check(&[1; 32], &binding, pair.profile).unwrap();
 }

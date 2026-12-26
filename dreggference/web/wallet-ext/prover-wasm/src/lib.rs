@@ -147,7 +147,7 @@ use shielded_note::{ConsolidateJob, Hash, Job, wide_circuit};
 #[cfg(feature = "spends")]
 use shielded_spend::{l1_spend_key, spend_circuit};
 #[cfg(feature = "spends")]
-use shielded_consolidate::consolidate_circuit;
+use shielded_consolidate::consolidate_circuit_for;
 #[cfg(feature = "spends")]
 use uniform_blind_vc::UniformBlindVcCircuit;
 #[cfg(feature = "spends")]
@@ -334,11 +334,20 @@ fn wipe_consolidate(job: &mut ConsolidateJob) {
 
 #[cfg(feature = "spends")]
 fn prove_consolidate(job: &ConsolidateJob) -> Result<Vec<u8>, String> {
-    if *consolidate_circuit().digest50() != job.circuit {
+    use dreggference_wire::pool5::ConsolidateWidth;
+    // Pre-upgrade SSQCONS1 jobs explicitly name the eight-slot key, even for
+    // a smaller batch. Check the requested pin against the actual key below.
+    let width = if job.circuit == shielded_note::CONSOLIDATE_CIRCUIT {
+        ConsolidateWidth::Eight
+    } else {
+        ConsolidateWidth::for_inputs(job.consolidating.inputs.len())
+            .ok_or("The consolidation has an invalid input count.")?
+    };
+    if *consolidate_circuit_for(width).digest50() != job.circuit {
         return Err("The account's notes are consolidated by another circuit than this prover's.".into());
     }
     let c = &job.consolidating;
-    let proved = c.prove(job.profile, job.seed).and_then(|p| {
+    let proved = c.prove_for_width(job.profile, job.seed, width).and_then(|p| {
         p.check(&c.scope, &c.binding, job.profile)?;
         Ok(p.to_bytes())
     });

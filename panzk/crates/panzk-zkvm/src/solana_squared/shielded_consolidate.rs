@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! An `8-to-1` dust consolidation of shielded notes, proved by their owner and checked by a receiver:
-//! a hiding proof of Lean `PoolBanked.pool5ConsolidateBanked 12` (`Pool5Consolidate.pool5ConsolidateCircuit 12`).
+//! A `2/4/8-to-1` dust consolidation of shielded notes, proved by their owner and checked by a receiver:
+//! a hiding proof of Lean `PoolBanked.pool5ConsolidateBanked 12 width`.
 //!
 //! The browser wallet's `prover.wasm` (`dreggference/web/wallet-ext/prover-wasm`) includes this file.
 
 use std::sync::OnceLock;
 
 use dreggference_wire::pool5::{
-    POOL5_CONSOLIDATE_INPUTS, POOL5_QUAD_DEPTH, Pool5ConsolidateInput, Pool5ConsolidatePublic,
-    Pool5ConsolidateWitness,
+    ConsolidateWidth, POOL5_CONSOLIDATE_INPUTS, POOL5_QUAD_DEPTH, Pool5ConsolidateInput,
+    Pool5ConsolidatePublic, Pool5ConsolidateWitness,
 };
-use dreggference_wire::pool5_banked::{pool5_consolidate_bank_map, pool5_consolidate_banked_slbc};
+use dreggference_wire::pool5_banked::consolidate_artifacts;
 use dsig_binfield::{BinZkProfile, Destination};
 use dsig_field::laps::Laps;
 use dsig_field::rng::XofRng;
@@ -22,11 +22,23 @@ use crate::checked;
 use super::shielded_note::{Consolidating, Hash, bytes, owner_of, words};
 use super::shielded_spend::Proven;
 
-/// Lean `PoolBanked.pool5ConsolidateBanked 12`, its Keccak calls in one bank.
+/// The original eight-input key, including for historical proofs.
 pub fn consolidate_circuit() -> &'static LoadedSlabCircuit {
-    static C: OnceLock<LoadedSlabCircuit> = OnceLock::new();
-    C.get_or_init(|| {
-        let slbc = pool5_consolidate_banked_slbc(POOL5_QUAD_DEPTH)
+    consolidate_circuit_for(ConsolidateWidth::Eight)
+}
+
+/// Each emitted depth-12 key is loaded once, only when requested.
+pub fn consolidate_circuit_for(width: ConsolidateWidth) -> &'static LoadedSlabCircuit {
+    static TWO: OnceLock<LoadedSlabCircuit> = OnceLock::new();
+    static FOUR: OnceLock<LoadedSlabCircuit> = OnceLock::new();
+    static EIGHT: OnceLock<LoadedSlabCircuit> = OnceLock::new();
+    let key = match width {
+        ConsolidateWidth::Two => &TWO,
+        ConsolidateWidth::Four => &FOUR,
+        ConsolidateWidth::Eight => &EIGHT,
+    };
+    key.get_or_init(|| {
+        let (slbc, _) = consolidate_artifacts(POOL5_QUAD_DEPTH, width)
             .expect("the consolidate circuit is emitted at this depth");
         let mut laps = Laps::start("consolidate");
         let circuit = LoadedSlabCircuit::from_slbc_bytes(slbc).expect("the consolidate circuit loads");
@@ -35,7 +47,7 @@ pub fn consolidate_circuit() -> &'static LoadedSlabCircuit {
     })
 }
 
-/// An `8-to-1` dust consolidation as a receiver sees it: up to 8 active nullifiers (zeros in
+/// A dust consolidation as a receiver sees it: up to eight active nullifiers (zeros in
 /// unused padding slots), one consolidated output commitment, and the hiding proof.
 #[derive(Clone, Debug)]
 pub struct Consolidation {
@@ -43,6 +55,7 @@ pub struct Consolidation {
     pub nullifiers: [Hash; POOL5_CONSOLIDATE_INPUTS],
     pub out_cm: Hash,
     pub proof: Proven,
+    pub width: ConsolidateWidth,
 }
 
 impl Consolidation {
@@ -50,10 +63,19 @@ impl Consolidation {
     pub const HEAD_BYTES: usize = 32 * (2 + POOL5_CONSOLIDATE_INPUTS);
 
     pub fn to_bytes(&self) -> Vec<u8> {
+        // Existing proofs start with the slab tag after the fixed header. A
+        // leading 2 or 4 selects a smaller key unambiguously. The circuit digest
+        // in the proof statement authenticates that choice.
+        let tag: &[u8] = match self.width {
+            ConsolidateWidth::Two => &[2],
+            ConsolidateWidth::Four => &[4],
+            ConsolidateWidth::Eight => &[],
+        };
         [
             &self.anchor[..],
             self.nullifiers.as_flattened(),
             &self.out_cm[..],
+            tag,
             &self.proof.to_bytes(),
         ]
         .concat()
@@ -63,7 +85,13 @@ impl Consolidation {
         let (head, proof) = b.split_first_chunk::<{ Self::HEAD_BYTES }>()?;
         let at = |i: usize| <Hash>::try_from(&head[32 * i..32 * i + 32]).expect("32 bytes");
         let nullifiers = std::array::from_fn(|i| at(1 + i));
+        let (width, proof) = match proof {
+            [2, rest @ ..] => (ConsolidateWidth::Two, rest),
+            [4, rest @ ..] => (ConsolidateWidth::Four, rest),
+            _ => (ConsolidateWidth::Eight, proof),
+        };
         Some(Consolidation {
+            width,
             anchor: at(0),
             nullifiers,
             out_cm: at(1 + POOL5_CONSOLIDATE_INPUTS),
@@ -90,11 +118,14 @@ impl Consolidation {
     }
 
     /// Verify that this consolidation belongs to `scope`, is bound to `binding`, burns at least
-    /// two distinct active nullifiers, and satisfies `PoolBanked.pool5ConsolidateBanked 12`.
+    /// two distinct active nullifiers, and satisfies its selected banked key.
     pub fn check(&self, scope: &Hash, binding: &Hash, profile: BinZkProfile) -> Result<(), String> {
         let active = self.active_nullifiers();
         if active.len() < 2 {
             return Err("a consolidation must merge at least two notes".into());
+        }
+        if self.nullifiers[self.width.capacity()..].iter().any(|nf| *nf != [0; 32]) {
+            return Err("a consolidation with an active nullifier outside its key's width".into());
         }
         for i in 0..active.len() {
             if active[i + 1..].contains(&active[i]) {
@@ -104,7 +135,7 @@ impl Consolidation {
         let words = self.words(scope, binding);
         let mut laps = Laps::start("consolidate");
         let checked = match &self.proof {
-            Proven::Here(p) => checked::slab(consolidate_circuit(), &words, binding, profile, p)
+            Proven::Here(p) => checked::slab(consolidate_circuit_for(self.width), &words, binding, profile, p)
                 .map_err(|e| format!("a consolidation: {e}")),
             Proven::OnL1(_) => Err("a consolidation proof must be offchain slab format".into()),
         };
@@ -116,20 +147,41 @@ impl Consolidation {
 impl Consolidating {
     /// Prove this consolidation for receivers that check it at once.
     pub fn prove(&self, profile: BinZkProfile, seed: [u8; 32]) -> Result<Consolidation, String> {
-        if !(2..=POOL5_CONSOLIDATE_INPUTS).contains(&self.inputs.len()) {
-            return Err("a consolidation requires 2 to 8 active notes".into());
+        let width = ConsolidateWidth::for_inputs(self.inputs.len())
+            .ok_or("a consolidation requires 2 to 8 active notes")?;
+        self.prove_for_width(profile, seed, width)
+    }
+
+    /// A queued wallet job can still request the original eight-slot key.
+    pub(crate) fn prove_for_width(
+        &self,
+        profile: BinZkProfile,
+        seed: [u8; 32],
+        width: ConsolidateWidth,
+    ) -> Result<Consolidation, String> {
+        if !(2..=width.capacity()).contains(&self.inputs.len()) {
+            return Err("the consolidation does not fit its requested key".into());
         }
         let mut laps = Laps::start("consolidate");
         let out_note = self.out_note().ok_or("consolidation input amounts overflow")?;
         let out_cm = out_note.commitment();
+        // Reproving a queued job under a narrower key may reuse its seed.
+        // Separate those streams and keep the original stream for old jobs.
+        let domain: &[u8] = match width {
+            ConsolidateWidth::Two => b"solana-squared/shielded-consolidate/2/v1",
+            ConsolidateWidth::Four => b"solana-squared/shielded-consolidate/4/v1",
+            ConsolidateWidth::Eight => b"solana-squared/shielded-consolidate/v1",
+        };
         let mut rng = XofRng::bound(
             seed,
-            b"solana-squared/shielded-consolidate/v1",
+            domain,
             &[&self.binding, &self.root, &out_cm],
             &[&words(&self.sk_spend)],
         );
         let mut fresh = || bytes(&std::array::from_fn(|_| rng.next_u64()));
-        let dummy_owner = owner_of(&self.sk_spend, &[0u8; 32]);
+        // Only the masked slots *inside* the selected circuit need dummy paths.
+        let dummy_owner = (self.inputs.len() < width.capacity())
+            .then(|| owner_of(&self.sk_spend, &[0u8; 32]));
         let inputs: [Pool5ConsolidateInput; POOL5_CONSOLIDATE_INPUTS] =
             std::array::from_fn(|i| match self.inputs.get(i) {
                 Some(inp) => Pool5ConsolidateInput {
@@ -139,9 +191,10 @@ impl Consolidating {
                     leaf_idx: inp.at.into(),
                     path: inp.path.clone(),
                 },
+                None if i >= width.capacity() => Pool5ConsolidateInput::dummy(0, [0; 32], [0; 24]),
                 None => Pool5ConsolidateInput::dummy(
                     POOL5_QUAD_DEPTH,
-                    dummy_owner,
+                    dummy_owner.expect("masked slot inside the chosen width"),
                     fresh()[..24].try_into().expect("24 bytes"),
                 ),
             });
@@ -156,19 +209,19 @@ impl Consolidating {
             out_salt: self.out_salt,
             binding: self.binding,
         };
-        let (st, _, flat) = w.build_statement_and_trace().map_err(|e| format!("{e:?}"))?;
+        let (st, _, flat) = w.build_for_width(width).map_err(|e| format!("{e:?}"))?;
         let flat = Zeroizing::new(flat);
         if st.nfs[..self.inputs.len()].contains(&[0u8; 32]) {
             return Err("an active consolidation nullifier collided with zero".into());
         }
         laps.lap("the statement and the witness");
-        let trace = pool5_consolidate_bank_map(POOL5_QUAD_DEPTH)
-            .and_then(|m| m.bank(&flat))
+        let trace = consolidate_artifacts(POOL5_QUAD_DEPTH, width)
+            .and_then(|(_, m)| m.bank(&flat))
             .ok_or("the consolidation's trace")?;
         drop(flat);
         laps.lap("the witness in the circuit's form");
         let proof = prove_slab_circuit(
-            consolidate_circuit(),
+            consolidate_circuit_for(width),
             &st.public_words(),
             &trace,
             &self.binding,
@@ -179,10 +232,124 @@ impl Consolidating {
         .map_err(|e| format!("a consolidation: {e:?}"))?;
         laps.lap("the proof");
         Ok(Consolidation {
+            width,
             anchor: self.root,
             nullifiers: st.nfs,
             out_cm: st.cm_out,
             proof: Proven::Here(proof),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dreggference_wire::pool5::{DrgPool5Note, SparsePool5Tree};
+
+    #[test]
+    fn all_widths_preserve_the_statement_and_reject_mutations() {
+        use ConsolidateWidth::*;
+        assert_eq!(ConsolidateWidth::for_inputs(1), None);
+        assert_eq!(ConsolidateWidth::for_inputs(9), None);
+        for depth in [2, POOL5_QUAD_DEPTH] {
+            let sk = [17; 32];
+            let asset = [31; 32];
+            let mut tree = SparsePool5Tree::new(depth).unwrap();
+            let notes = std::array::from_fn::<_, 8, _>(|i| {
+                let guard = [40 + i as u8; 32];
+                let note = DrgPool5Note::standard(
+                    asset,
+                    10 + i as u64,
+                    owner_of(&sk, &guard),
+                    [70 + i as u8; 24],
+                );
+                let (at, _) = tree.insert(note.commitment()).unwrap();
+                (note, guard, at)
+            });
+            for (n, width) in (2..=8).zip([Two, Four, Four, Eight, Eight, Eight, Eight]) {
+                assert_eq!(ConsolidateWidth::for_inputs(n), Some(width));
+                let inputs = std::array::from_fn(|i| {
+                    if i >= n {
+                        return Pool5ConsolidateInput::dummy(depth, [0; 32], [0; 24]);
+                    }
+                    let (note, guardian_policy_root, at) = notes[i];
+                    Pool5ConsolidateInput {
+                        active: true,
+                        note,
+                        guardian_policy_root,
+                        leaf_idx: at.into(),
+                        path: tree.opening(at).unwrap().0,
+                    }
+                });
+                let wit = Pool5ConsolidateWitness {
+                    depth,
+                    pool_root: tree.root(),
+                    pool_scope: [9; 32],
+                    tx_asset_id: asset,
+                    sk_spend: sk,
+                    out_guardian_policy_root: [13; 32],
+                    inputs,
+                    out_salt: [7; 24],
+                    binding: [3; 32],
+                };
+                let (legacy, note, _) = wit.build_statement_and_trace().unwrap();
+                let (st, output, flat) = wit.build_for_width(width).unwrap();
+                assert_eq!((st, output), (legacy, note));
+                assert_eq!(st.cm_out, output.commitment());
+                assert_eq!(output.amount, (10..(10 + n as u64)).sum::<u64>());
+                assert!(st.nfs[..n].iter().all(|nf| *nf != [0; 32]));
+                assert!(st.nfs[n..].iter().all(|nf| *nf == [0; 32]));
+                let (slbc, map) = consolidate_artifacts(depth, width).unwrap();
+                let c = LoadedSlabCircuit::from_slbc_bytes(slbc).unwrap();
+                assert_eq!(map.bases.len(), 3 + width.capacity() * (3 + depth));
+                assert_eq!(c.pub_io_words(), &(0..48).collect::<Vec<_>>());
+                let bank = map.bank(&flat).unwrap();
+                let public = st.public_words();
+                c.check_witness(&public, &bank).unwrap();
+                if depth == POOL5_QUAD_DEPTH {
+                    assert_eq!(c.digest50(), consolidate_circuit_for(width).digest50());
+                    let key = super::super::shielded_note::ShieldedKey {
+                        asset: 1,
+                        pool: [0; 50],
+                        slack: [0; 2],
+                        floor: 1,
+                        epoch_slots: 1,
+                        out: None,
+                    };
+                    assert_eq!(key.consolidate_circuit_for(n), Some(*c.digest50()));
+                }
+                // Mutate both the statement and the matching trace word. The
+                // constraint rows must reject it even when public I/O agrees.
+                for idx in [8, 40].into_iter().chain((n < 8).then_some(8 + 4 * n)) {
+                    let mut changed = public;
+                    changed[idx] ^= 1;
+                    let mut corrupt = bank.clone();
+                    corrupt[idx] ^= 1;
+                    assert!(c.check_witness(&changed, &corrupt).is_err());
+                }
+                if width != Eight {
+                    let mut oversized = wit.clone();
+                    let (note, guardian_policy_root, at) = notes[width.capacity()];
+                    oversized.inputs[width.capacity()] = Pool5ConsolidateInput {
+                        active: true,
+                        note,
+                        guardian_policy_root,
+                        leaf_idx: at.into(),
+                        path: tree.opening(at).unwrap().0,
+                    };
+                    assert!(oversized.build_for_width(Eight).is_ok());
+                    assert_eq!(
+                        oversized.build_for_width(width),
+                        Err(dreggference_wire::pool5::Pool5Error::ConservationViolation),
+                    );
+                    // Force the first padding mask on without changing any
+                    // public words, or opening the note it would spend.
+                    let mut corrupt = bank.clone();
+                    let pad = 48 + 333 + width.capacity() * (994 + 345 * depth);
+                    corrupt[map.pos(pad)] = u64::MAX;
+                    assert!(c.check_witness(&public, &corrupt).is_err());
+                }
+            }
+        }
     }
 }

@@ -1214,7 +1214,7 @@ impl Consolidate {
             effects,
             public,
             profile: self.of.profile.of(),
-            circuit: self.of.key().consolidate_circuit(),
+            circuit: self.of.key().consolidate_circuit_for(count).ok_or("invalid consolidation width")?,
             consolidating,
         })
     }

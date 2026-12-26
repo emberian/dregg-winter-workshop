@@ -1479,6 +1479,41 @@ impl Pool5SpendWitness {
 /// Number of input note slots in `PanZk.Pool.Pool5Consolidate.pool5ConsolidateCircuit` (`8`).
 pub const POOL5_CONSOLIDATE_INPUTS: usize = 8;
 
+/// Off-chain banked key families. Each retains the same 48 public words, with
+/// nullifiers beyond the selected capacity constrained to zero in the circuit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConsolidateWidth {
+    Two,
+    Four,
+    Eight,
+}
+
+impl ConsolidateWidth {
+    pub const fn for_inputs(count: usize) -> Option<Self> {
+        match count {
+            2 => Some(Self::Two),
+            3..=4 => Some(Self::Four),
+            5..=8 => Some(Self::Eight),
+            _ => None,
+        }
+    }
+
+    pub const fn capacity(self) -> usize {
+        match self {
+            Self::Two => 2,
+            Self::Four => 4,
+            Self::Eight => 8,
+        }
+    }
+
+    /// Lean `slotWords`: each omitted slot keeps only its 18 zero opening
+    /// words, dropping the extra amount word and all hash and path words.
+    pub const fn trace_words(self, depth: usize) -> usize {
+        pool5_consolidate_words(depth)
+            - (POOL5_CONSOLIDATE_INPUTS - self.capacity()) * (976 + 345 * depth)
+    }
+}
+
 /// Number of public `u64` words in `pool5ConsolidateCircuit` (`48` words):
 /// `pool_root(4) || pool_scope(4) || nf0..nf7(32) || cm_out(4) || binding(4)`.
 pub const POOL5_CONSOLIDATE_PUB_WORDS: usize = 48;
@@ -1598,6 +1633,18 @@ impl Pool5ConsolidateWitness {
     pub fn build_statement_and_trace(
         &self,
     ) -> Result<(Pool5ConsolidatePublic, DrgPool5Note, Vec<u64>), Pool5Error> {
+        self.build_for_width(ConsolidateWidth::Eight)
+    }
+
+    /// Synthesize a trace for the selected banked key. Refuse any active input
+    /// outside its capacity before doing work on the shared key or the tree.
+    pub fn build_for_width(
+        &self,
+        width: ConsolidateWidth,
+    ) -> Result<(Pool5ConsolidatePublic, DrgPool5Note, Vec<u64>), Pool5Error> {
+        if self.inputs[width.capacity()..].iter().any(|inp| inp.active) {
+            return Err(Pool5Error::ConservationViolation);
+        }
         if self.depth == 0 || self.depth > POOL5_QUAD_DEPTH {
             return Err(Pool5Error::InvalidDepth);
         }
@@ -1608,7 +1655,7 @@ impl Pool5ConsolidateWitness {
         let mut eff = [0u64; POOL5_CONSOLIDATE_INPUTS];
         let mut nfs = [[0u8; 32]; POOL5_CONSOLIDATE_INPUTS];
 
-        for (i, inp) in self.inputs.iter().enumerate() {
+        for (i, inp) in self.inputs[..width.capacity()].iter().enumerate() {
             if inp.path.len() != self.depth {
                 return Err(Pool5Error::MerklePathMismatch);
             }
@@ -1663,7 +1710,7 @@ impl Pool5ConsolidateWitness {
         };
 
         // Sequential `SlabM` cursor — zero hardcoded magic offsets!
-        let mut w = Vec::with_capacity(pool5_consolidate_words(self.depth));
+        let mut w = Vec::with_capacity(width.trace_words(self.depth));
         let push32 = |w: &mut Vec<u64>, v: &[u8; 32]| {
             for i in 0..4 {
                 w.push(u64::from_le_bytes(v[8 * i..8 * i + 8].try_into().unwrap()));
@@ -1693,8 +1740,8 @@ impl Pool5ConsolidateWitness {
         let pk_out = push_hash(&mut w, POOL5_PK_TAG, &self.sk_spend);
         debug_assert_eq!(pk_out, pk_prf);
 
-        // 3. Eight masked input slots (`consolidateInputW`):
-        for (i, inp) in self.inputs.iter().enumerate() {
+        // 3. Masked input slots followed by zero openings (`consolidateSlot`).
+        for (i, inp) in self.inputs[..width.capacity()].iter().enumerate() {
             w.push(if inp.active { u64::MAX } else { 0 });
             push32(&mut w, &inp.guardian_policy_root);
             push32(&mut w, &inp.note.asset_id);
@@ -1748,6 +1795,8 @@ impl Pool5ConsolidateWitness {
             }
         }
 
+        w.resize(w.len() + 18 * (POOL5_CONSOLIDATE_INPUTS - width.capacity()), 0);
+
         // 4. Balanced overflow-free addition tree (`7` words):
         w.extend_from_slice(&[s01, s23, s45, s67, s03, s47, total_amt]);
 
@@ -1786,7 +1835,7 @@ impl Pool5ConsolidateWitness {
             }
         }
 
-        debug_assert_eq!(w.len(), pool5_consolidate_words(self.depth));
+        debug_assert_eq!(w.len(), width.trace_words(self.depth));
         Ok((stmt, out_note, w))
     }
 }

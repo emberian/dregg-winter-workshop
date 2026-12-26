@@ -14,6 +14,7 @@
 //! word `m` of bank slot `k`, every other word moves down past the calls before it. Host proofs
 //! keep the flat keys.
 
+use crate::pool5::ConsolidateWidth;
 use dsig_solana_wire::pcs::SolanaSecurityTier;
 use dsig_solana_wire::prover::ProvedSlab;
 use zeroize::Zeroizing;
@@ -176,13 +177,18 @@ struct OffchainBanked {
     map: BankMap,
 }
 
-static CONSOLIDATE_LOADED: [std::sync::OnceLock<OffchainBanked>; 2] =
-    [const { std::sync::OnceLock::new() }; 2];
+static CONSOLIDATE_LOADED: [std::sync::OnceLock<OffchainBanked>; 6] =
+    [const { std::sync::OnceLock::new() }; 6];
 
-fn loaded_consolidate(depth: usize) -> Option<&'static OffchainBanked> {
-    let (slot, art) = match depth {
-        2 => (0, artifact!("pool5_consolidate_banked_d2", 450_000)),
-        12 => (1, artifact!("pool5_consolidate_banked_d12", 850_000)),
+fn loaded_consolidate(depth: usize, width: ConsolidateWidth) -> Option<&'static OffchainBanked> {
+    use ConsolidateWidth::*;
+    let (slot, art) = match (depth, width) {
+        (2, Eight) => (0, artifact!("pool5_consolidate_banked_d2", 450_000)),
+        (12, Eight) => (1, artifact!("pool5_consolidate_banked_d12", 850_000)),
+        (2, Two) => (2, artifact!("pool5_consolidate_2in_banked_d2", 450_000)),
+        (12, Two) => (3, artifact!("pool5_consolidate_2in_banked_d12", 850_000)),
+        (2, Four) => (4, artifact!("pool5_consolidate_4in_banked_d2", 450_000)),
+        (12, Four) => (5, artifact!("pool5_consolidate_4in_banked_d12", 850_000)),
         _ => return None,
     };
     Some(CONSOLIDATE_LOADED[slot].get_or_init(|| {
@@ -193,19 +199,29 @@ fn loaded_consolidate(depth: usize) -> Option<&'static OffchainBanked> {
             map.banked_words(),
             "consolidate bank map and SLBC agree on the banked trace length"
         );
+        assert_eq!(map.flat_words, width.trace_words(depth));
+        assert_eq!(map.bases.len(), 3 + width.capacity() * (3 + depth));
         OffchainBanked { slbc, map }
     }))
+}
+
+/// The matching Lean-emitted banked key and trace permutation for one width.
+pub fn consolidate_artifacts(
+    depth: usize,
+    width: ConsolidateWidth,
+) -> Option<(&'static [u8], &'static BankMap)> {
+    loaded_consolidate(depth, width).map(|l| (l.slbc.as_slice(), &l.map))
 }
 
 /// Raw `SLBC` v2 bytes of Lean `PoolBanked.pool5ConsolidateBanked depth` (`depth` in `{2, 12}`),
 /// for host / WASM `dsig-slab` proving and verification.
 pub fn pool5_consolidate_banked_slbc(depth: usize) -> Option<&'static [u8]> {
-    loaded_consolidate(depth).map(|l| l.slbc.as_slice())
+    consolidate_artifacts(depth, ConsolidateWidth::Eight).map(|(slbc, _)| slbc)
 }
 
 /// Lean-emitted bank map of `PoolBanked.pool5ConsolidateBanked depth` (`depth` in `{2, 12}`).
 pub fn pool5_consolidate_bank_map(depth: usize) -> Option<&'static BankMap> {
-    loaded_consolidate(depth).map(|l| &l.map)
+    consolidate_artifacts(depth, ConsolidateWidth::Eight).map(|(_, map)| map)
 }
 
 fn loaded(circuit: BankedCircuit, depth: usize) -> Option<&'static Loaded> {
@@ -365,14 +381,22 @@ mod tests {
 
     #[test]
     fn consolidate_banked_map_matches_slbc() {
+        use ConsolidateWidth::*;
         for d in [2, 12] {
-            let slbc = pool5_consolidate_banked_slbc(d).expect("consolidate SLBC");
-            let map = pool5_consolidate_bank_map(d).expect("consolidate bmap");
-            assert_eq!(map.flat_words, crate::pool5::pool5_consolidate_words(d));
-            let pub_end = map.bases.first().copied().unwrap_or(map.flat_words);
-            assert!(pub_end >= crate::pool5::POOL5_CONSOLIDATE_PUB_WORDS);
-            assert!((0..pub_end).all(|i| map.pos(i) == i));
-            assert!(slbc.starts_with(b"SLBC"));
+            for (width, calls) in [(Two, 33), (Four, 63), (Eight, 123)] {
+                let (slbc, map) = consolidate_artifacts(d, width).expect("consolidate key and map");
+                if d == 12 {
+                    assert_eq!(map.bases.len(), calls);
+                    let mut pin = [0; 50];
+                    dsig_field::keccak::turboshake256(slbc, dsig_field::keccak::DOMAIN_GATE_TABLE, &mut pin);
+                    eprintln!("Pool5 {width:?}: {pin:?}");
+                }
+                assert_eq!(map.flat_words, width.trace_words(d));
+                let pub_end = map.bases.first().copied().unwrap_or(map.flat_words);
+                assert!(pub_end >= crate::pool5::POOL5_CONSOLIDATE_PUB_WORDS);
+                assert!((0..pub_end).all(|i| map.pos(i) == i));
+                assert!(slbc.starts_with(b"SLBC"));
+            }
         }
     }
 }

@@ -1083,7 +1083,9 @@ fn a_spend_that_does_not_add_up_is_refused_before_it_is_proved() {
 #[test]
 fn two_input_spend_and_eight_to_one_consolidate_end_to_end() {
     use solana2_prover::shielded_consolidate::Consolidation;
-    use solana2_prover::shielded_note::consolidate_binding;
+    use solana2_prover::shielded_note::{
+        CONSOLIDATE_FOUR_CIRCUIT, CONSOLIDATE_TWO_CIRCUIT, ConsolidateJob, consolidate_binding,
+    };
     use solana2_prover::shielded_spend::Spend;
     me();
 
@@ -1110,7 +1112,7 @@ fn two_input_spend_and_eight_to_one_consolidate_end_to_end() {
     proved.check(&job.spending.scope, 500_000_000, &job.spending.binding, job.profile).unwrap();
 
     // 2. Four 0.1 SOL dust notes across distinct diversified addresses -> 0.35 SOL exit advises consolidate,
-    //    then 8-to-1 ShieldedConsolidate merges all 4 into 1 fresh 0.4 SOL note!
+    //    then ShieldedConsolidate merges all 4 into one fresh 0.4 SOL note.
     let mut dust_records = Vec::new();
     let mut dust_leaves = vec![json!(hex(&[2; 32]))];
     for i in 0..4u8 {
@@ -1124,6 +1126,16 @@ fn two_input_spend_and_eight_to_one_consolidate_end_to_end() {
     let too_fragmented = json!({ "shieldedExit": { "of": of, "to": hex(&[0xab; 32]), "lamports": "340000000", "fee": "10000000" } });
     assert!(review(&too_fragmented)["refused"].as_str().unwrap().contains("consolidate up to 8 notes first"));
 
+    // Select the key after note selection. A three-note request needs the four-slot key.
+    for (cap, key) in [(2, CONSOLIDATE_TWO_CIRCUIT), (3, CONSOLIDATE_FOUR_CIRCUIT)] {
+        let req = json!({ "shieldedConsolidate": { "of": of, "asset": "0", "maxNotes": cap } });
+        let shown = review(&req);
+        let signed = sign(&req, &shown["shown"]).unwrap();
+        assert_eq!(signed["count"], json!(cap));
+        let job = ConsolidateJob::from_bytes(&take_job().unwrap()).unwrap();
+        assert_eq!(job.consolidating.inputs.len(), cap);
+        assert_eq!(job.circuit, key);
+    }
     let cons_req = json!({ "shieldedConsolidate": { "of": of, "asset": "0" } });
     let cr = review(&cons_req);
     assert_eq!(cr["refused"], Value::Null, "{cr}");
@@ -1132,6 +1144,7 @@ fn two_input_spend_and_eight_to_one_consolidate_end_to_end() {
     assert_eq!(cs["count"], json!(4));
     assert_eq!(cs["amount"], json!("400000000"));
     let cjob = take_job().expect("consolidate job");
+    assert_eq!(ConsolidateJob::from_bytes(&cjob).unwrap().circuit, CONSOLIDATE_FOUR_CIRCUIT);
     let proof_bytes = solana2_prover::prove(&cjob).unwrap();
     let cons = Consolidation::from_bytes(&proof_bytes).unwrap();
     assert_eq!(cons.active_nullifiers().len(), 4);
