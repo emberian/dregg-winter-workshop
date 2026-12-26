@@ -9,7 +9,8 @@ use dsig_realcrypto::{
     mlkem_diversified::Wallet,
     mlkem1024::MlKem1024DecapsKey,
     pq_multikey_fmd::{
-        FmdTag, MultiKeyFmdPublicKey, MultiKeyFmdSecret, SHIELDED_PAY_GAMMAS, ServerDetectionKey, payment_digest,
+        FmdTag, MultiKeyFmdPublicKey, MultiKeyFmdSecret, SHIELDED_PAY_GAMMAS, ServerDetectionKey, note_flag_seed,
+        payment_digest,
     },
 };
 use oblivious_naming::{
@@ -285,7 +286,8 @@ fn scan_payments(
         // Force one false candidate at the word boundary by flagging Bob's frame for Alice.
         let key = if matches!(i, 0 | 63 | 64) { public } else { &other };
         let digest = payment_digest(&bytes(&NOTES), epoch, &frame);
-        let flag = FmdTag::flag_with_seed(key, &digest, &[180 + i; 32]).to_bytes();
+        // The flag's seed is of the note that the frame encrypts: whoever opens the frame recomputes the flag.
+        let flag = FmdTag::flag_with_seed(key, &digest, &note_flag_seed(&note.preimage())).to_bytes();
         snapshot.update(&digest).update(&flag);
         flags.push((FmdTag::from_bytes(&flag).unwrap(), digest));
         frames.push(frame);
@@ -309,6 +311,10 @@ fn scan_payments(
         .filter_map(|i| {
             let envelope = NoteDiscoveryEnvelope::decode(&frames[i]).unwrap();
             let plaintext = custody.open_note_discovery(&envelope).ok()?;
+            // Before reacting to a hit: the posted flag is the one a sender of this note makes for this key and frame.
+            let (flag, digest) = &flags[i];
+            assert!(flag.verify_sender(public, digest, &note_flag_seed(plaintext.as_slice())));
+            assert!(!flag.verify_sender(&other, digest, &note_flag_seed(plaintext.as_slice())));
             let note = DrgPool5Note::from_preimage(plaintext.as_slice().try_into().unwrap()).unwrap();
             Some((i, note))
         })

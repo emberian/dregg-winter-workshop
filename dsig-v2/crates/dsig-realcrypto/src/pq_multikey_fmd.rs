@@ -7,14 +7,17 @@
 //! Resolve and authenticate the full public key before flagging. Use a fresh
 //! master per epoch, and send each detection key privately to a different
 //! operator. A flag travels alongside a DRGDISC2 frame, never inside it.
-//! Encrypt a fresh 32-byte flag seed inside the authenticated note before
-//! computing its frame digest. Use [`FmdTag::flag_with_seed`] and [`ServerDetectionKey::test_for`] with the same
+//! The flag seed is [`note_flag_seed`] of the note plaintext that the frame
+//! encrypts, so the recipient recovers it by opening the note and the frame
+//! carries no extra field. Use [`FmdTag::flag_with_seed`] and [`ServerDetectionKey::test_for`] with the same
 //! [`payment_digest`]. Keep the intersection and subsequent fetches private.
 //! Giving a mirror the wallet's separate DRGDISC2 hint key or directory ID
 //! can let it filter further. Only give it a [`ServerDetectionKey`].
 //! After a hit, authenticate the note and check [`FmdTag::verify_sender`]
-//! with the recovered seed before reacting. The public pads do not authenticate
-//! arbitrary flags to mirrors. Never expose a mirror's test as a reaction oracle.
+//! with the recomputed seed before reacting. A mirror cannot make that check.
+//! The pads are keyed by the public key, so a mirror also accepts a flag that
+//! anyone holding the public key moved to another payment, and it reads no
+//! share but its own. Never expose a mirror's test as a reaction oracle.
 //!
 //! With independent uniform foreign residuals, gamma bits admit 1/2^gamma
 //! unrelated frames. Colluding mirrors can intersect their results. A mirror
@@ -144,6 +147,13 @@ fn dot(a: &[u32], b: &[u32]) -> u32 {
 /// resulting digest to mirrors in the same ordered snapshot as the flags.
 pub fn payment_digest(pool_home: &[u8; 32], epoch: u64, frame: &[u8]) -> [u8; 32] {
     hash(b"DRGPOOL5/DRGDISC2", &[pool_home, &epoch.to_le_bytes(), frame])
+}
+
+/// The flag seed of a payment: a digest of the note plaintext that its DRGDISC2 frame encrypts.
+/// The plaintext must hold a secret that only the sender and the recipient know (a DRGPOOL5 note
+/// has a 192-bit salt). Whoever learns the plaintext can recompute the flag and name its recipient.
+pub fn note_flag_seed(note_plaintext: &[u8]) -> Zeroizing<[u8; 32]> {
+    Zeroizing::new(hash(b"note-seed", &[note_plaintext]))
 }
 
 // Prehash the complete public pad context once. The mirror needs only
@@ -478,8 +488,9 @@ impl FmdTag {
         Self { u, v, header }
     }
 
-    /// Re-encrypt using the seed recovered from the authenticated plaintext.
-    /// Check the entire canonical flag, including the shares of all other mirrors.
+    /// Recompute the flag from the seed of the authenticated plaintext ([`note_flag_seed`]) and
+    /// compare the entire canonical flag: the header and the share of every mirror, under this
+    /// public key, its schedule and this payment.
     pub fn verify_sender(&self, pk: &MultiKeyFmdPublicKey, payment: &[u8; 32], seed: &[u8; 32]) -> bool {
         let expected = Self::flag_with_seed(pk, payment, seed);
         bool::from(expected.to_bytes().ct_eq(&self.to_bytes()))
@@ -768,6 +779,48 @@ mod tests {
             changed[i] ^= 1;
             assert!(!FmdTag::from_bytes(&changed).unwrap().verify_sender(&pk, &payment, &seed));
         }
+    }
+
+    #[test]
+    fn mirrors_accept_a_moved_or_reshared_flag_and_the_recipient_check_refuses_it() {
+        let sk = MultiKeyFmdSecret::from_seed(&[11; 32], &SHIELDED_PAY_GAMMAS).unwrap();
+        let pk = sk.public_key();
+        let mirrors = keys(&sk);
+        let note = [12u8; 96];
+        let seed = note_flag_seed(&note);
+        assert_ne!(*seed, *note_flag_seed(&[13u8; 96]));
+        let paid = payment_digest(&[6; 32], 10, b"the frame of the payment");
+        let tag = FmdTag::flag_with_seed(&pk, &paid, &seed);
+        assert!(mirrors.iter().all(|dk| dk.test_for(&tag, &paid)));
+        assert!(tag.verify_sender(&pk, &paid, &seed));
+
+        // The public key is enough to move a flag to another frame: each share changes by the
+        // difference of two public pads. Every mirror accepts the result at the new payment.
+        let other = payment_digest(&[6; 32], 10, b"another frame");
+        let moved = FmdTag {
+            u: tag.u.clone(),
+            header: tag.header,
+            v: tag
+                .v
+                .iter()
+                .enumerate()
+                .map(|(m, v)| {
+                    let key = mask_key(&pk, m as u8);
+                    v.wrapping_sub(pad(&key, &tag.header, &paid))
+                        .wrapping_add(pad(&key, &tag.header, &other))
+                })
+                .collect(),
+        };
+        assert!(mirrors.iter().all(|dk| dk.test_for(&moved, &other)));
+        assert!(!moved.verify_sender(&pk, &other, &seed));
+        assert!(!moved.verify_sender(&pk, &paid, &seed));
+
+        // A mirror reads its own share only: another mirror's share can be anything.
+        let mut reshared = FmdTag::from_bytes(&tag.to_bytes()).unwrap();
+        reshared.v[1] = reshared.v[1].wrapping_add(1 << 31);
+        assert!(mirrors[0].test_for(&reshared, &paid));
+        assert!(!mirrors[1].test_for(&reshared, &paid));
+        assert!(!reshared.verify_sender(&pk, &paid, &seed));
     }
 
     #[test]

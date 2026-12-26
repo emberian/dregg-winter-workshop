@@ -62,32 +62,35 @@ theorem prfExpand_of_draws {loss : Nat}
   rintro d e ⟨keys, pay, send⟩
   rw [keys, pay, send]
 
-/-- Pair the challenge rows before constructing the observer's flag.
-No agreement on the missing secret key is required. -/
+/-- Pair the challenge rows before constructing the observer's flag: the public key of one
+draw with the key of another whose row of mirror m is replaced by that draw's uniform words.
+The keys of the other mirrors agree. No agreement on the key of mirror m is required. -/
 theorem decisionRingLwe_of_draws (master : Draw n M → Master n M) {loss : Nat}
     (coupled : PrhlTriple T tapes tapes (fun d e =>
-      let pk := publicKey suite.matrix e.independent
-      let challenge := { pk with t := fun j => if j = m then e.uniformShare else pk.t j }
-      wireKey (publicKey suite.matrix (master d)) = wireKey challenge ∧
-      (∀ j, j ≠ m → (master d).dk j = e.independent.dk j) ∧
+      wireKey (publicKey suite.matrix (master d)) =
+        wireKey (withRow (publicKey suite.matrix (master e)) m e.uniformShare) ∧
+      (∀ j, j ≠ m → (master d).dk j = (master e).dk j) ∧
       d.payment = e.payment ∧ d.sender = e.sender) loss) :
     DecisionRingLwe suite tapes J m D master loss := by
   intro hidden
   apply prhl_triple_distinguisher_bound coupled
     (fun d => D (observe suite J (master d)
       (wireKey (publicKey suite.matrix (master d))) d.payment d.sender))
-    (fun e =>
-      let pk := publicKey suite.matrix e.independent
-      let challenge := { pk with t := fun j => if j = m then e.uniformShare else pk.t j }
-      D (observe suite J e.independent (wireKey challenge) e.payment e.sender))
+    (fun e => D (observe suite J (master e)
+      (wireKey (withRow (publicKey suite.matrix (master e)) m e.uniformShare)) e.payment e.sender))
   rintro d e ⟨rows, secret, pay, send⟩
-  have eq : (fun j => if J j then some ((master d).dk j) else none) =
-      (fun j => if J j then some (e.independent.dk j) else none) := by
-    funext j
-    by_cases hm : j = m
-    · simp [hm, hidden]
-    · simp [secret j hm]
-  simp only [observe, rows, eq, pay, send]
+  have keys : observe suite J (master d)
+        (wireKey (withRow (publicKey suite.matrix (master e)) m e.uniformShare)) e.payment e.sender =
+      observe suite J (master e)
+        (wireKey (withRow (publicKey suite.matrix (master e)) m e.uniformShare)) e.payment e.sender := by
+    apply observe_keys
+    intro j hj
+    have hm : j ≠ m := by
+      intro h
+      rw [h, hidden] at hj
+      exact absurd hj (by decide)
+    exact secret j hm
+  rw [rows, pay, send, keys]
 
 /-- A joint pairing with a uniform 32-bit word bounds every event on the
 foreign residual. The count is on the product space, including all q words. -/
@@ -108,38 +111,33 @@ private theorem first_mass (r : Dist T Int) (event : Int → Bool) (len : Nat)
   rw [qsum_mul_left]
   rfl
 
-/-- For a bounded signed noise value at each draw, enumerate every allowed
-dither offset once. A permutation of the expanded tape space linking this
-sampler to the actual residual suffices simultaneously for all events. -/
-theorem guardedDither_of_offsets
-    (fits : 2 * (8 * n) < width (2^32) (g m)) (noiseAt : Fin T → Int)
-    (bound : ∀ i, (noiseAt i).natAbs ≤ 8 * n)
+/-- Enumerate every allowed dither offset once at each draw. A permutation of the expanded
+tape space under which the sum of the sender's dither and mirror m's noise is that draw's
+noise plus the enumerated offset suffices for `DitherUniform`, for all events at once. -/
+theorem ditherUniform_of_offsets
     (π : Fin (T * (width (2^32) (g m) - 2 * (8 * n))) →
       Fin (T * (width (2^32) (g m) - 2 * (8 * n))))
     (inj : Function.Injective π)
-    (sample : ∀ i j, ownResidual suite tapes g m (finProdSplit (π (finProdJoin i j))).1 =
-      ((8 * n : Nat) : Int) + noiseAt i + j.val)
-    (event : Int → Bool) : GuardedDither suite tapes g m event := by
+    (sample : ∀ i j,
+      (honestCoins suite tapes g (finProdSplit (π (finProdJoin i j))).1).dither m +
+          honestNoise suite tapes g m (finProdSplit (π (finProdJoin i j))).1 =
+        ((8 * n + j.val : Nat) : Int) + honestNoise suite tapes g m i)
+    (event : Int → Bool) : DitherUniform suite tapes g m event := by
   let len := width (2^32) (g m) - 2 * (8 * n)
-  let shift := fun i => (((8 * n : Nat) : Int) + noiseAt i).toNat
-  refine ⟨fits, shift, fun i => ?_, ?_⟩
-  · have := bound i
-    unfold shift
-    omega
-  · rw [← first_mass (ownResidual suite tapes g m) event len π inj, qsum_mul_prod]
-    apply qsum_congr
-    intro i
-    change _ = qsum len (fun j => if event ((shift i + j.val : Nat) : Int) then 1 else 0)
-    apply qsum_congr
-    intro j
-    rw [sample]
-    have eq : ((8 * n : Nat) : Int) + noiseAt i + j.val = ((shift i + j.val : Nat) : Int) := by
-      have := bound i
-      unfold shift
-      omega
-    rw [eq]
+  let sum : Dist T Int := fun i => (honestCoins suite tapes g i).dither m + honestNoise suite tapes g m i
+  show len * sum.mass event =
+    qsum T fun i => qsum len fun o =>
+      if event (((8 * n + o.val : Nat) : Int) + honestNoise suite tapes g m i) then 1 else 0
+  rw [← first_mass sum event len π inj, qsum_mul_prod]
+  apply qsum_congr
+  intro i
+  apply qsum_congr
+  intro j
+  show (if event ((honestCoins suite tapes g (finProdSplit (π (finProdJoin i j))).1).dither m +
+      honestNoise suite tapes g m (finProdSplit (π (finProdJoin i j))).1) then 1 else 0) = _
+  rw [sample]
 
 #assert_std_axioms checkPosted_iff changed_mirror_word_refused prfExpand_of_draws
-  decisionRingLwe_of_draws ringLweResidual_of_pairing guardedDither_of_offsets
+  decisionRingLwe_of_draws ringLweResidual_of_pairing ditherUniform_of_offsets
 
 end Dsig.Crypto.PqMultiKeyFmd
