@@ -20,11 +20,12 @@
 //! record ([`oblivious_naming::mail`]). The last [`KEPT`] are kept. One that is gone before it was read is not money lost: the payer has the seed too.
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use dsig_binfield::BinZkProfile;
 use dsig_field::keccak::digest50_framed;
 use dsig_slab::micro_voleith::MicroVoleithProfile;
+use dsig_solana_wire::ledger_run::{GENERATION, next_first};
 use oblivious_naming::kept;
 use oblivious_naming::ledger::{self, DEPTH};
 use oblivious_naming::mail::ENVELOPE_BYTES;
@@ -60,17 +61,44 @@ fn seed() -> [u8; 32] {
     short_digest(b"solana-squared.names-key/v1", &[&0u64.to_le_bytes()])
 }
 
-/// The keys of the directory's account as it is.
-fn keys(v: &VkAccount) -> Result<Arc<Keys>, String> {
-    static LAST: Mutex<Option<Arc<Keys>>> = Mutex::new(None);
-    let vk = narrow(&v.vk).ok_or("the directory's key")?;
-    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(k) = last.as_ref().filter(|k| k.vk() == vk) {
-        return Ok(k.clone());
+/// All directory accounts use the same seed. Keep the two most recent
+/// generations so a speculative rollover leaves both sides available.
+struct Generation {
+    number: u64,
+    choices: [OnceLock<Keys>; CHOICES as usize],
+    #[cfg(test)]
+    built: std::sync::atomic::AtomicUsize,
+}
+
+impl Generation {
+    // Compute the tree only once per choice, outside the cache mutex.
+    fn choice(&self, c: u32) -> &Keys {
+        self.choices[c as usize].get_or_init(|| {
+            #[cfg(test)]
+            self.built.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Keys::of_generation(seed(), self.number, c)
+        })
     }
-    let k = Arc::new(Keys::held(seed(), &vk, v.nonce).ok_or("the directory's account is not under a key of its own")?);
-    *last = Some(k.clone());
-    Ok(k)
+
+    fn candidates(&self) -> impl Iterator<Item = &Keys> {
+        (0..CHOICES).map(|c| self.choice(c))
+    }
+}
+
+fn keys(nonce: u64) -> Arc<Generation> {
+    static RECENT: Mutex<VecDeque<Arc<Generation>>> = Mutex::new(VecDeque::new());
+    let number = nonce / GENERATION;
+    let mut recent = RECENT.lock().unwrap_or_else(|e| e.into_inner());
+    let found = recent.iter().position(|g| g.number == number).and_then(|i| recent.remove(i));
+    let g = found.unwrap_or_else(|| Arc::new(Generation {
+        number,
+        choices: std::array::from_fn(|_| OnceLock::new()),
+        #[cfg(test)]
+        built: std::sync::atomic::AtomicUsize::new(0),
+    }));
+    recent.push_front(g.clone());
+    recent.truncate(2);
+    g
 }
 
 fn short_digest(label: &[u8], parts: &[&[u8]]) -> [u8; 32] {
@@ -89,7 +117,7 @@ pub fn is_names(k: &Root) -> bool {
 
 /// The account, as every ledger begins with it.
 pub fn genesis() -> Vec<(Root, Account)> {
-    vec![(account(), step::account(&Keys::new(seed()).vk(), &FRESH))]
+    vec![(account(), step::account(&keys(0).choice(0).vk(), &FRESH))]
 }
 
 /// Whether nothing kept has changed yet, so that the account has no root.
@@ -320,17 +348,21 @@ impl Book {
         }
         let state = commitment(names, studio, doors);
         let key = account();
-        match held(batch.ledger()) {
-            None => return Err("this ledger does not begin with the directory's account".into()),
-            Some(v) if due(v.nonce) => {
-                let (now, nonce) = (keys(v)?, v.nonce);
-                let next = (0..CHOICES).filter_map(|c| Some(now.next(nonce, c)?.vk())).find(|k| batch.may_change(&key, k, nonce)).ok_or("no next key of the directory's account has a place")?;
-                let by = now.changes(&key, &next, nonce, batch.instance()).ok_or("the directory's account has no change of key left")?;
-                batch.change_key(key, next, by).map_err(|e| format!("{e:?}"))?;
-            }
-            Some(_) => {}
+        let v = held(batch.ledger()).ok_or("this ledger does not begin with the directory's account")?;
+        let nonce = v.nonce;
+        let vk = narrow(&v.vk).ok_or("the directory's key")?;
+        let current = keys(nonce);
+        let now = current.candidates().find(|k| k.vk() == vk).ok_or("the directory's account is not under a key of its own")?;
+        if !due(nonce) {
+            return step(batch, key, state, seq, now);
         }
-        step(batch, key, state, seq)
+
+        let no_place = "no next key of the directory's account has a place";
+        let generation = keys(next_first(nonce).ok_or(no_place)?);
+        let next = generation.candidates().find(|k| batch.may_change(&key, &k.vk(), nonce)).ok_or(no_place)?;
+        let by = now.changes(&key, &next.vk(), nonce, batch.instance()).ok_or("the directory's account has no change of key left")?;
+        batch.change_key(key, next.vk(), by).map_err(|e| format!("{e:?}"))?;
+        step(batch, key, state, seq, next)
     }
 
     /// What of this goes into the batch's data: blocks of four words, of which the last ends in a mark and the number of words before the two.
@@ -358,13 +390,16 @@ impl Book {
 }
 
 /// Move the directory's account to `state`. It has no lamports and pays no fee.
-fn step(batch: &mut Batch, key: Root, state: Root, seq: u64) -> Result<(), String> {
+fn step(batch: &mut Batch, key: Root, state: Root, seq: u64, signer: &Keys) -> Result<(), String> {
     let moves = Moves::lamports(0);
     let salt = [seq, SALT, 0, 0];
     let tx = tx_of(&salt, &[], std::iter::once(key));
     let digest = batch.leg_digest(&tx, &key, &state, &moves).ok_or("the directory's account")?;
     let v = held(batch.ledger()).ok_or("the directory's account")?;
-    let auth = Auth::Signed(keys(v)?.sign(v.nonce, &digest).ok_or("the directory's account has a change of key overdue")?);
+    if wide(&signer.vk()) != v.vk {
+        return Err("the directory's account is not under a key of its own".into());
+    }
+    let auth = Auth::Signed(signer.sign(v.nonce, &digest).ok_or("the directory's account has a change of key overdue")?);
     batch.transaction(&Transaction { salt, legs: vec![StepLeg { key, commitment: state, moves, auth }], ..Transaction::default() }).map_err(|e| format!("{e:?}"))
 }
 
@@ -414,10 +449,14 @@ mod tests {
         let mut l = Ledger::genesis(vec![(account(), Account::Vk(v))], &[]).unwrap();
         let (mut names, studio) = (Arc::new(Names::new(&inst).unwrap()), studio());
         let (book, doors) = (Book { moved: true, ..Book::default() }, [0; 32]);
+        let next = keys(GENERATION);
         for (seq, nonce) in [(1, 768), (2, 1_025), (3, 1_026)] {
             let mut b = Batch::new(inst, &l);
             b.tick();
+            let mut preview = b.clone();
+            book.seal(&mut names.clone(), &studio, &doors, &mut preview, seq).unwrap();
             book.seal(&mut names, &studio, &doors, &mut b, seq).unwrap();
+            assert_eq!(preview.proving_tape(), b.proving_tape());
             b.proving_tape().run().unwrap();
             assert!(b.claims().is_empty());
             l = b.ledger().clone();
@@ -425,6 +464,8 @@ mod tests {
             assert!(held_by(&names, &studio, &doors, &doors, &inst, &l));
         }
         assert_ne!(held(&l).unwrap().vk, wide(&first.vk()));
+        assert_eq!(held(&l).unwrap().vk, wide(&next.choices[0].get().unwrap().vk()));
+        assert_eq!(next.built.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
 
     #[test]
