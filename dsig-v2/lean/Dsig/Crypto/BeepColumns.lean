@@ -10,6 +10,10 @@ In Construction 4.5 each half of a fold can still contain many rows.
 The zero evader acts on the whole linear code of `k * n` scalars.
 The list and line bounds see only `n` columns. Two errors in the same
 column count once, and the threshold stays `D + 1` at every width.
+
+`beep` is Theorem 3.4 for any code whose interleaving is list decodable
+(`Decodable`), `beep_support` its form with the factor `M`, and
+`interleaved_beep` the case of the Johnson list (`decodable_of_distance`).
 -/
 
 namespace Dsig.Crypto.Beep.Columns
@@ -81,28 +85,86 @@ def pretender (C : Code F n) (w : Weights F) (D : Nat)
   ¬ ∃ x y : CW (code C k), ∀ i, fold w a (u i) (v i) = read c i →
     u i = read x i ∧ v i = read y i
 
-/-- One binary reduction of two k-row bundles. A single vector of m
-field elements is the reply for each bundle, regardless of its width. -/
-theorem interleaved_beep (S : List F) (hn : S.Nodup) (w : Weights F)
-    (u v : Fin n → Fin k → F) (φ : ZeroEvader (code C k) zs m E)
+/-- Distinct interleaved codewords differ in at least `d` columns. -/
+theorem column_distance (C : Code F n)
     (hd : ∀ x y : CW C, x ≠ y → d ≤ (errors x.val y.val).length)
-    (hl : BinPcsAffine.johnsonList n (n-D) (n-d) = some L) :
-    let count := fun z (x y : Fin m → F) => S.countP fun a => decide
-      (∃ c, pretender C w D u v a c ∧ consistent w φ (fun _ => x) (fun _ => y) z a c)
-    zs.countP (fun z => decide (∃ x y, D+1 < count z x y)) * (D+1)^2 ≤
+    (x y : CW (code C k)) (hne : x ≠ y) : d ≤ (errors (read x) (read y)).length := by
+  obtain ⟨j,hj⟩ := row_difference x y hne
+  refine Nat.le_trans (hd ⟨_, x.property j⟩ ⟨_, y.property j⟩
+    (fun e => hj (congrArg Subtype.val e))) ?_
+  unfold errors
+  rw [← List.countP_eq_length_filter, ← List.countP_eq_length_filter]
+  apply List.countP_mono_left
+  intro i _ hi
+  exact decide_eq_true fun e => of_decide_eq_true hi (congrFun e j)
+
+/-- List decodability of the `k`-row interleaving, with the radius `D` counted in columns. -/
+def Decodable (C : Code F n) (k D L : Nat) : Prop :=
+  ∀ u : Fin n → Fin k → F, ∃ cs : List (CW (code C k)), cs.length ≤ L ∧
+    ∀ c, (errors u (read c)).length ≤ D → c ∈ cs
+
+/-- List decodability of pairs of `k`-row codewords, a column being the symbols of both. This is
+the list bound of the interleaving with `2k` rows. -/
+def PairDecodable (C : Code F n) (k D L : Nat) : Prop :=
+  ∀ u v : Fin n → Fin k → F, ∃ ps : List (CW (code C k) × CW (code C k)), ps.length ≤ L ∧
+    ∀ p, (errors (fun i => (u i, v i)) (fun i => (read p.1 i, read p.2 i))).length ≤ D → p ∈ ps
+
+/-- The Johnson list bound of the code holds at every interleaving width. -/
+theorem decodable_of_distance (C : Code F n)
+    (hd : ∀ x y : CW C, x ≠ y → d ≤ (errors x.val y.val).length)
+    (hl : BinPcsAffine.johnsonList n (n-D) (n-d) = some L) : Decodable C k D L := by
+  intro u
+  obtain ⟨cs,hlen,hcover⟩ := johnsonCover (List.finRange n) (read (C := C) (k := k))
+    u (r := D) (L := L) (List.nodup_finRange n) (column_agreement C hd) (by simpa using hl)
+  refine ⟨cs,hlen,fun c hc => hcover c ?_⟩
+  rw [List.countP_eq_length_filter]
+  exact hc
+
+theorem pairDecodable_of_distance (C : Code F n)
+    (hd : ∀ x y : CW C, x ≠ y → d ≤ (errors x.val y.val).length)
+    (hl : BinPcsAffine.johnsonList n (n-D) (n-d) = some L) : PairDecodable C k D L := by
+  intro u v
+  obtain ⟨ps,hlen,hcover⟩ := johnsonCover (List.finRange n)
+    (fun (p : CW (code C k) × CW (code C k)) i => (read p.1 i, read p.2 i))
+    (fun i => (u i, v i)) (r := D) (b := n-d) (L := L) (List.nodup_finRange n) (by
+      intro p q hne
+      have side : p.1 ≠ q.1 ∨ p.2 ≠ q.2 := by
+        apply Classical.byContradiction
+        intro h
+        exact hne (Prod.ext (Classical.byContradiction fun e => h (.inl e))
+          (Classical.byContradiction fun e => h (.inr e)))
+      rcases side with e | e
+      · refine Nat.le_trans (List.countP_mono_left ?_) (column_agreement C hd p.1 q.1 e)
+        intro i _ hi
+        exact decide_eq_true (congrArg Prod.fst (@of_decide_eq_true _ (propDecidable _) hi))
+      · refine Nat.le_trans (List.countP_mono_left ?_) (column_agreement C hd p.2 q.2 e)
+        intro i _ hi
+        exact decide_eq_true (congrArg Prod.snd (@of_decide_eq_true _ (propDecidable _) hi))) (by simpa using hl)
+  refine ⟨ps,hlen,fun p hp => hcover p ?_⟩
+  rw [List.countP_eq_length_filter]
+  exact hp
+
+/-- Number of challenges with a consistent pretender for these two replies. -/
+noncomputable def foldCount (C : Code F n) (S : List F) (w : Weights F) (D : Nat)
+    (u v : Fin n → Fin k → F) (φ : ZeroEvader (code C k) zs m E) (z : Z)
+    (x y : Fin m → F) : Nat :=
+  S.countP fun a => decide
+    (∃ c, pretender C w D u v a c ∧ consistent w φ (fun _ => x) (fun _ => y) z a c)
+
+/-- Theorem 3.4 for two `k`-row bundles of any linear code whose interleaving is list decodable.
+A single vector of `m` field elements is the reply for each bundle, regardless of its width. -/
+theorem beep (S : List F) (hn : S.Nodup) (w : Weights F)
+    (u v : Fin n → Fin k → F) (φ : ZeroEvader (code C k) zs m E)
+    (hL : Decodable C k D L) :
+    zs.countP (fun z => decide (∃ x y, D+1 < foldCount C S w D u v φ z x y)) * (D+1)^2 ≤
       (S.length * L)^3 * E := by
-  intro count
   letI : Nonempty F := ⟨CommRingOps.zero⟩
-  obtain ⟨b₁,b₂,hb⟩ := adaptive_replies (fun z x y => D+1 < count z x y)
+  obtain ⟨b₁,b₂,hb⟩ := adaptive_replies (fun z x y => D+1 < foldCount C S w D u v φ z x y)
   have h := counting_bound S zs (pretender C w D u v) (consistent w φ b₁ b₂)
       (off (code C k) w) (K := D+1) (L := L) hn (by
         intro a
-        obtain ⟨cs,hlen,hcover⟩ := johnsonCover (List.finRange n) (read (C := C) (k := k))
-          (fun i => fold w a (u i) (v i)) (r := D) (L := L) (List.nodup_finRange n)
-          (column_agreement C hd) (by simpa using hl)
-        refine ⟨cs,hlen,fun c hc => hcover c ?_⟩
-        rw [List.countP_eq_length_filter]
-        exact hc.1) (by
+        obtain ⟨cs,hlen,hcover⟩ := hL (fun i => fold w a (u i) (v i))
+        exact ⟨cs,hlen,fun c hc => hcover c hc.1⟩) (by
         intro p q hne xs f hxs hp ho
         obtain ⟨x,y,hxy⟩ := explanation w p q hne
         apply line_capacity (fold w) (fun h ha hb => separate w h ha hb)
@@ -114,6 +176,43 @@ theorem interleaved_beep (S : List F) (hn : S.Nodup) (w : Weights F)
   refine Nat.le_trans (Nat.mul_le_mul_right _ (List.countP_mono_left ?_)) h
   intro z _ hz
   exact decide_eq_true ((hb z).mp (of_decide_eq_true hz))
+
+/-- The factor `M` of Theorem 3.4: only challenges that admit a pretender enter the count, and
+`M` bounds their number. `M = S.length` always does. -/
+theorem beep_support (S : List F) (hn : S.Nodup) (w : Weights F)
+    (u v : Fin n → Fin k → F) (φ : ZeroEvader (code C k) zs m E)
+    (hL : Decodable C k D L) {M : Nat}
+    (hM : S.countP (fun a => decide (∃ c, pretender C w D u v a c)) ≤ M) :
+    zs.countP (fun z => decide (∃ x y, D+1 < foldCount C S w D u v φ z x y)) * (D+1)^2 ≤
+      (M * L)^3 * E := by
+  have len : (S.filter fun a => decide (∃ c, pretender C w D u v a c)).length ≤ M := by
+    rw [← List.countP_eq_length_filter]
+    exact hM
+  refine Nat.le_trans (Nat.le_trans (Nat.mul_le_mul_right _ (List.countP_mono_left ?_))
+    (beep (S.filter fun a => decide (∃ c, pretender C w D u v a c))
+      (hn.sublist List.filter_sublist) w u v φ hL))
+    (Nat.mul_le_mul_right _ (Nat.pow_le_pow_left (Nat.mul_le_mul_right _ len) _))
+  intro z _ hz
+  obtain ⟨x,y,h⟩ := of_decide_eq_true hz
+  refine decide_eq_true ⟨x,y,Nat.lt_of_lt_of_le h ?_⟩
+  unfold foldCount
+  rw [List.countP_eq_length_filter, List.countP_eq_length_filter]
+  apply List.Nodup.length_le_of_subset (hn.sublist List.filter_sublist)
+  intro a ha
+  obtain ⟨hm,hc⟩ := List.mem_filter.mp ha
+  obtain ⟨c,hp,_⟩ := of_decide_eq_true hc
+  exact List.mem_filter.mpr ⟨List.mem_filter.mpr ⟨hm, decide_eq_true ⟨c,hp⟩⟩,hc⟩
+
+/-- One binary reduction of two k-row bundles, with the Johnson list of the code. -/
+theorem interleaved_beep (S : List F) (hn : S.Nodup) (w : Weights F)
+    (u v : Fin n → Fin k → F) (φ : ZeroEvader (code C k) zs m E)
+    (hd : ∀ x y : CW C, x ≠ y → d ≤ (errors x.val y.val).length)
+    (hl : BinPcsAffine.johnsonList n (n-D) (n-d) = some L) :
+    let count := fun z (x y : Fin m → F) => S.countP fun a => decide
+      (∃ c, pretender C w D u v a c ∧ consistent w φ (fun _ => x) (fun _ => y) z a c)
+    zs.countP (fun z => decide (∃ x y, D+1 < count z x y)) * (D+1)^2 ≤
+      (S.length * L)^3 * E :=
+  beep S hn w u v φ (decodable_of_distance C hd hl)
 
 /-- Two rows both differ at the first symbol. The scalar distance is
 two but the column distance in the list bound is one. -/
@@ -131,6 +230,7 @@ two but the column distance in the list bound is one. -/
     ↓reduceIte, List.filter_nil, List.length_nil, List.length_cons]
   simp [x,y]
 
-#assert_std_axioms interleaved_beep shared_column
+#assert_std_axioms column_distance decodable_of_distance pairDecodable_of_distance beep
+  beep_support interleaved_beep shared_column
 
 end Dsig.Crypto.Beep.Columns
