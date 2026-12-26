@@ -1,0 +1,612 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""May a new network be opened on Devnet from this commit?  Try all of it here first, and write down what was tried.
+
+  scripts/check-cohort-cutover --dry-run --evidence-out <file> [options]     (--local-cohort is the same)
+      Makes a network of several members with keys of its own on this machine, whose Solana is a process here and whose batches settle by proof. Users go their whole way on
+      it at once, others ask for what is not theirs, and the markets' simulator runs beside. <file> says what ran and what came of it, and is written after a failure too.
+  scripts/check-cohort-cutover --live-devnet --evidence <file> --program <so>
+      Whether the opening may begin: the tree is clean, HEAD is what `main` is at the remote, and <file> is of a run of exactly that commit and that program. Then it prints
+      the commands. It sends nothing to any cluster but one question, which cluster it is.
+  scripts/check-cohort-cutover --self-test       the rules that refuse, on examples (a second)
+
+Options of a dry run:
+  --bin <file>         solana-squared (target/release/solana-squared), built with SSQ_COMMIT=$(git rev-parse HEAD)
+  --program <so>       the vault's program (scripts/vault-program HEAD --out <so>); without it, the one that Lean writes, which is in the binary
+  --verifier <so>      dsig_solana_sbf.so, by which Solana checks the proofs of private notes ($DSIG_SOLANA_SBF_SO)
+  --no-pool            a network without the public pool and the shielded account, as the public one is: it needs no --verifier, and nobody is tried who would rob them
+  --members <n>        of the committee (4, of whom (n - 1) / 3 may be corrupt)     --provers <n> (1)     --users <n> at once (2)
+  --base-port <n>      (27900: the network takes about 80 ports from there)         --patience <s> for one step of a user (300)
+  --simulator <file>   its test program, built already; without it cargo builds it  --rounds <n> of each of its attacks (its own numbers)
+  --no-simulator       leave it out                                                 --seed <n> (drawn)
+  --commit <rev>       of a tree that was exported without its Git
+  --keep               leave the network's directory, with its keys and logs, where it is; it stays after a failure anyway
+
+Exit codes: 0 all of it held; 1 something did not; 2 refused, and nothing was begun. A dry run may hold on a tree that is not clean or with a binary that does not name the
+commit. Then `cutover_ready` is false in <file>, `why_not` says why, and --live-devnet does not take it.
+"""
+import argparse
+import base64
+import concurrent.futures as cf
+import datetime
+import hashlib
+import json
+import os
+import re
+import secrets
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import tomllib
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+FORM = "solana-squared-cohort/v1"
+PUBLIC = ROOT / "dreggference/web/ops/network/devnet.toml"
+DEVNET, DEVNET_GENESIS = "https://api.devnet.solana.com", "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG"
+SIMULATOR = ("panzk-unimodular-clearing", "adversarial_cohort_sim")
+CHAINS_TEST = ("solana-squared-node", "chains::tests::markets_on_ethereum_and_solana_settle_by_what_is_shown_under_checkpoints")
+FRESH_FOR = datetime.timedelta(days=2)      # evidence is of a day's toolchain, machine and artifacts as well as of a commit
+HEX = {n: re.compile(f"[0-9a-f]{{{2 * n}}}") for n in (20, 32, 50)}
+
+
+class Refused(Exception):
+    """Nothing was begun."""
+
+
+class Failed(Exception):
+    """Something that has to hold did not."""
+
+
+def need(ok, what):
+    if not ok:
+        raise Failed(what)
+
+
+def say(what):
+    print(what, flush=True)
+
+
+def sha256(path):
+    with open(path, "rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+# --- Which commit ---
+
+def git(*args):
+    r = subprocess.run(["git", "-C", str(ROOT), *args], capture_output=True, text=True, timeout=60)
+    if r.returncode:
+        raise Refused(f"git {' '.join(args)}: {r.stderr.strip() or 'failed'}")
+    return r.stdout
+
+
+def tree(named):
+    """The commit of this tree, and what in it is not of that commit."""
+    if named:
+        if (ROOT / ".git").exists():
+            raise Refused("--commit is for a tree without its Git, and this one has it")
+        if not HEX[20].fullmatch(named):
+            raise Refused("--commit takes the whole hash")
+        return named, ["the tree was exported, and nothing here says that it is as the commit has it"]
+    changed = git("status", "--porcelain").splitlines()
+    return git("rev-parse", "--verify", "HEAD^{commit}").strip(), [f"{len(changed)} files are not as the commit has them"] if changed else []
+
+
+def names(version, commit):
+    """Whether `solana-squared --version` names `commit`."""
+    said = version.split()[-1] if version.split() else ""
+    return len(said) >= 9 and re.fullmatch("[0-9a-f]+", said) is not None and commit.startswith(said)
+
+
+# --- What evidence lets begin ---
+
+def may_begin(e, head, elf, now):
+    """Why the evidence `e` is not enough to open a network from `head` with the program whose hash is `elf`; empty when it is."""
+    if not isinstance(e, dict) or e.get("form") != FORM:
+        return [f"it is not of the form {FORM}"]
+    no = []
+    if e.get("passed") is not True:
+        no.append(f"the run failed: {e.get('failure')}")
+    if e.get("cutover_ready") is not True:
+        no.append(f"the run was no trial of the commit: {'; '.join(e.get('why_not') or ['it does not say why'])}")
+    if e.get("commit") != head:
+        no.append(f"it is of commit {e.get('commit')}, and HEAD is {head}")
+    if e.get("elf_sha256") != elf:
+        no.append(f"the network ran the program {e.get('elf_sha256')}, and --program is {elf}")
+    try:
+        age = now - datetime.datetime.fromisoformat(e["ended"])
+        if not datetime.timedelta(0) <= age <= FRESH_FOR:
+            no.append(f"it is of {e['ended']}: run it again")
+    except (KeyError, TypeError, ValueError):
+        no.append("it does not say when it ended")
+    return no
+
+
+def plan(evidence, head, elf, o):
+    """The commands that open the network, of the commit, the program and the binary that were tried."""
+    return f"""Commit {head} is main, clean, and tried in {o.evidence}. Nothing was sent. What each step is: docs/guide/operating.md
+
+  scripts/vault-program {head} --is {elf}
+  solana -ud -k <deployer.json> program deploy --program-id <new program.json> --upgrade-authority <deployer.json> \\
+    --with-compute-unit-price 1000 --max-sign-attempts 20 {o.program}
+  {evidence['binary']['path']} keygen --out-dir <new dir> --l1-rpc-url {DEVNET} --program-id <new program address> \\
+    --execution l1-proof{'' if evidence['pool'] else ' --no-pool'} --committee-size {evidence['members']} --fault-bound {evidence['fault_bound']} --provers {evidence['provers']} \\
+    --lease-slots 216000 --unbond-slots 216000 --wind-slots 6480000 --max-seqs 16384 --first-epoch 64 --ticket-bits 0 --public-url https://<host>/node
+  {evidence['binary']['path']} bootstrap --dir <new dir> --funder-key <deployer.json>
+  {evidence['binary']['path']} localnet up --dir <new dir> --on-cluster
+  {evidence['binary']['path']} journey --dir <new dir> --payer-key <new dir>/keys/payer.key
+
+The binary has to be the one that was tried: sha256 {evidence['binary']['sha256']}"""
+
+
+def live(o):
+    if not o.evidence or not o.program:
+        raise Refused("--live-devnet takes --evidence <file> and --program <so>")
+    changed = git("status", "--porcelain").splitlines()
+    if changed:
+        raise Refused(f"the tree is not clean ({len(changed)} files, {changed[0].strip()!r} the first): a network is opened from a commit")
+    head = git("rev-parse", "--verify", "HEAD^{commit}").strip()
+    # The remote itself is asked: what this clone last heard of it may be old.
+    there = git("ls-remote", "--exit-code", "origin", "refs/heads/main").split()
+    if not there or there[0] != head:
+        raise Refused(f"HEAD is {head}, and main at the remote is {there[0] if there else 'not there'}")
+    try:
+        evidence, elf = json.loads(Path(o.evidence).read_text()), sha256(o.program)
+    except (OSError, ValueError) as e:
+        raise Refused(str(e)) from None
+    no = may_begin(evidence, head, elf, datetime.datetime.now(datetime.timezone.utc))
+    if no:
+        raise Refused(f"{o.evidence}: " + "; ".join(no))
+    try:
+        genesis = rpc(DEVNET, "getGenesisHash", [])
+    except Failed as e:
+        raise Refused(str(e)) from None
+    if genesis != DEVNET_GENESIS:
+        raise Refused(f"{DEVNET} is the cluster {genesis}, and not Devnet")
+    say(plan(evidence, head, elf, o))
+
+
+# --- Asking a network ---
+
+def http(url, body=None, timeout=60):
+    """The status and the JSON of an answer, whatever the status."""
+    data = body if body is None or isinstance(body, bytes) else json.dumps(body).encode()
+    request = urllib.request.Request(url, data, {"content-type": "application/json", "user-agent": "check-cohort-cutover"})
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as r:
+            return r.status, json.load(r)
+    except urllib.error.HTTPError as e:
+        try:
+            return e.code, json.load(e)
+        except ValueError:
+            raise Failed(f"{url}: {e.code}, and no JSON") from None
+    except (OSError, ValueError) as e:
+        raise Failed(f"{url}: {e}") from None
+
+
+def ok(url):
+    status, v = http(url)
+    need(status == 200 and isinstance(v, dict) and "ok" in v, f"{url}: {status} {v}")
+    return v["ok"]
+
+
+def rpc(url, method, params):
+    status, v = http(url, {"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
+    need(status == 200 and "result" in v, f"{method}: {status} {v.get('error')}")
+    return v["result"]
+
+
+ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+
+
+def base58(b):
+    n, out = int.from_bytes(b, "big"), ""
+    while n:
+        n, r = divmod(n, 58)
+        out = ALPHABET[r] + out
+    return "1" * (len(b) - len(b.lstrip(b"\0"))) + out
+
+
+def program_on(l1, address):
+    """The bytes of the program at `address`: what runs, whoever named which file."""
+    def data(key):
+        v = rpc(l1, "getAccountInfo", [key, {"encoding": "base64"}])["value"]
+        need(v, f"there is no account {key} on the network's Solana")
+        return base64.b64decode(v["data"][0])
+    it = data(address)
+    if len(it) == 36 and it[:4] == b"\2\0\0\0":      # the upgradeable loader: the program is in another account, behind 45 bytes
+        it = data(base58(it[4:]))[45:]
+    need(it[:4] == b"\x7fELF", f"what is at {address} is no program")
+    return it
+
+
+def header(raw, vault, seq):
+    """The state after a batch, as its header has it (`bridge_vault::Header::to_bytes`)."""
+    need(len(raw) > 148 and raw[:32].hex() == vault and int.from_bytes(raw[40:48], "little") == seq, f"batch {seq}: its header is not laid out as this script reads it")
+    return raw[98:148].hex()
+
+
+# --- The local cohort ---
+
+RUNNING, STOPPED = set(), []      # what `run` waits for, and the signal that ended all of it
+
+
+def stop(number, _):
+    """Whoever stops this stops what it started: its commands here, and the network where `cohort` ends."""
+    STOPPED.append(signal.Signals(number).name)
+    for p in list(RUNNING):
+        p.terminate()
+    raise Failed(f"stopped by {STOPPED[0]}")
+
+
+def run(cmd, log, timeout, env=None):
+    with open(log, "ab") as f:
+        need(not STOPPED, "stopped")
+        p = subprocess.Popen([str(c) for c in cmd], stdin=subprocess.DEVNULL, stdout=f, stderr=f, env=env, cwd=ROOT)
+        RUNNING.add(p)
+        try:
+            code = p.wait(timeout)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.wait()
+            raise Failed(f"{' '.join(map(str, cmd[:3]))}: not done in {timeout} s ({log})") from None
+        finally:
+            RUNNING.discard(p)
+    if code:
+        end = "\n".join(Path(log).read_text(errors="replace").splitlines()[-12:])
+        raise Failed(f"{' '.join(map(str, cmd[:3]))}: exit {code}\n{end}")
+
+
+def last_json(log):
+    for line in reversed(Path(log).read_text(errors="replace").splitlines()):
+        if line.startswith("{"):
+            return json.loads(line)
+    raise Failed(f"{log}: it does not say what it did")
+
+
+def users(o, work, net):
+    """Each deposits, pays, and takes out to Solana, and checks every step by light proofs (`solana-squared journey`), all at once."""
+    def one(i):
+        d, log = work / f"user-{i}", work / f"user-{i}.log"
+        d.mkdir()
+        run([o.bin, "journey", "--dir", d, "--manifest", net / "network.toml", "--payer-key", net / "keys/payer.key", "--patience-s", o.patience], log, 6 * o.patience)
+        return last_json(log)
+    with cf.ThreadPoolExecutor(o.users) as pool:
+        return list(pool.map(one, range(o.users)))
+
+
+def thieves(node, victim, pool):
+    """Requests for what is another's, each with what a node has to say of it: a request that is refused for its form tries nothing. `victim`: the account of a user who has lamports
+    here. `pool`: whether the network has notes. Orders are not among them: where batches settle by proof there are no public ones, and those of notes come with a proof."""
+    words = lambda b: [int.from_bytes(b[i:i + 8], "little") for i in range(0, 32, 8)]
+    key, zero, sig, stranger = words(victim), [0] * 4, "00" * 64, secrets.token_bytes(32).hex()
+    asks = [
+        ("a payment out of another's account", "not a proof under the account's key", {"kind": "transfer_or_exit", "salt": [1, 2, 3, 4], "from": key, "from_new_commitment": zero, "to": None,
+            "to_new_commitment": None, "exit_recipient_hex": stranger, "lamports": 1_000_000, "asset": 0, "token_amount": 0, "fee": 0, "auth_hex": sig, "signer_pubkey_hex": stranger}),
+        ("another's account under a new key", "not a one-time signature", {"kind": "change_key", "account": key, "next": [5, 6, 7, 8], "auth_hex": sig}),
+    ]
+    if pool:
+        asks += [
+            ("a note paid for by another", "not a proof under the account's key", {"kind": "shield", "from": key, "from_new_commitment": zero, "notes": [{"asset": 0, "amount": 1_000_000,
+                "owner_hex": stranger, "salt_hex": stranger[:48]}], "records": [], "fee": 0, "auth_hex": sig, "signer_pubkey_hex": stranger}),
+            ("a shielded exit of bytes that are no spend", "not a spend", {"kind": "shielded_exit", "to_hex": stranger, "lamports": 1_000_000, "fee": 0, "spend_wire_hex": "00" * 512, "change": None}),
+        ]
+    out = []
+    for what, because, body in asks:
+        status, v = http(f"{node}/submit", body)
+        said = v.get("error") if isinstance(v, dict) else None
+        need(400 <= status < 500 and isinstance(said, str), f"{what}: the network did not refuse it: {status} {v}")
+        need(because in said, f"{what} was refused for something else than that ({because!r}), so it tried nothing: {said}")
+        out.append({"asked": what, "status": status, "refused": said})
+    return out
+
+
+def simulator(o, seed, log):
+    """The markets under attack, in rounds that are drawn from a seed: in one process and not on the network, for one that settles by proof has no markets that anybody sees."""
+    if o.simulator:
+        cmd = [Path(o.simulator).resolve()]
+    else:
+        cmd = ["cargo", "test", "--locked", "-p", SIMULATOR[0], "--test", SIMULATOR[1], "--"]
+    env = os.environ | {"COHORT_SEED": str(seed)} | ({"COHORT_ROUNDS": str(o.rounds)} if o.rounds else {})
+    run([*cmd, "--nocapture", "--test-threads=4"], log, 1800, env)
+    return attacks(Path(log).read_text(errors="replace"), seed)
+
+
+def chain_settlement(log):
+    """Verify cross-chain Ethereum + Solana zero-signer checkpoint settlement in `solana-squared-node`."""
+    cmd = ["cargo", "test", "--locked", "-p", CHAINS_TEST[0], "--lib", CHAINS_TEST[1], "--", "--exact", "--nocapture"]
+    run(cmd, log, 1800)
+    return check_chain_settlement(Path(log).read_text(errors="replace"))
+
+
+def check_chain_settlement(text):
+    """Parse cargo test output for `CHAINS_TEST` and refuse silent zero-test runs."""
+    ends = re.findall(r"^test result: (\w+)\. (\d+) passed; (\d+) failed; (\d+) ignored", text, re.M)
+    need(len(ends) == 1 and ends[0] == ("ok", "1", "0", "0"), f"chain settlement check: {ends or 'no result'}")
+    need(f"test {CHAINS_TEST[1]} ... ok" in text, f"chain settlement check did not execute {CHAINS_TEST[1]}")
+    return {"test": CHAINS_TEST[1], "passed": 1}
+
+
+def attacks(text, seed):
+    """What the simulator says it ran. A run of no test ends well too, and is none."""
+    ends = re.findall(r"^test result: (\w+)\. (\d+) passed; (\d+) failed; (\d+) ignored", text, re.M)
+    need(len(ends) == 1 and ends[0][0] == "ok" and int(ends[0][1]) > 0 and ends[0][2:] == ("0", "0"), f"the simulator: {ends or 'no result'}")
+    rounds = {w: int(n) for w, n, s in re.findall(r"(?:^|\.\.\. )([^\n:]+): (\d+) rounds from seed (\d+)", text, re.M) if int(s) == seed}
+    need(rounds and all(rounds.values()), "the simulator does not say that it ran rounds of this seed")
+    return {"tests": int(ends[0][1]), "rounds": rounds, "seed": seed}
+
+
+def at_rest(m, patience):
+    """Wait until Solana has settled every batch and the explorer has read it. The next batch's number, and the explorer's page."""
+    begun = time.monotonic()
+    while True:
+        status, home = ok(m["sequencer_url"].rstrip("/") + "/status"), ok(m["explorer_url"].rstrip("/") + "/explore")
+        n = status["next_seq"]
+        if n and status["vault"]["seq"] == n == home["settled"] == home["batches"]:
+            return n, home
+        need(time.monotonic() - begun < patience, f"the network does not come to rest: batch {n} is next, Solana has settled {status['vault']['seq']}, the explorer read {home['settled']}")
+        time.sleep(1)
+
+
+def victim_of(home, m):
+    """An account that holds lamports: the one that the newest payment from Solana went to."""
+    for v in ok(m["explorer_url"].rstrip("/") + "/explore/moves")["moves"]:
+        if v.get("is") == "in" and v.get("account"):
+            return bytes.fromhex(v["account"][:64])
+    raise Failed("nobody paid in")
+
+
+def cohort(o, e, work):
+    net = work / "net"
+    e["members"], e["fault_bound"], e["provers"], e["pool"] = o.members, (o.members - 1) // 3, o.provers, not o.no_pool
+    if e["pool"]:
+        e["note_verifier_sha256"] = sha256(os.environ["DSIG_SOLANA_SBF_SO"])
+    cmd = [o.bin, "localnet", "up", "--dir", net, "--execution", "l1-proof", "--committee-size", o.members, "--fault-bound", e["fault_bound"], "--provers", o.provers, "--base-port", o.base_port]
+    try:
+        run(cmd + (["--program", o.program] if o.program else []) + (["--no-pool"] if o.no_pool else []) + (["--demo-cohort"] if o.demo_cohort else []), work / "up.log", 420)
+        text = (net / "network.toml").read_text()
+        m = tomllib.loads(text)
+        e["execution"], e["room"] = m["execution"]["mode"], m["execution"].get("room", "").partition(":")[0]
+        need(e["execution"] == "l1-zk-proof", f"the network does not settle by proof: {e['execution']}")
+        e["program_id"], e["vault_address"] = (base58(bytes.fromhex(m[k])) for k in ("program_id_hex", "vault_address_hex"))
+        e["step_instance_hex"], e["member_pubkeys"] = m["step_instance_hex"], [base58(bytes.fromhex(x["ed25519_pubkey_hex"])) for x in m["members"]]
+        need(len(set(e["member_pubkeys"])) == o.members, "two members have one key")
+        # A new network shares no identity with the public one.
+        old = tomllib.loads(PUBLIC.read_text())
+        for k in ("program_id_hex", "vault_address_hex", "step_instance_hex", "operator_pubkey_hex"):
+            need(m[k] != old[k], f"{k} is the public network's")
+        e["manifest_sha256"] = hashlib.sha256(text.encode()).hexdigest()
+        # Half a megabyte of it is the ledger that it begins with.
+        e["manifest_toml"] = "\n".join(l if len(l) < 2000 else f"{l.split(' = ')[0]} = \"sha256:{hashlib.sha256(l.encode()).hexdigest()}\"" for l in text.splitlines())
+        elf = program_on(m["l1_rpc_url"], e["program_id"])
+        if o.program:
+            need(elf.rstrip(b"\0") == Path(o.program).read_bytes().rstrip(b"\0"), "the network's Solana runs another program than --program")
+            e["elf_sha256"] = sha256(o.program)
+        else:
+            e["elf_sha256"] = hashlib.sha256(elf).hexdigest()
+        say(f"vault {e['vault_address']}, {o.members} members, program {e['elf_sha256'][:16]}")
+
+        e["users"] = users(o, work, net)
+        say(f"{o.users} users went their whole way")
+        n, home = at_rest(m, o.patience)
+
+        node, paid_in = m["light_client_url"].rstrip("/"), ok(m["sequencer_url"].rstrip("/") + "/status")["vault"]
+        e["refused"] = thieves(node, victim_of(home, m), e["pool"])
+        time.sleep(3)      # a batch that took one of them would be made by now
+        after, home = at_rest(m, o.patience)
+        vault = ok(m["sequencer_url"].rstrip("/") + "/status")["vault"]
+        need((after, vault["seq"], vault["inbox"]) == (n, paid_in["seq"], paid_in["inbox"]), f"a batch was made of what was refused: {n} before, {after} after")
+        say(f"{len(e['refused'])} thefts were refused, and no batch was made of them")
+
+        e["tx_counts"] = home["totals"] | {"batches": home["batches"], "settled": home["settled"]}
+        need(e["tx_counts"]["transactions"] >= 2 * o.users, f"{o.users} users made {e['tx_counts']['transactions']} transactions")
+        roots = []
+        for seq in range(n):
+            raw = bytes.fromhex(ok(f"{node}/light/batch/{seq}")["header_hex"])
+            roots.append(header(raw, m["vault_address_hex"], seq))
+        need(all(HEX[50].fullmatch(r) for r in roots) and roots[-1] != roots[0], "the state did not move")
+        e["poststate_roots"] = roots
+        run([o.bin, "localnet", "status", "--dir", net], work / "status.log", 60)
+    finally:
+        for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+            signal.signal(s, signal.SIG_IGN)      # it is ending: nothing stops it half way
+        if (net / "pids").exists():
+            down = subprocess.run([str(o.bin), "localnet", "down", "--dir", str(net)], capture_output=True, text=True, timeout=600)
+            if down.returncode:
+                e["left_running"] = down.stderr.strip()
+                say(f"the network did not stop: {down.stderr.strip()}")
+    need("left_running" not in e, "the network did not stop")
+
+
+def write(path, e):
+    """Whole or not at all."""
+    part = path.with_name(path.name + ".part")
+    part.write_text(json.dumps(e, indent=2) + "\n")
+    os.replace(part, path)
+
+
+def now():
+    return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+
+
+def dry(o):
+    if not o.evidence_out:
+        raise Refused("--dry-run takes --evidence-out <file>")
+    out = Path(o.evidence_out).resolve()
+    if out.exists():
+        raise Refused(f"{out} is there already: evidence is not written over")
+    if not out.parent.is_dir():
+        raise Refused(f"{out.parent} is no directory")
+    if o.members < 4 or o.users < 1 or o.provers < 1:
+        raise Refused("at least four members, a prover and a user")
+    o.bin = Path(o.bin).resolve()
+    if not os.access(o.bin, os.X_OK):
+        raise Refused(f"no program {o.bin}: SSQ_COMMIT=$(git rev-parse HEAD) cargo build --release --locked -p solana-squared-node, or name one with --bin")
+    if o.program:
+        o.program = Path(o.program).resolve()
+        if not o.program.is_file():
+            raise Refused(f"no program {o.program}")
+    if not o.no_pool:
+        if not o.verifier or not Path(o.verifier).is_file():
+            raise Refused(f"no program {o.verifier}: a network with private notes needs --verifier <dsig_solana_sbf.so>, or --no-pool")
+        os.environ["DSIG_SOLANA_SBF_SO"] = str(Path(o.verifier).resolve())
+    if not o.no_simulator and not (os.access(o.simulator, os.X_OK) if o.simulator else (ROOT / f"panzk/crates/{SIMULATOR[0]}/tests/{SIMULATOR[1]}.rs").is_file()):
+        raise Refused("the markets' simulator is not here: name its test program with --simulator, or leave it out with --no-simulator")
+    commit, why_not = tree(o.commit)
+    said = subprocess.run([str(o.bin), "--version"], capture_output=True, text=True, timeout=30)
+    if said.returncode:
+        raise Refused(f"{o.bin} --version: {said.stderr.strip()}")
+    if not names(said.stdout, commit):
+        why_not.append(f"the binary does not name the commit: {said.stdout.strip()!r}")
+    if not o.program:
+        why_not.append("no --program was named, and --live-devnet asks for the file that was tried")
+    if o.no_simulator:
+        why_not.append("the markets' simulator was left out")
+    if o.no_chain_tests:
+        why_not.append("the cross-chain settlement check was left out")
+    seed = o.seed if o.seed is not None else secrets.randbelow(1 << 48)
+    e = {
+        "form": FORM, "passed": False, "cutover_ready": False, "why_not": why_not, "failure": None, "began": now(), "ended": None, "commit": commit, "tree_clean": not o.commit and not any("files are not" in w for w in why_not),
+        "binary": {"path": str(o.bin), "sha256": sha256(o.bin), "version": said.stdout.strip()}, "machine": " ".join(os.uname()[i] for i in (0, 2, 4)), "seed": seed,
+    }
+    os.umask(0o077)
+    work = Path(tempfile.mkdtemp(prefix="cohort-")).resolve()
+    say(f"commit {commit}\nin {work}")
+    error = None
+    for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(s, stop)
+    try:
+        with cf.ThreadPoolExecutor(2) as beside:
+            sim = None if o.no_simulator else beside.submit(simulator, o, seed, work / "simulator.log")
+            chains = None if o.no_chain_tests else beside.submit(chain_settlement, work / "chains.log")
+            cohort(o, e, work)
+            if sim:
+                e["simulator"] = sim.result()
+                say(f"{e['simulator']['tests']} attacks on the markets came to nothing, from seed {seed}")
+            if chains:
+                e["chain_settlement"] = chains.result()
+                say(f"cross-chain checkpoint settlement held ({e['chain_settlement']['test']})")
+        if not o.commit and tree(None)[0] != commit:
+            raise Failed("HEAD moved while this ran")
+        e["passed"], e["cutover_ready"] = True, not why_not
+    except Exception as x:
+        error, e["failure"] = x, str(x) if isinstance(x, Failed) else f"{type(x).__name__}: {x}"
+    e["ended"] = now()
+    write(out, e)
+    if error or o.keep:
+        say(f"its files stay in {work}")
+    else:
+        shutil.rmtree(work)
+    if error:
+        raise Failed(e["failure"])
+    say(f"all of it held: {out}")
+    if why_not:
+        say("It is not enough to open a network by: " + "; ".join(why_not))
+
+
+# --- The rules, on examples ---
+
+def self_test():
+    head, elf, t = "ab" * 20, "cd" * 32, datetime.datetime(2026, 1, 2, tzinfo=datetime.timezone.utc)
+    good = {"form": FORM, "passed": True, "cutover_ready": True, "commit": head, "elf_sha256": elf, "ended": "2026-01-01T12:00:00+00:00"}
+    assert may_begin(good, head, elf, t) == []
+    for k, v in [("form", "other"), ("passed", False), ("passed", "yes"), ("cutover_ready", False), ("cutover_ready", None), ("commit", "ac" * 20), ("elf_sha256", None), ("ended", "2025-12-01T00:00:00+00:00"),
+                 ("ended", "2026-01-03T00:00:00+00:00"), ("ended", "2026-01-01T12:00:00"), ("ended", None)]:
+        assert may_begin(good | {k: v}, head, elf, t), (k, v)
+    for none in ([], None, {}, "x"):
+        assert may_begin(none, head, elf, t)
+    assert names(f"solana-squared {head}", head) and names(f"solana-squared {head[:9]}", head)
+    assert not any(names(v, head) for v in ("", "solana-squared a build that names no commit", "solana-squared abab", f"solana-squared {'cd' * 20}"))
+    done = "a dealer: 40 rounds from seed 7\ntest result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n"
+    assert attacks(done, 7) == {"tests": 9, "rounds": {"a dealer": 40}, "seed": 7}
+    chain_ok = f"test {CHAINS_TEST[1]} ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n"
+    assert check_chain_settlement(chain_ok) == {"test": CHAINS_TEST[1], "passed": 1}
+    for bad in ("", chain_ok.replace("1 passed", "0 passed"), chain_ok.replace("0 failed", "1 failed"), chain_ok.replace(CHAINS_TEST[1], "other::test")):
+        try:
+            check_chain_settlement(bad)
+        except Failed:
+            continue
+        raise AssertionError(bad)
+    for bad in ("", done.replace("9 passed", "0 passed"), done.replace("0 failed", "1 failed"), done.replace("ok.", "FAILED."), done.replace("seed 7", "seed 8"), done.replace("40", "0"), done.replace("0 ignored", "2 ignored")):
+        try:
+            attacks(bad, 7)
+        except Failed:
+            continue
+        raise AssertionError(bad)
+    tried = good | {"binary": {"path": "/b/solana-squared", "sha256": "ef" * 32}, "members": 7, "fault_bound": 2, "provers": 1, "pool": False}
+    said = plan(tried, head, elf, argparse.Namespace(evidence="e.json", program="v.so"))
+    assert all(w in said for w in (f"vault-program {head} --is {elf}", "v.so", "--no-pool --committee-size 7 --fault-bound 2", "ef" * 32)) and "--no-pool" not in plan(tried | {"pool": True}, head, elf, argparse.Namespace(evidence="e", program="v"))
+    raw = bytes(32) + bytes(8) + (3).to_bytes(8, "little") + bytes(50) + b"\x11" * 50 + bytes(200)
+    assert header(raw, "00" * 32, 3) == "11" * 50
+    assert base58(bytes(32)) == "1" * 32 and base58(b"\0\1") == "12"
+
+    # The program itself refuses, with 2 and before it does anything: on a tree that is not clean, one that is not main, and one that is but has no evidence.
+    with tempfile.TemporaryDirectory(prefix="cohort-") as d:
+        d = Path(d).resolve()
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")} | {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+        g = lambda *a, at=d / "tree": subprocess.run(["git", "-C", str(at), "-c", "user.name=t", "-c", "user.email=t@localhost", *a], check=True, capture_output=True, text=True, env=env).stdout.strip()
+        (d / "tree/scripts").mkdir(parents=True)
+        shutil.copy(__file__, d / "tree/scripts/check-cohort-cutover")
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(d / "origin")], check=True, env=env)
+        g("init", "-q", "-b", "main")
+        g("remote", "add", "origin", str(d / "origin"))
+        g("add", "scripts/check-cohort-cutover")
+        g("commit", "-q", "-m", "one")
+        g("push", "-q", "origin", "main")
+        (d / "so").write_bytes(b"\x7fELF")
+        (d / "evidence").write_text(json.dumps(good | {"commit": g("rev-parse", "HEAD")}))
+
+        def refused(said, *a):
+            r = subprocess.run([sys.executable, str(d / "tree/scripts/check-cohort-cutover"), *map(str, a)], capture_output=True, text=True, env=env)
+            assert r.returncode == 2 and said in r.stderr, (said, r)
+        begin = ("--live-devnet", "--evidence", d / "evidence", "--program", d / "so")
+        refused("--evidence", "--live-devnet")
+        refused("the network ran the program", *begin)      # clean and main: what is left is the evidence, which is of another program
+        (d / "tree/new").write_text("x")
+        refused("not clean", *begin)
+        (d / "tree/new").unlink()
+        g("commit", "-q", "--allow-empty", "-m", "two")
+        refused("main at the remote", *begin)
+        refused("--evidence-out", "--dry-run")
+        refused("written over", "--dry-run", "--evidence-out", d / "evidence")
+        refused("no program", "--dry-run", "--evidence-out", d / "new")
+        assert not (d / "new").exists()
+    say("the rules hold")
+
+
+def main():
+    p = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    p.error = lambda m: (_ for _ in ()).throw(Refused(f"{m} (--help)"))
+    for f in ("--help", "-h", "--dry-run", "--local-cohort", "--live-devnet", "--self-test", "--no-simulator", "--no-chain-tests", "--demo-cohort", "--no-pool", "--keep"):
+        p.add_argument(f, action="store_true")
+    for f in ("--evidence-out", "--evidence", "--program", "--simulator", "--commit"):
+        p.add_argument(f)
+    p.add_argument("--verifier", default=os.environ.get("DSIG_SOLANA_SBF_SO"))
+    p.add_argument("--bin", default=str(ROOT / "target/release/solana-squared"))
+    for f, d in (("--members", 4), ("--provers", 1), ("--users", 2), ("--base-port", 27900), ("--patience", 300), ("--rounds", None), ("--seed", None)):
+        p.add_argument(f, type=int, default=d)
+    try:
+        o = p.parse_args()
+        if o.help or o.h:
+            print(__doc__.strip())
+            return 0
+        if [o.dry_run or o.local_cohort, o.live_devnet, o.self_test].count(True) != 1:
+            raise Refused("one of --dry-run, --live-devnet and --self-test (--help)")
+        (self_test if o.self_test else live if o.live_devnet else dry)(*([] if o.self_test else [o]))
+        return 0
+    except Refused as x:
+        print(f"refused: {x}", file=sys.stderr)
+        return 2
+    except Failed as x:
+        print(f"it did not hold: {x}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

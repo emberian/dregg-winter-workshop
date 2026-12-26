@@ -201,68 +201,24 @@ next
     using rl_smult[OF F[of "MR o1 b"]] rl_0 o1 that by simp
 qed
 
-text \<open>\<open>Order::read\<close>.\<close>
+text \<open>\<open>Order::read\<close>: the padded result less the pad, read as a number.\<close>
 
-definition oread :: "block \<Rightarrow> nat \<Rightarrow> 'f \<Rightarrow> nat" where
-  "oread b p v = (if bit then num v else if fst (snd b) = 0 then 0 else if p < fst b then fst (snd b)
-     else if p = fst b then (let x = num (v * inverse (of_nat (fst (snd b)))) in if P div 2 < x then 0 else min x (fst (snd b))) else 0)"
+definition oread :: "'f \<Rightarrow> nat" where "oread v = num v"
 
 lemma num_nat: "x < P \<Longrightarrow> num (of_nat x) = x" by (rule num_inj[OF num_lt]) (simp_all add: num_id)
 
-text \<open>Every owner reads the fill of the tie rule.\<close>
+text \<open>Every owner reads its side-aware fill, and no residual.\<close>
 
 theorem owner_reads_fill:
   assumes X: "goodb X" and i: "i < length X"
-  shows "oread (X ! i) (price X) (rslt X i) = fills (price X) (offered X - strict X (price X)) X ! i"
+  shows "oread (rslt X i) = side_fills (price X) (offered X - strict X (price X)) X ! i"
 proof -
-  let ?p = "price X" and ?q = "fst (snd (X ! i))"
-  have cl: "int (offered X - strict X ?p) = int (offered X) - int (strict X ?p)" using price_clears[of X] by simp
-  note fl = fills_nth[OF i, of ?p "offered X - strict X ?p", unfolded cl turn_def[symmetric]]
-  have wf: "wfb (X ! i)" using X i by (simp add: goodb_def)
-  have tot: "int (units_total X) \<le> bd (length X)" by (rule total_bd) (use X in \<open>simp add: goodb_def\<close>)
-  have tb: "2 * \<bar>turn X i\<bar> + 1 \<le> int P" using turn_bound[of i X] tot X i by (simp add: goodb_def)
-  have P1: "1 < P" using X bd1[of "length X"] by (simp add: goodb_def)
-  show ?thesis
-  proof (cases bit)
-    case True
-    have q: "?q = 1" using wf bit[OF True] unfolding wfb_def by presburger
-    have "int (num (rslt X i)) = int (fills ?p (offered X - strict X ?p) X ! i)"
-      unfolding fl rslt_def if_P[OF True] using num_nat[OF P1] num_nat[of 0] P1 by (auto simp add: q ust_def uat_def indi_def)
-    then show ?thesis unfolding oread_def if_P[OF True] by (simp only: of_nat_eq_iff)
-  next
-    case False
-    have qP: "?q < P"
-    proof -
-      have "?q \<le> units_total X" unfolding units_total_def using nth_mem[OF i] by (intro member_le_sum_list) simp_all
-      then show ?thesis using tot X by (simp add: goodb_def)
-    qed
-    consider "?q = 0" | "?q \<noteq> 0" "?p < fst (X ! i)" | "?q \<noteq> 0" "?p = fst (X ! i)" | "?q \<noteq> 0" "fst (X ! i) < ?p" by linarith
-    then have "int (oread (X ! i) ?p (rslt X i)) = int (fills ?p (offered X - strict X ?p) X ! i)"
-    proof cases
-      case 3
-      have nz: "(of_nat ?q :: 'f) \<noteq> 0" using num_inj[of ?q 0] qP 3(1) by (metis bot_nat_0.not_eq_extremum less_trans of_nat_0)
-      have v: "rslt X i * inverse (of_nat ?q) = of_int (turn X i)" unfolding rslt_def if_not_P[OF False] using nz 3 by (simp add: uat_def)
-      have n: "int (num (of_int (turn X i))) = (if turn X i < 0 then turn X i + int P else turn X i)"
-        unfolding num_of_int using mod_shift[of "int P" "turn X i"] tb by auto
-      have gen: "(P div 2 < N) = (t < 0)" if a: "int N = (if t < 0 then t + int P else t)" "2 * \<bar>t\<bar> + 1 \<le> int P" for N and t :: int
-      proof (cases "t < 0")
-        case True
-        then have "int N = t + int P" using a(1) by simp
-        then have "int P < 2 * int N" using a(2) True by linarith
-        then have "P < 2 * N" by linarith
-        then show ?thesis using True by linarith
-      next
-        case False
-        then have "int N = t" using a(1) by simp
-        then have "2 * int N < int P" using a(2) False by linarith
-        then have "2 * N < P" by linarith
-        then show ?thesis using False by linarith
-      qed
-      have h: "(P div 2 < num (of_int (turn X i))) = (turn X i < 0)" by (rule gen[OF n tb])
-      show ?thesis unfolding fl oread_def Let_def v h if_not_P[OF False] using 3 n tb by (auto simp add: min_def max_def)
-    qed (unfold fl oread_def if_not_P[OF False], auto)
-    then show ?thesis by (simp only: of_nat_eq_iff)
-  qed
+  have "demands (X ! i) (price X) (fillv X i)" unfolding fillv_def by (rule side_fills_demand[OF i])
+  then have "fillv X i \<le> fst (snd (X ! i))" by (auto simp add: demands_def split: if_splits)
+  also have "\<dots> \<le> units_total X" unfolding units_total_def using nth_mem[OF i] by (intro member_le_sum_list) simp_all
+  finally have "int (fillv X i) \<le> bd (length X)" using total_bd[of X] X by (simp add: goodb_def)
+  then have "fillv X i < P" using X by (simp add: goodb_def)
+  then show ?thesis unfolding oread_def rslt_def by (simp add: num_nat fillv_def)
 qed
 
 end

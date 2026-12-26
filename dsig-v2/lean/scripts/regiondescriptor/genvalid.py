@@ -27,22 +27,20 @@ degs=lines[0].split()
 if len(degs) != len(gates) + 30: sys.exit(f'{len(gates)} limb gates and 30 split and nibble gates but {len(degs)} degrees')
 degs=degs[:len(gates)]
 L=[]
-names=[]
 def prepro():
     # one validity fact per preprocessed value column (other than xi yi zi ip): all are selectors (< 2) or 32-bit constants
     cols=re.findall(r'\.preprocessedValues "(\w+)" \(wColVals c \(fun _ g => (\w+) g\)\)', wd)
     out=[];nm=[]
     for k,(col,fn) in enumerate(cols):
         out.append(f'  have p{k} := eq_true (wColVals_lt c (fun _ g => {fn} g) p61 (fun r _ => Nat.lt_trans (wpre_lt_{fn} c.gates[r]?) (by decide)))')
-        nm.append(f'p{k},')
-    return ('\n'.join(out),' '.join(nm))
+        nm.append(f'p{k}')
+    return ('\n'.join(out),', '.join(nm))
 for g,d in zip(gates,degs):
     t='"w"'
     tb='(wTable c)'
     L.append(f'theorem {g}_table : {g}.table = {t} := rfl')
     L.append(f'theorem {g}_valid : exprValidOn {tb} {g}.expr = true := rfl')
     L.append(f'theorem {g}_degree : exprDegree {g}.expr = {d} := rfl')
-    names += [f'{g}_table',f'{g}_valid',f'{g}_degree']
 pre=prepro()
 sec='''/-! ## The descriptor passes the schema validator -/
 
@@ -75,7 +73,7 @@ theorem nTable_name : nTable.name = "n" := rfl
 theorem nTable_logRows : nTable.logRows = 8 := rfl
 theorem nhVals_ok : nhVals.length = 256 ∧ nhVals.all (fun x => decide (x < p61)) = true := by decide +kernel
 theorem naVals_ok : naVals.length = 256 ∧ naVals.all (fun x => decide (x < p61)) = true := by decide +kernel
-set_option linter.unusedSimpArgs false in
+open Dsig.Ir.ValidateFast in
 set_option maxRecDepth 16384 in
 set_option maxHeartbeats 8000000 in
 /-- The descriptor of a well-formed word circuit of at most `2 ^ 24` gates passes
@@ -93,20 +91,21 @@ theorem wDescriptor_valid (hwf : WGatesWF c.gates) (hfit : c.gates.length ≤ 2 
   have v4 := eq_true (wColVals_lt c (wip c.gates.length c.nOut) p61
     (fun r _ => Nat.lt_of_le_of_lt (wip_le _ _ _ _) (by decide)))
 PREPRO
-  simp +decide [validateDescriptor, validateTable, wd_tables, wd_gates, wd_pulls, wd_buses, wd_bounds,
-    wd_keccak, wd_find_w, wd_find_r, wd_find_n, wTable_name, wTable_logRows, rTable_name, rTable_logRows,
-    nTable_name, nTable_logRows, nhVals_ok, naVals_ok,
-    wTable, rTable, nTable, wDataCols, wLimbCols, wByteCols, wNibCols, wRanged, wScaled, wAndLimbs, nibs, xnC,
-    ynC, anC, loB, hiB, rMultCols, nMultCols, EmitColumn.name, h1, h2, hlen, v1, v2, v3, v4, PRENAMES
-    wGates, wGatesW, wSplitGates, wNibGates, splitGate, nibXGate, nibYGate, nibALoGate, nibAHiGate, nib4,
-    wPulls, wWirePulls, wBytePulls, wScaledPulls, wNibPulls, wirePull, bytePull, scaledPull, nibPull,
-    findColumn, tupleValidOn, affineValidOn,
-    isUnitNumerator, GATELEMMAS]
+  -- Prove the only part that depends on circuit data separately. The
+  -- remaining schema sees just the column names through the verified trie.
+  have ht : fastValidateTable (wTable c) =
+      ByteTrie.insertAll ByteTrie.empty ((wTable c).columns.map EmitColumn.name) := by
+    unfold fastValidateTable
+    apply if_pos
+    simp +decide [wTable, wDataCols, wLimbCols, wByteCols, wNibCols, wRanged, wAndLimbs, nibs, xnC,
+      ynC, anC, loB, hiB, EmitColumn.name, h1, h2, hlen, v1, v2, v3, v4, PRENAMES]
+  apply validateDescriptor_of_fastValidate
+  simp only [fastValidateDescriptor, wd_tables, fastValidateTables, ht]
   rfl
 
 end Valid
 '''
-sec=sec.replace('PREPRO',pre[0]).replace('PRENAMES',pre[1]).replace('GATELEMMAS',', '.join(names))
+sec=sec.replace('PREPRO',pre[0]).replace('PRENAMES',pre[1])
 w=s
 i=index_once(w, '/-! ## The descriptor passes the schema validator -/')
 finish(p, w[:i]+sec+'\nend Dsig.Compiler.RegionDescriptor\n', CHECK)

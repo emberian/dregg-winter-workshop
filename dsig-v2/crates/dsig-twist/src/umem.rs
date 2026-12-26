@@ -357,21 +357,17 @@ pub fn commit_umem_uniform(
             table[layout.bank_word + 5 * slot + limb] = pad.0[limb].0;
         }
     }
-    // Fill the plan's uniform words explicitly so `committed_table` matches the committed PCS codeword.
-    for (i, w) in table.iter_mut().enumerate() {
-        if layout.plan.is_uniform(i) {
+    // Generate and replay exactly the reserved ranges, in the same table order
+    // as UniformPlan::commit, without scanning the intervening data twice.
+    let blocks = layout.plan.reserved_blocks();
+    for &(start, len) in &blocks {
+        for w in &mut table[start..start + len] {
             *w = rng.next_u64();
         }
     }
-    let mut idx = 0usize;
-    let (comm, pcs) = layout.plan.commit(&table, || {
-        while !layout.plan.is_uniform(idx) {
-            idx += 1;
-        }
-        let w = table[idx];
-        idx += 1;
-        w
-    });
+    let mut tape = blocks.iter().flat_map(|&(start, len)| table[start..start + len].iter().copied());
+    let (comm, pcs) = layout.plan.commit(&table, || tape.next().expect("reserved word"));
+    debug_assert!(tape.next().is_none());
     let root = UmemRoot::of_digest(layout.plan.params.digest_width(), &comm.root).ok_or(UmemError::Shape)?;
     Ok((root, UmemUniformState { memory, profile, dest, layout, committed_table: table, pads, root, pcs }))
 }

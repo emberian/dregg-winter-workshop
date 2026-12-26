@@ -35,7 +35,12 @@ stated at the calls the receiver makes:
   its zero test is `env.isZ` of the value, and, if the evaluation did not fail, every call of the
   paired run met its clause and the scratch list ends at the run's last token. Each operand
   reached at a zero test must have a valid derivation and a public handle, including tests
-  that skip a summand. `batchWeight_fst` transfers the weight across all those branches.
+  that skip a summand, and `len` of a token is the token. `batchWeight_fst` transfers the weight
+  across all those branches.
+* `audit Rs env A`, `calls_made`: the externs' own run (Rust's zero test, `len` and words for
+  every branch) with the clause of each call it makes. Under `OpsSound` it is the paired run's
+  Rust side, so its clauses hold: the trust is about the calls `cb_receive` makes
+  (`receiveC_calls`, at the export).
 
 The hiding mode's arena holds carried values: `Dsig.Verifier.HidEnd` reads `OpsSound` of them
 under a mask bank.
@@ -435,6 +440,32 @@ theorem rd_hom (i : UInt64) : rd H₁ i = rd H₂ i := hφ.word i
 theorem oA_hom : oA H₁ = oA H₂ := by simp only [oA, oP, nSegs, nPieces, rd_hom hφ]
 theorem oP_hom : oP H₁ = oP H₂ := by simp only [oP, nSegs, rd_hom hφ]
 
+theorem axesVarsFrom_hom (kEnd k acc : UInt64) : axesVarsFrom H₁ kEnd k acc = axesVarsFrom H₂ kEnd k acc := by
+  conv => lhs; rw [axesVarsFrom]
+  conv => rhs; rw [axesVarsFrom]
+  by_cases h : k < kEnd
+  · simp only [h, ↓reduceDIte, rd_hom hφ, oA_hom hφ, axesVarsFrom_hom kEnd (k + 1)]
+  · simp only [h, ↓reduceDIte]
+termination_by (kEnd - k).toNat
+decreasing_by exact sub_succ_lt h
+
+theorem axesFreeFrom_hom (kEnd k acc : UInt64) : axesFreeFrom H₁ kEnd k acc = axesFreeFrom H₂ kEnd k acc := by
+  conv => lhs; rw [axesFreeFrom]
+  conv => rhs; rw [axesFreeFrom]
+  by_cases h : k < kEnd
+  · simp only [h, ↓reduceDIte, rd_hom hφ, oA_hom hφ, axesFreeFrom_hom kEnd (k + 1)]
+  · simp only [h, ↓reduceDIte]
+termination_by (kEnd - k).toNat
+decreasing_by exact sub_succ_lt h
+
+/-- The receiver's first check reads words only, so it is the same at both instances. -/
+theorem wordsOk_hom : wordsOk H₁ = wordsOk H₂ := by
+  have ha : axisOk H₁ = axisOk H₂ := funext fun a => by simp only [axisOk, rd_hom hφ, oA_hom hφ]
+  have hp : ∀ v, pieceOk H₁ v = pieceOk H₂ v := fun v => funext fun q => by
+    simp only [pieceOk, rd_hom hφ, oP_hom hφ, nAxes, ncVars, axesVarsFrom_hom hφ, axesFreeFrom_hom hφ]; rfl
+  have hs : segOk H₁ = segOk H₂ := funext fun s => by simp only [segOk, rd_hom hφ, nVars, nPieces, hp]; rfl
+  simp only [wordsOk, nVars, ncVars, isTiled, nSegs, nPieces, nAxes, rd_hom hφ, ha, hs]; rfl
+
 theorem zero_hom : φ (ClaimBatchC.zero (H := H₁)) = ClaimBatchC.zero := hφ.zero
 theorem one_hom : φ (ClaimBatchC.one (H := H₁)) = ClaimBatchC.one := hφ.one
 
@@ -582,6 +613,159 @@ theorem batchWeight_hom (K : UInt64) (hc : batch P K) :
 
 end projection
 
+/-! ### The receiver around the weight
+
+Outside the weight the receiver branches on words alone, and reads the scratch list at places
+it computes from `len`. A projection of the receiver's operations has to commute with `len`
+only on the tokens `G` holds of, and `G` of a token gives `G` of the token it was made from:
+then `G` of the last token carries the whole run across (`receive_proj`). -/
+
+/-- A projection of the receiver's operations: `Projection` on the handles, every token
+operation carried by `ψ`, `len` on the tokens `G` holds of. -/
+structure RProjection {H₁ T₁ H₂ T₂ : Type} [RecvOps H₁ T₁] [RecvOps H₂ T₂]
+    (P : H₁ → Prop) (G : T₁ → Prop) (φ : H₁ → H₂) (ψ : T₁ → T₂) : Prop extends Projection P φ where
+  push : ∀ t h, ψ (Ops.push t h) = Ops.push (ψ t) (φ h)
+  get : ∀ t i, φ (Ops.get t i) = Ops.get (ψ t) i
+  len : ∀ t, G t → Ops.len (H := H₁) t = Ops.len (H := H₂) (ψ t)
+  recv : ∀ t tag k, ψ (RecvOps.recv (H := H₁) t tag k) = RecvOps.recv (H := H₂) (ψ t) tag k
+  draw : ∀ t, ψ (RecvOps.draw (H := H₁) t) = RecvOps.draw (H := H₂) (ψ t)
+  assertZero : ∀ t h, ψ (RecvOps.assertZero t h) = RecvOps.assertZero (ψ t) (φ h)
+  absorb : ∀ t tag h, ψ (RecvOps.absorb t tag h) = RecvOps.absorb (ψ t) tag (φ h)
+  absorbWord : ∀ t tag w, ψ (RecvOps.absorbWord (H := H₁) t tag w) = RecvOps.absorbWord (H := H₂) (ψ t) tag w
+  push_g : ∀ t (h : H₁), G (Ops.push t h) → G t
+  recv_g : ∀ t tag k, G (RecvOps.recv (H := H₁) t tag k) → G t
+  draw_g : ∀ t, G (RecvOps.draw (H := H₁) t) → G t
+  assertZero_g : ∀ t (h : H₁), G (RecvOps.assertZero t h) → G t
+  absorb_g : ∀ t tag (h : H₁), G (RecvOps.absorb t tag h) → G t
+  absorbWord_g : ∀ t tag w, G (RecvOps.absorbWord (H := H₁) t tag w) → G t
+
+section receiver
+
+variable {H₁ T₁ H₂ T₂ : Type} [RecvOps H₁ T₁] [RecvOps H₂ T₂]
+  {P : H₁ → Prop} {G : T₁ → Prop} {φ : H₁ → H₂} {ψ : T₁ → T₂} (hφ : RProjection P G φ ψ)
+include hφ
+
+theorem top_proj (t : T₁) (hg : G t) :
+    φ (ClaimBatchC.top (H := H₁) t) = ClaimBatchC.top (H := H₂) (ψ t) := by
+  unfold ClaimBatchC.top; rw [hφ.get, hφ.len t hg]
+
+theorem absorbFrom_proj (tag e i : UInt64) (t : T₁) :
+    ψ (absorbFrom (H := H₁) tag e i t) = absorbFrom (H := H₂) tag e i (ψ t) := by
+  conv => lhs; rw [absorbFrom]
+  conv => rhs; rw [absorbFrom]
+  by_cases h : i < e
+  · simp only [h, ↓reduceDIte]
+    rw [absorbFrom_proj tag e (i + 1), hφ.absorb, hφ.get]
+  · simp only [h, ↓reduceDIte]
+termination_by (e - i).toNat
+decreasing_by exact sub_succ_lt h
+
+theorem absorbFrom_g (tag e i : UInt64) (t : T₁) (hg : G (absorbFrom (H := H₁) tag e i t)) : G t := by
+  rw [absorbFrom] at hg
+  by_cases h : i < e
+  · simp only [h, ↓reduceDIte] at hg
+    exact hφ.absorb_g _ _ _ (absorbFrom_g tag e (i + 1) _ hg)
+  · simp only [h, ↓reduceDIte] at hg
+    exact hg
+termination_by (e - i).toNat
+decreasing_by exact sub_succ_lt h
+
+theorem rlcGo_proj (t : T₁) (b K : UInt64) (γ : H₁) (i : UInt64) (pw acc : H₁) :
+    φ (rlcGo t b K γ i pw acc) = rlcGo (ψ t) b K (φ γ) i (φ pw) (φ acc) := by
+  conv => lhs; rw [rlcGo]
+  conv => rhs; rw [rlcGo]
+  by_cases h : i < K
+  · simp only [h, ↓reduceDIte]
+    rw [rlcGo_proj t b K γ (i + 1), hφ.mul, hφ.add, hφ.mul, hφ.get]
+  · simp only [h, ↓reduceDIte]
+termination_by (K - i).toNat
+decreasing_by exact sub_succ_lt h
+
+theorem roundNext_proj (claim c0 c2 r : H₁) :
+    φ (roundNext claim c0 c2 r) = roundNext (φ claim) (φ c0) (φ c2) (φ r) := by
+  unfold roundNext; simp only [hφ.add, hφ.mul]
+
+theorem rounds_g (k : UInt64) (t : T₁) (hg : G (rounds (H := H₁) k t)) : G t := by
+  rw [rounds] at hg
+  by_cases h : 0 < k
+  · simp only [h, ↓reduceDIte] at hg
+    exact hφ.recv_g _ _ _ (hφ.draw_g _ (hφ.push_g _ _ (rounds_g (k - 1) _ hg)))
+  · simp only [h, ↓reduceDIte] at hg
+    exact hg
+termination_by k.toNat
+decreasing_by exact pred_lt h
+
+theorem rounds_proj (k : UInt64) (t : T₁) (hg : G (rounds (H := H₁) k t)) :
+    ψ (rounds (H := H₁) k t) = rounds (H := H₂) k (ψ t) := by
+  rw [rounds] at hg
+  conv => lhs; rw [rounds]
+  conv => rhs; rw [rounds]
+  by_cases h : 0 < k
+  · simp only [h, ↓reduceDIte] at hg ⊢
+    have g3 := hφ.push_g _ _ (rounds_g hφ (k - 1) _ hg)
+    have g0 := hφ.recv_g _ _ _ (hφ.draw_g _ g3)
+    rw [rounds_proj (k - 1) _ hg]
+    simp only [hφ.push, roundNext_proj hφ, hφ.get, top_proj hφ t g0, hφ.len _ g3, hφ.draw, hφ.recv]
+  · simp only [h, ↓reduceDIte]
+termination_by k.toNat
+decreasing_by exact pred_lt h
+
+/-- **The receiver's run is carried by a projection**, from `G` of its last token and the
+tests of the weight it computes. -/
+theorem receive_proj (t : T₁) (K : UInt64) (defer : Bool)
+    (hg : G (receive (H := H₁) t K defer)) (hc : receiver P K defer) :
+    ψ (receive (H := H₁) t K defer) = receive (H := H₂) (ψ t) K defer := by
+  have hwd : wordsOk H₁ = wordsOk H₂ := wordsOk_hom hφ.toProjection
+  by_cases hb : (wordsOk H₁ && countOk K) = true
+  · have hb' : (wordsOk H₂ && countOk K) = true := by rw [← hwd]; exact hb
+    have hg0 := hg
+    simp only [receive, hb, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hg0
+    have g6 := hφ.push_g _ _ (hφ.push_g _ _ hg0)
+    have g5 := hφ.assertZero_g _ _ g6
+    have g4 := hφ.recv_g _ _ _ g5
+    have g3 := rounds_g hφ _ _ g4
+    have g2 := hφ.push_g _ _ g3
+    have g1 := hφ.draw_g _ g2
+    have n1 : ¬ (!(wordsOk H₁ && countOk K)) = true := by rw [hb]; decide
+    have n2 : ¬ (!(wordsOk H₂ && countOk K)) = true := by rw [hb']; decide
+    unfold receive
+    rw [if_neg n1, if_neg n2]
+    extract_lets t1 gB t2 γ t3 t4 eB t5 e w t6 t1' gB' t2' γ' t3' t4' eB' t5' e' w' t6'
+    have h1 : ψ t1 = t1' := by simp only [t1, t1', absorbFrom_proj hφ, hφ.absorbWord]
+    have hgB : gB = gB' := by
+      show Ops.len (H := H₁) t1 = Ops.len (H := H₂) t1'
+      rw [← h1]; exact hφ.len t1 g1
+    have h2 : ψ t2 = t2' := by simp only [t2, t2', hφ.draw, h1]
+    have hγ : φ γ = γ' := by simp only [γ, γ', hφ.get, h2, hgB]
+    have h3 : ψ t3 = t3' := by
+      simp only [t3, t3', hφ.push, rlcGo_proj hφ, h2, hγ, one_hom hφ.toProjection, zero_hom hφ.toProjection]
+    have h4 : ψ t4 = t4' := by
+      show ψ (rounds (H := H₁) (ncVars H₁) t3) = rounds (H := H₂) (ncVars H₂) t3'
+      rw [rounds_proj hφ _ t3 g4, h3, show ncVars H₁ = ncVars H₂ from rd_hom hφ.toProjection 2]
+    have heB : eB = eB' := by
+      show Ops.len (H := H₁) t4 = Ops.len (H := H₂) t4'
+      rw [← h4]; exact hφ.len t4 g4
+    have h5 : ψ t5 = t5' := by simp only [t5, t5', hφ.recv, h4]
+    have he : φ e = e' := by simp only [e, e', hφ.get, h5, heB]
+    have hw : φ w = w' := by
+      by_cases hd : defer = true
+      · simp only [w, w']
+        rw [if_pos hd, if_pos hd, rlcGo_proj hφ, h5, hγ, one_hom hφ.toProjection, zero_hom hφ.toProjection]
+      · simp only [w, w']
+        rw [if_neg hd, if_neg hd]
+        exact batchWeight_hom hφ.toProjection K (hc hb (by simpa using hd))
+    have h6 : ψ t6 = t6' := by simp only [t6, t6', hφ.assertZero, h5, hφ.add, hφ.mul, hφ.get, heB, he, hw]
+    rw [hφ.push, hφ.push, h6, hw, he]
+  · have p1 : (!(wordsOk H₁ && countOk K)) = true := by
+      cases hx : (wordsOk H₁ && countOk K)
+      · rfl
+      · exact absurd hx hb
+    have p2 : (!(wordsOk H₂ && countOk K)) = true := by rw [← hwd]; exact p1
+    unfold receive
+    rw [if_pos p1, if_pos p2, hφ.assertZero, one_hom hφ.toProjection]
+
+end receiver
+
 end Tests
 
 /-- A tested operand must have a valid derivation and a public Rust handle.
@@ -594,6 +778,8 @@ the claims' points, the prover's messages, the challenges), `A` what the arena h
 `t0` the token `cb_receive` is given over the claims' values `vs`.
 
 * `word`: `cb_word` reads the words `env.w`.
+* `len`: a token is the scratch list's length, as the receiver reads it (`instRecv`'s `len` is
+  the identity).
 * `isZero`: `cb_is_zero` of a public handle is `env.isZ` of its value. The theorems hold for every test
   `env.isZ` true only of zero; the transparent arena's test is exact, which is such a test.
 * `calls`: if the evaluation did not fail, every call of the paired run met its `Call` clause,
@@ -606,10 +792,10 @@ Who discharges it: the Rust arena (`claim_batch_lean.rs` over `intmul_lean::Aren
 mode) and its driver. Lean does not see Rust; this is the one place the dependence is stated. -/
 structure OpsSound (t0 : UInt64) (vs : List F) (K : UInt64) (defer : Bool) : Prop where
   word : ∀ i, Rs.word i = env.w i
+  len : ∀ t, Rs.len t = t
   isZero : ∀ h, A.pub h → Rs.isZero h = env.isZ (A.val h)
   calls : A.ok = true → (run Rs env A t0 vs K defer).g
   done : A.ok = true → A.scr.length = (run Rs env A t0 vs K defer).t.toNat
-
   tests : A.ok = true → Tests.receiver (Testable Rs env A) K defer
 
 /-- A concrete skip decision always agrees, even when its tested handle will not
@@ -665,6 +851,162 @@ theorem weight_at_end {t0 : UInt64} {vs : List F} {K : UInt64}
   refine ⟨hl, hslot.trans (batchWeight_fst Rs env A hs hok hw), ?_⟩
   rw [hslot, hval]
   exact ClaimBatchCRecord.batchWeight_hom (sndHom Rs env A).toHom K
+
+/-! ## The calls `cb_receive` makes
+
+The paired run branches as the model does. `audit` is the externs' own run and nothing beside
+it: the handles and tokens `Rs` returns, its own zero test, `len` and words for the control
+flow, and with each handle and token the clauses of the calls that made it. The one thing it
+keeps that Rust does not return is the number of challenges drawn, which the clauses of `recv`
+and `draw` name the prover's message and the challenge by. -/
+
+/-- A handle the externs returned, with the clauses of the calls that made it. -/
+structure AH where
+  a : UInt64
+  g : Prop
+
+/-- A token the externs returned, the challenges drawn before it, and the clauses of the calls
+that made it. -/
+structure AT where
+  t : UInt64
+  d : Nat
+  g : Prop
+
+/-- The handles of the externs' run. -/
+abbrev Audit (_Rs : RecvOps UInt64 UInt64) (_env : Env F) (_A : Arena F) : Type := AH
+
+/-- Its tokens. -/
+abbrev AuditT (_Rs : RecvOps UInt64 UInt64) (_env : Env F) (_A : Arena F) : Type := AT
+
+/-- **The externs' run, with the clause of every call.** Every branch is Rust's: `isZero`, `len`
+and `word` are `Rs`'s on the handles and tokens `Rs` returned. -/
+instance audit : RecvOps (Audit Rs env A) (AuditT Rs env A) where
+  mul p q := ⟨Rs.mul p.a q.a, p.g ∧ q.g ∧ Call.mul Rs A p.a q.a⟩
+  add p q := ⟨Rs.add p.a q.a, p.g ∧ q.g ∧ Call.add Rs A p.a q.a⟩
+  zero := ⟨Rs.zero, Call.zero Rs A⟩
+  one := ⟨Rs.one, Call.one Rs A⟩
+  coord i := ⟨Rs.coord i, Call.coord Rs env A i⟩
+  eq b n i := ⟨Rs.eq b n i, Call.eq Rs env A b n i⟩
+  word := Rs.word
+  push tk h := ⟨Rs.push tk.t h.a, tk.d, tk.g ∧ h.g ∧ Call.push Rs A tk.t h.a⟩
+  get tk i := ⟨Rs.get tk.t i, tk.g ∧ Call.get Rs A tk.t i⟩
+  len tk := Rs.len tk.t
+  isZero p := Rs.isZero p.a
+  recv tk tag k := ⟨Rs.recv tk.t tag k, tk.d, tk.g ∧ Call.recv Rs env A tk.t tag k tk.d⟩
+  draw tk := ⟨Rs.draw tk.t, tk.d + 1, tk.g ∧ Call.draw Rs env A tk.t tk.d⟩
+  assertZero tk h := ⟨Rs.assertZero tk.t h.a, tk.d, tk.g ∧ h.g ∧ Call.assertZero Rs A tk.t h.a⟩
+  absorb tk tag h := ⟨Rs.absorb tk.t tag h.a, tk.d, tk.g ∧ h.g ∧ Call.absorb Rs tk.t tag h.a⟩
+  absorbWord tk tag w := ⟨Rs.absorbWord tk.t tag w, tk.d, tk.g ∧ Call.absorbWord Rs tk.t tag w⟩
+
+/-- The first token of the externs' run. Its clause is the paired run's: Rust's scratch list
+reads as the claims' values `vs`, which the driver pushed. -/
+def auditStart (t0 : UInt64) (vs : List F) : AT := ⟨t0, 0, Inv A t0 ⟨vs, 0, true⟩⟩
+
+/-- The externs' run of the receiver, with the clauses of the calls it makes. -/
+def audited (t0 : UInt64) (vs : List F) (K : UInt64) (defer : Bool) : AT :=
+  receive (H := Audit Rs env A) (T := AuditT Rs env A) (auditStart A t0 vs) K defer
+
+/-- **The audited run is `cb_receive`'s**: its token is the one `receive` returns at the
+externs, for every statement and with no hypothesis. -/
+theorem audited_fst (t0 : UInt64) (vs : List F) (K : UInt64) (defer : Bool) :
+    (audited Rs env A t0 vs K defer).t = @receive UInt64 UInt64 Rs t0 K defer := by
+  letI : RecvOps UInt64 UInt64 := Rs
+  have h : RHom (H₁ := Audit Rs env A) (T₁ := AuditT Rs env A) (H₂ := UInt64) (T₂ := UInt64)
+      (fun p => AH.a p) (fun tk => AT.t tk) := {
+    mul _ _ := rfl
+    add _ _ := rfl
+    zero := rfl
+    one := rfl
+    coord _ := rfl
+    eq _ _ _ := rfl
+    word _ := rfl
+    push _ _ := rfl
+    get _ _ := rfl
+    len _ := rfl
+    isZero _ := rfl
+    recv _ _ _ := rfl
+    draw _ := rfl
+    assertZero _ _ := rfl
+    absorb _ _ _ := rfl
+    absorbWord _ _ _ := rfl }
+  exact receive_hom h (auditStart A t0 vs) K defer
+
+/-- **The paired run is the externs' run.** Under `OpsSound`, when the evaluation did not fail,
+the paired run's Rust token, its count of challenges and its clauses are those of the audited
+run: every branch on a zero test, on `len` and on a word fell the same way. -/
+theorem run_audited {t0 : UInt64} {vs : List F} {K : UInt64} {defer : Bool}
+    (hs : OpsSound Rs env A t0 vs K defer) (hok : A.ok = true) :
+    (⟨(run Rs env A t0 vs K defer).t, (run Rs env A t0 vs K defer).σ.d,
+      (run Rs env A t0 vs K defer).g⟩ : AT) = audited Rs env A t0 vs K defer := by
+  have hφ : Tests.RProjection (H₁ := Pair Rs env A) (T₁ := PairT Rs env A)
+      (H₂ := Audit Rs env A) (T₂ := AuditT Rs env A) (Testable Rs env A) (fun tk => PT.g tk)
+      (fun p => ⟨p.a, p.g⟩) (fun tk => ⟨tk.t, tk.σ.d, tk.g⟩) := {
+    mul _ _ := rfl
+    add _ _ := rfl
+    zero := rfl
+    one := rfl
+    coord _ := rfl
+    eq _ _ _ := rfl
+    word i := (hs.word i).symm
+    isZero p hp := pair_isZero Rs env A hs p hp
+    push _ _ := rfl
+    get _ _ := rfl
+    len tk hg := by
+      show UInt64.ofNat tk.σ.s.length = Rs.len tk.t
+      rw [hs.len, ← (tk.inv hg).1, UInt64.ofNat_toNat]
+    recv _ _ _ := rfl
+    draw _ := rfl
+    assertZero _ _ := rfl
+    absorb _ _ _ := rfl
+    absorbWord _ _ _ := rfl
+    push_g _ _ h := h.1
+    recv_g _ _ _ h := h.1
+    draw_g _ h := h.1
+    assertZero_g _ _ h := h.1
+    absorb_g _ _ _ h := h.1
+    absorbWord_g _ _ _ h := h.1 }
+  exact Tests.receive_proj hφ (start A t0 vs) K defer (hs.calls hok) (hs.tests hok)
+
+/-- **Every call `cb_receive` makes met its clause.** Under `OpsSound`, when the evaluation did
+not fail: the clauses gathered along the externs' own run hold, and the token the paired run
+ends at is the one `cb_receive` returns. -/
+theorem calls_made {t0 : UInt64} {vs : List F} {K : UInt64} {defer : Bool}
+    (hs : OpsSound Rs env A t0 vs K defer) (hok : A.ok = true) :
+    (audited Rs env A t0 vs K defer).g ∧
+      (run Rs env A t0 vs K defer).t = @receive UInt64 UInt64 Rs t0 K defer := by
+  have e := run_audited Rs env A hs hok
+  exact ⟨(congrArg AT.g e).mp (hs.calls hok),
+    (congrArg AT.t e).trans (audited_fst Rs env A t0 vs K defer)⟩
+
+/-- At the compiled instance a token is the scratch list's length, so `OpsSound.len` asks
+nothing of Rust there. -/
+theorem instRecv_len (cx t : UInt64) : (instRecv cx).len t = t := rfl
+
+/-- **`cb_receive` returns the paired run's token, and every call it made met its clause**:
+`calls_made` at the compiled instance, whose run is the export `ClaimBatchC.receiveC`. -/
+theorem receiveC_calls {cx t0 : UInt64} {vs : List F} {K defer : UInt64}
+    (hs : OpsSound (instRecv cx) env A t0 vs K (defer != 0)) (hok : A.ok = true) :
+    (audited (instRecv cx) env A t0 vs K (defer != 0)).g ∧
+      receiveC cx t0 K defer = (run (instRecv cx) env A t0 vs K (defer != 0)).t :=
+  ⟨(calls_made (instRecv cx) env A hs hok).1, (calls_made (instRecv cx) env A hs hok).2.symm⟩
+
+theorem not_max_lt (x : UInt64) : ¬ ((0 : UInt64) - 1).toNat < x.toNat := by
+  have hx := x.toNat_lt
+  have hm : ((0 : UInt64) - 1).toNat = 2 ^ 64 - 1 := by decide
+  omega
+
+/-- A `len` that answers `0` is refused on every statement the receiver takes. The receiver
+reads the claim before the last value at `len t - 1`, which would lie past every scratch list:
+the clause of that `get` fails in the externs' run, whatever the paired run's clauses say. -/
+#tooth zero_len_refused : ∀ (t0 : UInt64) (vs : List F) (K : UInt64) (defer : Bool),
+    (∀ t, Rs.len t = 0) → (wordsOk (Audit Rs env A) && countOk K) = true →
+    ¬ (audited Rs env A t0 vs K defer).g := by
+  intro t0 vs K defer hlen hb hg
+  simp only [audited, receive, hb, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hg
+  obtain ⟨⟨⟨-, ⟨⟨-, ⟨h, -⟩⟩, -, -⟩, -⟩, -, -⟩, -, -⟩ := hg
+  change (Rs.len _ - 1).toNat < _ at h
+  simp only [hlen] at h
+  exact not_max_lt _ h
 
 /-- Publicity cannot be erased at the first running-product test, even when all
 computed values and handles are unchanged. -/
@@ -790,5 +1132,7 @@ theorem receive_sound_field (F : ChallengeField) (env : Env F.E) (K : UInt64) (v
 
 #assert_std_axioms no_universal_hom sndHom run_model accepts pair_isZero pair_word receive_sound_ops
   receive_sound_field Tests.batchWeight_hom batchWeight_fst penultimate weight_at_end private_accumulator_refused
+  Tests.wordsOk_hom Tests.receive_proj audited_fst run_audited calls_made zero_len_refused
+  instRecv_len receiveC_calls
 
 end Dsig.Verifier.ClaimBatchCEnd

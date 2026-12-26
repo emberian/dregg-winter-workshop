@@ -23,6 +23,7 @@ function played({ own = false, refused = null } = {}) {
     if (r === "account") return { address: "me" };
     if (r === "storeKey") return KEY;
     if (r.hold) return "held by " + r.hold.blind.length / 2;
+    if (r.standings) return r.standings.credentials.map((_, i) => i === 0 ? { era: "40", among: 1 } : null);
     if (r.standing) return { era: "40", among: 1 };
     if (r.review) return { title: "", effects: [], shown: "digest", refused };
     if (r.authorize) { job = new Uint8Array([1]); return r.authorize.request.submitFlowOrder ? { venueId: VENUE, flowCiphertext: "feed", keeperCap: "private-opening", until: "99", nullifier: "n" } : r.authorize.request.present ? { tag: "t", scope: "s", subject: "u" } : { nullifier: "n" }; }
@@ -72,6 +73,15 @@ test("a policy and a list are in the module's words", () => {
   assert.deepEqual(treeOf(tree).attestation, { issuerEpoch: "40", credRoot: "02".repeat(32), signature: "03" });
   const a = demoAttributes({ age: 34, region: 756, human: true, accredited: false });
   assert.deepEqual([a.length, ...a.slice(0, 4)], [6, "34", "756", "1", "0"]);
+});
+
+test("summaries send one issuer list to the module and no credentials to the node", async () => {
+  const { wallet, seen } = played();
+  wallet.credentials = async () => [0, 1].map(slot => ({ issuer: ISSUER, schema: "7", slot: String(slot) }));
+  assert.deepEqual((await wallet.summaries()).map(c => c.standing), [{ era: "40", among: 1 }, null]);
+  assert.equal(seen.calls.filter(c => c.standing || c.standings).length, 1);
+  assert.deepEqual(seen.calls.find(c => c.standings).standings.tree, treeOf(tree));
+  assert.deepEqual(seen.bodies, []);
 });
 
 test("a site has a credential kept and shown, and never reads it", async () => {

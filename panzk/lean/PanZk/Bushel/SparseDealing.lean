@@ -61,6 +61,14 @@ self-selected dealing (`pqtr-sparse`):
    (`p_sort = threshold_u128 / 2^128`) for the dealer cap (`witness_dealer_cap_tail_100k`) and for
    the corrupt winners of the censored-leader fallback
    (`witness_censored_leader_corrupt_tail_100k`).
+9. **Exact Point Masses** (`binTailW_geometric`, `binTailW_tail_of_point_certificate`,
+   `binTailW_lower_of_certificate`): the tail from `k` is at most `t / (t - s)` times the point
+   mass at `k` when consecutive point masses there have ratio at most `s / t < 1`, and the lower
+   tail is the exact sum of its point masses. With them the three tails at `n = 100,000` are
+   kernel-checked to the full `2^-128` at the exact thresholds: more than `674` winners
+   (`witness_dealer_cap_tail_100k_128bit`), fewer than `81` winners among the `66,667` honest
+   seats (`witness_honest_floor_tail_100k_128bit`), and `1,389` or more corrupt winners in the
+   censored-leader fallback (`witness_censored_leader_corrupt_tail_100k_128bit`).
 -/
 
 namespace PanZk.Bushel.SparseDealing
@@ -2357,6 +2365,323 @@ theorem witness_censored_leader_corrupt_tail_100k :
 
 end BinomialTail
 
+/-! ## 10b. Exact Point Masses: Geometric Upper Tail and Exact Lower Tail -/
+
+section BinomialPoint
+
+/-- Unnormalized weight of exactly `k` successes among `f` independent trials, by the recurrence
+of `binTailW`: `binPointW a b f k = C(f, k) a^k (b - a)^(f - k)` (`binPointW_eq`), so that
+`binPointW a b f k / b ^ f = Pr[Bin(f, a / b) = k]`. -/
+def binPointW (a b : Nat) : Nat → Nat → Nat
+  | f, 0 => (b - a) ^ f
+  | 0, _ + 1 => 0
+  | f + 1, k + 1 => a * binPointW a b f k + (b - a) * binPointW a b f (k + 1)
+
+theorem binPointW_zero_right (a b f : Nat) : binPointW a b f 0 = (b - a) ^ f := by
+  cases f <;> rfl
+
+theorem binPointW_succ_succ (a b f k : Nat) :
+    binPointW a b (f + 1) (k + 1) = a * binPointW a b f k + (b - a) * binPointW a b f (k + 1) := rfl
+
+theorem binPointW_eq (a b : Nat) : ∀ f k : Nat,
+    binPointW a b f k = nChooseK f k * a ^ k * (b - a) ^ (f - k) := by
+  intro f
+  induction f with
+  | zero =>
+    intro k
+    cases k with
+    | zero => simp [binPointW]
+    | succ k => simp [binPointW]
+  | succ f ih =>
+    intro k
+    cases k with
+    | zero => simp [binPointW_zero_right]
+    | succ k =>
+      rw [binPointW_succ_succ, ih k, ih (k + 1), nChooseK_succ_succ, Nat.add_sub_add_right]
+      by_cases hk : k + 1 ≤ f
+      · rw [show f - k = (f - (k + 1)) + 1 by omega, Nat.pow_succ, Nat.pow_succ]
+        generalize nChooseK f k = C1
+        generalize nChooseK f (k + 1) = C2
+        generalize a ^ k = A
+        generalize (b - a) ^ (f - (k + 1)) = E
+        generalize b - a = c
+        rw [Nat.add_mul, Nat.add_mul]
+        congr 1 <;> simp only [Nat.mul_comm, Nat.mul_left_comm]
+      · have hz : nChooseK f (k + 1) = 0 := nChooseK_eq_zero_of_lt (by omega)
+        have hfk : f - k = 0 := by omega
+        rw [hz, hfk]
+        simp [Nat.pow_succ, Nat.mul_assoc, Nat.mul_comm, Nat.mul_left_comm]
+
+/-- The tail from `k` is the point mass at `k` plus the tail from `k + 1`. -/
+theorem binTailW_eq_point_add (a b : Nat) (hab : a ≤ b) : ∀ f k : Nat,
+    binTailW a b f k = binPointW a b f k + binTailW a b f (k + 1) := by
+  intro f
+  induction f with
+  | zero =>
+    intro k
+    cases k with
+    | zero => simp [binTailW, binPointW]
+    | succ k => simp [binTailW, binPointW]
+  | succ f ih =>
+    intro k
+    cases k with
+    | zero =>
+      have h0 := ih 0
+      rw [binTailW_zero_right, binPointW_zero_right] at h0
+      rw [binTailW_zero_right, binPointW_zero_right, binTailW_succ_succ a b f 0,
+        binTailW_zero_right]
+      generalize binTailW a b f (0 + 1) = T at h0 ⊢
+      rw [Nat.pow_succ, Nat.pow_succ]
+      calc b ^ f * b = (b - a) * b ^ f + a * b ^ f := by
+              rw [← Nat.add_mul, Nat.sub_add_cancel hab, Nat.mul_comm]
+        _ = (b - a) * ((b - a) ^ f + T) + a * b ^ f := by rw [← h0]
+        _ = (b - a) ^ f * (b - a) + (a * b ^ f + (b - a) * T) := by
+              rw [Nat.mul_add, Nat.mul_comm (b - a) ((b - a) ^ f)]; omega
+    | succ k =>
+      rw [binTailW_succ_succ a b f k, binPointW_succ_succ a b f k,
+        binTailW_succ_succ a b f (k + 1)]
+      have h1 := ih k
+      have h2 := ih (k + 1)
+      generalize binTailW a b f k = W0 at h1 ⊢
+      generalize binTailW a b f (k + 1) = W1 at h1 h2 ⊢
+      generalize binTailW a b f (k + 1 + 1) = W2 at h2 ⊢
+      generalize binPointW a b f k = P0 at h1 ⊢
+      generalize binPointW a b f (k + 1) = P1 at h2 ⊢
+      subst h1 h2
+      simp only [Nat.mul_add]; omega
+
+theorem binTailW_eq_zero_of_lt (a b : Nat) : ∀ f k : Nat, f < k → binTailW a b f k = 0 := by
+  intro f
+  induction f with
+  | zero =>
+    intro k hk
+    cases k with
+    | zero => omega
+    | succ k => rfl
+  | succ f ih =>
+    intro k hk
+    cases k with
+    | zero => omega
+    | succ k => rw [binTailW_succ_succ, ih k (by omega), ih (k + 1) (by omega)]; simp
+
+/-- Consecutive point masses: `(k + 1) (b - a) P(f, k + 1) = (f - k) a P(f, k)`. -/
+theorem binPointW_step (a b f k : Nat) :
+    (k + 1) * ((b - a) * binPointW a b f (k + 1)) = (f - k) * (a * binPointW a b f k) := by
+  rw [binPointW_eq, binPointW_eq]
+  by_cases hk : k < f
+  · have hC := succ_mul_nChooseK f k
+    calc (k + 1) * ((b - a) * (nChooseK f (k + 1) * a ^ (k + 1) * (b - a) ^ (f - (k + 1))))
+        = ((k + 1) * nChooseK f (k + 1)) * (a ^ (k + 1) * ((b - a) ^ (f - (k + 1)) * (b - a))) := by
+          simp only [Nat.mul_assoc, Nat.mul_comm, Nat.mul_left_comm]
+      _ = ((f - k) * nChooseK f k) * (a ^ k * a * (b - a) ^ (f - k)) := by
+          rw [hC, show f - k = (f - (k + 1)) + 1 by omega, Nat.pow_succ, Nat.pow_succ]
+      _ = (f - k) * (a * (nChooseK f k * a ^ k * (b - a) ^ (f - k))) := by
+          simp only [Nat.mul_assoc, Nat.mul_comm, Nat.mul_left_comm]
+  · have hz : nChooseK f (k + 1) = 0 := nChooseK_eq_zero_of_lt (by omega)
+    have hfk : f - k = 0 := by omega
+    rw [hz, hfk]; simp
+
+/-- **Geometric bound on the upper tail.** If the ratio of consecutive point masses at `k` is at
+most `s / t ≤ 1`, that is `(f - k) a t ≤ (k + 1) (b - a) s`, then from every `j ≥ k` the tail is
+at most `t / (t - s)` times the point mass: `(t - s) · Pr[Bin ≥ j] ≤ t · Pr[Bin = j]`. -/
+theorem binTailW_geometric (a b s t f k : Nat) (hab : a < b) (hst : s ≤ t)
+    (hr : (f - k) * a * t ≤ (k + 1) * (b - a) * s) :
+    ∀ d j : Nat, k ≤ j → f < j + d →
+      (t - s) * binTailW a b f j ≤ t * binPointW a b f j := by
+  intro d
+  induction d with
+  | zero =>
+    intro j _ hj
+    rw [binTailW_eq_zero_of_lt a b f j (by omega)]; simp
+  | succ d ih =>
+    intro j hkj hj
+    have hsplit := binTailW_eq_point_add a b (Nat.le_of_lt hab) f j
+    have hnext := ih (j + 1) (by omega) (by omega)
+    have hstep := binPointW_step a b f j
+    have hratio : (f - j) * a * t ≤ (j + 1) * (b - a) * s := by
+      have h1 : (f - j) * a * t ≤ (f - k) * a * t :=
+        Nat.mul_le_mul_right t (Nat.mul_le_mul_right a (by omega))
+      have h2 : (k + 1) * (b - a) * s ≤ (j + 1) * (b - a) * s :=
+        Nat.mul_le_mul_right s (Nat.mul_le_mul_right (b - a) (by omega))
+      exact Nat.le_trans h1 (Nat.le_trans hr h2)
+    generalize binTailW a b f j = W0 at hsplit ⊢
+    generalize binTailW a b f (j + 1) = W1 at hsplit hnext
+    generalize binPointW a b f j = P0 at hsplit hstep ⊢
+    generalize binPointW a b f (j + 1) = P1 at hnext hstep
+    have hc : 0 < (j + 1) * (b - a) := Nat.mul_pos (Nat.succ_pos j) (by omega)
+    have hP : t * P1 ≤ s * P0 := by
+      refine Nat.le_of_mul_le_mul_left ?_ hc
+      calc (j + 1) * (b - a) * (t * P1) = t * ((j + 1) * ((b - a) * P1)) := by
+              simp only [Nat.mul_assoc, Nat.mul_comm]
+        _ = t * ((f - j) * (a * P0)) := by rw [hstep]
+        _ = ((f - j) * a * t) * P0 := by
+              simp only [Nat.mul_assoc, Nat.mul_comm, Nat.mul_left_comm]
+        _ ≤ ((j + 1) * (b - a) * s) * P0 := Nat.mul_le_mul_right P0 hratio
+        _ = (j + 1) * (b - a) * (s * P0) := by
+              simp only [Nat.mul_assoc, Nat.mul_comm, Nat.mul_left_comm]
+    subst hsplit
+    calc (t - s) * (P0 + W1) = (t - s) * P0 + (t - s) * W1 := Nat.mul_add _ _ _
+      _ ≤ (t - s) * P0 + t * P1 := Nat.add_le_add_left hnext _
+      _ ≤ (t - s) * P0 + s * P0 := Nat.add_le_add_left hP _
+      _ = t * P0 := by rw [← Nat.add_mul, Nat.sub_add_cancel hst]
+
+/-- Falling factorial `n (n - 1) ⋯ (n - k + 1)`. -/
+def descFact (n : Nat) : Nat → Nat
+  | 0 => 1
+  | k + 1 => descFact n k * (n - k)
+
+/-- Factorial. -/
+def factN : Nat → Nat
+  | 0 => 1
+  | k + 1 => factN k * (k + 1)
+
+theorem factN_pos (k : Nat) : 0 < factN k := by
+  induction k with
+  | zero => decide
+  | succ k ih => exact Nat.mul_pos ih (Nat.succ_pos k)
+
+theorem nChooseK_mul_factN (n : Nat) : ∀ k : Nat, nChooseK n k * factN k = descFact n k := by
+  intro k
+  induction k with
+  | zero => simp [factN, descFact]
+  | succ k ih =>
+    have h := succ_mul_nChooseK n k
+    calc nChooseK n (k + 1) * factN (k + 1)
+        = ((k + 1) * nChooseK n (k + 1)) * factN k := by
+          show nChooseK n (k + 1) * (factN k * (k + 1)) = _
+          simp only [Nat.mul_assoc, Nat.mul_comm, Nat.mul_left_comm]
+      _ = ((n - k) * nChooseK n k) * factN k := by rw [h]
+      _ = (nChooseK n k * factN k) * (n - k) := by
+          simp only [Nat.mul_comm, Nat.mul_left_comm]
+      _ = descFact n (k + 1) := by rw [ih]; rfl
+
+/-- A checked first-term certificate gives an upper-tail bound: if the ratio of consecutive point
+masses at `k` is at most `s / t < 1` and `2^B · t · C(f, k) a^k (b - a)^(f - k) ≤ (t - s) · b^f`
+(with `C(f, k) = descFact f k / k!` cleared), then `Pr[Bin(f, a / b) ≥ k] ≤ 2^-B`. -/
+theorem binTailW_tail_of_point_certificate (a b s t f k B : Nat) (hab : a < b) (hst : s < t)
+    (hr : (f - k) * a * t ≤ (k + 1) * (b - a) * s)
+    (hcert : 2 ^ B * (t * (descFact f k * a ^ k * (b - a) ^ (f - k))) ≤
+      (t - s) * (factN k * b ^ f)) :
+    2 ^ B * binTailW a b f k ≤ b ^ f := by
+  have hgeo := binTailW_geometric a b s t f k hab (Nat.le_of_lt hst) hr (f + 1) k
+    (Nat.le_refl k) (by omega)
+  rw [binPointW_eq] at hgeo
+  have hpos : 0 < (t - s) * factN k := Nat.mul_pos (by omega) (factN_pos k)
+  refine Nat.le_of_mul_le_mul_left ?_ hpos
+  calc (t - s) * factN k * (2 ^ B * binTailW a b f k)
+      = 2 ^ B * (factN k * ((t - s) * binTailW a b f k)) := by
+        simp only [Nat.mul_assoc, Nat.mul_comm, Nat.mul_left_comm]
+    _ ≤ 2 ^ B * (factN k * (t * (nChooseK f k * a ^ k * (b - a) ^ (f - k)))) :=
+        Nat.mul_le_mul_left _ (Nat.mul_le_mul_left _ hgeo)
+    _ = 2 ^ B * (t * ((nChooseK f k * factN k) * a ^ k * (b - a) ^ (f - k))) := by
+        simp only [Nat.mul_comm, Nat.mul_left_comm]
+    _ = 2 ^ B * (t * (descFact f k * a ^ k * (b - a) ^ (f - k))) := by rw [nChooseK_mul_factN]
+    _ ≤ (t - s) * (factN k * b ^ f) := hcert
+    _ = (t - s) * factN k * b ^ f := by rw [Nat.mul_assoc]
+
+/-- `lowerScaled a c N m = m! · ∑_{j ≤ m} C(N, j) a^j c^(m - j)`, by a Horner recurrence. -/
+def lowerScaled (a c N : Nat) : Nat → Nat
+  | 0 => 1
+  | m + 1 => (m + 1) * c * lowerScaled a c N m + descFact N (m + 1) * a ^ (m + 1)
+
+theorem factN_mul_lower_sum (a b N : Nat) : ∀ m : Nat, m ≤ N →
+    factN m * sumRange m (fun j => binPointW a b N j) =
+      lowerScaled a (b - a) N m * (b - a) ^ (N - m) := by
+  intro m
+  induction m with
+  | zero => intro _; simp [factN, sumRange, lowerScaled, binPointW_zero_right]
+  | succ m ih =>
+    intro hm
+    have ihm := ih (by omega)
+    have hpt : factN (m + 1) * binPointW a b N (m + 1) =
+        descFact N (m + 1) * a ^ (m + 1) * (b - a) ^ (N - (m + 1)) := by
+      rw [binPointW_eq, ← nChooseK_mul_factN]
+      simp only [Nat.mul_comm, Nat.mul_left_comm]
+    show factN (m + 1) * (sumRange m (fun j => binPointW a b N j) + binPointW a b N (m + 1)) =
+      ((m + 1) * (b - a) * lowerScaled a (b - a) N m + descFact N (m + 1) * a ^ (m + 1)) *
+        (b - a) ^ (N - (m + 1))
+    rw [Nat.mul_add, hpt, Nat.add_mul]
+    congr 1
+    calc factN (m + 1) * sumRange m (fun j => binPointW a b N j)
+        = (m + 1) * (factN m * sumRange m (fun j => binPointW a b N j)) := by
+          show factN m * (m + 1) * _ = _
+          simp only [Nat.mul_assoc, Nat.mul_comm]
+      _ = (m + 1) * (lowerScaled a (b - a) N m * ((b - a) ^ (N - (m + 1)) * (b - a))) := by
+          rw [ihm, show N - m = (N - (m + 1)) + 1 by omega, Nat.pow_succ]
+      _ = (m + 1) * (b - a) * lowerScaled a (b - a) N m * (b - a) ^ (N - (m + 1)) := by
+          simp only [Nat.mul_assoc, Nat.mul_comm, Nat.mul_left_comm]
+
+/-- All weight is the point masses up to `m` plus the tail from `m + 1`. -/
+theorem pow_eq_lower_add_tail (a b : Nat) (hab : a ≤ b) (N : Nat) : ∀ m : Nat,
+    b ^ N = sumRange m (fun j => binPointW a b N j) + binTailW a b N (m + 1) := by
+  intro m
+  induction m with
+  | zero =>
+    have h := binTailW_eq_point_add a b hab N 0
+    rw [binTailW_zero_right] at h
+    exact h
+  | succ m ih =>
+    have h := binTailW_eq_point_add a b hab N (m + 1)
+    show b ^ N = sumRange m (fun j => binPointW a b N j) + binPointW a b N (m + 1) +
+      binTailW a b N (m + 1 + 1)
+    rw [Nat.add_assoc, ← h]; exact ih
+
+/-- A checked exact certificate gives a lower-tail bound: if
+`2^B · ∑_{j < k} C(N, j) a^j (b - a)^(N - j) ≤ b^N`, the sum evaluated by `lowerScaled` with
+`(k - 1)!` cleared, then `Pr[Bin(N, a / b) < k] ≤ 2^-B`. -/
+theorem binTailW_lower_of_certificate (a b N k B : Nat) (hab : a ≤ b) (hk : 0 < k)
+    (hkN : k ≤ N + 1)
+    (hcert : 2 ^ B * (lowerScaled a (b - a) N (k - 1) * (b - a) ^ (N - (k - 1))) ≤
+      factN (k - 1) * b ^ N) :
+    2 ^ B * (b ^ N - binTailW a b N k) ≤ b ^ N := by
+  obtain ⟨m, rfl⟩ : ∃ m, k = m + 1 := ⟨k - 1, by omega⟩
+  rw [Nat.add_sub_cancel] at hcert
+  have hsum := pow_eq_lower_add_tail a b hab N m
+  have hL : b ^ N - binTailW a b N (m + 1) = sumRange m (fun j => binPointW a b N j) := by omega
+  rw [hL]
+  refine Nat.le_of_mul_le_mul_left ?_ (factN_pos m)
+  calc factN m * (2 ^ B * sumRange m (fun j => binPointW a b N j))
+      = 2 ^ B * (factN m * sumRange m (fun j => binPointW a b N j)) := by
+        simp only [Nat.mul_left_comm]
+    _ = 2 ^ B * (lowerScaled a (b - a) N m * (b - a) ^ (N - m)) := by
+        rw [factN_mul_lower_sum a b N m (by omega)]
+    _ ≤ factN m * b ^ N := hcert
+
+/-- `Pr[Bin(10, 1/2) ≥ 3] = Pr[= 3] + Pr[≥ 4]` with `Pr[= 3] = 120 / 1024`, and
+`Pr[Bin(10, 1/2) ≤ 2] = 56 / 1024` through `lowerScaled`. -/
+theorem witness_binPoint_10_half_3 :
+    binPointW 1 2 10 3 = 120 ∧ binTailW 1 2 10 4 = 848 ∧
+    lowerScaled 1 1 10 2 = 56 * factN 2 := by decide
+
+set_option exponentiation.threshold 100000 in
+/-- At `n = 100,000` with the rank-closed sortition threshold, more than `m_qual_max = 674`
+winners among all seats has probability at most `2^-128` (first term at `675`, ratio at most
+`3/5`). -/
+theorem witness_dealer_cap_tail_100k_128bit :
+    2 ^ 128 * binTailW thrRankClosed100k (2 ^ 128) 100000 675 ≤ (2 ^ 128) ^ 100000 :=
+  binTailW_tail_of_point_certificate thrRankClosed100k (2 ^ 128) 3 5 100000 675 128
+    (by decide) (by decide) (by decide) (by decide +kernel)
+
+set_option exponentiation.threshold 100000 in
+/-- At `n = 100,000`, `f = 33,333` with the rank-closed sortition threshold, fewer than
+`m_qual_min = 81` winners among the `66,667` honest seats has probability at most `2^-128`
+(the exact sum of the `81` point masses). -/
+theorem witness_honest_floor_tail_100k_128bit :
+    2 ^ 128 * ((2 ^ 128) ^ 66667 - binTailW thrRankClosed100k (2 ^ 128) 66667 81) ≤
+      (2 ^ 128) ^ 66667 :=
+  binTailW_lower_of_certificate thrRankClosed100k (2 ^ 128) 66667 81 128
+    (by decide) (by decide) (by decide) (by decide +kernel)
+
+set_option exponentiation.threshold 100000 in
+/-- At `n = 100,000`, `f = 33,333` with the censored-leader threshold, `1,389` or more corrupt
+winners has probability at most `2^-128` (first term at `1,389`, ratio at most `7/10`). -/
+theorem witness_censored_leader_corrupt_tail_100k_128bit :
+    2 ^ 128 * binTailW thrCensored100k (2 ^ 128) 33333 1389 ≤ (2 ^ 128) ^ 33333 :=
+  binTailW_tail_of_point_certificate thrCensored100k (2 ^ 128) 7 10 33333 1389 128
+    (by decide) (by decide) (by decide) (by decide +kernel)
+
+end BinomialPoint
+
 /-! ## 11. Composition: Censored Inclusion, Rank-Prefix Cuts and Zero Erasure -/
 
 section CensoredComposition
@@ -2494,6 +2819,16 @@ end CensoredComposition
   binTailW_tail_of_certificate
   witness_dealer_cap_tail_100k
   witness_censored_leader_corrupt_tail_100k
+  binPointW_eq
+  binTailW_eq_point_add
+  binTailW_geometric
+  binTailW_tail_of_point_certificate
+  factN_mul_lower_sum
+  binTailW_lower_of_certificate
+  witness_binPoint_10_half_3
+  witness_dealer_cap_tail_100k_128bit
+  witness_honest_floor_tail_100k_128bit
+  witness_censored_leader_corrupt_tail_100k_128bit
   censored_inclusion_zero_erasure_soundness
   rank_closed_cut_128bit_survivor
   witness_rank_closed_cut_4

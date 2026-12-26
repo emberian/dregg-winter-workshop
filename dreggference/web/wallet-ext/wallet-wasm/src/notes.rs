@@ -7,8 +7,9 @@ use dreggference_wire::pool5::{pool5_nullifier, pool5_pk_prf};
 use dsig_field::keccak::digest50_framed as digest50;
 use dsig_realcrypto::mlkem_diversified::{ADDRESS_BYTES, Address, CT_BYTES, Wallet};
 use zeroize::{Zeroize, Zeroizing};
-use std::cell::RefCell;
-use dreggference_wire::pool5::DrgPool5Note;
+use std::{cell::RefCell, collections::{HashMap, HashSet}, rc::Rc};
+use sha2::{Digest as _, Sha256};
+use dreggference_wire::pool5::{DrgPool5Note, POOL5_QUAD_DEPTH, SparsePool5Tree};
 
 use crate::engine::held;
 use crate::engine::shielded_note::{NoteRecord, Owned, pay_to};
@@ -18,14 +19,73 @@ pub struct NoteKeys {
     spend: Zeroizing<[u8; 32]>,
     view: Wallet,
     scan: RefCell<Discovery>,
+    claims: RefCell<Discovery>,
 }
 
 // The spend key stays in NoteKeys. Only matching openings and the public records reviewed so far are retained.
 #[derive(Default)]
 struct Discovery {
-    asset: u64,
+    scope: [u8; 32],
+    asset: Option<u64>,
+    leaves: Vec<Hex<32>>,
+    positions: HashMap<[u8; 32], usize>,
+    spent: Vec<Hex<32>>,
+    gone: HashSet<[u8; 32]>,
+    hashes: [Sha256; 3],
     records: Vec<Record>,
     found: Vec<(DrgPool5Note, [u8; 32])>,
+}
+
+impl Discovery {
+    // Hash each append-only stream independently. Identical prefixes give
+    // the same cursor even when delivered across different batch boundaries.
+    fn digest(&self) -> Hex<32> {
+        let mut h = Sha256::new();
+        h.update(b"solana2-wallet/history/v1");
+        h.update(self.scope);
+        h.update(self.asset.unwrap_or_default().to_le_bytes());
+        for stream in &self.hashes {
+            h.update(stream.clone().finalize());
+        }
+        Hex(h.finalize().into())
+    }
+}
+
+impl Record {
+    fn hash_into(&self, h: &mut Sha256) {
+        h.update(self.commitment.0);
+        h.update(self.leaf_index.0.to_le_bytes());
+        h.update(self.body.0);
+        h.update((self.ciphertext.0.len() as u64).to_le_bytes());
+        h.update(&self.ciphertext.0);
+        h.update([self.sealed.is_some() as u8]);
+        if let Some(b) = &self.sealed {
+            h.update((b.0.len() as u64).to_le_bytes());
+            h.update(&b.0);
+        }
+    }
+}
+
+/// A tree depends on the ordered commitments alone. Compare the actual
+/// leaves before sharing a root, including on equal-length replacements.
+/// The two slots keep a pool payment from evicting the market it pays.
+pub(crate) fn prefix_tree(leaves: &[Hex<32>], market: bool) -> Option<Rc<SparsePool5Tree>> {
+    type Prefix = (Vec<Hex<32>>, Rc<SparsePool5Tree>);
+    thread_local! {
+        static PREFIX: RefCell<[Option<Prefix>; 2]> = const { RefCell::new([None, None]) };
+    }
+    PREFIX.with_borrow_mut(|slots| {
+        let cache = &mut slots[market as usize];
+        if !cache.as_ref().is_some_and(|(old, _)| leaves.starts_with(old)) {
+            *cache = Some((Vec::new(), Rc::new(SparsePool5Tree::new(POOL5_QUAD_DEPTH)?)));
+        }
+        let (old, tree) = cache.as_mut()?;
+        for leaf in &leaves[old.len()..] {
+            Rc::make_mut(tree).insert(leaf.0)?;
+            old.push(*leaf);
+        }
+        Some(Rc::clone(tree))
+    })
 }
 
 impl Drop for Discovery {
@@ -95,7 +155,7 @@ pub fn address(b: &[u8]) -> Result<Address, String> {
 
 impl NoteKeys {
     pub fn new(spend: &[u8; 32], view: &[u8; 32]) -> Self {
-        NoteKeys { scan: RefCell::default(), spend: Zeroizing::new(*spend), view: Wallet::from_seed(view, &pool5_pk_prf(spend)) }
+        NoteKeys { scan: RefCell::default(), claims: RefCell::default(), spend: Zeroizing::new(*spend), view: Wallet::from_seed(view, &pool5_pk_prf(spend)) }
     }
 
     pub fn at(&self, nonce: u64) -> Address {
@@ -134,16 +194,59 @@ impl NoteKeys {
         }
     }
 
-    pub fn discovered(&self, records: &[Record], asset: u64) -> Vec<Owned> {
-        let mut scan = self.scan.borrow_mut();
-        if scan.asset != asset || !records.starts_with(&scan.records) {
-            *scan = Discovery { asset, records: Vec::new(), found: Vec::new() };
+    /// A full snapshot may rebase the cache. A tail must name exactly the
+    /// prefix we have, and repeat its entire overlap, before any mutation.
+    pub(crate) fn discover(
+        &self, scope: &[u8; 32], asset: Option<u64>, leaves: &[Hex<32>], spent: &[Hex<32>], records: &[Record],
+        from: [usize; 3], prefix: Option<Hex<32>>,
+    ) -> Option<(Hex<32>, Vec<crate::spend::Mine>)> {
+        let mut scan = if asset.is_some() { self.scan.borrow_mut() } else { self.claims.borrow_mut() };
+        let [l, s, r] = from;
+        let matches = scan.scope == *scope && scan.asset == asset
+            && scan.leaves.get(l..).is_some_and(|old| leaves.starts_with(old))
+            && scan.spent.get(s..).is_some_and(|old| spent.starts_with(old))
+            && scan.records.get(r..).is_some_and(|old| records.starts_with(old));
+        match prefix {
+            Some(p) if !matches || scan.digest() != p => return None,
+            None if from != [0; 3] => return None,
+            None if !matches => {
+                *scan = Discovery::default();
+                scan.scope = *scope;
+                scan.asset = asset;
+            }
+            _ => {}
         }
-        for record in &records[scan.records.len()..] {
-            scan.found.extend(self.own_all(record, asset).into_iter().map(|o| (o.note, o.guard)));
+        for leaf in &leaves[scan.leaves.len() - l..] {
+            let at = scan.leaves.len();
+            scan.positions.entry(leaf.0).or_insert(at);
+            scan.leaves.push(*leaf);
+            scan.hashes[0].update(leaf.0);
+        }
+        for nf in &spent[scan.spent.len() - s..] {
+            scan.gone.insert(nf.0);
+            scan.spent.push(*nf);
+            scan.hashes[1].update(nf.0);
+        }
+        for record in &records[scan.records.len() - r..] {
+            let opened = match asset {
+                Some(asset) => self.own_all(record, asset),
+                None => self.own(record).into_iter().collect(),
+            };
+            scan.found.extend(opened.into_iter().map(|o| (o.note, o.guard)));
             scan.records.push(record.clone());
+            record.hash_into(&mut scan.hashes[2]);
         }
-        scan.found.iter().map(|&(note, guard)| Owned { note, guard, key: *self.spend }).collect()
+        // A record can arrive before its leaf. Use the first committed
+        // position, never a position asserted by the record.
+        let mine = scan.found.iter().filter_map(|&(note, guard)| {
+            if note.amount == 0 { return None }
+            let cm = note.commitment();
+            let at = *scan.positions.get(&cm)?;
+            let nullifier = self.nullifier(&cm, at as u64, scope);
+            let owned = Owned { note, guard, key: *self.spend };
+            Some(crate::spend::Mine { owned, at: at as u32, nullifier, spent: scan.gone.contains(&nullifier) })
+        }).collect();
+        Some((scan.digest(), mine))
     }
 
     fn read(r: &Record) -> Option<NoteRecord> {

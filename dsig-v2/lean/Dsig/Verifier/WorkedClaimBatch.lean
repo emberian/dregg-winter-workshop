@@ -361,7 +361,7 @@ theorem sound (cl : List UInt64)
   have e : (rrun hb cl).p = ClaimBatchCEnd.run (ops D) (cbClear (env D) D.Ph b) (D.arena.atCb b)
       (UInt64.ofNat cl.length) ((vals cl).map (BH.eval b)) (UInt64.ofNat cl.length) false :=
     ClaimBatchCRecv.receive_hom (refHom hb) (rstart hb cl) _ false
-  refine ⟨fun _ => rfl, fun x hx => ?_, fun _ => ?_, fun _ => ?_, fun _ _ _ => ?_⟩
+  refine ⟨fun _ => rfl, fun _ => rfl, fun x hx => ?_, fun _ => ?_, fun _ => ?_, fun _ _ _ => ?_⟩
   · have hx' : car x = false := hx
     refine Eq.trans ?_ (zeroB_pub b x hx').symm
     show isZ x = _

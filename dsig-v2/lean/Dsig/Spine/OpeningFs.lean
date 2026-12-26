@@ -1,6 +1,7 @@
 import Dsig.Spine.OpeningIop
 import Dsig.Spine.OpeningRounds
 import Dsig.Spine.OpeningExtract
+import Dsig.Spine.OpeningPrefix
 import Dsig.Spine.OpeningDistance
 import Dsig.Spine.OpeningJohnson
 import Dsig.Spine.OpeningHonest
@@ -20,7 +21,7 @@ assumption named:
   on at most an `err i` fraction of round `i`'s coins (`RbrPremises`): every strategy within `Q`
   permutation queries (forward or inverse) outputs an accepted opening whose committed word, read
   off its query log (`OpeningExtract.extract0`), is false for its claims on at most a
-  `(Q + openRounds r) · max_i err i + 4 (Q + verifierCalls r)^2 / 2^(8 d)` fraction of the
+  `(Q + openRounds r) · max_i err i + 4 (Q + verifierCalls r + prefixBudget A)^2 / 2^(8 d)` fraction of the
   permutations. It is the transform, not the opening's soundness: it says nothing until a state
   function is exhibited. `rbrPremises_sat` shows its premises are met together at every row.
 * `opening_fs_sound`: the opening's soundness at a random permutation, from `RbrFiatShamir`, the
@@ -35,20 +36,20 @@ assumption named:
   `FoldRoundSound` (fold rounds), `affine_round_agree_le` (tail rounds), and `FoldRoundSound`,
   `QueryRoundSound`, `fiber_queries_agreement_le` and the grinding check (the query round).
 
-**The collision term.** In the lazy-sampling proof of `RbrFiatShamir` the extraction and the
-round-by-round accounting fail only if, among the `t = Q + V` permutation calls of the strategy and
-of the verifier (`V = verifierCalls r`): two calls' outputs agree on their first `d` bytes, the
-Merkle digest (`d = r.target.digestBytes`; at most `t^2 / 2 · 2^-(8d)`); a call's output capacity
-(512 bits) equals the zero capacity or another call's input or output capacity, which breaks the
-chaining `chainBack` follows and lets an inverse query land inside a chain (at most
-`t^2 · 2^-512 ≤ t^2 / 2 · 2^-(8d)`, as `d ≤ 64`); or a call the verifier makes on data the strategy
-never queried returns the digest it compares against (at most `t · 2^-(8d)`). Together at most
-`(t^2 + t) / 2^(8d) ≤ 2 t^2 / 2^(8d)`; the term charges `4 t^2 / 2^(8d)`, the accounting's
-`classicalEnvelopeAt` form: `4 t^2 / 2^384` at 48-byte digests, `4 t^2 / 2^256` at the 32-byte
-digests of `common128`, where at `t = 2^64` it is `2^-126`. `verifierCalls r = 2^20 (1 + queries)`
-bounds the verifier's calls from the decoder's limits: at most `1024 · 64 · 5 + 4097 · 5 + 64 · 16`
-transcript words (under `2^19` calls, a call per absorbed or drawn word at most) plus, per query and
-stage, at most `78` leaf blocks and `64` nodes (under `2^14` per query over `≤ 64` stages).
+**Permutation calls.** The collision term reserves `4 t^2 / 2^(8 d)` for
+`t = Q + verifierCalls r + prefixBudget A`. The row-only allowance
+`verifierCalls r = 2^20 (1 + queries)` concerns the opening after the enclosing words.
+The decoder limits motivate that allowance. A proof that the verifier fits it
+remains part of the reduction. The prefix has a separate, exact charge.
+`prefix_calls` counts the completed calls before `bindStatement` and
+`prefixBudget_le_iff` takes the least uniform bound over the same orderings
+as `permFrac`. Even a zero-query strategy may supply an arbitrarily long prefix.
+
+The lazy sampler proves conditional uniformity on unused replies in both
+directions (`FiatShamir.Lazy.fresh_uniform`). Only a forward call samples
+an output digest. The reduction still needs the verifier completion calls,
+a reconstruction of the interactive history from the duplex and a proof
+that each unaccounted acceptance entails one of the charged events.
 -/
 
 namespace Dsig.Spine.OpeningFs
@@ -85,7 +86,7 @@ def maxErr (err : Nat → Frac) : Nat → Frac
   | 0 => 0
   | n + 1 => Frac.max (maxErr err n) (err n)
 
-/-- A bound on the permutation calls of one run of the bound verifier (module docs). -/
+/-- Opening call allowance after the prefix has been absorbed. -/
 def verifierCalls (r : Row) : Nat := 2 ^ 20 * (1 + r.queries)
 
 /-- The premises of the transform: `St` false on the empty transcript of a false statement, true
@@ -107,26 +108,35 @@ def FsEvent (r : Row) (A : Strategy Output) (p pinv : KeccakState → KeccakStat
   Accepts p r (A.run p pinv).1 ∧
     ExtractedFalse r.target.digestBytes r (A.run p pinv).2 (A.run p pinv).1.root (A.run p pinv).1.claims
 
-/-- The bound: `(Q + openRounds r) · max_i err i + 4 (Q + verifierCalls r)^2 / 2^(8 d)`, `d` the
-row's digest width in bytes (`Target.digestBytes`: 48, and 32 at `common128`). -/
-def fsBound (r : Row) (Q : Nat) (err : Nat → Frac) : Frac :=
+/-- The opening envelope. The default applies at zero completed prefix
+calls. The transform explicitly supplies the strategy's budget. -/
+def fsBound (r : Row) (Q : Nat) (err : Nat → Frac) (preCalls : Nat := 0) : Frac :=
   ⟨Q + openRounds r, 1, Nat.one_pos⟩ * maxErr err (openRounds r) +
-    ⟨4 * (Q + verifierCalls r) ^ 2, 2 ^ (8 * r.target.digestBytes), Nat.two_pow_pos _⟩
+    ⟨4 * (Q + verifierCalls r + preCalls) ^ 2, 2 ^ (8 * r.target.digestBytes), Nat.two_pow_pos _⟩
 
-/-- **Named hypothesis: the Fiat–Shamir transform of the opening over the duplex.** For every
-state function and per-round errors meeting `RbrPremises`, every strategy within `Q` forward and
-inverse permutation queries reaches `FsEvent` on at most `fsBound r Q err` of the permutations.
+/-- A public bound on completed prefix blocks can replace the exact maximum. -/
+theorem fsBound_prefix_le (r : Row) (Q : Nat) (err : Nat → Frac) (A : Strategy Output) (B : Nat)
+    (h : ∀ σ ∈ orderings allStates,
+      prefixBlocks (A.run (ofOrdering σ) (ofOrderingInv σ)).1.pre ≤ B) :
+    fsBound r Q err (prefixBudget A) ≤ fsBound r Q err B := by
+  apply Frac.add_le_add (Frac.le_refl _)
+  exact Nat.mul_le_mul_right _ (Nat.mul_le_mul_left 4
+    (Nat.pow_le_pow_left (Nat.add_le_add_left ((prefixBudget_le_iff A B).mpr h) _) 2))
 
-Assumed. It is the duplex-sponge analogue of ArkLib's `fiatShamir_soundness_of_rbrSoundness`
-(there over a random oracle without inverse queries). What would prove it: lazy sampling of the
-permutation and its inverse, straight-line extraction of the committed oracles from the query log
-(`OpeningExtract.extract0`, with the honest-extraction lemma), the capacity bound and state
-restoration for the round-by-round term; the collision term's derivation is in the module docs.
-Nothing in the tree discharges it. -/
+/-- With at most fourteen extra words the two initial format and length
+words still leave the first call pending, recovering the row-only budget. -/
+theorem fsBound_short (r : Row) (Q : Nat) (err : Nat → Frac) (o : Output)
+    (h : o.pre.length ≤ 14) :
+    fsBound r Q err (prefixBudget (.done o)) = fsBound r Q err := by
+  rw [prefixBudget_done, show prefixBlocks o.pre = 0 by unfold prefixBlocks Duplex.blockWords; omega]
+
+/-- **Named hypothesis.** The opening at a duplex permutation, including
+straight-line extraction and verifier completion, under the three
+`RbrPremises`. The prefix cost depends on the strategy's output. -/
 def RbrFiatShamir (r : Row) (Q : Nat) : Prop :=
   ∀ (St : (Nat → GF2_64) → List (Claim E) → OpTx → Bool) (err : Nat → Frac),
     RbrPremises r St err →
-    ∀ A : Strategy Output, A.Within Q → permFrac (FsEvent r A) ≤ fsBound r Q err
+    ∀ A : Strategy Output, A.Within Q → permFrac (FsEvent r A) ≤ fsBound r Q err (prefixBudget A)
 
 theorem ite_true' {α : Type} {c : Prop} [Decidable c] (h : c) (a b : α) :
     (if c then a else b) = a := by simp [h]
@@ -1056,11 +1066,10 @@ round sound round by round (`FoldRoundSound`, `QueryRoundSound` at per-round num
 the final polynomials `pcs::open` sends, `OpeningHonest.deployedFold`):
 every strategy within `Q` permutation queries outputs an accepted opening whose committed word
 (read off its query log) is false for its claims on at most
-`(Q + openRounds r) · max_i errOf r N i + 4 (Q + verifierCalls r)^2 / 2^(8 d)` of the permutations,
+`(Q + openRounds r) · max_i errOf r N i + 4 (Q + verifierCalls r + prefixBudget A)^2 / 2^(8 d)` of the permutations,
 `d = r.target.digestBytes`.
 
-Who discharges what: `RbrFiatShamir` — a duplex-sponge Fiat–Shamir theorem (lazy sampling,
-extraction, capacity bound), not in the tree. The list follows from `closeWords_decodes`.
+The duplex transform `RbrFiatShamir` remains an assumption. The list follows from `closeWords_decodes`.
 The remaining round hypotheses are `FoldRoundSound` — `[CWYZ26]` Theorem 4.10 per fold and the query-walk link, not in
 the tree; `QueryRoundSound` — the agreement-set bound behind (4.13), not in the tree. The list
 members' true sum-checks are every word's honest member with the deployed fold
@@ -1072,7 +1081,7 @@ theorem opening_fs_sound (r : Row) (hr : r.shapeOk = true) (Q : Nat) (N : Nat �
       FoldRoundSound r.shape N (ws.map (deployedFold r)) (iopFoldAcc r x0) bad goodFib ∧
       QueryRoundSound r.shape (ws.map (deployedFold r)) bad goodFib)
     (A : Strategy Output) (hA : A.Within Q) :
-    permFrac (FsEvent r A) ≤ fsBound r Q (errOf r N) := by
+    permFrac (FsEvent r A) ≤ fsBound r Q (errOf r N) (prefixBudget A) := by
   let mem := deployedMember r
   let fold := deployedFold r
   have hmem : HonestMembers r mem fold :=
@@ -1111,13 +1120,14 @@ theorem opening_fs_sound_of_proximity (r : Row) (hr : r.shapeOk = true)
         (iopFoldAcc r x0) bad goodFib ∧
       QueryRoundSound r.shape ((closeWords r hr hp x0).map (deployedFold r)) bad goodFib)
     (A : Strategy Output) (hA : A.Within Q) :
-    permFrac (FsEvent r A) ≤ fsBound r Q (errOf r N) := by
+    permFrac (FsEvent r A) ≤ fsBound r Q (errOf r N) (prefixBudget A) := by
   refine opening_fs_sound r hr Q N hfs (fun x => ?_) A hA
   obtain ⟨bad, good, h⟩ := hrounds x
   exact ⟨closeWords r hr hp x, bad, good, closeWords_decodes r hr hp x, h⟩
 
 #assert_std_axioms close_encode codeword0_fibers exists_listDecodes closeWords_decodes opening_fs_sound_of_proximity
 
+#assert_std_axioms fsBound_prefix_le fsBound_short
 #assert_std_axioms rbrPremises_sat fill_spec openStateFs_flip query_count live_count opening_fs_sound
 
 end Dsig.Spine.OpeningFs

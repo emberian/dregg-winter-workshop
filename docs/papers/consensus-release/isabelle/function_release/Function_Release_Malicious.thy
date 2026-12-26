@@ -77,8 +77,8 @@ qed
 
 end
 
-locale market = rounds pt n f C num P LL NH wz bts stp bit nc wts
-  for pt :: "nat \<Rightarrow> 'f::{field,finite}" and n f C num P LL NH wz bts stp bit nc wts +
+locale market = rounds pt n f C num P LL NH wz bts stp bit nc nl wts
+  for pt :: "nat \<Rightarrow> 'f::{field,finite}" and n f C num P LL NH wz bts stp bit nc nl wts +
   fixes Tn :: nat and A :: "nat set" and al :: nat and plc :: "nat \<Rightarrow> nat \<times> nat" and rdm :: "'f list \<Rightarrow> cord"
     and Xh :: "nat \<Rightarrow> block" and \<kappa> :: "mrow + item \<Rightarrow> nat \<Rightarrow> 'f"
     and ad1 :: "'f list list list \<Rightarrow> (nat \<times> cord option) list \<Rightarrow> 'f act"
@@ -130,7 +130,7 @@ definition realv where
   "realv F = (let v0 = map (\<lambda>x. posts (answ (F \<circ> Inl) x)) corr; e = orders (Suc Tn) (ad1 v0) (rresp (F \<circ> Inl)) [];
      sg = strs e; lv = liv sg;
      rh = vrun (comps Tn) (trips Tn) nc (ad2 v0 (fst e)) (F \<circ> Inr) (rclr (length lv) (place cr (F \<circ> Inl) lv sg)) 0 0 0 []
-   in ((v0, fst e, snd rh), mapf (\<lambda>(p, zs). (p, map (\<lambda>i. (lv ! i, oread (Xh (lv ! i)) p (zs ! i - poly (F (Inl (MP (lv ! i)))) 0))) (hon lv))) (fst rh)))"
+   in ((v0, fst e, snd rh), mapf (\<lambda>(p, zs). (p, map (\<lambda>i. (lv ! i, oread (zs ! i - poly (F (Inl (MP (lv ! i)))) 0))) (hon lv))) (fst rh)))"
 
 text \<open>The secrets of the stock: per ticket a uniform random order, uniform scalars and a uniform
   pad; per table, triple and coin uniform values.\<close>
@@ -160,7 +160,7 @@ definition book :: "nat list \<Rightarrow> (nat \<Rightarrow> block) \<Rightarro
 
 definition fprice where
   "fprice lv ex = (let X = book lv ex in (price X, \<lambda>i. if lv ! i \<in> A then rslt X i else 0,
-     map (\<lambda>i. (lv ! i, fills (price X) (offered X - strict X (price X)) X ! i)) (hon lv)))"
+     map (\<lambda>i. (lv ! i, side_fills (price X) (offered X - strict X (price X)) X ! i)) (hon lv)))"
 
 text \<open>The simulator draws \<open>s = (m, x, p)\<close>: for a corrupted ticket m is its random order and p its
   pad; for an honest one m is the string it will post and p its padded result; x are the digit
@@ -430,7 +430,7 @@ proof -
   let ?B = "length lv" and ?adv = "ad2 (sv0 KL s0) (fst (sev KL s0))" and ?KR = "K \<circ> Inr"
   let ?fp = "fprice lv (ext KL s0)"
   let ?xv = "\<lambda>i j. fst (snd (cpl KL s)) (lv ! i, j)" and ?zv = "\<lambda>i. fst (snd ?fp) i + snd (snd (cpl KL s)) (lv ! i)"
-  let ?R = "\<lambda>rh. ((sv0 KL s0, fst (sev KL s0), snd rh), mapf (\<lambda>(p, zs). (p, map (\<lambda>i. (lv ! i, oread (Xh (lv ! i)) p (zs ! i - poly (dealt (MP (lv ! i))) 0))) (hon lv))) (fst rh))"
+  let ?R = "\<lambda>rh. ((sv0 KL s0, fst (sev KL s0), snd rh), mapf (\<lambda>(p, zs). (p, map (\<lambda>i. (lv ! i, oread (zs ! i - poly (dealt (MP (lv ! i))) 0))) (hon lv))) (fst rh))"
   let ?P = "rclr ?B (place cr dealt lv sg)" and ?S = "sclr (price X) ?xv ?zv ?B (place cz KL lv sg)"
   have Fl: "(\<lambda>x. up (allsec s rs ab cs x) (K x)) \<circ> Inl = dealt" for rs ab cs by (simp add: fun_eq_iff allsec_def dealt_def)
   have Fr: "(\<lambda>x. up (allsec s rs ab cs x) (K x)) \<circ> Inr = irow (comps Tn) (trips Tn) nc ?KR rs ab cs" for rs ab cs
@@ -478,7 +478,7 @@ proof -
     have en: "ends ?adv (okres (price X) ?zv ?B) (lrun ?adv ?KR ?S 0 0 0 [])" by (rule sclr_ends[OF wK p0]) (rule z)
     from en rh have e: "fst rh = Fin x \<Longrightarrow> x = (price X, map ?zv [0..<length lv])" for x
       unfolding ends_def okres_def by blast
-    have rd: "oread (Xh (lv ! i)) (price X) (map ?zv [0..<length lv] ! i - poly (dealt (MP (lv ! i))) 0) = fills (price X) (offered X - strict X (price X)) X ! i"
+    have rd: "oread (map ?zv [0..<length lv] ! i - poly (dealt (MP (lv ! i))) 0) = side_fills (price X) (offered X - strict X (price X)) X ! i"
       if "i \<in> set (hon lv)" for i
     proof -
       have i: "i < length lv" "lv ! i \<notin> A" using that by (auto simp add: hon_def)
@@ -487,15 +487,15 @@ proof -
       moreover have "?zv i = snd (snd s) (lv ! i) + rslt X i"
         using i nth_mem[OF i(1)] idx[OF liv_dist i(1)] by (simp add: cpl_def Let_def fprice_def)
       ultimately have "map ?zv [0..<length lv] ! i - poly (dealt (MP (lv ! i))) 0 = rslt X i" using i by simp
-      then show ?thesis using owner_reads_fill[OF goodX, of i] i lenX live(4)[OF i] by simp
+      then show ?thesis using owner_reads_fill[OF goodX, of i] i lenX by simp
     qed
-    have fp: "fst ?fp = price X" "snd (snd ?fp) = map (\<lambda>i. (lv ! i, fills (price X) (offered X - strict X (price X)) X ! i)) (hon lv)"
+    have fp: "fst ?fp = price X" "snd (snd ?fp) = map (\<lambda>i. (lv ! i, side_fills (price X) (offered X - strict X (price X)) X ! i)) (hon lv)"
       by (simp_all add: fprice_def bk_def Let_def)
     show "?R rh = ((sv0 KL s0, fst (sev KL s0), snd rh), mapf (\<lambda>_. (fst ?fp, snd (snd ?fp))) (fst rh))"
     proof (cases "fst rh")
       case (Fin x)
-      have "map (\<lambda>i. (lv ! i, oread (Xh (lv ! i)) (price X) (map ?zv [0..<length lv] ! i - poly (dealt (MP (lv ! i))) 0))) (hon lv)
-          = map (\<lambda>i. (lv ! i, fills (price X) (offered X - strict X (price X)) X ! i)) (hon lv)"
+      have "map (\<lambda>i. (lv ! i, oread (map ?zv [0..<length lv] ! i - poly (dealt (MP (lv ! i))) 0))) (hon lv)
+          = map (\<lambda>i. (lv ! i, side_fills (price X) (offered X - strict X (price X)) X ! i)) (hon lv)"
         by (rule map_cong[OF refl]) (simp only: rd)
       then show ?thesis unfolding Fin e[OF Fin] fp mapf_def by simp
     qed (simp_all add: mapf_def)
@@ -550,7 +550,7 @@ lemma ideal_ends:
   defines "sg \<equiv> strs (sev (K \<circ> Inl) (cpl (K \<circ> Inl) s))" and "X \<equiv> bk (K \<circ> Inl) (cpl (K \<circ> Inl) s)"
   shows "snd r \<noteq> Bad"
     and "\<forall>v es. timely (ad2 v es) \<Longrightarrow> snd r \<noteq> Stall"
-    and "snd r = Fin (p, ys) \<Longrightarrow> p = price X \<and> ys = map (\<lambda>i. (liv sg ! i, fills p (offered X - strict X p) X ! i)) (hon (liv sg))"
+    and "snd r = Fin (p, ys) \<Longrightarrow> p = price X \<and> ys = map (\<lambda>i. (liv sg ! i, side_fills p (offered X - strict X p) X ! i)) (hon (liv sg))"
     and "goodb X" "length X = length (liv sg)"
     and "\<And>i. i < length X \<Longrightarrow> liv sg ! i \<notin> A \<Longrightarrow> X ! i = Xh (liv sg ! i)"
 proof -
@@ -566,11 +566,11 @@ proof -
     using fams_zr[OF K] by (cases r) (auto simp add: dU_def dT_def intro!: zrs)
   have p0: "price X < 2 ^ kk" by (rule price_lt) (use gX in \<open>auto simp add: goodb_def wfb_def\<close>)
   have fp: "fst (fprice (liv sg) (ext ?KL ?s)) = price X"
-    "snd (snd (fprice (liv sg) (ext ?KL ?s))) = map (\<lambda>i. (liv sg ! i, fills (price X) (offered X - strict X (price X)) X ! i)) (hon (liv sg))"
+    "snd (snd (fprice (liv sg) (ext ?KL ?s))) = map (\<lambda>i. (liv sg ! i, side_fills (price X) (offered X - strict X (price X)) X ! i)) (hon (liv sg))"
     by (simp_all add: fprice_def X_def bk_def sg_def Let_def)
   from r obtain rh where rh: "rh \<in> set_spmf (lrun (ad2 (sv0 ?KL ?s) (fst (sev ?KL ?s))) (K \<circ> Inr) (sclr (price X) (\<lambda>i j. fst (snd ?s) (liv sg ! i, j))
           (\<lambda>i. fst (snd (fprice (liv sg) (ext ?KL ?s))) i + snd (snd ?s) (liv sg ! i)) (length (liv sg)) (place cz ?KL (liv sg) sg)) 0 0 0 [])"
-    and re: "snd r = mapf (\<lambda>_. (price X, map (\<lambda>i. (liv sg ! i, fills (price X) (offered X - strict X (price X)) X ! i)) (hon (liv sg)))) (fst rh)"
+    and re: "snd r = mapf (\<lambda>_. (price X, map (\<lambda>i. (liv sg ! i, side_fills (price X) (offered X - strict X (price X)) X ! i)) (hon (liv sg)))) (fst rh)"
     unfolding ideal_def Let_def sg_def[symmetric] fp by auto
   have en: "ends (ad2 (sv0 ?KL ?s) (fst (sev ?KL ?s))) (okres (price X) (\<lambda>i. fst (snd (fprice (liv sg) (ext ?KL ?s))) i + snd (snd ?s) (liv sg ! i)) (length (liv sg)))
       (lrun (ad2 (sv0 ?KL ?s) (fst (sev ?KL ?s))) (K \<circ> Inr) (sclr (price X) (\<lambda>i j. fst (snd ?s) (liv sg ! i, j))
@@ -579,12 +579,12 @@ proof -
   note e = bspec[OF en[unfolded ends_def] rh]
   show "snd r \<noteq> Bad" using e re by (cases "fst rh") (auto simp add: mapf_def)
   show "snd r \<noteq> Stall" if "\<forall>v es. timely (ad2 v es)" using e that re by (cases "fst rh") (auto simp add: mapf_def)
-  show "p = price X \<and> ys = map (\<lambda>i. (liv sg ! i, fills p (offered X - strict X p) X ! i)) (hon (liv sg))" if "snd r = Fin (p, ys)"
+  show "p = price X \<and> ys = map (\<lambda>i. (liv sg ! i, side_fills p (offered X - strict X p) X ! i)) (hon (liv sg))" if "snd r = Fin (p, ys)"
     using that re by (cases "fst rh") (auto simp add: mapf_def)
 qed
 
 text \<open>Theorem 3, for every run of the real execution: no error; the output is the price of a book
-  in which every live honest order stands as its owner gave it, with the tie rule's fills for the
+  in which every live honest order stands as its owner gave it, with the side-aware fills for the
   honest owners; and the batch ends if 2f + 1 honest posts are there in each round.\<close>
 
 theorem malicious_correct:
@@ -592,7 +592,7 @@ theorem malicious_correct:
   shows "snd r \<noteq> Bad" and "\<forall>v es. timely (ad2 v es) \<Longrightarrow> \<exists>p ys. snd r = Fin (p, ys)"
     and "snd r = Fin (p, ys) \<Longrightarrow> \<exists>X lv. p = price X \<and> length X = length lv \<and> distinct lv \<and> (\<forall>b\<in>set X. wfb b)
        \<and> (\<forall>i<length X. lv ! i \<notin> A \<longrightarrow> X ! i = Xh (lv ! i))
-       \<and> ys = map (\<lambda>i. (lv ! i, fills p (offered X - strict X p) X ! i)) (hon lv)"
+       \<and> ys = map (\<lambda>i. (lv ! i, side_fills p (offered X - strict X p) X ! i)) (hon lv)"
 proof -
   have "\<exists>K s. K \<in> fams names \<kappa> (\<lambda>_. 0) \<and> s \<in> samp \<and> r \<in> set_spmf (ideal K (cpl (K \<circ> Inl) s))"
   proof -
@@ -610,8 +610,27 @@ proof -
   show "\<exists>p ys. snd r = Fin (p, ys)" if "\<forall>v es. timely (ad2 v es)" using e(1) e(2)[OF that] by (cases "snd r") auto
   show "\<exists>X lv. p = price X \<and> length X = length lv \<and> distinct lv \<and> (\<forall>b\<in>set X. wfb b)
        \<and> (\<forall>i<length X. lv ! i \<notin> A \<longrightarrow> X ! i = Xh (lv ! i))
-       \<and> ys = map (\<lambda>i. (lv ! i, fills p (offered X - strict X p) X ! i)) (hon lv)" if "snd r = Fin (p, ys)"
+       \<and> ys = map (\<lambda>i. (lv ! i, side_fills p (offered X - strict X p) X ! i)) (hon lv)" if "snd r = Fin (p, ys)"
     using e(3)[OF that] e(4,5,6) liv_dist unfolding goodb_def by blast
+qed
+
+text \<open>What these fills are, for the whole batch: every one is in the order's demand at the price, they
+  add up to the units offered, and the units bought and sold are the most that any equilibrium
+  allocation at this price trades.\<close>
+
+corollary malicious_trades:
+  assumes "r \<in> set_spmf REAL" "snd r = Fin (p, ys)"
+  shows "\<exists>X lv xs. p = price X \<and> length X = length lv \<and> (\<forall>i<length X. lv ! i \<notin> A \<longrightarrow> X ! i = Xh (lv ! i))
+     \<and> ys = map (\<lambda>i. (lv ! i, xs ! i)) (hon lv) \<and> length xs = length X \<and> (\<forall>i<length X. demands (X ! i) p (xs ! i))
+     \<and> sum_list xs = offered X \<and> bought X xs = min (buy_demand X p) (sell_supply X p) \<and> sold X xs = bought X xs"
+proof -
+  obtain X lv where X: "p = price X" "length X = length lv" "\<forall>i<length X. lv ! i \<notin> A \<longrightarrow> X ! i = Xh (lv ! i)"
+    "ys = map (\<lambda>i. (lv ! i, side_fills p (offered X - strict X p) X ! i)) (hon lv)"
+    using malicious_correct(3)[OF assms] by blast
+  have e: "equilibrium X p" unfolding X(1) using price_equilibrium[of X] by blast
+  note m = side_aware_maximizes_crossing_trade[OF e]
+  show ?thesis
+    by (rule exI[of _ X], rule exI[of _ lv], rule exI[of _ "side_fills p (offered X - strict X p) X"]) (use X m in simp)
 qed
 
 text \<open>Neither execution loses probability, so the statements above are about whole distributions.\<close>
