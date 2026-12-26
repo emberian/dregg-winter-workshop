@@ -368,7 +368,7 @@ impl RowBlock {
         for &(code, op) in &lin.terms {
             match self.refs[code] {
                 BlockRef::Affine { off, stride } => out.terms.push((off + r * stride, op)),
-                BlockRef::Index => out.constant ^= op.apply((self.idx_base + r) as u64),
+                BlockRef::Index => out.constant ^= op.apply((self.idx_base as u64).wrapping_add(r as u64)),
             }
         }
         out
@@ -5906,6 +5906,15 @@ mod tests {
 
     #[test]
     fn slab_circuit_v2_blocks_mean_their_unrolled_rows() {
+        // The second index is 2^32 even when a host pointer is only 32 bits.
+        let read = read_bytes(0, word(0), &[word(1)]);
+        let block = block_bytes(2, u32::MAX, &[affine(8, 1), index()], &[], &[read]);
+        let wide = LoadedSlabCircuit::from_slbc_bytes(&slbc(&[block], &[], &[])).unwrap();
+        let flat = [0u32, 1].map(|r| read_bytes(0, word(8 + r), &[lin(u64::from(u32::MAX) + u64::from(r), &[])]));
+        let expanded = LoadedSlabCircuit::from_slbc_bytes(&slbc(&[], &[], &flat)).unwrap();
+        assert_eq!(wide.projections, expanded.projections);
+        assert_eq!(wide.reads, expanded.reads);
+
         let blocked = LoadedSlabCircuit::from_slbc_bytes(&blocked_bytes()).unwrap();
         let unrolled = LoadedSlabCircuit::from_slbc_bytes(&unrolled_bytes()).unwrap();
         assert_eq!((blocked.block_count(), unrolled.block_count()), (1, 0));
