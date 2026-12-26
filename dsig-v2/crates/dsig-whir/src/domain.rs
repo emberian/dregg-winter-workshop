@@ -126,14 +126,26 @@ pub fn pow_point_base(y: Fp, len: usize) -> Vec<Fp> {
 
 /// The multilinear polynomial with monomial coefficients `coeffs` (zero beyond) at `point`.
 pub fn mle_eval_coeffs(coeffs: &[Ext5], point: &[Ext5]) -> Ext5 {
-    let mut cur = coeffs.to_vec();
-    for p in point {
-        if cur.len() <= 1 {
+    if coeffs.len() <= 1 || point.is_empty() {
+        return coeffs.first().copied().unwrap_or(Ext5::ZERO);
+    }
+    // The first fold reads the caller's slice. The remaining folds can overwrite
+    // consumed pairs, carrying an unpaired low coefficient to the next round.
+    let mut cur = crate::sumcheck::fold_coeffs(coeffs, point[0]);
+    for &r in &point[1..] {
+        let n = cur.len();
+        if n == 1 {
             break;
         }
-        cur = cur.chunks(2).map(|c| if c.len() == 2 { c[0] + *p * c[1] } else { c[0] }).collect();
+        for j in 0..n / 2 {
+            cur[j] = cur[2 * j] + r * cur[2 * j + 1];
+        }
+        if n % 2 != 0 {
+            cur[n / 2] = cur[n - 1];
+        }
+        cur.truncate(n.div_ceil(2));
     }
-    cur.first().copied().unwrap_or(Ext5::ZERO)
+    cur[0]
 }
 
 /// The low `bits` bits of `i`, reversed.
@@ -507,6 +519,12 @@ mod tests {
         let via_mono: Ext5 = lifted.iter().zip(&m).map(|(c, t)| *c * *t).sum();
         let via_eq: Ext5 = evals.iter().zip(&eq).map(|(e, t)| *t * *e).sum();
         assert_eq!(via_mono, via_eq);
+        // Include empty, constant and odd lengths, including odd intermediate folds.
+        for n in 0..=lifted.len() {
+            let want: Ext5 = lifted[..n].iter().zip(&m).map(|(c, t)| *c * *t).sum();
+            assert_eq!(mle_eval_coeffs(&lifted[..n], &z), want, "n={n}");
+        }
+        assert_eq!(mle_eval_coeffs(&lifted[..1], &[]), lifted[0]);
 
         // Encode, fold one fiber by 2^3, compare with the folded coefficients.
         let log_domain = 8;
