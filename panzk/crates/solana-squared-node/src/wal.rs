@@ -6,7 +6,7 @@
 //! time has the log. That it reads whatever a power cut left of the last append, and has every record before it, is `reads_after_a_power_cut` in Lean's `NodeLog`;
 //! that a node which goes by it says one thing at each place, through any number of power cuts, floors and logs written anew, is `says_one_thing` in `NodeLogSigns`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -41,6 +41,8 @@ pub enum WalError {
     Unsure,
     #[error("wal frame payload too large ({0} bytes)")]
     TooLarge(usize),
+    #[error("SignsOnce violation at log_seq {log_seq} ({what}): refusing conflicting signing or key release")]
+    SignsOnceConflict { log_seq: u64, what: &'static str },
 }
 
 /// What is in the log.
@@ -120,6 +122,60 @@ pub enum WalRecord {
         preconf: Preconf,
         signature: [u8; 64],
     },
+    /// Alpenglow `< 150 ms` micro-batch `ANCHOR(inputs_root, zoda_da_root)` Witness `Seal` vote (`SSQRTFY1` Ed25519 or `QAx` one-time hash vote),
+    /// durably appended (`SignsOnce`) BEFORE any signature or vote leaves the node.
+    WitnessAnchorSeal {
+        log_seq: u64,
+        inputs_root: [u8; 32],
+        zoda_da_root: [u8; 32],
+        vote_wire: Vec<u8>,
+    },
+    /// Validator `4,096 B` `FlowBatchShare` partial decryption for `(log_seq, venue_id)`,
+    /// durably appended (`SignsOnce`) AFTER verifying `> 2/3` Witness `Seal` and BEFORE transmitting the share.
+    FlowShareRelease {
+        log_seq: u64,
+        venue_id: [u8; 32],
+        batch_digest: [u8; 32],
+        /// The escrow notes of the orders in the sum.
+        orders: Vec<[u8; 32]>,
+        share_wire: Vec<u8>,
+    },
+    /// Validator single-use GGM ticket release for `(ticket_j, ct_hash)` entries finalized in unified-log `log_seq`,
+    /// durably appended (`SignsOnce`) BEFORE puncturing/transmitting any ticket key.
+    GgmTicketRelease {
+        log_seq: u64,
+        batch_digest: [u8; 32],
+        /// The tickets, by slab and place, whose keys these are. They are used from here on, also for every other `log_seq`.
+        tickets: Vec<(u32, u32)>,
+        tickets_wire: Vec<u8>,
+    },
+    /// Tickets whose keys were given out, in runs of a slab from a first place to a last: in a log that was written anew, for all releases before it, those below the floor too. The
+    /// keys are made from the member's secret again when it starts, and these are taken out of them.
+    GgmTicketsUsed {
+        runs: Vec<(u32, u32, u32)>,
+    },
+    /// The same of the orders of a flow curve that were in a sum it gave a share of, each by its escrow note.
+    FlowOrdersOpened {
+        orders: Vec<[u8; 32]>,
+    },
+}
+
+/// Tickets as runs.
+pub fn runs_of(tickets: &BTreeSet<(u32, u32)>) -> Vec<(u32, u32, u32)> {
+    let mut runs: Vec<(u32, u32, u32)> = vec![];
+    for &(slab, j) in tickets {
+        match runs.last_mut() {
+            Some((s, _, last)) if *s == slab && last.checked_add(1) == Some(j) => *last = j,
+            _ => runs.push((slab, j, j)),
+        }
+    }
+    runs
+}
+
+fn take_hashes(b: &mut &[u8]) -> Option<Vec<[u8; 32]>> {
+    let v = take_vec(b)?;
+    let (all, rest) = v.as_chunks::<32>();
+    rest.is_empty().then(|| all.to_vec())
 }
 
 fn put_u32(out: &mut Vec<u8>, v: u32) {
@@ -280,6 +336,36 @@ impl WalRecord {
                 out.extend_from_slice(&preconf.to_bytes());
                 out.extend_from_slice(signature);
             }
+            WalRecord::WitnessAnchorSeal { log_seq, inputs_root, zoda_da_root, vote_wire } => {
+                out.push(11);
+                put_u64(&mut out, *log_seq);
+                out.extend_from_slice(inputs_root);
+                out.extend_from_slice(zoda_da_root);
+                put_bytes(&mut out, vote_wire);
+            }
+            WalRecord::FlowShareRelease { log_seq, venue_id, batch_digest, orders, share_wire } => {
+                out.push(12);
+                put_u64(&mut out, *log_seq);
+                out.extend_from_slice(venue_id);
+                out.extend_from_slice(batch_digest);
+                put_bytes(&mut out, orders.as_flattened());
+                put_bytes(&mut out, share_wire);
+            }
+            WalRecord::GgmTicketRelease { log_seq, batch_digest, tickets, tickets_wire } => {
+                out.push(13);
+                put_u64(&mut out, *log_seq);
+                out.extend_from_slice(batch_digest);
+                put_bytes(&mut out, &tickets.iter().flat_map(|(slab, j)| [slab.to_le_bytes(), j.to_le_bytes()]).flatten().collect::<Vec<u8>>());
+                put_bytes(&mut out, tickets_wire);
+            }
+            WalRecord::GgmTicketsUsed { runs } => {
+                out.push(14);
+                put_bytes(&mut out, &runs.iter().flat_map(|r| [r.0.to_le_bytes(), r.1.to_le_bytes(), r.2.to_le_bytes()]).flatten().collect::<Vec<u8>>());
+            }
+            WalRecord::FlowOrdersOpened { orders } => {
+                out.push(15);
+                put_bytes(&mut out, orders.as_flattened());
+            }
         }
         out
     }
@@ -353,6 +439,42 @@ impl WalRecord {
             9 => WalRecord::LedgerStep { seq: take_u64(&mut b)?, header_bytes: take::<HEADER_BYTES>(&mut b)?, script: take_vec(&mut b)?, beside: take_vec(&mut b)? },
             10 => WalRecord::CommitteeFloor { seq: take_u64(&mut b)?, pairs: take_u32(&mut b)? },
             8 => WalRecord::WatchtowerPreconf { preconf: Preconf::from_bytes(&take::<PRECONF_BYTES>(&mut b)?)?, signature: take::<64>(&mut b)? },
+            11 => WalRecord::WitnessAnchorSeal {
+                log_seq: take_u64(&mut b)?,
+                inputs_root: take::<32>(&mut b)?,
+                zoda_da_root: take::<32>(&mut b)?,
+                vote_wire: take_vec(&mut b)?,
+            },
+            12 => WalRecord::FlowShareRelease {
+                log_seq: take_u64(&mut b)?,
+                venue_id: take::<32>(&mut b)?,
+                batch_digest: take::<32>(&mut b)?,
+                orders: take_hashes(&mut b)?,
+                share_wire: take_vec(&mut b)?,
+            },
+            13 => WalRecord::GgmTicketRelease {
+                log_seq: take_u64(&mut b)?,
+                batch_digest: take::<32>(&mut b)?,
+                tickets: {
+                    let v = take_vec(&mut b)?;
+                    let (all, rest) = v.as_chunks::<8>();
+                    if !rest.is_empty() {
+                        return None;
+                    }
+                    all.iter().map(|t| (u32::from_le_bytes([t[0], t[1], t[2], t[3]]), u32::from_le_bytes([t[4], t[5], t[6], t[7]]))).collect()
+                },
+                tickets_wire: take_vec(&mut b)?,
+            },
+            14 => {
+                let v = take_vec(&mut b)?;
+                let (all, rest) = v.as_chunks::<12>();
+                if !rest.is_empty() {
+                    return None;
+                }
+                let word = |r: &[u8; 12], i: usize| u32::from_le_bytes([r[i], r[i + 1], r[i + 2], r[i + 3]]);
+                WalRecord::GgmTicketsUsed { runs: all.iter().map(|r| (word(r, 0), word(r, 4), word(r, 8))).collect() }
+            }
+            15 => WalRecord::FlowOrdersOpened { orders: take_hashes(&mut b)? },
             _ => return None,
         };
         b.is_empty().then_some(rec)
@@ -421,6 +543,16 @@ pub struct ReplayState {
     pub committee_header_sigs: BTreeMap<u64, ([u8; HEADER_BYTES], [u8; 64], [u8; 64])>,
     /// Below the first number it says nothing any more, and of the pairs of slot encryption those before the second are used.
     pub committee_floor: (u64, u32),
+    /// Durable `SignsOnce` Witness `Seal` votes by `log_seq`: `(inputs_root, zoda_da_root, vote_wire)`.
+    pub witness_seals: BTreeMap<u64, ([u8; 32], [u8; 32], Vec<u8>)>,
+    /// Durable `SignsOnce` `FlowBatchShare` partial decryptions by `(log_seq, venue_id)`: `(batch_digest, share_wire)`.
+    pub flow_share_releases: BTreeMap<(u64, [u8; 32]), ([u8; 32], Vec<u8>)>,
+    /// Durable `SignsOnce` single-use GGM ticket releases by `log_seq`: `(batch_digest, tickets, tickets_wire)`.
+    pub ggm_ticket_releases: BTreeMap<u64, ([u8; 32], Vec<(u32, u32)>, Vec<u8>)>,
+    /// Every ticket whose keys were given out, by slab and place. A floor takes none of them away.
+    pub ggm_used: BTreeSet<(u32, u32)>,
+    /// Every order of a flow curve that was in a sum this node gave a share of, by its escrow note. A floor takes none of them away: two sums that differ in one order say what it is.
+    pub flow_opened: BTreeSet<[u8; 32]>,
     /// Where a sequencer's ledger is: the state that is in a file, with what is beside it, and the steps since by their batches.
     pub base: Option<(u64, Whole, Vec<u8>)>,
     pub steps: BTreeMap<u64, Step>,
@@ -490,6 +622,9 @@ impl ReplayState {
                 self.committee_votes = self.committee_votes.split_off(&(from, 0, Phase::Prevote));
                 self.committee_releases = self.committee_releases.split_off(&from);
                 self.committee_header_sigs = self.committee_header_sigs.split_off(&from);
+                self.witness_seals = self.witness_seals.split_off(&from);
+                self.flow_share_releases = self.flow_share_releases.split_off(&(from, [0; 32]));
+                self.ggm_ticket_releases = self.ggm_ticket_releases.split_off(&from);
             }
             WalRecord::LedgerBase { seq, whole, beside } => {
                 self.base = Some((*seq, *whole, beside.clone()));
@@ -499,6 +634,25 @@ impl ReplayState {
                 self.steps.insert(*seq, Step { header: *header_bytes, script: script.clone(), beside: beside.clone() });
             }
             WalRecord::WatchtowerPreconf { preconf, signature } => self.watchtower_preconfs.push((*preconf, *signature)),
+            WalRecord::WitnessAnchorSeal { log_seq, inputs_root, zoda_da_root, vote_wire } => {
+                if *log_seq >= self.committee_floor.0 {
+                    self.witness_seals.insert(*log_seq, (*inputs_root, *zoda_da_root, vote_wire.clone()));
+                }
+            }
+            WalRecord::FlowShareRelease { log_seq, venue_id, batch_digest, orders, share_wire } => {
+                self.flow_opened.extend(orders);
+                if *log_seq >= self.committee_floor.0 {
+                    self.flow_share_releases.insert((*log_seq, *venue_id), (*batch_digest, share_wire.clone()));
+                }
+            }
+            WalRecord::GgmTicketRelease { log_seq, batch_digest, tickets, tickets_wire } => {
+                self.ggm_used.extend(tickets);
+                if *log_seq >= self.committee_floor.0 {
+                    self.ggm_ticket_releases.insert(*log_seq, (*batch_digest, tickets.clone(), tickets_wire.clone()));
+                }
+            }
+            WalRecord::GgmTicketsUsed { runs } => self.ggm_used.extend(runs.iter().flat_map(|&(slab, first, last)| (first..=last).map(move |j| (slab, j)))),
+            WalRecord::FlowOrdersOpened { orders } => self.flow_opened.extend(orders),
         }
     }
 }
@@ -776,6 +930,133 @@ impl Wal {
         self.unsure = false;
         Ok(())
     }
+
+    /// `SignsOnce` WAL-before-sign guard for Alpenglow `< 150 ms` `ANCHOR(inputs_root, zoda_da_root)` Witness `Seal` votes.
+    /// Appends and `fsync`s [`WalRecord::WitnessAnchorSeal`] BEFORE returning any signature or `QAx` vote bytes.
+    pub fn record_witness_seal_once(
+        &mut self,
+        replay: &mut ReplayState,
+        log_seq: u64,
+        inputs_root: [u8; 32],
+        zoda_da_root: [u8; 32],
+        make_vote: impl FnOnce() -> Result<Vec<u8>, String>,
+    ) -> Result<Vec<u8>, String> {
+        let mut pair = [0u8; 64];
+        pair[..32].copy_from_slice(&inputs_root);
+        pair[32..].copy_from_slice(&zoda_da_root);
+        let cand_dg = crate::honest_cores::digest_words4("solana-squared.witness-seal/v1", &pair);
+        let existing: Vec<(u64, u64, u64, [u64; 4])> = replay
+            .witness_seals
+            .get(&log_seq)
+            .map(|(was_in, was_da, _)| {
+                let mut p = [0u8; 64];
+                p[..32].copy_from_slice(was_in);
+                p[32..].copy_from_slice(was_da);
+                (1, log_seq, 0, crate::honest_cores::digest_words4("solana-squared.witness-seal/v1", &p))
+            })
+            .into_iter()
+            .collect();
+        match crate::honest_cores::signs_once_decide(replay.committee_floor.0, 1, log_seq, 0, &cand_dg, &existing) {
+            crate::honest_cores::HonestDecision::Refuse => {
+                let what = if log_seq < replay.committee_floor.0 { "witness_anchor_seal below floor" } else { "witness_anchor_seal" };
+                return Err(WalError::SignsOnceConflict { log_seq, what }.to_string());
+            }
+            crate::honest_cores::HonestDecision::Replay => {
+                if let Some((was_in, was_da, was_vote)) = replay.witness_seals.get(&log_seq)
+                    && (*was_in, *was_da) == (inputs_root, zoda_da_root)
+                {
+                    return Ok(was_vote.clone());
+                }
+                return Err(WalError::SignsOnceConflict { log_seq, what: "witness_anchor_seal" }.to_string());
+            }
+            crate::honest_cores::HonestDecision::WriteThenSign => {}
+        }
+        let vote_wire = make_vote()?;
+        let rec = WalRecord::WitnessAnchorSeal { log_seq, inputs_root, zoda_da_root, vote_wire: vote_wire.clone() };
+        self.append(&rec).map_err(|e| e.to_string())?;
+        replay.apply(&rec);
+        Ok(vote_wire)
+    }
+
+    /// `SignsOnce` WAL-before-release guard for validator `4,096 B` `FlowBatchShare` partial decryptions.
+    /// Appends and `fsync`s [`WalRecord::FlowShareRelease`] BEFORE any partial decryption leaves the node.
+    pub fn record_flow_share_once(
+        &mut self,
+        replay: &mut ReplayState,
+        log_seq: u64,
+        venue_id: [u8; 32],
+        batch_digest: [u8; 32],
+        orders: &[[u8; 32]],
+        make_share: impl FnOnce() -> Result<Vec<u8>, String>,
+    ) -> Result<Vec<u8>, String> {
+        let venue_tag = u64::from_le_bytes(*venue_id.first_chunk::<8>().expect("8 bytes"));
+        let cand_dg = crate::honest_cores::bytes32_to_words4(&batch_digest);
+        let existing: Vec<(u64, u64, u64, [u64; 4])> = replay
+            .flow_share_releases
+            .get(&(log_seq, venue_id))
+            .map(|(was_dg, _)| (2, log_seq, venue_tag, crate::honest_cores::bytes32_to_words4(was_dg)))
+            .into_iter()
+            .collect();
+        match crate::honest_cores::signs_once_decide(replay.committee_floor.0, 2, log_seq, venue_tag, &cand_dg, &existing) {
+            crate::honest_cores::HonestDecision::Refuse => {
+                let what = if log_seq < replay.committee_floor.0 { "flow_share_release below floor" } else { "flow_share_release" };
+                return Err(WalError::SignsOnceConflict { log_seq, what }.to_string());
+            }
+            crate::honest_cores::HonestDecision::Replay => {
+                if let Some((was_digest, was_share)) = replay.flow_share_releases.get(&(log_seq, venue_id))
+                    && *was_digest == batch_digest
+                {
+                    return Ok(was_share.clone());
+                }
+                return Err(WalError::SignsOnceConflict { log_seq, what: "flow_share_release" }.to_string());
+            }
+            crate::honest_cores::HonestDecision::WriteThenSign => {}
+        }
+        let share_wire = make_share()?;
+        let rec = WalRecord::FlowShareRelease { log_seq, venue_id, batch_digest, orders: orders.to_vec(), share_wire: share_wire.clone() };
+        self.append(&rec).map_err(|e| e.to_string())?;
+        replay.apply(&rec);
+        Ok(share_wire)
+    }
+
+    /// `SignsOnce` WAL-before-release guard for single-use GGM ticket keys of unified-log `log_seq`.
+    /// Appends and `fsync`s [`WalRecord::GgmTicketRelease`] BEFORE any GGM ticket key leaves the node. `tickets` are those whose keys `make_tickets` gives.
+    pub fn record_ggm_release_once(
+        &mut self,
+        replay: &mut ReplayState,
+        log_seq: u64,
+        batch_digest: [u8; 32],
+        tickets: &[(u32, u32)],
+        make_tickets: impl FnOnce() -> Result<Vec<u8>, String>,
+    ) -> Result<Vec<u8>, String> {
+        let cand_dg = crate::honest_cores::bytes32_to_words4(&batch_digest);
+        let existing: Vec<(u64, u64, u64, [u64; 4])> = replay
+            .ggm_ticket_releases
+            .get(&log_seq)
+            .map(|(was_dg, ..)| (3, log_seq, 0, crate::honest_cores::bytes32_to_words4(was_dg)))
+            .into_iter()
+            .collect();
+        match crate::honest_cores::signs_once_decide(replay.committee_floor.0, 3, log_seq, 0, &cand_dg, &existing) {
+            crate::honest_cores::HonestDecision::Refuse => {
+                let what = if log_seq < replay.committee_floor.0 { "ggm_ticket_release below floor" } else { "ggm_ticket_release" };
+                return Err(WalError::SignsOnceConflict { log_seq, what }.to_string());
+            }
+            crate::honest_cores::HonestDecision::Replay => {
+                if let Some((was_digest, _, was_tickets)) = replay.ggm_ticket_releases.get(&log_seq)
+                    && *was_digest == batch_digest
+                {
+                    return Ok(was_tickets.clone());
+                }
+                return Err(WalError::SignsOnceConflict { log_seq, what: "ggm_ticket_release" }.to_string());
+            }
+            crate::honest_cores::HonestDecision::WriteThenSign => {}
+        }
+        let tickets_wire = make_tickets()?;
+        let rec = WalRecord::GgmTicketRelease { log_seq, batch_digest, tickets: tickets.to_vec(), tickets_wire: tickets_wire.clone() };
+        self.append(&rec).map_err(|e| e.to_string())?;
+        replay.apply(&rec);
+        Ok(tickets_wire)
+    }
 }
 
 #[cfg(test)]
@@ -826,6 +1107,11 @@ mod tests {
             WalRecord::WatchtowerPreconf { preconf: Preconf { instance: [0x11; 32], slot: 8, seq: 7, digest: [0x55; 32] }, signature: [0x66; 64] },
             WalRecord::LedgerBase { seq: 64, whole: Whole { bytes: 1 << 40, root: [0x12; 50] }, beside: vec![7; 9] },
             WalRecord::LedgerStep { seq: 64, header_bytes: [0x13; HEADER_BYTES], script: vec![1; 70], beside: vec![] },
+            WalRecord::WitnessAnchorSeal { log_seq: 65, inputs_root: [0x21; 32], zoda_da_root: [0x22; 32], vote_wire: vec![0x31; 68] },
+            WalRecord::FlowShareRelease { log_seq: 65, venue_id: [0x41; 32], batch_digest: [0x42; 32], orders: vec![[0x44; 32], [0x45; 32]], share_wire: vec![0x43; 128] },
+            WalRecord::FlowOrdersOpened { orders: vec![[0x46; 32]] },
+            WalRecord::GgmTicketRelease { log_seq: 65, batch_digest: [0x51; 32], tickets: vec![(0, 7), (3, u32::MAX)], tickets_wire: vec![0x52; 96] },
+            WalRecord::GgmTicketsUsed { runs: vec![(0, 7, 7), (3, 9, 12)] },
         ]
     }
 
@@ -1046,6 +1332,149 @@ mod tests {
             let mut b = whole.clone();
             b[lost.clone()].fill(0);
             assert!(matches!(opens(&b), Err(WalError::Corrupt { .. })), "{lost:?}");
+        }
+    }
+
+    #[test]
+    fn signs_once_wal_before_sign_and_release_survives_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let (mut wal, recs) = Wal::open(dir.path()).unwrap();
+            let mut replay = ReplayState::from_records(&recs);
+            let v1 = wal.record_witness_seal_once(&mut replay, 7, [0xAA; 32], [0xBB; 32], || Ok(vec![1, 2, 3, 4])).unwrap();
+            assert_eq!(v1, vec![1, 2, 3, 4]);
+            // Idempotent replay on identical (inputs_root, zoda_da_root) without invoking closure again.
+            let v1_again = wal.record_witness_seal_once(&mut replay, 7, [0xAA; 32], [0xBB; 32], || Err("should not re-sign".into())).unwrap();
+            assert_eq!(v1_again, v1);
+            // Conflicting anchor at same log_seq is strictly refused (`SignsOnce`).
+            assert!(wal.record_witness_seal_once(&mut replay, 7, [0xCC; 32], [0xBB; 32], || Ok(vec![9])).unwrap_err().contains("SignsOnce"));
+
+            let s1 = wal.record_flow_share_once(&mut replay, 7, [0x01; 32], [0xDD; 32], &[[0x10; 32]], || Ok(vec![0x55; 64])).unwrap();
+            assert_eq!(s1, vec![0x55; 64]);
+            assert!(wal.record_flow_share_once(&mut replay, 7, [0x01; 32], [0xEE; 32], &[[0x10; 32]], || Ok(vec![0x66; 64])).unwrap_err().contains("SignsOnce"));
+
+            let g1 = wal.record_ggm_release_once(&mut replay, 7, [0xDD; 32], &[(0, 1)], || Ok(vec![0x77; 32])).unwrap();
+            assert_eq!(g1, vec![0x77; 32]);
+            assert!(wal.record_ggm_release_once(&mut replay, 7, [0xEE; 32], &[(0, 2)], || Ok(vec![0x88; 32])).unwrap_err().contains("SignsOnce"));
+        }
+        // Re-open after simulated restart: durable WAL prevents equivocation across restarts too.
+        let (mut wal, recs) = Wal::open(dir.path()).unwrap();
+        let mut replay = ReplayState::from_records(&recs);
+        assert!(wal.record_witness_seal_once(&mut replay, 7, [0xFF; 32], [0xBB; 32], || Ok(vec![9])).unwrap_err().contains("SignsOnce"));
+        assert_eq!(wal.record_witness_seal_once(&mut replay, 7, [0xAA; 32], [0xBB; 32], || Err("cached".into())).unwrap(), vec![1, 2, 3, 4]);
+    }
+
+    /// One request of each kind that is said once a place, at `log_seq`, for a batch that `batch` tells from others. The bytes that leave name both, and `life`.
+    fn say(wal: &mut Wal, replay: &mut ReplayState, kind: usize, log_seq: u64, batch: u8, life: u8) -> Result<Vec<u8>, String> {
+        let wire = [&[kind as u8 | 0x80, batch, life][..], &[0xEE; 30]].concat();
+        match kind {
+            0 => wal.record_witness_seal_once(replay, log_seq, [batch; 32], [0xDA; 32], || Ok(wire)),
+            1 => wal.record_flow_share_once(replay, log_seq, [0x0F; 32], [batch; 32], &[[batch; 32]], || Ok(wire)),
+            _ => wal.record_ggm_release_once(replay, log_seq, [batch; 32], &[(1, log_seq as u32)], || Ok(wire)),
+        }
+    }
+
+    /// The power goes while a vote for an anchor, a share of a flow or the keys of tickets are written down, with any part of the record on the disk: what was said before it is said again to the byte and
+    /// never otherwise, and of the place that was being written one thing is said, whichever is asked for first (Lean `NodeLogSigns.says_one_thing`).
+    #[test]
+    fn a_power_cut_in_any_record_of_the_unified_log_never_has_it_said_twice() {
+        for kind in 0..3 {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut wal, _) = Wal::open(dir.path()).unwrap();
+            let mut replay = ReplayState::default();
+            let before: Vec<_> = (0..3).map(|k| say(&mut wal, &mut replay, k, 7, 1, 0).unwrap()).collect();
+            let path = wal.path().to_path_buf();
+            let start = wal.bytes() as usize;
+            let last = say(&mut wal, &mut replay, kind, 8, 1, 0).unwrap();
+            drop(wal);
+            let whole = fs::read(&path).unwrap();
+            let frame = whole.len() - start;
+            let mut left: Vec<Vec<u8>> = vec![];
+            // It ends early, or has its length and zeros from there on, or zeros up to there; at every byte.
+            for at in 0..=frame {
+                left.push(whole[..start + at].to_vec());
+                for lost in [start + at..whole.len(), start..start + at] {
+                    let mut b = whole.clone();
+                    b[lost].fill(0);
+                    left.push(b);
+                }
+            }
+            // Any blocks of the frame are missing.
+            for from in 0..FRAME_HEADER_BYTES {
+                for there in 0u8..16 {
+                    let mut b = whole.clone();
+                    b[start..].iter_mut().enumerate().filter(|(i, _)| (there >> ((from + i) / FRAME_HEADER_BYTES % 4)) & 1 == 0).for_each(|(_, x)| *x = 0);
+                    left.push(b);
+                }
+            }
+            // It is whole, and the file is longer than it.
+            left.push([&whole[..], &[0; 4_096]].concat());
+            left.push([&whole[..start], &[0; 4_096]].concat());
+            left.sort();
+            left.dedup();
+            let mut kept = 0;
+            for (i, b) in left.iter().enumerate() {
+                let (read, _) = scan(b).unwrap();
+                let there = b.starts_with(&whole);
+                assert_eq!(read.len(), 3 + usize::from(there), "kind {kind}, {i}");
+                kept += usize::from(there);
+                // The node itself, for some of them: each is a dozen writes that wait for the disk.
+                if i % 23 != 0 && !there {
+                    continue;
+                }
+                fs::write(&path, b).unwrap();
+                let open = || {
+                    let (w, r) = Wal::open(dir.path()).unwrap();
+                    (w, ReplayState::from_records(&r))
+                };
+                let (mut wal, mut replay) = open();
+                for (k, was) in before.iter().enumerate() {
+                    assert!(say(&mut wal, &mut replay, k, 7, 2, 1).unwrap_err().contains("SignsOnce"));
+                    assert_eq!(say(&mut wal, &mut replay, k, 7, 1, 1).unwrap(), *was);
+                }
+                // Another batch is asked for at the place of the cut.
+                let other = say(&mut wal, &mut replay, kind, 8, 2, 1);
+                drop(wal);
+                let (mut wal, mut replay) = open();
+                if there {
+                    assert!(other.unwrap_err().contains("SignsOnce"));
+                    assert_eq!(say(&mut wal, &mut replay, kind, 8, 1, 2).unwrap(), last);
+                } else {
+                    assert_eq!(say(&mut wal, &mut replay, kind, 8, 2, 2).unwrap(), other.unwrap());
+                    assert!(say(&mut wal, &mut replay, kind, 8, 1, 2).unwrap_err().contains("SignsOnce"));
+                }
+            }
+            assert_eq!(kept, 2, "the whole record, and that with zeros behind it");
+        }
+    }
+
+    /// A ticket is used once, whatever becomes of the record of its release: below a floor, in a log that is written anew and in the next life, whose keys are made from the secret again.
+    #[test]
+    fn a_used_ticket_stays_used() {
+        use panzk_zkvm::solana_squared::slot_encrypt::GgmTicketMaster;
+        let dir = tempfile::tempdir().unwrap();
+        let (mut wal, _) = Wal::open(dir.path()).unwrap();
+        let mut replay = ReplayState::default();
+        for (n, tickets) in [(5, vec![(0, 0), (0, 1)]), (6, vec![(0, 2), (4, 9)]), (900, vec![(0, 4)])] {
+            wal.record_ggm_release_once(&mut replay, n, [n as u8; 32], &tickets, || Ok(vec![1])).unwrap();
+        }
+        let used = BTreeSet::from([(0, 0), (0, 1), (0, 2), (0, 4), (4, 9)]);
+        let floor = WalRecord::CommitteeFloor { seq: 800, pairs: 0 };
+        wal.append(&floor).unwrap();
+        replay.apply(&floor);
+        assert_eq!(replay.ggm_ticket_releases.keys().copied().collect::<Vec<_>>(), [900]);
+        assert_eq!(runs_of(&replay.ggm_used), [(0, 0, 2), (0, 4, 4), (4, 9, 9)]);
+        wal.compact(&[floor, WalRecord::GgmTicketsUsed { runs: runs_of(&replay.ggm_used) }]).unwrap();
+        drop(wal);
+        let replay = ReplayState::from_records(&Wal::open(dir.path()).unwrap().1);
+        assert_eq!(replay.ggm_used, used);
+        let mut masters = vec![(0, GgmTicketMaster::from_seed(0, 0, [3; 32])), (5, GgmTicketMaster::from_seed(5, 0, [4; 32]))];
+        for (_, m) in &mut masters {
+            // As a member does when it starts (`tickets::Keys::open`).
+            replay.ggm_used.iter().for_each(|t| drop(m.puncture_excluded(t.0, t.1)));
+            for t in [(0, 0), (0, 1), (0, 2), (0, 3), (0, 4), (0, 5), (4, 8), (4, 9)] {
+                assert_eq!(m.is_punctured(t.0, t.1), used.contains(&t), "{t:?}");
+            }
         }
     }
 }

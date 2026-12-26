@@ -15,6 +15,7 @@ use ed25519_dalek::{Signer as _, SigningKey};
 use panzk_zkvm::solana_squared::blind_seq::{Committee, Member};
 use panzk_zkvm::solana_squared::evidence::VkDesc;
 use panzk_zkvm::solana_squared::fission::{Pool, PoolKey, Rate, Terms};
+use panzk_zkvm::solana_squared::flow_curve::FlowKeyDeal;
 use panzk_zkvm::solana_squared::shielded_amm::{Shielded, ShieldedKey};
 use panzk_zkvm::solana_squared::step::claims::{key_of, vk_of};
 use panzk_zkvm::solana_squared::step::{LIMIT, Ledger, Root, wide};
@@ -570,6 +571,7 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
                 max_seqs,
                 first_epoch,
                 name: name.unwrap_or_else(|| NAME.into()),
+                tickets: TICKETS,
                 ..KeygenOptions::new(out_dir)
             })?;
             println!("vault     {}", made.manifest.vault_address_hex);
@@ -768,6 +770,8 @@ const UNBOND_SLOTS: u64 = 50;
 /// Slots of L1 in one of the ledger's: a second where L1's take 200 ms, 1.2 s at the 0.24 s of Devnet and 2 s at 0.4 s. Lean `designDelay` is four of the ledger's.
 const SLOT_LEN: u64 = 5;
 const MAX_SEQS: u64 = 256;
+/// Tickets that are used once, in a network that somebody makes by command. A member's keys of them are 13 MB.
+const TICKETS: u32 = 4_096;
 const NAME: &str = "Solana² localnet";
 const WIND_SLOTS: u64 = 216_000;
 /// The same three on a cluster, where nobody can turn the clock: the public Devnet network's.
@@ -847,6 +851,8 @@ pub struct KeygenOptions {
     /// Whether the ledger has doors that take a credential, with an issuer for tests at the first node that makes batches, and whether one is before the shielded pool.
     pub credentials: bool,
     pub gated_pool: bool,
+    /// Tickets that are used once ([`crate::tickets`]), a power of two; zero for a network without them. Every member makes its keys of all of them when it starts.
+    pub tickets: u32,
 }
 
 impl KeygenOptions {
@@ -884,6 +890,7 @@ impl KeygenOptions {
             explorer: false,
             credentials: false,
             gated_pool: false,
+            tickets: 256,
         }
     }
 }
@@ -987,6 +994,23 @@ pub(crate) fn fresh_secret() -> Result<[u8; 32], String> {
 
 /// The accounts of the public pool, the shielded account that trades with it, and the faucet. Their lamports are L1 deposits, so the
 /// ledger begins without any.
+/// Members whose shares of a sum need nothing dealt for each batch (`FlowKeyDeal::deal_seeded`), at the most.
+const MOST_FLOW: u32 = 10;
+
+/// Deal the key that orders of the flow curve are encrypted to among `n` members: each one's share is a file of its own among the keys, and all of it is drawn here from the system's randomness.
+/// Whoever runs this has all the shares until the hosts have theirs, as it has the members' other keys. `None`: too many members.
+fn flow_key(n: u32, keys: &Path) -> Result<Option<String>, String> {
+    if n > MOST_FLOW {
+        return Ok(None);
+    }
+    let n = n as usize;
+    let deal = FlowKeyDeal::deal_seeded(fresh_secret()?, n, FlowKeyDeal::default_supermajority_threshold(n), 0, 0).map_err(|e| format!("the flow key: {e:?}"))?;
+    for s in &deal.seat_secrets {
+        crate::config::write_private(&keys.join(format!("committee-{}.flow.key", s.seat)), &s.to_bytes().ok_or("a share that is good for one batch")?)?;
+    }
+    Ok(Some(hex::encode(deal.epoch_key.to_bytes())))
+}
+
 fn genesis_pool(pool: &GenesisPoolConfig, markets: Option<&MarketsConfig>, faucet: [u8; 32], instance: Root) -> Result<Vec<(Root, Account)>, String> {
     let terms = Terms { fee: Rate { parts: pool.pool_fee_parts, cap: LIMIT }, transfer: Rate { parts: 0, cap: 0 } };
     let start = Pool { lamports: pool.pool_lamports, tokens: pool.pool_tokens, fees: 0, withheld: 0 };
@@ -1117,6 +1141,9 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
             format!("no {} seats for these stakes open an order for every quorum and for no third of the stake: ask for more seats, or spread the stake", o.seats)
         })?,
     };
+    // Where the stake makes the blocks nobody seals a batch's inputs before it is made, so nothing would open an envelope or a sum.
+    let one = o.producers.is_empty();
+    let ticket_slab = (one && o.tickets != 0 && crate::tickets::takes(&roster)).then(|| crate::tickets::keygen(&roster, &secrets, fresh_secret()?, o.tickets)).transpose()?;
     let slot_keys = takes.then(|| crate::slots::keygen(&roster, &seating, &secrets, fresh_secret()?, &dir.join("slot-keys"))).transpose()?;
 
     let url = |port: u16| format!("http://127.0.0.1:{port}");
@@ -1133,6 +1160,8 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
     let producers = (!list.is_empty()).then_some(ProducersConfig { seed_hex: hex::encode(fresh_secret()?), list });
     let proved = matches!(o.execution, L1ExecutionKind::L1ZkProof { .. });
     let pool = GenesisPoolConfig {
+        // L1 has no way yet to be shown how a flow curve's orders are paid.
+        flow_epoch_key_hex: (one && !proved && o.pool).then(|| flow_key(n, &keys_dir)).transpose()?.flatten(),
         pool_address_hex: hex::encode(POOL),
         notes_address_hex: hex::encode(NOTES),
         faucet_pubkey_hex: hex::encode(faucet),
@@ -1205,6 +1234,7 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
         genesis_ledger_hex: String::new(),
         programs: o.programs.clone(),
         slot_keys,
+        ticket_slab,
         producers,
     };
     let chain = manifest.name_ledger()?;
@@ -1789,6 +1819,7 @@ pub fn localnet_up(o: &LocalnetOptions) -> Result<LocalnetHandle, String> {
             slot_len: o.slot_len,
             max_seqs: o.max_seqs,
             pool: o.pool,
+            tickets: TICKETS,
             ..made
         })?;
     }

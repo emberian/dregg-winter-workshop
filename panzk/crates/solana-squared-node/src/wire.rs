@@ -1774,7 +1774,7 @@ impl ShieldedRecordWire {
     /// Whether it is as long as a record is. Every node keeps it for good and sends it on with the state, whatever is in it.
     pub fn sized(&self) -> bool {
         let is = |s: &str, bytes: usize| s.len() == 2 * bytes && s.bytes().all(|c| c.is_ascii_hexdigit());
-        is(&self.commitment_hex, 32) && is(&self.ciphertext_hex, CT_BYTES) && is(&self.body_hex, 40) && self.sealed_hex.as_deref().is_none_or(|s| is(s, 16))
+        is(&self.commitment_hex, 32) && is(&self.ciphertext_hex, CT_BYTES) && is(&self.body_hex, 40) && self.sealed_hex.as_deref().is_none_or(|s| is(s, 16) || is(s, 24))
     }
 }
 
@@ -1886,21 +1886,38 @@ pub enum MempoolAction {
         #[serde(default)]
         signer_pubkey_hex: Option<String>,
     },
-    /// Submit a `ShieldedAmm` (`DRGPOOL5` + `swap_clear_16`) spend intent (`Cipherclerk` `/swap`).
-    ShieldedSwap {
-        sell: bool,
-        amount: u64,
-        least: u64,
-        owner_hex: String,
-        salt_in_hex: String,
-        salt_out_hex: String,
+    /// Submit a confidential Hint-MLWE `FlowCurve` order (`Cipherclerk` `/swap`):
+    /// binds a `DRGPOOL5` escrow note spend (`spend_wire_hex`) to a Hint-MLWE `FlowOrderCiphertext`
+    /// (`flow_ciphertext_wire_hex`), aggregated homomorphically across the batch and opened ONLY to
+    /// `AggregateExcessDemand` via `> 2/3` `4 kB` `FlowBatchShare` partial decryptions. It is encrypted to the manifest's `flow_epoch_key_hex`.
+    FlowCurveOrder {
+        venue_id_hex: String,
         until: u64,
         spend_wire_hex: String,
+        flow_ciphertext_wire_hex: String,
         payout: ShieldedRecordWire,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         change: Option<ShieldedRecordWire>,
+        /// `KeeperFillCap::to_bytes` in hex: by it the node that makes the batch pays the order in the block that clears it, and it reads the order. It goes to that node with the order,
+        /// and no batch has it ([`crate::book::Draft::offer`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        keeper_cap_hex: Option<String>,
         /// What a gated pool asks for ([`crate::doors`]): `credentials::Admission::to_bytes`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         admission_hex: Option<String>,
+    },
+    /// Submit a `2.1–2.4 kB` single-use common-matrix GGM envelope (`SingleUseTicketEnvelope::to_bytes`),
+    /// carrying `CombinatorialIntent`, submitter-bound `.zolean` `(SLBC, SLRN)` supercompiler bounties,
+    /// `SovereignAgent` inbox turns, or oblivious `@handle` claims — admitted via Chaumian pre-fetched
+    /// `BlindTicketToken` (`0 ms` click latency) or 1-tx L1 `SEAL (84)`.
+    SealedGgEnvelope {
+        envelope_wire_hex: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        payer_pubkey_hex: Option<String>,
+        #[serde(default)]
+        fee: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fee_signature_hex: Option<String>,
     },
     /// Submit a `ShieldedAmm` exit to L1 (`Cipherclerk` `/exit`).
     ShieldedExit {
@@ -2154,6 +2171,11 @@ pub struct Sequencing {
     /// Of the orders under slot encryption, when there are any: `slots::encode_part`.
     #[serde(default)]
     pub slot_part_hex: Option<String>,
+    /// Where the batch opened something of its inputs: the quorum's signatures of them, and for each envelope what opens it (`tickets::Opening::to_bytes`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seal: Option<crate::anchor::SealWire>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tickets_hex: Vec<String>,
     /// What the members sign of the state after the batch, which each of them makes itself: [`After::to_bytes`](crate::again::After::to_bytes).
     pub after_hex: String,
 }
@@ -2432,6 +2454,38 @@ pub enum WireMsg {
     SubmitProverOutput {
         output: ProverOutput,
     },
+    /// The sequencer shows a member all that batch `seq` takes in, for its signature. Nothing in it is opened yet: `book::PublicPart::inputs` in hex.
+    ProposeAnchor {
+        seq: u64,
+        inputs_hex: String,
+    },
+    /// A member's signature of them (`anchor::AnchorVote::to_bytes`), which its log has.
+    CastAnchorVote {
+        seq: u64,
+        vote_wire_hex: String,
+    },
+    /// A quorum signed them. Each member opens what is its to open: its share of the sum of the orders, and its keys of the envelopes' tickets.
+    AnchorSealed {
+        seq: u64,
+        seal: crate::anchor::SealWire,
+    },
+    /// `FlowBatchShare::to_bytes` and `tickets::encode_releases`, each where the inputs have something for it.
+    AnchorOpened {
+        seq: u64,
+        member: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        flow_share_hex: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tickets_hex: Option<String>,
+    },
+    /// A member's key of a ticket that is used once ([`crate::tickets`]), with its path to the root in the manifest.
+    FetchTicketColumn {
+        ticket: u32,
+    },
+    TicketColumn {
+        ticket: u32,
+        column_hex: String,
+    },
 }
 
 /// Horizontal Prover Worker assignment (`snark_worker` equivalent: single batch, `GF(2^192)` `BatchSpan`, or permissionless DA takeover).
@@ -2659,6 +2713,8 @@ pub enum RpcRequest {
     GetTicketKeys { seq: u64, round: u8, ticket: u32 },
     /// The members' keys of slot encryption for the next batch, each with its path to the member's root in the manifest.
     GetSlotColumns,
+    /// `GET /ggm/ticket`: a ticket that nobody else is given, with every member's key of it ([`crate::tickets::Tickets::told`]).
+    GetTicket,
     /// Fetch verified `step::settle::LightProof` (handoffs + header + committee cert + 144 B ZODA sample + Merkle `Opening`) for `account_key`.
     GetAccountLightProof { account_key: Root },
     /// `GET /child/<number>`: a child of this ledger with all of its state ([`crate::child::Kept::told`]).

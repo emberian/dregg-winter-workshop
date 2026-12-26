@@ -110,6 +110,10 @@ pub struct MemberManifestEntry {
 /// Genesis parameters for the public `ProofFission` pool, `ShieldedAmm` (`DRGPOOL5`) account, and devnet faucet.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GenesisPoolConfig {
+    /// The key that orders of the flow curve are encrypted to (`FlowEpochKey::to_bytes`). More than two thirds of the members open a sum of them together, each with its own
+    /// [`RoleConfig::flow_secret_file`]. `None`: this network takes no such orders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow_epoch_key_hex: Option<String>,
     pub pool_address_hex: String,
     pub notes_address_hex: String,
     pub faucet_pubkey_hex: String,
@@ -133,6 +137,13 @@ pub struct GenesisPoolConfig {
 }
 
 impl GenesisPoolConfig {
+    pub(crate) fn flow_key(&self) -> Result<Option<panzk_zkvm::solana_squared::flow_curve::FlowEpochKey>, String> {
+        self.flow_epoch_key_hex.as_ref().map(|h| {
+            let wire = hex::decode(h).map_err(|_| "invalid flow_epoch_key_hex")?;
+            panzk_zkvm::solana_squared::flow_curve::FlowEpochKey::from_bytes(&wire).map_err(|e| format!("invalid flow epoch key: {e:?}"))
+        }).transpose()
+    }
+
     /// What the network's first deposits are: the lamports of the faucet and of the pool, each at its address in the ledger.
     pub fn deposits(&self) -> Result<Vec<([u8; 50], u64)>, String> {
         let of = [(&self.faucet_pubkey_hex, self.faucet_lamports), (&self.pool_address_hex, self.pool_lamports)];
@@ -255,6 +266,9 @@ pub struct NetworkManifest {
     /// The members' keys of slot encryption, whose registrations are in `slot-keys` beside this file. `None`: orders are sealed to reserved tickets.
     #[serde(default)]
     pub slot_keys: Option<crate::slots::SlotKeysConfig>,
+    /// The members' keys of the tickets that are used once. `None`: this network takes no envelopes under them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ticket_slab: Option<crate::tickets::SlabConfig>,
     /// Who may make batches, each in the slots it wins. `None`: the operator makes them all.
     #[serde(default)]
     pub producers: Option<crate::core::ProducersConfig>,
@@ -576,7 +590,15 @@ impl NetworkManifest {
         let vault = self.vault_address()?;
         let [chain, instance] = [&self.chain_digest_hex, &self.step_instance_hex].map(|s| s.trim().to_ascii_lowercase());
         let handoff = self.handoff()?;
+        let flow = self.genesis_pool.as_ref().filter(|g| !g.shown_to_l1)
+            .and_then(|g| g.flow_epoch_key_hex.as_ref().map(|key| (g, key)))
+            .map(|(g, key)| -> Result<_, String> {
+                g.flow_key()?;
+                let l = panzk_zkvm::solana_squared::flow_keeper::FlowLadder::around(g.pool_lamports, g.pool_tokens);
+                Ok(serde_json::json!({ "epochKey": key.to_ascii_lowercase(), "base": l.base.to_string(), "step": l.step.to_string(), "size": l.size.to_string(), "keeper": "sequencer" }))
+            }).transpose()?;
         Ok(serde_json::json!({
+            "flow": flow,
             "name": self.name,
             "rpc": self.l1_rpc_url,
             "sequencer": self.public_url.as_ref().unwrap_or(&self.light_client_url),
@@ -590,6 +612,8 @@ impl NetworkManifest {
             "anchor": hex::encode(handoff.to_bytes()),
             // Whom orders are sealed to. Null: orders are not sealed here, or not by a wallet.
             "sealers": self.slot_keys.as_ref().map(|k| k.sealers()).transpose()?.map(|s| hex::encode(s.digest())),
+            // The same of envelopes under tickets that are used once.
+            "tickets": self.ticket_slab.as_ref().map(|t| t.slab()).transpose()?.map(|s| hex::encode(s.digest())),
             // What it has beside accounts that pay. A node that does not say has it not.
             "names": true,
             "studio": true,
@@ -688,6 +712,9 @@ pub struct RoleConfig {
     /// Path to the 32-byte `pqtr-sched` master secret file (required when `role == Committee`).
     #[serde(default)]
     pub member_master_seed_file: Option<PathBuf>,
+    /// A member's share of the key that orders of the flow curve are encrypted to (`FlowSeatSecret::to_bytes`), where the network has one.
+    #[serde(default)]
+    pub flow_secret_file: Option<PathBuf>,
     /// Prover worker identifier `0..M` (used when `role == Prover`).
     #[serde(default)]
     pub prover_id: Option<u32>,
@@ -739,7 +766,7 @@ pub struct RoleConfig {
 }
 
 fn default_poll_ms() -> u64 {
-    100
+    50
 }
 
 fn default_round_timeout_ms() -> u64 {
@@ -751,7 +778,7 @@ fn whole_every() -> std::num::NonZeroU64 {
 }
 
 fn default_gather_ms() -> u64 {
-    200
+    crate::anchor::MICRO_BATCH_TARGET_MS
 }
 
 impl RoleConfig {
@@ -766,6 +793,7 @@ impl RoleConfig {
             payer_key_file: None,
             member_index: None,
             member_master_seed_file: None,
+            flow_secret_file: None,
             prover_id: None,
             producer_index: None,
             gpu: false,
@@ -926,30 +954,21 @@ impl ClusterManifest {
 
 /// Write a 32-byte secret (hex-encoded) with strict `0600` owner-only permissions on Unix.
 pub fn write_secret_0600(path: impl AsRef<Path>, secret: &[u8; 32]) -> Result<(), String> {
-    let p = path.as_ref();
+    write_private(path.as_ref(), format!("{}\n", hex::encode(secret)).as_bytes())
+}
+
+/// Write `bytes` to a file that its owner alone reads.
+pub(crate) fn write_private(p: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write as _;
     if let Some(parent) = p.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
     }
-    let hex_line = format!("{}\n", hex::encode(secret));
+    let mut of = fs::OpenOptions::new();
+    of.create(true).truncate(true).write(true);
     #[cfg(unix)]
-    {
-        use std::io::Write as _;
-        use std::os::unix::fs::OpenOptionsExt as _;
-        let mut f = fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .mode(0o600)
-            .open(p)
-            .map_err(|e| format!("{}: {e}", p.display()))?;
-        f.write_all(hex_line.as_bytes()).map_err(|e| format!("{}: {e}", p.display()))?;
-        f.sync_all().map_err(|e| format!("{}: {e}", p.display()))?;
-    }
-    #[cfg(not(unix))]
-    {
-        fs::write(p, hex_line).map_err(|e| format!("{}: {e}", p.display()))?;
-    }
-    Ok(())
+    std::os::unix::fs::OpenOptionsExt::mode(&mut of, 0o600);
+    let mut f = of.open(p).map_err(|e| format!("{}: {e}", p.display()))?;
+    f.write_all(bytes).and_then(|()| f.sync_all()).map_err(|e| format!("{}: {e}", p.display()))
 }
 
 /// Load a 32-byte secret seed from either:

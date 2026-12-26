@@ -148,6 +148,13 @@ impl L1DepositWire {
                     let (owner, data) = brings.split_first_chunk().ok_or("an account without its owner")?;
                     crossing::marked(self.index, owner, data)
                 }
+                vault::KIND_SEAL => {
+                    let digest: [u8; 32] = brings
+                        .first_chunk::<32>()
+                        .copied()
+                        .unwrap_or_else(|| HostKeccak256.keccak256(&brings));
+                    dsig_solana_wire::claim_run::dg(&digest)
+                }
                 _ => [0; 4],
             },
         };

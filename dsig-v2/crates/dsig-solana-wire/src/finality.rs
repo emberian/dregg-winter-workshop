@@ -99,6 +99,34 @@ impl Final {
     }
 }
 
+/// Alpenglow `< 150 ms` micro-batch Witness `Seal` (`SSQRTFY1`) signed under `SignsOnce` (WAL-before-sign)
+/// by `> 2/3` raw unmasked stake (`quorum(signed, left)`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AnchorSeal {
+    pub vault: Key,
+    pub log_seq: u64,
+    pub inputs_root: Key,
+    pub zoda_da_root: Key,
+}
+
+impl AnchorSeal {
+    pub fn to_bytes(&self) -> [u8; crate::bridge_vault::ANCHOR_SEAL_BYTES] {
+        crate::bridge_vault::anchor_seal_message(&self.vault, self.log_seq, &self.inputs_root, &self.zoda_da_root)
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Option<Self> {
+        let (vault, log_seq, inputs_root, zoda_da_root) = crate::bridge_vault::parse_anchor_seal(b)?;
+        Some(AnchorSeal { vault, log_seq, inputs_root, zoda_da_root })
+    }
+
+    /// Self-proving `DoubleSeal` conflict at `(vault, log_seq)`: honest `SignsOnce` voters never sign conflicting pairs.
+    pub fn conflicts(&self, other: &Self) -> bool {
+        self.vault == other.vault
+            && self.log_seq == other.log_seq
+            && (self.inputs_root != other.inputs_root || self.zoda_da_root != other.zoda_da_root)
+    }
+}
+
 /// What a statement has as its digest: of `block`, what the block's producer signed of it ([`crate::samasika::Block`]), and of `batch`, the digest of the
 /// header with which its batch settles on L1. The block's own names the batch while its orders are sealed. L1 knows a batch by its header, so a certificate of the block
 /// alone would leave the state after it open. A staker makes that header itself, when it holds the lock and has opened the batch, and then signs.

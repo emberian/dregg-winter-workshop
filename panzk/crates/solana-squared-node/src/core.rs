@@ -85,6 +85,7 @@ use crate::l1_shown::Shown;
 use crate::seats::{Gift, Holder, Sitting};
 use crate::terms::{KeyJob, MadeKeys, Terms, read_steps};
 use crate::slots::{self, SlotKeys};
+use crate::tickets::Tickets;
 use crate::wal::{ReplayState, Wal, WalRecord};
 use crate::wire::{
     self, BatchNotes, BinReader, BinWriter, DoorsQuery, PeerId, ProverJob, ProverOutput, RpcRequest, RpcResponse, WireMsg, WsEvent, decode_availability, encode_availability,
@@ -532,6 +533,8 @@ struct Common {
     sitting: Sitting,
     /// The committee's keys of slot encryption, in a network that has them.
     slots: Option<Arc<SlotKeys>>,
+    /// Its tickets that are used once, in a network that has them.
+    tickets: Option<Arc<Tickets>>,
     /// The chain of blocks, in a network of many producers.
     chain: Option<Chain>,
     /// The batches of its blocks, in the nodes that vote on them or follow them, and when this one last asked for one that it lacks.
@@ -597,6 +600,19 @@ impl Common {
     /// Who makes batches here.
     fn makers(&self) -> Result<Vec<[u8; 32]>, String> {
         self.chain.as_ref().map_or_else(|| Ok(vec![self.operator()?]), |c| c.producers.keys())
+    }
+
+    /// Active raw unmasked stake roster for `< 150 ms` Alpenglow `ANCHOR (41)` Witness `Seal`s
+    /// and smooth-weighted leader rotation.
+    fn anchor_roster(&self) -> crate::anchor::AnchorRoster {
+        if let Some(p) = &self.manifest.producers {
+            let entries = p.list.iter().filter_map(|e| {
+                let pk = crate::config::decode_hex_exact::<32>("producer ed25519", &e.ed25519_pubkey_hex).ok()?;
+                Some((pk, e.stake))
+            });
+            return crate::anchor::AnchorRoster::from_ed25519_stakes(entries);
+        }
+        crate::anchor::AnchorRoster::from_ed25519_stakes(self.roster.iter().map(|pk| (*pk, 1)))
     }
 
     /// Where a producer or the one sequencer takes messages, by a number that goes round.
@@ -1651,6 +1667,7 @@ impl NodeCore {
             env,
             com,
             slots,
+            tickets: Tickets::of(manifest)?.map(Arc::new),
             bodies: (manifest.producers.is_some() && matches!(cfg.role, RoleKind::Sequencer | RoleKind::Committee)).then(|| Bodies::open(cfg.wal_dir.join("bodies"))).transpose()?,
             bodies_ms: 0,
             finals: manifest.producers.as_ref().map(|_| Finals::open(handoff.instance, &genesis.ledger.commitment(), &cfg.wal_dir.join("statements"))).transpose()?,
@@ -1999,6 +2016,10 @@ impl NodeCore {
             RpcRequest::GetSlotColumns => match &self.of {
                 Role::Sequencer(s) => s.slot_columns(c),
                 _ => Err("the sequencer knows the next batch".into()),
+            },
+            RpcRequest::GetTicket => match &mut self.of {
+                Role::Sequencer(s) => return s.give_ticket(c, &mut self.wal, req_id),
+                _ => Err("the sequencer gives the tickets".into()),
             },
             RpcRequest::ReportPreconf { instance_hex, slot, seq, digest_hex, signature_hex } => match &mut self.of {
                 Role::Watchtower(t) => {

@@ -464,7 +464,6 @@ impl Given {
     }
 }
 
-
 // --- Senders ---
 
 /// What a wallet seals with: the manifest's roots, and no key of a member.

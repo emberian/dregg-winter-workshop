@@ -1,0 +1,932 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Alpenglow `< 150 ms` micro-batch `ANCHOR (41)` leader schedule, `> 2/3` raw-stake Witness `Seal`
+//! (`SSQRTFY1` Ed25519 up to 27 seats and `QAx` one-time hash votes for `100..1,000+` seats),
+//! `SignsOnce` WAL-before-sign enforcement, self-proving `DoubleSeal` slash extraction, and the
+//! running unified-log `inputs_chain` bound into [`RootPublicFrame`].
+
+use dsig_agg::qax::{self, CertStatement, CertificateProof, Kinds, Params, Roster as QAxRoster};
+use dsig_binfield::{BinTarget, Destination};
+use dsig_solana_wire::bridge_vault::{
+    ANCHOR_SEAL_BYTES, KIND_VALUE, MAX_L1_ANCHOR_SEATS, RootPublicFrame, anchor_log_link,
+    anchor_payload_digest, conflicts_double_seal, deposit_link, seal_log_link,
+};
+use dsig_solana_wire::finality::{AnchorSeal, quorum};
+use dsig_solana_wire::keccak::{HostKeccak256, Keccak256Oracle};
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::wal::{ReplayState, Wal};
+
+/// Target micro-batch gathering budget (`100 ms`), leaving headroom under the `< 150 ms` Alpenglow window.
+pub const MICRO_BATCH_TARGET_MS: u64 = 100;
+/// View-failover timeout (`150 ms`) after which the next smooth-weighted rotating leader takes over.
+pub const MICRO_BATCH_VIEW_TIMEOUT_MS: u64 = 150;
+/// Smooth weighted round-robin epoch reset window (`4,096` micro-batches) so cold restarts jump in `< 50 us`
+/// while preserving smooth stake-proportional interleaving across `1,000+` seats.
+pub const SWRR_WINDOW_STEPS: u64 = 4096;
+/// `QAx` vote kind index reserved for `ANCHOR` micro-batch seals.
+pub const QAX_ANCHOR_KIND: u8 = 0;
+/// Default `QAx` grind bound for target-sum Winternitz chains.
+pub const QAX_DEFAULT_GRIND_BOUND: u64 = 1 << 20;
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum AnchorError {
+    #[error("empty or zero-stake active roster")]
+    EmptyRoster,
+    #[error("Ed25519 anchor seal carries {count} signers (must be in 1..={MAX_L1_ANCHOR_SEATS}; use QAx for larger rosters)")]
+    Ed25519SeatBound { count: usize },
+    #[error("anchor seal seats are not strictly ascending at seat {seat}")]
+    DuplicateOrUnsortedSeat { seat: u16 },
+    #[error("unknown or inactive seat {seat}")]
+    UnknownSeat { seat: u16 },
+    #[error("voter key mismatch at seat {seat}")]
+    VoterKeyMismatch { seat: u16 },
+    #[error("invalid Ed25519 signature on SSQRTFY1 anchor seal at seat {seat}")]
+    InvalidEd25519Sig { seat: u16 },
+    #[error("invalid QAx one-time hash signature at seat {seat}")]
+    InvalidQAxSig { seat: u16 },
+    #[error("roster lacks QAx public keys for seat {seat}")]
+    MissingQAxKey { seat: u16 },
+    #[error("QAx statement mismatch against anchor seal or pinned roster_or_qax_root")]
+    QAxStatementMismatch,
+    #[error("QAx certificate verification failed: {0:?}")]
+    QAxCert(qax::CertError),
+    #[error("insufficient raw unmasked stake: signed {signed_stake} of {active_stake} active (requires 2 * active < 3 * signed)")]
+    InsufficientStake { signed_stake: u64, active_stake: u64 },
+}
+
+/// What the seats seal of batch `seq` before any of its orders is opened: the bytes of its inputs, and what they are published under. Whoever has the bytes makes it, so nobody signs for inputs that it does
+/// not have.
+///
+/// Seats sign it in a domain of its own. An `ANCHOR (41)` on L1 has the number of an entry of L1's queue in this place, and a batch's number is none: under the vault's own name, whoever saw a seal could
+/// put it in that queue, or hold it against an honest seat beside one of an entry with the same number.
+pub fn batch_seal(instance: &[u8; 32], seq: u64, inputs: &[u8]) -> Result<AnchorSeal, String> {
+    let (zoda, _) = panzk_zkvm::solana_squared::batch::publish(inputs).map_err(|e| format!("the inputs of batch {seq}: {e:?}"))?;
+    Ok(AnchorSeal {
+        vault: HostKeccak256.keccak256_slices(&[b"SSQBATCH", instance]),
+        log_seq: seq,
+        inputs_root: HostKeccak256.keccak256(inputs),
+        zoda_da_root: HostKeccak256.keccak256(&zoda),
+    })
+}
+
+/// A quorum's signatures of a batch's inputs, by the wire.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SealWire {
+    /// `(seat, key, signature)`, the seats ascending.
+    pub signers: Vec<(u16, String, String)>,
+}
+
+impl SealWire {
+    pub fn of(seal: &WitnessSeal) -> Option<Self> {
+        let WitnessSeal::Ed25519 { signers, .. } = seal else { return None };
+        Some(SealWire { signers: signers.iter().map(|(s, k, sig)| (*s, hex::encode(k), hex::encode(sig))).collect() })
+    }
+
+    /// That more than two thirds of `roster` signed `seal`.
+    pub fn check(&self, seal: &AnchorSeal, roster: &AnchorRoster) -> Result<(), String> {
+        let signers = self.signers.iter().map(|(s, k, sig)| Ok((*s, crate::config::decode_hex_exact("a seat's key", k)?, crate::config::decode_hex_exact("a seat's signature", sig)?)));
+        let signers = signers.collect::<Result<Vec<_>, String>>()?;
+        let signed_stake = signers.iter().filter_map(|s| roster.seats.get(usize::from(s.0))).fold(0u64, |n, s| n.saturating_add(s.stake));
+        WitnessSeal::Ed25519 { signers, signed_stake, active_stake: roster.active_stake() }.verify(seal, roster).map_err(|e| e.to_string())
+    }
+}
+
+/// Convert a 32-byte digest into four little-endian `u64` words for [`RootPublicFrame`].
+pub fn bytes32_to_words4(b: &[u8; 32]) -> [u64; 4] {
+    core::array::from_fn(|i| u64::from_le_bytes(b[8 * i..8 * (i + 1)].try_into().expect("8 bytes")))
+}
+
+/// Convert four little-endian `u64` words from [`RootPublicFrame`] back into 32 bytes.
+pub fn words4_to_bytes32(w: &[u64; 4]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for (i, word) in w.iter().enumerate() {
+        out[8 * i..8 * (i + 1)].copy_from_slice(&word.to_le_bytes());
+    }
+    out
+}
+
+/// Incremental Nginx smooth weighted round-robin (SWRR) leader schedule over raw unmasked stakes.
+///
+/// Unlike Samasika lottery blocks, rollup micro-batch leaders carry `0` `146 kB` `SlotProof` bytes:
+/// stake proportionality is deterministic, burst-free (`[5, 1, 1]` interleaves `[0, 0, 1, 0, 2, 0, 0]`),
+/// and view-timeout failover (`view > 0`) strictly skips a stalled primary whenever at least two active
+/// seats exist.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SmoothWeightedSchedule {
+    stakes: Vec<u64>,
+    total_stake: i128,
+    active_count: usize,
+    window_base: u64,
+    step_in_window: u64,
+    current: Vec<i128>,
+    last_pick: Option<usize>,
+}
+
+impl SmoothWeightedSchedule {
+    pub fn new(stakes: Vec<u64>) -> Self {
+        let total_stake: i128 = stakes.iter().map(|&s| i128::from(s)).sum();
+        let active_count = stakes.iter().filter(|&&s| s > 0).count();
+        let n = stakes.len();
+        SmoothWeightedSchedule {
+            stakes,
+            total_stake,
+            active_count,
+            window_base: 0,
+            step_in_window: 0,
+            current: vec![0; n],
+            last_pick: None,
+        }
+    }
+
+    pub fn total_stake(&self) -> u64 {
+        u64::try_from(self.total_stake).unwrap_or(u64::MAX)
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.active_count
+    }
+
+    fn reset_window(&mut self, window_base: u64) {
+        self.window_base = window_base;
+        self.step_in_window = 0;
+        self.current.fill(0);
+        self.last_pick = None;
+    }
+
+    fn step_once_from(stakes: &[u64], total_stake: i128, current: &mut [i128], tie_offset: usize) -> Option<usize> {
+        if total_stake <= 0 || stakes.is_empty() {
+            return None;
+        }
+        let n = stakes.len();
+        let mut best: Option<(usize, i128)> = None;
+        for k in 0..n {
+            let idx = (k + tie_offset) % n;
+            let w = stakes[idx];
+            if w == 0 {
+                continue;
+            }
+            current[idx] += i128::from(w);
+            if best.is_none_or(|(_, bw)| current[idx] > bw) {
+                best = Some((idx, current[idx]));
+            }
+        }
+        let (winner, _) = best?;
+        current[winner] -= total_stake;
+        Some(winner)
+    }
+
+    /// Primary leader (`view == 0`) or failover leader (`view > 0`) for `log_seq`.
+    /// Advances in `O(N)` when `log_seq` increments sequentially, and bounds cold jumps by [`SWRR_WINDOW_STEPS`].
+    pub fn leader_at(&mut self, log_seq: u64, view: u32) -> Option<usize> {
+        if self.total_stake <= 0 || self.active_count == 0 {
+            return None;
+        }
+        let window_idx = log_seq / SWRR_WINDOW_STEPS;
+        let window_base = window_idx * SWRR_WINDOW_STEPS;
+        let target_in_window = log_seq % SWRR_WINDOW_STEPS;
+        let tie_offset = (window_idx as usize) % self.stakes.len().max(1);
+
+        if self.window_base != window_base
+            || self.step_in_window > target_in_window + 1
+            || (self.step_in_window == target_in_window + 1 && self.last_pick.is_none())
+        {
+            self.reset_window(window_base);
+        }
+        while self.step_in_window <= target_in_window {
+            self.last_pick = Self::step_once_from(&self.stakes, self.total_stake, &mut self.current, tie_offset);
+            self.step_in_window += 1;
+        }
+        let primary = self.last_pick?;
+        if view == 0 || self.active_count <= 1 {
+            return Some(primary);
+        }
+        // Failover (`view >= 1`): step a scratch copy of `current` forward until `view` turns excluding
+        // the stalled `primary` have been selected, guaranteeing `view = 1` lands on a distinct live seat.
+        let mut scratch = self.current.clone();
+        let mut remaining = view;
+        let mut fallback = primary;
+        // Upper bound ensures termination even under extreme stake skew.
+        let mut guard = 0usize;
+        let max_iters = (view as usize).saturating_mul(self.stakes.len().max(2)).saturating_add(64);
+        while remaining > 0 && guard < max_iters {
+            guard += 1;
+            if let Some(pick) = Self::step_once_from(&self.stakes, self.total_stake, &mut scratch, tie_offset) {
+                if pick != primary {
+                    fallback = pick;
+                    remaining -= 1;
+                }
+            }
+        }
+        if fallback == primary {
+            // Extreme skew (> 99.99% on primary): deterministically rotate across the remaining active seats.
+            let others: Vec<usize> = self
+                .stakes
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &s)| (s > 0 && i != primary).then_some(i))
+                .collect();
+            if !others.is_empty() {
+                fallback = others[((view as usize) - 1) % others.len()];
+            }
+        }
+        Some(fallback)
+    }
+}
+
+/// Stateless smooth-weighted leader lookup for `(log_seq, view)`.
+pub fn smooth_weighted_leader(stakes: &[u64], log_seq: u64, view: u32) -> Option<usize> {
+    let mut sched = SmoothWeightedSchedule::new(stakes.to_vec());
+    sched.leader_at(log_seq, view)
+}
+
+/// Active validator seat in the Alpenglow raw-stake Witness `Seal` table.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnchorSeat {
+    pub seat: u16,
+    /// Unmasked active stake (`0` if unbonded or convicted/slashed).
+    pub stake: u64,
+    pub voter_ed25519: [u8; 32],
+    /// Optional `QAx` epoch public key (`seed || root`) for `100..1,000+` PQ hash-vote rosters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qax_key: Option<Vec<u8>>,
+}
+
+/// Active epoch roster for `< 150 ms` micro-batch `ANCHOR` Witness `Seal`s.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnchorRoster {
+    pub seats: Vec<AnchorSeat>,
+}
+
+impl AnchorRoster {
+    pub fn from_ed25519_stakes(entries: impl IntoIterator<Item = ([u8; 32], u64)>) -> Self {
+        let seats = entries
+            .into_iter()
+            .enumerate()
+            .map(|(i, (voter_ed25519, stake))| AnchorSeat {
+                seat: i as u16,
+                stake,
+                voter_ed25519,
+                qax_key: None,
+            })
+            .collect();
+        AnchorRoster { seats }
+    }
+
+    pub fn active_stake(&self) -> u64 {
+        self.seats.iter().fold(0u64, |acc, s| acc.saturating_add(s.stake))
+    }
+
+    pub fn stakes(&self) -> Vec<u64> {
+        self.seats.iter().map(|s| s.stake).collect()
+    }
+
+    pub fn leader_for(&self, log_seq: u64, view: u32) -> Option<usize> {
+        smooth_weighted_leader(&self.stakes(), log_seq, view)
+    }
+
+    pub fn qax_roster(&self) -> Option<QAxRoster> {
+        let mut keys = Vec::with_capacity(self.seats.len());
+        let mut stakes = Vec::with_capacity(self.seats.len());
+        for s in &self.seats {
+            keys.push(s.qax_key.clone()?);
+            stakes.push(s.stake);
+        }
+        Some(QAxRoster { keys, stakes })
+    }
+
+    /// Canonical 32-byte `roster_or_qax_root` pinned in `V_ROSTER_OR_QAX_ROOT` and [`RootPublicFrame`]:
+    /// uses `dsig_agg::qax::Roster::commitment()` whenever `QAx` keys are present, and a domain-separated
+    /// Keccak-256 table commitment over `(seat, stake, voter_ed25519)` otherwise.
+    pub fn roster_or_qax_root(&self) -> [u8; 32] {
+        if let Some(qr) = self.qax_roster() {
+            return qr.commitment();
+        }
+        let mut buf = Vec::with_capacity(24 + self.seats.len() * 42);
+        buf.extend_from_slice(b"SSQROST1");
+        buf.extend_from_slice(&(self.seats.len() as u64).to_le_bytes());
+        for s in &self.seats {
+            buf.extend_from_slice(&s.seat.to_le_bytes());
+            buf.extend_from_slice(&s.stake.to_le_bytes());
+            buf.extend_from_slice(&s.voter_ed25519);
+        }
+        HostKeccak256.keccak256(&buf)
+    }
+}
+
+/// Individual validator Witness `Seal` vote on an `< 150 ms` `ANCHOR` micro-batch.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AnchorVote {
+    Ed25519 {
+        seat: u16,
+        voter_pk: [u8; 32],
+        #[serde(with = "sig64_hex")]
+        sig: [u8; 64],
+    },
+    QAx {
+        seat: u16,
+        sig: Vec<u8>,
+    },
+}
+
+mod sig64_hex {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(sig: &[u8; 64], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&hex::encode(sig))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<[u8; 64], D::Error> {
+        let hex_str = String::deserialize(d)?;
+        let raw = hex::decode(&hex_str).map_err(serde::de::Error::custom)?;
+        raw.try_into()
+            .map_err(|_| serde::de::Error::custom("expected 64-byte Ed25519 signature"))
+    }
+}
+
+impl AnchorVote {
+    pub fn seat(&self) -> u16 {
+        match self {
+            AnchorVote::Ed25519 { seat, .. } | AnchorVote::QAx { seat, .. } => *seat,
+        }
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        match self {
+            AnchorVote::Ed25519 { seat, voter_pk, sig } => {
+                let mut out = Vec::with_capacity(1 + 2 + 32 + 64);
+                out.push(0);
+                out.extend_from_slice(&seat.to_le_bytes());
+                out.extend_from_slice(voter_pk);
+                out.extend_from_slice(sig);
+                out
+            }
+            AnchorVote::QAx { seat, sig } => {
+                let mut out = Vec::with_capacity(1 + 2 + 4 + sig.len());
+                out.push(1);
+                out.extend_from_slice(&seat.to_le_bytes());
+                out.extend_from_slice(&(sig.len() as u32).to_le_bytes());
+                out.extend_from_slice(sig);
+                out
+            }
+        }
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Option<Self> {
+        let (&tag, rest) = b.split_first()?;
+        match tag {
+            0 => {
+                if rest.len() != 2 + 32 + 64 {
+                    return None;
+                }
+                let seat = u16::from_le_bytes(rest[0..2].try_into().ok()?);
+                let voter_pk: [u8; 32] = rest[2..34].try_into().ok()?;
+                let sig: [u8; 64] = rest[34..98].try_into().ok()?;
+                Some(AnchorVote::Ed25519 { seat, voter_pk, sig })
+            }
+            1 => {
+                if rest.len() < 6 {
+                    return None;
+                }
+                let seat = u16::from_le_bytes(rest[0..2].try_into().ok()?);
+                let len = u32::from_le_bytes(rest[2..6].try_into().ok()?) as usize;
+                if rest.len() != 6 + len {
+                    return None;
+                }
+                Some(AnchorVote::QAx { seat, sig: rest[6..].to_vec() })
+            }
+            _ => None,
+        }
+    }
+
+    /// Verify a single vote against `seal` and `roster`.
+    pub fn verify(&self, seal: &AnchorSeal, roster: &AnchorRoster, qax_params: Option<(Params, Kinds)>) -> Result<u64, AnchorError> {
+        let seat_idx = self.seat() as usize;
+        let entry = roster
+            .seats
+            .get(seat_idx)
+            .filter(|s| s.seat == self.seat() && s.stake > 0)
+            .ok_or(AnchorError::UnknownSeat { seat: self.seat() })?;
+        match self {
+            AnchorVote::Ed25519 { seat, voter_pk, sig } => {
+                if *voter_pk != entry.voter_ed25519 {
+                    return Err(AnchorError::VoterKeyMismatch { seat: *seat });
+                }
+                let vk = VerifyingKey::from_bytes(voter_pk).map_err(|_| AnchorError::InvalidEd25519Sig { seat: *seat })?;
+                let signature = Signature::from_bytes(sig);
+                vk.verify(&seal.to_bytes(), &signature)
+                    .map_err(|_| AnchorError::InvalidEd25519Sig { seat: *seat })?;
+                Ok(entry.stake)
+            }
+            AnchorVote::QAx { seat, sig } => {
+                let (params, kinds) = qax_params.ok_or(AnchorError::MissingQAxKey { seat: *seat })?;
+                let key = entry.qax_key.as_deref().ok_or(AnchorError::MissingQAxKey { seat: *seat })?;
+                let payload = qax_anchor_payload(seal);
+                let msg = qax::message(QAX_ANCHOR_KIND, seal.log_seq, &payload);
+                if !qax::verify(&params, &kinds, &msg, key, sig) {
+                    return Err(AnchorError::InvalidQAxSig { seat: *seat });
+                }
+                Ok(entry.stake)
+            }
+        }
+    }
+}
+
+/// Canonical 32-byte `QAx` payload binding `(vault, inputs_root, zoda_da_root)` at `slot = seal.log_seq`.
+pub fn qax_anchor_payload(seal: &AnchorSeal) -> [u8; 32] {
+    let pair = anchor_payload_digest(&HostKeccak256, &seal.inputs_root, &seal.zoda_da_root);
+    HostKeccak256.keccak256_slices(&[b"SSQQAXA1", &seal.vault, &pair])
+}
+
+/// Sign an Ed25519 `SSQRTFY1` Witness `Seal` vote strictly under `SignsOnce` (WAL-before-sign):
+/// the vote record is durably `fsync`ed to `wal` BEFORE any signature bytes return to the caller,
+/// and conflicting `(inputs_root, zoda_da_root)` pairs at `seal.log_seq` are refused.
+pub fn sign_anchor_ed25519_once(
+    wal: &mut Wal,
+    replay: &mut ReplayState,
+    signing_key: &SigningKey,
+    seat: u16,
+    seal: &AnchorSeal,
+) -> Result<AnchorVote, String> {
+    let voter_pk = signing_key.verifying_key().to_bytes();
+    let msg = seal.to_bytes();
+    let wire = wal.record_witness_seal_once(replay, seal.log_seq, seal.inputs_root, seal.zoda_da_root, || {
+        let sig = signing_key.sign(&msg).to_bytes();
+        Ok(AnchorVote::Ed25519 { seat, voter_pk, sig }.to_bytes())
+    })?;
+    AnchorVote::from_bytes(&wire).ok_or_else(|| "invalid persisted Ed25519 AnchorVote".to_string())
+}
+
+/// Sign a `QAx` one-time hash Witness `Seal` vote strictly under `SignsOnce` (WAL-before-sign).
+pub fn sign_anchor_qax_once(
+    wal: &mut Wal,
+    replay: &mut ReplayState,
+    kp: &qax::KeyPair,
+    root: &[u8],
+    path: &[Vec<u8>],
+    seat: u16,
+    seal: &AnchorSeal,
+    grind_bound: u64,
+) -> Result<Option<AnchorVote>, String> {
+    let payload = qax_anchor_payload(seal);
+    let Some(sig) = kp.sign_with_path(root, path, QAX_ANCHOR_KIND, seal.log_seq, &payload, grind_bound) else {
+        return Ok(None);
+    };
+    let candidate = AnchorVote::QAx { seat, sig }.to_bytes();
+    let wire = wal.record_witness_seal_once(replay, seal.log_seq, seal.inputs_root, seal.zoda_da_root, || Ok(candidate))?;
+    Ok(AnchorVote::from_bytes(&wire))
+}
+
+/// Certified `> 2/3` raw unmasked stake Witness `Seal` over an `< 150 ms` `ANCHOR` micro-batch:
+/// - `Ed25519`: `1..=27` Ed25519 `SSQRTFY1` signatures checked directly in 1 L1 `ANCHOR (41)` transaction.
+/// - `QAx`: `100..1,000+` post-quantum one-time hash votes aggregated into one [`CertificateProof`]
+///   verified against `roster_or_qax_root` with `0` L1 signature bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WitnessSeal {
+    Ed25519 {
+        /// `(seat, voter_pk, sig)` in strictly ascending `seat` order.
+        signers: Vec<(u16, [u8; 32], [u8; 64])>,
+        signed_stake: u64,
+        active_stake: u64,
+    },
+    QAx {
+        stmt: CertStatement,
+        proof: CertificateProof,
+        signed_stake: u64,
+        active_stake: u64,
+    },
+}
+
+impl WitnessSeal {
+    /// Assemble an Ed25519 Witness `Seal` (`<= 27` seats) once `> 2/3` raw unmasked stake (`2 * active < 3 * signed`) has voted.
+    pub fn assemble_ed25519(seal: &AnchorSeal, roster: &AnchorRoster, votes: &[AnchorVote]) -> Result<Self, AnchorError> {
+        let active_stake = roster.active_stake();
+        if active_stake == 0 {
+            return Err(AnchorError::EmptyRoster);
+        }
+        let mut by_seat: std::collections::BTreeMap<u16, ([u8; 32], [u8; 64], u64)> = std::collections::BTreeMap::new();
+        for v in votes {
+            if let AnchorVote::Ed25519 { seat, voter_pk, sig } = v {
+                if by_seat.contains_key(seat) {
+                    continue;
+                }
+                let stake = v.verify(seal, roster, None)?;
+                by_seat.insert(*seat, (*voter_pk, *sig, stake));
+            }
+        }
+        // If more than 27 seats voted on a <= 27-quorum network, select top-stake seats first, then sort by seat.
+        let mut ranked: Vec<(u16, [u8; 32], [u8; 64], u64)> = by_seat
+            .into_iter()
+            .map(|(seat, (pk, sig, stake))| (seat, pk, sig, stake))
+            .collect();
+        if ranked.len() > MAX_L1_ANCHOR_SEATS {
+            ranked.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| a.0.cmp(&b.0)));
+            ranked.truncate(MAX_L1_ANCHOR_SEATS);
+            ranked.sort_by_key(|x| x.0);
+        }
+        let signed_stake: u64 = ranked.iter().fold(0u64, |acc, x| acc.saturating_add(x.3));
+        if !quorum(signed_stake, active_stake) {
+            return Err(AnchorError::InsufficientStake { signed_stake, active_stake });
+        }
+        if ranked.is_empty() || ranked.len() > MAX_L1_ANCHOR_SEATS {
+            return Err(AnchorError::Ed25519SeatBound { count: ranked.len() });
+        }
+        let signers = ranked.into_iter().map(|(s, pk, sig, _)| (s, pk, sig)).collect();
+        Ok(WitnessSeal::Ed25519 {
+            signers,
+            signed_stake,
+            active_stake,
+        })
+    }
+
+    /// Assemble and prove a succinct `QAx` Witness `Seal` (`100..1,000+` PQ seats, `0` L1 signature bytes)
+    /// once `> 2/3` raw unmasked stake (`2 * active < 3 * signed`) has voted.
+    pub fn assemble_qax(
+        seal: &AnchorSeal,
+        roster: &AnchorRoster,
+        params: Params,
+        kinds: Kinds,
+        votes: &[AnchorVote],
+    ) -> Result<Self, AnchorError> {
+        let active_stake = roster.active_stake();
+        if active_stake == 0 {
+            return Err(AnchorError::EmptyRoster);
+        }
+        let qr = roster.qax_roster().ok_or(AnchorError::MissingQAxKey { seat: 0 })?;
+        let raw_votes: Vec<(usize, Vec<u8>)> = votes
+            .iter()
+            .filter_map(|v| match v {
+                AnchorVote::QAx { seat, sig } => Some((*seat as usize, sig.clone())),
+                AnchorVote::Ed25519 { .. } => None,
+            })
+            .collect();
+        let payload = qax_anchor_payload(seal);
+        // `num = 2, den = 3` in `qax::collect` checks `2 * total <= 3 * signed`; we additionally enforce
+        // strict `quorum(signed_stake, active_stake)` (`2 * total < 3 * signed`).
+        let (stmt, sigs) = qax::collect(params, kinds, &qr, seal.log_seq, QAX_ANCHOR_KIND, &payload, &raw_votes, 2, 3)
+            .map_err(AnchorError::QAxCert)?;
+        let (signed_u128, _) = qr.tally(&stmt.bits);
+        let signed_stake = u64::try_from(signed_u128).unwrap_or(u64::MAX);
+        if !quorum(signed_stake, active_stake) {
+            return Err(AnchorError::InsufficientStake { signed_stake, active_stake });
+        }
+        let proof = qax::prove_certificate(&stmt, &qr, &sigs, BinTarget::Common128, Destination::Chain)
+            .map_err(AnchorError::QAxCert)?;
+        Ok(WitnessSeal::QAx {
+            stmt,
+            proof,
+            signed_stake,
+            active_stake,
+        })
+    }
+
+    pub fn signed_stake(&self) -> u64 {
+        match self {
+            WitnessSeal::Ed25519 { signed_stake, .. } | WitnessSeal::QAx { signed_stake, .. } => *signed_stake,
+        }
+    }
+
+    pub fn active_stake(&self) -> u64 {
+        match self {
+            WitnessSeal::Ed25519 { active_stake, .. } | WitnessSeal::QAx { active_stake, .. } => *active_stake,
+        }
+    }
+
+    /// Verify a Witness `Seal` against `seal` and `roster`, enforcing `> 2/3` raw unmasked stake
+    /// (`2 * active_stake < 3 * signed_stake`).
+    pub fn verify(&self, seal: &AnchorSeal, roster: &AnchorRoster) -> Result<(), AnchorError> {
+        let active = roster.active_stake();
+        if active == 0 {
+            return Err(AnchorError::EmptyRoster);
+        }
+        match self {
+            WitnessSeal::Ed25519 { signers, signed_stake, active_stake } => {
+                if *active_stake != active {
+                    return Err(AnchorError::InsufficientStake { signed_stake: *signed_stake, active_stake: active });
+                }
+                if signers.is_empty() || signers.len() > MAX_L1_ANCHOR_SEATS {
+                    return Err(AnchorError::Ed25519SeatBound { count: signers.len() });
+                }
+                let msg = seal.to_bytes();
+                let mut prev_seat: Option<u16> = None;
+                let mut tallied = 0u64;
+                for &(seat, voter_pk, sig) in signers {
+                    if prev_seat.is_some_and(|p| seat <= p) {
+                        return Err(AnchorError::DuplicateOrUnsortedSeat { seat });
+                    }
+                    prev_seat = Some(seat);
+                    let entry = roster
+                        .seats
+                        .get(seat as usize)
+                        .filter(|s| s.seat == seat && s.stake > 0)
+                        .ok_or(AnchorError::UnknownSeat { seat })?;
+                    if entry.voter_ed25519 != voter_pk {
+                        return Err(AnchorError::VoterKeyMismatch { seat });
+                    }
+                    let vk = VerifyingKey::from_bytes(&voter_pk).map_err(|_| AnchorError::InvalidEd25519Sig { seat })?;
+                    vk.verify(&msg, &Signature::from_bytes(&sig))
+                        .map_err(|_| AnchorError::InvalidEd25519Sig { seat })?;
+                    tallied = tallied.saturating_add(entry.stake);
+                }
+                if tallied != *signed_stake || !quorum(tallied, active) {
+                    return Err(AnchorError::InsufficientStake { signed_stake: tallied, active_stake: active });
+                }
+                Ok(())
+            }
+            WitnessSeal::QAx { stmt, proof, signed_stake, active_stake } => {
+                if *active_stake != active {
+                    return Err(AnchorError::InsufficientStake { signed_stake: *signed_stake, active_stake: active });
+                }
+                let qr = roster.qax_roster().ok_or(AnchorError::MissingQAxKey { seat: 0 })?;
+                if stmt.slot != seal.log_seq
+                    || stmt.kind != QAX_ANCHOR_KIND
+                    || stmt.payload.as_slice() != qax_anchor_payload(seal)
+                    || stmt.roster != qr.commitment()
+                {
+                    return Err(AnchorError::QAxStatementMismatch);
+                }
+                let (tallied_u128, _) = qr.tally(&stmt.bits);
+                let tallied = u64::try_from(tallied_u128).unwrap_or(u64::MAX);
+                if tallied != *signed_stake || !quorum(tallied, active) {
+                    return Err(AnchorError::InsufficientStake { signed_stake: tallied, active_stake: active });
+                }
+                qax::verify_certificate(stmt, &qr, proof, BinTarget::Common128, Destination::Chain)
+                    .map_err(AnchorError::QAxCert)?;
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Self-proving `DoubleSeal` equivocation evidence for `SLASH (40)` / `SHARE (69)`.
+/// Can never convict an honest validator running `SignsOnce` ([`sign_anchor_ed25519_once`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DoubleSealEvidence {
+    pub voter_pk: [u8; 32],
+    pub first_msg: [u8; ANCHOR_SEAL_BYTES],
+    pub first_sig: [u8; 64],
+    pub second_msg: [u8; ANCHOR_SEAL_BYTES],
+    pub second_sig: [u8; 64],
+}
+
+impl DoubleSealEvidence {
+    pub fn extract(
+        voter_pk: [u8; 32],
+        first: (&AnchorSeal, &[u8; 64]),
+        second: (&AnchorSeal, &[u8; 64]),
+    ) -> Option<Self> {
+        let first_msg = first.0.to_bytes();
+        let second_msg = second.0.to_bytes();
+        if !conflicts_double_seal(&first_msg, &second_msg) {
+            return None;
+        }
+        let vk = VerifyingKey::from_bytes(&voter_pk).ok()?;
+        vk.verify(&first_msg, &Signature::from_bytes(first.1)).ok()?;
+        vk.verify(&second_msg, &Signature::from_bytes(second.1)).ok()?;
+        Some(DoubleSealEvidence {
+            voter_pk,
+            first_msg,
+            first_sig: *first.1,
+            second_msg,
+            second_sig: *second.1,
+        })
+    }
+}
+
+/// Running unified `fall`-free log `inputs_chain` tracker binding every consumed L1 entry
+/// (`DEPOSIT = 33`, `POST = 80`, `SEAL = 84`) and `< 150 ms` `ANCHOR = 41` `(inputs_root, zoda_da_root)`
+/// micro-batch straight into [`RootPublicFrame`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnifiedInputsChain {
+    pub chain: [u8; 32],
+    pub next_log_seq: u64,
+}
+
+impl UnifiedInputsChain {
+    pub const fn genesis() -> Self {
+        UnifiedInputsChain {
+            chain: [0u8; 32],
+            next_log_seq: 0,
+        }
+    }
+
+    pub const fn from_cursor(chain: [u8; 32], next_log_seq: u64) -> Self {
+        UnifiedInputsChain { chain, next_log_seq }
+    }
+
+    /// Append a `DEPOSIT (33)` value entry at `next_log_seq`.
+    pub fn append_deposit(&mut self, amount: u64, to: &[u8; 50]) -> [u8; 32] {
+        self.chain = deposit_link(&HostKeccak256, &self.chain, self.next_log_seq, amount, to, KIND_VALUE, &[0u8; 32]);
+        self.next_log_seq = self.next_log_seq.saturating_add(1);
+        self.chain
+    }
+
+    /// Append a `POST (80)` cleartext L1 message/call entry at `next_log_seq`.
+    pub fn append_post(&mut self, amount: u64, to: &[u8; 50], kind: u64, msg_digest: &[u8; 32]) -> [u8; 32] {
+        self.chain = deposit_link(&HostKeccak256, &self.chain, self.next_log_seq, amount, to, kind, msg_digest);
+        self.next_log_seq = self.next_log_seq.saturating_add(1);
+        self.chain
+    }
+
+    /// Append a single-tx `SEAL (84)` (`2.1–2.4 kB` silent GGM envelope or Hint-MLWE flow commitment) at `next_log_seq`.
+    pub fn append_seal(&mut self, amount: u64, sender: &[u8; 32], back: &[u8; 32], commitment: &[u8; 32]) -> [u8; 32] {
+        self.chain = seal_log_link(&HostKeccak256, &self.chain, self.next_log_seq, amount, sender, back, commitment);
+        self.next_log_seq = self.next_log_seq.saturating_add(1);
+        self.chain
+    }
+
+    /// Append an `< 150 ms` `ANCHOR (41)` micro-batch `(inputs_root, zoda_da_root)` at `next_log_seq`.
+    pub fn append_anchor(&mut self, inputs_root: &[u8; 32], zoda_da_root: &[u8; 32]) -> [u8; 32] {
+        self.chain = anchor_log_link(&HostKeccak256, &self.chain, self.next_log_seq, inputs_root, zoda_da_root);
+        self.next_log_seq = self.next_log_seq.saturating_add(1);
+        self.chain
+    }
+
+    pub fn words(&self) -> [u64; 4] {
+        bytes32_to_words4(&self.chain)
+    }
+
+    /// Bind this `inputs_chain` into the locked 5-digest [`RootPublicFrame`].
+    pub fn into_root_public_frame(
+        &self,
+        pre_root: &[u8; 32],
+        post_root: &[u8; 32],
+        exits_root: &[u8; 32],
+        exits_total: u64,
+        exits_count: u64,
+        roster_or_qax_root: &[u8; 32],
+    ) -> RootPublicFrame {
+        RootPublicFrame {
+            pre_root: bytes32_to_words4(pre_root),
+            post_root: bytes32_to_words4(post_root),
+            inputs_chain: self.words(),
+            exits_root: bytes32_to_words4(exits_root),
+            exits_total,
+            exits_count,
+            roster_or_qax_root: bytes32_to_words4(roster_or_qax_root),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn swrr_interleaves_smoothly_and_failover_skips_stalled_primary() {
+        let stakes = vec![500, 100, 100];
+        let mut sched = SmoothWeightedSchedule::new(stakes.clone());
+        let picks: Vec<usize> = (0..7).map(|seq| sched.leader_at(seq, 0).unwrap()).collect();
+        // Classic smooth weighted round-robin: 5:1:1 without 5-slot bursts.
+        assert_eq!(picks, vec![0, 0, 1, 0, 2, 0, 0]);
+        for seq in 0..14 {
+            let p0 = smooth_weighted_leader(&stakes, seq, 0).unwrap();
+            let p1 = smooth_weighted_leader(&stakes, seq, 1).unwrap();
+            assert_ne!(p0, p1, "view=1 failover must never stay stuck on a crashed primary");
+        }
+        // Extreme stake skew (99% on seat 0) still fails over to seat 1 / seat 2 on view >= 1.
+        let skewed = vec![99_000_000, 500_000, 500_000];
+        assert_eq!(smooth_weighted_leader(&skewed, 0, 0), Some(0));
+        assert_ne!(smooth_weighted_leader(&skewed, 0, 1), Some(0));
+    }
+
+    #[test]
+    fn ed25519_witness_seal_signs_once_quorum_and_double_seal_detection() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys: Vec<SigningKey> = (1..=4u8).map(|i| SigningKey::from_bytes(&[i; 32])).collect();
+        let roster = AnchorRoster::from_ed25519_stakes(
+            keys.iter().map(|k| (k.verifying_key().to_bytes(), 25)),
+        );
+        let seal_a = AnchorSeal {
+            vault: [7; 32],
+            log_seq: 11,
+            inputs_root: [1; 32],
+            zoda_da_root: [2; 32],
+        };
+        let seal_b = AnchorSeal {
+            zoda_da_root: [3; 32],
+            ..seal_a
+        };
+
+        let mut wals: Vec<(Wal, ReplayState)> = (0..4)
+            .map(|i| Wal::open(dir.path().join(format!("v{i}.wal"))).unwrap()).map(|(w, r)| (w, ReplayState::from_records(&r)))
+            .collect();
+
+        let mut sign = |i: usize, seal: &AnchorSeal| {
+            let (wal, said) = &mut wals[i];
+            sign_anchor_ed25519_once(wal, said, &keys[i], i as u16, seal)
+        };
+
+        // 2 of 4 equal seats = 50/100 <= 2/3 -> rejected!
+        let v0 = sign(0, &seal_a).unwrap();
+        let v1 = sign(1, &seal_a).unwrap();
+        assert!(matches!(
+            WitnessSeal::assemble_ed25519(&seal_a, &roster, &[v0.clone(), v1.clone()]),
+            Err(AnchorError::InsufficientStake { signed_stake: 50, active_stake: 100 })
+        ));
+
+        // Idempotent replay on identical seal succeeds, conflicting seal at same log_seq is refused!
+        let v0_replay = sign(0, &seal_a).unwrap();
+        assert_eq!(v0, v0_replay);
+        let conflict_err = sign(0, &seal_b).unwrap_err();
+        assert!(conflict_err.contains("SignsOnce"), "unexpected error: {conflict_err}");
+
+        // 3 of 4 equal seats = 75/100 > 2/3 (200 < 225) -> accepted!
+        let v2 = sign(2, &seal_a).unwrap();
+        let cert = WitnessSeal::assemble_ed25519(&seal_a, &roster, &[v2, v0, v1]).unwrap();
+        assert_eq!(cert.signed_stake(), 75);
+        cert.verify(&seal_a, &roster).unwrap();
+
+        // If a dishonest node bypasses WAL and signs both seal_a and seal_b, DoubleSealEvidence extracts proof.
+        let sig_a = keys[3].sign(&seal_a.to_bytes()).to_bytes();
+        let sig_b = keys[3].sign(&seal_b.to_bytes()).to_bytes();
+        assert!(DoubleSealEvidence::extract(keys[3].verifying_key().to_bytes(), (&seal_a, &sig_a), (&seal_a, &sig_a)).is_none());
+        assert!(DoubleSealEvidence::extract(keys[3].verifying_key().to_bytes(), (&seal_a, &sig_a), (&seal_b, &sig_b)).is_some());
+    }
+
+    /// What the seats sign of a batch is nothing that L1's program or a slash goes by, whatever the numbers; and whoever has other inputs signs something else.
+    #[test]
+    fn a_batch_s_seal_is_no_anchor_of_l1() {
+        let keys: Vec<SigningKey> = (1..=4u8).map(|i| SigningKey::from_bytes(&[i; 32])).collect();
+        let roster = AnchorRoster::from_ed25519_stakes(keys.iter().map(|k| (k.verifying_key().to_bytes(), 1)));
+        let (vault, inputs) = ([7; 32], b"what batch 5 takes in");
+        let seal = batch_seal(&vault, 5, inputs).unwrap();
+        let sign = |s: &AnchorSeal, i: usize| AnchorVote::Ed25519 { seat: i as u16, voter_pk: keys[i].verifying_key().to_bytes(), sig: keys[i].sign(&s.to_bytes()).to_bytes() };
+        let cert = |n: usize| WitnessSeal::assemble_ed25519(&seal, &roster, &(0..n).map(|i| sign(&seal, i)).collect::<Vec<_>>());
+        assert!(cert(2).is_err());
+        let wire = SealWire::of(&cert(3).unwrap()).unwrap();
+        wire.check(&seal, &roster).unwrap();
+        for other in [batch_seal(&vault, 6, inputs), batch_seal(&vault, 5, b"other inputs"), batch_seal(&[8; 32], 5, inputs)] {
+            assert!(wire.check(&other.unwrap(), &roster).is_err());
+        }
+        // An entry of L1's queue with the same number and the same roots.
+        let entry = AnchorSeal { vault, ..seal };
+        assert!(wire.check(&entry, &roster).is_err());
+        let signed = |s: &AnchorSeal| (*s, keys[0].sign(&s.to_bytes()).to_bytes());
+        let (a, b) = (signed(&seal), signed(&AnchorSeal { inputs_root: [9; 32], ..entry }));
+        assert!(DoubleSealEvidence::extract(keys[0].verifying_key().to_bytes(), (&a.0, &a.1), (&b.0, &b.1)).is_none());
+    }
+
+    #[test]
+    fn qax_witness_seal_verifies_hundred_plus_pq_seats_with_zero_l1_sigs() {
+        let params = Params {
+            epoch_slots: 1024,
+            height: 4,
+            ..qax::tiny()
+        };
+        let kinds = Kinds { zero_bit: 0 };
+        let seat_count = 100usize;
+        let dir = tempfile::tempdir().unwrap();
+
+        let mut kps = Vec::with_capacity(seat_count);
+        let mut trees = Vec::with_capacity(seat_count);
+        let mut seats = Vec::with_capacity(seat_count);
+        for i in 0..seat_count {
+            let mut sk = vec![0u8; params.n];
+            let mut seed = vec![0u8; params.n];
+            sk[0..2].copy_from_slice(&(i as u16 + 1).to_le_bytes());
+            seed[0..2].copy_from_slice(&(i as u16 + 501).to_le_bytes());
+            let kp = qax::KeyPair { params, kinds, sk, seed };
+            let (pub_key, tree) = kp.key_and_tree();
+            seats.push(AnchorSeat {
+                seat: i as u16,
+                stake: 10,
+                voter_ed25519: [i as u8; 32],
+                qax_key: Some(pub_key),
+            });
+            kps.push(kp);
+            trees.push(tree);
+        }
+        let roster = AnchorRoster { seats };
+        let seal = AnchorSeal {
+            vault: [9; 32],
+            log_seq: 3,
+            inputs_root: [4; 32],
+            zoda_da_root: [5; 32],
+        };
+        let leaf = params.leaf_of(seal.log_seq, u64::from(QAX_ANCHOR_KIND));
+        // 67 of 100 seats = 670 / 1000 > 2/3 (2000 < 2010).
+        let mut votes = Vec::with_capacity(67);
+        for i in 0..67 {
+            let (mut wal, records) = Wal::open(dir.path().join(format!("qax_{i}.wal"))).unwrap();
+            let mut replay = ReplayState::from_records(&records);
+            let qk = roster.seats[i].qax_key.as_ref().unwrap();
+            let root = &qk[params.n..];
+            let path = qax::KeyPair::path_of(&trees[i], leaf);
+            let vote = sign_anchor_qax_once(&mut wal, &mut replay, &kps[i], root, &path, i as u16, &seal, QAX_DEFAULT_GRIND_BOUND)
+                .unwrap()
+                .expect("grind finds target-sum digest");
+            votes.push(vote);
+        }
+        let cert = WitnessSeal::assemble_qax(&seal, &roster, params, kinds, &votes).unwrap();
+        cert.verify(&seal, &roster).unwrap();
+
+        // Unified inputs_chain binds straight into RootPublicFrame alongside roster_or_qax_root.
+        let mut chain = UnifiedInputsChain::genesis();
+        chain.append_anchor(&seal.inputs_root, &seal.zoda_da_root);
+        let frame = chain.into_root_public_frame(&[1; 32], &[2; 32], &[3; 32], 500, 1, &roster.roster_or_qax_root());
+        assert_eq!(words4_to_bytes32(&frame.inputs_chain), chain.chain);
+        assert_eq!(words4_to_bytes32(&frame.roster_or_qax_root), roster.roster_or_qax_root());
+    }
+}

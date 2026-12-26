@@ -4,7 +4,7 @@
 use dreggference_wire::pool5::{POOL5_QUAD_DEPTH, SparsePool5Tree};
 use panzk_zkvm::pool5_joinsplit_poi::{BadDepositGapTree, CleanAssociationTree};
 use panzk_zkvm::solana_squared::credentials::{Credential, admission_for_spend, claim_subject, vote_subject};
-use panzk_zkvm::solana_squared::shielded_note::{Spending, swap_binding};
+use panzk_zkvm::solana_squared::shielded_note::Spending;
 use panzk_zkvm::uniform_blind_vc::vc_hold;
 
 use super::*;
@@ -38,7 +38,7 @@ impl Network {
         sequencer.faucet = Some(load_ed25519_signing_key(made.keys_dir.join("faucet.key")).unwrap());
         let state = DeskState::genesis(&member, &made.manifest).unwrap();
         let config = crate::config::RoleConfig::load(&made.sequencer).unwrap().credentials.unwrap();
-        Network { t: Two { sequencer, member, state, records: vec![] }, office: Office::open(&config, TODAY).unwrap(), config, _dir: dir }
+        Network { t: Two::new(sequencer, member, state), office: Office::open(&config, TODAY).unwrap(), config, _dir: dir }
     }
 
     fn doors(&self) -> &Doors {
@@ -177,10 +177,10 @@ fn admission(n: &Network, who: &Trader, c: &Credential, seed: u8) -> Result<Stri
     assert_eq!((clean.root(), bad.root()), (holder::hash(&told["clean_root"]), holder::hash(&told["bad_gap_root"])));
     let mut tree = SparsePool5Tree::new(POOL5_QUAD_DEPTH).unwrap();
     n.t.state.leaves.iter().for_each(|cm| drop(tree.insert(*cm).unwrap()));
-    let (owned, made, until, proved) = who.last.as_ref().unwrap();
-    let (scope, pool) = (holder::hash(&told["scope"]), n.t.member.pool.as_ref().unwrap());
+    let (owned, made, _until, proved) = who.last.as_ref().unwrap();
+    let scope = holder::hash(&told["scope"]);
     let at = n.t.state.leaves.iter().position(|l| *l == owned.note.commitment()).unwrap();
-    let spending = Spending::new(scope, swap_binding(&scope, &pool.shielded.digest(), *until), owned, at.try_into().unwrap(), &tree, *made, 0).unwrap();
+    let spending = Spending::new(scope, who.binding, owned, at.try_into().unwrap(), &tree, *made, 0).unwrap();
     assert_eq!(spending.root, holder::hash(&told["anchor"]));
     let a = admission_for_spend(&policy(&n.told(), "pool"), c, num(&n.told()["era"]), &spending, *proved, Some((&clean, &bad)), [seed; 32])?;
     Ok(hex::encode(a.to_bytes().unwrap()))
@@ -213,14 +213,17 @@ fn a_gated_pool_trades_in_nobodys_batch_without_an_admission() {
     let good = with(&bare, &admission(&n, &who[0], &alice, 1).unwrap());
     // Bob is of another region, and Alice's admission is for her own spend.
     let abroad = with(&bare, &admission(&n, &who[0], &bob, 2).unwrap());
-    let (hers, _) = who[1].offer(&n.t, false, SOL, 1, until);
-    let MempoolAction::ShieldedSwap { admission_hex: Some(a), .. } = &good else { unreachable!() };
-    let a = n.t.batch(&[], vec![bare.clone(), abroad, with(&hers, a), with(&bare, "00"), good], &[]);
+    let (hers, _) = who[1].offer(&n.t, true, 200_000_000, 0, until);
+    let sale = with(&hers, &admission(&n, &who[1], &alice, 3).unwrap());
+    let MempoolAction::FlowCurveOrder { admission_hex: Some(a), .. } = &good else { unreachable!() };
+    let all_of = [bare.clone(), abroad, with(&hers, a), with(&bare, "00"), good.clone(), sale.clone()];
+    // The seats open the sum of the two that are admitted.
+    let a = n.t.batch(&[], all_of.into(), &[]);
     refused(&a.results[0], "only with a credential's admission");
     refused(&a.results[1], "attribute 1");
     refused(&a.results[2], "does not hold here");
     refused(&a.results[3], "not an admission");
-    assert!(a.results[4].as_ref().unwrap()["paid"].is_string());
+    assert!(a.results[4..].iter().all(|r| r.as_ref().unwrap()["money"].is_string()), "{:?}", a.results);
     let all = |n: &Network| (0..n.t.state.leaves.len() as u64).collect::<Vec<_>>();
     let traded = all(&n);
     assert!(traded.len() > 4 && clean(&n) == traded, "what an admitted trade makes is clean");

@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use dreggference_wire::pool5::{POOL5_QUAD_DEPTH, SparsePool5Tree, pool5_pk_prf};
+use dreggference_wire::pool5::{DrgPool5Note, POOL5_QUAD_DEPTH, SparsePool5Tree, pool5_pk_prf};
 use dsig_realcrypto::mlkem_diversified::{Address as Payee, Wallet};
 use dsig_solana_wire::samasika::Preconf;
 use dsig_solana_wire::bridge_vault::{self as bridge, HEADER_BYTES, Header, cert_message};
@@ -32,8 +32,11 @@ use panzk_zkvm::solana_squared::operator::signed_by;
 use panzk_zkvm::solana_squared::private_l3::{self, Pays};
 use panzk_zkvm::solana_squared::routed_nullifiers::ObliviousSync;
 use panzk_zkvm::solana_squared::self_upgrade::{Candidates, Treasury, interface};
-use panzk_zkvm::solana_squared::shielded_amm::{self as amm, Buy, NoteRecord, Offer, Opening, Owned, Spending};
-use panzk_zkvm::solana_squared::shielded_note::{exit_binding, exit_notes, intent_notes, swap_binding};
+use panzk_zkvm::solana_squared::shielded_amm::{self as amm, Buy, NoteRecord, Opening, Owned, Spending};
+use panzk_zkvm::solana_squared::flow_curve::{FlowEpochKey, FlowOrderSpec, FlowSide, encrypt_flow_limit_order};
+use panzk_zkvm::solana_squared::flow_keeper::{FlowLadder, FlowPayee, KeeperFillCap};
+use panzk_zkvm::solana_squared::shielded_note::{exit_binding, exit_notes, flow_order_binding};
+use panzk_zkvm::solana_squared::slot_encrypt::{Setup, SingleUseTicketColumn, TicketSlab, seal_single_use_ticket, verify_all_ticket_columns};
 use panzk_zkvm::solana_squared::step::claims::{Claim, ClaimBundle, consent_digest, key_of, vk_of};
 use panzk_zkvm::solana_squared::step::l1_claims::escape_message;
 use panzk_zkvm::solana_squared::step::settle::{LightProof, Opening as AccountOpening, Settled, light_verify};
@@ -724,7 +727,7 @@ impl Notes {
         for l in state["of"]["leaves"].as_array().unwrap() {
             tree.insert(unhex(l).try_into().unwrap()).unwrap();
         }
-        let mine = state["of"]["records"].as_array().unwrap().iter().filter_map(|r| {
+        let mine = state["of"]["records"].as_array().unwrap().iter().flat_map(|r| {
             let fields: std::collections::BTreeSet<&str> = r.as_object().unwrap().keys().map(String::as_str).collect();
             assert_eq!(fields.into_iter().collect::<Vec<_>>(), ["body", "ciphertext", "commitment", "leafIndex", "sealed"], "the wallet reads no other fields");
             let of = NoteRecord {
@@ -732,10 +735,11 @@ impl Notes {
                 body: unhex(&r["body"]).try_into().unwrap(),
                 cm: unhex(&r["commitment"]).try_into().unwrap(),
             };
-            Some((num(&r["leafIndex"]) as u32, match r["sealed"].as_str() {
-                None => of.open(&self.wallet, &self.sk)?,
-                Some(s) => of.open_swap(&self.wallet, &self.sk, &hex::decode(s).unwrap().try_into().unwrap(), [NATIVE, num(&state["of"]["asset"])])?.0,
-            }))
+            let at = num(&r["leafIndex"]) as u32;
+            match r["sealed"].as_str() {
+                None => of.open(&self.wallet, &self.sk).into_iter().collect::<Vec<_>>(),
+                Some(s) => of.open_payout(&self.wallet, &self.sk, &hex::decode(s).unwrap(), [NATIVE, num(&state["of"]["asset"])]),
+            }.into_iter().map(move |o| (at, o)).collect::<Vec<_>>()
         });
         (mine.collect(), tree)
     }
@@ -780,7 +784,86 @@ fn trades_in_the_open(n: &Net, alice: &SigningKey) {
 
 }
 
-/// The wallet's way, at the gateway: two notes from the faucet, a swap of one of them, and an exit.
+/// An order of the flow curve as a wallet makes it, by what `/network` says: the body of `/swap`, and what comes back of the note.
+#[allow(clippy::too_many_arguments)]
+fn order(n: &Net, network: &Value, w: &Notes, state: &Value, (at, note): &(u32, Owned), tree: &SparsePool5Tree, side: FlowSide, give: u64, limit_tick: u8, payees: [u8; 2]) -> (Value, DrgPool5Note) {
+    let env = PoolEnv::of(n.m()).unwrap().expect("a pool");
+    let (flow, scope, venue) = (&network["flow"], amm::scope(&n.inst, &env.notes), amm::flow_venue(&env.shielded));
+    let ladder = FlowLadder { base: num(&flow["base"]), step: num(&flow["step"]), size: num(&flow["size"]) };
+    let key = FlowEpochKey::from_bytes(&unhex(&flow["epochKey"])).unwrap();
+    let gives = if side == FlowSide::Sell { env.amm.asset } else { NATIVE };
+    let [to, back] = payees.map(|i| w.payee(i));
+    let collateral_per_lot = ladder.collateral(side, limit_tick).unwrap();
+    let spec = FlowOrderSpec { side, lot_qty: give / collateral_per_lot, limit_tick };
+    let (paid, mut payout) = amm::pay_to(&to, gives, give, &[payees[0]; 32]).unwrap();
+    let payee = FlowPayee { money_owner: paid.owner_root, goods_owner: paid.owner_root, salt: paid.salt };
+    let cap = KeeperFillCap { venue_id: venue, spec, collateral_per_lot, amount: give, owner: paid.owner_root, salt: [payees[0] ^ 0x33; 24], to: payee };
+    let escrow = cap.escrow(&amm::note_asset(NATIVE), &amm::note_asset(env.amm.asset));
+    payout.cm = escrow.commitment();
+    let (left, change) = amm::pay_to(&back, gives, note.note.amount - give, &[payees[1]; 32]).unwrap();
+    let mut salt = left.salt;
+    salt[0] ^= 1;
+    let none = DrgPool5Note::standard(left.asset_id, 0, left.owner_root, salt);
+    let ct = encrypt_flow_limit_order(&key, venue, spec, collateral_per_lot, escrow, payee, &[payees[0] ^ 0x55; 32]).unwrap().0.to_bytes();
+    let last = num(&state["slot"]) + 40;
+    let spend = Spending::new(scope, flow_order_binding(&scope, &venue, last, &ct), note, *at, tree, [escrow, left, none], 0).unwrap().prove_for(n.m().bin_profile(), [payees[0]; 32], false).unwrap();
+    let body = json!({
+        "venueId": hex::encode(venue), "until": last.to_string(), "spend": hex::encode(spend.to_bytes()), "flowCiphertext": hex::encode(ct),
+        "payout": record(&payout), "change": record(&change), "keeperCap": hex::encode(cap.to_bytes()),
+    });
+    (body, left)
+}
+
+/// Two wallets cross at the gateway: the first order waits, for nobody opens the sum of one, and the second clears both.
+fn orders_cross_by_their_sum(n: &Net, network: &Value, w: &Notes, state: &impl Fn() -> Value) {
+    let usd = PoolEnv::of(n.m()).unwrap().expect("a pool").amm.asset;
+    let sk = [0x43; 32];
+    let other = Notes { sk, wallet: Wallet::from_seed(&[0x94; 32], &pool5_pk_prf(&sk)) };
+    n.post("/faucet", &json!({ "address": hex::encode(other.payee(1).0) })).unwrap();
+    let s = state();
+    let of = |w: &Notes, asset: u64| {
+        let (mine, tree) = w.find(&s);
+        (mine.into_iter().find(|m| m.1.note.asset_id == amm::note_asset(asset)).expect("the faucet's note"), tree)
+    };
+    let ((buys, tree), (sells, _)) = (of(w, NATIVE), of(&other, usd));
+    let t = Instant::now();
+    let (buy, left) = order(n, network, w, &s, &buys, &tree, FlowSide::Buy, 1_000_000_000, 80, [2, 3]);
+    println!("an order of the flow curve: the owner makes and proves it in {:.2?}, {} bytes", t.elapsed(), buy.to_string().len());
+    let (sell, _) = order(n, network, &other, &s, &sells, &tree, FlowSide::Sell, 200_000_000, 50, [2, 3]);
+    let mut bent = buy.clone();
+    bent["until"] = json!((num(&buy["until"]) + 1).to_string());
+    println!("  refused: an order that is good for longer than was proved: {}", n.post("/swap", &bent).unwrap_err());
+    assert_eq!(n.post("/swap", &buy).unwrap()["waits"], true);
+    let t = Instant::now();
+    let sold = n.post("/swap", &sell).unwrap();
+    println!("  two orders cleared, proved and certified in {:.2?}; the members sealed and opened their batch's inputs in {} ms, by a clock that ticks every 50", t.elapsed(), n.status()["inputs"]["last_ms"]);
+    assert_eq!(state()["cleared"]["filled"].as_u64(), Some(2));
+    println!("  refused: the same note again: {}", n.post("/swap", &buy).unwrap_err());
+    let s = state();
+    let has = |w: &Notes, asset: u64| w.find(&s).0.into_iter().filter(|m| m.1.note.asset_id == amm::note_asset(asset) && m.1.note.amount > 0).map(|m| m.1.note.commitment()).collect::<Vec<_>>();
+    assert!(has(w, NATIVE).contains(&left.commitment()), "the change is found");
+    // One buys and the other sells, and each finds its payment by scanning.
+    assert!(has(w, usd).len() > 1 && has(&other, NATIVE).iter().any(|c| hex::encode(c) == text(&sold["money"])));
+}
+
+/// A ticket and an envelope under it, by HTTP: the slab is the one that `/network` names, and what holds nothing is opened and says so.
+fn an_envelope_is_opened(n: &Net, network: &Value) {
+    let v = ask("GET", &format!("{}/ggm/ticket", n.gateway), None).unwrap();
+    let (s, at) = (&v["slab"], |x: &Value| x.as_u64().unwrap() as u32);
+    let roots: Vec<[u8; 32]> = s["roots"].as_array().unwrap().iter().map(|r| unhex(r).try_into().unwrap()).collect();
+    let slab = TicketSlab { seed: unhex(&s["seed"]).try_into().unwrap(), epoch: num(&s["epoch"]), slab_id: at(&s["slab"]), tickets: at(&s["tickets"]), threshold: at(&s["threshold"]), roots };
+    assert_eq!(hex::encode(slab.digest()), text(&network["tickets"]));
+    let (setup, ticket) = (Setup::new_single_use(slab.seed, slab.roots.len()).unwrap(), at(&v["ticket"]));
+    let column = |c: &Value| SingleUseTicketColumn { member: at(&c["member"]) as usize, slab_id: slab.slab_id, ticket_j: ticket, u_bytes: unhex(&c["key"]), path: unhex(&c["path"]).as_chunks::<32>().0.to_vec() };
+    let columns: Vec<_> = v["columns"].as_array().unwrap().iter().map(column).collect();
+    let keys = verify_all_ticket_columns(&setup, slab.epoch, slab.slab_id, ticket, slab.tickets, &slab.roots, &columns).unwrap();
+    let (e, _) = seal_single_use_ticket(&setup, slab.epoch, slab.slab_id, ticket, slab.threshold as usize, &keys, None, b"", &[0x71; 32]).unwrap();
+    let act = json!({ "kind": "sealed_gg_envelope", "envelope_wire_hex": hex::encode(e.to_bytes()) });
+    assert!(n.post("/submit", &act).unwrap_err().contains("holds nothing"));
+    assert!(n.post("/submit", &act).unwrap_err().contains("was used"));
+}
+
+/// The wallet's way, at the gateway: two notes from the faucet, an order that crosses another's where the network takes such orders, and an exit.
 fn notes_trade_and_leave(n: &Net) {
     let env = PoolEnv::of(n.m()).unwrap().expect("a pool");
     let (usd, l1) = (env.amm.asset, env.shielded.on_l1());
@@ -798,38 +881,19 @@ fn notes_trade_and_leave(n: &Net) {
     light::verify(&n.m().handoff().unwrap().to_bytes(), &unhex(&s["light"])).unwrap();
 
     let (inst_scope, profile) = (amm::scope(&n.inst, &env.notes), n.m().bin_profile());
-    let (at, note) = mine[0];
     let give = 1_000_000_000u64;
     let pays = num(&n.post("/quote", &json!({ "sell": false, "amount": give.to_string() })).unwrap()["pays"]);
     assert_eq!(num(&n.post("/quote", &json!({ "sell": false, "amount": give })).unwrap()["pays"]), pays, "a number is as good as a string");
-    let (to, change_to) = (w.payee(2), w.payee(3));
-    let (blank, payout) = amm::pay_to(&to, usd, 0, &[0xa1; 32]).unwrap();
-    let left = note.note.amount - give;
-    let (change_note, change) = amm::pay_to(&change_to, NATIVE, left, &[0xa2; 32]).unwrap();
-    let offer = Offer { sell: false, amount: give, least: pays / 100 * 99, owner: to.owner_root(), salt_in: [0x21; 24], salt_out: blank.salt };
-    let last = num(&s["slot"]) + 20;
-    let made = intent_notes(usd, &note, &offer, (change_to.owner_root(), change_note.salt)).unwrap();
-    let t = Instant::now();
-    let spend = Spending::new(inst_scope, swap_binding(&inst_scope, &env.shielded.digest(), last), &note, at, &tree, made, 0).unwrap().prove_for(profile, [0x31; 32], l1).unwrap();
-    println!("a shielded swap: the owner proves its spend in {:.2?}, {} bytes", t.elapsed(), spend.to_bytes().len());
-    let request = |least: u64| {
-        json!({
-            "offer": { "sell": false, "amount": give.to_string(), "least": least.to_string(), "owner": hex::encode(offer.owner),
-                "saltIn": hex::encode(offer.salt_in), "saltOut": hex::encode(offer.salt_out) },
-            "until": last.to_string(), "spend": hex::encode(spend.to_bytes()), "payout": record(&payout), "change": record(&change),
-        })
-    };
-    println!("  refused: a swap with another limit than was proved: {}", n.post("/swap", &request(offer.least - 1)).unwrap_err());
-    let done = n.post("/swap", &request(offer.least)).unwrap();
-    assert_eq!((num(&done["paid"]), num(&done["left"])), (pays, 0));
-    let c = &state()["cleared"];
-    assert_eq!((c["filled"].as_u64(), num(&c["amount"]), c["passed"].as_array().map(Vec::len)), (Some(1), give - 5_000, Some(0)));
-    println!("  refused: the same note again: {}", n.post("/swap", &request(offer.least)).unwrap_err());
-    let (mine, _) = w.find(&state());
-    let bought = mine.iter().find(|m| hex::encode(m.1.note.commitment()) == text(&done["commitment"])).expect("the payout is found by scanning");
-    assert_eq!((bought.1.note.amount, bought.1.note.asset_id), (pays, amm::note_asset(usd)));
+    // L1 has no way yet to be shown how a flow curve's orders are paid, so a network whose vault follows the notes takes none.
+    assert_eq!(network["flow"].is_null(), l1);
+    if !l1 {
+        orders_cross_by_their_sum(n, &network, &w, &state);
+    }
+    if !network["tickets"].is_null() {
+        an_envelope_is_opened(n, &network);
+    }
 
-    // The change leaves for an address on L1.
+    // The largest note that it has not spent leaves for an address on L1: the change of its order, or the faucet's.
     let s = state();
     // A wallet that has read some of the lists asks for the rest, and what it has with it is the whole.
     let rest = ask("GET", &format!("{}/state?leaves=1&spent=2&records=1", n.gateway), None).unwrap();
@@ -837,7 +901,7 @@ fn notes_trade_and_leave(n: &Net) {
         assert_eq!(rest["of"][list].as_array().unwrap()[..], s["of"][list].as_array().unwrap()[had..], "{list}");
     }
     let (mine, tree) = w.find(&s);
-    let (at, note) = *mine.iter().find(|m| m.1.note.commitment() == change_note.commitment()).expect("the change is found");
+    let (at, note) = *mine.iter().rfind(|m| m.1.note.asset_id == amm::note_asset(NATIVE) && m.1.note.amount > 40_000_000).expect("a note to spend");
     let (home, lamports, fee) = (addr(&user(71)), 30_000_000u64, 5_000u64);
     let left = note.note.amount - lamports - fee;
     let (rest, change) = amm::pay_to(&w.payee(4), NATIVE, left, &[0xa3; 32]).unwrap();
@@ -1107,7 +1171,7 @@ fn members_sign_only_what_they_locked(n: &Net, events: &Events, t: &Treasury, c:
         let v = n.see();
         (v.slot_at(v.slot - 1)? > pre.tip.slot).then_some(())
     });
-    let public = PublicPart { slot: pre.tip.slot + 1, inbox: pre.ledger.inbox, deposits: vec![], items: vec![action.into()], prices: [1, 1, 1_000], tables: vec![], keys: vec![], seats: vec![] };
+    let public = PublicPart { slot: pre.tip.slot + 1, inbox: pre.ledger.inbox, deposits: vec![], items: vec![action.into()], prices: [1, 1, 1_000], ..PublicPart::default() };
 
     // Four members lock it in two votes.
     let prev = events.find("the lock before", |e| match e {
@@ -1165,6 +1229,8 @@ fn members_sign_only_what_they_locked(n: &Net, events: &Events, t: &Treasury, c:
             ticket_keys: vec![],
             releases: vec![],
             slot_part_hex: None,
+            seal: None,
+            tickets_hex: vec![],
             after_hex: hex::encode(After::of(after, m.whole_every).0.to_bytes()),
         },
     };

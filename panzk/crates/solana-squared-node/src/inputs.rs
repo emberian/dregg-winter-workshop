@@ -1,0 +1,99 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! What a quorum seals of a batch before anything in it is opened, and what may be opened of it then.
+//!
+//! The sequencer shows every member the batch's inputs ([`PublicPart::inputs`]): all that it takes in, and of that which orders of the flow curve are summed ([`PublicPart::flow_items`]) and which
+//! tickets' envelopes are opened ([`PublicPart::open_tickets`]). A member reads them itself ([`Inputs::read`]), adds the orders up itself, and signs what it read. When more than two thirds have signed
+//! ([`crate::anchor`]) each gives its share of that sum and its keys of those tickets. It is asked for nothing else, so a sequencer cannot have the seats open one order under the name of a sum.
+//!
+//! A sum of one order is that order, so one is never summed alone ([`LEAST_ORDERS`]); and no order is in two sums, for the difference of two that it alone is not in both of is the order too. An order
+//! whose sum was opened and which was not paid leaves the window: its owner has its note, and sends another.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use dsig_solana_wire::finality::AnchorSeal;
+use panzk_zkvm::solana_squared::flow_curve::{FlowBatchAggregate, FlowOrderCiphertext, try_sum_flow_batch};
+use panzk_zkvm::solana_squared::shielded_amm::{Hash, flow_venue};
+use panzk_zkvm::solana_squared::slot_encrypt::SingleUseTicketEnvelope;
+
+use crate::anchor::{AnchorRoster, batch_seal};
+use crate::book::{Env, PublicPart, intent_of};
+use crate::tickets::{Opening, Tickets};
+use crate::wire::{MempoolAction, Sequencing};
+
+/// Orders of the flow curve that are opened together, at the least.
+pub const LEAST_ORDERS: usize = 2;
+
+/// A batch's inputs, read.
+#[derive(Clone, Debug)]
+pub struct Inputs {
+    pub seal: AnchorSeal,
+    /// The sum of the orders that are to be summed, and the escrow note of each.
+    pub sum: Option<FlowBatchAggregate>,
+    pub orders: Vec<Hash>,
+    /// The envelopes that are to be opened, in the order of their tickets in the inputs.
+    pub envelopes: Vec<SingleUseTicketEnvelope>,
+}
+
+/// The sum of the orders that `p` names, and their escrow notes.
+pub fn sum_of(env: &Env, p: &PublicPart) -> Result<Option<(FlowBatchAggregate, Vec<Hash>)>, String> {
+    if p.flow_items.is_empty() {
+        return Ok(None);
+    }
+    if p.flow_items.len() < LEAST_ORDERS || !p.flow_items.is_sorted_by(|a, b| a < b) {
+        return Err("a sum of one order, or of one twice".into());
+    }
+    let venue = flow_venue(&env.pool.as_ref().ok_or("no shielded account")?.shielded);
+    let one = |i: &u32| {
+        let a = &p.items.get(*i as usize).ok_or("an order that is not in the batch")?.action;
+        let MempoolAction::FlowCurveOrder { flow_ciphertext_wire_hex: x, .. } = a else { return Err("something else than an order in the sum".to_string()) };
+        let c = FlowOrderCiphertext::from_bytes(&hex::decode(x).map_err(|e| e.to_string())?).map_err(|e| format!("an order's ciphertext: {e:?}"))?;
+        let note = intent_of(a).filter(|n| *n == c.escrow_note_cm && c.venue_id == venue).ok_or("a ciphertext of another order")?;
+        Ok((c, note))
+    };
+    let (all, notes): (Vec<_>, Vec<_>) = p.flow_items.iter().map(one).collect::<Result<Vec<_>, _>>()?.into_iter().unzip();
+    if notes.iter().collect::<BTreeSet<_>>().len() != notes.len() {
+        return Err("a sum with one order twice".into());
+    }
+    Ok(Some((try_sum_flow_batch(venue, &all).map_err(|e| format!("the orders' sum: {e:?}"))?, notes)))
+}
+
+impl Inputs {
+    /// Read the inputs of batch `seq` from the bytes that are signed.
+    pub fn read(env: &Env, tickets: Option<&Tickets>, seq: u64, bytes: &[u8]) -> Result<Self, String> {
+        let p = PublicPart::from_bytes(bytes)?;
+        if p.inputs() != bytes {
+            return Err("not a batch's inputs, or something of them is opened already".into());
+        }
+        let (sum, orders) = sum_of(env, &p)?.map_or((None, vec![]), |(s, o)| (Some(s), o));
+        let mut under: BTreeMap<u32, SingleUseTicketEnvelope> = BTreeMap::new();
+        if let Some(t) = tickets {
+            // Of two under one ticket the first counts. The other is never opened, though the keys that open the first open it as well: who sends it has a ticket that is another's.
+            p.envelopes()?.into_iter().filter(|e| t.names(e)).for_each(|e| drop(under.entry(e.ticket_j).or_insert(e)));
+        }
+        let envelopes = p.open_tickets.iter().map(|j| under.remove(j).ok_or_else(|| format!("no envelope under ticket {j}, or one that is opened twice"))).collect::<Result<_, _>>()?;
+        Ok(Inputs { seal: batch_seal(&env.instance, seq, bytes)?, sum, orders, envelopes })
+    }
+}
+
+/// Whoever signs a batch's header sees first that what the batch says it opened is what the seats opened, of inputs that a quorum sealed. The sum of its orders it makes again with the batch.
+pub fn check_opened(env: &Env, tickets: Option<&Tickets>, roster: &AnchorRoster, seq: u64, p: &PublicPart, how: &Sequencing) -> Result<(), String> {
+    if p.flow_shares_hex.is_empty() && p.opened_ggm_hex.is_empty() {
+        return Ok(());
+    }
+    let of = Inputs::read(env, tickets, seq, &p.inputs())?;
+    how.seal.as_ref().ok_or("a batch that opened what nobody sealed")?.check(&of.seal, roster)?;
+    if p.opened_ggm_hex.is_empty() && how.tickets_hex.is_empty() {
+        return Ok(());
+    }
+    let t = tickets.ok_or("envelopes in a network without tickets")?;
+    if [p.opened_ggm_hex.len(), how.tickets_hex.len()] != [of.envelopes.len(); 2] {
+        return Err("not an opening for each envelope".into());
+    }
+    for ((e, by), says) in of.envelopes.iter().zip(&how.tickets_hex).zip(&p.opened_ggm_hex) {
+        let by = hex::decode(by).ok().and_then(|b| Opening::from_bytes(&b)).ok_or("not what opens an envelope")?;
+        if hex::encode(t.open(e, &by)?.unwrap_or_default()) != says.to_ascii_lowercase() {
+            return Err(format!("the envelope of ticket {} holds something else", e.ticket_j));
+        }
+    }
+    Ok(())
+}

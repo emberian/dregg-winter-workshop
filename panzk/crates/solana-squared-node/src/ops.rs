@@ -633,6 +633,20 @@ fn wal_lines(all: &[WalRecord], each: bool) -> Vec<String> {
         WalRecord::LedgerBase { seq, whole, .. } => ("base", format!("the state before batch {seq}: {} bytes in a file", whole.bytes)),
         WalRecord::LedgerStep { seq, script, .. } => ("step", format!("batch {seq}, by a script of {} bytes", script.len())),
         WalRecord::CommitteeFloor { seq, .. } => ("floor", format!("nothing is said of the batches before {seq} any more")),
+        WalRecord::WitnessAnchorSeal { log_seq, inputs_root, zoda_da_root, .. } => (
+            "anchor",
+            format!("log {log_seq}: inputs {}, da {}", hex::encode(inputs_root), hex::encode(zoda_da_root)),
+        ),
+        WalRecord::FlowShareRelease { log_seq, venue_id, batch_digest, .. } => (
+            "flow-share",
+            format!("log {log_seq}, venue {}: {}", hex::encode(venue_id), hex::encode(batch_digest)),
+        ),
+        WalRecord::GgmTicketRelease { log_seq, batch_digest, .. } => (
+            "ggm-key",
+            format!("log {log_seq}: {}", hex::encode(batch_digest)),
+        ),
+        WalRecord::FlowOrdersOpened { orders } => ("flow-opened", format!("{} orders", orders.len())),
+        WalRecord::GgmTicketsUsed { runs } => ("ggm-used", format!("{} tickets", runs.iter().map(|r| u64::from(r.2.saturating_sub(r.1)) + 1).sum::<u64>())),
     };
     if each {
         return all.iter().enumerate().map(|(i, r)| { let (kind, what) = line(r); format!("{i:>6} {kind:<10} {what}") }).collect();

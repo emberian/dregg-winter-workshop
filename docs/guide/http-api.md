@@ -47,6 +47,7 @@ What a node answers. A wallet asks a light client, which answers reads itself an
 | `GET /ready` | no | 200 or 503 with why |
 | `GET /metrics` | no | Prometheus |
 | `GET /slot-keys` | yes | The members' keys of slot encryption for the next batch, each with its path to its root; the roots themselves (`sealers`), whose digest `/network` has; the prices and the slot. An error while a batch is with the committee |
+| `GET /ggm/ticket` | yes | A ticket that is given to nobody else and used once: `{slab, ticket, columns}`. `slab` says whom an envelope is sealed to, and `/network` has its digest as `tickets`, which is `null` on a network without them; `columns` has every member's key of the ticket with its path to that member's root in the slab. A slab has 4,096 tickets, and there is no other yet |
 | `GET /ticket-keys?seq=&round=&ticket=` | no | The members' keys of one ticket |
 | `GET /ws` | yes | A WebSocket of [events](#events) |
 | `POST /quote` | yes | `{sell, amount}` to `{pays}`: what the pool would pay now |
@@ -103,7 +104,7 @@ One JSON object a message, by its `event`:
 | `POST /faucet` | yes | Test lamports or notes for an address |
 | `POST /faucet/stake` | yes | The least bond of the network's test token, for `{"to": <a Solana address in hex>}` that has a token account for it: once. None on a network of many producers, whose stakes vote |
 | `GET`, `POST /pay/<account>/<lamports>` | yes | A transaction request of [Solana Pay](https://github.com/solana-foundation/pay/blob/main/typescript/packages/solana-pay/spec/SPEC.md): a wallet that scans `solana:https://<host>/node/pay/…` posts `{account}` and has the deposit to sign, in base 64. The faucet's process answers it, and `GET /faucet` says `pay` where it does |
-| `POST /swap` | yes | A shielded offer. Answers when its batch is certified, or `{waits, until, met}` when no batch filled it yet. `met` is true where the pool alone would have paid its limit and the node found no one price for the whole batch |
+| `POST /swap` | yes | An encrypted order for the shielded pool. The committee opens the sum of a batch's orders and never one of them, so an order waits until there is another: `{waits: true, until, met: false}`. When its batch clears the answer has both notes that it was paid, `{money, goods, clearing_tick, price, size}`. `{waits: false, met: false}`: the sum was opened and no price served both sides. No order is in two sums, so offer it anew; its note is not spent |
 | `POST /exit` | yes | A shielded exit to Solana |
 | `POST /renew` | yes | All of a shielded note into a new one of its owner: `{spend, kept}`, where `kept` is the new note's record. Takes back an offer of the note |
 | `POST /improve` | yes | A `bounty_improve` action, with its certificate of about a megabyte |
@@ -143,12 +144,13 @@ The body of `/submit` is JSON with a `kind`. The type is `MempoolAction` in `pan
 | `bounty_create`, `bounty_pay` | no | |
 | `treasury_create`, `treasury_pay`, `treasury_upgrade` | no | A treasury under a floor. No command sends these: they are for a client that you write |
 | `submit_blind_order` | yes | `lane_hex`, `order_wire_hex`: a sealed order, made with what `/slot-keys` says. It holds a `transfer_or_exit`, or an order of the hall |
+| `sealed_gg_envelope` | yes | `envelope_wire_hex`: something that nobody reads before more than two thirds of the committee have signed the inputs of the batch it is in, sealed with a ticket from `/ggm/ticket`. The answer comes when that batch is certified: `{opened, ticket_j}`, or why what it holds did not run |
 | `reserve_blind_ticket` | no | A ticket for an order that is sealed to one |
 | `settle_child` | at `/improve` | `child`, `message_hex`, `signatures_hex`: a message of this ledger that sends accounts down or takes them up; `arrivals`, `calls`: the data of those that go down, and the child's own messages; `batch_hex`: the proof. Anybody may send it |
 | `settle_below` | at `/improve` | A batch of a ledger inside this one: `account`, `number`, `entries`, `acts`, `with`, `at`, `fee`, `proof_hex`. `solana-squared ledger serve` makes it, and `solana-squared-node/src/below.rs` says what each is |
 | `private_l3_settle` | no | A batch of a private child ledger. No command sends this |
 | `across_instances` | no | One step of an exchange between ledgers that do not know each other |
-| `shielded_faucet`, `shielded_swap`, `shielded_exit`, `shielded_renew` | no | What `/faucet`, `/swap`, `/exit` and `/renew` make |
+| `shielded_faucet`, `flow_curve_order`, `shielded_exit`, `shielded_renew` | no | What `/faucet`, `/swap`, `/exit` and `/renew` make |
 
 An exit is a `transfer_or_exit` with `exit_recipient_hex` and no `to`. To pay an address that has no account yet, give `to_new_vk` and `to_new_commitment`, and the account is made first.
 

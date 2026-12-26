@@ -116,9 +116,7 @@ impl Net {
             deposits: entries.iter().map(|e| hex::encode(e.to_bytes())).collect(),
             items: d.items().to_vec(),
             prices: [1, 1, 1_000],
-            keys: vec![],
-            seats: vec![],
-            tables: vec![],
+            ..PublicPart::default()
         };
         let a = assemble(&mut self.sequencer, &self.state, &public, sealed, true).unwrap();
         let b = assemble(&mut self.member, &self.state, &PublicPart::from_bytes(&public.to_bytes()).unwrap(), sealed, false).unwrap();

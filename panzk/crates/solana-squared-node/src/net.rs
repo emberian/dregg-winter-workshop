@@ -612,24 +612,22 @@ impl From<WalletRecord> for ShieldedRecordWire {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct WalletOffer {
-    sell: bool,
-    amount: Num,
-    least: Num,
-    owner: String,
-    salt_in: String,
-    salt_out: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SwapRequest {
-    offer: WalletOffer,
+struct FlowSwapRequest {
+    #[serde(default)]
+    venue_id: String,
     until: Num,
     spend: String,
+    #[serde(alias = "flow_ciphertext")]
+    flow_ciphertext: String,
     payout: WalletRecord,
     #[serde(default)]
     change: Option<WalletRecord>,
+    #[serde(default, alias = "keeper_cap")]
+    keeper_cap: Option<String>,
+    /// Wallets say what they encrypted to. Nothing goes by it: the network's key is the manifest's.
+    #[allow(dead_code)]
+    #[serde(default, alias = "epoch_key")]
+    epoch_key: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -701,18 +699,15 @@ fn parse<'a, T: Deserialize<'a>>(b: &'a [u8]) -> Result<T, String> {
     serde_json::from_slice(b).map_err(|e| format!("the request: {e}"))
 }
 
-fn swap_action(r: SwapRequest) -> MempoolAction {
-    MempoolAction::ShieldedSwap {
-        sell: r.offer.sell,
-        amount: r.offer.amount.0,
-        least: r.offer.least.0,
-        owner_hex: r.offer.owner,
-        salt_in_hex: r.offer.salt_in,
-        salt_out_hex: r.offer.salt_out,
+fn swap_action(r: FlowSwapRequest) -> MempoolAction {
+    MempoolAction::FlowCurveOrder {
+        venue_id_hex: r.venue_id,
         until: r.until.0,
         spend_wire_hex: r.spend,
+        flow_ciphertext_wire_hex: r.flow_ciphertext,
         payout: r.payout.into(),
         change: r.change.map(Into::into),
+        keeper_cap_hex: r.keeper_cap,
         admission_hex: None,
     }
 }
@@ -1373,6 +1368,12 @@ impl Server {
                     reply(status, b, true)
                 }
                 "/slot-keys" => self.asked(RpcRequest::GetSlotColumns).await,
+                // The same: each member's key is checked against the root that the wallet pinned.
+                "/ggm/ticket" if self.gateway() => {
+                    let (status, b) = self.forward(Method::GET, "/ggm/ticket", Vec::new()).await;
+                    reply(status, b, true)
+                }
+                "/ggm/ticket" => self.asked(RpcRequest::GetTicket).await,
                 "/ticket-keys" => {
                     let read = || Ok::<_, String>((query_num(q, "seq")?, query_num(q, "round")?, query_num(q, "ticket")?));
                     match read() {

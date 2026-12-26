@@ -41,7 +41,7 @@ fn an_account_goes_into_a_child_and_comes_home_without_its_operator() {
     let chain = member.solana.clone().unwrap();
     let c = member.child(0).unwrap();
     let there = address_of(&c.key);
-    let mut t = Two { sequencer, member, state, records: vec![] };
+    let mut t = Two::new(sequencer, member, state);
     let (alice, bob) = (SigningKey::from_bytes(&[0x61; 32]), SigningKey::from_bytes(&[0x62; 32]));
     let (hers, his) = (alice.verifying_key().to_bytes(), bob.verifying_key().to_bytes());
     let counted = |n: u64| [&hers[..], &n.to_le_bytes()].concat();

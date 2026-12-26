@@ -20,6 +20,7 @@
 
 pub mod again;
 pub mod agent;
+pub mod anchor;
 pub mod book;
 pub mod agile;
 pub mod bounty;
@@ -43,6 +44,8 @@ pub mod front;
 pub mod handover;
 pub mod health;
 pub mod holder;
+pub mod honest_cores;
+pub mod inputs;
 pub mod journey;
 pub mod keystore;
 pub mod l1;
@@ -65,6 +68,7 @@ pub mod seats;
 pub mod slots;
 pub mod studio_desk;
 pub mod terms;
+pub mod tickets;
 pub mod till;
 pub mod vault_program;
 pub mod wal;

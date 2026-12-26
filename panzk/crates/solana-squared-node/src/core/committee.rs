@@ -12,10 +12,11 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use dsig_solana_wire::keccak::HostKeccak256;
-use dsig_solana_wire::bridge_vault::Handoff;
+use dsig_solana_wire::bridge_vault::{Handoff, anchor_payload_digest};
 use ed25519_dalek::{Signer as _, SigningKey};
 use panzk_zkvm::checked;
 use panzk_zkvm::solana_squared::blind_seq::{Ballot, BlindBatch, Member, Phase, StandSnapshot};
+use panzk_zkvm::solana_squared::flow_curve::FlowSeatSecret;
 use panzk_zkvm::solana_squared::slot_encrypt::Secret;
 use panzk_zkvm::solana_squared::step::Root;
 
@@ -25,14 +26,18 @@ use super::{
     keep, lane_of_hex, send, unhex, why,
 };
 use crate::again::After;
+use crate::anchor::{SealWire, sign_anchor_ed25519_once};
 use crate::book::{PublicPart, assemble};
 use crate::config::{RoleConfig, load_secret_32};
 use crate::durable::forget;
 use crate::handover::{self, Above, Closed};
+use crate::inputs::{Inputs, check_opened};
 use crate::l1_shown::Shown;
 use crate::terms::{KeyJob, MadeKeys, secret_file};
 use crate::slots;
+use crate::tickets::{self, Keys};
 use crate::wire::{
+    BinWriter,
     Sequencing, decode_availability, decode_blind_batch, decode_blind_cert, decode_settled_step_batch, decode_ticket_key, decode_ticket_release, encode_blind_cert, encode_registration, encode_ticket_key,
     encode_ticket_release, encode_vote,
 };
@@ -58,6 +63,10 @@ pub(super) struct Seat {
     said: ReplayState,
     /// Releases made and not yet in the log.
     unwritten: BTreeMap<u64, WalRecord>,
+    /// The same of tickets' keys, by the batch: the seal they were made for, and the keys. Making them took them out of `tickets`.
+    tickets_unwritten: BTreeMap<u64, ([u8; 32], Vec<u8>)>,
+    /// The inputs that it signed, of the last batches: what it opens is of these, and nobody else says what it is.
+    sealed: BTreeMap<u64, Inputs>,
     locked: BTreeMap<u64, Locked>,
     /// What shows L1 the claims of the batches it signed and has not seen published. It checked them, so it takes nobody else's.
     shows: BTreeMap<u64, Shown>,
@@ -66,6 +75,9 @@ pub(super) struct Seat {
     over: bool,
     /// The secrets of its seats of slot encryption, by pair. They are taken when their keys are made, and those are written before they are sent.
     slots: Vec<Vec<Secret>>,
+    /// Its keys of the tickets that are used once, and its share of the key that orders of the flow curve are encrypted to.
+    tickets: Option<Keys>,
+    flow: Option<FlowSeatSecret>,
     /// Votes it was asked for where there are many producers: another block may still come that everybody takes.
     calls: Vec<Call>,
     /// The number and the time of its last prevote there.
@@ -141,8 +153,8 @@ impl Seat {
         c.advance(&state)?;
         let closed = c.terms.is_some().then(|| Closed::open(&c.dir)).transpose()?;
         let mut seat = Seat {
-            index, members: BTreeMap::new(), first_secret, closed, over: false, making: None, told_ms: 0, forgot: 0, key, said, unwritten: BTreeMap::new(), locked: BTreeMap::new(),
-            shows: BTreeMap::new(), follows: Follower::default(), slots: vec![], calls: vec![], voted: None, tip: None, asked_ms: 0, ballots: 0,
+            index, members: BTreeMap::new(), first_secret, closed, over: false, making: None, told_ms: 0, forgot: 0, key, said, unwritten: BTreeMap::new(), tickets_unwritten: BTreeMap::new(), sealed: BTreeMap::new(), locked: BTreeMap::new(),
+            shows: BTreeMap::new(), follows: Follower::default(), slots: vec![], tickets: None, flow: None, calls: vec![], voted: None, tip: None, asked_ms: 0, ballots: 0,
         };
         // The keys of the epoch it was in are made before it says anything. An epoch that it closed has no secret any more.
         let now = c.com.roster.epoch;
@@ -157,7 +169,24 @@ impl Seat {
         }
         // They are of the first epoch and made of its secret, which is gone once the member has closed that epoch, whatever batch its last checkpoint is of.
         if let Some(s) = c.slots.as_ref().filter(|_| seat.first_secret.exists()) {
-            seat.slots = s.secrets(index, &load_secret_32(&seat.first_secret)?)?;
+            let master_seed = load_secret_32(&seat.first_secret)?;
+            seat.slots = s.secrets(index, &master_seed)?;
+        }
+        if seat.first_secret.exists() && first {
+            if let Some(t) = &c.tickets {
+                seat.tickets = Some(Keys::open(t, &c.env.roster, index, &load_secret_32(&seat.first_secret)?, &seat.said.ggm_used)?);
+            }
+            // It is for the first epoch, as they are, and beside that epoch's secret.
+            if let (Some(f), Some(key)) = (&cfg.flow_secret_file, c.env.pool.as_ref().and_then(|p| p.flow_key.as_ref())) {
+                let mut b = std::fs::read(f).map_err(|e| format!("{}: {e}", f.display()))?;
+                let of = FlowSeatSecret::from_bytes(&b);
+                b.fill(0);
+                let of = of.map_err(|e| format!("{}: {e:?}", f.display()))?;
+                if u32::from(of.seat) != index || !of.is_of(key) {
+                    return Err(format!("{}: not this member's share of the network's flow key", f.display()));
+                }
+                seat.flow = Some(of);
+            }
         }
         let (said, slots) = (&seat.said, &mut seat.slots);
         slots.iter_mut().take(said.committee_floor.1 as usize).for_each(Vec::clear);
@@ -295,6 +324,9 @@ impl Seat {
         self.members.clear();
         self.slots.clear();
         self.unwritten.clear();
+        (self.tickets, self.flow) = (None, None);
+        self.tickets_unwritten.clear();
+        self.sealed.clear();
         // Until the disk has it, it is tried again. The member may have signed for another committee, which L1 did not take.
         if closed.next(&now, None)?.is_none() {
             closed.close(&now, &next, None)?;
@@ -453,6 +485,8 @@ impl Seat {
         wal.append(&floor).map_err(|e| e.to_string())?;
         self.said.apply(&floor);
         self.unwritten = self.unwritten.split_off(&to);
+        self.tickets_unwritten = self.tickets_unwritten.split_off(&to);
+        self.sealed = self.sealed.split_off(&to);
         wal.compact(&self.all_said()).map_err(|e| e.to_string())?;
         self.ballots = 0;
         Ok(())
@@ -472,6 +506,32 @@ impl Seat {
     /// Log a ballot with the stand it leaves, then send it.
     fn cast(&mut self, wal: &mut Wal, to: &[PeerId], old: Option<StandSnapshot>, b: Ballot) -> Result<Effects, String> {
         let seq = b.lane.seq;
+        let phase_tag = match b.phase {
+            Phase::Prevote => 0u64,
+            Phase::Precommit => 1u64,
+        };
+        let cand_dg = crate::honest_cores::digest_words4("solana-squared.committee-ballot/v1", &b.batch);
+        let existing: Vec<(u64, u64, u64, [u64; 4])> = self
+            .said
+            .committee_votes
+            .get(&(seq, b.lane.round, b.phase))
+            .map(|(was_root, _)| (phase_tag, seq, b.lane.round, crate::honest_cores::digest_words4("solana-squared.committee-ballot/v1", was_root)))
+            .into_iter()
+            .collect();
+        match crate::honest_cores::signs_once_decide(self.said.committee_floor.0, phase_tag, seq, b.lane.round, &cand_dg, &existing) {
+            crate::honest_cores::HonestDecision::Refuse => {
+                return Err(format!("SignsOnce refused ballot at (seq={seq}, round={}, phase={:?})", b.lane.round, b.phase));
+            }
+            crate::honest_cores::HonestDecision::Replay => {
+                if let Some((was_root, vote_wire)) = self.said.committee_votes.get(&(seq, b.lane.round, b.phase))
+                    && *was_root == b.batch
+                {
+                    return Ok(to.iter().map(|to| send(*to, Self::vote_msg(vote_wire))).collect());
+                }
+                return Err(format!("SignsOnce conflict on ballot replay at (seq={seq}, round={})", b.lane.round));
+            }
+            crate::honest_cores::HonestDecision::WriteThenSign => {}
+        }
         let member = own(&mut self.members, b.lane.epoch)?;
         let vote = member.sign(&[b]).pop().ok_or("a vote")?;
         let vote_wire = encode_vote(&vote);
@@ -687,6 +747,7 @@ impl Seat {
             return Err("not the public part the committee locked".into());
         }
         let public = PublicPart::from_bytes(&public)?;
+        check_opened(&c.env, c.tickets.as_deref(), &c.anchor_roster(), seq, &public, how)?;
         if public.inbox == inbox {
             c.queued(seq, inbox, &public)?;
         }
@@ -761,7 +822,94 @@ impl Seat {
             all.push(WalRecord::CommitteeRelease { seq: *seq, round: r.round, batch_root: r.root, stand, release_wire: r.release, slot_key: r.slot_key });
         }
         all.extend(s.committee_header_sigs.iter().map(|(seq, (h, sig, after))| WalRecord::CommitteeHeaderSig { seq: *seq, header_bytes: *h, signature: *sig, after_signature: *after }));
+        for (&log_seq, &(inputs_root, zoda_da_root, ref vote_wire)) in &s.witness_seals {
+            all.push(WalRecord::WitnessAnchorSeal {
+                log_seq,
+                inputs_root,
+                zoda_da_root,
+                vote_wire: vote_wire.clone(),
+            });
+        }
+        if !s.flow_opened.is_empty() {
+            all.push(WalRecord::FlowOrdersOpened { orders: s.flow_opened.iter().copied().collect() });
+        }
+        for (&(log_seq, venue_id), &(batch_digest, ref share_wire)) in &s.flow_share_releases {
+            all.push(WalRecord::FlowShareRelease {
+                log_seq,
+                venue_id,
+                batch_digest,
+                // They are among all those above.
+                orders: vec![],
+                share_wire: share_wire.clone(),
+            });
+        }
+        if !s.ggm_used.is_empty() {
+            all.push(WalRecord::GgmTicketsUsed { runs: crate::wal::runs_of(&s.ggm_used) });
+        }
+        for (&log_seq, &(batch_digest, ref tickets, ref tickets_wire)) in &s.ggm_ticket_releases {
+            all.push(WalRecord::GgmTicketRelease {
+                log_seq,
+                batch_digest,
+                tickets: tickets.clone(),
+                tickets_wire: tickets_wire.clone(),
+            });
+        }
         all
+    }
+
+    /// Sign all that batch `seq` takes in, before anything of it is opened. It signs one such thing of a batch, whatever it is shown later and however often it starts, and only what it could open.
+    fn seal_inputs(&mut self, c: &Common, wal: &mut Wal, from: PeerId, seq: u64, inputs: Vec<u8>) -> Result<Effects, String> {
+        if from != PeerId::Sequencer || c.chain.is_some() {
+            return Err("inputs from somebody who makes no batches".into());
+        }
+        if !c.numbered(seq) || self.is_over(seq) || !self.sits(c, c.com.roster.epoch) {
+            return Err(format!("batch {seq} is not this member's to seal"));
+        }
+        let mine = Inputs::read(&c.env, c.tickets.as_deref(), seq, &inputs)?;
+        // What it opened before is another batch's. It opens again only what its log has it gave for this seal.
+        let sealed_before = self.said.witness_seals.get(&seq).is_some_and(|s| (s.0, s.1) == (mine.seal.inputs_root, mine.seal.zoda_da_root));
+        if !sealed_before {
+            if let Some(cm) = mine.orders.iter().find(|o| self.said.flow_opened.contains(*o)) {
+                return Err(format!("the order with the escrow {} was in a sum before", hex::encode(cm)));
+            }
+            if let Some(e) = mine.envelopes.iter().find(|e| self.said.ggm_used.contains(&(e.slab_id, e.ticket_j))) {
+                return Err(format!("ticket {} was used before", e.ticket_j));
+            }
+        }
+        let vote = sign_anchor_ed25519_once(wal, &mut self.said, &self.key, self.index as u16, &mine.seal)?;
+        keep(&mut self.sealed, seq, mine);
+        Ok(vec![send(from, WireMsg::CastAnchorVote { seq, vote_wire_hex: hex::encode(vote.to_bytes()) })])
+    }
+
+    /// Open what is this member's to open of the inputs that it signed, now that a quorum did: its share of the sum of their orders, and its keys of their envelopes' tickets. The log has both first.
+    fn open_inputs(&mut self, c: &Common, wal: &mut Wal, from: PeerId, seq: u64, seal: &SealWire) -> Result<Effects, String> {
+        let of = self.sealed.get(&seq).ok_or("inputs that this member did not sign")?;
+        seal.check(&of.seal, &c.anchor_roster())?;
+        let digest = anchor_payload_digest(&HostKeccak256, &of.seal.inputs_root, &of.seal.zoda_da_root);
+        let flow = match (&of.sum, &self.flow) {
+            (Some(sum), Some(secret)) => Some(wal.record_flow_share_once(&mut self.said, seq, sum.venue_id, digest, &of.orders, || {
+                secret.partial_decrypt(sum, seq).map(|s| s.to_bytes()).map_err(|e| format!("a share of the orders' sum: {e:?}"))
+            })?),
+            _ => None,
+        };
+        let given = match (&mut self.tickets, c.tickets.as_deref()) {
+            (Some(keys), Some(t)) if !of.envelopes.is_empty() => {
+                let (all, unwritten) = (of.envelopes.iter().map(|e| (e.slab_id, e.ticket_j)).collect::<Vec<_>>(), &mut self.tickets_unwritten);
+                let wire = wal.record_ggm_release_once(&mut self.said, seq, digest, &all, || {
+                    // Keys that the log did not take are still the keys of that seal: they cannot be made again.
+                    if !unwritten.contains_key(&seq) {
+                        let keys = keys.give(t, &all.iter().map(|x| x.1).collect::<Vec<_>>())?;
+                        unwritten.insert(seq, (digest, tickets::encode_releases(&keys)));
+                    }
+                    let (was, wire) = &unwritten[&seq];
+                    if *was == digest { Ok(wire.clone()) } else { Err("the keys of this number were made for other inputs".into()) }
+                })?;
+                self.tickets_unwritten.remove(&seq);
+                Some(wire)
+            }
+            _ => None,
+        };
+        Ok(vec![send(from, WireMsg::AnchorOpened { seq, member: self.index, flow_share_hex: flow.map(hex::encode), tickets_hex: given.map(hex::encode) })])
     }
 
     fn strip(&mut self, c: &mut Common, from: PeerId, msg: &WireMsg) -> Result<Effects, String> {
@@ -806,6 +954,13 @@ impl Seat {
                 Ok(vec![])
             }
             WireMsg::DaSampleReply { .. } => Ok(vec![]),
+            WireMsg::ProposeAnchor { seq, inputs_hex } => self.seal_inputs(c, wal, from, seq, unhex("a batch's inputs", &inputs_hex)?),
+            WireMsg::AnchorSealed { seq, seal } => self.open_inputs(c, wal, from, seq, &seal),
+            WireMsg::FetchTicketColumn { ticket } => {
+                let mut w = BinWriter::new();
+                tickets::write_column(&mut w, &self.tickets.as_ref().ok_or("this member has no tickets")?.column(ticket)?);
+                Ok(vec![send(from, WireMsg::TicketColumn { ticket, column_hex: hex::encode(w.finish()) })])
+            }
             _ => Err("not a message for a member of the committee".into()),
         }
     }

@@ -26,6 +26,7 @@ path = "src/bin/solana_squared_node.rs"
 [dependencies]
 panzk-zkvm = { workspace = true }
 panzk-unimodular-clearing = { path = "../panzk-unimodular-clearing" }
+dsig-agg = { workspace = true }
 dsig-solana-wire = { path = "../../../dsig-v2/crates/dsig-solana-wire", default-features = false, features = ["std"] }
 dsig-binfield = { workspace = true }
 dsig-field = { workspace = true, features = ["std"] }

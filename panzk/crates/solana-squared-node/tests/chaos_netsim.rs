@@ -57,6 +57,8 @@ mod json;
 #[allow(dead_code)]
 #[path = "../../../../dreggference/web/wallet-ext/wallet-wasm/src/light.rs"]
 mod light;
+#[path = "netsim/sealed.rs"]
+mod sealed;
 
 const TICK: u64 = 50;
 /// Milliseconds of a slot, and between two observations of L1.
@@ -170,6 +172,12 @@ struct Audit {
     releases: Vec<(u32, u64, TicketRelease)>,
     promises: Vec<Preconf>,
     headers: BTreeMap<(u32, u64), BTreeSet<Vec<u8>>>,
+    /// Who sealed the inputs of which batch, and who gave a share of its orders' sum, and keys of its tickets.
+    sealed: Vec<(u32, u64)>,
+    shares: Vec<(u32, u64)>,
+    tickets: Vec<(u32, u64)>,
+    /// The inputs that the sequencer showed.
+    words: Vec<String>,
 }
 
 impl Audit {
@@ -201,6 +209,15 @@ impl Audit {
             }
             WireMsg::HeaderSignatureReply { member, seq, header_bytes_hex, .. } => {
                 self.headers.entry((*member, *seq)).or_default().insert(raw(header_bytes_hex));
+            }
+            WireMsg::ProposeAnchor { inputs_hex, .. } => self.words.push(String::from_utf8(raw(inputs_hex)).unwrap()),
+            WireMsg::CastAnchorVote { seq, .. } => {
+                let PeerId::Committee(i) = from else { panic!("{from:?} seals") };
+                self.sealed.push((i, *seq));
+            }
+            WireMsg::AnchorOpened { seq, member, flow_share_hex, tickets_hex } => {
+                self.shares.extend(flow_share_hex.iter().map(|_| (*member, *seq)));
+                self.tickets.extend(tickets_hex.iter().map(|_| (*member, *seq)));
             }
             _ => {}
         }
@@ -1141,7 +1158,7 @@ fn a_state_longer_than_any_message_is_followed_and_joined() {
     let mut genesis = DeskState::genesis(&env, &c.manifest).unwrap();
     // It stays until the next clearing, and there is none here.
     let passed = (0..620_000u64).map(|i| *blake3::hash(&i.to_le_bytes()).as_bytes()).collect();
-    genesis.cleared = Some(Cleared { seq: 0, sell: false, amount: 0, paid: 0, fee: 0, rate: [0; 4], filled: 0, passed, left_out: vec![] });
+    genesis.cleared = Some(Cleared { seq: 0, sell: false, amount: 0, paid: 0, fee: 0, rate: [0; 4], filled: 0, passed, left_out: vec![], flow_curve: None });
     let bytes = genesis.to_bytes().len();
     assert!(bytes > 64 << 20, "{bytes} bytes");
     let parts = bytes.div_ceil(PART);

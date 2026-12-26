@@ -30,7 +30,7 @@ pub(crate) struct RoleKeys {
     pub payer: Option<String>,
     /// A committee member's 32-byte schedule secret.
     pub master: Option<String>,
-    /// Beside the secret key: the sequencer's faucet, on a network that has one.
+    /// Beside the secret key: the sequencer's faucet, on a network that has one, and a member's share of the flow key.
     pub beside: Option<String>,
 }
 
@@ -49,6 +49,7 @@ impl RoleKeys {
             RoleKind::Committee => RoleKeys {
                 secret: named(format!("committee-{index}.ed25519.key")),
                 master: named(format!("committee-{index}.master.key")),
+                beside: named(format!("committee-{index}.flow.key")),
                 ..none
             },
             RoleKind::Prover => RoleKeys { secret: named(format!("prover-{index}.key")), payer: named(format!("prover-{index}.key")), ..none },
@@ -67,6 +68,7 @@ pub(crate) fn role_config(role: RoleKind, index: u32, bind_addr: String, keys: &
         payer_key_file: at(files.payer),
         member_index: (role == RoleKind::Committee).then_some(index),
         member_master_seed_file: at(files.master),
+        flow_secret_file: at(files.beside).filter(|f| role == RoleKind::Committee && f.is_file()),
         prover_id: (role == RoleKind::Prover).then_some(index),
         producer_index: (role == RoleKind::Sequencer).then_some(index),
         gpu,
@@ -123,6 +125,8 @@ impl Remote {
             }
         };
         (config.secret_key_file, config.payer_key_file, config.member_master_seed_file) = (place(&secret), place(&payer), place(&first));
+        // A network without such a key has no file of it.
+        config.flow_secret_file = files.beside.as_ref().filter(|_| n.role == RoleKind::Committee && network.genesis_pool.as_ref().is_some_and(|p| p.flow_epoch_key_hex.is_some())).map(|f| at.join(READ).join(f));
         config.certs_dir = Some(at.join("etc/artifacts"));
         if let Some(f) = &mut config.onion_key_file {
             let name = f.file_name().and_then(|f| f.to_str()).ok_or_else(|| format!("node {}: onion_key_file names no file", n.unit_name))?.to_string();
@@ -715,7 +719,7 @@ mod tests {
         // A member's host is sent that member's two keys and no other.
         let text = fs::read_to_string(&script).unwrap();
         let member = text.lines().find(|l| l.starts_with("deploy 'committee-2'")).unwrap();
-        assert!(member.ends_with("'etc/keys/committee-2.ed25519.key' '' 'own/committee-2.master.key'"), "{member}");
+        assert!(member.ends_with("'etc/keys/committee-2.ed25519.key' 'etc/keys/committee-2.flow.key' 'own/committee-2.master.key'"), "{member}");
     }
 
     /// A unit lets its node write wherever the node says that it writes ([`RoleConfig::writes`]).

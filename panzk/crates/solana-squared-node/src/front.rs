@@ -138,11 +138,11 @@ impl Default for Limits {
 }
 
 /// The kinds of action that strangers may hand in ([`crate::wire::MempoolAction`]).
-const KINDS: [&str; 14] = ["agile_move", "change_key", "create_account", "transfer_or_exit", "shield", "fission_order", "message", "bounty_fund", "agent_create", "agent_move", "name", "name_letter", "piece", "submit_blind_order"];
+const KINDS: [&str; 15] = ["agile_move", "change_key", "create_account", "transfer_or_exit", "shield", "fission_order", "message", "bounty_fund", "agent_create", "agent_move", "name", "name_letter", "piece", "submit_blind_order", "sealed_gg_envelope"];
 /// The other kinds, and why `/submit` does not take them here. A new kind of action is in one of the two lists, or the test below fails.
 const NOT_HERE: [(&str, &str); 18] = [
     ("shielded_faucet", "the faucet pays at /faucet"),
-    ("shielded_swap", "a trade of a note goes to /swap"),
+    ("flow_curve_order", "a confidential flow-curve trade goes to /swap"),
     ("shielded_renew", "a renewal of notes goes to /renew"),
     ("shielded_exit", "an exit of a note goes to /exit"),
     ("market", "what a market takes goes to /market"),
@@ -201,7 +201,7 @@ fn under<'a>(at: &str, path: &'a str) -> Option<&'a str> {
 fn looks(path: &str) -> bool {
     let tail = |head: &str| path.strip_prefix(head);
     let named = |s: &str| matches!(s.len(), 1..=16) && s.bytes().all(|c| c.is_ascii_hexdigit());
-    matches!(path, "/layers" | "/network" | "/manifest" | "/light/notes" | "/state" | "/pool/buckets" | "/v1/oblivious/l1-snapshot" | "/markets" | "/agents" | "/status" | "/next" | "/slot-keys" | "/health" | "/faucet" | "/names" | "/names/whole" | "/names/tables" | "/studio" | "/studio/whole" | "/credentials" | "/credentials/tree" | "/credentials/sets")
+    matches!(path, "/layers" | "/network" | "/manifest" | "/light/notes" | "/state" | "/pool/buckets" | "/v1/oblivious/l1-snapshot" | "/markets" | "/chains" | "/agents" | "/status" | "/next" | "/slot-keys" | "/ggm/ticket" | "/health" | "/faucet" | "/names" | "/names/whole" | "/names/tables" | "/studio" | "/studio/whole" | "/credentials" | "/credentials/tree" | "/credentials/sets")
         || crate::faucet::asked_for(path).is_some()
         || crate::explorer::asked(path)
         || tail("/studio/proof/").is_some_and(crate::studio_desk::is_process)

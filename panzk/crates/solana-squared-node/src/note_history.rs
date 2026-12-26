@@ -143,8 +143,7 @@ impl Keys {
         match r.sealed_hex.as_ref() {
             None => n.open(&self.view, &self.spend).into_iter().collect(),
             Some(s) => {
-                let both = hex::decode(s).ok().and_then(|s| s.try_into().ok()).and_then(|s| n.open_swap(&self.view, &self.spend, &s, [NATIVE, asset]));
-                both.into_iter().flat_map(|(paid, back)| [Some(paid), back]).flatten().collect()
+                hex::decode(s).map_or_else(|_| Vec::new(), |memo| n.open_payout(&self.view, &self.spend, &memo, [NATIVE, asset]))
             }
         }
     }

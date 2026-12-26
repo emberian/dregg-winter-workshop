@@ -44,7 +44,7 @@
 //!   Lamports at the address of a key whose account was not made leave as that account's would ([`ESCAPE_UNMADE`]).
 
 use crate::keccak::{Digest, Keccak256Oracle};
-use crate::ledger_run::{Crossing, Dg, bytes};
+use crate::ledger_run::{Crossing, Dg, ZERO, bytes, chain_from};
 use crate::samasika::{TIP_BYTES, Tip, V_FINAL};
 use dsig_field::keccak::digest50_framed;
 
@@ -59,9 +59,9 @@ pub const STAKER_BOND: u8 = 37;
 pub const STAKER_UNBOND: u8 = 38;
 pub const STAKER_RELEASE: u8 = 39;
 pub const STAKER_SLASH: u8 = 40;
-/// Take the stakers' certificate of the next block; or, with no data, have the next one certified by the stakes of these days, when those of the last block's are too old
-/// ([`crate::finality`]).
-pub const CERTIFY: u8 = 41;
+/// Anchor an `< 150 ms` off-chain micro-batch `(inputs_root, zoda_da_root)` into the unified `fall`-free log under `> 2/3` raw unmasked stake (`SSQRTFY1`).
+pub const ANCHOR: u8 = 41;
+pub const CERTIFY: u8 = ANCHOR;
 /// Take what a staker's stake shares of the conviction of another, behind whom it stood ([`crate::samasika::Staker::shares`]).
 pub const STAKER_SHARE: u8 = 69;
 /// Begin a run at the vault's state, add items to it, and give its rent back.
@@ -132,10 +132,65 @@ pub const DEPOSIT_CLOSE: u8 = 66;
 
 /// Send a message into the ledger: an entry whose signers sign it by signing this ([`Post`]).
 pub const POST: u8 = 80;
-/// Make the call that an exit is ([`Call`]).
-pub const INVOKE: u8 = 81;
+/// Stateless external call-exit execution (`trampoline.so` only — zero self-CPI in `vault_node.so`).
+pub const TRAMPOLINE_OP: u8 = 81;
+pub const INVOKE: u8 = TRAMPOLINE_OP;
 /// What the settled ledger has: an account ([`crate::wind_out::Escape`]'s record and path), or that a message ran.
 pub const READ: u8 = 82;
+/// Append a single-tx `2.1–2.4 kB` silent GGM envelope or Hint-MLWE flow curve directly to the unified `fall`-free log.
+pub const SEAL: u8 = crate::sealed::SEAL;
+/// Token port crossing (`Tokens.send` / `Tokens.fetch`).
+pub const TOKEN_SEND: u8 = 77;
+pub const TOKEN_FETCH: u8 = 78;
+/// Consume a Direct Lean sBPF Binary Decider receipt account into a check over [`RootPublicFrame`].
+pub const TAKE_DECIDER: u8 = crate::semvm::last_proof::TAKE;
+
+/// Exact sorted opcode table of the stripped non-reentrant Lean `vault_node.so` (`0` self-CPI, `0` no-proof committee settle,
+/// `0` `HANDOFF`, `0` L1 `CLAIMS_*`, `0` `Consent`/`Written`/`Crank` multi-tx state machines).
+pub const VAULT_NODE_OPCODES: [u8; 23] = [
+    OPEN,
+    DEPOSIT,
+    SETTLE,
+    CLAIM,
+    STAKER_BOND,
+    STAKER_UNBOND,
+    STAKER_RELEASE,
+    STAKER_SLASH,
+    ANCHOR,
+    CHECK_CLOSE,
+    CHECK_FLOWS,
+    CHECK_SETTLE,
+    WIND_OUT,
+    RECLAIM,
+    ESCAPE,
+    DEPOSIT_CLOSE,
+    STAKER_SHARE,
+    TOKEN_SEND,
+    TOKEN_FETCH,
+    POST,
+    READ,
+    SEAL,
+    TAKE_DECIDER,
+];
+
+/// Stateless `trampoline.so` PDA seed `[TRAMPOLINE_SEED, vault]` derived under `trampoline_pid` to authorize `CLAIM (35)` on `kCall` exits.
+pub const TRAMPOLINE_SEED: &[u8; 8] = b"SSQTRAMP";
+/// Domain tag signed by `> 2/3` raw unmasked stake on `< 150 ms` micro-batch `ANCHOR (41)` (`SSQRTFY1`).
+pub const RATIFY_TAG: &[u8; 8] = b"SSQRTFY1";
+/// Domain tag hashing `(inputs_root, zoda_da_root)` into the unified `fall`-free log entry payload.
+pub const ANCHOR_PAYLOAD_TAG: &[u8; 8] = b"SSQANCH1";
+/// Signed `ANCHOR` Witness Seal length: `SSQRTFY1 (8) || vault (32) || log_seq_le (8) || inputs_root (32) || zoda_da_root (32)`.
+pub const ANCHOR_SEAL_BYTES: usize = 8 + 32 + 8 + 32 + 32;
+/// Maximum Ed25519 `SSQRTFY1` seats verified directly in one L1 `ANCHOR` transaction (`100..1,000+` PQ seats verify in-circuit via `QAxCert` against `V_ROSTER_OR_QAX_ROOT`).
+pub const MAX_L1_ANCHOR_SEATS: usize = 27;
+
+/// Unified `fall`-free log entry kinds.
+pub const KIND_VALUE: u64 = 0;
+pub const KIND_CALL: u64 = 1;
+pub const KIND_ACCOUNT: u64 = 2;
+pub const KIND_BACK: u64 = 3;
+pub const KIND_SEAL: u64 = 4;
+pub const KIND_ANCHOR: u64 = 5;
 
 /// A state or account digest of the engine.
 pub type Digest50 = [u8; 50];
@@ -156,13 +211,17 @@ pub const WENT_LEN: usize = 8 + crate::wind_out::WENT;
 pub const V_AUTHORITY: usize = 8;
 pub const V_NAMESPACE: usize = 40;
 pub const V_BUMP: usize = 72;
-/// The root of the table of stakes ([`crate::samasika`]). The byte after it, and the one before [`V_WIND_SLOTS`], are zero.
+/// The root of the table of stakes / active `QAxCert` PQ voter roster (`roster_or_qax_root`).
 pub const V_TABLE: usize = 73;
+pub const V_ROSTER_OR_QAX_ROOT: usize = V_TABLE;
 pub const V_MINT: usize = 106;
 /// The token account that holds every staker's bond, owned by the vault.
 pub const V_BOND_ACCOUNT: usize = 138;
 /// The current committee: [`Handoff::to_bytes`] without the instance, which is the vault's address.
+/// In the stripped non-reentrant `vault_node.so`, `[V_COMMITTEE..V_COMMITTEE + 8)` holds `epoch` and
+/// `[V_TRAMPOLINE_PROGRAM..V_TRAMPOLINE_PROGRAM + 32)` pins the authorized stateless `trampoline.so` program ID (or zero if external call-exits are disabled).
 pub const V_COMMITTEE: usize = 170;
+pub const V_TRAMPOLINE_PROGRAM: usize = V_COMMITTEE + 8;
 pub const V_STATE: usize = V_COMMITTEE + HANDOFF_BODY;
 /// Which batches settled ([`trail`]), up to the last; zero before the first.
 pub const V_LAST_BATCH: usize = V_STATE + 50;
@@ -639,6 +698,250 @@ pub fn burn_and_bounty(s: u64) -> (u64, u64) {
     (s - s / 10, s / 10)
 }
 
+// --- Lock B: Unified `fall`-free log, `< 150 ms` `ANCHOR` Witness Seal & Locked Root Public Frame ---
+
+/// Non-reentrant `vault_node.so` `OPEN (32)` admissibility: both `wind_slots != 0` (`<= MAX_WIND_SLOTS`) and `execution != [0; 32]` are mandatory
+/// (`0` immortal unfreezable vaults, `0` no-proof committee settlements).
+pub fn strict_open_valid(lease_slots: u64, wind_slots: u64, execution: &[u8; 32]) -> bool {
+    lease_slots != 0
+        && wind_slots != 0
+        && lease_slots <= MAX_WIND_SLOTS
+        && wind_slots <= MAX_WIND_SLOTS
+        && lease_slots.saturating_add(wind_slots) <= MAX_WIND_SLOTS
+        && *execution != [0; 32]
+}
+
+/// Construct the 112-byte Witness `Seal` message signed under `SignsOnce` (WAL-before-sign) for `< 150 ms` `ANCHOR (41)`:
+/// `SSQRTFY1 (8) || vault (32) || log_seq_le (8) || inputs_root (32) || zoda_da_root (32)`.
+pub fn anchor_seal_message(vault: &[u8; 32], log_seq: u64, inputs_root: &[u8; 32], zoda_da_root: &[u8; 32]) -> [u8; ANCHOR_SEAL_BYTES] {
+    let (mut out, mut at) = ([0u8; ANCHOR_SEAL_BYTES], 0);
+    put(&mut out, &mut at, *RATIFY_TAG);
+    put(&mut out, &mut at, *vault);
+    put(&mut out, &mut at, log_seq.to_le_bytes());
+    put(&mut out, &mut at, *inputs_root);
+    put(&mut out, &mut at, *zoda_da_root);
+    out
+}
+
+/// Parse a 112-byte `SSQRTFY1` Witness `Seal` message into `(vault, log_seq, inputs_root, zoda_da_root)`.
+pub fn parse_anchor_seal(msg: &[u8]) -> Option<([u8; 32], u64, [u8; 32], [u8; 32])> {
+    let b: &[u8; ANCHOR_SEAL_BYTES] = msg.try_into().ok()?;
+    (&b[..8] == RATIFY_TAG).then_some(())?;
+    let mut at = 8;
+    let vault = get::<32>(b, &mut at);
+    let log_seq = u64::from_le_bytes(get::<8>(b, &mut at));
+    let inputs_root = get::<32>(b, &mut at);
+    let zoda_da_root = get::<32>(b, &mut at);
+    Some((vault, log_seq, inputs_root, zoda_da_root))
+}
+
+/// Self-proving `DoubleSeal` equivocation predicate for `SLASH (40)` / `SHARE (69)`:
+/// two `SSQRTFY1` seals for the same `(vault, log_seq)` signing distinct `(inputs_root, zoda_da_root)` pairs.
+/// An honest voter obeying `SignsOnce` (WAL-before-sign) never signs two distinct pairs at one `(vault, log_seq)`.
+pub fn conflicts_double_seal(a: &[u8; ANCHOR_SEAL_BYTES], b: &[u8; ANCHOR_SEAL_BYTES]) -> bool {
+    &a[..8] == RATIFY_TAG && &b[..8] == RATIFY_TAG && a[8..48] == b[8..48] && a[48..] != b[48..]
+}
+
+/// Digest of an `ANCHOR (41)` micro-batch's `(inputs_root, zoda_da_root)` pair inside the unified `fall`-free log.
+pub fn anchor_payload_digest(h: &impl Keccak256Oracle, inputs_root: &Digest, zoda_da_root: &Digest) -> Digest {
+    h.keccak256_slices(&[ANCHOR_PAYLOAD_TAG, inputs_root, zoda_da_root])
+}
+
+/// Append an `< 150 ms` `ANCHOR (41)` micro-batch `(inputs_root, zoda_da_root)` at `log_seq` to the unified `fall`-free `inputs_chain`.
+pub fn anchor_log_link(
+    h: &impl Keccak256Oracle,
+    prev_chain: &Digest,
+    log_seq: u64,
+    inputs_root: &Digest,
+    zoda_da_root: &Digest,
+) -> Digest {
+    let payload = anchor_payload_digest(h, inputs_root, zoda_da_root);
+    deposit_link(h, prev_chain, log_seq, 0, &[0u8; 50], KIND_ANCHOR, &payload)
+}
+
+/// Append a single-tx `2.1–2.4 kB` `SEAL (84)` silent GGM envelope / Hint-MLWE flow-curve commitment at `log_seq`
+/// directly to the unified `fall`-free `inputs_chain` (`0` queue stall behind `RESOLVE`).
+pub fn seal_log_link(
+    h: &impl Keccak256Oracle,
+    prev_chain: &Digest,
+    log_seq: u64,
+    amount: u64,
+    sender: &[u8; 32],
+    _back: &[u8; 32],
+    commitment: &Digest,
+) -> Digest {
+    let mut to = [0u8; 50];
+    to[..32].copy_from_slice(sender);
+    deposit_link(h, prev_chain, log_seq, amount, &to, KIND_SEAL, commitment)
+}
+
+/// Construct the 80-byte `FLOWS (49)` [`Crossing`] for a `SEAL (84)` entry (`kSealed = 4`):
+/// in `Node.enqueueUnifiedF`, `eData := eWhat` (`commitment` directly, without `carried`), so `FLOWS (49)`
+/// updates both `bTold[0..32)` (TurboSHAKE `chain_from`) and `bChain` (Keccak [`seal_log_link`]) from this [`Crossing`].
+pub fn seal_crossing(amount: u64, sender: &[u8; 32], commitment: &Digest) -> Crossing {
+    let words4 = |b: &[u8; 32]| -> Dg {
+        core::array::from_fn(|i| u64::from_le_bytes(b[8 * i..8 * i + 8].try_into().expect("8 bytes")))
+    };
+    Crossing {
+        to: words4(sender),
+        n: amount,
+        kind: KIND_SEAL,
+        data: words4(commitment),
+    }
+}
+
+/// Construct the 80-byte `FLOWS (49)` [`Crossing`] for an `ANCHOR (41)` entry (`kAnchor = 5`):
+/// in `Node.enqueueUnifiedF`, `eAmount = 0`, `eTo = [0; 50]`, and `eData = Keccak256("SSQANCH1" || inputs_root || zoda_da_root)`,
+/// so `FLOWS (49)` updates both `bTold[0..32)` (TurboSHAKE `chain_from`) and `bChain` (Keccak [`anchor_log_link`]) from this [`Crossing`].
+pub fn anchor_crossing(h: &impl Keccak256Oracle, inputs_root: &Digest, zoda_da_root: &Digest) -> Crossing {
+    let payload = anchor_payload_digest(h, inputs_root, zoda_da_root);
+    let data: Dg = core::array::from_fn(|i| u64::from_le_bytes(payload[8 * i..8 * i + 8].try_into().expect("8 bytes")));
+    Crossing {
+        to: ZERO,
+        n: 0,
+        kind: KIND_ANCHOR,
+        data,
+    }
+}
+
+/// Exact 12-round TurboSHAKE (`keccak_p12`) sponge digest accumulated by `Settle.flow` (`FLOWS = 49`) in `bw bTold[0..32)`
+/// over consumed unified-log entries (`tag = 1`, including `KIND_VALUE = 0`, `KIND_CALL = 1`, `KIND_ACCOUNT = 2`,
+/// `KIND_SEAL = 4`, and `KIND_ANCHOR = 5`), compared bit-for-bit against `s[232..264]` (`RootPublicFrame::inputs_chain`)
+/// in `CHECK_SETTLE (50)` (`same 444 64 check check (bw bTold) (bw bDigests)`).
+pub fn told_inputs_chain(entries: &[Crossing]) -> Dg {
+    entries.iter().fold(ZERO, |acc, x| chain_from(acc, &x.blocks(1)))
+}
+
+/// Exact 12-round TurboSHAKE (`keccak_p12`) sponge digest accumulated by `Settle.flow` (`FLOWS = 49`) in `bw bTold[32..64)`
+/// over batch exits (`tag = 2`), compared bit-for-bit against `s[264..296]` (`RootPublicFrame::exits_root`)
+/// in `CHECK_SETTLE (50)` (`same 444 64 check check (bw bTold) (bw bDigests)`).
+pub fn told_exits_chain(exits: &[Crossing]) -> Dg {
+    exits.iter().fold(ZERO, |acc, x| chain_from(acc, &x.blocks(2)))
+}
+
+/// Domain tag for the Direct Lean sBPF Binary Decider (`SSQBDEC1`) verification key:
+/// `vk = Keccak256("SSQBDEC1" || decider_prog_id || decider_key_id || ledger_instance_id)`.
+pub const DECIDER_KEY_TAG: &[u8; 8] = b"SSQBDEC1";
+
+/// Locked 5-digest Root Public Input Frame verified by the Direct Lean sBPF Binary Decider (`TAKE_DECIDER = 100`)
+/// and consumed by `CHECK_SETTLE (50)` / `SETTLE (34)`:
+/// `(pre_root, post_root, inputs_chain, exits_root, roster_or_qax_root)` + payout counters `(exits_total, exits_count)`.
+///
+/// Note on sponge vs L1 Keccak weld in `FLOWS (49)` / `CHECK_SETTLE (50)` / `SETTLE (34)`:
+/// - `inputs_chain` (`s[232..264)`, `bw bDigests`) and `exits_root` (`s[264..296)`, `bw bDigests + 4`) hold the in-circuit
+///   12-round TurboSHAKE sponge chains ([`told_inputs_chain`], [`told_exits_chain`]) accumulated by `Settle.flow` in `bw bTold[0..64)`
+///   and checked by `same 444 64 check check (bw bTold) (bw bDigests)`.
+/// - From those exact same `FLOWS (49)` [`Crossing`] streams, `Settle.flow` simultaneously builds the L1 Keccak `SSQDLNK2`
+///   unified log chain `bw bChain` ([`deposit_link`] / [`seal_log_link`] / [`anchor_log_link`]) and the L1 Keccak `SSQEXIT2`/`SSQENOD1`
+///   Merkle tree `bw bFrontier` (+ `bw bTotal == s[304..312]` and `bw bCount == lo32(s[296..304])`), which `SETTLE (34)` verifies
+///   against `vault.vChain` / `SSQDEPST.dChain` and `header.exits_root` / `header.exits_total`.
+///
+/// Exact 448-byte `SSQBDEC1` Binary Decider State Account layout (`s[0..448)`):
+/// - `s[0..8)`: `u64 status = 2` (`DECIDER_CHECKED`)
+/// - `s[8..40)`: `[u8; 32] decider_key_id`
+/// - `s[40..72)`: `[u8; 32] proof_account`
+/// - `s[72..104)`: `[u8; 32] proof_sha256`
+/// - `s[104..136)`: `[u8; 32] opener` (signer `acct 0`)
+/// - `s[136..392)`: 32 little-endian `u64` words of Locked Root Public Frame (followed by 7 zero guard words `[392..448)`):
+///   * `words 0..4`   (`s[136..168)`): `ledger_instance_id: [u64; 4]` (pinned into `SSQBDEC1` `vk`)
+///   * `words 4..8`   (`s[168..200)`): `pre_root: [u64; 4]`
+///   * `words 8..12`  (`s[200..232)`): `post_root: [u64; 4]`
+///   * `words 12..16` (`s[232..264)`): `inputs_chain: [u64; 4]`
+///   * `words 16..20` (`s[264..296)`): `exits_root: [u64; 4]`
+///   * `word 20`      (`s[296..304)`): `exits_count_and_span: u64` (`lo32 = exits_count`, `hi32 = log_entries_consumed`)
+///   * `word 21`      (`s[304..312)`): `exits_total_lamports: u64`
+///   * `words 22..26` (`s[312..344)`): `roster_or_qax_root: [u64; 4]`
+///   * `words 26..32` (`s[344..392)`): `slot_or_evm_evidence_root: [u64; 6]`
+///
+/// Projected by `TAKE_DECIDER (100)` (`SolanaLift.Vault.Node.takeDecider` / [`crate::semvm::last_proof::take_decider`])
+/// into `check` (`SSQCHK04`)'s `bw` batch statement slots:
+/// - `bw 4..8` (`bPre = 4`): `pre_root` (`<- s[168..200]`)
+/// - `bw 8..10` (`bTotal = 8`, `bExitsCount = 9`): `(exits_total, exits_count)` (`<- s[304..312], lo32(s[296..304])`)
+/// - `bw 11..15` (`bPost = 11`): `post_root` (`<- s[200..232]`)
+/// - `bw 15..19` (`bInstance = 15`): `ledger_instance_id` (`<- s[136..168]`)
+/// - `bw 19` (`bActs = 19`): `log_entries_consumed` (`<- hi32(s[296..304])`)
+/// - `bw 20..24` (`bRosterOrQax = 20`): `roster_or_qax_root` (`<- s[312..344]`)
+/// - `bw 24..28` (`bDigests = 24`): `inputs_chain` (`<- s[232..264]`)
+/// - `bw 28..32` (`bDigests + 4 = 28`): `exits_root` (`<- s[264..296]`)
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RootPublicFrame {
+    pub pre_root: [u64; 4],
+    pub post_root: [u64; 4],
+    pub inputs_chain: [u64; 4],
+    pub exits_root: [u64; 4],
+    pub exits_total: u64,
+    pub exits_count: u64,
+    pub roster_or_qax_root: [u64; 4],
+}
+
+impl RootPublicFrame {
+    /// Encode into the exact 32-word (`s[136..392)`) `SSQBDEC1` Binary Decider State Account frame.
+    pub fn to_decider_words(
+        &self,
+        ledger_instance_id: [u64; 4],
+        log_entries_consumed: u32,
+        slot_or_evm_evidence_root: [u64; 6],
+    ) -> [u64; 32] {
+        let mut w = [0u64; 32];
+        w[0..4].copy_from_slice(&ledger_instance_id);
+        w[4..8].copy_from_slice(&self.pre_root);
+        w[8..12].copy_from_slice(&self.post_root);
+        w[12..16].copy_from_slice(&self.inputs_chain);
+        w[16..20].copy_from_slice(&self.exits_root);
+        w[20] = u64::from(self.exits_count as u32) | (u64::from(log_entries_consumed) << 32);
+        w[21] = self.exits_total;
+        w[22..26].copy_from_slice(&self.roster_or_qax_root);
+        w[26..32].copy_from_slice(&slot_or_evm_evidence_root);
+        w
+    }
+
+    /// Decode the exact 32-word (`s[136..392)`) `SSQBDEC1` Binary Decider State Account frame into
+    /// `(ledger_instance_id, frame, log_entries_consumed, slot_or_evm_evidence_root)`.
+    pub fn from_decider_words(w: &[u64; 32]) -> ([u64; 4], Self, u32, [u64; 6]) {
+        let dg4 = |at: usize| -> [u64; 4] { w[at..at + 4].try_into().expect("4 words") };
+        let evidence: [u64; 6] = w[26..32].try_into().expect("6 words");
+        let exits_count = (w[20] & 0xffff_ffff) as u32;
+        let log_entries_consumed = (w[20] >> 32) as u32;
+        let frame = RootPublicFrame {
+            pre_root: dg4(4),
+            post_root: dg4(8),
+            inputs_chain: dg4(12),
+            exits_root: dg4(16),
+            exits_count: u64::from(exits_count),
+            exits_total: w[21],
+            roster_or_qax_root: dg4(22),
+        };
+        (dg4(0), frame, log_entries_consumed, evidence)
+    }
+
+    /// Project into `check` (`SSQCHK04`)'s 32-word `bw` batch statement slots.
+    pub fn write_to_statement(&self, instance: [u64; 4], acts: u64, stmt: &mut [u64; 32]) {
+        stmt[4..8].copy_from_slice(&self.pre_root);
+        stmt[8] = self.exits_total;
+        stmt[9] = u64::from(self.exits_count as u32);
+        stmt[11..15].copy_from_slice(&self.post_root);
+        stmt[15..19].copy_from_slice(&instance);
+        stmt[19] = u64::from(acts as u32);
+        stmt[20..24].copy_from_slice(&self.roster_or_qax_root);
+        stmt[24..28].copy_from_slice(&self.inputs_chain);
+        stmt[28..32].copy_from_slice(&self.exits_root);
+    }
+
+    /// Recover from `check` (`SSQCHK04`)'s 32-word `bw` batch statement slots.
+    pub fn from_statement(stmt: &[u64; 32]) -> Self {
+        let dg4 = |at: usize| -> [u64; 4] { stmt[at..at + 4].try_into().expect("4 words") };
+        RootPublicFrame {
+            pre_root: dg4(4),
+            exits_total: stmt[8],
+            exits_count: stmt[9],
+            post_root: dg4(11),
+            roster_or_qax_root: dg4(20),
+            inputs_chain: dg4(24),
+            exits_root: dg4(28),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -704,5 +1007,43 @@ mod tests {
         let root = exit_root_of_path(&H, leaf, 5, &path);
         leaf[0] ^= 1;
         assert_ne!(root, exit_root_of_path(&H, leaf, 5, &path));
+    }
+
+    #[test]
+    fn unified_log_anchor_double_seal_and_root_frame() {
+        assert!(VAULT_NODE_OPCODES.is_sorted());
+        assert!(!VAULT_NODE_OPCODES.contains(&HANDOFF));
+        assert!(!VAULT_NODE_OPCODES.contains(&TRAMPOLINE_OP));
+        assert!(!strict_open_valid(100, 0, &[1; 32]));
+        assert!(!strict_open_valid(100, 50, &[0; 32]));
+        assert!(strict_open_valid(100, 50, &[1; 32]));
+
+        let s1 = anchor_seal_message(&[7; 32], 42, &[1; 32], &[2; 32]);
+        let s2 = anchor_seal_message(&[7; 32], 42, &[1; 32], &[3; 32]);
+        let s3 = anchor_seal_message(&[7; 32], 43, &[1; 32], &[3; 32]);
+        assert_eq!(parse_anchor_seal(&s1), Some(([7; 32], 42, [1; 32], [2; 32])));
+        assert!(!conflicts_double_seal(&s1, &s1));
+        assert!(conflicts_double_seal(&s1, &s2));
+        assert!(!conflicts_double_seal(&s1, &s3));
+
+        let c0 = [0u8; 32];
+        let c1 = anchor_log_link(&H, &c0, 0, &[1; 32], &[2; 32]);
+        let c2 = seal_log_link(&H, &c1, 1, 500, &[8; 32], &[9; 32], &[4; 32]);
+        assert_ne!(c1, c0);
+        assert_ne!(c2, c1);
+
+        let frame = RootPublicFrame {
+            pre_root: [10, 11, 12, 13],
+            post_root: [20, 21, 22, 23],
+            inputs_chain: [30, 31, 32, 33],
+            exits_root: [40, 41, 42, 43],
+            exits_total: 999,
+            exits_count: 3,
+            roster_or_qax_root: [50, 51, 52, 53],
+        };
+        let instance = [60, 61, 62, 63];
+        let evidence = [70, 71, 72, 73, 74, 75];
+        let decider_words = frame.to_decider_words(instance, 17, evidence);
+        assert_eq!(RootPublicFrame::from_decider_words(&decider_words), (instance, frame, 17, evidence));
     }
 }

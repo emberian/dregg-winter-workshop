@@ -946,3 +946,6 @@ condenser	dragons-breath-condenser	test:net_workers	-	-	light	-	-
 ssq-crossing	panzk-zkvm	test:solana_squared_e2e	-	crossing::	light	-	--nocapture
 peer-replay	solana-squared-node	test:peer_replay	-	a_members_message_is_taken_once	light	-	--nocapture
 wallet-book	panzk-zkvm	test:solana_squared_wallet_book	-	a_keysets_wallet a_guarded_wallet commitments_are_leans	light	-	-
+sealed-inputs	solana-squared-node	lib	-	anchor::tests tickets::tests honest_cores::tests	light	-	--nocapture
+sealed-inputs	solana-squared-node	test:chaos_netsim	-	sealed::	light	-	--nocapture
+sealed-inputs	panzk-zkvm	lib	-	a_seats_secret_reads_back	light	-	-

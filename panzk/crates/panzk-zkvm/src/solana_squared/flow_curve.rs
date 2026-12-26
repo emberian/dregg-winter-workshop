@@ -827,6 +827,19 @@ impl FlowEpochKey {
         self.seat_weights.len()
     }
 
+    pub fn check_shape(&self) -> Result<(), FlowError> {
+        let n = self.num_seats();
+        if n == 0 || n > 2048 || self.threshold_weight == 0 || self.threshold_weight > n as u64
+            || self.seat_weights.contains(&0) || self.seat_pubkeys.len() != n
+            || self.seat_pubkeys.iter().collect::<std::collections::BTreeSet<_>>().len() != n {
+            return Err(FlowError::InvalidParameters);
+        }
+        if self.b_agg.iter().flatten().any(|r| r[0] >= Q0 || r[1] >= Q1) {
+            return Err(FlowError::NonCanonicalResidue);
+        }
+        Ok(())
+    }
+
     /// Sharing degree `d = t - 1` (`2f` when `threshold = 2f + 1` over equal unit-weight seats).
     pub fn sharing_degree(&self) -> usize {
         (self.threshold_weight as usize).saturating_sub(1)
@@ -875,7 +888,7 @@ impl FlowEpochKey {
         at += 8;
         let n = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
         at += 4;
-        if bytes.len() != at + n * 40 {
+        if n > 2048 || bytes.len() != at + n * 40 {
             return Err(FlowError::MalformedWireBytes);
         }
         let mut seat_weights = Vec::with_capacity(n);
@@ -887,13 +900,15 @@ impl FlowEpochKey {
             seat_pubkeys.push(pk);
             at += 40;
         }
-        Ok(Self {
+        let key = Self {
             matrix_seed,
             b_agg,
             threshold_weight,
             seat_weights,
             seat_pubkeys,
-        })
+        };
+        key.check_shape()?;
+        Ok(key)
     }
 }
 
@@ -1154,7 +1169,7 @@ pub fn verify_flow_order_ntt_relation(
 
     // 2. Check witness infinity norms ||r_o||_inf <= 4.
     for row in &witness.r_o {
-        if row.iter().any(|&v| v.abs() > FLOW_SHORT_BOUND) {
+        if row.iter().any(|&v| v.unsigned_abs() > FLOW_SHORT_BOUND as u64) {
             return Err(FlowError::WitnessNormExceeded);
         }
     }
@@ -2109,6 +2124,78 @@ impl FlowKeyDeal {
 }
 
 impl FlowSeatSecret {
+    /// The secret as its holder keeps it on disk. Only a deal whose shares need no pre-dealt pads has this form: a pad is good for one batch, and a file would give it out again.
+    pub fn to_bytes(&self) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+        if self.hint_slab.is_some() {
+            return None;
+        }
+        let polys = 2 * FLOW_RANK + self.backup_from_dealer_ntt.len() * FLOW_RANK;
+        let mut out = zeroize::Zeroizing::new(Vec::with_capacity(18 + polys * FLOW_DEGREE * 16 + 64 + self.prss_terms.len() * 48));
+        out.extend_from_slice(b"FLOWSEC1");
+        for n in [self.seat, self.num_seats, self.threshold, self.backup_from_dealer_ntt.len() as u16, self.prss_terms.len() as u16] {
+            out.extend_from_slice(&n.to_le_bytes());
+        }
+        for c in self.s_shamir_ntt.iter().chain(&self.s_additive_ntt).chain(self.backup_from_dealer_ntt.iter().flatten()).flatten().flatten() {
+            out.extend_from_slice(&c.to_le_bytes());
+        }
+        out.extend_from_slice(&self.local_flood_seed);
+        out.extend_from_slice(&self.signing_secret);
+        for t in &self.prss_terms {
+            out.extend_from_slice(&t.seed);
+            t.z_at_seat.iter().for_each(|z| out.extend_from_slice(&z.to_le_bytes()));
+        }
+        Some(out)
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, FlowError> {
+        fn take<const N: usize>(b: &mut &[u8]) -> Result<[u8; N], FlowError> {
+            let (x, rest) = b.split_first_chunk::<N>().ok_or(FlowError::MalformedWireBytes)?;
+            *b = rest;
+            Ok(*x)
+        }
+        fn residues(b: &mut &[u8]) -> Result<[u64; 2], FlowError> {
+            let c = [u64::from_le_bytes(take(b)?), u64::from_le_bytes(take(b)?)];
+            if c[0] < Q0 && c[1] < Q1 { Ok(c) } else { Err(FlowError::NonCanonicalResidue) }
+        }
+        fn rows(b: &mut &[u8]) -> Result<[CrtPoly; FLOW_RANK], FlowError> {
+            let mut out = [[[0u64; 2]; FLOW_DEGREE]; FLOW_RANK];
+            for c in out.iter_mut().flatten() {
+                *c = residues(b)?;
+            }
+            Ok(out)
+        }
+        let mut b = bytes.strip_prefix(b"FLOWSEC1").ok_or(FlowError::MalformedWireBytes)?;
+        let mut n = [0u16; 5];
+        for x in &mut n {
+            *x = u16::from_le_bytes(take(&mut b)?);
+        }
+        let [seat, num_seats, threshold, dealers, terms] = n;
+        if num_seats == 0 || num_seats > 2048 || seat >= num_seats || !(1..=num_seats).contains(&threshold) || dealers != num_seats {
+            return Err(FlowError::InvalidParameters);
+        }
+        let of = Self {
+            releases: Default::default(),
+            seat,
+            num_seats,
+            threshold,
+            s_shamir_ntt: rows(&mut b)?,
+            s_additive_ntt: rows(&mut b)?,
+            backup_from_dealer_ntt: (0..dealers).map(|_| rows(&mut b)).collect::<Result<_, _>>()?,
+            local_flood_seed: take(&mut b)?,
+            signing_secret: take(&mut b)?,
+            prss_terms: (0..terms).map(|_| Ok(PrssTerm { seed: take(&mut b)?, z_at_seat: residues(&mut b)? })).collect::<Result<_, FlowError>>()?,
+            hint_slab: None,
+        };
+        if b.is_empty() { Ok(of) } else { Err(FlowError::MalformedWireBytes) }
+    }
+
+    /// Whether `key` names this seat, by the key that its shares are signed with.
+    pub fn is_of(&self, key: &FlowEpochKey) -> bool {
+        key.num_seats() == usize::from(self.num_seats)
+            && key.threshold_weight == u64::from(self.threshold)
+            && key.seat_pubkeys.get(usize::from(self.seat)) == Some(&derive_seat_pubkey_and_sign(&self.signing_secret, None).0)
+    }
+
     pub fn uses_predealt_hints(&self) -> bool {
         self.prss_terms.is_empty() && self.hint_slab.is_some()
     }
@@ -2164,7 +2251,8 @@ impl FlowSeatSecret {
         } else if let Some(pad) = slab {
             // A common, digest-selected permutation preserves the sharing polynomial and noise bound.
             for (i, x) in d_share.iter_mut().enumerate() {
-                let y = pad[(i + usize::from(u[0])) % FLOW_DEGREE];
+                let [a, b] = pad[(i + usize::from(u[0])) % FLOW_DEGREE];
+                let y = if (u[i / 8] >> (i % 8)) & 1 == 0 { [a, b] } else { [neg_mod(a, Q0), neg_mod(b, Q1)] };
                 *x = [add_mod(x[0], y[0], Q0), add_mod(x[1], y[1], Q1)];
             }
         }
@@ -2335,6 +2423,7 @@ fn validate_shares<'a>(
     log_seq: u64,
     shares: &'a [FlowBatchShare],
 ) -> Result<(usize, Vec<&'a FlowBatchShare>), FlowError> {
+    epoch_key.check_shape()?;
     let n = epoch_key.num_seats();
     let mut seen = vec![false; n];
     let mut weight = 0u64;
@@ -2372,7 +2461,8 @@ fn validate_shares<'a>(
             need: epoch_key.threshold_weight,
         });
     }
-    let t_count = (epoch_key.sharing_degree() + 1).min(valid.len());
+    let t_count = epoch_key.sharing_degree() + 1;
+    if valid.len() < t_count { return Err(FlowError::InvalidParameters); }
     Ok((t_count, valid))
 }
 
@@ -2534,6 +2624,23 @@ mod tests {
             app_tag: flow_escrow_app_tag(&venue_id, &escrow_terms(schedule, Some(&PAYEE)).unwrap(), collateral_per_lot),
             salt: [seed ^ 0x5a; 24],
         }
+    }
+
+    /// A seat that starts again from its file gives the share that it gave before, and its file is no other seat's and no other deal's.
+    #[test]
+    fn a_seats_secret_reads_back_from_its_file() {
+        let of = |seed: u8| FlowKeyDeal::deal_seeded([seed; 32], 4, 3, 0, 0).unwrap();
+        let (deal, other) = (of(1), of(2));
+        let agg = FlowBatchAggregate { venue_id: [3; 32], order_count: 2, u_sum: [[[5, 6]; FLOW_DEGREE]; FLOW_RANK], w_sum: [[7, 8]; FLOW_DEGREE] };
+        for s in &deal.seat_secrets {
+            let b = s.to_bytes().unwrap();
+            let again = FlowSeatSecret::from_bytes(&b).unwrap();
+            assert!(again.is_of(&deal.epoch_key) && !again.is_of(&other.epoch_key));
+            assert_eq!(again.partial_decrypt(&agg, 9).unwrap(), s.partial_decrypt(&agg, 9).unwrap());
+            assert!(FlowSeatSecret::from_bytes(&b[..b.len() - 1]).is_err() && FlowSeatSecret::from_bytes(&[&b[..], &[0]].concat()).is_err());
+        }
+        // Pads that are good for one batch are in no file.
+        assert!(FlowKeyDeal::deal_seeded([1; 32], 12, 9, 0, 1).unwrap().seat_secrets[0].to_bytes().is_none());
     }
 
     #[test]

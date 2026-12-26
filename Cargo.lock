@@ -8393,6 +8393,7 @@ dependencies = [
  "clap",
  "dregg-onion",
  "dreggference-wire",
+ "dsig-agg",
  "dsig-binfield",
  "dsig-field",
  "dsig-lastproof",
