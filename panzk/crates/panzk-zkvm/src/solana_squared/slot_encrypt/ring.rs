@@ -80,21 +80,26 @@ impl Ring {
     }
 
     pub fn apply(&self, matrix: &[Poly], v: &[Poly], transpose: bool) -> Vec<Poly> {
+        self.apply_rows(matrix, &mut v.to_vec(), transpose).collect()
+    }
+
+    /// Transform the disposable operand in place and yield one product row at a time.
+    pub(super) fn apply_rows<'a>(&'a self, matrix: &'a [Poly], v: &'a mut [Poly], transpose: bool) -> impl Iterator<Item = Poly> + 'a {
         let k = v.len();
         assert_eq!(matrix.len(), k * k);
-        let v = self.matrix(v.to_vec());
-        (0..k)
-            .map(|i| {
-                let mut sum = [0i64; D];
-                for (j, p) in v.iter().enumerate() {
-                    let a = &matrix[if transpose { j * k + i } else { i * k + j }];
-                    for h in 0..D {
-                        sum[h] += a[h] as i64 * p[h] as i64;
-                    }
+        for p in v.iter_mut() {
+            *p = self.transform(*p, false);
+        }
+        (0..k).map(move |i| {
+            let mut sum = [0i64; D];
+            for (j, p) in v.iter().enumerate() {
+                let a = &matrix[if transpose { j * k + i } else { i * k + j }];
+                for h in 0..D {
+                    sum[h] += a[h] as i64 * p[h] as i64;
                 }
-                self.transform(sum.map(|x| (x % self.q as i64) as i32), true)
-            })
-            .collect()
+            }
+            self.transform(sum.map(|x| (x % self.q as i64) as i32), true)
+        })
     }
 }
 

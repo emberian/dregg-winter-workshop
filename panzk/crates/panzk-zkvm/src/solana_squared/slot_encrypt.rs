@@ -563,11 +563,19 @@ impl Setup {
     }
 
     fn product_plus(&self, x: &[Poly], e: &[Poly], transpose: bool) -> Vector {
-        let mut v = self.ring.apply(&self.matrix, x, transpose);
-        for (z, &d) in v.iter_mut().flatten().zip(e.iter().flatten()) {
-            *z = (*z + d).rem_euclid(self.ring.q);
+        let mut out = e.to_vec();
+        self.product_plus_in_place(&mut x.to_vec(), &mut out, transpose);
+        out
+    }
+
+    /// Reuse the two sampled vectors: x becomes its transform and e becomes the public column.
+    fn product_plus_in_place(&self, x: &mut [Poly], e: &mut [Poly], transpose: bool) {
+        assert_eq!(x.len(), e.len());
+        for (row, dst) in self.ring.apply_rows(&self.matrix, x, transpose).zip(e) {
+            for (d, z) in dst.iter_mut().zip(row) {
+                *d = (z + *d).rem_euclid(self.ring.q);
+            }
         }
-        v
     }
 
     /// The committee of a slot, from admitted registrations in roster

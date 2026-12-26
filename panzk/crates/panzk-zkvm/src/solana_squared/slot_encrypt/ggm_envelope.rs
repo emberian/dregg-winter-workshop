@@ -172,8 +172,10 @@ fn sample_single_use_short_pair(
     member: usize,
     slab_id: u32,
     ticket_j: u32,
-    leaf_seed: &[u8; 32],
-) -> (Vector, Vector) {
+    leaf_seed: &Hash,
+    pair: &mut [Poly],
+) {
+    debug_assert_eq!(pair.len(), 2 * setup.k);
     let mut rng = xof(&[
         b"ssq/ggm-ticket/leaf-mlwe/v1",
         &setup.domain,
@@ -184,28 +186,20 @@ fn sample_single_use_short_pair(
         leaf_seed,
     ]);
     // Sum of 3 independent ternary vectors -> coefficients in [-3, 3] (strictly within [-4, 4]!).
-    let mut draw_sum3 = || -> Vector {
-        (0..setup.k)
-            .map(|_| {
-                std::array::from_fn(|_| {
-                    let mut acc = 0i32;
-                    for _ in 0..3 {
-                        loop {
-                            let [v] = read(&mut rng);
-                            if v < 255 {
-                                acc += (v % 3) as i32 - 1;
-                                break;
-                            }
-                        }
-                    }
-                    acc
-                })
-            })
-            .collect()
-    };
-    let x = draw_sum3();
-    let x_err = draw_sum3();
-    (x, x_err)
+    // Draw all of x before any of its error, in polynomial and coefficient order.
+    for value in pair.as_flattened_mut() {
+        let mut acc = 0;
+        for _ in 0..3 {
+            loop {
+                let [v] = read(&mut rng);
+                if v < 255 {
+                    acc += (v % 3) as i32 - 1;
+                    break;
+                }
+            }
+        }
+        *value = acc;
+    }
 }
 
 impl GgmTicketMaster {
@@ -311,29 +305,19 @@ impl GgmTicketMaster {
         Ok(())
     }
 
-    fn append_column(&self, setup: &Setup, slab_id: u32, j: u32, leaf_seed: &Hash, packed: &mut Vec<u8>) {
-        let (mut x, mut x_err) = sample_single_use_short_pair(
-            setup,
-            self.epoch,
-            self.member,
-            slab_id,
-            j,
-            leaf_seed,
-        );
-        let u = setup.product_plus(&x, &x_err, true);
-        for p in &mut x {
-            p.zeroize();
-        }
-        for p in &mut x_err {
-            p.zeroize();
-        }
-        append_packed(u.as_flattened().iter().copied(), setup.bits, packed);
+    fn append_column(&self, setup: &Setup, slab_id: u32, j: u32, leaf_seed: &Hash, pair: &mut [Poly], packed: &mut Vec<u8>) {
+        sample_single_use_short_pair(setup, self.epoch, self.member, slab_id, j, leaf_seed, pair);
+        let (x, column) = pair.split_at_mut(setup.k);
+        setup.product_plus_in_place(x, column, true);
+        x.as_flattened_mut().zeroize();
+        append_packed(column.as_flattened().iter().copied(), setup.bits, packed);
     }
 
     pub(super) fn column_bytes(&self, setup: &Setup, slab_id: u32, j: u32) -> Result<Vec<u8>, GgmEnvelopeError> {
         let seed = self.derive_leaf(slab_id, j)?;
         let mut packed = Vec::new();
-        self.append_column(setup, slab_id, j, &seed, &mut packed);
+        let mut pair = Zeroizing::new(vec![[0; D]; 2 * setup.k]);
+        self.append_column(setup, slab_id, j, &seed, &mut pair, &mut packed);
         Ok(packed)
     }
 
@@ -354,6 +338,7 @@ impl GgmTicketMaster {
         let keep = columns.is_some();
         let mut scratch = Vec::new();
         let packed = columns.unwrap_or(&mut scratch);
+        let mut pair = Zeroizing::new(vec![[0; D]; 2 * setup.k]);
         for j in 0..tickets {
             let (mut depth, mut seed) = match right.pop() {
                 Some(next) => next,
@@ -369,7 +354,7 @@ impl GgmTicketMaster {
                 packed.clear();
             }
             let start = packed.len();
-            self.append_column(setup, slab_id, j, &seed, packed);
+            self.append_column(setup, slab_id, j, &seed, &mut pair, packed);
             visit(j, ticket_u_leaf(self.epoch, self.member, slab_id, j, &packed[start..]));
         }
         Ok(())
@@ -448,24 +433,13 @@ impl GgmTicketMaster {
             return Err(GgmEnvelopeError::Parameters);
         }
         let leaf_seed = self.derive_leaf(slab_id, ticket_j)?;
-        let (mut x, mut x_err) = sample_single_use_short_pair(
-            setup,
-            self.epoch,
-            self.member,
-            slab_id,
-            ticket_j,
-            &leaf_seed,
-        );
+        let mut pair = Zeroizing::new(vec![[0; D]; 2 * setup.k]);
+        sample_single_use_short_pair(setup, self.epoch, self.member, slab_id, ticket_j, &leaf_seed, &mut pair);
+        let (x, x_err) = pair.split_at(setup.k);
         let ok = self.puncture_prefix(ticket_path(slab_id, ticket_j), 64);
         debug_assert!(ok);
         let z_bytes = pack(x.iter().flatten().map(|&v| v + 4), 4);
         let z_err_bytes = pack(x_err.iter().flatten().map(|&v| v + 4), 4);
-        for p in &mut x {
-            p.zeroize();
-        }
-        for p in &mut x_err {
-            p.zeroize();
-        }
         Ok(FullRelease {
             member: self.member,
             z_bytes,
@@ -2297,7 +2271,7 @@ mod tests {
         let mut master = GgmTicketMaster::from_seed(17, 9, [0x42; 32]);
         assert!(master.puncture_excluded(2, 7));
         for setup in [&setup, &Setup::new([0x23; 32], 64).unwrap()] {
-            for (slab, count) in [(0, 1), (3, 2), (3, 4), (u32::MAX, 8), (3, 64)] {
+            for (slab, count) in [(0, 1), (3, 2), (2, 4), (u32::MAX, 8), (3, 64)] {
                 let tree = master.build_slab_tree(setup, slab, count).unwrap();
                 assert_eq!(master.build_slab_root(setup, slab, count), Ok(tree.root()));
                 assert_eq!(tree.columns_packed.len(), count as usize * setup.k * D * setup.bits / 8);
@@ -2310,6 +2284,7 @@ mod tests {
                 }
             }
         }
+        assert_eq!(master.build_slab_tree(&setup, 2, 8).unwrap_err(), GgmEnvelopeError::TicketAlreadyPunctured { slab_id: 2, ticket_j: 7 });
         let fresh = GgmTicketMaster::from_seed(17, 9, [0x42; 32]);
         for count in [1u32, 8, 256] {
             let expected = 64 - count.trailing_zeros() as usize + count as usize - 1;
