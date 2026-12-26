@@ -9,7 +9,7 @@ export function ByPasskey(p: { session: Session; name: string; busy?: string; qu
   const go = doing(() => p.then("passkey")), mine = doing(() => p.then("my passkey"));
   return <><Go of={go} name={p.name} busy={p.busy ?? "Waiting for your passkey…"} quiet={p.quiet ?? false} disabled={p.disabled || mine.state().is === "busy"} />
     <p class="fine"><button type="button" class="text" disabled={p.disabled || go.state().is === "busy" || mine.state().is === "busy"} onClick={() => void mine.start()}>{mine.state().is === "busy" ? p.busy ?? "Waiting for your passkey…" : p.session.waits() ? "Use another passkey" : "I have a passkey here"}</button></p><Outcome of={mine} />
-    <Show when={p.session.passkeys() === "perhaps"}><p class="fine">This browser may ask you for a phone or a security key. Older keys cannot open an account.</p></Show></>;
+    <Show when={p.session.passkeys() === "perhaps"}><p class="fine">This browser may ask you for a phone or a security key. With one that can only sign, this browser stores the wallet and you save a recovery code.</p></Show></>;
 }
 
 /** The wallet has locked while its page was open. What the page shows is from before. */

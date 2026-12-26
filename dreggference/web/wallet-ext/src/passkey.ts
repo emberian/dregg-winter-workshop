@@ -2,7 +2,10 @@
 // The PRF of a WebAuthn credential, asked for from a page of the wallet: 32 bytes that the authenticator makes of a salt and of a secret which never
 // leaves it, once the user has touched it or shown their face. A vault can be sealed with it beside a passphrase, or a wallet be made of it alone
 // (wallet-wasm derives the keys). ES256 authorities below can also approve turns without a PRF.
+import { p256 } from "@noble/curves/nist.js";
+import { sha256 } from "@noble/hashes/sha2.js";
 import type { Passkey } from "./vault.ts";
+import { concat } from "./wire.ts";
 
 type B = Uint8Array<ArrayBuffer>;
 export type CheckedPasskey = Passkey & { auth: Uint8Array };
@@ -15,18 +18,27 @@ type Browser = typeof PublicKeyCredential & {
 
 /** Whether this browser can make a wallet of a passkey: `yes` where the device itself holds passkeys, `perhaps` where it depends on the authenticator that the user has. */
 export type Support = "yes" | "perhaps" | "no";
-export async function support(): Promise<Support> {
+export async function support(browserWallet = false): Promise<Support> {
   if (!globalThis.isSecureContext || typeof PublicKeyCredential === "undefined") return "no";
+  try { relyingParty(); } catch { return "no"; }
   const of = PublicKeyCredential as Browser, can = await of.getClientCapabilities?.().catch(() => undefined);
-  if (can?.["extension:prf"] === false) return "no";
+  if (can?.["extension:prf"] === false) return browserWallet ? "perhaps" : "no";
   const here = await of.isUserVerifyingPlatformAuthenticatorAvailable().catch(() => false);
   return here && can?.["extension:prf"] ? "yes" : "perhaps";
 }
 
 const NONE = "This passkey gives no secret to make a wallet of. Use one of this device, of a phone or of a newer security key.";
+/** The passkey answered, and has no PRF. Whatever else goes wrong is another error, and chooses no other kind of wallet. */
+export class NoPrf extends Error { constructor() { super(NONE); } }
+/** Tell the browser that a passkey made a moment ago is of no use here, so that it is not offered later. */
+export const forgetPasskey = async (id: Uint8Array): Promise<void> => {
+  const credentialId = btoa(String.fromCharCode(...id)).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
+  await (PublicKeyCredential as Browser).signalUnknownCredential?.({ rpId: relyingParty(), credentialId }).catch(() => {});
+};
 const secret = (c: PublicKeyCredential): Uint8Array | undefined => {
   const first = (c.getClientExtensionResults() as Prf).prf?.results?.first;
-  if (!first || first.byteLength !== 32) return undefined;
+  if (first === undefined) return undefined;
+  if (first.byteLength !== 32) throw new Error("The passkey returned an invalid secret.");
   const original = ArrayBuffer.isView(first) ? new Uint8Array(first.buffer, first.byteOffset, 32) : new Uint8Array(first);
   const prf = original.slice(); original.fill(0); return prf;
 };
@@ -65,27 +77,34 @@ async function ask(salt: B, id?: B): Promise<CheckedPasskey> {
   const data = (got.response as AuthenticatorAssertionResponse).authenticatorData;
   await checkRpIdHash(rpId, data);
   const prf = secret(got);
-  if (!prf) throw new Error(NONE);
+  if (!prf) throw new NoPrf();
   return { id: new Uint8Array(got.rawId), salt, prf, auth: new Uint8Array(data) };
 }
 
 /** Make a passkey. With `named` it is one that a wallet is made of, which the user finds again by that name and without its id. */
-export async function makePasskey(salt: Uint8Array = random(32), named?: string): Promise<CheckedPasskey> {
+export function makePasskey(salt?: Uint8Array, named?: string): Promise<CheckedPasskey>;
+export function makePasskey(salt: Uint8Array, named: string, browserWallet: true): Promise<CheckedPasskey | AuthorityRegistration>;
+export async function makePasskey(salt: Uint8Array = random(32), named?: string, browserWallet = false): Promise<CheckedPasskey | AuthorityRegistration> {
+  // A wallet that a PRF makes has to be found again without its id. One that this browser stores has the id beside it, and an older key may have no room for more.
+  const noPrf = browserWallet && (await (PublicKeyCredential as Browser).getClientCapabilities?.().catch(() => undefined))?.["extension:prf"] === false;
+  const resident = !!named && !noPrf;
   const made = await navigator.credentials.create({ publicKey: { challenge: random(32), rp: { id: relyingParty(), name: named ? "Solana²" : "Solana² Cipherclerk" },
     user: { id: random(16), name: named ?? "vault", displayName: named ?? "Solana² vault" }, pubKeyCredParams: [{ type: "public-key", alg: -7 }, { type: "public-key", alg: -257 }],
-    authenticatorSelection: { userVerification: "required", residentKey: named ? "required" : "preferred", requireResidentKey: !!named }, extensions: { prf: { eval: { first: salt } } } as AuthenticationExtensionsClientInputs } }).catch(plain) as PublicKeyCredential;
+    authenticatorSelection: { userVerification: "required", residentKey: resident ? "required" : "preferred", requireResidentKey: resident }, extensions: noPrf ? {} : { prf: { eval: { first: salt } } } as AuthenticationExtensionsClientInputs } }).catch(plain) as PublicKeyCredential;
   if (!made) throw new Error("No passkey was created.");
   const data = (made.response as AuthenticatorAttestationResponse).getAuthenticatorData();
   await checkRpIdHash(relyingParty(), data);
   const id = new Uint8Array(made.rawId), prf = secret(made);
   if (prf) return { id, salt, prf, auth: new Uint8Array(data) };
   try {
-    if ((made.getClientExtensionResults() as Prf).prf?.enabled === false) throw new Error(NONE);
+    if (noPrf || (made.getClientExtensionResults() as Prf).prf?.enabled === false) throw new NoPrf();
     // Many answer only when they are asked, which is a second touch.
     return await ask(salt as B, id);
   } catch (e) {
-    // It opens nothing, so it should not be offered later.
-    if (e instanceof Error && e.message === NONE) await (PublicKeyCredential as Browser).signalUnknownCredential?.({ rpId: location.hostname, credentialId: made.id }).catch(() => {});
+    if (!(e instanceof NoPrf)) throw e;
+    // It makes no keys. It can still sign, for a wallet that this browser stores, where the caller has one.
+    try { if (browserWallet) return await registration(made); } catch (e) { await forgetPasskey(id); throw e; }
+    await forgetPasskey(id);
     throw e;
   }
 }
@@ -109,8 +128,12 @@ export async function registerAuthority(): Promise<AuthorityRegistration> {
     authenticatorSelection: { residentKey: "preferred", userVerification: "required" },
   } }).catch(plain) as PublicKeyCredential | null;
   if (!c) throw new Error("No authority was created.");
+  await checkRpIdHash(rp, (c.response as AuthenticatorAttestationResponse).getAuthenticatorData());
+  return registration(c);
+}
+
+async function registration(c: PublicKeyCredential): Promise<AuthorityRegistration> {
   const response = c.response as AuthenticatorAttestationResponse;
-  await checkRpIdHash(rp, response.getAuthenticatorData());
   const spki = response.getPublicKey();
   if (!spki || response.getPublicKeyAlgorithm() !== -7) throw new Error("The authority needs an ES256 passkey.");
   const key = await crypto.subtle.importKey("spki", spki, { name: "ECDSA", namedCurve: "P-256" }, true, ["verify"]);
@@ -127,4 +150,19 @@ export async function signAssertion(id: B, challenge: B): Promise<SignedAssertio
   const r = c.response as AuthenticatorAssertionResponse;
   await checkRpIdHash(rpId, r.authenticatorData);
   return { auth: new Uint8Array(r.authenticatorData), json: new Uint8Array(r.clientDataJSON), signature: new Uint8Array(r.signature) };
+}
+
+/** Whether `a` is what the passkey with the P-256 key `xy` signed for `challenge` on this site a moment ago, its user verified. The worker that opens the wallet checks this, and takes the page's word for nothing. */
+export async function checkAssertion(xy: Uint8Array, challenge: Uint8Array, a: SignedAssertion): Promise<void> {
+  const no = () => new Error("The passkey did not sign for this wallet.");
+  const text = btoa(String.fromCharCode(...challenge)).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
+  let c: { type?: unknown; challenge?: unknown; origin?: unknown; crossOrigin?: unknown } | null;
+  try { c = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(a.json)); } catch { throw no(); }
+  if (challenge.length !== 32 || c?.type !== "webauthn.get" || c.challenge !== text || c.origin !== location.origin || (c.crossOrigin ?? false) !== false) throw no();
+  await checkRpIdHash(relyingParty(), a.auth.slice().buffer);
+  // Bit 0: somebody was there. Bit 2: the authenticator knew them, by a PIN or a finger.
+  if ((a.auth[32]! & 5) !== 5) throw new Error("The passkey did not check who you are.");
+  let good = false;
+  try { good = p256.verify(a.signature, concat([a.auth, sha256(a.json)]), concat([Uint8Array.of(4), xy]), { format: "der", lowS: false }); } catch { /* not a signature, or not a key */ }
+  if (!good) throw no();
 }

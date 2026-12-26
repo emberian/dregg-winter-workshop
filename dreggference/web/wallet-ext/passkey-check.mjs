@@ -67,13 +67,13 @@ async function embedded() {
     const stored = await page.evaluate(() => localStorage.getItem("solana2-cipherclerk/2/vault")), record = JSON.parse(stored);
     assert.deepEqual([record.v, Object.keys(record), Object.keys(record.passkey)], [3, ["v", "kdf", "passkey"], ["id", "salt"]], "which passkey and what to ask it, and no key, sealed or not");
     assert.equal(record.passkey.id, credential.credentialId);
-    assert.equal(await page.evaluate(() => new Promise(r => { const q = indexedDB.open("solana2-cipherclerk"); q.onsuccess = () => r(q.result.objectStoreNames.length); })), 0, "nor in the browser's database");
+    assert.equal(await page.evaluate(() => new Promise(r => { const q = indexedDB.open("solana2-cipherclerk"); q.onsuccess = () => { const n = q.result.objectStoreNames.length; q.result.close(); indexedDB.deleteDatabase("solana2-cipherclerk").onsuccess = () => r(n); }; })), 0, "nor in the browser's database");
     await assert.rejects(page.evaluate(() => window.keeper.backup()), /no recovery code/);
     step("a passkey opens a wallet, which signs; the browser keeps the passkey's id and a salt");
 
     await enter();
     assert.equal(await page.evaluate(() => window.connect(true)), undefined, "a visit asks for nothing");
-    assert.equal(await page.evaluate(() => window.keeper.ofPasskey()), "locked");
+    assert.deepEqual(await page.evaluate(() => window.keeper.ofPasskey()), { makes: true, open: false });
     assert.deepEqual(await open("here"), mine);
     step("after a reload the same passkey opens the same wallet");
 
@@ -109,16 +109,99 @@ async function embedded() {
     await key.drop(gone.credentialId);
     await enter();
     await assert.rejects(open("here"), /No passkey was used/);
-    assert.equal(await page.evaluate(() => window.keeper.ofPasskey()), "locked");
+    assert.deepEqual(await page.evaluate(() => window.keeper.ofPasskey()), { makes: true, open: false });
     step("another passkey is another wallet, and without its passkey a wallet does not open");
 
     await key.remove();
-    const old = await authenticator(context, page, false);
     await page.evaluate(() => window.keeper.remove());
-    await enter();
-    await assert.rejects(open("new"), /gives no secret/);
-    assert.equal(await page.evaluate(() => window.keeper.exists()), false);
-    step(`an authenticator without the extension is refused, and no wallet is left behind (${(await old.held()).length} passkeys)`);
+    await gated(context, page);
+  } finally { await browser.close(); }
+}
+
+/** A passkey that can only sign: the browser stores the wallet, and the wallet asks the passkey before it opens. */
+async function gated(context, page) {
+  const device = await authenticator(context, page, false), enter = async () => { await page.goto(site); await page.evaluate(() => window.ready); };
+  const record = () => page.evaluate(() => localStorage.getItem("solana2-cipherclerk/2/vault")), state = () => page.evaluate(() => window.keeper.ofPasskey());
+  const passkey = which => page.evaluate(w => window.keeper.passkey(w), which), address = silent => page.evaluate(s => window.connect(s), silent);
+  // The dialogs are in a closed shadow tree: the one that is up is pressed by the keyboard, and gone when the next is another element.
+  const dialog = async shot => { const d = await page.waitForFunction(() => [...document.documentElement.children].find(e => e.tagName === "DIV")); if (shots) await page.screenshot({ path: join(shots, shot + ".png") }); return d; };
+  const press = async (d, tabs) => { for (let i = 0; i < tabs; i++) await page.keyboard.press("Tab"); await page.keyboard.press("Enter"); await page.waitForFunction(e => !e.isConnected, d); };
+  await enter();
+  const no = assert.rejects(passkey("new"), /No wallet was made/);
+  await dialog("passkey-store"); await page.keyboard.press("Escape"); await no;
+  assert.equal(await record(), null);
+  // The browser is told that the first passkey is of no use, and the simulated authenticator keeps it all the same.
+  for (const c of await device.held()) await device.drop(c.credentialId);
+
+  // One press of Tab for each button up to the one that is meant.
+  const made = passkey("new");
+  await press(await dialog("passkey-store"), 2);
+  await press(await dialog("passkey-code"), 3);
+  assert.equal(await made, true, "the user said that they have the code");
+  const mine = await address(false), stored = await record(), v = JSON.parse(stored), [credential, ...more] = await device.held(), code = await page.evaluate(() => window.keeper.backup());
+  assert.equal(more.length, 0);
+  assert.deepEqual([v.v, v.kdf, Object.keys(v), v.passkey.id, Buffer.from(v.passkey.key, "base64").length], [4, "browser", ["v", "kdf", "passkey", "iv", "ciphertext"], credential.credentialId, 64]);
+  assert.deepEqual(await state(), { makes: false, open: true });
+  step("a passkey without PRF: the user is told what storing the wallet means, stores it, and has its recovery code before it is used");
+
+  await enter();
+  assert.equal(await address(true), undefined, "a visit asks for nothing");
+  assert.deepEqual(await state(), { makes: false, open: false });
+  await assert.rejects(page.evaluate(() => window.keeper.backup()), /locked/);
+  const real = await page.evaluate(async () => {
+    const get = navigator.credentials.get.bind(navigator.credentials), copy = b => b.slice(0);
+    navigator.credentials.get = async o => {
+      const c = await get(o), { authenticatorData: a, clientDataJSON: j, signature: s } = c.response, had = [c.rawId, a, j, s].map(copy);
+      // Every later question gets this answer again.
+      navigator.credentials.get = async () => { const [rawId, authenticatorData, clientDataJSON, signature] = had.map(copy); return { rawId, response: { authenticatorData, clientDataJSON, signature } }; };
+      return c;
+    };
+    await window.keeper.passkey("here"); return window.connect(false);
+  });
+  assert.equal(real, mine);
+  assert((await device.held())[0].signCount > credential.signCount);
+  const signed = await page.evaluate(() => window.sign("after a reload"));
+  assert(ed25519.verify(un(signed.signature), new TextEncoder().encode("after a reload"), un(signed.key)));
+  // The answer that opened it once, given again, is of an old challenge.
+  await assert.rejects(passkey("here"), /did not sign for this wallet/);
+  step("after a reload it is locked, its code too, until the passkey signs, and an old signature opens nothing");
+
+  // Another passkey written into the record opens nothing: the ciphertext is of the first.
+  await enter();
+  const other = await page.evaluate(async () => {
+    const c = await navigator.credentials.create({ publicKey: { challenge: new Uint8Array(32), rp: { id: "localhost", name: "x" }, user: { id: new Uint8Array(16), name: "x", displayName: "x" }, pubKeyCredParams: [{ type: "public-key", alg: -7 }], authenticatorSelection: { userVerification: "required" } } });
+    const b64 = b => btoa(String.fromCharCode(...new Uint8Array(b))), k = c.response.getPublicKey();
+    return { id: b64(c.rawId), key: b64(k.slice(k.byteLength - 64)) };
+  });
+  await page.evaluate(r => localStorage.setItem("solana2-cipherclerk/2/vault", r), JSON.stringify({ ...v, passkey: other }));
+  await assert.rejects(passkey("here"), /lost the key/);
+  assert.deepEqual(await state(), { makes: false, open: false });
+  await page.evaluate(r => localStorage.setItem("solana2-cipherclerk/2/vault", r), stored);
+  await device.drop(Buffer.from(other.id, "base64").toString("base64"));
+  const again = address(false);
+  await press(await dialog("passkey-stored-locked"), 2);
+  assert.equal(await again, mine);
+  await assert.rejects(passkey("mine"), /recovery code/);
+  assert.equal(await record(), stored);
+  step("another passkey in the record opens nothing, and what a page asks of the locked wallet is answered after one press");
+
+  await page.evaluate(() => window.keeper.remove());
+  await enter();
+  await page.evaluate(c => window.keeper.restore(c), code);
+  assert.equal(await address(false), mine);
+  assert.equal(await state(), undefined);
+  step("its recovery code opens the same account with no passkey");
+}
+
+async function gatedAlone() {
+  const browser = await chromium.launch({ channel: "chromium" });
+  try {
+    const context = await browser.newContext(), page = await context.newPage();
+    context.setDefaultTimeout(20_000);
+    await page.goto(site); await page.evaluate(() => window.ready);
+    await gated(context, page);
+    await page.goto(site.replace("localhost", "127.0.0.1")); await page.evaluate(() => window.ready);
+    assert.equal(await page.evaluate(() => window.support(true)), "no", "a passkey is of a domain, and this is a number");
   } finally { await browser.close(); }
 }
 
@@ -290,4 +373,4 @@ async function inExtension() {
   } finally { await context.close(); }
 }
 
-try { if (process.argv.includes("--extension-authority")) await extensionAuthority(); else if (process.argv.includes("--ceremony")) await extensionCeremony(); else if (process.argv.includes("--offscreen")) await offscreenTransport(); else if (process.argv.includes("--custody")) await custody(); else if (process.argv.includes("--authority")) await authority(); else await Promise.all([embedded(), inExtension()]); step("done"); } finally { server.close(); await rm(tmp, { recursive: true, force: true }); }
+try { if (process.argv.includes("--hardware")) await gatedAlone(); else if (process.argv.includes("--extension-authority")) await extensionAuthority(); else if (process.argv.includes("--ceremony")) await extensionCeremony(); else if (process.argv.includes("--offscreen")) await offscreenTransport(); else if (process.argv.includes("--custody")) await custody(); else if (process.argv.includes("--authority")) await authority(); else await Promise.all([embedded(), inExtension()]); step("done"); } finally { server.close(); await rm(tmp, { recursive: true, force: true }); }

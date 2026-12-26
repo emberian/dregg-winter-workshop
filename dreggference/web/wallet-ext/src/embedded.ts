@@ -7,11 +7,11 @@ import type { Answer, DcApiPresentRequest, PublicSession, Wanted } from "./dcapi
 import type { Act, Credential, Policy } from "./credentials.ts";
 import type { Attempt, Kind } from "./gate.ts";
 import { fetched } from "./prover.ts";
-import { askPasskey, findPasskey, makePasskey, registerAuthority, signAssertion } from "./passkey.ts";
+import { type AuthorityRegistration, NoPrf, askPasskey, findPasskey, forgetPasskey, makePasskey, registerAuthority, signAssertion } from "./passkey.ts";
 import { type SolanaSquaredWallet, WALLET_NAME, createWallet, register } from "./provider.ts";
 import type { Delegation } from "./passkey-proofs.ts";
 import type { Review } from "./core.ts";
-import { draw } from "./ui.ts";
+import { button, draw, el } from "./ui.ts";
 
 import { type Network, type PageRequest, type Store } from "./wallet.ts";
 import { encode } from "./wire.ts";
@@ -42,10 +42,11 @@ export type Keeper = {
   fromSolana(signature: Uint8Array<ArrayBuffer>): Promise<void>;
   restore(code: string): Promise<void>;
   /** Open the wallet of a passkey: of the one that this browser's wallet is of, of one made now, or of one of this site's that the user picks. The last two take the
-   *  place of the wallet that is here. This browser keeps no key of it. */
-  passkey(which: "here" | "new" | "mine"): Promise<void>;
-  /** Whether a passkey opens the wallet that is here, and whether it is open now. */
-  ofPasskey(): Promise<"open" | "locked" | undefined>;
+   *  place of the wallet that is here. This browser keeps no key of it, unless the new passkey can only sign: then the user is asked whether this browser may store the wallet,
+   *  and is shown its recovery code. The answer is whether they said that they have saved one. */
+  passkey(which: "here" | "new" | "mine"): Promise<boolean>;
+  /** Whether a passkey is asked before the wallet that is here opens, whether it is open now, and whether the passkey makes its keys: if not, there is a recovery code. */
+  ofPasskey(): Promise<{ open: boolean; makes: boolean } | undefined>;
   /** The recovery code. */
   backup(): Promise<string>;
   /** The credentials it keeps, whole: they are for this page to show their holder, and for nobody else. */
@@ -172,6 +173,22 @@ export function prepareEmbedded(options: Options): () => Installed {
     try { return await call(method, [body, id], [body.buffer]); }
     finally { holders.delete(id); if (body.byteLength) body.fill(0); }
   };
+  /** A wallet that this browser stores, for a passkey that can only sign: what that is worth is said before anything is stored, and its recovery code is shown before it is used. */
+  const storeBehind = async (p: AuthorityRegistration): Promise<boolean> => {
+    try {
+      const yes = await dialog<boolean>((root, done) => root.replaceChildren(el("h1", "", "Store the wallet in this browser?"),
+        el("p", "", "This passkey can sign but cannot make a wallet’s keys. This browser can store the wallet instead, and Cipherclerk will ask for the passkey before it opens it."),
+        el("p", "danger", "The passkey does not encrypt the wallet. Whoever controls this browser profile can open the wallet without it."),
+        el("p", "", "Next you see a recovery code. You need it if the browser loses its data or you lose the passkey."),
+        el("div", "row", button("Cancel", "", () => done(undefined)), button("Store it here", "primary", () => done(true)))));
+      if (!yes) throw new Error("No wallet was made.");
+      await call("keepGated", [p]);
+    } catch (e) { await forgetPasskey(p.id); throw e; }
+    const code = await call<string>("backup");
+    return await dialog<boolean>((root, done) => root.replaceChildren(el("h1", "", "Save your recovery code"),
+      el("p", "", "Store this code with your passwords. Anyone with it can open your wallet and spend your balance."), el("code", "backup", code),
+      el("div", "row", button("Copy", "", () => navigator.clipboard.writeText(code)), button("Later", "", () => done(undefined)), button("I have saved it", "primary", () => done(true))))) ?? false;
+  };
   const keeper: Keeper = {
     enrollAuthority: async () => call("enrollAuthority", [await registerAuthority()]),
     approveTurn: (commitment, digest) => call("approveAuthority", [commitment, digest]),
@@ -197,17 +214,21 @@ export function prepareEmbedded(options: Options): () => Installed {
     restore: code => call("restore", [code]),
     async passkey(which) {
       if (which === "here") {
-        const saved = await call<Parameters<typeof askPasskey>[0] | null>("passkey");
-        if (!saved) throw new Error("No passkey opens this wallet.");
-        const { prf, auth } = await askPasskey(saved);
+        const { passkey, stored } = await call<{ passkey: Parameters<typeof askPasskey>[0] | null; stored?: boolean }>("passkey");
+        if (stored) { await call("unlockGated"); return false; }
+        if (!passkey) throw new Error("No passkey opens this wallet.");
+        const { prf, auth } = await askPasskey(passkey);
         try { await call("unlock", [prf, auth], [prf.buffer as ArrayBuffer, auth.buffer as ArrayBuffer]); }
         finally { if (prf.byteLength) prf.fill(0); }
-        return;
+        return false;
       }
       const salt = await call<Uint8Array>("prfSalt", [location.hostname]);
-      const p = which === "new" ? await makePasskey(salt, "Solana² account, " + new Date().toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" })) : await findPasskey(salt);
+      const p = which === "new" ? await makePasskey(salt, "Solana² account, " + new Date().toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" }), true)
+        : await findPasskey(salt).catch(e => { throw e instanceof NoPrf ? new Error("This passkey can only sign, so it brings no wallet with it. Use the wallet's recovery code.") : e; });
+      if (!("prf" in p)) return storeBehind(p);
       try { await call("keepPasskey", [p], [p.prf.buffer as ArrayBuffer]); }
       finally { if (p.prf.byteLength) p.prf.fill(0); }
+      return false;
     },
     ofPasskey: () => call("ofPasskey"),
     backup: () => call("backup"),

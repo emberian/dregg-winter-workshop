@@ -68,6 +68,7 @@ What the machines in the middle can do to you depends on [how the vault settles]
 |---|---|---|
 | A recovery code of 72 digits | The code opens it anywhere | Keep the code and settled proof data |
 | A passkey | It is there if your passkey manager has it elsewhere. There is no code | **No command takes your account out yet** |
+| A passkey that can only sign | You need the recovery code, which you see when you make the wallet. This browser stores the wallet, and the passkey does not encrypt it | Keep the recovery code and settled proof data |
 | Your Solana wallet | The same Solana wallet makes it again | Keep the recovery code and settled proof data |
 
 So for more than pocket money use a recovery code, and save it before you add anything.

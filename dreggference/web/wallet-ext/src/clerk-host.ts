@@ -27,7 +27,8 @@ export function serveClerk(start: StartClerk, warm?: Prove, passkeyUrl = "panzk_
     get: (key: string) => rpc.call("get", [key]),
     set: (key: string, value: unknown) => rpc.call<void>("set", [key, value]),
   };
-  const authority = new PasskeyProofs(passkeyUrl, store, (id, challenge) => rpc.call<SignedAssertion>("assert", [id, challenge]));
+  const sign = (id: Uint8Array, challenge: Uint8Array) => rpc.call<SignedAssertion>("assert", [id, challenge]);
+  const authority = new PasskeyProofs(passkeyUrl, store, sign);
   const prove = warm ?? prover(load(start.spends), load(start.names), load(start.pieces), true, start.credentials ? load(start.credentials) : undefined);
   const dcapi = new DcApiSessions(prove);
   const made = Core.load(start.wasm).then(core => new Wallet(core, store, async (kind, details, attempt) => {
@@ -38,7 +39,7 @@ export function serveClerk(start: StartClerk, warm?: Prove, passkeyUrl = "panzk_
   }, prove, () => {
     clearTimeout(timer);
     timer = setTimeout(() => { void rpc.call("expired"); }, LOCK_MINUTES * 60_000);
-  }, true));
+  }, true, sign));
   let queue: Promise<unknown> = Promise.resolve();
   const dispatch = async (method: string, [arg, second]: unknown[]): Promise<unknown> => {
     const w = await made;
@@ -87,14 +88,16 @@ export function serveClerk(start: StartClerk, warm?: Prove, passkeyUrl = "panzk_
         return;
       }
       case "prfSalt": return w.prfSalt(String(arg));
-      case "passkey": return (await w.passkey()).passkey;
+      case "passkey": return w.passkey();
+      case "keepGated": return w.keepGated(arg as AuthorityRegistration);
+      case "unlockGated": return w.unlock("");
       case "unlock": {
         const secret = arg as Uint8Array;
         try { await w.unlock("", secret, second as Uint8Array); } finally { secret.fill(0); }
         return;
       }
       case "keepPasskey": return w.keepPasskey(arg as CheckedPasskey, true);
-      case "ofPasskey": return await w.ofPasskey() ? w.account ? "open" : "locked" : undefined;
+      case "ofPasskey": { const asks = await w.asks(); return asks && { ...asks, open: w.account !== undefined }; }
       case "backup": return w.backup();
       case "credentials": return w.whole();
       case "preview": return w.preview(arg as { policy: Policy; act: Act });

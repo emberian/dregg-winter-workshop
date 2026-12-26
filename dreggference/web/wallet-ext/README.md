@@ -18,7 +18,10 @@ that others write to are the ones of `panzk_passkey::prf_custody`; the ledger's 
   Ed25519 key, as Solana has them, and pays fees there.
 * The one-time keys are of the vault as well. A passkey opens the same wallet where nobody has kept count of what was signed, and a new vault begins at the first key again.
 * The salt is of the site's name, so a wallet that the extension made and one that a site made are two, also with one passkey manager.
-* Seed derivation requires PRF support. An ES256 authenticator can separately enroll as a step-up or recovery authority through `Keeper.enrollAuthority()`. The returned commitment identifies the enrolled key. `approveTurn` accepts the commitment and a WalletAuthority turn digest. `delegate` accepts the commitment and public channel terms and returns a verified DRGDEL02 bundle.
+* A passkey without PRF makes no keys. In a page the wallet offers to store a random seed in the browser instead, and asks that passkey to sign a fresh challenge before it opens it (`Gated` in `src/vault.ts`). The
+  worker checks the signature, the site, the challenge and that the user was verified (`checkAssertion`). This is a check by software: the seed is encrypted under the browser's own key, so whoever controls the
+  browser's profile, or runs scripts as the page, does without the passkey. The page says so before it stores anything, and shows the recovery code before the wallet is used. The extension takes a PRF only.
+* An ES256 authenticator can separately enroll as a step-up or recovery authority through `Keeper.enrollAuthority()`. The returned commitment identifies the enrolled key. `approveTurn` accepts the commitment and a WalletAuthority turn digest. `delegate` accepts the commitment and public channel terms and returns a verified DRGDEL02 bundle.
 * The embedded wallet accepts a standard credential trade through `Keeper.presentTrade(body, signHolder)`. The worker creates the holder challenge and returns admission bytes after verification. For zero scope the credential pseudonym stays in the witness. A policy that requires checking a list of revoked pseudonyms refuses these private presentations. Recipients of scoped Dovetail showings can recognize the same issuer signature across scopes.
 
 * `Keeper.presentScoped` accepts credentials for a nonzero scope, including Dovetail ML-DSA-65. The current SVP2 wire contains part of the issuer signature that repeats when the same credential is shown. The anonymous trade API refuses that format.
@@ -115,7 +118,7 @@ Install the pinned toolchain once. Other modules use the repository toolchain.
     (cd wallet-ext/wallet-wasm && cargo test --locked)           # the readings, the light client, notes, guardians, credentials and disclosures with their proofs
     (cd wallet-ext/prover-wasm && cargo test --locked)           # spends proved, and jobs that do not add up
     (cd wallet-ext/art-wasm && cargo test --locked)              # pieces drawn, minted, checked, shown and given on
-    NODE_PATH=~/tools/playwright/node_modules node wallet-ext/passkey-check.mjs   # wallets of passkeys, with a simulated authenticator
+    NODE_PATH=~/tools/playwright/node_modules node wallet-ext/passkey-check.mjs   # wallets of passkeys, with a simulated authenticator; `--hardware` for one that can only sign
     node --test wallet-ext/tests/                                # who may answer a question, permissions, rates, the vault
     NODE_PATH=~/tools/playwright/node_modules node wallet-ext/playwright-check.mjs
     cargo test -p panzk-zkvm --test solana_squared_wallet_ext    # the engine's code on what the wallet signed
@@ -149,8 +152,8 @@ from `pqtr-sched`.
 | `src/gate.ts` | Who may answer the wallet's questions, permissions, rates |
 | `src/wallet.ts` | The wallet, in the extension and in a page |
 | `src/ledger.ts`, `node.ts` | What the wallet does with the pinned network, and HTTP to the node and to Solana |
-| `src/vault.ts` | The seed at rest: PBKDF2-SHA256 at 600,000 rounds, AES-256-GCM, and a passkey's PRF if asked for; in a page, a key of the browser's own; for a wallet of a passkey, which one it is |
-| `src/passkey.ts` | WebAuthn: whether a browser can, making a passkey, asking one for its secret |
+| `src/vault.ts` | The seed at rest: PBKDF2-SHA256 at 600,000 rounds, AES-256-GCM, and a passkey's PRF if asked for; in a page, a key of the browser's own, alone or behind a passkey that signs; for a wallet of a passkey, which one it is |
+| `src/passkey.ts` | WebAuthn: whether a browser can, making a passkey, asking one for its secret or its signature, checking a signature |
 
 ## What it does not do
 

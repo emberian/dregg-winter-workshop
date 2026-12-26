@@ -439,7 +439,7 @@ function Begin(p: { chain: Chain; session: Session; then: () => Promise<void> })
   const here = () => <div class="option"><Go of={fresh} name="Open an account here" busy="Making your keys…" quiet={first() !== "here"} />
     <p class="fine">This browser stores your key. Save your recovery code to use the wallet elsewhere.</p></div>;
   const key = () => <Show when={passkeys()}><div class="option"><ByPasskey session={session} name={session.waits() ? "Open my account" : "Open an account with a passkey"} busy="Waiting for your passkey…" quiet={first() !== "passkey"} then={byPasskey} />
-    <p class="fine">{session.waits() ? "This browser remembers which passkey opens your account, and none of its keys." : "A passkey has no recovery code. Losing it means losing access to the account."}</p></div></Show>;
+    <p class="fine">{session.waits() ? "Use the passkey that you opened this account with." : "Most passkeys make the account’s keys. There is then no recovery code, and losing the passkey means losing the account."}</p></div></Show>;
   return <>
     <p class="fine">A new account on {p.chain.network()?.name} requests {p.chain.network()?.oneTime ? "test SOL" : "private test notes"} from the faucet. Availability depends on its limits.</p>
     <Show when={session.trouble()}><p class="banner" role="alert">{session.trouble()}</p></Show>

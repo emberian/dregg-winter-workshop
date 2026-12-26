@@ -54,6 +54,12 @@ export async function open(s: Sealed, passphrase: string, prf?: Uint8Array): Pro
  *  profile uses the wallet. What it is for is that a copy of `localStorage` alone is of no use. */
 export type Kept = { v: 2; kdf: "browser"; iv: string; ciphertext: string };
 const KEPT = text("solana2-vault/browser");
+/** A seed kept as in `Kept`, which the wallet opens once a passkey has signed a fresh challenge (`checkAssertion`). The passkey has no secret to give, so it encrypts nothing: whoever runs
+ *  scripts as this page, or has the browser's profile, does without it. `key` is its P-256 key. The ciphertext is of this passkey alone: another one put in its place opens nothing. */
+export type Gated = { v: 4; kdf: "browser"; passkey: { id: string; key: string }; iv: string; ciphertext: string };
+const about = (k: Pick<Kept, "v"> | Pick<Gated, "v" | "passkey">) => k.v === 2 ? KEPT : text(`solana2-vault/browser/passkey/${k.passkey.id}/${k.passkey.key}`);
+/** The id and the key of the passkey that `v` asks for. */
+export const signerOf = (v: Gated): { id: B; xy: B } => ({ id: unb64(v.passkey.id), xy: unb64(v.passkey.key) });
 
 function keyHere(make: boolean): Promise<CryptoKey | undefined> {
   return new Promise((resolve, reject) => {
@@ -78,9 +84,13 @@ export async function sealHere(seed: Uint8Array): Promise<Kept> {
   const iv = random(12), key = (await keyHere(true))!;
   return { v: 2, kdf: "browser", iv: b64(iv), ciphertext: b64(new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData: KEPT }, key, seed as B))) };
 }
-export async function openHere(k: Kept): Promise<Uint8Array> {
+export async function sealGated(seed: Uint8Array, of: { id: Uint8Array; xy: Uint8Array }): Promise<Gated> {
+  const iv = random(12), key = (await keyHere(true))!, passkey = { id: b64(of.id), key: b64(of.xy) };
+  return { v: 4, kdf: "browser", passkey, iv: b64(iv), ciphertext: b64(new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData: about({ v: 4, passkey }) }, key, seed as B))) };
+}
+export async function openHere(k: Kept | Gated): Promise<Uint8Array> {
   const key = await keyHere(false);
-  try { return new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv: unb64(k.iv), additionalData: KEPT }, key!, unb64(k.ciphertext))); }
+  try { return new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv: unb64(k.iv), additionalData: about(k) }, key!, unb64(k.ciphertext))); }
   catch { throw new Error("This browser has lost the key of its wallet. Open the wallet again with its recovery code or with your Solana wallet."); }
 }
 

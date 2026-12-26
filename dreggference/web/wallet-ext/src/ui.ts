@@ -77,11 +77,11 @@ export async function prfOf(passkey: Sealed["passkey"] | null | undefined, binar
   try { return { prf: hex(p.prf), auth: hex(p.auth) }; } finally { p.prf.fill(0); }
 }
 
-function unlock(root: HTMLElement, d: { origin?: string; passkey?: Sealed["passkey"] | null; alone?: boolean }, line: Line) {
+function unlock(root: HTMLElement, d: { origin?: string; passkey?: Sealed["passkey"] | null; alone?: boolean; stored?: boolean }, line: Line) {
   if (d.alone) {
     const problem = el("p", "danger");
     problem.setAttribute("role", "alert");
-    root.replaceChildren(el("h1", "", "Open the wallet"), ...(d.origin ? [site(d.origin)] : []), el("p", "", "Your passkey makes its keys again. They leave memory when the wallet locks."), problem,
+    root.replaceChildren(el("h1", "", "Open the wallet"), ...(d.origin ? [site(d.origin)] : []), el("p", "", d.stored ? "This browser stores the wallet, and Cipherclerk asks for your passkey before it opens it." : "Your passkey makes its keys again. They leave memory when the wallet locks."), problem,
       el("div", "row", button("Not now", "", () => line.decide(null)), button("Use your passkey", "primary", async () => {
         problem.textContent = "";
         try { await line.attempt({ ...await prfOf(d.passkey, line.binary) }); await line.decide(true); } catch (e) { problem.textContent = said(e); }

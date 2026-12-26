@@ -12,7 +12,8 @@ in place of the wallet's page.
 seed under a key that the browser made and does not give out. It asks nothing that the page has just asked, and signs nothing it cannot read. Its seed is
 random, or is made of the user's Solana wallet's signature of a fixed text, so the same wallet opens the same account in any browser; whoever gets that
 signature has the account, which is why the text says so. That is for test networks. Or a passkey is the account: the authenticator makes the keys' secret again at each touch,
-and the browser keeps none of it ([how](wallet-ext/README.md#a-passkey-in-place-of-a-seed)).
+and the browser keeps none of it ([how](wallet-ext/README.md#a-passkey-in-place-of-a-seed)). A passkey that can only sign makes no keys: the browser then stores the wallet and asks for that
+passkey before it opens, which stops nobody who controls the browser's profile, and there is a recovery code.
 
 **What is checked.** The page pins the committee's entry when it first sees a node, and then checks every batch: a quorum's signatures on the header, and that
 each published byte is one the header commits to. Accounts are opened under the last header.

@@ -107,7 +107,7 @@ export function createSession(chain: Chain) {
   const [handed, setHanded] = createSignal<string>();
   /** Whether a wallet can be made of a passkey here, and whether one opens the wallet that this browser knows and has not yet. */
   const [passkeys, setPasskeys] = createSignal<Support>("no"), [waits, setWaits] = createSignal(false), [passkeyed, setPasskeyed] = createSignal(false);
-  void support().then(setPasskeys);
+  void support(true).then(setPasskeys);
   const solana = solanaWallets();
   /** The lists of whoever is here, on the network of a vault. */
   let listsOf: ((vault: string) => Store) | undefined;
@@ -163,7 +163,7 @@ export function createSession(chain: Chain) {
     if (current !== generation) return false;
     const passkey = await keeper?.ofPasskey();
     if (current !== generation) return false;
-    setWaits(passkey === "locked"); setPasskeyed(passkey !== undefined);
+    setWaits(passkey?.open === false); setPasskeyed(passkey?.makes === true);
     if (!account) return false;
     setTrouble(undefined);
     const pinned = w.features["solanasquared:verifyZodaLight"].network(), of = { address: account.address, publicKey: hex(new Uint8Array(account.publicKey)) };
@@ -215,6 +215,7 @@ export function createSession(chain: Chain) {
   async function start(from: "new" | "solana" | "passkey" | "my passkey" | { code: string }): Promise<void> {
     const current = generation, network = chain.network();
     if (!network) throw new Error("There is no network to connect to yet.");
+    let hasCode = typeof from === "object";
     const check = () => { if (current !== generation) throw new Error("Wallet or network changed. Open the wallet again."); };
     installed();
     if (!keeper) { if (!await connect()) throw new Error("The wallet gave no account."); return; }
@@ -230,7 +231,7 @@ export function createSession(chain: Chain) {
       check(); await keeper.fromSolana(signature);
     } else if (from === "passkey") {
       const mode = await keeper.ofPasskey() ? "here" : "new";
-      check(); await keeper.passkey(mode);
+      check(); hasCode = await keeper.passkey(mode);
     } else if (from === "my passkey") await keeper.passkey("mine");
     else if (from === "new") await keeper.keep();
     else await keeper.restore(from.code);
@@ -241,7 +242,7 @@ export function createSession(chain: Chain) {
     await connect();
     check();
     const mine = me()?.address;
-    if (typeof from === "object" && mine) { localStorage.setItem(SAVED, mine); setSaved(mine); }
+    if (hasCode && mine) { localStorage.setItem(SAVED, mine); setSaved(mine); }
   }
 
   /** Read once more what is there now. A reading that is under way may have begun before what was just done was noted, and would leave it "under way" until the next batch. */
@@ -254,7 +255,7 @@ export function createSession(chain: Chain) {
     clearTimeout(retry); retry = undefined;
     const pending: Promise<void> = (async () => {
       try {
-        const locked = await keeper?.ofPasskey() === "locked";
+        const locked = (await keeper?.ofPasskey())?.open === false;
         if (!active()) return;
         setWaits(locked);
         if (locked) return;
@@ -424,7 +425,9 @@ export function createSession(chain: Chain) {
     people: async () => directory().contacts({ kind: "contacts" }),
     save: (label: string, { name, owner, changes }: Person) => directory().contacts({ kind: "save", label, reviewed: { name, owner, changes } }),
     forget: (owner: string) => directory().contacts({ kind: "remove", owner }),
-    passkeys, waits, ofPasskey: async () => await keeper?.ofPasskey() !== undefined,
+    passkeys, waits,
+    /** Whether a passkey makes the wallet's keys, so that there is no recovery code. */
+    ofPasskey: async () => (await keeper?.ofPasskey())?.makes === true,
     registering, openAccount, credentials, asset, crossing, payment, payIn, me, view, trouble, elsewhere, showing, opening, connect, resume, start, solana, refresh, moved, act, actEntry, ledger: mine,
     /** Whether an exit that Solana can pay has waited longer than the network takes to pay it out. */
     overdue: (id: string) => { view(); return Date.now() - (payable.get(id) ?? Infinity) > 10_000; },
