@@ -733,4 +733,127 @@ theorem sparse_rv64 (hash : Digest → Digest → Digest) (env : Rv64Env) (p : S
 
 #assert_std_axioms path_binding check_cost handover stitchSkew_exact universalHolographicVk_sound sbpf_exact rv64_exact
 
+
+/-! A sparse sBPF proof starts its compute meter at zero. Carry the
+prefix's spent units through every step of the suffix. A system service
+observes the absolute meter and returns a relative one to the suffix. -/
+namespace Resume
+open SbpfWordSem
+
+def shift (u : Word) (s : St) : St := { s with cu := u + s.cu }
+
+def shiftOut (u : Word) : Out → Out
+  | .cont s => .cont (shift u s)
+  | .exit s => .exit (shift u s)
+
+def relative (u : Word) (sys : Sys) : Sys := fun h s =>
+  (sys h (shift u s)).map (shift (-u))
+
+def remaining (cfg : Cfg) (u : Word) : Cfg := { cfg with budget := cfg.budget - u }
+
+theorem exec_shift (cfg : Cfg) (ro : Bytes) (sys : Sys) (u : Word) (i : Insn) (s : St) :
+    SbpfWordSem.exec cfg ro sys i (shift u s) =
+      (SbpfWordSem.exec (remaining cfg u) ro (relative u sys) i s).map (shiftOut u) := by
+  have cancel (w : Word) : u + (-u + w) = w := by
+    rw [← BitVec.add_assoc, ← BitVec.sub_eq_add_neg, BitVec.sub_self, BitVec.zero_add]
+  cases i <;> simp only [SbpfWordSem.exec, remaining, relative, shift, shiftOut, BitVec.add_assoc,
+    Option.map_map, Function.comp_def, Option.map_some, cancel] <;>
+    first | rfl | split <;> first | rfl | (simp only [*, ↓reduceIte] <;> rfl)
+
+theorem run_shift (cfg : Cfg) (code : Word → Word) (ro : Bytes) (sys : Sys) (u : Word)
+    (le : u ≤ cfg.budget) (n : Nat) (s t : St)
+    (ok : run (remaining cfg u) code ro (relative u sys) n s = some t) :
+    run cfg code ro sys n (shift u s) = some (shift u t) := by
+  induction n generalizing s with
+  | zero => contradiction
+  | succ n ih =>
+    rw [run, step] at ok ⊢
+    simp only [remaining] at ok
+    by_cases h : s.cu < cfg.budget - u ∧ s.pc < cfg.numSlots
+    · simp only [h] at ok
+      have room : u + s.cu < cfg.budget := by
+        have hc : s.cu < cfg.budget - u := h.1
+        rw [BitVec.lt_def, BitVec.toNat_sub_of_le le] at hc
+        have hb := cfg.budget.isLt
+        rw [BitVec.lt_def, BitVec.toNat_add, Nat.mod_eq_of_lt (by omega)]
+        omega
+      simp only [show (shift u s).cu < cfg.budget ∧ (shift u s).pc < cfg.numSlots from ⟨room, h.2⟩]
+      simp only [shift]
+      cases hdec : decode cfg.ver cfg.numSlots s.pc (code s.pc) (code (s.pc + 1#64)) with
+      | none => simp [hdec] at ok
+      | some i =>
+        simp only [hdec, Option.bind_some] at ok ⊢
+        rw [show SbpfWordSem.exec cfg ro sys i { s with cu := u + s.cu } = _ from exec_shift cfg ro sys u i s]
+        change (match SbpfWordSem.exec (remaining cfg u) ro (relative u sys) i s with
+          | some (.cont a) => run (remaining cfg u) code ro (relative u sys) n a
+          | some (.exit a) => some a
+          | none => none) = some t at ok
+        cases e : SbpfWordSem.exec (remaining cfg u) ro (relative u sys) i s with
+        | none => simp [e] at ok
+        | some o =>
+          rw [e] at ok
+          cases o with
+          | cont a => exact ih a ok
+          | exit a => exact congrArg (Option.map (shift u)) (show some a = some t from ok)
+    · simp [h] at ok
+
+/-- Execute exactly n hot instructions. A miss, fault or early halt
+cannot be used to fabricate a boundary for a sparse suffix. -/
+def hot (m : Machine S O) (d : Descriptor O) : Nat → S → Option S
+  | 0, s => some s
+  | n + 1, s => do
+    let row ← d.find? (fun p => p.1 == m.address s)
+    let .inl a ← m.execute row.2 s | none
+    hot m d n a
+
+theorem hot_append (m : Machine S O) (d : Descriptor O)
+    (rows : ∀ p ∈ d, p.2 = m.lower p.1 (m.read p.1)) (n k : Nat) (s a : S)
+    (ok : hot m d n s = some a) : guest m (n+k) s = guest m k a := by
+  induction n generalizing s with
+  | zero =>
+    simp [hot] at ok
+    subst a
+    rw [Nat.zero_add]
+  | succ n ih =>
+    rw [hot] at ok
+    cases h : d.find? (fun p => p.1 == m.address s) with
+    | none => simp [h] at ok
+    | some p =>
+      have atPc : p.1 = m.address s :=
+        beq_iff_eq.mp (List.find?_some (p := fun p : Word × O => p.1 == m.address s) h)
+      simp only [Nat.succ_add, guest, cold, ← atPc, ← rows p (List.mem_of_find?_eq_some h)]
+      cases he : m.execute p.2 s with
+      | none => simp [h, he] at ok
+      | some v =>
+        cases v with
+        | inr t => simp [h, he] at ok
+        | inl t => exact ih t (by simpa [h, he] using ok)
+
+def stitched (cfg : Cfg) (code : Word → Word) (ro : Bytes) (sys : Sys)
+    (opened : OpenedSlots) (d : Descriptor (Option Insn)) (n k : Nat) (s : St) : Option St :=
+  if checkFutamuraSuperblock (sbpf cfg code ro sys) opened d then
+    (hot (sbpf cfg code ro sys) d n s).bind fun a =>
+      if a.cu ≤ cfg.budget then
+        (run (remaining cfg a.cu) code ro (relative a.cu sys) k { a with cu := 0 }).map (shift a.cu)
+      else none
+  else none
+
+theorem stitched_sound (cfg : Cfg) (code : Word → Word) (ro : Bytes) (sys : Sys)
+    (opened : OpenedSlots) (d : Descriptor (Option Insn)) (n k : Nat) (s t : St)
+    (ok : stitched cfg code ro sys opened d n k s = some t) :
+    run cfg code ro sys (n+k) s = some t := by
+  unfold stitched at ok
+  split at ok <;> try contradiction
+  rename_i cert
+  obtain ⟨a, ha, ok⟩ := Option.bind_eq_some_iff.mp ok
+  split at ok <;> try contradiction
+  rename_i limit
+  obtain ⟨r, hr, rfl⟩ := Option.map_eq_some_iff.mp ok
+  rw [← sbpf_exact, hot_append _ _ (check_cost cert).2 n k s a ha, sbpf_exact]
+  have h := run_shift cfg code ro sys a.cu limit k _ _ hr
+  simpa [shift] using h
+
+#assert_std_axioms exec_shift run_shift hot_append stitched_sound
+
+end Resume
 end PanZk.Zkvm.UniversalHolographicVk

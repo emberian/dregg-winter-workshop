@@ -7,7 +7,7 @@
 //! alone, so a program keeps it for every run it proves or checks.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use dsig_binfield::{BinZkProfile, Destination};
 
@@ -95,17 +95,17 @@ pub struct SparseProgramImage {
     slots: usize,
     entry: usize,
     ro_len: usize,
-    code: Tree,
-    ro: Tree,
+    code: Arc<Tree>,
+    ro: Arc<Tree>,
 }
 
 impl SparseProgramImage {
     pub fn new(version: SbpfVersion, code: &[u64], entry: usize, rodata: &[u8]) -> Self {
-        Self { version, slots: code.len(), entry, ro_len: rodata.len(), code: Tree::new(code), ro: Tree::new(&rodata_words(rodata)) }
+        Self { version, slots: code.len(), entry, ro_len: rodata.len(), code: Arc::new(Tree::new(code)), ro: Arc::new(Tree::new(&rodata_words(rodata))) }
     }
 
     /// Whether this is the image of a program of that shape; the words themselves are the caller's to vouch for.
-    fn fits(&self, input: &SbpfShardInput) -> bool {
+    pub(crate) fn fits(&self, input: &SbpfShardInput) -> bool {
         (self.version, self.slots, self.entry, self.ro_len)
             == (input.version, input.code_slots.len(), input.entry_pc, input.rodata.len())
     }
@@ -130,19 +130,38 @@ impl SparseProgramImage {
         tree.payload(tree.depth() - (bits - 1), (h - (top << (bits - 1))) as usize)
     }
 
-    /// Lean `Stmt.sparseProgDigest`.
-    pub fn digest(&self, layout: &SbpfLayout) -> Digest {
+    /// A new entry into exactly the same immutable image. Neither tree is
+    /// rebuilt when a register-only prefix resumes under the sparse book.
+    pub(crate) fn at_entry(&self, entry: usize) -> Option<Self> {
+        (entry < self.slots).then(|| Self { entry, ..self.clone() })
+    }
+
+    pub(crate) fn roots(&self) -> [Digest; 2] {
+        [self.code.root(), self.ro.root()]
+    }
+
+    pub(crate) fn code_page(&self, page: usize) -> Option<(Payload, Vec<Digest>)> {
+        let leaf = *self.code.leaves.get(page)?;
+        let path = (0..self.code.depth()).map(|l| self.code.levels[l as usize][(page >> l) ^ 1]).collect();
+        Some((leaf, path))
+    }
+
+    /// Lean `Stmt.sparseProgDigest`. Tree depths are forced by the two byte
+    /// lengths, including the single padded leaf of an empty data section.
+    pub(crate) fn digest_from_roots(
+        version: SbpfVersion, slots: usize, entry: usize, ro_len: usize, layout: &SbpfLayout, roots: [Digest; 2],
+    ) -> Digest {
+        let text = slots.div_ceil(8).max(1).next_power_of_two() as u64;
+        let ro = ro_len.div_ceil(64).max(1).next_power_of_two() as u64;
         let seed = ts12([
-            self.code_tag(),
-            self.version.as_u64(),
-            self.slots as u64,
-            self.entry as u64,
-            self.ro_len as u64,
-            layout.text_vaddr,
-            layout.ro_vaddr,
-            2 * self.ro_tag() + layout.gaps as u64,
+            2 * text, version.as_u64(), slots as u64, entry as u64, ro_len as u64,
+            layout.text_vaddr, layout.ro_vaddr, 6 * ro + layout.gaps as u64,
         ]);
-        hash(&join(seed, hash(&self.payload(1))))
+        hash(&join(seed, hash(&join(roots[0], roots[1]))))
+    }
+
+    pub fn digest(&self, layout: &SbpfLayout) -> Digest {
+        Self::digest_from_roots(self.version, self.slots, self.entry, self.ro_len, layout, self.roots())
     }
 }
 

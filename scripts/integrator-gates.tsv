@@ -608,6 +608,7 @@ agile-hidden	panzk-zkvm	lib	-	solana_squared::agile::tests::certified_defer_and_
 universal-vk	panzk-zkvm	lib	-	solana_squared::universal_vk::tests::cold_sparse_elf	light	-	--exact
 universal-vk	panzk-zkvm	lib	-	solana_squared::universal_vk::tests::cold_sparse_sbpf	light	-	--exact
 universal-vk	panzk-zkvm	lib	-	solana_squared::universal_vk::tests::loop_handover_and_promotion	light	-	--exact --nocapture
+universal-vk	panzk-zkvm	lib	-	solana_squared::universal_vk::tests::sbpf_loop_handover_and_promotion	light	-	--exact --nocapture
 agile-account	panzk-zkvm	lib	-	solana_squared::agile::	light	-	-
 agile-account	panzk-zkvm	lib	-	solana_squared::agile::	light	-	-
 agile-account	solana-squared-node	test:multi_node_e2e	-	agile::an_account_outlives_its_verifiers	heavy	GATE_GB=100	--nocapture --test-threads=1

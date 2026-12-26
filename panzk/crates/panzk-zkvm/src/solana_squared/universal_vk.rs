@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! One fixed key for sparse executions and inline RV64 loop certificates.
+//! One fixed key for sparse executions and inline RV64 and sBPF loop certificates.
 //! A publisher builds the image. The verifier takes only the public statement,
 //! proof, and (after promotion) a locally admitted Mosaic registry.
 //!
@@ -15,6 +15,7 @@ use dsig_binfield::BinZkProfile;
 use std::collections::HashMap;
 
 mod guest;
+mod sbpf;
 mod superblock;
 pub use guest::{RvImage, State};
 use guest::Opening;
@@ -86,6 +87,7 @@ impl PublicIo {
 
 pub enum Proof {
     Sbpf(Box<SparseRunProof>),
+    SbpfLoop(Box<sbpf::LoopReceipt>),
     Rv64(Box<RvProof>),
 }
 
@@ -147,6 +149,7 @@ fn stitch_skew(start: &State, kernel: &Kernel, proof: &HotProof, fuel: u64) -> R
 #[derive(Default)]
 pub struct UniversalHolographicVk {
     registered: HashMap<Digest, Kernel>,
+    registered_sbpf: HashMap<Digest, Kernel>,
 }
 
 impl UniversalHolographicVk {
@@ -214,6 +217,7 @@ impl UniversalHolographicVk {
         match (io, proof) {
             (PublicIo::Sbpf(io), Proof::Sbpf(p)) if *key == universal_key() =>
                 verify_sparse_run(io, p, BinZkProfile::Standard128).map_err(|e| format!("sBPF: {e:?}")),
+            (PublicIo::Sbpf(io), Proof::SbpfLoop(p)) => self.checked_sbpf(key, io, p, u32::MAX).map(|_| ()),
             (PublicIo::Rv64(io), Proof::Rv64(p)) => self.verify_rv(key, io, p),
             _ => Err("ISA or key mismatch".into()),
         }
@@ -267,10 +271,14 @@ impl UniversalHolographicVk {
     /// Admit only a verified inline run. The witness budget is in deterministic
     /// row evaluations per iteration. No authority or balances are transferred.
     pub fn promote(&mut self, io: &PublicIo, proof: &Proof, budget: u32) -> Result<VkAccount> {
-        let (PublicIo::Rv64(io), Proof::Rv64(p)) = (io, proof) else { return Err("expected RV64".into()); };
-        let k = self.checked_run(&universal_key(), io, p, budget)?.ok_or("missing certificate")?;
+        let (verified, registry) = match (io, proof) {
+            (PublicIo::Rv64(rv), Proof::Rv64(p)) => (self.checked_run(&universal_key(), rv, p, budget)?, &mut self.registered),
+            (PublicIo::Sbpf(s), Proof::SbpfLoop(p)) => (self.checked_sbpf(&universal_key(), s, p, budget)?, &mut self.registered_sbpf),
+            _ => return Err("expected an inline receipt".into()),
+        };
+        let k = verified.ok_or("missing certificate")?;
         let vk = mosaic_key(k.artifact.vk);
-        self.registered.insert(vk, k);
+        registry.insert(vk, k);
         Ok(VkAccount { vk, floor: None, commitment: io.before(), port: vec![], nonce: 0 })
     }
 
@@ -419,6 +427,56 @@ mod tests {
         assert_eq!(s.exit_code, 7);
         s.prog_digest[0] ^= 1;
         assert!(vk.verify(&universal_key(), &io, &proof).is_err());
+    }
+
+    #[test]
+    fn sbpf_loop_handover_and_promotion() {
+        let version = SbpfVersion::V3;
+        let mut code = vec![insn::exit(); 7];
+        // The hot block straddles two leaves. The cold suffix consumes r2.
+        code.extend([
+            insn::add64_imm(2, 3), insn::add64_imm(1, -1), insn::mov64_reg(4, 10), insn::or64_imm(4, 7),
+            insn::and64_imm(4, 15), insn::lsh64_imm(4, 4), insn::rsh64_imm(4, 4), insn::xor64_reg(5, 4),
+            insn::jne_imm(1, 0, -9), insn::stxdw(version, 3, 2, 0), insn::mov64_reg(0, 2),
+            insn::add64_imm(0, 7), insn::exit(),
+        ]);
+        code.resize(27, insn::exit());
+        let mut input = SbpfShardInput {
+            shard_index: 0, version, code_slots: code, entry_pc: 7, rodata: vec![9; 130],
+            initial_regs: [0; 10], initial_ram: Default::default(), layout: SbpfLayout::for_version(version, 64),
+            sys: SbpfSysCfg::default(), fuel_budget: 292,
+        };
+        input.initial_regs[0] = 32;
+        input.initial_regs[1] = u64::MAX - 1;
+        let addr = crate::sbpf_zk_exec::SBPF_MM_INPUT_START;
+        input.initial_regs[2] = addr;
+        input.initial_regs[9] = 0x200001000;
+        input.initial_ram.insert(addr, 42);
+        let image = SparseProgramImage::new(version, &input.code_slots, input.entry_pc, &input.rodata);
+        let mut vk = UniversalHolographicVk::default();
+        let key = universal_key();
+        let (reference, _) = UniversalHolographicVk::prove_sbpf(&input, &image).unwrap();
+        let (io, mut inline) = vk.prove_sbpf_gear(input.clone(), &image, Gear::U1 { slots: 9 }).unwrap();
+        assert_eq!(io, reference);
+        let PublicIo::Sbpf(s) = &io else { panic!() };
+        assert_eq!((s.exit_code, s.cu_used, s.words), (101, 292, 1));
+        let written = crate::gigacircuit_ram::SparseBoundarySlot { addr, pre_val: 42, post_val: 94 };
+        assert_eq!(s.words_digest, crate::sbpf_zk_exec::touched_digest(&[written]));
+        execute_leg(&vk, key, &io, &inline);
+        assert!(vk.promote(&io, &inline, 1).is_err());
+        let acct = vk.promote(&io, &inline, 128).unwrap();
+        let (again, registered) = vk.prove_sbpf_gear(input.clone(), &image, Gear::U2 { key: acct.vk }).unwrap();
+        assert_eq!(again, reference);
+        execute_leg(&vk, acct.vk, &again, &registered);
+        assert!(vk.verify(&key, &again, &registered).is_err());
+        assert!(UniversalHolographicVk::default().verify(&acct.vk, &again, &registered).is_err());
+        input.fuel_budget -= 1;
+        assert!(vk.prove_sbpf_gear(input, &image, Gear::U2 { key: acct.vk }).is_err());
+        let mut altered = s.clone();
+        altered.cu_used -= 1;
+        assert!(vk.verify(&key, &PublicIo::Sbpf(altered), &inline).is_err());
+        let Proof::SbpfLoop(p) = &mut inline else { panic!() };
+        p.check_boundaries(&vk, s);
     }
 
     #[test]

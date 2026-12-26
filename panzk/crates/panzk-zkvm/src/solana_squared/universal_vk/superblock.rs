@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Deterministic specialization of a register-only RV64 loop. Every row
+//! Deterministic specialization of register-only entry loops. Every row
 //! defines exactly one word from earlier words. Repetition uses affine SLBC
 //! references, with the last 32 words of each copy the inputs of the next.
 
@@ -123,6 +123,58 @@ impl Kernel {
             return Err("expected BEQ/BNE back to entry".into());
         }
         let taken = b.branch(regs[x], regs[y], f == 0);
+        Self::finish(root, entry, slots.len() as u32, b, regs, taken)
+    }
+
+    /// An sBPF branch is relative to the following slot. The sparse entry
+    /// book initializes r0 to zero, so this prefix never writes r0. It
+    /// preserves the frame pointer, RAM, stack, call tape and return data.
+    pub fn compile_sbpf(root: Hash, entry: u64, slots: &[u64]) -> Result<Self> {
+        if !(2..=1025).contains(&slots.len()) { return Err("sBPF loop size".into()); }
+        let mut b = Builder(Vec::new());
+        for v in [u64::from_le_bytes(*b"sBPFloop")].into_iter().chain(hash_words(root))
+            .chain([entry, slots.len() as u64]).chain(slots.iter().copied())
+        {
+            b.copy(lit(v));
+        }
+        let mut regs: [u32; 32] = std::array::from_fn(|i| i as u32);
+        let mut taken = None;
+        for (i, &raw) in slots.iter().enumerate() {
+            let op = raw as u8;
+            let dst = ((raw >> 8) & 15) as usize;
+            let src = ((raw >> 12) & 15) as usize;
+            let off = (raw >> 16) as i16;
+            let imm = ((raw as i64) >> 32) as u64;
+            let reg = op & 8 != 0;
+            if dst > 10 || src > 10 || (reg && imm != 0) || (!reg && src != 0) {
+                return Err("sBPF operands".into());
+            }
+            let a = word(regs[dst]);
+            let rhs = if reg { word(regs[src]) } else { lit(imm) };
+            if i + 1 == slots.len() {
+                if !matches!(op, 0x15 | 0x1d | 0x55 | 0x5d) || off != -(slots.len() as i16) {
+                    return Err("expected JEQ/JNE back to entry".into());
+                }
+                let r = if reg { regs[src] } else { b.copy(rhs) };
+                taken = Some(b.branch(regs[dst], r, op >> 4 == 1));
+                break;
+            }
+            if !(1..=9).contains(&dst) || off != 0 { return Err("sBPF loop destination or offset".into()); }
+            regs[dst] = match op {
+                0x07 | 0x0f => b.add(a, rhs),
+                0x47 | 0x4f => b.or(a, rhs),
+                0x57 | 0x5f => b.gate(a, rhs),
+                0xa7 | 0xaf => b.copy(xor(a, rhs)),
+                0xb7 | 0xbf => b.copy(rhs),
+                0x67 if imm < 64 => b.copy(shift(regs[dst], Sll(imm as u8))),
+                0x77 if imm < 64 => b.copy(shift(regs[dst], Srl(imm as u8))),
+                _ => return Err("outside sBPF hot fragment".into()),
+            };
+        }
+        Self::finish(root, entry, slots.len() as u32, b, regs, taken.ok_or("missing branch")?)
+    }
+
+    fn finish(root: Hash, entry: u64, slots: u32, mut b: Builder, regs: [u32; 32], taken: u32) -> Result<Self> {
         for r in regs { b.copy(word(r)); }
         let stride = b.0.len() as u32;
         debug_assert_eq!(taken, stride - 1);
@@ -145,7 +197,7 @@ impl Kernel {
             return Err("loop does not fit its Mosaic slots".into());
         }
         structure.resize(structure_size, BinExt::ZERO);
-        Ok(Self { root, entry, slots: slots.len() as u32, artifact, rows: b.0, structure, boundary_size })
+        Ok(Self { root, entry, slots, artifact, rows: b.0, structure, boundary_size })
     }
 
     pub fn realize_steps(&self) -> u32 { self.rows.len() as u32 }
