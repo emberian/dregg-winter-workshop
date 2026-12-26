@@ -25,7 +25,13 @@
 //!   hides it for `f < t` under the 24-byte wrap, and for `f <= t - 8` under the 10-byte one, whose shares are a ramp:
 //!   each past `t - 16` gives 16 of the seed's 256 bits ([`super::adaptive`]).
 //!
-//! L1 inbox payloads use [`super::l1_epoch_envelope`] independently of these tickets.
+//! ### What a set of keys reads, whichever keys they are
+//! An envelope is read by `t` checked keys ([`check_ticket_release`], [`single_use_ticket_verdict`]): they find a tape, and the tape has to make the whole header again, the shared
+//! `c_1` and the wrap of every seat, and its coins have to stay inside the reconciliation radius for every key that a seat's column admits ([`GGM_TICKET_KEY_BOUND`]). Then every
+//! seat's checked key reads its own share of that tape, whatever key it is, so every `t` of them find the same tape: an envelope is valid with one plaintext under all of them, or
+//! void under all of them. No probability is in it.
+//!
+//! A forced entry of L1's inbox is sealed to the ticket of its clock window ([`super::l1_window_ticket`]). [`super::l1_epoch_envelope`] is the per-epoch key that this replaces.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -37,8 +43,8 @@ use sha3::digest::XofReader;
 use zeroize::{Zeroize, Zeroizing};
 
 use super::{
-    D, FullRelease, GGM_RANK, Hash, Release, Setup, Vector, adaptive,
-    dirfree::check_release_against_u,
+    D, FullRelease, GGM_RANK, Hash, Poly, Release, Setup, Vector, adaptive,
+    dirfree::check_release_within,
     ticket_lease::{Owned, Signed, TicketLease, TicketName},
     field::interpolate,
     read, vectors,
@@ -57,6 +63,9 @@ pub const GGM_SMALL_WRAP_BYTES: usize = adaptive::COMPACT_HINT_BYTES + 16;
 pub const GGM_AEAD_TAG_BYTES: usize = 16;
 /// Deterministic seed tape length (`32 B`).
 pub const GGM_TAPE_BYTES: usize = 32;
+/// The largest coefficient of a ticket's key `x` and of its error `x'`: each is a sum of three ternary vectors. A release is a key of its seat's column when neither `z` nor
+/// `u - A^T z` goes beyond it ([`check_ticket_release`]).
+pub const GGM_TICKET_KEY_BOUND: i32 = 3;
 
 const _: () = {
     assert!(GGM_SHARED_C1_BYTES == 1_792);
@@ -279,7 +288,7 @@ impl GgmTicketMaster {
 
     const MAX_SLAB_HEIGHT: usize = 16;
 
-    fn check_slab(&self, setup: &Setup, tickets_per_slab: u32) -> Result<(), GgmEnvelopeError> {
+    pub(super) fn check_slab(&self, setup: &Setup, tickets_per_slab: u32) -> Result<(), GgmEnvelopeError> {
         if self.member >= setup.n
             || !tickets_per_slab.is_power_of_two()
             || tickets_per_slab > (1 << Self::MAX_SLAB_HEIGHT)
@@ -289,7 +298,7 @@ impl GgmTicketMaster {
         Ok(())
     }
 
-    fn slab_leaf(
+    pub(super) fn slab_leaf(
         &self,
         setup: &Setup,
         slab_id: u32,
@@ -420,7 +429,7 @@ impl GgmTicketMaster {
     }
 }
 
-fn ticket_u_leaf(epoch: u64, member: usize, slab_id: u32, ticket_j: u32, u_packed: &[u8]) -> Hash {
+pub(super) fn ticket_u_leaf(epoch: u64, member: usize, slab_id: u32, ticket_j: u32, u_packed: &[u8]) -> Hash {
     read(&mut xof(&[
         b"ssq/ggm-ticket/u-leaf/v1",
         &epoch.to_le_bytes(),
@@ -431,11 +440,11 @@ fn ticket_u_leaf(epoch: u64, member: usize, slab_id: u32, ticket_j: u32, u_packe
     ]))
 }
 
-fn ticket_tree_node(left: &Hash, right: &Hash) -> Hash {
+pub(super) fn ticket_tree_node(left: &Hash, right: &Hash) -> Hash {
     read(&mut xof(&[b"ssq/ggm-ticket/node/v1", left, right]))
 }
 
-fn verify_ticket_merkle(mut hash: Hash, mut idx: usize, path: &[Hash]) -> Hash {
+pub(super) fn verify_ticket_merkle(mut hash: Hash, mut idx: usize, path: &[Hash]) -> Hash {
     for sib in path {
         hash = if (idx & 1) == 0 {
             ticket_tree_node(&hash, sib)
@@ -642,7 +651,7 @@ pub fn single_use_envelope_seats(setup: &Setup, t: usize, env: &SingleUseTicketE
 }
 
 /// Whether an envelope that `t` seats open can be sealed to `u_keys`: one key a seat, the empty vector for a seat without keys, and `t` seats with keys at the least.
-fn seals_to(setup: &Setup, t: usize, u_keys: &[Vector]) -> bool {
+pub(super) fn seals_to(setup: &Setup, t: usize, u_keys: &[Vector]) -> bool {
     let held = u_keys.iter().filter(|u| !u.is_empty()).count();
     (4..=5).contains(&setup.k) && setup.n >= 4 && t >= 2 && t <= held && u_keys.len() == setup.n && u_keys.iter().all(|u| u.is_empty() || u.len() == setup.k)
 }
@@ -697,7 +706,7 @@ pub fn single_use_ticket_id(setup: &Setup, epoch: u64, slab_id: u32, ticket_j: u
     ]))
 }
 
-fn ggm_ticket_domain(
+pub(super) fn ggm_ticket_domain(
     setup: &Setup,
     epoch: u64,
     slab_id: u32,
@@ -752,6 +761,59 @@ fn small24_wrap_mask(
     ]))
 }
 
+/// The coins of a header, shown to whoever asks more of a tape than its header's bytes. The sender asks nothing (`()`).
+pub(super) trait HeaderCoins {
+    /// `r`, `e` and `c_1 = A r + e` before it is rounded.
+    #[inline(always)]
+    fn shared(&mut self, _setup: &Setup, _r: &[Poly], _e: &[Poly], _c1: &[Poly]) {}
+    /// Of a seat with a key: the sender reconciles `dot + flood`, with `dither`.
+    #[inline(always)]
+    fn seat(
+        &mut self,
+        _member: usize,
+        _dot: &[i64; adaptive::COMPACT_COORDS],
+        _flood: &[i32; adaptive::COMPACT_COORDS],
+        _dither: &[u8; adaptive::COMPACT_DITHER_BYTES],
+    ) {
+    }
+}
+
+impl HeaderCoins for () {}
+
+/// How far any key that a column admits can be from what the sender reconciled. A seat computes `<c_1, z>`, the sender reconciled `<u, r> + flood`, and with `u = A^T z + z'` and
+/// `c_1 = A r + delta (mod q)` the two differ by `<delta, z> - <z', r> - flood`. No coefficient of `z` or `z'` is beyond [`GGM_TICKET_KEY_BOUND`], so no coordinate of that is beyond
+/// `bound * (|delta|_1 + |r|_1) + |flood|_inf`, whatever the key is: [`HeaderReach::reach`].
+#[derive(Default)]
+pub(super) struct HeaderReach {
+    /// `|delta|_1 + |r|_1`, with `delta = e +` what the 14-bit rounding of `c_1` adds.
+    short: i64,
+    /// The largest `|flood|` of any seat's coordinate.
+    flood: i64,
+}
+
+impl HeaderReach {
+    pub(super) fn reach(&self) -> i64 {
+        GGM_TICKET_KEY_BOUND as i64 * self.short + self.flood
+    }
+}
+
+impl HeaderCoins for HeaderReach {
+    fn shared(&mut self, setup: &Setup, r: &[Poly], e: &[Poly], c1: &[Poly]) {
+        let q = setup.ring.q;
+        let rounding = |c: i32| {
+            let d = (decompress(compress(c as i64, q, GGM_SHARED_C1_BITS), q, GGM_SHARED_C1_BITS) - c).rem_euclid(q);
+            if d > q / 2 { d - q } else { d }
+        };
+        let delta: i64 = e.iter().flatten().zip(c1.iter().flatten()).map(|(&drawn, &c)| i64::from((drawn + rounding(c)).unsigned_abs())).sum();
+        self.short = delta + r.iter().flatten().map(|&v| i64::from(v.unsigned_abs())).sum::<i64>();
+    }
+
+    fn seat(&mut self, _member: usize, _dot: &[i64; adaptive::COMPACT_COORDS], flood: &[i32; adaptive::COMPACT_COORDS], _dither: &[u8; adaptive::COMPACT_DITHER_BYTES]) {
+        self.flood = flood.iter().fold(self.flood, |most, &v| most.max(i64::from(v.unsigned_abs())));
+    }
+}
+
+#[cfg(test)]
 fn build_ggm_header(
     setup: &Setup,
     domain: &Hash,
@@ -760,6 +822,49 @@ fn build_ggm_header(
     profile: GgmWrapProfile,
     u_keys: &[Vector],
     tape: &[u8; GGM_TAPE_BYTES],
+) -> Vec<u8> {
+    ggm_header(setup, domain, id, t, profile, u_keys, tape, &mut ())
+}
+
+/// Tapes that a sender tries before it gives up: the first comes from its seed as it is, and each further one from the seed and its number.
+pub(super) const GGM_SEAL_ATTEMPTS: u32 = 16;
+
+/// The tape that a sender seals with and the header it makes: the first tape of `raw_seed` whose coins stay within `radius` ([`HeaderReach`]). An opener reads no other
+/// ([`ticket_plaintext_of_tape`]), so a sender passes over a tape that leaves the radius: at 4 to 64 seats that takes a rounding sum more than three standard deviations over
+/// its mean together with a flooding coin at the very end of its range. `None`: none of [`GGM_SEAL_ATTEMPTS`] tapes stays within.
+pub(super) fn sealing_tape(
+    setup: &Setup,
+    epoch: u64,
+    slab_id: u32,
+    ticket_j: u32,
+    t: usize,
+    u_keys: &[Vector],
+    raw_seed: &[u8; GGM_TAPE_BYTES],
+    radius: i64,
+) -> Option<([u8; GGM_TAPE_BYTES], Vec<u8>)> {
+    let profile = GgmWrapProfile::for_threshold(t);
+    let id = single_use_ticket_id(setup, epoch, slab_id, ticket_j);
+    let domain = ggm_ticket_domain(setup, epoch, slab_id, ticket_j, t, profile, u_keys);
+    (0..GGM_SEAL_ATTEMPTS).find_map(|attempt| {
+        let seed = if attempt == 0 { *raw_seed } else { read(&mut xof(&[b"ssq/ggm-ticket/reseal/v1", raw_seed, &attempt.to_le_bytes()])) };
+        let tape = canonical_ggm_tape(setup, epoch, slab_id, ticket_j, t, u_keys, &seed);
+        let mut reach = HeaderReach::default();
+        let header = ggm_header(setup, &domain, &id, t, profile, u_keys, &tape, &mut reach);
+        (reach.reach() <= radius).then_some((tape, header))
+    })
+}
+
+/// The header that `tape` makes: every coin of it is the tape's.
+#[inline(always)]
+pub(super) fn ggm_header<C: HeaderCoins>(
+    setup: &Setup,
+    domain: &Hash,
+    id: &Hash,
+    t: usize,
+    profile: GgmWrapProfile,
+    u_keys: &[Vector],
+    tape: &[u8; GGM_TAPE_BYTES],
+    coins: &mut C,
 ) -> Vec<u8> {
     let width = match profile {
         GgmWrapProfile::Compact10 => 1usize,
@@ -798,6 +903,7 @@ fn build_ggm_header(
     let e = sample_vec();
     let q = setup.ring.q;
     let c1 = setup.product_plus(&r, &e, false);
+    coins.shared(setup, &r, &e, &c1);
     let mut raw = pack(
         c1.into_iter()
             .flatten()
@@ -816,6 +922,7 @@ fn build_ggm_header(
         let mut noise64 = [0i32; adaptive::COMPACT_COORDS];
         sample_normals(&mut rng, flood, &mut noise64);
         let dither: [u8; adaptive::COMPACT_DITHER_BYTES] = read(&mut rng);
+        coins.seat(i, &dot, &noise64, &dither);
         let (hint_bytes, r_seed) = adaptive::reconcile_seal_64(&dot, &noise64, &dither, q);
         raw.extend_from_slice(&hint_bytes);
         match profile {
@@ -844,11 +951,11 @@ fn expand_tape_from_seed16(domain: &Hash, id: &Hash, seed16: &[u8; 16]) -> [u8; 
     tape
 }
 
-fn ggm_aead_key(domain: &Hash, id: &Hash, tape: &[u8; GGM_TAPE_BYTES]) -> [u8; 32] {
+pub(super) fn ggm_aead_key(domain: &Hash, id: &Hash, tape: &[u8; GGM_TAPE_BYTES]) -> [u8; 32] {
     adaptive::rom_compact_aead_key(domain, id, tape)
 }
 
-fn ggm_aad(domain: &Hash, id: &Hash, header: &[u8], extra_aad: &[u8]) -> Hash {
+pub(super) fn ggm_aad(domain: &Hash, id: &Hash, header: &[u8], extra_aad: &[u8]) -> Hash {
     read(&mut xof(&[
         b"ssq/ggm-ticket/aad/v1",
         domain,
@@ -1026,8 +1133,8 @@ pub fn seal_single_use_ticket(
     let profile = GgmWrapProfile::for_threshold(t);
     let id = single_use_ticket_id(setup, epoch, slab_id, ticket_j);
     let domain = ggm_ticket_domain(setup, epoch, slab_id, ticket_j, t, profile, u_keys);
-    let tape = canonical_ggm_tape(setup, epoch, slab_id, ticket_j, t, u_keys, raw_seed);
-    let mut ct = build_ggm_header(setup, &domain, &id, t, profile, u_keys, &tape);
+    let (tape, mut ct) =
+        sealing_tape(setup, epoch, slab_id, ticket_j, t, u_keys, raw_seed, adaptive::reconcile_radius(setup.ring.q)).ok_or(GgmEnvelopeError::Parameters)?;
     let extra_aad = blind_token.as_ref().map_or([0; 32], |token| token.serial);
     let aead = ChaCha20Poly1305::new((&ggm_aead_key(&domain, &id, &tape)).into());
     let body = aead
@@ -1053,8 +1160,40 @@ pub fn seal_single_use_ticket(
     ))
 }
 
+/// The plaintext of `env` if `tape` makes it: the whole header again, byte for byte (`c_1` and the wrap of every seat, also of the seats whose keys nobody gave), with coins
+/// inside the reconciliation radius ([`HeaderReach`]), and the body under the tape's key with `extra_aad`. Then every `t` checked keys find this tape, and no other
+/// ([`single_use_ticket_verdict`]). The caller has checked [`seals_to`].
+pub(super) fn ticket_plaintext_of_tape(
+    setup: &Setup,
+    t: usize,
+    u_keys: &[Vector],
+    env: &SingleUseTicketEnvelope,
+    extra_aad: &[u8],
+    tape: &[u8; GGM_TAPE_BYTES],
+) -> Option<Vec<u8>> {
+    let profile = GgmWrapProfile::for_threshold(t);
+    let hdr_len = profile.header_bytes_for_rank(setup.k, setup.n);
+    if env.ciphertext.len() < hdr_len + GGM_AEAD_TAG_BYTES {
+        return None;
+    }
+    let id = single_use_ticket_id(setup, env.epoch, env.slab_id, env.ticket_j);
+    let domain = ggm_ticket_domain(setup, env.epoch, env.slab_id, env.ticket_j, t, profile, u_keys);
+    let (header, body) = env.ciphertext.split_at(hdr_len);
+    // The tape that keys find is the one its first half expands to ([`ticket_tape_of_keys`]); another with the same half is found by nobody.
+    if profile == GgmWrapProfile::SmallCommittee24 && expand_tape_from_seed16(&domain, &id, tape.first_chunk().expect("32 bytes")) != *tape {
+        return None;
+    }
+    let mut reach = HeaderReach::default();
+    if ggm_header(setup, &domain, &id, t, profile, u_keys, tape, &mut reach) != header || reach.reach() > adaptive::reconcile_radius(setup.ring.q) {
+        return None;
+    }
+    let aead = ChaCha20Poly1305::new((&ggm_aead_key(&domain, &id, tape)).into());
+    aead.decrypt(&Nonce::default(), Payload { msg: body, aad: &ggm_aad(&domain, &id, header, extra_aad) }).ok()
+}
+
 /// Deterministic public `reopen` of a [`SingleUseTicketEnvelope`] from its `32 B` `tape` alone
-/// (`0` secret keys required; bit-exact Fujisaki–Okamoto header re-synthesis).
+/// (`0` secret keys required; bit-exact Fujisaki–Okamoto header re-synthesis). A tape whose coins leave the reconciliation radius reopens nothing: no set of keys reads such
+/// an envelope either ([`single_use_ticket_verdict`]).
 pub fn reopen_single_use_ticket(
     setup: &Setup,
     t: usize,
@@ -1065,89 +1204,46 @@ pub fn reopen_single_use_ticket(
     if !seals_to(setup, t, u_keys) {
         return Err(GgmEnvelopeError::Parameters);
     }
-    let profile = GgmWrapProfile::for_threshold(t);
-    let hdr_len = profile.header_bytes_for_rank(setup.k, setup.n);
-    if env.ciphertext.len() < hdr_len + GGM_AEAD_TAG_BYTES {
-        return Err(GgmEnvelopeError::Ciphertext);
-    }
-    let id = single_use_ticket_id(setup, env.epoch, env.slab_id, env.ticket_j);
-    let domain = ggm_ticket_domain(
-        setup,
-        env.epoch,
-        env.slab_id,
-        env.ticket_j,
-        t,
-        profile,
-        u_keys,
-    );
-    let (header, body) = env.ciphertext.split_at(hdr_len);
-    if build_ggm_header(setup, &domain, &id, t, profile, u_keys, tape) != header {
-        return Err(GgmEnvelopeError::Ciphertext);
-    }
-    let extra_aad = env.token_aad();
-    let aead = ChaCha20Poly1305::new((&ggm_aead_key(&domain, &id, tape)).into());
-    aead.decrypt(
-        &Nonce::default(),
-        Payload {
-            msg: body,
-            aad: &ggm_aad(&domain, &id, header, &extra_aad),
-        },
-    )
-    .map_err(|_| GgmEnvelopeError::Ciphertext)
+    ticket_plaintext_of_tape(setup, t, u_keys, env, &env.token_aad(), tape).ok_or(GgmEnvelopeError::Ciphertext)
 }
 
-/// Threshold-open a [`SingleUseTicketEnvelope`] using `>= t` single-use GGM releases for
-/// `(env.slab_id, env.ticket_j)`, returning `(tape, plaintext)` iff re-encryption matches byte-for-byte.
-pub fn open_single_use_ticket(
-    setup: &Setup,
-    t: usize,
-    u_keys: &[Vector],
-    env: &SingleUseTicketEnvelope,
-    releases: &[Release],
-) -> Result<([u8; GGM_TAPE_BYTES], Vec<u8>), GgmEnvelopeError> {
-    if !seals_to(setup, t, u_keys) {
-        return Err(GgmEnvelopeError::Parameters);
+/// A release that its seat's column of the ticket admits. Only [`check_ticket_release`] makes one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckedTicketRelease {
+    member: usize,
+    z: Vector,
+}
+
+impl CheckedTicketRelease {
+    pub fn member(&self) -> usize {
+        self.member
     }
+}
+
+/// `release` as a key of the column `u` of its seat: `z` with `u = A^T z + z' (mod q)` and no coefficient of `z` or `z'` beyond [`GGM_TICKET_KEY_BOUND`]. What a seat derives
+/// from its tree is such a key ([`GgmTicketMaster::release_and_puncture`]). A seat whose column has no such key gives nothing that counts, as if it were silent.
+pub fn check_ticket_release(setup: &Setup, u: &[Poly], release: &Release) -> Result<CheckedTicketRelease, GgmEnvelopeError> {
+    check_release_within(setup, u, release, GGM_TICKET_KEY_BOUND)
+        .map(|z| CheckedTicketRelease { member: release.member, z })
+        .map_err(|_| GgmEnvelopeError::InvalidRelease(release.member))
+}
+
+/// What an envelope is, read with `t` checked keys.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GgmTicketVerdict {
+    /// The tape that makes the envelope again, and what it sealed.
+    Valid { tape: [u8; GGM_TAPE_BYTES], plaintext: Vec<u8> },
+    /// No tape makes it. Nothing is read, by anybody.
+    Void,
+}
+
+/// The tape that `keys` find in the header of `env`: each key reads its seat's share, and the shares are interpolated. `keys` are `t`, of distinct seats that have a key in
+/// `u_keys`, and the header is whole.
+fn ticket_tape_of_keys(setup: &Setup, t: usize, u_keys: &[Vector], env: &SingleUseTicketEnvelope, keys: &[&CheckedTicketRelease]) -> [u8; GGM_TAPE_BYTES] {
     let profile = GgmWrapProfile::for_threshold(t);
-    let hdr_len = profile.header_bytes_for_rank(setup.k, setup.n);
-    if env.ciphertext.len() < hdr_len + GGM_AEAD_TAG_BYTES {
-        return Err(GgmEnvelopeError::Ciphertext);
-    }
-
-    let mut seen = vec![false; setup.n];
-    let mut keys = Vec::with_capacity(t);
-    for rel in releases {
-        if rel.member >= setup.n || u_keys[rel.member].is_empty() {
-            return Err(GgmEnvelopeError::InvalidRelease(rel.member));
-        }
-        if seen[rel.member] {
-            return Err(GgmEnvelopeError::DuplicateMember(rel.member));
-        }
-        let z = check_release_against_u(setup, &u_keys[rel.member], rel)
-            .map_err(|_| GgmEnvelopeError::InvalidRelease(rel.member))?;
-        seen[rel.member] = true;
-        if keys.len() < t {
-            keys.push((rel.member, z));
-        }
-    }
-    if keys.len() < t {
-        return Err(GgmEnvelopeError::TooFewReleases {
-            got: keys.len(),
-            need: t,
-        });
-    }
-
     let id = single_use_ticket_id(setup, env.epoch, env.slab_id, env.ticket_j);
-    let domain = ggm_ticket_domain(
-        setup,
-        env.epoch,
-        env.slab_id,
-        env.ticket_j,
-        t,
-        profile,
-        u_keys,
-    );
-    let header = &env.ciphertext[..hdr_len];
+    let domain = ggm_ticket_domain(setup, env.epoch, env.slab_id, env.ticket_j, t, profile, u_keys);
+    let header = &env.ciphertext[..profile.header_bytes_for_rank(setup.k, setup.n)];
     let c1_bytes = (setup.k * D * GGM_SHARED_C1_BITS) / 8;
     let (raw_c1, wraps) = header.split_at(c1_bytes);
     let q = setup.ring.q;
@@ -1163,21 +1259,22 @@ pub fn open_single_use_ticket(
     let step = profile.wrap_bytes();
     let mut xs = Vec::with_capacity(t);
     let mut shares = vec![0u16; width * t];
-    for ((i, z), share) in keys.iter().zip(shares.chunks_exact_mut(width)) {
-        xs.push((*i + 1) as u16);
-        let start = *i * step;
-        let dot = adaptive::inner_stride4(&c1, z);
+    for (key, share) in keys.iter().zip(shares.chunks_exact_mut(width)) {
+        let i = key.member;
+        xs.push((i + 1) as u16);
+        let start = i * step;
+        let dot = adaptive::inner_stride4(&c1, &key.z);
         let (hint_bytes, masked) = wraps[start..start + step]
             .split_first_chunk::<{ adaptive::COMPACT_HINT_BYTES }>()
             .expect("wrap bytes");
         let r_seed = adaptive::reconcile_open_64(&dot, hint_bytes, q);
         match profile {
             GgmWrapProfile::Compact10 => {
-                let mask = adaptive::rom_compact_wrap_mask(&domain, &id, *i, &r_seed);
+                let mask = adaptive::rom_compact_wrap_mask(&domain, &id, i, &r_seed);
                 share[0] = u16::from_le_bytes([masked[0], masked[1]]) ^ mask;
             }
             GgmWrapProfile::SmallCommittee24 => {
-                let mask = small24_wrap_mask(&domain, &id, *i, &r_seed);
+                let mask = small24_wrap_mask(&domain, &id, i, &r_seed);
                 for lane in 0..8 {
                     let lo = masked[2 * lane] ^ mask[2 * lane];
                     let hi = masked[2 * lane + 1] ^ mask[2 * lane + 1];
@@ -1190,15 +1287,110 @@ pub fn open_single_use_ticket(
     let targets: Vec<u16> = (1..=t).map(|i| (setup.n + i) as u16).collect();
     let recovered_u16 = interpolate(&xs, &shares, &targets, width);
     let recovered_bytes: Vec<u8> = recovered_u16.into_iter().flat_map(u16::to_le_bytes).collect();
-    let tape: [u8; GGM_TAPE_BYTES] = match profile {
+    match profile {
         GgmWrapProfile::Compact10 => recovered_bytes[..32].try_into().unwrap(),
         GgmWrapProfile::SmallCommittee24 => {
             let seed16: [u8; 16] = recovered_bytes[..16].try_into().unwrap();
             expand_tape_from_seed16(&domain, &id, &seed16)
         }
-    };
-    let pt = reopen_single_use_ticket(setup, t, u_keys, env, &tape)?;
-    Ok((tape, pt))
+    }
+}
+
+/// [`single_use_ticket_verdict`] with the body's authenticated data given by the caller.
+pub(super) fn ticket_verdict(
+    setup: &Setup,
+    t: usize,
+    u_keys: &[Vector],
+    env: &SingleUseTicketEnvelope,
+    extra_aad: &[u8],
+    releases: &[&CheckedTicketRelease],
+) -> Result<GgmTicketVerdict, GgmEnvelopeError> {
+    if !seals_to(setup, t, u_keys) || releases.len() > t {
+        return Err(GgmEnvelopeError::Parameters);
+    }
+    if releases.len() < t {
+        return Err(GgmEnvelopeError::TooFewReleases { got: releases.len(), need: t });
+    }
+    let mut seen = vec![false; setup.n];
+    for r in releases {
+        if r.member >= setup.n || u_keys[r.member].is_empty() {
+            return Err(GgmEnvelopeError::InvalidRelease(r.member));
+        }
+        if std::mem::replace(&mut seen[r.member], true) {
+            return Err(GgmEnvelopeError::DuplicateMember(r.member));
+        }
+    }
+    if env.ciphertext.len() < GgmWrapProfile::for_threshold(t).header_bytes_for_rank(setup.k, setup.n) + GGM_AEAD_TAG_BYTES {
+        return Ok(GgmTicketVerdict::Void);
+    }
+    let tape = ticket_tape_of_keys(setup, t, u_keys, env, releases);
+    Ok(match ticket_plaintext_of_tape(setup, t, u_keys, env, extra_aad, &tape) {
+        Some(plaintext) => GgmTicketVerdict::Valid { tape, plaintext },
+        None => GgmTicketVerdict::Void,
+    })
+}
+
+/// What `env` is, read with exactly `t` releases of distinct seats, each checked against its seat's column in `u_keys` ([`check_ticket_release`]). An error is the caller's:
+/// other parameters than the envelope's, or releases that are not such `t`. Nothing that a sender wrote is one: bytes that no tape makes are [`GgmTicketVerdict::Void`].
+///
+/// **Every such `t` releases give the same verdict.** Say one set finds a tape `T` and the verdict is valid. Then `T` makes the whole header, and its coins are inside the
+/// reconciliation radius: with `c_1 = A r + delta (mod q)` and a checked key `z` of seat `i` (`u_i = A^T z + z'`, no coefficient of `z`, `z'` beyond
+/// [`GGM_TICKET_KEY_BOUND`]), the seat's `<c_1, z>` is `<u_i, r> + <delta, z> - <z', r>`, at most [`adaptive::reconcile_radius`] from what the sender reconciled, in every
+/// coordinate. So it reads the seed that masks its share ([`adaptive::reconcile_open_coord`]), and its share is the value of `T`'s polynomial at its seat. That holds for every
+/// seat and every checked key of it, so any other `t` interpolate the same polynomial and find `T`, and what follows is a function of `T` and the envelope. A set whose verdict is
+/// void therefore has no neighbour whose verdict is valid.
+pub fn single_use_ticket_verdict(
+    setup: &Setup,
+    t: usize,
+    u_keys: &[Vector],
+    env: &SingleUseTicketEnvelope,
+    releases: &[CheckedTicketRelease],
+) -> Result<GgmTicketVerdict, GgmEnvelopeError> {
+    ticket_verdict(setup, t, u_keys, env, &env.token_aad(), &releases.iter().collect::<Vec<_>>())
+}
+
+/// Threshold-open a [`SingleUseTicketEnvelope`] using `>= t` single-use GGM releases for
+/// `(env.slab_id, env.ticket_j)`, returning `(tape, plaintext)` iff re-encryption matches byte-for-byte. Every release is checked, so that a false one names its seat, and the
+/// first `t` are read: which `t` makes no difference ([`single_use_ticket_verdict`]).
+pub fn open_single_use_ticket(
+    setup: &Setup,
+    t: usize,
+    u_keys: &[Vector],
+    env: &SingleUseTicketEnvelope,
+    releases: &[Release],
+) -> Result<([u8; GGM_TAPE_BYTES], Vec<u8>), GgmEnvelopeError> {
+    if !seals_to(setup, t, u_keys) {
+        return Err(GgmEnvelopeError::Parameters);
+    }
+    if env.ciphertext.len() < GgmWrapProfile::for_threshold(t).header_bytes_for_rank(setup.k, setup.n) + GGM_AEAD_TAG_BYTES {
+        return Err(GgmEnvelopeError::Ciphertext);
+    }
+
+    let mut seen = vec![false; setup.n];
+    let mut keys = Vec::with_capacity(t);
+    for rel in releases {
+        if rel.member >= setup.n || u_keys[rel.member].is_empty() {
+            return Err(GgmEnvelopeError::InvalidRelease(rel.member));
+        }
+        if seen[rel.member] {
+            return Err(GgmEnvelopeError::DuplicateMember(rel.member));
+        }
+        let key = check_ticket_release(setup, &u_keys[rel.member], rel)?;
+        seen[rel.member] = true;
+        if keys.len() < t {
+            keys.push(key);
+        }
+    }
+    if keys.len() < t {
+        return Err(GgmEnvelopeError::TooFewReleases {
+            got: keys.len(),
+            need: t,
+        });
+    }
+    match single_use_ticket_verdict(setup, t, u_keys, env, &keys)? {
+        GgmTicketVerdict::Valid { tape, plaintext } => Ok((tape, plaintext)),
+        GgmTicketVerdict::Void => Err(GgmEnvelopeError::Ciphertext),
+    }
 }
 
 // ============================================================================
@@ -2454,5 +2646,288 @@ mod tests {
             policy.verify_roster(7, &cloud_cartel),
             Err(DomainCapError::OperatorCapExceeded { .. })
         ));
+    }
+
+    /// `n` seats with keys of ticket `j` of a slab of four: the setup, the seats' trees, and the keys that a sender seals to.
+    fn seats_of_a_ticket(n: usize, epoch: u64, slab: u32, j: u32) -> (Setup, Vec<GgmTicketMaster>, Vec<Vector>) {
+        let setup = Setup::new_single_use([0x51; 32], n).unwrap();
+        let masters: Vec<_> = (0..n).map(|i| GgmTicketMaster::from_seed(i, epoch, [i as u8 + 1; 32])).collect();
+        let trees: Vec<_> = masters.iter().map(|m| m.build_slab_tree(&setup, slab, 4).unwrap()).collect();
+        let roots: Vec<Hash> = trees.iter().map(TicketSlabTree::root).collect();
+        let columns: Vec<_> = trees.iter().map(|tr| tr.open_column(j).unwrap()).collect();
+        let u = verify_all_ticket_columns(&setup, epoch, slab, j, 4, &roots, &columns).unwrap();
+        (setup, masters, u)
+    }
+
+    /// Every way of taking `k` of `0..n`, ascending.
+    fn subsets(n: usize, k: usize) -> Vec<Vec<usize>> {
+        fn go(from: usize, n: usize, k: usize, taken: &mut Vec<usize>, out: &mut Vec<Vec<usize>>) {
+            if taken.len() == k {
+                return out.push(taken.clone());
+            }
+            for i in from..n {
+                taken.push(i);
+                go(i + 1, n, k, taken, out);
+                taken.pop();
+            }
+        }
+        let mut out = Vec::new();
+        go(0, n, k, &mut Vec::new(), &mut out);
+        out
+    }
+
+    /// One verdict an envelope, whichever seats' keys read it. A sealed envelope is valid with its plaintext under every set of `t` keys, in any order. An envelope whose
+    /// wraps are as sealed for every seat but the last, and wrong there, is void under every set: also under the sets without the last seat, whose keys do find the tape,
+    /// because the tape makes another wrap for that seat. Were the header compared at the wraps of the keys that read, such an envelope would be valid under some sets and void
+    /// under the others.
+    #[test]
+    fn every_set_of_keys_reads_an_envelope_alike() {
+        for (n, t) in [(4usize, 3usize), (7, 5), (27, 19)] {
+            let (epoch, slab, j) = (7u64, 3u32, 1u32);
+            let (setup, mut masters, u) = seats_of_a_ticket(n, epoch, slab, j);
+            let (env, tape) = seal_single_use_ticket(&setup, epoch, slab, j, t, &u, None, b"one verdict", &[0x61; 32]).unwrap();
+            let (other, _) = seal_single_use_ticket(&setup, epoch, slab, j, t, &u, None, b"one verdict", &[0x62; 32]).unwrap();
+            let keys: Vec<CheckedTicketRelease> = masters
+                .iter_mut()
+                .map(|m| {
+                    let given = m.release_and_puncture(&setup, slab, j).unwrap().into_release();
+                    check_ticket_release(&setup, &u[given.member], &given).unwrap()
+                })
+                .collect();
+            let sets = if n <= 7 {
+                subsets(n, t)
+            } else {
+                vec![(0..t).collect(), (n - t..n).collect(), (0..n).filter(|i| i % 4 != 1).take(t).collect(), (0..n).rev().step_by(2).chain((0..n).filter(|i| i % 2 == 1)).take(t).collect()]
+            };
+            if n <= 7 {
+                assert_eq!(sets.len(), if n == 4 { 4 } else { 21 });
+            }
+            let read = |env: &SingleUseTicketEnvelope, set: &[usize]| {
+                single_use_ticket_verdict(&setup, t, &u, env, &set.iter().map(|i| keys[*i].clone()).collect::<Vec<_>>())
+            };
+            let valid = Ok(GgmTicketVerdict::Valid { tape, plaintext: b"one verdict".to_vec() });
+            for set in &sets {
+                assert_eq!(read(&env, set), valid, "n={n} {set:?}");
+                let back: Vec<usize> = set.iter().rev().copied().collect();
+                assert_eq!(read(&env, &back), valid, "n={n} {back:?}");
+            }
+
+            let step = GgmWrapProfile::for_threshold(t).wrap_bytes();
+            let last = GGM_SHARED_C1_BYTES + (n - 1) * step;
+            let wrong = |change: &dyn Fn(&mut [u8])| {
+                let mut e = env.clone();
+                change(&mut e.ciphertext[last..last + step]);
+                e
+            };
+            let wrongs = [
+                wrong(&|w| w[0] ^= 1),
+                wrong(&|w| w[adaptive::COMPACT_HINT_BYTES] ^= 0x80),
+                wrong(&|w| w.copy_from_slice(&other.ciphertext[last..last + step])),
+                wrong(&|w| w.fill(0)),
+            ];
+            let honest: Vec<&CheckedTicketRelease> = keys[..t].iter().collect();
+            for (which, wrong) in wrongs.iter().enumerate() {
+                assert_ne!(wrong.ciphertext, env.ciphertext);
+                assert_eq!(ticket_tape_of_keys(&setup, t, &u, wrong, &honest), tape, "n={n} wrong wrap {which}: the other seats' keys find the tape");
+                for set in &sets {
+                    assert_eq!(read(wrong, set), Ok(GgmTicketVerdict::Void), "n={n} wrong wrap {which} {set:?}");
+                }
+            }
+            // And the shared part, the body, and an envelope cut short.
+            let mut c1 = env.clone();
+            c1.ciphertext[5] ^= 4;
+            let mut body = env.clone();
+            *body.ciphertext.last_mut().unwrap() ^= 1;
+            let mut short = env.clone();
+            short.ciphertext.truncate(last + step + GGM_AEAD_TAG_BYTES - 1);
+            for set in &sets {
+                for e in [&c1, &body, &short] {
+                    assert_eq!(read(e, set), Ok(GgmTicketVerdict::Void));
+                }
+            }
+
+            // What is not `t` keys of distinct seats is the caller's error, and no verdict.
+            let all: Vec<usize> = (0..n).collect();
+            assert_eq!(read(&env, &all[..t - 1]), Err(GgmEnvelopeError::TooFewReleases { got: t - 1, need: t }));
+            assert_eq!(read(&env, &all[..t + 1]), Err(GgmEnvelopeError::Parameters));
+            let mut twice = all[..t].to_vec();
+            twice[t - 1] = 0;
+            assert_eq!(read(&env, &twice), Err(GgmEnvelopeError::DuplicateMember(0)));
+        }
+    }
+
+    /// Everything that a header's tape draws.
+    #[derive(Default)]
+    struct Drawn {
+        r: Vector,
+        delta: Vector,
+        seats: Vec<(usize, [i64; adaptive::COMPACT_COORDS], [i32; adaptive::COMPACT_COORDS], [u8; adaptive::COMPACT_DITHER_BYTES])>,
+        reach: HeaderReach,
+    }
+
+    impl HeaderCoins for Drawn {
+        fn shared(&mut self, setup: &Setup, r: &[Poly], e: &[Poly], c1: &[Poly]) {
+            self.reach.shared(setup, r, e, c1);
+            let q = setup.ring.q;
+            self.r = r.to_vec();
+            self.delta = e
+                .iter()
+                .zip(c1)
+                .map(|(e, c)| {
+                    std::array::from_fn(|i| {
+                        let d = (decompress(compress(c[i] as i64, q, GGM_SHARED_C1_BITS), q, GGM_SHARED_C1_BITS) - c[i]).rem_euclid(q);
+                        e[i] + if d > q / 2 { d - q } else { d }
+                    })
+                })
+                .collect();
+        }
+
+        fn seat(&mut self, member: usize, dot: &[i64; adaptive::COMPACT_COORDS], flood: &[i32; adaptive::COMPACT_COORDS], dither: &[u8; adaptive::COMPACT_DITHER_BYTES]) {
+            self.reach.seat(member, dot, flood, dither);
+            self.seats.push((member, *dot, *flood, *dither));
+        }
+    }
+
+    /// The pair `(z, z')` with every coefficient `bound` or `-bound` (or zero), signed so that `<delta, z> - <z', r>` is `bound * (|delta|_1 + |r|_1)` at the stride-4
+    /// coordinate `h`: as far as a key of that size can push it.
+    fn pushed(delta: &[Poly], r: &[Poly], h: usize, bound: i32) -> (Vector, Vector) {
+        let at = adaptive::COMPACT_STRIDE * h;
+        let aligned = |against: &[Poly], sign: i32| -> Vector {
+            against
+                .iter()
+                .map(|p| {
+                    let mut out = [0; D];
+                    for i in 0..D {
+                        let wrap = if i <= at { 1 } else { -1 };
+                        out[(D + at - i) % D] = sign * bound * wrap * p[i].signum();
+                    }
+                    out
+                })
+                .collect()
+        };
+        (aligned(delta, 1), aligned(r, -1))
+    }
+
+    /// The reconciliation boundary. A seat reads its share when what it computes, `<c_1, z>`, is within the radius of what the sender reconciled. For the keys that the
+    /// seats do have, the difference is the `<delta, z> - <z', r> - flood` that [`HeaderReach`] bounds, coordinate by coordinate. For a key that pushes one coordinate as far
+    /// as its size allows, a key of size 3 stays inside the reach and reads the sender's bits at every coordinate of every tape here, and a key of size 4, which the check
+    /// of a release admitted before, reads other bits at some: with such a key one set of seats would find the tape and another would not. No column here has such a key (a
+    /// header's coins are drawn from a hash of the columns), which is why this is arithmetic on the coins and no envelope.
+    #[test]
+    fn the_reach_of_a_tape_holds_every_key_of_three_and_a_key_of_four_passes_the_radius() {
+        let (n, t, epoch, slab, j) = (4usize, 3usize, 7u64, 3u32, 2u32);
+        let (setup, mut masters, u) = seats_of_a_ticket(n, epoch, slab, j);
+        let q = setup.ring.q;
+        let radius = adaptive::reconcile_radius(q);
+        let profile = GgmWrapProfile::for_threshold(t);
+        let id = single_use_ticket_id(&setup, epoch, slab, j);
+        let domain = ggm_ticket_domain(&setup, epoch, slab, j, t, profile, &u);
+        let given: Vec<FullRelease> = masters.iter_mut().map(|m| m.release_and_puncture(&setup, slab, j).unwrap()).collect();
+        let short = |bytes: &[u8]| vectors(unpack(bytes, 4).map(|v| v - 4), setup.k);
+        let norm1 = |v: &[Poly]| v.iter().flatten().map(|c| i64::from(c.unsigned_abs())).sum::<i64>();
+
+        let (mut missed_at_four, mut widest, mut furthest) = (0usize, 0i64, 0i64);
+        for seed in 0u8..12 {
+            let tape = canonical_ggm_tape(&setup, epoch, slab, j, t, &u, &[seed; 32]);
+            let mut drawn = Drawn::default();
+            let header = ggm_header(&setup, &domain, &id, t, profile, &u, &tape, &mut drawn);
+            assert_eq!(header, build_ggm_header(&setup, &domain, &id, t, profile, &u, &tape));
+            let reach = drawn.reach.reach();
+            let sum = norm1(&drawn.delta) + norm1(&drawn.r);
+            assert_eq!(drawn.seats.len(), n);
+            assert_eq!(reach, 3 * sum + drawn.seats.iter().flat_map(|s| s.2).map(|f| i64::from(f.unsigned_abs())).max().unwrap());
+            assert!(reach <= radius, "tape {seed}: reach {reach} over {radius}");
+            widest = widest.max(reach);
+            let c1 = vectors(unpack(&header[..GGM_SHARED_C1_BYTES], GGM_SHARED_C1_BITS).map(|x| decompress(x, q, GGM_SHARED_C1_BITS)), setup.k);
+
+            for (member, dot, flood, dither) in &drawn.seats {
+                // The seat's own key: what it computes is where the bound's algebra puts it.
+                let (z, z_err) = (short(&given[*member].z_bytes), short(&given[*member].z_err_bytes));
+                assert!(z.iter().chain(&z_err).flatten().all(|c| c.abs() <= GGM_TICKET_KEY_BOUND));
+                let computes = adaptive::inner_stride4(&c1, &z);
+                let (dz, zr) = (adaptive::inner_stride4(&drawn.delta, &z), adaptive::inner_stride4(&z_err, &drawn.r));
+                let betas: Vec<u8> = unpack(dither, 3).take(adaptive::COMPACT_COORDS).map(|b| b as u8).collect();
+                for h in 0..adaptive::COMPACT_COORDS {
+                    let reconciled = dot[h] + i64::from(flood[h]);
+                    let off = dz[h] - zr[h] - i64::from(flood[h]);
+                    assert_eq!((computes[h] - reconciled - off).rem_euclid(i64::from(q)), 0, "tape {seed} seat {member} coordinate {h}");
+                    assert!(off.abs() <= reach);
+                    furthest = furthest.max(off.abs());
+
+                    // A key of each size that pushes this coordinate as far as it goes, either way.
+                    let (hint, bits) = adaptive::reconcile_seal_coord(reconciled, betas[h], q);
+                    assert_eq!(adaptive::reconcile_open_coord(computes[h], hint, q), bits);
+                    for way in [1i64, -1] {
+                        let at_three = way * 3 * sum - i64::from(flood[h]);
+                        assert!(at_three.abs() <= reach);
+                        assert_eq!(adaptive::reconcile_open_coord(reconciled + at_three, hint, q), bits, "tape {seed} seat {member} coordinate {h}");
+                        let at_four = way * 4 * sum - i64::from(flood[h]);
+                        if adaptive::reconcile_open_coord(reconciled + at_four, hint, q) != bits {
+                            assert!(at_four.abs() > radius);
+                            missed_at_four += 1;
+                        }
+                    }
+                }
+            }
+
+            // Such keys are vectors: the pair for one coordinate, and its products.
+            let h = (usize::from(seed) * 5 + 3) % adaptive::COMPACT_COORDS;
+            for bound in [3, 4] {
+                let (z, z_err) = pushed(&drawn.delta, &drawn.r, h, bound);
+                assert!(z.iter().chain(&z_err).flatten().all(|c| c.abs() <= bound));
+                assert_eq!(adaptive::inner_stride4(&drawn.delta, &z)[h] - adaptive::inner_stride4(&z_err, &drawn.r)[h], i64::from(bound) * sum);
+            }
+        }
+        assert!(missed_at_four > 0, "no key of size 4 left the radius");
+        println!("radius {radius}; widest reach of 12 tapes {widest}; furthest that a seat's own key was {furthest}; coordinates that a key of size 4 misread {missed_at_four}");
+    }
+
+    /// A release is a key of a ticket's column up to coefficients of 3. One of 4, in the key or in what it leaves of the column, is a key for the pairs of a batch
+    /// ([`super::super::dirfree`]) and none here.
+    #[test]
+    fn a_release_beyond_three_is_no_key_of_a_ticket() {
+        use super::super::dirfree::check_release_against_u;
+        let setup = Setup::new_single_use([0x51; 32], 4).unwrap();
+        let small: Vector = (0..setup.k).map(|p| std::array::from_fn(|i| ((7 * i + 3 * p) % 7) as i32 - 3)).collect();
+        let none: Vector = vec![[0; D]; setup.k];
+        let with_four = |v: &Vector| {
+            let mut v = v.clone();
+            v[1][17] = 4;
+            v
+        };
+        let release = |z: &Vector| Release { member: 2, bytes: pack(z.iter().flatten().map(|&v| v + 4), 4) };
+        for (z, z_err, admitted) in [(small.clone(), small.clone(), true), (small.clone(), none, true), (with_four(&small), small.clone(), false), (small.clone(), with_four(&small), false)] {
+            let u = setup.product_plus(&z, &z_err, true);
+            assert!(check_release_against_u(&setup, &u, &release(&z)).is_ok());
+            assert_eq!(check_ticket_release(&setup, &u, &release(&z)).map(|k| k.member()), if admitted { Ok(2) } else { Err(GgmEnvelopeError::InvalidRelease(2)) });
+        }
+        // No key of a seat without a column.
+        assert_eq!(check_ticket_release(&setup, &[], &release(&small)).map(|k| k.member()), Err(GgmEnvelopeError::InvalidRelease(2)));
+    }
+
+    /// With fewer than 16 seats to open it, a tape is the expansion of its first half, and that is the tape which keys find. A header made of a tape with the same half and
+    /// another tail is made again by that tape, and by none that any keys find: it is void under keys, and so it reopens nothing.
+    #[test]
+    fn a_tape_that_no_keys_find_reopens_nothing() {
+        let (n, t, epoch, slab, j) = (4usize, 3usize, 7u64, 3u32, 0u32);
+        let (setup, mut masters, u) = seats_of_a_ticket(n, epoch, slab, j);
+        let (env, tape) = seal_single_use_ticket(&setup, epoch, slab, j, t, &u, None, b"sealed", &[0x44; 32]).unwrap();
+        let given: Vec<Release> = masters.iter_mut().map(|m| m.release_and_puncture(&setup, slab, j).unwrap().into_release()).collect();
+        assert_eq!(reopen_single_use_ticket(&setup, t, &u, &env, &tape).unwrap(), b"sealed");
+        assert_eq!(open_single_use_ticket(&setup, t, &u, &env, &given).unwrap(), (tape, b"sealed".to_vec()));
+
+        let mut other = tape;
+        other[31] ^= 1;
+        let profile = GgmWrapProfile::for_threshold(t);
+        let id = single_use_ticket_id(&setup, epoch, slab, j);
+        let domain = ggm_ticket_domain(&setup, epoch, slab, j, t, profile, &u);
+        let mut ciphertext = build_ggm_header(&setup, &domain, &id, t, profile, &u, &other);
+        let aad = ggm_aad(&domain, &id, &ciphertext, &[0; 32]);
+        let body = ChaCha20Poly1305::new((&ggm_aead_key(&domain, &id, &other)).into()).encrypt(&Nonce::default(), Payload { msg: b"sealed", aad: &aad }).unwrap();
+        ciphertext.extend_from_slice(&body);
+        let forged = SingleUseTicketEnvelope { ciphertext, ..env.clone() };
+        assert_eq!(open_single_use_ticket(&setup, t, &u, &forged, &given), Err(GgmEnvelopeError::Ciphertext));
+        assert_eq!(reopen_single_use_ticket(&setup, t, &u, &forged, &other), Err(GgmEnvelopeError::Ciphertext));
+        assert_eq!(reopen_single_use_ticket(&setup, t, &u, &forged, &tape), Err(GgmEnvelopeError::Ciphertext));
     }
 }

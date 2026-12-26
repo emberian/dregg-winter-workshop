@@ -17,8 +17,7 @@ use super::flow_curve::{FlowBatchAggregate, FlowBatchShare, FlowEpochKey, Q0, Q1
 use super::flow_share_proof::{FlowShareKeys, FlowShareProof, verify_flow_share};
 use super::slot_encrypt::{
     Release, Setup,
-    dirfree::check_release_against_u,
-    ggm_envelope::{SingleUseTicketColumn, verify_single_use_column},
+    ggm_envelope::{SingleUseTicketColumn, check_ticket_release, verify_single_use_column},
 };
 
 pub type Key = [u8; 32];
@@ -144,7 +143,7 @@ impl Answered {
             if seats[column.member] {
                 continue;
             }
-            if verify_single_use_column(setup, epoch, slab, ticket, tickets, root, column).is_ok_and(|u| check_release_against_u(setup, &u, release).is_ok()) {
+            if verify_single_use_column(setup, epoch, slab, ticket, tickets, root, column).is_ok_and(|u| check_ticket_release(setup, &u, release).is_ok()) {
                 seats[column.member] = true;
             }
         }

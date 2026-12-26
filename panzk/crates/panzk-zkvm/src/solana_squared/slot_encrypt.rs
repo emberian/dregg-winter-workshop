@@ -64,6 +64,8 @@ mod field;
 pub mod ggm_envelope;
 #[path = "slot_encrypt/l1_epoch_envelope.rs"]
 pub mod l1_epoch_envelope;
+#[path = "slot_encrypt/l1_window_ticket.rs"]
+pub mod l1_window_ticket;
 #[path = "slot_encrypt/index.rs"]
 mod index;
 #[path = "slot_encrypt/proof.rs"]
@@ -93,20 +95,26 @@ pub use ggm_envelope::{
     AttestedSeatRegistration, chaumian_voprf, verify_seat_hardware_attestation,
 };
 pub use ggm_envelope::{
-    BlindTicketToken, CombinatorialLeg, DomainCapError, DomainCapPolicy, DomainCapSummary,
+    BlindTicketToken, CheckedTicketRelease, CombinatorialLeg, DomainCapError, DomainCapPolicy, DomainCapSummary,
     GGM_AEAD_TAG_BYTES, GGM_COMPACT_WRAP_BYTES, GGM_SHARED_C1_BYTES, GGM_SMALL_WRAP_BYTES,
-    GGM_TAPE_BYTES, GgmEnvelopeError, GgmTicketMaster, GgmWrapProfile, NO_TICKET_KEYS, PreFetchedTicket,
+    GGM_TAPE_BYTES, GGM_TICKET_KEY_BOUND, GgmEnvelopeError, GgmTicketMaster, GgmTicketVerdict, GgmWrapProfile, NO_TICKET_KEYS, PreFetchedTicket,
     SealedPayload, SeatFailureDomain, SeatTeeVendor, SingleUseTicketColumn,
     SingleUseTicketEnvelope, SpentTicketSerialSet, TicketSlab, TicketSlabTree, canonical_ggm_tape,
-    open_single_use_ticket, reopen_single_use_ticket,
+    check_ticket_release, open_single_use_ticket, reopen_single_use_ticket,
     seal_single_use_ticket,
-    seat_attestation_report_data, single_use_envelope_seats, single_use_ticket_id, verify_all_ticket_columns,
+    seat_attestation_report_data, single_use_envelope_seats, single_use_ticket_id, single_use_ticket_verdict, verify_all_ticket_columns,
     verify_single_use_column,
 };
 /// Shares of a key over GF(2^16), for what seals to a threshold of the committee beside the envelopes (`round_layer`).
 #[cfg(feature = "full")]
 pub(super) use field::interpolate as gf16_interpolate;
 pub use index::ChallengeCode;
+pub use l1_window_ticket::{
+    L1_ENTRY_HEADER_BYTES, L1_WINDOW_AAD_BYTES, L1_WINDOW_AAD_TAG, L1_WINDOW_LOG2_DEFAULT, L1_WINDOW_LOG2_MAX, L1_WINDOW_LOG2_MIN, L1_WINDOW_MIN_SLOTS_LEFT, L1_WINDOW_PREFIX_BYTES,
+    L1_WINDOW_SLAB_FLAG, L1_WINDOW_SLAB_LOG2, L1WindowEpoch, L1WindowKeys, L1WindowSeatTree, L1WindowSend, L1WindowTicket, SOLANA_MAX_PROCESSING_AGE, l1_entry_header, l1_window_aad,
+    l1_window_blockhash_age, l1_window_key_hash, l1_window_of_slot, l1_window_payload_overhead, l1_window_send, l1_window_slab_ticket, l1_window_slots_left, open_l1_window_ticket,
+    seal_l1_window_ticket, verify_l1_window_column,
+};
 pub use l1_epoch_envelope::{
     L1EnvelopeError, L1EpochEnvelope, L1EpochHints, L1EpochPublicKey, L1EpochSeatShare, L1InboxDecryptionShare,
     combine_l1_inbox_opening, partial_decrypt_l1_inbox_entry, seal_l1_epoch_envelope,

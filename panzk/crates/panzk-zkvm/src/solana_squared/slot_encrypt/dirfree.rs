@@ -508,18 +508,23 @@ pub(crate) fn public_keys(setup: &Setup, roots: &[Hash], epoch_slots: usize, id:
 }
 
 pub(crate) fn check_release_against_u(setup: &Setup, u: &[Poly], r: &Release) -> Result<Vector, Error> {
+    check_release_within(setup, u, r, 4)
+}
+
+/// `r` as a key of `u`: its `z`, when no coefficient of `z` or of `u - A^T z (mod q)` is beyond `bound`.
+pub(crate) fn check_release_within(setup: &Setup, u: &[Poly], r: &Release, bound: i32) -> Result<Vector, Error> {
     let i = r.member;
-    if i >= setup.n || r.bytes.len() != setup.k * D * 4 / 8 {
+    if i >= setup.n || u.len() != setup.k || r.bytes.len() != setup.k * D * 4 / 8 {
         return Err(Error::InvalidRelease(i));
     }
     let z = vectors(unpack(&r.bytes, 4).map(|v| v - 4), setup.k);
-    if z.iter().flatten().any(|&v| v > 4) {
+    if z.iter().flatten().any(|&v| v.abs() > bound) {
         return Err(Error::InvalidRelease(i));
     }
     let az = setup.ring.apply(&setup.matrix, &z, true);
     if u.iter().flatten().zip(az.iter().flatten()).any(|(&a, &b)| {
         let d = (a - b).rem_euclid(setup.ring.q);
-        d > 4 && d < setup.ring.q - 4
+        d > bound && d < setup.ring.q - bound
     }) {
         return Err(Error::InvalidRelease(i));
     }

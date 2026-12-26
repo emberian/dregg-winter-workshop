@@ -147,6 +147,11 @@ pub fn reconcile_open_coord(y: i64, hint1: u8, q: i32) -> u8 {
     ((w / (4 * q64)) & 3) as u8
 }
 
+/// The largest `|e|` at which [`reconcile_open_coord`] reads what [`reconcile_seal_coord`] wrote, at every `x` and `beta3`: `floor((q - 7) / 16)`.
+pub const fn reconcile_radius(q: i32) -> i64 {
+    (q as i64 - 7) / 16
+}
+
 /// Reconcile 64 strided coordinates on the sender side into an 8-byte wire hint and
 /// a 16-byte (128-bit) unbiased ROM seed `r_seed`.
 pub(crate) fn reconcile_seal_64(
@@ -243,7 +248,6 @@ pub struct CompactMargin {
 /// coefficients have second moment `key_variance` (`8.0 / 3.0` for honest 3-ternary-mask keys;
 /// `16.0` for the worst key admitted by the registration proof, `||z_i||_inf = 4`).
 pub fn compact_margin(setup: &Setup, key_variance: f64) -> CompactMargin {
-    let q = setup.ring.q as i64;
     let q_f = setup.ring.q as f64;
     let k_f = setup.k as f64;
     let d_f = D as f64;
@@ -254,7 +258,7 @@ pub fn compact_margin(setup: &Setup, key_variance: f64) -> CompactMargin {
         q_f / ((1u64 << du_c1) as f64) / libm::sqrt(12.0) * libm::sqrt(k_f * d_f * key_variance);
     let cross = libm::sqrt(2.0 * k_f * d_f * key_variance) * sender;
     let total_std = libm::sqrt(flood * flood + rounding * rounding + cross * cross);
-    let threshold = (q - 7) / 16;
+    let threshold = reconcile_radius(setup.ring.q);
     let sigma_margin = (threshold as f64) / total_std;
     let tail = libm::erfc(sigma_margin / std::f64::consts::SQRT_2);
     let per_coord_log2_err = if tail > 0.0 {
