@@ -75,3 +75,6 @@ fn staged_work_matches_clone_and_discard_across_rejections() {
     }
     assert_eq!(actual.proofs.len(), 3);
 }
+
+#[path = "ledger_properties.rs"]
+mod ledger_properties;
