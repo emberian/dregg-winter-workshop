@@ -28,6 +28,8 @@ const HASH: HashSpongeKind = HashSpongeKind::TurboShake12;
 const SEGMENT_STEP: &[u8] = include_bytes!("../../artifacts/segment_step.wprg");
 /// `PanZk.Zkvm.CycleSegment.segJoin`, the Join program.
 const SEGMENT_JOIN: &[u8] = include_bytes!("../../artifacts/segment_join.wprg");
+/// One region's request and reply at a shared port (CycleHashBank.route).
+const SEGMENT_ROUTE: &[u8] = include_bytes!("../../artifacts/segment_route.wprg");
 /// The mask word of a nonempty segment.
 const ONES: u64 = u64::MAX;
 /// Words of a segment statement: the mask, then the two commitments.
@@ -75,7 +77,7 @@ struct Arm {
     cells: usize,
     arena: Option<ArenaPlan>,
     disabled: Vec<u64>,
-    hashes: Vec<(HashPort, [usize; 4])>,
+    hashes: Vec<HashPort>,
 }
 
 /// A single static registration covers any mixture of the selected entries.
@@ -86,6 +88,8 @@ pub struct EndpointIvc<'a> {
     step: Program,
     cycle: OnceLock<Cycle>,
     arms: Vec<(usize, Arm)>,
+    // Empty for a single entry, where the region's own wires are the ports.
+    bank: Vec<HashPort>,
     io: usize,
     /// Lane words of the `segStep` fragment, by fragment word.
     seg: Vec<usize>,
@@ -131,7 +135,6 @@ impl<'a> EndpointIvc<'a> {
         }
         let mut composer = WordSystemComposer::empty();
         let mut arms = Vec::new();
-        let mut ports = Vec::new();
         for &k in entries {
             let r = program.regions().get(k).ok_or(StepError::Codec)?;
             if r.region_id != k as u64
@@ -168,12 +171,10 @@ impl<'a> EndpointIvc<'a> {
                     SemEffect::Read(_) => arm.cells += 1,
                     SemEffect::Alloc { .. } if bounds.is_some() => {}
                     SemEffect::Hash(h) => {
-                        let port = HashPort {
+                        arm.hashes.push(HashPort {
                             input: h.in_words.map(|i| base + i).to_vec(),
-                            output: composer.alloc_words::<4>().to_vec(),
-                        };
-                        arm.hashes.push((port.clone(), h.out_words.map(|i| base + i)));
-                        ports.push(port);
+                            output: h.out_words.map(|i| base + i).to_vec(),
+                        });
                     }
                     _ => return Err(bad),
                 }
@@ -189,6 +190,38 @@ impl<'a> EndpointIvc<'a> {
             }
             arms.push((k, arm));
         }
+        // The key fixes the number of ports. Slot j serves request j in
+        // whichever arm is enabled. A shorter arm leaves a spare suffix.
+        let mut bank = Vec::new();
+        let mut ports = if arms.len() == 1 {
+            arms[0].1.hashes.clone()
+        } else {
+            let route = WordCircuitBundle::from_lean_wprg_bytes(SEGMENT_ROUTE)
+                .map_err(|_| StepError::Codec)?;
+            if !route.mul_rows.is_empty() {
+                return Err(StepError::Codec);
+            }
+            for (k, arm) in &arms {
+                let en = arm.base + program.regions()[*k].en_word;
+                for (j, request) in arm.hashes.iter().enumerate() {
+                    if j == bank.len() {
+                        bank.push(HashPort {
+                            input: composer.alloc_words::<8>().to_vec(),
+                            output: composer.alloc_words::<4>().to_vec(),
+                        });
+                    }
+                    let mut wires = vec![en];
+                    wires.extend_from_slice(&request.input);
+                    wires.extend_from_slice(&request.output);
+                    wires.extend_from_slice(&bank[j].input);
+                    wires.extend_from_slice(&bank[j].output);
+                    composer
+                        .embed(&route.and_system, &wires)
+                        .map_err(|_| StepError::Codec)?;
+                }
+            }
+            bank.clone()
+        };
         // Common lane wires: pre, post, operation, history, next history,
         // incoming frontier commitment and outgoing frontier commitment.
         let io = composer.word_count();
@@ -248,11 +281,6 @@ impl<'a> EndpointIvc<'a> {
             }
             selectors.push(en.clone());
             sum = sum.xor_with(&en);
-            for (hash, outs) in &arm.hashes {
-                for (&raw, dst) in hash.output.iter().zip(*outs) {
-                    sys.push_lin(&en, &L::word(raw), &L::word(dst));
-                }
-            }
             let mut require = |x: L, y: L| sys.push_lin(&en, &x.xor_with(&y), &z);
             let constw = L::from_const;
             require(w(r.region_id_word), constw(*k as u64));
@@ -266,7 +294,7 @@ impl<'a> EndpointIvc<'a> {
                 require(w(*src), L::word(dst));
             }
             let mut cell = 0;
-            let (last, out) = arm.hashes.last().unwrap();
+            let last = arm.hashes.last().unwrap();
             for (&src, dst) in last.input.iter().zip(pair(pre, post)) {
                 require(L::word(src), L::word(dst));
             }
@@ -294,8 +322,8 @@ impl<'a> EndpointIvc<'a> {
                             if arm.arena.is_none() {
                                 require(w(*addr), constw(cell + i as u64));
                             }
-                            require(w(*fst), L::word(out[2 * i]));
-                            require(w(*snd), L::word(out[2 * i + 1]));
+                            require(w(*fst), L::word(last.output[2 * i]));
+                            require(w(*snd), L::word(last.output[2 * i + 1]));
                         }
                         *en_word
                     }
@@ -317,6 +345,7 @@ impl<'a> EndpointIvc<'a> {
             step,
             cycle: OnceLock::new(),
             arms,
+            bank,
             io,
             seg,
         })
@@ -413,16 +442,29 @@ impl<'a> EndpointIvc<'a> {
                 if let Some(plan) = &arm.arena {
                     plan.fill(&mut row, arena)?;
                 }
-                let last = &arm.hashes.last().unwrap().0;
+                let last = arm.hashes.last().unwrap();
                 root = Some(core::array::from_fn(|i| row[last.input[i + 4]]));
+                // The active execution already evaluated these digests.
+                // The registered sponge and route rows check both copies.
+                for (j, port) in self.bank.iter().enumerate() {
+                    if let Some(src) = arm.hashes.get(j) {
+                        for (&to, &from) in port
+                            .input
+                            .iter()
+                            .zip(&src.input)
+                            .chain(port.output.iter().zip(&src.output))
+                        {
+                            row[to] = row[from];
+                        }
+                    } else {
+                        // Unused inputs retain their initial zero words.
+                        for (&i, x) in port.output.iter().zip(HASH.hash64([0; 8])) {
+                            row[i] = x;
+                        }
+                    }
+                }
             } else {
                 dst.copy_from_slice(&arm.disabled);
-            }
-            for (port, _) in &arm.hashes {
-                let digest = HASH.hash64(core::array::from_fn(|j| row[port.input[j]]));
-                for (&i, x) in port.output.iter().zip(digest) {
-                    row[i] = x;
-                }
             }
         }
         let after = Frontier {
@@ -554,6 +596,68 @@ impl<'a> EndpointIvc<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_payment_hashes() {
+        let program = SemVmProgram::from_lean_book_bytes(include_bytes!(
+            "../../tests/sem_payment/payment.sembook"
+        ))
+        .unwrap()
+        .with_hash_kind(HASH);
+        let key = EndpointIvc::register(&program, &[0, 1], 4).unwrap();
+        assert_eq!(key.bank.len(), 3);
+        assert_eq!(key.program_words().capacity().hashes, 24);
+        let prior = Frontier {
+            root: HASH.hash64([0x4452475041590001, 100, 0, 0, 17, 19, 23, 29]),
+            history: [5; 4],
+        };
+        let arena = [100, 0, 0, 0, 17, 19, 23, 29];
+        let empty = [0; SEGMENT_WORDS];
+        let mixed = EndpointIvc::register(&program, &[0, 1], 1).unwrap();
+        for entry in 0..2 {
+            let single = EndpointIvc::register(&program, &[entry], 1).unwrap();
+            assert_eq!(single.step.capacity().hashes, 6);
+            let request = Invocation {
+                entry,
+                args: [17, if entry == 0 { 0 } else { 23 }],
+            };
+            let (end, direct) = single.lane(None, prior, request, &arena).unwrap();
+            single.step.check(&empty, &direct).unwrap();
+            let (actual, row) = mixed.lane(None, prior, request, &arena).unwrap();
+            mixed.step.check(&empty, &row).unwrap();
+            assert_eq!(actual, end);
+            for (j, port) in mixed.bank.iter().enumerate() {
+                let off = &mixed.arms[1 - entry].1.hashes[j];
+                for &dst in &off.output {
+                    assert_eq!(row[dst], 0);
+                    let mut bad = row.clone();
+                    bad[dst] = 1;
+                    assert!(mixed.step.check(&empty, &bad).is_err());
+                }
+                for &input in &port.input {
+                    // Repair the sponge too. A valid digest on a different
+                    // message must fail the route rows themselves.
+                    let mut bad = row.clone();
+                    bad[input] ^= 1;
+                    for (&dst, value) in port.output.iter().zip(port.digest(&bad)) {
+                        bad[dst] = value;
+                    }
+                    assert!(matches!(
+                        mixed.step.check(&empty, &bad),
+                        Err(StepError::BadStatement("unsatisfied step program"))
+                    ));
+                }
+                for &dst in &port.output {
+                    let mut bad = row.clone();
+                    bad[dst] ^= 1;
+                    assert!(matches!(
+                        mixed.step.check(&empty, &bad),
+                        Err(StepError::BadStatement("unsatisfied step program"))
+                    ));
+                }
+            }
+        }
+    }
 
     #[test]
     fn bounded_arenas_preserve_the_payment_path() {

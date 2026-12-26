@@ -1080,6 +1080,7 @@ dreggference/web/public/*.wasm
 /panzk/crates/panzk-zkvm/artifacts/cap_step_lanes.keep
 /panzk/crates/panzk-zkvm/artifacts/cap_step_lanes.forms
 /panzk/crates/panzk-zkvm/artifacts/segment_join.wprg
+/panzk/crates/panzk-zkvm/artifacts/segment_route.wprg
 /panzk/crates/panzk-zkvm/artifacts/segment_step.wprg
 /panzk/crates/panzk-zkvm/descriptors/blake3_compress.arxp
 /dsig-v2/crates/dsig-slab/descriptors/blake3_compress.arxp
