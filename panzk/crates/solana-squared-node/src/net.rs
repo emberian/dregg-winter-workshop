@@ -144,10 +144,35 @@ struct Effects {
     pending: HashMap<u64, oneshot::Sender<RpcResponse>>,
 }
 
+/// A message to one peer or to several, which share it. The first that sends it writes it, and from then on only what was written is kept.
+struct Said(Mutex<Body>);
+
+enum Body {
+    Msg(WireMsg),
+    Written(Result<Bytes, String>),
+}
+
+impl Said {
+    fn new(msg: WireMsg) -> Arc<Self> {
+        Arc::new(Said(Mutex::new(Body::Msg(msg))))
+    }
+
+    /// The body of `POST /peer`. Its signature is another for each peer, and is no part of it.
+    fn body(&self, from: PeerId) -> Result<Bytes, String> {
+        let mut b = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let written = match &*b {
+            Body::Written(w) => return w.clone(),
+            Body::Msg(msg) => serde_json::to_vec(&peers::Out { from, msg }).map(Bytes::from).map_err(|e| e.to_string()),
+        };
+        *b = Body::Written(written.clone());
+        written
+    }
+}
+
 /// What waits to be sent to a peer, each with when it was said, and how many did not fit.
 #[derive(Clone)]
 struct Queue {
-    tx: mpsc::Sender<(Instant, WireMsg)>,
+    tx: mpsc::Sender<(Instant, Arc<Said>)>,
     lost: Arc<AtomicU64>,
 }
 
@@ -199,13 +224,19 @@ impl Effects {
 
     fn send(&self, to: PeerId, msg: WireMsg) {
         #[cfg(feature = "liars")]
-        if let Some(other) = crate::liar::second(crate::liar::of_this_process(), self.stakes_key.as_ref(), to, &msg) {
-            self.queue(to, other);
-        }
-        self.queue(to, msg);
+        self.lie(to, &msg);
+        self.queue(to, Said::new(msg));
     }
 
-    fn queue(&self, to: PeerId, msg: WireMsg) {
+    /// What a member that lies says to `to` before it says `msg`.
+    #[cfg(feature = "liars")]
+    fn lie(&self, to: PeerId, msg: &WireMsg) {
+        if let Some(other) = crate::liar::second(crate::liar::of_this_process(), self.stakes_key.as_ref(), to, msg) {
+            self.queue(to, Said::new(other));
+        }
+    }
+
+    fn queue(&self, to: PeerId, msg: Arc<Said>) {
         match self.outboxes.get(&to) {
             Some(q) => {
                 if q.tx.try_send((Instant::now(), msg)).is_err() {
@@ -240,7 +271,11 @@ impl Effects {
                         // Provers poll.
                         BroadcastTarget::AllProvers => Vec::new(),
                     };
-                    to.into_iter().filter(|p| *p != self.me).for_each(|p| self.send(p, msg.clone()));
+                    let to = to.into_iter().filter(|p| *p != self.me);
+                    #[cfg(feature = "liars")]
+                    let to = to.inspect(|p| self.lie(*p, &msg)).collect::<Vec<_>>().into_iter();
+                    let msg = Said::new(msg);
+                    to.for_each(|p| self.queue(p, msg.clone()));
                 }
                 NodeEffect::RpcReply { req_id, resp } => {
                     if let Some(reply) = self.pending.remove(&req_id) {
@@ -649,7 +684,7 @@ struct Outbox {
 
 impl Outbox {
     /// Send a peer its messages in order, and take what it answers.
-    async fn run(self, mut rx: mpsc::Receiver<(Instant, WireMsg)>, lost: &AtomicU64) {
+    async fn run(self, mut rx: mpsc::Receiver<(Instant, Arc<Said>)>, lost: &AtomicU64) {
         let (mut stale, mut said, mut last) = (0u64, None::<Instant>, None::<(usize, String, Duration)>);
         while let Some((at, msg)) = rx.recv().await {
             let waited = at.elapsed();
@@ -667,8 +702,8 @@ impl Outbox {
                 continue;
             }
             let begun = Instant::now();
-            let body = match serde_json::to_vec(&peers::Out { from: self.by.me, msg: &msg }) {
-                Ok(b) => Bytes::from(b),
+            let body = match msg.body(self.by.me) {
+                Ok(b) => b,
                 Err(e) => {
                     eprintln!("a message to {:?} cannot be written: {e}", self.to);
                     continue;
@@ -2616,6 +2651,16 @@ mod tests {
 
     /// What was said to a peer long ago is not sent before what is said now.
     #[test]
+    fn a_message_to_several_peers_is_written_once_and_kept_once() {
+        let msg = WireMsg::Handoffs { steps_hex: "ab".repeat(1 << 10) };
+        let plain = serde_json::to_vec(&peers::Out { from: PeerId::Sequencer, msg: &msg }).unwrap();
+        let said = Said::new(msg);
+        let bodies: Vec<Bytes> = (0..3).map(|_| said.body(PeerId::Sequencer).unwrap()).collect();
+        assert!(bodies.iter().all(|b| *b == plain && b.as_ptr() == bodies[0].as_ptr()));
+        assert!(matches!(&*said.0.lock().unwrap(), Body::Written(Ok(_))), "the message is not kept beside its bytes");
+    }
+
+    #[test]
     fn a_peer_that_was_behind_is_told_what_is_said_now() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/peer", listener.local_addr().unwrap());
@@ -2647,9 +2692,9 @@ mod tests {
         let q = opens.outbox(rt.handle(), PeerId::Committee(0), Way { url, is: PeerId::Committee(0), own: false });
         let long_ago = Instant::now().checked_sub(2 * STALE).unwrap();
         for i in 0..40 {
-            q.tx.blocking_send((long_ago, WireMsg::FetchHandoffs { from: i })).unwrap();
+            q.tx.blocking_send((long_ago, Said::new(WireMsg::FetchHandoffs { from: i }))).unwrap();
         }
-        q.tx.blocking_send((Instant::now(), WireMsg::FetchHandoffs { from: 40 })).unwrap();
+        q.tx.blocking_send((Instant::now(), Said::new(WireMsg::FetchHandoffs { from: 40 }))).unwrap();
         let first = got.recv_timeout(Duration::from_secs(20)).unwrap();
         assert!(first.contains("fetch_handoffs") && first.contains("40"), "{first}");
         assert!(got.recv_timeout(Duration::from_millis(300)).is_err());
