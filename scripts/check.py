@@ -2057,7 +2057,7 @@ def send(req, data):
             elif l == b"\x1ebegins\n":
                 waits.clear()
             else:
-                bare = bare or bool(BARE.search(l))
+                bare = bare or b"couldn't read `" not in l and bool(BARE.search(l))      # a file of the tree that no emission has written is on no machine
                 sys.stdout.buffer.write(l)
                 sys.stdout.buffer.flush()
         p.wait()
