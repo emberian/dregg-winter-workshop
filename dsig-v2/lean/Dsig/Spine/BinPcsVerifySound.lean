@@ -44,12 +44,10 @@ one may accept, and bounding those is the paper's content.
 
 What proving `hbf` for `baseFoldOf` itself takes, at the parameters `Row.meets` checks:
 
-1. `[CWYZ26]` Lemma 3.2 (`[MS77]`: a family of subsets of size `≥ a n` with pairwise
-   intersections `≤ b n` has at most `(a - b)/(a^2 - b)` members) at level `0`, with
-   `a = A_L / n_0`, `b = 2^wordVars / n_0`, applied to the polynomials of degree `≤ 2^wordVars`
-   agreeing with the committed word: the first clause, `members.length ≤ listBound`. `lean-real`
-   (`DsigReal/ReedSolomon.lean`, `johnson`) proves a Johnson bound for Reed–Solomon codes with
-   Mathlib; the main tree cannot import it and has only `unique_decoding_inj`.
+1. The level-zero list bound follows in core Lean from `OpeningJohnson.setSystem`
+   (CWYZ26 Lemma 3.2) and `OpeningDistance.codeword0_distance` for the deployed encoder.
+   `OpeningFs.closeWords_decodes` gives the list at every valid shape with a successful
+   proximity calculation. The list alone does not establish the bad-fold or query clauses.
 2. `[CWYZ26]` Theorem 4.10 (MCA of the affine combiner `A + (α + βY)B` with one-coordinate
    agreement loss, bound (4.13), under (4.1), the interpolation inequality (4.5) and
    `B^2 > n(d + 1)`) at every fold `j`, on the code of degree `2^(wordVars - j)` over the additive
@@ -63,7 +61,8 @@ What proving `hbf` for `baseFoldOf` itself takes, at the parameters `Row.meets` 
    the novel basis of `twBases`, `finalCodeword` is the additive FFT of the final polynomial, and
    `OpenedFibers::rebuild` with `rootFromOpening` reads the committed fibers; then off the bad
    coins an accepted query lies in the agreement set of the stage-0 fibers (clauses (a), (c)).
-   None of this is in `Dsig/` today; `fiber_queries_agreement_le` is the counting step after it.
+   `OpeningDistance.point_subspace` identifies the actual twiddle points with the folded coset.
+   The affine fold and query-walk links remain. `fiber_queries_agreement_le` counts queries.
 4. Merkle binding: `merkleCollision` instantiated as a collision of `hashLeafGf`/`hashLeafExt`/
    `hashNode` reached by `rootFromOpening`.
 -/

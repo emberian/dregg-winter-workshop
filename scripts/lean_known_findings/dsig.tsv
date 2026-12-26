@@ -165,7 +165,6 @@ premise never established	Dsig.Spine.FiatShamirChain.Strategy.Within	meant: a qu
 premise never established	Dsig.Spine.IntMulSound.Plan.FitsQ	size: plan sides below q, decidable for a concrete plan
 premise never established	Dsig.Spine.IntMulSound.Plan.LevelOK	run: the plan's public check, decidable for a concrete plan
 premise never established	Dsig.Spine.OpeningFs.FalseFor	meant: the false-statement case the soundness bound is about
-premise never established	Dsig.Spine.OpeningFs.ListDecodes	trust: CWYZ26 Lemma 3.2 list bound (ArkLib has it; not imported)
 premise never established	Dsig.Spine.OpeningFs.RbrFiatShamir	trust: duplex Fiat-Shamir from round-by-round soundness, a stated bound
 premise never established	Dsig.Spine.SheetpanReceiptSlabEmit.ReceiptBatchOk	run: each receipt checked against the chain as absorbed
 premise never established	Dsig.Spine.StatelessGapAndClockWheel.ValidGapSplit	run: the nullifier falls strictly inside the gap leaf

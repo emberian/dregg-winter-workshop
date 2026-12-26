@@ -1,6 +1,8 @@
 import Dsig.Spine.OpeningIop
 import Dsig.Spine.OpeningRounds
 import Dsig.Spine.OpeningExtract
+import Dsig.Spine.OpeningDistance
+import Dsig.Spine.OpeningJohnson
 import Dsig.Spine.OpeningHonest
 import Dsig.Tactics.StdAxioms
 
@@ -23,7 +25,8 @@ assumption named:
   function is exhibited. `rbrPremises_sat` shows its premises are met together at every row.
 * `opening_fs_sound`: the opening's soundness at a random permutation, from `RbrFiatShamir`, the
   round hypotheses `FoldRoundSound` and `QueryRoundSound` (`OpeningRounds`) and the list bound
-  (`ListDecodes`). The list members are every word's honest member with the deployed fold
+  (`ListDecodes`), proved for rows passing the proximity calculation by
+  `closeWords_decodes` and used in `opening_fs_sound_of_proximity`. The list members are every word's honest member with the deployed fold
   (`OpeningHonest.deployedMember`, honest by `honestMembers_deployed`). The state
   function is `openStateFs`: after the ring switch and each sum-check round, live when the column
   checks pass and the sum-check's claim is some list member's true partial sum, or the fold rounds
@@ -167,7 +170,7 @@ def iopFoldAcc (r : Row) (x0 : Nat → GF2_64) (ftx : List (OpMsg × (E × E))) 
     (qIdx : List Nat) : Bool :=
   iopQueries r x0 (foldOracles r ftx) (ftx.map Prod.snd) fin qIdx
 
-/-- **Named hypothesis's object: the list.** `ws` are the words close to `x0` (each, and every
+/-- **The decoding list.** `ws` are the words close to `x0` (each, and every
 close word agrees with one of them on the table), at most `listBound` of them (`[CWYZ26]` Lemma 3.2,
 the first clause of `CWYZ26_AffineBaseFoldSound`). -/
 def ListDecodes (r : Row) (x0 : Nat → GF2_64) (ws : List (Nat → GF2_64)) : Prop :=
@@ -392,6 +395,170 @@ theorem shape_facts (r : Row) (hr : r.shapeOk = true) :
   have htf : totalFolds r = wordVars r - r.finalVars := rfl
   refine ⟨by rw [hw]; rw [hw'] at hr; omega, by omega, by rw [hw]; omega, by omega,
     fun k hk => (hr.1.1.1.2 k hk).1, by omega, by rw [htf, hw]; omega⟩
+
+/-! ## Constructing the list on a row passing the proximity calculation -/
+
+section Decoding
+
+open Dsig.ConcreteSecurity.BinPcsAffine
+open Dsig.Spine.OpeningExtract (codeword0 fiberWidth)
+open Dsig.Spine.OpeningJohnson
+
+private def threshold (r : Row) : Nat :=
+  ceilDiv (r.agreement * 2 ^ d0 r) (2 ^ agreementBits) -
+    (2 ^ (wordVars r - r.finalVars + 1) - 2)
+
+private theorem list_calculation (r : Row) (hp : r.shape.proximity.isSome = true) :
+    johnsonList (2 ^ d0 r) (threshold r) (2 ^ wordVars r) = some r.shape.listBound := by
+  unfold BinPcsShape.listBound
+  unfold BinPcsShape.proximity proximity at hp ⊢
+  split at hp <;> try contradiction
+  rename_i h
+  rw [ite_false' h]
+  cases hl : listBound? r.shape.wordVars r.shape.logInvRate r.shape.finalVars r.shape.agreement with
+  | none => rw [hl] at hp; cases hp
+  | some l =>
+    rw [hl] at hp
+    cases hm : mcaSum r.shape.wordVars r.shape.logInvRate r.shape.finalVars r.shape.agreement
+        r.shape.mcaM r.shape.mcaD with
+    | none => rw [hm] at hp; cases hp
+    | some m =>
+      unfold listBound? at hl
+      dsimp only at hl
+      split at hl
+      · contradiction
+      · exact hl
+
+private def matchesAt (r : Row) (x w : Nat → GF2_64) (i : Nat) : Bool :=
+  (codeword0 r w).getD i zero == ofLimb0 (x i)
+
+private theorem d0_lt (r : Row) (hr : r.shapeOk = true) : d0 r < 64 := by
+    have d : d0 r = r.bitVars - 6 + r.logInvRate := rfl
+    unfold Row.shapeOk at hr
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at hr
+    omega
+
+private theorem size_fibers (r : Row) (hr : r.shapeOk = true) :
+    r.shape.numFibers * fiberWidth r = 2 ^ d0 r := by
+  have hw : r.folds.headD 0 ≤ d0 r := by
+    have hs := (shape_facts r hr).1
+    have hd : d0 r = wordVars r + r.logInvRate := rfl
+    cases h : r.folds with
+    | nil => simp
+    | cons a l => rw [h, List.sum_cons] at hs; simp only [List.headD_cons]; omega
+  change 2 ^ (d0 r - r.folds.headD 0) * 2 ^ r.folds.headD 0 = _
+  rw [← Nat.pow_add, Nat.sub_add_cancel hw]
+
+/-- Every message is in its own decoding ball. Read back the base-field
+limb of the actual encoder. No condition on the unused tail of w. -/
+theorem close_encode (r : Row) (hr : r.shapeOk = true) (ha : r.agreement ≤ 2 ^ 20)
+    (w : Nat → GF2_64) :
+    Close r (fun i => ((codeword0 r w).getD i zero).1.headD zero) w := by
+  obtain ⟨p, _, hp⟩ := OpeningDistance.codeword0_poly r (d0_lt r hr) w
+  unfold Close
+  dsimp only
+  rw [List.countP_eq_length.mpr ?_, List.length_range, Nat.mul_comm r.agreement]
+  · exact Nat.mul_le_mul_left _ ha
+  intro q hq
+  apply List.all_eq_true.mpr
+  intro j hj
+  have hl : q * fiberWidth r + j < 2 ^ d0 r := by
+    rw [← size_fibers r hr]
+    have h := Nat.mul_le_mul_right (fiberWidth r) (List.mem_range.mp hq)
+    rw [Nat.succ_mul] at h
+    have := List.mem_range.mp hj
+    omega
+  rw [hp _ hl, beq_iff_eq]
+  rfl
+
+/-- Matching whole fibers, weighted by their width, occupy strictly fewer
+positions than the number of packed input words. -/
+theorem codeword0_fibers (r : Row) (hr : r.shapeOk = true) (w v : Nat → GF2_64)
+    (hne : ¬ ∀ i < 2 ^ wordVars r, w i = v i) :
+    (List.range r.shape.numFibers).countP (fun q =>
+      (List.range (fiberWidth r)).all fun j =>
+        (codeword0 r w).getD (q * fiberWidth r + j) zero ==
+        (codeword0 r v).getD (q * fiberWidth r + j) zero) * fiberWidth r < 2 ^ wordVars r := by
+  have hd := d0_lt r hr
+  have h := countFibers (fiberWidth r) (fun i =>
+    (codeword0 r w).getD i zero == (codeword0 r v).getD i zero) r.shape.numFibers
+  rw [size_fibers r hr] at h
+  exact Nat.lt_of_le_of_lt h (OpeningDistance.codeword0_distance r hd w v hne)
+
+/-- A close word meets the level-zero threshold even before the loss
+allowance. Count points because the calculator's denominator is 2^d0. -/
+private theorem close_points (r : Row) (hr : r.shapeOk = true) (x w : Nat → GF2_64)
+    (hc : Close r x w) :
+    threshold r ≤ (List.range (2 ^ d0 r)).countP (matchesAt r x w) := by
+  have size := size_fibers r hr
+  have h := Nat.mul_le_mul_right (fiberWidth r) hc
+  have t := countFibers (fiberWidth r) (matchesAt r x w) r.shape.numFibers
+  rw [size] at t
+  rw [Nat.mul_assoc r.agreement, size, Nat.mul_right_comm] at h
+  have hle := Nat.le_trans h (Nat.mul_le_mul_right (2 ^ 20) t)
+  unfold threshold ceilDiv agreementBits
+  omega
+
+/-- Restrict only the irrelevant tail. Without this normalization there
+would be infinitely many representatives of a single packed table. -/
+private def canon (r : Row) (w : Nat → GF2_64) (i : Nat) : GF2_64 :=
+  if i < 2 ^ wordVars r then w i else zero
+
+private theorem canon_close (r : Row) (x w : Nat → GF2_64) (h : Close r x w) :
+    Close r x (canon r w) := by
+  have he : codeword0 r (canon r w) = codeword0 r w := by
+    have same : ((List.range (2 ^ wordVars r)).map fun i => (ofLimb0 (canon r w i) : E)) =
+        ((List.range (2 ^ wordVars r)).map fun i => (ofLimb0 (w i) : E)) :=
+      List.map_congr_left fun i hi => by rw [canon, ite_true' (List.mem_range.mp hi)]
+    simp only [codeword0, same]
+  unfold Close
+  rw [he]; exact h
+
+theorem exists_listDecodes (r : Row) (hr : r.shapeOk = true)
+    (hp : r.shape.proximity.isSome = true) (x : Nat → GF2_64) :
+    ∃ ws, ListDecodes r x ws := by
+  have hd := d0_lt r hr
+  let X := { w : Nat → GF2_64 // Close r x w ∧ canon r w = w }
+  have pair : ∀ a b : X, a ≠ b → (List.range (2 ^ d0 r)).countP
+      (fun i => matchesAt r x a.val i && matchesAt r x b.val i) ≤ 2 ^ wordVars r := by
+    intro a b ne
+    have hne : ¬ ∀ i < 2 ^ wordVars r, a.val i = b.val i := by
+      intro eq
+      apply ne
+      apply Subtype.ext
+      rw [← a.property.2, ← b.property.2]
+      funext i
+      unfold canon
+      split
+      · exact eq i ‹_›
+      · rfl
+    refine Nat.le_trans (List.countP_mono_left ?_)
+      (Nat.le_of_lt (OpeningDistance.codeword0_distance r hd a.val b.val hne))
+    intro i _ h
+    simp only [matchesAt, Bool.and_eq_true, beq_iff_eq] at h ⊢
+    exact h.1.trans h.2.symm
+  obtain ⟨xs, len, cover⟩ := setSystem (fun a : X => matchesAt r x a.val)
+    (fun a => close_points r hr x _ a.property.1) pair (list_calculation r hp)
+  refine ⟨xs.map Subtype.val, by simpa using len, ?_, ?_⟩
+  · intro w hw
+    obtain ⟨a, _, rfl⟩ := List.mem_map.mp hw
+    exact a.property.1
+  · intro w hw
+    let a : X := ⟨canon r w, canon_close r x w hw, by funext i; by_cases hi : i < 2 ^ wordVars r <;> simp [canon, hi]⟩
+    exact ⟨a.val, List.mem_map.mpr ⟨a, cover a, rfl⟩, fun i hi => by
+      change canon r w i = w i
+      rw [canon, ite_true' hi]⟩
+
+noncomputable def closeWords (r : Row) (hr : r.shapeOk = true)
+    (hp : r.shape.proximity.isSome = true) (x : Nat → GF2_64) : List (Nat → GF2_64) :=
+  Classical.choose (exists_listDecodes r hr hp x)
+
+theorem closeWords_decodes (r : Row) (hr : r.shapeOk = true)
+    (hp : r.shape.proximity.isSome = true) (x : Nat → GF2_64) :
+    ListDecodes r x (closeWords r hr hp x) :=
+  Classical.choose_spec (exists_listDecodes r hr hp x)
+
+end Decoding
 
 theorem claims_facts (r : Row) (claims : List (Claim E)) (h : claimsBad r claims = false) :
     claims.length ≤ 1024 ∧ ∀ cl ∈ claims, cl.1.length = r.bitVars := by
@@ -893,8 +1060,8 @@ every strategy within `Q` permutation queries outputs an accepted opening whose 
 `d = r.target.digestBytes`.
 
 Who discharges what: `RbrFiatShamir` — a duplex-sponge Fiat–Shamir theorem (lazy sampling,
-extraction, capacity bound), not in the tree; `ListDecodes` — `[CWYZ26]` Lemma 3.2 (a Johnson bound),
-not in the tree; `FoldRoundSound` — `[CWYZ26]` Theorem 4.10 per fold and the query-walk link, not in
+extraction, capacity bound), not in the tree. The list follows from `closeWords_decodes`.
+The remaining round hypotheses are `FoldRoundSound` — `[CWYZ26]` Theorem 4.10 per fold and the query-walk link, not in
 the tree; `QueryRoundSound` — the agreement-set bound behind (4.13), not in the tree. The list
 members' true sum-checks are every word's honest member with the deployed fold
 `p_e + α p_o + β low(Y p_o)` (`OpeningHonest.honestMembers_deployed`); the ring switch, the
@@ -933,6 +1100,23 @@ theorem opening_fs_sound (r : Row) (hr : r.shapeOk = true) (Q : Nat) (N : Nat �
   · obtain ⟨hws, hfr, hqr⟩ := hT x0
     exact openStateFs_flip r hr N mem fold hmem x0 claims hF (T x0).1 (T x0).2.1 (T x0).2.2 hws hfr hqr
       pref hpl hd msg
+
+/-- At a row with certified proximity arithmetic the fold and query
+statements may be made directly about the decoded list. -/
+theorem opening_fs_sound_of_proximity (r : Row) (hr : r.shapeOk = true)
+    (hp : r.shape.proximity.isSome = true) (Q : Nat) (N : Nat → Nat)
+    (hfs : RbrFiatShamir r Q)
+    (hrounds : ∀ x0, ∃ bad goodFib,
+      FoldRoundSound r.shape N ((closeWords r hr hp x0).map (deployedFold r))
+        (iopFoldAcc r x0) bad goodFib ∧
+      QueryRoundSound r.shape ((closeWords r hr hp x0).map (deployedFold r)) bad goodFib)
+    (A : Strategy Output) (hA : A.Within Q) :
+    permFrac (FsEvent r A) ≤ fsBound r Q (errOf r N) := by
+  refine opening_fs_sound r hr Q N hfs (fun x => ?_) A hA
+  obtain ⟨bad, good, h⟩ := hrounds x
+  exact ⟨closeWords r hr hp x, bad, good, closeWords_decodes r hr hp x, h⟩
+
+#assert_std_axioms close_encode codeword0_fibers exists_listDecodes closeWords_decodes opening_fs_sound_of_proximity
 
 #assert_std_axioms rbrPremises_sat fill_spec openStateFs_flip query_count live_count opening_fs_sound
 
