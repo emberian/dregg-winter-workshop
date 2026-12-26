@@ -92,14 +92,32 @@ done
 LEAN_ORDER=(dsig-v2/lean panzk/lean hfhss/lean dragons-breath/lean aikwua/lean
   hfhss/crates/witness-enc/lean dreggference/lean solana-lift/lean consensus docs activities)
 
+# check-artifacts reads a commit. An export of one (`git archive`) has none, and unpacked inside another repository it would be
+# asked about that one's: it gets a repository of its own in a scratch directory, whose one commit is the files here.
+OWNGIT=
+at_commit() { # command...
+  if [ -n "$OWNGIT" ]; then GIT_DIR=$OWNGIT GIT_WORK_TREE=$REPO "$@"; else "$@"; fi
+}
+own_commit() {
+  local top
+  top=$(git -C "$REPO" rev-parse --show-toplevel 2>/dev/null || true)
+  if [ -n "$top" ] && [ "$top" -ef "$REPO" ] && git -C "$REPO" rev-parse -q --verify 'HEAD^{commit}' > /dev/null 2>&1; then return; fi
+  OWNGIT=$(mktemp -d "${TMPDIR:-/tmp}/emit-all-git.XXXXXX")
+  trap 'rm -rf "$OWNGIT"' EXIT
+  echo "emit-all: this tree is no commit's checkout: making one of its files in $OWNGIT, to look up what crates include"
+  git init -q --bare "$OWNGIT"
+  (cd "$REPO" && export GIT_DIR=$OWNGIT GIT_WORK_TREE=$REPO && git config core.bare false && git -c core.compression=0 add -A . &&
+    git -c user.name=emit-all -c user.email=emit-all@localhost -c commit.gpgsign=false commit -q --no-verify -m 'The files of an export')
+}
+
 if [ ${#CRATES[@]} -gt 0 ]; then
-  jobs=$(cd "$REPO" && scripts/check-artifacts --jobs-for "${CRATES[@]}")
+  own_commit; jobs=$(cd "$REPO" && at_commit scripts/check-artifacts --jobs-for "${CRATES[@]}")
   mapfile -t -O ${#SEL[@]} SEL <<<"$jobs"
   if [ -z "$jobs" ] && [ ${#SEL[@]} -eq 1 ]; then echo "emit-all: ${CRATES[*]} needs no generated file"; exit 0; fi
 fi
 
 if [ ${#RUN[@]} -gt 0 ]; then
-  jobs=$(cd "$REPO" && scripts/check-artifacts --jobs-to-run "${RUN[@]}")
+  [ -n "$OWNGIT" ] || own_commit; jobs=$(cd "$REPO" && at_commit scripts/check-artifacts --jobs-to-run "${RUN[@]}")
   mapfile -t -O ${#SEL[@]} SEL <<<"$jobs"
 fi
 
@@ -152,11 +170,14 @@ if [ ${#SEL[@]} -gt 0 ] && [ $CHECK = 0 ] && [ $LIST = 0 ] && [ $OUTPUTS = 0 ] &
     done < "$MANIFEST"
     if [ ${#builders[@]} -eq 0 ] || [ "${builders[*]}" = "$looked" ]; then break; fi
     looked=${builders[*]}
-    if ! git -C "$REPO" rev-parse -q --verify 'HEAD^{commit}' > /dev/null 2>&1; then
-      echo "emit-all: there is no commit to read here, so what the crates of ${builders[*]} include is not looked up" >&2
-      break
-    fi
-    if ! reads=$(cd "$REPO" && scripts/check-artifacts --jobs-before "${builders[@]}"); then
+    absent=0                                         # with every output here nothing can come along
+    while IFS=$'\t' read -r name _ _ _ _ outputs _ _; do
+      case $name in ''|'#'*|name) continue ;; esac
+      if ! selected "$name" && ! here "$outputs"; then absent=1; break; fi
+    done < "$MANIFEST"
+    [ $absent = 1 ] || break
+    [ -n "$OWNGIT" ] || own_commit
+    if ! reads=$(cd "$REPO" && at_commit scripts/check-artifacts --jobs-before "${builders[@]}"); then
       echo "emit-all: scripts/check-artifacts did not say what the crates of ${builders[*]} include; going on with the selection as it is" >&2
       break
     fi

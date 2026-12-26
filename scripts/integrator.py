@@ -2244,7 +2244,7 @@ def batch_of(c, wide, asked, alone):
         g["waits"] = sorted(o for o in aged if o in named or o.endswith(".so") and under(o, [g["dir"]]) or g.get("cmd") and under(o.rstrip("/"), g["closure"]))
         lack = [n for p, n in lean_exes(g["env"]) if LIGHT_PART and not (src / lean_exe_path(p, n)).is_file()]
         if lack:
-            record(g, {"status": "no-artifact-yet", "secs": 0, "peak": 0, "log": "", "note": f"hbox has not sent the Lean program {', '.join(lack)}"}, c, bid, None, 0)
+            record(g, {"status": "no-artifact-yet", "secs": 0, "peak": 0, "log": "", "note": f"the artifacts here, of {(arts or 'no commit')[:9]}, have no Lean program {', '.join(lack)}: the next emission of a commit with this gate brings it"}, c, bid, None, 0)
             continue
         used = g["exes"] + [x for x in (in_tree(x, src) for x in on_tank(g["env"])) if Path(x).is_file()]
         for x in used:
