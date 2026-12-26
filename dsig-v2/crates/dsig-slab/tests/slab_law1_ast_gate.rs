@@ -54,7 +54,6 @@ const SLAB_LAW1_ALLOWLIST: &[(&str, usize, Does)] = &[
     ("dsig-v2/crates/dsig-sheetpan/src/transition/prefix/cycle_key.rs", 1, Repeat),
     ("dsig-v2/crates/dsig-sheetpan/src/transition/prefix/standard_unified.rs", 4, Author),
     ("dsig-v2/crates/dsig-sheetpan/src/transition/wrap/authenticated.rs", 1, Author),
-    ("dsig-v2/crates/dsig-sheetpan/src/transition/wrap/successor.rs", 1, Author),
     ("dsig-v2/crates/dsig-sheetpan/src/transition/wrap/sumcheck.rs", 4, Author),
     ("dsig-v2/crates/dsig-sheetpan/src/transition/wrap/transcript.rs", 1, Author),
     ("dsig-v2/crates/dsig-sheetpan/src/transition/wrap/twiddle.rs", 3, Author),
@@ -65,7 +64,7 @@ const SLAB_LAW1_ALLOWLIST: &[(&str, usize, Does)] = &[
     ("panzk/crates/panzk-zkvm/src/word_ivc/arena/projection.rs", 3, Author),
     ("panzk/crates/panzk-zkvm/src/word_ivc/calls.rs", 18, Author),
     ("panzk/crates/panzk-zkvm/src/word_ivc/calls/projected.rs", 1, Author),
-    ("panzk/crates/panzk-zkvm/src/word_ivc/sem.rs", 5, Author),
+    ("panzk/crates/panzk-zkvm/src/word_ivc/sem.rs", 4, Author),
     ("panzk/research/bank/src/chunk_relation.rs", 5, Author),
 ];
 
