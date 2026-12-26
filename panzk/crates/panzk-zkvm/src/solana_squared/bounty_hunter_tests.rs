@@ -294,3 +294,75 @@ fn bounty_hunter_offer_opens_from_its_envelope_with_the_committees_releases() {
     assert!(check(old, (&slbc_bytes, &slrn_bytes), &ratchet_cert_bytes, &submitter_owner, &weights, 3).is_ok());
     eprintln!("an offer of {} bytes is {} in its envelope", open.len(), sealed.to_bytes().len());
 }
+
+/// The same lookup supplies two multipliers and two ANDs. The sum uses
+/// the higher-numbered product first, with an explicit carry. At these
+/// prices fusing alone is a loss, but fusing and factoring is a win.
+#[test]
+fn bounty_hunter_multiport_lookup_cse_and_factoring() {
+    let mut c = circuit(15, &[0, 1, 2, 3, 12, 13, 14], vec![
+        Row([w(0), con(3), w(4)]),
+        carry_row(&w(9), &w(7), &con(0), 11),
+        is(12, &w(9).xor(&w(7)).xor(&Form::doubled(11))),
+        Row([w(3), w(5), w(13)]),
+        Row([w(3), w(6), w(14)]),
+    ], vec![Mul([w(5), w(1), w(7), w(8)]), Mul([w(2), w(6), w(9), w(10)])]);
+    let table = vec![0, 13, 1 << 63, u64::MAX];
+    c.tables.push(Table { addr_bits: 2, tuple: 1, source: Ok(Arc::new(table.clone())) });
+    c.reads = [5, 6].map(|x| Read { table: 0, addr: w(4), vals: vec![w(x)] }).to_vec();
+    let [old, was] = bytes(&c, &[0, 1, 2, 3]);
+    let weights = Weights { and: 0, ..Weights::default() };
+    let order = Order::decode(&was).unwrap();
+    let steps = order.defs.len() as u64;
+    let nodes = c.nodes(&order);
+    let up = supercompile_for_bounty(&old, &was, &weights, 4, steps, nodes).unwrap().unwrap();
+    let new = Circuit::decode(&up.slbc).unwrap();
+    let ord = Order::decode(&up.slrn).unwrap();
+    assert!(ord.defs.len() < order.defs.len() && new.nodes(&ord) <= nodes && run_ok(&new, &ord));
+    assert_eq!((new.muls.len(), new.reads.len(), new.public.len()), (1, 1, 7));
+    assert_eq!(new.public[5], new.public[6]);
+    assert!(up.passes.iter().any(|p| matches!(p, Pass::Subst(fs) if fs.iter().any(|(_, s)| matches!(s, Src::Read(..))))));
+    assert!(up.passes.iter().any(|p| matches!(p, Pass::Subst(fs) if fs.iter().any(|(_, s)| matches!(s, Src::Copy { .. })))));
+    assert!(up.passes.iter().any(|p| matches!(p, Pass::Fuse { .. })));
+    assert!(up.passes.iter().any(|p| matches!(p, Pass::Factor { .. })));
+    let finder = [42; 32];
+    let cert = up.certificate(&old, &was, &finder);
+    let checked = check((&old, &was), (&up.slbc, &up.slrn), &cert, &finder, &weights, 4).unwrap();
+    assert_eq!(checked, [52, 31]);
+    assert!(check((&old, &was), (&up.slbc, &up.slrn), &cert, &[43; 32], &weights, 4).is_err());
+    let a = LoadedSlabCircuit::from_slbc_bytes(&old).unwrap();
+    let b = LoadedSlabCircuit::from_slbc_bytes(&up.slbc).unwrap();
+    for i in 0..16u64 {
+        let (x, y, mask) = (u64::MAX - i, i * 3, 0xaaaa_aaaa_aaaa_aaaa);
+        let p = table[(i & 3) as usize];
+        let public = [i, x, y, mask, x.wrapping_add(y).wrapping_mul(p), mask & p, mask & p];
+        for (kernel, schedule) in [(&a, &was), (&b, &up.slrn)] {
+            let witness = kernel.run(schedule, &public[..4]).unwrap();
+            kernel.check_witness(&public, &witness).unwrap();
+        }
+    }
+}
+
+#[test]
+fn bounty_hunter_respects_definition_and_node_limits() {
+    // Replacing two products with the same constant by shifts costs one
+    // extra definition when all four halves are public.
+    let c = circuit(7, &[0, 1, 2, 3, 4, 5], vec![is(6, &con(2))],
+        vec![Mul([w(6), w(0), w(2), w(3)]), Mul([w(1), w(6), w(4), w(5)])]);
+    let [slbc, slrn] = bytes(&c, &[0, 1]);
+    let weights = Weights::default();
+    let unrestricted = supercompile_slbc_slrn(&slbc, &slrn, &weights).unwrap().unwrap();
+    assert_eq!(Order::decode(&unrestricted.slrn).unwrap().defs.len(), 4);
+    assert_eq!(supercompile_for_bounty(&slbc, &slrn, &weights, 2, 100, 100).unwrap(), None);
+
+    // A shared XOR saves a row when inlined, at the cost of more nodes.
+    let mut rows = vec![is(5, &w(0).xor(&w(1)).xor(&w(2)).xor(&w(3)).xor(&w(4)))];
+    rows.extend((0..4).map(|i| Row([w(5), w(i), w(i + 6)])));
+    let c = circuit(10, &[0, 1, 2, 3, 4, 6, 7, 8, 9], rows, vec![]);
+    let [slbc, slrn] = bytes(&c, &[0, 1, 2, 3, 4]);
+    let nodes = c.nodes(&Order::decode(&slrn).unwrap());
+    assert_eq!(supercompile_for_bounty(&slbc, &slrn, &weights, 5, 5, nodes).unwrap(), None);
+    let up = supercompile_for_bounty(&slbc, &slrn, &weights, 5, 5, nodes + 6).unwrap().unwrap();
+    assert_eq!(up.after.and_rows, 4);
+    assert!(supercompile_for_bounty(&slbc, &slrn, &weights, 4, 5, nodes + 6).is_err());
+}

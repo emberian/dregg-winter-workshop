@@ -4,7 +4,7 @@
 //! [`supercompile_slbc_slrn`] reads a circuit of 64-bit words (`SLBC` v1) and the order in which a prover computes its words (`SLRN`), and gives another
 //! circuit that has a witness on exactly the same public words and weighs less, an order for it, and a list of [`Pass`]es as the reason. The search is
 //! trusted for nothing: a pass here does what `Pass.run` does in Lean, where `replay_same` proves that a list of passes keeps the statement, so whoever
-//! replays the list in Lean has the proof. [`Upgrade::check`] replays it here.
+//! replays the list in Lean has the proof. [`check`] replays it here.
 //!
 //! What it does, over and over until nothing gets lighter:
 //!
@@ -586,6 +586,7 @@ fn product(m: &Mul) -> Option<[u32; 4]> {
 /// The rows and the product of a division whose quotient is word `q` (Lean `divRows`).
 fn division(q: u32, n: u32, d: u32) -> Option<(Vec<Row>, Mul)> {
     let b = q.checked_sub(2)?;
+    b.checked_add(7)?;
     let w = |i: u32| Form::word(b + i);
     let not = |f: Form| Form { k: !f.k, ..f };
     let one = Form { k: 1, terms: vec![] };
@@ -609,6 +610,11 @@ fn division(q: u32, n: u32, d: u32) -> Option<(Vec<Row>, Mul)> {
 
 /// Lean `Circuit.runOkFast`: every definition is one, reads only what is known by then, and every word is reached.
 pub fn run_ok(c: &Circuit, o: &Order) -> bool {
+    // A definition produces at most two words. Reject impossible headers before
+    // allocating the coverage map for a listing.
+    if u64::from(c.words) > o.inputs.len() as u64 + 2 * o.defs.len() as u64 {
+        return false;
+    }
     let mut known = vec![false; c.words as usize];
     for (w, _) in &o.inputs {
         match known.get_mut(*w as usize) {
@@ -1132,6 +1138,8 @@ struct Bold {
 struct Search<'a> {
     ops: Ops,
     weights: &'a Weights,
+    max_steps: u64,
+    max_nodes: u64,
 }
 
 impl Search<'_> {
@@ -1278,7 +1286,9 @@ impl Search<'_> {
                             .saturating_mul(remaining.saturating_sub(1) as u128)
                     );
                 let expense = weight.saturating_mul(grown);
-                if expense >= saved || (!bold.spread && grown > 0) {
+                // With only products or lookups priced, a copy can still merge
+                // two expensive consumers. The whole candidate is priced below.
+                if expense > saved || (expense == saved && !bare && !constant) || (!bold.spread && grown > 0) {
                     return None;
                 }
 
@@ -1386,7 +1396,16 @@ impl Search<'_> {
             let Def::Word { kind: Kind::Sum, x, row } = *d else { continue };
             let sum = &c.rows[row as usize];
             let ws: Vec<u32> = sum.0.iter().flat_map(|f| f.terms.iter().map(|t| t.0)).filter(|w| *w != x).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
-            let [l1, l2] = ws[..] else { continue };
+            let [u, v] = ws[..] else { continue };
+            // The two sides of the AND row identify the ordered slots of
+            // sumRow. Their order need not follow allocation or scheduling.
+            let (l1, l2) = if self.ops.adds(sum, &Form::word(u), &Form::word(v), false, x) {
+                (u, v)
+            } else if self.ops.adds(sum, &Form::word(v), &Form::word(u), false, x) {
+                (v, u)
+            } else {
+                continue;
+            };
             let (Some(i), Some(j)) = (makes.get(&l1), makes.get(&l2)) else { continue };
             let (m, n) = (&c.muls[*i], &c.muls[*j]);
             let (Some(p), Some(q)) = (product(m), product(n)) else { continue };
@@ -1432,12 +1451,38 @@ impl Search<'_> {
         if let Some(p) = self.factor(s) {
             tries.push(vec![p, Pass::Subst(vec![])]);
         }
-        let mut fuse = self.fuse(s);
-        if !fuse.is_empty() {
-            fuse.push(Pass::Subst(vec![]));
-            tries.push(fuse);
+        for ps in tries {
+            if let Some(n) = self.after(s, &ps)
+                && self.rank(&n.c) < now && self.fits(&n)
+            {
+                return Some((ps, n));
+            }
         }
-        tries.into_iter().find_map(|ps| self.after(s, &ps).filter(|n| self.rank(&n.c) < now).map(|n| (ps, n)))
+
+        // The single-row adder may cost more shifted terms than the carry
+        // and sum together. Keep it as an intermediate when it exposes a
+        // common factor. Only the final kernel has to beat the incumbent.
+        let mut ps = self.fuse(s);
+        if ps.is_empty() {
+            return None;
+        }
+        ps.push(Pass::Subst(vec![]));
+        let fused = self.after(s, &ps)?;
+        if self.rank(&fused.c) < now && self.fits(&fused) {
+            return Some((ps, fused));
+        }
+        let last = [self.factor(&fused)?, Pass::Subst(vec![])];
+        let n = self.after(&fused, &last)?;
+        if self.rank(&n.c) >= now || !self.fits(&n) {
+            return None;
+        }
+        ps.extend(last);
+        Some((ps, n))
+    }
+
+    fn fits(&self, s: &State) -> bool {
+        s.order.defs.len() as u64 <= self.max_steps
+            && (self.max_nodes == u64::MAX || s.c.nodes(&s.order) <= self.max_nodes)
     }
 }
 
@@ -1460,12 +1505,34 @@ pub struct Upgrade {
 
 /// Search for a circuit that weighs less than `slbc`, with an order from the same inputs. `None` when the search finds none.
 pub fn supercompile_slbc_slrn(slbc: &[u8], slrn: &[u8], weights: &Weights) -> Result<Option<Upgrade>, HuntError> {
+    search(slbc, slrn, weights, None)
+}
+
+/// Search within a kernel contract's budgets. An improvement may not use
+/// more definitions than the incumbent, even when the terms allow more.
+/// The unrestricted file optimizer can, for example, split one multiplication
+/// into two individually scheduled shifts.
+pub fn supercompile_for_bounty(
+    slbc: &[u8], slrn: &[u8], weights: &Weights, given: usize, max_steps: u64, max_nodes: u64,
+) -> Result<Option<Upgrade>, HuntError> {
+    search(slbc, slrn, weights, Some((given, max_steps, max_nodes)))
+}
+
+fn search(slbc: &[u8], slrn: &[u8], weights: &Weights, limits: Option<(usize, u64, u64)>) -> Result<Option<Upgrade>, HuntError> {
     let old = Circuit::decode(slbc)?;
     let order = Order::decode(slrn)?;
     if !run_ok(&old, &order) {
         return Err(HuntError::Order);
     }
-    let mut search = Search { ops: Ops::default(), weights };
+    let (max_steps, max_nodes) = if let Some((given, steps, nodes)) = limits {
+        if !order.inputs.iter().all(|(w, at)| (*at as usize) < given && old.public.get(*at as usize) == Some(w)) {
+            return Err(HuntError::Refused("an input that is not of the prompt"));
+        }
+        (steps.min(order.defs.len() as u64), nodes)
+    } else {
+        (u64::MAX, u64::MAX)
+    };
+    let mut search = Search { ops: Ops::default(), weights, max_steps, max_nodes };
     let mut s = State { c: old.clone(), order };
     let mut passes = Vec::new();
     for _ in 0..MOST_ROUNDS {
