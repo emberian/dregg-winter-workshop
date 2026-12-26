@@ -12,7 +12,9 @@ A frame contributes one direct segment. The logical circuit sees only active
 lanes. Rust also checks unused lanes up to the next power of two, so the
 physical circuit substitutes the active wire for literal terms and checks
 the all-zero lane at registration. The carried constants are shared by the
-two ports. Their values determine the active and continuation selectors.
+two ports. The active column is the constant one.
+On an edge to the loop header a separate continuation bit permits a cut
+between proofs. The verifier pins it to zero exactly on the final lane.
 -/
 namespace Dsig.Compiler.SkewLoop.Wire
 
@@ -60,9 +62,9 @@ private theorem gateMul_iff {a : Nat} {w : Lane} (h : w a = 1#64) (r : SlabMul64
 
 /-- A direct segment covers the whole lane. The three PC constants are
 carried in every continuation. Pin zero and twice the active bit locally too. -/
-def padded (m : Nat) (c : SlabCircuit) : SlabCircuit :=
+def padded (m : Nat) (c : SlabCircuit) (reserve : Nat := 0) : SlabCircuit :=
   { c with
-    numWords := 2 ^ ((c.numWords - 1).log2 + 1)
+    numWords := 2 ^ ((c.numWords + reserve - 1).log2 + 1)
     andRows := SlabAndRow.eqLin (.word m) .zero ::
       SlabAndRow.eqLin (.word (m + 2)) (.shift (m + 1) (.sll 1)) ::
       c.andRows.map (gateRow (m + 1))
@@ -72,8 +74,8 @@ open Dsig.Compiler.SlabGadgets in
 /-- On an active lane with the registered continuation, the physical slab
 accepts exactly the witnesses of the logical region. -/
 theorem padded_sat_iff {m : Nat} {w : Lane} (h0 : w m = 0#64)
-    (h1 : w (m + 1) = 1#64) (h2 : w (m + 2) = 2#64) (c : SlabCircuit) (pub : Words) :
-    (padded m c).Sat pub w ↔ c.Sat pub w := by
+    (h1 : w (m + 1) = 1#64) (h2 : w (m + 2) = 2#64) (c : SlabCircuit) (pub : Words) (reserve : Nat) :
+    (padded m c reserve).Sat pub w ↔ c.Sat pub w := by
   have z : (SlabAndRow.eqLin (.word m) .zero).Sat w := by
     rw [eqLin_sat_iff, eval_word, eval_zero, h0]
   have t : (SlabAndRow.eqLin (.word (m + 2)) (.shift (m + 1) (.sll 1))).Sat w := by
@@ -103,8 +105,11 @@ theorem holds_iff {c : SlabCircuit} (hp : c.pubIoWords = []) (hb : c.blocks = []
   simp [holds, SlabCircuit.Sat, SlabCircuit.allAndRows, SlabCircuit.allShoutReads,
     hp, hb, hr, SlabAndRow.Sat, SlabMul64Row.Sat]
 
-/-- The five private columns added by `frame` are last, before padding. -/
-def physical (r : Region) := padded (r.circuit.numWords - 5) r.circuit
+/-- Edges to the header can end a segment. Reserve a separate bit after
+the five frame columns on those edges. Exit always terminates the run. -/
+def physical (r : Region) :=
+  let m := r.circuit.numWords - 5
+  padded m r.circuit (if r.exit.head? == some (m + 1) then 1 else 0)
 
 /-- Projecting an active padded lane back to its logical slab preserves satisfaction. -/
 theorem physical_iff {c : SlabCircuit} {n a b : Nat} {p t : Word} {x : Words} {w : Lane}
@@ -112,7 +117,7 @@ theorem physical_iff {c : SlabCircuit} {n a b : Nat} {p t : Word} {x : Words} {w
     (physical (frame n c a b)).Sat [] w ↔ (frame n c a b).circuit.Sat [] w := by
   simp only [point, frame, List.cons_append, List.nil_append, List.map_cons, List.cons.injEq] at hx
   obtain ⟨_, _, h0, h1, h2, _⟩ := hx
-  exact padded_sat_iff h0.symm h1.symm h2.symm _ _
+  exact padded_sat_iff h0.symm h1.symm h2.symm _ _ _
 
 private def encodeRegion (arity tier src dst : Nat) (r : Region) : Except String ByteArray := do
   let m := r.circuit.numWords - 5
@@ -128,10 +133,10 @@ private def encodeRegion (arity tier src dst : Nat) (r : Region) : Except String
       (r.entry.drop 5 ++ r.exit.drop 5).all (· < m) do
     throw "malformed loop continuation"
   let c := physical r
-  unless decide c.FitsU32 && decide c.WF && holds c (fun _ => 0) do
+  unless c.numWords ≤ 2^24 && decide c.FitsU32 && decide c.WF && holds c (fun _ => 0) do
     throw "invalid direct SLBC or nonzero inactive row"
   return counts [tier] ++ sized (encodeSlabCircuitSlbc c) ++
-    counts [1, c.numWords, 0, m + 1, if tier == 2 then m else m + 1] ++
+    counts [1, c.numWords, 0, m + 1, if tier == 2 then m else m + 5] ++
     indices r.entry ++ indices r.exit ++ counts [0]
 
 /-- Serialize a compiled three-region book once, independently of any invocation. -/

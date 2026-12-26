@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dsig.Compiler.RvsdgSlab
 import Dsig.Compiler.LoopSupercompile
-import Dsig.Compiler.SkewLoop
+import Dsig.Compiler.SkewLoopWire
 
 /-!
 # Tail-controlled word regions as a skew mosaic
@@ -346,6 +346,12 @@ def ofWTheta (T : List Words) (n : Nat) (g : WRegion) : Option SkewMosaicBook :=
 def ofThetaProg (T : List Words) (r : RvsdgRegion Word64) : Option SkewMosaicBook :=
   (toWRegion T r).bind (ofWTheta T r.numInputs)
 
+/-- Encode once for all inputs. The direct wire profile additionally checks
+the row kinds, arithmetic width, wire indices and inactive lane. -/
+def ofThetaProgKey (T : List Words) (r : RvsdgRegion Word64) : Except String ByteArray := do
+  let some B := ofThetaProg T r | throw "unsupported RVSDG loop body"
+  Dsig.Compiler.SkewLoop.Wire.key B
+
 variable {M : SkewMosaicBook}
 
 theorem ofWTheta_sat_iff (h : ofWTheta T n g = some M) (hs : s.tables = T)
@@ -478,7 +484,7 @@ the second back edge from 3 has flag 1 and the exit has flag 0. -/
 def countdown : RvsdgRegion Word64 :=
   .mk 1 none [.simple (.sub (.input 0) (.const 1#64))] [.node 0, .node 0] none
 
-#guard (ofThetaProg [] countdown).isSome
+#guard (ofThetaProgKey [] countdown).isOk
 #guard (evalThetaSteps (wordEnv []) countdown 3 [3#64] []).1 == [0#64]
 #guard (evalThetaSteps (wordEnv []) countdown 250 [250#64] []).1 == [0#64]
 #guard (evalThetaSteps (wordEnv []) countdown 3 [250#64] []).1 == [247#64]

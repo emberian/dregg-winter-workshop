@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import SolanaLift.Surface.SkewSteps
-import Dsig.Compiler.SkewLoop
+import SolanaLift.Surface.SkewMemory
+import Dsig.Compiler.SkewLoopWire
 
 /-!
 # Surface loops as reusable regions
@@ -153,6 +154,12 @@ theorem single_iff_sat (hc : l.compile n = .ok B) (k : Nat) (hk : k + 2 < 2^64) 
   obtain ⟨_, _, _, _, _, _, _, hi, hb, he, rfl⟩ := compile_ok hc
   exact single_iff (step_wf hi) (step_wf hb) (step_wf he) k x y hk
 
+theorem memory_iff (hc : l.compile n = .ok B)
+    (hx : x.length = n) (hy : y.length = n) (k : Nat) :
+    Memory.TwistSat B n k x y ↔ Sat B k x y := by
+  obtain ⟨_, _, _, _, _, _, _, hi, hb, he, rfl⟩ := compile_ok hc
+  exact Memory.twist_iff_sat (step_wf hi) (step_wf hb) (step_wf he) hx hy k
+
 private theorem visits_iff (hs : block l.body = true)
     (hb : compileStep n l.step = .ok (b, db)) (he : compileStep n l.exit = .ok (e, de))
     (F : Flat G) (hG : G.input.data.size = 8 * n) (hx : x.length = n)
@@ -225,7 +232,7 @@ theorem sat_iff_terminates (hc : l.compile n = .ok B) (F : Flat G)
     obtain ⟨k, _, hs⟩ := (sat_iff_meaning hc F hG hx hy N).mpr h
     exact ⟨k, hs⟩
 
-#assert_std_axioms meaning_iff sat_iff_meaning sat_iff_terminates single_iff_sat
+#assert_std_axioms meaning_iff sat_iff_meaning sat_iff_terminates single_iff_sat memory_iff
 
 end Loop
 
@@ -265,6 +272,26 @@ theorem Program.compileSkewMosaic_iff_meaning (hc : p.compileSkewMosaic n = .ok 
   obtain ⟨l, eq, hl⟩ := Program.skew_loop hc
   rw [Program.meaning, eq]
   exact Loop.sat_iff_meaning hl F hG hx hy N
+
+/-- The same program with independent memory windows for the regions.
+The Twist read check joins the old and new state of every word. -/
+theorem Program.skew_twist_iff (hc : p.compileSkewMosaic n = .ok B)
+    (hx : x.length = n) (hy : y.length = n) (k : Nat) :
+    Skew.Memory.TwistSat B n k x y ↔ Sat B k x y := by
+  obtain ⟨l, _, hl⟩ := Program.skew_loop hc
+  exact Skew.Loop.memory_iff hl hx hy k
+
+theorem Program.sat_of_twist (hc : p.compileSkewMosaic n = .ok B)
+    {k : Nat} (hs : Skew.Memory.TwistSat B n k x y) : Sat B k x y :=
+  (Program.skew_twist_iff hc hs.1 hs.2.1 k).mp hs
+
+theorem Program.skew_twist_iff_meaning (hc : p.compileSkewMosaic n = .ok B)
+    (F : Flat G) (hG : G.input.data.size = 8 * n) (hx : x.length = n) (hy : y.length = n) (N : Nat) :
+    (∃ k, k < N ∧ Skew.Memory.TwistSat B n k x y) ↔
+      p.meaning noCalls N ((L n).guest G [] x) = .ok ((L n).guest G [] y) := by
+  simp only [Program.skew_twist_iff hc hx hy, Program.compileSkewMosaic_iff_meaning hc F hG hx hy]
+
+#assert_std_axioms Program.skew_twist_iff Program.skew_twist_iff_meaning
 
 variable {ro : ByteArray} {f : Compiled} {h : SyscallHandler} {vm : VmState}
 
@@ -319,5 +346,152 @@ theorem Program.skew_sat_iff_run (hf : p.compile ro = .ok f) (hc : p.compileSkew
 
 #assert_std_axioms Skew.Loop.compile_program Program.compileSkewMosaic_iff_meaning
   Program.runs_of_skew_sat Program.skew_sat_of_run Program.skew_sat_iff_run
+
+namespace Skew
+
+/-- A fresh sBPF v3 invocation with the compiled read-only segment, one
+stack frame, no heap allocation, and n writable words. -/
+def image (ro : ByteArray) (n : Nat) : GuestMem :=
+  { rodata := ⟨0, ro, false⟩
+    stack := ⟨0x200000000, bytesOf (fun _ => 0) 512, true⟩
+    heap := ⟨0x300000000, .empty, true⟩
+    input := ⟨0x400000000, bytesOf (fun _ => 0) n, true⟩ }
+
+def initial (ro : ByteArray) (n : Nat) (x : Words) (units : Int64) : VmState :=
+  { regs := #[0, 0x400000000, 0, 0, 0, 0, 0, 0, 0, 0, frame]
+    pc := 0, cu := units, frames := #[], mem := (L n).guest (image ro n) [] x }
+
+theorem image_flat (hr : ro.size + 8 ≤ 2^32) (hn : 8*n + 8 ≤ 2^32) :
+    Flat (image ro n) := by
+  refine ⟨rfl, rfl, rfl, rfl, rfl, hr, ?_, (show ByteArray.empty.size + 8 ≤ 2^32 by decide), ?_, rfl, rfl, rfl⟩
+  · simp [image, bytesOf_size]
+  · simpa [image, bytesOf_size] using hn
+
+theorem initial_boot (hr : ro.size + 8 ≤ 2^32) (hn : 8*n + 8 ≤ 2^32) (u : Int64) (x : Words) :
+    Boot (initial ro n x u) ((L n).guest (image ro n) [] x) := by
+  refine ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, upI_flat (image_flat hr hn) ?_, ?_⟩
+  · rw [ToSlab.memOf_size, Layout.words_length, L_length]
+    exact (bytesOf_size _ _).symm
+  · simp [Layout.guest, upI, image, bytesOf_size]
+
+end Skew
+
+open Skew (initial image initial_boot image_flat)
+
+/-- The bound suffices on a fresh invocation. A successful Twist trace
+determines the final input, heap and read-only memory. -/
+theorem Program.run_of_twist (hf : p.compile ro = .ok f) (hc : p.compileSkewMosaic n = .ok B)
+    (hr : ro.size + 8 ≤ 2^32) (hn : 8*n + 8 ≤ 2^32) {k : Nat}
+    (hs : Skew.Memory.TwistSat B n k x y) (free : f.tree.free = true)
+    (u : Int64) (j : Nat) (cu : (f.tree.cost (k+1) [] : Int) ≤ u.toInt)
+    (steps : f.tree.cost (k+1) [] ≤ j) :
+    ∃ v, runFuel f.prog defaultSyscallHandler j (initial ro n x u) = .halt .ok v ∧
+      v.getReg 0 = 0 ∧ Alike v.mem ((L n).guest (image ro n) [] y) := by
+  rcases Program.runs_of_skew_sat hf hc no_calls.2 (image_flat hr hn) (bytesOf_size _ _)
+    hs.1 hs.2.1 (initial_boot hr hn u x) (Program.sat_of_twist hc hs) j with ⟨v, r, z, al, _⟩ | ⟨_, less⟩
+  · exact ⟨v, r, z, al⟩
+  · exact ((less free).elim (Nat.not_lt.mpr steps) (Int.not_lt.mpr cu)).elim
+
+/-- Fresh invocation, both ways. A successful machine trace supplies an
+upper bound on the required number of back edges. -/
+theorem Program.initial_skew_iff (hf : p.compile ro = .ok f) (hc : p.compileSkewMosaic n = .ok B)
+    (hr : ro.size + 8 ≤ 2^32) (hn : 8*n + 8 ≤ 2^32) (hx : x.length = n) (hy : y.length = n)
+    (u : Int64) (j : Nat)
+    (budget : ∀ v, runFuel f.prog defaultSyscallHandler j (initial ro n x u) ≠ .halt .outOfCompute v) :
+    (∃ k, k < j ∧ Sat B k x y) ↔
+      ∃ v, runFuel f.prog defaultSyscallHandler j (initial ro n x u) = .halt .ok v ∧
+        v.getReg 0 = 0 ∧ Alike v.mem ((L n).guest (image ro n) [] y) := by
+  constructor
+  · rintro ⟨k, _, h⟩
+    exact (Program.skew_sat_iff_run hf hc no_calls.2 (image_flat hr hn) (bytesOf_size _ _)
+      hx hy (initial_boot hr hn u x) j budget).mp ⟨k, h⟩
+  · rintro ⟨v, r, z, al⟩
+    obtain ⟨k, w, hk, hw, h, aw, _⟩ := Program.skew_sat_of_run hf hc no_calls.2
+      (image_flat hr hn) (bytesOf_size _ _) hx (initial_boot hr hn u x) r z
+    have eq : (L n).guest (image ro n) [] w = (L n).guest (image ro n) [] y := by
+      apply congrArg (upI (image ro n))
+      exact congrArg (fun a => a.data) (aw.input.symm.trans al.input)
+    obtain rfl := Layout.guest_inj (by simpa using hw) (by simpa using hy) eq
+    exact ⟨k, hk, h⟩
+
+#assert_std_axioms Skew.image_flat Skew.initial_boot Program.run_of_twist Program.initial_skew_iff
+
+namespace Skew
+open Dsig.Compiler.SlabCircuit
+open Dsig.Compiler.SkewLoop.Wire (counts holds)
+
+private structure Piece where
+  circuit : SlabCall.Circuit
+  order : List SlabCall.Def
+  exit : List Nat
+  physical : SlabCircuit
+
+/-- Recover the witness schedule of each compiled region. -/
+private def piece (n : Nat) (s : S) (r : Region) : Except String Piece := do
+  let (c, ds) ← compileStep n s
+  unless c.calls.isEmpty && r.circuit == (SkewLoop.frame n c.base 0 1).circuit do
+    throw "the witness order does not match the registered arithmetic circuit"
+  return ⟨c, ds, r.exit, SkewLoop.Wire.physical r⟩
+
+private def Piece.run (p : Piece) (id time : Nat) (x : Words) (link : Bool) :
+    Except String (ByteArray × Words) := do
+  let w := (runWords p.circuit p.order x).toList ++ [0, 1, 2, .ofNat 64 time, .ofNat 64 (time + 1)]
+  let w := if id == 2 then w else w ++ [if link then 1 else 0]
+  let lane := w ++ List.replicate (p.physical.numWords - w.length) 0
+  let get := fun i => lane.getD i 0#64
+  unless lane.length == p.physical.numWords && holds p.physical get do
+    throw s!"region {id} failed at clock {time}"
+  return (lane.foldl pushU64LE (counts [id]), (p.exit.drop 5).map get)
+
+/-- Retain the three schedules and key across invocations. The witness
+argument is the exact number of back edges. A premature exit or extra
+edge fails its own circuit check. -/
+structure Prepared where
+  key : ByteArray
+  /-- The flags select the entry and exit regions. Between segments carry
+  every output word forward. Only the clock restarts at zero. -/
+  segment : Bool → Bool → Words → Nat → Except String (ByteArray × Words)
+
+def Prepared.witness (p : Prepared) := p.segment true true
+
+private def execute (n : Nat) (digest : ByteArray) (enter step finish : Piece)
+    (first last : Bool) (start : Words) (k : Nat) : Except String (ByteArray × Words) := do
+  unless start.length == n do throw "wrong state width"
+  let length := first.toNat + k + last.toNat
+  unless length > 0 do throw "empty segment"
+  let lanes := if k ≤ 1 then 1 else 2 ^ ((k - 1).log2 + 1)
+  unless enter.physical.numWords + lanes * step.physical.numWords +
+      finish.physical.numWords ≤ 2^24 do
+    throw "the padded witness exceeds the single-book word limit"
+  let mut state := start
+  let mut bytes := "SKWMOSW1".toUTF8 ++ digest ++ counts [length]
+  if first then
+    let (record, next) ← enter.run 0 0 state (length > 1)
+    bytes := bytes ++ record
+    state := next
+  for i in [0:k] do
+    let t := first.toNat + i
+    let (record, next) ← step.run 1 t state (t + 1 < length)
+    bytes := bytes ++ record
+    state := next
+  if last then
+    let (record, next) ← finish.run 2 (first.toNat + k) state false
+    bytes := bytes ++ record
+    state := next
+  return (bytes, state)
+
+/-- Prepare a direct arithmetic loop once. `n` is the size of the
+writable input, independent of the number of visits. -/
+def Loop.prepare (l : Loop) (n : Nat) : Except String Prepared := do
+  let B ← l.program.compileSkewMosaic n
+  let [i] := B.fastRegions | throw "expected one entry region"
+  let [b] := B.baseRegions | throw "expected one loop region"
+  let enter ← piece n l.entry i
+  let step ← piece n l.step b
+  let finish ← piece n l.exit B.fallbackRegion
+  let key ← SkewLoop.Wire.key B
+  return ⟨key, execute n (SkewLoop.Wire.digest key) enter step finish⟩
+
+end Skew
 
 end SolanaLift.Surface

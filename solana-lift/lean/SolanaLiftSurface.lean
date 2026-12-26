@@ -21,7 +21,7 @@ writes, it runs each circuit's calls: the words of the order (`runWords`, which
 are those of `slabRun`: `runWords_eq_slabRun`) have to pass the compiled check on the circuit's bytes
 (`SlbcCheckC`), with the state after the call that the meaning gives, and the check has to refuse them with any bit of that
 state changed. It also writes `NAME.calls`, the public words of each call, for the Rust tests.
-`tick.skw` contains one three-region key and the runs for 3, 250 and 0 ticks.
+`tick.skw` contains one three-region key and the runs for 3, 250 and 0 ticks, plus the 250 ticks in three segments.
 -/
 
 open SolanaLift.Surface Trjitt Trjitt.Sbpf
@@ -135,7 +135,7 @@ def main (args : List String) : IO UInt32 := do
       | .error e => IO.eprintln s!"tick: {e}"; return 1
       | .ok bytes =>
         IO.FS.writeBinFile s!"{out}/tick.skw" bytes
-        IO.println s!"tick: one key, three witnesses, {bytes.size} bytes"
+        IO.println s!"tick: one key, three whole runs, three segments, {bytes.size} bytes"
     return 0
   | ["check", name, file, every] =>
     let some (_, p) := programs.find? (·.1 == name) | IO.eprintln s!"no program {name}"; return 1

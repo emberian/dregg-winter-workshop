@@ -72,43 +72,43 @@ private def Rest (n : Nat) (i b e : SlabCircuit) (z : Words) (p : Word) (x : Wor
   (p = 2 ∧ l = 0 ∧ x = z)
 
 private theorem local_step {c : SlabCircuit} {a d : Nat} {p t : Word} {w : Lane}
-    (hc : c.WF) (ha : a < 3) (hd : d < 3)
+    (ha : a < 3) (hd : d < 3)
     (hw : Local (schema n) (frame n c a d) w) (hx : point p t x = (frame n c a d).entry.map w) :
     ∃ u y, (frame n c a d).exit.map w = point (BitVec.ofNat 64 d) u y ∧
       p = BitVec.ofNat 64 a ∧ Accepts n c x y := by
   obtain ⟨q, u, y, hy⟩ := frame_carry hx
-  obtain ⟨hp, rfl, _, hs⟩ := (frame_iff hc ha hd).mp ⟨w, hw, hx, hy.symm⟩
+  obtain ⟨hp, rfl, _, hs⟩ := frame_sound ha hd hw hx hy.symm
   exact ⟨u, y, hy, hp, hs⟩
 
-private theorem step_sound (hi : i.WF) (hb : b.WF) (he : e.WF) {j : Tier}
+private theorem step_sound {j : Tier}
     {p t : Word} {out : Words} {eff : Effects}
     (h : Step (book n i b e) j (point p t x) out eff) :
     ∃ q u y, out = point q u y ∧ ∀ l, Rest n i b e z q y l → Rest n i b e z p x (1+l) := by
   obtain ⟨r, hr, w, hw, hx, rfl, _⟩ := h
   cases j <;> simp only [SkewMosaicBook.atTier, book, List.mem_singleton] at hr <;> subst r
-  · obtain ⟨u, y, hy, rfl, hs⟩ := local_step hi (by decide) (by decide) hw hx
+  · obtain ⟨u, y, hy, rfl, hs⟩ := local_step (by decide) (by decide) hw hx
     refine ⟨_, u, y, hy, fun l h => ?_⟩
     simp [Rest] at h
     obtain ⟨k, rfl, h⟩ := h
     exact .inl ⟨rfl, k, y, by omega, hs, h⟩
-  · obtain ⟨u, y, hy, rfl, hs⟩ := local_step hb (by decide) (by decide) hw hx
+  · obtain ⟨u, y, hy, rfl, hs⟩ := local_step (by decide) (by decide) hw hx
     refine ⟨_, u, y, hy, fun l h => ?_⟩
     simp [Rest] at h
     obtain ⟨k, rfl, h⟩ := h
     exact .inr (.inl ⟨rfl, k+1, by omega, .more hs h⟩)
-  · obtain ⟨u, y, hy, rfl, hs⟩ := local_step he (by decide) (by decide) hw hx
+  · obtain ⟨u, y, hy, rfl, hs⟩ := local_step (by decide) (by decide) hw hx
     refine ⟨_, u, y, hy, fun l h => ?_⟩
     simp [Rest] at h
     obtain ⟨rfl, rfl⟩ := h
     exact .inr (.inl ⟨rfl, 0, rfl, .stop hs⟩)
 
 /-- Any bracketing of the private run gives the same ordered semantics. -/
-private theorem run_sound (hi : i.WF) (hb : b.WF) (he : e.WF)
+private theorem run_sound
     {j m : Tier} {v out : Words} {es : List Effects}
     (h : Run (book n i b e) j m v out es) {p t : Word} (hv : v = point p t x) :
     ∃ q u y, out = point q u y ∧ ∀ l, Rest n i b e z q y l → Rest n i b e z p x (es.length+l) := by
   induction h generalizing p t x with
-  | one h => subst_vars; exact step_sound hi hb he h
+  | one h => subst_vars; exact step_sound h
   | join _ _ _ a d =>
     obtain ⟨_, _, _, hy, h1⟩ := a hv
     obtain ⟨q, u, y, ho, h2⟩ := d hy
@@ -116,12 +116,12 @@ private theorem run_sound (hi : i.WF) (hb : b.WF) (he : e.WF)
     rw [List.length_append, Nat.add_assoc]
     exact h1 _ (h2 l h)
 
-private theorem chain_sound (hi : i.WF) (hb : b.WF) (he : e.WF)
+private theorem chain_sound
     {j m : Tier} {p q : Word} (h : Chain (book n i b e) j m p x q y k) :
     ∀ l, Rest n i b e z q y l → Rest n i b e z p x (k+l) := by
   induction h with
   | segment h =>
-    obtain ⟨_, _, _, eq, hs⟩ := run_sound (z := z) hi hb he h rfl
+    obtain ⟨_, _, _, eq, hs⟩ := run_sound (z := z) h rfl
     simp only [point, List.cons.injEq] at eq
     obtain ⟨rfl, rfl, _, _, _, rfl⟩ := eq
     exact hs
@@ -129,6 +129,14 @@ private theorem chain_sound (hi : i.WF) (hb : b.WF) (he : e.WF)
     intro l h
     rw [Nat.add_assoc]
     exact a _ (d l h)
+
+/-- A single run ending at the final PC can be decoded without any
+assumption about the unvisited regions, including a zero-trip body. -/
+theorem single_sound (h : Single (book n i b e) k x y) :
+    ∃ s, Accepts n i x s ∧ Walk n b e k s y := by
+  obtain ⟨es, hl, run⟩ := h
+  have f := chain_sound (z := y) (.segment run) 0 (.inr (.inr ⟨rfl, rfl, rfl⟩))
+  simpa [Rest, hl] using f
 
 private theorem fire {c : SlabCircuit} {a d : Nat} {j : Tier} {t u : Word}
     (hc : c.WF) (ha : a < 3) (hd : d < 3)
@@ -156,7 +164,7 @@ theorem sat_iff (hi : i.WF) (hb : b.WF) (he : e.WF) (k : Nat) (x y : Words) :
     Sat (book n i b e) k x y ↔ ∃ s, Accepts n i x s ∧ Walk n b e k s y := by
   constructor
   · intro h
-    have f := chain_sound (z := y) hi hb he h 0 (.inr (.inr ⟨rfl, rfl, rfl⟩))
+    have f := chain_sound (z := y) h 0 (.inr (.inr ⟨rfl, rfl, rfl⟩))
     simpa [Rest] using f
   · rintro ⟨s, hs, h⟩
     obtain ⟨j, tail, le⟩ := walk_chain (i := i) hb he h
@@ -201,6 +209,6 @@ theorem single_iff (hi : i.WF) (hb : b.WF) (he : e.WF) (k : Nat) (x y : Words)
     exact ⟨_ ++ es, by simp [hl], .join (fire (a := 0) (d := 1)
       hi (by decide) (by decide) (List.mem_singleton_self _) (by decide) hs) (Nat.zero_le _) tail⟩
 
-#assert_std_axioms run_clock single_clock sat_iff single_iff
+#assert_std_axioms run_clock single_clock single_sound sat_iff single_iff
 
 end Dsig.Compiler.SkewLoop

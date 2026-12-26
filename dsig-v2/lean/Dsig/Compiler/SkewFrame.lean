@@ -109,6 +109,28 @@ private theorem point_length : (point p t x).length = 5 + x.length := by
   simp only [point, List.length_cons]
   omega
 
+/-- Reading an accepted lane never needs to construct a fresh witness.
+The payload projection therefore works even before checking the original
+slab's wire bounds. -/
+theorem frame_sound (ha : a < 3) (hb : b < 3) {v : Lane}
+    (h : Local (schema n) (frame n c a b) v)
+    (he : point p t x = (frame n c a b).entry.map v)
+    (hf : point q u y = (frame n c a b).exit.map v) :
+    p = BitVec.ofNat 64 a ∧ q = BitVec.ofNat 64 b ∧ t.toNat < u.toNat ∧ Accepts n c x y := by
+  have tag := tag_of_entry he
+  have lt := h.advances
+  rw [← he, ← hf] at lt
+  have lx := congrArg List.length he
+  have ly := congrArg List.length hf
+  rw [point_length, List.length_map, h.ports.1] at lx
+  rw [point_length, List.length_map, h.ports.2] at ly
+  simp only [point, frame, List.cons_append, List.nil_append, List.map_cons, List.cons.injEq] at he hf
+  obtain ⟨hp, _, _, _, _, hx⟩ := he
+  obtain ⟨hq, _, _, _, _, hy⟩ := hf
+  refine ⟨hp.trans (tag _ ha), hq.trans (tag _ hb), lt,
+    Nat.add_left_cancel lx, Nat.add_left_cancel ly, v, (sat_iff_pubIo _ _ _).mpr ⟨?_, h.sat.2.2⟩⟩
+  rw [hx, hy, ← List.map_append, List.take_append_drop]
+
 /-- The only new constraints are the selected PCs and the strictly advancing clock.
 The slab's public words become the two payloads in their original order. -/
 theorem frame_iff (hw : c.WF) (ha : a < 3) (hb : b < 3) :
@@ -118,19 +140,7 @@ theorem frame_iff (hw : c.WF) (ha : a < 3) (hb : b < 3) :
     p = BitVec.ofNat 64 a ∧ q = BitVec.ofNat 64 b ∧ t.toNat < u.toNat ∧ Accepts n c x y := by
   constructor
   · rintro ⟨v, h, he, hf⟩
-    have tag := tag_of_entry he
-    have lt := h.advances
-    rw [← he, ← hf] at lt
-    have lx := congrArg List.length he
-    have ly := congrArg List.length hf
-    rw [point_length, List.length_map, h.ports.1] at lx
-    rw [point_length, List.length_map, h.ports.2] at ly
-    simp only [point, frame, List.cons_append, List.nil_append, List.map_cons, List.cons.injEq] at he hf
-    obtain ⟨hp, _, _, _, _, hx⟩ := he
-    obtain ⟨hq, _, _, _, _, hy⟩ := hf
-    refine ⟨hp.trans (tag _ ha), hq.trans (tag _ hb), lt,
-      Nat.add_left_cancel lx, Nat.add_left_cancel ly, v, (sat_iff_pubIo _ _ _).mpr ⟨?_, h.sat.2.2⟩⟩
-    rw [hx, hy, ← List.map_append, List.take_append_drop]
+    exact frame_sound ha hb h he hf
   · rintro ⟨rfl, rfl, lt, lx, ly, w, hs⟩
     let v : Lane := fun i =>
       if i < c.numWords then w i
@@ -166,6 +176,6 @@ theorem frame_iff (hw : c.WF) (ha : a < 3) (hb : b < 3) :
     · rw [← he, ← hf]
       exact lt
 
-#assert_std_axioms frame_carry frame_space frame_iff
+#assert_std_axioms frame_carry frame_space frame_sound frame_iff
 
 end Dsig.Compiler.SkewLoop
