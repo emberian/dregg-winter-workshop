@@ -217,6 +217,7 @@ export function Dealer(p: { desk: Desk; market: ClaimMarket }) {
         <Sign desk={p.desk} order={s()} />
       </>}</Show>
     </Show>}>{dealer => <>
+      <p class="fine">{settlementLabel(dealer().proofMode)}</p>
       <Facts of={[["Dealer", <Copy text={base58(dealer().address)} what="dealer address" />],
         ["Cash / subsidy", sol(dealer().cash) + " / " + sol(dealer().subsidy)],
         ["Trades / fees", dealer().trades + " / " + sol(dealer().feesCollected)],
@@ -363,6 +364,7 @@ function Curve(p: { desk: Desk; market: ClaimMarket; grid: Grid }) {
     move(Math.max(0, Math.min(last(), Math.round(((e.clientX - b.left) * 600 / b.width - 12) * last() / 576))));
   };
   return <Panel class="market-desk curve-desk" title="Continuous Payoff Curve" side={<small>Degree {p.grid.spline!.degree} B-spline</small>}>
+    <Show when={d()}>{dealer => <p class="fine">{settlementLabel(dealer().proofMode)}</p>}</Show>
     <div class="desk-split">
       <div>
         <div class="choice strategies" role="group" aria-label="Payoff strategy">
@@ -498,6 +500,7 @@ export function Ladder(p: { desk: Desk }) {
   };
   return <Panel class="market-desk" title="Shielded Price Ladder" side={<small>DarkLadder</small>}>
     <Show when={ladder()} fallback={<p class="empty">No ladder reported. <a href="#/network/node">Choose another node</a></p>}>{d => <>
+      <p class="fine">{settlementLabel(d().proofMode)}</p>
       <div class="desk-line"><strong>Clearing cursor {d().cursor} / {d().totalLots}</strong><span>{fmt(d().lotSize)} base units per lot</span></div>
       <Show when={d().bins.length} fallback={<p class="empty">No resting lots. Deposit the first bin below.</p>}>
         <div class="rungs" role="group" aria-label="Depth in lots">
@@ -553,7 +556,9 @@ export function Cover(p: { desk: Desk; cover: PolytopeCover; expanded?: boolean 
     setPlan({ key: id, data });
   });
   return <details open={p.expanded}>
-    <summary>{v().settled ? "Settled" : sol(v().lockedLamports ?? v().posted) + " locked"} across {v().markets.length} markets</summary>
+    <summary>{v().settled ? "Settled" : sol(v().lockedLamports ?? v().posted) + " locked"} across {v().markets.length} markets
+      <small class="under">{settlementLabel(v().proofMode)}</small>
+    </summary>
     <Facts of={[["Escrow", <a href={"#/network/account/" + base58(v().escrow)}>{short(base58(v().escrow))}</a>],
       ["Owner", <Copy text={base58(v().owner)} what="cover owner" />], ["Originally posted", sol(v().posted)],
       ["Separate collateral", sol(v().separableCollateral)], ["Saved", sol(v().savings)],

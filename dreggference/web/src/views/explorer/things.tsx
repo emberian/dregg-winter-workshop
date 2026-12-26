@@ -2,6 +2,7 @@
 // What an account of the ledger is, where it is more than an account that pays (`objects.ts`): its state as its kind has it, the accounts that it names, and
 // for any account what it has in the pools, books, halls and contracts of the network. And the list of all of them.
 import { For, type JSX, Show, createMemo } from "solid-js";
+import { settlementLabel } from "../../lib/settlement";
 import type { Chain } from "../../chain";
 import { TOKEN, base58, count, decimal, sol, some, token } from "../../format";
 import { objectHref, venueSettlement, KINDS, type Kind, type Thing, directory, label, nameOf, refs, standing, usableReserves } from "../../objects";
@@ -51,7 +52,8 @@ function State(p: { chain: Chain; of: Thing }) {
     case "notes": {
       const c = t.cleared;
       return <Readings of={[["Notes", Array.isArray(t.of.leaves) ? count(t.of.leaves.length) : "Unavailable"], ["Spent", count(t.of.spent.length)], ["Payments recorded", count(t.of.records.length)], ["Pending offers", count(t.waiting)],
-        ...(c ? [["Last clearing", <>Batch <Batch seq={c.seq} />, {some(c.filled, "order")} filled, {count(c.passed.length + c.leftOut.length)} unfilled</>]] as Fact[] : [])]} />;
+        ...(c ? [["Last clearing", <>Batch <Batch seq={c.seq} />, {some(c.filled, "order")} filled, {count(c.passed.length + c.leftOut.length)} unfilled</>],
+          [c.flow ? "Flow clearing" : "Swap clearing", settlementLabel(c.proofMode)]] as Fact[] : [])]} />;
     }
     case "proved":
     case "pool": return <Show when={usableReserves(t.holds)} fallback={<p class="empty">No active reserves.</p>}>{h => <>
