@@ -794,6 +794,35 @@ partial def Flat.expr (f : Flat) (h : Nat) : Expr :=
   | 9 => .proj r[1]! r[5]! (f.expr r[2]!)
   | _ => .bvar r[1]!
 
+/-- Meet two visited rows by advancing the deeper one to its parent (on a tie, the
+first). Only the root has depth zero. Each advance decreases the sum of depths,
+initially at most twice the root index, with the root the last possible meeting. -/
+private def climb (parent depth : Array Nat) (root : Nat) : Nat → Nat → Nat → Nat
+  | 0, _, _ => root
+  | fuel + 1, a, b =>
+    if a = b then a
+    else if a = root ∨ depth[a]! < depth[b]! then climb parent depth root fuel a parent[b]!
+    else climb parent depth root fuel parent[a]! b
+
+private def meetRows (parent depth : Array Nat) (root a b : Nat) : Nat :=
+  climb parent depth root (root + root) a b
+
+-- In particular all unused reference slots point at row zero, usually dominated
+-- directly by the goal. Walking all the way up from each such use costs quadratic time.
+private def meetRowsFast (parent depth : Array Nat) (root a b : Nat) : Nat :=
+  if a = root then root else climb parent depth root (root + root) a b
+
+@[csimp] private theorem meetRows_eq : meetRows = meetRowsFast := by
+  funext parent depth root a b
+  unfold meetRows meetRowsFast
+  split
+  · subst a
+    generalize root + root = fuel
+    induction fuel generalizing b with
+    | zero => rfl
+    | succ fuel ih => simp [climb, ih]
+  · rfl
+
 /-- The closed typings `e : A` with rows in several contexts, and how many rows one row of each
 would save, largest first. The rows a row is responsible for are those it dominates: every
 path from the goal to them passes through it. -/
@@ -810,13 +839,9 @@ def Flat.repeats (f : Flat) : Array (Nat × PanZk.ZkLean.Prover.PKey) := Id.run 
     for j in [1:9] do
       let p := f.F[i]![j]!
       if p < i then
-        let mut a := idom[p]!
-        if a = n then a := i
-        else
-          let mut b := i
-          while a ≠ b do
-            if depth[a]! < depth[b]! then b := idom[b]! else a := idom[a]!
-        idom := idom.set! p a
+        let a := idom[p]!
+        let next := if a = n then i else meetRows idom depth (n - 1) a i
+        idom := idom.set! p next
   let mut size : Array Nat := Array.replicate n 1
   let mut found : Std.HashMap (Nat × Nat) (Nat × Nat × Nat) := {}
   for i in [0:n-1] do
@@ -840,12 +865,13 @@ def proveFlat (env : Env) (fuel : Nat) (goal proof : Expr) (pubSpecs : Array Pub
     (base : Nat := 2 ^ 20) (step : Nat := 8) (rounds : Nat := 8) : Except String Flat := do
   let mut shared : List PanZk.ZkLean.Prover.PKey := []
   let mut best : Option Flat := none
-  for _ in [0:rounds] do
+  for round in [0:rounds] do
     let some cert := PanZk.ZkLean.Prover.proveShared env fuel proof goal shared base
       | throw "no certificate that the proof has the goal's type"
     let f ← flattenRows env goal cert 0 pubSpecs
     if best.any (·.liveFacts + 50 ≤ f.liveFacts) then break
     if best.all (f.liveFacts < ·.liveFacts) then best := some f
+    if round + 1 = rounds then break  -- only the next certificate consumes these gains
     let more := f.repeats.toList.filter fun (gain, t) => gain ≥ 100 && !shared.contains t
     if more.isEmpty then break
     shared := shared ++ (more.take step).map (·.2)
