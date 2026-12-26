@@ -4,7 +4,7 @@
 //
 // The node is not believed: a state counts when the pinned committee signed its header, and an account when it opens under that header.
 // The list of notes is the node's word. One that is made up cannot be spent, and one kept back is missing here.
-import { type ClaimsEnded, type Contract, type HallResult, type Markets, type Agent, Node, type NodeAccount, type NodeBatch, type NodeState, NotTaken, RetryTicket, SIGNED_FOR, Solana, U64, Unanswered, Unconfirmed, unconfirmed, type VenueProof, behindRelays, words } from "./node.ts";
+import { type ClaimsEnded, type Contract, type DarkLadder, type HallResult, type LadderClear, type Markets, type Agent, Node, type NodeAccount, type NodeBatch, type NodeState, NotTaken, RetryTicket, SIGNED_FOR, Solana, U64, Unanswered, Unconfirmed, unconfirmed, type VenueProof, behindRelays, words } from "./node.ts";
 import { CleanVault, verifiedWindow, type Enqueued, nativeExitProof, submitOrEnqueue } from "./custody.ts";
 import type { Core } from "./core.ts";
 import { type Policy, policyOf } from "./credentials.ts";
@@ -1083,6 +1083,32 @@ export class Ledger {
       }, async () => (await this.#mine()).nonce);
       const { seq } = await this.#at(node, n, before.slot);
       return { seq, ...(got.proof && { proof: got.proof }), detail: got.filled ? `Filled: ${got.paid} ${sell ? "lamports" : "units of asset " + m.asset}.` : "Not filled: the price was past your limit. Only the fee was paid." };
+    });
+  }
+
+  /** Lots of the price ladder bought (`lots` above zero) or sold to it, from the public account. `net` is what the user read: the SOL that goes into the ladder, below zero where it pays out. */
+  sweep(lots: bigint, net: bigint): Promise<Entry> {
+    return this.#do(lots > 0n ? "Bought from the price ladder" : "Sold to the price ladder", async () => {
+      const { node, n, me, here } = await this.#pinned(), before = await node.state();
+      const salt = hex(crypto.getRandomValues(new Uint8Array(32)));
+      let base = 0n;
+      await this.#venue(node, async () => {
+        const a = await this.#mine(), { darkLadder: d } = await this.#markets(node), { slot } = await node.next();
+        const q = await node.marketQuote<LadderClear & { current: DarkLadder }>({ venue: "dark_ladder", delta_lots: new U64(lots) });
+        if (!d?.backed || q.current.address !== d.address || !q.certValid) throw new Error("This network has no price ladder that can trade.");
+        // The signature is over these very amounts, so a ladder that moved since is not traded with.
+        if (BigInt(q.netQuoteIntoVault) !== net) throw new Error("Somebody traded with the ladder first. Quote it again.");
+        const cash = -net - FEE, tokens = BigInt(q.netBaseOut) * BigInt(d.lotSize);
+        if (BigInt(a.lamports) + cash < 0n) throw new Error("Your public account has not enough SOL for this.");
+        if ((a.asset === d.asset ? BigInt(a.tokens) : 0n) + tokens < 0n) throw new Error("Your public account has not enough of the token for this.");
+        const signed = await this.wallet.approve({ leg: { ledger: "step", scheme: "ed25519", under: { signer: { key: me } }, key: here + "00".repeat(18), nonce: a.nonce, slot, state: { same: a.commitment },
+          deltas: [{ asset: "0", delta: cash }, { asset: d.asset, delta: tokens }], tx: { step: { salt, exits: [], keys: [here, d.address] } } } });
+        base = tokens;
+        return { act: "dark_ladder_sweep", owner_key: words(here), signer_pubkey_hex: me, delta_lots: new U64(lots), max_quote: new U64(net > 0n ? net : 0n), min_quote: new U64(net < 0n ? -net : 0n),
+          salt: words(salt), fee: new U64(FEE), signature_hex: signed.signature };
+      }, async () => (await this.#mine()).nonce);
+      const { asset } = await this.#markets(node), { seq } = await this.#at(node, n, before.slot);
+      return { seq, moved: String(-net - FEE), detail: `${base > 0n ? "Got" : "Gave"} ${base > 0n ? base : -base} units of asset ${asset}.` };
     });
   }
 

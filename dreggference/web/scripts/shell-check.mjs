@@ -135,14 +135,14 @@ async function clearingChecks() {
     const tier = page.getByRole("textbox", { name: "Tier 1 lots", exact: true });
     await tier.fill("1.5");
     await page.getByText(/needs whole lots/).waitFor();
-    check("invalid tier vector cannot send", sent.length === 0 && await button("Review order").isDisabled() && !await button("Send order").count());
+    check("invalid tier vector cannot send", sent.length === 0 && await button("Review practice order").isDisabled() && !await button("Send practice order").count());
     await tier.fill("1");
-    const order = await dispatch("order");
+    const order = await dispatch("practice order");
     check("RootBook submits quoted amounts and distinct salts", order.path === "/market" && order.body.act === "root_book_order" &&
       order.body.cash_amount === 80 && order.body.good_amounts[0] === 0 && order.body.cash_salt_hex.length === 48 &&
       order.body.good_salts_hex[0] !== order.body.cash_salt_hex && await fit());
     await button("New request").click();
-    const clear = await dispatch("clear");
+    const clear = await dispatch("practice clear");
     check("clear uses the bounded search", clear.body.act === "root_book_clear" && clear.body.search_budget === 4096);
     await go("markets/dark-ladder", "DarkLadder");
     const sign = async (act, index = 0) => {

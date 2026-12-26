@@ -3,6 +3,7 @@ import { ErrorBoundary, For, createSignal, Match, Show, Switch } from "solid-js"
 import { hex } from "../../wallet-ext/src/wire";
 import { count } from "../format";
 import type { Chain } from "../chain";
+import type { Session } from "../session";
 import { type EscrowQuote, type RootBook, channels, rootClear, rootLots, rootOrder } from "../lib/clearing";
 import { settlementLabel } from "../lib/settlement";
 import { directory, KINDS, type Kind } from "../objects";
@@ -26,10 +27,10 @@ function Book(p: { chain: Chain; book: RootBook; goods: string[] }) {
   const change = (i: number, n: string) => setLots(prev => prev.map((v, j) => j === i ? n : v));
   const reviewScope = () => scope() + "/" + packed();
   return <div class="bundle-desk">
-    <p class="fine">This indicative queue uses a random example owner. The node sees the lots, cash and goods in clear text. No assets move.</p>
+    <p class="banner news" role="note"><strong>Practice queue.</strong> No assets move and nothing leaves your account. The node checks and clears orders of a random example owner, and sees their lots, cash and goods.</p>
     <div class="columns">
       <Panel title="Build a bundle" side={<small>{b().channels} channels</small>}>
-        <Dispatch chain={p.chain} name="order" disabled={invalid() >= 0} scope={reviewScope()} prepare={async f => {
+        <Dispatch chain={p.chain} name="practice order" disabled={invalid() >= 0} scope={reviewScope()} prepare={async f => {
           const book = b(), order = rootLots(book, f);
           const quote = await p.chain.node().marketQuote<EscrowQuote>({ venue: "root_book", lots: order });
           const request = rootOrder(book, f, order, quote);
@@ -73,7 +74,7 @@ function Book(p: { chain: Chain; book: RootBook; goods: string[] }) {
             <ol><For each={b().assets}>{a => <li><Copy text={a} what="asset ID" /></li>}</For></ol>
           </details>
           <Show when={b().queuedOrders > 0} fallback={<p class="empty">No orders to clear.</p>}>
-            <Dispatch chain={p.chain} name="clear" scope={scope() + "/" + b().queuedOrders} prepare={f => {
+            <Dispatch chain={p.chain} name="practice clear" scope={scope() + "/" + b().queuedOrders} prepare={f => {
               const request = rootClear(f);
               return { request, facts: [["Scope", "All orders in the queue when the node runs the clear"], ["Currently queued", b().queuedOrders]] };
             }}>
@@ -93,11 +94,11 @@ function Book(p: { chain: Chain; book: RootBook; goods: string[] }) {
   </div>;
 }
 
-export function Clearing(p: { chain: Chain; kind: string; address?: string }) {
+export function Clearing(p: { chain: Chain; session: Session; kind: string; address?: string }) {
   const dir = directory(p.chain), all = () => dir.markets();
   const item = () => p.address ? dir.at(p.address) : undefined;
   const claim = () => { const t = item(); return t?.kind === "scoring-dealer" ? t.market : undefined; };
-  const desk = { chain: p.chain, get all() { return all()!; }, get claim() { return claim(); }, refresh: dir.retry };
+  const desk = { chain: p.chain, session: p.session, get all() { return all()!; }, get claim() { return claim(); }, refresh: dir.retry };
   const root = () => p.kind === "root-book" || p.kind === "blind-combinatorial";
   return <ErrorBoundary fallback={<p role="alert">The node’s clearing data could not be read.</p>}>
     <Show when={p.address} fallback={<>

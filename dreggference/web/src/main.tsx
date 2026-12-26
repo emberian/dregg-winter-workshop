@@ -326,7 +326,7 @@ function Actions(p: Context & { item: Thing; at: string; floor?: string | null |
   switch (item.kind) {
     case "kernel": case "evm": return <KernelEvm chain={chain} floor={p.floor} kind={item.kind} address={item.address} />;
     case "dark-ladder": case "scoring-dealer": case "polytope-margin":
-      return <Clearing chain={chain} kind={item.kind} address={item.address} />;
+      return <Clearing chain={chain} session={session} kind={item.kind} address={item.address} />;
     case "treasury": return <ObjectActions chain={chain} kind={item.kind} target={{ address: item.address, descriptor: item.of.descriptor, get available() { return p.available?.(); } }} />;
     case "agent": case "contract": case "identity": {
       const current = () => directory(chain).at(item.address);
@@ -484,7 +484,7 @@ function App() {
         </Match>
         <Match when={place() === "markets" && !address() && (["root-book", "blind-combinatorial"].includes(kind()) ||
           ["dark-ladder", "scoring-dealer", "polytope-margin"].includes(kind()) && dir.read() && !dir.all().some(t => t.kind === kind()))}>
-          <Clearing chain={chain} kind={kind()} />
+          <Clearing chain={chain} session={session} kind={kind()} />
         </Match>
         <Match when={place() === "apps" && ["evm", "kernel"].includes(kind()) && (address() === "new" ||
           !address() && dir.read() && !dir.all().some(t => t.kind === kind()))}>

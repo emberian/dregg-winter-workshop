@@ -56,7 +56,7 @@ export function ClaimsView(p: { refresh: () => void; chain: Chain; session: Sess
       <p class="empty">This leg is unavailable. <a href={"#/markets/claims/" + base58(m().of.address)}>View all legs</a></p>
     }>
       <Show when={"curve" in m().of.shape}>
-        <Dealer desk={{ chain: p.chain, get all() { return p.of; }, get claim() { return m().of.address; }, refresh: p.refresh }} market={m()} />
+        <Dealer desk={{ chain: p.chain, session: p.session, get all() { return p.of; }, get claim() { return m().of.address; }, refresh: p.refresh }} market={m()} />
       </Show>
       <One chain={p.chain} session={p.session} of={m()} ready={p.ready} slot={BigInt(p.of.slot)} leg={leg()} />
     </Show>}

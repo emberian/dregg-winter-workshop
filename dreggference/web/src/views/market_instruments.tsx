@@ -5,6 +5,7 @@ import type { ClaimMarket, Markets, PolytopeCover } from "../../wallet-ext/src/n
 import { U64, actionJson, words } from "../../wallet-ext/src/node";
 import { address32, hex, unhex } from "../../wallet-ext/src/wire";
 import { checker, type Chain } from "../chain";
+import type { Session } from "../session";
 import { settlementLabel } from "../lib/settlement";
 import { base58, count, decimal, money, said, short, sol } from "../format";
 import { MarketClient, signingRequest, type MarketOrder, type Portfolio, type SettlementQuote } from "../lib/node";
@@ -15,6 +16,8 @@ import { Choice, Copy, CopyButton, Facts, Field, Go, Panel, Rows, bad, doing, go
 type Desk = {
   chain: Chain; all: Markets & { rootBook?: unknown };
   claim: string | undefined; refresh: () => void;
+  /** The visitor's wallet, which signs what the ledger's plain legs can say. */
+  session: Session;
 };
 const fresh = () => hex(crypto.getRandomValues(new Uint8Array(32)));
 function attempt<T>(read: () => T) {
@@ -450,15 +453,27 @@ export function Sweep(p: { desk: Desk }) {
       throw new Error("No matching quote for this ladder. Refresh the depth.");
     setQuote({ id: key, delta, net, after: q.cursorAfter });
   });
+  const session = p.desk.session, account = () => { const a = good(session.view()?.account); return a?.mine && !session.elsewhere() ? a : undefined; };
+  const trade = doing(async () => {
+    const q = quote();
+    if (!q || q.id !== id()) throw new Error("Quote the sweep again.");
+    const told = await session.act(l => l.sweep(q.delta, q.net));
+    setQuote(undefined); p.desk.refresh();
+    return "Done. " + told;
+  });
   return <Panel title="Sweep lots">
     <Choice name="Sweep direction" of={[["buy", "Buy base"], ["sell", "Sell base"]]} value={buy() ? "buy" : "sell"}
-      set={v => { setBuy(v === "buy"); ask.clear(); setQuote(undefined); }} />
-    <Field name="Lots to sweep" value={lots()} set={v => { setLots(v); ask.clear(); setQuote(undefined); }} numeric />
+      set={v => { setBuy(v === "buy"); ask.clear(); trade.clear(); setQuote(undefined); }} />
+    <Field name="Lots to sweep" value={lots()} set={v => { setLots(v); ask.clear(); trade.clear(); setQuote(undefined); }} numeric />
     <Go of={ask} name="Quote sweep" disabled={!lots() || p.desk.chain.link().is !== "up"} />
     <Show when={quote()?.id === id() && quote()}>{q => <>
       <Facts of={[[buy() ? "Maximum cost" : "Minimum payout", sol(buy() ? q().net : -q().net)], ["Cursor after", q().after]]} />
+      <Show when={account()} fallback={<p class="empty"><a href="#/you">Open your public account</a> to trade with it.</p>}>
+        <p class="fine">From your public account, for a network fee of {sol(actionFee)}. Everybody can see it.</p>
+      </Show>
       <Sign desk={p.desk} order={{ kind: "dark_ladder_sweep", delta: q().delta, net: q().net }} />
     </>}</Show>
+    <Show when={account()}><Go of={trade} name={buy() ? "Buy these lots" : "Sell these lots"} busy="Trading…" disabled={quote()?.id !== id()} /></Show>
   </Panel>;
 }
 

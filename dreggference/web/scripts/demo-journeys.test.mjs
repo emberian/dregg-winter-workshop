@@ -4,9 +4,10 @@
 //   against a network that runs:   DEMO_SITE=http://127.0.0.1:4392 DEMO_NODE=http://127.0.0.1:18902 node --test scripts/demo-journeys.test.mjs
 //   starting one (`localnet up --demo`): SOLANA_SQUARED_BIN=<solana-squared> SOLANA_SQUARED_SBF_SO=<vault program> [DIST=dist] node --test scripts/demo-journeys.test.mjs
 // PLAYWRIGHT names Playwright's index.mjs where it is not installed. DEMO_ONLY=account,link runs some rows; DEMO_SHOTS=<dir> keeps a picture of the page where a row ends.
-// The rows: account, credential, link, withdraw, name, agent, markets (hall, pool, books, claims: `markets-check.mjs`), senders. A row whose part the network does not run is skipped, and says so.
+// The rows: account, credential, link, withdraw, name, agent, passkey, request, crossing, pool, ladder, markets (hall, pool, books, claims: `markets-check.mjs`), senders. A row whose part the network does not run is skipped, and says so.
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
+import { generateKeyPairSync, sign } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import { createRequire } from "node:module";
@@ -27,8 +28,8 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 const until = async (what, f, within = T) => { for (const end = Date.now() + within; Date.now() < end; await sleep(250)) { const x = await f(); if (x) return x; } throw new Error(what + ": not within " + within / 1000 + " s"); };
 
 let SITE = env.DEMO_SITE?.replace(/\/+$/, ""), NODE = env.DEMO_NODE?.replace(/\/+$/, ""), browser, net, server, down;
-/** What the node says. While it takes in the batch that L1 has just settled it says to ask again. */
-const ask = async (path, at = NODE) => { for (let asks = 1; ; asks++) { const v = await (await fetch(at + path, { cache: "no-store" })).json(); if (!v.error) return v.ok; if (asks === 20 || !/ask again/.test(v.error)) throw new Error(path + ": " + v.error); await sleep(500); } };
+/** What the node says. While it takes in the batch that L1 has just settled it says to ask again, and a look that got no answer is made again as the page makes it. */
+const ask = async (path, at = NODE) => { for (let asks = 1; ; asks++) { let v; try { v = await (await fetch(at + path, { cache: "no-store" })).json(); } catch (e) { if (asks === 20) throw e; await sleep(500); continue; } if (!v.error) return v.ok; if (asks === 20 || !/ask again/.test(v.error)) throw new Error(path + ": " + v.error); await sleep(500); } };
 const lamportsOnSolana = async address => (await (await fetch(net.rpc, { method: "POST", headers: { "content-type": "application/json" },
   body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getBalance", params: [address, { commitment: "confirmed" }] }) })).json()).result.value;
 
@@ -73,7 +74,7 @@ function row(name, does, options = {}) {
   const id = name.split(":")[0];
   test(name, { skip: !runs(id), ...options }, async t => {
     const all = [];
-    try { await does(t, who => visitor(t, who, all)); } catch (e) {
+    try { await does(t, (who, has) => visitor(t, who, all, has)); } catch (e) {
       for (const v of all) {
         const text = await v.page.locator("main").innerText({ timeout: 2_000 }).catch(() => "(the page was closed)");
         if (shots) await v.page.screenshot({ path: join(shots, `${id}-${v.who}-failed.png`), fullPage: true }).catch(() => undefined);
@@ -84,8 +85,35 @@ function row(name, does, options = {}) {
   });
 }
 
-/** One visitor: a browser with nothing in it. `end` is what the row ends with: nothing was refused that the wallet does not do again, and the page said nothing on the console. */
-async function visitor(t, who, all) {
+/** A key of a Solana wallet, which stays out of the page: the page gets signatures. `pays` has the test network give it SOL. */
+function solanaKey() {
+  const k = generateKeyPairSync("ed25519").privateKey, publicKey = Buffer.from(k.export({ format: "jwk" }).x, "base64url"), address = base58(publicKey.toString("hex"));
+  return { publicKey, address, sign: m => sign(null, m, k) };
+}
+const airdrop = async (address, lamports) => {
+  const had = await lamportsOnSolana(address);
+  const v = await (await fetch(net.rpc, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "requestAirdrop", params: [address, lamports] }) })).json();
+  assert.ok(!v.error, "Solana's faucet: " + JSON.stringify(v.error));
+  await until("Solana has the airdrop", async () => await lamportsOnSolana(address) >= had + lamports, 60_000);
+};
+/** Runs in the page before its own scripts: a Solana wallet that announces itself by the Wallet Standard, as Phantom does. */
+function announce({ address, publicKey }) {
+  const bytes = h => Uint8Array.from(h.match(/../g), x => parseInt(x, 16)), hex = b => Array.from(b, x => x.toString(16).padStart(2, "0")).join("");
+  const account = Object.freeze({ address, publicKey: bytes(publicKey), chains: ["solana:devnet"], features: ["solana:signTransaction", "solana:signMessage"] });
+  let accounts = [];
+  const wallet = Object.freeze({ version: "1.0.0", name: "Stand-in", icon: "data:image/svg+xml;base64," + btoa('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 8"><rect width="8" height="8" fill="#5b6ee1"/></svg>'), chains: ["solana:devnet"], get accounts() { return accounts; }, features: {
+    "standard:connect": { version: "1.0.0", connect: async i => { if (!i?.silent) accounts = [account]; return { accounts }; } },
+    "standard:events": { version: "1.0.0", on: () => () => {} },
+    "solana:signMessage": { version: "1.1.0", signMessage: async (...all) => Promise.all(all.map(async i => ({ signedMessage: i.message, signature: bytes(await window.standInSigns(hex(i.message))) }))) },
+    "solana:signTransaction": { version: "1.0.0", supportedTransactionVersions: ["legacy", 0], signTransaction: async (...all) => Promise.all(all.map(async i => {
+      const t = new Uint8Array(i.transaction); t.set(bytes(await window.standInSigns(hex(t.subarray(65)))), 1); return { signedTransaction: t }; })) } } });
+  const register = api => api.register(wallet);
+  addEventListener("wallet-standard:app-ready", e => register(e.detail));
+  dispatchEvent(new CustomEvent("wallet-standard:register-wallet", { detail: register }));
+}
+
+/** One visitor: a browser with nothing in it, or with the Solana wallet of `key`. `end` is what the row ends with: nothing was refused that the wallet does not do again, and the page said nothing on the console. */
+async function visitor(t, who, all, { key } = {}) {
   const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
   // Each visitor has a share of the faucet's limits. A front on this machine that has it in `behind` takes this for the visitor's address.
   const from = `10.${[0, 0, 0].map(() => Math.floor(Math.random() * 250) + 1).join(".")}`;
@@ -98,6 +126,10 @@ async function visitor(t, who, all) {
     // The console says that the page's policy refused something, and this says what and where.
     addEventListener("securitypolicyviolation", e => (window.__refusedByPolicy ??= []).push(`${e.violatedDirective}: ${e.blockedURI} at ${e.sourceFile}:${e.lineNumber}:${e.columnNumber} ${e.sample}`));
   }, NODE);
+  if (key) {
+    await context.exposeFunction("standInSigns", h => key.sign(Buffer.from(h, "hex")).toString("hex"));
+    await context.addInitScript(announce, { address: key.address, publicKey: key.publicKey.toString("hex") });
+  }
   const page = await context.newPage(), errors = [], refused = [];
   // A node that stands alone has no list of relays, and the page asks every node on this machine for one.
   const alone = url => new URL(url).pathname.endsWith("/relays");
@@ -162,7 +194,9 @@ async function visitor(t, who, all) {
     const policy = told.length ? await page.evaluate(() => window.__refusedByPolicy ?? []).catch(() => []) : [];
     assert.deepEqual(told, [], `${who}: the page said this on the console${policy.length ? " (its policy refused: " + policy.join("; ") + ")" : ""}`);
   };
-  const v = { who, page, context, panel, go, said, settled, account, money, addresses, end, refused };
+  /** Something the visitor pressed did not work: the row says what the page says. */
+  const noFailure = async () => { const bad = page.locator("main .outcome[data-is=failed]:not(:empty)"); if (await bad.count()) throw new Error(`${who}: ${await bad.first().innerText()}`); };
+  const v = { noFailure, who, page, context, panel, go, said, settled, account, money, addresses, end, refused };
   all.push(v);
   return v;
 }
@@ -205,10 +239,13 @@ row("link: SOL sent by a link, taken by a browser that has nothing, seen on its 
   await a.page.getByRole("button", { name: "Copy the link", exact: true }).first().click();
   const link = await until("the link is copied", () => a.page.evaluate(() => window.__copied), 10_000);
   assert.match(link, /#\/take\//);
+  // Every title that the page shows while the link is looked up and taken.
+  await b.page.addInitScript(() => { window.__titles = []; new MutationObserver(() => { const h = document.querySelector("main h1")?.textContent; if (h && window.__titles.at(-1) !== h) window.__titles.push(h); }).observe(document, { subtree: true, childList: true, characterData: true }); });
   await b.page.goto(SITE + "/" + link.slice(link.indexOf("#")));
   await b.page.getByRole("heading", { level: 1, name: "Somebody sent you 0.25 SOL" }).waitFor();
   await b.page.getByRole("button", { name: "Take 0.25 SOL", exact: true }).click();
   await b.page.getByRole("heading", { level: 1, name: "You received 0.25 SOL" }).waitFor(batch);
+  assert.deepEqual((await b.page.evaluate(() => window.__titles)).filter(h => /empty|Nothing|cannot/.test(h)), [], "a link that holds SOL is never called empty on the way");
   const { solana } = await b.addresses();
   if (net.oneTime) await b.page.locator("p.balance", { hasText: /^0\.25 SOL$/ }).waitFor();
   else {
@@ -265,15 +302,147 @@ row("agent: a letter to an agent that nobody has the key of, its inbox closed, a
   await panel("Spending limits").waitFor();
   await panel("Write a letter").getByRole("button", { name: "Ask kindly", exact: true }).click();
   await v.said(panel("Write a letter"), /^Send for /, /Your letter waits for the next episode/);
-  await until("the letter is in the agent's inbox", async () => (await now()).inbox.length > agent.inbox.length);
-  await v.said(panel("Next episode"), "Cut off the letters", /Inbox closed for this episode/);
-  await until("the inbox is cut off", async () => { const a = await now(); return a.cut || Number(a.episodes) > Number(agent.episodes); });
-  const run = page.getByRole("button", { name: /^Run the episode/ });
-  await run.waitFor(batch); await until("the draw of the episode is there", () => run.isEnabled());
-  await run.click();
-  const after = await until("the episode ran", async () => { const a = await now(); return Number(a.episodes) > Number(agent.episodes) && a; });
+  // Others write to it at the same time, and may close its inbox or run its episode first. The row is about this letter, which goes by its sender.
+  const has = (letters, from) => (letters ?? []).some(l => l.from === from), known = new Set([...agent.inbox, ...(agent.cut?.letters ?? []), ...(agent.last?.letters ?? [])].map(l => l.from));
+  await v.go("you");
+  const me = await until("the writer's second account", async () => {
+    const at = await page.locator("main a", { hasText: /^History$/ }).last().getAttribute("href").catch(() => undefined), a = await now();
+    return at && [...a.inbox, ...(a.cut?.letters ?? []), ...(a.last?.letters ?? [])].map(l => l.from).find(f => !known.has(f) && at.endsWith("/" + base58(f)));
+  });
+  await v.go("apps/agent/" + base58(agent.address));
+  const close = page.getByRole("button", { name: "Cut off the letters", exact: true }), run = page.getByRole("button", { name: /^Run the episode/ });
+  const press = b => b.click({ timeout: 2_000 }).catch(() => undefined);
+  const after = await until("the episode with the letter ran", async () => {
+    const a = await now();
+    if (has(a.last?.letters, me)) return a;
+    // The page is a moment behind the node, and what somebody has done meanwhile is refused.
+    const step = a.next === "cut" ? close : a.next === "crank" ? run : undefined;
+    if (!step || !await step.isEnabled({ timeout: 500 }).catch(() => false)) return;
+    await press(step);
+    await until("the agent goes on", async () => { const b = await now(); return b.next !== a.next || b.episodes !== a.episodes; });
+  });
   assert.ok(BigInt(after.treasury) >= BigInt(after.reserve) && after.last.proof_bytes > 0, "the episode has a proof, and left the reserve");
   await page.locator(`section[aria-label="Episode ${after.episodes}"]`).waitFor(batch);
+  // What the agent granted waits for its recipient, who takes it from the same page.
+  const mine = after.dues.filter(d => d.way === "here" && d.to === me);
+  assert.equal(mine.length, 1, "the agent granted the small request");
+  const owed = panel("Payments to collect"), holds = async () => BigInt((await ask("/light/account/" + mine[0].to)).lamports), had = await holds();
+  const find = owed.getByRole("button", { name: "Find my payments", exact: true }), take = owed.getByRole("button", { name: /^Collect / });
+  await find.or(take).first().waitFor(batch);
+  if (await find.count()) await find.click();
+  await take.click();
+  await until("the recipient has the payment", async () => await holds() === had + BigInt(mine[0].lamports));
+  await until("the agent owes it no more", async () => !(await now()).dues.some(d => d.to === mine[0].to));
+  await v.end();
+});
+
+row("passkey: an account that a passkey opens, again after a reload, and by the same passkey in a browser that forgot it", async (t, visitor) => {
+  const at = new URL(SITE);
+  // A passkey belongs to a name. At a bare address the page offers none.
+  if (/^[\d.]+$/.test(at.hostname)) {
+    const n = await visitor("at-an-address");
+    await n.go("you");
+    await n.page.getByRole("button", { name: "Open an account here", exact: true }).waitFor();
+    assert.equal(await n.page.getByRole("button", { name: /passkey/ }).count(), 0, "no passkey is offered at a bare address");
+    await n.end();
+    if (at.hostname !== "127.0.0.1") return t.skip("this site has no name");
+    at.hostname = "localhost";
+  }
+  const v = await visitor("holder"), { page } = v, site = at.href.replace(/\/$/, ""), dev = await v.context.newCDPSession(page);
+  await dev.send("WebAuthn.enable");
+  await dev.send("WebAuthn.addVirtualAuthenticator", { options: { protocol: "ctap2", ctap2Version: "ctap2_1", transport: "internal", hasResidentKey: true, hasUserVerification: true, isUserVerified: true, hasPrf: true, automaticPresenceSimulation: true } });
+  const own = page.getByRole("heading", { name: "On Solana", exact: true }).locator("xpath=following-sibling::dl[1]").locator("button[title]").first(), address = () => own.getAttribute("title");
+  await page.goto(site + "/#/you");
+  await page.getByRole("button", { name: "Open an account with a passkey", exact: true }).click();
+  await page.locator("dt", { hasText: /^Public account$/ }).waitFor(batch);
+  const first = await address();
+  await page.reload();
+  const again = page.getByRole("region", { name: "Reopen your account", exact: true });
+  await again.getByRole("button", { name: "Open my account", exact: true }).waitFor();
+  assert.doesNotMatch(await again.innerText(), /new account|test notes|Open an account here/i, "whoever comes back is not offered a new account in its place");
+  await again.getByRole("button", { name: "Open my account", exact: true }).click();
+  await page.locator("dt", { hasText: /^Public account$/ }).waitFor(batch);
+  assert.equal(await address(), first, "the same account");
+  await page.evaluate(() => { for (const k of Object.keys(localStorage)) if (k !== "solana2/node") localStorage.removeItem(k); });
+  await page.reload();
+  await page.getByRole("button", { name: "I have a passkey here", exact: true }).click();
+  await page.locator("dt", { hasText: /^Public account$/ }).waitFor(batch);
+  assert.equal(await address(), first, "the passkey alone finds the account again");
+  await v.end();
+});
+
+row("request: one visitor asks for SOL by a link, another pays it from a Solana wallet, and the first has it", async (t, visitor) => {
+  const key = solanaKey();
+  await airdrop(key.address, 1_000_000_000);
+  const a = await visitor("asker"), b = await visitor("payer", { key });
+  await a.account();
+  await a.go("you/pay");
+  await a.page.getByRole("button", { name: "Request", exact: true }).first().click();
+  await a.page.getByLabel("Amount, if you want to set one").fill("0.02");
+  // Its address is given out once Solana has settled the batch that made the account.
+  await a.page.getByRole("button", { name: "Copy the link", exact: true }).first().click(batch);
+  const link = await until("the request is copied", () => a.page.evaluate(() => window.__copied), 10_000);
+  assert.match(link, /#\/ask\/[1-9A-HJ-NP-Za-km-z]{32,44}\/0\.02\//);
+  await b.page.goto(SITE + "/" + link.slice(link.indexOf("#")));
+  await b.page.getByRole("heading", { level: 1, name: /^Pay 0\.02 SOL to / }).waitFor();
+  await b.page.getByRole("button", { name: "Connect Stand-in", exact: true }).click();
+  await b.page.getByRole("button", { name: "Pay 0.02 SOL", exact: true }).click();
+  await b.page.getByRole("heading", { level: 1, name: "You paid 0.02 SOL" }).waitFor(batch);
+  await a.go("you");
+  await a.page.locator("p.balance", { hasText: /^0\.02 SOL$/ }).waitFor(batch);
+  await a.end(); await b.end();
+});
+
+row("crossing: SOL of the wallet's own address on Solana moved in, and moved back out", async (t, visitor) => {
+  const v = await visitor("mover"), { page } = v;
+  await v.account();
+  const { solana } = await v.addresses();
+  await airdrop(solana, 1_000_000_000);
+  await v.go("you/crossing");
+  await page.getByLabel("Amount").first().fill("0.3");
+  const moves = page.locator("main .moves");
+  await moves.getByRole("button", { name: "Deposit to Solana²", exact: true }).click();
+  const here = v.panel("On Solana²").locator("p.amount");
+  await until("the deposit is in the account", async () => { await v.noFailure(); return /^0\.3 SOL$/.test(await here.innerText().catch(() => "")); });
+  const had = await lamportsOnSolana(solana);
+  await page.getByLabel("Amount").first().fill("0.1");
+  await moves.getByRole("button", { name: "Withdraw to Solana", exact: true }).click();
+  await until("Solana has what was moved back", async () => { await v.noFailure(); return await lamportsOnSolana(solana) - had >= 100_000_000; });
+  await until("the account has the rest", async () => /^0\.199995 SOL$/.test(await here.innerText()));
+  await v.end();
+});
+
+row("pool: an order by hand to the public pool, at the price the page quoted or better", async (t, visitor) => {
+  if (!net.markets || net.oneTime) return t.skip("this network's pool takes private orders alone");
+  const v = await visitor("trader"), { page } = v, at = base58((await ask("/state")).of.pool.slice(0, 64));
+  await v.account(); await v.money();
+  await v.go("markets/pool/" + at);
+  const mine = v.panel("Your public account").locator("dd").nth(1), held = async () => Number((await mine.innerText()).replace(/[^\d.]/g, ""));
+  await mine.waitFor();
+  const had = await held();
+  await page.getByLabel("Give", { exact: true }).fill("0.5");
+  const least = Number((await page.locator("dt", { hasText: "Minimum received" }).locator("xpath=following-sibling::dd[1]").innerText()).match(/[\d,.]+/)[0].replaceAll(",", ""));
+  assert.ok(least > 0, "the page quotes the order");
+  await page.getByRole("button", { name: "Place the order", exact: true }).click();
+  await until("the order is filled", async () => { await v.noFailure(); return await held() > had; });
+  assert.ok(await held() - had >= least, `at least the ${least} that the page promised`);
+  await v.end();
+});
+
+row("ladder: a lot bought from the price ladder at the price quoted, and sold back to it", async (t, visitor) => {
+  const ladder = async () => (await ask("/markets")).darkLadder, before = net.markets ? await ladder() : undefined;
+  if (!before?.backed || before.cursor >= before.totalLots) return t.skip("this network has no price ladder with an open lot");
+  const v = await visitor("trader"), { page } = v, desk = v.panel("Sweep lots");
+  await v.account(); await v.money();
+  await v.go("markets/dark-ladder/" + base58(before.address));
+  for (const [way, act, says, to] of [["Buy base", "Buy these lots", /^Done\. Got /, before.cursor + 1], ["Sell base", "Sell these lots", /^Done\. Gave /, before.cursor]]) {
+    await desk.getByRole("button", { name: way, exact: true }).click();
+    await desk.getByLabel("Lots to sweep").fill("1");
+    await desk.getByRole("button", { name: "Quote sweep", exact: true }).click();
+    await desk.getByRole("button", { name: act, exact: true }).click();
+    await until(way + ": the page says what came of it", async () => { await v.noFailure(); return says.test(await desk.locator(".outcome[data-is=done]").last().innerText({ timeout: 1_000 }).catch(() => "")); });
+    assert.equal((await ladder()).cursor, to, "the ladder's cursor moved by the lot");
+  }
   await v.end();
 });
 

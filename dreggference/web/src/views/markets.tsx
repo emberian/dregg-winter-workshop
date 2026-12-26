@@ -97,7 +97,7 @@ export function Markets(p: {
           </Show>
           <Show when={!funded() && !key.loading && !session.elsewhere()}><Go of={gift} name="Get test money" busy="Getting test funds…" quiet /></Show>
         </section></Show>
-        <MarketInstruments enabled={kind !== "new"} chain={chain} all={x()} claim={kind === "claims" ? address : undefined} refresh={() => void refetch()}>
+        <MarketInstruments enabled={kind !== "new"} chain={chain} session={session} all={x()} claim={kind === "claims" ? address : undefined} refresh={() => void refetch()}>
         <Switch>
           <Match when={kind === "hall"}>
             <HallView chain={chain} session={session} of={x()} ready={!!ready()} at={at} />
