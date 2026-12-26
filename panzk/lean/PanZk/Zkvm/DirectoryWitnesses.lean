@@ -6,9 +6,11 @@ import PanZk.Zkvm.ObliviousDirectoryLookup
 
 Rebuild the ordered keys using the directory's insertion operation. Follow a
 successful account creation to the snapshot that its readers can open. For
-the lookup, start from bit samples and form both public blocks using a common
-opening. The statements about the request concern the integer relation, with
-the proof transcript and its extraction outside that relation.
+the lookup, start from bit samples and form the request from its opening; the
+verifier that recomputes a request from its opening meets the extraction
+obligation, and both rounding centres are clear at the largest radius. The
+statements about the request concern the integer relation, with the proof
+transcript and its extraction outside that relation.
 -/
 
 set_option autoImplicit false
@@ -82,64 +84,81 @@ theorem ternarySample_short (bits : Coeff → Bool × Bool) :
     short (fun i => ternarySample (bits i)) 1 :=
   fun i => bitDifference_short (ternarySample_checked (bits i))
 
-variable {X : Type} (A : Matrices) (bits : X → Bool → Fin 3 → Coeff → Bool)
-    (x : X) (j : Coeff) (neg : Bool)
-    (r : Fin 3 → Coeff → Bool × Bool) (e : Bool → Fin 3 → Coeff → Bool × Bool)
+variable {X : Type} (A : Mat) (H : X → Vec) (x : X)
+    (r e : Fin 12 → Coeff → Bool × Bool)
 
 def sampledOpening : Opening X :=
-  { x, shift := j, neg
-    r := fun k i => ternarySample (r k i)
-    e := fun b k i => ternarySample (e b k i) }
+  { x
+    r := fun j c => ternarySample (r j c)
+    e := fun i c => ternarySample (e i c) }
 
-/-- Use the same three blinding polynomials and signed rotation in both
-blocks. Each row includes its own error polynomial before reduction. -/
-def sampledRequest : Pair :=
-  fun b k i =>
-    (row (A b k) (fun l t => ternarySample (r l t)) i +
-      monomial (signEncoding bits x b k) j neg i + ternarySample (e b k i)) % (q : Int)
+/-- `B = A r + e + H x` modulo `2^64` for the sampled blinding vector and error. -/
+def sampledRequest : Vec :=
+  fun i c =>
+    (apply A (fun j t => ternarySample (r j t)) i c + ternarySample (e i c) + H x i c) % (q : Int)
 
 theorem sampledRequest_checked :
-    Checked A (signEncoding bits) (sampledRequest A bits x j neg r e)
-      (sampledOpening x j neg r e) where
-  r := fun k i => ternarySample_checked (r k i)
-  e := fun b k i => ternarySample_checked (e b k i)
-  linear := fun _ _ _ => rfl
+    Checked A H (sampledRequest A H x r e) (sampledOpening x r e) where
+  r := fun j c => ternarySample_checked (r j c)
+  e := fun i c => ternarySample_checked (e i c)
+  linear := fun _ _ => rfl
 
 theorem sampledRequest_valid :
-    valid A (signEncoding bits) (sampledRequest A bits x j neg r e)
-      (sampledOpening x j neg r e) :=
-  checked_sound (signEncoding_short bits) (sampledRequest_checked A bits x j neg r e)
+    valid A H (sampledRequest A H x r e) (sampledOpening x r e) :=
+  checked_sound (sampledRequest_checked A H x r e)
 
-/-- Changing even one public coefficient invalidates this opening. -/
-theorem sampledRequest_unique {other : Pair}
-    (ok : valid A (signEncoding bits) other (sampledOpening x j neg r e)) :
-    other = sampledRequest A bits x j neg r e := by
-  funext b k i
-  exact ok.2.2.2 b k i
+/-- The request is determined by its opening: changing one public coefficient invalidates it. -/
+theorem sampledRequest_unique {other : Vec}
+    (ok : valid A H other (sampledOpening x r e)) :
+    other = sampledRequest A H x r e := by
+  funext i c
+  exact ok.2.2 i c
 
-/-- All four rounded-down centres pass at the largest stated CNF radius,
-including the gain. The guard is tested on the residue modulo the odd q. -/
-theorem four_centres_margin (m : Fin 4) :
-    margin (m.val * q / 4) (radius 252 10 (q / (4 * 31 * inputBound))) := by
-  revert m
-  unfold margin
-  decide
+/-- The verifier that is handed the opening itself and recomputes the request from it, as the
+Rust `VerifiedRequest::from_opening` does. -/
+noncomputable def openingVerifier (B : Vec)
+    (p : X × (Fin 12 → Coeff → Bool × Bool) × (Fin 12 → Coeff → Bool × Bool)) : Bool :=
+  @decide (B = sampledRequest A H p.1 p.2.1 p.2.2) (Classical.propDecidable _)
 
-/-- Decoding any of these four signals recovers the original symbol
-throughout that full radius. -/
-theorem four_centres_decode (m : Fin 4) {d : Int}
-    (small : d.natAbs ≤ radius 252 10 (q / (4 * 31 * inputBound))) :
-    roundModP q 4 (addSignedModQ q (m.val * q / 4) d) = m.val := by
-  have bounds : ∀ a : Fin 4, a.val * q / 4 < q ∧ roundModP q 4 (a.val * q / 4) = a.val :=
-    by decide
-  exact (margin_rounds_exactly (bounds m).1 (four_centres_margin m) small).trans (bounds m).2
+/-- That verifier meets the extraction obligation of `admitted_request_sound`. -/
+theorem openingVerifier_extracts (B : Vec)
+    (p : X × (Fin 12 → Coeff → Bool × Bool) × (Fin 12 → Coeff → Bool × Bool))
+    (h : openingVerifier A H B p = true) : ∃ w, Checked A H B w := by
+  have same : B = sampledRequest A H p.1 p.2.1 p.2.2 :=
+    @of_decide_eq_true _ (Classical.propDecidable _) h
+  rw [same]
+  exact ⟨_, sampledRequest_checked A H p.1 p.2.1 p.2.2⟩
 
-#tooth directory_bucket_edge_refused : ¬ margin (q / 8) 1 := by
-  unfold margin
-  decide
+/-- It admits every request made from sampled bits, so the obligation is met by a verifier that
+accepts something. -/
+theorem openingVerifier_admits :
+    admit true true (openingVerifier A H) (sampledRequest A H x r e) (x, r, e) = true := by
+  have h : openingVerifier A H (sampledRequest A H x r e) (x, r, e) = true :=
+    @decide_eq_true _ (Classical.propDecidable _) rfl
+  simp [admit, h]
+
+/-- The centres of the two rounding buckets are clear at the radius of the largest committee. -/
+theorem centres_clear : clear 0 (radius 252 10) ∧ clear (2 ^ 63) (radius 252 10) :=
+  ⟨(clear_def _ _).mpr (by decide), (clear_def _ _).mpr (by decide)⟩
+
+/-- Either centre keeps its bit under any noise within that radius. -/
+theorem centres_decode {d : Int} (small : d.natAbs ≤ radius 252 10) :
+    roundBit (addSignedModQ q 0 d) = false ∧ roundBit (addSignedModQ q (2 ^ 63) d) = true :=
+  ⟨(clear_rounds_exactly centres_clear.1 small).trans (by decide),
+    (clear_rounds_exactly centres_clear.2 small).trans (by decide)⟩
+
+/-- The guard refuses a coefficient on a rounding boundary or one below it, and without the guard
+one unit of noise there changes the bit. -/
+#tooth directory_boundary_refused :
+    ¬ clear (2 ^ 62) 1 ∧ ¬ clear (2 ^ 62 - 1) 1 ∧ ¬ clear (3 * 2 ^ 62) 1 ∧
+    clear (2 ^ 62 + 1) 1 ∧
+    roundBit (2 ^ 62) = true ∧ roundBit (addSignedModQ q (2 ^ 62) (-1)) = false := by
+  unfold clear
+  decide +kernel
 
 #assert_std_axioms ternarySample_checked ternarySample_short
 #assert_std_axioms sampledRequest_checked sampledRequest_valid sampledRequest_unique
-#assert_std_axioms four_centres_margin four_centres_decode directory_bucket_edge_refused
+#assert_std_axioms openingVerifier_extracts openingVerifier_admits
+#assert_std_axioms centres_clear centres_decode directory_boundary_refused
 
 end PanZk.Zkvm.ObliviousDirectoryLookup.Request

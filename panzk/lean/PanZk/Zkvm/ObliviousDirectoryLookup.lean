@@ -11,11 +11,21 @@ import PanZk.Zkvm.ObliviousDirectoryAccount
 
 The account and its steps are `PanZk.Zkvm.ObliviousDirectoryAccount`. This module is Pillars II, III and V.1 of
 `docs/design/oblivious-naming-and-custody.md`: models over `Nat` and `Int` of what a client does around that account.
-The Rust prototypes are `oblivious_naming::{toprf, vpir, living}`; nothing here is yet a refinement of that code.
+The Rust prototypes are `oblivious_naming::{toprf::v4, vpir, living}`; nothing here is yet a refinement of that code.
 
-1. **The key of a low-entropy handle** comes from a `(t, N)` lattice TOPRF with short reconstruction weights.
-   - `Request.admitted_request_sound` gives the bounded relation under an explicit extraction obligation.
-   - `Request.two_accepted_roundings` checks the margin at the observed residues for the actual odd q.
+1. **The key of a low-entropy handle** comes from a `(t, N)` lattice TOPRF of rank 12 over
+   `Z_{2^64}[X]/(X^256 + 1)` with replicated ternary keys, rounded to one bit on each of 256 coefficients.
+   - `Request.admitted_request_sound` gives the request relation `B = A r + e + H x` with ternary `r`, `e` under an
+     explicit extraction obligation.
+   - `Request.clear_rounds_exactly`, `Request.clear_transfers`, `Request.two_accepted_roundings`: a coefficient
+     that is clear of both rounding boundaries rounds alike for every view within the radius.
+   - `Request.noise_bound`, `Request.honest_rounding`: honest subshares and smudges stay within `Request.radius`,
+     so the bit the runtime guard accepts is the bit of the value with the noise taken off.
+   - `Request.lift_probe_mass_le`: the request proof's one projection lifted to `2^192` passes for at most one
+     challenge in `2^128` when a committed coordinate is nonzero modulo `2^64`.
+   - `Request.OneMoreGame`, `Request.directoryGame`: the one-more game of the metered service, as definitions.
+   - `Request.tooth_short_unwrapped_hash_gives_exact_key_equations`: a short hash that never wraps hands the
+     reader exact equations in the key.
    - `short_coeff_toprf_noise_bounded_no_wrap` covers the special case of equally spaced exact centres.
    - `tooth_naive_shamir_lagrange_overflows_q61`: modular Lagrange weights turn one unit of error into `2^60 + 1`.
    - `tooth_naive_shamir_lwr_codeword_decodes_in_one_release`: without smudging, the rounded shares of one evaluation
@@ -211,23 +221,27 @@ theorem short_coeff_toprf_noise_bounded_no_wrap
   · rw [hE]
     exact roundModP_of_center hm hErrLtHalf (.inr (addSignedModQ_center_neg hp hm hErrLtHalf))
 
-/-! ### Rank-three requests and the margin at the actual residue
+/-! ### Rank-twelve requests modulo `2^64`, and one-bit rounding with a clear margin
 
-The input encoder is a parameter. The proof system and the hash are outside the
-integer model. The extraction obligation below makes that boundary explicit.
-Each of the two blocks has three rows, each row containing three ring elements.
+The function is `oblivious_naming::toprf::v4`: a module of rank 12 over `Z_q[X]/(X^256 + 1)` with
+`q = 2^64`. A request is `B = A r + e + H x` for ternary `r` and `e`. The seats return `⟨B, K⟩` plus
+noise, the reader takes off `⟨r, pk⟩` and rounds each of the 256 coefficients to one bit, refusing a
+coefficient that the noise bound could move across a rounding boundary.
+
+The hash `H` is a parameter: its uniformity is a property of the hash and is not stated here. The
+proof system is outside the integer model; the extraction obligation of `admitted_request_sound` is
+that boundary. The lattice estimates behind rank 12 are not a Lean statement.
 -/
 
 namespace Request
 
 abbrev Coeff := Fin 256
 abbrev Poly := Coeff → Int
-abbrev Vec3 := Fin 3 → Poly
-abbrev Pair := Bool → Vec3
-abbrev Matrices := Bool → Fin 3 → Vec3
+/-- Twelve ring elements: 3072 coordinates. -/
+abbrev Vec := Fin 12 → Poly
+abbrev Mat := Fin 12 → Fin 12 → Poly
 
-def q : Nat := 288230373735792641
-def inputBound : Nat := 1048575
+def q : Nat := 2 ^ 64
 
 def short (p : Poly) (b : Nat) : Prop := ∀ i, (p i).natAbs ≤ b
 
@@ -239,38 +253,26 @@ def twist (p : Poly) (j i : Coeff) : Int :=
 def product (a b : Poly) (i : Coeff) : Int :=
   sumQuorum (List.finRange 256) fun j => a j * twist b j i
 
-def row (a r : Vec3) (i : Coeff) : Int :=
-  sumQuorum (List.finRange 3) fun j => product (a j) (r j) i
+/-- `(A r)[i] = Σ_j A i j ⋆ r j`. -/
+def apply (A : Mat) (r : Vec) (i : Fin 12) : Poly :=
+  fun c => sumQuorum (List.finRange 12) fun j => product (A i j) (r j) c
 
-def monomial (p : Poly) (shift : Coeff) (neg : Bool) (i : Coeff) : Int :=
-  if neg then -twist p shift i else twist p shift i
-
-theorem monomial_short {p : Poly} {b : Nat} (hp : short p b) (j : Coeff) (s : Bool) :
-    short (monomial p j s) b := by
-  intro i
-  have h := hp (i - j)
-  unfold monomial twist
-  dsimp only
-  split <;> split <;> simp_all only [Int.natAbs_neg]
+/-- `⟨u, v⟩ = Σ_i u i ⋆ v i`. -/
+def inner (u v : Vec) : Poly :=
+  fun c => sumQuorum (List.finRange 12) fun i => product (u i) (v i) c
 
 structure Opening (X : Type) where
   x : X
-  shift : Coeff
-  neg : Bool
-  r : Vec3
-  e : Pair
+  r : Vec
+  e : Vec
 
-def masked {X : Type} (H : X → Pair) (w : Opening X) : Pair :=
-  fun b k => monomial (H w.x b k) w.shift w.neg
+/-- `B = A r + e + H x` coefficient by coefficient modulo `2^64`. `H` is any function: its
+uniformity is a property of the hash, outside this relation. -/
+def equations {X : Type} (A : Mat) (H : X → Vec) (B : Vec) (w : Opening X) : Prop :=
+  ∀ i c, B i c = (apply A w.r i c + w.e i c + H w.x i c) % (q : Int)
 
-/-- Both blocks share the input, the signed rotation and the entire blinding vector. -/
-def equations {X : Type} (A : Matrices) (H : X → Pair) (B : Pair) (w : Opening X) : Prop :=
-  ∀ b k i, B b k i =
-    (row (A b k) w.r i + masked H w b k i + w.e b k i) % (q : Int)
-
-def valid {X : Type} (A : Matrices) (H : X → Pair) (B : Pair) (w : Opening X) : Prop :=
-  (∀ k, short (w.r k) 1) ∧ (∀ b k, short (w.e b k) 1) ∧
-  (∀ b k, short (masked H w b k) inputBound) ∧ equations A H B w
+def valid {X : Type} (A : Mat) (H : X → Vec) (B : Vec) (w : Opening X) : Prop :=
+  (∀ j, short (w.r j) 1) ∧ (∀ i, short (w.e i) 1) ∧ equations A H B w
 
 /-- The integer representatives of two checked bit wires encode one ternary coefficient. -/
 def bitDifference (z : Int) : Prop :=
@@ -282,48 +284,32 @@ theorem bitDifference_short {z : Int} (h : bitDifference z) : z.natAbs ≤ 1 := 
   have := Int.mul_eq_zero.mp hb
   omega
 
-/-- H maps each output bit to one of the two signed endpoints. -/
-def signEncoding {X : Type} (bits : X → Bool → Fin 3 → Coeff → Bool) (x : X) : Pair :=
-  fun b k i => if bits x b k i then -(inputBound : Int) else (inputBound : Int)
-
-theorem signEncoding_short {X : Type} (bits : X → Bool → Fin 3 → Coeff → Bool) (x : X)
-    (b : Bool) (k : Fin 3) : short (signEncoding bits x b k) inputBound := by
-  intro i
-  unfold signEncoding
-  split <;> simp
-
 /-- The arithmetic checks on an extracted witness. A proof of this implication for
 the Fiat-Shamir transcript itself would additionally require cryptographic assumptions. -/
-structure Checked {X : Type} (A : Matrices) (H : X → Pair) (B : Pair) (w : Opening X) : Prop where
-  r : ∀ k i, bitDifference (w.r k i)
-  e : ∀ b k i, bitDifference (w.e b k i)
+structure Checked {X : Type} (A : Mat) (H : X → Vec) (B : Vec) (w : Opening X) : Prop where
+  r : ∀ j c, bitDifference (w.r j c)
+  e : ∀ i c, bitDifference (w.e i c)
   linear : equations A H B w
 
-theorem checked_sound {X : Type} {A : Matrices} {H : X → Pair} {B : Pair} {w : Opening X}
-    (hh : ∀ x b k, short (H x b k) inputBound) (h : Checked A H B w) : valid A H B w := by
-  refine ⟨?_, ?_, fun b k => monomial_short (hh _ b k) _ _, h.linear⟩
-  · intro k i
-    exact bitDifference_short (h.r k i)
-  · intro b k i
-    exact bitDifference_short (h.e b k i)
+theorem checked_sound {X : Type} {A : Mat} {H : X → Vec} {B : Vec} {w : Opening X}
+    (h : Checked A H B w) : valid A H B w := by
+  refine ⟨?_, ?_, h.linear⟩
+  · intro j c
+    exact bitDifference_short (h.r j c)
+  · intro i c
+    exact bitDifference_short (h.e i c)
 
-def admit {P : Type} (pinned ticket : Bool) (verify : Pair → P → Bool)
-    (B : Pair) (proof : P) : Bool := pinned && ticket && verify B proof
+def admit {P : Type} (pinned ticket : Bool) (verify : Vec → P → Bool)
+    (B : Vec) (proof : P) : Bool := pinned && ticket && verify B proof
 
-theorem admitted_request_sound {P X : Type} {A : Matrices} {H : X → Pair}
-    {verify : Pair → P → Bool} {pinned ticket : Bool} {B : Pair} {proof : P}
-    (hh : ∀ x b k, short (H x b k) inputBound)
+theorem admitted_request_sound {P X : Type} {A : Mat} {H : X → Vec}
+    {verify : Vec → P → Bool} {pinned ticket : Bool} {B : Vec} {proof : P}
     (extract : ∀ B p, verify B p = true → ∃ w, Checked A H B w)
     (h : admit pinned ticket verify B proof = true) :
     pinned = true ∧ ticket = true ∧ ∃ w, valid A H B w := by
   simp only [admit, Bool.and_eq_true] at h
   obtain ⟨w, hw⟩ := extract B proof h.2
-  exact ⟨h.1.1, h.1.2, w, checked_sound hh hw⟩
-
-theorem no_large_mask {X : Type} {A : Matrices} {H : X → Pair} {B : Pair} {w : Opening X}
-    (h : valid A H B w) (b : Bool) (k : Fin 3) (i : Coeff) :
-    (masked H w b k i).natAbs < 2^20 := by
-  exact Nat.lt_succ_of_le (h.2.2.1 b k i)
+  exact ⟨h.1.1, h.1.2, w, checked_sound hw⟩
 
 open Dsig.Prelude.CountingGame (qsum qsum_congr countFin count)
 open Dsig.Prelude.ProbabilisticRelationalHoare (qsum_mul_prod qsum_mul_left qsum_mul_right
@@ -350,79 +336,79 @@ theorem seat_masks_independent {R S M : Type} {n m : Nat}
       (if a then 1 else 0) * (if b then 1 else 0) := by decide
   exact both _ _
 
-/-- q is odd. In numerator units a positive move to the right boundary changes
-the quotient, whereas the left boundary itself still belongs to this bucket. -/
-def margin (z radius : Nat) : Prop :=
-  let rem := (8*z + q) % (2*q)
-  8*radius ≤ rem ∧ rem + 8*radius < 2*q
+/-! #### Rounding one coefficient to one bit -/
 
-theorem margin_rounds_exactly {z radius : Nat} {d : Int} (hz : z < q)
-    (hm : margin z radius) (hd : d.natAbs ≤ radius) :
-    roundModP q 4 (addSignedModQ q z d) = roundModP q 4 z := by
-  let n := (8*z + q) / (2*q)
-  let y := addSignedModQ q z d
-  have key : ∀ (a : Nat) (j : Nat),
-      (2*q)*j ≤ 8*a + q → 8*a + q < (2*q)*(j+1) →
-      roundModP q 4 a = j % 4 := by
-    intro a j h₁ h₂
-    rw [Nat.mul_comm (2*q)] at h₁ h₂
-    exact congrArg (· % 4) (Nat.div_eq_of_lt_le h₁ h₂)
-  have bounds : 8*radius + (2*q)*n ≤ 8*z+q ∧ 8*z+q+8*radius < (2*q)*(n+1) := by
-    have eq := Nat.mod_add_div (8*z+q) (2*q)
-    change (8*z+q) % (2*q) + (2*q)*n = 8*z+q at eq
-    unfold margin at hm
-    rw [Nat.mul_add, Nat.mul_one]
-    omega
-  show roundModP q 4 y = n % 4
-  have hy : (y : Int) = ((z : Int) + d) % (q : Int) :=
-    Int.toNat_of_nonneg (Int.emod_nonneg _ (by decide))
-  simp only [q] at bounds hz hy
-  by_cases lo : (z : Int) + d < 0
-  · have t : (y : Int) = z + d + 288230373735792641 := by omega
-    have eq := key y (n+4) (by unfold q; omega) (by unfold q; omega)
-    rw [eq, Nat.add_mod_right]
-  · by_cases hi : (z : Int) + d < 288230373735792641
-    · have t : (y : Int) = z + d := by omega
-      exact key y n (by unfold q; omega) (by unfold q; omega)
-    · have t : (y : Int) = z + d - 288230373735792641 := by omega
-      have nn : n = 4 := by omega
-      rw [key y 0 (by simp) (by unfold q; omega), nn]
+/-- `1` iff the nearest multiple of `2^63` is odd: the residue modulo `2^64` lies in
+`[2^62, 3 · 2^62)`. -/
+def roundBit (z : Nat) : Bool := decide (2 ^ 62 ≤ z % 2 ^ 64 ∧ z % 2 ^ 64 < 3 * 2 ^ 62)
 
-/-- Per CNF subset, six half-weight secret polynomials and three public-key
-error polynomials contribute at most 6*128 + 3*256. Sign and rotation cost
-nothing. The public gain scales the perturbation before the check. -/
-def radius (subsets seats gain : Nat) : Nat :=
-  (subsets * (6*128 + 3*256) + seats * 4096) * gain
+/-- `z` is at distance at least `radius` from both rounding boundaries (`2^62` and `3 · 2^62`),
+cyclically. This is the guard of the Rust `round`. -/
+def clear (z radius : Nat) : Prop :=
+  let u := (z + 2 ^ 62) % 2 ^ 63
+  radius ≤ u ∧ u + radius < 2 ^ 63
 
-theorem scaled_error_le_radius (n t g : Nat) (a b : Int)
-    (ha : a.natAbs ≤ n * (6*128 + 3*256)) (hb : b.natAbs ≤ t * 4096) :
-    ((a + b) * (g : Int)).natAbs ≤ radius n t g := by
-  rw [Int.natAbs_mul, Int.natAbs_natCast]
-  exact Nat.mul_le_mul_right g (Nat.le_trans (Int.natAbs_add_le a b) (Nat.add_le_add ha hb))
+theorem clear_def (z radius : Nat) :
+    clear z radius ↔
+      radius ≤ (z + 2 ^ 62) % 2 ^ 63 ∧ (z + 2 ^ 62) % 2 ^ 63 + radius < 2 ^ 63 :=
+  Iff.rfl
 
+/-- The rounded bit is the top bit of `z + 2^62` modulo `2^64`, which is how the Rust computes it. -/
+theorem roundBit_eq_top_bit (z : Nat) :
+    roundBit z = decide (2 ^ 63 ≤ (z + 2 ^ 62) % 2 ^ 64) := by
+  unfold roundBit
+  apply decide_eq_decide.mpr
+  constructor <;> intro h <;> omega
+
+/-- `addSignedModQ q z d` is the residue of `z + d` modulo `2^64`. -/
+theorem addSignedModQ_q (z : Nat) (d : Int) :
+    ((addSignedModQ q z d : Nat) : Int) = ((z : Int) + d) % ((2 ^ 64 : Nat) : Int) :=
+  Int.toNat_of_nonneg (Int.emod_nonneg _ (by decide))
+
+/-- A clear coefficient rounds the same after any move of at most `radius`. -/
+theorem clear_rounds_exactly {z radius : Nat} {d : Int}
+    (hc : clear z radius) (hd : d.natAbs ≤ radius) :
+    roundBit (addSignedModQ q z d) = roundBit z := by
+  have hy := addSignedModQ_q z d
+  have hu := (clear_def z radius).mp hc
+  unfold roundBit
+  apply decide_eq_decide.mpr
+  constructor <;> intro h <;> omega
+
+/-- Two views of one value `c`, off by at most `ra` and `rb`. If the first is clear at radius
+`ra + 2 * rb`, the second is clear at `rb`: the views differ by at most `ra + rb`, and `rb` more
+is the margin the second needs. A registrant who sees that margin knows every reader within `rb`
+accepts. -/
+theorem clear_transfers {c ra rb : Nat} {da db : Int}
+    (hda : da.natAbs ≤ ra) (hdb : db.natAbs ≤ rb)
+    (h : clear (addSignedModQ q c da) (ra + 2 * rb)) :
+    clear (addSignedModQ q c db) rb := by
+  have ha := addSignedModQ_q c da
+  have hb := addSignedModQ_q c db
+  have hu := (clear_def _ _).mp h
+  apply (clear_def _ _).mpr
+  omega
+
+/-- Two noisy views of one centre, each clear at its own radius, round alike. -/
 theorem two_accepted_roundings {a b center ra rb : Nat} {da db : Int}
-    (ha : a < q) (hb : b < q) (ma : margin a ra) (mb : margin b rb)
+    (ma : clear a ra) (mb : clear b rb)
     (ea : da.natAbs ≤ ra) (eb : db.natAbs ≤ rb)
     (ca : addSignedModQ q a da = center) (cb : addSignedModQ q b db = center) :
-    roundModP q 4 a = roundModP q 4 b := by
-  rw [← margin_rounds_exactly ha ma ea, ← margin_rounds_exactly hb mb eb, ca, cb]
+    roundBit a = roundBit b := by
+  rw [← clear_rounds_exactly ma ea, ← clear_rounds_exactly mb eb, ca, cb]
 
-/-- The largest honest CNF envelope is still below half the spacing
-of the unscaled integer signal. The actual check uses the residue after gain. -/
-theorem concrete_radius :
-    2 * radius 252 10 1 < inputBound ∧
-    8 * radius 252 10 (q / (4 * 31 * inputBound)) < q := by decide
+/-! #### The honest noise and the runtime guard -/
 
-/-- A secret subshare has six half-weight key polynomials and three
-ternary errors in its public key. -/
+/-- The sum of the absolute values of the coefficients. -/
 def weight (p : Poly) : Nat :=
   (List.finRange 256).foldr (fun j total => (p j).natAbs + total) 0
 
-structure Subshare where
-  key : Pair
-  err : Vec3
-  keyWeight : ∀ b k, weight (key b k) ≤ 128
-  errShort : ∀ k, short (err k) 1
+theorem twist_short {p : Poly} {b : Nat} (h : short p b) (j i : Coeff) :
+    (twist p j i).natAbs ≤ b := by
+  unfold twist
+  dsimp only
+  split <;> try rw [Int.natAbs_neg]
+  all_goals exact h _
 
 theorem product_short_right (a : Poly) {b : Poly} (h : short b 1) (i : Coeff) :
     (product a b i).natAbs ≤ weight a := by
@@ -432,77 +418,195 @@ theorem product_short_right (a : Poly) {b : Poly} (h : short b 1) (i : Coeff) :
     induction l with
     | nil => simp [sumQuorum]
     | cons j l ih =>
-      have ht : (twist b j i).natAbs ≤ 1 := by
-        unfold twist
-        dsimp only
-        split <;> try rw [Int.natAbs_neg]
-        all_goals exact h _
-      have hp := natAbs_mul_le (Nat.le_refl (a j).natAbs) ht
+      have hp := natAbs_mul_le (Nat.le_refl (a j).natAbs) (twist_short h j i)
       rw [Nat.mul_one] at hp
       exact Nat.le_trans (Int.natAbs_add_le _ _) (Nat.add_le_add hp ih)
   exact aux _
 
-/-- kᵀe - e_vkᵀr is the error left by cancelling the common matrix product. -/
-def subsetNoise {X : Type} (w : Opening X) (s : Subshare) (i : Coeff) : Int :=
-  row (s.key false) (w.e false) i + row (s.key true) (w.e true) i - row s.err w.r i
+/-- A product of two ternary polynomials: 256 terms of absolute value at most one. -/
+theorem product_short_both {a b : Poly} (ha : short a 1) (hb : short b 1) (c : Coeff) :
+    (product a b c).natAbs ≤ 256 := by
+  unfold product
+  apply Nat.le_trans (natAbs_sumQuorum_le _ _ 1 ?_)
+  · simp
+  · intro j _
+    exact natAbs_mul_le (ha j) (twist_short hb j c)
 
-theorem subset_noise_bound {X : Type} {A : Matrices} {H : X → Pair} {B : Pair} {w : Opening X}
-    (hw : valid A H B w) (s : Subshare) (i : Coeff) :
-    (subsetNoise w s i).natAbs ≤ 6*128 + 3*256 := by
-  have block (b : Bool) : (row (s.key b) (w.e b) i).natAbs ≤ 3*128 := by
-    unfold row
-    apply Nat.le_trans (natAbs_sumQuorum_le _ _ 128 ?_)
-    · simp
-    · intro j _
-      exact Nat.le_trans (product_short_right _ (hw.2.1 b j) i) (s.keyWeight b j)
-  have err : (row s.err w.r i).natAbs ≤ 3*256 := by
-    unfold row
-    apply Nat.le_trans (natAbs_sumQuorum_le _ _ 256 ?_)
-    · simp
-    · intro j _
-      unfold product
-      apply Nat.le_trans (natAbs_sumQuorum_le _ _ 1 ?_)
-      · simp
-      · intro k _
-        have ht : (twist (w.r j) k i).natAbs ≤ 1 := by
-          unfold twist
-          dsimp only
-          split <;> try rw [Int.natAbs_neg]
-          all_goals exact hw.1 j _
-        exact natAbs_mul_le (s.errShort j k) ht
-  unfold subsetNoise
-  rw [Int.sub_eq_add_neg]
-  apply Nat.le_trans (Int.natAbs_add_le _ _)
-  rw [Int.natAbs_neg]
-  have both := Nat.add_le_add (block false) (block true)
-  have first := Nat.le_trans (Int.natAbs_add_le _ _) both
-  exact Nat.add_le_add first err
+theorem inner_short_both {u v : Vec} (hu : ∀ i, short (u i) 1) (hv : ∀ i, short (v i) 1)
+    (c : Coeff) : (inner u v c).natAbs ≤ 3072 := by
+  show (sumQuorum (List.finRange 12) fun i => product (u i) (v i) c).natAbs ≤ 3072
+  apply Nat.le_trans (natAbs_sumQuorum_le _ _ 256 ?_)
+  · simp
+  · intro i _
+    exact product_short_both (hu i) (hv i) c
+
+/-- One subset of the replicated sharing: a ternary key and the ternary error of its public key
+`vk = Aᵀ key + err`. -/
+structure Subshare where
+  key : Vec
+  err : Vec
+  keyShort : ∀ i, short (key i) 1
+  errShort : ∀ j, short (err j) 1
+
+/-- What is left after `⟨r, pk⟩` is taken off: `⟨e, k⟩ − ⟨r, e_vk⟩`. -/
+def subsetNoise {X : Type} (w : Opening X) (s : Subshare) : Poly :=
+  fun c => inner w.e s.key c - inner w.r s.err c
+
+theorem subset_noise_bound {X : Type} {A : Mat} {H : X → Vec} {B : Vec} {w : Opening X}
+    (hw : valid A H B w) (s : Subshare) (c : Coeff) :
+    (subsetNoise w s c).natAbs ≤ 6144 := by
+  have h1 := inner_short_both hw.2.1 s.keyShort c
+  have h2 := inner_short_both hw.1 s.errShort c
+  have tri := Int.natAbs_sub_le (inner w.e s.key c) (inner w.r s.err c)
+  show (inner w.e s.key c - inner w.r s.err c).natAbs ≤ 6144
+  omega
+
+/-- The Rust `radius`: 6144 per subset and `2^30` per seat (four draws on `[-2^28, 2^28]`). -/
+def radius (subsets seats : Nat) : Nat := subsets * 6144 + seats * 2 ^ 30
 
 def noise {X : Type} (w : Opening X) (ss : List Subshare) (smudges : List Poly) : Poly :=
-  fun i => (sumQuorum ss fun s => subsetNoise w s i) + (sumQuorum smudges fun p => p i)
+  fun c => (sumQuorum ss fun s => subsetNoise w s c) + (sumQuorum smudges fun p => p c)
 
-/-- For an admitted witness and honest shares, the runtime guard accounts for
-every term in the error, including the inverse rotation and output gain. -/
-theorem honest_rounding {X : Type} {A : Matrices} {H : X → Pair} {B : Pair} {w : Opening X}
+/-- The noise of an honest lookup stays within `radius`. -/
+theorem noise_bound {X : Type} {A : Mat} {H : X → Vec} {B : Vec} {w : Opening X}
     (hw : valid A H B w) (ss : List Subshare) (smudges : List Poly)
-    (hs : ∀ p ∈ smudges, short p 4096) (shift i : Coeff) (neg : Bool) (gain z : Nat)
-    (hz : z < q) (hm : margin z (radius ss.length smudges.length gain)) :
-    roundModP q 4 (addSignedModQ q z
-      (-(monomial (noise w ss smudges) shift neg i * (gain : Int)))) = roundModP q 4 z := by
-  have h : short (noise w ss smudges) (radius ss.length smudges.length 1) := by
-    intro j
-    have hu := natAbs_sumQuorum_le ss (fun s => subsetNoise w s j) (6*128 + 3*256)
-      (fun s _ => subset_noise_bound hw s j)
-    have hv := natAbs_sumQuorum_le smudges (fun p => p j) 4096 (fun p hp => hs p hp j)
-    unfold radius
-    rw [Nat.mul_one]
-    exact Nat.le_trans (Int.natAbs_add_le _ _) (Nat.add_le_add hu hv)
-  apply margin_rounds_exactly hz hm
-  rw [Int.natAbs_neg, Int.natAbs_mul, Int.natAbs_natCast]
-  have hrot := monomial_short h shift neg i
-  unfold radius at hrot
-  rw [Nat.mul_one] at hrot
-  exact Nat.mul_le_mul_right gain hrot
+    (hs : ∀ p ∈ smudges, short p (2 ^ 30)) (c : Coeff) :
+    (noise w ss smudges c).natAbs ≤ radius ss.length smudges.length := by
+  have hu := natAbs_sumQuorum_le ss (fun s => subsetNoise w s c) 6144
+    (fun s _ => subset_noise_bound hw s c)
+  have hv := natAbs_sumQuorum_le smudges (fun p => p c) (2 ^ 30) (fun p hp => hs p hp c)
+  unfold radius
+  exact Nat.le_trans (Int.natAbs_add_le _ _) (Nat.add_le_add hu hv)
+
+/-- For a valid opening and honest shares, a coefficient `z` that the runtime guard accepts
+rounds to the same bit as `z` with the noise taken off. -/
+theorem honest_rounding {X : Type} {A : Mat} {H : X → Vec} {B : Vec} {w : Opening X}
+    (hw : valid A H B w) (ss : List Subshare) (smudges : List Poly)
+    (hs : ∀ p ∈ smudges, short p (2 ^ 30)) (c : Coeff) (z : Nat)
+    (hc : clear z (radius ss.length smudges.length)) :
+    roundBit (addSignedModQ q z (-(noise w ss smudges c))) = roundBit z := by
+  apply clear_rounds_exactly hc
+  rw [Int.natAbs_neg]
+  exact noise_bound hw ss smudges hs c
+
+/-- How often the guard refuses. A coefficient is refused on `4 * radius` of its `2^64` values
+and there are 256 coefficients. For the largest committee (252 subsets, 10 seats) that is between
+`2^43` and `2^44` of `2^64`: below `2^-20` per lookup. For two of three seats it is between `2^41`
+and `2^42`. -/
+theorem concrete_radius :
+    2 ^ 43 ≤ 256 * 4 * radius 252 10 ∧ 256 * 4 * radius 252 10 < 2 ^ 44 ∧
+    2 ^ 41 ≤ 256 * 4 * radius 3 2 ∧ 256 * 4 * radius 3 2 < 2 ^ 42 := by decide
+
+/-! #### The metered service and the one-more game
+
+Definitions only: no security statement about them is proved in Lean. A lookup hands the reader
+the seats' unrounded shares, not the rounded output, so the reader's view of one lookup is its own
+request together with `⟨B, K⟩ + E` for each seat of the quorum, `K` that seat's part of the key.
+-/
+
+/-- The noiseless function of key `k`: bit `c` rounds coefficient `c` of `⟨H x, k⟩` modulo `2^64`. -/
+def prf {X : Type} (H : X → Vec) (k : Vec) (x : X) (c : Coeff) : Bool :=
+  roundBit ((inner (H x) k c % (q : Int)).toNat)
+
+/-- What one metered lookup hands the reader: its own request and the shares of the quorum's
+seats, unrounded. -/
+structure LookupView where
+  request : Vec
+  shares : List Poly
+
+/-- A reader of the metered service. It asks a quorum with a request and its proof and goes on
+from the shares (`none` when the request was not admitted), or it stops and names inputs with the
+256 output bits it claims for each. -/
+inductive Reader (X P Qm : Type) where
+  | ask (quorum : Qm) (request : Vec) (proof : P) (next : Option (List Poly) → Reader X P Qm)
+  | stop (guesses : List (X × (Coeff → Bool)))
+
+/-- What a run leaves: the lookups spent, the views of the admitted lookups in order, and the
+guesses. -/
+structure Outcome (X : Type) where
+  lookups : Nat
+  views : List LookupView
+  guesses : List (X × (Coeff → Bool))
+
+/-- Run a reader from lookup number `i`. Every `ask` spends a lookup, admitted or not: a seat
+spends the ticket before it verifies the proof. -/
+def Reader.run {X P Qm : Type} (verify : Vec → P → Bool)
+    (answer : Nat → Qm → Vec → List Poly) : Reader X P Qm → Nat → Outcome X
+  | .stop guesses, i => ⟨i, [], guesses⟩
+  | .ask quorum request proof next, i =>
+    if verify request proof then
+      let rest := (next (some (answer i quorum request))).run verify answer (i + 1)
+      ⟨rest.lookups, (⟨request, answer i quorum request⟩ : LookupView) :: rest.views,
+        rest.guesses⟩
+    else (next none).run verify answer (i + 1)
+
+/-- One-more unpredictability against a reader of a metered service whose noiseless function
+is `F`. -/
+structure OneMoreGame (X P Qm : Type) where
+  F : X → Coeff → Bool
+  verify : Vec → P → Bool
+  answer : Nat → Qm → Vec → List Poly
+  reader : Reader X P Qm
+
+def OneMoreGame.outcome {X P Qm : Type} (g : OneMoreGame X P Qm) : Outcome X :=
+  g.reader.run g.verify g.answer 0
+
+/-- The reader wins when it names more distinct inputs, each with all 256 bits right, than it
+spent lookups. -/
+def OneMoreGame.wins {X P Qm : Type} (g : OneMoreGame X P Qm) : Prop :=
+  g.outcome.lookups < g.outcome.guesses.length ∧
+  (g.outcome.guesses.map Prod.fst).Nodup ∧
+  ∀ p ∈ g.outcome.guesses, p.2 = g.F p.1
+
+/-- A key in parts: for every quorum, the parts its seats answer with sum to the key. -/
+structure Committee (Qm : Type) where
+  key : Vec
+  parts : Qm → List Vec
+  sums : ∀ quorum i c, sumQuorum (parts quorum) (fun part => part i c) = key i c
+
+/-- The seats' shares of a request: the seat numbered `seat` holds the first part, and each
+returns `⟨B, K⟩ + E` modulo `2^64` for its part `K` and its fresh noise `E`. -/
+def serveFrom (B : Vec) (smudge : Nat → Poly) : List Vec → Nat → List Poly
+  | [], _ => []
+  | part :: rest, seat =>
+    (fun c => (inner B part c + smudge seat c) % (q : Int)) ::
+      serveFrom B smudge rest (seat + 1)
+
+/-- The game of the directory function: hash `H`, a committee's key and parts, and the noise
+`smudge n seat` of seat `seat` in lookup `n`. Its statement of security quantifies over the
+key, the noise and the reader; the count of lookups is the meter's. -/
+def directoryGame {X P Qm : Type} (H : X → Vec) (cm : Committee Qm)
+    (smudge : Nat → Nat → Poly) (verify : Vec → P → Bool) (reader : Reader X P Qm) :
+    OneMoreGame X P Qm :=
+  { F := prf H cm.key
+    verify := verify
+    answer := fun n quorum B => serveFrom B (smudge n) (cm.parts quorum) 0
+    reader := reader }
+
+/-- A request that is not admitted still spends its lookup and leaves no view; an admitted one
+spends one lookup and leaves one view. -/
+#tooth tooth_lookup_spent_before_verification :
+    let reader : Reader Unit Unit Unit := .ask () (fun _ _ => 0) () (fun _ => .stop [])
+    let answer : Nat → Unit → Vec → List Poly := fun _ _ _ => []
+    (reader.run (fun _ _ => false) answer 0).lookups = 1 ∧
+    (reader.run (fun _ _ => false) answer 0).views.length = 0 ∧
+    (reader.run (fun _ _ => true) answer 0).lookups = 1 ∧
+    (reader.run (fun _ _ => true) answer 0).views.length = 1 := by
+  decide
+
+/-- Why the hash must be uniform modulo `2^64`. With a short input scale `h` and noise below
+`h / 2`, nothing wraps, and dividing the unblinded value by `h` returns the key combination `s`
+exactly, on either side: every lookup is an exact linear equation in the key. With a multiplier
+that is a uniform 64-bit word the product wraps and the same division returns something else. -/
+#tooth tooth_short_unwrapped_hash_gives_exact_key_equations :
+    let h : Nat := 1048575
+    let s : Nat := 37
+    let noise : Nat := 428032
+    let wide : Nat := 0x9E3779B97F4A7C15
+    2 * noise < h ∧
+    (h * s + noise + h / 2) / h = s ∧ (h * s - noise + h / 2) / h = s ∧
+    wide < 2 ^ 64 ∧ ((wide * s + noise) % 2 ^ 64 + wide / 2) / wide ≠ s := by
+  decide
 
 end Request
 
@@ -1071,6 +1175,262 @@ intact (`M'[1] = M[1]`).
     vpirPreDecryptVerify sketch qMasked (matVecModQ 17 Mbad qMasked) = false := by
   decide
 
+/-! ### The request proof: one projection lifted to `2^192`
+
+The request circuit of the directory function (section 1) checks its linear relation once: for a
+challenge `λ ∈ [0, 2^128)^n` drawn after the vector `v` is committed, `Σ λ_i · v_i ≡ target` modulo
+`2^192`. If some `v_i` is nonzero modulo `2^64`, at most one challenge in `2^128` passes. The count
+is over the same Cartesian power as the `vPIR` probes above.
+-/
+
+namespace Request
+
+open Dsig.Prelude.CountingGame (qsum_congr qsum_le_qsum)
+
+/-- `Σ λ_i v_i` over the naturals. -/
+def dotNat : List Nat → List Nat → Nat
+  | a :: as, b :: bs => a * b + dotNat as bs
+  | _, _ => 0
+
+/-- An odd factor does not help a power of two divide a product. -/
+private theorem pow_two_dvd_of_odd_mul {d : Nat} (hd : d % 2 = 1) :
+    ∀ (m v : Nat), 2 ^ m ∣ d * v → 2 ^ m ∣ v
+  | 0, v, _ => by
+    rw [Nat.pow_zero]
+    exact Nat.one_dvd v
+  | m + 1, v, h => by
+    obtain ⟨c, hc⟩ := h
+    have hc' : d * v = 2 * (2 ^ m * c) := by
+      rw [hc, Nat.pow_succ, Nat.mul_comm (2 ^ m) 2, Nat.mul_assoc]
+    have hv : v % 2 = 0 := by
+      have e := Nat.mul_mod d v 2
+      rw [hc', Nat.mul_mod_right, hd] at e
+      omega
+    have hv2 : v = 2 * (v / 2) := by omega
+    have hd2 : d * v = 2 * (d * (v / 2)) := by
+      have e : d * v = d * (2 * (v / 2)) := congrArg (d * ·) hv2
+      rw [e, Nat.mul_left_comm]
+    have half : d * (v / 2) = 2 ^ m * c :=
+      Nat.eq_of_mul_eq_mul_left (by decide : 0 < 2) (hd2.symm.trans hc')
+    obtain ⟨t, ht⟩ := pow_two_dvd_of_odd_mul hd m (v / 2) ⟨c, half⟩
+    refine ⟨t, ?_⟩
+    rw [hv2, ht, Nat.pow_succ, Nat.mul_comm (2 ^ m) 2, Nat.mul_assoc]
+
+/-- A positive `d` below `2^k` has fewer than `k` factors of two to give. -/
+private theorem pow_two_dvd_of_small_mul :
+    ∀ (k n d v : Nat), 0 < d → d < 2 ^ k → 2 ^ (k + n) ∣ d * v → 2 ^ n ∣ v
+  | 0, _, d, _, hd, hlt, _ => by
+    rw [Nat.pow_zero] at hlt
+    exact absurd hd (by omega)
+  | k + 1, n, d, v, hd, hlt, h => by
+    rcases Nat.mod_two_eq_zero_or_one d with he | ho
+    · have hd2 : d = 2 * (d / 2) := by omega
+      have hpos : 0 < d / 2 := by omega
+      have hlt' : d / 2 < 2 ^ k := by
+        rw [Nat.pow_succ] at hlt
+        omega
+      have h' : 2 ^ (k + n) ∣ d / 2 * v := by
+        obtain ⟨c, hc⟩ := h
+        refine ⟨c, Nat.eq_of_mul_eq_mul_left (by decide : 0 < 2) ?_⟩
+        have e1 : 2 * (d / 2 * v) = d * v := by
+          rw [← Nat.mul_assoc, ← hd2]
+        have e2 : 2 ^ (k + 1 + n) = 2 * 2 ^ (k + n) := by
+          rw [Nat.add_right_comm, Nat.pow_succ, Nat.mul_comm]
+        rw [e1, hc, e2, Nat.mul_assoc]
+      exact pow_two_dvd_of_small_mul k n (d / 2) v hpos hlt' h'
+    · have h1 := pow_two_dvd_of_odd_mul ho (k + 1 + n) v h
+      exact Nat.dvd_trans (Nat.pow_dvd_pow 2 (by omega)) h1
+
+/-- A nonzero challenge difference below `2^128` cannot supply the sixty-four factors of two that
+a coordinate lacks. -/
+theorem lift_cancel {d v : Nat} (hd : 0 < d) (hd' : d < 2 ^ 128) (h : 2 ^ 192 ∣ d * v) :
+    2 ^ 64 ∣ v :=
+  pow_two_dvd_of_small_mul 128 64 d v hd hd' h
+
+/-- With the rest of the challenge fixed, at most one value below `2^128` at a coordinate that is
+nonzero modulo `2^64` satisfies the lifted equation. -/
+theorem lift_unique_challenge {v rest target a b : Nat} (hv : v % 2 ^ 64 ≠ 0)
+    (ha : a < 2 ^ 128) (hb : b < 2 ^ 128)
+    (ea : (a * v + rest) % 2 ^ 192 = target % 2 ^ 192)
+    (eb : (b * v + rest) % 2 ^ 192 = target % 2 ^ 192) : a = b := by
+  have step : ∀ {x y : Nat}, x ≤ y → y < 2 ^ 128 →
+      (x * v + rest) % 2 ^ 192 = (y * v + rest) % 2 ^ 192 → x = y := by
+    intro x y hxy hy e
+    by_cases hne : x = y
+    · exact hne
+    · exfalso
+      have hsum : y = x + (y - x) := by omega
+      have hmul : y * v = x * v + (y - x) * v := by
+        rw [← Nat.add_mul]
+        exact congrArg (· * v) hsum
+      have hsplit : y * v + rest = (x * v + rest) + (y - x) * v := by omega
+      have hz := Nat.sub_mod_eq_zero_of_mod_eq e.symm
+      rw [hsplit, Nat.add_sub_cancel_left] at hz
+      have h64 := lift_cancel (by omega : 0 < y - x) (by omega : y - x < 2 ^ 128)
+        (Nat.dvd_of_mod_eq_zero hz)
+      exact hv (Nat.mod_eq_zero_of_dvd h64)
+  by_cases hle : a ≤ b
+  · exact step hle hb (ea.trans eb.symm)
+  · exact (step (by omega) ha (eb.trans ea.symm)).symm
+
+/-- A sum of terms that are zero or one, at most one of them nonzero, is at most one. -/
+private theorem qsum_le_one_of_unique : ∀ (n : Nat) (f : Fin n → Nat),
+    (∀ i, f i ≤ 1) → (∀ i j, f i ≠ 0 → f j ≠ 0 → i = j) → qsum n f ≤ 1
+  | 0, _, _, _ => Nat.zero_le 1
+  | n + 1, f, h1, hu => by
+    rw [qsum_succ]
+    by_cases hl : f (Fin.last n) = 0
+    · have ih := qsum_le_one_of_unique n (fun i => f i.castSucc) (fun i => h1 i.castSucc)
+        (fun i j hi hj => Fin.castSucc_inj.mp (hu i.castSucc j.castSucc hi hj))
+      omega
+    · have zero : ∀ i : Fin n, f i.castSucc = 0 := by
+        intro i
+        by_cases hi : f i.castSucc = 0
+        · exact hi
+        · have e : i.val = n := congrArg Fin.val (hu i.castSucc (Fin.last n) hi hl)
+          have := i.isLt
+          omega
+      have e := qsum_congr (f := fun i : Fin n => f i.castSucc) (g := fun _ => 0) zero
+      rw [qsum_const, Nat.mul_zero] at e
+      have := h1 (Fin.last n)
+      omega
+
+private theorem vpirProbeMass_mono (q n : Nat) (f g : List Nat → Nat) (h : ∀ l, f l ≤ g l) :
+    vpirProbeMass q n f ≤ vpirProbeMass q n g := by
+  induction n generalizing f g with
+  | zero => exact h []
+  | succ n ih =>
+    simp only [vpirProbeMass]
+    exact ih _ _ (fun tail => qsum_le_qsum (fun x => h (x.val :: tail)))
+
+private theorem vpirProbeMass_add (q n : Nat) (f g : List Nat → Nat) :
+    vpirProbeMass q n (fun l => f l + g l) = vpirProbeMass q n f + vpirProbeMass q n g := by
+  induction n generalizing f g with
+  | zero => rfl
+  | succ n ih =>
+    simp only [vpirProbeMass, Dsig.Prelude.CountingGame.qsum_add]
+    exact ih _ _
+
+private theorem vpirProbeMass_zero (q n : Nat) : vpirProbeMass q n (fun _ => 0) = 0 := by
+  induction n with
+  | zero => rfl
+  | succ n ih =>
+    simp only [vpirProbeMass, qsum_const, Nat.mul_zero]
+    exact ih
+
+/-- The sum over challenges of a sum is the sum of the sums over challenges. -/
+private theorem vpirProbeMass_qsum (q n : Nat) : ∀ (m : Nat) (g : Fin m → List Nat → Nat),
+    vpirProbeMass q n (fun l => qsum m (fun x => g x l)) =
+      qsum m (fun x => vpirProbeMass q n (g x))
+  | 0, _ => vpirProbeMass_zero q n
+  | m + 1, g => by
+    have ih := vpirProbeMass_qsum q n m (fun x => g x.castSucc)
+    have split := vpirProbeMass_add q n (fun l => qsum m (fun x => g x.castSucc l))
+      (g (Fin.last m))
+    show vpirProbeMass q n (fun l => qsum m (fun x => g x.castSucc l) + g (Fin.last m) l) =
+      qsum m (fun x => vpirProbeMass q n (g x.castSucc)) + vpirProbeMass q n (g (Fin.last m))
+    rw [split, ih]
+
+/-- One if the challenge `l` satisfies the projection equation with `shift` added, else zero. -/
+private def liftHit (M : Nat) (v : List Nat) (shift target : Nat) (l : List Nat) : Nat :=
+  if (dotNat l v + shift) % M = target % M then 1 else 0
+
+private theorem liftHit_cons (M a x shift target : Nat) (ds tail : List Nat) :
+    liftHit M (a :: ds) shift target (x :: tail) = liftHit M ds (x * a + shift) target tail := by
+  have e : dotNat (x :: tail) (a :: ds) + shift = dotNat tail ds + (x * a + shift) := by
+    show x * a + dotNat tail ds + shift = dotNat tail ds + (x * a + shift)
+    omega
+  unfold liftHit
+  rw [e]
+
+private theorem liftHit_le_one (M : Nat) (v : List Nat) (shift target : Nat) (l : List Nat) :
+    liftHit M v shift target l ≤ 1 := by
+  unfold liftHit
+  split <;> omega
+
+private theorem liftHit_ne_zero {M : Nat} {v : List Nat} {shift target : Nat} {l : List Nat}
+    (h : liftHit M v shift target l ≠ 0) : (dotNat l v + shift) % M = target % M := by
+  unfold liftHit at h
+  split at h
+  · assumption
+  · exact absurd rfl h
+
+private theorem liftHit_zero (M : Nat) (v : List Nat) (target : Nat) :
+    liftHit M v 0 target = fun l => if dotNat l v % M = target % M then 1 else 0 := by
+  funext l
+  unfold liftHit
+  rw [Nat.add_zero]
+
+/-- The count for any modulus `M` and challenge range `Q` in which a bad coordinate (nonzero
+modulo `K`) admits at most one challenge value. The shift makes the induction go through a good
+head coordinate, whose term moves into the shift. -/
+private theorem probe_mass_shift_le {Q M K : Nat}
+    (unique : ∀ (v rest target a b : Nat), v % K ≠ 0 → a < Q → b < Q →
+      (a * v + rest) % M = target % M → (b * v + rest) % M = target % M → a = b) :
+    ∀ (v : List Nat), (∃ a ∈ v, a % K ≠ 0) → ∀ (shift target : Nat),
+      Q * vpirProbeMass Q v.length (liftHit M v shift target) ≤ Q ^ v.length
+  | [], bad, _, _ => by
+    obtain ⟨a, ha, _⟩ := bad
+    exact absurd ha List.not_mem_nil
+  | a :: ds, bad, shift, target => by
+    simp only [List.length_cons, vpirProbeMass, liftHit_cons]
+    rw [Nat.pow_succ, Nat.mul_comm (Q ^ ds.length) Q]
+    by_cases ha : a % K = 0
+    · have nz : ∃ x ∈ ds, x % K ≠ 0 := by
+        obtain ⟨x, hx, hn⟩ := bad
+        cases List.mem_cons.mp hx with
+        | inl h =>
+          subst h
+          exact absurd ha hn
+        | inr h => exact ⟨x, h, hn⟩
+      have total :
+          qsum Q (fun x : Fin Q =>
+            Q * vpirProbeMass Q ds.length (liftHit M ds (x.val * a + shift) target)) ≤
+          qsum Q (fun _ : Fin Q => Q ^ ds.length) :=
+        qsum_le_qsum (fun x => probe_mass_shift_le unique ds nz (x.val * a + shift) target)
+      rw [qsum_const] at total
+      rw [vpirProbeMass_qsum Q ds.length Q (fun x => liftHit M ds (x.val * a + shift) target),
+        ← qsum_mul_left]
+      exact total
+    · have one : ∀ tail : List Nat,
+          qsum Q (fun x : Fin Q => liftHit M ds (x.val * a + shift) target tail) ≤ 1 := by
+        intro tail
+        apply qsum_le_one_of_unique
+        · intro i
+          exact liftHit_le_one M ds (i.val * a + shift) target tail
+        · intro i j hi hj
+          have pi : (dotNat tail ds + (i.val * a + shift)) % M = target % M := liftHit_ne_zero hi
+          have pj : (dotNat tail ds + (j.val * a + shift)) % M = target % M := liftHit_ne_zero hj
+          have ei : dotNat tail ds + (i.val * a + shift) =
+              i.val * a + (dotNat tail ds + shift) := by omega
+          have ej : dotNat tail ds + (j.val * a + shift) =
+              j.val * a + (dotNat tail ds + shift) := by omega
+          rw [ei] at pi
+          rw [ej] at pj
+          exact Fin.ext
+            (unique a (dotNat tail ds + shift) target i.val j.val ha i.isLt j.isLt pi pj)
+      have le :
+          vpirProbeMass Q ds.length
+              (fun tail => qsum Q (fun x : Fin Q =>
+                liftHit M ds (x.val * a + shift) target tail)) ≤
+            vpirProbeMass Q ds.length (fun _ => 1) :=
+        vpirProbeMass_mono Q ds.length _ _ one
+      rw [vpirProbeMass_one] at le
+      exact Nat.mul_le_mul_left Q le
+
+/-- For a committed vector with a coordinate that is nonzero modulo `2^64`, at most one challenge
+in `2^128` satisfies the lifted projection, whatever the target. -/
+theorem lift_probe_mass_le (v : List Nat) (bad : ∃ a ∈ v, a % 2 ^ 64 ≠ 0) (target : Nat) :
+    2 ^ 128 * vpirProbeMass (2 ^ 128) v.length
+        (fun l => if dotNat l v % 2 ^ 192 = target % 2 ^ 192 then 1 else 0) ≤
+      (2 ^ 128) ^ v.length := by
+  have h := probe_mass_shift_le (Q := 2 ^ 128) (M := 2 ^ 192) (K := 2 ^ 64)
+    (fun _ _ _ _ _ hv ha hb ea eb => lift_unique_challenge hv ha hb ea eb) v bad 0 target
+  rw [liftHit_zero] at h
+  exact h
+
+end Request
+
 /-! ## 3. Resolving the name: `LivingPrincipalRecord`, `RoutedCapSlot` and Zooko routing -/
 
 /-- Typed routed capability slots inside an encrypted `LivingPrincipalRecord`. -/
@@ -1272,13 +1632,9 @@ end PanZk.Zkvm.ObliviousDirectoryLookup
   PanZk.Zkvm.ObliviousDirectoryLookup.local_petname_immune_to_directory_rename
   PanZk.Zkvm.ObliviousDirectoryLookup.subDirectoryMount_attenuates_opsMask
   PanZk.Zkvm.ObliviousDirectoryLookup.tooth_directory_rename_spoof_blocked_by_local_petname
-  PanZk.Zkvm.ObliviousDirectoryLookup.Request.monomial_short
   PanZk.Zkvm.ObliviousDirectoryLookup.Request.checked_sound
   PanZk.Zkvm.ObliviousDirectoryLookup.Request.admitted_request_sound
-  PanZk.Zkvm.ObliviousDirectoryLookup.Request.no_large_mask
   PanZk.Zkvm.ObliviousDirectoryLookup.Request.seat_masks_independent
-  PanZk.Zkvm.ObliviousDirectoryLookup.Request.margin_rounds_exactly
-  PanZk.Zkvm.ObliviousDirectoryLookup.Request.scaled_error_le_radius
   PanZk.Zkvm.ObliviousDirectoryLookup.Request.two_accepted_roundings
   PanZk.Zkvm.ObliviousDirectoryLookup.addSignedModQ_of_nonneg
   PanZk.Zkvm.ObliviousDirectoryLookup.addSignedModQ_of_neg
@@ -1291,8 +1647,33 @@ end PanZk.Zkvm.ObliviousDirectoryLookup
   PanZk.Zkvm.ObliviousDirectoryLookup.dotModQ_scale_left
   PanZk.Zkvm.ObliviousDirectoryLookup.dotModQ_matVec_assoc
   PanZk.Zkvm.ObliviousDirectoryLookup.Request.bitDifference_short
-  PanZk.Zkvm.ObliviousDirectoryLookup.Request.signEncoding_short
   PanZk.Zkvm.ObliviousDirectoryLookup.Request.concrete_radius
   PanZk.Zkvm.ObliviousDirectoryLookup.Request.product_short_right
   PanZk.Zkvm.ObliviousDirectoryLookup.Request.subset_noise_bound
   PanZk.Zkvm.ObliviousDirectoryLookup.Request.honest_rounding
+  PanZk.Zkvm.ObliviousDirectoryLookup.Request.clear_def
+  PanZk.Zkvm.ObliviousDirectoryLookup.Request.roundBit_eq_top_bit
+  PanZk.Zkvm.ObliviousDirectoryLookup.Request.addSignedModQ_q
+  PanZk.Zkvm.ObliviousDirectoryLookup.Request.clear_rounds_exactly
+  PanZk.Zkvm.ObliviousDirectoryLookup.Request.clear_transfers
+  PanZk.Zkvm.ObliviousDirectoryLookup.Request.twist_short
+  PanZk.Zkvm.ObliviousDirectoryLookup.Request.product_short_both
+  PanZk.Zkvm.ObliviousDirectoryLookup.Request.inner_short_both
+  PanZk.Zkvm.ObliviousDirectoryLookup.Request.noise_bound
+  PanZk.Zkvm.ObliviousDirectoryLookup.Request.tooth_lookup_spent_before_verification
+  PanZk.Zkvm.ObliviousDirectoryLookup.Request.tooth_short_unwrapped_hash_gives_exact_key_equations
+  PanZk.Zkvm.ObliviousDirectoryLookup.Request.pow_two_dvd_of_odd_mul
+  PanZk.Zkvm.ObliviousDirectoryLookup.Request.pow_two_dvd_of_small_mul
+  PanZk.Zkvm.ObliviousDirectoryLookup.Request.lift_cancel
+  PanZk.Zkvm.ObliviousDirectoryLookup.Request.lift_unique_challenge
+  PanZk.Zkvm.ObliviousDirectoryLookup.Request.qsum_le_one_of_unique
+  PanZk.Zkvm.ObliviousDirectoryLookup.Request.vpirProbeMass_mono
+  PanZk.Zkvm.ObliviousDirectoryLookup.Request.vpirProbeMass_add
+  PanZk.Zkvm.ObliviousDirectoryLookup.Request.vpirProbeMass_zero
+  PanZk.Zkvm.ObliviousDirectoryLookup.Request.vpirProbeMass_qsum
+  PanZk.Zkvm.ObliviousDirectoryLookup.Request.liftHit_cons
+  PanZk.Zkvm.ObliviousDirectoryLookup.Request.liftHit_le_one
+  PanZk.Zkvm.ObliviousDirectoryLookup.Request.liftHit_ne_zero
+  PanZk.Zkvm.ObliviousDirectoryLookup.Request.liftHit_zero
+  PanZk.Zkvm.ObliviousDirectoryLookup.Request.probe_mass_shift_le
+  PanZk.Zkvm.ObliviousDirectoryLookup.Request.lift_probe_mass_le
