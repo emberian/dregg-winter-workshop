@@ -430,7 +430,7 @@ impl OneTimeSigner {
     }
 
     pub fn sign(&mut self, signed: &Digest) -> Result<Proof, Refusal> {
-        let index = latch(&mut self.log, None, signed)?;
+        let index = latch_bounded(&mut self.log, None, signed, Some(u64::from(self.count)))?;
         let index = u32::try_from(index).ok().filter(|i| *i < self.count).ok_or(Refusal::Latch("no leaf is left".into()))?;
         let signature = Self::leaf(&self.secret, index).sign(&leaf_message(signed, index));
         let path = self.tree.path(index).expect("an index of the tree");
@@ -441,6 +441,10 @@ impl OneTimeSigner {
 /// Bind `message` to the number `at`, or to the next free one, and return once the binding would survive a crash.
 /// The last binding may be asked for again with its own message.
 pub(crate) fn latch(log: &mut FsBeltWal, at: Option<u64>, message: &Digest) -> Result<u64, Refusal> {
+    latch_bounded(log, at, message, None)
+}
+
+fn latch_bounded(log: &mut FsBeltWal, at: Option<u64>, message: &Digest, end: Option<u64>) -> Result<u64, Refusal> {
     let failed = |e| Refusal::Latch(format!("{e:?}"));
     let state = log.load().map_err(failed)?;
     let msg_digest = keccak(&[b"wallet-authority/latched/v1", message]);
@@ -448,6 +452,9 @@ pub(crate) fn latch(log: &mut FsBeltWal, at: Option<u64>, message: &Digest) -> R
         return Ok(state.record.epoch);
     }
     let epoch = at.unwrap_or(state.next_epoch);
+    if end.is_some_and(|limit| epoch >= limit) {
+        return Err(Refusal::Latch("no leaf is left".into()));
+    }
     if epoch < state.next_epoch {
         return Err(Refusal::Latch("this number is bound to another message".into()));
     }

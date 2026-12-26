@@ -397,8 +397,14 @@ fn a_device_of_one_time_leaves_never_signs_two_messages_with_one() {
     // A message before the last has given up its leaf, and takes a new one. Four leaves are four.
     let Proof::Leaf(again) = leaves.sign(&digest).unwrap() else { unreachable!() };
     assert_eq!(again.path.index, 2);
-    leaves.sign(&[2; 50]).unwrap();
-    assert!(matches!(leaves.sign(&[3; 50]), Err(Refusal::Latch(_))));
+    let last = leaves.sign(&[2; 50]).unwrap();
+    let full = leaves.checkpoint();
+    assert_eq!(leaves.sign(&[3; 50]), Err(Refusal::Latch("no leaf is left".into())));
+    assert_eq!(leaves.checkpoint(), full);
+    drop(leaves);
+    let mut leaves = OneTimeSigner::open(&log, secret(), 4, full).unwrap();
+    assert_eq!(leaves.sign(&[2; 50]).unwrap(), last);
+    assert_eq!(leaves.checkpoint(), full);
 }
 
 /// Nothing else is on this ledger.
@@ -529,6 +535,35 @@ fn a_ledger_checks_turns_as_legs() {
     ledger = ledger.apply(&rules, &be(Proven::default()), &Action::Exec(exec(&h, e.clone(), [9; 50], vec![], 0).unwrap())).unwrap();
     h.give(&e).unwrap();
     assert_eq!(held(&ledger).2, h.state.commitment());
+}
+
+#[test]
+fn only_verified_members_occupy_a_combiner_slot() {
+    struct Committee;
+    impl ThresholdScheme for Committee {
+        type Share = u8;
+        type Signature = ();
+        fn members(&self) -> u8 { 255 }
+        fn need(&self) -> u8 { 128 }
+        fn check_share(&self, member: u8, _: &[u8], share: &u8) -> bool { member == *share }
+        fn combine(&self, _: &[u8], _: &[(u8, u8)]) -> Option<()> { None }
+        fn verify(&self, _: &[u8], _: &()) -> bool { false }
+    }
+    let payload = usdc(SHOP, 10);
+    let limits = limits();
+    let lock = Lock {
+        wallet: [0; 50], policy: limits.digest(), effects: [0; 50], payload: payload.digest(),
+        turn: 0, after: [0; 50], expires: T0 + HOUR,
+    };
+    let part = |member, share| PartialVoucher { member, share, lock: lock.digest() };
+    let mut c = Combiner::new(&Committee, lock.clone(), payload, &limits).unwrap();
+    let duplicate = Err(Refusal::Voucher("no such member, or its second share"));
+    for i in [0, 63, 64, 127, 128, 191, 192, 254] {
+        assert_eq!(c.add(part(i, i + 1)), Err(Refusal::Voucher("a share that does not verify")));
+        c.add(part(i, i)).unwrap();
+        assert_eq!(c.add(part(i, i)), duplicate);
+    }
+    assert_eq!(c.add(part(255, 255)), duplicate);
 }
 
 #[test]

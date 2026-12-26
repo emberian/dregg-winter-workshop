@@ -358,6 +358,7 @@ pub struct Combiner<'a, T: ThresholdScheme> {
     payload: Payload,
     message: Vec<u8>,
     shares: Vec<(u8, T::Share)>,
+    seen: [u64; 4],
 }
 
 impl<'a, T: ThresholdScheme> Combiner<'a, T> {
@@ -370,20 +371,23 @@ impl<'a, T: ThresholdScheme> Combiner<'a, T> {
             return Err(Refusal::Voucher("another payload, or other limits, than the lock's"));
         }
         let message = payload.signing_bytes(limits)?;
-        Ok(Self { scheme, digest: lock.digest(), lock, payload, message, shares: Vec::new() })
+        Ok(Self { scheme, digest: lock.digest(), lock, payload, message, shares: Vec::new(), seen: [0; 4] })
     }
 
     pub fn add(&mut self, p: PartialVoucher<T::Share>) -> Result<(), Refusal> {
         if p.lock != self.digest {
             return Err(Refusal::Voucher("a share for another lock"));
         }
-        if p.member >= self.scheme.members() || self.shares.iter().any(|s| s.0 == p.member) {
+        let word = &mut self.seen[usize::from(p.member / 64)];
+        let bit = 1u64 << (p.member % 64);
+        if p.member >= self.scheme.members() || *word & bit != 0 {
             return Err(Refusal::Voucher("no such member, or its second share"));
         }
         if !self.scheme.check_share(p.member, &self.message, &p.share) {
             return Err(Refusal::Voucher("a share that does not verify"));
         }
         self.shares.push((p.member, p.share));
+        *word |= bit;
         Ok(())
     }
 
