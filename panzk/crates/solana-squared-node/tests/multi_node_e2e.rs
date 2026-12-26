@@ -12,7 +12,7 @@ use std::cell::Cell;
 use std::io::{Read as _, Write as _};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -565,15 +565,37 @@ struct Served {
     data: Vec<u8>,
 }
 
-/// A port with nobody on it or on the next eighty. Networks of one process take turns, so each gets its own.
+/// The first of `each` ports with nobody on them, in one of `blocks` blocks from `from` on. They are this process's until it ends: it listens on the last one, which nobody else is to use, and by that every
+/// other process that looks for ports, and every other network of this one, goes on to the next block. A network binds its ports a while after they were looked at, and lets go of some while a node is away.
+fn block(from: u16, blocks: u16, each: u16, on: &[&str]) -> u16 {
+    static HELD: Mutex<Vec<std::net::TcpListener>> = Mutex::new(vec![]);
+    let bind = |a: &str, p: u16| std::net::TcpListener::bind((a, p)).ok();
+    let first = (std::process::id() % u32::from(blocks)) as u16;
+    let (base, guard) = (0..blocks)
+        .map(|i| from + (first + i) % blocks * each)
+        // Whoever has the last port looks at the others: two that look at one block at once would each see the other's look.
+        .find_map(|b| bind(on[0], b + each - 1).filter(|_| (0..each - 1).all(|i| on.iter().all(|a| bind(a, b + i).is_some()))).map(|g| (b, g)))
+        .expect("free ports for a network");
+    HELD.lock().unwrap_or_else(|e| e.into_inner()).push(guard);
+    base
+}
+
+/// The ports of a network on this machine, of which the last are its relays'. They end below those that Linux gives to outgoing connections.
 fn free_ports() -> u16 {
-    static TURN: AtomicU16 = AtomicU16::new(0);
-    let free = |p: u16| std::net::TcpListener::bind(("127.0.0.1", p)).is_ok();
-    let first = (std::process::id() % 100) as u16 * 2;
-    (0..150u16)
-        .map(|_| 20_000 + (first + TURN.fetch_add(1, Ordering::Relaxed)) % 150 * 80)
-        .find(|b| (0..80).all(|i| free(b + i)))
-        .expect("eighty free ports")
+    block(20_000, 125, 96, &["127.0.0.1"])
+}
+
+/// Many that look for ports at once each get their own, and the ports are free.
+#[test]
+fn the_ports_of_a_network_are_its_own() {
+    let mut all = std::thread::scope(|s| {
+        let looks: Vec<_> = (0..8).map(|_| s.spawn(|| block(8_000, 20, 96, &["127.0.0.1"]))).collect();
+        looks.into_iter().map(|t| t.join().unwrap()).collect::<Vec<_>>()
+    });
+    assert!(all.iter().all(|b| (0..95).all(|i| std::net::TcpListener::bind(("127.0.0.1", b + i)).is_ok()) && std::net::TcpListener::bind(("127.0.0.1", b + 95)).is_err()));
+    all.sort();
+    all.dedup();
+    assert_eq!(all.len(), 8);
 }
 
 // --- The events ---
@@ -907,13 +929,16 @@ fn orders_cross_by_their_sum(n: &Net, network: &Value, w: &Notes, state: &impl F
     let t = Instant::now();
     let sold = n.post("/swap", &sell).unwrap();
     println!("  two orders cleared, proved and certified in {:.2?}; the members sealed and opened their batch's inputs in {} ms, by a clock that ticks every 50", t.elapsed(), n.status()["inputs"]["last_ms"]);
-    assert_eq!(state()["cleared"]["filled"].as_u64(), Some(2));
+    // Where the members did not seal the batch's inputs in their round, both orders wait for the next one, and the second is told so as the first was.
+    until("both orders to be met", || (state()["cleared"]["filled"].as_u64() == Some(2)).then_some(()));
     println!("  refused: the same note again: {}", n.post("/swap", &buy).unwrap_err());
-    let s = state();
-    let has = |w: &Notes, asset: u64| w.find(&s).0.into_iter().filter(|m| m.1.note.asset_id == amm::note_asset(asset) && m.1.note.amount > 0).map(|m| m.1.note.commitment()).collect::<Vec<_>>();
+    let has_in = |s: &Value, w: &Notes, asset: u64| w.find(s).0.into_iter().filter(|m| m.1.note.asset_id == amm::note_asset(asset) && m.1.note.amount > 0).map(|m| m.1.note.commitment()).collect::<Vec<_>>();
+    let (had, now) = (has_in(&s, &other, NATIVE), state());
+    let has = |w: &Notes, asset: u64| has_in(&now, w, asset);
     assert!(has(w, NATIVE).contains(&left.commitment()), "the change is found");
     // One buys and the other sells, and each finds its payment by scanning.
-    assert!(has(w, usd).len() > 1 && has(&other, NATIVE).iter().any(|c| hex::encode(c) == text(&sold["money"])));
+    let paid: Vec<String> = has(&other, NATIVE).iter().filter(|c| !had.contains(c)).map(hex::encode).collect();
+    assert!(has(w, usd).len() > 1 && !paid.is_empty() && (sold["waits"] == true || paid.iter().any(|c| c == text(&sold["money"]))), "{sold} {paid:?}");
 }
 
 /// A ticket and an envelope under it, by HTTP: the slab is the one that `/network` names, and what holds nothing is opened and says so.

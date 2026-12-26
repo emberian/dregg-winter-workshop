@@ -11,12 +11,9 @@ use super::*;
 const SEED: &str = "1032";
 const MINUTES: &str = "4";
 
-/// The ports of a rehearsal, all of them free, below those of the other networks here.
+/// The ports of a rehearsal, below those of the other networks here.
 fn ports() -> u16 {
-    const EACH: u16 = 266;
-    let free = |p: u16| ["127.0.0.1", "127.0.0.2"].iter().all(|a| std::net::TcpListener::bind((*a, p)).is_ok());
-    let first = (std::process::id() % 37) as u16;
-    (0..37).map(|i| 10_000 + (first + i) % 37 * EACH).find(|b| (0..EACH).all(|i| free(b + i))).expect("ports for a rehearsal")
+    block(10_000, 37, 267, &["127.0.0.1", "127.0.0.2"])
 }
 
 /// What is left of a rehearsal that failed: the statements that broke, what was said to the people who did not get through, and the end of each process's log.
