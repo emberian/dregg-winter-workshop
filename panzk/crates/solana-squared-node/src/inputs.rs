@@ -166,6 +166,28 @@ pub fn sealed_of(env: &Env, tickets: Option<&Tickets>, seq: u64, public: &[u8]) 
     Ok((of, p))
 }
 
+/// Have `p` open nothing where it would be larger than the members read ([`sealed_of`]): no member votes for such a batch, and the one that makes it proposes nothing else at its number. What is sealed
+/// waits for a batch with less beside it. A draft's items alone are smaller ([`crate::book::MOST_ITEMS`]); what comes with them, entries of L1's queue and members' keys, no draft counts.
+pub fn shut_if_too_large(p: &mut PublicPart) {
+    if p.sealed() && p.to_bytes().len() > MOST_PUBLIC {
+        (p.flow_items, p.open_tickets) = (vec![], vec![]);
+    }
+}
+
+const _: () = assert!(crate::book::MOST_ITEMS < MOST_PUBLIC);
+
+#[test]
+fn a_batch_that_opens_something_is_no_larger_than_its_members_read() {
+    let of = |bytes: usize| PublicPart { keys: vec!["a".repeat(bytes)], flow_items: vec![0, 1], open_tickets: vec![7], ..PublicPart::default() };
+    let beside = of(0).to_bytes().len();
+    for (bytes, opens) in [(0, true), (MOST_PUBLIC - beside, true), (MOST_PUBLIC - beside + 1, false), (MOST_PUBLIC + 1, false)] {
+        let mut p = of(bytes);
+        shut_if_too_large(&mut p);
+        assert_eq!((p.sealed(), p.keys[0].len()), (opens, bytes));
+        assert!(!p.sealed() || p.to_bytes().len() <= MOST_PUBLIC);
+    }
+}
+
 /// What shows who gave what opens a locked batch, and that what the batch says of its envelopes is what they hold.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Shows {

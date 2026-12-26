@@ -360,3 +360,36 @@ fn two_private_orders_clear_when_the_seats_are_slow() {
     assert!(told.is_ok(), "{told:?}");
     s.until("both are paid", 240_000, |s| s.producer(0).head().unwrap().cleared.as_ref().is_some_and(|c| c.filled == 2));
 }
+
+/// A seat hears of every block and of no block's batch. It votes for no block with something in it, while the others, who have more than two thirds of the stake, lock those: what a batch has sealed its
+/// lock opens, so whoever votes has read the batch. Once it is given the batches it votes for such blocks as the others do.
+#[test]
+fn a_seat_votes_for_no_block_whose_batch_it_has_not_read() {
+    let mut s = Sim::new();
+    let voted = |s: &Sim, b: &Block| s.votes(b.seq).iter().any(|v| v.1 == 1 && !v.3 && v.4 == hex::encode(&b.batch[..4]));
+    // The locked blocks from here on that have a payment in them.
+    let paid = |s: &mut Sim| {
+        let from = s.blocks().len();
+        let pay = s.pay(&user(0), [0x77; 32], 1_000_000, 0);
+        let id = s.act(PeerId::Producer(0), pay);
+        // One for a slot that another block had is refused.
+        let _ = s.told(id);
+        let full = |b: &&Block| s.producer(0).body(&b.batch).is_some_and(|x| !PublicPart::from_bytes(&x.public).unwrap().items.is_empty());
+        s.blocks()[from..].iter().filter(full).cloned().collect::<Vec<_>>()
+    };
+    s.until("a batch", 60_000, |s| s.settled() >= 1 && s.agree());
+    s.unread = Some(PeerId::Committee(1));
+    let mut locked = vec![];
+    for _ in 0..12 {
+        locked.extend(paid(&mut s));
+        if locked.len() >= 2 {
+            break;
+        }
+    }
+    s.run(5_000);
+    assert!(locked.len() >= 2 && locked.iter().all(|b| s.heard[&1].contains_key(&b.header.root())), "it heard of {} blocks with payments", locked.len());
+    assert!(locked.iter().all(|b| !voted(&s, b)), "it voted for a block whose batch it has not read");
+    s.unread = None;
+    s.until("one state", 120_000, Sim::agree);
+    assert!((0..12).any(|_| paid(&mut s).iter().any(|b| voted(&s, b))), "it votes for none that it has read");
+}

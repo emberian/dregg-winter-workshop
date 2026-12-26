@@ -151,6 +151,8 @@ struct Sim {
     /// Producers whose letters are kept back, and those letters.
     silent: BTreeSet<PeerId>,
     letters: Vec<(PeerId, PeerId, WireMsg)>,
+    /// A node that hears of every block and of no block's batch.
+    unread: Option<PeerId>,
     /// By member: the blocks that reached it, by their headers' roots.
     heard: BTreeMap<u32, BTreeMap<Root, Block>>,
     picks: Vec<Pick>,
@@ -227,7 +229,7 @@ impl Sim {
         let mut s = Sim {
             made, manifest, dir, l1, nodes: BTreeMap::new(), apart: BTreeSet::new(), queue: BTreeMap::new(), count: 0, now: 0, replies: BTreeMap::new(), asked: 0,
             alerts: vec![], acts: vec![], proposed: BTreeMap::new(), rng: 1, lost: 0, twice: 0, jumps: None, doubles: None, sign_twice: None, split: BTreeSet::new(), locked: BTreeMap::new(), locks: BTreeMap::new(), cast: BTreeMap::new(), slot_proofs: vec![], hold: false, held: vec![], together: BTreeSet::new(),
-            keep: false, silent: BTreeSet::new(), letters: vec![], heard: BTreeMap::new(), picks: vec![], frames: None, refused: vec![], evidence_lost: 0, seals: private::Seals::default(),
+            keep: false, silent: BTreeSet::new(), letters: vec![], unread: None, heard: BTreeMap::new(), picks: vec![], frames: None, refused: vec![], evidence_lost: 0, seals: private::Seals::default(),
             delay: None, weather: Weather::default(), longest: 0, wrong: BTreeMap::new(), hands: BTreeMap::new(), signed_two: BTreeSet::new(),
         };
         let t = Instant::now();
@@ -355,6 +357,13 @@ impl Sim {
         if self.silent.contains(&from) {
             return self.letters.push((from, to, msg));
         }
+        let msg = match msg {
+            msg if self.unread != Some(to) => msg,
+            WireMsg::BatchBody { .. } => return,
+            WireMsg::ProposeBlock { number, round, block_hex, polka_hex, .. } => WireMsg::ProposeBlock { number, round, block_hex, body: None, polka_hex },
+            WireMsg::LockedBlock { lock_cert_hex, block_hex, .. } => WireMsg::LockedBlock { lock_cert_hex, block_hex, body: None },
+            msg => msg,
+        };
         let members = self.nodes.keys().filter(|p| matches!(p, PeerId::Committee(_))).count() as u32;
         if self.weather.keeps(from) && matches!(msg, WireMsg::TicketReleaseReply { .. }) {
             return;

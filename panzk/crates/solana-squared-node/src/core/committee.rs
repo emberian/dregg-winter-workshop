@@ -601,14 +601,15 @@ impl Seat {
             self.asked_ms = c.now_ms;
             return Ok(c.ask_chain(None).map(|m| super::to_all(super::BroadcastTarget::AllProducers, m)).into_iter().collect());
         };
+        // A lock is of all the blocks from this number on, and the first of them alone has anything sealed. The chain that a member holds has no block whose batch it has not read
+        // ([`Chain::vouch`], [`Chain::of_batch`]), and it has asked for that batch ([`Common::check_bodies`]). Were there one, this member would not vote for it.
+        let Some(public) = c.body_at(number).map(|b| b.public.clone()) else { return Ok(vec![]) };
         let (all, rest) = std::mem::take(&mut self.calls).into_iter().partition::<Vec<_>, _>(|x| x.round <= round);
         self.calls = rest;
         let held = all.into_iter().find(|x| x.round == round && ready(x) && above(x));
         let x = held.ok_or("a call")?;
-        // A lock is of all the blocks from this number on, and the first of them alone has anything sealed: this member votes for none that it would not open.
-        if let Some(public) = c.body_at(number).map(|b| b.public.clone())
-            && let Err(e) = self.may_take(c, number, &public)
-        {
+        // It votes for none that it would not open.
+        if let Err(e) = self.may_take(c, number, &public) {
             return Ok(vec![super::alert("batch_not_voted", format!("this member does not vote for the block of number {number}: {e}"))]);
         }
         let member = own(&mut self.members, c.com.roster.epoch)?;

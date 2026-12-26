@@ -1639,6 +1639,7 @@ impl Sequencer {
             let all: BTreeSet<u64> = public.envelopes()?.iter().filter(|e| t.names(e, epoch)).map(ticket_of).filter(|at| !self.opened_tickets.contains(at) && self.has_keys_of(c, *at)).map(tickets::number).collect();
             public.open_tickets = all.into_iter().collect();
         }
+        crate::inputs::shut_if_too_large(&mut public);
         Ok(public)
     }
 
