@@ -668,9 +668,12 @@ the identity as leaf hash. Then
   commits computes, from the published `(k, newLeaf)` pairs alone, the leaf digests the new root
   commits and a verifying path for every cell of the object, or the node hash collides;
 * `peer_turn_after_sync_accepted`: with them it writes its own cells against the new root;
-* `saltedLeaf_hides_value`: under a salt-hiding leaf hash, two stores holding any values give
-  the same distribution of leaf digests, hence of everything published; without the salt the
-  published digest decides every guess of the value (`unsalted_leaf_decides_value`);
+* `saltedLeaf_hides_value`: with the leaf hash a random oracle, swapping the oracle's inputs at
+  the salts of the cells (`saltSwap`, an involution that fixes every input whose salt is no
+  cell's) turns the leaf digests of one store into those of any other, so a uniform oracle gives
+  both stores the same distribution of everything published. What tells them apart is a query of
+  the oracle at a cell's salt, or two cells drawing one salt. Without the salt the published
+  digest decides every guess of the value (`unsalted_leaf_decides_value`);
 * `saltedCellTurn_sound`: a turn whose old and new leaves open, in zero knowledge, to values
   related by the operation moves the hidden store by that operation, or a hash collides. -/
 
@@ -690,41 +693,112 @@ def publicLeafDeltas (entries : List (Nat × D × D × List D)) : List (Nat × D
 def syncLeafDigests (L : Nat → D) (ds : List (Nat × D)) : Nat → D :=
   updAll L ds
 
-/-- `f` is a bijection. -/
-def SaltBij {T : Type} (f : T → T) : Prop :=
-  (∀ a b, f a = f b → a = b) ∧ ∀ t, ∃ a, f a = t
+/-- The cell among the first `N` whose salt is `s`, if one is. -/
+def saltCell [DecidableEq S] (salt : Nat → S) (N : Nat) (s : S) : Option Nat :=
+  (List.range N).find? fun i => decide (salt i = s)
 
-/-- A leaf hash hides values under salts when, for any two values, a bijection of the salts
-carries every digest of the first value to a digest of the second. Then a uniform salt gives the
-two values the same distribution of digests. -/
-def SaltHiding (HL : BitVec 64 → S → D) : Prop :=
-  ∀ v v' : BitVec 64, ∃ σ : S → S, SaltBij σ ∧ ∀ s, HL v' (σ s) = HL v s
+/-- `a` and `b` exchanged, every other value fixed. -/
+def swapValue (a b v : BitVec 64) : BitVec 64 := if v = a then b else if v = b then a else v
 
-/-- **Salted leaves hide the values.** Under a salt-hiding leaf hash, for any two stores `w` and
-`w'` there is a bijection of the salt assignments under which the leaf digests of `w'` are those
-of `w`. Every public datum of a shared object (roots, paths, published deltas) is a function of
-the leaf digests, so its distribution under uniform salts is the same for both stores. -/
-theorem saltedLeaf_hides_value (HL : BitVec 64 → S → D) (hh : SaltHiding HL)
-    (w w' : Nat → BitVec 64) :
-    ∃ Φ : (Nat → S) → (Nat → S), SaltBij Φ ∧
-      ∀ salt, leafDigests HL w' (Φ salt) = leafDigests HL w salt := by
-  let σ : Nat → S → S := fun i => Classical.choose (hh (w i) (w' i))
-  have hσ : ∀ i, SaltBij (σ i) ∧ ∀ s, HL (w' i) (σ i s) = HL (w i) s :=
-    fun i => Classical.choose_spec (hh (w i) (w' i))
-  refine ⟨fun salt i => σ i (salt i), ⟨fun a b hab => funext fun i => ?_, fun t => ?_⟩,
-    fun salt => funext fun i => (hσ i).2 (salt i)⟩
-  · exact (hσ i).1.1 _ _ (congrFun hab i)
-  · exact ⟨fun i => Classical.choose ((hσ i).1.2 (t i)),
-      funext fun i => Classical.choose_spec ((hσ i).1.2 (t i))⟩
+/-- **The swap of the leaf oracle's inputs at the cells' salts.** At the salt of cell `i` (one of
+the first `N`) it exchanges the value `w i` with `w' i`; an input whose salt is no cell's it
+fixes. -/
+def saltSwap [DecidableEq S] (w w' : Nat → BitVec 64) (salt : Nat → S) (N : Nat) (x : BitVec 64 × S) :
+    BitVec 64 × S :=
+  match saltCell salt N x.2 with
+  | some i => (swapValue (w i) (w' i) x.1, x.2)
+  | none => x
 
-/-- Every public function of the leaf digests takes the same values on both stores, salt
-assignment by salt assignment through the bijection of `saltedLeaf_hides_value`. -/
-theorem saltedLeaf_public_view_eq {α : Type} (HL : BitVec 64 → S → D) (hh : SaltHiding HL)
-    (w w' : Nat → BitVec 64) (view : (Nat → D) → α) :
-    ∃ Φ : (Nat → S) → (Nat → S), SaltBij Φ ∧
-      ∀ salt, view (leafDigests HL w' (Φ salt)) = view (leafDigests HL w salt) := by
-  obtain ⟨Φ, hΦ, he⟩ := saltedLeaf_hides_value HL hh w w'
-  exact ⟨Φ, hΦ, fun salt => by rw [he salt]⟩
+theorem swapValue_swapValue (a b v : BitVec 64) : swapValue a b (swapValue a b v) = v := by
+  unfold swapValue
+  by_cases h1 : v = a
+  · rw [ite_eq_left h1]
+    by_cases h2 : b = a
+    · rw [ite_eq_left h2, h2, h1]
+    · rw [ite_eq_right h2, ite_eq_left (Eq.refl b), h1]
+  · rw [ite_eq_right h1]
+    by_cases h2 : v = b
+    · rw [ite_eq_left h2, ite_eq_left (Eq.refl a), h2]
+    · rw [ite_eq_right h2, ite_eq_right h1, ite_eq_right h2]
+
+theorem saltSwap_snd [DecidableEq S] (w w' : Nat → BitVec 64) (salt : Nat → S) (N : Nat) (x : BitVec 64 × S) :
+    (saltSwap w w' salt N x).2 = x.2 := by
+  unfold saltSwap
+  split <;> rfl
+
+theorem saltSwap_saltSwap [DecidableEq S] (w w' : Nat → BitVec 64) (salt : Nat → S) (N : Nat) (x : BitVec 64 × S) :
+    saltSwap w w' salt N (saltSwap w w' salt N x) = x := by
+  cases hc : saltCell salt N x.2 with
+  | none =>
+    have e : saltSwap w w' salt N x = x := by unfold saltSwap; rw [hc]
+    rw [e, e]
+  | some i =>
+    have e : ∀ y : BitVec 64 × S, y.2 = x.2 → saltSwap w w' salt N y = (swapValue (w i) (w' i) y.1, y.2) := by
+      intro y hy
+      unfold saltSwap
+      rw [hy, hc]
+    rw [e x rfl, e (swapValue (w i) (w' i) x.1, x.2) rfl, swapValue_swapValue]
+
+theorem saltCell_none [DecidableEq S] {salt : Nat → S} {N : Nat} {s : S} (h : ∀ i, i < N → salt i ≠ s) :
+    saltCell salt N s = none :=
+  List.find?_eq_none.mpr fun i hi e => h i (List.mem_range.mp hi) (of_decide_eq_true e)
+
+theorem saltCell_cell [DecidableEq S] {salt : Nat → S} {N : Nat}
+    (distinct : ∀ i j, i < N → j < N → salt i = salt j → i = j) {i : Nat} (hi : i < N) :
+    saltCell salt N (salt i) = some i := by
+  cases hc : saltCell salt N (salt i) with
+  | none =>
+    exact (List.find?_eq_none.mp hc i (List.mem_range.mpr hi) (decide_eq_true rfl)).elim
+  | some j =>
+    have hc' : (List.range N).find? (fun k => decide (salt k = salt i)) = some j := hc
+    have hj : j < N := List.mem_range.mp (List.mem_of_find?_eq_some hc')
+    have e : salt j = salt i := by
+      have e0 := List.find?_some hc'
+      simpa using e0
+    rw [distinct j i hj hi e]
+
+theorem saltSwap_off [DecidableEq S] (w w' : Nat → BitVec 64) (salt : Nat → S) (N : Nat) {x : BitVec 64 × S}
+    (h : ∀ i, i < N → salt i ≠ x.2) : saltSwap w w' salt N x = x := by
+  unfold saltSwap
+  rw [saltCell_none h]
+
+theorem saltSwap_cell [DecidableEq S] (w w' : Nat → BitVec 64) (salt : Nat → S) (N : Nat)
+    (distinct : ∀ i j, i < N → j < N → salt i = salt j → i = j) {i : Nat} (hi : i < N) :
+    saltSwap w w' salt N (w' i, salt i) = (w i, salt i) := by
+  unfold saltSwap
+  simp only [saltCell_cell distinct hi]
+  unfold swapValue
+  by_cases h : w' i = w i
+  · rw [ite_eq_left h, h]
+  · rw [ite_eq_right h, ite_eq_left (Eq.refl (w' i))]
+
+/-- **Salted leaves hide the values, the leaf hash a random oracle.** For any two stores `w` and
+`w'` and salts that differ on the first `N` cells there is an involution `π` of the oracle's
+inputs that fixes every input whose salt is no cell's, such that for every oracle `HL` the
+oracle `HL ∘ π` gives `w'` exactly the leaf digests `HL` gives `w`. Composing with an involution
+is a bijection of oracles, so a uniform `HL` gives both stores one distribution of leaf digests,
+and of everything that is a function of them; an adversary who also queries the oracle sees the
+same as long as no query has a cell's salt. Nothing is assumed of `HL`. -/
+theorem saltedLeaf_hides_value [DecidableEq S] (N : Nat) (w w' : Nat → BitVec 64) (salt : Nat → S)
+    (distinct : ∀ i j, i < N → j < N → salt i = salt j → i = j) :
+    ∃ π : BitVec 64 × S → BitVec 64 × S, (∀ x, π (π x) = x) ∧
+      (∀ x, (∀ i, i < N → salt i ≠ x.2) → π x = x) ∧
+      ∀ (HL : BitVec 64 → S → D) i, i < N →
+        leafDigests (fun v s => HL (π (v, s)).1 (π (v, s)).2) w' salt i = leafDigests HL w salt i :=
+  ⟨saltSwap w w' salt N, saltSwap_saltSwap w w' salt N, fun _ h => saltSwap_off w w' salt N h,
+    fun HL i hi => by simp only [leafDigests, saltSwap_cell w w' salt N distinct hi]⟩
+
+/-- Every public function of the first `N` leaf digests takes the same value on both stores,
+oracle by oracle through the swap of `saltedLeaf_hides_value`. -/
+theorem saltedLeaf_public_view_eq [DecidableEq S] {α : Type} (N : Nat) (w w' : Nat → BitVec 64)
+    (salt : Nat → S) (distinct : ∀ i j, i < N → j < N → salt i = salt j → i = j)
+    (view : (Nat → D) → α) (seesFirst : ∀ L L' : Nat → D, (∀ i, i < N → L i = L' i) → view L = view L') :
+    ∃ π : BitVec 64 × S → BitVec 64 × S, (∀ x, π (π x) = x) ∧
+      (∀ x, (∀ i, i < N → salt i ≠ x.2) → π x = x) ∧
+      ∀ HL : BitVec 64 → S → D,
+        view (leafDigests (fun v s => HL (π (v, s)).1 (π (v, s)).2) w' salt) = view (leafDigests HL w salt) := by
+  obtain ⟨π, inv, off, he⟩ := saltedLeaf_hides_value (D := D) N w w' salt distinct
+  exact ⟨π, inv, off, fun HL => seesFirst _ _ fun i hi => he HL i hi⟩
 
 /-- **Without a salt the published digest decides the value.** For an injective unsalted leaf
 hash, anyone holding a published leaf digest learns, of every guess, whether it is the value. -/
@@ -909,6 +983,6 @@ theorem tabSparse20_hashes : sparseVerifyHashes tabSparse20 ≤ 600 :=
 #assert_std_axioms publicLeafDeltas_reconstruct_all_paths
 #assert_std_axioms peer_turn_after_sync_accepted
 #assert_std_axioms saltedCellTurn_sound
-#assert_std_axioms saltedLeaf_hides_value
+#assert_std_axioms saltedLeaf_hides_value saltedLeaf_public_view_eq saltSwap_saltSwap
 
 end PanZk.Bushel

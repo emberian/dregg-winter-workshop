@@ -44,7 +44,6 @@ premise never established	PanZk.Bushel.PrivLeg.Opens	run: the private leg's open
 premise never established	PanZk.Bushel.PrivLeg.OpensBonded	run: the leg opens and the witness cohort is the consumed state's
 premise never established	PanZk.Bushel.RefinementContract.IntegrityCarriers	trust: each message of the trace shown extracts or forfeits, at the state before it
 premise never established	PanZk.Bushel.RefinementContract.NoiseGrade.fits	size: ciphertext noise within the scheme's budget
-premise never established	PanZk.Bushel.SaltHiding	trust: perfect salt-hiding of the leaf hash for all value pairs (suspect)
 premise never established	PanZk.Bushel.SignsOnce	trust: m signed at most one successor per commitment among the pool's receipts
 premise never established	PanZk.Bushel.SolanaSquaredBridge.ClassFloor	trust: what the floor's .zolean statement says of the class
 premise never established	PanZk.Bushel.SolanaSquaredBridge.Proves	trust: completeness of the native verifier
