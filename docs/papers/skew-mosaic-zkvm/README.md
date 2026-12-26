@@ -1,9 +1,19 @@
-# Skew Multi-Region Lifting, Virtual Mosaic Spartan, and Stateless Holography Accumulation
+# Region Programs and Virtual Witness Layouts on a Binary-Field Prover
 
-The article source is `main.tex`. Its ruled statements come from
-`generated_theorems.tex`. The published inputs to Table 2 are in
-`benchmarks.tsv`. The metadata is a draft. No confirmation or publication
-action is implied by the sponsor or license fields.
+Ember Arlynx (ember@ember.software, ORCID 0009-0002-3750-9516). Predominantly
+AI-generated work; the paper's last section has the disclosure.
+
+The article source is `main.tex`. The statements of its Appendix A come from
+`generated_theorems.tex`. The published inputs to Table 1 are in
+`benchmarks.tsv`. The metadata in `hexagon_meta.json` is a draft. No
+confirmation or publication action is implied by the sponsor or license fields.
+
+The witness layout follows Magnetar (Setty, Cryptology ePrint Archive 2026/2423,
+Sections 5.2 to 5.4: MosaicPCS, Virtual Spartan, BinaryRouter). The composition
+of passes with mismatched boundaries follows `Towers.Skew.Composition`
+(Rideau, arXiv:2612.24412, github.com/fare/towers). The division of an
+execution into segments proved in data-parallel circuits is that of Ceno
+(Liu et al., Cryptology ePrint Archive 2024/387).
 
 ## Reproduce the paper
 
@@ -11,7 +21,7 @@ Work in a clean checkout of the paper revision. The package uses Lean 4.37.1,
 the existing projects and the package directory of `solana-lift/lean`.
 Build on a Lean build host with access to the repositories pinned in
 `lake-manifest.json`. Python 3.10 or later and a TeX distribution with
-newtx, csvsimple-l3 and balance are sufficient for the remaining steps.
+newtx and csvsimple-l3 are sufficient for the remaining steps.
 
 ```sh
 cd docs/papers/skew-mosaic-zkvm

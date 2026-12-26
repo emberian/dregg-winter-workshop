@@ -1,7 +1,7 @@
 {
-  "title": "Skew Multi-Region Lifting, Virtual Mosaic Spartan, and Stateless Holography Accumulation",
-  "abstract": "A verifier can know a loop before it knows how often the loop will run. We separate three choices that this observation leaves open. Where may a specialized execution return to an interpreter? Which columns of its witness must a prover commit? Which evaluations can a parent proof leave to a root verifier? We derive an ordered handover rule, an exact projection of aligned multilinear tables and a decomposition of virtual columns by the arguments that supply them. A three-input RV64 experiment uses one registered key for 114, 148 and 144 execution steps. A separate 64-lane fixture reduces the direct witness table from 512 to 256 words. We give the assumptions behind the hiding and soundness calculations, including a conditional error budget for a million-node proof graph. Compiled Lean statements and counterexamples delimit each result. The implementations and measurements carry separate evidence.",
-  "comments": "Hexagon Math, Monograph 1. Compiled theorem statements, verification tools and benchmark records accompany the source.",
+  "title": "Region Programs and Virtual Witness Layouts on a Binary-Field Prover",
+  "abstract": "A zero-knowledge virtual machine that proves one instruction per row pays for instruction selection and state linking at every step, whereas a circuit compiled for one execution path must be registered again when a loop count changes. We study the intermediate design on a binary-field prover: a fixed program of compiled regions with typed interfaces, whose witness selects an ordered sequence of region visits. We present a rule for composing regions whose boundary states are represented differently, apply the aligned-subcube packing, virtual-column and bit-routing reductions of Magnetar to repeated region circuits, and give exact error accounting for one binary-field opening and for a proof graph of up to $2^{20}$ nodes, whose total error is at most $2^{-128}$ under stated per-node premises. Twenty-five statements are machine-checked in Lean 4, among them that satisfied region circuits with their links, lookups and a shared memory history imply that an RV64IMC program halts with the stated output; the correspondence between the Lean models and the Rust implementation is not proved. In the implementation, one verification key of 43 regions serves three inputs taking 114, 148 and 144 steps, and supplying four of eight witness words per instance from memory, lookup and routing arguments reduces the committed table from 512 to 256 words.",
+  "comments": "Compiled theorem statements, verification tools and benchmark records accompany the source.",
   "subject": "cs.LO",
   "crossListSubjects": [
     "cs.CR",
@@ -15,9 +15,10 @@
   "tags": [
     "Lean 4",
     "verified compilation",
+    "zkVM",
     "multilinear commitments",
     "zero knowledge",
-    "holography accumulation",
+    "accumulation",
     "RISC-V",
     "sBPF"
   ],
@@ -25,6 +26,7 @@
   "authors": [
     {
       "name": "Ember Arlynx",
+      "email": "ember@ember.software",
       "orcid": "0009-0002-3750-9516"
     }
   ],
@@ -38,10 +40,14 @@
     {
       "provider": "Moonshot AI",
       "model": "Kimi"
+    },
+    {
+      "provider": "Anthropic",
+      "model": "Claude Fable 5.2"
     }
   ],
   "humanUnderstanding": "unknown",
-  "provenance": "AI-generated manuscript based on the workshop sources. Lean prints the types of the selected theorems and checks their axiom closures. Prose, empirical records and the correspondence to Rust require separate review. Sponsor and licensing fields are draft metadata pending confirmation.",
+  "provenance": "Predominantly AI-generated manuscript, written from the project sources under the direction of the author. Lean prints the types of the selected theorems and checks their axiom closures. Prose, empirical records and the correspondence to Rust require separate review. Sponsor and licensing fields are draft metadata pending confirmation.",
   "correctnessConfirmed": false,
   "communityInterestConfirmed": false,
   "citationsConfirmed": false,
