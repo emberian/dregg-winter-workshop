@@ -23,39 +23,11 @@ deriving instance DecidableEq for Join
 namespace Legs
 open Lean
 
-instance : ToExpr UInt64 := ⟨fun v => mkApp (mkConst ``UInt64.ofNat) (mkRawNatLit v.toNat), mkConst ``UInt64⟩
-instance : ToExpr UInt32 := ⟨fun v => mkApp (mkConst ``UInt32.ofNat) (mkRawNatLit v.toNat), mkConst ``UInt32⟩
-instance : ToExpr UInt8 := ⟨fun v => mkApp (mkConst ``UInt8.ofNat) (mkRawNatLit v.toNat), mkConst ``UInt8⟩
-instance : ToExpr Int16 := ⟨fun v => mkApp (mkConst ``Int16.ofNat) (mkRawNatLit v.toUInt16.toNat), mkConst ``Int16⟩
-instance : ToExpr Int32 := ⟨fun v => mkApp (mkConst ``Int32.ofNat) (mkRawNatLit v.toUInt32.toNat), mkConst ``Int32⟩
-deriving instance ToExpr for MemWidth
-deriving instance ToExpr for AluOp
-deriving instance ToExpr for EndianKind
-deriving instance ToExpr for JmpCond
-deriving instance ToExpr for Insn
-deriving instance ToExpr for Bop
-deriving instance ToExpr for E
-deriving instance ToExpr for Test
-deriving instance ToExpr for Stm
-deriving instance ToExpr for V
-deriving instance ToExpr for Cell
-deriving instance ToExpr for Fact
-deriving instance ToExpr for Sym
-deriving instance ToExpr for Call
-deriving instance ToExpr for After
-deriving instance ToExpr for Act
-deriving instance ToExpr for Ev
-deriving instance ToExpr for Trail
 deriving instance ToExpr for Span
 deriving instance ToExpr for Join
 
-open Elab Term in
-elab "states% " t:term : term <= ty => do
-  let v ← elabTermEnsuringType t ty
-  synthesizeSyntheticMVarsNoPostponing
-  let e ← Meta.mkAppM ``toExpr #[← instantiateMVars v]
-  let r ← unsafe Meta.evalExpr Expr (mkConst ``Expr) (← instantiateMVars e)
-  return ShareCommon.shareCommon' r
+-- Reuse the evaluator and subterm sharing of Stages for each leg.
+macro "states% " t:term : term => `(written% $t)
 end Legs
 
 /-- A state, without what was done to come to it. -/
