@@ -1448,13 +1448,13 @@ pub const POOL5_CONSOLIDATE_PUB_WORDS: usize = 48;
 /// Canonical verifier public-I/O block length for `POOL5_CONSOLIDATE_PUB_WORDS` (`482 B`).
 pub const POOL5_CONSOLIDATE_PUB_IO_BYTES: usize = 2 + 10 * POOL5_CONSOLIDATE_PUB_WORDS;
 
-/// Exact witness trace length of `pool5ConsolidateCircuit(depth)` (`12,225` words at `d = 2`).
+/// Exact witness trace length of `pool5ConsolidateCircuit(depth)` (`14,857` words at `d = 2`).
 pub const fn pool5_consolidate_words(depth: usize) -> usize {
-    6_705 + 2_760 * depth
+    9_337 + 2_760 * depth
 }
 
 const _: () = {
-    assert!(pool5_consolidate_words(2) == 12_225);
+    assert!(pool5_consolidate_words(2) == 14_857);
 };
 
 /// Public statement (`48` `u64` words) of `PanZk.Pool.Pool5Consolidate.pool5ConsolidateCircuit`.
@@ -1507,6 +1507,9 @@ pub struct Pool5ConsolidateInput {
     /// `true` for a real note authenticated in `pool_root`; `false` for a dummy padding slot
     /// (contributes `0` and emits an all-zero nullifier without burning a real nullifier).
     pub active: bool,
+    /// Per-slot diversified guardian root whose `pool5_owner_root(pk_prf, guardian_policy_root)`
+    /// matches `note.owner_root` when active.
+    pub guardian_policy_root: [u8; 32],
     pub note: DrgPool5Note,
     pub leaf_idx: u64,
     pub path: Vec<QuadStep>,
@@ -1518,6 +1521,7 @@ impl Pool5ConsolidateInput {
     pub fn dummy(depth: usize, owner_root: [u8; 32], salt: [u8; 24]) -> Self {
         Self {
             active: false,
+            guardian_policy_root: [0u8; 32],
             note: DrgPool5Note::standard([0u8; 32], 0, owner_root, salt),
             leaf_idx: 0,
             path: alloc::vec![
@@ -1541,7 +1545,8 @@ pub struct Pool5ConsolidateWitness {
     pub pool_scope: [u8; 32],
     pub tx_asset_id: [u8; 32],
     pub sk_spend: [u8; 32],
-    pub guardian_policy_root: [u8; 32],
+    /// Diversified guardian root of the single consolidated output note.
+    pub out_guardian_policy_root: [u8; 32],
     pub inputs: [Pool5ConsolidateInput; POOL5_CONSOLIDATE_INPUTS],
     pub out_salt: [u8; 24],
     pub binding: [u8; 32],
@@ -1559,7 +1564,7 @@ impl Pool5ConsolidateWitness {
             return Err(Pool5Error::InvalidDepth);
         }
         let pk_prf = pool5_pk_prf(&self.sk_spend);
-        let owner_root = pool5_owner_root(&pk_prf, &self.guardian_policy_root);
+        let out_owner_root = pool5_owner_root(&pk_prf, &self.out_guardian_policy_root);
         let max_idx = 1u64 << (2 * self.depth);
 
         let mut eff = [0u64; POOL5_CONSOLIDATE_INPUTS];
@@ -1573,13 +1578,14 @@ impl Pool5ConsolidateWitness {
                 return Err(Pool5Error::LeafIndexOutOfRange);
             }
             if inp.active {
+                let slot_owner_root = pool5_owner_root(&pk_prf, &inp.guardian_policy_root);
                 if !ct_eq_32(&inp.note.asset_id, &self.tx_asset_id) {
                     return Err(Pool5Error::AssetMismatch);
                 }
                 if !inp.note.is_standard() {
                     return Err(Pool5Error::NonStandardNoteInSpend);
                 }
-                if !ct_eq_32(&inp.note.owner_root, &owner_root) {
+                if !ct_eq_32(&inp.note.owner_root, &slot_owner_root) {
                     return Err(Pool5Error::OwnerRootMismatch);
                 }
                 eff[i] = inp.note.amount;
@@ -1608,7 +1614,7 @@ impl Pool5ConsolidateWitness {
         let total_amt = s03.checked_add(s47).ok_or(Pool5Error::Overflow)?;
 
         let out_note =
-            DrgPool5Note::standard(self.tx_asset_id, total_amt, owner_root, self.out_salt);
+            DrgPool5Note::standard(self.tx_asset_id, total_amt, out_owner_root, self.out_salt);
         let cm_out = out_note.commitment();
         let stmt = Pool5ConsolidatePublic {
             pool_root: self.pool_root,
@@ -1643,21 +1649,16 @@ impl Pool5ConsolidateWitness {
         // 1. Public statement (`48` words):
         w.extend_from_slice(&stmt.public_words());
 
-        // 2. Shared private owner & asset (`12 + 325 + 325 = 662` words):
+        // 2. Shared private spend key & asset (`8 + 325 = 333` words):
         push32(&mut w, &self.sk_spend);
-        push32(&mut w, &self.guardian_policy_root);
         push32(&mut w, &self.tx_asset_id);
         let pk_out = push_hash(&mut w, POOL5_PK_TAG, &self.sk_spend);
         debug_assert_eq!(pk_out, pk_prf);
-        let mut own_body = [0u8; 64];
-        own_body[0..32].copy_from_slice(&pk_prf);
-        own_body[32..64].copy_from_slice(&self.guardian_policy_root);
-        let own_out = push_hash(&mut w, POOL5_OWNER_TAG, &own_body);
-        debug_assert_eq!(own_out, owner_root);
 
         // 3. Eight masked input slots (`consolidateInputW`):
         for (i, inp) in self.inputs.iter().enumerate() {
             w.push(if inp.active { u64::MAX } else { 0 });
+            push32(&mut w, &inp.guardian_policy_root);
             push32(&mut w, &inp.note.asset_id);
             w.push(inp.note.amount);
             push32(&mut w, &inp.note.app_tag);
@@ -1665,9 +1666,14 @@ impl Pool5ConsolidateWitness {
             w.push(inp.leaf_idx);
             w.push(eff[i]);
 
-            // Circuit always feeds shared `owner_root` into the slot's note commitment sponge.
+            let mut own_body = [0u8; 64];
+            own_body[0..32].copy_from_slice(&pk_prf);
+            own_body[32..64].copy_from_slice(&inp.guardian_policy_root);
+            let slot_owner_root = push_hash(&mut w, POOL5_OWNER_TAG, &own_body);
+
+            // Circuit feeds this slot's derived `slot_owner_root` into the note commitment sponge.
             let slot_note = DrgPool5Note {
-                owner_root,
+                owner_root: slot_owner_root,
                 ..inp.note
             };
             let cm_in = push_hash(&mut w, POOL5_NOTE_TAG, &slot_note.body_bytes());
@@ -1707,7 +1713,13 @@ impl Pool5ConsolidateWitness {
         // 4. Balanced overflow-free addition tree (`7` words):
         w.extend_from_slice(&[s01, s23, s45, s67, s03, s47, total_amt]);
 
-        // 5. Consolidated `135 B` standard output note (`outAppTag = 0`, `outSalt`, `cmOut`):
+        // 5. Consolidated `135 B` standard output note (`outGuard`, `outOwner`, `outAppTag = 0`, `outSalt`, `cmOut`):
+        push32(&mut w, &self.out_guardian_policy_root);
+        let mut out_own_body = [0u8; 64];
+        out_own_body[0..32].copy_from_slice(&pk_prf);
+        out_own_body[32..64].copy_from_slice(&self.out_guardian_policy_root);
+        let out_owner_calc = push_hash(&mut w, POOL5_OWNER_TAG, &out_own_body);
+        debug_assert_eq!(out_owner_calc, out_owner_root);
         w.extend_from_slice(&[0u64; 4]);
         push24(&mut w, &self.out_salt);
         let cm_out_calc = push_hash(&mut w, POOL5_NOTE_TAG, &out_note.body_bytes());
@@ -1784,7 +1796,7 @@ pub fn pool5_spend_d12_vk() -> &'static (Vec<u8>, [u8; 32]) {
 #[cfg(feature = "std")]
 pub fn pool5_consolidate_d2_vk() -> &'static (Vec<u8>, [u8; 32]) {
     static VK: std::sync::OnceLock<(Vec<u8>, [u8; 32])> = std::sync::OnceLock::new();
-    VK.get_or_init(|| inflate_pool5_vk(POOL5_CONSOLIDATE_D2_WPRG_GZ, 2_650_000))
+    VK.get_or_init(|| inflate_pool5_vk(POOL5_CONSOLIDATE_D2_WPRG_GZ, 3_300_000))
 }
 
 /// Only depth 2 has a registered consolidation key. A valid depth-12 witness
@@ -2291,8 +2303,9 @@ mod tests {
             .expect("decompress pool5_consolidate_d2.wprg.gz");
 
         let sk = [0x17u8; 32];
-        let guard = [0x28u8; 32];
-        let owner = pool5_owner_root(&pool5_pk_prf(&sk), &guard);
+        let pk_prf = pool5_pk_prf(&sk);
+        let out_guard = [0x99u8; 32];
+        let out_owner = pool5_owner_root(&pk_prf, &out_guard);
         let asset_a = [0xA1u8; 32];
         let asset_b = [0xB2u8; 32];
         let scope = pool5_scope(&[0x77; 32], &[0x88; 32], &[0x99; 32]);
@@ -2300,13 +2313,20 @@ mod tests {
         let mut tree = SparsePool5Tree::new(2).unwrap();
         let amounts = [100u64, 250, 50, 700, 125];
         let mut notes = Vec::new();
+        let mut guards = Vec::new();
         let mut idxs = Vec::new();
         for (i, &amt) in amounts.iter().enumerate() {
-            let n = DrgPool5Note::standard(asset_a, amt, owner, [0x10 + i as u8; 24]);
+            // Distinct diversified guardian roots per input note!
+            let g = [0x28u8 + i as u8; 32];
+            let own = pool5_owner_root(&pk_prf, &g);
+            let n = DrgPool5Note::standard(asset_a, amt, own, [0x10 + i as u8; 24]);
             let (idx, _) = tree.insert(n.commitment()).unwrap();
             notes.push(n);
+            guards.push(g);
             idxs.push(idx);
         }
+        let guard = guards[0];
+        let owner = pool5_owner_root(&pk_prf, &guard);
         let foreign_note = DrgPool5Note::standard(asset_b, 999, owner, [0xEE; 24]);
         let (foreign_idx, root) = tree.insert(foreign_note.commitment()).unwrap();
 
@@ -2315,12 +2335,13 @@ mod tests {
                 let (path, _) = tree.opening(idxs[i]).unwrap();
                 Pool5ConsolidateInput {
                     active: true,
+                    guardian_policy_root: guards[i],
                     note: notes[i],
                     leaf_idx: u64::from(idxs[i]),
                     path,
                 }
             } else {
-                Pool5ConsolidateInput::dummy(2, owner, [0x90 + i as u8; 24])
+                Pool5ConsolidateInput::dummy(2, out_owner, [0x90 + i as u8; 24])
             }
         });
 
@@ -2330,7 +2351,7 @@ mod tests {
             pool_scope: scope,
             tx_asset_id: asset_a,
             sk_spend: sk,
-            guardian_policy_root: guard,
+            out_guardian_policy_root: out_guard,
             inputs: inputs.clone(),
             out_salt: [0xF1; 24],
             binding: [0xCC; 32],
@@ -2338,7 +2359,7 @@ mod tests {
         let (stmt, out_note, trace) = synthesize_pool5_consolidate_witness(&wit).unwrap();
         assert_eq!(out_note.amount, 1_225);
         assert_eq!(out_note.asset_id, asset_a);
-        assert_eq!(out_note.owner_root, owner);
+        assert_eq!(out_note.owner_root, out_owner);
         assert_eq!(stmt.cm_out, out_note.commitment());
         // Dummy slots 5..8 must emit all-zero nullifiers without burning any real nullifier!
         for k in 0..5 {
@@ -2348,7 +2369,7 @@ mod tests {
             assert_eq!(stmt.nfs[k], [0u8; 32]);
         }
         let rows = check_wprg_v1_all_rows_sat(&wprg, &trace);
-        assert_eq!(rows, 12_361);
+        assert_eq!(rows, 14_961);
 
         // Negative tooth C2: duplicate active note in slots 0 & 1 rejected by builder AND Lean WPRG!
         let mut dup_inputs = inputs.clone();
@@ -2383,8 +2404,8 @@ mod tests {
         );
         // Also verify mutating app_tag word in an active slot directly violates Lean WPRG rows!
         let mut forged_app_trace = trace.clone();
-        // Offset of slot 0 appTag: 48 pub + 12 (sk,guard,asset) + 650 (pk,own sponges) + 6 (en,asset,amt) = 716
-        forged_app_trace[716] ^= 1;
+        // Offset of slot 0 appTag: 48 pub + 8 (sk,asset) + 325 (pk sponge) + 10 (en,guard,asset,amt) = 391
+        forged_app_trace[391] ^= 1;
         assert!(
             std::panic::catch_unwind(|| check_wprg_v1_all_rows_sat(&wprg, &forged_app_trace)).is_err(),
             "Lean Pool5Consolidate WPRG must reject active input with non-zero app_tag"
@@ -2395,6 +2416,7 @@ mod tests {
         let (foreign_path, _) = tree.opening(foreign_idx).unwrap();
         cross_inputs[5] = Pool5ConsolidateInput {
             active: true,
+            guardian_policy_root: guard,
             note: foreign_note,
             leaf_idx: u64::from(foreign_idx),
             path: foreign_path,
@@ -2420,12 +2442,14 @@ mod tests {
             core::array::from_fn(|k| Pool5ConsolidateInput::dummy(2, owner, [k as u8; 24]));
         ov_inputs[0] = Pool5ConsolidateInput {
             active: true,
+            guardian_policy_root: guard,
             note: n_max,
             leaf_idx: u64::from(i0),
             path: p0,
         };
         ov_inputs[1] = Pool5ConsolidateInput {
             active: true,
+            guardian_policy_root: guard,
             note: n_one,
             leaf_idx: u64::from(i1),
             path: p1,

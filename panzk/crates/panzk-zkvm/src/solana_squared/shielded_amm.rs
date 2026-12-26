@@ -76,10 +76,11 @@ use super::flow_keeper::{FlowClear, KeeperFillCap};
 pub use super::flow_settle::l1_flow_key;
 use super::flow_settle::{self, Settled, Terms};
 use super::routed_nullifiers::{self, Block, Refusal, RoutedArchive, RoutedParams, RoutedVerifier, SpendTx, closing, cover};
-use super::shielded_note::{LADDER_DEPTH, LADDER_LEVELS, NEAR, SPREAD, TERMS_TAG, exit_binding, exit_notes, flow_order_binding_of, flow_settle_binding, intent_notes, pay_binding, renew_binding, renew_notes, swap_binding};
+use super::shielded_note::{LADDER_DEPTH, LADDER_LEVELS, NEAR, SPREAD, TERMS_TAG, consolidate_binding, exit_binding, exit_notes, flow_order_binding_of, flow_settle_binding, intent_notes, pay_binding, renew_binding, renew_notes, swap_binding};
 pub use super::shielded_note::{
-    CIRCUITS, CLEAR_KEY_SBF, FLOW_KEY_SBF, Hash, NoteRecord, Offer, Owned, Rate, SPEND_KEY_SBF, ShieldedKey, Spending, WayOut, bytes, note_asset, owner_of, pay_to, receive, scope, shield_salt, words,
+    CIRCUITS, CLEAR_KEY_SBF, CONSOLIDATE_CIRCUIT, ConsolidateInput, ConsolidateJob, Consolidating, FLOW_KEY_SBF, Hash, NoteRecord, Offer, Owned, Rate, SPEND_KEY_SBF, SecondInput, ShieldedKey, Spending, WayOut, bytes, note_asset, owner_of, pay_to, receive, scope, shield_salt, words,
 };
+pub use super::shielded_consolidate::{Consolidation, consolidate_circuit};
 pub use super::shielded_spend::{Proven, Spend, l1_spend_key, spend_circuit, tier};
 use super::step::{LIMIT, Ledger, Root, short, tx_of, wide};
 use super::tape::Tape;
@@ -1023,6 +1024,8 @@ pub enum Op {
     Pay { spend: Box<Spend>, out: u64, salt: Root, opening: Opening },
     /// A note into others of this account. Nothing moves.
     Renew { spend: Box<Spend>, salt: Root },
+    /// Merge 2 to 8 notes of the same asset into 1 fresh standard note of this account (`Pool5Consolidate`). Nothing moves.
+    Consolidate { consolidation: Box<Consolidation>, salt: Root },
 }
 
 /// A leg of a shielded account.
@@ -1195,6 +1198,25 @@ impl Op {
                 view.add(spend.made)?;
                 [0, 0]
             }
+            Op::Consolidate { consolidation, salt } => {
+                if key.on_l1() {
+                    return Err("L1 shielded legs do not yet support 8-to-1 consolidation".into());
+                }
+                if !(Opening { exits: vec![], keys: vec![short(&st.key)] }).opens(&st.tx, salt) {
+                    return Err("the transaction does something else".into());
+                }
+                if !view.anchors.contains(&consolidation.anchor) {
+                    return Err("a consolidation under a root the account does not keep".into());
+                }
+                let nfs = consolidation.active_nullifiers();
+                if nfs.len() < 2 {
+                    return Err("a consolidation must merge at least two notes".into());
+                }
+                consolidation.check(scope, &consolidate_binding(scope), profile)?;
+                view.spend(&nfs, routed)?;
+                view.add([consolidation.out_cm])?;
+                [0, 0]
+            }
         };
         view.close();
         Ok(moved)
@@ -1333,8 +1355,8 @@ impl ShieldedLeg {
                     proofs.push(slab(proof, FLOW_KEY_SBF, &pub_words)?);
                 }
             }
-            Op::Bought(_) | Op::Pay { .. } => {
-                return Err("the orders of a private child, or a payment to a market, which L1 does not follow".into());
+            Op::Bought(_) | Op::Pay { .. } | Op::Consolidate { .. } => {
+                return Err("the orders of a private child, a payment to a market, or consolidation, which L1 does not follow".into());
             }
         }
         let (account, active) = self.before.l1_image();
@@ -1551,6 +1573,7 @@ impl Shielded {
             Op::Flow(f) => (f.nullifiers(), f.made()),
             Op::Bought(buys) => (vec![], buys.iter().map(|(b, paid)| b.note(*paid).commitment()).collect()),
             Op::Exit { spend, .. } | Op::Pay { spend, .. } | Op::Renew { spend, .. } => (spend.nullifiers.to_vec(), spend.made.to_vec()),
+            Op::Consolidate { consolidation, .. } => (consolidation.active_nullifiers(), vec![consolidation.out_cm]),
         };
         self.took(&nfs, routed, cms, slot)
     }
@@ -1688,6 +1711,40 @@ impl Shielded {
         self.made(Op::Renew { spend: Box::new(spend), salt }, &nfs, [0, 0], slot)
     }
 
+    /// Consolidate `2..=8` owned notes into one fresh standard note under `(out_guard, out_salt)`, at `slot`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn consolidate(
+        &self,
+        owned_notes: &[&Owned],
+        out_guard: Hash,
+        out_salt: [u8; 24],
+        salt: Root,
+        slot: u64,
+        profile: BinZkProfile,
+        seed: [u8; 32],
+    ) -> Result<Made, String> {
+        if self.key.on_l1() {
+            return Err("L1 shielded legs do not yet support 8-to-1 consolidation".into());
+        }
+        let pairs: Vec<(&Owned, u32)> = owned_notes
+            .iter()
+            .map(|&o| self.find(&o.note.commitment()).map(|at| (o, at)).ok_or("no such note"))
+            .collect::<Result<_, _>>()?;
+        let c = Consolidating::new(self.scope(), consolidate_binding(&self.scope()), &pairs, &self.tree, out_guard, out_salt)
+            .ok_or("invalid consolidation inputs")?;
+        let consolidation = c.prove(profile, seed)?;
+        self.consolidated(consolidation, salt, slot)
+    }
+
+    /// The `8-to-1` consolidation that the owner proved as `consolidation`, elsewhere, at `slot`.
+    pub fn consolidated(&self, consolidation: Consolidation, salt: Root, slot: u64) -> Result<Made, String> {
+        let nfs = consolidation.active_nullifiers();
+        if nfs.len() < 2 {
+            return Err("a consolidation must merge at least two notes".into());
+        }
+        self.made(Op::Consolidate { consolidation: Box::new(consolidation), salt }, &nfs, [0, 0], slot)
+    }
+
     /// Spend `owned` to the address `to` above, in the transaction of this account alone with the salt `salt`, at `slot`.
     #[allow(clippy::too_many_arguments)]
     pub fn exit(
@@ -1798,12 +1855,27 @@ impl Leaving {
     /// Prove `s`, a spend bound to `to` ([`Shielded::leaving`]), at `tier`. Made by the note's owner, who keeps its key.
     pub fn prove(s: &Spending, to: &Hash, tier: SolanaSecurityTier, seed: [u8; 32]) -> Result<Self, String> {
         let made = s.made.map(|n| n.commitment());
-        let mut rng = XofRng::bound(seed, b"solana-squared/shielded-leave/v1", &[&s.binding, &s.root, made.as_flattened()], &[&words(&s.owned.key)]);
+        let w0 = words(&s.owned.key);
+        let w1 = s.second.as_ref().map(|sec| words(&sec.owned.key));
+        let mut rng = match &w1 {
+            None => XofRng::bound(seed, b"solana-squared/shielded-leave/v1", &[&s.binding, &s.root, made.as_flattened()], &[&w0]),
+            Some(w1) => XofRng::bound(seed, b"solana-squared/shielded-leave/v1", &[&s.binding, &s.root, made.as_flattened()], &[&w0, w1]),
+        };
         let mut fresh = || bytes(&std::array::from_fn(|_| rng.next_u64()));
-        // The second input is of nothing.
         let (key, guard) = (fresh(), fresh());
         let dummy = DrgPool5Note::standard(s.owned.note.asset_id, 0, owner_of(&key, &guard), fresh()[..24].try_into().expect("24 bytes"));
         let empty = QuadStep { position: 0, siblings: [[0; 32]; 3] };
+        let in1 = match &s.second {
+            Some(sec) => Pool5InputWitness {
+                note: sec.owned.note,
+                is_dummy: false,
+                leaf_idx: sec.at.into(),
+                sk_spend: sec.owned.key,
+                guardian_policy_root: sec.owned.guard,
+                path: sec.path.clone(),
+            },
+            None => Pool5InputWitness { note: dummy, is_dummy: true, leaf_idx: 0, sk_spend: key, guardian_policy_root: guard, path: vec![empty; POOL5_QUAD_DEPTH] },
+        };
         let w = Pool5SpendWitness {
             depth: POOL5_QUAD_DEPTH,
             pool_root: s.root,
@@ -1813,7 +1885,7 @@ impl Leaving {
                 Pool5InputWitness {
                     note: s.owned.note, is_dummy: false, leaf_idx: s.at.into(), sk_spend: s.owned.key, guardian_policy_root: s.owned.guard, path: s.path.clone(),
                 },
-                Pool5InputWitness { note: dummy, is_dummy: true, leaf_idx: 0, sk_spend: key, guardian_policy_root: guard, path: vec![empty; POOL5_QUAD_DEPTH] },
+                in1,
             ],
             out_notes: s.made,
             pub_out: s.out,
@@ -1846,6 +1918,9 @@ pub fn proof_bytes(op: &Op) -> BTreeMap<&'static str, usize> {
         }
         Op::Exit { spend, .. } | Op::Pay { spend, .. } | Op::Renew { spend, .. } => {
             m.insert("spends", spend.proof.byte_len());
+        }
+        Op::Consolidate { consolidation, .. } => {
+            m.insert("consolidation", consolidation.proof.byte_len());
         }
         Op::Flow(f) => {
             m.insert("spends", f.orders.iter().map(|o| o.spend.proof.byte_len()).sum());
@@ -2223,7 +2298,7 @@ mod tests {
         let tx = match &m.leg.op {
             Op::Shield { notes, nonce, opening } => tx_of(&shield_salt(notes, *nonce), &opening.exits, opening.keys.iter().copied()),
             Op::Exit { to, lamports, salt, .. } => tx_of(salt, &[Crossing::value(*to, *lamports)], [NOTES].into_iter()),
-            Op::Renew { salt, .. } => tx_of(salt, &[], [NOTES].into_iter()),
+            Op::Renew { salt, .. } | Op::Consolidate { salt, .. } => tx_of(salt, &[], [NOTES].into_iter()),
             _ => [6; 4],
         };
         let deltas = vec![Delta { asset: NATIVE, delta: m.moved[0] }, Delta { asset: 7, delta: m.moved[1] }];
@@ -2758,5 +2833,46 @@ mod tests {
         // Balanced match (no pool order) and imbalanced match (residual crossed against CPMM pool).
         run_case(2, 2, false);
         run_case(3, 2, true);
+    }
+
+    /// An `8-to-1` `Op::Consolidate` leg merges 3 diversified notes (distinct guardian roots, shared spend key)
+    /// into 1 fresh standard note with zero balance leaving the pool, rejects tampered output commitments,
+    /// and rejects double-spending any of the 3 burned nullifiers.
+    #[test]
+    fn consolidate_leg_merges_diversified_notes_and_rejects_replay() {
+        let profile = BinZkProfile::Everyday80;
+        let key = ShieldedKey { asset: 7, pool: wide(&[4, 4, 4, 4]), slack: [1 << 12; 2], floor: 1_000, epoch_slots: 4, out: None };
+        let sk = [0x44; 32];
+        let mk = |amount: u64, g: u8, s: u8| {
+            let guard = [g; 32];
+            Owned {
+                note: DrgPool5Note::standard(note_asset(NATIVE), amount, owner_of(&sk, &guard), [s; 24]),
+                key: sk,
+                guard,
+            }
+        };
+        let owned = [mk(300_000, 0x11, 1), mk(450_000, 0x22, 2), mk(250_000, 0x33, 3)];
+        let s = Shielded::new(key, INST, NOTES, 9)
+            .shield(owned.iter().map(|o| o.note).collect(), 0, Opening { exits: vec![], keys: vec![NOTES] }, 9)
+            .unwrap()
+            .after;
+        let out_guard = [0x99; 32];
+        let out_salt = [0xAA; 24];
+        let salt = [7, 8, 9, 10];
+        let made = s.consolidate(&[&owned[0], &owned[1], &owned[2]], out_guard, out_salt, salt, 10, profile, [0x55; 32]).unwrap();
+        assert_eq!(made.moved, [0, 0]);
+        let st = state(&made, s.commitment(), 10);
+        made.leg.verify(&INST, &st, &Book::default(), profile).unwrap();
+
+        let expected_out = DrgPool5Note::standard(note_asset(NATIVE), 1_000_000, owner_of(&sk, &out_guard), out_salt);
+        assert!(made.after.find(&expected_out.commitment()).is_some());
+        let Op::Consolidate { consolidation, salt: c_salt } = &made.leg.op else { panic!("expected Op::Consolidate") };
+        let mut tampered = (**consolidation).clone();
+        tampered.out_cm[0] ^= 1;
+        let mut bad_leg = made.leg.clone();
+        bad_leg.op = Op::Consolidate { consolidation: Box::new(tampered), salt: *c_salt };
+        assert!(bad_leg.verify(&INST, &st, &Book::default(), profile).is_err());
+
+        assert!(made.after.consolidated((**consolidation).clone(), [11, 12, 13, 14], 11).is_err());
     }
 }

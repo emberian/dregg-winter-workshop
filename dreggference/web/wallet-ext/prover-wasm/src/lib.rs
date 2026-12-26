@@ -21,6 +21,9 @@ pub mod shielded_note;
 #[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/shielded_spend.rs"]
 #[allow(dead_code)]
 pub mod shielded_spend;
+#[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/shielded_consolidate.rs"]
+#[allow(dead_code)]
+pub mod shielded_consolidate;
 
 /// What a market of claims comes to, as a function of the states of ledgers and chains.
 #[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/market_rule.rs"]
@@ -90,8 +93,9 @@ use credentials::{
     no_grants, present, trees,
 };
 use partition_key::ClaimJob;
-use shielded_note::{Hash, Job, wide_circuit};
+use shielded_note::{ConsolidateJob, Hash, Job, wide_circuit};
 use shielded_spend::{l1_spend_key, spend_circuit};
+use shielded_consolidate::consolidate_circuit;
 use uniform_blind_vc::{IssuerFreshnessPolicy, UniformBlindVcCircuit, VerificationPolicy};
 
 /// The seed of one of the engine's proofs. The randomness came with the job, from the browser: this module has no source of its own.
@@ -119,6 +123,12 @@ pub fn prove(job: &[u8]) -> Result<Vec<u8>, String> {
         Some(GatedSpend::TAG) => prove_gated(GatedSpend::from_bytes(job).map_err(bad)?),
         Some(ClaimJob::TAG) => prove_claims(ClaimJob::from_bytes(job).ok_or("Not a job this prover knows.")?),
         Some(HeldNotes::TAG) => prove_held(HeldNotes::from_bytes(job).map_err(bad)?),
+        Some(ConsolidateJob::TAG) => {
+            let mut job = ConsolidateJob::from_bytes(job).ok_or("Not a consolidation to prove.")?;
+            let proved = prove_consolidate(&job);
+            wipe_consolidate(&mut job);
+            proved
+        }
         _ => {
             let mut job = Job::from_bytes(job).ok_or("Not a spend to prove.")?;
             let proved = prove_spend(&job);
@@ -131,6 +141,26 @@ pub fn prove(job: &[u8]) -> Result<Vec<u8>, String> {
 fn wipe(job: &mut Job) {
     job.seed.zeroize();
     job.spending.owned.key.zeroize();
+    if let Some(sec) = &mut job.spending.second {
+        sec.owned.key.zeroize();
+    }
+}
+
+fn wipe_consolidate(job: &mut ConsolidateJob) {
+    job.seed.zeroize();
+    job.consolidating.sk_spend.zeroize();
+}
+
+fn prove_consolidate(job: &ConsolidateJob) -> Result<Vec<u8>, String> {
+    if *consolidate_circuit().digest50() != job.circuit {
+        return Err("The account's notes are consolidated by another circuit than this prover's.".into());
+    }
+    let c = &job.consolidating;
+    let proved = c.prove(job.profile, job.seed).and_then(|p| {
+        p.check(&c.scope, &c.binding, job.profile)?;
+        Ok(p.to_bytes())
+    });
+    proved.map_err(|e| format!("The consolidation was not proved: {e}"))
 }
 
 fn forget(c: &mut Credential) {

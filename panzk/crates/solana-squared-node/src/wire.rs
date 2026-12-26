@@ -43,7 +43,7 @@ use panzk_zkvm::solana_squared::operator;
 use panzk_zkvm::solana_squared::private_l3::{Hidden, Pays, PrivateLeg};
 use panzk_zkvm::solana_squared::routed_nullifiers::{spend_from_bytes, spend_to_bytes};
 use panzk_zkvm::solana_squared::shielded_amm::{
-    Buy, FlowBatch, Op as ShieldedOp, Opening as TxOpening, Proven, Routed, SLOTS, ShieldedKey, ShieldedLeg, Spend, Swap as ShieldedSwap, View as ShieldedView, WayOut,
+    Buy, Consolidation, FlowBatch, Op as ShieldedOp, Opening as TxOpening, Proven, Routed, SLOTS, ShieldedKey, ShieldedLeg, Spend, Swap as ShieldedSwap, View as ShieldedView, WayOut,
 };
 use panzk_zkvm::solana_squared::step::stuck::StuckProof;
 use panzk_zkvm::solana_squared::step::child::{ChildLeg, Code, Settles};
@@ -1201,6 +1201,11 @@ pub fn write_claim_proof(w: &mut BinWriter, p: &Proof) -> Result<(), String> {
                     w.bytes(&spend.to_bytes());
                     w.root(salt);
                 }
+                ShieldedOp::Consolidate { consolidation, salt } => {
+                    w.u8(8);
+                    w.bytes(&consolidation.to_bytes());
+                    w.root(salt);
+                }
             }
         }
         Proof::PrivateStep(pl) => {
@@ -1797,6 +1802,7 @@ pub fn read_claim_proof(r: &mut BinReader<'_>) -> Option<Proof> {
                 }
                 6 => ShieldedOp::Flow(Box::new(FlowBatch::from_bytes(r.slice(64 << 20)?)?)),
                 4 => ShieldedOp::Renew { spend: Box::new(Spend::from_bytes(r.slice(8 << 20)?)?), salt: r.root()? },
+                8 => ShieldedOp::Consolidate { consolidation: Box::new(Consolidation::from_bytes(r.slice(16 << 20)?)?), salt: r.root()? },
                 _ => return None,
             };
             Proof::Shielded(Box::new(ShieldedLeg { key, before, op, routed }))
@@ -2168,6 +2174,11 @@ pub enum MempoolAction {
         /// With it the new note is clean before a gated pool.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         admission_hex: Option<String>,
+    },
+    /// Merge 2 to 8 fragmented shielded notes of the same asset into 1 fresh standard note (`Pool5Consolidate`).
+    ShieldedConsolidate {
+        consolidation_wire_hex: String,
+        kept: ShieldedRecordWire,
     },
     /// Settle a `PrivateL3` confidential sBPF v3 child ledger batch into its parent account.
     PrivateL3Settle {

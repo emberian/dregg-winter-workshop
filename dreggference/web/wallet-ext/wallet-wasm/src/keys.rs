@@ -254,6 +254,12 @@ impl Keys {
                 crate::leave_job(job);
                 Ok(public.write())
             }
+            Signs::Consolidate(plan) => {
+                let made = plan.job(self.notes.secret(b"consolidate-proof", &[random, shown]));
+                let (job, public) = made.ok_or("The ledger's proofs have parameters this wallet does not know.")?;
+                crate::leave_job(job);
+                Ok(public.write())
+            }
             Signs::Claims(plan) => {
                 let signatures = plan.digests().iter().map(|d| self.ed.sign(d).to_bytes()).collect();
                 let made = plan.job(self.notes.secret(b"claims", &[random, shown]), signatures);

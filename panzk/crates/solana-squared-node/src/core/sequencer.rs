@@ -98,6 +98,7 @@ fn desks(a: &MempoolAction) -> bool {
             | MempoolAction::SealedGgEnvelope { .. }
             | MempoolAction::ShieldedExit { .. }
             | MempoolAction::ShieldedRenew { .. }
+            | MempoolAction::ShieldedConsolidate { .. }
             | MempoolAction::Market { .. }
             | MempoolAction::Door { .. }
     )
@@ -1148,10 +1149,10 @@ impl Sequencer {
                 return Err("an envelope under a ticket that is not of this network, or that was used".into());
             }
         }
-        match (&action, spends(&action)) {
+        match (&action, crate::book::spent_nullifiers(&action)) {
             (MempoolAction::FlowCurveOrder { .. } | MempoolAction::FissionOrder { .. }, _) => self.put_window(c, |_| true)?,
             // Its owner spends the note of an intent that waits. The batch names the intent, and so takes it out of the window.
-            (_, Some(nfs)) => self.put_window(c, |a| spends(a).is_some_and(|x| x.iter().any(|n| nfs.contains(n))))?,
+            (_, nfs) if !nfs.is_empty() => self.put_window(c, |a| spends(a).is_some_and(|x| x.iter().any(|n| nfs.contains(n))))?,
             _ => {}
         }
         let draft = self.draft.as_mut().ok_or("no draft")?;

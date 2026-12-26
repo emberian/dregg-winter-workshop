@@ -171,6 +171,43 @@ struct Loaded {
 
 static LOADED: [std::sync::OnceLock<Loaded>; 8] = [const { std::sync::OnceLock::new() }; 8];
 
+struct OffchainBanked {
+    slbc: Vec<u8>,
+    map: BankMap,
+}
+
+static CONSOLIDATE_LOADED: [std::sync::OnceLock<OffchainBanked>; 2] =
+    [const { std::sync::OnceLock::new() }; 2];
+
+fn loaded_consolidate(depth: usize) -> Option<&'static OffchainBanked> {
+    let (slot, art) = match depth {
+        2 => (0, artifact!("pool5_consolidate_banked_d2", 450_000)),
+        12 => (1, artifact!("pool5_consolidate_banked_d12", 850_000)),
+        _ => return None,
+    };
+    Some(CONSOLIDATE_LOADED[slot].get_or_init(|| {
+        let slbc = crate::pool5_joinsplit::inflate_gz(art.slbc_gz, art.raw_len);
+        let map = BankMap::parse(art.bmap).expect("Lean-emitted consolidate bank map");
+        assert_eq!(
+            u32::from_le_bytes(slbc[8..12].try_into().unwrap()) as usize,
+            map.banked_words(),
+            "consolidate bank map and SLBC agree on the banked trace length"
+        );
+        OffchainBanked { slbc, map }
+    }))
+}
+
+/// Raw `SLBC` v2 bytes of Lean `PoolBanked.pool5ConsolidateBanked depth` (`depth` in `{2, 12}`),
+/// for host / WASM `dsig-slab` proving and verification.
+pub fn pool5_consolidate_banked_slbc(depth: usize) -> Option<&'static [u8]> {
+    loaded_consolidate(depth).map(|l| l.slbc.as_slice())
+}
+
+/// Lean-emitted bank map of `PoolBanked.pool5ConsolidateBanked depth` (`depth` in `{2, 12}`).
+pub fn pool5_consolidate_bank_map(depth: usize) -> Option<&'static BankMap> {
+    loaded_consolidate(depth).map(|l| &l.map)
+}
+
 fn loaded(circuit: BankedCircuit, depth: usize) -> Option<&'static Loaded> {
     let slot = circuit.slot(depth)?;
     let art = circuit.artifact(depth)?;
@@ -323,6 +360,19 @@ mod tests {
                 eprintln!("{c:?} d={d}: key {} B, calls {}, words {} -> {}, digest {hex}",
                     vk.len(), map.bases.len(), map.flat_words, map.banked_words());
             }
+        }
+    }
+
+    #[test]
+    fn consolidate_banked_map_matches_slbc() {
+        for d in [2, 12] {
+            let slbc = pool5_consolidate_banked_slbc(d).expect("consolidate SLBC");
+            let map = pool5_consolidate_bank_map(d).expect("consolidate bmap");
+            assert_eq!(map.flat_words, crate::pool5::pool5_consolidate_words(d));
+            let pub_end = map.bases.first().copied().unwrap_or(map.flat_words);
+            assert!(pub_end >= crate::pool5::POOL5_CONSOLIDATE_PUB_WORDS);
+            assert!((0..pub_end).all(|i| map.pos(i) == i));
+            assert!(slbc.starts_with(b"SLBC"));
         }
     }
 }

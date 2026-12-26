@@ -744,7 +744,8 @@ fn a_spend_that_does_not_add_up_is_refused_before_it_is_proved() {
     me();
     let of = shielded();
     for (at, v, why) in [
-        ("/shieldedSwap/least", json!("0"), "without a limit"), ("/shieldedSwap/amount", json!("0"), "an offer of nothing"), ("/shieldedSwap/amount", json!("5000000001"), "no unspent note"),
+        ("/shieldedSwap/least", json!("0"), "without a limit"), ("/shieldedSwap/amount", json!("0"), "an offer of nothing"), ("/shieldedSwap/amount", json!("10000000001"), "no unspent note"),
+        ("/shieldedSwap/amount", json!("8000000001"), "consolidate up to 8 notes first"),
         ("/shieldedSwap/of/leaves/7", json!(hex(&[9; 32])), "comes back"), ("/shieldedSwap/of/records", json!([]), "no unspent note"), ("/shieldedSwap/of/asset", json!("0"), "lamports for lamports"),
         ("/shieldedSwap/to", json!("01"), "Not a payment address"),
     ] {
@@ -774,6 +775,76 @@ fn a_spend_that_does_not_add_up_is_refused_before_it_is_proved() {
     let mut elsewhere = swap(&of);
     elsewhere["shieldedSwap"]["of"]["account"] = json!(hex(&[0xc6; 32]));
     assert!(sign(&elsewhere, &shown).is_err());
+}
+
+#[test]
+fn two_input_spend_and_eight_to_one_consolidate_end_to_end() {
+    use solana2_prover::shielded_consolidate::Consolidation;
+    use solana2_prover::shielded_note::consolidate_binding;
+    use solana2_prover::shielded_spend::Spend;
+    me();
+
+    // 1. Two 0.3 SOL notes at distinct diversified addresses -> spend 0.5 SOL via 2-input Pool5Spend.
+    let a1 = ask1("address", json!({ "nonce": "11" })).unwrap()["address"].clone();
+    let a2 = ask1("address", json!({ "nonce": "12" })).unwrap()["address"].clone();
+    let r1 = ask1("pay", json!({ "address": a1, "note": { "asset": "0", "amount": "300000000" }, "random": hex(&[61; 32]) })).unwrap();
+    let r2 = ask1("pay", json!({ "address": a2, "note": { "asset": "0", "amount": "300000000" }, "random": hex(&[62; 32]) })).unwrap();
+    let mut of = shielded();
+    of["leaves"] = json!([hex(&[1; 32]), r1["commitment"], r2["commitment"]]);
+    of["records"] = json!([r1, r2]);
+    let exit_req = json!({ "shieldedExit": { "of": of, "to": hex(&[0xab; 32]), "lamports": "490000000", "fee": "10000000" } });
+    let r = review(&exit_req);
+    assert_eq!(r["refused"], Value::Null, "{r}");
+    assert!(text_of(&r).contains("two notes of"), "{}", text_of(&r));
+    let s = sign(&exit_req, &r["shown"]).unwrap();
+    assert!(s["secondNullifier"].is_string(), "{s}");
+    let job_bytes = take_job().expect("2-input job");
+    let job = Job::from_bytes(&job_bytes).unwrap();
+    assert!(job.spending.second.is_some());
+    let proved = Spend::from_bytes(&solana2_prover::prove(&job_bytes).unwrap()).unwrap();
+    assert_eq!(hex(&proved.nullifiers[0]), s["nullifier"].as_str().unwrap());
+    assert_eq!(hex(&proved.nullifiers[1]), s["secondNullifier"].as_str().unwrap());
+    proved.check(&job.spending.scope, 500_000_000, &job.spending.binding, job.profile).unwrap();
+
+    // 2. Four 0.1 SOL dust notes across distinct diversified addresses -> 0.35 SOL exit advises consolidate,
+    //    then 8-to-1 ShieldedConsolidate merges all 4 into 1 fresh 0.4 SOL note!
+    let mut dust_records = Vec::new();
+    let mut dust_leaves = vec![json!(hex(&[2; 32]))];
+    for i in 0..4u8 {
+        let addr = ask1("address", json!({ "nonce": (20 + i).to_string() })).unwrap()["address"].clone();
+        let rec = ask1("pay", json!({ "address": addr, "note": { "asset": "0", "amount": "100000000" }, "random": hex(&[70 + i; 32]) })).unwrap();
+        dust_leaves.push(rec["commitment"].clone());
+        dust_records.push(rec);
+    }
+    of["leaves"] = Value::Array(dust_leaves);
+    of["records"] = Value::Array(dust_records);
+    let too_fragmented = json!({ "shieldedExit": { "of": of, "to": hex(&[0xab; 32]), "lamports": "340000000", "fee": "10000000" } });
+    assert!(review(&too_fragmented)["refused"].as_str().unwrap().contains("consolidate up to 8 notes first"));
+
+    let cons_req = json!({ "shieldedConsolidate": { "of": of, "asset": "0" } });
+    let cr = review(&cons_req);
+    assert_eq!(cr["refused"], Value::Null, "{cr}");
+    assert!(text_of(&cr).contains("4 notes totaling 0.4 SOL"), "{}", text_of(&cr));
+    let cs = sign(&cons_req, &cr["shown"]).unwrap();
+    assert_eq!(cs["count"], json!(4));
+    assert_eq!(cs["amount"], json!("400000000"));
+    let cjob = take_job().expect("consolidate job");
+    let proof_bytes = solana2_prover::prove(&cjob).unwrap();
+    let cons = Consolidation::from_bytes(&proof_bytes).unwrap();
+    assert_eq!(cons.active_nullifiers().len(), 4);
+    assert_eq!(hex(&cons.out_cm), cs["kept"]["commitment"].as_str().unwrap());
+    let at = scope(&short(&[10; 32]), &short(&[0xc5; 32]));
+    cons.check(&at, &consolidate_binding(&at), dsig_binfield::BinZkProfile::Everyday80).unwrap();
+
+    // Scanning the newly consolidated note yields one 0.4 SOL holding!
+    let mut after = of.clone();
+    after["leaves"].as_array_mut().unwrap().push(cs["kept"]["commitment"].clone());
+    after["records"].as_array_mut().unwrap().push(cs["kept"].clone());
+    after["spent"].as_array_mut().unwrap().extend(cs["nullifiers"].as_array().unwrap().iter().cloned());
+    let held = ask1("holdings", json!({ "of": after, "pins": pins() })).unwrap();
+    let unspent: Vec<_> = held.as_array().unwrap().iter().filter(|h| !h["spent"].as_bool().unwrap()).collect();
+    assert_eq!(unspent.len(), 1);
+    assert_eq!(unspent[0]["amount"], json!("400000000"));
 }
 
 #[test]

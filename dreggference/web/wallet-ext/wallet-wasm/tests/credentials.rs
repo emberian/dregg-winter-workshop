@@ -428,3 +428,33 @@ fn credentials_are_sealed_under_a_key_of_this_wallet() {
     open(&mut [8; 32]);
     assert_ne!(ask(json!("storeKey")).unwrap(), key);
 }
+
+#[test]
+fn two_input_gated_spend_proves_innocence_for_both_inputs() {
+    open(&mut [7; 32]);
+    let mut l = everybody();
+    let (tree, alice) = (l.tree(), l.credential(1, ALICE, 0xA11CE));
+    // Mark the 5 SOL note (leaf 6) bad so the 4 SOL swap must pair 3 SOL (leaf 7) + 2 SOL (leaf 9).
+    let (of, sets) = shielded(&[], &[6]);
+    let req = |sets: &SetLists| {
+        json!({ "shieldedSwap": { "of": of, "sell": false, "amount": "4000000000", "least": "400", "until": "99",
+            "gate": { "policy": l.policy(Some(6)), "credential": alice, "tree": tree, "sets": written(sets) } } })
+    };
+    let request = req(&sets);
+    let text = text_of(&review(&request));
+    assert!(text.contains("two notes of"), "{text}");
+    let (out, told) = proved(&request, 9);
+    let out = parts(&out);
+    let (spend, a) = (Spend::from_bytes(&out[0]).unwrap(), Admission::from_bytes(&out[1]).unwrap());
+    assert_eq!(spend.nullifiers[0], h32(&told["nullifier"]));
+    assert_eq!(spend.nullifiers[1], h32(&told["secondNullifier"]));
+    let p = a.presentation.uniform_blind().expect("uniform blind");
+    let (st, i) = (p.statement, a.innocence.as_ref().expect("innocence"));
+    assert_eq!((i.ownership.nf0, i.ownership.nf1), (spend.nullifiers[0], spend.nullifiers[1]));
+    let (clean, bad) = trees(&sets).unwrap();
+    let roots = solana2_prover::credentials::Sets { clean_root: clean.root(), bad_gap_root: bad.root() };
+    assert_eq!(i.check_held(6, &roots, &i.ownership.pool_scope, &spend.anchor, &st.bus_port_commit, p.profile), Ok(spend.nullifiers[0]));
+
+    let (_, bad_second) = shielded(&[], &[6, 9]);
+    assert!(refused(&req(&bad_second)).contains("in its bad one"));
+}

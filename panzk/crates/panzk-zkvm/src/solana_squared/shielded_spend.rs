@@ -88,11 +88,12 @@ impl Proven {
 
     /// Check it as that program does, by its code.
     pub fn check_l1(&self, (payload, key): (&'static [u8], [u8; 32]), words: &[u64], profile: BinZkProfile) -> Result<(), String> {
+        let Proven::OnL1(raw) = self else { return Err("a proof that the program on Solana does not read".into()) };
         let check = move |p: &Self, words: &[u64]| {
             let p = p.slab(key, words, profile).ok_or("a proof that the program on Solana does not read")?;
             verify_solana_slab_host_min_tier(payload, &p, tier(profile)).map(|_| ()).map_err(|e| format!("the program on Solana refuses it: {e}"))
         };
-        let of = checked::key("slab on Solana", &[&key, &words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>(), &[profile.id()], &self.to_bytes()]);
+        let of = checked::key("slab on Solana", &[&key, &words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>(), &[profile.id()], raw]);
         checked::once(of, || check(self, words), || {
             let (p, words) = (self.clone(), words.to_vec());
             Box::new(move || check(&p, &words))
@@ -167,12 +168,16 @@ impl Spend {
 }
 
 impl Spending {
-    /// What a proof of this spend from `seed` is made with: its randomness, and the second input, which is of nothing: its key,
-    /// its guard and its note.
+    /// What a proof of this spend from `seed` is made with: its randomness, and the dummy second input
+    /// used when `self.second` is `None`: its key, its guard and its note.
     fn made_with(&self, seed: [u8; 32]) -> (XofRng, Hash, Hash, DrgPool5Note) {
         let made = self.made.map(|n| n.commitment());
-        let mut rng =
-            XofRng::bound(seed, b"solana-squared/shielded-spend/v1", &[&self.binding, &self.root, made.as_flattened()], &[&words(&self.owned.key)]);
+        let w0 = words(&self.owned.key);
+        let w1 = self.second.as_ref().map(|sec| words(&sec.owned.key));
+        let mut rng = match &w1 {
+            None => XofRng::bound(seed, b"solana-squared/shielded-spend/v1", &[&self.binding, &self.root, made.as_flattened()], &[&w0]),
+            Some(w1) => XofRng::bound(seed, b"solana-squared/shielded-spend/v1", &[&self.binding, &self.root, made.as_flattened()], &[&w0, w1]),
+        };
         let mut fresh = || bytes(&std::array::from_fn(|_| rng.next_u64()));
         let (key, guard) = (fresh(), fresh());
         let dummy = DrgPool5Note::standard(self.owned.note.asset_id, 0, owner_of(&key, &guard), fresh()[..24].try_into().expect("24 bytes"));
@@ -182,6 +187,9 @@ impl Spending {
     /// The second input of the spend proved from `seed`: its key, its guard and its note. Another proof about the same spend has the
     /// same second nullifier by it (`super::credentials::Innocence`).
     pub fn second_input(&self, seed: [u8; 32]) -> (Hash, Hash, DrgPool5Note) {
+        if let Some(sec) = &self.second {
+            return (sec.owned.key, sec.owned.guard, sec.owned.note);
+        }
         let (_, key, guard, dummy) = self.made_with(seed);
         (key, guard, dummy)
     }
@@ -197,6 +205,17 @@ impl Spending {
         let (owned, asset) = (&self.owned, self.owned.note.asset_id);
         let (mut rng, key, guard, dummy) = self.made_with(seed);
         let empty = QuadStep { position: 0, siblings: [[0; 32]; 3] };
+        let in1 = match &self.second {
+            Some(sec) => Pool5InputWitness {
+                note: sec.owned.note,
+                is_dummy: false,
+                leaf_idx: sec.at.into(),
+                sk_spend: sec.owned.key,
+                guardian_policy_root: sec.owned.guard,
+                path: sec.path.clone(),
+            },
+            None => Pool5InputWitness { note: dummy, is_dummy: true, leaf_idx: 0, sk_spend: key, guardian_policy_root: guard, path: vec![empty; POOL5_QUAD_DEPTH] },
+        };
         let w = Pool5SpendWitness {
             depth: POOL5_QUAD_DEPTH,
             pool_root: self.root,
@@ -206,7 +225,7 @@ impl Spending {
                 Pool5InputWitness {
                     note: owned.note, is_dummy: false, leaf_idx: self.at.into(), sk_spend: owned.key, guardian_policy_root: owned.guard, path: self.path.clone(),
                 },
-                Pool5InputWitness { note: dummy, is_dummy: true, leaf_idx: 0, sk_spend: key, guardian_policy_root: guard, path: vec![empty; POOL5_QUAD_DEPTH] },
+                in1,
             ],
             out_notes: self.made,
             pub_out: self.out,
@@ -222,6 +241,7 @@ impl Spending {
             return Ok(Spend { anchor: self.root, nullifiers: [st.nf0, st.nf1], made: st.cm_out, proof: Proven::OnL1(p.proof_bytes) });
         }
         let trace = bank_map(BankedCircuit::Spend, POOL5_QUAD_DEPTH).and_then(|m| m.bank(&flat)).ok_or("the spend's trace")?;
+        drop(flat);
         laps.lap("the witness in the circuit's form");
         let proof = prove_slab_circuit(spend_circuit(), &st.public_words(), &trace, &self.binding, profile, Destination::Offchain, &mut rng)
             .map_err(|e| format!("a spend: {e:?}"))?;

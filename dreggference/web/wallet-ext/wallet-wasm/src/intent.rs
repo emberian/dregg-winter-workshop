@@ -130,6 +130,8 @@ pub enum Signs {
     Envelope(Box<Envelope>, Digest),
     /// A spend of a shielded note: a proof authorizes it, not a signature.
     Spend(Box<Plan>),
+    /// An `8-to-1` dust consolidation of shielded notes: a proof authorizes it.
+    Consolidate(Box<spend::ConsolidatePlan>),
     /// An update of the wallet's account under its one-time keys.
     Update(Box<Update>),
     /// A name for the wallet's account: a proof takes it, as with a spend.
@@ -149,6 +151,7 @@ impl Signs {
             Signs::Digest { bytes, .. } => <Digest>::try_from(&bytes[..]).unwrap_or_else(|_| digest50(b"solana2-wallet.shown/v1", &[bytes])),
             Signs::Several(l) => digest50(b"solana2-wallet.several/v1", &[l.as_flattened()]),
             Signs::Spend(p) => p.shown(),
+            Signs::Consolidate(p) => p.shown(),
             Signs::Update(u) => u.shown(),
             Signs::Name(_, shown) | Signs::Piece(_, shown) | Signs::Sealed(_, shown) | Signs::Envelope(_, shown) => *shown,
             Signs::Present(p) => p.shown(),
@@ -439,6 +442,7 @@ choice! {
         ShieldedSwap(Box<spend::Swap>),
         ShieldedExit(Box<spend::Exit>),
         ShieldedRenew(Box<spend::Renew>),
+        ShieldedConsolidate(Box<spend::Consolidate>),
         Update(Box<Update>),
         Name(Box<Name>),
         Piece(Box<Handing>),
@@ -916,6 +920,11 @@ fn read(r: &Request, pins: &Pins, me: &Account, notes: &NoteKeys) -> Result<Read
         Request::ShieldedSwap(s) => s.plan(pins, me, notes).map(of_plan),
         Request::ShieldedExit(x) => x.plan(pins, me, notes).map(of_plan),
         Request::ShieldedRenew(x) => x.plan(pins, me, notes).map(of_plan),
+        Request::ShieldedConsolidate(x) => x.plan(pins, me, notes).map(|mut p| Read {
+            title: p.title.into(),
+            effects: std::mem::take(&mut p.effects),
+            signs: Signs::Consolidate(Box::new(p)),
+        }),
         Request::Update(u) => {
             let (title, effects) = u.read(pins, me)?;
             Ok(Read { title: title.into(), effects, signs: Signs::Update(u.clone()) })

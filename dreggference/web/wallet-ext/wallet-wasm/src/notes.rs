@@ -81,6 +81,12 @@ impl NoteKeys {
         self.view.address(&self.view.index(&nonce.to_le_bytes()))
     }
 
+    /// Diversified payment address at `nonce` together with its `guardian_policy_root`.
+    pub fn at_with_guard(&self, nonce: u64) -> (Address, [u8; 32]) {
+        let d = self.view.index(&nonce.to_le_bytes());
+        (self.view.address(&d), self.view.guardian_root(&d))
+    }
+
     pub fn address(&self, nonce: u64) -> Receiving {
         let a = self.at(nonce);
         Receiving { owner_root: Hex(a.owner_root()), address: Bytes(a.0.to_vec()) }

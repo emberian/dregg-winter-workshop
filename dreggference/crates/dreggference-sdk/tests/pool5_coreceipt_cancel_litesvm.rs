@@ -707,6 +707,7 @@ fn run(tier: SolanaSecurityTier) {
     let bad_cons_inputs: [Pool5ConsolidateInput; 8] = core::array::from_fn(|i| match i {
         0 => Pool5ConsolidateInput {
             active: true,
+            guardian_policy_root: maker_desc.guardian_policy_root,
             note: order_note,
             leaf_idx: u64::from(order_idx),
             path: order_path_check.clone(),
@@ -719,7 +720,7 @@ fn run(tier: SolanaSecurityTier) {
         pool_scope,
         tx_asset_id: mint_a.to_bytes(),
         sk_spend: *maker_custody_check.sk_spend(),
-        guardian_policy_root: maker_desc.guardian_policy_root,
+        out_guardian_policy_root: maker_desc.guardian_policy_root,
         inputs: bad_cons_inputs,
         out_salt: [0x59; 24],
         binding: [0xC9; 32],

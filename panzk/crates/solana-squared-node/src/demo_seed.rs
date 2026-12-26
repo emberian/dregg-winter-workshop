@@ -1116,7 +1116,11 @@ impl Seeder {
             ],
             range: (json_u64(&p["range"][0])?, json_u64(&p["range"][1])?),
             association: p["association"].as_u64().map(|d| d as usize),
-            profile: BinZkProfile::Everyday80,
+            profile: match p["profile"].as_str() {
+                Some("everyday80") => BinZkProfile::Everyday80,
+                Some("standard128") | None => crate::doors::PROFILE,
+                Some(other) => return Err(format!("unknown pool credential profile: {other}")),
+            },
         };
 
         let mut cred_tree = QuadMerkleTree::new(UNIFORM_CRED_DEPTH);

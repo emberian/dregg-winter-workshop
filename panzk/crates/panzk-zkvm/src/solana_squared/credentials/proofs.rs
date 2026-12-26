@@ -226,7 +226,7 @@ impl Innocence {
     }
 
     /// [`Self::prove`] with the second input given: for a note that is held and not spent, `spending` is of the note under the
-    /// reader's scope, and the second input is any key, guard and empty note of theirs.
+    /// reader's scope, and the second input is any key, guard and empty note of theirs (ignored when `spending.second` is `Some`).
     pub fn prove_held(
         spending: &Spending, (key, guard, empty): (Hash, Hash, DrgPool5Note), clean: &CleanAssociationTree, bad: &BadDepositGapTree, port: &Hash,
         profile: BinZkProfile, entropy: [u8; 32],
@@ -235,14 +235,32 @@ impl Innocence {
         if bad.depth() != depth {
             return Err("association sets of two depths".into());
         }
-        let cm = owned.note.commitment();
-        let mut rng = XofRng::bound(entropy, b"solana-squared/credential-innocence/v1", &[&spending.binding, &spending.root, port], &[&super::shielded_note::words(&owned.key)]);
+        let total = spending.input_amount().ok_or("spending input amounts overflow")?;
+        let cm0 = owned.note.commitment();
+        let w0 = super::shielded_note::words(&owned.key);
+        let w1 = spending.second.as_ref().map(|sec| super::shielded_note::words(&sec.owned.key));
+        let mut rng = match &w1 {
+            None => XofRng::bound(entropy, b"solana-squared/credential-innocence/v1", &[&spending.binding, &spending.root, port], &[&w0]),
+            Some(w1) => XofRng::bound(entropy, b"solana-squared/credential-innocence/v1", &[&spending.binding, &spending.root, port], &[&w0, w1]),
+        };
         let [salt0, salt1, out_salt, e0, e1]: [Hash; 5] = std::array::from_fn(|_| super::shielded_note::bytes(&std::array::from_fn(|_| rng.next_u64())));
         let nothing = QuadStep { position: 0, siblings: [[0; 32]; 3] };
         let salt24 = |s: &Hash, i: u8| -> [u8; 24] {
             let mut out: [u8; 24] = s[..24].try_into().expect("24 bytes");
             out[0] ^= i;
             out
+        };
+        let in1 = match &spending.second {
+            Some(sec) => Pool5JoinSplitInput {
+                is_dummy: false,
+                sk_spend: sec.owned.key,
+                guardian_policy_root: sec.owned.guard,
+                note: sec.owned.note,
+                leaf_idx: sec.at.into(),
+                path: sec.path.clone(),
+                bus_salt: salt1,
+            },
+            None => Pool5JoinSplitInput { is_dummy: true, sk_spend: key, guardian_policy_root: guard, note: empty, leaf_idx: 0, path: vec![nothing; NOTE_DEPTH], bus_salt: salt1 },
         };
         let w = Pool5JoinSplitWitness {
             depth: NOTE_DEPTH,
@@ -253,10 +271,10 @@ impl Innocence {
                 Pool5JoinSplitInput {
                     is_dummy: false, sk_spend: owned.key, guardian_policy_root: owned.guard, note: owned.note, leaf_idx: spending.at.into(), path: spending.path.clone(), bus_salt: salt0,
                 },
-                Pool5JoinSplitInput { is_dummy: true, sk_spend: key, guardian_policy_root: guard, note: empty, leaf_idx: 0, path: vec![nothing; NOTE_DEPTH], bus_salt: salt1 },
+                in1,
             ],
-            // The same value under the same owner. These notes are of no tree.
-            out_note0: DrgPool5Note::standard(owned.note.asset_id, owned.note.amount, owned.note.owner_root, salt24(&out_salt, 0)),
+            // The same total value under the same owner. These notes are of no tree.
+            out_note0: DrgPool5Note::standard(owned.note.asset_id, total, owned.note.owner_root, salt24(&out_salt, 0)),
             out_note1: DrgPool5Note::standard(owned.note.asset_id, 0, owned.note.owner_root, salt24(&out_salt, 1)),
             relayer_terms: ownership_terms(&spending.scope, port),
         };
@@ -266,29 +284,35 @@ impl Innocence {
         let ownership_proof =
             prove_slab_circuit(ownership_circuit(), &ownership.public_words(), &trace, &[OWNERSHIP, &binding[..]].concat(), profile, Destination::Offchain, &mut rng)
                 .map_err(|e| format!("the ownership proof: {e:?}"))?;
-        let (assoc_leaf_idx, clean_path) = clean.inclusion_proof(spending.at.into(), cm).map_err(|_| "The note is not in the venue's clean set.")?;
-        let (bad_gap_lo, bad_gap_hi, gap_slot_idx, gap_path) = bad.exclusion_proof(spending.at.into()).map_err(|_| "The note is in the venue's bad set.")?;
-        let real = Pool5PoiWitness {
-            depth,
-            pool_scope: spending.scope,
-            bus_schema: POOL5_POI_BUS_SCHEMA_V1,
-            clean_assoc_root: clean.root(),
-            bad_gap_root: bad.root(),
-            mode: PoiMode::Both,
-            is_dummy: false,
-            note_cm: cm,
-            deposit_leaf_idx: spending.at.into(),
-            bus_salt: salt0,
-            assoc_leaf_idx,
-            clean_path,
-            bad_gap_lo,
-            bad_gap_hi,
-            gap_slot_idx,
-            gap_path,
+        let real_poi = |at: u32, cm: Hash, bus_salt: Hash| -> Result<Pool5PoiWitness, String> {
+            let (assoc_leaf_idx, clean_path) = clean.inclusion_proof(at.into(), cm).map_err(|_| "The note is not in the venue's clean set.")?;
+            let (bad_gap_lo, bad_gap_hi, gap_slot_idx, gap_path) = bad.exclusion_proof(at.into()).map_err(|_| "The note is in the venue's bad set.")?;
+            Ok(Pool5PoiWitness {
+                depth,
+                pool_scope: spending.scope,
+                bus_schema: POOL5_POI_BUS_SCHEMA_V1,
+                clean_assoc_root: clean.root(),
+                bad_gap_root: bad.root(),
+                mode: PoiMode::Both,
+                is_dummy: false,
+                note_cm: cm,
+                deposit_leaf_idx: at.into(),
+                bus_salt,
+                assoc_leaf_idx,
+                clean_path,
+                bad_gap_lo,
+                bad_gap_hi,
+                gap_slot_idx,
+                gap_path,
+            })
         };
-        let none = Pool5PoiWitness::dummy_for_joinsplit(depth, spending.scope, clean.root(), bad.root(), PoiMode::Both, empty.commitment(), 0, salt1);
+        let poi0 = real_poi(spending.at, cm0, salt0)?;
+        let poi1 = match &spending.second {
+            Some(sec) => real_poi(sec.at, sec.owned.note.commitment(), salt1)?,
+            None => Pool5PoiWitness::dummy_for_joinsplit(depth, spending.scope, clean.root(), bad.root(), PoiMode::Both, empty.commitment(), 0, salt1),
+        };
         let prove = |w: &Pool5PoiWitness, e: Hash| prove_poi_uniform(w, profile, e).map_err(|e| format!("the association proof: {e:?}"));
-        let association = [prove(&real, e0)?, prove(&none, e1)?];
+        let association = [prove(&poi0, e0)?, prove(&poi1, e1)?];
         if association[0].0.poi_link_commit != ownership.poi_link_commit0 || association[1].0.poi_link_commit != ownership.poi_link_commit1 {
             return Err("the association proofs are of other links".into());
         }

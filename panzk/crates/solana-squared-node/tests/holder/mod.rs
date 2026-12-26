@@ -25,7 +25,7 @@ pub fn hash(v: &Value) -> [u8; 32] {
 /// The policy of a venue. `told` is what `GET /credentials` says.
 pub fn policy(told: &Value, venue: &str) -> CredentialPolicy {
     let p = &told["venues"][venue];
-    assert_eq!(p["profile"], "everyday80");
+    assert_eq!(p["profile"], "standard128");
     CredentialPolicy {
         venue: hash(&p["venue"]),
         issuer: PqVerifierKey::MlDsa44 { public_key: bytes(&told["issuer"]) },
@@ -34,7 +34,7 @@ pub fn policy(told: &Value, venue: &str) -> CredentialPolicy {
         shown: std::array::from_fn(|i| num(&p["shown"][i])),
         range: (num(&p["range"][0]), num(&p["range"][1])),
         association: p["association"].as_u64().map(|d| d as usize),
-        profile: BinZkProfile::Everyday80,
+        profile: BinZkProfile::Standard128,
     }
 }
 

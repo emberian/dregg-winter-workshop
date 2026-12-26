@@ -7,17 +7,20 @@ import PanZk.Pool.CoReceiptFillSlabEmit
 
 The specification, the `SlabM` circuit, its `WPRG` v1 emitter, its soundness proof and teeth for
 consolidating up to `8` active `135 B` `DRGPOOL5` notes sharing
-`(asset_id, owner_root)` into **1 consolidated `135 B` standard output note**:
+`(sk_spend, asset_id)` across arbitrary diversified guardian roots into **1 consolidated `135 B`
+standard output note** owned by the same `sk_spend` under a fresh `out_guard_root`:
 
-1. **Shared Two-Branch Ownership (`pkPrf5`, `ownerRoot5`):**
-   Computes `pk_prf = TurboSHAKE256("DRGPOOL5/PK/v1" || sk_spend)[0..32]` and
-   `owner_root = TurboSHAKE256("DRGOWN/v1" || pk_prf || guard_root)[0..32]` once and shares
-   `owner_root` across all `8` input slots and the consolidated output note (`12,225` total words
-   and `12,361` AND rows at `d = 2`, fitting inside `word_vars = 14`, `row_vars = 14`).
+1. **Shared Spend Key (`pkPrf5`) with Diversified Per-Slot & Output Guardian Roots (`ownerRoot5`):**
+   Computes `pk_prf = TurboSHAKE256("DRGPOOL5/PK/v1" || sk_spend)[0..32]` once and derives each
+   slot's `owner_root_i = TurboSHAKE256("DRGOWN/v1" || pk_prf || guard_root_i)[0..32]` and the
+   consolidated output's `out_owner_root = TurboSHAKE256("DRGOWN/v1" || pk_prf || out_guard_root)[0..32]`,
+   enabling diversified ML-KEM wallets to consolidate up to `8` notes received at distinct addresses
+   into a fresh unlinkable address while proving every input and the output share `sk_spend`
+   (`14,857` total words at `d = 2`, fitting inside `word_vars = 14`).
 2. **Masked Active Input Slots (`en_0 .. en_7`):**
    * Each slot `i ∈ {0..7}` carries a certified boolean mask `en_i ∈ {0, allOnes}`.
    * When active (`en_i = allOnes`): enforces `asset_i = txAsset`, authenticates the `135 B` note
-     `cmIn_i = note5Commit(asset_i, amt_i, owner_root, appTag_i, salt_i)` at exact leaf index
+     `cmIn_i = note5Commit(asset_i, amt_i, owner_root_i, appTag_i, salt_i)` at exact leaf index
      `leafIdx_i < 4 ^ d` under `poolRoot`, binds deployment-scoped `111 B` nullifier
      `nf_i = note5Nullifier(skSpend, cmIn_i, leafIdx_i, poolScope)`, and contributes `eff_i = amt_i`.
    * When inactive (`en_i = 0`, dummy padding slot): contributes `eff_i = 0` and forces
@@ -25,7 +28,7 @@ consolidating up to `8` active `135 B` `DRGPOOL5` notes sharing
 3. **Overflow-Free `8`-Way Natural-Number Sum & Single Consolidated `135 B` Output Note:**
    Balanced tree of `7` `assertAddNoOverflowW` (`addNoOverflowW`) constraints enforces
    `totalAmt.toNat = ∑_{i=0}^7 eff_i.toNat < 2 ^ 64` (zero 64-bit wraparound) and binds
-   `cmOut = note5Commit(txAsset, totalAmt, owner_root, [0, 0, 0, 0], outSalt)`.
+   `cmOut = note5Commit(txAsset, totalAmt, out_owner_root, [0, 0, 0, 0], outSalt)`.
 -/
 
 namespace PanZk.Pool.Pool5Consolidate
@@ -76,28 +79,30 @@ def Pool5ConsolidatePubWires.toPubIo (p : Pool5ConsolidatePubWires) (w : Nat →
 
 /-- Decoded validity witness of one of the `8` input slots of `pool5ConsolidateCircuit`. -/
 structure ValidConsolidateInput (d : Nat)
-    (poolRoot poolScope skSpend ownerRoot txAsset nf : List (BitVec 64))
+    (poolRoot poolScope skSpend txAsset nf : List (BitVec 64))
     (effAmt : BitVec 64) : Type where
-  active   : Bool
-  asset    : List (BitVec 64)
-  amt      : BitVec 64
-  appTag   : List (BitVec 64)
-  salt     : List (BitVec 64)
-  leafIdx  : BitVec 64
-  hasset   : asset.length = 4
-  happ     : appTag.length = 4
-  hsalt    : salt.length = 3
-  hleafBnd : leafIdx.toNat < 4 ^ d
-  heff     : effAmt = if active then amt else 0#64
+  active    : Bool
+  guardRoot : List (BitVec 64)
+  asset     : List (BitVec 64)
+  amt       : BitVec 64
+  appTag    : List (BitVec 64)
+  salt      : List (BitVec 64)
+  leafIdx   : BitVec 64
+  hguard    : guardRoot.length = 4
+  hasset    : asset.length = 4
+  happ      : appTag.length = 4
+  hsalt     : salt.length = 3
+  hleafBnd  : leafIdx.toNat < 4 ^ d
+  heff      : effAmt = if active then amt else 0#64
   hactiveAsset : active = true → asset = txAsset
   hactiveStandard : active = true → appTag = List.replicate 4 0#64
   hactiveNf : active = true →
     nf = note5Nullifier skSpend
-      (note5Commit asset amt ownerRoot appTag salt) leafIdx poolScope
+      (note5Commit asset amt (ownerRoot5 (pkPrf5 skSpend) guardRoot) appTag salt) leafIdx poolScope
   hinactiveNf : active = false → nf = List.replicate 4 0#64
   hactiveMember : active = true →
     QuadMemberAt d poolRoot
-      (note5Commit asset amt ownerRoot appTag salt) leafIdx.toNat
+      (note5Commit asset amt (ownerRoot5 (pkPrf5 skSpend) guardRoot) appTag salt) leafIdx.toNat
 
 /-- Pairwise distinctness among all active `(active, nf)` slots. -/
 def PairwiseActiveNeq : List (Bool × List (BitVec 64)) → Prop
@@ -108,47 +113,39 @@ def PairwiseActiveNeq : List (Bool × List (BitVec 64)) → Prop
 /-- Complete decoded validity witness of an `8-to-1` `DRGPOOL5` dust consolidation. -/
 structure ValidPool5Consolidate (d : Nat)
     (poolRoot poolScope nf0 nf1 nf2 nf3 nf4 nf5 nf6 nf7 cmOut : List (BitVec 64)) : Type where
-  skSpend   : List (BitVec 64)
-  guardRoot : List (BitVec 64)
-  txAsset   : List (BitVec 64)
-  eff0      : BitVec 64
-  eff1      : BitVec 64
-  eff2      : BitVec 64
-  eff3      : BitVec 64
-  eff4      : BitVec 64
-  eff5      : BitVec 64
-  eff6      : BitVec 64
-  eff7      : BitVec 64
-  totalAmt  : BitVec 64
-  outSalt   : List (BitVec 64)
-  hsk       : skSpend.length = 4
-  hguard    : guardRoot.length = 4
-  htxAsset  : txAsset.length = 4
-  houtSalt  : outSalt.length = 3
-  in0       : ValidConsolidateInput d poolRoot poolScope skSpend
-                (ownerRoot5 (pkPrf5 skSpend) guardRoot) txAsset nf0 eff0
-  in1       : ValidConsolidateInput d poolRoot poolScope skSpend
-                (ownerRoot5 (pkPrf5 skSpend) guardRoot) txAsset nf1 eff1
-  in2       : ValidConsolidateInput d poolRoot poolScope skSpend
-                (ownerRoot5 (pkPrf5 skSpend) guardRoot) txAsset nf2 eff2
-  in3       : ValidConsolidateInput d poolRoot poolScope skSpend
-                (ownerRoot5 (pkPrf5 skSpend) guardRoot) txAsset nf3 eff3
-  in4       : ValidConsolidateInput d poolRoot poolScope skSpend
-                (ownerRoot5 (pkPrf5 skSpend) guardRoot) txAsset nf4 eff4
-  in5       : ValidConsolidateInput d poolRoot poolScope skSpend
-                (ownerRoot5 (pkPrf5 skSpend) guardRoot) txAsset nf5 eff5
-  in6       : ValidConsolidateInput d poolRoot poolScope skSpend
-                (ownerRoot5 (pkPrf5 skSpend) guardRoot) txAsset nf6 eff6
-  in7       : ValidConsolidateInput d poolRoot poolScope skSpend
-                (ownerRoot5 (pkPrf5 skSpend) guardRoot) txAsset nf7 eff7
-  hsum      : totalAmt.toNat =
+  skSpend      : List (BitVec 64)
+  txAsset      : List (BitVec 64)
+  eff0         : BitVec 64
+  eff1         : BitVec 64
+  eff2         : BitVec 64
+  eff3         : BitVec 64
+  eff4         : BitVec 64
+  eff5         : BitVec 64
+  eff6         : BitVec 64
+  eff7         : BitVec 64
+  totalAmt     : BitVec 64
+  outGuardRoot : List (BitVec 64)
+  outSalt      : List (BitVec 64)
+  hsk          : skSpend.length = 4
+  htxAsset     : txAsset.length = 4
+  houtGuard    : outGuardRoot.length = 4
+  houtSalt     : outSalt.length = 3
+  in0          : ValidConsolidateInput d poolRoot poolScope skSpend txAsset nf0 eff0
+  in1          : ValidConsolidateInput d poolRoot poolScope skSpend txAsset nf1 eff1
+  in2          : ValidConsolidateInput d poolRoot poolScope skSpend txAsset nf2 eff2
+  in3          : ValidConsolidateInput d poolRoot poolScope skSpend txAsset nf3 eff3
+  in4          : ValidConsolidateInput d poolRoot poolScope skSpend txAsset nf4 eff4
+  in5          : ValidConsolidateInput d poolRoot poolScope skSpend txAsset nf5 eff5
+  in6          : ValidConsolidateInput d poolRoot poolScope skSpend txAsset nf6 eff6
+  in7          : ValidConsolidateInput d poolRoot poolScope skSpend txAsset nf7 eff7
+  hsum         : totalAmt.toNat =
     eff0.toNat + eff1.toNat + eff2.toNat + eff3.toNat +
     eff4.toNat + eff5.toNat + eff6.toNat + eff7.toNat
-  hcmOut    : cmOut = note5Commit txAsset totalAmt
-                (ownerRoot5 (pkPrf5 skSpend) guardRoot) (List.replicate 4 0#64) outSalt
-  hdistinct : PairwiseActiveNeq
-                [(in0.active, nf0), (in1.active, nf1), (in2.active, nf2), (in3.active, nf3),
-                 (in4.active, nf4), (in5.active, nf5), (in6.active, nf6), (in7.active, nf7)]
+  hcmOut       : cmOut = note5Commit txAsset totalAmt
+                   (ownerRoot5 (pkPrf5 skSpend) outGuardRoot) (List.replicate 4 0#64) outSalt
+  hdistinct    : PairwiseActiveNeq
+                   [(in0.active, nf0), (in1.active, nf1), (in2.active, nf2), (in3.active, nf3),
+                    (in4.active, nf4), (in5.active, nf5), (in6.active, nf6), (in7.active, nf7)]
 
 /-! ## 2. The `SlabM` circuit -/
 
@@ -312,20 +309,23 @@ theorem assertPairwiseActiveNeq_sound (w : Nat → BitVec 64) (xs : List (WWord 
       obtain ⟨r, hr, rfl⟩ := List.mem_map.mp hq
       exact hHead r hr (of_decide_eq_true ha) (of_decide_eq_true hb)
 
-/-- One masked `DRGPOOL5` consolidation input slot in `SlabM` (returns `(en, effAmt)`). -/
+/-- One masked `DRGPOOL5` consolidation input slot in `SlabM` (returns `(en, effAmt)`),
+deriving its diversified `ownerRoot = ownerRoot5 pkPrf guardRoot` from its own `guardRoot`. -/
 def consolidateInputW (d : Nat)
-    (poolRoot poolScope skSpend ownerRoot txAsset pubNf : WVec 4) : SlabM (WWord × WWord) := do
-  let en      ← allocPrivWord
-  let asset   ← allocPrivVec 4
-  let amt     ← allocPrivWord
-  let appTag  ← allocPrivVec 4
-  let salt    ← allocPrivVec 3
-  let leafIdx ← allocPrivWord
-  let effAmt  ← allocPrivWord
+    (poolRoot poolScope skSpend pkPrf txAsset pubNf : WVec 4) : SlabM (WWord × WWord) := do
+  let en        ← allocPrivWord
+  let guardRoot ← allocPrivVec 4
+  let asset     ← allocPrivVec 4
+  let amt       ← allocPrivWord
+  let appTag    ← allocPrivVec 4
+  let salt      ← allocPrivVec 3
+  let leafIdx   ← allocPrivWord
+  let effAmt    ← allocPrivWord
   assertBoolW en
   emitRow ⟨en.lin, amt.lin, effAmt.lin⟩
   assertGatedEqVec en asset txAsset
   assertZeroWhenMaskAllOnesVec en appTag
+  let ownerRoot ← turboShake1BlockW own5Tag (pkPrf ++w guardRoot) poolDomain
   let cmIn ← turboShake1BlockW note5Tag
     (asset ++w WVec.ofSingle amt ++w ownerRoot ++w appTag ++w salt) poolDomain
   let nfCalc ← turboShake1BlockW nf5Tag
@@ -338,29 +338,27 @@ def consolidateInputW (d : Nat)
   return (en, effAmt)
 
 @[simp] theorem consolidateInputW_pubIoRev (d : Nat)
-    (poolRoot poolScope skSpend ownerRoot txAsset pubNf : WVec 4) (s : SlabSt) :
-    ((consolidateInputW d poolRoot poolScope skSpend ownerRoot txAsset pubNf).run s).2.pubIoRev =
+    (poolRoot poolScope skSpend pkPrf txAsset pubNf : WVec 4) (s : SlabSt) :
+    ((consolidateInputW d poolRoot poolScope skSpend pkPrf txAsset pubNf).run s).2.pubIoRev =
       s.pubIoRev := by
   simp [consolidateInputW, foldRangeM_pubIoRev]
 
 /-- Private body of the `8-to-1` `DRGPOOL5` dust consolidation circuit at 4-ary tree depth `d`. -/
 def pool5ConsolidateBody (d : Nat) (pub : Pool5ConsolidatePubWires) :
     SlabM Pool5ConsolidatePubWires := do
-  -- 1. Shared private owner credentials and single consolidation asset:
-  let skSpend   ← allocPrivVec 4
-  let guardRoot ← allocPrivVec 4
-  let txAsset   ← allocPrivVec 4
-  let pkPrf     ← turboShake1BlockW pk5Tag skSpend poolDomain
-  let ownerRoot ← turboShake1BlockW own5Tag (pkPrf ++w guardRoot) poolDomain
-  -- 2. Eight masked input slots sharing `(txAsset, ownerRoot)`:
-  let (en0, e0) ← consolidateInputW d pub.poolRoot pub.poolScope skSpend ownerRoot txAsset pub.nf0
-  let (en1, e1) ← consolidateInputW d pub.poolRoot pub.poolScope skSpend ownerRoot txAsset pub.nf1
-  let (en2, e2) ← consolidateInputW d pub.poolRoot pub.poolScope skSpend ownerRoot txAsset pub.nf2
-  let (en3, e3) ← consolidateInputW d pub.poolRoot pub.poolScope skSpend ownerRoot txAsset pub.nf3
-  let (en4, e4) ← consolidateInputW d pub.poolRoot pub.poolScope skSpend ownerRoot txAsset pub.nf4
-  let (en5, e5) ← consolidateInputW d pub.poolRoot pub.poolScope skSpend ownerRoot txAsset pub.nf5
-  let (en6, e6) ← consolidateInputW d pub.poolRoot pub.poolScope skSpend ownerRoot txAsset pub.nf6
-  let (en7, e7) ← consolidateInputW d pub.poolRoot pub.poolScope skSpend ownerRoot txAsset pub.nf7
+  -- 1. Shared private spend key and single consolidation asset:
+  let skSpend ← allocPrivVec 4
+  let txAsset ← allocPrivVec 4
+  let pkPrf   ← turboShake1BlockW pk5Tag skSpend poolDomain
+  -- 2. Eight masked input slots sharing `(skSpend, txAsset)` with per-slot diversified `guardRoot`:
+  let (en0, e0) ← consolidateInputW d pub.poolRoot pub.poolScope skSpend pkPrf txAsset pub.nf0
+  let (en1, e1) ← consolidateInputW d pub.poolRoot pub.poolScope skSpend pkPrf txAsset pub.nf1
+  let (en2, e2) ← consolidateInputW d pub.poolRoot pub.poolScope skSpend pkPrf txAsset pub.nf2
+  let (en3, e3) ← consolidateInputW d pub.poolRoot pub.poolScope skSpend pkPrf txAsset pub.nf3
+  let (en4, e4) ← consolidateInputW d pub.poolRoot pub.poolScope skSpend pkPrf txAsset pub.nf4
+  let (en5, e5) ← consolidateInputW d pub.poolRoot pub.poolScope skSpend pkPrf txAsset pub.nf5
+  let (en6, e6) ← consolidateInputW d pub.poolRoot pub.poolScope skSpend pkPrf txAsset pub.nf6
+  let (en7, e7) ← consolidateInputW d pub.poolRoot pub.poolScope skSpend pkPrf txAsset pub.nf7
   -- 3. Balanced overflow-free 8-way addition tree (`0` 64-bit wraparound):
   let s01      ← addNoOverflowW e0 e1
   let s23      ← addNoOverflowW e2 e3
@@ -369,12 +367,14 @@ def pool5ConsolidateBody (d : Nat) (pub : Pool5ConsolidatePubWires) :
   let s03      ← addNoOverflowW s01 s23
   let s47      ← addNoOverflowW s45 s67
   let totalAmt ← addNoOverflowW s03 s47
-  -- 4. Single consolidated `135 B` standard output note (`app_tag = [0, 0, 0, 0]`):
-  let outAppTag ← allocPrivVec 4
+  -- 4. Single consolidated `135 B` standard output note under a fresh diversified `outGuardRoot`:
+  let outGuardRoot ← allocPrivVec 4
+  let outOwnerRoot ← turboShake1BlockW own5Tag (pkPrf ++w outGuardRoot) poolDomain
+  let outAppTag    ← allocPrivVec 4
   assertZeroVec outAppTag
-  let outSalt   ← allocPrivVec 3
+  let outSalt      ← allocPrivVec 3
   let cmOutCalc ← turboShake1BlockW note5Tag
-    (txAsset ++w WVec.ofSingle totalAmt ++w ownerRoot ++w outAppTag ++w outSalt) poolDomain
+    (txAsset ++w WVec.ofSingle totalAmt ++w outOwnerRoot ++w outAppTag ++w outSalt) poolDomain
   assertEqVec pub.cmOut cmOutCalc
   -- 5. Active pairwise distinctness across all 28 `(i, j)` pairs (`C2`):
   assertPairwiseActiveNeq
@@ -411,82 +411,91 @@ theorem allocPool5ConsolidatePub_pubSound (w : Nat → BitVec 64) :
 
 /-- Input slot opening `v` is the trace's own words from the slot gadget's first word `c`, in the
 order `consolidateInputW` allocates them: the enable mask is word `c` (all-ones exactly when the
-slot is active), `asset` words `c + 1 ..< c + 5`, the amount word `c + 5`, `appTag` words
-`c + 6 ..< c + 10`, `salt` words `c + 10 ..< c + 13` and `leafIdx` word `c + 13`. The commitment the
-slot spends is therefore a function of these trace words and the shared owner words. -/
+slot is active), `guardRoot` words `c + 1 ..< c + 5`, `asset` words `c + 5 ..< c + 9`, the amount
+word `c + 9`, `appTag` words `c + 10 ..< c + 14`, `salt` words `c + 14 ..< c + 17` and `leafIdx`
+word `c + 17`. -/
 def ConsInputAt (w : Nat → BitVec 64) (c : Nat) {d : Nat}
-    {poolRoot poolScope skSpend ownerRoot txAsset nf : List (BitVec 64)} {effAmt : BitVec 64}
-    (v : ValidConsolidateInput d poolRoot poolScope skSpend ownerRoot txAsset nf effAmt) : Prop :=
+    {poolRoot poolScope skSpend txAsset nf : List (BitVec 64)} {effAmt : BitVec 64}
+    (v : ValidConsolidateInput d poolRoot poolScope skSpend txAsset nf effAmt) : Prop :=
   (v.active = false → w c = 0#64) ∧ (v.active = true → w c = BitVec.allOnes 64) ∧
-  v.asset = wordsAt w (c + 1) 4 ∧ v.amt = w (c + 5) ∧ v.appTag = wordsAt w (c + 6) 4 ∧
-  v.salt = wordsAt w (c + 10) 3 ∧ v.leafIdx = w (c + 13)
+  v.guardRoot = wordsAt w (c + 1) 4 ∧ v.asset = wordsAt w (c + 5) 4 ∧ v.amt = w (c + 9) ∧
+  v.appTag = wordsAt w (c + 10) 4 ∧ v.salt = wordsAt w (c + 14) 3 ∧ v.leafIdx = w (c + 17)
 
-/-- One input slot allocates its `15` opening and effective-amount words, the commitment and
-nullifier hashes (`325` words each) and `d` Merkle steps (`345` words each). -/
-theorem consolidateInputW_adv (d : Nat) (poolRoot poolScope skSpend ownerRoot txAsset pubNf : WVec 4) :
-    Adv (consolidateInputW d poolRoot poolScope skSpend ownerRoot txAsset pubNf) (665 + 345 * d) := by
+/-- One input slot allocates its `19` opening and effective-amount words, the owner-root,
+commitment and nullifier hashes (`325` words each) and `d` Merkle steps (`345` words each). -/
+theorem consolidateInputW_adv (d : Nat) (poolRoot poolScope skSpend pkPrf txAsset pubNf : WVec 4) :
+    Adv (consolidateInputW d poolRoot poolScope skSpend pkPrf txAsset pubNf) (994 + 345 * d) := by
   intro s
   unfold consolidateInputW
   refine Adv.run_bind allocPrivWord_adv fun en s1 h1 => ?_
-  refine Adv.run_bind (allocPrivVec_adv 4) fun asset s2 h2 => ?_
-  refine Adv.run_bind allocPrivWord_adv fun amt s3 h3 => ?_
-  refine Adv.run_bind (allocPrivVec_adv 4) fun appTag s4 h4 => ?_
-  refine Adv.run_bind (allocPrivVec_adv 3) fun salt s5 h5 => ?_
-  refine Adv.run_bind allocPrivWord_adv fun leafIdx s6 h6 => ?_
-  refine Adv.run_bind allocPrivWord_adv fun effAmt s7 h7 => ?_
-  refine Adv.run_bind (emitRow_adv _) fun _ s8 h8 => ?_
+  refine Adv.run_bind (allocPrivVec_adv 4) fun guardRoot s2 h2 => ?_
+  refine Adv.run_bind (allocPrivVec_adv 4) fun asset s3 h3 => ?_
+  refine Adv.run_bind allocPrivWord_adv fun amt s4 h4 => ?_
+  refine Adv.run_bind (allocPrivVec_adv 4) fun appTag s5 h5 => ?_
+  refine Adv.run_bind (allocPrivVec_adv 3) fun salt s6 h6 => ?_
+  refine Adv.run_bind allocPrivWord_adv fun leafIdx s7 h7 => ?_
+  refine Adv.run_bind allocPrivWord_adv fun effAmt s8 h8 => ?_
   refine Adv.run_bind (emitRow_adv _) fun _ s9 h9 => ?_
-  refine Adv.run_bind (emitRows_adv _) fun _ s10 h10 => ?_
+  refine Adv.run_bind (emitRow_adv _) fun _ s10 h10 => ?_
   refine Adv.run_bind (emitRows_adv _) fun _ s11 h11 => ?_
-  refine Adv.run_bind (turboShake1BlockW_adv _ _ _) fun cmIn s12 h12 => ?_
-  refine Adv.run_bind (turboShake1BlockW_adv _ _ _) fun _ s13 h13 => ?_
-  refine Adv.run_bind (emitRows_adv _) fun _ s14 h14 => ?_
-  refine Adv.run_bind (emitRows_adv _) fun _ s15 h15 => ?_
-  refine Adv.run_bind (emitRow_adv _) fun _ s16 h16 => ?_
+  refine Adv.run_bind (emitRows_adv _) fun _ s12 h12 => ?_
+  refine Adv.run_bind (turboShake1BlockW_adv _ _ _) fun ownerRoot s13 h13 => ?_
+  refine Adv.run_bind (turboShake1BlockW_adv _ _ _) fun cmIn s14 h14 => ?_
+  refine Adv.run_bind (turboShake1BlockW_adv _ _ _) fun _ s15 h15 => ?_
+  refine Adv.run_bind (emitRows_adv _) fun _ s16 h16 => ?_
+  refine Adv.run_bind (emitRows_adv _) fun _ s17 h17 => ?_
+  refine Adv.run_bind (emitRow_adv _) fun _ s18 h18 => ?_
   refine Adv.run_bind (foldRangeM_adv d cmIn _ fun t cur => quadMerkleStepW_adv leafIdx t cur)
-    fun calcRoot s17 h17 => ?_
-  refine Adv.run_bind (emitRows_adv _) fun _ s18 h18 => ?_
-  show s18.nextWord = _
+    fun calcRoot s19 h19 => ?_
+  refine Adv.run_bind (emitRows_adv _) fun _ s20 h20 => ?_
+  show s20.nextWord = _
   omega
 
 /-- Soundness of one masked consolidation input slot from its entry state `s`: the slot decodes
 to a valid input whose opening is the trace's own words from `s.nextWord` (`ConsInputAt`). -/
 theorem consolidateInputW_soundAt (w : Nat → BitVec 64) (d : Nat) (hd : 2 * d < 64)
-    (poolRoot poolScope skSpend ownerRoot txAsset pubNf : WVec 4) (s : SlabSt) :
-    SlabSoundAt w s (consolidateInputW d poolRoot poolScope skSpend ownerRoot txAsset pubNf)
+    (poolRoot poolScope skSpend pkPrf txAsset pubNf : WVec 4)
+    (hPk : pkPrf.vals w = pkPrf5 (skSpend.vals w)) (s : SlabSt) :
+    SlabSoundAt w s (consolidateInputW d poolRoot poolScope skSpend pkPrf txAsset pubNf)
       (fun res => ∃ v : ValidConsolidateInput d
         (poolRoot.vals w) (poolScope.vals w) (skSpend.vals w)
-        (ownerRoot.vals w) (txAsset.vals w) (pubNf.vals w) (res.2.val w),
+        (txAsset.vals w) (pubNf.vals w) (res.2.val w),
         decide (res.1.val w = BitVec.allOnes 64) = v.active ∧ ConsInputAt w s.nextWord v) := by
   unfold consolidateInputW
   refine SlabSoundAt.bind (SlabSound.at (allocPrivWord_sound w) s) fun en s1 e1 _ => ?_
-  refine SlabSoundAt.bind (SlabSound.at (allocPrivVec_sound w 4) s1) fun asset s2 e2 _ => ?_
-  refine SlabSoundAt.bind (SlabSound.at (allocPrivWord_sound w) s2) fun amt s3 e3 _ => ?_
-  refine SlabSoundAt.bind (SlabSound.at (allocPrivVec_sound w 4) s3) fun appTag s4 e4 _ => ?_
-  refine SlabSoundAt.bind (SlabSound.at (allocPrivVec_sound w 3) s4) fun salt s5 e5 _ => ?_
-  refine SlabSoundAt.bind (SlabSound.at (allocPrivWord_sound w) s5) fun leafIdx s6 e6 _ => ?_
+  refine SlabSoundAt.bind (SlabSound.at (allocPrivVec_sound w 4) s1) fun guardRoot s2 e2 _ => ?_
+  refine SlabSoundAt.bind (SlabSound.at (allocPrivVec_sound w 4) s2) fun asset s3 e3 _ => ?_
+  refine SlabSoundAt.bind (SlabSound.at (allocPrivWord_sound w) s3) fun amt s4 e4 _ => ?_
+  refine SlabSoundAt.bind (SlabSound.at (allocPrivVec_sound w 4) s4) fun appTag s5 e5 _ => ?_
+  refine SlabSoundAt.bind (SlabSound.at (allocPrivVec_sound w 3) s5) fun salt s6 e6 _ => ?_
+  refine SlabSoundAt.bind (SlabSound.at (allocPrivWord_sound w) s6) fun leafIdx s7 e7 _ => ?_
   obtain ⟨pEn, m1⟩ := allocPrivWord_run e1
-  obtain ⟨pAsset, m2⟩ := allocPrivVec_run w e2
-  obtain ⟨pAmt, m3⟩ := allocPrivWord_run e3
-  obtain ⟨pApp, m4⟩ := allocPrivVec_run w e4
-  obtain ⟨pSalt, m5⟩ := allocPrivVec_run w e5
-  obtain ⟨pLeaf, -⟩ := allocPrivWord_run e6
+  obtain ⟨pGuard, m2⟩ := allocPrivVec_run w e2
+  obtain ⟨pAsset, m3⟩ := allocPrivVec_run w e3
+  obtain ⟨pAmt, m4⟩ := allocPrivWord_run e4
+  obtain ⟨pApp, m5⟩ := allocPrivVec_run w e5
+  obtain ⟨pSalt, m6⟩ := allocPrivVec_run w e6
+  obtain ⟨pLeaf, -⟩ := allocPrivWord_run e7
   have qEn : en.val w = w s.nextWord := by rw [pEn]; rfl
-  have qAsset : asset.vals w = wordsAt w (s.nextWord + 1) 4 := by rw [pAsset, m1]
-  have qAmt : amt.val w = w (s.nextWord + 5) := by
-    rw [pAmt, show s2.nextWord = s.nextWord + 5 by omega]; rfl
-  have qApp : appTag.vals w = wordsAt w (s.nextWord + 6) 4 := by
-    rw [pApp, show s3.nextWord = s.nextWord + 6 by omega]
-  have qSalt : salt.vals w = wordsAt w (s.nextWord + 10) 3 := by
-    rw [pSalt, show s4.nextWord = s.nextWord + 10 by omega]
-  have qLeaf : leafIdx.val w = w (s.nextWord + 13) := by
-    rw [pLeaf, show s5.nextWord = s.nextWord + 13 by omega]; rfl
+  have qGuard : guardRoot.vals w = wordsAt w (s.nextWord + 1) 4 := by rw [pGuard, m1]
+  have qAsset : asset.vals w = wordsAt w (s.nextWord + 5) 4 := by
+    rw [pAsset, show s2.nextWord = s.nextWord + 5 by omega]
+  have qAmt : amt.val w = w (s.nextWord + 9) := by
+    rw [pAmt, show s3.nextWord = s.nextWord + 9 by omega]; rfl
+  have qApp : appTag.vals w = wordsAt w (s.nextWord + 10) 4 := by
+    rw [pApp, show s4.nextWord = s.nextWord + 10 by omega]
+  have qSalt : salt.vals w = wordsAt w (s.nextWord + 14) 3 := by
+    rw [pSalt, show s5.nextWord = s.nextWord + 14 by omega]
+  have qLeaf : leafIdx.val w = w (s.nextWord + 17) := by
+    rw [pLeaf, show s6.nextWord = s.nextWord + 17 by omega]; rfl
   apply SlabSound.at
   apply (allocPrivWord_sound w).step; intro effAmt _
   apply (assertBoolW_sound w en).step; intro _ hBool
   apply (emitRow_sound w _).step; intro _ hEffRow
   apply (assertGatedEqVec_sound w en asset txAsset).step; intro _ hAssetEq
   apply (assertZeroWhenMaskAllOnesVec_sound w en appTag).step; intro _ hAppZero
+  apply (turboShake1BlockW_sound w own5Tag (pkPrf ++w guardRoot) poolDomain).step
+  intro ownerRoot hOwn
   apply (turboShake1BlockW_sound w note5Tag
     (asset ++w WVec.ofSingle amt ++w ownerRoot ++w appTag ++w salt) poolDomain).step
   intro cmIn hCmIn
@@ -500,11 +509,14 @@ theorem consolidateInputW_soundAt (w : Nat → BitVec 64) (d : Nat) (hd : 2 * d 
   intro calcRoot ⟨ps, hplen, hpwf, hpcur, hpmod⟩
   apply (assertGatedEqVec_sound w en calcRoot poolRoot).step; intro _ hRootEq
   apply SlabSound.pure
+  have hOwnEq : ownerRoot.vals w = ownerRoot5 (pkPrf5 (skSpend.vals w)) (guardRoot.vals w) := by
+    simpa [turboShake1Block32_eq_hash32Lo, ownerRoot5, hPk] using hOwn
   have hCmInEq : cmIn.vals w = note5Commit (asset.vals w) (amt.val w)
-      (ownerRoot.vals w) (appTag.vals w) (salt.vals w) := by
-    simpa [turboShake1Block32_eq_hash32Lo, note5Commit, note5Words, List.append_assoc] using hCmIn
+      (ownerRoot5 (pkPrf5 (skSpend.vals w)) (guardRoot.vals w)) (appTag.vals w) (salt.vals w) := by
+    simpa [turboShake1Block32_eq_hash32Lo, note5Commit, note5Words, hOwnEq, List.append_assoc] using hCmIn
   have hNfCalcEq : nfCalc.vals w = note5Nullifier (skSpend.vals w)
-      (note5Commit (asset.vals w) (amt.val w) (ownerRoot.vals w) (appTag.vals w) (salt.vals w))
+      (note5Commit (asset.vals w) (amt.val w)
+        (ownerRoot5 (pkPrf5 (skSpend.vals w)) (guardRoot.vals w)) (appTag.vals w) (salt.vals w))
       (leafIdx.val w) (poolScope.vals w) := by
     rw [hNfCalc, turboShake1Block32_eq_hash32Lo]
     simp [note5Nullifier, hCmInEq, List.append_assoc]
@@ -516,46 +528,49 @@ theorem consolidateInputW_soundAt (w : Nat → BitVec 64) (d : Nat) (hd : 2 * d 
   rcases hBool with hOff | hOn
   · have hEff0 : effAmt.val w = 0#64 := by
       rw [← hEffEq, hOff, BitVec.zero_and]
-    exact ⟨⟨false, asset.vals w, amt.val w, appTag.vals w, salt.vals w, leafIdx.val w,
-      asset.vals_length w, appTag.vals_length w, salt.vals_length w, hLeafLt4d,
-      by simp [hEff0], (fun h => nomatch h), (fun h => nomatch h), (fun h => nomatch h),
-      (fun _ => hNfOff hOff), (fun h => nomatch h)⟩, by simp [hOff],
-      fun _ => qEn.symm.trans hOff, fun h => Bool.noConfusion h, qAsset, qAmt, qApp, qSalt, qLeaf⟩
+    exact ⟨⟨false, guardRoot.vals w, asset.vals w, amt.val w, appTag.vals w, salt.vals w,
+      leafIdx.val w, guardRoot.vals_length w, asset.vals_length w, appTag.vals_length w,
+      salt.vals_length w, hLeafLt4d, by simp [hEff0], (fun h => nomatch h), (fun h => nomatch h),
+      (fun h => nomatch h), (fun _ => hNfOff hOff), (fun h => nomatch h)⟩, by simp [hOff],
+      fun _ => qEn.symm.trans hOff, fun h => Bool.noConfusion h, qGuard, qAsset, qAmt, qApp, qSalt,
+      qLeaf⟩
   · have hEffA : effAmt.val w = amt.val w := by
       rw [← hEffEq, hOn, BitVec.allOnes_and]
     have hMem : QuadMemberAt d (poolRoot.vals w)
-        (note5Commit (asset.vals w) (amt.val w) (ownerRoot.vals w) (appTag.vals w) (salt.vals w))
+        (note5Commit (asset.vals w) (amt.val w)
+          (ownerRoot5 (pkPrf5 (skSpend.vals w)) (guardRoot.vals w)) (appTag.vals w) (salt.vals w))
         (leafIdx.val w).toNat := by
       refine ⟨ps, hplen, hpwf, ?_, ?_⟩
       · rw [← hCmInEq, ← hpcur, hRootEq hOn]
       · rw [← hpmod, Nat.mod_eq_of_lt hLeafLt2d]
-    exact ⟨⟨true, asset.vals w, amt.val w, appTag.vals w, salt.vals w, leafIdx.val w,
-      asset.vals_length w, appTag.vals_length w, salt.vals_length w, hLeafLt4d,
-      by simp [hEffA], (fun _ => hAssetEq hOn), (fun _ => hAppZero hOn),
+    exact ⟨⟨true, guardRoot.vals w, asset.vals w, amt.val w, appTag.vals w, salt.vals w,
+      leafIdx.val w, guardRoot.vals_length w, asset.vals_length w, appTag.vals_length w,
+      salt.vals_length w, hLeafLt4d, by simp [hEffA], (fun _ => hAssetEq hOn), (fun _ => hAppZero hOn),
       (fun _ => (hNfOn hOn).trans hNfCalcEq),
       (fun h => nomatch h), (fun _ => hMem)⟩, by simp [hOn],
-      fun h => Bool.noConfusion h, fun _ => qEn.symm.trans hOn, qAsset, qAmt, qApp, qSalt, qLeaf⟩
+      fun h => Bool.noConfusion h, fun _ => qEn.symm.trans hOn, qGuard, qAsset, qAmt, qApp, qSalt,
+      qLeaf⟩
 
 /-- First word of input slot `k`'s gadget when the body runs from a state whose next free word is
-`b`: past the shared `skSpend`, `guardRoot`, `txAsset` (`12` words), the two owner-root hashes
-(`650` words) and `k` earlier slots (`consolidateInputW_adv`). -/
-def consInBase (b d k : Nat) : Nat := b + 662 + k * (665 + 345 * d)
+`b`: past the shared `skSpend`, `txAsset` (`8` words), the `pkPrf` hash (`325` words) and `k`
+earlier slots (`consolidateInputW_adv`). -/
+def consInBase (b d k : Nat) : Nat := b + 333 + k * (994 + 345 * d)
 
 /-- The consolidation's openings `V` are the trace's own words from the body's first word `b`:
-`skSpend` words `b ..< b + 4`, `guardRoot` `b + 4 ..< b + 8`, `txAsset` `b + 8 ..< b + 12`, input
-slot `k`'s opening from `consInBase b d k` (`ConsInputAt`), and the output salt three words after
-the output's zero app tag, which follows the eight slots and the seven sum words. -/
+`skSpend` words `b ..< b + 4`, `txAsset` `b + 4 ..< b + 8`, input slot `k`'s opening from
+`consInBase b d k` (`ConsInputAt`), `outGuardRoot` after the eight slots and seven sum words, and
+`outSalt` after `outOwnerRoot` and `outAppTag`. -/
 def ConsolidateOpeningAt (w : Nat → BitVec 64) (b : Nat) {d : Nat}
     {poolRoot poolScope nf0 nf1 nf2 nf3 nf4 nf5 nf6 nf7 cmOut : List (BitVec 64)}
     (V : ValidPool5Consolidate d poolRoot poolScope nf0 nf1 nf2 nf3 nf4 nf5 nf6 nf7 cmOut) :
     Prop :=
-  V.skSpend = wordsAt w b 4 ∧ V.guardRoot = wordsAt w (b + 4) 4 ∧
-  V.txAsset = wordsAt w (b + 8) 4 ∧
+  V.skSpend = wordsAt w b 4 ∧ V.txAsset = wordsAt w (b + 4) 4 ∧
   ConsInputAt w (consInBase b d 0) V.in0 ∧ ConsInputAt w (consInBase b d 1) V.in1 ∧
   ConsInputAt w (consInBase b d 2) V.in2 ∧ ConsInputAt w (consInBase b d 3) V.in3 ∧
   ConsInputAt w (consInBase b d 4) V.in4 ∧ ConsInputAt w (consInBase b d 5) V.in5 ∧
   ConsInputAt w (consInBase b d 6) V.in6 ∧ ConsInputAt w (consInBase b d 7) V.in7 ∧
-  V.outSalt = wordsAt w (consInBase b d 8 + 11) 3
+  V.outGuardRoot = wordsAt w (consInBase b d 8 + 7) 4 ∧
+  V.outSalt = wordsAt w (consInBase b d 8 + 340) 3
 
 /-- Body soundness from the entry state `s`: a valid consolidation whose openings are the trace's
 own words from `s.nextWord` (`ConsolidateOpeningAt`). -/
@@ -571,93 +586,95 @@ theorem pool5ConsolidateBody_soundAt (w : Nat → BitVec 64) (d : Nat) (hd : 2 *
           ConsolidateOpeningAt w s.nextWord V) := by
   unfold pool5ConsolidateBody
   refine SlabSoundAt.bind (SlabSound.at (allocPrivVec_sound w 4) s) fun skSpend s1 E1 _ => ?_
-  refine SlabSoundAt.bind (SlabSound.at (allocPrivVec_sound w 4) s1) fun guardRoot s2 E2 _ => ?_
-  refine SlabSoundAt.bind (SlabSound.at (allocPrivVec_sound w 4) s2) fun txAsset s3 E3 _ => ?_
-  refine SlabSoundAt.bind (SlabSound.at (turboShake1BlockW_sound w pk5Tag skSpend poolDomain) s3)
-    fun pkPrf s4 E4 hPk => ?_
-  refine SlabSoundAt.bind (SlabSound.at
-    (turboShake1BlockW_sound w own5Tag (pkPrf ++w guardRoot) poolDomain) s4)
-    fun ownerRoot s5 E5 hOwn => ?_
+  refine SlabSoundAt.bind (SlabSound.at (allocPrivVec_sound w 4) s1) fun txAsset s2 E2 _ => ?_
+  refine SlabSoundAt.bind (SlabSound.at (turboShake1BlockW_sound w pk5Tag skSpend poolDomain) s2)
+    fun pkPrf s3 E3 hPk => ?_
+  have hPkEq : pkPrf.vals w = pkPrf5 (skSpend.vals w) := by
+    simpa [turboShake1Block32_eq_hash32Lo, pkPrf5] using hPk
   refine SlabSoundAt.bind (consolidateInputW_soundAt w d hd pub.poolRoot pub.poolScope skSpend
-    ownerRoot txAsset pub.nf0 s5) fun r0 s6 E6 ⟨v0, ha0, hp0⟩ => ?_
+    pkPrf txAsset pub.nf0 hPkEq s3) fun r0 s4 E4 ⟨v0, ha0, hp0⟩ => ?_
   obtain ⟨en0, e0⟩ := r0
   refine SlabSoundAt.bind (consolidateInputW_soundAt w d hd pub.poolRoot pub.poolScope skSpend
-    ownerRoot txAsset pub.nf1 s6) fun r1 s7 E7 ⟨v1, ha1, hp1⟩ => ?_
+    pkPrf txAsset pub.nf1 hPkEq s4) fun r1 s5 E5 ⟨v1, ha1, hp1⟩ => ?_
   obtain ⟨en1, e1⟩ := r1
   refine SlabSoundAt.bind (consolidateInputW_soundAt w d hd pub.poolRoot pub.poolScope skSpend
-    ownerRoot txAsset pub.nf2 s7) fun r2 s8 E8 ⟨v2, ha2, hp2⟩ => ?_
+    pkPrf txAsset pub.nf2 hPkEq s5) fun r2 s6 E6 ⟨v2, ha2, hp2⟩ => ?_
   obtain ⟨en2, e2⟩ := r2
   refine SlabSoundAt.bind (consolidateInputW_soundAt w d hd pub.poolRoot pub.poolScope skSpend
-    ownerRoot txAsset pub.nf3 s8) fun r3 s9 E9 ⟨v3, ha3, hp3⟩ => ?_
+    pkPrf txAsset pub.nf3 hPkEq s6) fun r3 s7 E7 ⟨v3, ha3, hp3⟩ => ?_
   obtain ⟨en3, e3⟩ := r3
   refine SlabSoundAt.bind (consolidateInputW_soundAt w d hd pub.poolRoot pub.poolScope skSpend
-    ownerRoot txAsset pub.nf4 s9) fun r4 s10 E10 ⟨v4, ha4, hp4⟩ => ?_
+    pkPrf txAsset pub.nf4 hPkEq s7) fun r4 s8 E8 ⟨v4, ha4, hp4⟩ => ?_
   obtain ⟨en4, e4⟩ := r4
   refine SlabSoundAt.bind (consolidateInputW_soundAt w d hd pub.poolRoot pub.poolScope skSpend
-    ownerRoot txAsset pub.nf5 s10) fun r5 s11 E11 ⟨v5, ha5, hp5⟩ => ?_
+    pkPrf txAsset pub.nf5 hPkEq s8) fun r5 s9 E9 ⟨v5, ha5, hp5⟩ => ?_
   obtain ⟨en5, e5⟩ := r5
   refine SlabSoundAt.bind (consolidateInputW_soundAt w d hd pub.poolRoot pub.poolScope skSpend
-    ownerRoot txAsset pub.nf6 s11) fun r6 s12 E12 ⟨v6, ha6, hp6⟩ => ?_
+    pkPrf txAsset pub.nf6 hPkEq s9) fun r6 s10 E10 ⟨v6, ha6, hp6⟩ => ?_
   obtain ⟨en6, e6⟩ := r6
   refine SlabSoundAt.bind (consolidateInputW_soundAt w d hd pub.poolRoot pub.poolScope skSpend
-    ownerRoot txAsset pub.nf7 s12) fun r7 s13 E13 ⟨v7, ha7, hp7⟩ => ?_
+    pkPrf txAsset pub.nf7 hPkEq s10) fun r7 s11 E11 ⟨v7, ha7, hp7⟩ => ?_
   obtain ⟨en7, e7⟩ := r7
-  refine SlabSoundAt.bind (SlabSound.at (addNoOverflowW_sound w e0 e1) s13)
-    fun s01 s14 E14 h01 => ?_
-  refine SlabSoundAt.bind (SlabSound.at (addNoOverflowW_sound w e2 e3) s14)
-    fun s23 s15 E15 h23 => ?_
-  refine SlabSoundAt.bind (SlabSound.at (addNoOverflowW_sound w e4 e5) s15)
-    fun s45 s16 E16 h45 => ?_
-  refine SlabSoundAt.bind (SlabSound.at (addNoOverflowW_sound w e6 e7) s16)
-    fun s67 s17 E17 h67 => ?_
-  refine SlabSoundAt.bind (SlabSound.at (addNoOverflowW_sound w s01 s23) s17)
-    fun s03 s18 E18 h03 => ?_
-  refine SlabSoundAt.bind (SlabSound.at (addNoOverflowW_sound w s45 s67) s18)
-    fun s47 s19 E19 h47 => ?_
-  refine SlabSoundAt.bind (SlabSound.at (addNoOverflowW_sound w s03 s47) s19)
-    fun totalAmt s20 E20 hTot => ?_
+  refine SlabSoundAt.bind (SlabSound.at (addNoOverflowW_sound w e0 e1) s11)
+    fun s01 s12 E12 h01 => ?_
+  refine SlabSoundAt.bind (SlabSound.at (addNoOverflowW_sound w e2 e3) s12)
+    fun s23 s13 E13 h23 => ?_
+  refine SlabSoundAt.bind (SlabSound.at (addNoOverflowW_sound w e4 e5) s13)
+    fun s45 s14 E14 h45 => ?_
+  refine SlabSoundAt.bind (SlabSound.at (addNoOverflowW_sound w e6 e7) s14)
+    fun s67 s15 E15 h67 => ?_
+  refine SlabSoundAt.bind (SlabSound.at (addNoOverflowW_sound w s01 s23) s15)
+    fun s03 s16 E16 h03 => ?_
+  refine SlabSoundAt.bind (SlabSound.at (addNoOverflowW_sound w s45 s67) s16)
+    fun s47 s17 E17 h47 => ?_
+  refine SlabSoundAt.bind (SlabSound.at (addNoOverflowW_sound w s03 s47) s17)
+    fun totalAmt s18 E18 hTot => ?_
+  refine SlabSoundAt.bind (SlabSound.at (allocPrivVec_sound w 4) s18) fun outGuardRoot s19 E19 _ => ?_
+  refine SlabSoundAt.bind (SlabSound.at
+    (turboShake1BlockW_sound w own5Tag (pkPrf ++w outGuardRoot) poolDomain) s19)
+    fun outOwnerRoot s20 E20 hOutOwn => ?_
   refine SlabSoundAt.bind (SlabSound.at (allocPrivVec_sound w 4) s20) fun outAppTag s21 E21 _ => ?_
   refine SlabSoundAt.bind (SlabSound.at (assertZeroVec_sound w outAppTag) s21)
     fun _ s22 E22 hAppZero => ?_
   refine SlabSoundAt.bind (SlabSound.at (allocPrivVec_sound w 3) s22) fun outSalt s23 E23 _ => ?_
   obtain ⟨pSk, m1⟩ := allocPrivVec_run w E1
-  obtain ⟨pGuard, m2⟩ := allocPrivVec_run w E2
-  obtain ⟨pTx, m3⟩ := allocPrivVec_run w E3
-  have n4 := (turboShake1BlockW_adv pk5Tag skSpend poolDomain).of_run E4
-  have n5 := (turboShake1BlockW_adv own5Tag (pkPrf ++w guardRoot) poolDomain).of_run E5
-  have hIn := consolidateInputW_adv d pub.poolRoot pub.poolScope skSpend ownerRoot txAsset
-  have n6 := (hIn pub.nf0).of_run E6
-  have n7 := (hIn pub.nf1).of_run E7
-  have n8 := (hIn pub.nf2).of_run E8
-  have n9 := (hIn pub.nf3).of_run E9
-  have n10 := (hIn pub.nf4).of_run E10
-  have n11 := (hIn pub.nf5).of_run E11
-  have n12 := (hIn pub.nf6).of_run E12
-  have n13 := (hIn pub.nf7).of_run E13
+  obtain ⟨pTx, m2⟩ := allocPrivVec_run w E2
+  have n3 := (turboShake1BlockW_adv pk5Tag skSpend poolDomain).of_run E3
+  have hIn := consolidateInputW_adv d pub.poolRoot pub.poolScope skSpend pkPrf txAsset
+  have n4 := (hIn pub.nf0).of_run E4
+  have n5 := (hIn pub.nf1).of_run E5
+  have n6 := (hIn pub.nf2).of_run E6
+  have n7 := (hIn pub.nf3).of_run E7
+  have n8 := (hIn pub.nf4).of_run E8
+  have n9 := (hIn pub.nf5).of_run E9
+  have n10 := (hIn pub.nf6).of_run E10
+  have n11 := (hIn pub.nf7).of_run E11
+  have n12 : s12.nextWord = s11.nextWord + 1 := congrArg (fun p => p.2.nextWord) E12
+  have n13 : s13.nextWord = s12.nextWord + 1 := congrArg (fun p => p.2.nextWord) E13
   have n14 : s14.nextWord = s13.nextWord + 1 := congrArg (fun p => p.2.nextWord) E14
   have n15 : s15.nextWord = s14.nextWord + 1 := congrArg (fun p => p.2.nextWord) E15
   have n16 : s16.nextWord = s15.nextWord + 1 := congrArg (fun p => p.2.nextWord) E16
   have n17 : s17.nextWord = s16.nextWord + 1 := congrArg (fun p => p.2.nextWord) E17
   have n18 : s18.nextWord = s17.nextWord + 1 := congrArg (fun p => p.2.nextWord) E18
-  have n19 : s19.nextWord = s18.nextWord + 1 := congrArg (fun p => p.2.nextWord) E19
-  have n20 : s20.nextWord = s19.nextWord + 1 := congrArg (fun p => p.2.nextWord) E20
+  obtain ⟨pOutGuard, m19⟩ := allocPrivVec_run w E19
+  have n20 := (turboShake1BlockW_adv own5Tag (pkPrf ++w outGuardRoot) poolDomain).of_run E20
   have m21 := (allocPrivVec_run w E21).2
   have n22 : s22.nextWord = s21.nextWord := congrArg (fun p => p.2.nextWord) E22
   obtain ⟨pOutSalt, -⟩ := allocPrivVec_run w E23
   have qSk : skSpend.vals w = wordsAt w s.nextWord 4 := pSk
-  have qGuard : guardRoot.vals w = wordsAt w (s.nextWord + 4) 4 := by rw [pGuard, m1]
-  have qTx : txAsset.vals w = wordsAt w (s.nextWord + 8) 4 := by
-    rw [pTx, show s2.nextWord = s.nextWord + 8 by omega]
-  have b0 : s5.nextWord = consInBase s.nextWord d 0 := by unfold consInBase; omega
-  have b1 : s6.nextWord = consInBase s.nextWord d 1 := by unfold consInBase; omega
-  have b2 : s7.nextWord = consInBase s.nextWord d 2 := by unfold consInBase; omega
-  have b3 : s8.nextWord = consInBase s.nextWord d 3 := by unfold consInBase; omega
-  have b4 : s9.nextWord = consInBase s.nextWord d 4 := by unfold consInBase; omega
-  have b5 : s10.nextWord = consInBase s.nextWord d 5 := by unfold consInBase; omega
-  have b6 : s11.nextWord = consInBase s.nextWord d 6 := by unfold consInBase; omega
-  have b7 : s12.nextWord = consInBase s.nextWord d 7 := by unfold consInBase; omega
-  have qOutSalt : outSalt.vals w = wordsAt w (consInBase s.nextWord d 8 + 11) 3 := by
-    rw [pOutSalt, show s22.nextWord = consInBase s.nextWord d 8 + 11 by unfold consInBase; omega]
+  have qTx : txAsset.vals w = wordsAt w (s.nextWord + 4) 4 := by rw [pTx, m1]
+  have b0 : s3.nextWord = consInBase s.nextWord d 0 := by unfold consInBase; omega
+  have b1 : s4.nextWord = consInBase s.nextWord d 1 := by unfold consInBase; omega
+  have b2 : s5.nextWord = consInBase s.nextWord d 2 := by unfold consInBase; omega
+  have b3 : s6.nextWord = consInBase s.nextWord d 3 := by unfold consInBase; omega
+  have b4 : s7.nextWord = consInBase s.nextWord d 4 := by unfold consInBase; omega
+  have b5 : s8.nextWord = consInBase s.nextWord d 5 := by unfold consInBase; omega
+  have b6 : s9.nextWord = consInBase s.nextWord d 6 := by unfold consInBase; omega
+  have b7 : s10.nextWord = consInBase s.nextWord d 7 := by unfold consInBase; omega
+  have qOutGuard : outGuardRoot.vals w = wordsAt w (consInBase s.nextWord d 8 + 7) 4 := by
+    rw [pOutGuard, show s18.nextWord = consInBase s.nextWord d 8 + 7 by unfold consInBase; omega]
+  have qOutSalt : outSalt.vals w = wordsAt w (consInBase s.nextWord d 8 + 340) 3 := by
+    rw [pOutSalt, show s22.nextWord = consInBase s.nextWord d 8 + 340 by unfold consInBase; omega]
   rw [b0] at hp0
   rw [b1] at hp1
   rw [b2] at hp2
@@ -668,7 +685,7 @@ theorem pool5ConsolidateBody_soundAt (w : Nat → BitVec 64) (d : Nat) (hd : 2 *
   rw [b7] at hp7
   apply SlabSound.at
   apply (turboShake1BlockW_sound w note5Tag
-    (txAsset ++w WVec.ofSingle totalAmt ++w ownerRoot ++w outAppTag ++w outSalt) poolDomain).step
+    (txAsset ++w WVec.ofSingle totalAmt ++w outOwnerRoot ++w outAppTag ++w outSalt) poolDomain).step
   intro cmOutCalc hCmOut
   apply (assertEqVec_sound w pub.cmOut cmOutCalc).step; intro _ hCmEq
   apply (assertPairwiseActiveNeq_sound w
@@ -676,29 +693,25 @@ theorem pool5ConsolidateBody_soundAt (w : Nat → BitVec 64) (d : Nat) (hd : 2 *
      (en4, pub.nf4), (en5, pub.nf5), (en6, pub.nf6), (en7, pub.nf7)]).step
   intro _ hPair
   apply SlabSound.pure
-  have hPkEq : pkPrf.vals w = pkPrf5 (skSpend.vals w) := by
-    simpa [turboShake1Block32_eq_hash32Lo, pkPrf5] using hPk
-  have hOwnEq : ownerRoot.vals w = ownerRoot5 (pkPrf5 (skSpend.vals w)) (guardRoot.vals w) := by
-    simpa [turboShake1Block32_eq_hash32Lo, ownerRoot5, hPkEq] using hOwn
+  have hOutOwnEq : outOwnerRoot.vals w = ownerRoot5 (pkPrf5 (skSpend.vals w)) (outGuardRoot.vals w) := by
+    simpa [turboShake1Block32_eq_hash32Lo, ownerRoot5, hPkEq] using hOutOwn
   have hSum : (totalAmt.val w).toNat =
       (e0.val w).toNat + (e1.val w).toNat + (e2.val w).toNat + (e3.val w).toNat +
       (e4.val w).toNat + (e5.val w).toNat + (e6.val w).toNat + (e7.val w).toNat := by
     omega
   have hOutEq : pub.cmOut.vals w = note5Commit (txAsset.vals w) (totalAmt.val w)
-      (ownerRoot5 (pkPrf5 (skSpend.vals w)) (guardRoot.vals w))
+      (ownerRoot5 (pkPrf5 (skSpend.vals w)) (outGuardRoot.vals w))
       (List.replicate 4 0#64) (outSalt.vals w) := by
     rw [hCmEq]
-    simpa [turboShake1Block32_eq_hash32Lo, note5Commit, note5Words, hOwnEq, hAppZero,
+    simpa [turboShake1Block32_eq_hash32Lo, note5Commit, note5Words, hOutOwnEq, hAppZero,
       List.append_assoc] using hCmOut
-  generalize ownerRoot.vals w = ownR at v0 v1 v2 v3 v4 v5 v6 v7 ha0 ha1 ha2 ha3 ha4 ha5 ha6 ha7 hp0 hp1 hp2 hp3 hp4 hp5 hp6 hp7 hOwnEq
-  subst hOwnEq
   simp only [List.map_cons, List.map_nil, ha0, ha1, ha2, ha3, ha4, ha5, ha6, ha7] at hPair
-  exact ⟨rfl, ⟨skSpend.vals w, guardRoot.vals w, txAsset.vals w,
+  exact ⟨rfl, ⟨skSpend.vals w, txAsset.vals w,
     e0.val w, e1.val w, e2.val w, e3.val w, e4.val w, e5.val w, e6.val w, e7.val w,
-    totalAmt.val w, outSalt.vals w,
-    skSpend.vals_length w, guardRoot.vals_length w, txAsset.vals_length w, outSalt.vals_length w,
+    totalAmt.val w, outGuardRoot.vals w, outSalt.vals w,
+    skSpend.vals_length w, txAsset.vals_length w, outGuardRoot.vals_length w, outSalt.vals_length w,
     v0, v1, v2, v3, v4, v5, v6, v7, hSum, hOutEq, hPair⟩,
-    qSk, qGuard, qTx, hp0, hp1, hp2, hp3, hp4, hp5, hp6, hp7, qOutSalt⟩
+    qSk, qTx, hp0, hp1, hp2, hp3, hp4, hp5, hp6, hp7, qOutGuard, qOutSalt⟩
 
 /-- The public handles of `pool5ConsolidateM` and the state its body starts from (after the `48`
 public words). -/
@@ -790,28 +803,30 @@ theorem pool5ConsolidateCircuit_sat_implies_valid (d : Nat) (hd : 2 * d < 64)
 /-- An active consolidation input occupies its claimed slot in `leaves`. The pool-level teeth below
 assume it; the circuit gives the weaker `ActiveResolved`, whose other cases are the empty leaf and a
 collision. -/
-def ActiveInPool (leaves : Pool) (txAsset ownerRoot : List (BitVec 64))
+def ActiveInPool (leaves : Pool) (txAsset : List (BitVec 64))
     {d : Nat} {poolRoot poolScope skSpend nf : List (BitVec 64)} {effAmt : BitVec 64}
-    (vin : ValidConsolidateInput d poolRoot poolScope skSpend ownerRoot txAsset nf effAmt) : Prop :=
+    (vin : ValidConsolidateInput d poolRoot poolScope skSpend txAsset nf effAmt) : Prop :=
   vin.active = true →
-    leaves vin.leafIdx.toNat = some (note5Commit txAsset vin.amt ownerRoot vin.appTag vin.salt)
+    leaves vin.leafIdx.toNat =
+      some (note5Commit txAsset vin.amt (ownerRoot5 (pkPrf5 skSpend) vin.guardRoot) vin.appTag vin.salt)
 
 /-- An active consolidation input is `SlotResolved` at its claimed slot: the slot holds its
 commitment, or the commitment is the empty leaf, or the input's own authentication path collides
 with the tree. -/
-def ActiveResolved (leaves : Pool) (txAsset ownerRoot : List (BitVec 64))
+def ActiveResolved (leaves : Pool) (txAsset : List (BitVec 64))
     {d : Nat} {poolRoot poolScope skSpend nf : List (BitVec 64)} {effAmt : BitVec 64}
-    (vin : ValidConsolidateInput d poolRoot poolScope skSpend ownerRoot txAsset nf effAmt) : Prop :=
+    (vin : ValidConsolidateInput d poolRoot poolScope skSpend txAsset nf effAmt) : Prop :=
   vin.active = true →
-    SlotResolved d leaves (note5Commit txAsset vin.amt ownerRoot vin.appTag vin.salt)
+    SlotResolved d leaves
+      (note5Commit txAsset vin.amt (ownerRoot5 (pkPrf5 skSpend) vin.guardRoot) vin.appTag vin.salt)
       vin.leafIdx.toNat
 
 /-- An active `ValidConsolidateInput` against `pool5Root d leaves` resolves its slot. -/
 theorem validConsolidateInput_extract_slot (d : Nat) (leaves : Pool)
     (hleaves : ∀ j leaf, leaves j = some leaf → leaf.length = 4)
-    {poolScope skSpend ownerRoot txAsset nf : List (BitVec 64)} {effAmt : BitVec 64}
-    (vin : ValidConsolidateInput d (pool5Root d leaves) poolScope skSpend ownerRoot txAsset nf effAmt) :
-    ActiveResolved leaves txAsset ownerRoot vin := by
+    {poolScope skSpend txAsset nf : List (BitVec 64)} {effAmt : BitVec 64}
+    (vin : ValidConsolidateInput d (pool5Root d leaves) poolScope skSpend txAsset nf effAmt) :
+    ActiveResolved leaves txAsset vin := by
   intro hact
   have hm := vin.hactiveMember hact
   rw [vin.hactiveAsset hact] at hm
@@ -820,10 +835,11 @@ theorem validConsolidateInput_extract_slot (d : Nat) (leaves : Pool)
 /-- **`pool5ConsolidateCircuit_sound` (`8-to-1` `DRGPOOL5` Pool Soundness):**
 Against any pool `leaves` with root `pool5Root d leaves`, a satisfying trace of
 `pool5ConsolidateCircuit d` yields a `ValidPool5Consolidate` where every active input slot `0..7`
-is `SlotResolved` at its own `leafIdx < 4 ^ d` sharing `(txAsset, ownerRoot)` (the slot holds the
-input's commitment, or that commitment is the empty leaf, or a path from it reaches the root at
-its index and every such path, the trace's own included, has two colliding node calls), dummy
-slots contribute `0` with zero nullifiers, and `cmOut` commits to their exact overflow-free sum.
+is `SlotResolved` at its own `leafIdx < 4 ^ d` sharing `(skSpend, txAsset)` under its own
+diversified `guardRoot` (the slot holds the input's commitment, or that commitment is the empty
+leaf, or a path from it reaches the root at its index and every such path, the trace's own
+included, has two colliding node calls), dummy slots contribute `0` with zero nullifiers, and
+`cmOut` commits to their exact overflow-free sum under `outGuardRoot`.
 Every opening is the trace's own words (`ConsolidateOpeningAt w 48`). -/
 theorem pool5ConsolidateCircuit_sound (d : Nat) (hd : 2 * d < 64) (leaves : Pool)
     (hleaves : ∀ j leaf, leaves j = some leaf → leaf.length = 4)
@@ -839,14 +855,14 @@ theorem pool5ConsolidateCircuit_sound (d : Nat) (hd : 2 * d < 64) (leaves : Pool
     ∃ (v : ValidPool5Consolidate d (pool5Root d leaves) poolScope
         nf0 nf1 nf2 nf3 nf4 nf5 nf6 nf7 cmOut),
       ConsolidateOpeningAt w 48 v ∧
-      ActiveResolved leaves v.txAsset (ownerRoot5 (pkPrf5 v.skSpend) v.guardRoot) v.in0 ∧
-      ActiveResolved leaves v.txAsset (ownerRoot5 (pkPrf5 v.skSpend) v.guardRoot) v.in1 ∧
-      ActiveResolved leaves v.txAsset (ownerRoot5 (pkPrf5 v.skSpend) v.guardRoot) v.in2 ∧
-      ActiveResolved leaves v.txAsset (ownerRoot5 (pkPrf5 v.skSpend) v.guardRoot) v.in3 ∧
-      ActiveResolved leaves v.txAsset (ownerRoot5 (pkPrf5 v.skSpend) v.guardRoot) v.in4 ∧
-      ActiveResolved leaves v.txAsset (ownerRoot5 (pkPrf5 v.skSpend) v.guardRoot) v.in5 ∧
-      ActiveResolved leaves v.txAsset (ownerRoot5 (pkPrf5 v.skSpend) v.guardRoot) v.in6 ∧
-      ActiveResolved leaves v.txAsset (ownerRoot5 (pkPrf5 v.skSpend) v.guardRoot) v.in7 := by
+      ActiveResolved leaves v.txAsset v.in0 ∧
+      ActiveResolved leaves v.txAsset v.in1 ∧
+      ActiveResolved leaves v.txAsset v.in2 ∧
+      ActiveResolved leaves v.txAsset v.in3 ∧
+      ActiveResolved leaves v.txAsset v.in4 ∧
+      ActiveResolved leaves v.txAsset v.in5 ∧
+      ActiveResolved leaves v.txAsset v.in6 ∧
+      ActiveResolved leaves v.txAsset v.in7 := by
   have hRootLen : (pool5Root d leaves).length = 4 :=
     treeNode_length (poolLeaf leaves) (poolLeaf_length leaves hleaves) d 0
   obtain ⟨v, hv⟩ := pool5ConsolidateCircuit_sat_implies_valid d hd
@@ -891,8 +907,8 @@ commitment call and the commitment call of the note stored at its slot are a one
 theorem tooth_consolidate_cross_asset_pool_collision {d : Nat} {leaves : Pool}
     {poolScope nf0 nf1 nf2 nf3 nf4 nf5 nf6 nf7 cmOut : List (BitVec 64)}
     (v : ValidPool5Consolidate d (pool5Root d leaves) poolScope nf0 nf1 nf2 nf3 nf4 nf5 nf6 nf7 cmOut)
-    (hs0 : ActiveInPool leaves v.txAsset (ownerRoot5 (pkPrf5 v.skSpend) v.guardRoot) v.in0)
-    (hs1 : ActiveInPool leaves v.txAsset (ownerRoot5 (pkPrf5 v.skSpend) v.guardRoot) v.in1)
+    (hs0 : ActiveInPool leaves v.txAsset v.in0)
+    (hs1 : ActiveInPool leaves v.txAsset v.in1)
     (ha0 : v.in0.active = true) (ha1 : v.in1.active = true)
     (assetA assetB ownA ownB tagA tagB saltA saltB : List (BitVec 64)) (amtA amtB : BitVec 64)
     (hAA : assetA.length = 4) (hOA : ownA.length = 4) (hTA : tagA.length = 4) (hSA : saltA.length = 3)
@@ -902,29 +918,29 @@ theorem tooth_consolidate_cross_asset_pool_collision {d : Nat} {leaves : Pool}
     (hDiffAsset : assetA ≠ assetB) :
     TraceCollision
         [(note5Tag, note5Words v.txAsset v.in0.amt
-            (ownerRoot5 (pkPrf5 v.skSpend) v.guardRoot) v.in0.appTag v.in0.salt),
+            (ownerRoot5 (pkPrf5 v.skSpend) v.in0.guardRoot) v.in0.appTag v.in0.salt),
          (note5Tag, note5Words assetA amtA ownA tagA saltA)] ∨
       TraceCollision
         [(note5Tag, note5Words v.txAsset v.in1.amt
-            (ownerRoot5 (pkPrf5 v.skSpend) v.guardRoot) v.in1.appTag v.in1.salt),
+            (ownerRoot5 (pkPrf5 v.skSpend) v.in1.guardRoot) v.in1.appTag v.in1.salt),
          (note5Tag, note5Words assetB amtB ownB tagB saltB)] := by
   have hcm0 : note5Commit v.txAsset v.in0.amt
-      (ownerRoot5 (pkPrf5 v.skSpend) v.guardRoot) v.in0.appTag v.in0.salt =
+      (ownerRoot5 (pkPrf5 v.skSpend) v.in0.guardRoot) v.in0.appTag v.in0.salt =
       note5Commit assetA amtA ownA tagA saltA :=
     Option.some.inj ((hs0 ha0).symm.trans hLeaf0)
   have hcm1 : note5Commit v.txAsset v.in1.amt
-      (ownerRoot5 (pkPrf5 v.skSpend) v.guardRoot) v.in1.appTag v.in1.salt =
+      (ownerRoot5 (pkPrf5 v.skSpend) v.in1.guardRoot) v.in1.appTag v.in1.salt =
       note5Commit assetB amtB ownB tagB saltB :=
     Option.some.inj ((hs1 ha1).symm.trans hLeaf1)
   by_cases hA : v.txAsset = assetA
   · have hNeB : v.txAsset ≠ assetB := by rw [hA]; exact hDiffAsset
     exact Or.inr <| pool5_distinct_note_openings_collision
-      v.txAsset (ownerRoot5 (pkPrf5 v.skSpend) v.guardRoot) v.in1.appTag v.in1.salt
+      v.txAsset (ownerRoot5 (pkPrf5 v.skSpend) v.in1.guardRoot) v.in1.appTag v.in1.salt
       assetB ownB tagB saltB v.in1.amt amtB
       v.htxAsset rfl v.in1.happ v.in1.hsalt hAB hOB hTB hSB hcm1
       (fun h => hNeB (by injection h))
   · exact Or.inl <| pool5_distinct_note_openings_collision
-      v.txAsset (ownerRoot5 (pkPrf5 v.skSpend) v.guardRoot) v.in0.appTag v.in0.salt
+      v.txAsset (ownerRoot5 (pkPrf5 v.skSpend) v.in0.guardRoot) v.in0.appTag v.in0.salt
       assetA ownA tagA saltA v.in0.amt amtA
       v.htxAsset rfl v.in0.happ v.in0.hsalt hAA hOA hTA hSA hcm0
       (fun h => hA (by injection h))
@@ -934,25 +950,25 @@ If a `DRGPOOL5` leaf at `vin.leafIdx` commits to a typed note (`tag ≠ [0, 0, 0
 it as an active slot of `pool5ConsolidateCircuit` is a one-block `TurboSHAKE256` collision
 between the input's commitment call and the stored note's commitment call. -/
 theorem tooth_consolidate_typed_note_pool_collision {d : Nat} {leaves : Pool}
-    {poolScope skSpend ownerRoot txAsset nf : List (BitVec 64)} {effAmt : BitVec 64}
-    (htx : txAsset.length = 4) (hown : ownerRoot.length = 4)
-    (vin : ValidConsolidateInput d (pool5Root d leaves) poolScope skSpend ownerRoot txAsset nf effAmt)
-    (hslot : ActiveInPool leaves txAsset ownerRoot vin)
+    {poolScope skSpend txAsset nf : List (BitVec 64)} {effAmt : BitVec 64}
+    (htx : txAsset.length = 4)
+    (vin : ValidConsolidateInput d (pool5Root d leaves) poolScope skSpend txAsset nf effAmt)
+    (hslot : ActiveInPool leaves txAsset vin)
     (hact : vin.active = true)
     (a own tag salt : List (BitVec 64)) (amt : BitVec 64)
     (ha : a.length = 4) (ho : own.length = 4) (ht : tag.length = 4) (hs : salt.length = 3)
     (hLeaf : leaves vin.leafIdx.toNat = some (note5Commit a amt own tag salt))
     (htyped : tag ≠ List.replicate 4 0#64) :
     TraceCollision
-      [(note5Tag, note5Words txAsset vin.amt ownerRoot vin.appTag vin.salt),
+      [(note5Tag, note5Words txAsset vin.amt (ownerRoot5 (pkPrf5 skSpend) vin.guardRoot) vin.appTag vin.salt),
        (note5Tag, note5Words a amt own tag salt)] := by
-  have hcm : note5Commit txAsset vin.amt ownerRoot vin.appTag vin.salt =
+  have hcm : note5Commit txAsset vin.amt (ownerRoot5 (pkPrf5 skSpend) vin.guardRoot) vin.appTag vin.salt =
       note5Commit a amt own tag salt :=
     Option.some.inj ((hslot hact).symm.trans hLeaf)
   have hzero : vin.appTag = List.replicate 4 0#64 := vin.hactiveStandard hact
   exact pool5_distinct_note_openings_collision
-    txAsset ownerRoot vin.appTag vin.salt a own tag salt vin.amt amt
-    htx hown vin.happ vin.hsalt ha ho ht hs hcm
+    txAsset (ownerRoot5 (pkPrf5 skSpend) vin.guardRoot) vin.appTag vin.salt a own tag salt vin.amt amt
+    htx rfl vin.happ vin.hsalt ha ho ht hs hcm
     (fun heq => htyped ((congrArg (fun x => x.2.2.2.1) heq).symm.trans hzero))
 
 /-! ## 5. Fast-Test (`d = 2`) `WPRG` v1 Emission -/

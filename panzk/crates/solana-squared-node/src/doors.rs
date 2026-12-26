@@ -50,7 +50,7 @@ pub const MOST_BAD: usize = (1 << (2 * SETS_DEPTH)) - 1;
 const LISTS: usize = 32;
 /// Roots of the clean set that an admission may be by. The set only grows, so an earlier root is of fewer notes.
 const ROOTS: usize = 64;
-const PROFILE: BinZkProfile = BinZkProfile::Everyday80;
+pub const PROFILE: BinZkProfile = BinZkProfile::Standard128;
 /// An ML-DSA-44 signature.
 const SIGNATURE: usize = 2_420;
 const WORD: &[u8] = b"solana-squared.issuer-word/v1";
@@ -618,7 +618,8 @@ impl Doors {
         let policy = |p: &CredentialPolicy| {
             json!({
                 "venue": hex::encode(p.venue), "schema": dec(p.schema_id), "must_show": dec(p.must_show), "shown": p.shown.map(dec),
-                "range": [dec(p.range.0), dec(p.range.1)], "association": p.association, "profile": "everyday80",
+                "range": [dec(p.range.0), dec(p.range.1)], "association": p.association,
+                "profile": if p.profile == BinZkProfile::Standard128 { "standard128" } else { "everyday80" },
             })
         };
         json!({

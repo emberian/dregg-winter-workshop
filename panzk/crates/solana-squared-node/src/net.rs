@@ -646,6 +646,13 @@ struct RenewRequest {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct ConsolidateRequest {
+    consolidation: String,
+    kept: WalletRecord,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct FaucetRequest {
     address: String,
 }
@@ -710,6 +717,10 @@ fn swap_action(r: FlowSwapRequest) -> MempoolAction {
 
 fn renew_action(r: RenewRequest) -> MempoolAction {
     MempoolAction::ShieldedRenew { spend_wire_hex: r.spend, kept: r.kept.into(), admission_hex: None }
+}
+
+fn consolidate_action(r: ConsolidateRequest) -> MempoolAction {
+    MempoolAction::ShieldedConsolidate { consolidation_wire_hex: r.consolidation, kept: r.kept.into() }
 }
 
 fn exit_action(r: ExitRequest) -> MempoolAction {
@@ -1416,6 +1427,7 @@ impl Server {
             "/swap" => self.act(path, body, |b| admitted(b, |b| parse(b).map(swap_action))).await,
             "/exit" => self.act(path, body, |b| admitted(b, |b| parse(b).map(exit_action))).await,
             "/renew" => self.act(path, body, |b| admitted(b, |b| parse(b).map(renew_action))).await,
+            "/consolidate" => self.act(path, body, |b| parse(b).map(consolidate_action)).await,
             "/verifier/check" => match parse::<VerifierRequest>(&body) {
                 Ok(r) => self.asked(RpcRequest::JudgeVerifier { address_hex: r.address, verifier_hex: r.verifier, zolean_cert_hex: r.certificate, over: r.programs.map(|p| (p, r.same)) }).await,
                 Err(e) => bad(e),

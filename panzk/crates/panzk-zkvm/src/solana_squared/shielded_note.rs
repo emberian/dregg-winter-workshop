@@ -138,6 +138,14 @@ pub const FLOW_KEY_SBF: Hash = [
     0x8f, 0x8f, 0x46, 0x22, 0x17, 0x53, 0x14, 0xef, 0xb8, 0x30, 0x09, 0xb6, 0xd0, 0x86, 0x76, 0x1e,
 ];
 
+/// The digest of the banked `8-to-1` dust consolidation circuit (`PoolBanked.pool5ConsolidateBanked 12`).
+/// Verified against `shielded_consolidate::consolidate_circuit().digest50()` by unit tests.
+pub const CONSOLIDATE_CIRCUIT: Digest = [
+    0xb3, 0x74, 0x87, 0x9e, 0x71, 0x5b, 0x57, 0xfb, 0x45, 0x79, 0x13, 0xbc, 0x20, 0x1a, 0xdd, 0xe9, 0x1a,
+    0x4c, 0xf0, 0xbd, 0xe6, 0x2d, 0xae, 0xaa, 0x22, 0x4a, 0xe2, 0xcc, 0xc7, 0x95, 0xfd, 0x02, 0xff, 0xb9,
+    0x92, 0x8f, 0xb4, 0xc0, 0x06, 0x7a, 0x98, 0x72, 0xb2, 0x91, 0x7a, 0x44, 0x26, 0x74, 0x02, 0x25,
+];
+
 /// The digest of a key on Solana where a [`Digest`] is asked for.
 pub fn wide_circuit(d: &Hash) -> Digest {
     std::array::from_fn(|i| d.get(i).copied().unwrap_or(0))
@@ -178,6 +186,11 @@ impl ShieldedKey {
         self.out.filter(|o| o.legs).map_or(CIRCUITS[0], |o| wide_circuit(&o.key))
     }
 
+    /// The digest by which a [`ConsolidateJob`] names the circuit that consolidates the account's notes.
+    pub fn consolidate_circuit(&self) -> Digest {
+        CONSOLIDATE_CIRCUIT
+    }
+
     /// The nullifier epoch of a slot.
     pub fn epoch(&self, slot: u64) -> u64 {
         slot / self.epoch_slots.max(1)
@@ -197,6 +210,11 @@ pub fn swap_binding(scope: &Hash, key: &Digest, until: u64) -> Hash {
 /// What a renewal is bound to: the account.
 pub fn renew_binding(scope: &Hash) -> Hash {
     hash32(b"solana-squared.shielded-renew/v1", &[scope])
+}
+
+/// What an `8-to-1` dust consolidation is bound to: the account.
+pub fn consolidate_binding(scope: &Hash) -> Hash {
+    hash32(b"solana-squared.shielded-consolidate/v1", &[scope])
 }
 
 pub fn exit_binding(scope: &Hash, to: &Root, lamports: u64, fee: u64) -> Hash {
@@ -453,6 +471,14 @@ pub fn receive(wallet: &Wallet, sk: &Hash, records: &[NoteRecord]) -> Vec<(usize
 
 // --- A spend, before it is proved ---
 
+/// A real second input note spent alongside [`Spending::owned`] in a 2-input `Pool5Spend`.
+#[derive(Clone, Debug)]
+pub struct SecondInput {
+    pub owned: Owned,
+    pub at: u32,
+    pub path: Vec<QuadStep>,
+}
+
 /// All that a proof of a spend is made from.
 #[derive(Clone, Debug)]
 pub struct Spending {
@@ -462,6 +488,8 @@ pub struct Spending {
     pub owned: Owned,
     pub at: u32,
     pub path: Vec<QuadStep>,
+    /// Optional real second input note (`in_notes[1]`) of the same asset, at a distinct leaf index under `root`.
+    pub second: Option<SecondInput>,
     pub root: Hash,
     /// What it becomes, all of the note's asset, and the lamports that leave.
     pub made: [DrgPool5Note; 3],
@@ -472,29 +500,61 @@ impl Spending {
     /// Spend `owned`, at `at` in `tree`. `None` when it is not there.
     pub fn new(scope: Hash, binding: Hash, owned: &Owned, at: u32, tree: &SparsePool5Tree, made: [DrgPool5Note; 3], out: u64) -> Option<Self> {
         let (path, root) = tree.opening(at)?;
-        let s = Spending { scope, binding, owned: *owned, at, path, root, made, out };
+        let s = Spending { scope, binding, owned: *owned, at, path, second: None, root, made, out };
         (quad_path_root(&owned.note.commitment(), &s.path) == root).then_some(s)
     }
 
-    /// The nullifier the note is spent under.
+    /// Attach a real second input note at `at` in `tree` (`in_notes[1]`).
+    /// `None` if a second input is already set, `owned` is of another asset, `at == self.at`, or `tree` does not open `owned` under `self.root`.
+    pub fn with_second(mut self, owned: &Owned, at: u32, tree: &SparsePool5Tree) -> Option<Self> {
+        if self.second.is_some() || owned.note.asset_id != self.owned.note.asset_id || at == self.at {
+            return None;
+        }
+        let (path, root) = tree.opening(at)?;
+        if root != self.root || quad_path_root(&owned.note.commitment(), &path) != root {
+            return None;
+        }
+        self.second = Some(SecondInput { owned: *owned, at, path });
+        Some(self)
+    }
+
+    /// Total input value across the 1 or 2 real input notes.
+    pub fn input_amount(&self) -> Option<u64> {
+        match &self.second {
+            None => Some(self.owned.note.amount),
+            Some(sec) => self.owned.note.amount.checked_add(sec.owned.note.amount),
+        }
+    }
+
+    /// The nullifier the first note is spent under.
     pub fn nullifier(&self) -> Hash {
         pool5_nullifier(&self.owned.key, &self.owned.note.commitment(), self.at.into(), &self.scope)
     }
+
+    /// The nullifier the real second input note is spent under, if one is attached.
+    pub fn second_nullifier(&self) -> Option<Hash> {
+        self.second.as_ref().map(|sec| pool5_nullifier(&sec.owned.key, &sec.owned.note.commitment(), sec.at.into(), &self.scope))
+    }
 }
 
-/// The notes an intent makes: the intent note, the change under `change` (its owner and salt), and an empty one. `None` when the note
-/// has less than the offer, or another asset.
-pub fn intent_notes(asset: Asset, owned: &Owned, offer: &Offer, (owner, salt): (Hash, [u8; 24])) -> Option<[DrgPool5Note; 3]> {
+/// The notes an intent makes from a total input amount `total_in` of `asset_id`.
+pub fn intent_notes_from_total(asset: Asset, asset_id: Hash, total_in: u64, offer: &Offer, (owner, salt): (Hash, [u8; 24])) -> Option<[DrgPool5Note; 3]> {
     let intent = offer.note(asset);
-    let left = owned.note.amount.checked_sub(offer.amount).filter(|_| intent.asset_id == owned.note.asset_id)?;
+    let left = total_in.checked_sub(offer.amount).filter(|_| intent.asset_id == asset_id)?;
     let mut none = salt;
     none[0] ^= 1;
     Some([intent, DrgPool5Note::standard(intent.asset_id, left, owner, salt), DrgPool5Note::standard(intent.asset_id, 0, owner, none)])
 }
 
-/// The notes an exit of `out` lamports makes: the change under `change`, and two empty ones.
-pub fn exit_notes(owned: &Owned, out: u64, (owner, salt): (Hash, [u8; 24])) -> Option<[DrgPool5Note; 3]> {
-    let left = owned.note.amount.checked_sub(out).filter(|_| owned.note.asset_id == note_asset(NATIVE))?;
+/// The notes an intent makes: the intent note, the change under `change` (its owner and salt), and an empty one. `None` when the note
+/// has less than the offer, or another asset.
+pub fn intent_notes(asset: Asset, owned: &Owned, offer: &Offer, change: (Hash, [u8; 24])) -> Option<[DrgPool5Note; 3]> {
+    intent_notes_from_total(asset, owned.note.asset_id, owned.note.amount, offer, change)
+}
+
+/// The notes an exit of `out` lamports makes from a total input amount `total_in` of `asset_id`.
+pub fn exit_notes_from_total(asset_id: Hash, total_in: u64, out: u64, (owner, salt): (Hash, [u8; 24])) -> Option<[DrgPool5Note; 3]> {
+    let left = total_in.checked_sub(out).filter(|_| asset_id == note_asset(NATIVE))?;
     Some(std::array::from_fn(|i| {
         let mut s = salt;
         s[0] ^= i as u8;
@@ -502,14 +562,51 @@ pub fn exit_notes(owned: &Owned, out: u64, (owner, salt): (Hash, [u8; 24])) -> O
     }))
 }
 
+/// The notes an exit of `out` lamports makes: the change under `change`, and two empty ones.
+pub fn exit_notes(owned: &Owned, out: u64, change: (Hash, [u8; 24])) -> Option<[DrgPool5Note; 3]> {
+    exit_notes_from_total(owned.note.asset_id, owned.note.amount, out, change)
+}
+
+/// The notes a renewal makes from a total input amount `total_in` of `asset_id`.
+pub fn renew_notes_from_total(asset_id: Hash, total_in: u64, amount: u64, keep: (Hash, [u8; 24]), rest: (Hash, [u8; 24])) -> Option<[DrgPool5Note; 3]> {
+    let left = total_in.checked_sub(amount)?;
+    let mut none = rest.1;
+    none[0] ^= 1;
+    let note = |n, (owner, salt)| DrgPool5Note::standard(asset_id, n, owner, salt);
+    Some([note(amount, keep), note(left, rest), note(0, (rest.0, none))])
+}
+
 /// The notes a renewal makes of all of a note: one of `amount` and the rest, under `keep` and `rest` (each an owner and a salt), and an empty one.
 /// `None` when the note has less.
 pub fn renew_notes(owned: &Owned, amount: u64, keep: (Hash, [u8; 24]), rest: (Hash, [u8; 24])) -> Option<[DrgPool5Note; 3]> {
-    let left = owned.note.amount.checked_sub(amount)?;
-    let mut none = rest.1;
+    renew_notes_from_total(owned.note.asset_id, owned.note.amount, amount, keep, rest)
+}
+
+/// The notes a dark Hint-MLWE flow-curve escrow spend makes from a total input amount `total_in` of `asset_id`.
+pub fn flow_order_notes_from_total(
+    asset_id: Hash,
+    total_in: u64,
+    escrow_amount: u64,
+    escrow_app_tag: Hash,
+    escrow_owner: Hash,
+    escrow_salt: [u8; 24],
+    (change_owner, change_salt): (Hash, [u8; 24]),
+) -> Option<[DrgPool5Note; 3]> {
+    let left = total_in.checked_sub(escrow_amount)?;
+    let mut none = change_salt;
     none[0] ^= 1;
-    let note = |n, (owner, salt)| DrgPool5Note::standard(owned.note.asset_id, n, owner, salt);
-    Some([note(amount, keep), note(left, rest), note(0, (rest.0, none))])
+    let escrow = DrgPool5Note {
+        asset_id,
+        amount: escrow_amount,
+        owner_root: escrow_owner,
+        app_tag: escrow_app_tag,
+        salt: escrow_salt,
+    };
+    Some([
+        escrow,
+        DrgPool5Note::standard(asset_id, left, change_owner, change_salt),
+        DrgPool5Note::standard(asset_id, 0, change_owner, none),
+    ])
 }
 
 /// The notes a dark Hint-MLWE flow-curve escrow spend makes: the funded escrow note bound to
@@ -520,23 +617,9 @@ pub fn flow_order_notes(
     escrow_app_tag: Hash,
     escrow_owner: Hash,
     escrow_salt: [u8; 24],
-    (change_owner, change_salt): (Hash, [u8; 24]),
+    change: (Hash, [u8; 24]),
 ) -> Option<[DrgPool5Note; 3]> {
-    let left = owned.note.amount.checked_sub(escrow_amount)?;
-    let mut none = change_salt;
-    none[0] ^= 1;
-    let escrow = DrgPool5Note {
-        asset_id: owned.note.asset_id,
-        amount: escrow_amount,
-        owner_root: escrow_owner,
-        app_tag: escrow_app_tag,
-        salt: escrow_salt,
-    };
-    Some([
-        escrow,
-        DrgPool5Note::standard(owned.note.asset_id, left, change_owner, change_salt),
-        DrgPool5Note::standard(owned.note.asset_id, 0, change_owner, none),
-    ])
+    flow_order_notes_from_total(owned.note.asset_id, owned.note.amount, escrow_amount, escrow_app_tag, escrow_owner, escrow_salt, change)
 }
 
 /// A spend for a prover elsewhere on the owner's device, as the wallet hands it to `prover.wasm`. It has the owner's key.
@@ -551,6 +634,7 @@ pub struct Job {
 }
 
 const JOB_TAG: &[u8; 8] = b"SSQSPND1";
+const JOB_TAG_V2: &[u8; 8] = b"SSQSPND2";
 /// The profiles a ledger may ask for, by their number in a job.
 pub const PROFILES: [BinZkProfile; 2] = [BinZkProfile::Everyday80, BinZkProfile::Standard128];
 
@@ -558,8 +642,9 @@ impl Job {
     pub fn to_bytes(&self) -> Option<Zeroizing<Vec<u8>>> {
         let s = &self.spending;
         // At its whole size at once: no copy with the key is left behind.
+        // 1-input (`SSQSPND1`) is 1,955 B; 2-input (`SSQSPND2`) is 3,310 B (both fit in 4,096 B).
         let mut b = Zeroizing::new(Vec::with_capacity(4096));
-        b.extend(JOB_TAG);
+        b.extend(if s.second.is_some() { JOB_TAG_V2 } else { JOB_TAG });
         b.push(PROFILES.iter().position(|p| *p == self.profile)? as u8);
         b.extend(self.seed);
         b.extend(self.circuit);
@@ -568,6 +653,16 @@ impl Job {
         b.extend(s.out.to_le_bytes());
         [&s.owned.note, &s.made[0], &s.made[1], &s.made[2]].into_iter().for_each(|n| b.extend(n.preimage()));
         s.path.iter().for_each(|p| b.extend(p.siblings.as_flattened()));
+        if let Some(sec) = &s.second {
+            if sec.path.len() != POOL5_QUAD_DEPTH {
+                return None;
+            }
+            b.extend(sec.owned.key);
+            b.extend(sec.owned.guard);
+            b.extend(sec.at.to_le_bytes());
+            b.extend(sec.owned.note.preimage());
+            sec.path.iter().for_each(|p| b.extend(p.siblings.as_flattened()));
+        }
         Some(b)
     }
 
@@ -583,15 +678,204 @@ impl Job {
                 DrgPool5Note::from_preimage(&self.take::<POOL5_NOTE_PREIMAGE_LEN>()?)
             }
         }
-        let mut r = Reader(b.strip_prefix(JOB_TAG)?);
+        let (has_second, rest) = if let Some(r) = b.strip_prefix(JOB_TAG_V2) {
+            (true, r)
+        } else {
+            (false, b.strip_prefix(JOB_TAG)?)
+        };
+        let mut r = Reader(rest);
         let profile = *PROFILES.get(r.take::<1>()?[0] as usize)?;
         let (seed, circuit) = (r.take()?, r.take()?);
         let (scope, binding, key, guard, root) = (r.take()?, r.take()?, r.take()?, r.take()?, r.take()?);
         let (at, out) = (u32::from_le_bytes(r.take()?), u64::from_le_bytes(r.take()?));
         let owned = Owned { note: r.note()?, key, guard };
         let made = [r.note()?, r.note()?, r.note()?];
-        let step = |r: &mut Reader<'_>, l: usize| Some(QuadStep { position: (at >> (2 * l)) as u8 & 3, siblings: [r.take()?, r.take()?, r.take()?] });
-        let path = (0..POOL5_QUAD_DEPTH).map(|l| step(&mut r, l)).collect::<Option<_>>()?;
-        r.0.is_empty().then_some(Job { profile, seed, circuit, spending: Spending { scope, binding, owned, at, path, root, made, out } })
+        let step = |r: &mut Reader<'_>, leaf_at: u32, l: usize| Some(QuadStep { position: (leaf_at >> (2 * l)) as u8 & 3, siblings: [r.take()?, r.take()?, r.take()?] });
+        let path = (0..POOL5_QUAD_DEPTH).map(|l| step(&mut r, at, l)).collect::<Option<_>>()?;
+        let second = if has_second {
+            let (s_key, s_guard) = (r.take()?, r.take()?);
+            let s_at = u32::from_le_bytes(r.take()?);
+            let s_note = r.note()?;
+            let s_path = (0..POOL5_QUAD_DEPTH).map(|l| step(&mut r, s_at, l)).collect::<Option<_>>()?;
+            if s_at == at || s_note.asset_id != owned.note.asset_id {
+                return None;
+            }
+            Some(SecondInput { owned: Owned { note: s_note, key: s_key, guard: s_guard }, at: s_at, path: s_path })
+        } else {
+            None
+        };
+        r.0.is_empty().then_some(Job { profile, seed, circuit, spending: Spending { scope, binding, owned, at, path, second, root, made, out } })
+    }
+}
+
+// --- An 8-to-1 dust consolidation, before it is proved ---
+
+/// Maximum number of active notes merged in one `Pool5Consolidate` proof (`8`).
+pub const CONSOLIDATE_MAX_INPUTS: usize = dreggference_wire::pool5::POOL5_CONSOLIDATE_INPUTS;
+
+/// One active input note of an `8-to-1` dust consolidation.
+#[derive(Clone, Debug)]
+pub struct ConsolidateInput {
+    pub note: DrgPool5Note,
+    pub guard: Hash,
+    pub at: u32,
+    pub path: Vec<QuadStep>,
+}
+
+/// All that an `8-to-1` `Pool5Consolidate` proof is made from (`2..=8` active notes sharing `sk_spend` and `tx_asset_id`).
+#[derive(Clone, Debug)]
+pub struct Consolidating {
+    pub scope: Hash,
+    pub binding: Hash,
+    pub root: Hash,
+    pub sk_spend: Hash,
+    pub tx_asset_id: Hash,
+    pub inputs: Vec<ConsolidateInput>,
+    pub out_guard: Hash,
+    pub out_salt: [u8; 24],
+}
+
+impl Consolidating {
+    /// Merge `2..=8` owned standard notes of the same asset and spend key into one fresh standard note
+    /// under `(sk_spend, out_guard, out_salt)`. `None` if any note is invalid, missing from `tree`, or overflows `u64`.
+    pub fn new(
+        scope: Hash,
+        binding: Hash,
+        owned_inputs: &[(&Owned, u32)],
+        tree: &SparsePool5Tree,
+        out_guard: Hash,
+        out_salt: [u8; 24],
+    ) -> Option<Self> {
+        if !(2..=CONSOLIDATE_MAX_INPUTS).contains(&owned_inputs.len()) {
+            return None;
+        }
+        let first = owned_inputs[0].0;
+        let (sk_spend, tx_asset_id) = (first.key, first.note.asset_id);
+        let root = tree.root();
+        let mut inputs = Vec::with_capacity(owned_inputs.len());
+        let mut total = 0u64;
+        for (i, &(owned, at)) in owned_inputs.iter().enumerate() {
+            if owned.key != sk_spend || owned.note.asset_id != tx_asset_id || !owned.note.is_standard() {
+                return None;
+            }
+            if owned.note.owner_root != owner_of(&sk_spend, &owned.guard) {
+                return None;
+            }
+            if owned_inputs[..i].iter().any(|&(_, prev_at)| prev_at == at) {
+                return None;
+            }
+            total = total.checked_add(owned.note.amount)?;
+            let (path, r) = tree.opening(at)?;
+            if r != root || quad_path_root(&owned.note.commitment(), &path) != root {
+                return None;
+            }
+            inputs.push(ConsolidateInput { note: owned.note, guard: owned.guard, at, path });
+        }
+        Some(Consolidating { scope, binding, root, sk_spend, tx_asset_id, inputs, out_guard, out_salt })
+    }
+
+    /// Total consolidated value across all active input notes.
+    pub fn total_amount(&self) -> Option<u64> {
+        self.inputs.iter().try_fold(0u64, |acc, inp| acc.checked_add(inp.note.amount))
+    }
+
+    /// The single consolidated standard output note.
+    pub fn out_note(&self) -> Option<DrgPool5Note> {
+        Some(DrgPool5Note::standard(self.tx_asset_id, self.total_amount()?, owner_of(&self.sk_spend, &self.out_guard), self.out_salt))
+    }
+
+    /// Active nullifiers in input slot order.
+    pub fn nullifiers(&self) -> Vec<Hash> {
+        self.inputs.iter().map(|inp| pool5_nullifier(&self.sk_spend, &inp.note.commitment(), inp.at.into(), &self.scope)).collect()
+    }
+}
+
+/// An `8-to-1` dust consolidation job for `prover.wasm`. Carries `sk_spend`.
+#[derive(Clone, Debug)]
+pub struct ConsolidateJob {
+    pub profile: BinZkProfile,
+    pub seed: Hash,
+    pub circuit: Digest,
+    pub consolidating: Consolidating,
+}
+
+impl ConsolidateJob {
+    pub const TAG: &'static [u8; 8] = b"SSQCONS1";
+
+    pub fn to_bytes(&self) -> Option<Zeroizing<Vec<u8>>> {
+        let c = &self.consolidating;
+        if !(2..=CONSOLIDATE_MAX_INPUTS).contains(&c.inputs.len()) {
+            return None;
+        }
+        let per_input = 32 + 4 + POOL5_NOTE_PREIMAGE_LEN + POOL5_QUAD_DEPTH * 96;
+        let cap = 8 + 1 + 32 + 50 + 32 * 6 + 24 + 1 + c.inputs.len() * per_input;
+        let mut b = Zeroizing::new(Vec::with_capacity(cap));
+        b.extend(Self::TAG);
+        b.push(PROFILES.iter().position(|p| *p == self.profile)? as u8);
+        b.extend(self.seed);
+        b.extend(self.circuit);
+        [&c.scope, &c.binding, &c.root, &c.sk_spend, &c.tx_asset_id, &c.out_guard].into_iter().for_each(|h| b.extend(h));
+        b.extend(c.out_salt);
+        b.push(c.inputs.len() as u8);
+        for inp in &c.inputs {
+            if inp.path.len() != POOL5_QUAD_DEPTH {
+                return None;
+            }
+            b.extend(inp.guard);
+            b.extend(inp.at.to_le_bytes());
+            b.extend(inp.note.preimage());
+            inp.path.iter().for_each(|p| b.extend(p.siblings.as_flattened()));
+        }
+        Some(b)
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Option<Self> {
+        struct Reader<'a>(&'a [u8]);
+        impl Reader<'_> {
+            fn take<const N: usize>(&mut self) -> Option<[u8; N]> {
+                let (a, rest) = self.0.split_first_chunk::<N>()?;
+                self.0 = rest;
+                Some(*a)
+            }
+            fn note(&mut self) -> Option<DrgPool5Note> {
+                DrgPool5Note::from_preimage(&self.take::<POOL5_NOTE_PREIMAGE_LEN>()?)
+            }
+        }
+        let mut r = Reader(b.strip_prefix(Self::TAG)?);
+        let profile = *PROFILES.get(r.take::<1>()?[0] as usize)?;
+        let (seed, circuit) = (r.take()?, r.take()?);
+        let (scope, binding, root, sk_spend, tx_asset_id, out_guard) = (r.take()?, r.take()?, r.take()?, r.take()?, r.take()?, r.take()?);
+        let out_salt = r.take::<24>()?;
+        let count = usize::from(r.take::<1>()?[0]);
+        if !(2..=CONSOLIDATE_MAX_INPUTS).contains(&count) {
+            return None;
+        }
+        let mut inputs = Vec::with_capacity(count);
+        let mut total = 0u64;
+        for _ in 0..count {
+            let guard = r.take()?;
+            let at = u32::from_le_bytes(r.take()?);
+            let note = r.note()?;
+            let step = |r: &mut Reader<'_>, l: usize| Some(QuadStep { position: (at >> (2 * l)) as u8 & 3, siblings: [r.take()?, r.take()?, r.take()?] });
+            let path = (0..POOL5_QUAD_DEPTH).map(|l| step(&mut r, l)).collect::<Option<Vec<_>>>()?;
+            if note.asset_id != tx_asset_id || !note.is_standard() || note.owner_root != owner_of(&sk_spend, &guard) {
+                return None;
+            }
+            if inputs.iter().any(|prev: &ConsolidateInput| prev.at == at) {
+                return None;
+            }
+            if quad_path_root(&note.commitment(), &path) != root {
+                return None;
+            }
+            total = total.checked_add(note.amount)?;
+            inputs.push(ConsolidateInput { note, guard, at, path });
+        }
+        let _ = total;
+        r.0.is_empty().then_some(ConsolidateJob {
+            profile,
+            seed,
+            circuit,
+            consolidating: Consolidating { scope, binding, root, sk_spend, tx_asset_id, inputs, out_guard, out_salt },
+        })
     }
 }

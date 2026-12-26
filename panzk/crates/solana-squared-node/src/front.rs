@@ -140,10 +140,11 @@ impl Default for Limits {
 /// The kinds of action that strangers may hand in ([`crate::wire::MempoolAction`]).
 const KINDS: [&str; 15] = ["agile_move", "change_key", "create_account", "transfer_or_exit", "shield", "fission_order", "message", "bounty_fund", "agent_create", "agent_move", "name", "name_letter", "piece", "submit_blind_order", "sealed_gg_envelope"];
 /// The other kinds, and why `/submit` does not take them here. A new kind of action is in one of the two lists, or the test below fails.
-const NOT_HERE: [(&str, &str); 18] = [
+const NOT_HERE: [(&str, &str); 19] = [
     ("shielded_faucet", "the faucet pays at /faucet"),
     ("flow_curve_order", "a confidential flow-curve trade goes to /swap"),
     ("shielded_renew", "a renewal of notes goes to /renew"),
+    ("shielded_consolidate", "a consolidation of notes goes to /consolidate"),
     ("shielded_exit", "an exit of a note goes to /exit"),
     ("market", "what a market takes goes to /market"),
     ("bounty_improve", "an improvement goes to /improve"),
@@ -235,7 +236,7 @@ fn asked_for(path: &str, query: Option<&str>) -> Option<String> {
 
 /// Whether `POST /node<path>` is passed on, when its body is in order ([`acts`]).
 fn takes(path: &str) -> bool {
-    crate::faucet::asked_for(path).is_some() || matches!(path, "/submit" | "/swap" | "/renew" | "/exit" | "/faucet" | "/faucet/stake" | "/improve" | "/improve/check" | "/verifier/check" | "/market" | "/markets/quote" | "/quote" | "/solana" | KEY | "/names/ask" | "/credentials/enroll" | "/credentials/claim" | "/credentials/vote")
+    crate::faucet::asked_for(path).is_some() || matches!(path, "/submit" | "/swap" | "/renew" | "/consolidate" | "/exit" | "/faucet" | "/faucet/stake" | "/improve" | "/improve/check" | "/verifier/check" | "/market" | "/markets/quote" | "/quote" | "/solana" | KEY | "/names/ask" | "/credentials/enroll" | "/credentials/claim" | "/credentials/vote")
 }
 
 /// Whom a member's message goes to, of the sequencer and the node that serves wallets.
@@ -276,7 +277,7 @@ fn acts(path: &str, body: &[u8]) -> Result<(), &'static str> {
         (k.kind == "change_key" || k.then.is_none()) && if let Some(t) = &k.then { all(t, good) } else { good(k) }
     }
     match path {
-        "/faucet" | "/faucet/stake" | "/swap" | "/renew" | "/exit" | "/improve/check" | "/verifier/check" | "/market" => Ok(()),
+        "/faucet" | "/faucet/stake" | "/swap" | "/renew" | "/consolidate" | "/exit" | "/improve/check" | "/verifier/check" | "/market" => Ok(()),
         "/credentials/enroll" | "/credentials/claim" | "/credentials/vote" => Ok(()),
         p if shows(p) => Ok(()),
         "/submit" => match serde_json::from_slice::<Kind>(body) {

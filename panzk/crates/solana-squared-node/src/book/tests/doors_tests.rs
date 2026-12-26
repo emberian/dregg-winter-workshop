@@ -245,3 +245,27 @@ fn a_gated_pool_trades_in_nobodys_batch_without_an_admission() {
     refused(&n.t.batch(&[], vec![early], &[]).results[0], "other sets");
     assert!(admission(&n, &who[0], &alice, 5).unwrap_err().contains("bad set"));
 }
+
+#[test]
+fn doors_require_standard128_and_reject_everyday80_presentations() {
+    let mut n = Network::new(false);
+    assert!(n.word(TODAY));
+    n.office.enroll(ALICE.0, vc_hold(&ALICE.1)).unwrap();
+    assert!(n.word(TODAY));
+    let told = n.told();
+    assert_eq!(told["venues"]["faucet"]["profile"], json!("standard128"));
+    assert_eq!(told["venues"]["poll"]["profile"], json!("standard128"));
+    let alice = n.held(0, ALICE);
+    let home = [0xA1; 32];
+    let p128 = policy(&told, "faucet");
+    let p80 = panzk_zkvm::solana_squared::credentials::CredentialPolicy {
+        profile: dsig_binfield::BinZkProfile::Everyday80,
+        ..p128.clone()
+    };
+    let a80 = act(&p80, &alice, b"faucet", TODAY, &claim_subject(b"faucet", TODAY, &home), 1).unwrap();
+    let bad = DoorAct::Claim { window: TODAY, to_hex: hex::encode(home), admission_hex: hex::encode(a80.to_bytes().unwrap()) };
+    let good = n.claim(&alice, TODAY, home, 2);
+    let r = n.acts(vec![bad, good]);
+    refused(&r[0], "does not hold here");
+    assert!(r[1].is_ok(), "Standard128 presentation must be accepted: {:?}", r[1]);
+}

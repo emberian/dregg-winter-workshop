@@ -258,3 +258,52 @@ fn an_sd_jwt_and_an_mdl_come_in_by_the_door_of_the_venues_own_credentials() {
     let late = venue.sd_jwt.as_ref().unwrap().request(&venue, &scope, &home, TODAY + 400).unwrap();
     assert!(Pending::new(&venue.sd_jwt.as_ref().unwrap().profile, &late, &jwt, &mut rng).is_err());
 }
+
+#[test]
+fn two_input_gated_spend_checks_innocence_of_both_notes() {
+    let mut issuer = Issuer::new([5; 32], SCHEMA, 40).unwrap();
+    let p = policy(&issuer, Some(6));
+    let venue = Venue::from(p.clone());
+    let alice = enrolled(&mut issuer, ADULT_HERE, 0xA11CE);
+    let heartbeats = [issuer.word().unwrap().1];
+
+    let (pool_scope, asset) = ([0x77; 32], note_asset(0));
+    let (key, guard0, guard1) = ([0x51; 32], [0x62; 32], [0x63; 32]);
+    let n0 = DrgPool5Note::standard(asset, 3_000, owner_of(&key, &guard0), [9; 24]);
+    let n1 = DrgPool5Note::standard(asset, 3_000, owner_of(&key, &guard1), [10; 24]);
+    let mut tree = SparsePool5Tree::new(POOL5_QUAD_DEPTH).unwrap();
+    let (mut clean, mut bad) = (CleanAssociationTree::new(6).unwrap(), BadDepositGapTree::new(6).unwrap());
+    let (at0, _) = tree.insert(n0.commitment()).unwrap();
+    let (at1, _) = tree.insert(n1.commitment()).unwrap();
+    clean.insert_clean(at0.into(), n0.commitment()).unwrap();
+    clean.insert_clean(at1.into(), n1.commitment()).unwrap();
+
+    let o0 = Owned { note: n0, key, guard: guard0 };
+    let o1 = Owned { note: n1, key, guard: guard1 };
+    let made = [
+        DrgPool5Note::standard(asset, 5_000, [0xB0; 32], [1; 24]),
+        DrgPool5Note::standard(asset, 1_000, n0.owner_root, [2; 24]),
+        DrgPool5Note::standard(asset, 0, n0.owner_root, [3; 24]),
+    ];
+    let spending = Spending::new(pool_scope, [0xB2; 32], &o0, at0, &tree, made, 0)
+        .unwrap()
+        .with_second(&o1, at1, &tree)
+        .unwrap();
+    let seed = [0x5F; 32];
+    let spend = spending.prove(E80, seed).unwrap();
+    assert_eq!(spend.nullifiers[0], spending.nullifier());
+    assert_eq!(spend.nullifiers[1], spending.second_nullifier().unwrap());
+
+    let sets = Sets { clean_root: clean.root(), bad_gap_root: bad.root() };
+    let s = standing(&heartbeats, &issuer, Some(sets));
+    let a = admission_for_spend(&p, &alice, 40, &spending, seed, Some((&clean, &bad)), [0xE4; 32]).unwrap();
+    admit_spend(&venue, &s, &pool_scope, &spend, &a).unwrap();
+
+    // Sanctioning the second input note MUST prevent admission!
+    bad.sanction_deposit(at1.into()).unwrap();
+    assert!(
+        admission_for_spend(&p, &alice, 40, &spending, seed, Some((&clean, &bad)), [0xE5; 32])
+            .unwrap_err()
+            .contains("bad set")
+    );
+}

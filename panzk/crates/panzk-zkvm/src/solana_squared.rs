@@ -104,6 +104,7 @@ pub mod samasika_keys;
 pub mod sealed_queue;
 pub mod self_upgrade;
 pub mod shielded_amm;
+pub mod shielded_consolidate;
 pub mod shielded_dispatch;
 pub mod shielded_note;
 pub mod shielded_spend;

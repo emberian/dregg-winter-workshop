@@ -55,8 +55,8 @@ use panzk_zkvm::solana_squared::operator::signed_by;
 use panzk_zkvm::solana_squared::private_l3::{self, Pays, PrivateLeg};
 use panzk_zkvm::solana_squared::routed_nullifiers::Bucket;
 use panzk_zkvm::solana_squared::self_upgrade;
-use panzk_zkvm::solana_squared::shielded_amm::{self as amm, Buy, FlowBatch, FlowPaid, FlowSpend, Hash, Opening, Shielded, ShieldedKey, Spend};
-use panzk_zkvm::solana_squared::shielded_note::{exit_binding, flow_ciphertext_digest, flow_order_binding, renew_binding};
+use panzk_zkvm::solana_squared::shielded_amm::{self as amm, Buy, Consolidation, FlowBatch, FlowPaid, FlowSpend, Hash, Opening, Shielded, ShieldedKey, Spend};
+use panzk_zkvm::solana_squared::shielded_note::{consolidate_binding, exit_binding, flow_ciphertext_digest, flow_order_binding, renew_binding};
 use panzk_zkvm::solana_squared::slot_encrypt::{SealedPayload, SingleUseTicketEnvelope};
 use panzk_zkvm::solana_squared::step::child::Code;
 use panzk_zkvm::solana_squared::step::claims::{Claim, key_of, solana_run, stripped, vk_of};
@@ -103,6 +103,7 @@ pub const CLAIMLESS: &str = "L1 runs this vault's batches itself, and nobody wou
 const NET_SALT: u64 = u64::from_le_bytes(*b"ssq-net\0");
 const EXIT_SALT: u64 = u64::from_le_bytes(*b"ssq-exit");
 const RENEW_SALT: u64 = u64::from_le_bytes(*b"ssq-renw");
+const CONSOLIDATE_SALT: u64 = u64::from_le_bytes(*b"ssq-cons");
 /// Of the payment of a flow curve's orders.
 const FLOW_SALT: u64 = u64::from_le_bytes(*b"ssq-flow");
 
@@ -1347,6 +1348,27 @@ pub fn spends(a: &MempoolAction) -> Option<[Hash; 2]> {
     Some([decode_hex_exact("a nullifier", x.get(64..128)?).ok()?, decode_hex_exact("a nullifier", x.get(128..192)?).ok()?])
 }
 
+/// All active nullifiers burned by a shielded spend or an `8-to-1` consolidation action.
+pub fn spent_nullifiers(a: &MempoolAction) -> Vec<Hash> {
+    if let Some(nfs) = spends(a) {
+        return nfs.to_vec();
+    }
+    if let MempoolAction::ShieldedConsolidate { consolidation_wire_hex, .. } = a {
+        let mut out = Vec::new();
+        for i in 0..8 {
+            let start = 64 + 64 * i;
+            if let Some(hex_slice) = consolidation_wire_hex.get(start..start + 64)
+                && let Ok(nf) = decode_hex_exact::<32>("a nullifier", hex_slice)
+                && nf != [0u8; 32]
+            {
+                out.push(nf);
+            }
+        }
+        return out;
+    }
+    Vec::new()
+}
+
 struct FlowSwap {
     item: Option<usize>,
     until: u64,
@@ -1660,6 +1682,24 @@ impl Work {
                 self.spent(&p.shielded, nfs);
                 self.run(&Transaction { salt, legs, ..Transaction::default() }, vec![Proof::Shielded(Box::new(m.leg))])?;
                 Ok(json!({ "commitment": hex::encode(made[0]) }))
+            }
+            MempoolAction::ShieldedConsolidate { consolidation_wire_hex, kept } => {
+                let p = env.pool.as_ref().ok_or("no shielded account")?;
+                let consolidation = Consolidation::from_bytes(&unhex("a consolidation", consolidation_wire_hex)?)
+                    .ok_or("not a consolidation")?;
+                let notes = self.state.notes.clone().ok_or("no shielded account")?;
+                recorded(Some(kept), &consolidation.out_cm)?;
+                fresh_consolidate(env, &self.state, &notes, &consolidation, &consolidate_binding(&notes.scope()))?;
+                let clean = env.doors.as_ref().and_then(|d| d.pool.as_ref()).is_none();
+                let salt = [vk_account(self.batch.ledger(), &p.notes)?.nonce, CONSOLIDATE_SALT, 0, 0];
+                let out_cm = consolidation.out_cm;
+                let nfs = consolidation.active_nullifiers();
+                let m = notes.consolidated(consolidation, salt, self.slot())?;
+                let legs = vec![leg(p.notes, m.after.commitment(), 0, (p.shielded.asset, 0), Auth::Claimed)];
+                self.notes_made(env, m.after, [out_cm], vec![kept.clone()], clean);
+                self.spent(&p.shielded, nfs);
+                self.run(&Transaction { salt, legs, ..Transaction::default() }, vec![Proof::Shielded(Box::new(m.leg))])?;
+                Ok(json!({ "commitment": hex::encode(out_cm) }))
             }
             MempoolAction::ShieldedExit { to_hex, lamports, fee, spend_wire_hex, change, admission_hex } => {
                 let p = env.pool.as_ref().ok_or("no shielded account")?;
@@ -2178,7 +2218,7 @@ fn records_of(a: &MempoolAction) -> Vec<&ShieldedRecordWire> {
         MempoolAction::FlowCurveOrder { payout, change, .. } => std::iter::once(payout).chain(change).collect(),
         MempoolAction::ShieldedExit { change, .. } => change.iter().collect(),
         MempoolAction::Shield { records, .. } => records.iter().collect(),
-        MempoolAction::ShieldedRenew { kept, .. } => vec![kept],
+        MempoolAction::ShieldedRenew { kept, .. } | MempoolAction::ShieldedConsolidate { kept, .. } => vec![kept],
         MempoolAction::Market { act: MarketAct::Basket { note: Some(n), .. } } => n.change.iter().collect(),
         _ => vec![],
     }
@@ -2217,6 +2257,34 @@ pub(crate) fn fresh(env: &Env, s: &DeskState, notes: &Shielded, spend: &Spend, o
         return Err("a spend under a root the account does not keep".into());
     }
     env.checked(|| spend.check_for(&notes.scope(), out, binding, env.profile(), notes.key.on_l1()).map_err(|_| "the proof is not of this spend".into()))
+}
+
+/// The `8-to-1` consolidation is of 2..=8 fresh unspent notes under a kept anchor, and its proof verifies.
+pub(crate) fn fresh_consolidate(
+    env: &Env,
+    s: &DeskState,
+    notes: &Shielded,
+    consolidation: &Consolidation,
+    binding: &Hash,
+) -> Result<(), String> {
+    if notes.key.on_l1() {
+        return Err("L1 shielded legs do not yet support 8-to-1 consolidation".into());
+    }
+    let active = consolidation.active_nullifiers();
+    if active.len() < 2 {
+        return Err("a consolidation must merge at least two notes".into());
+    }
+    if active.iter().any(|n| s.spent.iter().any(|x| x.0 == *n)) {
+        return Err("a note spent before".into());
+    }
+    if !notes.anchors().contains(&consolidation.anchor) {
+        return Err("a consolidation under a root the account does not keep".into());
+    }
+    env.checked(|| {
+        consolidation
+            .check(&notes.scope(), binding, env.profile())
+            .map_err(|_| "the proof is not of this consolidation".into())
+    })
 }
 
 /// Every account an action names whose nonce it moves.
@@ -2490,6 +2558,12 @@ impl Draft {
                 let back = match a {
                     MempoolAction::ShieldedExit { spend_wire_hex: x, .. } | MempoolAction::ShieldedRenew { spend_wire_hex: x, .. } => {
                         let nfs = Spend::from_bytes(&unhex("a spend", x)?).ok_or("not a spend")?.nullifiers;
+                        self.swaps.iter().position(|s| s.spend.nullifiers.iter().any(|n| nfs.contains(n)))
+                    }
+                    MempoolAction::ShieldedConsolidate { consolidation_wire_hex: x, .. } => {
+                        let nfs = Consolidation::from_bytes(&unhex("a consolidation", x)?)
+                            .ok_or("not a consolidation")?
+                            .active_nullifiers();
                         self.swaps.iter().position(|s| s.spend.nullifiers.iter().any(|n| nfs.contains(n)))
                     }
                     _ => None,
@@ -4398,5 +4472,67 @@ mod tests {
         let mut other = t.state.clone();
         other.pool.as_mut().unwrap().fees += 1;
         assert!(DeskState::from_bytes(&t.member, &other.to_bytes()).is_err());
+    }
+
+    /// `MempoolAction::ShieldedConsolidate` merges fragmented diversified notes across `sequencer` +
+    /// `member`, round-trips `ShieldedOp::Consolidate` (wire tag 8), credits the single merged note,
+    /// and rejects replay of any burned nullifier.
+    #[test]
+    fn shielded_consolidate_merges_fragmented_notes_in_a_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let made = generate_cluster_configs(&KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.path().join("net")) }).unwrap();
+        let m = &made.manifest;
+        let env = |n: u8| Env::new(m, None, &dir.path().join(n.to_string())).unwrap();
+        let (mut sequencer, member) = (env(1), env(2));
+        sequencer.faucet = Some(load_ed25519_signing_key(made.keys_dir.join("faucet.key")).unwrap());
+        let state = DeskState::genesis(&member, m).unwrap();
+        let mut t = Two::new(sequencer, member, state);
+        let pool = t.member.pool.clone().unwrap();
+        t.batch(&[(pool.faucet, 1 << 44), (address_of(&pool.pool), m.genesis_pool.as_ref().unwrap().pool_lamports)], vec![], &[]);
+
+        // Fund one trader twice at two distinct diversified addresses -> 2 fragmented SOL notes.
+        let mut w = Trader::new(9);
+        let p1 = MempoolAction::ShieldedFaucet { payment_address_hex: hex::encode(w.payee().0) };
+        let p2 = MempoolAction::ShieldedFaucet { payment_address_hex: hex::encode(w.payee().0) };
+        assert!(t.batch(&[], vec![p1, p2], &[]).results.iter().all(Result::is_ok));
+        let sol_notes = w.notes(&t, NATIVE);
+        assert_eq!(sol_notes.len(), 2);
+        let total = sol_notes[0].note.amount + sol_notes[1].note.amount;
+
+        // Consolidate both SOL notes into a third fresh diversified address!
+        let out_addr = w.payee();
+        let out_guard = w.guard_of(&out_addr.owner_root());
+        let (out_note, kept) = amm::pay_to(&out_addr, NATIVE, total, &[0x77; 32]).unwrap();
+        let notes_acc = t.state.notes.as_ref().unwrap();
+        let made = notes_acc
+            .consolidate(&[&sol_notes[0], &sol_notes[1]], out_guard, out_note.salt, [0; 4], t.state.tip.slot + 1, t.member.profile(), [0x88; 32])
+            .unwrap();
+        let amm::Op::Consolidate { consolidation, .. } = made.leg.op else { panic!("expected Op::Consolidate") };
+        let action = MempoolAction::ShieldedConsolidate {
+            consolidation_wire_hex: hex::encode(consolidation.to_bytes()),
+            kept: wired(&kept),
+        };
+        let b = t.batch(&[], vec![action.clone()], &[]);
+        assert!(b.results[0].is_ok(), "{:?}", b.results);
+        assert_eq!(b.results[0].as_ref().unwrap()["commitment"], json!(hex::encode(out_note.commitment())));
+
+        // Wire roundtrip of Proof::Shielded(Op::Consolidate) (tag 8)!
+        let proofs: Vec<Proof> = b.proofs.iter().map(|p| {
+            let mut bw = BinWriter::new();
+            crate::wire::write_claim_proof(&mut bw, p).unwrap();
+            let bytes = bw.finish();
+            let mut br = BinReader::new(&bytes);
+            let out = read_claim_proof(&mut br).unwrap();
+            assert!(br.is_empty());
+            out
+        }).collect();
+        assert!(proofs.iter().any(|p| matches!(p, Proof::Shielded(l) if matches!(l.op, amm::Op::Consolidate { .. }))));
+
+        // Trader now holds 1 unspent SOL note with the exact merged amount; replay is refused.
+        let after_notes = w.notes(&t, NATIVE);
+        assert_eq!(after_notes.len(), 1);
+        assert_eq!(after_notes[0].note.amount, total);
+        let replay = t.batch(&[], vec![action], &[]);
+        assert!(replay.results[0].as_ref().is_err_and(|e| e.contains("spent before")), "{:?}", replay.results[0]);
     }
 }
