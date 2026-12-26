@@ -33,24 +33,6 @@ def updOf (slot : Nat) : Update :=
 def updA : Update := updOf slotA
 def updB : Update := updOf slotB
 
-set_option maxRecDepth 100000 in
-theorem updA_ok : updA.ok = true := by decide +kernel
-
-set_option maxRecDepth 100000 in
-theorem updB_ok : updB.ok = true := by decide +kernel
-
-set_option maxRecDepth 100000 in
-theorem updA_key : updA.key = slotKey slotA ∧ updA.key.length = 64 ∧ Nibs updA.key := by
-  refine ⟨by decide +kernel, by decide +kernel, ?_⟩
-  have : updA.key.all (· < 16) = true := by decide +kernel
-  simpa [Nibs] using this
-
-set_option maxRecDepth 100000 in
-theorem updB_key : updB.key = slotKey slotB ∧ updB.key.length = 64 ∧ Nibs updB.key := by
-  refine ⟨by decide +kernel, by decide +kernel, ?_⟩
-  have : updB.key.all (· < 16) = true := by decide +kernel
-  simpa [Nibs] using this
-
 /-! ## Witness words from a trie holding the whole storage -/
 
 /-- Little-endian 64-bit words of a byte string, 8 bytes each. -/
@@ -129,11 +111,29 @@ def updDeep : Update :=
   { levels := ((slotKey slotA).take 6).map fun i => .branch i (List.replicate 16 true),
     leaf := (slotKey slotA).drop 6, len := 8, len' := 8 }
 
+-- Checking the shapes together lets the kernel share the reductions of both slot keys
+-- across the two fixture writes and the six-branch write.
 set_option maxRecDepth 100000 in
-theorem updDeep_ok : updDeep.ok = true := by decide +kernel
+private theorem storage_facts :
+    (updA.ok = true ∧ updA.key = slotKey slotA ∧ updA.key.length = 64 ∧ Nibs updA.key) ∧
+    (updB.ok = true ∧ updB.key = slotKey slotB ∧ updB.key.length = 64 ∧ Nibs updB.key) ∧
+    (updDeep.ok = true ∧ updDeep.key = slotKey slotA) := by
+  unfold Nibs
+  decide +kernel
 
-set_option maxRecDepth 100000 in
-theorem updDeep_key : updDeep.key = slotKey slotA := by decide +kernel
+theorem updA_ok : updA.ok = true := storage_facts.1.1
+
+theorem updB_ok : updB.ok = true := storage_facts.2.1.1
+
+theorem updA_key : updA.key = slotKey slotA ∧ updA.key.length = 64 ∧ Nibs updA.key :=
+  storage_facts.1.2
+
+theorem updB_key : updB.key = slotKey slotB ∧ updB.key.length = 64 ∧ Nibs updB.key :=
+  storage_facts.2.1.2
+
+theorem updDeep_ok : updDeep.ok = true := storage_facts.2.2.1
+
+theorem updDeep_key : updDeep.key = slotKey slotA := storage_facts.2.2.2
 
 /-- Witness words from private words laid out after the 16 public words. -/
 def wOf (sec : List UInt64) : Nat → BitVec 64 := fun i => if 16 ≤ i then (sec.getD (i - 16) 0).toBitVec else 0
@@ -168,10 +168,14 @@ def acctDeep : AcctUpdate :=
     acct := ⟨1, 2900000 * 10 ^ 18, Trie.word 0xd0a06b12ac47863b5c7be4185c2deaad1c61557033f56c7d4ea74429cbb25e23⟩ }
 
 set_option maxRecDepth 100000 in
-theorem acctDeep_ok : acctDeep.ok = true := by decide +kernel
+private theorem account_facts : acctDeep.ok = true ∧ acctDeep.key = addrKey weth9Address := by
+  decide +kernel
 
-set_option maxRecDepth 100000 in
-theorem acctDeep_key : acctDeep.key = addrKey weth9Address := by decide +kernel
+theorem acctDeep_ok : acctDeep.ok = true := account_facts.1
+
+theorem acctDeep_key : acctDeep.key = addrKey weth9Address := account_facts.2
+
+#assert_std_axioms updA_ok updB_ok updA_key updB_key updDeep_ok updDeep_key acctDeep_ok acctDeep_key
 
 /-- Stub digests `kec [d, j, 1]`, and the public words of replacing storage root `s` by `s'`. -/
 def acctWitness (U : AcctUpdate) (s s' : Raw) : List UInt64 × List UInt64 :=
@@ -182,11 +186,10 @@ def acctWitness (U : AcctUpdate) (s s' : Raw) : List UInt64 × List UInt64 :=
   let post := build w 16 0 U.levels (acctNode U.leaf U.acct s')
   (leWords (rootOf pre) ++ leWords (rootOf post) ++ leWords s ++ leWords s', sec)
 
-#guard ((acctWitness acctDeep (kec [1]) (kec [2])).1.length, (acctWitness acctDeep (kec [1]) (kec [2])).2.length) =
-  (16, 448)
+#guard (let w := acctWitness acctDeep (kec [1]) (kec [2]); (w.1.length, w.2.length)) = (16, 448)
 
-#guard ((deepWitness updDeep 0x4563918244f40000 0x30927f74c9de0000).1.length,
-  (deepWitness updDeep 0x4563918244f40000 0x30927f74c9de0000).2.length) = (16, 384)
+#guard (let w := deepWitness updDeep 0x4563918244f40000 0x30927f74c9de0000; (w.1.length, w.2.length)) =
+  (16, 384)
 #guard (fixtureMid.map fun t => (stubWords t updB.levels).length) = some 64
 
 end Dreggference.Evm.Weth9Trie

@@ -25,7 +25,7 @@ else: charge 285; revert
 where `S'` is the store after the first write, so a transfer to oneself reads the debited
 balance. The transformation removed 868 of 876 gas charges, 5 of 8 paths (the three
 allowance paths are dead: `caller = caller`), 11 of 14 storage reads, 8 of 10 writes and 3 of 4
-logs; the two exact numbers are the `example`s below.
+logs. The example below checks both sets of counts.
 
 `transferFrom`, `approve` and `allowance` are lifted the same way (`transferFrom_rel`,
 `approve_rel`, `allowance_rel`). For `transferFrom` the sender is a call data word, so the
@@ -74,29 +74,20 @@ theorem allowance_rel (ctx : CallContext) (hcode : ctx.code = code) (args : Byte
     Res.of (Frame.run ⟨0, ctx, s⟩) = allowanceRel.run { ctx, store := storeOf ctx s } (strip s) :=
   (allowance_run ctx hcode args hargs hcd s hs hm).trans (Tree.run_simp _ _ _).symm
 
+-- One check shares the decoded bytecode across selectors and the lifted transfer
+-- tree between its original and simplified counts.
 set_option maxRecDepth 100000 in
-example : transferTree.census =
-    { charges := 876, sloads := 14, sstores := 10, logs := 4, branches := 7, leaves := 8 } := by
-  decide +kernel
-
-set_option maxRecDepth 100000 in
-example : transferRel.census =
-    { charges := 8, sloads := 3, sstores := 2, logs := 1, branches := 2, leaves := 3 } := by
-  decide +kernel
-
-set_option maxRecDepth 100000 in
-example : transferFromRel.census =
-    { charges := 32, sloads := 14, sstores := 10, logs := 4, branches := 7, leaves := 8 } := by
-  decide +kernel
-
-set_option maxRecDepth 100000 in
-example : approveRel.census =
-    { charges := 3, sloads := 0, sstores := 1, logs := 1, branches := 1, leaves := 2 } := by
-  decide +kernel
-
-set_option maxRecDepth 100000 in
-example : allowanceRel.census =
-    { charges := 3, sloads := 1, sstores := 0, logs := 0, branches := 1, leaves := 2 } := by
+example :
+    transferTree.census =
+      { charges := 876, sloads := 14, sstores := 10, logs := 4, branches := 7, leaves := 8 } ∧
+    transferRel.census =
+      { charges := 8, sloads := 3, sstores := 2, logs := 1, branches := 2, leaves := 3 } ∧
+    transferFromRel.census =
+      { charges := 32, sloads := 14, sstores := 10, logs := 4, branches := 7, leaves := 8 } ∧
+    approveRel.census =
+      { charges := 3, sloads := 0, sstores := 1, logs := 1, branches := 1, leaves := 2 } ∧
+    allowanceRel.census =
+      { charges := 3, sloads := 1, sstores := 0, logs := 0, branches := 1, leaves := 2 } := by
   decide +kernel
 
 end Dreggference.Evm.Weth9

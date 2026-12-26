@@ -44,10 +44,17 @@ def cfgOf (sel : Nat) : Cfg :=
 def treeOf (sel : Nat) : Tree :=
   (exec (cfgOf sel) table.getOp table.jumpOk 4000 .entry).toOption.getD .invalid
 
+-- Keep the lift and its census in one kernel check so both can share the decoded
+-- table and the execution of each selector.
 set_option maxRecDepth 100000 in
-theorem views_lift : views.all (fun v => Lifted (exec (cfgOf v.2) table.getOp table.jumpOk 4000 .entry))
-    = true := by
+private theorem views_checked :
+    views.all (fun v => Lifted (exec (cfgOf v.2) table.getOp table.jumpOk 4000 .entry)) = true ∧
+    views.all (fun v => (treeOf v.2).simp.census ==
+      { charges := 3, sloads := 1, sstores := 0, logs := 0, branches := 1, leaves := 2 }) = true := by
   decide +kernel
+
+theorem views_lift : views.all (fun v => Lifted (exec (cfgOf v.2) table.getOp table.jumpOk 4000 .entry))
+    = true := views_checked.1
 
 theorem lift_of_mem {v : String × Nat} (hv : v ∈ views) :
     exec (cfgOf v.2) table.getOp table.jumpOk 4000 .entry = .ok (treeOf v.2) ∧
@@ -92,11 +99,9 @@ theorem view_rel {v : String × Nat} (hv : v ∈ views) (ctx : CallContext) (hco
   (view_run hv ctx hcode sel4 hsel hselv args hargs hcd hshifts hpush0 s hs hm).trans
     (Tree.run_simp _ _ _).symm
 
-set_option maxRecDepth 100000 in
 /-- Every view becomes two paths with three gas charges and one storage read. -/
 example : views.all (fun v => (treeOf v.2).simp.census ==
-    { charges := 3, sloads := 1, sstores := 0, logs := 0, branches := 1, leaves := 2 }) = true := by
-  decide +kernel
+    { charges := 3, sloads := 1, sstores := 0, logs := 0, branches := 1, leaves := 2 }) = true := views_checked.2
 
 #assert_std_axioms view_run view_rel
 
