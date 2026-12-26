@@ -689,8 +689,11 @@ fn least(gain: &[i64], links: &[(usize, usize)]) -> Result<(Vec<u64>, i128), Why
     Ok(([&[1], &over[..], &room, &flow].concat(), low))
 }
 
-/// Neighbouring bands of one price, each sold in its own market, whose sizes stay hidden (Lean `PanZk.Zkvm.PolytopeMarginKernel`). Where failure pays a sold leg nothing, as many sets as the
-/// largest band are enough for all of them (Lean `bands_covered_iff`), and a proof says that so many are posted.
+/// Four neighbouring bands of one price, each sold in its own market.
+/// The registered commitment identifies the four sizes without disclosing them.
+/// A hidden position uses a private salt and only its registered digest is passed
+/// to the verifier. The node's portfolio path already has the coefficients and
+/// recomputes the digest itself. See Lean `registered_bands_covered`.
 pub mod bands {
     use std::sync::OnceLock;
 
@@ -707,29 +710,58 @@ pub mod bands {
         C.get_or_init(|| LoadedSlabCircuit::from_slbc_bytes(include_bytes!("../../artifacts/polytope_margin/bands4.slbc")).expect("the circuit that Lean emits"))
     }
 
+    pub type Commitment = [u64; 4];
+    pub type Salt = [u64; 2];
+
     fn context(binding: &[u8]) -> Vec<u8> {
-        [b"SSQ/MARGIN/BANDS/v1", binding].concat()
+        [b"SSQ/MARGIN/BANDS/v2", binding].concat()
     }
 
-    /// The words of the circuit, and whether the sets are enough.
-    pub(super) fn run(sets: u64, sizes: &[u64; BANDS]) -> Result<(Vec<u64>, bool), String> {
-        let w = circuit().run(SLRN, &[&[sets], &sizes[..]].concat()).map_err(|e| format!("{e:?}"))?;
-        let public: Vec<u64> = circuit().pub_io_words().iter().map(|i| w[*i]).collect();
-        circuit().check_witness(&public, &w).map_err(|e| format!("{e:?}"))?;
-        Ok((w, public == [sets, 1]))
+    fn statement(sets: u64, digest: &Commitment) -> [u64; 5] {
+        let &[a, b, c, d] = digest;
+        [sets, a, b, c, d]
     }
 
-    /// That `sets` are enough under `sizes`, said for `binding`.
-    pub fn prove(sets: u64, sizes: &[u64; BANDS], binding: &[u8], profile: BinZkProfile, rng: &mut XofRng) -> Result<SlabCircuitProof, String> {
-        let (w, enough) = run(sets, sizes)?;
-        if !enough {
-            return Err("a band larger than the sets".into());
-        }
-        prove_slab_circuit(circuit(), &[sets, 1], &w, &context(binding), profile, Destination::Offchain, rng).map_err(|e| format!("{e:?}"))
+    /// The emitted circuit computes the digest and enforces the four comparisons.
+    fn witness(sets: u64, sizes: &[u64; BANDS], salt: &Salt) -> Result<(Vec<u64>, Commitment), String> {
+        let &[a, b, c, d] = sizes;
+        let w = circuit().run(SLRN, &[sets, a, b, c, d, salt[0], salt[1]]).map_err(|e| format!("{e:?}"))?;
+        let &[_, i, j, k, l] = circuit().pub_io_words() else {
+            return Err("unexpected band circuit public layout".into());
+        };
+        let digest = [w[i], w[j], w[k], w[l]];
+        circuit().check_witness(&statement(sets, &digest), &w).map_err(|e| format!("band cover refused: {e:?}"))?;
+        Ok((w, digest))
     }
 
-    pub fn verify(sets: u64, binding: &[u8], profile: BinZkProfile, proof: &SlabCircuitProof) -> Result<(), String> {
-        verify_slab_circuit(circuit(), &[sets, 1], &context(binding), profile, Destination::Offchain, proof).map_err(|e| format!("{e:?}"))
+    /// Lean `bandCommit` depends only on the four sizes and two salt words.
+    /// Every input is covered at the maximum set count.
+    pub fn commit(sizes: &[u64; BANDS], salt: &Salt) -> Result<Commitment, String> {
+        witness(u64::MAX, sizes, salt).map(|(_, digest)| digest)
+    }
+
+    pub fn prove(
+        sets: u64,
+        sizes: &[u64; BANDS],
+        salt: &Salt,
+        binding: &[u8],
+        profile: BinZkProfile,
+        rng: &mut XofRng,
+    ) -> Result<(Commitment, SlabCircuitProof), String> {
+        let (w, digest) = witness(sets, sizes, salt)?;
+        let proof = prove_slab_circuit(circuit(), &statement(sets, &digest), &w, &context(binding), profile, Destination::Offchain, rng)
+            .map_err(|e| format!("{e:?}"))?;
+        Ok((digest, proof))
+    }
+
+    pub fn verify(sets: u64, registered: &Commitment, binding: &[u8], profile: BinZkProfile, proof: &SlabCircuitProof) -> Result<(), String> {
+        verify_slab_circuit(circuit(), &statement(sets, registered), &context(binding), profile, Destination::Offchain, proof)
+            .map_err(|e| format!("{e:?}"))
+    }
+
+    #[cfg(test)]
+    pub(super) fn covered(sets: u64, sizes: &[u64; BANDS]) -> bool {
+        witness(sets, sizes, &[0, 0]).is_ok()
     }
 }
 
@@ -994,11 +1026,11 @@ mod tests {
         assert!(book.check_shown(posted, &other, &run.statement, profile, &proof).is_err());
     }
 
-    /// Lean `bandCode_eval`, `bandCircuit_sat_iff`: the sizes stay hidden, and the sets are the largest of them at least.
+    /// A proof must match the registered sale as well as the posted sets.
     #[test]
     fn hidden_bands_are_under_the_sets() {
         for (sets, sizes, enough) in [(5, [5, 0, 3, 5], true), (5, [5, 6, 3, 5], false), (0, [0; 4], true), (u64::MAX, [u64::MAX; 4], true), (u64::MAX - 1, [0, 0, 0, u64::MAX], false), (1 << 63, [1, 2, 3, 4], true)] {
-            assert_eq!(bands::run(sets, &sizes).unwrap().1, enough);
+            assert_eq!(bands::covered(sets, &sizes), enough);
             // The same as the solver says of so many sold.
             if sets < 100 {
                 let book = Book::new(ladder(&all_to(3, 0)), sizes.iter().map(|q| vec![0, -(*q as i64), 0]).collect(), true).unwrap();
@@ -1006,9 +1038,17 @@ mod tests {
             }
         }
         let (profile, mut rng) = (BinZkProfile::Everyday80, XofRng::from_seed([5; 32]));
-        assert!(bands::prove(5, &[5, 6, 3, 5], b"vault", profile, &mut rng).is_err());
-        let proof = bands::prove(5, &[5, 0, 3, 5], b"vault", profile, &mut rng).unwrap();
-        bands::verify(5, b"vault", profile, &proof).unwrap();
-        assert!(bands::verify(4, b"vault", profile, &proof).is_err() && bands::verify(5, b"another", profile, &proof).is_err());
+        let sizes = [5, 0, 3, 5];
+        let salt = [123, 456];
+        assert!(bands::prove(5, &[5, 6, 3, 5], &salt, b"vault", profile, &mut rng).is_err());
+        let (digest, proof) = bands::prove(5, &sizes, &salt, b"vault", profile, &mut rng).unwrap();
+        assert_eq!(digest, bands::commit(&sizes, &salt).unwrap());
+        bands::verify(5, &digest, b"vault", profile, &proof).unwrap();
+        assert!(bands::verify(4, &digest, b"vault", profile, &proof).is_err());
+        assert!(bands::verify(5, &digest, b"another", profile, &proof).is_err());
+        for other in [bands::commit(&[5, 0, 4, 5], &salt).unwrap(), bands::commit(&sizes, &[123, 457]).unwrap()] {
+            assert_ne!(digest, other);
+            assert!(bands::verify(5, &other, b"vault", profile, &proof).is_err());
+        }
     }
 }

@@ -140,8 +140,15 @@ impl Plan {
     }
 }
 
-/// Proof of `bands4.slbc` (`PanZk.Zkvm.PolytopeMarginKernel`) hiding individual band sizes while
-/// proving `sets >= max(sizes[0..4])` under a domain-separated `binding`.
+/// The public portfolio supplies its own sizes through the coefficients.
+#[cfg(feature = "full")]
+fn portfolio_salt(binding: &[u8]) -> super::polytope_margin::bands::Salt {
+    let mut rng = dsig_field::rng::XofRng::bound([0; 32], b"SSQ/MARGIN/PUBLIC-SALT/v1", &[binding], &[]);
+    [rng.next_u64(), rng.next_u64()]
+}
+
+/// The receiver recomputes the registered commitment from the public portfolio
+/// and its binding. This keeps the existing wire representation.
 #[cfg(feature = "full")]
 #[derive(Clone, Debug)]
 pub struct BandsCoverProof {
@@ -256,15 +263,14 @@ pub fn verify_coef_cover(
             let book = Book::new(markets.to_vec(), coef.to_vec(), prompt).ok_or("invalid polytope book")?;
             book.check(*posted, cert).map_err(|e| format!("polytope margin cert refused: {e}"))?;
             if let Some(bp) = bands_proof {
-                bands::verify(bp.sets, &bp.binding, profile, &bp.proof)
-                    .map_err(|e| format!("bands4.slbc proof refused: {e}"))?;
-                let q = markets[0].q();
-                if markets.iter().all(|m| m.q() == q) {
-                    let covered = u128::from(bp.sets).saturating_mul(u128::from(q));
-                    if u128::from(*posted) < covered {
-                        return Err("posted collateral below bands4.slbc proven sets".into());
-                    }
+                let (sets, sizes) = band_sizes_for_cover(markets, coef, *posted)
+                    .ok_or("portfolio cannot use a four-band proof")?;
+                if bp.sets != sets {
+                    return Err("band set count disagrees with posted collateral".into());
                 }
+                let registered = bands::commit(&sizes, &portfolio_salt(&bp.binding))?;
+                bands::verify(sets, &registered, &bp.binding, profile, &bp.proof)
+                    .map_err(|e| format!("bands4.slbc proof refused: {e}"))?;
             }
             Ok(*posted)
         }
@@ -297,7 +303,7 @@ pub fn prove_coef_polytope_cover(
     let book = Book::new(markets.to_vec(), coef.to_vec(), prompt).ok_or("invalid polytope book")?;
     let (posted, cert) = book.solve().map_err(|e| format!("polytope margin solve failed: {e}"))?;
     let bands_proof = if let Some((sets, sizes)) = band_sizes_for_cover(markets, coef, posted) {
-        let proof = bands::prove(sets, &sizes, binding, profile, rng)?;
+        let (_, proof) = bands::prove(sets, &sizes, &portfolio_salt(binding), binding, profile, rng)?;
         Some(BandsCoverProof { sets, binding: binding.to_vec(), proof })
     } else {
         None
@@ -415,6 +421,16 @@ mod tests {
         let bp = bands_proof.as_ref().expect("4-band portfolio proves bands4.slbc");
         assert_eq!(bp.sets, 1);
         assert_eq!(short_four_bands.verify_cover(&markets, true, &covered.proof, BinZkProfile::Everyday80).unwrap(), 100);
+
+        // A genuine proof for an empty sale at the identical set count and binding
+        // must fail even when paired with the original valid margin certificate.
+        let mut empty = bp.clone();
+        let (_, proof) = super::super::polytope_margin::bands::prove(
+            1, &[0; 4], &portfolio_salt(&binding), &binding, BinZkProfile::Everyday80, &mut rng,
+        ).unwrap();
+        empty.proof = proof;
+        let wrong_sale = CoverProof::Polytope { posted, cert: cert.clone(), bands_proof: Some(empty) };
+        assert!(short_four_bands.verify_cover(&markets, true, &wrong_sale, BinZkProfile::Everyday80).is_err());
 
         // Under-posting or wrong binding on bands4.slbc is refused.
         assert!(short_four_bands.verify_cover(&markets, true, &CoverProof::Polytope { posted: posted - 1, cert: cert.clone(), bands_proof: None }, BinZkProfile::Everyday80).is_err());
