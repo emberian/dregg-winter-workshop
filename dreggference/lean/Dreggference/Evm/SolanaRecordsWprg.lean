@@ -1723,6 +1723,46 @@ def Decodes (p : Params) (pe : OrderEscrow.Params)
     rows.map (entryBytes pe) = records.map (fun a => "JSP2REV1/ACCOUNT/v1".toUTF8.toList ++ a.bytes p) ∧
     ∀ e ∈ rows, e.payer.length = 32 ∧ (e.id, e.outcome) ∈ kept
 
+/-- Compare the full serialization at each position before accepting a
+decoded bank. The statement's root alone cannot check the payer widths
+or whether each outcome is present in the vault journal. -/
+def checkDecoded (p : Params) (pe : OrderEscrow.Params)
+    (kept : List (PanZk.Zkvm.SolanaSquared.Book.Dg × PanZk.Zkvm.SolanaSquared.Book.Outcome))
+    (records : List SlotRecord) (rows : List Entry) : Bool :=
+  decide (rows.map (entryBytes pe) =
+    records.map (fun a => "JSP2REV1/ACCOUNT/v1".toUTF8.toList ++ a.bytes p)) &&
+  rows.all fun e => decide (e.payer.length = 32 ∧ (e.id, e.outcome) ∈ kept)
+
+section
+variable {pe : OrderEscrow.Params}
+    {kept : List (PanZk.Zkvm.SolanaSquared.Book.Dg × PanZk.Zkvm.SolanaSquared.Book.Outcome)}
+    {rows : List Entry}
+
+theorem decodes_of_checkDecoded (ok : checkDecoded p pe kept records rows = true) :
+    Decodes p pe kept records (fun i => rows[i]?) := by
+  simp only [checkDecoded, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at ok
+  exact ⟨rows, rfl, ok.1, ok.2⟩
+
+/-- Omitting a recorded account cannot pass even if all remaining entries
+are valid and the whole vault journal is available. -/
+#tooth omitted_record_refused :
+    rows.length < records.length → checkDecoded p pe kept records rows ≠ true := by
+  intro shorter ok
+  simp only [checkDecoded, Bool.and_eq_true, decide_eq_true_eq] at ok
+  have eq := congrArg List.length ok.1
+  simp only [List.length_map] at eq
+  exact (Nat.ne_of_lt shorter) eq
+
+/-- Even matching serialized bytes do not authorize a different vault outcome. -/
+#tooth unrecorded_outcome_refused :
+    ∀ e ∈ rows, (e.id, e.outcome) ∉ kept → checkDecoded p pe kept records rows ≠ true := by
+  intro e mem missing ok
+  simp only [checkDecoded, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq] at ok
+  exact missing (ok.2 e mem).2
+
+#assert_std_axioms decodes_of_checkDecoded omitted_record_refused unrecorded_outcome_refused
+end
+
 /-- Authorizing a batch discharges the onboarding bank interpretation once
 the caller has matched the decoded vault outcomes to the received account
 images. No sibling paths or bank-root equation are supplied by the decoder. -/
