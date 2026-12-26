@@ -3784,9 +3784,14 @@ pub use attested::*;
 pub mod job;
 pub mod kept;
 pub mod ledger;
+pub mod living;
 pub mod mail;
 mod persistence;
 pub mod remote;
+#[cfg(feature = "silent-preonboard")]
+pub mod silent_preonboard;
+pub mod toprf;
+pub mod vpir;
 mod wire;
 pub use wire::{WholeDirectory, MAX_TX_BYTES};
 pub use persistence::{PetnameSnapshotError, PETNAME_SNAPSHOT_MAX_BYTES};

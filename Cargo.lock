@@ -5225,6 +5225,7 @@ version = "0.1.0"
 dependencies = [
  "dark-pouw",
  "dregg-authmesh",
+ "dregg-belt",
  "dregg-onion",
  "dreggference-wire",
  "dsig-binfield",
@@ -5234,8 +5235,12 @@ dependencies = [
  "dsig-realcrypto",
  "dsig-sheetpan",
  "dsig-slab",
+ "ml-dsa",
  "panzk-passkey",
  "panzk-zktls",
+ "pqtr-core",
+ "pqtr-sched",
+ "tempfile",
  "zeroize",
 ]
 

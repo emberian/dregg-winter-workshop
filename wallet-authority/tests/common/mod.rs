@@ -118,6 +118,7 @@ pub fn charter(witnesses: &[&Device], clocks: &[&Authorities], guardians: &[&Aut
         clocks: of(clocks),
         need_clocks: 2,
         tick: HOUR,
+        anonymous_guardians: None,
         recovery: Recovery {
             guardians: of(guardians),
             posters: vec![Device::new(0x70).digest(), Device::new(0x71).digest()],

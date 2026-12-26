@@ -6,13 +6,16 @@ license.workspace = true
 description = "Names registered by a proof that does not show them, looked up by private information retrieval, and pinned in a book of petnames"
 
 [features]
-default = ["attested"]
+default = ["attested", "silent-preonboard"]
+# Committee seats persist a punctured schedule and a durable release log.
+silent-preonboard = ["dep:dregg-belt", "dep:ml-dsa", "dep:pqtr-core", "dep:pqtr-sched"]
 # Names that a notary or a gate's committee vouches for, and delivery by them.
 attested = ["dep:dsig-dark-coord", "dep:panzk-zktls"]
 
 [dependencies]
 dark-pouw = { workspace = true }
 dregg-authmesh = { workspace = true }
+dregg-belt = { workspace = true, features = ["std"], optional = true }
 dregg-onion = { workspace = true }
 dreggference-wire = { workspace = true, features = ["std"] }
 dsig-binfield = { workspace = true }
@@ -21,10 +24,14 @@ dsig-field = { workspace = true, features = ["std"] }
 dsig-realcrypto = { workspace = true }
 dsig-sheetpan = { workspace = true }
 dsig-slab = { workspace = true }
+ml-dsa = { version = "0.1.1", default-features = false, features = ["alloc", "zeroize"], optional = true }
 panzk-passkey = { workspace = true }
 panzk-zktls = { workspace = true, optional = true }
+pqtr-core = { git = "https://github.com/emberian/pqtr", rev = "756c413fcb9c4c6eb1c6316c92536dfdeed498f9", optional = true }
+pqtr-sched = { git = "https://github.com/emberian/pqtr", rev = "756c413fcb9c4c6eb1c6316c92536dfdeed498f9", optional = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]
 dsig-mldsa = { workspace = true }
 panzk-zktls = { workspace = true, features = ["test-fixtures"] }
+tempfile = { workspace = true }

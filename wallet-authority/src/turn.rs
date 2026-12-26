@@ -42,6 +42,8 @@ pub enum Turn {
     Post { seat: u32, keys: Keys },
     /// Anybody, with the guardians' releases for the request's lane.
     Open { seat: u32, releases: Releases },
+    /// An anonymous guardian opening. Keep the witnesses private to the verifier.
+    OpenAnonymous { seat: u32, opening: Box<crate::anonymous_recovery::AnonymousRecoveryOpening> },
     /// Any one device, from its vetoes.
     VetoClaim { seat: u32 },
     /// The witnesses.
@@ -94,6 +96,7 @@ impl Turn {
                 w.u8(11).u64(*seat as u64).raw(&keys.digest());
             }
             Turn::Open { seat, releases } => write_releases(w.u8(12).u64(*seat as u64), releases)?,
+            Turn::OpenAnonymous { seat, opening } => opening.write(w.u8(17).u64(*seat as u64))?,
             Turn::VetoClaim { seat } => {
                 w.u8(13).u64(*seat as u64);
             }
@@ -209,7 +212,7 @@ impl State {
             Turn::Freeze => self.message(charter, 3, self.freeze_epoch, 0, false, &what),
             Turn::VetoClaim { seat } => self.message(charter, 4, self.claim(*seat)?.lane, 0, false, &what),
             Turn::Post { seat, .. } => self.message(charter, 5, self.next_lane(*seat)?, 0, false, &what),
-            Turn::Open { .. } | Turn::Tick { .. } => self.message(charter, 6, self.turns, 0, false, &what),
+            Turn::Open { .. } | Turn::OpenAnonymous { .. } | Turn::Tick { .. } => self.message(charter, 6, self.turns, 0, false, &what),
         })
     }
 
@@ -223,7 +226,7 @@ impl State {
                 let p = charter.recovery.posters.get(*seat as usize).ok_or(Refusal::Recovery("no such seat"))?;
                 By::Poster(Authority::MlDsa65(*p))
             }
-            Turn::RunExit(_) | Turn::Open { .. } | Turn::Finish { .. } | Turn::Tick { .. } => By::Nobody,
+            Turn::RunExit(_) | Turn::Open { .. } | Turn::OpenAnonymous { .. } | Turn::Finish { .. } | Turn::Tick { .. } => By::Nobody,
         })
     }
 
@@ -348,6 +351,7 @@ impl State {
             }
             Turn::Post { seat, keys } => self.post(*seat, keys)?,
             Turn::Open { seat, releases } => self.open(charter, *seat, releases)?,
+            Turn::OpenAnonymous { seat, opening } => self.open_anonymous(charter, *seat, opening)?,
             Turn::VetoClaim { seat } => self.veto_claim(charter, *seat, device.ok_or(Refusal::GateClosed)?)?,
             Turn::Finish { seat } => {
                 let keys = self.mature(*seat)?.clone();

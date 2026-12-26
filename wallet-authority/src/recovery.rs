@@ -82,6 +82,9 @@ impl State {
 
     /// The guardians' releases start the timelock. A request alone costs the devices no veto.
     pub(crate) fn open(&mut self, charter: &Charter, seat: u32, releases: &Releases) -> Result<(), Refusal> {
+        if charter.anonymous_guardians.is_some() {
+            return Err(Refusal::Recovery("this charter requires an anonymous opening"));
+        }
         let ready = self.clock.checked_add(charter.timelock()).ok_or(Refusal::Overflow)?;
         let c = self.claim(seat)?;
         if c.ready.is_some() {

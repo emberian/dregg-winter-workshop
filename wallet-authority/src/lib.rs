@@ -15,6 +15,7 @@
 //! * [`pq_threshold`]: Regime A Module-LWE (`O(1)` 9,256 B) and Regime B puncturable WOTS+C (`ThresholdScheme`) vouchers.
 //! * [`prestaged`]: 1-slot pre-staged encrypted envelope tickets with asymmetric slot adjacency and spend-floor decoding.
 
+pub mod anonymous_recovery;
 pub mod decode_evm;
 pub mod decode_solana;
 pub mod effect;

@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 use panzk_zkvm::solana_squared::guarded_wallet::Policy as Recovery;
 use pqtr_sched::Commitment;
 
+use crate::anonymous_recovery::AnonymousGuardianCharter;
 use crate::decode_evm::{EvmCall, PermitDomain};
 use crate::decode_solana::{SolanaAmm, TokenAccount};
 use crate::effect::{Asset, Party};
@@ -37,6 +38,10 @@ pub struct Charter {
     pub tick: u64,
     /// The guardians' schedules, who posts requests, the formula, and the timelock (`delay`).
     pub recovery: Recovery,
+    /// When set, the public guardian list must be empty and this gate decides recovery.
+    /// Posters and delay still come from `recovery`. Its unused public formula remains
+    /// part of the charter identity, so changing it also changes the nullifier scope.
+    pub anonymous_guardians: Option<AnonymousGuardianCharter>,
     /// Where an exit pays, one or more on each chain the wallet is on.
     pub haven: Vec<Party>,
 }
@@ -59,6 +64,17 @@ impl Charter {
             (2 * self.need_witnesses as usize > self.witnesses.len(), "two quorums of witnesses need not meet"),
             ((1..=self.clocks.len()).contains(&(self.need_clocks as usize)) && distinct(&self.clocks), "the clock authorities"),
             (!r.posters.is_empty() && r.posters.iter().collect::<BTreeSet<_>>().len() == r.posters.len(), "the posters"),
+        ];
+        if let Some((_, reason)) = checks.iter().find(|c| !c.0) {
+            return Err(Refusal::Charter(reason));
+        }
+        if let Some(policy) = &self.anonymous_guardians {
+            if !r.guardians.is_empty() {
+                return Err(Refusal::Charter("anonymous recovery requires an empty public guardian list"));
+            }
+            return policy.validate();
+        }
+        let checks = [
             (distinct(&r.guardians), "a guardian twice"),
             (!r.recovery.eval(&|_| false, u64::MAX), "time alone would replace the devices"),
             (r.recovery.eval(&|i| (i as usize) < r.guardians.len(), 0), "all the guardians cannot replace the devices"),
@@ -91,6 +107,10 @@ impl Charter {
         });
         w.u8(self.need_clocks).u64(self.tick).raw(&self.recovery.digest());
         w.list(&self.haven, |w, p| p.write(w));
+        if let Some(policy) = &self.anonymous_guardians {
+            w.raw(&policy.digest());
+            return w.digest(b"wallet-authority.ledger-key-anonymous/v1");
+        }
         w.digest(b"wallet-authority.ledger-key/v1")
     }
 }

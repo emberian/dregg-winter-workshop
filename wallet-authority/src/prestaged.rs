@@ -2260,6 +2260,7 @@ mod tests {
             clocks: vec![mk_comm(1, true), mk_comm(2, true)],
             need_clocks: 2,
             tick: HOUR,
+            anonymous_guardians: None,
             recovery: Recovery {
                 guardians: vec![mk_comm(11, false), mk_comm(12, false)],
                 posters: vec![DeviceKeys::default().add(&TestDev::new(0x70).pk).unwrap()],
