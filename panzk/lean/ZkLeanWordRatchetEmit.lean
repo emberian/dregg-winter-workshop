@@ -8,7 +8,7 @@ import PanZk.ZkLean.EnvGrounded
 * `zklean_word_ratchet.zlface`, `zklean_word_ratchet.zlnames`: the public prefix of every goal, and the ids of the constants;
 * `zklean_word_ratchet_two_lots.zlpub`: the public words of the goal about two lots at one price;
 * `zklean_word_ratchet_proofs.export` (`lean4export` 0.1.4): the interface, the private lemmas and the theorem `Export.two_lots`. A finder's prover makes the certificate from it, of a goal that names the
-  finder (`panzk_zkvm::word_ratchet`).
+  finder (`PanZk.ZkLean.NamedGoal`).
 
 Every constant of the namespaces `Proofs` is private. ZkLean must refuse the proof offered for another output and for the circuits the other way round. With `--check` nothing is written: every file must
 exist with exactly these bytes. -/

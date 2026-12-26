@@ -390,8 +390,7 @@ pub fn publish(bytes: &[u8]) -> Result<([u8; 144], ZodaProverState), BatchError>
     Ok((com.to_bytes(), state))
 }
 
-/// The root of what is published under the commitment `zoda` ([`publish`]), as the members of a committee sign it: of a batch's inputs before anything of them is opened, and of its data in the word that a
-/// custody vault settles by (Lean `settleOf`).
+/// The root of what is published under the commitment `zoda` ([`publish`]), as the members of a committee sign it in the seal of a batch's inputs before anything of them is opened.
 pub fn data_root(zoda: &[u8; 144]) -> [u8; 32] {
     HostKeccak256.keccak256(zoda)
 }

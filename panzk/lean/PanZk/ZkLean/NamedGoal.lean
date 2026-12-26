@@ -5,7 +5,7 @@ import PanZk.ZkLean.Syntax
 /-!
 # A goal that names whoever is paid for its proof
 
-The receiver of an offer that shows `P` asks for a certificate of `P ∧ f = f`, where `f` are the bits of the finder's address (`panzk_zkvm::named_goal`). It is true when `P` is (`named_iff`), and as a term
+The receiver of an offer that shows `P` asks for a certificate of `P ∧ f = f`, where `f` are the bits of the finder's address (`Names.named`). It is true when `P` is (`named_iff`), and as a term
 it has the finder in it: two such goals are one only for one finder and one `P` (`named_names_one`). A receiver compares hashes of goals, so a certificate that it takes for two finders is a collision of
 that hash (`taken_twice_is_a_collision`).
 
