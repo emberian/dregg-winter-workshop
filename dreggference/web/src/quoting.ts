@@ -4,7 +4,7 @@
 // 2. Non-uniform Cox–de Boor B-spline basis (`deg 0..3`)
 // 3. `κG + κ'R` fee, which is zero on complete sets
 // 4. `DarkLadder` bins by run length: `prefix_optimal` (`p·k = cost + discount`) and `tap_out`
-// 5. Constant-product pool, concentrated pool, orderbook, and the basket hall cleared exactly as a circulation (`PanZk.Bushel.UnimodularClearing`)
+// 5. Constant-product pool, concentrated pool, orderbook, and the basket hall cleared by minimum-cost flow (`PanZk.Bushel.UnimodularClearing`)
 
 export const Q62 = 1n << 62n;
 export const Q62_MASK = Q62 - 1n;
@@ -1407,15 +1407,113 @@ export type CombinatorialHallQuote = {
   quoteMs: number;
 };
 
-/**
- * One batch of the basket hall, cleared exactly: buyers and sellers of single goods and of runs of consecutive goods, at one price a good.
- *
- * Each good clears: what is bought of it is at most what is sold of it and what the venue mints (`netDemand_k <= venueSets`), an order
- * fills by at most its lots, and the venue merges at most the sets there are. Since baskets are runs of consecutive goods, the constraints
- * are those of a circulation on the nodes `0..K` (`interval_complete_set_tu`): a seller of `[a, b]` is an arc `a -> b + 1`, a buyer one
- * back, and a lot of a good that nobody takes an arc `k + 1 -> k`. The best fills are found by cancelling cycles of negative cost, in
- * whole lots, and the prices are differences of node potentials of what is left, so they support the fills and the gap is zero.
- */
+// As in panzk-unimodular-clearing/src/solver.rs, compare feasibility first, then
+// welfare in lamports, then matched volume and disposal. Only welfare sets prices.
+type HallCost = readonly [penalty: number, value: bigint, tie: number];
+const zeroCost: HallCost = [0, 0n, 0];
+const lessCost = (a: HallCost, b: HallCost) =>
+  a[0] !== b[0] ? a[0] < b[0] : a[1] !== b[1] ? a[1] < b[1] : a[2] < b[2];
+const addCost = (a: HallCost, b: HallCost): HallCost => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+const subCost = (a: HallCost, b: HallCost): HallCost => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+
+type HallArc = { from: number; to: number; cap: bigint | undefined; cost: HallCost; flow: bigint };
+type Residual = { arc: HallArc; from: number; to: number; cost: HallCost; forward: boolean };
+
+/** Capacity scaling in the same order as PrefixNetwork::solve. Even at identical
+ * prices and volume, the path used can decide which customer's order fills. */
+function clearHall(arcs: HallArc[], excess: bigint[]) {
+  const nodes = excess.length;
+  const groups = new Map<number, HallArc[]>();
+  let largest = 1n;
+  for (const e of excess) if (e > largest || -e > largest) largest = e < 0n ? -e : e;
+  for (const arc of arcs) {
+    const key = arc.from * nodes + arc.to;
+    const group = groups.get(key);
+    if (group) group.push(arc);
+    else groups.set(key, [arc]);
+    if (arc.cap !== undefined && arc.cap > largest) largest = arc.cap;
+  }
+  // On equal costs the forward residual takes the first parallel order and
+  // the reverse residual releases the last. Keep node pairs in insertion order.
+  const exits = Array.from({ length: nodes }, (): Residual[] => []);
+  for (const group of groups.values()) {
+    for (const arc of group) exits[arc.from]!.push({ arc, from: arc.from, to: arc.to, cost: arc.cost, forward: true });
+    for (const arc of group.reverse()) exits[arc.to]!.push({ arc, from: arc.to, to: arc.from, cost: subCost(zeroCost, arc.cost), forward: false });
+  }
+  const room = ({ arc, forward }: Residual) => !forward ? arc.flow : arc.cap === undefined ? undefined : arc.cap - arc.flow;
+  const push = (arc: HallArc, change: bigint) => {
+    arc.flow += change;
+    excess[arc.from] = excess[arc.from]! - change;
+    excess[arc.to] = excess[arc.to]! + change;
+  };
+  const potential = new Array<HallCost>(nodes).fill(zeroCost);
+  const reduced = (e: HallArc | Residual) => addCost(subCost(e.cost, potential[e.from]!), potential[e.to]!);
+  for (let delta = 1n << BigInt(largest.toString(2).length - 1); delta > 0n; delta >>= 1n) {
+    for (const arc of arcs) {
+      const cost = reduced(arc);
+      if (arc.cap !== undefined && arc.cap - arc.flow >= delta && lessCost(cost, zeroCost)) push(arc, arc.cap - arc.flow);
+      else if (arc.flow >= delta && lessCost(zeroCost, cost)) push(arc, -arc.flow);
+    }
+    for (;;) {
+      const source = excess.findIndex(x => x >= delta), sink = excess.findIndex(x => x <= -delta);
+      if (source < 0 || sink < 0) break;
+      // Dijkstra on at most 33 prefix nodes, settling the lower index first on ties.
+      const dist = new Array<HallCost | undefined>(nodes);
+      const by = new Array<Residual>(nodes);
+      const settled = new Uint8Array(nodes);
+      dist[source] = zeroCost;
+      for (let step = 0; step < nodes; step++) {
+        let u = -1;
+        for (let v = 0; v < nodes; v++) {
+          if (!settled[v] && dist[v] && (u < 0 || lessCost(dist[v]!, dist[u]!))) u = v;
+        }
+        settled[u] = 1;
+        for (const edge of exits[u]!) {
+          const v = edge.to;
+          if (settled[v] || (room(edge) ?? delta) < delta) continue;
+          const candidate = addCost(dist[u]!, reduced(edge));
+          if (!dist[v] || lessCost(candidate, dist[v]!)) {
+            dist[v] = candidate;
+            by[v] = edge;
+          }
+        }
+      }
+      // The unbounded arcs in both directions ensure every distance exists.
+      const anchor = subCost(potential[0]!, dist[0]!);
+      for (let v = 0; v < nodes; v++) potential[v] = subCost(subCost(potential[v]!, dist[v]!), anchor);
+      let amount = excess[source]! < -excess[sink]! ? excess[source]! : -excess[sink]!;
+      for (let v = sink; v !== source; v = by[v]!.from) {
+        const left = room(by[v]!);
+        if (left !== undefined && left < amount) amount = left;
+      }
+      for (let v = sink; v !== source; v = by[v]!.from) push(by[v]!.arc, by[v]!.forward ? amount : -amount);
+    }
+  }
+
+  // Least prefix potentials are minus the distances from zero in the final
+  // residual network, ignoring artificial arcs and the volume tie-break.
+  const dist = new Array<bigint | undefined>(nodes);
+  dist[0] = 0n;
+  for (let pass = 1; pass < nodes; pass++) {
+    let moved = false;
+    for (let u = 0; u < nodes; u++) {
+      if (dist[u] === undefined) continue;
+      for (const edge of exits[u]!) {
+        if (edge.cost[0] || room(edge) === 0n) continue;
+        const d = dist[u]! + edge.cost[1];
+        if (dist[edge.to] === undefined || d < dist[edge.to]!) {
+          dist[edge.to] = d;
+          moved = true;
+        }
+      }
+    }
+    if (!moved) break;
+  }
+  return Array.from({ length: nodes - 1 }, (_, k) => dist[k]! - dist[k + 1]!);
+}
+
+/** Clear a batch of consecutive baskets. A seller brings its whole supply
+ * and buys back what it retains. A buyer's allocation is its fill. */
 export function quoteCombinatorialHallLocal(
   goodsCount: number,
   orders: readonly CombinatorialOrderInput[],
@@ -1423,95 +1521,36 @@ export function quoteCombinatorialHallLocal(
 ): CombinatorialHallQuote {
   const t0 = performance.now();
   const n = Math.max(1, Math.trunc(goodsCount));
-  type Arc = { from: number; to: number; cap: bigint; cost: bigint; flow: bigint };
-  const arcs: Arc[] = [];
-  const arcOfOrder: number[] = [];
-  let supplied = 0n;
-  orders.forEach((o, i) => {
+  const arcs: HallArc[] = [];
+  const excess = new Array<bigint>(n + 1).fill(0n);
+  const add = (from: number, to: number, cap: bigint | undefined, cost: HallCost): HallArc => {
+    const arc = { from, to, cap, cost, flow: 0n };
+    arcs.push(arc);
+    return arc;
+  };
+  const arcOfOrder = orders.map(o => {
     const [a, b] = o.basket;
-    arcOfOrder[i] = -1;
     if (o.lots <= 0n || !Number.isInteger(a) || !Number.isInteger(b) || a < 0 || b < a || b >= n) return;
-    arcOfOrder[i] = arcs.length;
-    arcs.push(o.sell ? { from: a, to: b + 1, cap: o.lots, cost: o.limitLamports, flow: 0n } : { from: b + 1, to: a, cap: o.lots, cost: -o.limitLamports, flow: 0n });
-    if (o.sell) supplied += o.lots;
+    if (o.sell) {
+      excess[a] = excess[a]! + o.lots;
+      excess[b + 1] = excess[b + 1]! - o.lots;
+    }
+    return add(a, b + 1, o.lots, [0, -o.limitLamports, o.sell ? 2 : -2]);
+  });
+  const disposal = Array.from({ length: n }, (_, k) => {
+    const unused = add(k, k + 1, undefined, [0, 0n, 5]);
+    add(k + 1, k, undefined, [1, 0n, 0]);
+    return unused;
   });
   const mintCap = venue && venue.maxSets > 0n ? venue.maxSets : 0n;
   const mergeCap = venue ? (venue.preSets < mintCap ? (venue.preSets > 0n ? venue.preSets : 0n) : mintCap) : 0n;
   const setPrice = venue?.setPriceLamports ?? 0n;
-  const mintArc = arcs.length;
-  arcs.push({ from: 0, to: n, cap: mintCap, cost: setPrice, flow: 0n });
-  const mergeArc = arcs.length;
-  arcs.push({ from: n, to: 0, cap: mergeCap, cost: -setPrice, flow: 0n });
-  const disposalArc = arcs.length;
-  // No more of a good can be left over than was brought, so this never binds: the arc is always there, and it is what keeps a price from going below zero.
-  for (let k = 0; k < n; k++) arcs.push({ from: k + 1, to: k, cap: supplied + mintCap + 1n, cost: 0n, flow: 0n });
-
-  const nodes = n + 1;
-  // A residual arc `2e` is arc `e` forward, and `2e + 1` is it backward.
-  const tail = (r: number) => (r & 1 ? arcs[r >> 1]!.to : arcs[r >> 1]!.from);
-  const head = (r: number) => (r & 1 ? arcs[r >> 1]!.from : arcs[r >> 1]!.to);
-  const price = (r: number) => (r & 1 ? -arcs[r >> 1]!.cost : arcs[r >> 1]!.cost);
-  const room = (r: number) => (r & 1 ? arcs[r >> 1]!.flow : arcs[r >> 1]!.cap - arcs[r >> 1]!.flow);
-
-  /** A node that still moved on the last Bellman–Ford pass is on or behind a negative cycle. */
-  const relax = (start: readonly (bigint | undefined)[], reversed: boolean) => {
-    const dist = [...start];
-    const by = new Array<number>(nodes).fill(-1);
-    let moved = -1;
-    for (let pass = 0; pass <= nodes; pass++) {
-      moved = -1;
-      const step = (u: number, v: number, c: bigint, r: number) => {
-        const du = dist[u];
-        if (du === undefined) return;
-        const dv = dist[v];
-        if (dv === undefined || du + c < dv) {
-          dist[v] = du + c;
-          by[v] = r;
-          moved = v;
-        }
-      };
-      for (let r = 0; r < 2 * arcs.length; r++) {
-        if (room(r) <= 0n) continue;
-        if (reversed) step(head(r), tail(r), price(r), r);
-        else step(tail(r), head(r), price(r), r);
-      }
-      if (moved < 0) break;
-    }
-    return { dist, by, moved };
-  };
-
-  const everywhere = new Array<bigint>(nodes).fill(0n);
-  let optimal = false;
-  for (let round = 0; round < 4096; round++) {
-    const { by, moved } = relax(everywhere, false);
-    if (moved < 0) {
-      optimal = true;
-      break;
-    }
-    let v = moved;
-    for (let i = 0; i < nodes; i++) v = tail(by[v]!);
-    const cycle: number[] = [];
-    const first = v;
-    do {
-      const r = by[v]!;
-      cycle.push(r);
-      v = tail(r);
-    } while (v !== first && cycle.length <= nodes);
-    if (v !== first) break;
-    let push = room(cycle[0]!);
-    for (const r of cycle) if (room(r) < push) push = room(r);
-    if (push <= 0n) break;
-    for (const r of cycle) arcs[r >> 1]!.flow += r & 1 ? -push : push;
-  }
-
-  // Least prefix potentials are minus the distances to node 0, reachable via disposal arcs.
-  const fromZero = new Array<bigint | undefined>(nodes).fill(undefined);
-  fromZero[0] = 0n;
-  const lowest = relax(fromZero, true).dist.map(d => -(d ?? 0n));
-
-  const fills = orders.map((_, i) => (arcOfOrder[i]! < 0 ? 0n : arcs[arcOfOrder[i]!]!.flow));
-  const venueSets = arcs[mintArc]!.flow - arcs[mergeArc]!.flow;
-  const strandResiduals = Array.from({ length: n }, (_, k) => arcs[disposalArc + k]!.flow);
+  const mint = add(n, 0, mintCap, [0, setPrice, 1]);
+  const merge = add(0, n, mergeCap, [0, -setPrice, 1]);
+  const pricesLamports = clearHall(arcs, excess);
+  const fills = arcOfOrder.map((arc, i) => !arc ? 0n : orders[i]!.sell ? orders[i]!.lots - arc.flow : arc.flow);
+  const venueSets = mint.flow - merge.flow;
+  const strandResiduals = disposal.map(arc => arc.flow);
   let primalSurplusLamports = -venueSets * setPrice;
   orders.forEach((o, i) => {
     primalSurplusLamports += o.sell ? -fills[i]! * o.limitLamports : fills[i]! * o.limitLamports;
@@ -1525,16 +1564,15 @@ export function quoteCombinatorialHallLocal(
   const dualOf = (p: readonly bigint[]): bigint => {
     let dual = 0n;
     orders.forEach((o, i) => {
-      if (arcOfOrder[i]! < 0) return;
+      if (!arcOfOrder[i]) return;
       const edge = o.sell ? bundlePrice(p, o.basket) - o.limitLamports : o.limitLamports - bundlePrice(p, o.basket);
       if (edge > 0n) dual += o.lots * edge;
     });
     const over = bundlePrice(p, [0, n - 1]) - setPrice;
     return dual + (over > 0n ? mintCap * over : mergeCap * -over);
   };
-  const pricesLamports = Array.from({ length: n }, (_, k) => lowest[k + 1]! - lowest[k]!);
   const dualUpperBoundLamports = dualOf(pricesLamports);
-  optimal = optimal && pricesLamports.every(p => p >= 0n) && dualUpperBoundLamports === primalSurplusLamports;
+  const optimal = arcs.every(a => !a.cost[0] || a.flow === 0n) && pricesLamports.every(p => p >= 0n) && dualUpperBoundLamports === primalSurplusLamports;
 
   const candidate = orders.findIndex(o => o.isCandidate);
   return {

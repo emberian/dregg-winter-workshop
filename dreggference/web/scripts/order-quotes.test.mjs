@@ -60,9 +60,16 @@ test("A hall clears at the least prices, against orders of its own batch", () =>
   // Any price from 10 to 20 clears one seller and one buyer. `solve_unimodular_equilibrium` takes 10, so 15 would promise the seller five too many.
   const one = q.quoteCombinatorialHallLocal(1, [order(true, 0, 0, 10n, true), order(false, 0, 0, 20n)]);
   assert.deepEqual([one.candidateFilledLots, one.pricesLamports, one.optimal], [1n, [10n], true]);
+  // Match solver.rs::facility_mints_and_merges_and_negative_supply_is_reported_infeasible.
+  // At equal limits the first of two identical bids gets the single lot.
+  const tied = q.quoteCombinatorialHallLocal(1, [order(false, 0, 0, 10n, true), order(false, 0, 0, 10n), order(true, 0, 0, 10n)]);
+  assert.deepEqual([tied.fills, tied.pricesLamports, tied.candidateFilledLots], [[1n, 0n, 1n], [10n], 1n]);
+  const venue = { setPriceLamports: 100n, maxSets: 1n << 20n, preSets: 1n << 20n };
+  const atPar = q.quoteCombinatorialHallLocal(2, [order(true, 0, 0, 40n, true), order(true, 1, 1, 60n)], venue);
+  assert.deepEqual([atPar.fills, atPar.venueSets, atPar.pricesLamports], [[1n, 1n], -1n, [40n, 60n]]);
   // One leg each from two sellers is a set, which its venue takes back for 100. The first prefix is least, 30, and what is left of the set is 70.
   const legs = [order(true, 0, 0, 30n, true), order(true, 1, 1, 40n)];
-  const merged = q.quoteCombinatorialHallLocal(2, legs, { setPriceLamports: 100n, maxSets: 1n << 20n, preSets: 1n << 20n }), none = q.quoteCombinatorialHallLocal(2, legs);
+  const merged = q.quoteCombinatorialHallLocal(2, legs, venue), none = q.quoteCombinatorialHallLocal(2, legs);
   assert.deepEqual([merged.fills, merged.venueSets, merged.pricesLamports], [[1n, 1n], -1n, [30n, 70n]]);
   assert.deepEqual([none.fills, none.venueSets], [[0n, 0n], 0n]);
 });

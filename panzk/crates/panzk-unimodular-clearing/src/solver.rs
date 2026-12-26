@@ -1414,6 +1414,22 @@ mod tests {
     /// Facility in both directions on a multi-good book, and supply that cannot be met.
     #[test]
     fn facility_mints_and_merges_and_negative_supply_is_reported_infeasible() {
+        // Same candidate-first orders as the browser's order-quotes.test.mjs.
+        // Trading at the limit adds no welfare. Volume and then arc order decide who fills.
+        let leg = |i, side, limit| UnimodularOrder::limit(BasketShape::SingleGood(i), side, limit, 1).unwrap();
+        let bid = leg(0, OrderSide::Buy, 10);
+        let ask = leg(0, OrderSide::Sell, 10);
+        let tied = solve_unimodular_equilibrium(1, &[bid.clone(), bid, ask], &[0], None).unwrap();
+        assert_eq!(tied.verified.net_basket_trades, [1, 0, -1]);
+        assert_eq!(tied.certificate.prices, [10]);
+
+        let legs = [leg(0, OrderSide::Sell, 40), leg(1, OrderSide::Sell, 60)];
+        let sets = Some(VenueSetFacility { set_price: 100, max_sets: 1 << 20 });
+        let at_par = solve_unimodular_equilibrium(2, &legs, &[0, 0], sets).unwrap();
+        assert_eq!(at_par.verified.net_basket_trades, [-1, -1]);
+        assert_eq!(at_par.certificate.venue_minted_sets, -1);
+        assert_eq!(at_par.certificate.prices, [40, 60]);
+
         let facility = Some(VenueSetFacility { set_price: 100, max_sets: 3 });
         // Complete-set bid above `R_s`: the venue mints to its bound and the price settles at
         // the bid only once capacity binds.
