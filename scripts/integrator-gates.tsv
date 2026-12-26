@@ -809,6 +809,7 @@ census	dreggference-sdk	test:solana_origin	-	competing_at_deadline finality:: op
 census	dreggference-sdk	test:stage_packets	-	compact_prelude_grows_the_full_stage_before_freezing_only_the_prefix extra_write_uses_packet_slack packets_of_three_proof_sizes stage_boundaries_and_growth verifying_key_packets	light	-	-
 census	dreggference-sdk	test:uniform_meter	-	distinct_rate_and_state_addresses	light	-	-
 web-wallet	tree:dreggference/web	tsc	-	-	light	-	-
+web-wallet	tree:dreggference/web	node	-	scripts/order-quotes.test.mjs	light	-	-
 census	bonsai-model	lib	-	algebraic_mpc:: four_russians_sumcheck:: tests::	light	-	-
 census	bonsai-model	lib	-	algebraic:: argmax:: attn_rns:: co_stapled_mpc:: fast_lm_head:: hadamard:: layer:: layer_rns:: model_full:: provision:: rms_certificate::	light	-	-
 census	dreggference-lease	bin:eth-activity	-	tests::	light	-	-
