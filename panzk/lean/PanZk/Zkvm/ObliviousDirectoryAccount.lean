@@ -19,7 +19,7 @@ The state of the account, what its commitment is of, and the only steps from one
 * `directoryStep_preserves_inv`: the gaps between the registered keys divide the domain, a key has one record,
   and the leases that run out are those of the global handles.
 * `lastProof_universal_kt_auditor_no_split_view`: two readers who hold the account of one ledger state have the
-  same roots, queue, evaluation key and counters, or there is a collision of `TurboSHAKE256`.
+  same roots, queue, evaluation key and counters, or the two preimages they hashed collide under `TurboSHAKE256`.
 * `forced_registration_uncensorable_within_window`: no batch is sealed while a registration that L1 ordered is due,
   and one that was taken from the queue is registered or has a receipt that says why not.
 
@@ -506,12 +506,15 @@ def forcedQueueHead (q : List ForcedRegItem) : Digest50 :=
 theorem bitVec256ToLeBytes_length (v : BitVec 256) : (bitVec256ToLeBytes v).length = 32 := by
   simp [bitVec256ToLeBytes]
 
-/-- Two items after one chain have the same payload and the same owner, or the digests collide. -/
+/-- Two items after one chain have the same payload and the same owner, or their two preimages collide. The
+collision is the one of these two preimages: that some collision exists is true of every hash to 50 bytes. -/
 theorem forcedQueueHead_binds {acc : Digest50} {a b : ForcedRegItem}
     (h : turboShake12 0x1F (forcedItemPreimage acc a) = turboShake12 0x1F (forcedItemPreimage acc b)) :
     (bitVec256ToLeBytes a.payloadDigest = bitVec256ToLeBytes b.payloadDigest ∧
       bitVec256ToLeBytes a.ownerPin = bitVec256ToLeBytes b.ownerPin ∧
-      a.nameKey = b.nameKey) ∨ Nonempty (Digest50.Collision (turboShake12 0x1F)) := by
+      a.nameKey = b.nameKey) ∨
+    (∃ c : Digest50.Collision (turboShake12 0x1F),
+      c.x = forcedItemPreimage acc a ∧ c.y = forcedItemPreimage acc b) := by
   by_cases hPre : forcedItemPreimage acc a = forcedItemPreimage acc b
   · refine .inl ?_
     unfold forcedItemPreimage at hPre
@@ -524,7 +527,7 @@ theorem forcedQueueHead_binds {acc : Digest50} {a b : ForcedRegItem}
     obtain ⟨r, _⟩ := List.append_inj' r (by simp)
     obtain ⟨_, hKey⟩ := List.append_inj' r (by simp)
     exact ⟨hPay, hOwn, Digest50.toLeBytes_inj hKey⟩
-  · exact .inr ⟨⟨_, _, hPre, h⟩⟩
+  · exact .inr ⟨⟨_, _, hPre, h⟩, rfl, rfl⟩
 
 /-- First-class `ObliviousDirectoryAccount` state (`VkAccount` backing witness). -/
 structure DirState where
@@ -1323,7 +1326,7 @@ def LightClientVerifiesLastProofDir (l2 : L2State) (dirHome : Digest50)
     view.batchSeq = expectedBatchSeq
 
 /-- Two readers who hold a directory for the account of one ledger state have the same roots, leases, queue, key and
-counters, or the digests of their directories collide. -/
+counters, or the preimages of their two directories collide. The collision is located at those two preimages. -/
 theorem lastProof_universal_kt_auditor_no_split_view
     (l2 : L2State) (dirHome : Digest50) (batchSeq : BitVec 64)
     (clientView₁ clientView₂ : DirState)
@@ -1336,7 +1339,8 @@ theorem lastProof_universal_kt_auditor_no_split_view
      clientView₁.toprfKeyCommit = clientView₂.toprfKeyCommit ∧
      clientView₁.epoch = clientView₂.epoch ∧
      clientView₁.batchSeq = clientView₂.batchSeq) ∨
-    Nonempty (Digest50.Collision (turboShake12 0x1F)) := by
+    (∃ c : Digest50.Collision (turboShake12 0x1F),
+      c.x = dirStatePreimage clientView₁ ∧ c.y = dirStatePreimage clientView₂) := by
   obtain ⟨v₁, hGet₁, hCom₁, _⟩ := hClient₁
   obtain ⟨v₂, hGet₂, hCom₂, _⟩ := hClient₂
   have hvEq : v₁ = v₂ := by
@@ -1348,7 +1352,7 @@ theorem lastProof_universal_kt_auditor_no_split_view
     hCom₁.symm.trans hCom₂
   by_cases hPre : dirStatePreimage clientView₁ = dirStatePreimage clientView₂
   · exact .inl (dirStatePreimage_inj hPre)
-  · exact .inr ⟨⟨dirStatePreimage clientView₁, dirStatePreimage clientView₂, hPre, hCommitEq⟩⟩
+  · exact .inr ⟨⟨dirStatePreimage clientView₁, dirStatePreimage clientView₂, hPre, hCommitEq⟩, rfl, rfl⟩
 
 /-! ### What L1 ordered is done or answered for -/
 
@@ -1550,6 +1554,21 @@ theorem forced_registration_uncensorable_within_window :
         simp only [List.nil_append, directorySteps, hOne]
       · exact .inr ⟨r, directorySteps_preserve_refusalReceipts _ hSteps r hr, h1, h2, h3⟩
 
+/-- The premises of `forced_registration_uncensorable_within_window` are met together. With one item queued at
+genesis, where the window is 16 slots, the batch at slot 16 is refused, and taking the item first and then sealing
+is a run. -/
+theorem forced_registration_trace_witness :
+    let item : ForcedRegItem :=
+      { enqueuedSlot := 0, nameKey := 7#400, mode := .scopedPublic, ownerPin := 1#256,
+        aeadCtDigest := 2#256, blobDigest := 3#256, leaseExpiry := 0, feeNullifier := 4#256,
+        payloadDigest := 5#256, proofValid := true }
+    let st₀ : DirState := { DirState.genesis Digest50.zero with forcedQueue := [item] }
+    item ∈ st₀.forcedQueue ∧
+    item.enqueuedSlot + st₀.forceWindow ≤ 16 ∧
+    directoryStep st₀ (.sealBatch 16) = none ∧
+    (directorySteps st₀ ([DirectoryAction.drainForced] ++ [.sealBatch 16])).isSome = true := by
+  decide +kernel
+
 #assert_std_axioms maxKey400_pos
 #assert_std_axioms NameMode.toByte_inj
 #assert_std_axioms nameTarget_inj
@@ -1587,5 +1606,6 @@ theorem forced_registration_uncensorable_within_window :
 #assert_std_axioms lastProof_universal_kt_auditor_no_split_view
 #assert_std_axioms sealBatch_refused_while_due
 #assert_std_axioms forced_registration_uncensorable_within_window
+#assert_std_axioms forced_registration_trace_witness
 
 end PanZk.Zkvm.ObliviousDirectoryAccount
