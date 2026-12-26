@@ -1,4 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
+import Dsig.Tooth
 import PanZk.Authmesh.UniformBlindVcSlabEmit
 import PanZk.Pool.Pool5JoinSplitAndPoiSlabEmit
 import PanZk.Passkey.StandardVcOnce
@@ -28,18 +29,18 @@ with the policy and the era (`Admits`). Everything below is about statements the
   at two points that hold a blinding factor turns the statements of one credential in two scopes into those of two credentials,
   and leaves every other value of the hash as it was (`swapAt_elsewhere`, `swapAt_swapAt`). With the hash a random function,
   the two worlds have one distribution.
-* `unlinkable_by_issuer`: the same holds against the issuer, which is given a hash of the blinding factor and never that.
+* `unlinkable_by_issuer`: two credentials with the same disclosed words give the issuer the same distribution
+  of enrollment records, public statements and adaptive query transcripts under a swap-invariant oracle law
+  when the issuer asks neither challenge query.
 
 That a proof says no more than its statement is the proof system's property (`run_hidden`), and is not proved here.
 -/
 
 namespace PanZk.Zkvm.CredentialGate
 
-open PanZk.Pool.PoolSpend
-  (hash32Lo TraceCollision Pool poolLeaf emptyLeaf QuadStep StepWF pathRoot pathIdx pathQueries
-   SpongeQuery)
+open PanZk.Pool.PoolSpend (hash32Lo TraceCollision Pool emptyLeaf SpongeQuery)
 open PanZk.Pool.Pool5Spend
-  (QuadMemberAt pool5Root SlotResolved PathsCollide slotResolved_of_member note5Nullifier
+  (pool5Root SlotResolved PathsCollide slotResolved_of_member note5Nullifier
    note5Commit ownerRoot5 pkPrf5 nf5Tag pool5Nullifier_msg_bytes ValidInput5 four_pow_eq_two_pow)
 open PanZk.Pool.CoReceiptFill (busPortLinkTag)
 open PanZk.Authmesh.UniformBlindVc
@@ -55,18 +56,22 @@ set_option autoImplicit false
 
 /-! ## A slot that does not hold what was shown -/
 
-/-- The two ways a membership proof holds of a slot that does not hold the leaf: the leaf's digest is the empty slot's, or a path
-from it to the root has two colliding node calls among those it names. -/
+/-- The empty sentinel is a separate exception from a collision on every well-formed
+opening at this slot, witnessed by an actual path to the root. -/
 def HashFailsAt (d : Nat) (leaves : Pool) (cm : List (BitVec 64)) (idx : Nat) : Prop :=
-  cm = emptyLeaf ∨
-    ∃ ps : List QuadStep, ps.length = d ∧ pathRoot ps cm = pool5Root d leaves ∧ pathIdx ps 0 = idx ∧
-      TraceCollision (pathQueries (poolLeaf leaves) ps cm 0)
+  cm = emptyLeaf ∨ PathsCollide d leaves cm idx
+
+/-- A depth-zero path has no node calls. The empty sentinel resolves even in an empty tree. -/
+#tooth tooth_empty_slot_without_collision :
+    SlotResolved 0 (fun _ => none) emptyLeaf 0 ∧
+    (none : Option (List (BitVec 64))) ≠ some emptyLeaf ∧
+    ¬ PathsCollide 0 (fun _ => none) emptyLeaf 0 :=
+  ⟨.inr (.inl rfl), nofun, PanZk.Pool.Pool5Spend.not_pathsCollide_zero _ _ _⟩
 
 theorem holds_or_fails {d : Nat} {leaves : Pool} {cm : List (BitVec 64)} {idx : Nat}
     (h : SlotResolved d leaves cm idx) : leaves idx = some cm ∨ HashFailsAt d leaves cm idx := by
   rcases h with c | h | h
-  · obtain ⟨ps, hlen, _, hroot, hidx, hcol⟩ := c.witness
-    exact Or.inr (Or.inr ⟨ps, hlen, hroot, hidx, hcol⟩)
+  · exact Or.inr (Or.inr c)
   · exact Or.inr (Or.inl h)
   · exact Or.inl h
 
@@ -371,6 +376,14 @@ def Innocent (dPoi : Nat) (cleanLeaves badGapLeaves : Pool) (leafIdx : BitVec 64
     (badGapLeaves g = some (assocGapLeaf lo hi) ∨
       HashFailsAt dPoi badGapLeaves (assocGapLeaf lo hi) g))
 
+/-- Actual occupied slots suffice without any hash exception. -/
+theorem innocent_of_occupied {d : Nat} {clean gaps : Pool} {idx lo hi : BitVec 64}
+    {cm : List (BitVec 64)} {a g : Nat} (ha : a < 4 ^ d) (hg : g < 4 ^ d)
+    (hc : clean a = some (assocCleanLeaf idx cm)) (hb : gaps g = some (assocGapLeaf lo hi))
+    (hlo : lo.toNat ≤ idx.toNat) (hhi : idx.toNat + 1 < hi.toNat) :
+    Innocent d clean gaps idx cm :=
+  ⟨⟨a, ha, .inl hc⟩, ⟨g, lo, hi, hg, Nat.lt_succ_of_le hlo, hhi, .inl hb⟩⟩
+
 /-- The two link calls of a JoinSplit input and an association proof. -/
 def linkCalls {dJ dPoi : Nat}
     {rootJ scope txJ nf link clean gap : List (BitVec 64)} {inVal mode : BitVec 64}
@@ -424,10 +437,39 @@ theorem gated_spend_innocent {dS dJ dPoi : Nat} (hdS : 2 * dS < 64)
     · exact Or.inr (Or.inr hc)
   · exact Or.inr (Or.inl hc)
 
-/-- **A gated trade.** An admitted presentation with a port, a spend, a JoinSplit of the spend's nullifier whose binding names the
-presentation's port, and an association proof of the JoinSplit's link. Then: whoever made the presentation holds an enrolled
-credential that fits the policy; the JoinSplit's own memo is a commitment to that credential, so the owner of the note named it; and
-the note that is spent is innocent. Each exception is a pair of hash calls that collide. -/
+/-- The exact slots for a trade. Either all three are occupied by the specified leaves,
+one of these leaves has the empty digest, or one of the three paths has a collision. -/
+def TradeMembership (dCred dPoi : Nat) (credentials clean gaps : Pool) (slot : Nat)
+    (credential : List (BitVec 64)) (idx : BitVec 64) (cm : List (BitVec 64)) : Prop :=
+  ∃ (a g : Nat) (lo hi : BitVec 64), a < 4 ^ dPoi ∧ g < 4 ^ dPoi ∧
+    lo.toNat < idx.toNat + 1 ∧ idx.toNat + 1 < hi.toNat ∧
+    ((credentials slot = some credential ∧ clean a = some (assocCleanLeaf idx cm) ∧
+        gaps g = some (assocGapLeaf lo hi)) ∨
+      credential = emptyLeaf ∨ assocCleanLeaf idx cm = emptyLeaf ∨ assocGapLeaf lo hi = emptyLeaf ∨
+      PathsCollide dCred credentials credential slot ∨ PathsCollide dPoi clean (assocCleanLeaf idx cm) a ∨
+      PathsCollide dPoi gaps (assocGapLeaf lo hi) g)
+
+theorem trade_membership {dCred dPoi : Nat} {credentials clean gaps : Pool} {slot : Nat}
+    {credential : List (BitVec 64)} {idx : BitVec 64} {cm : List (BitVec 64)}
+    (henrolled : credentials slot = some credential ∨ HashFailsAt dCred credentials credential slot)
+    (h : Innocent dPoi clean gaps idx cm) :
+    TradeMembership dCred dPoi credentials clean gaps slot credential idx cm := by
+  obtain ⟨⟨a, ha, hc⟩, ⟨g, lo, hi, hg, hlo, hhi, hgaps⟩⟩ := h
+  refine ⟨a, g, lo, hi, ha, hg, hlo, hhi, ?_⟩
+  rcases henrolled with held | empty | collision
+  · rcases hc with cl | empty | collision
+    · rcases hgaps with gap | empty | collision
+      · exact .inl ⟨held, cl, gap⟩
+      · exact .inr (.inr (.inr (.inl empty)))
+      · exact .inr (.inr (.inr (.inr (.inr (.inr collision)))))
+    · exact .inr (.inr (.inl empty))
+    · exact .inr (.inr (.inr (.inr (.inr (.inl collision)))))
+  · exact .inr (.inl empty)
+  · exact .inr (.inr (.inr (.inr (.inl collision))))
+
+/-- **A gated trade.** The presentation's port commits to the same credential as the JoinSplit's
+memo unless the binding calls collide. The three memberships name the actual credential, clean
+note and gap slots. Their empty digests are separate exceptions from path, link or nullifier collisions. -/
 theorem gated_trade_sound (pol : CredentialPolicy)
     (hdCred : 2 * pol.dCred < 64) (hdReg : 2 * pol.dReg < 64) (hport : pol.port = true)
     (credLeaves regLeaves : Pool)
@@ -456,25 +498,26 @@ theorem gated_trade_sound (pol : CredentialPolicy)
       (pool5Root dPoi cleanLeaves) (pool5Root dPoi badGapLeaves) 2#64) :
     ∃ h : Held pol credLeaves era.issuerEpoch scope s.scopeTag,
       (∃ (busSchema : BitVec 64) (busSalt : List (BitVec 64)), busSalt.length = 4 ∧
-        (V.memoHash = vcBusCommit busSchema
+        s.busPortCommit = vcBusCommit busSchema
             (vcHeldLeaf pol.schemaId era.issuerEpoch pol.issuerPkDigest h.attrs h.blind)
-            s.leafHolder s.effBudget s.effOps busSalt ∨
+            s.leafHolder s.effBudget s.effOps busSalt ∧
+        (V.memoHash = s.busPortCommit ∨
           TraceCollision
             [(jsBindTag, joinSplitRouteHash V.recipient V.relayer V.targetChainScope ++
                 [fee, withdraw] ++ V.memoHash),
              (jsBindTag, joinSplitRouteHash recipient relayer chain ++ [fee, withdraw] ++
                 s.busPortCommit)])) ∧
-      (Innocent dPoi cleanLeaves badGapLeaves vs.leafIdx vs.cm ∨
+      ((Innocent dPoi cleanLeaves badGapLeaves vs.leafIdx vs.cm ∧
+        TradeMembership pol.dCred dPoi credLeaves cleanLeaves badGapLeaves h.slot
+          (vcHeldLeaf pol.schemaId era.issuerEpoch pol.issuerPkDigest h.attrs h.blind) vs.leafIdx vs.cm) ∨
         TraceCollision (nullifierCalls vs V.in0) ∨ TraceCollision (linkCalls V.in0 vpoi)) := by
   obtain ⟨h, -, hbus, -⟩ := admitted_holds_credential pol hdCred hdReg credLeaves regLeaves hcred
     hreg era hcredRoot hregRoot scope slot s hadm w hsat
   obtain ⟨busSchema, busSalt, hsalt, hcommit⟩ := hbus hport
-  refine ⟨h, ⟨busSchema, busSalt, hsalt, ?_⟩,
-    gated_spend_innocent hdS hScope cleanLeaves badGapLeaves hclean hgap vs hreal V.in0 vpoi⟩
-  rcases joinSplit_names_port V recipient relayer chain s.busPortCommit hadm.wf.hport hbind with
-    hm | hc
-  · exact Or.inl (hm.trans hcommit)
-  · exact Or.inr hc
+  refine ⟨h, ⟨busSchema, busSalt, hsalt, hcommit,
+    joinSplit_names_port V recipient relayer chain s.busPortCommit hadm.wf.hport hbind⟩, ?_⟩
+  exact (gated_spend_innocent hdS hScope cleanLeaves badGapLeaves hclean hgap vs hreal V.in0 vpoi).imp_left
+    (fun hnote => ⟨hnote, trade_membership h.henrolled hnote⟩)
 
 /-! ## One act a credential a scope -/
 
@@ -605,7 +648,10 @@ private theorem nodup_map_of_nodup_map {α β γ : Type} (f : α → β) (g : α
 /-- Acts with different tags are at different slots that hold a credential. -/
 theorem enrolled_bound (pol : CredentialPolicy) (hpk : pol.issuerPkDigest.length = 4) (credLeaves : Pool) (scope : List (BitVec 64))
     (acts : List (Act pol credLeaves scope)) (htags : (acts.map (·.tag)).Nodup) :
-    acts.length ≤ enrolledCount pol.dCred credLeaves ∨ SybilBreak pol credLeaves scope acts := by
+    (acts.length ≤ enrolledCount pol.dCred credLeaves ∧
+      (∀ a ∈ acts, credLeaves a.held.slot = some a.leaf) ∧
+      (∀ x ∈ acts, ∀ y ∈ acts, x.held.slot = y.held.slot → x.tag = y.tag) ∧
+      (acts.map (·.held.slot)).Nodup) ∨ SybilBreak pol credLeaves scope acts := by
   by_cases hbreak : SybilBreak pol credLeaves scope acts
   · exact Or.inr hbreak
   left
@@ -648,7 +694,16 @@ theorem enrolled_bound (pol : CredentialPolicy) (hpk : pol.issuerPkDigest.length
     rfl
   have hle := length_le_of_nodup_of_subset _ _ hslots hsub
   rw [List.length_map] at hle
-  exact hle
+  exact ⟨hle, hslotHolds, hinj, hslots⟩
+
+/-- Two different tags at the same slot produce an explicit failure of the enrollment checks. -/
+#tooth tooth_two_tags_at_one_slot : ∀ {pol : CredentialPolicy} {leaves : Pool} {scope : List (BitVec 64)}
+    (a b : Act pol leaves scope), pol.issuerPkDigest.length = 4 → a.tag ≠ b.tag →
+    a.held.slot = b.held.slot → SybilBreak pol leaves scope [a, b] := by
+  intro pol leaves scope a b hpk diff same
+  rcases enrolled_bound pol hpk leaves scope [a, b] (by simp [diff]) with ⟨-, -, inj, -⟩ | broken
+  · exact absurd (inj a (by simp) b (by simp) same) diff
+  · exact broken
 
 /-- **The acts of a scope are no more than the credentials enrolled.** `acts` are presentations a gate admitted in `scope`, against
 trees that `credLeaves` has grown from, and the book took all of their tags. Then they are at most as many as the slots of
@@ -659,7 +714,7 @@ theorem sybil_bound_by_enrolled_humans (pol : CredentialPolicy)
     (acts : List (Act pol credLeaves scope)) (b b' : Book)
     (hbook : Book.actAll scope b (acts.map (·.tag)) = some b') :
     acts.length ≤ enrolledCount pol.dCred credLeaves ∨ SybilBreak pol credLeaves scope acts :=
-  enrolled_bound pol hpk credLeaves scope acts (Book.actAll_nodup scope _ b b' hbook).1
+  (enrolled_bound pol hpk credLeaves scope acts (Book.actAll_nodup scope _ b b' hbook).1).imp_left And.left
 
 /-! ## A credential whose issuer does nothing new
 
@@ -807,11 +862,79 @@ def StandardAct.message {pol : StandardPolicy} {scope : List (BitVec 64)} (a : S
 def StandardAct.claim {pol : StandardPolicy} {scope : List (BitVec 64)} (a : StandardAct pol scope) : List UInt8 :=
   a.held.opening.claim pol.z a.s 0
 
-/-- What the bound is up to. An act whose message is none that the issuer signed, though its prover had a signature of the issuer's on its digest
-(`StandardProofs.issuer`): a forged signature, or a second message with the digest of a signed one. Or two acts of one document that opened two different first claims, whose digests are both in
-it: the issuer wrote two claims of that name into one credential, or two texts have one SHA-256 digest. -/
-def StandardBreak (pol : StandardPolicy) (scope : List (BitVec 64)) (signed : List (List UInt8)) (acts : List (StandardAct pol scope)) : Prop :=
-  (∃ a ∈ acts, a.message ∉ signed) ∨ ∃ a ∈ acts, ∃ b ∈ acts, a.message = b.message ∧ a.claim ≠ b.claim
+/-- With the same request ranges and device challenge, checking an earlier standard
+presentation again at another slot only requires a fresh revocation lookup. -/
+theorem StandardAct.readmitted {pol : StandardPolicy} {scope : List (BitVec 64)}
+    (a : StandardAct pol scope) (era : Era) (slot : BitVec 64)
+    (ranges : pol.nums slot = pol.nums a.slot) (live : a.s.scopeTag ∉ era.revoked) :
+    AdmitsStandard pol era scope slot a.e a.s := by
+  refine ⟨?_, a.hok, a.hreadable, live⟩
+  unfold StandardPolicy.request
+  rw [ranges]
+  exact a.hrequest
+
+/-- The verifier's key is the venue's configured issuer key. -/
+def StandardPolicy.verifies (pol : StandardPolicy) (digest r t : Nat) : Prop :=
+  Dsig.Emit.P256.ecdsaP256Verify (beNat (take pol.ask.issuerX 32), beNat (take pol.ask.issuerY 32))
+    digest r t = true
+
+/-- A recorded signing event with its actual document bytes and signature. -/
+structure Issuance (pol : StandardPolicy) where
+  message : List UInt8
+  r : Nat
+  t : Nat
+  valid : pol.verifies (beNat (sha256 message)) r t
+
+/-- The trust in the issuer record and signatures, restricted to this batch. A signature
+accepted under the configured key authenticates a digest in the record. This assumes
+neither equality of document bytes nor uniqueness of the claims in a document. -/
+def DigestAuthenticated {pol : StandardPolicy} {scope : List (BitVec 64)}
+    (record : List (Issuance pol)) (acts : List (StandardAct pol scope)) : Prop :=
+  ∀ a ∈ acts, ∀ r t, pol.verifies (beNat (sha256 a.message)) r t →
+    ∃ e ∈ record, beNat (sha256 a.message) = beNat (sha256 e.message)
+
+theorem StandardAct.verified {pol : StandardPolicy} {scope : List (BitVec 64)}
+    (a : StandardAct pol scope) : ∃ r t, pol.verifies (beNat (sha256 a.message)) r t := by
+  have hx : a.s.issuerX = pol.ask.issuerX := by rw [a.hrequest]; rfl
+  have hy : a.s.issuerY = pol.ask.issuerY := by rw [a.hrequest]; rfl
+  obtain ⟨r, t, hv⟩ := a.held.signed
+  rw [hx, hy] at hv
+  exact ⟨r, t, hv⟩
+
+/-- A check available to an auditor with both the opened documents and the issuer log. -/
+def checkIssuedDigests {pol : StandardPolicy} {scope : List (BitVec 64)}
+    (record : List (Issuance pol)) (acts : List (StandardAct pol scope)) : Bool :=
+  acts.all fun a => record.any fun e => beNat (sha256 a.message) == beNat (sha256 e.message)
+
+theorem checkIssuedDigests_sound {pol : StandardPolicy} {scope : List (BitVec 64)}
+    {record : List (Issuance pol)} {acts : List (StandardAct pol scope)}
+    (ok : checkIssuedDigests record acts = true) : DigestAuthenticated record acts := by
+  simp only [checkIssuedDigests, List.all_eq_true, List.any_eq_true, beq_iff_eq] at ok
+  exact fun a ha _ _ _ => ok a ha
+
+theorem checkIssuedDigests_complete {pol : StandardPolicy} {scope : List (BitVec 64)}
+    {record : List (Issuance pol)} {acts : List (StandardAct pol scope)}
+    (auth : DigestAuthenticated record acts) : checkIssuedDigests record acts = true := by
+  simp only [checkIssuedDigests, List.all_eq_true, List.any_eq_true, beq_iff_eq]
+  intro a ha
+  obtain ⟨r, t, hv⟩ := a.verified
+  exact auth a ha r t hv
+
+/-- An empty record cannot authenticate even one admitted act. -/
+#tooth tooth_empty_issuer_record : ∀ {pol : StandardPolicy} {scope : List (BitVec 64)}
+    (a : StandardAct pol scope), ¬ DigestAuthenticated [] [a] := by
+  intro pol scope a auth
+  obtain ⟨r, t, hv⟩ := a.verified
+  obtain ⟨e, he, -⟩ := auth a (List.mem_cons_self ..) r t hv
+  exact List.not_mem_nil he
+
+/-- Two different messages at one verifier digest, or distinct first claims opened from
+the same signed document. Both alternatives name the involved act and its counterpart. -/
+def StandardBreak (pol : StandardPolicy) (scope : List (BitVec 64)) (record : List (Issuance pol))
+    (acts : List (StandardAct pol scope)) : Prop :=
+  (∃ a ∈ acts, ∃ e ∈ record, a.message ≠ e.message ∧
+    beNat (sha256 a.message) = beNat (sha256 e.message)) ∨
+  ∃ a ∈ acts, ∃ b ∈ acts, a.message = b.message ∧ a.claim ≠ b.claim
 
 theorem StandardAct.same {pol : StandardPolicy} {scope : List (BitVec 64)} (a b : StandardAct pol scope) :
     SameForms a.s b.s ∧ a.s.header = b.s.header ∧ a.s.schemaId = b.s.schemaId ∧ a.s.scope = b.s.scope := by
@@ -830,24 +953,35 @@ theorem StandardAct.tag_once {pol : StandardPolicy} {scope : List (BitVec 64)} (
   exact congrArg (fun z => vcScopeNullifier b.s.schemaId z b.s.scope)
     (blind_once a.hok a.hreadable b.hok b.hreadable hf a.held.holds b.held.holds ht hc)
 
-/-- **The acts of a scope are no more than the credentials the issuer signed.** -/
-theorem standard_bound (pol : StandardPolicy) (scope : List (BitVec 64)) (signed : List (List UInt8))
-    (acts : List (StandardAct pol scope)) (htags : (acts.map (·.s.scopeTag)).Nodup) :
-    acts.length ≤ signed.length ∨ StandardBreak pol scope signed acts := by
-  by_cases hbreak : StandardBreak pol scope signed acts
+/-- Every act opens a recorded document and the documents are pairwise distinct, up to
+the two ambiguities in `StandardBreak`. Only the digest is trusted via `DigestAuthenticated`. -/
+theorem standard_bound (pol : StandardPolicy) (scope : List (BitVec 64)) (record : List (Issuance pol))
+    (acts : List (StandardAct pol scope)) (htags : (acts.map (·.s.scopeTag)).Nodup)
+    (auth : DigestAuthenticated record acts) :
+    (acts.length ≤ record.length ∧ (∀ a ∈ acts, ∃ e ∈ record, a.message = e.message) ∧
+      (acts.map (·.message)).Nodup) ∨ StandardBreak pol scope record acts := by
+  by_cases hbreak : StandardBreak pol scope record acts
   · exact .inr hbreak
   left
+  have covered : ∀ a ∈ acts, ∃ e ∈ record, a.message = e.message := by
+    intro a ha
+    obtain ⟨r, t, hv⟩ := a.verified
+    obtain ⟨e, he, hd⟩ := auth a ha r t hv
+    refine ⟨e, he, ?_⟩
+    by_cases hm : a.message = e.message
+    · exact hm
+    · exact absurd (.inl ⟨a, ha, e, he, hm, hd⟩) hbreak
   have hinj : ∀ x ∈ acts, ∀ y ∈ acts, x.message = y.message → x.s.scopeTag = y.s.scopeTag := fun x hx y hy hm => by
     by_cases hc : x.claim = y.claim
     · exact x.tag_once y hm hc
     · exact absurd (.inr ⟨x, hx, y, hy, hm, hc⟩) hbreak
   have hnd := nodup_map_of_nodup_map (·.message) (·.s.scopeTag) acts htags hinj
-  have hle := length_le_of_nodup_of_subset _ signed hnd fun m hm => by
+  have hle := length_le_of_nodup_of_subset _ (record.map (·.message)) hnd fun m hm => by
     obtain ⟨a, ha, rfl⟩ := List.mem_map.1 hm
-    by_cases h : a.message ∈ signed
-    · exact h
-    · exact absurd (.inl ⟨a, ha, h⟩) hbreak
-  rwa [List.length_map] at hle
+    obtain ⟨e, he, eq⟩ := covered a ha
+    exact List.mem_map.2 ⟨e, he, eq.symm⟩
+  rw [List.length_map, List.length_map] at hle
+  exact ⟨hle, covered, hnd⟩
 
 /-! ## One door -/
 
@@ -871,6 +1005,11 @@ inductive Presentation where
   | standardSdJwt (s : Stmt)
   | standardMdl (s : Stmt)
 
+def Presentation.kind : Presentation → Kind
+  | .uniformBlind _ => .uniformBlind
+  | .standardSdJwt _ => .standardSdJwt
+  | .standardMdl _ => .standardMdl
+
 /-- What a receiver keeps of a presentation it took: the same two words of 32 bytes for every kind. -/
 structure Admitted where
   scopeTag : List (BitVec 64)
@@ -880,6 +1019,12 @@ def Presentation.admitted : Presentation → Admitted
   | .uniformBlind s => ⟨s.scopeTag, s.busPortCommit⟩
   | .standardSdJwt s => ⟨s.scopeTag, s.busPortCommit⟩
   | .standardMdl s => ⟨s.scopeTag, s.busPortCommit⟩
+
+/-- Keeping only the tag and port would allow the two standard kinds to be confused. -/
+#tooth tooth_same_receipt_different_kind : ∀ s : Stmt,
+    (Presentation.standardSdJwt s).admitted = (Presentation.standardMdl s).admitted ∧
+    (Presentation.standardSdJwt s).kind ≠ (Presentation.standardMdl s).kind :=
+  fun _ => ⟨rfl, by change Kind.standardSdJwt ≠ Kind.standardMdl; decide⟩
 
 /-- What the gate compares, by kind. `e` is the digest a device signs for this door, scope and subject. -/
 def Door.Admits (d : Door) (era : Era) (scope : List (BitVec 64)) (slot : BitVec 64) (e : Nat → UInt8) : Presentation → Prop
@@ -928,7 +1073,7 @@ theorem door_sound (hG : Dsig.Curves.P256.GroupLaw) {F : Type} (pack128 : (Nat �
     (scope : List (BitVec 64)) (slot : BitVec 64) (e : Nat → UInt8) (p : Presentation)
     (hadm : d.Admits era scope slot e p) (hp : d.Proved pack128 p) :
     ∃ a : DoorAct d credLeaves scope, d.takes a.kind = true ∧ a.tag = p.admitted.scopeTag ∧ a.tag ∉ era.revoked ∧
-      ((a.kind = .uniformBlind → d.uniform.port = true) →
+      a.kind = p.kind ∧ ((p.kind = .uniformBlind → d.uniform.port = true) →
         ∃ (busSchema : BitVec 64) (holder : List (BitVec 64)) (budget ops : BitVec 64) (busSalt : List (BitVec 64)), busSalt.length = 4 ∧
           p.admitted.busPortCommit = vcBusCommit busSchema a.leaf holder budget ops busSalt) := by
   cases p with
@@ -937,7 +1082,7 @@ theorem door_sound (hG : Dsig.Curves.P256.GroupLaw) {F : Type} (pack128 : (Nat �
     obtain ⟨w, hsat⟩ := hp
     obtain ⟨h, -, hbus, -⟩ := admitted_holds_credential d.uniform hdCred hdReg credLeaves regLeaves hcred hreg era hcredRoot hregRoot
       scope slot s hadm w hsat
-    refine ⟨.uniformBlind ⟨era.issuerEpoch, s.scopeTag, credLeaves, fun _ _ h => h, h⟩, ht, rfl, hadm.hunrevoked, fun hport => ?_⟩
+    refine ⟨.uniformBlind ⟨era.issuerEpoch, s.scopeTag, credLeaves, fun _ _ h => h, h⟩, ht, rfl, hadm.hunrevoked, rfl, fun hport => ?_⟩
     obtain ⟨busSchema, busSalt, h1, h2⟩ := hbus (hport rfl)
     exact ⟨busSchema, _, _, _, busSalt, h1, h2⟩
   | standardSdJwt s =>
@@ -945,14 +1090,14 @@ theorem door_sound (hG : Dsig.Curves.P256.GroupLaw) {F : Type} (pack128 : (Nat �
     obtain ⟨P⟩ := hp
     obtain ⟨h⟩ := admitted_holds_standard hG pack128 hpack d.sdJwt era scope slot e s hadm P
     obtain ⟨busSalt, h1, h2⟩ := h.outputs.2
-    exact ⟨.standardSdJwt ⟨slot, e, s, hadm.hrequest, hadm.hok, hadm.hreadable, h⟩, ht, rfl, hadm.hunrevoked,
+    exact ⟨.standardSdJwt ⟨slot, e, s, hadm.hrequest, hadm.hok, hadm.hreadable, h⟩, ht, rfl, hadm.hunrevoked, rfl,
       fun _ => ⟨_, _, _, _, busSalt, h1, h2⟩⟩
   | standardMdl s =>
     obtain ⟨ht, hadm⟩ := hadm
     obtain ⟨P⟩ := hp
     obtain ⟨h⟩ := admitted_holds_standard hG pack128 hpack d.mdl era scope slot e s hadm P
     obtain ⟨busSalt, h1, h2⟩ := h.outputs.2
-    exact ⟨.standardMdl ⟨slot, e, s, hadm.hrequest, hadm.hok, hadm.hreadable, h⟩, ht, rfl, hadm.hunrevoked,
+    exact ⟨.standardMdl ⟨slot, e, s, hadm.hrequest, hadm.hok, hadm.hreadable, h⟩, ht, rfl, hadm.hunrevoked, rfl,
       fun _ => ⟨_, _, _, _, busSalt, h1, h2⟩⟩
 
 section
@@ -992,7 +1137,10 @@ end
 two standard kinds have signed (`signedSdJwt`, `signedMdl`). A book took all the tags of `acts`. The exceptions are failures at the acts' own
 values: of the hash (`SybilBreak`), or of a signature or an issuer (`StandardBreak`). -/
 theorem door_sybil_bound (d : Door) (hpk : d.uniform.issuerPkDigest.length = 4) (credLeaves : Pool) (scope : List (BitVec 64))
-    (signedSdJwt signedMdl : List (List UInt8)) (acts : List (DoorAct d credLeaves scope)) (b b' : Book)
+    (signedSdJwt : List (Issuance d.sdJwt)) (signedMdl : List (Issuance d.mdl))
+    (acts : List (DoorAct d credLeaves scope)) (b b' : Book)
+    (authSdJwt : DigestAuthenticated signedSdJwt (sdJwtActs acts))
+    (authMdl : DigestAuthenticated signedMdl (mdlActs acts))
     (hbook : Book.actAll scope b (acts.map (·.tag)) = some b') :
     acts.length ≤ enrolledCount d.uniform.dCred credLeaves + signedSdJwt.length + signedMdl.length ∨
       SybilBreak d.uniform credLeaves scope (uniformActs acts) ∨ StandardBreak d.sdJwt scope signedSdJwt (sdJwtActs acts) ∨
@@ -1001,9 +1149,9 @@ theorem door_sybil_bound (d : Door) (hpk : d.uniform.issuerPkDigest.length = 4) 
   have t1 : ((uniformActs acts).map (·.tag)).Nodup := nodup_filterMap _ _ _ (fun a b h => by cases a <;> simp at h; subst h; rfl) acts htags
   have t2 : ((sdJwtActs acts).map (·.s.scopeTag)).Nodup := nodup_filterMap _ _ _ (fun a b h => by cases a <;> simp at h; subst h; rfl) acts htags
   have t3 : ((mdlActs acts).map (·.s.scopeTag)).Nodup := nodup_filterMap _ _ _ (fun a b h => by cases a <;> simp at h; subst h; rfl) acts htags
-  rcases enrolled_bound d.uniform hpk credLeaves scope _ t1 with h1 | h1
-  · rcases standard_bound d.sdJwt scope signedSdJwt _ t2 with h2 | h2
-    · rcases standard_bound d.mdl scope signedMdl _ t3 with h3 | h3
+  rcases enrolled_bound d.uniform hpk credLeaves scope _ t1 with ⟨h1, -⟩ | h1
+  · rcases standard_bound d.sdJwt scope signedSdJwt _ t2 authSdJwt with ⟨h2, -⟩ | h2
+    · rcases standard_bound d.mdl scope signedMdl _ t3 authMdl with ⟨h3, -⟩ | h3
       · left; have := acts_split acts; omega
       · exact .inr (.inr (.inr h3))
     · exact .inr (.inr (.inl h2))
@@ -1081,11 +1229,8 @@ theorem unlinkable_across_scopes (H : Oracle) (c : Statement) (b b' s₁ s₂ : 
   · unfold claimWords tagWith
     rw [h3]
 
-/-- **The issuer cannot tell whose act it is.** Of a credential the issuer has the attributes and `vcHold` of the blinding factor. With the hash's values
-exchanged at the tags of `b` and `b'` in the scope `s`, every value of `vcHold` and of a leaf is as it was, so whatever the issuer was given and has signed is; and
-what `b` states in `s` is what `b'` states there under `H`. The exchange is a bijection (`swapAt_swapAt`): with the hash a random function, an issuer that calls it at neither tag
-sees one distribution whichever of two credentials with the same shown attributes has acted. -/
-theorem unlinkable_by_issuer (H : Oracle) (c : Statement) (b b' s : List (BitVec 64)) :
+/-- The exchange changes neither the hold digests nor the enrollment hash function. -/
+theorem issuer_tag_swap (H : Oracle) (c : Statement) (b b' s : List (BitVec 64)) :
     (∀ x, swapAt H (vcScopeTag, [c.schemaId] ++ b ++ s) (vcScopeTag, [c.schemaId] ++ b' ++ s) (vcHoldTag, x) = H (vcHoldTag, x)) ∧
     (∀ x, swapAt H (vcScopeTag, [c.schemaId] ++ b ++ s) (vcScopeTag, [c.schemaId] ++ b' ++ s) (vcHeldTag, x) = H (vcHeldTag, x)) ∧
     claimWords (swapAt H (vcScopeTag, [c.schemaId] ++ b ++ s) (vcScopeTag, [c.schemaId] ++ b' ++ s)) c b s = claimWords H c b' s := by
@@ -1096,8 +1241,122 @@ theorem unlinkable_by_issuer (H : Oracle) (c : Statement) (b b' s : List (BitVec
   unfold claimWords tagWith swapAt
   rw [ite_eq_left rfl]
 
+/-- An issuer knows both candidates' full attributes. Each blinding factor is private. -/
+structure Candidate where
+  attrs : List (BitVec 64)
+  blind : List (BitVec 64)
+
+def Candidate.shown (x : Candidate) (c : Statement) : List (BitVec 64) :=
+  (List.range 6).map fun i => if c.discloseMask.getLsbD i then x.attrs.getD i 0#64 else 0#64
+
+def Candidate.query (x : Candidate) (c : Statement) (s : List (BitVec 64)) : SpongeQuery :=
+  (vcScopeTag, [c.schemaId] ++ x.blind ++ s)
+
+/-- The issuer sees the attributes, the hold digest and the leaf that it enrolled, in order. -/
+structure EnrollmentView where
+  attrs : List (BitVec 64)
+  hold : List (BitVec 64)
+  leaf : List (BitVec 64)
+
+def Candidate.enrollment (x : Candidate) (H : Oracle) (c : Statement) : EnrollmentView :=
+  let hold := H (vcHoldTag, x.blind)
+  ⟨x.attrs, hold, H (vcHeldTag, [c.schemaId, c.issuerEpoch] ++ c.issuerPkDigest ++ x.attrs ++ hold)⟩
+
+theorem Candidate.enrollment_real (x : Candidate) (c : Statement) :
+    x.enrollment realOracle c = ⟨x.attrs, vcHold x.blind,
+      vcHeldLeaf c.schemaId c.issuerEpoch c.issuerPkDigest x.attrs x.blind⟩ := rfl
+
+/-- Both enrollments, in a fixed order, and the active candidate's complete statement.
+The public context `c` (including its capability and port) is common to both candidates. -/
+structure IssuerInput where
+  first : EnrollmentView
+  second : EnrollmentView
+  statement : List (BitVec 64)
+
+def issuerInput (H : Oracle) (c : Statement) (x y : Candidate) (s : List (BitVec 64))
+    (second : Bool) : IssuerInput :=
+  let active := if second then y else x
+  ⟨x.enrollment H c, y.enrollment H c,
+    claimWords H {c with disclosedAttrs := active.shown c} active.blind s⟩
+
+/-- The next call may depend on every answer so far. -/
+inductive IssuerStrategy where
+  | done
+  | ask (q : SpongeQuery) (next : List (BitVec 64) → IssuerStrategy)
+
+def IssuerStrategy.trace (H : Oracle) : IssuerStrategy → List (SpongeQuery × List (BitVec 64))
+  | .done => []
+  | .ask q next => (q, H q) :: (next (H q)).trace H
+
+theorem IssuerStrategy.trace_swap (H : Oracle) (p q : SpongeQuery) (strategy : IssuerStrategy)
+    (safe : ∀ entry ∈ strategy.trace H, entry.1 ≠ p ∧ entry.1 ≠ q) :
+    strategy.trace (swapAt H p q) = strategy.trace H := by
+  induction strategy with
+  | done => rfl
+  | ask r next ih =>
+    obtain ⟨hp, hq⟩ := safe (r, H r) (List.mem_cons_self ..)
+    rw [trace, trace, swapAt_elsewhere H p q r hp hq,
+      ih (H r) (fun entry he => safe entry (List.mem_cons_of_mem _ he))]
+
+def issuerView (H : Oracle) (c : Statement) (x y : Candidate) (s : List (BitVec 64))
+    (strategy : IssuerInput → IssuerStrategy) (second : Bool) :
+    IssuerInput × List (SpongeQuery × List (BitVec 64)) :=
+  let input := issuerInput H c x y s second
+  (input, (strategy input).trace H)
+
+/-- The paired worlds agree on every issuer observation, including the adaptively chosen
+questions themselves. It suffices to check the no-query condition in the second world. -/
+theorem issuer_view_swap (H : Oracle) (c : Statement) (x y : Candidate) (s : List (BitVec 64))
+    (strategy : IssuerInput → IssuerStrategy) (shown : x.shown c = y.shown c)
+    (safe : ∀ entry ∈ (issuerView H c x y s strategy true).2,
+      entry.1 ≠ x.query c s ∧ entry.1 ≠ y.query c s) :
+    issuerView (swapAt H (x.query c s) (y.query c s)) c x y s strategy false =
+      issuerView H c x y s strategy true := by
+  obtain ⟨hold, leaf, claim⟩ := issuer_tag_swap H {c with disclosedAttrs := y.shown c} x.blind y.blind s
+  have enroll (z : Candidate) : z.enrollment (swapAt H (x.query c s) (y.query c s)) c = z.enrollment H c := by
+    unfold Candidate.enrollment Candidate.query
+    simp only [hold, leaf]
+  have inputs : issuerInput (swapAt H (x.query c s) (y.query c s)) c x y s false =
+      issuerInput H c x y s true := by
+    simp only [issuerInput, Bool.false_eq_true, ↓reduceIte, enroll, shown]
+    exact congrArg (IssuerInput.mk _ _) claim
+  unfold issuerView
+  dsimp only
+  rw [inputs, IssuerStrategy.trace_swap H _ _ _ safe]
+
+/-- **The issuer sees the same distribution whichever credential acts.** A finite law is
+represented by its list of equally weighted samples, allowing repetitions. Invariance
+under exchanging the challenge oracle replies suffices. The conclusion preserves every
+observation's multiplicity and hence the success probability of any test on the view. -/
+theorem unlinkable_by_issuer (c : Statement) (x y : Candidate) (s : List (BitVec 64))
+    (strategy : IssuerInput → IssuerStrategy) (shown : x.shown c = y.shown c)
+    (samples : List Oracle)
+    (invariant : (samples.map fun H => swapAt H (x.query c s) (y.query c s)).Perm samples)
+    (safe : ∀ H ∈ samples, ∀ entry ∈ (issuerView H c x y s strategy true).2,
+      entry.1 ≠ x.query c s ∧ entry.1 ≠ y.query c s) :
+    (samples.map fun H => issuerView H c x y s strategy false).Perm
+      (samples.map fun H => issuerView H c x y s strategy true) := by
+  have perm := invariant.symm.map fun H => issuerView H c x y s strategy false
+  rw [List.map_map] at perm
+  refine perm.trans (List.Perm.of_eq (List.map_congr_left ?_))
+  exact fun H hH => issuer_view_swap H c x y s strategy shown (safe H hH)
+
+/-- Asking a challenge point can separate the two paired transcripts. -/
+#tooth tooth_issuer_asks_challenge : ∀ (H : Oracle) (c : Statement) (x y : Candidate) (s : List (BitVec 64)),
+    H (x.query c s) ≠ H (y.query c s) →
+    issuerView (swapAt H (x.query c s) (y.query c s)) c x y s
+      (fun _ => .ask (x.query c s) (fun _ => .done)) false ≠
+    issuerView H c x y s (fun _ => .ask (x.query c s) (fun _ => .done)) true := by
+  intro H c x y s diff eq
+  have answer := (Prod.mk.inj (List.cons.inj (Prod.mk.inj eq).2).1).2
+  exact diff (by simpa [swapAt] using answer.symm)
+
 #assert_std_axioms length_le_of_nodup_of_subset nodup_map_of_nodup_map enrolled_bound
   HeldStandard.outputs StandardAct.same acts_split nodup_filterMap tagWith_real
+  tooth_empty_slot_without_collision innocent_of_occupied trade_membership tooth_two_tags_at_one_slot
+  StandardAct.readmitted StandardAct.verified checkIssuedDigests_sound checkIssuedDigests_complete
+  tooth_empty_issuer_record tooth_same_receipt_different_kind
+  issuer_tag_swap Candidate.enrollment_real IssuerStrategy.trace_swap issuer_view_swap tooth_issuer_asks_challenge
 
 end PanZk.Zkvm.CredentialGate
 

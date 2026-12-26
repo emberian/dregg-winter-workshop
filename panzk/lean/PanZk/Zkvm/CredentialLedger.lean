@@ -257,7 +257,7 @@ theorem day_sybil_bound {last : Nat} (hap : Apart dated standing last) (hpk : po
   rcases enrolled_bound pol hpk d.ever (dated d.era) acts hnd with hle | hbreak
   · left
     rw [← hacts, List.length_map]
-    exact hle
+    exact hle.1
   · exact .inr ⟨acts, hacts, hbreak⟩
 
 /-- **Whoever was taken out stays out.** The issuer's word `t` has nobody at the place `j`, which somebody has had, and no list from before it counts. Then until the next
