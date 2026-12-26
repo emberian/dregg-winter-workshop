@@ -388,6 +388,7 @@ lv-openswitch	dsig-binfield	lib	-	lean_arena::tests::verify_bound pcs::tests::a_
 coproc	dsig-sheetpan	lib	-	link_replay:: lifted_link_priors_and_ragged_finals compact_unified_transcript_matches_native	light	-	-
 gpuprover	dsig-vulkan	lib	-	tests::embedded_spirv_modules_are_well_formed	light	-	-
 callback-io	dsig-vulkan	lib	-	ffi::tests::tracing_survives_stderr_write_errors	light	-	-
+callback-io	dsig-slab	lib	-	slab::tests::a_trace_survives_a_full_stderr	light	-	-
 sheetpan-registers	dsig-sheetpan	lib	-	key_weight::repeated_operand_releases_one_register	light	-	-
 slab-arx-lanes	dsig-slab	lib	-	slab_circuit::tests::arx_groups_preserve_block_order_and_lane_outputs	light	-	-
 spv-build	dark-pouw	lib	-	embedded_spirv_modules_are_at_most_version_1_5	light	-	-
