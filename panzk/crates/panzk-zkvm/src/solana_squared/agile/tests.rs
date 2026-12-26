@@ -956,7 +956,9 @@ fn certified_defer_and_private_exit() {
     *carries = o.carries(&chain(), &tree()).to_vec();
     let (l, st) = leg(&t, &before, None, offer, 16);
     l.check(Some(&mut s), &|d| *d, &st, &st.digest()).unwrap();
-    let pending = before.after(&t, None, &l.action).unwrap().held;
+    let change = before.after(&t, None, &l.action).unwrap();
+    assert!(change.needs.is_empty() && change.state.is_none());
+    let pending = change.held;
     assert_eq!(pending.root, before.root);
     assert!(pending.bounty < before.bounty);
     let plan = opened.prepare(&pending, [0; 2], [12, 8], [0; 2]).unwrap();
@@ -965,5 +967,7 @@ fn certified_defer_and_private_exit() {
     exit.action = m;
     check(&signed(&exit, &es, &[(0, &owner())]), &es).unwrap();
     assert_eq!(next.wallet.balances, [0; 2]);
-    assert!(pending.after(&t, None, &exit.action).unwrap().held.written.is_none());
+    let final_state = pending.after(&t, None, &exit.action).unwrap();
+    assert!(final_state.held.written.is_none() && final_state.state.is_none());
+    assert_eq!(final_state.held.by, tree());
 }

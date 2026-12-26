@@ -110,8 +110,9 @@ impl PrivateStep {
 }
 
 // Use the existing bounded message codec. Unique chunking and zero tail.
+const MAX_PROOF_BYTES: usize = (MOST_WORDS - 1) * MOST_WORDS * 32;
 fn pack(bytes: &[u8], blinded: bool, d: Cell, [r, s]: [Cell; 2]) -> Result<Vec<Vec<Cell>>, String> {
-    if bytes.is_empty() || bytes.len() > (MOST_WORDS - 1) * MOST_WORDS * 32 {
+    if bytes.is_empty() || bytes.len() > MAX_PROOF_BYTES {
         return Err("wallet proof length".into());
     }
     let mut result = vec![vec![marker(), Cell::from(blinded as u64), Cell::from(bytes.len() as u64), d, r, s]];
@@ -125,6 +126,38 @@ fn pack(bytes: &[u8], blinded: bool, d: Cell, [r, s]: [Cell; 2]) -> Result<Vec<V
     Ok(result)
 }
 
+// Held::takes also accepts in-memory moves which have not been through
+// the ledger codec. Check dimensions before copying any payload.
+fn unpack(rows: &[Vec<Cell>], n: usize) -> Result<Vec<u8>, String> {
+    if !(1..=MAX_PROOF_BYTES).contains(&n) || rows.len() != n.div_ceil(MOST_WORDS * 32) {
+        return Err("wallet proof size".into());
+    }
+    for (i, row) in rows.iter().enumerate() {
+        if row.len() != (n.div_ceil(32) - i * MOST_WORDS).min(MOST_WORDS) {
+            return Err("wallet proof width".into());
+        }
+    }
+    let mut bytes: Vec<_> = rows.iter().flatten().flat_map(Cell::to_be_bytes).collect();
+    if bytes[n..].iter().any(|&b| b != 0) { return Err("wallet proof padding".into()); }
+    bytes.truncate(n);
+    Ok(bytes)
+}
+
+#[test]
+fn canonical_private_frames() {
+    for n in [1, 32, 33, 32 * MOST_WORDS, 32 * MOST_WORDS + 1, MAX_PROOF_BYTES] {
+        let bytes = vec![7; n];
+        let proof = pack(&bytes, true, Cell::ONE, [Cell::ZERO; 2]).unwrap();
+        assert_eq!(unpack(&proof[1..], n).unwrap(), bytes);
+    }
+    assert!(unpack(&[], 0).is_err());
+    assert!(unpack(&[], MAX_PROOF_BYTES + 1).is_err());
+    assert!(unpack(&[vec![]], 1).is_err());
+    assert!(unpack(&[vec![Cell::ZERO; MOST_WORDS + 1]], 32 * MOST_WORDS).is_err());
+    assert!(unpack(&[vec![Cell::ZERO], vec![]], 32).is_err());
+    assert!(unpack(&[vec![Cell::ONE]], 31).is_err());
+}
+
 pub(super) fn verify(h: &Held, m: &Move, post: Cell, ctx: Cell) -> Result<(), String> {
     let Move::Step { inn, out, to: Lands::Root(r), stewards, proof, .. } = m else { return Err("wallet move".into()) };
     if !supported(h) || *r != post || stewards != &h.stewards || !marked(proof) {
@@ -133,10 +166,8 @@ pub(super) fn verify(h: &Held, m: &Move, post: Cell, ctx: Cell) -> Result<(), St
     let [_, mode, len, d, a, b] = proof[0].as_slice() else { return Err("wallet header".into()) };
     let n = usize::try_from(len.as_u64().ok_or("wallet length")?).map_err(|_| "wallet length")?;
     let blinded = *mode == Cell::ONE;
-    let mut bytes: Vec<u8> = proof[1..].iter().flatten().flat_map(Cell::to_be_bytes).collect();
-    if n > bytes.len() { return Err("truncated wallet proof".into()); }
-    bytes.truncate(n);
-    if pack(&bytes, blinded, *d, [*a, *b])? != *proof || Production.sig(&h.stewards[0].into(), &(*d).into(), &(*a).into(), &(*b).into()) != Cell::ONE {
+    let bytes = unpack(&proof[1..], n)?;
+    if (!blinded && *mode != Cell::ZERO) || Production.sig(&h.stewards[0].into(), &(*d).into(), &(*a).into(), &(*b).into()) != Cell::ONE {
         return Err("wallet framing or guard".into());
     }
     let (c, io, _) = relation(h, post, inn, out, ctx, *d, blinded, Witness::default())?;
