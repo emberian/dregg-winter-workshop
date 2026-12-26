@@ -1,4 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
+import Dsig.Tooth
 import PanZk.Zkvm.MarketPortfolio
 import PanZk.ZkLean.ReflectiveTacticLratFarkas
 
@@ -874,12 +875,71 @@ theorem polytope_vault_zero_liquidation {env : ∀ m, Envelope (Ms m)} {coef : N
 
 /-! ### Out -/
 
+/-- Same-slot preparation of a bearer exit. An overdue market can be unwound and
+the vault's own notes can be collected. There is no funding or trading action. -/
+inductive Preparation {Ω : Type} (N : Nat) (Ms : Nat → Market Ω) (now : Nat) : Vault Ω → Vault Ω → Prop
+  | refl (v : Vault Ω) : Preparation N Ms now v v
+  | append {u v w : Vault Ω} (a : Preparation N Ms now u v) (b : Preparation N Ms now v w) : Preparation N Ms now u w
+  | unwind (v : Vault Ω) (m : Nat) (hm : m < N) (unknown : (v.markets m).outcome = none)
+      (late : (Ms m).deadline ≤ now) (kept : ∀ i < (Ms m).K, v.longs m i ≤ supply (v.markets m).notes i) :
+      Preparation N Ms now v { v with markets := put v.markets m { v.markets m with outcome := some .failure } }
+  | collect (v : Vault Ω) (m : Nat) (ω : Outcome Ω) (rest : List Note) (hm : m < N)
+      (known : (v.markets m).outcome = some ω) (legs : ∀ n ∈ rest, n.leg < (Ms m).K)
+      (less : ∀ i < (Ms m).K, supply rest i + v.longs m i = supply (v.markets m).notes i) :
+      Preparation N Ms now v ⟨put v.markets m ⟨rest, (v.markets m).sets,
+          (v.markets m).hoard - paidFor (Ms m) (v.longs m) ω, (v.markets m).outcome⟩,
+        put v.longs m fun _ => 0, v.out, v.cash + paidFor (Ms m) (v.longs m) ω⟩
+
+theorem Preparation.runs {now : Nat} {v w : Vault Ω} (h : Preparation N Ms now v w) : VRuns R N Ms (· = now) v w := by
+  induction h with
+  | refl => exact .refl _
+  | append _ _ a b => exact a.append b
+  | unwind v m hm unknown late kept =>
+    exact .step now rfl (.market v m _ hm (.unwind _ unknown late) kept) (.refl _)
+  | collect v m ω rest hm known legs less =>
+    exact .step now rfl (.collect v m ω rest hm known legs less) (.refl _)
+
+/-- Every new unit of cash came from a market hoard. -/
+theorem Preparation.reserves {now : Nat} {v w : Vault Ω} (h : Preparation N Ms now v w) :
+    w.cash + (sumGoods N fun m => (w.markets m).hoard) = v.cash + (sumGoods N fun m => (v.markets m).hoard) := by
+  induction h with
+  | refl => rfl
+  | append _ _ a b => exact b.trans a
+  | unwind v m hm | collect v m _ _ hm =>
+    rw [sumGoods_change (f := fun k => (v.markets k).hoard) hm fun k _ ne => by simp only [put_off _ _ ne]]
+    simp only [put_at]
+    omega
+
+/-- The bearer tenders the claim from their purse and receives its proceeds.
+The second component of each purse is its spendable balance. -/
+inductive BearerPay {Ω : Type} (Ms : Nat → Market Ω) (ω : Outcome Ω) :
+    Vault Ω → Option Claim × Nat → Vault Ω → Option Claim × Nat → Prop
+  | pay (w : Vault Ω) (l r : List Claim) (c : Claim) (purse : Nat)
+      (there : w.out = l ++ c :: r) (known : (w.markets c.market).outcome = some ω)
+      (funded : (c.amount : Int) * (Ms c.market).pays.pay ω c.leg ≤ w.cash) :
+      BearerPay Ms ω w (some c, purse)
+        { w with out := l ++ r, cash := w.cash - c.amount * (Ms c.market).pays.pay ω c.leg }
+        (none, purse + c.amount * (Ms c.market).pays.pay ω c.leg)
+
+theorem BearerPay.step {now : Nat} {v w : Vault Ω} {ω : Outcome Ω} {a b : Option Claim × Nat}
+    (h : BearerPay Ms ω v a w b) : VStep R N Ms now v w := by
+  cases h with
+  | pay l r c _ there known funded => exact .pay v l r c ω there known funded
+
+/-- A post can make an otherwise unaffordable debit look funded. It can never be preparation. -/
+#tooth tooth_preparation_excludes_post : ∀ {now : Nat} (v : Vault Ω) (n : Nat), 0 < n →
+    ¬ Preparation N Ms now v { v with cash := v.cash + n } := by
+  intro now v n pos h
+  have := h.reserves
+  simp only at this
+  omega
+
 /-- What anybody can do about one market at `now`: end it when it is over, and redeem the vault's notes when it has an outcome. -/
 theorem settle_one {now m : Nat} (hm : m < N) {v : Vault Ω} (g : Good R N Ms prompt v) :
-    ∃ w, VRuns R N Ms (· = now) v w ∧ w.out = v.out ∧ (∀ k, k ≠ m → w.markets k = v.markets k ∧ w.longs k = v.longs k) ∧
+    ∃ w, Preparation N Ms now v w ∧ w.out = v.out ∧ (∀ k, k ≠ m → w.markets k = v.markets k ∧ w.longs k = v.longs k) ∧
       (∀ x, (v.markets m).outcome = some x → (w.markets m).outcome = some x) ∧ ((w.markets m).outcome ≠ none → ∀ i, w.longs m i = 0) ∧
       ((Ms m).deadline ≤ now → (w.markets m).outcome ≠ none) := by
-  have take : ∀ {u : Vault Ω}, Good R N Ms prompt u → ∀ {ω}, (u.markets m).outcome = some ω → ∃ w, VStep R N Ms now u w ∧ w.out = u.out ∧
+  have take : ∀ {u : Vault Ω}, Good R N Ms prompt u → ∀ {ω}, (u.markets m).outcome = some ω → ∃ w, Preparation N Ms now u w ∧ w.out = u.out ∧
       (∀ k, k ≠ m → w.markets k = u.markets k ∧ w.longs k = u.longs k) ∧ (w.markets m).outcome = some ω ∧ ∀ i, w.longs m i = 0 := fun {u} gu {ω} known => by
     refine ⟨_, .collect u m ω ((List.range (Ms m).K).map fun i => ⟨i, supply (u.markets m).notes i - u.longs m i⟩) hm known (fun n hn => ?_) fun i hi => ?_, rfl,
       fun k ne => ⟨put_off _ _ ne, put_off _ _ ne⟩, ?_, fun i => ?_⟩
@@ -891,22 +951,22 @@ theorem settle_one {now m : Nat} (hm : m < N) {v : Vault Ω} (g : Good R N Ms pr
   cases e : (v.markets m).outcome with
   | some ω =>
     obtain ⟨w, st, out, off, known, none_⟩ := take g e
-    exact ⟨w, .step now rfl st (.refl _), out, off, fun x hx => known.trans hx, fun _ => none_, fun _ => by rw [known]; nofun⟩
+    exact ⟨w, st, out, off, fun x hx => known.trans hx, fun _ => none_, fun _ => by rw [known]; nofun⟩
   | none =>
     by_cases late : (Ms m).deadline ≤ now
     · let t : State Ω := ⟨(v.markets m).notes, (v.markets m).sets, (v.markets m).hoard, some .failure⟩
-      have st : VStep R N Ms now v ⟨put v.markets m t, v.longs, v.out, v.cash⟩ := .market v m t hm (.unwind _ e late) (g.kept m hm)
-      obtain ⟨w, st', out, off, known, none_⟩ := take (st.good g) (ω := .failure) (by simp only [put_at]; rfl)
-      refine ⟨w, .step now rfl st (.step now rfl st' (.refl _)), out, fun k ne => ⟨(off k ne).1.trans (put_off _ _ ne), (off k ne).2⟩, nofun, fun _ => none_, fun _ => by rw [known]; nofun⟩
+      have st : Preparation N Ms now v ⟨put v.markets m t, v.longs, v.out, v.cash⟩ := .unwind v m hm e late (g.kept m hm)
+      obtain ⟨w, st', out, off, known, none_⟩ := take (st.runs.good g) (ω := .failure) (by simp only [put_at]; rfl)
+      refine ⟨w, st.append st', out, fun k ne => ⟨(off k ne).1.trans (put_off _ _ ne), (off k ne).2⟩, nofun, fun _ => none_, fun _ => by rw [known]; nofun⟩
     · exact ⟨v, .refl _, rfl, fun _ _ => ⟨rfl, rfl⟩, fun x hx => absurd hx nofun, fun h => absurd e h, fun h => absurd h late⟩
 
-theorem settle_all {now : Nat} {v : Vault Ω} (g : Good R N Ms prompt v) : ∀ n ≤ N, ∃ w, VRuns R N Ms (· = now) v w ∧ w.out = v.out ∧
+theorem settle_all {now : Nat} {v : Vault Ω} (g : Good R N Ms prompt v) : ∀ n ≤ N, ∃ w, Preparation N Ms now v w ∧ w.out = v.out ∧
     (∀ m x, (v.markets m).outcome = some x → (w.markets m).outcome = some x) ∧ (∀ m < n, (w.markets m).outcome ≠ none → ∀ i, w.longs m i = 0) ∧
     ∀ m < n, (Ms m).deadline ≤ now → (w.markets m).outcome ≠ none
   | 0, _ => ⟨v, .refl _, rfl, fun _ _ h => h, nofun, nofun⟩
   | n + 1, h => by
     obtain ⟨u, run, out, keep, none_, over⟩ := settle_all g n (by omega)
-    obtain ⟨w, run', out', off, keep', none', over'⟩ := settle_one (now := now) (m := n) (by omega) (run.good g)
+    obtain ⟨w, run', out', off, keep', none', over'⟩ := settle_one (now := now) (m := n) (by omega) (run.runs.good g)
     refine ⟨w, run.append run', out'.trans out, fun m x hx => ?_, fun m hm => ?_, fun m hm => ?_⟩
     · by_cases e : m = n
       · subst e; exact keep' x (keep m x hx)
@@ -925,12 +985,15 @@ theorem polytope_holder_unilateral_exit {env : ∀ m, Envelope (Ms m)} {coef : N
     (o : Opened R N Ms coef posted v) (h : checkPolytopeMarginCert N Ms env coef prompt posted cert = true) (run : VRuns R N Ms when_ v w)
     {c : Claim} (mine : c ∈ w.out) {now : Nat}
     (due : (∀ m < N, (Ms m).deadline ≤ now) ∨ prompt = true ∧ ((w.markets c.market).outcome ≠ none ∨ (Ms c.market).deadline ≤ now)) :
-    ∃ (ω : Outcome Ω) (u t : Vault Ω) (l r : List Claim), VRuns R N Ms (· = now) w u ∧ (u.markets c.market).outcome = some ω ∧
+    ∃ (ω : Outcome Ω) (u t : Vault Ω) (l r : List Claim), Preparation N Ms now w u ∧ VRuns R N Ms (· = now) w u ∧
+      u.cash + (sumGoods N fun m => (u.markets m).hoard) = w.cash + (sumGoods N fun m => (w.markets m).hoard) ∧
+      (∀ purse, BearerPay Ms ω u (some c, purse) t (none, purse + c.amount * (Ms c.market).pays.pay ω c.leg)) ∧
+      (u.markets c.market).outcome = some ω ∧
       (∀ x, (w.markets c.market).outcome = some x → ω = x) ∧ VStep R N Ms now u t ∧ w.out = l ++ c :: r ∧ t.out = l ++ r ∧
       t.cash = u.cash - c.amount * (Ms c.market).pays.pay ω c.leg ∧ 0 ≤ t.cash := by
   have g : Good R N Ms prompt w := run.good (o.good h)
   obtain ⟨u, run', out, keep, none_, over⟩ := settle_all (now := now) g N (Nat.le_refl _)
-  have gu := run'.good g
+  have gu := run'.runs.good g
   obtain ⟨hm, hi⟩ := g.inside c mine
   obtain ⟨l, r, there⟩ := List.append_of_mem mine
   have some_ : (u.markets c.market).outcome ≠ none := by
@@ -968,7 +1031,8 @@ theorem polytope_holder_unilateral_exit {env : ∀ m, Envelope (Ms m)} {coef : N
     unfold Vault.net; rw [here, there', paidFor_zero (Ms c.market) fun i _ => none_ _ hm some_ i]
   rw [ite_eq_left counts, val] at one
   have funded : (c.amount : Int) * (Ms c.market).pays.pay ω c.leg ≤ u.cash := by omega
-  refine ⟨ω, u, _, l, r, run', known, fun x hx => ?_, .pay u l r c ω there' known funded, there, rfl, rfl, ?_⟩
+  refine ⟨ω, u, _, l, r, run', run'.runs, run'.reserves, fun purse => .pay u l r c purse there' known funded,
+    known, fun x hx => ?_, .pay u l r c ω there' known funded, there, rfl, rfl, ?_⟩
   · exact Option.some.inj (known.symm.trans (keep _ x hx))
   · show 0 ≤ u.cash - _; omega
 
@@ -1147,7 +1211,7 @@ theorem conditional_legs_net :
 
 /-- Whether 1100 was touched, and whether the most was under it. -/
 def barrier (m : Nat) : Market Nat :=
-  if m = 0 then rangesMarket 100 (by decide) [1] (failTo 100 2 0 (by decide)) (seen3 ethFeed (.touches true 1100)) 200 1000
+  if m = 0 then rangesMarket 100 (by decide) [1] (failTo 100 2 0 (by decide)) (seen3 ethFeed (.touches true 1100)) 101 1000
   else rangesMarket 100 (by decide) [1100] (failTo 100 2 1 (by decide)) (seen3 ethFeed .most) 200 1000
 
 def barrierEnv (m : Nat) : Envelope (barrier m) := by
@@ -1162,12 +1226,39 @@ def barrierCert : Cert where
   links := [(0, 1)]
   weights := [1, 0, 0, 0, 0, 1]
 
-/-- **A barrier nets against the most over its window**, which are two paths, by the threshold that links them; without the link it does not. The touch may be known two times before the
-most is, and is paid then. -/
+def barrierSeen : Seen := ⟨before 101 (constant fun _ => 1200)⟩
+
+def barrierVault : Vault Nat :=
+  ⟨fun _ => .empty, fun _ _ => 0, [⟨0, 1, 1⟩, ⟨1, 0, 1⟩], 100⟩
+
+/-- The touch market opens on the first observation. At slot 101 the certified
+vault pays the bearer 100 while the maximum is still unknown. Removing the link
+between the two rules invalidates the margin certificate. -/
 theorem barrier_nets_early :
     checkPolytopeMarginCert 2 barrier barrierEnv (Prog.less nothing (.both (.claim 0 1) (.claim 1 0))).coef true 100 barrierCert = true ∧
     checkPolytopeMarginCert 2 barrier barrierEnv (Prog.less nothing (.both (.claim 0 1) (.claim 1 0))).coef true 100 { barrierCert with links := [] } = false ∧
-    (barrier 0).rule.eval (before 101 (constant fun _ => 1200)) = some 1 ∧ (barrier 1).rule.eval (before 101 (constant fun _ => 1200)) = none := by decide +kernel
+    (barrier 0).rule.eval barrierSeen.view = some 1 ∧ (barrier 1).rule.eval barrierSeen.view = none ∧
+    Opened barrierSeen 2 barrier (Prog.less nothing (.both (.claim 0 1) (.claim 1 0))).coef 100 barrierVault ∧
+    ∃ u t, VStep barrierSeen 2 barrier 101 barrierVault u ∧ (u.markets 0).outcome = some (.valid 1) ∧
+      VStep barrierSeen 2 barrier 101 u t ∧ BearerPay barrier (.valid 1) u (some ⟨0, 1, 1⟩, 0) t (none, 100) ∧
+      t.cash = 0 ∧ t.out = [⟨1, 0, 1⟩] ∧ (t.markets 1).outcome = none := by
+  have early : (barrier 0).rule.eval barrierSeen.view = some 1 := by decide +kernel
+  refine ⟨by decide +kernel, by decide +kernel, early, by decide +kernel, ?_, ?_⟩
+  · refine ⟨fun _ _ => .refl _, fun _ _ _ _ => Nat.zero_le _, ?_, ?_, ?_, rfl⟩
+    · intro c hc
+      simp only [barrierVault, List.mem_cons, List.not_mem_nil, or_false] at hc
+      rcases hc with rfl | rfl <;> decide
+    all_goals
+      intro m hm i hi
+      have two : (barrier m).K = 2 := by unfold barrier; split <;> rfl
+      rw [two] at hi
+      rcases (show m = 0 ∨ m = 1 by omega) with rfl | rfl <;>
+        rcases (show i = 0 ∨ i = 1 by omega) with rfl | rfl <;> decide
+  · have resolve : VStep barrierSeen 2 barrier 101 barrierVault _ :=
+      .market barrierVault 0 _ (by decide) (.resolve _ 1 rfl (by decide) (by decide)
+        ((says_iff_eval (barrier 0).rule.proved 1).2 early)) (fun _ _ => Nat.zero_le _)
+    refine ⟨_, _, resolve, rfl, .pay _ [] [⟨1, 0, 1⟩] ⟨0, 1, 1⟩ (.valid 1) rfl rfl (by decide),
+      .pay _ [] [⟨1, 0, 1⟩] ⟨0, 1, 1⟩ 0 rfl rfl (by decide), rfl, rfl, rfl⟩
 
 /-- Two forecasts of one number by quadratic bumps over four cells: legs far from each other are not paid both. -/
 def forecasts (_ : Nat) : Market Nat := splineMarket 1000 4 10 2 (by decide) (by decide) (by decide) (failTo 1000 6 3 (by decide)) (seen3 ethFeed .mean) 200 1000
@@ -1224,7 +1315,7 @@ theorem bands_covered_iff (q : Nat → Nat) (sets : Nat) :
 
 #assert_std_axioms sum_range sum_perm sum_flatMap sum_le sumGoods_change sumGoods_le_term mem_once part_whole path_num mostOf_le le_round round_mem cellOf_round last_mem sample_le_most
   touched touches_of mem_usedLits foldl_range dot_range pick valOf_unit floor_le groups_sum owedOn_append put_at put_off paidFor_nonneg paidFor_zero paidFor_claim runs_append supply_legs
-  VRuns.append owedOn_row owedOn_claimsOf
+  VRuns.append Preparation.runs Preparation.reserves BearerPay.step tooth_preparation_excludes_post owedOn_row owedOn_claimsOf
 #assert_std_axioms eval_value value_round sweep_sound rowLow_le cellOf_steps under_le statFollows_sound follows_sound thresholds_bounded group_bound margin_sound farkasOk_sound
   check_sound farkas_lia_covers polytope_cover collect_is_run VStep.good VRuns.good Opened.good polytope_vault_zero_liquidation settle_one settle_all
   polytope_holder_unilateral_exit opens refused polytope_strictly_beats_separable_cover even_failure_costs tooth_cross_feed_mismatch_is_refused tooth_same_rule_hedge_needs_collateral failure_row_nets
