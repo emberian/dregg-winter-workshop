@@ -737,18 +737,34 @@ fn fourier_motzkin(rows: &[Inequality]) -> Result<FmStep, Overflow> {
         Err(mult) => return Ok(FmStep::Infeasible(mult)),
     };
     for k in 0..m {
-        let mut next: Vec<FmRow> = cur.iter().filter(|r| r.coeff[k] == 0).cloned().collect();
-        let pos: Vec<&FmRow> = cur.iter().filter(|r| r.coeff[k] > 0).collect();
-        let neg: Vec<&FmRow> = cur.iter().filter(|r| r.coeff[k] < 0).collect();
-        if next.len() + pos.len() * neg.len() > FM_ROW_BUDGET {
+        let (mut next, mut active): (Vec<FmRow>, Vec<FmRow>) =
+            cur.into_iter().partition(|r| r.coeff[k] == 0);
+
+        let pos: Vec<_> = active.iter()
+            .filter(|r| r.coeff[k] > 0)
+            .collect();
+        let neg: Vec<_> = active.iter()
+            .filter(|r| r.coeff[k] < 0)
+            .collect();
+
+        if pos.len().checked_mul(neg.len())
+            .and_then(|n| n.checked_add(next.len()))
+            .is_none_or(|n| n > FM_ROW_BUDGET)
+        {
             return Err(Overflow);
         }
+
         for p in &pos {
             for n in &neg {
                 next.push(fm_combine(p, n, k)?);
             }
         }
-        stages.push(cur);
+
+        // Back-substitution needs only pivot rows and never reads certificate multipliers.
+        for row in &mut active {
+            row.mult = Vec::new();
+        }
+        stages.push(active);
         cur = match prune(next) {
             Ok(c) => c,
             Err(mult) => return Ok(FmStep::Infeasible(mult)),

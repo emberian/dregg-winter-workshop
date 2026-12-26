@@ -457,13 +457,15 @@ impl EvmTrace {
     }
 
     fn keccak256(&mut self, msg: &[u8]) -> [u8; 32] {
-        let blocks = msg.len() / 136 + 1;
-        let mut padded = alloc::vec![0u8; 136 * blocks];
-        padded[..msg.len()].copy_from_slice(msg);
-        padded[msg.len()] ^= 0x01;
-        padded[136 * blocks - 1] ^= 0x80;
+        let blocks = msg.chunks_exact(136);
+        let rest = blocks.remainder();
+        // Always append a block, even for an empty remainder. At 135 bytes the flags share a byte.
+        let mut last = [0u8; 136];
+        last[..rest.len()].copy_from_slice(rest);
+        last[rest.len()] ^= 0x01;
+        last[135] ^= 0x80;
         let mut st = [0u64; 25];
-        for blk in padded.chunks_exact(136) {
+        for blk in blocks.chain(core::iter::once(&last[..])) {
             for (j, limb) in blk.chunks_exact(8).enumerate() {
                 st[j] ^= u64::from_le_bytes(limb.try_into().unwrap());
             }

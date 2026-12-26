@@ -2067,8 +2067,8 @@ impl SpinePayoutRecord {
 #[cfg(feature = "alloc")]
 #[derive(Clone, Debug)]
 pub struct SpineNftTree {
-    /// Live leaves by slot.
-    leaves: Vec<GapLeaf>,
+    /// Each inserted key owns the gap up to its successor. Slot zero starts at implicit key zero.
+    leaves: BTreeMap<[u8; 32], u64>,
     /// Nonempty nodes by `(level, index)`; level `0` holds leaf hashes.
     nodes: BTreeMap<(usize, u64), [u8; 32]>,
     zeros: [[u8; 32]; SPINE_NFT_DEPTH + 1],
@@ -2090,8 +2090,7 @@ impl SpineNftTree {
         for l in 0..SPINE_NFT_DEPTH {
             zeros[l + 1] = nft_node(&zeros[l], &zeros[l]);
         }
-        let mut t = Self { leaves: Vec::new(), nodes: BTreeMap::new(), zeros };
-        t.leaves.push(GapLeaf::GENESIS);
+        let mut t = Self { leaves: BTreeMap::new(), nodes: BTreeMap::new(), zeros };
         t.set(0, GapLeaf::GENESIS);
         t
     }
@@ -2117,7 +2116,7 @@ impl SpineNftTree {
     }
 
     pub fn next_free(&self) -> u64 {
-        self.leaves.len() as u64
+        self.leaves.len() as u64 + 1
     }
 
     pub fn state(&self) -> [u8; 32] {
@@ -2129,27 +2128,32 @@ impl SpineNftTree {
     }
 
     pub fn contains(&self, nf: &[u8; 32]) -> bool {
-        self.leaves.iter().skip(1).any(|l| l.lo == *nf)
+        self.leaves.contains_key(nf)
     }
 
-    /// Insert `nf`, returning the witness of the step; `None` if it is zero, the maximum key, or
-    /// already present.
+    /// Insert `nf` and return the witness. Reject sentinels, duplicates and a full tree.
     pub fn insert(&mut self, nf: &[u8; 32]) -> Option<NftGapWitness> {
-        let (slot, low) = self
-            .leaves
-            .iter()
-            .enumerate()
-            .find(|(_, l)| key_lt(&l.lo, nf) && key_lt(nf, &l.hi))
-            .map(|(s, l)| (s as u64, *l))?;
+        if is_zero(nf) || *nf == NFT_KEY_MAX || self.contains(nf) || self.next_free() >= (1u64 << SPINE_NFT_DEPTH) {
+            return None;
+        }
+        Some(self.insert_fresh(*nf))
+    }
+
+    /// The caller checked that the key is fresh, lies between the sentinels and has a free slot.
+    fn insert_fresh(&mut self, nf: [u8; 32]) -> NftGapWitness {
+        let (lo, slot) = self.leaves.range(..nf).next_back()
+            .map(|(&key, &slot)| (key, slot))
+            .unwrap_or(([0; 32], 0));
+        let hi = self.leaves.range(nf..).next().map(|(&key, _)| key).unwrap_or(NFT_KEY_MAX);
+        let low = GapLeaf { lo, hi };
         let pre_root = self.root();
         let pre_next_free = self.next_free();
         let low_path = self.path(slot);
-        self.leaves[slot as usize] = GapLeaf { lo: low.lo, hi: *nf };
-        self.set(slot, GapLeaf { lo: low.lo, hi: *nf });
+        self.set(slot, GapLeaf { lo, hi: nf });
         let append_path = self.path(pre_next_free);
-        self.leaves.push(GapLeaf { lo: *nf, hi: low.hi });
-        self.set(pre_next_free, GapLeaf { lo: *nf, hi: low.hi });
-        Some(NftGapWitness { pre_root, pre_next_free, low_slot: slot, low, low_path, append_path })
+        self.set(pre_next_free, GapLeaf { lo: nf, hi });
+        self.leaves.insert(nf, pre_next_free);
+        NftGapWitness { pre_root, pre_next_free, low_slot: slot, low, low_path, append_path }
     }
 }
 
@@ -2334,11 +2338,11 @@ impl SpineBlock {
         Self::build_for_domain(vault, finalized, source_domain_id, objects, seal_nullifier, nft, outbox)
     }
 
-    /// **Transactional** block builder attributed to `source_domain_id`:
+    /// Build a block attributed to `source_domain_id`.
     /// - Enforces un-squattable `seal_nullifier` (`[0; 32]` or [`deterministic_seal_nullifier`], `H4`);
     /// - Enforces `source_domain_id != 0` whenever any lane pays out (`H3`);
-    /// - Validates every lane, nullifier insertion, and outbox capacity on staged state BEFORE
-    ///   mutating `nft` or `outbox` (`M13` zero partial mutation on error).
+    /// - Checks all lanes and both capacities before mutation. The nullifier tree changes only
+    ///   after all payouts succeed. Outbox appends follow the mirror's own failure semantics.
     pub fn build_for_domain(
         vault: &[u8; 32],
         finalized: &ZkSpineVault,
@@ -2359,10 +2363,8 @@ impl SpineBlock {
         {
             return None;
         }
-        // Upfront validation & staging before touching caller's `nft` or `outbox` mirrors (`M13`).
-        let mut staged_nft = nft.clone();
-        let mut staged_gaps = [None; SPINE_LANES];
-        let mut staged_nft_states = [[0u8; 32]; SPINE_LANES];
+        // Preflight the entire block, including the seal, before touching either mirror.
+        let mut pending = alloc::collections::BTreeSet::new();
         let mut paying_count = 0u64;
         let mut payouts_total = 0u64;
         for i in 0..SPINE_LANES {
@@ -2379,10 +2381,14 @@ impl SpineBlock {
                 paying_count = paying_count.checked_add(1)?;
                 payouts_total = payouts_total.checked_add(p.amount_lamports)?;
             }
-            if !is_zero(&o.nullifier) {
-                staged_gaps[i] = Some(staged_nft.insert(&o.nullifier)?);
+            if !is_zero(&o.nullifier)
+                && (o.nullifier == NFT_KEY_MAX || nft.contains(&o.nullifier) || !pending.insert(o.nullifier))
+            {
+                return None;
             }
-            staged_nft_states[i] = staged_nft.state();
+        }
+        if nft.next_free().checked_add(pending.len() as u64)? > (1u64 << SPINE_NFT_DEPTH) {
+            return None;
         }
         if outbox.count().checked_add(paying_count)? > capacity {
             return None;
@@ -2391,7 +2397,7 @@ impl SpineBlock {
             return None;
         }
 
-        // All fallible preconditions validated; apply outbox appends and commit staged NFT mirror.
+        // Finish the fallible outbox appends before splitting any gaps.
         let prev_tip_root = finalized.finalized_tip_root;
         let mut agent = finalized.finalized_agent_state_root;
         let mut lanes = [SpineLane::default(); SPINE_LANES];
@@ -2419,12 +2425,20 @@ impl SpineBlock {
                 lane.payout_lamports = p.amount_lamports;
                 lane.payout_commitment = payout_commitment(vault, &p.recipient, p.amount_lamports, &p.payout_nonce);
             }
-            lane.post_nft_state = staged_nft_states[i];
             lane.post_outbox_state = outbox_state_digest(&outbox.root32(), outbox.count());
             agent = lane.post_agent_state;
             lanes[i] = lane;
         }
-        *nft = staged_nft;
+        // Assign slots in lane order and carry the state forward through no-op lanes.
+        let mut staged_gaps = [None; SPINE_LANES];
+        let mut nft_state = finalized.finalized_nft_root;
+        for (i, lane) in lanes.iter_mut().enumerate() {
+            if !is_zero(&lane.nullifier) {
+                staged_gaps[i] = Some(nft.insert_fresh(lane.nullifier));
+                nft_state = nft.state();
+            }
+            lane.post_nft_state = nft_state;
+        }
         let leaves: [[u8; 32]; SPINE_LANES] = core::array::from_fn(|i| lanes[i].leaf(i as u8));
         let (receipts_commitment, lane_vk_commitment) = lane_commitments(&prev_tip_root, &leaves);
         let mut fields = SpineTipFields {

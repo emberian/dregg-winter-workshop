@@ -69,6 +69,8 @@ pub mod ternary_bonsai;
 pub mod verifier;
 #[cfg(feature = "alloc")]
 pub mod wire;
+#[cfg(feature = "keccak")]
+pub mod zk_dovetail;
 
 #[cfg(all(test, feature = "alloc"))]
 mod pcs_tests;

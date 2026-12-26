@@ -1453,6 +1453,47 @@ pub fn prove_lnp_lite<T: WordChannel + Clone>(
     prove_lnp_lite_tampered(crs, shape, tr, s, stmt, rng, &LnpTamper::default())
 }
 
+/// The first message of [`prove_lnp_lite`], which needs no transcript: the hiding commitment
+/// `t_s` to `s` and to the first projection's masks. A caller whose statement depends on
+/// challenges of its own binds [`LnpPrecommit::u_ts`] before it draws them, then proves with
+/// [`prove_lnp_lite_precommitted`].
+pub struct LnpPrecommit(Committed);
+
+impl LnpPrecommit {
+    /// The outer commitment `B_ts G^{-1}(t_s)`, the proof's `u_ts`.
+    pub fn u_ts(&self) -> &[Ring71Coeff] {
+        &self.0.u_ts
+    }
+}
+
+/// Commit to `s` ahead of [`prove_lnp_lite_precommitted`].
+pub fn precommit_lnp_lite(
+    crs: &LnpLiteCrs,
+    shape: &LnpLiteShape,
+    s: &[Ring71Coeff],
+    rng: &mut XofRng,
+) -> Result<LnpPrecommit, LnpError> {
+    if s.len() != shape.s_rings {
+        return Err(LnpError::Shape);
+    }
+    Ok(LnpPrecommit(commit_s(shape, crs, s, rng, &LnpTamper::default())))
+}
+
+/// [`prove_lnp_lite`] on a commitment made by [`precommit_lnp_lite`] for the same `s`. The first
+/// projection cannot restart with a new commitment here, so the `2^-128` event `||Pi s||_inf > K`
+/// is [`LnpError::WitnessBound`].
+pub fn prove_lnp_lite_precommitted<T: WordChannel + Clone>(
+    crs: &LnpLiteCrs,
+    shape: &LnpLiteShape,
+    tr: &mut T,
+    s: &[Ring71Coeff],
+    pre: LnpPrecommit,
+    stmt: impl FnOnce(&mut T) -> LnpStatement,
+    rng: &mut XofRng,
+) -> Result<(LnpLiteProof, LnpLiteStats), LnpError> {
+    prove_lnp_lite_from(crs, shape, tr, s, Some(pre.0), stmt, rng, &LnpTamper::default())
+}
+
 /// [`prove_lnp_lite`] with explicit [`LnpTamper`] deviations (used by soundness falsifiers).
 #[allow(clippy::too_many_arguments)]
 pub fn prove_lnp_lite_tampered<T: WordChannel + Clone>(
@@ -1464,6 +1505,21 @@ pub fn prove_lnp_lite_tampered<T: WordChannel + Clone>(
     rng: &mut XofRng,
     tamper: &LnpTamper,
 ) -> Result<(LnpLiteProof, LnpLiteStats), LnpError> {
+    prove_lnp_lite_from(crs, shape, tr, s, None, stmt, rng, tamper)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prove_lnp_lite_from<T: WordChannel + Clone>(
+    crs: &LnpLiteCrs,
+    shape: &LnpLiteShape,
+    tr: &mut T,
+    s: &[Ring71Coeff],
+    mut pre: Option<Committed>,
+    stmt: impl FnOnce(&mut T) -> LnpStatement,
+    rng: &mut XofRng,
+    tamper: &LnpTamper,
+) -> Result<(LnpLiteProof, LnpLiteStats), LnpError> {
+    let precommitted = pre.is_some();
     if s.len() != shape.s_rings {
         return Err(LnpError::Shape);
     }
@@ -1491,14 +1547,17 @@ pub fn prove_lnp_lite_tampered<T: WordChannel + Clone>(
     let base_tr = tr.clone();
     let (cm, pi, v0, carries) = loop {
         *tr = base_tr.clone();
-        let cm = commit_s(shape, crs, s, rng, tamper);
+        let cm = match pre.take() {
+            Some(cm) => cm,
+            None => commit_s(shape, crs, s, rng, tamper),
+        };
         absorb_rings(tr, LABEL_TS, &cm.u_ts);
         tr.absorb_field(LABEL_TAU, &cm.tau);
         let pi = JlMatrix::sample_reps(tr, RND_PI, shape.s_rings * DEG71, shape.reps);
         let x = pi.project(&s_coef);
         if !tamper.skip_bounds && x.iter().any(|&v| v.abs() > k) {
             stats.proj_restarts += 1;
-            if stats.proj_restarts > LNP_LITE_MAX_PROJ_RESTARTS {
+            if precommitted || stats.proj_restarts > LNP_LITE_MAX_PROJ_RESTARTS {
                 return Err(LnpError::WitnessBound);
             }
             continue;

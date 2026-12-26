@@ -213,6 +213,8 @@ fn lookup<'a>(root: Word, key: &[u8], proof: &[Item<'a>]) -> Check<Option<&'a [u
         Item::parse(raw)
     };
     let mut node = load(&root)?;
+    // Reuse one branch's worth of slots on the stack throughout the walk.
+    let mut decoded = [node; 17];
     let mut at = 0;
     let end = 2 * key.len();
     let value = loop {
@@ -221,8 +223,17 @@ fn lookup<'a>(root: Word, key: &[u8], proof: &[Item<'a>]) -> Check<Option<&'a [u
         if !node.list && node.body.is_empty() {
             break None;
         }
-        let fields = node.items(17)?;
-        let next = match fields.as_slice() {
+        if !node.list {
+            return Err("expected RLP list");
+        }
+        let mut body = node.body;
+        let mut len = 0usize;
+        while !body.is_empty() {
+            let dst = decoded.get_mut(len).ok_or("too many items")?;
+            *dst = Item::take(&mut body)?;
+            len += 1;
+        }
+        let next = match &decoded[..len] {
             [path, child] => {
                 let p = path.bytes()?;
                 let flag = p.first().ok_or("empty compact path")? >> 4;

@@ -220,6 +220,39 @@ pub struct EvmLocalCoReceiptTerms {
     pub nonce: [u8; 32],
 }
 
+/// Scale by n/d with the same precision as a 256-bit product, rounding up only for fills.
+fn scale_quote(x: u128, n: u128, d: u128, up: bool) -> u128 {
+    debug_assert!(d != 0 && n <= d);
+    if n == d {
+        return x;
+    }
+    if let Some(product) = x.checked_mul(n) {
+        return product / d + u128::from(up && product % d != 0);
+    }
+
+    // After each bit, q*d + r = prefix(x)*n with r < d. Since n <= d, q fits
+    // in the prefix. Subtract before adding whenever the remainder would carry.
+    let (mut q, mut r) = (0u128, 0u128);
+    for bit in (0..128).rev() {
+        q *= 2;
+        if r >= d - r {
+            r -= d - r;
+            q += 1;
+        } else {
+            r += r;
+        }
+        if (x >> bit) & 1 != 0 {
+            if r >= d - n {
+                r -= d - n;
+                q += 1;
+            } else {
+                r += n;
+            }
+        }
+    }
+    q + u128::from(up && r != 0)
+}
+
 impl EvmLocalCoReceiptTerms {
     /// Bit-identical to `DreggFiTypes.localCoReceiptAppTag`.
     pub fn app_tag(&self) -> [u8; 32] {
@@ -271,14 +304,9 @@ impl EvmLocalCoReceiptTerms {
             let elapsed = u128::from(now_ts - self.auction_start);
             let span = u128::from(self.auction_end - self.auction_start);
             let drop = self.start_min_buy - self.end_min_buy;
-            self.start_min_buy - (drop.checked_mul(elapsed).ok_or(InterchainError::Overflow)? / span)
+            self.start_min_buy - scale_quote(drop, elapsed, span, false)
         };
-        let num = sold.checked_mul(full_floor).ok_or(InterchainError::Overflow)?;
-        let ceil_buy = num
-            .checked_add(self.total_sell - 1)
-            .ok_or(InterchainError::Overflow)?
-            / self.total_sell;
-        Ok(ceil_buy)
+        Ok(scale_quote(full_floor, sold, self.total_sell, true))
     }
 }
 

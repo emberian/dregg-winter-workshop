@@ -696,6 +696,18 @@ pub fn prove_hash(
     hb: &HashBatch,
     t: &mut BinTranscript,
 ) -> (GkrProof, ReductionProof, Vec<BinExt>) {
+    prove_hash_with_extra(root, bits, hb, t, &[])
+}
+
+/// [`prove_hash`] folding additional record-separable linear claims (`extra`) on the same committed
+/// bit table into the single `H~(r_H) = v_h` point before the Dovetail bit lift.
+pub fn prove_hash_with_extra(
+    root: &OuterLab71Commitment,
+    bits: &[u64],
+    hb: &HashBatch,
+    t: &mut BinTranscript,
+    extra: &[RecordClaim],
+) -> (GkrProof, ReductionProof, Vec<BinExt>) {
     assert!(hb.is_valid());
     let bound = hb.bind(root, t);
     let inputs = perm_inputs(hb.rec, hb.records, bits, hb.publics);
@@ -707,7 +719,7 @@ pub fn prove_hash(
     let gkr_claims = verify(Variant::Keccak24, total, &bound, &gkr, &mut replay).expect("the honest GKR verifies");
     *t = replay;
     let [out, inp] = &gkr_claims[..] else { unreachable!("Keccak24 has an output and an input claim") };
-    let claims = record_claims(
+    let base_claims = record_claims(
         hb.rec,
         hb.records,
         hb.publics,
@@ -715,8 +727,11 @@ pub fn prove_hash(
         (&out.point, out.value),
         (&inp.point, inp.value),
     );
+    let mut all_claims = Vec::with_capacity(base_claims.len() + extra.len());
+    all_claims.extend_from_slice(&base_claims);
+    all_claims.extend_from_slice(extra);
     let b = hb.records.trailing_zeros() as usize;
-    let (reduction, r_h) = reduce_prove(&claims, hb.rec.record_vars, b, bits, t);
+    let (reduction, r_h) = reduce_prove(&all_claims, hb.rec.record_vars, b, bits, t);
     (gkr, reduction, r_h)
 }
 
@@ -728,6 +743,18 @@ pub fn verify_hash(
     reduction: &ReductionProof,
     t: &mut BinTranscript,
 ) -> Result<(Vec<BinExt>, BinExt), KeccakDovetailError> {
+    verify_hash_with_extra(root, hb, gkr, reduction, t, &[])
+}
+
+/// Verify [`prove_hash_with_extra`]'s proofs with `extra` record-separable linear claims.
+pub fn verify_hash_with_extra(
+    root: &OuterLab71Commitment,
+    hb: &HashBatch,
+    gkr: &GkrProof,
+    reduction: &ReductionProof,
+    t: &mut BinTranscript,
+    extra: &[RecordClaim],
+) -> Result<(Vec<BinExt>, BinExt), KeccakDovetailError> {
     if !hb.is_valid() {
         return Err(KeccakDovetailError::Shape);
     }
@@ -735,9 +762,12 @@ pub fn verify_hash(
     let total = hb.rec.instances(hb.records);
     let claims = verify(Variant::Keccak24, total, &bound, gkr, t).map_err(KeccakDovetailError::Gkr)?;
     let [out, inp] = &claims[..] else { return Err(KeccakDovetailError::Shape) };
-    let rc = record_claims(hb.rec, hb.records, hb.publics, hb.public_outs, (&out.point, out.value), (&inp.point, inp.value));
+    let base_claims = record_claims(hb.rec, hb.records, hb.publics, hb.public_outs, (&out.point, out.value), (&inp.point, inp.value));
+    let mut all_claims = Vec::with_capacity(base_claims.len() + extra.len());
+    all_claims.extend_from_slice(&base_claims);
+    all_claims.extend_from_slice(extra);
     let b = hb.records.trailing_zeros() as usize;
-    reduce_verify(&rc, hb.rec.record_vars, b, reduction, t).map_err(KeccakDovetailError::Reduction)
+    reduce_verify(&all_claims, hb.rec.record_vars, b, reduction, t).map_err(KeccakDovetailError::Reduction)
 }
 
 /// A hash batch whose single claim is discharged with Dovetail's word region: the table is
@@ -973,6 +1003,36 @@ mod tests {
         let st = statement(f);
         let proof = prove(&f.params, &state, bits, &st, &mut BinTranscript::new(b"kd-test")).unwrap();
         verify_proof(&f.params, &state.root, &st, &proof, &mut BinTranscript::new(b"kd-test"))
+    }
+
+    #[test]
+    fn extra_claims_must_match_the_proved_list() {
+        let f = fixture(2, 51);
+        let state = commit_bits_packed(&f.params, &f.bits, [13; 32]);
+        let batch = hash_batch(&f, &f.publics, &f.public_outs);
+        let transcript = || BinTranscript::new(b"extra-claims-test");
+        let cells = 1 << f.rec.record_vars;
+        // One occupied cell in each record gives two honest, distinct point evaluations.
+        let claims: Vec<_> = (0..2).map(|record| {
+            let cell = (0..cells).find(|&i| bit_at(&f.bits, record * cells + i)).unwrap();
+            let mut g = vec![BinExt::ZERO; cells];
+            g[cell] = BinExt::ONE;
+            RecordClaim { rho: vec![if record == 0 { BinExt::ZERO } else { BinExt::ONE }], g, value: BinExt::ONE }
+        }).collect();
+        let (proof, reduction, point) = prove_hash_with_extra(&state.root, &f.bits, &batch, &mut transcript(), &claims);
+        let verify = |list: &[RecordClaim]| verify_hash_with_extra(&state.root, &batch, &proof, &reduction, &mut transcript(), list);
+        assert_eq!(verify(&claims).unwrap().0, point);
+        let mut changed = claims.clone();
+        changed[0].value += BinExt::ONE;
+        assert!(verify(&changed).is_err());
+        let mut changed = claims.clone();
+        changed[0].rho[0] += BinExt::ONE;
+        assert!(verify(&changed).is_err());
+        assert!(verify(&claims[..1]).is_err());
+        let mut reversed = claims.clone();
+        reversed.reverse();
+        assert!(verify(&reversed).is_err());
+        assert!(verify_hash(&state.root, &batch, &proof, &reduction, &mut transcript()).is_err());
     }
 
     #[test]
