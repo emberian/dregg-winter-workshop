@@ -26,7 +26,7 @@ open PanZk.Zkvm.SolanaSquared.Fold.RecursiveSpan
 
 set_option autoImplicit false
 
-/-- The exit count and total are supplied by the receiver. The book
+/-- The receiver frame supplies the exit count and total. The book
 outputs contain the digest of the ordered exits. -/
 structure Statement where
   inst : Dg
@@ -50,6 +50,44 @@ def Statement.matchesFrame (s : Statement) (f : List UInt8) : Prop :=
       s.inputs.words ++ s.exits.words ∧
   (leWordAt f 160).toNat % 2^32 = s.exitsCount ∧
   (leWordAt f 168).toBitVec = s.exitsTotal
+
+private def readDigest (f : List UInt8) (off : Nat) : Dg :=
+  ⟨(leWordAt f off).toBitVec, (leWordAt f (off + 8)).toBitVec,
+   (leWordAt f (off + 16)).toBitVec, (leWordAt f (off + 24)).toBitVec⟩
+
+/-- Only the book supplies the action count and claims digest. Check the
+entire frame length before reading its five digests and exit fields. -/
+def readStatement (acts : Word) (claims : Dg) (f : List UInt8) : Option Statement :=
+  if f.length = frameBytes then
+    some ⟨readDigest f 0, readDigest f 32, readDigest f 64, acts, claims,
+      readDigest f 96, readDigest f 128, (leWordAt f 160).toNat % 2^32,
+      (leWordAt f 168).toBitVec⟩
+  else none
+
+theorem readStatement_sound {acts : Word} {claims : Dg} {f : List UInt8} {s : Statement}
+    (decoded : readStatement acts claims f = some s) :
+    f.length = frameBytes ∧ s.acts = acts ∧ s.claims = claims ∧ s.matchesFrame f := by
+  unfold readStatement at decoded
+  split at decoded
+  · rename_i len
+    cases decoded
+    exact ⟨len, rfl, rfl, rfl, rfl, rfl⟩
+  · contradiction
+
+theorem readStatement_exists (acts : Word) (claims : Dg) {f : List UInt8}
+    (len : f.length = frameBytes) :
+    ∃ s, readStatement acts claims f = some s ∧ s.matchesFrame f := by
+  cases decoded : readStatement acts claims f with
+  | none => simp [readStatement, len] at decoded
+  | some s => exact ⟨s, rfl, (readStatement_sound decoded).2.2.2⟩
+
+#tooth changed_exit_count_rejected :
+    ∀ {acts : Word} {claims : Dg} {f : List UInt8} {s : Statement},
+      readStatement acts claims f = some s →
+      ¬ Statement.matchesFrame { s with exitsCount := s.exitsCount + 1 } f := by
+  intro acts claims f s decoded changed
+  have h := (readStatement_sound decoded).2.2.2.2.1.symm.trans changed.2.1
+  exact Nat.ne_of_lt (Nat.lt_succ_self s.exitsCount) h
 
 /-- Boundary tables use the polynomial basis of the host. The two sums
 in the assignment separately use the wire embedding in framePubTable. -/
@@ -136,7 +174,7 @@ theorem settled_span_receipt
     (decision : settle (joins.map PairRecord.pending)
       (runAccOps (emptyDeferredAccState K192)
         (buildBatchFoldOps src (pairClaims (joins ++ [root])))) root.pending = some out)
-    {p proof opener frame : List UInt8} (matchesPublic : s.matchesFrame frame)
+    {p proof opener frame : List UInt8} (decoded : readStatement s.acts s.claims frame = some s)
     (q : Query) (he : q.ex.length = 8) (hs : q.sx.length = 8)
     (link : root.pending = pending (q.packed (s.boundary registry) (frameBoundary frame)))
     (length : p.length = payloadBytes) (expected : p.take frameBytes = frame)
@@ -161,6 +199,7 @@ theorem settled_span_receipt
        ∃ w, (p.drop offWitRoot0).take 32 = assignmentRoot w ∧
          circuitSatisfied reducedCircuit ((state.drop 136).take frameBytes) w)) := by
   intro state
+  have matchesPublic := (readStatement_sound decoded).2.2.2
   obtain ⟨run, _, _, _, _, _, checks, _, flushed, _, promoted, count⟩ :=
     span_claims_single_decision nb leafSound joins root tree src out decision
   have h := checks root.pending List.mem_cons_self
@@ -172,6 +211,9 @@ theorem settled_span_receipt
   exact ⟨run, flushed, promoted, count, valid, f.symm ▸ matchesPublic, key, commitment, ok⟩
 
 #assert_std_axioms
+  readStatement_sound
+  readStatement_exists
+  changed_exit_count_rejected
   openAt_eq
   packed_eq_local
   settled_span_receipt
