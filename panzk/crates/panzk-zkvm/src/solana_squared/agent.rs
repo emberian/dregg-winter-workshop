@@ -16,8 +16,13 @@
 //! * [`Move::Collect`]: a payment that an episode decided on leaves: to an account here whose holder signs for it, to an address on L1, or with a letter to another agent.
 //!   One that nobody collects goes back ([`Move::Lapse`]).
 //! * [`Move::Adopt`]: the mind that an episode chose is put in, some slots after.
+//! * [`Move::FundVec`], [`Move::CollectAsset`], [`Move::LapseAsset`]: the same for the assets other than lamports that the terms name ([`AssetCap`]), each with a
+//!   reserve and an epoch's cap of its own. An [`Act::PayVec`] is done in full or not at all.
 //!
 //! What the acts of an episode may spend is decided by the linked `spend64` of `SovereignSpend.lean`: the reserve and the epoch's cap hold whatever the mind is.
+//!
+//! An [`Act::Soon`] is a promise ([`SoonPortHeader`]). It is done when its constraint book is one of the keys in the terms ([`Terms::soon_vks`]): the key of a policy
+//! specialized to its public words ([`residual_mosaic_vk_digest`], Lean `futamuraSoonGate`, `admits_soon_eq_gate`).
 //!
 //! **What the draw is worth.** A producer knows whether it won a slot before the others do, and can keep the block to itself. So whoever has a part of the stake can
 //! pass over some draws, each at the price of a block.
@@ -28,8 +33,10 @@ use std::sync::Arc;
 use dsig_solana_wire::ledger_run::Crossing;
 
 use super::step::{LIMIT, Root, short, tx_of, wide};
-use super::{Digest, Key, LegStatement, NATIVE};
+use super::{Asset, Digest, Key, LegStatement, NATIVE};
 use crate::bushel_host::digest50;
+use crate::residual_membrane::{MembraneExpr, ResidualCircuitVk, WordLcnfBinOp, WordLcnfShiftOp};
+use crate::soonvar::{PipelineMode, SoonPortHeader};
 
 pub mod brain;
 pub mod call;
@@ -49,13 +56,42 @@ pub const MOST_MIND: usize = 1 << 12;
 /// Letters that wait and payments, at most: a seed has a byte for each and one for the wakeup.
 pub const MOST_ROOM: u64 = 48;
 pub const MOST_WORDS: u64 = 64;
+/// Assets other than lamports that an agent's terms name, and keys of promises, at most; and the bytes of terms, at most.
+pub const MOST_ASSET_CAPS: usize = 8;
+pub const MOST_SOON_VKS: usize = 8;
+pub const MOST_TERMS: usize = 1 << 10;
 /// The least slots for an episode that needs a proof.
 const LEAST_TO_PROVE: u64 = 16;
 /// Wakeups, payments and changes of mind are no further off than this.
 const HORIZON: u64 = 1 << 32;
 
-/// What an agent is for good.
+/// What the agent keeps of an asset other than lamports, and what it may spend of it in an epoch (Lean `AssetCap`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AssetCap {
+    pub asset: Asset,
+    pub reserve: u64,
+    pub epoch_cap: u64,
+}
+
+/// What an agent has of an asset other than lamports, and what it spent of it in the epoch of the last cut (Lean `AssetVault`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AssetVault {
+    pub asset: Asset,
+    pub treasury: u64,
+    pub spent: u64,
+}
+
+/// A payment of assets other than lamports that waits to be collected (Lean `AssetDue`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AssetDue {
+    pub to: Key,
+    pub deltas: Vec<(Asset, u64)>,
+    /// After this slot it may go back.
+    pub last: u64,
+}
+
+/// What an agent is for good.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Terms {
     /// The least fee of a letter.
     pub least: u64,
@@ -74,6 +110,10 @@ pub struct Terms {
     pub lapse: u64,
     /// Slots from an episode's cut until the mind that it chose can be put in.
     pub delay: u64,
+    /// The assets other than lamports that the agent spends. Of any other it spends nothing, and takes none.
+    pub asset_caps: Vec<AssetCap>,
+    /// The keys under which the agent promises ([`residual_mosaic_vk_digest`]).
+    pub soon_vks: Vec<Digest>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -91,10 +131,12 @@ pub enum Act {
     Write { to: Key, words: Vec<u64>, fee: u64 },
     Wake { after: u64 },
     Become { mind: Digest },
-    /// A call of the tool plan's intent of this number (Lean `toolEpisode`).
-    Tool { intent: u64 },
+    /// A promise, under a key that the terms have (Lean `soonEpisode`).
+    Soon(SoonPortHeader),
     /// Lamports for whoever shows a receipt of the call with this digest ([`call::Call`]).
     Ask { request: Digest, lamports: u64 },
+    /// Amounts of assets other than lamports, all of them or none.
+    PayVec { to: Key, deltas: Vec<(Asset, u64)> },
 }
 
 /// The number of a call: the episode that asked for it, and its place among that episode's acts. An agent never has two calls of one number (Lean `Good.apart`).
@@ -141,6 +183,10 @@ pub struct Cut {
     pub reward: u64,
     pub budget: u64,
     pub places: u64,
+    /// What was spent of each other asset in the epoch, what there is of it, and the places for payments of them.
+    pub asset_spent: Vec<(Asset, u64)>,
+    pub asset_budgets: Vec<(Asset, u64)>,
+    pub asset_places: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -163,8 +209,9 @@ pub enum Does {
     Write { to: Whom, words: Vec<u64>, fee: Amount },
     Wake { after: u64 },
     Become { mind: Digest },
-    Tool { intent: u64 },
+    Soon(SoonPortHeader),
     Ask { request: Digest, lamports: Amount },
+    PayVec { to: Whom, deltas: Vec<(Asset, Amount)> },
 }
 
 /// What a reflex does about the letters whose first word is `tag`, or about a wakeup.
@@ -208,6 +255,9 @@ pub struct Agent {
     pub dues: Vec<Due>,
     /// The mind it chose, and from which slot on it can be put in.
     pub next: Option<(Digest, u64)>,
+    /// One for each other asset that it was given, and the payments of them that wait.
+    pub asset_vaults: Vec<AssetVault>,
+    pub asset_dues: Vec<AssetDue>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -225,6 +275,10 @@ pub enum Move {
     Lapse { place: u64 },
     /// The next mind begins with the memory that the last one left: a reflex reads the first words as the counts of its rules.
     Adopt(Mind),
+    /// Amounts of assets that the terms name, from `from`.
+    FundVec { from: Key, deltas: Vec<(Asset, u64)> },
+    CollectAsset { place: u64 },
+    LapseAsset { place: u64 },
 }
 
 /// Bytes as they are.
@@ -250,7 +304,7 @@ impl Bytes for u64 {
     }
 }
 
-impl Bytes for Digest {
+impl<const N: usize> Bytes for [u8; N] {
     fn put(&self, b: &mut Vec<u8>) {
         b.extend(self);
     }
@@ -259,6 +313,39 @@ impl Bytes for Digest {
         let (d, rest) = b.split_first_chunk()?;
         *b = rest;
         Some(*d)
+    }
+}
+
+/// Lean `promiseBytes`.
+impl Bytes for SoonPortHeader {
+    fn put(&self, b: &mut Vec<u8>) {
+        self.soon_id.put(b);
+        self.mode.tag().put(b);
+        self.constraint_book_vk.put(b);
+        self.full_membrane_root.put(b);
+        self.open_era.put(b);
+        self.expiry_era.put(b);
+        self.stapled_value_digest.put(b);
+        self.lattice_bound_digest.put(b);
+    }
+
+    fn take(b: &mut &[u8]) -> Option<Self> {
+        let soon_id = u64::take(b)?;
+        let mode = match u64::take(b)? {
+            0 => PipelineMode::Arg,
+            1 => PipelineMode::CalleeTarget,
+            _ => return None,
+        };
+        Some(SoonPortHeader {
+            soon_id,
+            mode,
+            constraint_book_vk: Bytes::take(b)?,
+            full_membrane_root: Bytes::take(b)?,
+            open_era: u64::take(b)?,
+            expiry_era: u64::take(b)?,
+            stapled_value_digest: Bytes::take(b)?,
+            lattice_bound_digest: Bytes::take(b)?,
+        })
     }
 }
 
@@ -376,29 +463,32 @@ macro_rules! bytes {
     };
 }
 
-bytes!(struct Terms { least, reserve, epoch_cap, epoch_slots, bounty, room, words, lapse, delay });
+bytes!(struct AssetCap { asset, reserve, epoch_cap });
+bytes!(struct AssetVault { asset, treasury, spent });
+bytes!(struct AssetDue { to, deltas, last });
+bytes!(struct Terms { least, reserve, epoch_cap, epoch_slots, bounty, room, words, lapse, delay, asset_caps, soon_vks });
 bytes!(struct Letter { sender, words, fee });
 bytes!(enum Way { 0 => Here, 1 => Above, 2 => Letter(words), 3 => Call(ask) });
 bytes!(struct Ask { episode, place });
 bytes!(enum Act {
-    0 => Pay { to, lamports }, 1 => Send { to, lamports }, 2 => Write { to, words, fee }, 3 => Wake { after }, 4 => Become { mind }, 5 => Tool { intent },
-    6 => Ask { request, lamports }
+    0 => Pay { to, lamports }, 1 => Send { to, lamports }, 2 => Write { to, words, fee }, 3 => Wake { after }, 4 => Become { mind }, 5 => Soon(promise),
+    6 => Ask { request, lamports }, 7 => PayVec { to, deltas }
 });
 bytes!(struct Outcome { seed, memory, acts, refused });
 bytes!(struct Episode { number, letters, woke, reward, outcome, proof, places });
 bytes!(struct Due { to, lamports, way, last });
-bytes!(struct Cut { slot, letters, woke, reward, budget, places });
+bytes!(struct Cut { slot, letters, woke, reward, budget, places, asset_spent, asset_budgets, asset_places });
 bytes!(enum Amount { 0 => Lit(n), 1 => Word(k) });
 bytes!(enum Whom { 0 => Sender, 1 => Lit(k) });
 bytes!(enum Does {
-    0 => Pay { to, lamports }, 1 => Send { to, lamports }, 2 => Write { to, words, fee }, 3 => Wake { after }, 4 => Become { mind }, 5 => Tool { intent },
-    6 => Ask { request, lamports }
+    0 => Pay { to, lamports }, 1 => Send { to, lamports }, 2 => Write { to, words, fee }, 3 => Wake { after }, 4 => Become { mind }, 5 => Soon(promise),
+    6 => Ask { request, lamports }, 7 => PayVec { to, deltas }
 });
 bytes!(struct Rule { tag, odds, times, does });
-bytes!(struct Agent { mind, memory, episode, inbox, cut, treasury, epoch, spent, wake_at, dues, next });
+bytes!(struct Agent { mind, memory, episode, inbox, cut, treasury, epoch, spent, wake_at, dues, next, asset_vaults, asset_dues });
 bytes!(enum Move {
     0 => Mail(l), 1 => Fund { from, lamports }, 2 => Cut, 3 => Crank { keeper, shown }, 4 => Collect { place }, 5 => Lapse { place }, 6 => Adopt(m), 7 => Pass,
-    8 => Fulfil { keeper, receipt }
+    8 => Fulfil { keeper, receipt }, 9 => FundVec { from, deltas }, 10 => CollectAsset { place }, 11 => LapseAsset { place }
 });
 
 impl Bytes for Mind {
@@ -475,8 +565,9 @@ impl Does {
             Does::Write { to, words, fee } => Act::Write { to: to.of(l)?, words: words.clone(), fee: fee.of(l) },
             Does::Wake { after } => Act::Wake { after: *after },
             Does::Become { mind } => Act::Become { mind: *mind },
-            Does::Tool { intent } => Act::Tool { intent: *intent },
+            Does::Soon(promise) => Act::Soon(promise.clone()),
             Does::Ask { request, lamports } => Act::Ask { request: *request, lamports: lamports.of(l) },
+            Does::PayVec { to, deltas } => Act::PayVec { to: to.of(l)?, deltas: deltas.iter().map(|(a, n)| (*a, n.of(l))).collect() },
         })
     }
 }
@@ -510,7 +601,7 @@ impl Act {
     fn cost(&self) -> Option<u64> {
         match self {
             Act::Pay { lamports: n, .. } | Act::Send { lamports: n, .. } | Act::Write { fee: n, .. } | Act::Ask { lamports: n, .. } => Some(*n),
-            Act::Wake { .. } | Act::Become { .. } | Act::Tool { .. } => None,
+            Act::Wake { .. } | Act::Become { .. } | Act::Soon(_) | Act::PayVec { .. } => None,
         }
     }
 
@@ -521,7 +612,7 @@ impl Act {
             Act::Send { to, lamports } => (to, lamports, Way::Above),
             Act::Write { to, words, fee } => (to, fee, Way::Letter(words.clone())),
             Act::Ask { request, lamports } => (request, lamports, Way::Call(ask)),
-            Act::Wake { .. } | Act::Become { .. } | Act::Tool { .. } => return None,
+            Act::Wake { .. } | Act::Become { .. } | Act::Soon(_) | Act::PayVec { .. } => return None,
         };
         Some(Due { to: *to, lamports: *lamports, way, last })
     }
@@ -593,6 +684,155 @@ fn sum(a: u64, b: u64) -> Result<u64, String> {
     a.checked_add(b).filter(|n| *n < LIMIT).ok_or_else(|| "more lamports than there are".into())
 }
 
+// --- Other assets ---
+
+/// The amount of `a` in a list that has each asset once (Lean `assocGet`).
+fn amount_of(l: &[(Asset, u64)], a: Asset) -> u64 {
+    l.iter().find(|x| x.0 == a).map_or(0, |x| x.1)
+}
+
+/// Lean `assocSet`.
+fn set_amount(l: &mut Vec<(Asset, u64)>, a: Asset, n: u64) {
+    match l.iter_mut().find(|x| x.0 == a) {
+        Some(x) => x.1 = n,
+        None => l.push((a, n)),
+    }
+}
+
+/// What there is of `a` and what was spent of it (Lean `vaultGet`).
+fn vault(vs: &[AssetVault], a: Asset) -> (u64, u64) {
+    vs.iter().find(|v| v.asset == a).map_or((0, 0), |v| (v.treasury, v.spent))
+}
+
+/// Lean `vaultSet`.
+fn set_vault(vs: &mut Vec<AssetVault>, asset: Asset, treasury: u64, spent: u64) {
+    match vs.iter_mut().find(|v| v.asset == asset) {
+        Some(v) => (v.treasury, v.spent) = (treasury, spent),
+        None => vs.push(AssetVault { asset, treasury, spent }),
+    }
+}
+
+/// Lean `fundVaults`.
+fn fund_vaults(vs: &mut Vec<AssetVault>, deltas: &[(Asset, u64)]) -> Result<(), String> {
+    for &(a, n) in deltas {
+        let (treasury, spent) = vault(vs, a);
+        set_vault(vs, a, treasury.checked_add(n).ok_or("more of an asset than a word holds")?, spent);
+    }
+    Ok(())
+}
+
+/// What is left of an episode's means (Lean `Purse`).
+struct Purse {
+    spent: u64,
+    budget: u64,
+    places: u64,
+    asset_spent: Vec<(Asset, u64)>,
+    asset_budget: Vec<(Asset, u64)>,
+    asset_places: u64,
+}
+
+impl Purse {
+    /// Whether the act is done, and if it is, the purse after it (Lean `Purse.admits`, `Purse.after`).
+    fn takes(&mut self, t: &Terms, a: &Act) -> bool {
+        match a {
+            Act::Soon(promise) => t.soon_vks.contains(&promise.constraint_book_vk),
+            Act::PayVec { deltas, .. } => {
+                if deltas.is_empty() || self.asset_places == 0 {
+                    return false;
+                }
+                let Some((spent, budget)) = t.spends(&self.asset_spent, &self.asset_budget, deltas) else { return false };
+                (self.asset_spent, self.asset_budget, self.asset_places) = (spent, budget, self.asset_places - 1);
+                true
+            }
+            _ => match a.cost() {
+                None => true,
+                Some(n) if t.admits(self.spent, n, self.budget, self.places) => {
+                    (self.spent, self.budget, self.places) = (self.spent + n, self.budget - n, self.places - 1);
+                    true
+                }
+                Some(_) => false,
+            },
+        }
+    }
+}
+
+// --- Promises ---
+
+/// The key of a specialized policy: `TurboSHAKE256("SSQMOSVK1" || mosaic_subcube_desc || gbf_structure_root)`, each part with its length before it (Lean `mosaicVkDigest`).
+pub fn mosaic_vk_digest(mosaic_subcube_desc: &[u8], gbf_structure_root: &[u8]) -> Digest {
+    digest50(b"SSQMOSVK1", &[mosaic_subcube_desc, gbf_structure_root])
+}
+
+/// Lean `encodeMembraneExprBytes`.
+fn membrane_expr_bytes(e: &MembraneExpr, b: &mut Vec<u8>) {
+    let put = |b: &mut Vec<u8>, n: u64| b.extend(n.to_le_bytes());
+    match e {
+        MembraneExpr::PubStatic(i) => [0, *i as u64].iter().for_each(|n| put(b, *n)),
+        MembraneExpr::HiddenState(i) => [1, *i as u64].iter().for_each(|n| put(b, *n)),
+        MembraneExpr::Hole(i) => [2, *i as u64].iter().for_each(|n| put(b, *n)),
+        MembraneExpr::Const64(v) => [3, *v].iter().for_each(|n| put(b, *n)),
+        MembraneExpr::BinOp(op, x, y) => {
+            let tag = match op {
+                WordLcnfBinOp::Add64 => 10,
+                WordLcnfBinOp::Sub64 => 11,
+                WordLcnfBinOp::Mul64 => 12,
+                WordLcnfBinOp::And64 => 13,
+                WordLcnfBinOp::Or64 => 14,
+                WordLcnfBinOp::Xor64 => 15,
+                WordLcnfBinOp::Ltu64 => 16,
+                WordLcnfBinOp::Eq64 => 17,
+            };
+            put(b, tag);
+            membrane_expr_bytes(x, b);
+            membrane_expr_bytes(y, b);
+        }
+        MembraneExpr::ShiftOp(op, x, k) => {
+            let tag = match op {
+                WordLcnfShiftOp::Shl64 => 20,
+                WordLcnfShiftOp::Lsr64 => 21,
+            };
+            put(b, tag);
+            put(b, *k as u64);
+            membrane_expr_bytes(x, b);
+        }
+        MembraneExpr::Gamma { cond, when_true, when_false } => {
+            put(b, 30);
+            membrane_expr_bytes(cond, b);
+            membrane_expr_bytes(when_true, b);
+            membrane_expr_bytes(when_false, b);
+        }
+        MembraneExpr::LutLookup { table_id, idx } => {
+            put(b, 40);
+            put(b, *table_id as u64);
+            membrane_expr_bytes(idx, b);
+        }
+    }
+}
+
+/// The key of a specialized policy by its parts (Lean `residualMosaicVkDigest`): its counts are the description, and the lookup tables and then the outputs are the
+/// structure. The tables are in it because the outputs read them: the same outputs over other tables are another key.
+pub fn residual_mosaic_vk_digest_of(num_hidden_state: u64, num_holes: u64, gate_count: u64, lut_count: u64, tables: &[Vec<u64>], outputs: &[MembraneExpr]) -> Digest {
+    let words = |l: &[u64]| l.iter().flat_map(|n| n.to_le_bytes()).collect::<Vec<u8>>();
+    let mut root = words(&[tables.len() as u64]);
+    for t in tables {
+        root.extend(words(&[t.len() as u64]));
+        root.extend(words(t));
+    }
+    root.extend(words(&[outputs.len() as u64]));
+    outputs.iter().for_each(|e| membrane_expr_bytes(e, &mut root));
+    mosaic_vk_digest(&words(&[num_hidden_state, num_holes, gate_count, lut_count]), &root)
+}
+
+pub fn residual_mosaic_vk_digest(vk: &ResidualCircuitVk) -> Digest {
+    residual_mosaic_vk_digest_of(vk.num_hidden_state as u64, vk.num_holes as u64, vk.gate_count as u64, vk.lut_count as u64, &vk.tables, &vk.residual_outputs)
+}
+
+/// Whether a promise is under one of these specialized policies (Lean `futamuraSoonGate`). An agent whose [`Terms::soon_vks`] are their keys makes exactly the promises
+/// that this takes (Lean `admits_soon_eq_gate`).
+pub fn futamura_soon_gate(vks: &[ResidualCircuitVk], promise: &SoonPortHeader) -> bool {
+    vks.iter().any(|vk| residual_mosaic_vk_digest(vk) == promise.constraint_book_vk)
+}
+
 impl Terms {
     /// The account's key.
     pub fn digest(&self) -> Digest {
@@ -611,6 +851,28 @@ impl Terms {
             && self.epoch_slots > 0
             && self.room <= MOST_ROOM
             && self.words <= MOST_WORDS
+            && self.asset_caps.len() <= MOST_ASSET_CAPS
+            && self.asset_caps.iter().all(|c| c.asset != NATIVE)
+            && self.soon_vks.len() <= MOST_SOON_VKS
+    }
+
+    /// The cap of an epoch and the reserve of an asset. Of one that the terms do not name, nothing is spent (Lean `Terms.boundsAt`).
+    fn bounds_at(&self, a: Asset) -> (u64, u64) {
+        if a == NATIVE { (self.epoch_cap, self.reserve) } else { self.asset_caps.iter().find(|c| c.asset == a).map_or((0, 0), |c| (c.epoch_cap, c.reserve)) }
+    }
+
+    /// What is spent and what is left after all of `deltas`, if each is within its asset's cap and leaves its reserve after those before it (Lean `trySpendAssetDeltas`).
+    fn spends(&self, spent: &[(Asset, u64)], budget: &[(Asset, u64)], deltas: &[(Asset, u64)]) -> Option<(Vec<(Asset, u64)>, Vec<(Asset, u64)>)> {
+        let (mut spent, mut budget) = (spent.to_vec(), budget.to_vec());
+        for &(a, n) in deltas {
+            let ((cap, reserve), s, b) = (self.bounds_at(a), amount_of(&spent, a), amount_of(&budget, a));
+            if a == NATIVE || n == 0 || dww_agent_spend(s, n, cap, b, reserve) != 0 {
+                return None;
+            }
+            set_amount(&mut spent, a, s + n);
+            set_amount(&mut budget, a, b - n);
+        }
+        Some((spent, budget))
     }
 
     /// Whether an agent can have this mind to begin with. A reflex counts how often its rule `j` fired in word `j` of the memory, so it needs a word for each rule. A brain has
@@ -642,6 +904,12 @@ impl Agent {
         digest50(b"solana-squared.agent/v1", &[&self.to_bytes()])
     }
 
+    /// What the account must hold of an asset other than lamports: what the agent has of it, and what waits to be collected.
+    pub fn held_of(&self, asset: Asset) -> u128 {
+        let owed = self.asset_dues.iter().flat_map(|d| &d.deltas).filter(|d| d.0 == asset).map(|d| u128::from(d.1)).sum::<u128>();
+        u128::from(vault(&self.asset_vaults, asset).0) + owed
+    }
+
     /// All that the account must hold for the agent to be what it says (Lean `Agent.held`).
     pub fn held(&self) -> u128 {
         let own = u128::from(self.treasury) + self.cut.as_ref().map_or(0, |c| u128::from(c.reward));
@@ -662,17 +930,25 @@ impl Agent {
             return Err("an episode is under way".into());
         }
         let (woke, spent, places) = (self.wake_at.is_some_and(|w| w <= slot), self.used(t, slot), t.room.saturating_sub(self.dues.len() as u64));
-        let mut s = Agent { epoch: slot / t.epoch_slots, spent, ..self.clone() };
-        if !self.inbox.is_empty() {
+        let asset_places = t.room.saturating_sub(self.asset_dues.len() as u64);
+        // What was spent of an asset is counted from the beginning of the epoch (Lean `resetVaultEpoch`).
+        let mut asset_vaults = self.asset_vaults.clone();
+        if slot / t.epoch_slots != self.epoch {
+            asset_vaults.iter_mut().for_each(|v| v.spent = 0);
+        }
+        let (asset_spent, asset_budgets) = (asset_vaults.iter().map(|v| (v.asset, v.spent)).collect(), asset_vaults.iter().map(|v| (v.asset, v.treasury)).collect());
+        let mut s = Agent { epoch: slot / t.epoch_slots, spent, asset_vaults, ..self.clone() };
+        let (letters, reward) = if !self.inbox.is_empty() {
             let letters = std::mem::take(&mut s.inbox);
             let reward = letters.iter().try_fold(0, |n, l| sum(n, l.fee))?;
-            s.cut = Some(Cut { slot, letters, woke, reward, budget: self.treasury, places });
+            (letters, reward)
         } else if woke && t.bounty > 0 && dww_agent_spend(spent, t.bounty, t.epoch_cap, self.treasury, t.reserve) == 0 {
             (s.treasury, s.spent) = (self.treasury - t.bounty, spent + t.bounty);
-            s.cut = Some(Cut { slot, letters: vec![], woke, reward: t.bounty, budget: s.treasury, places });
+            (vec![], t.bounty)
         } else {
             return Err("no letter waits, and no wakeup that the agent can pay for".into());
-        }
+        };
+        s.cut = Some(Cut { slot, letters, woke, reward, budget: s.treasury, places, asset_spent, asset_budgets, asset_places });
         Ok(s)
     }
 
@@ -690,15 +966,9 @@ impl Agent {
     /// What the episode of `cut` comes to with what was thought: the acts that the terms let be done are done, and no others (Lean `outcome`).
     fn outcome(&self, t: &Terms, cut: &Cut, seed: Digest, (mut memory, planned): (Vec<u64>, Vec<Act>)) -> Outcome {
         memory.truncate(t.words as usize);
-        let (mut spent, mut budget, mut places) = (self.spent, cut.budget, cut.places);
-        let (acts, refused) = planned.into_iter().partition(|a| match a.cost() {
-            None => true,
-            Some(n) if t.admits(spent, n, budget, places) => {
-                (spent, budget, places) = (spent + n, budget - n, places - 1);
-                true
-            }
-            Some(_) => false,
-        });
+        let (asset_spent, asset_budget) = (cut.asset_spent.clone(), cut.asset_budgets.clone());
+        let mut purse = Purse { spent: self.spent, budget: cut.budget, places: cut.places, asset_spent, asset_budget, asset_places: cut.asset_places };
+        let (acts, refused) = planned.into_iter().partition(|a| purse.takes(t, a));
         Outcome { seed, memory, acts, refused }
     }
 
@@ -751,6 +1021,7 @@ impl Agent {
     pub fn step_told(&self, t: &Terms, me: &Key, slot: u64, out: &dyn Outside, m: &Move) -> Result<(Agent, i128, Option<Episode>), String> {
         let (mut s, mut made) = (self.clone(), None);
         let due = |place: &u64| usize::try_from(*place).ok().and_then(|i| Some((i, self.dues.get(i)?))).ok_or("no payment at this place");
+        let asset_due = |place: &u64| usize::try_from(*place).ok().and_then(|i| Some((i, self.asset_dues.get(i)?))).ok_or("no payment at this place");
         let gain = match m {
             Move::Mail(l) => {
                 if l.fee < t.least || l.words.len() as u64 > t.words {
@@ -775,6 +1046,15 @@ impl Agent {
                     match a {
                         Act::Wake { after } => wake = Some(c.slot + after.min(&HORIZON)),
                         Act::Become { mind } => next = Some((*mind, c.slot + t.delay)),
+                        // Lean `debitVaults`, `assetDuesOf`.
+                        Act::PayVec { to, deltas } => {
+                            for &(asset, n) in deltas {
+                                let (treasury, spent) = vault(&s.asset_vaults, asset);
+                                let (treasury, spent) = (treasury.checked_sub(n).ok_or("more than the agent has of an asset")?, spent.checked_add(n).ok_or("more of an asset than a word holds")?);
+                                set_vault(&mut s.asset_vaults, asset, treasury, spent);
+                            }
+                            s.asset_dues.push(AssetDue { to: *to, deltas: deltas.clone(), last: c.slot + t.lapse });
+                        }
                         _ => {}
                     }
                 }
@@ -840,6 +1120,26 @@ impl Agent {
                 (s.mind, s.next) = (mind.clone(), None);
                 0
             }
+            Move::FundVec { deltas, .. } => {
+                if deltas.is_empty() || deltas.iter().any(|(a, n)| *a == NATIVE || *n == 0 || !t.asset_caps.iter().any(|c| c.asset == *a)) {
+                    return Err("an agent is given some of an asset that its terms name".into());
+                }
+                fund_vaults(&mut s.asset_vaults, deltas)?;
+                0
+            }
+            Move::CollectAsset { place } => {
+                s.asset_dues.remove(asset_due(place)?.0);
+                0
+            }
+            Move::LapseAsset { place } => {
+                let (i, d) = asset_due(place)?;
+                if slot <= d.last {
+                    return Err(format!("it can be collected up to slot {}", d.last));
+                }
+                s.asset_dues.remove(i);
+                fund_vaults(&mut s.asset_vaults, &d.deltas)?;
+                0
+            }
         };
         Ok((s, gain, made))
     }
@@ -875,13 +1175,27 @@ impl Move {
         }
     }
 
+    /// What the account gains of the assets other than lamports, when the agent as it is `before` makes this move (Lean `Move.gainAt`). Entries of one asset add up.
+    pub fn gains(&self, before: &Agent) -> Vec<(Asset, i128)> {
+        let of = |deltas: &[(Asset, u64)], sign: i128| deltas.iter().map(|(a, n)| (*a, sign * i128::from(*n))).collect();
+        match self {
+            Move::FundVec { deltas, .. } => of(deltas, 1),
+            Move::CollectAsset { place } => usize::try_from(*place).ok().and_then(|i| before.asset_dues.get(i)).map_or(vec![], |d| of(&d.deltas, -1)),
+            _ => vec![],
+        }
+    }
+
     /// The transaction in which the agent at `me`, as it is `before`, makes this move. `number` tells apart equal ones.
     pub fn asks(&self, me: &Key, before: &Agent, number: u64) -> Result<Asks, String> {
         let of = |touched: Vec<Key>| Asks { salt: salt(me, &bytes_of(&self.meant()), number), exits: vec![], touched };
         let a = match self {
             Move::Mail(l) => of(vec![l.sender, *me]),
-            Move::Fund { from, .. } => of(vec![*from, *me]),
-            Move::Cut | Move::Pass | Move::Lapse { .. } | Move::Adopt(_) => of(vec![*me]),
+            Move::Fund { from, .. } | Move::FundVec { from, .. } => of(vec![*from, *me]),
+            Move::Cut | Move::Pass | Move::Lapse { .. } | Move::LapseAsset { .. } | Move::Adopt(_) => of(vec![*me]),
+            Move::CollectAsset { place } => {
+                let d = usize::try_from(*place).ok().and_then(|i| before.asset_dues.get(i)).ok_or("no payment at this place")?;
+                Asks { salt: salt(me, &[&bytes_of(self)[..], &bytes_of(d)].concat(), number), exits: vec![], touched: vec![*me, d.to] }
+            }
             Move::Crank { keeper, .. } | Move::Fulfil { keeper, .. } => of(vec![*me, *keeper]),
             Move::Collect { place } => {
                 let d = usize::try_from(*place).ok().and_then(|i| before.dues.get(i)).ok_or("no payment at this place")?;
@@ -928,7 +1242,13 @@ impl AgentLeg {
         if name(&after.commitment()) != st.after {
             return Err("the agent after it is another".into());
         }
-        if st.deltas.iter().any(|d| d.asset != NATIVE && d.delta != 0) || st.deltas.iter().map(|d| i128::from(d.delta)).sum::<i128>() != gain {
+        // Of every asset the leg moves what the move does (Lean `agentFloor`).
+        let (mut moved, mut gains) = (BTreeMap::<Asset, i128>::new(), BTreeMap::from([(NATIVE, gain)]));
+        st.deltas.iter().for_each(|d| *moved.entry(d.asset).or_default() += i128::from(d.delta));
+        self.action.gains(&self.before).into_iter().for_each(|(a, n)| *gains.entry(a).or_default() += n);
+        moved.retain(|_, n| *n != 0);
+        gains.retain(|_, n| *n != 0);
+        if moved != gains {
             return Err("the leg does not move what the agent does".into());
         }
         if wide(&self.action.asks(&st.key, &self.before, self.number)?.tx()) != st.tx {

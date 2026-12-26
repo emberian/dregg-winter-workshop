@@ -140,6 +140,10 @@ pub enum Commands {
         /// Have the shielded pool take a trade only from an adult of one region whose note is clean.
         #[arg(long, requires = "credentials")]
         gated_pool: bool,
+        /// Begin with an agent that nobody has the key of, which gives grants of SOL and of test tokens to whoever writes to it, with so many lamports of its own. Whoever starts the
+        /// network deposits them. It takes producers and a committee that checks what is claimed.
+        #[arg(long, default_value_t = 0)]
+        agent_lamports: u64,
         /// Single-use GGM envelope tickets per slab (a power of two, or `0` to disable).
         #[arg(long, default_value_t = TICKETS)]
         tickets: u32,
@@ -464,7 +468,7 @@ impl LocalnetAction {
     fn options(self) -> Option<LocalnetOptions> {
         let LocalnetAction::Up {
             dir, committee_size, fault_bound, provers, base_port, program, gpu, execution, profile, producers, slot_orders, seats, slot_len, max_seqs, no_pool, programs, program_id, trampoline_program_id, relays, on_cluster, layers, name, public_url, credentials, gated_pool, demo,
-            no_agent: _,
+            no_agent,
         } = self
         else {
             return None;
@@ -491,6 +495,7 @@ impl LocalnetAction {
             pool: !no_pool,
             credentials: credentials || demo,
             gated_pool,
+            agent_lamports: if no_agent || on_cluster { 0 } else { crate::agent::DESK_LAMPORTS },
             layers,
             name,
             public_url,
@@ -579,7 +584,7 @@ pub struct NodeDaemonArgs {
 
 pub fn run_cli(cli: Cli) -> Result<(), String> {
     match cli.command {
-        Commands::Keygen { out_dir, committee_size, fault_bound, provers, ticket_bits, base_port, l1_rpc_url, execution, gpu, programs, program_id, trampoline_program_id, exit_verifier, wind_slots, no_pool, pool_lamports, faucet_lamports, slot_orders, producers, lease_slots, unbond_slots, slot_len, max_seqs, first_epoch, name, public_url, seats, credentials, credentials_faucet, gated_pool, tickets, relays } => {
+        Commands::Keygen { out_dir, agent_lamports, committee_size, fault_bound, provers, ticket_bits, base_port, l1_rpc_url, execution, gpu, programs, program_id, trampoline_program_id, exit_verifier, wind_slots, no_pool, pool_lamports, faucet_lamports, slot_orders, producers, lease_slots, unbond_slots, slot_len, max_seqs, first_epoch, name, public_url, seats, credentials, credentials_faucet, gated_pool, tickets, relays } => {
             // A Solana that is named goes on when the nodes stop, on this machine too.
             let execution: L1ExecutionKind = execution.into();
             let [lease, unbond, wind] = if l1_rpc_url.is_some() { ON_A_CLUSTER } else { [own_lease(&execution), UNBOND_SLOTS, WIND_SLOTS] };
@@ -607,6 +612,7 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
                 credentials,
                 credentials_faucet,
                 gated_pool,
+                agent_lamports,
                 lease_slots: lease_slots.unwrap_or(lease),
                 unbond_slots: unbond_slots.unwrap_or(unbond),
                 slot_len,
@@ -921,6 +927,8 @@ pub struct KeygenOptions {
     /// Optional explicit URL for `[credentials] faucet` in `sequencer.toml` (defaults to the local faucet port).
     pub credentials_faucet: Option<String>,
     pub gated_pool: bool,
+    /// Lamports of the agent that the network begins with ([`crate::agent::GenesisAgentConfig::desk`]); zero for a network without one.
+    pub agent_lamports: u64,
     /// Tickets that are used once ([`crate::tickets`]), a power of two; zero for a network without them. Every member makes its keys of all of them when it starts.
     pub tickets: u32,
     /// What every key is drawn from, for a simulation that has to come out the same again: whoever knows it has all of them. `None`, as it is anywhere else: the system's randomness.
@@ -966,6 +974,7 @@ impl KeygenOptions {
             credentials: false,
             credentials_faucet: None,
             gated_pool: false,
+            agent_lamports: 0,
             tickets: 256,
             relays: None,
             drawn: None,
@@ -1324,6 +1333,7 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
             .collect(),
         genesis_pool: None,
         genesis_markets: None,
+        genesis_agent: None,
         genesis_credentials: issuer.map(|issuer_pubkey_hex| crate::doors::DoorsConfig { issuer_pubkey_hex, gated_pool: o.gated_pool, region: 756, poll: Default::default() }),
         genesis_ledger_hex: String::new(),
         programs: o.programs.clone(),
@@ -1341,6 +1351,16 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
     if let Some(p) = &pool {
         accounts.extend(genesis_pool(p, markets.as_ref(), faucet, chain.instance())?);
     }
+    let agent = (o.agent_lamports > 0).then(|| {
+        if o.execution != L1ExecutionKind::CommitteeFastPath || o.producers.is_empty() {
+            return Err("an agent needs a committee that checks its moves, and producers whose blocks draw for its episodes".to_string());
+        }
+        // As many tokens as its lamports are worth at the pool's first price.
+        Ok(crate::agent::GenesisAgentConfig::desk(o.agent_lamports, (USD, (u128::from(o.agent_lamports) * u128::from(POOL_TOKENS) / u128::from(POOL_LAMPORTS)) as u64)))
+    });
+    let agent = agent.transpose()?;
+    accounts.extend(agent.as_ref().map(|a| a.account()).transpose()?);
+    manifest.genesis_agent = agent;
     let genesis = Ledger::genesis(accounts, &[]).map_err(|e| format!("the genesis ledger: {e:?}"))?;
     manifest.genesis_ledger_hex = hex::encode(genesis.to_snapshot_bytes());
     manifest.genesis_pool = pool;
@@ -1499,6 +1519,9 @@ pub fn bootstrap_l1(manifest: &NetworkManifest, program: &[u8], keys_dir: &Path)
     for (to, lamports) in manifest.genesis_markets.as_ref().map(MarketsConfig::deposits).transpose()?.into_iter().flatten() {
         l1.deposit(lamports, &solana_key(&to), None)?;
     }
+    if let Some((to, lamports)) = manifest.genesis_agent.as_ref().map(|a| a.deposit()).transpose()? {
+        l1.deposit(lamports, &solana_key(&to), None)?;
+    }
     Ok(l1)
 }
 
@@ -1608,6 +1631,8 @@ pub struct LocalnetOptions {
     pub layers: Option<PathBuf>,
     pub credentials: bool,
     pub gated_pool: bool,
+    /// As [`KeygenOptions`] has it, in a network that can have an agent.
+    pub agent_lamports: u64,
     pub name: Option<String>,
     pub public_url: Option<String>,
     /// `solana_squared_sbf.so`; when it is not named `$SOLANA_SQUARED_SBF_SO`, and without that what [`crate::vault_program`] has.
@@ -1641,6 +1666,7 @@ impl LocalnetOptions {
             layers: None,
             credentials: k.credentials,
             gated_pool: k.gated_pool,
+            agent_lamports: k.agent_lamports,
             name: None,
             public_url: None,
             program: None,
@@ -1914,6 +1940,8 @@ pub fn localnet_up(o: &LocalnetOptions) -> Result<LocalnetHandle, String> {
             layers: o.layers.is_some(),
             credentials: o.credentials,
             gated_pool: o.gated_pool,
+            // An agent waits for the draws of blocks, which producers make, and its moves are claims that a committee checks.
+            agent_lamports: if o.execution == L1ExecutionKind::CommitteeFastPath && !o.producers.is_empty() { o.agent_lamports } else { 0 },
             explorer: o.producers.len() <= WITH_EXPLORER,
             producers: o.producers.clone(),
             slot_orders: o.slot_orders,

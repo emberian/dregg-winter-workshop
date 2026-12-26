@@ -2102,6 +2102,7 @@ impl NodeCore {
             RpcRequest::GetDeskStateSince { leaves, spent, records } => Ok(c.desk_state([leaves, spent, records])),
             RpcRequest::GetNoteHistory { had } => c.note_history(had),
             RpcRequest::QuoteAmm { sell, amount } => c.quote(sell, amount),
+            RpcRequest::GetAgentBrain { key_hex } => decode_hex_exact("a brain's key", &key_hex).map(|k| crate::agent::brain_shown(c.state(), &k)),
             RpcRequest::GetMarkets => Ok(crate::markets::view(&c.env, c.state())),
             // A market's records are in no state.
             RpcRequest::QuoteMarket { of: crate::markets::MarketQuote::ClaimNotes { address } } => c.claim_notes(&address),

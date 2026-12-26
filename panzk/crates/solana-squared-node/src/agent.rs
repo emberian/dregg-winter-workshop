@@ -1,22 +1,29 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! `solana-squared agent`: agents that nobody has the key of ([`panzk_zkvm::solana_squared::agent`]), by hand. `create` makes one, `mail` writes to it with a fee,
 //! `keep` cuts off letters and makes episodes for the fees, for as long as it runs, `collect` has a payment leave, and `fulfil` answers a call that an agent
-//! offers money for.
+//! offers money for. `fund` and `collect-asset` are the same for assets other than lamports, and `brain` reads a brain that the network has by its key.
+//!
+//! A network can begin with an agent ([`GenesisAgentConfig`]).
 //!
 //! Whoever runs `keep` has no part in what the agent does: its command line has no choice in it. What a node says of an agent is taken at its word here, as by the other
 //! commands: these are the tools of whoever runs one. Accounts are under one-time keys, at the address that `journey` and the web app make them.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use clap::Subcommand;
 use panzk_zkvm::solana_squared::agent::brain::letter;
 use panzk_zkvm::solana_squared::agent::call::{Call, context};
-use panzk_zkvm::solana_squared::agent::{Act, Agent, Amount, Ask, Brain, Does, Due, Letter, Mind, Move, Receipt, Rule, Terms, Way, Whom};
-use panzk_zkvm::solana_squared::step::claims::{Claim, key_of};
-use panzk_zkvm::solana_squared::step::{Moves, Root, home_of, narrow, short, wide};
-use panzk_zkvm::solana_squared::{Account, NATIVE, net};
+use panzk_zkvm::residual_membrane::{BushelMembraneSpec, canonical_dark_fba_clearing_spec, canonical_vault_caveat_spec, capture_membrane};
+use panzk_zkvm::solana_squared::agent::{Act, Agent, Amount, Ask, AssetCap, AssetVault, Brain, Does, Due, Letter, Mind, Move, Receipt, Rule, Terms, Way, Whom, residual_mosaic_vk_digest};
+use panzk_zkvm::solana_squared::evidence::VkDesc;
+use panzk_zkvm::solana_squared::step::claims::{Claim, key_of, vk_of};
+use panzk_zkvm::solana_squared::step::{LIMIT, Moves, Root, home_of, narrow, short, wide};
+use panzk_zkvm::solana_squared::{Account, Asset, Digest, NATIVE, VkAccount, net};
+use panzk_zkvm::soonvar::{IntervalBound, PipelineMode, SoonPortHeader, full_membrane_stack_root};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::book::{AgentKept, DeskState, Env, address_of, unhex};
@@ -41,6 +48,18 @@ pub fn shown(k: &Root, a: &AgentKept, slot: u64) -> Value {
         let ask = if let Way::Call(a) = &d.way { Some(json!({ "episode": dec(a.episode), "place": dec(a.place) })) } else { None };
         json!({ "to": at(&d.to), "lamports": dec(d.lamports), "way": way, "words": words, "ask": ask, "last_slot": dec(d.last) })
     });
+    // Every asset that its terms name, and what it has of each.
+    let assets = t.asset_caps.iter().map(|c| {
+        let v = s.asset_vaults.iter().find(|v| v.asset == c.asset);
+        json!({
+            "asset": dec(c.asset), "treasury": dec(v.map_or(0, |v| v.treasury)), "spent": dec(v.map_or(0, |v| v.spent)), "reserve": dec(c.reserve), "epoch_cap": dec(c.epoch_cap),
+            "held": s.held_of(c.asset).to_string(),
+        })
+    });
+    let asset_dues = s.asset_dues.iter().map(|d| json!({ "to": at(&d.to), "deltas": amounts(&d.deltas), "last_slot": dec(d.last) }));
+    // The keys that it promises under, each with the promise that the last episode made under it.
+    let made = |vk: &Digest| a.last.iter().flat_map(|e| &e.outcome.acts).find_map(|x| if let Act::Soon(p) = x { (p.constraint_book_vk == *vk).then(|| promise(p)) } else { None });
+    let ports = t.soon_vks.iter().map(|vk| json!({ "key": hex::encode(vk), "name": port_name(vk), "last": made(vk) }));
     // What anybody can do now to have it go on.
     let next = match &s.cut {
         Some(c) if matches!(s.mind, Mind::Vk(_)) && slot > c.slot + t.lapse => Some("pass"),
@@ -53,13 +72,35 @@ pub fn shown(k: &Root, a: &AgentKept, slot: u64) -> Value {
         "address": hex::encode(address_of(k)), "terms_hex": hex::encode(t.to_bytes()), "agent_hex": hex::encode(s.to_bytes()), "mind": mind(&s.mind),
         "episodes": dec(s.episode), "memory": s.memory.iter().map(|w| dec(*w)).collect::<Vec<_>>(), "treasury": dec(s.treasury), "reserve": dec(t.reserve), "spent": dec(s.spent), "epoch_cap": dec(t.epoch_cap),
         "least_fee": dec(t.least), "epoch": dec(slot / t.epoch_slots), "epoch_slots": dec(t.epoch_slots), "spent_epoch": dec(s.epoch), "room": t.room, "words": t.words, "lapse": dec(t.lapse),
-        "bounty": dec(t.bounty), "terms": hex::encode(t.digest()), "held": s.held().to_string(), "inbox": letters(&s.inbox), "dues": dues.collect::<Vec<_>>(), "next": next, "wake_at": s.wake_at.map(dec),
+        "bounty": dec(t.bounty), "terms": hex::encode(t.digest()), "held": s.held().to_string(), "inbox": letters(&s.inbox), "dues": dues.collect::<Vec<_>>(), "next": next,
+        "asset_treasury": assets.collect::<Vec<_>>(), "asset_dues": asset_dues.collect::<Vec<_>>(), "soon_ports": ports.collect::<Vec<_>>(),
+        "wake_at": s.wake_at.map(dec),
         "cut": s.cut.as_ref().map(|c| json!({ "slot": dec(c.slot), "letters": letters(&c.letters), "reward": dec(c.reward), "woke": c.woke })),
         "last": a.last.as_ref().map(|e| json!({
             "episode": dec(e.number), "letters": letters(&e.letters), "reward": dec(e.reward), "woke": e.woke, "proof_bytes": e.proof, "places": e.places, "seed": hex::encode(e.outcome.seed),
             "done": e.outcome.acts.iter().map(act).collect::<Vec<_>>(), "refused": e.outcome.refused.iter().map(act).collect::<Vec<_>>(),
         })),
         "next_mind": s.next.map(|(d, from)| json!({ "mind": hex::encode(d), "from_slot": dec(from) })),
+    })
+}
+
+fn amounts(deltas: &[(Asset, u64)]) -> Vec<Value> {
+    deltas.iter().map(|(a, n)| json!({ "asset": a.to_string(), "amount": n.to_string() })).collect()
+}
+
+fn promise(p: &SoonPortHeader) -> Value {
+    json!({
+        "id": p.soon_id.to_string(), "mode": if p.mode == PipelineMode::Arg { "arg" } else { "callee" }, "key": hex::encode(p.constraint_book_vk), "name": port_name(&p.constraint_book_vk),
+        "from_era": p.open_era.to_string(), "to_era": p.expiry_era.to_string(), "header": p.payload_words().map(|w| format!("{w:016x}")).concat(),
+    })
+}
+
+/// A brain that the network has, by its key: whoever reads it can load it and compare its digest ([`Brain::load`], [`Brain::digest`]).
+pub fn brain_shown(s: &DeskState, key: &Digest) -> Value {
+    let b = s.brains.get(key).or_else(|| Some(Brain::letters()).filter(|b| b.digest() == *key));
+    b.map_or(Value::Null, |b| {
+        let (slbc, slrn) = b.parts();
+        json!({ "key": hex::encode(key), "slbc_hex": hex::encode(slbc), "slrn_hex": hex::encode(slrn) })
     })
 }
 
@@ -85,9 +126,16 @@ fn act(a: &Act) -> Value {
         Act::Ask { request, lamports } => ("ask", Some(request), *lamports),
         Act::Wake { .. } => ("wake", None, 0),
         Act::Become { mind } => ("become", Some(mind), 0),
-        Act::Tool { .. } => ("tool", None, 0),
+        Act::Soon(promise) => ("promise", Some(&promise.constraint_book_vk), 0),
+        Act::PayVec { to, .. } => ("pay assets", Some(to), 0),
     };
-    json!({ "is": is, "to": to.map(|k| hex::encode(&k[..32])), "lamports": n.to_string() })
+    let mut v = json!({ "is": is, "to": to.map(|k| hex::encode(&k[..32])), "lamports": n.to_string() });
+    match a {
+        Act::Soon(p) => v["promise"] = promise(p),
+        Act::PayVec { deltas, .. } => v["deltas"] = amounts(deltas).into(),
+        _ => {}
+    }
+    v
 }
 
 fn does(d: &Does) -> String {
@@ -105,9 +153,127 @@ fn does(d: &Does) -> String {
         Does::Write { to, fee, .. } => format!("write to {} with {}", whom(to), amount(fee)),
         Does::Wake { after } => format!("wake up {after} slots later"),
         Does::Become { mind } => format!("take the mind {}", hex::encode(&mind[..8])),
-        Does::Tool { intent } => format!("make call {intent} of its tool plan"),
+        Does::Soon(promise) => format!("make promise {} under the key {}", promise.soon_id, hex::encode(&promise.constraint_book_vk[..8])),
+        Does::PayVec { to, deltas } => {
+            let parts: Vec<String> = deltas.iter().map(|(asset, n)| format!("{} of asset {asset}", amount(n).trim_end_matches(" lamports"))).collect();
+            format!("pay {} {}", whom(to), parts.join(" and "))
+        }
         Does::Ask { request, lamports } => format!("offer {} for the answer to call {}", amount(lamports), hex::encode(&request[..8])),
     }
+}
+
+// --- The agent that a network begins with ---
+
+/// Lamports of the agent that a network of `localnet up` begins with.
+pub const DESK_LAMPORTS: u64 = 12_500_000_000;
+
+/// The policies that the agent promises under, by the names that people read. Each key is of the policy specialized to its public words, and of nobody's private ones
+/// (Lean `futamuraSoonGate_two_owners`): a payment that leaves half a floor of 100 in a vault, one that leaves half of 200, and a uniform price that an order takes.
+fn ports() -> &'static [(&'static str, Digest); 3] {
+    static P: OnceLock<[(&str, Digest); 3]> = OnceLock::new();
+    P.get_or_init(|| {
+        let key = |(tables, spec): (Vec<Vec<u64>>, BushelMembraneSpec), public: &[u64]| {
+            let m = capture_membrane(&tables, &spec, public, &vec![0; spec.num_hidden_state], [0; 4]).expect("a policy that Lean emits");
+            residual_mosaic_vk_digest(&m.vk_residual)
+        };
+        [
+            ("grant", key(canonical_vault_caveat_spec(), &[0, 3, 100])),
+            ("market", key(canonical_dark_fba_clearing_spec(), &[256])),
+            ("patronage", key(canonical_vault_caveat_spec(), &[0, 3, 200])),
+        ]
+    })
+}
+
+fn port_name(vk: &Digest) -> Option<&'static str> {
+    ports().iter().find(|p| p.1 == *vk).map(|p| p.0)
+}
+
+/// A promise under `key` that is open for good, of an amount up to `most`.
+fn promises(id: u64, key: Digest, most: u64) -> Does {
+    Does::Soon(SoonPortHeader {
+        soon_id: id, mode: PipelineMode::Arg, constraint_book_vk: key, full_membrane_root: full_membrane_stack_root(&[]), open_era: 0, expiry_era: u64::MAX,
+        stapled_value_digest: [0; 32], lattice_bound_digest: IntervalBound::range(0, i128::from(most)).digest(),
+    })
+}
+
+/// `[genesis_agent]` of a network's manifest: an agent that nobody has the key of, which is there from the first batch on.
+///
+/// Its lamports are the network's as the pool's are: a deposit on L1 to its address, in the queue before anybody else's. The assets beside them are the ledger's own test
+/// tokens, which its account has in the genesis ledger.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GenesisAgentConfig {
+    /// [`Terms::to_bytes`] and [`Mind::to_bytes`].
+    pub terms_hex: String,
+    pub mind_hex: String,
+    pub lamports: u64,
+    #[serde(default)]
+    pub assets: Vec<(Asset, u64)>,
+}
+
+impl GenesisAgentConfig {
+    /// One that keeps four fifths of what it has for good, and gives an eighth of the rest and less in an epoch: 10 SOL and 1.5 of 12.5. A letter `1 <lamports>` asks for a grant, `2 <amount>`
+    /// for tokens of the market and `3 <lamports>` for the pay of somebody who found an improvement. It says yes to each, and its terms say how much there is.
+    pub fn desk(lamports: u64, (asset, tokens): (Asset, u64)) -> Self {
+        let part = |n: u64, of: [u64; 2]| (u128::from(n) * u128::from(of[0]) / u128::from(of[1])) as u64;
+        let (reserve, cap) = ([4, 5], [3, 25]);
+        let [grant, market, patronage] = ports().map(|p| p.1);
+        let (epoch_cap, asset_cap) = (part(lamports, cap), part(tokens, cap));
+        let terms = Terms {
+            least: 5_000, reserve: part(lamports, reserve), epoch_cap, epoch_slots: 1_800, bounty: 5_000, room: 8, words: 16, lapse: 3_600, delay: 1_800,
+            asset_caps: vec![AssetCap { asset, reserve: part(tokens, reserve), epoch_cap: asset_cap }], soon_vks: vec![grant, market, patronage],
+        };
+        let rule = |tag, does| Rule { tag: Some(tag), odds: 256, times: u64::MAX, does };
+        let pay = || Does::Pay { to: Whom::Sender, lamports: Amount::Word(1) };
+        let mind = Mind::Reflex(vec![
+            rule(1, vec![pay(), promises(1, grant, epoch_cap)]),
+            rule(2, vec![Does::PayVec { to: Whom::Sender, deltas: vec![(asset, Amount::Word(1))] }, promises(2, market, asset_cap)]),
+            rule(3, vec![pay(), promises(3, patronage, epoch_cap)]),
+        ]);
+        GenesisAgentConfig { terms_hex: hex::encode(terms.to_bytes()), mind_hex: hex::encode(mind.to_bytes()), lamports, assets: vec![(asset, tokens)] }
+    }
+
+    /// Its account, and the agent as it begins. The address is the one that the same agent would have if somebody made it later.
+    pub fn first(&self) -> Result<(Root, AgentKept), String> {
+        let terms = Terms::from_bytes(&unhex("genesis_agent.terms_hex", &self.terms_hex)?).filter(Terms::fits).ok_or("genesis_agent.terms_hex: not an agent's terms")?;
+        let mind = Mind::from_bytes(&unhex("genesis_agent.mind_hex", &self.mind_hex)?).filter(|m| terms.suits(m)).ok_or("genesis_agent.mind_hex: not a mind for these terms")?;
+        if matches!(&mind, Mind::Vk(k) if *k != Brain::letters().digest()) {
+            return Err("genesis_agent.mind_hex: a brain that a node does not have before anybody brought it".into());
+        }
+        let good = |i: usize, (a, n): &(Asset, u64)| *n > 0 && *n < LIMIT && terms.asset_caps.iter().any(|c| c.asset == *a) && self.assets[..i].iter().all(|b| b.0 != *a);
+        if self.lamports >= LIMIT || !self.assets.iter().enumerate().all(|(i, a)| good(i, a)) {
+            return Err("genesis_agent: some of each asset that its terms name, once".into());
+        }
+        let key = home(&terms, &mind, 0);
+        let asset_vaults = self.assets.iter().map(|&(asset, treasury)| AssetVault { asset, treasury, spent: 0 }).collect();
+        Ok((key, AgentKept { terms, agent: Agent { treasury: self.lamports, asset_vaults, ..Agent::new(mind) }, draw: None, last: None }))
+    }
+
+    /// The account in the genesis ledger. Its lamports come with [`Self::deposit`].
+    pub fn account(&self) -> Result<(Root, Account), String> {
+        let (key, k) = self.first()?;
+        let port = std::iter::once((NATIVE, 0)).chain(self.assets.iter().map(|&(a, n)| (a, i128::from(n)))).collect();
+        let (vk, floor) = (wide(&vk_of(&VkDesc::Agent(k.terms.clone()))), Some(wide(&short(&k.terms.floor_digest()))));
+        Ok((key, Account::Vk(VkAccount { vk, floor, commitment: wide(&short(&k.agent.commitment())), port, nonce: 0 })))
+    }
+
+    /// What L1 deposits for it, at its address, for the ledger's first batch.
+    pub fn deposit(&self) -> Result<([u8; 32], u64), String> {
+        Ok((address_of(&self.first()?.0), self.lamports))
+    }
+}
+
+/// The moves of a leg by which an account gains `lamports`, and of other assets `others`. A leg has room for one of those, so nobody can fund an agent with two at once, and a payment of two
+/// ([`Act::PayVec`]) leaves in no leg: it goes back to the agent when its time is over ([`Move::LapseAsset`]).
+pub(crate) fn moves_of(lamports: i64, others: &[(Asset, i128)]) -> Result<Moves, String> {
+    let mut sums = BTreeMap::<Asset, i128>::new();
+    others.iter().for_each(|(a, n)| *sums.entry(*a).or_default() += n);
+    sums.retain(|_, n| *n != 0);
+    let (asset, n) = sums.pop_first().unwrap_or((NATIVE, 0));
+    if !sums.is_empty() {
+        return Err("a leg of this ledger moves lamports and one other asset, and this is of more".into());
+    }
+    let amount = i64::try_from(n).ok().filter(|n| n.unsigned_abs() < LIMIT).ok_or("an amount")?;
+    Ok(Moves { lamports, asset, amount })
 }
 
 /// The thoughts that this producer proved, by agent and episode. There is one for each, so whoever asks for it next has the same.
@@ -175,6 +341,70 @@ pub enum AgentCmd {
         /// Agents that are the same are told apart by it.
         #[arg(long, default_value_t = 0)]
         number: u64,
+        /// `<asset>:<reserve>:<cap of an epoch>`, once for each asset other than lamports that it may spend. Without `--reads` and `--brain`, a letter that begins with 2 and an amount
+        /// is paid of the first of them, one with 3 of the second, and so on.
+        #[arg(long = "asset", value_parser = asset_cap)]
+        assets: Vec<AssetCap>,
+        /// A key that it may promise under, as 100 hex digits (`residual_mosaic_vk_digest`), or `grant`, `market` or `patronage`.
+        #[arg(long = "promises-under", value_parser = port_key)]
+        ports: Vec<Port>,
+    },
+    /// Give an agent some of an asset that its terms name, or lamports.
+    Fund {
+        #[command(flatten)]
+        at: At,
+        #[arg(long)]
+        agent: String,
+        #[arg(long)]
+        key: PathBuf,
+        /// The asset's number; 0 is lamports.
+        #[arg(long, default_value_t = NATIVE)]
+        asset: u64,
+        #[arg(long)]
+        amount: u64,
+    },
+    /// Have a payment of an asset other than lamports leave, for the account under `--key` that it is to.
+    CollectAsset {
+        #[command(flatten)]
+        at: At,
+        #[arg(long)]
+        agent: String,
+        #[arg(long, default_value_t = 0)]
+        place: u64,
+        #[arg(long)]
+        key: PathBuf,
+    },
+    /// Have a payment that nobody collected in time go back to the agent.
+    Lapse {
+        #[command(flatten)]
+        at: At,
+        #[arg(long)]
+        agent: String,
+        #[arg(long, default_value_t = 0)]
+        place: u64,
+        /// One of the payments of assets other than lamports.
+        #[arg(long)]
+        asset: bool,
+    },
+    /// Put in the brain that an agent chose, and bring it to the network if that does not have it.
+    Adopt {
+        #[command(flatten)]
+        at: At,
+        #[arg(long)]
+        agent: String,
+        /// A directory with `mind.slbc` and `mind.slrn`.
+        #[arg(long)]
+        brain: PathBuf,
+    },
+    /// Read a brain that the network has into a directory, as `mind.slbc` and `mind.slrn`. It is checked against the key.
+    Brain {
+        #[command(flatten)]
+        at: At,
+        /// 100 hex digits, as `show` has it.
+        #[arg(long)]
+        key: String,
+        #[arg(long)]
+        out: PathBuf,
     },
     /// Write to an agent, or with no words pay lamports into its treasury.
     Mail {
@@ -264,6 +494,20 @@ pub enum AgentCmd {
     },
 }
 
+/// A key of promises.
+#[derive(Clone, Copy, Debug)]
+pub struct Port(Digest);
+
+fn asset_cap(s: &str) -> Result<AssetCap, String> {
+    let n = s.split(':').map(|n| n.parse::<u64>().map_err(|e| format!("{n}: {e}"))).collect::<Result<Vec<_>, _>>()?;
+    let [asset, reserve, epoch_cap] = n[..] else { return Err("<asset>:<reserve>:<cap of an epoch>".into()) };
+    if asset == NATIVE { Err("lamports have --reserve and --epoch-cap".into()) } else { Ok(AssetCap { asset, reserve, epoch_cap }) }
+}
+
+fn port_key(s: &str) -> Result<Port, String> {
+    ports().iter().find(|p| p.0 == s).map_or_else(|| decode_hex_exact("a key of promises", s), |p| Ok(p.1)).map(Port)
+}
+
 /// The network, and the node to ask: the manifest's light client if none is named.
 #[derive(Debug, clap::Args)]
 pub struct At {
@@ -292,10 +536,17 @@ fn number() -> Result<u64, String> {
 
 /// The other account's word for `action` of the agent at `me`, which is as it is `before`: its holder signs the transaction of the move, and that has all of it.
 pub fn word(
-    inst: &Root, me: &Root, before: &Agent, action: &Move, number: u64, account: &Root, moves: i64, (commitment, nonce, slot): (Root, u64, u64), vk: Root,
+    inst: &Root, me: &Root, before: &Agent, action: &Move, number: u64, account: &Root, lamports: i64, at: (Root, u64, u64), vk: Root,
+) -> Result<Root, String> {
+    word_moving(inst, me, before, action, number, account, Moves::lamports(lamports), at, vk)
+}
+
+/// [`word`] for a move by which the account gains `moves`.
+pub fn word_moving(
+    inst: &Root, me: &Root, before: &Agent, action: &Move, number: u64, account: &Root, moves: Moves, (commitment, nonce, slot): (Root, u64, u64), vk: Root,
 ) -> Result<Root, String> {
     let tx = action.asks(&wide(me), before, number)?.tx();
-    let leg = Claim::Leg { tx, key: *account, commitment, moves: Moves::lamports(moves), before: commitment, vk, nonce, slot };
+    let leg = Claim::Leg { tx, key: *account, commitment, moves, before: commitment, vk, nonce, slot };
     leg.digest(inst).ok_or_else(|| "a leg".into())
 }
 
@@ -339,6 +590,10 @@ impl Desk {
 
     /// A move with the account of `who`, which gains `lamports` by it, and has its next key first when that is due.
     fn step_with(&self, agent: &str, before: &Agent, what: AgentAct, of: impl Fn([u8; 50]) -> Move, who: &Holder, lamports: i64) -> Result<Value, String> {
+        self.step_moving(agent, before, what, of, who, Moves::lamports(lamports))
+    }
+
+    fn step_moving(&self, agent: &str, before: &Agent, what: AgentAct, of: impl Fn([u8; 50]) -> Move, who: &Holder, moves: Moves) -> Result<Value, String> {
         let me = key_of(&decode_hex_exact("an agent's address", agent)?);
         let account = who.account;
         let v = self.ask(&format!("/light/account/{}", hex::encode(address_of(&account))), None)?;
@@ -346,12 +601,12 @@ impl Desk {
         let a = Account::read(&mut &bytes[..]).ok_or("not an account")?;
         let k = a.as_vk().ok_or("not an account of a key")?;
         let (commitment, slot, number) = (narrow(&k.commitment).ok_or("a commitment")?, num(&self.ask("/next", None)?, "slot")?, number()?);
-        if lamports < 0 && net(&a.holds(), NATIVE) < i128::from(lamports.unsigned_abs()) {
+        if [(NATIVE, moves.lamports), (moves.asset, moves.amount)].iter().any(|(asset, n)| net(&a.holds(), *asset) + i128::from(*n) < 0) {
             return Err("more than the account has".into());
         }
         let done = who.send(|choice| {
             let turn = who.turn(k, choice)?;
-            let auth_hex = turn.sign(&word(&self.inst, &me, before, &of(wide(&account)), number, &account, lamports, (commitment, turn.nonce, slot), turn.vk())?)?;
+            let auth_hex = turn.sign(&word_moving(&self.inst, &me, before, &of(wide(&account)), number, &account, moves, (commitment, turn.nonce, slot), turn.vk())?)?;
             let with = Some(AgentParty { account, new_commitment: commitment, auth_hex, signer_pubkey_hex: None });
             self.submit(&turn.then(MempoolAction::AgentMove { address_hex: agent.into(), what: what.clone(), number, with }))
         })?;
@@ -402,24 +657,68 @@ pub fn answers(odds: u64, times: u64) -> Mind {
 
 pub fn run(cmd: AgentCmd) -> Result<(), String> {
     match cmd {
-        AgentCmd::Create { at, least_fee, reserve, epoch_cap, epoch_slots, odds, times, reads, brain, lapse, number } => {
-            let terms = Terms { least: least_fee, reserve, epoch_cap, epoch_slots, bounty: least_fee, room: 8, words: 16, lapse, delay: epoch_slots };
+        AgentCmd::Create { at, least_fee, reserve, epoch_cap, epoch_slots, odds, times, reads, brain, lapse, number, assets, ports } => {
+            let soon_vks = ports.iter().map(|p| p.0).collect();
+            let terms = Terms { least: least_fee, reserve, epoch_cap, epoch_slots, bounty: least_fee, room: 8, words: 16, lapse, delay: epoch_slots, asset_caps: assets, soon_vks };
             if !terms.fits() {
                 return Err("terms that no node takes".into());
             }
-            let read = |dir: &Path, name: &str| std::fs::read(dir.join(name)).map_err(|e| format!("{name}: {e}"));
-            let own = brain.map(|d| Ok::<_, String>((read(&d, "mind.slbc")?, read(&d, "mind.slrn")?))).transpose()?;
-            let (mind, brain) = match own {
-                Some((slbc, slrn)) => {
-                    let wire = BrainWire { slbc_hex: hex::encode(&slbc), slrn_hex: hex::encode(&slrn) };
-                    (Mind::Vk(Brain::load(slbc, slrn)?.digest()), Some(wire))
-                }
+            let (mind, brain) = match brain {
+                Some(d) => read_brain(&d).map(|(key, wire)| (Mind::Vk(key), Some(wire)))?,
                 None if reads => (Mind::Vk(Brain::letters().digest()), None),
-                None => (answers(odds, times), None),
+                None => (answers_of(&terms, odds, times), None),
             };
+            if !terms.suits(&mind) {
+                return Err("more assets than the agent has words of memory to count by".into());
+            }
             let made = MempoolAction::AgentCreate { terms_hex: hex::encode(terms.to_bytes()), mind_hex: hex::encode(mind.to_bytes()), number, brain };
             Desk::new(&at)?.submit(&made)?;
             println!("{}", json!({ "agent": hex::encode(address_of(&home(&terms, &mind, number))) }));
+        }
+        AgentCmd::Fund { at, agent, key, asset, amount } => {
+            let d = Desk::new(&at)?;
+            let (before, who, pays) = (d.agent(&agent)?, Holder::load(&key, &d.inst)?, -i64::try_from(amount).map_err(|_| "an amount")?);
+            let done = if asset == NATIVE {
+                d.step_with(&agent, &before, AgentAct::Fund { lamports: amount }, |from| Move::Fund { from, lamports: amount }, &who, pays)?
+            } else {
+                let deltas = vec![(asset, amount)];
+                let moves = Moves { lamports: 0, asset, amount: pays };
+                d.step_moving(&agent, &before, AgentAct::FundVec { deltas: deltas.clone() }, |from| Move::FundVec { from, deltas: deltas.clone() }, &who, moves)?
+            };
+            println!("{done}");
+        }
+        AgentCmd::CollectAsset { at, agent, place, key } => {
+            let d = Desk::new(&at)?;
+            let before = d.agent(&agent)?;
+            let paid = Move::CollectAsset { place }.gains(&before);
+            if paid.is_empty() {
+                return Err("no payment at this place".into());
+            }
+            let gains = moves_of(0, &paid.iter().map(|(a, n)| (*a, -n)).collect::<Vec<_>>())?;
+            println!("{}", d.step_moving(&agent, &before, AgentAct::CollectAsset { place }, |_| Move::CollectAsset { place }, &Holder::load(&key, &d.inst)?, gains)?);
+        }
+        AgentCmd::Lapse { at, agent, place, asset } => {
+            println!("{}", Desk::new(&at)?.step(&agent, if asset { AgentAct::LapseAsset { place } } else { AgentAct::Lapse { place } })?);
+        }
+        AgentCmd::Adopt { at, agent, brain } => {
+            let (key, wire) = read_brain(&brain)?;
+            println!("{}", Desk::new(&at)?.step(&agent, AgentAct::Adopt { mind_hex: hex::encode(Mind::Vk(key).to_bytes()), brain: Some(wire) })?);
+        }
+        AgentCmd::Brain { at, key, out } => {
+            let asked: Digest = decode_hex_exact("a brain's key", &key)?;
+            let v = Desk::new(&at)?.ask(&format!("/agents/brain/{}", hex::encode(asked)), None)?;
+            if v.is_null() {
+                return Err("the network has no brain with this key".into());
+            }
+            let parts = [("mind.slbc", unhex("a circuit", text(&v, "slbc_hex")?)?), ("mind.slrn", unhex("a run order", text(&v, "slrn_hex")?)?)];
+            if Brain::load(parts[0].1.clone(), parts[1].1.clone())?.digest() != asked {
+                return Err("the node gave another brain than the one with this key".into());
+            }
+            std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
+            for (name, bytes) in parts {
+                std::fs::write(out.join(name), bytes).map_err(|e| format!("{name}: {e}"))?;
+            }
+            println!("{}", json!({ "key": hex::encode(asked), "out": out }));
         }
         AgentCmd::Mail { at, agent, key, lamports, asks, text, words } => {
             let words = asks.zip(text).map_or(words, |(n, t)| letter(n, &t));
@@ -497,6 +796,25 @@ pub fn run(cmd: AgentCmd) -> Result<(), String> {
         AgentCmd::Show { at } => println!("{}", serde_json::to_string_pretty(&Desk::new(&at)?.agents()?).expect("JSON")),
     }
     Ok(())
+}
+
+/// [`answers`], and for each asset of the terms a rule by which a letter is paid of it. With each payment goes a promise under each key of the terms.
+fn answers_of(t: &Terms, odds: u64, times: u64) -> Mind {
+    let Mind::Reflex(mut rules) = answers(odds, times) else { unreachable!("rules") };
+    for (tag, c) in (2..).zip(&t.asset_caps) {
+        rules.push(Rule { tag: Some(tag), odds, times, does: vec![Does::PayVec { to: Whom::Sender, deltas: vec![(c.asset, Amount::Word(1))] }] });
+    }
+    let soons: Vec<Does> = (1..).zip(&t.soon_vks).map(|(id, vk)| promises(id, *vk, t.epoch_cap)).collect();
+    rules.iter_mut().for_each(|r| r.does.extend(soons.iter().cloned()));
+    Mind::Reflex(rules)
+}
+
+/// The brain in a directory: its key, and what a node takes.
+fn read_brain(dir: &Path) -> Result<(Digest, BrainWire), String> {
+    let read = |name: &str| std::fs::read(dir.join(name)).map_err(|e| format!("{name}: {e}"));
+    let (slbc, slrn) = (read("mind.slbc")?, read("mind.slrn")?);
+    let wire = BrainWire { slbc_hex: hex::encode(&slbc), slrn_hex: hex::encode(&slrn) };
+    Ok((Brain::load(slbc, slrn)?.digest(), wire))
 }
 
 fn read_call(path: &Path) -> Result<Call, String> {

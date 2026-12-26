@@ -222,6 +222,8 @@ pub fn demo_agent_terms(lamports: u64) -> Terms {
         words: 16,
         lapse: 3_600,
         delay: 1_800,
+        asset_caps: vec![],
+        soon_vks: vec![],
     }
 }
 

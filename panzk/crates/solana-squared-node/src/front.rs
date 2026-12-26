@@ -207,6 +207,7 @@ fn looks(path: &str) -> bool {
         || crate::explorer::asked(path)
         || tail("/studio/proof/").is_some_and(crate::studio_desk::is_process)
         || tail("/light/account/").or_else(|| tail("/light/agent/")).is_some_and(|k| k.len() == 64 && k.bytes().all(|c| c.is_ascii_hexdigit()))
+        || tail("/agents/brain/").is_some_and(|k| k.len() == 100 && k.bytes().all(|c| c.is_ascii_hexdigit()))
         || tail("/names/letters/").is_some_and(|n| matches!(n.len(), 1..=19) && n.bytes().all(|c| c.is_ascii_digit()))
         || tail("/ledger/").is_some_and(|p| p.split('/').count() <= dsig_solana_wire::wind_out::MAX_WAY && p.split('/').all(|k| k.len() == 64 && k.bytes().all(|c| c.is_ascii_hexdigit())))
         || tail("/child/").is_some_and(|n| matches!(n.as_bytes(), [b'0'..=b'9']))
@@ -269,6 +270,8 @@ fn acts(path: &str, body: &[u8]) -> Result<(), &'static str> {
         kind: String,
         /// Every node keeps a brain for good, so whoever runs the network says which.
         brain: Option<serde::de::IgnoredAny>,
+        /// A move of an agent may bring one too.
+        what: Option<serde_json::Value>,
         /// What is done once an account has its next key.
         then: Option<Box<Kind>>,
     }
@@ -281,7 +284,7 @@ fn acts(path: &str, body: &[u8]) -> Result<(), &'static str> {
         "/credentials/enroll" | "/credentials/claim" | "/credentials/vote" => Ok(()),
         p if shows(p) => Ok(()),
         "/submit" => match serde_json::from_slice::<Kind>(body) {
-            Ok(k) if all(&k, |k| KINDS.contains(&k.kind.as_str()) && k.brain.is_none()) => Ok(()),
+            Ok(k) if all(&k, |k| KINDS.contains(&k.kind.as_str()) && k.brain.is_none() && k.what.as_ref().is_none_or(|w| w["brain"].is_null())) => Ok(()),
             Ok(k) => Err(NOT_HERE.iter().find(|(n, _)| *n == k.kind).map_or("not an action that this network takes from outside", |(_, why)| *why)),
             Err(_) => Err("not an action"),
         },
@@ -1183,6 +1186,9 @@ mod tests {
         assert!(acts("/submit", br#"{"kind":"change_key","then":{"kind":"settle_child"}}"#).is_err() && acts("/submit", br#"{"kind":"change_key","then":{"kind":"agent_create","brain":{}}}"#).is_err());
         assert!(acts("/improve", br#"{"kind":"change_key","then":{"kind":"bounty_improve"}}"#).is_ok() && acts("/improve", br#"{"kind":"change_key"}"#).is_err());
         assert!(acts("/submit", br#"{"kind":"name","then":{"kind":"name"}}"#).is_err());
+        assert!(looks(&format!("/agents/brain/{}", "ab".repeat(50))) && !looks("/agents/brain/ab") && !looks("/agents/brain"));
+        assert!(acts("/submit", br#"{"kind":"agent_move","what":{"move":"adopt","mind_hex":"00"}}"#).is_ok());
+        assert!(acts("/submit", br#"{"kind":"agent_move","what":{"move":"adopt","mind_hex":"00","brain":{"slbc_hex":""}}}"#).is_err());
         assert!(looks("/agents") && looks(&format!("/light/agent/{}", "ab".repeat(32))) && !looks("/light/agent/1"));
         assert!(acts("/submit", br#"{"kind":"agent_create","mind_hex":"00"}"#).is_ok() && acts("/submit", br#"{"kind":"agent_create","brain":{"slbc_hex":""}}"#).is_err());
         for (p, b) in [("/submit", r#"{"kind":"treasury_create"}"#), ("/submit", r#"{"kind":"shielded_faucet"}"#), ("/submit", "[]"), ("/rpc", "{}"), ("/peer", "{}"), ("/v1/prover/submit", "{}"), ("/layers", ""), ("/layers/trips/0123456789abcdef", ""), ("/layers/trips/../down", ""), ("/layers/orders/0123456789abcdef/down", "")] {

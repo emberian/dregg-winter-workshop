@@ -86,7 +86,7 @@ use crate::below;
 use crate::child::{self, Brought, Kept};
 use crate::terms::Shares;
 use crate::wire::{
-    AcrossLeg, AgentAct, AgentParty, BatchNotes, BinReader, BinWriter, MOST_AGENT, MOST_CIRCUIT, MOST_PAID, MOST_VERIFIER, MempoolAction, PaidNote, ShieldedRecordWire, decode_registration, SignedMessage, read_batch_zk, read_bounty_terms, read_claim_proof, read_contract, read_vk_desc,
+    AcrossLeg, AgentAct, AgentParty, BrainWire, BatchNotes, BinReader, BinWriter, MOST_AGENT, MOST_CIRCUIT, MOST_PAID, MOST_VERIFIER, MempoolAction, PaidNote, ShieldedRecordWire, decode_registration, SignedMessage, read_batch_zk, read_bounty_terms, read_claim_proof, read_contract, read_vk_desc,
     write_bounty_terms, write_contract,
 };
 
@@ -183,7 +183,7 @@ pub struct Env {
     pub slab_tickets: u32,
     pub shares: Shares,
     /// Whether the members vote for stake.
-    stakers: bool,
+    pub(crate) stakers: bool,
     pub world: World,
     /// The draw of the block before the batch that is being made, where the network has blocks and this node has that one.
     pub drawn: Option<Root>,
@@ -956,6 +956,7 @@ impl DeskState {
         };
         let s = DeskState { seq: 0, inbox_chain: [0; 32], tip: Tip::GENESIS, trail: [0; 32], made: wide(&env.inst), ledger, pool, notes, leaves: vec![], spent: vec![], records: BatchNotes::default(), admitted: BTreeSet::new(), agents: BTreeMap::new(), brains: BTreeMap::new(), svm: BTreeMap::new(), children: BTreeMap::new(), below: BTreeMap::new(), contracts: BTreeMap::new(), cells: BTreeMap::new(), window: vec![], cleared: None, seats: Seats::default(), names: Arc::new(Names::new(&env.inst)?), studio: Arc::new(names::studio()), doors: env.doors.as_ref().map(Doors::new).transpose()?.map(Arc::new), markets: None };
         let s = DeskState { markets: env.markets.as_ref().zip(m.genesis_markets.as_ref()).map(|(e, c)| Markets::genesis(e, c)).transpose()?, ..s };
+        let s = DeskState { agents: m.genesis_agent.iter().map(|g| g.first()).collect::<Result<_, _>>()?, ..s };
         s.holds(env)?;
         Ok(s)
     }
@@ -1178,7 +1179,7 @@ impl DeskState {
             let records = serde_json::from_slice(r.slice(MOST)?).ok()?;
             let admitted = (0..r.u32()?).map(|_| Some((r.fixed()?, r.fixed()?))).collect::<Option<_>>()?;
             let agent = |r: &mut BinReader<'_>| {
-                let (terms, agent) = (agent::Terms::from_bytes(r.slice(1 << 8)?)?, Agent::from_bytes(r.slice(MOST_AGENT)?)?);
+                let (terms, agent) = (agent::Terms::from_bytes(r.slice(agent::MOST_TERMS)?)?, Agent::from_bytes(r.slice(MOST_AGENT)?)?);
                 Some(AgentKept { terms, agent, draw: r.opt(BinReader::root)?, last: r.opt(|r| Episode::from_bytes(r.slice(MOST_AGENT)?))? })
             };
             let agents = (0..r.u32()?).map(|_| Some((r.root()?, agent(&mut r)?))).collect::<Option<_>>()?;
@@ -2030,13 +2031,7 @@ impl Work {
                 if !terms.suits(&first.mind) {
                     return Err("terms under which a brain cannot read every letter, or nobody has the time to prove what it says".into());
                 }
-                if let Some(b) = brain {
-                    let b = Brain::load(unhex("a circuit", &b.slbc_hex)?, unhex("a run order", &b.slrn_hex)?)?;
-                    if self.state.brains.len() >= MOST_BRAINS {
-                        return Err("the network keeps no more brains".into());
-                    }
-                    self.state.brains.insert(b.digest(), Arc::new(b));
-                }
+                self.keep_brain(brain.as_ref(), &first.mind)?;
                 self.has_brain(env, &first.mind)?;
                 let (desc, floor) = (VkDesc::Agent(terms.clone()), short(&terms.floor_digest()));
                 let vk = vk_of(&desc);
@@ -2085,6 +2080,20 @@ impl Work {
         })
     }
 
+    /// Keep the brain that came with `mind`, which is its key.
+    fn keep_brain(&mut self, brain: Option<&BrainWire>, mind: &Mind) -> Result<(), String> {
+        let Some(b) = brain else { return Ok(()) };
+        let b = Brain::load(unhex("a circuit", &b.slbc_hex)?, unhex("a run order", &b.slrn_hex)?)?;
+        if *mind != Mind::Vk(b.digest()) {
+            return Err("a brain that the mind is not the key of".into());
+        }
+        if self.state.brains.len() >= MOST_BRAINS && !self.state.brains.contains_key(&b.digest()) {
+            return Err("the network keeps no more brains".into());
+        }
+        self.state.brains.insert(b.digest(), Arc::new(b));
+        Ok(())
+    }
+
     /// Whether anybody here could prove what `mind` thinks.
     fn has_brain(&self, env: &Env, mind: &Mind) -> Result<(), String> {
         match mind {
@@ -2122,13 +2131,18 @@ impl Work {
             AgentAct::Fulfil { receipt_hex } => Move::Fulfil { keeper: party()?, receipt: Receipt(unhex("a receipt", receipt_hex)?) },
             AgentAct::Collect { place } => Move::Collect { place: *place },
             AgentAct::Lapse { place } => Move::Lapse { place: *place },
-            AgentAct::Adopt { mind_hex } => Move::Adopt(Mind::from_bytes(&unhex("a mind", mind_hex)?).ok_or("not a mind")?),
+            AgentAct::Adopt { mind_hex, .. } => Move::Adopt(Mind::from_bytes(&unhex("a mind", mind_hex)?).ok_or("not a mind")?),
+            AgentAct::FundVec { deltas } => Move::FundVec { from: party()?, deltas: deltas.clone() },
+            AgentAct::CollectAsset { place } => Move::CollectAsset { place: *place },
+            AgentAct::LapseAsset { place } => Move::LapseAsset { place: *place },
         };
-        if let Move::Adopt(mind) = &action {
+        if let (Move::Adopt(mind), AgentAct::Adopt { brain, .. }) = (&action, what) {
+            self.keep_brain(brain.as_ref(), mind)?;
             self.has_brain(env, mind)?;
         }
         let asks = action.asks(&wide(&me), &before, number)?;
-        let (mine, proof, gain) = self.agent_leg(env, me, action.clone(), number)?;
+        let (mine, proof) = self.agent_leg(env, me, action.clone(), number)?;
+        let gain = mine.moves;
         let (mut mine, mut with) = (Some((mine, proof)), with);
         let (mut legs, mut proofs) = (Vec::new(), Vec::new());
         for k in asks.touched.iter().map(short) {
@@ -2138,11 +2152,11 @@ impl Work {
                 proofs.push(p);
             } else if let Some(w) = with.take_if(|w| w.account == k) {
                 let (auth, shown) = authority(&w.auth_hex, w.signer_pubkey_hex.as_deref())?;
-                legs.push(leg(k, w.new_commitment, -gain, (NATIVE, 0), auth));
+                legs.push(StepLeg { key: k, commitment: w.new_commitment, moves: Moves { lamports: -gain.lamports, asset: gain.asset, amount: -gain.amount }, auth });
                 proofs.extend(shown);
             } else if let (Move::Collect { place }, true) = (&action, self.state.agents.contains_key(&k)) {
                 let Way::Letter(words) = &before.dues[*place as usize].way else { return Err("a payment to an agent that is no letter".into()) };
-                let (l, p, _) = self.agent_leg(env, k, Move::Mail(Letter { sender: wide(&me), words: words.clone(), fee: gain.unsigned_abs() }), number)?;
+                let (l, p) = self.agent_leg(env, k, Move::Mail(Letter { sender: wide(&me), words: words.clone(), fee: gain.lamports.unsigned_abs() }), number)?;
                 legs.push(l);
                 proofs.push(p);
             } else {
@@ -2153,20 +2167,24 @@ impl Work {
             return Err("the move is with no other account".into());
         }
         self.run(&Transaction { salt: asks.salt, legs, exits: asks.exits, ..Transaction::default() }, proofs)?;
-        Ok(json!({ "lamports": dec(gain.unsigned_abs()) }))
+        let mut said = json!({ "lamports": dec(gain.lamports.unsigned_abs()) });
+        if gain.amount != 0 {
+            (said["asset"], said["amount"]) = (dec(gain.asset), dec(gain.amount.unsigned_abs()));
+        }
+        Ok(said)
     }
 
-    /// The leg by which the agent at `key` makes the move `action`, its proof, and the lamports that the agent gains.
-    fn agent_leg(&mut self, env: &Env, key: Root, action: Move, number: u64) -> Result<(StepLeg, Proof, i64), String> {
+    /// The leg by which the agent at `key` makes the move `action`, with what the agent gains, and its proof.
+    fn agent_leg(&mut self, env: &Env, key: Root, action: Move, number: u64) -> Result<(StepLeg, Proof), String> {
         let slot = self.slot();
         let kept = self.state.agents.get_mut(&key).ok_or("no agent there")?;
         let (after, gain, made) = kept.agent.step_told(&kept.terms, &wide(&key), slot, &env.world.agents, &action)?;
         let gain = i64::try_from(gain).ok().filter(|n| n.unsigned_abs() < LIMIT).ok_or("an amount")?;
-        let leg = leg(key, short(&after.commitment()), gain, (NATIVE, 0), Auth::Claimed);
+        let leg = StepLeg { key, commitment: short(&after.commitment()), moves: crate::agent::moves_of(gain, &action.gains(&kept.agent))?, auth: Auth::Claimed };
         kept.draw = kept.draw.filter(|_| after.cut.is_some());
         kept.last = made.or(kept.last.take());
         let before = std::mem::replace(&mut kept.agent, after);
-        Ok((leg, Proof::Agent(Box::new(AgentLeg { terms: kept.terms.clone(), before, action, number })), gain))
+        Ok((leg, Proof::Agent(Box::new(AgentLeg { terms: kept.terms.clone(), before, action, number }))))
     }
 
     /// Register a key that may be there already. An account under one that is not is refused when it is made.

@@ -263,6 +263,9 @@ pub struct NetworkManifest {
     /// The issuer whose credentials the ledger's doors take, and what they ask. `None`: it has no such doors.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub genesis_credentials: Option<crate::doors::DoorsConfig>,
+    /// The agent that nobody has the key of which the network begins with, if it begins with one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub genesis_agent: Option<crate::agent::GenesisAgentConfig>,
     /// `step::Ledger::to_snapshot_bytes()` in hex.
     pub genesis_ledger_hex: String,
     /// The Solana programs the ledger runs. They are in its name: another list is another instance. Only a ledger whose batches the committee vouches for

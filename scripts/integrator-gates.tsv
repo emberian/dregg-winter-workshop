@@ -612,7 +612,7 @@ names	solana-squared-node	test:multi_node_e2e	-	names::	heavy	DSIG_SOLANA_SBF_SO
 studio	solana-squared-node	lib	-	a_batch_that_mints_pieces	light	-	--nocapture
 studio	solana-squared-node	test:multi_node_e2e	-	studio::	heavy	DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so	--nocapture --test-threads=1
 keyless-agent	panzk-zkvm	lib	-	solana_squared::agent::	light	-	--nocapture
-keyless-agent	solana-squared-node	test:samasika_consensus	-	agent::strangers_run_an_agent agent::five_producers_check_what_a_network_thought	light	-	--nocapture
+keyless-agent	solana-squared-node	test:samasika_consensus	-	agent::	light	-	--nocapture
 keyless-agent	solana-squared-node	lib	-	front::tests	light	-	-
 tracepack	dsig-binfield	lib	-	trace192::	light	-	-
 credentials	panzk-zkvm	test:standard_vc	-	-	light	-	--nocapture

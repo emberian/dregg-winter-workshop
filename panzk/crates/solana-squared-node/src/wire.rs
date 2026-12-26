@@ -886,7 +886,7 @@ fn read_circuit(r: &mut BinReader<'_>) -> Option<CircuitDesc> {
     CircuitDesc::from_code(r.slice(MOST_CIRCUIT)?)
 }
 
-/// The largest leg of an agent: its mind, 48 letters in the inbox, 48 in the cut and 48 payments, of 64 words each, and a move with a brain's proof.
+/// The largest leg of an agent: its mind, 48 letters in the inbox, 48 in the cut and 48 payments, of 64 words each, 48 payments of other assets, and a move with a brain's proof.
 pub const MOST_AGENT: usize = 1 << 20;
 
 pub fn write_contract(w: &mut BinWriter, c: &bounty::Contract) {
@@ -985,7 +985,7 @@ pub fn read_vk_desc(r: &mut BinReader<'_>) -> Option<VkDesc> {
         6 => VkDesc::PrivateStep(r.fixed::<50>()?),
         23 => VkDesc::Child(Code { tree: r.root()? }),
         20 => VkDesc::Collection(CollectionKey { name: String::from_utf8(r.vec(64)?).ok()?, pieces: [r.fixed()?, r.fixed()?, r.fixed()?], moving: r.fixed()? }),
-        8 => VkDesc::Agent(agent::Terms::from_bytes(r.slice(1 << 8)?)?),
+        8 => VkDesc::Agent(agent::Terms::from_bytes(r.slice(agent::MOST_TERMS)?)?),
         7 => VkDesc::Bounty(read_bounty_terms(r)?),
         22 => {
             let mut b = r.slice(1 << 14)?;
@@ -2380,7 +2380,17 @@ pub enum AgentAct {
     /// Have the payment at this place leave, for the other account if it is one here.
     Collect { place: u64 },
     Lapse { place: u64 },
-    Adopt { mind_hex: String },
+    Adopt {
+        mind_hex: String,
+        /// The brain that the mind is the key of, if the network does not know it yet.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        brain: Option<BrainWire>,
+    },
+    /// Some of the assets that the agent's terms name, from the other account: `[asset, amount]` each. A leg has room for one asset beside lamports, so these are of one.
+    FundVec { deltas: Vec<(u64, u64)> },
+    /// Have the payment of other assets at this place leave, for the other account.
+    CollectAsset { place: u64 },
+    LapseAsset { place: u64 },
 }
 
 /// A brain of agents ([`agent::Brain::load`]): its circuit, and the order in which a keeper runs it.
@@ -2995,6 +3005,8 @@ pub enum RpcRequest {
     GetNoteHistory { had: [usize; 3] },
     /// `POST /quote { sell, amount }`.
     QuoteAmm { sell: bool, amount: u64 },
+    /// `GET /agents/brain/<key>`: the circuit and the run order of a brain of agents.
+    GetAgentBrain { key_hex: String },
     /// The other venues, and what an order there would come to.
     GetMarkets,
     QuoteMarket { of: crate::markets::MarketQuote },

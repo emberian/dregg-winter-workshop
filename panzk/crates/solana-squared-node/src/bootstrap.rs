@@ -99,6 +99,9 @@ pub fn bootstrap(dir: &Path, funder: &Path, payer_lamports: u64, faucet_lamports
     for (to, lamports) in m.genesis_markets.as_ref().map(crate::markets::MarketsConfig::deposits).transpose()?.into_iter().flatten() {
         begins.push((panzk_zkvm::solana_squared::solana_key(&to), lamports));
     }
+    if let Some((to, lamports)) = m.genesis_agent.as_ref().map(|a| a.deposit()).transpose()? {
+        begins.push((panzk_zkvm::solana_squared::solana_key(&to), lamports));
+    }
     let circuits = m.genesis_pool.as_ref().filter(|p| p.shown_to_l1);
     let keys = dir.join("keys");
     let key = |name: &str| load_solana_keypair(keys.join(name)).map(Arc::new);
@@ -171,7 +174,7 @@ pub fn bootstrap(dir: &Path, funder: &Path, payer_lamports: u64, faucet_lamports
     // The vault is new, so these are the first entries of its queue: the ledger's pool has its lamports before anybody trades with it.
     for (to, lamports) in begins.iter().skip(l1.observe_vault()?.deposits_total_count as usize) {
         l1.deposit(*lamports, to, None)?;
-        println!("deposit   {lamports} lamports for the pool or its faucet");
+        println!("deposit   {lamports} lamports that the network begins with");
     }
     l1.stake_producers(&m, producers)?;
     let s = l1.observe_vault()?;

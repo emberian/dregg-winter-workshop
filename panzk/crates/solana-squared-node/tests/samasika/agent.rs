@@ -3,7 +3,7 @@
 
 use panzk_zkvm::solana_squared::agent::brain::letter;
 use panzk_zkvm::solana_squared::agent::{Agent, Brain, Host, Letter, Mind, Move, Terms};
-use solana_squared_node::agent::{answers, home, word};
+use solana_squared_node::agent::{DESK_LAMPORTS, answers, home, word_moving};
 use solana_squared_node::wire::{AgentAct, AgentParty};
 
 use super::*;
@@ -38,10 +38,14 @@ impl Known {
 
     /// `action` with the account of `u`, which gains `lamports` by it.
     fn with(&self, s: &Sim, u: &SigningKey, what: AgentAct, action: &Move, lamports: i64, number: u64) -> MempoolAction {
+        self.moving(s, u, what, action, Moves::lamports(lamports), number)
+    }
+
+    fn moving(&self, s: &Sim, u: &SigningKey, what: AgentAct, action: &Move, moves: Moves, number: u64) -> MempoolAction {
         let (n, account) = (s.producer(0), key_of(&address(u)));
         let slot = n.head().unwrap().ledger.slot + 1;
         let vk = vk_of(&VkDesc::Signer(address(u)));
-        let m = word(&n.env().inst, &self.key, &self.now(s), action, number, &account, lamports, (PLAIN, s.account(u).nonce, slot), vk).unwrap();
+        let m = word_moving(&n.env().inst, &self.key, &self.now(s), action, number, &account, moves, (PLAIN, s.account(u).nonce, slot), vk).unwrap();
         let auth_hex = hex::encode(u.sign(&wide(&m)).to_bytes());
         let with = Some(AgentParty { account, new_commitment: PLAIN, auth_hex, signer_pubkey_hex: Some(hex::encode(address(u))) });
         MempoolAction::AgentMove { address_hex: self.address_hex(), what, number, with }
@@ -54,6 +58,14 @@ impl Known {
 
     fn crank(&self, s: &Sim, u: &SigningKey, reward: u64, number: u64) -> MempoolAction {
         self.with(s, u, AgentAct::Crank { shown_hex: None }, &Move::Crank { keeper: wide(&key_of(&address(u))), shown: None }, reward as i64, number)
+    }
+}
+
+/// `test` on a stack as a node has it: the program runs each node on a thread of 64 MB (`solana_squared_node::net`), and the thread of a test has 2.
+fn on_a_nodes_stack(test: fn()) {
+    let t = std::thread::Builder::new().stack_size(64 << 20).spawn(test).unwrap();
+    if let Err(e) = t.join() {
+        std::panic::resume_unwind(e);
     }
 }
 
@@ -79,6 +91,10 @@ fn act(s: &mut Sim, to: u32, what: &str, make: impl Fn(&Sim) -> MempoolAction) -
 
 #[test]
 fn strangers_run_an_agent_that_nobody_has_the_key_of() {
+    on_a_nodes_stack(strangers_run_it);
+}
+
+fn strangers_run_it() {
     let start = Instant::now();
     let mut s = Sim::of(192);
     let step = |what: &str, s: &Sim| println!("{:>6.1?} {:>7} ms: {what}; {} batches", start.elapsed(), s.now, s.blocks().len());
@@ -86,9 +102,9 @@ fn strangers_run_an_agent_that_nobody_has_the_key_of() {
     s.until("deposits are in", 200_000, |s| s.agree() && s.lamports(&patron) == 100 * SOL && s.lamports(&alice) == 100 * SOL);
 
     // Half of the letters are paid what they ask.
-    let terms = Terms { least: FEE, reserve: SOL, epoch_cap: SOL, epoch_slots: 1_000, bounty: FEE, room: 8, words: 8, lapse: 1_000, delay: 100 };
+    let terms = Terms { least: FEE, reserve: SOL, epoch_cap: SOL, epoch_slots: 1_000, bounty: FEE, room: 8, words: 8, lapse: 1_000, delay: 100, asset_caps: vec![], soon_vks: vec![] };
     let mind = answers(128, 1_000);
-    let a = Known { terms, key: home(&terms, &mind, 0) };
+    let a = Known { key: home(&terms, &mind, 0), terms: terms.clone() };
     act(&mut s, 0, "an agent", |_| MempoolAction::AgentCreate { terms_hex: hex::encode(terms.to_bytes()), mind_hex: hex::encode(mind.to_bytes()), number: 0, brain: None });
     act(&mut s, 1, "its first money", |s| {
         let from = wide(&key_of(&address(&patron)));
@@ -159,17 +175,56 @@ fn strangers_run_an_agent_that_nobody_has_the_key_of() {
     step("all of it is settled on L1", &s);
 }
 
+/// The agent that a network begins with has its lamports by a deposit on L1, and pays tokens to somebody who writes to it.
+#[test]
+fn the_agent_that_a_network_begins_with_answers_a_letter() {
+    on_a_nodes_stack(the_first_agent_answers);
+}
+
+fn the_first_agent_answers() {
+    let mut s = Sim::beginning(&STAKES, 192, None, 5, DESK_LAMPORTS);
+    let [alice, keeper] = [0, 1].map(user);
+    s.until("deposits are in", 200_000, |s| s.agree() && s.lamports(&alice) == 100 * SOL && s.lamports(&keeper) == 100 * SOL);
+    let (key, terms) = s.producer(0).head().unwrap().agents.iter().map(|(k, a)| (*k, a.terms.clone())).next().expect("an agent from the beginning");
+    let usd = terms.asset_caps[0].asset;
+    let a = Known { terms, key };
+    let holds = |s: &Sim, k: &Root| [NATIVE, usd].map(|x| net(&s.producer(0).head().unwrap().ledger.get(k).unwrap().holds(), x));
+    let backed = |s: &Sim| assert_eq!(holds(s, &key), [a.now(s).held() as i128, a.now(s).held_of(usd) as i128]);
+    assert_eq!(a.now(&s).treasury, DESK_LAMPORTS);
+    backed(&s);
+
+    act(&mut s, 2, "a letter", |s| a.mail(s, &alice, &[2, 1_000], 1));
+    act(&mut s, 3, "the cut", |_| a.alone(AgentAct::Cut, 2));
+    let slot = a.now(&s).cut.expect("a cut").slot;
+    s.until("the draw", 120_000, |s| s.agree() && s.producer(0).head().unwrap().ledger.slot > slot);
+    act(&mut s, 1, "the episode", |s| a.crank(s, &keeper, FEE, 3));
+    let now = a.now(&s);
+    assert_eq!((now.asset_dues.len(), &now.asset_dues[0].deltas[..], now.asset_vaults[0].spent), (1, &[(usd, 1_000)][..], 1_000));
+    act(&mut s, 4, "the tokens", |s| {
+        let moves = Moves { lamports: 0, asset: usd, amount: 1_000 };
+        a.moving(s, &alice, AgentAct::CollectAsset { place: 0 }, &Move::CollectAsset { place: 0 }, moves, 4)
+    });
+    assert_eq!((holds(&s, &key_of(&address(&alice)))[1], a.now(&s).asset_dues.len()), (1_000, 0));
+    backed(&s);
+    let seq = s.blocks().len() as u64;
+    s.until("all of it on L1", 200_000, |s| s.settled() >= seq);
+}
+
 /// An agent whose mind is a network that nobody but the producer who was asked runs: the others check its proof. The network likes a kind letter that asks for more than the agent may spend, and the terms hold.
 #[test]
 fn five_producers_check_what_a_network_thought() {
+    on_a_nodes_stack(five_producers_check_a_thought);
+}
+
+fn five_producers_check_a_thought() {
     let start = Instant::now();
     let mut s = Sim::of(193);
     let step = |what: &str, s: &Sim| println!("{:>6.1?} {:>7} ms: {what}; {} batches", start.elapsed(), s.now, s.blocks().len());
     let [alice, bob, keeper] = [0, 1, 2].map(user);
     s.until("deposits are in", 200_000, |s| s.agree() && s.lamports(&bob) == 100 * SOL && s.lamports(&alice) == 100 * SOL);
-    let terms = Terms { least: FEE, reserve: SOL, epoch_cap: SOL / 2, epoch_slots: 1_000, bounty: FEE, room: 8, words: 16, lapse: 1_000, delay: 100 };
+    let terms = Terms { least: FEE, reserve: SOL, epoch_cap: SOL / 2, epoch_slots: 1_000, bounty: FEE, room: 8, words: 16, lapse: 1_000, delay: 100, asset_caps: vec![], soon_vks: vec![] };
     let mind = Mind::Vk(Brain::letters().digest());
-    let a = Known { terms, key: home(&terms, &mind, 7) };
+    let a = Known { key: home(&terms, &mind, 7), terms: terms.clone() };
     act(&mut s, 0, "an agent", |_| MempoolAction::AgentCreate { terms_hex: hex::encode(terms.to_bytes()), mind_hex: hex::encode(mind.to_bytes()), number: 7, brain: None });
     act(&mut s, 1, "its first money", |s| {
         let from = wide(&key_of(&address(&bob)));

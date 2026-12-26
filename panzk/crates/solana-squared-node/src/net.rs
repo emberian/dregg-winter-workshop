@@ -1360,6 +1360,9 @@ impl Server {
                     (Err(_), _) => bad("a statement's number".into()),
                 };
             }
+            if let Some(key) = path.strip_prefix("/agents/brain/") {
+                return self.asked(RpcRequest::GetAgentBrain { key_hex: key.into() }).await;
+            }
             if let Some(address) = path.strip_prefix("/light/agent/") {
                 return self.agent(address).await;
             }

@@ -175,9 +175,14 @@ impl Sim {
     }
 
     fn staked(stakes: &[u64], max_seqs: u64, behind: Option<(u64, usize)>, seats: u32) -> Self {
+        Self::beginning(stakes, max_seqs, behind, seats, 0)
+    }
+
+    /// `agent_lamports`: what the agent has that the network begins with. With none it begins without one.
+    fn beginning(stakes: &[u64], max_seqs: u64, behind: Option<(u64, usize)>, seats: u32, agent_lamports: u64) -> Self {
         let so = std::env::var_os("SOLANA_SQUARED_SBF_SO").expect("SOLANA_SQUARED_SBF_SO names solana_squared_sbf.so");
         let dir = tempfile::tempdir().unwrap();
-        let o = options(stakes, max_seqs, seats, dir.path());
+        let o = KeygenOptions { agent_lamports, ..options(stakes, max_seqs, seats, dir.path()) };
         let t = Instant::now();
         let made = storm::made(&o);
         println!("keys and configurations: {:.2?}", t.elapsed());

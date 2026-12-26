@@ -12,9 +12,40 @@ const ALICE: u64 = 0xa11ce;
 const BOB: u64 = 0xb0b;
 const ME: u64 = 0xa9e47;
 
-/// Lean `Kat.terms`.
+/// Lean `Kat.terms`: asset 7 has a reserve of 120 and a cap of 1,000 an epoch, and promises are under one key.
 fn terms() -> Terms {
-    Terms { least: 5000, reserve: 1_000_000, epoch_cap: 500_000, epoch_slots: 100, bounty: 10_000, room: 8, words: 8, lapse: 50, delay: 20 }
+    Terms {
+        least: 5000, reserve: 1_000_000, epoch_cap: 500_000, epoch_slots: 100, bounty: 10_000, room: 8, words: 8, lapse: 50, delay: 20,
+        asset_caps: vec![AssetCap { asset: 7, reserve: 120, epoch_cap: 1000 }], soon_vks: vec![gate_vk()],
+    }
+}
+
+/// Lean `Kat.gateVk`: the key of `Kat.policyVk` over `Kat.policyTables`.
+fn gate_vk() -> Digest {
+    let outputs = [
+        MembraneExpr::bin_op(WordLcnfBinOp::Add64, MembraneExpr::HiddenState(0), MembraneExpr::Const64(5)),
+        MembraneExpr::LutLookup { table_id: 0, idx: Box::new(MembraneExpr::Hole(0)) },
+    ];
+    residual_mosaic_vk_digest_of(1, 1, 1, 1, &[vec![3, 9]], &outputs)
+}
+
+fn words4(w: [u64; 4]) -> [u8; 32] {
+    let mut b = w.iter().flat_map(|w| w.to_le_bytes());
+    std::array::from_fn(|_| b.next().unwrap())
+}
+
+/// Lean `Kat.stranger` (`Soonvar.Kat.sampleHeader`): a promise under a key that the terms do not have.
+fn stranger() -> SoonPortHeader {
+    SoonPortHeader {
+        soon_id: 42, mode: PipelineMode::CalleeTarget, constraint_book_vk: std::array::from_fn(|i| i as u8),
+        full_membrane_root: crate::soonvar::full_membrane_stack_root(&[11, 22, 33]), open_era: 100, expiry_era: 500,
+        stapled_value_digest: words4([0x101, 0x102, 0x103, 0x104]), lattice_bound_digest: words4([0x201, 0x202, 0x203, 0x204]),
+    }
+}
+
+/// Lean `Kat.promise`.
+fn promise() -> SoonPortHeader {
+    SoonPortHeader { constraint_book_vk: gate_vk(), ..stranger() }
 }
 
 fn later() -> Mind {
@@ -28,8 +59,14 @@ fn mind() -> Mind {
     Mind::Reflex(vec![
         rule(Some(1), 128, 9, vec![Does::Pay { to: Whom::Sender, lamports: Amount::Word(1) }, Does::Wake { after: 3 }]),
         rule(Some(1), 256, 9, vec![Does::Write { to: bob, words: vec![4, 5], fee: Amount::Lit(6000) }]),
-        rule(Some(2), 256, 1, vec![Does::Send { to: bob, lamports: Amount::Lit(400_000) }, Does::Tool { intent: 3 }]),
+        rule(Some(2), 256, 1, vec![Does::Send { to: bob, lamports: Amount::Lit(400_000) }, Does::Soon(promise()), Does::Soon(stranger())]),
         rule(None, 256, 1, vec![Does::Become { mind: later().digest() }, Does::Pay { to: alice, lamports: Amount::Lit(300_000) }]),
+        rule(Some(3), 256, 9, vec![
+            Does::PayVec { to: Whom::Sender, deltas: vec![(7, Amount::Lit(600))] },
+            Does::PayVec { to: bob, deltas: vec![(7, Amount::Lit(600))] },
+            Does::PayVec { to: bob, deltas: vec![(8, Amount::Lit(1))] },
+            Does::PayVec { to: bob, deltas: vec![(7, Amount::Word(1)), (7, Amount::Lit(100))] },
+        ]),
     ])
 }
 
@@ -111,11 +148,24 @@ fn an_agent_does_what_lean_says() {
         s = t;
     }
     assert_eq!(seen, [
-        16396153603218355443, 6799395943573074752, 6931547397279700490, 6275323601912086659, 7587339844786233062, 14775079288908807464, 3887583093055030267,
-        17791055554211019715, 18033706243383723441, 5285540538609995755, 1790738292210931420, 14136691155130307578, 822908164699631816,
+        8710041778485480405, 2014366778518855054, 15420458139529685799, 16000400510432404634, 3411680579036992577, 5710364244368431309, 11045401854353982516,
+        14669834958267897874, 8760930509934669470, 1698526884150728137, 9011742768995408440, 7698001577813242839, 3633587634641947753,
     ]);
     assert_eq!((s.held(), s.treasury, &s.memory[..], s.spent, &s.mind), (2_920_001, 2_520_001, &[1, 1, 1, 1][..], 486_000, &later()));
-    assert_eq!(first(terms().digest()), 18365844037825924349);
+    assert_eq!(first(terms().digest()), 4951105666062341421);
+    assert_eq!(first(gate_vk()), 2088683463576640530);
+}
+
+/// The first episode of Lean `Kat.states` makes the promise under the key in the terms, and not the stranger's; under terms without the key it makes neither.
+#[test]
+fn a_promise_is_made_under_a_key_of_the_terms() {
+    let (t, me, s) = (terms(), key(ME), cut());
+    let (_, o) = s.episode(&t, &me, 5, &draws(), None).unwrap();
+    assert!(o.acts.contains(&Act::Soon(promise())));
+    assert_eq!(o.refused, [Act::Soon(stranger())]);
+    let (_, o) = s.episode(&Terms { soon_vks: vec![], ..t }, &me, 5, &draws(), None).unwrap();
+    assert!(!o.acts.iter().any(|a| matches!(a, Act::Soon(_))));
+    assert!(o.refused.contains(&Act::Soon(promise())) && o.refused.contains(&Act::Soon(stranger())));
 }
 
 /// The agent when its first letters are cut off.
@@ -239,14 +289,14 @@ fn an_agent_with_a_brain_does_what_lean_says() {
         let (n, gain) = s.step(&t, &me, *slot, &out, m).unwrap();
         assert_eq!(n.held() as i128, s.held() as i128 + gain);
         assert_eq!(Agent::from_bytes(&n.to_bytes()).as_ref(), Some(&n));
-        let l = AgentLeg { terms: t, before: s.clone(), action: m.clone(), number: 1 };
+        let l = AgentLeg { terms: t.clone(), before: s.clone(), action: m.clone(), number: 1 };
         assert_eq!(AgentLeg::from_bytes(&l.to_bytes()), Some(l));
         all.push(n);
     }
     let firsts: Vec<u64> = all.iter().map(|s| u64::from_le_bytes(s.commitment()[..8].try_into().unwrap())).collect();
     assert_eq!(firsts, [
-        10828486864380985231, 6794194400976429140, 1232618190506739126, 4769647853594337965, 11824066874847510646, 13751237668029580127, 9293858582828508883,
-        8114962024285626003, 15632033206011791837,
+        14728500411291221409, 3963342862860318955, 14039740066321070013, 14927620741963608020, 945027380999116532, 12497554850727073292, 2090489074261511490,
+        6397604434025079592, 17730166211583432079,
     ]);
     let no = |s: &Agent, slot, m: &Move| s.step(&t, &me, slot, &out, m).unwrap_err();
     // Nothing is taken without its proof, and nothing can be passed over that can still be proved.
@@ -257,7 +307,8 @@ fn an_agent_with_a_brain_does_what_lean_says() {
     // The call's money is for a receipt.
     assert!(no(&all[4], 6, &Move::Collect { place: 1 }).contains("receipt"));
 
-    let cut = Cut { slot: 3, letters: vec![Letter { sender: key(ALICE), words: vec![1, 2], fee: 5000 }], woke: false, reward: 5000, budget: 7, places: 8 };
+    let letters = vec![Letter { sender: key(ALICE), words: vec![1, 2], fee: 5000 }];
+    let cut = Cut { slot: 3, letters, woke: false, reward: 5000, budget: 7, places: 8, asset_spent: vec![], asset_budgets: vec![], asset_places: 0 };
     let w = brain::given(&Agent { memory: vec![5], ..Agent::default() }, &cut, &key(BOB)).unwrap();
     assert_eq!((w.len(), w.iter().fold(0u64, |h, x| h.wrapping_mul(31).wrapping_add(*x))), (224, 10782233073417586279));
 }
@@ -281,14 +332,14 @@ fn calls_are_answered_in_any_order_and_a_receipt_pays_once() {
         let (n, gain) = s.step(&t, &me, *slot, &out, m).unwrap();
         assert_eq!(n.held() as i128, s.held() as i128 + gain);
         assert_eq!(Agent::from_bytes(&n.to_bytes()).as_ref(), Some(&n));
-        let l = AgentLeg { terms: t, before: s.clone(), action: m.clone(), number: 1 };
+        let l = AgentLeg { terms: t.clone(), before: s.clone(), action: m.clone(), number: 1 };
         assert_eq!(AgentLeg::from_bytes(&l.to_bytes()), Some(l));
         all.push(n);
     }
     let firsts: Vec<u64> = all.iter().map(|s| u64::from_le_bytes(s.commitment()[..8].try_into().unwrap())).collect();
     assert_eq!(firsts, [
-        10828486864380985231, 6794194400976429140, 110782865361703044, 1849261634376250886, 2570948704958461858, 18122505788161277898, 13811982155306458581,
-        16800241881076697748, 9617837499750783677, 9923670086960097995, 6769926017606140858,
+        14728500411291221409, 3963342862860318955, 17676001034057764111, 7133646485373621135, 7211085783543912033, 766624625659712097, 11987680421520726510,
+        17030232049009223438, 574058101572139794, 5071031566408431984, 1807981841818854734,
     ]);
     let last = all.last().unwrap();
     assert_eq!((last.held(), last.dues.len()), (2_810_000, 0));
@@ -318,6 +369,146 @@ fn calls_are_answered_in_any_order_and_a_receipt_pays_once() {
     assert!(full.step(&t, &me, 6, &out, &fulfil(KEEPER, 1)).unwrap_err().contains("does not fit"));
     let after = full.step(&t, &me, 6, &out, &Move::Cut).unwrap().0;
     assert!(after.step(&t, &me, 6, &out, &fulfil(KEEPER, 1)).is_ok());
+}
+
+/// Lean `Kat.assetStates`: two letters ask for asset 7 in one epoch. The first is paid 600, and 250 with 100; 600 more would be over the cap, and asset 8 has none.
+/// The second would be paid 50 within the cap and 100 over it, so it is paid neither. What nobody collects goes back, and lamports are not touched.
+#[test]
+fn an_agent_pays_another_asset_within_its_cap_and_reserve() {
+    let (t, me, out) = (terms(), key(ME), draws());
+    let moves = [
+        (1, Move::Fund { from: key(ALICE), lamports: 3_000_000 }),
+        (1, Move::FundVec { from: key(ALICE), deltas: vec![(7, 5000)] }),
+        (2, mail(ALICE, &[3, 250], 5000)),
+        (3, Move::Cut),
+        (5, CRANK),
+        (6, Move::CollectAsset { place: 0 }),
+        (7, mail(ALICE, &[3, 50], 5000)),
+        (8, Move::Cut),
+        (10, CRANK),
+        (70, Move::LapseAsset { place: 0 }),
+    ];
+    let mut all = vec![Agent::new(mind())];
+    for (slot, m) in &moves {
+        let s = all.last().unwrap();
+        let (n, gain) = s.step(&t, &me, *slot, &out, m).unwrap();
+        assert_eq!(n.held() as i128, s.held() as i128 + gain);
+        // Of asset 7 the account has what the move gives it more.
+        let gained: i128 = m.gains(s).iter().filter(|g| g.0 == 7).map(|g| g.1).sum();
+        assert_eq!(n.held_of(7) as i128, s.held_of(7) as i128 + gained);
+        assert_eq!(Agent::from_bytes(&n.to_bytes()).as_ref(), Some(&n));
+        let l = AgentLeg { terms: t.clone(), before: s.clone(), action: m.clone(), number: 1 };
+        assert_eq!(AgentLeg::from_bytes(&l.to_bytes()), Some(l));
+        all.push(n);
+    }
+    let firsts: Vec<u64> = all.iter().map(|s| u64::from_le_bytes(s.commitment()[..8].try_into().unwrap())).collect();
+    assert_eq!(firsts, [
+        8710041778485480405, 2014366778518855054, 5763291993002807244, 14220466950444252316, 5885123109903274890, 5424298593505912775, 7848398710656295395,
+        7797673691888881576, 8358309721353179371, 2770674086614321664, 5799005780292784607,
+    ]);
+    assert_eq!(all[5].asset_vaults, [AssetVault { asset: 7, treasury: 4050, spent: 950 }]);
+    assert_eq!(all[5].asset_dues.iter().map(|d| d.deltas.clone()).collect::<Vec<_>>(), [vec![(7, 600)], vec![(7, 250), (7, 100)]]);
+    let last = all.last().unwrap();
+    assert_eq!(last.asset_vaults, [AssetVault { asset: 7, treasury: 4400, spent: 950 }]);
+    assert_eq!((last.asset_dues.len(), &last.memory[..], last.treasury, last.spent), (0, &[0, 0, 0, 0, 2][..], 3_000_000, 0));
+
+    // Lamports are no other asset, an asset is given with something, and one that the terms do not name is not taken.
+    for deltas in [vec![(NATIVE, 5)], vec![(7, 0)], vec![(8, 5)], vec![]] {
+        assert!(Agent::new(mind()).step(&t, &me, 1, &out, &Move::FundVec { from: key(ALICE), deltas }).is_err());
+    }
+    // A payment can be collected up to its last slot, and goes back after it.
+    assert!(all[6].step(&t, &me, 53, &out, &Move::LapseAsset { place: 0 }).unwrap_err().contains("up to slot 53"));
+
+    // The leg of a move moves of each asset what the move does.
+    let (before, action) = (&all[1], &moves[1].1);
+    let (after, tx) = (&all[2], wide(&action.asks(&me, before, 4).unwrap().tx()));
+    let st = |deltas| LegStatement { tx, key: me, nonce: 4, slot: 1, before: before.commitment(), after: after.commitment(), deltas };
+    let l = AgentLeg { terms: t.clone(), before: before.clone(), action: action.clone(), number: 4 };
+    l.check(&|d| *d, &out, &st(vec![Delta { asset: 7, delta: 5000 }])).unwrap();
+    for deltas in [vec![], vec![Delta { asset: 7, delta: 4999 }], vec![Delta { asset: 7, delta: 5000 }, Delta { asset: NATIVE, delta: 1 }]] {
+        assert!(l.check(&|d| *d, &out, &st(deltas)).unwrap_err().contains("does not move"));
+    }
+    let (before, action) = (&all[5], &moves[5].1);
+    let (after, tx) = (&all[6], wide(&action.asks(&me, before, 4).unwrap().tx()));
+    let st = LegStatement { tx, key: me, nonce: 4, slot: 6, before: before.commitment(), after: after.commitment(), deltas: vec![Delta { asset: 7, delta: -600 }] };
+    AgentLeg { terms: t.clone(), before: before.clone(), action: action.clone(), number: 4 }.check(&|d| *d, &out, &st).unwrap();
+}
+
+/// Lean `Kat.gives3`: a letter of three words, a promise, and a payment of asset 7 in two parts, in seven places.
+fn gives3() -> Vec<u64> {
+    let place = |n: u64, k: &Key, a: u64, b: u64| -> Vec<u64> { std::iter::once(n).chain(brain::key_words(k)).chain([a, b]).collect() };
+    let more = |ws: &[u64]| -> Vec<u64> {
+        let mut p = vec![8];
+        p.extend(ws);
+        p.resize(10, 0);
+        p
+    };
+    let h = brain_promise();
+    let words = |b: &[u8; 32]| -> Vec<u64> { b.chunks(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect() };
+    let (root, stapled, lattice) = (words(&h.full_membrane_root), words(&h.stapled_value_digest), words(&h.lattice_bound_digest));
+    let mut w = vec![0; 9];
+    w.extend(place(3, &key(BOB), 6000, 3));
+    w.extend(more(&[41, 42, 43]));
+    w.extend(place(6, &gate_vk(), 77, 0));
+    w.extend(more(&[h.open_era, h.expiry_era, root[0], root[1], root[2], root[3], stapled[0], stapled[1], stapled[2]]));
+    w.extend(more(&[stapled[3], lattice[0], lattice[1], lattice[2], lattice[3]]));
+    w.extend(place(9, &key(ALICE), 2, 0));
+    w.extend(more(&[7, 300, 7, 200]));
+    w.resize(89, 0);
+    w
+}
+
+/// Lean `Kat.brainPromise`.
+fn brain_promise() -> SoonPortHeader {
+    SoonPortHeader { soon_id: 77, mode: PipelineMode::Arg, ..promise() }
+}
+
+/// Lean `Kat.brain3States`: a brain's acts that take more than one place are read as Lean reads them, and done.
+#[test]
+fn a_brains_acts_take_more_than_one_place() {
+    let (t, me, out) = (terms(), key(ME), draws());
+    let acts = vec![
+        Act::Write { to: key(BOB), words: vec![41, 42, 43], fee: 6000 },
+        Act::Soon(brain_promise()),
+        Act::PayVec { to: key(ALICE), deltas: vec![(7, 300), (7, 200)] },
+    ];
+    assert_eq!(gives3().len(), 89);
+    assert_eq!(brain::read(&gives3()).1, acts);
+    assert_eq!(brain::places(&gives3()), [0, 2, 5]);
+    // A place that goes on from nothing is no act, and a promise without both of its further places is none.
+    let mut later_places = gives3()[10..].to_vec();
+    later_places.resize(89, 0);
+    assert_eq!(brain::read(&later_places).1, acts[1..]);
+    let mut first_places = gives3()[..49].to_vec();
+    first_places.resize(89, 0);
+    assert_eq!(brain::read(&first_places).1, acts[..1]);
+
+    let shown = Shown { words: gives3(), proof: vec![1] };
+    let moves = [
+        (1, Move::Fund { from: key(ALICE), lamports: 3_000_000 }),
+        (1, Move::FundVec { from: key(ALICE), deltas: vec![(7, 5000)] }),
+        (2, mail(ALICE, &[1], 5000)),
+        (3, Move::Cut),
+        (5, Move::Crank { keeper: KEEPER, shown: Some(shown.clone()) }),
+    ];
+    let mut all = vec![Agent::new(Mind::Vk(key(BRAIN)))];
+    for (slot, m) in &moves {
+        let s = all.last().unwrap();
+        let (n, gain) = s.step(&t, &me, *slot, &out, m).unwrap();
+        assert_eq!(n.held() as i128, s.held() as i128 + gain);
+        assert_eq!(Agent::from_bytes(&n.to_bytes()).as_ref(), Some(&n));
+        let l = AgentLeg { terms: t.clone(), before: s.clone(), action: m.clone(), number: 1 };
+        assert_eq!(AgentLeg::from_bytes(&l.to_bytes()), Some(l));
+        all.push(n);
+    }
+    let (_, o) = all[4].episode(&t, &me, 5, &out, Some(&shown)).unwrap();
+    assert_eq!((o.acts, o.refused), (acts, vec![]));
+    let firsts: Vec<u64> = all.iter().map(|s| u64::from_le_bytes(s.commitment()[..8].try_into().unwrap())).collect();
+    assert_eq!(firsts, [14728500411291221409, 3963342862860318955, 15191162383234649067, 11438123305852807159, 14261909600366135310, 6944566939852053091]);
+    let last = all.last().unwrap();
+    assert_eq!(last.dues, [Due { to: key(BOB), lamports: 6000, way: Way::Letter(vec![41, 42, 43]), last: 53 }]);
+    assert_eq!(last.asset_dues, [AssetDue { to: key(ALICE), deltas: vec![(7, 300), (7, 200)], last: 53 }]);
+    assert_eq!((&last.asset_vaults[..], last.treasury, last.spent), (&[AssetVault { asset: 7, treasury: 4500, spent: 500 }][..], 2_994_000, 6000));
 }
 
 /// The network that Lean emits reads letters, its thought is proved, and a letter that fools it gets no more than the terms let anybody have.

@@ -16,6 +16,7 @@ use dsig_slab::slab_circuit::{LoadedSlabCircuit, SlabCircuitTransparentProof, pr
 
 use super::{Act, Agent, Cut, Digest, Letter};
 use crate::bushel_host::digest50;
+use crate::soonvar::{PipelineMode, SoonPortHeader};
 
 /// Letters of a cut, words of a letter, words of the memory, and acts of a thought, at most.
 pub const LETTERS: usize = 8;
@@ -60,7 +61,7 @@ impl PartialEq for Brain {
     }
 }
 
-fn key_words(k: &Digest) -> impl Iterator<Item = u64> + '_ {
+pub(super) fn key_words(k: &Digest) -> impl Iterator<Item = u64> + '_ {
     k.chunks(8).map(|c| {
         let mut w = [0; 8];
         w[..c.len()].copy_from_slice(c);
@@ -97,30 +98,89 @@ pub fn given(s: &Agent, cut: &Cut, seed: &Digest) -> Result<Vec<u64>, String> {
     Ok(w)
 }
 
-/// The memory after and the acts that a brain's words are (Lean `readThought`).
+/// The bytes of four words, the low ones first.
+fn words4(w: [u64; 4]) -> [u8; 32] {
+    let mut b = w.iter().flat_map(|w| w.to_le_bytes());
+    std::array::from_fn(|_| b.next().unwrap_or(0))
+}
+
+/// The memory after and the acts that a brain's words are (Lean `readThought`, `readActAt`).
+///
+/// An act has a place of ten words: its number, a key, and two more. An act that needs more words goes on in the places after it, each of which begins with an `8`
+/// and gives nine words: the words of a letter after the first place's count, the rest of a promise's header in two places, and the assets and amounts of a payment
+/// in pairs. A place that begins with an `8` is itself no act.
 pub fn read(words: &[u64]) -> (Vec<u64>, Vec<Act>) {
-    let at = |i: usize| words.get(i).copied().unwrap_or(0);
-    let memory = words.iter().skip(1).take(MEMORY.min(usize::try_from(at(0)).unwrap_or(MEMORY))).copied().collect();
+    let n = words.first().copied().unwrap_or(0);
+    let memory = words.iter().skip(1)
+        .take(MEMORY.min(usize::try_from(n).unwrap_or(MEMORY)))
+        .copied().collect();
+    let mut acts = Vec::new();
+    decode_acts(words, |_, a| acts.push(a));
+    (memory, acts)
+}
+
+fn decode_acts(words: &[u64], mut emit: impl FnMut(usize, Act)) {
+    let acts = words.get(1 + MEMORY..).unwrap_or(&[]);
+    let place = |i: usize| -> &[u64] { &acts[(ACT * i).min(acts.len())..(ACT * i + ACT).min(acts.len())] };
+    let first = |p: &[u64]| p.first().copied().unwrap_or(0);
+    // The words of the places from `i` on that go on from the act before them (Lean `collectContWords`).
+    let more = |i: usize| -> Vec<u64> { (i..ACTS).map(place).take_while(|p| first(p) == 8).flat_map(|p| p.iter().skip(1).copied()).collect() };
     let act = |i: usize| {
-        let a = 1 + MEMORY + ACT * i;
-        let (key, lamports, more) = (key_of_words(&std::array::from_fn::<_, 7, _>(|j| at(a + 1 + j))), at(a + 8), at(a + 9));
-        Some(match at(a) {
+        let p = place(i);
+        let at = |j: usize| p.get(j).copied().unwrap_or(0);
+        let (key, lamports, last) = (key_of_words(&p[p.len().min(1)..p.len().min(8)]), at(8), at(9));
+        Some(match at(0) {
             1 => Act::Pay { to: key, lamports },
             2 => Act::Send { to: key, lamports },
-            3 => Act::Write { to: key, words: vec![more], fee: lamports },
-            4 => Act::Wake { after: more },
+            3 if i + 1 < ACTS && first(place(i + 1)) == 8 => {
+                let n = usize::try_from(last).unwrap_or(usize::MAX).min(WORDS * 4);
+                Act::Write { to: key, words: more(i + 1).into_iter().take(n).collect(), fee: lamports }
+            }
+            3 => Act::Write { to: key, words: vec![last], fee: lamports },
+            4 => Act::Wake { after: last },
             5 => Act::Become { mind: key },
-            6 => Act::Tool { intent: more },
+            6 if i + 2 < ACTS && first(place(i + 1)) == 8 && first(place(i + 2)) == 8 => {
+                let (a, b) = (place(i + 1), place(i + 2));
+                let (a, b) = (|j: usize| a.get(j).copied().unwrap_or(0), |j: usize| b.get(j).copied().unwrap_or(0));
+                let mode = match last {
+                    0 => PipelineMode::Arg,
+                    1 => PipelineMode::CalleeTarget,
+                    _ => return None,
+                };
+                Act::Soon(SoonPortHeader {
+                    soon_id: lamports,
+                    mode,
+                    constraint_book_vk: key,
+                    full_membrane_root: words4([a(3), a(4), a(5), a(6)]),
+                    open_era: a(1),
+                    expiry_era: a(2),
+                    stapled_value_digest: words4([a(7), a(8), a(9), b(1)]),
+                    lattice_bound_digest: words4([b(2), b(3), b(4), b(5)]),
+                })
+            }
             7 => Act::Ask { request: key, lamports },
+            9 => {
+                let (count, pairs) = (lamports.min(4) as usize, more(i + 1));
+                if count == 0 || 2 * count > pairs.len() {
+                    return None;
+                }
+                Act::PayVec { to: key, deltas: (0..count).map(|k| (pairs[2 * k], pairs[2 * k + 1])).collect() }
+            }
             _ => return None,
         })
     };
-    (memory, (0..ACTS).filter_map(act).collect())
+    for i in 0..ACTS {
+        if let Some(a) = act(i) {
+            emit(i, a);
+        }
+    }
 }
 
 /// The places of a brain's words that hold an act. The network that reads letters has at each what it does about the letter there.
 pub fn places(words: &[u64]) -> Vec<u64> {
-    (0..ACTS).filter(|i| words.get(1 + MEMORY + ACT * i).is_some_and(|n| (1..=7).contains(n))).map(|i| i as u64).collect()
+    let mut out = Vec::new();
+    decode_acts(words, |i, _| out.push(i as u64));
+    out
 }
 
 impl Brain {
