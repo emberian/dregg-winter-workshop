@@ -8,6 +8,7 @@ import type { Cleared } from "../../wallet-ext/src/node";
 import { Unsaved } from "./keys";
 import { To, addressed } from "./names";
 import { ByPasskey, Locked } from "./passkey";
+import { flowLimit, lotSize } from "../flow-order";
 import { recordQuoteMs } from "../lens";
 import { quoteConstantProductLocal } from "../quoting";
 import { Choice, Copy, Facts, Field, Go, Lines, Panel, Rows, Sum, Tabs, Turn, bad, doing, good, type Doing, type Fact } from "../ui";
@@ -148,14 +149,21 @@ function Trade(p: { chain: Chain; session: Session; hand: Hand; is: "swap" | "li
   });
   const named = () => units(limit(), sell() ? 9 : 6);
   const pays = () => good(localQuote())?.pays, least = () => p.is === "limit" ? named() || undefined : pays() !== undefined && below() !== undefined ? pays()! * (10_000n - below()!) / 10_000n : undefined;
+  const orderError = () => {
+    const n = give(), l = least(), market = p.chain.network()?.flow;
+    if (!n) return "Enter a positive amount.";
+    if (!open && !market) return "This node cannot take private orders.";
+    if (!open && market && sell() && n % lotSize(market) !== 0n) return `Sell in whole lots of ${token(lotSize(market))}.`;
+    if (!l) return p.is === "limit" ? "Enter a positive minimum." : bad(localQuote()) ?? "Check the amount and price tolerance.";
+    if (!open && market && !flowLimit(market, sell(), n, l)) return "No tick on this market satisfies that amount and minimum.";
+  };
   const out = (n: bigint) => sell() ? sol(n) : token(n);
   const impact = () => good(localQuote())?.impact;
   const account = () => good(p.session.view()?.account);
   const go = doing(async () => {
     const n = give(), l = least(), other = to.named() ? to.at() : to.text().trim().toLowerCase();
-    if (!n) throw new Error("Enter an amount above zero.");
-    if (!l && p.is === "limit") throw new Error("Say how much you want at least.");
-    if (!l) throw new Error(bad(localQuote()) ?? "The limit is zero. Give more.");
+    const error = orderError();
+    if (error || !n || !l) throw new Error(error ?? "Check the order.");
     if (to.named() && !other) throw new Error("Look the name up first.");
     if (other && !/^(?:[0-9a-f]{2})+$/.test(other)) throw new Error("The other wallet's address is bytes in hex.");
     return p.session.act(x => open ? x.order(sell(), n, l) : x.swap(sell(), n, l, other || undefined));
@@ -171,7 +179,7 @@ function Trade(p: { chain: Chain; session: Session; hand: Hand; is: "swap" | "li
       <Turn turn={turn} />
       <Show when={p.is === "limit"} fallback={<Sum name="You get" of={gets()} value={pays() === undefined ? "" : decimal(pays()!, sell() ? 9 : 6)} />}>
         <Sum name="You want at least" of={gets()} value={limit()} set={setLimit} has={pays() === undefined ? undefined : `The pool pays ${out(pays()!)} now`} /></Show></div>
-    <Show when={bad(localQuote())}>{e => <p class="outcome" data-is="failed" role="alert">{e()}</p>}</Show>
+    <Show when={orderError()}>{e => <p class="outcome" data-is="failed" role="alert">{e()}</p>}</Show>
     <Lines of={[
       rate() !== undefined && p.is !== "limit" && ["Price", `1 SOL = ${rate()!.toFixed(2)} ${TOKEN}`],
       impact() !== undefined && p.is !== "limit" && ["Off the pool's price, with fees", `${impact()!.toFixed(2)}%`, impact()! > 5 ? "bad" : "quiet"],
@@ -180,9 +188,9 @@ function Trade(p: { chain: Chain; session: Session; hand: Hand; is: "swap" | "li
     <Show when={setting() && p.is !== "limit"}><div class="slack"><Choice name="Accept at most this much less" of={[["0.1", "0.1%"], ["0.5", "0.5%"], ["1", "1%"], ["3", "3%"]]} value={slack()} set={setSlack} /><Field name="Accept at most this much less" unit="%" value={slack()} set={setSlack} numeric /></div></Show>
     <Show when={!open}><Show when={else_()} fallback={<p class="fine"><button type="button" class="text" onClick={() => setElse(true)}>Pay the result to somebody else</button></p>}>
       <To session={p.session} of={to} name="Pay the result to" placeholder="@name, or their shielded address" /></Show></Show>
-    <Show when={open} fallback={<Do session={p.session} hand={p.hand}><Go of={go} name={short() ? `Not enough ${gives()}` : p.is === "limit" ? "Leave the offer" : "Swap"} busy="Proving on this device…" disabled={short()} /></Do>}>
+    <Show when={open} fallback={<Do session={p.session} hand={p.hand}><Go of={go} name={short() ? `Not enough ${gives()}` : p.is === "limit" ? "Leave the offer" : "Swap"} busy="Proving on this device…" disabled={short() || !!orderError()} /></Do>}>
       <Do session={p.session} hand={p.hand} needs={false}><Show when={account()} fallback={<p class="empty">An order in the open is made by your public account. <a href="#/markets">Open it with test money</a>, or <a href="#/crossing">bring SOL from Solana</a>.</p>}>
-        <Go of={go} name={short() ? `Not enough ${gives()}` : "Place the order"} busy="Placing it…" disabled={short()} /></Show></Do></Show>
+        <Go of={go} name={short() ? `Not enough ${gives()}` : "Place the order"} busy="Placing it…" disabled={short() || !!orderError()} /></Show></Do></Show>
   </div>
     <p class="fine">{open ? "Everybody sees this order and your public account. It is filled in the next batch or not at all." : "All swaps of a batch get one price. The nodes that make the batch see your offer, and everybody else sees the totals. An offer that a batch does not fill spends nothing and waits."}</p></>;
 }
