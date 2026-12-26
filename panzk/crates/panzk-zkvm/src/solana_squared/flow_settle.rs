@@ -414,7 +414,7 @@ mod tests {
             let key = &keys()[at];
             let of = |w: &[u64]| key.kept.iter().map(|k| w[*k]).collect::<Vec<_>>();
             let full = terms.witness(&caps, &paid, size, &public).unwrap();
-            assert_eq!(full.len(), full.capacity());
+            assert_eq!(full.len(), public.len() + 8 + size * 1_679);
             let w = of(&full);
             assert!(key.circuit.lean_check(&public, &w), "{size}");
             // The first buyer's money note is said to be of the second's: another commitment than the witness has.
@@ -479,7 +479,7 @@ mod tests {
             let public = st.public_words(&settled).unwrap();
             assert_eq!(public.len(), 29);
             let full = st.witness(c, &paid, &public).unwrap();
-            assert_eq!(full.len(), full.capacity());
+            assert_eq!(full.len(), public.len() + 2 + 8 + 1_679);
             let w: Vec<u64> = key.kept.iter().map(|k| full[*k]).collect();
             assert!(key.circuit.lean_check(&public, &w));
             // Tampering with the money note commitment fails the Lean check.

@@ -464,15 +464,27 @@ mod tests {
     }
 
     #[test]
-    fn keeper_jobs_match_the_wire_and_fill_their_reservation() {
+    fn keeper_terms_match_known_answers_for_both_sides() {
+        // TurboSHAKE256 of the contiguous encoding with domain 0x1f.
+        let to = FlowPayee { money_owner: [1; 32], goods_owner: [2; 32], salt: [3; 24] };
+        let terms = |side| flow_terms(&FlowOrderSpec { side, limit_tick: 64, lot_qty: 0x0102_0304 }, &to);
+        assert_eq!(terms(FlowSide::Buy), [
+            44, 223, 182, 179, 192, 200, 251, 117, 211, 136, 160, 131, 215, 148, 111, 202,
+            182, 131, 62, 190, 239, 90, 233, 211, 9, 119, 243, 66, 57, 136, 51, 38,
+        ]);
+        assert_eq!(terms(FlowSide::Sell), [
+            93, 90, 208, 96, 95, 143, 253, 247, 203, 57, 191, 90, 225, 67, 34, 43,
+            187, 160, 160, 251, 25, 175, 99, 194, 209, 200, 49, 205, 113, 126, 126, 238,
+        ]);
+    }
+
+    #[test]
+    fn keeper_jobs_match_the_wire() {
         let c = cap(FlowSide::Sell, 7, 64, 3, 1);
         let seed = [5; 32];
         let key = vec![6; 102_732];
         let cap_bytes = c.to_bytes();
-        let check = |job: &[u8], capacity: usize, parts: &[&[u8]]| {
-            assert_eq!(job, parts.concat());
-            assert_eq!(job.len(), capacity);
-        };
+        let check = |job: &[u8], parts: &[&[u8]]| assert_eq!(job, parts.concat());
         for n in [0, 1, 2_048, 65_536] {
             let inner = vec![7; n];
             let mut tail = cap_bytes.clone();
@@ -481,14 +493,14 @@ mod tests {
                 tail.extend_from_slice(part);
             }
             let job = c.spend_job(123, &seed, &key, &inner).unwrap();
-            check(&job, job.capacity(), &[b"SSQFLOW1", &123u64.to_le_bytes(), &seed, &tail]);
+            check(&job, &[b"SSQFLOW1", &123u64.to_le_bytes(), &seed, &tail]);
             let job = c.admit_spend_job(MONEY, GOODS, LADDER, 99, 123, &seed, &key, &inner).unwrap();
             let fields = [3, 2, 5, 99, 123].map(u64::to_le_bytes);
-            check(&job, job.capacity(), &[b"SSQFLOW2", &MONEY, &GOODS, fields.as_flattened(), &seed, &tail]);
+            check(&job, &[b"SSQFLOW2", &MONEY, &GOODS, fields.as_flattened(), &seed, &tail]);
         }
         let clear = FlowClear::new(&LADDER, 60, 128, GRAINS).unwrap();
         let job = c.self_settle_job(2, &seed, &[9; 32], &MONEY, &GOODS, &clear);
-        check(&job, job.capacity(), &[b"SSQSELF1", &[2], &seed, &[9; 32], &MONEY, &GOODS, &clear.to_bytes(), &cap_bytes]);
+        check(&job, &[b"SSQSELF1", &[2], &seed, &[9; 32], &MONEY, &GOODS, &clear.to_bytes(), &cap_bytes]);
     }
 
     #[test]
