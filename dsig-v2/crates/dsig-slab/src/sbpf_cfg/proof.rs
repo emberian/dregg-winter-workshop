@@ -316,6 +316,8 @@ impl Plan<'_> {
             link.fill_pointers(&b.layout, &mut data);
         }
         b.ram
+            .as_ref()
+            .ok_or(SbpfCfgError::Memory)?
             .fill(&b.layout, &mut data)
             .map_err(|_| SbpfCfgError::Memory)?;
         rng.rebind(b"sbpf-cfg/prover/v1", &[&b.statement], &[&data]);

@@ -473,7 +473,7 @@ impl<'a> Plan<'a> {
                 rows,
                 mul,
                 links,
-                ram,
+                ram: Some(ram),
                 wiring,
                 statement,
             },

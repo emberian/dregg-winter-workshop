@@ -5,8 +5,10 @@
 //! SKWMOSW1 contains the key digest and chronological (region, direct words)
 //! records only. The witness is private prover input. Registration must pin the
 //! key derived by a trusted compiler. The execution checker below materializes
-//! the owner tables, checks the SLBCs, and packs one Mosaic table. It does not
-//! turn a private witness into a public proof.
+//! the owner tables, checks the SLBCs, and packs one Mosaic table. For a book
+//! whose regions only compute and read the registered tables,
+//! [`prove_skew_mosaic_book`] turns the checked witness into a proof and
+//! [`verify_skew_mosaic_book`] is its receiver.
 //!
 //! Integers, indices and vector lengths use the slab wire's LE u64, tags use one word as well.
 //! Memory keys are aligned byte addresses. An absent cell reads as zero.
@@ -124,10 +126,17 @@ pub enum Error {
     Tape,
     Circuit,
     Capacity,
+    /// A port kind that [`prove_skew_mosaic_book`] does not carry.
+    Port,
+    Proof,
+    Backend(String),
 }
 
 type Result<T> = std::result::Result<T, Error>;
 pub type Memory = BTreeMap<u64, u64>;
+
+mod proof;
+pub use proof::{SkewMode, SkewShape, prove_skew_mosaic_book, verify_skew_mosaic_book};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CallRecord {

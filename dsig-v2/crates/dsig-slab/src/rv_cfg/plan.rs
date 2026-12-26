@@ -262,7 +262,7 @@ impl<'a> Plan<'a> {
                 rows,
                 mul,
                 links,
-                ram,
+                ram: Some(ram),
                 wiring,
                 statement,
             },
@@ -422,6 +422,8 @@ impl<'a> Plan<'a> {
         }
         self.book
             .ram
+            .as_ref()
+            .ok_or(RvCfgError::Memory)?
             .fill(&self.book.layout, &mut data)
             .map_err(|_| RvCfgError::Memory)?;
         rng.rebind(b"rv-cfg/prover/v1", &[&self.book.statement], &[&data]);

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Common slab layout and proof framing for registered CFGs. The two
-//! instruction sets supply distinct domains, key formats and public wiring.
+//! Common slab layout and proof framing for registered CFGs and regional
+//! books. Each user supplies its own domain, key format and public wiring.
 use crate::hidden::{Coprocessor, HiddenProof};
 use crate::twist::mem_port::MemPortCo;
 use crate::twist::mem_port::MemPortProof;
@@ -137,7 +137,8 @@ pub(crate) struct Book<'a> {
     pub rows: RaggedSimdWordAndCo<'a>,
     pub mul: Vec<IntMulCo>,
     pub links: Vec<PointerLinkCo>,
-    pub ram: MemPortCo,
+    /// Absent for a book whose regions touch no memory.
+    pub ram: Option<MemPortCo>,
     pub wiring: Wiring,
     pub statement: Vec<u8>,
 }
@@ -162,7 +163,9 @@ macro_rules! sequence {
         for co in &$plan.links {
             $visit!(co, PointerLinkProof::from_bytes_shared);
         }
-        $visit!(&$plan.ram, MemPortProof::from_bytes);
+        if let Some(ram) = &$plan.ram {
+            $visit!(ram, MemPortProof::from_bytes);
+        }
         $visit!(&$plan.wiring, WiringProof::from_bytes);
     }};
 }
