@@ -2,7 +2,7 @@
 
 Alice has ETH and wants SOL in an account of the ledger. She locks the ETH in an escrow contract, under terms that name one deposit. A solver makes that deposit and takes the ETH. There is no wrapped token and no pool of bridged funds.
 
-**Status:** nothing is deployed on Ethereum, and nobody can use this yet. The vault's side is in the vault program and runs on local Solana networks. The escrow's bytecode is compiled and proved in Lean, and has run in our model of the EVM on calls made for real records of that program. It has never been on an Ethereum node, public or local. No software for the gate's members or for a solver exists.
+The **solver** runs on a private test network. There is no public deployment here. The proved-root gate relies on a separate authority to register finalized Solana batch anchors.
 
 ## The way of an order
 
@@ -51,13 +51,13 @@ The gate says which records exist on Solana. The escrow takes its address when i
 
 | Function | Selector | |
 |---|---|---|
-| `admitBatch(bytes32 root, uint64 seq, bytes proof)` | `0x4b2db8f6` | Asks the verifier `verifyReceipt(key, statement, proof)`, the statement being the Keccak-256 hash of five words: `DRGXC/RECORDS/v1`, the program, the genesis hash, `seq`, `root`. On `true` it marks the root. Batches go in any order, and the gate keeps the highest `seq` |
+| `admitBatch(bytes32 root, uint64 seq, bytes32 anchor, bytes proof)` | `0x651b18ea` | Asks the verifier `verifyReceipt(key, statement, proof)`, the statement being the Keccak-256 hash of six words, `DRGXC/RECORDS/v1`, the program, the genesis hash, `seq`, `root`, `anchor`. On `true` it marks the root. Batches go in any order, and the gate keeps the highest `seq` |
 | `proveLeaf(bytes32 root, bytes32 leaf, uint256 index, bytes32[16] siblings)` | `0x88f98798` | The root is marked and sixteen Keccak-256 pairs lead from the leaf at `index` to it: it marks the leaf |
 | `known(bytes32)`, `admitted(bytes32)`, `latest()` | `0x1f414f7f`, `0x43a4e56c`, `0x52bfe789` | Whether a leaf is marked, whether a root is, the highest `seq` |
 
 `whirOrderGate_outcome` is about its bytes. `grounded_step` and `grounded_reached`: every marked leaf is sixteen levels under a marked root, and every marked root is one that the verifier accepted a proof for. `settled_grounded`: an order that the escrow settled showed a record under such a root.
 
-**The gate proves what its verifier proves, and the verifier that exists does not prove finality.** `WhirKeccakVerifier` checks an opening of a polynomial commitment. The commitment and the claims come inside the proof, and the key names only the opening's schedule, so it accepts an opening of any table under any statement. Pinned to it, the gate admits any root from anybody who runs the prover. `evm-order-gate` (`WhirOrderGateRun.lean`) settles the two orders of the Solana program's test through a real opening; its last part takes a second opening, made by the same command for a root over a fill that no program wrote, and has the escrow pay a stranger by it. **Do not deploy this gate pinned to an opening verifier.**
+**Use the records circuit.** An opening verifier alone allows a prover to choose a table unrelated to the vault. The staged verifier checks the records circuit under the deployed key and binds the root, program, genesis, sequence and registered anchor.
 
 Gas under Jaune, with the opening verifier pinned (`Johnson128`, `2^16` variables, a 47,320-byte opening). The second column adds 21,000 and the call data.
 
@@ -84,7 +84,7 @@ Whoever sends them reads the 64 words by a call of `stageFront` with any digest,
 
 The last column is the type-2 transaction with its chain, fees, nonce, value and signature at their full widths. `evm-order-gate run` and `evm-crosschain-deploy run` send every transaction with `2^24 - 1` gas and fail when one that should succeed does not finish in it or is 131,072 bytes or more by that count, or when a refusal is not a revert inside the gas. The second creates the five contracts through the factory under the same two limits, and `deploy-crosschain-escrow.mjs` holds its rehearsal on a private node, and what it sends to a chain, to them: the largest creation, `KeccakSlabPcs`, is 4,428,547 gas and 20,353 bytes on the node. The test `the_escrow_settles_by_the_records` proves a batch, runs the first, and reads the gas and the bytes of every transaction from its report. `Crank.admit_staged_sound` (`KeccakSlabSound.lean`) is about the bytes: a finished `admitBatch` whose proof is such a call ran the commitment contract on it with the answer 1, and either an earlier finished `stageFront` at the verifier, for the gate's key and this batch's statements root, was given that call's hash, read its `front` to the end and computed that call's head, or two byte strings that the theorem names have one Keccak-256 hash.
 
-What is missing is a circuit with an EVM verifier whose key fixes the circuit and whose public input is the statement. The circuit has to say that `root` is over the record accounts of `program` in a bank that the cluster of `genesis` finalized. A gate that was retired with the Solidity contracts made those checks on the EVM itself, for about 62 million gas a bank: the certificate, the footer that names the bank, the lattice hash of the changed accounts, the program's code and the record's address ([its note](../notes/solana-bank-gate.md)). The same checks as circuits are in `panzk/lean/Solana` and `panzk/lean/PanZk/Solana`, with a receiver of one slot's four proofs (`Solana.SlotReceipt`). None is joined to a tree of records or to an EVM verifier.
+The authority remains responsible for checking that the tree contains the records of the named finalized bank. The circuit ties the public inputs to a bank hash through the registered anchor. It does not independently verify consensus or reconstruct the records from Solana accounts.
 
 ## The terms
 
@@ -108,9 +108,38 @@ Numbers are big-endian. `dsig-v2/crates/dsig-solana-wire/src/vault_order.rs` par
 
 The **invoice** is 130 bytes: `SSQINV01`, the scope (32), lamports (8, little-endian), the account in the ledger (50), and who has the lamports back should the vault freeze before a batch takes them (32). The maker fixes that last field. If the solver could, it would be paid by the escrow and have its lamports back too (`tooth_depositor_names_the_holder`).
 
-## For a solver
+## Run a solver
 
-Before you fill, look on your own Ethereum node that the escrow is funded for this id and that the block is final. The vault program knows nothing of the escrow and will take your deposit for an order that nobody funded.
+The [Anvil and LiteSVM test](../../panzk/crates/solana-squared-node/tests/crosschain_solver.rs) shows how to create the private configuration, supply a signed invoice, prove a wallet exit and restart after a checkpoint changes. It supplies its own bank anchor and block checkpoints. It uses a local chain with ID 8453.
+
+Build the node's `crosschain-solver` binary and start one process per vault, chain and asset. `--once` takes one look. A waiting order needs further iterations. An error on one file leaves the others running.
+
+```sh
+cargo build --release -p solana-squared-node --bin crosschain-solver
+target/release/crosschain-solver --config /private/solver.json
+```
+
+The [configuration and request types](../../panzk/crates/solana-squared-node/src/crosschain_solver/service.rs) are JSON. A field of type `[u8; N]` is an array of N byte values. Fields ending in `_hex` are unprefixed hex. Paths are relative to the working directory. Use a private configuration and state directory. The payer file is a Solana key in the node's format. Use a dedicated signing RPC with a funded solver account, a spending limit and permission to send only to the intended contracts. The client requests type-2 transactions with an empty access list.
+
+| Configuration | What to supply |
+|---|---|
+| `network`, `payer_key`, `genesis` | The network manifest, local payer key path and Solana genesis hash. The LiteSVM rehearsal uses the vault namespace for genesis. Use a vault that implements instruction 67. |
+| `chains`, `relayer`, `chain_id` | Independent trust pins and sources in the node's [chain](../../panzk/crates/solana-squared-node/src/chains.rs) and [relayer](../../panzk/crates/solana-squared-node/src/chain_relayer.rs) formats, and the EVM chain to trade on. Configure Ethereum's committee, fork schedule and Beacon and execution endpoints. For rollups include parent chain 1, list the rollup IDs in `chains.rollups`, and provide their execution endpoints. Base (8453) uses OP Stack. Robinhood (4663) uses Orbit. A block checkpoint alone covers that block and its ancestry. |
+| `signer_rpc`, `payee` | Operator-controlled EVM signer endpoint supporting `eth_sendTransaction`, `eth_call` and historical `eth_getProof`, and its account address. |
+| `escrow`, `gate`, `verifier`, `delivery` | Each has `address` and `code_hash` of the expected runtime. Verify deployment parameters and pins independently. `evm-crosschain-deploy emit DIR` supplies the native contracts, `records.wprg` and the records key digest. |
+| `records_wprg`, `vk_digest`, `token` | Path to the circuit, trusted digest and token address. All-zero token selects native ETH. For a token, deploy [TokenOrderEscrow](../../dreggference/evm/src/CrosschainOrders.sol) with the intended asset and gate. Its domain includes both contracts and the token. Use only exact-transfer assets. |
+| `max_debit_lamports`, `max_landing_fee`, `extra_lamports` | Per-order debit cap, landing fee ceiling and allowance for Solana fees and rent in lamports. |
+| `buy_per_sol`, `sell_per_sol`, `min_spread`, `extra_cost`, `max_fee_per_gas` | Local prices per SOL, minimum spread and additional costs in asset base units. Gas ceiling is always wei per gas. For token orders include the gas budget converted to token units in `extra_cost`. |
+| `orders`, `state` | Separate directories for requests and private restart data. Keep the same payer, route and state across restarts. Only one process may hold the state lock. |
+
+Publish requests by atomically renaming a complete file into `orders` with a `.json` extension. Keep the request available until its payment is final.
+
+* **Fill** (`kind = "fill"`). Supply `order_data_hex` from `Plan::order_data`, the `PaidNote` opening, and the `ShieldedRecordWire` discovery record. For a named invoice the payer first checks the signed request and directory. The solver needs neither the handle nor a spending key. The escrow transaction alone omits the invoice opening. The daemon watches the order's storage slot and checks the contract code and funding proof against the independently followed block. After the vault deposit reaches the ledger it submits `LandNote`.
+* **Reimburse**. Add `batch` to the fill file with `seq`, `bank_hash`, `anchor`, `index` and sixteen `siblings` from the leaf up. The authority must register the anchor. The solver reconstructs the root from its own vault record, proves the statement, submits `stageFront` and `admitBatch`, opens the leaf and settles. The solver cannot register anchors.
+* **Cash out** (`kind = "cashout"`). After receiving the note, the wallet authorizes a `ShieldedExit`. Supply `to`, `lamports`, `fee`, `spend_wire_hex`, `change` and any required `admission_hex`. The solver relays the proof and claims the exit from the settled batch. The holder keeps the spending key.
+* **Deliver** (`kind = "deliver"`). Supply a fresh 32-byte `nonce`, EVM `recipient`, input `lamports` and output `amount`. Take the unique Solana address from the corresponding `.quote` file. Send SOL to it once or use it as the wallet's cashout destination. For tokens the solver must approve `OrderDelivery`. After the EVM payment, the solver waits for a finalized storage proof of its receipt before collecting the SOL. The solver controls the deposit key. This direction requires trust in the solver to pay after receiving SOL and has no on-chain timeout or refund.
+
+**Solana finality.** By default the operator trusts the Solana endpoint's finalized account reads. To require account proofs too, build with `--features slot-receipts` and pass `--slot-receipts checkpoint.json`. Supply `genesis`, `capture_root`, `first_slot`, `carrier` and `directory`. Use an independently held checkpoint with the capture's parent bank, blockhash and voter set. Place consecutive Standard128 `slot-N.slotrcp2` files from `slot-receipt stream` in that directory. Name each account opening `<lowercase hex public key>.acctproof`. A gate batch in this mode uses the proof slot as its sequence and the same bank hash. Keep the stream for replay on restart. The solver checks its own view. It does not extend the market ledger's configured Solana checkpoints.
 
 ## What the proofs about Ethereum say
 
