@@ -173,3 +173,21 @@ fn only_the_provider_is_sent_its_key() {
     assert!(provider_key("http://devnet.helius-rpc.com").unwrap_err().contains("https alone"));
     assert!(is_local("http://127.0.0.1:8899/") && is_local("http://[::1]:1") && !is_local("https://api.devnet.solana.com") && !is_local("http://127.0.0.1@example.org"));
 }
+
+/// A number that a program fails with is said in words too, and no two kinds of refusal share one.
+#[test]
+fn a_refusal_says_what_its_number_stands_for() {
+    let ran = explained("transaction 5h: {\"InstructionError\":[2,{\"Custom\":301}]}".into());
+    assert!(ran.starts_with("transaction 5h: ") && ran.ends_with("(a claim that the batch leaves: Shape)"), "{ran}");
+    let tried = explained("sendTransaction: Error processing Instruction 0: custom program error: 0x4 (-32002)".into());
+    assert!(tried.ends_with("(not all of it is written)"), "{tried}");
+    for other in ["transaction 5h: {\"InstructionError\":[0,\"InvalidAccountData\"]}", "a line that was cut", "{\"Custom\":99999}"] {
+        assert_eq!(explained(other.into()), other);
+    }
+    let all: Vec<String> = (0..1_000).filter_map(meaning).collect();
+    let alike = all.iter().filter(|m| *m == "a proof that does not check").count();
+    assert_eq!(all.iter().collect::<std::collections::BTreeSet<_>>().len(), all.len() - alike + 1);
+    // As many as the programs have, one after another from the first.
+    let from = |first: u32| (first..).take_while(|c| meaning(*c).is_some()).count();
+    assert_eq!([200, 300, 330, 360].map(from), [9, 15, 5, 12]);
+}

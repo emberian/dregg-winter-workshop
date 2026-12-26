@@ -2165,6 +2165,45 @@ fn ran_and_failed(e: &str) -> bool {
     ["(-32002)", "(-32003)", "(-32602)"].iter().any(|code| e.ends_with(code)) && !not_seen(e)
 }
 
+/// What a number that the vault's or the verifier's program fails with stands for. Each kind of refusal has numbers of its own.
+fn meaning(code: u32) -> Option<String> {
+    use dsig_solana_wire::{claim_run::Refused as Claim, note_out::Refused as Note};
+    use crossing::Unfit;
+    use machine::Refused as Check;
+    macro_rules! named {
+        ($what:literal, $($of:path),*) => { [$($of),*].into_iter().find(|e| *e as u32 == code).map(|e| format!(concat!($what, ": {:?}"), e)) };
+    }
+    let slab = [
+        (wire::ERR_INVALID_VK, "a key that is none"), (wire::ERR_FROZEN, "it is sealed, or being checked, and takes nothing more"), (wire::ERR_NOT_FROZEN, "it is not sealed yet"),
+        (wire::ERR_INCOMPLETE_UPLOAD, "not all of it is written"), (wire::ERR_PROOF_FORMAT, "a proof that does not read"), (wire::ERR_PUBLIC_IO_MISMATCH, "a proof of another statement"),
+        (wire::ERR_NOT_VERIFIED, "a proof whose check is not done"), (wire::ERR_VK_MISMATCH, "a proof under another key"), (wire::ERR_TIER_DOWNGRADE, "a proof of a lower tier"),
+    ];
+    named!("the check of the batch's proof", Check::State, Check::Length, Check::Program, Check::Grinding, Check::Root, Check::Final, Check::Key, Check::Flows, Check::Claims)
+        .or_else(|| {
+            named!(
+                "a claim that the batch leaves", Claim::State, Claim::Shape, Claim::Signature, Claim::Chain, Claim::Program, Claim::Message, Claim::Account, Claim::Amount, Claim::Fault, Claim::Memory, Claim::Syscall,
+                Claim::Rule, Claim::Numeral, Claim::Runs, Claim::Floor
+            )
+        })
+        .or_else(|| named!("a token account that does not cross", Unfit::Extended, Unfit::Frozen, Unfit::Native, Unfit::Delegated, Unfit::Closable))
+        .or_else(|| {
+            named!(
+                "a note that does not leave", Note::Shape, Note::Account, Note::Key, Note::State, Note::Anchor, Note::Block, Note::Spent, Note::Amount, Note::Order, Note::Receipt, Note::Twice, Note::Ledger
+            )
+        })
+        .or_else(|| slab.iter().find(|s| s.0 == code).map(|s| s.1.into()))
+        .or_else(|| (wire::ERR_OUTER_SUMCHECK..wire::ERR_NOT_VERIFIED).contains(&code).then(|| "a proof that does not check".into()))
+}
+
+/// Solana's reason `e`, and what its number stands for: `{"Custom":301}` where a transaction ran, and `custom program error: 0x12d` where it was tried before.
+fn explained(e: String) -> String {
+    let digits = |from: &str, radix| e.split_once(from).and_then(|(_, r)| u32::from_str_radix(&r[..r.find(|c: char| !c.is_digit(radix)).unwrap_or(r.len())], radix).ok());
+    match digits("\"Custom\":", 10).or_else(|| digits("custom program error: 0x", 16)).and_then(meaning) {
+        Some(m) => format!("{e} ({m})"),
+        None => e,
+    }
+}
+
 pub(crate) fn landed_before(e: &str) -> bool {
     e.contains("AlreadyProcessed") || e.contains("already been processed")
 }
@@ -2280,7 +2319,7 @@ impl HttpRpc {
                     let confirmed = matches!(s["confirmationStatus"].as_str(), Some("confirmed" | "finalized"));
                     let watched = until.is_some() || *i == last;
                     if watched && confirmed && !s["err"].is_null() {
-                        return Err(Unlanded::Refused(format!("transaction {}: {}", signatures[*i], s["err"])));
+                        return Err(Unlanded::Refused(explained(format!("transaction {}: {}", signatures[*i], s["err"]))));
                     }
                     if s.is_null() {
                         unseen.push(*i);
@@ -2429,7 +2468,7 @@ impl L1Rpc for HttpRpc {
             Ok(_) => {}
             // It landed when it was sent before, and its reply was lost.
             Err(e) if landed_before(&e) => {}
-            Err(e) => return Err(if ran_and_failed(&e) { Unlanded::Refused(e) } else { Unlanded::Unanswered(e) }),
+            Err(e) => return Err(if ran_and_failed(&e) { Unlanded::Refused(explained(e)) } else { Unlanded::Unanswered(e) }),
         }
         let signature = [signature];
         self.confirm(&signature, Some((&[body], tx.message.recent_blockhash())), Some(Until::Confirmed))?;
