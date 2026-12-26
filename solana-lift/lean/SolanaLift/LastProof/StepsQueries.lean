@@ -1075,16 +1075,6 @@ theorem plans_query_shape (p : Plan) (hp : p ∈ plans) (i : Nat) (hi : i < p.ro
 
 /-! ## Disjoint regions of a round -/
 
-structure RoundData where
-  plan : Plan
-  idx : Nat
-  cap : Nat
-  start : Nat
-  final : Nat
-  w : Places
-  snd : Option Second
-  initial : Bytes
-
 namespace RoundData
 
 abbrev r (q : RoundData) := q.plan.rounds[q.idx]!
@@ -1092,7 +1082,6 @@ abbrev pos (q : RoundData) (j : Nat) := placeOf q.plan q.idx q.initial (numOf q.
 abbrev addr (q : RoundData) (j : Nat) := rowAt q.plan q.idx q.start j
 abbrev key (q : RoundData) (j : Nat) := keyOf q.plan q.idx q.start q.initial j
 abbrev len (q : RoundData) := q.plan.rowBytes q.idx
-abbrev pre (q : RoundData) := QueriesPre q.plan q.idx q.cap q.start q.final q.w q.snd q.initial
 abbrev post (q : RoundData) (M : Bytes) := QueriesPost q.plan q.idx q.cap q.start q.final q.w q.snd q.initial M
 abbrev pt (q : RoundData) (j : Nat) := rootPowN q.initial q.r.D (q.pos j)
 abbrev valAt (q : RoundData) (j : Nat) := q.w.values + 24 * j
@@ -1251,10 +1240,18 @@ theorem Stable.read (h : q.Stable M) (a : q.Setup) {x n : Nat}
   · exact within_apart (.inr (by unfold pool; omega)) hb (by decide) hz hp
   · exact within_apart (sep r hr) hb (Nat.le_trans (a.fits r hr).2 (by decide)) hz hz'
 
+/-- Every input region starts after all query rooms, including the fixed
+tree's nodes if present. -/
+theorem Setup.separate_input (a : q.Setup) {x : Nat} (hx : input ≤ x) (n : Nat) :
+    q.separate x n :=
+  fun r hr => .inr (Nat.le_trans (a.fits r hr).2 hx)
+
+#assert_std_axioms SolanaLift.LastProof.Query.RoundData.Setup.separate_input
+
 theorem Stable.input (h : q.Stable M) (a : q.Setup) {x n : Nat}
     (hx : input ≤ x) (hb : x + n ≤ 2 ^ 64) :
     ∀ z, Within x n z → M z = q.initial z :=
-  h.read a (Nat.le_trans (by decide) hx) hb (fun r hr => .inr (Nat.le_trans (a.fits r hr).2 hx))
+  h.read a (Nat.le_trans (by decide) hx) hb (a.separate_input hx n)
 
 theorem Stable.fixed (h : q.Stable M) (a : q.Setup) {x n : Nat} (hx : x + n ≤ 0x200000000) :
     ∀ z, Within x n z → M z = q.initial z := by

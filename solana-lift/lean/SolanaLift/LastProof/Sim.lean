@@ -1021,6 +1021,43 @@ theorem opened_rows {cap : List (List UInt8)} {b m : Nat} {drawn : List Nat} {ro
     (h : opened node2 cap b m drawn rows aux = some []) : aux.length ≤ m * rows.length := by
   have := opened_len node2 h; simpa using this
 
+namespace Query
+
+/-- The plan, addresses and actual memory at entry to a query function. -/
+structure RoundData where
+  plan : Plan
+  idx : Nat
+  cap : Nat
+  start : Nat
+  final : Nat
+  w : Places
+  snd : Option Second
+  initial : Bytes
+
+abbrev RoundData.pre (q : RoundData) := QueriesPre q.plan q.idx q.cap q.start q.final q.w q.snd q.initial
+
+/-- Transfer the known-read obligations to the actual memory. The frame
+relation supplies the canonical coefficient bytes, the lower bounds that
+exclude the SHA scratch area, the pool cursor and each read-only root word. -/
+theorem RoundData.pre_of_known {E : Env} {I M : Bytes} {σ : VSt}
+    (f i cap at_ final : Nat) (w : Places) (second : Option Second) (R : Rep I M σ)
+    (ok : (Step.val1 E I (.queries f i cap at_ final w second) σ).ok) :
+    (RoundData.mk E.p i cap at_ final w second M).pre := by
+  change QueriesPre E.p i cap at_ final w second M
+  have nd : QueriesNeed E.p i cap at_ final w second I σ := ok.2
+  generalize E.p = p at nd ⊢
+  obtain ⟨ht1, ht, hD1, hD, hap, hmine, htab, hfin, hat, hcap, hpool, hat2, hcap2, hpool2, hroots, hsec, shape⟩ := nd
+  exact ⟨ht1, ht, hD1, hD, hap, hmine,
+    fun b hb => ⟨(R.has (htab b hb).1).2.2.1, (R.has (htab b hb).1).2.2.2, (R.has (htab b hb).1).1, (htab b hb).2⟩,
+    fun hl j hj => ⟨(R.has (hfin hl j hj).1).2.2.1, (R.has (hfin hl j hj).1).2.2.2, (R.has (hfin hl j hj).1).1, (hfin hl j hj).2⟩,
+    hat, hcap, by rw [R.pool]; exact hpool, hat2, hcap2, by rw [R.pool]; exact hpool2,
+    fun j hj => by
+      rw [get64_bytes fun k hk => R.fixed _ (.inl (by rw [adr_toNat_add (by omega)]; omega))]; exact hroots j hj, hsec, shape⟩
+
+end Query
+
+#assert_std_axioms SolanaLift.LastProof.Query.RoundData.pre_of_known
+
 theorem sim_queries {E : Env} {I M M' : Bytes} {σ : VSt} (f i cap at_ final : Nat) (w : Places) (second : Option Second)
     (h : Step.Holds E (.queries f i cap at_ final w second) M M') (R : Rep I M σ) (F : σ.facts)
     (ok : (Step.val1 E I (.queries f i cap at_ final w second) σ).ok) :
@@ -1029,17 +1066,13 @@ theorem sim_queries {E : Env} {I M M' : Bytes} {σ : VSt} (f i cap at_ final : N
   show Rep I M' (queriesVal E.p i cap at_ final w second I σ) ∧ (queriesVal E.p i cap at_ final w second I σ).facts
   have nd : QueriesNeed E.p i cap at_ final w second I σ := ok.2
   have h' : QueriesPre E.p i cap at_ final w second M → QueriesPost E.p i cap at_ final w second M M' := h
-  generalize E.p = p at h' nd ⊢
+  have pre : QueriesPre E.p i cap at_ final w second M :=
+    Query.RoundData.pre_of_known (E := E) f i cap at_ final w second R ok
+  generalize E.p = p at h' nd pre ⊢
   obtain ⟨ht1, ht, hD1, hD, hap, hmine, htab, hfin, hat, hcap, hpool, hat2, hcap2, hpool2, hroots, hsec, shape⟩ := nd
   have hk26 := shape.width
   have hcm := shape.depth
   have hsecI := shape.fixed
-  have pre : QueriesPre p i cap at_ final w second M := ⟨ht1, ht, hD1, hD, hap, hmine,
-    fun b hb => ⟨(R.has (htab b hb).1).2.2.1, (R.has (htab b hb).1).2.2.2, (R.has (htab b hb).1).1, (htab b hb).2⟩,
-    fun hl j hj => ⟨(R.has (hfin hl j hj).1).2.2.1, (R.has (hfin hl j hj).1).2.2.2, (R.has (hfin hl j hj).1).1, (hfin hl j hj).2⟩,
-    hat, hcap, by rw [R.pool]; exact hpool, hat2, hcap2, by rw [R.pool]; exact hpool2,
-    fun j hj => by
-      rw [get64_bytes fun k hk => R.fixed _ (.inl (by rw [adr_toNat_add (by omega)]; omega))]; exact hroots j hj, hsec, shape⟩
   obtain ⟨hnum, hkey, hdig, hmerk, hval, hkeep⟩ := h' pre
   have hfit : ∀ q, q < (p.rounds[i]!).t → rowAt p i at_ q + p.rowBytes i + p.pathBytes i ≤ at_ + 2 ^ 40 :=
     fun q hq => rows_fit p i at_ q ht hk26 hD hq
