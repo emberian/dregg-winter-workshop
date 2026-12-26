@@ -1602,7 +1602,7 @@ def can_move(req, host):
     """What another machine can answer. A desktop: a question of cargo's with a modest cap (a limit given out of caution is cut to half an hour
     there). A server of our own: every question on this repository but one for a GPU, and of the scripts those that only call cargo and Lake,
     because another may read what is on hbox alone, as may one that names a toolchain."""
-    if req["repo"] or req["at"] or req["mem"] > THERE[host].get("mem", 16):
+    if req["repo"] or req["at"] and not ours(host) or req["mem"] > THERE[host].get("mem", 16):
         return False
     if not ours(host):
         return req["do"] in ("cargo", "test")
