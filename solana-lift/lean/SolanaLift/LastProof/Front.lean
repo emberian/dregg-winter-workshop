@@ -1,4 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
+import Dsig.LastProof.Opens
+import Dsig.Tooth
 import SolanaLift.LastProof.Machine
 import SolanaLift.LastProof.RowsSpec
 import SolanaLift.LastProof.HashSpec
@@ -128,6 +130,27 @@ def Opened (p : Plan) (name : List UInt64) (I : Bytes) (T : Nat → Ext) : Prop 
   combine c.gamma (valuesH p.nch (pubOf (stmtOf I)) p.cols c (sent p name I)) =
     combine c.gamma (truthsH p.k p.nch T p.cols c)
 
+/-- The opening for this verifier input is the weighted sum over precisely
+the table addressed by this plan, using the challenges drawn from its bytes. -/
+theorem opened_of_weighted (p : Plan) (hp : Layout p) (name : List UInt64) (I : Bytes) (T : Nat → Ext)
+    (hc : ∀ D R, p.cols = some (D, R) → D + 64 ≤ 2 ^ p.k ∧ R + 64 ≤ 2 ^ p.k)
+    (eq : let c := coins p name I
+          Dsig.LastProof.wsum (Dsig.LastProof.weightH p.k p.nch p.cols c) T (2 ^ (11 + p.k)) =
+            combine c.gamma (valuesH p.nch (pubOf (stmtOf I)) p.cols c (sent p name I))) :
+    Opened p name I T :=
+  (Dsig.LastProof.opened_iff (pub := pubOf (stmtOf I)) (sent p name I) (fits p hp name I hc) T).mpr eq.symm
+
+/-- Changing the opened table so that its weighted sum changes invalidates the same opening. -/
+#tooth changed_weighted_sum : ∀ (p : Plan) (name : List UInt64) (I : Bytes) (T U : Nat → Ext),
+    Layout p → (∀ D R, p.cols = some (D, R) → D + 64 ≤ 2 ^ p.k ∧ R + 64 ≤ 2 ^ p.k) →
+    Opened p name I T →
+    (let w := Dsig.LastProof.weightH p.k p.nch p.cols (coins p name I)
+     Dsig.LastProof.wsum w T (2 ^ (11 + p.k)) ≠ Dsig.LastProof.wsum w U (2 ^ (11 + p.k))) →
+    ¬ Opened p name I U := by
+  intro p name I T U hp hc original changed other
+  have eq := Dsig.LastProof.opened_iff (pub := pubOf (stmtOf I)) (sent p name I) (fits p hp name I hc)
+  exact changed (((eq T).mp original).symm.trans ((eq U).mp other))
+
 set_option maxHeartbeats 800000 in
 set_option maxRecDepth 4000 in
 /-- Running the five sections in order supplies every field except the opening. -/
@@ -223,3 +246,4 @@ theorem accepts (p : Plan) (hp : Layout p) (cap : ByteArray) (I : Bytes) (T : Na
 end SolanaLift.LastProof.Front
 
 #assert_std_axioms SolanaLift.LastProof.Front.accepts SolanaLift.LastProof.Front.fits
+  SolanaLift.LastProof.Front.opened_of_weighted SolanaLift.LastProof.Front.changed_weighted_sum
