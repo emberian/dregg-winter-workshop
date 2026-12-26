@@ -16,6 +16,7 @@
 //! the message and the accounts, and runs it. An entry of the queue that cannot be taken in goes back to who sent it, and that it cannot is a claim
 //! like the others ([`stuck`](panzk_zkvm::solana_squared::step::stuck)): who makes a batch does not choose which those are.
 
+mod flow_orders;
 mod note_log;
 pub use note_log::NoteLog;
 
@@ -244,7 +245,7 @@ pub struct Env {
     /// Signs the faucet's payments ([`Draft::item`]).
     pub faucet: Option<SigningKey>,
     /// What this node was given to pay orders of the flow curve by, each by its escrow note. They are the orders in the clear: nothing that leaves the node has one.
-    pub(crate) flow_caps: BTreeMap<Hash, (KeeperFillCap, u64)>,
+    pub(crate) flow_caps: flow_orders::Caps,
     /// What is noted of the checks of the batch that is being made.
     checks: RefCell<Checks>,
     /// What the node's proofs draw their randomness from: the operating system's, drawn when this was made. Nobody else has it, whichever keys the node has or has not.
@@ -347,7 +348,7 @@ impl Env {
                 _ => None,
             },
             faucet: None,
-            flow_caps: BTreeMap::new(),
+            flow_caps: flow_orders::Caps::default(),
             checks: RefCell::default(),
             entropy: panzk_zkvm::fresh_zk_seed(b"solana-squared/node-entropy/v1", [0; 32]).map_err(|e| format!("the system's randomness: {e}"))?,
             floors: floors.unwrap_or_else(statements_dir),
@@ -379,8 +380,7 @@ impl Env {
             *keeper_cap_hex = None;
         }
         if let Some((cm, cap, until)) = res? {
-            self.flow_caps.retain(|_, c| c.1 >= slot);
-            self.flow_caps.insert(cm, (cap, until));
+            self.flow_caps.keep(slot, cm, cap, until);
         }
         Ok(())
     }
@@ -1865,7 +1865,7 @@ pub const MOST_ITEMS: usize = 16 << 20;
 pub struct Draft {
     w: Work,
     deposits: Vec<Deposit>,
-    swaps: Vec<FlowSwap>,
+    swaps: flow_orders::Orders<FlowSwap>,
     /// How this draft paid the orders of the flow curve, where it was not told ([`PublicPart::flow_paid_hex`]).
     flow_paid: Option<Vec<u8>>,
     offered_tickets: BTreeSet<(u32, u32)>,
@@ -2123,10 +2123,16 @@ impl Work {
         if let Some((d, e)) = self.state.doors.as_mut().zip(env.doors.as_ref()) {
             self.book.notes(d, e, from as u64, made, clean);
         }
+        // A record counts where its commitment is a note that this leg made, and is of the first of them that is that note.
+        let mut first = BTreeMap::new();
+        if !records.is_empty() {
+            for (i, l) in made.iter().enumerate() {
+                first.entry(*l).or_insert(i);
+            }
+        }
         for mut r in records {
-            // A record counts where its commitment is a note that this leg made.
             let of = decode_hex_exact::<32>("commitment_hex", &r.commitment_hex).ok();
-            if let Some(i) = of.and_then(|c| made.iter().position(|l| *l == c)) {
+            if let Some(i) = of.and_then(|c| first.get(&c)) {
                 r.leaf_index = (from + i) as u64;
                 self.state.records.pool.push(r);
             }
@@ -3330,7 +3336,7 @@ impl Draft {
         Ok(Draft {
             w,
             deposits,
-            swaps: vec![],
+            swaps: flow_orders::Orders::new(),
             flow_paid: None,
             offered_tickets: BTreeSet::new(),
             spent_ggm_serials: BTreeSet::new(),
@@ -3452,9 +3458,7 @@ impl Draft {
             env.takes()?;
         }
         if let Some((cm, cap, until)) = cap {
-            let slot = self.w.slot();
-            env.flow_caps.retain(|_, c| c.1 >= slot);
-            env.flow_caps.insert(cm, (cap, until));
+            env.flow_caps.keep(self.w.slot(), cm, cap, until);
         }
         self.take_in(step, item);
         self.bytes += size;
@@ -3525,13 +3529,13 @@ impl Draft {
                 let back = match a {
                     MempoolAction::ShieldedExit { spend_wire_hex: x, .. } | MempoolAction::ShieldedRenew { spend_wire_hex: x, .. } => {
                         let nfs = Spend::from_bytes(&unhex("a spend", x)?).ok_or("not a spend")?.nullifiers;
-                        self.swaps.iter().position(|s| s.spend.nullifiers.iter().any(|n| nfs.contains(n)))
+                        self.swaps.spending(&nfs)
                     }
                     MempoolAction::ShieldedConsolidate { consolidation_wire_hex: x, .. } => {
                         let nfs = Consolidation::from_bytes(&unhex("a consolidation", x)?)
                             .ok_or("not a consolidation")?
                             .active_nullifiers();
-                        self.swaps.iter().position(|s| s.spend.nullifiers.iter().any(|n| nfs.contains(n)))
+                        self.swaps.spending(&nfs)
                     }
                     _ => None,
                 };
@@ -3544,7 +3548,7 @@ impl Draft {
     fn take_in(&mut self, step: Step, item: PublicItem) {
         let told = match step {
             Step::FlowSwap(s) => {
-                self.swaps.push(s);
+                self.swaps.push(s.spend.nullifiers, s);
                 Ok(Value::Null)
             }
             Step::GgEnvelope(pkt) => {
@@ -3605,7 +3609,7 @@ impl Draft {
 
     /// Take the flow swap at `at` out of the batch and tell who waits for it `why`. Its note is not spent.
     fn drop_swap(&mut self, at: usize, why: &str) {
-        let s = self.swaps.remove(at);
+        let s = self.swaps.take(at);
         if let Some(idx) = s.item
             && let Some(slot) = self.results.get_mut(idx)
         {
@@ -3676,7 +3680,7 @@ impl Draft {
         env.takes()?;
         let limit = notes.key.slots() * 64;
         // Replacing an earlier flow order on the same note requires a strictly later expiry slot.
-        if let Some(at) = self.swaps.iter().position(|s| s.spend.nullifiers.iter().any(|n| spend.nullifiers.contains(n))) {
+        if let Some(at) = self.swaps.spending(&spend.nullifiers) {
             if self.swaps[at].until >= *until {
                 return Err("another intent of this note is in the batch: one that replaces it is good for longer".into());
             }
@@ -3933,9 +3937,11 @@ impl Draft {
                 notes.anchors().contains(&s.spend.anchor)
                     && s.spend.nullifiers.iter().all(|n| !self.w.is_spent(n))
             };
-            let bad: Vec<usize> = (0..self.swaps.len()).rev().filter(|i| !good(&self.swaps[*i])).collect();
+            let bad: Vec<usize> = self.swaps.places().filter(|i| !good(&self.swaps[*i])).collect();
             bad.into_iter()
                 .for_each(|i| self.drop_swap(i, "the account no longer keeps the root of this intent: your note is not spent"));
+            // No order comes or goes after this: each is at its number among those that are left.
+            self.swaps.close();
         }
 
         // The orders of which the seats opened the sum, where all of them are still good, and what it is. The others wait.
@@ -4640,6 +4646,7 @@ mod tests {
     mod child_tests;
     mod naming;
     mod doors_tests;
+    mod flow_orders_tests;
     mod work_parity;
     use crate::cli::{KeygenOptions, generate_cluster_configs};
     use crate::config::load_ed25519_signing_key;
