@@ -17,9 +17,11 @@ fn seen(n: &Net) -> Value {
 fn one_command_starts_four_producers() {
     let dir = tempfile::Builder::new().prefix("solana-squared-net-").tempdir().unwrap();
     let binary = env!("CARGO_BIN_EXE_solana-squared");
+    // Keep these CLI networks above the other localnets and below Linux's ephemeral ports.
+    let base_port = super::block(32_000, 8, 96, &["127.0.0.1"]);
     let begun = Instant::now();
     let done = Command::new(binary)
-        .args(["localnet", "up", "--profile", "samasika", "--provers", "1", "--no-agent", "--base-port", &free_ports().to_string()])
+        .args(["localnet", "up", "--profile", "samasika", "--provers", "1", "--no-agent", "--base-port", &base_port.to_string()])
         .arg("--dir")
         .arg(dir.path())
         .arg("--program")
@@ -29,6 +31,7 @@ fn one_command_starts_four_producers() {
     assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
     println!("the network is up after {:.1?}", begun.elapsed());
     let n = Net::of(LocalnetHandle::open(dir.path()).unwrap(), dir);
+    assert_eq!(n.m().l1_rpc_url, format!("http://127.0.0.1:{base_port}"));
     let all: Vec<&str> = n.of.processes.iter().map(|p| p.name.as_str()).collect();
     assert_eq!(all.iter().filter(|p| p.starts_with("producer-") || **p == "sequencer").count(), 4, "{all:?}");
     // Each has its stake on L1.

@@ -159,9 +159,10 @@ pub fn unready(role: RoleKind, l1: &L1Watch, status: &Value) -> Vec<String> {
     if role == RoleKind::LightClient && status["shows_settled"] == false {
         why.push(format!("{LACKS} the state after batch {}, the last that L1 settled", vault["seq"].as_u64().unwrap_or(0).saturating_sub(1)));
     }
-    // A member that was away signs nothing until it has what was made meanwhile. Whoever starts nodes one after another waits for it, or the next one's absence costs the quorum.
+    // A producer can fall behind while another producer settles batches. A rolling restart also
+    // needs each committee member to catch up before the next one goes down.
     let (next, settled) = (status["certified_seq"].as_u64().map_or(0, |n| n + 1), vault["seq"].as_u64().unwrap_or(0));
-    if role == RoleKind::Committee && next < settled && vault["frozen"] != true {
+    if matches!(role, RoleKind::Committee | RoleKind::Sequencer) && next < settled && vault["frozen"] != true {
         why.push(format!("{LACKS} the batches from {next} on, of which L1 has settled those before {settled}"));
     }
     if role == RoleKind::LightClient && status["notes_whole"] == false {
@@ -268,7 +269,7 @@ mod tests {
         let watch = |patience| L1Watch { begun: Instant::now(), patience, seen: Mutex::default() };
         let (l1, strict) = (watch(Duration::from_secs(60)), watch(Duration::ZERO));
         let status = |frozen: bool, shows: bool, solvent: bool| {
-            json!({ "vault": { "seq": 4, "frozen": frozen, "solvent": solvent, "held_lamports": "1", "owed_lamports": "2" }, "shows_settled": shows })
+            json!({ "vault": { "seq": 4, "frozen": frozen, "solvent": solvent, "held_lamports": "1", "owed_lamports": "2" }, "shows_settled": shows, "certified_seq": 3 })
         };
         let good = status(false, true, true);
         l1.silent("connection refused");
@@ -283,13 +284,16 @@ mod tests {
         assert!(unready(RoleKind::LightClient, &l1, &status(true, true, true)).is_empty(), "a light client serves those who leave");
         assert!(unready(RoleKind::LightClient, &l1, &status(true, false, true))[0].contains("batch 3"));
         assert!(unready(RoleKind::Watchtower, &l1, &status(false, true, false))[0].contains("owes"));
-        let member = |certified: Value| {
-            let mut s = good.clone();
-            s["certified_seq"] = certified;
-            unready(RoleKind::Committee, &l1, &s)
-        };
-        assert!(member(json!(3)).is_empty() && member(json!(9)).is_empty());
-        assert!(member(json!(2))[0].contains("the batches from 3 on") && member(Value::Null)[0].starts_with(LACKS));
+        for role in [RoleKind::Committee, RoleKind::Sequencer] {
+            let readiness = |certified: Value| {
+                let mut s = good.clone();
+                s["certified_seq"] = certified;
+                unready(role, &l1, &s)
+            };
+            assert!(readiness(Value::Null)[0].starts_with(LACKS));
+            assert!(readiness(json!(2))[0].contains("the batches from 3 on"));
+            assert!(readiness(json!(3)).is_empty() && readiness(json!(9)).is_empty());
+        }
         let mut late = status(true, true, true);
         late["notes_whole"] = json!(false);
         assert!(unready(RoleKind::LightClient, &l1, &late)[0].contains("notes"));
