@@ -480,11 +480,33 @@ theorem Ended.booksFor {K Q Nt out r W1 W2 W P Bs rent more slot}
       exact ⟨rfl, fun _ => rfl⟩
 
 set_option maxHeartbeats 1600000 in
-/-- **There is one**: a vault opens, takes five lamports and ends, by three runs of the emitted file, on one chain, for any hash and any first state. `Q` is what the ledger's hash was asked of, for which it is enough that it
-has what these inputs open. -/
-theorem a_vault_ends {out : Assembled} (b : build = .ok out) (K : List UInt8 → Nat → UInt64) (Nt : Native Unit) (cost : UInt32 → VmState → Int64) (enough : Enough out fun t => handlerOf ((chainAt K t).run progK) cost) (Q : Asked)
-    (heard : ∀ (t : UInt64) (W : World) (ns : List Passed) (data : List UInt8), Heard ((chainAt K t).run progK) Q (inputOf W progK ns data)) (r : Dg) : ∃ W1 W2 W P Bs rent more slot, Ended K Q Nt out r W1 W2 W P Bs rent more slot := by
-  obtain ⟨names, life0, host1, serves1, pays1, rents1, full0, funded, allowed, derived, entry, -⟩ :=
+/-- It suffices to budget OPEN on the initial accounts and the precise
+DEPOSIT and FREEZE calls on the accounts returned by their predecessors.
+These entry machines need no budget for any other instruction or slot. -/
+theorem ends_from_transactions {out : Assembled} (b : build = .ok out)
+    (K : List UInt8 → Nat → UInt64) (Nt : Native Unit) (cost : UInt32 → VmState → Int64)
+    (Q : Asked) (heard : ∀ (t : UInt64) (W : World) (ns : List Passed) (data : List UInt8),
+      Heard ((chainAt K t).run progK) Q (inputOf W progK ns data)) (r : Dg)
+    (openRun : ∃ vm k, Entry vm ∧ vm.mem = inputOf firstDay progK
+      (openSlots openerK vaultK bondK) (openTerms r) ∧
+      Affords out.prog (handlerOf ((chainAt K 1).run progK) cost) k vm)
+    (depositRun : ∀ W, Life ((chainAt K 1).run progK) K Q progK (· = vaultK) out
+      [⟨firstDay, W, 1, (chainAt K 1).run progK, inputOf firstDay progK
+        (openSlots openerK vaultK bondK) (openTerms r)⟩] 1 W →
+      Allowed W (depositSlots senderK vaultK entryK) →
+      ∃ vm k, Entry vm ∧ vm.mem = inputOf W progK (depositSlots senderK vaultK entryK)
+        (depositData 5 Dg.zero backK) ∧
+        Affords out.prog (handlerOf ((chainAt K 2).run progK) cost) k vm)
+    (freezeRun : ∀ W1 W, Life ((chainAt K 1).run progK) K Q progK (· = vaultK) out
+      [⟨W1, W, 2, (chainAt K 2).run progK, inputOf W1 progK
+          (depositSlots senderK vaultK entryK) (depositData 5 Dg.zero backK)⟩,
+        ⟨firstDay, W1, 1, (chainAt K 1).run progK, inputOf firstDay progK
+          (openSlots openerK vaultK bondK) (openTerms r)⟩] 2 W →
+      Allowed W (freezeSlots vaultK) →
+      ∃ vm k, Entry vm ∧ vm.mem = inputOf W progK (freezeSlots vaultK) freezeData ∧
+        Affords out.prog (handlerOf ((chainAt K 4).run progK) cost) k vm) :
+    ∃ W1 W2 W P Bs rent more slot, Ended K Q Nt out r W1 W2 W P Bs rent more slot := by
+  obtain ⟨names, life0, host1, serves1, pays1, rents1, full0, funded, -, derived, entry, -⟩ :=
     first_day K Q out cost
   have st0 : Stands ((chainAt K 1).run progK) (WasTold K) K Q Nt progK (· = vaultK) ([] : List Past_).length 0 firstDay :=
     ⟨fun k => ⟨(firstDay_full k).flat, (firstDay_full k).low.1, (firstDay_full k).low.2⟩, fun k iv => absurd iv.own (firstDay_none k), fun V iv => absurd iv.own (firstDay_none V), fun _ _ _ _ _ _ a => firstDay_free a, fun k o => absurd o (firstDay_none k),
@@ -499,7 +521,7 @@ theorem a_vault_ends {out : Assembled} (b : build = .ok out) (K : List UInt8 →
   have ne7 : ∀ {k : Dg}, k.c ≠ 7 → k ≠ vaultK := fun h e => h (by rw [e]; rfl)
   -- The vault opens, in slot 1.
   have nv : vaultK ≠ bondK := (ne7 (by decide)).symm
-  obtain ⟨vm1, k1, en1, hm1, pay1⟩ := enough 1 firstDay (openSlots openerK vaultK bondK) (openTerms r) Life.opOpen allowed (by decide) (Nat.le_of_eq (openTerms_length r)) (by decide) rfl
+  obtain ⟨vm1, k1, en1, hm1, pay1⟩ := openRun
   obtain ⟨W1, P1, rent1, more1, life1, st1, iv1, bk1, since1, early1, ⟨window, gap, eP⟩, same1, ⟨a1, a2, a3, a4, a5⟩, fullV1, others1⟩ := anyone_opens b names (Nt := Nt) life0 st0 (Nat.zero_le _) host1 serves1 pays1 rents1 cheap
     (who := openerK) (V := vaultK) (bond := bondK) (data := openTerms r) rfl (fun U hU t n a => by
       have := at_is a; rw [vaultK_is] at this
@@ -524,8 +546,8 @@ theorem a_vault_ends {out : Assembled} (b : build = .ok out) (K : List UInt8 →
     omega
   -- Five lamports go in, in slot 2.
   have ns2 : (senderK ≠ vaultK) := ne7 (by decide)
-  obtain ⟨vm2, k2, en2, hm2, pay2⟩ := enough 2 W1 (depositSlots senderK vaultK entryK) (depositData 5 Dg.zero backK) Life.opDeposit (four_allowed ns2 (by decide +kernel) (by decide) e6.symm (ne7 (by decide)).symm (by decide +kernel)
-    (wS ▸ firstDay_full _) fullV1 (wE ▸ firstDay_full _) fz) (by decide) (by rw [depositData_length]; decide) (by decide) rfl
+  obtain ⟨vm2, k2, en2, hm2, pay2⟩ := depositRun W1 life1 (four_allowed ns2 (by decide +kernel) (by decide) e6.symm (ne7 (by decide)).symm (by decide +kernel)
+    (wS ▸ firstDay_full _) fullV1 (wE ▸ firstDay_full _) fz)
   obtain ⟨W2, P2, Bs2, rent2, life2, st2, iv2, bk2, eP2, ⟨s2, le2, since2, early2⟩, own2, kind2, paid2, same2, fullV2, fullE2, fullS2, ⟨b1, b2, b3, b4, b5⟩, ⟨c1, c2, c3, c4, c5⟩, ⟨d1, d2, d3⟩, fullZ2, lamZ2⟩ :=
     anyone_deposits b names (Nt := Nt) life1 st1 (by show 1 < _; decide) (by decide) (by decide) (host 2) run_serves run_pays run_rents cheap iv1 (Nat.le_refl _) since1 early1 bk1 rfl
       (who := senderK) (E := entryK) (to := Dg.zero) (back := backK) (n := 5) (by decide) (by show 0 + 5 < _; decide) entry (by rw [wE]; exact ⟨(firstDay_plain (by decide +kernel)).1, (firstDay_plain (by decide +kernel)).2.1⟩)
@@ -546,7 +568,7 @@ theorem a_vault_ends {out : Assembled} (b : build = .ok out) (K : List UInt8 →
           cases l1.symm.trans hz; omega) (heard 2 _ _ _) en2 hm2 pay2
   subst eP2
   -- Nobody settles, and in slot 4 somebody ends it.
-  obtain ⟨vm3, k3, en3, hm3, pay3⟩ := enough 4 W2 (freezeSlots vaultK) freezeData Life.opFreeze ⟨by show 1 ≤ 32; decide, fun i j x _ _ _ _ p q => by
+  obtain ⟨vm3, k3, en3, hm3, pay3⟩ := freezeRun W1 W2 life2 ⟨by show 1 ≤ 32; decide, fun i j x _ _ _ _ p q => by
     cases i with
     | zero => cases j with
       | zero => rfl
@@ -554,7 +576,7 @@ theorem a_vault_ends {out : Assembled} (b : build = .ok out) (K : List UInt8 →
     | succ i => simp [freezeSlots] at p, fun i j e => by cases i <;> simp [freezeSlots] at e, fun i x s w e => by
     cases i with
     | zero => cases e; exact fullV2
-    | succ i => simp [freezeSlots] at e⟩ (by show 1 ≤ 4; decide) (by decide) (by decide) rfl
+    | succ i => simp [freezeSlots] at e⟩
   obtain ⟨W3, P3, Bs3, rent3, life3, st3, bk3, eP3, ⟨s3, le3, since3, early3⟩, same3, fullV3, iv3, lam3⟩ := anyone_freezes b names life2 st2 (by show 2 < _; decide) (by decide) (by decide) (host 4) run_serves iv2 fullV2 le2 since2 early2 bk2 rfl
     (by show (1 : UInt64).toNat ≠ 0; decide) (by show 1 + (1 : UInt64).toNat + (1 : UInt64).toNat < 4; decide) (heard 4 _ _ _) en3 hm3 pay3
   have xE : W3 entryK = W2 entryK := same3 _ e6
@@ -624,6 +646,19 @@ theorem a_vault_ends {out : Assembled} (b : build = .ok out) (K : List UInt8 →
   rw [untouched h5 h1 h6 h4]
   exact ⟨firstDay_full _, fun z hz => by have := day h6 z hz; omega⟩
 
+/-- **There is one**: a vault opens, takes five lamports and ends, by three runs of the emitted file, on one chain, for any hash and any first state. `Q` is what the ledger's hash was asked of, for which it is enough that it
+has what these inputs open. -/
+theorem a_vault_ends {out : Assembled} (b : build = .ok out) (K : List UInt8 → Nat → UInt64) (Nt : Native Unit) (cost : UInt32 → VmState → Int64) (enough : Enough out fun t => handlerOf ((chainAt K t).run progK) cost) (Q : Asked)
+    (heard : ∀ (t : UInt64) (W : World) (ns : List Passed) (data : List UInt8), Heard ((chainAt K t).run progK) Q (inputOf W progK ns data)) (r : Dg) : ∃ W1 W2 W P Bs rent more slot, Ended K Q Nt out r W1 W2 W P Bs rent more slot := by
+  obtain ⟨-, -, -, -, -, -, -, -, allowed, -⟩ := first_day K Q out cost
+  exact ends_from_transactions b K Nt cost Q heard r
+    (enough 1 firstDay (openSlots openerK vaultK bondK) (openTerms r) Life.opOpen allowed
+      (by decide) (Nat.le_of_eq (openTerms_length r)) (by decide) rfl)
+    (fun W _ a => enough 2 W (depositSlots senderK vaultK entryK) (depositData 5 Dg.zero backK)
+      Life.opDeposit a (by decide) (by rw [depositData_length]; decide) (by decide) rfl)
+    (fun _ W _ a => enough 4 W (freezeSlots vaultK) freezeData Life.opFreeze a
+      (by show 1 ≤ 4; decide) (by decide) (by decide) rfl)
+
 theorem reclaim_slots : reclaimSlots vaultK entryK backK senderK = [.new vaultK false true, .new entryK false true, .new backK false true, .new senderK false true] := by unfold reclaimSlots; rw [ite_eq_right (by decide)]
 theorem reclaim_allowed {W : World} (full : ∀ k, Full (W k)) : Allowed W (reclaimSlots vaultK entryK backK senderK) := by
   have ne7 : ∀ {k : Dg}, k.c ≠ 7 → vaultK ≠ k := fun h e => h (by rw [← e]; rfl)
@@ -642,6 +677,25 @@ def Refunded (K : List UInt8 → Nat → UInt64) (Q : Asked) (out : Assembled)
     (W4 backK).hw aLamports = some y' ∧ y.toNat + 5 ≤ y'.toNat
 
 set_option maxHeartbeats 800000 in
+/-- Only RECLAIM on the accounts actually returned by FREEZE needs a budget. -/
+theorem Ended.reclaim_from_transaction {K Q Nt out r W1 W2 W3 P3 Bs3 rent3 more1 s3}
+    (E : Ended K Q Nt out r W1 W2 W3 P3 Bs3 rent3 more1 s3)
+    (b : build = .ok out) (cost : UInt32 → VmState → Int64)
+    (reclaimRun : ∃ vm k, Entry vm ∧ vm.mem = inputOf W3 progK
+      (reclaimSlots vaultK entryK backK senderK) reclaimData ∧
+      Affords out.prog (handlerOf ((chainAt K 5).run progK) cost) k vm)
+    (heard : Heard ((chainAt K 5).run progK) Q (inputOf W3 progK
+      (reclaimSlots vaultK entryK backK senderK) reclaimData)) :
+    ∃ W4, Refunded K Q out r W1 W2 W3 W4 more1 := by
+  obtain ⟨u1, u2, u3⟩ := E.untaken
+  obtain ⟨le3, since3, early3⟩ := E.since
+  obtain ⟨own, kind, yp, yp1, yp2⟩ := E.record
+  obtain ⟨vm4, k4, en4, hm4, pay4⟩ := reclaimRun
+  obtain ⟨W4, P4, Bs4, rent4, y, y', life4, bk4, hy, hy', le4⟩ := anyone_reclaims b (names_hold K 1) E.life E.stands (by show 3 < _; decide) (by decide) (by decide) (host_at K cost 5) run_serves E.ended le3 since3 early3 E.books E.frozen.1 (i := 0) (n := 5)
+    (to := backK) (E := entryK) (who := senderK) u2 (by rw [u1]; exact Nat.le_refl _) (by rw [u3]; exact List.not_mem_nil) (entryK_at K 1) own (by rw [kind]; decide) ⟨yp1, yp2⟩ ⟨nowhere K 1 (by decide), nowhere K 1 (by decide)⟩
+    (fun x _ => (E.all x).1) (fun x _ => (E.all x).2) heard en4 hm4 pay4
+  exact ⟨W4, life4, ⟨P4, Bs4, rent4, bk4⟩, y, y', by rw [← E.back]; exact hy, hy, hy', le4⟩
+
 theorem Ended.reclaim {K Q Nt out r W1 W2 W3 P3 Bs3 rent3 more1 s3}
     (E : Ended K Q Nt out r W1 W2 W3 P3 Bs3 rent3 more1 s3)
     (b : build = .ok out) (cost : UInt32 → VmState → Int64)
@@ -649,14 +703,10 @@ theorem Ended.reclaim {K Q Nt out r W1 W2 W3 P3 Bs3 rent3 more1 s3}
     (heard : Heard ((chainAt K 5).run progK) Q (inputOf W3 progK
       (reclaimSlots vaultK entryK backK senderK) reclaimData)) :
     ∃ W4, Refunded K Q out r W1 W2 W3 W4 more1 := by
-  obtain ⟨u1, u2, u3⟩ := E.untaken
-  obtain ⟨le3, since3, early3⟩ := E.since
-  obtain ⟨own, kind, yp, yp1, yp2⟩ := E.record
-  obtain ⟨vm4, k4, en4, hm4, pay4⟩ := enough 5 W3 (reclaimSlots vaultK entryK backK senderK) reclaimData Life.opReclaim (reclaim_allowed fun k => (E.all k).1) (by rw [reclaim_slots]; decide) (by decide) (by decide) rfl
-  obtain ⟨W4, P4, Bs4, rent4, y, y', life4, bk4, hy, hy', le4⟩ := anyone_reclaims b (names_hold K 1) E.life E.stands (by show 3 < _; decide) (by decide) (by decide) (host_at K cost 5) run_serves E.ended le3 since3 early3 E.books E.frozen.1 (i := 0) (n := 5)
-    (to := backK) (E := entryK) (who := senderK) u2 (by rw [u1]; exact Nat.le_refl _) (by rw [u3]; exact List.not_mem_nil) (entryK_at K 1) own (by rw [kind]; decide) ⟨yp1, yp2⟩ ⟨nowhere K 1 (by decide), nowhere K 1 (by decide)⟩
-    (fun x _ => (E.all x).1) (fun x _ => (E.all x).2) heard en4 hm4 pay4
-  exact ⟨W4, life4, ⟨P4, Bs4, rent4, bk4⟩, y, y', by rw [← E.back]; exact hy, hy, hy', le4⟩
+  exact E.reclaim_from_transaction b cost
+    (enough 5 W3 (reclaimSlots vaultK entryK backK senderK) reclaimData Life.opReclaim
+      (reclaim_allowed fun k => (E.all k).1) (by rw [reclaim_slots]; decide)
+      (by decide) (by decide) rfl) heard
 
 /-- **And the five lamports go back**: a whole life of a vault, by four runs. So the premises of the theorems over `Life` are met together, and by a world that has a vault. -/
 theorem a_whole_life {out : Assembled} (b : build = .ok out) (K : List UInt8 → Nat → UInt64) (Nt : Native Unit) (cost : UInt32 → VmState → Int64) (enough : Enough out fun t => handlerOf ((chainAt K t).run progK) cost) (Q : Asked)
@@ -676,5 +726,5 @@ theorem a_whole_life {out : Assembled} (b : build = .ok out) (K : List UInt8 →
   cases Option.some.inj (hy'.symm.trans (same.trans hy))
   omega
 
-#assert_std_axioms first_day tooth_unavailable_entry tooth_unpaid_reclaim Ended.booksFor Ended.reclaim a_vault_ends a_whole_life
+#assert_std_axioms first_day tooth_unavailable_entry tooth_unpaid_reclaim Ended.booksFor ends_from_transactions Ended.reclaim_from_transaction Ended.reclaim a_vault_ends a_whole_life
 end SolanaLift.Vault
