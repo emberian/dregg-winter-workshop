@@ -353,6 +353,7 @@ import PanZk.Pool.SwapClearSlabEmit
 import PanZk.Pool.SwapClearBest
 import PanZk.Pool.FlowCurve
 import PanZk.Pool.FlowKeeperSettle
+import PanZk.Pool.FlowSelfSettle
 import PanZk.Pool.NoteLedger
 import PanZk.Pool.Pool5ConsolidateSlabEmit
 import PanZk.Authmesh.UniformBlindVcSlabEmit
