@@ -184,7 +184,7 @@ function network1(vault = h(32)) {
       if (r.accountAt) return at;
       if (r.link) return { address: LINK(r.link.seed), key: h(32) };
       if (r.verifyLight) return { seq: String(net.batches.length - 1), postState: "s", signers: 3, soundnessBits: 80 };
-      if (r.verifyAccount) { const a = net.accounts.get(r.verifyAccount.account.address); return { seq: String(net.batches.length - 1), mine: true, held: null, plain: false, under: h(32), commitment: h(50), nonce: String(a.nonce), lamports: String(a.lamports) }; }
+      if (r.verifyAccount) { const a = net.accounts.get(r.verifyAccount.account.address); return { seq: String(net.batches.length - 1), mine: !a.under, held: null, plain: false, under: a.under ?? h(32), commitment: h(50), nonce: String(a.nonce), lamports: String(a.lamports) }; }
       if (r.verifyBatch) return { seq: reads.shift() };
       if (r.exits) return r.exits.of.exits.flatMap((x, index) => x.to === r.exits.to ? [index] : []);
       if (r.places) return { vault: base58, records: [base58] };
@@ -200,10 +200,10 @@ function network1(vault = h(32)) {
     // The played module says of a batch what the node said it was.
     const ledger = new Ledger(party, new Names(async () => { throw new Error("no names"); })), fetched = globalThis.fetch;
     globalThis.fetch = async (url, init) => { const m = /batch\/(\d+)$/.exec(String(url)); if (m) reads.push(m[1]); return fetched(url, init); };
-    return { ledger, store, made: () => made };
+    return { ledger, store, party, made: () => made };
   };
   /** Do `s`, whose accounts go on by it. */
-  const done = (s, lamports) => { for (const [a, by] of [[s.from, -lamports], [s.to, lamports]]) if (a) { const was = net.accounts.get(a) ?? { nonce: 0, lamports: 0 }; net.accounts.set(a, { nonce: was.nonce + 1, lamports: was.lamports + by }); } return make([s.tx]); };
+  const done = (s, lamports) => { for (const [a, by] of [[s.from, -lamports], [s.to, lamports]]) if (a) { const was = net.accounts.get(a) ?? { nonce: 0, lamports: 0 }; net.accounts.set(a, { ...was, nonce: was.nonce + 1, lamports: was.lamports + by }); } return make([s.tx]); };
   return { net, wallet, make, done, LINK };
 }
 const SEED = "77".repeat(32), ANA = "a1".repeat(32), BEN = "b2".repeat(32);
@@ -298,6 +298,22 @@ test("a payment is signed once more when its last slot is over, and no third tim
   net.takes = a => ({ seq: a.auth_hex === "aa4" ? done(net.signed, 1000) : make([]) });
   await ana.ledger.give(1000n);
   assert.equal(net.accounts.get(ANA).lamports, 1e9 - 1000);
+});
+
+test("an account that has gone on to its next key is the wallet's when the wallet says so, and nobody says no for a wallet that does not answer", async () => {
+  const { net, wallet, done } = network1(), ana = wallet("ana", ANA), asked = [], NEXT = "ab".repeat(32);
+  net.accounts.set(ANA, { nonce: 1030, lamports: 1e9, under: NEXT });
+  net.takes = () => ({ seq: done(net.signed, 1000) });
+  let says = async () => { throw new Error("The wallet is locked."); };
+  ana.party.holdsKey = (key, nonce) => { asked.push([key, nonce]); return says(); };
+  await assert.rejects(ana.ledger.give(1000n), /The wallet is locked/);
+  says = async () => true;
+  assert.equal((await ana.ledger.give(1000n)).status, "done");
+  assert.deepEqual(asked, [[NEXT, "1030"], [NEXT, "1030"]], "asked again after no answer, and once for each key");
+  // Another's key at that address is another's.
+  const ben = wallet("ben", BEN);
+  net.accounts.set(BEN, { nonce: 1, lamports: 1e9, under: "cd".repeat(32) }); ben.party.holdsKey = async () => false;
+  await assert.rejects(ben.ledger.give(1000n), /another key now/);
 });
 
 test("that the wallet did something else elsewhere is no sign that this was done", async () => {

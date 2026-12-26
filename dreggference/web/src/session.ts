@@ -17,7 +17,7 @@ import { type Support, support } from "../wallet-ext/src/passkey";
 import { type SolanaSquaredWallet, approved } from "../wallet-ext/src/provider";
 import { browserKey, sealedIn } from "../wallet-ext/src/vault";
 import type { Network, Store } from "../wallet-ext/src/wallet";
-import { hex } from "../wallet-ext/src/wire";
+import { hex, unhex } from "../wallet-ext/src/wire";
 import { heard } from "./lens";
 import { type Chain, HOME, checker, walletBytes } from "./chain";
 import { plainly, said } from "./format";
@@ -54,7 +54,7 @@ const pinsOf = ({ bridge, vault, chain, instance, solana, programs, sealers }: N
 /** The ledger as anybody reads it. */
 function reader(core: Core, network: Network): Ledger {
   const nobody = async () => { throw new Error("Connect the wallet first."); };
-  return new Ledger({ core, account: undefined, lists: () => ({ get: nobody, set: nobody }), network: async () => network, pins: async () => pinsOf(network), approve: nobody, holdings: nobody, claims: nobody, oneTimeKey: nobody, madeOneTime: nobody, receive: nobody, letters: nobody, pieces: nobody, readsLetters: () => false }, new NamingClient(network));
+  return new Ledger({ core, account: undefined, lists: () => ({ get: nobody, set: nobody }), network: async () => network, pins: async () => pinsOf(network), approve: nobody, holdings: nobody, claims: nobody, oneTimeKey: nobody, holdsKey: nobody, madeOneTime: nobody, receive: nobody, letters: nobody, pieces: nobody, readsLetters: () => false }, new NamingClient(network));
 }
 
 /** Where this page keeps what a wallet did on a network: the network's vault, and the wallet's address. The seeds of its links are in it. */
@@ -91,6 +91,11 @@ function party(wallet: SolanaSquaredWallet, core: Core, network: Network, me: Me
     holdings: async of => shows() ? [...await wallet.features["solanasquared:shielded"].syncedNotes(of)] : [],
     claims: async of => { if (!ours && !shows()) throw new Error("Show your notes on the page Swap first. Your claims are among them."); return [...await wallet.features["solanasquared:shielded"].claims(of)]; },
     oneTimeKey: () => key ??= oneTimeKeyOf(wallet).catch(e => { key = undefined; throw e; }),
+    holdsKey: async (key, nonce) => {
+      const account = wallet.accounts[0];
+      if (!account) throw new Error("The wallet is locked.");
+      return wallet.features["solanasquared:oneTime"].holds(account, unhex(key), nonce);
+    },
     madeOneTime: async () => { const account = wallet.accounts[0]; if (account) await wallet.features["solanasquared:oneTime"].made(account); },
     letters: letters => wallet.features["solanasquared:names"].letters(letters), readsLetters: () => ours || shows(),
     pieces: async pieces => wallet.features["solanasquared:pieces"].held(pieces),

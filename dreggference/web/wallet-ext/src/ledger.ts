@@ -174,6 +174,8 @@ export interface Party {
   claims(of: Record<string, unknown>): Promise<Claim[]>;
   /** What the wallet's account is under on a network that takes one-time keys. */
   oneTimeKey(): Promise<string>;
+  /** Whether `key` is the wallet's, of an account that has counted to `nonce`: its account goes on from the first to others. */
+  holdsKey(key: string, nonce: string): Promise<boolean>;
   /** Note that the wallet has made that account, which was not there. */
   madeOneTime(): Promise<void>;
   /** A payment address of the wallet. */
@@ -237,6 +239,8 @@ export class Ledger {
   }
 
   /** `keeps`: it is the wallet's own, and what was checked of it is kept for the day the network is gone. */
+  /** What the wallet said of later keys. */
+  readonly #later = new Map<string, Promise<boolean>>();
   async #account(address: string, keeps = false): Promise<Shown | null> {
     const { n, node } = await this.#sides(), a = await node.account(address), me = this.wallet.account?.publicKey;
     if (a === null) return null;
@@ -245,6 +249,14 @@ export class Ledger {
     if (!opening) throw new Error("The node does not open the account.");
     const shown = this.wallet.core.call<Shown>({ verifyAccount: { anchor: n.anchor, me, oneTime, account: { address, opening,
       held: a.owner_hex === null ? null : { owner: a.owner_hex, data: a.data_hex, number: a.number } } } }, unhex(a.package_hex));
+    // The account at the address of the wallet's first key has another by now. This page's module has no keys, so the wallet says whether that is its own. If it cannot say, nobody says no.
+    if (!shown.mine && oneTime !== undefined && shown.under !== null && shown.nonce !== null && address === this.wallet.core.call<string>({ accountAt: { key: oneTime } })) {
+      // A key is of a thousand nonces, and the wallet takes a moment to make it.
+      const { under, nonce } = shown, of = [n.vault, under, BigInt(nonce) / 1024n].join("/");
+      const asked = this.#later.get(of) ?? this.wallet.holdsKey(under, nonce);
+      this.#later.set(of, asked);
+      shown.mine = await asked.catch(e => { this.#later.delete(of); throw e; });
+    }
     // The account is good whether or not this browser has room to keep it.
     if (keeps) await this.#keepsWayOut(n.vault, address, a).catch(() => {});
     // What an account that left leaves behind: an address where nothing is.

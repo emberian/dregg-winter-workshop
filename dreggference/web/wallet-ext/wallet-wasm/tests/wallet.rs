@@ -1287,6 +1287,9 @@ fn the_account_goes_on_to_its_next_key_by_itself() {
         again["update"]["signed"] = json!([(nonce - 1).to_string(), at_.to_string(), leg.to_string()]);
         let twice = done(&again);
         assert_eq!((&twice["change"], &twice["uses"][0], &twice["uses"][1]["nonce"]), (c, &uses[0], &json!((leg + 1).to_string())));
+        // It says that both keys are its own, in this network alone, and that another is not.
+        let holds = |key: &[u8], nonce: u64, vault: u8| ask(json!({ "holdsOneTime": { "vault": hex(&[vault; 32]), "key": hex(key), "nonce": nonce.to_string() } })).unwrap();
+        assert_eq!([holds(&key, nonce, 8), holds(&next, leg + 1, 8), holds(&next, leg + 1, 9), holds(&[9; 32], leg + 1, 8)], [true, true, false, false].map(|b| json!(b)));
         (key, nonce) = (next, 1_024 * generation);
         // The next update is signed by the new key alone, and by no other wallet's.
         let s = done(&at(nonce + 1, Some(&key)));

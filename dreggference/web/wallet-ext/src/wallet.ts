@@ -82,6 +82,7 @@ export type PageRequest =
   | { method: "verifyZodaLight"; package: string }
   | { method: "verifyRecovery"; recovery: Record<string, unknown> }
   | { method: "oneTimeKey" }
+  | { method: "holdsKey"; key: string; nonce: string }
   | { method: "madeOneTime" }
   | { method: "receive"; nonce: string }
   | { method: "notes" | "syncedNotes"; of: ShieldedAccount }
@@ -356,6 +357,7 @@ export class Wallet {
     switch (r.method) {
       // As public as the address: anybody sees what an account of the ledger is under.
       case "oneTimeKey": await this.#unlocked(origin); return this.oneTimeKey();
+      case "holdsKey": await this.#unlocked(origin); return this.holdsKey(r.key, r.nonce);
       // Another site's word for it is not taken: its account gets its next key first, which is right whoever made it.
       case "madeOneTime": await this.#unlocked(origin); if (this.own) await this.madeOneTime(); return null;
       case "verifyZodaLight": {
@@ -598,6 +600,8 @@ export class Wallet {
 
   /** What the wallet's account is under where the ledger takes one-time keys. */
   async oneTimeKey(): Promise<string> { return this.core.call<string>({ oneTimeKeyIn: { vault: (await this.network())?.vault } }); }
+  /** Whether its account is under `key` when it has counted to `nonce`: the first key, or one that it went on to. */
+  async holdsKey(key: string, nonce: string): Promise<boolean> { return this.core.call<boolean>({ holdsOneTime: { vault: (await this.network())?.vault, key, nonce } }); }
 
   async #slot(): Promise<string> {
     const n = await this.network();

@@ -181,6 +181,8 @@ choice! {
         SignerKey { me: Option<Hex<32>> },
         /// What the wallet's account is under in the ledger of `vault`, whose proof checks the signatures: the root of its one-time keys.
         OneTimeKeyIn { vault: Option<Hex<32>> },
+        /// Whether `key` is what the wallet's account in that ledger is under when it has counted to `nonce`: its first key, or one that it went on to.
+        HoldsOneTime { vault: Hex<32>, key: Hex<32>, nonce: json::Num },
         /// The address of the account that the wallet makes under `key`, one of the two above.
         AccountAt { key: Hex<32> },
         /// The address of the account for good number `number` under this wallet's Ed25519 key.
@@ -265,14 +267,8 @@ pub fn call(request: &[u8], blob: &[u8]) -> Result<Value, String> {
         Call::VerifyLight { anchor } => out(light::verify(&anchor.0, blob)?),
         Call::Anchor { anchor } => out(light::anchor(&anchor.0)?),
         Call::VerifyAccount { anchor, account, me, one_time } => {
-            let mut shown = account.verify(&anchor.0, blob, asker(me).ok().as_ref(), one_time.as_ref().map(|k| &k.0))?;
-            // The account at the address of the wallet's first key has another by now, which is the wallet's if its seed makes it.
-            if let (false, Some(first), Some(nonce), Some(under)) = (shown.mine, one_time, shown.nonce, shown.under) {
-                let vault = light::anchor(&anchor.0)?.instance.0;
-                let ours = account.at() == engine::step::account_at(&engine::step::short(&first.0));
-                shown.mine = ours && with_keys(|k| Ok(k.one_time_now(&vault, &engine::step::short(&under.0), nonce.0).is_some())).unwrap_or(false);
-            }
-            out(shown)
+            // An account of the wallet's that has gone on to a later key is under none that is named here: whoever has the keys says so ([`Call::HoldsOneTime`]). A page's module has none.
+            out(account.verify(&anchor.0, blob, asker(me).ok().as_ref(), one_time.as_ref().map(|k| &k.0))?)
         }
         Call::VerifyBatch { anchor, light } => {
             let (package, data) = blob.split_at_checked(light).ok_or("Not a header with its evidence.")?;
@@ -296,6 +292,7 @@ pub fn call(request: &[u8], blob: &[u8]) -> Result<Value, String> {
         Call::Claim { pins, claim, me } => out(claim.transaction(&pins, &asker(me)?, blob)?),
         Call::Home { pins, lamports, nonce, me } => out(node::home(&pins, &asker(me)?, lamports, nonce)?),
         Call::SignerKey { me } => out(Hex(intent::KeyDesc::Signer { key: Hex(asker(me)?) }.digest())),
+        Call::HoldsOneTime { vault, key, nonce } => with_keys(|k| out(k.one_time_now(&vault.0, &engine::step::short(&key.0), nonce.0).is_some())),
         Call::OneTimeKeyIn { vault } => with_keys(|k| out(Hex(update::key(&*k.one_time(vault.as_ref().map(|v| &v.0))?)))),
         Call::AccountAt { key } => out(Hex(engine::step::account_at(&engine::step::short(&key.0)))),
         Call::Holding { number, me } => out(Hex::<32>(engine::step::wide(&market::holding(&asker(me)?, number.0))[..32].try_into().expect("32 bytes"))),

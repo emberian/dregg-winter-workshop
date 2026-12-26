@@ -11,7 +11,7 @@ import { clusterOf } from "./node.ts";
 import { CHAINS, type DisclosureRequest, type Claim, type Holding, type PageRequest, type Recovered, type ShieldedAccount } from "./wallet.ts";
 import type { SeenPiece } from "./wallet.ts";
 import type { Mine } from "./pieces.ts";
-import { encode, unhex } from "./wire.ts";
+import { encode, hex, unhex } from "./wire.ts";
 
 export const WALLET_NAME = "Solana² Cipherclerk";
 export type Transport = {
@@ -95,6 +95,8 @@ export type OneTimeFeature = { readonly [OneTime]: {
   readonly version: "1.0.0";
   /** What the wallet's account is under in a ledger whose proof checks the signatures. */
   readonly key: (account: WalletAccount) => Promise<Uint8Array>;
+  /** Whether that account, which has counted to `nonce`, is the wallet's still under `key`: it goes on from one key to the next, and `key` above is the first. */
+  readonly holds: (account: WalletAccount, key: Uint8Array, nonce: string) => Promise<boolean>;
   /** Note that a page of the wallet's own made that account, which was not there, so that nothing was signed for it. Of another site it says nothing. */
   readonly made: (account: WalletAccount) => Promise<void>;
   /** Sign an update of it: lamports to L1, into a link, or out of one. The wallet keeps count of its keys. */
@@ -200,6 +202,7 @@ export function createWallet(transport: Transport): SolanaSquaredWallet {
       } },
       [OneTime]: { version: "1.0.0" as const,
         key: async account => { own(account); return unhex(await transport.request({ method: "oneTimeKey" }) as string); },
+        holds: async (account, key, nonce) => { own(account); return await transport.request({ method: "holdsKey", key: hex(key), nonce }) === true; },
         made: async account => { own(account); await transport.request({ method: "madeOneTime" }); },
         sign: async ({ account, update }) => {
           const r = await transport.request({ method: "sign", account: own(account).address, request: { update } }) as { auth: string[]; from: string; to: string | null; until: string; tx: string; paid?: Record<string, unknown> | null; change?: Record<string, unknown> | null };
