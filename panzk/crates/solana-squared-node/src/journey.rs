@@ -5,6 +5,7 @@
 //! numbers are.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use dreggference_wire::pool5::{DrgPool5Note, POOL5_QUAD_DEPTH, SparsePool5Tree, pool5_pk_prf};
@@ -53,6 +54,9 @@ struct Journey {
     l1: SolanaRpcL1Client,
     patience: Duration,
     begun: Instant,
+    /// The next batch when it last looked, and the least that this may be from now on: past what it was answered of.
+    next: AtomicU64,
+    least: AtomicU64,
 }
 
 /// How long a node may be gone that starts again.
@@ -93,7 +97,7 @@ impl Journey {
     fn open(manifest: &Path, payer_key: &Path, patience: Duration) -> Result<Self, String> {
         let m = patiently(|| NetworkManifest::load(manifest))?;
         let l1 = SolanaRpcL1Client::from_manifest(&m, Some(payer_key), None)?;
-        Ok(Journey { m, l1, patience, begun: Instant::now() })
+        Ok(Journey { m, l1, patience, begun: Instant::now(), next: AtomicU64::new(0), least: AtomicU64::new(0) })
     }
 
     /// The user whose key is kept in `dir` under `name`, with an account.
@@ -147,13 +151,23 @@ impl Journey {
             match sent {
                 // What a front says when the node behind it does not answer.
                 Err(ureq::Error::Status(s @ (502 | 504), _)) => Err(format!("{url}: status code {s}")),
-                Ok(r) | Err(ureq::Error::Status(_, r)) => r.into_json::<Value>().map_err(|e| format!("{url}: {e}")),
+                Ok(r) | Err(ureq::Error::Status(_, r)) => match r.into_json::<Value>().map_err(|e| format!("{url}: {e}"))? {
+                    // One that began with nothing says so until it has the ledger.
+                    v if v["error"].as_str().is_some_and(|e| e.starts_with(crate::health::LACKS)) => Err(format!("{url}: {}", v["error"])),
+                    v => Ok(v),
+                },
                 Err(e) => Err(e.to_string()),
             }
         };
         // A question that moves nothing is asked again. Of any other its asker has to look first whether it was heard.
         let mut v = if body.is_none() { patiently(once) } else { once() }?;
-        v.get_mut("ok").map(Value::take).ok_or_else(|| v["error"].as_str().map_or_else(|| format!("{url}: no answer"), str::to_owned))
+        let ok = v.get_mut("ok").map(Value::take).ok_or_else(|| v["error"].as_str().map_or_else(|| format!("{url}: no answer"), str::to_owned))?;
+        if body.is_some() && ok["waits"] != true {
+            // It is in the batch that was the next one, or in a later one that the answer names.
+            let of = num(&ok["seq"]).unwrap_or(0).max(self.next.load(Ordering::Relaxed));
+            self.least.fetch_max(of + 1, Ordering::Relaxed);
+        }
+        Ok(ok)
     }
 
     fn until<T>(&self, what: &str, mut f: impl FnMut() -> Result<Option<T>, String>) -> Result<T, String> {
@@ -181,12 +195,18 @@ impl Journey {
     }
 
     /// Wait until the gateway has every batch there is: the number of the next, and its slot.
+    ///
+    /// Everything that it was told is done is in the state then. A sequencer that starts again makes the batch anew that it was answering for, and says until then that this is the next one.
     fn certified(&self) -> Result<(u64, u64), String> {
         self.until("the batches to be certified", || {
             let s = self.ask("/next", None)?;
             let seen = num(&self.ask("/state", None)?["batches"])?;
             let next = num(&s["seq"])?;
-            Ok((seen == next).then_some((next, num(&s["slot"])?)))
+            if seen != next || next < self.least.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
+            self.next.store(next, Ordering::Relaxed);
+            Ok(Some((next, num(&s["slot"])?)))
         })
     }
 
