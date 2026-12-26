@@ -431,7 +431,10 @@ impl Plan {
     fn asked(&self) -> Vec<u8> {
         let mut asked = self.gate.as_ref().map_or(Vec::new(), |g| [&g.policy.digest()[..], &g.credential.leaf(), &g.credential.attestation.cred_root].concat());
         // A change in who can read the order always requires fresh approval.
-        if self.flow.is_some() { asked.push(u8::from(self.public.keeper_cap.is_some())); }
+        if self.flow.is_some() {
+            asked.push(u8::from(self.public.keeper_cap.is_some()));
+            asked.extend_from_slice(&self.circuit);
+        }
         asked
     }
 
@@ -864,7 +867,16 @@ struct FlowOrder<'a> {
 impl<'a> FlowOrder<'a> {
     fn new(pins: &'a Pins, of: &Shielded, sell: bool, amount: u64, least: u64, until: u64, to: Option<&Bytes>) -> Result<Self, String> {
         let market = pins.flow.as_ref().ok_or("No flow epoch key and settlement keeper are pinned for this network.")?;
-        if of.key().on_l1() { return Err("This account requires an L1 flow settlement verifier.".into()); }
+        if let Some(exit) = of.exit.as_ref().filter(|exit| exit.legs == Some(true)) {
+            use dsig_solana_wire::pcs::{TIER_EVERYDAY80, TIER_STANDARD128};
+            let tier = match of.profile {
+                Profile::Everyday80 => TIER_EVERYDAY80,
+                Profile::Standard128 => TIER_STANDARD128,
+            };
+            if exit.key.0 != SPEND_KEY_SBF || exit.tier.0 == 0 || exit.tier.0 > u64::from(tier) {
+                return Err("The vault requires another spend key or proof tier.".into());
+            }
+        }
         if amount == 0 || amount >= LIMIT || least >= LIMIT || of.asset.0 == 0 {
             return Err("an order of nothing, of more than a ledger holds, or of lamports for lamports".into());
         }
@@ -966,6 +978,9 @@ impl Swap {
             info("Pinned flow key", format!("{} (threshold {} of {seats})",
                 hex(&digest50(b"solana2-wallet.flow-key/v1", &[&market.epoch_key.0])[..16]), key.threshold_weight)),
         ];
+        if self.of.key().on_l1() {
+            effects.push(info("Settlement", "The vault on Solana checks the spend and the keeper’s settlement."));
+        }
         let gate = gated(&self.gate, &mut effects)?;
         effects.extend(self.of.about(&me.public_key.0));
         let public = Public {

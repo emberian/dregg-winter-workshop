@@ -935,6 +935,52 @@ fn an_order_is_shown_and_then_left_for_the_prover() {
     assert!(text_of(&review(&swap(&after))).contains("a note of 5 SOL"));
 }
 
+/// A vault that checks every leg needs a Solana spend and the ciphertext admission together.
+#[test]
+fn a_keeper_order_for_a_proof_settled_vault_uses_the_l1_spend_key() {
+    use solana2_prover::flow_admit::{AdmitStatement, FLOW_ADMIT_MAX_LOTS, FlowAdmissionProof, verify_flow_admission};
+    use solana2_prover::shielded_note::{SPEND_KEY_SBF, wide_circuit};
+    use solana2_prover::shielded_spend::{Proven, Spend};
+    me();
+    let mut of = shielded();
+    of["exit"]["legs"] = json!(true);
+    of["exit"]["key"] = json!(hex(&SPEND_KEY_SBF));
+    let mut r = swap(&of);
+    assert!(review(&r)["refused"].as_str().unwrap().contains("keeper"));
+    r["submitFlowOrder"]["useKeeper"] = json!(true);
+    for (field, value) in [("tier", json!("2")), ("key", json!(hex(&[0; 32])))] {
+        let mut bent = r.clone();
+        bent["submitFlowOrder"]["of"]["exit"][field] = value;
+        assert!(review(&bent)["refused"].as_str().unwrap().contains("key or proof tier"));
+    }
+    let approved = review(&r);
+    assert_eq!(approved["refused"], Value::Null, "{approved}");
+    let mut changed = r.clone();
+    changed["submitFlowOrder"]["of"]["exit"]["legs"] = json!(false);
+    assert!(sign(&changed, &approved["shown"]).is_err());
+    let signed = sign(&r, &approved["shown"]).unwrap();
+    let job = take_job().unwrap();
+    let inner = Job::from_bytes(spend_of(&job)).unwrap();
+    assert_eq!(inner.circuit, wide_circuit(&SPEND_KEY_SBF));
+    let parts = unframe(&solana2_prover::prove(&job).unwrap());
+    assert_eq!(parts.len(), 2);
+    let spend = Spend::from_bytes(&parts[0]).unwrap();
+    assert!(matches!(&spend.proof, Proven::OnL1(_)));
+    let cap = KeeperFillCap::from_bytes(&un(&signed["keeperCap"])).unwrap();
+    let wire = un(&signed["flowCiphertext"]);
+    let ct = FlowOrderCiphertext::from_bytes(&wire).unwrap();
+    assert_eq!(spend.made[0], ct.escrow_note_cm);
+    let at = scope(&short(&[10; 32]), &short(&[0xc5; 32]));
+    let binding = flow_order_binding(&at, &cap.venue_id, 99, &wire);
+    spend.check_for(&at, 0, &binding, inner.profile, true).unwrap();
+    assert!(spend.check_for(&at, 0, &binding, inner.profile, false).is_err());
+    let statement = AdmitStatement { venue: cap.venue_id, money: note_asset(0), goods: note_asset(7),
+        ladder: FlowLadder { base: 10_000, step: 1, size: 1 }, most: FLOW_ADMIT_MAX_LOTS };
+    let key = FlowEpochKey::from_bytes(&un(&flow_market()["epochKey"])).unwrap();
+    let admit = FlowAdmissionProof::from_bytes(&parts[1]).unwrap();
+    verify_flow_admission(&statement, &ct.escrow_note_cm, &key, &ct, &admit, inner.profile).unwrap();
+}
+
 /// Everybody sees which of a spend's notes have a record. One that takes a whole note has the same as any other, and the wallet does not count the note of nothing that it makes.
 #[test]
 fn a_spend_of_a_whole_note_looks_like_any_other() {
