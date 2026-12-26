@@ -39,15 +39,15 @@ use dsig_field::keccak::TurboShake256;
 use zeroize::Zeroize;
 
 use super::flow_curve::{
-    CrtPoly, FLOW_DEGREE, FLOW_EFF_U_ERR_BOUND, FLOW_EFF_W_ERR_BOUND, FLOW_NU_U, FLOW_NU_W,
-    FLOW_RANK, FLOW_SHORT_BOUND, FlowEpochKey, FlowError, FlowOrderCiphertext, FlowOrderSpec,
-    FlowOrderWitness, FlowSeatSecret, FlowStepSchedule, FlowV3sShortnessCert, PrssTerm, Q0, Q1,
-    add_mod, binom_bounded, bitrev8, compress_crt_coeff, crt_intt256, crt_ntt256,
-    crt_ntt_pointwise_mul_acc, crt_poly_add, crt_poly_sub, crt_reconstruct_centered,
+    CrtPoly, FLOW_DEGREE, FLOW_EFF_U_ERR_BOUND, FLOW_EFF_W_ERR_BOUND, FLOW_MODULUS_Q, FLOW_NU_U,
+    FLOW_NU_W, FLOW_RANK, FLOW_SHORT_BOUND, FlowEpochKey, FlowError, FlowOrderCiphertext,
+    FlowOrderSpec, FlowOrderWitness, FlowSeatSecret, FlowStepSchedule, FlowV3sShortnessCert,
+    PrssTerm, Q0, Q1, add_mod, binom_bounded, bitrev8, compress_crt_coeff, crt_intt256,
+    crt_ntt256, crt_ntt_pointwise_mul_acc, crt_poly_add, crt_poly_sub, crt_reconstruct_centered,
     derive_seat_pubkey_and_sign, enumerate_combinations, eval_shamir_crt, expand_flow_matrix_ntt,
-    flow_escrow_app_tag, inv_mod_prime, lagrange_at_zero_crt, mul_mod, neg_mod, pack_u_compressed,
-    pack_w_compressed, sample_short_poly, shake256_xof, signed_poly_to_crt, sub_mod, zero_crt_vec,
-    zero_i64_vec, zero_u128_vec,
+    flow_escrow_app_tag, inv_mod_prime, lagrange_at_point_crt, lagrange_at_zero_crt, mul_mod,
+    neg_mod, pack_u_compressed, pack_w_compressed, sample_short_poly, shake256_xof,
+    signed_poly_to_crt, sub_mod, zero_crt_vec, zero_i64_vec, zero_u128_vec,
 };
 use super::flow_keeper::{FlowPayee, flow_terms};
 
@@ -522,6 +522,7 @@ impl FlowSeatSecret {
             prss_terms: self.prss_terms.clone(),
             hint_slab: self.hint_slab.clone(),
             signing_secret: self.signing_secret,
+            escrow: self.escrow.clone(),
         })
     }
 }
@@ -540,16 +541,53 @@ pub fn derive_venue_seat_share(base_share: &FlowSeatSecret, venue_id: &[u8; 32])
 // 3. Asynchronous Pre-`ROLL` Delta Handover & Proactive Zero-Sum Share Refresh
 // ============================================================================
 
+/// Overdetermined `26 x 25` VSS commitment height (`FLOW_RANK + 1`) preventing `(\hat{A}^T)^{-1}`
+/// forgery of `backup_evals_ntt` against `b_dealer_ntt` under Rank-25 Module-SIS.
+pub const FLOW_VSS_ROWS: usize = FLOW_RANK + 1;
+const HANDOVER_POK_WEIGHT: usize = 32;
+const HANDOVER_S_BETA: i64 = (HANDOVER_POK_WEIGHT as i64) * FLOW_SHORT_BOUND;
+const HANDOVER_S_MASK_BOUND: i64 = 1 << 21;
+const HANDOVER_VSS_NOISE_BOUND: i64 = 1 << 20;
+const HANDOVER_VSS_BETA: i64 = (HANDOVER_POK_WEIGHT as i64) * HANDOVER_VSS_NOISE_BOUND;
+const HANDOVER_VSS_MASK_BOUND: i64 = 1 << 37;
+
+/// Lyubashevsky Fiat–Shamir with Aborts zero-knowledge proof of knowledge of short
+/// `(s_j, e_j^+)` (`||z_s||_\infty, ||z_e^+||_\infty <= M_0 - \beta_0`) opening
+/// `B_{j, 0}^+ = [b_dealer_ntt; b_extra_row0_ntt] = \hat{A}_{vss} \hat{s}_j + \hat{e}_j^+`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnteringShortnessPok {
+    pub b_extra_row0_ntt: CrtPoly,
+    pub challenge_seed: [u8; 32],
+    pub z_s_coeffs: Box<[[i64; FLOW_DEGREE]; FLOW_RANK]>,
+    pub z_e_plus_coeffs: Box<[[i64; FLOW_DEGREE]; FLOW_VSS_ROWS]>,
+}
+
+/// Overdetermined `26 x 25` Module-LWE / Module-SIS polynomial coefficient commitment
+/// `B_{j, d}^+ = \hat{A}_{vss} C_{j, d} + \hat{E}_{j, d}^+` (`1 <= d < t_{e+1}`) paired with a
+/// mixed Fiat–Shamir with Aborts proof that `E_{j, d}^+` is short while `C_{j, d} \in \hat{R}_Q^{25}`
+/// remains uniform mod `Q`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VssCoeffCommitPok {
+    pub b_plus_ntt: Box<[CrtPoly; FLOW_VSS_ROWS]>,
+    pub challenge_seed: [u8; 32],
+    pub z_c_ntt: Box<[CrtPoly; FLOW_RANK]>,
+    pub z_e_plus_coeffs: Box<[[i64; FLOW_DEGREE]; FLOW_VSS_ROWS]>,
+}
+
 /// Pre-`ROLL` asynchronous announcement posted by an entering validator joining epoch `e + 1`.
 ///
-/// Carries its V3S-certified public linear contribution `b_j = A^T s_j + e_j` and its degree-`d_{e+1}`
-/// Shamir backup shares `P_j^{(e+1)}(\alpha'_{i'})` for every seat `i' < N_{e+1}`.
+/// Carries its V3S-certified public linear contribution `b_j = A^T s_j + e_j`, a real
+/// Fiat–Shamir with Aborts shortness proof [`EnteringShortnessPok`] defeating rogue cancellation
+/// keys, verifiable `26 x 25` LWE polynomial coefficient commitments [`VssCoeffCommitPok`]
+/// (`1 <= d < t_{e+1}`), and degree-`d_{e+1}` Shamir backup shares `P_j^{(e+1)}(\alpha'_{i'})`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SeatDeltaAnnouncement {
     pub new_seat: u16,
     pub seat_weight: u64,
     pub seat_pubkey: [u8; 32],
     pub v3s_cert: FlowV3sShortnessCert,
+    pub degree0_pok: EnteringShortnessPok,
+    pub vss_higher_commits: Vec<VssCoeffCommitPok>,
     /// Degree-`d_{e+1}` Shamir evaluations `P_j(\alpha'_{i'})` in NTT form (`len == new_num_seats`).
     pub backup_evals_ntt: Vec<[CrtPoly; FLOW_RANK]>,
 }
@@ -558,6 +596,9 @@ pub struct SeatDeltaAnnouncement {
 #[derive(Clone)]
 pub struct EnteringSeatDeal {
     pub announcement: SeatDeltaAnnouncement,
+    /// Per-recipient VSS noise evaluations `\hat{E}_j^+(\alpha'_{i'})` (`len == new_num_seats`),
+    /// delivered privately per recipient so `< t` parties never reconstruct `e_j = E_j(0)`.
+    pub(crate) backup_noise_evals_ntt: Vec<Box<[CrtPoly; FLOW_VSS_ROWS]>>,
     pub(crate) s_additive_ntt: [CrtPoly; FLOW_RANK],
     pub(crate) local_flood_seed: [u8; 32],
     pub(crate) signing_secret: [u8; 32],
@@ -565,6 +606,13 @@ pub struct EnteringSeatDeal {
 
 impl Drop for EnteringSeatDeal {
     fn drop(&mut self) {
+        for noise_vec in &mut self.backup_noise_evals_ntt {
+            for poly in noise_vec.iter_mut() {
+                for c in poly {
+                    c.zeroize();
+                }
+            }
+        }
         for poly in &mut self.s_additive_ntt {
             for c in poly {
                 c.zeroize();
@@ -668,9 +716,293 @@ fn deal_degree_d_poly_evals(
     evals
 }
 
+fn expand_handover_vss_extra_row_ntt(matrix_seed: &[u8; 32]) -> Box<[CrtPoly; FLOW_RANK]> {
+    let mut sampler = XofModSampler::new(b"ssq/flow-handover/vss-extra-row/v1", &[matrix_seed]);
+    let mut row = zero_crt_vec();
+    for poly in row.iter_mut() {
+        for c in poly.iter_mut() {
+            *c = [sampler.next_mod(Q0), sampler.next_mod(Q1)];
+        }
+    }
+    row
+}
+
+fn apply_vss_matrix_ntt(
+    a_hat: &[Box<[CrtPoly; FLOW_RANK]>],
+    a_extra_hat: &[CrtPoly; FLOW_RANK],
+    vec_ntt: &[CrtPoly; FLOW_RANK],
+) -> Box<[CrtPoly; FLOW_VSS_ROWS]> {
+    let mut out = Box::new([[[0u64; 2]; FLOW_DEGREE]; FLOW_VSS_ROWS]);
+    for i in 0..FLOW_RANK {
+        let mut acc = [[0u64; 2]; FLOW_DEGREE];
+        for j in 0..FLOW_RANK {
+            crt_ntt_pointwise_mul_acc(&mut acc, &a_hat[j][i], &vec_ntt[j]);
+        }
+        out[i] = acc;
+    }
+    let mut extra = [[0u64; 2]; FLOW_DEGREE];
+    for j in 0..FLOW_RANK {
+        crt_ntt_pointwise_mul_acc(&mut extra, &a_extra_hat[j], &vec_ntt[j]);
+    }
+    out[FLOW_RANK] = extra;
+    out
+}
+
+fn expand_sparse_ternary_challenge(seed: &[u8; 32]) -> ([i64; FLOW_DEGREE], CrtPoly) {
+    let mut ts = TurboShake256::new(0x1F);
+    ts.absorb(b"ssq/flow-handover/challenge-ball/v1");
+    ts.absorb(seed);
+    let mut coeffs = [0i64; FLOW_DEGREE];
+    let mut placed = 0usize;
+    let mut buf = [0u8; 64];
+    let mut pos = buf.len();
+    while placed < HANDOVER_POK_WEIGHT {
+        if pos + 2 > buf.len() {
+            ts.squeeze(&mut buf);
+            pos = 0;
+        }
+        let idx = usize::from(buf[pos]);
+        let sign = if (buf[pos + 1] & 1) == 0 { 1i64 } else { -1i64 };
+        pos += 2;
+        if coeffs[idx] == 0 {
+            coeffs[idx] = sign;
+            placed += 1;
+        }
+    }
+    let ntt = crt_ntt256(&signed_poly_to_crt(&coeffs));
+    (coeffs, ntt)
+}
+
+fn negacyclic_mul_sparse_ternary(
+    c_coeffs: &[i64; FLOW_DEGREE],
+    f_coeffs: &[i64; FLOW_DEGREE],
+) -> [i64; FLOW_DEGREE] {
+    let mut out = [0i64; FLOW_DEGREE];
+    for (i, &ci) in c_coeffs.iter().enumerate() {
+        if ci == 0 {
+            continue;
+        }
+        for (j, &fj) in f_coeffs.iter().enumerate() {
+            let k = i + j;
+            if k < FLOW_DEGREE {
+                out[k] += ci * fj;
+            } else {
+                out[k - FLOW_DEGREE] -= ci * fj;
+            }
+        }
+    }
+    out
+}
+
+fn sample_uniform_bounded_poly(
+    domain: &[u8],
+    seed: &[u8; 32],
+    attempt: u32,
+    poly_idx: u16,
+    bound: i64,
+) -> [i64; FLOW_DEGREE] {
+    let span = (2 * bound + 1) as u64;
+    let limit = u64::MAX - (u64::MAX % span);
+    let mut ts = TurboShake256::new(0x1F);
+    ts.absorb(domain);
+    ts.absorb(seed);
+    ts.absorb(&attempt.to_le_bytes());
+    ts.absorb(&poly_idx.to_le_bytes());
+    let mut buf = [0u8; 136];
+    let mut pos = buf.len();
+    let mut out = [0i64; FLOW_DEGREE];
+    for dst in &mut out {
+        loop {
+            if pos + 8 > buf.len() {
+                ts.squeeze(&mut buf);
+                pos = 0;
+            }
+            let raw = u64::from_le_bytes(buf[pos..pos + 8].try_into().unwrap());
+            pos += 8;
+            if raw < limit {
+                *dst = ((raw % span) as i64) - bound;
+                break;
+            }
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handover_pok_challenge_seed(
+    domain: &[u8],
+    matrix_seed: &[u8; 32],
+    new_num_seats: usize,
+    new_threshold: usize,
+    new_seat: u16,
+    seat_weight: u64,
+    seat_pubkey: &[u8; 32],
+    degree_idx: u16,
+    b_plus_ntt: &[CrtPoly; FLOW_VSS_ROWS],
+    w_plus_ntt: &[CrtPoly; FLOW_VSS_ROWS],
+) -> [u8; 32] {
+    let mut ts = TurboShake256::new(0x1F);
+    ts.absorb(domain);
+    ts.absorb(matrix_seed);
+    ts.absorb(&(new_num_seats as u32).to_le_bytes());
+    ts.absorb(&(new_threshold as u32).to_le_bytes());
+    ts.absorb(&new_seat.to_le_bytes());
+    ts.absorb(&seat_weight.to_le_bytes());
+    ts.absorb(seat_pubkey);
+    ts.absorb(&degree_idx.to_le_bytes());
+    for poly in b_plus_ntt.iter().chain(w_plus_ntt.iter()) {
+        for c in poly {
+            ts.absorb(&c[0].to_le_bytes());
+            ts.absorb(&c[1].to_le_bytes());
+        }
+    }
+    let mut out = [0u8; 32];
+    ts.squeeze(&mut out);
+    out
+}
+
+fn c_ntt_mul_poly(c_ntt: &CrtPoly, p_ntt: &CrtPoly) -> CrtPoly {
+    let mut out = [[0u64; 2]; FLOW_DEGREE];
+    crt_ntt_pointwise_mul_acc(&mut out, c_ntt, p_ntt);
+    out
+}
+
 impl SeatDeltaAnnouncement {
-    /// Asynchronously deal an entering seat's short secret, V3S shortness certificate, and
-    /// degree-`new_threshold - 1` Shamir backup evaluations prior to `ROLL`.
+    /// Verify the entering seat's public Fiat–Shamir with Aborts shortness proof on
+    /// `b_dealer_ntt` and all `26 x 25` VSS polynomial coefficient commitments (`1 <= d < t`).
+    pub fn verify_public_proofs(
+        &self,
+        matrix_seed: &[u8; 32],
+        expected_seat: u16,
+        new_num_seats: usize,
+        new_threshold: usize,
+    ) -> Result<(), FlowError> {
+        if new_num_seats == 0
+            || new_num_seats > 2048
+            || new_threshold == 0
+            || new_threshold > new_num_seats
+            || self.new_seat != expected_seat
+            || usize::from(expected_seat) >= new_num_seats
+            || self.seat_weight == 0
+            || self.seat_pubkey == [0u8; 32]
+            || self.v3s_cert.dealer_seat != expected_seat
+            || !self.v3s_cert.valid_public(&self.v3s_cert.b_dealer_ntt)
+            || self.vss_higher_commits.len() != new_threshold - 1
+            || self.backup_evals_ntt.len() != new_num_seats
+        {
+            return Err(FlowError::InvalidParameters);
+        }
+        if self.degree0_pok.b_extra_row0_ntt.iter().any(|c| c[0] >= Q0 || c[1] >= Q1)
+            || self
+                .backup_evals_ntt
+                .iter()
+                .flatten()
+                .flatten()
+                .any(|c| c[0] >= Q0 || c[1] >= Q1)
+        {
+            return Err(FlowError::NonCanonicalResidue);
+        }
+
+        let max_z0 = HANDOVER_S_MASK_BOUND - HANDOVER_S_BETA;
+        if self
+            .degree0_pok
+            .z_s_coeffs
+            .iter()
+            .flatten()
+            .chain(self.degree0_pok.z_e_plus_coeffs.iter().flatten())
+            .any(|&v| v.abs() > max_z0)
+        {
+            return Err(FlowError::InvalidParameters);
+        }
+
+        let a_hat = expand_flow_matrix_ntt(matrix_seed);
+        let a_extra_hat = expand_handover_vss_extra_row_ntt(matrix_seed);
+
+        // 1. Verify degree-0 FS-with-Aborts shortness PoK on [b_dealer_ntt; b_extra_row0_ntt].
+        let mut b0_plus = Box::new([[[0u64; 2]; FLOW_DEGREE]; FLOW_VSS_ROWS]);
+        b0_plus[..FLOW_RANK].copy_from_slice(&self.v3s_cert.b_dealer_ntt);
+        b0_plus[FLOW_RANK] = self.degree0_pok.b_extra_row0_ntt;
+
+        let mut z_s_ntt = zero_crt_vec();
+        for r in 0..FLOW_RANK {
+            z_s_ntt[r] = crt_ntt256(&signed_poly_to_crt(&self.degree0_pok.z_s_coeffs[r]));
+        }
+        let az0 = apply_vss_matrix_ntt(&a_hat, &a_extra_hat, &z_s_ntt);
+        let (_, c0_ntt) = expand_sparse_ternary_challenge(&self.degree0_pok.challenge_seed);
+        let mut w0_plus = Box::new([[[0u64; 2]; FLOW_DEGREE]; FLOW_VSS_ROWS]);
+        for row in 0..FLOW_VSS_ROWS {
+            let ze_ntt = crt_ntt256(&signed_poly_to_crt(&self.degree0_pok.z_e_plus_coeffs[row]));
+            let lhs = crt_poly_add(&az0[row], &ze_ntt);
+            let cb = c_ntt_mul_poly(&c0_ntt, &b0_plus[row]);
+            w0_plus[row] = crt_poly_sub(&lhs, &cb);
+        }
+        let expected_c0 = handover_pok_challenge_seed(
+            b"ssq/flow-handover/deg0-pok/v1",
+            matrix_seed,
+            new_num_seats,
+            new_threshold,
+            self.new_seat,
+            self.seat_weight,
+            &self.seat_pubkey,
+            0,
+            &b0_plus,
+            &w0_plus,
+        );
+        if expected_c0 != self.degree0_pok.challenge_seed {
+            return Err(FlowError::InvalidParameters);
+        }
+
+        // 2. Verify mixed FS-with-Aborts PoK on every higher-degree VSS commitment B_{j, d}^+.
+        let max_ze_vss = HANDOVER_VSS_MASK_BOUND - HANDOVER_VSS_BETA;
+        for (idx, vss) in self.vss_higher_commits.iter().enumerate() {
+            if vss
+                .b_plus_ntt
+                .iter()
+                .flatten()
+                .chain(vss.z_c_ntt.iter().flatten())
+                .any(|c| c[0] >= Q0 || c[1] >= Q1)
+            {
+                return Err(FlowError::NonCanonicalResidue);
+            }
+            if vss
+                .z_e_plus_coeffs
+                .iter()
+                .flatten()
+                .any(|&v| v.abs() > max_ze_vss)
+            {
+                return Err(FlowError::InvalidParameters);
+            }
+            let az_d = apply_vss_matrix_ntt(&a_hat, &a_extra_hat, &vss.z_c_ntt);
+            let (_, cd_ntt) = expand_sparse_ternary_challenge(&vss.challenge_seed);
+            let mut wd_plus = Box::new([[[0u64; 2]; FLOW_DEGREE]; FLOW_VSS_ROWS]);
+            for row in 0..FLOW_VSS_ROWS {
+                let ze_ntt = crt_ntt256(&signed_poly_to_crt(&vss.z_e_plus_coeffs[row]));
+                let lhs = crt_poly_add(&az_d[row], &ze_ntt);
+                let cb = c_ntt_mul_poly(&cd_ntt, &vss.b_plus_ntt[row]);
+                wd_plus[row] = crt_poly_sub(&lhs, &cb);
+            }
+            let expected_cd = handover_pok_challenge_seed(
+                b"ssq/flow-handover/vss-pok/v1",
+                matrix_seed,
+                new_num_seats,
+                new_threshold,
+                self.new_seat,
+                self.seat_weight,
+                &self.seat_pubkey,
+                (idx + 1) as u16,
+                &vss.b_plus_ntt,
+                &wd_plus,
+            );
+            if expected_cd != vss.challenge_seed {
+                return Err(FlowError::InvalidParameters);
+            }
+        }
+        Ok(())
+    }
+
+    /// Asynchronously deal an entering seat's short secret, V3S shortness certificate,
+    /// Fiat–Shamir with Aborts PoK, `26 x 25` VSS polynomial commitments, and degree-`new_threshold - 1`
+    /// Shamir backup evaluations prior to `ROLL`.
     pub fn deal_entering_seat(
         matrix_seed: &[u8; 32],
         dealer_seed: [u8; 32],
@@ -689,30 +1021,37 @@ impl SeatDeltaAnnouncement {
             return Err(FlowError::InvalidParameters);
         }
         let a_hat = expand_flow_matrix_ntt(matrix_seed);
+        let a_extra_hat = expand_handover_vss_extra_row_ntt(matrix_seed);
+
         let mut s_raw = zero_i64_vec();
         let mut s_ntt = zero_crt_vec();
-        let mut e_raw = zero_i64_vec();
-        let mut e_ntt = zero_crt_vec();
+        let mut e_plus_raw = Box::new([[0i64; FLOW_DEGREE]; FLOW_VSS_ROWS]);
+        let mut e_plus_ntt = Box::new([[[0u64; 2]; FLOW_DEGREE]; FLOW_VSS_ROWS]);
         for r in 0..FLOW_RANK {
             s_raw[r] = sample_short_poly(b"ssq/flow-handover/enter-s/v1", &dealer_seed, r as u16);
-            e_raw[r] = sample_short_poly(
+            e_plus_raw[r] = sample_short_poly(
                 b"ssq/flow-handover/enter-e/v1",
                 &dealer_seed,
                 (FLOW_RANK + r) as u16,
             );
             s_ntt[r] = crt_ntt256(&signed_poly_to_crt(&s_raw[r]));
-            e_ntt[r] = crt_ntt256(&signed_poly_to_crt(&e_raw[r]));
+            e_plus_ntt[r] = crt_ntt256(&signed_poly_to_crt(&e_plus_raw[r]));
         }
+        e_plus_raw[FLOW_RANK] = sample_short_poly(
+            b"ssq/flow-handover/enter-e-extra/v1",
+            &dealer_seed,
+            (2 * FLOW_RANK) as u16,
+        );
+        e_plus_ntt[FLOW_RANK] = crt_ntt256(&signed_poly_to_crt(&e_plus_raw[FLOW_RANK]));
 
-        // Public V3S contribution b_j = A^T s_j + e_j
-        let mut b_dealer_ntt = zero_crt_vec();
-        for i in 0..FLOW_RANK {
-            let mut acc = [[0u64; 2]; FLOW_DEGREE];
-            for j in 0..FLOW_RANK {
-                crt_ntt_pointwise_mul_acc(&mut acc, &a_hat[j][i], &s_ntt[j]);
-            }
-            b_dealer_ntt[i] = crt_poly_add(&acc, &e_ntt[i]);
+        // Public 26x25 contribution B_{j, 0}^+ = A_{vss} s_j + e_j^+
+        let as_plus = apply_vss_matrix_ntt(&a_hat, &a_extra_hat, &s_ntt);
+        let mut b0_plus_ntt = Box::new([[[0u64; 2]; FLOW_DEGREE]; FLOW_VSS_ROWS]);
+        for row in 0..FLOW_VSS_ROWS {
+            b0_plus_ntt[row] = crt_poly_add(&as_plus[row], &e_plus_ntt[row]);
         }
+        let mut b_dealer_ntt = zero_crt_vec();
+        b_dealer_ntt.copy_from_slice(&b0_plus_ntt[..FLOW_RANK]);
 
         // V3S random ternary projection v_0 = R (s_j || e_j) + y
         let mut proj_buf = vec![0u8; 64 * FLOW_RANK * 2 * FLOW_DEGREE / 4];
@@ -730,7 +1069,7 @@ impl SeatDeltaAnnouncement {
         let mut bit_cursor = 0usize;
         for (row_idx, out_v) in projection_v0.iter_mut().enumerate() {
             let mut sum = (blind_buf[row_idx] as i8) as i64;
-            for src in [&*s_raw, &*e_raw] {
+            for src in [&*s_raw, &e_plus_raw[..FLOW_RANK]] {
                 for poly in src {
                     for &val in poly {
                         let byte = proj_buf[bit_cursor / 4];
@@ -752,13 +1091,6 @@ impl SeatDeltaAnnouncement {
             projection_v0,
         };
 
-        let mut sampler = XofModSampler::new(
-            b"ssq/flow-handover/enter-backup/v1",
-            &[&dealer_seed, &new_seat.to_le_bytes()],
-        );
-        let backup_evals_ntt =
-            deal_degree_d_poly_evals(&mut sampler, &s_ntt, new_threshold - 1, new_num_seats);
-
         let mut signing_secret = [0u8; 32];
         shake256_xof(
             &[
@@ -779,18 +1111,380 @@ impl SeatDeltaAnnouncement {
         );
         let (seat_pubkey, _) = derive_seat_pubkey_and_sign(&signing_secret, None);
 
+        // Lyubashevsky FS-with-Aborts shortness proof for degree-0 (s_j, e_j^+).
+        let max_z0 = HANDOVER_S_MASK_BOUND - HANDOVER_S_BETA;
+        let degree0_pok = {
+            let mut attempt = 0u32;
+            loop {
+                let mut y_s = Box::new([[0i64; FLOW_DEGREE]; FLOW_RANK]);
+                let mut y_s_ntt = zero_crt_vec();
+                for r in 0..FLOW_RANK {
+                    y_s[r] = sample_uniform_bounded_poly(
+                        b"ssq/flow-handover/deg0-ys/v1",
+                        &dealer_seed,
+                        attempt,
+                        r as u16,
+                        HANDOVER_S_MASK_BOUND,
+                    );
+                    y_s_ntt[r] = crt_ntt256(&signed_poly_to_crt(&y_s[r]));
+                }
+                let ay = apply_vss_matrix_ntt(&a_hat, &a_extra_hat, &y_s_ntt);
+                let mut y_e = Box::new([[0i64; FLOW_DEGREE]; FLOW_VSS_ROWS]);
+                let mut w0_plus = Box::new([[[0u64; 2]; FLOW_DEGREE]; FLOW_VSS_ROWS]);
+                for row in 0..FLOW_VSS_ROWS {
+                    y_e[row] = sample_uniform_bounded_poly(
+                        b"ssq/flow-handover/deg0-ye/v1",
+                        &dealer_seed,
+                        attempt,
+                        (FLOW_RANK + row) as u16,
+                        HANDOVER_S_MASK_BOUND,
+                    );
+                    let ye_ntt = crt_ntt256(&signed_poly_to_crt(&y_e[row]));
+                    w0_plus[row] = crt_poly_add(&ay[row], &ye_ntt);
+                }
+                let challenge_seed = handover_pok_challenge_seed(
+                    b"ssq/flow-handover/deg0-pok/v1",
+                    matrix_seed,
+                    new_num_seats,
+                    new_threshold,
+                    new_seat,
+                    seat_weight,
+                    &seat_pubkey,
+                    0,
+                    &b0_plus_ntt,
+                    &w0_plus,
+                );
+                let (c_coeffs, _) = expand_sparse_ternary_challenge(&challenge_seed);
+                let mut z_s = Box::new([[0i64; FLOW_DEGREE]; FLOW_RANK]);
+                let mut z_e = Box::new([[0i64; FLOW_DEGREE]; FLOW_VSS_ROWS]);
+                let mut accept = true;
+                for r in 0..FLOW_RANK {
+                    let cs = negacyclic_mul_sparse_ternary(&c_coeffs, &s_raw[r]);
+                    for k in 0..FLOW_DEGREE {
+                        let v = y_s[r][k] + cs[k];
+                        if v.abs() > max_z0 {
+                            accept = false;
+                            break;
+                        }
+                        z_s[r][k] = v;
+                    }
+                    if !accept {
+                        break;
+                    }
+                }
+                if accept {
+                    for row in 0..FLOW_VSS_ROWS {
+                        let ce = negacyclic_mul_sparse_ternary(&c_coeffs, &e_plus_raw[row]);
+                        for k in 0..FLOW_DEGREE {
+                            let v = y_e[row][k] + ce[k];
+                            if v.abs() > max_z0 {
+                                accept = false;
+                                break;
+                            }
+                            z_e[row][k] = v;
+                        }
+                        if !accept {
+                            break;
+                        }
+                    }
+                }
+                if accept {
+                    break EnteringShortnessPok {
+                        b_extra_row0_ntt: b0_plus_ntt[FLOW_RANK],
+                        challenge_seed,
+                        z_s_coeffs: z_s,
+                        z_e_plus_coeffs: z_e,
+                    };
+                }
+                attempt = attempt.wrapping_add(1);
+            }
+        };
+
+        // Sample uniform mod-Q Shamir coefficient polynomials C_{j, 1..t-1} and bounded VSS noise
+        // polynomials E_{j, 1..t-1}^+, commit B_{j, d}^+ = A_{vss} C_{j, d} + E_{j, d}^+, and prove shortness.
+        let deg = new_threshold - 1;
+        let mut sampler = XofModSampler::new(
+            b"ssq/flow-handover/enter-backup/v1",
+            &[&dealer_seed, &new_seat.to_le_bytes()],
+        );
+        let mut c_polys_ntt: Vec<Box<[CrtPoly; FLOW_RANK]>> = Vec::with_capacity(deg);
+        let mut e_polys_ntt: Vec<Box<[CrtPoly; FLOW_VSS_ROWS]>> = Vec::with_capacity(deg);
+        let mut vss_higher_commits = Vec::with_capacity(deg);
+        let max_ze_vss = HANDOVER_VSS_MASK_BOUND - HANDOVER_VSS_BETA;
+
+        for d_idx in 1..=deg {
+            let mut c_d = zero_crt_vec();
+            for r in 0..FLOW_RANK {
+                for c in 0..FLOW_DEGREE {
+                    c_d[r][c] = [sampler.next_mod(Q0), sampler.next_mod(Q1)];
+                }
+            }
+            let mut e_d_raw = Box::new([[0i64; FLOW_DEGREE]; FLOW_VSS_ROWS]);
+            let mut e_d_ntt = Box::new([[[0u64; 2]; FLOW_DEGREE]; FLOW_VSS_ROWS]);
+            for row in 0..FLOW_VSS_ROWS {
+                e_d_raw[row] = sample_uniform_bounded_poly(
+                    b"ssq/flow-handover/vss-ed/v1",
+                    &dealer_seed,
+                    d_idx as u32,
+                    row as u16,
+                    HANDOVER_VSS_NOISE_BOUND,
+                );
+                e_d_ntt[row] = crt_ntt256(&signed_poly_to_crt(&e_d_raw[row]));
+            }
+            let ac_d = apply_vss_matrix_ntt(&a_hat, &a_extra_hat, &c_d);
+            let mut b_d_plus = Box::new([[[0u64; 2]; FLOW_DEGREE]; FLOW_VSS_ROWS]);
+            for row in 0..FLOW_VSS_ROWS {
+                b_d_plus[row] = crt_poly_add(&ac_d[row], &e_d_ntt[row]);
+            }
+
+            let mut attempt = 0u32;
+            let commit_pok = loop {
+                let mut y_c_sampler = XofModSampler::new(
+                    b"ssq/flow-handover/vss-yc/v1",
+                    &[
+                        &dealer_seed,
+                        &(d_idx as u16).to_le_bytes(),
+                        &attempt.to_le_bytes(),
+                    ],
+                );
+                let mut y_c = zero_crt_vec();
+                for r in 0..FLOW_RANK {
+                    for c in 0..FLOW_DEGREE {
+                        y_c[r][c] = [y_c_sampler.next_mod(Q0), y_c_sampler.next_mod(Q1)];
+                    }
+                }
+                let ay_c = apply_vss_matrix_ntt(&a_hat, &a_extra_hat, &y_c);
+                let mut y_e = Box::new([[0i64; FLOW_DEGREE]; FLOW_VSS_ROWS]);
+                let mut wd_plus = Box::new([[[0u64; 2]; FLOW_DEGREE]; FLOW_VSS_ROWS]);
+                for row in 0..FLOW_VSS_ROWS {
+                    y_e[row] = sample_uniform_bounded_poly(
+                        b"ssq/flow-handover/vss-ye/v1",
+                        &dealer_seed,
+                        (d_idx as u32) * 65_536 + attempt,
+                        row as u16,
+                        HANDOVER_VSS_MASK_BOUND,
+                    );
+                    let ye_ntt = crt_ntt256(&signed_poly_to_crt(&y_e[row]));
+                    wd_plus[row] = crt_poly_add(&ay_c[row], &ye_ntt);
+                }
+                let challenge_seed = handover_pok_challenge_seed(
+                    b"ssq/flow-handover/vss-pok/v1",
+                    matrix_seed,
+                    new_num_seats,
+                    new_threshold,
+                    new_seat,
+                    seat_weight,
+                    &seat_pubkey,
+                    d_idx as u16,
+                    &b_d_plus,
+                    &wd_plus,
+                );
+                let (c_coeffs, c_ntt) = expand_sparse_ternary_challenge(&challenge_seed);
+                let mut z_e = Box::new([[0i64; FLOW_DEGREE]; FLOW_VSS_ROWS]);
+                let mut accept = true;
+                for row in 0..FLOW_VSS_ROWS {
+                    let ce = negacyclic_mul_sparse_ternary(&c_coeffs, &e_d_raw[row]);
+                    for k in 0..FLOW_DEGREE {
+                        let v = y_e[row][k] + ce[k];
+                        if v.abs() > max_ze_vss {
+                            accept = false;
+                            break;
+                        }
+                        z_e[row][k] = v;
+                    }
+                    if !accept {
+                        break;
+                    }
+                }
+                if accept {
+                    let mut z_c = zero_crt_vec();
+                    for r in 0..FLOW_RANK {
+                        let cc = c_ntt_mul_poly(&c_ntt, &c_d[r]);
+                        z_c[r] = crt_poly_add(&y_c[r], &cc);
+                    }
+                    break VssCoeffCommitPok {
+                        b_plus_ntt: b_d_plus,
+                        challenge_seed,
+                        z_c_ntt: z_c,
+                        z_e_plus_coeffs: z_e,
+                    };
+                }
+                attempt = attempt.wrapping_add(1);
+            };
+            vss_higher_commits.push(commit_pok);
+            c_polys_ntt.push(c_d);
+            e_polys_ntt.push(e_d_ntt);
+        }
+
+        // Evaluate P_j(\alpha_i) and \hat{E}_j^+(\alpha_i) at \alpha_i = i + 1 for 0 <= i < new_num_seats.
+        let mut backup_evals_ntt = vec![[[[[0u64; 2]; FLOW_DEGREE]; FLOW_RANK]; 1][0]; new_num_seats];
+        let mut backup_noise_evals_ntt: Vec<Box<[CrtPoly; FLOW_VSS_ROWS]>> = (0..new_num_seats)
+            .map(|_| Box::new([[[0u64; 2]; FLOW_DEGREE]; FLOW_VSS_ROWS]))
+            .collect();
+        let mut coeffs = vec![[0u64; 2]; deg + 1];
+        for r in 0..FLOW_RANK {
+            for c in 0..FLOW_DEGREE {
+                coeffs[0] = s_ntt[r][c];
+                for d_idx in 1..=deg {
+                    coeffs[d_idx] = c_polys_ntt[d_idx - 1][r][c];
+                }
+                for (target, slot) in backup_evals_ntt.iter_mut().enumerate() {
+                    slot[r][c] = eval_shamir_crt(&coeffs, (target as u64) + 1);
+                }
+            }
+        }
+        for row in 0..FLOW_VSS_ROWS {
+            for c in 0..FLOW_DEGREE {
+                coeffs[0] = e_plus_ntt[row][c];
+                for d_idx in 1..=deg {
+                    coeffs[d_idx] = e_polys_ntt[d_idx - 1][row][c];
+                }
+                for (target, slot) in backup_noise_evals_ntt.iter_mut().enumerate() {
+                    slot[row][c] = eval_shamir_crt(&coeffs, (target as u64) + 1);
+                }
+            }
+        }
+
         Ok(EnteringSeatDeal {
             announcement: SeatDeltaAnnouncement {
                 new_seat,
                 seat_weight,
                 seat_pubkey,
                 v3s_cert,
+                degree0_pok,
+                vss_higher_commits,
                 backup_evals_ntt,
             },
+            backup_noise_evals_ntt,
             s_additive_ntt: *s_ntt,
             local_flood_seed,
             signing_secret,
         })
+    }
+}
+
+impl EnteringSeatDeal {
+    /// Verify the entering seat's public proofs AND verify every recipient's `26 x 25` LWE VSS
+    /// evaluation equation `A_{vss} P_j(\alpha_i) + \hat{E}_j^+(\alpha_i) == \sum_{d=0}^{t-1} B_{j, d}^+ \alpha_i^d`
+    /// plus exact degree-`<= t - 1` codeword consistency and bounded reconstructed noise.
+    pub fn verify_complete(
+        &self,
+        matrix_seed: &[u8; 32],
+        expected_seat: u16,
+        new_num_seats: usize,
+        new_threshold: usize,
+    ) -> Result<(), FlowError> {
+        let ann = &self.announcement;
+        ann.verify_public_proofs(matrix_seed, expected_seat, new_num_seats, new_threshold)?;
+        if self.backup_noise_evals_ntt.len() != new_num_seats {
+            return Err(FlowError::InvalidParameters);
+        }
+        if self
+            .backup_noise_evals_ntt
+            .iter()
+            .flat_map(|b| b.iter())
+            .flatten()
+            .any(|c| c[0] >= Q0 || c[1] >= Q1)
+        {
+            return Err(FlowError::NonCanonicalResidue);
+        }
+
+        let a_hat = expand_flow_matrix_ntt(matrix_seed);
+        let a_extra_hat = expand_handover_vss_extra_row_ntt(matrix_seed);
+        let deg = new_threshold - 1;
+
+        let mut b0_plus = Box::new([[[0u64; 2]; FLOW_DEGREE]; FLOW_VSS_ROWS]);
+        b0_plus[..FLOW_RANK].copy_from_slice(&ann.v3s_cert.b_dealer_ntt);
+        b0_plus[FLOW_RANK] = ann.degree0_pok.b_extra_row0_ntt;
+
+        let mut coeffs = vec![[0u64; 2]; deg + 1];
+        for i in 0..new_num_seats {
+            let alpha_i = (i as u64) + 1;
+            let ap_i = apply_vss_matrix_ntt(&a_hat, &a_extra_hat, &ann.backup_evals_ntt[i]);
+            for row in 0..FLOW_VSS_ROWS {
+                let lhs = crt_poly_add(&ap_i[row], &self.backup_noise_evals_ntt[i][row]);
+                for c in 0..FLOW_DEGREE {
+                    coeffs[0] = b0_plus[row][c];
+                    for d_idx in 1..=deg {
+                        coeffs[d_idx] = ann.vss_higher_commits[d_idx - 1].b_plus_ntt[row][c];
+                    }
+                    let rhs = eval_shamir_crt(&coeffs, alpha_i);
+                    if lhs[c] != rhs {
+                        return Err(FlowError::InconsistentShareCodeword);
+                    }
+                }
+            }
+
+            // Individual recipient centered-norm bound whenever unreduced integer evaluation fits `< Q / 8`.
+            let mut max_eval_norm: Option<u128> = Some(FLOW_SHORT_BOUND as u128);
+            let mut alpha_pow: Option<u128> = Some(1);
+            for _ in 1..=deg {
+                alpha_pow = alpha_pow.and_then(|p| p.checked_mul(u128::from(alpha_i)));
+                let term = alpha_pow
+                    .and_then(|p| p.checked_mul(HANDOVER_VSS_NOISE_BOUND as u128));
+                max_eval_norm = match (max_eval_norm, term) {
+                    (Some(acc), Some(t)) => acc.checked_add(t),
+                    _ => None,
+                };
+            }
+            if let Some(bound) = max_eval_norm.filter(|&b| b < FLOW_MODULUS_Q / 8) {
+                for row in 0..FLOW_VSS_ROWS {
+                    let e_coeffs = crt_intt256(&self.backup_noise_evals_ntt[i][row]);
+                    if e_coeffs
+                        .iter()
+                        .any(|&x| crt_reconstruct_centered(x).unsigned_abs() > bound)
+                    {
+                        return Err(FlowError::InconsistentShareCodeword);
+                    }
+                }
+            }
+        }
+
+        // Exact degree-`<= t - 1` Reed-Solomon codeword check across all extra seats `t..new_n`,
+        // plus verification that the reconstructed constant noise E_j^+(0) is short (`<= M_0`).
+        let base_seats: Vec<u16> = (0..new_threshold as u16).collect();
+        for extra_idx in new_threshold..new_num_seats {
+            let w_at = lagrange_at_point_crt(&base_seats, extra_idx as u16);
+            for r in 0..FLOW_RANK {
+                for c in 0..FLOW_DEGREE {
+                    let (mut exp0, mut exp1) = (0u64, 0u64);
+                    for (s_i, lw) in (0..new_threshold).zip(&w_at) {
+                        exp0 = add_mod(exp0, mul_mod(lw[0], ann.backup_evals_ntt[s_i][r][c][0], Q0), Q0);
+                        exp1 = add_mod(exp1, mul_mod(lw[1], ann.backup_evals_ntt[s_i][r][c][1], Q1), Q1);
+                    }
+                    if [exp0, exp1] != ann.backup_evals_ntt[extra_idx][r][c] {
+                        return Err(FlowError::InconsistentShareCodeword);
+                    }
+                }
+            }
+        }
+        let lambdas0 = lagrange_at_zero_crt(&base_seats);
+        let max_e0 = (HANDOVER_S_MASK_BOUND * 2) as u128;
+        for row in 0..FLOW_VSS_ROWS {
+            let mut e0_ntt = [[0u64; 2]; FLOW_DEGREE];
+            for (s_i, lw) in (0..new_threshold).zip(&lambdas0) {
+                for c in 0..FLOW_DEGREE {
+                    e0_ntt[c][0] = add_mod(
+                        e0_ntt[c][0],
+                        mul_mod(lw[0], self.backup_noise_evals_ntt[s_i][row][c][0], Q0),
+                        Q0,
+                    );
+                    e0_ntt[c][1] = add_mod(
+                        e0_ntt[c][1],
+                        mul_mod(lw[1], self.backup_noise_evals_ntt[s_i][row][c][1], Q1),
+                        Q1,
+                    );
+                }
+            }
+            let e0_coeffs = crt_intt256(&e0_ntt);
+            if e0_coeffs
+                .iter()
+                .any(|&x| crt_reconstruct_centered(x).unsigned_abs() > max_e0)
+            {
+                return Err(FlowError::InconsistentShareCodeword);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1050,28 +1744,11 @@ pub fn apply_epoch_handover(
         return Err(FlowError::InvalidParameters);
     }
 
-    // Verify entering seats occupy canonical slots c_len..new_n with valid V3S certs.
+    // Verify entering seats occupy canonical slots c_len..new_n with verified FS-with-Aborts
+    // shortness proofs and 26x25 Module-SIS VSS backup polynomial consistency.
     for (offset, deal) in entering_deals.iter().enumerate() {
         let expected_seat = (c_len + offset) as u16;
-        let ann = &deal.announcement;
-        if ann.new_seat != expected_seat
-            || ann.seat_weight == 0
-            || ann.seat_pubkey == [0u8; 32]
-            || ann.v3s_cert.dealer_seat != expected_seat
-            || !ann.v3s_cert.valid_public(&ann.v3s_cert.b_dealer_ntt)
-            || ann.backup_evals_ntt.len() != new_n
-        {
-            return Err(FlowError::InvalidParameters);
-        }
-        if ann
-            .backup_evals_ntt
-            .iter()
-            .flatten()
-            .flatten()
-            .any(|c| c[0] >= Q0 || c[1] >= Q1)
-        {
-            return Err(FlowError::NonCanonicalResidue);
-        }
+        deal.verify_complete(&prev_key.matrix_seed, expected_seat, new_n, new_threshold)?;
     }
 
     // Verify online old quorum packets: exact threshold distinct old seats with matching shapes.
@@ -1201,6 +1878,7 @@ pub fn apply_epoch_handover(
                 prss_terms: core::mem::take(&mut prss_per_seat[new_seat]),
                 hint_slab: None,
                 signing_secret: old_sk.signing_secret,
+                escrow: None,
             })
         } else {
             let deal = &entering_deals[new_seat - c_len];
@@ -1216,6 +1894,7 @@ pub fn apply_epoch_handover(
                 prss_terms: core::mem::take(&mut prss_per_seat[new_seat]),
                 hint_slab: None,
                 signing_secret: deal.signing_secret,
+                escrow: None,
             })
         };
         new_seat_secrets.push(seat_secret);
@@ -1268,14 +1947,16 @@ impl AsyncFlowHandover {
     /// Post an entering seat's asynchronous V3S deal before `ROLL`.
     pub fn post_entering_deal(&mut self, deal: EnteringSeatDeal) -> Result<(), FlowError> {
         let expected_seat = (self.continuing_old_seats.len() + self.entering_deals.len()) as u16;
-        if deal.announcement.new_seat != expected_seat
-            || !deal
-                .announcement
-                .v3s_cert
-                .valid_public(&deal.announcement.v3s_cert.b_dealer_ntt)
-        {
+        let claimed_new_n = deal.announcement.backup_evals_ntt.len();
+        if claimed_new_n <= usize::from(expected_seat) || claimed_new_n < self.new_threshold {
             return Err(FlowError::InvalidParameters);
         }
+        deal.verify_complete(
+            &self.prev_key.matrix_seed,
+            expected_seat,
+            claimed_new_n,
+            self.new_threshold,
+        )?;
         self.entering_deals.push(deal);
         Ok(())
     }
@@ -1780,5 +2461,151 @@ mod tests {
             assert_eq!(curve1_q.buy_demand_by_tick, curve0.buy_demand_by_tick);
             assert_eq!(curve1_q.sell_supply_by_tick, curve0.sell_supply_by_tick);
         }
+    }
+
+    #[test]
+    fn rogue_cancellation_key_and_mismatched_backup_evals_are_rejected_in_handover() {
+        // Epoch 0: N = 4, t = 3 (f = 1). Seat 3 exits, seats [0, 1, 2] continue, and new seat 3 enters (new_n = 4, new_t = 3).
+        let deal0 = FlowKeyDeal::deal_seeded([0x61; 32], 4, 3, 0, 0).unwrap();
+        let prev_dealer_b: Vec<[CrtPoly; FLOW_RANK]> =
+            deal0.v3s_certs.iter().map(|c| c.b_dealer_ntt).collect();
+        let continuing_old = vec![0u16, 1, 2];
+        let exiting_old = vec![3u16];
+        let online_quorum = vec![0u16, 1, 2];
+        let new_n = 4usize;
+        let new_t = 3usize;
+
+        let honest_enter = SeatDeltaAnnouncement::deal_entering_seat(
+            &deal0.epoch_key.matrix_seed,
+            [0xE1; 32],
+            3,
+            new_n,
+            new_t,
+            1,
+        )
+        .unwrap();
+        let packets: Vec<ContinuingSeatResharePacket> = online_quorum
+            .iter()
+            .map(|&m| {
+                ContinuingSeatResharePacket::build(
+                    &deal0.seat_secrets[usize::from(m)],
+                    &online_quorum,
+                    &continuing_old,
+                    new_n,
+                    new_t,
+                    [0xD0 + m as u8; 32],
+                )
+                .unwrap()
+            })
+            .collect();
+        let cont_secrets: Vec<Option<&FlowSeatSecret>> = vec![
+            Some(&deal0.seat_secrets[0]),
+            Some(&deal0.seat_secrets[1]),
+            Some(&deal0.seat_secrets[2]),
+        ];
+
+        // 1. Rogue cancellation attack: b_rogue = b^* - b_0 + b_exit (which previously passed
+        // tautological `valid_public(&ann.v3s_cert.b_dealer_ntt)` with `projection_v0 = [1, 0, ...]`).
+        let mut rogue_deal = honest_enter.clone();
+        for r in 0..FLOW_RANK {
+            let b_star_minus_b0 = crt_poly_sub(
+                &honest_enter.announcement.v3s_cert.b_dealer_ntt[r],
+                &deal0.epoch_key.b_agg[r],
+            );
+            rogue_deal.announcement.v3s_cert.b_dealer_ntt[r] =
+                crt_poly_add(&b_star_minus_b0, &prev_dealer_b[3][r]);
+        }
+        rogue_deal.announcement.v3s_cert.projection_v0 = [0i64; 64];
+        rogue_deal.announcement.v3s_cert.projection_v0[0] = 1;
+        // Confirm the legacy tautological check alone would have passed:
+        assert!(
+            rogue_deal
+                .announcement
+                .v3s_cert
+                .valid_public(&rogue_deal.announcement.v3s_cert.b_dealer_ntt)
+        );
+        // Both AsyncFlowHandover::post_entering_deal and apply_epoch_handover MUST reject!
+        let mut h1 = AsyncFlowHandover::new(
+            deal0.epoch_key.clone(),
+            prev_dealer_b.clone(),
+            continuing_old.clone(),
+            exiting_old.clone(),
+            new_t,
+        )
+        .unwrap();
+        assert_eq!(
+            h1.post_entering_deal(rogue_deal.clone()),
+            Err(FlowError::InvalidParameters)
+        );
+        assert_eq!(
+            apply_epoch_handover(
+                &deal0.epoch_key,
+                &prev_dealer_b,
+                &continuing_old,
+                &exiting_old,
+                &[rogue_deal],
+                &packets,
+                new_t,
+                &cont_secrets,
+            )
+            .err(),
+            Some(FlowError::InvalidParameters)
+        );
+
+        // 2. Poisoned/diverging backup_evals_ntt attack: valid `b_dealer_ntt` and degree-0 PoK,
+        // while zeroing or perturbing `backup_evals_ntt` so `S(0) != s_{new}`.
+        let mut poisoned_backup = honest_enter.clone();
+        poisoned_backup.announcement.backup_evals_ntt[0][0][0][0] =
+            add_mod(poisoned_backup.announcement.backup_evals_ntt[0][0][0][0], 1, Q0);
+        let mut h2 = AsyncFlowHandover::new(
+            deal0.epoch_key.clone(),
+            prev_dealer_b.clone(),
+            continuing_old.clone(),
+            exiting_old.clone(),
+            new_t,
+        )
+        .unwrap();
+        assert_eq!(
+            h2.post_entering_deal(poisoned_backup.clone()),
+            Err(FlowError::InconsistentShareCodeword)
+        );
+        assert_eq!(
+            apply_epoch_handover(
+                &deal0.epoch_key,
+                &prev_dealer_b,
+                &continuing_old,
+                &exiting_old,
+                &[poisoned_backup],
+                &packets,
+                new_t,
+                &cont_secrets,
+            )
+            .err(),
+            Some(FlowError::InconsistentShareCodeword)
+        );
+
+        // 3. Degree-inflation attack: extra share at seat >= t deviates from degree-(t-1) polynomial.
+        let mut degree_inflated = honest_enter.clone();
+        degree_inflated.announcement.backup_evals_ntt[3][0][0][0] =
+            add_mod(degree_inflated.announcement.backup_evals_ntt[3][0][0][0], 1, Q0);
+        assert_eq!(
+            degree_inflated.verify_complete(&deal0.epoch_key.matrix_seed, 3, new_n, new_t),
+            Err(FlowError::InconsistentShareCodeword)
+        );
+
+        // 4. Honest entering deal still passes both checks and finalizes cleanly.
+        assert!(
+            apply_epoch_handover(
+                &deal0.epoch_key,
+                &prev_dealer_b,
+                &continuing_old,
+                &exiting_old,
+                &[honest_enter],
+                &packets,
+                new_t,
+                &cont_secrets,
+            )
+            .is_ok()
+        );
     }
 }

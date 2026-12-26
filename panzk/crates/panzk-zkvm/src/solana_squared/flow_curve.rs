@@ -30,7 +30,7 @@
 
 use super::flow_keeper::{FlowPayee, flow_terms};
 use dreggference_wire::pool5::DrgPool5Note;
-use dsig_field::keccak::{Sponge, TurboShake256};
+use dsig_field::keccak::{Sponge, TurboShake256, keccak256};
 use zeroize::Zeroize;
 
 /// First 61-bit CRT prime: Riesel-61 `p61 = 2^61 - 2^54 + 1` (`Hfhss.Riesel61.p61`, `≡ 1 mod 512`).
@@ -1758,6 +1758,30 @@ impl Drop for FlowHintSlabShare {
     }
 }
 
+/// Non-interactive `(f + 1)`-threshold CDI05 outer context lock share for Two-Tier
+/// `Commit-with-Vote` share escrow (Boneh–Bünz–Nayak–Rotem–Shoup `2025/279`, Section 6.1).
+#[derive(Clone)]
+pub(super) struct FlowEscrowShare {
+    pub(super) outer_threshold: u16,
+    pub(super) own_dealer_seed: [u8; 32],
+    pub(super) subset_z_at_seat: Vec<[u64; 2]>,
+    pub(super) voter_subset_seeds: Vec<Vec<[u8; 32]>>,
+}
+
+impl Drop for FlowEscrowShare {
+    fn drop(&mut self) {
+        self.own_dealer_seed.zeroize();
+        for z in &mut self.subset_z_at_seat {
+            z.zeroize();
+        }
+        for row in &mut self.voter_subset_seeds {
+            for seed in row {
+                seed.zeroize();
+            }
+        }
+    }
+}
+
 /// Per-validator secret key share from 1-round linear V3S dealing + degree-`2f` backup shares.
 #[derive(Clone)]
 pub struct FlowSeatSecret {
@@ -1780,6 +1804,8 @@ pub struct FlowSeatSecret {
     pub(super) hint_slab: Option<FlowHintSlabShare>,
     /// Validator signing secret (`Ed25519` seed under `feature = "full"`, domain MAC key otherwise).
     pub(super) signing_secret: [u8; 32],
+    /// Optional `(f + 1)`-threshold CDI05 outer context escrow share (`N <= 12`).
+    pub(super) escrow: Option<FlowEscrowShare>,
 }
 
 impl Drop for FlowSeatSecret {
@@ -1922,7 +1948,7 @@ pub fn lagrange_at_zero_crt(seats: &[u16]) -> Vec<[u64; 2]> {
 }
 
 /// Lagrange basis coefficients `\lambda_{T, i}(target_alpha)` over `F_{Q0} x F_{Q1}`.
-fn lagrange_at_point_crt(seats: &[u16], target_seat: u16) -> Vec<[u64; 2]> {
+pub(super) fn lagrange_at_point_crt(seats: &[u16], target_seat: u16) -> Vec<[u64; 2]> {
     let at = (target_seat as u64) + 1;
     seats
         .iter()
@@ -1996,6 +2022,23 @@ impl FlowKeyDeal {
     /// `2f = t - 1` colluding validators while remaining live with `f` offline validators).
     pub const fn default_supermajority_threshold(num_seats: usize) -> usize {
         (2 * num_seats) / 3 + 1
+    }
+
+    /// Default `(f + 1)` outer context escrow threshold paired with an inner `> 2/3` (`2f + 1`)
+    /// `FlowEpochKey`, so `< f + 1` active corruptions learn `0` bits before a quorum seal forms
+    /// while the `>= f + 1` online honest seats inside every `> 2/3` seal always suffice to open.
+    pub const fn default_outer_escrow_threshold(num_seats: usize, inner_threshold: usize) -> usize {
+        if num_seats <= 1 || inner_threshold <= 1 {
+            return 1;
+        }
+        let f = num_seats.saturating_sub(inner_threshold);
+        let cand = f + 1;
+        let at_least_two = if cand < 2 { 2 } else { cand };
+        if at_least_two < inner_threshold {
+            at_least_two
+        } else {
+            inner_threshold
+        }
     }
 
     /// Execute 1-round linear V3S key dealing + degree-`2f` backup sharing across `num_seats`
@@ -2239,6 +2282,81 @@ impl FlowKeyDeal {
             }
         }
 
+        let outer_t = Self::default_outer_escrow_threshold(num_seats, threshold);
+        let outer_deg = outer_t.saturating_sub(1);
+        let mut escrow_per_seat: Vec<Option<FlowEscrowShare>> = vec![None; num_seats];
+        if binom_bounded(num_seats, outer_deg, 252).is_some() {
+            let mut dealer_seeds = vec![[0u8; 32]; num_seats];
+            for (k, ds) in dealer_seeds.iter_mut().enumerate() {
+                shake256_xof(
+                    &[
+                        b"ssq/flow-escrow/dealer-seed/v1",
+                        &master_seed,
+                        &(k as u16).to_le_bytes(),
+                    ],
+                    ds,
+                );
+            }
+            let outer_sets = enumerate_combinations(num_seats, outer_deg);
+            let mut subset_z = vec![[0u64; 2]; outer_sets.len()];
+            let mut per_seat_z: Vec<Vec<[u64; 2]>> = (0..num_seats).map(|_| Vec::new()).collect();
+            let mut per_seat_indices: Vec<Vec<usize>> = (0..num_seats).map(|_| Vec::new()).collect();
+            for (comb_idx, b_set) in outer_sets.iter().enumerate() {
+                let (mut den0, mut den1) = (1u64, 1u64);
+                for &b in b_set {
+                    let alpha_b = (b as u64) + 1;
+                    den0 = mul_mod(den0, neg_mod(alpha_b, Q0), Q0);
+                    den1 = mul_mod(den1, neg_mod(alpha_b, Q1), Q1);
+                }
+                subset_z[comb_idx] = [inv_mod_prime(den0, Q0), inv_mod_prime(den1, Q1)];
+                for i in 0..num_seats {
+                    if b_set.contains(&i) {
+                        continue;
+                    }
+                    let alpha_i = (i as u64) + 1;
+                    let (mut num0, mut num1) = (1u64, 1u64);
+                    for &b in b_set {
+                        let alpha_b = (b as u64) + 1;
+                        num0 = mul_mod(num0, sub_mod(alpha_i, alpha_b, Q0), Q0);
+                        num1 = mul_mod(num1, sub_mod(alpha_i, alpha_b, Q1), Q1);
+                    }
+                    per_seat_z[i].push([
+                        mul_mod(num0, subset_z[comb_idx][0], Q0),
+                        mul_mod(num1, subset_z[comb_idx][1], Q1),
+                    ]);
+                    per_seat_indices[i].push(comb_idx);
+                }
+            }
+            for i in 0..num_seats {
+                let mut voter_subset_seeds = Vec::with_capacity(num_seats);
+                for ds in &dealer_seeds {
+                    let mut seeds_for_voter = Vec::with_capacity(per_seat_indices[i].len());
+                    for &comb_idx in &per_seat_indices[i] {
+                        let mut sub_seed = [0u8; 32];
+                        shake256_xof(
+                            &[
+                                b"ssq/flow-escrow/cdi-sub/v1",
+                                ds,
+                                &(comb_idx as u32).to_le_bytes(),
+                            ],
+                            &mut sub_seed,
+                        );
+                        seeds_for_voter.push(sub_seed);
+                    }
+                    voter_subset_seeds.push(seeds_for_voter);
+                }
+                escrow_per_seat[i] = Some(FlowEscrowShare {
+                    outer_threshold: outer_t as u16,
+                    own_dealer_seed: dealer_seeds[i],
+                    subset_z_at_seat: core::mem::take(&mut per_seat_z[i]),
+                    voter_subset_seeds,
+                });
+            }
+            for ds in &mut dealer_seeds {
+                ds.zeroize();
+            }
+        }
+
         let mut seat_pubkeys = Vec::with_capacity(num_seats);
         let mut seat_secrets = Vec::with_capacity(num_seats);
         for i in 0..num_seats {
@@ -2274,6 +2392,7 @@ impl FlowKeyDeal {
                 prss_terms: core::mem::take(&mut prss_per_seat[i]),
                 hint_slab: slab_per_seat[i].take(),
                 signing_secret,
+                escrow: escrow_per_seat[i].take(),
             });
         }
 
@@ -2299,8 +2418,13 @@ impl FlowSeatSecret {
             return None;
         }
         let polys = 2 * FLOW_RANK + self.backup_from_dealer_ntt.len() * FLOW_RANK;
-        let mut out = zeroize::Zeroizing::new(Vec::with_capacity(18 + polys * FLOW_DEGREE * 16 + 64 + self.prss_terms.len() * 48));
-        out.extend_from_slice(b"FLOWSEC1");
+        let escrow_extra = self.escrow.as_ref().map_or(0, |e| {
+            4 + 32 + e.subset_z_at_seat.len() * 16 + usize::from(self.num_seats) * e.subset_z_at_seat.len() * 32
+        });
+        let mut out = zeroize::Zeroizing::new(Vec::with_capacity(
+            18 + polys * FLOW_DEGREE * 16 + 64 + self.prss_terms.len() * 48 + escrow_extra,
+        ));
+        out.extend_from_slice(if self.escrow.is_some() { b"FLOWSEC2" } else { b"FLOWSEC1" });
         for n in [self.seat, self.num_seats, self.threshold, self.backup_from_dealer_ntt.len() as u16, self.prss_terms.len() as u16] {
             out.extend_from_slice(&n.to_le_bytes());
         }
@@ -2312,6 +2436,20 @@ impl FlowSeatSecret {
         for t in &self.prss_terms {
             out.extend_from_slice(&t.seed);
             t.z_at_seat.iter().for_each(|z| out.extend_from_slice(&z.to_le_bytes()));
+        }
+        if let Some(esc) = &self.escrow {
+            out.extend_from_slice(&esc.outer_threshold.to_le_bytes());
+            out.extend_from_slice(&(esc.subset_z_at_seat.len() as u16).to_le_bytes());
+            out.extend_from_slice(&esc.own_dealer_seed);
+            for z in &esc.subset_z_at_seat {
+                out.extend_from_slice(&z[0].to_le_bytes());
+                out.extend_from_slice(&z[1].to_le_bytes());
+            }
+            for row in &esc.voter_subset_seeds {
+                for seed in row {
+                    out.extend_from_slice(seed);
+                }
+            }
         }
         Some(out)
     }
@@ -2345,7 +2483,13 @@ impl FlowSeatSecret {
             }
             Ok(out)
         }
-        let mut b = bytes.strip_prefix(b"FLOWSEC1").ok_or(FlowError::MalformedWireBytes)?;
+        let (has_escrow, mut b) = if let Some(rest) = bytes.strip_prefix(b"FLOWSEC2") {
+            (true, rest)
+        } else if let Some(rest) = bytes.strip_prefix(b"FLOWSEC1") {
+            (false, rest)
+        } else {
+            return Err(FlowError::MalformedWireBytes);
+        };
         let mut n = [0u16; 5];
         for x in &mut n {
             *x = u16::from_le_bytes(take(&mut b)?);
@@ -2354,18 +2498,50 @@ impl FlowSeatSecret {
         if num_seats == 0 || num_seats > 2048 || seat >= num_seats || !(1..=num_seats).contains(&threshold) || dealers != num_seats {
             return Err(FlowError::InvalidParameters);
         }
+        let s_shamir_ntt = one(&mut b)?;
+        let s_additive_ntt = one(&mut b)?;
+        let backup_from_dealer_ntt = all(&mut b, usize::from(dealers))?;
+        let local_flood_seed = take(&mut b)?;
+        let signing_secret = take(&mut b)?;
+        let prss_terms = (0..terms).map(|_| Ok(PrssTerm { seed: take(&mut b)?, z_at_seat: residues(&mut b)? })).collect::<Result<_, FlowError>>()?;
+        let escrow = if has_escrow {
+            let outer_threshold = u16::from_le_bytes(take(&mut b)?);
+            let sub_count = usize::from(u16::from_le_bytes(take(&mut b)?));
+            if !(1..=threshold).contains(&outer_threshold) || sub_count == 0 || sub_count > 252 {
+                return Err(FlowError::InvalidParameters);
+            }
+            let own_dealer_seed = take(&mut b)?;
+            if b.len() < sub_count * 16 + usize::from(num_seats) * sub_count * 32 {
+                return Err(FlowError::MalformedWireBytes);
+            }
+            let subset_z_at_seat = (0..sub_count).map(|_| residues(&mut b)).collect::<Result<Vec<_>, _>>()?;
+            let mut voter_subset_seeds = Vec::with_capacity(usize::from(num_seats));
+            for _ in 0..num_seats {
+                let row = (0..sub_count).map(|_| take(&mut b)).collect::<Result<Vec<_>, _>>()?;
+                voter_subset_seeds.push(row);
+            }
+            Some(FlowEscrowShare {
+                outer_threshold,
+                own_dealer_seed,
+                subset_z_at_seat,
+                voter_subset_seeds,
+            })
+        } else {
+            None
+        };
         let of = Self {
             releases: Default::default(),
             seat,
             num_seats,
             threshold,
-            s_shamir_ntt: one(&mut b)?,
-            s_additive_ntt: one(&mut b)?,
-            backup_from_dealer_ntt: all(&mut b, usize::from(dealers))?,
-            local_flood_seed: take(&mut b)?,
-            signing_secret: take(&mut b)?,
-            prss_terms: (0..terms).map(|_| Ok(PrssTerm { seed: take(&mut b)?, z_at_seat: residues(&mut b)? })).collect::<Result<_, FlowError>>()?,
+            s_shamir_ntt,
+            s_additive_ntt,
+            backup_from_dealer_ntt,
+            local_flood_seed,
+            prss_terms,
             hint_slab: None,
+            signing_secret,
+            escrow,
         };
         if b.is_empty() { Ok(of) } else { Err(FlowError::MalformedWireBytes) }
     }
@@ -2792,7 +2968,697 @@ pub fn ambient_overlap(a: &FlowStepSchedule, b: &FlowStepSchedule, bound: u64) -
 }
 
 // ============================================================================
-// 8. Unit Tests
+// 8. Two-Tier `Commit-with-Vote` Context-Dependent Share Escrow (`2025/279`)
+// ============================================================================
+
+const ESCROW_MAX_CIPHERTEXT_BYTES: usize = 256 * 1024;
+const ESCROW_MASK_LIMBS: usize = 3;
+
+/// Batch decryption context `dc = Keccak256("SSQCTX01" || vault || seq || inputs_root || zoda_da_root)`
+/// isolating share escrows across competing proposals and sequence numbers (`Boneh et al. 2025/279`).
+pub fn flow_decryption_context(
+    vault: &[u8; 32],
+    seq: u64,
+    inputs_root: &[u8; 32],
+    zoda_da_root: &[u8; 32],
+) -> [u8; 32] {
+    let mut preimage = [0u8; 8 + 32 + 8 + 32 + 32];
+    preimage[..8].copy_from_slice(b"SSQCTX01");
+    preimage[8..40].copy_from_slice(vault);
+    preimage[40..48].copy_from_slice(&seq.to_le_bytes());
+    preimage[48..80].copy_from_slice(inputs_root);
+    preimage[80..112].copy_from_slice(zoda_da_root);
+    keccak256(&preimage)
+}
+
+/// Binding commitment `Keccak256("SSQFSHR1" || dc || flow_bytes || tickets_bytes)` published
+/// inside a voter's WAL-durable `AnchorSigned` (`CastAnchorVote`) reply.
+pub fn flow_share_commitment(dc: &[u8; 32], flow_bytes: &[u8], tickets_bytes: &[u8]) -> [u8; 32] {
+    let mut preimage = Vec::with_capacity(8 + 32 + flow_bytes.len() + tickets_bytes.len());
+    preimage.extend_from_slice(b"SSQFSHR1");
+    preimage.extend_from_slice(dc);
+    preimage.extend_from_slice(flow_bytes);
+    preimage.extend_from_slice(tickets_bytes);
+    keccak256(&preimage)
+}
+
+/// Reason a voter's escrowed inner share failed verification once `>= f + 1` outer context shares
+/// unlocked `dc` (accurate blaming per Attack Game 4 of `2025/279`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlowEscrowBlameReason {
+    /// `< f + 1` outer context shares matched the voter's `eval_tags` despite `>= f + 1` valid
+    /// responder shares being available.
+    InconsistentEvalTags,
+    /// Authenticated encryption MAC or framing check failed under the reconstructed outer context key.
+    InvalidEscrowCiphertext,
+    /// Decrypted `(flow_bytes, tickets_bytes)` did not hash to the voter's `share_commit`.
+    ShareCommitMismatch,
+}
+
+/// Self-incriminating blame record against a voter seat whose committed share escrow failed
+/// verification under `>= f + 1` valid responder outer context shares.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FlowEscrowBlame {
+    pub accused_voter_seat: u16,
+    pub dc: [u8; 32],
+    pub share_commit: [u8; 32],
+    pub reason: FlowEscrowBlameReason,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FlowEscrowOpenError {
+    InvalidParameters,
+    ContextMismatch,
+    CommitMismatch,
+    InvalidVoterSignature(u16),
+    InsufficientContextShares { got: usize, need: usize },
+    BlameVoter(FlowEscrowBlame),
+}
+
+/// Decrypted inner share payload recovered from a [`FlowShareEscrowCiphertext`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FlowOpenedEscrowPayload {
+    pub flow_bytes: Vec<u8>,
+    pub flow_proof_bytes: Vec<u8>,
+    pub tickets_bytes: Vec<u8>,
+}
+
+/// Outer `(f + 1)`-threshold context-locked share ciphertext attached to a voter's `CastAnchorVote`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FlowShareEscrowCiphertext {
+    pub voter_seat: u16,
+    pub dc: [u8; 32],
+    pub share_commit: [u8; 32],
+    pub eval_tags: Vec<[u8; 32]>,
+    pub ciphertext: Vec<u8>,
+    pub mac_tag: [u8; 32],
+    pub signature: [u8; 64],
+}
+
+/// Responder's outer `(f + 1)` context key share for decryption context `dc`, released in
+/// `AnchorOpened` ONLY after verifying a `> 2/3` (`2f + 1`) quorum `SealWire` for `dc`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FlowContextKeyShare {
+    pub responder_seat: u16,
+    pub dc: [u8; 32],
+    pub voter_evals: Vec<[[u64; 2]; ESCROW_MASK_LIMBS]>,
+    pub signature: [u8; 64],
+}
+
+fn escrow_prf_eval(sub_seed: &[u8; 32], dc: &[u8; 32]) -> [[u64; 2]; ESCROW_MASK_LIMBS] {
+    let mask61 = (1u64 << 61) - 1;
+    let mut ts = TurboShake256::new(0x1F);
+    ts.absorb(b"ssq/flow-escrow/cdi-prf/v1");
+    ts.absorb(sub_seed);
+    ts.absorb(dc);
+    let mut buf = [0u8; 136];
+    let mut pos = buf.len();
+    let mut draw = |q: u64| -> u64 {
+        loop {
+            if pos + 8 > buf.len() {
+                ts.squeeze(&mut buf);
+                pos = 0;
+            }
+            let v = u64::from_le_bytes(buf[pos..pos + 8].try_into().unwrap()) & mask61;
+            pos += 8;
+            if v < q {
+                return v;
+            }
+        }
+    };
+    core::array::from_fn(|_| [draw(Q0), draw(Q1)])
+}
+
+fn escrow_eval_tag(
+    dc: &[u8; 32],
+    voter_seat: u16,
+    responder_seat: u16,
+    eval: &[[u64; 2]; ESCROW_MASK_LIMBS],
+) -> [u8; 32] {
+    let mut preimage = [0u8; 8 + 32 + 2 + 2 + ESCROW_MASK_LIMBS * 16];
+    preimage[..8].copy_from_slice(b"SSQFTAG1");
+    preimage[8..40].copy_from_slice(dc);
+    preimage[40..42].copy_from_slice(&voter_seat.to_le_bytes());
+    preimage[42..44].copy_from_slice(&responder_seat.to_le_bytes());
+    let mut at = 44usize;
+    for pair in eval {
+        preimage[at..at + 8].copy_from_slice(&pair[0].to_le_bytes());
+        preimage[at + 8..at + 16].copy_from_slice(&pair[1].to_le_bytes());
+        at += 16;
+    }
+    keccak256(&preimage)
+}
+
+fn escrow_stream_xor_and_mac(
+    dc: &[u8; 32],
+    voter_seat: u16,
+    share_commit: &[u8; 32],
+    mask_at_zero: &[[u64; 2]; ESCROW_MASK_LIMBS],
+    input: &[u8],
+    encrypting: bool,
+) -> (Vec<u8>, [u8; 32]) {
+    let mut key_bytes = [0u8; ESCROW_MASK_LIMBS * 16];
+    for (idx, pair) in mask_at_zero.iter().enumerate() {
+        key_bytes[idx * 16..idx * 16 + 8].copy_from_slice(&pair[0].to_le_bytes());
+        key_bytes[idx * 16 + 8..idx * 16 + 16].copy_from_slice(&pair[1].to_le_bytes());
+    }
+    let mut stream = TurboShake256::new(0x1F);
+    stream.absorb(b"ssq/flow-escrow/stream/v1");
+    stream.absorb(dc);
+    stream.absorb(&voter_seat.to_le_bytes());
+    stream.absorb(share_commit);
+    stream.absorb(&key_bytes);
+    let mut out = vec![0u8; input.len()];
+    stream.squeeze(&mut out);
+    for (o, &b) in out.iter_mut().zip(input) {
+        *o ^= b;
+    }
+    let ct_ref = if encrypting { &out[..] } else { input };
+    let mut mac_sponge = TurboShake256::new(0x1F);
+    mac_sponge.absorb(b"ssq/flow-escrow/mac/v1");
+    mac_sponge.absorb(dc);
+    mac_sponge.absorb(&voter_seat.to_le_bytes());
+    mac_sponge.absorb(share_commit);
+    mac_sponge.absorb(&key_bytes);
+    mac_sponge.absorb(&(ct_ref.len() as u32).to_le_bytes());
+    mac_sponge.absorb(ct_ref);
+    let mut mac = [0u8; 32];
+    mac_sponge.squeeze(&mut mac);
+    key_bytes.zeroize();
+    (out, mac)
+}
+
+fn escrow_signing_digest(
+    voter_seat: u16,
+    dc: &[u8; 32],
+    share_commit: &[u8; 32],
+    eval_tags: &[[u8; 32]],
+    ciphertext: &[u8],
+    mac_tag: &[u8; 32],
+) -> [u8; 32] {
+    let mut ts = TurboShake256::new(0x1F);
+    ts.absorb(b"ssq/flow-escrow/voter-sig/v1");
+    ts.absorb(&voter_seat.to_le_bytes());
+    ts.absorb(dc);
+    ts.absorb(share_commit);
+    ts.absorb(&(eval_tags.len() as u32).to_le_bytes());
+    for tag in eval_tags {
+        ts.absorb(tag);
+    }
+    ts.absorb(&(ciphertext.len() as u32).to_le_bytes());
+    ts.absorb(ciphertext);
+    ts.absorb(mac_tag);
+    let mut out = [0u8; 32];
+    ts.squeeze(&mut out);
+    out
+}
+
+fn context_share_signing_digest(
+    responder_seat: u16,
+    dc: &[u8; 32],
+    voter_evals: &[[[u64; 2]; ESCROW_MASK_LIMBS]],
+) -> [u8; 32] {
+    let mut ts = TurboShake256::new(0x1F);
+    ts.absorb(b"ssq/flow-escrow/ctx-sig/v1");
+    ts.absorb(&responder_seat.to_le_bytes());
+    ts.absorb(dc);
+    ts.absorb(&(voter_evals.len() as u32).to_le_bytes());
+    for eval in voter_evals {
+        for pair in eval {
+            ts.absorb(&pair[0].to_le_bytes());
+            ts.absorb(&pair[1].to_le_bytes());
+        }
+    }
+    let mut out = [0u8; 32];
+    ts.squeeze(&mut out);
+    out
+}
+
+impl FlowShareEscrowCiphertext {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(
+            8 + 2 + 32 + 32 + 2 + self.eval_tags.len() * 32 + 4 + self.ciphertext.len() + 32 + 64,
+        );
+        out.extend_from_slice(b"FLOWESC1");
+        out.extend_from_slice(&self.voter_seat.to_le_bytes());
+        out.extend_from_slice(&self.dc);
+        out.extend_from_slice(&self.share_commit);
+        out.extend_from_slice(&(self.eval_tags.len() as u16).to_le_bytes());
+        for tag in &self.eval_tags {
+            out.extend_from_slice(tag);
+        }
+        out.extend_from_slice(&(self.ciphertext.len() as u32).to_le_bytes());
+        out.extend_from_slice(&self.ciphertext);
+        out.extend_from_slice(&self.mac_tag);
+        out.extend_from_slice(&self.signature);
+        out
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, FlowError> {
+        if bytes.len() < 8 + 2 + 32 + 32 + 2 + 4 + 32 + 64 || &bytes[..8] != b"FLOWESC1" {
+            return Err(FlowError::MalformedWireBytes);
+        }
+        let voter_seat = u16::from_le_bytes(bytes[8..10].try_into().unwrap());
+        let dc: [u8; 32] = bytes[10..42].try_into().unwrap();
+        let share_commit: [u8; 32] = bytes[42..74].try_into().unwrap();
+        let tag_count = usize::from(u16::from_le_bytes(bytes[74..76].try_into().unwrap()));
+        if tag_count == 0 || tag_count > 2048 {
+            return Err(FlowError::MalformedWireBytes);
+        }
+        let tags_end = 76 + tag_count * 32;
+        if bytes.len() < tags_end + 4 + 32 + 64 {
+            return Err(FlowError::MalformedWireBytes);
+        }
+        let mut eval_tags = Vec::with_capacity(tag_count);
+        for i in 0..tag_count {
+            eval_tags.push(bytes[76 + i * 32..76 + (i + 1) * 32].try_into().unwrap());
+        }
+        let ct_len = u32::from_le_bytes(bytes[tags_end..tags_end + 4].try_into().unwrap()) as usize;
+        if ct_len > ESCROW_MAX_CIPHERTEXT_BYTES {
+            return Err(FlowError::MalformedWireBytes);
+        }
+        let ct_end = tags_end + 4 + ct_len;
+        if bytes.len() != ct_end + 32 + 64 {
+            return Err(FlowError::MalformedWireBytes);
+        }
+        let ciphertext = bytes[tags_end + 4..ct_end].to_vec();
+        let mac_tag: [u8; 32] = bytes[ct_end..ct_end + 32].try_into().unwrap();
+        let signature: [u8; 64] = bytes[ct_end + 32..ct_end + 96].try_into().unwrap();
+        Ok(Self {
+            voter_seat,
+            dc,
+            share_commit,
+            eval_tags,
+            ciphertext,
+            mac_tag,
+            signature,
+        })
+    }
+}
+
+impl FlowContextKeyShare {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(
+            8 + 2 + 32 + 2 + self.voter_evals.len() * ESCROW_MASK_LIMBS * 16 + 64,
+        );
+        out.extend_from_slice(b"FLOWCTX1");
+        out.extend_from_slice(&self.responder_seat.to_le_bytes());
+        out.extend_from_slice(&self.dc);
+        out.extend_from_slice(&(self.voter_evals.len() as u16).to_le_bytes());
+        for eval in &self.voter_evals {
+            for pair in eval {
+                out.extend_from_slice(&pair[0].to_le_bytes());
+                out.extend_from_slice(&pair[1].to_le_bytes());
+            }
+        }
+        out.extend_from_slice(&self.signature);
+        out
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, FlowError> {
+        if bytes.len() < 8 + 2 + 32 + 2 + 64 || &bytes[..8] != b"FLOWCTX1" {
+            return Err(FlowError::MalformedWireBytes);
+        }
+        let responder_seat = u16::from_le_bytes(bytes[8..10].try_into().unwrap());
+        let dc: [u8; 32] = bytes[10..42].try_into().unwrap();
+        let count = usize::from(u16::from_le_bytes(bytes[42..44].try_into().unwrap()));
+        if count == 0 || count > 2048 {
+            return Err(FlowError::MalformedWireBytes);
+        }
+        let evals_bytes = count * ESCROW_MASK_LIMBS * 16;
+        if bytes.len() != 44 + evals_bytes + 64 {
+            return Err(FlowError::MalformedWireBytes);
+        }
+        let mut at = 44usize;
+        let mut voter_evals = Vec::with_capacity(count);
+        for _ in 0..count {
+            let mut limbs = [[0u64; 2]; ESCROW_MASK_LIMBS];
+            for pair in &mut limbs {
+                let c0 = u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+                let c1 = u64::from_le_bytes(bytes[at + 8..at + 16].try_into().unwrap());
+                if c0 >= Q0 || c1 >= Q1 {
+                    return Err(FlowError::NonCanonicalResidue);
+                }
+                *pair = [c0, c1];
+                at += 16;
+            }
+            voter_evals.push(limbs);
+        }
+        let signature: [u8; 64] = bytes[at..at + 64].try_into().unwrap();
+        Ok(Self {
+            responder_seat,
+            dc,
+            voter_evals,
+            signature,
+        })
+    }
+}
+
+impl FlowSeatSecret {
+    /// Whether this seat carries `(f + 1)` outer context escrow material.
+    pub fn has_context_escrow(&self) -> bool {
+        self.escrow.is_some()
+    }
+
+    /// Outer `(f + 1)` reconstruction threshold for context-dependent share escrow.
+    pub fn outer_escrow_threshold(&self) -> Option<usize> {
+        self.escrow.as_ref().map(|e| usize::from(e.outer_threshold))
+    }
+
+    /// Commit and encrypt this voter's inner `(flow_bytes, flow_proof_bytes, tickets_bytes)`
+    /// under the `(f + 1)`-threshold outer context lock for `dc` during `CastAnchorVote`.
+    pub fn seal_escrowed_share(
+        &self,
+        dc: &[u8; 32],
+        flow_bytes: &[u8],
+        flow_proof_bytes: &[u8],
+        tickets_bytes: &[u8],
+    ) -> Result<([u8; 32], FlowShareEscrowCiphertext), FlowError> {
+        let esc = self.escrow.as_ref().ok_or(FlowError::HintUnavailable)?;
+        let n = usize::from(self.num_seats);
+        let outer_deg = usize::from(esc.outer_threshold).saturating_sub(1);
+        let outer_sets = enumerate_combinations(n, outer_deg);
+
+        let mut mask_at_zero = [[0u64; 2]; ESCROW_MASK_LIMBS];
+        let mut mask_at_seats = vec![[[0u64; 2]; ESCROW_MASK_LIMBS]; n];
+        for (comb_idx, b_set) in outer_sets.iter().enumerate() {
+            let mut sub_seed = [0u8; 32];
+            shake256_xof(
+                &[
+                    b"ssq/flow-escrow/cdi-sub/v1",
+                    &esc.own_dealer_seed,
+                    &(comb_idx as u32).to_le_bytes(),
+                ],
+                &mut sub_seed,
+            );
+            let prf = escrow_prf_eval(&sub_seed, dc);
+            sub_seed.zeroize();
+            for limb in 0..ESCROW_MASK_LIMBS {
+                mask_at_zero[limb][0] = add_mod(mask_at_zero[limb][0], prf[limb][0], Q0);
+                mask_at_zero[limb][1] = add_mod(mask_at_zero[limb][1], prf[limb][1], Q1);
+            }
+            let (mut den0, mut den1) = (1u64, 1u64);
+            for &b in b_set {
+                let alpha_b = (b as u64) + 1;
+                den0 = mul_mod(den0, neg_mod(alpha_b, Q0), Q0);
+                den1 = mul_mod(den1, neg_mod(alpha_b, Q1), Q1);
+            }
+            let inv_den0 = inv_mod_prime(den0, Q0);
+            let inv_den1 = inv_mod_prime(den1, Q1);
+            for (target, dst) in mask_at_seats.iter_mut().enumerate() {
+                if b_set.contains(&target) {
+                    continue;
+                }
+                let alpha_t = (target as u64) + 1;
+                let (mut num0, mut num1) = (1u64, 1u64);
+                for &b in b_set {
+                    let alpha_b = (b as u64) + 1;
+                    num0 = mul_mod(num0, sub_mod(alpha_t, alpha_b, Q0), Q0);
+                    num1 = mul_mod(num1, sub_mod(alpha_t, alpha_b, Q1), Q1);
+                }
+                let z0 = mul_mod(num0, inv_den0, Q0);
+                let z1 = mul_mod(num1, inv_den1, Q1);
+                for limb in 0..ESCROW_MASK_LIMBS {
+                    dst[limb][0] = add_mod(dst[limb][0], mul_mod(prf[limb][0], z0, Q0), Q0);
+                    dst[limb][1] = add_mod(dst[limb][1], mul_mod(prf[limb][1], z1, Q1), Q1);
+                }
+            }
+        }
+
+        let share_commit = flow_share_commitment(dc, flow_bytes, tickets_bytes);
+        let total_plain = 12 + flow_bytes.len() + flow_proof_bytes.len() + tickets_bytes.len();
+        if total_plain > ESCROW_MAX_CIPHERTEXT_BYTES {
+            return Err(FlowError::InvalidParameters);
+        }
+        let mut plain = Vec::with_capacity(total_plain);
+        for slice in [flow_bytes, flow_proof_bytes, tickets_bytes] {
+            plain.extend_from_slice(&(slice.len() as u32).to_le_bytes());
+            plain.extend_from_slice(slice);
+        }
+        let (ciphertext, mac_tag) = escrow_stream_xor_and_mac(
+            dc,
+            self.seat,
+            &share_commit,
+            &mask_at_zero,
+            &plain,
+            true,
+        );
+        plain.zeroize();
+        for pair in &mut mask_at_zero {
+            pair.zeroize();
+        }
+        let eval_tags: Vec<[u8; 32]> = mask_at_seats
+            .iter()
+            .enumerate()
+            .map(|(i, eval)| escrow_eval_tag(dc, self.seat, i as u16, eval))
+            .collect();
+        for seat_mask in &mut mask_at_seats {
+            for pair in seat_mask {
+                pair.zeroize();
+            }
+        }
+        let sig_msg = escrow_signing_digest(
+            self.seat,
+            dc,
+            &share_commit,
+            &eval_tags,
+            &ciphertext,
+            &mac_tag,
+        );
+        let (_, signature) = derive_seat_pubkey_and_sign(&self.signing_secret, Some(&sig_msg));
+        Ok((
+            share_commit,
+            FlowShareEscrowCiphertext {
+                voter_seat: self.seat,
+                dc: *dc,
+                share_commit,
+                eval_tags,
+                ciphertext,
+                mac_tag,
+                signature,
+            },
+        ))
+    }
+
+    /// Release this responder seat's outer `(f + 1)` context key share for `dc` (called ONLY
+    /// after verifying a `> 2/3` quorum `SealWire` for `dc`).
+    pub fn release_context_key_share(&self, dc: &[u8; 32]) -> Result<FlowContextKeyShare, FlowError> {
+        let esc = self.escrow.as_ref().ok_or(FlowError::HintUnavailable)?;
+        let n = usize::from(self.num_seats);
+        if esc.voter_subset_seeds.len() != n {
+            return Err(FlowError::InvalidParameters);
+        }
+        let mut voter_evals = Vec::with_capacity(n);
+        for seeds_for_voter in &esc.voter_subset_seeds {
+            if seeds_for_voter.len() != esc.subset_z_at_seat.len() {
+                return Err(FlowError::InvalidParameters);
+            }
+            let mut acc = [[0u64; 2]; ESCROW_MASK_LIMBS];
+            for (sub_seed, z) in seeds_for_voter.iter().zip(&esc.subset_z_at_seat) {
+                let prf = escrow_prf_eval(sub_seed, dc);
+                for limb in 0..ESCROW_MASK_LIMBS {
+                    acc[limb][0] = add_mod(acc[limb][0], mul_mod(prf[limb][0], z[0], Q0), Q0);
+                    acc[limb][1] = add_mod(acc[limb][1], mul_mod(prf[limb][1], z[1], Q1), Q1);
+                }
+            }
+            voter_evals.push(acc);
+        }
+        let sig_msg = context_share_signing_digest(self.seat, dc, &voter_evals);
+        let (_, signature) = derive_seat_pubkey_and_sign(&self.signing_secret, Some(&sig_msg));
+        Ok(FlowContextKeyShare {
+            responder_seat: self.seat,
+            dc: *dc,
+            voter_evals,
+            signature,
+        })
+    }
+}
+
+/// Verify a responder's [`FlowContextKeyShare`] against `epoch_key` and `dc`.
+pub fn verify_context_key_share(
+    epoch_key: &FlowEpochKey,
+    dc: &[u8; 32],
+    share: &FlowContextKeyShare,
+) -> bool {
+    let n = epoch_key.num_seats();
+    let idx = usize::from(share.responder_seat);
+    if share.dc != *dc
+        || idx >= n
+        || share.voter_evals.len() != n
+        || share
+            .voter_evals
+            .iter()
+            .flatten()
+            .any(|p| p[0] >= Q0 || p[1] >= Q1)
+    {
+        return false;
+    }
+    let sig_msg = context_share_signing_digest(share.responder_seat, dc, &share.voter_evals);
+    verify_seat_signature(&epoch_key.seat_pubkeys[idx], &sig_msg, &share.signature)
+}
+
+/// Unlock and verify a voter's [`FlowShareEscrowCiphertext`] using `>= f + 1` valid
+/// [`FlowContextKeyShare`]s for `dc`, checking `expected_commit` and producing accurate
+/// self-incriminating [`FlowEscrowBlame`] on any voter commitment/ciphertext mismatch.
+pub fn open_escrowed_share(
+    epoch_key: &FlowEpochKey,
+    dc: &[u8; 32],
+    expected_commit: &[u8; 32],
+    escrow: &FlowShareEscrowCiphertext,
+    context_shares: &[FlowContextKeyShare],
+) -> Result<FlowOpenedEscrowPayload, FlowEscrowOpenError> {
+    if epoch_key.check_shape().is_err() {
+        return Err(FlowEscrowOpenError::InvalidParameters);
+    }
+    let n = epoch_key.num_seats();
+    let inner_t = epoch_key.threshold_weight as usize;
+    let outer_t = FlowKeyDeal::default_outer_escrow_threshold(n, inner_t);
+    let voter_idx = usize::from(escrow.voter_seat);
+    if voter_idx >= n || escrow.eval_tags.len() != n {
+        return Err(FlowEscrowOpenError::InvalidParameters);
+    }
+    if escrow.dc != *dc {
+        return Err(FlowEscrowOpenError::ContextMismatch);
+    }
+    if escrow.share_commit != *expected_commit {
+        return Err(FlowEscrowOpenError::CommitMismatch);
+    }
+    let voter_sig_msg = escrow_signing_digest(
+        escrow.voter_seat,
+        dc,
+        &escrow.share_commit,
+        &escrow.eval_tags,
+        &escrow.ciphertext,
+        &escrow.mac_tag,
+    );
+    if !verify_seat_signature(
+        &epoch_key.seat_pubkeys[voter_idx],
+        &voter_sig_msg,
+        &escrow.signature,
+    ) {
+        return Err(FlowEscrowOpenError::InvalidVoterSignature(escrow.voter_seat));
+    }
+
+    // Deduplicate valid signed context shares for `dc`.
+    let mut valid_ctx: Vec<&FlowContextKeyShare> = Vec::with_capacity(n);
+    let mut seen = std::collections::BTreeSet::new();
+    for cs in context_shares {
+        if seen.contains(&cs.responder_seat) {
+            continue;
+        }
+        if verify_context_key_share(epoch_key, dc, cs) {
+            seen.insert(cs.responder_seat);
+            valid_ctx.push(cs);
+        }
+    }
+    if valid_ctx.len() < outer_t {
+        return Err(FlowEscrowOpenError::InsufficientContextShares {
+            got: valid_ctx.len(),
+            need: outer_t,
+        });
+    }
+
+    // Select context shares matching `escrow.eval_tags[responder_seat]`.
+    let matching: Vec<&FlowContextKeyShare> = valid_ctx
+        .iter()
+        .copied()
+        .filter(|cs| {
+            let r_idx = usize::from(cs.responder_seat);
+            escrow_eval_tag(dc, escrow.voter_seat, cs.responder_seat, &cs.voter_evals[voter_idx])
+                == escrow.eval_tags[r_idx]
+        })
+        .collect();
+    if matching.len() < outer_t {
+        return Err(FlowEscrowOpenError::BlameVoter(FlowEscrowBlame {
+            accused_voter_seat: escrow.voter_seat,
+            dc: *dc,
+            share_commit: escrow.share_commit,
+            reason: FlowEscrowBlameReason::InconsistentEvalTags,
+        }));
+    }
+
+    let chosen = &matching[..outer_t];
+    let responder_seats: Vec<u16> = chosen.iter().map(|cs| cs.responder_seat).collect();
+    let lambdas = lagrange_at_zero_crt(&responder_seats);
+    let mut mask_at_zero = [[0u64; 2]; ESCROW_MASK_LIMBS];
+    for (cs, lw) in chosen.iter().zip(&lambdas) {
+        let eval = &cs.voter_evals[voter_idx];
+        for limb in 0..ESCROW_MASK_LIMBS {
+            mask_at_zero[limb][0] = add_mod(
+                mask_at_zero[limb][0],
+                mul_mod(lw[0], eval[limb][0], Q0),
+                Q0,
+            );
+            mask_at_zero[limb][1] = add_mod(
+                mask_at_zero[limb][1],
+                mul_mod(lw[1], eval[limb][1], Q1),
+                Q1,
+            );
+        }
+    }
+
+    let (plain, expected_mac) = escrow_stream_xor_and_mac(
+        dc,
+        escrow.voter_seat,
+        &escrow.share_commit,
+        &mask_at_zero,
+        &escrow.ciphertext,
+        false,
+    );
+    if expected_mac != escrow.mac_tag || plain.len() < 12 {
+        return Err(FlowEscrowOpenError::BlameVoter(FlowEscrowBlame {
+            accused_voter_seat: escrow.voter_seat,
+            dc: *dc,
+            share_commit: escrow.share_commit,
+            reason: FlowEscrowBlameReason::InvalidEscrowCiphertext,
+        }));
+    }
+
+    let read_slice = |buf: &[u8], at: &mut usize| -> Option<Vec<u8>> {
+        let end_len = at.checked_add(4)?;
+        if end_len > buf.len() {
+            return None;
+        }
+        let len = u32::from_le_bytes(buf[*at..end_len].try_into().unwrap()) as usize;
+        let end = end_len.checked_add(len)?;
+        if end > buf.len() {
+            return None;
+        }
+        *at = end;
+        Some(buf[end_len..end].to_vec())
+    };
+    let mut cursor = 0usize;
+    let parsed = (|| {
+        let f = read_slice(&plain, &mut cursor)?;
+        let p = read_slice(&plain, &mut cursor)?;
+        let t = read_slice(&plain, &mut cursor)?;
+        (cursor == plain.len()).then_some((f, p, t))
+    })();
+    let Some((flow_bytes, flow_proof_bytes, tickets_bytes)) = parsed else {
+        return Err(FlowEscrowOpenError::BlameVoter(FlowEscrowBlame {
+            accused_voter_seat: escrow.voter_seat,
+            dc: *dc,
+            share_commit: escrow.share_commit,
+            reason: FlowEscrowBlameReason::InvalidEscrowCiphertext,
+        }));
+    };
+    if flow_share_commitment(dc, &flow_bytes, &tickets_bytes) != escrow.share_commit {
+        return Err(FlowEscrowOpenError::BlameVoter(FlowEscrowBlame {
+            accused_voter_seat: escrow.voter_seat,
+            dc: *dc,
+            share_commit: escrow.share_commit,
+            reason: FlowEscrowBlameReason::ShareCommitMismatch,
+        }));
+    }
+    Ok(FlowOpenedEscrowPayload {
+        flow_bytes,
+        flow_proof_bytes,
+        tickets_bytes,
+    })
+}
+
+// ============================================================================
+// 9. Unit Tests
 // ============================================================================
 
 #[cfg(test)]
@@ -3212,5 +4078,95 @@ mod tests {
 
         // Even under a valid real Ed25519 epoch key, a zeroed/forged share signature is rejected.
         assert_eq!(reconstruct_excess_demand(&deal.epoch_key, &agg, 7, &shares), Err(FlowError::InvalidShareSignature(0)));
+    }
+
+    #[test]
+    fn two_tier_context_escrow_opens_2f_plus_1_shares_from_f_plus_1_honest_responders_and_blames_tampering() {
+        // N = 4, f = 1: inner FlowEpochKey threshold = 3 (2f + 1), outer context threshold = 2 (f + 1).
+        let deal = FlowKeyDeal::deal_seeded([0x7A; 32], 4, 3, 0, 0).unwrap();
+        assert_eq!(deal.seat_secrets[0].outer_escrow_threshold(), Some(2));
+        for sk in &deal.seat_secrets {
+            let wire = sk.to_bytes().unwrap();
+            let round = FlowSeatSecret::from_bytes(&wire).unwrap();
+            assert_eq!(round.outer_escrow_threshold(), Some(2));
+        }
+
+        let venue = [0x31; 32];
+        let buy = FlowOrderSpec { side: FlowSide::Buy, lot_qty: 90, limit_tick: 64 };
+        let sell = FlowOrderSpec { side: FlowSide::Sell, lot_qty: 40, limit_tick: 48 };
+        let b_sched = FlowStepSchedule::from_limit_order(buy).unwrap();
+        let s_sched = FlowStepSchedule::from_limit_order(sell).unwrap();
+        let (ct_b, _) = encrypt_flow_limit_order(&deal.epoch_key, venue, buy, 5, make_escrow_note(venue, &b_sched, 5, 500, 1), PAYEE, &[0x11; 32]).unwrap();
+        let (ct_s, _) = encrypt_flow_limit_order(&deal.epoch_key, venue, sell, 5, make_escrow_note(venue, &s_sched, 5, 500, 2), PAYEE, &[0x22; 32]).unwrap();
+        let agg = sum_flow_batch(&[ct_b, ct_s]);
+
+        let dc = flow_decryption_context(&[0xAA; 32], 12, &[0xBB; 32], &[0xCC; 32]);
+        let other_dc = flow_decryption_context(&[0xAA; 32], 12, &[0xBD; 32], &[0xCC; 32]);
+
+        // Seats 0, 1 (honest) and 2 (Byzantine withholding) vote and attach escrowed inner shares; seat 3 is offline.
+        let mut escrows = Vec::new();
+        for seat in 0..3usize {
+            let inner = deal.seat_secrets[seat].partial_decrypt(&agg, 12).unwrap();
+            let (commit, esc) = deal.seat_secrets[seat]
+                .seal_escrowed_share(&dc, &inner.to_bytes(), &[0xEE; 16], &[seat as u8; 8])
+                .unwrap();
+            let decoded = FlowShareEscrowCiphertext::from_bytes(&esc.to_bytes()).unwrap();
+            assert_eq!(decoded, esc);
+            escrows.push((commit, decoded));
+        }
+
+        // Sub-threshold (< f + 1 = 1 share) or wrong-context shares cannot open any escrowed share.
+        let ctx0 = FlowContextKeyShare::from_bytes(
+            &deal.seat_secrets[0].release_context_key_share(&dc).unwrap().to_bytes(),
+        )
+        .unwrap();
+        let ctx1_wrong_dc = deal.seat_secrets[1].release_context_key_share(&other_dc).unwrap();
+        assert_eq!(
+            open_escrowed_share(&deal.epoch_key, &dc, &escrows[2].0, &escrows[2].1, &[ctx0.clone(), ctx1_wrong_dc]),
+            Err(FlowEscrowOpenError::InsufficientContextShares { got: 1, need: 2 })
+        );
+
+        // Seat 2 withholds its AnchorOpened reply, and seat 3 is offline: ONLY seats 0 and 1 (f + 1 = 2)
+        // release their outer context shares -> all 3 inner FlowBatchShares open in 1 round!
+        let ctx1 = deal.seat_secrets[1].release_context_key_share(&dc).unwrap();
+        let mut opened_shares = Vec::with_capacity(3);
+        for (seat, (commit, esc)) in escrows.iter().enumerate() {
+            let payload = open_escrowed_share(
+                &deal.epoch_key,
+                &dc,
+                commit,
+                esc,
+                &[ctx0.clone(), ctx1.clone()],
+            )
+            .unwrap();
+            assert_eq!(payload.flow_proof_bytes, vec![0xEE; 16]);
+            assert_eq!(payload.tickets_bytes, vec![seat as u8; 8]);
+            opened_shares.push(FlowBatchShare::from_bytes(&payload.flow_bytes).unwrap());
+        }
+        let demand = reconstruct_excess_demand(&deal.epoch_key, &agg, 12, &opened_shares).unwrap();
+        assert_eq!(demand.buy_demand_by_tick[64], 90);
+        assert_eq!(demand.sell_supply_by_tick[48], 40);
+
+        // Accurate blaming: if voter 2 signs a corrupted ciphertext or mismatched eval_tags, voter 2 is blamed!
+        let mut bad_ct = escrows[2].1.clone();
+        bad_ct.ciphertext[0] ^= 0x55;
+        let msg = escrow_signing_digest(
+            bad_ct.voter_seat,
+            &bad_ct.dc,
+            &bad_ct.share_commit,
+            &bad_ct.eval_tags,
+            &bad_ct.ciphertext,
+            &bad_ct.mac_tag,
+        );
+        bad_ct.signature = derive_seat_pubkey_and_sign(&deal.seat_secrets[2].signing_secret, Some(&msg)).1;
+        assert_eq!(
+            open_escrowed_share(&deal.epoch_key, &dc, &bad_ct.share_commit, &bad_ct, &[ctx0, ctx1]),
+            Err(FlowEscrowOpenError::BlameVoter(FlowEscrowBlame {
+                accused_voter_seat: 2,
+                dc,
+                share_commit: bad_ct.share_commit,
+                reason: FlowEscrowBlameReason::InvalidEscrowCiphertext,
+            }))
+        );
     }
 }

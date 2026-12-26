@@ -57,7 +57,9 @@ struct Net {
 }
 
 async fn net(dir: &Path) -> Net {
-    let made = generate_cluster_configs(&KeygenOptions { max_seqs: 2, max_rounds: 1, ticket_bits: 1, ..KeygenOptions::new(dir.join("net")) }).unwrap();
+    let mut made = generate_cluster_configs(&KeygenOptions { max_seqs: 2, max_rounds: 1, ticket_bits: 1, ..KeygenOptions::new(dir.join("net")) }).unwrap();
+    let dead_l1 = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    made.manifest.l1_rpc_url = format!("http://{dead_l1}");
     let key_file = dir.join("onion.key");
     write_secret_0600(&key_file, &[0x3c; 32]).unwrap();
     let cfg = RoleConfig {
@@ -119,11 +121,13 @@ async fn a_wallet_asks_a_sequencer_through_two_relays() {
         // The same answers as of the node itself, for what it shows and for orders its state machine judges.
         let swap = shielded_swap();
         let quote = json!({ "sell": true, "amount": "1000000" });
-        let asked: [(&str, Option<&Value>); 6] = [
+        let rpc_health = json!({ "method": "health" });
+        let asked: [(&str, Option<&Value>); 7] = [
             ("/health", None),
             ("/network", None),
             ("/ticket-keys?seq=0&round=none", None),
             ("/quote", Some(&quote)),
+            ("/rpc", Some(&rpc_health)),
             ("/swap", Some(&swap)),
             ("/no-such-thing", None),
         ];
@@ -141,7 +145,16 @@ async fn a_wallet_asks_a_sequencer_through_two_relays() {
         assert_eq!(http(&local, "/solana", Some(&json!({ "method": "getProgramAccounts", "params": ["a"] }))).0, 400);
         assert_eq!(http(&local, "/v1/oblivious/l1-snapshot", None).0, 502, "no vault to show");
         assert_eq!(http(&direct, "/health", None).0, 200);
-        assert_eq!(http(&direct, "/quote", Some(&quote)).0, 200);
+        assert_eq!(http(&direct, "/rpc", Some(&rpc_health)).0, 200);
+        let (quote_status, quote_refused) = http(&direct, "/quote", Some(&quote));
+        assert!(
+            quote_status == 400
+                && quote_refused["error"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with(solana_squared_node::health::LACKS),
+            "without L1 or a certified batch, ledger state queries wait: {quote_refused}"
+        );
         let (status, refused) = http(&direct, "/swap", Some(&swap));
         assert!(status == 400 && !refused["error"].as_str().unwrap().starts_with("the request:"), "the state machine judged it: {refused}");
         // Peers' messages have a token, and no way in here.
@@ -149,7 +162,7 @@ async fn a_wallet_asks_a_sequencer_through_two_relays() {
 
         // The egress relay sees one length for all of these, and none of their words.
         let seen = std::mem::take(&mut *sent.lock().unwrap());
-        assert_eq!(seen.len(), 16);
+        assert_eq!(seen.len(), 18);
         for wire in &seen {
             assert_eq!(wire.len(), seen[0].len());
             for word in [&b"swap"[..], b"quote", b"health", b"getBalance", &[b'7'; 16]] {
