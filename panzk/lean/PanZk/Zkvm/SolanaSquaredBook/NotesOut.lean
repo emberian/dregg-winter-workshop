@@ -35,6 +35,13 @@ theorem Dg.words_inj {a b : Dg} (h : a.words = b.words) : a = b := by
   obtain ⟨rfl, rfl, rfl, rfl⟩ := h
   rfl
 
+/-- The opening for a single payment. Its amount is a natural number
+that must agree exactly with the public word of the spend. -/
+def PaymentOpening (P : PanZk.Pool.NoteLedger.Asked) (d : Nat) (scope : List Word)
+    (L₀ : Notes) (nf₀ nf₁ : Dg) (n : Nat) : Prop :=
+  ∃ (pub : SpendPub) (q : Word) (o : ExitOpen d scope), ExitOpen.Of pub q o ∧ q.toNat = n ∧ o.in₀.Hashed P ∧ o.in₁.Hashed P ∧
+      pub.nf₀ = nf₀.words ∧ pub.nf₁ = nf₁.words ∧ pub.anchor ∈ L₀.anchors ∧ pub.nf₀ ∉ L₀.spent ∧ pub.nf₁ ∉ L₀.spent
+
 /-- **What a finished check of a note's exit is of**, for the account at `k` under the key `x` whose notes, in the state with the commitment `cm` that the account stands in, are `L₀`: a spend whose
 trace opens, under a root those notes keep, with the two nullifiers the vault is shown, which the notes do not have, and that moves out the lamports the vault pays. -/
 def SpendSeen (N : Native M) (H : Comp) (P : PanZk.Pool.NoteLedger.Asked) (d : Nat) (scope : List Word) (vault k x cm : Dg) (L₀ : Notes) : Prop :=
@@ -45,18 +52,18 @@ def SpendSeen (N : Native M) (H : Comp) (P : PanZk.Pool.NoteLedger.Asked) (d : N
 /-- **A frozen vault pays every note.** The account at `k` holds notes that its lamports covered at the last settlement. `F` is what the vault paid out of it since the freeze
 and the nullifiers it was shown, with the notes' ledger `L` behind. A check has finished of a spend that moves `n` lamports to `to`, with nullifiers the vault has not been
 shown. Then the vault pays them, and what it keeps after is behind the notes again. -/
-theorem a_frozen_vault_pays_every_note (nb : ¬ Broken H Q) {v : Vault} (h : Reached H Q N vault v) (f : v.frozen = true) {s : L2State} (u : Under H Q v s)
+theorem a_frozen_vault_pays_open_note (nb : ¬ Broken H Q) {v : Vault} (h : Reached H Q N vault v) (f : v.frozen = true) {s : L2State} (u : Under H Q v s)
     {k : Key} {w : VkAccount} (here : (k, .vk w) ∈ s.accounts) {L₀ L : Notes} {F : PanZk.Zkvm.ShieldedFrozenExit.Left}
-    (seen : SpendSeen N H P d scope vault (nar k) (nar w.vk) (stand v.went (slot k) (nar w.commitment)) L₀)
     (covered : L₀.live PanZk.Zkvm.ShieldedFrozenExit.lamports ≤ lam (.vk w)) (behind : Behind P d scope L₀ F L)
     (paid : out v.escaped (slot k) = F.paid) (marks : ∀ m ∈ F.marks, ∃ nf : Dg, nf.words = m ∧ (slot k, nf) ∈ v.shown)
     {now n : Nat} {to nf₀ nf₁ : Dg}
+    (opening : PaymentOpening P d scope L₀ nf₀ nf₁ n)
     (shown : N.proves (nar w.vk) (noteOut H vault (nar k) to (stand v.went (slot k) (nar w.commitment)) nf₀ nf₁ n) = true)
     (new : (slot k, nf₀) ∉ v.shown ∧ (slot k, nf₁) ∉ v.shown) (pos : 0 < n) :
     (∃ v' G L', Moves H Q N vault now v [(to, n)] v' ∧ v'.frozen = true ∧ Under H Q v' s ∧ Behind P d scope L₀ G L' ∧ out v'.escaped (slot k) = G.paid ∧
         ∀ m ∈ G.marks, ∃ nf : Dg, nf.words = m ∧ (slot k, nf) ∈ v'.shown) ∨
       ∃ o : ExitOpen d scope, ∃ y ∈ [o.in₀, o.in₁], Break P d L₀.made y := by
-  obtain ⟨pub, q, o, of, en, h₀, h₁, e₀, e₁, known, s₀, s₁⟩ := seen to nf₀ nf₁ n shown
+  obtain ⟨pub, q, o, of, en, h₀, h₁, e₀, e₁, known, s₀, s₁⟩ := opening
   have m₀ : pub.nf₀ ∉ F.marks := fun hm => by
     obtain ⟨nf, e, sh⟩ := marks _ hm
     obtain rfl : nf = nf₀ := Dg.words_inj (e.trans e₀)
@@ -80,6 +87,20 @@ theorem a_frozen_vault_pays_every_note (nb : ¬ Broken H Q) {v : Vault} (h : Rea
     · exact .inr ⟨o, br⟩
   · exact .inr ⟨o, br⟩
 
-#assert_std_axioms Dg.words_inj a_frozen_vault_pays_every_note
+theorem a_frozen_vault_pays_every_note (nb : ¬ Broken H Q) {v : Vault} (h : Reached H Q N vault v) (f : v.frozen = true) {s : L2State} (u : Under H Q v s)
+    {k : Key} {w : VkAccount} (here : (k, .vk w) ∈ s.accounts) {L₀ L : Notes} {F : PanZk.Zkvm.ShieldedFrozenExit.Left}
+    (seen : SpendSeen N H P d scope vault (nar k) (nar w.vk) (stand v.went (slot k) (nar w.commitment)) L₀)
+    (covered : L₀.live PanZk.Zkvm.ShieldedFrozenExit.lamports ≤ lam (.vk w)) (behind : Behind P d scope L₀ F L)
+    (paid : out v.escaped (slot k) = F.paid) (marks : ∀ m ∈ F.marks, ∃ nf : Dg, nf.words = m ∧ (slot k, nf) ∈ v.shown)
+    {now n : Nat} {to nf₀ nf₁ : Dg}
+    (shown : N.proves (nar w.vk) (noteOut H vault (nar k) to (stand v.went (slot k) (nar w.commitment)) nf₀ nf₁ n) = true)
+    (new : (slot k, nf₀) ∉ v.shown ∧ (slot k, nf₁) ∉ v.shown) (pos : 0 < n) :
+    (∃ v' G L', Moves H Q N vault now v [(to, n)] v' ∧ v'.frozen = true ∧ Under H Q v' s ∧ Behind P d scope L₀ G L' ∧ out v'.escaped (slot k) = G.paid ∧
+        ∀ m ∈ G.marks, ∃ nf : Dg, nf.words = m ∧ (slot k, nf) ∈ v'.shown) ∨
+      ∃ o : ExitOpen d scope, ∃ y ∈ [o.in₀, o.in₁], Break P d L₀.made y :=
+  a_frozen_vault_pays_open_note nb h f u here covered behind paid marks
+    (seen to nf₀ nf₁ n shown) shown new pos
+
+#assert_std_axioms Dg.words_inj a_frozen_vault_pays_open_note a_frozen_vault_pays_every_note
 
 end PanZk.Zkvm.SolanaSquared.Book

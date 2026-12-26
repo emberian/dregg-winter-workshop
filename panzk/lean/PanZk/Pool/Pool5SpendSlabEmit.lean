@@ -957,13 +957,25 @@ def ValidInput5.cm {d : Nat} {poolRoot poolScope nf txAsset : List (BitVec 64)}
     List (BitVec 64) :=
   note5Commit v.asset v.amt (ownerRoot5 (pkPrf5 v.skSpend) v.guardRoot) v.appTag v.salt
 
+/-- Bind each field hashed by a note opening to the actual input slot,
+including for dummy notes. -/
+structure ValidInput5.AtWords {d : Nat} {root scope nf asset : List (BitVec 64)}
+    {eff : BitVec 64} (v : ValidInput5 d root scope nf asset eff)
+    (w : Nat → BitVec 64) (i : Nat) : Prop where
+  sk : v.skSpend = w4 w (inB d i + 1)
+  guard : v.guardRoot = w4 w (inB d i + 5)
+  token : v.asset = w4 w (inB d i + 9)
+  value : v.amt = w (inB d i + 13)
+  tag : v.appTag = w4 w (inB d i + 14)
+  salt : v.salt = w3 w (inB d i + 18)
+
 /-- Input slot `i` of a satisfying trace decodes to an opening whose commitment is the trace's
 commitment words `w4 w (inB d i + 972)` and whose leaf index is the trace's word
 `w (inB d i + 21)`. -/
-theorem decode_input5 (w : Nat → BitVec 64) (d i : Nat) (hd : 2 * d < 64)
+theorem decode_input5_traced (w : Nat → BitVec 64) (d i : Nat) (hd : 2 * d < 64)
     (h : ∀ r ∈ input5Rows d i, r.Sat w) :
     ∃ v : ValidInput5 d (w4 w 0) (w4 w 4) (w4 w (8 + 4 * i)) (w4 w 37) (w (42 + i)),
-      v.cm = w4 w (inB d i + 972) ∧ v.leafIdx = w (inB d i + 21) := by
+      v.cm = w4 w (inB d i + 972) ∧ v.leafIdx = w (inB d i + 21) ∧ v.AtWords w i := by
   let b := inB d i
   unfold input5Rows at h
   simp only [forall_mem_append', forall_mem_singleton', forall_mem_map_range] at h
@@ -1021,7 +1033,7 @@ theorem decode_input5 (w : Nat → BitVec 64) (d i : Nat) (hd : 2 * d < 64)
       rw [← hpmod, Nat.mod_eq_of_lt hlt2d]
     refine ⟨⟨false, w4 w (b + 1), w4 w (b + 5), w4 w (b + 9), w (b + 13), w4 w (b + 14),
       w3 w (b + 18), w (b + 21), rfl, rfl, rfl, rfl, rfl, fun _ => hlt4d, (fun h => nomatch h),
-      (fun h => nomatch h), hnfEq', ?_, ?_, ?_, ?_⟩, hcmEq.symm, rfl⟩
+      (fun h => nomatch h), hnfEq', ?_, ?_, ?_, ?_⟩, hcmEq.symm, rfl, ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩⟩
     · unfold SlabAndRow.Sat at heffRow
       simp only [eval_not, eval_word, hreal, BitVec.not_zero, BitVec.allOnes_and,
         BitVec.xor_eq_zero_iff] at heffRow
@@ -1060,11 +1072,18 @@ theorem decode_input5 (w : Nat → BitVec 64) (d i : Nat) (hd : 2 * d < 64)
     refine ⟨⟨true, w4 w (b + 1), w4 w (b + 5), w4 w (b + 9), w (b + 13), w4 w (b + 14),
       w3 w (b + 18), w (b + 21), rfl, rfl, rfl, rfl, rfl, (fun h => nomatch h),
       (fun _ => hidxDummy hdummy), (fun _ => hamt0), hnfEq', ?_,
-      (fun h => nomatch h), (fun h => nomatch h), (fun h => nomatch h)⟩, hcmEq.symm, rfl⟩
+      (fun h => nomatch h), (fun h => nomatch h), (fun h => nomatch h)⟩, hcmEq.symm, rfl, ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩⟩
     unfold SlabAndRow.Sat at heffRow
     simp only [eval_not, eval_word, hdummy, BitVec.not_allOnes, BitVec.zero_and,
       BitVec.zero_xor] at heffRow
     exact heffRow
+
+theorem decode_input5 (w : Nat → BitVec 64) (d i : Nat) (hd : 2 * d < 64)
+    (h : ∀ r ∈ input5Rows d i, r.Sat w) :
+    ∃ v : ValidInput5 d (w4 w 0) (w4 w 4) (w4 w (8 + 4 * i)) (w4 w 37) (w (42 + i)),
+      v.cm = w4 w (inB d i + 972) ∧ v.leafIdx = w (inB d i + 21) := by
+  obtain ⟨v, cm, idx, _⟩ := decode_input5_traced w d i hd h
+  exact ⟨v, cm, idx⟩
 
 def decode_output5 (w : Nat → BitVec 64) (d j : Nat) (h : ∀ r ∈ output5Rows d j, r.Sat w) :
     ValidOutput5 (w4 w 37) (w4 w (16 + 4 * j)) (w (outB d j)) := by
@@ -1098,7 +1117,7 @@ Every satisfying trace of `pool5SpendCircuit d` (`2 * d < 64`) proves:
   over the naturals, and
 * `pubOut ≠ 0 → pubAsset = txAsset`, and `pubOut = 0 → pubAsset = 0`: the public-flow mask, word
   `41`, is of `pubOut` itself, so a spend that moves nothing out publishes no asset. -/
-theorem pool5SpendCircuit_sat_implies_valid (d : Nat) (hd : 2 * d < 64)
+theorem pool5SpendCircuit_sat_implies_traced (d : Nat) (hd : 2 * d < 64)
     (poolRoot poolScope nf0 nf1 cmOut0 cmOut1 cmOut2 pubAsset binding : List (BitVec 64))
     (pubOut : BitVec 64)
     (hRoot : poolRoot.length = 4) (hScope : poolScope.length = 4)
@@ -1112,9 +1131,9 @@ theorem pool5SpendCircuit_sat_implies_valid (d : Nat) (hd : 2 * d < 64)
     ∃ (txAsset : List (BitVec 64)) (eff0 eff1 o0 o1 o2 : BitVec 64),
       txAsset.length = 4 ∧
       (∃ v0 : ValidInput5 d poolRoot poolScope nf0 txAsset eff0,
-        v0.cm = w4 w (inB d 0 + 972) ∧ v0.leafIdx = w (inB d 0 + 21)) ∧
+        v0.cm = w4 w (inB d 0 + 972) ∧ v0.leafIdx = w (inB d 0 + 21) ∧ v0.AtWords w 0) ∧
       (∃ v1 : ValidInput5 d poolRoot poolScope nf1 txAsset eff1,
-        v1.cm = w4 w (inB d 1 + 972) ∧ v1.leafIdx = w (inB d 1 + 21)) ∧
+        v1.cm = w4 w (inB d 1 + 972) ∧ v1.leafIdx = w (inB d 1 + 21) ∧ v1.AtWords w 1) ∧
       Nonempty (ValidOutput5 txAsset cmOut0 o0) ∧
       Nonempty (ValidOutput5 txAsset cmOut1 o1) ∧
       Nonempty (ValidOutput5 txAsset cmOut2 o2) ∧
@@ -1143,8 +1162,8 @@ theorem pool5SpendCircuit_sat_implies_valid (d : Nat) (hd : 2 * d < 64)
     forall_mem_append'] at hand
   obtain ⟨⟨⟨⟨⟨⟨hi0, hi1⟩, ho0⟩, ho1⟩, ho2⟩, hcons⟩, hneq⟩ := hand
   have hNfNeq : w4 w 8 ≠ w4 w 12 := neqNfRows_sound hneq
-  have dIn0 := decode_input5 w d 0 hd hi0
-  have dIn1 := decode_input5 w d 1 hd hi1
+  have dIn0 := decode_input5_traced w d 0 hd hi0
+  have dIn1 := decode_input5_traced w d 1 hd hi1
   let dOut0 := decode_output5 w d 0 ho0
   let dOut1 := decode_output5 w d 1 ho1
   let dOut2 := decode_output5 w d 2 ho2
@@ -1185,6 +1204,36 @@ theorem pool5SpendCircuit_sat_implies_valid (d : Nat) (hd : 2 * d < 64)
   rw [hRootEq, hScopeEq, hNf0Eq, hNf1Eq, hCm0Eq, hCm1Eq, hCm2Eq, hPubAEq, hpo]
   exact ⟨w4 w 37, w 42, w 43, w (outB d 0), w (outB d 1), w (outB d 2),
     rfl, dIn0, dIn1, ⟨dOut0⟩, ⟨dOut1⟩, ⟨dOut2⟩, hBal, hPubNz, hNfNeq, hPubCases, hPubZ⟩
+
+theorem pool5SpendCircuit_sat_implies_valid (d : Nat) (hd : 2 * d < 64)
+    (poolRoot poolScope nf0 nf1 cmOut0 cmOut1 cmOut2 pubAsset binding : List (BitVec 64))
+    (pubOut : BitVec 64)
+    (hRoot : poolRoot.length = 4) (hScope : poolScope.length = 4)
+    (hNf0 : nf0.length = 4) (hNf1 : nf1.length = 4)
+    (hCm0 : cmOut0.length = 4) (hCm1 : cmOut1.length = 4) (hCm2 : cmOut2.length = 4)
+    (hPubA : pubAsset.length = 4) (_hBind : binding.length = 4)
+    (w : Nat → BitVec 64)
+    (h : (pool5SpendCircuit d).Sat
+      (poolRoot ++ poolScope ++ nf0 ++ nf1 ++ cmOut0 ++ cmOut1 ++ cmOut2 ++
+        pubAsset ++ [pubOut] ++ binding) w) :
+    ∃ (txAsset : List (BitVec 64)) (eff0 eff1 o0 o1 o2 : BitVec 64),
+      txAsset.length = 4 ∧
+      (∃ v0 : ValidInput5 d poolRoot poolScope nf0 txAsset eff0,
+        v0.cm = w4 w (inB d 0 + 972) ∧ v0.leafIdx = w (inB d 0 + 21)) ∧
+      (∃ v1 : ValidInput5 d poolRoot poolScope nf1 txAsset eff1,
+        v1.cm = w4 w (inB d 1 + 972) ∧ v1.leafIdx = w (inB d 1 + 21)) ∧
+      Nonempty (ValidOutput5 txAsset cmOut0 o0) ∧
+      Nonempty (ValidOutput5 txAsset cmOut1 o1) ∧
+      Nonempty (ValidOutput5 txAsset cmOut2 o2) ∧
+      eff0.toNat + eff1.toNat = o0.toNat + o1.toNat + o2.toNat + pubOut.toNat ∧
+      (pubOut ≠ 0#64 → pubAsset = txAsset) ∧
+      nf0 ≠ nf1 ∧
+      (pubAsset = txAsset ∨ pubAsset = List.replicate 4 0#64) ∧
+      (pubOut = 0#64 → pubAsset = List.replicate 4 0#64) := by
+  obtain ⟨a, e, f, x, y, z, ha, ⟨u, hu, iu, _⟩, ⟨v, hv, iv, _⟩, rest⟩ :=
+    pool5SpendCircuit_sat_implies_traced d hd poolRoot poolScope nf0 nf1 cmOut0 cmOut1 cmOut2
+      pubAsset binding pubOut hRoot hScope hNf0 hNf1 hCm0 hCm1 hCm2 hPubA _hBind w h
+  exact ⟨a, e, f, x, y, z, ha, ⟨u, hu, iu⟩, ⟨v, hv, iv⟩, rest⟩
 
 /-- A non-dummy `ValidInput5` witness against `pool5Root d leaves` resolves its slot. -/
 theorem validInput5_extract_slot (d : Nat) (leaves : Pool)
