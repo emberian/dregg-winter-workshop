@@ -3260,9 +3260,9 @@ impl Sequencer {
         }
     }
 
-    /// The proof of `t` is here and good. What it took counts for the next.
+    /// The proof of `t` is here and good. What it took one of the network's own counts for the next; a stranger may have kept it for as long as it liked.
     fn proved(&mut self, c: &Common, t: &Task, by: u32) -> NodeEffect {
-        let since = self.lent.remove(t).and_then(|l| l.of(by)).map(|l| l.since);
+        let since = self.lent.remove(t).and_then(|l| l.of(by)).filter(|_| !is_stranger(by)).map(|l| l.since);
         if let (Some(r), Some(since)) = (&mut self.roots, since) {
             r.pace.proved(t, c.now_ms.saturating_sub(since));
         }
@@ -4038,6 +4038,30 @@ mod tests {
     use crate::wire::RpcRequest;
     use panzk_zkvm::solana_squared::solana_key;
     use panzk_zkvm::solana_squared::step::Keys;
+
+    /// A stranger that brings each good proof just before its lease is over makes no lease longer, nor what a root that nobody makes is waited for.
+    #[test]
+    fn a_stranger_sets_no_pace() {
+        use crate::prove::{OUTSIDE, STRANGE};
+        let dir = tempfile::tempdir().unwrap();
+        let made = generate_cluster_configs(&KeygenOptions { max_seqs: 2, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.path().join("net")) }).unwrap();
+        let cfg = RoleConfig { wal_dir: dir.path().join("wal"), ..RoleConfig::load(&made.sequencer).unwrap() };
+        let mut node = NodeCore::open(&cfg, &made.manifest).unwrap();
+        let (c, Role::Sequencer(s)) = (&mut node.common, &mut node.of) else { unreachable!() };
+        s.roots = Some(Roots::new(64, lease_ms(c)));
+        let pace = |s: &Sequencer| s.roots.as_ref().unwrap().pace;
+        let (t, was) = (Task::Root { first: 0, last: 1 }, pace(s));
+        let keeps = |s: &mut Sequencer, c: &mut Common, by: u32| {
+            let lease = s.leases(c)(&t);
+            s.lent.entry(t).or_default().lend(by, c.now_ms, c.now_ms + lease);
+            c.now_ms += lease - 1;
+            s.proved(c, &t, by);
+        };
+        (0..20).for_each(|_| keeps(s, c, STRANGE));
+        assert_eq!(pace(s), was);
+        keeps(s, c, OUTSIDE);
+        assert_ne!(pace(s), was, "what one of the network's own takes is measured");
+    }
 
     #[test]
     fn retries_share_input_bytes_and_opening_moves_the_draft() {

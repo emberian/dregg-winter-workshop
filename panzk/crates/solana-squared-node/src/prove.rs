@@ -49,6 +49,8 @@ pub const OUTSIDE: u32 = 1 << 16;
 pub const STRANGE: u32 = 1 << 20;
 /// Strangers whose numbers are remembered.
 const MOST_STRANGERS: usize = 4_096;
+/// What a stranger is told whose proof this node has no room to check now. It may send it again.
+pub const BUSY: &str = "as many proofs of strangers as this node checks at once are being checked: send it again";
 /// How long the sequencer holds a request for which there is no job.
 pub const MOST_WAIT: Duration = Duration::from_secs(25);
 /// How far the clocks of a prover and the sequencer may be apart.
@@ -344,7 +346,7 @@ impl Outside {
         let mut tried = 0;
         loop {
             match self.ask::<String>("POST", SUBMIT_PATH, &body) {
-                Err(e) if tried < 3 && e.contains("Network Error") => {
+                Err(e) if tried < 3 && (e.contains("Network Error") || e.contains(BUSY)) => {
                     tried += 1;
                     std::thread::sleep(Duration::from_secs(1 << tried));
                 }

@@ -1795,6 +1795,17 @@ fn is_same(a: &NodeIn, b: &NodeIn) -> bool {
     }
 }
 
+/// Proofs of strangers that wait for their checks, at most, and one of each stranger. Whatever else waits for a check, a member's batch or a proof of the network's own provers, comes after so many of them and no more.
+const MOST_STRANGE: usize = 8;
+
+/// The stranger whose proof `input` is.
+fn stranger_of(input: &NodeIn) -> Option<u32> {
+    match input {
+        NodeIn::Net { from: PeerId::Prover(id), msg: WireMsg::SubmitProverOutput { .. } } if crate::prove::is_stranger(*id) => Some(*id),
+        _ => None,
+    }
+}
+
 /// Pure role-parameterized `SolanaSquared` node state machine backed by a crash-safe [`Wal`].
 pub struct NodeCore {
     pub role: RoleKind,
@@ -1954,6 +1965,13 @@ impl NodeCore {
         // Whoever waits for the answer sends it again and again meanwhile.
         if self.unchecked.values().any(|u| is_same(&u.0, &input)) {
             return Ok(vec![]);
+        }
+        // A key costs a stranger nothing, nor does a proof that is none. One that was let in is judged to its end.
+        if let Some(id) = stranger_of(&input).filter(|_| rounds == 0) {
+            let theirs: Vec<u32> = self.unchecked.values().filter_map(|u| stranger_of(&u.0)).collect();
+            if theirs.len() >= MOST_STRANGE || theirs.contains(&id) {
+                return Err(crate::prove::BUSY.into());
+            }
         }
         let again = input.clone();
         match judged(rounds, || self.step(input)) {

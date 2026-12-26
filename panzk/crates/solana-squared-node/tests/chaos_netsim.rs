@@ -1693,6 +1693,47 @@ fn no_claim_keeps_out_a_proof() {
     assert!(tell(&mut s, STRANGE + 1, WireMsg::SubmitProverOutput { output }).unwrap().is_empty());
 }
 
+/// Strangers send proofs that are none, each of which this node has to check to know it. Few of them wait at once, one of each stranger, and the proof of the network's own prover is taken meanwhile.
+#[test]
+fn strangers_have_few_proofs_checked_at_once() {
+    use solana_squared_node::{prove::{BUSY, STRANGE}, prover_market::Event, wire::decode_settled_step_batch};
+    let c = cluster((4, 1), |_| ());
+    let mut s = Sim::new(&c, 5, 0, None);
+    for p in [0, 1] {
+        s.nodes.insert(PeerId::Prover(p), None);
+    }
+    let tell = |s: &mut Sim, id: u32, msg: WireMsg| s.nodes.get_mut(&SEQ).unwrap().as_mut().unwrap().handle(NodeIn::Net { from: PeerId::Prover(id), msg });
+    let job = (0..600).find_map(|_| {
+        s.run(TICK);
+        match &tell(&mut s, 9, WireMsg::PollProverJob { prover_id: 9, within: None }).unwrap()[..] {
+            [NodeEffect::Send { msg: WireMsg::ProverJobAssigned { job }, .. }] => job.clone(),
+            other => panic!("{other:?}"),
+        }
+    }).expect("a job");
+    let output = execute_prover_job(&job, c.manifest.bin_profile(), 9, false).unwrap();
+    let ProverOutput::OffchainStepBatch { job_id, seq, settled_wire_hex, .. } = &output else { panic!("a batch's proof") };
+    let good = hex::decode(settled_wire_hex).unwrap();
+    // One bit of the proof is another: it reads, and only its check says that it is none.
+    let bent: Vec<ProverOutput> = (0..).map(|i| good.len() / 3 + 97 * i).take_while(|at| *at < good.len()).filter_map(|at| {
+        let mut b = good.clone();
+        b[at] ^= 1;
+        decode_settled_step_batch(&b)?;
+        Some(ProverOutput::OffchainStepBatch { job_id: *job_id, prover_id: 0, seq: *seq, settled_wire_hex: hex::encode(b) })
+    }).take(120).collect();
+    assert_eq!(bent.len(), 120);
+    let waits = |r: &Result<Vec<NodeEffect>, String>| r.as_ref().is_ok_and(|fx| fx.iter().any(|e| matches!(e, NodeEffect::Check { .. })));
+    // One stranger with many proofs, and then many strangers with one each.
+    let (one, many) = bent.split_at(60);
+    let said: Vec<_> = one.iter().map(|o| tell(&mut s, STRANGE, WireMsg::SubmitProverOutput { output: o.clone() })).collect();
+    assert_eq!(said.iter().filter(|r| waits(r)).count(), 1, "of one stranger one proof waits");
+    let said: Vec<_> = many.iter().zip(1..).map(|(o, k)| tell(&mut s, STRANGE + k, WireMsg::SubmitProverOutput { output: o.clone() })).collect();
+    let n = said.iter().filter(|r| waits(r)).count();
+    assert!((1..8).contains(&n), "{n} more wait");
+    assert!(said.last().unwrap().as_ref().is_err_and(|e| e == BUSY));
+    let fx = tell(&mut s, 9, WireMsg::SubmitProverOutput { output: output.clone() }).unwrap();
+    assert!(fx.iter().any(|e| matches!(e, NodeEffect::Proofs(Event::Proved { by: 9, .. }))), "the network's own is taken");
+}
+
 /// Where the vault takes proofs, a batch has two to be made, and two provers have them at once: the one for L1 waits for no certificate, and not for the committee's proof.
 #[test]
 fn a_batch_s_two_proofs_are_lent_at_once() {

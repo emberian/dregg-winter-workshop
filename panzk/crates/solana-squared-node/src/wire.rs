@@ -1180,6 +1180,8 @@ pub fn read_buy(r: &mut BinReader<'_>) -> Option<Buy> {
     })
 }
 
+/// Calls of one batch that do not run: each is an entry of L1's queue, of which a batch takes so many (`core::sequencer::MOST_DEPOSITS`).
+const MOST_STUCK: usize = 64;
 /// The most bytes that are mostly zeros here: sixteen accounts as large as they come, with room.
 const MOST_SPARSE: usize = 1 << 28;
 const BLOCK: usize = 1 << 10;
@@ -1196,13 +1198,57 @@ fn write_sparse(w: &mut BinWriter, b: &[u8]) {
 }
 
 fn read_sparse(r: &mut BinReader<'_>) -> Option<Vec<u8>> {
-    let mut b = vec![0; Some(r.u32()? as usize).filter(|n| *n <= MOST_SPARSE)?];
+    let len = Some(r.u32()? as usize).filter(|n| *n <= MOST_SPARSE)?;
+    // As they are written, and no other way: each that is not all zeros once, in their order.
+    let (mut some, mut next) = (vec![], 0);
     for _ in 0..r.u32()? {
         let i = r.u32()? as usize;
         let c = r.slice(BLOCK)?;
-        b.chunks_mut(BLOCK).nth(i).filter(|to| to.len() == c.len())?.copy_from_slice(c);
+        let at = i.checked_mul(BLOCK).filter(|at| i >= next && *at < len)?;
+        if c.len() != BLOCK.min(len - at) || c.iter().all(|x| *x == 0) {
+            return None;
+        }
+        some.push((at, c));
+        next = i + 1;
     }
+    let mut b = vec![0; len];
+    some.into_iter().for_each(|(at, c)| b[at..at + c.len()].copy_from_slice(c));
     Some(b)
+}
+
+/// What shows the claims of a batch. One that shows that a call does not run says in a few bytes how much room its accounts take, so they are counted.
+fn read_claim_proofs(r: &mut BinReader<'_>, n: usize) -> Option<Vec<Proof>> {
+    let (mut all, mut stuck) = (vec![], 0);
+    for _ in 0..n {
+        stuck += usize::from(r.0.first() == Some(&STUCK));
+        if stuck > MOST_STUCK {
+            return None;
+        }
+        all.push(read_claim_proof(r)?);
+    }
+    Some(all)
+}
+
+#[test]
+fn room_for_accounts_is_taken_for_so_many_calls_and_written_one_way() {
+    let stuck = |accounts: Vec<u8>| Proof::Stuck(Box::new(StuckProof { data: vec![], message: vec![], accounts, paths: vec![], input: 0 }));
+    let one = encode_claim_proof(&stuck(vec![0; 3 * BLOCK])).unwrap();
+    let read = |n: usize| read_claim_proofs(&mut BinReader::new(&one.repeat(n)), n).map(|l| l.len());
+    assert_eq!((read(MOST_STUCK), read(MOST_STUCK + 1)), (Some(MOST_STUCK), None));
+    let mut b = vec![0; 2 * BLOCK + 5];
+    (b[1], b[2 * BLOCK]) = (1, 2);
+    let said = |len: usize, blocks: &[(u32, &[u8])]| {
+        let mut w = BinWriter::new();
+        w.u32(len as u32);
+        w.u32(blocks.len() as u32);
+        blocks.iter().for_each(|(i, c)| { w.u32(*i); w.bytes(c) });
+        read_sparse(&mut BinReader::new(&w.finish()))
+    };
+    let (first, last, none) = (&b[..BLOCK], &b[2 * BLOCK..], &[0; BLOCK][..]);
+    assert_eq!(said(b.len(), &[(0, first), (2, last)]), Some(b.clone()));
+    for other in [&[(2, last), (0, first)][..], &[(0, first), (0, first), (2, last)], &[(0, first), (1, none), (2, last)], &[(0, first), (3, last)], &[(0, last)]] {
+        assert_eq!(said(b.len(), other), None);
+    }
 }
 
 /// The tag of a message's evidence, and of what is written before one that brings accounts up out of a child.
@@ -1211,6 +1257,8 @@ const MESSAGE: u8 = 7;
 const CHILD: u8 = 41;
 const BROUGHT: u8 = 14;
 const PANEL: u8 = 44;
+/// The tag of what shows that a call does not run.
+const STUCK: u8 = 8;
 
 pub fn write_claim_proof(w: &mut BinWriter, p: &Proof) -> Result<(), String> {
     match p {
@@ -1425,7 +1473,7 @@ pub fn write_claim_proof(w: &mut BinWriter, p: &Proof) -> Result<(), String> {
             w.bytes(&l.to_bytes());
         }
         Proof::Stuck(p) => {
-            w.u8(8);
+            w.u8(STUCK);
             [&p.data, &p.message].into_iter().for_each(|b| w.bytes(b));
             write_sparse(w, &p.accounts);
             w.u32(p.paths.len() as u32);
@@ -2112,7 +2160,7 @@ pub fn read_claim_proof(r: &mut BinReader<'_>) -> Option<Proof> {
             Proof::Solana(Box::new(SolanaProof { message, signatures, before, aside, runs: BTreeMap::new(), steps: None }))
         }
         10 => Proof::Agent(Box::new(agent::AgentLeg::from_bytes(r.slice(MOST_AGENT)?)?)),
-        8 => {
+        STUCK => {
             let [data, message] = [r.vec(1 << 16)?, r.vec(1 << 16)?];
             let accounts = read_sparse(r)?;
             let n = r.u32()? as usize;
@@ -2200,7 +2248,7 @@ pub fn decode_settled_step_batch(b: &[u8]) -> Option<panzk_zkvm::solana_squared:
     if n_proofs > 65_536 {
         return None;
     }
-    let proofs = (0..n_proofs).map(|_| read_claim_proof(&mut r)).collect::<Option<Vec<_>>>()?;
+    let proofs = read_claim_proofs(&mut r, n_proofs)?;
     let n_dep = r.u32()? as usize;
     if n_dep > 65_536 {
         return None;
