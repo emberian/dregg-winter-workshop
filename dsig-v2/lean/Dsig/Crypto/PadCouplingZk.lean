@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dsig.Tactics.StdAxioms
+import Dsig.Tooth
 import Dsig.Prelude.FinDist
 import Dsig.Crypto.CosetZkBaseFold
 
@@ -22,7 +23,7 @@ Gaussian elimination or rejection-sampling retry loops:
    adaptively squeezed Fiat–Shamir challenge.
 
 2. **Exact `ε_zk = 0` Finite Tape Simulation (`padCoupling_sampleDist_tv_zero`):**
-   Turns `padMap` and `padUnmap` into an explicit permutation of any finite coin space
+   Uses an explicit index permutation for `padMap` and `padUnmap` on a finite coin space
    (`FinitePadSpace`, instantiated constructively over `(UInt64)^3 ≅ Fin (2^192)` with zero
    brute-force enumeration), discharging `FinDist.sampleDist_tv_zero_of_bijection`
    (`SampleDist.tv = 0`, zero retry-count side channel, zero runtime rank check).
@@ -597,8 +598,8 @@ theorem evalProg_pad_events {W Ch Tag R : Type} (G : Char2Group R)
 
 /-! ## 3. Exact `ε_zk = 0` (`SampleDist.tv = 0`) Finite Tape-Bijection Simulation -/
 
-/-- A constructive finite coin-space bijection between `Fin card` and a family of pad tapes
-closed under `padMap` / `padUnmap` on the nonces `p` reads. -/
+/-- A finite indexed sampler with inverse permutations on indices. Its forward
+permutation agrees with `padMap` on the nonces `p` reads. -/
 structure FinitePadSpace {W Ch Tag R : Type} (G : Char2Group R)
     (p : List (FsStep W Ch Tag R)) (st₀ : FsState Ch Tag R) where
   card : Nat
@@ -890,15 +891,9 @@ theorem otpRoundPoly_round_bijection (h2 : ∀ a : R, a + a = 0)
   refine ⟨G.add_cancel_right μ₀ (c₀₁ + c₀₂), G.add_cancel_right μ₂ (c₂₁ + c₂₂),
     (G.xor_shift_elem c₀₁ c₀₂ μ₀).symm, (G.xor_shift_elem c₂₁ c₂₂ μ₂).symm⟩
 
-/-- **Diamond Stage-1 Pre-Challenge `β`-Cancellation & Self-Inverse Coupling
-(`diamondVirtualComb_causal_cancellation`, `diamondVirtualComb_involutive`):**
-For any linear inner-product evaluation `ip : (Nat → R) → R` (`ip (a + b) = ip a + ip b`,
-`ip (β • a) = β * ip a`), shifting `(σ, τ, M)` to
-`σ' = σ + ΔC`, `τ' = τ + β * ΔC`, `M' i = M i + β * (P₁ i + P₂ i)` (`ΔC = ip P₁ + ip P₂`)
-cancels `β * ΔC` in `ip M' + τ' = ip M + τ` **before** `β` is squeezed, preserves the combined
-pad `β * σ' + τ' = β * σ + τ` and the virtual Stage-1 polynomial `β * P₂ i + M' i = β * P₁ i + M i`
-for **every** `β ∈ R` (including `β = 0`!), and is a strict involution. -/
-theorem diamondVirtualComb_causal_cancellation (h2 : ∀ a : R, a + a = 0)
+/-- The two masked evaluations agree for every candidate challenge. The combined
+pad and the virtual polynomial agree at that same challenge. -/
+theorem diamondVirtualComb_identities (h2 : ∀ a : R, a + a = 0)
     (ip : (Nat → R) → R)
     (hIpAdd : ∀ a b : Nat → R, ip (fun i => a i + b i) = ip a + ip b)
     (hIpScale : ∀ (c : R) (a : Nat → R), ip (fun i => c * a i) = c * ip a)
@@ -928,6 +923,62 @@ theorem diamondVirtualComb_causal_cancellation (h2 : ∀ a : R, a + a = 0)
     rw [hDist]
     exact (G.xor_shift_elem (β * P₁ i) (β * P₂ i) (M i)).symm
 
+/-- Append both masked evaluations to the current transcript in a single frame.
+The input to this step contains no challenge from the new frame. -/
+def diamondFrame (h2 : ∀ a : R, a + a = 0) (st : FsState R Nat R) (tag : Nat)
+    (ip : (Nat → R) → R) (P M : Nat → R) (σ τ : R) : FsState R Nat R :=
+  evalStep (Char2Group.ofCommRingChar2 h2) P st
+    (.publicMsg tag (fun _ => [ip P + σ, ip M + τ]))
+
+/-- Execute the pre-challenge frame, then squeeze. All candidate shifts give the
+same frame, so the challenge read from that frame selects a consistent shift
+without a fixed-point assumption. Both executions append that very challenge. -/
+theorem diamondVirtualComb_causal_cancellation (h2 : ∀ a : R, a + a = 0)
+    (ip : (Nat → R) → R)
+    (hIpAdd : ∀ a b : Nat → R, ip (fun i => a i + b i) = ip a + ip b)
+    (hIpScale : ∀ (c : R) (a : Nat → R), ip (fun i => c * a i) = c * ip a)
+    (P₁ P₂ M : Nat → R) (σ τ : R) (st : FsState R Nat R) (tag : Nat)
+    (ro : List (FramedMsg Nat R) → R) :
+    let G := Char2Group.ofCommRingChar2 h2
+    let ΔC := ip P₁ + ip P₂
+    let σ' := σ + ΔC
+    let τ' := fun b => τ + b * ΔC
+    let M' := fun b i => M i + b * (P₁ i + P₂ i)
+    let left := diamondFrame h2 st tag ip P₁ M σ τ
+    let right := fun b => diamondFrame h2 st tag ip P₂ (M' b) σ' (τ' b)
+    let β := ro left.transcript
+    (∀ b, right b = left) ∧
+    (evalStep G P₁ left (.squeeze ro)).challenges = st.challenges ++ [β] ∧
+    (evalStep G P₂ (right β) (.squeeze ro)).challenges = st.challenges ++ [β] ∧
+    ip P₂ + σ' = ip P₁ + σ ∧ ip (M' β) + τ' β = ip M + τ ∧
+    β * σ' + τ' β = β * σ + τ ∧
+    (∀ i, β * P₂ i + M' β i = β * P₁ i + M i) := by
+  intro G ΔC σ' τ' M' left right β
+  have ids := diamondVirtualComb_identities h2 ip hIpAdd hIpScale P₁ P₂ M σ τ
+  have eq : ∀ b, right b = left := by
+    intro b
+    have e₁ : ip P₂ + σ' = ip P₁ + σ := (ids b).1
+    have e₂ : ip (M' b) + τ' b = ip M + τ := (ids b).2.1
+    dsimp only [right, left, diamondFrame, evalStep]
+    rw [e₁, e₂]
+  exact ⟨eq, rfl, by rw [eq β]; rfl, ids β⟩
+
+/-- Changing the second masked evaluation without compensating its pad changes
+the pre-squeeze transcript, even if the first evaluation still matches. -/
+#tooth tooth_diamond_uncompensated_frame :
+    ∀ (h2 : ∀ a : R, a + a = 0) (st : FsState R Nat R) (tag : Nat)
+      (ip : (Nat → R) → R) (P M M' : Nat → R) (σ τ : R), ip M ≠ ip M' →
+      (diamondFrame h2 st tag ip P M σ τ).transcript ≠
+        (diamondFrame h2 st tag ip P M' σ τ).transcript := by
+  intro h2 st tag ip P M M' σ τ hdiff he
+  dsimp only [diamondFrame, evalStep] at he
+  have hw := congrArg FramedMsg.words (List.cons.inj (List.append_inj_right' he rfl)).1
+  have hlast : ip M + τ = ip M' + τ := (List.cons.inj (List.cons.inj hw).2).1
+  let G := Char2Group.ofCommRingChar2 h2
+  apply hdiff
+  exact (G.add_cancel_right (ip M) τ).symm.trans
+    ((congrArg (fun a => G.add a τ) hlast).trans (G.add_cancel_right (ip M') τ))
+
 theorem diamondVirtualComb_involutive (h2 : ∀ a : R, a + a = 0)
     (ΔP M : Nat → R) (ΔC σ τ β : R) :
     let σ' := σ + ΔC
@@ -955,13 +1006,13 @@ def squeezeU64 (tr : List (FramedMsg Nat UInt64)) : UInt64 :=
 /-- Concrete 3-round adaptive 64-bit Fiat–Shamir protocol:
 1. Round 0 commits secret `w.1` under tag `1`;
 2. Squeezes adaptive challenge `ch₀` from the masked Round-0 transcript;
-3. Round 1 commits `w.2.1 ^^^ ch₀` under tag `2` (adaptive shift depends on Round 0's pad!);
+3. Round 1 commits `w.2.1 &&& ch₀` under tag `2` (adaptive shift depends on Round 0's pad!);
 4. Squeezes adaptive challenge `ch₁` from the masked Round-0..1 transcript;
 5. Round 2 commits `w.2.2 ^^^ ch₀ ^^^ ch₁` under tag `3`. -/
 def adaptiveThreeRoundProg64 : List (FsStep ThreeRoundWitness64 UInt64 Nat UInt64) :=
   [ .commit 1 (fun w _ => [w.1]),
     .squeeze squeezeU64,
-    .commit 2 (fun w chs => [w.2.1 ^^^ chs.headD 0]),
+    .commit 2 (fun w chs => [w.2.1 &&& chs.headD 0]),
     .squeeze squeezeU64,
     .commit 3 (fun w chs => [w.2.2 ^^^ chs.headD 0 ^^^ chs.getLastD 0]) ]
 
@@ -1219,6 +1270,28 @@ def threeRoundFinSpace64 :
   toTape_map_eq := fun w₁ w₂ i n _ _ => by
     rw [decode_encode_padMap64 w₁ w₂ i]
 
+/-- Hold the second and every subsequent pad fixed. The two adjacent sampler
+indices change only the first word. Observe the second pad after coupling. -/
+def SecondShiftDiffers (w₁ w₂ : ThreeRoundWitness64) : Prop :=
+  let tape := threeRoundFinSpace64.toTape
+  let word := fun (T : PadTape UInt64) n => (T n).map (fun pads => pads 0)
+  let shift := padMap Char2Group.ofUInt64 adaptiveThreeRoundProg64 w₁ w₂
+    ⟨[], [], 0, fun _ => none⟩
+  let i : Fin threeRoundFinSpace64.card := ⟨0, by decide⟩
+  let j : Fin threeRoundFinSpace64.card := ⟨1, by decide⟩
+  word (tape i) 0 ≠ word (tape j) 0 ∧
+    (∀ n, tape i (n + 1) = tape j (n + 1)) ∧
+    word (shift (tape i)) 1 ≠ word (shift (tape j)) 1
+
+#tooth tooth_second_shift_depends_on_first_pad :
+    SecondShiftDiffers (0x1111_2222_3333_4444, 0x5555_6666_7777_8888, 0x9999_AAAA_BBBB_CCCC)
+      (0xCAFE_BABE_DEAD_BEEF, 0x0123_4567_89AB_CDEF, 0xFEDC_BA98_7654_3210) := by
+  unfold SecondShiftDiffers
+  refine ⟨by decide +kernel, ?_, by decide +kernel⟩
+  intro n
+  match n with
+  | 0 | 1 | _ + 2 => rfl
+
 /-- **Inhabited 3-Round 64-Bit Adaptive Positive Witness (`padCoupling_threeRound_adaptive_witness`):**
 Exhibits distinct 64-bit witnesses `w₁ ≠ w₂` on `adaptiveThreeRoundProg64` satisfying:
 1. Genuine distinctness (`w₁ ≠ w₂`) and adaptive Round-1 pad shift dependence on Round 0's pad;
@@ -1231,7 +1304,7 @@ theorem padCoupling_threeRound_adaptive_witness :
     let w₁ : ThreeRoundWitness64 := (0x1111_2222_3333_4444, 0x5555_6666_7777_8888, 0x9999_AAAA_BBBB_CCCC)
     let w₂ : ThreeRoundWitness64 := (0xCAFE_BABE_DEAD_BEEF, 0x0123_4567_89AB_CDEF, 0xFEDC_BA98_7654_3210)
     let T₀ : PadTape UInt64 := fun _ => some (fun _ => 0xA5A5_5A5A_F0F0_0F0F)
-    w₁ ≠ w₂ ∧
+    w₁ ≠ w₂ ∧ SecondShiftDiffers w₁ w₂ ∧
     IsFixedWidthProg adaptiveThreeRoundProg64 ∧
     padUnmap G adaptiveThreeRoundProg64 w₁ w₂ st₀ (padMap G adaptiveThreeRoundProg64 w₁ w₂ st₀ T₀) = T₀ ∧
     eraseTapeFs (evalProg G adaptiveThreeRoundProg64 w₂
@@ -1245,7 +1318,8 @@ theorem padCoupling_threeRound_adaptive_witness :
   have hProv : AllProvisioned T₀ 0 3 := ⟨⟨_, rfl⟩, ⟨⟨_, rfl⟩, ⟨⟨_, rfl⟩, trivial⟩⟩⟩
   have hTv := (padCoupling_sampleDist_tv_zero G adaptiveThreeRoundProg64
     adaptiveThreeRoundProg64_fixedWidth st₀ threeRoundFinSpace64 w₁ w₂).1
-  exact ⟨by decide, adaptiveThreeRoundProg64_fixedWidth, hBij.1 T₀, hBij.2.2 T₀ hProv, hTv⟩
+  exact ⟨by decide, tooth_second_shift_depends_on_first_pad,
+    adaptiveThreeRoundProg64_fixedWidth, hBij.1 T₀, hBij.2.2 T₀ hProv, hTv⟩
 
 /-- **Negative Tooth 1 (`tooth_mismatched_length_breaks_bijection`):**
 If a `.commit` round emits payloads of different lengths for `w₁` and `w₂`, then **no** pair of pad
@@ -1361,6 +1435,9 @@ end Dsig.Crypto.PadCouplingZk
   Dsig.Crypto.PadCouplingZk.novelHighPad_disjoint_coset_surjective
   Dsig.Crypto.PadCouplingZk.otpRoundPoly_sum01
   Dsig.Crypto.PadCouplingZk.otpRoundPoly_round_bijection
+  Dsig.Crypto.PadCouplingZk.diamondVirtualComb_identities
+  Dsig.Crypto.PadCouplingZk.tooth_diamond_uncompensated_frame
+  Dsig.Crypto.PadCouplingZk.tooth_second_shift_depends_on_first_pad
   Dsig.Crypto.PadCouplingZk.diamondVirtualComb_causal_cancellation
   Dsig.Crypto.PadCouplingZk.diamondVirtualComb_involutive
   Dsig.Crypto.PadCouplingZk.padCoupling_threeRound_adaptive_witness
