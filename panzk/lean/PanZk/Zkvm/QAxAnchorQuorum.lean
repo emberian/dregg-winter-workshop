@@ -276,6 +276,20 @@ theorem tooth_sub_two_thirds_qax_stake_rejected :
     table64.Quorum (fun j => decide (j.1 < 25)) := by
   decide
 
+/-! ## The commitment of a QAx roster
+
+What `dsig_agg::qax::Roster::commitment` hashes: the tag, the number of voters, and for each
+voter in order the length of its epoch key, the key and its raw stake. A vault whose committee
+is a QAx roster holds the Keccak-256 digest of these bytes, and a settlement names that digest
+(`SolanaLift.Vault.Clean.qax_clean_settle_atomic_rotation_sound`). -/
+
+def qaxRosterBytes {ι : Type} (T : Table ι) (key : ι → Bytes) : Bytes :=
+  "dsig-agg/qax-roster/v1".toUTF8.data.toList ++ Solana.QAx.le64 T.voters.length ++
+    T.voters.flatMap fun j => Solana.QAx.le64 (key j).length ++ key j ++ Solana.QAx.le64 (T.stake j)
+
+def qaxCommitteeRoot {ι : Type} (T : Table ι) (key : ι → Bytes) : Bytes :=
+  Dsig.Emit.keccak256 (qaxRosterBytes T key)
+
 #assert_std_axioms
   regime_switches_above_27
   qaxAnchorMsg_same_leaf
