@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Markets whose claims add up: a loan nobody can be liquidated of, a price in tranches, ranges, and a forecast.
 import { For, Show, createMemo, createResource, createSignal } from "solid-js";
+import { Dealer } from "./market_instruments";
 import type { Chain } from "../chain";
 import { TOKEN, TOKEN_PLACES, base58, count, decimal, said, sol, some, token, units } from "../format";
 import { recordQuoteMs } from "../lens";
@@ -40,7 +41,7 @@ function asks(m: ClaimMarket, w: ClaimWatch): string {
     : `${{ last: "Last price", mean: "Average price", least: "Lowest price", most: "Highest price" }[a.of]} ${when}`;
 }
 
-export function ClaimsView(p: { chain: Chain; session: Session; of: Markets; ready: boolean; address: string | null; at: string }) {
+export function ClaimsView(p: { refresh: () => void; chain: Chain; session: Session; of: Markets; ready: boolean; address: string | null; at: string }) {
   const select = (address: string) => { location.hash = "#/markets/claims/" + base58(address); };
   if (p.address === null) return <Open session={p.session} of={p.of} opened={select} />;
   const market = () => p.of.claims.find(c => c.of.address === p.address);
@@ -54,6 +55,9 @@ export function ClaimsView(p: { chain: Chain; session: Session; of: Markets; rea
     {m => <Show when={!p.at || leg() !== undefined} fallback={
       <p class="empty">This leg is unavailable. <a href={"#/markets/claims/" + base58(m().of.address)}>View all legs</a></p>
     }>
+      <Show when={"curve" in m().of.shape}>
+        <Dealer desk={{ chain: p.chain, get all() { return p.of; }, get claim() { return m().of.address; }, refresh: p.refresh }} market={m()} />
+      </Show>
       <One chain={p.chain} session={p.session} of={m()} ready={p.ready} slot={BigInt(p.of.slot)} leg={leg()} />
     </Show>}
   </Show>;
@@ -285,8 +289,9 @@ function Trade(p: { chain: Chain; session: Session; of: ClaimMarket; ready: bool
         <Show when={legs().length > 3} fallback={<Choice name="Legs" of={runs().map(r => [r.join("-"), named(r)] as const)} value={what()} set={setWhat} />}>
           <label class="field">Legs
             <select onChange={e => setWhat(e.currentTarget.value)}>
-              <For each={runs()}>{r => <option value={r.join("-")} selected={what() === r.join("-")}>{named(r)}</option>}</For>
+              <For each={runs()}>{r => <option value={r.join("-")} selected={what() === r.join("-")}>{r[1] - r[0] > 1 ? legs()[r[0]] + " through " + legs()[r[1]] : named(r)}</option>}</For>
             </select>
+            <Show when={basket()[1] > basket()[0]}><small>{named(basket())}</small></Show>
           </label>
         </Show>
         </Show>

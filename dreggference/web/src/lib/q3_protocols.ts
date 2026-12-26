@@ -90,9 +90,21 @@ export function prepareDealer(d: ScoringDealer, states: readonly (readonly bigin
   // A moved spline handle touches only its support. Cache the costly Q62
   // exponentials by distance from the minimum, which can itself change.
   const exp = new Map<bigint, bigint>();
+  // Maintain the unrounded dot products by leg. Each edit touches only the
+  // ticks in that leg's support. Work before normalization so that changing
+  // the minimum does not invalidate every column. Every row sums to one.
+  const support = inv.map((_, i) => states.flatMap((row, j) => row[i] ? [j] : []));
+  const dots = states.map(() => 0n);
+  let previous = inv.map(() => 0n);
   const value = (v: bigint[]) => {
     if (exp.size > 2048) exp.clear();
-    const values = states.map(row => dot(row, v)), low = listMinBigInt(values);
+    for (let i = 0; i < v.length; i++) {
+      const change = v[i]! - previous[i]!;
+      if (change) for (const j of support[i]!) dots[j] = dots[j]! + change * states[j]![i]!;
+    }
+    previous = v;
+    const values = dots.map(x => x >> 62n);
+    const low = listMinBigInt(values);
     let sum = 0n;
     for (const x of values) {
       const distance = x - low;
@@ -117,7 +129,7 @@ export function prepareDealer(d: ScoringDealer, states: readonly (readonly bigin
     const { normalizedInventoryAtoms: next, completeSetsMintedAtoms: minted } = normalizeDealerInventory(raw);
     if (!bearer && minted) throw new Error("At least one dealer inventory must stay at zero.");
     next.forEach(x => uint(x));
-    const after = value(next), debit = after - before - minted;
+    const after = value(raw), debit = after - before;
     const fee = uint(quoteWashInvariantFee(inv.map((v, i) => v - next[i]!), kappa, prime).feeAtoms);
     const gain = fee - debit;
     if (cash + gain - minted < 0n) throw new Error("This trade exceeds the dealer’s available cash.");

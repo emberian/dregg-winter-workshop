@@ -1,5 +1,96 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
-.ladder-depth { max-height: 22rem; }
-.dealer-position { width: 100%; }
-.dealer-density { color: var(--blue); }
+.market-desk, .market-desk :is(button, input, select, svg), .bundle-desk, .bundle-desk input {
+  font-variant-numeric: tabular-nums;
+}
+.desk-tabs { margin-bottom: 16px; align-items: center; }
+.desk-tabs a { margin-left: auto; font-size: 14px; }
+.desk-split { display: grid; grid-template-columns: minmax(0, 1.7fr) minmax(280px, 1fr); gap: 24px; align-items: start; }
+.desk-split > * { min-width: 0; }
+.desk-split > :last-child { border-left: 1px solid var(--line); padding-left: 24px; }
+.desk-sign { margin-block: 12px; }
+.desk-sign summary { font-weight: 600; color: var(--blue); }
+.desk-sign .field { margin-block: 12px; }
+.market-desk .desk-total { margin: 16px 0 0; font-weight: 650; font-size: 23px; letter-spacing: -.02em; }
+.curve-desk { margin-bottom: 16px; container-type: inline-size; }
+.curve-ticket .field { margin-top: 16px; }
+.curve-axis, .curve-key, .desk-line { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: baseline; justify-content: space-between; font-size: 14px; }
+.curve-axis { color: var(--soft); }
+.curve-axis strong { color: var(--ink); font-weight: 550; }
+.curve-key { margin: 16px 0 4px; font-weight: 550; }
+.dealer-density { color: var(--wait); }
 .dealer-payout { color: var(--good); }
+.payoff-plot { width: 100%; display: block; cursor: crosshair; }
+.dealer-position { width: 100%; margin: 2px 0 12px; accent-color: var(--blue); }
+.weight-bars { display: flex; gap: 4px; padding-block: 10px 3px; }
+.weight { min-width: 0; width: 100%; height: 76px; color: var(--good); cursor: ns-resize; touch-action: none; border-radius: 3px; }
+.weight[data-selected=true], .weight:hover { color: var(--wait); }
+@media (max-width: 820px) {
+  .desk-split { grid-template-columns: minmax(0, 1fr); gap: 16px; }
+  .desk-split > :last-child { padding: 16px 0 0; border: 0; border-top: 1px solid var(--line); }
+  .desk-tabs a { margin-left: 0; }
+  .weight-bars { gap: 2px; }
+}
+
+.rungs { margin-top: 12px; max-height: 25rem; overflow-y: auto; border-block: 1px solid var(--line); }
+.rung { --price: minmax(106px, 1.3fr); display: grid; grid-template-columns: 1fr var(--price) 1fr 70px; align-items: center; gap: 0; }
+.rung + .rung { border-top: 1px solid var(--line); }
+.rung.headings { background: var(--well); position: sticky; top: 0; z-index: 1; padding: 7px 0; color: var(--soft); text-align: center; font-size: 13px; }
+.rung .pick-rung { grid-column: span 3; display: grid; grid-template-columns: subgrid; padding: 0; border: 0; border-radius: 0; gap: 0; }
+.pick-rung span { position: relative; padding: 10px 4px; }
+.pick-rung strong { display: grid; font-weight: 550; }
+.pick-rung small { font-size: 12px; color: var(--blue); }
+.pick-rung svg { position: absolute; inset: 0; width: 100%; height: 100%; fill: currentColor; opacity: .16; }
+.rung .ask, .rung.headings span:nth-child(3) { color: var(--bad); }
+.rung .bid, .rung.headings span:first-child { color: var(--good); }
+.rung .tap { margin: 3px 0 3px 4px; padding: 6px 2px; font-size: 13px; min-height: 34px; }
+.rung.boundary strong { color: var(--blue); }
+.rung.boundary { border-block: 1px solid var(--blue); }
+.rung button[aria-pressed=true] { background: var(--selected); outline: 1px solid var(--blue); outline-offset: -1px; }
+.market-desk .pair { margin-top: 12px; }
+
+.lp-desk .desk-split { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.lp-desk .field, .lp-desk .choice { margin-bottom: 12px; }
+.lp-desk h3:first-child { margin-top: 0; font-size: 16px; }
+.dependency { border-top: 1px solid var(--line); padding-block: 12px; }
+.dependency svg { display: block; margin: 8px 0 4px; color: var(--blue); }
+.dependency:first-of-type svg, .dependency:last-child svg { color: var(--good); }
+.lp-desk .dependency + p { margin-top: 0; }
+@media (max-width: 820px) { .lp-desk .desk-split { grid-template-columns: minmax(0,1fr); } }
+.market-desk .field select { min-width: 0; max-width: 100%; }
+
+.tier-grid { display: grid; grid-template-columns: repeat(auto-fit,minmax(126px,1fr)); gap: 8px; }
+.tier-grid > div { border: 1px solid var(--line); border-radius: 7px; padding: 8px; }
+.tier-grid .desk-step { margin-top: 6px; }
+.bundle-desk .field select { margin-top: 4px; width: 100%; max-width: 100%; }
+.desk-step { display: grid; grid-template-columns: 34px minmax(40px,1fr) 34px; align-items: center; }
+.desk-step input { width: 100%; height: 36px; background: var(--well); color: var(--ink); font: inherit; text-align: center;
+  border: 1px solid var(--control-border); appearance: textfield; border-radius: 0; font-variant-numeric: tabular-nums; }
+.desk-step input::-webkit-inner-spin-button, .desk-step input::-webkit-outer-spin-button { appearance: none; }
+.desk-step button { padding: 0; min-height: 36px; font-size: 18px; border-radius: 6px 0 0 6px; border-right: 0; }
+.desk-step button:last-child { border: 1px solid var(--control-border); border-left: 0; border-radius: 0 6px 6px 0; }
+.margin-desk .desk-split { margin-top: 12px; grid-template-columns: minmax(280px, 1fr) minmax(0, 1.65fr); }
+.margin-market { border-top: 1px solid var(--line); padding-block: 10px; }
+.margin-market > label { display: block; cursor: pointer; font-weight: 550; }
+.margin-market .desk-line { margin-top: 8px; align-items: center; }
+.margin-market .desk-step { width: 148px; }
+.margin-desk .form { margin-top: 14px; }
+.scenario { font-size: 14px; }
+.scenario :is(td, th) { padding: 8px 5px; }
+.scenario td.debit { color: var(--bad); }
+.scenario td.credit { color: var(--good); }
+.scenario tbody th { font-weight: 500; }
+.scenario tr:last-child td { font-weight: 650; }
+.saving { margin-top: 8px; }
+@media (max-width: 820px) { .margin-desk .desk-split { grid-template-columns: minmax(0, 1fr); } }
+.desk-step input[aria-invalid=true] { color: var(--bad); border-color: var(--bad); }
+.margin-desk .scroll { container-type: inline-size; }
+.scenario :is(th,td).n { padding-right: 5px; }
+.scenario th:first-child { min-width: 8em; }
+@container (max-width: 590px) {
+  .scenario, .scenario tbody { display: block; }
+  .scenario thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .scenario tbody tr { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 8px; padding-block: 12px; border-top: 1px solid var(--line); }
+  .scenario th:first-child { grid-column: 1 / -1; min-width: 0; font-weight: 600; }
+  .scenario tbody :is(td.n, th) { border: 0; padding: 0; text-align: left; white-space: normal; }
+  .scenario td::before { content: attr(data-name); display: block; color: var(--soft); font-weight: 400; font-size: 13px; }
+}

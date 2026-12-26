@@ -32,13 +32,21 @@ export function Markets(p: {
   const [all, { refetch }] = createResource(request, async key => ({
     key, result: await chain.node().markets().catch(e => ({ error: said(e) })),
   }));
-  // Preserve drafts during a refresh of this node only. A failed or empty answer removes the venue.
+  // A transient read failure keeps this node’s draft visible but inert. An
+  // authoritative absence, a network change or a different URL clears it.
   const result = () => {
     const source = request(), latest = all.latest;
     return source && latest && latest.key.network === source.network && latest.key.url === source.url ? latest.result : undefined;
   };
-  const m = () => good(result()) ?? undefined;
-  const refreshing = () => all.loading || request()?.batches !== all.latest?.key.batches;
+  const snapshot = createMemo<{ source: NonNullable<ReturnType<typeof request>>; data: All } | undefined>(previous => {
+    const source = request(), data = result();
+    if (!source || data === null) return;
+    if (bad(data)) return previous?.source.network === source.network && previous.source.url === source.url ? previous : undefined;
+    const value = good(data);
+    return value ? { source, data: value } : undefined;
+  });
+  const m = () => snapshot()?.data;
+  const refreshing = () => !!bad(result()) || all.loading || request()?.batches !== all.latest?.key.batches;
   // No fallback to a different book, claim market, or pool when an address
   // disappears. Keep the form bound to this exact selection on batch refresh.
   const available = (a: All) => {
@@ -79,7 +87,7 @@ export function Markets(p: {
         <p class="empty" role="status">This venue is unavailable. <a href="#/markets">View current markets</a></p>
       </Match>
       <Match when={m()}>{x => <>
-        <Show when={refreshing()}><p role="status">Updating markets. Orders are paused.</p></Show>
+        <Show when={refreshing()}><p role="status">{bad(result()) ? "Showing the last market snapshot." : "Updating markets."} Orders are paused.</p></Show>
         <div inert={refreshing()}>
         <Show when={kind !== "new"}><section class="market-account" aria-label="Your account">
           <Show when={ready()} fallback={
@@ -89,6 +97,7 @@ export function Markets(p: {
           </Show>
           <Show when={!funded() && !key.loading && !session.elsewhere()}><Go of={gift} name="Get test money" busy="Getting test funds…" quiet /></Show>
         </section></Show>
+        <MarketInstruments enabled={kind !== "new"} chain={chain} all={x()} claim={kind === "claims" ? address : undefined} refresh={() => void refetch()}>
         <Switch>
           <Match when={kind === "hall"}>
             <HallView chain={chain} session={session} of={x()} ready={!!ready()} at={at} />
@@ -97,17 +106,14 @@ export function Markets(p: {
             <PoolView chain={chain} session={session} of={x()} ready={!!ready()} at={at} />
           </Match>
           <Match when={kind === "claims" || kind === "new"}>
-            <ClaimsView chain={chain} session={session} of={x()} ready={!!ready()} address={kind === "new" ? null : address} at={at} />
+            <ClaimsView refresh={() => void refetch()} chain={chain} session={session} of={x()} ready={!!ready()} address={kind === "new" ? null : address} at={at} />
           </Match>
           <Match when={kind === "book"}>
             <Offers chain={chain} session={session} of={x()} ready={!!ready()} here={here()} at={at}
               book={x().books.find(b => b.address === address)!} />
           </Match>
         </Switch>
-        <Show when={kind === "claims" || kind === "book" || kind === "clmm" || kind === "hall"}>
-          <MarketInstruments chain={chain} all={x()}
-            claim={kind === "claims" ? address : undefined} refresh={() => void refetch()} />
-        </Show>
+        </MarketInstruments>
         {p.tools(x)}
         </div>
       </>}</Match>
