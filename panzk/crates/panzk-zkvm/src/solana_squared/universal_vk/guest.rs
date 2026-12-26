@@ -40,13 +40,14 @@ pub(super) struct Opening {
 
 impl Opening {
     pub fn check(&self, root: Hash, entry: u64, addr: u64) -> Result<Slot> {
+        if addr >= 1 << 63 || addr & 3 != 0 { return Err("immutable address".into()); }
         let mut d = self.slot.digest();
         let mut i = addr >> 2;
         for other in &self.path {
             d = if i & 1 == 0 { hash(1, &d, other) } else { hash(1, other, &d) };
             i >>= 1;
         }
-        if addr & 3 != 0 || hash(2, &entry.to_le_bytes(), &d) != root { return Err("program path".into()); }
+        if hash(2, &entry.to_le_bytes(), &d) != root { return Err("program path".into()); }
         Ok(self.slot)
     }
 }
@@ -74,7 +75,9 @@ impl RvImage {
         }
         let entry = u64at(24)?;
         let size = usize::from(u16at(54)?);
-        if size < 56 || entry & 3 != 0 { return Err("invalid RV64 header".into()); }
+        if size != 56 || entry & 3 != 0 || u16at(52)? != 64 || u32::from_le_bytes(take(elf, 20)?) != 1 {
+            return Err("invalid RV64 header".into());
+        }
         let headers = elf.get(u64at(32)? as usize..).ok_or("header offset")?;
         let mut slots = HashMap::new();
         for i in 0..usize::from(u16at(56)?) {
@@ -197,7 +200,7 @@ fn alu(i: u32, a: u64, b: u64) -> Result<u64> {
 /// immutable data. Its verifier implementation has no access to an ELF.
 pub(super) fn cold(mut s: State, fuel: u64, mut read: impl FnMut(u64) -> Result<Slot>) -> Result<(State, u64)> {
     for step in 1..=fuel {
-        if s.pc & 3 != 0 { return Err("unaligned pc".into()); }
+        if s.pc & 3 != 0 || s.pc >= 1 << 63 { return Err("invalid pc".into()); }
         let i = read(s.pc)?.instruction()?;
         let (rd, x, y, f) = fields(i);
         let (a, b) = (s.regs[x], s.regs[y]);

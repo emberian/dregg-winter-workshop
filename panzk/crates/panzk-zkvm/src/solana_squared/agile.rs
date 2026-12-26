@@ -703,9 +703,10 @@ impl Held {
                 if private && (t.store != Store::Committed || t.identity != wallet() || !hidden::supported(self) || stewards != &self.stewards) {
                     return Err("hidden step requires a committed wallet with its existing guard".into());
                 }
-                let (root, state) = landing(t, if private { &self.by } else { self.layout() }, to)?;
+                let settle = private && hidden::migrates(self);
+                let (root, state) = landing(t, if settle { &self.by } else { self.layout() }, to)?;
                 let needs = place(once(&self.stewards, stewards));
-                let written = if private { None } else { self.written.clone() };
+                let written = if settle { None } else { self.written.clone() };
                 After { held: Held { root, inbox, stewards: stewards.clone(), written, ..self.clone() }, state, gains, needs }
             }
             Move::Replace { next, by, to, proof, .. } => {

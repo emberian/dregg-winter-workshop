@@ -918,8 +918,15 @@ fn private_bounty_and_one_hidden_step() {
     proof[1][3].0[0] ^= 1;
     assert!(check(&l, &st).is_err());
     let plan = empty.prepare(&paid, [5, 1], [0; 2], [0; 2]).unwrap();
-    let (_, next, _, _) = transact(&paid, plan, 13);
+    let (funded, next, _, _) = transact(&paid, plan, 13);
     assert_eq!(next.wallet.balances, [5, 1]);
+    // Even a pending layout without a pinned private migration must
+    // preserve the original verifier's exit. It must not clear written.
+    let waiting = Held { by: chain(), written: Some(Box::new(tree())), ..funded };
+    let plan = next.prepare(&waiting, [0; 2], [5, 1], [0; 2]).unwrap();
+    let (still, exited, _, _) = transact(&waiting, plan, 18);
+    assert_eq!(still.written, waiting.written);
+    assert_eq!(exited.wallet.balances, [0; 2]);
     // Report the test process itself, separate from compilation. Run this
     // filter alone to exclude the other provers in the library test binary.
     if let Ok(status) = std::fs::read_to_string("/proc/self/status") {

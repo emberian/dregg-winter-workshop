@@ -51,11 +51,18 @@ fn raw(w: &Wallet, by: &Impl) -> Result<Cell, String> {
     root(&Production, &by.com, &w.laid(by).ok_or("wallet layout")?).map_err(over)
 }
 
-/// The reified companion of the one supported layout change is fixed by the
-/// two implementations. It cannot be supplied afresh by the step prover.
 pub(super) fn supported(h: &Held) -> bool {
-    h.stewards.len() == 1 && ((h.by == tree() && h.layout() == &chain())
-        || (h.written.is_none() && (h.by == chain() || h.by == tree())))
+    h.stewards.len() == 1 && (h.layout() == &chain() || h.layout() == &tree())
+}
+
+/// Only a pinned companion may clear the pending layout. An unknown later
+/// verifier cannot take away the old verifier's blinded withdrawal path.
+pub(super) fn migrates(h: &Held) -> bool {
+    h.written.as_deref() == Some(&chain()) && h.by == tree()
+}
+
+fn target(h: &Held) -> &Impl {
+    if migrates(h) { &h.by } else { h.layout() }
 }
 
 impl PrivateWallet {
@@ -63,11 +70,11 @@ impl PrivateWallet {
         if !supported(held) || held.stewards != [self.wallet.key] || seal(raw(&self.wallet, held.layout())?, self.nonce) != held.root {
             return Err("wrong wallet, opening or pending migration".into());
         }
-        let (wallet, mut draft) = self.wallet.step(&held.by, inn, out, None, None).ok_or("wallet balance")?;
+        let (wallet, mut draft) = self.wallet.step(target(held), inn, out, None, None).ok_or("wallet balance")?;
         let nonce = Some(Cell::from_be_bytes(&crate::fresh_zk_seed(b"agile/root/v1", [0; 32]).map_err(|e| e.to_string())?));
         let next = PrivateWallet { wallet, nonce };
         let Move::Step { to, proof, stewards, .. } = &mut draft else { unreachable!() };
-        *to = Lands::Root(seal(raw(&wallet, &held.by)?, nonce));
+        *to = Lands::Root(seal(raw(&wallet, target(held))?, nonce));
         *stewards = held.stewards.clone();
         *proof = vec![vec![marker()], vec![]];
         Ok(PrivateStep { before: held.clone(), old: self.clone(), next, draft: draft.sweeping(swept.to_vec()) })
@@ -89,16 +96,16 @@ impl PrivateStep {
         let Move::Step { inn, out, to: Lands::Root(post), proof, .. } = &mut draft else { unreachable!() };
         let fresh = next.nonce.ok_or("missing nonce")?;
         let masked_ctx = Production.h(&fresh.into(), &ctx.into());
-        let roots = [raw(&old.wallet, &before.by)?, raw(&next.wallet, &before.by)?];
+        let roots = [raw(&old.wallet, target(&before))?, raw(&next.wallet, target(&before))?];
         let d = dig(&masked_ctx, roots, 3, inn, out);
         let sig = sign_words(sk, &d);
         let message = old.wallet.message(&next.wallet, sig);
-        if before.written.is_some() {
+        if migrates(&before) {
             let pair = [raw(&old.wallet, before.layout())?, roots[0]];
             taken(to_tree().accepts(&Production, pair, dig(&Cell::ZERO, pair, 0, &[], &[]), &[message[..3].to_vec()]), "migration")?;
         }
         let st = Statement { roots, ctx: masked_ctx, inn, out, seed: d };
-        taken(before.by.accepts(&Production, &st, &[message]), "wallet")?;
+        taken(target(&before).accepts(&Production, &st, &[message]), "wallet")?;
         let private = Witness { balances: [old.wallet.balances, next.wallet.balances], prior: old.nonce.unwrap_or_default(), fresh };
         let (c, io, w) = relation(&before, *post, inn, out, ctx, d, old.nonce.is_some(), private)?;
         let seed = crate::fresh_zk_seed(b"agile/hidden/v1", [0; 32]).map_err(|e| e.to_string())?;
@@ -334,8 +341,8 @@ fn relation(
         c.hash(BLIND, salt, pre)
     } else { pre };
     c.output(wrapped, held.root);
-    let mid = if held.written.is_some() { c.layout(false, old.map(|x| x.1), key, z) } else { pre };
-    let new = c.layout(held.by == chain(), next.map(|x| x.1), key, z);
+    let mid = if migrates(held) { c.layout(false, old.map(|x| x.1), key, z) } else { pre };
+    let new = c.layout(target(held) == &chain(), next.map(|x| x.1), key, z);
     let fresh = c.cell(private.fresh, false);
     let wrapped = c.hash(BLIND, fresh, new);
     c.output(wrapped, post);

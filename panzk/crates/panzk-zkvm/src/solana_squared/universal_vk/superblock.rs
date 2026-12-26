@@ -6,7 +6,7 @@
 use super::guest::{branch, fields, sext};
 use super::{Hash, Result, TAG};
 use dsig_binfield::mosaic_gbf2::{
-    DeferredAccState, Gbf2BatchFoldProof, MosaicSubcubeDesc, OuterAccClaim, prove_gbf2_batch_fold, verify_gbf2_batch_fold,
+    DeferredAccState, Gbf2BatchFoldProof, OuterAccClaim, prove_gbf2_batch_fold, verify_gbf2_batch_fold,
 };
 use dsig_binfield::poly::mle_eval;
 use dsig_binfield::{BinExt, BinTarget, BinTranscript, Destination, GF2_64};
@@ -73,6 +73,7 @@ pub(super) struct Kernel {
     pub artifact: MosaicVkArtifact,
     rows: Vec<[Lin; 3]>,
     structure: Vec<BinExt>,
+    boundary_size: usize,
 }
 
 fn slab(b: SlbcBuilder) -> Result<LoadedSlabCircuit> {
@@ -131,12 +132,20 @@ impl Kernel {
         })?;
         let artifact = MosaicVkArtifact::from_circuit(&c);
         if !artifact.desc.valid() || !artifact.desc.all_in_deployable_range() { return Err("Mosaic layout".into()); }
-        let structure = table(c.source_bytes().chunks(8).map(|slice| {
+        let mut structure = table(c.source_bytes().chunks(8).map(|slice| {
             let mut w = [0; 8];
             w[..slice.len()].copy_from_slice(slice);
             u64::from_le_bytes(w)
         }));
-        Ok(Self { root, entry, slots: slots.len() as u32, artifact, rows: b.0, structure })
+        // Use the very two slots committed by SSQMOSVK1. Substituting a
+        // fresh layout of the same byte length would change their suffixes.
+        let boundary_size = artifact.desc.find_slot(0).ok_or("missing boundary subcube")?.size();
+        let structure_size = artifact.desc.find_slot(1).ok_or("missing structure subcube")?.size();
+        if artifact.desc.slots.len() != 2 || structure.len() > structure_size || boundary_size < 64 {
+            return Err("loop does not fit its Mosaic slots".into());
+        }
+        structure.resize(structure_size, BinExt::ZERO);
+        Ok(Self { root, entry, slots: slots.len() as u32, artifact, rows: b.0, structure, boundary_size })
     }
 
     pub fn realize_steps(&self) -> u32 { self.rows.len() as u32 }
@@ -177,6 +186,9 @@ impl Kernel {
         Err("loop did not exit within budget".into())
     }
 
+    // The VK fixes the single-iteration template. TAG fixes the affine
+    // wiring and guards in circuit(count). There is one folded claim per
+    // loop proof, independent of its number of iterations.
     fn context(&self, count: u32) -> Vec<u8> {
         [&TAG[..], &self.artifact.vk, &count.to_le_bytes()].concat()
     }
@@ -198,7 +210,8 @@ impl Kernel {
     // Bind both the dynamic boundary and the canonical SLBC structure to
     // the very proof whose wiring and edge constraints the receiver checks.
     fn claim(&self, io: &[u64], count: u32, pi: &SlabCircuitTransparentProof) -> (BinTranscript, OuterAccClaim<BinExt>, Vec<BinExt>) {
-        let eval = table(io.iter().copied());
+        let mut eval = table(io.iter().copied());
+        eval.resize(self.boundary_size, BinExt::ZERO);
         let mut tr = BinTranscript::new(TAG);
         let word_root = *blake3::hash(&pi.to_bytes()).as_bytes();
         tr.absorb_words(b"proof", &hash_words(word_root));
@@ -224,7 +237,7 @@ impl Kernel {
         verify_gbf2_batch_fold(&mut tr, &mut state, &[claim], &proof.fold).map_err(|e| format!("fold: {e:?}"))?;
         // No free terminal evaluations. Reopen the public subcubes at
         // the reduced points and discharge before accepting any result.
-        let desc = MosaicSubcubeDesc::pack_layout(&[(0, eval.len().ilog2()), (1, self.structure.len().ilog2())]);
+        let desc = &self.artifact.desc;
         let global = desc.assemble_table(&[(0, &eval), (1, &self.structure)]).map_err(|_| "subcubes")?;
         let ob = state.pending_reduced.first().ok_or("missing fold")?;
         let e = desc.eval_subcube(&global, 0, &ob.r_eval_x).map_err(|_| "boundary")?;
