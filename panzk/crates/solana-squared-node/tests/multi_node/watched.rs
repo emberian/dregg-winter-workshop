@@ -106,3 +106,14 @@ fn a_watcher_says_what_is_broken() {
     assert!(well, "{r}");
     assert_eq!(n.shown(&key_of(&addr(&alice))).lamports, 6_000_000);
 }
+
+/// A member dies and the test says nothing of it: all that the test asked for came, and it fails.
+#[test]
+#[should_panic(expected = "committee-1 has not answered")]
+fn a_test_fails_by_what_its_watcher_saw() {
+    let n = Net::with(|o| o.pool = false);
+    n.of.of.kill("committee-1").unwrap();
+    n.open_account(&user(60));
+    let of = n.of.watcher.as_ref().unwrap();
+    until("the watcher to miss it", || (!of.broken().is_empty()).then_some(()));
+}
