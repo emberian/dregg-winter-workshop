@@ -23,6 +23,7 @@ pub mod gf64;
 mod lean_arena;
 mod lean_bytes;
 pub mod merkle;
+pub mod mosaic_gbf2;
 pub mod multiplier;
 pub mod pcs;
 pub mod pcs_plan;

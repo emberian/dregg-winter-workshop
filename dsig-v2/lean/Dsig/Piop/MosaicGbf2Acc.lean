@@ -1,0 +1,1266 @@
+-- SPDX-License-Identifier: AGPL-3.0-or-later
+import Dsig.BinField.K192Field
+import Dsig.Spine.BinPcsVerify
+import Dsig.Tooth
+import Dsig.Tactics.StdAxioms
+
+/-!
+# `Dsig.Piop.MosaicGbf2Acc` — Characteristic-2 `MosaicPCS` Subcube Packing & `WARP` × `Π_GBF2` Commitment-Free Holographic Accumulation
+
+Implements the algebraic and deferred-accumulation core of Lock A over binary extension fields
+(`K192 = GF(2^192)` and `BinExt320 = GF(2^320)`):
+
+1. **Characteristic-2 `MosaicPCS` Aligned Power-of-Two Subcube Packing (`2^8..2^22`, general `k_i ≤ ν`)**:
+   - Heterogeneous multilinear tables `T_i : {0,1}^{k_i} → E` of sizes `2^{k_i}` pack into disjoint
+     `2^{k_i}`-aligned slices `[base_i, base_i + 2^{k_i})` of one global binary multilinear table
+     `G : {0,1}^ν → E`.
+   - Because `mleEvalPoly` folds LSB-first (`r_0, ..., r_{k_i - 1}`) before the `(ν - k_i)` high
+     prefix coordinates, pinning the high suffix coordinates to the Boolean point `s_i ∈ {0,1}^{ν - k_i}`
+     of `prefix_i = base_i / 2^{k_i}` yields exact subcube projection
+     `mleEvalPoly G (r ++ slot.suffixPoint E ν) = mleEvalPoly T_i r` with **zero adapter sumcheck**
+     (`mosaicSubcube_projection_eq`, `mosaicSubcube_complete`, `mosaicSubcube_extract_unique`).
+   - Canonical largest-first power-of-two packer `packMosaicLayout` produces aligned, pairwise-disjoint
+     layouts, deterministic self-delimiting binary encoding (`decodeMosaicSubcubeDescPrefix_encode`,
+     `decodeMosaicSubcubeDesc_encode`, `encodeMosaicSubcubeDesc_append_inj`), and
+     `#tooth mosaic_overlapping_subcubes_alias_tooth` proves that dropping `MosaicSubcubeSlot.disjoint`
+     allows overlapping subcube suffixes to alias conflicting tables.
+
+2. **`WARP` (`2025/753`) × `Π_GBF2` (`2026/538`) Commitment-Free Holographic Deferred Accumulation**:
+   - Adapts the deferred-accumulation structure (`OuterAccClaim`, `DeferredAccState` with `claimsRoot`,
+     `AccOp.fold`, `AccOp.decideRoot`): internal nodes fold `K` child claims with **`0` codeword
+     openings and `0` committed structure-matrix openings** (`batchFoldOps_zero_deciderCost`), while
+     the root decider flushes `claimsRoot = []` (`decideRoot_flushes_claims_root`) and rejects any
+     invalid folded evaluation or `Π_GBF2` structure claim (`decideRoot_rejects_invalid_folded_claim`).
+   - Proves explicit round-by-round (RBR) bad-challenge bounds via `schwartzZippel_roots_le_deg` over
+     any finite `LawfulIntegralDomain` (`gbf2ClaimBatch_badChallenges_le`,
+     `gbf2FoldRounds_rbr_bad_le_deg_mul_K`), instantiated concretely at `K192` (`|K192| = 2^192`,
+     matching `SolanaLift.Asm`'s proved `GF(2^192)` sBPF arithmetic) and `BinExt320` (`|E| = 2^320`).
+-/
+
+namespace Dsig.Piop.MosaicGbf2Acc
+
+set_option autoImplicit false
+
+open Dsig.Piop Dsig.BinField CommRingOps LawfulCommRing
+
+/-! ## 1. Multilinear Extension Evaluation & Block Decomposition -/
+
+/-- Pair adjacent elements `(v[0], v[1]), (v[2], v[3]), ...` (LSB-first pairing). -/
+def pairsOfList {α : Type} : List α → List (α × α)
+  | a :: b :: rest => (a, b) :: pairsOfList rest
+  | _ => []
+
+/-- Fold one LSB multilinear variable `r`: `v'[j] = v[2j] + r * (v[2j+1] - v[2j])`. -/
+def mleFold1 {E : Type} [CommRingOps E] (v : List E) (r : E) : List E :=
+  (pairsOfList v).map fun (a, b) => add a (mul r (sub b a))
+
+/-- Fold a list of LSB multilinear variables in order. -/
+def mleFoldMany {E : Type} [CommRingOps E] : List E → List E → List E
+  | v, [] => v
+  | v, r :: rs => mleFoldMany (mleFold1 v r) rs
+
+/-- Multilinear evaluation of a `2^ν`-entry table `v` at point `rs` (LSB coordinate first). -/
+def mleEvalPoly {E : Type} [CommRingOps E] : List E → List E → E
+  | v, [] => v.headD zero
+  | v, r :: rs => mleEvalPoly (mleFold1 v r) rs
+
+theorem mleEvalPoly_append {E : Type} [CommRingOps E] :
+    ∀ (r s : List E) (v : List E),
+      mleEvalPoly v (r ++ s) = mleEvalPoly (mleFoldMany v r) s
+  | [], _, _ => rfl
+  | x :: xs, s, v => mleEvalPoly_append xs s (mleFold1 v x)
+
+private theorem pairsOf_eq_pairsOfList :
+    ∀ (v : List BinExt320), Dsig.Spine.BinPcsVerify.pairsOf v = pairsOfList v
+  | [] => rfl
+  | [_] => rfl
+  | a :: b :: rest => congrArg ((a, b) :: ·) (pairsOf_eq_pairsOfList rest)
+
+/-- `mleEvalPoly` at `BinExt320` agrees identically with `Dsig.Spine.BinPcsVerify.mleEval`. -/
+theorem mleEvalPoly_eq_binPcsMleEval :
+    ∀ (rs : List BinExt320) (v : List BinExt320),
+      mleEvalPoly v rs = Dsig.Spine.BinPcsVerify.mleEval v rs
+  | [], _ => rfl
+  | r :: rs, v => by
+    simp only [mleEvalPoly, Dsig.Spine.BinPcsVerify.mleEval, mleFold1, pairsOf_eq_pairsOfList]
+    exact mleEvalPoly_eq_binPcsMleEval rs _
+
+theorem pairsOfList_length_even {α : Type} :
+    ∀ (m : Nat) (xs : List α), xs.length = 2 * m → (pairsOfList xs).length = m
+  | 0, xs, h => by
+    cases xs with
+    | nil => rfl
+    | cons _ _ => simp at h
+  | m + 1, xs, h => by
+    match xs with
+    | [] => simp at h
+    | [_] => simp at h; omega
+    | a :: b :: rest =>
+      simp only [pairsOfList, List.length_cons] at h ⊢
+      have hRest : rest.length = 2 * m := by omega
+      rw [pairsOfList_length_even m rest hRest]
+
+theorem pairsOfList_append_even {α : Type} :
+    ∀ (m : Nat) (xs ys : List α),
+      xs.length = 2 * m → pairsOfList (xs ++ ys) = pairsOfList xs ++ pairsOfList ys
+  | 0, xs, ys, h => by
+    cases xs with
+    | nil => rfl
+    | cons _ _ => simp at h
+  | m + 1, xs, ys, h => by
+    match xs with
+    | [] => simp at h
+    | [_] => simp at h; omega
+    | a :: b :: rest =>
+      simp only [List.cons_append, pairsOfList]
+      simp only [List.length_cons] at h
+      exact congrArg ((a, b) :: ·) (pairsOfList_append_even m rest ys (by omega))
+
+theorem mleFold1_length_even {E : Type} [CommRingOps E] (m : Nat) (xs : List E)
+    (h : xs.length = 2 * m) (r : E) : (mleFold1 xs r).length = m := by
+  unfold mleFold1
+  rw [List.length_map]
+  exact pairsOfList_length_even m xs h
+
+theorem mleFold1_append_even {E : Type} [CommRingOps E] (m : Nat) (xs ys : List E)
+    (h : xs.length = 2 * m) (r : E) :
+    mleFold1 (xs ++ ys) r = mleFold1 xs r ++ mleFold1 ys r := by
+  unfold mleFold1
+  rw [pairsOfList_append_even m xs ys h, List.map_append]
+
+private theorem flatten_blocks_fold1 {E : Type} [CommRingOps E] (m : Nat) (r : E) :
+    ∀ (blocks : List (List E)),
+      (∀ blk ∈ blocks, blk.length = 2 * m) →
+      mleFold1 blocks.flatten r = (blocks.map fun blk => mleFold1 blk r).flatten
+  | [], _ => rfl
+  | blk :: rest, h => by
+    simp only [List.flatten_cons, List.map_cons]
+    have hBlk : blk.length = 2 * m := h blk List.mem_cons_self
+    rw [mleFold1_append_even m blk rest.flatten hBlk r]
+    exact congrArg (mleFold1 blk r ++ ·)
+      (flatten_blocks_fold1 m r rest fun b hb => h b (List.mem_cons_of_mem _ hb))
+
+private theorem flatten_singletons_headD {E : Type} [CommRingOps E] :
+    ∀ (blocks : List (List E)),
+      (∀ blk ∈ blocks, blk.length = 1) →
+      blocks.flatten = blocks.map (fun blk => blk.headD zero)
+  | [], _ => rfl
+  | blk :: rest, h => by
+    have h1 : blk.length = 1 := h blk List.mem_cons_self
+    match blk with
+    | [x] =>
+      simp only [List.flatten_cons, List.singleton_append, List.map_cons, List.headD_cons]
+      exact congrArg (x :: ·)
+        (flatten_singletons_headD rest fun b hb => h b (List.mem_cons_of_mem _ hb))
+    | [] => simp at h1
+    | _ :: _ :: _ => simp at h1
+
+/-- Folding `k` LSB variables across a concatenation of `2^k`-sized blocks evaluates each block at `r`. -/
+theorem mleFoldMany_blocks {E : Type} [CommRingOps E] :
+    ∀ (k : Nat) (r : List E) (blocks : List (List E)),
+      r.length = k →
+      (∀ blk ∈ blocks, blk.length = 2 ^ k) →
+      mleFoldMany blocks.flatten r = blocks.map (fun blk => mleEvalPoly blk r)
+  | 0, r, blocks, hr, hblk => by
+    cases r with
+    | nil =>
+      simp only [mleFoldMany, mleEvalPoly]
+      exact flatten_singletons_headD blocks hblk
+    | cons _ _ => simp at hr
+  | k + 1, r, blocks, hr, hblk => by
+    cases r with
+    | nil => simp at hr
+    | cons x rs =>
+      simp only [List.length_cons, Nat.succ.injEq] at hr
+      have hTwo : ∀ blk ∈ blocks, blk.length = 2 * 2 ^ k := by
+        intro blk hb
+        rw [hblk blk hb, Nat.pow_succ, Nat.mul_comm]
+      simp only [mleFoldMany]
+      rw [flatten_blocks_fold1 (2 ^ k) x blocks hTwo]
+      have hNext : ∀ b' ∈ blocks.map (fun blk => mleFold1 blk x), b'.length = 2 ^ k := by
+        intro b' hb'
+        obtain ⟨blk, hb, rfl⟩ := List.mem_map.mp hb'
+        exact mleFold1_length_even (2 ^ k) blk (hTwo blk hb) x
+      rw [mleFoldMany_blocks k rs (blocks.map fun blk => mleFold1 blk x) hr hNext, List.map_map]
+      rfl
+
+/-! ## 2. Boolean Hypercube Suffix Selection -/
+
+/-- `d`-coordinate LSB-first Boolean point in `E^d` encoding integer `idx < 2^d`. -/
+def boolPoint (E : Type) [CommRingOps E] : Nat → Nat → List E
+  | 0, _ => []
+  | d + 1, idx => (if idx % 2 == 1 then one else zero) :: boolPoint E d (idx / 2)
+
+@[simp] theorem boolPoint_length (E : Type) [CommRingOps E] :
+    ∀ (d idx : Nat), (boolPoint E d idx).length = d
+  | 0, _ => rfl
+  | d + 1, idx => congrArg (· + 1) (boolPoint_length E d (idx / 2))
+
+private theorem lerp_zero_right {E : Type} [LawfulCommRing E] (a b : E) :
+    add a (mul zero (sub b a)) = a := by
+  rw [zero_mul, add_zero]
+
+private theorem lerp_one_right {E : Type} [LawfulCommRing E] (a b : E) :
+    add a (mul one (sub b a)) = b := by
+  rw [one_mul, add_sub_cancel_left]
+
+private theorem getD_mleFold1_bool {E : Type} [LawfulCommRing E] :
+    ∀ (m : Nat) (vals : List E) (idx : Nat),
+      vals.length = 2 * m → idx < 2 * m →
+      (mleFold1 vals (if idx % 2 == 1 then one else zero)).getD (idx / 2) zero =
+        vals.getD idx zero
+  | 0, _, _, _, hlt => absurd hlt (by omega)
+  | m + 1, vals, idx, hlen, hlt => by
+    match vals with
+    | [] => simp at hlen
+    | [_] => simp at hlen; omega
+    | a :: b :: rest =>
+      simp only [List.length_cons] at hlen
+      by_cases h0 : idx < 2
+      · rcases (by omega : idx = 0 ∨ idx = 1) with rfl | rfl
+        · simp [mleFold1, pairsOfList, lerp_zero_right]
+        · simp [mleFold1, pairsOfList, lerp_one_right]
+      · obtain ⟨k, rfl⟩ : ∃ k, idx = k + 2 := ⟨idx - 2, by omega⟩
+        have hkMod : (k + 2) % 2 = k % 2 := Nat.add_mod_right k 2
+        have hkDiv : (k + 2) / 2 = k / 2 + 1 := by omega
+        simp only [mleFold1, pairsOfList, List.map_cons, hkMod, hkDiv, List.getD_cons_succ]
+        exact getD_mleFold1_bool m rest k (by omega) (by omega)
+
+/-- Evaluating `mleEvalPoly` at `boolPoint E d idx` selects entry `idx` of `vals`. -/
+theorem mleEvalPoly_boolPoint {E : Type} [LawfulCommRing E] :
+    ∀ (d : Nat) (vals : List E) (idx : Nat),
+      vals.length = 2 ^ d → idx < 2 ^ d →
+      mleEvalPoly vals (boolPoint E d idx) = vals.getD idx zero
+  | 0, vals, idx, hlen, hlt => by
+    have hIdx0 : idx = 0 := by simpa using hlt
+    subst hIdx0
+    match vals with
+    | [x] => rfl
+    | [] => simp at hlen
+    | _ :: _ :: _ => simp at hlen
+  | d + 1, vals, idx, hlen, hlt => by
+    have hTwo : vals.length = 2 * 2 ^ d := by rw [hlen, Nat.pow_succ, Nat.mul_comm]
+    have hLtTwo : idx < 2 * 2 ^ d := by rw [← hTwo, hlen]; exact hlt
+    simp only [boolPoint, mleEvalPoly]
+    have hFoldLen :
+        (mleFold1 vals (if idx % 2 == 1 then one else zero)).length = 2 ^ d :=
+      mleFold1_length_even (2 ^ d) vals hTwo _
+    rw [mleEvalPoly_boolPoint d _ (idx / 2) hFoldLen (by omega)]
+    exact getD_mleFold1_bool (2 ^ d) vals idx hTwo hLtTwo
+
+/-! ## 3. `MosaicPCS` Subcube Layout, Packer, Binary Codec, & Zero-Sumcheck Projection -/
+
+/-- One subcube slot in a `MosaicPCS` binary multilinear commitment `G : {0,1}^ν → E`:
+table `tableId` of size `2^{logSize}` occupies `[baseOffset, baseOffset + 2^{logSize})`. -/
+structure MosaicSubcubeSlot where
+  tableId    : Nat
+  logSize    : Nat
+  baseOffset : Nat
+  deriving DecidableEq, Repr, Inhabited
+
+namespace MosaicSubcubeSlot
+
+/-- Size `2^{logSize}` of the table stored in `s`. -/
+def size (s : MosaicSubcubeSlot) : Nat := 2 ^ s.logSize
+
+/-- Prefix index `baseOffset / 2^{logSize}` identifying the pinned `(ν - logSize)` Boolean suffix. -/
+def prefixIdx (s : MosaicSubcubeSlot) : Nat := s.baseOffset / (2 ^ s.logSize)
+
+/-- Pinned Boolean suffix point `s_i ∈ {0, 1}^{ν - k_i} ⊆ E^{ν - k_i}`. -/
+def suffixPoint (E : Type) [CommRingOps E] (s : MosaicSubcubeSlot) (totalVars : Nat) : List E :=
+  boolPoint E (totalVars - s.logSize) s.prefixIdx
+
+/-- Deployable Magnetar/Mosaic table exponent band `2^8 .. 2^22`. -/
+def inDeployableRange (s : MosaicSubcubeSlot) : Bool :=
+  decide (8 ≤ s.logSize ∧ s.logSize ≤ 22)
+
+/-- Decidable alignment and bounds check inside `{0,1}^{totalVars}`. -/
+def validIn (totalVars : Nat) (s : MosaicSubcubeSlot) : Bool :=
+  decide (s.logSize ≤ totalVars ∧ s.baseOffset % (2 ^ s.logSize) = 0 ∧
+    s.baseOffset + 2 ^ s.logSize ≤ 2 ^ totalVars)
+
+/-- Disjointness of two subcube intervals `[a.base, a.base + 2^{a.k})` and `[b.base, b.base + 2^{b.k})`. -/
+def disjoint (a b : MosaicSubcubeSlot) : Bool :=
+  decide (a.baseOffset + 2 ^ a.logSize ≤ b.baseOffset ∨ b.baseOffset + 2 ^ b.logSize ≤ a.baseOffset)
+
+end MosaicSubcubeSlot
+
+/-- Complete `MosaicPCS` layout descriptor over a global `2^{totalVars}` multilinear oracle. -/
+structure MosaicSubcubeDesc where
+  totalVars : Nat
+  slots     : List MosaicSubcubeSlot
+  deriving DecidableEq, Repr, Inhabited
+
+namespace MosaicSubcubeDesc
+
+/-- Pairwise disjointness and unique `tableId`s across a slot list. -/
+def pairwiseDisjoint : List MosaicSubcubeSlot → Bool
+  | [] => true
+  | s :: rest =>
+    rest.all (fun t => decide (s.tableId ≠ t.tableId) && s.disjoint t) && pairwiseDisjoint rest
+
+/-- A `MosaicSubcubeDesc` is valid when it is non-empty, `totalVars ≤ 30`, every slot is aligned and
+in-bounds inside `2^{totalVars}`, and all slots have distinct `tableId`s and disjoint intervals. -/
+def valid (d : MosaicSubcubeDesc) : Bool :=
+  !d.slots.isEmpty &&
+  decide (d.totalVars ≤ 30) &&
+  d.slots.all (MosaicSubcubeSlot.validIn d.totalVars) &&
+  pairwiseDisjoint d.slots
+
+/-- Check that every slot also lies in the deployable `2^8..2^22` Mosaic band. -/
+def allInDeployableRange (d : MosaicSubcubeDesc) : Bool :=
+  d.slots.all MosaicSubcubeSlot.inDeployableRange
+
+/-- Check that all field values fit canonical `UInt32` / `UInt64` binary descriptor encoding. -/
+def fitsWire (d : MosaicSubcubeDesc) : Bool :=
+  decide (d.totalVars < 2 ^ 32 ∧ d.slots.length < 2 ^ 32) &&
+  d.slots.all fun s =>
+    decide (s.tableId < 2 ^ 32 ∧ s.logSize < 2 ^ 32 ∧ s.baseOffset < 2 ^ 64)
+
+end MosaicSubcubeDesc
+
+/-- Smallest `ν` with `n ≤ 2^ν` (bounded fuel `32`). -/
+def ceilLog2 (n : Nat) : Nat :=
+  go 0 32
+where
+  go (acc fuel : Nat) : Nat :=
+    match fuel with
+    | 0 => acc
+    | f + 1 => if n ≤ 2 ^ acc then acc else go (acc + 1) f
+
+/-- Insertion into a list sorted descending by `logSize` (ties broken ascending by `tableId`). -/
+def insertSpecDesc (x : Nat × Nat) : List (Nat × Nat) → List (Nat × Nat)
+  | [] => [x]
+  | y :: ys =>
+    if x.2 > y.2 || (x.2 == y.2 && x.1 ≤ y.1) then x :: y :: ys
+    else y :: insertSpecDesc x ys
+
+def sortSpecsDesc : List (Nat × Nat) → List (Nat × Nat)
+  | [] => []
+  | x :: xs => insertSpecDesc x (sortSpecsDesc xs)
+
+def placeSortedSpecs : Nat → List (Nat × Nat) → List MosaicSubcubeSlot × Nat
+  | off, [] => ([], off)
+  | off, (tid, k) :: rest =>
+    let (tailSlots, endOff) := placeSortedSpecs (off + 2 ^ k) rest
+    (⟨tid, k, off⟩ :: tailSlots, endOff)
+
+/-- Canonical largest-first power-of-two `MosaicPCS` subcube packer:
+sorts `(tableId, logSize)` descending by `logSize`, assigns contiguous aligned subcube bases
+without fragmentation, and selects the minimal `totalVars = ceilLog2 totalEntries`. -/
+def packMosaicLayout (specs : List (Nat × Nat)) : MosaicSubcubeDesc :=
+  let sorted := sortSpecsDesc specs
+  let (slots, totalEntries) := placeSortedSpecs 0 sorted
+  { totalVars := ceilLog2 (max 1 totalEntries)
+    slots := slots }
+
+/-! ### 3.1 Canonical Binary Encoding (`"MOSDESC1"`) & Injectivity -/
+
+/-- 8-byte ASCII tag `"MOSDESC1"`. -/
+def mosDescMagic : List UInt8 := [0x4D, 0x4F, 0x53, 0x44, 0x45, 0x53, 0x43, 0x31]
+
+theorem mosDescMagic_eq : mosDescMagic = "MOSDESC1".toUTF8.toList := by
+  decide +kernel
+
+def encU32LE (n : Nat) : List UInt8 :=
+  [(n % 256).toUInt8, ((n / 256) % 256).toUInt8,
+   ((n / 65536) % 256).toUInt8, ((n / 16777216) % 256).toUInt8]
+
+def decU32LE : List UInt8 → Option (Nat × List UInt8)
+  | b0 :: b1 :: b2 :: b3 :: rest =>
+    some (b0.toNat + 256 * b1.toNat + 65536 * b2.toNat + 16777216 * b3.toNat, rest)
+  | _ => none
+
+def encU64LE (n : Nat) : List UInt8 :=
+  encU32LE (n % 2 ^ 32) ++ encU32LE ((n / 2 ^ 32) % 2 ^ 32)
+
+def decU64LE (bs : List UInt8) : Option (Nat × List UInt8) :=
+  match decU32LE bs with
+  | none => none
+  | some (lo, r1) =>
+    match decU32LE r1 with
+    | none => none
+    | some (hi, r2) => some (lo + 2 ^ 32 * hi, r2)
+
+def encodeMosaicSlot (s : MosaicSubcubeSlot) : List UInt8 :=
+  encU32LE s.tableId ++ encU32LE s.logSize ++ encU64LE s.baseOffset
+
+def decodeMosaicSlots : Nat → List UInt8 → Option (List MosaicSubcubeSlot × List UInt8)
+  | 0, bs => some ([], bs)
+  | n + 1, bs =>
+    match decU32LE bs with
+    | none => none
+    | some (tid, r1) =>
+      match decU32LE r1 with
+      | none => none
+      | some (k, r2) =>
+        match decU64LE r2 with
+        | none => none
+        | some (off, r3) =>
+          match decodeMosaicSlots n r3 with
+          | none => none
+          | some (rest, r4) => some (⟨tid, k, off⟩ :: rest, r4)
+
+/-- Canonical self-delimiting byte encoding of `MosaicSubcubeDesc` (`16 + 16 * slots.length` bytes). -/
+def encodeMosaicSubcubeDesc (d : MosaicSubcubeDesc) : List UInt8 :=
+  mosDescMagic ++ encU32LE d.totalVars ++ encU32LE d.slots.length ++
+    d.slots.flatMap encodeMosaicSlot
+
+/-- Streaming prefix decoder returning `(desc, remainingBytes)`. -/
+def decodeMosaicSubcubeDescPrefix (bs : List UInt8) : Option (MosaicSubcubeDesc × List UInt8) :=
+  if bs.take 8 != mosDescMagic then none
+  else
+    match decU32LE (bs.drop 8) with
+    | none => none
+    | some (nu, r1) =>
+      match decU32LE r1 with
+      | none => none
+      | some (cnt, r2) =>
+        match decodeMosaicSlots cnt r2 with
+        | none => none
+        | some (slots, r3) => some (⟨nu, slots⟩, r3)
+
+def decodeMosaicSubcubeDesc (bs : List UInt8) : Option MosaicSubcubeDesc :=
+  match decodeMosaicSubcubeDescPrefix bs with
+  | some (d, []) => some d
+  | _ => none
+
+private theorem toNat_toUInt8_lt {x : Nat} (h : x < 256) : x.toUInt8.toNat = x := by
+  show x % 256 = x
+  exact Nat.mod_eq_of_lt h
+
+theorem decU32LE_encU32LE {n : Nat} (h : n < 2 ^ 32) (tail : List UInt8) :
+    decU32LE (encU32LE n ++ tail) = some (n, tail) := by
+  simp only [encU32LE, List.cons_append, List.nil_append, decU32LE]
+  rw [toNat_toUInt8_lt (Nat.mod_lt _ (by decide)),
+      toNat_toUInt8_lt (Nat.mod_lt _ (by decide)),
+      toNat_toUInt8_lt (Nat.mod_lt _ (by decide)),
+      toNat_toUInt8_lt (Nat.mod_lt _ (by decide))]
+  congr 1
+  apply Prod.ext
+  · omega
+  · rfl
+
+theorem decU64LE_encU64LE {n : Nat} (h : n < 2 ^ 64) (tail : List UInt8) :
+    decU64LE (encU64LE n ++ tail) = some (n, tail) := by
+  unfold encU64LE decU64LE
+  rw [List.append_assoc, decU32LE_encU32LE (Nat.mod_lt _ (by decide))]
+  dsimp only
+  rw [decU32LE_encU32LE (Nat.mod_lt _ (by decide))]
+  dsimp only
+  have hHi : (n / 2 ^ 32) % 2 ^ 32 = n / 2 ^ 32 := Nat.mod_eq_of_lt (by omega)
+  rw [hHi]
+  congr 1
+  apply Prod.ext
+  · omega
+  · rfl
+
+private theorem decodeMosaicSlots_encode :
+    ∀ (slots : List MosaicSubcubeSlot) (tail : List UInt8),
+      (∀ s ∈ slots, s.tableId < 2 ^ 32 ∧ s.logSize < 2 ^ 32 ∧ s.baseOffset < 2 ^ 64) →
+      decodeMosaicSlots slots.length (slots.flatMap encodeMosaicSlot ++ tail) = some (slots, tail)
+  | [], tail, _ => rfl
+  | s :: rest, tail, h => by
+    obtain ⟨h1, h2, h3⟩ := h s List.mem_cons_self
+    simp only [List.length_cons, List.flatMap_cons, encodeMosaicSlot, List.append_assoc,
+      decodeMosaicSlots]
+    rw [decU32LE_encU32LE h1]
+    dsimp only
+    rw [decU32LE_encU32LE h2]
+    dsimp only
+    rw [decU64LE_encU64LE h3]
+    dsimp only
+    rw [decodeMosaicSlots_encode rest tail (fun t ht => h t (List.mem_cons_of_mem _ ht))]
+
+/-- Prefix decoding of `encodeMosaicSubcubeDesc d ++ tail` recovers `(d, tail)` uniquely, making
+`encodeMosaicSubcubeDesc` self-delimiting inside concatenated preimages such as `"SSQMOSVK1"`. -/
+theorem decodeMosaicSubcubeDescPrefix_encode (d : MosaicSubcubeDesc) (tail : List UInt8)
+    (hFit : d.fitsWire = true) :
+    decodeMosaicSubcubeDescPrefix (encodeMosaicSubcubeDesc d ++ tail) = some (d, tail) := by
+  unfold MosaicSubcubeDesc.fitsWire at hFit
+  simp only [Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at hFit
+  obtain ⟨⟨hNu, hCnt⟩, hSlots⟩ := hFit
+  have hNotMagic : ¬ ((encodeMosaicSubcubeDesc d ++ tail).take 8 != mosDescMagic) = true :=
+    fun h => Bool.noConfusion h
+  unfold decodeMosaicSubcubeDescPrefix
+  rw [ite_eq_right hNotMagic]
+  change (match decU32LE (encU32LE d.totalVars ++ (encU32LE d.slots.length ++
+      (d.slots.flatMap encodeMosaicSlot ++ tail))) with
+    | none => none
+    | some (nu, r1) =>
+      match decU32LE r1 with
+      | none => none
+      | some (cnt, r2) =>
+        match decodeMosaicSlots cnt r2 with
+        | none => none
+        | some (slots, r3) => some (⟨nu, slots⟩, r3)) = some (d, tail)
+  rw [decU32LE_encU32LE hNu]
+  dsimp only
+  rw [decU32LE_encU32LE hCnt]
+  dsimp only
+  rw [decodeMosaicSlots_encode d.slots tail hSlots]
+
+theorem decodeMosaicSubcubeDesc_encode (d : MosaicSubcubeDesc) (hFit : d.fitsWire = true) :
+    decodeMosaicSubcubeDesc (encodeMosaicSubcubeDesc d) = some d := by
+  unfold decodeMosaicSubcubeDesc
+  have h := decodeMosaicSubcubeDescPrefix_encode d [] hFit
+  rw [List.append_nil] at h
+  rw [h]
+
+/-- Self-delimiting injectivity of `encodeMosaicSubcubeDesc` even when followed by arbitrary suffixes! -/
+theorem encodeMosaicSubcubeDesc_append_inj {d₁ d₂ : MosaicSubcubeDesc}
+    {sfx₁ sfx₂ : List UInt8}
+    (h₁ : d₁.fitsWire = true) (h₂ : d₂.fitsWire = true)
+    (hEq : encodeMosaicSubcubeDesc d₁ ++ sfx₁ = encodeMosaicSubcubeDesc d₂ ++ sfx₂) :
+    d₁ = d₂ ∧ sfx₁ = sfx₂ := by
+  have p₁ := decodeMosaicSubcubeDescPrefix_encode d₁ sfx₁ h₁
+  have p₂ := decodeMosaicSubcubeDescPrefix_encode d₂ sfx₂ h₂
+  rw [hEq] at p₁
+  have hSome := p₁.symm.trans p₂
+  injection hSome with hPair
+  exact Prod.mk.inj hPair
+
+/-! ### 3.2 Zero-Adapter-Sumcheck Subcube Projection, Assembly & Extraction -/
+
+/-- Extract the `2^{slot.logSize}` slice of `G` assigned to `slot`. -/
+def extractMosaicSlice {E : Type} (G : List E) (slot : MosaicSubcubeSlot) : List E :=
+  (G.drop slot.baseOffset).take (2 ^ slot.logSize)
+
+/-- Write a slice `slice` at `baseOffset` into `G` (`G` pre-sized to `2^{totalVars}`). -/
+def spliceAt {E : Type} (G : List E) (baseOffset : Nat) (slice : List E) : List E :=
+  G.take baseOffset ++ slice ++ G.drop (baseOffset + slice.length)
+
+/-- Assemble one global `2^{d.totalVars}` table `G` from per-table slices `tables : Nat → List E`. -/
+def assembleMosaicTable (E : Type) [CommRingOps E] (d : MosaicSubcubeDesc)
+    (tables : Nat → List E) : List E :=
+  d.slots.foldl
+    (fun acc s => spliceAt acc s.baseOffset ((tables s.tableId).take (2 ^ s.logSize)))
+    (List.replicate (2 ^ d.totalVars) zero)
+
+/-- Partition `xs` into `count` consecutive blocks of size `sz`. -/
+def exactBlocks {α : Type} : Nat → Nat → List α → List (List α)
+  | 0, _, _ => []
+  | c + 1, sz, xs => xs.take sz :: exactBlocks c sz (xs.drop sz)
+
+private theorem exactBlocks_spec {α : Type} :
+    ∀ (c sz : Nat) (xs : List α),
+      xs.length = c * sz →
+      (exactBlocks c sz xs).length = c ∧
+      (exactBlocks c sz xs).flatten = xs ∧
+      (∀ blk ∈ exactBlocks c sz xs, blk.length = sz) ∧
+      (∀ j, j < c → (exactBlocks c sz xs)[j]? = some ((xs.drop (j * sz)).take sz))
+  | 0, sz, xs, hlen => by
+    cases xs with
+    | nil =>
+      refine ⟨rfl, rfl, ?_, ?_⟩
+      · intro _ h; simp [exactBlocks] at h
+      · intro _ h; exact absurd h (Nat.not_lt_zero _)
+    | cons _ _ => simp at hlen
+  | c + 1, sz, xs, hlen => by
+    have hDropLen : (xs.drop sz).length = c * sz := by
+      rw [List.length_drop, hlen, Nat.succ_mul]; omega
+    obtain ⟨ihL, ihF, ihB, ihG⟩ := exactBlocks_spec c sz (xs.drop sz) hDropLen
+    have hTakeLen : (xs.take sz).length = sz := by
+      rw [List.length_take, hlen, Nat.succ_mul]; omega
+    refine ⟨by simp [exactBlocks, ihL], ?_, ?_, ?_⟩
+    · simp only [exactBlocks, List.flatten_cons, ihF, List.take_append_drop]
+    · intro blk hb
+      simp only [exactBlocks, List.mem_cons] at hb
+      rcases hb with rfl | hb
+      · exact hTakeLen
+      · exact ihB blk hb
+    · intro j hj
+      cases j with
+      | zero => simp [exactBlocks]
+      | succ j' =>
+        simp only [exactBlocks, List.getElem?_cons_succ, ihG j' (by omega),
+          List.drop_drop, Nat.succ_mul, Nat.add_comm]
+
+/-- **Zero-Adapter-Sumcheck `MosaicPCS` Subcube Projection (`mosaicSubcube_projection_eq`)**:
+For *every* global table `G` of length `2^ν`, *every* aligned slot `slot` (`slot.validIn ν = true`),
+and *every* local evaluation point `r` of length `slot.logSize`:
+evaluating `G` at `r ++ slot.suffixPoint E ν` equals evaluating `extractMosaicSlice G slot` at `r`! -/
+theorem mosaicSubcube_projection_eq {E : Type} [LawfulCommRing E]
+    (ν : Nat) (G : List E) (slot : MosaicSubcubeSlot) (r : List E)
+    (hG : G.length = 2 ^ ν)
+    (hSlot : slot.validIn ν = true)
+    (hr : r.length = slot.logSize) :
+    mleEvalPoly G (r ++ slot.suffixPoint E ν) =
+      mleEvalPoly (extractMosaicSlice G slot) r := by
+  unfold MosaicSubcubeSlot.validIn at hSlot
+  simp only [decide_eq_true_eq] at hSlot
+  obtain ⟨_, hMod, hBound⟩ := hSlot
+  let d := ν - slot.logSize
+  let sz := 2 ^ slot.logSize
+  have hPowSplit : 2 ^ ν = 2 ^ d * sz := by
+    dsimp only [d, sz]
+    rw [← Nat.pow_add, show ν - slot.logSize + slot.logSize = ν by omega]
+  have hGLen : G.length = 2 ^ d * sz := hG.trans hPowSplit
+  obtain ⟨hBLen, hBFlat, hBSz, hBGet⟩ := exactBlocks_spec (2 ^ d) sz G hGLen
+  have hBaseEq : slot.prefixIdx * sz = slot.baseOffset := by
+    dsimp only [MosaicSubcubeSlot.prefixIdx, sz]
+    have := Nat.div_add_mod slot.baseOffset (2 ^ slot.logSize)
+    rw [hMod, Nat.add_zero, Nat.mul_comm] at this
+    exact this
+  have hSzPos : 0 < sz := Nat.two_pow_pos slot.logSize
+  have hPrefLt : slot.prefixIdx < 2 ^ d := by
+    have h1 : (slot.prefixIdx + 1) * sz ≤ 2 ^ d * sz := by
+      rw [Nat.add_mul, Nat.one_mul, hBaseEq, ← hPowSplit]
+      exact hBound
+    exact Nat.lt_of_succ_le (Nat.le_of_mul_le_mul_right h1 hSzPos)
+  have hFoldG : mleFoldMany G r = (exactBlocks (2 ^ d) sz G).map (fun blk => mleEvalPoly blk r) :=
+    (congrArg (fun xs => mleFoldMany xs r) hBFlat.symm).trans
+      (mleFoldMany_blocks slot.logSize r (exactBlocks (2 ^ d) sz G) hr hBSz)
+  rw [mleEvalPoly_append r (slot.suffixPoint E ν) G, hFoldG]
+  unfold MosaicSubcubeSlot.suffixPoint
+  have hMapLen :
+      ((exactBlocks (2 ^ d) sz G).map (fun blk => mleEvalPoly blk r)).length = 2 ^ d := by
+    rw [List.length_map, hBLen]
+  rw [mleEvalPoly_boolPoint d _ slot.prefixIdx hMapLen hPrefLt]
+  rw [List.getD_eq_getElem?_getD, List.getElem?_map, hBGet slot.prefixIdx hPrefLt]
+  simp only [Option.map_some, Option.getD_some, extractMosaicSlice, hBaseEq]
+  rfl
+
+/-- **Unique Multilinear Subcube Extraction (`mosaicSubcube_extract_unique`)**:
+Any local table `T` of length `2^{slot.logSize}` whose multilinear extension agrees with
+`G(r ∥ slot.suffixPoint E ν)` on Boolean points `r ∈ {0, 1}^{slot.logSize}` is entry-for-entry equal
+to `extractMosaicSlice G slot`. -/
+theorem mosaicSubcube_extract_unique {E : Type} [LawfulCommRing E]
+    (ν : Nat) (G T : List E) (slot : MosaicSubcubeSlot)
+    (hG : G.length = 2 ^ ν) (hT : T.length = 2 ^ slot.logSize)
+    (hSlot : slot.validIn ν = true)
+    (hAgree : ∀ idx, idx < 2 ^ slot.logSize →
+      mleEvalPoly G (boolPoint E slot.logSize idx ++ slot.suffixPoint E ν) =
+        mleEvalPoly T (boolPoint E slot.logSize idx)) :
+    T = extractMosaicSlice G slot := by
+  have hSlotCopy := hSlot
+  unfold MosaicSubcubeSlot.validIn at hSlotCopy
+  simp only [decide_eq_true_eq] at hSlotCopy
+  have hSliceLen : (extractMosaicSlice G slot).length = 2 ^ slot.logSize := by
+    unfold extractMosaicSlice
+    rw [List.length_take, List.length_drop, hG]
+    omega
+  apply List.ext_getElem (hT.trans hSliceLen.symm)
+  intro idx h1 h2
+  have hLt : idx < 2 ^ slot.logSize := hT ▸ h1
+  have hProj := mosaicSubcube_projection_eq ν G slot (boolPoint E slot.logSize idx) hG hSlot
+    (boolPoint_length E slot.logSize idx)
+  have hLhs := hAgree idx hLt
+  rw [hProj,
+      mleEvalPoly_boolPoint slot.logSize (extractMosaicSlice G slot) idx hSliceLen hLt,
+      mleEvalPoly_boolPoint slot.logSize T idx hT hLt] at hLhs
+  rw [List.getD_eq_getElem?_getD, List.getD_eq_getElem?_getD,
+      List.getElem?_eq_getElem h2, List.getElem?_eq_getElem h1] at hLhs
+  exact hLhs.symm
+
+private theorem spliceAt_length {E : Type} (G : List E) (base : Nat) (slice : List E)
+    (hBound : base + slice.length ≤ G.length) :
+    (spliceAt G base slice).length = G.length := by
+  unfold spliceAt
+  rw [List.length_append, List.length_append, List.length_take, List.length_drop]
+  omega
+
+private theorem getElem_spliceAt_in {E : Type} (G : List E) (base : Nat) (slice : List E)
+    (hBound : base + slice.length ≤ G.length) (i : Nat) (hi : i < slice.length)
+    (hIdx : base + i < (spliceAt G base slice).length) :
+    (spliceAt G base slice)[base + i]'hIdx = slice[i]'hi := by
+  unfold spliceAt at hIdx ⊢
+  have hTake : (G.take base).length = base := by rw [List.length_take]; omega
+  have hInLeft : base + i < (G.take base ++ slice).length := by
+    rw [List.length_append, hTake]; omega
+  rw [List.getElem_append_left hInLeft,
+      List.getElem_append_right (by rw [hTake]; omega)]
+  congr 1
+  rw [hTake]; omega
+
+private theorem getElem_spliceAt_out {E : Type} (G : List E) (base : Nat) (slice : List E)
+    (hBound : base + slice.length ≤ G.length) (k : Nat) (hk : k < G.length)
+    (hOut : k < base ∨ base + slice.length ≤ k)
+    (hIdx : k < (spliceAt G base slice).length) :
+    (spliceAt G base slice)[k]'hIdx = G[k]'hk := by
+  unfold spliceAt at hIdx ⊢
+  have hTake : (G.take base).length = base := by rw [List.length_take]; omega
+  rcases hOut with hLt | hGe
+  · have hIn1 : k < (G.take base ++ slice).length := by rw [List.length_append, hTake]; omega
+    have hIn2 : k < (G.take base).length := by rw [hTake]; exact hLt
+    rw [List.getElem_append_left hIn1, List.getElem_append_left hIn2, List.getElem_take]
+  · have hGeLeft : (G.take base ++ slice).length ≤ k := by rw [List.length_append, hTake]; exact hGe
+    rw [List.getElem_append_right hGeLeft, List.getElem_drop]
+    congr 1
+    rw [List.length_append, hTake]
+    omega
+
+private theorem extract_spliceAt_self {E : Type} (G : List E) (slot : MosaicSubcubeSlot)
+    (slice : List E)
+    (hSlice : slice.length = 2 ^ slot.logSize)
+    (hBound : slot.baseOffset + 2 ^ slot.logSize ≤ G.length) :
+    extractMosaicSlice (spliceAt G slot.baseOffset slice) slot = slice := by
+  unfold extractMosaicSlice
+  have hSpLen : (spliceAt G slot.baseOffset slice).length = G.length :=
+    spliceAt_length G slot.baseOffset slice (by omega)
+  have hL1 : ((spliceAt G slot.baseOffset slice).drop slot.baseOffset |>.take (2 ^ slot.logSize)).length =
+      slice.length := by
+    rw [List.length_take, List.length_drop, hSpLen, hSlice]; omega
+  apply List.ext_getElem hL1
+  intro i hi1 hi2
+  rw [List.getElem_take, List.getElem_drop]
+  exact getElem_spliceAt_in G slot.baseOffset slice (by omega) i hi2 (by rw [hSpLen]; omega)
+
+private theorem extract_spliceAt_disjoint {E : Type} (G : List E)
+    (target other : MosaicSubcubeSlot) (slice : List E)
+    (hSlice : slice.length = 2 ^ other.logSize)
+    (hTargetBound : target.baseOffset + 2 ^ target.logSize ≤ G.length)
+    (hOtherBound : other.baseOffset + 2 ^ other.logSize ≤ G.length)
+    (hDisj : target.disjoint other = true) :
+    extractMosaicSlice (spliceAt G other.baseOffset slice) target =
+      extractMosaicSlice G target := by
+  unfold MosaicSubcubeSlot.disjoint at hDisj
+  simp only [decide_eq_true_eq] at hDisj
+  unfold extractMosaicSlice
+  have hSpLen : (spliceAt G other.baseOffset slice).length = G.length :=
+    spliceAt_length G other.baseOffset slice (by omega)
+  have hL1 : ((spliceAt G other.baseOffset slice).drop target.baseOffset |>.take (2 ^ target.logSize)).length =
+      2 ^ target.logSize := by
+    rw [List.length_take, List.length_drop, hSpLen]; omega
+  have hL2 : (G.drop target.baseOffset |>.take (2 ^ target.logSize)).length =
+      2 ^ target.logSize := by
+    rw [List.length_take, List.length_drop]; omega
+  apply List.ext_getElem (hL1.trans hL2.symm)
+  intro i hi1 hi2
+  have hiLt : i < 2 ^ target.logSize := hL1 ▸ hi1
+  rw [List.getElem_take, List.getElem_drop, List.getElem_take, List.getElem_drop]
+  refine getElem_spliceAt_out G other.baseOffset slice (by omega) (target.baseOffset + i)
+    (by omega) ?_ (by rw [hSpLen]; omega)
+  rcases hDisj with hBefore | hAfter
+  · exact .inl (by omega)
+  · exact .inr (by omega)
+
+private theorem foldl_splice_preserves_exact {E : Type} (ν : Nat)
+    (target : MosaicSubcubeSlot) (tables : Nat → List E)
+    (hTargetBound : target.baseOffset + 2 ^ target.logSize ≤ 2 ^ ν) :
+    ∀ (rest : List MosaicSubcubeSlot) (G : List E),
+      G.length = 2 ^ ν →
+      (∀ s ∈ rest, s.baseOffset + 2 ^ s.logSize ≤ 2 ^ ν ∧
+        (tables s.tableId).length = 2 ^ s.logSize ∧ target.disjoint s = true) →
+      extractMosaicSlice
+        (rest.foldl (fun acc s => spliceAt acc s.baseOffset ((tables s.tableId).take (2 ^ s.logSize))) G)
+        target = extractMosaicSlice G target
+  | [], _, _, _ => rfl
+  | s :: rest, G, hGLen, hRest => by
+    obtain ⟨hsB, hsL, hsD⟩ := hRest s List.mem_cons_self
+    have hSl : ((tables s.tableId).take (2 ^ s.logSize)).length = 2 ^ s.logSize := by
+      rw [List.length_take, hsL, Nat.min_self]
+    have hNextLen :
+        (spliceAt G s.baseOffset ((tables s.tableId).take (2 ^ s.logSize))).length = 2 ^ ν :=
+      (spliceAt_length G s.baseOffset _ (by omega)).trans hGLen
+    simp only [List.foldl_cons]
+    rw [foldl_splice_preserves_exact ν target tables hTargetBound rest _ hNextLen
+          (fun t ht => hRest t (List.mem_cons_of_mem _ ht))]
+    exact extract_spliceAt_disjoint G target s _ hSl (by omega) (by omega) hsD
+
+private theorem assembleMosaicTable_length {E : Type} [CommRingOps E] (ν : Nat)
+    (tables : Nat → List E) :
+    ∀ (slots : List MosaicSubcubeSlot) (G : List E),
+      G.length = 2 ^ ν →
+      (∀ s ∈ slots, s.baseOffset + 2 ^ s.logSize ≤ 2 ^ ν ∧
+        (tables s.tableId).length = 2 ^ s.logSize) →
+      (slots.foldl (fun acc s => spliceAt acc s.baseOffset ((tables s.tableId).take (2 ^ s.logSize))) G).length =
+        2 ^ ν
+  | [], G, hG, _ => hG
+  | s :: rest, G, hG, hAll => by
+    obtain ⟨hsB, hsL⟩ := hAll s List.mem_cons_self
+    have hSl : ((tables s.tableId).take (2 ^ s.logSize)).length = 2 ^ s.logSize := by
+      rw [List.length_take, hsL, Nat.min_self]
+    have hNext : (spliceAt G s.baseOffset ((tables s.tableId).take (2 ^ s.logSize))).length = 2 ^ ν :=
+      (spliceAt_length G s.baseOffset _ (by omega)).trans hG
+    exact assembleMosaicTable_length ν tables rest _ hNext
+      (fun t ht => hAll t (List.mem_cons_of_mem _ ht))
+
+private theorem extract_foldl_mem {E : Type} (ν : Nat) (tables : Nat → List E) :
+    ∀ (slots : List MosaicSubcubeSlot) (G : List E) (slot : MosaicSubcubeSlot),
+      G.length = 2 ^ ν →
+      (∀ s ∈ slots, s.validIn ν = true ∧ (tables s.tableId).length = 2 ^ s.logSize) →
+      MosaicSubcubeDesc.pairwiseDisjoint slots = true →
+      slot ∈ slots →
+      extractMosaicSlice
+        (slots.foldl (fun acc s => spliceAt acc s.baseOffset ((tables s.tableId).take (2 ^ s.logSize))) G)
+        slot = tables slot.tableId
+  | [], _, _, _, _, _, hMem => nomatch hMem
+  | s :: rest, G, slot, hG, hAll, hDisj, hMem => by
+    simp only [MosaicSubcubeDesc.pairwiseDisjoint, Bool.and_eq_true, List.all_eq_true] at hDisj
+    obtain ⟨hRestDisj, hTailDisj⟩ := hDisj
+    obtain ⟨hsVal, hsLen⟩ := hAll s List.mem_cons_self
+    have hsVal' := hsVal
+    unfold MosaicSubcubeSlot.validIn at hsVal'
+    simp only [decide_eq_true_eq] at hsVal'
+    have hTakeEq : (tables s.tableId).take (2 ^ s.logSize) = tables s.tableId :=
+      List.take_of_length_le (Nat.le_of_eq hsLen)
+    have hNextLen : (spliceAt G s.baseOffset (tables s.tableId)).length = 2 ^ ν :=
+      (spliceAt_length G s.baseOffset _ (by omega)).trans hG
+    simp only [List.foldl_cons, hTakeEq]
+    rcases List.mem_cons.mp hMem with rfl | hInRest
+    · rw [foldl_splice_preserves_exact ν slot tables hsVal'.2.2 rest _ hNextLen (fun t ht => by
+          obtain ⟨htVal, htLen⟩ := hAll t (List.mem_cons_of_mem _ ht)
+          unfold MosaicSubcubeSlot.validIn at htVal
+          simp only [decide_eq_true_eq] at htVal
+          exact ⟨htVal.2.2, htLen, (hRestDisj t ht).2⟩)]
+      exact extract_spliceAt_self G slot (tables slot.tableId) hsLen (by omega)
+    · exact extract_foldl_mem ν tables rest _ slot hNextLen
+        (fun t ht => hAll t (List.mem_cons_of_mem _ ht)) hTailDisj hInRest
+
+/-- **Zero-Adapter-Sumcheck `MosaicPCS` Completeness (`mosaicSubcube_complete`)**:
+For any valid `d : MosaicSubcubeDesc` (`d.valid = true`), per-table data `tables` of matching
+power-of-two sizes, and any `slot ∈ d.slots`, the assembled global table `G` evaluates at
+`r ++ slot.suffixPoint E d.totalVars` to `mleEvalPoly (tables slot.tableId) r` with `0` extra rounds. -/
+theorem mosaicSubcube_complete {E : Type} [LawfulCommRing E]
+    (d : MosaicSubcubeDesc) (tables : Nat → List E)
+    (slot : MosaicSubcubeSlot) (r : List E)
+    (hValid : d.valid = true)
+    (hSizes : ∀ s ∈ d.slots, (tables s.tableId).length = 2 ^ s.logSize)
+    (hMem : slot ∈ d.slots)
+    (hr : r.length = slot.logSize) :
+    let G := assembleMosaicTable E d tables
+    G.length = 2 ^ d.totalVars ∧
+    extractMosaicSlice G slot = tables slot.tableId ∧
+    mleEvalPoly G (r ++ slot.suffixPoint E d.totalVars) =
+      mleEvalPoly (tables slot.tableId) r := by
+  intro G
+  unfold MosaicSubcubeDesc.valid at hValid
+  simp only [Bool.and_eq_true, List.all_eq_true] at hValid
+  obtain ⟨⟨⟨_, _⟩, hAllVal⟩, hDisj⟩ := hValid
+  have hGLen : G.length = 2 ^ d.totalVars := by
+    refine assembleMosaicTable_length d.totalVars tables d.slots
+      (List.replicate (2 ^ d.totalVars) zero) (List.length_replicate ..) (fun s hs => ?_)
+    have hv := hAllVal s hs
+    unfold MosaicSubcubeSlot.validIn at hv
+    simp only [decide_eq_true_eq] at hv
+    exact ⟨hv.2.2, hSizes s hs⟩
+  have hExt : extractMosaicSlice G slot = tables slot.tableId :=
+    extract_foldl_mem d.totalVars tables d.slots (List.replicate (2 ^ d.totalVars) zero) slot
+      (List.length_replicate ..) (fun s hs => ⟨hAllVal s hs, hSizes s hs⟩) hDisj hMem
+  have hProj := mosaicSubcube_projection_eq d.totalVars G slot r hGLen (hAllVal slot hMem) hr
+  rw [hExt] at hProj
+  exact ⟨hGLen, hExt, hProj⟩
+
+/-- **`#tooth` — Overlapping Subcube Prefixes Permit Table Aliasing
+(`mosaic_overlapping_subcubes_alias_tooth`)**:
+If two individually aligned slots `s₁, s₂` violate `MosaicSubcubeSlot.disjoint` (`s₁ = ⟨0, 2, 0⟩`
+with suffix `[0]` and `s₂ = ⟨1, 1, 0⟩` with suffix `[0, 0]` inside `ν = 3`), no global table
+`G : {0,1}^3 → K192` can simultaneously realize independent tables `T₁ = [0, 0, 0, 0]` and
+`T₂ = [1, 1]` via suffix pinning! -/
+#tooth mosaic_overlapping_subcubes_alias_tooth :
+    let s₁ : MosaicSubcubeSlot := ⟨0, 2, 0⟩
+    let s₂ : MosaicSubcubeSlot := ⟨1, 1, 0⟩
+    let T₁ : List K192 := [zero, zero, zero, zero]
+    let T₂ : List K192 := [one, one]
+    s₁.validIn 3 = true ∧
+    s₂.validIn 3 = true ∧
+    s₁.disjoint s₂ = false ∧
+    ¬ ∃ G : List K192, G.length = 8 ∧
+      (∀ r₁ : List K192, r₁.length = 2 →
+        mleEvalPoly G (r₁ ++ s₁.suffixPoint K192 3) = mleEvalPoly T₁ r₁) ∧
+      (∀ r₂ : List K192, r₂.length = 1 →
+        mleEvalPoly G (r₂ ++ s₂.suffixPoint K192 3) = mleEvalPoly T₂ r₂) := by
+  refine ⟨by decide, by decide, by decide, ?_⟩
+  rintro ⟨G, _, h1, h2⟩
+  have e1 := h1 [zero, zero] rfl
+  have e2 := h2 [zero] rfl
+  have hSamePt :
+      ([zero, zero] ++ (⟨0, 2, 0⟩ : MosaicSubcubeSlot).suffixPoint K192 3) =
+      ([zero] ++ (⟨1, 1, 0⟩ : MosaicSubcubeSlot).suffixPoint K192 3) := rfl
+  rw [hSamePt] at e1
+  have hEval1 : mleEvalPoly ([zero, zero, zero, zero] : List K192) [zero, zero] = (zero : K192) := by
+    simp [mleEvalPoly, mleFold1, pairsOfList, lerp_zero_right]
+  have hEval2 : mleEvalPoly ([one, one] : List K192) [zero] = (one : K192) := by
+    simp [mleEvalPoly, mleFold1, pairsOfList, lerp_zero_right]
+  have h01 : (zero : K192) = (one : K192) := hEval1.symm.trans (e1.symm.trans (e2.trans hEval2))
+  exact absurd h01 (by decide +kernel)
+
+/-! ## 4. `WARP` (`2025/753`) × `Π_GBF2` (`2026/538`) Commitment-Free Holographic Accumulation -/
+
+/-- One link's outer claim in `WARP` × `Π_GBF2` deferred accumulation:
+- `wordRoot`: frozen `WARP` outer codeword root (`0` internal openings);
+- `vkDigest`: `32`-byte `SSQMOSVK1` verification key digest;
+- `evalPoint` / `evalTarget`: multilinear claim on the `MosaicPCS` packed witness table;
+- `structPoint` / `gbfStructTarget`: commitment-free `Π_GBF2` holographic structure evaluation claim;
+- `stepRbrCharge`: round-by-round soundness numerator charge accumulated at this step. -/
+structure OuterAccClaim (E : Type) where
+  wordRoot        : List UInt8
+  vkDigest        : List UInt8
+  evalPoint       : List E
+  evalTarget      : E
+  structPoint     : List E
+  gbfStructTarget : E
+  stepRbrCharge   : Nat
+  deriving DecidableEq, Repr
+
+/-- Deferred accumulator state (`SkewPresBridge` architecture):
+- `claimsRoot`: unopened `(γ_i, claim_i)` pairs folded since the last root decider (`[]` when flushed);
+- `decided`: outer claims promoted strictly after passing `.decideRoot`;
+- `foldedWitEval` / `foldedEvalTarget`: $\sum_i \gamma_i u_i$ vs $\sum_i \gamma_i \mu_i$;
+- `foldedWitStruct` / `foldedStructTarget`: $\sum_i \gamma_i v_i$ vs $\sum_i \gamma_i \sigma_i$. -/
+structure DeferredAccState (E : Type) where
+  phaseCount         : Nat := 0
+  rbrNum             : Nat := 0
+  decided            : List (OuterAccClaim E) := []
+  claimsRoot         : List (E × OuterAccClaim E) := []
+  foldedWitEval      : E
+  foldedEvalTarget   : E
+  foldedWitStruct    : E
+  foldedStructTarget : E
+  lastDeciderVerdict : Option Bool := none
+  rejectedBatches    : Nat := 0
+  deriving DecidableEq, Repr
+
+/-- Canonical empty flushed `DeferredAccState E`. -/
+def emptyDeferredAccState (E : Type) [CommRingOps E] : DeferredAccState E where
+  phaseCount         := 0
+  rbrNum             := 0
+  decided            := []
+  claimsRoot         := []
+  foldedWitEval      := zero
+  foldedEvalTarget   := zero
+  foldedWitStruct    := zero
+  foldedStructTarget := zero
+  lastDeciderVerdict := none
+  rejectedBatches    := 0
+
+/-- Root decider verification predicate checking BOTH the folded `WARP` evaluation claim AND the
+folded commitment-free `Π_GBF2` holographic structure equation. -/
+def deciderChecksPass {E : Type} [DecidableEq E] (s : DeferredAccState E) : Bool :=
+  decide (s.foldedWitEval = s.foldedEvalTarget ∧ s.foldedWitStruct = s.foldedStructTarget)
+
+/-- Flushed accumulator invariant (`claimsRoot = []` and zeroed folded accumulators). -/
+def IsFlushedAccState {E : Type} [CommRingOps E] (s : DeferredAccState E) : Prop :=
+  s.claimsRoot = [] ∧
+  s.foldedWitEval = zero ∧
+  s.foldedEvalTarget = zero ∧
+  s.foldedWitStruct = zero ∧
+  s.foldedStructTarget = zero
+
+/-- Elementary accumulator transitions:
+- `fold`: commitment-free internal `WARP` × `Π_GBF2` fold (`0` codeword/structure openings);
+- `decideRoot`: one-shot verifying root decider flushing `claimsRoot = []`. -/
+inductive AccOp (E : Type) where
+  | fold (gamma : E) (claim : OuterAccClaim E) (evalWit : E) (structWit : E)
+  | decideRoot
+  deriving DecidableEq, Repr
+
+/-- Execute one `AccOp E`. -/
+def stepAccOp {E : Type} [CommRingOps E] [DecidableEq E]
+    (s : DeferredAccState E) : AccOp E → DeferredAccState E
+  | .fold γ cl u v =>
+    { s with
+      phaseCount         := s.phaseCount + 1
+      rbrNum             := s.rbrNum + cl.stepRbrCharge
+      claimsRoot         := s.claimsRoot ++ [(γ, cl)]
+      foldedWitEval      := add s.foldedWitEval (mul γ u)
+      foldedEvalTarget   := add s.foldedEvalTarget (mul γ cl.evalTarget)
+      foldedWitStruct    := add s.foldedWitStruct (mul γ v)
+      foldedStructTarget := add s.foldedStructTarget (mul γ cl.gbfStructTarget) }
+  | .decideRoot =>
+    if deciderChecksPass s then
+      { phaseCount         := s.phaseCount
+        rbrNum             := s.rbrNum
+        decided            := s.decided ++ s.claimsRoot.map Prod.snd
+        claimsRoot         := []
+        foldedWitEval      := zero
+        foldedEvalTarget   := zero
+        foldedWitStruct    := zero
+        foldedStructTarget := zero
+        lastDeciderVerdict := some true
+        rejectedBatches    := s.rejectedBatches }
+    else
+      { phaseCount         := s.phaseCount
+        rbrNum             := s.rbrNum
+        decided            := s.decided
+        claimsRoot         := []
+        foldedWitEval      := zero
+        foldedEvalTarget   := zero
+        foldedWitStruct    := zero
+        foldedStructTarget := zero
+        lastDeciderVerdict := some false
+        rejectedBatches    := s.rejectedBatches + 1 }
+
+/-- Execute a sequence of `AccOp E` operations. -/
+def runAccOps {E : Type} [CommRingOps E] [DecidableEq E] :
+    DeferredAccState E → List (AccOp E) → DeferredAccState E
+  | s, [] => s
+  | s, op :: ops => runAccOps (stepAccOp s op) ops
+
+theorem runAccOps_append {E : Type} [CommRingOps E] [DecidableEq E]
+    (s : DeferredAccState E) (ops₁ ops₂ : List (AccOp E)) :
+    runAccOps s (ops₁ ++ ops₂) = runAccOps (runAccOps s ops₁) ops₂ := by
+  induction ops₁ generalizing s with
+  | nil => rfl
+  | cons op rest ih => exact ih (stepAccOp s op)
+
+/-- Count root-decider codeword openings along `ops` (`0` for internal `WARP` × `Π_GBF2` folds). -/
+def countDeciderOps {E : Type} : List (AccOp E) → Nat
+  | [] => 0
+  | .fold _ _ _ _ :: rest => countDeciderOps rest
+  | .decideRoot :: rest => 1 + countDeciderOps rest
+
+/-- Honest `K`-claim internal folding batch at per-claim challenges `(γ_i, claim_i)`. -/
+def buildBatchFoldOps {E : Type} (batch : List (E × OuterAccClaim E)) : List (AccOp E) :=
+  batch.map fun p => AccOp.fold p.1 p.2 p.2.evalTarget p.2.gbfStructTarget
+
+def sumBatchRbr {E : Type} : List (E × OuterAccClaim E) → Nat
+  | [] => 0
+  | (_, cl) :: rest => cl.stepRbrCharge + sumBatchRbr rest
+
+/-- **$K$-Claim Internal `WARP` × `Π_GBF2` Folding Uses Zero Decider Openings
+(`batchFoldOps_zero_deciderCost`)**:
+For any $K$ and arbitrary challenges $\gamma_i \in E$, internal folding incurs `0` decider openings,
+records all `(γ_i, claim_i)` in `claimsRoot`, advances `phaseCount` by `K` and `rbrNum` by
+`sumBatchRbr batch`, and preserves folded evaluation & structure equality. -/
+theorem batchFoldOps_zero_deciderCost {E : Type} [CommRingOps E] [DecidableEq E]
+    (batch : List (E × OuterAccClaim E)) (s : DeferredAccState E)
+    (hEvalEq : s.foldedWitEval = s.foldedEvalTarget)
+    (hStructEq : s.foldedWitStruct = s.foldedStructTarget) :
+    let sEnd := runAccOps s (buildBatchFoldOps batch)
+    countDeciderOps (buildBatchFoldOps batch) = 0 ∧
+    sEnd.decided = s.decided ∧
+    sEnd.claimsRoot = s.claimsRoot ++ batch ∧
+    sEnd.phaseCount = s.phaseCount + batch.length ∧
+    sEnd.rbrNum = s.rbrNum + sumBatchRbr batch ∧
+    sEnd.foldedWitEval = sEnd.foldedEvalTarget ∧
+    sEnd.foldedWitStruct = sEnd.foldedStructTarget := by
+  induction batch generalizing s with
+  | nil =>
+    exact ⟨rfl, rfl, (List.append_nil s.claimsRoot).symm,
+      (Nat.add_zero _).symm, (Nat.add_zero _).symm, hEvalEq, hStructEq⟩
+  | cons hd tl ih =>
+    rcases hd with ⟨γ, cl⟩
+    let s₁ := stepAccOp s (.fold γ cl cl.evalTarget cl.gbfStructTarget)
+    have hE₁ : s₁.foldedWitEval = s₁.foldedEvalTarget := by
+      dsimp only [s₁, stepAccOp]; rw [hEvalEq]
+    have hS₁ : s₁.foldedWitStruct = s₁.foldedStructTarget := by
+      dsimp only [s₁, stepAccOp]; rw [hStructEq]
+    obtain ⟨hC, hDec, hCr, hPh, hRbr, hEEnd, hSEnd⟩ := ih s₁ hE₁ hS₁
+    simp only [s₁, buildBatchFoldOps, List.map_cons, runAccOps, countDeciderOps, sumBatchRbr,
+      List.length_cons, stepAccOp] at hC hDec hCr hPh hRbr hEEnd hSEnd ⊢
+    refine ⟨hC, hDec, ?_, ?_, ?_, hEEnd, hSEnd⟩
+    · rw [hCr, List.append_assoc, List.singleton_append]
+    · omega
+    · omega
+
+/-- **Root Decider Flushes `claimsRoot = []` in Cost `1` (`decideRoot_flushes_claims_root`)**. -/
+theorem decideRoot_flushes_claims_root {E : Type} [CommRingOps E] [DecidableEq E]
+    (s : DeferredAccState E) :
+    let s' := stepAccOp s .decideRoot
+    IsFlushedAccState s' ∧ countDeciderOps ([AccOp.decideRoot] : List (AccOp E)) = 1 := by
+  intro s'
+  dsimp only [s', stepAccOp, IsFlushedAccState, countDeciderOps]
+  cases deciderChecksPass s <;> exact ⟨⟨rfl, rfl, rfl, rfl, rfl⟩, rfl⟩
+
+/-- **`#tooth` — Root Decider Rejects Invalid Folded Claims (`decideRoot_rejects_invalid_folded_claim`)**:
+Whenever `foldedWitEval ≠ foldedEvalTarget` or `foldedWitStruct ≠ foldedStructTarget`, `.decideRoot`
+flushes `claimsRoot = []`, records `lastDeciderVerdict = some false`, increments `rejectedBatches`,
+and promotes **zero** invalid claims into `decided`. -/
+#tooth decideRoot_rejects_invalid_folded_claim :
+    ∀ {E : Type} [CommRingOps E] [DecidableEq E] (s : DeferredAccState E),
+      deciderChecksPass s = false →
+      let s' := stepAccOp s .decideRoot
+      s'.lastDeciderVerdict = some false ∧
+      s'.rejectedBatches = s.rejectedBatches + 1 ∧
+      s'.decided = s.decided ∧
+      s'.claimsRoot = [] := by
+  intro E _ _ s hInvalid s'
+  dsimp only [s', stepAccOp]
+  rw [hInvalid]
+  exact ⟨rfl, rfl, rfl, rfl⟩
+
+/-! ## 5. Explicit Round-by-Round (`≤ deg · K / |E|`) Soundness Bounds Over `K192` & `BinExt320` -/
+
+/-- Power-of-$\gamma$ batching defect polynomial $\Delta(\gamma) = \sum_{k=0}^{K-1} (w_k - t_k) \gamma^k$
+for $K$ child claims folded in one commitment-free `Π_GBF2` challenge draw. -/
+def batchDefectPoly {E : Type} [CommRingOps E] (pairs : List (E × E)) : UniPoly E :=
+  ⟨pairs.map fun (w, t) => sub w t⟩
+
+/-- **$K$-Claim Power-of-$\gamma$ Folding Bad-Challenge Bound (`gbf2ClaimBatch_badChallenges_le`)**:
+If at least one of $K$ folded claims is false (`∃ (w, t) ∈ pairs, w ≠ t`), then across any
+duplicate-free challenge set `S : List E` (such as the full field `K192.elems` of size `2^192` or
+`BinExt320.elems` of size `2^320`), at most `K - 1` challenges $\gamma \in S$ satisfy
+`(batchDefectPoly pairs).eval γ = 0`! -/
+theorem gbf2ClaimBatch_badChallenges_le {E : Type} [LawfulIntegralDomain E] [DecidableEq E]
+    (pairs : List (E × E)) (S : List E)
+    (hS : S.Nodup)
+    (hFalse : ∃ p ∈ pairs, p.1 ≠ p.2) :
+    (S.filter fun γ => decide ((batchDefectPoly pairs).eval γ = zero)).length ≤ pairs.length - 1 := by
+  obtain ⟨⟨w, t⟩, hMem, hNe⟩ := hFalse
+  have hPos : 0 < pairs.length := List.length_pos_of_mem hMem
+  have hLen : (batchDefectPoly pairs).coeffs.length ≤ (pairs.length - 1) + 1 := by
+    simp only [batchDefectPoly, List.length_map]
+    omega
+  have hNz : ∃ c ∈ (batchDefectPoly pairs).coeffs, c ≠ zero := by
+    refine ⟨sub w t, List.mem_map.mpr ⟨(w, t), hMem, rfl⟩, ?_⟩
+    intro h0
+    exact hNe (eq_of_sub_eq_zero h0)
+  exact schwartzZippel_roots_le_deg (pairs.length - 1) (batchDefectPoly pairs) S hS hLen hNz
+
+/-- Sum of bad challenges across a sequence of `K` degree-`≤ deg` `Π_GBF2` sumcheck / folding rounds. -/
+def totalBadChallenges {E : Type} [CommRingOps E] [DecidableEq E]
+    (S : List E) (rounds : List (UniPoly E)) : Nat :=
+  (rounds.map fun p => (S.filter fun γ => decide (p.eval γ = zero)).length).sum
+
+/-- **Explicit `≤ deg · K` RBR Bad-Challenge Bound Across `K` Degree-`≤ deg` `Π_GBF2` Rounds
+(`gbf2FoldRounds_rbr_bad_le_deg_mul_K`)**:
+Across any `K = rounds.length` non-zero degree-`≤ deg` round defect polynomials over a finite
+`LawfulIntegralDomain E` with carrier `S`, the cumulative RBR bad-challenge numerator is bounded
+by `deg * K` (yielding RBR soundness error `≤ deg · K / |E|`). -/
+theorem gbf2FoldRounds_rbr_bad_le_deg_mul_K {E : Type} [LawfulIntegralDomain E] [DecidableEq E]
+    (deg : Nat) (S : List E) (hS : S.Nodup) :
+    ∀ (rounds : List (UniPoly E)),
+      (∀ p ∈ rounds, p.coeffs.length ≤ deg + 1 ∧ ∃ c ∈ p.coeffs, c ≠ zero) →
+      totalBadChallenges S rounds ≤ deg * rounds.length
+  | [], _ => by simp [totalBadChallenges]
+  | p :: rest, hAll => by
+    obtain ⟨hpLen, hpNz⟩ := hAll p List.mem_cons_self
+    have hHead := schwartzZippel_roots_le_deg deg p S hS hpLen hpNz
+    have hTail := gbf2FoldRounds_rbr_bad_le_deg_mul_K deg S hS rest
+      (fun q hq => hAll q (List.mem_cons_of_mem _ hq))
+    simp only [totalBadChallenges, List.map_cons, List.sum_cons, List.length_cons] at hTail ⊢
+    rw [Nat.mul_succ]
+    omega
+
+/-- Concrete `K192 = GF(2^192)` (`|K192| = 2^192`) RBR error bound `≤ deg * K` out of `2^192`. -/
+theorem gbf2FoldRounds_k192_rbr_bound (deg : Nat) (rounds : List (UniPoly K192))
+    (hAll : ∀ p ∈ rounds, p.coeffs.length ≤ deg + 1 ∧ ∃ c ∈ p.coeffs, c ≠ zero) :
+    totalBadChallenges K192.elems rounds ≤ deg * rounds.length ∧
+    K192.elems.length = 2 ^ 192 :=
+  ⟨gbf2FoldRounds_rbr_bad_le_deg_mul_K deg K192.elems K192.nodup_elems rounds hAll,
+   K192.length_elems⟩
+
+/-- Concrete `BinExt320 = GF(2^320)` (`|BinExt320| = 2^320`) RBR error bound `≤ deg * K` out of `2^320`. -/
+theorem gbf2FoldRounds_binExt320_rbr_bound (deg : Nat) (rounds : List (UniPoly BinExt320))
+    (hAll : ∀ p ∈ rounds, p.coeffs.length ≤ deg + 1 ∧ ∃ c ∈ p.coeffs, c ≠ zero) :
+    totalBadChallenges BinExt320.elems rounds ≤ deg * rounds.length ∧
+    BinExt320.elems.length = 2 ^ 320 :=
+  ⟨gbf2FoldRounds_rbr_bad_le_deg_mul_K deg BinExt320.elems BinExt320.nodup_elems rounds hAll,
+   BinExt320.length_elems⟩
+
+/-! ## 6. Genuine Inhabited Multi-Table & Deferred-Accumulation Witnesses -/
+
+/-- Canonical deployable heterogeneous `2^8..2^22` Mosaic layout packing 4 tables
+(`2^14`, `2^12`, `2^10`, `2^8`) into one `ν = 15` binary multilinear oracle. -/
+def deployableMosaicExample : MosaicSubcubeDesc :=
+  packMosaicLayout [(0, 10), (1, 14), (2, 8), (3, 12)]
+
+theorem deployableMosaicExample_valid_witness :
+    deployableMosaicExample.valid = true ∧
+    deployableMosaicExample.allInDeployableRange = true ∧
+    deployableMosaicExample.fitsWire = true ∧
+    deployableMosaicExample.totalVars = 15 ∧
+    decodeMosaicSubcubeDesc (encodeMosaicSubcubeDesc deployableMosaicExample) =
+      some deployableMosaicExample := by
+  refine ⟨by decide, by decide, by decide, by decide, ?_⟩
+  exact decodeMosaicSubcubeDesc_encode deployableMosaicExample (by decide)
+
+/-- End-to-end inhabited `K192` witness exercising:
+1. Heterogeneous 3-table `MosaicPCS` subcube packing (`2^2`, `2^1`, `2^1` into `2^3`) with exact
+   zero-sumcheck `mleEvalPoly` agreement on all 3 tables at non-Boolean `K192` challenge points;
+2. 3-claim `WARP` × `Π_GBF2` commitment-free internal folding (`countDeciderOps = 0`, `phaseCount = 3`,
+   `claimsRoot.length = 3`) followed by `.decideRoot` flush (`claimsRoot = []`, `lastDeciderVerdict = some true`,
+   all 3 claims promoted to `decided`);
+3. Dishonest folded claim rejection (`lastDeciderVerdict = some false`, `rejectedBatches = 1`, `decided = []`). -/
+theorem mosaicGbf2Acc_k192_end_to_end_witness :
+    let desc := packMosaicLayout [(0, 2), (1, 1), (2, 1)]
+    let t0 : List K192 := [K192.ofWords 3 1 0, K192.ofWords 5 2 1, K192.ofWords 7 0 4, K192.ofWords 9 8 2]
+    let t1 : List K192 := [K192.ofWords 11 3 5, K192.ofWords 13 6 7]
+    let t2 : List K192 := [K192.ofWords 17 9 11, K192.ofWords 19 12 15]
+    let tables : Nat → List K192
+      | 0 => t0
+      | 1 => t1
+      | _ => t2
+    let G := assembleMosaicTable K192 desc tables
+    let r2 : List K192 := [K192.ofWords 0x1234 5 9, K192.ofWords 0x5678 3 1]
+    let r1 : List K192 := [K192.ofWords 0x9abc 7 2]
+    let cl₁ : OuterAccClaim K192 :=
+      ⟨[1, 2], [9, 9], r2, mleEvalPoly t0 r2, r1, K192.ofWords 42 1 0, 3⟩
+    let cl₂ : OuterAccClaim K192 :=
+      ⟨[3, 4], [9, 9], r1, mleEvalPoly t1 r1, r1, K192.ofWords 77 2 0, 3⟩
+    let cl₃ : OuterAccClaim K192 :=
+      ⟨[5, 6], [9, 9], r1, mleEvalPoly t2 r1, r1, K192.ofWords 91 4 0, 3⟩
+    let batch : List (K192 × OuterAccClaim K192) :=
+      [(K192.ofWords 2 1 0, cl₁), (K192.ofWords 5 3 1, cl₂), (K192.ofWords 9 7 2, cl₃)]
+    let s₀ := emptyDeferredAccState K192
+    let inFlight := runAccOps s₀ (buildBatchFoldOps batch)
+    let flushed := stepAccOp inFlight .decideRoot
+    let badCl : OuterAccClaim K192 := ⟨[1], [9], [], one, [], one, 1⟩
+    let bad := stepAccOp (stepAccOp s₀ (.fold one badCl zero one)) .decideRoot
+    desc.valid = true ∧
+    desc.fitsWire = true ∧
+    G.length = 8 ∧
+    mleEvalPoly G (r2 ++ (⟨0, 2, 0⟩ : MosaicSubcubeSlot).suffixPoint K192 3) = mleEvalPoly t0 r2 ∧
+    mleEvalPoly G (r1 ++ (⟨1, 1, 4⟩ : MosaicSubcubeSlot).suffixPoint K192 3) = mleEvalPoly t1 r1 ∧
+    mleEvalPoly G (r1 ++ (⟨2, 1, 6⟩ : MosaicSubcubeSlot).suffixPoint K192 3) = mleEvalPoly t2 r1 ∧
+    countDeciderOps (buildBatchFoldOps batch) = 0 ∧
+    inFlight.claimsRoot.length = 3 ∧
+    inFlight.phaseCount = 3 ∧
+    inFlight.rbrNum = 9 ∧
+    flushed.claimsRoot = [] ∧
+    flushed.lastDeciderVerdict = some true ∧
+    flushed.decided = [cl₁, cl₂, cl₃] ∧
+    bad.lastDeciderVerdict = some false ∧
+    bad.rejectedBatches = 1 ∧
+    bad.decided = [] := by
+  intro desc t0 t1 t2 tables G r2 r1 cl₁ cl₂ cl₃ batch s₀ inFlight flushed badCl bad
+  have hVal : desc.valid = true := by decide
+  have hNu : desc.totalVars = 3 := by decide
+  have hSizes : ∀ s ∈ desc.slots, (tables s.tableId).length = 2 ^ s.logSize := by
+    intro s hs
+    have hSlots : desc.slots = [⟨0, 2, 0⟩, ⟨1, 1, 4⟩, ⟨2, 1, 6⟩] := by decide
+    rw [hSlots] at hs
+    simp only [List.mem_cons, List.not_mem_nil, or_false] at hs
+    rcases hs with rfl | rfl | rfl <;> rfl
+  have c0 := mosaicSubcube_complete desc tables ⟨0, 2, 0⟩ r2 hVal hSizes (by decide) rfl
+  have c1 := mosaicSubcube_complete desc tables ⟨1, 1, 4⟩ r1 hVal hSizes (by decide) rfl
+  have c2 := mosaicSubcube_complete desc tables ⟨2, 1, 6⟩ r1 hVal hSizes (by decide) rfl
+  dsimp only at c0 c1 c2
+  rw [hNu] at c0 c1 c2
+  have hBatch := batchFoldOps_zero_deciderCost batch s₀ rfl rfl
+  dsimp only at hBatch
+  have hPass : deciderChecksPass inFlight = true :=
+    decide_eq_true ⟨hBatch.2.2.2.2.2.1, hBatch.2.2.2.2.2.2⟩
+  have hFlushedCr : flushed.claimsRoot = [] := by
+    dsimp only [flushed, stepAccOp]; rw [hPass]; rfl
+  have hFlushedV : flushed.lastDeciderVerdict = some true := by
+    dsimp only [flushed, stepAccOp]; rw [hPass]; rfl
+  have hFlushedD : flushed.decided = [cl₁, cl₂, cl₃] := by
+    dsimp only [flushed, stepAccOp]; rw [hPass]; simp only [↓reduceIte]
+    rw [hBatch.2.1, hBatch.2.2.1]; rfl
+  have hBadFail : deciderChecksPass (stepAccOp s₀ (.fold one badCl zero one)) = false := by
+    unfold deciderChecksPass
+    refine decide_eq_false ?_
+    rintro ⟨hEq, _⟩
+    dsimp only [s₀, emptyDeferredAccState, stepAccOp, badCl] at hEq
+    rw [mul_zero, add_zero, mul_one, zero_add] at hEq
+    exact absurd hEq (by decide +kernel)
+  have hBad := decideRoot_rejects_invalid_folded_claim _ hBadFail
+  exact ⟨hVal, by decide, c0.1, c0.2.2, c1.2.2, c2.2.2,
+    hBatch.1, by rw [hBatch.2.2.1]; rfl, hBatch.2.2.2.1, hBatch.2.2.2.2.1,
+    hFlushedCr, hFlushedV, hFlushedD, hBad.1, hBad.2.1, hBad.2.2.1⟩
+
+#assert_std_axioms
+  mleEvalPoly_eq_binPcsMleEval
+  mleFoldMany_blocks
+  mleEvalPoly_boolPoint
+  decodeMosaicSubcubeDescPrefix_encode
+  decodeMosaicSubcubeDesc_encode
+  encodeMosaicSubcubeDesc_append_inj
+  mosaicSubcube_projection_eq
+  mosaicSubcube_extract_unique
+  mosaicSubcube_complete
+  mosaic_overlapping_subcubes_alias_tooth
+  batchFoldOps_zero_deciderCost
+  decideRoot_flushes_claims_root
+  decideRoot_rejects_invalid_folded_claim
+  gbf2ClaimBatch_badChallenges_le
+  gbf2FoldRounds_rbr_bad_le_deg_mul_K
+  gbf2FoldRounds_k192_rbr_bound
+  gbf2FoldRounds_binExt320_rbr_bound
+  deployableMosaicExample_valid_witness
+  mosaicGbf2Acc_k192_end_to_end_witness
+
+end Dsig.Piop.MosaicGbf2Acc
