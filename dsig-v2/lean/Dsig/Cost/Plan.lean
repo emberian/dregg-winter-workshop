@@ -39,6 +39,7 @@ def bisect (p : Nat → Bool) (lo hi : Nat) : Nat := Id.run do
     if x < y then
       let mid := x + (y - x) / 2
       if p mid then y := mid else x := mid + 1
+    else break
   return x
 
 /-- For multiplicity `m`, the least `D` satisfying (4.5) (`smallest_big_d`). -/
@@ -55,6 +56,7 @@ def smallestBigD (n d a m : Nat) : Option Nat := Id.run do
       let x1 := x + (y - x) / 3
       let y1 := y - (y - x) / 3
       if ratio x1 < ratio y1 then x := x1 + 1 else y := y1
+    else break
   let holds := fun D => (interpolationHolds n d a m D).isSome
   match (List.range (y + 1 - x)).find? (fun i => holds (x + i)) with
   | none => return none
@@ -73,6 +75,7 @@ def interpolation (n d a : Nat) : Option (Nat × Nat) := Id.run do
     if hi ≤ maxMultiplicity && (smallestBigD n d a hi).isNone then
       lo := hi + 1
       hi := hi * 2
+    else break
   if hi > maxMultiplicity || (smallestBigD n d a hi).isNone then return none
   let m := bisect (fun m => (smallestBigD n d a m).isSome) lo hi
   return (smallestBigD n d a m).map (m, ·)
