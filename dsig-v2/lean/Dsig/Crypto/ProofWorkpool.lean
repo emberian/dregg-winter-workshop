@@ -22,14 +22,12 @@ on `CountingGame`, `ProbabilisticRelationalHoare`, `SecGatedRelease`, and `RlweI
    - `prover_recipient_binding_no_frontrun` & `#tooth tooth_unleased_workpool_burns_W_replicas`.
 2. **Pillar 2 — `pq_adaptor_sig` Atomic Off-Chain/Private Proof-for-Payment Fairness:**
    - `atomic_proof_exchange_seller_completeness`: honest adaptation succeeds with `0` aborts.
-   - `pq_adaptor_presig_vec_witness_independent`: `m`-coordinate `pRHL` lift showing exact `0`
-     statistical leakage of witness vector `y` prior to settlement.
-   - `atomic_proof_exchange_fairness`: seller cannot obtain a valid buyer payment signature
-     `verifyBool ... sig = true` (on matching commitment digest) without enabling buyer to extract
-     a short witness opening the committed `DRGLINK` payload — or the extracted witness and the
-     seller's differ by a short `Ring71` kernel vector, or the signature's commitment and the
-     pre-signature's are two inputs of one `roCommit` digest — AND buyer learns `0` bits of `y` from `presig` prior to settlement
-     (direct `pRHL` composition with `RlweIpfeAndPqAdaptor.pq_adaptor_presig_witness_independent`).
+   - `buyerScalarTrial_independent` and `pq_adaptor_presig_vec_witness_independent` couple
+     rejection trials at different fixed challenge products inside the tightened box.
+   - `atomic_proof_exchange_fairness` compares full pre-signatures for two openings of the
+     same public statement. Both runs compute the commitment, hash it, and test the entire
+     response vector on each attempt. Each successful observation passes pre-verification.
+     Settlement then gives the committed payload, a short kernel vector, or a commitment collision.
 3. **Pillar 3 — Blind Delegated `(t, N)` Operator-Diversity Privacy & Negative Sybil Tooth:**
    - `blind_delegation_diverse_quorum_privacy`: operator-diversity admission
      (`max_per_operator ≤ floor(t / k_ops)`) guarantees every single operator AND every coalition
@@ -376,19 +374,52 @@ def Ring71SisKernelAt {k m : Nat} (q sisBound : Nat) (aMat : Fin k → Fin m →
     (∀ r : Fin k, ModEqQ (q : Int) (qsumInt m (fun j => aMat r j * deltaY j)) 0) ∧
     (∀ j : Fin m, (deltaY j).natAbs ≤ sisBound)
 
-/-- Composed buyer pre-settlement view `(aux, adaptorRejectionTrial Γ Γ' cs)` binding auxiliary
-workpool offer data `auxDist` with a tightened pre-signature rejection trial over `Fin (nAux * (2*Γ+1))`. -/
-def buyerPreSettlementView {Aux : Type} {nAux : Nat}
-    (auxDist : Dist nAux Aux) (gamma1 gammaPre : Nat) (cs _y : Int) :
+/-- An auxiliary offer and one scalar rejection trial at a fixed challenge product. -/
+def buyerScalarTrial {Aux : Type} {nAux : Nat}
+    (auxDist : Dist nAux Aux) (gamma1 gammaPre : Nat) (cs : Int) :
     Dist (nAux * (2 * gamma1 + 1)) (Aux × Option Int) :=
   auxDist.bind (fun aux => (adaptorRejectionTrial gamma1 gammaPre cs).map (fun r => (aux, r)))
 
+theorem buyerScalarTrial_independent {Aux : Type} {nAux : Nat}
+    (auxDist : Dist nAux Aux) (gamma1 gammaPre bSk : Nat) (hTightBox : gammaPre + bSk ≤ gamma1)
+    (cs₁ cs₂ : Int) (hcs₁ : cs₁.natAbs ≤ bSk) (hcs₂ : cs₂.natAbs ≤ bSk) :
+    PrhlTriple (nAux * (2 * gamma1 + 1))
+      (buyerScalarTrial auxDist gamma1 gammaPre cs₁)
+      (buyerScalarTrial auxDist gamma1 gammaPre cs₂) Eq 0 ∧
+    ∀ D : Aux × Option Int → Bool,
+      (buyerScalarTrial auxDist gamma1 gammaPre cs₁).mass D =
+      (buyerScalarTrial auxDist gamma1 gammaPre cs₂).mass D := by
+  have hAux : PrhlTriple nAux auxDist auxDist Eq 0 :=
+    prhl_bijection_zero_loss nAux auxDist auxDist Eq id (fun _ _ h => h) (fun _ => rfl)
+  have hTrial := (pq_adaptor_presig_witness_independent gamma1 gammaPre bSk 0 (by omega)
+    cs₁ cs₂ 0 0 hcs₁ hcs₂ (by decide) (by decide)).1
+  have hFiber : ∀ a₁ a₂ : Aux, a₁ = a₂ →
+      PrhlTriple (2 * gamma1 + 1)
+        ((adaptorRejectionTrial gamma1 gammaPre cs₁).map (fun r => (a₁, r)))
+        ((adaptorRejectionTrial gamma1 gammaPre cs₂).map (fun r => (a₂, r)))
+        Eq 0 := by
+    intro a₁ a₂ ha
+    subst ha
+    rcases hTrial with ⟨π₁, π₂, bad, hπ₁, hπ₂, hR, hbad⟩
+    refine ⟨π₁, π₂, bad, hπ₁, hπ₂, ?_, hbad⟩
+    intro i hbi
+    dsimp [Dist.map]
+    rw [hR i hbi]
+  have hBind : PrhlTriple (nAux * (2 * gamma1 + 1))
+      (buyerScalarTrial auxDist gamma1 gammaPre cs₁)
+      (buyerScalarTrial auxDist gamma1 gammaPre cs₂) Eq 0 := by
+    simpa [buyerScalarTrial] using prhl_bind hAux hFiber
+  refine ⟨hBind, ?_⟩
+  intro D
+  have hdiff := prhl_triple_distinguisher_bound hBind D D (fun _ _ h => congrArg D h)
+  exact (natAbsDiff_eq_zero_iff _ _).mp (Nat.eq_zero_of_le_zero hdiff)
+
 /-- Multi-coordinate (`m`-entry) independent rejection-sampling vector over `(2 * Γ + 1)^m` coins. -/
 def adaptorRejectionVecDist (gamma1 gammaPre : Nat) :
-    (m : Nat) → (Fin m → Int) → (Fin m → Int) → Dist ((2 * gamma1 + 1) ^ m) (Fin m → Option Int)
-  | 0, _, _ => Dist.pure (fun j => nomatch j)
-  | m + 1, cs, y =>
-    let tail := adaptorRejectionVecDist gamma1 gammaPre m (fun j => cs j.castSucc) (fun j => y j.castSucc)
+    (m : Nat) → (Fin m → Int) → Dist ((2 * gamma1 + 1) ^ m) (Fin m → Option Int)
+  | 0, _ => Dist.pure (fun j => nomatch j)
+  | m + 1, cs =>
+    let tail := adaptorRejectionVecDist gamma1 gammaPre m (fun j => cs j.castSucc)
     let head := adaptorRejectionTrial gamma1 gammaPre (cs (Fin.last m))
     fun w =>
       let p := finProdSplit (Fin.cast (Nat.pow_succ (2 * gamma1 + 1) m) w)
@@ -398,35 +429,28 @@ def adaptorRejectionVecDist (gamma1 gammaPre : Nat) :
         else
           head p.2
 
-/-- **`m`-Coordinate Tightened Pre-Signature Vector Zero-Leakage `pRHL` Lift
-(`pq_adaptor_presig_vec_witness_independent`).**
-Lifts `RlweIpfeAndPqAdaptor.pq_adaptor_presig_witness_independent` across all `m` coordinates
-simultaneously via `prhl_bind`, proving exact `0` statistical distinguishing loss across the
-entire `m`-dimensional pre-signature vector `z_tilde`! -/
+/-- Couple all response coordinates at two different bounded vectors of fixed
+challenge products, including the per-coordinate abort flags. -/
 theorem pq_adaptor_presig_vec_witness_independent
-    (gamma1 gammaPre bSk bY : Nat)
-    (hRadiusBound : gammaPre + bSk + bY ≤ gamma1) :
-    ∀ (m : Nat) (cs₁ cs₂ y₁ y₂ : Fin m → Int),
+    (gamma1 gammaPre bSk : Nat)
+    (hRadiusBound : gammaPre + bSk ≤ gamma1) :
+    ∀ (m : Nat) (cs₁ cs₂ : Fin m → Int),
       (∀ j : Fin m, (cs₁ j).natAbs ≤ bSk) →
       (∀ j : Fin m, (cs₂ j).natAbs ≤ bSk) →
-      (∀ j : Fin m, (y₁ j).natAbs ≤ bY) →
-      (∀ j : Fin m, (y₂ j).natAbs ≤ bY) →
       PrhlTriple ((2 * gamma1 + 1) ^ m)
-        (adaptorRejectionVecDist gamma1 gammaPre m cs₁ y₁)
-        (adaptorRejectionVecDist gamma1 gammaPre m cs₂ y₂)
+        (adaptorRejectionVecDist gamma1 gammaPre m cs₁)
+        (adaptorRejectionVecDist gamma1 gammaPre m cs₂)
         Eq 0
-  | 0, _, _, _, _, _, _, _, _ => by
+  | 0, _, _, _, _ => by
     refine prhl_pure _ _ ?_
     funext j; nomatch j
-  | m + 1, cs₁, cs₂, y₁, y₂, hcs₁, hcs₂, hy₁, hy₂ => by
-    have hTail := pq_adaptor_presig_vec_witness_independent gamma1 gammaPre bSk bY hRadiusBound m
+  | m + 1, cs₁, cs₂, hcs₁, hcs₂ => by
+    have hTail := pq_adaptor_presig_vec_witness_independent gamma1 gammaPre bSk hRadiusBound m
       (fun j => cs₁ j.castSucc) (fun j => cs₂ j.castSucc)
-      (fun j => y₁ j.castSucc) (fun j => y₂ j.castSucc)
       (fun j => hcs₁ j.castSucc) (fun j => hcs₂ j.castSucc)
-      (fun j => hy₁ j.castSucc) (fun j => hy₂ j.castSucc)
-    have hHead := (pq_adaptor_presig_witness_independent gamma1 gammaPre bSk bY hRadiusBound
-      (cs₁ (Fin.last m)) (cs₂ (Fin.last m)) (y₁ (Fin.last m)) (y₂ (Fin.last m))
-      (hcs₁ (Fin.last m)) (hcs₂ (Fin.last m)) (hy₁ (Fin.last m)) (hy₂ (Fin.last m))).1
+    have hHead := (pq_adaptor_presig_witness_independent gamma1 gammaPre bSk 0 (by omega)
+      (cs₁ (Fin.last m)) (cs₂ (Fin.last m)) 0 0
+      (hcs₁ (Fin.last m)) (hcs₂ (Fin.last m)) (by decide) (by decide)).1
     let combine : (Fin m → Option Int) → Option Int → (Fin (m + 1) → Option Int) :=
       fun t h j => if hj : j.val < m then t ⟨j.val, hj⟩ else h
     have hFiber : ∀ (t₁ t₂ : Fin m → Option Int), t₁ = t₂ →
@@ -490,50 +514,105 @@ theorem atomic_proof_exchange_seller_completeness {k m : Nat}
   pq_adaptor_adapt_completeness q gammaPre bY gammaSig hq hRadiusBound
     roChal aMat pk payMsg yStmt ps yOrig hPre hWitRel hWitNorm
 
-/-- **Pillar 2 Main Theorem (`atomic_proof_exchange_fairness`).**
-Proves two-sided atomic fair-exchange security for `AtomicProofExchange`:
-1. **Buyer Atomic Extraction Safety:**
-   If the buyer pre-verified `ps` locked to `Y` (`preverifyBool ... ps = true`) for a committed
-   `DRGLINK` payload `(yOrig, env, payload, committedDigest)`, then ANY settled payment signature
-   `sig` accepted by `verifyBool ... sig = true` with matching Fiat–Shamir commitment digest
-   (`roCommit sig.wCommit = roCommit ps.wCommit`) guarantees that `yExt := z - z_tilde` EITHER:
-   - opens the **exact committed `DRGLINK` payload** (`openDrgLink yExt env = some payload` and
-     `drgLinkCommit yExt payload = committedDigest`) with `A · yExt ≡ Y (mod q)` and
-     `‖yExt‖_∞ ≤ gammaSig + gammaPre`, OR
-   - differs from the seller's witness by a short kernel vector:
-     `Ring71SisKernelAt q (gammaSig + gammaPre + bY) aMat (yExt - yOrig)`, a solution of the
-     `Ring71` Module-SIS instance `aMat` computed from the transcript and `yOrig`, OR
-   - the signature's commitment `sig.wCommit` is not the pre-signature's `ps.wCommit` and has its
-     digest: a collision of `roCommit` at those two inputs.
-2. **Seller Zero-Leakage Witness Hiding Prior to Settlement (`pRHL` Composition):**
-   Under the tightened rejection box `gammaPre + bSk + bY ≤ gamma1`, composing auxiliary offer
-   coins `auxDist` with `RlweIpfeAndPqAdaptor.pq_adaptor_presig_witness_independent` via `prhl_bind`
-   proves `PrhlTriple (nAux * (2 * gamma1 + 1)) (buyerPreSettlementView ...) (buyerPreSettlementView ...) Eq 0`
-   and exact `0` distinguisher gap across every buyer distinguisher `D` (`0` bits of `y` leaked
-   from `presig` prior to settlement)! -/
-theorem atomic_proof_exchange_fairness
-    {k m nAux : Nat} {Digest Env Payload Commit Aux : Type}
-    (q gamma1 gammaPre bSk bY gammaSig : Nat)
-    (hTightBox : gammaPre + bSk + bY ≤ gamma1)
+section Generated
+
+variable {k m n : Nat} {Aux Digest Env Payload Commit : Type}
+    (q gammaPre : Nat)
     (roChal : (Fin k → Int) → Nat → (Fin k → Int) → Int)
-    (roCommit : (Fin k → Int) → Digest)
     (aMat : Fin k → Fin m → Int) (pk : Fin k → Int) (payMsg : Nat)
-    (yStmt : Fin k → Int) (ps : AdaptorPreSig k m)
-    (yOrig : Fin m → Int)
+
+/-- The canonical public statement sent by the seller. -/
+def offerStatement (y : Fin m → Int) : Fin k → Int :=
+  fun r => centeredMod q (qsumInt m fun j => aMat r j * y j)
+
+/-- One attempt in the integer matrix model of `presign_with_rng`. The challenge
+depends on the commitment and the entire response must fit the tightened box. -/
+def presignAttempt (sk : Fin m → Int) (Y : Fin k → Int) (r : Fin m → Int) :
+    Option (AdaptorPreSig k m) :=
+  let w := fun i => centeredMod q (qsumInt m (fun j => aMat i j * r j) + Y i)
+  let c := roChal pk payMsg w
+  let z := fun j => r j + c * sk j
+  if (findFin? m (fun j => decide (gammaPre < (z j).natAbs))).isNone then
+    some ⟨w, c, z⟩
+  else none
+
+/-- The buyer sees the auxiliary data, statement, and first successful pre-signature
+or exhaustion. The coin sampler supplies all nonce vectors for the bounded retry loop. -/
+def buyerPreSettlementView (sk : Fin m → Int) (coins : Dist n (Aux × List (Fin m → Int)))
+    (y : Fin m → Int) : Dist n (Aux × (Fin k → Int) × Option (AdaptorPreSig k m)) :=
+  let Y := offerStatement q aMat y
+  coins.map fun sample =>
+    (sample.1, Y, sample.2.findSome? (presignAttempt q gammaPre roChal aMat pk payMsg sk Y))
+
+private theorem attempt_verified (hq : 0 < q) (sk : Fin m → Int) (Y : Fin k → Int)
+    (hKey : ∀ i, ModEqQ q (qsumInt m (fun j => aMat i j * sk j)) (pk i))
+    (r : Fin m → Int) (ps : AdaptorPreSig k m)
+    (h : presignAttempt q gammaPre roChal aMat pk payMsg sk Y r = some ps) :
+    preverifyBool q gammaPre roChal aMat pk payMsg Y ps = true := by
+  let w := fun i => centeredMod q (qsumInt m (fun j => aMat i j * r j) + Y i)
+  let c := roChal pk payMsg w
+  let z := fun j => r j + c * sk j
+  change (if (findFin? m (fun j => decide (gammaPre < (z j).natAbs))).isNone
+    then some ⟨w, c, z⟩ else none) = some ps at h
+  split at h
+  · rename_i hNorm
+    cases h
+    simp only [preverifyBool, Bool.and_eq_true]
+    refine ⟨⟨hNorm, decide_eq_true rfl⟩, ?_⟩
+    have hrow : ∀ i, centeredMod q
+        (qsumInt m (fun j => aMat i j * z j) - c * pk i + Y i - w i) = 0 := by
+      intro i
+      have hexp : qsumInt m (fun j => aMat i j * z j) =
+          qsumInt m (fun j => aMat i j * r j) +
+          c * qsumInt m (fun j => aMat i j * sk j) := by
+        rw [← qsumInt_mul_left, ← qsumInt_add]
+        apply congrArg (qsumInt m)
+        funext j
+        rw [show z j = r j + c * sk j by rfl, Int.mul_add, ← Int.mul_assoc,
+          Int.mul_comm (aMat i j) c, Int.mul_assoc]
+      rw [hexp]
+      obtain ⟨a, ha⟩ := modEqQ_mul_left c (hKey i)
+      obtain ⟨b, hb⟩ := centeredMod_modEqQ q (qsumInt m (fun j => aMat i j * r j) + Y i)
+      apply centeredMod_eq_of_modEqQ _ (by simp; omega)
+      exact ⟨a + b, by dsimp only [w]; rw [Int.add_mul]; omega⟩
+    cases hf : findFin? k (fun i => decide
+        (centeredMod q (qsumInt m (fun j => aMat i j * z j) - c * pk i + Y i - w i) ≠ 0)) with
+    | none => rfl
+    | some i =>
+      have hit := findFin?_some hf
+      exact absurd (hrow i) (of_decide_eq_true hit)
+  · cases h
+
+/-- Derive all three pre-verification checks for exactly the record the buyer saw. -/
+theorem buyerPreSettlementView_verified (hq : 0 < q) (sk : Fin m → Int)
+    (hKey : ∀ i, ModEqQ q (qsumInt m (fun j => aMat i j * sk j)) (pk i))
+    (coins : Dist n (Aux × List (Fin m → Int))) (y : Fin m → Int)
+    (i : Fin n) (ps : AdaptorPreSig k m)
+    (h : (buyerPreSettlementView q gammaPre roChal aMat pk payMsg sk coins y i).2.2 = some ps) :
+    preverifyBool q gammaPre roChal aMat pk payMsg (offerStatement q aMat y) ps = true := by
+  let Y := offerStatement q aMat y
+  let attempt := presignAttempt q gammaPre roChal aMat pk payMsg sk Y
+  change (coins i).2.findSome? attempt = some ps at h
+  generalize (coins i).2 = trials at h
+  induction trials with
+  | nil => cases h
+  | cons r rest ih =>
+    rw [List.findSome?_cons] at h
+    cases hr : attempt r with
+    | none => exact ih (by simpa [hr] using h)
+    | some p =>
+      have he : p = ps := by simpa [hr] using h
+      subst p
+      exact attempt_verified q gammaPre roChal aMat pk payMsg hq sk Y hKey r ps hr
+
+/-- The settlement alternatives refer to the actual response difference and
+the actual commitments in the two signatures. -/
+def PaymentOpens (gammaSig bY : Nat) (roCommit : (Fin k → Int) → Digest)
+    (yStmt : Fin k → Int) (ps : AdaptorPreSig k m) (yOrig : Fin m → Int)
     (env : Env) (payload : Payload) (committedDigest : Commit)
     (openDrgLink : (Fin m → Int) → Env → Option Payload)
-    (drgLinkCommit : (Fin m → Int) → Payload → Commit)
-    (hPre : preverifyBool q gammaPre roChal aMat pk payMsg yStmt ps = true)
-    (hOrigRel : ∀ r : Fin k, ModEqQ (q : Int) (qsumInt m (fun j => aMat r j * yOrig j)) (yStmt r))
-    (hOrigNorm : ∀ j : Fin m, (yOrig j).natAbs ≤ bY)
-    (hOpenOrig : openDrgLink yOrig env = some payload)
-    (hCommitOrig : drgLinkCommit yOrig payload = committedDigest)
-    -- Pre-settlement auxiliary distribution:
-    (auxDist : Dist nAux Aux) :
-    -- (1) Atomic Fair-Exchange Extraction Safety (Seller cannot claim payment without opening DRGLINK,
-    --     unless the extracted witness differs from the seller's by a short kernel vector, or the
-    --     signature's commitment collides with the pre-signature's under `roCommit`):
-    (∀ sig : AdaptorSig k m,
+    (drgLinkCommit : (Fin m → Int) → Payload → Commit) : Prop :=
+    ∀ sig : AdaptorSig k m,
       verifyBool q gammaSig roChal aMat pk payMsg sig = true →
       roCommit sig.wCommit = roCommit ps.wCommit →
       let yExt : Fin m → Int := fun j => sig.z j - ps.zTilde j
@@ -542,65 +621,103 @@ theorem atomic_proof_exchange_fairness
         (∀ r : Fin k, ModEqQ (q : Int) (qsumInt m (fun j => aMat r j * yExt j)) (yStmt r)) ∧
         (∀ j : Fin m, (yExt j).natAbs ≤ gammaSig + gammaPre)) ∨
       Ring71SisKernelAt q (gammaSig + gammaPre + bY) aMat (fun j => yExt j - yOrig j) ∨
-      (sig.wCommit ≠ ps.wCommit ∧ roCommit sig.wCommit = roCommit ps.wCommit)) ∧
-    -- (2) Pre-Settlement Witness Privacy (`pRHL` zero-loss witness independence):
-    (∀ (cs₁ cs₂ y₁ y₂ : Int),
-      cs₁.natAbs ≤ bSk → cs₂.natAbs ≤ bSk →
-      y₁.natAbs ≤ bY → y₂.natAbs ≤ bY →
-      PrhlTriple (nAux * (2 * gamma1 + 1))
-        (buyerPreSettlementView auxDist gamma1 gammaPre cs₁ y₁)
-        (buyerPreSettlementView auxDist gamma1 gammaPre cs₂ y₂)
-        Eq 0 ∧
-      ∀ D : Aux × Option Int → Bool,
-        (buyerPreSettlementView auxDist gamma1 gammaPre cs₁ y₁).mass D =
-        (buyerPreSettlementView auxDist gamma1 gammaPre cs₂ y₂).mass D) := by
+      (sig.wCommit ≠ ps.wCommit ∧ roCommit sig.wCommit = roCommit ps.wCommit)
+
+/-- Extraction applies to any pre-verified record, including externally supplied ones. -/
+theorem atomic_proof_exchange_extract (gammaSig bY : Nat) (roCommit : (Fin k → Int) → Digest)
+    (yStmt : Fin k → Int) (ps : AdaptorPreSig k m) (yOrig : Fin m → Int)
+    (env : Env) (payload : Payload) (committedDigest : Commit)
+    (openDrgLink : (Fin m → Int) → Env → Option Payload)
+    (drgLinkCommit : (Fin m → Int) → Payload → Commit)
+    (hPre : preverifyBool q gammaPre roChal aMat pk payMsg yStmt ps = true)
+    (hOrigRel : ∀ r : Fin k, ModEqQ (q : Int) (qsumInt m (fun j => aMat r j * yOrig j)) (yStmt r))
+    (hOrigNorm : ∀ j : Fin m, (yOrig j).natAbs ≤ bY)
+    (hOpenOrig : openDrgLink yOrig env = some payload)
+    (hCommitOrig : drgLinkCommit yOrig payload = committedDigest) :
+    PaymentOpens q gammaPre roChal aMat pk payMsg gammaSig bY roCommit yStmt ps yOrig
+      env payload committedDigest openDrgLink drgLinkCommit := by
+  intro sig hVer hComEq yExt
+  by_cases hw : sig.wCommit = ps.wCommit
+  · have hExt := pq_adaptor_extract_sound q gammaPre gammaSig roChal aMat pk payMsg yStmt ps sig
+      hVer hPre hw
+    cases hSearch : findFin? m (fun j => decide (yExt j ≠ yOrig j)) with
+    | none =>
+      have hFunEq : yExt = yOrig := by
+        funext j
+        have hfalse := findFin?_none hSearch j
+        by_cases hj : yExt j = yOrig j
+        · exact hj
+        · rw [decide_eq_true hj] at hfalse; nomatch hfalse
+      refine Or.inl ⟨?_, ?_, hExt.1, hExt.2⟩
+      · rw [hFunEq]; exact hOpenOrig
+      · rw [hFunEq]; exact hCommitOrig
+    | some jDiff =>
+      have hjNe : yExt jDiff ≠ yOrig jDiff := of_decide_eq_true (findFin?_some hSearch)
+      have hSis := pq_adaptor_sis_witness_uniqueness q (gammaSig + gammaPre) bY aMat yStmt
+        yExt yOrig hExt.1 hExt.2 hOrigRel hOrigNorm ⟨jDiff, hjNe⟩
+      exact Or.inr (Or.inl hSis)
+  · exact Or.inr (Or.inr ⟨hw, hComEq⟩)
+
+/-- Each generated pre-signature is safe for settlement. Two witnesses for
+the same public statement give identical full views, even with retries and
+an arbitrary common distribution on offers and nonces. Different public
+statements are observable and are excluded from the privacy comparison. -/
+theorem atomic_proof_exchange_fairness (gammaSig bY : Nat)
+    (roCommit : (Fin k → Int) → Digest)
+    (hq : 0 < q) (sk : Fin m → Int)
+    (hKey : ∀ i, ModEqQ q (qsumInt m (fun j => aMat i j * sk j)) (pk i))
+    (coins : Dist n (Aux × List (Fin m → Int))) (yOrig : Fin m → Int)
+    (env : Env) (payload : Payload) (committedDigest : Commit)
+    (openDrgLink : (Fin m → Int) → Env → Option Payload)
+    (drgLinkCommit : (Fin m → Int) → Payload → Commit)
+    (hOrigNorm : ∀ j : Fin m, (yOrig j).natAbs ≤ bY)
+    (hOpenOrig : openDrgLink yOrig env = some payload)
+    (hCommitOrig : drgLinkCommit yOrig payload = committedDigest) :
+    let view := buyerPreSettlementView q gammaPre roChal aMat pk payMsg sk coins
+    let Y := offerStatement q aMat yOrig
+    (∀ i ps, (view yOrig i).2.2 = some ps →
+      preverifyBool q gammaPre roChal aMat pk payMsg Y ps = true ∧
+      (4 ≤ q → gammaPre + bY ≤ gammaSig →
+        verifyBool q gammaSig roChal aMat pk payMsg (adaptPreSig ps yOrig) = true) ∧
+      PaymentOpens q gammaPre roChal aMat pk payMsg gammaSig bY roCommit Y ps yOrig
+        env payload committedDigest openDrgLink drgLinkCommit) ∧
+    (∀ y : Fin m → Int, (∀ r, ModEqQ q (qsumInt m (fun j => aMat r j * y j)) (Y r)) →
+      PrhlTriple n (view yOrig) (view y) Eq 0 ∧
+      ∀ D, (view yOrig).mass D = (view y).mass D) := by
+  intro view Y
   constructor
-  · intro sig hVer hComEq yExt
-    by_cases hw : sig.wCommit = ps.wCommit
-    · have hExt := pq_adaptor_extract_sound q gammaPre gammaSig roChal aMat pk payMsg yStmt ps sig
-        hVer hPre hw
-      cases hSearch : findFin? m (fun j => decide (yExt j ≠ yOrig j)) with
-      | none =>
-        have hFunEq : yExt = yOrig := by
-          funext j
-          have hfalse := findFin?_none hSearch j
-          by_cases hj : yExt j = yOrig j
-          · exact hj
-          · rw [decide_eq_true hj] at hfalse; nomatch hfalse
-        refine Or.inl ⟨?_, ?_, hExt.1, hExt.2⟩
-        · rw [hFunEq]; exact hOpenOrig
-        · rw [hFunEq]; exact hCommitOrig
-      | some jDiff =>
-        have hjNe : yExt jDiff ≠ yOrig jDiff := of_decide_eq_true (findFin?_some hSearch)
-        have hSis := pq_adaptor_sis_witness_uniqueness q (gammaSig + gammaPre) bY aMat yStmt
-          yExt yOrig hExt.1 hExt.2 hOrigRel hOrigNorm ⟨jDiff, hjNe⟩
-        exact Or.inr (Or.inl hSis)
-    · exact Or.inr (Or.inr ⟨hw, hComEq⟩)
-  · intro cs₁ cs₂ y₁ y₂ hcs₁ hcs₂ hy₁ hy₂
-    have hAux : PrhlTriple nAux auxDist auxDist Eq 0 :=
-      prhl_bijection_zero_loss nAux auxDist auxDist Eq id (fun _ _ h => h) (fun _ => rfl)
-    have hTrial := (pq_adaptor_presig_witness_independent gamma1 gammaPre bSk bY hTightBox
-      cs₁ cs₂ y₁ y₂ hcs₁ hcs₂ hy₁ hy₂).1
-    have hFiber : ∀ a₁ a₂ : Aux, a₁ = a₂ →
-        PrhlTriple (2 * gamma1 + 1)
-          ((adaptorRejectionTrial gamma1 gammaPre cs₁).map (fun r => (a₁, r)))
-          ((adaptorRejectionTrial gamma1 gammaPre cs₂).map (fun r => (a₂, r)))
-          Eq 0 := by
-      intro a₁ a₂ ha
-      subst ha
-      rcases hTrial with ⟨π₁, π₂, bad, hπ₁, hπ₂, hR, hbad⟩
-      refine ⟨π₁, π₂, bad, hπ₁, hπ₂, ?_, hbad⟩
-      intro i hbi
-      dsimp [Dist.map]
-      rw [hR i hbi]
-    have hBind : PrhlTriple (nAux * (2 * gamma1 + 1))
-        (buyerPreSettlementView auxDist gamma1 gammaPre cs₁ y₁)
-        (buyerPreSettlementView auxDist gamma1 gammaPre cs₂ y₂) Eq 0 := by
-      simpa [buyerPreSettlementView] using prhl_bind hAux hFiber
-    refine ⟨hBind, ?_⟩
-    intro D
-    have hdiff := prhl_triple_distinguisher_bound hBind D D (fun _ _ h => congrArg D h)
-    exact (natAbsDiff_eq_zero_iff _ _).mp (Nat.eq_zero_of_le_zero hdiff)
+  · intro i ps h
+    have hv := buyerPreSettlementView_verified q gammaPre roChal aMat pk payMsg hq sk hKey coins yOrig i ps h
+    have hY : ∀ r, ModEqQ q (qsumInt m (fun j => aMat r j * yOrig j)) (Y r) :=
+      fun _ => centeredMod_modEqQ q _
+    exact ⟨hv, fun h4 hrad => atomic_proof_exchange_seller_completeness q gammaPre bY gammaSig h4 hrad
+      roChal aMat pk payMsg Y ps yOrig hv hY hOrigNorm,
+      atomic_proof_exchange_extract q gammaPre roChal aMat pk payMsg gammaSig bY roCommit
+      Y ps yOrig env payload committedDigest openDrgLink drgLinkCommit hv
+      hY hOrigNorm hOpenOrig hCommitOrig⟩
+  · intro y hy
+    have hY : offerStatement q aMat y = offerStatement q aMat yOrig := by
+      funext r
+      exact centeredMod_congr (modEqQ_trans (hy r) (modEqQ_symm (centeredMod_modEqQ q _)))
+    have he : view y = view yOrig := by
+      unfold view buyerPreSettlementView
+      rw [hY]
+    rw [he]
+    exact ⟨prhl_bijection_zero_loss n _ _ Eq id (fun _ _ e => e) (fun _ => rfl), fun _ => rfl⟩
+
+end Generated
+
+/-- A nonempty retry trace. Nonce one exceeds the bound, nonce zero succeeds,
+and changing the public statement makes the same two attempts exhaust. -/
+#tooth tooth_buyer_presign_retry :
+    let view := buyerPreSettlementView (k := 1) (m := 1) 7 1 (fun _ _ w => w 0)
+      (fun _ _ => 1) (fun _ => 1) 0 (fun _ => 1)
+      (Dist.pure (true, [fun _ => 1, fun _ => 0]))
+    let ps : AdaptorPreSig 1 1 := ⟨fun _ => 1, 1, fun _ => 1⟩
+    (view (fun _ => 1) 0).2.2 = some ps ∧
+    (view (fun _ => 8) 0).2.2 = some ps ∧
+    (view (fun _ => 2) 0).2.2 = none := by
+  exact ⟨rfl, rfl, rfl⟩
 
 /-! ## 4. Pillar 3 — Operator-Diverse `(t, N)` Blind Delegation Privacy & Negative Sybil Tooth -/
 
@@ -747,6 +864,10 @@ end Dsig.Crypto.ProofWorkpool
   Dsig.Crypto.ProofWorkpool.tooth_unleased_workpool_burns_W_replicas
   Dsig.Crypto.ProofWorkpool.pq_adaptor_presig_vec_witness_independent
   Dsig.Crypto.ProofWorkpool.atomic_proof_exchange_seller_completeness
+  Dsig.Crypto.ProofWorkpool.buyerScalarTrial_independent
+  Dsig.Crypto.ProofWorkpool.buyerPreSettlementView_verified
+  Dsig.Crypto.ProofWorkpool.atomic_proof_exchange_extract
+  Dsig.Crypto.ProofWorkpool.tooth_buyer_presign_retry
   Dsig.Crypto.ProofWorkpool.atomic_proof_exchange_fairness
   Dsig.Crypto.ProofWorkpool.blind_delegation_diverse_quorum_privacy
   Dsig.Crypto.ProofWorkpool.tooth_undiversified_vrf_seats_breach_threshold_t
