@@ -16,23 +16,24 @@ import "./studio.css";
 const SIDE = 128;
 /** What each program does, and what its detail changes. */
 const ABOUT = [
-  ["Contour lines of a smooth random landscape, folded over and over.", "Lines", "few", "many"],
-  ["Four cells that grow by two rules in turn. A colour is the step that a cell was taken in.", "Rhythm", "slow", "fast"],
-  ["Every cell follows a neighbour that is one colour ahead, until noise has wound itself into spirals.", "Winding", "loose", "tight"],
+  ["Fold a landscape into contour lines.", "Lines", "few", "many"],
+  ["Grow four cells with alternating rules.", "Rhythm", "slow", "fast"],
+  ["Wind random colours into spirals.", "Winding", "loose", "tight"],
 ] as const;
-const [palettes] = createResource(() => studio.palettes());
-const paletteName = (n: number) => palettes()?.[n]?.name ?? `number ${n}`;
+const [palettes, { refetch: retryPalettes }] = createResource(() => studio.palettes());
+const paletteName = (n: number) => (!palettes.error ? palettes()?.[n]?.name : undefined) ?? `number ${n}`;
 
 function Picture(p: { of: Uint8Array | undefined; what: string }) {
   let at!: HTMLCanvasElement;
   createEffect(() => { const b = p.of, c = at.getContext("2d"); if (!c) return; if (b) c.putImageData(new ImageData(new Uint8ClampedArray(b), SIDE, SIDE), 0, 0); else c.clearRect(0, 0, SIDE, SIDE); });
-  return <canvas ref={at} class="picture" width={SIDE} height={SIDE} role="img" aria-label={p.what} />;
+  return <canvas ref={at} class="picture" width={SIDE} height={SIDE} role={p.what ? "img" : undefined} aria-hidden={p.what ? undefined : true} aria-label={p.what || undefined} />;
 }
 /** A piece's picture where this browser can see it, and otherwise a cover that says why not. */
 function Of(p: { piece: Held }): JSX.Element {
   const can = () => p.piece.shown || p.piece.mine !== null, [pixels] = createResource(() => can() ? p.piece : undefined, x => studio.picture(x));
   return <Show when={can()} fallback={<span class="picture covered"><svg viewBox="0 0 24 24" width="28" height="28" aria-hidden="true"><path d="M6 11V8a6 6 0 0 1 12 0v3M5 11h14v9H5z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" /></svg>Kept private</span>}>
-    <Picture of={pixels.error ? undefined : pixels()} what={titleOf(p.piece)} /></Show>;
+    <Show when={!pixels.error} fallback={<span class="picture covered">Preview unavailable</span>}>
+      <Picture of={pixels()} what={titleOf(p.piece)} /></Show></Show>;
 }
 const titleOf = (x: { kind: number; number: number }) => `${KINDS[x.kind]} ${x.number}`;
 const took = (t: number) => t < 1000 ? ms(t) : (t / 1000).toFixed(1) + " s";
@@ -67,7 +68,13 @@ function Make(p: { chain: Chain; session: Session; all: () => readonly Held[]; r
   const secretOf = async (d: Draft): Promise<Secret> => ({ ...d, seed: await seedOf(d.seed) });
   const change = (to: Partial<Draft>) => { chosen++; setDraft(d => d && { ...d, ...to }); };
   /** Drawing another takes a moment. Whoever chooses something meanwhile keeps what they chose and see. */
-  const next = async () => { const was = draft(), from = ++chosen, d = await another(was?.kind ?? fresh(1)[0]! % KINDS.length); if (from === chosen) batch(() => { if (was) setBefore(b => [...b, was].slice(-30)); setDraft(d); }); };
+  const next = async () => {
+    const was = draft(), from = ++chosen;
+    try {
+      const d = await another(was?.kind ?? fresh(1)[0]! % KINDS.length);
+      if (from === chosen) batch(() => { if (was) setBefore(b => [...b, was].slice(-30)); setDraft(d); });
+    } catch (e) { if (from === chosen) setTrouble(said(e)); }
+  };
   const back = () => batch(() => { chosen++; const b = before(); setDraft(b.at(-1)); setBefore(b.slice(0, -1)); });
   let turn = 0;
   createEffect(on(draft, async d => {
@@ -83,10 +90,11 @@ function Make(p: { chain: Chain; session: Session; all: () => readonly Held[]; r
       if (mine === turn) setSmall(each);
     } catch (e) { if (mine === turn) setTrouble(said(e)); }
   }));
-  void next().catch(e => setTrouble(said(e)));
+  void next();
   const short = () => { const t = draft()?.seed.trim() ?? ""; return !/^[0-9a-f]{64}$/.test(t) && t.length < 24; };
   const [seconds, setSeconds] = createSignal(0);
   const mint = doing(async () => {
+    chosen++; // Ignore any unfinished redraw once minting starts.
     const from = Date.now(), clock = setInterval(() => setSeconds(Math.round((Date.now() - from) / 1000)), 500);
     setSeconds(0);
     try { await minted(); } finally { clearInterval(clock); }
@@ -99,25 +107,41 @@ function Make(p: { chain: Chain; session: Session; all: () => readonly Held[]; r
     p.minted();
   };
   const mine = () => made() && p.all().find(x => x.process === made()!.ok.process), busy = () => mint.state().is === "busy", full = () => p.room() !== undefined && p.all().length >= p.room()!;
-  return <><p class="outcome" data-is="failed" role="alert">{trouble()}</p><div class="easel">
-    <div class="easel-picture"><Picture of={drawn()?.pixels} what="Your picture" />
-      <div class="actions"><button type="button" disabled={busy()} onClick={() => void next()}>Draw another</button><button type="button" disabled={busy() || !before().length} onClick={back}>Back</button></div></div>
-    <div class="easel-side"><h1>Studio</h1>
-      <p class="lead">Draw a picture from a secret, and mint it with a proof of how it was made. The secret stays in this browser.</p>
+  const kind = () => draft()?.kind ?? 0;
+  return <>
+    <Show when={trouble()}><p class="outcome" data-is="failed" role="alert">{trouble()}</p></Show>
+    <div class="easel">
+    <div class="easel-picture"><Picture of={drawn()?.pixels} what={`${KINDS[kind()]} preview`} />
+      <div class="actions"><button type="button" disabled={busy()} onClick={() => void next()}>Draw another</button><button type="button" disabled={busy() || !before().length} onClick={back}>Previous drawing</button></div></div>
+    <div class="easel-side">
       <Show when={mine()} fallback={<fieldset disabled={busy() || !draft()}>
-        <div class="kinds" role="group" aria-label="Process"><For each={KINDS}>{(k, i) => <button type="button" aria-pressed={draft()?.kind === i()} onClick={() => change({ kind: i() })}><Picture of={small()[i()]} what="" />{k}</button>}</For></div>
-        <p class="fine">{ABOUT[draft()?.kind ?? 0]![0]}</p>
+        <div class="drawing">
+        <h2>Pattern</h2>
+        <div class="kinds" role="group" aria-label="Pattern"><For each={KINDS}>{(k, i) => <button type="button" aria-pressed={draft()?.kind === i()} onClick={() => change({ kind: i() })}><Picture of={small()[i()]} what="" />{k}</button>}</For></div>
+        <p class="fine">{ABOUT[kind()]![0]}</p>
+        </div>
+        <div class="drawing">
+        <h2>Palette <small>{draft() && paletteName(draft()!.palette)}</small></h2>
+        <Show when={palettes.error}><p class="outcome" data-is="failed" role="alert">Could not load palettes. <button type="button" onClick={() => void retryPalettes()}>Retry</button></p></Show>
         <div class="palettes" role="group" aria-label="Palette"><For each={palettes.error ? [] : palettes()}>{(x, i) => <button type="button" aria-pressed={draft()?.palette === i()} aria-label={x.name} title={x.name} onClick={() => change({ palette: i() })}><Swatch of={x} /></button>}</For></div>
-        <label class="slide"><span>{ABOUT[draft()?.kind ?? 0]![1]}</span><small>{ABOUT[draft()?.kind ?? 0]![2]}</small><input type="range" min="0" max="15" value={draft()?.detail ?? 0} onInput={e => change({ detail: Number(e.currentTarget.value) })} /><small>{ABOUT[draft()?.kind ?? 0]![3]}</small></label>
+        <label class="slide"><strong>{ABOUT[kind()]![1]}</strong><small>{ABOUT[kind()]![2]}</small>
+          <input type="range" min="0" max="15" aria-label={ABOUT[kind()]![1]} value={draft()?.detail ?? 0} onInput={e => change({ detail: Number(e.currentTarget.value) })} />
+          <small>{ABOUT[kind()]![3]}</small><output>{draft()?.detail ?? ""}</output></label>
+        </div>
+        <div class="drawing">
+        <h2>Visibility</h2>
         <div class="who-sees" role="radiogroup" aria-label="Who sees the picture">
-          <label><input type="radio" name="sees" checked={shown()} onChange={() => setShown(true)} /><span><strong>Show the picture</strong><small>Everybody sees it. Nobody is shown the seed it came from.</small></span></label>
-          <label><input type="radio" name="sees" checked={!shown()} onChange={() => setShown(false)} /><span><strong>Keep the picture private</strong><small>Only its holder sees it. Everybody can check that this program drew it.</small></span></label></div>
+          <label><input type="radio" name="sees" checked={shown()} onChange={() => setShown(true)} /><span><strong>Public</strong><small>Anyone can see the picture.</small></span></label>
+          <label><input type="radio" name="sees" checked={!shown()} onChange={() => setShown(false)} /><span><strong>Keep the picture private</strong><small>Only the holder can open it.</small></span></label></div>
+        </div>
         <Show when={!busy()} fallback={<ol class="progress" role="status"><li data-is={made() ? "done" : "now"}>{made() ? `Proved on this device in ${took(made()!.ms)}` : `Proving on this device, ${count(seconds())} s`}</li><li data-is={made() ? "now" : "later"}>Waiting for the network to take it into a batch</li></ol>}>
-          <button type="button" class="primary big" disabled={!drawn() || drawn()!.of !== draft() || full()} onClick={() => void mint.start()}>{session.me() ? "Mint it" : "Open a free wallet and mint it"}</button></Show>
+          <button type="button" class="primary big" disabled={!drawn() || drawn()!.of !== draft() || full()} onClick={() => void mint.start()}>{session.me() ? "Mint it" : "Open wallet and mint"}</button></Show>
         <Outcome of={mint} />
-        <p class="fine"><Show when={p.room()}>{n => <>{full() ? `All ${count(n())} places on this network are taken, and none can be minted now. ` : `Minting is free. ${count(n() - p.all().length)} of ${count(n())} places are left on this network. `}</>}</Show>
-          <Show when={!open()}><button type="button" class="text" onClick={() => setOpen(true)}>Show the seed</button></Show></p>
-        <Show when={open()}><Field name="Secret seed" value={draft()?.seed ?? ""} set={seed => change({ seed })} area help={short() ? "This is short. Everybody can see a digest of the seed and settings, so whoever guesses them can tell that they were right." : "Any text, or 64 hexadecimal digits. It is sent to nobody."} /></Show>
+        <div class="studio-seed">
+          <small>Minting is free. <Show when={p.room()}>{n => full() ? "The collection is full." : `${count(n() - p.all().length)} of ${count(n())} places left.`}</Show></small>
+          <button type="button" class="text" aria-expanded={open()} onClick={() => setOpen(!open())}>{open() ? "Hide the seed" : "Show the seed"}</button>
+        </div>
+        <Show when={open()}><Field name="Secret seed" value={draft()?.seed ?? ""} set={seed => change({ seed })} area help={short() ? "Use a longer secret. The public digest lets people check their guesses." : "Enter text or 64 lowercase hexadecimal digits. The seed stays in this browser."} /></Show>
       </fieldset>}>{x => <div class="minted"><h2>{titleOf(x())} is yours</h2>
         <p>{shown() ? "Everybody can see it now." : "Only you can see it."} The network was sent the picture{shown() ? "" : ", encrypted,"} and a proof of {size(made()!.ok.proofBytes)}, made here in {took(made()!.ms)}{made()!.gpu ? ` with your GPU (${made()!.gpu})` : ""}. It was not sent the seed.</p>
         <div class="actions"><a class="button primary" href={"#/studio/" + x().number}>See its page</a><Share chain={p.chain} of={x()} /><button type="button" onClick={() => void next()}>Make another</button></div>
@@ -148,8 +172,8 @@ async function save(x: Held): Promise<void> {
 const DOES = ["Draws an Agate", "Draws a Bloom", "Draws a Weave", "Shows that its prover holds a piece", "Shows that a trait is within bounds"];
 function Programs() {
   const [all] = createResource(() => studio.programs());
-  return <details class="panel programs"><summary>The programs, and what a proof of one means</summary>
-    <p class="note">Each is a RISC-V program written in Rust. A circuit is made from its machine code by a compiler written in Lean, with a theorem that a witness of the circuit is a run of the program. The meaning of each instruction there is proved to agree with the official Sail model. Reading the private input and writing the output are our own two calls, which Sail does not have. That the check of a proof which hides its input is sound is not yet proved for the code that runs here.</p>
+  return <details class="programs"><summary>Drawing programs and mint proofs</summary>
+    <p class="note">Your browser proves that a program drew the piece from a seed and settings it keeps private. Anyone can check the mint proof on the piece’s page. The check relies on the published circuit key and assumptions about the verifier. <a href="#/docs/private-programs/an-example-that-uses-it">How the studio works</a></p>
     <Show when={!all.error && all()} fallback={<p class="empty">{all.error ? said(all.error) : "Loading them…"}</p>}>{l => <ul class="rows"><For each={l()}>{(x, i) => <li><strong>{x.name}</strong><div><span>{DOES[i()]}</span><small>{count(x.instructions)} instructions in a run. SHA-256 of the program <Copy text={x.elfSha256} what="the program's SHA-256" />, digest of its circuit <Copy text={x.key} what="the circuit's digest" /></small></div>
       <button type="button" onClick={() => void studio.elf(i()).then(b => keep(b, x.name + ".elf"))}>Download, {size(x.elfBytes)}</button></li>}</For></ul>}</Show></details>;
 }
@@ -180,14 +204,26 @@ export function Studio(p: { chain: Chain; session: Session; at: string }) {
     const named = d === undefined ? [] : every().filter(x => x.process.startsWith(d) || (x.shown && x.art.startsWith(d)));
     return named.length === 1 ? named[0] : undefined;
   });
+  let gallery!: HTMLElement;
+  const retry = () => <p class="banner" role="alert">Could not read the collection. {all.error && said(all.error)} <button type="button" onClick={() => void refetch()}>Retry</button></p>;
   return <Switch>
     <Match when={number() ?? digest()}><p class="crumbs"><a href="#/studio">Studio</a></p>
-      <Show when={one()} fallback={<><h1>{number() === undefined ? "A piece by its digest" : `Piece ${number()}`}</h1><p class="empty" role="status">{all.error ? said(all.error) : all.loading || !all.latest ? "Looking it up…" : number() === undefined ? "No one piece that this page can show has that digest." : "There is no piece of that number on this network."}</p></>} keyed>{x => <One chain={chain} session={session} of={x} last={every().length - 1} changed={() => void refetch()} />}</Show></Match>
-    <Match when={true}><Make chain={chain} session={session} all={every} room={room} minted={() => void refetch()} />
-      <section class="gallery" aria-label="Gallery"><header><h2>Gallery</h2><Tabs name="Which pieces" of={[["all", "All"], ["shown", "Shown"], ["mine", "Yours"]]} value={which()} set={setWhich} /></header>
-        <Show when={all.error}><p class="banner" role="alert">{said(all.error)}</p></Show>
-        <Show when={list().length} fallback={<p class="empty">{all.loading && !all.latest ? "Checking them against the ledger…" : which() === "mine" ? "You hold none yet." : "Nobody has minted one yet. Yours can be the first."}</p>}>
+      <Show when={one()} fallback={<><h1>{number() === undefined ? "A piece by its digest" : `Piece ${number()}`}</h1><Show when={!all.error} fallback={retry()}><p class="empty" role="status">{all.loading || !all.latest ? "Looking up the piece…" : number() === undefined ? "This digest does not identify a unique piece." : "No piece with this number on this network."}</p></Show></>} keyed>{x => <One chain={chain} session={session} of={x} last={every().length - 1} changed={() => void refetch()} />}</Show></Match>
+    <Match when={true}>
+      <div class="lens-head">
+        <h1>Studio</h1>
+        <button class="text" type="button" onClick={() => { gallery.focus(); gallery.scrollIntoView({ block: "start" }); }}>View gallery</button>
+      </div>
+      <p class="lead">Mint a picture with a public proof of how it was drawn. Your secret seed stays in this browser.</p>
+      <Make chain={chain} session={session} all={every} room={() => all.error ? undefined : room()} minted={() => void refetch()} />
+      <section class="gallery" aria-label="Gallery" ref={gallery} tabindex="-1">
+        <header><h2>Gallery</h2><Tabs name="Which pieces" of={[["all", "All"], ["shown", "Public"], ["mine", "Yours"]]} value={which()} set={setWhich} /></header>
+        <Show when={!all.error} fallback={retry()}>
+        <Show when={list().length} fallback={<p class="empty" role="status">{!all.latest ? "Checking the collection against the ledger…" : which() === "mine"
+          ? session.me() ? "You have no pieces yet." : <a href="#/wallet">Open your wallet to see your pieces</a>
+          : which() === "shown" ? "No public pieces yet." : "No pieces minted yet."}</p>}>
           <ul class="wall"><For each={list()}>{x => <li><a href={"#/studio/" + x.number}><Of piece={x} /><span><strong>{titleOf(x)}</strong><Show when={x.mine}> <small>yours</small></Show></span></a></li>}</For></ul></Show>
+        </Show>
       </section><Programs /></Match>
   </Switch>;
 }
@@ -196,19 +232,21 @@ type At = () => Promise<{ instance: string; level: number }>;
 
 function One(p: { chain: Chain; session: Session; of: Held; last: number; changed: () => void }) {
   const { chain, session, of } = p, at: At = () => studio.at(chain.node(), chain.network()!), sees = of.shown || of.mine !== null, name = KINDS[of.kind]!;
-  const [checked, setChecked] = createSignal<{ proofBytes: number; ms: number; level: number }>();
-  const check = doing(async () => { const w = await at(); setChecked({ ...await studio.provenance(of, chain.node(), w), level: w.level }); });
+  const [checked, setChecked] = createSignal<{ proofBytes: number; ms: number }>();
+  const check = doing(async () => { setChecked(await studio.provenance(of, chain.node(), await at())); });
+  const download = doing(() => save(of));
   return <div class="piece"><div class="piece-picture"><Of piece={of} />
-      <div class="actions"><Share chain={chain} of={of} /><Show when={sees}><button type="button" onClick={() => void save(of)}>Save the picture</button></Show>
+      <div class="actions"><Share chain={chain} of={of} /><Show when={sees}><Go of={download} name="Save PNG" busy="Saving…" quiet /></Show>
         <span class="turns"><Show when={of.number > 0}><a href={`#/studio/${of.number - 1}`} aria-label="The piece before">‹ {of.number - 1}</a></Show><Show when={of.number < p.last}><a href={`#/studio/${of.number + 1}`} aria-label="The piece after">{of.number + 1} ›</a></Show></span></div></div>
     <div class="piece-side"><h1>{titleOf(of)}</h1>
-      <p class="lead">{of.mine ? "Yours. " : ""}{of.shown ? "Everybody sees the picture. The seed that it came from was not published." : of.mine ? "Only you see the picture." : "Only its holder sees the picture. What it was drawn by can be checked all the same."}</p>
+      <p class="lead">{of.mine ? "Yours. " : ""}{of.shown ? "Public picture. The seed stays private." : of.mine ? "Only you see the picture." : "Private picture. You can still check its mint proof."}</p>
       <Show when={of.mine}>{m => <p class="traits"><For each={traitWords(traitsOf(m().traitWord))}>{t => <span>{t}</span>}</For></p>}</Show>
       <section class="proof" data-is={checked() ? "done" : undefined}>
         <Show when={checked()} fallback={<><Go of={check} name="Check the proof" busy="Checking it in this browser…" /><p class="fine">Your browser fetches the proof, about half a megabyte, and checks it itself.</p></>}>{c => <>
-          <h2>The proof holds</h2><p>This browser checked {size(c().proofBytes)} in {took(c().ms)}, at {c().level ? 128 : 80} bits of security.</p></>}</Show>
-        <h3>What it shows</h3><ul><li>The program {name} drew {of.shown ? "exactly this picture" : "the picture that its holder has"}, from some seed and settings.</li><li>It does so without showing the seed or the settings.</li></ul>
-        <h3>What it does not show</h3><ul><li>Who made the piece, or who holds it now.</li><li>How the seed was chosen. Its maker may have tried many.</li><li>That a seed was minted only once. The network's members check that, and this browser checks that the piece is in the state they signed.</li></ul></section>
+          <h2>The proof holds</h2><p>Your browser checked {size(c().proofBytes)} in {took(c().ms)}.</p></>}</Show>
+        <h3>What the proof covers</h3>
+        <p>The {name} program drew {of.shown ? "this picture" : "the holder’s picture"} from a private seed and settings. The proof reveals neither the artist nor the holder.</p>
+        <p class="fine">The artist chooses the seed. The network checks that the same seed and settings have not already been minted with this program.</p></section>
       <Show when={of.mine} fallback={<Show when={!of.shown}><Told of={of} at={at} /></Show>}><Tell of={of} at={at} /><Give session={session} of={of} changed={p.changed} /></Show>
       <details class="settings"><summary>Digests and moves</summary><Facts of={[["Picture", <Copy text={of.art} what="the picture's digest" head={12} tail={8} />], ["Seed and settings", <Copy text={of.process} what="the digest of the seed and settings" head={12} tail={8} />], ["Changed hands", of.moves === 1 ? "once" : `${count(of.moves)} times`], ["Holder", of.mine ? "You" : "Not shown to anybody"]]} />
         <Show when={of.mine && of.shown}><Told of={of} at={at} /></Show></details>
