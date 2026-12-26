@@ -1,45 +1,37 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Pillar III — Actively Secure 2-Phase Cyclotomic `vPIR` (`ePrint 2026/2804` × `BsgsSubringEngine`)
-//! & `6×+` Compact Decoupled Row Format.
+//! Active lookups in a compact directory. The publisher distributes one canonical
+//! encrypted snapshot. Both parties compile its three tables independently. Only
+//! the client computes the private projections and retains the authentication paths.
 //!
-//! 1. **Compact Decoupled Row Format (`6×`–`15×` PIR matrix diet)**:
-//!    - [`CompactGapItem`] (`108 B`: `slot_idx: u64` + `lo: Digest50` + `hi: Digest50`, dropping
-//!      redundant per-item `1,600 B` 32-level Merkle sibling paths because the matrix itself is
-//!      bound to `dir_state_commit` via [`VpirEpochSketch`]).
-//!    - [`CompactRecordHeaderRow`] (`340 B` fixed width), decoupling large capability payloads
-//!      and optional `1,568 B` `ScopedPublic` `ML-KEM-1024` ciphertexts into content-addressed
-//!      [`CapabilityBlobStore`] chunks keyed by `blob_digest: [u8; 32]` so one large record never
-//!      pads all `N` rows of the PIR matrix.
-//!
-//! 2. **Pre-Decrypt Active Integrity Verification ([`verify_vpir_active_response`])**:
-//!    - Verifies `tau >= 3` (`3 * 58 = 174 >= 128`-bit soundness over `Q_STREAM`) shift-equivariant
-//!      ring-linear projections `<rho_l, b*_t> == <W rho_l, B_t> + <c_{0,l}, U^{-t} ksk> mod Q_STREAM`
-//!      using **only public ciphertext inputs** `(sketch, client_ksk, query_ct, resp)` — never
-//!      `client_sk` and never `target_idx` — **strictly before** `BsgsSubringSession::decrypt_unchecked_slice`!
-//!    - An active mirror corrupting a single targeted row `j*` of its matrix is caught *before*
-//!      decryption (`sk_reads == 0`) regardless of whether the client queried `j*` or `k != j*`.
-
+//! Setup reads all sidecars, once. The local index lets us issue the entire lookup
+//! before receiving a single reply. No request names a key, slot or blob digest.
 use core::cmp::Ordering;
 use std::collections::BTreeMap;
 
 use dark_pouw::bonsai_ternary_pouw::IntWeight;
 use dark_pouw::stream_reinspire::{
-    BsgsPrestagedMasks, BsgsPublicMask, BsgsSubringBatchQuery, BsgsSubringConfig,
-    BsgsSubringKskUpload, BsgsSubringLayerParams, BsgsSubringResponse, BsgsSubringServerLayer,
-    BsgsSubringSession, StreamReject, Q_STREAM,
+    BsgsPublicMask, BsgsSubringBatchQuery, BsgsSubringConfig, BsgsSubringKskUpload, BsgsSubringLayerParams,
+    BsgsSubringPending, BsgsSubringResponse, BsgsSubringServerLayer, BsgsSubringSession, BsgsSubringSketch,
 };
-use dark_pouw::xof::{Digest as PouwDigest, SeedSource};
-use dsig_field::keccak::{cmp_digest50, DIGEST_BYTES};
+use dark_pouw::xof::SeedSource;
+use dsig_field::keccak::{cmp_digest50, hash_leaf, DIGEST_BYTES};
 use dsig_realcrypto::mlkem1024::{CT_BYTES as MLKEM1024_CT_BYTES, DK_BYTES as MLKEM1024_DK_BYTES};
-use dsig_sheetpan::sorted_gap_nft::{Digest50, GapLeaf, SortedGapTree};
+use dsig_sheetpan::sorted_gap_nft::{merkle_root_from_path, Digest50, GapLeaf, SortedGapTree, KEY_MAX, KEY_MIN};
+use zeroize::Zeroizing;
 
-use crate::living::{LivingPrincipalRecord, NameLocator, SealedLivingRecord};
+use crate::living::{LivingPrincipalRecord, NameLocator, SealedLivingRecord, MAX_LIVING_RECORD_BYTES};
+use crate::remote::{bucket_bits, matrix_of, CONFIG};
+use crate::toprf::{RateToken, RateTokenAdmission, ToprfPublicParams, ToprfSeat};
 use crate::{
-    bucket_of_name_key, ct_eq_32, decode_pir_row_bytes, encode_rows_to_int_weight,
-    name_controller, overlapping_buckets, tshake32, tshake_into, EpochPirMirror, NamingError,
-    NamingRecord, NamingScopeMode, ObliviousDirectory, SealedNamingRecord,
-    NAMING_AEAD_NONCE_BYTES, NAMING_AEAD_TAG_BYTES, SEALED_RECORD_WIRE_BYTES,
+    bucket_of_name_key, ct_eq_32, decode_pir_row_bytes, encode_rows_to_int_weight, name_controller,
+    overlapping_buckets, tshake32, tshake50, DirectoryRoot, EpochPirMirror, NamingError, NamingRecord, NamingScopeMode,
+    ObliviousDirectory, SealedDirectoryEntry, SealedNamingRecord, SlotRecordMerkleTree, NAMING_AEAD_NONCE_BYTES,
+    NAMING_AEAD_TAG_BYTES, SEALED_RECORD_WIRE_BYTES,
 };
+
+const BAD: NamingError = NamingError::PirDecodeFailed("invalid compact directory");
+const BLOB_LAYER: u64 = 2;
+const MAX_MATRIX: usize = 64 << 20;
 
 /// Exact wire size of [`CompactGapItem`] (`8 + 50 + 50 = 108 B`, `0` per-item Merkle path bloat).
 pub const COMPACT_GAP_ITEM_BYTES: usize = 8 + 2 * DIGEST_BYTES;
@@ -66,8 +58,9 @@ pub const COMPACT_RECORD_ROW_BYTES: usize = 1
     + COMPACT_INLINE_CT_BYTES;
 const _: () = assert!(COMPACT_RECORD_ROW_BYTES == 340);
 
-/// Number of independent Fiat–Shamir `F_{Q_STREAM}` linear probes (`3 * 58 = 174 >= 128` bits).
-pub const VPIR_ACTIVE_PROBES: usize = 3;
+/// Q_STREAM is slightly below 2^58. Four independent field probes give
+/// 3 * 2^40 / Q_STREAM^4 < 2^-134 across three replies per lookup.
+pub const VPIR_ACTIVE_PROBES: usize = 4;
 
 /// `flags` bit 0: external encrypted blob stored in [`CapabilityBlobStore`] under `blob_digest`.
 pub const ROW_FLAG_HAS_BLOB: u16 = 1 << 0;
@@ -77,13 +70,6 @@ pub const ROW_FLAG_HAS_READER_KEM: u16 = 1 << 1;
 pub const ROW_FLAG_LIVING_RECORD: u16 = 1 << 2;
 
 const BLOB_DIGEST_TAG: &[u8] = b"DRGVPIR/BLOB/v2";
-const SKETCH_PROBE_TAG: &[u8] = b"DRGVPIR/SKETCH/v2";
-const EPOCH_COMMIT_TAG: &[u8] = b"DRGVPIR/EPOCH-COMMIT/v2";
-
-// ------------------------------------------------------------------------------------------------
-// 1. Compact Decoupled Row Types & Content-Addressed `CapabilityBlobStore`
-// ------------------------------------------------------------------------------------------------
-
 /// Compact `108 B` Phase-1 gap-bucket item (zero redundant 32-level `1,600 B` Merkle paths).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CompactGapItem {
@@ -107,6 +93,9 @@ impl CompactGapItem {
         lo.copy_from_slice(&bytes[8..8 + DIGEST_BYTES]);
         let mut hi = [0u8; DIGEST_BYTES];
         hi.copy_from_slice(&bytes[8 + DIGEST_BYTES..COMPACT_GAP_ITEM_BYTES]);
+        if cmp_digest50(&lo, &hi) != Ordering::Less {
+            return Err(BAD);
+        }
         Ok(Self {
             slot_idx,
             leaf: GapLeaf { lo, hi },
@@ -169,9 +158,7 @@ impl CompactRecordHeaderRow {
 
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, NamingError> {
         if bytes.len() != COMPACT_RECORD_ROW_BYTES {
-            return Err(NamingError::PirDecodeFailed(
-                "bad CompactRecordHeaderRow length",
-            ));
+            return Err(NamingError::PirDecodeFailed("bad CompactRecordHeaderRow length"));
         }
         let mut p = 0usize;
         let present = bytes[p];
@@ -203,7 +190,7 @@ impl CompactRecordHeaderRow {
         p += NAMING_AEAD_TAG_BYTES;
         let mut inline_aead_ct = [0u8; COMPACT_INLINE_CT_BYTES];
         inline_aead_ct.copy_from_slice(&bytes[p..p + COMPACT_INLINE_CT_BYTES]);
-        Ok(Self {
+        let row = Self {
             present,
             mode_tag,
             flags,
@@ -216,7 +203,47 @@ impl CompactRecordHeaderRow {
             aead_nonce,
             aead_tag,
             inline_aead_ct,
-        })
+        };
+        row.check_header()?;
+        Ok(row)
+    }
+
+    fn check_header(&self) -> Result<(), NamingError> {
+        if *self == Self::empty() {
+            return Ok(());
+        }
+        if self.present != 1 || self.mode_tag > 3 || self.name_key == KEY_MIN || self.name_key == KEY_MAX {
+            return Err(BAD);
+        }
+        if self.flags & ROW_FLAG_LIVING_RECORD != 0 && (self.record_seq == 0 || self.owner_principal_commit == [0; 32])
+        {
+            return Err(BAD);
+        }
+        let a = &self.inline_aead_ct;
+        let valid = match self.flags {
+            ROW_FLAG_LIVING_RECORD => {
+                let n = u32::from_le_bytes(a[..4].try_into().unwrap()) as usize;
+                self.blob_digest == [0; 32] && matches!(n, 64 | 128) && a[4 + n..].iter().all(|&x| x == 0)
+            }
+            flags if flags == ROW_FLAG_LIVING_RECORD | ROW_FLAG_HAS_BLOB => {
+                self.blob_digest != [0; 32] && a.iter().all(|&x| x == 0)
+            }
+            flags if flags == ROW_FLAG_HAS_BLOB || flags == ROW_FLAG_HAS_BLOB | ROW_FLAG_HAS_READER_KEM => {
+                let mode = if flags & ROW_FLAG_HAS_READER_KEM != 0 {
+                    1
+                } else if a[..32] == [0; 32] {
+                    2
+                } else {
+                    0
+                };
+                self.mode_tag == mode
+                    && (mode == 2 || a[..32] != [0; 32])
+                    && self.blob_digest != [0; 32]
+                    && a[64..].iter().all(|&x| x == 0)
+            }
+            _ => false,
+        };
+        valid.then_some(()).ok_or(BAD)
     }
 }
 
@@ -241,11 +268,7 @@ impl CapabilityBlobStore {
     }
 
     pub fn compute_digest(payload: &[u8]) -> [u8; 32] {
-        tshake32(&[
-            BLOB_DIGEST_TAG,
-            &(payload.len() as u64).to_le_bytes(),
-            payload,
-        ])
+        tshake32(&[BLOB_DIGEST_TAG, &(payload.len() as u64).to_le_bytes(), payload])
     }
 
     /// Insert `payload` and return its content-addressed `32 B` `blob_digest`.
@@ -276,7 +299,22 @@ pub fn compact_gap_bucket_rows(tree: &SortedGapTree, bits: u8) -> Result<Vec<Vec
     if bits == 0 || bits > 16 {
         return Err(NamingError::PirConfig("bucket_bits must be in 1..=16"));
     }
-    let mut rows = vec![vec![0u8; 4]; 1usize << bits];
+    // Count before replicating or padding. A skewed bucket can otherwise
+    // inflate the matrix far beyond the size of the directory itself.
+    let mut counts = vec![0u32; 1usize << bits];
+    for leaf in tree.live_leaves() {
+        for i in overlapping_buckets(leaf, bits)? {
+            counts[i] = counts[i].checked_add(1).ok_or(BAD)?;
+        }
+    }
+    let longest = counts.iter().copied().max().unwrap_or(1) as usize;
+    let padded = longest.checked_mul(COMPACT_GAP_ITEM_BYTES).and_then(|n| n.checked_add(4)).ok_or(BAD)?;
+    check_size(counts.len(), padded)?;
+    let mut rows: Vec<_> = counts.into_iter().map(|n| {
+        let mut row = Vec::with_capacity(padded);
+        row.extend(n.to_le_bytes());
+        row
+    }).collect();
     for (index, &leaf) in tree.live_leaves().iter().enumerate() {
         let item = CompactGapItem {
             slot_idx: index as u64,
@@ -286,16 +324,7 @@ pub fn compact_gap_bucket_rows(tree: &SortedGapTree, bits: u8) -> Result<Vec<Vec
             item.encode_into(&mut rows[bucket]);
         }
     }
-    let padded = rows
-        .iter()
-        .map(Vec::len)
-        .max()
-        .unwrap_or(4)
-        .max(4 + COMPACT_GAP_ITEM_BYTES);
     for row in &mut rows {
-        let count = u32::try_from((row.len() - 4) / COMPACT_GAP_ITEM_BYTES)
-            .map_err(|_| NamingError::PirConfig("too many entries in compact gap bucket"))?;
-        row[..4].copy_from_slice(&count.to_le_bytes());
         row.resize(padded, 0);
     }
     Ok(rows)
@@ -328,7 +357,15 @@ pub fn compact_record_rows_from_directory(
 
         let hdr = CompactRecordHeaderRow {
             present: 1,
-            mode_tag: if entry.controller != [0u8; 32] { 0 } else { 2 },
+            // Unscoped v1 entries carry no public namespace discriminator.
+            // They can be authenticated as opaque records but never queried by a v1 label.
+            mode_tag: if flags & ROW_FLAG_HAS_READER_KEM != 0 {
+                1
+            } else if entry.controller != [0; 32] {
+                0
+            } else {
+                2
+            },
             flags,
             slot_idx: entry.slot_idx,
             name_key: entry.name_key,
@@ -349,7 +386,7 @@ pub fn compact_record_rows_from_directory(
 /// padded ciphertext is `<= 128 B`, or spilling into [`CapabilityBlobStore`] otherwise so
 /// PIR rows never exceed `340 B`!
 #[allow(clippy::too_many_arguments)]
-pub fn pack_living_record_header_row(
+fn pack_living_record_header_row(
     slot_idx: u64,
     mode_tag: u8,
     name_key: Digest50,
@@ -385,391 +422,632 @@ pub fn pack_living_record_header_row(
     }
 }
 
-/// Reconstruct and open a [`LivingPrincipalRecord`] from a verified [`CompactRecordHeaderRow`]
-/// and [`CapabilityBlobStore`].
-pub fn open_living_record_from_header_row(
-    hdr: &CompactRecordHeaderRow,
-    blob_store: &CapabilityBlobStore,
-    k_enc: &[u8; 32],
-    directory_scope: &[u8; 32],
-) -> Result<LivingPrincipalRecord, NamingError> {
-    if hdr.present != 1 || (hdr.flags & ROW_FLAG_LIVING_RECORD) == 0 {
-        return Err(NamingError::MalformedRecord(
-            "header row is not an active LivingPrincipalRecord",
-        ));
+/// The scope input to the living-record AEAD is an associated-data digest.
+/// A directory's wire record numbers start at zero. Gap slot zero is the
+/// sentinel, so wire record i lives in Merkle slot i + 1.
+fn record_scope(scope: &[u8; 32], mode: u8, slot: u64, key: &Digest50) -> [u8; 32] {
+    tshake32(&[b"DRGVPIR/AD/v3", scope, &[mode], &slot.to_le_bytes(), key])
+}
+
+/// Seal a compact record with its final slot and namespace. Moving a record
+/// to another wire position requires a new seal.
+#[allow(clippy::too_many_arguments)]
+pub fn seal_living_record(
+    key: &[u8; 32],
+    scope: &[u8; 32],
+    name: &Digest50,
+    mode: u8,
+    slot: u64,
+    expiry: u64,
+    record: &LivingPrincipalRecord,
+    nonce: [u8; NAMING_AEAD_NONCE_BYTES],
+) -> Result<Vec<u8>, NamingError> {
+    let sealed = SealedLivingRecord::seal_with_nonce(
+        key,
+        &record_scope(scope, mode, slot, name),
+        name,
+        &record.principal_pin,
+        expiry,
+        record,
+        nonce,
+    )?;
+    let mut store = CapabilityBlobStore::new();
+    let hdr = pack_living_record_header_row(
+        slot,
+        mode,
+        *name,
+        record.record_seq,
+        expiry,
+        record.principal_pin,
+        &sealed,
+        &mut store,
+    );
+    hdr.check_header()?;
+    let mut out = hdr.to_bytes();
+    if hdr.flags & ROW_FLAG_HAS_BLOB != 0 {
+        out.extend(sealed.ciphertext);
     }
-    let ciphertext = if (hdr.flags & ROW_FLAG_HAS_BLOB) != 0 {
-        blob_store.get_verified(&hdr.blob_digest)?.to_vec()
-    } else {
-        let len = u32::from_le_bytes(hdr.inline_aead_ct[0..4].try_into().unwrap()) as usize;
-        if 4 + len > COMPACT_INLINE_CT_BYTES {
-            return Err(NamingError::MalformedRecord("inline LivingPrincipalRecord length overflow"));
+    Ok(out)
+}
+
+impl CompactRecordHeaderRow {
+    fn ciphertext<'a>(&'a self, blob: &'a [u8]) -> Result<&'a [u8], NamingError> {
+        self.check_header()?;
+        if self.present != 1 {
+            return Err(BAD);
         }
-        hdr.inline_aead_ct[4..4 + len].to_vec()
-    };
-    let sealed = SealedLivingRecord {
-        nonce: hdr.aead_nonce,
-        tag: hdr.aead_tag,
-        ciphertext,
-    };
-    sealed.open(
-        k_enc,
-        directory_scope,
-        &hdr.name_key,
-        &hdr.owner_principal_commit,
-        hdr.record_seq,
-        hdr.lease_expiry,
-    )
-}
-
-// ------------------------------------------------------------------------------------------------
-// 2. Active Pre-Decrypt Ring-Linear Sketch (`VpirEpochSketch` & `verify_vpir_active_response`)
-// ------------------------------------------------------------------------------------------------
-
-#[inline]
-fn add_q(a: u64, b: u64) -> u64 {
-    let s = a + b;
-    if s >= Q_STREAM { s - Q_STREAM } else { s }
-}
-
-#[inline]
-fn sub_q(a: u64, b: u64) -> u64 {
-    if a >= b { a - b } else { Q_STREAM - (b - a) }
-}
-
-#[inline]
-fn dot_q_u64(a: &[u64], b: &[u64]) -> u64 {
-    debug_assert_eq!(a.len(), b.len());
-    let q = Q_STREAM as u128;
-    let mut acc = 0u128;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        acc = (acc + (x as u128) * (y as u128)) % q;
-    }
-    acc as u64
-}
-
-#[inline]
-fn dot_q_signed_i64(u: &[u64], b_in: &[i64]) -> u64 {
-    debug_assert_eq!(u.len(), b_in.len());
-    let q = Q_STREAM as i128;
-    let mut acc = 0i128;
-    for (&uv, &bv) in u.iter().zip(b_in.iter()) {
-        let b_mod = (bv as i128).rem_euclid(q);
-        acc = (acc + (uv as i128) * b_mod) % q;
-    }
-    acc as u64
-}
-
-/// Exact subring shift-adjoint inner product `<c0, U^{-t} ksk> mod Q_STREAM` (`U = X^{d_feat}` in `Z_q[X]/(X^n + 1)`).
-#[inline]
-fn dot_q_subring_shift_inv(c0: &[u64], ksk: &[u64], d_feat: usize, t: usize) -> u64 {
-    let n = c0.len();
-    let shift = t * d_feat;
-    let split = n - shift;
-    let pos = dot_q_u64(&c0[..split], &ksk[shift..]);
-    let neg = dot_q_u64(&c0[split..], &ksk[..shift]);
-    sub_q(pos, neg)
-}
-
-/// Deterministically expand `tau` independent non-zero Fiat–Shamir projection vectors
-/// `rho_l in (F_{Q_STREAM})^{n_cols}` from `(dir_state_commit, crs, layer_digest)`.
-pub fn derive_vpir_fiat_shamir_probes(
-    dir_state_commit: &Digest50,
-    crs: &PouwDigest,
-    layer_digest: &PouwDigest,
-    n_cols: usize,
-    tau: usize,
-) -> Vec<Vec<u64>> {
-    let mut probes = Vec::with_capacity(tau);
-    for pt in 0..tau {
-        let mut raw = vec![0u8; n_cols * 16];
-        tshake_into(
-            &[
-                SKETCH_PROBE_TAG,
-                dir_state_commit,
-                crs,
-                layer_digest,
-                &(pt as u64).to_le_bytes(),
-            ],
-            &mut raw,
-        );
-        let mut rho = Vec::with_capacity(n_cols);
-        for j in 0..n_cols {
-            let lo = u64::from_le_bytes(raw[16 * j..16 * j + 8].try_into().unwrap()) as u128;
-            let hi = u64::from_le_bytes(raw[16 * j + 8..16 * j + 16].try_into().unwrap()) as u128;
-            let mut v = ((lo | (hi << 64)) % (Q_STREAM as u128)) as u64;
-            if v == 0 {
-                v = 1;
+        if self.flags & ROW_FLAG_HAS_BLOB == 0 {
+            if !blob.is_empty() {
+                return Err(BAD);
             }
-            rho.push(v);
+            let n = u32::from_le_bytes(self.inline_aead_ct[..4].try_into().unwrap()) as usize;
+            return Ok(&self.inline_aead_ct[4..4 + n]);
         }
-        probes.push(rho);
+        if blob.len() > MAX_LIVING_RECORD_BYTES + 64
+            || !ct_eq_32(&CapabilityBlobStore::compute_digest(blob), &self.blob_digest)
+        {
+            return Err(NamingError::CiphertextDigestMismatch);
+        }
+        if self.flags & ROW_FLAG_LIVING_RECORD != 0 {
+            if blob.len() <= 128 || blob.len() % 64 != 0 {
+                return Err(BAD);
+            }
+        } else {
+            let extra = if self.flags & ROW_FLAG_HAS_READER_KEM != 0 {
+                MLKEM1024_CT_BYTES
+            } else {
+                0
+            };
+            if blob.len() != SEALED_RECORD_WIRE_BYTES + extra {
+                return Err(BAD);
+            }
+        }
+        Ok(blob)
     }
-    probes
-}
 
-fn compute_scan_image_mod_q(w: &IntWeight, rho: &[u64]) -> Vec<u64> {
-    let q = Q_STREAM as i128;
-    let mut u = vec![0u64; w.k];
-    for i in 0..w.k {
-        let row = &w.w[i * w.n..(i + 1) * w.n];
-        let mut sum = 0i128;
-        for j in 0..w.n {
-            let wv = (row[j] as i128).rem_euclid(q);
-            sum = (sum + wv * (rho[j] as i128)) % q;
+    fn legacy_entry(&self, blob: &[u8]) -> Result<SealedDirectoryEntry, NamingError> {
+        if self.flags & ROW_FLAG_LIVING_RECORD != 0 {
+            return Err(BAD);
         }
-        u[i] = sum as u64;
-    }
-    u
-}
-
-/// Public epoch-authenticated active `vPIR` sketch binding a `BsgsSubringServerLayer` matrix `W`
-/// and public mask `A_pub` to `dir_state_commit` with `tau >= 3` (`>= 174`-bit) projections.
-#[derive(Clone, Debug)]
-pub struct VpirEpochSketch {
-    pub dir_state_commit: Digest50,
-    pub layer_params: BsgsSubringLayerParams,
-    pub public_mask: BsgsPublicMask,
-    pub row_bytes: usize,
-    /// `tau` Fiat–Shamir column projections `rho[pt][j]` (`n_cols` residues each).
-    pub rho: Vec<Vec<u64>>,
-    /// Authenticated matrix-projection products `u[pt][i] = (W * rho[pt])[i] mod Q_STREAM`.
-    pub u_scan: Vec<Vec<u64>>,
-    /// Shift-equivariant row-0 BSGS packing adjoint `c0[pt][poly_idx][c] = ((H'_0)^T rho[pt])`.
-    pub c0_adjoint: Vec<Vec<Vec<u64>>>,
-}
-
-impl VpirEpochSketch {
-    /// Build a deterministic `>= 128`-bit (`174`-bit at `tau = 3`) active `vPIR` epoch sketch.
-    pub fn build(
-        dir_state_commit: Digest50,
-        layer: &BsgsSubringServerLayer,
-        public_mask: BsgsPublicMask,
-        weight: &IntWeight,
-        row_bytes: usize,
-        tau: usize,
-    ) -> Result<Self, NamingError> {
-        if tau < VPIR_ACTIVE_PROBES {
-            return Err(NamingError::PirConfig(
-                "VpirEpochSketch requires tau >= 3 probes (>= 128-bit soundness)",
-            ));
+        let sealed =
+            SealedNamingRecord::from_bytes(self.ciphertext(blob)?.get(..SEALED_RECORD_WIRE_BYTES).ok_or(BAD)?)?;
+        if sealed.nonce != self.aead_nonce
+            || !ct_eq_32(&sealed.tag, &self.aead_tag)
+            || self.inline_aead_ct[32..64] != sealed.ct_digest()
+        {
+            return Err(NamingError::CiphertextDigestMismatch);
         }
-        let lp = layer.public;
-        let rho = derive_vpir_fiat_shamir_probes(
-            &dir_state_commit,
-            &lp.seed,
-            &lp.digest(),
-            lp.n_cols,
-            tau,
-        );
-        let built = layer.build_sketch_with_probes(weight, rho.clone())?;
-        let c0_adjoint = built.row0_adjoint();
-        let u_scan: Vec<Vec<u64>> = rho
-            .iter()
-            .map(|r| compute_scan_image_mod_q(weight, r))
-            .collect();
-
-        Ok(Self {
-            dir_state_commit,
-            layer_params: lp,
-            public_mask,
-            row_bytes,
-            rho,
-            u_scan,
-            c0_adjoint,
+        Ok(SealedDirectoryEntry {
+            slot_idx: self.slot_idx,
+            name_key: self.name_key,
+            controller: self.inline_aead_ct[..32].try_into().unwrap(),
+            owner_auth_root: self.owner_principal_commit,
+            lease_era: self.lease_expiry,
+            record_seq: self.record_seq,
+            sealed_record: sealed,
         })
     }
 
-    pub fn soundness_bits(&self) -> u32 {
-        // Each independent F_{Q_STREAM} probe has error <= 1 / Q_STREAM < 2^-57.
-        (self.rho.len() as u32) * 57
+    /// Compute the actual native leaf for an existing directory. A living
+    /// leaf commits to the complete header, including its sidecar digest.
+    fn leaf(&self, slot: u64, blob: &[u8]) -> Result<(Digest50, [u8; 32]), NamingError> {
+        let living = self.flags & ROW_FLAG_LIVING_RECORD != 0;
+        if slot == 0 || self.slot_idx != slot - u64::from(living) {
+            return Err(BAD);
+        }
+        if !living {
+            let entry = self.legacy_entry(blob)?;
+            return Ok((entry.leaf_hash(), entry.sealed_record.ct_digest()));
+        }
+        let ct = self.ciphertext(blob)?;
+        let digest = tshake32(&[crate::CT_DIGEST_TAG, &self.aead_nonce, &self.aead_tag, ct]);
+        let mut pre = b"DRGVPIR/LEAF/v3".to_vec();
+        pre.extend(self.to_bytes());
+        Ok((hash_leaf(&pre), digest))
+    }
+
+    pub fn open_living(
+        &self,
+        blob: &[u8],
+        key: &[u8; 32],
+        scope: &[u8; 32],
+    ) -> Result<LivingPrincipalRecord, NamingError> {
+        if self.flags & ROW_FLAG_LIVING_RECORD == 0 {
+            return Err(BAD);
+        }
+        let sealed = SealedLivingRecord {
+            nonce: self.aead_nonce,
+            tag: self.aead_tag,
+            ciphertext: self.ciphertext(blob)?.to_vec(),
+        };
+        let record = sealed.open(
+            key,
+            &record_scope(scope, self.mode_tag, self.slot_idx, &self.name_key),
+            &self.name_key,
+            &self.owner_principal_commit,
+            self.record_seq,
+            self.lease_expiry,
+        )?;
+        if !ct_eq_32(&record.principal_pin, &self.owner_principal_commit) {
+            return Err(NamingError::PrincipalKeyMismatch);
+        }
+        Ok(record)
     }
 }
 
-/// **Pillar III Pre-Decrypt Active Integrity Verifier (`verify_vpir_active_response`):**
-///
-/// Verifies `resp` against `sketch` using **ONLY public ciphertext inputs**
-/// `(sketch, client_ksk, query_ct, resp)` — **ZERO** access to `client_sk` or `target_idx`!
-///
-/// Must be called strictly before `BsgsSubringSession::decrypt_unchecked_slice`. Rejects any
-/// deviation `b*_t != B_t * W + H'_0(U^{-t} ksk) mod Q_STREAM` with soundness `>= 1 - 2^-171`
-/// in constant-time bitwise-OR accumulation without retiring the public epoch sketch.
-pub fn verify_vpir_active_response(
-    sketch: &VpirEpochSketch,
-    client_ksk: &BsgsSubringKskUpload,
-    query_ct: &BsgsSubringBatchQuery,
-    resp: &BsgsSubringResponse,
-) -> Result<(), NamingError> {
-    let lp = &sketch.layer_params;
-    let cfg = &lp.config;
-    let tau = sketch.rho.len();
-    let t_slots = cfg.t_slots();
+/// Public inputs to the directory account besides the records and epoch.
+/// The lease wheel is reconstructed from the global-handle records.
+#[derive(Clone, Copy)]
+pub struct EpochContext {
+    pub queue_head: Digest50,
+    pub toprf_key_commit: Digest50,
+    pub batch_seq: u64,
+}
 
-    if tau < VPIR_ACTIVE_PROBES
-        || lp.check_ranges().is_err()
-        || !client_ksk.is_canonical(cfg)
-        || query_ct.layer != lp.layer
-        || query_ct.k != lp.k
-        || query_ct.active_rows == 0
-        || query_ct.row_offset >= t_slots
-        || query_ct.active_rows > t_slots - query_ct.row_offset
-        || query_ct.b_packed.len() != query_ct.active_rows * lp.k
-        || query_ct.b_packed.iter().any(|&v| v.unsigned_abs() > Q_STREAM / 2)
-        || resp.row_offset != query_ct.row_offset
-        || resp.active_rows != query_ct.active_rows
-        || resp.n_cols != lp.n_cols
-        || resp.b_star.len() != query_ct.active_rows * lp.n_cols
-        || resp.b_star.iter().any(|&v| v >= Q_STREAM)
-    {
-        return Err(NamingError::PirSketchRejected(StreamReject::Shape));
-    }
+/// Records in slot order, excluding the sentinel. Each entry is a header
+/// followed by its exact sidecar. There are no server-supplied matrix
+/// parameters, masks, projections, bucket assignments or padding to trust.
+#[derive(Clone)]
+pub struct VpirSnapshot {
+    pub root: DirectoryRoot,
+    pub context: EpochContext,
+    pub entries: Vec<Vec<u8>>,
+}
 
-    let mask_dig = sketch
-        .public_mask
-        .digest(cfg, &lp.seed, lp.layer, &lp.w_digest);
-    if mask_dig != lp.mask_digest || !sketch.public_mask.is_canonical(cfg.n, lp.out_blocks) {
-        return Err(NamingError::PirSketchRejected(StreamReject::MaskPublic));
-    }
+struct Index {
+    gaps: SortedGapTree,
+    records: SlotRecordMerkleTree,
+    slots: BTreeMap<Digest50, usize>,
+    headers: Vec<[u8; 32]>,
+    state: Digest50,
+}
 
-    let mut diff = 0u64;
-    for dr in 0..query_ct.active_rows {
-        let t = query_ct.row_offset + dr;
-        let b_star_row = &resp.b_star[dr * lp.n_cols..(dr + 1) * lp.n_cols];
-        let b_in_row = &query_ct.b_packed[dr * lp.k..(dr + 1) * lp.k];
+fn split_entry(bytes: &[u8]) -> Result<(CompactRecordHeaderRow, &[u8]), NamingError> {
+    let (header, blob) = bytes.split_at_checked(COMPACT_RECORD_ROW_BYTES).ok_or(BAD)?;
+    Ok((CompactRecordHeaderRow::from_bytes(header)?, blob))
+}
 
-        for pt in 0..tau {
-            let lhs = dot_q_u64(&sketch.rho[pt], b_star_row);
-            let mut rhs = dot_q_signed_i64(&sketch.u_scan[pt], b_in_row);
-            for (pidx, ksk_poly) in client_ksk.polys().enumerate() {
-                let shift_dot =
-                    dot_q_subring_shift_inv(&sketch.c0_adjoint[pt][pidx], ksk_poly, cfg.d_feat, t);
-                rhs = add_q(rhs, shift_dot);
-            }
-            diff |= lhs ^ rhs;
+impl Index {
+    fn build(depth: usize, epoch: u64, ctx: EpochContext, entries: &[Vec<u8>]) -> Result<Self, NamingError> {
+        if !(4..=32).contains(&depth) || entries.len() as u64 >= (1u64 << depth) {
+            return Err(BAD);
         }
+        let mut gaps = SortedGapTree::new(depth)?;
+        let mut records = SlotRecordMerkleTree::new(depth);
+        let mut slots = BTreeMap::new();
+        let mut headers = vec![tshake32(&[&CompactRecordHeaderRow::empty().to_bytes()])];
+        let mut rec = KEY_MIN;
+        let mut wheel = KEY_MIN;
+        // The account folds the registration list from the right. The two
+        // sparse Merkle trees use insertion order, independent of key order.
+        for (i, entry) in entries.iter().enumerate().rev() {
+            let (h, blob) = split_entry(entry)?;
+            let (leaf, ct) = h.leaf(i as u64 + 1, blob)?;
+            if slots.insert(h.name_key, i + 1).is_some() {
+                return Err(BAD);
+            }
+            records.set_leaf(i as u64 + 1, leaf);
+            rec = tshake50(&[
+                b"DRGDIR/REC/v2",
+                &rec,
+                &h.name_key,
+                &[h.mode_tag],
+                &h.record_seq.to_le_bytes(),
+                &h.owner_principal_commit,
+                &ct,
+                &h.blob_digest,
+                &h.lease_expiry.to_le_bytes(),
+            ]);
+            if h.mode_tag == 2 {
+                wheel = tshake50(&[b"DRGDIR/WHEEL/v2", &wheel, &h.lease_expiry.to_le_bytes(), &h.name_key]);
+            }
+        }
+        for entry in entries {
+            let (h, _) = split_entry(entry)?;
+            gaps.apply_batch(&[h.name_key])?;
+            headers.push(tshake32(&[&entry[..COMPACT_RECORD_ROW_BYTES]]));
+        }
+        let mut ordered = gaps.live_leaves().to_vec();
+        ordered.sort_unstable_by(|a, b| cmp_digest50(&a.lo, &b.lo));
+        let gap = ordered
+            .iter()
+            .fold(KEY_MIN, |acc, g| tshake50(&[b"DRGDIR/GAP/v2", &acc, &g.lo, &g.hi]));
+        let state = tshake50(&[
+            b"DRGDIR/STATE/v2",
+            &gap,
+            &rec,
+            &wheel,
+            &ctx.queue_head,
+            &ctx.toprf_key_commit,
+            &epoch.to_le_bytes(),
+            &ctx.batch_seq.to_le_bytes(),
+        ]);
+        Ok(Self {
+            gaps,
+            records,
+            slots,
+            headers,
+            state,
+        })
+    }
+}
+
+impl VpirSnapshot {
+    /// Publisher conversion. The account commitment also covers reader
+    /// encapsulations which the legacy record Merkle tree does not include.
+    pub fn from_directory(dir: &ObliviousDirectory, context: EpochContext) -> Result<Self, NamingError> {
+        if dir.gap_tree().next_free_idx() != dir.registered_count() as u64 + 1 {
+            return Err(BAD);
+        }
+        let mut store = CapabilityBlobStore::new();
+        let rows = compact_record_rows_from_directory(dir, &mut store);
+        let mut entries = Vec::new();
+        for mut row in rows.into_iter().skip(1).take(dir.registered_count()) {
+            let h = CompactRecordHeaderRow::from_bytes(&row)?;
+            row.extend(store.get_verified(&h.blob_digest)?);
+            entries.push(row);
+        }
+        Ok(Self {
+            root: dir.directory_root(),
+            context,
+            entries,
+        })
     }
 
-    if std::hint::black_box(diff) != 0 {
-        return Err(NamingError::PirSketchRejected(StreamReject::Direct));
+    /// Construct the Merkle roots for a publisher's living-record snapshot.
+    pub fn living(
+        scope: [u8; 32],
+        epoch: u64,
+        context: EpochContext,
+        entries: Vec<Vec<u8>>,
+    ) -> Result<Self, NamingError> {
+        for e in &entries {
+            if split_entry(e)?.0.flags & ROW_FLAG_LIVING_RECORD == 0 {
+                return Err(BAD);
+            }
+        }
+        let index = Index::build(32, epoch, context, &entries)?;
+        let root = DirectoryRoot::of_parts(
+            scope,
+            32,
+            index.gaps.root(),
+            index.gaps.next_free_idx(),
+            index.records.root(),
+            [0; 32],
+            epoch,
+            0,
+        );
+        Ok(Self { root, context, entries })
+    }
+
+    /// Publisher computation. A reader must obtain this value independently.
+    pub fn dir_state_commit(&self) -> Result<Digest50, NamingError> {
+        Ok(self.rebuild(&self.root)?.state)
+    }
+
+    fn rebuild(&self, trusted_root: &DirectoryRoot) -> Result<Index, NamingError> {
+        if self.root != *trusted_root
+            || DirectoryRoot::from_bytes(&self.root.to_bytes()) != Some(self.root)
+            || self.entries.len() as u64 + 1 != self.root.next_free_idx
+        {
+            return Err(NamingError::StaleDirectory);
+        }
+        let index = Index::build(self.root.depth, self.root.epoch, self.context, &self.entries)?;
+        if index.gaps.root() != self.root.gap_root || index.records.root() != self.root.record_root {
+            return Err(NamingError::StaleDirectory);
+        }
+        Ok(index)
+    }
+}
+
+fn check_size(k: usize, bytes: usize) -> Result<(), NamingError> {
+    let n = bytes.checked_mul(8).ok_or(BAD)?.div_ceil(7);
+    if n > (1 << 15) || k.checked_mul(n).ok_or(BAD)? > MAX_MATRIX {
+        return Err(BAD);
     }
     Ok(())
 }
 
-// ------------------------------------------------------------------------------------------------
-// 3. `VpirCompactMirror` & `VpirActiveClient` (2-Phase Constant-Traffic Active `vPIR`)
-// ------------------------------------------------------------------------------------------------
-
-/// Compact 2-phase `vPIR` mirror serving `108 B` gap items and `340 B` fixed-width record headers.
-pub struct VpirCompactMirror {
-    pub config: BsgsSubringConfig,
-    pub crs: PouwDigest,
-    pub dir_state_commit: Digest50,
-    pub directory_scope: [u8; 32],
-    pub next_free_idx: u64,
-    pub bucket_bits: u8,
-    pub gap_weight: IntWeight,
-    pub gap_layer: BsgsSubringServerLayer,
-    pub gap_sketch: VpirEpochSketch,
-    pub record_weight: IntWeight,
-    pub record_layer: BsgsSubringServerLayer,
-    pub record_sketch: VpirEpochSketch,
-    pub blob_store: CapabilityBlobStore,
+struct Table {
+    layer: BsgsSubringServerLayer,
+    weight: IntWeight,
+    mask: BsgsPublicMask,
+    width: usize,
 }
 
-impl VpirCompactMirror {
-    /// Compile an [`ObliviousDirectory`] into a compact decoupled 2-phase active `vPIR` mirror.
-    pub fn compile_from_directory_for_testing(
-        dir: &ObliviousDirectory,
-        config: BsgsSubringConfig,
-        bucket_bits: u8,
-        crs: PouwDigest,
+impl Table {
+    fn build(
+        cfg: &BsgsSubringConfig,
+        crs: &[u8; 32],
+        id: u64,
+        name: &str,
+        rows: &[Vec<u8>],
     ) -> Result<Self, NamingError> {
-        let root = dir.directory_root();
-        let dir_state_commit = crate::tshake50(&[
-            EPOCH_COMMIT_TAG,
-            &root.root_digest,
-            &root.gap_root,
-            &root.record_root,
-        ]);
-        let mut blob_store = CapabilityBlobStore::new();
-        let gap_rows = compact_gap_bucket_rows(dir.gap_tree(), bucket_bits)?;
-        let rec_rows = compact_record_rows_from_directory(dir, &mut blob_store);
-
-        let (gap_weight, gap_row_bytes) =
-            encode_rows_to_int_weight("vpir-compact-gap-buckets", &gap_rows)?;
-        let (record_weight, rec_row_bytes) =
-            encode_rows_to_int_weight("vpir-compact-record-headers", &rec_rows)?;
-        debug_assert_eq!(rec_row_bytes, COMPACT_RECORD_ROW_BYTES);
-
-        let (gap_layer, gap_mask) = BsgsSubringServerLayer::setup(
-            &config,
-            &crs,
-            EpochPirMirror::LAYER_GAP_BUCKETS,
-            &gap_weight,
-        )?;
-        let (record_layer, rec_mask) = BsgsSubringServerLayer::setup(
-            &config,
-            &crs,
-            EpochPirMirror::LAYER_SLOT_RECORDS,
-            &record_weight,
-        )?;
-
-        let gap_sketch = VpirEpochSketch::build(
-            dir_state_commit,
-            &gap_layer,
-            gap_mask,
-            &gap_weight,
-            gap_row_bytes,
-            VPIR_ACTIVE_PROBES,
-        )?;
-        let record_sketch = VpirEpochSketch::build(
-            dir_state_commit,
-            &record_layer,
-            rec_mask,
-            &record_weight,
-            rec_row_bytes,
-            VPIR_ACTIVE_PROBES,
-        )?;
-
+        let (weight, width) = encode_rows_to_int_weight(name, rows)?;
+        let (layer, mask) = BsgsSubringServerLayer::setup(cfg, crs, id, &weight)?;
         Ok(Self {
-            config,
-            crs,
-            dir_state_commit,
-            directory_scope: dir.directory_scope(),
-            next_free_idx: root.next_free_idx,
-            bucket_bits,
-            gap_weight,
-            gap_layer,
-            gap_sketch,
-            record_weight,
-            record_layer,
-            record_sketch,
-            blob_store,
+            layer,
+            weight,
+            mask,
+            width,
         })
     }
 
-    pub fn prestage_client(
-        &self,
-        client: &VpirActiveClient,
-    ) -> Result<(BsgsPrestagedMasks, BsgsPrestagedMasks), NamingError> {
-        let g = self.gap_layer.prestage_ksk(client.session.ksk())?;
-        let r = self.record_layer.prestage_ksk(client.session.ksk())?;
-        Ok((g, r))
-    }
-
-    /// Total `IntWeight` matrix symbol bytes (`k * n`) for Phase-2 compact record headers.
-    pub fn record_matrix_bytes(&self) -> usize {
-        self.record_weight.w.len()
-    }
-
-    /// Total `IntWeight` matrix symbol bytes (`k * n`) for Phase-1 compact gap buckets.
-    pub fn gap_matrix_bytes(&self) -> usize {
-        self.gap_weight.w.len()
+    fn private(self, entropy: &SeedSource<'_>) -> Result<VerifierTable, NamingError> {
+        let sketch = self.layer.build_sketch(&self.weight, entropy, VPIR_ACTIVE_PROBES)?;
+        Ok(VerifierTable {
+            params: self.layer.public,
+            mask: self.mask,
+            width: self.width,
+            sketch,
+        })
     }
 }
 
-/// Verified outcome of a 2-phase active `vPIR` lookup.
-#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) type Queries = [BsgsSubringBatchQuery; 3];
+pub(crate) type Replies = [BsgsSubringResponse; 3];
+
+/// The serving side has only the public layer data. It receives one key and
+/// one encrypted selection per layer, even for an empty directory.
+pub struct VpirCompactMirror {
+    tables: [Table; 3],
+}
+
+impl VpirCompactMirror {
+    pub fn compile(snapshot: &VpirSnapshot) -> Result<Self, NamingError> {
+        let index = snapshot.rebuild(&snapshot.root)?;
+        Self::build(snapshot, &index, &CONFIG)
+    }
+
+    fn build(snapshot: &VpirSnapshot, index: &Index, cfg: &BsgsSubringConfig) -> Result<Self, NamingError> {
+        let crs = matrix_of(&snapshot.root.directory_scope);
+        let bits = bucket_bits(snapshot.entries.len());
+        let buckets = compact_gap_bucket_rows(&index.gaps, bits)?;
+        let count = (1 + snapshot.entries.len()).max(2);
+        let width = 4 + snapshot
+            .entries
+            .iter()
+            .map(|e| e.len() - COMPACT_RECORD_ROW_BYTES)
+            .max()
+            .unwrap_or(0);
+        check_size(count, COMPACT_RECORD_ROW_BYTES)?;
+        check_size(count, width)?;
+        let mut headers = vec![vec![0; COMPACT_RECORD_ROW_BYTES]; count];
+        let mut blobs = vec![vec![0; width]; count];
+        for (i, e) in snapshot.entries.iter().enumerate() {
+            let (header, blob) = e.split_at(COMPACT_RECORD_ROW_BYTES);
+            headers[i + 1].copy_from_slice(header);
+            blobs[i + 1][..4].copy_from_slice(&(blob.len() as u32).to_le_bytes());
+            blobs[i + 1][4..4 + blob.len()].copy_from_slice(blob);
+        }
+        Ok(Self {
+            tables: [
+                Table::build(cfg, &crs, EpochPirMirror::LAYER_GAP_BUCKETS, "vpir-gaps", &buckets)?,
+                Table::build(cfg, &crs, EpochPirMirror::LAYER_SLOT_RECORDS, "vpir-headers", &headers)?,
+                Table::build(cfg, &crs, BLOB_LAYER, "vpir-blobs", &blobs)?,
+            ],
+        })
+    }
+
+    pub(crate) fn params(&self) -> [BsgsSubringLayerParams; 3] {
+        self.tables.each_ref().map(|t| t.layer.public)
+    }
+
+    pub(crate) fn respond(&self, key: &BsgsSubringKskUpload, queries: &Queries) -> Result<Replies, NamingError> {
+        let answer = |i: usize| -> Result<_, NamingError> {
+            let t = &self.tables[i];
+            let masks = t.layer.prestage_ksk(key)?;
+            Ok(t.layer.respond_slice(&t.weight, &queries[i], &masks)?)
+        };
+        Ok([answer(0)?, answer(1)?, answer(2)?])
+    }
+
+    pub fn record_matrix_bytes(&self) -> usize {
+        self.tables[1].weight.w.len()
+    }
+    pub fn gap_matrix_bytes(&self) -> usize {
+        self.tables[0].weight.w.len()
+    }
+}
+
+/// No serialization, debug representation, cloning or access to the
+/// projections. BsgsSubringSketch erases its seed and projection buffers on drop.
+struct VerifierTable {
+    params: BsgsSubringLayerParams,
+    mask: BsgsPublicMask,
+    width: usize,
+    sketch: BsgsSubringSketch,
+}
+
+pub struct VpirClientVerifierState {
+    session: BsgsSubringSession,
+    tables: [VerifierTable; 3],
+    root: DirectoryRoot,
+    context: EpochContext,
+    index: Index,
+    next: usize,
+}
+
+pub(crate) struct Pending {
+    key: Digest50,
+    slot: usize,
+    queries: [BsgsSubringPending; 3],
+}
+
+pub(crate) enum Verified {
+    Missing(CompactGapItem),
+    Row(CompactRecordHeaderRow, Vec<u8>),
+}
+
+impl VpirClientVerifierState {
+    pub(crate) fn new(
+        snapshot: &VpirSnapshot,
+        trusted_root: &DirectoryRoot,
+        trusted_dir_state_commit: &Digest50,
+        random: &[u8; 32],
+    ) -> Result<Self, NamingError> {
+        // The WASM worker supplies fresh platform CSPRNG bytes. Drawn labels
+        // separate the session from the sketches, which also absorb the layer.
+        #[cfg(target_arch = "wasm32")]
+        let entropy = SeedSource::Drawn(random);
+        #[cfg(not(target_arch = "wasm32"))]
+        let entropy = {
+            let _ = random;
+            SeedSource::OsEntropy
+        };
+        Self::setup(snapshot, trusted_root, trusted_dir_state_commit, &CONFIG, &entropy)
+    }
+
+    fn setup(
+        snapshot: &VpirSnapshot,
+        trusted_root: &DirectoryRoot,
+        trusted_dir_state_commit: &Digest50,
+        cfg: &BsgsSubringConfig,
+        entropy: &SeedSource<'_>,
+    ) -> Result<Self, NamingError> {
+        let index = snapshot.rebuild(trusted_root)?;
+        if index.state != *trusted_dir_state_commit {
+            return Err(NamingError::StaleDirectory);
+        }
+        let [gap, header, blob] = VpirCompactMirror::build(snapshot, &index, cfg)?.tables;
+        let tables = [gap.private(entropy)?, header.private(entropy)?, blob.private(entropy)?];
+        let session = BsgsSubringSession::new(cfg, &matrix_of(&trusted_root.directory_scope), entropy)?;
+        Ok(Self {
+            root: *trusted_root,
+            context: snapshot.context,
+            session,
+            tables,
+            index,
+            next: 0,
+        })
+    }
+
+    pub(crate) fn ksk(&self) -> &BsgsSubringKskUpload {
+        self.session.ksk()
+    }
+    pub(crate) fn params(&self) -> [BsgsSubringLayerParams; 3] {
+        self.tables.each_ref().map(|t| t.params)
+    }
+
+    pub(crate) fn begin(&mut self, key: Digest50) -> Result<(Queries, Pending), NamingError> {
+        if key == KEY_MIN || key == KEY_MAX {
+            return Err(BAD);
+        }
+        let bucket = bucket_of_name_key(&key, bucket_bits(self.index.slots.len()))?;
+        let slot = self.index.slots.get(&key).copied().unwrap_or(0);
+        let select = |i: usize, row: usize| -> Result<_, NamingError> {
+            let p = &self.tables[i].params;
+            let mut x = vec![0i8; p.k];
+            *x.get_mut(row).ok_or(BAD)? = 1;
+            Ok(self.session.query_slice(p, &x, self.next, 1)?)
+        };
+        let (g, pg) = select(0, bucket)?;
+        let (r, pr) = select(1, slot)?;
+        let (b, pb) = select(2, slot)?;
+        self.next += 1;
+        Ok((
+            [g, r, b],
+            Pending {
+                key,
+                slot,
+                queries: [pg, pr, pb],
+            },
+        ))
+    }
+
+    pub(crate) fn finish(&self, pending: Pending, replies: Replies) -> Result<Verified, NamingError> {
+        let Pending {
+            key,
+            slot,
+            queries: [pg, pr, pb],
+        } = pending;
+        let read = |i: usize, q| -> Result<_, NamingError> {
+            let t = &self.tables[i];
+            // The engine checks session identity, layer, mask, ciphertext
+            // copied into q and this session's KSK before reading v.
+            let clear = self
+                .session
+                .verify_and_decrypt_slice(q, &t.params, &replies[i], &t.mask, &t.sketch)
+                .map_err(NamingError::PirSketchRejected)?;
+            let used = (t.width * 8) % 7;
+            if used != 0 && (clear.last().ok_or(BAD)? + 64) >> used != 0 {
+                return Err(BAD);
+            }
+            decode_pir_row_bytes(&clear, t.width)
+        };
+        let bucket = read(0, pg)?;
+        let header = read(1, pr)?;
+        let blob_row = read(2, pb)?;
+        let item = open_gap(&bucket, &self.index.gaps, &self.root, &key)?;
+        let h = CompactRecordHeaderRow::from_bytes(&header)?;
+        let n = u32::from_le_bytes(blob_row[..4].try_into().unwrap()) as usize;
+        let (blob, padding) = blob_row[4..].split_at_checked(n).ok_or(BAD)?;
+        if padding.iter().any(|&b| b != 0) || tshake32(&[&header]) != self.index.headers[slot] {
+            return Err(BAD);
+        }
+        if slot == 0 {
+            if item.leaf.lo == key || h != CompactRecordHeaderRow::empty() || !blob.is_empty() {
+                return Err(BAD);
+            }
+            return Ok(Verified::Missing(item));
+        }
+        if item.leaf.lo != key || item.slot_idx != slot as u64 || h.name_key != key {
+            return Err(BAD);
+        }
+        let (leaf, _) = h.leaf(item.slot_idx, blob)?;
+        let path = self.index.records.merkle_path(item.slot_idx);
+        if merkle_root_from_path(leaf, item.slot_idx, &path) != self.root.record_root {
+            return Err(BAD);
+        }
+        Ok(Verified::Row(h, blob.to_vec()))
+    }
+}
+
+fn open_gap(
+    bytes: &[u8],
+    gaps: &SortedGapTree,
+    root: &DirectoryRoot,
+    key: &Digest50,
+) -> Result<CompactGapItem, NamingError> {
+    let count = u32::from_le_bytes(bytes.get(..4).ok_or(BAD)?.try_into().unwrap()) as usize;
+    let len = count.checked_mul(COMPACT_GAP_ITEM_BYTES).ok_or(BAD)?;
+    let (items, padding) = bytes[4..].split_at_checked(len).ok_or(BAD)?;
+    if padding.iter().any(|&b| b != 0) {
+        return Err(BAD);
+    }
+    let mut found = None;
+    let mut last = None;
+    for chunk in items.chunks_exact(COMPACT_GAP_ITEM_BYTES) {
+        let item = CompactGapItem::decode(chunk)?;
+        if item.slot_idx >= root.next_free_idx
+            || last.is_some_and(|i| i >= item.slot_idx)
+            || item.leaf != gaps.leaf(item.slot_idx)
+        {
+            return Err(BAD);
+        }
+        last = Some(item.slot_idx);
+        if cmp_digest50(&item.leaf.lo, key) != Ordering::Greater && cmp_digest50(key, &item.leaf.hi) == Ordering::Less {
+            if found.is_some() {
+                return Err(BAD);
+            }
+            found = Some(item);
+        }
+    }
+    let item = found.ok_or(BAD)?;
+    if merkle_root_from_path(item.leaf.hash(), item.slot_idx, &gaps.merkle_path(item.slot_idx)) != root.gap_root {
+        return Err(BAD);
+    }
+    Ok(item)
+}
+
+/// A client is tied to a single authenticated snapshot. Any error consumes
+/// the session and all three sketches, including framing and AEAD errors.
+pub struct VpirActiveClient {
+    state: Option<VpirClientVerifierState>,
+    reads: u64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
 pub enum VpirLookupOutcome {
     Found {
         slot_idx: u64,
@@ -777,260 +1055,189 @@ pub enum VpirLookupOutcome {
         owner_auth_root: [u8; 32],
         record: NamingRecord,
     },
+    Living {
+        slot_idx: u64,
+        name_key: Digest50,
+        record: LivingPrincipalRecord,
+    },
     NotFound {
         slot_idx: u64,
         enclosing_gap: GapLeaf,
     },
 }
 
-/// Client session running [`verify_vpir_active_response`] strictly BEFORE decryption on every phase.
-pub struct VpirActiveClient {
-    pub session: BsgsSubringSession,
-    next_gap_slot: usize,
-    next_record_slot: usize,
+/// Credentials are selected before querying. Public names require the
+/// committee pinned in the authenticated snapshot.
+pub struct ToprfLookup<'a> {
+    pub params: &'a ToprfPublicParams,
+    pub seats: &'a [&'a ToprfSeat],
+    pub admission: &'a mut RateTokenAdmission,
+    pub token: RateToken,
 }
 
 impl VpirActiveClient {
-    pub fn new_for_testing(
-        config: BsgsSubringConfig,
-        crs: PouwDigest,
-        entropy: &SeedSource<'_>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn new(
+        snapshot: &VpirSnapshot,
+        trusted_root: &DirectoryRoot,
+        trusted_dir_state_commit: &Digest50,
     ) -> Result<Self, NamingError> {
-        let session = BsgsSubringSession::new(&config, &crs, entropy)?;
+        let state = VpirClientVerifierState::setup(
+            snapshot,
+            trusted_root,
+            trusted_dir_state_commit,
+            &CONFIG,
+            &SeedSource::OsEntropy,
+        )?;
         Ok(Self {
-            session,
-            next_gap_slot: 0,
-            next_record_slot: 0,
+            state: Some(state),
+            reads: 0,
         })
     }
 
-    /// Number of destination-secret (`v`) reads executed so far (`0` whenever pre-decrypt check rejects!).
     pub fn sk_reads(&self) -> u64 {
-        self.session.sk_reads()
+        self.reads
+    }
+    pub fn is_retired(&self) -> bool {
+        self.state.is_none()
     }
 
-    /// Execute a single Phase-2 slot query against `(record_sketch, responder)` with strict
-    /// pre-decrypt verification BEFORE `decrypt_unchecked_slice`.
-    pub fn query_and_verify_record_header(
+    fn run(
         &mut self,
-        record_sketch: &VpirEpochSketch,
-        target_slot: usize,
-        respond_fn: impl FnOnce(&BsgsSubringBatchQuery) -> Result<BsgsSubringResponse, NamingError>,
-    ) -> Result<CompactRecordHeaderRow, NamingError> {
-        let lp = &record_sketch.layer_params;
-        if target_slot >= lp.k {
-            return Err(NamingError::LyingMirror(
-                "target_slot exceeds record table height".into(),
-            ));
+        root: &DirectoryRoot,
+        commit: &Digest50,
+        lookup: impl FnOnce(&mut VpirClientVerifierState) -> Result<VpirLookupOutcome, NamingError>,
+    ) -> Result<VpirLookupOutcome, NamingError> {
+        let mut state = self.state.take().ok_or(NamingError::StaleDirectory)?;
+        if state.root != *root || state.index.state != *commit {
+            return Err(NamingError::StaleDirectory);
         }
-        let mut x = vec![0i8; lp.k];
-        x[target_slot] = 1;
-        let t_slot = self.next_record_slot;
-        self.next_record_slot += 1;
-        let (q_rec, pend_rec) = self.session.query_slice(lp, &x, t_slot, 1)?;
-        let resp_rec = respond_fn(&q_rec)?;
-
-        // STRICT PRE-DECRYPT CHECK: takes ONLY public `(record_sketch, ksk, q_rec, resp_rec)`!
-        verify_vpir_active_response(record_sketch, self.session.ksk(), &q_rec, &resp_rec)?;
-
-        // Reached ONLY if `resp_rec == M * q_rec` passed 174-bit verification!
-        let clear = self
-            .session
-            .decrypt_unchecked_slice(pend_rec, lp, &resp_rec, &record_sketch.public_mask)
-            .map_err(NamingError::PirSketchRejected)?;
-        let bytes = decode_pir_row_bytes(&clear, record_sketch.row_bytes)?;
-        CompactRecordHeaderRow::from_bytes(&bytes)
+        let result = lookup(&mut state);
+        self.reads = state.session.sk_reads();
+        if result.is_ok() {
+            self.state = Some(state);
+        }
+        result
     }
 
-    /// Full 2-phase constant-traffic active `vPIR` lookup across all 4 [`NamingScopeMode`]s.
-    #[allow(clippy::too_many_arguments)]
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn lookup_mode(
         &mut self,
         mirror: &VpirCompactMirror,
-        prestaged_gap: &BsgsPrestagedMasks,
-        prestaged_rec: &BsgsPrestagedMasks,
-        mode: &NamingScopeMode,
-        scoped_public_reader: Option<&[u8; MLKEM1024_DK_BYTES]>,
+        trusted_root: &DirectoryRoot,
+        trusted_dir_state_commit: &Digest50,
+        locator: &NameLocator,
+        committee: Option<ToprfLookup<'_>>,
     ) -> Result<VpirLookupOutcome, NamingError> {
-        let name_key = mode.derive_name_key()?;
-        let bucket_idx = bucket_of_name_key(&name_key, mirror.bucket_bits)?;
-
-        // Phase 1: Gap-bucket query + strict pre-decrypt verification.
-        let lp_gap = &mirror.gap_sketch.layer_params;
-        let mut x_gap = vec![0i8; lp_gap.k];
-        x_gap[bucket_idx] = 1;
-        let t_gap = self.next_gap_slot;
-        self.next_gap_slot += 1;
-        let (q_gap, pend_gap) = self.session.query_slice(lp_gap, &x_gap, t_gap, 1)?;
-        let resp_gap = mirror
-            .gap_layer
-            .respond_slice(&mirror.gap_weight, &q_gap, prestaged_gap)?;
-
-        verify_vpir_active_response(&mirror.gap_sketch, self.session.ksk(), &q_gap, &resp_gap)?;
-
-        let clear_gap = self
-            .session
-            .decrypt_unchecked_slice(pend_gap, lp_gap, &resp_gap, &mirror.gap_sketch.public_mask)
-            .map_err(NamingError::PirSketchRejected)?;
-        let gap_bytes = decode_pir_row_bytes(&clear_gap, mirror.gap_sketch.row_bytes)?;
-        let phase1 = parse_compact_gap_bucket(&gap_bytes, mirror.next_free_idx, &name_key)?;
-
-        // Phase 2: ALWAYS query Phase-2 record header table (dummy slot 0 on miss).
-        let target_slot = match &phase1 {
-            CompactPhase1::Hit(item) => item.slot_idx as usize,
-            CompactPhase1::Miss { .. } => 0usize,
-        };
-        let hdr = self.query_and_verify_record_header(&mirror.record_sketch, target_slot, |q| {
-            mirror
-                .record_layer
-                .respond_slice(&mirror.record_weight, q, prestaged_rec)
-                .map_err(NamingError::from)
-        })?;
-
-        match phase1 {
-            CompactPhase1::Miss { slot_idx, gap } => Ok(VpirLookupOutcome::NotFound {
-                slot_idx,
-                enclosing_gap: gap,
-            }),
-            CompactPhase1::Hit(gap_item) => {
-                if hdr.present != 1 || hdr.slot_idx != gap_item.slot_idx || hdr.name_key != name_key
-                {
-                    return Err(NamingError::LyingMirror(
-                        "compact record header mismatch on hit slot".into(),
-                    ));
+        self.run(trusted_root, trusted_dir_state_commit, |s| {
+            let (name_key, k) = match (locator.requires_toprf(), committee) {
+                (false, None) => locator.derive_zero_committee_keys()?,
+                (true, Some(c)) => {
+                    let params = ToprfPublicParams::from_pinned_bytes(&c.params.to_bytes(), &s.context.toprf_key_commit)
+                        .filter(|p| p.epoch == s.root.epoch).ok_or(BAD)?;
+                    let seed = Zeroizing::new(SeedSource::OsEntropy.draw(b"DRGVPIR/blind"));
+                    locator.derive_keys_with_toprf(&params, c.seats, c.admission, c.token, &seed)
+                        .map_err(|_| NamingError::InvalidScopeMode("TOPRF evaluation failed"))?
                 }
-                let blob = mirror.blob_store.get_verified(&hdr.blob_digest)?;
-                let has_kem = (hdr.flags & ROW_FLAG_HAS_READER_KEM) != 0;
-                let expected_blob_len =
-                    SEALED_RECORD_WIRE_BYTES + if has_kem { MLKEM1024_CT_BYTES } else { 0 };
-                if blob.len() != expected_blob_len {
-                    return Err(NamingError::LyingMirror("bad capability blob wire length".into()));
-                }
-                let sealed = SealedNamingRecord::from_bytes(&blob[..SEALED_RECORD_WIRE_BYTES])?;
-                let mut expected_ct_dig = [0u8; 32];
-                expected_ct_dig.copy_from_slice(&hdr.inline_aead_ct[32..64]);
-                if !ct_eq_32(&sealed.ct_digest(), &expected_ct_dig)
-                    || sealed.nonce != hdr.aead_nonce
-                    || !ct_eq_32(&sealed.tag, &hdr.aead_tag)
-                {
-                    return Err(NamingError::CiphertextDigestMismatch);
-                }
-                let record = match mode {
-                    NamingScopeMode::ScopedSecret { secret_salt, label } => sealed
-                        .open_for_scoped_secret(
-                            secret_salt,
-                            label,
-                            &mirror.directory_scope,
-                            &hdr.owner_principal_commit,
-                            hdr.lease_expiry,
-                            hdr.record_seq,
-                        )?,
-                    NamingScopeMode::ScopedPublic { owner_root, label } => {
-                        let dk = scoped_public_reader.ok_or(NamingError::AeadAuthFailed)?;
-                        let kem_ct: &[u8; MLKEM1024_CT_BYTES] = blob[SEALED_RECORD_WIRE_BYTES..]
-                            .try_into()
-                            .map_err(|_| {
-                                NamingError::LyingMirror("missing ScopedPublic KEM ct".into())
-                            })?;
-                        sealed.open_with_reader_dk(
-                            owner_root,
-                            label,
-                            &mirror.directory_scope,
-                            &hdr.owner_principal_commit,
-                            hdr.lease_expiry,
-                            hdr.record_seq,
-                            dk,
-                            kem_ct,
-                        )?
+                _ => return Err(NamingError::InvalidScopeMode("wrong locator credentials")),
+            };
+            let (q, pending) = s.begin(name_key)?;
+            match s.finish(pending, mirror.respond(s.ksk(), &q)?)? {
+                Verified::Missing(item) => Ok(missing(item)),
+                Verified::Row(h, blob) => {
+                    if h.mode_tag != locator.mode_tag() || h.lease_expiry < s.root.epoch ||
+                        matches!(locator, NameLocator::ScopedPublic {owner_root, ..} if *owner_root != h.owner_principal_commit) {
+                        return Err(BAD);
                     }
-                    NamingScopeMode::WebAttested { domain } => sealed.open_for_web_domain(
-                        domain,
-                        &mirror.directory_scope,
-                        &hdr.owner_principal_commit,
-                        hdr.lease_expiry,
-                        hdr.record_seq,
-                    )?,
-                    NamingScopeMode::GlobalHandle { handle } => sealed.open(
-                        handle,
-                        &mirror.directory_scope,
-                        &hdr.owner_principal_commit,
-                        hdr.lease_expiry,
-                        hdr.record_seq,
-                    )?,
-                };
-
-                let mut controller = [0u8; 32];
-                controller.copy_from_slice(&hdr.inline_aead_ct[0..32]);
-                let want_ctrl = if mode.namespace().names_a_principal() {
-                    name_controller(&mirror.directory_scope, &name_key, &record.owner_cap_commit)
-                } else {
-                    [0u8; 32]
-                };
-                if !ct_eq_32(&want_ctrl, &controller) {
-                    return Err(NamingError::ControllerMismatch);
+                    let record = h.open_living(&blob, &k, &s.root.directory_scope)?;
+                    Ok(VpirLookupOutcome::Living { slot_idx: h.slot_idx, name_key, record })
                 }
-
-                Ok(VpirLookupOutcome::Found {
-                    slot_idx: hdr.slot_idx,
-                    name_key,
-                    owner_auth_root: hdr.owner_principal_commit,
-                    record,
-                })
             }
-        }
+        })
+    }
+
+    /// Read an existing scoped invoice. Its original sealing format predates
+    /// slot AD, so the slot binding here is the native Merkle leaf. No v1
+    /// public label can reach this compatibility reader. The relying party
+    /// checks the returned lease against its payment era, which is distinct
+    /// from the snapshot epoch.
+    pub fn lookup_scoped(
+        &mut self,
+        mirror: &VpirCompactMirror,
+        trusted_root: &DirectoryRoot,
+        trusted_dir_state_commit: &Digest50,
+        mode: &NamingScopeMode,
+        reader: Option<&[u8; MLKEM1024_DK_BYTES]>,
+    ) -> Result<VpirLookupOutcome, NamingError> {
+        self.run(trusted_root, trusted_dir_state_commit, |s| {
+            let name_key = match mode {
+                NamingScopeMode::ScopedSecret { secret_salt, label } => {
+                    crate::derive_scoped_secret_name_key(secret_salt, label)?
+                }
+                NamingScopeMode::ScopedPublic { owner_root, label } => {
+                    crate::derive_scoped_public_name_key(owner_root, label)?
+                }
+                _ => return Err(NamingError::InvalidScopeMode("public locators require TOPRF")),
+            };
+            let (q, pending) = s.begin(name_key)?;
+            let (h, blob) = match s.finish(pending, mirror.respond(s.ksk(), &q)?)? {
+                Verified::Missing(item) => return Ok(missing(item)),
+                Verified::Row(h, blob) => (h, blob),
+            };
+            let entry = h.legacy_entry(&blob)?;
+            let scope = &trusted_root.directory_scope;
+            let owner = &entry.owner_auth_root;
+            let record = match mode {
+                NamingScopeMode::ScopedSecret { secret_salt, label } if h.mode_tag == 0 => entry
+                    .sealed_record
+                    .open_for_scoped_secret(secret_salt, label, scope, owner, entry.lease_era, entry.record_seq)?,
+                NamingScopeMode::ScopedPublic { owner_root, label } if h.mode_tag == 1 => {
+                    entry.sealed_record.open_with_reader_dk(
+                        owner_root,
+                        label,
+                        scope,
+                        owner,
+                        entry.lease_era,
+                        entry.record_seq,
+                        reader.ok_or(NamingError::AeadAuthFailed)?,
+                        blob[SEALED_RECORD_WIRE_BYTES..].try_into().map_err(|_| BAD)?,
+                    )?
+                }
+                _ => return Err(BAD),
+            };
+            if !ct_eq_32(
+                &name_controller(scope, &name_key, &record.owner_cap_commit),
+                &entry.controller,
+            ) {
+                return Err(NamingError::ControllerMismatch);
+            }
+            Ok(VpirLookupOutcome::Found {
+                slot_idx: h.slot_idx,
+                name_key,
+                owner_auth_root: *owner,
+                record,
+            })
+        })
     }
 }
 
-enum CompactPhase1 {
-    Hit(CompactGapItem),
-    Miss { slot_idx: u64, gap: GapLeaf },
-}
-
-fn parse_compact_gap_bucket(
-    bucket_bytes: &[u8],
-    next_free_idx: u64,
-    name_key: &Digest50,
-) -> Result<CompactPhase1, NamingError> {
-    if bucket_bytes.len() < 4 {
-        return Err(NamingError::LyingMirror("truncated compact gap bucket".into()));
+fn missing(item: CompactGapItem) -> VpirLookupOutcome {
+    VpirLookupOutcome::NotFound {
+        slot_idx: item.slot_idx,
+        enclosing_gap: item.leaf,
     }
-    let count = u32::from_le_bytes(bucket_bytes[0..4].try_into().unwrap()) as usize;
-    if count == 0 || 4 + count * COMPACT_GAP_ITEM_BYTES > bucket_bytes.len() {
-        return Err(NamingError::LyingMirror(
-            "invalid compact gap bucket count".into(),
-        ));
-    }
-    for i in 0..count {
-        let start = 4 + i * COMPACT_GAP_ITEM_BYTES;
-        let item = CompactGapItem::decode(&bucket_bytes[start..start + COMPACT_GAP_ITEM_BYTES])?;
-        if !item.leaf.is_live() || item.slot_idx >= next_free_idx {
-            continue;
-        }
-        if item.leaf.lo == *name_key {
-            return Ok(CompactPhase1::Hit(item));
-        }
-        if cmp_digest50(&item.leaf.lo, name_key) == Ordering::Less
-            && cmp_digest50(name_key, &item.leaf.hi) == Ordering::Less
-        {
-            return Ok(CompactPhase1::Miss {
-                slot_idx: item.slot_idx,
-                gap: item.leaf,
-            });
-        }
-    }
-    Err(NamingError::LyingMirror(
-        "compact bucket contained neither key nor covering gap".into(),
-    ))
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use crate::living::{LivingPrincipalRecord, RoutedCapSlot};
+    use crate::living::RoutedCapSlot;
+    use crate::toprf::ToprfCommitteeSetup;
+    use dark_pouw::stream_reinspire::{StreamReject, Q_STREAM};
+
     use crate::{derive_owner_auth_root, gap_bucket_rows, record_rows};
     use dregg_onion::hornet::AffineSurbMode;
     use panzk_passkey::prf_custody::FaceIdPrfCustody;
-    use std::time::Instant;
 
     fn make_test_custody(tag: u8) -> (FaceIdPrfCustody, [u8; 32]) {
         let mut prf = [0u8; 32];
@@ -1055,17 +1262,13 @@ mod tests {
     }
 
     #[test]
-    fn compact_vpir_honest_roundtrip_and_exceeds_6x_matrix_diet_over_legacy_rows() {
+    fn scoped_records_open_only_with_the_committed_sidecars() {
         let scope = tshake32(&[b"TEST/VPIR-COMPACT-DIET"]);
-        // Depth-16 directory (realistic 65,536-slot tree; legacy rows carry 16 * 50 = 800 B Merkle paths
-        // + 2,114 B entry + 1,568 B global KEM padding = 4,483 B vs 340 B = 13.18x diet!).
         let mut dir = ObliviousDirectory::new(scope, 16, 16).unwrap();
 
         let (c1, own1) = make_test_custody(1);
         let (c2, own2) = make_test_custody(2);
-        let reader = dsig_realcrypto::mlkem1024::MlKem1024DecapsKey::keygen_from_seed(
-            &[0x55; 32], &[0x56; 32],
-        );
+        let reader = dsig_realcrypto::mlkem1024::MlKem1024DecapsKey::keygen_from_seed(&[0x55; 32], &[0x56; 32]);
         let rec1 = make_test_naming_record(&c1, 0xA1);
         let rec2 = make_test_naming_record(&c2, 0xB2);
 
@@ -1076,8 +1279,6 @@ mod tests {
         dir.register_scoped_secret(&[0x44; 32], "alice-drop", own1, &rec1, [0x01; 32])
             .unwrap();
 
-        // One `ScopedPublic` entry triggers `+1,568 B` global row padding in legacy `record_rows`,
-        // whereas `CompactRecordHeaderRow` isolates the `1,568 B` KEM ciphertext in `CapabilityBlobStore`!
         let mode_pub = NamingScopeMode::ScopedPublic {
             owner_root: [0x77; 32],
             label: "ops-vault".to_string(),
@@ -1093,286 +1294,263 @@ mod tests {
         .unwrap();
         dir.finalize_epoch(10).unwrap();
 
-        // Measure legacy vs compact row and IntWeight matrix bytes.
-        let legacy_rec_rows = record_rows(&dir);
-        let (legacy_rec_weight, legacy_rec_row_bytes) =
-            encode_rows_to_int_weight("legacy-rec", &legacy_rec_rows).unwrap();
-        let legacy_gap_rows = gap_bucket_rows(dir.gap_tree(), 3).unwrap();
-        let (legacy_gap_weight, legacy_gap_row_bytes) =
-            encode_rows_to_int_weight("legacy-gap", &legacy_gap_rows).unwrap();
-
-        let cfg = BsgsSubringConfig::everyday80();
-        let crs = tshake32(&[b"TEST/VPIR-CRS"]);
-        let t0 = Instant::now();
-        let mirror =
-            VpirCompactMirror::compile_from_directory_for_testing(&dir, cfg, 3, crs).unwrap();
-        let compile_ms = t0.elapsed().as_secs_f64() * 1_000.0;
-
-        assert_eq!(mirror.record_sketch.row_bytes, COMPACT_RECORD_ROW_BYTES);
-        assert!(mirror.record_sketch.soundness_bits() >= 128);
-        assert!(
-            mirror.record_matrix_bytes() * 6 <= legacy_rec_weight.w.len(),
-            "expected >= 6x matrix byte reduction: compact={} B vs legacy={} B",
-            mirror.record_matrix_bytes(),
-            legacy_rec_weight.w.len()
-        );
-        assert!(
-            mirror.gap_matrix_bytes() * 6 <= legacy_gap_weight.w.len(),
-            "expected >= 6x gap matrix reduction: compact={} B vs legacy={} B",
-            mirror.gap_matrix_bytes(),
-            legacy_gap_weight.w.len()
-        );
-
-        let entropy = SeedSource::FixedForBenchmark(b"vpir-honest-client");
-        let mut client = VpirActiveClient::new_for_testing(cfg, crs, &entropy).unwrap();
-        let (pre_gap, pre_rec) = mirror.prestage_client(&client).unwrap();
-
-        let q0 = Instant::now();
-        // 1. Hit on `ScopedSecret`.
-        let out_secret = client
-            .lookup_mode(&mirror, &pre_gap, &pre_rec, &mode_secret, None)
-            .unwrap();
-        let lookup_ms = q0.elapsed().as_secs_f64() * 1_000.0;
-        match out_secret {
-            VpirLookupOutcome::Found { record, .. } => assert_eq!(record, rec1),
-            VpirLookupOutcome::NotFound { .. } => panic!("expected hit on ScopedSecret"),
-        }
-
-        // 2. Hit on `ScopedPublic` (fetching decoupled `1,568 B` ML-KEM-1024 ct from `CapabilityBlobStore`).
-        let reader_dk = reader.to_bytes();
-        let out_pub = client
-            .lookup_mode(&mirror, &pre_gap, &pre_rec, &mode_pub, Some(&reader_dk))
-            .unwrap();
-        match out_pub {
-            VpirLookupOutcome::Found { record, .. } => assert_eq!(record, rec2),
-            VpirLookupOutcome::NotFound { .. } => panic!("expected hit on ScopedPublic"),
-        }
-
-        // 3. Miss on unregistered handle (constant-traffic 2-phase lookup returning enclosing gap).
-        let mode_miss = NamingScopeMode::GlobalHandle {
-            handle: "unregistered-name".to_string(),
+        let ctx = EpochContext {
+            queue_head: KEY_MIN,
+            toprf_key_commit: KEY_MIN,
+            batch_seq: 0,
         };
-        let miss_key = mode_miss.derive_name_key().unwrap();
-        let out_miss = client
-            .lookup_mode(&mirror, &pre_gap, &pre_rec, &mode_miss, None)
+        let s = VpirSnapshot::from_directory(&dir, ctx).unwrap();
+        let state = s.dir_state_commit().unwrap();
+        let (mirror, mut client) = pair(&s);
+        // These ratios cover the first two tables only. Sidecars cost a third scan.
+        let old_records = encode_rows_to_int_weight("records", &record_rows(&dir)).unwrap().0;
+        let buckets = gap_bucket_rows(dir.gap_tree(), bucket_bits(dir.registered_count())).unwrap();
+        let old_gaps = encode_rows_to_int_weight("gaps", &buckets).unwrap().0;
+        assert!(mirror.record_matrix_bytes() * 6 <= old_records.w.len());
+        assert!(mirror.gap_matrix_bytes() * 6 <= old_gaps.w.len());
+        let first = client
+            .lookup_scoped(&mirror, &s.root, &state, &mode_secret, None)
             .unwrap();
-        match out_miss {
-            VpirLookupOutcome::NotFound { enclosing_gap, .. } => {
-                assert_eq!(cmp_digest50(&enclosing_gap.lo, &miss_key), Ordering::Less);
-                assert_eq!(cmp_digest50(&miss_key, &enclosing_gap.hi), Ordering::Less);
-            }
-            VpirLookupOutcome::Found { .. } => panic!("expected GapNonExistence on miss"),
-        }
+        assert!(matches!(first,VpirLookupOutcome::Found {record,..} if record == rec1));
+        let second = client
+            .lookup_scoped(&mirror, &s.root, &state, &mode_pub, Some(&reader.to_bytes()))
+            .unwrap();
+        assert!(matches!(second,VpirLookupOutcome::Found {record,..} if record == rec2));
 
-        // Also verify inline vs spilled `LivingPrincipalRecord` packing into `340 B` `CompactRecordHeaderRow`.
-        let mut store = CapabilityBlobStore::new();
-        let loc = NameLocator::ScopedSecret {
-            salt256: [0x31; 32],
-            path: "cap/inline".to_string(),
-        };
-        let (nk, k_enc) = loc.derive_zero_committee_keys().unwrap();
-        let small_lpr = LivingPrincipalRecord {
+        let mut changed = s.clone();
+        let (header, blob) = changed.entries[1].split_at_mut(COMPACT_RECORD_ROW_BYTES);
+        *blob.last_mut().unwrap() ^= 1;
+        let mut h = CompactRecordHeaderRow::from_bytes(header).unwrap();
+        h.blob_digest = CapabilityBlobStore::compute_digest(blob);
+        header.copy_from_slice(&h.to_bytes());
+        assert_ne!(changed.dir_state_commit().unwrap(), state);
+        assert!(VpirActiveClient::new(&changed, &s.root, &state).is_err());
+    }
+
+    const SCOPE: [u8; 32] = [52; 32];
+
+    fn locator(i: u8) -> NameLocator {
+        NameLocator::ScopedSecret {
+            salt256: [i; 32],
+            path: "desk".into(),
+        }
+    }
+
+    fn record(rich: bool) -> LivingPrincipalRecord {
+        LivingPrincipalRecord {
             record_seq: 1,
-            principal_pin: [0x55; 32],
-            edge_label: Some("Tiny".to_string()),
-            slots: vec![],
-        };
-        let sealed_small = SealedLivingRecord::seal_with_nonce(
-            &k_enc,
-            &scope,
-            &nk,
-            &small_lpr.principal_pin,
-            99,
-            &small_lpr,
-            [0x07; 24],
-        )
-        .unwrap();
-        let hdr_inline = pack_living_record_header_row(
-            1,
-            0,
-            nk,
-            1,
-            99,
-            small_lpr.principal_pin,
-            &sealed_small,
-            &mut store,
-        );
-        assert_eq!(hdr_inline.flags & ROW_FLAG_HAS_BLOB, 0);
-        assert_eq!(store.len(), 0);
-        assert_eq!(
-            open_living_record_from_header_row(&hdr_inline, &store, &k_enc, &scope).unwrap(),
-            small_lpr
-        );
-
-        let rich_lpr = LivingPrincipalRecord {
-            record_seq: 2,
-            principal_pin: [0x55; 32],
-            edge_label: Some("RichMultiSlot".to_string()),
-            slots: vec![
-                RoutedCapSlot::ShieldedPay {
+            principal_pin: [3; 32],
+            edge_label: None,
+            slots: if rich {
+                vec![RoutedCapSlot::ShieldedPay {
                     mlkem1024_ek_digest: [1; 32],
-                    fmd_detect_tag: [2; 32],
-                    pool_home: [3; 32],
-                },
-                RoutedCapSlot::AnonymousGuardianSchedule {
-                    commitment_bytes: [4; 56],
-                },
-            ],
-        };
-        let sealed_rich = SealedLivingRecord::seal_with_nonce(
-            &k_enc,
-            &scope,
-            &nk,
-            &rich_lpr.principal_pin,
-            120,
-            &rich_lpr,
-            [0x08; 24],
-        )
-        .unwrap();
-        let hdr_spilled = pack_living_record_header_row(
-            1,
-            0,
-            nk,
-            2,
-            120,
-            rich_lpr.principal_pin,
-            &sealed_rich,
-            &mut store,
-        );
-        assert_ne!(hdr_spilled.flags & ROW_FLAG_HAS_BLOB, 0);
-        assert_eq!(hdr_spilled.to_bytes().len(), COMPACT_RECORD_ROW_BYTES);
-        assert_eq!(
-            open_living_record_from_header_row(&hdr_spilled, &store, &k_enc, &scope).unwrap(),
-            rich_lpr
-        );
+                    fmd_detect_tag: [5; 32],
+                    pool_home: [8; 32],
+                }]
+            } else {
+                vec![]
+            },
+        }
+    }
 
-        println!(
-            "vpir compact metrics: record_row={}B (legacy={}B, {:.2}x), gap_row={}B (legacy={}B, {:.2}x), compile={:.2}ms, 2phase_lookup={:.2}ms",
-            COMPACT_RECORD_ROW_BYTES,
-            legacy_rec_row_bytes,
-            legacy_rec_row_bytes as f64 / COMPACT_RECORD_ROW_BYTES as f64,
-            mirror.gap_sketch.row_bytes,
-            legacy_gap_row_bytes,
-            legacy_gap_row_bytes as f64 / mirror.gap_sketch.row_bytes as f64,
-            compile_ms,
-            lookup_ms
-        );
+    pub(crate) fn snapshot() -> VpirSnapshot {
+        let entries = [1, 2].map(|i| {
+            let (key, k) = locator(i).derive_zero_committee_keys().unwrap();
+            seal_living_record(&k, &SCOPE, &key, 0, u64::from(i - 1), 7, &record(i == 2), [i; 24]).unwrap()
+        });
+        let ctx = EpochContext {
+            queue_head: KEY_MIN,
+            toprf_key_commit: KEY_MIN,
+            batch_seq: 1,
+        };
+        VpirSnapshot::living(SCOPE, 2, ctx, entries.into()).unwrap()
+    }
+
+    fn pair(s: &VpirSnapshot) -> (VpirCompactMirror, VpirActiveClient) {
+        let cfg = BsgsSubringConfig::insecure_test(128, 16, 4, 4).unwrap();
+        let state =
+            VpirClientVerifierState::setup(s, &s.root, &s.dir_state_commit().unwrap(), &cfg, &SeedSource::OsEntropy)
+                .unwrap();
+        let mirror = VpirCompactMirror::build(s, &state.index, &cfg).unwrap();
+        (
+            mirror,
+            VpirActiveClient {
+                state: Some(state),
+                reads: 0,
+            },
+        )
     }
 
     #[test]
-    fn active_mirror_corrupting_single_targeted_row_caught_pre_decrypt_on_both_target_and_other_row()
-    {
-        let scope = tshake32(&[b"TEST/VPIR-SELECTIVE-FAILURE"]);
-        let mut dir = ObliviousDirectory::new(scope, 8, 16).unwrap();
-        for idx in 1u8..=4 {
-            let (c, own) = make_test_custody(idx);
-            let rec = make_test_naming_record(&c, idx + 0x20);
-            dir.register_scoped_secret(
-                &[idx; 32],
-                &format!("handle-{idx}"),
-                own,
-                &rec,
-                [idx + 0x80; 32],
-            )
-            .unwrap();
+    fn snapshot_roots_and_canonical_rows_before_query() {
+        let s = snapshot();
+        let commit = s.dir_state_commit().unwrap();
+        assert_eq!(s.entries[0].len(), COMPACT_RECORD_ROW_BYTES);
+        assert!(s.entries[1].len() > COMPACT_RECORD_ROW_BYTES);
+        for (row, byte) in [(0, 0), (0, 1), (0, 2), (0, 4), (0, 12), (0, 339), (1, 110), (1, 340)] {
+            let mut bad = s.clone();
+            bad.entries[row][byte] ^= 1;
+            assert!(VpirActiveClient::new(&bad, &s.root, &commit).is_err());
         }
-        dir.finalize_epoch(5).unwrap();
+        let mut changed = s.clone();
+        changed.context.batch_seq += 1;
+        assert!(VpirActiveClient::new(&changed, &s.root, &commit).is_err());
+        for which in 0..2 {
+            let r = &s.root;
+            let forged = DirectoryRoot::of_parts(
+                SCOPE,
+                32,
+                if which == 0 { KEY_MIN } else { r.gap_root },
+                r.next_free_idx,
+                if which == 1 { KEY_MIN } else { r.record_root },
+                r.forced_queue_root,
+                r.epoch,
+                r.current_slot,
+            );
+            let bad = VpirSnapshot {
+                root: forged,
+                ..s.clone()
+            };
+            assert!(VpirActiveClient::new(&bad, &forged, &commit).is_err());
+        }
+        let (mut h, blob) = split_entry(&s.entries[0]).unwrap();
+        let (_, k) = locator(1).derive_zero_committee_keys().unwrap();
+        h.slot_idx += 1;
+        assert_eq!(h.open_living(blob, &k, &SCOPE), Err(NamingError::AeadAuthFailed));
+        let mut gap = vec![0; COMPACT_GAP_ITEM_BYTES];
+        assert!(CompactGapItem::decode(&gap).is_err());
+        gap[8] = 1;
+        assert!(CompactGapItem::decode(&gap).is_err());
+    }
 
-        let cfg = BsgsSubringConfig::everyday80();
-        let crs = tshake32(&[b"TEST/VPIR-ACTIVE-CRS"]);
-        let mirror =
-            VpirCompactMirror::compile_from_directory_for_testing(&dir, cfg, 2, crs).unwrap();
+    #[test]
+    fn one_transcript_shape_and_private_verification_for_every_outcome() {
+        let s = snapshot();
+        let (mirror, mut client) = pair(&s);
+        let commit = s.dir_state_commit().unwrap();
+        let mut shape = None;
+        for i in [3, 1, 2] {
+            let (key, _) = locator(i).derive_zero_committee_keys().unwrap();
+            let state = client.state.as_mut().unwrap();
+            let (q, pending) = state.begin(key).unwrap();
+            let a = mirror.respond(state.ksk(), &q).unwrap();
+            let current = (
+                q.each_ref().map(|q| (q.layer, q.active_rows, q.wire_bytes())),
+                a.each_ref().map(|r| (r.active_rows, r.b_star.len())),
+            );
+            assert_eq!(*shape.get_or_insert(current), current);
+            let got = state.finish(pending, a).unwrap();
+            assert_eq!(matches!(got, Verified::Missing(_)), i == 3);
+        }
+        // Use a fresh test session to exercise the public wrapper too.
+        let (mirror, mut client) = pair(&s);
+        for i in [3, 1, 2] {
+            let got = client
+                .lookup_mode(&mirror, &s.root, &commit, &locator(i), None)
+                .unwrap();
+            match got {
+                VpirLookupOutcome::Living { record: r, .. } => {
+                    assert!(i < 3);
+                    assert_eq!(r, record(i == 2));
+                }
+                VpirLookupOutcome::NotFound { .. } => assert_eq!(i, 3),
+                _ => panic!("wrong record kind"),
+            }
+        }
+        assert_eq!(client.sk_reads(), 9);
+        assert!(client
+            .lookup_mode(&mirror, &s.root, &KEY_MIN, &locator(1), None)
+            .is_err());
+        assert!(client.is_retired());
+    }
 
-        // Active mirror attack: corrupt ONLY targeted row `j_star = 2` in `corrupted_weight`
-        // (leaving row `0`, `1`, `3`, `4` 100% identical to the honest epoch matrix!).
-        let j_star = 2usize;
-        let k_other = 1usize;
-        assert_ne!(j_star, k_other);
+    #[test]
+    fn all_layers_reject_before_their_secret_read_and_retire_the_epoch() {
+        let s = snapshot();
+        let state = s.dir_state_commit().unwrap();
+        let key = locator(2).derive_zero_committee_keys().unwrap().0;
+        for layer in 0..3 {
+            let (mirror, mut client) = pair(&s);
+            let result = client.run(&s.root, &state, |v| {
+                let (q, p) = v.begin(key)?;
+                let mut replies = mirror.respond(v.ksk(), &q)?;
+                replies[layer].b_star[0] = (replies[layer].b_star[0] + 1) % Q_STREAM;
+                v.finish(p, replies)?;
+                panic!("changed reply accepted")
+            });
+            assert_eq!(result, Err(NamingError::PirSketchRejected(StreamReject::Direct)));
+            assert_eq!(client.sk_reads(), layer as u64);
+            assert!(client.is_retired());
+            assert!(client.lookup_mode(&mirror, &s.root, &state, &locator(2), None).is_err());
+        }
+        let (mirror, mut a) = pair(&s);
+        let (_, b) = pair(&s);
+        let first = a.state.as_mut().unwrap();
+        let second = b.state.as_ref().unwrap();
+        let (q, p) = first.begin(key).unwrap();
+        let reply = mirror.respond(first.ksk(), &q).unwrap();
+        assert!(matches!(
+            second.finish(p, reply),
+            Err(NamingError::PirSketchRejected(StreamReject::Shape))
+        ));
+        assert_eq!(second.session.sk_reads(), 0);
+    }
 
-        let mut corrupted_weight = mirror.record_weight.clone();
-        let col_to_flip = 5usize;
-        let idx_cell = j_star * corrupted_weight.n + col_to_flip;
-        corrupted_weight.w[idx_cell] = if corrupted_weight.w[idx_cell] < 60 {
-            corrupted_weight.w[idx_cell] + 1
-        } else {
-            corrupted_weight.w[idx_cell] - 1
+    #[test]
+    fn public_locators_use_the_pinned_committee_for_lookup_and_opening() {
+        let setup = ToprfCommitteeSetup::deal_deterministic(7, 2, 3, &[42; 32]).unwrap();
+        let seats = [&setup.seats[0], &setup.seats[1]];
+        let mut admission = RateTokenAdmission::new(7, [99; 32]);
+        let locators = [
+            NameLocator::GlobalHandle { handle: "alice".into() },
+            NameLocator::WebAttested {
+                origin: "example.org".into(),
+                handle: "alice".into(),
+            },
+        ];
+        let mut entries = Vec::new();
+        for (i, l) in locators.iter().enumerate() {
+            let ticket = admission.issue_ggm_ticket(1, [i as u8 + 3; 32]);
+            let (key, k) = l
+                .derive_keys_with_toprf(&setup.public, &seats, &mut admission, ticket, &[i as u8 + 1; 32])
+                .unwrap();
+            entries.push(
+                seal_living_record(
+                    &k,
+                    &SCOPE,
+                    &key,
+                    l.mode_tag(),
+                    i as u64,
+                    10,
+                    &record(false),
+                    [i as u8; 24],
+                )
+                .unwrap(),
+            );
+        }
+        let ctx = EpochContext {
+            queue_head: KEY_MIN,
+            toprf_key_commit: setup.public.toprf_key_commit,
+            batch_seq: 0,
         };
-
-        // Client A queries the targeted corrupted row `j_star = 2`.
-        let mut client_target = VpirActiveClient::new_for_testing(
-            cfg,
-            crs,
-            &SeedSource::FixedForBenchmark(b"client-queries-j-star"),
-        )
-        .unwrap();
-        let (_, pre_rec_target) = mirror.prestage_client(&client_target).unwrap();
-        assert_eq!(client_target.sk_reads(), 0);
-
-        let res_on_j_star =
-            client_target.query_and_verify_record_header(&mirror.record_sketch, j_star, |q| {
-                mirror
-                    .record_layer
-                    .respond_slice(&corrupted_weight, q, &pre_rec_target)
-                    .map_err(NamingError::from)
-            });
-        assert_eq!(
-            res_on_j_star,
-            Err(NamingError::PirSketchRejected(StreamReject::Direct))
-        );
-        // Decryption key `v` was NEVER touched (`sk_reads == 0`)!
-        assert_eq!(client_target.sk_reads(), 0);
-
-        // Client B queries an UNCORRUPTED row `k_other = 1` (`k_other != j_star`)!
-        // Under passive post-decrypt Merkle PIR, Client B would SUCCEED while Client A ABORTED,
-        // leaking a 1-bit selective-failure oracle. Under active pre-decrypt vPIR, because RLWE
-        // ciphertext coordinate `B_t[j_star]` is non-zero mod `Q_STREAM` regardless of `k_other`,
-        // `verify_vpir_active_response` ALSO catches and rejects the response BEFORE decryption!
-        let mut client_other = VpirActiveClient::new_for_testing(
-            cfg,
-            crs,
-            &SeedSource::FixedForBenchmark(b"client-queries-k-other"),
-        )
-        .unwrap();
-        let (_, pre_rec_other) = mirror.prestage_client(&client_other).unwrap();
-        assert_eq!(client_other.sk_reads(), 0);
-
-        let res_on_k_other =
-            client_other.query_and_verify_record_header(&mirror.record_sketch, k_other, |q| {
-                mirror
-                    .record_layer
-                    .respond_slice(&corrupted_weight, q, &pre_rec_other)
-                    .map_err(NamingError::from)
-            });
-        assert_eq!(
-            res_on_k_other,
-            Err(NamingError::PirSketchRejected(StreamReject::Direct))
-        );
-        assert_eq!(client_other.sk_reads(), 0);
-
-        // Even if the active mirror recompiles a brand-new `BsgsSubringServerLayer` for
-        // `corrupted_weight` and prestages the client's KSK on that tampered layer,
-        // `verify_vpir_active_response` against the pinned `mirror.record_sketch` STILL rejects
-        // BEFORE decryption on BOTH `j_star` and `k_other`!
-        let (recompiled_bad_layer, _) = BsgsSubringServerLayer::setup(
-            &cfg,
-            &crs,
-            EpochPirMirror::LAYER_SLOT_RECORDS,
-            &corrupted_weight,
-        )
-        .unwrap();
-        let pre_recompiled_other = recompiled_bad_layer
-            .prestage_ksk(client_other.session.ksk())
-            .unwrap();
-        let res_recompiled_other =
-            client_other.query_and_verify_record_header(&mirror.record_sketch, k_other, |q| {
-                recompiled_bad_layer
-                    .respond_slice(&corrupted_weight, q, &pre_recompiled_other)
-                    .map_err(NamingError::from)
-            });
-        assert_eq!(
-            res_recompiled_other,
-            Err(NamingError::PirSketchRejected(StreamReject::Direct))
-        );
-        assert_eq!(client_other.sk_reads(), 0);
+        let s = VpirSnapshot::living(SCOPE, 7, ctx, entries).unwrap();
+        let (mirror, mut client) = pair(&s);
+        let state = s.dir_state_commit().unwrap();
+        for (i, l) in locators.iter().enumerate() {
+            let token = admission.issue_ggm_ticket(2, [i as u8 + 5; 32]);
+            let committee = ToprfLookup {
+                params: &setup.public,
+                seats: &seats,
+                admission: &mut admission,
+                token,
+            };
+            let got = client
+                .lookup_mode(&mirror, &s.root, &state, l, Some(committee))
+                .unwrap();
+            assert!(matches!(got,VpirLookupOutcome::Living { slot_idx, .. } if slot_idx == i as u64));
+        }
+        assert!(client
+            .lookup_mode(&mirror, &s.root, &state, &locators[0], None)
+            .is_err());
     }
 }

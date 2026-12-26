@@ -15,7 +15,7 @@ use dsig_realcrypto::{
 use oblivious_naming::{
     EpochPirClient, EpochPirMirror, NamingRecord, NamingScopeMode, ObliviousDirectory, ObliviousLookupResult,
     Solana2Endpoints, pinned_principal,
-    vpir::{VpirActiveClient, VpirCompactMirror, VpirLookupOutcome},
+    vpir::{EpochContext, VpirActiveClient, VpirCompactMirror, VpirLookupOutcome, VpirSnapshot},
 };
 use panzk_passkey::prf_custody::{
     FaceIdPrfCustody, NoteDiscoveryEnvelope, PrfDirectoryEntry, seal_note_discovery_with_fixed_seed_for_testing,
@@ -68,12 +68,14 @@ fn named_eth_and_base_invoices_open_only_the_recipients_notes() {
     assert_eq!(found.record, record);
     let resolved = found.record.payment_address().unwrap();
     assert!(resolved == address);
-    // The compact two-phase reader and the invoice compiler must agree on the same row.
-    let compact = VpirCompactMirror::compile_from_directory_for_testing(&directory, cfg, 3, [19; 32]).unwrap();
-    let mut active = VpirActiveClient::new_for_testing(cfg, [19; 32], &entropy).unwrap();
-    let (pre_gap, pre_record) = compact.prestage_client(&active).unwrap();
+    // The authenticated compact reader and the invoice compiler must agree on the same row.
+    let context = EpochContext { queue_head: [0; 50], toprf_key_commit: [0; 50], batch_seq: 0 };
+    let snapshot = VpirSnapshot::from_directory(&directory, context).unwrap();
+    let state = snapshot.dir_state_commit().unwrap();
+    let compact = VpirCompactMirror::compile(&snapshot).unwrap();
+    let mut active = VpirActiveClient::new(&snapshot, &root, &state).unwrap();
     assert_eq!(
-        active.lookup_mode(&compact, &pre_gap, &pre_record, &mode, Some(&reader_key)).unwrap(),
+        active.lookup_scoped(&compact, &root, &state, &mode, Some(&reader_key)).unwrap(),
         VpirLookupOutcome::Found {
             slot_idx: slot,
             name_key: found.name_key,
@@ -200,12 +202,9 @@ fn resolve_discovery(
     published: &MultiKeyFmdPublicKey,
 ) -> MultiKeyFmdPublicKey {
     use oblivious_naming::{
-        living::{LivingPrincipalRecord, NameLocator, RoutedCapSlot, SealedLivingRecord, ZookoNameResolver},
+        living::{LivingPrincipalRecord, NameLocator, RoutedCapSlot, ZookoNameResolver},
         toprf::{RateTokenAdmission, ToprfCommitteeSetup},
-        vpir::{
-            CapabilityBlobStore, CompactRecordHeaderRow, open_living_record_from_header_row,
-            pack_living_record_header_row,
-        },
+        vpir::{COMPACT_RECORD_ROW_BYTES, CapabilityBlobStore, CompactRecordHeaderRow, seal_living_record},
     };
 
     let locator = NameLocator::GlobalHandle { handle: "alice".into() };
@@ -229,14 +228,14 @@ fn resolve_discovery(
         }],
     };
     let scope = &root.directory_scope;
-    let sealed = SealedLivingRecord::seal_with_nonce(&write_key, scope, &name, &pin, 8, &living, [75; 24]).unwrap();
-    let header = pack_living_record_header_row(1, 2, name, living.record_seq, 8, pin, &sealed, &mut store);
-    let row = CompactRecordHeaderRow::from_bytes(&header.to_bytes()).unwrap();
+    let sealed = seal_living_record(&write_key, scope, &name, 2, 0, 8, &living, [75; 24]).unwrap();
+    let (header, blob) = sealed.split_at(COMPACT_RECORD_ROW_BYTES);
+    let row = CompactRecordHeaderRow::from_bytes(header).unwrap();
     let (requested, read_key) = derive([1, 2], 72);
     assert_eq!(row.name_key, requested);
     let stale = CompactRecordHeaderRow { record_seq: 0, ..row };
-    assert!(open_living_record_from_header_row(&stale, &store, &read_key, scope).is_err());
-    let opened = open_living_record_from_header_row(&row, &store, &read_key, scope).unwrap();
+    assert!(stale.open_living(blob, &read_key, scope).is_err());
+    let opened = row.open_living(blob, &read_key, scope).unwrap();
     let mut resolver = ZookoNameResolver::new();
     resolver.register_directory_record("@alice", opened).unwrap();
     let endpoint = resolver.resolve_hierarchical_slot("@alice/pay", 0).unwrap();

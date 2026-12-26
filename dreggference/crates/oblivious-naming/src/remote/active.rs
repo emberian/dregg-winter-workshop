@@ -1,111 +1,122 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! A compact record table for a separately pinned snapshot. The pin covers the
-//! epoch, committee, index, row digests, blobs, public mask and all verifier
-//! material. It must be obtained independently of the answering mirror.
-//! Fetching the whole index and ciphertext sidecars trades bandwidth for not
-//! requesting a blob by its identifying digest. Only the record query is PIR.
+//! Single-use compact reader. A pinned descriptor carries the complete
+//! encrypted snapshot, never projections or server-made evaluation masks.
+//! The three queries (gap, header, padded sidecar) travel together.
 use super::*;
-use crate::living::MAX_LIVING_RECORD_BYTES;
 use crate::toprf::ToprfPublicParams;
 use crate::vpir::{
-    COMPACT_RECORD_ROW_BYTES, CompactRecordHeaderRow, VPIR_ACTIVE_PROBES, VpirEpochSketch, derive_vpir_fiat_shamir_probes,
-    verify_vpir_active_response,
+    CompactRecordHeaderRow, EpochContext, Pending as ActivePending, Verified, VpirClientVerifierState,
+    VpirCompactMirror, VpirSnapshot, COMPACT_RECORD_ROW_BYTES, ROW_FLAG_LIVING_RECORD,
 };
 
-const MAGIC: &[u8; 8] = b"DRGACT02";
-const MAX_DESCRIPTOR: usize = 64 << 20;
-const LAYER: u64 = EpochPirMirror::LAYER_SLOT_RECORDS;
+const MAGIC: &[u8; 8] = b"DRGACT03";
+pub(super) const MAX_DESCRIPTOR: usize = 64 << 20;
 const BAD: NamingError = NamingError::PirConfig("invalid compact directory");
 
-/// Build a binary snapshot and answer single-use queries against it.
+/// An immutable directory, with no access to the reader's verifier.
 pub struct RecordServer {
-    table: ServedTable,
+    mirror: VpirCompactMirror,
     pub descriptor: Vec<u8>,
 }
 
 impl RecordServer {
-    /// Each entry is a 340-byte header followed by its optional sealed blob.
+    /// Each record is a compact living header followed by its exact sidecar.
     pub fn new(
         scope: [u8; 32],
         epoch: u64,
         params: Option<&ToprfPublicParams>,
         records: &[Vec<u8>],
     ) -> Result<Self, NamingError> {
-        if records.is_empty() || records.len() > MOST_ROWS {
+        if records.len() > MOST_ROWS || params.is_some_and(|p| p.epoch != epoch) {
+            return Err(BAD);
+        }
+        let context = EpochContext {
+            queue_head: [0; 50],
+            toprf_key_commit: params.map_or([0; 50], |p| p.toprf_key_commit),
+            batch_seq: 0,
+        };
+        let snapshot = VpirSnapshot::living(scope, epoch, context, records.to_vec())?;
+        Self::from_snapshot(&snapshot, params)
+    }
+
+    pub fn from_snapshot(snapshot: &VpirSnapshot, params: Option<&ToprfPublicParams>) -> Result<Self, NamingError> {
+        if snapshot.entries.len() > MOST_ROWS {
             return Err(BAD);
         }
         let mut out = MAGIC.to_vec();
-        out.extend(scope);
-        put(&mut out, epoch);
-        if let Some(p) = params {
-            let bytes = p.to_bytes();
-            put(&mut out, bytes.len());
-            out.extend(p.toprf_key_commit);
-            out.extend(bytes);
-        } else {
-            put(&mut out, 0u64);
+        out.extend(snapshot.root.to_bytes());
+        out.extend(snapshot.dir_state_commit()?);
+        out.extend(snapshot.context.queue_head);
+        out.extend(snapshot.context.toprf_key_commit);
+        put(&mut out, snapshot.context.batch_seq);
+        let committee = params.map_or_else(Vec::new, ToprfPublicParams::to_bytes);
+        if check_committee(&committee, &snapshot.context.toprf_key_commit, snapshot.root.epoch).is_none() {
+            return Err(BAD);
         }
-        let mut rows = Vec::new();
-        let mut keys = std::collections::BTreeSet::new();
-        put(&mut out, records.len());
-        for (i, entry) in records.iter().enumerate() {
-            let (row, blob) = entry.split_at_checked(COMPACT_RECORD_ROW_BYTES).ok_or(BAD)?;
-            let header = CompactRecordHeaderRow::from_bytes(row)?;
-            if header.slot_idx != i as u64
-                || header.present != 1
-                || !keys.insert(header.name_key)
-                || blob.len() > MAX_LIVING_RECORD_BYTES + 64
+        put(&mut out, committee.len());
+        out.extend(committee);
+        put(&mut out, snapshot.entries.len());
+        for entry in &snapshot.entries {
+            if CompactRecordHeaderRow::from_bytes(entry.get(..COMPACT_RECORD_ROW_BYTES).ok_or(BAD)?)?.flags
+                & ROW_FLAG_LIVING_RECORD
+                == 0
             {
                 return Err(BAD);
             }
-            rows.push(row.to_vec());
-            out.extend(header.name_key);
-            out.extend(sha256(row));
-            put(&mut out, blob.len());
-            out.extend(blob);
+            put(&mut out, entry.len());
+            out.extend(entry);
             if out.len() > MAX_DESCRIPTOR {
                 return Err(BAD);
             }
         }
-        let table = ServedTable::new(&matrix_of(&scope), LAYER, "vpir-compact-record-headers", &rows)?;
-        let state = tshake50(&[MAGIC, &out]);
-        table.describe(&mut out);
-        let sketch = VpirEpochSketch::build(
-            state,
-            &table.layer,
-            table.mask.clone(),
-            &table.weight,
-            COMPACT_RECORD_ROW_BYTES,
-            VPIR_ACTIVE_PROBES,
-        )?;
-        for (u, c0) in sketch.u_scan.iter().zip(&sketch.c0_adjoint) {
-            out.extend(pack_bits(u, STREAM_Q_BITS));
-            for poly in c0 {
-                out.extend(pack_bits(poly, STREAM_Q_BITS));
-            }
-        }
-        if out.len() > MAX_DESCRIPTOR {
-            return Err(BAD);
-        }
-        Ok(Self { table, descriptor: out })
+        Ok(Self {
+            mirror: VpirCompactMirror::compile(snapshot)?,
+            descriptor: out,
+        })
     }
 
     pub fn answer(&self, bytes: &[u8]) -> Result<Vec<u8>, NamingError> {
-        let (key, query) = bytes.split_at_checked(KEY_BYTES).ok_or(BAD)?;
+        let (key, body) = bytes.split_at_checked(KEY_BYTES).ok_or(BAD)?;
         let key = ReaderKey::from_bytes(key).ok_or(BAD)?;
-        let k = self.table.layer.public.k;
-        let words = unpack_bits(query, STREAM_Q_BITS, k).filter(|v| v.iter().all(|&x| x < Q_STREAM)).ok_or(BAD)?;
-        let q = BsgsSubringBatchQuery {
-            layer: LAYER,
-            k,
-            active_rows: 1,
-            row_offset: 0,
-            b_packed: words.into_iter().map(|x| if x > Q_STREAM / 2 { x as i64 - Q_STREAM as i64 } else { x as i64 }).collect(),
+        let mut r = Bytes(body);
+        let mut read = |p: BsgsSubringLayerParams| -> Result<_, NamingError> {
+            let w = words(&mut r, p.k).ok_or(BAD)?;
+            Ok(BsgsSubringBatchQuery {
+                layer: p.layer,
+                k: p.k,
+                active_rows: 1,
+                row_offset: 0,
+                b_packed: w
+                    .into_iter()
+                    .map(|x| {
+                        if x > Q_STREAM / 2 {
+                            x as i64 - Q_STREAM as i64
+                        } else {
+                            x as i64
+                        }
+                    })
+                    .collect(),
+            })
         };
-        let masks = self.table.layer.prestage_ksk(&key.0)?;
-        let answer = self.table.layer.respond_slice(&self.table.weight, &q, &masks)?;
-        Ok(pack_bits(&answer.b_star, STREAM_Q_BITS))
+        let [g, h, b] = self.mirror.params();
+        let queries = [read(g)?, read(h)?, read(b)?];
+        if !r.0.is_empty() {
+            return Err(BAD);
+        }
+        let mut out = Vec::new();
+        for response in self.mirror.respond(&key.0, &queries)? {
+            out.extend(pack_bits(&response.b_star, STREAM_Q_BITS));
+        }
+        Ok(out)
     }
+}
+
+fn check_committee(bytes: &[u8], pin: &Digest50, epoch: u64) -> Option<Option<ToprfPublicParams>> {
+    if bytes.is_empty() {
+        return (*pin == [0; 50]).then_some(None);
+    }
+    let params = ToprfPublicParams::from_pinned_bytes(bytes, pin)?;
+    (params.epoch == epoch).then_some(Some(params))
 }
 
 fn words(r: &mut Bytes<'_>, n: usize) -> Option<Vec<u64>> {
@@ -116,122 +127,156 @@ fn words(r: &mut Bytes<'_>, n: usize) -> Option<Vec<u64>> {
 pub struct Records {
     pub epoch: u64,
     pub committee: Option<ToprfPublicParams>,
-    index: BTreeMap<Digest50, (usize, [u8; 32], Vec<u8>)>,
-    sketch: VpirEpochSketch,
+    snapshot: VpirSnapshot,
+    state: Digest50,
 }
 
 impl Records {
+    /// The browser's independently supplied SHA-256 pin authenticates both
+    /// roots, the directory account commitment and the exact committee.
     pub fn read(b: &[u8], pin: &[u8; 32], scope: &[u8; 32]) -> Option<Self> {
         if b.len() > MAX_DESCRIPTOR || sha256(b) != *pin {
             return None;
         }
+        Self::parse(b, scope, None)
+    }
+
+    fn parse(b: &[u8], scope: &[u8; 32], trusted: Option<(&DirectoryRoot, &Digest50)>) -> Option<Self> {
         let mut r = Bytes(b);
-        if r.take(8)? != MAGIC || r.take(32)? != scope {
+        if r.take(8)? != MAGIC {
             return None;
         }
-        let epoch = r.u64()?;
-        let len = usize::try_from(r.u64()?).ok()?;
-        let committee = if len == 0 {
-            None
-        } else {
-            let key = r.fixed()?;
-            Some(ToprfPublicParams::from_pinned_bytes(r.take(len)?, &key)?)
+        let root = DirectoryRoot::from_bytes(r.take(DirectoryRoot::BYTES)?)?;
+        if root.directory_scope != *scope {
+            return None;
+        }
+        let state = r.fixed()?;
+        if trusted.is_some_and(|(t, s)| root != *t || state != *s) {
+            return None;
+        }
+        let context = EpochContext {
+            queue_head: r.fixed()?,
+            toprf_key_commit: r.fixed()?,
+            batch_seq: r.u64()?,
         };
-        let k = usize::try_from(r.u64()?).ok()?;
-        if !(1..=MOST_ROWS).contains(&k) {
+        let len = usize::try_from(r.u64()?).ok()?;
+        let committee = check_committee(r.take(len)?, &context.toprf_key_commit, root.epoch)?;
+        let n = usize::try_from(r.u64()?).ok()?;
+        if n > MOST_ROWS || n as u64 + 1 != root.next_free_idx || n > r.0.len() / COMPACT_RECORD_ROW_BYTES {
             return None;
         }
-        let mut index = BTreeMap::new();
-        for i in 0..k {
-            let key = r.fixed()?;
-            let digest = r.fixed()?;
-            let n = usize::try_from(r.u64()?).ok()?;
-            if n > MAX_LIVING_RECORD_BYTES + 64 || index.insert(key, (i, digest, r.take(n)?.to_vec())).is_some() {
+        let mut entries = Vec::with_capacity(n);
+        for _ in 0..n {
+            let size = usize::try_from(r.u64()?).ok()?;
+            let entry = r.take(size)?;
+            let header = CompactRecordHeaderRow::from_bytes(entry.get(..COMPACT_RECORD_ROW_BYTES)?).ok()?;
+            if header.flags & ROW_FLAG_LIVING_RECORD == 0 {
                 return None;
             }
+            entries.push(entry.to_vec());
         }
-        let state = tshake50(&[MAGIC, &b[..b.len() - r.0.len()]]);
-        let table = Table::read(&mut r, &matrix_of(scope), LAYER)?;
-        let p = table.params;
-        if table.row_bytes != COMPACT_RECORD_ROW_BYTES || p.k != k {
+        let snapshot = VpirSnapshot { root, context, entries };
+        if !r.0.is_empty() || snapshot.dir_state_commit().ok()? != state {
             return None;
         }
-        let rho = derive_vpir_fiat_shamir_probes(&state, &p.seed, &p.digest(), p.n_cols, VPIR_ACTIVE_PROBES);
-        let mut u_scan = Vec::new();
-        let mut c0_adjoint = Vec::new();
-        for _ in 0..VPIR_ACTIVE_PROBES {
-            u_scan.push(words(&mut r, p.k)?);
-            let mut c0 = Vec::new();
-            for _ in 0..CONFIG.num_ksk_polys() {
-                c0.push(words(&mut r, CONFIG.n)?);
-            }
-            c0_adjoint.push(c0);
-        }
-        r.0.is_empty().then_some(Self {
-            epoch,
+        Some(Self {
+            epoch: root.epoch,
             committee,
-            index,
-            sketch: VpirEpochSketch {
-                dir_state_commit: state,
-                layer_params: p,
-                public_mask: table.mask,
-                row_bytes: table.row_bytes,
-                rho,
-                u_scan,
-                c0_adjoint,
-            },
+            snapshot,
+            state,
         })
     }
 
-    /// Always ask once with a fresh session, including on a miss.
-    pub fn ask(mut self, key: &Digest50, random: &[u8; 32]) -> Result<(Vec<u8>, Asked), NamingError> {
-        let p = &self.sketch.layer_params;
-        let session = BsgsSubringSession::new(&CONFIG, &p.seed, &SeedSource::Drawn(random))?;
-        let expected = self.index.remove(key);
-        let mut x = vec![0i8; p.k];
-        x[expected.as_ref().map_or(0, |e| e.0)] = 1;
-        let (query, pending) = session.query_slice(p, &x, 0, 1)?;
-        let mut out = session.ksk().to_bytes(&CONFIG);
-        let residues: Vec<_> = query.b_packed.iter().map(|v| v.rem_euclid(Q_STREAM as i64) as u64).collect();
-        out.extend(pack_bits(&residues, STREAM_Q_BITS));
-        Ok((out, Asked { session, query, pending, sketch: self.sketch, expected }))
+    /// A ledger reader with both authenticated values needs no descriptor hash.
+    pub fn read_pinned(b: &[u8], trusted_root: &DirectoryRoot, trusted_dir_state_commit: &Digest50) -> Option<Self> {
+        if b.len() > MAX_DESCRIPTOR {
+            return None;
+        }
+        Self::parse(
+            b,
+            &trusted_root.directory_scope,
+            Some((trusted_root, trusted_dir_state_commit)),
+        )
+    }
+
+    pub fn ask(self, key: &Digest50, random: &[u8; 32]) -> Result<(Vec<u8>, Asked), NamingError> {
+        let mut state = VpirClientVerifierState::new(&self.snapshot, &self.snapshot.root, &self.state, random)?;
+        let (queries, pending) = state.begin(*key)?;
+        let mut out = state.ksk().to_bytes(&CONFIG);
+        for query in queries {
+            let residues: Vec<_> = query
+                .b_packed
+                .iter()
+                .map(|v| v.rem_euclid(Q_STREAM as i64) as u64)
+                .collect();
+            out.extend(pack_bits(&residues, STREAM_Q_BITS));
+        }
+        Ok((out, Asked { state, pending }))
     }
 }
 
 pub struct Asked {
-    session: BsgsSubringSession,
-    query: BsgsSubringBatchQuery,
-    pending: BsgsSubringPending,
-    sketch: VpirEpochSketch,
-    expected: Option<(usize, [u8; 32], Vec<u8>)>,
+    state: VpirClientVerifierState,
+    pending: ActivePending,
 }
 
 impl Asked {
-    /// Consume the pending query on every outcome. Verify public ciphertexts
-    /// before the only decryption and check the independently pinned row hash.
+    /// Even a framing error consumes the session and drops every sketch.
     pub fn finish(self, b: &[u8]) -> Result<Option<Vec<u8>>, NamingError> {
-        let p = &self.sketch.layer_params;
         let mut r = Bytes(b);
-        let response = BsgsSubringResponse {
-            row_offset: 0,
-            active_rows: 1,
-            n_cols: p.n_cols,
-            b_star: words(&mut r, p.n_cols).ok_or(BAD)?,
+        let mut read = |p: BsgsSubringLayerParams| -> Result<_, NamingError> {
+            Ok(BsgsSubringResponse {
+                row_offset: 0,
+                active_rows: 1,
+                n_cols: p.n_cols,
+                b_star: words(&mut r, p.n_cols).ok_or(BAD)?,
+            })
         };
+        let [g, h, b] = self.state.params();
+        let replies = [read(g)?, read(h)?, read(b)?];
         if !r.0.is_empty() {
             return Err(BAD);
         }
-        verify_vpir_active_response(&self.sketch, self.session.ksk(), &self.query, &response)?;
-        let clear = self
-            .session
-            .decrypt_unchecked_slice(self.pending, p, &response, &self.sketch.public_mask)
-            .map_err(NamingError::PirSketchRejected)?;
-        let mut row = decode_pir_row_bytes(&clear, COMPACT_RECORD_ROW_BYTES)?;
-        let Some((i, digest, blob)) = self.expected else { return Ok(None) };
-        if sha256(&row) != digest || CompactRecordHeaderRow::from_bytes(&row)?.slot_idx != i as u64 {
-            return Err(NamingError::LyingMirror("wrong compact record".into()));
+        match self.state.finish(self.pending, replies)? {
+            Verified::Missing(_) => Ok(None),
+            Verified::Row(h, blob) => {
+                let mut row = h.to_bytes();
+                row.extend(blob);
+                Ok(Some(row))
+            }
         }
-        row.extend(blob);
-        Ok(Some(row))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn active_codec_checks_roots_and_all_three_reply_frames() {
+        let snapshot = crate::vpir::tests::snapshot();
+        let root = &snapshot.root;
+        let commit = snapshot.dir_state_commit().unwrap();
+        let server = RecordServer::from_snapshot(&snapshot, None).unwrap();
+        let bytes = &server.descriptor;
+        assert!(Records::read(bytes, &[0; 32], &root.directory_scope).is_none());
+        assert!(Records::read_pinned(bytes, root, &[0; 50]).is_none());
+        let mut changed = bytes.clone();
+        *changed.last_mut().unwrap() ^= 1;
+        assert!(Records::read_pinned(&changed, root, &commit).is_none());
+        let mut sizes = None;
+        for i in 0..3 {
+            let records = Records::read_pinned(bytes, root, &commit).unwrap();
+            let expected = snapshot.entries.get(i);
+            let key = expected.map_or([88; 50], |e| e[12..62].try_into().unwrap());
+            let (wire, pending) = records.ask(&key, &[i as u8 + 1; 32]).unwrap();
+            let reply = server.answer(&wire).unwrap();
+            assert_eq!(
+                *sizes.get_or_insert((wire.len(), reply.len())),
+                (wire.len(), reply.len())
+            );
+            assert_eq!(pending.finish(&reply).unwrap().as_ref(), expected);
+            assert!(server.answer(&wire[..wire.len() - 1]).is_err());
+        }
     }
 }

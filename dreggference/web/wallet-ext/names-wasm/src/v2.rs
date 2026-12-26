@@ -5,13 +5,10 @@
 use super::{Answer, bytes};
 use oblivious_naming::{
     ledger,
-    living::{LivingPrincipalRecord, MAX_LIVING_RECORD_BYTES, NameLocator, RoutedCapSlot, SealedLivingRecord},
+    living::{LivingPrincipalRecord, NameLocator, RoutedCapSlot},
     remote::active::{Asked, Records},
     toprf::{RateToken, ToprfBlindState, ToprfClient, ToprfPublicParams, ToprfSeatShare},
-    vpir::{
-        COMPACT_RECORD_ROW_BYTES, CapabilityBlobStore, CompactRecordHeaderRow, ROW_FLAG_HAS_BLOB, ROW_FLAG_LIVING_RECORD,
-        open_living_record_from_header_row, pack_living_record_header_row,
-    },
+    vpir::{COMPACT_RECORD_ROW_BYTES, CompactRecordHeaderRow, seal_living_record},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -35,7 +32,9 @@ impl Locator {
             Self::ScopedSecret { salt, path } => {
                 NameLocator::ScopedSecret { salt256: bytes("salt", &Zeroizing::new(salt))?, path }
             }
-            Self::ScopedPublic { owner, path } => NameLocator::ScopedPublic { owner_root: bytes("owner", &owner)?, path },
+            Self::ScopedPublic { owner, path } => {
+                NameLocator::ScopedPublic { owner_root: bytes("owner", &owner)?, path }
+            }
             Self::GlobalHandle { handle } => NameLocator::GlobalHandle { handle },
             Self::WebAttested { origin, handle } => NameLocator::WebAttested { origin, handle },
         };
@@ -140,8 +139,8 @@ impl Reader {
                         None => self.records.as_mut().and_then(|r| r.committee.take()),
                     }
                     .ok_or("A pinned committee is required.")?;
-                    let token =
-                        hex::decode(Zeroizing::new(token.ok_or("A rate ticket is required.")?).as_bytes()).map_err(|_| BAD)?;
+                    let token = hex::decode(Zeroizing::new(token.ok_or("A rate ticket is required.")?).as_bytes())
+                        .map_err(|_| BAD)?;
                     let token = RateToken::from_bytes(&Zeroizing::new(token)).ok_or(BAD)?;
                     let (domain, input) = loc.toprf_scope_and_input().map_err(|_| BAD)?;
                     let random = Zeroizing::new(bytes("randomness", &Zeroizing::new(random))?);
@@ -162,7 +161,9 @@ impl Reader {
                 }
             }
             Call::Unblind => {
-                let Step::Blind(target, params, blind) = *self.step.take().ok_or(ORDER)? else { return Err(ORDER.into()) };
+                let Step::Blind(target, params, blind) = *self.step.take().ok_or(ORDER)? else {
+                    return Err(ORDER.into());
+                };
                 let shares = ToprfSeatShare::read_shares(blob).ok_or(BAD)?;
                 let quorum: Vec<_> = shares.iter().map(|s| s.seat_id).collect();
                 let mut keys = ToprfClient::unblind(&params, &blind, &quorum, &shares).map_err(|_| BAD)?;
@@ -194,31 +195,17 @@ impl Reader {
                 if expiry < ready.target.epoch {
                     return Err(BAD.into());
                 }
-                let sealed = SealedLivingRecord::seal_with_nonce(
+                let out = seal_living_record(
                     &ready.key,
                     &ready.target.scope,
                     &ready.name_key,
-                    &record.principal_pin,
+                    ready.target.mode,
+                    slot.parse().map_err(|_| BAD)?,
                     expiry,
                     &record,
                     bytes("nonce", &nonce)?,
                 )
                 .map_err(|_| BAD)?;
-                let mut store = CapabilityBlobStore::new();
-                let row = pack_living_record_header_row(
-                    slot.parse().map_err(|_| BAD)?,
-                    ready.target.mode,
-                    ready.name_key,
-                    record.record_seq,
-                    expiry,
-                    record.principal_pin,
-                    &sealed,
-                    &mut store,
-                );
-                let mut out = row.to_bytes();
-                if row.flags & ROW_FLAG_HAS_BLOB != 0 {
-                    out.extend(sealed.ciphertext);
-                }
                 Ok(status("sealed", out))
             }
             Call::Open => {
@@ -245,28 +232,7 @@ impl Ready {
         {
             return Err(BAD.into());
         }
-        let mut store = CapabilityBlobStore::new();
-        if h.flags == ROW_FLAG_LIVING_RECORD {
-            let len = u32::from_le_bytes(h.inline_aead_ct[..4].try_into().unwrap()) as usize;
-            if !blob.is_empty()
-                || h.blob_digest != [0; 32]
-                || !matches!(len, 64 | 128)
-                || h.inline_aead_ct[4 + len..].iter().any(|&b| b != 0)
-            {
-                return Err(BAD.into());
-            }
-        } else if h.flags != (ROW_FLAG_LIVING_RECORD | ROW_FLAG_HAS_BLOB)
-            || blob.len() <= 128
-            || blob.len() > MAX_LIVING_RECORD_BYTES + 64
-            || h.inline_aead_ct.iter().any(|&b| b != 0)
-            || store.put(blob.to_vec()) != h.blob_digest
-        {
-            return Err(BAD.into());
-        }
-        let rec = open_living_record_from_header_row(&h, &store, &self.key, &t.scope).map_err(|_| BAD)?;
-        if rec.principal_pin != h.owner_principal_commit {
-            return Err(BAD.into());
-        }
+        let rec = h.open_living(blob, &self.key, &t.scope).map_err(|_| BAD)?;
         let slots: Vec<_> = rec.slots.iter().map(|s| s.route_key()).collect();
         let endpoint = t.route.as_deref().map(|route| select(&rec, route)).transpose()?;
         Ok((

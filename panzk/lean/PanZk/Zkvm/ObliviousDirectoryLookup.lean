@@ -22,7 +22,7 @@ The Rust prototypes are `oblivious_naming::{toprf, vpir, living}`; nothing here 
      by eight seats name the key exactly; by four seats they leave five candidates.
 2. **The record is fetched by `vPIR`** and the response is checked before it is decrypted.
    - `vpirPreDecryptVerify_completeness`: `wᵀ (M · q) ≡ (wᵀ M) · q (mod q)`, so an honest response passes.
-   - `vpir_freivalds_unique_bad_challenge`: one probe coordinate at most hides a wrong response coordinate.
+   - `vpir_secret_probe_exact` and `vpir_deviation_accepted_iff` count acceptance for every fixed nonzero deviation.
    - `vpir_active_mirror_zero_selective_failure`: the accept bit is a function of the query ciphertext, so a mirror
      learns from it no more than from the ciphertext.
    - `tooth_post_decrypt_merkle_check_leaks_selective_failure_bit`: checking after decryption tells the mirror
@@ -464,7 +464,7 @@ def vecMatModQ (q : Nat) (w : List Nat) (M : List (List Nat)) (numCols : Nat) : 
   (List.range numCols).map fun j =>
     dotModQ q w (M.map fun row => row.getD j 0)
 
-/-- Public epoch sketch committed from `(dirStateCommit, crs)`: holds modulus `q`, challenge `w`,
+/-- Client-private epoch sketch for an authenticated matrix. It holds modulus `q`, secret probe `w`,
 and precomputed authenticated row-combination `s = wᵀ M mod q`. -/
 structure VpirEpochSketch where
   q : Nat
@@ -484,7 +484,7 @@ def buildVpirEpochSketch (q : Nat) (probeW : List Nat) (M : List (List Nat)) (nu
     sketchS := vecMatModQ q probeW M numCols }
 
 /-- **Pre-Decrypt Ring-Linear Verification (`vpirPreDecryptVerify`):**
-Checks `wᵀ r ≡ s · q_ct (mod q)` taking **ONLY public ciphertext inputs** `(sketch, queryCt, respCt)`
+Checks `wᵀ r ≡ s · q_ct (mod q)` on public ciphertexts using the private sketch
 — completely independent of `clientSk` and `targetIdx`! -/
 def vpirPreDecryptVerify (sketch : VpirEpochSketch) (queryCt respCt : List Nat) : Bool :=
   (queryCt.length == sketch.numCols) &&
@@ -645,15 +645,193 @@ theorem vpir_freivalds_unique_bad_challenge {q delta invDelta rest target w₁ w
     · exact cancelLe hle hw₂ (hEq₁.trans hEq₂.symm)
     · exact (cancelLe (by omega) hw₁ (hEq₂.trans hEq₁.symm)).symm
 
-/-- **Pillar III Zero Selective-Failure Theorem (`vpir_active_mirror_zero_selective_failure`):**
-Because `vpirPreDecryptVerify sketch q (advMirror q)` depends **only** on `(sketch, q, advMirror q)`
-and never reads `clientSk` or `targetIdx`:
-1. Under any `ε`-IND-CPA query encryption family `encQuery : Nat → Dist n (List Nat)`
-   (`∀ P, natAbsDiff ((encQuery idx₀).mass P) ((encQuery idx₁).mass P) ≤ ε`), ANY active malicious
-   mirror `advMirror : List Nat → List Nat` achieves **at most `ε` selective-failure advantage**
-   between `idx₀` and `idx₁` (zero amplification!);
-2. Under exact ideal query hiding (`ε = 0`), acceptance/abort probability on `idx₀` and `idx₁` is
-   **identically equal** (`0` selective-failure bits leaked!). -/
+/-! ### Counting independent, private projection challenges
+
+Fix the public transcript, including the mirror's response, before sampling
+the independent verifier coins. A vector of length R has exactly q^R equally
+likely outcomes. We count outcomes directly, so probability statements use
+cross multiplication and involve no rounding. -/
+
+open Dsig.Prelude.CountingGame (qsum qsum_const qsum_succ)
+open Dsig.Prelude.ProbabilisticRelationalHoare (qsum_mul_left qsum_perm)
+
+/-- Sum a weight over the Cartesian power of the field. Each coordinate
+ranges over Fin q once, including the zero vector in the sample space. -/
+def vpirProbeMass (q : Nat) : Nat → (List Nat → Nat) → Nat
+  | 0, f => f []
+  | n + 1, f => vpirProbeMass q n (fun tail => qsum q (fun x => f (x.val :: tail)))
+
+theorem vpirProbeMass_one (q n : Nat) :
+    vpirProbeMass q n (fun _ => 1) = q ^ n := by
+  suffices h : ∀ c, vpirProbeMass q n (fun _ => c) = q ^ n * c by
+    simpa using h 1
+  induction n with
+  | zero => intro c; simp [vpirProbeMass]
+  | succ n ih =>
+    intro c
+    simp only [vpirProbeMass, qsum_const, ih, Nat.pow_succ, Nat.mul_assoc]
+
+theorem vpirProbeMass_mul (q c n : Nat) (f : List Nat → Nat) :
+    vpirProbeMass q n (fun r => c * f r) = c * vpirProbeMass q n f := by
+  induction n generalizing f with
+  | zero => rfl
+  | succ n ih =>
+    simp only [vpirProbeMass, qsum_mul_left]
+    exact ih _
+
+theorem vpir_affine_zero_count {q a b : Nat} (hq : 0 < q)
+    (inv : (a * b) % q = 1 % q) (rest : Nat) :
+    qsum q (fun x => if (x.val * a + rest) % q = 0 then 1 else 0) = 1 := by
+  let shift : Fin q → Fin q := fun x => ⟨(x.val * a + rest) % q, Nat.mod_lt _ hq⟩
+  have inj : Function.Injective shift := by
+    intro x y h
+    have e : (x.val * a + rest) % q = (y.val * a + rest) % q := congrArg Fin.val h
+    exact Fin.ext (vpir_freivalds_unique_bad_challenge (rest := rest)
+      (target := y.val * a + rest) hq inv x.isLt y.isLt e rfl)
+  have zero : ∀ n, qsum (n+1) (fun i => if i.val = 0 then 1 else 0) = 1 := by
+    intro n
+    induction n with
+    | zero => rfl
+    | succ n ih =>
+      rw [qsum_succ]
+      change qsum (n + 1) (fun i => if i.val = 0 then 1 else 0) +
+        (if n + 1 = 0 then 1 else 0) = 1
+      rw [ih]
+      rfl
+  refine (qsum_perm q (fun i => if i.val = 0 then 1 else 0) shift inj).trans ?_
+  cases q with
+  | zero => omega
+  | succ n => exact zero n
+
+theorem vpir_dot_lt (q : Nat) (hq : 0 < q) (r d : List Nat) : dotModQ q r d < q := by
+  cases r <;> cases d <;> simp only [dotModQ]
+  all_goals first | exact hq | exact Nat.mod_lt _ hq
+
+/-- For any nonzero deviation fixed independently of the probe, exactly
+one in q probes satisfies the erroneous relation. The field hypothesis
+is the inverse law on canonical nonzero residues. -/
+theorem vpir_secret_probe_exact {q : Nat} (hq : 1 < q)
+    (field : ∀ a : Nat, 0 < a → a < q → ∃ b, (a * b) % q = 1 % q)
+    (d : List Nat) (canonical : ∀ a ∈ d, a < q) (nonzero : ∃ a ∈ d, a ≠ 0) :
+    q * vpirProbeMass q d.length (fun r => if dotModQ q r d = 0 then 1 else 0) =
+      q ^ d.length := by
+  have pos : 0 < q := by omega
+  induction d with
+  | nil => simp at nonzero
+  | cons a ds ih =>
+    simp only [List.length_cons, vpirProbeMass, dotModQ]
+    by_cases ha : a = 0
+    · subst a
+      have nz : ∃ x ∈ ds, x ≠ 0 := by
+        obtain ⟨x, hx, hn⟩ := nonzero
+        exact ⟨x, (List.mem_cons.mp hx).resolve_left hn, hn⟩
+      have h := ih (fun x hx => canonical x (List.mem_cons_of_mem _ hx)) nz
+      simp only [Nat.mul_zero, Nat.zero_add, Nat.mod_eq_of_lt (vpir_dot_lt q pos _ _),
+        qsum_const, vpirProbeMass_mul, h, Nat.pow_succ]
+      exact Nat.mul_comm _ _
+    · obtain ⟨b, inv⟩ := field a (by omega) (canonical a List.mem_cons_self)
+      have counts : (fun tail : List Nat => qsum q (fun x =>
+          if (x.val * a + dotModQ q tail ds) % q = 0 then 1 else 0)) = (fun _ => 1) := by
+        funext tail
+        exact vpir_affine_zero_count pos inv (dotModQ q tail ds)
+      refine (congrArg (fun f => q * vpirProbeMass q ds.length f) counts).trans ?_
+      rw [vpirProbeMass_one, Nat.pow_succ]
+      exact Nat.mul_comm _ _
+
+/-- The event counted above is exactly acceptance by the model verifier
+when the mirror adds d to the correct answer, component by component. -/
+theorem vpir_deviation_accepted_iff {q cols : Nat} (hq : 0 < q)
+    (M : List (List Nat)) (query d r : List Nat) (hr : r.length = M.length)
+    (hd : d.length = M.length) (rows : ∀ row ∈ M, row.length = cols)
+    (width : query.length = cols) :
+    vpirPreDecryptVerify (buildVpirEpochSketch q r M cols) query
+      (List.zipWith (fun a b => (a + b) % q) (matVecModQ q M query) d) = true ↔
+      dotModQ q r d = 0 := by
+  have len : (matVecModQ q M query).length = d.length := by simp [matVecModQ, hd]
+  have honest : dotModQ q r (matVecModQ q M query) =
+      dotModQ q (vecMatModQ q r M cols) query := dotModQ_matVec_assoc q hq query r M hr rows
+  simp only [vpirPreDecryptVerify, buildVpirEpochSketch, width, List.length_zipWith,
+    len, hd, Nat.min_self, beq_self_eq_true, Bool.true_and, beq_iff_eq,
+    dotModQ_add_right q hq r _ _ len, ← honest]
+  let x := dotModQ q r (matVecModQ q M query)
+  let y := dotModQ q r d
+  have hx : x < q := vpir_dot_lt q hq _ _
+  have hy : y < q := vpir_dot_lt q hq _ _
+  change (x + y) % q = x ↔ y = 0
+  constructor
+  · intro e
+    by_cases h : x + y < q
+    · rw [Nat.mod_eq_of_lt h] at e
+      omega
+    · rw [Nat.mod_eq_sub_mod (by omega : q ≤ x + y), Nat.mod_eq_of_lt (by omega : x + y - q < q)] at e
+      omega
+  · intro e
+    rw [e, Nat.add_zero, Nat.mod_eq_of_lt hx]
+
+/-- Independent repetitions are a Cartesian product of the accepting
+sets. The exact ratio after tau repetitions is 1 / q^tau. -/
+theorem vpir_secret_probes_exact {q : Nat} (hq : 1 < q)
+    (field : ∀ a : Nat, 0 < a → a < q → ∃ b, (a * b) % q = 1 % q)
+    (d : List Nat) (canonical : ∀ a ∈ d, a < q) (nonzero : ∃ a ∈ d, a ≠ 0) (tau : Nat) :
+    q ^ tau * (vpirProbeMass q d.length (fun r => if dotModQ q r d = 0 then 1 else 0)) ^ tau =
+      (q ^ d.length) ^ tau := by
+  rw [← Nat.mul_pow, vpir_secret_probe_exact hq field d canonical nonzero]
+
+/-- Three probes reach 174 bits when the field has at least 2^58 elements. -/
+theorem vpir_three_probes_174 {q : Nat} (hq : 2 ^ 58 ≤ q) :
+    2 ^ 174 ≤ q ^ 3 := by
+  exact Nat.pow_le_pow_left hq 3
+
+/-- Q_STREAM is smaller. Three probes give strictly between 173 and 174
+bits. Four meet the target even with three tables and 2^40 lookups
+at the requested 134-bit lifetime bound. -/
+theorem vpir_stream_bounds :
+    let q : Nat := 288230373735792641
+    2 ^ 173 < q ^ 3 ∧ q ^ 3 < 2 ^ 174 ∧
+    2 ^ 174 < q ^ 4 ∧ 3 * 2 ^ 40 * 2 ^ 134 < q ^ 4 := by
+  decide
+
+theorem vpirProbeMass_congr (q n : Nat) (f g : List Nat → Nat)
+    (h : ∀ r, r.length = n → f r = g r) :
+    vpirProbeMass q n f = vpirProbeMass q n g := by
+  induction n generalizing f g with
+  | zero => exact h [] rfl
+  | succ n ih =>
+    simp only [vpirProbeMass]
+    apply ih
+    intro tail len
+    apply Dsig.Prelude.CountingGame.qsum_congr
+    intro x
+    exact h _ (by simp [len])
+
+/-- A mirror may choose its additive error from the entire public query.
+The probe stays inside the counting experiment. For a wrong response the
+model verifier accepts exactly one in q challenges. -/
+theorem vpir_secret_verifier_exact {q cols : Nat} (hq : 1 < q)
+    (field : ∀ a : Nat, 0 < a → a < q → ∃ b, (a * b) % q = 1 % q)
+    (M : List (List Nat)) (query : List Nat) (deviation : List Nat → List Nat)
+    (rows : ∀ row ∈ M, row.length = cols) (width : query.length = cols)
+    (len : (deviation query).length = M.length)
+    (canonical : ∀ a ∈ deviation query, a < q)
+    (nonzero : ∃ a ∈ deviation query, a ≠ 0) :
+    let reply := List.zipWith (fun a b => (a + b) % q) (matVecModQ q M query) (deviation query)
+    q * vpirProbeMass q M.length (fun r =>
+      if vpirPreDecryptVerify (buildVpirEpochSketch q r M cols) query reply then 1 else 0) =
+      q ^ M.length := by
+  intro reply
+  have mass := vpir_secret_probe_exact hq field (deviation query) canonical nonzero
+  rw [len] at mass
+  refine Eq.trans ?_ mass
+  apply congrArg (q * ·)
+  apply vpirProbeMass_congr
+  intro r hr
+  have e : vpirPreDecryptVerify (buildVpirEpochSketch q r M cols) query reply = true ↔
+      dotModQ q r (deviation query) = 0 :=
+    vpir_deviation_accepted_iff (by omega : 0 < q) M query (deviation query) r hr len rows width
+  simp only [e]
+
+/-- Postprocessing query distributions by a fixed acceptance predicate
+preserves their statistical bound. This concerns the acceptance bit alone. -/
 theorem vpir_active_mirror_zero_selective_failure {n : Nat}
     (sketch : VpirEpochSketch)
     (encQuery : Nat → Dist n (List Nat))
@@ -889,6 +1067,17 @@ end PanZk.Zkvm.ObliviousDirectoryLookup
   PanZk.Zkvm.ObliviousDirectoryLookup.tooth_naive_shamir_lwr_codeword_decodes_in_one_release
   PanZk.Zkvm.ObliviousDirectoryLookup.vpirPreDecryptVerify_completeness
   PanZk.Zkvm.ObliviousDirectoryLookup.vpir_freivalds_unique_bad_challenge
+  PanZk.Zkvm.ObliviousDirectoryLookup.vpirProbeMass_one
+  PanZk.Zkvm.ObliviousDirectoryLookup.vpirProbeMass_mul
+  PanZk.Zkvm.ObliviousDirectoryLookup.vpir_affine_zero_count
+  PanZk.Zkvm.ObliviousDirectoryLookup.vpir_dot_lt
+  PanZk.Zkvm.ObliviousDirectoryLookup.vpir_secret_probe_exact
+  PanZk.Zkvm.ObliviousDirectoryLookup.vpir_deviation_accepted_iff
+  PanZk.Zkvm.ObliviousDirectoryLookup.vpir_secret_probes_exact
+  PanZk.Zkvm.ObliviousDirectoryLookup.vpir_three_probes_174
+  PanZk.Zkvm.ObliviousDirectoryLookup.vpir_stream_bounds
+  PanZk.Zkvm.ObliviousDirectoryLookup.vpirProbeMass_congr
+  PanZk.Zkvm.ObliviousDirectoryLookup.vpir_secret_verifier_exact
   PanZk.Zkvm.ObliviousDirectoryLookup.vpir_active_mirror_zero_selective_failure
   PanZk.Zkvm.ObliviousDirectoryLookup.tooth_post_decrypt_merkle_check_leaks_selective_failure_bit
   PanZk.Zkvm.ObliviousDirectoryLookup.local_petname_immune_to_directory_rename
