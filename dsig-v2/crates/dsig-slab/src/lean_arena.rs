@@ -35,6 +35,12 @@ const EQ_BITS: u64 = 12;
 const EQ_TABLE_AFTER: u8 = 3;
 const NONE: u32 = u32::MAX;
 
+/// The place `i` names in a list: past every list when it does not fit an address (`wasm32`'s are 32
+/// bits), so a word the compiled code computes never names the entry its low bits do.
+pub(crate) fn at(i: u64) -> usize {
+    usize::try_from(i).unwrap_or(usize::MAX)
+}
+
 /// The values of one evaluation: the point (handles `0 .. coords`), zero and one, then every
 /// value the compiled code makes; its scratch list of handles; and the statement's words.
 #[derive(Default)]
@@ -113,7 +119,7 @@ impl<E: ChallengeField> Arena<E> {
 
     /// The value of handle `h`; a handle that names no value fails the evaluation.
     fn get(&mut self, h: u64) -> E {
-        match self.vals.get(h as usize) {
+        match self.vals.get(at(h)) {
             Some(&e) => e,
             None => {
                 self.failed = true;
@@ -123,7 +129,7 @@ impl<E: ChallengeField> Arena<E> {
     }
 
     fn coord_value(&self, i: u64) -> E {
-        if (i as usize) < self.coords { self.vals[i as usize] } else { E::ZERO }
+        if at(i) < self.coords { self.vals[at(i)] } else { E::ZERO }
     }
 
     /// `prod_{u < n} (bit u of i ? x_{b+u} : 1 + x_{b+u})`, coordinates past the point reading
@@ -250,7 +256,7 @@ impl<E: ChallengeField> Arena<E> {
         if h == self.zero() {
             return 1;
         }
-        match self.vals.get(h as usize) {
+        match self.vals.get(at(h)) {
             Some(&v) => u8::from(v == E::ZERO),
             None => {
                 self.failed = true;
@@ -271,7 +277,7 @@ impl<E: ChallengeField> Arena<E> {
 
     /// The operation `coord`.
     pub(crate) fn op_coord(&self, i: u64) -> u64 {
-        if (i as usize) < self.coords { i } else { self.zero() }
+        if at(i) < self.coords { i } else { self.zero() }
     }
 
     /// The operation `eq`.
@@ -289,7 +295,7 @@ impl<E: ChallengeField> Arena<E> {
         {
             self.counts.word += 1;
         }
-        self.words.get(i as usize).copied().unwrap_or(0)
+        self.words.get(at(i)).copied().unwrap_or(0)
     }
 
     /// The operation `push`.
@@ -298,7 +304,7 @@ impl<E: ChallengeField> Arena<E> {
         {
             self.counts.push += 1;
         }
-        if t != self.scratch.len() as u64 || (h as usize) >= self.vals.len() {
+        if t != self.scratch.len() as u64 || at(h) >= self.vals.len() {
             self.failed = true;
             return self.scratch.len() as u64;
         }

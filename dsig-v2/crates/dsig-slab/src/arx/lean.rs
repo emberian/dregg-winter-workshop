@@ -150,12 +150,12 @@ impl ArxCo<'_> {
             Receivers::Rust => Arena::new_native(a, t, LABELS, &sent),
             Receivers::Lean => Arena::new(a, t, LABELS, &sent, &words),
         };
-        let tk = receive_raw(&mut arena, &words, 0, 0) as usize;
+        let tk = receive_raw(&mut arena, &words, 0, 0);
         let tail = vars + positions + per * parts;
-        if arena.failed() || !arena.all_received() || tk != arena.scratch().len() || tk < tail {
+        if arena.failed() || !arena.all_received() || tk != arena.scratch().len() as u64 || arena.scratch().len() < tail {
             return Err(ArxError::Refused);
         }
-        let hs: Vec<u64> = arena.scratch()[tk - tail..].to_vec();
+        let hs: Vec<u64> = arena.scratch()[arena.scratch().len() - tail..].to_vec();
         let point: Vec<BinExt> = hs[..vars].iter().map(|&h| arena.public(h)).collect();
         let rho: Vec<BinExt> = hs[vars..vars + positions].iter().map(|&h| arena.public(h)).collect();
         let values: Vec<A::V> = hs[vars + positions..].iter().map(|&h| arena.carried(h)).collect();

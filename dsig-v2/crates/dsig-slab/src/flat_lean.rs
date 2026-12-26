@@ -57,6 +57,7 @@ use crate::hidden::{Algebra, HiddenShape, Plain, Recorder};
 use crate::intmul::MulField;
 use crate::intmul_lean::{Arena, Labels, Store};
 use crate::layout::{Layout, SegId};
+use crate::lean_arena::at;
 use crate::native::wiring::WiringKey;
 use crate::slab::Claim;
 use crate::word_ops::SplitRows;
@@ -314,7 +315,10 @@ impl<'p, E: MulField> Mode<'p, E> for Plain {
 impl<'p, E: MulField> Mode<'p, E> for Recorder<'p, E> {
     fn for_run(run: &FlatRun<'p, Self, E>, base: u64, sends: u64, prods: u64) -> Option<Self> {
         let shape = HiddenShape { sends: usize::try_from(sends).ok()?, products: usize::try_from(prods).ok()? };
-        Some(Recorder::verifier(usize::try_from(base).ok()?, shape, run.hid.products))
+        let base = usize::try_from(base).ok()?;
+        // The block's slots, `base .. base + shape.slots()`, are all named.
+        shape.products.checked_mul(3)?.checked_add(shape.sends)?.checked_add(base)?;
+        Some(Recorder::verifier(base, shape, run.hid.products))
     }
 
     fn seal(self, by: Receivers, run: &FlatRun<'p, Self, E>, tx: &mut BinTranscript) -> Option<Vec<SparseQuery<E>>> {
@@ -333,6 +337,7 @@ impl<'p, E: MulField> Mode<'p, E> for Recorder<'p, E> {
         base: usize,
         tx: &mut BinTranscript,
     ) -> Option<(Claim<E>, Option<SparseQuery<E>>)> {
+        base.checked_add(sent.len())?;
         let points: Vec<&[E]> = claims.iter().map(|(z, _)| z.as_slice()).collect();
         let values = claims.iter().map(|(_, v)| v.clone()).collect();
         let mut alg = Padded::<E>::new(base);
@@ -537,7 +542,7 @@ impl<'p, E: MulField, A: Mode<'p, E>> Flat<'p, A, E> {
 
 impl<'p, E: MulField, A: Mode<'p, E>> FlatOps for Flat<'p, A, E> {
     fn word(&self, i: u64) -> u64 {
-        self.words.get(i as usize).copied().unwrap_or(0)
+        self.words.get(at(i)).copied().unwrap_or(0)
     }
 
     fn absorb_word(&mut self, w: u64) {
@@ -554,7 +559,7 @@ impl<'p, E: MulField, A: Mode<'p, E>> FlatOps for Flat<'p, A, E> {
             return;
         }
         let Flat { receivers, runs, tx, store, out, drawn, failed, log, last, .. } = self;
-        let Some(run) = runs.get(k as usize).filter(|r| r.kind as u64 == kind) else {
+        let Some(run) = runs.get(at(k)).filter(|r| r.kind as u64 == kind) else {
             *failed = true;
             return;
         };
@@ -595,7 +600,7 @@ impl<'p, E: MulField, A: Mode<'p, E>> FlatOps for Flat<'p, A, E> {
             return;
         }
         // The claims count their outputs from the list's end, which holds up to a million entries.
-        let read = run.claims.iter().map(|c| c.j as usize + 1).max().unwrap_or(0);
+        let read = run.claims.iter().map(|c| at(c.j).saturating_add(1)).max().unwrap_or(0);
         let hs = arena.scratch()[arena.scratch().len().saturating_sub(read)..].to_vec();
         *out = hs.into_iter().map(|h| arena.carried(h)).collect();
         *drawn = arena.point().to_vec();
@@ -613,7 +618,7 @@ impl<'p, E: MulField, A: Mode<'p, E>> FlatOps for Flat<'p, A, E> {
             };
             log.push(ReceiverRun { kind, a, b, words: words.into_owned(), received: run.sent.clone(), drawn: drawn.clone() });
         }
-        *last = Some((k as usize, alg));
+        *last = Some((at(k), alg));
     }
 
     fn seal(&mut self) {
@@ -627,7 +632,7 @@ impl<'p, E: MulField, A: Mode<'p, E>> FlatOps for Flat<'p, A, E> {
     }
 
     fn claim(&mut self, j: u64, b: u64, n: u64, b2: u64, n2: u64, sel: u64, m: u64) {
-        let value = (self.out.len() as u64).checked_sub(j + 1).map(|i| self.out[i as usize].clone());
+        let value = self.out.iter().rev().nth(at(j)).cloned();
         let point = match (&value, self.range(b, n), self.range(b2, n2), m <= 64) {
             (Some(_), Some(x), Some(y), true) => {
                 let bits = (0..m).map(|u| if (sel >> u) & 1 == 1 { E::ONE } else { E::ZERO });
@@ -753,4 +758,83 @@ unsafe extern "C" fn fl_fold(cx: u64, t: u64, slots: u64) -> u64 {
 unsafe extern "C" fn fl_fail(cx: u64, t: u64) -> u64 {
     unsafe { flat(cx) }.fail();
     t
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dsig_binfield::GF2_64;
+
+    const M: u64 = u64::MAX;
+
+    fn el(x: u64) -> BinExt {
+        BinExt::from_gf64(GF2_64(x))
+    }
+
+    /// `f` on an evaluation after a run that left the outputs `[11, 12]` and drew `[21, 22, 23]`:
+    /// its value, the claims and whether the evaluation failed.
+    fn run(f: &dyn Fn(u64) -> u64) -> (u64, Vec<(Vec<BinExt>, BinExt)>, bool) {
+        let mut flat = Flat::<Plain, BinExt> {
+            receivers: Receivers::Lean,
+            words: vec![5],
+            runs: Vec::new(),
+            ending: Ending::Direct,
+            tx: BinTranscript::from_aligned_state([0; 25]),
+            failed: false,
+            last: None,
+            store: Store::default(),
+            out: vec![el(11), el(12)],
+            drawn: vec![el(21), el(22), el(23)],
+            claims: Vec::new(),
+            reduced: None,
+            queries: Vec::new(),
+            bank: None,
+            log: None,
+        };
+        let v = {
+            let mut ops: &mut dyn FlatOps = &mut flat;
+            f(&mut ops as *mut &mut dyn FlatOps as usize as u64)
+        };
+        (v, flat.claims, flat.failed)
+    }
+
+    /// `fl_claim` reads the output, the draws and the selector bits its descriptor names, and a
+    /// descriptor that names anything else, at any word, fails the evaluation and does not panic.
+    #[test]
+    fn a_claim_past_the_runs_outputs_or_draws_fails_the_evaluation() {
+        let claim = |j, b, n, b2, n2, sel, m| run(&|cx| unsafe { fl_claim(cx, 0, j, b, n, b2, n2, sel, m) });
+        let (_, claims, failed) = claim(1, 3, 2, 1, 1, 2, 2);
+        assert!(!failed);
+        assert_eq!(claims, vec![(vec![el(21), el(22), el(23), BinExt::ZERO, BinExt::ONE], el(11))]);
+        for (what, (_, claims, failed)) in [
+            ("output 2 of 2", claim(2, 1, 1, 0, 0, 0, 0)),
+            ("output 2^64 - 1", claim(M, 1, 1, 0, 0, 0, 0)),
+            ("draws from before the first", claim(0, 4, 1, 0, 0, 0, 0)),
+            ("draws past the last", claim(0, 2, 3, 0, 0, 0, 0)),
+            ("2^64 - 1 draws", claim(0, 3, M, 0, 0, 0, 0)),
+            ("second range past the last", claim(0, 1, 1, 1, M, 0, 0)),
+            ("second range from 2^64 - 1", claim(0, 1, 1, M, 1, 0, 0)),
+            ("65 selector bits", claim(0, 1, 1, 0, 0, 0, 65)),
+        ] {
+            assert!(failed && claims.is_empty(), "{what}");
+        }
+    }
+
+    /// The other operations outside their terms.
+    #[test]
+    fn operations_outside_their_terms_fail_the_evaluation() {
+        assert_eq!(run(&|cx| unsafe { fl_word(cx, 0) }), (5, vec![], false));
+        assert_eq!(run(&|cx| unsafe { fl_word(cx, 1) | fl_word(cx, M) }), (0, vec![], false));
+        let fails: [(&str, &dyn Fn(u64) -> u64); 6] = [
+            ("no such run", &|cx| unsafe { fl_run(cx, 0, M, 0, 0, 0, 0, 0, 0) }),
+            ("a product check with no run", &|cx| unsafe { fl_seal(cx, 0) }),
+            ("a claim batch at the direct ending", &|cx| unsafe { fl_batch(cx, 0) }),
+            ("a hiding batch at the direct ending", &|cx| unsafe { fl_hbatch(cx, 0, M) }),
+            ("a bank fold at the direct ending", &|cx| unsafe { fl_fold(cx, 0, M) }),
+            ("fail", &|cx| unsafe { fl_fail(cx, 0) }),
+        ];
+        for (what, f) in fails {
+            assert!(run(f).2, "{what}");
+        }
+    }
 }

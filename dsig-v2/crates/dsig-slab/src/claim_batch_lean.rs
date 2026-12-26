@@ -97,7 +97,7 @@ pub(crate) fn receive<E: MulField, A: Algebra<E>>(
     deferred: Option<&[E]>,
     sent: &[E],
 ) -> Option<Received<A::V, E>> {
-    let (n, nc) = (*words.get(1)? as usize, *words.get(2)? as usize);
+    let (n, nc) = (usize::try_from(*words.get(1)?).ok()?, usize::try_from(*words.get(2)?).ok()?);
     let k = points.len();
     if values.len() != k || points.iter().any(|z| z.len() != n) || deferred.is_some_and(|d| d.len() != k) {
         return None;
@@ -114,7 +114,7 @@ pub(crate) fn receive<E: MulField, A: Algebra<E>>(
     // SAFETY: as in `words_ok`.
     let t = call(&mut arena, |cx| unsafe { cb_receive(cx, t0, k as u64, u64::from(deferred.is_some())) });
     let start = k * n + 1;
-    if arena.failed() || !arena.all_received() || t != arena.scratch().len() as u64 || t < t0 + 2 || arena.point().len() != start + nc {
+    if arena.failed() || !arena.all_received() || t != arena.scratch().len() as u64 || t < t0 + 2 || arena.point().len().checked_sub(start) != Some(nc) {
         return None;
     }
     let point = arena.point()[start..].to_vec();

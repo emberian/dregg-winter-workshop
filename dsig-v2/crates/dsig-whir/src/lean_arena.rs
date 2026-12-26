@@ -30,7 +30,7 @@
 //!   (`Ext5::mul_base` by `Fp::new(a)`) make the handle of the value they compute; `is_zero(h)` is
 //!   `1` for the zero element; `fmul(a, b)` and `finv(a)` are the base field's product and
 //!   inverse (zero at zero) of `Fp::new` of their words, as canonical words;
-//! * `fail(t, c)` refuses the evaluation with the class `c` (the first one stays);
+//! * `fail(t, c)` refuses the evaluation with the class `c` (the first one stays; `0` as `1`);
 //! * `leaf0(k, b, n)` is [`WhirHash::leaf0`] of round `0`'s base values `b .. b + n` (with the
 //!   commitment's nonce, salt `k` and mask value `k` when statement word 1 is `1`),
 //!   `leaf_ext(t, b, n)` [`WhirHash::leaf_ext`] of the values of scratch entries `b .. b + n`,
@@ -85,6 +85,12 @@ const CLASS_CAPACITY: u64 = 7;
 /// challenges and `β` (with a mask claim), the folded value of every fiber.
 pub(crate) type Round0<'a> = &'a mut dyn FnMut(&[usize], &[Ext5], Option<Ext5>) -> Result<Vec<Ext5>, WhirError>;
 
+/// The place `i` names in a list: past every list when it does not fit an address (`wasm32`'s are 32
+/// bits), so a word the compiled code computes never names the entry its low bits do.
+fn at(i: u64) -> usize {
+    usize::try_from(i).unwrap_or(usize::MAX)
+}
+
 /// What of an evaluation depends on the hash mode: the proof, the roots and the digests made.
 trait Opened {
     fn pext(&self, k: u64, r: u64, i: u64) -> Option<Ext5>;
@@ -132,13 +138,13 @@ impl<H: WhirHash> Opened for OpenedIn<'_, H> {
 
     fn pword(&self, k: u64, r: u64, i: u64) -> u64 {
         let p = self.proof;
-        let round = p.rounds.get(r as usize);
+        let round = p.rounds.get(at(r));
         match (k, i) {
             (0, 0) => p.ood.len() as u64,
             (0, 1) => p.rounds.len() as u64,
             (0, 2) => p.final_poly.len() as u64,
             (0, 3) => p.pow_nonces.len() as u64,
-            (1, _) => p.pow_nonces.get(r as usize).copied().unwrap_or(0),
+            (1, _) => p.pow_nonces.get(at(r)).copied().unwrap_or(0),
             (2, _) => round.map_or(0, |rp| match i {
                 0 => rp.sumcheck.len() as u64,
                 1 => rp.mask_claim.is_some() as u64,
@@ -174,29 +180,29 @@ impl<H: WhirHash> Opened for OpenedIn<'_, H> {
     }
 
     fn node(&mut self, a: u64, b: u64) -> Option<u64> {
-        let d = H::node(self.digs.get(a as usize)?, self.digs.get(b as usize)?);
+        let d = H::node(self.digs.get(at(a))?, self.digs.get(at(b))?);
         Some(self.make(d))
     }
 
     fn sib(&mut self, r: u64, j: u64) -> Option<u64> {
-        let d = *self.proof.rounds.get(r as usize)?.opening.siblings.get(j as usize)?;
+        let d = *self.proof.rounds.get(at(r))?.opening.siblings.get(at(j))?;
         Some(self.make(d))
     }
 
     fn root(&mut self, r: u64) -> Option<u64> {
         let d = match r {
             0 => self.root0,
-            _ => self.proof.rounds.get(r as usize - 1)?.next_root?,
+            _ => self.proof.rounds.get(at(r - 1))?.next_root?,
         };
         Some(self.make(d))
     }
 
     fn dig_eq(&self, a: u64, b: u64) -> Option<bool> {
-        Some(self.digs.get(a as usize)? == self.digs.get(b as usize)?)
+        Some(self.digs.get(at(a))? == self.digs.get(at(b))?)
     }
 
     fn next_root_bytes(&self, r: u64) -> Option<&[u8]> {
-        Some(self.proof.rounds.get(r as usize)?.next_root.as_ref()?.as_ref())
+        Some(self.proof.rounds.get(at(r))?.next_root.as_ref()?.as_ref())
     }
 }
 
@@ -246,9 +252,11 @@ impl<'a> Arena<'a> {
         if self.class != 0 { DEAD } else { self.scratch.len() as u64 | (self.scratch_w.len() as u64) << 32 }
     }
 
+    /// Refuse the evaluation with `class`, the first one staying; `0` is no class and refuses as
+    /// `1` (`WhirCModel.failM`).
     fn refuse(&mut self, class: u64) -> u64 {
         if self.class == 0 {
-            self.class = class;
+            self.class = class.max(1);
         }
         DEAD
     }
@@ -266,7 +274,7 @@ impl<'a> Arena<'a> {
     }
 
     fn value(&mut self, h: u64) -> Ext5 {
-        match self.vals.get(h as usize) {
+        match self.vals.get(at(h)) {
             Some(&v) => v,
             None => {
                 self.failed = true;
@@ -293,7 +301,7 @@ impl<'a> Arena<'a> {
         if !self.current(t) {
             return DEAD;
         }
-        if h as usize >= self.vals.len() {
+        if at(h) >= self.vals.len() {
             self.failed = true;
             return DEAD;
         }
@@ -352,7 +360,7 @@ impl<'a> Arena<'a> {
         if !self.current(t) {
             return DEAD;
         }
-        match LABELS.get(l as usize) {
+        match LABELS.get(at(l)) {
             Some(label) => self.t.absorb_words(label, &self.msg),
             None => self.failed = true,
         }
@@ -407,13 +415,17 @@ impl<'a> Arena<'a> {
         let zk = self.words.get(1) == Some(&1);
         let ends = (
             qb.checked_add(nq).filter(|&e| e <= self.scratch_w.len() as u64),
-            cb.checked_add(k + zk as u64).filter(|&e| e <= self.scratch.len() as u64),
+            k.checked_add(zk as u64).and_then(|c| cb.checked_add(c)).filter(|&e| e <= self.scratch.len() as u64),
         );
         let (Some(qe), Some(ce)) = ends else {
             self.failed = true;
             return DEAD;
         };
-        let queries: Vec<usize> = self.scratch_w[qb as usize..qe as usize].iter().map(|&q| q as usize).collect();
+        let queries: Result<Vec<usize>, _> = self.scratch_w[qb as usize..qe as usize].iter().map(|&q| usize::try_from(q)).collect();
+        let Ok(queries) = queries else {
+            self.failed = true;
+            return DEAD;
+        };
         let handles: Vec<u64> = self.scratch[cb as usize..ce as usize].to_vec();
         let coins: Vec<Ext5> = handles.into_iter().map(|h| self.value(h)).collect();
         let (r, beta) = if zk { (&coins[..k as usize], Some(coins[k as usize])) } else { (&coins[..], None) };
@@ -464,7 +476,7 @@ unsafe extern "C" fn wh_one(_cx: u64) -> u64 {
 #[unsafe(no_mangle)]
 unsafe extern "C" fn wh_word(cx: u64, i: u64) -> u64 {
     let a = unsafe { arena(cx) };
-    a.words.get(i as usize).copied().unwrap_or(0)
+    a.words.get(at(i)).copied().unwrap_or(0)
 }
 
 #[unsafe(no_mangle)]
@@ -472,7 +484,7 @@ unsafe extern "C" fn wh_claim(cx: u64, k: u64, i: u64) -> u64 {
     let a = unsafe { arena(cx) };
     match k {
         0 => a.claims.len() as u64,
-        1 => a.claims.get(i as usize).map_or(0, |(z, _)| z.len() as u64),
+        1 => a.claims.get(at(i)).map_or(0, |(z, _)| z.len() as u64),
         _ => 0,
     }
 }
@@ -480,14 +492,14 @@ unsafe extern "C" fn wh_claim(cx: u64, k: u64, i: u64) -> u64 {
 #[unsafe(no_mangle)]
 unsafe extern "C" fn wh_cpt(cx: u64, i: u64, j: u64) -> u64 {
     let a = unsafe { arena(cx) };
-    let v = a.claims.get(i as usize).and_then(|(z, _)| z.get(j as usize)).copied();
+    let v = a.claims.get(at(i)).and_then(|(z, _)| z.get(at(j))).copied();
     a.opt(v)
 }
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn wh_cval(cx: u64, i: u64) -> u64 {
     let a = unsafe { arena(cx) };
-    let v = a.claims.get(i as usize).map(|(_, v)| *v);
+    let v = a.claims.get(at(i)).map(|(_, v)| *v);
     a.opt(v)
 }
 
@@ -930,6 +942,72 @@ mod tests {
             classes.insert(class(&rust));
         }
         classes
+    }
+
+    /// Each operation, called as the compiled code calls it but outside its terms, marks the
+    /// evaluation failed or reads the zero `WhirCModel` reads there; none panics, which across
+    /// `extern "C"` would abort the process.
+    #[test]
+    fn operations_outside_their_terms_fail_the_evaluation() {
+        const M: u64 = u64::MAX;
+        let c = case::<TurboShake400, _>(planned(8, false, 0), 1, 0, 3, &transcript);
+        let words = statement_words::<TurboShake400>(&c.params.schedule, false, false, false);
+        // `f` on a fresh evaluation whose lists hold one entry each: its value, and the arena's class and failure.
+        let run = |words: &[u64], f: &dyn Fn(u64, u64) -> u64| {
+            let mut opened = OpenedIn { proof: &c.proof, root0: c.commitment.root, nonce: None, digs: vec![TurboShake400::zero()] };
+            let mut t = transcript();
+            let mut a = Arena::new(words, &c.claims, &mut opened, &mut t, None);
+            let tk = a.push(0, ONE_H);
+            let tk = a.push_d(tk, 5, 0);
+            let v = a.call(|cx| f(cx, tk));
+            (v, a.class, a.failed, a.token())
+        };
+        // A refusal with class 0 refuses, as `WhirCModel.failM` has it, with class 1.
+        assert_eq!(run(&words, &|cx, t| unsafe { wh_fail(cx, t, 0) }), (DEAD, 1, false, DEAD));
+        assert_eq!(run(&words, &|cx, t| unsafe { wh_fail(cx, wh_fail(cx, t, 4), 0) }), (DEAD, 4, false, DEAD));
+
+        let zero: [(&str, &dyn Fn(u64, u64) -> u64); 7] = [
+            ("word", &|cx, _| unsafe { wh_word(cx, M) }),
+            ("claim", &|cx, _| unsafe { wh_claim(cx, 1, M) | wh_claim(cx, M, 0) }),
+            ("cpt", &|cx, _| unsafe { wh_cpt(cx, M, 0) | wh_cpt(cx, 0, M) }),
+            ("cval", &|cx, _| unsafe { wh_cval(cx, M) }),
+            ("pext", &|cx, _| (0..8).fold(0, |acc, k| acc | unsafe { wh_pext(cx, k, 0, M) | wh_pext(cx, k.max(2), M, 0) })),
+            ("pword", &|cx, _| (0..4).fold(0, |acc, k| acc | unsafe { wh_pword(cx, k.max(1), M, 0) | wh_pword(cx, 2, 0, M) })),
+            ("finv", &|cx, _| unsafe { wh_finv(cx, 0) | wh_finv(cx, dsig_field::fp::P) }),
+        ];
+        for (name, f) in zero {
+            let (v, class, failed, _) = run(&words, f);
+            assert_eq!((v, class, failed), (0, 0, false), "{name}");
+        }
+
+        let mut zk = words.clone();
+        (zk[1], zk[9]) = (1, M);
+        let fails: [(&str, &[u64], &dyn Fn(u64, u64) -> u64); 20] = [
+            ("push, stale token", &words, &|cx, _| unsafe { wh_push(cx, 0, ONE_H) }),
+            ("push, no value", &words, &|cx, t| unsafe { wh_push(cx, t, M) }),
+            ("push_w, stale token", &words, &|cx, _| unsafe { wh_push_w(cx, 0, 1) }),
+            ("get, at the token", &words, &|cx, t| unsafe { wh_get(cx, t, 1) }),
+            ("get, a token past the list", &words, &|cx, t| unsafe { wh_get(cx, t + 1, 0) }),
+            ("get_w, at the token", &words, &|cx, t| unsafe { wh_get_w(cx, t, 1) }),
+            ("get_d, a token past the list", &words, &|cx, t| unsafe { wh_get_d(cx, t + (1 << 32), 0) }),
+            ("mul, no value", &words, &|cx, _| unsafe { wh_mul(cx, M, ONE_H) }),
+            ("absorb, no label", &words, &|cx, t| unsafe { wh_absorb(cx, t, LABELS.len() as u64) }),
+            ("absorb_root, no round", &words, &|cx, t| unsafe { wh_absorb_root(cx, t, M) }),
+            ("draw_ext, stale token", &words, &|cx, _| unsafe { wh_draw_ext(cx, 0) }),
+            ("leaf0, values past the opening", &words, &|cx, _| unsafe { wh_leaf0(cx, 0, M, 2) }),
+            ("leaf0, count past the opening", &words, &|cx, _| unsafe { wh_leaf0(cx, 0, 0, M) }),
+            ("leaf_ext, past the token", &words, &|cx, t| unsafe { wh_leaf_ext(cx, t, 1, M) }),
+            ("node, no digest", &words, &|cx, _| unsafe { wh_node(cx, 0, M) }),
+            ("sib, none", &words, &|cx, _| unsafe { wh_sib(cx, 0, M) }),
+            ("root, no round", &words, &|cx, _| unsafe { wh_root(cx, M) }),
+            ("dig_eq, no digest", &words, &|cx, _| unsafe { wh_dig_eq(cx, M, 0) }),
+            ("round0, no check", &words, &|cx, t| unsafe { wh_round0(cx, t, 0, 1, 0) }),
+            ("round0, challenges past the list", &zk, &|cx, t| unsafe { wh_round0(cx, t, 0, 1, 0) }),
+        ];
+        for (name, words, f) in fails {
+            let (_, class, failed, _) = run(words, f);
+            assert!(failed && class == 0, "{name}");
+        }
     }
 
     #[test]

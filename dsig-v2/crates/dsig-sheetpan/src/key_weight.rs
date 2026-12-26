@@ -406,8 +406,8 @@ unsafe extern "C" fn sp_gf(cx: u64, w: u64) -> u64 {
 #[unsafe(no_mangle)]
 unsafe extern "C" fn sp_ext(cx: u64, o: u64) -> u64 {
     let c = unsafe { self::cx(cx) };
-    let o = o as usize;
-    let v = E(core::array::from_fn(|j| GF2_64(c.words.get(o + j).copied().unwrap_or(0))));
+    let word = |i: u64| usize::try_from(i).ok().and_then(|i| c.words.get(i)).copied().unwrap_or(0);
+    let v = E(core::array::from_fn(|j| GF2_64(word(o.wrapping_add(j as u64)))));
     c.arena.push(v)
 }
 #[unsafe(no_mangle)]
@@ -423,7 +423,7 @@ unsafe extern "C" fn sp_ypow(cx: u64, f: u64, k: u64) -> u64 {
 #[unsafe(no_mangle)]
 unsafe extern "C" fn sp_coord(cx: u64, i: u64) -> u64 {
     let r = unsafe { arena(cx) };
-    if (i as usize) < r.coords { i } else { zero(r) }
+    if i < r.coords as u64 { i } else { zero(r) }
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn sp_eq(cx: u64, b: u64, n: u64, i: u64) -> u64 {
@@ -467,7 +467,7 @@ unsafe extern "C" fn sp_kept_tilde_run(cx: u64, f: u64, b: u64, n: u64) -> u64 {
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn sp_word(cx: u64, i: u64) -> u64 {
-    unsafe { self::cx(cx) }.words.get(i as usize).copied().unwrap_or(0)
+    unsafe { self::cx(cx) }.words.get(usize::try_from(i).unwrap_or(usize::MAX)).copied().unwrap_or(0)
 }
 
 /// The ladders after the query coordinates: alpha (8), transcript (the key's width), squeeze

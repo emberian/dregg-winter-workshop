@@ -44,6 +44,7 @@ use dsig_binfield::{BinExt, BinTranscript, ChallengeField};
 use crate::flat_lean::Receivers;
 use crate::hidden::{Algebra, Val};
 use crate::intmul::{MulField, frobenius, pow_weight};
+use crate::lean_arena::at;
 
 #[cfg(test)]
 unsafe extern "C" {
@@ -269,7 +270,7 @@ impl<'a, E: MulField, A: Algebra<E>> Arena<'a, A, E> {
     /// The next `k` values of the proof and the label of message `tag`, with whether it is public;
     /// a tag the receiver does not use or a proof of too few values fails the evaluation.
     fn next_sent(&mut self, tag: u64, k: usize) -> Option<(&'static [u8], bool, &'a [E])> {
-        let label = self.labels.get(tag as usize).copied().flatten();
+        let label = self.labels.get(at(tag)).copied().flatten();
         let msg = self.at.checked_add(k).and_then(|end| self.sent.get(self.at..end));
         let (Some((label, public)), Some(msg)) = (label, msg) else {
             self.failed = true;
@@ -334,7 +335,7 @@ impl<'a, E: MulField, A: Algebra<E>> Arena<'a, A, E> {
 
     /// Absorb `x` under the label of message `tag`.
     pub(crate) fn bind(&mut self, tag: u64, x: E) {
-        match self.labels.get(tag as usize).copied().flatten() {
+        match self.labels.get(at(tag)).copied().flatten() {
             Some((label, _)) => self.tx.absorb_ext(label, &[x]),
             None => self.failed = true,
         }
@@ -359,7 +360,7 @@ impl<'a, E: MulField, A: Algebra<E>> Arena<'a, A, E> {
     /// Coordinate `i` of the point as a handle; a coordinate not on the point (past the input and
     /// the challenges drawn so far) fails the evaluation.
     pub(crate) fn coord(&mut self, i: u64) -> u64 {
-        let Some(&x) = self.coords.get(i as usize) else {
+        let Some(&x) = self.coords.get(at(i)) else {
             return self.fail();
         };
         let h = self.coord_h[i as usize];
@@ -435,7 +436,7 @@ impl<'a, E: MulField, A: Algebra<E>> Arena<'a, A, E> {
     /// Absorb the value of handle `h` as the mode binds it (`Val::public_part`) under the label of
     /// message `tag`; a tag the receiver does not use fails the evaluation.
     pub(crate) fn absorb(&mut self, tk: u64, tag: u64, h: u64) -> u64 {
-        let Some((label, _)) = self.labels.get(tag as usize).copied().flatten() else {
+        let Some((label, _)) = self.labels.get(at(tag)).copied().flatten() else {
             self.failed = true;
             return tk;
         };
@@ -449,7 +450,7 @@ impl<'a, E: MulField, A: Algebra<E>> Arena<'a, A, E> {
 
     /// Absorb the word `w` under the label of message `tag`.
     pub(crate) fn absorb_word(&mut self, tk: u64, tag: u64, w: u64) -> u64 {
-        let Some((label, _)) = self.labels.get(tag as usize).copied().flatten() else {
+        let Some((label, _)) = self.labels.get(at(tag)).copied().flatten() else {
             self.failed = true;
             return tk;
         };
@@ -465,7 +466,7 @@ impl<'a, E: MulField, A: Algebra<E>> Arena<'a, A, E> {
         if h & HID == 0 {
             return u8::from(self.pub_at(h) == E::ZERO);
         }
-        if (h & !HID) as usize >= self.hids.len() {
+        if at(h & !HID) >= self.hids.len() {
             self.failed = true;
         }
         0
@@ -511,7 +512,7 @@ impl<'a, E: MulField, A: Algebra<E>> Arena<'a, A, E> {
 
     /// The value of the public handle `h`; a handle that names no value fails the evaluation.
     fn pub_at(&mut self, h: u64) -> E {
-        match self.pubs.get(h as usize) {
+        match self.pubs.get(at(h)) {
             Some(&x) => x,
             None => {
                 self.failed = true;
@@ -522,14 +523,14 @@ impl<'a, E: MulField, A: Algebra<E>> Arena<'a, A, E> {
 
     /// Whether `h` names a value.
     fn names(&self, h: u64) -> bool {
-        if h & HID == 0 { (h as usize) < self.pubs.len() } else { ((h & !HID) as usize) < self.hids.len() }
+        if h & HID == 0 { at(h) < self.pubs.len() } else { (at(h & !HID)) < self.hids.len() }
     }
 
     fn val(&mut self, h: u64) -> Slot<E, A::V> {
         if h & HID == 0 {
             return Slot::Pub(self.pub_at(h));
         }
-        match self.hids.get((h & !HID) as usize) {
+        match self.hids.get(at(h & !HID)) {
             Some(v) => Slot::Hid(v.clone()),
             None => {
                 self.failed = true;
@@ -671,15 +672,13 @@ impl<'a, E: MulField, A: Algebra<E>> Arena<'a, A, E> {
     }
 
     pub(crate) fn recv(&mut self, tk: u64, tag: u64, k: u64) -> u64 {
-        let k = k as usize;
-        let label = self.labels.get(tag as usize).copied().flatten();
-        if tk != self.scratch.len() as u64 || self.at + k > self.sent.len() || label.is_none() {
+        if tk != self.scratch.len() as u64 {
             self.failed = true;
             return self.scratch.len() as u64;
         }
-        let (label, public) = label.expect("checked");
-        let msg = &self.sent[self.at..self.at + k];
-        self.at += k;
+        let Some((label, public, msg)) = self.next_sent(tag, at(k)) else {
+            return self.scratch.len() as u64;
+        };
         if public {
             self.tx.absorb_ext(label, msg);
             for &x in msg {
@@ -900,7 +899,7 @@ impl<'a, E: MulField, A: Algebra<E>> Arena<'a, A, E> {
 
     /// Word `i` of the statement, zero past it.
     pub(crate) fn word(&self, i: u64) -> u64 {
-        self.words.get(i as usize).copied().unwrap_or(0)
+        self.words.get(at(i)).copied().unwrap_or(0)
     }
 
     /// Mark the evaluation failed; the handle of zero.
@@ -1128,7 +1127,7 @@ impl<E: MulField, A: Algebra<E>> ImOps for Arena<'_, A, E> {
         self.pubv(frobenius(x, (j % E::BITS as u64) as usize))
     }
     fn op_gpow(&mut self, o: u64) -> u64 {
-        let w: [u64; 5] = core::array::from_fn(|i| o.checked_add(i as u64).and_then(|k| self.words.get(k as usize)).copied().unwrap_or(0));
+        let w: [u64; 5] = core::array::from_fn(|i| o.checked_add(i as u64).and_then(|k| self.words.get(at(k))).copied().unwrap_or(0));
         self.pubv(pow_weight(&w))
     }
     fn op_basis(&mut self, t: u64, j: u64) -> u64 {
@@ -1141,7 +1140,7 @@ impl<E: MulField, A: Algebra<E>> ImOps for Arena<'_, A, E> {
         self.eq_idx(tk, b, n, i)
     }
     fn op_word(&mut self, i: u64) -> u64 {
-        self.words.get(i as usize).copied().unwrap_or(0)
+        self.word(i)
     }
     fn op_push(&mut self, tk: u64, h: u64) -> u64 {
         self.push(tk, h)
@@ -1297,6 +1296,65 @@ mod tests {
 
     fn rho(rng: &mut XofRng, n: usize) -> Vec<BinExt> {
         (0..n).map(|_| rand_ext(rng)).collect()
+    }
+
+    /// Each operation, called as the compiled code calls it but outside its terms, fails the
+    /// evaluation; none panics, which across `extern "C"` would abort the process. The arena every
+    /// receiver runs on: the runs `ax_*`, `cb_*`, `wr_*` and `sw_*` read are its methods.
+    #[test]
+    fn operations_outside_their_terms_fail_the_evaluation() {
+        const M: u64 = u64::MAX;
+        let mut alg = crate::hidden::Plain;
+        let words = [7u64];
+        let sent = [BinExt::ONE; 3];
+        type Ar<'x, 'a> = &'x mut Arena<'a, crate::hidden::Plain, BinExt>;
+        // After one value received and one challenge drawn: scratch list and token 2, point 1.
+        let mut run = |f: &dyn Fn(Ar<'_, '_>) -> u64| {
+            let mut tx = BinTranscript::new(b"dsig-slab/intmul-lean/terms");
+            let mut a = Arena::new(&mut alg, &mut tx, crate::claim_batch_lean::LABELS, &sent, &words);
+            // SAFETY: as in `receive_raw`.
+            let t = a.call(|cx| unsafe { im_draw(cx, im_recv(cx, 0, 1, 1)) });
+            assert!(!a.failed && t == 2 && a.at == 1);
+            let v = f(&mut a);
+            (v, a.failed, a.at, a.scratch.len())
+        };
+        assert_eq!(run(&|a| a.call(|cx| unsafe { im_recv(cx, 2, 1, 2) })), (4, false, 3, 4));
+        assert_eq!(run(&|a| a.call(|cx| unsafe { im_word(cx, 0) })), (7, false, 1, 2));
+        assert_eq!(run(&|a| a.call(|cx| unsafe { im_word(cx, 1) | im_word(cx, M) | im_basis(cx, M, 0) | im_basis(cx, 0, M) })), (0, false, 1, 2));
+        let fails: [(&str, &dyn Fn(Ar<'_, '_>) -> u64); 27] = [
+            ("recv of 2^64 - 1 values", &|a| a.call(|cx| unsafe { im_recv(cx, 2, 1, M) })),
+            ("recv past the proof", &|a| a.call(|cx| unsafe { im_recv(cx, 2, 1, 3) })),
+            ("recv under no label", &|a| a.call(|cx| unsafe { im_recv(cx, 2, M, 1) })),
+            ("recv through a stale token", &|a| a.call(|cx| unsafe { im_recv(cx, 1, 1, 1) })),
+            ("draw through a stale token", &|a| a.call(|cx| unsafe { im_draw(cx, 1) })),
+            ("push through a stale token", &|a| a.call(|cx| unsafe { im_push(cx, 1, ONE_H) })),
+            ("push of no public value", &|a| a.call(|cx| unsafe { im_push(cx, 2, M >> 1) })),
+            ("push of no carried value", &|a| a.call(|cx| unsafe { im_push(cx, 2, M) })),
+            ("get at the token", &|a| a.call(|cx| unsafe { im_get(cx, 2, 2) })),
+            ("get through a token past the list", &|a| a.call(|cx| unsafe { im_get(cx, 3, 0) })),
+            ("mul of no value", &|a| a.call(|cx| unsafe { im_mul(cx, M, ONE_H) })),
+            ("add of no value", &|a| a.call(|cx| unsafe { im_add(cx, M >> 1, ONE_H) })),
+            ("frob of no value", &|a| a.call(|cx| unsafe { im_frob(cx, M, M) })),
+            ("eq_idx of 65 entries", &|a| a.call(|cx| unsafe { im_eq_idx(cx, 2, 0, 65, 0) })),
+            ("eq_idx from 2^64 - 1", &|a| a.call(|cx| unsafe { im_eq_idx(cx, 2, M, 2, 0) })),
+            ("eq_idx past the token", &|a| a.call(|cx| unsafe { im_eq_idx(cx, 1, 0, 2, 0) })),
+            ("coord not drawn", &|a| a.coord(1)),
+            ("coord 2^64 - 1", &|a| a.coord(M)),
+            ("coord_eq past the point", &|a| a.coord_eq(M, 2, 0)),
+            ("coord_eq of 65 coordinates", &|a| a.coord_eq(0, 65, 0)),
+            ("absorb under no label", &|a| a.absorb(2, M, ONE_H)),
+            ("eq_push of 25 entries", &|a| a.eq_push(2, 0, EQ_PUSH_BITS + 1)),
+            ("eq_push from 2^64 - 1", &|a| a.eq_push(2, M, 2)),
+            ("dot from 2^64 - 1", &|a| a.dot(2, M, 0, 2)),
+            ("dot of 2^64 - 1 entries", &|a| a.dot(2, 1, 0, M)),
+            ("vadd past the token", &|a| a.vadd(2, 0, 0, 1, 2)),
+            ("msum of 65 entries", &|a| a.msum(2, 0, 0, 65)),
+        ];
+        for (what, f) in fails {
+            let (_, failed, at, len) = run(f);
+            assert!(failed, "{what}");
+            assert_eq!((at, len), (1, 2), "{what}: nothing is received or pushed");
+        }
     }
 
     /// The compiled eq kernels and the columns' folds against `eq_eval`, `eq_table` and the
