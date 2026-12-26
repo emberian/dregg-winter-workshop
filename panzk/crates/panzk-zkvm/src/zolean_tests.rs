@@ -3389,6 +3389,92 @@ fn the_step_of_an_upgrade_code_is_the_one_its_floor_is_about() {
 }
 
 #[test]
+fn persistent_environment_matches_dense_roots_and_every_opening() {
+    // Independent small dense oracle, including paths into both kinds of padding.
+    fn check(env: &HolographicEnv, entries: &[ZoleanEnvEntry]) {
+        let mut level: Vec<_> = entries.iter().map(ZoleanEnvEntry::leaf_hash).collect();
+        level.resize(level.len().next_power_of_two(), [0; 4]);
+        let mut paths = vec![Vec::new(); level.len()];
+        let mut depth = 0;
+        while level.len() > 1 {
+            for (i, path) in paths.iter_mut().enumerate() {
+                path.push(level[(i >> depth) ^ 1]);
+            }
+            level = level.chunks_exact(2).map(|pair| {
+                let [a, b, c, d] = pair[0];
+                let [e, f, g, h] = pair[1];
+                ts12([a, b, c, d, e, f, g, h])
+            }).collect();
+            depth += 1;
+        }
+        assert_eq!(env.depth(), depth);
+        assert_eq!(env.merkle_root(), level[0]);
+        let [a, b, c, d] = level[0];
+        let (n, h) = (entries.len() as u64, depth as u64);
+        let lo = ts12([DOM_ENV_ROOT, h, n, a, b, c, d, 0]);
+        let hi = ts12([DOM_ENV_ROOT ^ 1, a, b, c, d, n, h, lo[0]]);
+        assert_eq!(digest48_to_words(&env.env_root), [lo[0], lo[1], lo[2], lo[3], hi[0], (hi[1] & !255) | h]);
+        assert_eq!(env.entries.len(), entries.len());
+        assert!(env.entries.iter().eq(entries));
+        assert!(env.entries.get(entries.len()).is_none());
+        for (i, path) in paths.iter().enumerate() {
+            assert_eq!(&env.path(i), path, "leaf {i}, depth {h}");
+            assert_eq!(env.entries.get(i), entries.get(i));
+        }
+    }
+
+    let leaf = |i| ZoleanEnvEntry::DeclTyping {
+        const_id: i, num_us: 0, decl_kind: ZoleanDeclKind::Ctor, raw_hash: [i; 4],
+    };
+    let mut entries = vec![leaf(1)];
+    let mut env = HolographicEnv::build(entries.clone());
+    assert!(env.extend_with_delta_leaves(&[]).is_err());
+    check(&env, &entries);
+    // Lift the base, then the delta, with a repeated constructor in a later block.
+    for delta in [vec![leaf(2), leaf(3), leaf(4)], vec![leaf(1)], vec![leaf(5), leaf(6)]] {
+        let (next, start) = env.extend_with_delta_leaves(&delta).unwrap();
+        assert_eq!(start, entries.len().max(delta.len()).next_power_of_two());
+        assert!(Arc::ptr_eq(&env.entries.blocks[0], &next.entries.blocks[0]));
+        if let Some(old) = &env.merkle.children {
+            let left = &next.merkle.children.as_ref().unwrap()[0];
+            assert!(Arc::ptr_eq(old, left.children.as_ref().unwrap()));
+        }
+        check(&env, &entries);
+        entries.resize(start, ZoleanEnvEntry::EmptyPad);
+        entries.extend(delta);
+        check(&next, &entries);
+        env = next;
+    }
+    assert_eq!(env.find_entry_index(&leaf(1)), Some(0));
+    assert_eq!(env.find_entry_index(&ZoleanEnvEntry::EmptyPad), None);
+    assert_eq!(env.find_ctor_zero_index(6), Ok(17));
+    let (fork, _) = env.extend_with_single_leaf(ZoleanEnvEntry::DeclTyping {
+        const_id: 1, num_us: 0, decl_kind: ZoleanDeclKind::Ctor, raw_hash: [99; 4],
+    });
+    assert!(fork.find_ctor_zero_index(1).is_err());
+    assert_eq!(env.find_ctor_zero_index(1), Ok(0));
+}
+
+#[test]
+fn last_custom_environment_depth_matches_the_book() {
+    // R_23 requires baseDepth < 29. Keep the last valid root with 30 real
+    // leaves, including the initial one, despite its 2^28 + 1 logical slots.
+    let leaf = ZoleanEnvEntry::OpaqueSubterm { summary_lo32: OPAQUE_SUBTERM_SUMMARY_LO32, expr_hash: [7; 4] };
+    let mut env = HolographicEnv::build(vec![leaf.clone()]);
+    for d in 0..29 {
+        let (next, idx) = env.extend_with_single_leaf(leaf.clone());
+        assert_eq!(idx, 1usize << d);
+        assert_eq!(&next.path(0)[..d], env.path(0));
+        env = next;
+    }
+    assert_eq!(env.depth(), 29);
+    assert_eq!(env.entries.len(), (1 << 28) + 1);
+    assert_eq!(env.entries.stored().count(), 30);
+    assert_eq!(env.entries[1 << 28], leaf);
+    assert!(env.extend_with_delta_leaves(&[leaf]).is_err());
+}
+
+#[test]
 fn zolean_seal_holographic_env_indexed_lookup_and_conflict_detection() {
     // 1. O(1) lookup across 4096 entries.
     let mut entries = Vec::with_capacity(4096);

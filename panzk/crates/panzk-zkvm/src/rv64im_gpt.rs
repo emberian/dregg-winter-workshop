@@ -2032,9 +2032,10 @@ mod tests {
         )
         .expect("Standard128 RV64IM + GptCNode + Mmap + Portal + Twist + Zolean must prove");
         // What the mapped object is said to be is assumed, and the environment shows it.
+        assert_eq!(zenv.env.entries.len(), 1);
         assert!(matches!(
-            zenv.env.entries.as_slice(),
-            [ZoleanEnvEntry::DeclTyping { decl_kind: ZoleanDeclKind::Axiom, .. }]
+            zenv.env.entries[0],
+            ZoleanEnvEntry::DeclTyping { decl_kind: ZoleanDeclKind::Axiom, .. }
         ));
         let expected_boot = Rv64BootRegs {
             init_pc: text_vaddr,

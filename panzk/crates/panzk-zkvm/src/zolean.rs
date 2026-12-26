@@ -15,7 +15,7 @@ pub mod kept;
 pub mod search;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::OnceLock;
+use std::sync::{Arc, LazyLock, OnceLock};
 
 use dsig_binfield::wire::{Reader, Writer};
 use dsig_binfield::{BIN_DIGEST_BYTES, BinDigest, BinTarget, BinZkProfile};
@@ -171,50 +171,85 @@ pub fn zkhol_semvm_program() -> &'static SemVmProgram {
 // Binary `TurboShake12` Merkle Tree & Even-Aligned `sem_vm` Initial-Arena Builder
 // ------------------------------------------------------------------------------------------------
 
+type MerkleDigest = [u64; 4];
+
+fn merkle_pair(l: MerkleDigest, r: MerkleDigest) -> MerkleDigest {
+    ts12([l[0], l[1], l[2], l[3], r[0], r[1], r[2], r[3]])
+}
+
+// Height zero is the literal zero leaf of buildEnvTree. At each subsequent height
+// R_22 hashes two copies of the previous empty subtree. Share these across tables.
+// R_0 requires depth < 30 and R_23 requires baseDepth < 29.
+const MAX_MERKLE_DEPTH: usize = 29;
+static EMPTY_ROOTS: LazyLock<[MerkleDigest; MAX_MERKLE_DEPTH + 1]> = LazyLock::new(|| {
+    let mut roots = [[0; 4]; MAX_MERKLE_DEPTH + 1];
+    for d in 0..MAX_MERKLE_DEPTH {
+        roots[d + 1] = merkle_pair(roots[d], roots[d]);
+    }
+    roots
+});
+
 #[derive(Clone, Debug)]
 struct MerkleTable {
     depth: usize,
-    layers: Vec<Vec<[u64; 4]>>,
-    root: [u64; 4],
+    root: MerkleDigest,
+    // A leaf or an entirely implicit subtree has no children.
+    children: Option<Arc<[Self; 2]>>,
 }
 
-// Pointer-linked tables need only their padded depth. There is no root
-// or opening to compute for those tables.
 fn tree_depth(n: usize) -> u64 {
     u64::from(usize::BITS - n.saturating_sub(1).leading_zeros())
 }
 
 impl MerkleTable {
-    fn build(leaves: &[[u64; 4]]) -> Self {
-        if leaves.is_empty() {
-            return Self { depth: 0, layers: Vec::new(), root: [0; 4] };
-        }
-        let cap = leaves.len().next_power_of_two();
-        let depth = tree_depth(leaves.len()) as usize;
-        let mut cur = Vec::with_capacity(cap);
-        cur.extend_from_slice(leaves);
-        cur.resize(cap, [0u64; 4]);
-        let mut layers = Vec::with_capacity(depth + 1);
-        layers.push(cur);
-        for _ in 0..depth {
-            let cur = layers.last().unwrap();
-            let mut next = Vec::with_capacity(cur.len() / 2);
-            for pair in cur.chunks_exact(2) {
-                let l = pair[0];
-                let r = pair[1];
-                next.push(ts12([l[0], l[1], l[2], l[3], r[0], r[1], r[2], r[3]]));
-            }
-            layers.push(next);
-        }
-        let root = layers[depth][0];
-        Self { depth, layers, root }
+    fn empty(depth: usize) -> Self {
+        Self { depth, root: EMPTY_ROOTS[depth], children: None }
     }
 
-    fn path(&self, mut idx: usize) -> Vec<[u64; 4]> {
-        let mut out = Vec::with_capacity(self.depth);
-        for d in 0..self.depth {
-            out.push(self.layers[d][idx ^ 1]);
-            idx >>= 1;
+    fn branch(left: Self, right: Self) -> Self {
+        debug_assert_eq!(left.depth, right.depth);
+        Self {
+            depth: left.depth + 1,
+            root: merkle_pair(left.root, right.root),
+            children: Some(Arc::new([left, right])),
+        }
+    }
+
+    fn build(leaves: &[MerkleDigest]) -> Self {
+        Self::build_at(leaves, tree_depth(leaves.len()) as usize, |x| *x)
+    }
+
+    fn build_at<T>(leaves: &[T], depth: usize, hash: fn(&T) -> MerkleDigest) -> Self {
+        if leaves.is_empty() {
+            return Self::empty(depth);
+        }
+        if depth == 0 {
+            return Self { depth, root: hash(&leaves[0]), children: None };
+        }
+        let half = 1usize << (depth - 1);
+        let (l, r) = leaves.split_at(half.min(leaves.len()));
+        Self::branch(Self::build_at(l, depth - 1, hash), Self::build_at(r, depth - 1, hash))
+    }
+
+    fn lift(mut self, depth: usize) -> Self {
+        while self.depth < depth {
+            let empty = Self::empty(self.depth);
+            self = Self::branch(self, empty);
+        }
+        self
+    }
+
+    fn path(&self, idx: usize) -> Vec<MerkleDigest> {
+        assert!(idx < 1usize << self.depth);
+        // Descend by the high bits. Lean's path and R_1 consume the siblings
+        // leaf first. Inside an absent subtree every remaining sibling is empty.
+        let mut out = EMPTY_ROOTS[..self.depth].to_vec();
+        let mut node = self;
+        while let Some(children) = &node.children {
+            let d = node.depth - 1;
+            let side = (idx >> d) & 1;
+            out[d] = children[side ^ 1].root;
+            node = &children[side];
         }
         out
     }
@@ -588,20 +623,114 @@ impl ZoleanEnvEntry {
     }
 }
 
+/// A real run of leaves, starting at its absolute index in the environment.
+/// Index only supplied entries. The gap before this run costs no space.
+#[derive(Debug)]
+struct EntryBlock {
+    start: usize,
+    entries: Vec<ZoleanEnvEntry>,
+    entry_index: HashMap<ZoleanEnvEntry, usize>,
+    ctor_zero_index: HashMap<u64, Result<(usize, MerkleDigest), ()>>,
+}
+
+impl EntryBlock {
+    fn new(start: usize, entries: Vec<ZoleanEnvEntry>) -> Self {
+        let mut entry_index = HashMap::with_capacity(entries.len());
+        let mut ctor_zero_index = HashMap::new();
+        for (i, e) in entries.iter().enumerate() {
+            if matches!(e, ZoleanEnvEntry::EmptyPad) {
+                continue;
+            }
+            let idx = start + i;
+            entry_index.entry(e.clone()).or_insert(idx);
+            if let ZoleanEnvEntry::DeclTyping {
+                const_id,
+                num_us: 0,
+                decl_kind: ZoleanDeclKind::Ctor,
+                raw_hash,
+            } = *e
+            {
+                ctor_zero_index
+                    .entry(const_id)
+                    .and_modify(|slot| {
+                        if let Ok((_, prev_h)) = *slot {
+                            if prev_h != raw_hash {
+                                *slot = Err(());
+                            }
+                        }
+                    })
+                    .or_insert(Ok((idx, raw_hash)));
+            }
+        }
+        Self { start, entries, entry_index, ctor_zero_index }
+    }
+}
+
+/// Read-only leaf sequence in wire order. Each extension contributes one block,
+/// so even with all snapshots live the actual entries and indexes are shared.
+#[derive(Clone, Debug)]
+pub struct HolographicEntries {
+    blocks: Arc<[Arc<EntryBlock>]>,
+}
+
+impl HolographicEntries {
+    /// Logical count committed by envRoot48, including alignment before each delta.
+    pub fn len(&self) -> usize {
+        let last = self.blocks.last().unwrap();
+        last.start + last.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn get(&self, idx: usize) -> Option<&ZoleanEnvEntry> {
+        if idx >= self.len() {
+            return None;
+        }
+        let block = &self.blocks[self.blocks.partition_point(|b| b.start <= idx) - 1];
+        Some(block.entries.get(idx - block.start).unwrap_or(&ZoleanEnvEntry::EmptyPad))
+    }
+
+    /// All logical slots, including the implicit EmptyPads at their original indices.
+    pub fn iter(&self) -> impl Iterator<Item = &ZoleanEnvEntry> {
+        let mut end = 0;
+        self.blocks.iter().flat_map(move |b| {
+            let gap = b.start - end;
+            end = b.start + b.entries.len();
+            std::iter::repeat_n(&ZoleanEnvEntry::EmptyPad, gap).chain(&b.entries)
+        })
+    }
+
+    /// Visit supplied leaves with their wire indices, skipping implicit alignment gaps.
+    pub fn stored(&self) -> impl Iterator<Item = (usize, &ZoleanEnvEntry)> {
+        self.blocks.iter().flat_map(|b| (b.start..).zip(&b.entries))
+    }
+}
+
+impl std::ops::Index<usize> for HolographicEntries {
+    type Output = ZoleanEnvEntry;
+
+    fn index(&self, idx: usize) -> &Self::Output {
+        self.get(idx).expect("environment leaf index out of range")
+    }
+}
+
+impl PartialEq<Vec<ZoleanEnvEntry>> for HolographicEntries {
+    fn eq(&self, other: &Vec<ZoleanEnvEntry>) -> bool {
+        self.len() == other.len() && self.iter().eq(other)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct HolographicEnv {
-    pub entries: Vec<ZoleanEnvEntry>,
+    pub entries: HolographicEntries,
     merkle: MerkleTable,
     pub env_root: BinDigest,
-    /// `O(1)` content-keyed lookup from exact `ZoleanEnvEntry` to Merkle leaf index.
-    entry_index: HashMap<ZoleanEnvEntry, usize>,
-    /// `O(1)` lookup from monomorphic `Ctor` `const_id` to `(leaf_idx, raw_hash)` (`Err` = conflicting duplicate).
-    ctor_zero_index: HashMap<u64, Result<(usize, [u64; 4]), ()>>,
 }
 
 impl HolographicEnv {
-    fn from_raw_leaves(entries: Vec<ZoleanEnvEntry>, raw_leaves: &[[u64; 4]]) -> Self {
-        let merkle = MerkleTable::build(raw_leaves);
+    fn from_tree(entries: HolographicEntries, merkle: MerkleTable) -> Self {
         let count = entries.len() as u64;
         let lo = ts12([
             DOM_ENV_ROOT,
@@ -627,55 +756,30 @@ impl HolographicEnv {
         // deterministically from the 48-byte `env_root` alone (with 376 bits of collision entropy!).
         let w5 = (hi[1] & !0xFF) | ((merkle.depth as u64) & 0xFF);
         let env_root = words_to_digest48([lo[0], lo[1], lo[2], lo[3], hi[0], w5]);
-        let mut entry_index: HashMap<ZoleanEnvEntry, usize> = HashMap::with_capacity(entries.len());
-        let mut ctor_zero_index: HashMap<u64, Result<(usize, [u64; 4]), ()>> = HashMap::new();
-        for (idx, e) in entries.iter().enumerate() {
-            if matches!(e, ZoleanEnvEntry::EmptyPad) {
-                continue;
-            }
-            entry_index.entry(e.clone()).or_insert(idx);
-            if let ZoleanEnvEntry::DeclTyping {
-                const_id,
-                num_us: 0,
-                decl_kind: ZoleanDeclKind::Ctor,
-                raw_hash,
-            } = *e
-            {
-                ctor_zero_index
-                    .entry(const_id)
-                    .and_modify(|slot| {
-                        if let Ok((_, prev_h)) = *slot {
-                            if prev_h != raw_hash {
-                                *slot = Err(());
-                            }
-                        }
-                    })
-                    .or_insert(Ok((idx, raw_hash)));
-            }
-        }
-        Self { entries, merkle, env_root, entry_index, ctor_zero_index }
+        Self { entries, merkle, env_root }
     }
 
-    /// `O(1)` content-keyed lookup of an exact `ZoleanEnvEntry` in this environment.
+    /// First matching leaf, with one hash lookup per block (one block for a flat environment).
     pub fn find_entry_index(&self, entry: &ZoleanEnvEntry) -> Option<usize> {
-        if matches!(entry, ZoleanEnvEntry::EmptyPad) {
-            return None;
-        }
-        self.entry_index.get(entry).copied()
+        self.entries.blocks.iter().find_map(|b| b.entry_index.get(entry).copied())
     }
 
-    /// `O(1)` lookup of a monomorphic (`num_us = 0`) constructor entry, detecting conflicting
-    /// duplicate declarations explicitly.
+    /// Identical monomorphic constructors retain their first index. Conflicting
+    /// declarations within one block or across blocks are ambiguous.
     pub fn find_ctor_zero_index(&self, const_id: u64) -> Result<usize, ZoleanError> {
-        match self.ctor_zero_index.get(&const_id) {
-            Some(Ok((idx, _))) => Ok(*idx),
-            Some(Err(())) => Err(ZoleanError::InvalidWitness(format!(
-                "conflicting duplicate ctor entries for const_id {const_id} in HolographicEnv"
-            ))),
-            None => Err(ZoleanError::InvalidWitness(format!(
-                "ctor const_id {const_id} missing from pinned HolographicEnv"
-            ))),
+        let mut first = None;
+        for entry in self.entries.blocks.iter().filter_map(|b| b.ctor_zero_index.get(&const_id)) {
+            match (*entry, first) {
+                (Ok(pair), None) => first = Some(pair),
+                (Ok((_, h)), Some((_, prev))) if h == prev => {}
+                _ => return Err(ZoleanError::InvalidWitness(format!(
+                    "conflicting duplicate ctor entries for const_id {const_id} in HolographicEnv"
+                ))),
+            }
         }
+        first.map(|(idx, _)| idx).ok_or_else(|| ZoleanError::InvalidWitness(format!(
+            "ctor const_id {const_id} missing from pinned HolographicEnv"
+        )))
     }
 
     pub fn build(mut entries: Vec<ZoleanEnvEntry>) -> Self {
@@ -686,8 +790,10 @@ impl HolographicEnv {
                 expr_hash: [0; 4],
             });
         }
-        let leaves: Vec<[u64; 4]> = entries.iter().map(ZoleanEnvEntry::leaf_hash).collect();
-        Self::from_raw_leaves(entries, &leaves)
+        let depth = tree_depth(entries.len()) as usize;
+        let merkle = MerkleTable::build_at(&entries, depth, ZoleanEnvEntry::leaf_hash);
+        let block = Arc::new(EntryBlock::new(0, entries));
+        Self::from_tree(HolographicEntries { blocks: Arc::new([block]) }, merkle)
     }
 
     /// Extend `self` with a non-empty right-subtree delta block using the exact binary Merkle
@@ -698,30 +804,30 @@ impl HolographicEnv {
         if delta.is_empty() {
             return Err(ZoleanError::InvalidWitness("delta leaf slice must be non-empty".into()));
         }
-        let base_depth = self.depth();
-        let delta_cap = delta.len().next_power_of_two();
-        let delta_depth = delta_cap.trailing_zeros() as usize;
-        let d_half = base_depth.max(delta_depth);
+        let d_half = self.depth().max(tree_depth(delta.len()) as usize);
+        if d_half >= MAX_MERKLE_DEPTH {
+            return Err(ZoleanError::InvalidWitness("extended environment depth must be below 30".into()));
+        }
         let half_cap = 1usize << d_half;
-        let mut raw_leaves = Vec::with_capacity(half_cap + delta.len());
-        for e in &self.entries {
-            raw_leaves.push(e.leaf_hash());
-        }
-        raw_leaves.resize(half_cap, [0u64; 4]);
-        for e in delta {
-            raw_leaves.push(e.leaf_hash());
-        }
-        let mut entries = self.entries.clone();
-        entries.resize(half_cap, ZoleanEnvEntry::EmptyPad);
-        entries.extend_from_slice(delta);
-        Ok((Self::from_raw_leaves(entries, &raw_leaves), half_cap))
+        // Building the right side at the target depth performs the delta lift
+        // directly. Neither side visits an old leaf or descends into a gap.
+        let left = self.merkle.clone().lift(d_half);
+        let right = MerkleTable::build_at(delta, d_half, ZoleanEnvEntry::leaf_hash);
+        let mut blocks = Vec::with_capacity(self.entries.blocks.len() + 1);
+        blocks.extend_from_slice(&self.entries.blocks);
+        blocks.push(Arc::new(EntryBlock::new(half_cap, delta.to_vec())));
+        let entries = HolographicEntries { blocks: blocks.into() };
+        Ok((Self::from_tree(entries, MerkleTable::branch(left, right)), half_cap))
     }
 
     /// Build the temporary `tmpEnv = baseEnv U {indLeaf}` (`depth = base_depth + 1`) used by
     /// `R_23` for non-circular field-sort typing before ctors/recursors exist.
+    ///
+    /// Panics if the base is already at the book's depth limit. For an arbitrary
+    /// base use [`Self::extend_with_delta_leaves`] to return a witness error instead.
     pub fn extend_with_single_leaf(&self, leaf: ZoleanEnvEntry) -> (Self, usize) {
         self.extend_with_delta_leaves(&[leaf])
-            .expect("single-leaf delta is non-empty")
+            .expect("room for a single-leaf extension")
     }
 
     pub fn depth(&self) -> usize {
@@ -1426,7 +1532,7 @@ impl CustomInductiveWitness {
         if self.delta_entries.is_empty() {
             return Err(ZoleanError::InvalidWitness("delta_entries must be non-empty".into()));
         }
-        let (tmp_env, _tmp_ind_idx) = base_env.extend_with_single_leaf(self.delta_entries[0].clone());
+        let (tmp_env, _) = base_env.extend_with_delta_leaves(&self.delta_entries[..1])?;
         let (ext_env, _delta_base_idx) = base_env.extend_with_delta_leaves(&self.delta_entries)?;
 
         // Collect every `tmp_witness` fact directly referenced from `R_19`/`R_20`/`R_23`.
@@ -2489,7 +2595,7 @@ impl ZoleanWitness {
         let mut env_paths = HashMap::new();
         let mut port_paths = HashMap::new();
         let mut env_path = |ar: &mut ArenaBuilder, idx: usize| -> Result<u64, ZoleanError> {
-            if idx >= env.entries.len() || idx >= env.merkle.layers[0].len() {
+            if idx >= env.entries.len() {
                 return Err(ZoleanError::InvalidWitness("environment handle out of bounds".into()));
             }
             Ok(*env_paths.entry(idx).or_insert_with(|| ar.alloc_merkle_path(&env.path(idx))))
@@ -4564,7 +4670,7 @@ pub fn hol_input_image(
     let mut step_elems = Vec::with_capacity(dag.steps.len());
     for (k, s) in dag.steps.iter().enumerate() {
         let ax_path = if s.rule == 10 {
-            ar.alloc_merkle_path(&theory.merkle.path((s.aux as usize).min(theory.merkle.layers[0].len() - 1)))
+            ar.alloc_merkle_path(&theory.merkle.path((s.aux as usize).min((1usize << theory.merkle.depth) - 1)))
         } else {
             0
         };

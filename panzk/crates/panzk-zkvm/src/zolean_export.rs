@@ -2177,6 +2177,7 @@ impl HolographicExportEnv {
     pub fn next_custom_const_id(&self) -> u64 {
         self.decls
             .keys()
+            .chain(self.const_id_to_name.keys())
             .copied()
             .max()
             .map_or(CUSTOM_IND_CONST_ID_BASE, |m| {
@@ -2945,7 +2946,7 @@ impl HolographicExportEnv {
             const_id_to_name.insert(id, name.to_owned());
         }
 
-        let nat_config = face_env.entries.iter().enumerate().find_map(|(idx, entry)| match *entry {
+        let nat_config = face_env.entries.stored().find_map(|(idx, entry)| match *entry {
             ZoleanEnvEntry::NatConfig { nat_id, zero_id, succ_id, add_id, mul_id } => {
                 Some((idx, [nat_id, zero_id, succ_id, add_id, mul_id]))
             }
@@ -2955,7 +2956,7 @@ impl HolographicExportEnv {
 
         let mut arena = DagArena::new();
         let mut opaque_entries: HashMap<[u64; 4], usize> = HashMap::new();
-        for (idx, entry) in face_env.entries.iter().enumerate() {
+        for (idx, entry) in face_env.entries.stored() {
             if let ZoleanEnvEntry::OpaqueSubterm { expr_hash, .. } = *entry {
                 opaque_entries.insert(expr_hash, idx);
                 arena.register_opaque_subterm(expr_hash, idx, None);
@@ -3496,7 +3497,7 @@ impl HolographicExportEnv {
         }
 
         // Fail fast if any pinned ZLFACE entry failed to match its AST in `file`.
-        for (idx, entry) in face_env.entries.iter().enumerate() {
+        for (idx, entry) in face_env.entries.stored() {
             if matches!(
                 entry,
                 ZoleanEnvEntry::DeclTyping { .. }
@@ -8780,11 +8781,16 @@ fn compile_custom_inductive_inner(
     export_salt: Option<[u64; 4]>,
     strict_check: bool,
 ) -> Result<CompiledCustomInductive, ZoleanError> {
-    if base_env.const_id(ind_name).is_some() || base_env.const_id(rec_name).is_some() {
-        return Err(ZoleanError::InvalidWitness(format!(
-            "custom inductive '{ind_name}' or recursor '{rec_name}' already exists in base_env"
-        )));
-    }
+    let require_fresh = |name: &str| {
+        if let Some(id) = base_env.const_id(name) {
+            return Err(ZoleanError::InvalidWitness(format!(
+                "custom declaration '{name}' shadows base constant {id}"
+            )));
+        }
+        Ok(())
+    };
+    require_fresh(ind_name)?;
+    require_fresh(rec_name)?;
     if strict_check && rec_motive_lvls.len() > 4 {
         return Err(ZoleanError::InvalidWitness(format!(
             "custom inductive supports at most 4 recursor motive instantiations in R_23 (got {})",
@@ -8879,11 +8885,7 @@ fn compile_custom_inductive_inner(
         Vec::with_capacity(ind_ctor_nids.len());
     for &cid_nid in &ind_ctor_nids {
         let cname = file.name_str(cid_nid)?.to_owned();
-        if base_env.const_id(&cname).is_some() {
-            return Err(ZoleanError::InvalidWitness(format!(
-                "custom ctor '{cname}' already exists in base_env"
-            )));
-        }
+        require_fresh(&cname)?;
         let cdecl = file.find_decl(&cname).ok_or_else(|| {
             ZoleanError::InvalidWitness(format!("custom #CTOR '{cname}' not found"))
         })?;
@@ -8908,6 +8910,11 @@ fn compile_custom_inductive_inner(
     //    `base_max < ind_id < rec_id < ctor_ids[0] < ... < ctor_ids[K-1]`,
     //    allowing multi-block custom inductive chains with zero ID collisions!
     let ind_id = base_env.next_custom_const_id();
+    // The name table of a pinned interface may reserve IDs without an AST.
+    // Check room for the whole block before computing any of its offsets.
+    if ind_id.checked_add(1 + ctor_specs.len() as u64).is_none() {
+        return Err(ZoleanError::InvalidWitness("custom constant ID space exhausted".into()));
+    }
     let rec_id = ind_id + 1;
     let ctor_ids: Vec<u64> = (0..ctor_specs.len())
         .map(|r| ind_id + 2 + r as u64)
@@ -8956,7 +8963,7 @@ fn compile_custom_inductive_inner(
         decl_kind: ZoleanDeclKind::Inductive,
         raw_hash: ind_raw_hash,
     };
-    let (tmp_holo, tmp_ind_idx) = base_env.holo.extend_with_single_leaf(tmp_ind_leaf.clone());
+    let (tmp_holo, tmp_ind_idx) = base_env.holo.extend_with_delta_leaves(std::slice::from_ref(&tmp_ind_leaf))?;
     tmp_env.holo = tmp_holo;
     tmp_env.decls.insert(
         ind_id,
@@ -11228,7 +11235,7 @@ mod tests {
         // theorem!). Let's verify BOTH: `big_leaf` is 1 single `OpaqueSubterm` leaf in `exprs`, AND
         // `Eq.trans big_thm big_thm` / `fun (h : Eq Nat big_leaf big_leaf) => h` compiles in O(1)!
         let big_prop_hash256 = compiler.arena.exprs[prop_big_e as usize].hash256;
-        let mut entries = env.holo.entries.clone();
+        let mut entries: Vec<_> = env.holo.entries.iter().cloned().collect();
         let big_thm_const_id = 99_001u64;
         let big_thm_ei = entries.len();
         entries.push(ZoleanEnvEntry::DeclTyping {
@@ -13066,12 +13073,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn zolean_seal_custom_inductive_wire_capacity_bounds_rejected_early() {
-        let base_file = LeanExportFile::parse(REAL_LEAN4_CORPUS).expect("parse base");
-        let base_env = HolographicExportEnv::from_trusted_lean_export(&base_file).expect("base env");
+    fn cap_unit(name: &str) -> LeanExportFile {
         let mut b = ExportSnippetBuilder::new(REAL_LEAN4_CORPUS);
-        let n_u = b.ns(0, "CapUnit");
+        let n_u = b.ns(0, name);
         let n_mk = b.ns(n_u, "mk");
         let n_rec = b.ns(n_u, "rec");
         let n_thm = b.ns(0, "thm_cap");
@@ -13097,7 +13101,70 @@ mod tests {
         let cap_ty = b.apps(eq1, &[65, lit0, lit0]);
         let cap_pf = b.apps(rfl1, &[65, lit0]);
         b.thm(n_thm, cap_ty, cap_pf);
-        let file = LeanExportFile::parse(&b.finish()).expect("parse CapUnit");
+        LeanExportFile::parse(&b.finish()).expect("parse CapUnit")
+    }
+
+    #[test]
+    fn custom_inductive_cannot_shadow_a_base_constant() {
+        // Distinct export files: the parser sees each name exactly once.
+        let file = cap_unit("CapUnit");
+        let compile = |base: &HolographicExportEnv| {
+            compile_custom_inductive_and_theorem(base, &file, "CapUnit", "CapUnit.rec", &[1], "thm_cap", None)
+        };
+        for name in ["CapUnit", "CapUnit.rec", "CapUnit.mk"] {
+            let mut b = ExportSnippetBuilder::new(REAL_LEAN4_CORPUS);
+            let parent = b.ns(0, "CapUnit");
+            let id = name.split_once('.').map_or(parent, |(_, field)| b.ns(parent, field));
+            let zero = b.lit_nat(0);
+            b.defn(id, 65, zero, &[]);
+            let base = HolographicExportEnv::from_trusted_lean_export(&LeanExportFile::parse(&b.finish()).unwrap()).unwrap();
+            let existing = base.const_id(name).unwrap();
+            assert_eq!(compile(&base).unwrap_err(), ZoleanError::InvalidWitness(format!(
+                "custom declaration '{name}' shadows base constant {existing}"
+            )));
+        }
+
+        let base_file = LeanExportFile::parse(REAL_LEAN4_CORPUS).unwrap();
+        let mut base = HolographicExportEnv::from_trusted_lean_export(&base_file).unwrap();
+        // An interface can name an ID for which no declaration was lowered.
+        let reserved = base.next_custom_const_id();
+        base.const_id_to_name.insert(reserved, "Reserved".into());
+        base.name_to_const_id.insert("Reserved".into(), reserved);
+        let good = compile(&base).unwrap();
+        assert_eq!(good.ind_id, reserved + 1);
+        assert_eq!(good.ext_env.const_name(reserved), Some("Reserved"));
+        assert!(compile(&good.ext_env).is_err());
+        base.const_id_to_name.insert(u64::MAX - 1, "Last".into());
+        assert!(matches!(compile(&base), Err(ZoleanError::InvalidWitness(s)) if s.contains("ID space exhausted")));
+    }
+
+    #[test]
+    fn sixteen_custom_inductives_share_their_holographic_prefixes() {
+        let file = LeanExportFile::parse(REAL_LEAN4_CORPUS).unwrap();
+        let base = HolographicExportEnv::from_trusted_lean_export(&file).unwrap();
+        let count = base.holo.entries.len();
+        let mut chain = vec![base];
+        for i in 1..=16 {
+            let prev = chain.last().unwrap();
+            let name = format!("CapUnit{i}");
+            let next = compile_custom_inductive_and_theorem(
+                prev, &cap_unit(&name), &name, &format!("{name}.rec"), &[1], "thm_cap", None,
+            ).unwrap();
+            assert_eq!(next.base_env_root, prev.env_root());
+            let env = &next.ext_env.holo;
+            assert_eq!(env.entries.len(), (1usize << prev.holo.depth()) + 4);
+            assert_eq!(env.entries.stored().count(), count + 4 * i);
+            assert!(std::ptr::eq(&env.entries[0], &chain[0].holo.entries[0]));
+            assert_eq!(next.witness.execute(&prev.holo).unwrap().1, next.goal_expr_hash);
+            chain.push(next.ext_env);
+        }
+    }
+
+    #[test]
+    fn zolean_seal_custom_inductive_wire_capacity_bounds_rejected_early() {
+        let base_file = LeanExportFile::parse(REAL_LEAN4_CORPUS).expect("parse base");
+        let base_env = HolographicExportEnv::from_trusted_lean_export(&base_file).expect("base env");
+        let file = cap_unit("CapUnit");
 
         // 4 motive levels (boundary max) succeeds; 5 motive levels (> 4) is rejected early!
         compile_custom_inductive_and_theorem(&base_env, &file, "CapUnit", "CapUnit.rec", &[0, 1, 2, 3], "thm_cap", None)
