@@ -1,4 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
+import Dsig.Tooth
 import Dreggference.Evm.StateHolds
 import Dreggference.Evm.TxEnvelope
 import PanZk.Zkvm.CycleSound
@@ -332,21 +333,48 @@ def Meant (N : Names) (gas : List Word → Nat) (S : Seen) (s x t : List Word) :
 theorem meant_meaning (N : Names) (gas : List Word → Nat) (S : Seen) : Meaning N gas S (Meant N gas S) :=
   fun s x t ⟨_, hR, r⟩ => hR s x t r
 
-/-- **A decided one-step receipt is one step from a first root its registration admits.** The
-receipt's published words are the step's, and its digest is the step's from the leaf digest.
-Who discharges the hypotheses: as for `receipt`; `one` is the receiver's count. -/
+/-- Changing the published words while keeping the receipt digest forces a clash at that
+step, even if the retained first state is also different. -/
+#tooth tooth_one_changed_publication :
+    ∀ (L : Leaf) (H : Compress) (s s₀ x x₀ t : List Word), x ≠ x₀ →
+      H (L s) x t = H (L s₀) x₀ t → Clash H (L s) (L s₀) [⟨x, t⟩] [⟨x₀, t⟩] := by
+  intro L H s s₀ x x₀ t ne eq
+  rcases unroll H (L s) (L s₀) [⟨x, t⟩] [⟨x₀, t⟩] rfl eq with ⟨_, same⟩ | clash
+  · exact absurd (congrArg Entry.pub (List.cons.inj same).1) ne
+  · exact clash
+
+/-- **A decided one-step receipt is a step of its own registered relation.** The receipt
+supplies an admitted initial state and a registered step. Independently, every two openings of
+this receipt's digest at its final state agree, exhibit a clash at this step, or have distinct
+initial states with one leaf digest and identical published words. The receiver can compare any
+registered decoding with its retained state and publication by recomputing both digests. -/
 theorem receipt_one {N : Names} {gas : List Word → Nat} {S : Seen} {R : List Word → List Word → List Word → Prop}
     (hR : Meaning N gas S R)
     (res : Residual R (fun _ _ _ _ => False) L H G k play e)
     (ok : Decision k e a f κ count coins)
     (clean : ¬ Failure e R (fun _ _ _ _ => False) L H G k play κ count coins)
     (one : value count = 1) :
-    ∃ s x, e.start a s ∧ Meant N gas S s x f.state ∧ H (L s) x f.state = f.digest := by
-  obtain ⟨s, es, st, len, exec, roll⟩ := reaches_chain res ok clean
-  rw [one] at len
-  match es, exec, len, roll with
-  | [⟨x, t⟩], .push .nil r, _, roll => exact ⟨s, x, st, ⟨R, hR, r⟩, roll⟩
+    (∃ s x, e.start a s ∧ R s x f.state ∧ Meant N gas S s x f.state ∧
+      H (L s) x f.state = f.digest) ∧
+    ∀ s x s₀ x₀, H (L s) x f.state = f.digest → H (L s₀) x₀ f.state = f.digest →
+      (s = s₀ ∧ x = x₀) ∨ Clash H (L s) (L s₀) [⟨x, f.state⟩] [⟨x₀, f.state⟩] ∨
+        (s ≠ s₀ ∧ L s = L s₀ ∧ x = x₀) := by
+  constructor
+  · obtain ⟨s, es, st, len, exec, roll⟩ := reaches_chain res ok clean
+    rw [one] at len
+    match es, exec, len, roll with
+    | [⟨x, t⟩], .push .nil r, _, roll => exact ⟨s, x, st, r, ⟨R, hR, r⟩, roll⟩
+  · intro s x s₀ x₀ decoded pin
+    rcases unroll H (L s) (L s₀) [⟨x, f.state⟩] [⟨x₀, f.state⟩] rfl (decoded.trans pin.symm) with
+      ⟨same, entries⟩ | clash
+    · have words := congrArg Entry.pub (List.cons.inj entries).1
+      by_cases eq : s = s₀
+      · exact .inl ⟨eq, words⟩
+      · exact .inr (.inr ⟨eq, same, words⟩)
+    · exact .inr (.inl clash)
 
-#assert_std_axioms meant_meaning receipt_one
+#assert_std_axioms meant_meaning receipt_one tooth_one_changed_publication
+
+#assert_std_axioms slabMulToWord_sat_iff Meaning.mono Chain.snoc
 
 end Dreggference.Evm.TxCycle

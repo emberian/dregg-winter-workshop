@@ -43,13 +43,17 @@ def plainPorts : Ports := ⟨[0, 1, 2, 3], [4, 5, 6, 7], (List.range 40).map (8 
 def plainStep (S : PlainShape) (inputWords : Nat) : WordCircuit :=
   stepCircuit (plainTxCircuit S) inputWords
 
-/-- **The registered relation is the circuit's satisfaction.** Who discharges `hS`: `decide`
-on the shape. -/
-theorem relation_plain (S : PlainShape) (hS : S.ok = true) (inputWords : Nat) {s x t : List Word}
-    (h : Relation (plainStep S inputWords) plainPorts s x t) :
-    s.length = 4 ∧ t.length = 4 ∧ ∃ w, (plainTxCircuit S).Sat (s ++ t ++ x) w := by
-  obtain ⟨w, sat, _, rfl, rfl, rfl⟩ := h
-  refine ⟨by simp [plainPorts], by simp [plainPorts], w, ?_⟩
+/-- The body of the registered relation, retaining the assignment and all three ports. -/
+def Assignment (S : PlainShape) (inputWords : Nat) (w : Nat → Word) (s x t : List Word) : Prop :=
+  (plainStep S inputWords).Sat w ∧ (∀ q ∈ plainPorts.fixed, w q.1 = q.2) ∧
+    plainPorts.stateIn.map w = s ∧ plainPorts.pub.map w = x ∧ plainPorts.stateOut.map w = t
+
+/-- The very same assignment satisfies the slab circuit. -/
+theorem assignment_sat (S : PlainShape) (hS : S.ok = true) (inputWords : Nat)
+    {w : Nat → Word} {s x t : List Word} (h : Assignment S inputWords w s x t) :
+    s.length = 4 ∧ t.length = 4 ∧ (plainTxCircuit S).Sat (s ++ t ++ x) w := by
+  obtain ⟨sat, _, rfl, rfl, rfl⟩ := h
+  refine ⟨by simp [plainPorts], by simp [plainPorts], ?_⟩
   have hrows : ∀ r ∈ (plainTxCircuit S).andRows, r.Sat w := fun r hr =>
     (slabRowToWord_sat_iff r w).1 (sat.1 _ (List.mem_map_of_mem hr))
   have hmuls : ∀ r ∈ (plainTxCircuit S).mulRows, r.Sat w := fun r hr =>
@@ -67,7 +71,16 @@ theorem relation_plain (S : PlainShape) (hS : S.ok = true) (inputWords : Nat) {s
   exact (sat_iff_pubIo _ _ w).2 ⟨rfl, fun r hr => hrows r hr, hmuls,
     fun rd (hr : rd ∈ ([] : List ShoutReadRow)) => absurd hr List.not_mem_nil⟩
 
-#assert_std_axioms relation_plain
+/-- The registered relation supplies one trace for the word and slab circuits. -/
+theorem relation_plain (S : PlainShape) (hS : S.ok = true) (inputWords : Nat) {s x t : List Word}
+    (h : Relation (plainStep S inputWords) plainPorts s x t) :
+    s.length = 4 ∧ t.length = 4 ∧
+      ∃ w, Assignment S inputWords w s x t ∧ (plainTxCircuit S).Sat (s ++ t ++ x) w := by
+  obtain ⟨w, hw⟩ := h
+  obtain ⟨hs, ht, sat⟩ := assignment_sat S hS inputWords (w := w) (s := s) (x := x) (t := t) hw
+  exact ⟨hs, ht, w, hw, sat⟩
+
+#assert_std_axioms assignment_sat relation_plain
 
 /-! ## What the words name -/
 
@@ -160,26 +173,52 @@ theorem pubBytes_after {s t x : List Word} (hs : s.length = 4) (ht : t.length = 
 
 /-! ## Every shape is a transaction of Jaune -/
 
-/-- What a plain-transfer step's statement hashes (`TxPlainCircuit.plainSeen`): the openings its
-witness spells, the trie before, the sender's, the recipient's and the coinbase's addresses as the
-step's words publish them, and the state's addresses and codes. -/
-abbrev PlainSeen : Seen := fun s x t block p _ T Q =>
-  ∃ (new : Bool) (z : PlainWit) (snd rcp : Address), PlainOk (s ++ t ++ x) new z ∧
+/-- Every opening is decoded from the very assignment that supplies the ports, including the
+shape's choice of recipient path. -/
+structure Decoded (S : PlainShape) (inputWords : Nat) (w : Nat → Word)
+    (s x t : List Word) (z : PlainWit) : Prop where
+  shape : S.ok = true
+  assignment : Assignment S inputWords w s x t
+  sat : (plainTxCircuit S).Sat (s ++ t ++ x) w
+  decoded : z = plainWit S w (s ++ t ++ x)
+  valid : PlainOk (s ++ t ++ x) S.rcp.isNew z
+
+/-- Every registered step yields the openings, even before a block supplies its transaction. -/
+theorem decoded_of_relation (S : PlainShape) (hS : S.ok = true) (n : Nat) {s x t : List Word}
+    (h : Relation (plainStep S n) plainPorts s x t) :
+    ∃ w z, Decoded S n w s x t z := by
+  obtain ⟨_, _, w, hw, sat⟩ := relation_plain S hS n h
+  obtain ⟨z, eq, valid⟩ := plain_proved S hS sat
+  exact ⟨w, z, hS, hw, sat, eq, valid⟩
+
+/-- Even changing the published words along with the openings cannot substitute another
+decoding for this assignment. -/
+#tooth tooth_plain_opening_substitution :
+    ∀ {S : PlainShape} {n : Nat} {w : Nat → Word} {s x t s' x' t' : List Word} {z z' : PlainWit},
+      Decoded S n w s x t z → z ≠ z' → ¬ Decoded S n w s' x' t' z' := by
+  intro S n w s x t s' x' t' z z' h ne h'
+  obtain ⟨_, _, rfl, rfl, rfl⟩ := h.assignment
+  obtain ⟨_, _, rfl, rfl, rfl⟩ := h'.assignment
+  exact ne (h.decoded.trans h'.decoded.symm)
+
+/-- The query list of a particular shape and assignment on the reached state. -/
+abbrev PlainSeenAt (S : PlainShape) (n : Nat) (w : Nat → Word) : Seen := fun s x t block p _ T Q =>
+  ∃ (z : PlainWit) (snd rcp : Address), Decoded S n w s x t z ∧
     Sym.pubNat (s ++ t ++ x) 2 = snd.toNat ∧ Sym.pubNat (s ++ t ++ x) 3 = rcp.toNat ∧
     Q = plainSeen z T p.state snd rcp block.coinbase
 
-/-- **A plain-transfer step is a transaction of Jaune.** For every shape the circuit takes,
-the registered step relation has `Meaning (TxNames PlainNames) plainGas PlainSeen`: from every prefix whose state a
-trie with the root before holds, Jaune's `Body.step` on every transfer the words name, signed by
-the named sender and within the block's gas, succeeds, adds the published gas used to both gas
-counters, and leaves a state held by a trie with the root after; or two of the byte strings the
-step's statement hashes collide (`PlainSeen`).
-Who discharges `hS`: `decide` on the shape (the emitter checks `PlainShape.ok`). -/
-theorem plain_meaning (S : PlainShape) (hS : S.ok = true) (inputWords : Nat) :
-    Meaning (TxNames PlainNames) plainGas PlainSeen (Relation (plainStep S inputWords) plainPorts) := by
+/-- A query list must come from a registered program and its satisfying trace at this step. -/
+abbrev PlainSeen (shapes : List (PlainShape × Nat)) : Seen := fun s x t block p op T Q =>
+  ∃ q ∈ shapes, ∃ w, PlainSeenAt q.1 q.2 w s x t block p op T Q
+
+/-- **A plain transfer with a fixed assignment is a transaction of Jaune.** Each signed,
+named transaction within the block's remaining gas executes and leaves the declared root,
+or the queries computed from this very assignment collide. -/
+theorem plain_meaning_at (S : PlainShape) (hS : S.ok = true) (inputWords : Nat) (w : Nat → Word) :
+    Meaning (TxNames PlainNames) plainGas (PlainSeenAt S inputWords w) (Assignment S inputWords w) := by
   intro s x t h block p op hop T hT hroot
   obtain ⟨tx, index, snd, rfl, hN, hrec, hfit⟩ := hop
-  obtain ⟨hs, ht, w, hsat⟩ := relation_plain S hS inputWords h
+  obtain ⟨hs, ht, hsat⟩ := assignment_sat S hS inputWords h
   have e := fun i => pubNat_words (x := x) hs ht i
   have hroot' : rootOf T = pubBytes (s ++ t ++ x) 0 := by rw [pubBytes_before hs]; exact hroot
   have conclude : ∀ (r : Transaction.Result) (out : BlockOutput),
@@ -202,27 +241,94 @@ theorem plain_meaning (S : PlainShape) (hS : S.ok = true) (inputWords : Nat) :
       hN.fork htype hN.data hrec hfit ((e 0).trans hN.sender) ((e 1).trans hto)
       ((e 2).trans hN.coinbase) ((e 3).trans hN.value) (e 4) (e 5) ((e 6).trans hN.baseFee)
       ((e 7).trans hN.nonce) ((e 8).trans hN.gasLimit) T hT hroot' with
-      ⟨z, -, ok, hc | ⟨r, out, hrun, _, _, hblk, hcum, held⟩⟩
-    · exact .inl ⟨_, ⟨_, z, snd, t', ok, (e 0).trans hN.sender, (e 1).trans hto, rfl⟩, hc⟩
+      ⟨z, hz, ok, hc | ⟨r, out, hrun, _, _, hblk, hcum, held⟩⟩
+    · exact .inl ⟨_, ⟨z, snd, t', ⟨hS, h, hsat, hz, ok⟩,
+        (e 0).trans hN.sender, (e 1).trans hto, rfl⟩, hc⟩
     · exact .inr (conclude r out hrun hblk hcum held)
   · rcases plain_root_legacy S hS hsat (state := p.state) (bout := p.toBlockOutput) (index := index)
       hN.fork htype hcid hN.data hrec hfit ((e 0).trans hN.sender) ((e 1).trans hto)
       ((e 2).trans hN.coinbase) ((e 3).trans hN.value) (e 4) ((e 5).trans hpf)
       ((e 6).trans hN.baseFee) ((e 7).trans hN.nonce) ((e 8).trans hN.gasLimit) T hT hroot' with
-      ⟨z, -, ok, hc | ⟨r, out, hrun, _, _, hblk, hcum, held⟩⟩
-    · exact .inl ⟨_, ⟨_, z, snd, t', ok, (e 0).trans hN.sender, (e 1).trans hto, rfl⟩, hc⟩
+      ⟨z, hz, ok, hc | ⟨r, out, hrun, _, _, hblk, hcum, held⟩⟩
+    · exact .inl ⟨_, ⟨z, snd, t', ⟨hS, h, hsat, hz, ok⟩,
+        (e 0).trans hN.sender, (e 1).trans hto, rfl⟩, hc⟩
     · exact .inr (conclude r out hrun hblk hcum held)
+
+/-- Package the assignment with its registration membership only after applying its semantics. -/
+theorem plain_meaning_of_mem {shapes : List (PlainShape × Nat)}
+    (S : PlainShape) (hS : S.ok = true) (inputWords : Nat) (mem : (S, inputWords) ∈ shapes) :
+    Meaning (TxNames PlainNames) plainGas (PlainSeen shapes) (Relation (plainStep S inputWords) plainPorts) := by
+  intro s x t h block p op hop T hT hroot
+  obtain ⟨w, hw⟩ := h
+  rcases plain_meaning_at S hS inputWords w s x t hw block p op hop T hT hroot with ⟨Q, seen, clash⟩ | ok
+  · exact .inl ⟨Q, ⟨(S, inputWords), mem, w, seen⟩, clash⟩
+  · exact .inr ok
+
+/-- A registration with one shape can report openings only from that shape. -/
+theorem plain_meaning (S : PlainShape) (hS : S.ok = true) (inputWords : Nat) :
+    Meaning (TxNames PlainNames) plainGas (PlainSeen [(S, inputWords)])
+      (Relation (plainStep S inputWords) plainPorts) :=
+  plain_meaning_of_mem S hS inputWords List.mem_cons_self
 
 /-- **Any list of plain-transfer shapes.** The step relation of a registration whose Step
 programs are the shapes `shapes` (with their declared input counts) has the meaning. Who
 discharges `hS`: `decide` on each shape. -/
 theorem plain_listed (shapes : List (PlainShape × Nat)) (hS : ∀ q ∈ shapes, q.1.ok = true) :
-    Meaning (TxNames PlainNames) plainGas PlainSeen (Listed (shapes.map fun q => plainStep q.1 q.2) plainPorts) :=
+    Meaning (TxNames PlainNames) plainGas (PlainSeen shapes) (Listed (shapes.map fun q => plainStep q.1 q.2) plainPorts) :=
   meaning_listed fun c hc => by
     obtain ⟨q, hq, rfl⟩ := List.mem_map.1 hc
-    exact plain_meaning q.1 (hS q hq) q.2
+    exact plain_meaning_of_mem q.1 (hS q hq) q.2 hq
 
+#assert_std_axioms decoded_of_relation tooth_plain_opening_substitution plain_meaning_at plain_meaning_of_mem
 #assert_std_axioms plain_meaning plain_listed
+
+/-- A choice of one registered program and assignment for each triple of port values.
+A cycle receipt need not identify a unique choice. -/
+structure Trace where
+  shape : PlainShape
+  inputs : Nat
+  words : Nat → Word
+
+/-- The registered step relation of the supplied shape list. -/
+abbrev Registered (shapes : List (PlainShape × Nat)) :=
+  Listed (shapes.map fun q => plainStep q.1 q.2) plainPorts
+
+/-- A selection must give a satisfying trace for every transition of the registration.
+Proof irrelevance makes the selected trace depend only on the three port values. -/
+abbrev Pick (shapes : List (PlainShape × Nat)) :=
+  ∀ s x t, Registered shapes s x t →
+    { z : Trace // (z.shape, z.inputs) ∈ shapes ∧ Assignment z.shape z.inputs z.words s x t }
+
+/-- Such a choice exists for every registration, including an empty program list. -/
+theorem pick_exists (shapes : List (PlainShape × Nat)) : Nonempty (Pick shapes) := by
+  refine ⟨fun s x t h => Classical.choice ?_⟩
+  obtain ⟨c, hc, w, hw⟩ := h
+  obtain ⟨q, hq, rfl⟩ := List.mem_map.1 hc
+  exact ⟨⟨⟨q.1, q.2, w⟩, hq, hw⟩⟩
+
+/-- At a step, only the chosen assignment can supply the query list. -/
+abbrev ChosenSeen (shapes : List (PlainShape × Nat)) (pick : Pick shapes) : Seen :=
+  fun s x t block p op T Q =>
+    ∃ h : Registered shapes s x t,
+      let z : Trace := Subtype.val (pick s x t h)
+      PlainSeenAt z.shape z.inputs z.words s x t block p op T Q
+
+/-- All executed histories fold for every fixed selection of satisfying traces. A reported
+clash cannot select a different trace for the same port values. -/
+theorem chosen_folds (shapes : List (PlainShape × Nat)) (hS : ∀ q ∈ shapes, q.1.ok = true)
+    (fin : List Word) (pick : Pick shapes) :
+    Folds (TxNames PlainNames) plainGas (ChosenSeen shapes pick)
+      (Registered shapes) fin (root fin) := by
+  apply folds
+  intro s x t h block p op hop T hT hroot
+  let z := pick s x t h
+  have valid := hS (z.val.shape, z.val.inputs) z.property.1
+  rcases plain_meaning_at z.val.shape valid z.val.inputs z.val.words s x t z.property.2
+      block p op hop T hT hroot with ⟨Q, seen, clash⟩ | ok
+  · exact .inl ⟨Q, ⟨h, seen⟩, clash⟩
+  · exact .inr ok
+
+#assert_std_axioms pick_exists chosen_folds
 
 variable {A ι : Type} {L : Leaf} {H : Compress} {G : Combine} {k : PanZk.Zkvm.CycleKeyList.KeyList ι}
   {play : Play ι} {e : Experiment A ι} {a : A} {f : PanZk.Zkvm.CycleSound.Frame} {κ : Kind}
@@ -235,7 +341,9 @@ rolling digest, and for every block, every body prefix held at `s` and every lis
 those words name in order (signed by the named senders, within the block's gas), Jaune's fold
 succeeds, adds 21,000 gas per transfer to both counters, and ends at a state held at the
 receipt's root and at no other; or at one step, two of the byte strings its statement hashes
-collide (`ChainClash PlainSeen`).
+collide. The exception carries a listed shape and assignment with this step's ports, and
+the decoded openings that generated the queries (`ChainClash (PlainSeen shapes)`). For each
+choice of satisfying traces the final conjunct restricts clashes to that selection.
 
 Who discharges the hypotheses: `hS` is `decide` on each shape; `res` is `CycleSound.Residual`,
 the cycle's one undischarged premise, for the Step relation `Listed` of the shapes (a
@@ -251,10 +359,16 @@ theorem plain_transfers (shapes : List (PlainShape × Nat)) (hS : ∀ q ∈ shap
     (∃ s es, e.start a s ∧ es.length = value count ∧
         Executed (Listed (shapes.map fun q => plainStep q.1 q.2) plainPorts) s es f.state ∧
         rolling H (L s) es = f.digest) ∧
-      Folds (TxNames PlainNames) plainGas PlainSeen (Listed (shapes.map fun q => plainStep q.1 q.2) plainPorts)
-        f.state (root f.state) :=
-  receipt (plain_listed shapes hS) res ok clean
+      Folds (TxNames PlainNames) plainGas (PlainSeen shapes) (Listed (shapes.map fun q => plainStep q.1 q.2) plainPorts)
+        f.state (root f.state) ∧
+      Nonempty (Pick shapes) ∧
+      ∀ pick, Folds (TxNames PlainNames) plainGas (ChosenSeen shapes pick)
+        (Listed (shapes.map fun q => plainStep q.1 q.2) plainPorts) f.state (root f.state) := by
+  obtain ⟨history, run⟩ := receipt (plain_listed shapes hS) res ok clean
+  exact ⟨history, run, pick_exists shapes, chosen_folds shapes hS f.state⟩
 
 #assert_std_axioms plain_transfers
+
+#assert_std_axioms pubNat_words pubBytes_before pubBytes_after
 
 end Dreggference.Evm.TxPlainCycle
