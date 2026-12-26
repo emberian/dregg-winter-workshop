@@ -16,6 +16,9 @@
 //! the message and the accounts, and runs it. An entry of the queue that cannot be taken in goes back to who sent it, and that it cannot is a claim
 //! like the others ([`stuck`](panzk_zkvm::solana_squared::step::stuck)): who makes a batch does not choose which those are.
 
+mod note_log;
+pub use note_log::NoteLog;
+
 use dsig_solana_wire::keccak::{HostKeccak256, Keccak256Oracle};
 use panzk_zkvm::solana_squared::slot_encrypt::{
     L1EnvelopeError, L1EpochEnvelope, L1EpochPublicKey, L1InboxDecryptionShare, combine_l1_inbox_opening,
@@ -802,9 +805,9 @@ pub struct DeskState {
     pub ledger: Ledger,
     pub pool: Option<Pool>,
     pub notes: Option<Arc<Shielded>>,
-    pub leaves: Arc<Vec<Hash>>,
+    pub leaves: Arc<NoteLog<Hash>>,
     /// Nullifiers in order, each with its epoch.
-    pub spent: Arc<Vec<(Hash, u64)>>,
+    pub spent: Arc<NoteLog<(Hash, u64)>>,
     /// The records of the notes that the last batch made. They are published with it, and whoever serves wallets keeps them: no batch asks for an old one.
     pub records: BatchNotes,
     /// The circuits of treasuries admitted so far. Whether a treasury may pay is judged by this and not by what a node happens to have
@@ -1218,7 +1221,14 @@ impl DeskState {
         }
         // They are in the order of their epochs.
         let at = |e: u64| self.spent.partition_point(|x| x.1 < e);
-        Ok((from..=to).map(|e| self.spent[at(e)..at(e + 1)].iter().map(|x| x.0).collect()).collect())
+        let mut spent = self.spent.iter().skip(at(from)).peekable();
+        Ok((from..=to).map(|e| {
+            let mut bucket = Bucket::new();
+            while let Some((nf, _)) = spent.next_if(|x| x.1 == e) {
+                bucket.push(*nf);
+            }
+            bucket
+        }).collect())
     }
 
     /// Where the next batch settles, whose block is in `slot`; none in a slot that is not a later one.
@@ -1248,7 +1258,10 @@ impl DeskState {
         w.opt(self.notes.as_ref(), |w, n| {
             w.u64(n.nullifiers().epoch());
             w.bytes(n.anchors().as_flattened());
-            w.bytes(self.leaves.as_flattened());
+            w.u32((self.leaves.len() * 32) as u32);
+            for cm in self.leaves.iter() {
+                w.fixed(cm);
+            }
             w.u32(self.spent.len() as u32);
             for (nf, epoch) in self.spent.iter() {
                 w.fixed(nf);
@@ -1446,7 +1459,7 @@ impl DeskState {
             }
             sh.restore_pending(p_map);
             s.notes = Some(Arc::new(sh));
-            (s.leaves, s.spent) = (Arc::new(leaves), Arc::new(spent));
+            (s.leaves, s.spent) = (Arc::new(leaves.into()), Arc::new(spent.into()));
         }
         s.holds(env)?;
         Ok(s)
@@ -1712,7 +1725,7 @@ struct Additions {
 }
 
 impl DraftHistory {
-    fn contains(&self, spent: &[(Hash, u64)], nf: &Hash) -> bool {
+    fn contains(&self, spent: &NoteLog<(Hash, u64)>, nf: &Hash) -> bool {
         self.added.nullifiers.contains(nf) || self.prefix.get_or_init(|| spent.iter().map(|x| x.0).collect()).contains(nf)
     }
 
@@ -1726,10 +1739,10 @@ impl DraftHistory {
 
     fn finish(self, state: &mut DeskState) {
         if !self.added.leaves.is_empty() {
-            state.leaves = Arc::new([state.leaves.as_slice(), &self.added.leaves].concat());
+            Arc::make_mut(&mut state.leaves).append(&self.added.leaves);
         }
         if !self.added.spent.is_empty() {
-            state.spent = Arc::new([state.spent.as_slice(), &self.added.spent].concat());
+            Arc::make_mut(&mut state.spent).append(&self.added.spent);
         }
     }
 }
@@ -4517,15 +4530,42 @@ mod tests {
     const SOL: u64 = 1_000_000_000;
 
     #[test]
+    fn note_history_shares_completed_pages_and_seeks_across_epochs() {
+        let rows: Vec<_> = (0u64..4353).map(|i| {
+            let mut nf = [0u8; 32];
+            nf[..8].copy_from_slice(&i.to_le_bytes());
+            (nf, i / 163)
+        }).collect();
+        let mut log = Arc::new(NoteLog::default());
+        for chunk in rows.chunks(119) {
+            let prefix = log.clone();
+            Arc::make_mut(&mut log).append(chunk);
+            assert!(prefix.iter().eq(rows[..prefix.len()].iter()));
+            assert!(log.iter().eq(rows[..log.len()].iter()));
+            if prefix.len() >= 128 {
+                assert!(std::ptr::eq(prefix.iter().next().unwrap(), log.iter().next().unwrap()));
+            }
+            for offset in [0, 127, 128, 511, 4095, log.len(), usize::MAX] {
+                assert!(log.iter().skip(offset).eq(rows[..log.len()].iter().skip(offset)));
+            }
+            for epoch in 0..30 {
+                let before = |x: &(Hash, u64)| x.1 < epoch;
+                assert_eq!(log.partition_point(before), rows[..log.len()].partition_point(before));
+            }
+        }
+    }
+
+    #[test]
     fn draft_membership_matches_ordered_spends_across_rollback_and_epochs() {
         let prefix = vec![([1; 32], 0), ([2; 32], 0), ([3; 32], 1)];
+        let existing = NoteLog::from(prefix.clone());
         let mut accepted = DraftHistory::default();
         let mut trial = accepted.clone();
         assert!(trial.prefix.get().is_none());
         let check = |history: &DraftHistory, log: &[(Hash, u64)]| {
             for n in 0..=9 {
                 let nf = [n; 32];
-                assert_eq!(history.contains(&prefix, &nf), log.iter().any(|x| x.0 == nf));
+                assert_eq!(history.contains(&existing, &nf), log.iter().any(|x| x.0 == nf));
             }
         };
         check(&trial, &prefix);
@@ -4539,7 +4579,7 @@ mod tests {
         accepted = trial;
         let mut discarded = accepted.clone();
         discarded.spend([[6; 32], [7; 32]], 2);
-        assert!(discarded.contains(&prefix, &[7; 32]));
+        assert!(discarded.contains(&existing, &[7; 32]));
         drop(discarded);
         check(&accepted, &log);
         accepted.spend([[8; 32], [9; 32]], 2);
@@ -4579,8 +4619,8 @@ mod tests {
         // Exercise the log boundary with synthetic commitments and nullifiers.
         // The state before clearing keeps its own prefix and its accepted draft tail.
         let mut w = d.w;
-        w.state.leaves = Arc::new(vec![[1; 32]]);
-        w.state.spent = Arc::new(vec![([2; 32], 0)]);
+        w.state.leaves = Arc::new(vec![[1; 32]].into());
+        w.state.spent = Arc::new(vec![([2; 32], 0)].into());
         let original = w.state.clone();
         let before = original.to_bytes();
         let append = |w: &mut Work, n: u8| {
@@ -4598,8 +4638,8 @@ mod tests {
         assert!(!w.is_spent(&[6; 32]));
         assert_eq!(w.state.records.pool.iter().map(|r| r.leaf_index).collect::<Vec<_>>(), [1, 2]);
         let mut expected = w.state.clone();
-        expected.leaves = Arc::new(vec![[1; 32], [3; 32], [7; 32]]);
-        expected.spent = Arc::new(vec![([2; 32], 0), ([4; 32], 1), ([8; 32], 1)]);
+        expected.leaves = Arc::new(vec![[1; 32], [3; 32], [7; 32]].into());
+        expected.spent = Arc::new(vec![([2; 32], 0), ([4; 32], 1), ([8; 32], 1)].into());
         w.history.finish(&mut w.state);
         assert_eq!(w.state.to_bytes(), expected.to_bytes());
         assert_eq!(original.to_bytes(), before);
@@ -5424,7 +5464,7 @@ mod tests {
         for ((c, r), n) in caps.iter().zip(&a.results).zip(&paid.notes) {
             let m = c.mint(&paid.clear, &money, &goods).unwrap();
             assert_eq!([m.money.commitment(), m.goods.commitment()], *n);
-            assert!(n.iter().all(|cm| t.state.leaves[leaves..].contains(cm)));
+            assert!(n.iter().all(|cm| t.state.leaves.iter().skip(leaves).any(|c| c == cm)));
             assert_eq!(r.as_ref().unwrap()["money"], json!(hex::encode(n[0])));
             got[0] += i128::from(m.money.amount);
             got[1] += i128::from(m.goods.amount);
@@ -6116,7 +6156,7 @@ mod tests {
 
         // A state that says something else than its ledger does not read.
         let mut other = t.state.clone();
-        Arc::make_mut(&mut other.spent).pop();
+        other.spent = Arc::new(other.spent.iter().take(other.spent.len() - 1).copied().collect::<Vec<_>>().into());
         assert!(DeskState::from_bytes(&t.member, &other.to_bytes()).is_err());
         let mut other = t.state.clone();
         other.pool.as_mut().unwrap().fees += 1;
