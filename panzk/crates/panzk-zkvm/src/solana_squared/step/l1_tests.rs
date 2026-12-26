@@ -449,7 +449,7 @@ fn what_a_proof_is_made_of() {
 /// A closed batch passes the machine under its room's key, and its proof names no claim. A room has one key, whatever claims a batch in it has.
 #[test]
 fn a_closed_batch_is_checked_a_piece_at_a_time() {
-    use super::super::closed::{Closed, FEE, Opening, Order, ROOMS, Transfer, order, tests::keyed_batch};
+    use super::super::closed::{Closed, FEE, Opening, Order, ROOMS, Transfer, order, tests::keyed_batch, tests::panel_batch};
     let names = Opening { id: [3; 50], chain: [4; 50] };
     let mut b = Batch::new(names.instance(), &Ledger::genesis(vec![], &[]).unwrap());
     b.deposit([77, 0, 0, 0], 1_000_000).unwrap();
@@ -464,7 +464,7 @@ fn a_closed_batch_is_checked_a_piece_at_a_time() {
     for (name, room) in ROOMS {
         let (programs, counts, opening) = (programs(name), room.counts().unwrap(), Opening1::of_room(name));
         let mut last = None;
-        for (what, c) in [("orders", Some(orders.clone())), ("what keys say", (name == "keyed").then(keyed_batch))] {
+        for (what, c) in [("orders", (name != "panel").then(|| orders.clone())), ("what keys say", (name == "keyed").then(keyed_batch)), ("a panel's seals", (name == "panel").then(panel_batch))] {
             let Some(c) = c else { continue };
             let t = std::time::Instant::now();
             let (p, _) = c.prove_l1(opening, &counts, [5; 32]).unwrap();

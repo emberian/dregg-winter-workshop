@@ -9,10 +9,12 @@ use dsig_solana_wire::finality::{FINAL_BYTES, Final};
 use super::audit::{Conviction, Fault};
 use super::book::{Entry, Outcome, Path, Place, Record};
 use super::line::{Instance, Line, Rule, Said, Shown, Sight, Step, Turn};
+use super::panel::{Certificate, PanelLeg, PanelMove, PanelTerms, Sealers};
 use super::{Act, Agreed, Arbiter, BookLeg, BookMove, LaneKey, LaneLeg, LaneState, Move, Own, Panel, Party, Reached, Terms, Voice, Word};
 use crate::solana_squared::Account;
 use crate::solana_squared::certified::{Certified, NAMED_BYTES, Weights};
 use crate::solana_squared::step::settle::Opening;
+use crate::solana_squared::step::{Root, Signature};
 
 pub trait Wire: Sized {
     fn put(&self, out: &mut Vec<u8>);
@@ -139,8 +141,8 @@ fields! {
     Shown { line, sight }
     Said { line, since, record, paths }
     Conviction { line, fault }
-    Party { vault, payer, payee, asset, amount, follows }
-    Arbiter { vault, deadline }
+    Party { vault, payer, payee, asset, amount, follows, trees }
+    Arbiter { vault, deadline, seals }
     Panel { arbiters, answers, patience }
     Terms { parties, panel, passes_convicted, instances }
     Voice { arbiter, word }
@@ -150,6 +152,62 @@ fields! {
     LaneKey { step, party }
     LaneLeg { key, before, reached, agreed, action }
     BookLeg { path, action }
+    Sealers { answers, trees }
+    Certificate { sealers, view, outcome, seals }
+    PanelTerms { root, step, payee, payer, lamports, asset, amount }
+    PanelLeg { terms, action }
+}
+
+impl Wire for [Root; 2] {
+    fn put(&self, out: &mut Vec<u8>) {
+        self.iter().for_each(|r| r.put(out));
+    }
+    fn get(b: &mut &[u8]) -> Option<Self> {
+        Some([Wire::get(b)?, Wire::get(b)?])
+    }
+}
+
+impl Wire for Signature {
+    fn put(&self, out: &mut Vec<u8>) {
+        out.extend(Signature::to_bytes(self));
+    }
+    fn get(b: &mut &[u8]) -> Option<Self> {
+        Signature::from_bytes(split(b, Signature::BYTES)?)
+    }
+}
+
+impl Wire for (u32, Signature) {
+    fn put(&self, out: &mut Vec<u8>) {
+        self.0.put(out);
+        self.1.put(out);
+    }
+    fn get(b: &mut &[u8]) -> Option<Self> {
+        Some((Wire::get(b)?, Wire::get(b)?))
+    }
+}
+
+impl Wire for PanelMove {
+    fn put(&self, out: &mut Vec<u8>) {
+        match self {
+            PanelMove::Fund => out.push(0),
+            PanelMove::Take { certificate, signature } => {
+                out.push(1);
+                certificate.put(out);
+                signature.put(out);
+            }
+            PanelMove::Rest { signature } => {
+                out.push(2);
+                signature.put(out);
+            }
+        }
+    }
+    fn get(b: &mut &[u8]) -> Option<Self> {
+        Some(match kind(b, 3)? {
+            0 => PanelMove::Fund,
+            1 => PanelMove::Take { certificate: Wire::get(b)?, signature: Wire::get(b)? },
+            _ => PanelMove::Rest { signature: Wire::get(b)? },
+        })
+    }
 }
 
 impl Wire for Outcome {

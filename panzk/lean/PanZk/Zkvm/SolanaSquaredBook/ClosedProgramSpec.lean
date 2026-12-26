@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.Zkvm.SolanaSquaredBook.Program
+import PanZk.Zkvm.SolanaSquaredBook.CrossRootPanel
 import PanZk.ZkLean.AgileVerifierMachine
 
 /-!
@@ -50,8 +51,8 @@ structure Prog where
   keyWords : Nat
 
 /-- **The programs of this book**: the two verifiers of one message of the wallet with two assets and a guard key (`AgileVerifier.wallet`), which open a chain and
-a tree. -/
-def programs : List Prog := [⟨directCode, 0⟩, ⟨treeCode, 0⟩]
+a tree; and an account that a panel of arbiters lets go (`CrossRoot.panelCode`). -/
+def programs : List Prog := [⟨directCode, 0⟩, ⟨treeCode, 0⟩, ⟨CrossRoot.panelCode, CrossRoot.keyWords⟩]
 
 /-- Where the digest of a key that is program `i` starts: a block of its own, with the asset of its second port. -/
 def progHead (asset : Word) (i : Nat) : Dg := ⟨16#64, asset, BitVec.ofNat 64 i, 0#64⟩

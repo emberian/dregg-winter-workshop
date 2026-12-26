@@ -28,6 +28,8 @@ use crate::sem_vm::{SemExecution, SemHidingPolicy, SemOutcome, SemProveOptions, 
 use crate::bushel_host::digest50;
 use crate::solana_slot::account_proof::AccountInfoSnapshot;
 use crate::solana_slot::partial_zk::SPL_TOKEN_PROGRAM_ID;
+use crate::solana_squared::atomic::book::Outcome;
+use crate::solana_squared::atomic::panel;
 use crate::solana_squared::evidence::{StepChain, step_account};
 use crate::solana_squared::{Account, Digest, VkAccount};
 
@@ -575,21 +577,25 @@ pub struct Room {
     /// Members of a key of several, and how many of them sign. What counts is all the members, and all the signatures, that the batch shows.
     pub members: usize,
     pub signers: usize,
+    /// Legs by which a panel of arbiters has an account pay ([`crate::solana_squared::atomic::panel`]). Each is in a transaction of its own, with a leg under a key of one.
+    pub panels: usize,
 }
 
 const NONE: Room = Room {
     ticks: 0, credits: 0, deposits: 0, lamports: 0, tokens: 0, registers: 0, transactions: 0, exits: 0, legs: 0, several: 0, signed: 0, agreed: 0, floors: 0, members: 0, signers: 0,
+    panels: 0,
 };
 
 /// The rooms, by the names of the directories that their shapes and programs are in, beside the batches'. Each kind of item a room has costs every check in it, so
 /// `closed` is for orders alone. `keyed` has every kind of claim that the program checks, so a batch may have orders and claims of keys, and it has every region that
-/// `closed` has: the rows of its circuits serve both ([`super::l1::Programs`]).
-pub const ROOMS: [(&str, Room); 2] = [
+/// `closed` has: the rows of its circuits serve both ([`super::l1::Programs`]). `panel` is for the accounts that a panel of arbiters lets go, whose lane is a wide circuit, and has rows of its own.
+pub const ROOMS: [(&str, Room); 3] = [
     ("closed", Room { ticks: 4, credits: 8, lamports: 8, tokens: 8, ..NONE }),
     ("keyed", Room {
         ticks: 4, credits: 4, deposits: 4, lamports: 4, tokens: 4, registers: 4, transactions: 4, exits: 4, legs: 4, several: 4, signed: 2, agreed: 2, floors: 4, members: 5,
-        signers: 3,
+        signers: 3, ..NONE
     }),
+    ("panel", Room { ticks: 4, credits: 4, deposits: 4, registers: 2, panels: 2, ..NONE }),
 ];
 
 impl Room {
@@ -616,12 +622,22 @@ impl Room {
         let sign = |m: &Root| keys.sign_change(0, m).expect("the first of its nonces");
         let agree = |m: &Root| Shown::Several { threshold, members: (0..self.members).map(|i| (keys.vk(), (i < self.signers).then(|| sign(m)))).collect() };
 
+        // An account that a panel lets go, for each such leg, and one that it pays, whose holder has the same keys.
+        let (escrow, payee) = (|i: usize| -> Root { [1 << 25 | i as u64, 0, 0, 0] }, |i: usize| -> Root { [1 << 26 | i as u64, 0, 0, 0] });
+        let trees: Vec<Keys> = (0..if self.panels > 0 { panel::SEATS as u8 } else { 0 }).map(|i| Keys::new([32 + i; 32])).collect();
+        let sealers = panel::Sealers { answers: panel::SEATS as u64, trees: trees.iter().map(Keys::vk).collect() };
+        let terms = panel::PanelTerms { root: sealers.root(), step: [6; 4], payee: keys.vk(), payer: keys.vk(), lamports: 0, asset: 0, amount: 0 };
+        for i in 0..self.panels {
+            genesis.extend([(escrow(i), super::account(&terms.vk(), &panel::OPEN)), (payee(i), super::account(&keys.vk(), &ZERO))]);
+        }
+
         let names = Opening { id: [1; 50], chain: [2; 50] };
         let mut b = Batch::new(names.instance(), &Ledger::genesis(genesis, &[next])?);
         (0..self.ticks).for_each(|_| b.tick());
         let [src, dst] = accounts.each_ref().map(|a| root_at(&a.pubkey, 0).expect("32 bytes"));
         [src, dst].into_iter().chain((2..self.credits).map(|_| payer)).try_for_each(|k| b.deposit(k, 1))?;
-        (0..self.deposits).try_for_each(|_| b.deposit(holder(0), self.exits as u64))?;
+        let funded = if of_several.is_empty() { payee(0) } else { holder(0) };
+        (0..self.deposits).try_for_each(|_| b.deposit(funded, self.exits as u64))?;
         (0..self.registers as u64).try_for_each(|i| b.register([1 << 20 | i, 1, 0, 0]))?;
         let mut shown = Vec::new();
         for i in 0..self.lamports as u64 {
@@ -649,6 +665,22 @@ impl Room {
                 made.push(StepLeg { key: holder(i), commitment: ZERO, moves, auth });
             }
             b.transaction(&Transaction { salt, legs: made, exits, ..Transaction::default() })?;
+        }
+        for i in 0..self.panels {
+            let salt = [i as u64, 3, 0, 0];
+            let (tx, none) = (tx_of(&salt, &[], [escrow(i), payee(i)].into_iter()), Moves::lamports(0));
+            let digest = |b: &Batch, k: Root, to: &Root| b.leg_digest(&tx, &k, to, &none).ok_or(StepError::NoAccount);
+            let outcome = Outcome::Commit;
+            let seals = trees.iter().enumerate().map(|(i, k)| (i as u32, k.sign(0, &panel::sealed(&terms.step, 0, outcome, i as u32)).expect("the first of its keys"))).collect();
+            let certificate = panel::Certificate { sealers: sealers.clone(), view: 0, outcome, seals };
+            let action = panel::PanelMove::Take { certificate, signature: sign(&digest(&b, escrow(i), &panel::DONE)?) };
+            shown.push(Shown::from(&panel::PanelLeg { terms, action }));
+            let other = sign(&digest(&b, payee(i), &ZERO)?);
+            let legs = vec![
+                StepLeg { key: escrow(i), commitment: panel::DONE, moves: none, auth: Auth::Claimed },
+                StepLeg { key: payee(i), commitment: ZERO, moves: none, auth: Auth::Signed(other) },
+            ];
+            b.transaction(&Transaction { salt, legs, ..Transaction::default() })?;
         }
         for i in legs..legs + changes {
             let m = consent_of(&b, &holder(i), &next).ok_or(StepError::NoAccount)?;

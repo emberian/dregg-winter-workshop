@@ -399,6 +399,7 @@ import PanZk.Zkvm.FractalSolanaSquared
 import PanZk.Zkvm.ShieldedPublicLiquidity
 import PanZk.Zkvm.ShieldedIntentReclaim
 import PanZk.Zkvm.ShieldedFrozenExit
+import PanZk.Zkvm.SolanaSquaredBook.CrossRootPanelSound
 import PanZk.Zkvm.SolanaSquaredBook.NotesOut
 import PanZk.Zkvm.PrivateTier
 import PanZk.Zkvm.PrivateL3Svm

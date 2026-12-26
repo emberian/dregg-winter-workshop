@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.Zkvm.SolanaSquaredBook.BatchSpan
 import PanZk.Zkvm.SolanaSquaredBook.ClosedSound
+import PanZk.Zkvm.SolanaSquaredBook.CrossRootPanelSound
 import PanZk.Zkvm.SolanaSquaredBook.L1Vault
 import PanZk.Zkvm.SolanaSquaredBook.WindOut
 import PanZk.Zkvm.SolanaSquaredBook.LedgersOut

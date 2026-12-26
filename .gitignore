@@ -758,6 +758,11 @@ dreggference/web/public/*.wasm
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_l1/keyed/calls.txt
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_l1/keyed/shape.txt
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_l1/keyed/runs.txt
+/panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_l1/panel/header.txt
+/panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_l1/panel/cursors.txt
+/panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_l1/panel/calls.txt
+/panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_l1/panel/shape.txt
+/panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_l1/panel/runs.txt
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_closing.digest
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_closing.semstate
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/orders/header.txt
@@ -790,6 +795,7 @@ dreggference/web/public/*.wasm
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_l1/floor/verifier.vops
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_l1/huge/verifier.vops
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_l1/keyed/verifier.vops
+/panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_l1/panel/verifier.vops
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_l1/large/verifier.vops
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_l1/open/verifier.vops
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_l1/queue/verifier.vops

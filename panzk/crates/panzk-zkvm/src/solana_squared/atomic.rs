@@ -36,12 +36,14 @@
 //! table by certified states alone ([`line`]). A table that signs after its days is not listened to. What is not followed: a table that L1 took up anew because an instance had
 //! no quorum for days (`dsig_solana_wire::finality::anew`). Such an arbiter is one that does not answer.
 //!
-//! These legs are claims that the stakers of an instance check before they sign its batch. L1 does not check them, and no proof does yet, so a batch with one settles only in a vault that takes its stakers' certificate for that: a vault
-//! that names a step ledger does not settle it (`step::l1_claims`). Two accounts of one ledger, a private child's and a venue's, need none of this: one transaction has a leg of each, and the ledger's proof has both or neither.
+//! These legs are claims that the stakers of an instance check before they sign its batch. L1 does not check them, so a batch with one settles only in a vault that takes its stakers' certificate for that: a vault
+//! that names a step ledger does not settle it (`step::l1_claims`). A party may instead have what it gives in an account of [`panel`], under a key that is a program: there the arbiters seal what they accepted, and the proof of the
+//! closed step book reads their seals, so nobody is left a claim to check. Two accounts of one ledger, a private child's and a venue's, need none of this: one transaction has a leg of each, and the ledger's proof has both or neither.
 
 pub mod audit;
 pub mod book;
 pub mod line;
+pub mod panel;
 pub mod wire;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -72,6 +74,8 @@ pub struct Party {
     /// The slot of its ledger from which anybody moves on, for its account, the statements that the instances' words are taken from ([`Move::Follow`]). Well after the arbiters'
     /// deadlines: from then on the account is not shown to be confirmed any more.
     pub follows: u64,
+    /// The trees of one-time keys of the payee and the payer, when what this party gives is in an account that the proof of a batch lets go ([`panel`]). Without them it is in one under [`LaneKey`].
+    pub trees: Option<[Root; 2]>,
 }
 
 /// One of the panel.
@@ -80,6 +84,8 @@ pub struct Arbiter {
     pub vault: Address,
     /// The slot of its ledger from which it is for no commit that is not locked, and may leave the first view.
     pub deadline: u64,
+    /// The root of the tree of one-time keys by which it seals, for this step alone, what it accepted ([`panel::seal`]). Zero for one that seals nothing.
+    pub seals: Root,
 }
 
 /// The arbiters, and how many of them end a step (Lean `ArbiterPanel.Panel`).
@@ -150,6 +156,7 @@ impl Terms {
             && named == parties.union(&arbiters).copied().collect()
             && self.instances.iter().all(Instance::sound)
             && self.parties.iter().all(|p| p.amount > 0 && i64::try_from(p.amount).is_ok())
+            && (self.parties.iter().all(|p| p.trees.is_none()) || self.sealers().is_some_and(|s| !s.trees.contains(&super::step::ZERO)))
     }
 }
 
@@ -199,8 +206,12 @@ impl Known<'_> {
     fn holds(&self, i: usize, shown: &Shown, states: &[LaneState]) -> Result<(), String> {
         let p = &self.terms.parties[i];
         let v = self.of(&p.vault, |of| shown.check(of).cloned()).map_err(|e| format!("party {i}: {e}"))?;
-        let v = v.as_vk().filter(|v| v.vk == wide(&short(&LaneKey { step: self.id, party: i as u32 }.digest()))).ok_or_else(|| format!("party {i}: an account under another key"))?;
-        if !states.iter().any(|s| v.commitment == wide(&s.commitment(&[]))) || net(&v.port, p.asset) < i128::from(p.amount) {
+        let proven = self.terms.proven(i);
+        let vk = proven.map_or_else(|| short(&LaneKey { step: self.id, party: i as u32 }.digest()), |t| t.vk());
+        let v = v.as_vk().filter(|v| v.vk == wide(&vk)).ok_or_else(|| format!("party {i}: an account under another key"))?;
+        // One that the proof lets go pays nobody before the panel has decided, so it is there as one that is confirmed is.
+        let there = if proven.is_some() { v.commitment == wide(&panel::OPEN) } else { states.iter().any(|s| v.commitment == wide(&s.commitment(&[]))) };
+        if !there || net(&v.port, p.asset) < i128::from(p.amount) {
             return Err(format!("party {i}: what it gives is not there"));
         }
         Ok(())

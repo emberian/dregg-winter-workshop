@@ -27,6 +27,7 @@ pub fn read_header(bytes: &[u8]) -> Result<Header, String> {
 use panzk_zkvm::sem_vm::SemVmZkProof;
 use panzk_zkvm::solana_slot::account_proof::AccountInfoSnapshot;
 use panzk_zkvm::solana_squared::atomic::wire::Wire as _;
+use panzk_zkvm::solana_squared::atomic::panel::PanelLeg;
 use panzk_zkvm::solana_squared::atomic::{BookLeg, LaneLeg};
 use panzk_zkvm::solana_squared::batch::Availability;
 use panzk_zkvm::solana_squared::agent;
@@ -1074,6 +1075,7 @@ const MESSAGE: u8 = 7;
 /// The tag of the leg of a ledger below.
 const CHILD: u8 = 41;
 const BROUGHT: u8 = 14;
+const PANEL: u8 = 44;
 
 pub fn write_claim_proof(w: &mut BinWriter, p: &Proof) -> Result<(), String> {
     match p {
@@ -1269,6 +1271,10 @@ pub fn write_claim_proof(w: &mut BinWriter, p: &Proof) -> Result<(), String> {
         }
         Proof::Lane(l) => {
             w.u8(11);
+            w.bytes(&l.to_bytes());
+        }
+        Proof::Panel(l) => {
+            w.u8(PANEL);
             w.bytes(&l.to_bytes());
         }
         Proof::Book(l) => {
@@ -1595,6 +1601,8 @@ pub enum AcrossProof {
     Signed { signer_pubkey_hex: String, signature_hex: String },
     /// `atomic::LaneLeg::to_bytes`.
     Lane(String),
+    /// `atomic::panel::PanelLeg::to_bytes`.
+    Panel(String),
     /// `atomic::BookLeg::to_bytes`.
     Book(String),
 }
@@ -1608,6 +1616,7 @@ impl AcrossLeg {
                 signature: crate::config::decode_hex_exact("signature_hex", signature_hex)?,
             },
             AcrossProof::Lane(b) => Proof::Lane(Box::new(LaneLeg::from_bytes(&bytes(b)?).ok_or("not a leg of a step's account")?)),
+            AcrossProof::Panel(b) => Proof::Panel(Box::new(PanelLeg::from_bytes(&bytes(b)?).ok_or("not a leg of a panel's account")?)),
             AcrossProof::Book(b) => Proof::Book(Box::new(BookLeg::from_bytes(&bytes(b)?).ok_or("not an entry of a book")?)),
         })
     }
@@ -1671,6 +1680,7 @@ pub fn read_claim_proof(r: &mut BinReader<'_>) -> Option<Proof> {
         }
         11 => Proof::Lane(Box::new(LaneLeg::from_bytes(r.slice(MOST_ACROSS)?)?)),
         12 => Proof::Book(Box::new(BookLeg::from_bytes(r.slice(MOST_ACROSS)?)?)),
+        PANEL => Proof::Panel(Box::new(PanelLeg::from_bytes(r.slice(1 << 17)?)?)),
         0 => Proof::Signed {
             desc: read_vk_desc(r)?,
             signature: r.fixed::<64>()?,

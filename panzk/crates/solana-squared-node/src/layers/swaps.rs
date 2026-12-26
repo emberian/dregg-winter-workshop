@@ -247,10 +247,10 @@ impl Swap {
     fn new(seed: &[u8], how: How) -> Result<Self, String> {
         let people = [0, 1].map(|i| key(seed, b"person", i));
         let nets = [Net::new(seed, 0, &people)?, Net::new(seed, 1, &people)?];
-        let party = |i: usize, amount| Party { vault: nets[i].vault, payer: addr(&people[i]), payee: addr(&people[1 - i]), asset: asset(i), amount, follows: FOLLOWS };
+        let party = |i: usize, amount| Party { vault: nets[i].vault, payer: addr(&people[i]), payee: addr(&people[1 - i]), asset: asset(i), amount, follows: FOLLOWS, trees: None };
         let terms = Terms {
             parties: vec![party(0, TICKETS), party(1, COINS)],
-            panel: Panel { arbiters: nets.iter().map(|n| Arbiter { vault: n.vault, deadline: DEADLINE }).collect(), answers: 2, patience: PATIENCE },
+            panel: Panel { arbiters: nets.iter().map(|n| Arbiter { vault: n.vault, deadline: DEADLINE, seals: [0; 4] }).collect(), answers: 2, patience: PATIENCE },
             passes_convicted: true,
             instances: nets.iter().map(Net::instance).collect(),
         };

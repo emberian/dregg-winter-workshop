@@ -3,6 +3,8 @@
 //! claims, so nothing is carried out on L1 and no account of claims is opened. So does one with legs and changes of key that several keys agree to.
 use super::*;
 use panzk_zkvm::solana_squared::evidence::step_account;
+use panzk_zkvm::solana_squared::atomic::book::Outcome;
+use panzk_zkvm::solana_squared::atomic::panel;
 use panzk_zkvm::solana_squared::step::closed::{self, Closed, KeyList, Opening, Order, Shown, TokenTransfer, Transfer, consent_of, key_of_several, order, order_tokens};
 
 const BOB: Address = [0xB0; 32];
@@ -237,6 +239,45 @@ fn a_batch_of_what_keys_say_settles_without_its_claims() {
     let first = dsig_solana_wire::ledger_run::next_first(1).unwrap();
     assert_eq!((key(&treasury), key(&other)), (Some((step::wide(&next), first)), Some((step::wide(&next), first))));
     assert!(matches!(after.get(&root_of(&BOB)), Some(Account::Svm { lamports: 300_000, .. })));
+}
+
+/// What one party gives in a step across instances is in an account that three arbiters let go, two of whom decide. The vault takes proofs and no committee's word for a claim: the batch in which the account pays, by what two of
+/// them accepted in the second view, settles by its proof.
+#[test]
+fn an_account_that_a_panel_lets_go_settles_without_its_claims() {
+    let [own, payee] = [31, 33].map(|n| Keys::new([n; 32]));
+    let trees: Vec<Keys> = (41..44).map(|n| Keys::new([n; 32])).collect();
+    let sealers = panel::Sealers { answers: 2, trees: trees.iter().map(Keys::vk).collect() };
+    let terms = panel::PanelTerms { root: sealers.root(), step: [8; 4], payee: payee.vk(), payer: own.vk(), lamports: 2_000_000, asset: 0, amount: 0 };
+    let (escrow, other) = (root_of(&TREASURY), root_of(&ONE));
+    let mut o = orders(&[], vec![(escrow, step::account(&terms.vk(), &panel::OPEN)), (other, step::account(&own.vk(), &[0; 4]))], &[]);
+    let b = &mut o.batch;
+    b.deposit(other, 5_000_000).unwrap();
+    let mut shown = Vec::new();
+    let mut before = Vec::new();
+    for (nonce, moved, after) in [(0, 2_000_000, panel::OPEN), (1, -2_000_000, panel::DONE)] {
+        before.push(b.ledger().commitment());
+        let salt = [90 + nonce, 0, 0, 0];
+        let tx = tx_of(&salt, &[], [escrow, other].into_iter());
+        let (mine, others) = (Moves::lamports(moved), Moves::lamports(-moved));
+        let leg = b.leg_digest(&tx, &escrow, &after, &mine).unwrap();
+        let action = if nonce == 0 {
+            panel::PanelMove::Fund
+        } else {
+            let seals = [0, 2].map(|i| (i, trees[i as usize].sign(1, &panel::sealed(&terms.step, 1, Outcome::Commit, i)).unwrap())).to_vec();
+            panel::PanelMove::Take { certificate: panel::Certificate { sealers: sealers.clone(), view: 1, outcome: Outcome::Commit, seals }, signature: payee.sign(0, &leg).unwrap() }
+        };
+        shown.push(Shown::from(&panel::PanelLeg { terms, action }));
+        let signed = own.sign(nonce, &b.leg_digest(&tx, &other, &[2, 0, 0, 0], &others).unwrap()).unwrap();
+        let legs = vec![
+            StepLeg { key: escrow, commitment: after, moves: mine, auth: Auth::Claimed },
+            StepLeg { key: other, commitment: [2, 0, 0, 0], moves: others, auth: Auth::Signed(signed) },
+        ];
+        b.transaction(&Transaction { salt, legs, ..Transaction::default() }).unwrap();
+    }
+    // The ledger in which the account has not paid is not the one that the proof is of.
+    let after = settles("panel", &o, &shown, &[(5_000_000, ONE)], &[], &[before[1], o.genesis.commitment()]);
+    assert!(matches!(after.get(&escrow), Some(Account::Vk(v)) if v.commitment == step::wide(&panel::DONE) && net(&v.port, 0) == 0));
 }
 
 /// The step book's own proof of the batch, under a vault that takes it, does not settle by itself: what a closed proof is for.

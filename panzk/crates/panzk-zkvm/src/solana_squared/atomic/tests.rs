@@ -24,6 +24,8 @@ use crate::solana_squared::step::settle::header_of;
 use crate::solana_squared::step::{Auth, Batch, Ledger, Moves, StepLeg, Transaction, asset_of, mint_entry, tx_of};
 use crate::solana_squared::{Account, NATIVE, VkAccount, solana_key};
 
+mod panel;
+
 const PLAIN: Root = [7, 0, 0, 0];
 const FIRST: Place = Place::Prepare(0);
 
@@ -140,6 +142,7 @@ impl Net {
         for p in &proofs {
             match p {
                 Proof::Lane(l) => goes_and_comes(&**l),
+                Proof::Panel(l) => goes_and_comes(&**l),
                 Proof::Book(l) => goes_and_comes(&**l),
                 _ => {}
             }
@@ -349,10 +352,10 @@ fn scene(m: u8, answers: u32, passes_convicted: bool) -> Scene {
     let deed = Net::new(0x11, Some((ALICE, DEED, 1)), &[(0, table(20))]);
     let money = Net::new(0x12, Some((BO, MONEY, 1_000)), &[(0, table(30))]);
     let arbiters: Vec<Net> = (0..m).map(|i| Net::new(0x21 + i, None, &[(0, table(40 + 20 * i)), (1, table(50 + 20 * i))])).collect();
-    let party = |net: &Net, payer, payee, m, amount| Party { vault: net.vault, payer: addr(payer), payee: addr(payee), asset: asset_of(&mint(m)), amount, follows: FOLLOWS };
+    let party = |net: &Net, payer, payee, m, amount| Party { vault: net.vault, payer: addr(payer), payee: addr(payee), asset: asset_of(&mint(m)), amount, follows: FOLLOWS, trees: None };
     let terms = Terms {
         parties: vec![party(&deed, ALICE, BO, DEED, 1), party(&money, BO, ALICE, MONEY, PRICE)],
-        panel: Panel { arbiters: arbiters.iter().map(|n| Arbiter { vault: n.vault, deadline: DEADLINE }).collect(), answers, patience: PATIENCE },
+        panel: Panel { arbiters: arbiters.iter().map(|n| Arbiter { vault: n.vault, deadline: DEADLINE, seals: [0; 4] }).collect(), answers, patience: PATIENCE },
         passes_convicted,
         instances: [&deed, &money].into_iter().chain(&arbiters).map(|n| n.instance(n.number())).collect(),
     };
@@ -956,7 +959,7 @@ fn the_name_is_of_all_the_terms() {
 /// The bound of Lean's `price`, and that every record reads back as itself alone.
 #[test]
 fn the_numbers_of_a_panel() {
-    let panel = |m: u8, answers| Panel { arbiters: (0..m).map(|i| Arbiter { vault: [i; 32], deadline: 0 }).collect(), answers, patience: 1 };
+    let panel = |m: u8, answers| Panel { arbiters: (0..m).map(|i| Arbiter { vault: [i; 32], deadline: 0, seals: [0; 4] }).collect(), answers, patience: 1 };
     for m in 1..=6u8 {
         for l in 0..=u32::from(m) + 1 {
             let p = panel(m, l);

@@ -45,7 +45,7 @@ impl Opening1 {
     /// batch are proved in seconds either way; the larger ones, and the certificates', stay at `2^-4`.
     pub fn of_room_at(target: BinTarget, name: &str) -> Self {
         let even = ChainOpening::EVEN;
-        let log_inv_rate = if matches!(name, "small" | "large" | "open" | "claims" | "closed" | "keyed") { 6 } else { even.log_inv_rate };
+        let log_inv_rate = if matches!(name, "small" | "large" | "open" | "claims" | "closed" | "keyed" | "panel") { 6 } else { even.log_inv_rate };
         Self { target, shape: ChainOpening { log_inv_rate, ..even } }
     }
 
@@ -139,6 +139,7 @@ impl Programs {
     fn whole(name: &str) -> &str {
         match name {
             super::l1_floor::ROOM | super::fold::ROOT => name,
+            "panel" => name,
             _ if super::closed::ROOMS.iter().any(|r| r.0 == name) => "keyed",
             _ => "claims",
         }

@@ -75,6 +75,7 @@ use dsig_field::rng::XofRng;
 use dsig_slab::SlabCircuitProof;
 
 use super::agent::{self, AgentLeg};
+use super::atomic::panel::PanelLeg;
 use super::atomic::{self, BookLeg, LaneKey, LaneLeg};
 use super::basket_market::{MarketKey, MarketLeg, Store};
 use super::batch::{BatchProof, receive};
@@ -489,6 +490,8 @@ pub enum Proof {
     Child(Box<ChildLeg>),
     /// A move of what a party gives in a step across instances.
     Lane(Box<LaneLeg>),
+    /// The same of an account whose key is the panel's program, which the proof of the closed step book runs too.
+    Panel(Box<PanelLeg>),
     /// An entry of the instance's book.
     Book(Box<BookLeg>),
     /// A move of a contract with a bounty.
@@ -1837,6 +1840,7 @@ impl Backend<Proof> for Verifier<'_> {
             }),
             Proof::Child(p) if p.code.digest() == *vk => self.step_ledger().and_then(|of| p.verify(self.world, of, vk, st)),
             Proof::Lane(p) if self.name(&p.key.digest()) == *vk => self.step_ledger().and_then(|of| p.check(&of.instance(), st, &self.usage(vk, st))),
+            Proof::Panel(p) if step::wide(&p.terms.vk()) == *vk => self.step_ledger().and_then(|_| p.check(st, &step::narrow(&self.usage(vk, st)).ok_or("not a leg's digest")?)),
             Proof::Book(p) if self.name(&VkDesc::Book.digest()) == *vk => self.step_ledger().and_then(|of| p.check(&of.instance(), st, &self.world.tables)),
             Proof::Filled(f) if self.name(&VkDesc::Signer(f.signer).digest()) == *vk => {
                 self.step_ledger().and_then(|of| self.orders.filled(&step::wide(&of.instance()), st, f))

@@ -476,7 +476,7 @@ fn wallet_batch(program: usize) -> (Batch, Vec<Shown>) {
 /// wallet do.
 #[test]
 fn a_closed_batch_runs_the_program_of_a_key() {
-    for program in 0..program::programs().len() {
+    for program in 0..program::PANEL {
         let (b, shown) = wallet_batch(program);
         assert!(matches!(b.claims(), [Claim::Leg { .. }, Claim::Leg { .. }]));
         let step = b.run().unwrap().statement;
@@ -495,7 +495,7 @@ fn a_closed_batch_runs_the_program_of_a_key() {
 #[test]
 fn a_closed_batch_runs_no_program_wrongly() {
     let refused = |c: Closed| matches!(c.run(), Err(StepError::Refused));
-    for program in 0..program::programs().len() {
+    for program in 0..program::PANEL {
         let (w, from) = wallet(program);
         let fresh = || {
             let mut b = Batch::new(NAMES.instance(), &from);
@@ -581,7 +581,7 @@ fn a_closed_batch_of_a_program_is_one_proof() {
 /// The wider room has a batch of orders and of what keys say, which the room of orders has not.
 #[test]
 fn a_room_has_every_kind_of_claim() {
-    let [orders, every] = ROOMS.map(|(name, room)| {
+    let [orders, every, _] = ROOMS.map(|(name, room)| {
         let c = room.counts().unwrap();
         println!("{name}: {c:?}");
         c
@@ -606,4 +606,137 @@ fn the_shapes_are_the_rooms() {
     for (name, room) in ROOMS {
         shape_is(name, room.shape_files().unwrap());
     }
+}
+
+// --- An account that a panel of arbiters lets go ---
+
+const ESCROW: Root = [606, 6, 6, 6];
+const LOCKED: i64 = 600;
+
+/// The trees of a panel of three of whom two decide, of the payee and of the payer, whose own account is the one under [`ONE`].
+struct Escrow {
+    trees: Vec<Keys>,
+    payee: Keys,
+    payer: Keys,
+    own: Keys,
+    sealers: panel::Sealers,
+    terms: panel::PanelTerms,
+}
+
+fn escrow() -> (Escrow, Ledger) {
+    let trees: Vec<Keys> = (50..53).map(|n| Keys::new([n; 32])).collect();
+    let [payee, payer, own] = [54, 55, 56].map(|n| Keys::new([n; 32]));
+    let sealers = panel::Sealers { answers: 2, trees: trees.iter().map(Keys::vk).collect() };
+    let terms = panel::PanelTerms { root: sealers.root(), step: [8, 8, 8, 8], payee: payee.vk(), payer: payer.vk(), lamports: LOCKED as u64, asset: 0, amount: 0 };
+    let genesis = vec![(ESCROW, account(&terms.vk(), &panel::OPEN)), (ONE, account(&own.vk(), &ZERO))];
+    (Escrow { trees, payee, payer, own, sealers, terms }, Ledger::genesis(genesis, &[]).unwrap())
+}
+
+impl Escrow {
+    /// The seals of `who` of one outcome in one view.
+    fn seals(&self, who: &[u32], view: u32, outcome: Outcome) -> panel::Certificate {
+        let of = |i: &u32| (*i, self.trees[*i as usize].sign(view.into(), &panel::sealed(&self.terms.step, view, outcome, *i)).unwrap());
+        panel::Certificate { sealers: self.sealers.clone(), view, outcome, seals: who.iter().map(of).collect() }
+    }
+
+    /// One transaction between the account and the other: `moves` lamports come into it, and `action` says why, of the leg's digest.
+    fn step(&self, b: &mut Batch, salt: u64, after: Root, moves: i64, action: impl Fn(&Root) -> panel::PanelMove) -> panel::PanelLeg {
+        let salt = [salt, 0, 0, 0];
+        let tx = tx_of(&salt, &[], [ESCROW, ONE].into_iter());
+        let (mine, others) = (Moves::lamports(moves), Moves::lamports(-moves - 5));
+        let leg = b.leg_digest(&tx, &ESCROW, &after, &mine).unwrap();
+        let nonce = b.ledger().get(&ONE).and_then(Account::as_vk).unwrap().nonce;
+        let other = self.own.sign(nonce, &b.leg_digest(&tx, &ONE, &ZERO, &others).unwrap()).unwrap();
+        let legs = vec![
+            StepLeg { key: ESCROW, commitment: after, moves: mine, auth: Auth::Claimed },
+            StepLeg { key: ONE, commitment: ZERO, moves: others, auth: Auth::Signed(other) },
+        ];
+        b.transaction(&Transaction { salt, legs, fee: 5, ..Transaction::default() }).unwrap();
+        panel::PanelLeg { terms: self.terms, action: action(&leg) }
+    }
+
+    /// The account is given what it holds.
+    fn locked(&self, from: &Ledger) -> (Batch, Shown) {
+        let mut b = Batch::new(NAMES.instance(), from);
+        b.deposit(ONE, 1_000).unwrap();
+        let fund = self.step(&mut b, 90, panel::OPEN, LOCKED, |_| panel::PanelMove::Fund);
+        (b, Shown::from(&fund))
+    }
+
+    /// And pays by `c`, for which `by` signs.
+    fn paid(&self, b: &mut Batch, c: &panel::Certificate, by: &Keys, n: i64) -> panel::PanelLeg {
+        self.step(b, 91, panel::DONE, -n, |leg| panel::PanelMove::Take { certificate: c.clone(), signature: by.sign(0, leg).unwrap() })
+    }
+}
+
+/// A batch in which such an account is filled and pays.
+pub fn panel_batch() -> Closed {
+    let (e, from) = escrow();
+    let (mut b, funded) = e.locked(&from);
+    let paid = e.paid(&mut b, &e.seals(&[1, 2], 1, Outcome::Commit), &e.payee, LOCKED);
+    Closed::of(b, NAMES, &[funded, Shown::from(&paid)]).unwrap()
+}
+
+/// The room of such accounts has what they do, and has it for a panel with every place taken.
+#[test]
+fn a_room_has_a_panel() {
+    let room = ROOMS.iter().find(|r| r.0 == "panel").unwrap().1.counts().unwrap();
+    println!("panel: {room:?}");
+    let counts = SemTileCounts::of(&panel_batch().run().unwrap());
+    assert!(counts.fits(&room), "{counts:?}");
+    assert!(!counts.fits(&ROOMS[1].1.counts().unwrap()), "the room of keys has no lane of a program");
+}
+
+/// A leg by which a panel's account pays leaves no claim, whether the arbiters decided in the first view or after it was over, and for a commit or a fail.
+#[test]
+fn a_closed_batch_reads_the_seals_of_a_panel() {
+    use Outcome::*;
+    let (e, from) = escrow();
+    for (who, view, outcome) in [(&[0, 1][..], 0, Commit), (&[1, 2], 1, Commit), (&[0, 1, 2], 1, Commit), (&[0, 2], 7, Fail)] {
+        let (mut b, funded) = e.locked(&from);
+        let paid = e.paid(&mut b, &e.seals(who, view, outcome), if outcome == Commit { &e.payee } else { &e.payer }, LOCKED);
+        let step = b.run().unwrap().statement;
+        let exec = Closed::of(b, NAMES, &[funded, Shown::from(&paid)]).unwrap().run().unwrap();
+        assert_ne!(step.outs[1..5], [0; 4]);
+        assert_eq!(exec.statement.outs[1..5], [0; 4]);
+        assert_eq!(exec.statement.settled_root, step.settled_root);
+        println!("{who:?} in view {view}, {outcome:?}: {:?}", SemTileCounts::of(&exec));
+    }
+}
+
+/// Whoever makes the batch has no way to have the account pay without enough seals of its own panel. There is no lane to make for such a leg, and one that is told of it all the same, by a prover that skips every check
+/// of its own, stops: the run is refused, so there is no proof.
+#[test]
+fn a_closed_batch_reads_no_forged_seal() {
+    use Outcome::*;
+    let (e, from) = escrow();
+    let refused = |c: panel::Certificate, by: &Keys, n: i64, what: &str| {
+        let (mut b, funded) = e.locked(&from);
+        let Shown::Program { key, message, signatures } = Shown::from(&e.paid(&mut b, &c, by, n)) else { unreachable!() };
+        let shown = |s| [funded.clone(), s];
+        assert!(Closed::of(b.clone(), NAMES, &shown(Shown::Program { key: key.clone(), message: message.clone(), signatures: signatures.clone() })).is_err(), "{what}: a lane");
+        let told = Closed::of(b, NAMES, &shown(Shown::Told { key, message, signatures })).expect(what);
+        assert!(matches!(told.run(), Err(StepError::Refused)), "{what}: a run");
+    };
+    let good = e.seals(&[0, 1], 0, Commit);
+    let with = |seals: Vec<(u32, Signature)>| panel::Certificate { seals, ..good.clone() };
+    let [a, b] = [0, 1].map(|i| good.seals[i].1.clone());
+    refused(with(vec![(0, a.clone())]), &e.payee, LOCKED, "one arbiter of two");
+    refused(with(vec![]), &e.payee, LOCKED, "no arbiter");
+    refused(with(vec![(0, a.clone()), (1, a.clone())]), &e.payee, LOCKED, "one arbiter at two places");
+    refused(with(vec![(0, a.clone()), (2, b.clone())]), &e.payee, LOCKED, "a seal at another's place");
+    refused(with(vec![(0, a.clone()), (3, b.clone())]), &e.payee, LOCKED, "a place that the panel has not");
+    refused(panel::Certificate { outcome: Fail, ..good.clone() }, &e.payer, LOCKED, "seals of a commit for a fail");
+    refused(panel::Certificate { view: 1, ..good.clone() }, &e.payee, LOCKED, "seals of another view");
+    let late = e.seals(&[1], 1, Fail).seals[0].clone();
+    refused(with(vec![(0, a.clone()), late]), &e.payee, LOCKED, "a fail of a later view beside a commit");
+    // Another panel, which the prover has the trees of, and the same with fewer that decide.
+    let own = panel::Sealers { answers: 2, trees: vec![e.trees[0].vk(), e.payee.vk(), e.payer.vk()] };
+    let mine = |k: &Keys, i: u32| (i, k.sign(0, &panel::sealed(&e.terms.step, 0, Commit, i)).unwrap());
+    refused(panel::Certificate { sealers: own, seals: vec![mine(&e.payee, 1), mine(&e.payer, 2)], ..good.clone() }, &e.payee, LOCKED, "another panel");
+    refused(panel::Certificate { sealers: panel::Sealers { answers: 1, ..e.sealers.clone() }, ..with(vec![(0, a)]) }, &e.payee, LOCKED, "a panel in which one decides");
+    // Enough seals, and what leaves is not what the key says, or the wrong one signs.
+    refused(good.clone(), &e.payee, LOCKED - 1, "less than the key says");
+    refused(good.clone(), &e.payer, LOCKED, "the payer takes a commit");
+    refused(e.seals(&[0, 1], 0, Fail), &e.payee, LOCKED, "the payee takes a fail");
 }

@@ -61,8 +61,63 @@ fn guard() -> Fm {
     Fm::Or(Box::new(stays), Box::new(Fm::Eq(signed, n(1))))
 }
 
+/// The place in [`programs`] of an account that a panel of arbiters lets go.
+pub const PANEL: usize = 2;
+/// Places of a panel (Lean `CrossRoot.seats`).
+pub const PANEL_SEATS: usize = 8;
+
+/// Lean `CrossRoot.panelCode`: such an account pays once, on the seals of as many arbiters as its panel asks, of one outcome in one view ([`crate::solana_squared::atomic::panel`]).
+fn panel() -> Code {
+    let b = |t: Tm| Box::new(t);
+    let (and, or) = (|f: Fm, g: Fm| Fm::And(Box::new(f), Box::new(g)), |f: Fm, g: Fm| Fm::Or(Box::new(f), Box::new(g)));
+    let seq = |l: Vec<Code>| l.into_iter().rev().reduce(|r, c| Code::Seq(Box::new(c), Box::new(r))).expect("a program");
+    let plus = |x, y| Tm::Add(b(x), b(y));
+    let bits = |x| match n(x) {
+        Tm::Lit(x) => x,
+        _ => unreachable!("a number"),
+    };
+    let below = |x, y| Tm::Op(bits(4), b(x), b(y));
+    let short = |i| Fm::Eq(Tm::Op(bits(0), b(at(5, i)), b(n(0))), at(5, i));
+    let nth = |k, r| Tm::Rd(b(n(5)), b(plus(Tm::Reg(r), n(k))));
+    let signed = |k| Fm::Eq(Tm::Sig(b(at(0, k)), b(at(1, 2)), b(at(5, 4)), b(n(0))), n(1));
+    let none_in = || all([Fm::Eq(at(2, 0), n(0)), Fm::Eq(at(2, 1), n(0))]);
+    let vote = hash(at(0, 1), hash(at(5, 2), hash(at(5, 3), n(21))));
+    let seal = Tm::Sig(b(nth(5, 0)), b(nth(21, 0)), b(at(5, 2)), b(n(0)));
+    let sealed = all([Fm::Eq(nth(13, 0), n(1)), Fm::Eq(below(Tm::Reg(0), at(5, 0)), n(1)), Fm::Eq(hash(Tm::Reg(3), Tm::Reg(0)), nth(21, 0)), Fm::Eq(seal, n(1))]);
+    let seat = seq(vec![
+        Code::Assert(or(Fm::Eq(nth(13, 0), n(0)), sealed)),
+        Code::Set(Tm::Reg(3)),
+        Code::Set(plus(Tm::Reg(3), nth(13, 1))),
+        Code::Set(hash(Tm::Reg(3), nth(5, 2))),
+        Code::Set(plus(Tm::Reg(3), n(1))),
+    ]);
+    let fund = all([Fm::Eq(at(1, 0), at(1, 1)), Fm::Eq(at(3, 0), n(0)), Fm::Eq(at(3, 1), n(0))]);
+    let rest = all([Fm::Eq(at(1, 0), n(2)), Fm::Eq(at(1, 1), n(2)), none_in(), signed(3)]);
+    let quorum = all([
+        short(0),
+        short(1),
+        short(2),
+        Fm::Eq(Tm::Reg(1), at(0, 0)),
+        Fm::Eq(below(at(5, 0), n(PANEL_SEATS as u64 + 1)), n(1)),
+        Fm::Eq(below(at(5, 0), at(5, 1)), n(0)),
+        Fm::Eq(below(at(5, 0), plus(at(5, 1), at(5, 1))), n(1)),
+        Fm::Eq(below(Tm::Reg(2), at(5, 1)), n(0)),
+    ]);
+    let commits = all([Fm::Eq(at(5, 3), n(1)), Fm::Eq(at(3, 0), at(0, 4)), Fm::Eq(at(3, 1), at(0, 5)), signed(2)]);
+    let pays = or(commits, and(Fm::Eq(at(5, 3), n(2)), signed(3)));
+    let take = all([Fm::Eq(at(1, 0), n(1)), Fm::Eq(at(1, 1), n(2)), none_in(), quorum, pays]);
+    seq(vec![
+        Code::Set(vote),
+        Code::Set(n(0)),
+        Code::Set(hash(at(5, 0), at(5, 1))),
+        Code::Set(n(0)),
+        Code::Loop(bits(PANEL_SEATS as u64), Box::new(seat)),
+        Code::Assert(or(fund, or(rest, take))),
+    ])
+}
+
 /// **The programs of the closed step book** (Lean `programs`), in the order of their lanes: the two verifiers of one message of the wallet with two assets and a
-/// guard key (Lean `directCode`, `treeCode`), whose states are a chain and a tree of two balances and the key.
+/// guard key (Lean `directCode`, `treeCode`), whose states are a chain and a tree of two balances and the key; and [`PANEL`].
 pub fn programs() -> &'static [Program] {
     static PROGRAMS: OnceLock<Vec<Program>> = OnceLock::new();
     PROGRAMS.get_or_init(|| {
@@ -71,6 +126,7 @@ pub fn programs() -> &'static [Program] {
         vec![
             Program { code: Code::Assert(all([opens(0), opens(1), assets(), guard()])), key_words: 0 },
             Program { code: Code::Assert(all([tree(0), tree(1), assets(), guard()])), key_words: 0 },
+            Program { code: panel(), key_words: 6 },
         ]
     })
 }
@@ -198,7 +254,8 @@ impl Run<'_> {
                 let (key, m) = (self.tm(regs, key, k)?, self.tm(regs, m, k + at[0])?);
                 let number = self.tm(regs, r, k + at[0] + at[1])?[0];
                 self.tm(regs, s, k + at[0] + at[1] + at[2])?;
-                let s = self.offered.iter().find(|s| sig_ok(&key, number, &m, s))?;
+                // A lane that is told of what its program refuses is told a signature that is none.
+                let s = self.offered.iter().find(|s| sig_ok(&key, number, &m, s)).or_else(|| self.offered.first().filter(|_| self.past))?;
                 let own = k + at.iter().sum::<usize>();
                 (self.hints[own], self.hints[own + 1]) = (Hint::Signature(self.signatures.len()), Hint::Words(s.salt, 0));
                 self.signatures.push(s.clone());

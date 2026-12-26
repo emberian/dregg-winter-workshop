@@ -15,8 +15,9 @@ program:
   opens to: the commitment after opens to a state within the floor of the cell's ports, with what came in and went out as the leg's (`Kept`). The step's
   context is the leg's digest, so what a holder signs of it is good for this leg alone. The programs of this book are of one message, so no challenge is drawn
   and none can be lucky.
-* `wallet_kept`: for the two programs of this book, without a hypothesis about them: they are the verifiers of the wallet with two assets and a guard key, whose
-  admission is a theorem (`direct_admits`, `tree_admits`). No asset leaves the wallet and its key stays, but in a step that the holder of the key signed.
+* `wallet_kept`: for the first two programs of this book, without a hypothesis about them: they are the verifiers of the wallet with two assets and a guard key, whose
+  admission is a theorem (`direct_admits`, `tree_admits`). No asset leaves the wallet and its key stays, but in a step that the holder of the key signed. The third is of an account that a panel of
+  arbiters lets go, which is no cell with a guard key: what it says is in `CrossRootPanelSound`.
 * `replacements_keep_the_identity`, `an_improvement_needs_nobody`, `a_deferred_layout_is_kept`: what is proved of the verifiers of an account that are replaced (`AgileVerifierChain`, `AgileVerifierPending`), with this hash. The
   excuse that a block has a second preimage is then `Broken`: two blocks among those that were asked.
 
@@ -92,11 +93,11 @@ def walletImpl : Nat → AgileVerifier.Impl
   | _ => AgileVerifier.treeImpl
 
 /-- **A leg of a wallet that the closed book took keeps the wallet's floor**, unless two asked blocks have one digest. The key is one of the wallet's two
-programs, with no tape; and from any state `s` that the commitment before opens to in that program's layout, the commitment after opens to a state in which
+programs, with no tape, unless it is the panel's; and from any state `s` that the commitment before opens to in that program's layout, the commitment after opens to a state in which
 each asset is what it was and what came in less what went out, and nothing went out and the guard key stayed unless the holder of the key signed the digest of
 this step (`Kept`, of `walletPorts`). -/
 theorem wallet_kept (nb : ¬ Broken H Q) {before com : Dg} {d0 a d1 : Word} {vk y : Dg} (ran : Ran H Q before com d0 a d1 vk y) :
-    ∃ (i : Nat) (asset : Word), i < 2 ∧ vk = programKey H i asset [] ∧
+    (∃ (asset : Word) (vkw : List Dg), vkw.length = CrossRoot.keyWords ∧ vk = programKey H 2 asset vkw) ∨ ∃ (i : Nat) (asset : Word), i < 2 ∧ vk = programKey H i asset [] ∧
       ∀ s : Nat → Nat, before.nat = AgileVerifier.root (bookInterp H Q).H (bookInterp H Q).alu (bookInterp H Q).sg (bookInterp H Q).ex (walletImpl i).com s →
         AgileVerifier.Kept (bookInterp H Q).H (bookInterp H Q).alu (bookInterp H Q).sg (bookInterp H Q).ex AgileVerifier.wallet.ports (walletImpl i).com (walletImpl i).view
           (walletImpl i).inv s com.nat y.nat (tapeOf [(flowIn d0).toNat, (flowIn d1).toNat]) (tapeOf [(flowOut d0).toNat, (flowOut d1).toNat]) := by
@@ -105,12 +106,15 @@ theorem wallet_kept (nb : ¬ Broken H Q) {before com : Dg} {d0 a d1 : Word} {vk 
   | 0, hp =>
     obtain rfl : p = ⟨PanZk.ZkLean.AgileVerifier.directCode, 0⟩ := (Option.some.inj hp).symm
     obtain rfl : vkw = [] := List.eq_nil_of_length_eq_zero len
-    exact ⟨0, asset, by decide, key, fun s hb => kept (id := AgileVerifier.wallet) (im := AgileVerifier.directImpl) rfl rfl rfl AgileVerifier.direct_admits trivial s trivial hb⟩
+    exact .inr ⟨0, asset, by decide, key, fun s hb => kept (id := AgileVerifier.wallet) (im := AgileVerifier.directImpl) rfl rfl rfl AgileVerifier.direct_admits trivial s trivial hb⟩
   | 1, hp =>
     obtain rfl : p = ⟨PanZk.ZkLean.AgileVerifier.treeCode, 0⟩ := (Option.some.inj hp).symm
     obtain rfl : vkw = [] := List.eq_nil_of_length_eq_zero len
-    exact ⟨1, asset, by decide, key, fun s hb => kept (id := AgileVerifier.wallet) (im := AgileVerifier.treeImpl) rfl rfl rfl AgileVerifier.tree_admits trivial s trivial hb⟩
-  | _ + 2, hp => exact absurd hp (by simp [programs])
+    exact .inr ⟨1, asset, by decide, key, fun s hb => kept (id := AgileVerifier.wallet) (im := AgileVerifier.treeImpl) rfl rfl rfl AgileVerifier.tree_admits trivial s trivial hb⟩
+  | 2, hp =>
+    obtain rfl : p = ⟨CrossRoot.panelCode, CrossRoot.keyWords⟩ := (Option.some.inj hp).symm
+    exact .inl ⟨asset, vkw, len, key⟩
+  | _ + 3, hp => exact absurd hp (by simp [programs])
 
 /-! ## Replacing the verifier -/
 

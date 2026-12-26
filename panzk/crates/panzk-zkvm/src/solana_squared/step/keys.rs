@@ -121,6 +121,9 @@ pub struct Signature {
 }
 
 impl Signature {
+    /// How long [`Self::to_bytes`] is.
+    pub const BYTES: usize = 24 + 32 * (SIG_CHAINS + KEY_DEPTH);
+
     /// Lean `chainFrom` of `ends`: the one-time key for `nonce` that the values shown open to on the digits of `m` with the salt.
     pub(super) fn one_time_key(&self, nonce: u64, m: &Root) -> Root {
         let (mut m, mut acc) = (salted(m, self.salt), start_of(nonce));
