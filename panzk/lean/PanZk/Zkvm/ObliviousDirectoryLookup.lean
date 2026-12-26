@@ -816,6 +816,61 @@ theorem vpir_secret_probes_exact {q : Nat} (hq : 1 < q)
       (q ^ d.length) ^ tau := by
   rw [← Nat.mul_pow, vpir_secret_probe_exact hq field d canonical nonzero]
 
+/-- Sum over tuples of independent uniform probes, including all choices
+of earlier probes for every choice of the next probe. -/
+def vpirTupleMass (q n : Nat) : Nat → (List (List Nat) → Nat) → Nat
+  | 0, f => f []
+  | k + 1, f => vpirTupleMass q n k (fun rs => vpirProbeMass q n (fun r => f (r :: rs)))
+
+/-- The indicator that every probe passes a fixed test. -/
+def vpirAllPass (test : List Nat → Bool) (rs : List (List Nat)) : Nat :=
+  if rs.all test then 1 else 0
+
+theorem vpirTupleMass_mul (q n k c : Nat) (f : List (List Nat) → Nat) :
+    vpirTupleMass q n k (fun rs => c * f rs) = c * vpirTupleMass q n k f := by
+  induction k generalizing f with
+  | zero => rfl
+  | succ k ih =>
+    simp only [vpirTupleMass, vpirProbeMass_mul]
+    exact ih _
+
+theorem vpirTupleMass_one (q n k : Nat) :
+    vpirTupleMass q n k (fun _ => 1) = (q ^ n) ^ k := by
+  induction k with
+  | zero => simp [vpirTupleMass]
+  | succ k ih =>
+    simp only [vpirTupleMass, vpirProbeMass_one]
+    have h := vpirTupleMass_mul q n k (q ^ n) (fun _ => 1)
+    simpa only [Nat.mul_one, ih, Nat.pow_succ, Nat.mul_comm] using h
+
+theorem vpirTupleMass_all (q n k : Nat) (test : List Nat → Bool) :
+    vpirTupleMass q n k (vpirAllPass test) =
+      (vpirProbeMass q n (fun r => if test r then 1 else 0)) ^ k := by
+  induction k with
+  | zero => simp [vpirTupleMass, vpirAllPass]
+  | succ k ih =>
+    have step : ∀ rs r, vpirAllPass test (r :: rs) =
+        vpirAllPass test rs * (if test r then 1 else 0) := by
+      intro rs r
+      cases e : test r <;> simp [vpirAllPass, e]
+    rw [vpirTupleMass]
+    simp only [step, vpirProbeMass_mul]
+    let m := vpirProbeMass q n (fun r => if test r then 1 else 0)
+    change vpirTupleMass q n k (fun rs => vpirAllPass test rs * m) = m ^ (k + 1)
+    simp only [Nat.mul_comm _ m, vpirTupleMass_mul, ih, Nat.pow_succ]
+    rfl
+
+/-- Exact joint probability on the full product space, with one fixed
+deviation and a fresh coordinate vector for every check. -/
+theorem vpir_independent_probes_exact {q : Nat} (hq : 1 < q)
+    (field : ∀ a : Nat, 0 < a → a < q → ∃ b, (a * b) % q = 1 % q)
+    (d : List Nat) (canonical : ∀ a ∈ d, a < q) (nonzero : ∃ a ∈ d, a ≠ 0) (tau : Nat) :
+    q ^ tau * vpirTupleMass q d.length tau (vpirAllPass (fun r => dotModQ q r d == 0)) =
+      vpirTupleMass q d.length tau (fun _ => 1) := by
+  rw [vpirTupleMass_all, vpirTupleMass_one]
+  simp only [beq_iff_eq]
+  exact vpir_secret_probes_exact hq field d canonical nonzero tau
+
 /-- Three probes reach 174 bits when the field has at least 2^58 elements. -/
 theorem vpir_three_probes_174 {q : Nat} (hq : 2 ^ 58 ≤ q) :
     2 ^ 174 ≤ q ^ 3 := by
@@ -1113,6 +1168,10 @@ end PanZk.Zkvm.ObliviousDirectoryLookup
   PanZk.Zkvm.ObliviousDirectoryLookup.vpir_secret_probe_exact
   PanZk.Zkvm.ObliviousDirectoryLookup.vpir_deviation_accepted_iff
   PanZk.Zkvm.ObliviousDirectoryLookup.vpir_secret_probes_exact
+  PanZk.Zkvm.ObliviousDirectoryLookup.vpirTupleMass_mul
+  PanZk.Zkvm.ObliviousDirectoryLookup.vpirTupleMass_one
+  PanZk.Zkvm.ObliviousDirectoryLookup.vpirTupleMass_all
+  PanZk.Zkvm.ObliviousDirectoryLookup.vpir_independent_probes_exact
   PanZk.Zkvm.ObliviousDirectoryLookup.vpir_three_probes_174
   PanZk.Zkvm.ObliviousDirectoryLookup.vpir_stream_bounds
   PanZk.Zkvm.ObliviousDirectoryLookup.vpirProbeMass_congr
