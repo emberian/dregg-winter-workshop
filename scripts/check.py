@@ -1342,6 +1342,16 @@ def one_project_loop(targets):
 LEAN_GB = HERE.get("lean_gb", 48)                            # of one project's build
 
 
+def built_there():
+    """The Lean projects that the desk's second machine has built, while questions wait here: hbox does not build those beside them (one takes up to
+    48 GB, for which the questions stand in line). None when nothing waits, or when that machine has not been heard of for ten minutes (push)."""
+    f = BASE / "second-state.json"
+    with contextlib.suppress(OSError, ValueError, KeyError):
+        if not SECOND and time.time() - f.stat().st_mtime < 600 and any("born" in r and not r.get("began") and not r.get("leader") for w in VIEWS.parent.iterdir() for _, r in running(w)):
+            return set(json.loads(f.read_text())["lean"])
+    return set()
+
+
 def lean_loop():
     """One Lean project after another, the one longest without a build first, each at the tip of main."""
     src = W / "lean/src"
@@ -1361,6 +1371,8 @@ def lean_loop():
                     todo.append(p)
                 else:
                     old["commit"] = c
+            there = built_there()
+            todo = [p for p in todo if p not in there]        # with nothing left the sources of the tip are still snapshot below
             if todo and all(STATE["lean"].get(n, {}).get("status") == "oom" and time.time() - STATE["stepped"].get(n, 0) < 600 for n in todo):
                 time.sleep(10)                                # only what the machine had no room for a moment ago
                 continue
@@ -1631,6 +1643,7 @@ def push():
                 print(time.strftime("%m-%d %H:%M:%S"), f"fed {tip[:9]}, artifacts of {json.loads(now).get('commit', '')[:9]}", flush=True)
             copy("--include=L*", "--exclude=*", f"{far}/answers/", f"{BASE}/answers/")
             copy(f"{far}/state.json", f"{BASE}/second-state.json")
+            os.utime(BASE / "second-state.json")              # when it was heard of (built_there)
             copy("--exclude=follow.*", f"{far}/logs/", f"{BASE}/logs/second/")
         except Exception as e:
             print(time.strftime("%m-%d %H:%M:%S"), repr(e)[:400], flush=True)
