@@ -233,8 +233,13 @@ pub enum BoundsViolation {
     MinOutFloorUnmet,
 }
 
+const MAX_TICKET_ITEMS: usize = 1_024;
+
 impl IntentBounds {
     pub fn validate(&self) -> Result<(), Refusal> {
+        if self.allowed_targets.len() > MAX_TICKET_ITEMS || self.allowed_sell_assets.len() > MAX_TICKET_ITEMS {
+            return Err(Refusal::Limits("too many ticket bounds"));
+        }
         if self.allowed_targets.is_empty() || self.allowed_sell_assets.is_empty() || self.expires_slot == 0 {
             return Err(Refusal::Limits("IntentBounds requires non-empty targets, assets, and expiry"));
         }
@@ -624,6 +629,7 @@ pub fn stage_envelope_ticket(
     if max_gas == 0 {
         return Err(Refusal::Limits("ticket max_gas cannot be zero"));
     }
+    bounds.validate()?;
     let ots_sk = OneTimeKey::from_seed(ots_seed);
     let ticket_spending_ots_pk = ots_sk.holder();
     let tx_env = TicketEnvelope {
@@ -634,10 +640,10 @@ pub fn stage_envelope_ticket(
         limits_digest: state.limits.digest(),
         tier,
         cipher,
-        k_late: k_late.clone(),
+        k_late,
         late_auth_pks: late_auth_holders(&late_auth_seed, &ticket_id),
         env_salt,
-        bounds: bounds.clone(),
+        bounds,
         approval,
         witnesses,
     };
@@ -667,7 +673,7 @@ pub fn stage_envelope_ticket(
         ticket_spending_ots_sk: Some(ots_sk),
         k_ticket,
     };
-    let trader = TraderTicketHandle::restore(ticket_id, cipher, bounds, k_late, &late_auth_seed);
+    let trader = TraderTicketHandle::restore(ticket_id, cipher, tx_env.bounds, tx_env.k_late, &late_auth_seed);
     Ok((ticket, sidecar, watcher, trader))
 }
 
@@ -840,7 +846,7 @@ impl SlotThresholdMember {
         refused: BlockRef,
         sign: impl FnOnce(&Hash) -> Vec<u8>,
     ) -> Result<SlotRefusal, Refusal> {
-        if refused.slot != block_n.slot + 1 {
+        if refused.slot != block_n.slot.checked_add(1).ok_or(Refusal::Overflow)? {
             return Err(Refusal::Clock("a refusal is of the block in the slot after B[n]"));
         }
         match self.decisions.get(&block_n.slot) {
@@ -1079,6 +1085,9 @@ impl TraderTicketHandle {
         payload: &Payload,
         quote: Option<&Quote>,
     ) -> Result<EncryptedIntentBlob, Refusal> {
+        if quote.is_some_and(|q| q.0.len() > MAX_TICKET_ITEMS) {
+            return Err(Refusal::Limits("too many quoted holdings"));
+        }
         let key = self
             .late_auth
             .get_mut(recovery_round as usize)
@@ -1185,12 +1194,12 @@ enum MachineState {
     Encapsulated {
         chain_id: u64,
         epoch: u64,
-        etx: Box<SpentTicketEtx>,
+        etx: std::sync::Arc<SpentTicketEtx>,
     },
     AwaitingTwoBatchRecovery {
         chain_id: u64,
         epoch: u64,
-        etx: Box<SpentTicketEtx>,
+        etx: std::sync::Arc<SpentTicketEtx>,
         b_n1_slot: u64,
         b_n1_hash: Hash,
         attested_inbox_root: Option<Hash>,
@@ -1198,7 +1207,7 @@ enum MachineState {
     ReadyForTopOfBlock {
         chain_id: u64,
         epoch: u64,
-        etx: Box<SpentTicketEtx>,
+        etx: std::sync::Arc<SpentTicketEtx>,
         inbox: Vec<EncryptedIntentBlob>,
         recovery_round: u8,
         min_exec_slot: u64,
@@ -1261,7 +1270,7 @@ impl PreStagedTicketMachine {
         self.state = MachineState::Encapsulated {
             chain_id,
             epoch,
-            etx: Box::new(etx),
+            etx: std::sync::Arc::new(etx),
         };
         Ok(())
     }
@@ -1302,7 +1311,7 @@ impl PreStagedTicketMachine {
                     etx: etx.clone(),
                     inbox: child.inbox,
                     recovery_round: 0,
-                    min_exec_slot: child.slot + 1,
+                    min_exec_slot: child.slot.checked_add(1).ok_or(Refusal::Overflow)?,
                 };
                 Ok(None)
             }
@@ -1390,7 +1399,7 @@ impl PreStagedTicketMachine {
                     etx: etx.clone(),
                     inbox: recovery_inbox,
                     recovery_round: 1,
-                    min_exec_slot: b_n2_slot + 1,
+                    min_exec_slot: b_n2_slot.checked_add(1).ok_or(Refusal::Overflow)?,
                 };
                 Ok(None)
             }
@@ -1415,8 +1424,31 @@ impl PreStagedTicketMachine {
         proven: &Proven,
         consumed_tickets: &mut BTreeSet<Hash>,
     ) -> Result<TicketOutcome, Refusal> {
+        let (outcome, next) = self.resolve_top_of_block(
+            exec_slot, threshold, slot_keys, releases, charter, wallet_state, device_keys, proven, consumed_tickets,
+        )?;
+        if let Some(next) = next {
+            *wallet_state = next;
+        }
+        Ok(outcome)
+    }
+
+    // Only fresh execution produces state. A cached outcome can be queried again without a second turn.
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_top_of_block(
+        &mut self,
+        exec_slot: u64,
+        threshold: usize,
+        slot_keys: &[(Commitment, PublishedKey)],
+        releases: &[Release],
+        charter: &Charter,
+        wallet_state: &State,
+        device_keys: &DeviceKeys,
+        proven: &Proven,
+        consumed_tickets: &mut BTreeSet<Hash>,
+    ) -> Result<(TicketOutcome, Option<State>), Refusal> {
         if let MachineState::Finalized(done) = &self.state {
-            return Ok(done.clone());
+            return Ok((done.clone(), None));
         }
         let MachineState::ReadyForTopOfBlock {
             chain_id,
@@ -1440,9 +1472,9 @@ impl PreStagedTicketMachine {
             return Err(Refusal::Voucher("duplicate ticket_id replay"));
         }
 
-        let finish = |this: &mut Self, outcome: TicketOutcome| -> Result<TicketOutcome, Refusal> {
+        let finish = |this: &mut Self, outcome: TicketOutcome| {
             this.state = MachineState::Finalized(outcome.clone());
-            Ok(outcome)
+            Ok((outcome, None))
         };
 
         let ctx = slot_binding_context(&self.ticket.ticket_id, etx.block_n, &etx.sidecar_digest);
@@ -1632,16 +1664,9 @@ impl PreStagedTicketMachine {
             .raw(&step_digest)
             .digest(b"wallet-authority.history/v1");
         let next_commitment = next_state.commitment();
-        *wallet_state = next_state;
-
-        finish(
-            self,
-            TicketOutcome::Executed {
-                payload,
-                effects,
-                next_commitment,
-            },
-        )
+        let outcome = TicketOutcome::Executed { payload, effects, next_commitment };
+        self.state = MachineState::Finalized(outcome.clone());
+        Ok((outcome, Some(next_state)))
     }
 }
 
@@ -1664,18 +1689,17 @@ impl VoucherMember {
         if self.state.clock > expires {
             return Err(Refusal::Voucher("expired"));
         }
-        let mut next = self.state.clone();
-        let outcome =
-            machine.execute_top_of_block(exec_slot, threshold, slot_keys, releases, &self.charter, &mut next, keys, proven, consumed_tickets)?;
-        let checked = match &outcome {
-            TicketOutcome::Executed { payload, effects, .. } => Some(Checked {
+        let (outcome, next) =
+            machine.resolve_top_of_block(exec_slot, threshold, slot_keys, releases, &self.charter, &self.state, keys, proven, consumed_tickets)?;
+        let checked = match (&outcome, next) {
+            (TicketOutcome::Executed { payload, effects, next_commitment }, Some(next)) => Some(Checked {
                 lock: Lock {
                     wallet: self.charter.digest(),
                     policy: self.state.limits.digest(),
                     effects: effects_digest(effects),
                     payload: payload.digest(),
                     turn: self.state.turns,
-                    after: next.commitment(),
+                    after: *next_commitment,
                     expires,
                 },
                 message: payload.signing_bytes(&self.state.limits)?,
@@ -1942,7 +1966,7 @@ pub fn decode_ticket_envelope(mut b: &[u8]) -> Option<TicketEnvelope> {
     let env_salt: [u8; 32] = take(&mut b)?;
 
     let t_count = usize::try_from(get_u64(&mut b)?).ok()?;
-    if t_count > 1_024 {
+    if t_count > MAX_TICKET_ITEMS {
         return None;
     }
     let mut allowed_targets = Vec::with_capacity(t_count);
@@ -1951,7 +1975,7 @@ pub fn decode_ticket_envelope(mut b: &[u8]) -> Option<TicketEnvelope> {
     }
 
     let a_count = usize::try_from(get_u64(&mut b)?).ok()?;
-    if a_count > 1_024 {
+    if a_count > MAX_TICKET_ITEMS {
         return None;
     }
     let mut allowed_sell_assets = Vec::with_capacity(a_count);
@@ -2078,7 +2102,7 @@ pub fn decode_late_intent(mut b: &[u8]) -> Option<(Payload, Option<Quote>)> {
         0 => None,
         1 => {
             let count = usize::try_from(get_u64(&mut b)?).ok()?;
-            if count > 1_024 {
+            if count > MAX_TICKET_ITEMS {
                 return None;
             }
             let mut holdings = Vec::with_capacity(count);
@@ -2318,6 +2342,46 @@ mod tests {
         (0..4u32)
             .map(|m| SlotThresholdMember::new(m, Zeroizing::new([0x60 + m as u8; 32]), chain_id, epoch, 100..110).unwrap())
             .collect()
+    }
+
+    #[test]
+    fn ticket_collection_limits_agree_before_a_key_is_spent() {
+        let payload = solana_amm_swap(900, 895);
+        let mut env = TicketEnvelope {
+            ticket_id: [1; 32], wallet_charter_digest: [2; 50], key_epoch: 1, freeze_epoch: 1,
+            limits_digest: [3; 50], tier: TicketTier::Hot, cipher: AeadCipher::ChaCha20Poly1305,
+            k_late: Zeroizing::new([4; 32]), late_auth_pks: [[5; 32]; LATE_AUTH_ROUNDS], env_salt: [6; 32],
+            bounds: IntentBounds {
+                allowed_targets: vec![], allowed_sell_assets: vec![], max_spend_delta: 6_800,
+                min_out_floor: None, allow_approvals: false, expires_slot: 108,
+            },
+            approval: vec![], witnesses: vec![],
+        };
+        let mut quote = full_quote();
+        for n in [1023, 1024] {
+            env.bounds.allowed_targets.resize(n, Party::Solana(AMM));
+            env.bounds.allowed_sell_assets.resize(n, Asset::Sol);
+            env.bounds.validate().unwrap();
+            assert!(decode_ticket_envelope(&encode_ticket_envelope(&env)).as_ref() == Some(&env));
+            quote.0.resize(n, quote.0[0]);
+            let decoded = decode_late_intent(&encode_late_intent(&payload, Some(&quote))).unwrap();
+            assert_eq!(decoded, (payload.clone(), Some(quote.clone())));
+        }
+        env.bounds.allowed_targets.push(Party::Solana(AMM));
+        assert!(env.bounds.validate().is_err());
+        assert!(decode_ticket_envelope(&encode_ticket_envelope(&env)).is_none());
+        env.bounds.allowed_targets.pop();
+        env.bounds.allowed_sell_assets.push(Asset::Sol);
+        assert!(env.bounds.validate().is_err());
+        assert!(decode_ticket_envelope(&encode_ticket_envelope(&env)).is_none());
+        env.bounds.allowed_sell_assets.pop();
+        let mut trader = TraderTicketHandle::restore(env.ticket_id, env.cipher, env.bounds, env.k_late, &[7; 32]);
+        let block = BlockRef { slot: 100, blockhash: [8; 32] };
+        quote.0.push(quote.0[0]);
+        assert!(decode_late_intent(&encode_late_intent(&payload, Some(&quote))).is_none());
+        assert!(matches!(trader.encrypt_fresh_intent(block, 0, &payload, Some(&quote)), Err(Refusal::Limits(_))));
+        quote.0.pop();
+        trader.encrypt_fresh_intent(block, 0, &payload, Some(&quote)).unwrap();
     }
 
     #[test]
@@ -2599,6 +2663,54 @@ mod tests {
         let slot_keys: Vec<_> = committee.iter().map(|m| m.publish_slot_key(1, 1, 100).unwrap()).collect();
         let b_n = BlockRef { slot: 100, blockhash: [0xC0; 32] };
         let etx = watcher.auto_encapsulate_on_arrival(1, 1, b_n, 3, &slot_keys).unwrap();
+
+        // Exercise the slot arithmetic after admission with the same encapsulation fixture.
+        for slot in [u64::MAX - 1, u64::MAX] {
+            let mut machine = PreStagedTicketMachine::new(ticket.clone(), sidecar.clone()).unwrap();
+            let mut near = etx.clone();
+            near.block_n.slot = slot - 1;
+            machine.state = MachineState::Encapsulated { chain_id: 1, epoch: 1, etx: near.into() };
+            let before = machine.state.clone();
+            let result = machine.on_child_block(ChildBlock {
+                slot, blockhash: [1; 32], parent_hash: b_n.blockhash, etx_seen: true,
+                payload_status: PayloadStatus::Valid, inbox: vec![],
+            });
+            if slot == u64::MAX {
+                assert_eq!(result, Err(Refusal::Overflow));
+                assert_eq!(machine.state, before);
+            } else {
+                assert_eq!(result, Ok(None));
+                assert!(matches!(machine.state, MachineState::ReadyForTopOfBlock { min_exec_slot: u64::MAX, .. }));
+            }
+            let mut near = etx.clone();
+            near.block_n.slot = slot - 2;
+            let refused = BlockRef { slot: slot - 1, blockhash: [2; 32] };
+            let mut voters = committee_4(1, 1);
+            let refusals = voters[..3].iter_mut().zip(&member_devs).map(|(v, dev)| {
+                v.refuse_release(1, 1, near.block_n, refused, |s| dev.raw(s, REFUSAL_CTX)).unwrap()
+            }).collect();
+            machine.state = MachineState::AwaitingTwoBatchRecovery {
+                chain_id: 1, epoch: 1, etx: near.into(), b_n1_slot: refused.slot,
+                b_n1_hash: refused.blockhash, attested_inbox_root: None,
+            };
+            let before = machine.state.clone();
+            let deferred = TwoBatchRecovery::DeferredReleaseResubmit {
+                refusals: RefusalCertificate { refused, refusals }, recovery_inbox: vec![],
+            };
+            let result = machine.on_two_batch_recovery(slot, refused.blockhash, true, deferred, &roster);
+            if slot == u64::MAX {
+                assert_eq!(result, Err(Refusal::Overflow));
+                assert_eq!(machine.state, before);
+            } else {
+                assert_eq!(result, Ok(None));
+                assert!(matches!(machine.state, MachineState::ReadyForTopOfBlock { min_exec_slot: u64::MAX, .. }));
+            }
+        }
+        let last = BlockRef { slot: u64::MAX, ..b_n };
+        assert!(matches!(
+            committee[0].refuse_release(1, 1, last, BlockRef { slot: 0, ..b_n }, |_| unreachable!()),
+            Err(Refusal::Overflow)
+        ));
 
         // 1. Asymmetric Slot Adjacency: missed slot 101 (B[n+1] at slot 102 > 100 + 1) -> VoidRefunded!
         let mut m_missed = PreStagedTicketMachine::new(ticket.clone(), sidecar.clone()).unwrap();

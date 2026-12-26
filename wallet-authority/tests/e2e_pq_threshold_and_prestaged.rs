@@ -587,7 +587,16 @@ fn a_tickets_trade_leaves_under_the_committees_voucher_in_both_schemes() {
     let mut consumed: Vec<BTreeSet<[u8; 32]>> = vec![BTreeSet::new(); 4];
     let mut combiner = None;
     for i in 0..3 {
-        let (outcome, checked) = run(&members[i], &ready, &mut consumed[i]).unwrap();
+        let mut machine = ready.machine.clone();
+        let mut check = || members[i].check_ticket(
+            &mut machine, 102, 3, &ready.slot_keys, &ready.releases, &ring, &Proven::default(), &mut consumed[i], expires,
+        ).unwrap();
+        let (outcome, checked) = check();
+        let (cached, repeated) = check();
+        assert_eq!(cached, outcome);
+        assert!(repeated.is_none());
+        let TicketOutcome::Executed { next_commitment, .. } = &outcome else { unreachable!() };
+        assert_eq!(&checked.as_ref().unwrap().lock.after, next_commitment);
         assert!(matches!(outcome, TicketOutcome::Executed { .. }));
         let checked = checked.unwrap();
         let c = combiner.get_or_insert_with(|| Combiner::new(&quorum, checked.lock.clone(), ready.payload.clone(), &st.limits).unwrap());
