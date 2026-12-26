@@ -3227,9 +3227,9 @@ impl ZoleanWitness {
         }
 
         // Certify levels & exprs once so public `'p'` rows can populate `HolographicEnv`!
-        let tmp_wit = ZoleanWitness {
-            levels: levels.clone(),
-            exprs: exprs.clone(),
+        let witness = ZoleanWitness {
+            levels,
+            exprs,
             facts: Vec::new(),
             goal_fact_idx: 0,
             goal_expr_idx: 0,
@@ -3237,8 +3237,8 @@ impl ZoleanWitness {
             nat_env_idx: None,
             reflect: None,
         };
-        let cert_lvls = tmp_wit.certify_levels()?;
-        let cert_exprs = tmp_wit.certify_exprs(&cert_lvls)?;
+        let cert_lvls = witness.certify_levels()?;
+        let cert_exprs = witness.certify_exprs(&cert_lvls)?;
 
         // 4. Translate reachable `F` rows into `ZoleanFactStep`s!
         let mut f_remap: Vec<usize> = vec![usize::MAX; f_raw.len()];
@@ -4153,14 +4153,10 @@ impl ZoleanWitness {
         Ok((
             built_env,
             ZoleanWitness {
-                levels,
-                exprs,
                 facts,
                 goal_fact_idx,
                 goal_expr_idx,
-                bus_ports: Vec::new(),
-                nat_env_idx: None,
-                reflect: None,
+                ..witness
             },
         ))
     }
