@@ -36,11 +36,11 @@ Within a derivation, every premise has a lower rank than its conclusion. A cycle
 
 Some receivers have to know which terms a goal is about. The statement that admits an upgrade is a constant applied to closed terms, such as a program and its key, and the receiver holds a digest of each. A certificate entered at `R_15` answers that. A header names the constant, the number of arguments (up to twelve) and a hash for each. The region takes the arguments off the goal one at a time, reads two fields of each argument's certified row, its normal-form bit and its hash, and calls `R_0` on the same goal in the same run. It opens no argument, so a program of any size costs two table lookups. The bit says that the argument is built from registered constructors alone (`isCtorNF`). A redex, a `let`, a variable or a constant with a definition does not have it, even when it computes to a term that does, and the run stops.
 
-The receiver does not need the header. It computes the goal's hash from the constant and the digests, and an accepted run then gives constructor normal forms with those digests for which the goal has a proof, or one of the events of `zkLeanSemBook_regions_sound` below (`zkLeanSemBook_reflect_built_sound`; in Rust, `ZoleanCert::verify_reflected`). The upgrade gate of `MetaBushel` is the case of one argument. Its host works out the code that a command asks for, hashes it, and installs it when the certificate is about that hash. Any code with a proof will do, in a language of 625 codes: four instructions out of five, for a tab that is a phase and a budget. It is an example of such a statement. The circuits of a treasury have one of their own (`VaultFloor`).
+The receiver computes the goal's hash from the constant and the digests. In `zkLeanSemBook_reflect_built_sound`, a successful run at `R_15` with zero ports and matching environment and goal hashes in the theorem header gives constructor normal forms with those digests and a proof of the goal, or a hash event as described below. The receiver need not supply the reflection header. The upgrade gate of `MetaBushel` is the case of one argument. Its host works out the code that a command asks for, hashes it, and installs it when the certificate is about that hash. The example language has 625 codes, four instructions chosen from five, for a tab with a phase and a budget. The circuits of a treasury have their own statement (`VaultFloor`).
 
 == A typechecker cut into regions
 
-A flat circuit for a typechecker has one row layout wide enough for its most complicated rule. Every fact then pays for the widest rule, even a trivial "this variable has the type in the context" step. With *ragged regions*, `sem_vm` can check a fact in a region sized for its family of rules. `zklean_semvm.sembook` has 24 such regions (@tbl-zolean-regions). `R_0` through `R_16` implement the CIC kernel over the committed environment. `R_17` through `R_23` check user-declared inductive types.
+A flat circuit for a typechecker has one row layout wide enough for its most complicated rule. Every fact then pays for the widest rule, even a trivial "this variable has the type in the context" step. With *ragged regions*, `sem_vm` can check a fact in a region sized for its family of rules. `zklean_semvm.sembook` has 25 regions (`zkLeanSemBook_ids`, @tbl-zolean-regions). `R_0` through `R_16` implement the CIC kernel over the committed environment. `R_17` through `R_23` check user-declared inductive types. `R_24` checks the tree of bus ports.
 
 #figure(
   kind: table,
@@ -91,15 +91,16 @@ A flat circuit for a typechecker has one row layout wide enough for its most com
         text(font: "DejaVu Sans Mono", size: 5.4pt, name.replace("_", "_\u{200b}"))
       })))
     }
-    // Row 1: R_0..R_7 (environment, bus, syntax)
+    // Row 1: R_0..R_7 and R_24 (environment, bus, syntax)
     let row1 = (
       ("R_0", "zklean_root", 0), ("R_1", "merkle_climb", 0), ("R_2", "merkle_open", 0),
       ("R_3", "bus_port_chain", 0), ("R_4", "check_table", 0), ("R_5", "check_lvl", 1),
       ("R_6", "check_expr_leaf", 1), ("R_7", "check_expr_node", 1),
+      ("R_24", "port_tree", 0),
     )
     let y1 = 4.1
     for (i, r) in row1.enumerate() {
-      rbox(0.35 + i * (bw + gap) + 0.85, y1, r.at(0), r.at(1), r.at(2))
+      rbox(0.35 + i * (bw + gap), y1, r.at(0), r.at(1), r.at(2))
     }
     // Row 2: R_8..R_16 (facts)
     let row2 = (
@@ -127,24 +128,25 @@ A flat circuit for a typechecker has one row layout wide enough for its most com
       }
     }
     // Row labels
-    content((0.15, y1 + bh / 2), anchor: "west", text(size: 6.6pt, fill: luma(60))[env /\ syntax])
     content((7.9, y2 - 0.25), text(size: 6.8pt, style: "italic", fill: luma(65))[Each derivation row opens lower-ranked premises through #dm("R_12") and #dm("R_13")])
     content((7.9, y3 - 0.32), text(size: 6.8pt, style: "italic", fill: luma(65))[Custom block checks levels, positivity, constructors, minors, recursor, fold, new root])
     // Arrow from R_23 up to R_0 (new EnvRoot)
     let xr23 = x3 + 6 * (bw + 0.3) + bw
-    let xr0 = 0.35 + 0.85
-    line((xr23 + 0.05, y3 + bh / 2), (15.55, y3 + bh / 2), (15.55, y1 + bh + 0.3), (xr0 + bw / 2, y1 + bh + 0.3), (xr0 + bw / 2, y1 + bh + 0.02),
+    let xr0 = 0.35
+    line((xr23 + 0.05, y3 + bh / 2), (15.75, y3 + bh / 2), (15.75, y1 + bh + 0.3), (xr0 + bw / 2, y1 + bh + 0.3), (xr0 + bw / 2, y1 + bh + 0.02),
       stroke: (paint: rgb("#5b3a7a"), thickness: 0.7pt, dash: "dashed"), mark: (end: ">", fill: rgb("#5b3a7a"), scale: 0.6))
     content((8.0, y1 + bh + 0.48), text(size: 6.8pt, fill: rgb("#5b3a7a"))[extended #dm("EnvRoot") (custom IDs $>= 2^(48)$)])
   }),
-  caption: [The regions of `zklean_semvm.sembook`, without `R_24`, the tree of the bus ports. Rows 1 and 2 are the kernel over a committed environment. Row 3 is the custom-inductive pipeline whose final region folds a validated block into an extended environment root.],
+  caption: [The 25 regions of `zklean_semvm.sembook`. Rows 1 and 2 check the environment, syntax, bus ports and kernel judgments. Row 3 checks custom inductive blocks and computes the extended environment root.],
 ) <fig-zolean-regions>
 
 #invariant-box(
   "What an accepted run proves",
-  [`zkLeanSemBook_regions_sound` starts from an accepting run of the book, entered at `R_0`, on a certificate without import ports. The header commits to a tree of entries that hold of the environment `env` (types of constants, values of definitions, recursor rules), and it carries a hash of the requested goal. The theorem gives a term `pf` with `HasType ⟨env, []⟩ [] pf goal`, or one of three events among the blocks hashed by the run and the statement: two of them collide, one hashes to zero, or one hashes to the first two words of an expression node. The proof reads the level and expression tables off the certified rows, then goes by induction on the rank of a fact: `R_13` hands a row only facts of smaller rank, and every row of `R_8` to `R_11` and `R_14` is a rule of the typing judgment. `zkLeanSemBook_trace_typed` starts from a committed trace instead, and adds the case where a link check passes on few of its coins. A certificate with import ports proves its goal from the imported hypotheses and is outside both statements.],
+  [`zkLeanSemBook_regions_sound` starts from a successful run at `R_0` with *zero bus ports*. The header commits to a tree of depth below 30 whose entries hold of `env`, and it carries a hash of the requested goal. The theorem gives the settled-root equation and a term `pf` with `LowTyped ⟨env, []⟩ [] pf goal`, subject to three possible hash events among the blocks of the run and statement. Two blocks may collide, a block may hash to zero, or a digest may begin with the expression-node tag followed by a word below $2^32$. The proof proceeds by rank. `R_13` supplies only smaller-ranked facts. `zkLeanSemBook_trace_typed` uses the same zero-port premise for a committed trace and adds the case where a link check passes on few of its coins.],
   src: "PanZk/ZkLean/ZkLeanWholeBook.lean · PanZk/ZkLean/ZkLeanTraceSound.lean",
 )
+
+Rust uses “closed” in a wider sense. `ZoleanCert::verify_closed` checks the expected environment and goal, rejects `ImportHyp` ports and custom inductive declarations, and allows `Export` ports. `verify_reflected` checks the domain and reflected entry before calling it. An export-only certificate can therefore pass the Rust check while falling outside the zero-port theorems. A receiver relying on those theorems should require an empty `bus_port_commits` list and bind the corresponding settled root.
 
 #counterexample-box(
   "Three region boundaries that admitted forgeries",
@@ -458,13 +460,15 @@ A certificate says that a derivation exists. Does the statement hold? For the en
 
 The kernel does not prove its own consistency by this, and nothing needs it to. A receiver trusts one fixed kernel for good. A larger circuit is one more arithmetical statement, and no stronger kernel is wanted for it (`NextSizeUpgrade`).
 
+The Rust offer builder in `solana_squared/agile/offers.rs` divides the verifier statements among 18 theorem shards. Each expression table must fit in 65,535 entries. A fold admission uses four shards. The last imports `tree_admitted`, `fold_sound` and `fold_complete`. The node checks their port links in dependency order. In Lean, `agileShards_lowTyped_sound` composes closed proofs of implications using earlier proved goals. Applying it to such a receipt also requires establishing those implications for the port-bearing runs.
+
 === Paying whoever makes it cheaper
 
-If two circuits accept the same updates and the second has fewer rows, nobody loses by the change. So nobody needs to be asked. `Ratchets` is that statement, and an account with a bounty puts in any circuit that comes with a certificate of it, and pays for each row saved.
+`Ratchets` requires the two circuits to accept exactly the same input and output pairs, allowing each its own private wires. The replacement must strictly reduce constraint rows, counting one per product and two per sum. Neither the number of gate evaluations nor the number of private wire reads may increase (`ParetoRatchetFloor.lean`, `ratchets_iff`). The bounty account also checks `direct` so that the owner can compute the wires. It pays the reward per row saved, capped by the remaining bounty.
 
 #invariant-box(
   "The principal is not the bounty",
-  [Over any moves by anybody: prizes come out of the bounty and never the principal. The updates accepted are those of the first circuit, so one floor proof about it does for all that follow. Prizes together are at most the reward for the rows by which the circuit is cheaper at the end, so many small steps earn no more than one large one. The owner works out the private wires of a payment from the counts before and after it, whoever wrote the circuit: the ledger refuses one that also asks for something only its author knows, such as two factors of a number, though a certificate exists for it.],
+  [Prizes come out of the bounty. The updates accepted are those of the first circuit, so one floor proof about it does for all that follow. Total prizes are bounded by the reward for the net rows saved. If the first circuit is direct and admitted, the principal covers the cap and the released count plus that cap fits in 64 bits, the owner can compute the private wires of a positive payment from the counts before and after it. A cheaper circuit that asks for two secret factors can satisfy `Ratchets` and still fail the directness check.],
   src: "PanZk/ZkLean/ParetoBountyAccount.lean (books, keeps_floor, owner_finds_the_way_out, prizes_bounded, no_bounce), DirectCircuit.lean (direct_wires, locked_ratchets)",
 )
 
