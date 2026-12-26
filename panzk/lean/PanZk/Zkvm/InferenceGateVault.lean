@@ -28,7 +28,7 @@ namespace PanZk.Zkvm.InferenceGateVault
 open PanZk.Bushel (DeltaVec)
 open PanZk.Zkvm.SolanaSquared
 open PanZk.Zkvm.InferenceGate (View Timing Step Inv set set_self set_ne fallen epoch_isolation_step solvent_step)
-open PanZk.Zkvm.InferenceActionGate (InferenceClaim valueAtRisk cap_deters Linked ExecutedDebit executed_debit)
+open PanZk.Zkvm.InferenceActionGate (InferenceClaim valueAtRisk cap_deters ExecutedDebit executed_debit)
 open PanZk.Zkvm.FractalSolanaSquared (Bond burnOf bountyOf netLoss)
 set_option autoImplicit false
 
@@ -409,21 +409,6 @@ def VaultMove (R : Rules) (commit : Vault → Digest) (pays : Key → Digest →
 section Kernel
 variable {P : Type} {be : Backend P} {commit : Vault → Digest} {pays : Key → Digest → List (Nat × Nat) → Prop}
 
-theorem moves_of_updated {tx : Digest} {slot : Nat} {k : Key} {v w : VkAccount} (u : Updated be tx slot k v w)
-    (hk : ∀ st p, be.leg v.vk st p = true → VaultMove R commit pays st) :
-    ∃ sts : List LegStatement, Linked v.commitment sts w.commitment ∧ (∀ st ∈ sts, VaultMove R commit pays st ∧ st.tx = tx ∧ st.slot = slot ∧ st.key = k) ∧
-      ∀ a, net w.port a = net v.port a + (sts.map fun st => DeltaVec.net st.deltas a).sum := by
-  induction u with
-  | same v => exact ⟨[], rfl, fun _ h => (List.not_mem_nil h).elim, fun a => by simp⟩
-  | @leg v w g key ok rest ih =>
-    obtain ⟨sts, h0, h1, h2⟩ := ih hk
-    refine ⟨v.states tx slot g :: sts, ⟨rfl, h0⟩, fun st h => ?_, fun a => ?_⟩
-    · rcases List.mem_cons.mp h with rfl | h
-      · exact ⟨hk _ _ ok, rfl, rfl, key⟩
-      · exact h1 st h
-    · rw [h2 a]
-      simp only [VkAccount.after, net_adjust, net_ofDeltas, List.map_cons, List.sum_cons, VkAccount.states]; omega
-
 /-- **The gate's lamports leave by its moves alone.** If any action of the kernel lowers the lamports of an account, of whose key it shows
 only proofs of `VaultMove`s, it was an execution, and one of its legs between two committed states of the gate paid: each payment closed one
 withdrawal, on a clean verdict or after the review, or paid the bond away. The transaction gives what was paid to whom the
@@ -478,6 +463,29 @@ section Teeth
 
 private def rules : Rules := ⟨⟨6, 3, 5, by decide, by decide⟩, fun _ id => id, 1, fun _ _ _ o => o = 2, 0⟩
 
+/-- An idle bond can pay twenty while the same window takes twenty into the vault.
+Every payment is accounted for, yet this leg cannot witness a debit. -/
+#tooth tooth_offset_bond_payment :
+    let a : Vault := ⟨⟨0, 0, 0, fun _ => default, fun _ => .none⟩, 0, 20, fun _ => ⟨5000, 4⟩, []⟩
+    let b := { a with held := 20, bond := 0 }
+    let paid := [(7, 20)]
+    let st : LegStatement := ⟨2#400, 1#400, 0, 0, 0#400, 20#400, []⟩
+    let commit := fun v : Vault => BitVec.ofNat 400 v.held
+    let pays := fun (k : Key) (tx : Digest) (ps : List (Nat × Nat)) => k = st.key ∧ tx = st.tx ∧ ps = paid
+    a.Good 0 ∧ Moves rules st.key 0 a b paid 20 ∧ (∀ x ∈ paid, Accounted rules st.key 0 x) ∧
+      VaultMove rules commit pays st ∧
+      ∀ (P : Type) (be : Backend P) (e : Exec P) (v w : VkAccount) sts,
+        ¬ ExecutedDebit be e 0 st.key v w native (VaultMove rules commit pays) sts st := by
+  intro a b paid st commit pays
+  have good : a.Good 0 :=
+    ⟨Inv.init rfl rfl rfl (fun _ => rfl), Nat.le_refl _, fun _ m => (List.not_mem_nil m).elim,
+      fun _ m => (List.not_mem_nil m).elim⟩
+  have moves : Moves rules st.key 0 a b paid 20 :=
+    .more (.fund 20) (.one (.unbond 7 (fun _ m => (List.not_mem_nil m).elim)))
+  refine ⟨good, moves, moves.paid_for good, ?_, fun _ _ _ _ _ _ debit => ?_⟩
+  · exact ⟨a, b, paid, 20, rfl, rfl, good, moves, by dsimp only [st, paid]; decide, fun _ _ => rfl, fun _ => ⟨rfl, rfl, rfl⟩⟩
+  · exact Int.lt_irrefl 0 debit.negative
+
 /-- Three withdrawals of 40, 40 and 11, pending, and 1,000 lamports. -/
 private def three (bond : Nat) (posted : List Posted) : Vault where
   view :=
@@ -507,6 +515,6 @@ clean settlement before slot 4, nor by the receipt. -/
 end Teeth
 
 #assert_std_axioms Vault.Law.later Move.good Move.conserves paid_for Moves.good Moves.conserves Moves.paid_for window_receipts settled_once posted_deterred false_verdict_falls false_verdict_blocks_receipt fraud_is_held fallback_open
-  release_open cancel_open vault_release exit_is_the_recipients gate_is_alone tooth_the_third_verdict tooth_unmatured_verdict
+  release_open cancel_open vault_release exit_is_the_recipients gate_is_alone tooth_offset_bond_payment tooth_the_third_verdict tooth_unmatured_verdict
 
 end PanZk.Zkvm.InferenceGateVault

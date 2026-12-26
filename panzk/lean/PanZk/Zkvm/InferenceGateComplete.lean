@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.Zkvm.InferenceGateCircuit
+import PanZk.Zkvm.SolanaSquaredBook.Refine
 
 /-!
 # The way out of a gate always has a witness
@@ -675,6 +676,78 @@ def TransferWrites {P : Type} (s : L2State) (e : Exec P) (k : Key) (msg : List U
     creditTo native amount.toNat old = some new ∧ (recipientKey r, new) ∈ e.writes ∧
     (e.writes.map (·.1)).Nodup ∧ recipientKey r ∉ e.legs.map (·.key)
 
+/-- A System transfer from a gate, with a separate fee payer. -/
+structure GateTransfer where
+  payer : Key
+  gate : Key
+  payee : Key
+  lifetime : BitVec 256
+  amount : BitVec 64
+
+def GateTransfer.message (t : GateTransfer) : List UInt8 :=
+  payMessage (addressWords t.payer) (addressWords t.gate) (addressWords t.payee)
+    (limbs 4 t.lifetime.toNat) t.amount.toNat
+
+/-- Replay the one-instruction transfer against the kernel statement. The payer
+covers the fee, the gate alone supplies the debit, and the two ordinary accounts
+keep their data and token fields. The proof backend still checks authorization. -/
+def GateTransfer.check (t : GateTransfer) (st : SolanaSquared.SvmStatement) : Bool :=
+  decide (st.tx = txDigest t.message) &&
+  match st.before with
+  | [(p, some (.svm funds pt pd)), (r, some (.svm balance rt rd))] =>
+    decide (p = t.payer ∧ r = t.payee ∧ t.payer ≠ t.payee ∧ t.payer ≠ t.gate ∧ t.payee ≠ t.gate ∧
+      recipientKey (addressWords t.payer) = t.payer ∧ recipientKey (addressWords t.gate) = t.gate ∧
+      recipientKey (addressWords t.payee) = t.payee ∧ st.fee ≤ funds ∧
+      0 < t.amount.toNat ∧ t.amount.toNat < 2 ^ 48 ∧ balance + t.amount.toNat < 2 ^ 64 ∧
+      st.after = [(t.payer, .svm (funds - st.fee) pt pd), (t.payee, .svm (balance + t.amount.toNat) rt rd)] ∧
+      st.calls.map (fun c => (c.1, c.2.2)) = [(t.gate, deltasOf t.amount.toNat)] ∧
+      st.exits = [])
+  | _ => false
+
+/-- Restrict builtin evidence to a transfer opened by the proof and checked
+against the statement. Other verification methods and the gate's own key are unchanged. -/
+def transferBackend {P : Type} (be : Backend P) (read : P → GateTransfer) : Backend P :=
+  { be with builtin := fun st p => be.builtin st p && (read p).check st }
+
+/-- Successful builtin verification supplies the transfer writes on the actual execution. -/
+theorem TransferWrites.of_builtin {P : Type} {be : Backend P} {read : P → GateTransfer}
+    {s : L2State} {e : Exec P} {p : P}
+    (ok : (transferBackend be read).builtin (SolanaSquared.statementOf s e) p = true) :
+    TransferWrites s e (read p).gate (read p).message := by
+  simp only [transferBackend, GateTransfer.check, Bool.and_eq_true, decide_eq_true_eq] at ok
+  obtain ⟨-, tx, checked⟩ := ok
+  generalize read p = t at checked tx ⊢
+  split at checked
+  · rename_i payer funds pt pd payee balance rt rd before
+    obtain ⟨rfl, rfl, distinct, -, away, -, gate, recipient, -, -, -, -, written, called, -⟩ :=
+      of_decide_eq_true checked
+    have prior : get t.payee s.accounts = some (.svm balance rt rd) := by
+      have mem : (t.payee, some (.svm balance rt rd)) ∈ (SolanaSquared.statementOf s e).before := by
+        rw [before]; exact List.mem_cons_of_mem _ List.mem_cons_self
+      obtain ⟨a, _, eq⟩ := List.mem_map.mp mem
+      obtain ⟨key, value⟩ := Prod.mk.inj eq
+      exact (congrArg (fun k => get k s.accounts) key.symm).trans value
+    have keys := congrArg (List.map Prod.fst) called
+    simp only [SolanaSquared.statementOf, List.map_map, Function.comp_def, List.map_cons, List.map_nil] at keys
+    change e.writes = _ at written
+    refine ⟨addressWords t.payer, addressWords t.payee, limbs 4 t.lifetime.toNat, t.amount,
+      .svm balance rt rd, .svm (balance + t.amount.toNat) rt rd, rfl, rfl, rfl, rfl, tx, gate, ?_⟩
+    rw [recipient, written, keys]
+    exact ⟨away, prior, by cases rt <;> simp [creditTo], List.mem_cons_of_mem _ List.mem_cons_self,
+      by simp [distinct], by simp [away]⟩
+  · cases checked
+
+/-- The kernel must have checked builtin evidence whenever there is a write.
+Hence the interpreter supplies the premise of `gate_release` for every such transfer. -/
+theorem TransferWrites.of_execution {P : Type} {be : Backend P} {read : P → GateTransfer}
+    {cfg : Config} {s s' : L2State} {e : Exec P} {p : P}
+    (h : apply cfg (transferBackend be read) s (.exec e) = some s')
+    (builtin : e.evidence = .builtin p) (writes : e.writes ≠ []) :
+    TransferWrites s e (read p).gate (read p).message := by
+  have accepted := (clear_some (exec_clears h).2).2.1.resolve_left writes
+  rw [builtin] at accepted
+  exact TransferWrites.of_builtin (be := be) accepted
+
 private theorem written_ledger {cfg : Config} :
     ∀ (ws : List (Key × Account)) {l l' : Ledger} {b : Balances},
     writeAll cfg l ws = some (l', b) → l' = putAll l ws
@@ -712,7 +785,7 @@ theorem transfer_credit {P : Type} {be : Backend P} {cfg : Config} {s s' : L2Sta
   · change get _ l' = _
     rw [legAllCfg_other _ el away, written_ledger _ ew]
     exact get_putAll _ _ distinct mem
-  · rw [creditTo_holds credit, if_pos rfl, amount_eq]
+  · rw [creditTo_holds credit, ite_eq_left rfl, amount_eq]
 
 /-- Compare any executed message with the withdrawal's payment. If the balance fails
 to rise, there are two different messages with this very transaction digest. -/
@@ -740,6 +813,7 @@ theorem transfer_credit_or_collision {P : Type} {be : Backend P} {cfg : Config} 
   rintro P s e k msg ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, m, _⟩
   exact List.not_mem_nil m
 
+set_option exponentiation.threshold 512 in
 open PanZk.Zkvm.SolanaSquared.Example in
 /-- The transfer premise is inhabited on an executed debit. The pool pays twenty to
 the wallet and the payer separately pays the fee. Erasing the writes keeps the digest. -/
@@ -748,15 +822,22 @@ the wallet and the payer separately pays the fee. Erasing the writes keeps the d
     let e : Exec Unit := ⟨txDigest msg, [(payer, .svm 995 none 0#400), (wallet, .svm 70 (some (usd, 0)) 0#400)],
       .builtin (), [⟨pool, 1#400, [⟨native, -20#64⟩], (), 0⟩], [], 5⟩
     let c := { cfg with names := fun _ => some [payer, pool, wallet] }
+    let read := fun (_ : Unit) => (⟨payer, pool, wallet, 0#256, 20#64⟩ : GateTransfer)
+    (transferBackend be read).builtin (SolanaSquared.statementOf start e) () = true ∧
+      (transferBackend be read).builtin (SolanaSquared.statementOf start
+        { e with writes := [(payer, .svm 995 none 0#400), (wallet, .svm 69 (some (usd, 0)) 0#400)] }) () = false ∧
     TransferWrites start e pool msg ∧ ¬ TransferWrites start { e with writes := [] } pool msg ∧
       (apply c be start (.exec e)).map (fun s =>
         ((get pool s.accounts).map fun a => net a.holds native,
          (get wallet s.accounts).map fun a => net a.holds native)) = some (some 280, some 70) := by
-  refine ⟨?_, tooth_transfer_without_writes _ _ _ _ _, rfl⟩
-  exact ⟨addressWords payer, addressWords wallet, limbs 4 0, 20#64,
-    .svm 50 (some (usd, 0)) 0#400, .svm 70 (some (usd, 0)) 0#400,
-    rfl, rfl, rfl, rfl, rfl, rfl, by decide, rfl, rfl, List.mem_cons_of_mem _ List.mem_cons_self,
-    by decide, by decide⟩
+  intro msg e c read
+  have ok : (transferBackend be read).builtin (SolanaSquared.statementOf start e) () = true := by
+    simp only [transferBackend, GateTransfer.check, Bool.and_eq_true, decide_eq_true_eq]
+    exact ⟨rfl, rfl, by dsimp only [e, msg, read]; kernel_decide⟩
+  refine ⟨ok, ?_, TransferWrites.of_builtin (be := be) (read := read) (s := start) (e := e) ok,
+    tooth_transfer_without_writes _ _ _ _ _, rfl⟩
+  simp only [transferBackend, GateTransfer.check, Bool.and_eq_false_iff]
+  exact .inr (.inr (by dsimp only [e, msg, read]; kernel_decide))
 
 /-- **A gate debit identifies its accepted leg and the exact transfer message.**
 For a pending withdrawal the verdict was clean and in time. For every transfer execution
@@ -807,6 +888,22 @@ theorem gate_release {P : Type} {be : Backend P} {S : Setup} {cfg : Config} {s s
 structure FallbackNames (cfg : Config) (k : Key) (pool : List Digest) : Prop where
   unique : pool.Nodup
   names : ∀ tx ∈ pool, cfg.names tx = some [k]
+
+open PanZk.Zkvm.SolanaSquared.Book in
+/-- **The book's reading of digests reserves names for every account**: one for each salt, of the transaction that names that account
+alone. Distinct salts give distinct names, or the hash is broken. -/
+theorem FallbackNames.of_book {H : Comp} {Q : Asked} {cfg : Config} (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {k : Dg} {salts : List Dg}
+    (distinct : salts.Nodup) (asked : ∀ x ∈ salts, ChainIn H Q Dg.zero [x, k]) :
+    FallbackNames cfg (wide k) (salts.map fun x => wide (chain H [x, k])) where
+  unique := by
+    unfold List.Nodup at distinct ⊢
+    rw [List.pairwise_map]
+    refine List.Pairwise.imp_of_mem (fun {a b} ha hb ne e => ne ?_) distinct
+    exact (List.cons.inj (chain_eq nb (asked a ha) (asked b hb) (wide_inj e))).1
+  names := by
+    intro tx m
+    obtain ⟨x, hx, rfl⟩ := List.mem_map.1 m
+    exact bc.names x [k] (asked x hx)
 
 /-- Counting just the used names in the pool suffices, even when other accounts
 have already executed many more transactions than there are fallback names. -/
@@ -861,7 +958,7 @@ theorem gate_fallback {P : Type} {be : Backend P} {S : Setup} {cfg : Config} {s 
   exact unlock
 
 #assert_std_axioms fallback_complete substituted_payee gate_key written_ledger transfer_credit transfer_credit_or_collision
-#assert_std_axioms tooth_transfer_without_writes
+#assert_std_axioms TransferWrites.of_builtin TransferWrites.of_execution tooth_transfer_without_writes FallbackNames.of_book
 #assert_std_axioms tooth_transfer_executes gate_release FallbackNames.fresh tooth_duplicate_fallback_name gate_fallback
 
 end PanZk.Zkvm.InferenceGateComplete

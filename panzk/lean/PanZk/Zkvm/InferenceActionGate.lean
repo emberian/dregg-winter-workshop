@@ -114,24 +114,6 @@ def Linked : Digest → List LegStatement → Digest → Prop
   | a, [], b => a = b
   | a, st :: sts, b => st.before = a ∧ Linked st.after sts b
 
-/-- Every leg between two values of an account was a gate move, the moves lead from the one commitment to the other, and
-the balance fell by what they paid. -/
-theorem moves_of_updated {be : Backend P} {G : Gate} {tx : Digest} {slot : Nat} {k : Key} {v w : VkAccount}
-    (u : Updated be tx slot k v w) (hk : GateKey be G v.vk) :
-    ∃ sts : List LegStatement, Linked v.commitment sts w.commitment ∧
-      (∀ st ∈ sts, GateMove G st ∧ st.tx = tx ∧ st.slot = slot ∧ st.key = k) ∧
-      ∀ a, net w.port a = net v.port a + (sts.map fun st => DeltaVec.net st.deltas a).sum := by
-  induction u with
-  | same v => exact ⟨[], rfl, fun _ h => (List.not_mem_nil h).elim, fun a => by simp⟩
-  | @leg v w g key ok rest ih =>
-    obtain ⟨sts, h0, h1, h2⟩ := ih hk
-    refine ⟨v.states tx slot g :: sts, ⟨rfl, h0⟩, fun st h => ?_, fun a => ?_⟩
-    · rcases List.mem_cons.mp h with rfl | h
-      · exact ⟨hk _ _ ok, rfl, rfl, key⟩
-      · exact h1 st h
-    · rw [h2 a]
-      simp only [VkAccount.after, net_adjust, net_ofDeltas, List.map_cons, List.sum_cons, VkAccount.states]; omega
-
 theorem exists_neg : ∀ (l : List Int), l.sum < 0 → ∃ x ∈ l, x < 0
   | [], h => absurd h (by decide)
   | x :: l, h => by
