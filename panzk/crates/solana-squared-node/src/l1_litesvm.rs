@@ -193,6 +193,11 @@ impl LiteSvmRpc {
         for p in &m.programs {
             rpc.add_program(&crate::config::decode_hex_exact("programs.address_hex", &p.address_hex)?, &p.elf()?)?;
         }
+        if let Some(tramp_id) = m.trampoline_program_id()?
+            && let Some(tramp_so) = crate::vault_program::trampoline_of(None)?
+        {
+            rpc.add_program(&tramp_id, &tramp_so)?;
+        }
         if let Some(v) = m.genesis_pool.as_ref().filter(|p| p.shown_to_l1).map(|p| &p.exit_verifier_hex) {
             let so = std::env::var_os(VERIFIER_SO).ok_or_else(|| format!("${VERIFIER_SO} names dsig_solana_sbf.so, the program that checks the proofs of private notes"))?;
             let so = std::fs::read(&so).map_err(|e| format!("{}: {e}", so.display()))?;
@@ -258,6 +263,13 @@ impl LiteSvmRpc {
         l.svm.set_account(Pubkey::new_from_array(associated_token_address(owner, &mint)), account).map_err(|e| format!("a $DREGG account: {e:?}"))
     }
 
+    /// Have the account at `key` be `data` of the program `owner`, as nobody can on a cluster.
+    pub fn put(&self, key: &Address, owner: &Address, data: Vec<u8>) -> Result<(), String> {
+        let mut l = self.lock()?;
+        let account = SvmAccount { lamports: l.svm.minimum_balance_for_rent_exemption(data.len()), data, owner: Pubkey::new_from_array(*owner), executable: false, rent_epoch: u64::MAX };
+        l.svm.set_account(Pubkey::new_from_array(*key), account).map_err(|e| format!("an account: {e:?}"))
+    }
+
     /// Make the manifest's `$DREGG`: its mint, the vault's bond account, the tokens of the operator or of every producer, and the finder's account.
     fn make_dregg(&self, m: &NetworkManifest) -> Result<(), String> {
         let (mint, holders) = (m.dregg_mint()?, m.holders()?);
@@ -301,6 +313,11 @@ impl L1Rpc for LiteSvmRpc {
 
     fn latest_blockhash(&self) -> Result<Hash, String> {
         Ok(self.lock()?.fresh_blockhash())
+    }
+
+    fn naming(&self, key: &Pubkey, most: usize) -> Result<Vec<VersionedTransaction>, String> {
+        let l = self.lock()?;
+        l.order.iter().rev().filter_map(|s| l.landed.get(s)).filter(|t| t.named.contains(key) && !t.tx.is_empty()).take(most).map(|t| decode_transaction(&t.tx)).collect()
     }
 
     fn submit(&self, tx: &VersionedTransaction) -> Result<u64, Unlanded> {

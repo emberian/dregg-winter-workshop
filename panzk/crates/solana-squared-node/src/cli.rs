@@ -381,8 +381,8 @@ pub enum LocalnetAction {
         program: Option<PathBuf>,
         #[arg(long)]
         gpu: bool,
-        #[arg(long, value_enum, default_value_t = ExecutionArg::CommitteeFastPath)]
-        execution: ExecutionArg,
+        #[arg(long, value_enum)]
+        execution: Option<ExecutionArg>,
         /// A network by its name. What the options below say goes before what the name does.
         #[arg(long, value_enum, default_value_t = Profile::OneSequencer)]
         profile: Profile,
@@ -472,7 +472,7 @@ impl LocalnetAction {
             base_port,
             program,
             gpu,
-            execution: execution.into(),
+            execution: execution.map(Into::into).unwrap_or_else(|| named.execution.clone()),
             programs,
             program_id: program_id.map(|k| k.to_bytes()),
             trampoline_program_id: trampoline_program_id.map(|k| k.to_bytes()),
@@ -517,6 +517,8 @@ pub enum Profile {
     /// Four producers with stakes of their own on L1. Each draws in private for the slots, and the stake certifies the blocks. Orders are sealed to keys that no third of
     /// the stake holds enough of.
     Samasika,
+    /// Multi-seat rotating leaders with `< 150 ms` micro-batch `ANCHOR`, `> 2/3` raw-stake Witness `Seal`, single-use GGM envelopes, and `L1Proof` settlement targeting `vault_node.so` + `trampoline.so`.
+    Alpenglow,
 }
 
 impl Profile {
@@ -527,6 +529,14 @@ impl Profile {
         match self {
             Profile::OneSequencer => o,
             Profile::Samasika => LocalnetOptions { producers: vec![30, 25, 25, 20], slot_orders: true, seats: 5, slot_len: 1, ..o },
+            Profile::Alpenglow => LocalnetOptions {
+                producers: vec![30, 25, 25, 20],
+                slot_orders: true,
+                seats: 5,
+                slot_len: 1,
+                execution: ExecutionArg::L1Proof.into(),
+                ..o
+            },
         }
     }
 }
@@ -693,10 +703,10 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
         }
         Commands::Localnet { action } => match action {
             up @ LocalnetAction::Up { .. } => {
-                let LocalnetAction::Up { no_agent, on_cluster, execution, demo, .. } = &up else { unreachable!() };
+                let LocalnetAction::Up { no_agent, on_cluster, demo, .. } = &up else { unreachable!() };
                 let (no_agent, on_cluster, demo) = (*no_agent, *on_cluster, *demo);
-                let seeds = !no_agent && !on_cluster && !demo && *execution == ExecutionArg::CommitteeFastPath;
                 let options = up.options().ok_or("no network to start")?;
+                let seeds = !no_agent && !on_cluster && !demo && options.execution == L1ExecutionKind::CommitteeFastPath;
                 // An agent waits for the draws of blocks, which producers make.
                 if seeds && options.producers.is_empty() {
                     println!("this network has no agent: one waits for the draws of blocks, which producers make (--profile samasika)");
@@ -1191,7 +1201,7 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
     Committee::new(roster, &addresses, o.ticket_bits, &registrations).map_err(|e| format!("the committee: {e:?}"))?;
 
     let secrets: Vec<[u8; 32]> = members.iter().map(|m| m.1).collect();
-    let takes = (o.slot_orders || !o.producers.is_empty()) && n - f >= 2 && o.execution == L1ExecutionKind::CommitteeFastPath;
+    let takes = (o.slot_orders || !o.producers.is_empty()) && n - f >= 2 && o.execution != L1ExecutionKind::StepLedgerRun;
     let seating = match &o.producers[..] {
         [] => Seating::each(&roster),
         stakes => Seating::by_stake(o.seats, stakes).ok_or_else(|| {
@@ -1241,6 +1251,7 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
         name: o.name.clone(),
         program_id_hex: hex::encode(program_id),
         trampoline_program_id_hex: hex::encode(trampoline_program_id),
+        qax_roster_root_hex: hex::encode(roster.members_root),
         vault_address_hex: hex::encode(vault),
         authority_pubkey_hex: hex::encode(authority),
         namespace_hex: hex::encode(namespace),

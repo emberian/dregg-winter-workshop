@@ -177,6 +177,9 @@ pub struct NetworkManifest {
     /// Stateless `trampoline.so` program ID on L1 (`SSQTRAMP` call-exits, zero self-CPI inside `vault_node.so`).
     #[serde(default)]
     pub trampoline_program_id_hex: String,
+    /// Active `roster_or_qax_root` 32-byte commitment pinned in `V_ROSTER_OR_QAX_ROOT` and `RootPublicFrame`.
+    #[serde(default)]
+    pub qax_roster_root_hex: String,
     pub vault_address_hex: String,
     pub authority_pubkey_hex: String,
     /// What the vault's address is made of beside the program and the authority. It is of the ledger's code ([`ledger_name::namespace`]), so the address names the step book, the profile and the
@@ -394,6 +397,14 @@ impl NetworkManifest {
         }
     }
 
+    pub fn roster_or_qax_root(&self) -> Result<[u8; 32], String> {
+        if self.qax_roster_root_hex.trim().is_empty() {
+            Ok(self.handoff()?.members_root)
+        } else {
+            decode_hex_exact("qax_roster_root_hex", &self.qax_roster_root_hex)
+        }
+    }
+
     pub fn vault_address(&self) -> Result<[u8; 32], String> {
         decode_hex_exact("vault_address_hex", &self.vault_address_hex)
     }
@@ -487,7 +498,13 @@ impl NetworkManifest {
     pub fn is_with(&self, held: &Handoff) -> bool {
         let first = self.handoff();
         match &self.producers {
-            Some(_) => held.body() == [0; HANDOFF_BODY],
+            Some(_) => {
+                if matches!(self.execution, L1ExecutionKind::L1ZkProof { .. }) {
+                    held.epoch == 0 && held.committee_size == 0 && held.fault_bound == 0 && held.quorum == 0
+                } else {
+                    held.body() == [0; HANDOFF_BODY]
+                }
+            }
             None => first.is_ok_and(|f| {
                 let members_root = if held.epoch > f.epoch { f.members_root } else { held.members_root };
                 Handoff { epoch: f.epoch, prev_entry: f.prev_entry, prev_closing_batch: f.prev_closing_batch, members_root, ..*held } == f
@@ -495,9 +512,26 @@ impl NetworkManifest {
         }
     }
 
-    /// The committee that the vault on L1 goes by at first: none where there are many producers, whose stake certifies the batches there.
+    /// The `OPEN (32)` `iBody` (`116` bytes) that the vault on L1 goes by at first:
+    /// - For a proof-settled multi-seat vault (`producers.is_some()` + `L1ZkProof`, targeting Lean `vault_node.so`):
+    ///   `iBody[0..8) = 0`, `iBody[8..40) = trampoline_program_id` (`V_TRAMPOLINE_PROGRAM = 178`),
+    ///   `iBody[40..72) = roster_or_qax_root` (`V_ROSTER_OR_QAX_ROOT = 73`), `iBody[72..116) = 0`.
+    /// - For a legacy multi-producer vault (`CommitteeFastPath` / `StepLedgerRun`, targeting `solana_squared_sbf.so`): `[0; HANDOFF_BODY]`.
+    /// - For a single-sequencer committee vault: `Handoff::body()`.
     pub fn vault_committee(&self) -> Result<[u8; HANDOFF_BODY], String> {
-        if self.producers.is_some() { Ok([0; HANDOFF_BODY]) } else { Ok(self.handoff()?.body()) }
+        if self.producers.is_some() {
+            let mut body = [0u8; HANDOFF_BODY];
+            if matches!(self.execution, L1ExecutionKind::L1ZkProof { .. }) {
+                if let Some(tramp) = self.trampoline_program_id()? {
+                    body[8..40].copy_from_slice(&tramp);
+                }
+                let root = self.roster_or_qax_root()?;
+                body[40..72].copy_from_slice(&root);
+            }
+            Ok(body)
+        } else {
+            Ok(self.handoff()?.body())
+        }
     }
 
     /// The network's ledger. A ledger's name has the digest of its step book in it, so a program with another book makes another ledger of the same vault: one that
@@ -616,6 +650,8 @@ impl NetworkManifest {
             "bridge": hex::encode(bridge),
             "trampoline": (!self.trampoline_program_id_hex.trim().is_empty())
                 .then(|| self.trampoline_program_id_hex.trim().to_ascii_lowercase()),
+            "rosterOrQaxRoot": (!self.qax_roster_root_hex.trim().is_empty())
+                .then(|| self.qax_roster_root_hex.trim().to_ascii_lowercase()),
             "vault": hex::encode(vault),
             "chain": chain,
             "instance": instance,

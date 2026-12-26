@@ -221,9 +221,11 @@ fn a_localnet_has_the_producers_it_is_asked_for() {
     let (plain, new) = (of(&[]), LocalnetOptions::new("net"));
     assert_eq!((&plain.producers, plain.slot_orders, plain.pool, plain.slot_len, plain.max_seqs), (&new.producers, false, true, SLOT_LEN, MAX_SEQS));
     let named = of(&["--profile", "samasika"]);
-    assert_eq!((named.producers.len(), named.slot_orders, named.pool, named.slot_len), (4, true, true, 1));
+    assert_eq!((named.producers.len(), named.slot_orders, named.pool, named.slot_len, &named.execution), (4, true, true, 1, &L1ExecutionKind::CommitteeFastPath));
     assert!(named.producers.iter().all(|s| 3 * s < named.producers.iter().sum()), "any one may be away");
     assert!(Seating::by_stake(named.seats, &named.producers).is_some());
+    let alpenglow = of(&["--profile", "alpenglow"]);
+    assert_eq!((alpenglow.producers.len(), alpenglow.slot_orders, alpenglow.slot_len, alpenglow.execution), (4, true, 1, L1ExecutionKind::in_room(ROOM)));
     let other = of(&["--profile", "samasika", "--producers", "40,25,20,10,5", "--slot-len", "3", "--seats", "20", "--max-seqs", "64", "--no-pool", "--relays", "0"]);
     assert_eq!((&other.producers[..], other.slot_len, other.seats, other.max_seqs, other.pool, other.relays), (&[40, 25, 20, 10, 5][..], 3, 20, 64, false, Some(0)));
 }
@@ -267,6 +269,20 @@ fn multi_seat_keygen_enables_tickets_flow_keys_and_two_relays() {
 
     let m = NetworkManifest::load(out.join("network.toml")).unwrap();
     assert_eq!(m.trampoline_program_id().unwrap(), Some([0x7a; 32]));
+    assert_eq!(m.manifest_json().unwrap()["trampoline"], serde_json::json!(hex::encode([0x7a; 32])));
+    assert_eq!(m.manifest_json().unwrap()["rosterOrQaxRoot"], serde_json::json!(hex::encode(m.roster_or_qax_root().unwrap())));
+    // CommitteeFastPath multi-producer vaults keep all-zero iBody for legacy sbf OPEN,
+    // while L1ZkProof multi-seat vaults pack trampoline_program_id at [8..40] and roster_or_qax_root at [40..72].
+    assert_eq!(m.vault_committee().unwrap(), [0u8; dsig_solana_wire::bridge_vault::HANDOFF_BODY]);
+    let mut proved_m = m.clone();
+    proved_m.execution = L1ExecutionKind::in_room(ROOM);
+    let body = proved_m.vault_committee().unwrap();
+    assert_eq!(&body[..8], &[0u8; 8]);
+    assert_eq!(&body[8..40], &[0x7a; 32]);
+    assert_eq!(&body[40..72], &m.roster_or_qax_root().unwrap());
+    assert_eq!(&body[72..], &[0u8; 44]);
+    let held = dsig_solana_wire::bridge_vault::Handoff::from_body(m.vault_address().unwrap(), &body);
+    assert!(proved_m.is_with(&held) && !m.is_with(&held));
     assert_eq!(m.producers.as_ref().unwrap().list.len(), 4);
 
     // Single-use GGM ticket slab (4096 tickets, threshold 3 of 4 seats) opens cleanly on every seat.

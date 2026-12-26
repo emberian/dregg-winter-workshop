@@ -60,6 +60,8 @@ pub struct L1VaultSnapshot {
     pub inbox: u64,
     pub inbox_chain: [u8; 32],
     pub lease_slots: u64,
+    /// The number that the next entry of the vault's log has (`ANCHOR`, `SEAL`).
+    pub log_seq: u64,
     /// The slot of L1 in which the ledger's slot 0 begins, and how many of L1's slots one of the ledger's has.
     pub genesis: u64,
     pub slot_len: u64,
@@ -302,6 +304,8 @@ pub enum Evidence {
     Equivocation([(Preconf, [u8; 64]); 2]),
     /// One promise, where L1 settled another batch.
     Broken((Preconf, [u8; 64])),
+    /// Two conflicting `SSQRTFY1` Witness `Seal` votes at the same `(vault, log_seq)` (`DoubleSeal`).
+    DoubleSeal([(finality::AnchorSeal, [u8; 64]); 2]),
 }
 
 impl Evidence {
@@ -313,6 +317,7 @@ impl Evidence {
             Evidence::TwoStatements(said, _) => said.iter().map(|(f, s)| (f.to_bytes().to_vec(), *s)).collect(),
             Evidence::Equivocation(said) => said.iter().map(promise).collect(),
             Evidence::Broken(said) => vec![promise(said)],
+            Evidence::DoubleSeal(said) => said.iter().map(|(a, s)| (a.to_bytes().to_vec(), *s)).collect(),
         }
     }
 }
@@ -320,6 +325,12 @@ impl Evidence {
 /// Outbound L1 transaction intent emitted by `NodeCore` and executed by `L1Adapter`.
 #[derive(Clone, Debug)]
 pub enum L1Action {
+    /// Append an Alpenglow `< 150 ms` micro-batch `ANCHOR (41)` `(inputs_root, zoda_da_root)` to the unified `fall`-free log
+    /// under `> 2/3` raw unmasked stake (`SSQRTFY1` Ed25519 up to 27 seats, or pinned `roster_or_qax_root` when `signers` is empty).
+    AnchorMicroBatch {
+        seal: finality::AnchorSeal,
+        signers: Vec<(u16, Address, [u8; 64])>,
+    },
     /// Show L1 the stake's certificate of the next block (`CERTIFY`): its signers in ascending order of their keys.
     Certify {
         statement: Final,
@@ -496,6 +507,8 @@ const STAKING_SLOTS: u64 = 300;
 /// more than such a batch in 80 slots, whoever sends whatever.
 const ENTRY_GAP: u64 = 20;
 const HEAVY_UNITS: u32 = 1_400_000;
+/// Transactions that are read of those that named one entry of the log.
+const MOST_SHOWN: usize = 32;
 const CRANK_UNITS: u32 = 1_350_000;
 /// Bytes of an account that a transaction has room for beside the path of its exit.
 const LANDED_INLINE: usize = 2_560;
@@ -587,6 +600,22 @@ pub fn is_opened_for(name: &[u8; 32], on_l1: &L1VaultSnapshot) -> Result<(), Str
         hex::encode(on_l1.execution),
         hex::encode(name)
     ))
+}
+
+/// The signatures that a transaction has the Ed25519 precompile check: by whom, and on what. The precompile takes no transaction with one that is not as it says, and whoever goes by one from a list looks for itself.
+fn ed25519_said(tx: &VersionedTransaction) -> Vec<(Address, [u8; 64], Vec<u8>)> {
+    let (keys, all) = (tx.message.static_account_keys(), tx.message.instructions());
+    let of = |i: &solana_message::compiled_instruction::CompiledInstruction| {
+        let half = |at: usize| Some(u16::from_le_bytes(*i.data.get(at..)?.first_chunk()?) as usize);
+        let from = |which: usize, at: usize, len: usize| if which == 0xffff { &i.data } else { &all.get(which)?.data }.get(at..at + len);
+        let one = |n: usize| {
+            let w = |k: usize| half(2 + 14 * n + 2 * k);
+            let (signature, key) = (from(w(1)?, w(0)?, 64)?, from(w(3)?, w(2)?, 32)?);
+            Some((key.try_into().ok()?, signature.try_into().ok()?, from(w(6)?, w(4)?, w(5)?)?.to_vec()))
+        };
+        (0..usize::from(i.data.first().copied().unwrap_or(0))).filter_map(one).collect::<Vec<_>>()
+    };
+    all.iter().filter(|i| keys.get(usize::from(i.program_id_index)) == Some(&ED25519)).flat_map(of).collect()
 }
 
 /// The Ed25519 precompile's instruction for signatures on messages. A message signed by several keys is carried once.
@@ -786,6 +815,12 @@ pub trait L1Rpc: Send + Sync {
         let _ = before;
         self.submit_all(std::slice::from_ref(last), Until::Confirmed)
     }
+    /// The transactions that named `key`, the last first and `most` of them at most; also those that failed, whose signatures are no worse for it. An L1 that keeps no
+    /// transactions has none.
+    fn naming(&self, key: &Pubkey, most: usize) -> Result<Vec<VersionedTransaction>, String> {
+        let _ = (key, most);
+        Ok(vec![])
+    }
     /// Send transactions that nothing waits for.
     fn submit_unwatched(&self, txs: &[VersionedTransaction]) {
         txs.iter().for_each(|tx| drop(self.submit(tx)));
@@ -821,6 +856,7 @@ pub struct Landed {
 pub struct VaultClient<R> {
     pub rpc: Arc<R>,
     pub program_id: Address,
+    pub trampoline_program_id: Option<Address>,
     pub vault_address: Address,
     mint: Pubkey,
     bond_account: Pubkey,
@@ -858,6 +894,7 @@ impl<R: L1Rpc> VaultClient<R> {
         Ok(VaultClient {
             rpc,
             program_id: manifest.program_id()?,
+            trampoline_program_id: manifest.trampoline_program_id()?,
             vault_address: manifest.vault_address()?,
             mint: Pubkey::new_from_array(mint),
             bond_account: Pubkey::new_from_array(manifest.bond_account()?),
@@ -910,6 +947,14 @@ impl<R: L1Rpc> VaultClient<R> {
     /// The accounts of the table of stakes above a place.
     fn pages(&self, place: u32) -> [AccountMeta; samasika::PAGES] {
         std::array::from_fn(|l| rw(self.pda(&[samasika::PAGE_SEED, &self.vault_address, &[l as u8], &samasika::page_of(place, l).to_le_bytes()])))
+    }
+
+    /// The same for a call that takes no account more than it needs, of a staker who has that place: none, where the vault's program keeps no pages (Lean's `vault_node.so`; the Rust one makes the first
+    /// of them with a staker's first bond).
+    fn pages_there(&self, place: u32) -> Result<Vec<AccountMeta>, String> {
+        let pages = self.pages(place);
+        let kept = self.account(&pages[0].pubkey)?.is_some_and(|a| a.owner == self.program_id);
+        Ok(if kept { pages.to_vec() } else { vec![] })
     }
 
     /// The accounts of those `s` stood behind in the last epochs: what moves its stake shows that it owes nothing for them.
@@ -1103,7 +1148,7 @@ impl<R: L1Rpc> VaultClient<R> {
         let s = self.staker(staker)?.ok_or("no stake")?;
         let of = |k: &Address| rw(self.staker_address(k));
         let mut accounts = vec![rw(self.vault()), of(staker), of(guilty), of(&s.to), rw(self.bond_account), rw(self.mint), rw(self.finder_tokens), ro(TOKEN)];
-        accounts.extend(self.pages(s.place));
+        accounts.extend(self.pages_there(s.place)?);
         self.send(&[self.ix(accounts, vec![vault::STAKER_SHARE])], &[self.payer()?], CALL_UNITS)
     }
 
@@ -1529,8 +1574,18 @@ impl<R: L1Rpc> VaultClient<R> {
         let s = self.staker(staker)?.ok_or("no stake to take")?;
         let signed: Vec<_> = evidence.signed().into_iter().map(|(m, sig)| (*staker, sig, m)).collect();
         let mut accounts = vec![rw(self.vault()), rw(self.staker_address(staker)), rw(self.staker_address(&s.to)), rw(self.bond_account), rw(self.mint), rw(self.finder_tokens), ro(TOKEN), ro(SYSVAR_INSTRUCTIONS)];
-        accounts.extend(self.pages(s.place));
+        accounts.extend(self.pages_there(s.place)?);
         let mut data = vec![vault::STAKER_SLASH, 0];
+        if let Evidence::DoubleSeal([(seal, _), _]) = evidence {
+            // Found liable for the table that the log's entry was sealed by: then those who stood behind it there share its conviction.
+            let table = self.sealed_in(seal.log_seq)?.filter(|e| had(&s, *e).is_some_and(|w| w > 0) && !s.liable_for(*e));
+            data.extend(table.iter().flat_map(|e| e.to_le_bytes()));
+            let mut units = 0;
+            if table.is_some() || !s.convicted {
+                units += self.send(&[ed25519_ix(&signed)?, self.ix(accounts, data)], &[self.payer()?], CALL_UNITS)?;
+            }
+            return Ok(units + self.share_all(staker)?);
+        }
         let Evidence::TwoStatements(said, before) = evidence else {
             return self.send(&[ed25519_ix(&signed)?, self.ix(accounts, data)], &[self.payer()?], CALL_UNITS);
         };
@@ -1551,6 +1606,32 @@ impl<R: L1Rpc> VaultClient<R> {
         Ok(units + self.share_all(staker)?)
     }
 
+    /// The epoch in which entry `log_seq` of the log was sealed, by whose table its seals counted: that of the slot in which L1 wrote it down, and the present one where L1 has none of that number yet or
+    /// its record is closed. None before the first.
+    fn sealed_in(&self, log_seq: u64) -> Result<Option<u64>, String> {
+        let read = self.rpc.accounts(&[self.vault(), SYSVAR_CLOCK, self.record(vault::ULOG_SEED, log_seq)])?;
+        let [v, clock, record] = &read[..] else { return Err("not an account for each address".into()) };
+        let v = &v.as_ref().ok_or("no vault on this L1")?.data;
+        let slot = match record.as_ref().filter(|r| r.owner == self.program_id) {
+            Some(r) => u64_at(&r.data, vault::D_SLOT)?,
+            None => u64_at(&clock.as_ref().ok_or("no clock on this L1")?.data, 0)?,
+        };
+        Ok(samasika::slot_at(u64_at(v, vault::V_GENESIS)?, u64_at(v, vault::V_SLOT_LEN)?, slot).map(samasika::epoch_of))
+    }
+
+    /// The seals of entry `log_seq` of the log that anybody has shown L1, each with who signed it. The ones of transactions that failed are among them: of two that were sent for one number the second always fails.
+    pub fn seals_shown(&self, log_seq: u64) -> Result<Vec<(finality::AnchorSeal, Vec<(Address, [u8; 64])>)>, String> {
+        let mut all: Vec<(finality::AnchorSeal, Vec<(Address, [u8; 64])>)> = vec![];
+        for (key, signature, message) in self.rpc.naming(&self.record(vault::ULOG_SEED, log_seq), MOST_SHOWN)?.iter().flat_map(ed25519_said) {
+            let Some(seal) = finality::AnchorSeal::from_bytes(&message).filter(|s| s.vault == self.vault_address && s.log_seq == log_seq) else { continue };
+            match all.iter_mut().find(|a| a.0 == seal) {
+                Some((_, by)) => by.push((key, signature)),
+                None => all.push((seal, vec![(key, signature)])),
+            }
+        }
+        Ok(all)
+    }
+
     /// Take from every stake what it shares of the conviction of `guilty`.
     fn share_all(&self, guilty: &Address) -> Result<u64, String> {
         let (by, mut units, mut left) = (self.staker(guilty)?.ok_or("no such staker")?, 0, vec![]);
@@ -1562,6 +1643,98 @@ impl<R: L1Rpc> VaultClient<R> {
             }
         }
         if left.is_empty() { Ok(units) } else { Err(format!("{} stakes have not shared a conviction yet: {}", left.len(), left[0])) }
+    }
+
+    /// Submit a single-tx zero-lamport `SEAL (84)` (`1..=2496` bytes silent GGM envelope or Hint-MLWE flow commitment)
+    /// directly into the vault's `SSQULOG1` input log (`V_LOG_SEQ` / `V_INPUTS_CHAIN`), keeping `SSQDEPST` strictly for
+    /// crossing entries (`100%` censorship-free L1 path).
+    pub fn seal_envelope(
+        &self,
+        amount: u64,
+        commitment: &[u8; 32],
+        envelope_wire: &[u8],
+        refund_to: Option<Address>,
+    ) -> Result<u64, String> {
+        if amount != 0 {
+            return Err("SEAL (84) appends to the zero-lamport SSQULOG1 input log (amount must be 0)".into());
+        }
+        if envelope_wire.is_empty() || envelope_wire.len() > 2496 {
+            return Err(format!("SEAL (84) envelope must be 1..=2496 bytes (got {})", envelope_wire.len()));
+        }
+        let payer = self.payer()?;
+        let back = refund_to.unwrap_or_else(|| payer.pubkey().to_bytes());
+        let data = [&[vault::SEAL][..], &amount.to_le_bytes(), &back, commitment, envelope_wire].concat();
+        let mut index = u64_at(&self.vault_data()?, vault::V_LOG_SEQ)?;
+        loop {
+            let accounts = vec![
+                signer(payer),
+                rw(self.vault()),
+                rw(self.record(vault::ULOG_SEED, index)),
+                ro(SYSTEM),
+                signer(payer),
+            ];
+            match self.send(&[self.ix(accounts, data.clone())], &[payer], CALL_UNITS) {
+                Ok(units) => return Ok(units),
+                Err(e) => {
+                    let now = u64_at(&self.vault_data()?, vault::V_LOG_SEQ)?;
+                    if now == index {
+                        return Err(e);
+                    }
+                    index = now;
+                }
+            }
+        }
+    }
+
+    /// Execute a settled `kCall` exit through stateless `trampoline.so` (`TRAMPOLINE_OP = 81`, PDA `[SSQTRAMP, vault]`),
+    /// eliminating any self-CPI inside `vault_node.so`.
+    ///
+    /// Account layout matching `SolanaLift/Vault/Trampoline.lean`:
+    /// `[0: vault (rw), 1: batch record (rw), 2: recipient (rw), 3: paid (rw), 4: [SSQTRAMP, vault] PDA (ro), 5: vault_node.so pid (ro), 6: external target pid (ro), 7..: call accounts]`.
+    pub fn invoke_call_exit(
+        &self,
+        first: u64,
+        exits: &[Exit],
+        index: usize,
+        from_account: &Address,
+        call_bytes: &[u8],
+        target_program: Address,
+        extra_accounts: Vec<AccountMeta>,
+    ) -> Result<u64, String> {
+        let payer = self.payer()?;
+        let tramp_id = self
+            .trampoline_program_id
+            .map(Pubkey::new_from_array)
+            .ok_or("network manifest has no trampoline_program_id_hex configured for external call-exits")?;
+        let exit = exits.get(index).ok_or("no exit of that number")?;
+        if exits.len() > vault::MAX_EXITS {
+            return Err("more exits than a batch has".into());
+        }
+        let record = self.record(vault::BATCH_SEED, first);
+        let batch = self.rpc.data_prefix(&record, vault::BATCH_LEN)?.ok_or("the batch is not settled, or all it pays is claimed")?;
+        let to = vault::paid_to(batch.as_slice().try_into().map_err(|_| "not a batch's record")?, &exit.recipient);
+        let (recipient, paid) = (Pubkey::new_from_array(to), Pubkey::new_from_array(bytes_at(&batch, vault::B_PAYER)?));
+        let tramp_pda = Pubkey::find_program_address(&[vault::TRAMPOLINE_SEED, &self.vault_address], &tramp_id).0;
+        let caller_pda = Pubkey::find_program_address(&[vault::CALLER_SEED, &self.vault_address, from_account], &tramp_id).0;
+        let mut accounts = vec![
+            rw(self.vault()),
+            rw(record),
+            rw(recipient),
+            rw(paid),
+            ro(tramp_pda),
+            ro(self.program()),
+            ro(Pubkey::new_from_array(target_program)),
+            rw(caller_pda),
+        ];
+        accounts.extend(extra_accounts);
+        let data = [
+            &[vault::TRAMPOLINE_OP][..],
+            &claim_data(&self.vault_address, first, exits, index),
+            from_account,
+            call_bytes,
+        ]
+        .concat();
+        self.send(&[Instruction { program_id: tramp_id, accounts, data }], &[payer], HEAVY_UNITS)
     }
 }
 
@@ -1631,6 +1804,8 @@ impl<R: L1Rpc> L1Adapter for VaultClient<R> {
             inbox,
             inbox_chain: bytes_at(&v, vault::V_INBOX_CHAIN)?,
             lease_slots: word(vault::V_LEASE_SLOTS)?,
+            // A vault with a committee keeps no log, and has that committee there: how many are in it is the last of it.
+            log_seq: if v[vault::V_STATE - 12..vault::V_STATE] == [0; 12] { word(vault::V_LOG_SEQ)? } else { 0 },
             genesis: word(vault::V_GENESIS)?,
             slot_len: word(vault::V_SLOT_LEN)?,
             tip_hex: hex::encode(samasika::tip(&v).to_bytes()),
@@ -1684,6 +1859,25 @@ impl<R: L1Rpc> L1Adapter for VaultClient<R> {
 
     fn execute_action(&self, action: &L1Action) -> Result<u64, String> {
         match action {
+            L1Action::AnchorMicroBatch { seal, signers } => {
+                if signers.is_empty() || signers.len() > vault::MAX_L1_ANCHOR_SEATS {
+                    return Err(format!("ANCHOR requires 1..={} Ed25519 seats (got {})", vault::MAX_L1_ANCHOR_SEATS, signers.len()));
+                }
+                let record = self.record(vault::ULOG_SEED, seal.log_seq);
+                let payer = self.payer()?;
+                let mut accounts = vec![signer(payer), rw(self.vault()), rw(record), ro(SYSTEM), ro(SYSVAR_INSTRUCTIONS)];
+                // Sort voter keys strictly ascending so `SSQSTAKE` PDAs appear in ascending key order as required by `vault_node.so`.
+                let mut ordered = signers.clone();
+                ordered.sort_by_key(|(_, pk, _)| *pk);
+                let msg = seal.to_bytes().to_vec();
+                accounts.extend(ordered.iter().map(|(_, pk, _)| ro(self.staker_address(pk))));
+                let ixs = vec![
+                    ed25519_ix(&ordered.iter().map(|(_, pk, sig)| (*pk, *sig, msg.clone())).collect::<Vec<_>>())?,
+                    // Exact 66-byte instruction data: `[41, sig_ix_idx, inputs_root[32], zoda_da_root[32]]`.
+                    self.ix(accounts, [&[vault::ANCHOR, 0][..], &seal.inputs_root, &seal.zoda_da_root].concat()),
+                ];
+                self.send(&ixs, &[payer], CALL_UNITS)
+            }
             L1Action::Certify { statement, signatures } => {
                 let (signed, mut accounts) = (statement.to_bytes().to_vec(), vec![rw(self.vault()), ro(SYSVAR_INSTRUCTIONS)]);
                 accounts.extend(signatures.iter().map(|s| ro(self.staker_address(&s.0))));
@@ -2173,6 +2367,17 @@ impl L1Rpc for HttpRpc {
             None if s.is_null() && !valid => Fate::Never,
             _ => Fate::Open,
         })
+    }
+
+    fn naming(&self, key: &Pubkey, most: usize) -> Result<Vec<VersionedTransaction>, String> {
+        let listed = self.call("getSignaturesForAddress", json!([key.to_string(), { "limit": most, "commitment": "confirmed" }]))?;
+        let config = json!({ "encoding": "base64", "commitment": "confirmed", "maxSupportedTransactionVersion": 1 });
+        let one = |s: &Value| {
+            let t = self.call("getTransaction", json!([s["signature"], config]))?;
+            let bytes = t["transaction"][0].as_str().and_then(|b| BASE64.decode(b).ok()).ok_or("getTransaction: no transaction")?;
+            decode_transaction(&bytes)
+        };
+        listed.as_array().ok_or("getSignaturesForAddress: not a list")?.iter().map(one).collect()
     }
 
     fn submit(&self, tx: &VersionedTransaction) -> Result<u64, Unlanded> {
