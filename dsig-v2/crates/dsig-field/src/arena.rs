@@ -88,11 +88,14 @@ impl Pool {
 
     /// Take ranges out of the pool, the shortest first, until it holds at most `keep` bytes.
     fn shed(&mut self, keep: usize) -> Vec<(usize, usize)> {
+        // Both the MiB limit and the peak adjusted for departing bytes can split a page.
+        let keep = keep / HUGE * HUGE;
         let mut out = Vec::new();
         while self.retained > keep {
             let Some((i, _)) = self.free.iter().enumerate().min_by_key(|(_, r)| r.1) else { break };
             let (at, len) = self.free[i];
             let part = len.min(self.retained - keep);
+            debug_assert_eq!(part % HUGE, 0);
             if part == len {
                 self.free.remove(i);
             } else {
@@ -572,8 +575,9 @@ mod tests {
                 let at = p.cut(cap).unwrap_or_else(|| {
                     // A new mapping, now and then beside the last one.
                     next += page * ((r >> 20) % 2);
-                    p.live += cap;
-                    p.peak = p.peak.max(p.live);
+                    let leaving = (r % page).min(p.live);
+                    let released = p.grow(cap, leaving);
+                    assert!(released.iter().all(|&(a, n)| a % page == 0 && n > 0 && n % page == 0));
                     next += cap;
                     next - cap
                 });
@@ -584,12 +588,15 @@ mod tests {
                 p.put(at, cap);
             }
             if r % 97 == 0 {
-                let keep = p.retained / 2 / page * page;
+                let keep = p.retained / 2;
                 let out = p.shed(keep);
-                assert!(p.retained <= keep);
+                assert_eq!(p.retained, keep / page * page);
+                assert!(out.iter().all(|&(a, n)| a % page == 0 && n > 0 && n % page == 0));
                 assert!(out.iter().all(|&(a, n)| held.iter().chain(&p.free).all(|&(b, m)| a + n <= b || b + m <= a)), "only free pages leave");
             }
             assert_eq!(p.live, held.iter().map(|h| h.1).sum::<usize>());
+            assert_eq!(p.retained % page, 0);
+            assert!(p.free.iter().all(|&(a, n)| a % page == 0 && n > 0 && n % page == 0));
             assert_eq!(p.retained, p.free.iter().map(|f| f.1).sum::<usize>());
             assert!(p.free.windows(2).all(|w| w[0].0 + w[0].1 < w[1].0), "step {step}: in order, neighbours joined");
             assert!(p.free.iter().all(|&(a, n)| held.iter().all(|&(b, m)| a + n <= b || b + m <= a)), "free or held");
