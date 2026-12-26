@@ -2271,9 +2271,23 @@ pub fn spent_nullifiers(a: &MempoolAction) -> Vec<Hash> {
     Vec::new()
 }
 
+/// A certified replay only needs this much of an order that moved no
+/// money. In particular, replacements and spends can still cancel it.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+struct Intent {
+    anchor: Hash,
+    nullifiers: [Hash; 2],
+    note: Hash,
+    until: u64,
+}
+
 struct FlowSwap {
     item: Option<usize>,
-    until: u64,
+    intent: Intent,
+    fill: Option<Box<Fill>>,
+}
+
+struct Fill {
     spend: Spend,
     ciphertext: FlowOrderCiphertext,
     payout: ShieldedRecordWire,
@@ -2318,6 +2332,10 @@ pub struct Draft {
     w: Work,
     deposits: Vec<Deposit>,
     swaps: flow_orders::Orders<FlowSwap>,
+    /// Draft positions, after refused items have been skipped.
+    last_flow: Option<(usize, Intent)>,
+    paid_flow: BTreeSet<usize>,
+    opened_unpaid: BTreeSet<usize>,
     /// How this draft paid the orders of the flow curve, where it was not told ([`PublicPart::flow_paid_hex`]).
     flow_paid: Option<Vec<u8>>,
     /// Whether the orders whose sum was opened are to be paid, and are not by the one clearing that the sum, the state and the reserve make ([`amm::flow_route`]).
@@ -3990,6 +4008,9 @@ impl Draft {
             w,
             deposits,
             swaps: flow_orders::Orders::new(),
+            last_flow: None,
+            paid_flow: BTreeSet::new(),
+            opened_unpaid: BTreeSet::new(),
             flow_paid: None,
             flow_owed: false,
             offered_tickets: BTreeSet::new(),
@@ -4238,7 +4259,8 @@ impl Draft {
     fn take_in(&mut self, step: Step, item: PublicItem) {
         let told = match step {
             Step::FlowSwap(s) => {
-                self.swaps.push(s.spend.nullifiers, s);
+                self.last_flow = s.item.map(|at| (at, s.intent));
+                self.swaps.push(s.intent.nullifiers, s);
                 Ok(Value::Null)
             }
             Step::GgEnvelope(pkt) => {
@@ -4291,8 +4313,8 @@ impl Draft {
         let on_l1 = self.w.state.notes.as_ref().is_some_and(|n| n.key.on_l1());
         let allow_deferred = self.w.state.notes.as_ref().is_some_and(|n| n.key.out.is_none());
         let good = |s: &&FlowSwap| {
-            let can_clear = env.flow_caps.contains_key(&s.spend.made[0]) || allow_deferred;
-            can_clear && !before.contains(&s.spend.made[0])
+            let can_clear = env.flow_caps.contains_key(&s.intent.note) || allow_deferred;
+            can_clear && !before.contains(&s.intent.note)
         };
         let mut all: Vec<u32> = self.swaps.iter().filter(good).filter_map(|s| Some(s.item? as u32)).collect();
         all.sort_unstable();
@@ -4376,7 +4398,7 @@ impl Draft {
         let limit = notes.key.slots() * 64;
         // Replacing an earlier flow order on the same note requires a strictly later expiry slot.
         if let Some(at) = self.swaps.spending(&spend.nullifiers) {
-            if self.swaps[at].until >= *until {
+            if self.swaps[at].intent.until >= *until {
                 return Err("another intent of this note is in the batch: one that replaces it is good for longer".into());
             }
             self.drop_swap(at, "a later intent of the same note took its place");
@@ -4386,12 +4408,8 @@ impl Draft {
         }
         Ok(FlowSwap {
             item: item_idx,
-            until: *until,
-            spend,
-            ciphertext,
-            payout: payout.clone(),
-            change: change.clone(),
-            clean,
+            intent: Intent { anchor: spend.anchor, nullifiers: spend.nullifiers, note: spend.made[0], until: *until },
+            fill: Some(Box::new(Fill { spend, ciphertext, payout: payout.clone(), change: change.clone(), clean })),
         })
     }
 
@@ -4457,9 +4475,9 @@ impl Draft {
     /// The order at `i` waits for another batch. Its note is not spent.
     fn rest(&mut self, i: usize) {
         let s = &self.swaps[i];
-        self.w.state.window.push(Resting { intent: s.spend.made[0], until: s.until });
+        self.w.state.window.push(Resting { intent: s.intent.note, until: s.intent.until });
         if let Some(r) = s.item.and_then(|at| self.results.get_mut(at)) {
-            *r = Ok(json!({ "waits": true, "until": dec(s.until), "met": false }));
+            *r = Ok(json!({ "waits": true, "until": dec(s.intent.until), "met": false }));
         }
     }
 
@@ -4497,10 +4515,10 @@ impl Draft {
                 let mut waiting_escrows = Vec::new();
                 for &i in of {
                     let s = &self.swaps[i];
-                    if let Some((cap, _)) = env.flow_caps.get(&s.spend.made[0]) {
+                    if let Some((cap, _)) = env.flow_caps.get(&s.intent.note) {
                         kept_caps.push(cap.clone());
                     } else if notes.key.out.is_none() {
-                        waiting_escrows.push(s.spend.made[0]);
+                        waiting_escrows.push(s.intent.note);
                     } else {
                         return Ok(None);
                     }
@@ -4540,7 +4558,7 @@ impl Draft {
         let mut waiting_of = Vec::new();
         for &i in of {
             let s = &self.swaps[i];
-            if waiting_set.contains(&s.spend.made[0]) {
+            if waiting_set.contains(&s.intent.note) {
                 waiting_of.push(i);
             } else {
                 kept_of.push(i);
@@ -4592,10 +4610,11 @@ impl Draft {
         let made_here = public.flow_paid_hex.is_none().then(|| paid.to_bytes());
         let to_spend = |i: &usize| {
             let s = &self.swaps[*i];
-            FlowSpend { spend: s.spend.clone(), until: s.until, ciphertext: flow_ciphertext_digest(&s.ciphertext.to_bytes()) }
+            let f = s.fill.as_ref().ok_or("a replay receipt cannot pay an order")?;
+            Ok::<_, String>(FlowSpend { spend: f.spend.clone(), until: s.intent.until, ciphertext: flow_ciphertext_digest(&f.ciphertext.to_bytes()) })
         };
-        let orders: Vec<FlowSpend> = kept_of.iter().map(to_spend).collect();
-        let waiting: Vec<FlowSpend> = waiting_of.iter().map(to_spend).collect();
+        let orders: Vec<FlowSpend> = kept_of.iter().map(to_spend).collect::<Result<_, _>>()?;
+        let waiting: Vec<FlowSpend> = waiting_of.iter().map(to_spend).collect::<Result<_, _>>()?;
         let f = FlowBatch { orders, waiting, paid };
         env.checked(|| f.check(&p.shielded, &notes.scope(), env.profile(), Some(opened)))?;
         // It is paid as the route says. What goes wrong from here on does for everybody.
@@ -4658,24 +4677,26 @@ impl Draft {
         let (mut records, mut clean) = (Vec::new(), true);
         for (order, (i, pair)) in kept_of.iter().zip(&pairs).enumerate() {
             let s = &self.swaps[*i];
+            let f = s.fill.as_ref().ok_or("missing paid order")?;
             records.extend(pair.iter().enumerate().map(|(asset, cm)| ShieldedRecordWire {
                 commitment_hex: hex::encode(cm),
                 sealed_hex: Some(hex::encode(amounts[order][asset])),
-                ..s.payout.clone()
+                ..f.payout.clone()
             }));
-            records.extend(s.change.clone());
-            clean &= s.clean;
+            records.extend(f.change.clone());
+            clean &= f.clean;
             if let Some(r) = s.item.and_then(|at| self.results.get_mut(at)) {
                 *r = Ok(json!({ "money": hex::encode(pair[0]), "goods": hex::encode(pair[1]), "clearing_tick": clear.tick, "price": dec(clear.price), "size": dec(clear.size), "k_buy": clear.k_buy, "k_sell": clear.k_sell }));
             }
         }
         for &i in &waiting_of {
             let s = &self.swaps[i];
-            records.extend(s.change.clone());
-            clean &= s.clean;
-            self.w.state.pending_flow_clean.insert(s.spend.made[0], s.clean);
+            let f = s.fill.as_ref().ok_or("missing pending order")?;
+            records.extend(f.change.clone());
+            clean &= f.clean;
+            self.w.state.pending_flow_clean.insert(s.intent.note, f.clean);
             if let Some(r) = s.item.and_then(|at| self.results.get_mut(at)) {
-                *r = Ok(json!({ "pendingSelfSettle": true, "escrowCm": hex::encode(s.spend.made[0]), "clearing_tick": clear.tick, "price": dec(clear.price), "size": dec(clear.size), "k_buy": clear.k_buy, "k_sell": clear.k_sell }));
+                *r = Ok(json!({ "pendingSelfSettle": true, "escrowCm": hex::encode(s.intent.note), "clearing_tick": clear.tick, "price": dec(clear.price), "size": dec(clear.size), "k_buy": clear.k_buy, "k_sell": clear.k_sell }));
             }
         }
         self.w.notes_made(env, m.after, cms, records, clean);
@@ -4696,7 +4717,7 @@ impl Draft {
         }
         let mut first = BTreeMap::new();
         for (i, swap) in self.swaps.iter().enumerate() {
-            first.entry(swap.spend.made[0]).or_insert(i);
+            first.entry(swap.intent.note).or_insert(i);
         }
         let of = opened.notes().iter().map(|n| first.get(n).copied()).collect::<Option<Vec<_>>>()?;
         Some((of, opened))
@@ -4716,8 +4737,8 @@ impl Draft {
         if !self.swaps.is_empty() {
             let notes = self.w.state.notes.as_ref().ok_or("no shielded account")?;
             let good = |s: &FlowSwap| {
-                notes.anchors().contains(&s.spend.anchor)
-                    && s.spend.nullifiers.iter().all(|n| !self.w.is_spent(n))
+                notes.anchors().contains(&s.intent.anchor)
+                    && s.intent.nullifiers.iter().all(|n| !self.w.is_spent(n))
             };
             let bad: Vec<usize> = self.swaps.places().filter(|i| !good(&self.swaps[*i])).collect();
             bad.into_iter()
@@ -4758,10 +4779,13 @@ impl Draft {
         if let Some((indices, _)) = summed {
             for i in indices {
                 included[i] = true;
+                if let Some(at) = self.swaps[i].item {
+                    if clear.is_some() { self.paid_flow.insert(at); } else { self.opened_unpaid.insert(at); }
+                }
             }
         }
         for (i, summed) in included.into_iter().enumerate() {
-            if !summed {
+            if !summed && !self.swaps[i].item.is_some_and(|at| self.opened_unpaid.contains(&at)) {
                 self.rest(i);
             } else if clear.is_none()
                 && let Some(r) = self.swaps[i].item.and_then(|at| self.results.get_mut(at))
@@ -5070,6 +5094,9 @@ fn all_shown(env: &mut Env, claims: &[Claim], proofs: &[Proof], memo: Option<&ev
 
 /// A batch with its header, before it is proved.
 pub struct Assembled {
+    /// Only when the replay script omits idle orders. Settlement still
+    /// names exactly the inputs the seats saw, never the replay receipts.
+    original_inputs: Option<Vec<u8>>,
     pub place: Place,
     /// The number of the first deposit it takes.
     pub inbox: u64,
@@ -5095,6 +5122,13 @@ pub struct Assembled {
 }
 
 impl Assembled {
+    fn signed_inputs(&self) -> Result<std::borrow::Cow<'_, [u8]>, String> {
+        match &self.original_inputs {
+            Some(b) => Ok(std::borrow::Cow::Borrowed(b)),
+            None => Ok(std::borrow::Cow::Owned(PublicPart::from_bytes(&self.script.public)?.inputs())),
+        }
+    }
+
     /// Whether this batch, made with its proposer's proofs of `public`, can be proved: the ledger's program takes all of it, and each claim that it leaves is shown, by a proof that
     /// the others can read. Nobody signs the header of one that cannot, so it is asked before a batch is proposed, and before it is promised.
     pub fn provable(&self, env: &mut Env, public: &PublicPart) -> Result<(), String> {
@@ -5114,7 +5148,7 @@ impl Assembled {
             };
         }
         // Neither root is of the vault.
-        let seal = batch_seal(&[0; 32], self.header.seq, &PublicPart::from_bytes(&self.script.public)?.inputs())?;
+        let seal = batch_seal(&[0; 32], self.header.seq, &self.signed_inputs()?)?;
         chain.append_anchor(&seal.inputs_root, &seal.zoda_da_root);
         Ok(chain)
     }
@@ -5122,7 +5156,7 @@ impl Assembled {
     /// Have `committee` check its certificate on this batch's own inputs: what a statement that names the
     /// committee, or hands over to the next one, is made from.
     pub fn certified(&self, committee: &crate::l1::clean::QAxCommittee, wire: &crate::anchor::SealWire) -> Result<crate::l1::clean::Certified, String> {
-        let inputs = PublicPart::from_bytes(&self.script.public)?.inputs();
+        let inputs = self.signed_inputs()?;
         committee.certify(wire, &self.header.instance, self.header.seq, &inputs)
     }
 
@@ -5151,7 +5185,7 @@ impl Assembled {
         if h.instance != l1.vault_address {
             return Err("batch belongs to another vault".into());
         }
-        let public = PublicPart::from_bytes(&self.script.public)?;
+        let (public, _) = Idle::read(&self.script.public)?;
         let post = *h.post_state.first_chunk::<32>().expect("state");
         let head = l1.head()?;
         match by {
@@ -5159,7 +5193,7 @@ impl Assembled {
             Some(None) if public.rotation.is_some() => return Err("a batch that hands over needs the certificate of its committee".into()),
             Some(None) => {}
             Some(Some(c)) => {
-                if *c.seal() != batch_seal(&h.instance, h.seq, &public.inputs())? || c.rotation() != public.rotation {
+                if *c.seal() != batch_seal(&h.instance, h.seq, &self.signed_inputs()?)? || c.rotation() != public.rotation {
                     return Err("the certificate is of other inputs".into());
                 }
                 // The ledger's epoch and the vault's go together, or a late batch would hand over twice.
@@ -5200,26 +5234,26 @@ impl Assembled {
 /// good, and nobody may sign or keep anything of it ([`checked::pending`]).
 pub fn assemble(env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[Unsealed], prove: bool) -> Result<Assembled, String> {
     *env.checks.get_mut() = Checks::Noted(vec![]);
-    let made = env.with_tables(public, |env| run(env, pre, public, blind, prove, None));
+    let made = env.with_tables(public, |env| run(env, pre, public, blind, prove, None, &Idle::default()));
     let Checks::Noted(checks) = std::mem::take(env.checks.get_mut()) else { unreachable!("they are noted") };
     let made = made?;
     let (zoda, coded) = publish(&made.data).map_err(why)?;
     let header = made.header(pre, zoda)?;
     let availability = Availability::open(&header, &made.data, &coded).map_err(why)?;
-    let public_bytes = public.to_bytes();
-    let Run { place, batch, tape, data, proofs, deposits, exits, state, results, ran, flow_paid, flow_owed, flow, epoch_openings } = made;
+    let (public_bytes, original_inputs) = made.idle.script(public, made.flow.as_ref())?;
+    let Run { idle: _, place, batch, tape, data, proofs, deposits, exits, state, results, ran, flow_paid, flow_owed, flow, epoch_openings } = made;
     let script = Script { public: public_bytes, opened: blind.to_vec(), drawn: env.drawn, checks, epoch_openings };
     let after = after(env, pre, public, state, &header, &script, flow.as_ref());
-    Ok(Assembled { place, inbox: pre.ledger.inbox, header, batch, tape, data, availability, proofs, deposits, exits, after, script, results, ran, flow_paid, flow_owed })
+    Ok(Assembled { original_inputs, place, inbox: pre.ledger.inbox, header, batch, tape, data, availability, proofs, deposits, exits, after, script, results, ran, flow_paid, flow_owed })
 }
 
 /// The state after the batch with the certified header `h`, by its script: what [`assemble`] made, with none of its checks. Who has it from somebody else compares its [`DeskState::made`] with the one
 /// that the committee signed.
 pub fn again(env: &mut Env, pre: &DeskState, script: &Script, h: &Header) -> Result<DeskState, String> {
-    let public = PublicPart::from_bytes(&script.public)?;
+    let (public, idle) = Idle::read(&script.public)?;
     let drawn = std::mem::replace(&mut env.drawn, script.drawn);
     *env.checks.get_mut() = Checks::Told(script.checks.iter().copied().collect());
-    let made = env.with_tables(&public, |env| run(env, pre, &public, &script.opened, false, Some(&script.epoch_openings)));
+    let made = env.with_tables(&public, |env| run(env, pre, &public, &script.opened, false, Some(&script.epoch_openings), &idle));
     let told = std::mem::take(env.checks.get_mut());
     env.drawn = drawn;
     let made = made?;
@@ -5240,8 +5274,159 @@ fn after(env: &Env, pre: &DeskState, public: &PublicPart, mut state: DeskState, 
     state
 }
 
+/// Replay data for orders which made no transfer. These receipts are
+/// created only after normal execution. Only `again` reads them, under the
+/// script commitment in the signed After. The live path never consumes one.
+#[derive(Default, Serialize, Deserialize)]
+struct Idle {
+    orders: BTreeMap<usize, IdleOrder>,
+    rolled_back: Option<usize>,
+    /// What the sum of the orders opened to ([`Run::flow`]), where they met no price and the shares that opened it are left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    opened_hex: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct IdleOrder {
+    at: Option<usize>,
+    charge: usize,
+    checks: usize,
+    named: Option<Hash>,
+    intent: Option<Intent>,
+    opened: bool,
+}
+
+fn noted(env: &Env) -> usize {
+    match &*env.checks.borrow() {
+        Checks::Noted(v) => v.len(),
+        _ => 0,
+    }
+}
+
+fn consume(env: &Env, count: usize) -> Result<(), String> {
+    let mut checks = env.checks.borrow_mut();
+    let Checks::Told(v) = &mut *checks else { return Err("order receipt outside replay".into()) };
+    if count > v.len() {
+        return Err("missing order checks".into());
+    }
+    v.drain(..count);
+    Ok(())
+}
+
+impl IdleOrder {
+    fn apply(&self, d: &mut Draft, env: &Env, item: &PublicItem) -> Result<Result<(), String>, String> {
+        consume(env, self.checks)?;
+        d.named.extend(self.named);
+        let Some(at) = self.at else { return Ok(Err("order refused".into())) };
+        if at != d.items.len() || self.charge > MOST_ITEMS - d.bytes {
+            return Err("inconsistent order receipt".into());
+        }
+        d.bytes += self.charge;
+        let step = if let Some(intent) = self.intent {
+            if let Some(earlier) = d.swaps.spending(&intent.nullifiers) {
+                d.drop_swap(earlier, "a later intent of the same note took its place");
+            }
+            if self.opened {
+                d.opened_unpaid.insert(at);
+            }
+            Step::FlowSwap(FlowSwap { item: Some(at), intent, fill: None })
+        } else {
+            Step::Lost("an intent no longer good".into())
+        };
+        d.take_in(step, item.clone());
+        Ok(Ok(()))
+    }
+}
+
+/// The receipts of a script's public part, up to where the actions begin, and the actions ([`Idle::script`]). A script without receipts has the actions alone.
+pub(crate) fn script_parts(bytes: &[u8]) -> (&[u8], &[u8]) {
+    let actions = || {
+        let mut r = BinReader::new(bytes.strip_prefix(b"SSQIDLE1")?);
+        r.fixed::<32>()?;
+        r.slice(MOST_ITEMS)?;
+        r.slice(64 << 20)
+    };
+    // They are the last field, so what is before them is the rest.
+    actions().map_or((&[], bytes), |a| (&bytes[..bytes.len() - a.len() - 4], a))
+}
+
+/// The optional epoch-opening suffix of a script is bounded by the
+/// deposit count in either encoding.
+pub(crate) fn script_deposits(bytes: &[u8]) -> Option<usize> {
+    Some(Idle::read(bytes).ok()?.0.deposits.len())
+}
+
+impl Idle {
+    fn script(&self, public: &PublicPart, flow: Option<&Digest>) -> Result<(Vec<u8>, Option<Vec<u8>>), String> {
+        if self.orders.is_empty() {
+            return Ok((public.to_bytes(), None));
+        }
+        // Clone only the surviving actions. The largest fields of the
+        // omitted items never enter the script serializer.
+        let PublicPart { slot, inbox, deposits, items, prices, rotation, keys, seats, slabs, step_keys, tickets_given, tables, flow_items, open_tickets, flow_shares_hex, flow_paid_hex, opened_ggm_hex } = public;
+        let mut replay = PublicPart {
+            slot: *slot, inbox: *inbox, deposits: deposits.clone(), prices: *prices, rotation: *rotation,
+            keys: keys.clone(), seats: seats.clone(), slabs: slabs.clone(), step_keys: step_keys.clone(), tickets_given: *tickets_given,
+            tables: tables.clone(), flow_items: flow_items.clone(), open_tickets: open_tickets.clone(),
+            flow_shares_hex: flow_shares_hex.clone(), flow_paid_hex: flow_paid_hex.clone(), opened_ggm_hex: opened_ggm_hex.clone(),
+            items: items.iter().enumerate().filter(|(i, _)| !self.orders.contains_key(i)).map(|(_, item)| item.clone()).collect(),
+        };
+        let mut opened_hex = None;
+        // Only a paid sum needs its admissions during replay. An opened
+        // but unmatched order must not return to the waiting window.
+        if replay.flow_items.iter().any(|i| self.orders.contains_key(&(*i as usize))) {
+            replay.flow_items.clear();
+            replay.flow_shares_hex.clear();
+            replay.flow_paid_hex = None;
+            opened_hex = flow.map(hex::encode);
+        }
+        let inputs = public.inputs();
+        let mut w = BinWriter::new();
+        w.raw(b"SSQIDLE1");
+        w.fixed(blake3::hash(&inputs).as_bytes());
+        let mut receipts = serde_json::to_value(self).map_err(why)?;
+        if let Some(opened) = opened_hex {
+            receipts["opened_hex"] = opened.into();
+        }
+        w.bytes(&serde_json::to_vec(&receipts).map_err(why)?);
+        w.bytes(&replay.to_bytes());
+        Ok((w.finish(), Some(inputs)))
+    }
+
+    fn read(bytes: &[u8]) -> Result<(PublicPart, Self), String> {
+        let Some(bytes) = bytes.strip_prefix(b"SSQIDLE1") else {
+            return Ok((PublicPart::from_bytes(bytes)?, Self::default()));
+        };
+        let mut r = BinReader::new(bytes);
+        r.fixed::<32>().ok_or("no input commitment")?;
+        let idle: Self = serde_json::from_slice(r.slice(MOST_ITEMS).ok_or("no order receipts")?).map_err(why)?;
+        let mut p = PublicPart::from_bytes(r.slice(64 << 20).ok_or("no script actions")?)?;
+        if !r.is_empty() || idle.orders.is_empty() {
+            return Err("malformed order receipts".into());
+        }
+        // Restore the positions of later actions and ticket results.
+        // The placeholder cannot pass admission or supply a payment.
+        let count = p.items.len() + idle.orders.len();
+        let mut items = std::mem::take(&mut p.items).into_iter();
+        for i in 0..count {
+            let item = match idle.orders.get(&i) {
+                None => items.next().ok_or("order receipt out of range")?,
+                Some(_) => MempoolAction::FlowCurveOrder {
+                    venue_id_hex: String::new(), until: 0, spend_wire_hex: String::new(),
+                    flow_ciphertext_wire_hex: String::new(), flow_admit_hex: None,
+                    payout: ShieldedRecordWire { commitment_hex: String::new(), leaf_index: 0, ciphertext_hex: String::new(), body_hex: String::new(), sealed_hex: None },
+                    change: None, keeper_cap_hex: None, admission_hex: None,
+                }.into(),
+            };
+            p.items.push(item);
+        }
+        Ok((p, idle))
+    }
+}
+
 /// A batch that ran, before its data is published.
 struct Run {
+    idle: Idle,
     epoch_openings: Vec<Option<Vec<u8>>>,
     place: Place,
     batch: Batch,
@@ -5265,7 +5450,7 @@ impl Run {
     }
 }
 
-fn run(env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[Unsealed], prove: bool, replay: Option<&[Option<Vec<u8>>]>) -> Result<Run, String> {
+fn run(env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[Unsealed], prove: bool, replay: Option<&[Option<Vec<u8>>]>, receipts: &Idle) -> Result<Run, String> {
     public.check_rotation(env, pre.seq)?;
     if env.seated.is_some() && public.rotation != pre.seats.rotation(env, pre.seq)? {
         return Err("a batch that hands the vault to somebody else than its members' next keys, or does not hand it over when its epoch ends".into());
@@ -5288,9 +5473,21 @@ fn run(env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[Unsealed], 
     // Only the first envelope under a ticket can open. Do not charge a
     // second one after a refused first one, or charge for an absent opening.
     let mut opening: BTreeSet<_> = public.open_tickets.iter().take(public.opened_ggm_hex.len()).copied().collect();
-    for item in &public.items {
+    let mut idle = Idle::default();
+    for (index, item) in public.items.iter().enumerate() {
         let r = if envelope_of(&item.action).is_some_and(|e| !opening.remove(&tickets::number(tickets::ticket_of(&e)))) {
             Err("duplicate or unopened ticket".into())
+        } else if let Some(receipt) = receipts.orders.get(&index) {
+            receipt.apply(&mut d, env, item)?
+        } else if replay.is_none() && matches!(item.action, MempoolAction::FlowCurveOrder { .. }) {
+            let (at, bytes, checks) = (d.items.len(), d.bytes, noted(env));
+            let r = d.apply_item(env, item.clone());
+            let intent = d.last_flow.filter(|entry| entry.0 == at).map(|entry| entry.1);
+            idle.orders.insert(index, IdleOrder {
+                at: r.is_ok().then_some(at), charge: d.bytes - bytes, checks: noted(env) - checks,
+                named: intent_of(&item.action).filter(|n| d.named.contains(n)), intent, opened: false,
+            });
+            r
         } else {
             d.apply_item(env, item.clone())
         };
@@ -5355,8 +5552,17 @@ fn run(env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[Unsealed], 
     // (4) FlowCurve homomorphic `AggregateExcessDemand` reconstruction + venue clearing (`DarkLadder` / `ScoringDealer` / AMM)
     let rollback = (!d.swaps.is_empty() || !d.trades.is_empty()).then(|| (d.w.clone(), d.results.clone()));
     // The trades are the last that comes into the batch, and nothing looks at its room after them: they have to fit as every action does, for a batch that no proof takes never settles.
-    let netted = d.net(env, public, prove).and_then(|()| if rollback.is_some() { env.unnoted(|env| d.w.fits(env)) } else { Ok(()) });
-    if let Err(e) = netted {
+    let before_net = noted(env);
+    let netted = if let Some(n) = receipts.rolled_back {
+        consume(env, n)
+    } else {
+        d.net(env, public, prove).and_then(|()| if rollback.is_some() { env.unnoted(|env| d.w.fits(env)) } else { Ok(()) })
+    };
+    if receipts.rolled_back.is_some() {
+        netted?;
+    } else if let Err(e) = netted {
+        idle.rolled_back = Some(noted(env) - before_net);
+        d.paid_flow.clear();
         let Some((w, results)) = rollback else { return Err(e) };
         (d.w, d.results) = (w, results);
         for idx in d.swaps.iter().filter_map(|s| s.item).chain(d.trades.iter().filter_map(|t| t.item)) {
@@ -5365,6 +5571,10 @@ fn run(env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[Unsealed], 
             }
         }
     }
+    idle.orders.retain(|_, r| {
+        r.opened = r.at.is_some_and(|i| d.opened_unpaid.contains(&i));
+        !r.at.is_some_and(|i| d.paid_flow.contains(&i))
+    });
     d.trade_proved(env, prove);
     d.trade_venues(env, prove);
     let told = std::mem::take(&mut d.results);
@@ -5392,7 +5602,7 @@ fn run(env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[Unsealed], 
     let flow = env.world.flow.as_ref().map(|o| {
         digest50_framed(b"solana-squared.opened-sum/v1", &[&o.demand().to_bytes(), o.notes().as_flattened()])
     });
-    Ok(Run { place, batch, tape, data, proofs, deposits, exits, state, results, ran, flow_paid, flow_owed, flow, epoch_openings })
+    Ok(Run { idle, place, batch, tape, data, proofs, deposits, exits, state, results, ran, flow_paid, flow_owed, flow, epoch_openings })
 }
 
 /// The deposits and exits of a batch, read from its published data: what whoever settles it for its operator tells L1. The caller
@@ -7021,6 +7231,8 @@ mod tests {
         assert!(sum_of(&t.member, &other).unwrap_err().contains("fee commitment"));
         let a = t.batch(&[], orders.iter().map(|o| o.0.clone()).collect(), &[]);
         assert!(a.results.iter().all(|r| r.as_ref().is_ok_and(|r| r["met"] == json!(false) && r["waits"] == json!(false))), "{:?}", a.results);
+        assert_eq!(Idle::read(&a.script.public).unwrap().1.orders.len(), 2);
+        assert!(a.script.public.len() * 5 < a.signed_inputs().unwrap().len());
         assert!(t.state.cleared.is_none() && t.state.pool == before.pool && held(&t.state) == held(&before));
         assert_eq!(before.ledger.fees, t.state.ledger.fees, "an unspent order pays nothing");
         assert_eq!(t.state.notes.as_ref().unwrap().reserve(), [0, 0]);
@@ -7086,6 +7298,27 @@ mod tests {
     /// opening ONLY to [`AggregateExcessDemand`] via `> 2/3` `4 kB` [`FlowBatchShare`]s (`0` individual
     /// orders ever decrypted and `0` plaintext `(sell, amount, least)` on the wire!), while unsealed
     /// resting orders stay unspent in the window and can be cancelled by owner renewal.
+    #[test]
+    fn compact_flow_script_keeps_epoch_opening_positions_and_original_seal() {
+        let action = MempoolAction::FlowCurveOrder {
+            venue_id_hex: String::new(), until: 1, spend_wire_hex: "fa".repeat(1 << 20),
+            flow_ciphertext_wire_hex: "01".into(), flow_admit_hex: Some("cd".repeat(1 << 20)),
+            payout: ShieldedRecordWire { commitment_hex: String::new(), leaf_index: 0, ciphertext_hex: String::new(), body_hex: String::new(), sealed_hex: None },
+            change: None, keeper_cap_hex: None, admission_hex: None,
+        };
+        let part = PublicPart { items: vec![action.into()], deposits: vec!["01".into()], ..Default::default() };
+        let mut idle = Idle::default();
+        idle.orders.insert(0, IdleOrder { at: None, charge: 0, checks: 0, named: None, intent: None, opened: false });
+        let (public, inputs) = idle.script(&part, None).unwrap();
+        assert_eq!(inputs.unwrap(), part.inputs());
+        let mut script = Script { public, opened: vec![], drawn: None, checks: vec![], epoch_openings: vec![Some(vec![1, 2])] };
+        let b = script.to_bytes();
+        assert!(b.len() < 1024);
+        assert_eq!(Script::from_bytes(&b).unwrap().to_bytes(), b);
+        script.epoch_openings.push(None);
+        assert!(Script::from_bytes(&script.to_bytes()).is_none());
+    }
+
     #[test]
     fn private_offers_cross_and_only_the_rest_meets_the_pool() {
         let dir = tempfile::tempdir().unwrap();
@@ -7191,6 +7424,11 @@ mod tests {
         let (resting_order, resting_spend) = who[0].offer(&t, false, SOL / 2, 60, until_rest);
         let a_rest = t.batch(&[], vec![resting_order.clone()], &[]);
         assert_eq!(a_rest.results[0].as_ref().unwrap()["waits"], json!(true));
+        let (part, idle) = Idle::read(&a_rest.script.public).unwrap();
+        assert_eq!((part.items.len(), idle.orders.len()), (1, 1));
+        assert!(a_rest.script.public.len() * 5 < a_rest.signed_inputs().unwrap().len());
+        assert!(!a_rest.script.public.windows(16).any(|s| s == b"flow_curve_order"));
+        eprintln!("resting order: {} input bytes, {} permanent script bytes", a_rest.signed_inputs().unwrap().len(), a_rest.script.to_bytes().len());
         assert_eq!(t.state.window, [Resting { intent: resting_spend.made[0], until: until_rest }]);
 
         let note = *who[0]

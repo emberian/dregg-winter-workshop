@@ -35,7 +35,7 @@ const MOST: usize = 64 << 20;
 /// What makes a batch again from the state before it ([`crate::book::again`]).
 #[derive(Clone, Debug)]
 pub struct Script {
-    /// [`PublicPart::to_bytes`](crate::book::PublicPart::to_bytes).
+    /// Public actions, with a receipt in place of each unpaid Flow order.
     pub public: Vec<u8>,
     pub opened: Vec<Unsealed>,
     /// The draw of the block before, where the network has blocks.
@@ -83,7 +83,7 @@ impl Script {
             // Clock-window entries may hold more than a legacy epoch envelope.
             use dsig_solana_wire::bridge_vault::MAX_INBOX_V3_PAYLOAD;
             let n = r.u32()? as usize;
-            if n == 0 || n > crate::book::PublicPart::from_bytes(&s.public).ok()?.deposits.len() {
+            if n == 0 || n > crate::book::script_deposits(&s.public)? {
                 return None;
             }
             s.epoch_openings = (0..n).map(|_| r.opt(|r| r.vec(MAX_INBOX_V3_PAYLOAD))).collect::<Option<_>>()?;
@@ -97,7 +97,8 @@ impl Script {
     /// was opened and paid, and not of whose shares opened it nor of the proof's bytes: nodes that used others sign the same state. Everything that the state after the batch depends on is in it.
     pub fn follows(&self, before: &Digest, h: &Header, flow: Option<&Digest>) -> Digest {
         let paid = |x: &str| FlowPaid::from_bytes(&hex::decode(x).ok()?);
-        let part = PublicPart::from_bytes(&self.public).ok().filter(|p| !p.flow_shares_hex.is_empty() || p.flow_paid_hex.is_some());
+        let (receipts, public) = crate::book::script_parts(&self.public);
+        let part = PublicPart::from_bytes(public).ok().filter(|p| !p.flow_shares_hex.is_empty() || p.flow_paid_hex.is_some());
         let Some(mut p) = part else { return digest50_framed(b"solana-squared.made/v1", &[before, &h.to_bytes(), &self.to_bytes()]) };
         p.flow_shares_hex.clear();
         let mut w = BinWriter::new();
@@ -112,7 +113,7 @@ impl Script {
             f.runs.iter().map(|r| &r.0).chain([&f.waiting_crossed]).flatten().for_each(|n| w.u64(*n));
             w.bytes(f.waiting_escrows.as_flattened());
         }
-        let of = Script { public: p.to_bytes(), ..self.clone() };
+        let of = Script { public: [receipts, &p.to_bytes()].concat(), ..self.clone() };
         let flow: &[u8] = flow.map_or(&[], |d| d);
         digest50_framed(b"solana-squared.made/v2", &[before, &h.to_bytes(), &of.to_bytes(), &w.finish(), flow])
     }
