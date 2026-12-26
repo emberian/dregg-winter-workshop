@@ -14,6 +14,7 @@ The committee certifies batches one after another. A node has the state after so
 * `every_message_is_short`: in every network that is reached, a message is as long as the batch it is about, with a constant beside it, or as a part with its path. No term of the bound is the state's.
 * `whoever_is_away_comes_back`: from every network that is reached, a node that is behind comes to the last state by steps that each send one such message.
 * `a_whole_state_is_enough`: given a length-preserving state codec, the indexed parts assemble and decode in exactly two steps more than the part count.
+* `reached_good`: whatever a node installs along any run is the certified state, by the bytes that the parts brought alone.
 * `tooth_the_state_in_a_message`: a protocol whose request has the state after the batch in it passes every limit, in a ledger to which each batch adds one byte.
 * `a_part_is_of_the_state`: a part that its path shows under the root is the part of the signed state at that place, or two different inputs of the hash are named that have one digest.
 * `one_history_one_state`: nodes at the same height whose states have the same digest of the past (`DeskState::made`) made the same batches, or such two inputs are named. So what a stranger says of a batch is good when the
@@ -94,33 +95,31 @@ structure Codec (L : Ledger) where
 /-- How many parts the state after the first `n` batches has. -/
 def parts (w : Wire) (c : List L.Batch) (n : Nat) : Nat := (L.stateLen (L.after (c.drop (c.length - n))) + w.part - 1) / w.part
 
-inductive Step (w : Wire) : Net L → Net L → Prop where
+inductive Step (w : Wire) (codec : Codec L) : Net L → Net L → Prop where
   /-- The committee certifies one more. -/
-  | certify (s : Net L) (b : L.Batch) : Step w s { s with certified := b :: s.certified, sent := [.certify b, .batch s.certified.length b] }
+  | certify (s : Net L) (b : L.Batch) : Step w codec s { s with certified := b :: s.certified, sent := [.certify b, .batch s.certified.length b] }
   /-- The node takes the batch after its state and runs it. -/
   | follow (s : Net L) (b : L.Batch) (next : s.certified.reverse[s.has]? = some b) :
-      Step w s { s with has := s.has + 1, state := L.run s.state b, sent := [.askBatch s.has, .batch s.has b] }
+      Step w codec s { s with has := s.has + 1, state := L.run s.state b, sent := [.askBatch s.has, .batch s.has b] }
   /-- It begins to take the state after the first `n`. -/
-  | begin (s : Net L) (n : Nat) (ahead : s.has < n) (there : n ≤ s.certified.length) : Step w s { s with taking := some (n, 0), sent := [.askPart n 0], buffer := [] }
+  | begin (s : Net L) (n : Nat) (ahead : s.has < n) (there : n ≤ s.certified.length) : Step w codec s { s with taking := some (n, 0), sent := [.askPart n 0], buffer := [] }
   /-- Accept the indexed slice of the certified encoding, in order. -/
-  | part (s : Net L) (n i : Nat) (codec : Codec L) (bytes : List UInt8)
+  | part (s : Net L) (n i : Nat) (bytes : List UInt8)
       (now : s.taking = some (n, i)) (more : i < parts w s.certified n)
       (payload : bytes = ((codec.encode (L.after (s.certified.drop (s.certified.length - n)))).drop (i * w.part)).take w.part) :
-      Step w s { s with taking := some (n, i + 1), buffer := s.buffer ++ bytes, sent := [.askPart n i, .part n i bytes (levels (parts w s.certified n))] }
-  /-- Install only the state decoded from the assembled bytes. -/
-  | whole (s : Net L) (n : Nat) (codec : Codec L) (x : L.State)
-      (now : s.taking = some (n, parts w s.certified n)) (there : n ≤ s.certified.length)
-      (full : s.buffer = codec.encode (L.after (s.certified.drop (s.certified.length - n))))
+      Step w codec s { s with taking := some (n, i + 1), buffer := s.buffer ++ bytes, sent := [.askPart n i, .part n i bytes (levels (parts w s.certified n))] }
+  /-- It has all the parts. It installs what the bytes it has decode to, and compares them with nothing else. -/
+  | whole (s : Net L) (n : Nat) (x : L.State) (now : s.taking = some (n, parts w s.certified n))
       (read : codec.decode s.buffer = some x) :
-      Step w s { s with has := n, state := x, taking := none, sent := [] }
+      Step w codec s { s with has := n, state := x, taking := none, sent := [] }
 
 /-- A zero-byte response cannot advance a transfer, even at the last index.
 An empty state has no part transitions at all. -/
-#tooth tooth_empty_part_refused : ∀ {w : Wire} {s t : Net L} {n i path : Nat},
-    Step w s t → Msg.part n i [] path ∉ t.sent := by
-  intro w s t n i path step
+#tooth tooth_empty_part_refused : ∀ {w : Wire} {codec : Codec L} {s t : Net L} {n i path : Nat},
+    Step w codec s t → Msg.part n i [] path ∉ t.sent := by
+  intro w codec s t n i path step
   cases step with
-  | part n' i' codec bytes now more payload =>
+  | part n' i' bytes now more payload =>
     have enough := (Nat.le_div_iff_mul_le w.part_pos).1 (show i' + 1 ≤ parts w s.certified n' from more)
     rw [Nat.succ_mul] at enough
     have pos := w.part_pos
@@ -132,14 +131,14 @@ An empty state has no part transitions at all. -/
     simp [Ne.symm nonempty]
   | _ => simp
 
-inductive Reached (w : Wire) : Net L → Prop where
-  | begun : Reached w ⟨[], 0, L.genesis, none, [], []⟩
-  | next {s t : Net L} (r : Reached w s) (h : Step w s t) : Reached w t
+inductive Reached (w : Wire) (codec : Codec L) : Net L → Prop where
+  | begun : Reached w codec ⟨[], 0, L.genesis, none, [], []⟩
+  | next {s t : Net L} (r : Reached w codec s) (h : Step w codec s t) : Reached w codec t
 
 /-- The steps from one network to another. -/
-inductive Steps (w : Wire) : Nat → Net L → Net L → Prop where
-  | none (s : Net L) : Steps w 0 s s
-  | more {k : Nat} {s t u : Net L} (h : Step w s t) (l : Steps w k t u) : Steps w (k + 1) s u
+inductive Steps (w : Wire) (codec : Codec L) : Nat → Net L → Net L → Prop where
+  | none (s : Net L) : Steps w codec 0 s s
+  | more {k : Nat} {s t u : Net L} (h : Step w codec s t) (l : Steps w codec k t u) : Steps w codec (k + 1) s u
 
 /-! ## Its messages are short -/
 
@@ -147,7 +146,7 @@ inductive Steps (w : Wire) : Nat → Net L → Net L → Prop where
 def Short (w : Wire) (s : Net L) (m : Msg L) : Prop :=
   (∃ b ∈ s.certified, m.len w ≤ w.times * L.batchLen b + w.beside) ∨ (∃ n ≤ s.certified.length, m.len w ≤ w.part + levels (parts w s.certified n) * w.digest + w.beside)
 
-theorem step_short {w : Wire} {s t : Net L} (h : Step w s t) (known : ∀ n i, s.taking = some (n, i) → n ≤ s.certified.length) : ∀ m ∈ t.sent, Short w t m := by
+theorem step_short {w : Wire} {codec : Codec L} {s t : Net L} (h : Step w codec s t) (known : ∀ n i, s.taking = some (n, i) → n ≤ s.certified.length) : ∀ m ∈ t.sent, Short w t m := by
   cases h with
   | certify b =>
     intro m mm
@@ -165,7 +164,7 @@ theorem step_short {w : Wire} {s t : Net L} (h : Step w s t) (known : ∀ n i, s
     simp only [List.mem_cons, List.not_mem_nil, or_false] at mm
     subst mm
     exact .inr ⟨n, there, Nat.le_add_left _ _⟩
-  | part n i codec bytes now more payload =>
+  | part n i bytes now more payload =>
     have short : bytes.length ≤ w.part := by rw [payload, List.length_take]; exact Nat.min_le_left _ _
     intro m mm
     simp only [List.mem_cons, List.not_mem_nil, or_false] at mm
@@ -173,13 +172,26 @@ theorem step_short {w : Wire} {s t : Net L} (h : Step w s t) (known : ∀ n i, s
     rcases mm with rfl | rfl
     · exact Nat.le_add_left _ _
     · exact Nat.add_le_add_right (Nat.add_le_add_right short _) _
-  | whole n codec x now there full read => intro m mm; simp at mm
+  | whole n x now read => intro m mm; simp at mm
 
-/-- What holds of every network that is reached: the node's state is the one after as many batches as it says, and what it is taking is there. -/
-structure Good (s : Net L) : Prop where
+/-- What holds of every network that is reached: the node's state is the one after as many batches as it says, and what it is taking is there. The bytes that it has are
+the first parts of that state's encoding, in their order. -/
+structure Good (w : Wire) (codec : Codec L) (s : Net L) : Prop where
   below : s.has ≤ s.certified.length
   state : s.state = L.after (s.certified.drop (s.certified.length - s.has))
   taking : ∀ n i, s.taking = some (n, i) → n ≤ s.certified.length
+  buffer : ∀ n i, s.taking = some (n, i) → s.buffer = (codec.encode (L.after (s.certified.drop (s.certified.length - n)))).take (i * w.part)
+
+/-- All the parts of an encoding are all of it. -/
+theorem parts_cover (w : Wire) (codec : Codec L) (c : List L.Batch) (n : Nat) :
+    (codec.encode (L.after (c.drop (c.length - n)))).take (parts w c n * w.part) = codec.encode (L.after (c.drop (c.length - n))) := by
+  apply List.take_of_length_le
+  rw [codec.size]
+  have h := (Nat.div_lt_iff_lt_mul w.part_pos).1
+    (Nat.lt_succ_self ((L.stateLen (L.after (c.drop (c.length - n))) + w.part - 1) / w.part))
+  rw [Nat.succ_mul] at h
+  unfold parts
+  omega
 
 theorem drop_next {α : Type} {l : List α} {n : Nat} {b : α} (h : l.reverse[n]? = some b) : n < l.length ∧ l.drop (l.length - (n + 1)) = b :: l.drop (l.length - n) := by
   have lt : n < l.length := by simpa using (List.getElem?_eq_some_iff.1 h).1
@@ -191,49 +203,58 @@ theorem drop_next {α : Type} {l : List α} {n : Nat} {b : α} (h : l.reverse[n]
   congr 2
   omega
 
-theorem step_good {w : Wire} {s t : Net L} (g : Good s) (h : Step w s t) : Good t := by
+theorem step_good {w : Wire} {codec : Codec L} {s t : Net L} (g : Good w codec s) (h : Step w codec s t) : Good w codec t := by
   have grown : ∀ b n, n ≤ s.certified.length → (b :: s.certified).drop ((b :: s.certified).length - n) = s.certified.drop (s.certified.length - n) := by
     intro b n le
     have : (b :: s.certified).length - n = (s.certified.length - n) + 1 := by simp only [List.length_cons]; omega
     rw [this, List.drop_succ_cons]
   cases h with
   | certify b =>
-    refine ⟨Nat.le_succ_of_le g.below, ?_, fun n i e => Nat.le_succ_of_le (g.taking n i e)⟩
-    show s.state = _
-    rw [grown b _ g.below, g.state]
+    refine ⟨Nat.le_succ_of_le g.below, ?_, fun n i e => Nat.le_succ_of_le (g.taking n i e), fun n i e => ?_⟩
+    · show s.state = _
+      rw [grown b _ g.below, g.state]
+    · show s.buffer = _
+      rw [grown b n (g.taking n i e)]
+      exact g.buffer n i e
   | follow b next =>
     obtain ⟨lt, e⟩ := drop_next next
-    refine ⟨lt, ?_, g.taking⟩
+    refine ⟨lt, ?_, g.taking, g.buffer⟩
     show L.run s.state b = _
     rw [e, g.state]
     rfl
   | begin n ahead there =>
-    refine ⟨g.below, g.state, fun m i e => ?_⟩
-    obtain ⟨rfl, _⟩ := Prod.mk.inj (Option.some.inj e)
-    exact there
-  | part n i codec bytes now more payload =>
-    have short : bytes.length ≤ w.part := by rw [payload, List.length_take]; exact Nat.min_le_left _ _
-    refine ⟨g.below, g.state, fun m j e => ?_⟩
-    obtain ⟨rfl, _⟩ := Prod.mk.inj (Option.some.inj e)
-    exact g.taking _ i now
-  | whole n codec x now there full read =>
-    rw [full, codec.back] at read
-    exact ⟨there, (Option.some.inj read).symm, fun m i e => by simp at e⟩
+    refine ⟨g.below, g.state, fun m i e => ?_, fun m i e => ?_⟩
+    · obtain ⟨rfl, _⟩ := Prod.mk.inj (Option.some.inj e)
+      exact there
+    · obtain ⟨_, rfl⟩ := Prod.mk.inj (Option.some.inj e)
+      simp
+  | part n i bytes now more payload =>
+    refine ⟨g.below, g.state, fun m j e => ?_, fun m j e => ?_⟩
+    · obtain ⟨rfl, _⟩ := Prod.mk.inj (Option.some.inj e)
+      exact g.taking _ i now
+    · obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Option.some.inj e)
+      show s.buffer ++ bytes = _
+      rw [g.buffer n i now, payload, Nat.succ_mul, List.take_add]
+  | whole n x now read =>
+    rw [g.buffer n _ now, parts_cover, codec.back] at read
+    exact ⟨g.taking n _ now, (Option.some.inj read).symm, fun m i e => by simp at e, fun m i e => by simp at e⟩
 
-theorem reached_good {w : Wire} {s : Net L} (r : Reached w s) : Good s := by
+/-- **Whatever a node installs is the certified state**: along every run, by batches and by parts in any order of the two, and with batches certified while the parts come. The step `whole` does not
+compare the bytes with the state. It has them from the parts, each of which its path showed. -/
+theorem reached_good {w : Wire} {codec : Codec L} {s : Net L} (r : Reached w codec s) : Good w codec s := by
   induction r with
-  | begun => exact ⟨Nat.le_refl _, rfl, fun _ _ e => by simp at e⟩
+  | begun => exact ⟨Nat.le_refl _, rfl, fun _ _ e => by simp at e, fun _ _ e => by simp at e⟩
   | next _ h g => exact step_good g h
 
 /-- **A bound by batch size or part size and path length.** Whatever was certified so far, each message of the last step is as long as a certified batch, a fixed number of times, with a constant beside it; or as one part of a
 state with its path. Of the state there is the logarithm of its length. -/
-theorem every_message_is_short {w : Wire} {s : Net L} (r : Reached w s) : ∀ m ∈ s.sent, Short w s m := by
+theorem every_message_is_short {w : Wire} {codec : Codec L} {s : Net L} (r : Reached w codec s) : ∀ m ∈ s.sent, Short w s m := by
   cases r with
   | begun => intro m mm; simp at mm
   | next r h => exact step_short h (reached_good r).taking
 
 /-- With batches of at most `most` bytes, and states that `2 ^ 64` parts are enough for, one limit is enough for every message for ever. -/
-theorem within_the_limit {w : Wire} {s : Net L} (r : Reached w s) {most : Nat} (batches : ∀ b ∈ s.certified, L.batchLen b ≤ most)
+theorem within_the_limit {w : Wire} {codec : Codec L} {s : Net L} (r : Reached w codec s) {most : Nat} (batches : ∀ b ∈ s.certified, L.batchLen b ≤ most)
     (states : ∀ n ≤ s.certified.length, parts w s.certified n < 2 ^ 64) : ∀ m ∈ s.sent, m.len w ≤ max (w.times * most) (w.part + 64 * w.digest) + w.beside := by
   intro m mm
   rcases every_message_is_short r m mm with ⟨b, mb, le⟩ | ⟨n, there, le⟩
@@ -246,9 +267,9 @@ theorem within_the_limit {w : Wire} {s : Net L} (r : Reached w s) {most : Nat} (
 
 /-- **Whoever is away comes back**, by batches: from every network that is reached there are steps after which the node has the last state, and nothing more was certified for it. With
 `every_message_is_short` each of them sends short messages alone. -/
-theorem whoever_is_away_comes_back {w : Wire} {s : Net L} (r : Reached w s) :
-    ∃ t, Steps w (s.certified.length - s.has) s t ∧ t.certified = s.certified ∧ t.has = s.certified.length ∧ t.state = L.after s.certified := by
-  suffices h : ∀ k (s : Net L), Good s → s.certified.length - s.has = k → ∃ t, Steps w k s t ∧ t.certified = s.certified ∧ t.has = s.certified.length ∧ t.state = L.after s.certified from
+theorem whoever_is_away_comes_back {w : Wire} {codec : Codec L} {s : Net L} (r : Reached w codec s) :
+    ∃ t, Steps w codec (s.certified.length - s.has) s t ∧ t.certified = s.certified ∧ t.has = s.certified.length ∧ t.state = L.after s.certified := by
+  suffices h : ∀ k (s : Net L), Good w codec s → s.certified.length - s.has = k → ∃ t, Steps w codec k s t ∧ t.certified = s.certified ∧ t.has = s.certified.length ∧ t.state = L.after s.certified from
     h _ s (reached_good r) rfl
   intro k
   induction k with
@@ -260,7 +281,7 @@ theorem whoever_is_away_comes_back {w : Wire} {s : Net L} (r : Reached w s) :
     intro s g e
     have lt : s.has < s.certified.reverse.length := by simp; omega
     have next : s.certified.reverse[s.has]? = some (s.certified.reverse[s.has]) := List.getElem?_eq_getElem lt
-    have h := Step.follow (w := w) s _ next
+    have h := Step.follow (w := w) (codec := codec) s _ next
     obtain ⟨t, l, a, b, c⟩ := ih _ (step_good g h) (by show s.certified.length - (s.has + 1) = k; omega)
     exact ⟨t, .more h l, a, b, c⟩
 
@@ -274,9 +295,9 @@ def Net.receiving (s : Net L) (w : Wire) (data : List UInt8) (i : Nat) : Net L :
   { s with taking := some (n, i), buffer := data.take (i * w.part), sent := sent }
 
 /-- Count a sequence of consecutive transfers followed by one installation. -/
-theorem Steps.through {w : Wire} {k : Nat} {t : Net L} (stage : Nat → Net L)
-    (pieces : ∀ i < k, Step w (stage i) (stage (i + 1))) (last : Step w (stage k) t) :
-    Steps w (k + 1) (stage 0) t := by
+theorem Steps.through {w : Wire} {codec : Codec L} {k : Nat} {t : Net L} (stage : Nat → Net L)
+    (pieces : ∀ i < k, Step w codec (stage i) (stage (i + 1))) (last : Step w codec (stage k) t) :
+    Steps w codec (k + 1) (stage 0) t := by
   induction k generalizing stage with
   | zero => exact .more last (.none _)
   | succ k ih =>
@@ -289,45 +310,57 @@ theorem a_whole_state_is_enough {w : Wire} {s : Net L} (codec : Codec L) (behind
     let data := codec.encode (L.after s.certified)
     let count := parts w s.certified s.certified.length
     let stage := s.receiving w data
-    ∃ t, Steps w (count + 2) s t ∧
+    ∃ t, Steps w codec (count + 2) s t ∧
       t.certified = s.certified ∧ t.has = s.certified.length ∧ t.state = L.after s.certified ∧
       t.buffer = data ∧ codec.decode t.buffer = some t.state ∧
-      Step w s (stage 0) ∧ (∀ i < count, Step w (stage i) (stage (i + 1))) ∧
-      (stage count).buffer = data ∧ Step w (stage count) t := by
+      Step w codec s (stage 0) ∧ (∀ i < count, Step w codec (stage i) (stage (i + 1))) ∧
+      (stage count).buffer = data ∧ Step w codec (stage count) t := by
   intro data count stage
   let n := s.certified.length
-  have start : Step w s (stage 0) := by
-    simpa [stage, Net.receiving] using Step.begin (w := w) s n behind (Nat.le_refl _)
-  have pieces : ∀ i < count, Step w (stage i) (stage (i + 1)) := by
+  have start : Step w codec s (stage 0) := by
+    simpa [stage, Net.receiving] using Step.begin (w := w) (codec := codec) s n behind (Nat.le_refl _)
+  have pieces : ∀ i < count, Step w codec (stage i) (stage (i + 1)) := by
     intro i hi
     let piece := (data.drop (i * w.part)).take w.part
-    have h := Step.part (w := w) (stage i) n i codec piece rfl hi
+    have h := Step.part (w := w) (codec := codec) (stage i) n i piece rfl hi
       (by change piece = ((codec.encode (L.after (s.certified.drop (s.certified.length - n)))).drop _).take _
           simp [n, piece, data])
     have join : data.take ((i + 1) * w.part) = data.take (i * w.part) ++ piece := by
       rw [Nat.succ_mul, List.take_add]
     simpa only [stage, Net.receiving, join, piece, n] using h
   have full : (stage count).buffer = data := by
-    apply List.take_of_length_le
-    simp only [data, count, parts, Nat.sub_self, List.drop_zero, codec.size]
-    have h := (Nat.div_lt_iff_lt_mul w.part_pos).1
-      (Nat.lt_succ_self ((L.stateLen (L.after s.certified) + w.part - 1) / w.part))
-    rw [Nat.succ_mul] at h
-    omega
+    have h := parts_cover w codec s.certified n
+    simpa [n, stage, Net.receiving, data, count] using h
   have read : codec.decode (stage count).buffer = some (L.after s.certified) := by
     rw [full]; exact codec.back _
-  have finish := Step.whole (w := w) (stage count) n codec _ rfl (Nat.le_refl _)
-    (by change (stage count).buffer = codec.encode (L.after (s.certified.drop (s.certified.length - n)))
-        simpa [n, data] using full) read
+  have finish := Step.whole (w := w) (codec := codec) (stage count) n _ rfl read
   exact ⟨_, .more start (.through stage pieces finish), rfl, rfl, rfl, full, read, start, pieces, full, finish⟩
 
 /-- A ledger to which each batch adds a byte. -/
 def growing : Ledger := ⟨Nat, Unit, 0, fun s _ => s + 1, id, fun _ => 1⟩
 
+/-- Its state written as so many bytes. -/
+def counted : Codec growing := ⟨fun n => List.replicate n 0, fun l => some l.length, fun _ => List.length_replicate, fun _ => congrArg some List.length_replicate⟩
+
+/-- **The last step alone vouches for nothing**: a node whose buffer has a byte that no part brought installs a state that nobody certified. No run comes to such a buffer. -/
+#tooth tooth_a_byte_of_nobodys : ∀ w : Wire, ∃ s t : Net growing, Step w counted s t ∧ t.certified = s.certified ∧ t.has = s.certified.length ∧
+    t.state ≠ growing.after t.certified ∧ ¬ Reached w counted s := by
+  intro w
+  have one : parts (L := growing) w [()] 1 = 1 := by
+    show (1 + w.part - 1) / w.part = 1
+    rw [Nat.add_sub_cancel_left]
+    exact Nat.div_self w.part_pos
+  let s : Net growing := ⟨[()], 0, (0 : Nat), some (1, 1), [], [0, 0]⟩
+  have now : s.taking = some (1, parts w s.certified 1) := congrArg (fun k => some (1, k)) one.symm
+  have x : Step w counted s _ := .whole s 1 (2 : Nat) now rfl
+  have wrong : (2 : Nat) ≠ growing.after [()] := fun e => absurd (show (2 : Nat) = 1 from e) (by decide)
+  refine ⟨s, _, x, rfl, rfl, wrong, fun r => wrong ?_⟩
+  exact (reached_good (.next r x)).state
+
 /-- **A request with the state in it passes every limit**, though every batch is one byte long. The messages of the network above are shorter than one bound in the same ledger. -/
-#tooth tooth_the_state_in_a_message : ∀ (w : Wire) (limit : Nat), ∃ s : Net growing, Reached w s ∧ limit < growing.stateLen (growing.after s.certified) ∧ ∀ b ∈ s.certified, growing.batchLen b ≤ 1 := by
-  intro w limit
-  have go : ∀ n, ∃ s : Net growing, Reached w s ∧ s.certified = List.replicate n () := by
+#tooth tooth_the_state_in_a_message : ∀ (w : Wire) (codec : Codec growing) (limit : Nat), ∃ s : Net growing, Reached w codec s ∧ limit < growing.stateLen (growing.after s.certified) ∧ ∀ b ∈ s.certified, growing.batchLen b ≤ 1 := by
+  intro w codec limit
+  have go : ∀ n, ∃ s : Net growing, Reached w codec s ∧ s.certified = List.replicate n () := by
     intro n
     induction n with
     | zero => exact ⟨_, .begun, rfl⟩
@@ -658,6 +691,6 @@ theorem certified_from_the_last_down {Δ St : Type} (name : St → Δ) (before :
 
 end Certificates
 
-#assert_std_axioms Steps.through tooth_empty_part_refused Replay.value Catches.replay catches_total whoever_jumped_comes_back certified_from_the_last_down every_message_is_short within_the_limit whoever_is_away_comes_back a_whole_state_is_enough a_part_is_of_the_state one_history_one_state
+#assert_std_axioms parts_cover reached_good tooth_a_byte_of_nobodys Steps.through tooth_empty_part_refused Replay.value Catches.replay catches_total whoever_jumped_comes_back certified_from_the_last_down every_message_is_short within_the_limit whoever_is_away_comes_back a_whole_state_is_enough a_part_is_of_the_state one_history_one_state
 
 end PanZk.Zkvm.BoundedMessages
