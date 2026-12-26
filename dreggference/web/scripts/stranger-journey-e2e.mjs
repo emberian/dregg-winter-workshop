@@ -16,6 +16,7 @@
 //     --localnet --bin target/release/solana-squared [--profile samasika] [--execution committee-fast-path] \
 //     [--gated-pool] [--program VAULT_SO] [--dist DIR] [--shots DIR]
 import assert from "node:assert/strict";
+import { checkClearing, clickOutcome as runAction, fundedAccount, localProxy, getJson as fetchJson, observeSwap, readyNode } from "./demo-checks.mjs";
 import { base58 } from "../wallet-ext/src/wire.ts";
 import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
@@ -55,7 +56,8 @@ const PROFILE = arg("--profile") ?? "samasika";
 const EXECUTION = arg("--execution") ?? "committee-fast-path";
 const DIST = arg("--dist") ?? join(webRoot, "dist");
 const SHOTS = arg("--shots");
-const TIMEOUT_MS = Number(arg("--timeout-ms") ?? process.env.STRANGER_E2E_TIMEOUT_MS ?? 120_000);
+const TIMEOUT_MS = Number(arg("--timeout-ms") ?? process.env.STRANGER_E2E_TIMEOUT_MS ?? 300_000);
+if (!Number.isFinite(TIMEOUT_MS) || TIMEOUT_MS <= 0) throw new Error("Invalid --timeout-ms");
 
 const began = Date.now();
 const step = msg => console.log(((Date.now() - began) / 1000).toFixed(1).padStart(6) + " s  " + msg);
@@ -81,26 +83,10 @@ async function pickPorts(count) {
   }
 }
 
-async function fetchJson(url, init) {
-  const res = await fetch(url, { cache: "no-store", signal: AbortSignal.timeout(25_000), ...init });
-  const text = await res.text();
-  let parsed;
-  try {
-    parsed = JSON.parse(text);
-  } catch {
-    throw new Error(`${url}: HTTP ${res.status} non-JSON: ${text.slice(0, 200)}`);
-  }
-  if (!res.ok || parsed.error) {
-    const err = typeof parsed.error === "string" ? parsed.error : parsed.error?.message ?? `HTTP ${res.status}`;
-    throw new Error(`${url}: ${err}`);
-  }
-  return parsed.ok ?? parsed.result ?? parsed;
-}
-
-if (!LOCALNET && !arg("--site") && !process.env.STAGE_URL && !arg("--node") && !process.env.NODE_URL) {
+if (hasFlag("--help") || (!LOCALNET && !arg("--site") && !process.env.STAGE_URL && !arg("--node") && !process.env.NODE_URL)) {
   console.error("Usage: node dreggference/web/scripts/stranger-journey-e2e.mjs --site http://127.0.0.1:18847 [--node URL] [--shots DIR]");
-  console.error("   or: node dreggference/web/scripts/stranger-journey-e2e.mjs --localnet --bin <path/to/solana-squared> [--dist DIR]");
-  process.exit(2);
+  console.error("   or: node dreggference/web/scripts/stranger-journey-e2e.mjs --localnet --bin <path/to/solana-squared> --program <committee.so> [--dist DIR]");
+  process.exit(hasFlag("--help") ? 0 : 2);
 }
 
 if (SHOTS) await mkdir(SHOTS, { recursive: true });
@@ -127,39 +113,44 @@ try {
       "--execution", EXECUTION,
       "--demo",
     ];
-    if (GATED_POOL) upArgs.push("--gated-pool");
+    if (GATED_POOL) upArgs.push("--credentials", "--gated-pool");
+    if (EXECUTION === "committee-fast-path" && !PROGRAM) {
+      throw new Error("Committee localnet requires --program pointing to a compatible committee vault");
+    }
     if (PROGRAM) upArgs.push("--program", PROGRAM);
     localnetUp = true;
-    execFileSync(BIN, upArgs, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 360_000 });
+    const started = execFileSync(BIN, upArgs, { encoding: "utf8", stdio: ["ignore", "pipe", "inherit"], timeout: 360_000 });
+    const report = started.split("\n").find(line => line.startsWith("demo-seed "));
+    if (!report) throw new Error("localnet up did not complete demo seeding; check the node diagnostics above");
+    const seed = JSON.parse(report.slice("demo-seed".length));
+    assert.ok(seed.flow_maker.maker_side === "sell_tusd" && seed.flow_maker.window_len > 0, "missing crossing tUSD maker");
     const manifest = await readFile(join(localnetDir, "network.toml"), "utf8");
     const lcMatch = manifest.match(/^light_client_url = "(.*)"/m);
     assert.ok(lcMatch, "localnet network.toml must define light_client_url");
     nodeUrl = lcMatch[1].replace(/\/+$/, "");
-    await until("first localnet batch", async () => {
-      const s = await fetchJson(`${nodeUrl}/state`).catch(() => null);
-      return s && s.batches !== "0";
-    });
+    const proof = EXECUTION === "l1-proof";
+    nodeUrl = await readyNode("", nodeUrl, TIMEOUT_MS, proof);
+    // One prover at base + 74, then the local credential faucet.
+    const proxy = proof ? localProxy(nodeUrl, basePort + 75) : undefined;
     viteServer = await preview({
       root: webRoot,
       configFile: join(webRoot, "vite.config.ts"),
       logLevel: "error",
       build: { outDir: DIST },
-      preview: { port: 0, strictPort: false },
+      preview: { host: "127.0.0.1", port: 0, strictPort: false, proxy },
     });
     siteUrl = `http://127.0.0.1:${viteServer.httpServer.address().port}`;
+    if (proof) nodeUrl = siteUrl + "/node";
     step(`localnet --demo ready (${PROFILE}/${EXECUTION}) at ${siteUrl} (node ${nodeUrl})`);
   } else {
-    if (!nodeUrl) {
-      const probe = await fetch(`${siteUrl}/node/network`, { cache: "no-store", signal: AbortSignal.timeout(10_000) }).catch(() => null);
-      nodeUrl = probe?.ok ? `${siteUrl}/node` : siteUrl;
-    }
+    nodeUrl = await readyNode(siteUrl, nodeUrl, TIMEOUT_MS);
     if (!siteUrl) {
       viteServer = await preview({
         root: webRoot,
         configFile: join(webRoot, "vite.config.ts"),
         logLevel: "error",
         build: { outDir: DIST },
-        preview: { port: 0, strictPort: false },
+        preview: { host: "127.0.0.1", port: 0, strictPort: false },
       });
       siteUrl = `http://127.0.0.1:${viteServer.httpServer.address().port}`;
     }
@@ -215,21 +206,7 @@ try {
     if (SHOTS) await page.screenshot({ path: join(SHOTS, `${name}.png`), fullPage: true });
   };
   const panel = name => page.getByRole("region", { name, exact: true });
-  const clickOutcome = async (container, buttonMatcher) => {
-    const btn = container.getByRole("button", { name: buttonMatcher }).first();
-    await btn.waitFor();
-    const goBox = container.locator(".go", { has: page.getByRole("button", { name: buttonMatcher }) }).first();
-    await btn.click();
-    const out = goBox.locator(".outcome");
-    const result = await until(`outcome of ${buttonMatcher}`, async () => {
-      const is = await out.getAttribute("data-is").catch(() => null);
-      if (is === "done" || is === "failed") {
-        return { is, text: (await out.innerText()).trim() };
-      }
-      return undefined;
-    });
-    return result;
-  };
+  const clickOutcome = (container, name) => runAction(container.getByRole("button", { name }).first(), TIMEOUT_MS);
 
   // --- 1. Cold arrival at #/ in a blank incognito browser ---
   await page.goto(`${siteUrl}/#/`);
@@ -242,10 +219,10 @@ try {
   step("cold incognito browser connected to the selected network");
 
   // --- 2. Create an embedded wallet through Overview, which also requests test funds ---
-  await page.getByRole("link", { name: "Get started" }).click();
+  await page.getByRole("link", { name: "Open an account", exact: true }).click();
   await page.getByRole("button", { name: "Open an account here", exact: true }).click();
-  await page.locator("main .balance").first().waitFor();
-  await page.getByText(/Getting test (SOL|notes)/).first().waitFor({ state: "hidden" });
+  await page.getByRole("link", { name: "Your wallet", exact: true }).waitFor();
+  await fundedAccount(page, net, net.oneTime ? 0.005005 : 0, TIMEOUT_MS);
   const hasVaultInPage = await page.evaluate(() => Boolean(localStorage.getItem("solana2-cipherclerk/2/vault")));
   assert.equal(hasVaultInPage, true, "embedded in-page wallet vault must be created in incognito storage (zero extension)");
   step("created embedded in-page Cipherclerk wallet with zero browser extension");
@@ -334,7 +311,12 @@ try {
       const added = await clickOutcome(cashCard, "Add to your private balance");
       assert.equal(added.is, "done", added.text);
     }
-    await panel("Your notes").locator("li:not([data-spent]) strong").first().waitFor();
+    const notes = panel("Your notes");
+    const show = notes.getByRole("button", { name: "Show my notes", exact: true });
+    const first = notes.locator("li:not([data-spent]) strong").first();
+    await first.or(show).first().waitFor();
+    if (await show.isVisible()) await show.click();
+    await first.waitFor();
     await page.locator('main a[href^="#/markets/notes/"]').first().click();
     await page.locator("summary", {hasText:"Split a private order"}).click();
     const flowPanel = panel("Order breakdown");
@@ -343,8 +325,9 @@ try {
     await page.locator('svg[aria-label="Order limits by price"] circle.viz-knot').nth(3).click();
     await page.getByLabel("Amount to split").fill(net.oneTime ? "0.003" : "1");
     await submitBtn.waitFor();
-    assert.equal(await submitBtn.isDisabled(), false, "selected order must be executable");
+    await until("executable order", () => submitBtn.isEnabled());
     const beforeSwap = await fetchJson(`${nodeUrl}/state`);
+    const swapResponse = observeSwap(context, nodeUrl);
     const swapStart = Date.now();
     await submitBtn.click();
     const receipt = flowPanel.getByRole("list", { name: "Order receipts" }).locator("li");
@@ -352,13 +335,12 @@ try {
     await receipt.or(failed).first().waitFor();
     if (await failed.count()) throw new Error(await failed.innerText());
     const result = await receipt.innerText();
-    assert.doesNotMatch(result, /Unconfirmed/i);
-    const afterSwap = await fetchJson(`${nodeUrl}/state`);
-    const progressed =
-      (afterSwap.of?.spent?.length ?? 0) > (beforeSwap.of?.spent?.length ?? 0) ||
-      (afterSwap.window?.length ?? 0) > (beforeSwap.window?.length ?? 0) ||
-      BigInt(afterSwap.pool?.lamports ?? 0) !== BigInt(beforeSwap.pool?.lamports ?? 0);
-    assert.ok(progressed, "expected node /state to advance after confidential FlowCurveOrder");
+    assert.doesNotMatch(result, /Unconfirmed|waiting for a clearing|expired/i);
+    await checkClearing(await swapResponse(), nodeUrl, beforeSwap, net.flow.epochKey, TIMEOUT_MS,
+      net.settledBy === "proof" ? undefined : {
+        page, url: nodeUrl,
+        collect: () => panel("Waiting offers").getByRole("button", { name: "Collect payout", exact: true }).click(),
+      });
     await shot("05-flow-order-done");
     step(`submitted confidential FlowCurveOrder from incognito embedded wallet in ${((Date.now() - swapStart) / 1000).toFixed(1)} s: ${result}`);
   } else {
@@ -367,10 +349,11 @@ try {
 
   // --- 6. Live Keyless SovereignAgent (#/apps) ---
   await page.goto(`${siteUrl}/#/apps`);
-  const liveAgents = net.agents ? await fetchJson(`${nodeUrl}/agents`) : [];
+  const agents = net.agents ? await fetchJson(nodeUrl + "/agents") : [];
+  const liveAgents = agents.filter(a => a.mind?.is === "brain" && a.mind.name === "letters" && BigInt(a.treasury) > 0n);
   await page.getByRole("heading", {level: 1, name: "Apps"}).waitFor();
   if (Array.isArray(liveAgents) && liveAgents.length > 0) {
-    const selected = liveAgents.find(a => a.mind.is === "brain" && a.mind.name === "letters") ?? liveAgents[0];
+    const selected = liveAgents[0];
     await page.locator(`.object-list a[href="#/apps/agent/${base58(selected.address)}"]`).click();
     await page.locator("summary", {hasText:"Test a request locally"}).click();
     const sample = page.getByLabel("Example request");
@@ -383,6 +366,9 @@ try {
     const writePanel = panel("Write a letter");
     await writePanel.waitFor();
     if (selected.words > 2) await writePanel.getByRole("button", { name: "Ask kindly", exact: true }).click();
+    const available = BigInt(selected.treasury) - BigInt(selected.reserve);
+    const left = BigInt(selected.epoch_cap) - (selected.epoch === selected.spent_epoch ? BigInt(selected.spent) : 0n);
+    if (available > 0n && left > 0n) await writePanel.getByLabel("Ask for").fill("0.000000001");
     const beforeInbox = selected.inbox.length;
     const mailRes = await clickOutcome(writePanel, /^Send for /);
     assert.equal(mailRes.is, "done", `sending letter to SovereignAgent failed: ${mailRes.text}`);
@@ -404,7 +390,7 @@ try {
     );
   } else {
     if (REQUIRE_AGENT) throw new Error("expected at least one funded SovereignAgent on /agents");
-    step("no live agent on this network, skipped the letter and episode");
+    step("no funded letters agent, skipped policy check, letter and episode");
   }
 
   // --- 7. Assert zero console, page, or unexpected HTTP errors ---

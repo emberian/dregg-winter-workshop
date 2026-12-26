@@ -5,6 +5,7 @@
 //   npm run build:wasm && npm run build
 //   NODE_PATH=~/tools/playwright/node_modules node scripts/live-check.mjs --bin SOLANA_SQUARED [--program VAULT_SO] [--dist DIR] [--shots DIR]
 // The binary is `cargo build -p solana-squared-node --bin solana-squared`, and the program `cargo build-sbf` in dsig-v2/crates/solana-squared-sbf.
+import { checkClearing, observeSwap, readyNode } from "./demo-checks.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
@@ -29,7 +30,7 @@ const began = Date.now(), step = s => console.log(((Date.now() - began) / 1000).
 const run = (...args) => execFileSync(BIN, args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 240_000 });
 const free = p => new Promise(r => { const s = tcp(); s.once("error", () => r(false)); s.listen(p, "127.0.0.1", () => s.close(() => r(true))); });
 async function ports(n) {
-  for (let base = 21_000 + process.pid % 400 * 80; ; base = 21_000 + (base - 21_000 + 80) % 32_000) if ((await Promise.all(Array.from({ length: n }, (_, i) => free(base + i)))).every(Boolean)) return base;
+  for (let base = 21_000 + process.pid % 320 * n; ; base = 21_000 + (base - 21_000 + n) % (320 * n)) if ((await Promise.all(Array.from({ length: n }, (_, i) => free(base + i)))).every(Boolean)) return base;
 }
 const answer = async r => { const v = await r.json(); if (v.error) throw new Error(typeof v.error === "string" ? v.error : v.error.message); return v.ok ?? v.result; };
 // Long, for a machine that is busy with other work.
@@ -54,7 +55,7 @@ const PROXY = "http://127.0.0.1:" + between.address().port;
 const open = []; let up = false, server;
 try {
   // --- The network and the site ---
-  const [extension, base] = await Promise.all([buildExtension(join(tmp, "ext"), join(root, "src/wasm")).then(d => d.chrome), ports(24)]);
+  const [extension, base] = await Promise.all([buildExtension(join(tmp, "ext"), join(root, "src/wasm")).then(d => d.chrome), ports(96)]);
   run("keygen", "--out-dir", net, "--base-port", String(base));
   up = true;
   run("localnet", "up", "--dir", net, "--program", PROGRAM);
@@ -63,7 +64,7 @@ try {
   const ask = (path, body) => fetch(NODE + path, body === undefined ? {} : { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }).then(answer);
   const rpc = (method, ...params) => fetch(l1, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) }).then(answer);
   const balance = async a => BigInt((await rpc("getBalance", a)).value);
-  await until("the first batch", () => ask("/state").then(s => s.batches !== "0"));
+  await readyNode("", NODE, 90_000);
   step("a network of processes has certified its first batch");
   server = await preview({ root, configFile: join(root, "vite.config.ts"), logLevel: "error", build: { outDir: dist }, preview: { port: 0, strictPort: false } });
   const SITE = "http://127.0.0.1:" + server.httpServer.address().port;
@@ -149,16 +150,25 @@ try {
   async function swaps(u, give, pay, asks) {
     await u.page.locator('main a[href^="#/markets/notes/"]').first().click();
     await u.panel("Private order").waitFor();
+    const seed = JSON.parse(run("seed-demo", "--dir", net, "--payer-key", join(net, "keys/payer.key"), "--no-agent"));
+    assert(seed.flow_maker.maker_side === "sell_tusd" && seed.flow_maker.window_len > 0, "need a resting tUSD seller");
     await u.panel("Private order").getByLabel("Give").fill(give);
     if (pay) { await u.press("Send proceeds to another wallet"); await u.page.getByLabel("Pay the result to").fill(pay); }
     await u.panel("Private order").getByText(/^1 SOL = [\d.]+ tUSD$/).waitFor();
     const before = await ask("/state"), t = Date.now();
+    const url = u.asks ? NODE : PROXY;
+    const swap = observeSwap(u.context, url);
     await u.press("Swap", u.page.locator(".card .go"));
     if (asks) await u.wallet("Allow a site to ask", "Allow");
     await shows(u, "Submit a shielded flow order", "Approve", new RegExp(`Gives at most\\s+${give} SOL, of a shielded note`));
-    await u.said("Swap", pay ? /The holder of the other address is paid [\d.,]+ tUSD/ : /You got [\d.,]+ tUSD as a private note\./);
-    const after = await ask("/state");
-    assert(BigInt(after.pool.lamports) > BigInt(before.pool.lamports) && after.of.spent.length > before.of.spent.length, "the node's pool traded, and a nullifier is spent");
+    await u.said("Swap", /The order cleared|The keeper reports two payout notes at price|The wallet opened [\d.,]+ tUSD/);
+    await checkClearing(await swap(), NODE, before, (await ask("/network")).flow.epochKey, 240_000, {
+      page: u.page, url,
+      collect: async () => {
+        await u.press("Collect payout", u.panel("Waiting offers"));
+        await shows(u, "Self-settle a cleared shielded flow order", "Approve", /Receives goods/);
+      },
+    });
     step(`${u.who}: a private swap, proved in the browser and certified in ${((Date.now() - t) / 1000).toFixed(1)} s`);
   }
   /** Offer `give` SOL for more than the pool pays: it waits, its note stays, and its owner takes it back. */
@@ -169,7 +179,7 @@ try {
     const before = await ask("/state");
     await u.press("Leave the offer");
     await shows(u, "Submit a shielded flow order", "Approve", /If the price does not reach the limit/);
-    await u.said("Leave the offer", /nothing is spent\. The offer waits for it/);
+    await u.said("Leave the offer", /waiting for a clearing batch/i);
     const there = await ask("/state");
     assert(there.window.length === before.window.length + 1 && there.of.spent.length === before.of.spent.length, "the offer is in the window, and no nullifier is spent");
     const offers = u.panel("Waiting offers");
@@ -196,7 +206,6 @@ try {
   // --- Ana trades in private, sends out a note, brings SOL in, trades in the open, and takes it back ---
   async function works() {
     await receives(ana); await swaps(ana, "2", undefined, true);
-    await ana.panel("Last private batch").getByText("Traded with the pool").waitFor();
     await waits(ana, "1", "900");
     await rpc("requestAirdrop", me, 10_000_000_000);
     const other = "9hSR6S7WPtxmTojgo6GG3k4yDPecgJY292j7xrsUGWBu";

@@ -15,7 +15,7 @@ An SD-JWT is signed with ES256, so a presentation of one is as strong as P-256 a
 
 ## The two outputs
 
-**A scope tag.** `vcScopeNullifier` is a hash of the schema, the credential's blinding factor and a scope that the venue names: a faucet's day, a poll, a day at a pool's door. One credential has one tag a scope, from whatever address it comes. Two scopes' tags of one credential cannot be matched without the blinding factor (`CredentialGate.unlinkable_across_scopes`). In a blinded credential nobody but its holder has that. The leaf that the issuer signs has a hash of it.
+**A scope tag.** `vcScopeNullifier` is a hash of the schema, the credential's blinding factor and a scope that the venue names: a faucet's day or a poll. The pool's trade scope is a separate case below. One credential has one tag a scope, from whatever address it comes. Two scopes' tags of one credential cannot be matched without the blinding factor (`CredentialGate.unlinkable_across_scopes`). In a blinded credential nobody but its holder has that. The leaf that the issuer signs has a hash of it.
 
 A venue keeps a book of the tags it has seen and takes each once. So a scope sees no more acts than there are credentials: those that an issuer enrolled in its tree, and those that a standard issuer signed (`door_sybil_bound`).
 
@@ -51,9 +51,9 @@ ML-DSA-65 is available elsewhere as a key of an account: a quorum of devices und
 
 `solana_squared::credentials` in `panzk-zkvm` has what a receiver checks. A `CredentialPolicy` names the issuer and schema, the attributes that must be shown and their values, and bounds on the first. A `Venue` is that policy with the kinds of credential it takes: its own issuer's, and a `StandardPolicy` each for an SD-JWT and an mDL. `admit` checks a presentation of any of them and keeps the same two outputs (`CredentialGate.door_sound`), and `admit_spend` also checks that the note being spent is in the venue's clean set and outside its bad one.
 
-**A day at a door is one scope.** All the trades that one credential makes in a day come with one tag. The note stays hidden, and whoever sees the admissions sees which trades are one person's (`door_scope`).
+**A trade has no per-credential tag.** The generated pool uses `UNLINKABLE_TRADE_SCOPE`. Its scope and tag are both 32 zero bytes. Shown attributes can still identify a trader. Generated venues use the network's issuer unless the operator configures additional credential policies.
 
-**Everybody who makes a batch checks who came in.** A claim, a vote and a trade behind the pool's door are actions of the ledger. Each producer, each member of the committee and each node that makes the batch again checks the presentation, the tag and the note's innocence, and a batch that let somebody in whom the policy does not gets no certificate. So a credential acts once in a scope, whichever node it goes to (`CredentialLedger.tag_once_in_history`). The digest of the used tags, the votes and the issuer's list is in the state of one account of the ledger, beside the directory of names. Solana's own check does not speak of admissions: it takes the committee's word, as it does for names.
+**Everybody who makes a batch checks who came in.** A claim, a vote and a trade behind the pool's door are actions of the ledger. Each producer, each member of the committee and each node that makes the batch again checks the presentation, the tag and the note's innocence, and a batch that let somebody in whom the policy does not gets no certificate. For claims and votes a credential acts once in a scope, whichever node it goes to (`CredentialLedger.tag_once_in_history`). The digest of the used tags, the votes and the issuer's list is in the state of one account of the ledger, beside the directory of names. Solana's own check does not speak of admissions: it takes the committee's word, as it does for names.
 
 ## Run a network with credentials
 
@@ -83,7 +83,7 @@ Know these limits:
 
 * The issuer's list has room for 1,024 people for as long as `dir` is kept. A revoked one keeps the place.
 * The clean set has room for 4,096 notes, and the owner of a later one cannot trade behind the door.
-* The issuer's day is the scope of a claim and of the door. If the node with the issuer is away at midnight UTC, the old day goes on until it is back.
+* The issuer's day is the scope of a claim. If the node with the issuer is away at midnight UTC, the old day goes on until it is back.
 * A batch takes sixteen names, claims and votes together.
 * An exit or a renewal needs no admission. The notes that it makes without one are not clean, and cannot be traded there.
 
@@ -92,4 +92,4 @@ Know these limits:
 * **The issuer** decides who is enrolled and how often, and says which day it is. It knows every credential's attributes. Of the blinding factor it is given a hash, so neither it nor a venue can tell whose a tag is (`CredentialGate.unlinkable_by_issuer`). That holds on a network of ours too, where the issuer is a part of the first producer's node. Where few people have the attributes that a venue asks to see, those say a lot by themselves.
 * **Whoever publishes the clean and the bad set** decides which deposits are innocent. Here the ledger's rules make the clean one, and the issuer the bad one.
 * **The faucet** can fail to pay what the ledger says it owes. The ledger takes one claim a day from a credential, so there is no second one to pay.
-* **The venue** learns the shown attributes and the tag.
+* **The venue** learns the shown attributes, plus a scope tag for a claim or vote.

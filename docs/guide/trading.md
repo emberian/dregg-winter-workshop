@@ -66,14 +66,18 @@ Where `/network` has `flow`, `POST /swap` takes an order that a private note pay
 | `until` | The last slot that the order is good in |
 | `spend` | The proof that spends your note into the escrow note (`Spend::to_bytes`) |
 | `flowCiphertext` | The order, encrypted to `flow.epochKey`: 88,200 bytes (`FlowOrderCiphertext`) |
+| `epochKey` | Copy `flow.epochKey` from the pinned network. Use that key and the same ladder for encryption and proof generation |
+| `flowAdmit` | Mandatory hex Flow admission proof for this ciphertext, escrow and spend. The node maps it to `flow_admit_hex`. A gated venue's credential presentation is separate |
 | `payout`, `change` | The sealed records by which the wallet finds its notes |
-| `keeperCap` | What settles the order (`KeeperFillCap`): its side, its lots, its limit and who is paid. **The sequencer reads it**, and refuses an order without it |
+| `keeperCap` | What settles the order (`KeeperFillCap`): its side, its lots, its limit and who is paid. Required for keeper settlement on the proof network. The sequencer and any producers given this capability can read the terms |
 
 * **The prices.** `flow` has `base`, `step` and `size`. Tick `t`, from 0 to 127, is `base + step * t` lamports for a grain of `size` units of the token, and a lot is 256 grains. The escrow holds what all the lots cost at your limit.
 * **The answer.** `{"waits": true}` until there is a second order. When the batch clears, `money` and `goods` are the two notes that you were paid, with `clearing_tick`, `price` and `size`. `{"waits": false, "met": false}` says that the sum was opened and no price served both sides: offer it anew. No order is in two sums, and its note is not spent. The same holds for an order that waited and has `shut` in the `window` of `GET /state`: the committee sealed a sum with it and too few members opened that in time.
 * **One limit.** The ciphertext can hold a step at each price. The capability has one side, one size and one limit, so that is what an order is.
 
-`solana-squared journey` sends two that cross and checks what they were paid. Its `build_flow_order` in `panzk/crates/solana-squared-node/src/journey.rs` makes each field. The request `submitFlowOrder` is the wallet's name for it in work that is not on `main` yet.
+The wallet asks for `submitFlowOrder`. Use matching wallet WASM, node and proof circuits. Check the `ok` object of the HTTP reply. A resting order is no evidence of settlement. Check the input nullifier and both payout commitments in `GET /state`, then follow `l1_seq` in `GET /status`. A self-settlement request on a network that supports it needs a separate collection step.
+
+With the pool and Flow enabled, `solana-squared journey` sends two crossing orders. Its `build_flow_order` in `panzk/crates/solana-squared-node/src/journey.rs` constructs the spend and admission together. With [Commit-with-Vote](operating.md#when-the-inbox-falls-behind), voters commit to opening material for that exact batch. Quorum evidence allows the aggregate to open without another release round.
 
 ## An order under a ticket
 
@@ -84,6 +88,10 @@ Where `/network` has `tickets`, whatever you would post to `/submit` or as an `o
 3. Seal the action's JSON as `/submit` takes it (`seal_single_use_ticket`). An act for `/market` is `{"kind": "market", "act": {"act": "order", …}}` there. Post `{"kind": "sealed_gg_envelope", "envelope_wire_hex": …}` to `/submit`.
 
 The answer comes when the batch is certified. An envelope that the batch left out is never opened, so take another ticket and send again. When a member's key of the ticket is missing at the sequencer, the envelope is in no batch until that comes, and after a minute you are told; that ticket is still good. A private order goes to `/swap` and not into an envelope. On a network that settles by proof an envelope holds only what such a network takes without one.
+
+## Forced submission on Solana
+
+Use the [vault inbox](operating.md#what-the-four-programs-do) for a forced request. For an encrypted envelope, authenticate the current epoch's Module-LWE key against the vault, encrypt without choosing an inbox position and post `ENQUEUE`. No `/ggm/ticket` reservation is involved. Track the assigned sequence until the consumed prefix passes it. A transaction can need a retry if another append wins the race, even though the encryption positions cannot collide. [Privacy](privacy.md#sealed-orders-and-single-use-ggm-envelopes) covers key erasure and what observers see.
 
 ## Limits
 

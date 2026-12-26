@@ -17,7 +17,7 @@ use dsig_solana_wire::ledger_run::Crossing;
 use ed25519_dalek::SigningKey;
 use panzk_zkvm::solana_squared::batch::Availability;
 use panzk_zkvm::solana_squared::evidence::Exit;
-use panzk_zkvm::solana_squared::flow_curve::{FlowEpochKey, FlowOrderSpec, FlowSide, encrypt_flow_limit_order};
+use panzk_zkvm::solana_squared::flow_curve::{FlowEpochKey, FlowOrderSpec, FlowSide};
 use panzk_zkvm::solana_squared::flow_keeper::{FlowLadder, FlowPayee, KeeperFillCap};
 use panzk_zkvm::solana_squared::operator::{Certificate, Step, certified, follow};
 use panzk_zkvm::solana_squared::routed_nullifiers::ObliviousSync;
@@ -644,10 +644,7 @@ impl Journey {
         let mut dummy_salt = left.salt;
         dummy_salt[0] ^= 1;
         let none = DrgPool5Note::standard(left.asset_id, 0, left.owner_root, dummy_salt);
-        let ct = encrypt_flow_limit_order(flow_key, venue, spec, collateral_per_lot, escrow, payee, &fresh_secret()?)
-            .map_err(|e| format!("encrypt flow order: {e:?}"))?
-            .0
-            .to_bytes();
+        let (ct, flow_admit_hex) = crate::demo_seed::admitted_order(pool_env, flow_key, &cap, self.m.bin_profile())?;
         let until = slot + 40;
         let spend = Spending::new(scope, flow_order_binding(&scope, &venue, until, &ct), owned, *at, tree, [escrow, left, none], 0)
             .ok_or("flow spend: note not in tree")?
@@ -659,6 +656,7 @@ impl Journey {
             "until": until.to_string(),
             "spend": hex::encode(spend.to_bytes()),
             "flowCiphertext": hex::encode(ct),
+            "flowAdmit": flow_admit_hex,
             "payout": wallet_record_json(&payout),
             "change": wallet_record_json(&change),
             "keeperCap": hex::encode(cap.to_bytes()),

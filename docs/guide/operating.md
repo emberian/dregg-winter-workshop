@@ -1,66 +1,67 @@
 # A public network
 
-How to open a vault on a Solana cluster and run a network for other people. The commands are the ones that made the public Devnet network. `bootstrap` refuses to run on mainnet, because the token it makes is one for tests.
+This page describes a fresh proof network on Solana Devnet. Before applying it to an existing deployment, compare the program addresses, account layout, verifier and circuit pins. The public site can run an older release. The test token and bonds have no real value.
 
 ## Before you start
 
-Decide these. The vault keeps them for good.
+| `keygen` option | How to choose it |
+|---|---|
+| `--execution` | Select `l1-proof` explicitly. The CLI default is `committee-fast-path` |
+| `--producers` and `--seats` | Staging uses stakes `30,25,20,15,10` and 16 seats. Seats are apportioned by stake. A seat is not an independent operator |
+| `--lease-slots` | The cluster default is 216,000. On the new vault check the resulting lag and force windows separately |
+| `--wind-slots` | 6,480,000 on a cluster. Choose a nonzero interval longer than the outages you expect |
+| `--unbond-slots` | 216,000 on a cluster. Count from unbonding and check the recorded release slot |
+| `--slot-len` | Five Solana slots per ledger slot by default |
+| `--max-seqs` and `--first-epoch` | The CLI defaults to 256 batches and a first epoch of the same size. Staging requests 16,384 and 64. These do not impose a lifetime on producer networks |
+| `--ticket-bits` and `--tickets` | Staging passes 12 for the legacy width. Producer keygen normalizes it to zero. The separate `--tickets 4096` enables rolling single-use GGM slabs |
+| `--relays` | Staging requests two seat-vouched HORNET relays. Local addresses test routing only |
+| `--pool-lamports` and `--faucet-lamports` | Leave the pool enabled. The latter funds private notes. At zero it still gives test tokens. Bootstrap funds the public faucet separately |
 
-| `keygen` flag | Default | What it fixes |
+## What the four programs do
+
+**`vault_node.so` controls user reserves.** These are its seven instructions, in opcode order.
+
+| Opcode | Instruction | Effect |
 |---|---|---|
-| `--execution` | `committee-fast-path` | What Solana checks. `l1-proof` for a proof of each batch. `step-ledger-run`, by which Solana runs each batch itself, needs the Rust vault program |
-| `--committee-size`, `--fault-bound` | 4, 1 | Members, and how many may be corrupt. The transaction that settles a batch has all their addresses and a quorum's signatures, which holds fewer than 30 members where a third may be corrupt. `keygen` refuses more than fit |
-| `--lease-slots` | 100, and 216,000 with `--l1-rpc-url` | Slots of Solana the operator has for the next batch, and the longest that an entry of the vault's queue may wait: [past that nothing settles any more](monitoring.md). 216,000 are some 14 hours on Devnet. `keygen` refuses less than 9,000 on a cluster, where a batch takes minutes. Slots are what counts: Devnet makes one in 0.24 s, and a cluster that takes 0.4 s gives a day |
-| `--wind-slots` | 216,000, and 6,480,000 with `--l1-rpc-url` | Slots past the lease after which anybody may freeze the vault for good. Longer than any outage you mean to survive. **With 0 nobody can ever freeze it:** if the committee is gone, what is in the vault stays there. A vault that settles by proof refuses 0. Devnet has 6,480,000, some 18 days at its 0.24 s a slot |
-| `--unbond-slots` | 50, and 216,000 with `--l1-rpc-url` | Slots a bond waits before its owner has it back, after the second epoch of the slot lottery from then is over: 15.5 million slots with the default `--slot-len`, some 43 days on Devnet |
-| `--max-seqs` | 256 | Batches of an epoch, for which the committee makes keys. Devnet has 16,384. A network of many producers has no such epochs, and this does not end it |
-| `--first-epoch` | `--max-seqs` | Batches of the first epoch, if it is to have another number. Devnet has 64 |
-| `--slot-len` | 5 | Solana's slots in one of the ledger's |
-| `--no-pool` | off | Begin without a public pool, shielded notes and faucet. What they hold has no holder that can leave a frozen vault |
+| 1 | `INIT_VAULT` | Pin the initial state, committee, encryption key digest, trampoline, external verifier, batch and escape circuit digests and time windows |
+| 2 | `ENQUEUE` | Append an inbox record for a deposit, forced request, Flow order or epoch-key envelope. An action can carry zero funds |
+| 3 | `SETTLE` | Consume a verified batch receipt, advance the state and inbox prefix and commit the exit root in one transaction. No loop pays all recipients here |
+| 4 | `CLAIM_EXIT` | Pull one exit with its leaf and 11 Merkle siblings. The outbox bitmap prevents a second claim. SOL goes to the recorded recipient. SPL Token and Token-2022 use `TransferChecked` with an exact reserve balance change |
+| 5 | `CLOSE_CONSUMED_INBOX` | Close a consumed record and return its rent |
+| 6 | `RECLAIM_UNCONSUMED_INBOX` | After freeze, refund the recorded unconsumed deposit |
+| 7 | `ESCAPE_FROZEN` | Check an item receipt against the frozen state, record its nullifier once and pay the authorized escape |
 
-**The committee renews its keys.** Each batch uses one. When the batches of an epoch are done, the committee hands over to itself with new keys. A quorum of the members has to be up for that, or nothing more settles until it is. A short first epoch shows early that it works. See [Handing over](consensus.md#handing-over).
+**`stake.so` holds validator bonds** in a separate pool. `BOND` deposits the validator token. `UNBOND` starts the delay. `WITHDRAW_STAKE` requires a slot strictly past the release slot and an unconvicted record. `SLASH_EQUIVOCATION` checks two signed statements for the same vault and sequence with conflicting roots. The finder gets one tenth of the bonded and unbonding amount rounded down. The rest burns.
+
+**`trampoline.so` handles call exits.** Its instruction 81 first calls the vault to mark the Merkle claim and fund the caller. It then invokes the specified target using a scoped caller PDA. The target receives no vault signing authority. Only SOL may accompany a call.
+
+**`last_proof.so` is the external decider.** The vault accepts receipts owned by its pinned *decider_program* for the appropriate batch or escape circuit. Proof verification can precede the one settlement transaction. A sample verifier or a program with a different circuit key cannot serve as this deployment's decider.
+
+## When the inbox falls behind
+
+Read the next unconsumed record and the vault header together. The settled prefix can only grow, with `consumed_seq <= consumed_to <= inbox_seq`. The proof's reference slot must satisfy `last_l1_ref_slot <= l1_ref_slot <= Clock.slot`. With a tail still waiting, the next entry imposes `l1_ref_slot < next.posted_slot + lag_slots`. This comparison uses the batch reference slot. An old entry limits reference time until it is taken, so an outage alone cannot make catch-up impossible. Include old entries in order before advancing that clock.
+
+Permissionless self-proposal opens strictly after `last_settle_slot + force_window`. Only a batch that consumes at least one new record can then use a zero proved committee root. All other proof and prefix checks still apply. Strictly after `last_settle_slot + wind_slots`, a successful reclaim or escape latches a permanent freeze. Monitor actual slots and leave time to prove and land the batch.
+
+**Commit-with-Vote** is the zero-stall opening protocol. Each vote commits to opening material bound to the vault, sequence, inputs root and data-availability root. Escrowed shares let a quorum open the selected batch without waiting for another round of releases from the same voters. A quorum, data availability, proof generation and L1 confirmation still take time. Verify support in the running producers before relying on that latency.
 
 ## Open the vault
 
-`bootstrap` makes the vault's token for tests. The operator has five bonds of it, and the faucet ten thousand for whoever asks. In a network of many producers these have it all, five times their stake each, and the faucet none: stakes vote there ([Consensus](consensus.md)). The bonds and stakes of such a network show that slashing works. They are worth nothing, so they deter nobody.
+Use a release host with Python 3.11 or newer, OpenSSL with Ed25519 support, the Solana CLI and user systemd. Install the matching node binary and built web release under `bin/<tag>/solana-squared` and `web/<tag>/` in the deployment directory. Keep the funder key and the Helius API key file private. Only the public, query-free RPC URL goes in the manifest.
 
-Keep a provider's API key in a file that only its owner reads and name the file in `HELIUS_API_KEY_FILE`. It is sent only to `*.helius-rpc.com`, and no error message has it. `SOLANA_SQUARED_L1_RPC_URL` is the RPC of this machine's own nodes. The manifest has another URL, which wallets read, and a manifest whose URL has a query in it is refused.
+1. Prepare `vault_node.so` and `stake.so` with their matching opcode lists, `trampoline.so` and the circuit-bound `last_proof.so`. Set `VAULT_NODE_SO`, `SOLANA_SQUARED_STAKE_SO`, `SOLANA_SQUARED_TRAMPOLINE_SO` and `SOLANA_SQUARED_LAST_PROOF_SO` to their paths. Supply the actual batch, escape and epoch-key digests as nonzero 32-byte hex values in `SOLANA_SQUARED_BATCH_CIRCUIT`, `SOLANA_SQUARED_ESCAPE_CIRCUIT` and `SOLANA_SQUARED_EPOCH_KEY_HASH`. Keep the same settings across subcommands.
+2. Preview the deployment. The script defaults to a dry run. In this example the release and web tags are both `trial1`.
 
 ```sh
-export SOLANA_SQUARED_L1_RPC_URL=https://devnet.helius-rpc.com HELIUS_API_KEY_FILE=~/.helius-key
-scripts/emit-all --run solana-squared-node     # what they are compiled from: localnet.md says what you need
-scripts/vault-program HEAD --out vault.so     # publish what it says: the commit, the toolchain and the hash
-SSQ_COMMIT=$(git rev-parse HEAD) cargo build --release --locked -p solana-squared-node     # `--version` and `/status` say it
-
-# 1. The program. About 3 SOL of rent, and as much again until the deploy is over.
-solana -ud -k <deployer.json> program deploy --program-id <program.json> \
-  --upgrade-authority <deployer.json> --with-compute-unit-price 1000 --max-sign-attempts 20 \
-  vault.so
-
-# 2. Keys and manifest.
-solana-squared keygen --out-dir <dir> --l1-rpc-url https://api.devnet.solana.com \
-  --program-id <program address> --execution l1-proof --no-pool --provers 1 \
-  --lease-slots 216000 --unbond-slots 216000 --wind-slots 6480000 \
-  --max-seqs 16384 --first-epoch 64 --ticket-bits 0 --public-url https://<host>/node
-
-# 3. The token, the sealed verifier key, the vault and the bond.
-#    It looks before each step, so run it again after an error.
-solana-squared bootstrap --dir <dir> --funder-key <deployer.json>
-
-# 4. The nodes, on this machine, until it stops. For nodes that come back after a reboot see "Several machines":
-#    it is the way for one machine too, with ssh to itself.
-solana-squared localnet up --dir <dir> --on-cluster
-
-# 5. A user's whole way, checked. With --manifest https://<host>/node it goes by the front, as a visitor does,
-#    and may run while others use the network.
-solana-squared journey --dir <dir> --payer-key <dir>/keys/payer.key
+scripts/stage-helius-devnet.sh --dry-run --rev trial1 --web trial1
+scripts/stage-helius-devnet.sh --dry-run --rev trial1 --web trial1 playwright
 ```
 
-**Anybody can check which source a vault runs.** `scripts/vault-program <commit> --at <program address>` builds the program of a commit and compares it with the bytes at the address. A plain `cargo build-sbf` cannot be compared like that: it orders functions by the directory that it runs in. `scripts/vault-program` makes the same file in every directory, for one toolchain version and one kind of machine (Linux or a Mac).
-
-Back up `<dir>/keys` after step 2: nothing makes these keys again. The committee's `committee-<i>.master.key` files are different. Once a member has handed over, every copy of its file has to be gone too: [why](consensus.md#keys-that-forget).
-
-Away from a checkout, `SSQ_L1_DIR` names the directory of the verifier that the proofs' key is made of (`panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_l1`). Beside that directory, and by the same names as in the checkout, it needs `verifier/*/verifier.desc` and `solana_squared_root.semstate`, with which proofs of batches that wait are folded: a sequencer and a prover do not start without them. `deploy-systemd` and `scripts/release-node` bring them along.
+3. On the staging host select one subcommand per invocation, with the same tags and `--execute-stage`. Run `network` first. It creates fresh keys and the manifest. Back up the permanent keys securely and follow the [key erasure rules](consensus.md#keys-that-forget). Compare the roster and all pins with the intended deployment. Keep `DSIG_VULKAN_CACHE_DIR` on persistent storage. Away from the checkout, `SSQ_L1_DIR` needs its sibling `verifier` directory and `solana_squared_root.semstate` from the same release.
+4. Run `program` to deploy all four programs with those keys. This spends Devnet SOL. Verify their identities, bytes and upgrade authorities. Run `bootstrap` to fund the public faucet, open the vault, supply liquidity and bond the producers. Never replace the generated payer and faucet keys after keygen.
+5. Run `up` then `stage`. Check `/ready` on each private node, `/network` through the onion gateway, `/ready` on the faucet and `/health` on the explorer. The public checks are `/node/network` and `/play/node/network`. Both must name the same proof vault and anchor. A public manifest can omit private relay addresses.
+6. Run `journey`, then `seed` and inspect its JSON. The proof network skips agents and bounty contracts. Credentials need an issuer. A browser purchase needs a live sell order. Run `playwright` with the staged web tag, seed another maker after a fill, then run `stranger`. Count a swap only after its nullifier and two payouts are certified and the batch settles. A new binary, configuration or web build requires a fresh stage and gate.
+7. To stop the trial, run `unstage` then `down`. Publication and public cutover are separate operator decisions. Review the dry runs for `sync-manifest`, `swap` and `back` before scheduling a change. To export a public copy separately, use `solana-squared manifest --manifest net/network.toml --out public.toml` and check it before publication.
 
 ## Check a node before it starts
 
@@ -131,7 +132,7 @@ In `sequencer.toml`:
 
 **The purse.** A batch costs its settler the same whatever is in it, and a deposit of one lamport asks for one. The sequencer gives away `burst` batches at once and one more every `every_ms`. Strangers can make it settle at most `burst + t / every` batches by time `t` (`SettlingPurse.spent_is_bounded`), and there is a batch after `every` at the latest (`nobody_waits_longer`). A batch takes what its proof has room for, in the room `open` four deposits and 20 transactions, so with nothing left to give away whoever comes behind 400 deposits waits for 101 batches, almost seven hours (`waits_for_those_ahead`). After a restart the purse is full again. A batch that has `settle_lamports` for its settler is made at once and takes nothing out. With the defaults that is at most 0.06 SOL of fees in the first hour and 0.014 in each later one. Solana also keeps the rent of a batch's record, 782,800 lamports, until all it pays is claimed; a stranger can leave an exit that nobody is able to claim, and then the total is 0.11 and 0.026. `keygen` writes the section for a network whose Solana is not local.
 
-The vault takes no batch that leaves an entry behind for longer than its window (as long as the lease). So a batch is made without the purse when the oldest entry has waited for half of it. Strangers who keep the queue that long get one more batch for every four entries, which are counted 20 slots apart (`Boundary.pressed_are_bounded`). The other half is how long the sequencer may be away with entries waiting. After more than the whole window, with more waiting than one batch takes, nothing settles any more and the vault can only be wound up. One entry is enough where a batch is locked already that does not take it in: nobody can make another in its place, so L1 has to have that batch before the entry's window is over.
+The purse controls which fees the operator volunteers to pay. Monitor the oldest queued entry and the [reference and force windows](#when-the-inbox-falls-behind) independently.
 
 ## Face strangers
 
@@ -170,7 +171,7 @@ all_sockets = 500
 
 * **Name your proxy in `behind`, and nothing else.** The front takes the last address in `X-Forwarded-For`, and only from a connection of an address listed there. Without it every visitor shares the proxy's limits. An IPv6 visitor is counted by its /64, and the actions and payments of a whole /48 are those of four visitors.
 * `node`, `faucet`, `explorer` and `sequencer` need an IP address and a port. A confined process can look up no name.
-* **Several networks on one site.** Each `[[also]]` has `at = "/<a word>"`, a `node`, and if it likes a `faucet`, a `solana`, a `web_root` and `[also.limits]` of its own. Its page is at `/<a word>/` and its node at `/<a word>/node`, and `GET /networks` lists them all, so the page lets a visitor choose. A wallet signs what the nodes of its own commit take: a network whose nodes are of another commit than the first one's has the web app of that commit in its `web_root`. `solana` names the process that makes wallets' calls of Solana's RPC where it is not the faucet: a network with a pool has a faucet in its node.
+* **Several networks on one site.** Each `[[also]]` has `at = "/<a word>"`, a `node`, and if it likes a `faucet`, a `solana`, a `web_root` and `[also.limits]` of its own. Its page is at `/<a word>/` and its node at `/<a word>/node`, and `GET /networks` lists them all, so the page lets a visitor choose. A wallet signs what the nodes of its own commit take: a network whose nodes are of another commit than the first one's has the web app of that commit in its `web_root`. `solana` names the process that makes wallets' calls of Solana's RPC where it is not the faucet: the shielded token faucet is distinct from the service that funds a public account.
 * The web app is read once, at the start. A new build is a new directory and a restart.
 * **The proxy before it** ends TLS, passes WebSockets and says who asks. Allow more than 16 MiB for request bodies so that an Agile verifier change can carry both certificates through `/improve`. For Caddy, use a limit of 18 MB.
 
@@ -198,9 +199,9 @@ solana-squared faucet --network <dir>/network.toml --key-file <dir>/keys/faucet.
 
 `bootstrap` prints the address of `faucet.key`. Nothing is on it until somebody sends lamports there, or until you run `bootstrap` again with `--faucet-lamports <lamports>`.
 
-It also gives an address that asks the least bond of the network's test token, once and 50 times a day, so that anybody can [stake](consensus.md#a-stake-of-your-own).
+A producer roster reserves the validator token for its own bonds. Do not count on a faucet bond or outside staking on that network.
 
-The faucet pays each account once, `--here` 20,000,000 lamports in the ledger and `--above` 3,000,000 on Solana, and at most `--daily` 50 in a day. The same process claims every exit of a settled batch, so whoever withdraws may close the page, and passes a wallet's calls of Solana to the operator's provider when the public server refuses them.
+The faucet pays each account once, `--here` 20,000,000 lamports in the ledger and `--above` 3,000,000 on Solana, and at most `--daily` 50 in a day. For Merkle exits verify that a claim service has the leaf and path before relying on automatic payment. The faucet passes a wallet's calls of Solana to the operator's provider when the public server refuses them.
 
 ## An explorer
 
@@ -272,6 +273,6 @@ A network keeps its ledger for life. The ledger's name, which every account's ow
 1. `keygen` into a new directory with the new build, and `bootstrap`. The new vault may be under the same vault program, if that program is the one the new build is for, and otherwise under a program address of its own. Walk it with `journey`.
 2. Show both at the front: the new one first, the old one under `[[also]]`. Each has nodes, faucet and explorer of its own build. Close the old one's faucet, and say until when its operator settles.
 3. Everybody withdraws from the old ledger to their address on Solana, and deposits in the new one. A name, a note or a contract does not come along: its holder makes it again.
-4. Keep the old nodes running until `held_lamports` in the old `/status` is what you expect to be left. After that stop its sequencer, and keep a light client. Once the lease and the wind time are over anybody freezes the vault, and who is left [leaves without the operator](monitoring.md).
+4. Keep the old nodes running until `held_lamports` in the old `/status` is what you expect to be left. After that stop its sequencer, and keep a light client. After the wind interval a reclaim or escape can freeze the vault. Keep the [recovery data](user-manual.md#when-no-batch-comes-any-more) accessible.
 
 **The vault program**: deploy again under the same program key. The sealed key stays good while the layout of the check does. Every vault under that program changes with it, so do this only for a program that the running nodes' commit can talk to. If a change moves the vault's own layout, open a new vault as above, under a new program address.

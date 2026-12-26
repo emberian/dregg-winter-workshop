@@ -1,0 +1,156 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Browser checks shared by the extension and the embedded wallet.
+import assert from "node:assert/strict";
+import { setTimeout as delay } from "node:timers/promises";
+
+export async function getJson(url, init) {
+  const r = await fetch(url, { cache: "no-store", signal: AbortSignal.timeout(15_000), ...init });
+  const body = await r.json().catch(() => { throw new Error(url + ": HTTP " + r.status + " without JSON"); });
+  if (!r.ok || body.error) throw new Error(url + ": HTTP " + r.status + " " + (body.error?.message ?? body.error ?? ""));
+  return body.ok ?? body.result ?? body;
+}
+
+async function poll(label, timeout, query) {
+  const end = Date.now() + timeout;
+  let last;
+  do {
+    try {
+      const result = await query();
+      if (result) return result;
+    } catch (err) { last = err.message; }
+    await delay(750);
+  } while (Date.now() < end);
+  throw new Error(label + " timed out after " + timeout / 1000 + " s" + (last ? ": " + last : ""));
+}
+
+// A local proof network exposes its funded public faucet separately from
+// the node's private note faucet. Mirror the front's routing in Vite.
+export function localProxy(node, faucetPort) {
+  const rewrite = path => path.slice("/node".length);
+  return {
+    "/node/faucet": { target: "http://127.0.0.1:" + faucetPort, rewrite },
+    "/node": { target: node, rewrite, ws: true },
+  };
+}
+
+export async function readyNode(site, explicit, timeout, proof = false) {
+  const url = explicit || site + "/node";
+  return poll("certified node at " + url, timeout, async () => {
+    const net = await getJson(url + "/network");
+    if (!net.vault) throw new Error("missing vault");
+    const state = await getJson(url + "/state");
+    if (!(BigInt(state.batches) > 0n)) throw new Error("waiting for the first certified batch");
+    if (proof) {
+      if (net.settledBy !== "proof" || !net.flow?.epochKey || net.flow.keeper !== "sequencer") throw new Error("missing proof network or pinned keeper");
+      if (!state.of?.account || !(BigInt(state.pool?.lamports) > 0n && BigInt(state.pool.tokens) > 0n)) throw new Error("unfunded pool");
+      const status = await getJson(url + "/status");
+      if (!status.l1_seq || BigInt(status.l1_seq) === 0n) throw new Error("waiting for the first settled batch");
+      if (!(await getJson(url + "/manifest")).custody) throw new Error("missing custody manifest");
+    }
+    return url;
+  });
+}
+
+// Solid changes the accessible name while busy and after a payment. Keep
+// the actual sibling so a renamed or disabled button cannot hide the result.
+export async function clickOutcome(button, timeout) {
+  const out = await button.locator("xpath=../p[@data-is]").elementHandle({ timeout });
+  await button.click();
+  const end = Date.now() + timeout;
+  try {
+    while (Date.now() < end) {
+      const result = await out.evaluate(el => ({ is: el.dataset.is, text: el.innerText.trim(), attached: el.isConnected }));
+      if (["done", "failed"].includes(result.is)) return result;
+      if (!result.attached) throw new Error("Action outcome detached before completion");
+      await delay(120);
+    }
+    throw new Error("Timed out waiting for " + button);
+  } finally { await out.dispose(); }
+}
+
+export async function fundedAccount(page, network, minimum, timeout) {
+  const balance = page.getByRole("region", { name: network.name, exact: true }).locator("p.balance");
+  const error = page.locator("main [data-is=failed], main [role=alert]").first();
+  const end = Date.now() + timeout;
+  while (Date.now() < end) {
+    if (await error.isVisible()) throw new Error("Account opening: " + await error.innerText());
+    const text = (await balance.allInnerTexts()).join("").replaceAll(",", "");
+    if (/^[0-9.]+\s*SOL$/.test(text) && Number.parseFloat(text) >= minimum) return;
+    await delay(150);
+  }
+  throw new Error("The public account did not receive " + minimum + " SOL");
+}
+
+// Spend::to_bytes starts with a root, two nullifiers and three commitments.
+// The first input is the wallet's note. The first output funds the escrow.
+export function flowEvidence(packet, receipt, epochKey, collection) {
+  assert.ok(packet?.flowCiphertext && packet.flowAdmit && packet.spend, "missing Flow ciphertext, admission or spend");
+  assert.ok(packet.epochKey === epochKey, "order used a different epoch key");
+  for (const field of ["spend", "flowAdmit", "flowCiphertext"]) {
+    const hex = packet[field];
+    assert.ok(typeof hex === "string" && hex.length % 2 === 0 && /^[a-f0-9]+$/i.test(hex), "invalid " + field);
+  }
+  assert.ok(packet.spend.length > 384 && packet.spend.slice(192, 256) === packet.payout?.commitment, "wrong escrow commitment");
+  if (collection) {
+    const { request, payout } = collection;
+    assert.ok(receipt.pendingSelfSettle && !receipt.waits && receipt.escrowCm === packet.payout.commitment, "unexpected pending order");
+    assert.ok(request.escrowCm === receipt.escrowCm && request.proof && payout.money === request.moneyRecord?.commitment
+      && payout.goods === request.goodsRecord?.commitment, "collection did not pay this escrow");
+    receipt = payout;
+  } else {
+    assert.ok(packet.keeperCap && !receipt.pendingSelfSettle, "missing keeper capability or deferred payout");
+  }
+  assert.ok(!receipt.waits && receipt.money && receipt.goods && receipt.money !== receipt.goods, "no matching payout pair; seed a crossing maker before this run");
+  return { input: packet.spend.slice(64, 128), money: receipt.money, goods: receipt.goods };
+}
+
+export async function checkClearing(response, url, before, epochKey, timeout, owner) {
+  assert.ok(response, "did not observe a POST /swap response from the selected node");
+  const body = await response.json();
+  if (!response.ok() || !body.ok) throw new Error("POST /swap: " + (body.error ?? response.status()));
+  let collection;
+  if (body.ok.pendingSelfSettle && owner) {
+    const pending = owner.page.context().waitForEvent("response", {
+      predicate: r => r.request().method() === "POST" && r.url() === owner.url + "/flow-settle",
+      timeout,
+    });
+    const [reply] = await Promise.all([pending, owner.collect()]);
+    const result = await reply.json();
+    if (!reply.ok() || !result.ok) throw new Error("POST /flow-settle: " + (result.error ?? reply.status()));
+    collection = { request: reply.request().postDataJSON(), payout: result.ok };
+  }
+  const { input, money, goods } = flowEvidence(response.request().postDataJSON(), body.ok, epochKey, collection);
+  assert.ok(!before.of.spent.includes(input) && ![money, goods].some(c => before.of.leaves.includes(c)), "replayed spend or payout");
+  const seq = await poll("the wallet's nullifier and both payout notes in a fresh clearing batch", timeout, async () => {
+    const state = await getJson(url + "/state");
+    const c = state.cleared;
+    if (c && Number(c.filled) >= 2 && BigInt(c.amount) > 0n && BigInt(c.seq) >= BigInt(before.batches)
+        && state.of.spent.includes(input) && [money, goods].every(cm => state.of.leaves.includes(cm))) {
+      // The desk retains only its latest clearing. Wait for the entire
+      // observed state to settle even if a later trade already cleared.
+      return BigInt(state.batches);
+    }
+  });
+  await poll("L1 to settle through batch " + (seq - 1n), timeout, async () => {
+    const status = await getJson(url + "/status");
+    return status.l1_seq != null && BigInt(status.l1_seq) >= seq;
+  });
+}
+
+// Arm immediately before the click. Ignore responses from earlier requests
+// even when one of those requests is still in flight.
+export function observeSwap(context, nodeUrl) {
+  let request;
+  function start(req) {
+    if (req.method() === "POST" && req.url() === nodeUrl + "/swap") {
+      request = req;
+      context.off("request", start);
+    }
+  }
+  context.on("request", start);
+  return async () => {
+    context.off("request", start);
+    if (!request) throw new Error("The wallet did not submit to " + nodeUrl + "/swap");
+    return request.response();
+  };
+}

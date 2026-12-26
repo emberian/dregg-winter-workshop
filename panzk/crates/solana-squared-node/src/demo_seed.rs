@@ -10,14 +10,13 @@
 //!    idempotently creates and funds the deterministic `Brain::letters()` agent (`Soonvar` ×
 //!    `FutamuraWordMembrane`), topping up ONLY any treasury deficit on repeat runs.
 //! 3. **Venue Liquidity & Resting `FlowCurveOrder` Maker** (`/state`, `/markets`, `/swap`):
-//!    verifies pool/CLMM/orderbook/hall/claims reserves and, when `flow_epoch_key_hex` is live
-//!    and the flow window is empty, seeds one resting counterparty `FlowCurveOrder` (with a real
-//!    credential `Admission` when `gated_pool` is enabled) so the very first visitor's dark swap
-//!    meets `LEAST_ORDERS = 2` and clears immediately in one batch.
+//!    checks reserves and places a funded order with a Flow admission proof. A gated pool
+//!    also requires a credential presentation. A resting order does not guarantee a match.
 //! 4. **Pareto / `SkewRatchet` Bounty Contracts** (`/state` `contracts`):
 //!    when contract offers (`offers.json` + `.zolean` certificates) are provided and no open
 //!    funded contract exists yet, creates and funds one idempotently.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -35,7 +34,8 @@ use panzk_zkvm::solana_squared::credentials::{
     Credential, CredentialPolicy, admission_for_spend,
 };
 use panzk_zkvm::solana_squared::evidence::VkDesc;
-use panzk_zkvm::solana_squared::flow_curve::{FlowOrderSpec, FlowSide, encrypt_flow_limit_order};
+use panzk_zkvm::solana_squared::flow_admit::{AdmitStatement, FLOW_ADMIT_MAX_LOTS, prove_flow_admission};
+use panzk_zkvm::solana_squared::flow_curve::{FlowEpochKey, FlowOrderSpec, FlowSide, encrypt_flow_limit_order};
 use panzk_zkvm::solana_squared::flow_keeper::{FlowLadder, FlowPayee, KeeperFillCap};
 use panzk_zkvm::solana_squared::self_upgrade::interface;
 use panzk_zkvm::solana_squared::shielded_amm::{self as amm, Hash, NoteRecord, Owned};
@@ -109,7 +109,7 @@ pub struct SeedDemoArgs {
     /// Bounty prize pool (lamports).
     #[arg(long, default_value_t = 900_000)]
     pub bounty_pool: u64,
-    /// Seed a resting counterparty `FlowCurveOrder` so the first visitor's dark swap clears immediately.
+    /// Offer a resting counterparty order for the browser demo.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     pub seed_flow_maker: bool,
     /// Shielded collateral (lamports) for the resting `FlowCurveOrder` maker when funding via L1 `Shield`.
@@ -269,6 +269,40 @@ fn load_or_create_key(path: &Path) -> Result<[u8; 32], String> {
     load_secret_32(path)
 }
 
+/// The wallet field flowAdmit is decoded as FlowCurveOrder.flow_admit_hex.
+/// Both the maker and the CLI journey prove the exact ciphertext sent to /swap.
+pub(crate) fn admitted_order(
+    pool: &crate::book::PoolEnv,
+    key: &FlowEpochKey,
+    cap: &KeeperFillCap,
+    profile: BinZkProfile,
+) -> Result<(Vec<u8>, String), String> {
+    let statement = AdmitStatement {
+        venue: amm::flow_venue(&pool.shielded),
+        money: amm::note_asset(NATIVE),
+        goods: amm::note_asset(pool.shielded.asset),
+        ladder: pool.ladder,
+        most: FLOW_ADMIT_MAX_LOTS,
+    };
+    let escrow = cap.escrow(&statement.money, &statement.goods);
+    let (ct, witness) = encrypt_flow_limit_order(
+        key, statement.venue, cap.spec, cap.collateral_per_lot, escrow, cap.to, &fresh_secret()?,
+    ).map_err(|e| format!("encrypt demo order: {e:?}"))?;
+    let proof = prove_flow_admission(&statement, cap, key, &ct, &witness.r_o[..], profile, fresh_secret()?)
+        .map_err(|e| format!("prove demo order admission: {e}"))?;
+    Ok((ct.to_bytes(), hex::encode(proof.to_bytes())))
+}
+
+fn resting(state: &Value, intent: &str) -> Result<Option<usize>, String> {
+    let slot = json_u64(&state["slot"])?;
+    let window = state["window"].as_array().ok_or("missing /state window")?;
+    Ok(window.iter().any(|order| {
+        order["intent"].as_str() == Some(intent)
+            && order["shut"].is_null()
+            && json_u64(&order["until"]).is_ok_and(|until| until > slot)
+    }).then_some(window.len()))
+}
+
 struct User {
     keys: Holder,
 }
@@ -307,17 +341,17 @@ impl Seeder {
             Some(b) => req.set("Content-Type", "application/json").send_string(&b.to_string()),
             None => req.call(),
         };
-        let mut v: Value = match sent {
+        let (status, mut v): (u16, Value) = match sent {
             Ok(r) | Err(ureq::Error::Status(_, r)) => {
-                r.into_json().map_err(|e| format!("{url}: {e}"))?
+                let status = r.status();
+                (status, r.into_json().map_err(|e| format!("{path}: HTTP {status}: {e}"))?)
             }
             Err(e) => return Err(format!("{url}: {e}")),
         };
-        v.get_mut("ok").map(Value::take).ok_or_else(|| {
-            v["error"]
-                .as_str()
-                .map_or_else(|| format!("{url}: missing ok/error"), str::to_owned)
-        })
+        if (200..300).contains(&status) && let Some(ok) = v.get_mut("ok") {
+            return Ok(ok.take());
+        }
+        Err(format!("{path}: HTTP {status}: {}", v["error"].as_str().unwrap_or("missing ok/error")))
     }
 
     fn until<T>(
@@ -466,10 +500,7 @@ impl Seeder {
             if d.is_null() {
                 return Ok(None);
             }
-            match self.ask("/credentials/tree", None) {
-                Ok(t) => Ok(Some((d, t))),
-                Err(_) => Ok(None),
-            }
+            Ok(Some((d, self.ask("/credentials/tree", None)?)))
         })?;
 
         let era = json_u64(&desk["era"])?;
@@ -500,10 +531,9 @@ impl Seeder {
                 .map(|i| i as u64)
         });
 
-        let enrolled_before = desk["enrolled"].as_u64().unwrap_or(0) as usize;
         let (status, holder_slot) = if let Some(slot) = existing_slot {
             ("already_seeded".to_string(), Some(slot))
-        } else if enrolled_before == 0 {
+        } else {
             let body = json!({
                 "attrs": attrs.map(|n| n.to_string()),
                 "hold": hex::encode(hold),
@@ -521,8 +551,6 @@ impl Seeder {
             })?;
             self.say(format_args!("enrolled demo test credential in slot {slot} (era {era}, region {region})"));
             ("seeded".to_string(), Some(slot))
-        } else {
-            ("already_seeded".to_string(), None)
         };
 
         let desk_after = self.ask("/credentials", None)?;
@@ -741,8 +769,8 @@ impl Seeder {
         })
     }
 
-    /// Seed one resting counterparty `FlowCurveOrder` when `flow` is enabled and the window is empty,
-    /// so the very first incognito stranger's dark swap meets `LEAST_ORDERS = 2` and clears immediately.
+    /// Remember the public escrow commitment across retries. Only a live order
+    /// for that commitment counts, even on a busy network.
     fn seed_flow_maker(
         &self,
         dir: &Path,
@@ -776,18 +804,26 @@ impl Seeder {
                 reason: Some("network has no shielded notes account".into()),
             });
         }
-        let window_len = state["window"].as_array().map_or(0, Vec::len);
-        if window_len > 0 {
-            return Ok(FlowMakerSeedReport {
-                status: "already_seeded".into(),
-                window_len,
-                maker_side: None,
-                reason: None,
-            });
+        let marker = dir.join("demo-maker.intent");
+        match fs::read_to_string(&marker) {
+            Ok(saved) => {
+                if let Some((side, intent)) = saved.trim().split_once(' ')
+                    && let Some(window_len) = resting(&state, intent)?
+                {
+                    return Ok(FlowMakerSeedReport {
+                        status: "already_seeded".into(),
+                        window_len,
+                        maker_side: Some(side.to_owned()),
+                        reason: None,
+                    });
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{}: {e}", marker.display())),
         }
 
-        let epoch_key_hex = flow_obj["epochKey"]
-            .as_str()
+        let epoch_key_hex = flow_obj.get("epochKey")
+            .and_then(Value::as_str)
             .ok_or("network.flow missing epochKey")?;
         let flow_key = panzk_zkvm::solana_squared::flow_curve::FlowEpochKey::from_bytes(
             &unhex("flow.epochKey", epoch_key_hex)?,
@@ -798,18 +834,14 @@ impl Seeder {
             .ok_or("manifest missing genesis_pool while network advertises flow")?;
         let usd_asset = pool_env.shielded.asset;
         let venue_id = amm::flow_venue(&pool_env.shielded);
-        let ladder = match (
-            flow_obj.get("base").and_then(|v| json_u64(v).ok()),
-            flow_obj.get("step").and_then(|v| json_u64(v).ok()),
-            flow_obj.get("size").and_then(|v| json_u64(v).ok()),
-        ) {
-            (Some(base), Some(step), Some(size)) => FlowLadder { base, step, size },
-            _ => {
-                let pool_lamports = json_u64(&state["pool"]["lamports"])?;
-                let pool_tokens = json_u64(&state["pool"]["tokens"])?;
-                FlowLadder::around(pool_lamports, pool_tokens)
-            }
+        let ladder = FlowLadder {
+            base: json_u64(&network["flow"]["base"])?,
+            step: json_u64(&network["flow"]["step"])?,
+            size: json_u64(&network["flow"]["size"])?,
         };
+        if pool_env.flow_key.as_ref() != Some(&flow_key) || pool_env.ladder != ladder {
+            return Err("network Flow key or ladder differs from the manifest".into());
+        }
 
         // Deterministic shielded maker wallet
         let maker_seed = load_or_create_key(&dir.join("keys/demo-maker.key"))?;
@@ -825,13 +857,14 @@ impl Seeder {
 
         let scan_owned = |state: &Value| -> Result<Vec<(Owned, usize)>, String> {
             let of_val = &state["of"];
-            let leaves: Vec<Hash> = of_val["leaves"]
+            let leaves: BTreeMap<Hash, usize> = of_val["leaves"]
                 .as_array()
                 .ok_or("state.of.leaves missing")?
                 .iter()
-                .map(json_hash)
+                .enumerate()
+                .map(|(i, cm)| Ok::<_, String>((json_hash(cm)?, i)))
                 .collect::<Result<_, _>>()?;
-            let spent: Vec<Hash> = of_val["spent"]
+            let spent: BTreeSet<Hash> = of_val["spent"]
                 .as_array()
                 .ok_or("state.of.spent missing")?
                 .iter()
@@ -842,7 +875,7 @@ impl Seeder {
                 &pool_env.notes,
             );
             let mut out = Vec::new();
-            for rec in of_val["records"].as_array().into_iter().flatten() {
+            for rec in of_val["records"].as_array().ok_or("state.of.records missing")? {
                 let cm = json_hash(&rec["commitment"])?;
                 let kem_bytes = unhex("ciphertext", rec["ciphertext"].as_str().unwrap_or(""))?;
                 let Ok(kem) = kem_bytes.try_into() else { continue };
@@ -858,7 +891,7 @@ impl Seeder {
                     },
                 };
                 for owned in opened {
-                    if let Some(leaf_idx) = leaves.iter().position(|l| *l == owned.note.commitment())
+                    if let Some(&leaf_idx) = leaves.get(&owned.note.commitment())
                     {
                         let nf = pool5_nullifier(
                             &owned.key,
@@ -875,10 +908,9 @@ impl Seeder {
             Ok(out)
         };
 
-        let one_time = network["oneTime"] == Value::Bool(true);
-        let mut owned_notes = scan_owned(&state)?;
+        let owned_notes = scan_owned(&state)?;
         let min_sol = maker_lamports.max(50_000_000);
-        let min_usd = 50_000_000u64; // 50 tUSD
+        let min_usd = ladder.collateral(FlowSide::Sell, 32).ok_or("invalid sale lot")?;
 
         let pick_note = |notes: &[(Owned, usize)]| -> Option<(Owned, usize, bool)> {
             // Prefer selling tUSD so a visitor buying tUSD with SOL crosses directly!
@@ -888,6 +920,10 @@ impl Seeder {
             {
                 return Some((*o, *idx, true));
             }
+            // When the token faucet exists, do not turn its spare SOL into another buy.
+            if pool_env.pays[1] >= min_usd {
+                return None;
+            }
             notes
                 .iter()
                 .find(|(o, _)| o.note.asset_id == amm::note_asset(NATIVE) && o.note.amount >= min_sol)
@@ -895,13 +931,12 @@ impl Seeder {
         };
 
         if pick_note(&owned_notes).is_none() {
-            if !one_time && pool_env.pays[0] > 0 {
-                let to = payee_at(1);
-                self.ask("/faucet", Some(&json!({ "address": hex::encode(to.0) })))?;
-                self.certified()?;
-                self.say(format_args!("funded demo FlowCurve maker via shielded faucet"));
+            if pool_env.pays[1] >= min_usd {
+                // /faucet on a public front funds a public account. Address the
+                // shielded faucet explicitly, including on proof networks.
+                let request = MempoolAction::ShieldedFaucet { payment_address_hex: hex::encode(payee_at(1).0) };
+                self.ask("/submit", Some(&serde_json::to_value(request).map_err(|e| e.to_string())?))?;
             } else {
-                // Proof-settled oneTime network: deposit SOL via L1 and shield into a clean DRGPOOL5 note.
                 let maker_acct = self.user(dir, "flow-maker")?;
                 let need = min_sol.checked_add(ACTION_FEE).ok_or("maker_lamports overflow")?;
                 self.ensure_balance(&maker_acct, need)?;
@@ -921,13 +956,11 @@ impl Seeder {
                 self.certified()?;
                 self.say(format_args!("shielded {min_sol} lamports into DRGPOOL5 note for demo FlowCurve maker"));
             }
-            let fresh_state = self.ask("/state", None)?;
-            owned_notes = scan_owned(&fresh_state)?;
         }
-
-        let (owned, leaf_idx, sell) =
-            pick_note(&owned_notes).ok_or("demo FlowCurve maker has no usable unspent note")?;
-        let latest_state = self.ask("/state", None)?;
+        let ((owned, leaf_idx, sell), latest_state) = self.until("unspent maker collateral in /state", || {
+            let state = self.ask("/state", None)?;
+            Ok(pick_note(&scan_owned(&state)?).map(|note| (note, state)))
+        })?;
         let slot = json_u64(&latest_state["slot"])?;
         let until = slot.saturating_add(MAKER_HORIZON_SLOTS);
         let side = if sell { FlowSide::Sell } else { FlowSide::Buy };
@@ -955,7 +988,6 @@ impl Seeder {
         let s1 = fresh_secret()?;
         let s2 = fresh_secret()?;
         let s3 = fresh_secret()?;
-        let s4 = fresh_secret()?;
 
         let (paid, mut payout_rec) = amm::pay_to(&to, gives, amount, &s1)?;
         let payee = FlowPayee {
@@ -981,17 +1013,7 @@ impl Seeder {
         let zero_note = DrgPool5Note::standard(change.asset_id, 0, change.owner_root, zero_salt);
         let made = [escrow, change, zero_note];
 
-        let (ct, _) = encrypt_flow_limit_order(
-            &flow_key,
-            venue_id,
-            spec,
-            collateral_per_lot,
-            escrow,
-            payee,
-            &s4,
-        )
-        .map_err(|e| format!("encrypt_flow_limit_order: {e:?}"))?;
-        let ct_bytes = ct.to_bytes();
+        let (ct_bytes, flow_admit_hex) = admitted_order(&pool_env, &flow_key, &cap, self.m.bin_profile())?;
 
         let mut tree = SparsePool5Tree::new(POOL5_QUAD_DEPTH)
             .ok_or("SparsePool5Tree::new failed")?;
@@ -1026,6 +1048,7 @@ impl Seeder {
             "until": until.to_string(),
             "spend": hex::encode(spend.to_bytes()),
             "flowCiphertext": hex::encode(&ct_bytes),
+            "flowAdmit": flow_admit_hex,
             "payout": wallet_rec(&payout_rec),
             "change": wallet_rec(&kept_rec),
             "keeperCap": hex::encode(cap.to_bytes()),
@@ -1039,18 +1062,27 @@ impl Seeder {
             body["admission"] = Value::String(admission_hex);
         }
 
-        let reply = self.ask("/swap", Some(&body))?;
-        self.certified()?;
-        let final_state = self.ask("/state", None)?;
-        let final_window = final_state["window"].as_array().map_or(0, Vec::len);
         let side_label = if sell { "sell_tusd" } else { "buy_tusd" };
-        self.say(format_args!(
-            "seeded resting counterparty FlowCurveOrder ({side_label}, lots={lot_qty}, tick={limit_tick}, window={final_window}, reply={reply})"
-        ));
-
+        let intent = hex::encode(payout_rec.cm);
+        // Save before the POST so a lost response can be reconciled on rerun.
+        fs::write(&marker, format!("{side_label} {intent}")).map_err(|e| format!("{}: {e}", marker.display()))?;
+        let reply = self.ask("/swap", Some(&body))?;
+        if reply["waits"] != true && !reply["money"].is_string() {
+            return Err("maker was not admitted to the window and did not clear".into());
+        }
+        let (status, window_len) = self.until("maker escrow in window or its change in certified leaves", || {
+            let state = self.ask("/state", None)?;
+            if let Some(n) = resting(&state, &intent)? {
+                return Ok(Some(("seeded", n)));
+            }
+            let leaves = state["of"]["leaves"].as_array().ok_or("missing leaves")?;
+            let change = hex::encode(kept_rec.cm);
+            Ok(leaves.iter().any(|cm| cm == &change).then(|| ("cleared", state["window"].as_array().map_or(0, Vec::len))))
+        })?;
+        self.say(format_args!("maker {status} ({side_label}, lots={lot_qty}, tick={limit_tick}, window={window_len})"));
         Ok(FlowMakerSeedReport {
-            status: "seeded".into(),
-            window_len: final_window,
+            status: status.into(),
+            window_len,
             maker_side: Some(side_label.into()),
             reason: None,
         })
@@ -1424,6 +1456,18 @@ mod tests {
         let addr_a = crate::agent::home(&terms, &mind, 0);
         let addr_b = crate::agent::home(&demo_agent_terms(DEFAULT_AGENT_LAMPORTS), &mind, 0);
         assert_eq!(addr_a, addr_b);
+    }
+
+    #[test]
+    fn only_a_live_matching_escrow_counts_as_seeded() {
+        let mut state = json!({"slot":"5", "window":[{"intent":"other","until":"9"},{"intent":"ours","until":"8"}]});
+        assert_eq!(resting(&state, "ours"), Ok(Some(2)));
+        assert_eq!(resting(&state, "missing"), Ok(None));
+        state["window"][1]["shut"] = json!("not opened");
+        assert_eq!(resting(&state, "ours"), Ok(None));
+        state["slot"] = json!(9);
+        assert_eq!(resting(&state, "other"), Ok(None));
+        assert!(resting(&Value::Null, "ours").is_err());
     }
 
     #[test]

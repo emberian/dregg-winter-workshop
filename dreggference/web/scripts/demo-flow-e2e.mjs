@@ -19,7 +19,8 @@
 //   NODE_PATH=~/tools/playwright/node_modules \
 //     node dreggference/web/scripts/demo-flow-e2e.mjs --localnet --bin <path/to/solana-squared> [--dist DIR]
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { checkClearing, clickOutcome as runAction, fundedAccount, localProxy, getJson as fetchJson, observeSwap, readyNode } from "./demo-checks.mjs";
+import { execFileSync, spawn } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { createServer as tcp } from "node:net";
@@ -55,7 +56,8 @@ const PROGRAM = arg("--program") ?? process.env.VAULT_NODE_SO ?? join(repoRoot, 
 const DIST = arg("--dist") ?? join(webRoot, "dist");
 const WASM_DIR = arg("--wasm") ?? join(webRoot, "src/wasm");
 const SHOTS = arg("--shots");
-const TIMEOUT_MS = Number(arg("--timeout-ms") ?? process.env.DEMO_FLOW_TIMEOUT_MS ?? 120_000);
+const TIMEOUT_MS = Number(arg("--timeout-ms") ?? process.env.DEMO_FLOW_TIMEOUT_MS ?? 300_000);
+if (!Number.isFinite(TIMEOUT_MS) || TIMEOUT_MS <= 0) throw new Error("Invalid --timeout-ms");
 const SWAP_AMOUNT_SOL = arg("--swap-sol") ?? process.env.DEMO_FLOW_SWAP_SOL ?? "0.005";
 const SHIELD_AMOUNT_SOL = arg("--shield-sol") ?? process.env.DEMO_FLOW_SHIELD_SOL ?? "0.012";
 const PASS = "correct horse battery";
@@ -84,65 +86,6 @@ async function pickPorts(count) {
   }
 }
 
-async function fetchJson(url, init) {
-  const res = await fetch(url, { cache: "no-store", signal: AbortSignal.timeout(25_000), ...init });
-  const text = await res.text();
-  let parsed;
-  try {
-    parsed = JSON.parse(text);
-  } catch {
-    throw new Error(`${url}: HTTP ${res.status} non-JSON body: ${text.slice(0, 240)}`);
-  }
-  if (!res.ok || parsed.error) {
-    const err = typeof parsed.error === "string" ? parsed.error : parsed.error?.message ?? `HTTP ${res.status}`;
-    throw new Error(`${url}: ${err}`);
-  }
-  return parsed.ok ?? parsed.result ?? parsed;
-}
-
-/** Extract `[relays]` fields from either JSON `/network` or TOML/JSON `/manifest`. */
-function parseRelaysFromManifest(raw) {
-  if (raw && typeof raw === "object") {
-    const r = raw.relays;
-    if (r && typeof r === "object" && r.first && r.second && r.door) {
-      return {
-        firstSeat: Number(r.first.seat),
-        firstAddr: String(r.first.addr ?? ""),
-        secondSeat: Number(r.second.seat),
-        secondAddr: String(r.second.addr ?? ""),
-        doorAddr: String(r.door.addr ?? ""),
-      };
-    }
-    if (typeof raw.manifest_toml === "string") return parseRelaysFromToml(raw.manifest_toml);
-    if (typeof raw.toml === "string") return parseRelaysFromToml(raw.toml);
-  }
-  if (typeof raw === "string") return parseRelaysFromToml(raw);
-  return null;
-}
-
-function parseRelaysFromToml(tomlText) {
-  const section = name => {
-    const m = tomlText.match(new RegExp(`^\\[${name.replace(".", "\\.")}\\][^\\[]*`, "m"));
-    return m ? m[0] : null;
-  };
-  const field = (block, key) => {
-    if (!block) return null;
-    const m = block.match(new RegExp(`^${key}\\s*=\\s*"?([^"\\r\\n]+)"?`, "m"));
-    return m ? m[1].trim() : null;
-  };
-  const first = section("relays.first");
-  const second = section("relays.second");
-  const door = section("relays.door");
-  if (!first || !second || !door) return null;
-  return {
-    firstSeat: Number(field(first, "seat")),
-    firstAddr: field(first, "addr") ?? "",
-    secondSeat: Number(field(second, "seat")),
-    secondAddr: field(second, "addr") ?? "",
-    doorAddr: field(door, "addr") ?? "",
-  };
-}
-
 /** Verify all proof-settled capability invariants on `/network`, `/manifest`, `/status`, `/state`, `/ggm/ticket`, `/play/node`, and optional onion gateway. */
 async function verifyNetworkInvariants({ stageUrl, nodeUrl, onionUrl }) {
   const net = await fetchJson(`${nodeUrl}/network`);
@@ -154,27 +97,27 @@ async function verifyNetworkInvariants({ stageUrl, nodeUrl, onionUrl }) {
     assert.match(String(net.flow[k] ?? ""), /^[1-9][0-9]*$/, `flow.${k} must be a positive integer string`);
   }
   assert.match(String(net.tickets ?? ""), /^[0-9a-f]{64}$/, `GET ${nodeUrl}/network must advertise a 32-byte GGM ticket slab digest (got ${JSON.stringify(net.tickets)})`);
-  if (net.trampoline !== undefined && net.trampoline !== null) {
+  {
     assert.match(String(net.trampoline), /^[0-9a-f]{64}$/, "trampoline must be a 32-byte hex program ID");
   }
   step(`/network verified: settledBy=proof, notes=true, flow.epochKey=${net.flow.epochKey.slice(0, 24)}…, tickets=${net.tickets.slice(0, 16)}…`);
 
-  // Verify 2 seat-vouched HORNET relays (on /network or canonical /manifest, plus live onion-gateway /relays if given)
-  let relays = parseRelaysFromManifest(net);
-  if (!relays) {
-    const manifestRes = await fetch(`${nodeUrl}/manifest`, { cache: "no-store", signal: AbortSignal.timeout(20_000) });
-    if (manifestRes.ok) {
-      const text = await manifestRes.text();
-      let maybeJson;
-      try { maybeJson = JSON.parse(text); } catch { maybeJson = null; }
-      relays = parseRelaysFromManifest(maybeJson ? (maybeJson.ok ?? maybeJson) : text);
-    }
+  // A public manifest filters private relay addresses. Check the local
+  // gateway separately and pin both responses to the same network.
+  const manifest = await fetchJson(nodeUrl + "/manifest");
+  assert.equal(manifest.vault_address_hex, net.vault, "wrong manifest vault");
+  assert.equal(manifest.execution?.mode, "l1-zk-proof");
+  assert.equal(manifest.trampoline_program_id_hex, net.trampoline);
+  for (const field of ["stake", "decider", "batch_circuit", "escape_circuit", "epoch_key_hash"]) {
+    const bytes = manifest.custody?.[field];
+    assert.ok(Array.isArray(bytes) && bytes.length === 32 && bytes.some(Boolean), "invalid custody." + field);
   }
-  if (!ALLOW_NO_RELAYS) {
-    assert.ok(relays, `expected 2 HORNET relays advertised on ${nodeUrl}/network or ${nodeUrl}/manifest`);
-    assert.ok(relays.firstAddr && relays.secondAddr && relays.doorAddr, `incomplete relay addresses: ${JSON.stringify(relays)}`);
-    assert.notEqual(relays.firstSeat, relays.secondSeat, `HORNET relays must be vouched by two distinct seats (both seat ${relays.firstSeat})`);
-    step(`relays verified: first=seat ${relays.firstSeat} (${relays.firstAddr}), second=seat ${relays.secondSeat} (${relays.secondAddr}) -> door ${relays.doorAddr}`);
+  const relays = manifest.relays;
+  if (!ALLOW_NO_RELAYS) assert.ok(relays || onionUrl, "supply the local onion gateway for private relays");
+  if (relays) {
+    assert.ok(relays.first?.addr && relays.second?.addr && relays.door?.addr, "incomplete relay addresses");
+    assert.ok(Number.isInteger(relays.first.seat) && Number.isInteger(relays.second.seat)
+      && relays.first.seat !== relays.second.seat, "relays must be vouched by distinct seats");
   }
 
   if (onionUrl) {
@@ -183,20 +126,20 @@ async function verifyNetworkInvariants({ stageUrl, nodeUrl, onionUrl }) {
     const viaOnion = await fetchJson(`${onionUrl}/network`);
     assert.equal(viaOnion.vault, net.vault, "onion gateway /network vault must match direct node");
     assert.equal(viaOnion.anchor, net.anchor, "onion gateway /network anchor must match direct node");
+    const quote = await fetchJson(onionUrl + "/quote", {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ sell: false, amount: "1000000" }),
+    });
+    assert.ok(BigInt(quote.pays) > 0n, "gateway quote did not reach a funded pool");
     step(`onion gateway verified over 2 HORNET relays (${onionUrl})`);
   }
 
   // Verify unified /play/node parity if staged front mounts /play
-  if (stageUrl && nodeUrl === `${stageUrl}/node`) {
-    const playRes = await fetch(`${stageUrl}/play/node/network`, { cache: "no-store", signal: AbortSignal.timeout(15_000) }).catch(() => null);
-    if (playRes?.ok) {
-      const playBody = await playRes.json();
-      const playNet = playBody.ok ?? playBody;
-      assert.equal(playNet.settledBy, "proof", "/play/node must be proof-settled (no legacy committee playground split)");
-      assert.equal(playNet.vault, net.vault, "/play/node and /node must share the exact same vault");
-      assert.equal(playNet.anchor, net.anchor, "/play/node and /node must share the exact same committee anchor");
-      step("unified /play/node parity verified (identical proof-settled vault & anchor as /node)");
-    }
+  if (!LOCALNET && stageUrl && nodeUrl === `${stageUrl}/node`) {
+    const playNet = await fetchJson(stageUrl + "/play/node/network");
+    assert.equal(playNet.settledBy, "proof");
+    assert.equal(playNet.vault, net.vault, "different Playground vault");
+    assert.equal(playNet.anchor, net.anchor, "different Playground committee");
+    step("unified /play/node parity verified");
   }
 
   const status = await fetchJson(`${nodeUrl}/status`);
@@ -207,11 +150,7 @@ async function verifyNetworkInvariants({ stageUrl, nodeUrl, onionUrl }) {
   assert.ok(state.of && state.of.account, "GET /state must expose live DRGPOOL5 shielded account (`of`)");
   assert.ok(state.pool && BigInt(state.pool.lamports) > 0n && BigInt(state.pool.tokens) > 0n, "GET /state must expose funded pool reserves");
 
-  // Verify single-use GGM ticket issuance endpoint is live
-  const ticket = await fetchJson(`${nodeUrl}/ggm/ticket`);
-  assert.ok(ticket.slab && Array.isArray(ticket.columns) && ticket.columns.length > 0, "GET /ggm/ticket must issue a valid GGM ticket with committee columns");
-  step(`/status, /state (pool=${state.pool.lamports} lamports, ${state.pool.tokens} tokens), and /ggm/ticket (ticket #${ticket.ticket}) live`);
-
+  // Issuance consumes a ticket. Observe the browser's request below.
   return { net, status, state };
 }
 
@@ -234,13 +173,16 @@ const tmp = await mkdtemp(join(tmpdir(), "solana2-demo-flow-"));
 const openHandles = [];
 let localnetDir = null;
 let localnetUp = false;
-let viteServer = null;
+let viteServer = null, localGateway;
 
 try {
   let stageUrl = (arg("--stage-url") ?? process.env.STAGE_URL ?? "").replace(/\/+$/, "");
   let nodeUrl = (arg("--node-url") ?? process.env.NODE_URL ?? "").replace(/\/+$/, "");
-  const onionUrl = (arg("--onion-url") ?? process.env.ONION_URL ?? "").replace(/\/+$/, "") || undefined;
+  let onionUrl = (arg("--onion-url") ?? process.env.ONION_URL ?? "").replace(/\/+$/, "") || undefined;
 
+  if (!LOCALNET && stageUrl && nodeUrl && nodeUrl !== stageUrl + "/node") {
+    throw new Error("The staged node must be the front's /node mount");
+  }
   const extensionDir = (await buildExtension(join(tmp, "ext"), WASM_DIR)).chrome;
   step(`built unpacked wallet-ext Chrome extension at ${extensionDir}`);
 
@@ -252,6 +194,7 @@ try {
       "keygen",
       "--out-dir", localnetDir,
       "--execution", "l1-proof",
+      "--credentials", "--credentials-faucet", "http://127.0.0.1:" + (basePort + 88),
       "--producers", "30,25,20,15,10",
       "--seats", "16",
       "--slot-orders",
@@ -267,36 +210,40 @@ try {
       stdio: ["ignore", "pipe", "pipe"],
       timeout: 240_000,
     });
+    const seed = JSON.parse(execFileSync(BIN, ["seed-demo", "--dir", localnetDir, "--payer-key", join(localnetDir, "keys/payer.key")],
+      { encoding: "utf8", stdio: ["ignore", "pipe", "inherit"], timeout: 360_000 }));
+    assert.ok(seed.flow_maker.maker_side === "sell_tusd" && seed.flow_maker.window_len > 0, "missing crossing tUSD maker");
     const manifest = await readFile(join(localnetDir, "network.toml"), "utf8");
     const lcMatch = manifest.match(/^light_client_url = "(.*)"/m);
     assert.ok(lcMatch, "localnet network.toml must define light_client_url");
     nodeUrl = lcMatch[1].replace(/\/+$/, "");
-    await until("first localnet batch", async () => {
-      const s = await fetchJson(`${nodeUrl}/state`).catch(() => null);
-      return s && s.batches !== "0";
-    });
+    nodeUrl = await readyNode("", nodeUrl, TIMEOUT_MS, true);
+    const proxy = localProxy(nodeUrl, basePort + 88);
+    if (!onionUrl && !ALLOW_NO_RELAYS) {
+      const bind = "127.0.0.1:" + (basePort + 89);
+      localGateway = spawn(BIN, ["onion-gateway", "--network", join(localnetDir, "network.toml"), "--bind-addr", bind], { stdio: "inherit" });
+      onionUrl = "http://" + bind;
+      await readyNode("", onionUrl, TIMEOUT_MS);
+    }
     viteServer = await preview({
       root: webRoot,
       configFile: join(webRoot, "vite.config.ts"),
       logLevel: "error",
       build: { outDir: DIST },
-      preview: { port: 0, strictPort: false },
+      preview: { host: "127.0.0.1", port: 0, strictPort: false, proxy },
     });
     stageUrl = `http://127.0.0.1:${viteServer.httpServer.address().port}`;
+    nodeUrl = stageUrl + "/node";
     step(`localnet proof-settled cluster + preview SPA ready at ${stageUrl} (node ${nodeUrl})`);
   } else {
-    if (!nodeUrl) {
-      // Auto-detect whether STAGE_URL serves /node/network (`solana-squared front`) or /network directly
-      const frontProbe = await fetch(`${stageUrl}/node/network`, { cache: "no-store", signal: AbortSignal.timeout(10_000) }).catch(() => null);
-      nodeUrl = frontProbe?.ok ? `${stageUrl}/node` : stageUrl;
-    }
+    nodeUrl = await readyNode(stageUrl, nodeUrl, TIMEOUT_MS, true);
     if (!stageUrl) {
       viteServer = await preview({
         root: webRoot,
         configFile: join(webRoot, "vite.config.ts"),
         logLevel: "error",
         build: { outDir: DIST },
-        preview: { port: 0, strictPort: false },
+        preview: { host: "127.0.0.1", port: 0, strictPort: false },
       });
       stageUrl = `http://127.0.0.1:${viteServer.httpServer.address().port}`;
     }
@@ -304,7 +251,7 @@ try {
 
   // --- Phase 1: Proof-settled capability & invariant gate ---
   const { net } = await verifyNetworkInvariants({ stageUrl, nodeUrl, onionUrl });
-  const walletNodeUrl = onionUrl ?? nodeUrl;
+  const walletNodeUrl = nodeUrl;
 
   // --- Phase 2: Real headless Chromium + unpacked wallet-ext extension ---
   const context = await chromium.launchPersistentContext(join(tmp, "chrome-profile"), {
@@ -377,16 +324,15 @@ try {
       for (let i = popupPages.length - 1; i >= 0; i--) {
         const p = popupPages[i];
         if (p.isClosed()) { popupPages.splice(i, 1); continue; }
-        const h1 = await p.locator("h1").first().innerText().catch(() => "");
+        if (!p.url().startsWith("chrome-extension:") || !p.url().includes("request=")) continue;
+        const h1 = await p.locator("h1").first().innerText({ timeout: 500 }).catch(() => "");
         if (!h1) continue;
+        const approve = p.getByRole("button", { name: /^(Allow|Approve)$/ });
+        if (!await approve.isVisible().catch(() => false)) continue;
         popupPages.splice(i, 1);
         const body = await p.locator("main").innerText().catch(() => "");
         seenPopups.push({ title: h1, body });
-        if (/Allow a site to ask|Connect/.test(h1)) {
-          await p.getByRole("button", { name: "Allow", exact: true }).click().catch(() => {});
-        } else if (await p.getByRole("button", { name: "Approve", exact: true }).count().catch(() => 0)) {
-          await p.getByRole("button", { name: "Approve", exact: true }).click().catch(() => {});
-        }
+        await approve.click().catch(e => { if (!p.isClosed()) throw e; });
       }
       if (!done) await new Promise(r => setTimeout(r, 120));
     }
@@ -414,56 +360,33 @@ try {
   await extPage.locator("input[name=node]").fill(walletNodeUrl);
   await extPage.getByRole("button", { name: "Connect" }).click();
   await answerPopup("Pin this network", "Pin it");
-  await extPage.getByText("Pinned.").waitFor();
+  await extPage.getByRole("heading", { level: 2, name: net.name, exact: true }).waitFor();
+  await extPage.getByText("Another node", { exact: true }).waitFor();
   step(`wallet-ext vault created and pinned to ${walletNodeUrl}`);
 
   // --- Phase 3: Open Markets SPA, verify live FlowCurveInstrument & connect extension ---
   const page = await context.newPage();
   attachErrorListeners("app", page);
 
-  const wireObserved = { swapBodies: [], sealedEnvelopeBodies: [], ticketRequests: 0 };
-  page.on("request", req => {
-    const u = req.url();
-    if (req.method() === "GET" && u.includes("/ggm/ticket")) wireObserved.ticketRequests += 1;
-    if (req.method() === "POST" && u.endsWith("/swap")) {
-      try { wireObserved.swapBodies.push(JSON.parse(req.postData() ?? "{}")); } catch {}
-    }
-    if (req.method() === "POST" && u.endsWith("/submit")) {
-      try {
-        const body = JSON.parse(req.postData() ?? "{}");
-        if (body.kind === "sealed_gg_envelope") wireObserved.sealedEnvelopeBodies.push(body);
-      } catch {}
-    }
-  });
-  // Extension background worker sends POST /swap directly from extension origin; monitor service worker / context too
+  const wireObserved = { sealedEnvelopeBodies: [], ticketRequests: 0 };
   context.on("request", req => {
-    const u = req.url();
-    if (req.method() === "GET" && u.includes("/ggm/ticket")) wireObserved.ticketRequests += 1;
-    if (req.method() === "POST" && u.endsWith("/swap")) {
-      try { wireObserved.swapBodies.push(JSON.parse(req.postData() ?? "{}")); } catch {}
-    }
-    if (req.method() === "POST" && u.endsWith("/submit")) {
-      try {
-        const body = JSON.parse(req.postData() ?? "{}");
-        if (body.kind === "sealed_gg_envelope") wireObserved.sealedEnvelopeBodies.push(body);
-      } catch {}
+    if (req.method() === "GET" && req.url().split("?")[0] === nodeUrl + "/ggm/ticket") wireObserved.ticketRequests++;
+    if (req.method() === "POST" && req.url() === nodeUrl + "/submit") {
+      const body = req.postDataJSON();
+      if (body?.kind === "sealed_gg_envelope") wireObserved.sealedEnvelopeBodies.push(body);
     }
   });
 
   await page.goto(`${stageUrl}/#/`);
   await page.getByRole("heading", { level: 1, name: net.name, exact: true }).waitFor();
-  await page.goto(`${stageUrl}/#/network/vault`);
-  await page.getByText("A proof of each batch, which the vault checks").waitFor();
+  await page.getByText(/checks a proof of each batch/).first().waitFor();
 
   // Opening a one-time account also requests public test funds from the faucet.
   if (net.oneTime) {
     await page.goto(`${stageUrl}/#/you`);
     await approveAllWhile((async () => {
       await page.getByRole("button", { name: "Connect the extension", exact: true }).click();
-      await until("public account funded", async () => {
-        const text = await page.locator("main .balance").first().innerText().catch(() => "");
-        return parseFloat(text.replaceAll(",", "")) >= Number(SHIELD_AMOUNT_SOL) + 0.000005;
-      });
+      await fundedAccount(page, net, Number(SHIELD_AMOUNT_SOL) + 0.000005, TIMEOUT_MS);
     })());
   } else {
     await page.goto(`${stageUrl}/#/you/notes`);
@@ -491,7 +414,7 @@ try {
   await flowPanel.getByText("Total to send", {exact:false}).waitFor();
   const submitFlowBtn = flowPanel.getByRole("button", { name: "Submit private order", exact: true });
   await submitFlowBtn.waitFor();
-  assert.equal(await submitFlowBtn.isDisabled(), false, "The selected split must be executable");
+  await until("executable order split", () => submitFlowBtn.isEnabled());
   if (SHOTS) await page.screenshot({ path: join(SHOTS, "01-flow-curve-ready.png"), fullPage: true });
   step("Verified a live pool, interactive order limits and an executable split");
 
@@ -504,28 +427,17 @@ try {
     await cashCard.getByLabel("Amount").fill(SHIELD_AMOUNT_SOL);
     const shieldBtn = cashCard.getByRole("button", { name: "Add to your private balance", exact: true });
     await approveAllWhile((async () => {
-      await shieldBtn.click();
-      const goBox = cashCard.locator(".go", { has: page.getByRole("button", { name: "Add to your private balance", exact: true }) });
-      const out = goBox.locator(".outcome");
-      const text = await until("shield into DRGPOOL5 note", async () => {
-        const is = await out.getAttribute("data-is");
-        return is === "done" || is === "failed" ? out.innerText() : undefined;
-      });
-      assert.doesNotMatch(text, /error|failed|refused/i, `shield failed: ${text}`);
+      const result = await runAction(shieldBtn, TIMEOUT_MS);
+      assert.equal(result.is, "done", "shield failed: " + result.text);
     })());
     step(`funded public account & shielded ${SHIELD_AMOUNT_SOL} SOL into DRGPOOL5 private note`);
   } else {
     await cashCard.getByRole("button", { name: "Receive", exact: true }).click();
     const getTestBtn = cashCard.getByRole("button", { name: "Get test notes", exact: true });
     await approveAllWhile((async () => {
-      await getTestBtn.click();
-      const goBox = cashCard.locator(".go", { has: page.getByRole("button", { name: "Get test notes", exact: true }) });
-      const out = goBox.locator(".outcome");
-      const text = await until("faucet test notes", async () => {
-        const is = await out.getAttribute("data-is");
-        return is === "done" || is === "failed" ? out.innerText() : undefined;
-      });
-      assert.match(text, /Two notes were paid/i);
+      const result = await runAction(getTestBtn, TIMEOUT_MS);
+      assert.equal(result.is, "done", result.text);
+      assert.match(result.text, /Two notes were paid/i);
     })());
     step("funded shielded notes via faucet");
   }
@@ -534,7 +446,7 @@ try {
   await until("live shielded note in wallet", async () => {
     const showBtn = page.getByRole("button", { name: "Show my notes", exact: true });
     if (await showBtn.isVisible().catch(() => false)) {
-      await approveAllWhile(showBtn.click().then(() => new Promise(r => setTimeout(r, 800))));
+      await approveAllWhile(showBtn.click().then(() => showBtn.waitFor({ state: "hidden" })));
     }
     const items = await page.getByRole("region", { name: "Your notes", exact: true }).locator("li:not([data-spent]) strong").allInnerTexts().catch(() => []);
     return items.length > 0 && items;
@@ -545,6 +457,7 @@ try {
   const beforeSwap = await fetchJson(`${nodeUrl}/state`);
   await openLimits();
   await tool.getByLabel("Amount to split").fill(SWAP_AMOUNT_SOL);
+  const swapResponse = observeSwap(context, nodeUrl);
   const swapStart = Date.now();
   const { outcome: swapOutcomeText } = await approveAllWhile((async () => {
     await submitFlowBtn.click();
@@ -553,22 +466,11 @@ try {
     await receipt.or(failed).first().waitFor();
     if (await failed.count()) throw new Error(await failed.innerText());
     const text = await receipt.innerText();
-    assert.doesNotMatch(text, /Unconfirmed/i);
+    assert.doesNotMatch(text, /Unconfirmed|waiting for a clearing|expired/i);
     return text;
   })(), /Submit a shielded flow order/i);
 
-  const afterSwap = await fetchJson(`${nodeUrl}/state`);
-  const spentAdvanced = (afterSwap.of?.spent?.length ?? 0) > (beforeSwap.of?.spent?.length ?? 0);
-  const windowAdvanced = (afterSwap.window?.length ?? 0) > (beforeSwap.window?.length ?? 0);
-  const poolChanged = BigInt(afterSwap.pool.lamports) !== BigInt(beforeSwap.pool.lamports);
-  assert.ok(
-    spentAdvanced || windowAdvanced || poolChanged,
-    `expected node /state to record confidential FlowCurve swap (spentAdvanced=${spentAdvanced}, windowAdvanced=${windowAdvanced}, poolChanged=${poolChanged})`,
-  );
-  if (wireObserved.swapBodies.length > 0) {
-    const pkt = wireObserved.swapBodies.at(-1);
-    assert.ok(pkt.flowCiphertext && pkt.spend && pkt.epochKey && pkt.keeperCap, "POST /swap payload must contain flowCiphertext, spend proof, epochKey, and keeperCap");
-  }
+  await checkClearing(await swapResponse(), nodeUrl, beforeSwap, net.flow.epochKey, TIMEOUT_MS);
   if (SHOTS) await page.screenshot({ path: join(SHOTS, "02-after-flow-swap.png"), fullPage: true });
   step(`confidential FlowCurveOrder proved in browser & accepted in ${((Date.now() - swapStart) / 1000).toFixed(1)} s: ${swapOutcomeText.replace(/\s+/g, " ").trim()}`);
 
@@ -580,18 +482,11 @@ try {
     await takePanel.waitFor();
     await takePanel.getByLabel(/Name|Another name/).fill(demoHandle);
     const takeBtn = takePanel.getByRole("button", { name: "Take it", exact: true });
-    const nameGo = takePanel.locator(".go", { has: page.getByRole("button", { name: "Take it", exact: true }) });
-    const nameOut = nameGo.locator(".outcome");
     const envStart = Date.now();
 
     await approveAllWhile((async () => {
-      await takeBtn.click();
-      const text = await until("GGM sealed envelope @name settlement", async () => {
-        const is = await nameOut.getAttribute("data-is");
-        return is === "done" || is === "failed" ? nameOut.innerText() : undefined;
-      });
-      assert.equal(await nameOut.getAttribute("data-is"), "done", `sealed envelope @name failed: ${text}`);
-      return text;
+      const result = await runAction(takeBtn, TIMEOUT_MS);
+      assert.equal(result.is, "done", "sealed name failed: " + result.text);
     })(), /Take a name/i);
 
     assert.ok(wireObserved.ticketRequests > 0, "expected browser/wallet to fetch GET /ggm/ticket for single-use GGM envelope");
@@ -605,7 +500,7 @@ try {
   }
 
   assert.deepEqual(consoleErrors, [], `unexpected browser/extension console errors:\n${consoleErrors.join("\n")}`);
-  console.log("Proof-settled FlowCurve swap, GGM sealed envelope, HORNET relays & wallet-ext browser gate: ok");
+  console.log("Flow order settled on L1", { envelope: !SKIP_ENVELOPE, onionGateway: Boolean(onionUrl) });
 } catch (err) {
   for (const [idx, p] of openHandles.flatMap(c => c.pages()).entries()) {
     const url = p.url();
@@ -621,6 +516,7 @@ try {
     Promise.allSettled([...openHandles.map(c => c.close()), viteServer?.close()]),
     new Promise(r => setTimeout(r, 5_000)),
   ]);
+  localGateway?.kill();
   if (localnetUp && BIN && localnetDir) {
     try {
       execFileSync(BIN, ["localnet", "down", "--dir", localnetDir], { stdio: "ignore", timeout: 30_000 });

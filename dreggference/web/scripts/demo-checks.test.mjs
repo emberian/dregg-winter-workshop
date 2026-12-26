@@ -1,0 +1,65 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+import assert from "node:assert/strict";
+import { EventEmitter, once } from "node:events";
+import { createServer } from "node:http";
+import test from "node:test";
+import { checkClearing, flowEvidence, observeSwap, readyNode } from "./demo-checks.mjs";
+
+const input = "aa".repeat(32), escrow = "bb".repeat(32);
+const receipt = { money: "cc".repeat(32), goods: "dd".repeat(32) };
+const packet = {
+  flowCiphertext: "01", keeperCap: "02", flowAdmit: "03", epochKey: "test",
+  spend: "00".repeat(32) + input + "00".repeat(32) + escrow + "00".repeat(65),
+  payout: { commitment: escrow },
+};
+
+test("a resting order, another key or a missing proof cannot count as a keeper fill", () => {
+  assert.throws(() => flowEvidence(packet, { ...receipt, waits: true }, "test"), /no matching/);
+  assert.throws(() => flowEvidence(packet, receipt, "wrong"), /epoch key/);
+  assert.throws(() => flowEvidence({ ...packet, flowAdmit: "" }, receipt, "test"), /admission/);
+  assert.throws(() => flowEvidence({ ...packet, keeperCap: undefined }, receipt, "test"), /keeper/);
+  assert.throws(() => flowEvidence({ ...packet, payout: {} }, receipt, "test"), /escrow/);
+});
+
+test("owner collection must match the pending escrow and both approved commitments", () => {
+  const order = { ...packet, keeperCap: undefined };
+  const pending = { pendingSelfSettle: true, escrowCm: escrow };
+  const request = { escrowCm: escrow, proof: "01", moneyRecord: { commitment: receipt.money }, goodsRecord: { commitment: receipt.goods } };
+  assert.deepEqual(flowEvidence(order, pending, "test", { request, payout: receipt }), { input, ...receipt });
+  assert.throws(() => flowEvidence(order, pending, "test", { request, payout: { ...receipt, money: "other" } }), /collection/);
+  assert.throws(() => flowEvidence(order, pending, "test", { request: { ...request, escrowCm: "other" }, payout: receipt }), /collection/);
+});
+
+test("only the selected request and a matching settled batch pass the gate", async t => {
+  const before = { batches: "2", pool: { tokens: "1", lamports: "1" }, of: { account: "test", leaves: [], spent: [] } };
+  let state = before, l1 = 1;
+  const server = createServer((req, res) => {
+    const ok = {
+      "/node/network": { vault: "test", settledBy: "proof", flow: { keeper: "sequencer", epochKey: "test" } },
+      "/node/manifest": { custody: {} }, "/node/state": state, "/node/status": { l1_seq: l1 },
+    }[req.url];
+    res.end(JSON.stringify({ ok }));
+  }).listen(0, "127.0.0.1");
+  t.after(() => { server.close(); server.closeAllConnections(); });
+  await once(server, "listening");
+  const site = "http://127.0.0.1:" + server.address().port;
+  const url = await readyNode(site, undefined, 2000, true);
+  assert.equal(url, site + "/node");
+  const context = new EventEmitter();
+  const reply = { ok: () => true, json: async () => ({ ok: receipt }), request: () => ({ postDataJSON: () => packet }) };
+  const capture = observeSwap(context, url);
+  context.emit("response", reply);
+  context.emit("request", { method: () => "POST", url: () => site + "/swap" });
+  await assert.rejects(capture(), /did not submit/);
+  const next = observeSwap(context, url);
+  context.emit("request", { method: () => "POST", url: () => url + "/swap", response: () => reply });
+  assert.equal(await next(), reply);
+  const check = () => checkClearing(reply, url, before, "test", 100);
+  state = { batches: "3", of: { spent: [input], leaves: [receipt.money, "other"] }, cleared: { seq: "2", amount: "1", filled: 2 } };
+  await assert.rejects(check(), /nullifier/);
+  state.of.leaves.push(receipt.goods);
+  await assert.rejects(check(), /L1 to settle/);
+  l1 = 3;
+  await check();
+  await assert.rejects(checkClearing(reply, url, state, "test", 100), /replayed/);
+});
