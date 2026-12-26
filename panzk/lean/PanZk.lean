@@ -511,6 +511,7 @@ import PanZk.Bushel.PqQuorumWalletBook
 import PanZk.Bushel.PqQuorumWalletMove
 import PanZk.Bushel.SilentPreOnboarding
 import PanZk.Bushel.AnonymousGuardianRecovery
+import PanZk.Bushel.AnonymousGuardianTurns
 import PanZk.Zkvm.MlDsaBook.Program
 import PanZk.Zkvm.MlDsaBook.Rules
 import PanZk.Zkvm.MlDsaBook.Sponge
