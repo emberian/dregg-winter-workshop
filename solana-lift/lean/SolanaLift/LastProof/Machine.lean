@@ -1,6 +1,8 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import SolanaLift.LastProof.Placed
 import SolanaLift.LastProof.Sim
+import SolanaLift.LastProof.StepsQueries
+import SolanaLift.LastProof.Contracts
 import SolanaLift.Asm.Back
 
 /-!
@@ -10,8 +12,8 @@ import SolanaLift.Asm.Back
 and verifier read back from the bytes it wrote the program it was given. `verifier_accepts`: where Solana's machine (trjitt's
 `runFuel` under the handler of the program's system calls), started at the program's first instruction with the stack's first frame and
 a memory laid out as sBPF v3 lays it out, ends with success, the facts of the steps over the values hold of the memory it started from,
-wherever those steps found known what they read. Its premise is the contracts of the steps (`StepOk`), which other files prove; that the
-memory follows the values is `sim`.
+wherever those steps found known what they read. `verifier_step_ok` derives the contracts of all of the generated calls, including
+the per-round query functions. The memory follows the values by `sim`.
 
 The way there: `Is.accepts_exec` turns the run into an `Exec` of the main function, which `main_facts` takes with the placement of the
 steps (`mainSteps_placed`) and the machine's context (`ctx_of_vm`). It asks of the program that every instruction is one the semantics
@@ -168,14 +170,40 @@ theorem ctx_of_vm {vm : VmState} {s : St} (R : VRel vm s) (h1 : 0x200000000 ≤ 
   simp only [memOf, e] at r
   rcases r with r | r | r | r <;> omega
 
+/-- Resolve the field, hash, path, power and merge callees at their actual
+indices in the verifier's fixed function table. -/
+theorem verifier_query_functions (p : Plan) (cap : ByteArray) : Query.Functions (verifier p cap).functions := by
+  have h := verifier_tail p cap false
+  generalize (verifier p cap false).functions = fs at h ⊢
+  refine ⟨⟨tail_fixed h (k := 0) (by decide),tail_fixed h (k := 18) (by decide),
+      tail_fixed h (k := 1) (by decide),tail_fixed h (k := 2) (by decide)⟩,
+    tail_fixed h (k := 3) (by decide),tail_fixed h (k := 4) (by decide),
+    tail_fixed h (k := 5) (by decide),tail_fixed h (k := 8) (by decide),
+    tail_fixed h (k := 11) (by decide),tail_fixed h (k := 13) (by decide),
+    tail_fixed h (k := 17) (by decide),tail_fixed h (k := 20) (by decide)⟩
+
+/-- All placed query calls satisfy their contracts in the generated program.
+This applies to the one-call verifier and to every partitioned verifier. -/
+theorem verifier_queries (p : Plan) (cap : ByteArray) :
+    QueryContracts (envOf p cap false) (verifier p cap).functions :=
+  stepOk_queries _ (verifier_query_functions p cap)
+
+/-- Every non-part step has its contract for the functions emitted by this
+verifier, including all placed queries. -/
+theorem verifier_step_ok (p : Plan) (cap : ByteArray) :
+    ∀ st, st.isPart = false → StepOk (envOf p cap false) (verifier p cap).functions st := by
+  exact verifier_contracts p cap (verifier_queries p cap)
+
+#assert_std_axioms SolanaLift.LastProof.verifier_query_functions SolanaLift.LastProof.verifier_queries
+  SolanaLift.LastProof.verifier_step_ok
+
 set_option linter.constructorNameAsVariable false in
 /-- **A run of the ELF of a check in one call that ends with success leaves the facts of the steps over the values true of the memory it
 started from**, wherever those steps found known what they read. The ELF is `out`, the bytes `assemble` wrote for `verifier p cap`; the
 machine is trjitt's, under the handler of the program's system calls, started at its first instruction with no frames, in a state `s`
-of a memory laid out as sBPF v3 lays it out (`VRel`), with the stack's first frame. The premise is the steps' contracts. -/
+of a memory laid out as sBPF v3 lays it out (`VRel`), with the stack's first frame. The known-read obligation remains explicit. -/
 theorem verifier_accepts (p : Plan) (cap : ByteArray) (h1 : OneCall p cap = true) {out : Assembled}
     (ha : assemble (verifier p cap).functions (verifier p cap).data = .ok out)
-    (K : ∀ st, st.isPart = false → StepOk (envOf p cap false) (verifier p cap).functions st)
     {vm v : VmState} {s : St} (R : VRel vm s) (hpc : vm.pc = 0) (hfr : vm.frames = #[])
     (hfp1 : 0x200000000 ≤ (vm.getReg fp).toNat) (hfp2 : (vm.getReg fp).toNat ≤ 0x200000000 + 4096 * 64)
     {k : Nat} (h : runFuel out.prog (Refine.asmHandler (.ofProgram out.prog)) k vm = .halt .ok v)
@@ -183,6 +211,7 @@ theorem verifier_accepts (p : Plan) (cap : ByteArray) (h1 : OneCall p cap = true
     (runV (envOf p cap false) s.mem.byte (mainSteps p cap false) (initV s.mem.byte)).facts := by
   have hc : (built p cap false).2.cuts.isEmpty = true := by
     simp only [OneCall, Bool.and_eq_true] at h1; exact h1.1.1
+  have K := verifier_step_ok p cap
   have C := verifier_checked p cap h1
   have hok' : (verifier p cap).functions.all Code.ok = true :=
     List.all_eq_true.mpr fun c hc => by

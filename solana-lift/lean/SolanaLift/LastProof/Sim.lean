@@ -1030,13 +1030,16 @@ theorem sim_queries {E : Env} {I M M' : Bytes} {σ : VSt} (f i cap at_ final : N
   have nd : QueriesNeed E.p i cap at_ final w second I σ := ok.2
   have h' : QueriesPre E.p i cap at_ final w second M → QueriesPost E.p i cap at_ final w second M M' := h
   generalize E.p = p at h' nd ⊢
-  obtain ⟨ht1, ht, hD1, hD, hap, hmine, htab, hfin, hat, hcap, hpool, hat2, hcap2, hpool2, hroots, hsec, hk26, hcm, hsecI⟩ := nd
+  obtain ⟨ht1, ht, hD1, hD, hap, hmine, htab, hfin, hat, hcap, hpool, hat2, hcap2, hpool2, hroots, hsec, shape⟩ := nd
+  have hk26 := shape.width
+  have hcm := shape.depth
+  have hsecI := shape.fixed
   have pre : QueriesPre p i cap at_ final w second M := ⟨ht1, ht, hD1, hD, hap, hmine,
-    fun b hb => ⟨(R.has (htab b hb).1).2.2.1, (R.has (htab b hb).1).1, (htab b hb).2⟩,
-    fun hl j hj => ⟨(R.has (hfin hl j hj).1).2.2.1, (R.has (hfin hl j hj).1).1, (hfin hl j hj).2⟩,
+    fun b hb => ⟨(R.has (htab b hb).1).2.2.1, (R.has (htab b hb).1).2.2.2, (R.has (htab b hb).1).1, (htab b hb).2⟩,
+    fun hl j hj => ⟨(R.has (hfin hl j hj).1).2.2.1, (R.has (hfin hl j hj).1).2.2.2, (R.has (hfin hl j hj).1).1, (hfin hl j hj).2⟩,
     hat, hcap, by rw [R.pool]; exact hpool, hat2, hcap2, by rw [R.pool]; exact hpool2,
     fun j hj => by
-      rw [get64_bytes fun k hk => R.fixed _ (.inl (by rw [adr_toNat_add (by omega)]; omega))]; exact hroots j hj, hsec⟩
+      rw [get64_bytes fun k hk => R.fixed _ (.inl (by rw [adr_toNat_add (by omega)]; omega))]; exact hroots j hj, hsec, shape⟩
   obtain ⟨hnum, hkey, hdig, hmerk, hval, hkeep⟩ := h' pre
   have hfit : ∀ q, q < (p.rounds[i]!).t → rowAt p i at_ q + p.rowBytes i + p.pathBytes i ≤ at_ + 2 ^ 40 :=
     fun q hq => rows_fit p i at_ q ht hk26 hD hq

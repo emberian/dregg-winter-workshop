@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
-import SolanaLift.LastProof.Machine
+import SolanaLift.LastProof.Placed
+import SolanaLift.LastProof.Sim
 import SolanaLift.LastProof.StepsStraight
 import SolanaLift.LastProof.StepsLoops
 import SolanaLift.LastProof.StepsShift
@@ -8,8 +9,8 @@ import SolanaLift.LastProof.StepsShift
 # Contracts of the verifier's steps, for either entry function
 
 `verifier_tail` fixes the function table independently of the number of
-cuts. This leaves just the queries' contract as a premise. The completed
-draws lemma in `StepsQueries` covers a part of that contract.
+cuts. The composition theorem takes the query functions as a group so that
+`stepOk_queries` supplies all of them at once for the generated verifier.
 -/
 
 namespace SolanaLift.LastProof
@@ -19,7 +20,7 @@ open SolanaLift.Asm
 set_option autoImplicit false
 set_option linter.constructorNameAsVariable false
 
-/-- The remaining contract concerns only the rows of an opening round. -/
+/-- The row contract, uniformly over the placed query functions. -/
 def QueryContracts (E : Env) (fs : List Code) : Prop :=
   ∀ f i cap at_ final w second, StepOk E fs (.queries f i cap at_ final w second)
 

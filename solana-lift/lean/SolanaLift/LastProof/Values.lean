@@ -112,7 +112,7 @@ def QueriesNeed (p : Plan) (i cap at_ final : Nat) (w : Places) (second : Option
   input ≤ at_ ∧ input ≤ cap ∧ input ≤ σ.pool ∧ at_ + 2 ^ 40 ≤ 2 ^ 63 ∧ cap + 2 ^ 40 ≤ 2 ^ 63 ∧ σ.pool + 2 ^ 40 ≤ 2 ^ 63 ∧
   (∀ j, j ≤ 27 → (get64 I (adr (8 * j))).toNat < prime) ∧
   (match second with | some f => f.cap + 32 * 2 ^ p.fixed.cap ≤ 0x200000000 | none => True) ∧
-  r.k ≤ 26 ∧ r.cap + r.m ≤ r.D ∧ (∀ f, second = some f → i = 0 ∧ p.fixed.cap + p.fixed.m ≤ r.D)
+  QueryShape p i second
 
 /-- The rows' siblings read together from the pool, `u.1` of them for the prover's tree and `u.2` for the circuit's, and the trees accept. -/
 def MerkleAt (p : Plan) (i cap at_ : Nat) (second : Option Second) (V : Bytes) (u : Nat × Nat) : Prop :=

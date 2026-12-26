@@ -90,7 +90,8 @@ def eqPowVal (y : Nat) (P Q : Nat → Ext) (C : Nat → Nat → Ext) (rem nb : N
   (List.range nb).foldl (fun acc j =>
     CommRingOps.mul acc (sumTo (fun m => CommRingOps.mul (C j m) (natToRing ((ys rem) ^ (8 ^ j * m) % prime))) 8)) first
 
-/-- `rootPowerF`: `w^x` for the root `w` of order `2^D`, from the program's table of roots at address `0`, bit by bit. -/
+/-- Product of the selected words at address zero. `rootPowerF_spec`
+identifies the modular power when the root table has been loaded. -/
 def rootPowN (M : Bytes) (D x : Nat) : Nat :=
   (List.range D).foldl (fun acc j => if x.testBit j then acc * (get64 M (adr (8 * (D - j)))).toNat % prime else acc) 1
 
@@ -141,6 +142,16 @@ def rowsOf (p : Plan) (i at_ : Nat) (M : Bytes) (fixed twoTrees : Bool) : List (
 /-- Regions of `(start, bytes)` that do not meet. -/
 def Apart (rs : List (Nat × Nat)) : Prop := rs.Pairwise fun x y => x.1 + x.2 ≤ y.1 ∨ y.1 + y.2 ≤ x.1
 
+/-- Numeric limits of the instructions that consume the rows. The base
+dot product takes groups of four words. The two first-round trees split
+a 64-word row. The last Horner loop starts with its leading coefficient. -/
+structure QueryShape (p : Plan) (i : Nat) (second : Option Second) : Prop where
+  width : (p.rounds[i]!).k ≤ 26
+  depth : (p.rounds[i]!).cap + (p.rounds[i]!).m ≤ (p.rounds[i]!).D
+  fixed : ∀ f, second = some f → i = 0 ∧ p.fixed.cap + p.fixed.m ≤ (p.rounds[i]!).D
+  first : i = 0 → (p.rounds[i]!).k = 6
+  last : i + 1 = p.rounds.length → 2 ≤ 2 ^ p.fin ∧ 2 ^ p.fin < 2 ^ 31
+
 /-- What `queriesF` asks: its rooms in the heap, apart; the table of `eq(α, ·)` and in the last round the last table canonical; the rows,
 the commitment and the siblings read together in the input; the roots of the read-only data words of `F_p`. -/
 def QueriesPre (p : Plan) (i cap at_ final : Nat) (w : Places) (second : Option Second) (M : Bytes) : Prop :=
@@ -148,14 +159,17 @@ def QueriesPre (p : Plan) (i cap at_ final : Nat) (w : Places) (second : Option 
   let mine : List (Nat × Nat) := [(w.values, 24 * r.t), (w.points, 8 * r.t), (w.drawn, 8 * r.t), (w.nodes, 40 * (r.t + 1))] ++
     match second with | some f => [(f.nodes, 40 * (r.t + 1))] | none => []
   1 ≤ r.t ∧ r.t < 255 ∧ 1 ≤ r.D ∧ r.D ≤ 27 ∧ Apart mine ∧ (∀ x ∈ mine, heap + 128 ≤ x.1 ∧ x.1 + x.2 ≤ input) ∧
-  (∀ b, b < 2 ^ r.k → Ok24 (w.table + 24 * b) ∧ canonAt M (w.table + 24 * b) ∧ ∀ x ∈ mine, SepN (w.table + 24 * b) x.1 ∧
+  (∀ b, b < 2 ^ r.k → Ok24 (w.table + 24 * b) ∧ heap + 128 ≤ w.table + 24 * b ∧
+    canonAt M (w.table + 24 * b) ∧ ∀ x ∈ mine, SepN (w.table + 24 * b) x.1 ∧
     (w.table + 24 * b + 24 ≤ x.1 ∨ x.1 + x.2 ≤ w.table + 24 * b)) ∧
-  (i + 1 = p.rounds.length → ∀ j, j < 2 ^ p.fin → Ok24 (final + 24 * j) ∧ canonAt M (final + 24 * j) ∧
+  (i + 1 = p.rounds.length → ∀ j, j < 2 ^ p.fin → Ok24 (final + 24 * j) ∧ heap + 128 ≤ final + 24 * j ∧
+    canonAt M (final + 24 * j) ∧
     ∀ x ∈ mine, final + 24 * j + 24 ≤ x.1 ∨ x.1 + x.2 ≤ final + 24 * j) ∧
   input ≤ at_ ∧ input ≤ cap ∧ input ≤ (get64 M (adr pool)).toNat ∧ at_ + 2 ^ 40 ≤ 2 ^ 63 ∧ cap + 2 ^ 40 ≤ 2 ^ 63 ∧
     (get64 M (adr pool)).toNat + 2 ^ 40 ≤ 2 ^ 63 ∧
   (∀ j, j ≤ 27 → (get64 M (adr (8 * j))).toNat < prime) ∧
-  (match second with | some f => f.cap + 32 * 2 ^ p.fixed.cap ≤ 0x200000000 | none => True)
+  (match second with | some f => f.cap + 32 * 2 ^ p.fixed.cap ≤ 0x200000000 | none => True) ∧
+  QueryShape p i second
 
 /-- **What `queriesF` does.** The rows answer the draws, each draw once and in the order of their places; the transcript stepped once for
 every eight draws; the rows' leaves, by their own siblings and those read together from the pool, are the commitment's nodes
