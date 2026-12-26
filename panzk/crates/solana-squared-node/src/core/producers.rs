@@ -304,6 +304,24 @@ struct Place {
     pair: u32,
 }
 
+/// For a side block, the first height off the held chain, the last block
+/// before any unverified batch, and the most recent sub-window crossing.
+#[derive(Clone, Copy)]
+struct Branch {
+    fork: u64,
+    good: Option<Root>,
+    crossing: Option<Root>,
+}
+
+#[derive(Default)]
+struct Branches {
+    tips: BTreeSet<Root>,
+    paths: BTreeMap<Root, Branch>,
+    // Preserve the order of the former side-map scan for equivocations.
+    signed: BTreeSet<(u64, [u8; 32], Root)>,
+    counts: BTreeMap<u64, usize>,
+}
+
 /// What a node knows of the blocks: the chain it holds, and beside it the others that go on from its last locked block.
 ///
 /// Their proofs are on the disk alone. An epoch without a quorum makes some 20,000 blocks, and a proof has 146 kB.
@@ -325,6 +343,9 @@ pub struct Chain {
     at: BTreeMap<Root, u64>,
     /// The blocks beside it, each after another one here or after one of the chain.
     side: BTreeMap<Root, Block>,
+    branches: Branches,
+    /// At the height that adds a boundary record, the record it adds.
+    crossings: BTreeMap<u64, Record>,
     /// Whether this node checks the batches of blocks, and the blocks whose batch it has not checked yet: it holds no chain with one, but by a lock.
     pub checks: bool,
     doubt: BTreeSet<Root>,
@@ -408,7 +429,7 @@ impl Chain {
         let positions = keys.iter().copied().enumerate().rev().map(|(i, k)| (k, i)).collect();
         let mut c = Chain {
             producers: producers.clone(), instance, epoch, profile, keys, positions, voters: BTreeMap::new(), were: BTreeMap::new(), sights: 0, stakers: BTreeSet::new(), done: 0, certified: BTreeMap::new(), sure: 0, proved: 0,
-            origin: genesis.root(), genesis, first: 0, blocks: vec![], at: BTreeMap::new(), side: BTreeMap::new(), checks: false, doubt: BTreeSet::new(), seen: 0, ends: true, locks: BTreeMap::new(),
+            origin: genesis.root(), genesis, first: 0, blocks: vec![], at: BTreeMap::new(), side: BTreeMap::new(), branches: Branches::default(), crossings: BTreeMap::new(), checks: false, doubt: BTreeSet::new(), seen: 0, ends: true, locks: BTreeMap::new(),
             polka: None, stirred: true, tables: BTreeMap::from([(0, table.clone())]), known: vec![table], clock: None, dir,
         };
         if let Ok(b) = std::fs::read(c.stakes_file()) {
@@ -454,6 +475,7 @@ impl Chain {
             let root = b.header.root();
             std::fs::rename(&at, c.side_file(&root)).map_err(|e| format!("{}: {e}", at.display()))?;
             c.side.insert(root, b.unproved());
+            c.index_side(root);
         }
         c.read_locks()?;
         Ok(c)
@@ -472,6 +494,12 @@ impl Chain {
     }
 
     fn push(&mut self, b: Block) {
+        if let Ok(parent) = self.header_before(b.seq) {
+            if parent.summary.passes(&SSQ, b.slot()) {
+                let record = parent.summary.record(parent.root());
+                self.crossings.insert(b.seq, record);
+            }
+        }
         self.at.insert(b.header.root(), b.seq);
         if self.is_certified(&b) {
             self.sure = self.sure.max(b.seq + 1);
@@ -992,6 +1020,7 @@ impl Chain {
         while self.next_seq() > seq.max(self.first) {
             let b = self.blocks.pop().expect("a block");
             self.at.remove(&b.header.root());
+            self.crossings.remove(&b.seq);
             let _ = std::fs::remove_file(self.file(b.seq));
         }
         self.proved = self.proved.min(self.next_seq());
@@ -1002,10 +1031,13 @@ impl Chain {
         let floor = self.floor();
         let mut order: Vec<(u64, Root)> = self.side.iter().map(|(r, b)| (b.seq, *r)).collect();
         order.sort_unstable();
+        self.branches = Branches::default();
         for (seq, root) in order {
             let parent = self.side[&root].parent;
             let goes_on = seq >= floor && (self.side.contains_key(&parent) || self.at.get(&parent).is_some_and(|s| *s + 1 >= floor) || floor == 0 && parent == self.origin);
-            if !goes_on {
+            if goes_on {
+                self.index_side(root);
+            } else {
                 self.side.remove(&root);
                 let _ = std::fs::remove_file(self.side_file(&root));
             }
@@ -1064,6 +1096,7 @@ impl Chain {
         (self.first, self.seen, self.ends, self.sure, self.proved, self.polka) = (b.seq, b.seq + 1, false, b.seq + 1, b.seq, None);
         self.blocks.clear();
         self.at.clear();
+        self.crossings.clear();
         self.locks.clear();
         self.push(b);
         self.prune();
@@ -1191,6 +1224,7 @@ impl Chain {
         if !empty && self.checks {
             self.doubt.insert(root);
         }
+        self.index_side(root);
         self.stirred = true;
         self.choose(l1_slot)?;
         Ok(if self.at.contains_key(&root) { Verdict::Taken } else { Verdict::Worse })
@@ -1208,7 +1242,11 @@ impl Chain {
         let same = |x: &&Block| (x.slot(), x.producer) == (b.slot(), b.producer) && x.header != b.header;
         // The slots of a chain ascend.
         let i = self.blocks.partition_point(|x| x.slot() < b.slot());
-        self.side.values().find(same).or_else(|| self.blocks.get(i).filter(same))
+        self.branches.signed.range((b.slot(), b.producer, [0; 4])..)
+            .take_while(|(s, k, _)| (*s, *k) == (b.slot(), b.producer))
+            .map(|(_, _, r)| &self.side[r])
+            .find(same)
+            .or_else(|| self.blocks.get(i).filter(same))
     }
 
     /// The blocks whose batch this node has not checked. Before that it holds no chain with one.
@@ -1218,12 +1256,66 @@ impl Chain {
 
     /// The batch of the block with the root `root` is one that the members may vote for.
     pub fn vouch(&mut self, root: &Root) {
-        self.stirred |= self.doubt.remove(root);
+        if self.doubt.remove(root) {
+            self.stirred = true;
+            if self.branches.tips.contains(root) {
+                self.index_path(*root);
+            } else if self.side.contains_key(root) {
+                self.reindex_side();
+            }
+        }
     }
 
     /// How many blocks this node knows for number `seq`.
     pub fn of_number(&self, seq: u64) -> usize {
-        self.side.values().filter(|b| b.seq == seq).count() + usize::from(self.block(seq).is_some())
+        self.branches.counts.get(&seq).copied().unwrap_or(0) + usize::from(self.block(seq).is_some())
+    }
+
+    // Parent summaries precede children, both at insertion and after a reorg.
+    fn index_path(&mut self, root: Root) {
+        let b = &self.side[&root];
+        let parent = self.branches.paths.get(&b.parent);
+        let fork = parent.map_or(b.seq, |p| p.fork);
+        let good = match parent {
+            Some(p) if p.good != Some(b.parent) => p.good,
+            _ if self.doubt.contains(&root) => parent.map(|_| b.parent),
+            _ => Some(root),
+        };
+        let previous = self.place(&b.parent).expect("a side block follows a known header");
+        let crossing = if previous.header.summary.passes(&SSQ, b.slot()) {
+            Some(root)
+        } else {
+            parent.and_then(|p| p.crossing)
+        };
+        self.branches.paths.insert(root, Branch { fork, good, crossing });
+    }
+
+    fn index_side(&mut self, root: Root) {
+        self.index_path(root);
+        let b = &self.side[&root];
+        self.branches.tips.remove(&b.parent);
+        self.branches.tips.insert(root);
+        self.branches.signed.insert((b.slot(), b.producer, root));
+        *self.branches.counts.entry(b.seq).or_default() += 1;
+    }
+
+    fn reindex_side(&mut self) {
+        self.branches = Branches::default();
+        let mut order: Vec<_> = self.side.iter().map(|(r, b)| (b.seq, *r)).collect();
+        order.sort_unstable();
+        for (_, root) in order {
+            self.index_side(root);
+        }
+    }
+
+    // An earlier clock can exclude a suffix. Restart at the last vouched
+    // block and skip only the future suffix, never the eligible prefix.
+    fn candidate(&self, end: &Root, latest: u64) -> Option<Root> {
+        let mut root = self.branches.paths.get(end)?.good?;
+        while self.side.get(&root)?.slot() > latest {
+            root = self.side[&root].parent;
+        }
+        Some(root)
     }
 
     /// From the chain this node holds to the block `root`: the number of the first block that is not on it, and the blocks from there on.
@@ -1249,37 +1341,50 @@ impl Chain {
         }
         let (latest, was) = (self.latest(l1_slot).inspect_err(|_| self.stirred = true)?, self.tip().root());
         let now = self.slot(l1_slot).unwrap_or(0) + 1;
-        let parents: BTreeSet<Root> = self.side.values().map(|b| b.parent).collect();
-        // A chain whose last blocks may not be held yet can still be the best one without them.
-        let ends: Vec<Root> = self.side.keys().filter(|r| !parents.contains(*r)).copied().collect();
+        // Snapshot the same ordered tips even if holding one changes the
+        // fork point (or removes the side path) of a later candidate.
+        let ends: Vec<_> = self.branches.tips.iter().copied().collect();
         for end in ends {
-            let Some((fork, mut path)) = self.branch(&end) else { continue };
-            let good = path.iter().take_while(|r| !self.doubt.contains(*r) && self.side[*r].slot() <= latest).count();
-            path.truncate(good);
-            if !path.is_empty() && self.beats(fork, &path, now)? {
-                self.hold(&path[path.len() - 1])?;
+            let Some(root) = self.candidate(&end, latest) else { continue };
+            if self.beats(root, now) {
+                self.hold(&root)?;
             }
         }
         Ok(self.tip().root() != was)
     }
 
-    /// Whether the chain with the blocks `path` from number `fork` on is better than the one this node holds.
-    fn beats(&self, fork: u64, path: &[Root], now: u64) -> Result<bool, String> {
+    fn beats(&self, root: Root, now: u64) -> bool {
+        let Branch { fork, mut crossing, .. } = self.branches.paths[&root];
         if fork == self.next_seq() {
-            return Ok(true);
+            return true;
         }
-        // Somebody may be locked on what a quorum prevoted.
-        if self.polka.as_ref().is_some_and(|p| !path.contains(&p.1) && self.at.get(&p.1).is_none_or(|s| *s >= fork)) {
-            return Ok(false);
+        if let Some((_, preferred)) = &self.polka {
+            // A successful prefer() puts the prevoted block on our chain.
+            // After an interrupted switch it may still be on a side path.
+            let included = match self.at.get(preferred) {
+                Some(seq) => *seq < fork,
+                None => self.branch(&root).is_some_and(|(_, path)| path.contains(preferred)),
+            };
+            if !included {
+                return false;
+            }
         }
-        let new: Vec<&Block> = path.iter().map(|r| &self.side[r]).collect();
-        let (theirs, ours) = (Tip::from(&new[new.len() - 1].header), Tip::from(self.tip()));
-        // Two that parted lately by length: nothing has to be shown of where, and a node that began at a later block may have no record to show it with.
+        let theirs = Tip { summary: self.side[&root].header.summary, hash: root };
+        let ours = Tip::from(self.tip());
         if short_range(&SSQ, now, &theirs, &ours) {
-            return Ok(better_chain(&SSQ, now, &theirs, &ours));
+            return better_chain(&SSQ, now, &theirs, &ours);
         }
-        // Two that parted long ago by their blocks in the window after the fork, which the headers of both show. Where they do not, neither is better (Lean `betterWith`).
-        Ok(self.fork_cert(fork, new).is_ok_and(|c| better_with(&SSQ, now, &theirs, &ours, &c.swap())))
+        // Jump between crossings. A long fork must still open the full
+        // suffix of both record digests and pass better_with's checks.
+        let mut right = vec![];
+        while let Some(r) = crossing {
+            let parent = self.side[&r].parent;
+            let header = self.place(&parent).expect("a known predecessor").header;
+            right.push(header.summary.record(parent));
+            crossing = self.branches.paths.get(&parent).and_then(|p| p.crossing);
+        }
+        right.reverse();
+        self.cert_from_records(fork, right).is_ok_and(|c| better_with(&SSQ, now, &theirs, &ours, &c.swap()))
     }
 
     /// Hold the chain that ends with the block `root` beside the one this node holds. What it held from the fork on is beside it then.
@@ -1300,15 +1405,32 @@ impl Chain {
         for r in &path {
             moved(self.side_file(r), self.file(self.side[r].seq))?;
         }
+        let extends = fork == self.next_seq() && path.len() == 1 && self.branches.tips.contains(root);
         let old = self.blocks.split_off((fork - self.first) as usize);
         for b in old {
             let r = b.header.root();
             self.at.remove(&r);
+            self.crossings.remove(&b.seq);
             self.side.insert(r, b);
         }
         for r in &path {
             let b = self.side.remove(r).expect("a block of the path");
             self.push(b);
+        }
+        if extends {
+            // The new leaf used to point straight at the held tip. No
+            // other side ancestry changed, even if many forks remain.
+            let b = self.blocks.last().expect("a new tip");
+            self.branches.tips.remove(root);
+            self.branches.paths.remove(root);
+            self.branches.signed.remove(&(b.slot(), b.producer, *root));
+            let count = self.branches.counts.get_mut(&b.seq).expect("indexed side block");
+            *count -= 1;
+            if *count == 0 {
+                self.branches.counts.remove(&b.seq);
+            }
+        } else {
+            self.reindex_side();
         }
         Ok(())
     }
@@ -1370,18 +1492,19 @@ impl Chain {
     /// fork cannot show a shared record: it is told it by a node that kept its headers.
     pub fn fork_cert<'a>(&self, seq: u64, new: impl IntoIterator<Item = &'a Block>) -> Result<ForkCert, String> {
         let parent = self.header_before(seq)?;
-        let own = self.blocks.get((seq - self.first) as usize..).unwrap_or_default();
-        let (left, right) = (Self::records(parent, own), Self::records(parent, new));
+        self.cert_from_records(seq, Self::records(parent, new))
+    }
+
+    fn cert_from_records(&self, seq: u64, right: Vec<Record>) -> Result<ForkCert, String> {
+        let parent = self.header_before(seq)?;
+        let left: Vec<_> = self.crossings.range(seq..).map(|(_, r)| *r).collect();
         // The block before `seq` is recorded by both chains when the next block of each begins a sub-window: what they share goes first.
         let same = left.iter().zip(&right).take_while(|(x, y)| x == y).count();
         let (mut before, mut shared) = (parent.summary.boundaries, left[..same].to_vec());
         // The last block before `seq` that is in a later sub-window than its parent: that parent's record is the last one before those.
-        for k in (self.first..seq).rev() {
-            let (Some(b), Ok(p)) = (self.block(k), self.header_before(k)) else { break };
-            if p.summary.passes(&SSQ, b.slot()) {
-                (before, shared) = (p.summary.boundaries, [vec![p.summary.record(p.root())], shared].concat());
-                break;
-            }
+        if let Some((&k, &record)) = self.crossings.range(..seq).next_back() {
+            before = self.header_before(k)?.summary.boundaries;
+            shared.insert(0, record);
         }
         if shared.is_empty() && before != [0; 4] {
             return Err("no boundary record of this node's before the fork".into());
@@ -1520,6 +1643,89 @@ mod tests {
             let b = c.unproved(&key(by), slot, [slot, 9, 9, 9], None).unwrap();
             c.told(&b, slot).unwrap();
         }
+    }
+
+    // Compare the index with the original ordered tip scan, ancestry walk
+    // and record construction, including the prefix kept at an older clock.
+    fn check_branches(c: &Chain) {
+        let parents: BTreeSet<_> = c.side.values().map(|b| b.parent).collect();
+        let ends: BTreeSet<_> = c.side.keys().filter(|r| !parents.contains(*r)).copied().collect();
+        assert_eq!(c.branches.tips, ends);
+        assert_eq!(c.branches.paths.len(), c.side.len());
+        assert_eq!(c.branches.signed.len(), c.side.len());
+        let records = Chain::records(&c.genesis, c.blocks());
+        assert_eq!(c.crossings.values().copied().collect::<Vec<_>>(), records);
+        for (r, b) in &c.side {
+            assert!(c.branches.signed.contains(&(b.slot(), b.producer, *r)));
+            assert_eq!(c.of_number(b.seq), c.side.values().filter(|x| x.seq == b.seq).count() + usize::from(c.block(b.seq).is_some()));
+        }
+        for end in ends {
+            let (fork, path) = c.branch(&end).unwrap();
+            for latest in [0, 3 * SSQ.sub_window_slots + 10, u64::MAX] {
+                let good: Vec<_> = path.iter().take_while(|r| !c.doubt.contains(*r) && c.side[*r].slot() <= latest).copied().collect();
+                assert_eq!(c.candidate(&end, latest), good.last().copied());
+                let Some(&root) = good.last() else { continue };
+                assert_eq!(c.branches.paths[&root].fork, fork);
+                let (theirs, ours) = (Tip::from(&c.side[&root].header), Tip::from(c.tip()));
+                for now in [12 * SSQ.sub_window_slots, 2 * SSQ.slots_per_epoch] {
+                    let excludes = c.polka.as_ref().is_some_and(|p| !good.contains(&p.1) && c.at.get(&p.1).is_none_or(|s| *s >= fork));
+                    let wins = if short_range(&SSQ, now, &theirs, &ours) {
+                        better_chain(&SSQ, now, &theirs, &ours)
+                    } else {
+                        c.fork_cert(fork, good.iter().map(|r| &c.side[r])).is_ok_and(|cert| better_with(&SSQ, now, &theirs, &ours, &cert.swap()))
+                    };
+                    assert_eq!(c.beats(root, now), fork == c.next_seq() || (!excludes && wins));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn side_tips_follow_the_walk_through_doubt_polka_reorg_and_pruning() {
+        use blind_seq::{Ballot, Round, Seal};
+        let dir = tempfile::tempdir().unwrap();
+        let open = |name: &str| chain(&dir.path().join(name), &[(1, 1, 80), (2, 2, 20)]);
+        let (mut c, mut other) = (open("held"), open("other"));
+        let step = SSQ.sub_window_slots;
+        grow(&mut c, 1, (1..=4).map(|i| step * i + 1));
+        let first = other.unproved(&key(2), step + 2, [3; 4], Some(([3; 50], 0))).unwrap();
+        other.told(&first, step + 2).unwrap();
+        grow(&mut other, 2, (2..=8).map(|i| step * i + 2));
+        c.checks = true;
+        for b in other.blocks() {
+            assert_eq!(c.told(b, 12 * step), Ok(Verdict::Worse));
+            check_branches(&c);
+        }
+        let duplicate = c.rival(&key(2), &first, ([4; 50], 0, [5; 50]));
+        assert_eq!(c.twice(&duplicate).unwrap().header, first.header);
+        c.vouch(&first.header.root());
+        check_branches(&c);
+        let long = 2 * SSQ.slots_per_epoch;
+        let end = other.tip().root();
+        assert!(c.beats(end, long));
+        // A stronger candidate still needs a certificate that opens both
+        // histories. A damaged record on the held side must prevent a win.
+        let k = *c.crossings.last_key_value().unwrap().0;
+        c.crossings.get_mut(&k).unwrap().length ^= 1;
+        assert!(!c.beats(end, long));
+        c.crossings.get_mut(&k).unwrap().length ^= 1;
+        let polka = |round, batch| BlindCert {
+            ballot: Ballot { lane: Round { instance: HERE, epoch: 0, seq: 0, round }, phase: Phase::Prevote, batch },
+            votes: vec![], seal: Seal::Signed(vec![]),
+        };
+        assert!(c.prefer(&polka(1, c.blocks()[0].batch)).unwrap());
+        assert!(!c.choose(12 * step).unwrap());
+        check_branches(&c);
+        assert!(c.prefer(&polka(2, first.batch)).unwrap());
+        check_branches(&c);
+        assert!(c.choose(12 * step).unwrap());
+        assert_eq!(c.tip().root(), end);
+        check_branches(&c);
+        grow(&mut c, 2, [10 * step]);
+        check_branches(&c);
+        c.lock_all();
+        assert!(c.side.is_empty());
+        check_branches(&c);
     }
 
     /// Somebody stakes the least at the first place, under the draw's key of a producer with nearly all the stake. That one wins as often as before.
