@@ -42,6 +42,7 @@ premise never established	SolanaLift.SolanaSquared.Recorded	meant: the queue of 
 premise never established	SolanaLift.SolanaSquared.Settled	run: the life of the vault: opened over an empty ledger, then batches its receiver checked (Checks) and other Moves
 premise never established	SolanaLift.SolanaSquared.Whole.Broke	trust: four located events: a hash collision, a record-address collision, unlucky coins, a taken proof of no run
 premise never established	SolanaLift.SolanaSquared.Whole.Run	run: the batches that the ledger applied, one after another (applyAll); Run.append chains them
+premise never established	SolanaLift.SolanaSquared.Whole.RunsAsSolana	trust: the L1 program for claims carries a message out as the runtime of Solana does; Whole/Fields shows that it can fail, and RunsAsSolana.of_no_carries gives it only of a system that carries none
 premise never established	SolanaLift.SolanaSquared.Whole.Shown	run: L1 took this proof, and its statement has the vault's two roots and what is new in its queue
 premise never established	SolanaLift.SolanaSquared.Whole.Solanas	run: the account is one of Solana's, not one under a key of the ledger's own
 premise never established	SolanaLift.Surface.Agree	meant: the invariant of A.tidy_run on the labels; Agree.cons keeps it from the empty lists
@@ -64,6 +65,7 @@ premise never established	SolanaLift.Vault.Permuted	run: the permutation was app
 premise never established	SolanaLift.Vault.Queued	meant: the invariant of the loop of turns; entry_turned keeps it, resolve's own check starts it
 premise never established	SolanaLift.Vault.Right	run: the books are right of each account before the instruction; ran_feet reads it off BooksOf
 premise never established	SolanaLift.Vault.Settle.GoesOn	run: the header that is settled goes on from where the vault is
+premise never established	SolanaLift.Vault.Settle.HeaderSays	trust: who certified a header without a step ledger (seven accounts and a zero execution identity), that it is of some exits; headerSays_of_checked gives the other cases
 premise never established	SolanaLift.Vault.Settle.Others	run: whoever settles names different accounts
 premise never established	SolanaLift.Vault.Settle.ZeroBytes	run: the bytes of the header, or of the vault, that say nothing are zero (fields of GoesOn)
 premise never established	SolanaLift.Vault.Some_	meant: the half of Mine about entries, that each is of something; it holds of the first port and sent_port keeps it
