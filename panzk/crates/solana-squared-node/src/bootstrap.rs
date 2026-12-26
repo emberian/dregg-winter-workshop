@@ -97,6 +97,8 @@ fn words(path: &Path) -> Result<Vec<u64>, String> {
 
 pub fn bootstrap(dir: &Path, funder: &Path, payer_lamports: u64, faucet_lamports: u64) -> Result<(), String> {
     let m = NetworkManifest::load(dir.join("network.toml"))?;
+    // Before anybody is paid: a vault that no circuit is named for is refused when it is opened, which is after the purses and the token.
+    crate::vault_program::circuits_named(&m)?;
     // What the pool, the faucet, and any genesis markets begin with is deposited here, by the payer.
     let mut begins = m.genesis_pool.as_ref().map(|p| p.deposits()).transpose()?.unwrap_or_default();
     for (to, lamports) in m.genesis_markets.as_ref().map(crate::markets::MarketsConfig::deposits).transpose()?.into_iter().flatten() {

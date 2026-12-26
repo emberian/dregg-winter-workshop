@@ -732,6 +732,9 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
             if let Some(note) = crate::vault_program::note(&made.manifest) {
                 eprintln!("warning: {note}.");
             }
+            if let Err(e) = crate::vault_program::circuits_named(&made.manifest) {
+                eprintln!("warning: {e}.");
+            }
             println!("network   {}", made.network.display());
             println!("cluster   {}", made.cluster.display());
             println!("keys      {} (mode 0600: back them up, and give each host only its own)", made.keys_dir.display());
@@ -1659,6 +1662,7 @@ pub fn bootstrap_l1_with_verifier(manifest: &NetworkManifest, program: &[u8], ke
     use crate::l1::L1Adapter as _;
     use solana_signer::Signer as _;
 
+    crate::vault_program::circuits_named(manifest)?;
     let key = |name: &str| load_solana_keypair(keys_dir.join(name));
     let l1 = crate::l1::InMemoryLiteSvmL1::open_with_verifier(manifest, program, key("authority.key")?, key("payer.key")?, key("operator.key")?, verifier)?;
     l1.airdrop(&manifest.finder_pubkey()?, NODE_PURSE)?;

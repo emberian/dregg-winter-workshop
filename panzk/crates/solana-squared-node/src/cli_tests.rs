@@ -493,3 +493,105 @@ fn demo_flags_and_credentials_faucet_wire_cleanly() {
     .unwrap();
     assert!(matches!(seed_cli.command, Commands::SeedDemo(_)));
 }
+
+/// A network that proofs settle and that names no circuits is told so and how, by `bootstrap` before it reads a key or pays anybody, and by the embedded L1.
+#[test]
+fn a_proof_network_without_its_circuits_is_not_opened() {
+    let tmp = tempfile::tempdir().unwrap();
+    let made = generate_cluster_configs(&small(tmp.path().join("net"))).unwrap();
+    let unnamed = crate::l1::clean::Programs { stake: [1; 32], decider: [2; 32], batch_circuit: [0; 32], escape_circuit: [0; 32], epoch_key_hash: [0; 32], force_window: 1, crossing: None };
+    let m = NetworkManifest { custody: Some(unnamed), ..made.manifest.clone() };
+    m.save(&made.network).unwrap();
+    let net = made.network.parent().unwrap();
+    let e = crate::bootstrap::bootstrap(net, &net.join("no-such-key.json"), 0, 0).unwrap_err();
+    assert!(e.contains("SOLANA_SQUARED_BATCH_CIRCUIT"), "{e}");
+    let e = bootstrap_l1(&m, crate::vault_program::LEAN, &made.keys_dir).err().unwrap();
+    assert!(e.contains("SOLANA_SQUARED_BATCH_CIRCUIT"), "{e}");
+}
+
+fn workshop() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..")
+}
+
+/// What `scripts/stage-helius-devnet.sh` says when it is run with `args`, and whether it ended well.
+fn stage(args: &[&str], env: &[(&str, &Path)]) -> (bool, String) {
+    let mut c = std::process::Command::new("bash");
+    c.arg(workshop().join("scripts/stage-helius-devnet.sh")).args(args).env("SSQ_NETWORK_NAME", "devnet").envs(env.iter().copied());
+    let o = c.output().expect("bash runs the staging script");
+    (o.status.success(), String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr))
+}
+
+/// Every command of this program that the staging script runs, as its dry run prints them, is one that this program takes, with those flags and those values.
+#[test]
+fn the_staging_script_runs_commands_of_this_program() {
+    const BIN: &str = "/release/solana-squared";
+    let dir = tempfile::tempdir().unwrap();
+    let at = std::fs::canonicalize(dir.path()).unwrap();
+    let mut seen = std::collections::BTreeSet::new();
+    for sub in [vec![], vec!["seed"], vec!["journey"], vec!["sync-manifest"]] {
+        let args = [&["--dry-run", "--rev", "trial1", "--web", "trial1", "--bin", BIN, "--deploy-dir", at.to_str().unwrap()][..], &sub[..]].concat();
+        let (ok, said) = stage(&args, &[]);
+        assert!(ok, "{sub:?}: {said}");
+        for line in said.lines().filter(|l| l.contains(BIN)) {
+            // As `printf %q` writes a word: with a backslash before what a shell would read as something else.
+            let words: Vec<String> = line.split(BIN).nth(1).unwrap().split_whitespace().map(|w| w.trim_end_matches(')').replace('\\', "")).collect();
+            if let Err(e) = Cli::try_parse_from(std::iter::once("solana-squared".to_string()).chain(words.clone())) {
+                panic!("the staging script runs `{}`, and this program says: {e}", words.join(" "));
+            }
+            seen.insert(words[0].clone());
+        }
+    }
+    assert_eq!(seen.into_iter().collect::<Vec<_>>(), ["bootstrap", "explorer", "faucet", "front", "journey", "keygen", "manifest", "node", "onion-gateway", "onion-relay", "seed-demo"]);
+}
+
+/// The staging script deploys the four programs of a proof network at the addresses that `keygen` gave them, with the keys that `keygen` wrote: it reads the manifest
+/// and the key files itself, here with a `solana` that writes down what it was told to deploy where. A key that is not the manifest's stops it before anything is deployed.
+#[test]
+fn the_staging_script_deploys_where_keygen_says() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let at = std::fs::canonicalize(dir.path()).unwrap();
+    let made = generate_cluster_configs(&KeygenOptions { pool: false, execution: L1ExecutionKind::in_room("open"), ..small(at.join("net-trial1")) }).unwrap();
+    let (m, programs) = (&made.manifest, workshop().join("dsig-v2/crates"));
+    let ours = |f: &str| programs.join("crossing-counter-sbf/artifacts").join(f).display().to_string();
+    let verifier = programs.join("dsig-lastproof/artifacts/wired-9.so").display().to_string();
+    let env = format!(
+        "SOLANA_SQUARED_L1_RPC_URL=https://devnet.helius-rpc.com\nSOLANA_SQUARED_SBF_SO={}\nSOLANA_SQUARED_STAKE_SO={}\nSOLANA_SQUARED_TRAMPOLINE_SO={}\nSOLANA_SQUARED_LAST_PROOF_SO={verifier}\n",
+        ours("vault_node.so"),
+        ours("stake.so"),
+        ours("trampoline.so")
+    );
+    std::fs::write(at.join("net-trial1/node.env"), env).unwrap();
+    let [bin, funder, helius, deployed] = ["bin", "funder.json", "helius", "deployed"].map(|f| at.join(f));
+    std::fs::create_dir(&bin).unwrap();
+    // The key that deploys, as the list of 64 numbers that it is in its file, and the program.
+    let solana = "#!/bin/sh\nwhile [ $# -gt 1 ]; do [ \"$1\" = --program-id ] && id=\"$2\"; shift; done\nprintf '%s %s\\n' \"$(tr -d '[] ' < \"$id\")\" \"$1\" >> \"$DEPLOYED\"\n";
+    std::fs::write(bin.join("solana"), solana).unwrap();
+    std::fs::set_permissions(bin.join("solana"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(&funder, "[]").unwrap();
+    std::fs::write(&helius, "a-key").unwrap();
+    let run = || {
+        let args = ["--execute-stage", "--rev", "trial1", "--deploy-dir", at.to_str().unwrap(), "--funder-key", funder.to_str().unwrap(), "--solana-bin-dir", bin.to_str().unwrap(), "program"];
+        stage(&args, &[("HELIUS_API_KEY_FILE", &helius), ("DEPLOYED", &deployed)])
+    };
+    let (ok, said) = run();
+    assert!(ok, "{said}");
+    let p = m.custody.as_ref().expect("a network that proofs settle has its custody programs");
+    let want = [
+        (m.program_id().unwrap(), "program", "vault_node.so"),
+        (p.stake, "stake", "stake.so"),
+        (m.trampoline_program_id().unwrap().unwrap(), "trampoline", "trampoline.so"),
+        (p.decider, "decider", "wired-9.so"),
+    ];
+    let log = std::fs::read_to_string(&deployed).unwrap();
+    let got: Vec<(Vec<u8>, &str)> = log.lines().map(|l| l.split_once(' ').unwrap()).map(|(key, so)| (key.split(',').map(|n| n.parse().unwrap()).collect(), so.rsplit('/').next().unwrap())).collect();
+    assert_eq!(got.len(), want.len(), "{log}");
+    for ((key, so), (id, name, file)) in got.iter().zip(want) {
+        let seed = hex::decode(std::fs::read_to_string(made.keys_dir.join(format!("{name}.key"))).unwrap().trim()).unwrap();
+        assert_eq!((&key[..32], &key[32..], *so), (&seed[..], &id[..], file), "{name}");
+    }
+    std::fs::remove_file(&deployed).unwrap();
+    std::fs::write(made.keys_dir.join("decider.key"), hex::encode([7u8; 32])).unwrap();
+    let (ok, said) = run();
+    assert!(!ok && said.contains("decider.key differs from network.toml") && !deployed.exists(), "{said}");
+}

@@ -83,7 +83,24 @@ pub(crate) fn check_network_verifier(so: &[u8]) -> Result<(), String> {
     if so.starts_with(decider) {
         return Err("the four-row SSQBDEC1 program cannot authorize a network vault by itself".into());
     }
+    // The vault in Rust, also as it is built to check last proofs itself, and the program that checks the proofs of private notes say which sources they are of.
+    // The variable that names the verifier once named the first of them.
+    if dsig_solana_wire::sources_in(so).is_some() {
+        return Err(format!("the program named as the network's verifier is solana_squared_sbf.so or dsig_solana_sbf.so, built from this repository's Rust sources, and checks no receipt of a proof network: ${LAST_PROOF_SO_ENV} names the program that verifies this network's two circuits"));
+    }
     Ok(())
+}
+
+/// What is wrong with a network that proofs settle and whose manifest does not say by which circuits. The vault keeps the two names it is opened with for as long as it
+/// is there, so one opened with none, or with one name for both, takes no batch and lets nobody out of it frozen: it is not opened.
+pub fn circuits_named(m: &NetworkManifest) -> Result<(), String> {
+    let Some(p) = &m.custody else { return Ok(()) };
+    if p.batch_circuit != [0; 32] && p.escape_circuit != [0; 32] && p.batch_circuit != p.escape_circuit {
+        return Ok(());
+    }
+    Err("network.toml names no circuit for the vault's batches or for the way out of a frozen vault, or one for both, and such a vault is not opened: make the network's keys with \
+         SOLANA_SQUARED_BATCH_CIRCUIT and SOLANA_SQUARED_ESCAPE_CIRCUIT set to the two names, 32 bytes in hex each, that its verifier writes into a receipt"
+        .into())
 }
 
 /// Only a verifier for this network's circuit can be used here.
@@ -216,6 +233,41 @@ mod tests {
         assert!(last_proof_of(Some(&renamed)).is_err());
         let wired = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../dsig-v2/crates/dsig-lastproof/artifacts/wired-9.so");
         assert!(last_proof_of(Some(&wired)).unwrap().is_some());
+    }
+
+    /// `SOLANA_SQUARED_LAST_PROOF_SO` was the vault in Rust built to check last proofs, and is the verifier beside Lean's vault. Whoever still names the first is told, and it
+    /// is not put at the verifier's address, where it would be a program that takes no receipt.
+    #[test]
+    fn a_program_of_the_rust_sources_is_no_networks_verifier() {
+        let wired = std::fs::read(artifact("../../dsig-lastproof/artifacts/wired-9.so")).unwrap();
+        check_network_verifier(&wired).unwrap();
+        let vault = [&wired[..], &dsig_solana_wire::SOURCES, &[0; 64]].concat();
+        assert!(check_network_verifier(&vault).unwrap_err().contains(LAST_PROOF_SO_ENV));
+        let dir = tempfile::tempdir().unwrap();
+        let named = dir.path().join("solana_squared_sbf_last_proof.so");
+        std::fs::write(&named, &vault).unwrap();
+        assert!(last_proof_of(Some(&named)).unwrap_err().contains("solana_squared_sbf.so"));
+        // Another build's mark is the same sixteen bytes before another digest.
+        let other = [&[1; 40][..], &dsig_solana_wire::SOURCES[..16], &[0xEE; 16]].concat();
+        assert!(check_network_verifier(&other).is_err() && check_network_verifier(&other[..55]).is_ok());
+    }
+
+    #[test]
+    fn a_proof_network_names_two_circuits() {
+        let committee = manifest(|_| {});
+        circuits_named(&committee).unwrap();
+        let unnamed = crate::l1::clean::Programs { stake: [1; 32], decider: [2; 32], batch_circuit: [0; 32], escape_circuit: [0; 32], epoch_key_hash: [0; 32], force_window: 1, crossing: None };
+        let mut m = NetworkManifest { custody: Some(unnamed), ..committee.clone() };
+        let set = |m: &mut NetworkManifest, batch: u8, escape: u8| {
+            let p = m.custody.as_mut().expect("a proof network has its custody programs");
+            (p.batch_circuit, p.escape_circuit) = ([batch; 32], [escape; 32]);
+        };
+        for (batch, escape) in [(0, 0), (1, 0), (0, 2), (3, 3)] {
+            set(&mut m, batch, escape);
+            assert!(circuits_named(&m).unwrap_err().contains("SOLANA_SQUARED_ESCAPE_CIRCUIT"), "{batch} and {escape}");
+        }
+        set(&mut m, 1, 2);
+        circuits_named(&m).unwrap();
     }
 
     #[test]
