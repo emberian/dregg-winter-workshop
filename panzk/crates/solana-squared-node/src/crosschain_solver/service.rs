@@ -1,0 +1,448 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! One operator, vault and settlement asset per process. Orders can be
+//! untrusted. Configuration, keys, signer RPC and checkpoint pins are local.
+use std::cell::RefCell;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use dsig_solana_wire::bridge_vault::DEPOSIT_SEED;
+use dsig_solana_wire::keccak::{HostKeccak256 as H, Keccak256Oracle as _};
+use dsig_solana_wire::vault_order::{MAGIC, escrow};
+use panzk_zkvm::solana_squared::evm_onboarding::Plan;
+use panzk_zkvm::solana_squared::market_evidence::Seen;
+use panzk_zkvm::solana_squared::named_crosschain_invoice::{Costs, Funding, RecordPath, Route, SolverQuoteValidator, ValidatedFill};
+use panzk_zkvm::solana_squared::shielded_amm::{NoteRecord, shield_salt};
+use panzk_zkvm::solana_squared::step::Root;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use solana_address::Address as Pubkey;
+use solana_instruction::{AccountMeta, Instruction};
+use solana_keypair::Keypair;
+use solana_signer::Signer;
+
+use super::admission::{Batch, GAS_LIMIT, call, word};
+use super::evm::Evm;
+pub use super::evm::Contract;
+use super::{Address, Word};
+use crate::book::{PoolEnv, flows_of};
+use crate::bounty::{At, Desk, num};
+use crate::chain_relayer::{ChainRelayer, Http, Ledger, Open, RelayerConfig};
+use crate::chains::{ChainsConfig, Followed, Pins};
+use crate::claims::Act;
+use crate::config::{NetworkManifest, decode_hex_exact, load_solana_keypair};
+use crate::l1::{L1Action, L1Adapter, L1Rpc, SolanaRpcL1Client};
+use crate::wire::{MempoolAction, PaidNote, ShieldedRecordWire, read_header};
+
+/// Run the cross-chain solver. All paths are relative to the working directory.
+#[derive(clap::Parser)]
+pub struct Args {
+    /// Private JSON configuration.
+    #[arg(long)]
+    pub config: PathBuf,
+    /// Process the inbox once. Return failure if any file was refused.
+    #[arg(long)]
+    pub once: bool,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    pub network: PathBuf,
+    pub payer_key: PathBuf,
+    pub orders: PathBuf,
+    pub state: PathBuf,
+    pub chains: ChainsConfig,
+    pub relayer: RelayerConfig,
+    pub chain_id: u64,
+    pub signer_rpc: String,
+    pub payee: Address,
+    pub genesis: Word,
+    pub escrow: Contract,
+    pub gate: Contract,
+    pub verifier: Contract,
+    pub delivery: Contract,
+    pub token: Address,
+    pub records_wprg: PathBuf,
+    pub vk_digest: Word,
+    pub max_fee_per_gas: u64,
+    pub max_debit_lamports: u64,
+    pub max_landing_fee: u64,
+    /// Input and output prices in base units of this route's asset per SOL.
+    pub buy_per_sol: u64,
+    pub sell_per_sol: u64,
+    pub min_spread: u64,
+    pub extra_lamports: u64,
+    /// Additional costs for native orders. For token orders, include
+    /// conversion of the full gas cap to token units in this number.
+    pub extra_cost: u64,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Opening {
+    pub seq: u64,
+    pub bank_hash: Word,
+    pub anchor: Word,
+    pub index: u16,
+    pub siblings: [Word; 16],
+}
+
+/// No private name, spending key, arbitrary L1 instruction or EVM calldata.
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Intent {
+    Fill {
+        order_data_hex: String,
+        note: PaidNote,
+        record: ShieldedRecordWire,
+        batch: Option<Box<Opening>>,
+    },
+    Deliver {
+        nonce: Word,
+        recipient: Address,
+        lamports: u64,
+        amount: u64,
+    },
+    /// Wallet-generated proof. Only the owner can authorize the exit.
+    Cashout {
+        to: Word,
+        lamports: u64,
+        fee: u64,
+        spend_wire_hex: String,
+        change: Option<ShieldedRecordWire>,
+        admission_hex: Option<String>,
+    },
+}
+
+// Keep the solver's independently verified view even on a network that
+// runs no markets. ChainRelayer checks each action before we apply it.
+#[derive(Clone)]
+struct View {
+    pins: Pins,
+    held: Rc<RefCell<Followed>>,
+    here: Root,
+}
+
+impl Ledger for View {
+    fn here(&self) -> Root { self.here }
+    fn followed(&self) -> Result<Followed, String> { Ok(self.held.borrow().clone()) }
+    fn open(&self) -> Result<Vec<Open>, String> { Ok(vec![]) }
+    fn hand_in(&self, act: Act) -> Result<(), String> {
+        let Act::Follow { of } = act else { return Err("unexpected market action".into()) };
+        self.held.borrow_mut().take(&self.pins, &of)?;
+        Ok(())
+    }
+}
+
+struct Solver {
+    cfg: Config,
+    payer: Keypair,
+    l1: SolanaRpcL1Client,
+    node: Desk,
+    evm: Evm,
+    route: Route,
+    wprg: Vec<u8>,
+}
+
+fn io(e: std::io::Error) -> String { e.to_string() }
+
+fn read<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, String> {
+    if fs::metadata(path).map_err(io)?.len() > 16 << 20 {
+        return Err("input exceeds 16 MiB".into());
+    }
+    serde_json::from_slice(&fs::read(path).map_err(io)?).map_err(|e| e.to_string())
+}
+
+impl Solver {
+    fn open(cfg: Config) -> Result<Self, String> {
+        let manifest = NetworkManifest::load(&cfg.network)?;
+        let node = Desk::new(&At { network: cfg.network.clone(), node: cfg.relayer.node_url.clone() })?;
+        let payer = load_solana_keypair(&cfg.payer_key)?;
+        let l1 = SolanaRpcL1Client::from_manifest(&manifest, Some(&cfg.payer_key), None)?;
+        let route = Route {
+            src_chain_id: cfg.chain_id, escrow: cfg.escrow.address, gate: cfg.gate.address,
+            program: l1.program_id, genesis: cfg.genesis, vault: l1.vault_address,
+            notes: PoolEnv::of(&manifest)?.ok_or("network has no shielded pool")?.notes,
+        };
+        let evm = Evm {
+            from: cfg.payee, chain: cfg.chain_id, url: cfg.signer_rpc.clone(),
+            http: Http::new(cfg.relayer.most_bytes), max_fee: cfg.max_fee_per_gas,
+        };
+        if evm.from == [0; 20] || cfg.sell_per_sol == 0 || cfg.buy_per_sol < cfg.sell_per_sol
+            || !cfg.relayer.ethereum.iter().any(|s| s.chain_id == cfg.chain_id)
+        {
+            return Err("invalid solver, price or finality source".into());
+        }
+        let wprg = fs::read(&cfg.records_wprg).map_err(io)?;
+        if dsig_solana_wire::prover::encode_vk_payload(&wprg, &[], &[]).1 != cfg.vk_digest {
+            return Err("unrecognized records circuit".into());
+        }
+        Ok(Self { cfg, payer, l1, node, evm, route, wprg })
+    }
+
+    fn path(&self, id: &Word, step: &str) -> PathBuf {
+        self.cfg.state.join(format!("{}.{step}", hex::encode(id)))
+    }
+
+    fn save(&self, id: &Word, step: &str, info: Value) -> Result<(), String> {
+        let mut file = tempfile::NamedTempFile::new_in(&self.cfg.state).map_err(io)?;
+        serde_json::to_writer(&mut file, &info).map_err(|e| e.to_string())?;
+        file.as_file().sync_all().map_err(io)?;
+        file.persist(self.path(id, step)).map_err(|e| e.to_string())?;
+        fs::File::open(&self.cfg.state).and_then(|d| d.sync_all()).map_err(io)
+    }
+
+    fn submit(&self, action: MempoolAction) -> Result<u64, String> {
+        let body = serde_json::to_value(action).map_err(|e| e.to_string())?;
+        num(&self.node.ask("/submit", Some(&body))?, "seq")
+    }
+
+    fn fill(&self, seen: &Seen, plan: Plan, note: PaidNote, record: ShieldedRecordWire, opening: Option<Box<Opening>>) -> Result<String, String> {
+        let id = plan.id().map_err(|e| format!("order: {e:?}"))?;
+        let c = &self.cfg;
+        let funded = self.evm.proven(seen, c.escrow, id)?;
+        if funded == word(2) {
+            return Ok("settled".into());
+        }
+        if funded != word(1) {
+            return Ok("waiting for final funding".into());
+        }
+        if !record.sized() || record.sealed_hex.is_some() || note.asset != panzk_zkvm::solana_squared::NATIVE {
+            return Err("invalid note or discovery record".into());
+        }
+        let n = note.note()?;
+        let r = NoteRecord {
+            cm: decode_hex_exact("commitment", &record.commitment_hex)?,
+            kem: Box::new(decode_hex_exact("ciphertext", &record.ciphertext_hex)?),
+            body: decode_hex_exact("body", &record.body_hex)?,
+        };
+        let program = Pubkey::from(self.route.program);
+        let at = Pubkey::find_program_address(&[MAGIC, &id], &program).0;
+        let account = self.l1.rpc.finalized_accounts(&[at])?.remove(0);
+        let clock = Pubkey::from_str_const("SysvarC1ock11111111111111111111111111111111");
+        let time = match &account {
+            Some(a) => plan.record(&self.route.program, &a.owner, &a.data).map_err(|e| format!("record: {e:?}"))?.timestamp,
+            None => {
+                let clock = self.l1.rpc.accounts(&[clock])?.remove(0).ok_or("missing Solana clock")?;
+                u64::from_le_bytes(clock.data.get(32..40).ok_or("short clock")?.try_into().unwrap())
+            }
+        };
+        let gas = 2 * GAS_LIMIT + 800_000;
+        let costs = Costs {
+            gas, wei_per_gas: if c.token == [0; 20] { c.max_fee_per_gas.into() } else { 0 },
+            extra_wei: c.extra_cost.into(), extra_lamports: c.extra_lamports,
+        };
+        let validator = SolverQuoteValidator {
+            route: self.route, payer: self.payer.pubkey().to_bytes(), payee: c.payee,
+            wei_per_sol: c.buy_per_sol.into(), max_landing_fee: c.max_landing_fee, max_debit_lamports: c.max_debit_lamports,
+            max_gas: gas, max_fees_wei: u128::from(gas) * u128::from(c.max_fee_per_gas) + u128::from(c.extra_cost),
+            min_spread_wei: c.min_spread.into(),
+        };
+        let funding = Funding { chain: c.chain_id, escrow: c.escrow.address, order_id: id, word: funded };
+        let fill = if c.token == [0; 20] {
+            validator.validate(&plan, &n, &r, funding, costs, time)
+        } else {
+            validator.validate_token(c.token, &plan, &n, &r, funding, costs, time)
+        }.map_err(|e| format!("quote refused: {e:?}"))?;
+        let Some(a) = account else {
+            let vault = self.l1.observe_vault()?;
+            if vault.frozen || self.l1.rpc.accounts(&[at])?.remove(0).is_some() {
+                return Ok("waiting for live vault or final record".into());
+            }
+            self.evm.proven(seen, c.gate, word(0))?;
+            self.evm.proven(seen, c.verifier, word(0))?;
+            let key = self.route.vault;
+            let deposit = Pubkey::find_program_address(&[DEPOSIT_SEED, &key, &vault.deposits_total_count.to_le_bytes()], &program).0;
+            let ix = Instruction {
+                program_id: program,
+                accounts: vec![
+                    AccountMeta::new(self.payer.pubkey(), true), AccountMeta::new(Pubkey::from(key), false),
+                    AccountMeta::new(deposit, false), AccountMeta::new_readonly(Pubkey::default(), false), AccountMeta::new(at, false),
+                ],
+                data: fill.fill_data(),
+            };
+            self.l1.send(&[ix], &[&self.payer], 1_000_000)?;
+            return Ok(format!("filled {} at {at}", hex::encode(id)));
+        };
+        let outcome = plan.record(&self.route.program, &a.owner, &a.data).map_err(|e| format!("record: {e:?}"))?;
+        if outcome.payer != validator.payer || outcome.payee != c.payee {
+            return Err("order expired or filled by a competitor".into());
+        }
+        if !self.path(&id, "land").exists() {
+            let fee = plan.invoice.amount - note.amount;
+            let cm = hex::encode(n.commitment());
+            let state = self.node.ask("/state", None)?;
+            let exists = state["of"]["leaves"].as_array().is_some_and(|l| l.iter().any(|s| s == &cm));
+            if !exists {
+                let seq = self.submit(MempoolAction::LandNote {
+                    salt: shield_salt(&[n], 0), memo: plan.memo, note, fee, record: Some(record),
+                })?;
+                self.save(&id, "land", json!({"seq":seq, "commitment":cm}))?;
+            } else {
+                self.save(&id, "land", json!({"commitment":cm}))?;
+            }
+        }
+        let Some(b) = opening else { return Ok("note landed, waiting for record path".into()) };
+        let settle = escrow::settle(&plan.terms().map_err(|e| format!("{e:?}"))?, &self.route.program, &c.genesis, &at.to_bytes(), &outcome);
+        let path = RecordPath { index: b.index, siblings: b.siblings };
+        let root = path.root(H.keccak256(&settle[escrow::FUND_CALL..]));
+        let batch = Batch { seq: b.seq, bank_hash: b.bank_hash, anchor: b.anchor, root };
+        self.settle(id, fill, at.to_bytes(), a.owner, &a.data, path, batch)
+    }
+
+    fn settle(&self, id: Word, fill: ValidatedFill, at: Word, owner: Word, data: &[u8], path: RecordPath, batch: Batch) -> Result<String, String> {
+        let (c, evm) = (&self.cfg, &self.evm);
+        let (gate, verifier) = (c.gate.address, c.verifier.address);
+        let witness = fill.witness(at, owner, data, batch.root, &path).map_err(|e| format!("record: {e:?}"))?;
+        if evm.latest(c.escrow.address, id)? == word(2) {
+            return Ok("waiting for final settlement".into());
+        }
+        if !evm.marked(gate, "admitted(bytes32)", batch.root)? {
+            if !evm.marked(gate, "anchored(bytes32)", batch.anchor)? {
+                return Ok("waiting for anchor authority".into());
+            }
+            let proof = batch.prove(&self.route.program, &c.genesis, &self.wprg, c.vk_digest)?;
+            let preview = evm.preview(verifier, proof.preview())?;
+            let (stage, admit) = proof.transactions(&preview)?;
+            evm.send(verifier, &stage, 0, GAS_LIMIT)?;
+            evm.send(gate, &admit, 0, GAS_LIMIT)?;
+        }
+        let leaf = H.keccak256(&witness.settle[escrow::FUND_CALL..]);
+        if !evm.marked(gate, "known(bytes32)", leaf)? {
+            evm.send(gate, &witness.prove_leaf, 0, 300_000)?;
+        }
+        evm.send(c.escrow.address, &witness.settle, 0, 500_000)?;
+        Ok("waiting for final settlement".into())
+    }
+
+    // Never use a shared balance delta as a deposit. The one-time address
+    // is derived from every economic field, both chains and the solver key.
+    fn deliver(&self, seen: &Seen, nonce: Word, recipient: Address, lamports: u64, amount: u64) -> Result<String, String> {
+        let c = &self.cfg;
+        let available = u128::from(c.sell_per_sol) * u128::from(lamports) / 1_000_000_000;
+        let gas = if c.token == [0; 20] { 300_000 * u128::from(c.max_fee_per_gas) } else { 0 };
+        if available < u128::from(amount) + u128::from(c.min_spread) + u128::from(c.extra_cost) + gas
+            || amount == 0 || lamports > c.max_debit_lamports || recipient == [0; 20] || recipient == c.payee
+        {
+            return Err("reverse order outside price or size limits".into());
+        }
+        let id = H.keccak256_slices(&[
+            b"DRGXC/DELIVERY/v1", &c.genesis, &self.route.vault, &self.payer.pubkey().to_bytes(), &word(c.chain_id),
+            &c.delivery.address, &c.payee, &c.token, &recipient, &word(lamports), &word(amount), &nonce,
+        ]);
+        let key = blake3::keyed_hash(&self.payer.secret_bytes().to_owned(), &id);
+        let deposit = Keypair::new_from_array(*key.as_bytes());
+        let address = deposit.pubkey();
+        let addr = |a: Address| {
+            let mut w = word(0);
+            w[12..].copy_from_slice(&a);
+            w
+        };
+        let slot = H.keccak256_slices(&[&addr(c.payee), &id]);
+        let terms = [addr(c.token), addr(recipient), word(amount)];
+        let expected = H.keccak256(terms.as_flattened());
+        self.save(&id, "quote", json!({"deposit":address.to_string(), "order":hex::encode(id), "slot":hex::encode(slot)}))?;
+        let receipt = self.evm.proven(seen, c.delivery, slot)?;
+        let balance = self.l1.rpc.finalized_accounts(&[address])?.remove(0)
+            .filter(|a| a.owner == [0; 32] && a.data.is_empty()).map_or(0, |a| a.lamports);
+        if receipt == expected {
+            if balance > 0 {
+                let ix = solana_system_interface::instruction::transfer(&address, &self.payer.pubkey(), balance);
+                self.l1.send(&[ix], &[&self.payer, &deposit], 30_000)?;
+            }
+            return Ok(format!("delivered {}", hex::encode(id)));
+        }
+        if receipt != word(0) {
+            return Err("different delivery under this order".into());
+        }
+        if balance < lamports {
+            return Ok(format!("waiting for {lamports} lamports at {address}"));
+        }
+        if self.evm.latest(c.delivery.address, slot)? == word(0) {
+            let pay = call("pay(bytes32,address,address,uint256)", &[id, terms[0], terms[1], terms[2]]);
+            self.evm.send(c.delivery.address, &pay, if c.token == [0; 20] { amount.into() } else { 0 }, 300_000)?;
+        }
+        Ok("waiting for final delivery proof".into())
+    }
+
+    fn cashout(&self, id: Word, to: Word, lamports: u64, action: MempoolAction) -> Result<String, String> {
+        let journal = self.path(&id, "exit");
+        let seq = if journal.exists() {
+            read::<u64>(&journal)?
+        } else {
+            let seq = self.submit(action)?;
+            self.save(&id, "exit", json!(seq))?;
+            seq
+        };
+        if self.l1.observe_vault()?.seq <= seq {
+            return Ok(format!("waiting for exit batch {seq}"));
+        }
+        let paid = self.l1.settled_with(seq, |n| {
+            let v = self.node.ask(&format!("/light/batch/{n}"), None)?;
+            let decode = |k: &str| hex::decode(v[k].as_str().unwrap_or("")).map_err(|e| e.to_string());
+            Ok((read_header(&decode("header_hex")?)?, flows_of(&decode("data_hex")?).ok_or("bad batch")?.1))
+        })?;
+        if let Some(all) = paid {
+            let index = all.own.clone().find(|&i| all.exits[i].recipient == to && all.exits[i].lamports() == lamports)
+                .ok_or("batch does not contain the requested SOL exit")?;
+            if self.l1.unclaimed(all.first, all.exits.len())?.contains(&index) {
+                self.l1.execute_action(&L1Action::ClaimExit { first: all.first, exits: all.exits, index })?;
+            }
+        }
+        Ok(format!("SOL exit paid by batch {seq}"))
+    }
+
+    fn process(&self, seen: &Seen, request: Intent) -> Result<String, String> {
+        match request {
+            Intent::Fill { order_data_hex, note, record, batch } => {
+                let data = hex::decode(order_data_hex).map_err(|e| e.to_string())?;
+                let plan = Plan::read_data(&data).map_err(|e| format!("bad order: {e:?}"))?;
+                self.fill(seen, plan, note, record, batch)
+            }
+            Intent::Deliver { nonce, recipient, lamports, amount } => self.deliver(seen, nonce, recipient, lamports, amount),
+            Intent::Cashout { to, lamports, fee, spend_wire_hex, change, admission_hex } => {
+                let id = H.keccak256(&hex::decode(&spend_wire_hex).map_err(|e| e.to_string())?);
+                self.cashout(id, to, lamports, MempoolAction::ShieldedExit {
+                    to_hex: hex::encode(to), lamports, fee, spend_wire_hex, change, admission_hex,
+                })
+            }
+        }
+    }
+}
+
+pub fn run(args: Args) -> Result<(), String> {
+    let solver = Solver::open(read(&args.config)?)?;
+    let cfg = &solver.cfg;
+    fs::create_dir_all(&cfg.state).map_err(io)?;
+    let lock = fs::File::create(cfg.state.join("solver.lock")).map_err(io)?;
+    lock.try_lock().map_err(|_| "solver state already in use")?;
+    let pins = Pins::of(&cfg.chains)?;
+    let view = View { pins: pins.clone(), held: Rc::default(), here: solver.node.inst };
+    let mut relay = ChainRelayer::new(cfg.relayer.clone(), pins, view.clone())?;
+    let mut seen = Seen::default();
+    loop {
+        let tick = relay.tick(Instant::now());
+        for (chain, e) in &tick.refused {
+            eprintln!("{chain:?}: {e}");
+        }
+        view.held.borrow().seen(&mut seen);
+        let mut failed = false;
+        for entry in fs::read_dir(&cfg.orders).map_err(io)? {
+            let path = entry.map_err(io)?.path();
+            if path.extension().is_none_or(|x| x != "json") || !path.is_file() { continue }
+            match read(&path).and_then(|request| solver.evm.check_chain().and_then(|_| solver.process(&seen, request))) {
+                Ok(status) => println!("{}: {status}", path.display()),
+                Err(e) => {
+                    failed = true;
+                    eprintln!("{}: {e}", path.display());
+                }
+            }
+        }
+        if args.once {
+            return if failed || !tick.refused.is_empty() { Err("one or more requests failed".into()) } else { Ok(()) };
+        }
+        std::thread::sleep(Duration::from_millis(cfg.relayer.poll_interval_ms.max(250)));
+    }
+}

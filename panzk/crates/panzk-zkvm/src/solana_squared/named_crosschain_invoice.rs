@@ -294,12 +294,31 @@ impl SolverQuoteValidator {
     pub fn validate(
         &self, plan: &Plan, note: &DrgPool5Note, record: &NoteRecord, funding: Funding, costs: Costs, now: u64,
     ) -> Result<ValidatedFill, Refused> {
+        self.validate_origin(self.route.origin(), plan, note, record, funding, costs, now)
+    }
+
+    /// TokenOrderEscrow binds the asset and contract into its own order
+    /// domain. All price, fee and spread inputs are in token base units.
+    pub fn validate_token(
+        &self, token: EvmAddress, plan: &Plan, note: &DrgPool5Note, record: &NoteRecord, funding: Funding, costs: Costs, now: u64,
+    ) -> Result<ValidatedFill, Refused> {
+        if token == [0; 20] {
+            return Err(Refused::Funding);
+        }
+        let r = &self.route;
+        let origin = H.keccak256_slices(&[b"DRGXC/TOKEN/v1", &[0; 24], &r.src_chain_id.to_be_bytes(), &r.escrow, &r.gate, &token]);
+        self.validate_origin(origin, plan, note, record, funding, costs, now)
+    }
+
+    fn validate_origin(
+        &self, origin: Hash, plan: &Plan, note: &DrgPool5Note, record: &NoteRecord, funding: Funding, costs: Costs, now: u64,
+    ) -> Result<ValidatedFill, Refused> {
         let id = plan.id().map_err(|_| Refused::Request)?;
         let mut funded = [0; 32];
         funded[31] = 1;
         if funding.chain != self.route.src_chain_id || funding.escrow != self.route.escrow
             || funding.order_id != id || funding.word != funded || self.payer == [0; 32] || self.payee == [0; 20]
-            || plan.origin != self.route.origin() || plan.invoice.scope != self.route.scope()
+            || plan.origin != origin || plan.invoice.scope != self.route.scope()
         {
             return Err(Refused::Funding);
         }

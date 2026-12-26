@@ -5,3 +5,7 @@
 pub mod admission;
 
 type Word = [u8; 32];
+type Address = [u8; 20];
+
+mod evm;
+pub mod service;

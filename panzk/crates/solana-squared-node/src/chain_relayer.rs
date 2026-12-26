@@ -194,11 +194,11 @@ pub struct Tick {
 
 // --- What endpoints say ---
 
-fn unhex(v: &Value, what: &'static str) -> Got<Vec<u8>> {
+pub(crate) fn unhex(v: &Value, what: &'static str) -> Got<Vec<u8>> {
     v.as_str().and_then(|s| s.strip_prefix("0x")).and_then(|s| hex::decode(s).ok()).ok_or(Malformed(what))
 }
 
-fn bytes<const N: usize>(v: &Value, what: &'static str) -> Got<[u8; N]> {
+pub(crate) fn bytes<const N: usize>(v: &Value, what: &'static str) -> Got<[u8; N]> {
     unhex(v, what)?.try_into().map_err(|_| Malformed(what))
 }
 
@@ -209,7 +209,7 @@ fn quantity(v: &Value, what: &'static str) -> Got<Vec<u8>> {
     Ok(b.into_iter().skip_while(|x| *x == 0).collect())
 }
 
-fn small(v: &Value, what: &'static str) -> Got<u64> {
+pub(crate) fn small(v: &Value, what: &'static str) -> Got<u64> {
     let b = quantity(v, what)?;
     if b.len() > 8 { Err(Malformed(what)) } else { Ok(b.iter().fold(0, |n, x| n << 8 | u64::from(*x))) }
 }
@@ -410,12 +410,16 @@ fn step(update: &Value, keys: Box<[u8; COMMITTEE]>, t: &Trust) -> Got<Step> {
 }
 
 /// Endpoints over HTTP.
-struct Http {
+pub(crate) struct Http {
     agent: ureq::Agent,
     most: u64,
 }
 
 impl Http {
+    pub(crate) fn new(most: u64) -> Self {
+        Self { agent: ureq::AgentBuilder::new().timeout(PATIENCE).redirects(0).build(), most }
+    }
+
     /// The answer, where there is one. What is said of a failure names no address.
     fn read(&self, r: Result<ureq::Response, ureq::Error>) -> Got<Option<Vec<u8>>> {
         let r = match r {
@@ -449,7 +453,7 @@ impl Http {
         }
     }
 
-    fn call(&self, url: &str, method: &str, params: Value) -> Got<Value> {
+    pub(crate) fn call(&self, url: &str, method: &str, params: Value) -> Got<Value> {
         Self::result(&mut self.post(url, &json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params }))?)
     }
 
@@ -481,7 +485,7 @@ impl Http {
     }
 
     /// The nodes to an account, and to each of `slots` in its storage, after the block `at`.
-    fn proof(&self, url: &str, account: &[u8; 20], slots: &[Word], at: u64) -> Got<(Vec<Vec<u8>>, Vec<Vec<Vec<u8>>>)> {
+    pub(crate) fn proof(&self, url: &str, account: &[u8; 20], slots: &[Word], at: u64) -> Got<(Vec<Vec<u8>>, Vec<Vec<Vec<u8>>>)> {
         const WHAT: &str = "a proof of an account";
         let v = self.call(url, "eth_getProof", json!([hex0(account), slots.iter().map(|s| hex0(s)).collect::<Vec<_>>(), format!("{at:#x}")]))?;
         let storage = v["storageProof"].as_array().filter(|l| l.len() == slots.len()).ok_or(Malformed(WHAT))?;
@@ -489,7 +493,7 @@ impl Http {
     }
 }
 
-fn hex0(b: &[u8]) -> String {
+pub(crate) fn hex0(b: &[u8]) -> String {
     format!("0x{}", hex::encode(b))
 }
 
