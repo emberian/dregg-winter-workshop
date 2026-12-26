@@ -868,7 +868,10 @@ impl<R: L1Rpc> VaultClient<R> {
             let finder = read.next().flatten();
             let seats = self.clean_stakers()?;
             let staker = seats.iter().find(|s| s.key == self.staker).copied().unwrap_or_default();
-            let stakers: Vec<_> = seats.iter().map(|s| Stake { key: s.key, vrf: s.vrf, bonded: s.bonded, place: s.place }).collect();
+            // A conviction leaves the record there for good, with nothing in it and no way to bond under its key again. It is no stake any more: a voter that is in this list still has something that
+            // the program can take, also one that unbonds and waits for its release.
+            let stakers: Vec<_> =
+                seats.iter().filter(|s| !s.convicted).map(|s| Stake { key: s.key, vrf: s.vrf, bonded: s.bonded, place: s.place }).collect();
             // The pool keeps a rolling history hash. Samasika uses the root of
             // the active stakes at their manifest positions, a different value.
             let table = table_of(&stakers);
@@ -1021,10 +1024,16 @@ impl<R: L1Rpc> VaultClient<R> {
         self.send(&[self.stake_ix(accounts, vault::encode_stake_withdraw_v3())?], &[key], HEAVY_UNITS)
     }
 
+    /// Take the bond of `voter` for two seals of one number, of the vault's log or of a batch. The record is by the key that votes, whoever paid for the bond, and the pool's own escrow pays the finder
+    /// and burns the rest: nothing of the vault's custody is named. The two signatures are the first instruction, which the program reads by that place, and the limit on units comes after both.
     pub(super) fn slash_equivocation(&self, voter: &Address, evidence: &Evidence) -> Result<u64, String> {
         let Evidence::DoubleSeal(pair) = evidence else {
             return Err("the stake program requires DoubleSeal evidence".into());
         };
+        // The program takes a record once. Whoever shows it the same again, as two watchtowers that both saw it do, would pay for a transaction that fails.
+        if self.clean_staker(voter)?.ok_or("no stake to take")?.convicted {
+            return Err("the bond of this voter was taken before".into());
+        }
         let signed = pair.each_ref().map(|(seal, sig)| (*voter, *sig, seal.to_bytes().to_vec()));
         let token = self.token(self.mint.as_array())?;
         let accounts = vault::stake_slash_equivocation_v3_accounts(

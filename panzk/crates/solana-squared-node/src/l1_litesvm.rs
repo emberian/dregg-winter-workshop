@@ -383,7 +383,8 @@ impl VaultClient<LiteSvmRpc> {
         Self::open_with_verifier(manifest, so_bytes, authority, payer, operator, None)
     }
 
-    pub(crate) fn open_with_verifier(manifest: &NetworkManifest, so_bytes: &[u8], authority: Keypair, payer: Keypair, operator: Keypair, verifier: Option<&[u8]>) -> Result<Self, String> {
+    /// [`Self::open_from_manifest`] with the program that checks a batch's proof given: the vault is opened and the operator bonded, and whoever else stakes does it after this.
+    pub fn open_with_verifier(manifest: &NetworkManifest, so_bytes: &[u8], authority: Keypair, payer: Keypair, operator: Keypair, verifier: Option<&[u8]>) -> Result<Self, String> {
         let rpc = LiteSvmRpc::with_verifier(manifest, so_bytes, verifier)?;
         for k in [&payer, &operator, &authority] {
             rpc.airdrop(&k.pubkey().to_bytes(), PURSE)?;

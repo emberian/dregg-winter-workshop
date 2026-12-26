@@ -912,8 +912,8 @@ impl<R: L1Rpc> VaultClient<R> {
         let own = operator.as_ref().map(|k| k.pubkey().to_bytes());
         let staker = own.map_or_else(|| manifest.operator_pubkey(), Ok)?;
         let tokens = own.map_or_else(|| manifest.operator_tokens(), |k| Ok(associated_token_address(&k, &mint)))?;
-        let clean = match (&manifest.execution, &manifest.custody) {
-            (L1ExecutionKind::L1ZkProof { .. }, Some(p)) => Some(clean::Settings {
+        let clean = match manifest.proof_programs() {
+            Some(p) => Some(clean::Settings {
                 programs: p.clone(),
                 handoff: if manifest.producers.is_some() { Handoff::from_body(manifest.vault_address()?, &[0; vault::HANDOFF_BODY]) } else { manifest.handoff()? },
                 unbond: manifest.unbond_slots,
@@ -922,7 +922,7 @@ impl<R: L1Rpc> VaultClient<R> {
                 slot_len: manifest.slot_len,
                 execution: execution_name(manifest)?,
             }),
-            _ => None,
+            None => None,
         };
         Ok(VaultClient {
             clean,

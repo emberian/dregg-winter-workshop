@@ -1138,6 +1138,17 @@ impl Seat {
         Ok(vec![send(from, WireMsg::AnchorOpened { seq, member: self.index, flow_share_hex, flow_proof_hex, tickets_hex: given.map(hex::encode) })])
     }
 
+    /// The signatures of the quorum under inputs that this member opens for, for the watchtowers of a network whose stake is in a program of its own. Whoever makes a batch has to show its seal to
+    /// those who open, and need tell nobody else: so a seat that sealed two things for one number is found by what the members of both tell, whoever made the two.
+    fn tells(&self, c: &Common, seq: u64, seal: &SealWire) -> Option<NodeEffect> {
+        c.manifest.proof_programs()?;
+        let SealWire::Ed25519 { signers } = seal else { return None };
+        let of = &self.sealed.get(&seq)?.1.seal;
+        let key = |(_, k, s): &(u16, String, String)| Some((<[u8; 32]>::try_from(hex::decode(k).ok()?).ok()?, <[u8; 64]>::try_from(hex::decode(s).ok()?).ok()?));
+        let by: Vec<_> = signers.iter().filter_map(key).collect();
+        Some(super::to_all(super::BroadcastTarget::AllWatchtowers, WireMsg::anchor_signed(of, &by)))
+    }
+
     fn strip(&mut self, c: &mut Common, from: PeerId, msg: &WireMsg) -> Result<Effects, String> {
         let mut s = Strip::read(msg)?;
         if c.knows(&s) {
@@ -1182,7 +1193,12 @@ impl Seat {
             WireMsg::DaSampleReply { .. } => Ok(vec![]),
             WireMsg::InclusionList { list_hex, actions } if c.chain.is_none() => self.hear_list(c, from, &list_hex, actions),
             WireMsg::ProposeAnchor { seq, inputs_hex, won_hex } => self.seal_inputs(c, wal, from, seq, unhex("a batch's inputs", &inputs_hex)?, won_hex.as_deref()),
-            WireMsg::AnchorSealed { seq, seal, .. } => self.open_inputs(c, wal, from, seq, &seal),
+            WireMsg::AnchorSealed { seq, seal, .. } => {
+                // It is told once the seal is checked and what it opens is in the log.
+                let mut out = self.open_inputs(c, wal, from, seq, &seal)?;
+                out.extend(self.tells(c, seq, &seal));
+                Ok(out)
+            }
             WireMsg::FetchTicketColumn { slab, ticket } => {
                 Ok(vec![send(from, tickets::column_msg(&self.tickets.as_ref().ok_or("this member has no tickets")?.column((slab, ticket))?))])
             }

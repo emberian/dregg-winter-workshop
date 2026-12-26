@@ -1,331 +1,259 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Two of seven seats, with a staker behind one of them, seal two anchors of one number. The watchtower finds it by itself, from what peers send it or from L1 alone; L1 takes the bonds of both and of the staker
-//! behind, gives the finder a tenth and burns the rest; and the five others, who were no quorum before, go on in the same epoch: they anchor, a batch settles with what they anchored, and so after the epoch ends.
+//! One of four seats seals two inputs for one batch. A watchtower that peers tell of both signatures finds it by itself and has the stake's own program take the bond: a tenth to the finder, the rest
+//! burnt, the record convicted for good. The three others are a quorum from the watchtower's next look at L1, in the same epoch, and nothing that the vault holds for its users has moved.
 //!
-//! The program is Lean's `vault_node.so` in LiteSVM, the nodes are [`NodeCore`]s, and what they submit goes through the client that a node has. What checks a batch's proof is a program of its own, whose
-//! verdict is written into its account here: the vault goes by that account.
+//! The programs are Lean's `vault_node.so` and `stake.so` in LiteSVM, the watchtower is a [`NodeCore`] and then a whole node over HTTP, and what it submits goes through the client that a node has.
 //!
-//!     cargo test --profile measure -p solana-squared-node --test watchtower_doubleseal_slash -- --nocapture
-
+//!     cargo test -p solana-squared-node --test watchtower_doubleseal_slash -- --nocapture
 #![cfg(feature = "litesvm-backend")]
 
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use dsig_solana_wire::bridge_vault::{
-    self as v, BATCH_SEED, CHECK_FLOWS, CHECK_SETTLE, D_CHAIN, DEPOSIT_SEED, EXIT_DEPTH, Header, RootPublicFrame, SETTLE, ULOG_SEED, exit_node, told_exits_chain, told_inputs_chain, ulog_evidence,
-};
-use dsig_solana_wire::claim_run::dg;
+use dsig_solana_wire::bridge_vault as v;
 use dsig_solana_wire::finality::AnchorSeal;
-use dsig_solana_wire::keccak::HostKeccak256 as H;
-use dsig_solana_wire::ledger_run::{Crossing, VALUE, ZERO, bytes as word_bytes, carried};
-use dsig_solana_wire::samasika::{EPOCH_SLOTS, Tip};
-use dsig_solana_wire::semvm::last_proof::{CHECK_WORDS, CHECKED, S_NAME, S_OPENER, S_STATEMENT, S_WORK, TAKE, TAKE_DECIDER_MODE, decider_key};
-use dsig_solana_wire::semvm::settle::DEPOSIT as FLOW_DEPOSIT;
+use dsig_solana_wire::keccak::{HostKeccak256, Keccak256Oracle as _};
 use ed25519_dalek::{Signer as _, SigningKey};
 use solana_address::Address as Pubkey;
-use solana_compute_budget_interface::ComputeBudgetInstruction;
-use solana_instruction::{AccountMeta, Instruction};
-use solana_keypair::Keypair;
 use solana_signer::Signer as _;
-use solana_squared_node::anchor::{AnchorError, AnchorVote, WitnessSeal, sign_anchor_ed25519_once};
-use solana_squared_node::cli::{KeygenOptions, bootstrap_l1, generate_cluster_configs};
-use solana_squared_node::config::{L1ExecutionKind, NetworkManifest, RoleConfig, load_ed25519_signing_key, load_solana_keypair};
+use solana_squared_node::anchor::{AnchorVote, WitnessSeal, batch_seal};
+use solana_squared_node::cli::{KeygenOptions, generate_cluster_configs};
+use solana_squared_node::config::{L1ExecutionKind, RoleConfig, load_ed25519_signing_key, load_solana_keypair};
 use solana_squared_node::core::{NodeCore, NodeEffect, NodeIn, vrf_secret};
-use solana_squared_node::l1::{InMemoryLiteSvmL1, L1Action, L1Adapter as _, L1Rpc as _};
-use solana_squared_node::vault_program::LEAN;
-use solana_squared_node::wal::{ReplayState, Wal};
-use solana_squared_node::wire::{PeerId, WireMsg, WsEvent};
-use solana_transaction::Transaction;
+use solana_squared_node::l1::{InMemoryLiteSvmL1, L1Action, L1Adapter as _, L1Rpc as _, LiteSvmRpcServer, associated_token_address, clean::Kind};
+use solana_squared_node::net::spawn_daemon_with_shutdown;
+use solana_squared_node::{peers, vault_program};
+use solana_squared_node::wire::{PeerId, RpcRequest, WireMsg, WsEvent};
 
-/// In least bonds. The second and the third seal twice.
-const STAKES: [u64; 7] = [310, 210, 140, 120, 90, 70, 60];
-const GUILTY: [usize; 2] = [1, 2];
-/// What somebody who runs no node has behind the second.
-const BEHIND: u64 = 150;
-const BOND: u64 = 1_000_000_000_000;
-/// The program that checks proofs, and its key's name.
-const DECIDER: [u8; 32] = [0xA3; 32];
-const DECIDER_KEY: [u8; 32] = [0xCD; 32];
-
-fn rw(k: Pubkey) -> AccountMeta {
-    AccountMeta::new(k, false)
-}
-fn ro(k: Pubkey) -> AccountMeta {
-    AccountMeta::new_readonly(k, false)
+fn vote(seat: u16, key: &SigningKey, seal: &AnchorSeal) -> AnchorVote {
+    AnchorVote::Ed25519 { seat, voter_pk: key.verifying_key().to_bytes(), sig: key.sign(&seal.to_bytes()).to_bytes() }
 }
 
-struct Net {
-    m: NetworkManifest,
-    l1: InMemoryLiteSvmL1,
-    /// The same L1 with the watchtower's purse.
-    finder: InMemoryLiteSvmL1,
-    payer: Keypair,
-    keys: Vec<SigningKey>,
-    logs: Vec<(Wal, ReplayState)>,
-    decider: [u8; 32],
+fn report(seal: &AnchorSeal, vote: &AnchorVote) -> WireMsg {
+    let AnchorVote::Ed25519 { voter_pk, sig, .. } = vote else { unreachable!() };
+    WireMsg::anchor_signed(seal, &[(*voter_pk, *sig)])
 }
 
-impl Net {
-    fn seal(&self, log_seq: u64, digest: u8) -> AnchorSeal {
-        AnchorSeal { vault: self.m.vault_address().unwrap(), log_seq, inputs_root: [digest; 32], zoda_da_root: [0xDA; 32] }
-    }
-
-    /// The seat signs by its log.
-    fn vote(&mut self, i: usize, s: &AnchorSeal) -> Result<AnchorVote, String> {
-        let (wal, said) = &mut self.logs[i];
-        sign_anchor_ed25519_once(wal, said, &self.keys[i], i as u16, s)
-    }
-
-    /// The seat signs whatever its log has.
-    fn anyway(&self, i: usize, s: &AnchorSeal) -> AnchorVote {
-        AnchorVote::Ed25519 { seat: i as u16, voter_pk: self.key(i), sig: self.keys[i].sign(&s.to_bytes()).to_bytes() }
-    }
-
-    fn key(&self, i: usize) -> [u8; 32] {
-        self.keys[i].verifying_key().to_bytes()
-    }
-
-    /// Show L1 the seal with these votes.
-    fn anchor(&self, seal: AnchorSeal, votes: &[AnchorVote]) -> Result<u64, String> {
-        self.l1.execute_action(&L1Action::AnchorMicroBatch { seal, signers: votes.iter().map(signed).map(|(k, s)| (0, k, s)).collect() })
-    }
-
-    fn send(&self, ixs: Vec<Instruction>) -> Result<u64, String> {
-        let all: Vec<_> = [ComputeBudgetInstruction::set_compute_unit_limit(1_400_000)].into_iter().chain(ixs).collect();
-        let tx = Transaction::new_signed_with_payer(&all, Some(&self.payer.pubkey()), &[&self.payer], self.l1.rpc.latest_blockhash().unwrap());
-        self.l1.rpc.submit(&tx.into()).map_err(|e| format!("{e:?}"))
-    }
-
-    fn pda(&self, seed: &[u8; 8], n: u64) -> Pubkey {
-        Pubkey::find_program_address(&[seed, &self.m.vault_address().unwrap(), &n.to_le_bytes()], &self.program()).0
-    }
-
-    fn program(&self) -> Pubkey {
-        Pubkey::new_from_array(self.m.program_id().unwrap())
-    }
-
-    /// Settle batch `h.seq`, which takes in the next entry of the queue and all of the log up to now.
-    fn settle(&self, last: Option<&Header>, post: [u64; 4]) -> Header {
-        let (s, vault) = (self.l1.observe_vault().unwrap(), self.m.vault_address().unwrap());
-        let account = |k: Pubkey| self.l1.rpc.accounts(&[k]).unwrap()[0].clone().unwrap();
-        let (n, to) = (5_000_000, [0x11 + s.seq as u8; 32]);
-        let mut to50 = [0; 50];
-        to50[..32].copy_from_slice(&to);
-        self.l1.deposit(n, &to50, Some(to)).unwrap();
-        let entry = self.pda(DEPOSIT_SEED, s.inbox);
-        let took = Crossing { to: dg(&to), n, kind: VALUE, data: carried(&dg(&to), &ZERO) };
-        let pre = self.l1.observe_vault().unwrap().state;
-        let frame = RootPublicFrame {
-            pre_root: dg(pre[..32].try_into().unwrap()),
-            post_root: post,
-            inputs_chain: told_inputs_chain(&[took]),
-            exits_root: told_exits_chain(&[]),
-            exits_total: 0,
-            exits_count: 0,
-            roster_or_qax_root: [0; 4],
-        };
-        let chain: [u8; 32] = account(Pubkey::new_from_array(vault)).data[v::V_INPUTS_CHAIN..v::V_INPUTS_CHAIN + 32].try_into().unwrap();
-        let words = frame.to_decider_words(self.m.step_chain().unwrap().instance(), 1, ulog_evidence(&chain, s.log_seq));
-        // The verdict, and an empty account for the vault's check of it.
-        let (verdict, check) = ([0xD0 + s.seq as u8; 32], [0xC0 + s.seq as u8; 32]);
-        let mut data = vec![0; S_WORK];
-        data[..8].copy_from_slice(&CHECKED.to_le_bytes());
-        data[S_NAME..S_NAME + 32].copy_from_slice(&DECIDER_KEY);
-        data[S_OPENER..S_STATEMENT].copy_from_slice(self.payer.pubkey().as_ref());
-        data[S_STATEMENT..S_STATEMENT + 8 * words.len()].copy_from_slice(&words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>());
-        self.l1.rpc.put(&verdict, &DECIDER, data).unwrap();
-        self.l1.rpc.put(&check, &self.m.program_id().unwrap(), vec![0; 8 * CHECK_WORDS]).unwrap();
-        let (verdict, check, at) = (Pubkey::new_from_array(verdict), Pubkey::new_from_array(check), Pubkey::new_from_array(vault));
-        let ix = |accounts, data| Instruction { program_id: self.program(), accounts, data };
-        let me = AccountMeta::new(self.payer.pubkey(), true);
-        self.send(vec![
-            ix(vec![me.clone(), ro(verdict), rw(check)], vec![TAKE, TAKE_DECIDER_MODE]),
-            ix(vec![me.clone(), ro(at), rw(check)], [&[CHECK_FLOWS, FLOW_DEPOSIT][..], &took.to_bytes()].concat()),
-            ix(vec![me.clone(), ro(at), rw(check)], [&[CHECK_SETTLE][..], &self.decider].concat()),
-        ])
-        .unwrap();
-        let mut after = [0; 50];
-        after[..32].copy_from_slice(&word_bytes(&post));
-        let h = Header {
-            instance: vault,
-            epoch: 0,
-            seq: s.seq,
-            prev_state: pre.try_into().unwrap(),
-            post_state: after,
-            zoda: [0; 144],
-            inbox: s.inbox + 1,
-            inbox_chain: account(entry).data[D_CHAIN..D_CHAIN + 32].try_into().unwrap(),
-            exits_root: (0..EXIT_DEPTH).fold([0; 32], |a, _| exit_node(&H, &a, &a)),
-            exits_total: 0,
-            tip: Tip { length: 0, slot: 0, counts: [0; 11] },
-            trail: last.map_or([0; 32], |l| l.leaves(&H)),
-        };
-        let instructions = Pubkey::from_str_const("Sysvar1nstructions1111111111111111111111111");
-        let accounts = vec![me, rw(at), rw(self.pda(BATCH_SEED, s.seq)), ro(entry), ro(self.pda(DEPOSIT_SEED, s.inbox + 1)), ro(instructions), ro(Pubkey::default()), ro(check)];
-        self.send(vec![ix(accounts, [&[SETTLE][..], &h.to_bytes()].concat())]).unwrap();
-        h
-    }
+fn peer(seal: &AnchorSeal, vote: &AnchorVote) -> NodeIn {
+    let msg = report(seal, vote);
+    NodeIn::ClientRpc { req_id: 1, req: RpcRequest::PeerMessage { from: PeerId::Producer(1), msg } }
 }
 
-fn signed(v: &AnchorVote) -> ([u8; 32], [u8; 64]) {
-    let AnchorVote::Ed25519 { voter_pk, sig, .. } = v else { unreachable!() };
-    (*voter_pk, *sig)
+fn submissions(effects: &[NodeEffect]) -> Vec<&L1Action> {
+    effects.iter().filter_map(|e| match e {
+        NodeEffect::SubmitL1(a) => Some(a),
+        _ => None,
+    }).collect()
 }
 
-/// What peers send a watchtower of a seal.
-fn told(seal: &AnchorSeal, votes: &[AnchorVote]) -> NodeIn {
-    NodeIn::Net { from: PeerId::Producer(0), msg: WireMsg::anchor_signed(seal, &votes.iter().map(signed).collect::<Vec<_>>()) }
+fn quiet(tower: &mut NodeCore, input: NodeIn) {
+    let effects = tower.handle(input).unwrap();
+    assert!(submissions(&effects).is_empty(), "{effects:?}");
+    assert!(!effects.iter().any(|e| matches!(e, NodeEffect::WsBroadcast(WsEvent::WatchtowerAlert { kind, .. }) if kind == "two_seals")));
 }
 
-fn up(m: &NetworkManifest, config: &Path, dir: &Path, l1: &InMemoryLiteSvmL1) -> NodeCore {
-    let mut n = NodeCore::open(&RoleConfig { wal_dir: dir.to_path_buf(), ..RoleConfig::load(config).unwrap() }, m).unwrap();
-    n.handle(NodeIn::L1Observed(l1.observe_vault().unwrap())).unwrap();
-    n
-}
-
-/// Whom the node has slashed for, and its alerts.
-fn does(out: &[NodeEffect]) -> (Vec<&L1Action>, usize) {
-    let acts = out.iter().filter_map(|e| if let NodeEffect::SubmitL1(a) = e { Some(a) } else { None }).collect();
-    (acts, out.iter().filter(|e| matches!(e, NodeEffect::WsBroadcast(WsEvent::WatchtowerAlert { kind, .. }) if kind == "two_seals")).count())
-}
-
-fn nothing(out: &[NodeEffect]) -> bool {
-    let (acts, alerts) = does(out);
-    acts.is_empty() && alerts == 0
-}
-
-fn whom(acts: &[&L1Action]) -> Vec<[u8; 32]> {
-    let mut all: Vec<_> = acts.iter().map(|a| if let L1Action::Slash { staker, .. } = a { *staker } else { panic!("{a:?}") }).collect();
-    all.sort_unstable();
-    all
+// Wait on the actual L1 observation, independent of polling speed on the host.
+fn wait_for_stake(base: &str, amount: u64) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let status: serde_json::Value = ureq::get(&format!("{base}/status"))
+            .timeout(Duration::from_secs(5)).call().unwrap().into_json().unwrap();
+        if status["ok"]["vault"]["staked"].as_u64() == Some(amount) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "watchtower did not see {amount}: {status}");
+        std::thread::sleep(Duration::from_millis(25));
+    }
 }
 
 #[test]
-fn two_seats_seal_twice_and_the_five_others_go_on() {
+fn watchtower_slashes_batch_equivocation_on_stake_so() {
     let dir = tempfile::tempdir().unwrap();
-    let o = KeygenOptions { producers: STAKES.to_vec(), seats: 9, provers: 1, pool: false, max_seqs: 1, slot_len: 1, wind_slots: 1 << 25, relays: Some(0), ..KeygenOptions::new(dir.path().join("net")) };
-    let made = generate_cluster_configs(&o).unwrap();
-    let mut m = made.manifest.clone();
-    let decider = decider_key(&H, &DECIDER, &DECIDER_KEY, &word_bytes(&m.step_chain().unwrap().instance()));
-    m.execution = L1ExecutionKind::in_room(format!("open:{}", hex::encode(decider)));
-    let l1 = bootstrap_l1(&m, LEAN, &made.keys_dir).unwrap();
-    let of = |name: &str| Arc::new(load_solana_keypair(made.keys_dir.join(name)).unwrap());
-    let finder = InMemoryLiteSvmL1::new(l1.rpc.clone(), &m, Some(of("finder.key")), None).unwrap();
-    let keys: Vec<SigningKey> = (0..7).map(|i| load_ed25519_signing_key(made.keys_dir.join(format!("committee-{i}.ed25519.key"))).unwrap()).collect();
-    let logs = (0..7).map(|i| Wal::open(dir.path().join(format!("seat-{i}.wal"))).unwrap()).map(|(w, r)| (w, ReplayState::from_records(&r))).collect();
-    let mut n = Net { payer: of("payer.key").insecure_clone(), m, l1, finder, keys, logs, decider };
+    let mut made = generate_cluster_configs(&KeygenOptions {
+        drawn: Some([0x52; 32]),
+        producers: vec![3, 2, 2, 1],
+        seats: 8,
+        pool: false,
+        tickets: 0,
+        max_seqs: 4,
+        provers: 1,
+        relays: Some(0),
+        execution: L1ExecutionKind::in_room(format!("open:{}", hex::encode([0x77; 32]))),
+        ..KeygenOptions::new(dir.path().join("net"))
+    }).unwrap();
+    let programs = made.manifest.custody.as_mut().unwrap();
+    programs.batch_circuit = [0x61; 32];
+    programs.escape_circuit = [0x62; 32];
+    programs.epoch_key_hash = [0x63; 32];
+    let stake = Pubkey::new_from_array(programs.stake);
+    let m = &made.manifest;
+    let (vault, mint, unit) = (m.vault_address().unwrap(), m.dregg_mint().unwrap(), m.min_bond);
+    let key = |name: &str| load_solana_keypair(made.keys_dir.join(name)).unwrap();
+    let seats: Vec<_> = (0..4).map(|i| load_ed25519_signing_key(made.keys_dir.join(format!("committee-{i}.ed25519.key"))).unwrap()).collect();
+    let voter = seats[2].verifying_key().to_bytes();
+    let operator = m.operator_pubkey().unwrap();
+    assert_ne!(operator, voter);
 
-    // Somebody stakes behind the second seat, and is counted there from the next epoch on.
-    let behind = SigningKey::from_bytes(&[0x72; 32]);
-    let who = behind.verifying_key().to_bytes();
-    n.l1.rpc.give_dregg(&n.m, &who, BEHIND * BOND).unwrap();
-    n.l1.airdrop(&who, 1_000_000_000).unwrap();
-    let staker = InMemoryLiteSvmL1::new(n.l1.rpc.clone(), &n.m, None, Some(Arc::new(Keypair::new_from_array(behind.to_bytes())))).unwrap();
-    staker.stake_behind(BEHIND * BOND, &vrf_secret(&behind).public().0, &n.key(GUILTY[0])).unwrap();
-    n.l1.warp_slots(EPOCH_SLOTS).unwrap();
-
-    let mut tower = up(&n.m, &made.watchtower, &dir.path().join("tower"), &n.l1);
-    let mut client = up(&n.m, &made.light_client, &dir.path().join("client"), &n.l1);
-    for node in [&tower, &client] {
-        let r = node.anchor_roster();
-        assert_eq!((r.active_stake(), r.seats[1].stake, r.others), (1_150 * BOND, 360 * BOND, 0));
+    // Open with the first producer. The same operator funds seat 2 with its
+    // separate voter's approval. The remaining producers fund themselves.
+    assert_eq!(vault_program::has().collect::<Vec<_>>(), [1, 2, 3, 4, 5, 6, 7]);
+    let verifier = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../dsig-v2/crates/dsig-lastproof/artifacts/wired-9.so")).unwrap();
+    let l1 = InMemoryLiteSvmL1::open_with_verifier(
+        m, vault_program::LEAN, key("authority.key"), key("payer.key"), key("operator.key"), Some(&verifier),
+    ).unwrap();
+    let client = |name: &str| {
+        let owner = Arc::new(key(name));
+        l1.airdrop(owner.pubkey().as_array(), 1_000_000_000).unwrap();
+        InMemoryLiteSvmL1::new(l1.rpc.clone(), m, Some(owner.clone()), Some(owner)).unwrap()
+    };
+    let bond = 2 * unit;
+    client("producer-1.key").stake(2 * unit, &vrf_secret(&seats[1]).public().0).unwrap();
+    l1.bond_for(bond, &vrf_secret(&seats[2]).public().0, &key("producer-2.key")).unwrap();
+    client("producer-3.key").stake(unit, &vrf_secret(&seats[3]).public().0).unwrap();
+    let pool = Pubkey::find_program_address(&[b"SSQSTPOL", &vault, &mint], &stake).0;
+    let record = |who: &[u8; 32]| Pubkey::find_program_address(&[b"SSQSTAKR", pool.as_ref(), who], &stake).0;
+    let escrow = Pubkey::find_program_address(&[b"SSQSTBND", pool.as_ref()], &stake).0;
+    let account = |at: Pubkey| l1.rpc.accounts(&[at]).unwrap().pop().unwrap().unwrap();
+    let tokens = |at| u64::from_le_bytes(account(at).data[64..72].try_into().unwrap());
+    let read_pool = || v::StakePoolV3::from_bytes(&account(pool).data).unwrap();
+    let seat = || v::StakerRecordV3::from_bytes(&account(record(&voter)).data).unwrap();
+    let bonds = l1.rpc.naming(&pool, 8).unwrap();
+    assert_eq!(bonds.len(), 4);
+    for tx in bonds {
+        let ix = &tx.message.instructions()[0];
+        assert_eq!((tx.message.static_account_keys()[ix.program_id_index as usize], ix.data[0]), (stake, v::OP_BOND));
     }
+    let before = seat();
+    assert_eq!((before.operator_owner, before.voter_ed25519, before.bonded_amount, before.convicted), (operator, voter, bond, false));
+    assert_eq!((read_pool().total_active_stake, tokens(escrow)), (8 * unit, 8 * unit));
 
-    // Entry 0: everybody seals one thing.
-    let zero = n.seal(0, 1);
-    let votes: Vec<_> = (0..7).map(|i| n.vote(i, &zero).unwrap()).collect();
-    n.anchor(zero, &votes).unwrap();
-    tower.handle(NodeIn::L1Observed(n.l1.observe_vault().unwrap())).unwrap();
-    assert!(nothing(&tower.handle(told(&zero, &votes)).unwrap()));
+    // Deposit the very same mint into the independent custody PDA.
+    let user = client("producer-1.key");
+    let source = associated_token_address(&seats[1].verifying_key().to_bytes(), &mint);
+    user.enqueue(Kind::Deposit, [0x81; 32], 5_000_000, None, &[], None).unwrap();
+    user.enqueue(Kind::Deposit, [0x82; 32], 123_456, None, &[], Some((mint, source))).unwrap();
+    let reserve = Pubkey::find_program_address(&[b"SSQRESRV", &vault, &mint], &m.program_id().unwrap().into()).0;
+    assert_eq!((l1.head().unwrap().reserve, tokens(reserve)), (5_000_000, 123_456));
+    let custody = || (account(vault.into()), account(reserve));
+    let reserves = custody();
+    let operator_record = account(record(&operator));
 
-    // Entry 1: the two seal one thing with the first seat, and another with the rest. Both have more than two thirds.
-    let (a, b) = (n.seal(1, 0xA), n.seal(1, 0xB));
-    let mut one = vec![n.vote(0, &a).unwrap()];
-    let mut two: Vec<_> = (3..7).map(|i| n.vote(i, &b).unwrap()).collect();
-    assert!(n.vote(0, &b).unwrap_err().contains("SignsOnce"));
-    for i in GUILTY {
-        one.push(n.anyway(i, &a));
-        two.push(n.anyway(i, &b));
+    let cfg = RoleConfig::load(&made.watchtower).unwrap();
+    let finder = load_solana_keypair(cfg.payer_key_file.as_ref().unwrap()).unwrap();
+    let bounty = Pubkey::new_from_array(associated_token_address(finder.pubkey().as_array(), &mint));
+    assert_eq!(bounty.to_bytes(), m.finder_tokens().unwrap());
+    l1.airdrop(finder.pubkey().as_array(), 1_000_000_000).unwrap();
+    let watcher = InMemoryLiteSvmL1::new(l1.rpc.clone(), m, Some(Arc::new(finder)), None).unwrap();
+    let was = watcher.observe_vault().unwrap();
+    let mut tower = NodeCore::open(&cfg, m).unwrap();
+    quiet(&mut tower, NodeIn::L1Observed(was.clone()));
+    let old = tower.anchor_roster();
+    assert_eq!((old.active_stake(), old.seats[2].stake), (8 * unit, bond));
+    let a = batch_seal(&vault, was.seq, b"batch A").unwrap();
+    let b = batch_seal(&vault, was.seq, b"batch B").unwrap();
+    assert_eq!(a.vault, HostKeccak256.keccak256_slices(&[b"SSQBATCH", &vault]));
+    let (one, two) = (vote(2, &seats[2], &a), vote(2, &seats[2], &b));
+    let direct = AnchorSeal { vault, ..b };
+    quiet(&mut tower, peer(&direct, &vote(2, &seats[2], &direct)));
+    quiet(&mut tower, peer(&a, &one));
+    quiet(&mut tower, peer(&a, &one));
+    quiet(&mut tower, peer(&b, &one));
+    let foreign = batch_seal(&[0x55; 32], was.seq, b"foreign").unwrap();
+    assert!(tower.handle(peer(&foreign, &vote(2, &seats[2], &foreign))).is_err());
+    let found = tower.handle(peer(&b, &two)).unwrap();
+    assert_eq!(found.iter().filter(|e| matches!(e, NodeEffect::WsBroadcast(WsEvent::WatchtowerAlert { kind, .. }) if kind == "two_seals")).count(), 1);
+    assert!(matches!(submissions(&found).as_slice(), [L1Action::Slash { staker, .. }] if *staker == voter));
+    quiet(&mut tower, peer(&b, &two));
+    assert_eq!(tower.anchor_roster(), old, "an accusation has no voting effect");
+
+    // Simulate a crash before submission. The durable copy must independently
+    // recover the action, even if neither peer returns.
+    drop(tower);
+    let mut tower = NodeCore::open(&cfg, m).unwrap();
+    let replayed = tower.handle(NodeIn::L1Observed(was.clone())).unwrap();
+    assert!(matches!(submissions(&replayed).as_slice(), [L1Action::Slash { staker, .. }] if *staker == voter));
+
+    // An independent daemon receives only the two signed HTTP reports. It
+    // submits the transaction and refreshes its own view through Solana RPC.
+    let rpc = LiteSvmRpcServer::spawn(&l1, "127.0.0.1:0").unwrap();
+    let mut local = m.clone();
+    local.l1_rpc_url = rpc.url.clone();
+    assert_eq!(solana_squared_node::l1::rpc_url(&local), rpc.url);
+    let live = RoleConfig {
+        wal_dir: dir.path().join("live"),
+        bind_addr: "127.0.0.1:0".into(),
+        auth_token: None,
+        outside: true,
+        poll_interval_ms: 100,
+        ..cfg.clone()
+    };
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let daemon = rt.block_on(spawn_daemon_with_shutdown(live, local)).unwrap();
+    let base = format!("http://{}", daemon.addr);
+    wait_for_stake(&base, 8 * unit);
+    let send = |seal, vote| peers::post(
+        &format!("{base}/peer"), &seats[1], &vault, PeerId::Producer(1), PeerId::Watchtower(0), &report(seal, vote),
+    ).unwrap();
+    send(&a, &one);
+    assert!(!seat().convicted);
+    send(&b, &two);
+    wait_for_stake(&base, 6 * unit);
+    rt.block_on(daemon.shutdown());
+    drop(rpc);
+    let now = watcher.observe_vault().unwrap();
+    quiet(&mut tower, NodeIn::L1Observed(now.clone()));
+
+    // Inspect the landed instructions, including each signature, key and message reference.
+    let tx = l1.rpc.naming(&record(&voter), 1).unwrap().pop().unwrap();
+    let keys = tx.message.static_account_keys();
+    assert_eq!(keys[0].to_bytes(), m.finder_pubkey().unwrap());
+    let [ed, slash, ..] = tx.message.instructions() else { panic!("missing slash") };
+    assert_eq!(keys[ed.program_id_index as usize], Pubkey::from_str_const("Ed25519SigVerify111111111111111111111111111"));
+    assert_eq!(ed.data[..2], [2, 0]);
+    for (i, (seal, signed)) in [(a, one), (b, two)].into_iter().enumerate() {
+        let AnchorVote::Ed25519 { sig, .. } = signed else { unreachable!() };
+        let field = |n: usize| {
+            let at = 2 + 14 * i + 2 * n;
+            u16::from_le_bytes(ed.data[at..at + 2].try_into().unwrap()) as usize
+        };
+        assert_eq!([field(1), field(3), field(5), field(6)], [0xffff, 0xffff, 112, 0xffff]);
+        assert_eq!(ed.data[field(0)..field(0) + 64], sig);
+        assert_eq!(ed.data[field(2)..field(2) + 32], voter);
+        assert_eq!(ed.data[field(4)..field(4) + 112], seal.to_bytes());
     }
-    let before = tower.anchor_roster();
-    for (seal, votes) in [(&a, &one), (&b, &two)] {
-        WitnessSeal::assemble_ed25519(seal, &before, votes).unwrap().verify(seal, &before).unwrap();
-    }
-    // L1 takes the first that comes, and the other fails there.
-    n.anchor(a, &one).unwrap();
-    n.anchor(b, &two).unwrap_err();
+    assert_eq!(keys[slash.program_id_index as usize], stake);
+    assert_eq!(slash.data, [v::OP_SLASH_EQUIVOCATION, 0]);
+    let named: Vec<_> = slash.accounts.iter().map(|i| keys[*i as usize]).collect();
+    assert_eq!(named, [pool, record(&voter), escrow, bounty, mint.into(), account(mint.into()).owner.into(),
+        Pubkey::from_str_const("Sysvar1nstructions1111111111111111111111111")]);
+    assert!(!keys.contains(&vault.into()) && !keys.contains(&reserve));
 
-    // Whoever makes up a second seal of a seat on the rules shows nothing.
-    assert!(nothing(&tower.handle(told(&a, &one)).unwrap()));
-    let (key, sig) = signed(&one[0]);
-    let made_up = AnchorVote::Ed25519 { seat: 0, voter_pk: key, sig };
-    assert!(nothing(&tower.handle(told(&b, &[made_up])).unwrap()));
+    // Whoever shows the same again is refused before anything is sent: the program would take the fee and nothing else.
+    let again = submissions(&found)[0].clone();
+    assert!(watcher.execute_action(&again).unwrap_err().contains("taken before"));
+    assert_eq!(l1.rpc.naming(&record(&voter), 8).unwrap().len(), 2, "the bond and what took it");
 
-    // The other seal comes from a peer, and the watchtower does the rest.
-    let out = tower.handle(told(&b, &two)).unwrap();
-    let (acts, alerts) = does(&out);
-    let mut guilty = GUILTY.map(|i| n.key(i));
-    guilty.sort_unstable();
-    assert_eq!((whom(&acts), alerts), (guilty.to_vec(), 2));
-
-    // One that no peer tells anything reads both on L1 and finds the same.
-    let mut alone = up(&n.m, &made.watchtower, &dir.path().join("alone"), &n.l1);
-    let shown = n.finder.seals_shown(1).unwrap();
-    assert_eq!(shown.len(), 2, "the seal that L1 took, and the one it did not");
-    let found: Vec<_> = shown.iter().flat_map(|(s, by)| alone.handle(NodeIn::Net { from: PeerId::Watchtower(0), msg: WireMsg::anchor_signed(s, by) }).unwrap()).collect();
-    assert_eq!(whom(&does(&found).0), guilty);
-
-    // L1 takes 210 and 140 of the seats and 150 of the staker behind.
-    let was = n.l1.observe_vault().unwrap();
-    for a in &acts {
-        println!("slash and its shares: {} units", n.finder.execute_action(a).unwrap());
-    }
-    let now = n.l1.observe_vault().unwrap();
-    assert_eq!((now.finder_dregg - was.finder_dregg, was.dregg_supply - now.dregg_supply), (50 * BOND, 450 * BOND), "a tenth to the finder, the rest burnt");
-    assert_eq!((was.staked, now.staked), (1_150 * BOND, 650 * BOND));
-    let paid = n.l1.staker(&who).unwrap().unwrap();
-    assert_eq!((paid.bonded, paid.unbonding, paid.convicted), (0, 0, false));
-    assert!(GUILTY.iter().all(|i| n.l1.staker(&n.key(*i)).unwrap().unwrap().convicted));
-    assert!([0, 3, 4, 5, 6].iter().all(|i| n.l1.staker(&n.key(*i)).unwrap().unwrap().bonded == STAKES[*i] * BOND));
-    // Said again it takes nothing more.
-    for a in &acts {
-        n.finder.execute_action(a).unwrap();
-    }
-    assert_eq!(n.l1.observe_vault().unwrap().staked, now.staked);
-
-    // The nodes go by what is left from their next look on, in the same epoch.
-    assert_eq!(now.tables.last().map(|t| (t.epoch, t.left)), was.tables.last().map(|t| (t.epoch, 650 * BOND)));
-    for node in [&mut tower, &mut client] {
-        node.handle(NodeIn::L1Observed(now.clone())).unwrap();
-        let r = node.anchor_roster();
-        assert_eq!((r.active_stake(), r.seats[1].stake, r.seats[2].stake, r.others), (650 * BOND, 0, 0, 0));
-    }
-
-    // Entry 2: 650 of 1,150 were no quorum, and they are one now. The two convicted add nothing.
-    let next = n.seal(2, 3);
-    let honest: Vec<_> = [0, 3, 4, 5, 6].iter().map(|i| n.vote(*i, &next).unwrap()).collect();
-    let roster = client.anchor_roster();
-    assert!(matches!(WitnessSeal::assemble_ed25519(&next, &before, &honest), Err(AnchorError::InsufficientStake { .. })));
-    WitnessSeal::assemble_ed25519(&next, &roster, &honest).unwrap().verify(&next, &roster).unwrap();
-    let bought: Vec<_> = honest[..1].iter().cloned().chain(GUILTY.map(|i| n.anyway(i, &next))).collect();
-    assert!(WitnessSeal::assemble_ed25519(&next, &roster, &bought).is_err());
-    n.anchor(next, &bought).unwrap_err();
-    n.anchor(next, &honest).unwrap();
-    let first = n.settle(None, [20, 21, 22, 23]);
-    assert_eq!(n.l1.observe_vault().unwrap().seq, 1);
-
-    // The epoch ends, and the next one's table has nobody in it who cannot sign: 520 of 650.
-    n.l1.warp_slots(EPOCH_SLOTS).unwrap();
-    let later = n.l1.observe_vault().unwrap();
-    assert_eq!(later.tables.last().map(|t| t.left), Some(650 * BOND));
-    client.handle(NodeIn::L1Observed(later)).unwrap();
-    let last = n.seal(3, 4);
-    let some: Vec<_> = [0, 3, 4].iter().map(|i| n.vote(*i, &last).unwrap()).collect();
-    WitnessSeal::assemble_ed25519(&last, &client.anchor_roster(), &some).unwrap();
-    n.anchor(last, &some).unwrap();
-    n.settle(Some(&first), [30, 31, 32, 33]);
-    let end = n.l1.observe_vault().unwrap();
-    assert_eq!((end.seq, end.log_seq, end.frozen), (2, 4, false));
-    assert!(n.l1.rpc.accounts(&[n.pda(ULOG_SEED, 3)]).unwrap()[0].is_some());
+    let after = seat();
+    assert!(after.convicted);
+    assert_eq!((after.bonded_amount, after.unbonding_amount), (0, 0));
+    assert_eq!(was.dregg_supply - now.dregg_supply, bond * 9 / 10);
+    assert_eq!((now.finder_dregg - was.finder_dregg, tokens(bounty)), (bond / 10, bond / 10));
+    assert_eq!((read_pool().total_active_stake, tokens(escrow)), (6 * unit, 6 * unit));
+    assert_eq!(account(record(&operator)), operator_record);
+    assert_eq!(custody(), reserves);
+    assert_eq!((now.slot, now.tables[0].epoch, now.tables[0].left), (was.slot, was.tables[0].epoch, 6 * unit));
+    let left = tower.anchor_roster();
+    assert_eq!((left.active_stake(), left.seats[2].stake, left.others), (6 * unit, 0, 0));
+    let next = batch_seal(&vault, was.seq + 1, b"next").unwrap();
+    let honest = [vote(0, &seats[0], &next), vote(1, &seats[1], &next)];
+    assert!(WitnessSeal::assemble_ed25519(&next, &old, &honest).is_err());
+    WitnessSeal::assemble_ed25519(&next, &left, &honest).unwrap().verify(&next, &left).unwrap();
+    l1.warp_slots(151).unwrap();
+    quiet(&mut tower, NodeIn::L1Observed(watcher.observe_vault().unwrap()));
+    drop(tower);
+    let mut restarted = NodeCore::open(&cfg, m).unwrap();
+    quiet(&mut restarted, NodeIn::L1Observed(watcher.observe_vault().unwrap()));
+    quiet(&mut restarted, peer(&a, &vote(2, &seats[2], &a)));
+    quiet(&mut restarted, peer(&b, &vote(2, &seats[2], &b)));
 }

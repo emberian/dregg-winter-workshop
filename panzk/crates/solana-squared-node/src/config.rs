@@ -352,6 +352,12 @@ impl ProgramEntry {
 }
 
 impl NetworkManifest {
+    /// The programs of a network whose batches L1 settles by a proof: custody, the stake and the calls out are a program each there. The client and the nodes go by this one answer, so that what a
+    /// watchtower finds is what the client can show the stake's program.
+    pub(crate) fn proof_programs(&self) -> Option<&crate::l1::clean::Programs> {
+        self.custody.as_ref().filter(|_| matches!(self.execution, L1ExecutionKind::L1ZkProof { .. }))
+    }
+
     /// The manifest in the file `path`, or, where that is a URL, the one that a network shows strangers there ([`Self::for_strangers`]).
     pub fn load(path: impl AsRef<Path>) -> Result<Self, String> {
         let p = path.as_ref();

@@ -60,7 +60,8 @@ An alarm is also a line `ALARM <kind>: …` in the node's log, and `alarms` in `
 | Kind of alarm | Raised by | What it means |
 |---|---|---|
 | `equivocation`, `broken_preconf` | the watchtower | The operator signed two promises of one number, or Solana settled another batch than it promised |
-| `two_blocks`, `two_statements` | the watchtower | A producer or a staker signed two of what it may sign one of. The watchtower sends the evidence to Solana |
+| `two_blocks`, `two_statements` | the watchtower | A producer or a staker signed two of what it may sign one of. The watchtower sends the evidence to Solana where the vault holds the stakes. `stake.so` takes no bond for these, so on a network that settles by proofs the alarm is all |
+| `two_seals` | the watchtower | A seat signed two seals of one number: of an entry of the vault's log, or of the inputs of one batch. The watchtower sends both signatures to Solana, where the bond is taken: by `stake.so` on a network that settles by proofs, a tenth to the finder and the rest burnt. Producers tell the watchtowers each signature when it comes, and members those of a seal they open for |
 | `committee_double_vote`, `committee_bad_release` | a sequencer | A member voted for two batches in one round, or released what does not open the batch. `detail` names the member |
 | `zoda_strip` | the watchtower | The operator signed data that does not open under its header |
 | `batch_late`, `wind_out` | the watchtower | A batch waits for its operator, or none came for so long that the vault is wound out |

@@ -713,6 +713,8 @@ struct Sealing {
     /// Where there are many producers: the slot that this one won for the batch, what shows that, and the proof of it, which the seats ask for, once it is made.
     won: Option<(Win, Making, Option<String>)>,
     votes: SealVotes,
+    /// The seats whose signature of these inputs the watchtowers were told ([`Sequencer::tells`]).
+    told: BTreeSet<u16>,
     required: RequiredColumns,
     inputs_hex: Arc<String>,
     seal: Option<SealWire>,
@@ -1598,7 +1600,7 @@ impl Sequencer {
         });
         let width = c.tickets.as_ref().map_or(0, |t| t.slab.roots.len());
         let required = RequiredColumns::new(of.envelopes.iter().map(ticket_of), |at| self.columns.get(at).is_some_and(|k| k.len() == width));
-        let s = Sealing { public, of, required, inputs_hex: Arc::new(hex::encode(inputs)), won: won.transpose()?, votes: SealVotes::default(), seal: None, shares: BTreeMap::new(), proofs: BTreeMap::new(), given: BTreeMap::new(), since_ms: c.now_ms, sent_ms: c.now_ms, sent: 0, sealed_ms: 0 };
+        let s = Sealing { public, of, required, inputs_hex: Arc::new(hex::encode(inputs)), won: won.transpose()?, votes: SealVotes::default(), told: BTreeSet::new(), seal: None, shares: BTreeMap::new(), proofs: BTreeMap::new(), given: BTreeMap::new(), since_ms: c.now_ms, sent_ms: c.now_ms, sent: 0, sealed_ms: 0 };
         out.extend(s.asks().map(|m| to_all(BroadcastTarget::AllCommittee, m)));
         self.sealing = Some(s);
         Ok(out)
@@ -1744,6 +1746,22 @@ impl Sequencer {
         let s = self.sealing.as_mut().expect("a sealing");
         (s.sent_ms, s.sent) = (c.now_ms, s.sent + 1);
         Ok(out)
+    }
+
+    /// What the watchtowers are told of a member's signature of the inputs that are being sealed: its seat, what it signed, and the message. Where the stake is in a program of its own, that program
+    /// takes the bond of a voter for two seals of one batch, and a watchtower finds the two only if it hears of each. So each signature is told when it comes, before a quorum has signed and whether or
+    /// not this batch is ever made: a member that signs one thing for this producer and another for the next is found by what both of them tell.
+    fn tells(&self, c: &Common, from: PeerId, seq: u64, vote: &[u8]) -> Option<(u16, AnchorSeal, NodeEffect)> {
+        c.manifest.proof_programs()?;
+        let s = self.sealing.as_ref().filter(|_| seq == self.head.seq)?;
+        let vote = AnchorVote::from_bytes(vote)?;
+        // The program reads Ed25519 signatures. A roster of more seats than those can be of signs with keys that it does not read.
+        let AnchorVote::Ed25519 { seat, voter_pk, sig } = &vote else { return None };
+        if from != PeerId::Committee(u32::from(*seat)) || s.told.contains(seat) {
+            return None;
+        }
+        c.sealers(c.header_before(seq)).ok()?.is_vote(&s.of.seal, &vote).ok()?;
+        Some((*seat, s.of.seal, to_all(BroadcastTarget::AllWatchtowers, WireMsg::anchor_signed(&s.of.seal, &[(*voter_pk, *sig)]))))
     }
 
     /// A member's signature of the inputs. With more than two thirds of them, or of the stake, what is to be opened is asked for.
@@ -3726,7 +3744,17 @@ impl Sequencer {
             }
             WireMsg::FetchOpened { seq } => Ok(self.opened.get(&seq).map(|m| send(from, m.clone())).into_iter().collect()),
             WireMsg::InclusionList { list_hex, actions } if self.turn.is_none() => self.hear_list(c, &list_hex, actions),
-            WireMsg::CastAnchorVote { seq, vote_wire_hex } => self.on_sealed(c, wal, from, seq, &unhex("a seal", &vote_wire_hex)?),
+            WireMsg::CastAnchorVote { seq, vote_wire_hex } => {
+                let vote = unhex("a seal", &vote_wire_hex)?;
+                let tells = self.tells(c, from, seq, &vote);
+                let mut out = self.on_sealed(c, wal, from, seq, &vote)?;
+                if let Some((seat, seal, msg)) = tells {
+                    // Inputs that are made again for the number are another seal, and its signatures are told as well. One that came to nothing above is told when it comes again.
+                    self.sealing.iter_mut().filter(|s| s.of.seal == seal).for_each(|s| drop(s.told.insert(seat)));
+                    out.push(msg);
+                }
+                Ok(out)
+            }
             WireMsg::AnchorSealed { seq, named_hex, seal } if matches!(from, PeerId::Producer(_)) => self.leave(c, seq, &named_hex, &seal),
             WireMsg::AnchorSpent { seq, member, orders_hex, tickets } => self.on_spent(c, wal, from, seq, member, &orders_hex, &tickets),
             WireMsg::FetchTicketColumn { slab, ticket } => Ok(self.columns.get(&(slab, ticket)).into_iter().flat_map(|k| k.values()).map(|k| send(from, tickets::column_msg(k))).collect()),
@@ -4038,6 +4066,44 @@ mod tests {
         let Some(SealWire::Ed25519 { signers }) = shows.seal else { unreachable!() };
         assert_eq!(signers.as_ptr(), signers_ptr);
         assert!(s.sealing.is_none());
+    }
+
+    /// Where the stake is in a program of its own, the watchtowers hear of a member's signature of the inputs when it comes, long before a quorum, and once; and of nothing that is no member's
+    /// signature of these inputs.
+    #[test]
+    fn a_producer_tells_the_watchtowers_what_each_member_sealed() {
+        use ed25519_dalek::Signer as _;
+        let dir = tempfile::tempdir().unwrap();
+        let o = KeygenOptions {
+            max_seqs: 2, max_rounds: 1, ticket_bits: 0, execution: L1ExecutionKind::in_room(format!("open:{}", hex::encode([0x77; 32]))),
+            ..KeygenOptions::new(dir.path().join("net"))
+        };
+        let made = generate_cluster_configs(&o).unwrap();
+        let told = |manifest: &crate::config::NetworkManifest, wal: &str| {
+            let cfg = RoleConfig { wal_dir: dir.path().join(wal), ..RoleConfig::load(&made.sequencer).unwrap() };
+            let mut node = NodeCore::open(&cfg, manifest).unwrap();
+            let Role::Sequencer(s) = &mut node.of else { unreachable!() };
+            s.seal(&node.common, PublicPart { slot: 1, deposits: vec!["ab".repeat(64)], ..Default::default() }, None).unwrap();
+            let (seq, seal) = (s.head.seq, s.sealing.as_ref().unwrap().of.seal);
+            assert_eq!(seal.vault, crate::anchor::batch_domain(&node.common.env.instance));
+            let key = load_ed25519_signing_key(made.keys_dir.join("committee-1.ed25519.key")).unwrap();
+            let vote = |of: &AnchorSeal| AnchorVote::Ed25519 { seat: 1, voter_pk: key.verifying_key().to_bytes(), sig: key.sign(&of.to_bytes()).to_bytes() };
+            let mut cast = |from: u32, v: &AnchorVote| s.on_msg(&mut node.common, &mut node.wal, PeerId::Committee(from), WireMsg::CastAnchorVote { seq, vote_wire_hex: hex::encode(v.to_bytes()) });
+            let heard = |out: Effects| -> Vec<WireMsg> {
+                out.into_iter().filter_map(|e| if let NodeEffect::Broadcast { target: BroadcastTarget::AllWatchtowers, msg } = e { Some(msg) } else { None }).collect()
+            };
+            // Of other inputs, and in another member's name.
+            assert!(cast(1, &vote(&AnchorSeal { inputs_root: [9; 32], ..seal })).is_err());
+            assert!(cast(2, &vote(&seal)).is_err());
+            let first = heard(cast(1, &vote(&seal)).unwrap());
+            assert!(heard(cast(1, &vote(&seal)).unwrap()).is_empty(), "each signature once");
+            (first, WireMsg::anchor_signed(&seal, &[(key.verifying_key().to_bytes(), key.sign(&seal.to_bytes()).to_bytes())]))
+        };
+        let (first, signed) = told(&made.manifest, "wal");
+        assert_eq!(serde_json::to_value(&first).unwrap(), serde_json::to_value([&signed]).unwrap());
+        // A vault that holds its stakes itself takes none for a batch's seals, and nobody is told of them.
+        let own = crate::config::NetworkManifest { custody: None, ..made.manifest.clone() };
+        assert!(told(&own, "own").0.is_empty());
     }
 
     /// A sequencer that went down after it logged a settlement and before the checkpoint makes that batch again, and lets go of its

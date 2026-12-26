@@ -60,6 +60,11 @@ pub enum AnchorError {
     InsufficientStake { signed_stake: u64, active_stake: u64 },
 }
 
+/// The name under which the seats sign what a batch takes in. The stake program takes a bond for two seals of one number under it, as it does for two under the vault's own name, and never for one of each.
+pub fn batch_domain(instance: &[u8; 32]) -> [u8; 32] {
+    HostKeccak256.keccak256_slices(&[b"SSQBATCH", instance])
+}
+
 /// What the seats seal of batch `seq` before any of its orders is opened: the bytes of its inputs, and what they are published under. Whoever has the bytes makes it, so nobody signs for inputs that it does
 /// not have.
 ///
@@ -68,7 +73,7 @@ pub enum AnchorError {
 pub fn batch_seal(instance: &[u8; 32], seq: u64, inputs: &[u8]) -> Result<AnchorSeal, String> {
     let (zoda, _) = panzk_zkvm::solana_squared::batch::publish(inputs).map_err(|e| format!("the inputs of batch {seq}: {e:?}"))?;
     Ok(AnchorSeal {
-        vault: HostKeccak256.keccak256_slices(&[b"SSQBATCH", instance]),
+        vault: batch_domain(instance),
         log_seq: seq,
         inputs_root: HostKeccak256.keccak256(inputs),
         zoda_da_root: HostKeccak256.keccak256(&zoda),
@@ -1014,7 +1019,7 @@ impl WitnessSeal {
     }
 }
 
-/// Self-proving `DoubleSeal` equivocation evidence for `SLASH (40)` / `SHARE (69)`.
+/// Self-proving `DoubleSeal` equivocation evidence for `SLASH (40)` / `SHARE (69)`, and for `OP_SLASH_EQUIVOCATION (4)` of the stake program.
 /// Can never convict an honest validator running `SignsOnce` ([`sign_anchor_ed25519_once`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DoubleSealEvidence {
@@ -1052,6 +1057,9 @@ impl DoubleSealEvidence {
 /// How far behind the log's next number, and ahead of it, a seal is remembered.
 pub const SEALS_BEHIND: u64 = 1024;
 pub const SEALS_AHEAD: u64 = 64;
+/// How many batches past the last one that L1 settled a batch's seal is remembered at least. A batch is sealed when it is made and settled when it is proved, so the next number to seal is ahead of L1's by
+/// what is made in the time a proof takes.
+pub const BATCHES_UNSETTLED: u64 = 1024;
 /// The most seals that are remembered.
 const MOST_SEALS: usize = 1 << 16;
 
@@ -1067,11 +1075,17 @@ impl SeenAnchorSeals {
     /// Take a seal that `voter` signed, where the log's next number is `next`: the two that convict it, if it signed another at this number. The caller says that the voter has a stake and the vault is
     /// its own. A signature that does not verify, or a number that is far from the log's, leaves nothing here.
     pub fn see(&mut self, next: u64, voter: [u8; 32], seal: AnchorSeal, sig: [u8; 64]) -> Option<DoubleSealEvidence> {
-        let from = next.saturating_sub(SEALS_BEHIND);
+        self.see_until(next, next, voter, seal, sig)
+    }
+
+    /// [`Self::see`] where the numbers go on past what L1 has: `settled` is the next that L1 waits for, and `next` (no less) the next that is sealed, as far as the caller knows. What is remembered is from
+    /// [`SEALS_BEHIND`] before the first to [`SEALS_AHEAD`] after the second. A voter fills no more than that, and when all of them fill it the lowest numbers go first.
+    pub fn see_until(&mut self, settled: u64, next: u64, voter: [u8; 32], seal: AnchorSeal, sig: [u8; 64]) -> Option<DoubleSealEvidence> {
+        let from = settled.saturating_sub(SEALS_BEHIND);
         if self.of.first_key_value().is_some_and(|e| e.0.0 < from) {
             self.of = self.of.split_off(&(from, [0; 32]));
         }
-        if !(from..=next.saturating_add(SEALS_AHEAD)).contains(&seal.log_seq) {
+        if !(from..=next.max(settled).saturating_add(SEALS_AHEAD)).contains(&seal.log_seq) {
             return None;
         }
         if let Some((was, by)) = self.of.get(&(seal.log_seq, voter)) {
@@ -1438,6 +1452,11 @@ mod tests {
         assert_eq!(seen.len(), 2);
         let far = at(9 + SEALS_AHEAD + 1, 1);
         assert!(seen.see(9, who, far, sign(&far)).is_none() && seen.len() == 2, "ahead of what anybody seals");
+        // Batches are sealed ahead of what L1 has settled: the same seal is in reach when the caller knows how far.
+        let (mut batches, twin) = (SeenAnchorSeals::default(), AnchorSeal { inputs_root: [0xEE; 32], ..far });
+        assert!(batches.see_until(9, far.log_seq, who, far, sign(&far)).is_none() && batches.len() == 1);
+        assert!(batches.see(9, who, twin, sign(&twin)).is_none(), "out of reach, nothing is compared");
+        assert_eq!(batches.see_until(9, far.log_seq, who, twin, sign(&twin)).map(|e| e.first_msg), Some(far.to_bytes()));
         // The log goes on, and what is far behind is let go.
         let late = at(9 + SEALS_BEHIND + 1, 1);
         seen.see(late.log_seq, who, late, sign(&late));
