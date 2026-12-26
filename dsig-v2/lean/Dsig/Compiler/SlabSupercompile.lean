@@ -244,7 +244,7 @@ theorem insAll_mem : ∀ (l : List Nat) (m : Std.HashSet Nat) (a : Nat), a ∈ l
 
 /-- Two witnesses of a defining row that agree on the words it reads agree on the word it defines. -/
 theorem Kind.unique {k : Kind} {x : Nat} {r : SlabAndRow} (h : k.defines x r = true) {v w : Nat → BitVec 64} (hv : r.Sat v) (hw : r.Sat w)
-    (agree : ∀ i, i ≠ x → v i = w i) : v x = w x := by
+    (agree : ∀ i ∈ (k.step x r).reads, v i = w i) : v x = w x := by
   simp only [Kind.defines, Bool.and_eq_true, Bool.not_eq_true', List.contains_eq_mem, decide_eq_false_iff_not] at h
   let known := insAll {} (k.step x r).reads
   have ok : stepsOk known [k.step x r] = true := by
@@ -253,7 +253,7 @@ theorem Kind.unique {k : Kind} {x : Nat} {r : SlabAndRow} (h : k.defines x r = t
   have reach : (knownAfter known [k.step x r]).contains x = true := insAll_mem _ _ x (.inl (by rw [Kind.dsts]; exact List.mem_singleton_self x))
   have start : ∀ i, known.contains i = true → v i = w i := fun i hi => by
     rcases contains_insAll _ _ _ hi with h1 | h1
-    · exact agree i fun e => h.2 (e ▸ h1)
+    · exact agree i h1
     · simp at h1
   have a := runSteps_eq w _ known v ok (fun s hs => by rw [List.mem_singleton.1 hs]; exact (k.holds x r w).2 hw) start x reach
   have b := runSteps_eq v _ known v ok (fun s hs => by rw [List.mem_singleton.1 hs]; exact (k.holds x r v).2 hv) (fun _ _ => rfl) x reach
@@ -355,7 +355,11 @@ theorem Src.form_zero {c : Circuit} {s : Src} {L : SlabLin} (h : s.form c = some
           by_cases iy : i = y
           · simp [iy]
           · simp [iy, ix]
-        have := Kind.unique hd h3 h1 fun i hi => by simp [upd, hi]
+        have := Kind.unique hd h3 h1 fun i hi => by
+          have ix : i ≠ x := by
+            simp only [Kind.defines, Bool.and_eq_true, Bool.not_eq_true', List.contains_eq_mem, decide_eq_false_iff_not] at hd
+            exact fun eq => hd.2 (eq ▸ hi)
+          simp [upd, ix]
         rw [eval_xor, eval_word, eval_word, ← this]
         simp [upd]
       · cases h
