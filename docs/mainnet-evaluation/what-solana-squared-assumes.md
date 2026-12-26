@@ -45,9 +45,9 @@ What is proved of Solana² is proved under premises. This page has those that ar
 | `Dreggference.Finality.Trie.Binds` | no keccak collision between the two walks' hashed nodes (located) |
 | `Dsig.Crypto.PqSequentialBeacon.Broken` | no collision among the inputs Q hashed (located) |
 | `Dsig.Spine.BinPcsPaths.CollisionAmong` | no same-address collision among the node calls hashed (located) |
-| `PanZk.Bushel.MerkleCollisionIn` | located collision of leaf or node among the blocks hashed |
+| `PanZk.Bushel.MerkleCollisionIn` | distinct leaves have distinct digests, as do distinct node pairs, among the inputs compared. With the store in hand, `updateFields_of_checked_log` proves the batch result from checked leaf and node records |
 | `PanZk.Pool.Pool5Consolidate.ActiveInPool` | rules out the empty-leaf and located-collision cases ActiveResolved leaves |
-| `PanZk.ZkLean.SemVmBook.CollisionAmong` | located collision among the blocks the run queried |
+| `PanZk.ZkLean.SemVmBook.CollisionAmong` | no distinct blocks in the run and statement share a digest. Given a scoped run, `receiver_of_checked_log` excludes all three hash events by checking a shared record for both lists |
 | `PanZk.Zkvm.SbpfWordSem.CollisionIn` | located collision among the compressed inputs |
 | `PanZk.Zkvm.SemVmRootBound.Broken` | located collision among the blocks Q |
 | `PanZk.Zkvm.StraightlineIvcReduction.CollisionFree` | no two logged queries share a digest (located to the log) |
@@ -89,8 +89,8 @@ What is proved of Solana² is proved under premises. This page has those that ar
 | `PanZk.Bushel.AgentContinuation.CallTree.VerifierSound` | the private DSIG proof sound at the receipt a theorem holds (ea250797c) |
 | `PanZk.Bushel.PqSmartWallet.BatchProof.KnownAt` | knowledge soundness of the batch proof at the proof in hand |
 | `PanZk.Bushel.PqSmartWallet.DecodedBatchProof.KnownAt` | knowledge soundness of the decoded batch proof at the proof in hand |
-| `PanZk.Bushel.RefinementContract.IntegrityCarriers` | each message of the trace shown extracts or forfeits, at the state before it |
-| `PanZk.Bushel.SolanaSquaredInterop.Hosted` | the proof system, for the class's key |
+| `PanZk.Bushel.RefinementContract.IntegrityCarriers` | each accepted message of a deployment extracts or forfeits at the state before it. For the reference court, `court_carriers` proves this and `court_conserves_or_forfeits` applies it to a checked challenge docket |
+| `PanZk.Bushel.SolanaSquaredInterop.Hosted` | soundness of a leg proof at the class key when the session is private. With the session in hand, `hosted_replay` proves Hosted for a backend that checks the proof and replays the journal at that key |
 | `PanZk.Bushel.ZkTlsProvenance.Concrete.CircuitExtraction` | knowledge soundness at one shown proof, with an extractor (eaf6c5ea2) |
 | `PanZk.Zkvm.InferenceGateComplete.GateProofs` | soundness of the backend for the gate key's three circuits, at the proofs an action shows |
 | `PanZk.Zkvm.InferenceGateVault.Shown` | the model evaluated as the claim says, from the shown receipt |
@@ -209,7 +209,7 @@ What is proved of Solana² is proved under premises. This page has those that ar
 
 | Where it enters | What is taken there |
 |---|---|
-| `PanZk.Bushel.IdealVat.HonestWatcherWithin` | an honest watcher refutes every false pending claim before its deadline |
+| `PanZk.Bushel.IdealVat.HonestWatcherWithin` | a live watcher can see false claims and refutes them in time. `watcher_of_resolved` certifies the start of any ideal history that resolves them. With both vats present, `watcher_iff_actions` bounds the actions needed by the number of pending claims |
 
 ### STAKE-LOTTERY
 
@@ -323,7 +323,7 @@ What is proved of Solana² is proved under premises. This page has those that ar
 | Where it enters | What is taken there |
 |---|---|
 | `PanZk.Bushel.SolanaSquaredBridge.Proves` | completeness of the native verifier |
-| `PanZk.Bushel.WalletAuthority.Signs` | the key's holder can sign any fitting message (signing completeness) |
+| `PanZk.Bushel.WalletAuthority.Signs` | a holder can sign every fitting message for future calls. For `cold_exit_with`, `cold_rotate_with`, `queued_exit_with` and `recovers_with`, signing readiness reduces to the approvals and releases for that path |
 | `PanZk.Zkvm.InferenceGateComplete.FallbackProves` | completeness of the backend for the fallback circuit |
 
 ### COMPILED-LEAN
