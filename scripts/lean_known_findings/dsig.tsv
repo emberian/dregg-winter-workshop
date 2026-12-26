@@ -142,7 +142,7 @@ premise never established	Dsig.Piop.Twist.Wide.V.WordsOk	trust: the openings of 
 premise never established	Dsig.Piop.Twist.Wide.WData.Good	meant: the good-table case of the soundness split; the other case is bounded
 premise never established	Dsig.Piop.ZkSound.SliceInvOk	meant: the inverse-column case of the soundness split; the other case is bounded
 premise never established	Dsig.Policy.StatefulGuardrail.Policy.WF	size: policy weights below 2^16 and cap below 2^40
-premise never established	Dsig.Policy.StatefulGuardrail.TokenScheme.Unforgeable	trust: the tokens shown that verify were issued by an honest log
+premise never established	Dsig.Policy.StatefulGuardrail.TokenScheme.Unforgeable	trust: the notary's signature on (root, leaves) at the roots shown, and that it signs only its accumulator's roots (the accumulator's half: rootScheme_unforgeable)
 premise never established	Dsig.Sheetpan.FftSound.Placed	run: where the layer's round chain sits in the recursion table
 premise never established	Dsig.Sheetpan.FftSound.Recorded	run: the layer transcript recorded at the parameter words
 premise never established	Dsig.Sheetpan.Piece.Holds	run: a piece's regions and links hold on the trace
