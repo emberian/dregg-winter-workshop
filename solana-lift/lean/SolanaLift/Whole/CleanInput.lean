@@ -1,4 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
+import Dsig.Tooth
 import SolanaLift.Whole.Clean
 import SolanaLift.Vault.Given
 
@@ -47,6 +48,27 @@ private theorem walkedKey_eq {g₀ g m : GuestMem} {A L : Nat → Nat} {D l i : 
   · rw [lit_toNat (by omega)]
     omega
 
+/-- Recover the instruction byte and both original input keys from the
+dispatcher's account walk. The intervening tag store cannot redirect either
+key, even though it changes the heap. -/
+theorem SettleInput.of_walk {r : Past_} {g : GuestMem} {A L : Nat → Nat} {D l : Nat}
+    (flat : Flat r.input) (walk : Walks r.runtime r.input g)
+    (began : Began r.input g 7 A L D l) (tag : wd g tagAt = some (.ofNat opSettle)) :
+    SettleInput r (keyOf_ g A 1) (keyOf_ g A 2) := by
+  obtain ⟨n, m, t, eval, src, kept, stored⟩ := walk
+  obtain ⟨_, _, _, _, _, account, _⟩ := walked flat eval
+  rw [at_val] at stored
+  exact ⟨n, m, eval, account.flat, src.trans (stored.symm.trans tag),
+    walkedKey_eq began account.flat kept (by decide), walkedKey_eq began account.flat kept (by decide)⟩
+
+/-- Changing either public account changes the request, independent of
+the supplied evaluation fuel. -/
+#tooth wrong_input_keys : ∀ {r : Past_} {v a w b : Dg}, SettleInput r v a →
+    (v ≠ w ∨ a ≠ b) → ¬ SettleInput r w b := by
+  rintro r v a w b ⟨_, _, one, _, _, hv, ha⟩ changed ⟨_, _, two, _, _, hw, hb⟩
+  cases Stm.eval_one one two
+  exact changed.elim (fun bad => bad (hv.symm.trans hw)) (fun bad => bad (ha.symm.trans hb))
+
 theorem Transition.settled {day : Runtime} {K : List UInt8 → Nat → UInt64} {Q : Asked}
     {I v a : Dg} {Vs : Dg → Prop} {r : Past_}
     (t : Transition day K Q I Vs r) (req : SettleInput r v a) : Settlement I r v a := by
@@ -68,7 +90,7 @@ theorem Transition.settled {day : Runtime} {K : List UInt8 → Nat → UInt64} {
   rw [← vk, ← ak]
   exact (result rfl).2.2
 
-#assert_std_axioms Transition.settled
+#assert_std_axioms SettleInput.of_walk wrong_input_keys Transition.settled
 end SolanaLift.Vault.Clean
 
 namespace SolanaLift.SolanaSquared.Whole
