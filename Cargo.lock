@@ -2624,7 +2624,10 @@ dependencies = [
  "dsig-keccak-gkr",
  "dsig-lattice-pcs",
  "dsig-sidecar",
+ "dsig-slab",
+ "dsig-twist",
  "dsig-whir",
+ "sha2 0.10.9",
 ]
 
 [[package]]
