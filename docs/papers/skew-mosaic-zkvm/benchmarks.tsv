@@ -1,0 +1,10 @@
+host	fixture	words	twist	ands	mul	bytes	cu	first	second	instructions	cycles	checkout	executable	source_fields
+source	Direct	512	--	128	0	--	--	--	--	--	--	14cda3bff	--	words+ands+mul
+source	Virtual	256	--	128	0	--	--	--	--	--	--	14cda3bff	--	words+ands+mul
+source	Stitch	128	3	3	0	--	--	--	--	--	--	14cda3bff	--	words+twist+ands+mul
+overlay	Interest	16384	40	5931	64	205432	--	154.477	23.816	--	--	335176772	--	ands+mul
+remote	RV-0	--	268	--	--	667688	--	--	--	--	--	14cda3bff	--	twist
+remote	RV-1	--	454	--	--	670592	--	--	--	--	--	14cda3bff	--	twist
+remote	RV-2	--	352	--	--	667272	--	--	--	--	--	14cda3bff	--	twist
+persvati	PCS-20	16384	--	--	--	85104	--	1.690	13.010	194395006	51806886	16d59fc25	--	words
+Agave	Pool5	12992	--	13081	--	258377	90564307	--	--	--	--	run16	--	--

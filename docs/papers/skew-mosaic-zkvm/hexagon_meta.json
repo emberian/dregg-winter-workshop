@@ -1,0 +1,50 @@
+{
+  "title": "Skew Multi-Region Lifting, Virtual Mosaic Spartan, and Stateless Holography Accumulation",
+  "abstract": "A verifier can know a loop before it knows how often the loop will run. We separate three choices that this observation leaves open. Where may a specialized execution return to an interpreter? Which columns of its witness must a prover commit? Which evaluations can a parent proof leave to a root verifier? We derive an ordered handover rule, an exact projection of aligned multilinear tables and a decomposition of virtual columns by the arguments that supply them. A three-input RV64 experiment uses one registered key for 114, 148 and 144 execution steps. A separate 64-lane fixture reduces the direct witness table from 512 to 256 words. We give the assumptions behind the hiding and soundness calculations, including a conditional error budget for a million-node proof graph. Compiled Lean statements and counterexamples delimit each result. The implementations and measurements carry separate evidence.",
+  "comments": "Hexagon Math, Monograph 1. Compiled theorem statements, verification tools and benchmark records accompany the source.",
+  "subject": "cs.LO",
+  "crossListSubjects": [
+    "cs.CR",
+    "cs.PL",
+    "cs.PF"
+  ],
+  "mscCodes": [
+    "68Q60",
+    "68N20"
+  ],
+  "tags": [
+    "Lean 4",
+    "verified compilation",
+    "multilinear commitments",
+    "zero knowledge",
+    "holography accumulation",
+    "RISC-V",
+    "sBPF"
+  ],
+  "authorshipMode": "no-human-author-claimed",
+  "authors": [
+    {
+      "name": "Ember Arlynx",
+      "orcid": "0009-0002-3750-9516"
+    }
+  ],
+  "submittingContributorIndex": 0,
+  "sponsorName": "Ember Arlynx",
+  "aiSystems": [
+    {
+      "provider": "OpenAI",
+      "model": "GPT-6.3 Astra"
+    },
+    {
+      "provider": "Moonshot AI",
+      "model": "Kimi"
+    }
+  ],
+  "humanUnderstanding": "unknown",
+  "provenance": "AI-generated manuscript based on the workshop sources. Lean prints the types of the selected theorems and checks their axiom closures. Prose, empirical records and the correspondence to Rust require separate review. Sponsor and licensing fields are draft metadata pending confirmation.",
+  "correctnessConfirmed": false,
+  "communityInterestConfirmed": false,
+  "citationsConfirmed": false,
+  "license": "CC BY 4.0",
+  "rightsConfirmed": false
+}
