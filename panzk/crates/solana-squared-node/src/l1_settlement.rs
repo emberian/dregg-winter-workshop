@@ -166,3 +166,63 @@ pub fn vouched<E>(mut ask: impl FnMut(SettlementOp) -> Result<bool, E>) -> Resul
     }
     k7(&mut ask)
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CleanOp {
+    Refund,
+    Settle,
+    Unstage,
+    Verify,
+    Upload,
+    Ready,
+    Current,
+}
+
+impl CleanOp {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Refund => "refund",
+            Self::Settle => "settle",
+            Self::Unstage => "unstage",
+            Self::Verify => "verify",
+            Self::Upload => "upload",
+            Self::Ready => "ready",
+            Self::Current => "current",
+        }
+    }
+}
+
+pub fn clean<E>(mut ask: impl FnMut(CleanOp) -> Result<bool, E>) -> Result<bool, E> {
+    fn k2<E>(ask: &mut impl FnMut(CleanOp) -> Result<bool, E>) -> Result<bool, E> {
+        ask(CleanOp::Refund)?;
+        Ok(true)
+    }
+    fn k3<E>(ask: &mut impl FnMut(CleanOp) -> Result<bool, E>) -> Result<bool, E> {
+        ask(CleanOp::Refund)?;
+        Ok(false)
+    }
+    fn k4<E>(ask: &mut impl FnMut(CleanOp) -> Result<bool, E>) -> Result<bool, E> {
+        if ask(CleanOp::Settle)? { k2(ask) } else { k3(ask) }
+    }
+    fn k5<E>(ask: &mut impl FnMut(CleanOp) -> Result<bool, E>) -> Result<bool, E> {
+        ask(CleanOp::Unstage)?;
+        k4(ask)
+    }
+    fn k6<E>(ask: &mut impl FnMut(CleanOp) -> Result<bool, E>) -> Result<bool, E> {
+        ask(CleanOp::Unstage)?;
+        k3(ask)
+    }
+    fn k7<E>(ask: &mut impl FnMut(CleanOp) -> Result<bool, E>) -> Result<bool, E> {
+        if ask(CleanOp::Verify)? { k5(ask) } else { k6(ask) }
+    }
+    fn k8<E>(ask: &mut impl FnMut(CleanOp) -> Result<bool, E>) -> Result<bool, E> {
+        if ask(CleanOp::Upload)? { k7(ask) } else { k6(ask) }
+    }
+    fn k9<E>(ask: &mut impl FnMut(CleanOp) -> Result<bool, E>) -> Result<bool, E> {
+        if ask(CleanOp::Ready)? { k5(ask) } else { k8(ask) }
+    }
+    fn k10<E>(ask: &mut impl FnMut(CleanOp) -> Result<bool, E>) -> Result<bool, E> {
+        if ask(CleanOp::Current)? { k9(ask) } else { k6(ask) }
+    }
+    k10(&mut ask)
+}

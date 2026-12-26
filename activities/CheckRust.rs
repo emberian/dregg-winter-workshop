@@ -264,6 +264,9 @@ fn native_calls_match_lean() {
     audit.compare("vouched", "Settlement", "Settlement.vouched", |f| {
         settlement::vouched(|op| f(label(op, op.name())))
     });
+    audit.compare("clean", "Settlement.Clean", "Settlement.Clean.driver", |f| {
+        settlement::clean(|op| f(label(op, op.name())))
+    });
     audit.capacity();
     eprintln!(
         "Rust visited {} terminal traces and {} interrupted dispatches.",

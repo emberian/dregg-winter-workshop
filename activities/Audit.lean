@@ -78,3 +78,15 @@ import Settlement
 #assert_std_axioms Settlement.willing_answers
 #assert_std_axioms Settlement.restart_settles
 #assert_std_axioms Settlement.restart_finds
+#assert_std_axioms Settlement.native_restart
+#assert_std_axioms Settlement.Clean.checked
+#assert_std_axioms Settlement.Clean.attempt_safe
+#assert_std_axioms Settlement.Clean.history_counts
+#assert_std_axioms Settlement.Clean.past_only_refunds
+#assert_std_axioms Settlement.Clean.restart_settles
+#assert_std_axioms Settlement.Clean.restart_refunds
+#assert_std_axioms Settlement.Clean.native_restart
+#assert_std_axioms Settlement.Clean.recover_after_settlement
+#assert_std_axioms Settlement.Clean.lost_confirmation
+#assert_std_axioms Settlement.Clean.lost_then_refunded
+#assert_std_axioms Settlement.Clean.rejects_mutations
