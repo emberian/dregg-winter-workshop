@@ -77,43 +77,43 @@ fn panel() -> Code {
         _ => unreachable!("a number"),
     };
     let below = |x, y| Tm::Op(bits(4), b(x), b(y));
-    let short = |i| Fm::Eq(Tm::Op(bits(0), b(at(5, i)), b(n(0))), at(5, i));
+    let short = |r| Fm::Eq(Tm::Op(bits(0), b(Tm::Reg(r)), b(n(0))), Tm::Reg(r));
     let nth = |k, r| Tm::Rd(b(n(5)), b(plus(Tm::Reg(r), n(k))));
-    let signed = |k| Fm::Eq(Tm::Sig(b(at(0, k)), b(at(1, 2)), b(at(5, 4)), b(n(0))), n(1));
-    let none_in = || all([Fm::Eq(at(2, 0), n(0)), Fm::Eq(at(2, 1), n(0))]);
-    let vote = hash(at(0, 1), hash(at(5, 2), hash(at(5, 3), n(21))));
-    let seal = Tm::Sig(b(nth(5, 0)), b(nth(21, 0)), b(at(5, 2)), b(n(0)));
-    let sealed = all([Fm::Eq(nth(13, 0), n(1)), Fm::Eq(below(Tm::Reg(0), at(5, 0)), n(1)), Fm::Eq(hash(Tm::Reg(3), Tm::Reg(0)), nth(21, 0)), Fm::Eq(seal, n(1))]);
-    let seat = seq(vec![
-        Code::Assert(or(Fm::Eq(nth(13, 0), n(0)), sealed)),
-        Code::Set(Tm::Reg(3)),
-        Code::Set(plus(Tm::Reg(3), nth(13, 1))),
-        Code::Set(hash(Tm::Reg(3), nth(5, 2))),
-        Code::Set(plus(Tm::Reg(3), n(1))),
-    ]);
-    let fund = all([Fm::Eq(at(1, 0), at(1, 1)), Fm::Eq(at(3, 0), n(0)), Fm::Eq(at(3, 1), n(0))]);
-    let rest = all([Fm::Eq(at(1, 0), n(2)), Fm::Eq(at(1, 1), n(2)), none_in(), signed(3)]);
+    let is = |r, x| Fm::Eq(Tm::Reg(r), n(x));
+    let read = |l: &[(u64, u64)]| l.iter().map(|(t, i)| Code::Set(at(*t, *i))).collect::<Vec<_>>();
+    let start = [read(&[(5, 3), (5, 1), (5, 0), (5, 2)]), vec![
+        Code::Set(hash(at(0, 1), hash(Tm::Reg(0), hash(Tm::Reg(3), n(21))))),
+        Code::Set(n(0)),
+        Code::Set(hash(Tm::Reg(3), Tm::Reg(4))),
+        Code::Set(n(0)),
+    ]].concat();
+    let seal = Tm::Sig(b(Tm::Reg(1)), b(Tm::Reg(0)), b(Tm::Reg(7)), b(n(0)));
+    let sealed = all([is(2, 1), Fm::Eq(below(Tm::Reg(3), Tm::Reg(8)), n(1)), Fm::Eq(hash(Tm::Reg(6), Tm::Reg(3)), Tm::Reg(0)), Fm::Eq(seal, n(1))]);
+    let seat = [
+        vec![Code::Set(nth(13, 0)), Code::Set(nth(5, 1)), Code::Set(nth(21, 2)), Code::Assert(or(is(2, 0), sealed))],
+        vec![Code::Set(Tm::Reg(10)); 5],
+        vec![Code::Set(plus(Tm::Reg(10), Tm::Reg(7))), Code::Set(hash(Tm::Reg(10), Tm::Reg(7))), Code::Set(plus(Tm::Reg(10), n(1)))],
+    ].concat();
+    // From here on: the number of the one-time key, what goes out at the second port and the first, what comes in at them, the leg's digest, the state after and before; then the loop's.
+    let statement = read(&[(1, 0), (1, 1), (1, 2), (2, 0), (2, 1), (3, 0), (3, 1), (5, 4)]);
+    let signed = |k| Fm::Eq(Tm::Sig(b(at(0, k)), b(Tm::Reg(5)), b(Tm::Reg(0)), b(n(0))), n(1));
+    let none_in = || and(is(4, 0), is(3, 0));
+    let fund = all([Fm::Eq(Tm::Reg(7), Tm::Reg(6)), is(2, 0), is(1, 0)]);
+    let rest = all([is(7, 2), is(6, 2), none_in(), signed(3)]);
     let quorum = all([
-        short(0),
-        short(1),
-        short(2),
-        Fm::Eq(Tm::Reg(1), at(0, 0)),
-        Fm::Eq(below(at(5, 0), n(PANEL_SEATS as u64 + 1)), n(1)),
-        Fm::Eq(below(at(5, 0), at(5, 1)), n(0)),
-        Fm::Eq(below(at(5, 0), plus(at(5, 1), at(5, 1))), n(1)),
-        Fm::Eq(below(Tm::Reg(2), at(5, 1)), n(0)),
+        short(13),
+        short(14),
+        short(12),
+        Fm::Eq(Tm::Reg(9), at(0, 0)),
+        Fm::Eq(below(Tm::Reg(13), n(PANEL_SEATS as u64 + 1)), n(1)),
+        Fm::Eq(below(Tm::Reg(13), Tm::Reg(14)), n(0)),
+        Fm::Eq(below(Tm::Reg(13), plus(Tm::Reg(14), Tm::Reg(14))), n(1)),
+        Fm::Eq(below(Tm::Reg(10), Tm::Reg(14)), n(0)),
     ]);
-    let commits = all([Fm::Eq(at(5, 3), n(1)), Fm::Eq(at(3, 0), at(0, 4)), Fm::Eq(at(3, 1), at(0, 5)), signed(2)]);
-    let pays = or(commits, and(Fm::Eq(at(5, 3), n(2)), signed(3)));
-    let take = all([Fm::Eq(at(1, 0), n(1)), Fm::Eq(at(1, 1), n(2)), none_in(), quorum, pays]);
-    seq(vec![
-        Code::Set(vote),
-        Code::Set(n(0)),
-        Code::Set(hash(at(5, 0), at(5, 1))),
-        Code::Set(n(0)),
-        Code::Loop(bits(PANEL_SEATS as u64), Box::new(seat)),
-        Code::Assert(or(fund, or(rest, take))),
-    ])
+    let commits = all([is(15, 1), Fm::Eq(Tm::Reg(2), at(0, 4)), Fm::Eq(Tm::Reg(1), at(0, 5)), signed(2)]);
+    let pays = or(commits, and(is(15, 2), signed(3)));
+    let take = all([is(7, 1), is(6, 2), none_in(), quorum, pays]);
+    seq(vec![seq(start), Code::Loop(bits(PANEL_SEATS as u64), Box::new(seq(seat))), seq(statement), Code::Assert(or(fund, or(rest, take)))])
 }
 
 /// **The programs of the closed step book** (Lean `programs`), in the order of their lanes: the two verifiers of one message of the wallet with two assets and a

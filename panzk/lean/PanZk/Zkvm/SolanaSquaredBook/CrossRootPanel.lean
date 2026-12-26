@@ -66,48 +66,58 @@ def below (a b : Tm) : Tm := .op (lit 8 4) a b
 /-- `a` has 64 bits: the unit's sum with zero is `a`. -/
 def short (a : Tm) : Fm := .eq (.op (lit 8 0) a (num 0)) a
 
-/-- What all who are of one mind in one view seal, but for the place. -/
-def voteTm : Tm := .hash (word 0 1) (.hash (word 5 2) (.hash (word 5 3) (num tag)))
+/-! ### The registers
 
-/-- One place. The registers are the place, the root so far, how many sealed so far, and the vote. -/
+A read of a tape is most of what the lane costs, so a word that is asked for more than once is read once and kept. A loop's turn finds what it needs at the same places as the turn before, so each
+turn sets again what it is given. -/
+
+/-- One place. The registers are the place, the root so far, how many sealed so far, the vote, the view, `m`, `l` and the outcome, before and after. On the way the first three are what the place sealed, its key and
+whether it has sealed. -/
 def seatCode : Code :=
-  .seq (.assert (.or (.eq (nth 13 0) (num 0))
-      (.and (.eq (nth 13 0) (num 1)) (.and (.eq (below (.reg 0) (word 5 0)) (num 1))
-        (.and (.eq (.hash (.reg 3) (.reg 0)) (nth 21 0)) (.eq (.sig (nth 5 0) (nth 21 0) (word 5 2) (num 0)) (num 1)))))))
-    (.seq (.set (.reg 3))
-      (.seq (.set (.add (.reg 3) (nth 13 1)))
-        (.seq (.set (.hash (.reg 3) (nth 5 2)))
-          (.set (.add (.reg 3) (num 1))))))
+  .seq (.set (nth 13 0)) (.seq (.set (nth 5 1)) (.seq (.set (nth 21 2))
+    (.seq (.assert (.or (.eq (.reg 2) (num 0))
+        (.and (.eq (.reg 2) (num 1)) (.and (.eq (below (.reg 3) (.reg 8)) (num 1))
+          (.and (.eq (.hash (.reg 6) (.reg 3)) (.reg 0)) (.eq (.sig (.reg 1) (.reg 0) (.reg 7) (num 0)) (num 1)))))))
+      (.seq (.set (.reg 10)) (.seq (.set (.reg 10)) (.seq (.set (.reg 10)) (.seq (.set (.reg 10)) (.seq (.set (.reg 10))
+        (.seq (.set (.add (.reg 10) (.reg 7))) (.seq (.set (.hash (.reg 10) (.reg 7))) (.set (.add (.reg 10) (num 1)))))))))))))
+
+/-- Before the places: the outcome, `l`, `m` and the view, what all who are of one mind in that view seal but for the place, and the count, the root and the place to begin with. -/
+def startCode : Code :=
+  .seq (.set (word 5 3)) (.seq (.set (word 5 1)) (.seq (.set (word 5 0)) (.seq (.set (word 5 2))
+    (.seq (.set (.hash (word 0 1) (.hash (.reg 0) (.hash (.reg 3) (num tag))))) (.seq (.set (num 0)) (.seq (.set (.hash (.reg 3) (.reg 4))) (.set (num 0))))))))
+
+/-- After them: the statement's words and the number of the one-time key. Then the registers are that number, what goes out at the second port and the first, what comes in at them, the leg's digest, the state after
+and before, and from the eighth on those of the loop. -/
+def readCode : Code :=
+  .seq (.set (word 1 0)) (.seq (.set (word 1 1)) (.seq (.set (word 1 2)) (.seq (.set (word 2 0)) (.seq (.set (word 2 1)) (.seq (.set (word 3 0)) (.seq (.set (word 3 1)) (.set (word 5 4))))))))
 
 /-- Nothing comes in. -/
-def noneIn : Fm := .and (.eq (word 2 0) (num 0)) (.eq (word 2 1) (num 0))
+def noneIn : Fm := .and (.eq (.reg 4) (num 0)) (.eq (.reg 3) (num 0))
 
 /-- The holder of the key at word `k` of the key's tape signed the leg. -/
-def signed (k : Nat) : Fm := .eq (.sig (word 0 k) (word 1 2) (word 5 4) (num 0)) (num 1)
+def signed (k : Nat) : Fm := .eq (.sig (word 0 k) (.reg 5) (.reg 0) (num 0)) (num 1)
 
 /-- Anybody adds to it. -/
-def fundFm : Fm := .and (.eq (word 1 0) (word 1 1)) (.and (.eq (word 3 0) (num 0)) (.eq (word 3 1) (num 0)))
+def fundFm : Fm := .and (.eq (.reg 7) (.reg 6)) (.and (.eq (.reg 2) (num 0)) (.eq (.reg 1) (num 0)))
 
 /-- The payer takes what is left. -/
-def restFm : Fm := .and (.eq (word 1 0) (num done)) (.and (.eq (word 1 1) (num done)) (.and noneIn (signed 3)))
+def restFm : Fm := .and (.eq (.reg 7) (num done)) (.and (.eq (.reg 6) (num done)) (.and noneIn (signed 3)))
 
 /-- The numbers of the panel are those of one whose decisions share an arbiter, and `l` sealed. -/
 def quorumFm : Fm :=
-  .and (short (word 5 0)) (.and (short (word 5 1)) (.and (short (word 5 2)) (.and (.eq (.reg 1) (word 0 0))
-    (.and (.eq (below (word 5 0) (num (seats + 1))) (num 1)) (.and (.eq (below (word 5 0) (word 5 1)) (num 0))
-      (.and (.eq (below (word 5 0) (.add (word 5 1) (word 5 1))) (num 1)) (.eq (below (.reg 2) (word 5 1)) (num 0))))))))
+  .and (short (.reg 13)) (.and (short (.reg 14)) (.and (short (.reg 12)) (.and (.eq (.reg 9) (word 0 0))
+    (.and (.eq (below (.reg 13) (num (seats + 1))) (num 1)) (.and (.eq (below (.reg 13) (.reg 14)) (num 0))
+      (.and (.eq (below (.reg 13) (.add (.reg 14) (.reg 14))) (num 1)) (.eq (below (.reg 10) (.reg 14)) (num 0))))))))
 
 /-- What leaves by the outcome, and who signs for it. -/
 def paysFm : Fm :=
-  .or (.and (.eq (word 5 3) (num commit)) (.and (.eq (word 3 0) (word 0 4)) (.and (.eq (word 3 1) (word 0 5)) (signed 2))))
-    (.and (.eq (word 5 3) (num fail)) (signed 3))
+  .or (.and (.eq (.reg 15) (num commit)) (.and (.eq (.reg 2) (word 0 4)) (.and (.eq (.reg 1) (word 0 5)) (signed 2))))
+    (.and (.eq (.reg 15) (num fail)) (signed 3))
 
 /-- It pays by what the arbiters decided. -/
-def takeFm : Fm := .and (.eq (word 1 0) (num open_)) (.and (.eq (word 1 1) (num done)) (.and noneIn (.and quorumFm paysFm)))
+def takeFm : Fm := .and (.eq (.reg 7) (num open_)) (.and (.eq (.reg 6) (num done)) (.and noneIn (.and quorumFm paysFm)))
 
 /-- **The program.** -/
-def panelCode : Code :=
-  .seq (.set voteTm) (.seq (.set (num 0)) (.seq (.set (.hash (word 5 0) (word 5 1))) (.seq (.set (num 0))
-    (.seq (.loop (lit 8 seats) seatCode) (.assert (.or fundFm (.or restFm takeFm)))))))
+def panelCode : Code := .seq startCode (.seq (.loop (lit 8 seats) seatCode) (.seq readCode (.assert (.or fundFm (.or restFm takeFm)))))
 
 end PanZk.Zkvm.SolanaSquared.Book.CrossRoot

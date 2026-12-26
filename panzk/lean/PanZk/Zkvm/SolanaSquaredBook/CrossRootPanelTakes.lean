@@ -31,14 +31,28 @@ variable (I : Interp) (tp : Nat → Nat → Nat)
 def SeatOk (vote j : Nat) : Prop :=
   tp 5 (j + 13) = 0 ∨ (tp 5 (j + 13) = 1 ∧ I.alu 4 j (tp 5 0) = 1 ∧ I.H vote j = tp 5 (j + 21) ∧ I.sg (tp 5 (j + 5)) (tp 5 (j + 21)) (tp 5 2) 0 = 1)
 
-def next (st : Nat → Nat) : Nat → Nat :=
-  pushC (st 0 + 1) (pushC (I.H (st 1) (tp 5 (st 0 + 5))) (pushC (st 2 + tp 5 (st 0 + 13)) (pushC (st 3) st)))
+/-- The registers of a turn that it is given from outside the loop. -/
+structure Given (vote : Nat) (st : Nat → Nat) : Prop where
+  vote : st 3 = vote
+  view : st 4 = tp 5 2
+  m : st 5 = tp 5 0
+  l : st 6 = tp 5 1
+  outcome : st 7 = tp 5 3
 
-theorem seat_go (st : Nat → Nat) : ((seatCode.go I tp st).1 = true ↔ SeatOk I tp (st 3) (st 0)) ∧ (seatCode.go I tp st).2 = next I tp st := by
+/-- The registers after a turn: those before stay below what it read. -/
+def next (st : Nat → Nat) : Nat → Nat :=
+  pushC (st 0 + 1) (pushC (I.H (st 1) (tp 5 (st 0 + 5))) (pushC (st 2 + tp 5 (st 0 + 13)) (pushC (st 3) (pushC (st 4) (pushC (st 5) (pushC (st 6) (pushC (st 7)
+    (pushC (tp 5 (st 0 + 21)) (pushC (tp 5 (st 0 + 5)) (pushC (tp 5 (st 0 + 13)) st))))))))))
+
+theorem seat_go {vote : Nat} {st : Nat → Nat} (g : Given tp vote st) : ((seatCode.go I tp st).1 = true ↔ SeatOk I tp vote (st 0)) ∧ (seatCode.go I tp st).2 = next I tp st := by
   refine ⟨?_, rfl⟩
-  show ((_ == _ || (_ == _ && (_ == _ && (_ == _ && _ == _)))) && (true && (true && (true && true)))) = true ↔ _
-  simp only [Bool.and_true, Bool.or_eq_true, Bool.and_eq_true, beq_iff_eq]
+  unfold SeatOk
+  rw [← g.vote, ← g.view, ← g.m]
+  show (true && (true && (true && ((_ == _ || (_ == _ && (_ == _ && (_ == _ && _ == _)))) && (true && (true && (true && (true && (true && (true && (true && true))))))))))) = true ↔ _
+  simp only [Bool.and_true, Bool.true_and, Bool.or_eq_true, Bool.and_eq_true, beq_iff_eq]
   exact Iff.rfl
+
+theorem Given.next {vote : Nat} {st : Nat → Nat} (g : Given tp vote st) : Given tp vote (next I tp st) := ⟨g.vote, g.view, g.m, g.l, g.outcome⟩
 
 /-- The root and the count after `k` places. -/
 def rootN : Nat → Nat
@@ -49,17 +63,17 @@ def countN : Nat → Nat
   | 0 => 0
   | k + 1 => countN k + tp 5 (k + 13)
 
-theorem loop_go (vote : Nat) : ∀ (n k : Nat) (st : Nat → Nat), st 0 = k → st 1 = rootN I tp k → st 2 = countN tp k → st 3 = vote →
+theorem loop_go (vote : Nat) : ∀ (n k : Nat) (st : Nat → Nat), st 0 = k → st 1 = rootN I tp k → st 2 = countN tp k → Given tp vote st →
     ((loopGo (seatCode.go I tp) n st).1 = true ↔ ∀ j, k ≤ j → j < k + n → SeatOk I tp vote j) ∧
-      (loopGo (seatCode.go I tp) n st).2 1 = rootN I tp (k + n) ∧ (loopGo (seatCode.go I tp) n st).2 2 = countN tp (k + n)
-  | 0, k, st, _, h1, h2, _ => ⟨⟨fun _ j a b => absurd b (by omega), fun _ => rfl⟩, h1, h2⟩
+      (loopGo (seatCode.go I tp) n st).2 1 = rootN I tp (k + n) ∧ (loopGo (seatCode.go I tp) n st).2 2 = countN tp (k + n) ∧ Given tp vote (loopGo (seatCode.go I tp) n st).2
+  | 0, k, st, _, h1, h2, h3 => ⟨⟨fun _ j a b => absurd b (by omega), fun _ => rfl⟩, h1, h2, h3⟩
   | n + 1, k, st, h0, h1, h2, h3 => by
-    obtain ⟨a, b⟩ := seat_go I tp st
-    obtain ⟨c, d, e⟩ := loop_go vote n (k + 1) (next I tp st) (by show st 0 + 1 = _; rw [h0])
-      (by show I.H (st 1) (tp 5 (st 0 + 5)) = _; rw [h0, h1]; rfl) (by show st 2 + tp 5 (st 0 + 13) = _; rw [h0, h2]; rfl) h3
-    refine ⟨?_, ?_, ?_⟩
+    obtain ⟨a, b⟩ := seat_go I tp h3
+    obtain ⟨c, d, e, f⟩ := loop_go vote n (k + 1) (next I tp st) (by show st 0 + 1 = _; rw [h0])
+      (by show I.H (st 1) (tp 5 (st 0 + 5)) = _; rw [h0, h1]; rfl) (by show st 2 + tp 5 (st 0 + 13) = _; rw [h0, h2]; rfl) (h3.next I tp)
+    refine ⟨?_, ?_, ?_, ?_⟩
     · show ((seatCode.go I tp st).1 && (loopGo (seatCode.go I tp) n (seatCode.go I tp st).2).1) = true ↔ _
-      rw [Bool.and_eq_true, a, b, c, h0, h3]
+      rw [Bool.and_eq_true, a, b, c, h0]
       refine ⟨fun ⟨x, y⟩ j lo hi => ?_, fun x => ⟨x k (Nat.le_refl _) (by omega), fun j lo hi => x j (by omega) (by omega)⟩⟩
       rcases Nat.eq_or_lt_of_le lo with rfl | lo
       · exact x
@@ -68,6 +82,8 @@ theorem loop_go (vote : Nat) : ∀ (n k : Nat) (st : Nat → Nat), st 0 = k → 
       rw [b, d, show k + 1 + n = k + (n + 1) by omega]
     · show (loopGo (seatCode.go I tp) n (seatCode.go I tp st).2).2 2 = _
       rw [b, e, show k + 1 + n = k + (n + 1) by omega]
+    · show Given tp vote (loopGo (seatCode.go I tp) n (seatCode.go I tp st).2).2
+      rw [b]; exact f
 
 def voteN : Nat := I.H (tp 0 1) (I.H (tp 5 2) (I.H (tp 5 3) tag))
 
@@ -88,16 +104,17 @@ def PaysN : Prop := (tp 5 3 = commit ∧ tp 3 0 = tp 0 4 ∧ tp 3 1 = tp 0 5 ∧
 /-- **What the program asks**, on the tapes. -/
 theorem panel_go : (panelCode.go I tp zerosC).1 = true ↔ (∀ j, j < seats → SeatOk I tp (voteN I tp) j) ∧
     (FundN tp ∨ RestN I tp ∨ (tp 1 0 = open_ ∧ tp 1 1 = done ∧ NoneIn tp ∧ QuorumN I tp ∧ PaysN I tp)) := by
-  let st : Nat → Nat := pushC 0 (pushC (I.H (tp 5 0) (tp 5 1)) (pushC 0 (pushC (voteN I tp) zerosC)))
-  obtain ⟨a, b, c⟩ := loop_go I tp (voteN I tp) seats 0 st rfl rfl rfl rfl
+  let st : Nat → Nat := pushC 0 (pushC (I.H (tp 5 0) (tp 5 1)) (pushC 0 (pushC (voteN I tp) (pushC (tp 5 2) (pushC (tp 5 0) (pushC (tp 5 1) (pushC (tp 5 3) zerosC)))))))
+  obtain ⟨a, b, c, d⟩ := loop_go I tp (voteN I tp) seats 0 st rfl rfl rfl ⟨rfl, rfl, rfl, rfl, rfl⟩
   rw [Nat.zero_add] at a b c
-  show (true && (true && (true && (true && ((loopGo (seatCode.go I tp) seats st).1 &&
-    (Fm.or fundFm (.or restFm takeFm)).check I tp (loopGo (seatCode.go I tp) seats st).2))))) = true ↔ _
-  rw [Bool.true_and, Bool.true_and, Bool.true_and, Bool.true_and, Bool.and_eq_true, a]
+  show ((startCode.go I tp zerosC).1 && ((loopGo (seatCode.go I tp) seats st).1 && ((readCode.go I tp (loopGo (seatCode.go I tp) seats st).2).1 &&
+    (Fm.or fundFm (.or restFm takeFm)).check I tp (readCode.go I tp (loopGo (seatCode.go I tp) seats st).2).2))) = true ↔ _
+  rw [show (startCode.go I tp zerosC).1 = true from rfl, Bool.true_and, Bool.and_eq_true, a]
   refine and_congr ⟨fun h j hj => h j (Nat.zero_le _) hj, fun h j _ hj => h j hj⟩ ?_
-  generalize (loopGo (seatCode.go I tp) seats st).2 = r at b c
-  unfold QuorumN
-  rw [← b, ← c]
+  generalize (loopGo (seatCode.go I tp) seats st).2 = r at b c d
+  rw [show (readCode.go I tp r).1 = true from rfl, Bool.true_and]
+  unfold QuorumN PaysN
+  rw [← b, ← c, ← d.view, ← d.m, ← d.l, ← d.outcome]
   simp only [fundFm, restFm, takeFm, noneIn, signed, quorumFm, paysFm, short, below, Fm.check, Bool.or_eq_true, Bool.and_eq_true, beq_iff_eq]
   exact Iff.rfl
 
