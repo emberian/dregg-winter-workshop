@@ -114,7 +114,6 @@ premise never established	Dreggference.Evm.Sym.MemShape.Ok	run: each named word 
 premise never established	Dreggference.Evm.Sym.ObsLink	run: the observed word from the word its key holds, checked with the code table
 premise never established	Dreggference.Evm.Sym.PathHyp	run: what the published words claim of the environment, checked on the receiver
 premise never established	Dreggference.Evm.Sym.RdSame	trust: the states agree where an instruction reads, by rdSame_of_view from the views and CodesApart there
-premise never established	Dreggference.Evm.Sym.SettleAgree	to prove: from the view of the world states the settlement reads
 premise never established	Dreggference.Evm.Sym.StageOk	run: what stage s checks of its bases and outputs
 premise never established	Dreggference.Evm.Sym.Tree.Conds	run: every guard of the tree holds in the environment, as its circuit checks
 premise never established	Dreggference.Evm.Sym.Tree.GasMatch	run: the gas words the frame circuit publishes, read along the run
