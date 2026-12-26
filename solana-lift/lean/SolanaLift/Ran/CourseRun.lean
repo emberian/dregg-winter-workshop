@@ -24,7 +24,7 @@ variable {out : Assembled} {Q : Asked} {I : Svm.Pubkey} {Vs : Dg → Prop}
 /-- What the check of the file says. -/
 theorem alike_reads {f : Svm.FeatureSet} (h : Alike f out = true) {l : Svm.Elf.Loaded} (e : Svm.Elf.load (Svm.Elf.configFor f false) out.elf = .ok l) :
     Refine.ProgRel out.prog (l.toProgram f) ∧ Whole out.prog (l.toProgram f) ∧ out.prog.entryPc = 0 ∧ (l.image.extract 0 l.rodataSz).size + 8 ≤ 2 ^ 32 ∧
-      ∀ (pc : Nat) (k : UInt32), out.prog.insns[pc]? = some (some (.callSyscall k)) → k = sysInvoke ∨ k ∈ plainKeys := by
+      ∀ (pc : Nat) (k : UInt32), out.prog.insns[pc]? = some (some (.callSyscall k)) → (k = sysInvoke ∨ k = returnDataKey) ∨ k ∈ plainKeys := by
   unfold Alike at h
   rw [e] at h
   simp only [Bool.and_eq_true, decide_eq_true_eq] at h
@@ -133,17 +133,23 @@ theorem course_run {x : Event} (fc : Fair out Q I Vs x) (o : x.course.Older) (fl
     exact this.trans zero
   · obtain ⟨o1, s1, -, -, z1⟩ := handler_one x.course o fc.careful.hashed flat one sees back
     refine ⟨o1, z1, s1, fun j sj => ?_⟩
-    rcases used pc key here with rfl | hu
+    rcases used pc key here with (rfl | rfl) | hu
     · obtain ⟨r0, r1, r2, r3⟩ := invoke_registers (invoke_form rfl back) back
       refine handler_goes (n := 5) rfl sj ?_ r0 r1 r2 r3
-      show runtimeOf _ _ _ sysInvoke _ _ = _
+      show runtimeOf x.course.clock x.course.rent x.course.recorded sysInvoke _ _ = _
       rw [runtime_invoke]
       exact x.course.recorded_is fc.steady ⟨s, e, s₁, e₁, comes, rfl, rfl, back, rfl⟩
-    · obtain ⟨n, ar⟩ : ∃ n, arity key = some n := by
+    · obtain ⟨pc', fr, regs⟩ := return_registers (c := x.course) back
+      refine handler_goes (n := 3) rfl sj ?_ rfl pc' fr regs
+      show x.course.returned _ _ = _
+      exact x.course.returned_is fc.returns ⟨s, e, s₁, e₁, comes, rfl, rfl, back, rfl⟩
+    · have ne : key ≠ returnDataKey := fun eq => absurd (eq ▸ hu : returnDataKey ∈ plainKeys) (by decide)
+      obtain ⟨n, ar⟩ : ∃ n, arity key = some n := by
         simp only [plainKeys, List.mem_cons, List.not_mem_nil, or_false] at hu
         rcases hu with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> exact ⟨_, rfl⟩
       obtain ⟨h, t, rfl⟩ := sees
       obtain ⟨p1, -, -, p2, p3, p4, -⟩ := plain_answers o ar hu x.course.recorded one (clock := x.course.clock) (rent := x.course.rent) fc.clock.1 fc.rent.1 back
+      rw [← x.course.runtime_other ne] at p1
       exact handler_goes ar sj p1 rfl p2 p3 p4
 
 #assert_std_axioms course_run

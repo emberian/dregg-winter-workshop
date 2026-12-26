@@ -74,15 +74,15 @@ theorem leaves_not {c : Course} {W : World} {g : Sbpf.GuestMem} {d : Dg} (h : �
   exact h i _ hi hk (dgK_keyOf d).symm
 
 /-- **One more run.** -/
-theorem course_life (x : Event) (built : build = .ok out) (fitB : Fit x.bank) (fc : Fair out Q I Vs x) (set : x.course.Set) (own : x.course.table.programKey? x.course.instr = some I) (ok : x.course.done.result = .ok ()) {rs : List Past_} {clock : Nat}
+theorem course_life_v3 (x : Event) (v3 : out.prog.version = .v3) (fitB : Fit x.bank) (fc : Fair out Q I Vs x) (set : x.course.Set) (own : x.course.table.programKey? x.course.instr = some I) (ok : x.course.done.result = .ok ()) {rs : List Past_} {clock : Nat}
     (was : Life anyDay keccak Q (dgK I) Vs out rs clock (worldOf (look x.course.table x.bank))) (on : clock ≤ x.course.clock.slot) :
     Life anyDay keccak Q (dgK I) Vs out (x.past :: rs) x.course.clock.slot x.past.after ∧ ShowsW x.past.after (look x.course.done.txn x.bank) := by
-  obtain ⟨s', e', w⟩ := went (built_v3 built) fc set ok
+  obtain ⟨s', e', w⟩ := went v3 fc set ok
   have o := w.older
   have l := fc.clean
   obtain ⟨pk, B⟩ := x.course.buffer_is o l
   obtain ⟨one, buf, one', size', vm, k, v, En, hm, acc, hv⟩ := course_run fc o (by rw [B.regions]; simp [Cpi.flatRegions, Refine.wholeRegion]) w.ran w.zero
-  have T := runtime_tidy (clock := x.course.clock) (rent := x.course.rent) (inv := x.course.recorded)
+  have T := x.course.tidy
   -- The places, without a walk.
   have F0 := found_at B o l (guest_flat one) (by rw [← buf]; exact guest_holds one) (start_roomy o)
   have a5 : ∀ i, i < x.course.instr.accounts.size → x.course.placeOf i = input + placeOf x.course.table x.course.instr i := fun i hi => by
@@ -134,7 +134,10 @@ theorem course_life (x : Event) (built : build = .ok out) (fitB : Fit x.bank) (f
   have F : Flat vm.mem := by rw [hm]; exact guest_flat one
   have hin : x.past.input = vm.mem := hm.symm
   have ran := Life.ran (S := x.course.runtime) (h := handlerOf x.course.runtime fun _ _ => 0) (k := k) (vm := vm) (v := v) (W' := x.past.after) was on
-    ⟨T, system_does x.course o l fc.tokens fc.careful fun _ _ => runtime_invoke, runtime_hashes, answers_handlerOf _ _, runtime_tells fc.clock.2, runtime_priced fc.rent.2, fun seeds x => runtime_derived _ _ _⟩
+    ⟨T, system_does x.course o l fc.tokens fc.careful fun _ _ => runtime_invoke (clock := x.course.clock) (rent := x.course.rent) (inv := x.course.recorded), runtime_hashes (clock := x.course.clock) (rent := x.course.rent) (inv := x.course.recorded),
+      answers_handlerOf _ _, runtime_tells (rent := x.course.rent) (inv := x.course.recorded) fc.clock.2,
+      runtime_priced (clock := x.course.clock) (inv := x.course.recorded) fc.rent.2,
+      fun seeds addr => runtime_derived (clock := x.course.clock) (rent := x.course.rent) (inv := x.course.recorded) _ seeds addr⟩
     En F acc (fun {m c D n A L} wk Bg => ?_) fc.words.begun
   · rw [← hin] at ran; exact ran
   rw [hm] at wk Bg
@@ -186,6 +189,11 @@ theorem course_life (x : Event) (built : build = .ok out) (fitB : Fit x.bank) (f
   · rw [hp]
     refine leaves_not fun i k hi hk e => no i (cn ▸ hi) ?_
     rw [e, f.key i k (cn ▸ hi) hk]
+
+theorem course_life (x : Event) (built : build = .ok out) (fitB : Fit x.bank) (fc : Fair out Q I Vs x) (set : x.course.Set) (own : x.course.table.programKey? x.course.instr = some I) (ok : x.course.done.result = .ok ()) {rs : List Past_} {clock : Nat}
+    (was : Life anyDay keccak Q (dgK I) Vs out rs clock (worldOf (look x.course.table x.bank))) (on : clock ≤ x.course.clock.slot) :
+    Life anyDay keccak Q (dgK I) Vs out (x.past :: rs) x.course.clock.slot x.past.after ∧ ShowsW x.past.after (look x.course.done.txn x.bank) :=
+  course_life_v3 x (built_v3 built) fitB fc set own ok was on
 
 theorem done_keys {x : Event} (v3 : out.prog.version = .v3) (fc : Fair out Q I Vs x) (set : x.course.Set) (ok : x.course.done.result = .ok ()) : x.course.done.txn.keys = x.course.table.keys := by
   obtain ⟨_, _, w⟩ := went v3 fc set ok; exact w.keys

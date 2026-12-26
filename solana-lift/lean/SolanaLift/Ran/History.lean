@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
-import SolanaLift.Ran.Plain
+import SolanaLift.Ran.ReturnData
 import SolanaLift.Ran.Run
 import SolanaLift.Ran.Told
 import SolanaLift.Ran.World
@@ -35,7 +35,25 @@ variable (c : Course)
 def clock : Svm.ClockSysvar := c.env.sysvars.clock.getD ⟨0, 0, 0, 0, 0⟩
 def rent : Svm.RentSysvar := c.env.sysvars.rent.getD {}
 /-- The runtime that the run had, as a function of what the program showed it. -/
-noncomputable def runtime : Vault.Runtime := runtimeOf c.clock c.rent c.recorded
+noncomputable def runtime : Vault.Runtime := fun k =>
+  if k = returnDataKey then c.returned else runtimeOf c.clock c.rent c.recorded k
+
+theorem runtime_other {k : UInt32} (ne : k ≠ returnDataKey) :
+    c.runtime k = runtimeOf c.clock c.rent c.recorded k := by simp [runtime, ne]
+
+/-- The additional call has its own return buffer. On every call covered by
+`Tidy'` the runtime is unchanged. -/
+theorem tidy : Tidy' c.runtime := by
+  have t := runtime_tidy (clock := c.clock) (rent := c.rent) (inv := c.recorded)
+  refine ⟨?_, ?_, t.slides, t.compares, t.points⟩
+  · intro k vs l g r g' F out h
+    rw [runtime_other c (k := k) (by rintro rfl; cases out)] at h
+    exact t.tidy _ _ _ _ _ _ F out h
+  · intro k a b n g r g' key F h
+    have ne : k ≠ returnDataKey := by rcases key with rfl | rfl <;> decide
+    rw [runtime_other c ne] at h
+    exact t.moves _ _ _ _ _ _ _ key F h
+
 /-- Where the header of the instruction's account `i` is. -/
 def placeOf (i : Nat) : Nat := (c.sr.metas.getD i default).vmKeyAddr - 8
 /-- The program left the memory `g`: the accounts that it was given are there, and the others where they were. -/
@@ -60,7 +78,7 @@ noncomputable def anyDay : Vault.Runtime := runtimeOf ⟨0, 0, 0, 0, 0⟩ {} fun
 def Alike (f : Svm.FeatureSet) (out : Assembled) : Bool :=
   match Svm.Elf.load (Svm.Elf.configFor f false) out.elf with
   | .ok l => Refine.progRelB out.prog (l.toProgram f) && wholeB out.prog (l.toProgram f) && decide (out.prog.entryPc = 0) && decide ((l.image.extract 0 l.rodataSz).size + 8 ≤ 2 ^ 32) &&
-      out.prog.insns.all fun | some (.callSyscall k) => k == sysInvoke || plainKeys.contains k | _ => true
+      out.prog.insns.all fun | some (.callSyscall k) => k == sysInvoke || k == returnDataKey || plainKeys.contains k | _ => true
   | .error _ => false
 
 section
@@ -96,6 +114,9 @@ structure Fair (x : Event) : Prop where
   /-- What the programs do that it invokes: the token programs, and all of them when they are asked the same twice. -/
   tokens : x.course.Tokens
   steady : x.course.Steady
+  /-- When a course reads the transaction's return data twice with identical
+  arguments and guest memory, it sees the same length and bytes. -/
+  returns : x.course.ReturnsStable
   /-- How it invokes them: no address in its input was written over, no instruction is empty, and what it gives to be written is no program. -/
   careful : x.course.Careful
   /-- **Nobody signs for the address of a vault or a record.** -/

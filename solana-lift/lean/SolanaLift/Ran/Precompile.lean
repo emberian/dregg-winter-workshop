@@ -670,19 +670,6 @@ private theorem extract_eq_keyOfDg {g : GuestMem} (F : Flat g) {d : ByteArray} {
 
 /-! ## Signatures read from the instructions sysvar by a `Course` in a transaction were verified -/
 
-private theorem story_mem {I : Svm.Pubkey} {Ours : Svm.Pubkey → Prop} {T u : Svm.TxnCtx} {l : List Course}
-    (h : Story I Ours T l u) :
-    ∀ c ∈ l, c.table.programKey? c.instr = some I ∧ c.Set ∧ c.done.result = .ok () := by
-  induction h with
-  | still => intro _ hm; cases hm
-  | others _ _ _ ih => exact ih
-  | ran _ c _ _ own set ok ih =>
-    intro c' hc'
-    rcases List.mem_append.1 hc' with hc1 | hc2
-    · exact ih c' hc1
-    · obtain rfl := List.mem_singleton.1 hc2
-      exact ⟨own, set, ok⟩
-
 /-- General signature extraction for any `Course` in a transaction step whose guest memory satisfies `Ed25519At` on one of
 its accounts (`i_sys < cnt`) and a 14-byte signature entry `j < N`: covers `CERTIFY`, `vouchedBy`, and `signedF`. -/
 theorem ed25519At_verified {out : Assembled} {Q : Asked} {I : Svm.Pubkey} {Vs : Dg → Prop}
@@ -729,7 +716,7 @@ theorem ed25519At_verified {out : Assembled} {Q : Asked} {I : Svm.Pubkey} {Vs : 
   obtain ⟨s', e', w_c⟩ := went (x := ⟨B, c⟩) (built_v3 built) fc set_c ok_c
   obtain ⟨pk, Buf⟩ := c.buffer_is w_c.older fc.clean
   obtain ⟨one, buf, -⟩ := course_run (x := ⟨B, c⟩) fc w_c.older (by rw [Buf.regions]; simp [Cpi.flatRegions, Refine.wholeRegion]) w_c.ran w_c.zero
-  have T := runtime_tidy (clock := c.clock) (rent := c.rent) (inv := c.recorded)
+  have T := c.tidy
   have f := found c w_c.older fc.clean T one buf wk Bg
   -- Account `i_sys` in `c` is `sysvarInstructions`.
   obtain ⟨ksys, asys, hksys, hasys⟩ := idx_there fc.clean (f.count ▸ hi_sys)

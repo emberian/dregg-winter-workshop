@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import SolanaLift.Whole.Proof
+import SolanaLift.Vault.Clean
 import SolanaLift.Whole.Wallets
 import SolanaLift.Whole.Leaving
 import PanZk.Zkvm.Samasika.CertifiedRule
@@ -19,7 +20,9 @@ anything; one vault of it; the proofs that L1 took for that vault; and the stake
 Or one of four things happened (`Broke`), each found in what there was and not merely said to exist: two different inputs that were hashed have one digest; two records of these vaults have one address; the coins of a proof that L1 took fell in one of
 the fifteen counted cases; a binary proof that L1's check accepted is of no run. How likely those are is not said here.
 
-The program is the one that Lean writes (`emitted`), and the network that is up today does not run it. What this says is of the day on which it does.
+`Grants.emitted` and the transactions of `Out` refer to the full handler image.
+`Setup.CleanLife` and `Whole/Clean.lean` cover the seven-instruction custody image.
+They share the runtime's history and account model. Their instruction sets and account layouts differ.
 
 The table in `docs/notes/solana-squared-closed-world.md` has every field of `Supposed`, with where it is proved or what is missing. A field goes when its proof is there. `Whole/Witness.lean` has a world that meets
 all of them together, with a vault that ended and an entry that goes back; `Whole/Fields.lean` has what some of them fail of.
@@ -171,10 +174,21 @@ def Setup.OneAddress : Prop := ∃ V V' t t' n n' x, s.vaults V ∧ s.vaults V' 
 def Broke : Prop :=
   Broken turbo s.asked ∨ Met s.day s.keccak s.asked s.program s.runs ∨ (∃ c ∈ s.checks, c.Unlucky s.room ∨ c.Baseless turbo s.asked s.perm s.room) ∨ s.OneAddress
 
-/-- **All that is taken for granted.** Of each field the note's table says where it is proved, or what is missing. What is said of the
-program's runs is said unless one of the four things happened, so that it can be proved of the program: two batches with one digest are one batch to it.
+/-- A life of the seven-instruction program, on the runs and accounts
+of this same deployment. Its emitter is `SolanaLiftVaultNode`. -/
+structure Setup.CleanLife : Prop where
+  emitted : Clean.build = .ok s.file
+  life : Life s.day s.keccak s.asked s.program s.vaults s.file s.runs s.now s.world
 
-`emitted` is false of Devnet today, where the vault is the program written in Rust. -/
+/-- Evidence accompanying each ledger movement. The receipt specialization
+in `Whole/Receipts` derives the `Shown` instance from a verifier trace and
+the ledger data supplied alongside it. -/
+def Setup.Accounted (evidence : Check E (Evident M) → Vault → Vault → Prop) : Prop :=
+  ∀ r ∈ s.runs, ∀ P P', s.Took r P P' → Moved P.v P'.v →
+    Broke s ∨ ∃ c ∈ s.checks, evidence c P.v P'.v
+
+/-- **All that is taken for granted.** Of each field the note's table says where it is proved, or what is missing. What is said of the
+program's runs is said unless one of the four things happened, so that it can be proved of the program: two batches with one digest are one batch to it. -/
 structure Grants : Prop where
   /-- The program that is deployed is the one that Lean writes. -/
   emitted : build = .ok s.file
@@ -194,7 +208,7 @@ structure Grants : Prop where
   genesis : ∀ r ∈ s.runs, ¬ IsVault (r.before s.vault) s.program → IsVault (r.after s.vault) s.program →
     ∃ g, Genesis turbo s.asked s.cfg s.be g ∧ ∀ P Bs rent more, s.Books r.after P Bs rent more → P.v.root = rootOf turbo g
   /-- The program changes the root, the inbox or the exits only when it was shown a proof of just that. -/
-  shown : ∀ r ∈ s.runs, ∀ P P', s.Took r P P' → Moved P.v P'.v → Broke s ∨ ∃ c ∈ s.checks, Shown turbo s.asked s.cfg s.be s.instance_ s.room c P.v P'.v
+  shown : s.Accounted (Shown turbo s.asked s.cfg s.be s.instance_ s.room)
   /-- And only to the state of a certified block. -/
   certified : ∀ r ∈ s.runs, ∀ P P', s.Took r P P' → Moved P.v P'.v → Broke s ∨ s.Certified P'.v.root
   /-- A message that L1 carries out for a claim is a transaction of Solana, on the ledger's accounts. -/
