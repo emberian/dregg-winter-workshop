@@ -87,6 +87,13 @@ function Holdings(p: Personal & { me: Me }) {
   const account = () => good(session.view()?.account);
   const here = () => account()?.plain ? me.publicKey : key.error ? undefined : key();
   const show = doing(() => session.show());
+  // The wallet's second account, where public accounts have an ordinary key: links, contracts and agents pay into it and are paid from it, by one-time keys.
+  // The wallet moves SOL into it and takes links into it, so its balance belongs beside the public one, and not behind a press.
+  const [second, { refetch: again }] = createResource(() => !chain.network()?.oneTime ? me.address + chain.state()?.batches : undefined, async () => {
+    const ledger = session.ledger(), lamports = await ledger.dealt().catch(() => undefined);
+    return lamports === undefined ? undefined : { lamports, address: await ledger.dealsAt() };
+  });
+  const out = doing(async () => { const told = await session.act(l => l.takeDealt()); void again(); return told || "It is on its way to your address on Solana."; });
   const notes = createMemo(() => {
     const totals = new Map<string, bigint>();
     if (session.showing()) for (const note of session.view()?.notes ?? [])
@@ -120,6 +127,12 @@ function Holdings(p: Personal & { me: Me }) {
           ["Solana address", <Copy text={me.address} what="your Solana address" />],
           ["Solana balance", <Show when={good(session.view()?.solana)} fallback={bad(session.view()?.solana) ?? "Reading…"}>{s => sol(s().balance)}</Show>],
         ]} />
+        <Show when={second.latest}>{a => <>
+          <h3>Payments and apps</h3>
+          <p class="amount">{sol(a().lamports)}</p>
+          <p class="fine">A second account of your wallet. Payment links that you make or take, contracts and agents are paid from it and pay into it. Everybody can see it. <a href={"#/network/account/" + base58(a().address)}>History</a></p>
+          <Go of={out} name="Send it to Solana" busy="Sending…" quiet disabled={a().lamports <= FEE} />
+        </>}</Show>
         <Show when={chain.runs().notes && chain.state()?.of}>
           <h3>Private notes</h3>
           <Show when={!bad(session.view()?.batch)} fallback={<p role="alert" class="outcome" data-is="failed">Couldn’t verify notes. {bad(session.view()?.batch)}</p>}>
@@ -134,7 +147,7 @@ function Holdings(p: Personal & { me: Me }) {
           </Show></Show>
         </Show>
       </Panel>
-      <Positions chain={chain} session={session} objects={objects} here={here()} />
+      <Positions chain={chain} session={session} objects={objects} here={here()} deals={second.latest?.address} />
     </div>
     <div class="stack">
       <Unsaved session={session} holds={(!!account()?.mine && (account()?.lamports !== "0" || account()?.tokens !== "0")) || notes().length > 0} />
@@ -233,14 +246,13 @@ function openPositions(things: readonly Thing[], key: string, here: string | und
   return rows;
 }
 
-function Positions(p: Personal & { objects: Directory; here: string | undefined }) {
+function Positions(p: Personal & { objects: Directory; here: string | undefined; deals: string | undefined }) {
   const { chain, session, objects } = p, me = session.me()!;
-  const [deals, setDeals] = createSignal<string>();
   const [found, setFound] = createSignal<Position[]>([]);
   const [errors, setErrors] = createSignal<string[]>([]);
   const [checked, setChecked] = createSignal<string>();
   const rows = createMemo(() => {
-    const result = openPositions(objects.all(), me.publicKey, p.here, chain.network()?.oneTime ? p.here : deals());
+    const result = openPositions(objects.all(), me.publicKey, p.here, chain.network()?.oneTime ? p.here : p.deals);
     const notes = objects.all().find(t => t.kind === "notes");
     for (const w of session.view()?.waiting ?? []) {
       const give = w.sell ? token(w.amount) : sol(w.amount), get = w.sell ? sol(w.least) : token(w.least);
@@ -255,7 +267,7 @@ function Positions(p: Personal & { objects: Directory; here: string | undefined 
   onCleanup(() => { active = false; });
   const scan = doing(async () => {
     const ledger = session.ledger(), things = objects.all(), batches = chain.state()?.batches;
-    setFound([]); setErrors([]); setChecked(undefined); setDeals(undefined);
+    setFound([]); setErrors([]); setChecked(undefined);
     async function read(section: string, run: () => Promise<Position[]>) {
       if (!active) return;
       try {
@@ -265,13 +277,6 @@ function Positions(p: Personal & { objects: Directory; here: string | undefined 
         if (active) setErrors(old => [...old, section + " unavailable. " + said(error)]);
       }
     }
-    if (!chain.network()?.oneTime) await read("Payments and apps", async () => {
-      const address = await session.dealsAt();
-      if (!active) return [];
-      setDeals(address);
-      const balance = await ledger.dealt();
-      return balance === undefined ? [] : [{ name: "Payments and apps", href: "#/network/account/" + base58(address), holding: sol(balance), status: "Separate balance" }];
-    });
     const hall = things.find(t => t.kind === "hall");
     if (hall) await read("Bundle assets", async () =>
       (await ledger.goods()).filter(g => g.amount !== "0").map(g => ({
@@ -316,14 +321,14 @@ function Positions(p: Personal & { objects: Directory; here: string | undefined 
           </tr>}</For></tbody>
         </table>
       </Show>
-      <Show when={!chain.network()?.oneTime || chain.runs().markets || chain.runs().studio || chain.runs().credentials}>
-        <p class="fine">Check this wallet for additional balances, claims, pieces and credentials. The node sees which asset accounts you check.</p>
+      <Show when={chain.runs().markets || chain.runs().studio || chain.runs().credentials}>
+        <p class="fine">Check this wallet for bundle assets, claims, pieces and credentials. The node sees which asset accounts you check.</p>
         <Show when={session.hasExtension() && !session.showing() && chain.runs().markets}>
           <p class="fine">To include claims, show your private balance first.</p>
         </Show>
         <Go of={scan} name={checked() ? "Check again" : "Check wallet holdings"} busy="Checking your wallet…" quiet />
         <Show when={checked()}><p class="fine" role="status">
-          {checked() !== chain.state()?.batches ? "New batches since your last wallet check." : errors().length ? "Some holdings couldn’t be checked." : found().length ? "Wallet holdings updated." : "No additional balances found."}
+          {checked() !== chain.state()?.batches ? "New batches since your last wallet check." : errors().length ? "Some holdings couldn’t be checked." : found().length ? "Wallet holdings updated." : "Nothing more found."}
         </p></Show>
         <For each={errors()}>{error => <p class="outcome" data-is="failed" role="alert">{error}</p>}</For>
       </Show>

@@ -604,7 +604,7 @@ export class Ledger {
           to_new_vk: null, exit_recipient_hex: null, lamports: new U64(lamports), asset: new U64(0n), token_amount: new U64(0n), fee: new U64(FEE), auth_hex: [signed.signature, ...paid.auth].join(","), signer_pubkey_hex: me }));
           await this.#until(node, n, BigInt(seq));
           await this.#note(crypto.randomUUID(), { title: "Set aside for contracts and agents", status: "done", seq: String(seq), moved: String(-(lamports + FEE)),
-            detail: "It is in a second account of your wallet, which contracts and agents are dealt with from. The page of contracts shows it, and sends what is left to Solana." });
+            detail: "It is in a second account of your wallet, which contracts and agents are dealt with from. Your accounts shows it, and sends what is left to Solana." });
           break;
         } catch (e) {
           // What was signed is for one batch, and for the public account as it was.
