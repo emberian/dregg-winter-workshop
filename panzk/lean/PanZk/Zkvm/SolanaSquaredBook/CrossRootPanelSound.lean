@@ -1,4 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
+import PanZk.Zkvm.SolanaSquaredBook.ChildSettles
 import PanZk.Zkvm.SolanaSquaredBook.ClosedProgramKey
 import PanZk.Zkvm.SolanaSquaredBook.CrossRootPanelTakes
 
@@ -11,10 +12,12 @@ A closed proof stands for verifiers that take a leg when the program that the ac
   that the proof has read, and nobody who checks the proof is left with a claim about it.
 * `inbook_panel_cert_implies_panel_agrees`: the certificates that two proofs have read, of one panel and one step, in whatever views and in whatever ledgers, are of one outcome, and of a commit only if
   everybody's was there. It is `ArbiterPanel.panel_agrees` of the state that the arbiters reached, with the seals for what is heard of them.
-* `rogue_prover_cannot_forge_atomic_commit_without_l_arbiters`: when fewer than `l` arbiters are off the rules or have accepted a commit in any one view, a leg by which the account pays gives the payer
-  back what is the payer's, by a certificate of a fail; or it has a seal that an arbiter on the rules did not make.
+* `rogue_prover_cannot_forge_atomic_commit_without_l_arbiters`: when fewer than `l` arbiters are off the rules or have accepted a commit in any one view, the fee-free two-leg refund
+  under the payer's signing discipline credits the payer's account with both agreed amounts or uses a seal an arbiter on the rules did not make.
+  The underlying program checks the signature. The payer's policy fixes the amounts and names the receiving account.
 * `tooth_l_minus_one_arbiters_rejected`: with fewer than `l` places sealed there is no certificate.
-* `tooth_duplicate_seat_index_rejected`, `tooth_two_outcomes_in_a_view`: a seal is for one place and one outcome. Whoever has one and shows another by the same one-time key names an input of the hash for
+* `tooth_duplicate_seat_index_rejected`: the program rejects a count of two in one seat and a copied digest in two active seats.
+* `repeated_key_seals_preimage`, `tooth_two_outcomes_in_a_view`: a seal is for one place and one outcome. Whoever has one and shows another by the same one-time key names an input of the hash for
   a value that the first one showed.
 * `a_certificate_is_taken`: the program takes every commit that has a certificate and the payee's signature, so none of the above is of a program that takes nothing.
 
@@ -26,7 +29,7 @@ names. When an arbiter seals is its own affair: it has to seal an entry of its b
 
 namespace PanZk.Zkvm.SolanaSquared.Book.CrossRoot
 
-open PanZk.ZkLean.AgileVerifier (accepts tapeOf bitsVal)
+open PanZk.ZkLean.AgileVerifier (accepts tapeOf bitsVal zerosC)
 open PanZk.Zkvm.ArbiterPanel (count Outcome Panel State Few Enough Heard Kept)
 
 set_option autoImplicit false
@@ -155,11 +158,43 @@ theorem one_seal_a_view (nb : ¬ Broken H Q) {key : Dg} {v : Word} {o o' : Outco
   exact ⟨j, k, x, y, sh, q, e⟩
 
 /-- **A seal does not count at another place**, not even for a key that is at two places of the panel's list: whoever has the seal `s` for place `i` and shows one for place `i'` names what `s` kept. -/
-theorem tooth_duplicate_seat_index_rejected (nb : ¬ Broken H Q) (reg : Registered H Q A keys root) {v : Word} {o : Outcome} {i i' : Nat} (hi : i < A.m) (hi' : i' < A.m) (ne : i ≠ i') (same : keys i = keys i')
+theorem repeated_key_seals_preimage (nb : ¬ Broken H Q) (reg : Registered H Q A keys root) {v : Word} {o : Outcome} {i i' : Nat} (hi : i < A.m) (hi' : i' < A.m) (ne : i ≠ i') (same : keys i = keys i')
     (a : SealIn H Q step v o i) {s : Sig} {path : List Dg} (ok : SigOk H Q (keys i) v.toNat (sealD H step v o i) s path) (b : Sealed H Q (keys i') step v o i') : Preimage H Q s := by
   have := reg.few
   have s8 : seats = 8 := rfl
   exact one_seal_a_view nb (by omega) (by omega) a ok (same ▸ b) (.inr ne)
+
+/-- The program counts one flag per seat. A flag of two fails that seat's
+check. Copying the same sealed digest into a second active seat also fails,
+even if both seats use the same verification key. -/
+#tooth tooth_duplicate_seat_index_rejected : ¬ Broken H Q →
+    ∀ {t : Terms} {before com y : Dg} {i0 i1 o0 o1 : Word} {msg : List Dg},
+    let tp := legTapes t before com y i0 i1 o0 o1 msg
+    (∃ i, i < seats ∧ (tp 5 (i + 13) = 2 ∨
+      (tp 5 (i + 13) = 1 ∧ ∃ j, j < seats ∧ i ≠ j ∧ tp 5 (j + 13) = 1 ∧
+        tp 5 (i + 21) = tp 5 (j + 21)))) →
+    (panelCode.go (bookInterp H Q) tp zerosC).1 = false := by
+  intro nb t before com y i0 i1 o0 o1 msg tp dup
+  apply Bool.eq_false_iff.2
+  intro acc
+  have each := ((panel_go _ _).1 acc).1
+  obtain ⟨i, hi, twice | ⟨fi, j, hj, diff, fj, copied⟩⟩ := dup
+  · rcases each i hi with z | ⟨one, _⟩ <;> omega
+  · have digest : ∀ k, k < seats → tp 5 (k + 13) = 1 →
+        ∃ a b, Q a b ∧ k = b.nat ∧ tp 5 (k + 21) = (H a b).nat := by
+      intro k hk flag
+      obtain ⟨_, _, hash, _⟩ := (each k hk).resolve_left (by omega)
+      have hash : bookH H Q (voteN (bookInterp H Q) tp) k = tp 5 (k + 21) := hash
+      have bound : tp 5 (k + 21) < 2 ^ 256 := by
+        unfold tp
+        rw [msg_word]
+        exact Dg.nat_lt_two_pow _
+      obtain ⟨a, b, _, pos, asked, e⟩ := bookH_asked (by rw [hash]; exact bound)
+      exact ⟨a, b, asked, pos, hash.symm.trans e⟩
+    obtain ⟨a, b, q, ei, h₁⟩ := digest i hi fi
+    obtain ⟨a', b', q', ej, h₂⟩ := digest j hj fj
+    have same := (block_inj nb q q' (nat_inj (h₁.symm.trans (copied.trans h₂)))).2
+    exact diff (ei.trans ((congrArg Dg.nat same).trans ej.symm))
 
 /-- **A seal of a commit is none of a fail in the same view**, nor the other way about. -/
 theorem tooth_two_outcomes_in_a_view (nb : ¬ Broken H Q) {key : Dg} {v : Word} {o o' : Outcome} {i : Nat} (hi : i < 2 ^ 64) (a : SealIn H Q step v o i) {s : Sig} {path : List Dg}
@@ -197,9 +232,10 @@ theorem inbook_panel_cert_implies_panel_agrees (nb : ¬ Broken H Q) (reg : Regis
   subst e
   exact ArbiterPanel.commit_is_shown F (hears c)
 
-/-- **Whoever proves a batch cannot have the account pay the payee without `l` arbiters.** Suppose that in no view `l` places are off the rules or accepted a commit. Then a leg by which the account goes from open to
-done, in any batch by anybody, gives the payer back what it put in, by the seals of `l` places for a fail and the payer's own signature; or it has a seal that an arbiter on the rules did not make. -/
-theorem rogue_prover_cannot_forge_atomic_commit_without_l_arbiters (nb : ¬ Broken H Q) {t : Terms} (reg : Registered H Q A keys t.root) {off : Nat → Bool} {made : Nat → Word → Outcome → Prop}
+/-- When fewer than the threshold could have sealed commit, an open-to-done
+leg either includes a forged vote or bears a fail certificate and the payer's
+signature. The signature alone leaves the choice of disposition to its owner. -/
+theorem fail_authorization (nb : ¬ Broken H Q) {t : Terms} (reg : Registered H Q A keys t.root) {off : Nat → Bool} {made : Nat → Word → Outcome → Prop}
     (few : ∀ (v : Word) (s : Nat → Bool), (∀ i, i < A.m → s i = true → off i = true ∨ made i v .commit) → count A.m s < A.l) {y : Dg} {i0 i1 o0 o1 : Word}
     (took : Takes H Q t (wd 1#64) (wd 2#64) y i0 i1 o0 o1) :
     Forged H Q A.m keys t.step off made ∨ ∃ v, PanelCert H Q t.root t.step v .fail ∧ SignedBy H Q t.payer y := by
@@ -216,9 +252,153 @@ theorem rogue_prover_cannot_forge_atomic_commit_without_l_arbiters (nb : ¬ Brok
     | true => exact .inl rfl
     | false => exact .inr (Classical.byContradiction fun n => f ⟨i, v, .commit, hi, h, each i hi hs, n⟩)
 
+/-- A refund instruction prepared by the payer. The panel program lets the
+payer choose the amount and destination on failure. This transaction names
+only the escrow and the payer's receiving account and has no upward exits. -/
+structure Refund where
+  inst : Dg
+  escrow : Dg
+  payerAccount : Dg
+  salt : Dg
+  nonce : Word
+  slot : Word
+
+def Refund.txWords (H : Comp) (r : Refund) : List Dg :=
+  [H r.salt (owed H []), r.escrow, r.payerAccount]
+
+/-- The exact open-to-done leg the payer intends to sign, for both agreed amounts. -/
+def Refund.blocks (H : Comp) (asset : Word) (t : Terms) (r : Refund) : List Dg :=
+  legOf (chain H (r.txWords H)) r.escrow (wd 2#64) (0#64 - t.lamports) asset (0#64 - t.amount)
+    (wd 1#64) (panelKey H asset t) r.inst r.nonce r.slot
+
+/-- The payer's local signing check. -/
+def Refund.approves (H : Comp) (asset : Word) (t : Terms) (r : Refund) (y : Dg) : Bool :=
+  decide (y = chain H (r.blocks H asset t))
+
+/-- The signing discipline is scoped to this escrow's open-to-done legs. It
+assumes the payer uses the local check and no signature was forged on its key.
+The panel itself checks the signature, without imposing a policy on its owner. -/
+def Refund.Honored (H : Comp) (Q : Asked) (asset : Word) (t : Terms) (r : Refund) : Prop :=
+  ∀ (tx : Dg) (d0 a d1 nonce slot : Word),
+    let bs := legOf tx r.escrow (wd 2#64) d0 a d1 (wd 1#64) (panelKey H asset t) r.inst nonce slot
+    ChainIn H Q Dg.zero bs → SignedBy H Q t.payer (chain H bs) → r.approves H asset t (chain H bs) = true
+
+theorem Refund.decode (nb : ¬ Broken H Q) {asset : Word} {t : Terms} {r : Refund}
+    (asked : ChainIn H Q Dg.zero (r.blocks H asset t))
+    {tx : Dg} {d0 a d1 nonce slot : Word}
+    (seen : ChainIn H Q Dg.zero (legOf tx r.escrow (wd 2#64) d0 a d1 (wd 1#64) (panelKey H asset t) r.inst nonce slot))
+    (approved : r.approves H asset t (chain H (legOf tx r.escrow (wd 2#64) d0 a d1 (wd 1#64) (panelKey H asset t) r.inst nonce slot)) = true) :
+    tx = chain H (r.txWords H) ∧ d0 = 0#64 - t.lamports ∧ a = asset ∧ d1 = 0#64 - t.amount ∧
+      nonce = r.nonce ∧ slot = r.slot := by
+  have eq := chain_eq nb seen asked (of_decide_eq_true approved)
+  simp only [Refund.blocks, legOf, callOf, List.cons_append, List.nil_append, List.cons.injEq,
+    Dg.mk.injEq, and_true, true_and] at eq
+  exact ⟨eq.1, eq.2.1.1, eq.2.1.2.1, eq.2.1.2.2, eq.2.2⟩
+
+/-- The canonical digest passes, while changing either amount or redirecting
+the transaction digest fails the payer's signing check. -/
+#tooth tooth_refund_substitution : ∀ (asset : Word) (t : Terms) (r : Refund),
+    r.approves H asset t (chain H (r.blocks H asset t)) = true ∧
+    (¬ Broken H Q → ChainIn H Q Dg.zero (r.blocks H asset t) →
+    ∀ (tx : Dg) (d0 d1 : Word),
+      let bs := legOf tx r.escrow (wd 2#64) d0 asset d1 (wd 1#64) (panelKey H asset t) r.inst r.nonce r.slot
+      ChainIn H Q Dg.zero bs →
+      (tx ≠ chain H (r.txWords H) ∨ d0 ≠ 0#64 - t.lamports ∨ d1 ≠ 0#64 - t.amount) →
+      r.approves H asset t (chain H bs) = false) := by
+  intro asset t r
+  refine ⟨decide_eq_true rfl, ?_⟩
+  intro nb asked tx d0 d1 bs seen wrong
+  apply Bool.eq_false_iff.2
+  intro ok
+  obtain ⟨et, e0, _, e1, _⟩ := Refund.decode nb asked seen ok
+  exact wrong.elim (· et) fun bad => bad.elim (· e0) (· e1)
+
+/-- **Fewer than the threshold cannot pay the payee.** For the ordinary two-leg
+refund signed under the payer's policy, the account really credited in the
+executed ledger is the payer's own. It receives the agreed amounts, exactly.
+This uses the fee-free transaction of the panel protocol and the usual hash
+record for the key, the signed leg and the intended refund. The separate
+authorization theorem holds for any open-to-done leg, even if the payer chooses
+a different disposition. -/
+theorem rogue_prover_cannot_forge_atomic_commit_without_l_arbiters (nb : ¬ Broken H Q)
+    {t : Terms} (reg : Registered H Q A keys t.root) {off : Nat → Bool} {made : Nat → Word → Outcome → Prop}
+    (few : ∀ (v : Word) (s : Nat → Bool), (∀ i, i < A.m → s i = true → off i = true ∨ made i v .commit) → count A.m s < A.l)
+    {cfg : Config} (bc : BookCfg H Q cfg) {asset : Word} {r : Refund}
+    (honest : r.Honored H Q asset t) (asked : ChainIn H Q Dg.zero (r.blocks H asset t))
+    (names : ChainIn H Q Dg.zero (r.txWords H)) (distinct : r.payerAccount ≠ r.escrow)
+    (small : t.lamports.toNat < lim ∧ t.amount.toNat < lim) (port : asset = native → t.amount = 0#64)
+    {s s' : L2State} {e : Exec Seal} (run : exec cfg (closedBackend H Q P r.inst) s e = some s')
+    (writes : e.writes = []) (exits : e.exits = []) (fee : e.fee = 0)
+    {a b : Leg Seal} (legs : e.legs = [a, b] ∨ e.legs = [b, a])
+    {escrow payer : VkAccount} (src : get a.key s.accounts = some (.vk escrow))
+    (vk : escrow.vk = wide (panelKey H asset t))
+    (dst : get (wide r.payerAccount) s.accounts = some (.vk payer)) (owner : payer.vk = wide t.payer)
+    (hk : KeyIn H Q asset t) (noChance : ¬ Chance H Q)
+    (diff : a.key ≠ b.key) (address : a.key = wide r.escrow)
+    (fromOpen : escrow.commitment = wide (wd 1#64)) (toDone : a.commitment = wide (wd 2#64))
+    (recorded : ∀ (tx : Dg) (d0 token d1 nonce slot : Word),
+      escrow.states e.tx s.slot a = legSt tx r.escrow (wd 2#64) d0 token d1 (wd 1#64) nonce slot →
+      (d1 = 0#64 ∨ token = asset) →
+      let bs := legOf tx r.escrow (wd 2#64) d0 token d1 (wd 1#64) (panelKey H asset t) r.inst nonce slot
+      SignedBy H Q t.payer (chain H bs) → ChainIn H Q Dg.zero bs) :
+    Forged H Q A.m keys t.step off made ∨
+    (∃ v, PanelCert H Q t.root t.step v .fail ∧ SignedBy H Q t.payer (chain H (r.blocks H asset t))) ∧
+    a.deltas = deltasOf (0#64 - t.lamports) asset (0#64 - t.amount) ∧
+    e.tx = wide (chain H (r.txWords H)) ∧ b.key = wide r.payerAccount ∧
+    (closedBackend H Q P r.inst).leg (wide (panelKey H asset t)) (escrow.states e.tx s.slot a) a.proof = true ∧
+    ∃ after, get (wide r.payerAccount) s'.accounts = some (.vk after) ∧ after.vk = wide t.payer ∧
+      ∀ x, net after.port x = net payer.port x + (if native = x then (t.lamports.toNat : Int) else 0) +
+        (if asset = x then (t.amount.toNat : Int) else 0) := by
+  have accepted := two_leg_checked run writes legs diff src
+  rw [vk] at accepted
+  obtain ⟨tx, k, com, d0, token, d1, pre, nonce, slot, statement, tokenOk, took⟩ :=
+    (panel_leg_of_closed_batch nb hk accepted).resolve_left noChance
+  have st := statement
+  simp only [VkAccount.states, legSt, LegStatement.mk.injEq] at st
+  obtain ⟨tx', key, _, _, before, after, delta⟩ := st
+  obtain rfl : k = r.escrow := wide_inj (key.symm.trans address)
+  obtain rfl : com = wd 2#64 := wide_inj (after.symm.trans toDone)
+  obtain rfl : pre = wd 1#64 := wide_inj (before.symm.trans fromOpen)
+  rcases fail_authorization nb reg few took with forged | ⟨v, cert, sig⟩
+  · exact .inl forged
+  have seen := recorded tx d0 token d1 nonce slot statement tokenOk sig
+  have ok := honest tx d0 token d1 nonce slot seen sig
+  obtain ⟨et, e0, ea, e1, _, _⟩ := Refund.decode nb asked seen ok
+  rw [e0, ea, e1] at delta
+  have txEq := tx'.trans (congrArg wide et)
+  have nm : cfg.names e.tx = some ([r.escrow, r.payerAccount].map wide) := by
+    rw [txEq]; exact bc.names _ _ names
+  have other : wide r.payerAccount ≠ a.key := by rw [key]; exact fun eq => distinct (wide_inj eq)
+  have dest := other_leg_named run writes legs nm (by simp) other
+  obtain ⟨before, after, hv, hw, bal⟩ := two_leg_credit run writes legs diff
+  rw [dest] at hv hw
+  obtain rfl := Account.vk.inj (Option.some.inj (hv.symm.trans dst))
+  unfold Refund.approves at ok
+  rw [of_decide_eq_true ok] at sig
+  refine .inr ⟨⟨v, cert, sig⟩, delta, txEq, dest, accepted, after, hw, ?_, fun x => ?_⟩
+  · obtain ⟨_, _, _, _, _, ew, ran, _, _, rfl⟩ := clear_some (exec_clears run).2
+    rw [writes] at ew
+    obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Option.some.inj ew)
+    obtain ⟨w, getw, update⟩ := legAllCfg_vk _ ran hv
+    obtain rfl := Account.vk.inj (Option.some.inj (getw.symm.trans hw))
+    exact update.vk_eq.trans owner
+  · have amount := bal x
+    rw [delta, exits, fee] at amount
+    by_cases z : asset = native
+    · rw [port z, z] at amount ⊢
+      have noToken : native = 0#64 := rfl
+      simp only [deltasOf, ite_eq_left noToken, ofDeltas, List.map_cons, List.map_nil, amounts, net,
+        (neg_word small.1).2, BitVec.toNat_zero] at amount ⊢
+      by_cases hx : native = x <;> simp only [hx, ite_true, ite_false] at amount ⊢ <;> omega
+    · have n : asset ≠ 0#64 := z
+      simp only [deltasOf, ite_eq_right n, ofDeltas, List.map_cons, List.map_nil, amounts, net,
+        (neg_word small.1).2, (neg_word small.2).2] at amount
+      by_cases hx : native = x <;> by_cases hy : asset = x <;>
+        simp only [hx, hy, ite_true, ite_false] at amount ⊢ <;> omega
+
 /-! ## The program takes what has a certificate -/
 
-/-- The message of a commit. -/
+/-- The certificate message for either outcome. -/
 def message (H : Comp) (step : Dg) (m l v n : Word) (o : Outcome) (keys : Nat → Dg) (s : Nat → Bool) : List Dg :=
   (List.range 29).map fun j =>
     if j < 5 then [wd m, wd l, wd v, wd (BitVec.ofNat 64 (code o)), wd n].getD j Dg.zero
@@ -281,8 +461,11 @@ theorem taken_of {tp : Nat → Nat → Nat} {m l v : Word} {o : Outcome} {s : Na
     · rw [w0, w1, wd_nat, wd_nat]; exact alu_one m.isLt (by omega) (by omega)
     · rw [total, w1, wd_nat]; exact alu_none (by omega) l.isLt enough
 
-/-- **A commit that has its certificate and the payee's signature is taken**, whatever the ledger and the leg: there is a message on which the program accepts it. -/
-theorem a_certificate_is_taken {t : Terms} {v : Word} {y : Dg} (c : PanelCert H Q t.root t.step v .commit) (by_ : SignedBy H Q t.payee y) :
+/-- The same program accepts the canonical refund on a fail certificate and
+the agreed payment on a commit certificate. Each needs the corresponding signer. -/
+theorem certified_release {t : Terms} {v : Word} {y : Dg} {o : Outcome}
+    (c : PanelCert H Q t.root t.step v o)
+    (by_ : SignedBy H Q (if o = .commit then t.payee else t.payer) y) :
     ∃ msg : List Dg, accepts (bookInterp H Q) panelCode (tapeOf (t.words.map Dg.nat)) 0 (tapeOf [(wd 1#64).nat, (wd 2#64).nat, y.nat]) (tapeOf [(0#64 : Word).toNat, (0#64 : Word).toNat])
       (tapeOf [t.lamports.toNat, t.amount.toNat]) y.nat [msg.map Dg.nat] = true := by
   obtain ⟨m, l, ks, s, e, asked, small, le, major, enough, each⟩ := c
@@ -291,28 +474,44 @@ theorem a_certificate_is_taken {t : Terms} {v : Word} {y : Dg} (c : PanelCert H 
   let s' : Nat → Bool := fun i => s i && decide (i < m.toNat)
   have same : count m.toNat s ≤ count m.toNat s' := count_mono fun i hi h => by simp only [s', h, hi, decide_true, Bool.and_self]
   have ins : ∀ i, s' i = true → s i = true ∧ i < m.toNat := fun i h => by simpa only [s', Bool.and_eq_true, decide_eq_true_eq] using h
-  refine ⟨message H t.step m l v n .commit ks s', ?_⟩
-  show (panelCode.go (bookInterp H Q) (legTapes t (wd 1#64) (wd 2#64) y 0#64 0#64 t.lamports t.amount (message H t.step m l v n .commit ks s')) _).1 = true
-  have w := msg_word t (wd 1#64) (wd 2#64) y 0#64 0#64 t.lamports t.amount (message H t.step m l v n .commit ks s')
-  have at_ : ∀ {j}, j < 29 → _ := fun {j} h => (w j).trans (congrArg Dg.nat (message_at (H := H) (step := t.step) (m := m) (l := l) (v := v) (n := n) (o := .commit) (keys := ks) (s := s') h))
+  refine ⟨message H t.step m l v n o ks s', ?_⟩
+  show (panelCode.go (bookInterp H Q) (legTapes t (wd 1#64) (wd 2#64) y 0#64 0#64 t.lamports t.amount (message H t.step m l v n o ks s')) _).1 = true
+  have w := msg_word t (wd 1#64) (wd 2#64) y 0#64 0#64 t.lamports t.amount (message H t.step m l v n o ks s')
+  have at_ : ∀ {j}, j < 29 → _ := fun {j} h => (w j).trans (congrArg Dg.nat (message_at (H := H) (step := t.step) (m := m) (l := l) (v := v) (n := n) (o := o) (keys := ks) (s := s') h))
   have w0 := at_ (j := 0) (by decide)
   have w1 := at_ (j := 1) (by decide)
   have w2 := at_ (j := 2) (by decide)
-  have w3 := at_ (j := 3) (by decide)
+  have w3 : legTapes t (wd 1#64) (wd 2#64) y 0#64 0#64 t.lamports t.amount (message H t.step m l v n o ks s') 5 3 = code o :=
+    (at_ (j := 3) (by decide)).trans (by cases o <;> rfl)
   have w4 := at_ (j := 4) (by decide)
-  have T := taken_of (H := H) (Q := Q) (keys := ks) (step := t.step) (o := .commit) (s := s')
-    (tp := legTapes t (wd 1#64) (wd 2#64) y 0#64 0#64 t.lamports t.amount (message H t.step m l v n .commit ks s')) (m := m) (l := l) (v := v) (congrArg Dg.nat e) rfl w0 w1 w2 w3
+  have T := taken_of (H := H) (Q := Q) (keys := ks) (step := t.step) (o := o) (s := s')
+    (tp := legTapes t (wd 1#64) (wd 2#64) y 0#64 0#64 t.lamports t.amount (message H t.step m l v n o ks s')) (m := m) (l := l) (v := v) (congrArg Dg.nat e) rfl w0 w1 w2 w3
     (fun i hi => (at_ (by omega)).trans (by rw [ite_eq_right (by omega), ite_eq_left (by omega), Nat.add_sub_cancel]))
     (fun i hi => (at_ (by omega)).trans (by rw [ite_eq_right (by omega), ite_eq_right (by omega), ite_eq_left (by omega), Nat.add_sub_cancel]; cases s' i <;> rfl))
     (fun i hi => (at_ (by omega)).trans (by rw [ite_eq_right (by omega), ite_eq_right (by omega), ite_eq_right (by omega), Nat.add_sub_cancel])) asked small le major (fun i h => (ins i h).2) (Nat.le_trans enough same)
     fun i hi h => each i hi (ins i h).1
-  refine (panel_go _ _).2 ⟨T.1, .inr (.inr ⟨rfl, rfl, ⟨rfl, rfl⟩, T.2, .inl ⟨w3, (wd_nat _).symm, (wd_nat _).symm, ?_⟩⟩)⟩
-  show (bookInterp H Q).sg t.payee.nat y.nat _ 0 = 1
-  have w4 : legTapes t (wd 1#64) (wd 2#64) y 0#64 0#64 t.lamports t.amount (message H t.step m l v n .commit ks s') 5 4 = n.toNat := w4.trans (wd_nat _)
-  rw [w4]
-  exact of_sg ⟨sg, path, ok⟩
+  have w4 : legTapes t (wd 1#64) (wd 2#64) y 0#64 0#64 t.lamports t.amount (message H t.step m l v n o ks s') 5 4 = n.toNat := w4.trans (wd_nat _)
+  refine (panel_go _ _).2 ⟨T.1, .inr (.inr ⟨rfl, rfl, ⟨rfl, rfl⟩, T.2, ?_⟩)⟩
+  cases o with
+  | commit =>
+    refine .inl ⟨w3, (wd_nat _).symm, (wd_nat _).symm, ?_⟩
+    show (bookInterp H Q).sg t.payee.nat y.nat _ 0 = 1
+    rw [w4]
+    exact of_sg ⟨sg, path, ok⟩
+  | fail =>
+    refine .inr ⟨w3, ?_⟩
+    show (bookInterp H Q).sg t.payer.nat y.nat _ 0 = 1
+    rw [w4]
+    exact of_sg ⟨sg, path, ok⟩
 
-#assert_std_axioms panel_go panel_takes ran_takes panel_leg_of_closed_batch rootAt_inj PanelCert.places tooth_l_minus_one_arbiters_rejected one_seal_a_view tooth_duplicate_seat_index_rejected
-  tooth_two_outcomes_in_a_view inbook_panel_cert_implies_panel_agrees rogue_prover_cannot_forge_atomic_commit_without_l_arbiters a_certificate_is_taken
+/-- **A commit that has its certificate and the payee's signature is taken**, whatever the ledger and the leg: there is a message on which the program accepts it. -/
+theorem a_certificate_is_taken {t : Terms} {v : Word} {y : Dg} (c : PanelCert H Q t.root t.step v .commit) (by_ : SignedBy H Q t.payee y) :
+    ∃ msg : List Dg, accepts (bookInterp H Q) panelCode (tapeOf (t.words.map Dg.nat)) 0 (tapeOf [(wd 1#64).nat, (wd 2#64).nat, y.nat]) (tapeOf [(0#64 : Word).toNat, (0#64 : Word).toNat])
+      (tapeOf [t.lamports.toNat, t.amount.toNat]) y.nat [msg.map Dg.nat] = true := by
+  exact certified_release c by_
+
+#assert_std_axioms panel_go panel_takes ran_takes panel_leg_of_closed_batch rootAt_inj PanelCert.places tooth_l_minus_one_arbiters_rejected one_seal_a_view repeated_key_seals_preimage tooth_duplicate_seat_index_rejected
+  tooth_two_outcomes_in_a_view inbook_panel_cert_implies_panel_agrees fail_authorization Refund.decode tooth_refund_substitution
+  rogue_prover_cannot_forge_atomic_commit_without_l_arbiters certified_release a_certificate_is_taken
 
 end PanZk.Zkvm.SolanaSquared.Book.CrossRoot

@@ -7,7 +7,8 @@ import PanZk.Zkvm.SolanaSquaredBook.ClosedProgramWords
 
 * `panel_go`: the program (`CrossRootPanel.panelCode`), read as what it asks of the words on its tapes.
 * `panel_takes`: with the book's reading of the symbols (`bookInterp`), what it accepts is one of four legs (`Takes`): somebody added to the account; it paid the payee what its key says by a certificate of a
-  commit; it gave the payer back what was there by one of a fail; or the payer took what was left.
+  commit, released a payer-signed amount by a fail certificate, or allowed the payer to take what remained. The refund theorem in
+  `CrossRootPanelSound` links the payer's signed disposition to the credit in the recipient account.
 * `PanelCert`: the certificate is of a panel whose root the key has, with `m < 2 l`, and `l` places of it have sealed one outcome in one view.
 
 A hash that a run did not ask is no word of the machine (`bookH`), so each digest that the program compares with a word was asked (`bookH_asked`), and so was all that it was made of.
@@ -186,7 +187,7 @@ inductive Takes (H : Comp) (Q : Asked) (t : Terms) (before com y : Dg) (i0 i1 o0
   /-- It paid the payee what the key says, by a commit. -/
   | commits (v : Word) (b : before = wd 1#64) (c : com = wd 2#64) (n₀ : i0 = 0#64) (n₁ : i1 = 0#64) (cert : PanelCert H Q t.root t.step v .commit)
       (p₀ : o0 = t.lamports) (p₁ : o1 = t.amount) (by_ : SignedBy H Q t.payee y)
-  /-- It gave the payer back what it had put in, by a fail. -/
+  /-- On failure the payer signs the disposition of both outputs. -/
   | fails (v : Word) (b : before = wd 1#64) (c : com = wd 2#64) (n₀ : i0 = 0#64) (n₁ : i1 = 0#64) (cert : PanelCert H Q t.root t.step v .fail) (by_ : SignedBy H Q t.payer y)
 
 /-! ## From the tapes to digests -/
