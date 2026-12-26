@@ -208,15 +208,15 @@ theorem gearA_release {cfg : Config} {be : Backend P} {G : Gate} {s s' : L2State
   · rw [up.after] at less; exact absurd less (Int.lt_irrefl _)
   · simp only [net_bump] at less; split at less <;> omega
 
-theorem legAll_congr {be be' : Backend P} (hl : be'.leg = be.leg) (tx : Digest) (slot : Nat) : ∀ (gs : List (Leg P)) (l : Ledger),
-    legAll be' tx slot l gs = legAll be tx slot l gs
+theorem legAllCfg_congr {cfg : Config} {be be' : Backend P} (hl : be'.leg = be.leg) (tx : Digest) (slot : Nat) :
+    ∀ (gs : List (Leg P)) (l : Ledger), legAllCfg cfg be' tx slot l gs = legAllCfg cfg be tx slot l gs
   | [], _ => rfl
   | g :: gs, l => by
-    have : leg be' tx slot l g = leg be tx slot l g := by unfold leg; rw [hl]
-    simp only [legAll, this]
+    have : legCfg cfg be' tx slot l g = legCfg cfg be tx slot l g := by unfold legCfg; rw [hl]
+    simp only [legAllCfg, this]
     split
     · rfl
-    · exact legAll_congr hl tx slot gs _
+    · exact legAllCfg_congr hl tx slot gs _
 
 /-- **An action of legs alone runs no sBPF.** Its acceptance does not depend on what the verifiers of program runs
 accept: no instruction of the VM is executed or proved for it. -/
@@ -224,7 +224,7 @@ theorem legs_run_no_program {cfg : Config} {be be' : Backend P} (hl : be'.leg = 
     apply cfg be' s (.exec e) = apply cfg be s (.exec e) := by
   show exec cfg be' s e = exec cfg be s e
   unfold exec clear
-  simp only [hw, List.isEmpty_nil, Bool.true_or, Bool.not_true, Bool.false_eq_true, ite_false, legAll_congr hl]
+  simp only [hw, List.isEmpty_nil, Bool.true_or, Bool.not_true, Bool.false_eq_true, ite_false, legAllCfg_congr hl]
 
 /-- What a fallback's leg states, of the account `v` at `k` whose commitment opens to `gs`. -/
 def fallbackLeg (G : Gate) (tx : Digest) (k : Key) (v : VkAccount) (slot : Nat) (gs : InferenceGate.View) (id : Nat) : LegStatement :=
@@ -260,10 +260,11 @@ theorem fallback_accepted {cfg : Config} {be : Backend P} {G : Gate} {s : L2Stat
       simp only [Exec.does, Exec.touches, names, List.map_nil, List.map_cons, List.nil_append, List.isEmpty_cons, Bool.not_false,
         Bool.true_and, List.all_eq_true, List.contains_iff_mem, List.mem_singleton]
       exact mine
+    have hps : portSolvent cfg k v.port = true := portSolvent_of_solvent cfg k funds
     show exec cfg be s _ = _
     unfold exec clear
-    simp only [does, hf, Bool.false_eq_true, ite_false, List.isEmpty_nil, Bool.true_or, Bool.not_true, writeAll, legAll, leg, g,
-      VkAccount.states, Nat.add_zero, inKey_zero, hp, hport, funds, Bool.and_self, ite_true, amounts, List.map_nil, neg, adjust, List.foldl_nil, vault]
+    simp only [does, hf, Bool.false_eq_true, ite_false, List.isEmpty_nil, Bool.true_or, Bool.not_true, writeAll, legAllCfg, legCfg, g,
+      VkAccount.states, Nat.add_zero, inKey_zero, hp, hport, hps, Bool.and_self, ite_true, amounts, List.map_nil, neg, adjust, List.foldl_nil, vault]
     rfl
   · rw [get_put, ite_eq_left rfl]
 
@@ -389,7 +390,8 @@ private def start : L2State where
   bondPool := 0
   slot := 5
 
-private def cfg : Config := ⟨fun _ => true, fun _ => 0#64, [], 0#400, BitVec.toNat, fun _ => some [gateKey, thief], fun _ => none, fun k _ _ => k, fun vk _ _ _ => vk⟩
+private def cfg : Config := ⟨fun _ => true, fun _ => 0#64, [], 0#400, BitVec.toNat, fun _ => some [gateKey, thief], fun _ => none, fun k _ _ => k, fun vk _ _ _ => vk,
+  SolanaSquared.subAsset, fun _ => none⟩
 
 /-- Accepts every leg: in particular the gate's release leg, true of the gate's own account, whatever the transaction. -/
 private def anyLeg : Backend Unit := ⟨fun _ _ => true, fun _ _ => true, fun _ _ => false, fun _ _ _ => true, fun _ _ _ _ _ _ => true, fun _ _ _ => true, fun _ _ _ => false⟩

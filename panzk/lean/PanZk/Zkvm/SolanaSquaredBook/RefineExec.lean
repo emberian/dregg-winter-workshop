@@ -467,7 +467,7 @@ theorem finish_refines (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {c : Cx} {s :
             not_false_eq_true]
       simp only [e, ok, t, Bool.and_self, Bool.or_true, Bool.not_true]
     rw [f₁, f₂]
-    simp only [Bool.false_eq_true, ite_false, show writeAll cfg s.accounts e.writes = _ from hw, show legAll be e.tx s.slot l₁ e.legs = _ from h.legs]
+    simp only [Bool.false_eq_true, ite_false, show writeAll cfg s.accounts e.writes = _ from hw, show legAllCfg cfg be e.tx s.slot l₁ e.legs = _ from legAllCfg_of_legAll cfg h.legs]
     rw [ite_eq_left (by rw [Bool.and_eq_true]; exact ⟨bal, sv⟩)]
     simp only [e, h.vault.1]
   · have b := h.base

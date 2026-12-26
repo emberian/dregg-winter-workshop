@@ -127,22 +127,22 @@ noncomputable def Backend.shownAll (be : Backend P) (cfg : Config) (s : L2State)
 section Same
 variable {be : Backend P} {C : List (Question P)}
 
-theorem legAll_only {tx : Digest} {slot : Nat} : ∀ (gs : List (Leg P)) (l : Ledger), (∀ c ∈ legAsks tx slot l gs, c ∈ C) →
-    legAll (be.only C) tx slot l gs = legAll be tx slot l gs
+theorem legAll_only {cfg : Config} {tx : Digest} {slot : Nat} : ∀ (gs : List (Leg P)) (l : Ledger), (∀ c ∈ legAsks tx slot l gs, c ∈ C) →
+    legAllCfg cfg (be.only C) tx slot l gs = legAllCfg cfg be tx slot l gs
   | [], _, _ => rfl
   | g :: gs, l, h => by
     cases e : get g.key l with
-    | none => simp only [legAll, leg, e]
+    | none => simp only [legAllCfg, legCfg, e]
     | some a =>
       cases a with
-      | svm => simp only [legAll, leg, e]
-      | mint => simp only [legAll, leg, e]
+      | svm => simp only [legAllCfg, legCfg, e]
+      | mint => simp only [legAllCfg, legCfg, e]
       | vk v =>
         simp only [legAsks, e] at h
         have same : (be.only C).leg v.vk (v.states tx slot g) g.proof = be.leg v.vk (v.states tx slot g) g.proof := by
           simp [Backend.only, h _ List.mem_cons_self]
-        have rest := legAll_only (tx := tx) (slot := slot) gs (put g.key (.vk (v.after g)) l) fun c m => h c (List.mem_cons_of_mem _ m)
-        simp only [legAll, leg, e, same]
+        have rest := legAll_only (cfg := cfg) (tx := tx) (slot := slot) gs (put g.key (.vk (v.after g)) l) fun c m => h c (List.mem_cons_of_mem _ m)
+        simp only [legAllCfg, legCfg, e, same]
         split
         · rfl
         · rename_i l' el
@@ -165,9 +165,9 @@ theorem apply_only {cfg : Config} {s : L2State} {act : Action P} (h : ∀ c ∈ 
   cases act with
   | exec e =>
     have h1 : e.evidence.asks (statementOf s e) ∈ C := h _ List.mem_cons_self
-    have h2 : ∀ l w, writeAll cfg s.accounts e.writes = some (l, w) → legAll (be.only C) e.tx s.slot l e.legs = legAll be e.tx s.slot l e.legs := by
+    have h2 : ∀ l w, writeAll cfg s.accounts e.writes = some (l, w) → legAllCfg cfg (be.only C) e.tx s.slot l e.legs = legAllCfg cfg be e.tx s.slot l e.legs := by
       intro l w ew
-      refine legAll_only _ _ fun c m => h c (List.mem_cons_of_mem _ ?_)
+      refine legAll_only (cfg := cfg) _ _ fun c m => h c (List.mem_cons_of_mem _ ?_)
       rw [ew]; exact m
     show exec cfg (be.only C) s e = exec cfg be s e
     unfold exec clear

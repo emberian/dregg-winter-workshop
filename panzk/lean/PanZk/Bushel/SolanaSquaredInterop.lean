@@ -412,7 +412,7 @@ theorem called_by_solana {s s' : L2State} {e : Exec P} (h : SolanaSquared.apply 
       ∃ v u : VkAccount, SolanaSquared.get g.key s.accounts = some (.vk v) ∧ u.vk = v.vk ∧
         be.leg v.vk (u.states e.tx s.slot g) g.proof = true := by
   obtain ⟨_, ev, l, written, l', ew, el, _, _, _⟩ := SolanaSquared.clear_some (SolanaSquared.exec_clears h).2
-  obtain ⟨v, u, gv, same, acc⟩ := SolanaSquared.legAll_each _ el g mem
+  obtain ⟨v, u, gv, same, acc⟩ := SolanaSquared.legAllCfg_each _ el g mem
   exact ⟨ev.resolve_left writes, List.mem_map.2 ⟨g, mem, rfl⟩, v, u, SolanaSquared.writeAll_isVk _ ew v gv, same, acc⟩
 
 /-- **Who calls takes part.** When a receiver admits a session only if the account of each caller is among those the transaction
@@ -432,7 +432,7 @@ theorem callers_take_part {K : Host B} {open_ : Reading P B} {s s' : L2State} {e
       ∀ c ∈ (open_ v.vk (u.states e.tx s.slot g) g.proof).calls,
         SolanaSquared.Consents be s e.tx e (who (open_ v.vk (u.states e.tx s.slot g) g.proof) c.1.caller) := by
   obtain ⟨fresh, _, l, written, l', ew, el, _, _, rfl⟩ := SolanaSquared.clear_some (SolanaSquared.exec_clears h).2
-  obtain ⟨v, u, gv, same, acc⟩ := SolanaSquared.legAll_each _ el g mem
+  obtain ⟨v, u, gv, same, acc⟩ := SolanaSquared.legAllCfg_each _ el g mem
   have gv := SolanaSquared.writeAll_isVk _ ew v gv
   have says := hosted v gv _ _ acc
   refine ⟨v, u, gv, says, fun c hc => ?_⟩

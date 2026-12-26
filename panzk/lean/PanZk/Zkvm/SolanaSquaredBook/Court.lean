@@ -154,19 +154,19 @@ def SameO : Option Ledger → Option Ledger → Prop
   | _, _ => False
 
 theorem legAll_same {tx : Digest} {n : Nat} : ∀ (gs : List (Leg P)) {l m : Ledger}, SameLedger l m →
-    SameO (legAll be tx n l gs) (legAll be tx n m gs)
+    SameO (legAllCfg cfg be tx n l gs) (legAllCfg cfg be tx n m gs)
   | [], _, _, h => h
   | g :: gs, l, m, h => by
-    simp only [legAll]
-    have w : SameO (leg be tx n l g) (leg be tx n m g) := by
-      unfold leg
+    simp only [legAllCfg]
+    have w : SameO (legCfg cfg be tx n l g) (legCfg cfg be tx n m g) := by
+      unfold legCfg
       rw [h.get g.key]
       split
       · split
         · exact h.put _ _
         · trivial
       · trivial
-    cases e : leg be tx n l g <;> cases e' : leg be tx n m g <;> rw [e, e'] at w
+    cases e : legCfg cfg be tx n l g <;> cases e' : legCfg cfg be tx n m g <;> rw [e, e'] at w
     · trivial
     · exact w.elim
     · exact w.elim
@@ -205,8 +205,8 @@ theorem apply_same {s t : L2State} (h : Same s t) (a : Action P) : SameS (apply 
         obtain ⟨y, y'⟩ := y
         simp only at hx hw ⊢
         subst hx
-        have r := legAll_same (be := be) (tx := e.tx) (n := t.slot) e.legs hw
-        cases f : legAll be e.tx t.slot x e.legs <;> cases f' : legAll be e.tx t.slot y e.legs <;> rw [f, f'] at r
+        have r := legAll_same (cfg := cfg) (be := be) (tx := e.tx) (n := t.slot) e.legs hw
+        cases f : legAllCfg cfg be e.tx t.slot x e.legs <;> cases f' : legAllCfg cfg be e.tx t.slot y e.legs <;> rw [f, f'] at r
         · trivial
         · exact r.elim
         · exact r.elim

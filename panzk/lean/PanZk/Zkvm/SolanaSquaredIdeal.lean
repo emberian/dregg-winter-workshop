@@ -46,15 +46,15 @@ theorem updated_leg {be : Backend P} {tx : Digest} {slot : Nat} {k : Key} {v w :
   | leg g key ok => exact .inr ⟨g, key, ok⟩
 
 /-- The first leg of the account at `k`, if anything is another after the legs. -/
-theorem legAll_first {be : Backend P} {tx : Digest} {slot : Nat} {k : Key} : ∀ (gs : List (Leg P)) {l l' : Ledger} {v : VkAccount}, legAll be tx slot l gs = some l' →
+theorem legAll_first {cfg : Config} {be : Backend P} {tx : Digest} {slot : Nat} {k : Key} : ∀ (gs : List (Leg P)) {l l' : Ledger} {v : VkAccount}, legAllCfg cfg be tx slot l gs = some l' →
     get k l = some (.vk v) → get k l' = get k l ∨ ∃ g ∈ gs, g.key = k ∧ be.leg v.vk (v.states tx slot g) g.proof = true
-  | [], l, l', v, h, _ => by simp only [legAll, Option.some.injEq] at h; exact .inl (by rw [h])
+  | [], l, l', v, h, _ => by simp only [legAllCfg, Option.some.injEq] at h; exact .inl (by rw [h])
   | x :: gs, l, l', v, h, g => by
-    simp only [legAll] at h
+    simp only [legAllCfg] at h
     split at h
     · cases h
     rename_i l₁ e
-    obtain ⟨u, gu, ok, _, rfl⟩ := leg_some e
+    obtain ⟨u, gu, ok, _, rfl⟩ := legCfg_some e
     by_cases q : x.key = k
     · subst q
       obtain rfl := Account.vk.inj (Option.some.inj (gu.symm.trans g))
@@ -98,7 +98,7 @@ theorem touched {cfg : Config} {be : Backend P} {s s' : L2State} {act : Action P
       · exact .inr (.inl (.leg e v x g m key ok))
     · have none_ : ∀ v, get k s.accounts ≠ some (.vk v) := fun v g => iv ⟨v, g⟩
       have legs : get k l' = get k l := by
-        refine legAll_other _ el fun m => ?_
+        refine legAllCfg_other _ el fun m => ?_
         obtain ⟨x, mx, rfl⟩ := List.mem_map.1 m
         exact absurd (legAll_touches _ el mx) (by rintro ⟨v, g⟩; exact none_ v (writeAll_isVk _ ew v g))
       by_cases m : k ∈ e.writes.map (·.1)
@@ -141,14 +141,14 @@ theorem touched {cfg : Config} {be : Backend P} {s s' : L2State} {act : Action P
   | tick => obtain rfl := (Option.some.inj h).symm; exact .inl rfl
 where
   /-- A leg is of an account of a key, which was there before the legs. -/
-  legAll_touches {be : Backend P} {tx : Digest} {slot : Nat} : ∀ (gs : List (Leg P)) {l l' : Ledger}, legAll be tx slot l gs = some l' → ∀ {x : Leg P}, x ∈ gs → ∃ v, get x.key l = some (.vk v)
+  legAll_touches {cfg : Config} {be : Backend P} {tx : Digest} {slot : Nat} : ∀ (gs : List (Leg P)) {l l' : Ledger}, legAllCfg cfg be tx slot l gs = some l' → ∀ {x : Leg P}, x ∈ gs → ∃ v, get x.key l = some (.vk v)
     | [], _, _, _, _, m => by cases m
     | y :: gs, l, l', h, x, m => by
-      simp only [legAll] at h
+      simp only [legAllCfg] at h
       split at h
       · cases h
       rename_i l₁ e
-      obtain ⟨u, gu, _, _, rfl⟩ := leg_some e
+      obtain ⟨u, gu, _, _, rfl⟩ := legCfg_some e
       rcases List.mem_cons.1 m with rfl | m
       · exact ⟨u, gu⟩
       · obtain ⟨v, gv⟩ := legAll_touches gs h m

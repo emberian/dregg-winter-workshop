@@ -6,30 +6,37 @@ import PanZk.Zkvm.Rights
 # A component as an account of the ledger
 
 An account under a key (`VkAccount`) stands for a `Component` of `PanZk.Zkvm.Rights` when its commitment is of the
-component's state and its port has no less than the component holds (`Stands`). The key is the component's (`KeyOf`) when a
-step of the component is read from every proof under it, and every step has a proof.
+component's state and its port is what the component holds (`Stands`): of an asset that is not its own to issue, no less
+than the component holds; of a bearer sub-asset that it issues (`isHomeSubAsset`), exactly what the component holds of its
+`credit` less the credit, so that the account owes on the ledger what is out. The key is the component's (`KeyOf`) when a
+step of the component is read from every proof under it, and the deltas and the proof of every step are computed
+(`KeyOf.prove`).
 
 * `leg_stands`: a leg that the ledger takes is a step of the component at the ledger's slot, moving what the step moves, a
   holder's only where the holder asked for that step in that transaction; and the account stands for the component after it.
   Otherwise the proof was read as a step from another state with the same commitment. So what `Honors` says of every step
   is so of every leg, whoever sends it.
-* `step_is_taken`: the ledger takes every step of the component, and refuses none for what the account holds.
-  `tick_is_taken`: anybody brings the component's time to the slot. `claim_is_taken`: a holder's claim that can be given up
-  is a leg that the ledger takes, and it pays out of the account what the terms say.
+* `step_is_taken`: the ledger takes the leg of every step of the component (`KeyOf.legOf`), and refuses none for what the
+  account holds. `tick_is_taken`: anybody brings the component's time to the slot. `claim_is_taken`: the leg of a holder's
+  claim that can be given up is computed (`claimLeg`), the ledger takes it, and every other holder's claims are as they were.
+* `claim_is_delivered`: the action of that leg and of the holder's own, with nothing written, nothing out to L1 and no fee,
+  is one the kernel accepts, and after it the holder's account has exactly what the terms pay, less what they ask. So a
+  holder that is paid needs nobody's action but its own, and none of what it is paid is a fee or leaves the ledger.
+  `leg_stands` says the other half: a holder's step is in no transaction but the one the holder asked for.
+* `upgrade_keeps_component`, `upgrade_keeps_claims`: an account that was made with a floor stands for the same component in
+  the same state after a change of its key, and where every key the floor admits is the component's (`FloorOf`), a holder's
+  claim is taken under the new key as under the old.
 
 A claim that is an asset of the ledger (`Terms.hand`) needs no signature under the key. `handed_in_was_held`: the ledger
 clears an action only when what a leg takes in was given up by the writes and the other legs of the same action. So an
-asset is handed in by an account that had it, as far as the action's evidence for its writes is that account's word, which
-is the backend's to say. `leg_is_met`: what a leg pays out goes to the rest of its action, the fee included. That the asset
-is the component's own to give out is a premise: a mint of the ledger that somebody can still write makes more of it.
+asset is handed in by an account that had it. `leg_is_met`: what a leg pays out goes to the rest of its action, the fee
+included.
 
-The port has each asset once (`Tidy`), which an account keeps (`tidy_adjust`): the ledger asks that no entry of a port is
-below zero, and of a tidy port the entries are the amounts.
+The port has each asset once (`Tidy`), which an account keeps (`tidy_adjust`).
 
-What the ledger gives a component, by this: any number of assets in one account, and the slot of each leg. What these
-theorems do not say: that the account keeps its key; that the component's time is not ahead of the ledger's when the
-account is made; to which account of its action a step pays; and that a holder knows the state behind the commitment,
-without which it has no proof to send.
+What these theorems do not say: that an account made without a floor keeps its key; that the component's time is not
+ahead of the ledger's when the account is made; and that a holder knows the state behind the commitment, without which
+it has no proof to send.
 -/
 
 namespace PanZk.Zkvm.Rights.Ledger
@@ -93,26 +100,36 @@ theorem tidy_adjust : ∀ (x : Balances) {port : Balances}, Tidy port → Tidy (
     show Tidy (adjust (bump b n port) x)
     exact tidy_adjust x (tidy_bump b n t)
 
-theorem solvent_of {x : Balances} (t : Tidy x) (h : ∀ a, 0 ≤ net x a) : solvent x = true := by
-  unfold solvent
+/-- A tidy port that is not below zero in any asset but those its account issues is one the ledger lets a leg leave. -/
+theorem portSolvent_of {cfg : Config} {home : Key} {x : Balances} (t : Tidy x)
+    (h : ∀ a, isHomeSubAsset cfg home a = false → 0 ≤ net x a) : portSolvent cfg home x = true := by
+  unfold portSolvent
   rw [List.all_eq_true]
   intro e he
-  have := net_of_mem (a := e.1) (m := e.2) t he
-  have := h e.1
-  simp only [decide_eq_true_eq]; omega
+  show (decide (0 ≤ e.2) || isHomeSubAsset cfg home e.1) = true
+  have m := net_of_mem (a := e.1) (m := e.2) t he
+  cases own : isHomeSubAsset cfg home e.1 with
+  | true => rw [Bool.or_true]
+  | false =>
+    have := h e.1 own
+    rw [Bool.or_false, decide_eq_true_eq]; omega
 
-/-- The account `v` is the component in the state `s`: its commitment is of `s`, and its port has no less than the component
-holds. It may have more: anybody can pay into an account. -/
-structure Stands (c : Component S Asset K H) (com : S → Digest) (v : VkAccount) (s : S) : Prop where
+/-- The account `v` at `home` is the component in the state `s`: its commitment is of `s`; of an asset that is not its own
+to issue its port has no less than the component holds (it may have more: anybody can pay into an account); and of a
+sub-asset that it issues, the component holds what is not out of `credit`, and the port owes the rest. -/
+structure Stands (cfg : Config) (home : Key) (credit : Asset → Nat) (c : Component S Asset K H) (com : S → Digest)
+    (v : VkAccount) (s : S) : Prop where
   commitment : v.commitment = com s
   tidy : Tidy v.port
-  port : ∀ a, (c.held s a : Int) ≤ net v.port a
+  port : ∀ a, isHomeSubAsset cfg home a = false → (c.held s a : Int) ≤ net v.port a
+  issued : ∀ a, isHomeSubAsset cfg home a = true → net v.port a + (credit a : Int) = c.held s a
 
 /-- **The key is the component's.** From a proof under it a step of the component is read, between the two commitments, at
 the ledger's slot, which moves what the leg moves, and which a holder makes only where the holder asked for that very step
-in that transaction (`says`). And every such step has a proof (`proves`): nobody is kept from a step of the component for
-want of one. `asked h tx s x t` is the holder's word for the step from `s` to `t`: its signature on what the step does, or,
-for a claim that is an asset, nothing, since the ledger takes the asset from an account only by that account's own word. -/
+in that transaction (`says`). And the deltas and the proof of every such step are computed (`prove`, `proves`): nobody is
+kept from a step of the component for want of one. `asked h tx s x t` is the holder's word for the step from `s` to `t`:
+its signature on what the step does, or, for a claim that is an asset, nothing, since the ledger takes the asset from an
+account only by that account's own word. -/
 structure KeyOf (be : Backend P) (vk : Digest) (c : Component S Asset K H) (com : S → Digest)
     (asked : H → Digest → S → Act H Asset → S → Prop) where
   read : LegStatement → P → S × Act H Asset × S
@@ -122,92 +139,142 @@ structure KeyOf (be : Backend P) (vk : Digest) (c : Component S Asset K H) (com 
       (∀ h, (read st proof).2.1.who = some h →
         asked h st.tx (read st proof).1 (read st proof).2.1 (read st proof).2.2) ∧
       ∀ a, DeltaVec.net st.deltas a = ((read st proof).2.1.put a : Int) - (read st proof).2.1.out a
+  /-- The deltas and the proof of a step, in a transaction, for an account and its count. -/
+  prove : S → Act H Asset → S → Digest → Key → Nat → DeltaVec × P
   proves : ∀ (s : S) (x : Act H Asset) (t : S) (tx : Digest) (key : Key) (nonce : Nat), c.step s x t →
     (∀ h, x.who = some h → asked h tx s x t) →
-    ∃ ds proof, (∀ a, DeltaVec.net ds a = (x.put a : Int) - x.out a) ∧
-      be.leg vk ⟨tx, key, nonce, c.now t, com s, com t, ds⟩ proof = true
+    (∀ a, DeltaVec.net (prove s x t tx key nonce).1 a = (x.put a : Int) - x.out a) ∧
+      be.leg vk ⟨tx, key, nonce, c.now t, com s, com t, (prove s x t tx key nonce).1⟩ (prove s x t tx key nonce).2 = true
 
-variable {be : Backend P} {c : Component S Asset K H} {com : S → Digest} {asked : H → Digest → S → Act H Asset → S → Prop} {inv : S → Prop}
+variable {be : Backend P} {c : Component S Asset K H} {com : S → Digest} {asked : H → Digest → S → Act H Asset → S → Prop}
+  {inv : S → Prop} {cfg : Config} {credit : Asset → Nat}
+
+/-- The leg of a step of the component: for the account at `k` and its count `nonce`, in the transaction `tx`. -/
+def KeyOf.legOf {vk : Digest} (key : KeyOf be vk c com asked) (s : S) (x : Act H Asset) (t : S) (tx : Digest) (k : Key)
+    (nonce : Nat) : Leg P :=
+  ⟨k, com t, (key.prove s x t tx k nonce).1, (key.prove s x t tx k nonce).2, 0⟩
+
+/-- An account that stands for the component stands for it after a leg that moves what a step moves. -/
+theorem Stands.after {home : Key} {v : VkAccount} {s t : S} {x : Act H Asset} (st : Stands cfg home credit c com v s)
+    (hon : Honors c inv) (i : inv s) (step : c.step s x t) (g : Leg P)
+    (mv : ∀ a, DeltaVec.net g.deltas a = (x.put a : Int) - x.out a) (ct : g.commitment = com t) :
+    Stands cfg home credit c com (v.after g) t := by
+  refine ⟨ct, tidy_adjust _ st.tidy, fun a na => ?_, fun a own => ?_⟩
+  · show (c.held t a : Int) ≤ net (adjust v.port (ofDeltas g.deltas)) a
+    have m := mv a
+    have b := hon.balance i step a
+    have p := st.port a na
+    rw [net_adjust, net_ofDeltas]; omega
+  · show net (adjust v.port (ofDeltas g.deltas)) a + (credit a : Int) = c.held t a
+    have m := mv a
+    have b := hon.balance i step a
+    have p := st.issued a own
+    rw [net_adjust, net_ofDeltas]; omega
 
 /-- **A leg that the ledger takes is a step of the component**, at the ledger's slot, a holder's only where the holder asked
 for it, and it moves what the step moves; and the account stands for the component after it as before. Or the proof was
 read as a step from another state, which has the commitment of the account's. -/
 theorem leg_stands {v : VkAccount} (key : KeyOf be v.vk c com asked) (hon : Honors c inv) {s : S} (i : inv s)
-    (st : Stands c com v s) {tx : Digest} {slot : Nat} {l l' : Ledger} {g : Leg P}
-    (at_ : get g.key l = some (.vk v)) (h : leg be tx slot l g = some l') :
+    {tx : Digest} {slot : Nat} {l l' : Ledger} {g : Leg P} (st : Stands cfg g.key credit c com v s)
+    (at_ : get g.key l = some (.vk v)) (h : legCfg cfg be tx slot l g = some l') :
     ((key.read (v.states tx slot g) g.proof).1 ≠ s ∧ com (key.read (v.states tx slot g) g.proof).1 = com s) ∨
       ∃ x t, c.step s x t ∧ c.now t = slot ∧ (∀ who, x.who = some who → asked who tx s x t) ∧ inv t ∧
         (∀ a, DeltaVec.net g.deltas a = (x.put a : Int) - x.out a) ∧
-        get g.key l' = some (.vk (v.after g)) ∧ Stands c com (v.after g) t := by
-  obtain ⟨w, e, ok, _, rfl⟩ := leg_some h
+        get g.key l' = some (.vk (v.after g)) ∧ Stands cfg g.key credit c com (v.after g) t := by
+  obtain ⟨w, e, ok, _, rfl⟩ := legCfg_some h
   rw [at_] at e
   cases e
   obtain ⟨cs, ct, step, time, sig, mv⟩ := key.says (v.states tx slot g) g.proof ok
   by_cases q : (key.read (v.states tx slot g) g.proof).1 = s
   · rw [q] at step sig
-    refine .inr ⟨_, _, step, time, sig, hon.keeps i step, mv, by rw [get_put]; simp, ct.symm, tidy_adjust _ st.tidy,
-      fun a => ?_⟩
-    show (c.held _ a : Int) ≤ net (adjust v.port (ofDeltas g.deltas)) a
-    have m : DeltaVec.net g.deltas a = _ := mv a
-    have b := hon.balance i step a
-    have p := st.port a
-    rw [net_adjust, net_ofDeltas]; omega
+    exact .inr ⟨_, _, step, time, sig, hon.keeps i step, mv, by rw [get_put]; simp,
+      st.after hon i step g mv ct.symm⟩
   · exact .inl ⟨q, cs.trans st.commitment⟩
 
-/-- **The ledger takes every step of the component**, in the slot that is the component's time after it: there is a leg for
-it, and the account stands for the component after it. The ledger refuses none for what the account holds. -/
+/-- **The ledger takes every step of the component**, in the slot that is the component's time after it: its leg is
+computed, and the account stands for the component after it. The ledger refuses none for what the account holds. -/
 theorem step_is_taken {v : VkAccount} (key : KeyOf be v.vk c com asked) (hon : Honors c inv) {s t : S} {x : Act H Asset}
-    (i : inv s) (st : Stands c com v s) (step : c.step s x t) {tx : Digest} (sig : ∀ who, x.who = some who → asked who tx s x t)
-    {l : Ledger} {k : Key} (at_ : get k l = some (.vk v)) :
-    ∃ g : Leg P, g.key = k ∧ leg be tx (c.now t) l g = some (put k (.vk (v.after g)) l) ∧ inv t ∧
-      Stands c com (v.after g) t ∧ ∀ a, DeltaVec.net g.deltas a = (x.put a : Int) - x.out a := by
-  obtain ⟨ds, proof, mv, ok⟩ := key.proves s x t tx k v.nonce step sig
-  have fits : ∀ a, (c.held t a : Int) ≤ net (adjust v.port (ofDeltas ds)) a := fun a => by
-    have m := mv a
-    have b := hon.balance i step a
-    have p := st.port a
-    rw [net_adjust, net_ofDeltas]; omega
-  have tidy : Tidy (adjust v.port (ofDeltas ds)) := tidy_adjust _ st.tidy
-  refine ⟨⟨k, com t, ds, proof, 0⟩, rfl, ?_, hon.keeps i step, ⟨rfl, tidy, fits⟩, mv⟩
+    (i : inv s) {k : Key} (st : Stands cfg k credit c com v s) (step : c.step s x t) {tx : Digest}
+    (sig : ∀ who, x.who = some who → asked who tx s x t) {l : Ledger} (at_ : get k l = some (.vk v)) :
+    legCfg cfg be tx (c.now t) l (key.legOf s x t tx k v.nonce) =
+        some (put k (.vk (v.after (key.legOf s x t tx k v.nonce))) l) ∧ inv t ∧
+      Stands cfg k credit c com (v.after (key.legOf s x t tx k v.nonce)) t ∧
+      ∀ a, DeltaVec.net (key.legOf s x t tx k v.nonce).deltas a = (x.put a : Int) - x.out a := by
+  obtain ⟨mv, ok⟩ := key.proves s x t tx k v.nonce step sig
+  have hg : key.legOf s x t tx k v.nonce =
+      ⟨k, com t, (key.prove s x t tx k v.nonce).1, (key.prove s x t tx k v.nonce).2, 0⟩ := rfl
+  rw [hg]
+  generalize key.prove s x t tx k v.nonce = dp at mv ok ⊢
+  obtain ⟨ds, proof⟩ := dp
+  dsimp only at mv ok ⊢
+  have stands : Stands cfg k credit c com (v.after (⟨k, com t, ds, proof, 0⟩ : Leg P)) t :=
+    st.after hon i step ⟨k, com t, ds, proof, 0⟩ mv rfl
+  refine ⟨?_, hon.keeps i step, stands, mv⟩
   have ok' : be.leg v.vk (v.states tx (c.now t) (⟨k, com t, ds, proof, 0⟩ : Leg P)) proof = true := by
     show be.leg v.vk ⟨tx, k, v.nonce + 0, c.now t, v.commitment, com t, ds⟩ proof = true
     rw [st.commitment]; exact ok
-  have sol : solvent (v.after (⟨k, com t, ds, proof, 0⟩ : Leg P)).port = true :=
-    solvent_of tidy fun a => Int.le_trans (Int.natCast_nonneg _) (fits a)
-  unfold leg
+  have sol : portSolvent cfg k (v.after (⟨k, com t, ds, proof, 0⟩ : Leg P)).port = true :=
+    portSolvent_of stands.tidy fun a na => Int.le_trans (Int.natCast_nonneg _) (stands.port a na)
+  unfold legCfg
   rw [at_]
   simp only [ok', sol, inKey_zero, Bool.and_self, ite_true]
 
+/-- The leg by which anybody brings the component's time to `slot`. -/
+def tickLeg {vk : Digest} (key : KeyOf be vk c com asked) (ch : ConstructiveHonors c inv) {s : S} (i : inv s) (slot : Nat)
+    (later : c.now s ≤ slot) (tx : Digest) (k : Key) (nonce : Nat) : Leg P :=
+  key.legOf s (ch.tick slot i later).act (ch.tick slot i later).next tx k nonce
+
 /-- **Anybody brings the component's time to the slot**, by a leg that moves nothing. -/
-theorem tick_is_taken {v : VkAccount} (key : KeyOf be v.vk c com asked) (hon : Honors c inv) {s : S} (i : inv s)
-    (st : Stands c com v s) (tx : Digest) {slot : Nat} (later : c.now s ≤ slot) {l : Ledger} {k : Key}
+theorem tick_is_taken {v : VkAccount} (key : KeyOf be v.vk c com asked) (ch : ConstructiveHonors c inv) {s : S} (i : inv s)
+    {k : Key} (st : Stands cfg k credit c com v s) (tx : Digest) {slot : Nat} (later : c.now s ≤ slot) {l : Ledger}
     (at_ : get k l = some (.vk v)) :
-    ∃ (g : Leg P) (t : S), g.key = k ∧ leg be tx slot l g = some (put k (.vk (v.after g)) l) ∧ inv t ∧
-      Stands c com (v.after g) t ∧ c.now t = slot ∧ (∀ h j, c.has t h j = c.has s h j) ∧ ∀ a, DeltaVec.net g.deltas a = 0 := by
-  obtain ⟨x, t, step, free, now, has⟩ := hon.ticks slot i later
-  obtain ⟨g, gk, taken, it, stands, mv⟩ :=
-    step_is_taken key hon i st step (tx := tx) (fun who w => by rw [free.1] at w; cases w) at_
-  rw [now] at taken
-  exact ⟨g, t, gk, taken, it, stands, now, has, fun a => by rw [mv a, free.2.2.1 a, free.2.2.2 a]; rfl⟩
+    legCfg cfg be tx slot l (tickLeg key ch i slot later tx k v.nonce) =
+        some (put k (.vk (v.after (tickLeg key ch i slot later tx k v.nonce))) l) ∧
+      inv (ch.tick slot i later).next ∧
+      Stands cfg k credit c com (v.after (tickLeg key ch i slot later tx k v.nonce)) (ch.tick slot i later).next ∧
+      c.now (ch.tick slot i later).next = slot ∧ (∀ h j, c.has (ch.tick slot i later).next h j = c.has s h j) ∧
+      ∀ a, DeltaVec.net (tickLeg key ch i slot later tx k v.nonce).deltas a = 0 := by
+  have free := (ch.tick slot i later).free
+  obtain ⟨taken, it, stands, mv⟩ :=
+    step_is_taken key ch.toHonors i st (ch.tick slot i later).step (tx := tx)
+      (fun who w => by rw [free.1] at w; cases w) at_
+  rw [(ch.tick slot i later).nowEq] at taken
+  exact ⟨taken, it, stands, (ch.tick slot i later).nowEq, (ch.tick slot i later).hasEq,
+    fun a => (mv a).trans (by rw [free.2.2.1 a, free.2.2.2 a]; rfl)⟩
+
+/-- The leg by which `who` gives up `n` of `j` that can be given up. -/
+def claimLeg {vk : Digest} (key : KeyOf be vk c com asked) (ch : ConstructiveHonors c inv) {s : S} (i : inv s) (who : H)
+    (j : K) {p : Asset → Nat} (n : Nat) (can : (c.terms j).exit (c.view j s) = some p) (pos : 0 < n)
+    (has : n ≤ c.has s who j) (tx : Digest) (k : Key) (nonce : Nat) : Leg P :=
+  key.legOf s (ch.collect who j n i can pos has).act (ch.collect who j n i can pos has).next tx k nonce
 
 /-- **A holder's claim that can be given up is taken by the ledger**, in a transaction in which the holder asked for it:
-there is a leg that pays out of the account exactly what the terms say and takes in what they ask, whatever legs anybody
-sent before. -/
-theorem claim_is_taken {v : VkAccount} (key : KeyOf be v.vk c com asked) (hon : Honors c inv) {s : S} (i : inv s)
-    (st : Stands c com v s) (who : H) (j : K) {p : Asset → Nat} (n : Nat) (can : (c.terms j).exit (c.view j s) = some p)
-    (pos : 0 < n) (has : n ≤ c.has s who j) {tx : Digest}
-    (sig : ∀ (x : Act H Asset) (t : S), c.step s x t → x.who = some who → x.to = some who → (∀ a, x.out a = n * p a) →
-      (∀ a, x.put a = n * (c.terms j).hand a) → c.has t who j + n = c.has s who j → asked who tx s x t)
-    {l : Ledger} {k : Key} (at_ : get k l = some (.vk v)) :
-    ∃ (g : Leg P) (t : S), g.key = k ∧ leg be tx (c.now s) l g = some (put k (.vk (v.after g)) l) ∧ inv t ∧
-      Stands c com (v.after g) t ∧ c.has t who j + n = c.has s who j ∧
-      ∀ a, DeltaVec.net g.deltas a = ((n * (c.terms j).hand a : Nat) : Int) - (n * p a : Nat) := by
-  obtain ⟨x, t, step, w, to, out, put_, hk, _, now, _⟩ := hon.collects who j n i can pos has
-  obtain ⟨g, gk, taken, it, stands, mv⟩ :=
-    step_is_taken key hon i st step (tx := tx)
-      (fun who' w' => by rw [w] at w'; cases w'; exact sig x t step w to out put_ hk) at_
-  rw [now] at taken
-  exact ⟨g, t, gk, taken, it, stands, hk, fun a => by rw [mv a, out a, put_ a]⟩
+its leg pays out of the account exactly what the terms say and takes in what they ask, whatever legs anybody sent before,
+and no other holder's claims and no other kind change. -/
+theorem claim_is_taken {v : VkAccount} (key : KeyOf be v.vk c com asked) (ch : ConstructiveHonors c inv) {s : S} (i : inv s)
+    {k : Key} (st : Stands cfg k credit c com v s) (who : H) (j : K) {p : Asset → Nat} (n : Nat)
+    (can : (c.terms j).exit (c.view j s) = some p) (pos : 0 < n) (has : n ≤ c.has s who j) {tx : Digest}
+    (sig : asked who tx s (ch.collect who j n i can pos has).act (ch.collect who j n i can pos has).next)
+    {l : Ledger} (at_ : get k l = some (.vk v)) :
+    legCfg cfg be tx (c.now s) l (claimLeg key ch i who j n can pos has tx k v.nonce) =
+        some (put k (.vk (v.after (claimLeg key ch i who j n can pos has tx k v.nonce))) l) ∧
+      inv (ch.collect who j n i can pos has).next ∧
+      Stands cfg k credit c com (v.after (claimLeg key ch i who j n can pos has tx k v.nonce))
+        (ch.collect who j n i can pos has).next ∧
+      c.has (ch.collect who j n i can pos has).next who j + n = c.has s who j ∧
+      (∀ h' j', h' ≠ who ∨ j' ≠ j → c.has (ch.collect who j n i can pos has).next h' j' = c.has s h' j') ∧
+      ∀ a, DeltaVec.net (claimLeg key ch i who j n can pos has tx k v.nonce).deltas a =
+        ((n * c.unitPut s j a : Nat) : Int) - (n * p a : Nat) := by
+  obtain ⟨taken, it, stands, mv⟩ :=
+    step_is_taken key ch.toHonors i st (ch.collect who j n i can pos has).step (tx := tx)
+      (fun who' w' => by
+        rw [(ch.collect who j n i can pos has).whoEq] at w'
+        cases w'
+        exact sig) at_
+  rw [(ch.collect who j n i can pos has).nowEq] at taken
+  exact ⟨taken, it, stands, (ch.collect who j n i can pos has).hasSelf, (ch.collect who j n i can pos has).hasOther,
+    fun a => (mv a).trans (by
+      rw [(ch.collect who j n i can pos has).outEq a, (ch.collect who j n i can pos has).putEq a])⟩
 
 /-! ## The action that a leg is in -/
 
@@ -215,13 +282,6 @@ theorem claim_is_taken {v : VkAccount} (key : KeyOf be v.vk c com asked) (hon : 
 fee. -/
 def rest (e : Exec P) (written : Balances) (pre post : List (Leg P)) : Balances :=
   written ++ (pre ++ post).flatMap (fun g => ofDeltas g.deltas) ++ amounts e.exits ++ [(native, (e.fee : Int))]
-
-theorem net_amounts_nonneg (a : Asset) : ∀ x : List (Asset × Nat), 0 ≤ net (amounts x) a
-  | [] => Int.le_refl 0
-  | (b, n) :: x => by
-    have ih := net_amounts_nonneg a x
-    show 0 ≤ (if b = a then (n : Int) else 0) + net (amounts x) a
-    split <;> omega
 
 /-- **What a leg moves, the rest of its action moves the other way.** What a component pays out goes to the writes, the
 other legs, the exits and the fee of the action that its leg is in, and to nothing else; what it takes in came from them. -/
@@ -248,5 +308,163 @@ theorem handed_in_was_held {e : Exec P} {written : Balances} (bal : balanced (fl
     simp only [net]
     split <;> omega
   omega
+
+/-- The action of a claim: the component's leg and the holder's own. It writes no account, sends nothing to L1 and pays
+no fee. -/
+def claimExec (tx : Digest) (ev : Evidence P) (g gh : Leg P) : Exec P :=
+  { tx := tx, writes := [], evidence := ev, legs := [g, gh], exits := [], fee := 0 }
+
+/-- **A claim is delivered in full to its holder's account.** The holder `who` has an account `vh` under its own key at
+`gh.key`, and a leg `gh` of it that takes what the claim pays and gives what the claim asks, which the ledger takes after
+the component's (`holder`: the holder's own proof, and that it has what it hands in). Then the kernel accepts the action
+of the two legs alone, in which nothing is written, nothing leaves to L1 and no fee is paid; the fees and the vault are
+as they were; the component's account stands for the component after the claim; the holder's account has, of every
+asset, what it had and what the terms pay for `n` units, less what they ask; and every other account of the ledger is as
+it was. -/
+theorem claim_is_delivered {v vh : VkAccount} (key : KeyOf be v.vk c com asked) (ch : ConstructiveHonors c inv) {s : S}
+    (i : inv s) {k : Key} (who : H) (j : K) {p : Asset → Nat} (n : Nat) (can : (c.terms j).exit (c.view j s) = some p)
+    (pos : 0 < n) (has : n ≤ c.has s who j) {tx : Digest}
+    (sig : asked who tx s (ch.collect who j n i can pos has).act (ch.collect who j n i can pos has).next)
+    {σ : L2State} (st : Stands cfg k credit c com v s) (at_ : get k σ.accounts = some (.vk v)) (now : c.now s = σ.slot)
+    (ev : Evidence P) (gh : Leg P) (apart : gh.key ≠ k) (hat : get gh.key σ.accounts = some (.vk vh))
+    (mirror : ∀ a, DeltaVec.net gh.deltas a = ((n * p a : Nat) : Int) - (n * c.unitPut s j a : Nat)) {l' : Ledger}
+    (holder : legCfg cfg be tx σ.slot
+      (put k (.vk (v.after (claimLeg key ch i who j n can pos has tx k v.nonce))) σ.accounts) gh = some l')
+    (does : (claimExec tx ev (claimLeg key ch i who j n can pos has tx k v.nonce) gh).does cfg = true)
+    (fresh : σ.done.contains tx = false) (backed : solvent σ.vault = true) :
+    ∃ σ', apply cfg be σ (.exec (claimExec tx ev (claimLeg key ch i who j n can pos has tx k v.nonce) gh)) = some σ' ∧
+      σ'.fees = σ.fees ∧ σ'.vault = σ.vault ∧
+      get k σ'.accounts = some (.vk (v.after (claimLeg key ch i who j n can pos has tx k v.nonce))) ∧
+      Stands cfg k credit c com (v.after (claimLeg key ch i who j n can pos has tx k v.nonce))
+        (ch.collect who j n i can pos has).next ∧
+      get gh.key σ'.accounts = some (.vk (vh.after gh)) ∧
+      (∀ a, net (vh.after gh).port a = net vh.port a + ((n * p a : Nat) : Int) - (n * c.unitPut s j a : Nat)) ∧
+      ∀ k', k' ≠ k → k' ≠ gh.key → get k' σ'.accounts = get k' σ.accounts := by
+  obtain ⟨taken, _, stands, _, _, mv⟩ := claim_is_taken key ch i st who j n can pos has sig at_
+  rw [now] at taken
+  generalize claimLeg key ch i who j n can pos has tx k v.nonce = g at taken stands mv holder does ⊢
+  obtain ⟨w, gw, _, _, rfl⟩ := legCfg_some holder
+  rw [get_put, ite_eq_right (Ne.symm apart), hat] at gw
+  obtain rfl := Account.vk.inj (Option.some.inj gw)
+  have legs : legAllCfg cfg be tx σ.slot σ.accounts [g, gh] =
+      some (put gh.key (.vk (vh.after gh)) (put k (.vk (v.after g)) σ.accounts)) := by
+    simp only [legAllCfg, taken, holder]
+  have even : ∀ a, net (flow (claimExec tx ev g gh) (wrote σ.accounts (claimExec tx ev g gh).writes)) a = 0 := fun a => by
+    show net (([] ++ ([g, gh].flatMap fun g => ofDeltas g.deltas)) ++ amounts [] ++ [(native, ((0 : Nat) : Int))]) a = 0
+    have m := mv a
+    have m' := mirror a
+    simp only [List.nil_append, List.flatMap_cons, List.flatMap_nil, List.append_nil, net_append, net_ofDeltas, amounts,
+      List.map_nil, net]
+    split <;> omega
+  refine ⟨_, exec_accepts_cfg does fresh (.inl rfl) (by show ([] : List Key).Nodup; exact List.nodup_nil)
+    (fun w hw => absurd (show w ∈ ([] : List (Key × Account)) from hw) List.not_mem_nil) legs even backed (.inl rfl),
+    rfl, rfl, ?_, stands, ?_, fun a => ?_, fun k' nk nh => ?_⟩
+  · show get k (put gh.key (.vk (vh.after gh)) (put k (.vk (v.after g)) σ.accounts)) = _
+    rw [get_put, ite_eq_right apart, get_put, ite_eq_left rfl]
+  · show get gh.key (put gh.key (.vk (vh.after gh)) (put k (.vk (v.after g)) σ.accounts)) = _
+    rw [get_put, ite_eq_left rfl]
+  · show net (adjust vh.port (ofDeltas gh.deltas)) a = _
+    rw [net_adjust, net_ofDeltas, mirror a]; omega
+  · show get k' (put gh.key (.vk (vh.after gh)) (put k (.vk (v.after g)) σ.accounts)) = _
+    rw [get_put, ite_eq_right (Ne.symm nh), get_put, ite_eq_right (Ne.symm nk)]
+
+/-! ## A change of key -/
+
+/-- **The floor is the component's**: every key that the floor admits is a key of the component. -/
+structure FloorOf (be : Backend P) (f : Digest) (c : Component S Asset K H) (com : S → Digest)
+    (asked : H → Digest → S → Act H Asset → S → Prop) where
+  key : ∀ (vk : Digest) (p : P), be.floor f vk p = true → KeyOf be vk c com asked
+
+/-- **A change of key leaves the component where it was.** The account at `k` has the floor `f` and stands for the
+component in `s`. After its key is changed it is an account with that floor, under the new key, which the floor admitted,
+and it stands for the component in `s`: its commitment and its port are as they were. -/
+theorem upgrade_keeps_component {σ σ' : L2State} {k : Key} {vk : Digest} {skip : Nat} {auth p : P}
+    (h : apply cfg be σ (.upgrade k vk skip auth p) = some σ') {v : VkAccount} (at_ : get k σ.accounts = some (.vk v))
+    {f : Digest} (floor : v.floor = some f) {s : S} (st : Stands cfg k credit c com v s) :
+    ∃ w, get k σ'.accounts = some (.vk w) ∧ w.vk = vk ∧ w.floor = some f ∧ be.floor f vk p = true ∧
+      Stands cfg k credit c com w s := by
+  obtain ⟨v', gv, adm, rfl⟩ := upgrade_some h
+  obtain rfl := Account.vk.inj (Option.some.inj (gv.symm.trans at_))
+  rw [floor] at adm
+  exact ⟨{ v' with vk, nonce := firstOfNext (v'.nonce + skip) }, by rw [get_put]; simp, rfl, floor, adm,
+    ⟨st.commitment, st.tidy, st.port, st.issued⟩⟩
+
+/-- **A holder is paid under the new key as under the old.** Where every key that the floor admits is the component's, a
+holder's claim that can be given up is taken by the ledger after the account's key was changed, whoever changed it. -/
+theorem upgrade_keeps_claims {σ σ' : L2State} {k : Key} {vk : Digest} {skip : Nat} {auth p : P}
+    (h : apply cfg be σ (.upgrade k vk skip auth p) = some σ') {v : VkAccount} (at_ : get k σ.accounts = some (.vk v))
+    {f : Digest} (floor : v.floor = some f) (fl : FloorOf be f c com asked) (ch : ConstructiveHonors c inv) {s : S}
+    (i : inv s) (st : Stands cfg k credit c com v s) (who : H) (j : K) {q : Asset → Nat} (n : Nat)
+    (can : (c.terms j).exit (c.view j s) = some q) (pos : 0 < n) (has : n ≤ c.has s who j) :
+    ∃ (w : VkAccount) (key' : KeyOf be w.vk c com asked), get k σ'.accounts = some (.vk w) ∧ w.floor = some f ∧
+      ∀ tx, asked who tx s (ch.collect who j n i can pos has).act (ch.collect who j n i can pos has).next →
+        legCfg cfg be tx (c.now s) σ'.accounts (claimLeg key' ch i who j n can pos has tx k w.nonce) =
+          some (put k (.vk (w.after (claimLeg key' ch i who j n can pos has tx k w.nonce))) σ'.accounts) := by
+  obtain ⟨w, gw, rfl, wf, adm, st'⟩ := upgrade_keeps_component h at_ floor st
+  exact ⟨w, fl.key w.vk p adm, gw, wf, fun tx sig =>
+    (claim_is_taken (fl.key w.vk p adm) ch i st' who j n can pos has sig gw).1⟩
+
+/-! ## A key, a floor and an account that there are -/
+
+namespace Example
+
+/-- A clock: its state is its time, nobody has a claim on it, and it holds nothing. Anybody lets time pass. -/
+def clock : Component Nat Asset Empty Empty where
+  terms k := nomatch k
+  view k _ := nomatch k
+  has _ h _ := nomatch h
+  held _ _ := 0
+  now s := s
+  step s x t := x.Free ∧ s ≤ t
+
+/-- The commitment of a time. -/
+def clockCom (s : Nat) : Digest := BitVec.ofNat 400 s
+
+/-- A backend whose proof of a leg is nothing: it accepts a leg that moves nothing, from a time to a slot no earlier, with
+the commitment of that slot after it. Every key is admitted by every floor. -/
+def backend : Backend Unit where
+  builtin _ _ := false
+  bytecode _ _ := false
+  leg _ st _ := decide (st.before.toNat ≤ st.slot) && (st.after == clockCom st.slot) && st.deltas.isEmpty
+  handover _ _ _ _ _ _ := false
+  floor _ _ _ := true
+
+theorem clockCom_toNat (d : Digest) : clockCom d.toNat = d :=
+  BitVec.eq_of_toNat_eq (by rw [clockCom, BitVec.toNat_ofNat]; exact Nat.mod_eq_of_lt d.isLt)
+
+/-- **Every key is the clock's under this backend.** -/
+def keyOf (vk : Digest) : KeyOf backend vk clock clockCom (fun _ _ _ _ _ => True) where
+  read st _ := (st.before.toNat, ⟨none, none, fun _ => 0, fun _ => 0, fun _ _ => 0⟩, st.slot)
+  says := fun st _ ok => by
+    simp only [backend, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq, List.isEmpty_iff] at ok
+    obtain ⟨⟨le, after⟩, none⟩ := ok
+    refine ⟨clockCom_toNat st.before, after.symm, ⟨⟨rfl, rfl, fun _ => rfl, fun _ => rfl⟩, le⟩, rfl, (fun h => nomatch h),
+      fun a => ?_⟩
+    rw [none]
+    exact (net_ofDeltas [] a).symm
+  prove _ _ _ _ _ _ := ([], ())
+  proves := fun s x t _ _ _ step _ => by
+    refine ⟨fun a => ?_, ?_⟩
+    · rw [step.1.2.2.1 a, step.1.2.2.2 a]
+      exact (net_ofDeltas [] a).symm
+    · have le : (clockCom s).toNat ≤ t := by
+        rw [clockCom, BitVec.toNat_ofNat]
+        exact Nat.le_trans (Nat.mod_le _ _) step.2
+      simp only [backend, clock, decide_eq_true le, beq_self_eq_true, List.isEmpty_nil, Bool.and_self]
+
+/-- **Every floor is the clock's under this backend.** -/
+def floorOf (f : Digest) : FloorOf backend f clock clockCom (fun _ _ _ _ _ => True) where
+  key vk _ _ := keyOf vk
+
+/-- **An account with nothing in it stands for the clock at any time**, whatever it issues. -/
+theorem stands (cfg : Config) (k : Key) (vk : Digest) (floor : Option Digest) (s nonce : Nat) :
+    Stands cfg k (fun _ => 0) clock clockCom ⟨vk, floor, clockCom s, [], nonce⟩ s :=
+  ⟨rfl, List.nodup_nil, fun _ _ => Int.le_refl 0, fun _ _ => rfl⟩
+
+end Example
+
+#assert_std_axioms portSolvent_of Stands.after leg_stands step_is_taken tick_is_taken claim_is_taken leg_is_met
+  handed_in_was_held claim_is_delivered upgrade_keeps_component upgrade_keeps_claims Example.keyOf Example.floorOf
+  Example.stands
 
 end PanZk.Zkvm.Rights.Ledger

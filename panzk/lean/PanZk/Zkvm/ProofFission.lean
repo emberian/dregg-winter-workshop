@@ -119,6 +119,21 @@ theorem legAll_carry {be : Backend P} {tx : Digest} {slot : Nat} : ∀ (gs : Lis
     simp only [carry, effect, gu]
     rfl
 
+theorem legAllCfg_carry {cfg : Config} {be : Backend P} {tx : Digest} {slot : Nat} : ∀ (gs : List (Leg P)) {l l' : Ledger},
+    legAllCfg cfg be tx slot l gs = some l' → l' = (gs.map effect).foldl carry l
+  | [], l, l', h => by simp only [legAllCfg, Option.some.injEq] at h; exact h.symm
+  | g :: gs, l, l', h => by
+    simp only [legAllCfg] at h
+    split at h
+    · cases h
+    rename_i l₁ e
+    obtain ⟨u, gu, _, _, rfl⟩ := legCfg_some e
+    rw [legAllCfg_carry gs h]
+    simp only [List.map_cons, List.foldl_cons]
+    congr 1
+    simp only [carry, effect, gu]
+    rfl
+
 /-! ## A path through a contract, as rows -/
 
 variable {S I : Type}
@@ -306,24 +321,24 @@ theorem fissioned_exec_agrees (F : FissionedChainSpec S I) {cfg : Config} {be : 
   simp only [batchExec, writeAll, Option.some.injEq, Prod.mk.injEq] at hw
   obtain ⟨rfl, _⟩ := hw
   -- The other legs come first, and leave what they leave in the many.
-  have split_ : ∀ (gs : List (Leg P)) {a : Ledger} {g : Leg P}, legAll be tx s.slot a (gs ++ [g]) = some l' →
-      ∃ b, legAll be tx s.slot a gs = some b ∧ leg be tx s.slot b g = some l' := by
+  have split_ : ∀ (gs : List (Leg P)) {a : Ledger} {g : Leg P}, legAllCfg cfg be tx s.slot a (gs ++ [g]) = some l' →
+      ∃ b, legAllCfg cfg be tx s.slot a gs = some b ∧ legCfg cfg be tx s.slot b g = some l' := by
     intro gs
     induction gs with
     | nil =>
       intro a g h
-      simp only [List.nil_append, legAll] at h
+      simp only [List.nil_append, legAllCfg] at h
       split at h
       · cases h
       · rename_i e; exact ⟨a, rfl, by rw [e, ← h]⟩
     | cons g gs ih =>
       intro a g' h
-      simp only [List.cons_append, legAll] at h ⊢
+      simp only [List.cons_append, legAllCfg] at h ⊢
       split at h
       · cases h
       · rename_i e; exact ih h
   obtain ⟨b, hb, hh⟩ := split_ legs hl
-  have eb : b = l := by rw [legAll_carry legs hb, coldAll_carry _ cold, same]
+  have eb : b = l := by rw [legAllCfg_carry legs hb, coldAll_carry _ cold, same]
   subst eb
   have far : ∀ x ∈ xs.map (·.2), hot ∉ x.cold.map (·.key) := fun y my => by
     obtain ⟨z, mz, rfl⟩ := List.mem_map.1 my; exact c.apart z mz
@@ -340,7 +355,7 @@ theorem fissioned_exec_agrees (F : FissionedChainSpec S I) {cfg : Config} {be : 
         · rename_i e
           rw [ih (fun z mz => m z (List.mem_cons_of_mem _ mz)) h, legAll_other y.cold e (m y List.mem_cons_self)]
     rw [this _ far cold]; exact at_
-  obtain ⟨v, hv, _, _, rfl⟩ := leg_some hh
+  obtain ⟨v, hv, _, _, rfl⟩ := legCfg_some hh
   obtain rfl := Account.vk.inj (Option.some.inj (hot_.symm.trans hv))
   refine ⟨?_, ?_⟩
   · simp only [VkAccount.after, hotAccount, net_, Nat.add_zero]

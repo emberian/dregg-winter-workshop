@@ -261,16 +261,16 @@ def updatesOf (k : Key) : Action P → Nat
   | .upgrade j _ _ _ _ => if j = k then 1 else 0
   | _ => 0
 
-theorem legAll_generation {tx : Digest} {slot : Nat} : ∀ (gs : List (Leg P)) {l l' : Ledger} {v : VkAccount}, legAll be tx slot l gs = some l' → get k l = some (.vk v) →
+theorem legAll_generation {tx : Digest} {slot : Nat} : ∀ (gs : List (Leg P)) {l l' : Ledger} {v : VkAccount}, legAllCfg cfg be tx slot l gs = some l' → get k l = some (.vk v) →
     ∃ w, get k l' = some (.vk w) ∧ w.nonce / generation ≤ v.nonce / generation + gs.countP fun g => g.key == k
-  | [], l, l', v, h, g => by simp only [legAll, Option.some.injEq] at h; exact ⟨v, h ▸ g, Nat.le_add_right _ _⟩
+  | [], l, l', v, h, g => by simp only [legAllCfg, Option.some.injEq] at h; exact ⟨v, h ▸ g, Nat.le_add_right _ _⟩
   | x :: gs, l, l', v, h, g => by
-    simp only [legAll] at h
+    simp only [legAllCfg] at h
     split at h
     · cases h
     rename_i m e
-    obtain ⟨u, gu, _, _, em⟩ := leg_some e
-    have own := inKey_iff.1 (leg_inKey e gu)
+    obtain ⟨u, gu, _, _, em⟩ := legCfg_some e
+    have own := inKey_iff.1 (legCfg_inKey e gu)
     subst em
     by_cases q : x.key = k
     · rw [q] at gu

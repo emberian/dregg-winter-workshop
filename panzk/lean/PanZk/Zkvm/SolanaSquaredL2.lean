@@ -4,6 +4,7 @@ import PanZk.Bushel.Spec
 import PanZk.ZkLean.VkRefinement
 import Dsig.Tactics.KernelDecide
 import Dsig.Tooth
+import Dsig.Compiler.SlabKeccak
 
 /-!
 # SolanaSquared: one ledger of Solana accounts and accounts with their own verifier keys
@@ -66,6 +67,56 @@ abbrev Asset := PanZk.Bushel.AssetId
 
 /-- Lamports. -/
 def native : Asset := 0#64
+
+/-- Domain separation tag `"DRGRIGHT/v1"` (11 ASCII bytes) for derived bearer sub-assets issued by a `VkAccount`. -/
+def drgRightTag : List UInt8 := [0x44, 0x52, 0x47, 0x52, 0x49, 0x47, 0x48, 0x54, 0x2F, 0x76, 0x31]
+
+theorem drgRightTag_eq : drgRightTag = "DRGRIGHT/v1".toUTF8.toList := by kernel_decide
+
+/-- Canonical 69-byte message `"DRGRIGHT/v1" || home (50B LE) || kind (8B LE)` hashed by one-block RFC 9861 `TurboSHAKE256` (`0x1F`). -/
+def subAssetMsg (home : Key) (kind : BitVec 64) : List UInt8 :=
+  drgRightTag ++ home.toLeBytes ++ Dsig.Compiler.SlabKeccak.le8 kind
+
+@[simp] theorem subAssetMsg_length (home : Key) (kind : BitVec 64) :
+    (subAssetMsg home kind).length = 69 := by
+  simp [subAssetMsg, drgRightTag, Dsig.Compiler.SlabKeccak.le8]
+
+theorem le8_inj {x y : BitVec 64} (h : Dsig.Compiler.SlabKeccak.le8 x = Dsig.Compiler.SlabKeccak.le8 y) : x = y := by
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  have ht : i / 8 < 8 := by omega
+  have hu : i % 8 < 8 := Nat.mod_lt _ (by decide)
+  have hbyte : Dsig.Compiler.SlabKeccak.byteOf x (i / 8) = Dsig.Compiler.SlabKeccak.byteOf y (i / 8) := by
+    rw [← Dsig.Compiler.SlabKeccak.byteAt_le8 x (i / 8) ht, ← Dsig.Compiler.SlabKeccak.byteAt_le8 y (i / 8) ht, h]
+  have hbit := congrArg (fun b : UInt8 => b.toNat.testBit (i % 8)) hbyte
+  rw [Dsig.Compiler.SlabKeccak.byteOf_bit x (i / 8) (i % 8) hu,
+    Dsig.Compiler.SlabKeccak.byteOf_bit y (i / 8) (i % 8) hu,
+    show 8 * (i / 8) + i % 8 = i by omega] at hbit
+  exact hbit
+
+/-- The 69-byte `"DRGRIGHT/v1"` preimage determines both the issuing `home` `VkAccount` address and the 64-bit `kind` uniquely. -/
+theorem subAssetMsg_inj {h₁ h₂ : Key} {k₁ k₂ : BitVec 64}
+    (e : subAssetMsg h₁ k₁ = subAssetMsg h₂ k₂) : h₁ = h₂ ∧ k₁ = k₂ := by
+  unfold subAssetMsg at e
+  rw [List.append_assoc, List.append_assoc] at e
+  obtain ⟨eHome, eKind⟩ := List.append_inj (List.append_cancel_left e) (by simp)
+  exact ⟨Dsig.Digest50.toLeBytes_inj eHome, le8_inj eKind⟩
+
+/-- Full 50-byte `TurboSHAKE256("DRGRIGHT/v1" || home || kind)` digest of a derived sub-asset. -/
+def subAssetDigest (home : Key) (kind : BitVec 64) : Digest :=
+  Dsig.Compiler.SlabKeccak.turboShake256Block50Digest (subAssetMsg home kind) 0x1F
+
+/-- Derived 64-bit bearer sub-asset id `"DRGRIGHT/v1"` issued solely by the `VkAccount` at `home` for sub-kind `kind`.
+Bit 63 is set so every derived bearer sub-asset is unconditionally distinct from `native` (`0#64`). -/
+def subAsset (home : Key) (kind : BitVec 64) : Asset :=
+  Dsig.Compiler.SlabKeccak.turboShakeOut (subAssetMsg home kind) 0x1F 0 ||| (1#64 <<< 63)
+
+theorem subAsset_ne_native (home : Key) (kind : BitVec 64) : subAsset home kind ≠ native := by
+  intro h
+  have hbit := congrArg (fun x : BitVec 64 => x.getLsbD 63) h
+  simp only [subAsset, BitVec.getLsbD_or, show (1#64 <<< 63 : BitVec 64).getLsbD 63 = true by decide,
+    Bool.or_true, show native.getLsbD 63 = false by decide] at hbit
+  cases hbit
 
 /-- Amounts of assets. Entries of one asset add up. -/
 abbrev Balances := List (Asset × Int)
@@ -279,6 +330,10 @@ structure Config where
   handoverTx : Key → Nat → Digest → Digest
   /-- The address of an account that is made: of its key, its floor, its first commitment and a number its maker chose. -/
   home : Digest → Option Digest → Digest → Nat → Key
+  /-- Derived bearer sub-asset id `"DRGRIGHT/v1"` issued solely by the `VkAccount` at `home` for sub-kind `kind`. -/
+  subAsset : Key → BitVec 64 → Asset := SolanaSquared.subAsset
+  /-- Preimage opening of an active derived bearer sub-asset to its unique issuing `home` `VkAccount` and `kind`. -/
+  subAssetOwner : Asset → Option (Key × BitVec 64) := fun _ => none
 
 variable {P : Type}
 
@@ -366,6 +421,69 @@ structure Backend (P : Type) where
 
 def solvent (x : Balances) : Bool := x.all fun e => decide (0 ≤ e.2)
 
+/-- Whether `a` is an active non-bridged, non-native derived sub-asset whose sole issuer is `home`. -/
+def isHomeSubAsset (cfg : Config) (home : Key) (a : Asset) : Bool :=
+  match cfg.subAssetOwner a with
+  | some (h, kind) => (h == home) && (cfg.subAsset h kind == a) && !cfg.bridged a && (a != native)
+  | none => false
+
+/-- What `isHomeSubAsset` reads: the opening names `home` and a kind whose derived id is `a`, and `a` is neither bridged
+nor lamports. -/
+theorem isHomeSubAsset_some {cfg : Config} {home : Key} {a : Asset} (h : isHomeSubAsset cfg home a = true) :
+    ∃ kind, cfg.subAssetOwner a = some (home, kind) ∧ cfg.subAsset home kind = a ∧ cfg.bridged a = false ∧
+      a ≠ native := by
+  unfold isHomeSubAsset at h
+  split at h
+  · rename_i h' kind ho
+    simp only [Bool.and_eq_true, beq_iff_eq, Bool.not_eq_true', bne_iff_ne, ne_eq] at h
+    obtain ⟨⟨⟨hh, hs⟩, hb⟩, hn⟩ := h
+    subst hh
+    exact ⟨kind, ho, hs, hb, hn⟩
+  · cases h
+
+theorem isHomeSubAsset_unique_home {cfg : Config} {h₁ h₂ : Key} {a : Asset}
+    (e₁ : isHomeSubAsset cfg h₁ a = true) (e₂ : isHomeSubAsset cfg h₂ a = true) : h₁ = h₂ := by
+  obtain ⟨_, o₁, _⟩ := isHomeSubAsset_some e₁
+  obtain ⟨_, o₂, _⟩ := isHomeSubAsset_some e₂
+  exact (Prod.mk.inj (Option.some.inj (o₁.symm.trans o₂))).1
+
+theorem isHomeSubAsset_not_bridged {cfg : Config} {home : Key} {a : Asset}
+    (h : isHomeSubAsset cfg home a = true) : cfg.bridged a = false := by
+  obtain ⟨_, _, _, hb, _⟩ := isHomeSubAsset_some h
+  exact hb
+
+theorem isHomeSubAsset_ne_native {cfg : Config} {home : Key} {a : Asset}
+    (h : isHomeSubAsset cfg home a = true) : a ≠ native := by
+  obtain ⟨_, _, _, _, hn⟩ := isHomeSubAsset_some h
+  exact hn
+
+/-- Solvency of a `VkAccount` port at `home`: every asset balance entry is nonnegative except `home`'s own derived bearer sub-assets,
+where negative balance records `home`'s outstanding issued bearer supply (just as `Account.mint` records `-supply`). -/
+def portSolvent (cfg : Config) (home : Key) (x : Balances) : Bool :=
+  x.all fun e => decide (0 ≤ e.2) || isHomeSubAsset cfg home e.1
+
+theorem portSolvent_of_solvent (cfg : Config) (home : Key) {x : Balances} (h : solvent x = true) :
+    portSolvent cfg home x = true := by
+  refine List.all_eq_true.2 fun e he => ?_
+  rw [List.all_eq_true.1 h e he, Bool.true_or]
+
+theorem net_nonneg_of_portSolvent {cfg : Config} {home : Key} {a : Asset}
+    (hna : isHomeSubAsset cfg home a = false) :
+    ∀ {x : Balances}, portSolvent cfg home x = true → 0 ≤ net x a
+  | [], _ => by simp [net]
+  | (b, n) :: l, h => by
+    simp only [portSolvent, List.all_cons, Bool.and_eq_true] at h
+    have ih := net_nonneg_of_portSolvent hna h.2
+    simp only [net]
+    by_cases hba : b = a
+    · subst hba
+      rw [hna, Bool.or_false, decide_eq_true_eq] at h
+      have := h.1
+      simp only [ite_true]
+      omega
+    · simp only [ite_eq_right hba]
+      omega
+
 /-- What a Solana program may leave at `k`. -/
 def writable (cfg : Config) (k : Key) : Account → Bool
   | .vk _ => false
@@ -414,6 +532,48 @@ def legAll (be : Backend P) (tx : Digest) (slot : Nat) : Ledger → List (Leg P)
     | none => none
     | some l' => legAll be tx slot l' gs
 
+/-- One leg with `Config`-aware `DRGRIGHT/v1` bearer sub-asset issuance at `g.key`: every non-home asset stays nonnegative,
+while `g.key` may carry negative supply debt on its own `isHomeSubAsset cfg g.key` sub-assets. -/
+def legCfg (cfg : Config) (be : Backend P) (tx : Digest) (slot : Nat) (l : Ledger) (g : Leg P) : Option Ledger :=
+  match get g.key l with
+  | some (.vk v) =>
+    if be.leg v.vk (v.states tx slot g) g.proof && portSolvent cfg g.key (v.after g).port && inKey v.nonce g.skip then
+      some (put g.key (.vk (v.after g)) l)
+    else none
+  | _ => none
+
+def legAllCfg (cfg : Config) (be : Backend P) (tx : Digest) (slot : Nat) : Ledger → List (Leg P) → Option Ledger
+  | l, [] => some l
+  | l, g :: gs =>
+    match legCfg cfg be tx slot l g with
+    | none => none
+    | some l' => legAllCfg cfg be tx slot l' gs
+
+theorem legCfg_of_leg (cfg : Config) {be : Backend P} {tx : Digest} {slot : Nat} {l l' : Ledger} {g : Leg P}
+    (h : leg be tx slot l g = some l') : legCfg cfg be tx slot l g = some l' := by
+  unfold leg at h
+  unfold legCfg
+  split at h
+  · rename_i v e
+    split at h
+    · rename_i c
+      simp only [Bool.and_eq_true] at c
+      rw [c.1.1, portSolvent_of_solvent cfg g.key c.1.2, c.2]
+      simpa using h
+    · cases h
+  · cases h
+
+theorem legAllCfg_of_legAll (cfg : Config) {be : Backend P} {tx : Digest} {slot : Nat} :
+    ∀ {gs : List (Leg P)} {l l' : Ledger}, legAll be tx slot l gs = some l' → legAllCfg cfg be tx slot l gs = some l'
+  | [], _, _, h => by simpa [legAll, legAllCfg] using h
+  | g :: gs, l, l', h => by
+    simp only [legAll] at h
+    split at h
+    · cases h
+    · rename_i l₁ e
+      simp only [legAllCfg, legCfg_of_leg cfg e]
+      exact legAllCfg_of_legAll cfg h
+
 def amounts (x : List (Asset × Nat)) : Balances := x.map fun e => (e.1, (e.2 : Int))
 
 def statementOf (s : L2State) (e : Exec P) : SvmStatement where
@@ -458,7 +618,7 @@ def clear (cfg : Config) (be : Backend P) (s : L2State) (e : Exec P) : Option L2
   else match writeAll cfg s.accounts e.writes with
     | none => none
     | some (l, written) =>
-      match legAll be e.tx s.slot l e.legs with
+      match legAllCfg cfg be e.tx s.slot l e.legs with
       | none => none
       | some l' =>
         let vault := adjust s.vault (neg (amounts e.exits))
@@ -621,10 +781,53 @@ theorem legAll_held {be : Backend P} {tx : Digest} {slot : Nat} (a : Asset) : �
     · rename_i l₁ e
       rw [legAll_held a gs h, leg_held e a, List.flatMap_cons, net_append]; omega
 
+theorem legCfg_some {cfg : Config} {be : Backend P} {tx : Digest} {slot : Nat} {l l' : Ledger} {g : Leg P}
+    (h : legCfg cfg be tx slot l g = some l') : ∃ v, get g.key l = some (.vk v) ∧
+      be.leg v.vk (v.states tx slot g) g.proof = true ∧ portSolvent cfg g.key (v.after g).port = true ∧
+      l' = put g.key (.vk (v.after g)) l := by
+  unfold legCfg at h
+  split at h
+  · rename_i v e
+    split at h
+    · rename_i c
+      simp only [Bool.and_eq_true] at c
+      exact ⟨v, e, c.1.1, c.1.2, (Option.some.inj h).symm⟩
+    · cases h
+  · cases h
+
+theorem legCfg_inKey {cfg : Config} {be : Backend P} {tx : Digest} {slot : Nat} {l l' : Ledger} {g : Leg P}
+    (h : legCfg cfg be tx slot l g = some l') {v : VkAccount}
+    (at_ : get g.key l = some (.vk v)) : inKey v.nonce g.skip = true := by
+  unfold legCfg at h
+  simp only [at_] at h
+  split at h
+  · rename_i c
+    simp only [Bool.and_eq_true] at c
+    exact c.2
+  · cases h
+
+theorem legCfg_held {cfg : Config} {be : Backend P} {tx : Digest} {slot : Nat} {l l' : Ledger} {g : Leg P}
+    (h : legCfg cfg be tx slot l g = some l') (a : Asset) :
+    net (held l') a = net (held l) a + net (ofDeltas g.deltas) a := by
+  obtain ⟨v, e, _, _, rfl⟩ := legCfg_some h
+  rw [held_put, e]
+  simp only [heldBy, Option.map_some, Option.getD_some, Account.holds, VkAccount.after, net_adjust]; omega
+
+theorem legAllCfg_held {cfg : Config} {be : Backend P} {tx : Digest} {slot : Nat} (a : Asset) : ∀ (gs : List (Leg P)) {l l' : Ledger},
+    legAllCfg cfg be tx slot l gs = some l' →
+      net (held l') a = net (held l) a + net (gs.flatMap fun g => ofDeltas g.deltas) a
+  | [], l, l', h => by simp only [legAllCfg, Option.some.injEq] at h; subst h; simp [net]
+  | g :: gs, l, l', h => by
+    simp only [legAllCfg] at h
+    split at h
+    · cases h
+    · rename_i l₁ e
+      rw [legAllCfg_held a gs h, legCfg_held e a, List.flatMap_cons, net_append]; omega
+
 /-- What an executed action was and did. -/
 theorem clear_some {cfg : Config} {be : Backend P} {s s' : L2State} {e : Exec P} (h : clear cfg be s e = some s') :
     s.done.contains e.tx = false ∧ (e.writes = [] ∨ evidenceOk be (statementOf s e) e.evidence = true) ∧
-    ∃ l written l', writeAll cfg s.accounts e.writes = some (l, written) ∧ legAll be e.tx s.slot l e.legs = some l' ∧
+    ∃ l written l', writeAll cfg s.accounts e.writes = some (l, written) ∧ legAllCfg cfg be e.tx s.slot l e.legs = some l' ∧
       balanced (flow e written) = true ∧ solvent (adjust s.vault (neg (amounts e.exits))) = true ∧
       s' = { s with accounts := l', vault := adjust s.vault (neg (amounts e.exits)), fees := s.fees + e.fee,
                     done := e.tx :: s.done } := by
@@ -689,8 +892,22 @@ theorem rekey_some {be : Backend P} {s s' : L2State} {tx : Digest} {k : Key} {v 
     exact ⟨c.1.1.1.1, List.contains_iff_mem.1 c.1.1.1.2, c.1.1.2, c.1.2, (Option.some.inj h).symm⟩
   · cases h
 
+/-- What an accepted change of key was and did: the account was a key's, its floor admitted the new key, and it has the new
+key and the first count of the next generation; nothing else of it changed. -/
+theorem upgrade_some {cfg : Config} {be : Backend P} {s s' : L2State} {k : Key} {vk : Digest} {skip : Nat} {auth p : P}
+    (h : apply cfg be s (.upgrade k vk skip auth p) = some s') :
+    ∃ v, get k s.accounts = some (.vk v) ∧ admits be v.floor vk p = true ∧
+      s' = { s with accounts := put k (.vk { v with vk, nonce := firstOfNext (v.nonce + skip) }) s.accounts,
+                    done := cfg.handoverTx k (v.nonce + skip) vk :: s.done } := by
+  simp only [apply] at h
+  split at h
+  · rename_i v gv
+    obtain ⟨_, _, _, adm, rfl⟩ := rekey_some h
+    exact ⟨v, gv, adm, rfl⟩
+  · cases h
+
 /-- And it is for a count of the generation its account is in. -/
-theorem rekey_inKey {be : Backend P} {s s' : L2State} {tx : Digest} {k : Key} {v : VkAccount} {n : Nat} {vk : Digest} {auth p : P}
+theorem rekey_inKey{be : Backend P} {s s' : L2State} {tx : Digest} {k : Key} {v : VkAccount} {n : Nat} {vk : Digest} {auth p : P}
     (h : rekey be s tx k v n vk auth p = some s') : n / generation = v.nonce / generation := by
   unfold rekey at h
   split at h
@@ -876,7 +1093,7 @@ theorem apply_conserves {cfg : Config} {be : Backend P} {s s' : L2State} {act : 
     obtain ⟨_, _, l, written, l', ew, el, bal, _, rfl⟩ := clear_some (exec_clears h).2
     have b := balanced_net bal a
     have w := writeAll_held a _ ew
-    have g := legAll_held a _ el
+    have g := legAllCfg_held a _ el
     simp only [flow, net_append, net] at b
     simp only [supply, net_adjust, net_neg]
     split at b <;> rename_i c <;> simp only [c, ite_true, ite_false] <;> omega
@@ -989,12 +1206,23 @@ theorem legAll_unissued {cfg : Config} {be : Backend P} {tx : Digest} {slot : Na
       obtain ⟨v, _, _, _, rfl⟩ := leg_some e
       exact legAll_unissued gs h (u.put _ fun _ _ _ _ hv => by cases hv)
 
+theorem legAllCfg_unissued {cfg : Config} {be : Backend P} {tx : Digest} {slot : Nat} : ∀ (gs : List (Leg P)) {l l' : Ledger},
+    legAllCfg cfg be tx slot l gs = some l' → Unissued cfg l → Unissued cfg l'
+  | [], l, l', h, u => by simp only [legAllCfg, Option.some.injEq] at h; exact h ▸ u
+  | g :: gs, l, l', h, u => by
+    simp only [legAllCfg] at h
+    split at h
+    · cases h
+    · rename_i l₁ e
+      obtain ⟨v, _, _, _, rfl⟩ := legCfg_some e
+      exact legAllCfg_unissued gs h (u.put _ fun _ _ _ _ hv => by cases hv)
+
 theorem apply_unissued {cfg : Config} {be : Backend P} {s s' : L2State} {act : Action P}
     (h : apply cfg be s act = some s') (u : Unissued cfg s.accounts) : Unissued cfg s'.accounts := by
   cases act with
   | exec e =>
     obtain ⟨_, _, l, written, l', ew, el, _, _, rfl⟩ := clear_some (exec_clears h).2
-    exact legAll_unissued _ el (writeAll_unissued _ ew u)
+    exact legAllCfg_unissued _ el (writeAll_unissued _ ew u)
   | register vk => obtain rfl := (Option.some.inj h).symm; exact u
   | create vk floor c n p =>
     obtain ⟨_, _, _, _, rfl⟩ := create_some h
@@ -1078,6 +1306,434 @@ theorem solanaSquared_bridged {cfg : Config} {be : Backend P} {acts : List (Acti
   rw [supply_circulating u br, supply_circulating (applyAll_unissued acts h u) br] at z
   omega
 
+/-! ### Derived bearer sub-assets (`DRGRIGHT/v1`) have a sole issuer and exact 1-for-1 bearer backing -/
+
+/-- No Solana `Account.mint` issues `a`. -/
+def Unminted (a : Asset) (l : Ledger) : Prop :=
+  ∀ e ∈ l, ∀ n b m d, e.2 = .mint n b m d → b ≠ a
+
+/-- Every `VkAccount` entry in `l` satisfies `portSolvent` at its own key. -/
+def EntriesPortSolvent (cfg : Config) (l : Ledger) : Prop :=
+  ∀ e ∈ l, ∀ v, e.2 = .vk v → portSolvent cfg e.1 v.port = true
+
+theorem mem_key_of_get {k : Key} {v : Account} : ∀ {l : Ledger}, get k l = some v → (k, v) ∈ l
+  | (j, a) :: l, h => by
+    unfold get at h
+    split at h
+    · rename_i hj; subst hj
+      rw [Option.some.inj h]
+      exact List.mem_cons_self
+    · exact List.mem_cons_of_mem _ (mem_key_of_get h)
+
+theorem Unminted.put {a : Asset} {l : Ledger} (u : Unminted a l) (k : Key) {v : Account}
+    (hv : ∀ n b m d, v = .mint n b m d → b ≠ a) : Unminted a (put k v l) := by
+  intro e he n b m d h
+  rcases mem_put he with rfl | he
+  · exact hv n b m d h
+  · exact u e he n b m d h
+
+theorem EntriesPortSolvent.put {cfg : Config} {l : Ledger} (ps : EntriesPortSolvent cfg l) (k : Key) {v : Account}
+    (hv : ∀ w, v = .vk w → portSolvent cfg k w.port = true) : EntriesPortSolvent cfg (put k v l) := by
+  intro e he w h
+  rcases mem_put he with rfl | he
+  · exact hv w h
+  · exact ps e he w h
+
+theorem portSolvent_bump_nat {cfg : Config} {k : Key} (a : Asset) (n : Nat) :
+    ∀ {port : Balances}, portSolvent cfg k port = true → portSolvent cfg k (bump a (n : Int) port) = true
+  | [], _ => by simp [portSolvent, bump]
+  | (b, m) :: l, h => by
+    simp only [portSolvent, List.all_cons, Bool.and_eq_true] at h
+    unfold bump
+    split
+    · simp only [portSolvent, List.all_cons, Bool.and_eq_true]
+      refine ⟨?_, h.2⟩
+      rcases Bool.or_eq_true_iff.1 h.1 with hm | hsub
+      · have hm' : 0 ≤ m := of_decide_eq_true hm
+        exact Bool.or_eq_true_iff.2 (.inl (decide_eq_true (by omega)))
+      · exact Bool.or_eq_true_iff.2 (.inr hsub)
+    · simp only [portSolvent, List.all_cons, Bool.and_eq_true]
+      exact ⟨h.1, portSolvent_bump_nat a n h.2⟩
+
+theorem portSolvent_waiting {cfg : Config} {k : Key} {o : Option Account} {port : Balances}
+    (h : waiting cfg o = some port) : portSolvent cfg k port = true := by
+  unfold waiting at h
+  split at h
+  · obtain rfl := Option.some.inj h; rfl
+  · split at h
+    · obtain rfl := Option.some.inj h; simp [portSolvent]
+    · cases h
+  · cases h
+
+theorem writeAll_subAsset_inv {cfg : Config} {a : Asset} (noMint : ∀ k, cfg.assetOf k ≠ a) :
+    ∀ (ws : List (Key × Account)) {l l' : Ledger} {x : Balances},
+      writeAll cfg l ws = some (l', x) →
+      Unminted a l → EntriesPortSolvent cfg l →
+      Unminted a l' ∧ EntriesPortSolvent cfg l'
+  | [], l, l', x, h, u, ps => by
+    simp only [writeAll, Option.some.injEq, Prod.mk.injEq] at h
+    exact ⟨h.1 ▸ u, h.1 ▸ ps⟩
+  | (k, v) :: ws, l, l', x, h, u, ps => by
+    simp only [writeAll] at h
+    split at h
+    · cases h
+    · rename_i l₁ y e
+      split at h
+      · cases h
+      · rename_i l₂ z e₂
+        simp only [Option.some.injEq, Prod.mk.injEq] at h
+        obtain ⟨rfl, _⟩ := h
+        have el₁ := (write_held e native).2
+        refine writeAll_subAsset_inv noMint ws e₂ ?_ ?_
+        · rw [el₁]
+          refine u.put k fun n b m d hv => ?_
+          subst hv
+          unfold write at e
+          split at e
+          · rename_i c
+            simp only [writable, Bool.and_eq_true, beq_iff_eq] at c
+            rw [c.1.1.1]
+            exact noMint k
+          · cases e
+        · rw [el₁]
+          refine ps.put k fun w hv => ?_
+          subst hv
+          unfold write at e
+          simp [writable] at e
+
+theorem legAllCfg_subAsset_inv {cfg : Config} {be : Backend P} {tx : Digest} {slot : Nat} {a : Asset} :
+    ∀ (gs : List (Leg P)) {l l' : Ledger},
+      legAllCfg cfg be tx slot l gs = some l' →
+      Unminted a l → EntriesPortSolvent cfg l →
+      Unminted a l' ∧ EntriesPortSolvent cfg l'
+  | [], l, l', h, u, ps => by
+    simp only [legAllCfg, Option.some.injEq] at h
+    exact ⟨h ▸ u, h ▸ ps⟩
+  | g :: gs, l, l', h, u, ps => by
+    simp only [legAllCfg] at h
+    split at h
+    · cases h
+    · rename_i l₁ e
+      obtain ⟨v, _, _, sol, rfl⟩ := legCfg_some e
+      exact legAllCfg_subAsset_inv gs h
+        (u.put _ fun _ _ _ _ hv => by cases hv)
+        (ps.put _ fun w hv => by obtain rfl := Account.vk.inj hv; exact sol)
+
+theorem apply_subAsset_inv {cfg : Config} {be : Backend P} {a : Asset}
+    (noMint : ∀ k, cfg.assetOf k ≠ a) {s s' : L2State} {act : Action P}
+    (h : apply cfg be s act = some s')
+    (u : Unminted a s.accounts) (ps : EntriesPortSolvent cfg s.accounts) :
+    Unminted a s'.accounts ∧ EntriesPortSolvent cfg s'.accounts := by
+  cases act with
+  | exec e =>
+    obtain ⟨_, _, l, written, l', ew, el, _, _, rfl⟩ := clear_some (exec_clears h).2
+    obtain ⟨u₁, ps₁⟩ := writeAll_subAsset_inv noMint _ ew u ps
+    exact legAllCfg_subAsset_inv _ el u₁ ps₁
+  | register _ => obtain rfl := (Option.some.inj h).symm; exact ⟨u, ps⟩
+  | create vk floor c n p =>
+    obtain ⟨port, ew, _, _, rfl⟩ := create_some h
+    exact ⟨u.put _ (fun _ _ _ _ hv => by cases hv),
+      ps.put _ (fun w hv => by obtain rfl := Account.vk.inj hv; exact portSolvent_waiting ew)⟩
+  | upgrade k vk skip auth p =>
+    simp only [apply] at h
+    split at h
+    · rename_i v gv
+      obtain ⟨_, _, _, _, rfl⟩ := rekey_some h
+      have hv := ps (k, .vk v) (mem_key_of_get gv) v rfl
+      exact ⟨u.put _ (fun _ _ _ _ q => by cases q),
+        ps.put _ (fun w q => by obtain rfl := Account.vk.inj q; exact hv)⟩
+    · cases h
+  | deposit =>
+    simp only [apply] at h
+    split at h
+    · cases h
+    rename_i d ed
+    split at h
+    · cases h
+    rename_i v ev
+    obtain rfl := (Option.some.inj h).symm
+    refine ⟨u.put _ fun n b m dg hv => ?_, ps.put _ fun w hv => ?_⟩
+    · subst hv
+      rcases credited_cases ev with ⟨old, eo, ec⟩ | ⟨_, _, _, _, q⟩ | ⟨_, _, _, q⟩
+      · cases old with
+        | svm _ t _ =>
+          cases t with
+          | none => simp only [creditTo] at ec; split at ec <;> cases ec
+          | some t => obtain ⟨_, _⟩ := t; simp only [creditTo] at ec; split at ec <;> try split at ec <;> cases ec
+                      all_goals cases ec
+        | mint _ b _ _ =>
+          simp only [creditTo] at ec
+          split at ec
+          · cases ec
+            exact u (d.to, _) (mem_key_of_get eo) _ _ _ _ rfl
+          · cases ec
+        | vk _ => cases ec
+      · cases q
+      · cases q
+    · subst hv
+      rcases credited_cases ev with ⟨old, eo, ec⟩ | ⟨_, _, _, _, q⟩ | ⟨_, _, _, q⟩
+      · cases old with
+        | svm _ t _ =>
+          cases t with
+          | none => simp only [creditTo] at ec; split at ec <;> cases ec
+          | some t => obtain ⟨_, _⟩ := t; simp only [creditTo] at ec; split at ec <;> try split at ec <;> cases ec
+                      all_goals cases ec
+        | mint _ _ _ _ => simp only [creditTo] at ec; split at ec <;> cases ec
+        | vk oldv =>
+          simp only [creditTo, Option.some.injEq, Account.vk.injEq] at ec
+          subst ec
+          exact portSolvent_bump_nat d.asset d.amount (ps (d.to, .vk oldv) (mem_key_of_get eo) oldv rfl)
+      · cases q
+      · cases q
+  | refund _ => obtain ⟨_, _, rfl⟩ := refund_some h; exact ⟨u, ps⟩
+  | tick => obtain rfl := (Option.some.inj h).symm; exact ⟨u, ps⟩
+
+theorem applyAll_subAsset_inv {cfg : Config} {be : Backend P} {a : Asset}
+    (noMint : ∀ k, cfg.assetOf k ≠ a) :
+    ∀ (acts : List (Action P)) {s s' : L2State},
+      applyAll cfg be s acts = some s' →
+      Unminted a s.accounts → EntriesPortSolvent cfg s.accounts →
+      Unminted a s'.accounts ∧ EntriesPortSolvent cfg s'.accounts
+  | [], _, _, h, u, ps => by obtain rfl := (Option.some.inj h).symm; exact ⟨u, ps⟩
+  | act :: acts, _, _, h, u, ps => by
+    simp only [applyAll] at h
+    split at h
+    · cases h
+    · rename_i s₁ e
+      obtain ⟨u₁, ps₁⟩ := apply_subAsset_inv noMint e u ps
+      exact applyAll_subAsset_inv noMint acts h u₁ ps₁
+
+/-- Total bearer holdings of `a` across all accounts other than `home`. -/
+def bearerCirculating (home : Key) (l : Ledger) (a : Asset) : Int :=
+  net ((l.filter fun e => e.1 != home).flatMap fun e => e.2.holds) a
+
+theorem nodup_keys_put (k : Key) (v : Account) :
+    ∀ {l : Ledger}, (l.map (·.1)).Nodup → ((put k v l).map (·.1)).Nodup
+  | [], _ => by simp [put]
+  | (j, x) :: l, h => by
+    simp only [List.map_cons, List.nodup_cons] at h
+    unfold put
+    split
+    · rename_i hjk; subst hjk
+      simp only [List.map_cons, List.nodup_cons]
+      exact h
+    · rename_i hjk
+      simp only [List.map_cons, List.nodup_cons]
+      refine ⟨fun m => ?_, nodup_keys_put k v h.2⟩
+      have mem_keys : ∀ {m' : Ledger}, j ∈ (put k v m').map (·.1) → j = k ∨ j ∈ m'.map (·.1) := by
+        intro m' hm
+        obtain ⟨e, he, rfl⟩ := List.mem_map.1 hm
+        rcases mem_put he with rfl | he'
+        · exact .inl rfl
+        · exact .inr (List.mem_map_of_mem (f := (·.1)) he')
+      rcases mem_keys m with rfl | hm
+      · exact hjk rfl
+      · exact h.1 hm
+
+theorem applyAll_nodup_keys {cfg : Config} {be : Backend P} :
+    ∀ (acts : List (Action P)) {s s' : L2State},
+      applyAll cfg be s acts = some s' → (s.accounts.map (·.1)).Nodup → (s'.accounts.map (·.1)).Nodup
+  | [], _, _, h, nd => by obtain rfl := (Option.some.inj h).symm; exact nd
+  | act :: acts, s, s', h, nd => by
+    simp only [applyAll] at h
+    split at h
+    · cases h
+    · rename_i s₁ e
+      have step : (s₁.accounts.map (·.1)).Nodup := by
+        cases act with
+        | exec ex =>
+          obtain ⟨_, _, l, _, l', ew, el, _, _, rfl⟩ := clear_some (exec_clears e).2
+          have wnd : ∀ (ws : List (Key × Account)) {l₀ l₁ : Ledger} {x : Balances},
+              writeAll cfg l₀ ws = some (l₁, x) → (l₀.map (·.1)).Nodup → (l₁.map (·.1)).Nodup := by
+            intro ws
+            induction ws with
+            | nil => intro l₀ l₁ x hw hnd; simp only [writeAll, Option.some.injEq, Prod.mk.injEq] at hw; exact hw.1 ▸ hnd
+            | cons kv ws ih =>
+              intro l₀ l₁ x hw hnd
+              simp only [writeAll] at hw
+              split at hw
+              · cases hw
+              · rename_i la y e₁
+                split at hw
+                · cases hw
+                · simp only [Option.some.injEq, Prod.mk.injEq] at hw
+                  rw [← hw.1]
+                  exact ih ‹_› (by rw [(write_held e₁ native).2]; exact nodup_keys_put _ _ hnd)
+          have lnd : ∀ (gs : List (Leg P)) {l₀ l₁ : Ledger},
+              legAllCfg cfg be ex.tx s.slot l₀ gs = some l₁ → (l₀.map (·.1)).Nodup → (l₁.map (·.1)).Nodup := by
+            intro gs
+            induction gs with
+            | nil => intro l₀ l₁ hl hnd; simp only [legAllCfg, Option.some.injEq] at hl; exact hl ▸ hnd
+            | cons g gs ih =>
+              intro l₀ l₁ hl hnd
+              simp only [legAllCfg] at hl
+              split at hl
+              · cases hl
+              · rename_i la e₁
+                obtain ⟨_, _, _, _, rfl⟩ := legCfg_some e₁
+                exact ih hl (nodup_keys_put _ _ hnd)
+          exact lnd _ el (wnd _ ew nd)
+        | register _ => obtain rfl := (Option.some.inj e).symm; exact nd
+        | create _ _ _ _ _ => obtain ⟨_, _, _, _, rfl⟩ := create_some e; exact nodup_keys_put _ _ nd
+        | upgrade _ _ _ _ _ =>
+          simp only [apply] at e
+          split at e
+          · obtain ⟨_, _, _, _, rfl⟩ := rekey_some e; exact nodup_keys_put _ _ nd
+          · cases e
+        | deposit =>
+          simp only [apply] at e
+          split at e
+          · cases e
+          split at e
+          · cases e
+          obtain rfl := (Option.some.inj e).symm; exact nodup_keys_put _ _ nd
+        | refund _ => obtain ⟨_, _, rfl⟩ := refund_some e; exact nd
+        | tick => obtain rfl := (Option.some.inj e).symm; exact nd
+      exact applyAll_nodup_keys acts h step
+
+theorem get_eq_none_of_not_mem_keys {k : Key} : ∀ {l : Ledger}, k ∉ l.map (·.1) → get k l = none
+  | [], _ => rfl
+  | (j, v) :: l, h => by
+    simp only [List.map_cons, List.mem_cons, not_or] at h
+    rw [get, ite_eq_right (Ne.symm h.1)]
+    exact get_eq_none_of_not_mem_keys h.2
+
+theorem net_amounts_nonneg (a : Asset) : ∀ xs : List (Asset × Nat), 0 ≤ net (amounts xs) a
+  | [] => by simp [amounts, net]
+  | p :: xs => by
+    have ih := net_amounts_nonneg a xs
+    show 0 ≤ (if p.1 = a then (p.2 : Int) else 0) + net (amounts xs) a
+    split <;> omega
+
+theorem net_nonneg_of_solvent {a : Asset} : ∀ {x : Balances}, solvent x = true → 0 ≤ net x a
+  | [], _ => by simp [net]
+  | (b, n) :: l, h => by
+    simp only [solvent, List.all_cons, Bool.and_eq_true, decide_eq_true_eq] at h
+    have ih := net_nonneg_of_solvent (a := a) (x := l) h.2
+    have := h.1
+    simp only [net]
+    split <;> omega
+
+theorem held_split_home (home : Key) (a : Asset) :
+    ∀ {l : Ledger}, (l.map (·.1)).Nodup →
+      net (held l) a = bearerCirculating home l a + net (heldBy (get home l)) a
+  | [], _ => by simp [held, bearerCirculating, heldBy, get, net]
+  | (k, v) :: l, nd => by
+    simp only [List.map_cons, List.nodup_cons] at nd
+    have ih := held_split_home home a nd.2
+    have hd : net (held ((k, v) :: l)) a = net v.holds a + net (held l) a := by
+      show net (v.holds ++ held l) a = _
+      rw [net_append]
+    by_cases hkh : k = home
+    · subst hkh
+      have hb : bearerCirculating k ((k, v) :: l) a = bearerCirculating k l a := by
+        unfold bearerCirculating
+        rw [List.filter_cons_of_neg (by simp)]
+      have hg : get k ((k, v) :: l) = some v := by rw [get, ite_eq_left rfl]
+      rw [hd, ih, hb, hg, get_eq_none_of_not_mem_keys nd.1]
+      simp only [heldBy, Option.map_some, Option.getD_some, Option.map_none, Option.getD_none, net]
+      omega
+    · have hb : bearerCirculating home ((k, v) :: l) a = net v.holds a + bearerCirculating home l a := by
+        unfold bearerCirculating
+        rw [List.filter_cons_of_pos (by simpa using hkh), List.flatMap_cons, net_append]
+      have hg : get home ((k, v) :: l) = get home l := by rw [get, ite_eq_right hkh]
+      rw [hd, ih, hb, hg]
+      omega
+
+theorem nonbridged_vault_zero {cfg : Config} {be : Backend P} {a : Asset} (nbr : cfg.bridged a = false) :
+    ∀ (acts : List (Action P)) {s s' : L2State},
+      applyAll cfg be s acts = some s' → net s.vault a = 0 → net s'.vault a = 0
+  | [], _, _, h, vz => by obtain rfl := (Option.some.inj h).symm; exact vz
+  | act :: acts, s, s', h, vz => by
+    simp only [applyAll] at h
+    split at h
+    · cases h
+    · rename_i s₁ e
+      have step : net s₁.vault a = 0 := by
+        cases act with
+        | exec ex =>
+          obtain ⟨_, _, _, _, _, _, _, _, sv, rfl⟩ := clear_some (exec_clears e).2
+          have ge0 : 0 ≤ net (adjust s.vault (neg (amounts ex.exits))) a := net_nonneg_of_solvent sv
+          have le0 : net (adjust s.vault (neg (amounts ex.exits))) a ≤ 0 := by
+            rw [net_adjust, vz, net_neg]
+            have := net_amounts_nonneg a ex.exits
+            omega
+          show net (adjust s.vault (neg (amounts ex.exits))) a = 0
+          omega
+        | register _ => obtain rfl := (Option.some.inj e).symm; exact vz
+        | create _ _ _ _ _ => obtain ⟨_, _, _, _, rfl⟩ := create_some e; exact vz
+        | upgrade _ _ _ _ _ =>
+          simp only [apply] at e
+          split at e
+          · obtain ⟨_, _, _, _, rfl⟩ := rekey_some e; exact vz
+          · cases e
+        | deposit =>
+          simp only [apply] at e
+          split at e
+          · cases e
+          rename_i d ed
+          split at e
+          · cases e
+          rename_i v ev
+          obtain rfl := (Option.some.inj e).symm
+          unfold credited at ev
+          split at ev
+          · cases ev
+          rename_i hbr
+          simp only [Bool.not_eq_true', Bool.not_eq_false] at hbr
+          have hne : d.asset ≠ a := fun q => by rw [q, nbr] at hbr; cases hbr
+          rw [net_bump, vz, ite_eq_right hne]
+          omega
+        | refund _ => obtain ⟨_, _, rfl⟩ := refund_some e; exact vz
+        | tick => obtain rfl := (Option.some.inj e).symm; exact vz
+      exact nonbridged_vault_zero nbr acts h step
+
+/-- **Sole-issuer conservation for `DRGRIGHT/v1` bearer sub-assets.**
+For any derived bearer sub-asset `a` owned by `home` (`isHomeSubAsset cfg home a = true`, not registered to any SPL `Account.mint`),
+starting from a duplicate-free ledger with zero net supply and zero vault balance of `a`:
+after ANY batch of actions under ANY verifier backend (including adversarial verifiers for other accounts):
+1. Every account other than `home` holds a nonnegative balance of `a` (no stranger can ever issue or short `a`);
+2. Total bearer holdings of `a` across all non-home accounts equal `- net (heldBy (get home s'.accounts)) a` one-for-one. -/
+theorem subAsset_sole_issuer_backed {cfg : Config} {be : Backend P} {home : Key} {a : Asset}
+    (own : isHomeSubAsset cfg home a = true)
+    (noMint : ∀ k, cfg.assetOf k ≠ a)
+    {acts : List (Action P)} {s s' : L2State}
+    (run : applyAll cfg be s acts = some s')
+    (nd : (s.accounts.map (·.1)).Nodup)
+    (u0 : Unminted a s.accounts)
+    (ps0 : EntriesPortSolvent cfg s.accounts)
+    (sup0 : supply s a = 0)
+    (v0 : net s.vault a = 0) :
+    (∀ e ∈ s'.accounts, e.1 ≠ home → 0 ≤ net e.2.holds a) ∧
+      bearerCirculating home s'.accounts a = - net (heldBy (get home s'.accounts)) a := by
+  have nbr := isHomeSubAsset_not_bridged own
+  have nnat := isHomeSubAsset_ne_native own
+  obtain ⟨u', ps'⟩ := applyAll_subAsset_inv noMint acts run u0 ps0
+  have nd' := applyAll_nodup_keys acts run nd
+  have vz' := nonbridged_vault_zero nbr acts run v0
+  have z := solanaSquared_zero_inflation a acts run
+  rw [sup0, v0, vz'] at z
+  have sup' : supply s' a = 0 := by omega
+  unfold supply at sup'
+  rw [ite_eq_right (Ne.symm nnat), held_split_home home a nd'] at sup'
+  refine ⟨fun e he hne => ?_, by omega⟩
+  cases hacc : e.2 with
+  | svm l t _ =>
+    cases t with
+    | none => simp only [Account.holds, net]; split <;> omega
+    | some p => simp only [Account.holds, net]; split <;> split <;> omega
+  | mint l b m d =>
+    have hb := u' e he l b m d hacc
+    simp only [Account.holds, net, ite_eq_right hb]
+    split <;> omega
+  | vk v =>
+    have hps := ps' e he v hacc
+    have hnot : isHomeSubAsset cfg e.1 a = false := by
+      cases ho : isHomeSubAsset cfg e.1 a with
+      | false => rfl
+      | true => exact absurd (isHomeSubAsset_unique_home ho own) hne
+    exact net_nonneg_of_portSolvent hnot hps
+
 /-! ## A `VkAccount` changes by its own key -/
 
 theorem writeAll_vk {cfg : Config} {k : Key} {v : VkAccount} : ∀ (ws : List (Key × Account)) {l l' : Ledger} {x : Balances},
@@ -1130,6 +1786,22 @@ theorem legAll_vk {be : Backend P} {tx : Digest} {slot : Nat} {k : Key} : ∀ (g
         exact ⟨w, gw, .leg x rfl ok up⟩
       · exact legAll_vk gs h (by rw [get_put, ite_eq_right q]; exact g)
 
+theorem legAllCfg_vk {cfg : Config} {be : Backend P} {tx : Digest} {slot : Nat} {k : Key} : ∀ (gs : List (Leg P)) {l l' : Ledger} {v : VkAccount},
+    legAllCfg cfg be tx slot l gs = some l' → get k l = some (.vk v) → ∃ w, get k l' = some (.vk w) ∧ Updated be tx slot k v w
+  | [], l, l', v, h, g => by simp only [legAllCfg, Option.some.injEq] at h; exact ⟨v, h ▸ g, .same v⟩
+  | x :: gs, l, l', v, h, g => by
+    simp only [legAllCfg] at h
+    split at h
+    · cases h
+    · rename_i l₁ e
+      obtain ⟨u, gu, ok, _, rfl⟩ := legCfg_some e
+      by_cases q : x.key = k
+      · subst q
+        obtain rfl := Account.vk.inj (Option.some.inj (gu.symm.trans g))
+        obtain ⟨w, gw, up⟩ := legAllCfg_vk gs h (by rw [get_put, ite_eq_left rfl])
+        exact ⟨w, gw, .leg x rfl ok up⟩
+      · exact legAllCfg_vk gs h (by rw [get_put, ite_eq_right q]; exact g)
+
 /-- The upgrade that was accepted for an account. -/
 structure Upgraded (cfg : Config) (be : Backend P) (s : L2State) (k : Key) (v w : VkAccount) (vk : Digest) (skip : Nat) (auth p : P) : Prop where
   fresh : s.done.contains (cfg.handoverTx k (v.nonce + skip) vk) = false
@@ -1150,7 +1822,7 @@ theorem vkAccount_needs_its_key {cfg : Config} {be : Backend P} {s s' : L2State}
   cases act with
   | exec e =>
     obtain ⟨_, _, l, written, l', ew, el, _, _, rfl⟩ := clear_some (exec_clears h).2
-    obtain ⟨w, gw, up⟩ := legAll_vk _ el (writeAll_vk _ ew g)
+    obtain ⟨w, gw, up⟩ := legAllCfg_vk _ el (writeAll_vk _ ew g)
     exact ⟨w, gw, up.floor_eq, .inr (.inl ⟨e, rfl, up⟩)⟩
   | register vk => obtain rfl := (Option.some.inj h).symm; exact ⟨v, g, rfl, .inl rfl⟩
   | create vk floor c n p =>
@@ -1239,6 +1911,26 @@ theorem legAll_each {be : Backend P} {tx : Digest} {slot : Nat} : ∀ (gs : List
         exact ⟨u, w, q ▸ gu, same, acc⟩
       · exact ⟨v, w, gv, same, acc⟩
 
+theorem legAllCfg_each {cfg : Config} {be : Backend P} {tx : Digest} {slot : Nat} : ∀ (gs : List (Leg P)) {l l' : Ledger},
+    legAllCfg cfg be tx slot l gs = some l' → ∀ g ∈ gs, ∃ v u : VkAccount, get g.key l = some (.vk v) ∧ u.vk = v.vk ∧
+      be.leg v.vk (u.states tx slot g) g.proof = true
+  | [], _, _, _, _, m => by cases m
+  | x :: gs, l, l', h, g, m => by
+    simp only [legAllCfg] at h
+    split at h
+    · cases h
+    rename_i l₁ e
+    obtain ⟨u, gu, ok, _, rfl⟩ := legCfg_some e
+    rcases List.mem_cons.1 m with rfl | m
+    · exact ⟨u, u, gu, rfl, ok⟩
+    · obtain ⟨v, w, gv, same, acc⟩ := legAllCfg_each gs h g m
+      rw [get_put] at gv
+      split at gv
+      · rename_i q
+        obtain rfl := Account.vk.inj (Option.some.inj gv)
+        exact ⟨u, w, q ▸ gu, same, acc⟩
+      · exact ⟨v, w, gv, same, acc⟩
+
 /-- What did the transaction `tx`, for one account `k` it names: accepted evidence of a statement about `tx` that writes
 `k`, or a leg proved under `k`'s own key of a statement that names `tx`. -/
 def Consents (be : Backend P) (s : L2State) (tx : Digest) (e : Exec P) (k : Key) : Prop :=
@@ -1274,7 +1966,7 @@ theorem no_foreign_tx_squatting {cfg : Config} {be : Backend P} {s s' : L2State}
     · refine .inl ⟨t, rfl, ev.resolve_left fun z => ?_⟩
       rw [z] at t; cases t
     · obtain ⟨g, hg, rfl⟩ := List.mem_map.1 t
-      obtain ⟨v, u, gv, same, acc⟩ := legAll_each _ el g hg
+      obtain ⟨v, u, gv, same, acc⟩ := legAllCfg_each _ el g hg
       exact .inr ⟨v, u, g, writeAll_isVk _ ew v gv, same, hg, rfl, acc⟩
   | register vk => obtain rfl := (Option.some.inj h).symm; exact absurd now before
   | create vk floor c n p => obtain ⟨_, _, _, _, rfl⟩ := create_some h; exact absurd now before
@@ -1353,6 +2045,18 @@ theorem legAll_other {be : Backend P} {tx : Digest} {slot : Nat} {k : Key} : ∀
     obtain ⟨v, _, _, _, rfl⟩ := leg_some e
     rw [legAll_other gs h m.2, get_put, ite_eq_right (Ne.symm m.1)]
 
+theorem legAllCfg_other {cfg : Config} {be : Backend P} {tx : Digest} {slot : Nat} {k : Key} : ∀ (gs : List (Leg P)) {l l' : Ledger},
+    legAllCfg cfg be tx slot l gs = some l' → k ∉ gs.map (·.key) → get k l' = get k l
+  | [], l, l', h, _ => by simp only [legAllCfg, Option.some.injEq] at h; rw [h]
+  | g :: gs, l, l', h, m => by
+    simp only [List.map_cons, List.mem_cons, not_or] at m
+    simp only [legAllCfg] at h
+    split at h
+    · cases h
+    rename_i l₁ e
+    obtain ⟨v, _, _, _, rfl⟩ := legCfg_some e
+    rw [legAllCfg_other gs h m.2, get_put, ite_eq_right (Ne.symm m.1)]
+
 /-- What an accepted list of legs moves into the account at `k`. -/
 def legFlow (k : Key) (gs : List (Leg P)) : Balances := (gs.filter fun g => g.key == k).flatMap fun g => ofDeltas g.deltas
 
@@ -1380,14 +2084,34 @@ theorem legAll_port {be : Backend P} {tx : Digest} {slot : Nat} {k : Key} : ∀ 
     · rw [legAll_port gs h (by rw [get_put, ite_eq_right q]; exact g) g' a]
       simp only [legFlow, List.filter_cons, beq_iff_eq, ite_eq_right q]
 
-/-- **When the kernel accepts an execution, and what it leaves**: the transaction is new and its accounts take part; the
-evidence is accepted; the writes are of distinct accounts, none a key's; the legs are accepted on the ledger after them;
-nothing is made or lost, every account counted against what the ledger held; the vault can pay. -/
-theorem exec_accepts {cfg : Config} {be : Backend P} {s : L2State} {e : Exec P} {l : Ledger} (does : e.does cfg = true)
+theorem legAllCfg_port {cfg : Config} {be : Backend P} {tx : Digest} {slot : Nat} {k : Key} : ∀ (gs : List (Leg P)) {l l' : Ledger} {v w : VkAccount},
+    legAllCfg cfg be tx slot l gs = some l' → get k l = some (.vk v) → get k l' = some (.vk w) →
+      ∀ a, net w.port a = net v.port a + net (legFlow k gs) a
+  | [], l, l', v, w, h, g, g', a => by
+    simp only [legAllCfg, Option.some.injEq] at h
+    subst h
+    obtain rfl := Account.vk.inj (Option.some.inj (g.symm.trans g'))
+    simp [legFlow, net]
+  | x :: gs, l, l', v, w, h, g, g', a => by
+    simp only [legAllCfg] at h
+    split at h
+    · cases h
+    rename_i l₁ e
+    obtain ⟨u, gu, _, _, rfl⟩ := legCfg_some e
+    by_cases q : x.key = k
+    · subst q
+      obtain rfl := Account.vk.inj (Option.some.inj (gu.symm.trans g))
+      rw [legAllCfg_port gs h (by rw [get_put, ite_eq_left rfl]) g' a]
+      simp only [legFlow, List.filter_cons, beq_self_eq_true, ite_true, List.flatMap_cons, net_append, VkAccount.after, net_adjust]
+      omega
+    · rw [legAllCfg_port gs h (by rw [get_put, ite_eq_right q]; exact g) g' a]
+      simp only [legFlow, List.filter_cons, beq_iff_eq, ite_eq_right q]
+
+theorem exec_accepts_cfg {cfg : Config} {be : Backend P} {s : L2State} {e : Exec P} {l : Ledger} (does : e.does cfg = true)
     (fresh : s.done.contains e.tx = false) (evidence : e.writes = [] ∨ evidenceOk be (statementOf s e) e.evidence = true)
     (distinct : (e.writes.map (·.1)).Nodup)
     (ok : ∀ w ∈ e.writes, writable cfg w.1 w.2 = true ∧ isVk (get w.1 s.accounts) = false)
-    (legs : legAll be e.tx s.slot (putAll s.accounts e.writes) e.legs = some l)
+    (legs : legAllCfg cfg be e.tx s.slot (putAll s.accounts e.writes) e.legs = some l)
     (even : ∀ a, net (flow e (wrote s.accounts e.writes)) a = 0)
     (backed : solvent (adjust s.vault (neg (amounts e.exits))) = true) (turn : e.writes = [] ∨ inTurn cfg s e.tx e.evidence = true) :
     apply cfg be s (.exec e) = some { s with accounts := l, vault := adjust s.vault (neg (amounts e.exits)),
@@ -1403,6 +2127,20 @@ theorem exec_accepts {cfg : Config} {be : Backend P} {s : L2State} {e : Exec P} 
   show exec cfg be s e = _
   unfold exec clear
   simp only [does, fresh, ev, writeAll_eq _ _ distinct ok, legs, b, backed, Bool.and_self, ite_true, Bool.false_eq_true, ite_false]
+
+/-- **When the kernel accepts an execution, and what it leaves**: the transaction is new and its accounts take part; the
+evidence is accepted; the writes are of distinct accounts, none a key's; the legs are accepted on the ledger after them;
+nothing is made or lost, every account counted against what the ledger held; the vault can pay. -/
+theorem exec_accepts {cfg : Config} {be : Backend P} {s : L2State} {e : Exec P} {l : Ledger} (does : e.does cfg = true)
+    (fresh : s.done.contains e.tx = false) (evidence : e.writes = [] ∨ evidenceOk be (statementOf s e) e.evidence = true)
+    (distinct : (e.writes.map (·.1)).Nodup)
+    (ok : ∀ w ∈ e.writes, writable cfg w.1 w.2 = true ∧ isVk (get w.1 s.accounts) = false)
+    (legs : legAll be e.tx s.slot (putAll s.accounts e.writes) e.legs = some l)
+    (even : ∀ a, net (flow e (wrote s.accounts e.writes)) a = 0)
+    (backed : solvent (adjust s.vault (neg (amounts e.exits))) = true) (turn : e.writes = [] ∨ inTurn cfg s e.tx e.evidence = true) :
+    apply cfg be s (.exec e) = some { s with accounts := l, vault := adjust s.vault (neg (amounts e.exits)),
+                                             fees := s.fees + e.fee, done := e.tx :: s.done } :=
+  exec_accepts_cfg does fresh evidence distinct ok (legAllCfg_of_legAll cfg legs) even backed turn
 
 /-! ## Floors -/
 
@@ -1446,6 +2184,21 @@ theorem legAll_isVk {be : Backend P} {tx : Digest} {slot : Nat} {k : Key} : ∀ 
       · rename_i q; exact ⟨u, q ▸ gu⟩
       · exact ⟨v, gv⟩
 
+theorem legAllCfg_isVk {cfg : Config} {be : Backend P} {tx : Digest} {slot : Nat} {k : Key} : ∀ (gs : List (Leg P)) {l l' : Ledger},
+    legAllCfg cfg be tx slot l gs = some l' → ∀ w, get k l' = some (.vk w) → ∃ v, get k l = some (.vk v)
+  | [], l, l', h, w, g => by simp only [legAllCfg, Option.some.injEq] at h; exact ⟨w, h ▸ g⟩
+  | x :: gs, l, l', h, w, g => by
+    simp only [legAllCfg] at h
+    split at h
+    · cases h
+    · rename_i l₁ e
+      obtain ⟨u, gu, _, _, rfl⟩ := legCfg_some e
+      obtain ⟨v, gv⟩ := legAllCfg_isVk gs h w g
+      rw [get_put] at gv
+      split at gv
+      · rename_i q; exact ⟨u, q ▸ gu⟩
+      · exact ⟨v, gv⟩
+
 /-- **An account of a key is there by one kind of action.** Where none was, only `create` leaves one, at the address of what it makes. -/
 theorem vk_by_create {cfg : Config} {be : Backend P} {s s' : L2State} {act : Action P} (h : apply cfg be s act = some s') {k : Key}
     (no : ∀ v, get k s.accounts ≠ some (.vk v)) {w : VkAccount} (gw : get k s'.accounts = some (.vk w)) :
@@ -1454,7 +2207,7 @@ theorem vk_by_create {cfg : Config} {be : Backend P} {s s' : L2State} {act : Act
   cases act with
   | exec e =>
     obtain ⟨_, _, l, written, l', ew, el, _, _, rfl⟩ := clear_some (exec_clears h).2
-    obtain ⟨v, gv⟩ := legAll_isVk _ el w gw
+    obtain ⟨v, gv⟩ := legAllCfg_isVk _ el w gw
     exact absurd (writeAll_isVk _ ew v gv) (no v)
   | register vk => obtain rfl := (Option.some.inj h).symm; exact absurd gw (no w)
   | create vk floor c n p =>
@@ -2185,7 +2938,7 @@ with a state that has another key registered they have one, and its header is th
 
 end Example
 
-#assert_std_axioms leg_inKey rekey_inKey Example.tooth_the_last_count_is_not_named applyAll_floored solanaSquared_zero_inflation solanaSquared_bridged vkAccount_needs_its_key no_replay no_foreign_tx_squatting
+#assert_std_axioms subAsset_ne_native subAssetMsg_inj subAsset_sole_issuer_backed upgrade_some leg_inKey rekey_inKey Example.tooth_the_last_count_is_not_named applyAll_floored solanaSquared_zero_inflation solanaSquared_bridged vkAccount_needs_its_key no_replay no_foreign_tx_squatting
   vk_by_create no_stranger_can_squat_derived_account lamports_before_the_account
   exec_accepts legAll_port apply_floored
   solanaSquared_upgrade_preserves_floor floorHolds_of_admits solanaSquared_court_never_slashes_honest court_refutes_false

@@ -111,7 +111,7 @@ theorem bushel_step_preserves_solanasquared_conservation {cfg : Config} {s s' : 
     ∀ a, SolanaSquared.supply s' a - SolanaSquared.supply s a = net s'.vault a - net s.vault a := by
   refine ⟨?_, SolanaSquared.apply_conserves h⟩
   obtain ⟨_, _, _, _, _, ew, el, _, _, rfl⟩ := SolanaSquared.clear_some (SolanaSquared.exec_clears h).2
-  obtain ⟨w, gw, u⟩ := SolanaSquared.legAll_vk _ el (SolanaSquared.writeAll_vk _ ew at_)
+  obtain ⟨w, gw, u⟩ := SolanaSquared.legAllCfg_vk _ el (SolanaSquared.writeAll_vk _ ew at_)
   obtain ⟨Q, c⟩ := shown_of_updated (K := K) (open_ := open_) u
   exact ⟨w, Q, gw, c, shown_exact c hosted stands⟩
 

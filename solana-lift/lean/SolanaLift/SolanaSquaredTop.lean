@@ -421,7 +421,7 @@ theorem ledgers_in_ledgers {P₂ P₃ : Type} {be : Backend P₂} {s s' : L2Stat
     {cfg' : Config} {be' : Backend P₃} {t t' : L2State} {acts : List (Action P₃)} (child : applyAll cfg' be' t acts = some t')
     (moves : ∀ a, net (PanZk.Zkvm.SolanaSquared.ofDeltas g.deltas) a = net t'.vault a - net t.vault a) :
     (∀ a, supply s' a - supply s a = net s'.vault a - net s.vault a) ∧
-    (∃ v', get g.key s'.accounts = some (.vk v') ∧ PanZk.Zkvm.SolanaSquared.solvent v'.port = true ∧ ∀ a, net v'.port a - supply t' a = net v.port a - supply t a) ∧
+    (∃ v', get g.key s'.accounts = some (.vk v') ∧ PanZk.Zkvm.SolanaSquared.portSolvent cfg g.key v'.port = true ∧ ∀ a, net v'.port a - supply t' a = net v.port a - supply t a) ∧
     ∀ (tree : FractalSolanaSquared.Inst), tree.isLive = true → tree.Backed → ∀ events, (∀ a, (tree.run events).total a = tree.total a) ∧ (tree.run events).Backed := by
   obtain ⟨a, b⟩ := PanZk.Zkvm.PrivateL3.private_l3_cannot_inflate_public_l2 parent mine once plain at_ child
     (fun a => by have := (PanZk.Zkvm.PrivateL3.vault_gains a acts child).2; rw [moves a, this]; omega)

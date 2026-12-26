@@ -19,9 +19,11 @@ its terms.
   on, and nobody else does either. `Dated.due_is_paid`: from its date on a holder is paid all it has, whoever else was paid
   first and however the claims were divided. A credit that is to come is not in the invariant: until it has come it is a
   claim on somebody else, and a desk that counts it is funded only if it holds that claim.
-* `Series.issuer_honors`: one series of claims that are assets, due at `T`, sold one for one and redeemed one for one. The
-  issuer names no holder and knows only how many claims are out: a claim is handed in by whoever has it, and who that is,
-  how it came by it and how it is divided are the ledger's, as for any asset, and no statement here. `Series.claim_is_paid`.
+* `Series.issuer_honors`: one series of claims that are an asset of the ledger (`claim`), due at `T`, sold one for one
+  against another asset (`cash`) and redeemed one for one. The issuer names no holder and knows only how many claims are
+  out: a claim is handed in by whoever has it, and who that is, how it came by it and how it is divided are the ledger's,
+  as for any asset, and no statement here. `Series.claim_is_paid`, `Series.example_paid`. The same series with the
+  pockets its claims are in is `PanZk.Zkvm.Rights.BearerSeries`.
 -/
 
 namespace Coordination.Rights
@@ -80,14 +82,16 @@ theorem own_le {book : List Lot} {h i : Nat} : own book h i ≤ 1 := by
   unfold own; split <;> omega
 
 /-- What a trade moves. -/
-def moved (v w : Vault) : Act Nat Bool := ⟨none, none, fun a => holds v a - holds w a, fun a => holds w a - holds v a⟩
+def moved (v w : Vault) : Act Nat Bool := ⟨none, none, fun a => holds v a - holds w a, fun a => holds w a - holds v a,
+  fun _ _ => 0⟩
 
 /-- Time passes, anybody trades, or an owner taps out. -/
 inductive Move : State → Act Nat Bool → State → Prop
-  | wait (s : State) (u : Nat) (later : s.2 ≤ u) : Move s ⟨none, none, fun _ => 0, fun _ => 0⟩ (s.1, u)
+  | wait (s : State) (u : Nat) (later : s.2 ≤ u) : Move s ⟨none, none, fun _ => 0, fun _ => 0, fun _ _ => 0⟩ (s.1, u)
   | trade (s : State) (k : Nat) (ok : k ≤ s.1.book.length) : Move s (moved s.1 (move s.1 k)) (move s.1 k, s.2)
   | exit (s : State) (i : Nat) (active : owned i s.1.book ≠ []) :
-      Move s ⟨some i, some i, fun a => if a then (payout i s.1.book s.1.k).2 else (payout i s.1.book s.1.k).1, fun _ => 0⟩
+      Move s ⟨some i, some i, fun a => if a then (payout i s.1.book s.1.k).2 else (payout i s.1.book s.1.k).1, fun _ => 0,
+        fun _ _ => 0⟩
         (leave s.1 i, s.2)
 
 def ladder : Component State Bool Nat Nat where
@@ -188,7 +192,7 @@ theorem ladder_honors : Honors ladder fun s => Backed s.1 where
     | exit j active =>
       by_cases e : k = j
       · have hk := (own_pos (Nat.lt_of_le_of_lt (Nat.zero_le _) lt)).1
-        exact .inl ⟨congrArg some (hk.trans e).symm, fun _ => Nat.le_of_eq (Nat.mul_zero _)⟩
+        exact .inl ⟨congrArg some (hk.trans e).symm, fun ks _ a => Nat.le_of_eq (tenderedBy_eq_zero_of_no_hand _ a (fun _ => rfl) ks)⟩
       · have same : ladder.has (leave s.1 j, s.2) h k = ladder.has s h k := own_congr (owned_remove s.1.book e)
         rw [same] at lt
         exact absurd lt (Nat.lt_irrefl _)
@@ -380,11 +384,11 @@ structure Desk where
 /-- Time passes; a holder is paid `n` units of its claims due at `d`; or a holder passes `n` units on to another. The claims
 after a step are a function of the claims before and of what the step says, so whoever saw the steps knows the desk. -/
 inductive Move : Desk → Act Nat Unit → Desk → Prop
-  | wait (s : Desk) (u : Nat) (later : s.t ≤ u) : Move s ⟨none, none, fun _ => 0, fun _ => 0⟩ ⟨u, s.xs, s.spent⟩
+  | wait (s : Desk) (u : Nat) (later : s.t ≤ u) : Move s ⟨none, none, fun _ => 0, fun _ => 0, fun _ _ => 0⟩ ⟨u, s.xs, s.spent⟩
   | pay (s : Desk) (h d n : Nat) (due : d ≤ s.t) (pos : 0 < n) (has : n ≤ out h d s.xs) :
-      Move s ⟨some h, some h, fun _ => n, fun _ => 0⟩ ⟨s.t, paid h d n s.xs, s.spent + n⟩
+      Move s ⟨some h, some h, fun _ => n, fun _ => 0, fun _ _ => 0⟩ ⟨s.t, paid h d n s.xs, s.spent + n⟩
   | give (s : Desk) (h h' d n : Nat) (pos : 0 < n) (has : n ≤ out h d s.xs) :
-      Move s ⟨some h, none, fun _ => 0, fun _ => 0⟩ ⟨s.t, given h h' d n s.xs, s.spent⟩
+      Move s ⟨some h, none, fun _ => 0, fun _ => 0, fun _ _ => 0⟩ ⟨s.t, given h h' d n s.xs, s.spent⟩
 
 /-- The desk with `cash` in hand: it holds the cash less what it paid. -/
 def desk (cash : Nat) : Component Desk Unit Nat Nat where
@@ -456,25 +460,25 @@ theorem dated_honors (b : Book) (cash : Nat) : Honors (desk cash) (Sound b cash)
     | pay g d n due pos has =>
       have lt' : out h k (paid g d n s.xs) < out h k s.xs := lt
       by_cases c : h = g ∧ k = d
-      · exact .inl ⟨congrArg some c.1.symm, fun _ => Nat.le_of_eq (Nat.mul_zero _)⟩
+      · exact .inl ⟨congrArg some c.1.symm, fun ks _ a => Nat.le_of_eq (tenderedBy_eq_zero_of_no_hand _ a (fun _ => rfl) ks)⟩
       · have := paid_out g d n h k s.xs has
         rw [ite_eq_right c] at this
         omega
     | give g g' d n pos has =>
       have lt' : out h k (given g g' d n s.xs) < out h k s.xs := lt
       by_cases c : h = g ∧ k = d
-      · exact .inl ⟨congrArg some c.1.symm, fun _ => Nat.le_of_eq (Nat.mul_zero _)⟩
+      · exact .inl ⟨congrArg some c.1.symm, fun ks _ a => Nat.le_of_eq (tenderedBy_eq_zero_of_no_hand _ a (fun _ => rfl) ks)⟩
       · have := given_out g g' d n h k s.xs has
         rw [ite_eq_right c] at this
         omega
   collects := by
     intro s h d p n i can pos has
     have due : d ≤ s.t := by
-      apply Classical.byContradiction
-      intro late
-      have c : (if decide (d ≤ s.t) = true then some (fun _ : Unit => 1) else none) = some p := can
-      simp only [decide_eq_false late, Bool.false_eq_true, ite_false] at c
-      cases c
+      rcases Nat.lt_or_ge s.t d with late | ok
+      · have c : (if decide (d ≤ s.t) = true then some (fun _ : Unit => 1) else none) = some p := can
+        simp only [decide_eq_false (Nat.not_le_of_gt late), Bool.false_eq_true, ite_false] at c
+        cases c
+      · exact ok
     have hp : p = fun _ => 1 := by
       have c : (if decide (d ≤ s.t) = true then some (fun _ : Unit => 1) else none) = some p := can
       simp only [decide_eq_true due, ite_true] at c
@@ -524,12 +528,15 @@ end Dated
 
 namespace Series
 
-/-- A claim due at `T` that is an asset: whoever hands one in from then on is paid one. Cash is `false`, the claim `true`. -/
-def terms (T : Nat) : Terms Bool where
+/-- An asset of the ledger, by its number. -/
+abbrev Asset := BitVec 64
+
+/-- A claim due at `T` that is the asset `claim`: whoever hands one in from then on is paid one of `cash`. -/
+def terms (cash claim : Asset) (T : Nat) : Terms Asset where
   View := Bool
-  exit due := if due then some fun a => if a then 0 else 1 else none
+  exit due := if due then some fun a => if a = cash then 1 else 0 else none
   drift v w := v = true → w = true
-  hand a := if a then 1 else 0
+  hand a := if a = claim then 1 else 0
   pushed _ := false
   due := T
 
@@ -540,31 +547,49 @@ structure Till where
   cash : Nat
 
 /-- Time passes; anybody pays `n` and is given `n` claims; or whoever has `n` claims hands them in, from `T` on, for `n`. -/
-inductive Move (T cap : Nat) : Till → Act Unit Bool → Till → Prop
-  | wait (s : Till) (u : Nat) (later : s.t ≤ u) : Move T cap s ⟨none, none, fun _ => 0, fun _ => 0⟩ ⟨u, s.out, s.cash⟩
+inductive Move (cash claim : Asset) (T cap : Nat) : Till → Act Unit Asset → Till → Prop
+  | wait (s : Till) (u : Nat) (later : s.t ≤ u) :
+      Move cash claim T cap s ⟨none, none, fun _ => 0, fun _ => 0, fun _ _ => 0⟩ ⟨u, s.out, s.cash⟩
   | issue (s : Till) (n : Nat) (room : s.out + n ≤ cap) :
-      Move T cap s ⟨none, none, fun a => if a then n else 0, fun a => if a then 0 else n⟩ ⟨s.t, s.out + n, s.cash + n⟩
+      Move cash claim T cap s
+        ⟨none, none, fun a => if a = claim then n else 0, fun a => if a = cash then n else 0, fun _ _ => 0⟩
+        ⟨s.t, s.out + n, s.cash + n⟩
   | redeem (s : Till) (n : Nat) (due : T ≤ s.t) (has : n ≤ s.out) :
-      Move T cap s ⟨some (), some (), fun a => if a then 0 else n, fun a => if a then n else 0⟩ ⟨s.t, s.out - n, s.cash - n⟩
+      Move cash claim T cap s
+        ⟨some (), some (), fun a => if a = cash then n else 0, fun a => if a = claim then n else 0, fun _ _ => 0⟩
+        ⟨s.t, s.out - n, s.cash - n⟩
 
 /-- The issuer: of `cap` claims it holds those that are not out, and it holds the cash. Nobody is named: the claims are
-assets, and whoever has them has what `has` counts. -/
-def issuer (T cap : Nat) : Component Till Bool Unit Unit where
-  terms _ := terms T
+an asset of the ledger, and whoever has them has what `has` counts. On the ledger the account that issues the asset owes
+what is out of it (`PanZk.Zkvm.Rights.Ledger.Stands`, with `cap` for the asset's credit). -/
+def issuer (cash claim : Asset) (T cap : Nat) : Component Till Asset Unit Unit where
+  terms _ := terms cash claim T
   view _ s := decide (T ≤ s.t)
   has s _ _ := s.out
-  held s a := if a then cap - s.out else s.cash
+  held s a := if a = cash then s.cash else if a = claim then cap - s.out else 0
   now s := s.t
-  step := Move T cap
+  step := Move cash claim T cap
 
 def Sound (cap : Nat) (s : Till) : Prop := s.out ≤ s.cash ∧ s.out ≤ cap
 
-theorem open_iff {T cap : Nat} {s : Till} : (issuer T cap).Open s () ↔ T ≤ s.t := by
-  show ((if decide (T ≤ s.t) = true then some (fun a : Bool => if a then 0 else 1) else none).isSome = true) ↔ _
+theorem open_iff {cash claim : Asset} {T cap : Nat} {s : Till} : (issuer cash claim T cap).Open s () ↔ T ≤ s.t := by
+  show ((if decide (T ≤ s.t) = true then some (fun a : Asset => if a = cash then 1 else 0) else none).isSome = true) ↔ _
   by_cases q : T ≤ s.t <;> simp [q]
 
-/-- **An issuer that holds a unit of cash for every claim that is out keeps its terms against everybody.** -/
-theorem issuer_honors (T cap : Nat) : Honors (issuer T cap) (Sound cap) where
+theorem exit_some {cash claim : Asset} {T cap : Nat} {s : Till} {p : Asset → Nat}
+    (can : ((issuer cash claim T cap).terms ()).exit ((issuer cash claim T cap).view () s) = some p) :
+    T ≤ s.t ∧ p = fun a => if a = cash then 1 else 0 := by
+  have c : (if decide (T ≤ s.t) = true then some (fun a : Asset => if a = cash then 1 else 0) else none) = some p := can
+  by_cases d : T ≤ s.t
+  · rw [ite_eq_left (decide_eq_true d)] at c
+    exact ⟨d, (Option.some.inj c).symm⟩
+  · rw [ite_eq_right fun q => d (of_decide_eq_true q)] at c
+    cases c
+
+/-- **An issuer that holds a unit of cash for every claim that is out keeps its terms against everybody.** The claim is
+another asset than the cash. -/
+theorem issuer_honors {cash claim : Asset} (ne : claim ≠ cash) (T cap : Nat) :
+    Honors (issuer cash claim T cap) (Sound cap) where
   keeps := by
     intro s t x h m
     cases m with
@@ -582,8 +607,24 @@ theorem issuer_honors (T cap : Nat) : Honors (issuer T cap) (Sound cap) where
     obtain ⟨h1, h2⟩ := h
     cases m with
     | wait u later => rfl
-    | issue n room => cases a <;> simp only [issuer, Bool.false_eq_true, ite_false, ite_true] <;> omega
-    | redeem n due has => cases a <;> simp only [issuer, Bool.false_eq_true, ite_false, ite_true] <;> omega
+    | issue n room =>
+      show (if a = cash then s.cash + n else if a = claim then cap - (s.out + n) else 0) + (if a = claim then n else 0) =
+        (if a = cash then s.cash else if a = claim then cap - s.out else 0) + (if a = cash then n else 0)
+      by_cases e₁ : a = cash
+      · have e₂ : ¬ a = claim := fun q => ne (q.symm.trans e₁)
+        simp only [ite_eq_left e₁, ite_eq_right e₂] <;> omega
+      · by_cases e₂ : a = claim
+        · simp only [ite_eq_right e₁, ite_eq_left e₂] <;> omega
+        · simp only [ite_eq_right e₁, ite_eq_right e₂] <;> omega
+    | redeem n due has =>
+      show (if a = cash then s.cash - n else if a = claim then cap - (s.out - n) else 0) + (if a = cash then n else 0) =
+        (if a = cash then s.cash else if a = claim then cap - s.out else 0) + (if a = claim then n else 0)
+      by_cases e₁ : a = cash
+      · have e₂ : ¬ a = claim := fun q => ne (q.symm.trans e₁)
+        simp only [ite_eq_left e₁, ite_eq_right e₂] <;> omega
+      · by_cases e₂ : a = claim
+        · simp only [ite_eq_right e₁, ite_eq_left e₂] <;> omega
+        · simp only [ite_eq_right e₁, ite_eq_right e₂] <;> omega
   drifts := by
     intro s t x k _ m _ _
     refine .inr fun was => ?_
@@ -607,26 +648,23 @@ theorem issuer_honors (T cap : Nat) : Honors (issuer T cap) (Sound cap) where
       have lt' : s.out + n < s.out := lt
       omega
     | redeem n due has =>
-      refine .inl ⟨rfl, fun a => ?_⟩
-      show (s.out - (s.out - n)) * (if a then 1 else 0) ≤ if a then n else 0
-      cases a <;> simp only [Bool.false_eq_true, ite_false, ite_true] <;> omega
+      refine .inl ⟨rfl, tenderedBy_le_of_single_kind _ (k₀ := ()) (fun _ _ => rfl) fun a => ?_⟩
+      show (s.out - (s.out - n)) * (if a = claim then 1 else 0) ≤ if a = claim then n else 0
+      exact BearerSeries.tender_bound claim _ n a
   collects := by
     intro s h k p n i can pos has
-    have due : T ≤ s.t := by
-      apply Classical.byContradiction
-      intro late
-      have c : (if decide (T ≤ s.t) = true then some (fun a : Bool => if a then 0 else 1) else none) = some p := can
-      simp only [decide_eq_false late, Bool.false_eq_true, ite_false] at c
-      cases c
-    have hp : p = fun a => if a then 0 else 1 := by
-      have c : (if decide (T ≤ s.t) = true then some (fun a : Bool => if a then 0 else 1) else none) = some p := can
-      simp only [decide_eq_true due, ite_true] at c
-      exact (Option.some.inj c).symm
+    obtain ⟨due, hp⟩ := exit_some can
     have has' : n ≤ s.out := has
     refine ⟨_, _, Move.redeem s n due has', rfl, rfl, fun a => ?_, fun a => ?_, ?_, fun h' k' ne => ?_, rfl, fun _ _ => rfl⟩
-    · rw [hp]; cases a <;> simp
-    · show (if a then n else 0) = n * (if a then 1 else 0)
-      cases a <;> simp
+    · rw [hp]
+      show (if a = cash then n else 0) = n * (if a = cash then 1 else 0)
+      by_cases q : a = cash
+      · simp only [ite_eq_left q] <;> omega
+      · simp only [ite_eq_right q] <;> omega
+    · show (if a = claim then n else 0) = n * ((if a = claim then 1 else 0) + 0)
+      by_cases q : a = claim
+      · simp only [ite_eq_left q] <;> omega
+      · simp only [ite_eq_right q] <;> omega
     · show s.out - n + n = s.out
       omega
     · exact ne.elim (fun a => absurd rfl a) (fun b => absurd rfl b)
@@ -642,18 +680,35 @@ theorem sound_start (cap t : Nat) : Sound cap ⟨t, 0, 0⟩ := ⟨Nat.le_refl 0,
 
 /-- **Whoever has claims hands them in from `T` on and is paid one for one**, whatever anybody did before: bought, redeemed
 or waited. How the claims came to whoever has them is not the issuer's business. -/
-theorem claim_is_paid {T cap : Nat} {s w : Till} (h : Sound cap s) (r : Reach (issuer T cap) s w) (due : T ≤ w.t) (n : Nat)
-    (pos : 0 < n) (has : n ≤ w.out) :
-    ∃ x u, Move T cap w x u ∧ x.out false = n ∧ x.put true = n ∧ x.put false = 0 ∧ u.out + n = w.out := by
-  have can : ((issuer T cap).terms ()).exit ((issuer T cap).view () w) = some fun a => if a then 0 else 1 := by
-    show (if decide (T ≤ w.t) = true then some (fun a : Bool => if a then 0 else 1) else none) = _
-    simp only [decide_eq_true due, ite_true]
-  obtain ⟨x, u, wu, _, _, out, put, hk, _, _, _⟩ := (issuer_honors T cap).collects () () n (Honors.reach (issuer_honors T cap) h r) can pos has
+theorem claim_is_paid {cash claim : Asset} (ne : claim ≠ cash) {T cap : Nat} {s w : Till} (h : Sound cap s)
+    (r : Reach (issuer cash claim T cap) s w) (due : T ≤ w.t) (n : Nat) (pos : 0 < n) (has : n ≤ w.out) :
+    ∃ x u, Move cash claim T cap w x u ∧ x.out cash = n ∧ x.put claim = n ∧ x.put cash = 0 ∧ u.out + n = w.out := by
+  have can : ((issuer cash claim T cap).terms ()).exit ((issuer cash claim T cap).view () w) =
+      some fun a => if a = cash then 1 else 0 := by
+    show (if decide (T ≤ w.t) = true then some (fun a : Asset => if a = cash then 1 else 0) else none) = _
+    rw [ite_eq_left (decide_eq_true due)]
+  obtain ⟨x, u, wu, _, _, out, put, hk, _, _, _⟩ :=
+    (issuer_honors ne T cap).collects () () n (Honors.reach (issuer_honors ne T cap) h r) can pos has
   refine ⟨x, u, wu, ?_, ?_, ?_, hk⟩
-  · rw [out false]; simp
-  · rw [put true]; show n * (if true then 1 else 0) = n; simp
-  · rw [put false]; show n * (if false then 1 else 0) = 0; simp
+  · rw [out cash]
+    show n * (if cash = cash then 1 else 0) = n
+    rw [ite_eq_left rfl, Nat.mul_one]
+  · rw [put claim]
+    show n * ((if claim = claim then 1 else 0) + 0) = n
+    rw [ite_eq_left rfl]; omega
+  · rw [put cash]
+    show n * ((if cash = claim then 1 else 0) + 0) = 0
+    rw [ite_eq_right (Ne.symm ne)]; omega
+
+/-- A series of 100 claims on asset 7 against asset 1, due at slot 10: three are bought, and from slot 10 they are paid. -/
+theorem example_paid :
+    ∃ x u, Move (1#64) (7#64) 10 100 ⟨10, 3, 3⟩ x u ∧ x.out (1#64) = 3 ∧ x.put (7#64) = 3 ∧ x.put (1#64) = 0 ∧ u.out + 3 = 3 :=
+  claim_is_paid (cash := 1#64) (claim := 7#64) (by decide) (s := ⟨10, 3, 3⟩) ⟨Nat.le_refl 3, by decide⟩ .refl
+    (Nat.le_refl 10) 3 (by decide) (Nat.le_refl 3)
 
 end Series
+
+#assert_std_axioms Ladder.ladder_honors Ladder.lots_kept Ladder.tap_out_paid Dated.dated_honors Dated.due_is_paid
+  Series.issuer_honors Series.claim_is_paid Series.example_paid
 
 end Coordination.Rights

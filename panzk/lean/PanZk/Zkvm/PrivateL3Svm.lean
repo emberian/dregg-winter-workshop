@@ -369,7 +369,7 @@ theorem private_l3_cannot_inflate_public_l2 {P₂ P₃ : Type} {cfg : Config} {b
     {cfg' : Config} {be' : Backend P₃} {t t' : L2State} {acts : List (Action P₃)} (child : applyAll cfg' be' t acts = some t')
     (moves : ∀ a, net (ofDeltas g.deltas) a = paidIn cfg' t.inbox t'.inbox a - net (amounts (acts.flatMap exitsOf)) a) :
     (∀ a, supply s' a - supply s a = net s'.vault a - net s.vault a) ∧
-    ∃ v', SolanaSquared.get g.key s'.accounts = some (.vk v') ∧ solvent v'.port = true ∧
+    ∃ v', SolanaSquared.get g.key s'.accounts = some (.vk v') ∧ SolanaSquared.portSolvent cfg g.key v'.port = true ∧
       ∀ a, net v'.port a - supply t' a = net v.port a - supply t a := by
   refine ⟨fun a => SolanaSquared.apply_conserves parent a, ?_⟩
   obtain ⟨_, _, l, w, l', hw, hl, _, _, rfl⟩ := clear_some (exec_clears parent).2
@@ -377,30 +377,30 @@ theorem private_l3_cannot_inflate_public_l2 {P₂ P₃ : Type} {cfg : Config} {b
   simp only [SolanaSquared.writeAll, Option.some.injEq, Prod.mk.injEq] at hw
   obtain ⟨rfl, _⟩ := hw
   rw [mine] at hl
-  have split_ : ∀ (gs : List (Leg P₂)) {a : SolanaSquared.Ledger}, SolanaSquared.legAll be e.tx s.slot a (gs ++ g :: hs) = some l' →
-      ∃ b c, SolanaSquared.legAll be e.tx s.slot a gs = some b ∧ SolanaSquared.leg be e.tx s.slot b g = some c ∧
-        SolanaSquared.legAll be e.tx s.slot c hs = some l' := by
+  have split_ : ∀ (gs : List (Leg P₂)) {a : SolanaSquared.Ledger}, SolanaSquared.legAllCfg cfg be e.tx s.slot a (gs ++ g :: hs) = some l' →
+      ∃ b c, SolanaSquared.legAllCfg cfg be e.tx s.slot a gs = some b ∧ SolanaSquared.legCfg cfg be e.tx s.slot b g = some c ∧
+        SolanaSquared.legAllCfg cfg be e.tx s.slot c hs = some l' := by
     intro gs
     induction gs with
     | nil =>
       intro a h
-      simp only [List.nil_append, SolanaSquared.legAll] at h
+      simp only [List.nil_append, SolanaSquared.legAllCfg] at h
       split at h
       · cases h
       · rename_i c e; exact ⟨a, c, rfl, e, h⟩
     | cons x gs ih =>
       intro a h
-      simp only [List.cons_append, SolanaSquared.legAll] at h ⊢
+      simp only [List.cons_append, SolanaSquared.legAllCfg] at h ⊢
       split at h
       · cases h
       · exact ih h
   obtain ⟨b, c, hb, hc, hr⟩ := split_ gs hl
-  obtain ⟨u, gu, _, sol, rfl⟩ := SolanaSquared.leg_some hc
-  rw [SolanaSquared.legAll_other gs hb once.1, at_] at gu
+  obtain ⟨u, gu, _, sol, rfl⟩ := SolanaSquared.legCfg_some hc
+  rw [SolanaSquared.legAllCfg_other gs hb once.1, at_] at gu
   obtain rfl := SolanaSquared.Account.vk.inj (Option.some.inj gu)
   refine ⟨v.after g, ?_, sol, fun a => ?_⟩
   · show SolanaSquared.get g.key l' = _
-    rw [SolanaSquared.legAll_other hs hr once.2, SolanaSquared.get_put, ite_eq_left rfl]
+    rw [SolanaSquared.legAllCfg_other hs hr once.2, SolanaSquared.get_put, ite_eq_left rfl]
   · have h₁ := (vault_gains a acts child).2
     have h₂ := solanaSquared_zero_inflation a acts child
     have h₃ := moves a
