@@ -42,9 +42,10 @@ instance {b : SemBook} {k : Nat} {src : SemSrc} :
     CoeFun (Installed b k src) (fun _ => ∀ s ∈ b.srcs, BitVec.ofNat 64 s.regionId = BitVec.ofNat 64 k → s = src) :=
   ⟨fun h => h.unique⟩
 
-/-- In a list whose elements have the numbers `0, 1, ..` in order, the one with number `k` is the `k`-th. -/
-theorem has_of (b : SemBook) (n : Nat) (hn : n < 2 ^ 63) (hid : b.srcs.map (·.regionId) = List.range n) (k : Nat) (src : SemSrc)
-    (hk : b.srcs[k]? = some src) : Installed b k src := by
+/-- In a consecutively numbered book the source at index `k` has that number, and lookup
+by the machine's 64-bit region word cannot resolve to any different source. -/
+theorem lookup_of_ids (b : SemBook) (n : Nat) (hn : n < 2 ^ 63) (hid : b.srcs.map (·.regionId) = List.range n) (k : Nat) (src : SemSrc)
+    (hk : b.srcs[k]? = some src) : src.regionId = k ∧ Has b k src := by
   have p63 : (2 : Nat) ^ 63 = 9223372036854775808 := by decide
   have hl : b.srcs.length = n := by have := congrArg List.length hid; simpa using this
   have id : ∀ (i : Nat) (s : SemSrc), b.srcs[i]? = some s → s.regionId = i := fun i s hi => by
@@ -52,7 +53,7 @@ theorem has_of (b : SemBook) (n : Nat) (hn : n < 2 ^ 63) (hid : b.srcs.map (·.r
     have := congrArg (·[i]?) hid
     simp only [List.getElem?_map, hi, Option.map_some, List.getElem?_range hlt] at this
     exact Option.some.inj this
-  refine ⟨List.mem_of_getElem? hk, id k src hk, ?_⟩
+  refine ⟨id k src hk, ?_⟩
   intro s hs he
   obtain ⟨i, hi⟩ := List.getElem?_of_mem hs
   have hi' : i < n := hl ▸ (List.getElem?_eq_some_iff.mp hi).1
@@ -62,6 +63,12 @@ theorem has_of (b : SemBook) (n : Nat) (hn : n < 2 ^ 63) (hid : b.srcs.map (·.r
   subst hh
   rw [hi] at hk
   exact Option.some.inj hk
+
+/-- A successful indexed lookup therefore gives both presence and unique dispatch. -/
+theorem has_of (b : SemBook) (n : Nat) (hn : n < 2 ^ 63) (hid : b.srcs.map (·.regionId) = List.range n) (k : Nat) (src : SemSrc)
+    (hk : b.srcs[k]? = some src) : Installed b k src := by
+  obtain ⟨number, unique⟩ := lookup_of_ids b n hn hid k src hk
+  exact ⟨List.mem_of_getElem? hk, number, unique⟩
 
 theorem machineBook_is : IsMachine machineBook := by
   have key := has_of machineBook 9 (by decide) ids
@@ -222,6 +229,6 @@ theorem accepted_opening (c : Child) (S : Streams) (h : IsProof c S) (per : Nat)
 
 end Accepted
 
-#assert_std_axioms has_of machineBook_is batch_exports wrong_batch_export_refused drawn_word_of_transcript accepted_opening
+#assert_std_axioms lookup_of_ids has_of machineBook_is batch_exports wrong_batch_export_refused drawn_word_of_transcript accepted_opening
 
 end PanZk.Zkvm.TransparentMachine

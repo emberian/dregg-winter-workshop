@@ -54,6 +54,15 @@ structure Terms (A : Type) where
 def Terms.WeaklyImproves {A : Type} (T : Terms A) (v w : T.View) : Prop :=
   ∀ p, T.exit v = some p → ∃ q, T.exit w = some q ∧ ∀ a, p a ≤ q a
 
+/-- A change of view that adds an asset-indexed bonus to each open payout
+preserves redemption and improves every payment coordinate. -/
+theorem Terms.weaklyImproves_of_bonus {A : Type} {T : Terms A} {v w : T.View}
+    (bonus : A → Nat) (upgrade : T.exit w = (T.exit v).map (fun p a => p a + bonus a)) :
+    T.WeaklyImproves v w := by
+  intro p was
+  refine ⟨fun a => p a + bonus a, ?_, fun a => Nat.le_add_right _ _⟩
+  simp only [upgrade, was, Option.map_some]
+
 /-- Where a view can come to by its terms. -/
 inductive Terms.Drifts {A : Type} (T : Terms A) (v : T.View) : T.View → Prop
   | refl : T.Drifts v v
@@ -1292,6 +1301,38 @@ variable {A H : Type} [DecidableEq A] [DecidableEq H] {cash claimAsset : A} {due
 theorem honors (hneAsset : claimAsset ≠ cash) : Honors (component (H := H) cash claimAsset dueSlot) Inv :=
   (constructiveHonors cash claimAsset hneAsset dueSlot).toHonors
 
+/-- A real advance of this series' clock can only be a wait. It neither moves
+assets nor credits a push to any pocket, and preserves the entire non-clock state. -/
+theorem Step.clock_advance_free {s t : State H} {x : Act H A}
+    (step : Step cash claimAsset dueSlot s x t) (later : s.now < t.now) :
+    x.Free ∧ (∀ h a, x.paidTo h a = 0) ∧ t = { s with now := t.now } := by
+  cases step with
+  | wait => exact ⟨⟨rfl, rfl, fun _ => rfl, fun _ => rfl⟩, fun _ _ => rfl, rfl⟩
+  | issue | transfer | redeem => exact absurd later (Nat.lt_irrefl _)
+
+/-- Any permitted change of maturity view preserves every open per-asset payout.
+A mature view cannot drift back to an immature one. -/
+theorem drift_weaklyImproves (cash claimAsset : A) (dueSlot : Nat) (v w : Bool)
+    (drift : (terms cash claimAsset dueSlot).drift v w) :
+    (terms cash claimAsset dueSlot).WeaklyImproves v w := by
+  change (v = true → w = true) at drift
+  intro p hp
+  cases v with
+  | false => cases hp
+  | true =>
+    have mature := drift rfl
+    subst w
+    exact ⟨p, hp, fun _ => Nat.le_refl _⟩
+
+/-- Once open, an exit remains worth at least the original payout throughout
+any history of other holders' actions. -/
+theorem holder_payout_monotone (hneAsset : claimAsset ≠ cash) {s t : State H} (i : Inv s) {who : H}
+    (others : Others (component cash claimAsset dueSlot) who s t) (pos : 0 < s.pocket who) {p : A → Nat}
+    (can : (terms cash claimAsset dueSlot).exit (decide (dueSlot ≤ s.now)) = some p) :
+    ∃ q, (terms cash claimAsset dueSlot).exit (decide (dueSlot ≤ t.now)) = some q ∧ ∀ a, p a ≤ q a :=
+  (honors (H := H) (dueSlot := dueSlot) hneAsset).stayer_payout_monotone (k := ()) (fun _ _ => rfl)
+    (drift_weaklyImproves cash claimAsset dueSlot) i others pos can
+
 /-- **From the due slot on a holder is paid one of cash for every claim in its pocket**, after any sales, transfers and
 redemptions of anybody, by a step of its own after anybody's that lets time pass. -/
 theorem pocket_is_paid (hneAsset : claimAsset ≠ cash) {s w : State H} (i : Inv s)
@@ -1336,13 +1377,14 @@ end
 
 end BearerSeries
 
-#assert_std_axioms Terms.Drifts.weaklyImproves tenderedBy_le_of_single_kind ConstructiveHonors.toHonors Honors.clock_reach
+#assert_std_axioms Terms.weaklyImproves_of_bonus Terms.Drifts.weaklyImproves tenderedBy_le_of_single_kind ConstructiveHonors.toHonors Honors.clock_reach
   Honors.untouched Honors.kept Honors.open_persists_for_holder Honors.stayer_payout_monotone Honors.paid Honors.due_paid
   DueExitPlan.preTrace ConstructiveHonors.buildDueExit PaymentTrace.reach PaymentTrace.nil_eq tooth_skipping_payment_refused
   tooth_due_plan_refuses_early_or_changed Honors.all_paid Honors.funded
   Honors.funded_no_fee Honors.lowered_is_paid Honors.reindexAsset
   Component.reindexAsset_held RationalRepresentation.payout_funded RationalRepresentation.split_payout_superadditive
   thirds_redeem tooth_multikind_max_wipeout_refused BearerSeries.sum_upd BearerSeries.inv_start BearerSeries.honors
+  BearerSeries.Step.clock_advance_free BearerSeries.drift_weaklyImproves BearerSeries.holder_payout_monotone
   BearerSeries.pocket_is_paid BearerSeries.exit_leaves_frame BearerSeries.open_at_due
 
 end PanZk.Zkvm.Rights
