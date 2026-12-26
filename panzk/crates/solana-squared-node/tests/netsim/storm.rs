@@ -455,7 +455,10 @@ impl World for Storm {
             Step::Stale(u) => self.pay(one(PAYERS, *u), true),
             Step::Again(n) => {
                 if !self.paid.is_empty() {
-                    let n = *n as usize % self.paid.len();
+                    // Every other time something whose ticket was opened, if there is any: that is to be good once.
+                    let sealed: Vec<usize> = (0..self.paid.len()).filter(|i| self.paid[*i].sealed && n % 2 == 0).collect();
+                    let n = *n as usize / 2;
+                    let n = if sealed.is_empty() { n % self.paid.len() } else { sealed[n % sealed.len()] };
                     let a = self.submit(self.paid[n].action.clone());
                     self.paid[n].asked.push(a);
                     self.count("sent again");

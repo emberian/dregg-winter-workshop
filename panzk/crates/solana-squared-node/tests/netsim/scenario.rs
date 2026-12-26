@@ -68,6 +68,8 @@ pub enum Kind {
     Purse,
     /// Five producers with unequal stakes.
     Producers,
+    /// Seven seats with unequal stakes, of which none has a third.
+    Seats,
 }
 
 impl Kind {
@@ -75,7 +77,7 @@ impl Kind {
         match self {
             Kind::Four | Kind::HandsOver | Kind::Purse => 4,
             Kind::Seven => 7,
-            Kind::Producers => 5,
+            Kind::Producers | Kind::Seats => self.stakes().len() as u32,
         }
     }
 
@@ -84,9 +86,22 @@ impl Kind {
         if matches!(self, Kind::HandsOver | Kind::Purse) { 100 } else { 1_000 }
     }
 
+    /// Of those who make the batches where they are many, in least bonds.
+    pub fn stakes(self) -> &'static [u64] {
+        match self {
+            Kind::Producers => &[400, 250, 200, 100, 50],
+            Kind::Seats => &[310, 210, 140, 120, 90, 70, 60],
+            _ => &[],
+        }
+    }
+
+    pub fn family(self) -> Family {
+        if self.stakes().is_empty() { Family::Committee } else { Family::Producers }
+    }
+
     pub fn nodes(self) -> Vec<PeerId> {
         let members = (0..self.members()).map(PeerId::Committee);
-        let (makers, provers): (Vec<_>, _) = if self == Kind::Producers { ((0..5).map(PeerId::Producer).collect(), 1) } else { (vec![PeerId::Sequencer], 2) };
+        let (makers, provers): (Vec<_>, _) = if self.family() == Family::Producers { ((0..self.members()).map(PeerId::Producer).collect(), 1) } else { (vec![PeerId::Sequencer], 2) };
         members.chain(makers).chain((0..provers).map(PeerId::Prover)).chain([PeerId::Watchtower(0), PeerId::LightClient(0)]).collect()
     }
 }
@@ -172,7 +187,8 @@ impl Scenario {
         let of = |what: &str| Rng(u64::from_le_bytes(blake3::hash(format!("{seed} {what}").as_bytes()).as_bytes()[..8].try_into().unwrap()));
         let r = &mut of("network");
         let kind = match (family, r.below(20)) {
-            (Family::Producers, _) => Kind::Producers,
+            (Family::Producers, 0..14) => Kind::Producers,
+            (Family::Producers, _) => Kind::Seats,
             (_, 0..9) => Kind::Four,
             (_, 9..11) => Kind::Seven,
             (_, 11..16) => Kind::HandsOver,
@@ -574,7 +590,7 @@ pub fn kept(family: Family) -> Vec<Scenario> {
         serde_json::from_str::<Scenario>(f[2]).unwrap()
     };
     let all = include_str!("kept.tsv").lines().filter(|l| !l.is_empty() && !l.starts_with('#')).map(of);
-    all.filter(|s| (s.kind == Kind::Producers) == (family == Family::Producers)).collect()
+    all.filter(|s| s.kind.family() == family).collect()
 }
 
 /// `n` scenarios that are other ones whenever the code is another: their seeds are drawn from the bytes of this very program.

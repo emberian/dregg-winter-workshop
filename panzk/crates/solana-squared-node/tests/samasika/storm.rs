@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Scenarios ([`super::scenario`]) of five producers with unequal stakes.
+//! Scenarios ([`super::scenario`]) of five producers, and of seven seats, with unequal stakes.
 //!
 //!     SOLANA_SQUARED_SBF_SO=solana_squared_sbf.so CHAOS_SEEDS=0..200 cargo test -p solana-squared-node --test samasika_consensus storm::sweep -- --ignored --nocapture
 
@@ -74,7 +74,15 @@ struct Blind {
 
 /// Networks whose keys are drawn from a number, so that the same producers win the same slots whenever a seed is run again. A scenario has a copy of the one of its seed: beside a key is what it signed.
 #[derive(Default)]
-struct Made([OnceLock<(GeneratedCluster, tempfile::TempDir)>; 4]);
+struct Made([OnceLock<(GeneratedCluster, tempfile::TempDir)>; 6]);
+
+/// Batches that an epoch has numbers for.
+const SEQS: u64 = 96;
+
+/// Among how many the keys of slot encryption are shared out.
+fn shares(kind: Kind) -> u32 {
+    if kind == Kind::Seats { 20 } else { 5 }
+}
 
 thread_local! {
     /// The network that the next [`Sim`] here has a copy of, if it is not to have new keys.
@@ -111,12 +119,12 @@ fn copied(dir: &Path, to: &Path, was: &Path, is: &Path) {
 }
 
 impl Made {
-    fn of(&self, seed: u64) -> GeneratedCluster {
-        let n = seed as usize % self.0.len();
+    fn of(&self, kind: Kind, seed: u64) -> GeneratedCluster {
+        let n = if kind == Kind::Seats { 4 + seed as usize % 2 } else { seed as usize % 4 };
         let make = || {
             let dir = tempfile::tempdir().unwrap();
-            let o = options(&STAKES, 96, 5, dir.path());
-            (generate_cluster_configs(&KeygenOptions { drawn: Some([n as u8 + 1; 32]), lease_slots: Kind::Producers.lease(), ..o }).unwrap(), dir)
+            let o = options(kind.stakes(), SEQS, shares(kind), dir.path());
+            (generate_cluster_configs(&KeygenOptions { drawn: Some([n as u8 + 1; 32]), lease_slots: kind.lease(), ..o }).unwrap(), dir)
         };
         self.0[n].get_or_init(make).0.clone()
     }
@@ -166,7 +174,7 @@ impl Storm {
 
     /// Somebody who makes batches and is up.
     fn someone(&mut self) -> Option<PeerId> {
-        let up: Vec<_> = (0..STAKES.len() as u32).map(PeerId::Producer).filter(|p| self.s.nodes[p].is_some()).collect();
+        let up: Vec<_> = self.s.nodes.iter().filter(|(p, n)| matches!(p, PeerId::Producer(_)) && n.is_some()).map(|n| *n.0).collect();
         (!up.is_empty()).then(|| up[self.s.below(up.len() as u64) as usize])
     }
 
@@ -285,8 +293,8 @@ impl World for Storm {
     type Made = Made;
 
     fn begin(of: &Scenario, made: &Made) -> Self {
-        NEXT.set(Some(made.of(of.seed)));
-        let mut s = Sim::new();
+        NEXT.set(Some(made.of(of.kind, of.seed)));
+        let mut s = Sim::staked(of.kind.stakes(), SEQS, None, shares(of.kind));
         s.rng = of.seed.wrapping_mul(7_919).wrapping_add(3);
         s.weather.drift = Some(of.drift.iter().copied().collect());
         let v = s.l1.observe_vault().unwrap();
