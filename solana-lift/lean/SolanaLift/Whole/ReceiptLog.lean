@@ -15,7 +15,7 @@ account for identical data. A changed statement word forbids that reuse.
 namespace SolanaLift.SolanaSquared.Whole
 open Dsig.LastProof.Ext Dsig.Piop
 open SolanaLift.Asm SolanaLift.LastProof
-open SolanaLift.Vault (Acc aData)
+open SolanaLift.Vault (Acc Past_ aData)
 open PanZk.Zkvm.HiddenSponge (turbo)
 
 set_option autoImplicit false
@@ -50,11 +50,18 @@ public word, regardless of the two input images or mapping addresses. -/
   intro d q J t b ec ed left right j hj different
   exact different (((ec.account_words left).2.1 j hj).symm.trans ((ed.account_words right).2.1 j hj))
 
-/-- Index the completed executions by the actual check log. The presentations
-only relate ledger data to ports. They assume no verifier acceptance. -/
+/-- A run without a receipt must leave all three ledger fields alone.
+Otherwise its precise index supplies the presentation. Each moving run
+uses the check at that position. The proof records its provenance in
+addition to establishing the movement and the complete account contents. -/
 theorem Setup.withReceipts_of_log {s : Setup Ext ι M} (rows : List Acc)
     (exactSize : rows.length = s.checks.length)
-    (presented : s.Accounted (Presented turbo s.asked s.cfg s.be s.instance_ s.room))
+    (position : Past_ → Option Nat)
+    (presented : ∀ r ∈ s.runs, ∀ u v, s.Took r u v →
+      match position r with
+      | none => v.v.root = u.v.root ∧ v.v.inbox = u.v.inbox ∧ v.v.exits = u.v.exits
+      | some i => ∃ hi : i < s.checks.length,
+        Presented turbo s.asked s.cfg s.be s.instance_ s.room s.checks[i] u.v v.v)
     (verified : ∀ i (hi : i < s.checks.length),
       ∃ p I state base, ∃ e : MultiEvidence s.room s.checks[i] p I state base,
         let a := rows[i]'(by omega)
@@ -64,20 +71,37 @@ theorem Setup.withReceipts_of_log {s : Setup Ext ι M} (rows : List Acc)
           (memOf a.g).byte (adr (a.a + (aData + j))) = state (base + adr j)) ∧
         (let tr := OracleView.transcript p (circuitName p (Cap.capBytes p s.room.circuit s.room.hashing)) I e.view.words
          ∀ k, ∀ h : k < tr.length, e.view.bad k (tr.take k) (tr[k]'h).1 (tr[k]'h).2 = false)) :
-    s.WithReceipts ∧ ∀ i (hi : i < s.checks.length),
+    s.WithReceipts ∧
+    (∀ r ∈ s.runs, ∀ u v, s.Took r u v → Moved u.v v.v →
+      ∃ i, position r = some i ∧ ∃ hi : i < s.checks.length,
+        Shown turbo s.asked s.cfg s.be s.instance_ s.room s.checks[i] u.v v.v) ∧
+    ∀ i (hi : i < s.checks.length),
       let a := rows[i]'(by omega)
       a.w 0 = some 2 ∧
       (∀ j : Nat, j < 32 → (a.w (saidAt + 8*j)).map UInt64.toNat = s.checks[i].stmt[j]?) ∧
       ∀ j : Nat, 32 ≤ j → j < statementWords → a.w (saidAt + 8*j) = some 0 := by
-  constructor
+  have atPosition : ∀ r ∈ s.runs, ∀ u v, s.Took r u v → Moved u.v v.v →
+      ∃ i, position r = some i ∧ ∃ hi : i < s.checks.length,
+        MultiReceipt s.room s.checks[i] ∧
+        Presented turbo s.asked s.cfg s.be s.instance_ s.room s.checks[i] u.v v.v := by
+    intro r hr u v took moved
+    have at_ := presented r hr u v took
+    cases h : position r with
+    | none =>
+      rw [h] at at_
+      exact absurd at_ moved
+    | some i =>
+      rw [h] at at_
+      obtain ⟨hi, side⟩ := at_
+      obtain ⟨_, _, _, _, e, _, _, clear⟩ := verified i hi
+      exact ⟨i, rfl, hi, (e.receipted clear).1, side⟩
+  refine ⟨?_, ?_, ?_⟩
   · intro r hr u v took moved
-    rcases presented r hr u v took moved with broken | ⟨c, mem, side⟩
-    · exact .inl broken
-    obtain ⟨i, hi, eq⟩ := List.getElem_of_mem mem
-    obtain ⟨p, I, state, base, e, _, _, clear⟩ := verified i hi
-    refine .inr ⟨c, mem, ?_, side⟩
-    rw [← eq]
-    exact (e.receipted clear).1
+    obtain ⟨i, _, hi, receipt, side⟩ := atPosition r hr u v took moved
+    exact .inr ⟨s.checks[i], List.getElem_mem hi, receipt, side⟩
+  · intro r hr u v took moved
+    obtain ⟨i, at_, hi, receipt, side⟩ := atPosition r hr u v took moved
+    exact ⟨i, at_, hi, receipt.shown side⟩
   · intro i hi
     obtain ⟨_, _, _, _, e, flat, copied, _⟩ := verified i hi
     exact e.account_words (.of_bytes flat copied)
