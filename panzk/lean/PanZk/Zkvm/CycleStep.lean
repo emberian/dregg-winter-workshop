@@ -10,10 +10,10 @@ child carries with the fresh claim of that verification. The Step key of a
 tree registration carries, besides the child verifier, these Lean pieces
 and circuits:
 
-* `Work.template` (`work::step`), one copy: `CycleWork.step_one` states
-  that the child's pinned frame and the statement are related by the
-  registered relation with hash ports, and the statement's digest is the
-  block chain `stepDigest perm` of the child's;
+* `Work.template` (`work::step`) in one or more lanes. `block_field`
+  applies `CycleWork.step_sound` to the child’s pinned frame and the
+  statement. Each lane applies the registered relation and extends the
+  digest. The size counts one Step for the whole block.
 * the gate `CycleCounter.quadStepGate` over the counter segment
   (`cycle_key::build` lowers `quad_step_gate.wprg` row for row):
   `quadStepGate_sound` states the kind is 0 to 3, the digest the child is
@@ -794,13 +794,13 @@ theorem zero_of_bind (g : Geo) (pre slots : List Nat) (hpre : pre.length = 14)
   intro j h1 h2
   exact lad.zeros j (by rw [h18]; exact h1) (by rw [h14]; exact h2)
 
-/-- **`Residual.step` for the registered tree Step key.** Every Step shell
+/-- **A tree Step with any positive number of copies.** Every Step shell
     of `stepped e k p perm sk` is on a tape `t :: b :: past` and exposes the
     child's pinned frame `g`, size `old`, kind `κ` and carry `prev`, the
     fresh point `x` and the proposed answers `w`, `c` with the line-fold
-    equations of `Link`, size `old + 1`, the registered relation with hash
-    ports from `g.state` to `f.state` publishing `f.pub`, the digest
-    `stepDigest perm`, and `pending` of the child under the digest of its
+    equations of `Link`, size `old + 1`, a block of the registered relation
+    with hash ports, extending the digest once per lane and publishing
+    the last lane’s words, and `pending` of the child under the digest of its
     kind at the fresh point, which the rows make a fresh point of the key's
     geometry over the recorded queried coordinates (`fresh_of_bind`).
 
@@ -808,33 +808,34 @@ theorem zero_of_bind (g : Geo) (pre slots : List Nat) (hpre : pre.length = 14)
     tree registration's (`cycle.rs` `Form::hi`, `Form::lo`) after `pre`,
     which `hpre` places in the key's zero coordinates (`Geo.Below`): `[]`
     for a registration of four keys, one selector for one with deferred
-    maps; `hmul`, `hk1`,
+    maps. `hmul`, `hk`,
     `hs0`, `hlen` and `hports` are what `Program::from_bundle`,
-    `Program::new` and the Step key's one copy (`work::step`) check, as in
-    `CycleWork.step_one`; `hg` is the registration's geometry
+    `Program::new` and `Program::repeated` check, as in
+    `CycleWork.step_sound`. `hg` is the registration's geometry
     (`Form::ladders`, `indices`); `hR` says what `R` records gives `e`'s
     child equations at such a point (for the cycle child verifier,
     `CycleUnified.Parts.reads`; for any `e`, `R := fun … q w c => ∀ x,
     Fresh sk.geo q x → e.pending … x w c` satisfies it). -/
-theorem step_field (perm : List UInt64 → List UInt64) {A : Type} (e : Experiment A ι) (k : KeyList ι)
+theorem block_field (perm : List UInt64 → List UInt64) {A : Type} (e : Experiment A ι) (k : KeyList ι)
     {deg : Nat} (p : Play ι deg) (sk : StepKey) (R : Records A) (pre : List ι) (hsel : k.sel = pre ++ treeSel)
     (hpre : sk.geo.Below pre)
-    (hmul : sk.c.mulRows = []) (hk1 : sk.y.copies = 1) (hs0 : 0 < sk.p.stateOut.length)
+    (hmul : sk.c.mulRows = []) (hk : 0 < sk.y.copies) (hs0 : 0 < sk.p.stateOut.length)
     (hlen : sk.p.stateIn.length = sk.p.stateOut.length) (hports : ∀ q ∈ sk.hs, q.output.length ≤ 17)
     (hg : sk.geo.Fits) (hR : Reads sk.geo R e.pending) :
     ∀ tape a f new out, (stepped e k p perm sk R).shell tape (k.digest .step) a f new out →
       ∃ t b past g old κ prev x w c, tape = t :: b :: past ∧
         Link k p past b t κ prev out x w c ∧
         value new = value old + 1 ∧
-        Hashed.Relation (portHash perm) sk.c sk.p sk.hs g.state f.pub f.state ∧
-        stepDigest perm g.digest f.pub f.state = f.digest ∧
+        Block (Hashed.Relation (portHash perm) sk.c sk.p sk.hs) (stepDigest perm) sk.y.copies g f ∧
         (stepped e k p perm sk R).pending past (k.digest κ) a g old prev x w c := by
   intro tape a f new out hsh
   rcases hsh with ⟨-, s, x, past, hH, rfl, rfl, rfl, hcar, htape, hleaf, hfold, hpend⟩ | ⟨hne, -⟩
   case inr => exact absurd rfl hne
   obtain ⟨hW, hL, hP, hX, hG, hFx, hF, hB, hBW, hA, hPub, hHL, -⟩ := hH
-  have rel := step_one perm sk.c sk.p sk.hs sk.y (segsOf [s.work, s.tree, s.main]) x hmul hk1 hs0 hlen hports
+  have lanes := step_sound perm sk.c sk.p sk.hs sk.y (segsOf [s.work, s.tree, s.main]) x hmul hk hs0 hlen hports
     hW hL hP hX
+  have rel := (step_iff (portHash perm) ⟨sk.c, sk.p, sk.hs, sk.y.copies⟩ (stepDigest perm)
+    hlen hk _ _).1 lanes.1
   have bnd := Dsig.Sheetpan.LineSound.bound (ps := sk.bindParams) _ hB.2
   have flg := Dsig.Sheetpan.LineSound.flagged (ps := sk.bindParams) ops ops_zero _ hBW
   have ans := Dsig.Sheetpan.LineSound.answered [sk.static, sk.weight] _ hA
@@ -903,7 +904,29 @@ theorem step_field (perm : List UInt64 → List UInt64) {A : Type} (e : Experime
       (segsOf [s.main, s.counter, s.line]) hB
   exact ⟨s.t, s.b, past, sk.child s, sk.old s, sk.kind s, sk.prev s, s.point, sk.weightOf s, sk.corrOf s, htape,
     ⟨flag, hleaf, s.fresh, s.quotient deg, s.quotient_length deg, fun i => s.C (Line.horner + i), s.C Line.line, rfl, rfl,
-      rows, hfold⟩, size, rel.1, rel.2, hR _ _ _ _ _ _ _ _ _ _ fr hpend⟩
+      rows, hfold⟩, size, rel, hR _ _ _ _ _ _ _ _ _ _ fr hpend⟩
+
+/-- One lane gives the original Step field of the tree induction. -/
+theorem step_field (perm : List UInt64 → List UInt64) {A : Type} (e : Experiment A ι) (k : KeyList ι)
+    {deg : Nat} (p : Play ι deg) (sk : StepKey) (R : Records A) (pre : List ι) (hsel : k.sel = pre ++ treeSel)
+    (hpre : sk.geo.Below pre)
+    (hmul : sk.c.mulRows = []) (hk1 : sk.y.copies = 1) (hs0 : 0 < sk.p.stateOut.length)
+    (hlen : sk.p.stateIn.length = sk.p.stateOut.length) (hports : ∀ q ∈ sk.hs, q.output.length ≤ 17)
+    (hg : sk.geo.Fits) (hR : Reads sk.geo R e.pending) :
+    ∀ tape a f new out, (stepped e k p perm sk R).shell tape (k.digest .step) a f new out →
+      ∃ t b past g old κ prev x w c, tape = t :: b :: past ∧
+        Link k p past b t κ prev out x w c ∧
+        value new = value old + 1 ∧
+        Hashed.Relation (portHash perm) sk.c sk.p sk.hs g.state f.pub f.state ∧
+        stepDigest perm g.digest f.pub f.state = f.digest ∧
+        (stepped e k p perm sk R).pending past (k.digest κ) a g old prev x w c := by
+  intro tape a f new out hsh
+  obtain ⟨t,b,past,g,old,κ,prev,x,w,c,ht,link,n,block,pend⟩ :=
+    block_field perm e k p sk R pre hsel hpre hmul (by omega) hs0 hlen hports hg hR tape a f new out hsh
+  rw [hk1, Block.one] at block
+  exact ⟨t,b,past,g,old,κ,prev,x,w,c,ht,link,n,block.1,block.2,pend⟩
+
+#assert_std_axioms block_field step_field
 
 /-- Shells under any other digest are `e`'s. -/
 theorem withShell_other {A : Type} {e : Experiment A ι} {kd d : Digest}
