@@ -131,8 +131,8 @@ fn resolve(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
 
 pub(super) fn process(id: &Address, a: &mut [AccountView], op: u8, data: &[u8]) -> ProgramResult {
     match op {
-        SEAL => seal(id, a, data),
-        RESOLVE => resolve(id, a, data),
+        crate::sealed::SEAL => seal(id, a, data),
+        crate::sealed::RESOLVE => resolve(id, a, data),
         _ => Err(BAD),
     }
 }
