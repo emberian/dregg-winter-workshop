@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import SolanaLift.Surface.ToSlabExpr
+import Dsig.Tooth
 
 /-!
 # Statements of the circuit are the program's
@@ -50,6 +51,24 @@ theorem Execs.congr {G : GuestMem} {A : Step B} {f g : Env → GuestMem → End}
 
 variable {G : GuestMem} {K : Wit → Prop} {m : SlabLin} {s : St}
 
+/-- A satisfying witness on an active branch rules out both rejection and fuel exhaustion.
+Extract the actual return or continuation from the witness's postcondition. -/
+theorem Execs.good {A : Step B} {f : Env → GuestMem → End} (h : Execs G A f)
+    {σ : Sym B} {o : Out B} (compiled : A m σ s = .ok o) (hi : s.Inv [])
+    (hm : m.Bounded s.next) (hσ : σ.Bounded s.next) {e : Env} {M : GuestMem}
+    (stable : Stable s.next K) (sees : ∀ w, K w → Sees G σ w e M)
+    {w : Wit} (sat : o.2.Sat [] w) (active : m.eval w = ones) (hk : K w) :
+    Good (f e M) := by
+  have post := ((h compiled hi hm hσ).2 e M K stable sees).sound w sat active hk
+  unfold Post at post
+  split at post
+  · exact post.elim
+  · split at post
+    · obtain ⟨M', end_, _⟩ := post
+      exact .inr ⟨M', end_⟩
+    · obtain ⟨e', M', end_, _⟩ := post
+      exact .inl ⟨e', M', end_⟩
+
 /-- An `Execs` gives the state's invariant and its growth: they do not depend on what runs. -/
 theorem Execs.ext {A : Step B} {f : Env → GuestMem → End} (h : Execs G A f) {σ : Sym B} {o : Out B} (e : A m σ s = .ok o) (hi : s.Inv [])
     (hm : m.Bounded s.next) (hσ : σ.Bounded s.next) : Runs (fun _ => False) m s o.2 False fun _ => True :=
@@ -86,6 +105,12 @@ theorem refuseX_execs {f : Env → GuestMem → End} (hf : ∀ e M, ¬ Good (f e
   intro m σ s o h hi hm hσ
   cases h
   exact ⟨trivial, fun e M K _ _ => refuse_runs hi hm (hf e M)⟩
+
+/-- The refusal row used for rejection and exhausted loops has no active witness. -/
+#tooth active_refusal_unsatisfiable : s.Inv [] → m.Bounded s.next → ∀ w : Wit,
+    m.eval w = ones → ¬ (disjoint m (SlabLin.const ones) s).Sat [] w := by
+  intro hi hm w active sat
+  exact (refuse_runs (K := fun _ => True) (Q := fun _ => False) hi hm not_good_more).sound w sat active trivial
 
 theorem setX_execs (F : Flat G) (R : Runtime) (N : Nat) (x : Var) (a : E) : Execs (B := B) G (setX x a) ((S.set x a).eval R N) := by
   intro m σ s o h hi hm hσ
@@ -388,4 +413,5 @@ theorem joinEnv_ext (L : Var → Bool) (hi : s.Inv []) {g t1 t2 : SlabLin} (hg :
   · obtain ⟨h3, h4⟩ := muxEnv_ext L e1 e2 0 hi hg h1 h2
     exact ⟨h3.weaken (fun _ _ h => h) fun w _ q b hb _ => q b hb, h4⟩
 
+#assert_std_axioms Execs.good active_refusal_unsatisfiable
 end SolanaLift.Surface.ToSlab

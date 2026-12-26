@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import SolanaLift.Vault.Walk
+import Dsig.Tooth
 
 /-!
 # Whom a program of statements invokes
@@ -35,6 +36,25 @@ def LaysOut (S : Runtime) : Prop := ∀ {name vs g r g'}, Flat g → S name vs g
 /-- In the run of `s` from `g`, which ends with success, the program `k` is invoked: a runtime that refuses that program alone does not take it to the same end. -/
 def InvokedIn (S : Runtime) (fs : List Stm) (n d : Nat) (s : Stm) (g : GuestMem) (k : List UInt64) : Prop :=
   ∃ g', s.eval S fs n d g = .ok g' ∧ s.eval (S.only (· != k)) fs n d g ≠ .ok g'
+
+/-- A successful invoke of a decoded address witnesses `InvokedIn`. The pointer and
+the argument words come from the same memory in which the runtime was called. -/
+theorem invokedIn_sys {S : Runtime} {args : List E} {g g' : GuestMem} {ix : UInt64}
+    {us k : List UInt64} (args_ok : vals g args = some (ix :: us))
+    (target : calleeOf g ix = some k) (returned : S sysInvoke (ix :: us) g = some (0, g'))
+    (fs : List Stm) (n d : Nat) :
+    InvokedIn S fs (n + 1) d (.sys sysInvoke args) g k := by
+  refine ⟨g', ?_, ?_⟩
+  · simp [Stm.eval, Stm.evalWith, args_ok, returned, Res.of]
+  · simp [Stm.eval, Stm.evalWith, args_ok, Runtime.only, target, Res.of]
+
+/-- Refusing a different program cannot change this call's result. -/
+#tooth invoke_wrong_callee : ∀ {S : Runtime} {args : List E} {g : GuestMem} {ix : UInt64}
+    {us k other : List UInt64}, vals g args = some (ix :: us) → calleeOf g ix = some k →
+    k ≠ other → ∀ fs n d, ¬ InvokedIn S fs (n + 1) d (.sys sysInvoke args) g other := by
+  rintro S args g ix us k other args_ok target ne fs n d ⟨g', ok, refused⟩
+  apply refused
+  simpa [Stm.eval, Stm.evalWith, args_ok, Runtime.only, target, ne] using ok
 
 theorem Runtime.only_some {S : Runtime} {P : List UInt64 → Bool} {name : UInt32} {vs : List UInt64} {g : GuestMem} {x : UInt64 × GuestMem} (h : S.only P name vs g = some x) : S name vs g = some x := by
   unfold Runtime.only at h
@@ -358,5 +378,5 @@ theorem all_only {G : List Nat} (h : (G.all fun f => match fs[f]? with | some b 
   rw [e] at this; exact this
 
 end
-#assert_std_axioms only_same invokes_only all_only
+#assert_std_axioms invokedIn_sys invoke_wrong_callee only_same invokes_only all_only
 end SolanaLift.Vault
