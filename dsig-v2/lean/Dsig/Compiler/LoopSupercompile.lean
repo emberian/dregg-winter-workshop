@@ -9,11 +9,11 @@ nothing. A loop that may stop early loses that: after one test on data every car
 between "stopped" and "went on", and a counter or a power that was a constant is one no longer. Later rounds
 then multiply and look up where a shift or a table entry would do.
 
-`drive` keeps the two cases apart. It follows a loop whose body is one conditional on a carried flag (the
-shape `WordRvsdg.roundW` gives every tail-controlled loop) from a configuration, the carried words that are
-known, and turns a test on data into a conditional whose arms hold the rest of the loop. In the arm that goes
-on the known words stay known; the arm that stopped returns at once. Only the carried words that are read
-later are returned.
+`drive` keeps the two cases apart. It follows a loop whose body starts with a conditional on a carried
+flag, including the shape `WordRvsdg.roundW` gives every tail-controlled loop and Catena's counted
+fold with an index update after the test. Each arm runs the same remaining nodes. Known words stay
+known along that arm, and a round proved to leave the state unchanged returns at once. Only the
+carried words that are read later are returned.
 
 * `drive_eval`: whatever is known and whenever driving stops, the result is the loop, with the same outputs,
   memory, traces and traps.
@@ -907,12 +907,14 @@ theorem Loop.drive_size_bounded (L : Loop) (cfg : List Abs) (hist : List TreeTer
 
 /-! ## The pass -/
 
-/-- A loop whose body is one conditional on a carried word. -/
+/-- A loop whose first node branches on a carried word. The selected arm replaces just that
+node, leaving its output ports and the evaluation of the suffix (including effects) intact. -/
 def Loop.of? (k : Nat) (keep : List Nat) (limit : Nat) : WRegion → Option Loop
-  | .mk tys [.gamma (.inp f) args t e] outs =>
+  | .mk tys (.gamma (.inp f) args t e :: tail) outs =>
     if tys.length = k ∧ f < k ∧ outs.length = k ∧ (∀ i ∈ keep, i < k) then
-      some { k, flag := f, body := .mk tys [.gamma (.inp f) args t e] outs, go := .mk tys [.theta 1 args t] outs,
-             stop := .mk tys [.theta 1 args e] outs, keep, limit }
+      some { k, flag := f, body := .mk tys (.gamma (.inp f) args t e :: tail) outs,
+             go := .mk tys (.theta 1 args t :: tail) outs,
+             stop := .mk tys (.theta 1 args e :: tail) outs, keep, limit }
     else none
   | _ => none
 
@@ -920,7 +922,7 @@ theorem Loop.of?_spec {k : Nat} {keep : List Nat} {limit : Nat} {r : WRegion} {L
     L.WF ∧ L.k = k ∧ L.keep = keep ∧ L.body = r := by
   unfold Loop.of? at h
   split at h
-  · rename_i tys f args t e outs
+  · rename_i tys f args t e tail outs
     split at h
     · rename_i hc
       cases h
@@ -931,12 +933,12 @@ theorem Loop.of?_spec {k : Nat} {keep : List Nat} {limit : Nat} {r : WRegion} {L
         simp only [getWVal, List.getElem?_map, hw, Option.map_some]
       by_cases hb : (ws.getD f 0#64 != 0#64) = true
       · rw [ite_eq_left hb]
-        simp only [eval_mk, nodes_one, evalWNode, g0, iterate_one]
+        simp only [eval_mk, evalWNodes, evalWNode, g0, iterate_one]
         cases args.mapM (getWVal (ws.map .w64) []) with
         | none => rfl
         | some a => simp only [WVal.asWord64, hb, ite_true]
       · rw [ite_eq_right hb]
-        simp only [eval_mk, nodes_one, evalWNode, g0, iterate_one]
+        simp only [eval_mk, evalWNodes, evalWNode, g0, iterate_one]
         cases args.mapM (getWVal (ws.map .w64) []) with
         | none => rfl
         | some a => simp only [WVal.asWord64, hb, Bool.false_eq_true, ite_false]
@@ -1312,7 +1314,10 @@ theorem driveAt_inputs (limit j : Nat) (r : WRegion) : (driveAt limit j r).input
 /-- Drive every loop of a region that is a node of it: the last one returning only what is read (`supercompile`), the
 others as many words as they carry (`driveAt`). -/
 def superAll (limit : Nat) (r : WRegion) : WRegion :=
-  supercompile limit ((List.range (r.nodes.length - 1)).foldl (fun r j => driveAt limit j r) r)
+  let js := r.nodes.dropLast.zipIdx.filterMap fun
+    | (.theta .., j) => some j
+    | _ => none
+  supercompile limit (js.foldl (fun r j => driveAt limit j r) r)
 
 theorem driveAll_eval (limit : Nat) (ws : List Word64) (st : WExecState) (act : Bool) : ∀ (js : List Nat) (r : WRegion),
     (js.foldl (fun r j => driveAt limit j r) r).eval (ws.map .w64) st act = r.eval (ws.map .w64) st act
@@ -1358,37 +1363,48 @@ theorem superAll_statement (limit : Nat) (T : List (List Word64)) (pubIn : List 
   unfold Slab.Statement
   rw [superAll_inputs, superAll_eval]
 
-/-- The circuit has a witness on `pub` exactly when `r` runs on some inputs with the public words `pub`. -/
-theorem compileBest_sat_iff {limit : Nat} {T : List (List Word64)} {pubIn : List Nat} {r : WRegion} {c : SlabCircuit}
-    (h : compileBest limit T pubIn r = some c) (pub : List Word64) :
-    (∃ w, c.Sat pub w) ↔ ∃ ins, Slab.Statement T pubIn r ins pub := by
-  have driven : ∀ {b}, Slab.compileOpt T pubIn (superAll limit r) = some b →
-      ((∃ w, b.Sat pub w) ↔ ∃ ins, Slab.Statement T pubIn r ins pub) := fun hb => by
-    rw [Slab.compileOpt_sat_iff hb]
-    exact exists_congr fun ins => superAll_statement limit T pubIn r ins pub
+/-- Every run on a particular input has a satisfying witness whose first words are exactly
+that input, and any such witness gives the run. This includes private input words. -/
+def Implements (T : List (List Word64)) (pubIn : List Nat) (r : WRegion) (c : SlabCircuit) : Prop :=
+  c.WF ∧ ∀ ins pub, Slab.Statement T pubIn r ins pub ↔
+    ∃ w, (List.range r.inputs.length).map w = ins ∧ c.Sat pub w
+
+theorem compileOpt_implements {T : List (List Word64)} {pubIn : List Nat} {r : WRegion} {c : SlabCircuit}
+    (h : Slab.compileOpt T pubIn r = some c) : Implements T pubIn r c := by
+  refine ⟨Slab.compileOpt_wf h, fun ins pub => ⟨Slab.compileOpt_complete h, ?_⟩⟩
+  rintro ⟨w, rfl, hw⟩
+  exact Slab.compileOpt_sound h hw
+
+theorem compileBest_implements {limit : Nat} {T : List (List Word64)} {pubIn : List Nat} {r : WRegion} {c : SlabCircuit}
+    (h : compileBest limit T pubIn r = some c) : Implements T pubIn r c := by
+  have driven : ∀ {b}, Slab.compileOpt T pubIn (superAll limit r) = some b → Implements T pubIn r b := fun hb => by
+    obtain ⟨wf, hs⟩ := compileOpt_implements hb
+    refine ⟨wf, fun ins pub => ?_⟩
+    simpa only [superAll_statement, superAll_inputs] using hs ins pub
   unfold compileBest at h
   split at h
   · exact driven h
   · rename_i a ha
     split at h
-    · cases h; exact Slab.compileOpt_sat_iff ha pub
+    · cases h; exact compileOpt_implements ha
     · rename_i b hb
       split at h
       · cases h; exact driven hb
-      · cases h; exact Slab.compileOpt_sat_iff ha pub
+      · cases h; exact compileOpt_implements ha
+
+/-- The circuit has a witness on `pub` exactly when `r` runs on some inputs with the public words `pub`. -/
+theorem compileBest_sat_iff {limit : Nat} {T : List (List Word64)} {pubIn : List Nat} {r : WRegion} {c : SlabCircuit}
+    (h : compileBest limit T pubIn r = some c) (pub : List Word64) :
+    (∃ w, c.Sat pub w) ↔ ∃ ins, Slab.Statement T pubIn r ins pub := by
+  have hs := (compileBest_implements h).2
+  refine ⟨fun ⟨w, hw⟩ => ⟨_, (hs _ pub).mpr ⟨w, rfl, hw⟩⟩, ?_⟩
+  rintro ⟨ins, hr⟩
+  obtain ⟨w, _, hw⟩ := (hs ins pub).mp hr
+  exact ⟨w, hw⟩
 
 theorem compileBest_wf {limit : Nat} {T : List (List Word64)} {pubIn : List Nat} {r : WRegion} {c : SlabCircuit}
-    (h : compileBest limit T pubIn r = some c) : c.WF := by
-  unfold compileBest at h
-  split at h
-  · exact Slab.compileOpt_wf h
-  · rename_i a ha
-    split at h
-    · cases h; exact Slab.compileOpt_wf ha
-    · rename_i b hb
-      split at h
-      · cases h; exact Slab.compileOpt_wf hb
-      · cases h; exact Slab.compileOpt_wf ha
+    (h : compileBest limit T pubIn r = some c) : c.WF :=
+  (compileBest_implements h).1
 
 /-- It never has more rows of any kind than the circuit without driving. -/
 theorem compileBest_rows_le {limit : Nat} {T : List (List Word64)} {pubIn : List Nat} {r : WRegion} {a c : SlabCircuit}
@@ -1404,6 +1420,6 @@ theorem compileBest_rows_le {limit : Nat} {T : List (List Word64)} {pubIn : List
     · cases h; exact ⟨Nat.le_refl _, Nat.le_refl _, Nat.le_refl _⟩
 
 #assert_std_axioms absR_sound Loop.drive_eval Loop.drive_size_bounded supercompile_eval driveAt_eval superAll_eval
-  compileBest_sat_iff compileBest_wf compileBest_rows_le
+  Loop.of?_spec compileOpt_implements compileBest_implements compileBest_sat_iff compileBest_wf compileBest_rows_le
 
 end Dsig.Compiler.WRegion.Loop

@@ -8,7 +8,9 @@ import Dsig.Hypergraph.DcborFast
 import Dsig.Compiler.Coeffects
 import Dsig.Compiler.WRegion
 import Dsig.Compiler.CatenaLower
-import Dsig.Compiler.WRegionSlab
+import Dsig.Compiler.LoopSupercompile
+import Dsig.Compiler.SlabRunArray
+import Dsig.Tooth
 import Dsig.Emit.NfaSpec
 import Dsig.Emit.DatalogDescriptor
 import Dsig.Emit.FarkasSpec
@@ -1019,6 +1021,232 @@ private def cmdLowerCatenaWRegion (store : Std.HashMap Nat CatenaProg) (req : Cb
     ])
   | .error e => throw e.encodeMsg
 
+namespace CatenaSlab
+
+open Dsig.Compiler.SlabCircuit Dsig.Compiler.SlabCall
+
+/-- A flag can be unknown on both successor paths. Bound speculative expansion on untrusted
+requests to at most 2⁸ paths per loop. Only the top-level loops visited by `superAll` count. -/
+def eligible (r : WRegion) : Bool := Id.run do
+  let mut found := false
+  for node in r.nodes do
+    if let .theta trip args body := node then
+      if (Loop.Loop.of? args.length [] 8 body).isSome then
+        if trip > 8 then return false
+        found := true
+  return found
+
+def checked (r : WRegion) (c : SlabCircuit) : Option (SlabCircuit × List Def) :=
+  let circuit : Circuit := ⟨c, []⟩
+  let ins := List.range r.inputs.length
+  let order := circuit.schedule ins
+  if circuit.runOkFast (fun _ => none) ins order then some (c, order) else none
+
+/-- The original compiler and schedule check. Its two errors are part of the command protocol. -/
+def ordinary (pub : List Nat) (r : WRegion) : Except String (SlabCircuit × List Def) :=
+  match Slab.compile [] pub r with
+  | none => .error "a node without a circuit, or a public input out of range"
+  | some a =>
+    match checked r a with
+    | none => .error "a word no row defines"
+    | some p => .ok p
+
+/-- The generic selector can swap equal-cost circuits. For Catena, require at least
+one strict gain and no increase in any kind of row or in witness words. -/
+abbrev Improves (b a : SlabCircuit) : Prop :=
+  b.andRows.length ≤ a.andRows.length ∧ b.mulRows.length ≤ a.mulRows.length ∧
+  b.shoutReads.length ≤ a.shoutReads.length ∧ b.numWords ≤ a.numWords ∧
+  (b.andRows.length < a.andRows.length ∨ b.mulRows.length < a.mulRows.length ∨
+    b.shoutReads.length < a.shoutReads.length ∨ b.numWords < a.numWords)
+
+def scheduleBetter (r : WRegion) (a : SlabCircuit) (candidate : Option SlabCircuit) :=
+  candidate.bind fun c => if Improves c a then checked r c else none
+
+/-- Validate the ordinary plan first. Only a strict improvement with its own checked
+schedule may replace it. A failed candidate reuses both the original circuit and order. -/
+def select (pub : List Nat) (r : WRegion) (candidate : Unit → Option SlabCircuit) :
+    Except String (SlabCircuit × List Def) :=
+  match ordinary pub (Opt.optimize r) with
+  | .error e => .error e
+  | .ok p =>
+    let better := if eligible r then scheduleBetter r p.1 (candidate ()) else none
+    .ok (better.getD p)
+
+def plan (pub : List Nat) (r : WRegion) :=
+  select pub r fun _ => Loop.compileBest 8 [] pub r
+
+/-- The ordinary plan has already been compiled and scheduled. Compute only the missing
+candidate. `plan_eq_fast` justifies this even when `compileBest` would return the baseline. -/
+def planFast (pub : List Nat) (r : WRegion) :=
+  select pub r fun _ => Slab.compileOpt [] pub (Loop.superAll 8 r)
+
+theorem plan_error (pub : List Nat) (r : WRegion) (e : String) :
+    plan pub r = .error e ↔ ordinary pub (Opt.optimize r) = .error e := by
+  unfold plan select
+  cases ordinary pub (Opt.optimize r) <;> simp
+
+private theorem checked_spec {r : WRegion} {a c : SlabCircuit} {ds : List Def}
+    (h : checked r a = some (c, ds)) :
+    c = a ∧ (Circuit.mk c []).runOk (fun _ => none) (List.range r.inputs.length) ds = true := by
+  unfold checked at h
+  dsimp only at h
+  split at h
+  · rename_i hok
+    cases h
+    exact ⟨rfl, Circuit.runOk_of_fast hok⟩
+  · cases h
+
+private theorem ordinary_spec {pub : List Nat} {r : WRegion} {a : SlabCircuit} {order : List Def}
+    (h : ordinary pub (Opt.optimize r) = .ok (a, order)) :
+    Slab.compileOpt [] pub r = some a ∧
+    (Circuit.mk a []).runOk (fun _ => none) (List.range r.inputs.length) order = true := by
+  unfold ordinary at h
+  split at h
+  · cases h
+  · rename_i c hc
+    split at h
+    · cases h
+    · rename_i p hp
+      cases h
+      obtain ⟨rfl, hok⟩ := checked_spec hp
+      rw [Slab.optimize_inputs] at hok
+      exact ⟨hc, hok⟩
+
+private theorem scheduleBetter_best {pub : List Nat} {r : WRegion} {a : SlabCircuit}
+    (ha : Slab.compileOpt [] pub r = some a) :
+    scheduleBetter r a (Loop.compileBest 8 [] pub r) =
+    scheduleBetter r a (Slab.compileOpt [] pub (Loop.superAll 8 r)) := by
+  have tie : ¬ Improves a a := by simp [Improves]
+  simp only [Loop.compileBest, ha]
+  cases Slab.compileOpt [] pub (Loop.superAll 8 r) with
+  | none => simp [scheduleBetter, tie]
+  | some b =>
+    by_cases le : b.andRows.length ≤ a.andRows.length ∧ b.mulRows.length ≤ a.mulRows.length ∧
+        b.shoutReads.length ≤ a.shoutReads.length
+    · simp [le]
+    · have bad : ¬ Improves b a := fun h => le ⟨h.1, h.2.1, h.2.2.1⟩
+      simp only [le, ↓reduceIte, scheduleBetter, Option.bind_some, tie, bad]
+
+@[csimp] theorem plan_eq_fast : plan = planFast := by
+  funext pub r
+  unfold plan planFast select
+  cases h : ordinary pub (Opt.optimize r) with
+  | error _ => rfl
+  | ok p =>
+    obtain ⟨a, order⟩ := p
+    dsimp only
+    rw [scheduleBetter_best (ordinary_spec h).1]
+
+/-- Every successful selection has a successful ordinary plan. It either retains that exact
+circuit and order, or uses the result of `compileBest` with a strict gain. -/
+theorem plan_spec {pub : List Nat} {r : WRegion} {c : SlabCircuit} {ds : List Def}
+    (h : plan pub r = .ok (c, ds)) :
+    Loop.Implements [] pub r c ∧
+    (Circuit.mk c []).runOk (fun _ => none) (List.range r.inputs.length) ds = true ∧
+    ∃ a order, ordinary pub (Opt.optimize r) = .ok (a, order) ∧
+      ((c = a ∧ ds = order) ∨ (Loop.compileBest 8 [] pub r = some c ∧ Improves c a)) := by
+  unfold plan select at h
+  split at h
+  · cases h
+  · rename_i p hp
+    obtain ⟨a, order⟩ := p
+    obtain ⟨ha, hok⟩ := ordinary_spec hp
+    dsimp only at h
+    generalize hb : (if eligible r then scheduleBetter r a (Loop.compileBest 8 [] pub r)
+      else none) = chosen at h
+    cases chosen with
+    | none =>
+      simp only [Option.getD_none, Except.ok.injEq, Prod.mk.injEq] at h
+      obtain ⟨rfl, rfl⟩ := h
+      exact ⟨Loop.compileOpt_implements ha, hok, a, order, hp, .inl ⟨rfl, rfl⟩⟩
+    | some p =>
+      simp only [Option.getD_some, Except.ok.injEq] at h
+      subst p
+      split at hb
+      · unfold scheduleBetter at hb
+        obtain ⟨b, hbest, hd⟩ := Option.bind_eq_some_iff.mp hb
+        split at hd
+        · rename_i gain
+          obtain ⟨rfl, horder⟩ := checked_spec hd
+          exact ⟨Loop.compileBest_implements hbest, horder, a, order, hp, .inr ⟨hbest, gain⟩⟩
+        · cases hd
+      · cases hb
+
+/-- Running the selected definitions from the original inputs computes precisely the
+published words of every successful region execution, in order. -/
+theorem plan_outputs {pub : List Nat} {r : WRegion} {c : SlabCircuit} {ds : List Def}
+    (h : plan pub r = .ok (c, ds)) (start : Nat → Word64) (io : List Word64)
+    (hr : Slab.Statement [] pub r ((List.range r.inputs.length).map start) io) :
+    c.pubIoWords.map ((Circuit.mk c []).run (fun _ => none) ds start) = io := by
+  obtain ⟨⟨wf, hs⟩, hok, _⟩ := plan_spec h
+  obtain ⟨w, hw, sat⟩ := (hs _ io).mp hr
+  have hfn : FnOk (Circuit.mk c []) (fun _ => none) := by
+    intro k b f _ hf
+    cases hf
+  have agree := (Circuit.mk c []).run_eq _ hfn _ ds hok io w start
+    ⟨sat, fun _ hmem => nomatch hmem⟩ (List.map_inj_left.mp hw.symm)
+  rw [((Dsig.Compiler.SlabGadgets.sat_iff_pubIo c io w).mp sat).1]
+  exact List.map_congr_left fun i hi => agree i (wf.1 i hi)
+
+/-- Altering the published list cannot be repaired with a different witness while
+holding the input words fixed, even when none of those words is public. -/
+#tooth plan_rejects_changed_io :
+    ∀ {pub : List Nat} {r : WRegion} {c : SlabCircuit} {ds : List Def} (start : Nat → Word64)
+      (io changed : List Word64), plan pub r = .ok (c, ds) →
+      Slab.Statement [] pub r ((List.range r.inputs.length).map start) io → changed ≠ io →
+      ¬ ∃ w, (List.range r.inputs.length).map w = (List.range r.inputs.length).map start ∧ c.Sat changed w := by
+  intro pub r c ds start io changed h hr hne hw
+  have hr' := ((plan_spec h).1.2 _ changed).mpr hw
+  exact hne ((plan_outputs h start changed hr').symm.trans (plan_outputs h start io hr))
+
+/-- The ordinary command reports the arity after optimization. Output renaming can fail,
+in which case the optimizer retains the input region, or it renames one port per output. -/
+theorem optimize_outputs_length (r : WRegion) : (Opt.optimize r).outputs.length = r.outputs.length := by
+  have len (f : WPort → Option WPort) (xs ys : List WPort) (h : xs.mapM f = some ys) :
+      ys.length = xs.length := by
+    induction xs generalizing ys with
+    | nil => simp at h; subst ys; rfl
+    | cons x xs ih =>
+      simp only [List.mapM_cons, Option.bind_eq_bind, Option.pure_def,
+        Option.bind_eq_some_iff, Option.some.injEq] at h
+      obtain ⟨_, _, zs, hz, rfl⟩ := h
+      exact congrArg Nat.succ (ih zs hz)
+  have step (d : Bool) (u : WRegion) : (Opt.region d u).outputs.length = u.outputs.length := by
+    cases u
+    unfold Opt.region
+    dsimp only
+    split
+    · rfl
+    · split
+      · rfl
+      · rename_i _ h
+        exact len _ _ _ h
+  rw [Opt.optimize, step, step]
+
+def response (r : WRegion) (c : SlabCircuit) (ds : List Def) : Cbor :=
+  let ins := List.range r.inputs.length
+  .array [.bytes (encodeSlabCircuitSlbc c).toList,
+    .bytes (encodeRun (Circuit.mk c []) (ins.map fun i => (i, i)) ds).toList,
+    .uint r.inputs.length, .uint r.outputs.length, .uint c.numWords, .uint c.andRows.length, .uint c.mulRows.length]
+
+/-- All response bytes, including the run order and metadata, agree with ordinary lowering
+unless the selected circuit strictly improves the original. -/
+theorem plan_bytes {pub : List Nat} {r : WRegion} {c : SlabCircuit} {ds : List Def}
+    (h : plan pub r = .ok (c, ds)) :
+    ∃ a order, ordinary pub (Opt.optimize r) = .ok (a, order) ∧
+      (encFast (response r c ds) = encFast (response (Opt.optimize r) a order) ∨ Improves c a) := by
+  obtain ⟨a, order, ha, hc⟩ := (plan_spec h).2.2
+  refine ⟨a, order, ha, ?_⟩
+  rcases hc with ⟨rfl, rfl⟩ | ⟨_, gain⟩
+  · left
+    unfold response
+    rw [Slab.optimize_inputs, optimize_outputs_length]
+  · exact .inr gain
+
+#assert_std_axioms plan_eq_fast plan_error plan_spec plan_outputs plan_rejects_changed_io optimize_outputs_length plan_bytes
+
+end CatenaSlab
+
 /-- The kernel as a slab circuit whose public words are the inputs at `public_inputs`, then the outputs, with the
 order in which a prover computes its words from the inputs (`SLRN`). -/
 private def cmdLowerCatenaSlab (store : Std.HashMap Nat CatenaProg) (req : Cbor) : Except String Cbor := do
@@ -1027,18 +1255,83 @@ private def cmdLowerCatenaSlab (store : Std.HashMap Nat CatenaProg) (req : Cbor)
   let prog ← resolveProg store progC
   let some defName := cborTextToString defBs | throw "GRAPH|invalid def UTF-8"
   let some pub := decodeUints pubC | throw "GRAPH|lower-catena-slab: invalid public inputs"
-  match lowerCatenaProgToWRegion prog defName false with
+  match lowerCatenaProgRaw prog defName false with
   | .error e => throw e.encodeMsg
   | .ok wr =>
-    let some c := Dsig.Compiler.WRegion.Slab.compile [] pub wr
-      | throw s!"UNSUPPORTED|{defName}|a node without a circuit, or a public input out of range"
-    let circuit : Dsig.Compiler.SlabCall.Circuit := ⟨c, []⟩
-    let ins := List.range wr.inputs.length
-    let order := circuit.schedule ins
-    if !circuit.runOkFast (fun _ => none) ins order then throw s!"UNSUPPORTED|{defName}|a word no row defines"
-    pure (.array [.bytes (Dsig.Compiler.SlabCircuit.encodeSlabCircuitSlbc c).toList,
-      .bytes (Dsig.Compiler.SlabCall.encodeRun circuit (ins.map fun i => (i, i)) order).toList,
-      .uint wr.inputs.length, .uint wr.outputs.length, .uint c.numWords, .uint c.andRows.length, .uint c.mulRows.length])
+    let (c, order) ← (CatenaSlab.plan pub wr).mapError (fun msg => s!"UNSUPPORTED|{defName}|{msg}")
+    pure (CatenaSlab.response wr c order)
+
+namespace CatenaSlab
+
+open Dsig.Compiler.SlabCircuit Dsig.Compiler.SlabCall
+
+/- A Catena fold carrying a flag and a sum. When enabled it adds the loop index on every
+round. This goes through the graph walker, including the counter update after the gamma. -/
+private def gatedSum (tripHex : String) : CatenaProg :=
+  let u := CatenaObj.node "val" 0 [.node "u64" 0 []]
+  let b := CatenaObj.node "val" 0 [.node "bool" 0 []]
+  let fn := fun args => CatenaObj.node "->" 0 [.node "*" 0 args, .node "*" 0 [b, u]]
+  let yes : CatenaTerm := ⟨"yes", [u, u, b, u],
+    [⟨"bool.t", [], [1], [], [2]⟩, ⟨"stdlib.numeric.+", [1,1], [1], [0,1], [3]⟩], [0,1], [2,3], true⟩
+  let no : CatenaTerm := ⟨"no", [u, u, b], [⟨"bool.f", [], [1], [], [2]⟩], [0,1], [2,1], true⟩
+  let step : CatenaTerm := ⟨"step", [u, b, u, fn [u,u], fn [u,u], b, u],
+    [⟨"name.yes", [], [1], [], [3]⟩, ⟨"name.no", [], [1], [], [4]⟩,
+     ⟨"core.if", [1,2,0,1,0,1,0], [2], [1,0,2,3,4], [5,6]⟩], [0,1,2], [5,6], true⟩
+  let entry : CatenaTerm := ⟨"sum", [b, u, u, fn [u,b,u], b, u],
+    [⟨"const.u64.0x000000000000000" ++ tripHex, [], [1], [], [2]⟩, ⟨"name.step", [], [1], [], [3]⟩,
+     ⟨"core.fold.bounded_u64", [1,2,0,1,0], [2], [2,0,1,3], [4,5]⟩], [0,1], [4,5], true⟩
+  ⟨[entry, step, yes, no].map (fun t => (t.name, t)), ["sum"]⟩
+
+#guard Id.run do
+  let .ok r := lowerCatenaProgRaw (gatedSum "8") "sum" false | return false
+  let some a := Slab.compileOpt [] [0, 1] r | return false
+  let .ok (c, ds) := plan [0, 1] r | return false
+  let run := fun flag x =>
+    let w := (Circuit.mk c []).runArray (fun _ => none) ds [flag, x]
+    c.pubIoWords.map (w.getD · 0#64)
+  return eligible r && c.numWords < a.numWords && c.andRows.length < a.andRows.length &&
+    run 0#64 11#64 == [0#64, 11#64, 0#64, 11#64] &&
+    run 1#64 11#64 == [1#64, 11#64, 1#64, 39#64] &&
+    run 9#64 0xFFFFFFFFFFFFFFFF#64 == [9#64, 0xFFFFFFFFFFFFFFFF#64, 1#64, 27#64]
+
+/-- Compare both byte strings and the returned dimensions with a directly compiled circuit. -/
+private def matchesCommand (prog : CatenaProg) (expected : SlabCircuit) : Bool := Id.run do
+  let table : Std.HashMap Nat CatenaProg := ({} : Std.HashMap Nat CatenaProg).insert 1 prog
+  let req : Cbor := .array [.uint 1, text "sum", .array [.uint 0, .uint 1]]
+  let .ok got := cmdLowerCatenaSlab table req | return false
+  let circuit := Circuit.mk expected []
+  let order := circuit.schedule [0, 1]
+  return circuit.runOkFast (fun _ => none) [0, 1] order &&
+    encFast got == encFast (.array [
+      .bytes (encodeSlabCircuitSlbc expected).toList,
+      .bytes (encodeRun circuit [(0, 0), (1, 1)] order).toList,
+      .uint 2, .uint 2, .uint expected.numWords, .uint expected.andRows.length, .uint expected.mulRows.length])
+
+-- At nine rounds the speculation budget is exceeded. Both SLBC and SLRN must be the
+-- original compiler's bytes. At eight rounds both must be the driven compiler's bytes.
+#guard Id.run do
+  let long := gatedSum "9"
+  let .ok old := lowerCatenaProgToWRegion long "sum" false | return false
+  let some baseline := Slab.compile [] [0, 1] old | return false
+  let short := gatedSum "8"
+  let .ok raw := lowerCatenaProgRaw short "sum" false | return false
+  let some driven := Slab.compileOpt [] [0, 1] (Loop.superAll 8 raw) | return false
+  return matchesCommand long baseline && matchesCommand short driven
+
+-- The nested read needs an absent table, but can only run if the flag is both zero and
+-- nonzero. Driving discovers this. Even a runnable candidate must leave the refusal intact.
+#guard Id.run do
+  let read : WRegion := .mk [.word64] [.shoutRead 0 (.inp 0) (.inp 0)] [.out 0 0]
+  let idArm : WRegion := .mk [.word64] [] [.inp 0]
+  let stop : WRegion := .mk [.word64] [.gamma (.inp 0) [.inp 0] read idArm] [.out 0 0]
+  let body : WRegion := .mk [.word64] [.gamma (.inp 0) [.inp 0] idArm stop] [.out 0 0]
+  let r : WRegion := .mk [.word64] [.theta 2 [.inp 0] body] [.out 0 0]
+  let some c := Loop.compileBest 8 [] [] r | return false
+  let .error e := plan [] r | return false
+  return eligible r && (checked r c).isSome &&
+    e == "a node without a circuit, or a public input out of range"
+
+end CatenaSlab
 
 /-- One memory cell, `[address, value]`. -/
 private def decodeCell : Cbor → Option (Nat × Nat)

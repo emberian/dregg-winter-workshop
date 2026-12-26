@@ -2704,15 +2704,20 @@ private def Kernel.withGrain (k : Kernel) : CM Kernel := do
   let (_, grain) ← (k.run sizeBackend (List.replicate k.words ())).run 8
   pure { k with ctx := { k.ctx with grain } }
 
-/-- The `WRegion` of the compiled definition `defName`, simplified by `Opt.optimize`. With
+/-- The `WRegion` before simplification, for backends which optimize each candidate themselves. With
 `allowRamDeref`, `unsafe.launch`, `global_read` and `global_write` are lowered, reads and writes to
 `ramLoad` and `ramStore`; without it they are refused. -/
-def lowerCatenaProgToWRegion (prog : CatenaProg) (defName : String)
+def lowerCatenaProgRaw (prog : CatenaProg) (defName : String)
     (allowRamDeref : Bool := true) : CM WRegion := do
   let k ← lookupKernel prog defName
   let k ← if allowRamDeref then k.withGrain else pure k
   let (reg, _) ← (wbRegion k.words (k.run (wregionBackend allowRamDeref) ((List.range k.words).map .inp))).run' {}
-  pure (Opt.optimize reg)
+  pure reg
+
+/-- The compiled definition after word-level optimization. -/
+def lowerCatenaProgToWRegion (prog : CatenaProg) (defName : String)
+    (allowRamDeref : Bool := true) : CM WRegion :=
+  (lowerCatenaProgRaw prog defName allowRamDeref).map Opt.optimize
 
 /-- The `Weld.Region` of the compiled definition `defName`, which must not touch memory. -/
 def lowerCatenaProgToWeldRegion (prog : CatenaProg) (defName : String) : CM Region := do
