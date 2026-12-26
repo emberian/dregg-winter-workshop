@@ -645,7 +645,8 @@ private def bytesArg (k : Nat) (pv lv : Nat) (maxLen : Nat) : EvmStmt := seqList
   sw pv (eAdd (ld vT4) (pushNat 36)),
   need (eLe (eAdd (ld pv) (ld lv)) eCalldataSize)]
 
-/-- Return `n` words from `base`. -/
+/-- Return `n` contiguous words in place. The fixed-size results already occupy
+their ABI layout, so they need no copy or memory expansion to `mOUT`. -/
 private def retWords (base n : Nat) : EvmStmt :=
   seqList [pushNat (32 * n), pushNat base, .halt .returnOp]
 
@@ -695,8 +696,7 @@ private def hKeccakP12 : EvmStmt := seqList [
     sw vT0 (cd (eAdd (pushNat 4) (eShl (ld vT1) (pushNat 5)))),
     need (lt64 (ld vT0)), swI mST (ld vT1) (ld vT0), inc vT1]),
   .callFn fnPermute,
-  mcopy (pushNat mOUT) (pushNat mST) (pushNat 800),
-  retWords mOUT 25]
+  retWords mST 25]
 
 private def hDuplexRun : EvmStmt := seqList [
   need (eGe eCalldataSize (pushNat 68)),
@@ -744,14 +744,14 @@ private def hGf64Mul : EvmStmt := seqList [
   need (lt64 (ld vCA)), need (lt64 (ld vCB)),
   .callFn fnInit, .callFn fnClmul2,
   sw vRX (eAnd (ld vCR) (pushNat m128)), .callFn fnRed,
-  sw mOUT (ld vRY), retWords mOUT 1]
+  retWords vRY 1]
 
 private def hExtMul : EvmStmt := seqList (
   [need (eGe eCalldataSize (pushNat (4 + 320)))] ++
   ((List.range 5).flatMap fun i => [
     sw (mEA + 32 * i) (cd (pushNat (4 + 32 * i))), need (lt64 (ld (mEA + 32 * i))),
     sw (mEB + 32 * i) (cd (pushNat (164 + 32 * i))), need (lt64 (ld (mEB + 32 * i)))]) ++
-  [.callFn fnInit, .callFn fnExtMul, mcopy (pushNat mOUT) (pushNat mER) (pushNat 160), retWords mOUT 5])
+  [.callFn fnInit, .callFn fnExtMul, retWords mER 5])
 
 /-- `binHashLeaf(uint256 tree, uint256 index, bytes leaf) -> bytes32`. -/
 def hKLeaf : EvmStmt := seqList [
@@ -816,8 +816,7 @@ private def hRoundChain : EvmStmt := seqList [
   .callFn fnInit,
   sw vLDOFF (ld vP0),
   .callFn fnRoundChain,
-  mcopy (pushNat mOUT) (pushNat mCLAIM) (pushNat 160),
-  retWords mOUT 5]
+  retWords mCLAIM 5]
 
 private def nonPayable (h : EvmStmt) : EvmStmt :=
   seqList [need (eIsZero eCallvalue), h]
