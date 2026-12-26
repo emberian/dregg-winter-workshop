@@ -1,9 +1,9 @@
 //! `CallAuth`, `Clause`, `Outcome`, `CallRecord` and the admission `callClause`.
 
-use dregg_authmesh::{AuthGrant, DischargeToken};
+use dregg_authmesh::{AuthGrant, DischargeToken, Target};
 use dregg_authmesh::word::{SpendClause, SpendWords, spend_clause};
 
-use crate::capability::{Capability, HoleView};
+use crate::capability::{Capability, HoleView, PreparedCapability};
 use crate::keccak;
 use crate::wire::{framed, le8};
 
@@ -226,9 +226,9 @@ fn args_clause(cap: &Capability, args: &[(Vec<u8>, HoleView)]) -> Result<(), Cla
 /// `dischargesOk`: every caveat of the grant is discharged for the agent on the capability by a
 /// presented token bound to no call, every token is live at the call's era, and no two share a
 /// one-shot key.
-fn discharges_ok(a: &CallAuth, cap: &Capability) -> bool {
+fn discharges_ok(a: &CallAuth, object: Target) -> bool {
     let fresh = a.discharges.iter().enumerate().all(|(i, d)| a.discharges[..i].iter().all(|e| e.key() != d.key()));
-    a.grant.discharged(a.agent, cap.object(), None, &a.discharges) && a.discharges.iter().all(|d| a.era <= d.expiry_era) && fresh
+    a.grant.discharged(a.agent, object, None, &a.discharges) && a.discharges.iter().all(|d| a.era <= d.expiry_era) && fresh
 }
 
 /// **`callClause`**: `Ok` admits the call `a` on `cap`; otherwise the first clause that does not
@@ -236,7 +236,19 @@ fn discharges_ok(a: &CallAuth, cap: &Capability) -> bool {
 /// `callClause_some_fails`). The spend clauses are the linked `spendClause64`
 /// (`spendClause64_code`).
 pub fn call_clause(cap: &Capability, a: &CallAuth) -> Result<(), Clause> {
-    if a.capability != cap.digest() {
+    let (digest, object) = cap.identity();
+    decide(cap, digest, object, a)
+}
+
+impl PreparedCapability {
+    /// The same first refusal as [`call_clause`], using the registered identity.
+    pub fn call_clause(&self, a: &CallAuth) -> Result<(), Clause> {
+        decide(self.capability(), self.digest(), self.object(), a)
+    }
+}
+
+fn decide(cap: &Capability, digest: [u8; 32], object: Target, a: &CallAuth) -> Result<(), Clause> {
+    if a.capability != digest {
         return Err(Clause::Capability);
     }
     if a.grant.holder != a.agent || a.grant.root != a.root {
@@ -244,13 +256,13 @@ pub fn call_clause(cap: &Capability, a: &CallAuth) -> Result<(), Clause> {
     }
     let bit = cap.op().ok_or(Clause::Operation)?;
     let words = SpendWords { scope: a.grant.scope, ops_mask: a.grant.ops_mask, cap: a.grant.cap, expiry_era: a.grant.expiry_era };
-    spend_clause(&words, a.era, cap.object(), bit as u64, a.spent, cap.price).map_err(|c| match c {
+    spend_clause(&words, a.era, object, bit as u64, a.spent, cap.price).map_err(|c| match c {
         SpendClause::Expired => Clause::Expired,
         SpendClause::Scope => Clause::Scope,
         SpendClause::Operation => Clause::Operation,
         SpendClause::Budget => Clause::Budget,
     })?;
-    if !discharges_ok(a, cap) {
+    if !discharges_ok(a, object) {
         return Err(Clause::Caveat);
     }
     args_clause(cap, &a.args)

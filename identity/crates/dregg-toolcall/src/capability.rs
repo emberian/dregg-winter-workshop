@@ -95,6 +95,33 @@ pub struct Capability {
     pub price: u64,
 }
 
+/// A registered call shape and the identity computed from it. Owning the shape
+/// and lending it read-only keeps the cached fields tied to the rendered request.
+pub struct PreparedCapability {
+    capability: Capability,
+    digest: [u8; 32],
+    object: Target,
+}
+
+impl PreparedCapability {
+    pub fn new(capability: Capability) -> Self {
+        let (digest, object) = capability.identity();
+        Self { capability, digest, object }
+    }
+
+    pub fn capability(&self) -> &Capability {
+        &self.capability
+    }
+
+    pub fn digest(&self) -> [u8; 32] {
+        self.digest
+    }
+
+    pub fn object(&self) -> Target {
+        self.object
+    }
+}
+
 impl Capability {
     /// `Capability.bytes`.
     pub fn bytes(&self) -> Vec<u8> {
@@ -218,7 +245,13 @@ impl Capability {
     /// `Capability.objectOf`: the Authmesh object of the capability, its host's bushel and its
     /// name.
     pub fn object(&self) -> Target {
-        Target::new(Self::host_bushel(&self.server), self.name())
+        self.identity().1
+    }
+
+    pub(crate) fn identity(&self) -> ([u8; 32], Target) {
+        let digest = self.digest();
+        let name = ObjectName::from_bytes(&digest).expect("32 of 50 bytes");
+        (digest, Target::new(Self::host_bushel(&self.server), name))
     }
 
     /// `Capability.op`: the operation bit of the method.

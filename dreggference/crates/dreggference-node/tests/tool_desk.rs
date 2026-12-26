@@ -19,7 +19,7 @@ use dregg_authmesh::{
 };
 use dregg_toolcall::{Capability, Clause, HoleView, Outcome, SlotFill, presentation_action};
 use dreggference_node::tool_desk::witness::{Evidence, Pins, PqtlsnWitness, Rejected, StandIn, verify_call};
-use dreggference_node::tool_desk::{Owner, Presented, ToolAnswer, ToolDesk, ToolRequest, ToolRow};
+use dreggference_node::tool_desk::{DeskError, Owner, Presented, ToolAnswer, ToolDesk, ToolRequest, ToolRow};
 use dsig_mldsa::{MlDsaLevel, MlDsaSigningKey, ml_dsa_keygen_from_seed, ml_dsa_sign_deterministic};
 
 /// The notes account's API key, which only the desk holds.
@@ -112,9 +112,21 @@ fn a_tool_call_inside_its_grant_is_witnessed_and_outside_it_is_refused_by_clause
     let seats = witness.seat_pins();
     let mut desk = ToolDesk::new(HOST, Box::new(witness));
     let owner_pin = PrincipalGenesis::of_key(&owner.pk).pin();
+    let row = |cap: &Capability, secret: &str| ToolRow {
+        capability: cap.clone(),
+        credential: format!("Bearer {secret}").into_bytes().into(),
+        pinned: BTreeMap::new(),
+        owner: Owner::Principal(owner_pin),
+    };
     for (cap, secret) in [(&notes, SECRET), (&mail, "re_mail_secret_000")] {
-        desk.register(ToolRow { capability: cap.clone(), credential: format!("Bearer {secret}").into_bytes().into(), pinned: BTreeMap::new(), owner: Owner::Principal(owner_pin) }).unwrap();
+        assert_eq!(desk.register(row(cap, secret)).unwrap(), cap.digest());
     }
+    // A duplicate must leave the original credential intact. Changing the
+    // price names a different object even though the host and method match.
+    assert!(matches!(desk.register(row(&notes, "replacement")), Err(DeskError::Capability("another capability has its object"))));
+    let mut repriced = notes.clone();
+    repriced.price += 1;
+    assert_eq!(desk.register(row(&repriced, "other")).unwrap(), repriced.digest());
 
     // The owner narrows its own grant to POST on the notes host, 12 units, one hour.
     let t = now();

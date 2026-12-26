@@ -39,7 +39,7 @@ pub mod shapes;
 mod wire;
 
 pub use episode::{Episode, Intent, PlannedCall, Source, ToolPlan, token_text};
-pub use capability::{Capability, HeaderValue, HoleView, Piece, ResponseForm, methods, method_bit};
+pub use capability::{Capability, HeaderValue, HoleView, Piece, PreparedCapability, ResponseForm, methods, method_bit};
 pub use record::{CallAuth, CallRecord, Clause, Outcome, call_clause, presentation_action, witnessed_context};
 pub use request::{Filled, RenderError, RunLengths, SlotFill, TemplateMismatch, check_template, esc, layout_blocks, render};
 pub use wire::WireError;

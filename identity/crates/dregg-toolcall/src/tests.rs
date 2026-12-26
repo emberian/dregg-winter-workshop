@@ -161,11 +161,15 @@ fn a_discharged_caveat_is_leans() {
     a.grant.caveats = vec![ThirdPartyCaveat { verifier: 11, caveat_id: 12 }];
     a.discharges = vec![token];
     assert_eq!(hex(&a.digest()), "03db0c1832ee9b5bc80dbfd26d7959bb3d10c658637928c815fe78037af45077");
+    let registered = PreparedCapability::new(cap.clone());
+    assert_eq!(registered.call_clause(&a), Ok(()));
     assert_eq!(call_clause(&cap, &a), Ok(()));
     let with = |ds: Vec<DischargeToken>| {
         let mut b = a.clone();
         b.discharges = ds;
-        call_clause(&cap, &b)
+        let result = registered.call_clause(&b);
+        assert_eq!(result, call_clause(&cap, &b));
+        result
     };
     assert_eq!(with(vec![]), Err(Clause::Caveat));
     assert_eq!(with(vec![token, token]), Err(Clause::Caveat));
@@ -177,11 +181,18 @@ fn a_discharged_caveat_is_leans() {
 fn each_clause_is_named() {
     let cap = notes();
     let ok = auth(&cap);
+    let registered = PreparedCapability::new(cap.clone());
+    assert_eq!(registered.digest(), cap.digest());
+    assert_eq!(registered.object(), cap.object());
+    assert_eq!(registered.capability(), &cap);
+    assert_eq!(registered.call_clause(&ok), Ok(()));
     assert_eq!(call_clause(&cap, &ok), Ok(()));
     let with = |f: &dyn Fn(&mut CallAuth)| {
         let mut a = ok.clone();
         f(&mut a);
-        call_clause(&cap, &a)
+        let result = registered.call_clause(&a);
+        assert_eq!(result, call_clause(&cap, &a));
+        result
     };
     assert_eq!(with(&|a| a.capability[0] ^= 1), Err(Clause::Capability));
     assert_eq!(with(&|a| a.agent = 8), Err(Clause::Presentation));

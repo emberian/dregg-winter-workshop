@@ -44,8 +44,8 @@ use dregg_authmesh::{
     SignedDischarge,
 };
 use dregg_toolcall::{
-    CallAuth, CallRecord, Capability, Clause, Episode, Filled, HoleView, Outcome, RenderError, RunLengths, SlotFill, ToolPlan, call_clause,
-    presentation_action, render, witnessed_context,
+    CallAuth, CallRecord, Capability, Clause, Episode, Filled, HoleView, Outcome, PreparedCapability, RenderError, RunLengths, SlotFill,
+    ToolPlan, presentation_action, render, witnessed_context,
 };
 use dreggference_wire::mldsa44::MLDSA44_PK_LEN;
 use zeroize::Zeroizing;
@@ -68,8 +68,8 @@ pub enum DeskError {
 }
 
 /// A capability the desk serves.
-pub struct ToolRow {
-    pub capability: Capability,
+pub struct ToolRow<C = Capability> {
+    pub capability: C,
     /// The whole value of credential header `0` (`Bearer ...`).
     pub credential: Zeroizing<Vec<u8>>,
     /// The values of the holes the capability pins (a system prompt), by hole.
@@ -160,7 +160,7 @@ pub struct ToolAnswer {
 /// grant's meter, the journal of calls and the witness.
 pub struct ToolDesk {
     host: HostId,
-    tools: BTreeMap<[u8; 32], ToolRow>,
+    tools: BTreeMap<[u8; 32], ToolRow<PreparedCapability>>,
     meters: Mutex<BTreeMap<[u8; 32], u64>>,
     journal: Mutex<Vec<CallRecord>>,
     /// What the prover keeps of each witnessed call, by record digest.
@@ -186,14 +186,17 @@ impl ToolDesk {
     /// Serve a capability. A second capability with the same Authmesh object is refused: a grant on
     /// that object would cover both.
     pub fn register(&mut self, row: ToolRow) -> Result<[u8; 32], DeskError> {
-        let digest = row.capability.digest();
-        if row.capability.op().is_none() {
+        let ToolRow { capability, credential, pinned, owner } = row;
+        if capability.op().is_none() {
             return Err(DeskError::Capability("its method has no operation bit"));
         }
-        if self.tools.values().any(|t| t.capability.object() == row.capability.object()) {
+        let capability = PreparedCapability::new(capability);
+        let digest = capability.digest();
+        // Equal objects have equal digests, since the instance holds all 32 bytes.
+        if self.tools.get(&digest).is_some_and(|t| t.capability.object() == capability.object()) {
             return Err(DeskError::Capability("another capability has its object"));
         }
-        self.tools.insert(digest, row);
+        self.tools.insert(digest, ToolRow { capability, credential, pinned, owner });
         Ok(digest)
     }
 
@@ -245,7 +248,7 @@ impl ToolDesk {
             return Ok(self.refuse(auth, Clause::Capability));
         };
         let cap = &tool.capability;
-        let bit = cap.op().expect("registered capabilities have a method bit");
+        let bit = cap.capability().op().expect("registered capabilities have a method bit");
         let Owner::Principal(owner_pin) = &tool.owner else {
             // An operatorless agent's account is called in its episodes only.
             return Ok(self.refuse(auth, Clause::Presentation));
@@ -285,7 +288,7 @@ impl ToolDesk {
             Err(_) => return Ok(self.refuse(auth, Clause::Presentation)),
         }
         auth.spent = spent_of(&auth.grant);
-        if let Err(clause) = call_clause(cap, &auth) {
+        if let Err(clause) = cap.call_clause(&auth) {
             return Ok(self.refuse(auth, clause));
         }
         // Admitted: consume the discharges the call used, once (a concurrent call with the same
@@ -307,9 +310,9 @@ impl ToolDesk {
     /// call under the same grant moved the meter between the decision and now, and nothing was
     /// done.
     #[allow(clippy::too_many_arguments)]
-    fn release(&self, tool: &ToolRow, auth: CallAuth, slots: &[SlotFill], run: [u8; 32], index: u64, prev: [u8; 32])
+    fn release(&self, tool: &ToolRow<PreparedCapability>, auth: CallAuth, slots: &[SlotFill], run: [u8; 32], index: u64, prev: [u8; 32])
         -> Result<Result<ToolAnswer, CallAuth>, DeskError> {
-        let cap = &tool.capability;
+        let cap = tool.capability.capability();
         // Admitted: debit the meter (the price fits, `callClause_eq_none_iff`).
         let key = Self::meter_key(&auth.grant);
         {
