@@ -1536,12 +1536,12 @@ def on(host, *args, **kw):
 
 def quote(line):
     """What a question would wait and take here, for the caller to choose a machine: base64 of its JSON in, JSON out."""
-    req = json.loads(base64.b64decode(line))
+    req = {"kind": "rust"} | json.loads(base64.b64decode(line))
     name_it(req)
     req["est"] = estimate(req, history())
     kind, rs = size(req), [r for w in VIEWS.parent.iterdir() for _, r in running(w) if "born" in r]
     same = sum(1 for r in rs if size(r) == kind)
-    js = sorted(GENS.glob(f"{req.get('kind', 'rust')}-*.json"))
+    js = sorted(GENS.glob(f"{req['kind']}-*.json"))
     age = I.git("rev-list", "--count", f"{json.loads(js[-1].read_text())['commit']}..refs/heads/main").strip() if js else ""
     ahead = sum(min(r["est"], 1800) for r in rs if size(r) == kind and not r.get("began")) + sum(max(30, r["est"] - time.time() + r["began"]) for r in rs if size(r) == kind and r.get("began"))
     n = places(kind)
@@ -1549,6 +1549,11 @@ def quote(line):
     built = SECOND and js and lg.exists() and "Executable unittests" in lg.read_text(errors="replace") and lg.stat().st_mtime < json.loads(js[-1].read_text())["at"]
     if SECOND and req["do"] == "test" and not (built or js and json.loads(js[-1].read_text()).get("tests")):
         n = 0                                                 # its test build is not there yet: a test would compile everything
+    if HERE and js and (req["kind"] == "lean" or "lake" in req["cmd"]):
+        at = sorted(GENS.glob("lean-*.json"))                 # nor does it bid on a Lean project that it has not built once
+        known = json.loads(at[-1].read_text()) if at else {"projects": [], "lean": {}}
+        asked = {max((q for q in known["projects"] if I.under(f, [q])), key=len, default=None) for f in req["files"]} if req["kind"] == "lean" else set(known["projects"]) or {None}
+        n = n if all(p in known["lean"] for p in asked) else 0
     print(json.dumps({"wait": 1e9 if not n or not js else 0 if same < n else ahead / n, "est": req["est"], "behind": age, "mine": any(topic(r) == topic(req) and r["lane"] == req["lane"] for r in rs)}))
 
 
