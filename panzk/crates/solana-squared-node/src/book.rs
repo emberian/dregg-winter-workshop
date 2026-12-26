@@ -6523,23 +6523,9 @@ mod tests {
         assert_eq!(t.state.kernel_contracts[&bounty_key].1.principal, 2_000);
     }
 
-    fn test_weth9_pub17_slbc_bytes() -> Vec<u8> {
-        let lin = |idx: u32| -> Vec<u8> {
-            let mut out = 0u64.to_le_bytes().to_vec();
-            out.extend_from_slice(&1u32.to_le_bytes());
-            out.extend_from_slice(&idx.to_le_bytes());
-            out.extend_from_slice(&[0u8, 0u8]);
-            out
-        };
-        let mut b = b"SLBC".to_vec();
-        for v in [1u32, 18, 17, 1, 0, 0, 0] {
-            b.extend_from_slice(&v.to_le_bytes());
-        }
-        for idx in 0..17u32 {
-            b.extend_from_slice(&idx.to_le_bytes());
-        }
-        b.extend([lin(0), lin(1), lin(17)].concat());
-        b
+    fn weth9_node_words(bytes: &[u8]) -> Vec<u64> {
+        assert_eq!(bytes.len() % 8, 0, "partial WETH9 fixture word");
+        bytes.chunks_exact(8).map(|b| u64::from_le_bytes(b.try_into().unwrap())).collect()
     }
 
     /// End-to-end atomic `zkSVM × zkEVM (EvmVkAccount Weth9BlockCircuit ZK proof) × DRGPOOL5`
@@ -6548,7 +6534,7 @@ mod tests {
     #[test]
     fn atomic_zksvm_zkevm_drgpool5_transaction_settles_and_refuses_imbalance_or_spoofed_token() {
         use panzk_zkvm::solana_squared::evm_vk_account::{
-            BASE, EvmProof, Terms as EvmTerms, Transfer as EvmTransfer, Vault as EvmVault, Weth9ZkProof, posted as evm_posted,
+            EvmProof, Terms as EvmTerms, Transfer as EvmTransfer, Vault as EvmVault, Weth9ZkProof, posted as evm_posted,
         };
         use panzk_zkvm::solana_squared::shielded_note::{Owned as OwnedNote, note_asset, owner_of};
 
@@ -6564,20 +6550,37 @@ mod tests {
         let payer_vk = vk_of(&VkDesc::Signer(payer_pk));
         let payer_acc = home_of(&payer_vk, None, &PLAIN, 0);
 
-        let token = [0x70u8; 20];
+        // scripts/emit-all dregg/weth9-node runs Weth9BlockCircuit.receive on the key,
+        // then serializes the circuit from the returned plan and lanes. Pin both files here
+        // before using the resulting circuit digest in the account terms.
+        use sha2::{Digest as _, Sha256};
+        let key = include_bytes!("../../../../dreggference/crates/dreggference-sdk/artifacts/evm/weth9_node.key");
+        let slcl = include_bytes!("../../../../dreggference/crates/dreggference-sdk/artifacts/evm/weth9_node.slcl");
+        assert_eq!(hex::encode(Sha256::digest(key)), "8cd10e4e27289b4b07f65b8b87238f205dbd4744088c16032ff2689d61733744");
+        assert_eq!(hex::encode(Sha256::digest(slcl)), "9f81ca4ff419dc34aa3f845f682448cfeed370a3b7d16e054de4a1403c50fea4");
+        let circuit = load_evm_circuit(slcl).unwrap();
+        let pub_io: [u64; 17] = weth9_node_words(include_bytes!("../../../../dreggference/crates/dreggference-sdk/artifacts/evm/weth9_node.pub")).try_into().unwrap();
+        let witness = weth9_node_words(include_bytes!("../../../../dreggference/crates/dreggference-sdk/artifacts/evm/weth9_node.wit"));
+        let posted = weth9_node_words(include_bytes!("../../../../dreggference/crates/dreggference-sdk/artifacts/evm/weth9_node.posted"));
+        circuit.check_witness(&pub_io, &witness).expect("emitted witness satisfies the batch and its calls");
+
+        let token = decode_hex_exact("WETH9", "c02aaa39b223fe8d0a0e5c4f27ead9083c756cc2").unwrap();
         let reserve = [0x10u8; 20];
         let alice = [0xA1u8; 20];
         let gwei = 1_000_000_000u64;
-        let mut evm_terms = EvmTerms::weth9(BASE, token, reserve, NATIVE, gwei);
+        let mut evm_terms = EvmTerms::weth9(1, token, reserve, NATIVE, gwei);
         let mut supply = [0u8; 32];
         supply[16..].copy_from_slice(&(1_000_000u128 * u128::from(gwei)).to_be_bytes());
-        let slbc = test_weth9_pub17_slbc_bytes();
-        let circuit = LoadedSlabCircuit::from_slbc_bytes(&slbc).unwrap();
 
-        evm_terms.circuit = Some(*circuit.digest50());
+        // The Lean receiver supplies the circuit pin, the full account digests and their step names.
+        let names: &[u8; 350] = include_bytes!("../../../../dreggference/crates/dreggference-sdk/artifacts/evm/weth9_node.names");
+        let [pin, vk, named_vk, before, named_before, after, named_after]: [Digest; 7] = names.as_chunks::<50>().0.try_into().unwrap();
+        assert_eq!(*circuit.digest50(), pin);
+        evm_terms.circuit = Some(pin);
+        assert_eq!(evm_terms.vk(), vk);
+        assert_eq!(wide(&short(&vk)), named_vk);
 
-        // Batch 1: fund payer, create payer account, create EvmAccount (admitting Weth9 circuit),
-        // and shield a 1_000-lamport DRGPOOL5 note.
+        // Batch 1 funds the payer and admits the emitted WETH9 circuit for the EVM account.
         let create_payer = MempoolAction::CreateAccount {
             vk: payer_vk,
             commitment: PLAIN,
@@ -6588,7 +6591,7 @@ mod tests {
             terms_hex: hex::encode(evm_terms.to_bytes()),
             initial_supply_hex: Some(hex::encode(supply)),
             initial_root_hex: None,
-            circuit_slcl_hex: Some(hex::encode(&slbc)),
+            circuit_slcl_hex: Some(hex::encode(slcl)),
             number: 0,
         };
         let mut unpinned = create_evm.clone();
@@ -6600,6 +6603,8 @@ mod tests {
         let b1 = t.batch(&[(address_of(&payer_acc), 20_000)], vec![create_payer, create_evm], &[]);
         assert!(b1.results[0].is_ok() && b1.results[1].is_ok(), "{:?}", b1.results);
         let evm_key: Root = serde_json::from_value(b1.results[1].as_ref().unwrap()["account"].clone()).unwrap();
+        assert_eq!(t.state.evm_circuits[&pin].source_bytes(), slcl.as_slice());
+        assert_eq!(t.state.ledger.get(&evm_key).unwrap().as_vk().unwrap().vk, named_vk);
         let pool_notes_key = t.member.pool.as_ref().unwrap().notes;
 
         // Batch 2: shield a 1_000-lamport DRGPOOL5 note from payer.
@@ -6641,10 +6646,14 @@ mod tests {
         let step = v0.step(xfers.clone());
         let ran = step.run(&evm_terms).unwrap();
         assert_eq!((ran.root, ran.moved), (v1.root(), 600));
-        let pub_io: [u64; 17] = step.public_words(&evm_terms, &ran).try_into().unwrap();
-        let mut witness = pub_io.to_vec();
-        witness.push(pub_io[0] & pub_io[1]);
-        let zk = Weth9ZkProof::prove(&circuit, pub_io, &witness, evm_posted(&xfers).unwrap(), 0, t.member.profile(), [0x44; 32]).unwrap();
+        // Independently replay the transfer through the direct MPT branch. All 17 public
+        // words (including both roots) and all posted words must match the Lean fixture.
+        assert_eq!(posted, evm_posted(&xfers).unwrap());
+        assert_eq!(pub_io.as_slice(), step.public_words(&evm_terms, &ran));
+        assert_eq!(v0.commitment(), before);
+        assert_eq!(wide(&short(&before)), named_before);
+        assert_eq!(t.commitment(&evm_key), named_before);
+        let zk = Weth9ZkProof::prove(&circuit, pub_io, &witness, posted, 0, t.member.profile(), [0x44; 32]).unwrap();
         let evm_proof = EvmProof::from_zk(zk.clone(), vec![], vec![]);
 
         let atomic_salt = [0xAA, 0xBB, 0xCC, 0xDD];
@@ -6727,6 +6736,9 @@ mod tests {
         assert_eq!(net(&a.after.ledger.get(&pool_notes_key).unwrap().holds(), NATIVE), 470);
         assert_eq!(a.after.evm_accounts[&evm_key].seq, 1);
         assert_eq!(a.after.evm_accounts[&evm_key].root, v1.root());
+        assert_eq!(v1.commitment(), after);
+        assert_eq!(wide(&short(&after)), named_after);
+        assert_eq!(a.after.ledger.get(&evm_key).unwrap().as_vk().unwrap().commitment, named_after);
         assert_eq!(a.after.evm_accounts[&evm_key].vault.as_ref().unwrap().balance(&alice), Ok(amt));
 
         // Wire roundtrips: Script + again(), DeskState, Proof::EvmAccount (tag 25), and stripped() verification.

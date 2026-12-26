@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dreggference.Evm.Weth9BlockCircuit
 import Dreggference.Evm.BlockStateEmit
+import Dreggference.Evm.Weth9AccountKey
 
 /-!
 # `emit-evm-weth9-batch`: a batch of WETH9 transfers as one circuit, with its witness
@@ -12,6 +13,10 @@ of the state trie (the depth of a mainnet account; the digests beside its path a
 no row reads what they hash), and `transfers` transfers among `holders` accounts, a fifth of which hold
 nothing before. One transfer in fifty is to oneself, one in fifty moves zero, one in ten sends all
 its sender holds; every holder takes part when there are at least half as many transfers.
+
+`--node-fixture <outDir>` starts with the single reserve of the node's `Vault::new` and
+sends 600 gwei to an absent holder. It also checks the emitted bytes with the account
+receiver and writes `weth9_node.names` for comparison with the node's ledger.
 
 It opens both tries once (`BlockStateEmit.blockShape`), computes the key as a receiver does from the
 bytes (`Weth9BlockCircuit.receive`, timed; alone with `--receive <name>.key`), solves the witness lane by lane, checks every row and every
@@ -114,6 +119,19 @@ def world (n h pop : Nat) : Except String World := do
            held := order.map fun i => (account (who.getD i 0), start.getD i 0, cur.getD i 0)
            xs := xs.map fun (a, b, v) => (posOf.getD a 0, posOf.getD b 0, v) }
 
+private def nodeReserve : Address := (0x1010101010101010101010101010101010101010 : Nat).toAddress
+
+/-- The initial token account and transfer replayed by the node's atomic transaction test.
+Both tries start with a single leaf. The transfer inserts the recipient's storage leaf. -/
+def nodeWorld : World :=
+  let reserve := nodeReserve
+  let alice := (0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1 : Nat).toAddress
+  let supply := 1000000 * 10 ^ 9
+  let amount := 600 * 10 ^ 9
+  let S0 := Node.leaf (keyNibs (kec (balanceSlot reserve.toU256).toBytes)) (rlpBytes (beBytes supply))
+  let T0 := Node.leaf (addrKey token) (acctVal 1 0 (rootOf S0) (kec code.data.toList))
+  { S0, T0, held := #[(reserve, supply, supply - amount), (alice, 0, amount)], xs := #[(0, 1, amount)] }
+
 /-- The posted words. -/
 def posted (W : World) : Array UInt64 := Id.run do
   let m := W.held.size
@@ -146,8 +164,8 @@ def onePerTransfer (W : World) : Nat :=
 
 /-! ## The run -/
 
-def run (out name : String) (n h pop : Nat) : IO UInt32 := do
-  let W ← liftE "world" (world n h pop)
+private def emitWorld (out name : String) (pop : Nat) (W : World) : IO UInt32 := do
+  let n := W.xs.size
   let sl := W.held.map fun (a, v, v') => (balanceSlot a.toU256, v, v')
   let key := kec token.toBytes
   let pre ← match W.T0.get (keyNibs key) with
@@ -200,6 +218,63 @@ def run (out name : String) (n h pop : Nat) : IO UInt32 := do
   IO.FS.writeBinFile s!"{out}/{name}.key" bytes
   IO.FS.writeBinFile s!"{out}/{name}.posted" (wordsBytes f)
   return 0
+
+def run (out name : String) (n h pop : Nat) : IO UInt32 := do
+  emitWorld out name pop (← liftE "world" (world n h pop))
+
+section
+open Dsig.Compiler.SlabKeccak Dreggference.Evm.SolanaSquaredEvmAccount
+
+private def readLimb (a : Vector (BitVec 64) 25) (i : Nat) : BitVec 64 :=
+  a[i % 25]'(Nat.mod_lt _ (by decide))
+
+/-- Return the entire state after each round. A function returning one limb
+would recompute the preceding rounds at each lookup in compiled code. -/
+private def cachedRounds (s : Nat → BitVec 64) : Nat → Vector (BitVec 64) 25
+  | 0 => Vector.ofFn fun i => s i.val
+  | k + 1 =>
+    let prev := cachedRounds s k
+    Vector.ofFn fun i => keccakRoundBV (rc12 k) (readLimb prev) i.val
+
+private theorem cachedRounds_eq (s : Nat → BitVec 64) :
+    ∀ k i, i < 25 → readLimb (cachedRounds s k) i = keccakRounds k s i
+  | 0, i, hi => by
+    simp only [readLimb, cachedRounds, Vector.getElem_ofFn, Nat.mod_eq_of_lt hi]
+    rfl
+  | k + 1, i, hi => by
+    rw [keccakRounds_succ]
+    simp only [readLimb, cachedRounds, Vector.getElem_ofFn, Nat.mod_eq_of_lt hi]
+    exact keccakRoundBV_congr _ (cachedRounds_eq s k) i
+
+def nodeCommit (K : Terms) (root : Raw) (seq : BitVec 64) : Dsig.Digest50 :=
+  let s := readLimb (cachedRounds (limbOfBytes (padBlockByte (K.opening root seq) 0x1F)) 12)
+  Dsig.Digest50.ofWords (s 0) (s 1) (s 2) (s 3) (s 4) (s 5) (s 6)
+
+theorem nodeCommit_eq (K : Terms) (root : Raw) (seq : BitVec 64) :
+    nodeCommit K root seq = K.commit root seq := by
+  simp (disch := decide) only [nodeCommit, Terms.commit, sponge, turboShake256Block50Digest,
+    turboShakeOut, keccakP12, cachedRounds_eq]
+
+#assert_std_axioms nodeCommit_eq
+
+/-- Read the files the node will read. Emit the full circuit pin followed by three
+full/step-name pairs in order, for the key and the two state commitments. -/
+def runNodeFixture (out : String) : IO UInt32 := do
+  let rc ← emitWorld out "weth9_node" 1 nodeWorld
+  unless rc == 0 do return rc
+  let shape ← IO.FS.readBinFile s!"{out}/weth9_node.key"
+  let slcl ← IO.FS.readBinFile s!"{out}/weth9_node.slcl"
+  let pub ← IO.FS.readBinFile s!"{out}/weth9_node.pub"
+  let _ ← liftE "node registration" (admitWeth9 shape slcl)
+  let pin := circuitDigest slcl
+  let K : Terms := { chain := 1, token, reserve := nodeReserve, asset := PanZk.Zkvm.SolanaSquared.native,
+                     unit := 1000000000, unit_pos := by decide, circuit := some pin }
+  let before := nodeCommit K (pub.extract 0 32).data.toList 0
+  let after := nodeCommit K (pub.extract 32 64).data.toList 1
+  let names := [pin, K.vk, stepName K.vk, before, stepName before, after, stepName after]
+  IO.FS.writeBinFile s!"{out}/weth9_node.names" ⟨(names.flatMap Dsig.Digest50.toLeBytes).toArray⟩
+  return 0
+end
 
 /-- The receiver alone, timed: the bytes of a `.key` file to the checked shape and its circuit. -/
 def receiveFile (path : String) : IO UInt32 := do

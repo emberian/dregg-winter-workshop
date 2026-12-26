@@ -537,6 +537,12 @@ dreggference/web/public/*.wasm
 /dreggference/crates/dreggference-sdk/artifacts/evm/weth9_batch24.pub
 /dreggference/crates/dreggference-sdk/artifacts/evm/weth9_batch24.slcl
 /dreggference/crates/dreggference-sdk/artifacts/evm/weth9_batch24.wit
+/dreggference/crates/dreggference-sdk/artifacts/evm/weth9_node.key
+/dreggference/crates/dreggference-sdk/artifacts/evm/weth9_node.names
+/dreggference/crates/dreggference-sdk/artifacts/evm/weth9_node.posted
+/dreggference/crates/dreggference-sdk/artifacts/evm/weth9_node.pub
+/dreggference/crates/dreggference-sdk/artifacts/evm/weth9_node.slcl
+/dreggference/crates/dreggference-sdk/artifacts/evm/weth9_node.wit
 /dreggference/crates/dreggference-sdk/artifacts/evm/weth9_storage_a.pub
 /dreggference/crates/dreggference-sdk/artifacts/evm/weth9_storage_a.run
 /dreggference/crates/dreggference-sdk/artifacts/evm/weth9_storage_a.sec

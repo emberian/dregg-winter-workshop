@@ -1,17 +1,18 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
-import Dreggference.Evm.Weth9BlockCircuit
+import Dreggference.Evm.Weth9AccountKey
 import Dreggference.Evm.Weth9Solana
 import Dreggference.Evm.RecoverAgrees
 import PanZk.Zkvm.CredentialGate
 import PanZk.Zkvm.ShieldedPublicLiquidity
-import PanZk.Zkvm.SolanaSquaredL2
 
 /-!
 # An account with Ethereum's state, and one transaction over it, Solana's accounts and shielded notes
 
 An account of a SolanaSquared ledger is a key, a commitment that only proofs under the key change, and balances that the kernel keeps. Here the commitment is
 of an Ethereum state (`Terms.commit`: a chain's id, a token's contract, a count, the state's root), and the key's rule is that a leg is a batch of transfers of
-the token (`EvmShown`): a proof for the circuit that `Weth9BlockCircuit.batchKey` gives, between the two roots.
+the token (`EvmShown`). A registered batch carries the shape and exactly the SLCL bytes derived from it
+(`admitWeth9_iff`). The terms pin the digest of those bytes. The kernel uses full digests, the step
+ledger uses `stepName` for both the account key and each state commitment.
 
 **What backs the token.** Its whole supply is the `reserve`'s at first. What comes to the account by a leg the reserve gives to holders, and what holders send back
 to the reserve goes out by a leg. So the kernel's balance of the account is what its holders have in the token's storage, by `unit` base units each (`Backed`).
@@ -27,7 +28,9 @@ to the reserve goes out by a leg. So the kernel's balance of the account is what
 * `holder_leaves_alone`: from a vault that froze a holder takes its balance by two paths of the tries and its own signature, whoever left before.
 * `Example.atomic_three_substrate_witness`: a transaction with all three that the kernel runs, and three that are off by a unit.
 
-**What these need.** `Checks` is what is asked of the verifiers: for circuits, that an accepted proof has a satisfying assignment. A hash that is broken is an
+**What these need.** `Checks` addresses the WETH9 circuit branch. The decoder must resolve that branch
+to the checked registration and a verified proof must give a satisfying assignment of its circuit.
+Direct MPT evidence is outside this premise. A hash that is broken is an
 alternative of each theorem, at inputs that the statement names (`Broken`, `LeaveBroken`). A state is given with the claim, by whoever has it: a commitment
 hides none, and who has lost the state has only the paths it kept.
 
@@ -461,34 +464,13 @@ theorem pathOf_root {t : Node} (h : Wf false t) (k : List Nat) : rootOf (pathOf 
 
 /-! ## The account: its key and its commitment -/
 
-/-- The terms of an account whose state is Ethereum's: a chain's id, the token's contract, whose code is WETH9's, the address that has what no
-holder has (`reserve`), the ledger's asset, and how many base units of the token one unit of the asset is. -/
-structure Terms where
-  chain : BitVec 64
-  token : Address
-  reserve : Address
-  asset : SolanaSquared.Asset
-  unit : Nat
-  unit_pos : 0 < unit
-
 /-- The reserve's balance slot. -/
 def Terms.slot (K : Terms) : U256 := balanceSlot K.reserve.toU256
 
-/-- `"DRGEVMAC/v1"`. -/
-def stateTag : List UInt8 := [0x44, 0x52, 0x47, 0x45, 0x56, 0x4D, 0x41, 0x43, 0x2F, 0x76, 0x31]
 /-- `"DRGEVMMV/v1"`. -/
 def moveTag : List UInt8 := [0x44, 0x52, 0x47, 0x45, 0x56, 0x4D, 0x4D, 0x56, 0x2F, 0x76, 0x31]
 /-- `"DRGEVMXT/v1"`. -/
 def exitTag : List UInt8 := [0x44, 0x52, 0x47, 0x45, 0x56, 0x4D, 0x58, 0x54, 0x2F, 0x76, 0x31]
-
-/-- What a commitment is the digest of: the chain, the contract, the count of batches and the state's root. -/
-def Terms.opening (K : Terms) (root : Raw) (seq : BitVec 64) : List UInt8 :=
-  stateTag ++ (le8 K.chain ++ (K.token.toBytes ++ (le8 seq ++ root)))
-
-/-- One-block `TurboSHAKE256`, 50 bytes. -/
-def sponge (m : List UInt8) : Digest := Dsig.Compiler.SlabKeccak.turboShake256Block50Digest m 0x1F
-
-def Terms.commit (K : Terms) (root : Raw) (seq : BitVec 64) : Digest := sponge (K.opening root seq)
 
 theorem address_length (a : Address) : a.toBytes.length = 20 := rfl
 
@@ -502,27 +484,29 @@ theorem opening_inj {K K' : Terms} {r r' : Raw} {q q' : BitVec 64} (h : K.openin
   obtain ⟨h3, h4⟩ := List.append_inj h rfl
   exact ⟨Sym.le8_inj h1, address_eq_of_bytes h2, Sym.le8_inj h3, h4⟩
 
-/-- Two of the byte strings `Q` have one `TurboSHAKE256` digest. -/
-abbrev SpongeClash (Q : List (List UInt8)) : Prop := Dsig.CollisionIn sponge Q
+open SolanaSquared.Book (wide nar Narrow narrow_wide wide_inj nar_wide) in
+theorem stepName_spec (d : Digest) :
+    Narrow (stepName d) ∧ nar (stepName d) = nar d ∧
+    (stepName d = d ↔ Narrow d) ∧ ∀ e, stepName d = stepName e ↔ nar d = nar e :=
+  ⟨narrow_wide _, nar_wide _, eq_comm, fun _ => ⟨wide_inj, congrArg wide⟩⟩
 
-/-- One commitment is of one root and one count, or the two openings collide. -/
-theorem commit_inj {K : Terms} {r r' : Raw} {q q' : BitVec 64} (h : K.commit r q = K.commit r' q') :
-    (q = q' ∧ r = r') ∨ SpongeClash [K.opening r q, K.opening r' q'] := by
+/-- A collision among the two openings is measured at the width used by the ledger. -/
+abbrev SpongeClash (Q : List (List UInt8)) (name : Digest → Digest := id) : Prop :=
+  Dsig.CollisionIn (name ∘ sponge) Q
+
+/-- Equality of projected commitments only gives equality of *projected* hashes.
+The exception names exactly the two hash inputs. -/
+theorem named_commit_inj {name : Digest → Digest} {K : Terms} {r r' : Raw} {q q' : BitVec 64}
+    (h : name (K.commit r q) = name (K.commit r' q')) :
+    (q = q' ∧ r = r') ∨ SpongeClash [K.opening r q, K.opening r' q'] name := by
   by_cases e : K.opening r q = K.opening r' q'
   · exact .inl (opening_inj e).2.2
   · exact .inr (.intro (List.mem_cons_self ..) (List.mem_cons_of_mem _ (List.mem_cons_self ..)) e h)
 
-def frame (b : List UInt8) : List UInt8 := le8 (BitVec.ofNat 64 b.length) ++ b
-
-/-- The digest a key is registered by: `TurboSHAKE256` of the framed tag `"SSQMOSVK1"`, a description and the root of what is verified. -/
-def mosaicVk (desc root : List UInt8) : Digest :=
-  BitVec.ofNat 400 (Osaka.big (Dsig.Emit.turboShake256List (frame "SSQMOSVK1".toUTF8.data.toList ++ frame desc ++ frame root) 0x1F 50).reverse)
-
-/-- **The account's key.** The circuit of a batch is another for each shape of the tries, so what is registered is not one circuit: it is the function
-that gives a receiver the circuit of the bytes it is sent (`Weth9BlockCircuit.batchKey`), by its name and the token's code, with the terms. -/
-def Terms.vk (K : Terms) : Digest :=
-  mosaicVk (le8 K.chain ++ K.token.toBytes ++ K.reserve.toBytes ++ le8 K.asset ++ le8 (BitVec.ofNat 64 K.unit))
-    (Dsig.Emit.turboShake256List (frame "Weth9BlockCircuit.batchKey/v1".toUTF8.data.toList ++ frame (kec code.data.toList)) 0x1F 32)
+/-- One commitment is of one root and one count, or the two openings collide. -/
+theorem commit_inj {K : Terms} {r r' : Raw} {q q' : BitVec 64} (h : K.commit r q = K.commit r' q') :
+    (q = q' ∧ r = r') ∨ SpongeClash [K.opening r q, K.opening r' q'] :=
+  named_commit_inj (name := id) h
 
 /-! ## What a leg of the account shows -/
 
@@ -548,11 +532,56 @@ theorem message_inj {K K' : Terms} {k k' t t' : Digest} {n n' : Nat} {d d' : Bit
 /-- A secp256k1 signature on the Keccak-256 of `m` recovers to the address `a`, as Ethereum's `ecrecover` does. -/
 def SignedBy (m : Raw) (a : Address) : Prop := ∃ v r s, secp256k1.recover (Bytes.keccak m) v r s = some a
 
-/-- What a leg's proof carries beside the circuit's: the bytes of the tries' shape and the circuit they give, its public words, the count of
-batches before, and the posted words of `n` transfers among `m` holders. -/
-structure EvmLeg where
+theorem admitWeth9_iff {shape slcl : ByteArray} {c : Dsig.Compiler.SlabCall.Circuit} :
+    admitWeth9 shape slcl = .ok c ↔ batchKey shape = .ok c ∧ Dsig.Compiler.SlabCall.encode c = slcl := by
+  unfold admitWeth9
+  cases h : batchKey shape with
+  | error e =>
+    constructor
+    · intro he; cases he
+    · rintro ⟨he, _⟩; cases he
+  | ok a =>
+    simp only [bind, Except.bind, Except.ok.injEq]
+    constructor
+    · split
+      · next eq =>
+        intro he
+        obtain rfl := Except.ok.inj he
+        exact ⟨rfl, eq⟩
+      · intro he; cases he
+    · rintro ⟨rfl, eq⟩
+      rw [if_pos eq]
+      rfl
+
+/-- `Weth9BatchEmit` writes the received shape and the encoding of `batchOf P L`.
+That pair is admitted with the same circuit. -/
+theorem admitWeth9_emitted {shape : ByteArray} {P : Plan} {L : List NodeTmpl.Entry}
+    (hr : receive shape = .ok (P, L)) :
+    admitWeth9 shape (Dsig.Compiler.SlabCall.encode (batchOf P L)) = .ok (batchOf P L) := by
+  apply admitWeth9_iff.mpr
+  exact ⟨by rw [batchKey, hr]; rfl, rfl⟩
+
+/-- Changing the SLCL while keeping this shape cannot admit any circuit. -/
+theorem admitWeth9_mismatch {shape slcl : ByteArray} {P : Plan} {L : List NodeTmpl.Entry}
+    (hr : receive shape = .ok (P, L)) (bad : Dsig.Compiler.SlabCall.encode (batchOf P L) ≠ slcl)
+    (c : Dsig.Compiler.SlabCall.Circuit) : admitWeth9 shape slcl ≠ .ok c := by
+  intro h
+  obtain ⟨key, bytes⟩ := admitWeth9_iff.mp h
+  have derived := (admitWeth9_iff.mp (admitWeth9_emitted hr)).1
+  rw [Except.ok.inj (key.symm.trans derived)] at bytes
+  exact bad bytes
+
+/-- A registration carries the checked correspondence of the .key and .slcl files.
+This check is independent of a leg's public input and proof. -/
+structure RegisteredBatch where
   shape : ByteArray
+  slcl : ByteArray
   circuit : Dsig.Compiler.SlabCall.Circuit
+  checked : admitWeth9 shape slcl = .ok circuit
+
+/-- The registration resolved for this proof, its public words, the count of batches before,
+and the posted words of `n` transfers among `m` holders. -/
+structure EvmLeg extends RegisteredBatch where
   pub : List (BitVec 64)
   seq : BitVec 64
   posted : Nat → BitVec 64
@@ -564,16 +593,37 @@ def EvmLeg.transfers (x : EvmLeg) : List Xfer := xfers x.posted x.m x.n
 /-- **What the key's verifier checks.** The circuit is the one it computes from the shape, and has a satisfying assignment for the public words;
 these are the two roots, the terms' token and the posted words' digest; the commitments open to the roots; the ledger's balance moves by what the
 reserve gave out; and whoever pays, but for the reserve, signed the leg. -/
-structure EvmShown (K : Terms) (st : LegStatement) (x : EvmLeg) : Prop where
-  keyed : batchKey x.shape = .ok x.circuit
+structure EvmShown (K : Terms) (st : LegStatement) (x : EvmLeg) (name : Digest → Digest := id) : Prop where
+  pinned : K.circuit = some (circuitDigest x.slcl)
   sat : ∃ w, x.circuit.Sat x.pub w
   token : Sym.pubNat x.pub 2 = K.token.toNat
   batch : digestOf (chunksOf x.m x.n) x.posted = pubBytes x.pub 3
   read : Read x.posted x.m x.n
-  before : st.before = K.commit (pubBytes x.pub 0) x.seq
-  after : st.after = K.commit (pubBytes x.pub 1) (x.seq + 1#64)
+  before : st.before = name (K.commit (pubBytes x.pub 0) x.seq)
+  after : st.after = name (K.commit (pubBytes x.pub 1) (x.seq + 1#64))
   moved : ∃ d : BitVec 64, st.deltas = [⟨K.asset, d⟩] ∧ K.unit * d.toInt = flowOf K.slot x.transfers ∧
     ∀ t ∈ x.transfers, t.a ≠ K.slot → SignedBy (K.message st.key st.tx st.nonce d (pubBytes x.pub 3)) t.src
+
+/-- An account with no circuit pin cannot take the WETH9 circuit branch. The direct MPT
+check is independent of the registered batch table. -/
+theorem no_batch_without_pin {name : Digest → Digest} {K : Terms} {st : LegStatement} {x : EvmLeg}
+    (hp : K.circuit = none) : ¬ EvmShown K st x name := by
+  intro h
+  cases hp.symm.trans h.pinned
+
+/-- The pinned bytes encode the very plan and lanes the receiver checked. The satisfying
+assignment is for that same circuit. The pin remains full-width even on the step ledger. -/
+theorem EvmShown.provenance {name : Digest → Digest} {K : Terms} {st : LegStatement} {x : EvmLeg}
+    (h : EvmShown K st x name) :
+    ∃ P L, receive x.shape = .ok (P, L) ∧ P.ok = true ∧ L = P.B.lanes ∧
+      x.circuit = batchOf P L ∧ Dsig.Compiler.SlabCall.encode (batchOf P L) = x.slcl ∧
+      K.circuit = some (circuitDigest (Dsig.Compiler.SlabCall.encode (batchOf P L))) ∧
+      ∃ w, (batchOf P L).Sat x.pub w := by
+  obtain ⟨keyed, bytes⟩ := admitWeth9_iff.mp x.checked
+  obtain ⟨P, L, hr, hc⟩ := batchKey_ok keyed
+  obtain ⟨hok, hl⟩ := receive_ok hr
+  rw [hc] at bytes
+  exact ⟨P, L, hr, hok, hl, hc, bytes, by rw [bytes, h.pinned], by rw [← hc]; exact h.sat⟩
 
 /-- The openings that a leg's assignment spells: the trees of the shape the verifier computed, under the root before (`Weth9BlockCircuit.batch_state`). -/
 def Spelled (x : EvmLeg) (f : Nat → BitVec 64) (m n : Nat) (Lg : List BlockTrie.AcctLog) (Pb : Node) : Prop :=
@@ -587,26 +637,24 @@ def stepSeen (K : Terms) (x : EvmLeg) (S : State) (f : Nat → BitVec 64) (m n :
 
 /-- **A hash is broken, at inputs that are named**: the openings of the commitment by the state `S` and by the leg have one digest, or two of the byte
 strings that Keccak-256 was given do. -/
-def Broken (K : Terms) (x : EvmLeg) (S : State) (q : BitVec 64) : Prop :=
-  SpongeClash [K.opening (rootOf (stateTrie S)) q, K.opening (pubBytes x.pub 0) x.seq] ∨
+def Broken (K : Terms) (x : EvmLeg) (S : State) (q : BitVec 64) (name : Digest → Digest := id) : Prop :=
+  SpongeClash [K.opening (rootOf (stateTrie S)) q, K.opening (pubBytes x.pub 0) x.seq] name ∨
     ∃ f m n Lg Pb, Spelled x f m n Lg Pb ∧ Clash (stepSeen K x S f m n Lg Pb)
 
 /-- **A leg that is accepted is a run of the token's code.** For the state `S` that the commitment before is of: the account at the terms' address has
 WETH9's deployed bytes; the posted transfers run them to success, each on the storage that the one before left; and the commitment after is of
 the trie Ethereum builds of the state with the storage so moved, everything else as it was. Or a hash is broken. -/
-theorem evm_leg_runs {K : Terms} {st : LegStatement} {x : EvmLeg} (h : EvmShown K st x) {S : State} {q : BitVec 64} (ne : StateInv.NoEmpty S)
-    (hc : st.before = K.commit (rootOf (stateTrie S)) q) :
-    Broken K x S q ∨ ((S.get K.token).code = code ∧
+theorem evm_leg_runs {name : Digest → Digest} {K : Terms} {st : LegStatement} {x : EvmLeg} (h : EvmShown K st x name)
+    {S : State} {q : BitVec 64} (ne : StateInv.NoEmpty S) (hc : st.before = name (K.commit (rootOf (stateTrie S)) q)) :
+    Broken K x S q name ∨ ((S.get K.token).code = code ∧
       Batch (tokenStore S K.token) x.transfers (tokenStore (runs K.token x.transfers S) K.token) ∧
       StateInv.NoEmpty (runs K.token x.transfers S) ∧
-      st.after = K.commit (rootOf (stateTrie (runs K.token x.transfers S))) (q + 1#64)) := by
-  rcases commit_inj (hc.symm.trans h.before) with ⟨hq, hr⟩ | c
+      st.after = name (K.commit (rootOf (stateTrie (runs K.token x.transfers S))) (q + 1#64))) := by
+  rcases named_commit_inj (hc.symm.trans h.before) with ⟨hq, hr⟩ | c
   rotate_left
   · exact .inl (.inl c)
   subst hq
-  obtain ⟨w, sat⟩ := h.sat
-  obtain ⟨P, L, hrc, hkc⟩ := batchKey_ok h.keyed
-  rw [hkc] at sat
+  obtain ⟨P, L, hrc, _, _, _, _, _, w, sat⟩ := h.provenance
   obtain ⟨f, m, n, Lg, Pb, Pa, _, _, _, _, _, _, hp, hd, _, ho, _, _, hsp, hall⟩ := batch_state x.shape hrc sat
   have ht : (Sym.pubNat x.pub 2).toAddress = K.token := by rw [h.token, toAddress_toNat]
   rw [ht] at hall
@@ -622,18 +670,19 @@ theorem evm_leg_runs {K : Terms} {st : LegStatement} {x : EvmLeg} (h : EvmShown 
 
 /-- **An account of the ledger whose state is Ethereum's.** Its key is the terms'; its commitment is of the state `S` and the count `q`; the token's
 account has WETH9's bytes; and what its holders have is backed by what the ledger keeps for it. -/
-structure EvmVkAccount (K : Terms) (v : VkAccount) (S : State) (q : BitVec 64) (T : Nat) : Prop where
-  key : v.vk = K.vk
-  opens : v.commitment = K.commit (rootOf (stateTrie S)) q
+structure EvmVkAccount (K : Terms) (v : VkAccount) (S : State) (q : BitVec 64) (T : Nat)
+    (name : Digest → Digest := id) : Prop where
+  key : v.vk = name K.vk
+  opens : v.commitment = name (K.commit (rootOf (stateTrie S)) q)
   present : StateInv.NoEmpty S
   runs_weth : (S.get K.token).code = Weth9.code
   backed : Backed K.slot K.unit (tokenStore S K.token) (net v.port K.asset) T
 
 /-- A leg keeps the account one: the state is the one after the transfers, and is backed by what the ledger keeps after. -/
-theorem EvmVkAccount.after {P : Type} {K : Terms} {v : VkAccount} {S : State} {q : BitVec 64} {T : Nat} (a : EvmVkAccount K v S q T) {tx : Digest}
-    {slot : Nat} {g : Leg P} {x : EvmLeg} (h : EvmShown K (v.states tx slot g) x) :
-    Broken K x S q ∨ (Batch (tokenStore S K.token) x.transfers (tokenStore (runs K.token x.transfers S) K.token) ∧
-      EvmVkAccount K (v.after g) (runs K.token x.transfers S) (q + 1#64) T) := by
+theorem EvmVkAccount.after {P : Type} {name : Digest → Digest} {K : Terms} {v : VkAccount} {S : State} {q : BitVec 64} {T : Nat}
+    (a : EvmVkAccount K v S q T name) {tx : Digest} {slot : Nat} {g : Leg P} {x : EvmLeg} (h : EvmShown K (v.states tx slot g) x name) :
+    Broken K x S q name ∨ (Batch (tokenStore S K.token) x.transfers (tokenStore (runs K.token x.transfers S) K.token) ∧
+      EvmVkAccount K (v.after g) (runs K.token x.transfers S) (q + 1#64) T name) := by
   rcases evm_leg_runs h a.present a.opens with b | ⟨_, hB, ne, hc⟩
   · exact .inl b
   obtain ⟨d, hd, hu, _⟩ := h.moved
@@ -650,6 +699,24 @@ theorem EvmVkAccount.after {P : Type} {K : Terms} {v : VkAccount} {S : State} {q
   have c := a.backed.covers
   rw [port, Int.mul_add, hu, e]
   omega
+
+open SolanaSquared.Book (wide nar Narrow) in
+/-- The step account after a batch opens to the first four words of the new commitment,
+with the high eighteen bytes zero. Its backing is preserved at exactly that name. -/
+theorem EvmVkAccount.after_step {P : Type} {K : Terms} {v : VkAccount} {S : State} {q : BitVec 64} {T : Nat}
+    (a : EvmVkAccount K v S q T stepName) {tx : Digest} {slot : Nat} {g : Leg P} {x : EvmLeg}
+    (h : EvmShown K (v.states tx slot g) x stepName) :
+    Broken K x S q stepName ∨
+      let S' := runs K.token x.transfers S
+      Batch (tokenStore S K.token) x.transfers (tokenStore S' K.token) ∧
+      EvmVkAccount K (v.after g) S' (q + 1#64) T stepName ∧
+      (v.after g).vk = wide (nar K.vk) ∧ Narrow (v.after g).commitment ∧
+      nar (v.after g).commitment = nar (K.commit (rootOf (stateTrie S')) (q + 1#64)) := by
+  rcases a.after h with b | ⟨batch, next⟩
+  · exact .inl b
+  · refine .inr ⟨batch, next, next.key, ?_, ?_⟩
+    · rw [next.opens]; exact (stepName_spec _).1
+    · rw [next.opens]; exact (stepName_spec _).2.1
 
 /-! ## The other two sides -/
 
@@ -824,10 +891,11 @@ theorem svm_pays {K : Terms} {door : Digest} {st : SvmStatement} {d : ByteArray}
 
 variable {P : Type}
 
-/-- What is asked of the kernel's verifiers: whatever proof one accepts, what it stands for is so. Who discharges it: for circuits, the proof system's
-knowledge soundness; everything else in `EvmShown` and `PoolShown` a verifier computes from what it is sent. -/
-structure Checks (be : Backend P) (K : Terms) (Z : PoolTerms) : Prop where
-  evm : ∀ st p, be.leg K.vk st p = true → ∃ x, EvmShown K st x
+/-- For a WETH9 proof `batch` resolves its registration and reads the public data. It returns
+`none` on direct MPT evidence. Only the circuit branch needs a satisfying assignment. -/
+structure Checks (be : Backend P) (K : Terms) (Z : PoolTerms) (batch : P → Option EvmLeg)
+    (name : Digest → Digest := id) : Prop where
+  evm : ∀ st p x, batch p = some x → be.leg (name K.vk) st p = true → EvmShown K st x name
   pool : ∀ st p, be.leg Z.vk st p = true → ∃ x, PoolShown Z st x
 
 /-- The same of the evidence for Solana's side of the transaction `e`, whose message calls the transfer program: where it is accepted, the program ran. -/
@@ -874,7 +942,8 @@ theorem legs_solvent {P : Type} {cfg : Config} {be : Backend P} {tx : Digest} {s
 
 /-- What one accepted transaction did on each side. -/
 structure Done (cfg : Config) (be : Backend P) (s s' : L2State) (e : Exec P) (K : Terms) (Z : PoolTerms) (door : Digest) (gE gP : Leg P)
-    (vE vP : VkAccount) (S : State) (q : BitVec 64) (T : Nat) : Prop where
+    (vE vP : VkAccount) (S : State) (q : BitVec 64) (T : Nat) (batch : P → Option EvmLeg)
+    (name : Digest → Digest := id) : Prop where
   /-- Of Solana's accounts nothing is written, or its evidence was accepted; and evidence of a run is a run of the program. -/
   svm : e.writes = [] ∨ (∃ p, e.evidence = .bytecode p ∧ ∃ d, SvmRan K door (SolanaSquared.statementOf s e) d) ∨
     (∃ p, e.evidence = .builtin p ∧ be.builtin (SolanaSquared.statementOf s e) p = true) ∨
@@ -882,9 +951,10 @@ structure Done (cfg : Config) (be : Backend P) (s s' : L2State) (e : Exec P) (K 
   /-- The shielded account's leg is what its verifier checks, and the ledger has the account after it. -/
   pool : (∃ x, PoolShown Z (vP.states e.tx s.slot gP) x) ∧ SolanaSquared.get gP.key s'.accounts = some (.vk (vP.after gP))
   /-- The transfers ran the token's code on the state that the account's commitment was of, and it is of the state they left now; or a hash is broken. -/
-  evm : ∃ x, EvmShown K (vE.states e.tx s.slot gE) x ∧ SolanaSquared.get gE.key s'.accounts = some (.vk (vE.after gE)) ∧
-    (Broken K x S q ∨ (Batch (tokenStore S K.token) x.transfers (tokenStore (runs K.token x.transfers S) K.token) ∧
-      EvmVkAccount K (vE.after gE) (runs K.token x.transfers S) (q + 1#64) T))
+  evm : ∃ x, batch gE.proof = some x ∧ EvmShown K (vE.states e.tx s.slot gE) x name ∧
+    SolanaSquared.get gE.key s'.accounts = some (.vk (vE.after gE)) ∧
+    (Broken K x S q name ∨ (Batch (tokenStore S K.token) x.transfers (tokenStore (runs K.token x.transfers S) K.token) ∧
+      EvmVkAccount K (vE.after gE) (runs K.token x.transfers S) (q + 1#64) T name))
   /-- Of every asset: what the ledger holds, with its fees, changed by what left to L1 and by nothing else. -/
   conserved : ∀ a, supply s' a = supply s a - net (amounts e.exits) a
   /-- And no part of the transaction was done before. -/
@@ -896,18 +966,21 @@ the transfers of Ethereum's side ran WETH9's deployed bytes in Jaune, from the s
 again backed by what the ledger keeps for them, or a hash is broken at named inputs; and of no asset is there a unit more or less than what
 went to L1. -/
 theorem atomic_svm_evm_pool5_exec_sound {cfg : Config} {be : Backend P} {s s' : L2State} {e : Exec P} (h : SolanaSquared.apply cfg be s (.exec e) = some s')
-    {K : Terms} {Z : PoolTerms} {door : Digest} (checks : Checks be K Z) (program : ChecksRun be s e K door) (apart : (e.legs.map (·.key)).Nodup) {gE gP : Leg P} (mE : gE ∈ e.legs)
+    {K : Terms} {Z : PoolTerms} {door : Digest} {batch : P → Option EvmLeg} {name : Digest → Digest}
+    (checks : Checks be K Z batch name) (program : ChecksRun be s e K door) (apart : (e.legs.map (·.key)).Nodup)
+    {gE gP : Leg P} {x : EvmLeg} (zk : batch gE.proof = some x) (mE : gE ∈ e.legs)
     (mP : gP ∈ e.legs) {vE vP : VkAccount} (aE : SolanaSquared.get gE.key s.accounts = some (.vk vE))
-    (aP : SolanaSquared.get gP.key s.accounts = some (.vk vP)) (kP : vP.vk = Z.vk) {S : State} {q : BitVec 64} {T : Nat} (evm : EvmVkAccount K vE S q T) :
-    Done cfg be s s' e K Z door gE gP vE vP S q T := by
+    (aP : SolanaSquared.get gP.key s.accounts = some (.vk vP)) (kP : vP.vk = Z.vk) {S : State} {q : BitVec 64} {T : Nat}
+    (evm : EvmVkAccount K vE S q T name) :
+    Done cfg be s s' e K Z door gE gP vE vP S q T batch name := by
   obtain ⟨fresh, ev, l, written, l', ew, el, _, _, hs⟩ := SolanaSquared.clear_some (SolanaSquared.exec_clears h).2
   obtain ⟨okE, nowE⟩ := legs_at _ el apart gE mE vE (SolanaSquared.writeAll_vk _ ew aE)
   obtain ⟨okP, nowP⟩ := legs_at _ el apart gP mP vP (SolanaSquared.writeAll_vk _ ew aP)
   have acc : s'.accounts = l' := by rw [hs]
   rw [evm.key] at okE
   rw [kP] at okP
-  obtain ⟨x, hx⟩ := checks.evm _ _ okE
-  refine ⟨?_, ⟨checks.pool _ _ okP, acc ▸ nowP⟩, ⟨x, hx, acc ▸ nowE, evm.after hx⟩, fun a => ?_, ?_⟩
+  have hx := checks.evm _ _ _ zk okE
+  refine ⟨?_, ⟨checks.pool _ _ okP, acc ▸ nowP⟩, ⟨x, zk, hx, acc ▸ nowE, evm.after hx⟩, fun a => ?_, ?_⟩
   · rcases ev with ev | ev
     · exact .inl ev
     · refine .inr ?_
@@ -930,12 +1003,14 @@ theorem out_toInt {x : BitVec 64} (h : 0 < x.toNat) (h' : x.toNat < 2 ^ 63) : (-
 the payer's account lost with what the notes paid is what the ledger keeps more for that account with what went to L1; and that is what the reserve gave its
 holders in the token's storage, by the terms' unit. -/
 theorem atomic_to_the_unit {cfg : Config} {be : Backend P} {s s' : L2State} {e : Exec P} (h : SolanaSquared.apply cfg be s (.exec e) = some s')
-    {K : Terms} {Z : PoolTerms} {door : Digest} (checks : Checks be K Z) (program : ChecksRun be s e K door) {gE gP : Leg P} (legs : e.legs = [gE, gP]) (apart : gE.key ≠ gP.key)
+    {K : Terms} {Z : PoolTerms} {door : Digest} {batch : P → Option EvmLeg} {name : Digest → Digest}
+    (checks : Checks be K Z batch name) (program : ChecksRun be s e K door) {gE gP : Leg P}
+    {x : EvmLeg} (zk : batch gE.proof = some x) (legs : e.legs = [gE, gP]) (apart : gE.key ≠ gP.key)
     {vE vP : VkAccount} (aE : SolanaSquared.get gE.key s.accounts = some (.vk vE)) (aP : SolanaSquared.get gP.key s.accounts = some (.vk vP))
-    (kE : vE.vk = K.vk) (kP : vP.vk = Z.vk) (one : Z.asset = K.asset) (token : K.asset ≠ native) {p : P} (ran : e.evidence = .bytecode p)
+    (kE : vE.vk = name K.vk) (kP : vP.vk = Z.vk) (one : Z.asset = K.asset) (token : K.asset ≠ native) {p : P} (ran : e.evidence = .bytecode p)
     (writes : e.writes ≠ []) :
-    ∃ (d : ByteArray) (x : EvmLeg) (y : PoolLeg) (b b' : Nat) (up : BitVec 64), SvmRan K door (SolanaSquared.statementOf s e) d ∧
-      EvmShown K (vE.states e.tx s.slot gE) x ∧ PoolShown Z (vP.states e.tx s.slot gP) y ∧ b' ≤ b ∧ K.unit * (b - b') = u256At d 31152 ∧
+    ∃ (d : ByteArray) (y : PoolLeg) (b b' : Nat) (up : BitVec 64), SvmRan K door (SolanaSquared.statementOf s e) d ∧
+      EvmShown K (vE.states e.tx s.slot gE) x name ∧ PoolShown Z (vP.states e.tx s.slot gP) y ∧ b' ≤ b ∧ K.unit * (b - b') = u256At d 31152 ∧
       flowOf K.slot x.transfers = K.unit * up.toInt ∧
       (b - b' : Int) + y.out.toNat = up.toInt + net (amounts e.exits) K.asset := by
   obtain ⟨_, ev, l, written, l', ew, el, bal, _, _⟩ := SolanaSquared.clear_some (SolanaSquared.exec_clears h).2
@@ -944,7 +1019,7 @@ theorem atomic_to_the_unit {cfg : Config} {be : Backend P} {s s' : L2State} {e :
   obtain ⟨okP, _⟩ := legs_at _ el nd gP (by rw [legs]; simp) vP (SolanaSquared.writeAll_vk _ ew aP)
   rw [kE] at okE
   rw [kP] at okP
-  obtain ⟨x, hx⟩ := checks.evm _ _ okE
+  have hx := checks.evm _ _ _ zk okE
   obtain ⟨y, hy⟩ := checks.pool _ _ okP
   have ev := ev.resolve_left writes
   rw [ran] at ev
@@ -954,7 +1029,7 @@ theorem atomic_to_the_unit {cfg : Config} {be : Backend P} {s s' : L2State} {e :
   obtain ⟨up, dE, flow, _⟩ := hx.moved
   have dE : gE.deltas = [⟨K.asset, up⟩] := dE
   have dP : gP.deltas = [⟨Z.asset, -y.out⟩] := hy.deltas
-  refine ⟨d, x, y, b, b', up, hd, hx, hy, le, paid, flow.symm, ?_⟩
+  refine ⟨d, y, b, b', up, hd, hx, hy, le, paid, flow.symm, ?_⟩
   have ha : e.writes = [(k, .svm n' (some (K.asset, b')) z')] := ha
   have hb : e.writes.map (fun w => (w.1, SolanaSquared.get w.1 s.accounts)) = [(k, some (.svm n (some (K.asset, b)) z))] := hb
   rw [ha] at hb ew
@@ -1227,7 +1302,7 @@ namespace Example
 open Dreggference.Evm.Weth9Solana (sampleInput sampleWords sampleBase sample_rd sample_get sample_u256At sampleBase_size sampleBase_get9
   sampleBase_get10344 sampleBase_get20744 writeAll_size)
 
-def K : Terms := ⟨8453#64, Nat.toAddress 0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2, Nat.toAddress 0x10, 7#64, 1, by decide⟩
+def K : Terms := ⟨8453#64, Nat.toAddress 0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2, Nat.toAddress 0x10, 7#64, 1, by decide, none⟩
 def holder : Address := Nat.toAddress 0x20
 
 def S : State :=
@@ -1413,7 +1488,9 @@ theorem atomic_three_substrate_witness (kP p p' : Digest) :
 end Example
 
 #assert_std_axioms batch_moves Backed.holders backed_at_first digestOf_inj read_is_proved pathOf_refines pathOf_wf pathOf_get pathOf_root opening_inj
-  commit_inj message_inj evm_leg_runs EvmVkAccount.after pool_leg_pays gated_note_is_a_credential_holders svm_pays legs_at legs_solvent
+  stepName_spec named_commit_inj commit_inj message_inj admitWeth9_iff admitWeth9_emitted admitWeth9_mismatch no_batch_without_pin EvmShown.provenance
+  evm_leg_runs EvmVkAccount.after EvmVkAccount.after_step
+  pool_leg_pays gated_note_is_a_credential_holders svm_pays legs_at legs_solvent
   atomic_svm_evm_pool5_exec_sound atomic_to_the_unit one_refused_none_done leaving_is_the_balance holder_can_show takes_next leaveAll_behind
   holder_leaves_alone no_balance_leaves_twice Example.svm_ran Example.ts_ran Example.account_is Example.tx_runs Example.tx_refused
   Example.atomic_three_substrate_witness
