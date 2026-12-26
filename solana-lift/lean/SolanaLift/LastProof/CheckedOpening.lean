@@ -1,0 +1,144 @@
+-- SPDX-License-Identifier: AGPL-3.0-or-later
+import SolanaLift.LastProof.CheckedWeight
+import SolanaLift.LastProof.ClosingClaim
+import SolanaLift.LastProof.ClosingFrame
+
+/-!
+# From verifier execution to the opening of the installed commitment
+
+For an accepted run with defined reads and no conflicting authenticated
+rows, oracle acceptance is equivalent to a single independent check at
+the last multiplication. If the polynomial is zero, the comparison forces
+a zero claim for every weight. Otherwise cancellation makes agreement
+with the reference weight both necessary and sufficient.
+
+The check below is external to the emitted verifier. Its inputs are the
+plan, loaded cap, original bytes and the two actual multiplication inputs.
+-/
+
+namespace SolanaLift.LastProof.OpeningRun
+
+open SolanaLift.Asm Dsig.LastProof.Ext Dsig.Piop Dsig.Piop.Twist
+open Sections (sentAddr weightAddr)
+
+set_option autoImplicit false
+
+def checkClose (p : Plan) (cap : ByteArray) (I : Bytes) (s : VSt) : Bool :=
+  decide (s.elts (sentAddr p cap) = some CommRingOps.zero) || checkWeight p cap I s
+
+def decoded (p : Plan) (cap : ByteArray) (I : Bytes) : Prop :=
+  Opening.accepts p OracleView.roots (oracle p I 0) (OracleView.weight p (circuitName p cap) I)
+    (OracleView.value p (circuitName p cap) I) (trOf p cap I) = true
+
+private theorem cancel_weight {v w c t : Ext} (prod : CommRingOps.mul v w = c) :
+    CommRingOps.mul v t = c ↔ v = CommRingOps.zero ∨ w = t := by
+  constructor
+  · intro eq
+    by_cases z : v = CommRingOps.zero
+    · exact .inl z
+    exact .inr (LawfulIntegralDomain.mul_left_cancel z (prod.trans eq.symm))
+  · rintro (rfl | rfl)
+    · rw [LawfulCommRing.zero_mul] at prod ⊢
+      exact prod
+    · exact prod
+
+private theorem read_eq {s : VSt} {a : Nat} (has : s.has a) (x : Ext) :
+    s.elts a = some x ↔ s.val a = x := by
+  unfold VSt.has at has
+  unfold VSt.val
+  cases h : s.elts a <;> simp_all
+
+attribute [local irreducible] runV mainSteps beforeClose ending sentAddr weightAddr
+
+/-- The first word, opening claim and transcript all come from the same
+run. No oracle soundness assumption enters this equivalence. -/
+theorem decoded_iff_check {p : Plan} {cap : ByteArray} {I : Bytes} (hp : p ∈ plans)
+    (loaded : Installed cap I)
+    (ok : (runV (envOf p cap false) I (mainSteps p cap false) (initV I)).ok)
+    (hf : (runV (envOf p cap false) I (mainSteps p cap false) (initV I)).facts) :
+    collisionAt p cap I ∨
+      (decoded p cap I ↔ checkClose p cap I (beforeClose p cap I) = true) := by
+  have layout := supported_layout p hp
+  rcases accepts_iff_closing hp layout loaded ok hf with clash | closing
+  · exact .inl clash
+  rcases weight_checked hp loaded ok hf with clash | weight
+  · exact .inl clash
+  rcases emitted_claim hp loaded ok hf with clash | folded
+  · exact .inl clash
+  obtain ⟨keep, same⟩ := closing_frame p hp cap I
+  have sent := keep.trans (emitted_table hp ok)
+  have claim := same.trans folded
+  obtain ⟨⟨_, present, _⟩, prod⟩ := emitted_product layout ok hf
+  rw [VSt.val_of _ sent, VSt.val_of _ claim] at prod
+  right
+  refine closing.trans ?_
+  rw [checkClose, Bool.or_eq_true, decide_eq_true_eq, sent, Option.some.injEq, weight, read_eq present]
+  exact cancel_weight prod
+
+/-- A mismatch at a nonzero polynomial rules out accepting the very same
+transcript unless a query conflict can be exhibited. -/
+#tooth wrong_nonzero_weight : ∀ {p : Plan} {cap : ByteArray} {I : Bytes}, p ∈ plans → Installed cap I →
+    (runV (envOf p cap false) I (mainSteps p cap false) (initV I)).ok →
+    (runV (envOf p cap false) I (mainSteps p cap false) (initV I)).facts →
+    (beforeClose p cap I).elts (sentAddr p cap) ≠ some CommRingOps.zero →
+    (beforeClose p cap I).elts (weightAddr p cap) ≠ some (inputWeight p (circuitName p cap) I) →
+    decoded p cap I → collisionAt p cap I := by
+  intro p cap I hp loaded ok hf nz bad acc
+  rcases decoded_iff_check hp loaded ok hf with clash | eq
+  · exact clash
+  have checked := eq.mp acc
+  simp only [checkClose, checkWeight, Bool.or_eq_true, decide_eq_true_eq] at checked
+  exact (checked.elim nz bad).elim
+
+/-- The counted events and the exact decoded transcript are available
+together. The external computation checks no opening equation. -/
+theorem checked_result {p : Plan} {cap : ByteArray} {I : Bytes} (hp : p ∈ plans)
+    (H : Opening.OpeningSound p Opening.alphabet Opening.generators (Opening.msOf p) False)
+    (loaded : Installed cap I)
+    (ok : (runV (envOf p cap false) I (mainSteps p cap false) (initV I)).ok)
+    (hf : (runV (envOf p cap false) I (mainSteps p cap false) (initV I)).facts)
+    (check : checkClose p cap I (beforeClose p cap I) = true) :
+    (collisionAt p cap I ∨ decoded p cap I) ∧ Result p cap I := by
+  have acc := (decoded_iff_check hp loaded ok hf).imp_right fun iff => iff.mpr check
+  exact ⟨acc, result_of_decoded hp (supported_layout p hp) H hf acc⟩
+
+open Trjitt Trjitt.Sbpf
+
+/-- One successful machine call for a supported uncut plan. -/
+theorem checked_one_call (p : Plan) (hp : p ∈ [plan6, plan7, plan8]) (cap : ByteArray)
+    {out : Assembled} (ha : assemble (verifier p cap).functions (verifier p cap).data = .ok out)
+    {vm v : VmState} {s : St} (R : VRel vm s) (hro : vm.mem.rodata.data = out.image.rodata)
+    (hpc : vm.pc = 0) (hfr : vm.frames = #[])
+    (hfp1 : 0x200000000 ≤ (vm.getReg fp).toNat) (hfp2 : (vm.getReg fp).toNat ≤ 0x200000000 + 4096 * 64)
+    {k : Nat} (hrun : runFuel out.prog (Refine.asmHandler (.ofProgram out.prog)) k vm = .halt .ok v)
+    (H : Opening.OpeningSound p Opening.alphabet Opening.generators (Opening.msOf p) False)
+    (ok : (runV (envOf p cap false) s.mem.byte (mainSteps p cap false) (initV s.mem.byte)).ok)
+    (check : checkClose p cap s.mem.byte (beforeClose p cap s.mem.byte) = true) :
+    Installed cap s.mem.byte ∧ (collisionAt p cap s.mem.byte ∨ decoded p cap s.mem.byte) ∧
+    Result p cap s.mem.byte := by
+  have plan : p ∈ plans := List.mem_append_left [plan9, plan10, plan17, plan18] hp
+  obtain ⟨loaded, hf⟩ := verifier_accepts p cap (plans_one cap p hp) ha R hro hpc hfr hfp1 hfp2 hrun ok
+  exact ⟨loaded, checked_result plan H loaded ok hf check⟩
+
+/-- Recorded calls of the same image also recover the final status and
+the statement copied into the state account. -/
+theorem checked_recorded {p : Plan} (hp : p ∈ plans) {cap : ByteArray} {a : MachineCalls.Image p cap}
+    {calls : List (MachineCalls.Call a.out)} {I state : Bytes} {base : UInt64}
+    (runs : MachineCalls.Recorded a calls I state base)
+    (load : ∀ x ∈ calls, x.vm.mem.rodata.data = a.out.image.rodata)
+    (H : Opening.OpeningSound p Opening.alphabet Opening.generators (Opening.msOf p) False)
+    (ok : (runV (envOf p cap false) I (mainSteps p cap false) (initV I)).ok)
+    (check : checkClose p cap I (beforeClose p cap I) = true) :
+    Installed cap I ∧ (∀ x ∈ calls, Installed cap x.entry.mem.byte) ∧
+    calls.length = p.cuts.length + 1 ∧ get64 state base = 2 ∧
+    (∀ j, j < statementWords → get64 state (base + adr (saidAt + 8*j)) = get64 I (adr (statementAt + 8*j))) ∧
+    (collisionAt p cap I ∨ decoded p cap I) ∧ Result p cap I := by
+  obtain ⟨loaded, hf⟩ := runs.accepts_installed load ok
+  exact ⟨loaded, (runs.installed load).2, runs.count, runs.checked.1, runs.checked.2,
+    checked_result hp H loaded ok hf check⟩
+
+end SolanaLift.LastProof.OpeningRun
+
+#assert_std_axioms SolanaLift.LastProof.OpeningRun.decoded_iff_check
+  SolanaLift.LastProof.OpeningRun.wrong_nonzero_weight SolanaLift.LastProof.OpeningRun.checked_result
+  SolanaLift.LastProof.OpeningRun.checked_one_call SolanaLift.LastProof.OpeningRun.checked_recorded

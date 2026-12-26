@@ -90,7 +90,7 @@ def Result (p : Plan) (cap : ByteArray) (I : Bytes) : Prop :=
          (Front.coins p name I) (Front.sent p name I)) ∨
      ∃ i, ∃ h : i < tr.length, bad i (tr.take i) (tr[i]'h).1 (tr[i]'h).2 = true)
 
-private theorem result_of_decoded {p : Plan} {cap : ByteArray} {I : Bytes} (hp : p ∈ plans)
+theorem result_of_decoded {p : Plan} {cap : ByteArray} {I : Bytes} (hp : p ∈ plans)
     (layout : Front.Layout p)
     (H : Opening.OpeningSound p Opening.alphabet Opening.generators (Opening.msOf p) False)
     (hf : (runV (envOf p cap false) I (mainSteps p cap false) (initV I)).facts)
@@ -240,5 +240,6 @@ end SolanaLift.LastProof.OpeningRun
 
 #assert_std_axioms SolanaLift.LastProof.OpeningRun.accepts_iff_closing
   SolanaLift.LastProof.OpeningRun.emitted_product SolanaLift.LastProof.OpeningRun.tooth_changed_target
+  SolanaLift.LastProof.OpeningRun.result_of_decoded
   SolanaLift.LastProof.OpeningRun.decoded_of_operands SolanaLift.LastProof.OpeningRun.result_of_operands
   SolanaLift.LastProof.OpeningRun.one_call SolanaLift.LastProof.OpeningRun.recorded
