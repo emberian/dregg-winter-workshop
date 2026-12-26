@@ -27,6 +27,7 @@ use panzk_zkvm::solana_squared::slot_encrypt::{
 use dsig_solana_wire::samasika::Tip;
 use dsig_solana_wire::crossing::marked;
 use dsig_solana_wire::ledger_run::{ACCOUNT, CALL, Crossing, EMPTY_DATA, VALUE, carried, is_token};
+use std::borrow::Cow;
 use std::cell::RefCell;
 pub mod custody;
 
@@ -78,7 +79,7 @@ use panzk_zkvm::solana_squared::private_l3::{self, Pays, PrivateLeg};
 use panzk_zkvm::solana_squared::routed_nullifiers::Bucket;
 use panzk_zkvm::solana_squared::self_upgrade;
 use panzk_zkvm::solana_squared::shielded_amm::{self as amm, Buy, Consolidation, FlowBatch, FlowPaid, FlowSelfSettle, FlowSpend, Hash, OpenedFlow, Opening, Shielded, ShieldedKey, Spend};
-use panzk_zkvm::solana_squared::shielded_note::{consolidate_binding, exit_binding, flow_ciphertext_digest, flow_order_binding, flow_self_settle_binding, renew_binding};
+use panzk_zkvm::solana_squared::shielded_note::{consolidate_binding, exit_binding, flow_ciphertext_digest, flow_order_binding_of, flow_self_settle_binding, renew_binding};
 use panzk_zkvm::solana_squared::slot_encrypt::{SealedPayload, SingleUseTicketEnvelope, TicketSlab};
 use panzk_zkvm::solana_squared::step::child::Code;
 use panzk_zkvm::solana_squared::step::claims::{Claim, key_of, solana_run, stripped_in_draft, vk_of};
@@ -1944,10 +1945,29 @@ impl From<MempoolAction> for PublicItem {
 }
 
 /// What an item has beside its action.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct Beside {
     seed: Option<[u8; 32]>,
     paid: Option<[u8; 64]>,
+    spend: Option<Box<Spend>>,
+    merge: Option<Box<Consolidation>>,
+}
+
+impl Beside {
+    /// The same proof supplies the cancellation lookup and both trials.
+    fn read(action: &MempoolAction) -> Result<Self, String> {
+        let mut b = Self::default();
+        match action {
+            MempoolAction::ShieldedExit { spend_wire_hex: x, .. } | MempoolAction::ShieldedRenew { spend_wire_hex: x, .. } => {
+                b.spend = Some(Box::new(Spend::from_bytes(&unhex("a spend", x)?).ok_or("not a spend")?));
+            }
+            MempoolAction::ShieldedConsolidate { consolidation_wire_hex: x, .. } => {
+                b.merge = Some(Box::new(Consolidation::from_bytes(&unhex("a consolidation", x)?).ok_or("not a consolidation")?));
+            }
+            _ => {}
+        }
+        Ok(b)
+    }
 }
 
 /// A payment of the faucet, before its signature.
@@ -2346,7 +2366,7 @@ struct FlowSwap {
 
 struct Fill {
     spend: Spend,
-    ciphertext: FlowOrderCiphertext,
+    ciphertext: Hash,
     payout: ShieldedRecordWire,
     change: Option<ShieldedRecordWire>,
     clean: bool,
@@ -2969,9 +2989,9 @@ impl Work {
                 self.run(&Transaction { salt, legs, ..Transaction::default() }, vec![Proof::Shielded(Box::new(m.leg))])?;
                 Ok(json!({ "escrow_cm": hex::encode(escrow_cm), "money": hex::encode(money_cm), "goods": hex::encode(goods_cm) }))
             }
-            MempoolAction::ShieldedRenew { spend_wire_hex, kept, admission_hex } => {
+            MempoolAction::ShieldedRenew { kept, admission_hex, .. } => {
                 let p = env.pool.as_ref().ok_or("no shielded account")?;
-                let spend = Spend::from_bytes(&unhex("a spend", spend_wire_hex)?).ok_or("not a spend")?;
+                let spend = *beside.spend.ok_or("not a spend")?;
                 let notes = self.state.notes.as_deref().ok_or("no shielded account")?;
                 recorded(Some(kept), &spend.made[0])?;
                 fresh(env, self, notes, &spend, 0, &renew_binding(&notes.scope()))?;
@@ -2985,10 +3005,9 @@ impl Work {
                 self.run(&Transaction { salt, legs, ..Transaction::default() }, vec![Proof::Shielded(Box::new(m.leg))])?;
                 Ok(json!({ "commitment": hex::encode(made[0]) }))
             }
-            MempoolAction::ShieldedConsolidate { consolidation_wire_hex, kept, admission_hex } => {
+            MempoolAction::ShieldedConsolidate { kept, admission_hex, .. } => {
                 let p = env.pool.as_ref().ok_or("no shielded account")?;
-                let consolidation = Consolidation::from_bytes(&unhex("a consolidation", consolidation_wire_hex)?)
-                    .ok_or("not a consolidation")?;
+                let consolidation = *beside.merge.ok_or("not a consolidation")?;
                 let notes = self.state.notes.as_deref().ok_or("no shielded account")?;
                 recorded(Some(kept), &consolidation.out_cm)?;
                 fresh_consolidate(env, self, notes, &consolidation, &consolidate_binding(&notes.scope()))?;
@@ -3003,9 +3022,9 @@ impl Work {
                 self.run(&Transaction { salt, legs, ..Transaction::default() }, vec![Proof::Shielded(Box::new(m.leg))])?;
                 Ok(json!({ "commitment": hex::encode(out_cm) }))
             }
-            MempoolAction::ShieldedExit { to_hex, lamports, fee, spend_wire_hex, change, admission_hex } => {
+            MempoolAction::ShieldedExit { to_hex, lamports, fee, change, admission_hex, .. } => {
                 let p = env.pool.as_ref().ok_or("no shielded account")?;
-                let (to, spend) = (decode_hex_exact::<32>("to_hex", to_hex)?, Spend::from_bytes(&unhex("a spend", spend_wire_hex)?).ok_or("not a spend")?);
+                let (to, spend) = (decode_hex_exact::<32>("to_hex", to_hex)?, *beside.spend.ok_or("not a spend")?);
                 let out = lamports.checked_add(*fee).filter(|n| *n < LIMIT && *lamports != 0).ok_or("an amount")?;
                 let notes = self.state.notes.as_deref().ok_or("no shielded account")?;
                 recorded(change.as_ref(), &spend.made[0])?;
@@ -4085,7 +4104,7 @@ impl Draft {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.items.is_empty() && self.deposits.is_empty() && !self.goes_on
+        self.results.is_empty() && self.deposits.is_empty() && !self.goes_on
     }
 
     pub fn deposits(&self) -> usize {
@@ -4175,13 +4194,15 @@ impl Draft {
                 return Err("a frozen vault cannot unwind a pending flow escrow".into());
             }
         }
-        self.apply_item(env, item)
+        self.apply_item(env, Cow::Owned(item))
     }
 
-    /// Public replay sees orders after the sequencer has removed private keeper capabilities.
-    pub(crate) fn apply_item(&mut self, env: &mut Env, mut item: PublicItem) -> Result<(), String> {
+    /// A proposer keeps the items it takes. Replay already has them in
+    /// PublicPart and needs only their compact result positions.
+    fn apply_item(&mut self, env: &mut Env, mut item: Cow<'_, PublicItem>) -> Result<(), String> {
+        let proposing = matches!(&item, Cow::Owned(_));
         let cap = env.read_cap(&item.action, self.w.slot())?;
-        if let MempoolAction::FlowCurveOrder { keeper_cap_hex, .. } = &mut item.action {
+        if cap.is_some() && let MempoolAction::FlowCurveOrder { keeper_cap_hex, .. } = &mut item.to_mut().action {
             *keeper_cap_hex = None;
         }
         let size = item_size(&item)?;
@@ -4196,7 +4217,10 @@ impl Draft {
         if let Some((cm, cap, until)) = cap {
             env.flow_caps.keep(self.w.slot(), cm, cap, until);
         }
-        self.take_in(step, item);
+        self.take_in(step);
+        if proposing {
+            self.items.push(item.into_owned());
+        }
         self.bytes += size;
         Ok(())
     }
@@ -4216,7 +4240,7 @@ impl Draft {
     fn read(&mut self, env: &mut Env, item: &PublicItem) -> Result<Step, String> {
         self.may_take(env, &item.action)?;
         match &item.action {
-            MempoolAction::FlowCurveOrder { .. } => match self.flow_order(env, &item.action, Some(self.items.len())) {
+            MempoolAction::FlowCurveOrder { .. } => match self.flow_order(env, &item.action, Some(self.results.len())) {
                 // One that waited and is good no more leaves the window by this batch.
                 Err(e) if self.waited(&item.action) => Ok(Step::Lost(e)),
                 r => r.map(Step::FlowSwap),
@@ -4249,7 +4273,7 @@ impl Draft {
                             return Err("invalid envelope fee signature".into());
                         }
                         let salt = envelope_fee_salt(&wire);
-                        tried_with(env, &mut self.w, |_, w| {
+                        tried_with(env, &mut self.w, (), |_, w, ()| {
                             let v = vk_account(w.batch.ledger(), &key)?;
                             let com = narrow(&v.commitment).ok_or("a commitment")?;
                             let legs = vec![leg(key, com, -signed(amount)?, (NATIVE, 0), Auth::Claimed)];
@@ -4261,8 +4285,8 @@ impl Draft {
                 }
                 Ok(Step::GgEnvelope(pkt))
             }
-            MempoolAction::FissionOrder { .. } if env.proved => self.order(env, &item.action, Some(self.items.len())).map(Step::Order),
-            MempoolAction::FissionOrder { .. } => self.trade(env, &item.action, Some(self.items.len())).map(Step::Trade),
+            MempoolAction::FissionOrder { .. } if env.proved => self.order(env, &item.action, Some(self.results.len())).map(Step::Order),
+            MempoolAction::FissionOrder { .. } => self.trade(env, &item.action, Some(self.results.len())).map(Step::Trade),
             // They move nothing in the ledger until the batch ends.
             a @ (MempoolAction::Name { .. } | MempoolAction::NameLetter { .. } | MempoolAction::Piece { .. } | MempoolAction::Door { .. }) => {
                 let told = self.w.try_append(|w| {
@@ -4280,7 +4304,7 @@ impl Draft {
                     _ => unreachable!("an order or a quote"),
                 };
                 let there = self.venues.iter().filter(|t| t.venue() == *at).count();
-                let t = markets::Trade::read(env, &self.w, self.items.len(), there, act)?;
+                let t = markets::Trade::read(env, &self.w, self.results.len(), there, act)?;
                 Ok(Step::Venue(t, touches(env, &item.action)))
             }
             a => {
@@ -4292,28 +4316,18 @@ impl Draft {
                 let beside = Beside {
                     seed: item.seed_hex.as_deref().map(|s| decode_hex_exact("a seed", s)).transpose()?,
                     paid: item.paid_hex.as_deref().map(|s| decode_hex_exact("a signature", s)).transpose()?,
+                    ..Beside::read(a)?
                 };
                 // An owner that spends its note otherwise takes back the intent of it.
-                let back = match a {
-                    MempoolAction::ShieldedExit { spend_wire_hex: x, .. } | MempoolAction::ShieldedRenew { spend_wire_hex: x, .. } => {
-                        let nfs = Spend::from_bytes(&unhex("a spend", x)?).ok_or("not a spend")?.nullifiers;
-                        self.swaps.spending(&nfs)
-                    }
-                    MempoolAction::ShieldedConsolidate { consolidation_wire_hex: x, .. } => {
-                        let nfs = Consolidation::from_bytes(&unhex("a consolidation", x)?)
-                            .ok_or("not a consolidation")?
-                            .active_nullifiers();
-                        self.swaps.spending(&nfs)
-                    }
-                    _ => None,
-                };
-                let told = tried_with(env, &mut self.w, |env, w| w.act(env, a, beside), Env::takes)?;
+                let back = beside.spend.as_ref().and_then(|s| self.swaps.spending(&s.nullifiers))
+                    .or_else(|| beside.merge.as_ref().and_then(|m| self.swaps.spending(&m.active_nullifiers())));
+                let told = tried_with(env, &mut self.w, beside, |env, w, b| w.act(env, a, b), Env::takes)?;
                 Ok(Step::Moves { told, back })
             }
         }
     }
 
-    fn take_in(&mut self, step: Step, item: PublicItem) {
+    fn take_in(&mut self, step: Step) {
         let told = match step {
             Step::FlowSwap(s) => {
                 self.last_flow = s.item.map(|at| (at, s.intent));
@@ -4352,7 +4366,6 @@ impl Draft {
             }
         };
         self.results.push(told);
-        self.items.push(item);
     }
 
     /// Whether `a` is an intent of the window.
@@ -4449,7 +4462,8 @@ impl Draft {
         }
         env.checked(|| crate::inputs::check_flow_admission(env, &ciphertext, &spend.made[2], flow_admit_hex.as_deref()))?;
         recorded(change.as_ref(), &spend.made[1])?;
-        fresh(env, &self.w, notes, &spend, 0, &flow_order_binding(&notes.scope(), &venue_id, *until, &wire))?;
+        let ciphertext = flow_ciphertext_digest(&wire);
+        fresh(env, &self.w, notes, &spend, 0, &flow_order_binding_of(&notes.scope(), &venue_id, *until, &ciphertext))?;
         let clean = self.w.passes(env, &spend, admission_hex.as_deref(), true)?;
         env.takes()?;
         let limit = notes.key.slots() * 64;
@@ -4668,7 +4682,7 @@ impl Draft {
         let to_spend = |i: &usize| {
             let s = &self.swaps[*i];
             let f = s.fill.as_ref().ok_or("a replay receipt cannot pay an order")?;
-            Ok::<_, String>(FlowSpend { spend: f.spend.clone(), until: s.intent.until, ciphertext: flow_ciphertext_digest(&f.ciphertext.to_bytes()) })
+            Ok::<_, String>(FlowSpend { spend: f.spend.clone(), until: s.intent.until, ciphertext: f.ciphertext })
         };
         let orders: Vec<FlowSpend> = kept_of.iter().map(to_spend).collect::<Result<_, _>>()?;
         let waiting: Vec<FlowSpend> = waiting_of.iter().map(to_spend).collect::<Result<_, _>>()?;
@@ -5088,7 +5102,7 @@ impl Draft {
                 Ok(())
             }
             _ => {
-                tried(env, &mut self.w, |env, w| w.act(env, &a, Beside::default()))?;
+                tried_with(env, &mut self.w, Beside::read(&a), |env, w, b| w.act(env, &a, b?), |_| Ok(()))?;
                 Ok(())
             }
         }
@@ -5102,15 +5116,15 @@ impl Draft {
 
 /// Check the action alone, then append it under a checkpoint of the accepted prefix.
 fn tried<R>(env: &mut Env, w: &mut Work, f: impl Fn(&Env, &mut Work) -> Result<R, String>) -> Result<R, String> {
-    tried_with(env, w, f, |_| Ok(()))
+    tried_with(env, w, (), |env, w, ()| f(env, w), |_| Ok(()))
 }
 
 /// Public actions have one more check after the room check, still inside the trial.
-fn tried_with<R>(
-    env: &mut Env, w: &mut Work, f: impl Fn(&Env, &mut Work) -> Result<R, String>, finish: impl FnOnce(&Env) -> Result<(), String>,
+fn tried_with<R, T: Clone>(
+    env: &mut Env, w: &mut Work, input: T, f: impl Fn(&Env, &mut Work, T) -> Result<R, String>, finish: impl FnOnce(&Env) -> Result<(), String>,
 ) -> Result<R, String> {
     let alone = |env: &mut Env| w.isolated(|alone| {
-        f(env, alone)?;
+        f(env, alone, input.clone())?;
         // The vault program pays no exit to the vault itself (`bridge::claim`), so whoever sent lamports there would have lost them, and the batch's settler the rent of its record. That is so whatever
         // kind of action it is that they leave by.
         if alone.batch.exits().iter().any(|x| x.to == key_of(&env.instance)) {
@@ -5125,7 +5139,7 @@ fn tried_with<R>(
     env.checked(|| good)?;
     env.takes()?;
     w.try_append(|next| {
-        let r = f(env, next)?;
+        let r = f(env, next, input)?;
         next.state.shown_to(env);
         next.fits(env)?;
         finish(env)?;
@@ -5371,11 +5385,11 @@ fn consume(env: &Env, count: usize) -> Result<(), String> {
 }
 
 impl IdleOrder {
-    fn apply(&self, d: &mut Draft, env: &Env, item: &PublicItem) -> Result<Result<(), String>, String> {
+    fn apply(&self, d: &mut Draft, env: &Env) -> Result<Result<(), String>, String> {
         consume(env, self.checks)?;
         d.named.extend(self.named);
         let Some(at) = self.at else { return Ok(Err("order refused".into())) };
-        if at != d.items.len() || self.charge > MOST_ITEMS - d.bytes {
+        if at != d.results.len() || self.charge > MOST_ITEMS - d.bytes {
             return Err("inconsistent order receipt".into());
         }
         d.bytes += self.charge;
@@ -5390,7 +5404,7 @@ impl IdleOrder {
         } else {
             Step::Lost("an intent no longer good".into())
         };
-        d.take_in(step, item.clone());
+        d.take_in(step);
         Ok(Ok(()))
     }
 }
@@ -5535,10 +5549,10 @@ fn run(env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[Unsealed], 
         let r = if envelope_of(&item.action).is_some_and(|e| !opening.remove(&tickets::number(tickets::ticket_of(&e)))) {
             Err("duplicate or unopened ticket".into())
         } else if let Some(receipt) = receipts.orders.get(&index) {
-            receipt.apply(&mut d, env, item)?
+            receipt.apply(&mut d, env)?
         } else if replay.is_none() && matches!(item.action, MempoolAction::FlowCurveOrder { .. }) {
-            let (at, bytes, checks) = (d.items.len(), d.bytes, noted(env));
-            let r = d.apply_item(env, item.clone());
+            let (at, bytes, checks) = (d.results.len(), d.bytes, noted(env));
+            let r = d.apply_item(env, Cow::Borrowed(item));
             let intent = d.last_flow.filter(|entry| entry.0 == at).map(|entry| entry.1);
             idle.orders.insert(index, IdleOrder {
                 at: r.is_ok().then_some(at), charge: d.bytes - bytes, checks: noted(env) - checks,
@@ -5546,7 +5560,7 @@ fn run(env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[Unsealed], 
             });
             r
         } else {
-            d.apply_item(env, item.clone())
+            d.apply_item(env, Cow::Borrowed(item))
         };
         placed.push(r.is_ok());
         results.push(r.map(|()| Value::Null));
@@ -5830,6 +5844,7 @@ mod tests {
     use panzk_zkvm::solana_squared::shielded_amm::NoteRecord;
 
     use crate::holder::Holder;
+    use panzk_zkvm::solana_squared::shielded_note::flow_order_binding;
     use panzk_zkvm::solana_squared::step::{HiddenBatch, Keys};
 
     const SOL: u64 = 1_000_000_000;
@@ -6072,6 +6087,14 @@ mod tests {
         for j in 0..1000 {
             assert_eq!(rebuilt.has_offered_ticket((2, j)), j % 2 == 0);
         }
+        let mut replay = Draft::new(&mut env, &pre, &[]).unwrap();
+        for item in draft.items() {
+            replay.apply_item(&mut env, Cow::Borrowed(item)).unwrap();
+        }
+        assert!(!replay.is_empty());
+        assert!(replay.items().is_empty());
+        assert_eq!(replay.results, draft.results);
+        assert_eq!(replay.bytes, draft.bytes);
     }
 
     #[test]
@@ -7288,7 +7311,8 @@ mod tests {
         assert!(sum_of(&t.member, &other).unwrap_err().contains("fee commitment"));
         let a = t.batch(&[], orders.iter().map(|o| o.0.clone()).collect(), &[]);
         assert!(a.results.iter().all(|r| r.as_ref().is_ok_and(|r| r["met"] == json!(false) && r["waits"] == json!(false))), "{:?}", a.results);
-        assert_eq!(Idle::read(&a.script.public).unwrap().1.orders.len(), 2);
+        let (_, idle) = Idle::read(&a.script.public).unwrap();
+        assert_eq!(idle.orders.values().map(|r| r.at).collect::<Vec<_>>(), [Some(0), Some(1)]);
         assert!(a.script.public.len() * 5 < a.signed_inputs().unwrap().len());
         assert!(t.state.cleared.is_none() && t.state.pool == before.pool && held(&t.state) == held(&before));
         assert_eq!(before.ledger.fees, t.state.ledger.fees, "an unspent order pays nothing");
@@ -7363,11 +7387,17 @@ mod tests {
             payout: ShieldedRecordWire { commitment_hex: String::new(), leaf_index: 0, ciphertext_hex: String::new(), body_hex: String::new(), sealed_hex: None },
             change: None, keeper_cap_hex: None, admission_hex: None,
         };
-        let part = PublicPart { items: vec![action.into()], deposits: vec!["01".into()], ..Default::default() };
+        let kept = MempoolAction::CreateAccount { vk: [1; 4], commitment: [2; 4], number: 3, signer_pubkey_hex: None };
+        let mut part = PublicPart {
+            items: vec![action.into(), kept.into()], deposits: vec!["01".into()], step_keys: vec!["02".into()],
+            open_tickets: vec![3], opened_ggm_hex: vec!["04".into()], ..Default::default()
+        };
         let mut idle = Idle::default();
         idle.orders.insert(0, IdleOrder { at: None, charge: 0, checks: 0, named: None, intent: None, opened: false });
         let (public, inputs) = idle.script(&part, None).unwrap();
         assert_eq!(inputs.unwrap(), part.inputs());
+        part.items.remove(0);
+        assert_eq!(script_parts(&public).1, part.to_bytes());
         let mut script = Script { public, opened: vec![], drawn: None, checks: vec![], epoch_openings: vec![Some(vec![1, 2])] };
         let b = script.to_bytes();
         assert!(b.len() < 1024);
