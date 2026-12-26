@@ -339,7 +339,7 @@ fn custody_programs_use_the_manifest_keys() {
     m.custody.as_mut().unwrap().escape_circuit = [2; 32];
     program_keys(&m, &net, &keys).unwrap();
     let c = m.proof_programs().unwrap();
-    for ((name, _), id) in COMPANIONS.into_iter().zip([c.stake, m.trampoline_program_id().unwrap().unwrap(), c.decider]) {
+    for (name, id) in ["stake", "trampoline", "last_proof"].into_iter().zip([c.stake, m.trampoline_program_id().unwrap().unwrap(), c.decider]) {
         let bytes: Vec<u8> = serde_json::from_slice(&fs::read(keys.join(format!("{name}.json"))).unwrap()).unwrap();
         assert_eq!(SigningKey::from_keypair_bytes(&bytes.try_into().unwrap()).unwrap().verifying_key().to_bytes(), id);
     }

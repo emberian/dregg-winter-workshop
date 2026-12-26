@@ -30,6 +30,10 @@ pub struct Programs {
     /// instruction for them. `None` where the ledger runs no program of Solana.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crossing: Option<Address>,
+    /// The program that writes the receipts of the way out of a frozen vault. The program of a last proof is of one circuit, so it is not
+    /// the one that writes those of a batch. `None` where one program writes both.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escape_verifier: Option<Address>,
 }
 
 impl Programs {
@@ -40,9 +44,13 @@ impl Programs {
         let pool = self.pool(vault, mint);
         Pubkey::find_program_address(&[b"SSQSTBND", pool.as_ref()], &self.stake.into()).0
     }
+    /// The program whose receipts the vault takes for a batch, or for the way out of it frozen.
+    pub fn verifier(&self, escape: bool) -> Address {
+        self.escape_verifier.filter(|_| escape).unwrap_or(self.decider)
+    }
     fn pin(&self, vault: &Address, escape: bool) -> Address {
         if escape {
-            vault::escape_vk_hash_v3(&HostKeccak256, &self.decider, &self.escape_circuit, vault)
+            vault::escape_vk_hash_v3(&HostKeccak256, &self.verifier(true), &self.escape_circuit, vault)
         } else {
             vault::settle_vk_hash_v3(&HostKeccak256, &self.decider, &self.batch_circuit, vault)
         }
@@ -455,7 +463,7 @@ impl<R: L1Rpc> VaultClient<R> {
             return Err("the operator must be the first producer".into());
         }
         let tramp = self.trampoline_program_id.ok_or("missing trampoline program")?;
-        let ids = [self.program_id, tramp, p.stake, p.decider];
+        let ids: Vec<Address> = [self.program_id, tramp, p.stake, p.decider].into_iter().chain(p.escape_verifier).chain(p.crossing).collect();
         if ids.iter().enumerate().any(|(i, k)| *k == [0; 32] || ids[..i].contains(k))
             || p.batch_circuit == [0; 32]
             || p.escape_circuit == [0; 32]
@@ -674,7 +682,7 @@ impl<R: L1Rpc> VaultClient<R> {
         let p = &self.settings()?.programs;
         let a = self
             .account(&at.into())?
-            .filter(|a| a.owner == p.decider && a.data.len() >= 448)
+            .filter(|a| a.owner == p.verifier(escape) && a.data.len() >= 448)
             .ok_or("missing verifier receipt or wrong owner")?;
         let d = a.data;
         let circuit = if escape { p.escape_circuit } else { p.batch_circuit };

@@ -206,7 +206,7 @@ impl<R: L1Rpc> VaultClient<R> {
         } else {
             p.batch_circuit
         };
-        let verifier = Pubkey::new_from_array(p.decider);
+        let verifier = Pubkey::new_from_array(p.verifier(escape));
         let payer = self.payer()?;
         let me = payer.pubkey();
         let decider = state_size == DECIDER_STATE && bytes.len() == ssqbdec1::PAYLOAD;
@@ -239,7 +239,7 @@ impl<R: L1Rpc> VaultClient<R> {
             ])
         };
         let step = |first| -> Result<u8, String> {
-            let Some(s) = self.account(&state)?.filter(|a| a.owner == p.decider) else {
+            let Some(s) = self.account(&state)?.filter(|a| a.owner == verifier.to_bytes()) else {
                 return if first {
                     Ok(0)
                 } else {
@@ -346,13 +346,13 @@ impl<R: L1Rpc> VaultClient<R> {
             Ok(true)
         };
         let refund = || -> Result<bool, String> {
-            let Some(d) = header(state, p.decider, 136)? else {
+            let Some(d) = header(state, verifier.to_bytes(), 136)? else {
                 return Ok(false);
             };
             if d.len() != 136 || d[40..72] != buffer.to_bytes() || d[72..104] != digest || d[104..136] != me.to_bytes() {
                 return Err("cannot refund another proof's verifier account".into());
             }
-            self.close_receipt(receipt)?;
+            self.close_receipt_of(receipt, verifier)?;
             Ok(true)
         };
 
@@ -466,7 +466,7 @@ impl<R: L1Rpc> VaultClient<R> {
             .account(&state)?
             .is_some_and(|a| a.owner == verifier.to_bytes())
         {
-            instructions.push(self.close_receipt_ix(state.to_bytes())?);
+            instructions.push(self.close_receipt_ix(state.to_bytes(), verifier)?);
         }
         if instructions.is_empty() {
             return Ok(0);
@@ -474,7 +474,7 @@ impl<R: L1Rpc> VaultClient<R> {
         self.send(&instructions, &[payer], HEAVY_UNITS)
     }
 
-    fn close_receipt_ix(&self, receipt: Address) -> Result<Instruction, String> {
+    fn close_receipt_ix(&self, receipt: Address, verifier: Pubkey) -> Result<Instruction, String> {
         let payer = self.payer()?;
         let accounts = vec![
             AccountMeta::new_readonly(payer.pubkey(), true),
@@ -482,15 +482,19 @@ impl<R: L1Rpc> VaultClient<R> {
             rw(payer.pubkey()),
         ];
         Ok(Instruction {
-            program_id: self.settings()?.programs.decider.into(),
+            program_id: verifier,
             accounts,
             data: vec![2],
         })
     }
 
     pub fn close_receipt(&self, receipt: Address) -> Result<u64, String> {
+        self.close_receipt_of(receipt, self.settings()?.programs.decider.into())
+    }
+
+    fn close_receipt_of(&self, receipt: Address, verifier: Pubkey) -> Result<u64, String> {
         self.send(
-            &[self.close_receipt_ix(receipt)?],
+            &[self.close_receipt_ix(receipt, verifier)?],
             &[self.payer()?],
             HEAVY_UNITS,
         )

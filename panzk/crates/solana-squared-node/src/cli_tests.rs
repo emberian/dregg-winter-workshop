@@ -499,7 +499,7 @@ fn demo_flags_and_credentials_faucet_wire_cleanly() {
 fn a_proof_network_without_its_circuits_is_not_opened() {
     let tmp = tempfile::tempdir().unwrap();
     let made = generate_cluster_configs(&small(tmp.path().join("net"))).unwrap();
-    let unnamed = crate::l1::clean::Programs { stake: [1; 32], decider: [2; 32], batch_circuit: [0; 32], escape_circuit: [0; 32], epoch_key_hash: [0; 32], force_window: 1, crossing: None };
+    let unnamed = crate::l1::clean::Programs { stake: [1; 32], decider: [2; 32], batch_circuit: [0; 32], escape_circuit: [0; 32], epoch_key_hash: [0; 32], force_window: 1, crossing: None, escape_verifier: None };
     let m = NetworkManifest { custody: Some(unnamed), ..made.manifest.clone() };
     m.save(&made.network).unwrap();
     let net = made.network.parent().unwrap();

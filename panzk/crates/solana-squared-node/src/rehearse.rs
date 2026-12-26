@@ -594,28 +594,17 @@ fn solana_key(path: &Path) -> Result<[u8; 32], String> {
     Ok(k.verifying_key().to_bytes())
 }
 
-/// The deployment directory has exactly the program bytes every node receives.
-/// Where the validator deploys them, its CLI needs keypairs for those same IDs.
-const COMPANIONS: [(&str, &str); 3] = [
-    ("stake", crate::vault_program::STAKE_SO_ENV),
-    ("trampoline", crate::vault_program::TRAMPOLINE_SO_ENV),
-    ("last_proof", crate::vault_program::LAST_PROOF_SO_ENV),
-];
-
+/// The keys of the addresses of the programs beside a proof vault, as the CLI of a validator reads them.
 fn program_keys(m: &crate::config::NetworkManifest, net: &Path, keys: &Path) -> Result<(), String> {
-    let Some(c) = m.proof_programs() else { return Ok(()) };
     crate::vault_program::circuits_named(m)?;
-    let trampoline = m.trampoline_program_id()?.ok_or("no trampoline program ID")?;
-    for (file, id) in [("stake", c.stake), ("trampoline", trampoline), ("decider", c.decider)] {
-        let from = net.join("keys").join(format!("{file}.key"));
-        let k = crate::config::load_ed25519_signing_key(&from)
-            .map_err(|e| format!("{e}. Rehearsal deploys fresh programs. Unset SOLANA_SQUARED_{}_PROGRAM_ID", file.to_uppercase()))?;
-        if k.verifying_key().to_bytes() != id {
-            return Err(format!("{file}.key differs from network.toml"));
+    for b in crate::vault_program::beside(m)? {
+        let k = crate::config::load_ed25519_signing_key(net.join("keys").join(b.key))
+            .map_err(|e| format!("{e}. A rehearsal deploys programs of its own: unset the variable that names the address of {}", b.so))?;
+        if k.verifying_key().to_bytes() != b.id {
+            return Err(format!("{} differs from network.toml", b.key));
         }
-        let name = if file == "decider" { "last_proof" } else { file };
         let bytes = serde_json::to_vec(&k.to_keypair_bytes().to_vec()).map_err(|e| e.to_string())?;
-        crate::config::write_private(&keys.join(format!("{name}.json")), &bytes)?;
+        crate::config::write_private(&keys.join(format!("{}.json", b.name())), &bytes)?;
     }
     Ok(())
 }
@@ -699,9 +688,8 @@ fn up(p: &Plan) -> Result<Net, String> {
             if fs::read(&so).map_err(|e| e.to_string())? != crate::vault_program::LEAN {
                 return Err("solana.custody requires this build's vault_node.so".into());
             }
-            for (name, _) in COMPANIONS {
-                let file = format!("{name}.so");
-                fs::copy(deployed.join(&file), net.join(&file)).map_err(|e| format!("{file}: {e}"))?;
+            for b in crate::vault_program::beside(&made.manifest)? {
+                fs::copy(deployed.join(b.so), net.join(b.so)).map_err(|e| format!("{}: {e}", b.so))?;
             }
         }
         Ok(())
@@ -711,9 +699,7 @@ fn up(p: &Plan) -> Result<Net, String> {
         steps.step("deploy the programs", || {
             let at = format!("{}/solana", p.root(chain));
             let mut names = vec!["vault", "verifier"];
-            if p.solana.custody {
-                names.extend(COMPANIONS.map(|(name, _)| name));
-            }
+            names.extend(crate::vault_program::beside(&made.manifest)?.iter().map(|b| b.name()));
             let mut files = vec![deployer.clone()];
             for name in &names {
                 files.push(keys.join(format!("{name}.json")));
@@ -827,11 +813,9 @@ fn start_own(p: &Plan, chain: &Machine, binary: &str, net: &Path) -> Result<(), 
     // A process is known by its directory, which its command names.
     let mut files = vec![net.join("vault.so"), net.join("verifier.so")];
     let mut env = vec![format!("DSIG_SOLANA_SBF_SO={dir}/verifier.so")];
-    if p.solana.custody {
-        for (name, var) in COMPANIONS {
-            files.push(net.join(format!("{name}.so")));
-            env.push(format!("{var}={dir}/{name}.so"));
-        }
+    for b in crate::vault_program::beside(&crate::config::NetworkManifest::load(net.join("network.toml"))?)? {
+        files.push(net.join(b.so));
+        env.push(format!("{}={dir}/{}", b.var, b.so));
     }
     chain.put(&files.iter().map(PathBuf::as_path).collect::<Vec<_>>(), &dir)?;
     let net = net.display();

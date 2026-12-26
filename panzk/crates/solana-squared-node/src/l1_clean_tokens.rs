@@ -39,6 +39,7 @@ fn tokens_in_the_queue_go_back_and_the_queue_goes_on() {
     let dir = tempfile::tempdir().unwrap();
     let mut made = generate_cluster_configs(&KeygenOptions {
         pool: false,
+        custody: true,
         // The room is the ledger's, so a batch here is one that a proof takes. Its key is not asked.
         execution: L1ExecutionKind::in_room(format!("open:{}", hex::encode([7; 32]))),
         max_rounds: 1,

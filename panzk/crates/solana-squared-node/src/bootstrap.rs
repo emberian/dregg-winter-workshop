@@ -121,14 +121,15 @@ pub fn bootstrap(dir: &Path, funder: &Path, payer_lamports: u64, faucet_lamports
         return Err(format!("there is no program at {program}: deploy Lean's vault_node.so (or solana_squared_sbf.so) there first"));
     }
     if let Some(p) = &m.custody {
-        let tramp = m.trampoline_program_id()?.ok_or("missing trampoline program ID")?;
-        for (id, name) in [(tramp, "trampoline.so"), (p.stake, "stake.so"), (p.decider, "last_proof.so")] {
-            let key = Pubkey::new_from_array(id);
+        for b in crate::vault_program::beside(&m)? {
+            let key = Pubkey::new_from_array(b.id);
             if !l1.account(&key)?.is_some_and(|a| a.executable) {
-                return Err(format!("deploy {name} at {key} before opening the vault"));
+                return Err(format!("deploy {} at {key} before opening the vault", b.so));
             }
         }
-        crate::vault_program::check_network_verifier(&l1.program_bytes(&p.decider.into())?)?;
+        for id in [Some(p.decider), p.escape_verifier].into_iter().flatten() {
+            crate::vault_program::check_network_verifier(&l1.program_bytes(&id.into())?)?;
+        }
     } else if let Some(tramp) = m.trampoline_program_id()? {
         let tramp_pk = Pubkey::new_from_array(tramp);
         if !l1.account(&tramp_pk)?.is_some_and(|a| a.executable) {

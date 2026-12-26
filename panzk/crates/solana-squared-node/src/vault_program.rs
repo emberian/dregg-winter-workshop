@@ -18,6 +18,7 @@ pub const TRAMPOLINE_SO_ENV: &str = "SOLANA_SQUARED_TRAMPOLINE_SO";
 pub const CROSSING_SO_ENV: &str = "SOLANA_SQUARED_CROSSING_SO";
 pub const DECIDER_SO_ENV: &str = "SOLANA_SQUARED_DECIDER_SO";
 pub const LAST_PROOF_SO_ENV: &str = "SOLANA_SQUARED_LAST_PROOF_SO";
+pub const ESCAPE_SO_ENV: &str = "SOLANA_SQUARED_ESCAPE_SO";
 pub const VAULT_OPS: [u8; 7] = v::VAULT_NODE_OPCODES;
 pub const STAKE_OPS: [u8; 4] = v::STAKE_OPCODES;
 /// The instructions of the program that has the accounts of other programs while they are in a proof vault's ledger (`crossing.so`): the vault has none for them.
@@ -86,6 +87,56 @@ pub fn crossing_id(m: &NetworkManifest) -> Result<Option<[u8; 32]>, String> {
 }
 
 const NO_CROSSING: &str = "the ledger of this proof network runs programs of Solana, whose accounts cross, and the network names no crossing program: set custody.crossing (keygen does, from $SOLANA_SQUARED_CROSSING_PROGRAM_ID or crossing.key) and emit solift/crossing";
+
+/// The program that writes the receipts of the way out of a frozen vault, where it is not the one that writes those of a batch. It has the marks that
+/// [`check_network_verifier`] refuses as little as that one.
+pub fn escape_of(named: Option<&Path>) -> Result<Option<Vec<u8>>, String> {
+    let so = load(named, ESCAPE_SO_ENV, artifact("escape_item.so"))?;
+    so.as_deref().map(check_network_verifier).transpose()?;
+    Ok(so)
+}
+
+/// A program beside a proof vault: its file, the key that `keygen` makes for its address, the variable that names another file, and its address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Beside {
+    pub so: &'static str,
+    pub key: &'static str,
+    pub var: &'static str,
+    pub id: [u8; 32],
+}
+
+/// The programs that a network has on L1 beside its proof vault, and none where its vault checks proofs itself.
+pub fn beside(m: &NetworkManifest) -> Result<Vec<Beside>, String> {
+    let Some(p) = m.proof_programs() else { return Ok(vec![]) };
+    let trampoline = m.trampoline_program_id()?.ok_or("a proof vault without the program of its calls out")?;
+    let mut all = vec![
+        Beside { so: "stake.so", key: "stake.key", var: STAKE_SO_ENV, id: p.stake },
+        Beside { so: "trampoline.so", key: "trampoline.key", var: TRAMPOLINE_SO_ENV, id: trampoline },
+        Beside { so: "last_proof.so", key: "decider.key", var: LAST_PROOF_SO_ENV, id: p.decider },
+    ];
+    all.extend(p.escape_verifier.map(|id| Beside { so: "escape_item.so", key: "escape.key", var: ESCAPE_SO_ENV, id }));
+    all.extend(crossing_id(m)?.map(|id| Beside { so: "crossing.so", key: "crossing.key", var: CROSSING_SO_ENV, id }));
+    Ok(all)
+}
+
+impl Beside {
+    /// Its file without the ending.
+    pub fn name(&self) -> &'static str {
+        self.so.trim_end_matches(".so")
+    }
+
+    /// The program itself: what its variable names, or the emitted one.
+    pub fn load(&self) -> Result<Vec<u8>, String> {
+        let of = match self.so {
+            "stake.so" => stake_of,
+            "trampoline.so" => trampoline_of,
+            "last_proof.so" => last_proof_of,
+            "escape_item.so" => escape_of,
+            _ => crossing_of,
+        };
+        of(None)?.ok_or_else(|| format!("no {}: ${} names it, or scripts/emit-all writes it", self.so, self.var))
+    }
+}
 
 /// Load the four-crank verifier emitted by `scripts/emit-all solift/decider`.
 pub fn decider_of(named: Option<&Path>) -> Result<Option<Vec<u8>>, String> {
@@ -287,7 +338,7 @@ mod tests {
     fn a_proof_network_names_two_circuits() {
         let committee = manifest(|_| {});
         circuits_named(&committee).unwrap();
-        let unnamed = crate::l1::clean::Programs { stake: [1; 32], decider: [2; 32], batch_circuit: [0; 32], escape_circuit: [0; 32], epoch_key_hash: [0; 32], force_window: 1, crossing: None };
+        let unnamed = crate::l1::clean::Programs { stake: [1; 32], decider: [2; 32], batch_circuit: [0; 32], escape_circuit: [0; 32], epoch_key_hash: [0; 32], force_window: 1, crossing: None, escape_verifier: None };
         let mut m = NetworkManifest { custody: Some(unnamed), ..committee.clone() };
         let set = |m: &mut NetworkManifest, batch: u8, escape: u8| {
             let p = m.custody.as_mut().expect("a proof network has its custody programs");
@@ -299,6 +350,25 @@ mod tests {
         }
         set(&mut m, 1, 2);
         circuits_named(&m).unwrap();
+    }
+
+    /// Each program beside the vault once, at the manifest's address, with a file of its own; and a second verifier where the way out has one.
+    #[test]
+    fn a_proof_vault_has_its_programs_beside_it() {
+        let committee = manifest(|_| {});
+        assert!(beside(&committee).unwrap().is_empty());
+        let programs = crate::l1::clean::Programs { stake: [1; 32], decider: [2; 32], batch_circuit: [3; 32], escape_circuit: [4; 32], epoch_key_hash: [5; 32], force_window: 1, crossing: None, escape_verifier: None };
+        let of = |p: &crate::l1::clean::Programs| NetworkManifest { execution: L1ExecutionKind::in_room("open"), custody: Some(p.clone()), ..committee.clone() };
+        let ids = |m: &NetworkManifest| beside(m).unwrap().iter().map(|b| (b.so, b.id)).collect::<Vec<_>>();
+        let tramp = committee.trampoline_program_id().unwrap().unwrap();
+        assert_eq!(ids(&of(&programs)), [("stake.so", [1; 32]), ("trampoline.so", tramp), ("last_proof.so", [2; 32])]);
+        assert_eq!((programs.verifier(false), programs.verifier(true)), ([2; 32], [2; 32]));
+        let two = crate::l1::clean::Programs { escape_verifier: Some([7; 32]), ..programs };
+        assert_eq!(ids(&of(&two))[3], ("escape_item.so", [7; 32]));
+        assert_eq!((two.verifier(false), two.verifier(true)), ([2; 32], [7; 32]));
+        // A manifest of before this field reads as one program for both.
+        let old: crate::l1::clean::Programs = toml::from_str(&toml::to_string(&crate::l1::clean::Programs { escape_verifier: None, ..two }).unwrap()).unwrap();
+        assert_eq!(old.escape_verifier, None);
     }
 
     #[test]
@@ -337,7 +407,7 @@ mod tests {
         let (seats_open, seats_with_spl) = (staked(&proofs_open), staked(&proofs_small_with_spl));
         let with_pool = NetworkManifest { execution: L1ExecutionKind::in_room("small"), ..manifest(|o| o.pool = true) };
         assert!(with_pool.genesis_pool.is_some());
-        let custody = |crossing| crate::l1::clean::Programs { stake: [1; 32], decider: [2; 32], batch_circuit: [3; 32], escape_circuit: [4; 32], epoch_key_hash: [5; 32], force_window: 1, crossing };
+        let custody = |crossing| crate::l1::clean::Programs { stake: [1; 32], decider: [2; 32], batch_circuit: [3; 32], escape_circuit: [4; 32], epoch_key_hash: [5; 32], force_window: 1, crossing, escape_verifier: None };
         let by_a_verifier = |m: &NetworkManifest, crossing| NetworkManifest { custody: Some(custody(crossing)), ..m.clone() };
         let crossing = [x::MOVER, x::TAKE, x::SEAL, x::LAND, x::BACK, x::ESCAPE, x::RECLAIM, x::SEND_TOKEN, x::FETCH_TOKEN];
         // A vault beside a verifier is asked for its seven instructions, whatever else the network has, and is Lean's.

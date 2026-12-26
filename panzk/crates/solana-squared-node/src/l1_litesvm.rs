@@ -204,22 +204,12 @@ impl LiteSvmRpc {
             rpc.add_program(&crate::config::decode_hex_exact("programs.address_hex", &p.address_hex)?, &p.elf()?)?;
         }
         if let Some(p) = &m.custody {
-            use crate::vault_program::{crossing_id, crossing_of, last_proof_of, stake_of, trampoline_of};
-            let tramp = m.trampoline_program_id()?.ok_or("missing trampoline program ID")?;
-            rpc.add_program(&tramp, &trampoline_of(None)?.ok_or("emit solift/vault-trampoline or set SOLANA_SQUARED_TRAMPOLINE_SO")?)?;
-            rpc.add_program(&p.stake, &stake_of(None)?.ok_or("emit solift/stake or set SOLANA_SQUARED_STAKE_SO")?)?;
-            if let Some(crossing) = crossing_id(m)? {
-                rpc.add_program(&crossing, &crossing_of(None)?.ok_or("emit solift/crossing or set SOLANA_SQUARED_CROSSING_SO")?)?;
-            }
-            let bytes;
-            let verifier = match verifier {
-                Some(so) => so,
-                None => {
-                    bytes = last_proof_of(None)?.ok_or("set SOLANA_SQUARED_LAST_PROOF_SO to the circuit-bound verifier")?;
-                    &bytes
+            for b in crate::vault_program::beside(m)? {
+                match verifier.filter(|_| b.id == p.decider) {
+                    Some(so) => rpc.add_program(&b.id, so)?,
+                    None => rpc.add_program(&b.id, &b.load()?)?,
                 }
-            };
-            rpc.add_program(&p.decider, verifier)?;
+            }
             // A rehearsal also deploys the private-note verifier on the validator.
             // A standalone custody vault needs only its circuit verifier.
             if std::env::var_os(VERIFIER_SO).is_none() {
