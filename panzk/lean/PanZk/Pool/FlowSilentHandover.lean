@@ -1,5 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.Pool.FlowCurve
+import PanZk.Pool.FlowKeeperSettle
+import PanZk.Pool.MultiVenueSuperposition
 import Dsig.Tactics.StdAxioms
 import Dsig.Tooth
 
@@ -37,12 +39,11 @@ handover over `R_q = ℤ_q[X]/(X^256 + 1)` (`Q0 * Q1` 122-bit 2-prime NTT CRT, m
    - `proactive_zero_sum_refresh_preserves_key`: adding any list of zero-constant degree-`d`
      refresh polynomials `Z_r(X)` (`Z_r(0) = 0`) preserves the aggregate secret `S(0)` and adds
      `∑_r Z_r(α)` to the share at `α`.
-   - `zero_downtime_under_offline_continuing_seats`: from the shares that one old quorum has of
-     every continuing seat's secret, resharing to degree `d_{e+1}` gives shares of the next epoch's
-     secret, which any new quorum reconstructs. No other seat's share is in the formula, so a
-     continuing seat may be offline.
-   - `handover_2f_collusion_hiding_preserved`: the refreshed aggregate shares of `2f_{e+1}` seats
-     are the same for any two secrets, under a bijection of the randomness before the refresh.
+   - `zero_downtime_under_offline_continuing_seats`: with complete pre-ROLL delivery and
+     first-slot quorum replies, a batch decodable under the target key clears at a
+     volume-maximizing tick in that first slot, even with other continuing dealers offline.
+   - `handover_2f_collusion_hiding_preserved`: a bijection on the dealers' coins preserves
+     both the packets received by up to 2f new seats and their refreshed aggregate shares.
 -/
 
 namespace PanZk.Pool.FlowSilentHandover
@@ -1967,7 +1968,7 @@ theorem shamirShareMod_sum_list {q : Nat} (hq : 0 < q) (d : Nat)
     rw [shamirShareMod_add hq d it.1 (rest.map Prod.fst).sum it.2 (sumShamirRand q hq d (rest.map Prod.snd)) alpha,
         ih, Nat.add_mod_mod]
 
-/-- **Zero-Downtime Handover Under Offline Continuing Seats (`zero_downtime_under_offline_continuing_seats`)**:
+/-- Reconstruction from the old and new quorums.
     Suppose the committee transitions from epoch `e` (degree `d_old`, threshold `t_old = d_old + 1`)
     to epoch `e + 1` (degree `d_new`, threshold `t_new = d_new + 1`):
     - An old quorum `quorumOld`, abscissas and weights with `LagrangeMomentsAtZero q d_old quorumOld`,
@@ -1985,7 +1986,7 @@ theorem shamirShareMod_sum_list {q : Nat} (hq : 0 < q) (d : Nat)
        abscissas of `quorumOld` alone: a seat outside of it, continuing or exiting, sends nothing.
     2. Any `quorumNew` with `LagrangeMomentsAtZero q d_new quorumNew` reconstructs `s_{e+1} mod q`,
        whichever new seats are offline. -/
-theorem zero_downtime_under_offline_continuing_seats
+theorem handover_reconstructs
     {q : Nat} (hq : 1 < q) (dOld dNew : Nat)
     (sOf : SeatId → Nat)
     (oldBackupRand : SeatId → Fin dOld → Fin q)
@@ -2105,37 +2106,467 @@ theorem zero_downtime_under_offline_continuing_seats
   rw [hcongr]
   exact lagrange_reconstruct_shamir hq dNew newSecret aggRandRefreshed quorumNew hNewMom
 
-/-- **Post-Handover `2f_{e+1}`-Collusion Hiding Preservation (`handover_2f_collusion_hiding_preserved`)**:
-    The aggregate shares of epoch `e+1` are those of `newSecret` under `refreshShamirRand` of a base
-    randomness (`zero_downtime_under_offline_continuing_seats`). For at most `2 f_{e+1}` seats, whatever
-    the refreshes are and also when the seats know them, a bijection of the base randomness takes the
-    refreshed sharing of `s₀` to one of `s₁` with the same shares at all of these seats. -/
+/-! ### Delivery at the epoch boundary and opening the first batch -/
+
+/-- Seat numbers here are evaluation points. The old and new quorums may differ
+and need not include all continuing seats. -/
+structure Rotation (dOld dNew : Nat) where
+  continuing : List SeatId
+  exiting : List SeatId
+  entering : List SeatId
+  old : List SeatId
+  next : List SeatId
+  oldMembers : ∀ i ∈ old, i ∈ continuing ++ exiting
+  newMembers : ∀ i ∈ next, i ∈ continuing ++ entering
+  oldDistinct : old.Nodup
+  newDistinct : next.Nodup
+  oldSize : old.length = dOld + 1
+  newSize : next.length = dNew + 1
+
+variable {dOld dNew q : Nat} {r : Rotation dOld dNew}
+
+/-- The polynomials newly sampled for one CRT limb at one NTT coordinate. -/
+@[ext] structure DealerCoins (q d : Nat) where
+  reshare : SeatId → (Nat × Nat) → Fin d → Fin q
+  entrant : SeatId → Fin d → Fin q
+
+/-- Fixed backup and refresh coins. The same quorum members have different
+interpolation weights in the two CRT limbs. -/
+structure Handover (r : Rotation dOld dNew) (q : Nat) where
+  oldWeight : SeatId → Nat
+  newWeight : SeatId → Nat
+  oldMom : LagrangeMomentsAtZero q dOld (r.old.map fun i => (i, oldWeight i))
+  newMom : LagrangeMomentsAtZero q dNew (r.next.map fun i => (i, newWeight i))
+  backup : SeatId → Fin dOld → Fin q
+  refresh : List (Fin dNew → Fin q)
+
+def Rotation.secret (r : Rotation dOld dNew) (s : SeatId → Nat) : Nat :=
+  (r.continuing.map s).sum + (r.entering.map s).sum
+
+def Handover.weighted (h : Handover r q) (s : SeatId → Nat) (c : SeatId) (p : Nat × Nat) : Nat :=
+  (p.2 * shamirShareMod q dOld (s c) (h.backup c) p.1) % q
+
+/-- What the new seat at α receives from each member of the old quorum
+for each continuing dealer, even those who do not post a packet themselves. -/
+def Handover.packets (h : Handover r q) (s : SeatId → Nat) (coins : DealerCoins q dNew)
+    (α : Nat) (c : SeatId) : List Nat :=
+  (r.old.map fun i => (i, h.oldWeight i)).map fun p =>
+    shamirShareMod q dNew (h.weighted s c p) (coins.reshare c p) α
+
+def Rotation.deals (r : Rotation dOld dNew) (s : SeatId → Nat) (coins : DealerCoins q dNew)
+    (α : Nat) : List Nat :=
+  r.entering.map fun j => shamirShareMod q dNew (s j) (coins.entrant j) α
+
+/-- The new share is assembled from the received evaluations, never from
+a supplied aggregate polynomial. -/
+def Handover.shareAt (h : Handover r q) (s : SeatId → Nat) (coins : DealerCoins q dNew) (α : Nat) : Nat :=
+  ((r.continuing.map fun c => (h.packets s coins α c).sum % q).sum +
+    (r.deals s coins α).sum +
+    (h.refresh.map fun z => shamirShareMod q dNew 0 z α).sum) % q
+
+def Handover.recover (h : Handover r q) (s : SeatId → Nat) (coins : DealerCoins q dNew) : Nat :=
+  ((r.next.map fun i => (i, h.newWeight i)).map fun p => (p.2 * h.shareAt s coins p.1) % q).sum % q
+
+theorem Handover.recover_eq (h : Handover r q) (hq : 1 < q) (s : SeatId → Nat)
+    (coins : DealerCoins q dNew) : h.recover s coins = r.secret s % q :=
+  (handover_reconstructs hq dOld dNew s h.backup r.continuing r.entering _ h.oldMom
+    coins.reshare coins.entrant h.refresh _ h.newMom).2
+
+/-- Receipt times of complete pre-ROLL packets (including refreshes) and
+of the first batch replies. Missing packets have no receipt time. -/
+structure Delivery where
+  roll : Nat
+  offline : List SeatId
+  posted : SeatId → Option Nat
+  replied : SeatId → Option Nat
+
+def Rotation.senders (r : Rotation dOld dNew) : List SeatId := r.old ++ r.entering
+
+def Rotation.ready (r : Rotation dOld dNew) (d : Delivery) : Bool :=
+  (r.senders.all fun i => !(d.offline.contains i) && (d.posted i).any (· < d.roll)) &&
+  (r.next.all fun i => !(d.offline.contains i) && d.replied i == some (d.roll + 1))
+
+theorem Rotation.ready_iff (r : Rotation dOld dNew) (d : Delivery) :
+    r.ready d = true ↔
+    (∀ i ∈ r.senders, i ∉ d.offline ∧ ∃ t, d.posted i = some t ∧ t < d.roll) ∧
+    (∀ i ∈ r.next, i ∉ d.offline ∧ d.replied i = some (d.roll + 1)) := by
+  have post (i : SeatId) : ((d.posted i).any (· < d.roll)) = true ↔
+      ∃ t, d.posted i = some t ∧ t < d.roll := by
+    cases d.posted i <;> simp
+  simp [Rotation.ready, List.all_eq_true, post]
+
+/-- All 25 × 256 coordinates use the same roster and delivery schedule. -/
+structure Limb (r : Rotation dOld dNew) (q : Nat) where
+  handover : Handover r q
+  secrets : SeatId → Nat
+  coins : DealerCoins q dNew
+
+structure RotationKeys (r : Rotation dOld dNew) where
+  lo : Fin flowRank → Fin 256 → Limb r q0
+  hi : Fin flowRank → Fin 256 → Limb r q1
+
+/-- Two descriptions of the key used in the decryption equation. Both are
+proof quantities. The batch step uses the sum of partial decryptions. -/
+def RotationKeys.target (k : RotationKeys r) : CrtVecFlow := fun i j =>
+  (r.secret (k.lo i j).secrets % q0, r.secret (k.hi i j).secrets % q1)
+
+def RotationKeys.quorumSum (k : RotationKeys r) : CrtVecFlow := fun i j =>
+  ((k.lo i j).handover.recover (k.lo i j).secrets (k.lo i j).coins,
+   (k.hi i j).handover.recover (k.hi i j).secrets (k.hi i j).coins)
+
+theorem RotationKeys.quorumSum_eq (k : RotationKeys r) : k.quorumSum = k.target := by
+  funext i j
+  exact Prod.ext ((k.lo i j).handover.recover_eq (by decide) _ _)
+    ((k.hi i j).handover.recover_eq (by decide) _ _)
+
+open MultiVenueSuperposition (SuperpositionOrder VenueCount Narrow venueSchedules noiseSum
+  keyMask crtVecSumBatch decodeAggregate extractVenue slotOf flowMaxAggregateLots
+  superposition_extracts_exact_per_venue_excess_demand)
+
+/-- Multiply one new seat's actual refreshed share by its interpolation weight. -/
+def Limb.weightedShare (x : Limb r q) (a : SeatId) : Nat :=
+  (x.handover.newWeight a * x.handover.shareAt x.secrets x.coins a) % q
+
+def RotationKeys.weightedShare (k : RotationKeys r) (a : SeatId) : CrtVecFlow := fun i j =>
+  ((k.lo i j).weightedShare a, (k.hi i j).weightedShare a)
+
+private theorem sum_at (f : SeatId → CrtVecFlow) (l : List SeatId) (i : Fin flowRank) (j : Fin 256) :
+    sumVecList (l.map f) i j =
+      ((l.map fun a => (f a i j).1).sum % q0, (l.map fun a => (f a i j).2).sum % q1) := by
+  induction l with
+  | nil => rfl
+  | cons a l ih =>
+    simp only [List.map_cons, List.sum_cons, sumVecList, crtVecAdd, crtAdd, ih, Nat.add_mod_mod]
+
+private theorem weighted_sum (k : RotationKeys r) :
+    sumVecList (r.next.map k.weightedShare) = k.quorumSum := by
+  funext i j
+  rw [sum_at]
+  simp only [RotationKeys.quorumSum, Handover.recover, List.map_map, Function.comp_def] <;> rfl
+
+private theorem keyMask_sum_left (u : CrtVecFlow) : ∀ l : List CrtVecFlow,
+    crtSumBatch (l.map fun x => keyMask x u) = keyMask (sumVecList l) u := by
+  have add (x y : CrtVecFlow) :
+      keyMask (crtVecAdd x y) u = crtAdd (keyMask x u) (keyMask y u) := by
+    unfold keyMask crtVecAdd
+    rw [crtDot_add_left, crtIntt256_add]
+  intro l
+  induction l with
+  | nil =>
+    let z : CrtVecFlow := crtVecZero
+    let a := keyMask z u
+    have canon := MultiVenueSuperposition.keyMask_canonical z u
+    have eq : crtAdd crtZero a = crtAdd a a := by
+      rw [crtAdd_comm crtZero, crtAdd_zero_right a canon]
+      exact add z z
+    change crtZero = a
+    rw [← crtSub_add_cancel_right crtZero a (by intro i; show 0 < q0 ∧ 0 < q1; decide),
+      eq, crtSub_add_cancel_right a a canon]
+  | cons x l ih => rw [List.map_cons, crtSumBatch, ih, sumVecList, add]
+
+/-- Each seat's reply is a partial decryption of the aggregate. The combiner
+adds those replies, without reading any individual share or recovering the key. -/
+def RotationKeys.combined (k : RotationKeys r) (u : CrtVecFlow) : CrtPoly :=
+  crtSumBatch (r.next.map fun a => keyMask (k.weightedShare a) u)
+
+theorem RotationKeys.combined_eq (k : RotationKeys r) (u : CrtVecFlow) :
+    k.combined u = keyMask k.target u := by
+  have folded := keyMask_sum_left u (r.next.map k.weightedShare)
+  rw [weighted_sum, k.quorumSum_eq, List.map_map] at folded
+  exact folded
+
+/-- Both limbs of one dealer's contribution at every matrix coordinate. -/
+def RotationKeys.contribution (k : RotationKeys r) (a : SeatId) : CrtVecFlow := fun i j =>
+  ((k.lo i j).secrets a, (k.hi i j).secrets a)
+
+/-- The public delta update and the partial decryptions use the same key.
+The subtraction removes the exiting list's contributions. The old quorum
+can still use backups held by those seats to reshare continuing dealers. -/
+theorem RotationKeys.public_transition (k : RotationKeys r)
+    (aHat : Fin flowRank → CrtVecFlow) (e b : SeatId → CrtVecFlow)
+    (posted : ∀ a ∈ r.continuing ++ r.entering,
+      b a = crtVecAdd (crtMatTransposeVec aHat (k.contribution a)) (e a)) :
+    applyEpochHandoverPubKey (aggVec b (r.continuing ++ r.exiting)) b r.entering r.exiting =
+      crtVecAdd (crtMatTransposeVec aHat k.quorumSum) (aggVec e (r.continuing ++ r.entering)) ∧
+    ∀ u, k.combined u = keyMask k.quorumSum u := by
+  have agree : aggVec k.contribution (r.continuing ++ r.entering) = k.target := by
+    funext i j
+    rw [aggVec, sum_at]
+    simp only [RotationKeys.target, Rotation.secret, RotationKeys.contribution, List.map_append, List.sum_append]
+  obtain ⟨delta, law, _⟩ := delta_handover_key_homomorphism aHat k.contribution e b
+    _ _ r.continuing r.exiting r.entering (.refl _) (.refl _) posted 1
+  rw [agree] at law
+  rw [k.quorumSum_eq]
+  exact ⟨delta.trans law, k.combined_eq⟩
+
+/-- The public aggregate of ciphertexts, together with the combined flood
+used in the committee's partial decryption. -/
+structure FirstBatch where
+  u : CrtVecFlow
+  w : CrtPoly
+  flood : Fin 256 → Int
+
+def FirstBatch.ofOrders {V : Nat} (orders : List (SuperpositionOrder V))
+    (flood : Fin 256 → Int) : FirstBatch :=
+  ⟨crtVecSumBatch (orders.map (·.u)), crtSumBatch (orders.map (·.w)), flood⟩
+
+/-- The combiner uses only the replies of the available quorum. A missing
+reply blocks it even if the timing record says the seat answered. -/
+def FirstBatch.openReplies (b : FirstBatch) (r : Rotation dOld dNew) (d : Delivery)
+    (slot : Nat) (reply : SeatId → Option CrtPoly) : Option FlowStepSchedule := do
+  if slot = d.roll + 1 ∧ r.ready d = true then
+    let masks ← r.next.mapM reply
+    return decodeAggregate (crtSub b.w (crtAdd (crtSumBatch masks) (encodeIntPoly b.flood)))
+  else none
+
+/-- The ideal opening for correctly computed partial decryptions. -/
+def FirstBatch.openAt (b : FirstBatch) (k : RotationKeys r) (d : Delivery) (slot : Nat) :
+    Option FlowStepSchedule :=
+  if slot = d.roll + 1 ∧ r.ready d = true then
+    some (decodeAggregate (crtSub b.w (crtAdd (k.combined b.u) (encodeIntPoly b.flood))))
+  else none
+
+theorem FirstBatch.replies_eq (b : FirstBatch) (k : RotationKeys r) (d : Delivery) (slot : Nat)
+    (reply : SeatId → Option CrtPoly)
+    (valid : ∀ a ∈ r.next, reply a = some (keyMask (k.weightedShare a) b.u)) :
+    b.openReplies r d slot reply = b.openAt k d slot := by
+  have collect : ∀ l : List SeatId, (∀ a ∈ l, reply a = some (keyMask (k.weightedShare a) b.u)) →
+      l.mapM reply = some (l.map fun a => keyMask (k.weightedShare a) b.u) := by
+    intro l
+    induction l with
+    | nil => intro _; rfl
+    | cons a l ih =>
+      intro h
+      rw [List.mapM_cons, h a List.mem_cons_self, ih (fun j hj => h j (List.mem_cons_of_mem _ hj))]
+      rfl
+  unfold FirstBatch.openReplies FirstBatch.openAt
+  rw [collect r.next valid]
+  split <;> rfl
+
+/-- At this slot the aggregate opens, the venue extracts exactly its own
+schedule, and the tick clears that schedule. -/
+def FirstBatch.ClearedAt {V : Nat} (b : FirstBatch) (k : RotationKeys r) (d : Delivery)
+    (slot : Nat) (v : Fin V) (agg : FlowStepSchedule) (tick : Fin 128) : Prop :=
+  (b.openAt k d slot).map (extractVenue V v.val) = some agg ∧ FlowKeeperSettle.Clears agg tick
+
+/-- Pre-ROLL delivery by the old quorum and entrants, followed by the new
+quorum's first-slot replies, suffices to open the batch and clear each venue
+in the first slot. No response by another continuing seat is needed.
+The hypotheses on ciphertexts, lots and noise are those of the batch decoder. -/
+theorem zero_downtime_under_offline_continuing_seats
+    (k : RotationKeys r) (d : Delivery)
+    (posted : ∀ i ∈ r.senders, i ∉ d.offline ∧ ∃ t, d.posted i = some t ∧ t < d.roll)
+    (replied : ∀ i ∈ r.next, i ∉ d.offline ∧ d.replied i = some (d.roll + 1))
+    {V : Nat} (hv : VenueCount V) (orders : List (SuperpositionOrder V)) (flood : Fin 256 → Int)
+    (narrow : ∀ o ∈ orders, Narrow V o.sched)
+    (decrypts : ∀ o ∈ orders, o.Decrypts k.target)
+    (volume : ∀ i, slotOf (sumSchedules (orders.map (·.wide))) i ≤ flowMaxAggregateLots)
+    (noise : ∀ i, -((flowDelta / 2 : Nat) : Int) ≤ noiseSum orders i - flood i ∧
+      noiseSum orders i - flood i < ((flowDelta / 2 : Nat) : Int)) :
+    let batch := FirstBatch.ofOrders orders flood
+    k.quorumSum = k.target ∧
+    (∀ reply : SeatId → Option CrtPoly,
+      (∀ a ∈ r.next, reply a = some (keyMask (k.weightedShare a) batch.u)) →
+      batch.openReplies r d (d.roll + 1) reply = some (sumSchedules (orders.map (·.wide)))) ∧
+    batch.openAt k d (d.roll + 1) = some (sumSchedules (orders.map (·.wide))) ∧
+    ∀ v : Fin V,
+      let agg := sumSchedules (venueSchedules v orders)
+      ∃ tick, batch.ClearedAt k d (d.roll + 1) v agg tick ∧
+        ∀ u, min (buyDemandByTick agg u) (sellSupplyByTick agg u) ≤
+          min (buyDemandByTick agg tick) (sellSupplyByTick agg tick) := by
+  intro batch
+  have decoded := superposition_extracts_exact_per_venue_excess_demand hv k.target orders
+    narrow decrypts flood volume noise
+  have first : batch.openAt k d (d.roll + 1) = some (sumSchedules (orders.map (·.wide))) := by
+    unfold FirstBatch.openAt
+    rw [if_pos ⟨rfl, (r.ready_iff d).mpr ⟨posted, replied⟩⟩, k.combined_eq]
+    exact congrArg some decoded.1
+  refine ⟨k.quorumSum_eq, fun reply valid => (batch.replies_eq k d _ reply valid).trans first, first, ?_⟩
+  intro v agg
+  obtain ⟨tick, clear⟩ := FlowKeeperSettle.clearing_tick_exists agg
+  refine ⟨tick, ⟨?_, clear⟩, FlowKeeperSettle.clears_most (l := venueSchedules v orders) clear⟩
+  rw [first, Option.map_some]
+  exact congrArg some ((congrArg (extractVenue V v.val) decoded.1.symm).trans (decoded.2 v).1)
+
+/-- Shift each independently drawn polynomial according to *its* two
+constant terms, including those obtained by weighting the old backups. -/
+def Handover.shift (h : Handover r q) (hq : 1 < q) (invs : List Nat) (s₀ s₁ : SeatId → Nat)
+    (coins : DealerCoins q dNew) : DealerCoins q dNew where
+  reshare c p := shiftShamirRand q hq invs (h.weighted s₀ c p) (h.weighted s₁ c p) (coins.reshare c p)
+  entrant i := shiftShamirRand q hq invs (s₀ i) (s₁ i) (coins.entrant i)
+
+/-- The bijection acts on the coins of the actual resharing packets and
+entering deals. For a coalition of at most 2f new recipients, every received
+evaluation and the refreshed output share agree, while the two quorums
+reconstruct their respective next secrets. The fixed backup and refresh
+coins may be arbitrary. This describes recipient views in the new epoch. -/
 theorem handover_2f_collusion_hiding_preserved
-    {q : Nat} (hq : 1 < q) (fNew : Nat)
-    (alphas invs : List Nat)
-    (hlen_eq : alphas.length = invs.length)
-    (hcorrupt_le : invs.length ≤ 2 * fNew)
-    (hinv_pairs : ∀ p ∈ alphas.zip invs, (p.2 * p.1) % q = 1)
-    (s0 s1 : Nat)
-    (refreshes : List (Fin (2 * fNew) → Fin q)) :
-    let refreshed (rand : Fin (2 * fNew) → Fin q) := refreshShamirRand q (by omega) rand refreshes
-    let fwd := shiftShamirRand q hq (d := 2 * fNew) invs s0 s1
-    let bwd := shiftShamirRand q hq (d := 2 * fNew) invs s1 s0
-    Function.LeftInverse bwd fwd ∧
-    Function.RightInverse bwd fwd ∧
-    (∀ (rand : Fin (2 * fNew) → Fin q) (alpha : Nat), alpha ∈ alphas →
-      shamirShareMod q (2 * fNew) s1 (refreshed (fwd rand)) alpha =
-        shamirShareMod q (2 * fNew) s0 (refreshed rand) alpha) := by
-  intro refreshed fwd bwd
-  have base := flow_2f_collusion_view_hiding_bijection hq fNew alphas invs hlen_eq hcorrupt_le hinv_pairs s0 s1
-  refine ⟨base.1, base.2.1, fun rand alpha h => ?_⟩
-  have old : shamirShareMod q (2 * fNew) s0 (refreshed rand) alpha = _ :=
-    (proactive_zero_sum_refresh_preserves_key hq (2 * fNew) s0 rand refreshes).2 alpha
-  have new : shamirShareMod q (2 * fNew) s1 (refreshed (fwd rand)) alpha = _ :=
-    (proactive_zero_sum_refresh_preserves_key hq (2 * fNew) s1 (fwd rand) refreshes).2 alpha
-  have same : shamirShareMod q (2 * fNew) s1 (fwd rand) alpha = shamirShareMod q (2 * fNew) s0 rand alpha :=
-    base.2.2 rand alpha h
-  rw [new, old, same]
+    {fNew : Nat} {rot : Rotation dOld (2 * fNew)} (h : Handover rot q)
+    (hq : 1 < q) (alphas invs : List Nat)
+    (hlen : alphas.length = invs.length) (size : invs.length ≤ 2 * fNew)
+    (units : ∀ p ∈ alphas.zip invs, (p.2 * p.1) % q = 1)
+    (s₀ s₁ : SeatId → Nat) :
+    let fwd := h.shift hq invs s₀ s₁
+    let bwd := h.shift hq invs s₁ s₀
+    Function.LeftInverse bwd fwd ∧ Function.RightInverse bwd fwd ∧
+    ∀ coins, h.recover s₀ coins = rot.secret s₀ % q ∧
+      h.recover s₁ (fwd coins) = rot.secret s₁ % q ∧
+      ∀ α ∈ alphas,
+        (∀ c ∈ rot.continuing, h.packets s₁ (fwd coins) α c = h.packets s₀ coins α c) ∧
+        rot.deals s₁ (fwd coins) α = rot.deals s₀ coins α ∧
+        h.shareAt s₁ (fwd coins) α = h.shareAt s₀ coins α := by
+  intro fwd bwd
+  have shift := flow_2f_collusion_view_hiding_bijection hq fNew alphas invs hlen size units
+  refine ⟨?_, ?_, fun coins => ⟨h.recover_eq hq _ _, h.recover_eq hq _ _, ?_⟩⟩
+  · intro coins
+    apply DealerCoins.ext
+    · funext c p
+      exact (shift (h.weighted s₀ c p) (h.weighted s₁ c p)).1 _
+    · funext i
+      exact (shift (s₀ i) (s₁ i)).1 _
+  · intro coins
+    apply DealerCoins.ext
+    · funext c p
+      exact (shift (h.weighted s₀ c p) (h.weighted s₁ c p)).2.1 _
+    · funext i
+      exact (shift (s₀ i) (s₁ i)).2.1 _
+  · intro α ha
+    have packets : h.packets s₁ (fwd coins) α = h.packets s₀ coins α := by
+      funext c
+      apply List.map_congr_left
+      intro p _
+      exact (shift (h.weighted s₀ c p) (h.weighted s₁ c p)).2.2 _ α ha
+    have deals : rot.deals s₁ (fwd coins) α = rot.deals s₀ coins α := by
+      apply List.map_congr_left
+      intro i _
+      exact (shift (s₀ i) (s₁ i)).2.2 _ α ha
+    refine ⟨fun c _ => congrFun packets c, deals, ?_⟩
+    simp only [Handover.shareAt, packets, deals]
+
+namespace RotationExample
+
+/-- Seat 4 stays offline. Seat 5 enters and seat 6 exits. -/
+def rot : Rotation 2 2 where
+  continuing := [1, 2, 3, 4]
+  exiting := [6]
+  entering := [5]
+  old := [1, 2, 3]
+  next := [1, 2, 3]
+  oldMembers := by simp
+  newMembers := by simp
+  oldDistinct := by decide
+  newDistinct := by decide
+  oldSize := rfl
+  newSize := rfl
+
+def times (arrival : Nat) : Delivery where
+  roll := 10
+  offline := [4]
+  posted := fun i => if i = 4 then none else some (if i = 5 then arrival else 8)
+  replied := fun i => if i = 4 then none else some 11
+
+/-- The continuing dealer's absence is harmless. Moving the entering packet
+from the preceding slot to ROLL prevents every first-slot clearing. -/
+#tooth late_packet_blocks_first_batch :
+    rot.ready (times 9) = true ∧
+    ∀ (k : RotationKeys rot) (b : FirstBatch), b.openAt k (times 10) 11 = none := by
+  refine ⟨by decide, fun k b => ?_⟩
+  have no : rot.ready (times 10) = false := by decide
+  simp [FirstBatch.openAt, no]
+
+/-- Even at a ready slot, replies from other seats cannot replace seat 2. -/
+#tooth missing_reply_blocks_opening :
+    ∀ (b : FirstBatch) (reply : SeatId → Option CrtPoly), reply 2 = none →
+      b.openReplies rot (times 9) 11 reply = none := by
+  intro b reply missing
+  have ready : rot.ready (times 9) = true := by decide
+  unfold FirstBatch.openReplies
+  rw [if_pos ⟨rfl, ready⟩]
+  change (do
+    let masks ← [1, 2, 3].mapM reply
+    pure (decodeAggregate (crtSub b.w (crtAdd (crtSumBatch masks) (encodeIntPoly b.flood))))) = none
+  rw [List.mapM_cons, List.mapM_cons, missing]
+  cases reply 1 <;> rfl
+
+private def limb (hq : 1 < q)
+    (mom : LagrangeMomentsAtZero q 2 [(1, 3), (2, q - 3), (3, 1)]) : Limb rot q where
+  handover := {
+    oldWeight := fun i => if i = 1 then 3 else if i = 2 then q - 3 else 1
+    newWeight := fun i => if i = 1 then 3 else if i = 2 then q - 3 else 1
+    oldMom := mom
+    newMom := mom
+    backup := fun _ _ => ⟨0, by omega⟩
+    refresh := [fun _ => ⟨1, hq⟩] }
+  secrets i := if i = 4 then 1 else 0
+  coins := ⟨fun _ _ _ => ⟨0, by omega⟩, fun _ _ => ⟨0, by omega⟩⟩
+
+def keys : RotationKeys rot where
+  lo _ _ := limb (by decide) three_seats_have_moments
+  hi _ _ := limb (by decide) {
+    sum_weights := by decide
+    vanish_powers := by
+      intro e lo hi
+      rcases (by omega : e = 1 ∨ e = 2) with rfl | rfl <;> decide }
+
+def order : SuperpositionOrder 1 :=
+  let sched : FlowStepSchedule := ⟨fun _ => 1, fun _ => 1⟩
+  let u : CrtVecFlow := fun _ _ => (1, 1)
+  ⟨0, sched, u, crtAdd (crtAdd (keyMask keys.target u) (encodeIntPoly (fun _ => 0)))
+    (encodeScaledSchedule (MultiVenueSuperposition.embedVenue 1 0 sched)), fun _ => 0⟩
+
+/-- With only the offline dealer contributing a nonzero secret, an actual
+nonempty ciphertext batch still opens in the first slot and clears. -/
+#tooth offline_dealer_first_slot :
+    ∃ tick, (FirstBatch.ofOrders [order] (fun _ => 0)).ClearedAt keys (times 9) 11
+      (0 : Fin 1) (sumSchedules (venueSchedules 0 [order])) tick := by
+  have sent := (rot.ready_iff (times 9)).mp (by decide)
+  have narrow : ∀ o ∈ [order], Narrow 1 o.sched := by
+    intro o _
+    constructor <;> intro j hj <;> change 128 ≤ j.val at hj <;> omega
+  have decrypts : ∀ o ∈ [order], o.Decrypts keys.target := by
+    intro o ho
+    obtain rfl := List.mem_singleton.mp ho
+    rfl
+  have volume : ∀ i, slotOf (sumSchedules ([order].map (·.wide))) i ≤ flowMaxAggregateLots := by
+    intro i
+    simp only [List.map_cons, List.map_nil, slotOf, sumSchedules, SuperpositionOrder.wide,
+      MultiVenueSuperposition.embedVenue, MultiVenueSuperposition.embedSteps, order, flowMaxAggregateLots]
+    split <;> split <;> decide
+  have noise : ∀ i, -((flowDelta / 2 : Nat) : Int) ≤ noiseSum [order] i - 0 ∧
+      noiseSum [order] i - 0 < ((flowDelta / 2 : Nat) : Int) := by
+    intro i
+    change -((flowDelta / 2 : Nat) : Int) ≤ 0 ∧ (0 : Int) < ((flowDelta / 2 : Nat) : Int)
+    decide
+  obtain ⟨tick, step, _⟩ := (zero_downtime_under_offline_continuing_seats keys (times 9)
+    sent.1 sent.2 (V := 1) (.inl rfl) [order] (fun _ => 0) narrow decrypts volume noise).2.2.2 0
+  exact ⟨tick, step⟩
+
+private theorem moments : LagrangeMomentsAtZero 7 2 [(1, 3), (2, 4), (3, 1)] where
+  sum_weights := by decide
+  vanish_powers e lo hi := by
+    rcases (by omega : e = 1 ∨ e = 2) with rfl | rfl <;> decide
+
+def transition : Handover rot 7 := (limb (by decide) moments).handover
+
+/-- Change only the offline dealer's secret. Its contribution reaches the
+new quorum, and omitting the coin shift changes the observed share. -/
+#tooth offline_contribution_needs_resharing_shift :
+    let x : SeatId → Nat := fun _ => 0
+    let y : SeatId → Nat := fun i => if i = 4 then 1 else 0
+    let coins : DealerCoins 7 2 := ⟨fun _ _ _ => 0, fun _ _ => 0⟩
+    let shifted := transition.shift (by decide) [1, 4] x y coins
+    transition.recover x coins = 0 ∧ transition.recover y shifted = 1 ∧
+    transition.shareAt y coins 1 ≠ transition.shareAt x coins 1 ∧
+    transition.shareAt y shifted 1 = transition.shareAt x coins 1 := by
+  intro x y coins shifted
+  have hide := handover_2f_collusion_hiding_preserved (fNew := 1) transition (by decide)
+    [1, 2] [1, 4] rfl (by decide) (by simp) x y
+  obtain ⟨zero, one, view⟩ := hide.2.2 coins
+  refine ⟨zero, one, ?_, (view 1 (by simp)).2.2⟩
+  unfold x y coins
+  decide +kernel
+
+end RotationExample
 
 /-! ## 6. Concrete Rust-Lean KATs & `#tooth` Refusal Theorems -/
 
@@ -2219,6 +2650,15 @@ theorem handover_rank_and_dimension (A : Fin flowRank → CrtVecFlow) (s : CrtVe
   delta_handover_key_homomorphism
   proactive_zero_sum_refresh_preserves_key
   lagrange_reconstruct_shamir
+  handover_reconstructs
+  Handover.recover_eq
+  Rotation.ready_iff
+  RotationKeys.quorumSum_eq
+  RotationKeys.combined_eq
+  RotationKeys.public_transition FirstBatch.replies_eq RotationExample.missing_reply_blocks_opening
+  RotationExample.offline_dealer_first_slot
+  RotationExample.late_packet_blocks_first_batch
+  RotationExample.offline_contribution_needs_resharing_shift
   zero_downtime_under_offline_continuing_seats
   handover_2f_collusion_hiding_preserved
   rust_galois_kat_agreement
