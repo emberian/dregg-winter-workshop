@@ -237,9 +237,9 @@ pub(crate) fn decode(message: &[u8], charter: &Charter, limits: &Limits) -> Resu
                 let mut pools = limits.amms.iter().filter(|a| a.is(&program, ix.data));
                 let first = pools.next().ok_or(Refusal::Unknown("a program the limits do not list"))?;
                 // Pools of one program differ in their accounts only.
-                let tried = std::iter::once(first).chain(pools).map(|a| a.decode(&at, ix.data, &c)).collect::<Vec<_>>();
-                let found = tried.iter().position(Result::is_ok).unwrap_or(0);
-                tried.into_iter().nth(found).expect("one was tried")?
+                first.decode(&at, ix.data, &c).or_else(|first_error| {
+                    pools.find_map(|a| a.decode(&at, ix.data, &c).ok()).ok_or(first_error)
+                })?
             }
         };
         out.push(effect);

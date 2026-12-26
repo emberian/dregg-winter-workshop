@@ -196,12 +196,12 @@ pub(crate) fn decode(tx: &[u8], charter: &Charter, limits: &Limits) -> Result<Ve
     if args.len() % 32 != 0 {
         return Err(Refusal::Malformed("arguments that are not words".into()));
     }
-    let words: Vec<Word> = args.as_chunks::<32>().0.to_vec();
+    let words = args.as_chunks::<32>().0;
     let token = Asset::Erc20 { chain_id, token: to };
     let known = if limits.asset(&token).is_ok() {
-        token_call(token, contract, selector, &words)?
+        token_call(token, contract, selector, words)?
     } else if limits.permit2.contains(&contract) {
-        permit2_call(chain_id, contract, selector, &words)?
+        permit2_call(chain_id, contract, selector, words)?
     } else {
         None
     };
@@ -212,7 +212,7 @@ pub(crate) fn decode(tx: &[u8], charter: &Charter, limits: &Limits) -> Result<Ve
             .iter()
             .find(|c| (c.chain_id, c.contract, c.selector) == (chain_id, to, *selector))
             .ok_or(Refusal::Unknown("a call the limits do not list"))?
-            .decode(&words, &wallet)?,
+            .decode(words, &wallet)?,
     };
     if value != 0 {
         // Coins sent along are paid to the contract. No call read here has another use for them.

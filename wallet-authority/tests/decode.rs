@@ -70,6 +70,22 @@ fn a_pool_is_pinned_by_every_account_that_matters() {
     let swap = |accounts: Vec<[u8; 32]>, data: Vec<u8>| read(&solana(&[Ix { program: AMM, accounts, data }], USER)).map(|e| e[1].clone());
     let good = vec![WALLET, WALLET_USDC, WALLET_BONK, POOL, [9; 32]];
     let data = amm_data(1_000, 990);
+    let tx = solana(&[Ix { program: AMM, accounts: good.clone(), data: data.clone() }], USER);
+    let decode = |amms| {
+        let mut l = limits();
+        l.amms = amms;
+        tx.decode(&charter(&[], &[], &[]), &l, 1_000)
+    };
+    let pool = limits().amms.remove(0);
+    let mut flipped = pool.clone();
+    flipped.min_out_first = !pool.min_out_first;
+    let mut other = pool.clone();
+    other.accounts.pop();
+    let mut bad_data = pool.clone();
+    bad_data.tail.push(0);
+    assert_eq!(decode(vec![pool.clone(), flipped]), read(&tx));
+    assert_eq!(decode(vec![other.clone(), pool]), read(&tx));
+    assert_eq!(decode(vec![other, bad_data]), Err(Refusal::Unknown("a swap with other accounts")));
     assert_eq!(
         swap(good.clone(), data.clone()).unwrap(),
         E::Swap { venue: Party::Solana(AMM), sell: Asset::Spl(USDC), amount_in: 1_000, buy: Asset::Spl(BONK), min_out: 990, through_allowance: false }
@@ -91,6 +107,7 @@ fn an_evm_transaction_is_read_whole_or_not_at_all() {
     let fee = E::Fee { asset: native, amount: 30_000_000_000 * 100_000 };
     assert_eq!(read(&evm(1, EVM_SHOP, 5, &[])).unwrap(), [fee.clone(), E::Transfer { asset: native, to: shop, amount: 5 }]);
     let erc = |sel, w: &[[u8; 32]]| read(&evm(1, DAI, 0, &call(sel, w)));
+    assert!(matches!(erc(TRANSFER, &[]), Err(Refusal::Malformed(_))));
     assert_eq!(erc(TRANSFER, &[addr(EVM_SHOP), num(9)]).unwrap()[1], E::Transfer { asset: dai(), to: shop, amount: 9 });
     let source = Party::Evm { chain_id: 1, address: DAI };
     assert_eq!(erc(APPROVE, &[addr(EVM_SHOP), num(9)]).unwrap()[1], E::Approve { asset: dai(), source, spender: shop, amount: 9, redeemable_until: 0 });
