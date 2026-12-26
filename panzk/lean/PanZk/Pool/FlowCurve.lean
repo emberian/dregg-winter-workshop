@@ -30,8 +30,8 @@ Mechanization of the confidential flow-curve auction front-end (`panzk-zkvm`,
      funded collateral (eliminating malformed-vector batch poisoning in `O(1)` constraints
      independent of `N`).
 3. **Homomorphic Batch Summation & Prefix-Sum Excess-Demand Exactness**:
-   - `homomorphic_batch_sum_decrypt_linear`: summing `B` ciphertexts `(u_o, w_o)` and subtracting
-     the committee's `4,096 B` Hint-MLWE partial decryption yields `Δ · (∑_o δ_o) + E_total (mod Q)`.
+   - `batchNoise_roundDelta` budgets one error per order and one combined flood. The downstream
+     module `FlowOrderNoise` derives the errors from the NTT and opens the summed ciphertext.
    - `roundDelta_exact_of_noise_lt_half`: whenever `|E_total| < Δ / 2` (`2^81`), nearest-multiple
      rounding recovers the exact integer step-delta `∑_o δ_o` with zero error.
    - `prefix_sum_excess_demand_exact_and_monotone`: cumulative `buyDemandByTick` (suffix sum over
@@ -1321,6 +1321,46 @@ theorem roundDelta_exact_of_noise_lt_half (m : Nat) (err : Int)
   rw [hrewrite, Int.add_mul_ediv_left _ _ (by unfold flowDelta; decide),
       Int.ediv_eq_zero_of_lt hrem_nn hrem_lt, Int.zero_add]
 
+/-- A coefficient of either inner product has `flowRank * 256` signed products.
+`s` and `pk` bound the secret and public-key error in the coefficient domain. -/
+def orderNoiseBound (s pk r e₁ e₂ : Nat) : Nat :=
+  flowRank * (256 * (pk * r)) + e₂ + flowRank * (256 * (s * e₁))
+
+theorem natAbs_sum_map_le {α : Type} (xs : List α) (f : α → Int) (C : Nat)
+    (h : ∀ x ∈ xs, (f x).natAbs ≤ C) : (xs.map f).sum.natAbs ≤ xs.length * C := by
+  induction xs with
+  | nil => simp
+  | cons x xs ih =>
+    have hx := h x List.mem_cons_self
+    have ht := ih fun y hy => h y (List.mem_cons_of_mem x hy)
+    rw [List.map_cons, List.sum_cons, List.length_cons, Nat.succ_mul]
+    omega
+
+/-- The combined flood is subtracted once, after summing the orders. The strict
+budget keeps both signs away from a rounding tie. -/
+theorem batchNoise_roundDelta {α : Type} (orders : List α) (noise : α → Int) (flood : Int)
+    {B C F : Nat} (count : orders.length ≤ B)
+    (short : ∀ o ∈ orders, (noise o).natAbs ≤ C) (hf : flood.natAbs ≤ F)
+    (budget : B * C + F < flowDelta / 2) :
+    let err := (orders.map noise).sum - flood
+    err.natAbs < flowDelta / 2 ∧
+      ∀ m : Nat, roundDeltaInt ((flowDelta : Int) * m + err) = (m : Int) := by
+  intro err
+  have h := Nat.le_trans (natAbs_sum_map_le orders noise C short) (Nat.mul_le_mul_right C count)
+  have small : err.natAbs < flowDelta / 2 := by unfold err; omega
+  exact ⟨small, fun m => roundDelta_exact_of_noise_lt_half m err (by omega) (by omega)⟩
+
+/-- `FlowKeyDeal::deal_seeded` adds up to 2048 dealers' short keys.
+Even the wider admission cuts fit `FLOW_MAX_DECRYPT_NOISE` with these
+aggregate keys and a flood of 2048 differences of 64-bit words. -/
+theorem rank25_admission_budget :
+    flowRank * 256 = 6400 ∧
+    2 ^ 38 * orderNoiseBound (2048 * 4) (2048 * 4) 8 (2 ^ 16) (2 ^ 18) + 2048 * 2 ^ 64 <
+      2 ^ 80 ∧ 2 ^ 80 < flowDelta / 2 := by decide
+
+#tooth positive_half_delta_rounds_up :
+    roundDeltaInt ((flowDelta / 2 : Nat) : Int) = 1 := by decide
+
 /-- Suffix sum `D(t) = ∑_{j = t}^{127} buySteps(j)` (cumulative buy demand at price tick `t`). -/
 def suffixSumFrom (f : Fin 128 → Nat) : Nat → Nat
   | 0 => 0
@@ -1847,6 +1887,7 @@ theorem batch_hint_pad_view_hiding_bijection (su0 su1 : CrtPoly) :
   flowOrderNttSat_sound
   encodeScaledSchedule_sum_linear
   roundDelta_exact_of_noise_lt_half
+  natAbs_sum_map_le batchNoise_roundDelta rank25_admission_budget positive_half_delta_rounds_up
   prefix_sum_excess_demand_exact_and_monotone
   shamir_collusion_view_hiding_bijection
   flow_2f_collusion_view_hiding_bijection

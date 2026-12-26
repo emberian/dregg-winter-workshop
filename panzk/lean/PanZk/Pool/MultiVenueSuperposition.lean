@@ -954,7 +954,8 @@ private theorem lifts_ciphertexts {V : Nat} (sHat : CrtVecFlow) : ∀ os : List 
     simp only [maskLift, noiseSum, List.map_cons, slotOf_sum_cons, Int.natCast_add, Int.mul_add]
     omega
 
-private theorem lifts_opened {V : Nat} (sHat : CrtVecFlow) (os : List (SuperpositionOrder V))
+/-- The two residues after subtracting the combined partial decryption. -/
+theorem lifts_opened {V : Nat} (sHat : CrtVecFlow) (os : List (SuperpositionOrder V))
     (hdec : ∀ o ∈ os, o.Decrypts sHat) (eHint : Fin 256 → Int) :
     Lifts (crtSub (crtSumBatch (os.map (·.w)))
         (crtAdd (keyMask sHat (crtVecSumBatch (os.map (·.u)))) (encodeIntPoly eHint)))
@@ -986,17 +987,15 @@ def decodeSlot (r : Nat × Nat) : Nat := (roundDeltaInt (centeredLift r)).toNat
 def decodeAggregate (p : CrtPoly) : FlowStepSchedule :=
   ⟨fun t => decodeSlot (p ⟨t.val, by omega⟩), fun t => decodeSlot (p ⟨128 + t.val, by omega⟩)⟩
 
-/-- **One place opens to its lots.** Residues of `Δ · m + e` with `m` at most `2 ^ 38` and `e` within half of `Δ` round to
-`m`. -/
-theorem decodeSlot_exact (r : Nat × Nat) (m : Nat) (e : Int)
+/-- The volume and error bounds put the signed plaintext inside the centered CRT interval. -/
+theorem centeredLift_scaled (r : Nat × Nat) (m : Nat) (e : Int)
     (h0 : (r.1 : Int) = ((flowDelta : Int) * (m : Int) + e) % (q0 : Int))
     (h1 : (r.2 : Int) = ((flowDelta : Int) * (m : Int) + e) % (q1 : Int))
     (hm : m ≤ flowMaxAggregateLots)
     (hlo : -((flowDelta / 2 : Nat) : Int) ≤ e) (hhi : e < ((flowDelta / 2 : Nat) : Int)) :
-    decodeSlot r = m := by
-  have hround := roundDelta_exact_of_noise_lt_half m e hlo hhi
+    centeredLift r = (flowDelta : Int) * (m : Int) + e := by
   obtain ⟨y, hy⟩ : ∃ y : Int, y = (flowDelta : Int) * (m : Int) + e := ⟨_, rfl⟩
-  rw [← hy] at h0 h1 hround
+  rw [← hy] at h0 h1
   have hQ : (modulusQ : Int) ≠ 0 := by
     simp only [modulusQ, q0, q1]; omega
   obtain ⟨x, hx⟩ : ∃ x : Nat, (x : Int) = y % (modulusQ : Int) :=
@@ -1021,8 +1020,18 @@ theorem decodeSlot_exact (r : Nat × Nat) (m : Nat) (e : Int)
       simp only [modulusQ, q0, q1, flowDelta, flowMaxAggregateLots, Nat.reduceMul, Nat.reducePow,
         Nat.reduceDiv] at hx hy hm hlo hhi hc
       omega
-  unfold decodeSlot
-  rw [hcen, hround]
+  exact hcen.trans hy
+
+/-- **One place opens to its lots.** Residues of `Δ · m + e` with `m` at most `2 ^ 38` and `e` within half of `Δ` round to
+`m`. -/
+theorem decodeSlot_exact (r : Nat × Nat) (m : Nat) (e : Int)
+    (h0 : (r.1 : Int) = ((flowDelta : Int) * (m : Int) + e) % (q0 : Int))
+    (h1 : (r.2 : Int) = ((flowDelta : Int) * (m : Int) + e) % (q1 : Int))
+    (hm : m ≤ flowMaxAggregateLots)
+    (hlo : -((flowDelta / 2 : Nat) : Int) ≤ e) (hhi : e < ((flowDelta / 2 : Nat) : Int)) :
+    decodeSlot r = m := by
+  rw [decodeSlot, centeredLift_scaled r m e h0 h1 hm hlo hhi,
+    roundDelta_exact_of_noise_lt_half m e hlo hhi]
   exact Int.toNat_natCast m
 
 /-- **A sum opens to its schedule.** -/
@@ -1356,6 +1365,7 @@ theorem superposition_cover_has_no_venue (V : Nat) (v v' : Nat) :
   keyMask_canonical
   keyMask_add
   keyMask_sumBatch
+  lifts_opened centeredLift_scaled
   decodeSlot_exact
   decodeAggregate_exact
   superposition_extracts_exact_per_venue_excess_demand
