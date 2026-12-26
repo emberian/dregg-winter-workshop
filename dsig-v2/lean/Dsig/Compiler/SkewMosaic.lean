@@ -4,6 +4,8 @@ import Dsig.Compiler.SkewPass
 import Dsig.Compiler.SlabMemory
 import Dsig.Piop.MemTwist
 import Dsig.Piop.PointerLinkSound
+import Dsig.Piop.HotwireLink
+import Dsig.Piop.HotwireCarry
 
 /-!
 # Regional slab composition over a common ordered continuation
@@ -239,5 +241,76 @@ theorem continuation_rejects {E : Type} [LawfulIntegralDomain E] [DecidableEq E]
 
 #assert_std_axioms stitchSkew stitchSkew_fast_base_fallback Run.extend Run.monotone composition
   flush_composition continuation_rejects cell_increment
+
+/-! ## Reading both ends of each step from one state table -/
+
+private theorem run_prefix (state : Nat → Words) (tier : Nat → Tier) (effect : Nat → Effects)
+    (n : Nat) (steps : ∀ t, t ≤ n → Step b (tier t) (state t) (state (t + 1)) (effect t))
+    (order : ∀ t, t < n → (tier t).rank ≤ (tier (t + 1)).rank) :
+    Run b (tier 0) (tier n) (state 0) (state (n + 1)) ((List.range (n + 1)).map effect) := by
+  induction n with
+  | zero => exact .one (steps 0 (by decide))
+  | succ n ih =>
+    rw [List.range_succ, List.map_append, List.map_singleton]
+    exact .join (ih (fun t ht => steps t (by omega)) (fun t ht => order t (by omega)))
+      (order n (by omega)) (.one (steps _ (Nat.le_refl _)))
+
+/-- The region tables enumerate exactly the public number of active rows.
+Each local step reads its ports at σ and σ+1. Recover the execution order,
+including the order of memory and call effects, from the coverage identity.
+Per-tier parity on consecutive public intervals enforces tier order. -/
+theorem run_of_coverage {E : Type} [LawfulIntegralDomain E]
+    {T : Nat} (pos : 0 < T) (state : Nat → Words) (σ : Fin T → Nat)
+    (tier : Fin T → Tier) (effect : Fin T → Effects)
+    (cover : HotwireLink.Coverage (R := E) σ)
+    (steps : ∀ g, Step b (tier g) (state (σ g)) (state (σ g + 1)) (effect g))
+    (bounds : Nat → Nat) (mono : ∀ i j, i ≤ j → bounds i ≤ bounds j)
+    (tiers : HotwireLink.TierCoverage (R := E) σ (fun g => (tier g).rank) bounds) :
+    ∃ row : Nat → Fin T, (∀ t, t < T → σ (row t) = t) ∧
+      (∀ g, ∃ t < T, row t = g) ∧
+      Run b (tier (row 0)) (tier (row (T - 1))) (state 0) (state T)
+        ((List.range T).map (fun t => effect (row t))) := by
+  have order := HotwireLink.tier_order σ (fun g => (tier g).rank) bounds mono cover tiers
+  obtain ⟨inv, hinv, hall⟩ := HotwireLink.coverage_permutation σ cover
+  let row := fun t => inv (if h : t < T then ⟨t, h⟩ else ⟨0, pos⟩)
+  have atCycle : ∀ t, t < T → σ (row t) = t := by
+    intro t ht
+    simp [row, ht, hinv]
+  refine ⟨row, atCycle, ?_, ?_⟩
+  · intro g
+    obtain ⟨j, hj⟩ := hall g
+    exact ⟨j.val, j.isLt, by simpa [row, j.isLt] using hj⟩
+  · have run := run_prefix (b := b) state (fun t => tier (row t)) (fun t => effect (row t))
+      (T - 1) (by
+        intro t ht
+        simpa only [atCycle t (by omega)] using steps (row t)) (by
+        intro t ht
+        apply order
+        rw [atCycle t (by omega), atCycle (t + 1) (by omega)])
+    rwa [Nat.sub_add_cancel pos] at run
+
+/-- The same one-hot base addresses every word of an aligned SlabMemory
+span. The final carry test rules out byte-address wrap as well as word
+indices outside RAM. The field point need not be Boolean. -/
+theorem span_block {E : Type} [LawfulIntegralDomain E]
+    (p : SlabMemory.SpanPorts) (w : Lane) (ws : List Nat) (width : ws.sum ≤ 61)
+    (es : Nat → Nat → E) (ds : Nat → Nat) (base : HotwireCarry.Base ws es ds)
+    (keys : p.span.key = [.key (BitVec.ofNat 64 (8 * Shared.baseOf ws ds)) 3])
+    (fits : HotwireCarry.overflow ws es (p.span.n - 1) = zero)
+    (r : List E) (hr : r.length = ws.sum) :
+    ∀ l, l < (p.batch w).n →
+      let a := Shared.baseOf ws ds + l
+      8 * a < 2 ^ 64 ∧ (p.batch w).key l = [BitVec.ofNat 64 (8 * a)] ∧
+        HotwireCarry.phi ws es l r = eqTab r a := by
+  intro l hl
+  obtain ⟨ha, he⟩ := (HotwireCarry.block_iff LawfulIntegralDomain.zero_ne_one.symm
+    ws es ds base p.span.n r hr).mp fits l hl
+  have bound : 2 ^ ws.sum ≤ 2 ^ 61 := Nat.pow_le_pow_right (by decide) width
+  refine ⟨by dsimp; omega, ?_, he⟩
+  simp only [SlabMemory.SpanPorts.batch, SlabMemory.SpanW.batch, keys, List.map_cons,
+    List.map_nil, SlabMemory.BField.val, Nat.shiftLeft_eq, ← BitVec.ofNat_add, Nat.mul_add,
+    Nat.mul_comm l]
+
+#assert_std_axioms run_of_coverage span_block
 
 end Dsig.Compiler.SkewMosaic
