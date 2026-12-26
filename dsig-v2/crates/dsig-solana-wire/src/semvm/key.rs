@@ -329,8 +329,11 @@ pub enum Check {
 }
 
 /// A program as a graph, and what it checks.
+#[derive(Default)]
 struct Checks {
     g: Graph,
+    /// First transcript offsets in node creation order, before shrink reorders the graph.
+    first_call: Vec<Option<(u32, u32)>>,
     zero: Vec<Id>,
     words: Vec<(u32, u64)>,
 }
@@ -515,7 +518,7 @@ impl<'a> Parts<'a> {
 ///
 /// With `parts`, the structured operations are [`Loop`]s; without, everything is the steps it is made of.
 fn assemble(p: &Programs, drawn: &BTreeMap<u32, u32>, parts: Option<&Parts<'_>>) -> Made<(Checks, BTreeMap<u32, Id>)> {
-    let mut out = Checks { g: Graph::default(), zero: Vec::new(), words: Vec::new() };
+    let mut out = Checks { first_call: vec![None; parts.map_or(0, |p| p.bodies.len())], ..Checks::default() };
     let mut exports: BTreeMap<u32, Id> = BTreeMap::new();
     for (i, s) in p.steps.iter().enumerate() {
         out.lay(&s.ops, &s.spans, Vec::new(), Some((p, drawn, &mut exports)), parts, i)?;
@@ -569,7 +572,9 @@ impl Checks {
                     let Some(body) = parts.calls.get(&(step, span.first)).filter(|_| around.is_some()) else { continue };
                     let args = span.args.iter().map(|x| v[*x as usize]).collect();
                     let kind = Kind::Body { body: *body as u32, outs: span.outs.len() as u32 };
-                    Some(g.put(Node::Loop(Box::new(Loop { kind, args, at: (at.0.unwrap_or(0), at.1.unwrap_or(0)) }))))
+                    let at = (at.0.unwrap_or(0), at.1.unwrap_or(0));
+                    self.first_call[*body].get_or_insert(at);
+                    Some(g.put(Node::Loop(Box::new(Loop { kind, args, at }))))
                 } else {
                     structured(g, span, &v, at, parts)?
                 };
@@ -2215,18 +2220,6 @@ pub fn make(form: &Form<'_>) -> Made<Vec<u64>> {
     let laid = lays.values.iter().map(|at| exports.get(at).copied().ok_or("a laid value that nothing exports".to_string())).collect::<Made<Vec<Id>>>()?;
     // Smaller, the values the two operations of their own read among the roots, and the laid ones.
     let roots: Vec<Id> = checks.zero.iter().copied().chain([places.alpha]).chain(places.z.iter().copied()).chain(places.r.iter().copied()).chain(laid).collect();
-    // Body offsets refer to the first call in the original graph, before shrink
-    // reorders nodes and drops unused values. Parts numbers the bodies densely.
-    let mut first_call = vec![None; parts.bodies.len()];
-    if !first_call.is_empty() {
-        for node in &checks.g.nodes {
-            if let Node::Loop(l) = node {
-                if let Kind::Body { body, .. } = l.kind {
-                    first_call[body as usize].get_or_insert(l.at);
-                }
-            }
-        }
-    }
     // Only the nodes are read from here on. Rebuilding interns the new graph afresh.
     raw.g.ids.clear();
     checks.g.ids.clear();
@@ -2247,7 +2240,7 @@ pub fn make(form: &Form<'_>) -> Made<Vec<u64>> {
     let turn = |(taken, drawn): (u32, u32)| ends.partition_point(|e| e.0 < taken || e.1 < drawn);
     let mut shared = Shared::default();
     // The bodies first: those that call them have to know what they check, and in what order.
-    for (b, at) in parts.bodies.iter().zip(first_call) {
+    for (b, at) in parts.bodies.iter().zip(checks.first_call) {
         let made = body(b, &parts, &mut shared, &turn, at.unwrap_or_default())?;
         shared.bodies.push(made);
     }
@@ -2479,7 +2472,7 @@ fn compare(key: &[u64], book: &[u64], p: &Programs, drawn: &BTreeMap<u32, u32>, 
 /// registers and leaves its values in those after. The words it reads are counted from its own first, which is at `at` when it is
 /// first run.
 fn body(b: &Body, parts: &Parts<'_>, shared: &mut Shared, turn: Turn<'_>, at: (u32, u32)) -> Made<(Vec<usize>, Vec<u16>)> {
-    let mut c = Checks { g: Graph::default(), zero: Vec::new(), words: Vec::new() };
+    let mut c = Checks::default();
     let args = (0..b.args as u32).map(|i| c.g.put(Node::Arg(i))).collect();
     let v = c.lay(&b.ops, &b.spans, args, None, Some(parts), 0)?;
     let roots: Vec<Id> = c.zero.iter().copied().chain(b.outs.iter().map(|x| v[*x as usize])).collect();
