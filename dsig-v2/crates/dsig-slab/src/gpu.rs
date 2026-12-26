@@ -321,7 +321,13 @@ pub(crate) fn maybe_resident_table(words: &[u64], zero: &[(usize, usize)]) -> Op
 
 /// Whether [`maybe_resident_table`] takes a table of `words` words here.
 pub(crate) fn table_goes_to_device(words: usize) -> bool {
-    words >= ZEROCHECK_GPU_MIN_ROWS && scoped_client().is_some()
+    words >= ZEROCHECK_GPU_MIN_ROWS && scoped_client().is_some_and(|client| resident_table_fits(client.info(), words))
+}
+
+// ServiceTable binds the entire slab. Larger slabs must fill every slot on the host
+// so the attached accelerator can commit the words in several coefficient buffers.
+fn resident_table_fits(info: &dsig_vulkan::DeviceInfo, words: usize) -> bool {
+    words <= info.max_storage_buffer_range as usize / size_of::<u64>()
 }
 
 /// Words a device job reads ([`table_range`]): a range of a resident table, or the host's.
@@ -1024,6 +1030,11 @@ mod tests {
             has_coopmat_int8: false,
             loader: String::new(),
         };
+        // A single binding must cover even the last byte of a resident table.
+        let small = dsig_vulkan::DeviceInfo { max_storage_buffer_range: 256 << 20, ..info.clone() };
+        assert!(resident_table_fits(&small, 1 << 25));
+        assert!(!resident_table_fits(&small, (1 << 25) + 1));
+        assert!(!resident_table_fits(&info, 1 << 29));
         let check = |info: &dsig_vulkan::DeviceInfo, room, vars, chunks, en_all_one| check_pointer_link_row_limits::<BinExt>(info, room, 1024, vars, chunks, en_all_one);
         // Three chunks at 2^23 rows: seven tables of 40-byte elements are 2.3 GB, at 2^24 4.7 GB.
         assert_eq!(check(&info, u64::MAX, 23, 3, true), Ok(1024));
