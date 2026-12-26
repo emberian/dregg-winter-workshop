@@ -170,6 +170,21 @@ theorem init_once {s : Unit → Option Nat} (rs : List (Change Unit (Option Nat)
     s () = none := by
   obtain ⟨who, rfl⟩ := i; exact there _ (List.mem_singleton.2 rfl)
 
+/-- The first caller can actually acquire the address on the flat ledger. -/
+theorem first_init (who : Nat) : Init [((), none, some who)] := ⟨who, rfl⟩
+
+theorem holder_reachable (who : Nat) : Flat Init (fun _ => some who) := by
+  have h := Flat.run (Runs := Init) .start [((), none, some who)] (by simp) (first_init who) (by simp)
+  simpa [flat] using h
+
+/-- Once the first call has succeeded, even another call by the same
+holder cannot satisfy the read rule. -/
+#tooth tooth_no_second_init : ∀ (who : Nat) (rs : List (Change Unit (Option Nat))),
+    Init rs → ¬ ∀ r ∈ rs, some who = r.2.1 := by
+  intro who rs i there
+  have h : some who = (none : Option Nat) := init_once (s := fun _ => some who) rs i there
+  cases h
+
 /-- Where an address that lives elsewhere reads as empty, what is made once is made twice; on one ledger the second is refused. -/
 #tooth tooth_empty_in_two_places : Steps Init id Homed misread twoHolders ∧ Is twoHolders (0, ()) (some 5) ∧ Is twoHolders (1, ()) (some 7) := by
   refine ⟨?_, ⟨⟨_, rfl⟩, _, .here rfl⟩, ⟨⟨_, rfl⟩, _, .here rfl⟩⟩
@@ -190,5 +205,6 @@ theorem init_once {s : Unit → Option Nat} (rs : List (Change Unit (Option Nat)
 end Example
 
 #assert_std_axioms one_ledger one_home genesis_inv Example.init_once
+  Example.first_init Example.holder_reachable Example.tooth_no_second_init
 
 end PanZk.Zkvm.AccountHomes
