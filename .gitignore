@@ -505,6 +505,9 @@ dreggference/web/public/*.wasm
 /dsig-v2/crates/dsig-sheetpan/descriptors/header.spg
 /dsig-v2/crates/dsig-sheetpan/descriptors/leaf.spg
 /dsig-v2/crates/dsig-sheetpan/descriptors/opening_rounds.spg
+/dsig-v2/crates/dsig-sheetpan/descriptors/opening_boundary.spg
+/dsig-v2/crates/dsig-sheetpan/descriptors/opening_finish.spg
+/dsig-v2/crates/dsig-sheetpan/descriptors/opening_reads.spg
 /dsig-v2/crates/dsig-sheetpan/descriptors/pin_gate.spg
 /dsig-v2/crates/dsig-sheetpan/descriptors/sheetpan_pieces.rs
 /dsig-v2/crates/dsig-sheetpan/descriptors/target.spg

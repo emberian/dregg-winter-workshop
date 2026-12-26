@@ -19,12 +19,12 @@ use super::{
 };
 use crate::transcript_tape::{SqueezeDstSpan, TranscriptRecorder};
 use crate::fft_gkr::{Radix4FftGkrSpec, eval_additive_fft_layers};
-use crate::structured::{LinkRangeRule, StructWordLin as L, StructWordRegion, StructWordTerm as T};
+use crate::lean_piece::{self, Template};
+use std::sync::OnceLock;
 use dsig_binfield::{BinExt as E, BinPcsParams, pcs::forest::ForestProof};
 use dsig_slab::{
     Claim, KeccakCo, Layout, SlabOpening, keccak::Variant,
     pointer_link::{LinkHost, LinkPort, LinkTarget, PointerLinkCo, TargetPart},
-    word_ops::ShiftOp,
 };
 
 pub(in crate::transition) struct Assembly {
@@ -305,11 +305,6 @@ fn final_reads(
     // Use a 10-variable transform over the same domain. The coefficient
     // of degree 512 is live. Slots 513..1023 must be zero, including
     // their padding. The short MLE tree begins after slot 1023.
-    let mut pad = StructWordRegion::new(t.seg, 13, 3);
-    for w in 0..8 {
-        pad.push_xor(513, 511, L::same(w));
-    }
-    spec.word_regions.push(pad);
     let d0 = p.word_vars + p.log_inv_rate;
     let mut coeffs = coeffs.to_vec();
     coeffs.resize(1024, E::ZERO);
@@ -319,25 +314,14 @@ fn final_reads(
     if t.seg != id(names.data) {
         return Err("final coefficients outside the data segment".into());
     }
-    if let Some(shared) = layout.id(COEFFS) {
-        // Block `slot` of the shared segment is this opening's
-        // coefficients, so one transform covers every slot.
-        spec.link_ranges.push(LinkRangeRule {
-            src_seg: t.seg,
-            src_word_base: t.final_word,
-            src_stride_log: 3,
-            dst_seg: shared,
-            dst_word_base: slot * 1024 * 8,
-            dst_stride_log: 3,
-            count: 1024,
-            word_pairs: (0..5).map(|j| (j, j)).collect(),
-        });
+    let shared = layout.id(COEFFS);
+    if let Some(shared) = shared {
+        // Copy the full lanes, including their three pad words.
         let from = layout.word_range(t.seg).start + t.final_word;
         let to = layout.word_range(shared).start + slot * 1024 * 8;
         words.copy_within(from..from + 1024 * 8, to);
     }
     let reads = id("reads");
-    let block = 128 * slot;
     let shift = p.total_folds() - p.fold_schedule[0];
     let mask = (1u64 << d) - 1;
     let mut queries = Vec::with_capacity(t.raw_queries.len());
@@ -345,30 +329,27 @@ fn final_reads(
         let pos = ((raw >> shift) & mask) as usize;
         queries.push(((slot << d) | pos, limbs(&code[pos])));
     }
-    // The address is the position in this slot's block of the arena.
-    let mut address = L::same(5);
-    if slot != 0 {
-        address = address.with_const((slot as u64) << d);
-    }
-    let mut addr = StructWordRegion::new(reads, layout.segment(reads).vars - 9, 3);
-    addr.push_and(
-        block,
-        p.queries,
-        L::from_const(mask),
-        L::zero().with_term(T::same(6, ShiftOp::Srl(shift as u8))),
-        address,
-    );
-    spec.word_regions.push(addr);
-    spec.link_ranges.push(LinkRangeRule {
-        src_seg: t.seg,
-        src_word_base: t.query_word,
-        src_stride_log: 0,
-        dst_seg: reads,
-        dst_word_base: 8 * block + 6,
-        dst_stride_log: 3,
-        count: p.queries,
-        word_pairs: vec![(0, 0)],
-    });
+    // Dsig.Sheetpan.Successor.reads binds the address to the draw
+    // and its slot. The coefficient links precede the draw link.
+    static READS: OnceLock<Result<Template, String>> = OnceLock::new();
+    lean_piece::install_with(
+        &READS,
+        lean_piece::OPENING_READS,
+        &[
+            (layout.segment(reads).vars - 9) as u64,
+            slot as u64,
+            p.queries as u64,
+            d as u64,
+            shift as u64,
+            t.query_word as u64,
+            shared.is_some() as u64,
+            t.final_word as u64,
+        ],
+        layout,
+        &[t.seg, reads, shared.unwrap_or(t.seg)],
+        words,
+        spec,
+    )?;
     Ok(Read {
         code,
         queries,
@@ -380,30 +361,35 @@ fn final_reads(
 // argument, copied into the table's data segment `data`, whose origin is
 // `origin` (`transcript::origin`): the root from word `off` of `root`, the
 // point and value from `main`.
+#[allow(clippy::too_many_arguments)]
 fn boundary(
     p: &BinPcsParams,
     (data, origin): (dsig_slab::SegId, usize),
     root_word: usize,
     (root, off): (dsig_slab::SegId, usize),
     (main, point, value): (dsig_slab::SegId, usize, usize),
+    layout: &Layout,
+    words: &mut [u64],
     spec: &mut crate::unified::UnifiedStepSpec,
-) {
-    for (src_seg, src_word_base, src_stride_log, dst_word_base, dst_stride_log, count, width) in [
-        (root, off, 0, root_word - origin, 0, 1, 6),
-        (main, point, 6, sumcheck::POINT_WORD - origin, 3, p.bit_vars, 5),
-        (main, value, 0, sumcheck::VALUE_WORD - origin, 0, 1, 5),
-    ] {
-        spec.link_ranges.push(LinkRangeRule {
-            src_seg,
-            src_word_base,
-            src_stride_log,
-            dst_seg: data,
-            dst_word_base,
-            dst_stride_log,
-            count,
-            word_pairs: (0..width).map(|j| (j, j)).collect(),
-        });
-    }
+) -> Result<(), String> {
+    static BOUNDARY: OnceLock<Result<Template, String>> = OnceLock::new();
+    lean_piece::install_with(
+        &BOUNDARY,
+        lean_piece::OPENING_BOUNDARY,
+        &[
+            off as u64,
+            point as u64,
+            value as u64,
+            (root_word - origin) as u64,
+            (sumcheck::POINT_WORD - origin) as u64,
+            (sumcheck::VALUE_WORD - origin) as u64,
+            p.bit_vars as u64,
+        ],
+        layout,
+        &[data, root, main],
+        words,
+        spec,
+    )
 }
 
 /// The sumcheck, the reads of the final codeword and the authenticated
@@ -458,7 +444,7 @@ pub(in crate::transition) fn wire(
     }
     // The combined tape binds the state. Supply the root and
     // the unified terminal evaluation by internal copies.
-    boundary(p, (t.seg, 0), t.root_word, (root, off), (main, point, value), spec);
+    boundary(p, (t.seg, 0), t.root_word, (root, off), (main, point, value), layout, words, spec)?;
     spec.dynamic_positions = exposed;
     Ok(read)
 }
@@ -556,7 +542,7 @@ pub(in crate::transition) fn wire_pool(
     }
     fold_arith::combine(layout, words, spec, &affine, (t.seg, weights), p.queries)?;
     for ((anchor, &root), &main) in pool.anchors.iter().zip(roots).zip(mains) {
-        boundary(p, (anchor.seg, anchor.origin), t.root_word, root, main, spec);
+        boundary(p, (anchor.seg, anchor.origin), t.root_word, root, main, layout, words, spec)?;
     }
     spec.dynamic_positions = exposed;
     Ok(read)
@@ -578,14 +564,6 @@ pub(in crate::transition) fn finish(
     let slots = 1usize << fft.batch_vars;
     if read.len() > slots {
         return Err("more openings than codeword blocks".into());
-    }
-    if let Some(shared) = layout.id(COEFFS) {
-        // The canonical zero tail of every coefficient slot.
-        let mut tails = StructWordRegion::new(shared, layout.segment(shared).vars - 9, 3);
-        for w in 5..8 {
-            tails.push_xor(0, slots << 10, L::same(w));
-        }
-        spec.word_regions.push(tails);
     }
     spec.fft_gkr = Some(fft);
     let tuples = layout.word_range(fft.cw_seg).start;
@@ -615,9 +593,24 @@ pub(in crate::transition) fn finish(
             words[at + 6] = raw;
         }
     }
-    let mut enable = StructWordRegion::new(reads, layout.segment(reads).vars - 9, 3);
-    enable.push_xor(0, 128 * slots, L::same(EN_WORD as u32).with_const(1));
-    spec.word_regions.push(enable);
+    // Canonical tails on each shared coefficient and one enable
+    // on every row, including the spare reads of entry zero.
+    static FINISH: OnceLock<Result<Template, String>> = OnceLock::new();
+    let shared = layout.id(COEFFS);
+    lean_piece::install_with(
+        &FINISH,
+        lean_piece::OPENING_FINISH,
+        &[
+            (layout.segment(reads).vars - 9) as u64,
+            slots as u64,
+            shared.is_some() as u64,
+            shared.map_or(0, |s| layout.segment(s).vars - 9) as u64,
+        ],
+        &layout,
+        &[reads, shared.unwrap_or(reads)],
+        &mut words,
+        &mut spec,
+    )?;
     lookup.fill_pointers(&layout, &mut words);
     // A key without an opening is completed by its caller, who validates.
     if !read.is_empty() {

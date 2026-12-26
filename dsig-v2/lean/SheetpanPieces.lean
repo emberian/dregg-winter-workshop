@@ -11,6 +11,7 @@ import Dsig.Sheetpan.Carry
 import Dsig.Sheetpan.Forest
 import Dsig.Sheetpan.Claims
 import Dsig.Sheetpan.Opening
+import Dsig.Sheetpan.Successor
 import Dsig.Sheetpan.Line
 import Dsig.Sheetpan.Header
 
@@ -51,6 +52,8 @@ def outputs : List (String × ByteArray) :=
    ("claims_tail.spg", Claims.tail.bytes),
    ("forest_head.spg", Forest.head.bytes), ("forest_fibers.spg", Forest.fibers.bytes),
    ("opening_rounds.spg", Opening.rounds.bytes),
+   ("opening_boundary.spg", Successor.boundary.bytes), ("opening_reads.spg", Successor.reads.bytes),
+   ("opening_finish.spg", Successor.finish.bytes),
    ("line.spg", Line.template.bytes), ("line_bind.spg", Line.Bind.template.bytes),
    ("line_answers.spg", Line.Answers.template.bytes), ("line_publish.spg", Line.Publish.template.bytes),
    ("line_merge.spg", Line.Merge.template.bytes), ("line_fixed.spg", Line.Fixed.template.bytes),

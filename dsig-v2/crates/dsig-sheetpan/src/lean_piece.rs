@@ -83,6 +83,12 @@ pub const FOREST_HEAD: &[u8] = include_bytes!("../descriptors/forest_head.spg");
 pub const FOREST_FIBERS: &[u8] = include_bytes!("../descriptors/forest_fibers.spg");
 /// `Dsig.Sheetpan.Opening.rounds`: a table's lane fold against its value and the rounds of its opening.
 pub const OPENING_ROUNDS: &[u8] = include_bytes!("../descriptors/opening_rounds.spg");
+/// `Dsig.Sheetpan.Successor.boundary` binds the opening to the child root, point and value.
+pub const OPENING_BOUNDARY: &[u8] = include_bytes!("../descriptors/opening_boundary.spg");
+/// `Dsig.Sheetpan.Successor.reads` binds final codeword addresses to the transcript.
+pub const OPENING_READS: &[u8] = include_bytes!("../descriptors/opening_reads.spg");
+/// `Dsig.Sheetpan.Successor.finish` enables the read ports and checks shared padding.
+pub const OPENING_FINISH: &[u8] = include_bytes!("../descriptors/opening_finish.spg");
 /// `Dsig.Sheetpan.Line.template`: the rows of one line fold.
 pub const LINE: &[u8] = include_bytes!("../descriptors/line.spg");
 /// `Dsig.Sheetpan.Line.Bind.template`: a verified child's head, carry, fresh point and selectors tied to the fold.
