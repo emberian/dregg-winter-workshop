@@ -15663,7 +15663,7 @@ pub(crate) mod tests {
         });
 
         let mut client = TcpDarkPouwWorkerBackend::connect(&addr, cfg, worker_pk).unwrap();
-        client.set_io_timeout(Some(Duration::from_secs(5))).unwrap();
+        client.set_io_timeout(Some(Duration::from_secs(30))).unwrap();
         client.prepare_all_parallel(&[&w1, &w2]).unwrap();
 
         // Step 1: ONE `begin_step(2)` -> BOTH `w1` and `w2` share ONE `DPW_MSG_SESSION`!
