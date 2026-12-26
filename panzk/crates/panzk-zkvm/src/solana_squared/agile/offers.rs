@@ -49,16 +49,15 @@ impl Offers {
             Offer { name: "tree", by: tree(), cert: cert("tree")? },
             Offer { name: "rounds", by: fold(), cert: cert("fold")? },
         ];
-        let (dead, told) = (cert("dead_caged")?, cert("attested")?);
-        let with = |b: Backdoor| {
+        let with = |b: Backdoor| -> Result<Offer, String> {
             let cert = match b.name {
-                "never-exits" => dead.clone(),
-                "smuggles-assumption" => told.clone(),
+                "never-exits" => cert("dead_caged")?,
+                "smuggles-assumption" => cert("attested")?,
                 _ => good[0].cert.clone(),
             };
-            Offer { name: b.name, by: b.by, cert }
+            Ok(Offer { name: b.name, by: b.by, cert })
         };
-        let bad = backdoors().into_iter().map(with).collect();
+        let bad = backdoors().into_iter().map(with).collect::<Result<_, _>>()?;
         let (to_tree, to_chain, stay) = (cert("migrate_a_b")?, cert("migrate_b_a")?, cert("migrate_same")?);
         let (tree_as_chain, chain_as_tree) = (cert("pareto_a_b")?, cert("pareto_b_a")?);
         Ok(Offers { statements: s.digest(), good, bad, to_tree, to_chain, stay, tree_as_chain, chain_as_tree, proving })

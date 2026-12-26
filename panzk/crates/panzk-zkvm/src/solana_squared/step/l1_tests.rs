@@ -157,6 +157,21 @@ fn a_batch_is_checked_a_piece_at_a_time() {
                 let (t, laid) = p.absorbed().unwrap();
                 let all: Vec<_> = t.iter().filter_map(|e| if let ChainEvent::Absorb(w) = e { Some(*w) } else { None }).collect();
                 assert!(!laid.is_empty());
+                let mut reference = [&all[..laid.start], &all[laid.end..]].concat();
+                for opening in &p.proof.opening.pcs.openings {
+                    for x in &opening.base_fibers {
+                        reference.push(x.0);
+                    }
+                    for x in &opening.ext_fibers {
+                        reference.extend(x.0.map(|limb| limb.0));
+                    }
+                    for digest in &opening.siblings {
+                        for i in 0..4 {
+                            reference.push(u64::from_le_bytes(digest[8 * i..8 * i + 8].try_into().unwrap()));
+                        }
+                    }
+                }
+                assert_eq!(words, reference);
                 let expected = key::streams(&programs.programs, &programs.header, &events(&t), of_this[machine::k::HEADER] as usize, &all, drawn).unwrap();
                 VERIFICATIONS.set(0);
                 assert_eq!(p.streams(&programs).unwrap(), expected);
