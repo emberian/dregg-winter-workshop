@@ -40,6 +40,10 @@ use crate::x509_chain::{self, p256_key, parse_cert, pem_cert_to_der, pem_certs};
 
 /// TDX TEE type in DCAP quote headers (`0x00000081`).
 pub const TEE_TYPE_TDX: u32 = 0x0000_0081;
+pub(crate) const INTEL_QE_VENDOR: [u8; 16] = [
+    0x93, 0x9a, 0x72, 0x33, 0xf7, 0x9c, 0x4c, 0xa9,
+    0x94, 0x0a, 0x0d, 0xb3, 0x95, 0x7f, 0x06, 0x07,
+];
 
 /// Embedded Intel SGX Provisioning Certification Root CA (PEM).
 pub const INTEL_SGX_ROOT_CA_PEM: &str = include_str!("roots/intel_sgx_root_ca.pem");
@@ -622,6 +626,10 @@ pub(crate) fn verify_tdx_chain(
         return Err(TdxError::Parse("not a TDX quote".into()));
     }
 
+    if quote[12..28] != INTEL_QE_VENDOR {
+        return Err(TdxError::Parse("unexpected QE vendor".into()));
+    }
+
     let body = &quote[TDX_HEADER_LEN..TDX_SIGNED_LEN];
     if (body[TDX_BODY_OFF_TD_ATTRIBUTES] & 1) != 0 && !allow_debug {
         return Err(TdxError::DebugTd);
@@ -793,6 +801,15 @@ mod tests {
         let quote = synthetic::tdx_quote(&pki, [3u8; 48], [4u8; 64]);
         let now = 1_800_000_000i64;
         verify_tdx_chain_only(&quote, &anchors, &[], false, now).expect("honest TD_QE verifies");
+
+        for offset in [12, 27] {
+            let mut wrong_vendor = quote.clone();
+            wrong_vendor[offset] ^= 1;
+            assert!(matches!(
+                verify_tdx_chain_only(&wrong_vendor, &anchors, &[], false, now),
+                Err(TdxError::Parse(detail)) if detail == "unexpected QE vendor"
+            ));
+        }
 
         let qe_off = TDX_SIGNED_LEN + 4 + 64 + 64 + 2 + 4;
         let pck = p256::ecdsa::SigningKey::from_pkcs8_der(&pki.leaf_key).unwrap();

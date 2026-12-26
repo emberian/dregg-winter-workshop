@@ -530,6 +530,7 @@ pub fn tdx_quote_with(
     q[0..2].copy_from_slice(&4u16.to_le_bytes());
     q[2..4].copy_from_slice(&2u16.to_le_bytes());
     q[4..8].copy_from_slice(&TEE_TYPE_TDX.to_le_bytes());
+    q[12..28].copy_from_slice(&crate::tdx::INTEL_QE_VENDOR);
     let b = TDX_HEADER_LEN;
     q[b + TDX_BODY_OFF_MRSEAM..b + TDX_BODY_OFF_MRSEAM + 48].copy_from_slice(&[0x5Eu8; 48]);
     // Bit 28, SEPT_VE_DISABLE.

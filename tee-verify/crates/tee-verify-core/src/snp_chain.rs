@@ -392,6 +392,10 @@ pub fn verify_snp_cert_chain_at_with_crl_requirement(
     let ark = parse_with("pinned ARK", &trust.ark_der)?;
     let ask = parse_with("pinned ASK", &trust.ask_der)?;
     let vcek = parse_with("VCEK", vcek_der)?;
+    for (i, cert) in [&vcek, &ask].into_iter().enumerate() {
+        crate::x509_chain::check_attestation_extensions(cert, i)
+            .map_err(|detail| SnpChainError::Parse { what: "critical certificate extension", detail })?;
+    }
 
     let at = ASN1Time::from_timestamp(at_unix).map_err(|e| SnpChainError::Parse {
         what: "verification time",
