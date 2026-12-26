@@ -1,4 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
+import Dsig.Tooth
+import SolanaLift.LastProof.Transcript
 import SolanaLift.LastProof.CallParts
 import SolanaLift.LastProof.StepsLoops
 
@@ -163,6 +165,133 @@ def ParserFrame (fs : List Code) (name : List UInt64) (used : Nat) (parts : List
       Cond.holds ⟨.eq, r7, .imm 2⟩ y = false ∧
       ∀ c e z w, Exec fs d setup y c z → Exec fs d callHash z e w → Ctx 65 w ∧ Called i w
 
+private def dropSeq : Nat → Code → Code
+  | n + 1, .seq _ rest => dropSeq n rest
+  | _, c => c
+
+private theorem exec_dropSeq {fs : List Code} {d n : Nat} {c : Code} {s t : St}
+    (x : Exec fs d c s n t) (k : Nat) : ∃ u m, Exec fs d (dropSeq k c) u m t := by
+  induction k generalizing s n c with
+  | zero => exact ⟨s, n, x⟩
+  | succ k ih =>
+    cases c
+    case seq a b =>
+      obtain ⟨_, _, _, _, tail, _⟩ := exec_seq x
+      exact ih tail
+    all_goals exact ⟨s, n, x⟩
+
+private def hashSetup : Code := .ops [
+  const r0 (.ofNat statementAt), st64 fp (-64) r0, const r1 (.ofNat accountData),
+  ld64 r0 r1 (-8), addi r0 (-64), st64 fp (-56) r0, mov r1 fp, addi r1 (-64),
+  movi r2 1, mov r3 fp, addi r3 (-48)]
+
+private theorem parser_shape {name : List UInt64} {used : Nat} {parts : List (Code × Nat)}
+    {last parse close setup : Code} (shape : inCalls name statementBytes used parts last false =
+      .seq parse (.seq close (.unless ⟨.eq, r7, .imm 2⟩ (.seq setup (.seq callHash (callParts name parts last))))) ) :
+    parse.keepsFp = true ∧ dropSeq 16 parse = .ops [st64 fp (-8) r7, st64 fp (-16) r9] ∧
+    (∃ body, close = .unless ⟨.ne, r7, .imm 2⟩ body) ∧ setup = hashSetup := by
+  unfold inCalls at shape
+  cases shape
+  exact ⟨rfl, rfl, ⟨_, rfl⟩, rfl⟩
+
+/-- The parser saves r7 before saving the state pointer in the preceding slot. -/
+theorem called_after_store {fs : List Code} {d n i : Nat} {s t : St}
+    (x : Exec fs d (.ops [st64 fp (-8) r7, st64 fp (-16) r9]) s n t)
+    (number : t.reg r7 = adr (callByte i)) : Called i t := by
+  obtain ⟨_, rfl⟩ := exec_ops x (fun _ e => by cases e)
+  change get64 (put64 (put64 s.mem.byte (s.reg fp + off (-8)) (s.reg r7))
+    (s.reg fp + off (-16)) (s.reg r9)) (s.reg fp + off (-8)) = _
+  rw [get64_put64_slot _ _ _ _ _ (by decide), get64_put64]
+  exact number
+
+private theorem store_proof {i : Nat} {s : St} (h : Called i s) :
+    Called i (run [const r0 (.ofNat statementAt), st64 fp (-64) r0] s) := by
+  change get64 (put64 s.mem.byte (s.reg fp + off (-64)) (adr statementAt)) (s.reg fp + off (-8)) = _
+  rw [get64_put64_slot _ _ _ _ _ (by decide)]
+  exact h
+
+private theorem store_length {i : Nat} {s : St} (h : Called i s) :
+    Called i (run [const r1 (.ofNat accountData), ld64 r0 r1 (-8), addi r0 (-64), st64 fp (-56) r0] s) := by
+  change get64 (put64 s.mem.byte (s.reg fp + off (-56)) (get64 s.mem.byte (adr accountData + off (-8)) + off (-64)))
+    (s.reg fp + off (-8)) = _
+  rw [get64_put64_slot _ _ _ _ _ (by decide)]
+  exact h
+
+private theorem point_to_digest {i : Nat} {s : St} (h : Called i s) :
+    let t := run [mov r1 fp, addi r1 (-64), movi r2 1, mov r3 fp, addi r3 (-48)] s
+    Called i t ∧ t.reg r3 = t.reg fp + off (-48) := by
+  refine ⟨h, ?_⟩
+  asm [off]
+  rfl
+
+private theorem called_hash_setup {fs : List Code} {d n i : Nat} {s t : St}
+    (x : Exec fs d hashSetup s n t) (h : Called i s) : Called i t ∧ t.reg r3 = t.reg fp + off (-48) := by
+  obtain ⟨_, rfl⟩ := exec_ops x (fun _ e => by cases e)
+  exact point_to_digest (store_length (store_proof h))
+
+private theorem called_hash {fs : List Code} {d n i : Nat} {s t : St}
+    (x : Exec fs d callHash s n t) (h : Called i s) (ptr : s.reg r3 = s.reg fp + off (-48)) :
+    Called i t := by
+  obtain ⟨_, sys⟩ := exec_sys x
+  have out := sys_sha sys
+  subst t
+  refine Eq.trans (get64_congr ?_) h
+  intro j hj
+  apply putBytes_out
+  rw [SolanaLift.Refine.sha256_length, ptr]
+  change ¬ (s.reg fp + 18446744073709551608 + j - (s.reg fp + 18446744073709551568)).toNat < 32
+  rw [show s.reg fp + 18446744073709551608 + j - (s.reg fp + 18446744073709551568) = 40 + j by grind]
+  have low := UInt64.lt_iff_toNat_lt.mp hj
+  rw [UInt64.toNat_add]
+  simp only [UInt64.reduceToNat] at low ⊢
+  omega
+
+/-- Once the runtime input has selected a non-closing instruction number in r7,
+the emitted parser itself saves it. The two setup stores and the 32-byte digest
+write cannot cover that slot. -/
+theorem parserFrame_of_number {fs : List Code} {name : List UInt64} {used : Nat}
+    {parts : List (Code × Nat)} {last : Code} {i : Nat} {s : St} (ctx : Ctx 65 s)
+    (fit : callByte i < 2^31)
+    (number : ∀ parse rest, inCalls name statementBytes used parts last false = .seq parse rest →
+      ∀ d a x, Exec fs d parse s a x → x.reg r7 = adr (callByte i)) :
+    ParserFrame fs name used parts last i s := by
+  intro parse close setup shape d a b x y px cx
+  have reg := number _ _ shape d a x px
+  obtain ⟨fp_, stores, ⟨closeBody, rfl⟩, rfl⟩ := parser_shape shape
+  have saved := exec_dropSeq px 16
+  rw [stores] at saved
+  obtain ⟨_, _, write⟩ := saved
+  have called := called_after_store write reg
+  have other : x.reg r7 ≠ 2 := by
+    intro eq
+    rw [reg] at eq
+    have bad := congrArg UInt64.toNat eq
+    rw [toNat_adr (by omega)] at bad
+    change callByte i = 2 at bad
+    unfold callByte at bad
+    split at bad <;> omega
+  have skip : Cond.holds ⟨.ne, r7, .imm 2⟩ x = true := by
+    change (x.reg r7 != 2) = true
+    simp [other]
+  have same := ((exec_unless cx).resolve_right (fun enter => by rw [skip] at enter; simp at enter)).2
+  subst y
+  constructor
+  · change (x.reg r7 == 2) = false
+    simp [other]
+  intro c e z w start hash
+  have pass := called_hash_setup start called
+  exact ⟨keep_ctx hash rfl (keep_ctx start rfl (keep_ctx px fp_ ctx)), called_hash hash pass.1 pass.2⟩
+
+/-- The reservation of byte two and truncation to the immediate width cannot
+allow two different supported branches at the same dispatch point. -/
+#tooth changed_call_slot : ∀ (i j : Nat) (s : St), callByte i < 2^31 → callByte j < 2^31 →
+    i ≠ j → Called i s → ¬ Called j s := by
+  intro i j s hi hj different h k
+  have e := congrArg UInt64.toNat (Eq.trans (Eq.symm h) k)
+  rw [toNat_adr (by omega), toNat_adr (by omega)] at e
+  unfold callByte at e
+  split at e <;> split at e <;> omega
+
 theorem inCalls_selected {fs : List Code} {d n : Nat} {name : List UInt64} {used : Nat}
     {parts : List (Code × Nat)} {last body : Code} {i : Nat} {s t : St}
     (x : Exec fs d (inCalls name statementBytes used parts last false) s n t)
@@ -183,5 +312,7 @@ theorem inCalls_selected {fs : List Code} {d n : Nat} {name : List UInt64} {used
   exact callParts_selected partsX ctx called found fit
 
 #assert_std_axioms SolanaLift.LastProof.inCalls_selected SolanaLift.LastProof.Selected.bodyCtx
+
+#assert_std_axioms called_after_store parserFrame_of_number changed_call_slot
 
 end SolanaLift.LastProof
