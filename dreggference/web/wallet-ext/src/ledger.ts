@@ -1025,17 +1025,22 @@ export class Ledger {
   /** An order to the pool from the public account, which everybody sees. */
   order(sell: boolean, amount: bigint, least: bigint): Promise<Entry> {
     return this.#do("Public order", async () => {
-      const { node, n, me, here } = await this.#pinned(), s = await node.state(), a = await this.#mine();
-      this.#checked(n, s);
-      if (!s.of) throw new Error("This network has no pool.");
-      const until = BigInt(s.slot) + GOOD_FOR;
-      const signed = await this.wallet.approve({ order: { pool: s.of.pool, asset: s.of.asset, sell, amount, least, fee: FEE, until, owner: here, nonce: a.nonce } });
-      const receipt = await submitOrEnqueue(this.wallet, n, node, { kind: "fission_order", owner_key: words(here), signer_pubkey_hex: me, sell, amount: new U64(amount), least: new U64(least), fee: new U64(FEE), until: new U64(until), signature_hex: signed.signature });
+      const { node, n, me, here } = await this.#pinned();
+      let a = await this.#mine(), asset = "";
+      const receipt = await atItsNonce(() => this.#due(node), slot => this.#after(node, slot), async () => (await this.#mine()).nonce, async () => {
+        const s = await node.state();
+        this.#checked(n, s);
+        if (!s.of) throw new Error("This network has no pool.");
+        a = await this.#mine(); asset = s.of.asset;
+        const until = BigInt(s.slot) + GOOD_FOR;
+        const signed = await this.wallet.approve({ order: { pool: s.of.pool, asset, sell, amount, least, fee: FEE, until, owner: here, nonce: a.nonce } });
+        return { kind: "fission_order", owner_key: words(here), signer_pubkey_hex: me, sell, amount: new U64(amount), least: new U64(least), fee: new U64(FEE), until: new U64(until), signature_hex: signed.signature };
+      }, act => submitOrEnqueue(this.wallet, n, node, act));
       if ("inboxSeq" in receipt) return queued(receipt);
       const { seq } = receipt;
       await this.#until(node, n, BigInt(seq));
       const now = await this.#mine(), got = sell ? BigInt(now.lamports) - BigInt(a.lamports) + FEE : BigInt(now.tokens) - BigInt(a.tokens);
-      return { seq: String(seq), detail: got >= least ? `Filled: ${got} ${sell ? "lamports" : "units of asset " + s.of.asset}.` : "Not filled: the pool's price was past the limit." };
+      return { seq: String(seq), detail: got >= least ? `Filled: ${got} ${sell ? "lamports" : "units of asset " + asset}.` : "Not filled: the pool's price was past the limit." };
     });
   }
 
