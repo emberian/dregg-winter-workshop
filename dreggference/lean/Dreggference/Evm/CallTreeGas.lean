@@ -1144,12 +1144,14 @@ theorem KeyTree.acc_view {Q : List Raw} (nb : ¬ Clash Q) (h0 : ([] : Raw) ∈ Q
           cases hr'; cases hf'
         | fault => exact absurd rfl hfault
         | off => exact absurd rfl hoff
-    obtain ⟨hGM, ho, hce, hf, hv⟩ :=
+    obtain ⟨hGM, ho, _, hf, hv⟩ :=
       Tree.acc_gas nb h0 hp' hch t k.gw.gauge0 (strip cr.state) g w' hM.1 hlk hs hw hGR
         (fun y hy => hTq y (by simp only [KeyTree.codes, hst, Option.map_some, Option.getD_some]; exact hy))
     obtain ⟨hg0, hr0, _⟩ := KeyFrame.stmt_gauge hst
+    -- every child the run reaches ends as published: the children's own statements, along the run
     have hmo := Tree.meter_runWith _ env hp' k.gw.orig (KeyTree.cend kids) t k.gw.gauge0 (strip cr.state) hM.1
-      hg0.symm hr0.symm hGM hce
+      hg0.symm hr0.symm hGM (Tree.acc_gas nb h0 hp' hch t k.gw.gauge0 (strip cr.state) g w' hM.1 hlk hs hw hGR
+        (fun y hy => hTq y (by simp only [KeyTree.codes, hst, Option.map_some, Option.getD_some]; exact hy))).2.2.1
     have hoff := Tree.runWith_ne_off _ env t _ ho
     exact ⟨_, by rw [KeyTree.toCall_res]; simp only [KeyTree.stmt, hst, Option.map_some], hoff, hf, hv,
       FrameGas.res hsg' hM hmo hoff⟩

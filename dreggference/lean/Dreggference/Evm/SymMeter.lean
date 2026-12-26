@@ -552,6 +552,25 @@ def Tree.ChildEnds (sub : Nat → Frame → Option (Except Fault Frame.Result)) 
   | .ret _ _, _ | .revert _ _, _ | .stop, _ | .selfdestruct _ _, _ | .invalid, _ => True
   | .retR _ _ _, _ | .revertR _ _ _, _ => True
 
+/-- At a call node with literal input, the children's endings along the run are the call's
+`CallEnds` with the rest of the run's endings after it. -/
+theorem Tree.ChildEnds.call {sub : Nat → Frame → Option (Except Fault Frame.Result)} {env : Env}
+    {cend : Nat → Frame → Nat × Int} {op : MessageOp} {args : List Expr} {msize : Size} {input : Data}
+    {i n : Nat} {k : Tree} {e : Frame.State} (h : (Tree.call op args msize input i n k).ChildEnds sub env cend e) :
+    CallEnds sub env.ctx.block.rules cend i (k.ChildEnds sub env cend)
+      (MessageOp.step env.ctx (bareCall e (args.map (fun x : Expr => x.eval env))
+        (msize.eval env) (callArg op (args.map (fun x : Expr => x.eval env)) 0) (input.bytes env)) op) := h
+
+/-- At a call node whose input is a memory range, the same. -/
+theorem Tree.ChildEnds.callR {sub : Nat → Frame → Option (Except Fault Frame.Result)} {env : Env}
+    {cend : Nat → Frame → Nat × Int} {op : MessageOp} {args : List Expr} {msize : Size} {h : Mem}
+    {i : Nat} {k : Tree} {e : Frame.State} (hc : (Tree.callR op args msize h i k).ChildEnds sub env cend e) :
+    CallEnds sub env.ctx.block.rules cend i (k.ChildEnds sub env cend)
+      (MessageOp.step env.ctx (bareCall e (args.map (fun x : Expr => x.eval env))
+        (msize.eval env) (callArg op (args.map (fun x : Expr => x.eval env)) 0)
+        ((List.range (callArg op (args.map (fun x : Expr => x.eval env)) 1)).map
+          fun q => h.byte env (callArg op (args.map (fun x : Expr => x.eval env)) 0 + q))) op) := hc
+
 /-- A static frame halts at `SSTORE`. -/
 theorem effStep_sstore_static {ctx : CallContext} (hs : ctx.isStatic = true) (k v : U256) (e : Frame.State) :
     ∃ w, effStep ctx .sstore [k, v] e = .error w := by
@@ -1040,7 +1059,7 @@ theorem Tree.meter_runWith (sub : Nat → Frame → Option (Except Fault Frame.R
     simp only [Tree.meter, Tree.runWith]
     exact meter_call_node sub env hp orig cend op (args.map (fun x : Expr => x.eval env)) (by rw [List.length_map]; exact hl)
       (msize.eval env) i (input.bytes env) G e k hg hr (fun G' e' h1 h2 h3 h4 => ih G' e' hk h1 h2 h3 h4) _
-      (fun s => by split <;> simp) hw hm hce
+      (fun s => by split <;> simp) hw hm (Tree.ChildEnds.call hce)
   | callR op args msize h i k ih =>
     intro G e hmt hg hr hm hce
     simp only [Tree.metered, Bool.and_eq_true, beq_iff_eq] at hmt
@@ -1049,10 +1068,11 @@ theorem Tree.meter_runWith (sub : Nat → Frame → Option (Except Fault Frame.R
     simp only [Tree.meter, Tree.runWith]
     exact meter_call_node sub env hp orig cend op (args.map (fun x : Expr => x.eval env)) (by rw [List.length_map]; exact hl)
       (msize.eval env) i _ G e k hg hr (fun G' e' h1 h2 h3 h4 => ih G' e' hk h1 h2 h3 h4) _
-      (fun s => by split <;> simp) hw hm hce
+      (fun s => by split <;> simp) hw hm (Tree.ChildEnds.callR hce)
   | selfdestruct _ _ => intro G e hmt; simp [Tree.metered] at hmt
 
 #assert_std_axioms effStep_sstore_static stepCore_created effRun_gauge extcopy_gauge callStep_gas resumeCaller_gas
-  resumeCaller_halted Tree.kind_runWith meter_call_node Tree.meter_runWith
+  resumeCaller_halted Tree.kind_runWith meter_call_node Tree.meter_runWith Tree.ChildEnds.call
+  Tree.ChildEnds.callR
 
 end Dreggference.Evm.Sym

@@ -107,12 +107,18 @@ def CallTree.AllSound : List CallTree → Prop
   | k :: ks => k.Sound ∧ CallTree.AllSound ks
 end
 
+/-- A node whose statements are sound has children whose statements are sound. -/
+theorem CallTree.Sound.kids {j : Nat} {stmt : Frame.Running → Option (Tree × Env)} {kids : List CallTree}
+    (h : (CallTree.node j stmt kids).Sound) : CallTree.AllSound kids := by
+  obtain ⟨_, hk⟩ := h
+  exact hk
+
 mutual
 /-- **A call tree's result is its root frame's run.** -/
 theorem CallTree.res_sound : ∀ (T : CallTree), T.Sound → ∀ (cr : Frame.Running) (r : Res),
     T.res cr = some r → (Res.of (Frame.run cr)).Agrees r
   | .node j stmt kids, hT, cr, r, h => by
-    obtain ⟨hs, hk⟩ := hT
+    obtain ⟨hs, -⟩ := id hT
     rw [CallTree.res_node] at h
     cases hst : stmt cr with
     | none => rw [hst] at h; cases h
@@ -134,7 +140,7 @@ theorem CallTree.res_sound : ∀ (T : CallTree), T.Sound → ∀ (cr : Frame.Run
           | none => rw [hf] at hx; cases hx
           | some r' =>
             rw [hf] at hx
-            exact settled_of_callee hen (CallTree.resAt_sound kids hk i cr' r' hf) hx
+            exact settled_of_callee hen (CallTree.resAt_sound kids (CallTree.Sound.kids hT) i cr' r' hf) hx
       exact (hs cr t env hst).of_offOr (Tree.runWith_offOr hsub env t (strip cr.state))
 theorem CallTree.resAt_sound : ∀ (ks : List CallTree), CallTree.AllSound ks →
     ∀ (i : Nat) (cr : Frame.Running) (r : Res), CallTree.resAt ks i cr = some r → (Res.of (Frame.run cr)).Agrees r
@@ -755,7 +761,7 @@ theorem keyTree_run_eq (T : KeyTree) (hacc : T.Accepted) (cr : Frame.Running) {t
     rfl
   exact (keyTree_sound _ hacc cr _ hres).eq (Tree.runWith_ne_off _ env t _ hobs)
 
-#assert_std_axioms CallTree.res_sound CallTree.resAt_sound keyStmt_sound KeyFrame.stmt_sound KeyFrame.stmt_gauge keyFrame_env KeyTree.sound keyTree_sound Tree.runWith_ne_off
+#assert_std_axioms CallTree.Sound.kids CallTree.res_sound CallTree.resAt_sound keyStmt_sound KeyFrame.stmt_sound KeyFrame.stmt_gauge keyFrame_env KeyTree.sound keyTree_sound Tree.runWith_ne_off
   FrameGas.res FrameEnd.settled
   keyTree_run_eq
 

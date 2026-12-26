@@ -93,11 +93,8 @@ premise never established	Dreggference.Evm.StateHolds.AcctHeld	run: the account'
 premise never established	Dreggference.Evm.StateSuffixRel	meant: the stack-suffix relation of the compile proof
 premise never established	Dreggference.Evm.StateTrie.Clash	run
 premise never established	Dreggference.Evm.Sym.CallCode	run: a check on the call's published words against the code table
-premise never established	Dreggference.Evm.Sym.CallEnds	to prove: along the run, from each child's own statement
 premise never established	Dreggference.Evm.Sym.CallMatch	run: what call i's gas words say, checked against the child's ending
-premise never established	Dreggference.Evm.Sym.CallTree.AllSound	to prove: from each frame statement's compile soundness
 premise never established	Dreggference.Evm.Sym.CodesApart	trust: keccak separates the two states' codes at the account and the empty code, three named inputs
-premise never established	Dreggference.Evm.Sym.Final	to prove: from the lifter's compile soundness at the leaf
 premise never established	Dreggference.Evm.Sym.FrameEnd.Res	run: the published ending, compared with the result
 premise never established	Dreggference.Evm.Sym.FrameGas.Meters	run: the frame circuit's gas rows price each node against one gas word
 premise never established	Dreggference.Evm.Sym.Gate.On	run
@@ -113,13 +110,13 @@ premise never established	Dreggference.Evm.Sym.PathHyp	run: what the published w
 premise never established	Dreggference.Evm.Sym.RdSame	trust: the states agree where an instruction reads, by rdSame_of_view from the views and CodesApart there
 premise never established	Dreggference.Evm.Sym.SettleAgree	to prove: from the view of the world states the settlement reads
 premise never established	Dreggference.Evm.Sym.StageOk	run: what stage s checks of its bases and outputs
-premise never established	Dreggference.Evm.Sym.Tree.ChildEnds	to prove: from the children's own statements along the run (CallTreeGas.Tree.acc_gas)
 premise never established	Dreggference.Evm.Sym.Tree.Conds	run: every guard of the tree holds in the environment, as its circuit checks
 premise never established	Dreggference.Evm.Sym.Tree.GasMatch	run: the gas words the frame circuit publishes, read along the run
 premise never established	Dreggference.Evm.Sym.Tree.GasRest	run: SSTORE original words (checked by the block table) and call endings
 premise never established	Dreggference.Evm.Sym.Tree.Linked	run: guards, observations and calls along the linked run, left to other checks
 premise never established	Dreggference.Evm.Sym.Tree.Observed	run: observations and child results are the environment's words along the run
-premise never established	Dreggference.Evm.SysStmt.SysRuns	to prove: from the system call's compiled statement, except at a located clash
+premise never established	Dreggference.Evm.SysStmt.SysEnd.OfEnd	run: a check on published ending words
+premise never established	Dreggference.Evm.SysStmt.SysEnd.Rest	to prove: that the system frame's output is the published one, not yet given by the statements
 premise never established	Dreggference.Evm.Tactics.IsRevertWithSelectorOrOog	meant: the reverting outcomes a test names
 premise never established	Dreggference.Evm.TmplBlock.OneCalls	run: a shape test of the key (one instance per call family)
 premise never established	Dreggference.Evm.TrieCircuit.Digest	trust: the Keccak coprocessor's proof, at the proof shown

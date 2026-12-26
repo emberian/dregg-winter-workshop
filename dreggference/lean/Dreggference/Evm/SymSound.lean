@@ -901,6 +901,29 @@ theorem Cont.eq {env : Env} {σ : SymState} {t : Tree} (h : Cont env σ t) (hcl 
     Res.of (Frame.run ⟨σ.pc, env.ctx, s⟩) = t.run env (strip s) :=
   (h s hm).eq (Tree.run_ne_off env t hcl _)
 
+/-- **A halting instruction's leaf is the frame's run.** Where the lifter turns the halting
+instruction at `σ`'s program counter into the leaf `t`, on every frame state that is `σ` the leaf's
+run is Jaune's run of the frame: `haltStep_cont`, and a halt leaf is never `off`. -/
+theorem chargeMem_closed (n : Nat) (s : Size) (rs : List (Expr × Nat)) (k : Tree) :
+    (chargeMem n s rs k).closed = k.closed := by
+  unfold chargeMem
+  cases s <;> (cases litRanges rs <;> rfl)
+
+theorem haltStep_final {env : Env} {σ : SymState} {l : HaltOp} {t : Tree}
+    (h : haltStep σ l = .ok t) (hat : HaltOp.At env.ctx.code σ.pc l) : Final env σ t := by
+  intro s hm
+  have hne : t.run env (strip s) ≠ .off := by
+    unfold haltStep at h
+    dsimp only at h
+    split at h
+    · cases h; apply Tree.run_ne_off; rfl
+    all_goals (split at h <;> (try cases h))
+    all_goals first
+      | (apply Tree.run_ne_off; rfl)
+      | (apply Tree.run_ne_off; rw [chargeMem_closed]; rfl)
+      | (intro hc; exact Res.of_ne_off _ hc)
+  exact ((haltStep_cont h hat s hm).eq hne).symm
+
 theorem Lifted.ok {r : Except Stuck Tree} (h : Lifted r = true) :
     ∃ t, r = .ok t ∧ t.closed = true := by
   cases r with

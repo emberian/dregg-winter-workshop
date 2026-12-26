@@ -21,7 +21,8 @@ halted (`sys_finished`, `sys_failed`). On the block's view the call is one list 
 frame's accesses, kept when it finishes. What the frame does is the hypothesis `SysRuns`, of
 `TxTreeStmt.RootRuns`'s form: for every state whose contract has the code and every view the
 frame's accesses replay to, Jaune's `Frame.run` of `sysRunning` ends as `SysEnd` says. A frame
-circuit or a call tree of path circuits supplies it, as for a transaction's top-level frame.
+circuit or a call tree of path circuits supplies it, as for a transaction's top-level frame: a call
+tree's root statement through `keyTree_sysRuns` (`sysTreeStmt`).
 
 * `sysStmt`: a `.systemCall` with its accesses consistent in themselves (`Acc.net`) is an
   `OpStmt` for every predicate `Q` on the block output that the access-list builder's update
@@ -312,6 +313,136 @@ def requestStmt {block : BlockContext} (type : UInt8) (target : Address) (index 
     · show view res.settlement.state = _
       rw [hst, hve, hv]; rfl
 
+/-! ## A call tree as the system frame -/
+
+/-- The system frame's ending words are the root frame's published ending: a finish with the same
+refund counter, or a revert or a halt for a failure. A check on published words. -/
+def SysEnd.OfEnd : SysEnd → FrameEnd → Prop
+  | .finished rf _, .finished _ rf' => (rf : Int) = rf'
+  | .failed, .reverted _ | .failed, .halted => True
+  | _, _ => False
+
+/-- What a finished system frame's ending says beyond its kind and refund that the call tree's
+statements do not yet give: its output is the published one. Nothing for a failure. -/
+def SysEnd.Rest : SysEnd → Res → Prop
+  | .finished _ out, r => ∀ out' s, r = .finished out' s → out' = out
+  | .failed, _ => True
+
+/-- **A call tree of accepted keys is the system frame.** For every state whose contract has the
+code, among the codes whose frames compare with words no two collide (`KeyTree.codes` of the system
+frame, beside the empty code), and every view `g` the accesses `evs` replay to from the state's
+view: if `evs` replay on the system frame's accessed sets (`hw`), and on each such state the tree's
+frames are linked with their gas rows and residual gas words, its accesses are `evs` and a finished
+result has the published output (`hdet`), then the system frame ends as `o` says (`SysRuns`): its
+run is the composed result (`CallTreeGas.keyTree_acc_run`), it finishes or fails as the root's
+published ending says (`hend`), with its refund counter, and a finished run leaves the view `g`.
+
+Who discharges the hypotheses: `hp`, the fork; `hacc`, the verification of each frame's proof against
+its key; `hend`, the system call's ending words against the root frame's published ending; `hw`, the
+block's read/write table (the system frame's accessed sets are the same on every state); `hdet`, as
+in `TxTreeStmt.keyTree_rootRuns`, with the output in place of the logs. -/
+theorem keyTree_sysRuns {block : BlockContext} {target : Address} {code : ByteArray} {data : Bytes}
+    {evs : List Acc} {o : SysEnd} (hp : Priced block.rules) (K : KeyTree) (hacc : K.Accepted)
+    (hend : o.OfEnd K.gw.fend)
+    (hw : ∀ st : State, ∃ w', Acc.wsteps (warmOf (sysRunning block st target code data).state.substate) evs = some w')
+    (hdet : ∀ st : State, ¬ Clash ([] :: K.codes (sysRunning block st target code data)) →
+      st.getCode target = code → ∀ g, Acc.steps (view st) evs = some g →
+      K.Linked (sysRunning block st target code data) ∧ K.acc (sysRunning block st target code data) = some evs ∧
+      ∀ r, K.toCall.res (sysRunning block st target code data) = some r → o.Rest r) :
+    SysRuns block target code data evs o (fun st => [] :: K.codes (sysRunning block st target code data)) := by
+  intro st g hc hcode hs
+  obtain ⟨hl, ha, hrest⟩ := hdet st hc hcode g hs
+  obtain ⟨w', hw'⟩ := hw st
+  have hs' : Acc.steps (view (sysRunning block st target code data).state.world.state) evs = some g := by
+    rw [sysRunning_state]; exact hs
+  obtain ⟨r, hr, hrun, hv, hfe⟩ := keyTree_acc_run hc (List.mem_cons_self ..) K hacc _ hp hl ha hs' hw'
+    (fun x hx => List.mem_cons_of_mem _ hx)
+  have hok := hrest r hr
+  generalize K.gw.fend = fe at hend hfe
+  cases o with
+  | finished rf out =>
+    cases fe with
+    | finished gl' rf' =>
+      obtain ⟨out', s, rfl, _, hrf'⟩ := hfe
+      have hout := hok out' s rfl
+      cases hf : Frame.run (sysRunning block st target code data) with
+      | error _ => rw [hf] at hrun; cases hrun
+      | ok x =>
+        rw [hf] at hrun
+        cases x with
+        | finished out'' e =>
+          simp only [Res.of, Res.finished.injEq] at hrun
+          obtain ⟨rfl, rfl⟩ := hrun
+          exact ⟨e, by rw [hf, hout], (hv _ (strip e) rfl).1, hrf'.trans hend.symm⟩
+        | reverted _ _ => cases hrun
+        | halted _ _ => cases hrun
+    | reverted _ => exact hend.elim
+    | halted => exact hend.elim
+  | failed =>
+    cases fe with
+    | finished _ _ => exact hend.elim
+    | reverted gl' =>
+      obtain ⟨out, s, rfl, _⟩ := hfe
+      cases hf : Frame.run (sysRunning block st target code data) with
+      | error _ => rw [hf] at hrun; cases hrun
+      | ok x =>
+        rw [hf] at hrun
+        cases x with
+        | reverted out' e => exact ⟨_, hf, Or.inl ⟨out', e, rfl⟩⟩
+        | finished _ _ => cases hrun
+        | halted _ _ => cases hrun
+    | halted =>
+      obtain ⟨v, rfl⟩ := hfe
+      cases hf : Frame.run (sysRunning block st target code data) with
+      | error _ => rw [hf] at hrun; cases hrun
+      | ok x =>
+        rw [hf] at hrun
+        cases x with
+        | halted reason e => exact ⟨_, hf, Or.inr ⟨reason, e, rfl⟩⟩
+        | finished _ _ => cases hrun
+        | reverted _ _ => cases hrun
+
+/-- **The view and the system frame's ending, from the accesses, for a system frame that is a call
+tree of accepted keys**: `sys_view` with the frame's `SysRuns` from `keyTree_sysRuns`. On a state
+that has the read words, among whose contract code, keyed code and the codes the tree's frames
+compare with words no two collide, the contract has the code, the frame ends as `o` says with some
+view `g1`, and the view after is the view before updated by the surviving writes. -/
+theorem keyTree_sys_view {block : BlockContext} {target : Address} {code : ByteArray} {data : Bytes}
+    {T : AcctW} {evs : List Acc} {o : SysEnd} {reads writes : List (Key × Val)} {st : State}
+    (hp : Priced block.rules) (K : KeyTree) (hacc : K.Accepted) (hend : o.OfEnd K.gw.fend)
+    (hw : ∀ st : State, ∃ w', Acc.wsteps (warmOf (sysRunning block st target code data).state.substate) evs = some w')
+    (hdet : ∀ st : State, ¬ Clash ([] :: K.codes (sysRunning block st target code data)) →
+      st.getCode target = code → ∀ g, Acc.steps (view st) evs = some g →
+      K.Linked (sysRunning block st target code data) ∧ K.acc (sysRunning block st target code data) = some evs ∧
+      ∀ r, K.toCall.res (sysRunning block st target code data) = some r → o.Rest r)
+    (hc : ¬ Clash ((st.get target).code.data.toList :: code.data.toList ::
+      [] :: K.codes (sysRunning block st target code data)))
+    (hTc : T.code = kec code.data.toList) (hnet : Acc.net (sysAcc target T evs o) = some (reads, writes))
+    (hr : ∀ e ∈ reads, view st e.1 = e.2) :
+    st.getCode target = code ∧ ∃ g1, o.Holds block st target code data g1 ∧
+      upd (view st) writes = if o.keep then g1 else view st :=
+  sys_view hc hTc (keyTree_sysRuns hp K hacc hend hw hdet) hnet hr
+
+/-- **A pre-execution system call whose contract runs as a call tree inhabits `OpStmt`**: `sysStmt`
+of the call tree's `SysRuns` (`keyTree_sysRuns`). Who discharges the hypotheses: as in `sysStmt`
+and `keyTree_sysRuns`. -/
+noncomputable def sysTreeStmt {block : BlockContext} (target : Address) (dataE : Except TransitionError Bytes)
+    (index : Nat) (data : Bytes) (code : ByteArray) (T : AcctW) (evs : List Acc) (o : SysEnd)
+    (reads writes : List (Key × Val)) (Q : BlockOutput → Prop) (K : KeyTree)
+    (hp : Priced block.rules) (hdata : dataE = .ok data) (hpre : ¬ block.rules.isPrecompile target)
+    (hdel : ¬ isValidDelegation code) (hTc : T.code = kec code.data.toList)
+    (hacc : K.Accepted) (hend : o.OfEnd K.gw.fend)
+    (hw : ∀ st : State, ∃ w', Acc.wsteps (warmOf (sysRunning block st target code data).state.substate) evs = some w')
+    (hdet : ∀ st : State, ¬ Clash ([] :: K.codes (sysRunning block st target code data)) →
+      st.getCode target = code → ∀ g, Acc.steps (view st) evs = some g →
+      K.Linked (sysRunning block st target code data) ∧ K.acc (sysRunning block st target code data) = some evs ∧
+      ∀ r, K.toCall.res (sysRunning block st target code data) = some r → o.Rest r)
+    (hnet : Acc.net (sysAcc target T evs o) = some (reads, writes))
+    (hQ : ∀ o b, Q o → Q { o with blockAccessListBuilder := b }) :
+    OpStmt X block (.systemCall target dataE index) :=
+  sysStmt target dataE index data code T evs o (fun st => [] :: K.codes (sysRunning block st target code data))
+    reads writes Q hp.stateGas hdata hpre hdel hTc (keyTree_sysRuns hp K hacc hend hw hdet) hnet hQ
+
 /-! ## The deposit requests and the access-list steps -/
 
 /-- The requests after the deposit requests `D`. -/
@@ -370,6 +501,6 @@ theorem limit_none {rules : ForkRules} (h : rules.blockAccessListRules = none) (
   simp [checkBlockAccessListGasLimit, h]
 
 #assert_std_axioms sys_prepare sys_enter sys_topRun sys_finished sys_failed sys_view sysStmt requestStmt depositStmt
-  buildStmt limitStmt limit_none
+  buildStmt limitStmt limit_none keyTree_sysRuns keyTree_sys_view sysTreeStmt
 
 end Dreggference.Evm.SysStmt
