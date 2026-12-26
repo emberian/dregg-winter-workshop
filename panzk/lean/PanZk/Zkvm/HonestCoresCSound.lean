@@ -1350,6 +1350,39 @@ def observedOps (cx : UInt64) : Ops Buffer := ⟨cWord cx, Buffer.send (cPush cx
 def Advances (put : UInt64 → UInt64 → UInt64) : Prop :=
   ∀ t w, t.toNat + 1 < 2 ^ 64 → (put t w).toNat = t.toNat + 1
 
+/-- Read a packed array of machine words with the slice's zero fallback.
+The functional sink records the payload and increments the token at each push. -/
+def packedOps (L : List Nat) : Ops Buffer :=
+  let input := (L.map UInt64.ofNat).toArray
+  ⟨fun i => input[i.toNat]?.getD 0, Buffer.send (fun t _ => t + 1)⟩
+
+/-- Packing the input once agrees at every index with conversion after lookup. -/
+theorem packed_reads (L : List Nat) : @Reads Buffer (packedOps L) L := by
+  intro i
+  change ((L.map UInt64.ofNat).toArray[i.toNat]?).getD 0 = UInt64.ofNat (L.getD i.toNat 0)
+  rw [List.getElem?_toArray, List.getElem?_map, List.getD_eq_getElem?_getD]
+  cases L[i.toNat]? <;> rfl
+
+/-- The Rust contract returns the size of the extended output slice at its
+current token. Every representable in-order token is the length of such a slice. -/
+theorem advances_of_append {put : UInt64 → UInt64 → UInt64}
+    (append : ∀ (out : List UInt64) w, out.length + 1 < 2 ^ 64 →
+      put (UInt64.ofNat out.length) w = UInt64.ofNat (out ++ [w]).length) :
+    Advances put := by
+  intro t w room
+  have a := append (List.replicate t.toNat 0) w (by simpa using room)
+  simp only [List.length_replicate, UInt64.ofNat_toNat, List.length_append,
+    List.length_cons, List.length_nil] at a
+  rw [a, tn_ofNat room]
+
+/-- The functional counter implements that contract without word wraparound. -/
+theorem counter_advances : Advances (fun t _ => t + 1) := by
+  apply advances_of_append
+  intro out w room
+  simp only [List.length_append, List.length_cons, List.length_nil]
+  exact UInt64.toNat_inj.1 ((tn_add (tn_ofNat (by omega)) (tn_lit 1 (by decide)) room).trans
+    (tn_ofNat room).symm)
+
 private theorem Buffer.send_all {put : UInt64 → UInt64 → UInt64} (step : Advances put)
     (ws : List UInt64) (b : Buffer) (order : b.inOrder = true)
     (start : b.token.toNat = b.words.length) (room : b.words.length + ws.length < 2 ^ 64) :
@@ -1392,22 +1425,34 @@ theorem Emits.buffer {core : Core} {symbol : UInt64 → UInt64 → UInt64}
   rw [@h.pushes Buffer (observedOps cx) read, h.token cx t read]
   exact Buffer.send_all step ws ⟨before, t, true⟩ rfl start room
 
+/-- Execute from any prefix using the packed slice and the concrete counting sink.
+Both primitive laws are discharged here, leaving only the output capacity bound. -/
+theorem Emits.packed {core : Core} {symbol : UInt64 → UInt64 → UInt64}
+    {L : List Nat} {ws : List UInt64} (h : Emits core symbol L ws)
+    (before : List UInt64) (room : before.length + ws.length < 2 ^ 64) :
+    @core Buffer (packedOps L) ⟨before, UInt64.ofNat before.length, true⟩ =
+      ⟨before ++ ws, UInt64.ofNat (before.length + ws.length), true⟩ := by
+  rw [@h.pushes Buffer (packedOps L) (packed_reads L)]
+  obtain ⟨written, len⟩ := Buffer.send_all counter_advances ws
+    ⟨before, UInt64.ofNat before.length, true⟩ rfl (tn_ofNat (by omega)) room
+  exact written.trans (congrArg (fun t => Buffer.mk (before ++ ws) t true)
+    (UInt64.toNat_inj.1 (len.trans (tn_ofNat room).symm)))
+
 /-- Even a permutation that would preserve the final token fails the planner's
 output specification. A stale initial token also fails the Rust order check. -/
 #tooth tooth_buffer_detects_wrong_word_and_stale_token :
     let L := encHolderPlan 0 none 0 42
-    let ops : Ops Buffer := ⟨rd (Out L), Buffer.send (fun t _ => t + 1)⟩
+    let ops := packedOps L
     @planCore Buffer ops ⟨[17], 1, true⟩ = ⟨[17, 1, 1, 1022, 1066], 5, true⟩ ∧
     ¬ Emits planCore holderPlanC L [1, 1, 1066, 1022] ∧
     (@planCore Buffer ops ⟨[17], 0, true⟩).inOrder = false := by
   let L := encHolderPlan 0 none 0 42
-  let ops : Ops Buffer := ⟨rd (Out L), Buffer.send (fun t _ => t + 1)⟩
-  have read : @Reads Buffer ops L := fun _ => rfl
+  let ops := packedOps L
+  have read := packed_reads L
   have h := holderPlanC_eq_planned 0 none 0 42 (by decide) (by decide) (by decide)
     (by simp) (by decide)
   have good : @planCore Buffer ops ⟨[17], 1, true⟩ = ⟨[17, 1, 1, 1022, 1066], 5, true⟩ := by
-    rw [@h.pushes Buffer ops read]
-    decide
+    exact h.packed [17] (by decide)
   refine ⟨good, ?_, ?_⟩
   · intro bad
     have mixed := @bad.pushes Buffer ops read ⟨[17], 1, true⟩
@@ -1487,3 +1532,7 @@ end PanZk.Zkvm.HonestCoresCSound
   PanZk.Zkvm.HonestCoresCSound.Emits.token
   PanZk.Zkvm.HonestCoresCSound.Emits.buffer
   PanZk.Zkvm.HonestCoresCSound.tooth_buffer_detects_wrong_word_and_stale_token
+  PanZk.Zkvm.HonestCoresCSound.packed_reads
+  PanZk.Zkvm.HonestCoresCSound.advances_of_append
+  PanZk.Zkvm.HonestCoresCSound.counter_advances
+  PanZk.Zkvm.HonestCoresCSound.Emits.packed
