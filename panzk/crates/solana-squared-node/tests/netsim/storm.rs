@@ -144,6 +144,8 @@ struct Storm {
     rough: u64,
     /// When something was last in the way of the members' opening what they sealed.
     trouble: u64,
+    /// How many alerts were read.
+    alerts: usize,
     /// Who stopped for good, the provers that were up, and what each node last said of L1, in which life.
     gone: BTreeSet<PeerId>,
     provers: BTreeSet<PeerId>,
@@ -338,7 +340,15 @@ impl Storm {
 
     /// Have everybody look at the ledger as a wallet does: which notes are theirs, what is spent, and what waits.
     fn looks(&mut self) {
-        if self.wants.is_empty() && self.offers.iter().all(|o| o.over) || !self.s.is_up(SEQ) {
+        if !self.s.is_up(SEQ) {
+            return;
+        }
+        // Whoever will want to offer something has notes for it from the start.
+        if self.s.now >= LOOKS && self.people.iter().all(|p| p.funded.is_none()) && self.s.sequencer().is_some_and(|q| q.head().is_some_and(|h| h.seq > 0)) {
+            let who: BTreeSet<usize> = self.of.steps.iter().filter_map(|t| if let Step::Order { user, .. } = &t.1 { Some(*user as usize % PEOPLE) } else { None }).collect();
+            who.into_iter().for_each(|i| self.fund(i));
+        }
+        if self.wants.is_empty() && self.offers.iter().all(|o| o.over) {
             return;
         }
         if self.read.0 != self.life {
@@ -441,6 +451,12 @@ impl Storm {
         })
     }
 
+    fn fund(&mut self, who: usize) {
+        let to = self.people[who].of.address();
+        self.people[who].funded = Some(self.submit(MempoolAction::ShieldedFaucet { payment_address_hex: hex::encode(to.0) }));
+        self.count("notes asked for");
+    }
+
     /// Whoever wants to offer something and has nothing out does, or asks the faucet for something first.
     fn offer(&mut self) {
         for (who, sell) in std::mem::take(&mut self.wants) {
@@ -453,9 +469,7 @@ impl Storm {
             let note = self.people[who].of.notes.iter().filter(|o| o.note.asset_id == note_asset(gives) && o.note.amount >= amount).max_by_key(|o| o.note.amount).copied();
             let Some(note) = note else {
                 if self.people[who].funded.is_none_or(|a| !self.waits(&a)) {
-                    let to = self.people[who].of.address();
-                    self.people[who].funded = Some(self.submit(MempoolAction::ShieldedFaucet { payment_address_hex: hex::encode(to.0) }));
-                    self.count("notes asked for");
+                    self.fund(who);
                 }
                 self.wants.push((who, sell));
                 continue;
@@ -676,7 +690,7 @@ impl World for Storm {
         let mut s = Sim::with_purse(&c, of.seed, of.corrupt, Some(worth(&c, 1_000 * SOL)), purse);
         s.weather.drift = Some(of.drift.iter().copied().collect());
         Storm {
-            s, of: of.clone(), life: 0, paid: vec![], blind: vec![], trades: vec![], doing: vec![], people: (0..PEOPLE).map(|i| Person { of: Trader::new(i as u8), funded: None }).collect(), wants: vec![], offers: vec![], read: (0, 0), newest: 0, slowest: 0, rough: 0, trouble: 0, gone: BTreeSet::new(), provers: BTreeSet::new(), views: BTreeMap::new(), given: BTreeMap::new(), told: Told::new(), receipts: Receipts::default(), calm: None, rivals: vec![], looked: 0, moved: 0, at: (0, 0),
+            s, of: of.clone(), life: 0, paid: vec![], blind: vec![], trades: vec![], doing: vec![], people: (0..PEOPLE).map(|i| Person { of: Trader::new(i as u8), funded: None }).collect(), wants: vec![], offers: vec![], read: (0, 0), newest: 0, slowest: 0, rough: 0, trouble: 0, alerts: 0, gone: BTreeSet::new(), provers: BTreeSet::new(), views: BTreeMap::new(), given: BTreeMap::new(), told: Told::new(), receipts: Receipts::default(), calm: None, rivals: vec![], looked: 0, moved: 0, at: (0, 0),
         }
     }
 
@@ -790,6 +804,11 @@ impl World for Storm {
         if !self.fair() || self.s.faults.drop > 10 || self.s.weather.born[&SEQ] + TICK >= self.s.now {
             self.trouble = self.s.now;
         }
+        // Whoever sealed is asked again every six seconds at the least, and answers at once. Where committees hand over, envelopes wait for tickets that a member has no more.
+        let shut = self.s.alerts[self.alerts..].iter().any(|a| a.0 == SEQ && a.1 == "inputs_not_opened");
+        self.alerts = self.s.alerts.len();
+        let peace = self.s.now - self.trouble;
+        assert!(!shut || self.of.kind == Kind::HandsOver || peace < 10_000 + 3 * self.slowest, "what a quorum sealed was given up, and nothing was in the way of opening it for {peace} ms");
         if self.s.now % LOOKS == 0 {
             self.sees();
             self.looks();
@@ -829,11 +848,20 @@ impl World for Storm {
 
         // It goes on.
         for user in AFTER {
-            let seq = self.s.vault().seq;
-            self.pay(user, false);
-            self.rests("after all was settled");
-            let p = self.paid.last().unwrap();
-            assert_eq!((self.came(&p.asked), self.s.vault().seq > seq), (Came::Ran, true), "a payment after all was settled: {:?}", self.s.replies.get(&p.asked[0].id));
+            // A payment is signed for one batch. When that one closed meanwhile, a wallet signs for the next.
+            for tries in 1.. {
+                let (seq, made) = (self.s.vault().seq, self.s.sequencer().unwrap().head().unwrap().seq);
+                self.pay(user, false);
+                self.rests("after all was settled");
+                let p = self.paid.last().unwrap();
+                let (came, said) = (self.came(&p.asked), format!("{:?}", self.s.replies.get(&p.asked[0].id)));
+                if came == Came::Refused && tries < 4 && said.contains("signature") && self.s.vault().seq > made {
+                    self.count("signed for a batch that closed");
+                    continue;
+                }
+                assert_eq!((came, self.s.vault().seq > seq), (Came::Ran, true), "a payment after all was settled: {said}");
+                break;
+            }
         }
         let v = self.s.vault();
         assert_eq!(self.s.sequencer().unwrap().head().unwrap().ledger.commitment()[..], v.state[..], "the sequencer has another state than L1");
