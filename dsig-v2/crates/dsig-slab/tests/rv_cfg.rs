@@ -281,14 +281,14 @@ fn check_path(w: &mut [u8], i: usize, vk: &RvCfgVerifyingKey, policy: &RvCfgShap
         let stride = 8 * count(at + 4);
         let n = count(at + 8);
         at += 12;
-        if r == 16 {
+        if r == 24 {
             assert_eq!(n, [7, 53, 19][i]);
             // Redirect the first back edge and make a disconnected clock.
             assert_eq!(field(at + 8), field(at + 40 * 8));
             changes.extend([at + 40 * 8, at + 72 * 8]);
         }
         for _ in 0..n {
-            if field(at + 8) == 2099402 {
+            if field(at + 8) == 2099520 {
                 assert!(dispatch.replace(field(at + 40 * 8)).is_none());
                 changes.push(at + 40 * 8);
             }
@@ -299,7 +299,7 @@ fn check_path(w: &mut [u8], i: usize, vk: &RvCfgVerifyingKey, policy: &RvCfgShap
         }
     }
     assert_eq!(at, w.len());
-    assert_eq!(dispatch, Some([2099680, 2099782, 2099796][i]));
+    assert_eq!(dispatch, Some([2099220, 2099322, 2099336][i]));
     changes.push(exit.unwrap());
     let mut rng = XofRng::from_os().unwrap();
     let mode = RvCfgMode::Hiding(BinZkProfile::Everyday80);
@@ -345,11 +345,11 @@ fn cfg_torture_one_elf() {
     let mos = read("key/cfg.mosvk");
     let vk = RvCfgVerifyingKey::from_bytes(&key, &mos).unwrap();
     let id = vk.vk_digest();
-    let mut lanes = vec![1; 42];
-    lanes[16] = 64;
-    lanes[24..29].fill(8);
-    lanes[30..37].fill(8);
-    lanes[41] = 128;
+    let mut lanes = vec![1; 43];
+    lanes[2..9].fill(8);
+    lanes[24] = 64;
+    lanes[33..38].fill(8);
+    lanes[42] = 128;
     let policy = RvCfgShape {
         lanes,
         input: 32,
@@ -376,11 +376,11 @@ fn cfg_torture_one_elf() {
         steps[i] = field(40);
         assert_eq!(field(56) as usize, input.len());
         assert_eq!(&w[64..64 + input.len()], input);
-        assert_eq!(field(48), [250, 332, 310][i]);
+        assert_eq!(field(48), [268, 454, 352][i]);
         check_path(&mut w, i, &vk, &policy);
         w
     });
-    assert_eq!(steps, [113, 147, 143]);
+    assert_eq!(steps, [114, 148, 144]);
     println!(
         "{} regions, steps {steps:?}, {} RAM slots",
         vk.region_count(),
