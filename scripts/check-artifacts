@@ -20,6 +20,9 @@ scripts/check-artifacts --jobs-to-run <crate>... [--at <rev>]   and those that w
 Cargo.toml names (`[package.metadata.artifacts] run`). `scripts/emit-all --run <crate>` runs them. The check looks that such a list has every
 job that an error of the crate, or of one that it is built with, tells its reader to run, "(scripts/emit-all <job>)", but for
 those that it names as `unread`.
+scripts/check-artifacts --jobs-before <job>... [--at <rev>]   prints the jobs that write a file which a crate that these jobs
+have cargo build, or one it is built with, includes outside of its tests. `after` names only some of them (see the end of
+this file); `scripts/emit-all <job>` brings the others when they have written nothing here. A name that is no job of <rev> is skipped.
 """
 import fnmatch, functools, os, re, subprocess, sys, tomllib
 
@@ -27,8 +30,8 @@ top = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=Tru
 if top:                                  # a bare repository has none, and needs none
     os.chdir(top)
 args, wanted = sys.argv[1:], None
-to_run = args[:1] == ["--jobs-to-run"]
-if to_run or args[:1] == ["--jobs-for"]:
+to_run, of_jobs = args[:1] == ["--jobs-to-run"], args[:1] == ["--jobs-before"]
+if to_run or of_jobs or args[:1] == ["--jobs-for"]:
     n = args.index("--at") if "--at" in args else len(args)
     args, wanted = args[n + 1:], args[1:n]
 rev = subprocess.run(["git", "rev-parse", "--verify", "--quiet", (args[0] if args else "HEAD") + "^{commit}"], capture_output=True, text=True).stdout.strip()
@@ -224,6 +227,10 @@ def jobs_for(names, to_run):
         out |= new
         new = build_reads({b for k in new for b in built_by(jobs[k])}) - out
     return [n for n in jobs if n in out]
+if of_jobs:
+    reads = build_reads({b for n in wanted if n in jobs for b in built_by(jobs[n])})
+    print("\n".join(n for n in jobs if n in reads and n not in wanted))
+    sys.exit()
 if wanted is not None:
     print("\n".join(jobs_for(wanted, to_run)))
     sys.exit()

@@ -31,6 +31,9 @@
 #     --run CRATE    those, and the jobs that write what the crate's programs read when they run, which its
 #                    Cargo.toml names
 #   Selectors: a job name, or a family (the part of a job name before the first '/'); default all.
+#   A selected job brings the jobs it comes after. One that has cargo build a crate also brings each job
+#   that writes a file the crate includes and has an output missing here, so that a selection emits in
+#   a clone that has emitted nothing yet (as the commit has them: scripts/check-artifacts --jobs-before).
 #
 # Needs bash 4, Git, Python 3.11, rsync, and Lean and Rust as the toolchain files have them; some jobs need more,
 # and it says before it builds anything what of that is not there.
@@ -103,21 +106,72 @@ fi
 # A selected job brings the jobs it comes after: it may read what they write under @OUT@, which is
 # this run's staging directory and starts empty.
 ASKED=("${SEL[@]}")
-grown=${#SEL[@]}
-while [ "$grown" -gt 0 ]; do
-  grown=0
-  while IFS=$'\t' read -r name _ _ _ _ _ _ after; do
-    case $name in ''|'#'*|name) continue ;; esac
-    [ "${after:--}" != - ] || continue
-    for s in "${SEL[@]}"; do
-      [ "$s" = "$name" ] || [ "$s" = "${name%%/*}" ] || continue
-      for d in ${after//,/ }; do
-        case " ${SEL[*]} " in *" $d "*|*" ${d%%/*} "*) ;; *) SEL+=("$d"); grown=1 ;; esac
+bring_before() {
+  local grown=${#SEL[@]} name after s d
+  while [ "$grown" -gt 0 ]; do
+    grown=0
+    while IFS=$'\t' read -r name _ _ _ _ _ _ after; do
+      case $name in ''|'#'*|name) continue ;; esac
+      [ "${after:--}" != - ] || continue
+      for s in "${SEL[@]}"; do
+        [ "$s" = "$name" ] || [ "$s" = "${name%%/*}" ] || continue
+        for d in ${after//,/ }; do
+          case " ${SEL[*]} " in *" $d "*|*" ${d%%/*} "*) ;; *) SEL+=("$d"); grown=1 ;; esac
+        done
+        break
       done
+    done < "$MANIFEST"
+  done
+}
+bring_before
+
+# `after` does not name every job whose files a cargo job's crates include: in a run of everything the
+# Lean jobs are there before any cargo job begins (see `after` above). A selection has to bring them
+# itself. Those that have every output here stay as they are: only a file that is missing stops a build.
+selected() { # job name
+  local s
+  for s in "${SEL[@]}"; do
+    if [ "$s" = "$1" ] || [ "$s" = "${1%%/*}" ]; then return 0; fi
+  done
+  return 1
+}
+here() { # a job's outputs: whether each is in the tree (a directory's own .gitignore is no output)
+  local o
+  for o in $1; do
+    if [[ $o == */ ]]; then [ -d "$REPO/$o" ] && [ -n "$(find "$REPO/$o" -type f ! -name .gitignore -print -quit)" ] || return 1
+    else [ -f "$REPO/$o" ] || return 1; fi
+  done
+}
+if [ ${#SEL[@]} -gt 0 ] && [ $CHECK = 0 ] && [ $LIST = 0 ] && [ $OUTPUTS = 0 ] && [ -z "$STAGE" ]; then
+  looked=
+  while :; do
+    builders=()
+    while IFS=$'\t' read -r name kind _ target args _ _ _; do
+      case $name in ''|'#'*|name) continue ;; esac
+      if [ "$kind" = cmd ] && [[ "$target $args" == *cargo* ]] && selected "$name"; then builders+=("$name"); fi
+    done < "$MANIFEST"
+    if [ ${#builders[@]} -eq 0 ] || [ "${builders[*]}" = "$looked" ]; then break; fi
+    looked=${builders[*]}
+    if ! git -C "$REPO" rev-parse -q --verify 'HEAD^{commit}' > /dev/null 2>&1; then
+      echo "emit-all: there is no commit to read here, so what the crates of ${builders[*]} include is not looked up" >&2
       break
-    done
-  done < "$MANIFEST"
-done
+    fi
+    if ! reads=$(cd "$REPO" && scripts/check-artifacts --jobs-before "${builders[@]}"); then
+      echo "emit-all: scripts/check-artifacts did not say what the crates of ${builders[*]} include; going on with the selection as it is" >&2
+      break
+    fi
+    came=()
+    while IFS=$'\t' read -r name _ _ _ _ outputs _ _; do
+      case $name in ''|'#'*|name) continue ;; esac
+      if grep -qxF -- "$name" <<<"$reads" && ! selected "$name" && ! here "$outputs"; then
+        SEL+=("$name"); came+=("$name")
+      fi
+    done < "$MANIFEST"
+    [ ${#came[@]} -gt 0 ] || break
+    echo "emit-all: ${#came[@]} more jobs come along, for crates that the selected ones build include what they write, and it is not here: ${came[*]}"
+    bring_before
+  done
+fi
 
 N=() K=() D=() T=() A=() O=() C=() F=()
 while IFS=$'\t' read -r name kind dir target args outputs cap after; do
@@ -188,6 +242,20 @@ BROKEN=()   # project:exe pairs whose build failed
 if [ $BUILD = 1 ]; then
   projects=()
   for i in "${!N[@]}"; do [ "${K[$i]}" = lean ] && projects+=("${D[$i]}"); done
+  # The executables that a cmd job builds itself (`[cd <project>;] lake build -q <exe>...`) are built here too: two such
+  # jobs of one project run at once, and two Lakes that build one module for the first time write over each other's files.
+  # One that does not build here is left to its job, whose log says why.
+  OWN=()                                             # project:exe
+  for i in "${!N[@]}"; do
+    [ "${K[$i]}" = cmd ] || continue
+    while read -r call; do
+      [ -n "$call" ] || continue
+      p=${D[$i]}
+      if [[ $call == cd\ * ]]; then p=${call#cd }; p=${p%%[ ;]*}; [ "${D[$i]}" = . ] || p=${D[$i]}/$p; fi
+      for e in ${call##*lake build -q }; do OWN+=("$p:$e"); done
+      projects+=("$p")
+    done < <(grep -oE '(cd [^ ;]+( &&|;) )?lake build -q( [A-Za-z0-9_][A-Za-z0-9_/-]*)+' <<<"${T[$i]} ${A[$i]}" || true)
+  done
   ordered=()
   for p in "${LEAN_ORDER[@]}"; do for q in "${projects[@]}"; do [ "$p" = "$q" ] && { ordered+=("$p"); break; }; done; done
   for q in "${projects[@]}"; do
@@ -215,7 +283,12 @@ if [ $BUILD = 1 ]; then
       [ "${K[$i]}" = lean ] && [ "${D[$i]}" = "$p" ] || continue
       dup=0; for e in "${exes[@]}"; do [ "$e" = "${T[$i]}" ] && dup=1; done; [ $dup = 1 ] || exes+=("${T[$i]}")
     done
-    echo "emit-all: lake build ${exes[*]} in $p"; began=$SECONDS
+    all=("${exes[@]}")
+    for x in "${OWN[@]}"; do
+      [ "${x%%:*}" = "$p" ] || continue
+      case " ${all[*]} " in *" ${x#*:} "*) ;; *) all+=("${x#*:}") ;; esac
+    done
+    echo "emit-all: lake build ${all[*]} in $p"; began=$SECONDS
     blog="$LOGS/build-$(tr '/' '_' <<<"$p").log"
     # A fresh clone's build goes on for an hour and more: every five minutes it says how far it is.
     # Terminate and reap the timer too. An orphaned sleep can keep a caller's
@@ -236,7 +309,7 @@ if [ $BUILD = 1 ]; then
         echo "emit-all: $(((SECONDS - began) / 60)) min in $p, $(grep -o '\[[0-9]*/[0-9]*\]' "$blog" | tail -1) modules"
       done
     ) & beat=$!
-    built=0; (cd "$REPO/$p" && lake build --log-level=error "${exes[@]}") > "$blog" 2>&1 || built=$?
+    built=0; (cd "$REPO/$p" && lake build --log-level=error "${all[@]}") > "$blog" 2>&1 || built=$?
     kill "$beat" 2>/dev/null || true; wait "$beat" 2>/dev/null || true
     if [ $built != 0 ]; then
       # Lake built what it could. An executable it could not build is not up to date (a failed
@@ -336,9 +409,7 @@ done
 # A job's outputs as they are on disk here, for the jobs after it, which read them under $OUT.
 stage_outputs() { # index
   local o
-  for o in ${O[$1]}; do
-    if [[ $o == */ ]]; then [ -d "$REPO/$o" ] || return 1; else [ -f "$REPO/$o" ] || return 1; fi
-  done
+  here "${O[$1]}" || return 1
   for o in ${O[$1]}; do
     if [[ $o == */ ]]; then mkdir -p "$OUT/$o"; cp -Rp "$REPO/$o". "$OUT/$o"
     else mkdir -p "$(dirname "$OUT/$o")"; cp -p "$REPO/$o" "$OUT/$o"; fi || return 1
