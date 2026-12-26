@@ -811,6 +811,30 @@ theorem Active.called {rp : Svm.ReadyProgram} {sr : Svm.Serialized} {out : Assem
         rw [Svm.dispatch_bpf sel.program] at good
         exact fc.invocation good cm form back call
 
+/-- The dispatcher, emitted image, and the course checks determine the
+replay facts at any such frame, including a nested vault invocation. -/
+theorem Active.vault_course {out : Assembled} {I : Svm.Pubkey}
+    {Q : PanZk.Zkvm.SolanaSquared.Book.Asked} {Vs : PanZk.Zkvm.SolanaSquared.Book.Dg → Prop}
+    {B : Svm.Pubkey → Svm.Account} {rp : Svm.ReadyProgram} {sr : Svm.Serialized}
+    (a : Active env start p) (sel : Selected env p rp false sr) (image : Clean.build = .ok out)
+    (fc : Fair out Q I Vs ⟨B, p.course env rp sr⟩) : VaultCourse (p.course env rp sr) out := by
+  have ok := a.facts.2.2
+  rw [Svm.dispatch_bpf sel.program] at ok
+  obtain ⟨_, _, _, _, _, big, -⟩ := bpf_back sel.input ok
+  have set : (p.course env rp sr).Set := ⟨sel.input, (target_key sel.program).choose_spec.choose_spec.2.2.2⟩
+  exact ⟨image, older fc set big (Clean.clean_loaded image).version, fc.clean, fc.file, fc.alike,
+    fc.careful.hashed, fc.steady, fc.returns, fc.clock.1, fc.rent.1⟩
+
+/-- A site identified in the logged course belongs to this particular
+frame and uses the same machine state and invocation context. -/
+theorem Frame.at_logged {rp : Svm.ReadyProgram} {sr : Svm.Serialized} {c : Course}
+    {s : Svm.VmState} {e : Svm.InvokeCtx} {key : UInt32} {l : List Course}
+    (listed : l = [p.course env rp sr]) (mem : c ∈ l) (cm : c.Comes key s e) :
+    p.atCall env rp false sr key s e := by
+  rw [listed] at mem
+  obtain rfl := List.mem_singleton.mp mem
+  exact cm
+
 /-- A successful logged top-level vault instruction supplies the active
 frame, the selected image, and all the replay facts. -/
 theorem logged_root {out : Assembled} {I : Svm.Pubkey} {Q : PanZk.Zkvm.SolanaSquared.Book.Asked}
@@ -829,14 +853,9 @@ theorem logged_root {out : Assembled} {I : Svm.Pubkey} {Q : PanZk.Zkvm.SolanaSqu
   · obtain ⟨-, rfl, rfl⟩ := self
     let p : Frame := ⟨n, V, i, cu⟩
     have a : Active env p p := .root empty pushed ok
-    have success := a.facts.2.2
-    change (Svm.dispatch (Svm.executeInstrN n env) env V i cu).result = .ok () at success
-    rw [Svm.dispatch_bpf target] at success
-    obtain ⟨_, _, _, _, _, big, -⟩ := bpf_back input success
+    have sel : Selected env p rp false sr := ⟨target, input⟩
     have fc := fair (p.course env rp sr) (List.mem_cons_self ..)
-    have set : (p.course env rp sr).Set := ⟨input, (target_key target).choose_spec.choose_spec.2.2.2⟩
-    exact ⟨p, rp, sr, pushed, rfl, rfl, rfl, a, ⟨target, input⟩, rfl, ⟨image, older fc set big (Clean.clean_loaded image).version,
-      fc.clean, fc.file, fc.alike, fc.careful.hashed, fc.steady, fc.returns, fc.clock.1, fc.rent.1⟩, own⟩
+    exact ⟨p, rp, sr, pushed, rfl, rfl, rfl, a, sel, rfl, a.vault_course sel image fc, own⟩
   · exact (other.1 own).elim
 
 private theorem successful_call {prog : Svm.Program} {handler : Svm.SyscallHandler Svm.InvokeCtx} {s last : Svm.VmState} {e final : Svm.InvokeCtx}
@@ -867,6 +886,25 @@ private theorem successful_call {prog : Svm.Program} {handler : Svm.SyscallHandl
         · rw [hh] at more
           exact ih { t' with cu := min t'.cu t.cu } x' more run
 
+/-- The actual child of any checked vault dispatch, from the reached
+site alone. The parent instruction's success forces the handler return. -/
+theorem Active.logged_site {out : Assembled} {I : Svm.Pubkey}
+    {Q : PanZk.Zkvm.SolanaSquared.Book.Asked} {Vs : PanZk.Zkvm.SolanaSquared.Book.Dg → Prop}
+    {B : Svm.Pubkey → Svm.Account} {rp : Svm.ReadyProgram} {sr : Svm.Serialized}
+    (a : Active env start p) (sel : Selected env p rp false sr) (image : Clean.build = .ok out)
+    (fair : Fair out Q I Vs ⟨B, p.course env rp sr⟩) {s : Svm.VmState} {e : Svm.InvokeCtx}
+    (cm : p.atCall env rp false sr sysInvoke s e) :
+    ∃ q : Frame, Active env start q ∧ p.n = q.n + 1 ∧
+      (∃ f, q.table.stack = f :: p.table.stack ∧ f.instr = q.instr) ∧
+      (∃ T, CallsAt rp.program.memCfg .c s e q.instr T q.cu ∧ T.push q.instr = .ok q.table) ∧
+      CleanInvokes (programAt p.table.keys q.instr.programIdx) := by
+  have good := a.facts.2.2
+  rw [Svm.dispatch_bpf sel.program] at good
+  obtain ⟨last, final, ran, -⟩ := bpf_back sel.input good
+  obtain ⟨_, _, back⟩ := successful_call (prog := rp.program) (handler := (p.course env rp sr).handler)
+    (key := sysInvoke) (s := s) (e := e) (last := last) (final := final) _ _ _ cm ran
+  exact a.called sel (a.vault_course sel image fair) cm back
+
 /-- An invoke site reached while executing the top-level vault instruction
 in a successful log has an actual second frame. Its program is admitted by
 the vault's whitelist, with no premise about which program was called. -/
@@ -884,15 +922,13 @@ theorem logged_child {out : Assembled} {I : Svm.Pubkey} {Q : PanZk.Zkvm.SolanaSq
       (∃ T, CallsAt c.rp.program.memCfg .c s e q.instr T q.cu ∧ T.push q.instr = .ok q.table) ∧
       CleanInvokes (programAt p.table.keys q.instr.programIdx) ∧
       Clean.outside (programAt p.table.keys q.instr.programIdx) = true := by
-  obtain ⟨p, rp, sr, pushed, depth, instr, units, a, sel, rfl, fc, own⟩ :=
+  obtain ⟨p, rp, sr, pushed, depth, instr, units, a, sel, listed, -, own⟩ :=
     logged_root image empty program ok log fair
+  have site := Frame.at_logged listed mem cm
+  have fc := fair (p.course env rp sr) (by rw [listed]; exact List.mem_cons_self ..)
+  obtain ⟨q, active, _, frames, call, invoked⟩ := a.logged_site sel image fc site
+  rw [listed] at mem
   obtain rfl := List.mem_singleton.mp mem
-  have good := a.facts.2.2
-  rw [Svm.dispatch_bpf sel.program] at good
-  obtain ⟨last, final, ran, -⟩ := bpf_back sel.input good
-  obtain ⟨_, _, back⟩ := successful_call (prog := rp.program) (handler := (p.course env rp sr).handler) (key := sysInvoke) (s := s) (e := e)
-    (last := last) (final := final) _ _ _ cm ran
-  obtain ⟨q, active, _, frames, call, invoked⟩ := a.called sel fc cm back
   exact ⟨p, q, pushed, depth, instr, units, rfl, sel, active, own, frames, call, invoked, invoked.outside⟩
 
 /-- Deployment and environmental facts on the courses at the vault
@@ -911,12 +947,7 @@ theorem installed_of_fair {out : Assembled} {I : Svm.Pubkey} {Q : PanZk.Zkvm.Sol
     Installed env start I out := by
   intro p a own rp d sr sel
   obtain ⟨rfl, fc⟩ := fair a own sel
-  have ok := a.facts.2.2
-  rw [Svm.dispatch_bpf sel.program] at ok
-  obtain ⟨_, _, _, _, _, big, -⟩ := bpf_back sel.input ok
-  have set : (p.course env rp sr).Set := ⟨sel.input, (target_key sel.program).choose_spec.choose_spec.2.2.2⟩
-  exact ⟨rfl, image, older fc set big (Clean.clean_loaded image).version, fc.clean, fc.file, fc.alike,
-    fc.careful.hashed, fc.steady, fc.returns, fc.clock.1, fc.rent.1⟩
+  exact ⟨rfl, a.vault_course sel image fc⟩
 
 private theorem address_of_words {t : Svm.TxnCtx} {i : Svm.InstrInfo} {I : Svm.Pubkey}
     (eq : programAt t.keys i.programIdx = keyWords I) : t.programKey? i = some I := by
@@ -1158,6 +1189,28 @@ theorem never_within_transaction {I : Svm.Pubkey} {out : Assembled} {bank : Svm.
   rw [a.facts.1]
   exact ⟨(never_within_itself own admitted (same.trans keys) inst a).2,
     fun no => (never_within_itself' own inst no a).2.1⟩
+
+/-- Applying the existing course checks to a transaction yields the
+count directly, with the precise position when the outside program
+images have no invocation syscalls. -/
+theorem fair_transaction_stack {I : Svm.Pubkey} {out : Assembled} {bank : Svm.Bank}
+    {tx : Svm.Txn} {ad : Svm.Admitted} {t : Svm.TxnCtx} {cu : Nat}
+    {Q : PanZk.Zkvm.SolanaSquared.Book.Asked} {Vs : PanZk.Zkvm.SolanaSquared.Book.Dg → Prop}
+    {B : Svm.Pubkey → Svm.Account}
+    (own : Clean.outside (keyWords I) = false) (admitted : Svm.admitTxn bank tx = .ok ad)
+    (keys : t.keys = ad.keys) (empty : t.stack = [])
+    (ok : (Svm.runInstructions env tx ad.writable t cu 0 tx.instrs.size).status = .ok ())
+    (live : LiveFrame env tx ad.writable t cu 0 tx.instrs.size start p)
+    (image : Clean.build = .ok out)
+    (fair : ∀ {f : Frame}, Active env start f → f.table.programKey? f.instr = some I →
+      ∀ {rp d sr}, Selected env f rp d sr → d = false ∧ Fair out Q I Vs ⟨B, f.course env rp sr⟩) :
+    (programs p.table.keys p.table.stack).count (keyWords I) ≤ 1 ∧
+    ((∀ {f : Frame}, Active env start f → Clean.outside (programAt start.table.keys f.instr.programIdx) = true →
+      ∀ {rp d sr}, Selected env f rp d sr → rp.program.callsOnly (fun k => (formOf env.features k).isNone) = true) →
+      LeafPosition (keyWords I) (programs p.table.keys p.table.stack)) := by
+  obtain ⟨count, position⟩ := never_within_transaction own admitted keys empty ok live
+    (installed_of_fair image fair)
+  exact ⟨count, fun checked => position (noOutgoing_of_code checked)⟩
 
 end Frames
 
@@ -1916,6 +1969,9 @@ theorem no_immediate_receipt_replay {preRoot postRoot vaultRoot : List UInt64}
   VaultCourse.invocation
   Active.facts
   Active.called
+  Active.vault_course
+  Frame.at_logged
+  Active.logged_site
   logged_root
   logged_child
   Active.invocation
@@ -1925,6 +1981,7 @@ theorem no_immediate_receipt_replay {preRoot postRoot vaultRoot : List UInt64}
   LiveFrame.first
   LiveFrame.active
   never_within_transaction
+  fair_transaction_stack
   Active.topLevel
   Active.stack
   Active.leaves
