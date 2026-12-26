@@ -12,6 +12,9 @@
 //! **What is paid.** `n` batches under one root are `n` leaves, `n - 1` folds and the root, whatever the tree, so what L1's settlement of them costs is known from `n` ([`pool`]) before anybody proves. It is paid when L1
 //! has settled them, each node to who made it: all of it and no more (`split_range_pay_exact_conservation`). A node's pay does not depend on whose the others are, so one prover under many keys earns what it does
 //! under one (`sybil_split_neutrality`).
+//!
+//! **What the fees add.** Beside the operator's price, the part of a batch's fees that is for its proving ([`Event::Collected`]) is shared by the same weights over all the proofs that settled it, the committee's
+//! among them: as many whole lamports a unit of work as it has. So no more is paid than was collected, and less than a lamport a unit is left over (`funded_pay_within_fees`).
 
 use std::collections::BTreeMap;
 
@@ -97,6 +100,8 @@ pub enum Event<W> {
     GivenUp { first: u64, last: u64 },
     /// L1 has settled the batches before this one.
     Settled { next: u64 },
+    /// The fees of the batch `seq` have so many lamports for whoever proves it.
+    Collected { seq: u64, lamports: u64 },
 }
 
 impl<W> Event<W> {
@@ -106,6 +111,7 @@ impl<W> Event<W> {
             Event::Selected { task } => Event::Selected { task },
             Event::GivenUp { first, last } => Event::GivenUp { first, last },
             Event::Settled { next } => Event::Settled { next },
+            Event::Collected { seq, lamports } => Event::Collected { seq, lamports },
         }
     }
 }
@@ -177,6 +183,10 @@ impl Event<Option<Address>> {
                 b.push(3);
                 b.extend(next.to_le_bytes());
             }
+            Event::Collected { seq, lamports } => {
+                b.push(4);
+                [seq, lamports].iter().for_each(|n| b.extend(n.to_le_bytes()));
+            }
         }
     }
 
@@ -203,8 +213,23 @@ impl Event<Option<Address>> {
             1 => Event::Selected { task: take_task(b)? },
             2 => Event::GivenUp { first: take_u64(b)?, last: take_u64(b)? },
             3 => Event::Settled { next: take_u64(b)? },
+            4 => Event::Collected { seq: take_u64(b)?, lamports: take_u64(b)? },
             _ => return None,
         })
+    }
+}
+
+/// What a settlement brings a prover: units of work at the operator's price, and lamports of the fees.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Due {
+    pub work: u64,
+    pub lamports: u64,
+}
+
+impl Due {
+    /// In lamports, at `price` a unit. `None` where that leaves 64 bits.
+    pub fn at(&self, price: u64) -> Option<u64> {
+        self.work.checked_mul(price)?.checked_add(self.lamports)
     }
 }
 
@@ -212,6 +237,8 @@ impl Event<Option<Address>> {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Attribution {
     of: BTreeMap<Task, Option<Address>>,
+    /// What the fees of each batch have for its provers.
+    fees: BTreeMap<u64, u64>,
     next: u64,
     selected: Option<Task>,
 }
@@ -253,7 +280,7 @@ impl Attribution {
     /// local choice survives a restart. Where only a frontier is known, walk
     /// from the left, taking the widest complete span at each start (root
     /// before standalone on a tie). Several settlements may arrive at once.
-    pub fn settled(&mut self, next: u64) -> Vec<(Address, u64)> {
+    pub fn settled(&mut self, next: u64) -> Vec<(Address, Due)> {
         if next <= self.next {
             return vec![];
         }
@@ -275,7 +302,17 @@ impl Attribution {
             from = t.last() + 1;
             true
         });
-        let mut due = BTreeMap::new();
+        let later = self.fees.split_off(&next);
+        let fees = std::mem::replace(&mut self.fees, later);
+        // Lamports of the fees a unit of work, for the proofs of the batches `first` to `last` that settled together, and those the committee checked of each.
+        let unit = |first: u64, last: u64, work: u64| {
+            fees.range(first..=last).fold(0u64, |s, f| s.saturating_add(*f.1)) / (work + (last - first + 1) * worth(&Task::Committee(first)))
+        };
+        let unit_of = |way: Task| match way {
+            Task::Root { first, last } => unit(first, last, pool(last - first + 1)),
+            t => unit(t.first(), t.last(), worth(&t)),
+        };
+        let mut due: BTreeMap<Address, Due> = BTreeMap::new();
         self.of.retain(|&t, by| {
             if t.first() >= next {
                 return true;
@@ -283,7 +320,7 @@ impl Attribution {
             // Discard crossing tasks too. Their independently recorded suffix
             // children remain available for a later tree.
             if let Some(who) = *by && t.last() < next {
-                let way = ways.range(..=t.first()).next_back().map(|(_, &w)| w);
+                let way = ways.range(..=t.first()).next_back().map(|(_, &w)| w).filter(|w| w.last() >= t.first());
                 let used = match t {
                     Task::Committee(_) => true,
                     Task::Alone(_) | Task::Root { .. } => way == Some(t),
@@ -293,7 +330,10 @@ impl Attribution {
                     }
                 };
                 if used {
-                    *due.entry(who).or_insert(0) += worth(&t);
+                    let d = due.entry(who).or_default();
+                    d.work += worth(&t);
+                    // Where L1 settles by the committee's word, its proof is all there is.
+                    d.lamports = d.lamports.saturating_add(worth(&t).saturating_mul(way.map_or_else(|| unit(t.first(), t.last(), 0), unit_of)));
                 }
             }
             false
@@ -304,7 +344,7 @@ impl Attribution {
     }
 
     /// None means the journal already records this event.
-    pub(crate) fn apply(&mut self, event: Event<Option<Address>>) -> Option<Vec<(Address, u64)>> {
+    pub(crate) fn apply(&mut self, event: Event<Option<Address>>) -> Option<Vec<(Address, Due)>> {
         match event {
             Event::Proved { task, by } if !self.has(task) => self.proved(task, by),
             Event::Selected { task } => {
@@ -316,21 +356,23 @@ impl Attribution {
             }
             Event::GivenUp { first, last } if self.of.contains_key(&Task::Root { first, last }) => self.given_up(first, last),
             Event::Settled { next } if next > self.next => return Some(self.settled(next)),
+            Event::Collected { seq, lamports } if seq >= self.next && lamports > 0 && !self.fees.contains_key(&seq) => drop(self.fees.insert(seq, lamports)),
             _ => return None,
         }
         Some(vec![])
     }
 
-    /// The proofs it knows the makers of.
+    /// The proofs it knows the makers of, and the batches it knows the fees of.
     pub(crate) fn len(&self) -> usize {
-        self.of.len()
+        self.of.len() + self.fees.len()
     }
 
-    /// The events by which one that has heard nothing becomes this one: as many as it has proofs, and two more at most.
+    /// The events by which one that has heard nothing becomes this one: as many as [`Self::len`], and two more at most.
     pub(crate) fn changes(&self) -> impl Iterator<Item = Event<Option<Address>>> + '_ {
         let settled = (self.next > 0).then_some(Event::Settled { next: self.next });
         let proved = self.of.iter().map(|(&task, &by)| Event::Proved { by, task });
-        settled.into_iter().chain(proved).chain(self.selected.map(|task| Event::Selected { task }))
+        let fees = self.fees.iter().map(|(&seq, &lamports)| Event::Collected { seq, lamports });
+        settled.into_iter().chain(fees).chain(proved).chain(self.selected.map(|task| Event::Selected { task }))
     }
 
     /// The snapshot that a node wrote which kept no journal.
@@ -451,6 +493,10 @@ mod tests {
         Some([i as u8 + 1; 32])
     }
 
+    fn work(due: Vec<(Address, Due)>) -> Vec<(Address, u64)> {
+        due.into_iter().map(|(k, d)| (k, d.work)).collect()
+    }
+
     fn prove(a: &mut Attribution, first: u64, last: u64, by: impl Fn(u64) -> Option<Address>) {
         let all = (first..=last).map(Task::Child).chain(folds(first, last)).chain([Task::Root { first, last }]);
         all.enumerate().for_each(|(i, t)| a.proved(t, by(i as u64)));
@@ -463,15 +509,65 @@ mod tests {
             for keys in [1, 2, 5, 40] {
                 let mut a = Attribution::default();
                 prove(&mut a, first, last, |i| who(i % keys));
-                let paid = a.settled(last + 1);
+                let paid = work(a.settled(last + 1));
                 assert_eq!(paid.iter().map(|p| p.1).sum::<u64>(), pool(last - first + 1), "[{first}, {last}] by {keys}");
                 assert!(a.of.is_empty());
             }
             // Half of it is the network's own work.
             let mut a = Attribution::default();
             prove(&mut a, first, last, |i| who(0).filter(|_| i % 2 == 0));
-            assert!(a.settled(last + 1).iter().map(|p| p.1).sum::<u64>() <= pool(last - first + 1));
+            assert!(work(a.settled(last + 1)).iter().map(|p| p.1).sum::<u64>() <= pool(last - first + 1));
         }
+    }
+
+    /// Two provers whom nobody gave a job bring the halves `[0, 2)` and `[2, 4)`, others race them and are late, and a third folds the two and makes the root. Each has the shares of its proofs, whatever
+    /// order they came in, and what the fees add is within them (Lean `funded_pay_within_fees`).
+    #[test]
+    fn halves_of_strangers_and_a_fold_of_them_are_paid_their_shares() {
+        let [ann, ben, cat, late] = [1, 2, 3, 4].map(|n| [n; 32]);
+        let half = |first: u64| [Task::Child(first), Task::Child(first + 1), Task::Fold { first, mid: first + 1, last: first + 1 }];
+        let of = |by: Address, l: &[Task]| l.iter().map(|&task| Event::Proved { by: Some(by), task }).collect::<Vec<_>>();
+        let top = [Task::Fold { first: 0, mid: 2, last: 3 }, Task::Root { first: 0, last: 3 }];
+        for (fees, unit) in [([0; 4], 0), ([12, 12, 12, 11], 0), ([12; 4], 1), ([200_000, 0, 7, 48], 4_167)] {
+            for swap in [false, true] {
+                let mut a = Attribution::default();
+                let mut l = vec![of(ann, &half(0)), of(ben, &half(2))];
+                if swap {
+                    l.reverse();
+                }
+                l.extend([of(late, &half(0)), of(late, &half(2)), of(cat, &top), of(late, &top)]);
+                // The committee's proofs are the network's own, whose share stays with the operator.
+                l.push((0..4).map(|n| Event::Proved { by: None, task: Task::Committee(n) }).collect());
+                l.push((0..4).map(|seq| Event::Collected { seq, lamports: fees[seq as usize] }).collect());
+                for e in l.into_iter().flatten() {
+                    a.apply(e);
+                }
+                // The fees of a batch are heard once.
+                assert_eq!(a.apply(Event::Collected { seq: 0, lamports: 9 }).is_some(), fees[0] == 0);
+                let mut a = if fees[0] == 0 { a } else { journaled(&a) };
+                let due = a.apply(Event::Settled { next: 4 }).unwrap();
+                let all: u64 = if fees[0] == 0 { 9 } else { fees.iter().sum() };
+                assert_eq!(unit, all / (pool(4) + 8));
+                assert_eq!(due, [(ann, 12), (ben, 12), (cat, 16)].map(|(k, work)| (k, Due { work, lamports: work * unit })));
+                let paid: u64 = due.iter().map(|d| d.1.lamports).sum();
+                assert!(paid + 8 * unit <= all && all < paid + 8 * unit + pool(4) + 8);
+                assert!(a.fees.is_empty() && a.apply(Event::Collected { seq: 3, lamports: 5 }).is_none(), "it is settled");
+            }
+        }
+        assert_eq!(Due { work: 12, lamports: 5 }.at(10), Some(125));
+        assert_eq!(Due { work: 2, lamports: 0 }.at(u64::MAX), None);
+    }
+
+    /// Fees are for the batches they were paid in: of one that settles alone, and of one that settles by the committee's word.
+    #[test]
+    fn a_batch_alone_shares_its_own_fees() {
+        let mut a = Attribution::default();
+        a.apply(Event::Collected { seq: 0, lamports: 100 });
+        a.apply(Event::Collected { seq: 1, lamports: 1_001 });
+        a.proved(Task::Committee(0), who(0));
+        a.proved(Task::Alone(0), who(1));
+        a.proved(Task::Committee(1), who(2));
+        assert_eq!(a.settled(2), [(0, 2, 66), (1, 1, 33), (2, 2, 1_000)].map(|(k, work, lamports)| (who(k).unwrap(), Due { work, lamports })));
     }
 
     /// A batch is paid for once: in the way in which it settled, and by the proofs that were there when it did.
@@ -483,13 +579,13 @@ mod tests {
         prove(&mut a, 0, 1, |_| who(0));
         a.given_up(0, 1);
         a.proved(Task::Alone(1), who(9));
-        assert_eq!(a.settled(2), [(who(8).unwrap(), 1), (who(9).unwrap(), 1)]);
+        assert_eq!(work(a.settled(2)), [(who(8).unwrap(), 1), (who(9).unwrap(), 1)]);
         // A root that goes too short is made part of a longer one.
         prove(&mut a, 2, 3, |_| who(0));
         prove(&mut a, 2, 5, |_| who(1));
         // The first two leaves and their fold retain their first owner.
         let part = 2 * worth(&Task::Child(2)) + worth(&folds(2, 3)[0]);
-        assert_eq!(a.settled(6), [(who(0).unwrap(), part), (who(1).unwrap(), pool(4) - part)]);
+        assert_eq!(work(a.settled(6)), [(who(0).unwrap(), part), (who(1).unwrap(), pool(4) - part)]);
         // The sequencer lost a proof with its memory, and somebody made it again.
         a.proved(Task::Committee(6), who(3));
         a.proved(Task::Committee(6), who(4));
@@ -498,8 +594,8 @@ mod tests {
         let b = a.to_bytes();
         assert_eq!(Attribution::from_bytes(&b).as_ref(), Some(&a));
         assert!(Attribution::from_bytes(&b[1..]).is_none());
-        assert_eq!(a.settled(7), [(who(3).unwrap(), 2)]);
-        assert_eq!(a.settled(8), [(who(5).unwrap(), 1)]);
+        assert_eq!(work(a.settled(7)), [(who(3).unwrap(), 2)]);
+        assert_eq!(work(a.settled(8)), [(who(5).unwrap(), 1)]);
     }
 
     #[test]
@@ -511,7 +607,7 @@ mod tests {
         prove(&mut a, 3, 6, |_| who(2));
         prove(&mut a, 3, 6, |_| None);
         assert_eq!(a.to_bytes(), before);
-        assert_eq!(a.settled(7), [(who(1).unwrap(), pool(4))]);
+        assert_eq!(work(a.settled(7)), [(who(1).unwrap(), pool(4))]);
     }
 
     #[test]
@@ -525,8 +621,8 @@ mod tests {
                     n => a.proved(Task::Alone(n - 1), who(1)),
                 }
             }
-            assert_eq!(a.settled(2), [(who(0).unwrap(), pool(2))]);
-            assert_eq!(a.settled(4), [(who(2).unwrap(), pool(2))]);
+            assert_eq!(work(a.settled(2)), [(who(0).unwrap(), pool(2))]);
+            assert_eq!(work(a.settled(4)), [(who(2).unwrap(), pool(2))]);
         }
     }
 
@@ -540,7 +636,7 @@ mod tests {
             a.selected(choice);
             let mut a = Attribution::from_bytes(&a.to_bytes()).unwrap();
             let want = if choice == root { (who(0).unwrap(), pool(1)) } else { (who(1).unwrap(), 1) };
-            assert_eq!(a.settled(1), [want]);
+            assert_eq!(work(a.settled(1)), [want]);
         }
     }
 
@@ -550,14 +646,14 @@ mod tests {
         prove(&mut a, 0, 1, |_| who(0));
         a.selected(Task::Root { first: 0, last: 1 });
         a.proved(Task::Alone(0), who(1));
-        assert_eq!(a.settled(1), [(who(1).unwrap(), 1)]);
+        assert_eq!(work(a.settled(1)), [(who(1).unwrap(), 1)]);
         let mut a = Attribution::from_bytes(&a.to_bytes()).unwrap();
         a.proved(Task::Alone(0), who(2));
         a.proved(Task::Root { first: 0, last: 1 }, who(2));
-        assert!(a.settled(0).is_empty());
+        assert!(work(a.settled(0)).is_empty());
         assert_eq!(a.of, BTreeMap::from([(Task::Child(1), who(0))]));
         a.proved(Task::Alone(1), who(3));
-        assert_eq!(a.settled(2), [(who(3).unwrap(), 1)]);
+        assert_eq!(work(a.settled(2)), [(who(3).unwrap(), 1)]);
         assert!(a.of.is_empty());
     }
 
@@ -588,7 +684,7 @@ mod tests {
         assert_eq!((a.changes().count(), journaled(&a)), (a.len() + 1, a.clone()));
         prove(&mut a, 6, 9, who);
         a.proved(Task::Alone(6), who(7));
-        assert_eq!(a.settled(6).iter().map(|p| p.1).sum::<u64>(), pool(6) + worth(&Task::Committee(3)));
+        assert_eq!(work(a.settled(6)).iter().map(|p| p.1).sum::<u64>(), pool(6) + worth(&Task::Committee(3)));
         a.selected(Task::Alone(6));
         assert_eq!((a.changes().count(), journaled(&a)), (a.len() + 2, a.clone()));
         // A fold that is not one, a root that ends before it begins, and kinds that there are not.
@@ -608,7 +704,7 @@ mod tests {
         b[34..].fill(7);
         let mut a = Attribution::from_bytes(&b).unwrap();
         a.proved(Task::Alone(0), who(2));
-        assert_eq!(a.settled(1), [([7; 32], 1)]);
+        assert_eq!(work(a.settled(1)), [([7; 32], 1)]);
     }
 
     /// Every task is drawn, and the most urgent at least once in as many times as there are magnitudes.

@@ -838,6 +838,10 @@ pub struct RoleConfig {
     /// The sequencer's: lamports that its payer pays one of those for the proof by which a full batch settles alone. Others are paid by how much longer they take ([`crate::prover_market::worth`]).
     #[serde(default)]
     pub prover_lamports: u64,
+    /// The sequencer's: whether outside provers are also paid the part of each batch's fees that is for its proving ([`crate::prover_market`]). The payer pays that from its own lamports, and as long as no
+    /// batch draws the ledger's fees for whoever settles it, those do not come back: so whoever pays a fee and proves its batch would turn the fee into the payer's lamports.
+    #[serde(default)]
+    pub provers_share_fees: bool,
     #[serde(default)]
     pub risk: RiskToml,
     #[serde(default)]
@@ -901,6 +905,7 @@ impl RoleConfig {
             outside: false,
             prover_keys: vec![],
             prover_lamports: 0,
+            provers_share_fees: false,
             risk: Default::default(),
             prices: Default::default(),
             purse: None,

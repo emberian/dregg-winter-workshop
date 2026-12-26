@@ -29,7 +29,7 @@ use ed25519_dalek::{Signer as _, SigningKey};
 use panzk_zkvm::checked;
 use panzk_zkvm::solana_squared::batch::Availability;
 use panzk_zkvm::solana_squared::blind_seq::{Ballot, Lane, MOST_SLOT_ORDERS, Phase, Reservation, SealedOrder, Vote, VoteCount};
-use panzk_zkvm::solana_squared::economics::{Answer, Desk, Prices, Risk};
+use panzk_zkvm::solana_squared::economics::{Answer, Desk, Prices, Quote, Risk, Usage, quote, split, trace_bits};
 use panzk_zkvm::solana_squared::operator::Bond;
 use panzk_zkvm::solana_squared::flow_share_proof::{FlowShareProof, verify_flow_share};
 use panzk_zkvm::solana_squared::focil::FocilInclusionList;
@@ -62,6 +62,7 @@ use crate::inputs::{Inputs, Shows, won_for};
 use crate::l1_proof::{self, Claimed, Takes, Words};
 use crate::tickets::{self, Stock, Ticket, ticket_of};
 use crate::wal::RecordedPreconf;
+use crate::below::PROOF_FEE;
 use crate::prove::is_stranger;
 use crate::prover_market;
 use crate::purse::Purse;
@@ -513,6 +514,13 @@ fn retain_external<T>(claims: &mut Vec<T>, mut inside: impl Iterator<Item = bool
     claims.retain(|_| !inside.next().unwrap_or(false));
 }
 
+/// Lamports for the provers of a batch, of the `fees` that it collected: its data is paid first, and each of the ledgers that settle `inside` it is work of [`PROOF_FEE`].
+fn proving_part(prices: &Prices, seat_bps: u16, bytes: usize, acts: u64, inside: usize, fees: u64) -> u64 {
+    let (usage, inside) = (Usage { bytes: bytes as u64, bits: trace_bits(acts, 0) }, inside as u64);
+    let quoted = quote(prices, &usage, 0).map(|q| Quote { proving: q.proving.saturating_add(inside.saturating_mul(PROOF_FEE)), ..q });
+    quoted.map_or(0, |q| split(seat_bps, &q, fees).prover)
+}
+
 impl Sequenced {
     /// The claims that are legs of ledgers inside, by their places among the batch's, with what shows each.
     fn inside(&self) -> impl Iterator<Item = (usize, &ChildLeg)> {
@@ -552,6 +560,8 @@ pub(super) struct Sequencer {
     key: SigningKey,
     risk: Risk,
     prices: Prices,
+    /// The seat's part of what fees have beyond the work, in basis points, where outside provers are paid theirs ([`RoleConfig::provers_share_fees`]).
+    shares_fees: Option<u16>,
     /// `None` while the bond does not cover what was promised, and before L1 has said what the bond is: then nothing is promised.
     desk: Option<Desk>,
     /// Lamports promised and not settled.
@@ -888,6 +898,7 @@ impl Sequencer {
             key,
             risk: cfg.risk.into(),
             prices: cfg.prices.as_prices(),
+            shares_fees: cfg.provers_share_fees.then_some(cfg.prices.seat_bps),
             desk: None,
             open,
             head,
@@ -3153,6 +3164,13 @@ impl Sequencer {
         };
         let release = Self::release_msg(&f.p.blind, &lock)?;
         let (opening, pre_state) = (self.head.ledger.l1_opening(), self.head.ledger.commitment());
+        // On the disk before anybody proves it. A batch that is made again after a restart says the same, and is heard once.
+        if let Some(seat_bps) = self.shares_fees.filter(|_| mine) {
+            let inside = a.proofs.iter().filter(|p| matches!(p, Proof::Child(_))).count();
+            let fees = a.after.ledger.fees.saturating_sub(self.head.ledger.fees);
+            let lamports = proving_part(&self.prices, seat_bps, a.data.len(), a.tape.acts, inside, fees);
+            out.extend((lamports > 0).then_some(NodeEffect::Proofs(prover_market::Event::Collected { seq, lamports })));
+        }
         self.head = a.after.clone();
         // Where there are many producers the chain has it.
         self.last = Some((f.p.blind, lock)).filter(|_| self.turn.is_none());
@@ -4115,6 +4133,16 @@ mod tests {
         assert_eq!(pace(s), was);
         keeps(s, c, OUTSIDE);
         assert_ne!(pace(s), was, "what one of the network's own takes is measured");
+    }
+
+    #[test]
+    fn the_fee_of_a_ledger_inside_is_for_the_prover_that_takes_its_proof() {
+        let prices = Prices { byte: 1, bit: 1_000_000, margin: 1_000 };
+        let of = |inside, fees| proving_part(&prices, 5_000, 3_000, 2, inside, fees);
+        let (trace, all) = (trace_bits(2, 0), 10_000_000);
+        assert_eq!([0, 1, 3].map(|n| of(n, all)), [0, 1, 3].map(|n| trace + n * PROOF_FEE));
+        // The data first, and never more than there is.
+        assert_eq!([0, 3_000, 3_001, 3_000 + trace + PROOF_FEE + 1].map(|f| of(1, f)), [0, 0, 1, trace + PROOF_FEE]);
     }
 
     #[test]

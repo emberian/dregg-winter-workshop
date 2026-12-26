@@ -137,6 +137,7 @@ In `sequencer.toml`:
 | `round_timeout_ms` | 1,500 | How long a round of votes may take. Members that are slower do not keep private orders and envelopes out: the sequencer gives them twice the time that their last signatures took, up to 20 rounds and 30 seconds at the least, and as long again to open what a quorum has sealed. No batch is made meanwhile |
 | `prover_keys` | none | Public keys of provers outside that the network waits for as for its own |
 | `prover_lamports` | 10,000 as `keygen` writes it, 0 without | [What provers outside are paid](provers.md#getting-paid) for the proof by which a batch settles alone. `payer.key` pays it |
+| `provers_share_fees` | false | Whether `payer.key` also pays outside provers [the part of a batch's fees that is for its proving](provers.md#getting-paid) |
 | `[purse]` `burst`, `every_ms`, `settle_lamports` | 50, 240,000, 1,750,000 | Batches that the operator settles for nothing |
 
 `any_prover = true` in `network.toml`, as `keygen` writes it, has the sequencer take proofs from [provers under any key](provers.md).

@@ -8,6 +8,8 @@
 //! proves ([`crate::prover_market::pool`]), and is shared out to the last lamport among those who made its proofs, whoever they are and however many. Who made what is on the disk until then: neither a restart nor a settlement
 //! that lands while this process is away loses it.
 //!
+//! Where [`crate::config::RoleConfig::provers_share_fees`] says so, the part of a batch's fees that is for its proving is shared among them too ([`Event::Collected`]), and is in the same log before anybody has a job of it.
+//!
 //! It is there as a log of what happened to the proofs, one frame for each thing ([`crate::durable::Log`]). A proof that is taken costs the disk its own frame of some
 //! seventy bytes, however many proofs wait, and it is durable before its prover is answered. When more than half of the log, and [`SPARE`] frames besides, is about
 //! proofs that are settled, the log is written anew with those that wait.
@@ -255,7 +257,7 @@ impl Journal {
         self.failed = true;
         let mut earned = Vec::with_capacity(due.len());
         for (who, work) in due {
-            let amount = work.checked_mul(price).and_then(|n| self.account(&who).earned.checked_add(n))
+            let amount = work.at(price).and_then(|n| self.account(&who).earned.checked_add(n))
                 .ok_or("prover earnings exceed the account limit")?;
             earned.push((who, amount));
         }
@@ -759,6 +761,32 @@ mod tests {
         }
         assert_eq!(l.balance(&honest).unwrap(), LEAST);
         assert!(large.iter().zip(has).all(|(k, had)| l.balance(k).unwrap() == had + LEAST), "each is paid once");
+    }
+
+    /// What the fees of a span have for its provers is in the log before its proofs are, and is paid beside the price, once, wherever the machine stops.
+    #[test]
+    fn the_fees_of_a_span_reach_its_provers_across_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ann, ben, cat, price) = ([0xA7; 32], [0xB7; 32], [0xC7; 32], 10_000);
+        let by = |first: u64, who| [Task::Child(first), Task::Child(first + 1), Task::Fold { first, mid: first + 1, last: first + 1 }].map(|task| Event::Proved { by: Some(who), task });
+        let mut l: Vec<Event<Option<Address>>> = (0..4).map(|seq| Event::Collected { seq, lamports: 200_000 }).collect();
+        l.extend(by(2, ben).into_iter().chain(by(0, ann)));
+        l.extend([Task::Fold { first: 0, mid: 2, last: 3 }, Task::Root { first: 0, last: 3 }].map(|task| Event::Proved { by: Some(cat), task }));
+        for e in l {
+            for _ in 0..2 {
+                let mut t = Till::open(dir.path()).unwrap();
+                t.hears(e, price).unwrap();
+            }
+        }
+        let mut t = Till::open(dir.path()).unwrap();
+        t.hears(Event::Settled { next: 4 }, price).unwrap();
+        // 40 units of proofs and 8 of what the committee checked, which was the network's own work.
+        let unit = 800_000 / 48;
+        let owed = [ann, ben, cat].map(|k| t.owes(&k));
+        assert_eq!(owed, [12, 12, 16].map(|w| w * (price + unit)));
+        assert!(owed.iter().sum::<u64>() - 40 * price <= 800_000);
+        drop(t);
+        assert_eq!([ann, ben, cat].map(|k| Till::open(dir.path()).unwrap().owes(&k)), owed);
     }
 
     /// Who made the proofs of a span is known after a restart, and they are paid for it once and in full, whenever the machine stops.

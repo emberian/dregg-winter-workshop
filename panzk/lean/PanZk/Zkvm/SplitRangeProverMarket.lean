@@ -22,6 +22,7 @@ proof is of use before anybody knows where a settlement begins or ends.
 * `split_range_pay_exact_conservation`: what all provers are paid is the span's pool, which is known from the number of its batches before anybody proves.
   `never_overdrawn`: in no state is it more.
 * `sybil_split_neutrality`: who proves a range under one key is paid what any number of keys are paid that share it.
+* `funded_pay_within_fees`: beside those prices, what the span's batches paid for proving is shared by the same weights, all of it but less than a lamport a unit of work.
 
 `prover_market.rs` has `split`, the tree and the prices as they are here. That a proof is good is for the verifier to say (`good` of `Event.submit`), and
 that provers finish within a round is the premise of liveness: neither is shown here.
@@ -664,6 +665,35 @@ theorem sybil_split_neutrality (p : Price) {a b : Nat} (h : a < b) (s s' : Made 
   rw [w] at w'
   exact Option.some.inj w' ▸ mem
 
+/-! ## A pool that the ledger's fees fill
+
+The prices above are the operator's, known before anybody proves. What the batches of a span paid for their proving (`SequencerEconomics.split`, the prover's part) is
+shared out beside them by the same weights: so many lamports for each unit of work, as many as the money gives whole. -/
+
+/-- The work of a proof of each kind, in units. -/
+def work : Price := ⟨2, 8, 8⟩
+
+/-- The prices at which `fees` lamports pay for the proofs of a span of `n` batches. -/
+def funded (fees n : Nat) : Price := let u := fees / pool work n; ⟨u * work.leaf, u * work.merge, u * work.decide⟩
+
+theorem pool_funded (fees n : Nat) : pool (funded fees n) n = fees / pool work n * pool work n := by
+  show n * (fees / pool work n * work.leaf) + (n - 1) * (fees / pool work n * work.merge) + fees / pool work n * work.decide =
+    fees / pool work n * (n * work.leaf + (n - 1) * work.merge + work.decide)
+  generalize fees / pool work n = u
+  rw [Nat.mul_add, Nat.mul_add, Nat.mul_left_comm n u, Nat.mul_left_comm (n - 1) u]
+
+/-- **The provers of a span are paid out of what its batches paid for proving, and no more**: what all of them get at the funded prices is within the fees, and what is not
+paid, because it does not go round, is less than one lamport a unit of work. That stays with whoever settled. -/
+theorem funded_pay_within_fees (fees : Nat) {a b : Nat} (h : a < b) (r : Round K) (ks : List K) (nd : ks.Nodup)
+    (known : ∀ j ∈ spanJobs a b, ∀ k, who (run [] r) j = some k → k ∈ ks) (done : (who (run [] r) (.decide a b)).isSome) :
+    (ks.map (earned (funded fees (b - a)) (run [] r) a b)).sum ≤ fees ∧
+      fees < (ks.map (earned (funded fees (b - a)) (run [] r) a b)).sum + pool work (b - a) := by
+  rw [split_range_pay_exact_conservation _ h r ks nd known done, pool_funded]
+  have pos : 0 < pool work (b - a) := by simp only [pool, work]; omega
+  exact ⟨Nat.div_mul_le_self _ _, Nat.lt_div_mul_add pos⟩
+
+#guard pool work 4 == 40 && pool (funded 1003 4) 4 == 1000 && (funded 1003 4).leaf == 50
+
 /-! ## A race
 
 Batches 3 to 6 settle together. A prover claims everything and does nothing, another sends no proofs, and two share the work with one race between them. -/
@@ -680,6 +710,6 @@ private def race : Round Nat :=
 #guard pool ⟨2, 8, 8⟩ 4 == 40
 
 #assert_std_axioms split_is_most_divided tree_depth aligned_in_every_tree dyadic_tree_race_liveness spam_stops_nobody
-  a_lease_nobody_ends_stops_everybody split_range_pay_exact_conservation never_overdrawn sybil_split_neutrality
+  a_lease_nobody_ends_stops_everybody split_range_pay_exact_conservation never_overdrawn sybil_split_neutrality funded_pay_within_fees
 
 end PanZk.Zkvm.SplitRangeProverMarket

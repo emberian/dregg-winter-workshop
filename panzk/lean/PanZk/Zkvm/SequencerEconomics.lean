@@ -8,7 +8,8 @@ import Dsig.Tactics.StdAxioms
 
 1. **Fees** (`quote`, `shares_add_up`). An action pays, in the asset its payer holds, for the bytes it publishes, the
    bits it commits in the prover, a margin over the two and a tip. The parts go to whoever settles on L1, the prover,
-   the bonded seat and the committee, and add up to the fee.
+   the bonded seat and the committee, and add up to the fee. What a ledger collected, more than was quoted or less, is shared the same way with the work
+   paid first (`split`, `split_adds_up`, `split_work_first`).
 2. **Capacity** (`headroom_iff_law`, `book_stays_covered`, `covered_is_deterred`). The value of what a sequencer has
    promised and not settled stays within the audit probability times what a slash burns of its bond
    (`capacity_law_on_burn`). The bond is `$DREGG` and the promises are lamports, so the bond is counted at a price
@@ -69,6 +70,36 @@ theorem shares_add_up (seatBps : Nat) (h : seatBps ≤ 10000) (q : Quote) :
     Nat.div_le_of_le_mul (by rw [Nat.mul_comm 10000]; exact Nat.mul_le_mul_left _ h)
   simp only [share, Quote.total]
   omega
+
+/-- What a fee of `fee` lamports gives each, where the work it pays for is quoted at `q`. Whoever settles is paid for the data first, then the prover, and what is
+left is the seat's and the committee's. The fee may be more than the quote or less: a ledger collects what its payers offered. -/
+def split (seatBps : Nat) (q : Quote) (fee : Nat) : Shares :=
+  let settler := min fee q.data
+  let prover := min (fee - settler) q.proving
+  let y := fee - settler - prover
+  ⟨settler, prover, y * seatBps / 10000, y - y * seatBps / 10000⟩
+
+/-- **Whatever was collected is shared to the last lamport**, enough for the work or not. -/
+theorem split_adds_up (seatBps : Nat) (h : seatBps ≤ 10000) (q : Quote) (fee : Nat) :
+    (split seatBps q fee).settler + (split seatBps q fee).prover + (split seatBps q fee).seat + (split seatBps q fee).committee = fee := by
+  have le : ∀ y : Nat, y * seatBps / 10000 ≤ y := fun y =>
+    Nat.div_le_of_le_mul (by rw [Nat.mul_comm 10000]; exact Nat.mul_le_mul_left _ h)
+  have := le (fee - min fee q.data - min (fee - min fee q.data) q.proving)
+  simp only [split]
+  omega
+
+/-- **Nobody is paid for work before those who did it**: the seat and the committee have nothing of a fee that does not cover the data and the proof. -/
+theorem split_work_first (seatBps : Nat) (q : Quote) {fee : Nat} (short : fee ≤ q.data + q.proving) :
+    (split seatBps q fee).seat = 0 ∧ (split seatBps q fee).committee = 0 := by
+  have z : fee - min fee q.data - min (fee - min fee q.data) q.proving = 0 := by omega
+  simp only [split, z, Nat.zero_mul, Nat.zero_div, Nat.sub_self, and_self]
+
+/-- A fee that is the quote's own total is shared as the quote is. -/
+theorem split_of_total (seatBps : Nat) (q : Quote) : split seatBps q q.total = share seatBps q := by
+  have a : min q.total q.data = q.data := by simp only [Quote.total]; omega
+  have b : min (q.total - q.data) q.proving = q.proving := by simp only [Quote.total]; omega
+  have c : q.total - q.data - q.proving = q.margin + q.tip := by simp only [Quote.total]; omega
+  simp only [split, share, a, b, c]
 
 theorem up_mono {a a' : Nat} (b : Nat) (h : a ≤ a') : up a b ≤ up a' b :=
   Nat.div_le_div_right (Nat.add_le_add_right h _)
@@ -208,7 +239,7 @@ theorem covered_at_par {vaR p : Nat} {b : Bond} (h : Covered vaR p b 1000000000 
       (step 10000 1000000000 0 ⟨900, ⟨0, 1000⟩⟩ .release).bond.unbonding = 1000 := by
   decide
 
-#assert_std_axioms shares_add_up up_mono up_covers quote_mono quote_covers headroom_iff_law book_stays_covered
+#assert_std_axioms shares_add_up split_adds_up split_work_first split_of_total up_mono up_covers quote_mono quote_covers headroom_iff_law book_stays_covered
   covered_is_deterred covered_at_par tooth_a_flat_fee_overcharges_a_transfer
   tooth_without_a_haircut_a_price_drop_breaks_the_law tooth_unchecked_release_uncovers_the_book
 

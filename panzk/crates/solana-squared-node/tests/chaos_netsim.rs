@@ -37,6 +37,7 @@ use solana_squared_node::config::{L1ExecutionKind, NetworkManifest, RiskToml, Ro
 use solana_squared_node::core::{BroadcastTarget, Checks, NodeCore, NodeEffect, NodeIn, execute_prover_job};
 use solana_squared_node::l1::{Evidence, InMemoryLiteSvmL1, L1Action, L1Adapter, L1VaultSnapshot};
 use solana_squared_node::net::{MAX_PEER_BODY, PeerEnvelope};
+use solana_squared_node::prover_market::Event as ProofEvent;
 use solana_squared_node::purse::PurseToml;
 use solana_squared_node::terms::{MadeKeys, secret_file};
 use solana_squared_node::wire::{
@@ -365,6 +366,10 @@ struct Sim {
     leaves: BTreeSet<PeerId>,
     /// What a scenario does to the network.
     weather: Weather,
+    /// Lamports a million bits, where the sequencer shares fees among outside provers.
+    shares_fees: Option<u64>,
+    /// What nodes said of proofs, as their tills would write it down.
+    proofs: Vec<ProofEvent<u32>>,
 }
 
 fn name(by: PeerId, a: &L1Action) -> &'static str {
@@ -438,6 +443,8 @@ impl Sim {
             parts: BTreeMap::new(),
             leaves: BTreeSet::new(),
             weather: Weather::default(),
+            shares_fees: None,
+            proofs: vec![],
         };
         let all = (0..n).map(PeerId::Committee).chain([SEQ, PeerId::Prover(0), PeerId::Prover(1), PeerId::Watchtower(0), PeerId::LightClient(0)]);
         all.for_each(|p| s.up(p));
@@ -452,6 +459,9 @@ impl Sim {
         let mut cfg = RoleConfig { wal_dir: self.wal(p), ..self.c.config(p) };
         cfg.risk = self.risk.unwrap_or(cfg.risk);
         cfg.purse = self.purse;
+        if let Some(bit) = self.shares_fees {
+            (cfg.provers_share_fees, cfg.prices.bit) = (true, bit);
+        }
         if let PeerId::Committee(i) = p {
             cfg.member_master_seed_file = Some(self.dir.path().join(format!("committee-{i}.master.key")));
             cfg.flow_secret_file = cfg.flow_secret_file.map(|_| self.dir.path().join(format!("committee-{i}.flow.key")));
@@ -587,7 +597,8 @@ impl Sim {
                     }
                     self.alerts.push((p, kind));
                 }
-                NodeEffect::WsBroadcast(_) | NodeEffect::Proofs(_) => {}
+                NodeEffect::WsBroadcast(_) => {}
+                NodeEffect::Proofs(e) => self.proofs.push(e),
                 NodeEffect::RunProverJob(job) => {
                     let PeerId::Prover(id) = p else { panic!("{p:?} is no prover") };
                     if self.leaves.contains(&p) {
@@ -776,13 +787,18 @@ impl Sim {
 
     /// The same, signed for the ledger's slot `slot`.
     fn pay_in(&self, slot: u64, u: &SigningKey, to: [u8; 32], lamports: u64, later: u64) -> MempoolAction {
+        self.pay_with(slot, u, to, lamports, later, 0)
+    }
+
+    /// The same, with a fee.
+    fn pay_with(&self, slot: u64, u: &SigningKey, to: [u8; 32], lamports: u64, later: u64, fee: u64) -> MempoolAction {
         let (key, salt) = (key_of(&address(u)), [self.now, lamports, u64::from(address(u)[0]), 9]);
         let exits = vec![Crossing::value(key_of(&to), lamports)];
         let claim = Claim::Leg {
             tx: tx_of(&salt, &exits, std::iter::once(key)),
             key,
             commitment: PLAIN,
-            moves: Moves::lamports(-(lamports as i64)),
+            moves: Moves::lamports(-((lamports + fee) as i64)),
             before: PLAIN,
             vk: vk_of(&VkDesc::Signer(address(u))),
             nonce: self.account(u).nonce + later,
@@ -799,7 +815,7 @@ impl Sim {
             lamports,
             asset: 0,
             token_amount: 0,
-            fee: 0,
+            fee,
             auth_hex: hex::encode(u.sign(&wide(&claim.digest(&self.inst()).unwrap())).to_bytes()),
             signer_pubkey_hex: Some(hex::encode(address(u))),
         }
@@ -1691,6 +1707,47 @@ fn no_claim_keeps_out_a_proof() {
     assert!(fx.iter().any(|e| matches!(e, NodeEffect::Proofs(p) if *p == proved)) && s.now == begun, "it is the stranger's, at once");
     // The same again is nobody's.
     assert!(tell(&mut s, STRANGE + 1, WireMsg::SubmitProverOutput { output }).unwrap().is_empty());
+}
+
+/// A batch's fees are told once it is made, before anybody has proved it: what is for its proving and no more. A sequencer that lost its memory says the same of the batch when it makes it again; and of one whose fee
+/// does not cover its data, or that has none, there is nothing to say.
+#[test]
+fn the_provers_part_of_a_batch_s_fees_is_told_before_it_is_proved() {
+    use panzk_zkvm::solana_squared::economics::trace_bits;
+    let c = cluster((4, 1), |_| ());
+    let mut s = Sim::new(&c, 5, 0, None);
+    s.down(SEQ, true);
+    // A lamport a bit.
+    s.shares_fees = Some(1_000_000);
+    s.up(SEQ);
+    s.until("the first deposits on L1", 60_000, |s| s.vault().seq >= 1 && s.vault().pending_deposits.is_empty());
+    assert_eq!(told(&s), [], "deposits pay no fee");
+    let small = s.pay_with(s.slot(), &user(5), SETTLER, 1_000, 0, 1);
+    let id = s.submit(small);
+    s.until("a batch of a lamport of fees", 60_000, |s| s.replies.contains_key(&id));
+    let seq = s.receipt(id).unwrap().seq;
+    s.until("it is settled", 60_000, |s| s.vault().seq > seq);
+    assert_eq!(told(&s), [], "a lamport does not pay for the data");
+
+    s.held.extend([PeerId::Prover(0), PeerId::Prover(1)]);
+    const FEE: u64 = SOL;
+    let large = s.pay_with(s.slot(), &user(5), SETTLER, 1_000, 0, FEE);
+    let id = s.submit(large);
+    s.until("a batch that pays for its proof", 60_000, |s| s.replies.contains_key(&id));
+    let seq = s.receipt(id).unwrap().seq;
+    s.until("its fees", 10_000, |s| !told(s).is_empty());
+    let [(of, lamports)] = told(&s)[..] else { panic!("{:?}", told(&s)) };
+    assert_eq!(of, seq);
+    assert!(lamports >= trace_bits(1, 0) && lamports % trace_bits(1, 0) == 0 && lamports < FEE, "{lamports}");
+    assert!(!s.proofs.iter().any(|e| matches!(e, ProofEvent::Proved { task, .. } if task.first() == seq)));
+    s.down(SEQ, true);
+    s.up(SEQ);
+    s.until("the batch made again", 60_000, |s| told(s).len() > 1);
+    assert_eq!(told(&s)[1], (seq, lamports));
+}
+
+fn told(s: &Sim) -> Vec<(u64, u64)> {
+    s.proofs.iter().filter_map(|e| if let ProofEvent::Collected { seq, lamports } = *e { Some((seq, lamports)) } else { None }).collect()
 }
 
 /// Strangers send proofs that are none, each of which this node has to check to know it. Few of them wait at once, one of each stranger, and the proof of the network's own prover is taken meanwhile.

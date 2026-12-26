@@ -49,6 +49,16 @@ pub fn share(seat_bps: u16, q: &Quote) -> Shares {
     Shares { settler: q.data, prover: q.proving, seat: seat as u64, committee: (y - seat) as u64 }
 }
 
+/// What `fee` lamports give each, where the work they pay for is quoted at `q` (Lean `split`). Whoever settles is paid for the data first, then the prover; the rest is the seat's and the
+/// committee's. The fee may be more than the quote or less: a ledger collects what its payers offered. All of it is shared (`split_adds_up`).
+pub fn split(seat_bps: u16, q: &Quote, fee: u64) -> Shares {
+    let settler = fee.min(q.data);
+    let prover = (fee - settler).min(q.proving);
+    let y = fee - settler - prover;
+    let seat = (u128::from(y) * u128::from(seat_bps).min(BPS) / BPS) as u64;
+    Shares { settler, prover, seat, committee: y - seat }
+}
+
 /// The accounts fees are paid to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Roles {
@@ -244,6 +254,12 @@ mod tests {
             let s = share(r(10_001) as u16, &q);
             assert_eq!(s.settler + s.prover + s.seat + s.committee, q.total().unwrap());
             assert!(q.proving as u128 * 1_000_000 >= r(8_000_001) as u128 * p.bit as u128);
+            // What was collected is shared whole too, the work first (Lean `split_adds_up`, `split_work_first`, `split_of_total`).
+            assert_eq!(split(r(10_001) as u16, &q, q.total().unwrap()), s);
+            let fee = r(2 * q.total().unwrap() + 1);
+            let s = split(r(10_001) as u16, &q, fee);
+            assert_eq!(s.settler + s.prover + s.seat + s.committee, fee);
+            assert!(fee > q.data + q.proving || s.seat + s.committee == 0);
         }
         assert_eq!(quote(&Prices { byte: u64::MAX, bit: 0, margin: 0 }, &Usage { bytes: 2, bits: 0 }, 0), None);
     }
