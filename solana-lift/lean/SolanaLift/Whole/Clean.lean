@@ -1,4 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
+import Dsig.Tooth
 import SolanaLift.Ran.Lives
 import SolanaLift.Ran.CleanFrames
 import SolanaLift.Ran.CleanReturn
@@ -76,6 +77,26 @@ structure CleanAssumes (d : Deployment E ι M) : Prop where
 
 variable {d : Deployment E ι M}
 
+/-- The runtime history gives a deployment with the actual Solana key, bank
+and logged events. Its last bank still fits the machine and cannot place
+the instructions sysvar under the deployment's control. -/
+theorem CleanAssumes.of_history (built : Clean.build = .ok d.setup.file)
+    (different : d.address ≠ Svm.Pubkey.systemProgram)
+    (aside : ¬ Ran.Ours d.address d.setup.vaults Svm.Pubkey.sysvarInstructions)
+    (log : Ran.History d.setup.file d.setup.asked d.address d.setup.vaults d.history d.setup.now d.bank) :
+    CleanAssumes d ∧ Ran.Fit d.bank ∧ (d.bank Svm.Pubkey.sysvarInstructions).owner ≠ d.address := by
+  have key : Ran.dgK d.address ≠ Dg.zero :=
+    fun eq => different (Ran.dgK_inj (eq.trans Ran.dgK_zero.symm))
+  have free : d.setup.Apart (Ran.dgK Svm.Pubkey.sysvarInstructions) :=
+    Classical.byContradiction (fun taken => aside taken)
+  have valid : CleanAssumes d := ⟨built, key, free, log⟩
+  exact ⟨valid, (Ran.clean_life_of_history built different aside log).2⟩
+
+/-- Substituting the system program for the deployed vault falsifies the history premises. -/
+#tooth clean_not_system : d.address = Svm.Pubkey.systemProgram → ¬ CleanAssumes d := by
+  intro wrong h
+  exact h.program_ ((congrArg Ran.dgK wrong).trans Ran.dgK_zero)
+
 theorem CleanAssumes.life (a : CleanAssumes d) : d.setup.CleanLife :=
   ⟨a.emitted, (Ran.clean_life_of_history a.emitted
     (fun e => a.program_ ((congrArg Ran.dgK e).trans Ran.dgK_zero)) (fun h => h a.instructions) a.happened).1⟩
@@ -100,6 +121,6 @@ theorem CleanAssumes.no_replay (a : CleanAssumes d)
     Clean.wordsAt (newer.before y) 168 ≠ Clean.wordsAt (older.before x) 168 :=
   Clean.no_adjacent_replay a.life.life adj first second
 
-#assert_std_axioms CleanAssumes.life solana_squared_clean_history CleanAssumes.no_replay
+#assert_std_axioms CleanAssumes.of_history clean_not_system CleanAssumes.life solana_squared_clean_history CleanAssumes.no_replay
 
 end SolanaLift.SolanaSquared.Whole
