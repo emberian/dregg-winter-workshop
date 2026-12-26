@@ -5384,6 +5384,13 @@ impl SemVmProgram {
         self.assemble_in(exec, self.shape_of(room, true, false, false))
     }
 
+    /// Assemble the witness and release all the execution buffers before committing the table.
+    #[cfg(feature = "full")]
+    pub(crate) fn assemble_owned_with_room(&self, exec: SemExecution, room: &SemTileCounts) -> Result<(SemVmStatement, SemPlainTable), SemVmError> {
+        let table = self.assemble_with_room(&exec, room)?;
+        Ok((exec.statement, table))
+    }
+
     /// The shape of the tables [`Self::assemble_with_room`] makes in `room`.
     #[cfg(feature = "full")]
     pub(crate) fn shape_in_room(&self, room: &SemTileCounts) -> SemTraceShape {

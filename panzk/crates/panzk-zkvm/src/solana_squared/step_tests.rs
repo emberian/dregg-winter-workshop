@@ -41,6 +41,18 @@ fn ledger() -> Ledger {
 
 const INST: Root = [11, 22, 33, 44];
 
+#[test]
+fn opening_length_includes_the_sibling_count() {
+    let l = ledger();
+    for key in [r(1), r(99)] {
+        let opening = l.open(&key);
+        let bytes = opening.to_bytes();
+        assert_eq!(opening.byte_len(), bytes.len());
+        assert_eq!(bytes.len(), settle::Opening::BYTES);
+        assert_eq!(settle::Opening::from_bytes(&bytes), Some(opening));
+    }
+}
+
 fn signed(b: &Batch, owner: u8, salt: Root, exits: &[Crossing], legs: &[(Root, Root, Moves)], i: usize) -> StepLeg {
     let tx = tx_of(&salt, exits, legs.iter().map(|g| g.0));
     let (key, commitment, moves) = legs[i];

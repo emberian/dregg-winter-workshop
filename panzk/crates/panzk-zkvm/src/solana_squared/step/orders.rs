@@ -151,7 +151,7 @@ pub fn room() -> &'static SemTileCounts {
 }
 
 fn full() -> Result<SemExecution, StepError> {
-    let (keys, inst, key) = (Keys::new([7; 32]), [1; 4], [2, 0, 0, 0]);
+    let (keys, inst, key) = (Keys::sizing(), [1; 4], [2, 0, 0, 0]);
     let order = Order { market: [3, 0, 0, 0], asset: 1, sell: false, amount: 1, least: 1, fee: 0, last: 0 };
     let filled = |nonce| {
         let signature = keys.sign(nonce, &order.said(&inst, &key, nonce))?;

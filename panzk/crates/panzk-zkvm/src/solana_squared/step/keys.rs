@@ -161,6 +161,12 @@ pub(super) fn digit(m: &Root, j: usize) -> u64 {
 }
 
 impl Keys {
+    /// The fixed synthetic tree used to size batches and orders.
+    pub(super) fn sizing() -> &'static Self {
+        static KEYS: std::sync::OnceLock<Keys> = std::sync::OnceLock::new();
+        KEYS.get_or_init(|| Self::new([7; 32]))
+    }
+
     /// Those of an account that is made.
     pub fn new(seed: [u8; 32]) -> Self {
         Self::of_generation(seed, 0, 0)

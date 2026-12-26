@@ -11,6 +11,8 @@
 //!
 //! Such a proof hides nothing: an L1 vault's batches are public, and whoever settles one publishes what it did.
 
+use std::sync::OnceLock;
+
 use dsig_solana_wire::ledger_run::Crossing;
 use dsig_binfield::transcript::{ChainEvent, with_chain_tap};
 use dsig_binfield::{BinExt192, BinTarget, ChallengeField};
@@ -153,10 +155,25 @@ impl Programs {
     }
 }
 
+/// Only named rooms have a cache slot. Serialize their first measurements so two full
+/// sizing runs do not overlap. Warm lookups only copy the counts.
+pub(super) fn room_counts<R: PartialEq, const N: usize>(
+    room: &R, rooms: &[(&str, R); N], cache: &[OnceLock<Result<SemTileCounts, StepError>>; N], measure: impl FnOnce() -> Result<SemTileCounts, StepError>,
+) -> Result<SemTileCounts, StepError> {
+    static MEASURING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let Some(i) = rooms.iter().position(|(_, r)| r == room) else {
+        return measure();
+    };
+    cache[i].get_or_init(|| {
+        let _guard = MEASURING.lock().unwrap_or_else(|e| e.into_inner());
+        measure()
+    }).clone()
+}
+
 impl Room {
     /// A batch that fills it.
     pub fn full(&self) -> Result<Batch, StepError> {
-        let keys = Keys::new([7; 32]);
+        let keys = Keys::sizing();
         // One transaction has the legs the others leave, each of its own account.
         let most = (self.legs + 1).checked_sub(self.transactions).filter(|n| *n > 0).ok_or(StepError::Shape("a transaction without a leg"))?;
         let who = |i: usize| -> Root { [i as u64 + 1, 0, 0, 0] };
@@ -219,7 +236,8 @@ impl Room {
 
     /// The counts of every proof in this room.
     pub fn counts(&self) -> Result<SemTileCounts, StepError> {
-        Ok(SemTileCounts::of(&self.full()?.run()?))
+        static COUNTS: [OnceLock<Result<SemTileCounts, StepError>>; ROOMS.len()] = [const { OnceLock::new() }; ROOMS.len()];
+        room_counts(self, &ROOMS, &COUNTS, || Ok(SemTileCounts::of(&self.full()?.run()?)))
     }
 
     /// What `ssq-l1-emit` reads of the room: the shape of a proof in it, `(name, text)`. The programs are of the coprocessors and the
@@ -253,19 +271,19 @@ impl Batch {
 
 /// The files `ssq-l1-emit` reads of the form of the runs of `program` in `room`, from one of them.
 pub(super) fn shape_files_of_run(program: &'static SemVmProgram, exec: SemExecution, room: &SemTileCounts) -> Result<Vec<(&'static str, String)>, StepError> {
-    let table = program.assemble_with_room(&exec, room)?;
+    let (statement, table) = program.assemble_owned_with_room(exec, room)?;
     let policy = super::fold::policy().over::<BinExt192>();
-    let proof = program.prove(SemProveInput::PlainTable { statement: &exec.statement, table }, &SemProveOptions::new(policy, [0; 32]))?;
-    Ok(shape_files_of(&TransparentChild { program, statement: exec.statement, policy, proof })?)
+    let proof = program.prove(SemProveInput::PlainTable { statement: &statement, table }, &SemProveOptions::new(policy, [0; 32]))?;
+    Ok(shape_files_of(&TransparentChild { program, statement, policy, proof })?)
 }
 
 impl L1Proof {
     /// Prove the run `exec` of `program` in a room of the counts `room`.
     pub fn of(program: &'static SemVmProgram, exec: SemExecution, opening: Opening1, room: &SemTileCounts, entropy: [u8; 32]) -> Result<Self, SemVmError> {
-        let table = program.assemble_with_room(&exec, room)?;
+        let (statement, table) = program.assemble_owned_with_room(exec, room)?;
         let options = SemProveOptions::new(opening.policy().over::<BinExt192>(), entropy);
-        let proof = program.prove(SemProveInput::PlainTable { statement: &exec.statement, table }, &options)?;
-        Ok(L1Proof { program, statement: exec.statement, proof, opening })
+        let proof = program.prove(SemProveInput::PlainTable { statement: &statement, table }, &options)?;
+        Ok(L1Proof { program, statement, proof, opening })
     }
 
     /// The receiver's policy.

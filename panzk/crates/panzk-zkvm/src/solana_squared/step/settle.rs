@@ -152,10 +152,10 @@ impl Opening {
     }
 
     pub fn byte_len(&self) -> usize {
-        32 * (self.siblings.len() + 2) + 40
+        4 + 32 * (self.siblings.len() + 2) + 40
     }
 
-    /// Canonical wire encoding of an account opening (`32 * (DEPTH + 2) + 40` bytes).
+    /// Canonical wire encoding of an account opening ([`Self::BYTES`] bytes).
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.byte_len());
         out.extend((self.siblings.len() as u32).to_le_bytes());

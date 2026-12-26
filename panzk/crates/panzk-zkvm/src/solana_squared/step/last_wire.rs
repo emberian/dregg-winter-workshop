@@ -235,9 +235,9 @@ impl Permutations {
 impl LastWireProof {
     /// Prove the run `exec` of `program` in a room of the counts `room`.
     pub fn of(program: &'static SemVmProgram, exec: SemExecution, opening: LastOpening, room: &SemTileCounts, entropy: [u8; 32]) -> Result<Self, SemVmError> {
-        let table = program.assemble_with_room(&exec, room)?;
-        let proof = program.prove(SemProveInput::PlainTable { statement: &exec.statement, table }, &SemProveOptions::new(opening.policy(), entropy))?;
-        Ok(Self { program, statement: exec.statement, proof, opening })
+        let (statement, table) = program.assemble_owned_with_room(exec, room)?;
+        let proof = program.prove(SemProveInput::PlainTable { statement: &statement, table }, &SemProveOptions::new(opening.policy(), entropy))?;
+        Ok(Self { program, statement, proof, opening })
     }
 
     /// The native verifier's check of the proof.

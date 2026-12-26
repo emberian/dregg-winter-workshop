@@ -111,6 +111,48 @@ fn without_grinding(mut key: Vec<u64>) -> Vec<u64> {
     key
 }
 
+#[test]
+fn room_counts_match_full_runs_and_are_independent() {
+    for room in [ROOMS[0].1, ROOMS[3].1, Room { ticks: 2, ..ROOMS[0].1 }] {
+        let want = SemTileCounts::of(&room.full().unwrap().run().unwrap());
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    let mut got = room.counts().unwrap();
+                    assert_eq!(got, want);
+                    got.activations.clear();
+                    assert_eq!(room.counts().unwrap(), want);
+                });
+            }
+        });
+    }
+}
+
+#[test]
+fn consuming_a_run_preserves_the_proof_and_transcript() {
+    use super::super::last_wire::{LastOpening, LastWireProof};
+    let program = step_book();
+    let exec = batch(1).run().unwrap();
+    let room = ROOMS[0].1.counts().unwrap();
+    let entropy = [41; 32];
+    let reference = |policy: SemBinPcsPolicy<BinExt192>| {
+        let table = program.assemble_with_room(&exec, &room).unwrap();
+        program.prove(SemProveInput::PlainTable { statement: &exec.statement, table }, &SemProveOptions::new(policy, entropy)).unwrap()
+    };
+
+    let l1 = L1Proof::of(program, exec.clone(), Opening1::EVERYDAY, &room, entropy).unwrap();
+    let old = L1Proof { proof: reference(l1.policy()), ..l1.clone() };
+    assert_eq!(old.proof.to_bytes(), l1.proof.to_bytes());
+    assert_eq!(old.words().unwrap(), l1.words().unwrap());
+
+    let child = LastWireProof::of(program, exec.clone(), LastOpening::ROOM, &room, entropy).unwrap();
+    let old = LastWireProof { proof: reference(child.opening.policy()), ..child.clone() };
+    assert_eq!(old.proof.to_bytes(), child.proof.to_bytes());
+    let (a, b) = (old.transcript().unwrap(), child.transcript().unwrap());
+    assert_eq!(a.absorbed, b.absorbed);
+    assert_eq!(a.squeezed, b.squeezed);
+}
+
 /// The shapes the emitter reads are the rooms'.
 #[test]
 fn the_shapes_are_the_rooms() {

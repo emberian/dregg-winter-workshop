@@ -612,7 +612,7 @@ impl Room {
         }
         let of_several: Vec<bool> = [(true, self.several), (false, self.legs), (true, self.agreed), (false, self.signed)].iter().flat_map(|(s, n)| vec![*s; *n]).collect();
         let holder = |i: usize| -> Root { [1 << 24 | i as u64, 0, 0, 0] };
-        let (keys, next, threshold) = (Keys::new([7; 32]), [5; 4], self.signers as u64);
+        let (keys, next, threshold) = (Keys::sizing(), [5; 4], self.signers as u64);
         let list = KeyList::new(&[next]).expect("a list of one key");
         for (i, several) in of_several.iter().enumerate() {
             let vk = if *several { key_of_several(threshold, &vec![keys.vk(); self.members]).ok_or(StepError::Shape("a key of several"))? } else { keys.vk() };
@@ -693,7 +693,8 @@ impl Room {
 
     /// The counts of every proof in this room.
     pub fn counts(&self) -> Result<SemTileCounts, StepError> {
-        Ok(SemTileCounts::of(&self.full()?.run()?))
+        static COUNTS: [OnceLock<Result<SemTileCounts, StepError>>; ROOMS.len()] = [const { OnceLock::new() }; ROOMS.len()];
+        super::l1::room_counts(self, &ROOMS, &COUNTS, || Ok(SemTileCounts::of(&self.full()?.run()?)))
     }
 
     /// What `ssq-l1-emit` reads of the room ([`super::l1::Room::shape_files`]).

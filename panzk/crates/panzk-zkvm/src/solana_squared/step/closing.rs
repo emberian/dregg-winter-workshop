@@ -145,6 +145,11 @@ pub fn closing_book() -> &'static ClosingBook {
     BOOK.get_or_init(|| {
         let program = SemVmProgram::from_lean_state_book_bytes(include_bytes!("../../../artifacts/sem_vm/solana_squared_closing.semstate")).expect("the emitted book loads");
         assert_eq!(program.state_abi(), Some(StateAbi { nargs: 8, nouts: 13 }));
+        assert_eq!(
+            program.regions().len(),
+            room().activations.len(),
+            "stale closing program, refresh the closing book and verifier descriptors"
+        );
         ClosingBook { program }
     })
 }
