@@ -89,12 +89,13 @@ def signature (env : Environment) (mod decl : Name) : IO String := do
       if c.toNat > 127 then throw <| IO.userError s!"Unmapped symbol {c} in {decl}"
     return t
 
-unsafe def extract (mods : Array Name) : IO String := do
-  initSearchPath (← findSysroot)
-  enableInitializersExecution
-  let env ← importModules (mods.map fun m => { module := m }) {} (loadExts := true)
+def modules : Array Name :=
+  targets.foldl (fun mods (_, mod, _) => if mods.contains mod then mods else mods.push mod) #[]
+
+/-- The frontend has already imported the modules and initialized their extensions. -/
+def extract (env : Environment) : IO String := do
   let mut body := "% Generated from .olean files by ExtractTheorems.lean\n"
-  for mod in mods do
+  for mod in modules do
     let src := "panzk/lean/" ++ mod.toString.replace "." "/" ++ ".lean"
     let blob ← IO.Process.run { cmd := "git", args := #["hash-object", "--no-filters", "../" ++ src] }
     body := body ++ s!"% source {src} {blob.trimAscii}\n"
@@ -106,16 +107,24 @@ unsafe def extract (mods : Array Name) : IO String := do
 
 end ZoleanPaper
 
-unsafe def main (args : List String) : IO Unit := do
-  let mut mods := #[]
-  for (_, mod, _) in ZoleanPaper.targets do
-    unless mods.contains mod do mods := mods.push mod
+def main (args : List String) : IO Unit := do
+  let mods := ZoleanPaper.modules
   if args == ["--modules"] then
     for mod in mods do IO.println mod
     return
   let checking := args.head? == some "--check"
   let out := (if checking then args.drop 1 else args).headD ".lake/build/zolean-theorems.tex"
-  let body ← ZoleanPaper.extract mods
+  -- Use the same import list as --modules. The ordinary Lean frontend owns
+  -- extension initialization, including the pretty printer's environment.
+  let imports := String.join (mods.toList.map fun m => s!"import {m}\n")
+  let input := "import ExtractTheorems\n" ++ imports ++
+    "run_cmd do IO.print (← ZoleanPaper.extract (← Lean.getEnv))\n"
+  let r ← IO.Process.output { cmd := "lean", args := #["--stdin"] } (some input)
+  unless r.exitCode == 0 do throw <| IO.userError (r.stdout ++ r.stderr)
+  let body := r.stdout
+  unless body.startsWith "% Generated from .olean files by ExtractTheorems.lean\n" &&
+      body.endsWith "\\end{leanbox}}\n" do
+    throw <| IO.userError s!"Unexpected theorem printer output: {body}"
   if checking then
     unless (← IO.FS.readFile out) == body do throw <| IO.userError s!"Stale theorem boxes in {out}"
   else
