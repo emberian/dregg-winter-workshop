@@ -352,6 +352,7 @@ import PanZk.Pool.CoReceiptFillSlabEmit
 import PanZk.Pool.SwapClearSlabEmit
 import PanZk.Pool.SwapClearBest
 import PanZk.Pool.FlowCurve
+import PanZk.Pool.FlowSilentHandover
 import PanZk.Pool.FlowKeeperSettle
 import PanZk.Pool.FlowSelfSettle
 import PanZk.Pool.FlowOrderAdmission
@@ -406,6 +407,7 @@ import PanZk.Zkvm.PrivateL3Svm
 import PanZk.Zkvm.LedgersAtAnyDepth
 import PanZk.Zkvm.BlindSequencing
 import PanZk.Zkvm.SlotEncryption
+import PanZk.Zkvm.PositionFreeL1Envelope
 import PanZk.Zkvm.SequencerEconomics
 import PanZk.Zkvm.SettlingPurse
 import PanZk.Zkvm.SplitRangeProverMarket
