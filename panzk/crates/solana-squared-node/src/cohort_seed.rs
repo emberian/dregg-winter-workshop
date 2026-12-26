@@ -50,7 +50,7 @@ fn setup(keys: &Path, authority: [u8; 32]) -> Result<Setup, String> {
         let setup = Setup {
             authority, notary: SigningKey::from_bytes(&notary).verifying_key().to_bytes(),
             params: hex::encode(params), toprf_key_commit: hex::encode(pin),
-            fact_notary: String::new(), threshold: 0, schedules: vec![],
+            web_notaries: None, fact_notary: String::new(), threshold: 0, schedules: vec![],
         };
         write_private(&tmp.path().join("setup.json"), &serde_json::to_vec(&setup).map_err(error)?)?;
         fs::rename(tmp.path(), &dir).map_err(error)?;

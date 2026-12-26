@@ -274,6 +274,9 @@ fn multi_seat_directory_graduation_and_recovery() {
     let params = committee.public;
     let setup = Setup {
         authority: pk(&auth),
+        web_notaries: Some(directory::WebNotaries {
+            threshold: 2, keys: [pk(&notary), pk(&user(86)), pk(&user(87))].to_vec(),
+        }),
         notary: pk(&notary),
         fact_notary: hex::encode(signing_key(84).verifying_key().encode()),
         threshold: 2,
@@ -378,7 +381,8 @@ fn multi_seat_directory_graduation_and_recovery() {
         name_key: hex::encode(key),
         notary_sig: String::new(),
     };
-    claim.notary_sig = sig(&notary, &claim.message(&scope).unwrap());
+    let msg = claim.message(&scope).unwrap();
+    claim.notary_sig = format!("00{}02{}", sig(&notary, &msg), sig(&user(87), &msg));
     let path = format!("/release/{}", hex::encode(nf));
     let missing = s.call(1, &path, Some(&[0; 3309]), 400);
     assert!(String::from_utf8_lossy(&missing).contains("no such outstanding certified approval"));
@@ -678,6 +682,7 @@ fn vault_node_multipart_registration_and_duplicate_receipt() {
     let auth = load_ed25519_signing_key(cluster.keys_dir.join("authority.key")).unwrap();
     let notary = user(83);
     let setup = Setup {
+        web_notaries: None,
         authority: pk(&auth), notary: pk(&notary), fact_notary: hex::encode(signing_key(84).verifying_key().encode()),
         toprf_key_commit: hex::encode([0; 50]), params: String::new(), threshold: 0, schedules: vec![],
     };

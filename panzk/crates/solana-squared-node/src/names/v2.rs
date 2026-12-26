@@ -35,11 +35,58 @@ pub struct Schedule {
     pub auth_pk: String,
 }
 
+/// Independent authorizations of the same web locator or Mode E claim.
+/// The setup authority signs the ordered roster. Release seats, TOPRF shares
+/// and the ML-DSA origin witness have separate roles and never count as votes.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebNotaries {
+    pub threshold: usize,
+    pub keys: Vec<Hash>,
+}
+
+impl WebNotaries {
+    fn validate(&self) -> Result<(), String> {
+        if !(2..=self.keys.len()).contains(&self.threshold) || self.keys.len() > 128 {
+            return Err("invalid web notary threshold".into());
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for key in &self.keys {
+            if VerifyingKey::from_bytes(key).map_err(err)?.is_weak() || !seen.insert(*key) {
+                return Err("invalid or repeated web notary".into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Hex of (zero-based seat byte, Ed25519 signature) pairs in ascending
+    /// seat order. Every supplied share must verify, including any beyond t.
+    pub fn verify(&self, msg: &Digest, proof: &str) -> Result<(), String> {
+        self.validate()?;
+        if proof.len() % 130 != 0 || !(self.threshold..=self.keys.len()).contains(&(proof.len() / 130)) {
+            return Err("missing web notary quorum".into());
+        }
+        let mut last = None;
+        for vote in hex::decode(proof).map_err(err)?.chunks_exact(65) {
+            let seat = vote[0] as usize;
+            if last.is_some_and(|i| i >= seat) { return Err("unordered web notary votes".into()); }
+            let key = self.keys.get(seat).ok_or("unknown web notary")?;
+            VerifyingKey::from_bytes(key).map_err(err)?.verify_strict(msg, &Signature::from_slice(&vote[1..]).map_err(err)?).map_err(err)?;
+            last = Some(seat);
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Setup {
     pub authority: Hash,
+    /// Locator signer for scoped and global names only.
     pub notary: Hash,
+    /// Omit to disable WebAttested registrations and silent gifts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_notaries: Option<WebNotaries>,
     /// ML-DSA-65 key for origin facts, covered by the signed setup.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub fact_notary: String,
@@ -50,6 +97,10 @@ pub struct Setup {
 }
 
 impl Setup {
+    fn web_quorum(&self) -> Result<&WebNotaries, String> {
+        self.web_notaries.as_ref().ok_or_else(|| "no web notary committee".into())
+    }
+
     pub fn message(&self, scope: &Hash) -> Digest {
         digest50_framed(b"solana-squared.directory-setup/v2", &[scope, &serde_json::to_vec(self).unwrap()])
     }
@@ -174,7 +225,7 @@ impl Approval {
     }
 
     pub fn verifier(&self, scope: &Hash, setup: &Setup) -> Result<NotaryFactVerifier, String> {
-        signed(&setup.notary, &self.message(scope)?, &self.notary_sig)?;
+        setup.web_quorum()?.verify(&self.message(scope)?, &self.notary_sig)?;
         NotaryFactVerifier::new(hex::decode(&setup.fact_notary).map_err(err)?).map_err(err)
     }
 }
@@ -252,8 +303,9 @@ fn registration(scope: &Hash, raw: &[u8], claim: Option<&Hash>) -> Result<od::Re
     })
 }
 
-/// The setup notary independently verifies the locator and the derived
-/// mode and key before signing this statement for an initial registration.
+/// Each web notary verifies the locator and the derived mode and key
+/// before signing a registration or replacement. For other modes the
+/// setup locator signer signs only the initial registration.
 pub fn locator_message(scope: &Hash, top: &Digest, raw: &[u8]) -> Result<Digest, String> {
     Ok(registration(scope, raw, None)?.statement(&home(scope), top))
 }
@@ -421,8 +473,14 @@ impl State {
             if h.mode_tag != 3 || h.name_key != bytes(&c.name_key)? || h.owner_principal_commit != c.principal || h.record_seq != 1 {
                 return Err("not the approved name and owner".into());
             }
-        } else if h.record_seq == 1 {
-            signed(&setup.notary, &r.statement(&home(scope), &top), attest.ok_or("missing locator authorization")?)?;
+        } else if h.record_seq == 1 || r.mode == od::Mode::WebAttested {
+            let msg = r.statement(&home(scope), &top);
+            let proof = attest.ok_or("missing locator authorization")?;
+            if r.mode == od::Mode::WebAttested {
+                setup.web_quorum()?.verify(&msg, proof)?;
+            } else {
+                signed(&setup.notary, &msg, proof)?;
+            }
         }
         let judge = Checked { home: home(scope), top, registration: r.clone(), payload };
         if forced {
@@ -466,7 +524,9 @@ impl State {
             Op::Configure { setup, signature } => {
                 if self.setup.is_some() || &setup.authority != authority { return Err("wrong directory authority or repeated setup".into()); }
                 signed(authority, &setup.message(scope), &signature)?;
+                if let Some(web) = &setup.web_notaries { web.validate()?; }
                 if !setup.schedules.is_empty() {
+                    setup.web_quorum()?;
                     NotaryFactVerifier::new(hex::decode(&setup.fact_notary).map_err(err)?).map_err(err)?;
                 }
                 let epoch = setup.committee()?.map_or(0, |p| p.epoch());

@@ -54,6 +54,7 @@ fn cluster(dir: &Path, committee: Option<&ToprfPublicParams>, schedules: Vec<Sch
     let auth = load_ed25519_signing_key(dir.join("net/keys/authority.key")).unwrap();
     let notary = SigningKey::from_bytes(&[83; 32]);
     let setup = Setup {
+        web_notaries: Some(names::v2::WebNotaries { threshold: 2, keys: [83, 86, 87].map(|i| pk(&SigningKey::from_bytes(&[i; 32]))).to_vec() }),
         authority: pk(&auth), notary: pk(&notary), fact_notary: hex::encode(signing_key(84).verifying_key().encode()), threshold: schedules.len(), schedules,
         toprf_key_commit: hex::encode(committee.map_or([0; 50], |p| *p.key_commit())),
         params: committee.map_or_else(String::new, |p| hex::encode(p.to_bytes())),
@@ -77,6 +78,48 @@ fn register(scope: &Hash, owner: &Owner, notary: &SigningKey, key: Digest, slots
 fn signed_update(scope: &Hash, signer: &Owner, raw: &[u8]) -> Op {
     let msg = names::v2::update(scope, raw).unwrap().digest(&names::v2::home(scope));
     Op::Register { record: hex::encode(raw), signature: owner_sig(signer, &msg, od::UPDATE_CONTEXT), attestation: None }
+}
+
+fn web_votes(msg: &Digest) -> String {
+    [("00", 83), ("02", 87)].map(|(seat, seed)| format!("{seat}{}", sig(&SigningKey::from_bytes(&[seed; 32]), msg))).concat()
+}
+
+#[test]
+fn web_locator_requires_distinct_notaries_on_the_same_statement() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = ToprfCommitteeSetup::deal_deterministic(17, 1, 1, &[31; 32]).unwrap();
+    let (mut t, scope, notary) = cluster(dir.path(), Some(&c.public), vec![]);
+    let owner = principal(7);
+    let record = LivingPrincipalRecord { record_seq: 1, principal_pin: owner_pin(&owner), edge_label: None, slots: vec![] };
+    let key = [17; 50];
+    let raw = pack(&scope, 3, key, &[6; 32], &record);
+    let msg = names::v2::locator_message(&scope, c.public.key_commit(), &raw).unwrap();
+    let votes = web_votes(&msg);
+    let op = |proof| Op::Register { record: hex::encode(&raw),
+        signature: owner_sig(&owner, &registration_message(&scope, &raw, None), names::v2::OWNER_CONTEXT),
+        attestation: Some(proof) };
+    let mut web = t.state.names.v2.setup.as_ref().unwrap().web_notaries.clone().unwrap();
+    for bad in [sig(&notary, &msg), votes[..130].to_owned(), votes[..130].repeat(2),
+                format!("{}03{}", &votes[..130], &votes[132..]), web_votes(&[0; 50])] {
+        assert!(t.batch(&[], vec![item(op(bad))], &[]).results[0].is_err());
+        assert!(t.state.names.v2.machine.entry(&key).is_none());
+    }
+    web.threshold = 1;
+    assert!(web.verify(&msg, &votes).is_err());
+    web.threshold = 2;
+    web.keys[1] = web.keys[0];
+    assert!(web.verify(&msg, &votes).is_err());
+    one(&mut t, op(votes));
+    let restored = DeskState::from_bytes(&t.member, &t.state.to_bytes()).unwrap();
+    assert_eq!(restored.names.v2.machine.entry(&key).unwrap().mode, od::Mode::WebAttested);
+    let replacement = LivingPrincipalRecord { record_seq: 2, principal_pin: owner_pin(&principal(8)), ..record };
+    let raw = pack(&scope, 3, key, &[6; 32], &replacement);
+    let mut rotate = signed_update(&scope, &owner, &raw);
+    assert!(t.batch(&[], vec![item(rotate.clone())], &[]).results[0].is_err());
+    let Op::Register { attestation, .. } = &mut rotate else { unreachable!() };
+    *attestation = Some(web_votes(&names::v2::locator_message(&scope, c.public.key_commit(), &raw).unwrap()));
+    one(&mut t, rotate);
+    assert_eq!(t.state.names.v2.machine.entry(&key).unwrap().owner_pin, replacement.principal_pin);
 }
 
 #[test]
@@ -354,7 +397,11 @@ fn approved_slot_releases_once_and_graduation_is_atomic() {
         fact: req.zk_witness.notary_fact_digest, proof: hex::encode(&req.zk_witness.proof_bytes),
         name_key: hex::encode(key), notary_sig: String::new(),
     };
-    claim.notary_sig = sig(&notary, &claim.message(&scope).unwrap());
+    let msg = claim.message(&scope).unwrap();
+    claim.notary_sig = sig(&notary, &msg);
+    assert!(t.batch(&[], vec![item(Op::Approve { claim: claim.clone() })], &[]).results[0].is_err());
+    assert!(!t.state.names.v2.approvals.contains_key(&nf));
+    claim.notary_sig = web_votes(&msg);
     let local = Local::new(dir.path(), Some(seat));
     let path = format!("release/{}", hex::encode(nf));
     assert!(local.serve(&t.state.names.v2_metadata(true).unwrap(), &path, &[]).is_err());
