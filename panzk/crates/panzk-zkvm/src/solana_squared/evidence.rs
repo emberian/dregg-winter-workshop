@@ -316,6 +316,8 @@ pub enum VkDesc {
     Step(Digest),
     PqWallet(Keyset),
     GuardedWallet(Policy),
+    /// The immutable ledger key derived by the wallet charter.
+    WalletAuthority(Digest),
     /// The wallets' book, by the digest of its sealed key. Who the devices are is in the account's commitment ([`wallet_book`](super::wallet_book)).
     WalletBook(Address),
     House(HouseKey),
@@ -373,6 +375,7 @@ impl VkDesc {
             VkDesc::Step(chain) => digest50(b"solana-squared.vk.step/v1", &[chain]),
             VkDesc::PqWallet(keyset) => keyset.digest(),
             VkDesc::GuardedWallet(policy) => policy.digest(),
+            VkDesc::WalletAuthority(key) => *key,
             VkDesc::WalletBook(key) => step::wide(&dsig_solana_wire::claim_run::book_vk(key)),
             VkDesc::House(key) => key.digest(),
             VkDesc::PayWord(channel) => channel.digest(),
@@ -412,6 +415,7 @@ impl VkDesc {
             | VkDesc::Step(_)
             | VkDesc::PqWallet(_)
             | VkDesc::GuardedWallet(_)
+            | VkDesc::WalletAuthority(_)
             | VkDesc::WalletBook(_)
             | VkDesc::House(_)
             | VkDesc::PayWord(_)
@@ -519,6 +523,9 @@ pub enum Proof {
     PqStripped { desc: VkDesc, approval: StrippedApproval },
     /// A move of a wallet of devices and guardians.
     GuardedWallet(Box<WalletLeg>),
+    /// Encoded state opening, approvals and turn. The receiver supplies
+    /// the verifier, never the party presenting this evidence.
+    WalletAuthority(Vec<u8>),
     /// The same of a wallet under the wallets' book. The receiver makes the step that a proof of the book would be of.
     WalletBook(Box<WalletLeg>),
     /// Calls of a house, or posts on its board, in a step ledger.
@@ -1499,6 +1506,9 @@ fn images_of(named: impl Iterator<Item = Address>, before: &[AccountInfoSnapshot
 /// What a receiver knows: the instances it may meet, and the circuits admitted for programs.
 #[derive(Default)]
 pub struct World {
+    /// wallet-authority depends on this engine. Register its checker at
+    /// the node boundary, failing closed in receivers without that crate.
+    pub wallet_authority: Option<fn(&Verifier<'_>, &Root, &Digest, &LegStatement, &[u8]) -> Result<(), String>>,
     /// The signed sum verified against this batch's admitted orders, scoped like the stake tables.
     pub flow: Option<Arc<super::shielded_amm::OpenedFlow>>,
     pub chains: BTreeMap<Digest, Chain>,
@@ -2038,6 +2048,10 @@ impl Backend<Proof> for Verifier<'_> {
             Proof::Partition(p) if self.name(&p.key.digest()) == *vk => self.step_ledger().and_then(|of| p.verify(&of.instance(), st, &self.world.seen, of.profile)),
             Proof::Dispatch(p) if self.name(&p.key.digest()) == *vk => self.step_ledger().and_then(|of| p.verify(&of.instance(), st, of.profile)),
             Proof::PayWord(p) if self.name(&p.channel.digest()) == *vk => p.check(&|d| self.name(d), st, &self.usage(vk, st)),
+            Proof::WalletAuthority(bytes) => self.step_ledger().and_then(|of| {
+                let verify = self.world.wallet_authority.ok_or("no native wallet verifier")?;
+                verify(self, &of.instance(), vk, st, bytes)
+            }),
             Proof::GuardedWallet(p) if self.name(&p.policy.digest()) == *vk => {
                 p.check(&self.world.devices, &|d| self.name(d), st, &self.usage(vk, st)).and_then(|c| self.leave(c))
             }
