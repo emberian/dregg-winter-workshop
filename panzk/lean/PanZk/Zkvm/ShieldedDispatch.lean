@@ -578,10 +578,50 @@ theorem Offered.column_witness (o : Offered a P n m plants) (p : Nat) (hp : p < 
   · rw [sumW_first o.room fun i _ out => show r i k = 0#64 from dite_eq_right (Nat.not_lt.mpr out)]
     rfl
 
+/-- Fill each accumulator from the preceding providers' plan openings.
+The remaining words of the row come from the holder. Beyond the last active
+provider the accumulator stays fixed, even when the circuit has spare rows. -/
+noncomputable def Offered.rows (o : Offered a P n m plants) (p : Nat)
+    (aux : Nat → Nat → Word) (i k : Nat) : Word :=
+  if k < 11 * a.shape.seals then
+    sumW (min i n) fun j => if hj : j < n then (o.cert j hj).r p k else 0#64
+  else aux i k
+
+/-- Read the accumulator at the last row boundary. -/
+noncomputable def Offered.answer (o : Offered a P n m plants) (p : Nat)
+    (aux : Nat → Nat → Word) : List Word :=
+  (List.range (11 * a.shape.seals)).map (o.rows p aux m)
+
+theorem Offered.answer_at (o : Offered a P n m plants) (p : Nat)
+    (aux : Nat → Nat → Word) (k : Nat) (hk : k < 11 * a.shape.seals) :
+    (o.answer p aux).getD k 0#64 = o.column p k := by
+  simp only [answer, List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_range hk,
+    Option.map_some, Option.getD_some, rows, ite_eq_left hk, Nat.min_eq_right o.room, column]
+
+/-- Local mask, digest and gate checks suffice. In particular the holder
+does not have to supply a global sum proof or a claimed total. -/
+theorem Offered.takes_column (o : Offered a P n m plants) (p : Nat) (aux : Nat → Nat → Word)
+    (pub : ∀ i < m, ((sumWords a.shape.seals).used.idx :: (sumWords a.shape.seals).digests.indices).map
+      (o.rows p aux i) = ones (decide (i < n)) :: (if i < n then ofPiece a.shape.seals (o.sent i).pieces p
+        else List.replicate (7 * a.shape.seals) 0#64))
+    (checks : ∀ i < m, providerChecks a.shape.seals (o.rows p aux) i = true) :
+    Takes a n m o.sent p (o.answer p aux) ∧
+      ∀ k < 11 * a.shape.seals, (o.answer p aux).getD k 0#64 = o.column p k := by
+  refine ⟨takes_of_provider_rows a n m o.sent p (o.rows p aux) ?_ pub checks, o.answer_at p aux⟩
+  intro k hk
+  simp [rows, hk, sumW]
+
+/-- A changed word of the honest column cannot be produced by altering the
+auxiliary trace, even if the holder controls every non-accumulator word. -/
+#tooth tooth_wrong_column : ∀ (o : Offered a P n m plants) (p k : Nat), k < 11 * a.shape.seals →
+    ∀ z : List Word, z.getD k 0#64 ≠ o.column p k → ¬ ∃ aux, o.answer p aux = z := by
+  rintro o p k hk z changed ⟨aux, rfl⟩
+  exact changed (o.answer_at p aux k hk)
+
 /-- A threshold of honest holders can clear a dispatched solution when a feasible
 comparison plan attains the certified bounds. We derive both receiver checks.
 Each working holder supplies a satisfying sum proof for its own pieces. -/
-theorem any_t_custodians_clear (C : Committee) {who : List Nat} (nd : who.Nodup)
+theorem clear_from_sum_answers (C : Committee) {who : List Nat} (nd : who.Nodup)
     (enough : C.t ≤ who.length) (members : ∀ j ∈ who, j < C.N)
     (o : Offered a C.pieces.length n m plants)
     {v : Nat → Plant} {q b : Nat → Nat → Nat}
@@ -682,6 +722,36 @@ theorem any_t_custodians_clear (C : Committee) {who : List Nat} (nd : who.Nodup)
   · intro p hp
     obtain ⟨j, hj, hold, answer⟩ := (spec p hp).1
     exact ⟨j, hj, members j hj, hold, answer, (spec p hp).2.1⟩
+
+/-- A threshold of working holders suffices. For pieces they hold they
+return the auxiliary words for each provider. Check these against the
+plan prefixes, masks and digests. The selected answers give the full
+clearing, including demand and tolerance, when a feasible comparison
+plan attains the certified bounds. -/
+theorem any_t_custodians_clear (C : Committee) {who : List Nat} (nd : who.Nodup)
+    (enough : C.t ≤ who.length) (members : ∀ j ∈ who, j < C.N)
+    (o : Offered a C.pieces.length n m plants)
+    {v : Nat → Plant} {q b : Nat → Nat → Nat}
+    (rep : ∀ i (hi : i < n), (o.cert i hi).v = v i ∧ (o.cert i hi).q = q i)
+    (done : Dispatched a.shape a.demand a.prices a.epsilon n v q)
+    (serves : Serves a.shape n v b a.demand)
+    (tight : ∀ i (hi : i < n), Legal a.shape (v i) (b i) ∧
+      regret a.shape (v i) a.prices (o.cert i hi).low (b i) = 0)
+    {replies : Nat → Nat → Option (Nat → Nat → Word)}
+    (work : ∀ j ∈ who, ∀ p, C.Holds j p → ∃ aux, replies j p = some aux ∧
+      (∀ i < m, ((sumWords a.shape.seals).used.idx :: (sumWords a.shape.seals).digests.indices).map
+        (o.rows p aux i) = ones (decide (i < n)) :: (if i < n then ofPiece a.shape.seals (o.sent i).pieces p
+          else List.replicate (7 * a.shape.seals) 0#64)) ∧
+      ∀ i < m, providerChecks a.shape.seals (o.rows p aux) i = true) :
+    ∃ A : Accepted a C.pieces.length n m plants, A.toOffered = o ∧
+      (∀ i < n, A.plant i = v i ∧ A.plan i = q i) ∧
+      ∀ p < C.pieces.length, ∃ j ∈ who, j < C.N ∧ C.Holds j p ∧
+        (replies j p).map (o.answer p) = some (A.total p) ∧ Takes a n m A.sent p (A.total p) := by
+  apply clear_from_sum_answers C nd enough members o rep done serves tight
+    (answers := fun j p => (replies j p).map (o.answer p))
+  intro j hj p held
+  obtain ⟨aux, reply, pub, checks⟩ := work j hj p held
+  exact ⟨o.answer p aux, by rw [reply]; rfl, o.takes_column p aux pub checks⟩
 
 /-- The same optimal dispatch admits a loose Bellman table. The semantic
 optimality alone therefore does not force the receiver's slack check. -/
@@ -967,7 +1037,8 @@ theorem no_more_plants_than_enrolled {C : Cell} {s : State} (h : Runs C (.asked 
   rw [← same]
   exact sybil_bound_by_enrolled_humans C.policy issuer enrolled C.scope acts .empty s.book (by rw [who]; exact hl)
 
-#assert_std_axioms takes_of_provider_rows ProviderExample.tooth_active_sum Offered.column_witness Accepted.dispatch_and_openings Accepted.issues accepted_dispatch clear_at_agreed_totals any_t_custodians_clear tooth_swapped_key tooth_redirected_payment tooth_tolerance_is_checked tooth_loose_table Step.sound escrow_is_credits credit_is_paid cell_has_an_exit one_plant_a_credential
+#assert_std_axioms takes_of_provider_rows ProviderExample.tooth_active_sum Offered.column_witness Accepted.dispatch_and_openings Accepted.issues accepted_dispatch clear_at_agreed_totals clear_from_sum_answers
+  Offered.answer_at Offered.takes_column tooth_wrong_column any_t_custodians_clear tooth_swapped_key tooth_redirected_payment tooth_tolerance_is_checked tooth_loose_table Step.sound escrow_is_credits credit_is_paid cell_has_an_exit one_plant_a_credential
   no_more_plants_than_enrolled
 
 end PanZk.Zkvm.SolanaSquared.ShieldedDispatch
