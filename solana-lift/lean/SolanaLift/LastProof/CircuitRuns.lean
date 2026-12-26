@@ -111,6 +111,62 @@ private theorem accepted (size : p.k = C.k) (cols : p.cols = colsOf C)
 
 attribute [local irreducible] runV mainSteps
 
+/-- Evaluate the cut markers and query functions using the verified
+reverse-accumulator implementation of the emitter. -/
+private theorem single_fast (p : Plan) (cap : ByteArray) :
+    OneCall p cap =
+      ((CutTrace.build p cap).cuts.isEmpty &&
+        ((CutTrace.Fast.mainG p (circuitName p cap) rootTable.size).run
+          { marks := false, partsAt := fParts p }).1.1.all codeChecked &&
+        [roundF (p.nch + 1), roundF 5, shiftF].all codeChecked) := by
+  have h := CutTrace.same_mainG p (circuitName p cap) rootTable.size { marks := false, partsAt := fParts p }
+  rw [show CutTrace.rev { marks := false, partsAt := fParts p } = { marks := false, partsAt := fParts p } by rfl] at h
+  have first := congrArg (fun r => r.1.1) h
+  unfold OneCall
+  rw [CutTrace.build_eq]
+  unfold built
+  rw [← first]
+
+/-- Updating the column rows leaves the code in a single call. The column
+case checks the emitted functions with the row indices still symbolic. -/
+theorem single_columns (base : p ∈ [plan6, plan7, plan8]) (cols : Option (Nat × Nat)) (cap : ByteArray) :
+    OneCall { p with cols } cap = true ∧ Front.Layout { p with cols } := by
+  cases cols with
+  | none =>
+    have unchanged : { p with cols := none } = p := by
+      simp only [List.mem_cons, List.mem_nil_iff, or_false] at base
+      rcases base with rfl | rfl | rfl <;> rfl
+    rw [unchanged]
+    exact ⟨plans_one cap p base, Sections.single_layout p base⟩
+  | some pair =>
+    obtain ⟨left, right⟩ := pair
+    simp only [List.mem_cons, List.mem_nil_iff, or_false] at base
+    have layout : Front.Layout { p with cols := some (0, 0) } := by
+      rcases base with rfl | rfl | rfl <;> unfold Front.Layout <;> decide +kernel
+    refine ⟨?_, layout⟩
+    rw [single_fast]
+    rcases base with rfl | rfl | rfl <;> kernel_rfl
+
+/-- One call with the plan selected by circuit size and updated to the
+actual column rows as in the emitter's `planOf`. -/
+theorem one_call_with_columns {q : Plan} (base : q ∈ [plan6, plan7, plan8])
+    (size : q.k = C.k) (selected : p = { q with cols := colsOf C })
+    {out : Assembled} (ha : assemble (verifier p (Cap.capBytes p C H)).functions
+      (verifier p (Cap.capBytes p C H)).data = .ok out)
+    {vm v : VmState} {s : St} (R : VRel vm s) (hro : vm.mem.rodata.data = out.image.rodata)
+    (hpc : vm.pc = 0) (hfr : vm.frames = #[])
+    (hfp1 : 0x200000000 ≤ (vm.getReg fp).toNat) (hfp2 : (vm.getReg fp).toNat ≤ 0x200000000 + 4096 * 64)
+    {k : Nat} (run : runFuel out.prog (Refine.asmHandler (.ofProgram out.prog)) k vm = .halt .ok v)
+    (opening : Front.Opened p (circuitName p (Cap.capBytes p C H)) s.mem.byte T)
+    (ok : (runV (envOf p (Cap.capBytes p C H) false) s.mem.byte (mainSteps p (Cap.capBytes p C H) false)
+      (initV s.mem.byte)).ok) : Accepted p C H s.mem.byte T := by
+  subst p
+  obtain ⟨check, layout⟩ := single_columns base (colsOf C)
+    (Cap.capBytes { q with cols := colsOf C } C H)
+  obtain ⟨image, facts⟩ := verifier_accepts _ _ check ha R hro hpc hfr hfp1 hfp2 run ok
+  exact accepted (p := { q with cols := colsOf C }) size rfl (cap_depth (p := q) size (.inl base)) image
+    (Sections.accepts _ layout _ _ T opening facts)
+
 /-- The image run in one call uses this circuit's committed fixed words. -/
 theorem one_call_accepts (hp : p ∈ [plan6, plan7, plan8])
     (size : p.k = C.k) (cols : p.cols = colsOf C)
@@ -144,18 +200,35 @@ theorem recorded_accepts (size : p.k = C.k) (cols : p.cols = colsOf C)
   have depth := cap_depth size (.inr a.plan)
   exact ⟨accepted size cols depth image verdict, fun x hx => (loaded_nodes (all x hx) depth).2, count, status, words⟩
 
+private theorem fixed_byte {j k : Nat}
+    (nodes : chunks I 224 (2 ^ p.fixed.cap) = (List.range (2 ^ p.fixed.cap)).map (fixedNode p C H))
+    (hj : j < 2 ^ p.fixed.cap) (hk : k < 32) :
+    I (adr (224 + 32*j + k)) = (fixedNode p C H j)[k]! := by
+  unfold chunks at nodes
+  have e := List.map_inj_left.mp nodes j (List.mem_range.mpr hj)
+  rw [← e, getElem!_pos _ _ (by rw [bytesAt_length]; exact hk)]
+  simp only [bytesAt, List.getElem_map, List.getElem_range, adr_add]
+
 /-- Changing even one byte of the fixed-word cap at a committed index rules
 out this verdict. This argument does not require injectivity of a hash. -/
 #tooth changed_fixed_byte : ∀ j, j < 2 ^ p.fixed.cap → ∀ k, k < 32 →
     I (adr (224 + 32*j + k)) ≠ (fixedNode p C H j)[k]! → ¬ Accepted p C H I T := by
   intro j hj k hk diff h
-  have nodes := h.2.1
-  unfold chunks at nodes
-  have e := List.map_inj_left.mp nodes j (List.mem_range.mpr hj)
-  apply diff
-  rw [← e, getElem!_pos _ _ (by rw [bytesAt_length]; exact hk)]
-  simp only [bytesAt, List.getElem_map, List.getElem_range, adr_add]
+  exact diff (fixed_byte h.2.1 hj hk)
 
-#assert_std_axioms cap_depth loaded_nodes one_call_accepts recorded_accepts changed_fixed_byte
+/-- A changed byte of a continuation's fixed-word cap contradicts the
+runtime's identification of the loaded images even when the initial memory
+is unchanged. Only indices past the initial invocation are considered. -/
+#tooth changed_continuation_byte : ∀ {a : MachineCalls.Image p (Cap.capBytes p C H)}
+    {calls : List (MachineCalls.Call a.out)} {i : Nat}, ∀ hi : i + 1 < calls.length,
+    p.k = C.k → ∀ j, j < 2 ^ p.fixed.cap → ∀ k, k < 32 →
+    calls[i + 1].entry.mem.byte (adr (224 + 32*j + k)) ≠ (fixedNode p C H j)[k]! →
+    ¬ (∀ x ∈ calls, x.vm.mem.rodata.data = a.out.image.rodata) := by
+  intro a calls i hi size j hj k hk diff load
+  have image := MachineCalls.Call.installed (a := a) (x := calls[i + 1]) (load _ (List.getElem_mem hi))
+  exact diff (fixed_byte (loaded_nodes image (cap_depth size (.inr a.plan))).2 hj hk)
+
+#assert_std_axioms cap_depth loaded_nodes single_columns one_call_with_columns one_call_accepts
+  recorded_accepts changed_fixed_byte changed_continuation_byte
 
 end SolanaLift.LastProof.CircuitRuns
