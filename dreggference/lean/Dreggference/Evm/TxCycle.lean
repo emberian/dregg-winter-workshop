@@ -304,14 +304,16 @@ theorem receipt_words {N : Names} {gas : List Word → Nat} {S : Seen} {R : List
     (∃ s es, e.start a s ∧ Executed R s es f.state ∧
       (Clash H (L s) (L s0) es want ∨ (s ≠ s0 ∧ L s = L s0))) ∨
     Failure A R (fun _ _ _ _ => False) L H G k play κ count coins := by
-  rcases checked_request res ok s0 want len pinned with ⟨st, exec⟩ | clash | fail
-  · refine .inl ⟨st, fun block p ops hn T hT hroot => ?_⟩
-    have hsum : gasOf gas want.reverse = gasOf gas want := by
-      simp [gasOf, List.map_reverse, List.sum_reverse]
-    rcases run_chain hR block (chain_of_executed exec) p ops hn T hT hroot with hcol | ⟨q, hq, hg, hcg, held⟩
-    · exact .inl hcol
-    exact .inr ⟨q, hq, hsum ▸ hg, hsum ▸ hcg, roots_of_held held⟩
-  · exact .inr (.inl clash)
+  rcases checked_request res ok s0 want len pinned with ⟨⟨s, es, st, n, exec, roll⟩, only⟩ | fail
+  · rcases only s es n roll with ⟨rfl, rfl⟩ | clash | other
+    · refine .inl ⟨st, fun block p ops hn T hT hroot => ?_⟩
+      have hsum : gasOf gas es.reverse = gasOf gas es := by
+        simp [gasOf, List.map_reverse, List.sum_reverse]
+      rcases run_chain hR block (chain_of_executed exec) p ops hn T hT hroot with hcol | ⟨q, hq, hg, hcg, held⟩
+      · exact .inl hcol
+      exact .inr ⟨q, hq, hsum ▸ hg, hsum ▸ hcg, roots_of_held held⟩
+    · exact .inr (.inl ⟨s, es, st, exec, .inl clash⟩)
+    · exact .inr (.inl ⟨s, es, st, exec, .inr other⟩)
   · exact .inr (.inr fail)
 
 #assert_std_axioms receipt receipt_words

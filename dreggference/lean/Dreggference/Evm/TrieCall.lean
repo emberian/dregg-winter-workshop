@@ -97,7 +97,7 @@ def emitCalls (dir name : String) (c : Dsig.Compiler.SlabCircuit.SlabCircuit) (i
   | some (c', keep) =>
     let inputs := (List.range keep.size).filter fun k => keep.getD k 0 < inputWords
     let ds := c'.schedule inputs
-    unless c'.runOk fns inputs ds do
+    unless c'.runOk keccakFns inputs ds do
       throw (IO.userError s!"{name}: no order of definitions reaches every word from the inputs")
     let bytes := encode c'
     let run := encodeRun c' (inputs.map fun k => (k, keep.getD k 0)) ds

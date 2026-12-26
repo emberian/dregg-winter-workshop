@@ -633,7 +633,7 @@ def solve (circ : Dsig.Compiler.SlabCall.Circuit) (L : List Entry) (ins : Array 
       let v : Nat → BitVec 64 := fun j => (W.getD (o + j) 0).toBitVec
       bad := bad + (e.c.base.andRows.filter fun row => !rowOk row v).length
     if bad > 0 then
-      let cover := e.c.runOk PanZk.Keccak.KeccakCall.fns (List.range e.t.nIn) scheds[k]!
+      let cover := e.c.runOk Dsig.Compiler.SlabCall.keccakFns (List.range e.t.nIn) scheds[k]!
       badTmpls := badTmpls.push s!"{repr e.t}: {bad} rows over {e.count} instances; its definitions reach every word: {cover}"
     badLaneRows := badLaneRows + bad
   let mut badCalls := 0
