@@ -917,3 +917,6 @@ select { max-width: 100%; min-width: 0; text-overflow: ellipsis; }
 }
 
 .tabs[aria-label="You"] { flex-wrap: wrap; column-gap: clamp(10px, 3vw, 18px); }
+.balance-lookup { grid-template-columns: minmax(0, 1fr); width: 100%; }
+.budget-track { background: var(--line); height: 6px; margin-bottom: 12px; }
+.field input[type=range] { width: 100%; }
