@@ -93,7 +93,7 @@ theorem checked_queries {p : Plan} {i cap at_ final : Nat} {w : Places} {second 
   · exact .inl col
   right
   intro q hq
-  have hn : QueriesNeed p i cap at_ final w second I σ := ok.2
+  have hn := query_needs ok
   have vp := point_eq roots hn q hq
   let V := viewMem I σ
   let t := (p.rounds[i]!).t
@@ -180,6 +180,26 @@ noncomputable def afterRows (p : Plan) (L : Lay) (i : Nat) (I : Bytes) (σ : VSt
   queriesVal p i (capAddr p L i) (indexAddr p i) (finalAddr p L i) (placesOf p L i)
     (secOf rootTable.size L i) I σ
 
+private theorem throughQuery_eq {p : Plan} {L : Lay} {claim : Nat} {E : Env} {I : Bytes} {σ : VSt}
+    (env : E.p = p) (i : Nat) :
+    runV E I (throughQuery p L claim i) σ = afterRows p L i I (stateAt p L claim i E I σ) := by
+  rw [throughQuery, runV_eq, runS_append, runS_cons, runS_nil]
+  simp only [queryStep, Step.val, Step.val1, env, afterRows, stateAt, runV_eq]
+
+/-- Known reads for the whole generated opening imply the query obligations
+at every emitted round and its own pre-query state. No successful comparison
+or Merkle fact is used here. -/
+theorem generated_needs {p : Plan} {L : Lay} {claim : Nat} {E : Env} {I : Bytes} {σ : VSt}
+    (env : E.p = p) (ok : (runV E I (openL p proofAt proofAt rootTable.size claim L) σ).ok)
+    (i : Nat) (hi : i < p.rounds.length) :
+    QueriesNeed p i (capAddr p L i) (indexAddr p i) (finalAddr p L i) (placesOf p L i)
+      (secOf rootTable.size L i) I (stateAt p L claim i E I σ) := by
+  obtain ⟨tail, h⟩ := query_prefix p L claim i hi
+  rw [h] at ok
+  have good := runV_append_ok _ _ _ _ _ ok
+  rw [throughQuery_eq env i] at good
+  exact query_needs good
+
 theorem checked_prefix {p : Plan} {L : Lay} {claim : Nat} {E : Env} {I : Bytes} {σ : VSt}
     (env : E.p = p) (ok : (runV E I (openL p proofAt proofAt rootTable.size claim L) σ).ok)
     (hf : (runV E I (openL p proofAt proofAt rootTable.size claim L) σ).facts)
@@ -191,10 +211,7 @@ theorem checked_prefix {p : Plan} {L : Lay} {claim : Nat} {E : Env} {I : Bytes} 
   rw [h] at hf ok
   have good := runV_append_ok _ _ _ _ _ ok
   have facts := runV_append_facts _ _ _ _ _ hf
-  have eq : runV E I (throughQuery p L claim i) σ =
-      afterRows p L i I (stateAt p L claim i E I σ) := by
-    rw [throughQuery, runV_eq, runS_append, runS_cons, runS_nil]
-    simp only [queryStep, Step.val, Step.val1, env, afterRows, stateAt, runV_eq]
+  have eq := throughQuery_eq (L := L) (claim := claim) (I := I) (σ := σ) env i
   rw [eq] at good facts
   refine ⟨good, facts, ?_⟩
   have before : (stateAt p L claim i E I σ).facts := facts.1
@@ -436,6 +453,7 @@ theorem bound_transcript (p : Plan) (hp : p ∈ plans) (layout : Front.Layout p)
 end SolanaLift.LastProof.OpeningRun
 
 #assert_std_axioms SolanaLift.LastProof.OpeningRun.checked_queries SolanaLift.LastProof.OpeningRun.point_eq
+  SolanaLift.LastProof.OpeningRun.generated_needs
   SolanaLift.LastProof.OpeningRun.cap_source SolanaLift.LastProof.OpeningRun.generated_words
   SolanaLift.LastProof.OpeningRun.query_draw SolanaLift.LastProof.OpeningRun.queried_transcript
   SolanaLift.LastProof.OpeningRun.bound_transcript

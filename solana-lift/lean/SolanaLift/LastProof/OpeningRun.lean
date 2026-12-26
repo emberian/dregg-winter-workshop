@@ -292,6 +292,13 @@ def RowConflict (p : Plan) (i cap at_ : Nat) (second : Option Second) (I : Bytes
   ∃ q, q < (p.rounds[i]!).t ∧ (capsAt p i cap second I).conflict
     (position p i at_ I σ.dig q) (rowBytesOf p i at_ (viewMem I σ) q)
 
+/-- The query's read obligations survive the writes of its results, points
+and tree scratch to the value state. -/
+theorem query_needs {p : Plan} {i cap at_ final : Nat} {w : Places} {second : Option Second}
+    {I : Bytes} {σ : VSt}
+    (ok : (queriesVal p i cap at_ final w second I σ).ok) :
+    QueriesNeed p i cap at_ final w second I σ := ok.2
+
 /-- Success of the emitted query step binds the symbols used in every dot
 product to the selected word under the input and fixed caps. -/
 theorem query_rows {p : Plan} {i cap at_ final : Nat} {w : Places} {second : Option Second}
@@ -302,7 +309,7 @@ theorem query_rows {p : Plan} {i cap at_ final : Nat} {w : Places} {second : Opt
       ∀ q, q < (p.rounds[i]!).t → ∀ b, b < 2 ^ (p.rounds[i]!).k →
         (word p i cap second I (position p i at_ I σ.dig q)).getD b CommRingOps.zero =
           symOf p i at_ (viewMem I σ) q b := by
-  have hn : QueriesNeed p i cap at_ final w second I σ := ok.2
+  have hn := query_needs ok
   have hm : MerkleAt p i cap at_ second (viewMem I σ) (usedOf p i cap at_ second (viewMem I σ)) :=
     hf.2.2.2.1
   have eq := view_caps hn
@@ -322,6 +329,6 @@ end SolanaLift.LastProof.OpeningRun
 
 #assert_std_axioms SolanaLift.LastProof.OpeningRun.tooth_changed_leaf SolanaLift.LastProof.OpeningRun.unsplit
   SolanaLift.LastProof.OpeningRun.Caps.row_valid SolanaLift.LastProof.OpeningRun.Caps.bind
-  SolanaLift.LastProof.OpeningRun.symbols_get
+  SolanaLift.LastProof.OpeningRun.symbols_get SolanaLift.LastProof.OpeningRun.query_needs
   SolanaLift.LastProof.OpeningRun.valid_of_merkle SolanaLift.LastProof.OpeningRun.query_rows
   SolanaLift.LastProof.OpeningRun.Tree.from_opened
