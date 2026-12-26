@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dsig.Verifier.FlatCHidModel
 import Dsig.Verifier.HidEnd
+import Dsig.Tooth
 
 /-! # The compiled flat sequence in the hiding mode, with the trust in Rust named
 
@@ -13,7 +14,7 @@ transparent endings, this module states what Rust supplies in one hypothesis (`O
 concludes what an evaluation that did not fail means.
 
 **The bank.** The prover committed a bank of masks `b` before the first challenge, and the opening
-proves one word claim about it: the bank fold's query is zero (`A.fold.Holds b`). From there:
+proves one word claim about it: the bank fold's query is zero (`Opened A b`). From there:
 
 * the fold accepts at `SealCModel`, so every query kept is zero under `b`, or the drawn `λ` is a
   root of the nonzero polynomial with the queries' values as coefficients (`FoldMiss`; at most
@@ -137,17 +138,185 @@ structure BatchSound (E : HFlatEnv F) (A : HFArena F) : Prop where
     A.reduced = some ((drawnOf E.cbch (hbatchRun E b A.claims).st.d).drop 1,
       (A.batch.at b).val (A.batch.scr.getD (A.batch.scr.length - 1) 0))
 
-/-- **`fl_fold`** on every query kept. -/
+/-! ### Shape of the final fold
+
+Count the possible recorder calls in the actual `SealC.fold` program. Only a product with two
+carried operands needs a product wire. A zero assertion can make at most one bank query. The
+fold reads one public scratch entry (the draw) and otherwise reads queries, conservatively
+classified here as carried even when a public zero multiplier cancels one. -/
+
+namespace FoldTrace
+
+structure Value where
+  carried : Bool
+  products : Nat
+
+structure Counts where
+  products : Nat
+  checks : Nat
+
+abbrev Handle (_ : UInt64) : Type := Value
+
+instance ops (n : UInt64) : SealC.Ops (Handle n) Counts where
+  mul x y := ⟨x.carried || y.carried, x.products + y.products + (if x.carried && y.carried then 1 else 0)⟩
+  add x y := ⟨x.carried || y.carried, x.products + y.products⟩
+  word i := if i = 0 then n else 0
+  get _ _ := ⟨false, 0⟩
+  draw t := t
+  query _ := ⟨true, 0⟩
+  assertZero t h := ⟨t.products + h.products, t.checks + 1⟩
+  recv t _ _ := t
+  factor _ _ := ⟨true, 0⟩
+  slot _ := ⟨true, 0⟩
+
+def cost (n : UInt64) : Counts := SealC.fold (Handle n) (⟨0, 0⟩ : Counts)
+
+/-- Every power of the public draw stays public, including when the accumulator is carried. -/
+theorem from_cost (n i : UInt64) (x : Handle n) :
+    (SealC.foldFrom (Handle n) n ⟨false, 0⟩ i x ⟨false, 0⟩).products = x.products := by
+  rw [SealC.foldFrom]
+  by_cases h : i < n
+  · simp only [h, ↓reduceDIte]
+    exact from_cost n (i + 1) _
+  · simp only [h, ↓reduceDIte]
+termination_by (n - i).toNat
+decreasing_by exact SealC.sub_succ_lt h
+
+theorem cost_eq (n : UInt64) : cost n = ⟨0, if n = 0 then 0 else 1⟩ := by
+  by_cases hn : n = 0
+  · subst n
+    rfl
+  · simp only [cost, SealC.fold, SealC.Ops.word, ↓reduceIte, beq_eq_false_iff_ne.mpr hn,
+      Bool.false_eq_true, hn]
+    change Counts.mk (0 + (SealC.foldFrom (Handle n) n ⟨false, 0⟩ 1 ⟨true, 0⟩ ⟨false, 0⟩).products) 1 = _
+    rw [from_cost]
+    rfl
+
+end FoldTrace
+
+/-- The opening checks the first query only, if present. Coverage of all remaining recorder
+obligations is proved separately from the operations of `fl_fold`. -/
+def Opened (A : HFArena F) (b : Nat → F) : Prop :=
+  ∀ q, A.fold.qs.head? = some q → q.eval b = zero
+
+/-- **`fl_fold`** on every query kept. The Rust recorder must account for each product by a
+carried multiplication and each query by a zero assertion in the compiled fold. -/
 structure FoldRun (E : HFlatEnv F) (A : HFArena F) : Prop where
   ok : A.fold.ok = true
   fold : ∀ b, A.fold.Holds b →
     SealCEnd.FoldSound (SealC.instHd A.foldCx) (foldEnv E b A.qs) (A.fold.at b)
   count : A.qs.length < 2 ^ 64
+  products : A.fold.prods.length ≤ (FoldTrace.cost (UInt64.ofNat A.qs.length)).products
+  queries : A.fold.qs.length ≤ (FoldTrace.cost (UInt64.ofNat A.qs.length)).checks
+
+theorem FoldRun.shape {E : HFlatEnv F} {A : HFArena F} (h : FoldRun E A) :
+    A.fold.prods = [] ∧ A.fold.qs = A.fold.qs.head?.toList := by
+  have hp := h.products
+  have hq := h.queries
+  rw [FoldTrace.cost_eq] at hp hq
+  have hl : A.fold.qs.length ≤ 1 := Nat.le_trans hq (by dsimp; split <;> decide)
+  refine ⟨List.length_eq_zero_iff.mp (Nat.eq_zero_of_le_zero hp), ?_⟩
+  generalize A.fold.qs = qs at hl ⊢
+  cases qs with
+  | nil => rfl
+  | cons q qs =>
+    cases qs with
+    | nil => rfl
+    | cons q' qs' => simp at hl
+
+theorem FoldRun.holds {E : HFlatEnv F} {A : HFArena F} (h : FoldRun E A)
+    {b : Nat → F} (hb : Opened A b) : A.fold.Holds b := by
+  refine ⟨fun p hp => ?_, fun q hq => ?_⟩
+  · rw [h.shape.1] at hp
+    cases hp
+  · rw [h.shape.2] at hq
+    exact hb q (by simpa using hq)
+
+/-- Checking only the first value would be insufficient if the recorder could insert
+a second query. -/
+#tooth extra_fold_query : ∀ (A : HFArena F) (b : Nat → F),
+    let R := { A with fold := { A.fold with prods := [], qs := [BH.pub zero, BH.pub one] } }
+    Opened R b ∧ ¬ R.fold.Holds b ∧ ∀ E, ¬ FoldRun E R := by
+  intro A b R
+  refine ⟨fun q h => ?_, fun h => ?_, fun E h => ?_⟩
+  · have : BH.pub (zero : F) = q := Option.some.inj h
+    subst q
+    rfl
+  · exact LawfulIntegralDomain.zero_ne_one (h.qs (BH.pub one) (by simp [R])).symm
+  · have := congrArg List.length h.shape.2
+    simp [R] at this
+
+/-- The flat word table written by `flat_lean::statement` keeps the ending separate from
+the offset table, the records, their headers and claim descriptors. Explicitly disallow
+aliases caused by malformed pointers or modular wraparound. -/
+structure RecordApart (w : UInt64 → UInt64) (o : UInt64) : Prop where
+  kind : o ≠ 0
+  a : o + 1 ≠ 0
+  b : o + 2 ≠ 0
+  h : o + 6 ≠ 0
+  header : ∀ j ∈ idx 0 (w (o + 6)), o + 7 + j ≠ 0
+  count : o + 7 + w (o + 6) ≠ 0
+  claims : ∀ j ∈ idx 0 (w (o + 7 + w (o + 6))),
+    let q := o + 7 + w (o + 6) + 1 + 7 * j
+    q ≠ 0 ∧ q + 1 ≠ 0 ∧ q + 2 ≠ 0 ∧ q + 3 ≠ 0 ∧ q + 4 ≠ 0 ∧ q + 5 ≠ 0 ∧ q + 6 ≠ 0
+
+def EndingApart (w : UInt64 → UInt64) : Prop :=
+  ∀ k ∈ idx 0 (w 2), 3 + w 1 + k ≠ 0 ∧ RecordApart w (w (3 + w 1 + k))
+
+/-- The numeric bounds that the vector builder in `flat_lean::statement` supplies suffice.
+A nonempty record has seven fixed words, a variable header, a count, and seven words per
+claim. Require the table and records to fit, with record starts strictly after word 0. -/
+theorem EndingApart.of_bounds (w : UInt64 → UInt64)
+    (ht : 3 + (w 1).toNat + (w 2).toNat ≤ 2 ^ 64)
+    (hr : ∀ k ∈ idx 0 (w 2), ∀ o, o = w (3 + w 1 + k) →
+      0 < o.toNat ∧ o.toNat + 8 + (w (o + 6)).toNat +
+        7 * (w (o + 7 + w (o + 6))).toNat ≤ 2 ^ 64) :
+    EndingApart w := by
+  have lt (i e : UInt64) (h : i ∈ idx 0 e) : i.toNat < e.toNat := by
+    rw [FlatCModel.idx_eq] at h
+    obtain ⟨j, hj, rfl⟩ := List.mem_map.mp h
+    rw [List.mem_range'] at hj
+    simp at hj
+    have := e.toNat_lt
+    rw [UInt64.toNat_ofNat_of_lt' (by simp [UInt64.size]; omega)]
+    omega
+  intro k hk
+  have hk' := lt _ _ hk
+  constructor
+  · intro e
+    have := congrArg UInt64.toNat e
+    simp [UInt64.toNat_add] at this
+    omega
+  let o := w (3 + w 1 + k)
+  obtain ⟨ho, hf⟩ := hr k hk o rfl
+  change RecordApart w o
+  have ne (i : UInt64) (h : 0 < i.toNat) : i ≠ 0 := fun he => by subst i; simp at h
+  refine ⟨ne o ho, ne _ ?_, ne _ ?_, ne _ ?_, ?_, ne _ ?_, ?_⟩
+  · simp [UInt64.toNat_add]; omega
+  · simp [UInt64.toNat_add]; omega
+  · simp [UInt64.toNat_add]; omega
+  · intro j hj
+    have := lt _ _ hj
+    apply ne
+    simp [UInt64.toNat_add]; omega
+  · simp [UInt64.toNat_add]; omega
+  · intro j hj q
+    have := lt _ _ hj
+    have hq : q.toNat = o.toNat + 8 + (w (o + 6)).toNat + 7 * j.toNat := by
+      simp [q, UInt64.toNat_add, UInt64.toNat_mul]
+      omega
+    refine ⟨ne _ ?_, ne _ ?_, ne _ ?_, ne _ ?_, ne _ ?_, ne _ ?_, ne _ ?_⟩
+    all_goals simp [UInt64.toNat_add, hq] <;> omega
+
+#tooth rejects_aliased_record : ∀ (w : UInt64 → UInt64) (k : UInt64), k ∈ idx 0 (w 2) →
+    w (3 + w 1 + k) = 0 → ¬ EndingApart w :=
+  fun _ k hk bad h => (h k hk).2.kind bad
 
 /-- The calls of an evaluation that did not fail, each met. `words`: the flat words are ones the
 sequence runs (`fl_words_ok`) with the hiding ending (`Ending::Hiding`). -/
 structure Calls (E : HFlatEnv F) (A : HFArena F) : Prop where
   words : (∀ b, FlatC.wordsOk (HTk E b) = true) ∧ E.w 0 = 2
+  apart : EndingApart E.w
   runs : ∀ k, k ∈ idx 0 (E.w 2) → RunSound E A (E.w (3 + E.w 1 + k)) k
   claims : A.claims = (idx 0 (E.w 2)).flatMap fun k => claimsOf E A (E.w (3 + E.w 1 + k)) k
   batch : BatchSound E A
@@ -378,7 +547,7 @@ variable {E : HFlatEnv F} {A : HFArena F}
 
 /-- **The fold binds the queries**: when the opening's word claim holds of the bank, every query
 kept is zero under it, or `λ` is one of the few values of `FoldMiss`. -/
-theorem queries_zero (hc : Calls E A) (b : Nat → F) (hb : A.fold.Holds b) :
+theorem queries_zero (hc : Calls E A) (b : Nat → F) (hb : Opened A b) :
     (∀ q, q ∈ A.qs → q.eval b = zero) ∨ FoldMiss E A b := by
   by_cases hall : ∀ i < A.qs.length, (getH A.qs i).eval b = zero
   · refine Or.inl fun q hq => ?_
@@ -393,22 +562,131 @@ theorem queries_zero (hc : Calls E A) (b : Nat → F) (hb : A.fold.Holds b) :
       rw [hz] at hlt
       exact hall fun i hi => absurd hi (by rw [← hlt]; simp)
     have h := (SealCModel.fold_ok (env := foldEnv E b A.qs) hne).1
-      (SealCEnd.fold_accepts _ _ _ (hc.fold.fold b hb) hc.fold.ok)
+      (SealCEnd.fold_accepts _ _ _ (hc.fold.fold b (hc.fold.holds hb)) hc.fold.ok)
     rw [hw0, hlt] at h
     exact h
+
+/-! ### Moving from ending 2 to ending 1 -/
+
+/-- Unmask every received value and select the transparent batched ending. All words
+except the ending and all challenges are unchanged. -/
+noncomputable def batched (E : HFlatEnv F) (b : Nat → F) : FlatCModel.FlatEnv F :=
+  { E.clear b with w := fun i => if i = 0 then 1 else E.w i }
+
+section transfer
+
+open Dsig.Verifier.FlatCModel (MTk FlatSt)
+variable (E : HFlatEnv F) (b : Nat → F)
+
+theorem batched_word {i : UInt64} (h : i ≠ 0) : (batched E b).w i = E.w i :=
+  ite_eq_right h
+
+theorem batched_kinds (o n k : UInt64)
+    (ha : ∀ j ∈ idx k n, o + j ≠ 0 ∧ E.w (o + j) ≠ 0) :
+    FlatC.kindsOk (MTk (batched E b)) o n k = FlatC.kindsOk (HTk E b) o n k := by
+  conv => lhs; rw [FlatC.kindsOk]
+  conv => rhs; rw [FlatC.kindsOk]
+  rw [idx] at ha
+  by_cases h : k < n
+  · simp only [h, ↓reduceDIte] at ha ⊢
+    obtain ⟨ht, hr⟩ := ha k List.mem_cons_self
+    change (if (batched E b).w ((batched E b).w (o + k)) ≤ 3 then _ else false) =
+      (if E.w (E.w (o + k)) ≤ 3 then _ else false)
+    rw [batched_word E b ht, batched_word E b hr,
+      batched_kinds o n (k + 1) (fun j hj => ha j (List.mem_cons_of_mem _ hj))]
+  · simp only [h, ↓reduceDIte]
+termination_by (n - k).toNat
+decreasing_by exact FlatC.sub_succ_lt h
+
+theorem batched_words (ha : EndingApart E.w) (hw : FlatC.wordsOk (HTk E b) = true) :
+    FlatC.wordsOk (MTk (batched E b)) = true := by
+  rw [FlatC.wordsOk, Bool.and_eq_true] at hw ⊢
+  refine ⟨rfl, ?_⟩
+  change FlatC.kindsOk _ (3 + (batched E b).w 1) ((batched E b).w 2) 0 = true
+  rw [batched_word E b (show (1 : UInt64) ≠ 0 by decide),
+      batched_word E b (show (2 : UInt64) ≠ 0 by decide),
+      batched_kinds E b _ _ _ fun j hj => ⟨(ha j hj).1, (ha j hj).2.kind⟩]
+  exact hw.2
+
+/-- The shift of ending changes neither a run's inputs, its log, nor any of the seven
+descriptor words that determine each output. -/
+theorem batched_record (o k : UInt64) (hr : RecordApart E.w o) :
+    FlatCModel.runRes (batched E b) o k = FlatCModel.runRes (E.clear b) o k := by
+  have hr0 : ∀ i, (E.clear b).w i = E.w i := fun _ => rfl
+  have he : ∀ kind a c, FlatCModel.runOf (batched E b) k kind a c =
+      FlatCModel.runOf (E.clear b) k kind a c := fun _ _ _ => rfl
+  have hh : ((idx 0 (E.w (o + 6))).map fun j => TOp.absorb (F := F) ((batched E b).w (o + 7 + j))) =
+      ((idx 0 (E.w (o + 6))).map fun j => TOp.absorb (F := F) (E.w (o + 7 + j))) :=
+    List.map_congr_left fun j hj => congrArg _ (batched_word E b (hr.header j hj))
+  simp only [FlatCModel.runRes, hr0, batched_word E b hr.h, batched_word E b hr.kind,
+    batched_word E b hr.a, batched_word E b hr.b, batched_word E b hr.count, he, hh]
+  congr 1
+  apply List.map_congr_left
+  intro j hj
+  obtain ⟨h0,h1,h2,h3,h4,h5,h6⟩ := hr.claims j hj
+  simp only [FlatCModel.claimAt, hr0, batched_word E b h0, batched_word E b h1,
+    batched_word E b h2, batched_word E b h3, batched_word E b h4, batched_word E b h5,
+    batched_word E b h6]
+
+theorem batched_runs (ha : EndingApart E.w) :
+    FlatCModel.runs (batched E b) = FlatCModel.runs (E.clear b) := by
+  unfold FlatCModel.runs
+  rw [batched_word E b (show (1 : UInt64) ≠ 0 by decide),
+    batched_word E b (show (2 : UInt64) ≠ 0 by decide)]
+  apply List.map_congr_left
+  intro k hk
+  unfold FlatCModel.runK
+  rw [batched_word E b (ha k hk).1]
+  exact batched_record E b _ _ (ha k hk).2
+
+/-- The actual transparent verdict and the exact claims passed to the opening. Transcript
+consistency (`FlatFS.FsHolds`) is a separate obligation on this verifier's own log. -/
+structure Transparent (E : HFlatEnv F) (A : HFArena F) (b : Nat → F) : Prop where
+  words : FlatC.wordsOk (MTk (batched E b)) = true
+  ending : (batched E b).w 0 = 1
+  ok : (FlatC.verify (T := MTk (batched E b)) FlatSt.init).ok = true
+  claims : A.claims.map (evalC b) = (FlatC.verify (T := MTk (batched E b)) FlatSt.init).claims
+  reduced : A.reduced = (FlatC.verify (T := MTk (batched E b)) FlatSt.init).reduced
+
+/-- Ending 2 at the transparent model really would give a refusal, even on valid words. -/
+#tooth unchanged_ending_refused : ∀ X : FlatCModel.FlatEnv F,
+    FlatC.wordsOk (MTk X) = true → X.w 0 = 2 →
+    (FlatC.verify (T := MTk X) FlatSt.init).ok = false := by
+  intro X hw he
+  have h := ((FlatCModel.verify_spec X hw).2.2.1 (by simp [he])).2.1
+  simpa [he] using h
+
+end transfer
 
 /-- **The clear run of an accepted hiding evaluation**, at `E.clear b` (each padded value
 `v + b(s)`, the same words and challenges): every run's receiver accepts, the claims Rust collected
 are the runs' claims, their points have the claim view's length, the claim batch accepts on them,
-and the reduced claim Rust hands the opening is that claim batch's. It is what the transparent
-verifier with the batched ending accepts (`FlatCModel.verify_spec`, ending `1`). -/
-structure ClearEnded (E : HFlatEnv F) (A : HFArena F) (b : Nat → F) : Prop where
+and the reduced claim Rust hands the opening is that claim batch's. -/
+structure ClearChecks (E : HFlatEnv F) (A : HFArena F) (b : Nat → F) : Prop where
   runs : (FlatCModel.runs (E.clear b)).all (·.out.ok) = true
   claims : A.claims.map (evalC b) = (FlatCModel.runs (E.clear b)).flatMap (·.claims)
   points : pointsOk (E.clear b) (A.claims.map (evalC b)) = true
   batch : (batchRun (E.clear b) (A.claims.map (evalC b))).st.ok = true
   reduced : A.reduced = some (reducedOf ((E.clear b).cbEnv ((A.claims.map (evalC b)).flatMap (·.1)))
     (batchRun (E.clear b) (A.claims.map (evalC b))).st)
+
+
+/-- The clear components at ending 2, together with actual verification at ending 1. -/
+structure ClearEnded (E : HFlatEnv F) (A : HFArena F) (b : Nat → F) : Prop extends ClearChecks E A b where
+  transparent : Transparent E A b
+
+theorem verify_batched {b : Nat → F} (hc : Calls E A) (c : ClearChecks E A b) : Transparent E A b := by
+  have hw := batched_words E b hc.apart (hc.words.1 b)
+  have he : (batched E b).w 0 = 1 := rfl
+  obtain ⟨_, hcl, _, hbat⟩ := FlatCModel.verify_spec _ hw
+  obtain ⟨hok, hred⟩ := hbat he
+  rw [batched_runs E b hc.apart, ← c.claims] at hcl hok hred
+  have hp : pointsOk (batched E b) (A.claims.map (evalC b)) = true := c.points
+  have hb : (batchRun (batched E b) (A.claims.map (evalC b))).st.ok = true := c.batch
+  refine ⟨hw, he, ?_, hcl.symm, ?_⟩
+  · rw [hok, c.runs, hp, hb]; rfl
+  · rw [(hred hp).2]
+    exact c.reduced
 
 /-- **What an evaluation that did not fail ends at**, under the bank `b`: the hiding model accepts,
 every query it records and its fold's are zero, the claims and the reduced claim are Rust's, and
@@ -427,7 +705,7 @@ committed bank `b`. Then the hiding model accepts at `E` with every query zero u
 what Rust collected and hands the opening is the model's (`Ended`); or a drawn challenge is one of
 the few values that the messages before it fix: `λ` (`FoldMiss`) or some run's `e`
 (`ProductMiss`). -/
-theorem accepts {cx : UInt64} (hs : OpsSound cx E A) (hok : A.ok = true) (b : Nat → F) (hb : A.fold.Holds b) :
+theorem accepts {cx : UInt64} (hs : OpsSound cx E A) (hok : A.ok = true) (b : Nat → F) (hb : Opened A b) :
     Ended E A b ∨ FoldMiss E A b ∨ ProductMiss E b := by
   have hc := hs.calls hok
   rcases queries_zero hc b hb with hq | hf
@@ -470,7 +748,7 @@ theorem accepts {cx : UInt64} (hs : OpsSound cx E A) (hok : A.ok = true) (b : Na
     ⟨fun p hp => (by rw [hc.batch.clear] at hp; cases hp), fun q hqm => hq q (hc.batch.kept q hqm)⟩
   obtain ⟨b1, b2⟩ := claimBatch_end hc.batch.batch hc.batch.ok E.lim b hbh
   have hred := hc.batch.reduced b hbh
-  have hclear : ClearEnded E A b := by
+  have hclear : ClearChecks E A b := by
     have hrl := runs_rel_list E b (idx 0 (E.w 2)) (3 + E.w 1) (by rw [m2] at hmok; exact hmok)
       (by rw [m3] at hmqs; exact hmqs)
     refine ⟨hrl.1, ?_, ?_, ?_, ?_⟩
@@ -520,7 +798,7 @@ theorem accepts {cx : UInt64} (hs : OpsSound cx E A) (hok : A.ok = true) (b : Na
   obtain ⟨t, hsame, hv⟩ := verify_hid_state E b (hw.1 b) hw.2
   obtain ⟨o1, o2⟩ := finish_same_out E b t _ hsame
   rw [← hv] at o1 o2
-  refine ⟨?_, ?_, ?_, ?_, ?_, hclear⟩
+  refine ⟨?_, ?_, ?_, ?_, ?_, ⟨hclear, verify_batched hc hclear⟩⟩
   · rw [e1]
     simp only [hfinish, FlatC.Ops.align, FlatC.Ops.fold, hst, hmok, b1''.1, hfold.1, Bool.and_self]
   · rw [e2]
@@ -535,14 +813,17 @@ theorem accepts {cx : UInt64} (hs : OpsSound cx E A) (hok : A.ok = true) (b : Na
     simp only [toCb, List.length_map]
 
 /-- **What an accepted hiding evaluation means of the committed values**: `accepts`, its clear half.
-Whatever is proved of the transparent batched verifier's accepted runs is proved of this one's. -/
-theorem accepts_clear {cx : UInt64} (hs : OpsSound cx E A) (hok : A.ok = true) (b : Nat → F) (hb : A.fold.Holds b) :
+The clear verifier runs on `batched E b`, with ending 1. Its verdict and outputs are in
+`ClearEnded.transparent`. A theorem about Fiat–Shamir still needs its own log condition. -/
+theorem accepts_clear {cx : UInt64} (hs : OpsSound cx E A) (hok : A.ok = true) (b : Nat → F) (hb : Opened A b) :
     ClearEnded E A b ∨ FoldMiss E A b ∨ ProductMiss E b :=
   (accepts hs hok b hb).imp_left Ended.clear
 
 end accepts
 
 #assert_std_axioms receiver_end check_ok run_holds run_end batch_congr batch_clear last_eq foldFrom_zero foldOf_of_zero queries_zero
-  accepts accepts_clear
+  FoldTrace.from_cost FoldTrace.cost_eq FoldRun.shape FoldRun.holds extra_fold_query EndingApart.of_bounds rejects_aliased_record
+  batched_word batched_kinds batched_words batched_record batched_runs unchanged_ending_refused
+  verify_batched accepts accepts_clear
 
 end Dsig.Verifier.FlatCHidEnd
