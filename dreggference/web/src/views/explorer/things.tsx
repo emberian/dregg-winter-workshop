@@ -14,8 +14,12 @@ const at = (address: string) => "#/ledger/account/" + base58(address);
 export const Named = (p: { of: Thing }) => <a href={at(p.of.address)} title={base58(p.of.address)}>{nameOf(p.of)}</a>;
 const both = (h: { lamports: string; tokens: string }) => `${sol(h.lamports)} and ${token(h.tokens)}`;
 const Batch = (p: { seq: string }) => <a href={"#/ledger/" + p.seq}>{count(BigInt(p.seq))}</a>;
-const Table = (p: { head: readonly (string | readonly [string, "n"])[]; children: JSX.Element }) => <div class="scroll"><table class="stacks">
-  <thead><tr><For each={p.head}>{h => <th scope="col" class={typeof h === "string" ? undefined : "n"}>{typeof h === "string" ? h : h[0]}</th>}</For></tr></thead><tbody>{p.children}</tbody></table></div>;
+/** A table that a narrow screen shows row by row, each cell after the first with its column's name. A column with `"n"` is of numbers. */
+function Table(p: { head: readonly (string | readonly [string, "n"])[]; rows: readonly (readonly JSX.Element[])[] }) {
+  const name = (i: number) => { const h = p.head[i]!; return typeof h === "string" ? h : h[0]; }, n = (i: number) => typeof p.head[i] === "string" ? undefined : "n";
+  return <div class="scroll"><table class="stacks"><thead><tr><For each={p.head}>{(_, i) => <th scope="col" class={n(i())}>{name(i())}</th>}</For></tr></thead>
+    <tbody><For each={p.rows}>{cells => <tr><For each={cells}>{(c, i) => <td class={n(i())} data-name={i() ? name(i()) : undefined}>{c}</td>}</For></tr>}</For></tbody></table></div>;
+}
 
 const SHAPES: Record<string, string> = { ranges: "The range that the number falls in", tranches: "Tranches, the first paid first", loan: "A loan: lenders first, the borrower the rest", forecast: "How near a forecast came", curve: "A curve over the number" };
 const ASKS: Record<string, string> = { last: "the last price", mean: "the mean price", least: "the least price", most: "the highest price", touches: "whether the price touches a level", within: "whether the price stays within two levels" };
@@ -34,24 +38,22 @@ function State(p: { chain: Chain; of: Thing }) {
       ...(BigInt(h().lamports) > 0n ? [["Price", `${decimal(BigInt(h().tokens) * 1_000_000_000n / BigInt(h().lamports), 6)} ${TOKEN} for 1 SOL`]] as Fact[] : [])]} />}</Show>;
     case "clmm": return <>
       <Facts of={[["Holds", both(t.of.reserves)], ["Price", `${decimal(priceOf(t.of.sqrtPrice), 9)} SOL for 1 ${TOKEN}`], ["Ranges", count(t.of.ranges.length)]]} />
-      <Show when={t.of.ranges.length}><Table head={["Range", "Owner", ["From", "n"], ["To", "n"], ["Worth now", "n"], ["Fees due", "n"]]}>
-        <For each={t.of.ranges}>{r => <tr><td class="n">{r.id}</td><td><Who of={r.owner} /></td><td class="n">{decimal(priceOf(r.lower), 9)}</td><td class="n">{decimal(priceOf(r.upper), 9)}</td>
-          <td class="n">{both(r.is)}</td><td class="n">{both(r.due)}</td></tr>}</For></Table></Show></>;
+      <Show when={t.of.ranges.length}><Table head={["Range", "Owner", ["From", "n"], ["To", "n"], ["Worth now", "n"], ["Fees due", "n"]]}
+        rows={t.of.ranges.map(r => ["Range " + r.id, <Who of={r.owner} />, decimal(priceOf(r.lower), 9), decimal(priceOf(r.upper), 9), both(r.is), both(r.due)])} /></Show></>;
     case "book": {
       const offers = () => t.of.slots.filter(s => s.maker !== 0 && s.qty !== "0").sort((a, b) => Number(b.ask) - Number(a.ask) || Number(BigInt(a.price) - BigInt(b.price)));
       return <>
         <Facts of={[["Makers", <For each={t.of.makers}>{m => <><Who of={m} /> </>}</For>], ["Offers", count(offers().length)]]} />
-        <Show when={offers().length} fallback={<p class="empty">No offer rests in it.</p>}><Table head={["Side", ["Price of 1 " + TOKEN, "n"], ["Amount", "n"], "Maker"]}>
-          <For each={offers()}>{s => <tr><td>{s.ask ? "Sells" : "Buys"}</td><td class="n">{sol(s.price)}</td><td class="n">{token(s.qty)}</td><td><Show when={t.of.makers[s.maker - 1]} fallback="–">{m => <Who of={m()} />}</Show></td></tr>}</For></Table></Show></>;
+        <Show when={offers().length} fallback={<p class="empty">No offer rests in it.</p>}><Table head={["Side", ["Price of 1 " + TOKEN, "n"], ["Amount", "n"], "Maker"]}
+          rows={offers().map(s => [s.ask ? "Sells" : "Buys", sol(s.price), token(s.qty), t.of.makers[s.maker - 1] ? <Who of={t.of.makers[s.maker - 1]!} /> : "–"])} /></Show></>;
     }
     case "hall": {
       const goods = t.of.market.goods, things = directory(p.chain);
       return <>
         <Facts of={[["Goods", <For each={goods}>{(g, i) => <>{i() > 0 && ", "}<Show when={things.all().find(x => x.kind === "store" && x.good.asset === g.asset)} fallback={g.name}>{s => <a href={at(s().address)}>{g.name}</a>}</Show></>}</For>],
           ["Batch of the hall", count(BigInt(t.of.batch))], ["It closes at slot", count(BigInt(t.of.closes))], ["Orders that wait", count(t.of.waiting.length)], ["Orders to take out", count(t.of.ended.length)]]} />
-        <Show when={t.of.resolved.length}><Table head={[["Batch of the hall", "n"], ["In batch", "n"], ...goods.map(g => [g.name, "n"] as const), ["Orders", "n"]]}>
-          <For each={[...t.of.resolved].reverse()}>{r => <tr><td class="n">{count(BigInt(r.batch))}</td><td class="n"><Batch seq={r.seq} /></td><For each={goods}>{(_, i) => <td class="n">{r.prices[i()] === undefined ? "–" : sol(r.prices[i()]!)}</td>}</For>
-            <td class="n">{count(r.orders.length)}</td></tr>}</For></Table></Show></>;
+        <Show when={t.of.resolved.length}><Table head={["Batch of the hall", ["In batch", "n"], ...goods.map(g => [g.name, "n"] as const), ["Orders", "n"]]}
+          rows={t.of.resolved.map(r => ["Batch " + count(BigInt(r.batch)), <Batch seq={r.seq} />, ...goods.map((_, i) => r.prices[i] === undefined ? "–" : sol(r.prices[i]!)), count(r.orders.length)])} /></Show></>;
     }
     case "store": return <Facts of={[["Good", `${t.good.name} (asset ${t.good.asset})`], ["Its hall", <Who of={t.hall} />]]} />;
     case "claims": {
@@ -61,8 +63,8 @@ function State(p: { chain: Chain; of: Thing }) {
           ["Slots read so far", `${count(w.taken)} of ${count(w.count)}`], ["Sets of claims out", count(BigInt(m.sets))],
           ...(out ? [["Outcome", out.number === null ? "Its batches were not made in time: each claim is paid an even part" : "The number came to " + count(BigInt(out.number))]] as Fact[] : [["Deadline", "slot " + count(BigInt(m.of.deadline))]] as Fact[]),
           ...(m.hall ? [["Orders that wait", count(m.hall.waiting.length)], ["Orders to take out", count(m.hall.ended.length)]] as Fact[] : [])]} />
-        <Table head={["Claim", ...(out ? [["Paid", "n"] as const] : []), ...(m.hall?.last ? [["Last price", "n"] as const] : [])]}>
-          <For each={m.of.legs}>{(leg, i) => <tr><td>{leg}</td><Show when={out}>{o => <td class="n">{sol(o().pays[i()] ?? "0")}</td>}</Show><Show when={m.hall?.last}>{l => <td class="n">{l().prices[i()] === undefined ? "–" : sol(l().prices[i()]!)}</td>}</Show></tr>}</For></Table>
+        <Table head={["Claim", ...(out ? [["Paid", "n"] as const] : []), ...(m.hall?.last ? [["Last price", "n"] as const] : [])]}
+          rows={m.of.legs.map((leg, i) => [leg, ...(out ? [sol(out.pays[i] ?? "0")] : []), ...(m.hall?.last ? [m.hall.last.prices[i] === undefined ? "–" : sol(m.hall.last.prices[i]!)] : [])])} />
         <Show when={m.hall?.last}>{l => <p class="fine">Its claims last traded in batch <Batch seq={l().seq} />, {some(l().orders, "order")}.</p>}</Show></>;
     }
     case "contract": return <Facts of={[["Owner", <Who of={t.of.owner} />], ["Bounty left", sol(t.of.bounty)], ["Paid for each row saved", sol(t.of.reward)], ["Principal, which no improvement touches", sol(t.of.principal)],
@@ -75,7 +77,7 @@ function State(p: { chain: Chain; of: Thing }) {
         <Facts of={[["Holds", sol(a.held)], ["Reserve, which it never spends", sol(a.reserve)], ["May spend in an epoch", sol(a.epoch_cap)], ["Spent in this epoch", sol(a.spent_epoch)], ["Episodes", count(BigInt(a.episodes))],
           ["Mind", a.mind.is === "reflex" ? `${some(a.mind.rules.length, "rule")} that every receiver runs` : "A brain whose answers are proved"], ["Letters that wait", count(a.inbox.length)],
           ["What anybody can do now", a.next === "cut" ? "Cut off the letters that wait" : a.next === "crank" ? "Have its next episode made" : a.next === "pass" ? "Pass this turn" : "Nothing: it waits for a letter"]]} />
-        <Show when={a.dues.length}><Table head={["It owes", ["Amount", "n"], "How"]}><For each={a.dues}>{d => <tr><td><Who of={d.to} /></td><td class="n">{sol(d.lamports)}</td><td>{WAYS[d.way] ?? d.way}</td></tr>}</For></Table></Show></>;
+        <Show when={a.dues.length}><Table head={["It owes", ["Amount", "n"], "How"]} rows={a.dues.map(d => [<Who of={d.to} />, sol(d.lamports), WAYS[d.way] ?? d.way])} /></Show></>;
     }
     case "directory": return <Facts of={[...(t.names ? [["Names taken", count(t.names.names)], ["Sealed payment links", count(BigInt(t.names.letters))]] as Fact[] : []),
       ...(t.studio ? [["Pieces minted", t.studio.room === undefined ? count(t.studio.pieces) : `${count(t.studio.pieces)} of ${count(t.studio.room)}`]] as Fact[] : [])]} />;
@@ -105,7 +107,7 @@ export function Held(p: { chain: Chain; address: string }) {
   };
   const which = (l: string[]) => l.length <= 6 ? l.join(", ") : `${l.slice(0, 5).join(", ")} and ${count(l.length - 5)} more`;
   return <Show when={held().length}><Panel title="Across the network" note="Where a pool, a book, a hall, a market or a contract names this account.">
-    <Table head={["Where", "As", ["Times", "n"], "Which"]}><For each={held()}>{h => <tr><td><Named of={h.thing} /></td><td>{h.as}</td><td class="n">{count(h.times)}</td><td>{which(h.which) || "–"}</td></tr>}</For></Table></Panel></Show>;
+    <Table head={["Where", "As", ["Times", "n"], "Which"]} rows={held().map(h => [<Named of={h.thing} />, h.as, count(h.times), which(h.which) || "–"])} /></Panel></Show>;
 }
 
 /** Every thing of the network, kind by kind. */
@@ -117,9 +119,9 @@ export function Things(p: { chain: Chain }) {
       <Show when={things.silent().length}><p class="banner" role="alert">The node did not answer for {things.silent().join(", ")}. What is theirs is not in this list, and may well exist.</p></Show>
       <Show when={kinds().length} fallback={<p class="empty">{p.chain.network()?.name} keeps accounts that pay, and nothing else.</p>}>
         <Panel title="What this ledger keeps" note="Each of these lives in an account of the ledger. Open one for its state, and for the accounts that it names.">
-          <Table head={["Kind", "Which", "Address", "Where it stands", ["Accounts it names", "n"]]}>
-            <For each={kinds()}>{k => <For each={things.all().filter(t => t.kind === k)}>{(t, i) => <tr><td>{i() === 0 ? KINDS[k].many : ""}</td><td><a href={at(t.address)}>{label(t)}</a></td><td><span class="who" title={base58(t.address)}>{short(base58(t.address), 5, 4)}</span></td><td>{standing(t)}</td>
-              <td class="n">{count(new Set(refs(t).map(r => r.address)).size)}</td></tr>}</For>}</For></Table></Panel></Show>
+          <For each={kinds()}>{k => <><h3>{KINDS[k].many}</h3>
+            <Table head={["Which", "Address", "Where it stands", ["Accounts it names", "n"]]} rows={things.all().filter(t => t.kind === k).map(t => [<a href={at(t.address)}>{label(t)}</a>,
+              <span class="who" title={base58(t.address)}>{short(base58(t.address), 5, 4)}</span>, standing(t), count(new Set(refs(t).map(r => r.address)).size)])} /></>}</For></Panel></Show>
     </Match>
   </Switch>;
 }
