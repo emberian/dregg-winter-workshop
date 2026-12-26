@@ -928,12 +928,40 @@ theorem parse_iff (b : Bytes) (dw : UInt64) (hb : b.length < 2 ^ 64) (hd : 1 ≤
 
 /-! ## The readers -/
 
+/-- The wire value before a missing field is replaced by zero. A lane is indexed twice,
+so even an in-bounds lane number does not imply that its requested component exists. -/
+def proofValue? (pf : Proof) (k i : UInt64) : Option E :=
+  if k = 0 then (pf.lanes.getD (i.toNat / 64) [])[i.toNat % 64]?
+  else if k = 1 then pf.sumcheck[i.toNat / 2]?.map fun p => if i.toNat % 2 = 0 then p.1 else p.2
+  else if k = 2 then pf.terms[i.toNat / 2]?.map fun p => if i.toNat % 2 = 0 then p.1 else p.2
+  else if k = 3 then pf.final[i.toNat]?
+  else if k = 4 then (pf.openings.getD 0 default).base[i.toNat]?.map Dsig.Crypto.RingSwitchSubfield.ofLimb0
+  else (pf.openings.getD (k.toNat - 4) default).ext[i.toNat]?
+
+theorem proofValue?_getD (pf : Proof) (k i : UInt64) :
+    (proofValue? pf k i).getD zero = BinPcsCModel.pextM pf k i := by
+  unfold proofValue? BinPcsCModel.pextM
+  split
+  · rw [List.getD_eq_getElem?_getD (l := pf.lanes.getD _ _)]
+  split
+  · rw [List.getD_eq_getElem?_getD]
+    cases pf.sumcheck[i.toNat / 2]? <;> simp <;> split <;> rfl
+  split
+  · rw [List.getD_eq_getElem?_getD]
+    cases pf.terms[i.toNat / 2]? <;> simp <;> split <;> rfl
+  split
+  · rw [List.getD_eq_getElem?_getD]
+  split
+  · rw [List.getD_eq_getElem?_getD (l := (pf.openings.getD _ _).base)]
+    cases (pf.openings.getD 0 default).base[i.toNat]? <;> rfl
+  · rw [List.getD_eq_getElem?_getD (l := (pf.openings.getD _ _).ext)]
+
 /-- What the readers of the table `T` of the bytes `b` give is the proof `pf`: its words as
 `BinPcsCModel.pwordM` reads them, and at every place a reader names, inside the bytes, the element,
 symbol or digest `pf` has there; `bad` exactly past what `pf` holds. -/
 structure Reads (b : Bytes) (dw : UInt64) (T : Mt b) (pf : Proof) : Prop where
   pword : ∀ k i, pwordAt T k i = BinPcsCModel.pwordM pf k i
-  val : ∀ k i, k ≠ 4 → BinPcsCModel.pextM pf k i = (if valAt T k i = bad then zero else extW b (valAt T k i).toNat) ∧
+  val : ∀ k i, k ≠ 4 → proofValue? pf k i = (if valAt T k i = bad then none else some (extW b (valAt T k i).toNat)) ∧
     (valAt T k i ≠ bad → 8 * ((valAt T k i).toNat + 5) ≤ b.length)
   symbol : ∀ i, BinPcsCModel.pextM pf 4 i = Dsig.Crypto.RingSwitchSubfield.ofLimb0
     (if valAt T 4 i = bad then zero else gfW b (valAt T 4 i).toNat)
@@ -945,6 +973,25 @@ structure Reads (b : Bytes) (dw : UInt64) (T : Mt b) (pf : Proof) : Prop where
   sib : ∀ s j, (pf.openings.getD s.toNat default).sibs[j.toNat]? =
       (if sibAt T s j = bad then none else some (sl b dw.toNat (sibAt T s j).toNat)) ∧
     (sibAt T s j ≠ bad → 8 * ((sibAt T s j).toNat + dw.toNat) ≤ b.length)
+
+/-- The sentinel means absence, including for the embedded base symbols. -/
+theorem Reads.bad_iff {b : Bytes} {dw : UInt64} {T : Mt b} {pf : Proof}
+    (h : Reads b dw T pf) (k i : UInt64) : valAt T k i = bad ↔ proofValue? pf k i = none := by
+  by_cases hk : k = 4
+  · subst k
+    change baseAt T 0 i = bad ↔ ((pf.openings.getD (0 : UInt64).toNat default).base[i.toNat]?.map
+      Dsig.Crypto.RingSwitchSubfield.ofLimb0) = none
+    rw [(h.base 0 i).1]
+    split <;> simp_all only [Option.map_none, Option.map_some, reduceCtorEq, iff_self]
+  · rw [(h.val k i hk).1]
+    split <;> simp_all only [reduceCtorEq, iff_self]
+
+/-- Recover agreement at the verifier's zero-defaulting interface. -/
+theorem Reads.pext {b : Bytes} {dw : UInt64} {T : Mt b} {pf : Proof}
+    (h : Reads b dw T pf) (k i : UInt64) (hk : k ≠ 4) :
+    BinPcsCModel.pextM pf k i = if valAt T k i = bad then zero else extW b (valAt T k i).toNat := by
+  rw [← proofValue?_getD, (h.val k i hk).1]
+  split <;> rfl
 
 theorem Lies.length {α : Type} {b : Bytes} {n : Nat} {f : Nat → α} {u : UInt64} {l : List α} (h : Lies b n f u l) :
     W b u.toNat = l.length := by rw [h.2]; exact (items_length _ _ _ _).symm
@@ -994,8 +1041,8 @@ theorem getD_whole {α : Type} {l : List α} {i : Nat} {c : Prop} [Decidable c] 
 /-- Element `i mod 2` of pair `i / 2` of a list of pairs. -/
 theorem pair_spec {b : Bytes} (hb : b.length < 2 ^ 64) {T : Mt b} {s : UInt64} {l : List (E × E)}
     (h : Lies b 10 (fun w => (extW b w, extW b (w + 5))) (Ops.tab T s) l) (i : UInt64) :
-    (let p := l.getD (i.toNat / 2) (zero, zero); if i.toNat % 2 = 0 then p.1 else p.2) =
-      (if item T s 10 (i / 2) (5 * (i % 2)) = bad then zero else extW b (item T s 10 (i / 2) (5 * (i % 2))).toNat) ∧
+    (l[i.toNat / 2]?.map fun p => if i.toNat % 2 = 0 then p.1 else p.2) =
+      (if item T s 10 (i / 2) (5 * (i % 2)) = bad then none else some (extW b (item T s 10 (i / 2) (5 * (i % 2))).toNat)) ∧
     (item T s 10 (i / 2) (5 * (i % 2)) ≠ bad → 8 * ((item T s 10 (i / 2) (5 * (i % 2))).toNat + 5) ≤ b.length) := by
   have d2 : (i / 2).toNat = i.toNat / 2 := by rw [UInt64.toNat_div]; rfl
   have m2 : (5 * (i % 2)).toNat = 5 * (i.toNat % 2) := by
@@ -1003,16 +1050,14 @@ theorem pair_spec {b : Bytes} (hb : b.length < 2 ^ 64) {T : Mt b} {s : UInt64} {
   have h10 : (10 : UInt64).toNat = 10 := rfl
   have hc := item_spec (n := 10) hb h (i / 2) (5 * (i % 2)) (by rw [m2, h10]; omega)
   rw [d2, m2, h10] at hc
-  dsimp only
-  rw [List.getD_eq_getElem?_getD]
   rcases hc with ⟨-, h1, h2, h3, h4⟩ | ⟨-, h1, h2⟩
-  · rw [ite_eq_right h1, h3, h2]
+  · rw [ite_eq_right h1, h3, h2, Option.map_some]
     refine ⟨?_, fun _ => by omega⟩
     by_cases p : i.toNat % 2 = 0
     · rw [ite_eq_left p, p]; rfl
-    · rw [ite_eq_right p, show i.toNat % 2 = 1 by omega]; rfl
+    · rw [ite_eq_right p, show i.toNat % 2 = 1 by omega]
   · rw [ite_eq_left h1, h2]
-    exact ⟨by split <;> rfl, fun g => absurd h1 g⟩
+    exact ⟨rfl, fun g => absurd h1 g⟩
 
 /-- `leNat` of word `j` of the digest at `p`. -/
 theorem digest_word (b : Bytes) (d p j : Nat) (hj : j < d) : leNat (((sl b d p).drop (8 * j)).take 8) = W b (p + j) := by
@@ -1072,7 +1117,7 @@ theorem table_reads {b : Bytes} (hb : b.length < 2 ^ 64) {dw : UInt64} (hd : 1 �
     · rw [ite_eq_right fun g => hs ((lt5 s).1 g), past _ hs]; exact ⟨by simp, fun g => absurd rfl g⟩
   case val =>
     intro k i hk4
-    unfold valAt BinPcsCModel.pextM
+    unfold valAt proofValue?
     by_cases h0 : k = 0
     · simp only [ite_eq_left h0]
       have hl := h.lanes.length
@@ -1091,11 +1136,11 @@ theorem table_reads {b : Bytes} (hb : b.length < 2 ^ 64) {dw : UInt64} (hd : 1 �
             items (extW b) 5 64 (1 + 320 * (i.toNat / 64)) := by
           rw [List.getD_eq_getElem?_getD]; unfold lst
           rw [items_get?, show (0 : UInt64).toNat = 0 from rfl, ite_eq_left (by omega), Option.getD_some]
-        rw [q1, List.getD_eq_getElem?_getD, items_get?, ite_eq_left (Nat.mod_lt _ (by decide)), Option.getD_some]
-        congr 1; omega
+        rw [q1, items_get?, ite_eq_left (Nat.mod_lt _ (by decide))]
+        congr 2; omega
       · have hv : (if i / 64 < Ops.word (Mt b) 0 then 1 + 5 * i else bad) = bad :=
           ite_eq_right fun g => c (by have := UInt64.lt_iff_toNat_lt.1 g; rw [hw, word_toNat] at this; exact hl ▸ this)
-        rw [hv, ite_eq_left rfl, List.getD_eq_getElem?_getD (l := pf.lanes), List.getElem?_eq_none (by omega)]
+        rw [hv, ite_eq_left rfl, List.getD_eq_getElem?_getD (l := pf.lanes), List.getElem?_eq_none (l := pf.lanes) (by omega)]
         exact ⟨rfl, fun g => absurd rfl g⟩
     simp only [ite_eq_right h0]
     by_cases h1 : k = 1
@@ -1107,7 +1152,7 @@ theorem table_reads {b : Bytes} (hb : b.length < 2 ^ 64) {dw : UInt64} (hd : 1 �
     by_cases h3 : k = 3
     · simp only [ite_eq_left h3]
       have := item_whole (n := 5) hb (by decide) h.final i
-      exact ⟨getD_whole this.1, this.2⟩
+      exact this
     simp only [ite_eq_right h3, ite_eq_right hk4]
     have hk : (k - 4).toNat = k.toNat - 4 := by
       have : ∀ m : UInt64, k ≠ m → k.toNat ≠ m.toNat := fun m hm e => hm (UInt64.toNat_inj.1 e)
@@ -1117,7 +1162,7 @@ theorem table_reads {b : Bytes} (hb : b.length < 2 ^ 64) {dw : UInt64} (hd : 1 �
     by_cases hs : (k - 4).toNat < pf.openings.length
     · rw [ite_eq_left ((lt5 _).2 hs), ← hk]
       have := item_whole (n := 5) hb (by decide) (op _ hs).2.1 i
-      exact ⟨getD_whole this.1, this.2⟩
+      exact this
     · rw [ite_eq_right fun g => hs ((lt5 _).1 g), ← hk, past _ hs]
       exact ⟨by simp, fun g => absurd rfl g⟩
   case pword =>
@@ -1435,6 +1480,12 @@ the nonce and the canopies' count each missing. -/
 #tooth empty_canopy : verdict (ofWords (small.take 19 ++ [2, 0, 2, 1, 2, 3, 4, 1, 2, 3, 4])) = 0 :=
   (verdict_eq _ (by decide +kernel)).trans (by decide +kernel)
 
-#assert_std_axioms decodeProof_eq parse_iff parse_reads decodeProof_inj
+/-- Replacing the first lane by the empty list cannot be hidden by zero defaults. -/
+#tooth short_lane_refused : ∀ (b : Bytes) (dw : UInt64) (T : Mt b) (pf : Proof),
+    valAt T 0 0 ≠ bad → ¬ Reads b dw T {pf with lanes := [] :: pf.lanes.drop 1} :=
+  fun _ _ _ _ live h => live ((h.bad_iff 0 0).2 rfl)
+
+#assert_std_axioms decodeProof_eq parse_iff parse_reads decodeProof_inj proofValue?_getD Reads.bad_iff
+  Reads.pext short_lane_refused
 
 end Dsig.Verifier.BinPcsBytesCSound
