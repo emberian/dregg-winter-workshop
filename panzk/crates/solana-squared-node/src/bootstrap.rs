@@ -30,6 +30,8 @@ const MINT_LEN: usize = 82;
 const UNITS: u32 = 200_000;
 /// What the operator, the authority and the watchtower are brought up to: fees, and the rent of a batch's record or an answer to a lapsed lease. Whoever may have to settle a batch gets what that takes beside it.
 const PURSE: u64 = 200_000_000;
+/// What the funder pays Solana for the transactions that fill the purses, and more.
+const FEES: u64 = 5_000_000;
 
 fn token(accounts: Vec<AccountMeta>, data: Vec<u8>) -> Instruction {
     Instruction { program_id: TOKEN, accounts, data }
@@ -160,6 +162,15 @@ pub fn bootstrap(dir: &Path, funder: &Path, payer_lamports: u64, faucet_lamports
     // What a faucet gives away, which `solana-squared faucet` pays under this key.
     let faucet = key("faucet.key")?.pubkey();
     purses.push((faucet, faucet_lamports));
+    // All of it is counted before the first is paid. A funder that runs dry in between leaves some purses full and no vault.
+    let mut lacks = FEES;
+    for (to, lamports) in &purses {
+        lacks = lacks.checked_add(lamports.saturating_sub(l1.balance(&to.to_bytes())?)).ok_or("more lamports than there are")?;
+    }
+    let has = l1.balance(&funder.pubkey().to_bytes())?;
+    if has < lacks {
+        return Err(format!("the funder {} has {has} lamports and this network's purses lack {lacks}: nobody was paid", funder.pubkey()));
+    }
     for (to, lamports) in purses {
         let paid = fund(&l1, &funder, &to, lamports).map_err(|e| format!("paying {to}: {e}"))?;
         println!("purse     {to} +{paid} lamports");

@@ -528,7 +528,7 @@ fn the_staging_script_runs_commands_of_this_program() {
     let dir = tempfile::tempdir().unwrap();
     let at = std::fs::canonicalize(dir.path()).unwrap();
     let mut seen = std::collections::BTreeSet::new();
-    for sub in [vec![], vec!["seed"], vec!["journey"], vec!["sync-manifest"]] {
+    for sub in [vec![], vec!["--vault", "checks"], vec!["seed"], vec!["journey"], vec!["sync-manifest"]] {
         let args = [&["--dry-run", "--rev", "trial1", "--web", "trial1", "--bin", BIN, "--deploy-dir", at.to_str().unwrap()][..], &sub[..]].concat();
         let (ok, said) = stage(&args, &[]);
         assert!(ok, "{sub:?}: {said}");

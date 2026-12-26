@@ -50,6 +50,7 @@ Permissionless self-proposal opens strictly after `last_settle_slot + force_wind
 Use a release host with Python 3.11 or newer, OpenSSL with Ed25519 support, the Solana CLI and user systemd. Install the matching node binary and built web release under `bin/<tag>/solana-squared` and `web/<tag>/` in the deployment directory. Keep the funder key and the Helius API key file private. Only the public, query-free RPC URL goes in the manifest.
 
 1. Prepare `vault_node.so` and `stake.so` with their matching opcode lists, `trampoline.so` and the circuit-bound `last_proof.so`. Set `VAULT_NODE_SO`, `SOLANA_SQUARED_STAKE_SO`, `SOLANA_SQUARED_TRAMPOLINE_SO` and `SOLANA_SQUARED_LAST_PROOF_SO` to their paths. Supply the actual batch, escape and epoch-key digests as nonzero 32-byte hex values in `SOLANA_SQUARED_BATCH_CIRCUIT`, `SOLANA_SQUARED_ESCAPE_CIRCUIT` and `SOLANA_SQUARED_EPOCH_KEY_HASH`. Keep the same settings across subcommands.
+   Until a verifier of your two circuits exists, choose the other vault: `--vault checks`. Its program `solana_squared_sbf.so` checks each batch's proof itself, `dsig_solana_sbf.so` checks the proofs of private notes that leave a frozen vault, and no digests are set. Build both with `cargo build-sbf --arch v3 -- --locked` in `dsig-v2/crates/solana-squared-sbf` and `dsig-v2/crates/dsig-solana-sbf`, or name them in `SSQ_CHECKS_SO` and `DSIG_SOLANA_SBF_SO`. The kind is fixed when `network` makes the keys.
 2. Preview the deployment. The script defaults to a dry run. In this example the release and web tags are both `trial1`.
 
 ```sh
@@ -62,6 +63,16 @@ scripts/stage-helius-devnet.sh --dry-run --rev trial1 --web trial1 playwright
 5. Run `up` then `stage`. Check `/ready` on each private node, `/network` through the onion gateway, `/ready` on the faucet and `/health` on the explorer. The public checks are `/node/network` and `/play/node/network`. Both must name the same proof vault and anchor. A public manifest can omit private relay addresses.
 6. Run `journey`, then `seed` and inspect its JSON. The proof network skips agents and bounty contracts. Credentials need an issuer. A browser purchase needs a live sell order. Run `playwright` with the staged web tag, seed another maker after a fill, then run `stranger`. Count a swap only after its nullifier and two payouts are certified and the batch settles. A new binary, configuration or web build requires a fresh stage and gate.
 7. To stop the trial, run `unstage` then `down`. Publication and public cutover are separate operator decisions. Review the dry runs for `sync-manifest`, `swap` and `back` before scheduling a change. To export a public copy separately, use `solana-squared manifest --manifest net/network.toml --out public.toml` and check it before publication.
+
+**What `swap` changes.** It writes every `solana2*` unit itself, from `bin/current` and `net-fi`: the nodes, the relays, the faucet, the explorer and the front. Units, drop-ins and boot links of the release before go into `swap-<rev>.was`, and so do the four links and the list of what ran. After it the machine starts the new network at boot and nothing of the old. The explorer's index is the new network's own. If a service or a route does not answer in time, `swap` puts all of it back and starts what ran before; `back` does the same later.
+
+* `SSQ_PUBLIC_BIND_ADDR` is where the TLS proxy reaches the front. When that is another machine, give this one's address on the private network, and list the proxy in `SSQ_BEHIND_PROXIES`.
+* The staged network needs ports of its own beside the one that runs: `--base-port`. `network` refuses ports that something listens on.
+* `--slot-len` sets how often there is a block: one in forty of the ledger's slots has one. With 5 slots of Solana in each, a visitor waits 80 seconds on average for a payment to be in a batch, and with 2 it is 32. A block has to reach every producer within four of those slots, so take 2 only where they are on one machine or near one another.
+* `SSQ_READY_SECONDS` is how long `swap` waits for each service. The members make their tickets' keys anew at every start, which took 80 seconds of one core each on a free machine: give several times what yours takes, since a swap that waits too short a time takes a good release back.
+* `bootstrap` counts all purses before it pays the first. A network of five producers with a pool took 121 SOL with `--vault checks`: 19 for the programs, 43 for the sealed circuits of private notes, and 9.3 to lend for settlements to each producer, the prover and the payer.
+* The two browser gates need Node 22.18 or later (`SSQ_NODE`), `npm ci` done in `dreggference/web`, and Playwright (`PLAYWRIGHT_NODE_MODULES`).
+* Rehearse all of it first against a validator on your machine: `SOLANA_SQUARED_L1_RPC_URL` and `SSQ_L1_RPC_PUBLIC` at `http://127.0.0.1:8899`. No provider key is read, and nothing is spent.
 
 ## Check a node before it starts
 

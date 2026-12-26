@@ -108,9 +108,14 @@ async function verifyNetworkInvariants({ stageUrl, nodeUrl, onionUrl }) {
   assert.equal(manifest.vault_address_hex, net.vault, "wrong manifest vault");
   assert.equal(manifest.execution?.mode, "l1-zk-proof");
   assert.equal(manifest.trampoline_program_id_hex, net.trampoline);
-  for (const field of ["stake", "decider", "batch_circuit", "escape_circuit", "epoch_key_hash"]) {
-    const bytes = manifest.custody?.[field];
-    assert.ok(Array.isArray(bytes) && bytes.length === 32 && bytes.some(Boolean), "invalid custody." + field);
+  // Beside a verifier the vault names that program and its circuits. A vault that checks proofs itself has none of them, and names who checks the proofs of notes.
+  if (manifest.custody) {
+    for (const field of ["stake", "decider", "batch_circuit", "escape_circuit", "epoch_key_hash"]) {
+      const bytes = manifest.custody[field];
+      assert.ok(Array.isArray(bytes) && bytes.length === 32 && bytes.some(Boolean), "invalid custody." + field);
+    }
+  } else {
+    assert.match(manifest.genesis_pool?.exit_verifier_hex ?? "", /^(?!0{64})[0-9a-f]{64}$/, "a vault that checks proofs itself needs an exit verifier");
   }
   const relays = manifest.relays;
   if (!ALLOW_NO_RELAYS) assert.ok(relays || onionUrl, "supply the local onion gateway for private relays");
@@ -271,6 +276,8 @@ try {
   const popupPages = [];
   const attachErrorListeners = (label, p) => {
     p.on("console", m => {
+      // A page that is served from this machine asks for relays beside its node, and the front has none there: Chromium writes such an answer to the console itself.
+      if (/^Failed to load resource/.test(m.text()) && /\/(relays|networks)$/.test(m.location().url)) return;
       if (m.type() === "error") consoleErrors.push(`${label}: ${m.text()}`);
     });
     p.on("pageerror", err => consoleErrors.push(`${label}: ${String(err)}`));

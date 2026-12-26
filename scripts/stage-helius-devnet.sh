@@ -44,6 +44,12 @@ BIN_TAG="${SSQ_BIN_TAG:-$REV}"
 BIN="${SOLANA_SQUARED_BIN:-}"
 WEB_TAG="${SSQ_WEB_TAG:-}"
 
+# Which vault settles the batches. `custody`: Lean's vault_node.so beside a program that verifies the network's two circuits (last_proof.so).
+# `checks`: solana_squared_sbf.so, which checks each batch's proof itself, with dsig_solana_sbf.so for private notes that leave a frozen vault.
+VAULT_KIND="${SSQ_VAULT:-custody}"
+CHECKS_SO="${SSQ_CHECKS_SO:-$REPO_ROOT/dsig-v2/crates/solana-squared-sbf/target/deploy/solana_squared_sbf.so}"
+NOTES_SO="${DSIG_SOLANA_SBF_SO:-$REPO_ROOT/dsig-v2/crates/dsig-solana-sbf/target/deploy/dsig_solana_sbf.so}"
+
 # Lean & verifier SBF binaries (single source of truth for Devnet staging & cutover)
 VAULT_NODE_SO="${VAULT_NODE_SO:-$REPO_ROOT/dsig-v2/crates/crossing-counter-sbf/artifacts/vault_node.so}"
 VAULT_NODE_OPCODES="${VAULT_NODE_OPCODES:-${VAULT_NODE_SO%.so}.opcodes}"
@@ -71,6 +77,9 @@ PUBLIC_EXPLORER_ADDR="${SSQ_PUBLIC_EXPLORER_ADDR:-127.0.0.1:19892}"
 # Proof-settled multi-seat + pool + GGM tickets + HORNET relays topology
 PRODUCERS="${SSQ_PRODUCERS:-30,25,20,15,10}"
 SEATS="${SSQ_SEATS:-16}"
+# Slots of Solana in one of the ledger's, of which one in forty has a block: with 5 a visitor waits 80 s for one on average, with 2 it is 32 s. A block has to
+# reach every producer within four of the ledger's slots, and a node looks at a remote Solana every 2 s and draws two slots back: 2 is the least that misses none.
+SLOT_LEN="${SSQ_SLOT_LEN:-5}"
 TICKET_BITS="${SSQ_TICKET_BITS:-12}"
 TICKETS="${SSQ_TICKETS:-4096}"
 RELAYS="${SSQ_RELAYS:-2}"
@@ -104,6 +113,8 @@ EXEC_WRAPPER="${SSQ_EXEC_WRAPPER:-}"
 STAGE_SEED_CMD="${STAGE_SEED_CMD:-}"
 PLAYWRIGHT_NODE_MODULES="${PLAYWRIGHT_NODE_MODULES:-$HOME/tools/playwright/node_modules}"
 PLAYWRIGHT_SHOTS="${PLAYWRIGHT_SHOTS:-}"
+# The two browser gates import TypeScript and Vite 7: Node 22.18 or later, and `npm ci` done in dreggference/web beside the scripts.
+NODE_BIN="${SSQ_NODE:-node}"
 
 usage() {
   cat <<'EOF'
@@ -113,7 +124,8 @@ Usage:
 Subcommands:
   plan          Preview network, program, bootstrap, up and stage (default).
   program       After network, deploy vault_node.so, stake.so, trampoline.so
-                and the external last_proof.so at the generated addresses.
+                and the external last_proof.so at the generated addresses. With
+                `--vault checks`: solana_squared_sbf.so, trampoline.so, dsig_solana_sbf.so.
   network       Run `solana-squared keygen` for a proof-settled multi-seat
                 network with DRGPOOL5 pool, GGM ticket slabs, 2 HORNET relays,
                 GPU VkPipelineCache env, and unified /node + /play/node front.toml.
@@ -153,10 +165,14 @@ Options:
   --rev SHA                   Release revision tag (default: git short HEAD).
   --bin PATH                  Path to `solana-squared` binary.
   --web TAG                   Web release directory tag under `<deploy-dir>/web/<TAG>`.
+  --vault custody|checks      Lean's vault beside a verifier of the network's circuits (default), or the
+                              vault that checks each batch's proof itself. Fixed at `network`.
   --funder-key PATH           Devnet deployer/funder keypair JSON path.
   --solana-bin-dir PATH       Directory containing `solana`.
   --producers CSV             Unequal producer stakes (4..7 entries; default: 30,25,20,15,10).
   --seats N                   Slot-encryption seats (default: 16).
+  --slot-len N                Slots of Solana in one of the ledger's (default: 5, a block every 80 s on
+                              average. 2 gives one every 32 s where all producers are on one machine).
   --ticket-bits N             Legacy width (default 12, normalized to 0 by producer keygen).
   --tickets N                 GGM single-use ticket slab size (power of 2; default: 4096).
   --relays N                  Number of seat-vouched HORNET relays (default: 2).
@@ -236,10 +252,12 @@ while [[ $# -gt 0 ]]; do
     --rev) REV="$2"; BIN_TAG="$2"; shift 2 ;;
     --bin) BIN="$2"; shift 2 ;;
     --web) WEB_TAG="$2"; shift 2 ;;
+    --vault) VAULT_KIND="$2"; shift 2 ;;
     --funder-key) FUNDER_KEY="$2"; shift 2 ;;
     --solana-bin-dir) SOLANA_BIN_DIR="$2"; shift 2 ;;
     --producers) PRODUCERS="$2"; shift 2 ;;
     --seats) SEATS="$2"; shift 2 ;;
+    --slot-len) SLOT_LEN="$2"; shift 2 ;;
     --ticket-bits) TICKET_BITS="$2"; shift 2 ;;
     --tickets) TICKETS="$2"; shift 2 ;;
     --relays) RELAYS="$2"; shift 2 ;;
@@ -300,6 +318,7 @@ fi
 
 # --- Invariant checks (run in BOTH --dry-run and --execute-stage!) ---
 validate_topology() {
+  case "$VAULT_KIND" in custody|checks) ;; *) die "--vault is custody or checks (got '$VAULT_KIND')" ;; esac
   case "$(basename "$VAULT_NODE_SO")" in
     solana_squared_sbf*.so)
       die "refusing legacy Rust vault binary '$VAULT_NODE_SO': deploy Lean vault_node.so (scripts/emit-all solift/vault-node)"
@@ -310,6 +329,7 @@ validate_topology() {
   [[ "$PUBLIC_FAUCET_FUNDS" =~ ^[1-9][0-9]*$ ]] || die "fund the public faucet"
   [[ "$PROVERS" =~ ^[1-9][0-9]{0,4}$ && "$BASE_PORT" =~ ^[1-9][0-9]{0,4}$ ]] || die "invalid prover count or base port"
   [[ "$READY_SECONDS" =~ ^[1-9][0-9]*$ && "$SEATS" =~ ^[1-9][0-9]{0,3}$ ]] || die "invalid timeout or seat count"
+  [[ "$SLOT_LEN" =~ ^[1-9][0-9]{0,2}$ ]] || die "--slot-len must be 1..999"
   [[ "$PRODUCERS" != *, ]] || die "trailing comma in --producers"
   if (( (TICKETS & (TICKETS - 1)) != 0 )); then
     die "--tickets must be a power of two (got '$TICKETS')"
@@ -333,20 +353,32 @@ validate_topology() {
   if (( all_equal == 1 )); then
     die "--producers '$PRODUCERS' has equal stakes; use unequal stakes (e.g. 30,25,20,15,10)"
   fi
+  [[ "$DEPLOY_DIR" != *[[:space:]]* ]] || die "unit files name the deployment directory: no spaces in it"
   python3 -I - "$SEATS" "$PRODUCERS" "$BASE_PORT" "$PROVERS" \
     "$STAGE_BIND_ADDR" "$STAGE_FAUCET_ADDR" "$STAGE_EXPLORER_ADDR" "$STAGE_ONION_GW_ADDR" \
-    "$PUBLIC_BIND_ADDR" "$PUBLIC_FAUCET_ADDR" "$PUBLIC_EXPLORER_ADDR" <<'PY'
-import sys
+    "$PUBLIC_BIND_ADDR" "$PUBLIC_FAUCET_ADDR" "$PUBLIC_EXPLORER_ADDR" "$BEHIND_PROXIES" <<'PY'
+import ipaddress, sys
 base, provers = map(int, sys.argv[3:5])
 n = len(sys.argv[2].split(","))
 used = {base + i for i in [*range(10 + n), *range(74, 74 + provers + 4)]}
 if max(used) > 65535:
     sys.exit("cluster ports exceed 65535")
-for addr in sys.argv[5:]:
+# The public front is where the TLS proxy reaches it, which is another interface of this machine when the proxy is another machine.
+# Everything else is asked by the front alone and stays on loopback.
+for i, addr in enumerate(sys.argv[5:12]):
     host, _, port = addr.rpartition(":")
-    if host != "127.0.0.1" or not port.isdigit() or not 0 < int(port) <= 65535 or int(port) in used:
-        sys.exit(f"invalid or overlapping loopback address: {addr}")
+    try:
+        ip = ipaddress.IPv4Address(host)
+    except ValueError:
+        sys.exit(f"not an IPv4 address and a port: {addr}")
+    if (i != 4 and host != "127.0.0.1") or ip.is_unspecified or not port.isdigit() or not 0 < int(port) <= 65535 or int(port) in used:
+        sys.exit(f"invalid or overlapping {'public front' if i == 4 else 'loopback'} address: {addr}")
     used.add(int(port))
+for proxy in [x.strip() for x in sys.argv[12].split(",") if x.strip()]:
+    try:
+        ipaddress.ip_address(proxy)
+    except ValueError:
+        sys.exit(f"SSQ_BEHIND_PROXIES lists addresses, and {proxy} is none")
 of = int(sys.argv[1])
 stakes = [int(x) for x in sys.argv[2].split(",")]
 total = sum(stakes)
@@ -378,6 +410,13 @@ PY
 
 validate_sbf_artifacts() {
   local f
+  if [[ "$VAULT_KIND" == checks ]]; then
+    for f in "$CHECKS_SO" "$TRAMPOLINE_SO" "$NOTES_SO"; do
+      note "program $f"
+      if [[ "$EXECUTE" == 1 ]]; then [[ -s "$f" ]] || die "missing program $f"; fi
+    done
+    return
+  fi
   for f in "$VAULT_NODE_SO" "$STAKE_SO" "$TRAMPOLINE_SO" "$LAST_PROOF_SO"; do
     note "program $f"
     if [[ "$EXECUTE" == 1 ]]; then [[ -s "$f" ]] || die "missing program $f"; fi
@@ -391,7 +430,13 @@ validate_sbf_artifacts() {
 # Build temporary Solana CLI config reading Helius API key from mode-0600 file (never on argv)
 write_solana_cli_cfg() {
   local cli_cfg="$1/solana-cli.yml"
-  if [[ "$EXECUTE" -eq 1 ]]; then
+  if [[ "$EXECUTE" -eq 1 && "$L1_RPC_NODES" =~ ^http://127\.0\.0\.1:[0-9]+/?$ ]]; then
+    # A validator on this machine wants no key: a rehearsal of every step, the swap and the way back included, spends nothing.
+    (
+      umask 077
+      printf 'json_rpc_url: "%s"\nwebsocket_url: ""\nkeypair_path: ""\naddress_labels: {}\ncommitment: confirmed\n' "${L1_RPC_NODES%/}" > "$cli_cfg"
+    ) || return 1
+  elif [[ "$EXECUTE" -eq 1 ]]; then
     [[ -r "$HELIUS_API_KEY_FILE" ]] || die "missing Helius API key file: $HELIUS_API_KEY_FILE"
     (
       umask 077
@@ -488,19 +533,25 @@ PY
 }
 
 render_node_env() {
+  local vault="$VAULT_NODE_SO" batch="${SOLANA_SQUARED_BATCH_CIRCUIT:-}" escape="${SOLANA_SQUARED_ESCAPE_CIRCUIT:-}"
+  # keygen makes the vault beside a verifier for a network that names both circuits, and one that checks proofs itself for a network that names neither.
+  if [[ "$VAULT_KIND" == checks ]]; then vault="$CHECKS_SO" batch="" escape=""; fi
   cat <<EOF
+SSQ_VAULT=${VAULT_KIND}
+SSQ_CHECKS_SO=${CHECKS_SO}
+DSIG_SOLANA_SBF_SO=${NOTES_SO}
 SOLANA_SQUARED_L1_RPC_URL=${L1_RPC_NODES}
 HELIUS_API_KEY_FILE=${HELIUS_API_KEY_FILE}
 SSQ_L1_DIR=${L1_DIR}
 SSQ_FLOOR_DIR=${FLOOR_DIR}
 SOLANA_SQUARED_TRAMPOLINE_SO=${TRAMPOLINE_SO}
-SOLANA_SQUARED_SBF_SO=${VAULT_NODE_SO}
+SOLANA_SQUARED_SBF_SO=${vault}
 VAULT_NODE_OPCODES=${VAULT_NODE_OPCODES}
 STAKE_OPCODES=${STAKE_OPCODES}
 SOLANA_SQUARED_STAKE_SO=${STAKE_SO}
 SOLANA_SQUARED_LAST_PROOF_SO=${LAST_PROOF_SO}
-SOLANA_SQUARED_BATCH_CIRCUIT=${SOLANA_SQUARED_BATCH_CIRCUIT:-}
-SOLANA_SQUARED_ESCAPE_CIRCUIT=${SOLANA_SQUARED_ESCAPE_CIRCUIT:-}
+SOLANA_SQUARED_BATCH_CIRCUIT=${batch}
+SOLANA_SQUARED_ESCAPE_CIRCUIT=${escape}
 SOLANA_SQUARED_EPOCH_KEY_HASH=${SOLANA_SQUARED_EPOCH_KEY_HASH:-}
 DSIG_VULKAN_CACHE_DIR=${VK_CACHE_DIR}
 VK_DRIVER_FILES=${VK_DRIVER_FILES_VAL}
@@ -541,8 +592,8 @@ EOF
   fi
 }
 
-# Convert keygen's 32-byte seeds to temporary Solana keypairs. Verify all
-# four public keys before spending anything, even on a resumed deployment.
+# Convert keygen's 32-byte seeds to temporary Solana keypairs. Verify every
+# public key before spending anything, even on a resumed deployment.
 cmd_program() (
   if [[ -r "$NET_DIR/node.env" ]]; then load_node_env; fi
   validate_topology
@@ -551,14 +602,19 @@ cmd_program() (
     [[ -r "$NET_DIR/node.env" && -r "$FUNDER_KEY" ]] || die "run network first and provide --funder-key"
     tmp="$(mktemp -d "$NET_DIR/.deploy.XXXXXXXX")"
     trap 'rm -rf -- "$tmp"' EXIT
-    python3 -I - "$NET_DIR" "$tmp" <<'PY'
+    python3 -I - "$NET_DIR" "$tmp" "$VAULT_KIND" <<'PY'
 import json, pathlib, subprocess, sys, tomllib
-net, out = map(pathlib.Path, sys.argv[1:])
+net, out = map(pathlib.Path, sys.argv[1:3])
 m = tomllib.loads((net / "network.toml").read_text())
-ids = {"program": bytes.fromhex(m["program_id_hex"]), "trampoline": bytes.fromhex(m["trampoline_program_id_hex"]),
-       "stake": bytes(m["custody"]["stake"]), "decider": bytes(m["custody"]["decider"])}
-if len(set(ids.values())) != 4:
-    sys.exit("the four programs need distinct keys")
+ids = {"program": bytes.fromhex(m["program_id_hex"]), "trampoline": bytes.fromhex(m["trampoline_program_id_hex"])}
+if (m.get("custody") is None) != (sys.argv[3] == "checks"):
+    sys.exit(f"network.toml is not of a network with the vault that node.env names ({sys.argv[3]})")
+if sys.argv[3] == "checks":
+    ids["verifier"] = bytes.fromhex(m["genesis_pool"]["exit_verifier_hex"])
+else:
+    ids |= {"stake": bytes(m["custody"]["stake"]), "decider": bytes(m["custody"]["decider"])}
+if len(set(ids.values())) != len(ids):
+    sys.exit("the programs need distinct keys")
 for name, expected in ids.items():
     seed = bytes.fromhex((net / "keys" / (name + ".key")).read_text())
     # RFC 8410 Ed25519 PKCS#8 prefix. No key material on argv or stdout.
@@ -571,6 +627,12 @@ PY
   fi
   validate_sbf_artifacts
   cli_cfg="$(write_solana_cli_cfg "$tmp")"
+  if [[ "$VAULT_KIND" == checks ]]; then
+    deploy_sbf "$cli_cfg" "$tmp/program.json" "$CHECKS_SO" solana_squared_sbf.so
+    deploy_sbf "$cli_cfg" "$tmp/trampoline.json" "$TRAMPOLINE_SO" trampoline.so
+    deploy_sbf "$cli_cfg" "$tmp/verifier.json" "$NOTES_SO" dsig_solana_sbf.so
+    return
+  fi
   deploy_sbf "$cli_cfg" "$tmp/program.json" "$VAULT_NODE_SO" vault_node.so
   deploy_sbf "$cli_cfg" "$tmp/stake.json" "$STAKE_SO" stake.so
   deploy_sbf "$cli_cfg" "$tmp/trampoline.json" "$TRAMPOLINE_SO" trampoline.so
@@ -583,7 +645,12 @@ load_node_env() {
   # shellcheck disable=SC1090
   source "$NET_DIR/node.env"
   set +a
-  VAULT_NODE_SO="$SOLANA_SQUARED_SBF_SO"
+  VAULT_KIND="${SSQ_VAULT:-custody}"
+  if [[ "$VAULT_KIND" == checks ]]; then
+    CHECKS_SO="$SSQ_CHECKS_SO" NOTES_SO="$DSIG_SOLANA_SBF_SO"
+  else
+    VAULT_NODE_SO="$SOLANA_SQUARED_SBF_SO"
+  fi
   STAKE_SO="$SOLANA_SQUARED_STAKE_SO"
   TRAMPOLINE_SO="$SOLANA_SQUARED_TRAMPOLINE_SO"
   LAST_PROOF_SO="$SOLANA_SQUARED_LAST_PROOF_SO"
@@ -600,8 +667,25 @@ cmd_network() {
     [[ -d "$L1_DIR" && -d "$L1_DIR/../verifier" && -s "$L1_DIR/../solana_squared_root.semstate" ]] || die "missing rooms, verifier or root beside $L1_DIR"
     local pin
     for pin in SOLANA_SQUARED_BATCH_CIRCUIT SOLANA_SQUARED_ESCAPE_CIRCUIT SOLANA_SQUARED_EPOCH_KEY_HASH; do
+      [[ "$VAULT_KIND" == custody ]] || break
       [[ "${!pin:-}" =~ ^[[:xdigit:]]{64}$ && ! "${!pin}" =~ ^0+$ ]] || die "set $pin to the nonzero 32-byte digest in hex"
     done
+    # keygen writes these ports into every node's file and into the manifest. The network that runs listens from its own base port on
+    # (18800 on the first public host), so a port that is taken is found out here and not when `up` starts nodes that cannot bind.
+    python3 -I - "$BASE_PORT" "$PROVERS" "$PRODUCERS" "$STAGE_BIND_ADDR" "$STAGE_FAUCET_ADDR" "$STAGE_EXPLORER_ADDR" "$STAGE_ONION_GW_ADDR" <<'PY' || die "something listens where this network would: choose another --base-port or stage address"
+import socket, sys
+base, provers = int(sys.argv[1]), int(sys.argv[2])
+n = len(sys.argv[3].split(","))
+ports = {base + i for i in [*range(10 + n), *range(74, 74 + provers + 4)]} | {int(a.rpartition(":")[2]) for a in sys.argv[4:]}
+busy = []
+for port in sorted(ports):
+    with socket.socket() as s:
+        s.settimeout(2)
+        if s.connect_ex(("127.0.0.1", port)) == 0:
+            busy.append(port)
+if busy:
+    sys.exit("in use on 127.0.0.1: " + " ".join(map(str, busy)))
+PY
   fi
   run_cmd mkdir -p "$VK_CACHE_DIR"
   run_cmd chmod 700 "$VK_CACHE_DIR"
@@ -617,6 +701,7 @@ cmd_network() {
     --producers "$PRODUCERS"
     --seats "$SEATS"
     --slot-orders
+    --slot-len "$SLOT_LEN"
     --ticket-bits "$TICKET_BITS"
     --tickets "$TICKETS"
     --relays "$RELAYS"
@@ -674,7 +759,7 @@ PY
     mkdir -p "$NET_DIR/logs"
 
     # Hard post-keygen audit: refuse any regression to committee mode, --no-pool, or missing tickets/relays/GPU
-    python3 -I - "$NET_DIR" "$USE_GPU" "$TICKETS" "$PRODUCERS" <<'PY'
+    python3 -I - "$NET_DIR" "$USE_GPU" "$TICKETS" "$PRODUCERS" "$VAULT_KIND" <<'PY'
 import os, sys, tomllib
 net_dir, want_gpu = sys.argv[1], sys.argv[2] == "1"
 with open(os.path.join(net_dir, "network.toml"), "rb") as f:
@@ -685,7 +770,10 @@ assert m["ticket_slab"]["tickets"] == int(sys.argv[3]), "wrong GGM slab size"
 assert m["ticket_bits"] == 0, "unexpected producer ticket policy"
 assert m["genesis_pool"]["flow_epoch_key_hex"], "Flow key missing"
 assert len(m["producers"]["list"]) == len(sys.argv[4].split(",")), "producer count"
-for name in ("stake", "decider", "batch_circuit", "escape_circuit", "epoch_key_hash"):
+if sys.argv[5] == "checks":
+    assert m.get("custody") is None, "a vault that checks proofs itself has no custody programs: this program made the other kind"
+    assert any(bytes.fromhex(m["genesis_pool"]["exit_verifier_hex"])), "exit verifier missing"
+for name in ("stake", "decider", "batch_circuit", "escape_circuit", "epoch_key_hash") if sys.argv[5] == "custody" else ():
     key = bytes(m["custody"][name])
     assert len(key) == 32 and any(key), f"missing custody.{name}"
 assert "relays" in m and m["relays"] is not None, "relays missing (2 HORNET relays required)"
@@ -988,6 +1076,16 @@ for path in sorted(files):
 PY
 }
 
+check_gate_tools() {
+  "$NODE_BIN" -e 'const [a, b] = process.versions.node.split(".").map(Number); process.exit(a > 22 || (a === 22 && b >= 18) ? 0 : 1)' \
+    || die "the browser gates need Node 22.18 or later: name it in SSQ_NODE"
+  local d
+  for d in vite esbuild; do
+    [[ -d "$REPO_ROOT/dreggference/web/node_modules/$d" ]] || die "no $d in dreggference/web/node_modules: run npm ci there"
+  done
+  [[ -d "$PLAYWRIGHT_NODE_MODULES/playwright" ]] || die "no Playwright in $PLAYWRIGHT_NODE_MODULES: name its node_modules in PLAYWRIGHT_NODE_MODULES"
+}
+
 cmd_playwright() {
   local script="$REPO_ROOT/dreggference/web/scripts/demo-flow-e2e.mjs"
   local stage_url="http://$STAGE_BIND_ADDR" onion_url="http://$STAGE_ONION_GW_ADDR" identity
@@ -995,6 +1093,7 @@ cmd_playwright() {
   if [[ "$EXECUTE" == 1 ]]; then
     rm -f -- "$stamp"
     [[ -n "$WEB_TAG" ]] || die "playwright requires --web"
+    check_gate_tools
     [[ "$UNIFY_PLAY_ALIAS" == 1 ]] || die "release gate requires unified /play/node"
     identity="$(gate_identity "$WEB_TAG")"
     printf '%s\n' "$identity" | cmp -s - "$NET_DIR/.stage-id" || die "restart stage with the selected release"
@@ -1002,7 +1101,7 @@ cmd_playwright() {
     require_active ssqnew-relay-first ssqnew-relay-second ssqnew-onion-gateway ssqnew-front
   fi
   (( ${#EXTRA_ARGS[@]} == 0 )) || die "release gate does not accept forwarded arguments"
-  local pw_args=(node "$script" --stage-url "$stage_url" --node-url "$stage_url/node" --onion-url "$onion_url")
+  local pw_args=("$NODE_BIN" "$script" --stage-url "$stage_url" --node-url "$stage_url/node" --onion-url "$onion_url")
   if [[ -n "$PLAYWRIGHT_SHOTS" ]]; then pw_args+=(--shots "$PLAYWRIGHT_SHOTS"); fi
   if [[ "$EXECUTE" == 1 ]]; then
     NODE_PATH="$PLAYWRIGHT_NODE_MODULES" "${pw_args[@]}"
@@ -1016,13 +1115,14 @@ cmd_playwright() {
 cmd_stranger() {
   local script="$REPO_ROOT/dreggference/web/scripts/stranger-journey-e2e.mjs"
   local stage_url="http://$STAGE_BIND_ADDR"
-  local sw_args=(node "$script" --site "$stage_url" --node "$stage_url/node" --require-flow)
+  local sw_args=("$NODE_BIN" "$script" --site "$stage_url" --node "$stage_url/node" --require-flow)
   if [[ -n "$PLAYWRIGHT_SHOTS" ]]; then
     sw_args+=(--shots "$PLAYWRIGHT_SHOTS")
   fi
   sw_args+=(${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"})
 
   if [[ "$EXECUTE" -eq 1 ]]; then
+    check_gate_tools
     [[ -r "$script" ]] || die "missing incognito stranger Playwright script: $script"
     NODE_PATH="$PLAYWRIGHT_NODE_MODULES" STAGE_URL="$stage_url" "${sw_args[@]}"
     note "Incognito zero-extension stranger journey passed against $stage_url"
@@ -1030,6 +1130,83 @@ cmd_stranger() {
     printf '[dry-run] NODE_PATH=%s STAGE_URL=%s %s\n' \
       "$PLAYWRIGHT_NODE_MODULES" "$stage_url" "$(quote_cmd "${sw_args[@]}")"
   fi
+}
+
+# The units of the public network are this script's: every one that the swap starts is written by it, from `bin/current` and `net-fi`.
+# A host that ran earlier releases has units and drop-ins that name other binaries (a front at `bin/door`, a faucet at `bin/faucet`,
+# a sequencer held to one build by a drop-in), and a network started on those runs the old programs.
+render_node_unit() {
+  cat <<EOF
+[Unit]
+Description=Solana² Devnet node %i
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+EnvironmentFile=${DEPLOY_DIR}/net-fi/node.env
+ExecStart=${DEPLOY_DIR}/bin/current/solana-squared node --config ${DEPLOY_DIR}/net-fi/%i.toml
+Restart=always
+RestartSec=2
+TimeoutStopSec=30
+LimitNOFILE=65536
+MemoryMax=${NODE_MEMORY_MAX}
+UMask=0077
+NoNewPrivileges=true
+StandardOutput=append:${DEPLOY_DIR}/net-fi/logs/%i.log
+StandardError=append:${DEPLOY_DIR}/net-fi/logs/%i.log
+
+[Install]
+WantedBy=default.target
+EOF
+}
+
+# NAME DESCRIPTION WITH_NODE_ENV ARGUMENTS...: a service of the public network beside its nodes.
+render_side_unit() {
+  local name="$1" what="$2" env="$3"
+  shift 3
+  cat <<EOF
+[Unit]
+Description=Solana² Devnet: ${what}
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+EOF
+  if [[ "$env" == 1 ]]; then printf 'EnvironmentFile=%s/net-fi/node.env\n' "$DEPLOY_DIR"; fi
+  cat <<EOF
+ExecStart=${DEPLOY_DIR}/bin/current/solana-squared $*
+Restart=always
+RestartSec=2
+LimitNOFILE=65536
+MemoryMax=2G
+UMask=0077
+NoNewPrivileges=true
+StandardOutput=append:${DEPLOY_DIR}/net-fi/logs/${name}.log
+StandardError=append:${DEPLOY_DIR}/net-fi/logs/${name}.log
+
+[Install]
+WantedBy=default.target
+EOF
+}
+
+# The explorer's index is the staged one, beside the network it is of: an index of the network before would answer for this one.
+install_public_units() {
+  local r1_addr="$1" r1_key="$2" r2_addr="$3" door_addr="$4" net="$DEPLOY_DIR/net-fi"
+  render_node_unit | write_file_or_preview "$UNITS/solana2@.service" 644
+  render_side_unit front "the site and the node's public door" 0 front --config "$net/front.toml" \
+    | write_file_or_preview "$UNITS/solana2-front.service" 644
+  render_side_unit faucet "test lamports for accounts that ask" 1 faucet --network "$net/network.toml" --key-file "$net/keys/faucet.key" \
+    --ledger "$net/faucet-paid.txt" --bind-addr "$PUBLIC_FAUCET_ADDR" --here 20000000 --above 3000000 --daily 50 \
+    | write_file_or_preview "$UNITS/solana2-faucet.service" 644
+  render_side_unit explorer "the explorer's index" 1 explorer --network "$net/network.toml" --data "$net/explorer" --bind-addr "$PUBLIC_EXPLORER_ADDR" \
+    | write_file_or_preview "$UNITS/solana2-explorer.service" 644
+  render_relay_unit "second" "$r2_addr" "$door_addr" "$r1_key" | write_file_or_preview "$UNITS/solana2-relay-second.service" 644
+  render_relay_unit "first" "$r1_addr" "$r2_addr" "" | write_file_or_preview "$UNITS/solana2-relay-first.service" 644
+  printf '[Service]\nMemoryMax=%s\n' "$PROVER_MEMORY_MAX" \
+    | write_file_or_preview "$UNITS/solana2@prover-0.service.d/memory.conf" 644
 }
 
 render_relay_unit() {
@@ -1090,12 +1267,15 @@ room_name, _, key_keccak = room_raw.partition(":")
 if m["light_client_url"] != public_url or m["sequencer_url"] != public_url:
     sys.exit("manifest does not point at the public front")
 ssq = doc.setdefault("solana_squared", {})
-for stale in ("relays", "exit_verifier", "producers"):
+for stale in ("relays", "exit_verifier", "producers", "stake_program_id", "decider_program_id", "force_window"):
     ssq.pop(stale, None)
-custody = m["custody"]
-ssq["stake_program_id"] = b58(bytes(custody["stake"]).hex())
-ssq["decider_program_id"] = b58(bytes(custody["decider"]).hex())
-ssq["force_window"] = custody["force_window"]
+custody = m.get("custody")
+if custody:
+    ssq["stake_program_id"] = b58(bytes(custody["stake"]).hex())
+    ssq["decider_program_id"] = b58(bytes(custody["decider"]).hex())
+    ssq["force_window"] = custody["force_window"]
+elif m.get("genesis_pool"):
+    ssq["exit_verifier"] = b58(m["genesis_pool"]["exit_verifier_hex"])
 ssq["tickets"] = m["ticket_slab"]["tickets"]
 ssq["name"] = m.get("name", ssq.get("name", "Solana² Devnet"))
 ssq["rpc"] = m.get("l1_rpc_url", "https://api.devnet.solana.com")
@@ -1179,6 +1359,30 @@ active_units() {
   systemctl --user --no-pager --plain --no-legend --type=service --state=active list-units 'solana2*' | awk '{print $1}'
 }
 
+# The unit files and drop-in directories of the public network, and the links by which some of them start with the machine.
+WANTS="$UNITS/default.target.wants"
+public_unit_paths() {
+  [[ -d "$UNITS" ]] || return 0
+  find "$UNITS" -mindepth 1 -maxdepth 1 -name 'solana2*' ! -name '*.tmp.*' ! -name '*.next.*' -printf '%f\n' | LC_ALL=C sort
+}
+public_wants() {
+  [[ -d "$WANTS" ]] || return 0
+  find "$WANTS" -mindepth 1 -maxdepth 1 -type l -name 'solana2*' -printf '%f\n' | LC_ALL=C sort
+}
+
+# Units and boot links of the release that is leaving go into the rollback directory, never away: `back` and a failed swap put the saved ones in their place.
+set_aside_units() {
+  local to file
+  to="$(mktemp -d "$BACKUP/set-aside.XXXXXXXX")"
+  mkdir "$to/units" "$to/wants"
+  while IFS= read -r file; do
+    mv -- "$UNITS/$file" "$to/units/$file"
+  done < <(public_unit_paths)
+  while IFS= read -r file; do
+    mv -- "$WANTS/$file" "$to/wants/$file"
+  done < <(public_wants)
+}
+
 snapshot() {
   local file
   for file in net-fi bin/current bin/door web/current; do
@@ -1191,13 +1395,14 @@ snapshot() {
   active_units > "$BACKUP/services"
   cp -p "$PUBLISH"/devnet.{toml,json} "$BACKUP/"
   cp -p "$NET_DIR/sequencer.toml" "$BACKUP/"
-  for file in "${unit_files[@]}"; do
+  mkdir -p "$BACKUP/units" "$BACKUP/wants"
+  while IFS= read -r file; do
     [[ ! -L "$UNITS/$file" ]] || die "unexpected linked unit: $file"
-    if [[ -f "$UNITS/$file" ]]; then
-      mkdir -p "$BACKUP/units/$(dirname "$file")"
-      cp -p "$UNITS/$file" "$BACKUP/units/$file"
-    fi
-  done
+    cp -a -- "$UNITS/$file" "$BACKUP/units/$file"
+  done < <(public_unit_paths)
+  while IFS= read -r file; do
+    cp -a -- "$WANTS/$file" "$BACKUP/wants/$file"
+  done < <(public_wants)
   touch "$BACKUP/ready"
 }
 
@@ -1211,13 +1416,10 @@ restore_release() {
   for file in net-fi bin/current bin/door web/current; do
     replace_link "$(cat "$BACKUP/$file")" "$DEPLOY_DIR/$file"
   done
-  for file in "${unit_files[@]}"; do
-    if [[ -f "$BACKUP/units/$file" ]]; then
-      replace_file "$BACKUP/units/$file" "$UNITS/$file"
-    else
-      rm -f -- "$UNITS/$file"
-    fi
-  done
+  set_aside_units
+  mkdir -p "$UNITS" "$WANTS"
+  cp -a -- "$BACKUP/units/." "$UNITS/"
+  cp -a -- "$BACKUP/wants/." "$WANTS/"
   replace_file "$BACKUP/sequencer.toml" "$NET_DIR/sequencer.toml"
   publish_manifest "$BACKUP"
   systemctl --user daemon-reload
@@ -1240,8 +1442,6 @@ restore_release() {
   fi
   mv "$BACKUP/ready" "$BACKUP/restored"
 }
-
-unit_files=(solana2-relay-first.service solana2-relay-second.service solana2@prover-0.service.d/memory.conf)
 
 cmd_swap() {
   local web="${WEB_TAG:-${EXTRA_ARGS[0]:-}}"
@@ -1272,16 +1472,17 @@ cmd_swap() {
     note "  2. Stop staged ssqnew-* units (down + unstage)"
     note "  3. Save links, manifests, unit files and all active services into $DEPLOY_DIR/swap-$REV.was"
     note "  4. Stop active live solana2@*, solana2-{faucet,explorer,front,relay-first,relay-second}, AND retire legacy committee-settled solana2-play.service"
-    note "  5. Install updated relay units (solana2-relay-first.service, solana2-relay-second.service) and prover MemoryMax=$PROVER_MEMORY_MAX drop-in"
+    note "  5. Set aside every solana2* unit file, drop-in and boot link of the release that ran, and write this release's: nodes, front, faucet, explorer, relays, prover MemoryMax=$PROVER_MEMORY_MAX"
     note "  6. Flip symlinks: net-fi -> $NET_DIR, bin/current -> $BIN_TAG, bin/door -> current, web/current -> $web"
-    note "  7. Start unified proof-settled units: ${new_units[*]}"
+    note "  7. Start unified proof-settled units, and have them (and no unit of the release before) start with the machine: ${new_units[*]}"
     note "  8. Verify all services and HTTP routes before publishing, restore automatically on failure"
-    render_relay_unit "second" "$r2_addr" "$door_addr" "$r1_key" | write_file_or_preview "$HOME/.config/systemd/user/solana2-relay-second.service" 644
-    render_relay_unit "first" "$r1_addr" "$r2_addr" "" | write_file_or_preview "$HOME/.config/systemd/user/solana2-relay-first.service" 644
+    install_public_units "$r1_addr" "$r1_key" "$r2_addr" "$door_addr"
     return 0
   fi
 
   [[ -s "$DEPLOY_DIR/web/$web/index.html" ]] || die "missing built web app: $DEPLOY_DIR/web/$web/index.html"
+  # A rollback directory that was used is kept under another name, and the release may be tried again.
+  if [[ -f "$BACKUP/restored" ]]; then mv -T -- "$BACKUP" "$BACKUP.$(date -u +%Y%m%dT%H%M%SZ)"; fi
   [[ ! -e "$BACKUP" ]] || die "rollback directory exists: $BACKUP"
   [[ "$BIN" -ef "$DEPLOY_DIR/bin/$BIN_TAG/solana-squared" ]] || die "public binary differs from staged binary"
   gate_identity "$web" | cmp -s - "$NET_DIR/.playwright-ok" || die "missing or stale gate for $web"
@@ -1306,17 +1507,17 @@ if tomllib.loads(text).get("credentials", {}).get("faucet") == old:
         sys.exit("could not update the credential faucet")
     p.write_text(text)
 PY
-  # Install HORNET relay user units + prover memory drop-in
-  render_relay_unit "second" "$r2_addr" "$door_addr" "$r1_key" | write_file_or_preview "$HOME/.config/systemd/user/solana2-relay-second.service" 644
-  render_relay_unit "first" "$r1_addr" "$r2_addr" "" | write_file_or_preview "$HOME/.config/systemd/user/solana2-relay-first.service" 644
-  printf '[Service]\nMemoryMax=%s\n' "$PROVER_MEMORY_MAX" \
-    | write_file_or_preview "$HOME/.config/systemd/user/solana2@prover-0.service.d/memory.conf" 644
+  # This release's units in place of every unit, drop-in and boot link of the one that ran.
+  set_aside_units
+  install_public_units "$r1_addr" "$r1_key" "$r2_addr" "$door_addr"
   systemctl --user daemon-reload
 
   replace_link "$NET_DIR" "$DEPLOY_DIR/net-fi"
   replace_link "$BIN_TAG" "$DEPLOY_DIR/bin/current"
   replace_link current "$DEPLOY_DIR/bin/door"
   replace_link "$web" "$DEPLOY_DIR/web/current"
+  # After a reboot the machine starts this network whole, and nothing of the one before.
+  systemctl --user --quiet enable "${new_units[@]}"
   systemctl --user start "${new_units[@]}"
   check_nodes "${node_names[@]}"
   check_front "$PUBLIC_BIND_ADDR" "$PUBLIC_FAUCET_ADDR" "$PUBLIC_EXPLORER_ADDR"

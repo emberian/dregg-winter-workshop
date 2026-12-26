@@ -7,7 +7,9 @@ import { mkdirSync } from "node:fs";
 
 const [site = "http://127.0.0.1:5173", pictures, network] = process.argv.slice(2);
 const playwright = await import(process.env.PLAYWRIGHT ?? "playwright");
-const PAGES = ["", "wallet", "cash", "crossing", "markets", "agents", "layers", "optimize", "studio", "names", "ledger", "build", "about", "docs", "docs/architecture", "node", "gate"];
+// The places that the pages link to by a fixed name (`git grep '"#/'` in src).
+const PAGES = ["", "you", "you/pay", "you/notes", "you/keys", "you/crossing", "markets", "markets/new", "markets/notes", "markets/interchain", "apps", "apps/names", "apps/studio", "apps/credentials", "apps/gate", "apps/ledgers",
+  "network", "network/node", "network/vault", "network/participants", "network/batches", "network/batch/0", "network/accounts", "network/moves", "network/sealed", "network/provers", "network/chains", "docs", "docs/about", "docs/user-manual", "docs/architecture", "docs/http-api"];
 if (pictures) mkdirSync(pictures, { recursive: true });
 
 const browser = await playwright[process.env.PLAYWRIGHT_BROWSER ?? "chromium"].launch(), wrong = [];
@@ -32,6 +34,7 @@ for (const [name, viewport] of [["desk", { width: 1280, height: 900 }], ["phone"
     await h1.waitFor({ timeout: 45_000 }).catch(() => note("no heading"));
     await page.waitForTimeout(1_500);
     const [title, wide] = await page.evaluate(() => [document.querySelector("main h1")?.textContent ?? "", document.documentElement.scrollWidth - innerWidth]);
+    if (/not found/i.test(title)) note(title);
     if (wide > 0) note(`${wide} px wider than the window`);
     if (pictures) await page.screenshot({ path: `${pictures}/${name}-${at.replace(/\W/g, "-") || "first"}.png`, fullPage: true });
     console.log(`${name.padEnd(6)} #/${at.padEnd(18)} ${title}`);
