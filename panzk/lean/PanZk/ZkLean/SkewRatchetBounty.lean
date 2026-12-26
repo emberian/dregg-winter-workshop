@@ -87,7 +87,9 @@ private theorem at_of_getElem? {α : Type} {l : List α} {j : Nat} {a : α} (e :
 every word of the circuit, and each input is one of the given public words. An input that is a public word the kernel is to compute, or a private word,
 is refused: a factor could be handed in as one. -/
 def Kernel.direct (fns : Fns) (k : Kernel) : Bool :=
-  k.circuit.runOkFast fns k.inputs k.order && k.inputs.all fun i => placeIn k.circuit.base.pubIoWords k.given i
+  (k.circuit.runOkFast fns k.inputs k.order &&
+    k.inputs.all fun i => placeIn k.circuit.base.pubIoWords k.given i) &&
+    k.circuit.base.pubIoWords.all fun i => decide (i < k.circuit.base.numWords)
 
 /-- `w0` has the given public words of the statement `pubIo`. -/
 def Kernel.Given (k : Kernel) (pubIo : List (BitVec 64)) (w0 : Nat → BitVec 64) : Prop :=
@@ -100,6 +102,8 @@ theorem owner_runs {k : Kernel} {fns : Fns} (hfn : FnOk k.circuit fns) (hd : k.d
     {w w0 : Nat → BitVec 64} (hs : k.circuit.Sat pubIo w) (h0 : k.Given pubIo w0) :
     ∀ i, i < k.circuit.base.numWords → k.circuit.run fns k.order w0 i = w i := by
   unfold Kernel.direct at hd
+  rw [Bool.and_eq_true] at hd
+  replace hd := hd.1
   rw [Bool.and_eq_true, List.all_eq_true] at hd
   refine k.circuit.run_eq fns hfn k.inputs k.order (Circuit.runOk_of_fast hd.1) pubIo w w0 hs fun i hi => ?_
   obtain ⟨j, hj, e⟩ := placeIn_spec _ _ _ (hd.2 i hi)
@@ -111,8 +115,7 @@ theorem owner_runs {k : Kernel} {fns : Fns} (hfn : FnOk k.circuit fns) (hd : k.d
 same witness, on every word of the circuit. -/
 theorem outputs_determined {k : Kernel} {fns : Fns} (hfn : FnOk k.circuit fns) (hd : k.direct fns = true) {p p' : List (BitVec 64)}
     {w w' : Nat → BitVec 64} (hs : k.circuit.Sat p w) (hs' : k.circuit.Sat p' w') (same : ∀ j, j < k.given → p[j]? = p'[j]?) :
-    ∀ i, i < k.circuit.base.numWords → w i = w' i := by
-  intro i hi
+    p = p' ∧ ∀ i, i < k.circuit.base.numWords → w i = w' i := by
   have g : k.Given p' w := by
     intro j hp' hw hj
     have hp : j < p.length := by rw [hs.1.1]; exact hw
@@ -120,9 +123,17 @@ theorem outputs_determined {k : Kernel} {fns : Fns} (hfn : FnOk k.circuit fns) (
     rw [List.getElem?_eq_getElem hp, List.getElem?_eq_getElem hp'] at e
     rw [hs.1.2.1 j hp hw]
     exact Option.some.inj e
-  have a := owner_runs hfn hd hs (fun j hp hw _ => hs.1.2.1 j hp hw) i hi
-  have b := owner_runs hfn hd hs' g i hi
-  exact a.symm.trans b
+  have eq : ∀ i, i < k.circuit.base.numWords → w i = w' i := fun i hi =>
+    (owner_runs hfn hd hs (fun j hp hw _ => hs.1.2.1 j hp hw) i hi).symm.trans
+      (owner_runs hfn hd hs' g i hi)
+  refine ⟨List.ext_getElem (hs.1.1.trans hs'.1.1.symm) ?_, eq⟩
+  intro j hp hp'
+  have hw : j < k.circuit.base.pubIoWords.length := hs.1.1 ▸ hp
+  unfold Kernel.direct at hd
+  rw [Bool.and_eq_true] at hd
+  have bound := List.all_eq_true.mp hd.2 _ (List.getElem_mem hw)
+  rw [← hs.1.2.1 j hp hw, ← hs'.1.2.1 j hp' hw]
+  exact eq _ (of_decide_eq_true bound)
 
 /-! ## What a kernel costs, and how large it is -/
 
@@ -174,6 +185,7 @@ circuit to the new one gives the second (`SlabSupercompile.replay_same`). -/
 structure ReifiedSkewCandidate (old new : Kernel) where
   drop : Nat
   same : Same old.circuit new.circuit
+  finder : Digest
 
 /-- **An admitted improvement.** Nobody builds one but `admitReifiedSkewRatchet?`. -/
 structure ReifiedSkewRatchetCert (W : Weights) (fns : Fns) (budgets : Budgets) (old new : Kernel) where
@@ -280,7 +292,7 @@ theorem lockedPay_never_direct (fns : Fns) (g : Nat) (inputs : List Nat) (order 
       intro k b run hb
       simp [lockedPay, lockedCircuit] at hb
     have e : threeFive 0 = fiveThree 0 :=
-      outputs_determined hfn h locked_threeFive locked_fiveThree (fun _ _ => rfl) 0 (by show 0 < 4; decide)
+      (outputs_determined hfn h locked_threeFive locked_fiveThree (fun _ _ => rfl)).2 0 (by show 0 < 4; decide)
     exact absurd e (by decide)
 
 /-- It is admitted in place of no kernel. -/
@@ -368,18 +380,21 @@ def flagshipBudgets : Budgets := ⟨16, 64⟩
 def noFns : Fns := fun _ => none
 
 /-- The first layout improved to the second, for the three rows that it saves. -/
-def flagship : ReifiedSkewCandidate gf192Aos gf192Soa := ⟨3, gf192_same⟩
+def flagship : ReifiedSkewCandidate gf192Aos gf192Soa := ⟨3, gf192_same, 1#400⟩
 
 -- It is admitted: six rows against three, three definitions for six, and every word from the six given limbs.
 #guard (gf192Aos.cost flagshipWeights, gf192Soa.cost flagshipWeights, gf192Aos.steps, gf192Soa.steps) == (6, 3, 6, 3)
 #guard (admitReifiedSkewRatchet? flagshipWeights noFns flagshipBudgets flagship).isSome
 -- Not for a drop that is not there, in fewer steps than it takes, or in fewer nodes than it has.
-#guard (admitReifiedSkewRatchet? flagshipWeights noFns flagshipBudgets (⟨4, gf192_same⟩ : ReifiedSkewCandidate gf192Aos gf192Soa)).isNone
+#guard (admitReifiedSkewRatchet? flagshipWeights noFns flagshipBudgets (⟨4, gf192_same, 1#400⟩ : ReifiedSkewCandidate gf192Aos gf192Soa)).isNone
 #guard (admitReifiedSkewRatchet? flagshipWeights noFns ⟨2, 64⟩ flagship).isNone
 #guard (admitReifiedSkewRatchet? flagshipWeights noFns ⟨16, 10⟩ flagship).isNone
 -- Nor with a limb of the sum handed in as an input, which is a public word and not a given one; nor with an order that leaves a word out.
 #guard !(({ gf192Soa with inputs := [0, 1, 2, 3, 4, 5, 8], order := [.row 6 0, .row 7 1] } : Kernel).direct noFns)
 #guard !(({ gf192Soa with order := [.row 6 0, .row 7 1] } : Kernel).direct noFns)
+-- A public output beyond the run is refused even when the schedule covers every allocated word.
+#guard !(({ gf192Soa with circuit := { gf192Soa.circuit with
+  base := { gf192Soa.circuit.base with pubIoWords := gf192Soa.circuit.base.pubIoWords ++ [9] } } } : Kernel).direct noFns)
 -- The circuit that asks for factors, with the product given and the product row as its one definition.
 #guard !((lockedPay 1 [2] [.mul 0]).direct noFns)
 
@@ -434,8 +449,8 @@ of the cost of the kernel in force, which is all that improvements of it can eve
 inductive Leg (W : Weights) (fns : Fns) (budgets : Budgets) (reward : Nat) (s : Contract) : Move → Contract → Prop where
   | fund (p b : Nat) : Leg W fns budgets reward s (.fund p b) { s with principal := s.principal + p, bounty := s.bounty + b }
   | pay (w : Nat) (has : w ≤ s.principal) : Leg W fns budgets reward s (.pay w) { s with principal := s.principal - w }
-  | improve (next : Kernel) (finder : Digest) (cert : ReifiedSkewRatchetCert W fns budgets s.kernel next) :
-      Leg W fns budgets reward s (.improve next finder cert.cand.drop)
+  | improve (next : Kernel) (cert : ReifiedSkewRatchetCert W fns budgets s.kernel next) :
+      Leg W fns budgets reward s (.improve next cert.cand.finder cert.cand.drop)
         { s with kernel := next, bounty := s.bounty - prize reward s cert.cand.drop }
   | refund (n : Nat) (spare : reward * s.kernel.cost W + n ≤ s.bounty) : Leg W fns budgets reward s (.refund n) { s with bounty := s.bounty - n }
 
@@ -461,7 +476,7 @@ theorem books (h : Run W fns budgets reward s ms n s') :
     cases one with
     | fund p b => simp only [sumOf, Move.paid, Move.toPrincipal, Move.toBounty, Move.back, Move.won] at *; omega
     | pay w has => simp only [sumOf, Move.paid, Move.toPrincipal, Move.toBounty, Move.back, Move.won] at *; omega
-    | improve next finder cert =>
+    | improve next cert =>
       have := prize_le_bounty (reward := reward) (s := s) cert.cand.drop
       simp only [sumOf, Move.paid, Move.toPrincipal, Move.toBounty, Move.back, Move.won] at *; omega
     | refund k spare => simp only [sumOf, Move.paid, Move.toPrincipal, Move.toBounty, Move.back, Move.won] at *; omega
@@ -477,11 +492,11 @@ theorem principal_conservation_under_any_ratchet_sequence (h : Run W fns budgets
     cases one with
     | fund p b => rcases first with ⟨_, _, _, e⟩ | ⟨_, e⟩ <;> cases e
     | pay w has => rcases first with ⟨_, _, _, e⟩ | ⟨_, e⟩ <;> cases e
-    | improve next finder cert => exact rest
+    | improve next cert => exact rest
     | refund k spare => exact rest
 
 /-- **At most `reward` for each unit of cost saved in all.** An improvement cut into small ones earns no more than at once. -/
-theorem prizes_bounded (h : Run W fns budgets reward s ms n s') : n + reward * s'.kernel.cost W ≤ reward * s.kernel.cost W := by
+private theorem nominal_bound (h : Run W fns budgets reward s ms n s') : n + reward * s'.kernel.cost W ≤ reward * s.kernel.cost W := by
   induction h with
   | nil => simp
   | @cons s _ _ _ _ _ one _ ih =>
@@ -489,20 +504,92 @@ theorem prizes_bounded (h : Run W fns budgets reward s ms n s') : n + reward * s
     | fund p b => simpa [Move.won] using ih
     | pay w has => simpa [Move.won] using ih
     | refund k spare => simpa [Move.won] using ih
-    | improve next finder cert =>
+    | improve next cert =>
       have less := Nat.mul_le_mul_left reward cert.ratchets.1.cost_strict
       rw [Nat.mul_add] at less
       have : prize reward s cert.cand.drop ≤ reward * cert.cand.drop := Nat.min_le_right _ _
       simp only [Move.won] at *
       omega
 
-/-- **A refund changes no prize.** With `reward` for each unit of the kernel's cost left in the bounty, an improvement by a drop that the kernel has
-earns what it would have earned. -/
-theorem refund_leaves_prizes {k drop : Nat} (spare : reward * s.kernel.cost W + k ≤ s.bounty) (has : drop ≤ s.kernel.cost W) :
-    prize reward { s with bounty := s.bounty - k } drop = prize reward s drop := by
-  have := Nat.mul_le_mul_left reward has
-  show min (s.bounty - k) (reward * drop) = min s.bounty (reward * drop)
-  rw [Nat.min_eq_right (by omega), Nat.min_eq_right (by omega)]
+/-- Compare against one improvement credited with the full saving, with all the same
+funding available at its start. With no deposits this uses the original bounty. -/
+theorem prizes_bounded (h : Run W fns budgets reward s ms n s') :
+    n + reward * s'.kernel.cost W ≤ reward * s.kernel.cost W ∧
+    (∀ finder, n ≤ (Move.improve s'.kernel finder (s.kernel.cost W - s'.kernel.cost W)).won reward
+      { s with bounty := s.bounty + sumOf Move.toBounty ms }) ∧
+    (∀ finder drop t, Leg W fns budgets reward s (.improve s'.kernel finder drop) t →
+      s'.kernel.cost W + drop = s.kernel.cost W → sumOf Move.toBounty ms = 0 →
+      n ≤ (Move.improve s'.kernel finder drop).won reward s) := by
+  have cap := nominal_bound h
+  have balance := (books h).2
+  have rate : n ≤ reward * (s.kernel.cost W - s'.kernel.cost W) := by
+    rw [Nat.mul_sub]; omega
+  refine ⟨cap, fun _ => ?_, fun _ drop _ _ full deposits => ?_⟩
+  · simp only [Move.won, prize]; omega
+  · rw [show drop = s.kernel.cost W - s'.kernel.cost W by omega]
+    simp only [Move.won, prize]; omega
+
+/-- Two executions of the very same moves, with the same payment at each step. -/
+inductive SamePayments (W : Weights) (fns : Fns) (budgets : Budgets) (reward : Nat) :
+    Contract → Contract → List Move → Prop where
+  | nil (a b) : SamePayments W fns budgets reward a b []
+  | cons {a b a' b' m ms} (left : Leg W fns budgets reward a m a')
+      (right : Leg W fns budgets reward b m b')
+      (paid : m.won reward a = m.won reward b)
+      (rest : SamePayments W fns budgets reward a' b' ms) :
+      SamePayments W fns budgets reward a b (m :: ms)
+
+private def restore (s : Contract) (k : Nat) : Contract := { s with bounty := s.bounty + k }
+
+private theorem restore_leg {m : Move} (leg : Leg W fns budgets reward s m s')
+    (reserve : reward * s.kernel.cost W ≤ s.bounty) (k : Nat) :
+    Leg W fns budgets reward (restore s k) m (restore s' k) ∧
+    m.won reward s = m.won reward (restore s k) ∧ reward * s'.kernel.cost W ≤ s'.bounty := by
+  cases leg with
+  | fund p b =>
+    refine ⟨?_, rfl, by dsimp; omega⟩
+    simp only [restore, Nat.add_right_comm s.bounty b k]
+    exact .fund p b
+  | pay w has => exact ⟨.pay w has, rfl, reserve⟩
+  | refund n spare =>
+    have ok : reward * (restore s k).kernel.cost W + n ≤ (restore s k).bounty := by
+      dsimp [restore]; omega
+    refine ⟨?_, rfl, by dsimp; omega⟩
+    simpa only [restore, show s.bounty + k - n = s.bounty - n + k by omega] using
+      (Leg.refund (fns := fns) (budgets := budgets) n ok)
+  | improve next cert =>
+    have less := Nat.mul_le_mul_left reward cert.ratchets.1.cost_strict
+    rw [Nat.mul_add] at less
+    have full : prize reward s cert.cand.drop = reward * cert.cand.drop := Nat.min_eq_right (by omega)
+    have same : prize reward (restore s k) cert.cand.drop = prize reward s cert.cand.drop := by
+      rw [full]; exact Nat.min_eq_right (by dsimp [restore]; omega)
+    refine ⟨?_, same.symm, by dsimp; omega⟩
+    have step := Leg.improve (s := restore s k) (reward := reward) next cert
+    rw [same] at step
+    simpa only [restore, show s.bounty + k - prize reward s cert.cand.drop =
+      s.bounty - prize reward s cert.cand.drop + k by omega] using step
+
+private theorem restore_run (run : Run W fns budgets reward s ms n s')
+    (reserve : reward * s.kernel.cost W ≤ s.bounty) (k : Nat) :
+    Run W fns budgets reward (restore s k) ms n (restore s' k) ∧
+    SamePayments W fns budgets reward s (restore s k) ms ∧
+    reward * s'.kernel.cost W ≤ s'.bounty := by
+  induction run with
+  | nil => exact ⟨.nil _, .nil _ _, reserve⟩
+  | cons one _ ih =>
+    obtain ⟨step, same, next⟩ := restore_leg one reserve k
+    obtain ⟨tail, paired, last⟩ := ih next
+    exact ⟨by rw [same]; exact .cons step tail, .cons one step same paired, last⟩
+
+/-- **A refund changes no prize.** Every suffix executed after the refund can also
+run without it, with identical payments at each step and the reserve still covered. -/
+theorem refund_leaves_prizes {k : Nat} (spare : reward * s.kernel.cost W + k ≤ s.bounty)
+    (run : Run W fns budgets reward { s with bounty := s.bounty - k } ms n s') :
+    Run W fns budgets reward s ms n { s' with bounty := s'.bounty + k } ∧
+    SamePayments W fns budgets reward { s with bounty := s.bounty - k } s ms ∧
+    reward * s'.kernel.cost W ≤ s'.bounty := by
+  simpa only [restore, Nat.sub_add_cancel (show k ≤ s.bounty by omega)] using
+    restore_run run (by dsimp; omega) k
 
 /-- The drop of an admitted improvement is one that the kernel in force has. -/
 theorem drop_le_cost {old new : Kernel} (cert : ReifiedSkewRatchetCert W fns budgets old new) : cert.cand.drop ≤ old.cost W := by
@@ -519,7 +606,7 @@ theorem same_statement (h : Run W fns budgets reward s ms n s') :
     | fund p b => exact ih
     | pay w has => exact ih
     | refund k spare => exact ih
-    | improve next finder cert => exact ⟨cert.ratchets.1.same.trans ih.1, ih.2.trans cert.ratchets.1.given_eq⟩
+    | improve next cert => exact ⟨cert.ratchets.1.same.trans ih.1, ih.2.trans cert.ratchets.1.given_eq⟩
 
 /-- Every kernel that is ever in force is direct, if the first one is. -/
 theorem keeps_direct (h : Run W fns budgets reward s ms n s') (d : s.kernel.direct fns = true) : s'.kernel.direct fns = true := by
@@ -530,7 +617,7 @@ theorem keeps_direct (h : Run W fns budgets reward s ms n s') (d : s.kernel.dire
     | fund p b => exact ih d
     | pay w has => exact ih d
     | refund k spare => exact ih d
-    | improve next finder cert => exact ih cert.ratchets.1.direct
+    | improve next cert => exact ih cert.ratchets.1.direct
 
 /-- **Nobody's improvements take the kernel from whoever runs it.** After any moves by anybody, for a statement that the first kernel took, whoever
 has its given public words computes the witness of the kernel in force. -/
@@ -545,7 +632,7 @@ theorem no_locked {g drop : Nat} {inputs : List Nat} {order : List Def} {finder 
     ¬ Leg W fns budgets reward s (.improve (lockedPay g inputs order) finder drop) s' := by
   intro leg
   cases leg with
-  | improve _ _ cert =>
+  | improve _ cert =>
     have := cert.ratchets.1.direct
     rw [lockedPay_never_direct] at this
     cases this
@@ -562,8 +649,21 @@ structure Claim where
 
 /-- The statement of a claim, for kernels with keys by `vk`. The finder is in the claim and in nothing that the statement asks of the kernels: it
 says whom the certificate was made for. -/
-def ClaimedSkewRatchets (W : Weights) (fns : Fns) (budgets : Budgets) (vk : Kernel → Digest) (c : Claim) : Prop :=
-  ∃ old new, vk old = c.oldVk ∧ vk new = c.newVk ∧ ∃ cert : ReifiedSkewRatchetCert W fns budgets old new, cert.cand.drop = c.costDrop
+def ClaimedSkewRatchets {old new : Kernel} (vk : Kernel → Digest)
+    (cert : ReifiedSkewRatchetCert W fns budgets old new) (c : Claim) : Prop :=
+  cert.cand.finder = c.finder ∧ vk old = c.oldVk ∧ vk new = c.newVk ∧ cert.cand.drop = c.costDrop
+
+/-- Compare the entire public goal with the admitted certificate. -/
+def checks {old new : Kernel} (vk : Kernel → Digest)
+    (cert : ReifiedSkewRatchetCert W fns budgets old new) (c : Claim) : Bool :=
+  decide (c = ⟨cert.cand.finder, vk old, vk new, cert.cand.drop⟩)
+
+theorem checks_iff {old new : Kernel} (vk : Kernel → Digest)
+    (cert : ReifiedSkewRatchetCert W fns budgets old new) (c : Claim) :
+    checks vk cert c = true ↔ ClaimedSkewRatchets vk cert c := by
+  cases c
+  simp only [checks, decide_eq_true_eq, Claim.mk.injEq, ClaimedSkewRatchets]
+  simp only [eq_comm]
 
 /-- What a receiver takes for an improvement to `next` that pays `finder`: a checked certificate whose claim names that finder, the kernel in force
 and `next`. -/
@@ -571,27 +671,34 @@ def Taken (Checked : Claim → Prop) (vk : Kernel → Digest) (s : Contract) (ne
   Checked ⟨finder, vk s.kernel, vk next, drop⟩
 
 /-- **What a receiver takes is a move of the account that pays the finder, or a collision of keys at one of the account's own kernels.** -/
-theorem taken_is_leg_or_collision {Checked : Claim → Prop} {vk : Kernel → Digest} {next : Kernel} {finder : Digest} {drop : Nat}
-    (sound : ∀ c, Checked c → ClaimedSkewRatchets W fns budgets vk c) (t : Taken Checked vk s next finder drop) :
-    (∃ s', Leg W fns budgets reward s (.improve next finder drop) s') ∨ ∃ a b : Kernel, a ≠ b ∧ vk a = vk b ∧ (a = s.kernel ∨ a = next) := by
-  obtain ⟨old, new, ho, hn, cert, hd⟩ := sound _ t
+theorem taken_is_leg_or_collision {old new : Kernel} {vk : Kernel → Digest} {next : Kernel} {finder : Digest} {drop : Nat}
+    {cert : ReifiedSkewRatchetCert W fns budgets old new}
+    (t : Taken (fun c => checks vk cert c = true) vk s next finder drop) :
+    (∃ s', Leg W fns budgets reward s (.improve next finder drop) s') ∨
+      ∃ a b : Kernel, a ≠ b ∧ vk a = vk b ∧ (a = s.kernel ∨ a = next) := by
+  obtain ⟨hf, ho, hn, hd⟩ := (checks_iff vk cert ⟨finder, vk s.kernel, vk next, drop⟩).mp t
+  dsimp only at hf ho hn hd
   by_cases e1 : s.kernel = old
   · by_cases e2 : next = new
-    · subst e1 e2 hd
-      exact .inl ⟨_, .improve next finder cert⟩
+    · subst old new finder drop
+      exact .inl ⟨_, .improve next cert⟩
     · exact .inr ⟨next, new, e2, hn.symm, .inr rfl⟩
   · exact .inr ⟨s.kernel, old, e1, ho.symm, .inl rfl⟩
 
 /-- **A certificate pays the finder in its claim and nobody else.** If every checked claim names `honest`, whatever a receiver takes pays `honest`. -/
-theorem front_run_refused {Checked : Claim → Prop} {vk : Kernel → Digest} {next : Kernel} {honest thief : Digest} {drop : Nat}
-    (only : ∀ c, Checked c → c.finder = honest) (t : Taken Checked vk s next thief drop) : thief = honest :=
-  only _ t
+theorem front_run_refused {old new : Kernel} {vk : Kernel → Digest}
+    {cert : ReifiedSkewRatchetCert W fns budgets old new} {a b : Claim}
+    (first : checks vk cert a = true) (second : checks vk cert b = true) :
+    a.finder = b.finder ∧ a = b := by
+  have same := (of_decide_eq_true first).trans (of_decide_eq_true second).symm
+  exact ⟨congrArg Claim.finder same, same⟩
 
 /-- **What the checker admits, it can claim**, for whichever finder asks. -/
 theorem claimed_of_checkSyntax {old new : Kernel} (cand : ReifiedSkewCandidate old new)
-    (ok : checkSyntax W fns budgets old new cand.drop = true) (vk : Kernel → Digest) (finder : Digest) :
-    ClaimedSkewRatchets W fns budgets vk ⟨finder, vk old, vk new, cand.drop⟩ :=
-  ⟨old, new, rfl, rfl, ⟨cand, ok⟩, rfl⟩
+    (ok : checkSyntax W fns budgets old new cand.drop = true) (vk : Kernel → Digest) :
+    ∃ cert, admitReifiedSkewRatchet? W fns budgets cand = some cert ∧
+      ClaimedSkewRatchets vk cert ⟨cand.finder, vk old, vk new, cand.drop⟩ := by
+  exact ⟨⟨cand, ok⟩, by simp [admitReifiedSkewRatchet?, ok], rfl, rfl, rfl, rfl⟩
 
 /-! `Kernel.direct` keeps the known words in a hash set, whose places are of a word size that the kernel does not know. `checkL` keeps them in a list. -/
 
@@ -633,36 +740,62 @@ theorem check_of_checkL (x : Circuit.Ix) (fns : Fns) : ∀ (ds : List Def) (l l'
 
 /-- A kernel whose order `checkL` takes is direct. -/
 theorem direct_of_checkL {k : Kernel} {l : List Nat} (h : checkL k.circuit.ix fns k.inputs k.order = some l)
-    (all : (List.range k.circuit.base.numWords).all l.contains = true) (given : (k.inputs.all fun i => placeIn k.circuit.base.pubIoWords k.given i) = true) :
+    (all : (List.range k.circuit.base.numWords).all l.contains = true) (given : (k.inputs.all fun i => placeIn k.circuit.base.pubIoWords k.given i) = true)
+    (bounded : (k.circuit.base.pubIoWords.all fun i => decide (i < k.circuit.base.numWords)) = true) :
     k.direct fns = true := by
   obtain ⟨after, hc, sub⟩ := check_of_checkL k.circuit.ix fns k.order k.inputs l (insAll {} k.inputs) (fun a ha => insAll_contains _ _ _ (.inl ha)) h
   unfold Kernel.direct Circuit.runOkFast
-  rw [hc, given, Bool.and_true, List.all_eq_true]
+  rw [hc, bounded, Bool.and_true, given, Bool.and_true, List.all_eq_true]
   exact fun a ha => sub a (by simpa using List.all_eq_true.1 all a ha)
 
 theorem gf192Soa_direct : gf192Soa.direct noFns = true :=
-  direct_of_checkL (l := [8, 7, 6, 0, 1, 2, 3, 4, 5]) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+  direct_of_checkL (l := [8, 7, 6, 0, 1, 2, 3, 4, 5]) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide)
 
 /-- The improvement of one layout of the sum in `GF(2^192)` to the other is claimed, for the three rows that it saves. -/
 theorem flagship_claimed (vk : Kernel → Digest) (finder : Digest) :
-    ClaimedSkewRatchets flagshipWeights noFns flagshipBudgets vk ⟨finder, vk gf192Aos, vk gf192Soa, 3⟩ :=
-  claimed_of_checkSyntax flagship
-    (checkSyntax_iff.2 ⟨by decide +kernel, by decide +kernel, by decide +kernel, by decide +kernel, by decide +kernel, by decide +kernel, gf192Soa_direct⟩) vk finder
+    ∃ cert, admitReifiedSkewRatchet? flagshipWeights noFns flagshipBudgets
+      { flagship with finder := finder } = some cert ∧
+      ClaimedSkewRatchets vk cert ⟨finder, vk gf192Aos, vk gf192Soa, 3⟩ :=
+  claimed_of_checkSyntax { flagship with finder := finder }
+    (checkSyntax_iff.2 ⟨by change 0 < 3; decide,
+      by change gf192Soa.cost flagshipWeights + 3 ≤ gf192Aos.cost flagshipWeights; decide +kernel,
+      by decide +kernel, by decide +kernel, by decide +kernel, by decide +kernel, gf192Soa_direct⟩) vk
 
 /-- A receiver that takes what is claimed takes that improvement for the account that runs the first layout. -/
-theorem flagship_taken (vk : Kernel → Digest) (finder : Digest) (principal bounty : Nat) :
-    Taken (ClaimedSkewRatchets flagshipWeights noFns flagshipBudgets vk) vk ⟨gf192Aos, principal, bounty⟩ gf192Soa finder 3 :=
-  flagship_claimed vk finder
+theorem flagship_taken (vk : Kernel → Digest) (finder : Digest) (principal bounty reward : Nat)
+    (funded : reward * 3 ≤ bounty) :
+    let s : Contract := ⟨gf192Aos, principal, bounty⟩
+    ∃ cert, admitReifiedSkewRatchet? flagshipWeights noFns flagshipBudgets
+        { flagship with finder := finder } = some cert ∧
+      Taken (fun c => checks vk cert c = true) vk s gf192Soa finder 3 ∧
+      Leg flagshipWeights noFns flagshipBudgets reward s (.improve gf192Soa finder 3)
+        ⟨gf192Soa, principal, bounty - reward * 3⟩ ∧
+      ∀ sponsor, (Move.improve gf192Soa finder 3).credit reward sponsor s = some (finder, reward * 3) := by
+  intro s
+  obtain ⟨cert, admitted, claim⟩ := flagship_claimed vk finder
+  refine ⟨cert, admitted, (checks_iff _ _ _).mpr claim, ?_, fun sponsor => ?_⟩
+  · have step := Leg.improve (s := s) (reward := reward) gf192Soa cert
+    have hf : cert.cand.finder = finder := claim.1
+    have hd : cert.cand.drop = 3 := claim.2.2.2
+    rw [hf, hd] at step
+    simpa only [s, prize, Nat.min_eq_right funded] using step
+  · simp only [Move.credit, s, prize, Nat.min_eq_right funded]
 
 set_option exponentiation.threshold 512 in
 /-- One checked claim, for a finder `1`: a receiver takes it for that finder, and not for the finder `2` with the same kernels and the same drop. -/
 theorem taken_for_its_finder_only (vk : Kernel → Digest) :
-    Taken (· = (⟨1#400, vk gf192Aos, vk gf192Soa, 3⟩ : Claim)) vk ⟨gf192Aos, 0, 0⟩ gf192Soa 1#400 3 ∧
-      ¬ Taken (· = (⟨1#400, vk gf192Aos, vk gf192Soa, 3⟩ : Claim)) vk ⟨gf192Aos, 0, 0⟩ gf192Soa 2#400 3 := by
-  refine ⟨rfl, fun h => ?_⟩
-  have e : (2#400 : Digest) = 1#400 := congrArg Claim.finder h
+    ∃ cert, admitReifiedSkewRatchet? flagshipWeights noFns flagshipBudgets flagship = some cert ∧
+      Taken (fun c => checks vk cert c = true) vk ⟨gf192Aos, 0, 3⟩ gf192Soa 1#400 3 ∧
+      ¬ Taken (fun c => checks vk cert c = true) vk ⟨gf192Aos, 0, 3⟩ gf192Soa 2#400 3 := by
+  obtain ⟨cert, admitted, first, _⟩ := flagship_taken vk 1#400 0 3 1 (by decide)
+  refine ⟨cert, admitted, first, fun second => ?_⟩
+  have e : (1#400 : Digest) = 2#400 := (front_run_refused
+    (vk := vk) (cert := cert) (a := ⟨1#400, vk gf192Aos, vk gf192Soa, 3⟩)
+    (b := ⟨2#400, vk gf192Aos, vk gf192Soa, 3⟩) first second).1
   exact absurd e (by decide)
 
+#assert_std_axioms placeIn_spec at_of_getElem? locked_threeFive locked_fiveThree shlShr_takes aos_iff soa_iff pub_low
+  prize_le_bounty nominal_bound restore_leg restore_run checks_iff insAll_contains check_of_checkL direct_of_checkL gf192Soa_direct
 #assert_std_axioms owner_runs outputs_determined checkSyntax_iff admitReifiedSkewRatchet?_isSome_iff ReifiedSkewRatchetCert.ratchets ransom_free_exit
   not_admitted_of_not_direct sat_rows sat_rows_of lockedPay_never_direct lockedPay_refused wrapping_shift_refuted gf192_same books
   principal_conservation_under_any_ratchet_sequence prizes_bounded refund_leaves_prizes drop_le_cost same_statement keeps_direct owner_exit_after

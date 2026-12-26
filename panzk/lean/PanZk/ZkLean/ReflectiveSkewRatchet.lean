@@ -81,10 +81,10 @@ theorem replayed : replay separate.circuit optimize = some combined.circuit := b
 
 theorem syntax_ok : checkSyntax flagshipWeights noFns ⟨2, 26⟩ separate combined 8 = true := by
   refine checkSyntax_iff.mpr ⟨by decide, by decide, by decide, rfl, by decide, by decide, ?_⟩
-  exact direct_of_checkL (l := [5,4,3,0,1,2]) (by decide +kernel) (by decide) (by decide)
+  exact direct_of_checkL (l := [5,4,3,0,1,2]) (by decide +kernel) (by decide) (by decide) (by decide)
 
 def offer : ReifiedSkewCandidate separate combined :=
-  ⟨8, replay_same (c := separate.circuit) rfl replayed⟩
+  ⟨8, replay_same (c := separate.circuit) rfl replayed, 1#400⟩
 
 def cert : ReifiedSkewRatchetCert flagshipWeights noFns ⟨2, 26⟩ separate combined :=
   (admitReifiedSkewRatchet? flagshipWeights noFns ⟨2, 26⟩ offer).get
@@ -340,6 +340,7 @@ theorem book_budget {mem : Heap} {sponge : List Word64 → Prop} {r : SRec} {bud
 #tooth underfunded : ¬ LinSystem.Unsat (overrun 5) :=
   fun h => absurd (metered h) (by decide)
 
+#assert_std_axioms small bound valid before_iff
 #assert_std_axioms replay_sound checked_factor replayed syntax_ok unpack_pack factor_words factor_nat
   realize_sat pays ratchets admitted six metered upgrade_sound book_budget cyclic_level_refused ransom_refused underfunded
 
