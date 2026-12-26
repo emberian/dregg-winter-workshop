@@ -1452,7 +1452,7 @@ def follow():
     if (W / "state.json").exists():
         STATE.update(json.loads((W / "state.json").read_text()))
     os.environ.update({k: x for k, x in tool_env().items() if k in ("PATH", "HOME", "RUSTC")})
-    subprocess.run([*SYSTEMCTL, "set-property", "--runtime", *(["emberpool.slice", "MemoryMax=20G", "CPUQuota=1000%", "CPUWeight=20"] if POOL else [SLICE, f"MemoryMax={SLICE_GB}G", "MemorySwapMax=0", *([f"CPUQuota={HERE['cpus']}00%"] if "cpus" in HERE else [])])], check=True)
+    subprocess.run([*SYSTEMCTL, "set-property", "--runtime", *(["emberpool.slice", "MemoryMax=20G", "CPUQuota=1000%", "CPUWeight=20"] if POOL else [SLICE, f"MemoryMax={SLICE_GB}G", "MemorySwapMax=0", *([f"CPUQuota={HERE['cpus']}00%", f"CPUWeight={HERE.get('weight', 100)}"] if "cpus" in HERE else [])])], check=True)
 
     def leave(*_):
         LEAVING.append(True)
@@ -1554,7 +1554,7 @@ BUS = Path.home() / ".dww-xbus"
 HOSTS = {"hbox": [*SSH, f"python3 -I {BASE}/code/check.py"]}
 # {"ssh": the login there, "in": what enters the system with the trees, "at": their directory}, or a list of such, each with its "name" (one without is
 # `second`) and, in "here", the "letter" its tickets begin with. Without the file hbox is alone.
-# Of a server of our own also "here": its sizes (HERE; "cpus": the threads that all of the desk may use there, for the machine has other tenants), "mem", "limit", "jobs": the most a question may ask there, and the build jobs it has; and
+# Of a server of our own also "here": its sizes (HERE; "cpus": the threads that all of the desk may use there, for the machine has other tenants, and "weight" beside theirs of 100), "mem", "limit", "jobs": the most a question may ask there, and the build jobs it has; and
 # "from_hbox": {"ssh": the login as hbox reaches it, "key": the file on hbox that opens it}, for hbox to feed it.
 SECOND_AT = Path(os.environ.get("CHECK_SECOND") or Path.home() / "swarm/check-second.json")
 THERE = {}                                                    # name -> what the file says of it
@@ -1600,7 +1600,8 @@ def quote(line):
         asked = {max((q for q in known["projects"] if I.under(f, [q])), key=len, default=None) for f in req["files"]} if req["kind"] == "lean" \
             else {p for p in known["projects"] if re.search(rf"\b{re.escape(p)}(?![\w/-])", req["cmd"])} or set(known["projects"]) or {None}
         n = n if all(p in known["lean"] for p in asked) else 0
-    print(json.dumps({"wait": 1e9 if not n or not js else 0 if same < n else ahead / n, "est": req["est"], "behind": age, "mine": any(topic(r) == topic(req) and r["lane"] == req["lane"] for r in rs), "busy": len(rs)}))
+    print(json.dumps({"wait": 1e9 if not n or not js else 0 if same < n else ahead / n, "est": req["est"], "behind": age, "mine": any(topic(r) == topic(req) and r["lane"] == req["lane"] for r in rs),
+                      "busy": len(rs) + max(0, round(os.getloadavg()[0] - 0.75 * os.cpu_count()))}))      # what its other tenants run counts too
 
 
 def can_move(req, host):
