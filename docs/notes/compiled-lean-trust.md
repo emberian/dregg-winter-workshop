@@ -344,7 +344,7 @@ One instance, `Dsig.Verifier.WhirCModel.instModel`, for every operation, over an
 | `cSib` | `wh_sib` | `wh_sib` | `Ops.sib` | the handle of sibling j of round r's opening; past what it holds fails the evaluation |
 | `cRoot` | `wh_root` | `wh_root` | `Ops.root` | the handle of the root round r's opening is checked against: the commitment's at 0, round r - 1's next root after (the model: rootM) |
 | `cDigEq` | `wh_dig_eq` | `wh_dig_eq` | `Ops.digEq` | 1 when the two digests are equal, else 0 |
-| `cRound0` | `wh_round0` | `wh_round0` | `Ops.round0` | the caller's check of round 0's opening (statement word 8, bit 2; lean_arena::Round0) on the fiber indices at words qb .. qb + nq with the round's challenges from handle-list entry cb and beta after them in zero-knowledge mode: appends the nq values it returns, or refuses the evaluation with its error (another count is Shape); t is the current token (the model refuses: its theorems are of openings the code checks itself) |
+| `cRound0` | `wh_round0` | `wh_round0` | `Ops.round0` | When bit 2 of statement word 8 is set, the caller checks the first opening. From the current token t it reads nq sorted indices at word offset qb, the fold challenges at handle offset cb and beta in hiding mode. World.round0 models this closure. A live return requires exactly nq results and room for every push. CallbackAuth relates the folds to the opened word. CallerBinds is proved for built-in checks and merkleCaller. Other callbacks, including combined-party checks, need their own binding proof. The Rust arena and foreign operations must implement the model. |
 
 What else the theorems leave to Rust:
 

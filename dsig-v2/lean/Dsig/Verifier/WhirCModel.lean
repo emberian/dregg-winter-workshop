@@ -19,7 +19,8 @@ meaning the theorems are about.
 * `instModel`: `word i` is the statement's entry `i` (zero past them); `pext`, `pword`, `claim`,
   `cpt`, `cval` read the proof and the claims with zero past what they hold; the field operations
   are `F`'s, `mulF h a` the product with `emb a`; the digests are the hash's; `round0`, a caller's
-  own check of round `0`'s opening, refuses (the model is of the opening the code checks itself).
+  own check of round `0`'s opening, receives the queried indices and replay coins and returns
+  the folded values or an error. The arena checks both slices, the result length and each push.
 
 What the instance assumes of the Rust (`dsig-whir/src/lean_arena.rs`) is that its operations are
 these on the values it holds, for the world of `Ext5`, `Fp`, the hash mode and the caller's
@@ -73,6 +74,10 @@ structure World (F Dg S : Type) where
   absorbD : S → Dg → S
   drawE : S → F × S
   drawW : S → UInt64 × S
+  /-- The caller's closure over the first round spec, opening and root. Its arguments are
+  the query indices, sum-check challenges and optional mask challenge, in that order.
+  An absent callback refuses. -/
+  round0 : List Nat → List F → Option F → Except UInt64 (List F) := fun _ _ _ => .error eShape
 
 /-- The model's token. -/
 structure Tok (F Dg S : Type) where
@@ -187,6 +192,29 @@ def leaf0M (W : World F Dg S) (words : List UInt64) (pf : Proof F Dg) (k b n : U
 def rootM (W : World F Dg S) (pf : Proof F Dg) (r : UInt64) : Dg :=
   if r = 0 then W.root0 else (pf.rd (r - 1)).nextRoot.getD W.noDg
 
+/-- The arguments of the external check at the offsets supplied by `openCheck`.
+The caller of this helper checks both ranges before using the result. -/
+def invokeRound0 (W : World F Dg S) (words : List UInt64) (t : Tok F Dg S)
+    (qb nq cb : UInt64) : Except UInt64 (List F) :=
+  let k := (words.getD 9 0).toNat
+  W.round0 ((List.range nq.toNat).map fun j => (t.ws.getD (qb.toNat + j) 0).toNat)
+    ((List.range k).map fun j => t.s.getD (cb.toNat + j) zero)
+    (if words.getD 1 0 = 1 then some (t.s.getD (cb.toNat + k) zero) else none)
+
+/-- Model of `Arena::round0` on current tokens. On a live arena both endpoints are at most
+its list lengths, so checked addition agrees with the tests on natural numbers. An invalid
+slice or missing callback is a refusal. -/
+def round0M (W : World F Dg S) (words : List UInt64) (t : Tok F Dg S)
+    (qb nq cb : UInt64) : Tok F Dg S :=
+  if t.err = 0 then
+    if qb.toNat + nq.toNat ≤ t.ws.length ∧
+        cb.toNat + (words.getD 9 0).toNat + (if words.getD 1 0 = 1 then 1 else 0) ≤ t.s.length then
+      match invokeRound0 W words t qb nq cb with
+      | .ok vs => if vs.length = nq.toNat then vs.foldl pushM t else failM t eShape
+      | .error c => failM t c
+    else failM t eShape
+  else t
+
 /-- The field `F` as the handles of the evaluation of `words`, `claims` and `pf` in `W`. -/
 def V (_ : World F Dg S) (_ : List UInt64) (_ : List (List F × F)) (_ : Proof F Dg) : Type := F
 
@@ -235,7 +263,7 @@ instance instModel (W : World F Dg S) (words : List UInt64) (claims : List (List
   sib r j := (pf.rd r).siblings.getD j.toNat W.noDg
   root := rootM W pf
   digEq a b := if a = b then 1 else 0
-  round0 t _ _ _ := failM t eShape
+  round0 := round0M W words
 
 end model
 

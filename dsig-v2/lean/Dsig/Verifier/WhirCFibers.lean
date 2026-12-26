@@ -302,21 +302,75 @@ theorem fib_valAt_append (s xs : List F) (i : UInt64) (cb ob j : Nat) (q : UInt6
       List.getElem?_append_left (by omega)]
   · rw [ite_eq_right hm, ite_eq_right hm]
 
-/-- **The last round's fibers against the final polynomial.** In a round whose opening the code
-checks itself, on a live token that holds the round's challenges at `cb`, the `nq` fibers' values
+/-- A caller-checked opening stores one folded value per fiber. An opening checked here
+stores every element of each leaf. -/
+def fiberWidth (i : UInt64) : Nat :=
+  if custom (V W words claims pf) i then 1 else 2 ^ kN words i.toNat
+
+/-- The branch-specific value actually consumed by `shiftTerms` and `finalFolds`. -/
+def readFiber (s : List F) (i : UInt64) (cb ob j : Nat) (q : UInt64) : F :=
+  if custom (V W words claims pf) i then s.getD (ob + j) zero
+  else fiberValAt W words claims pf s i cb ob j q
+
+theorem readFiber_append (s xs : List F) (i : UInt64) (cb ob j : Nat) (q : UInt64)
+    (hcb : cb + kN words i.toNat + maskN words i.toNat ≤ s.length)
+    (hob : ob + (j + 1) * fiberWidth W words claims pf i ≤ s.length) :
+    readFiber W words claims pf (s ++ xs) i cb ob j q = readFiber W words claims pf s i cb ob j q := by
+  unfold readFiber
+  unfold fiberWidth at hob
+  split
+  · rename_i h
+    rw [ite_eq_left h, Nat.mul_one] at hob
+    rw [List.getD_eq_getElem?_getD, List.getD_eq_getElem?_getD, List.getElem?_append_left (by omega)]
+  · rename_i h
+    rw [ite_eq_right h] at hob
+    exact fib_valAt_append W words claims pf s xs i cb ob j q hcb hob
+
+/-- The scratch read in the callback branch is in bounds, uses the original offset and
+pushes the returned entry. The built-in branch still performs the fold. -/
+theorem readFiber_model (hW : EmbHom W) (i cb ob j q : UInt64) (t : Tok F Dg S)
+    (hi : i.toNat ≤ 54)
+    (hk : kN words i.toNat ≤ 16) (hkd : kN words i.toNat ≤ dN words i.toNat) (hd : dN words i.toNat ≤ 54)
+    (hcb : cb.toNat + kN words i.toNat + maskN words i.toNat ≤ t.s.length)
+    (hob : ob.toNat + (j.toNat + 1) * fiberWidth W words claims pf i ≤ t.s.length)
+    (hl : (fiberValue (H := V W words claims pf) i cb ob j q t).err = 0) :
+    (∃ xs : List F,
+      Pushed t (fiberValue (H := V W words claims pf) i cb ob j q t)
+        (xs ++ [readFiber W words claims pf t.s i cb.toNat ob.toNat j.toNat q]))
+      ∧ t.err = 0 ∧ t.s.length < cap
+      ∧ (fiberValue (H := V W words claims pf) i cb ob j q t).s.length < cap := by
+  unfold fiberWidth at hob
+  unfold readFiber
+  by_cases h : custom (V W words claims pf) i = true
+  · rw [ite_eq_left h, Nat.mul_one] at hob
+    rw [ite_eq_left h]
+    unfold fiberValue at hl ⊢
+    rw [ite_eq_left h] at hl ⊢
+    obtain ⟨hp, h0, hc⟩ := pushM_pushed hl
+    have hcap : cap < 2 ^ 33 := by decide
+    have hs := (pushM_live hl).2.1
+    refine ⟨⟨[], ?_⟩, h0, by omega, hc⟩
+    have e : (ob + j).toNat = ob.toNat + j.toNat := toNat_add_lt _ _ (by omega)
+    rw [← e]
+    exact hp
+  · rw [ite_eq_right h] at hob ⊢
+    exact fib_fiberValue W words claims pf hW i cb ob j q t (by simpa using h) hi hk hkd hd hcb hob hl
+
+/-- **The last round's fibers against the final polynomial.** In either opening
+mode, on a live token that holds the round's challenges at `cb`, the `nq` fibers' values
 at `ob`, their indices at `qb` and the final coefficients at `fb`: when `finalFolds` ends live it
 only pushed elements, and every fiber's value is the final polynomial at the fiber's point. -/
 theorem finalFolds_model (hW : EmbHom W) (fb i cb qb nq ob : UInt64) (t : Tok F Dg S)
-    (hnc : custom (V W words claims pf) i = false) (hi : i.toNat ≤ 54)
+    (hi : i.toNat ≤ 54)
     (hk : kN words i.toNat ≤ 16) (hkd : kN words i.toNat ≤ dN words i.toNat) (hd : dN words i.toNat ≤ 54)
     (hcb : cb.toNat + kN words i.toNat + maskN words i.toNat ≤ t.s.length)
-    (hob : ob.toNat + nq.toNat * 2 ^ kN words i.toNat ≤ t.s.length)
+    (hob : ob.toNat + nq.toNat * fiberWidth W words claims pf i ≤ t.s.length)
     (hfb : fb.toNat + fD words ≤ t.s.length)
     (hqb : qb.toNat + nq.toNat ≤ t.ws.length) (hwc : t.ws.length < cap)
     (hl : (finalFolds (H := V W words claims pf) fb i cb qb nq ob t).err = 0) :
     (∃ xs : List F, Pushed t (finalFolds (H := V W words claims pf) fb i cb qb nq ob t) xs) ∧ t.err = 0
       ∧ ∀ j, j < nq.toNat →
-          fiberValAt W words claims pf t.s i cb.toNat ob.toNat j (t.ws.getD (qb.toNat + j) 0)
+          readFiber W words claims pf t.s i cb.toNat ob.toNat j (t.ws.getD (qb.toNat + j) 0)
             = UniPoly.evalCoeffs (sl t.s fb.toNat (fD words))
                 (toF (fiberPt (H := V W words claims pf) i (t.ws.getD (qb.toNat + j) 0))) := by
   have hc : cap < 2 ^ 33 := by decide
@@ -330,7 +384,7 @@ theorem finalFolds_model (hW : EmbHom W) (fb i cb qb nq ob : UInt64) (t : Tok F 
     have hn2 : (UInt64.ofNat n).toNat = n :=
       UInt64.toNat_ofNat_of_lt' (by simp [UInt64.size]; omega)
     rw [forN_snoc _ _ _ _ n hn] at hl ⊢
-    have hob' : ob.toNat + n * 2 ^ kN words i.toNat ≤ t.s.length := by
+    have hob' : ob.toNat + n * fiberWidth W words claims pf i ≤ t.s.length := by
       rw [Nat.add_mul] at hob; omega
     have IH := fun h => ih (UInt64.ofNat n) h hn2 hob' (by omega)
     clear ih
@@ -360,8 +414,8 @@ theorem finalFolds_model (hW : EmbHom W) (fb i cb qb nq ob : UInt64) (t : Tok F 
     case isTrue hz =>
     rw [ite_eq_left hz]
     have hlen : t.s.length ≤ t0.s.length := by rw [hp.s, List.length_append]; omega
-    obtain ⟨⟨ys, hp1⟩, _, _, hcap1⟩ := fib_fiberValue W words claims pf hW i cb ob (0 + UInt64.ofNat n) q t0
-      hnc hi hk hkd hd (by omega) (by rw [hj]; omega) hl
+    obtain ⟨⟨ys, hp1⟩, _, _, hcap1⟩ := readFiber_model W words claims pf hW i cb ob (0 + UInt64.ofNat n) q t0
+      hi hk hkd hd (by omega) (by rw [hj]; omega) hl
     have htop := top_one W words claims pf _ _ _ (by rw [hp1.s, ← List.append_assoc]) hcap1
     have hpp := hp.trans hp1
     have hho := hornerC_model W words claims pf _ fb (finalDim (V W words claims pf))
@@ -390,11 +444,11 @@ theorem finalFolds_model (hW : EmbHom W) (fb i cb qb nq ob : UInt64) (t : Tok F 
       rw [hqq]
       rw [htop, hho, hpp.s, show (finalDim (V W words claims pf)).toNat = fD words from rfl,
         sl_append_left _ _ _ _ hfb, hj, hp.s,
-        fib_valAt_append W words claims pf _ _ _ _ _ _ _ hcb hob] at heq
+        readFiber_append W words claims pf _ _ _ _ _ _ _ hcb hob] at heq
       exact heq.symm
 
 end model
 
-#assert_std_axioms fiberValue_model fiberPt_model openCheck_model finalFolds_model
+#assert_std_axioms readFiber_model readFiber_append fiberValue_model fiberPt_model openCheck_model finalFolds_model
 
 end Dsig.Verifier.WhirCModel

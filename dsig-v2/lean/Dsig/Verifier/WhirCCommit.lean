@@ -15,7 +15,10 @@ zero-knowledge mode, the mask word's value).
   committed leaf at its fiber.
 * `round_opens`: a round whose opened leaves bind to its root, with a committed word and no such
   collision, opens to that word (`OpensWhole`).
-* `verifyC_commits`: when `verifyC` ends live at the model instance, for every commitment of the
+* `merkleCaller` implements an authenticated round-zero caller. Its `CallerBinds` obligation is
+  proved in `callerBinds_merkle` by climbing from the actual leaves to the claimed root.
+* `verifyC_commits`: given `CallerBinds` when a caller checks the opening, if `verifyC` ends
+  live at the model instance, for every commitment of the
   round words (the last round's, when sent without pivot values, the leaves the verifier recovers)
   the protocol's verifier `whirVerifyAt` accepts the run the data names, or one round's opening
   names a collision of the node or the leaf hash.
@@ -224,10 +227,159 @@ theorem round_opens_cmp (g : Nat → Nat → F) (trees : Nat → Nat → Dg) (i 
     simp [hs]
   · exact absurd (Or.inl hcoll) hnb
 
+/-- A caller handling a Merkle commitment is responsible for authenticating the folds
+of the committed first word. The remaining rounds and the rest of the protocol are
+independent of that obligation. -/
+def CallerBinds : Prop :=
+  custom (V W words claims pf) 0 = true →
+  ∀ (E : List F) (Wd : List UInt64) (b : Nat → UInt64) (σ : Nat → List UInt8)
+    (maskW : Nat → F) (g : Nat → Nat → F) (trees : Nat → Nat → Dg), g 0 = (fun x => W.emb (b x)) →
+    CommitsAt W words pf 0 (trees 0) (leafOfBase W words b σ maskW) →
+    ¬ RoundBroken W words pf Wd b σ maskW g trees 0 →
+    CallbackAuth W words claims pf E Wd (g 0) maskW 0
+
+theorem callerBinds_builtin (h : custom (V W words claims pf) 0 = false) :
+    CallerBinds W words claims pf := by
+  intro hc
+  rw [h] at hc
+  contradiction
+
+/-- A concrete callback can authenticate the first round directly from the proof. Prepare
+the same sorted query words and leaf digests as the ordinary opening, in a fresh arena. -/
+def callerLeaves (tr : S) (qs : List Nat) : Tok F Dg S :=
+  ⟨tr, [], [], qs.map UInt64.ofNat, (List.range qs.length).map (leafDig W words pf 0), 0⟩
+
+def callerClimb (tr : S) (qs : List Nat) : Tok F Dg S :=
+  rootCheck (H := V W words claims pf) 0 (UInt64.ofNat (dN words 0 - kN words 0))
+    0 (UInt64.ofNat qs.length) (callerLeaves W words pf tr qs)
+
+/-- Authentication uses the actual sibling cursor and digest check. On success the
+callback sends one fold per query, using its incoming challenges and optional mask. -/
+def merkleCaller (tr : S) : World F Dg S :=
+  { W with
+    round0 := fun qs rs β =>
+      if kN words 0 ≤ 16 ∧ kN words 0 ≤ dN words 0 ∧ dN words 0 ≤ 54 ∧ qs.length ≤ 1048575 ∧
+          openShapeOk (V W words claims pf) 0 (UInt64.ofNat qs.length) = true ∧
+          (callerClimb W words claims pf tr qs).err = 0 then
+        .ok ((List.range qs.length).map fun j =>
+          fiberVal rs
+            (LawfulField.inv (ringPow (genN W words claims pf (dN words 0)) (qs.getD j 0)))
+            (LawfulField.inv (ringPow (genN W words claims pf (dN words 0)) (2 ^ (dN words 0 - kN words 0))))
+            (sl (openedOf W words pf 0 qs.length) (j * 2 ^ kN words 0) (2 ^ kN words 0))
+            (β.map fun b => (b, pextM W pf 5 0 (UInt64.ofNat j))))
+      else .error (eMerkle 0) }
+
+theorem callerClimb_binds (tr : S) (hkd : kN words 0 ≤ dN words 0) (hd : dN words 0 ≤ 54)
+    (hn : (qsOf words Wd 0).length ≤ 1048575)
+    (hl : (callerClimb W words claims pf tr (qsOf words Wd 0)).err = 0) :
+    OpenBindsAt W words pf 0 (fun j => (qsOf words Wd 0).getD j 0) (qsOf words Wd 0).length := by
+  let qs := qsOf words Wd 0
+  let t := callerLeaves W words pf tr qs
+  let h := dN words 0 - kN words 0
+  have hh : (UInt64.ofNat h).toNat = h := mrk_ofNat_toNat _ (by unfold h; omega)
+  have hm : (UInt64.ofNat qs.length).toNat = qs.length := mrk_ofNat_toNat _ (by unfold qs; omega)
+  have ht : ∀ x ∈ qs, x < 2 ^ h := qsOf_lt words Wd 0 hkd hd
+  have hpow : 2 ^ h ≤ 2 ^ 54 := Nat.pow_le_pow_right (by decide) (by unfold h; omega)
+  have hw : t.ws.length = qs.length := List.length_map _
+  have hws : (sl t.ws 0 qs.length).map (·.toNat) = qs := by
+    rw [sl, List.drop_zero, List.take_of_length_le (Nat.le_of_eq hw)]
+    change (qs.map UInt64.ofNat).map _ = _
+    rw [List.map_map]
+    apply Eq.trans _ (List.map_id qs)
+    apply List.map_congr_left
+    intro x hx
+    have := ht x hx
+    exact mrk_ofNat_toNat x (by omega)
+  have hq (j : Nat) (hj : j < qs.length) : (t.ws.getD j 0).toNat = qs.getD j 0 := by
+    change ((qs.map UInt64.ofNat).getD j 0).toNat = _
+    rw [getD_lt _ _ _ (by rw [List.length_map]; exact hj), List.getElem_map, getD_lt _ _ _ hj]
+    have := ht qs[j] (List.getElem_mem _)
+    exact mrk_ofNat_toNat _ (by omega)
+  have hdg (j : Nat) (hj : j < qs.length) : t.ds.getD j W.noDg = leafDig W words pf 0 j := by
+    change ((List.range qs.length).map _).getD j _ = _
+    rw [getD_lt _ _ _ (by simp [hj]), List.getElem_map, List.getElem_range]
+  intro tree htree hr
+  have hb := rootCheck_bind W words claims pf 0 (UInt64.ofNat h) 0 (UInt64.ofNat qs.length)
+    t tree hl (by rw [hh]; unfold h; omega)
+    (by rw [hm, hw]; exact Nat.le_of_eq (Nat.zero_add _))
+    (by simp [t, callerLeaves])
+    (by rw [hm, show (0 : UInt64).toNat = 0 from rfl, hws]; exact qsOf_strict words Wd 0)
+    (by
+      rw [hh, hm, show (0 : UInt64).toNat = 0 from rfl]
+      intro w hw'
+      exact ht _ (by rw [← hws]; exact List.mem_map_of_mem hw'))
+    (by rw [hh]; exact htree) hr
+  have hc := hb.2.2
+  simp only [hh, hm, show (0 : UInt64).toNat = 0 from rfl, Nat.zero_add] at hc
+  rcases hc with hall | hcoll
+  · left
+    intro j hj
+    have hj' := hall j hj
+    rw [hq j hj, hdg j hj] at hj'
+    exact hj'
+  · right
+    have e : ((List.range qs.length).map fun j => ((t.ws.getD j 0).toNat, t.ds.getD j W.noDg))
+        = ((List.range qs.length).map fun j => (qs.getD j 0, leafDig W words pf 0 j)) := by
+      apply List.map_congr_left
+      intro j hj
+      rw [hq j (List.mem_range.mp hj), hdg j (List.mem_range.mp hj)]
+    rw [e] at hcoll
+    exact hcoll
+
+/-- A producer of the caller obligation for arbitrary roots, words and proofs. No trust in
+pre-authenticated values is needed. The only exception is a collision on the checked inputs,
+the very same exception as for the ordinary first-round opening. -/
+theorem callerBinds_merkle (tr : S) : CallerBinds (merkleCaller W words claims pf tr) words claims pf := by
+  intro _ E Wd b σ maskW g trees hg hc hnb vs hv _
+  unfold callbackOf merkleCaller at hv
+  dsimp only at hv
+  split at hv
+  case isFalse => contradiction
+  case isTrue h =>
+    obtain ⟨hk, hkd, hd, hn, _, hl⟩ := h
+    have hb := callerClimb_binds W words claims pf Wd tr hkd hd hn hl
+    have ho := round_opens W words pf Wd b σ maskW g trees 0 (by decide) hk hkd hd hn hg hb hc hnb
+    rw [← Except.ok.inj hv]
+    unfold merkleCaller
+    rw [virtOf_callback]
+    rw [← map_getD_range (qsOf words Wd 0) 0 (virtOf W words claims pf E maskW 0 (g 0))]
+    apply List.map_congr_left
+    intro j hj
+    rw [← fvOf_eq_virt W words claims pf E Wd g maskW 0 ho hkd j (List.mem_range.mp hj)]
+    unfold fvOf
+    by_cases hm : maskN words 0 = 1 <;> simp only [hm, ↓reduceIte] <;> rfl
+
+/-- Use the actual mode of the round. A caller can only handle round zero. -/
+theorem round_opens_checked (E : List F) (hcb : CallerBinds W words claims pf)
+    (b : Nat → UInt64) (σ : Nat → List UInt8) (maskW : Nat → F) (g : Nat → Nat → F)
+    (trees : Nat → Nat → Dg) (i : Nat) (hi : i ≤ 54) (hk : kN words i ≤ 16) (hkd : kN words i ≤ dN words i)
+    (hd : dN words i ≤ 54) (htn : (qsOf words Wd i).length ≤ 1048575)
+    (hg0 : g 0 = fun x => W.emb (b x))
+    (hb : OpenEvidence W words claims pf E Wd i)
+    (hc : CommitsAt W words pf i (trees i)
+      (if i = 0 then leafOfBase W words b σ maskW else leafOfWord W words i (g i)))
+    (hnb : ¬ RoundBroken W words pf Wd b σ maskW g trees i) :
+    OpensChecked W words claims pf E Wd (g i) maskW i := by
+  unfold OpensChecked
+  by_cases h : custom (V W words claims pf) (UInt64.ofNat i) = true
+  · rw [ite_eq_left h]
+    have h0 : UInt64.ofNat i = 0 := by
+      simp only [custom, Bool.and_eq_true, beq_iff_eq] at h
+      exact h.1
+    have hi0 : i = 0 := by
+      have := congrArg UInt64.toNat h0
+      rw [mrk_ofNat_toNat _ (by omega)] at this
+      exact this
+    subst i
+    exact hcb h E Wd b σ maskW g trees hg0 hc hnb
+  · unfold OpenEvidence at hb
+    rw [ite_eq_right h] at hb ⊢
+    exact round_opens W words pf Wd b σ maskW g trees i hi hk hkd hd htn hg0 hb hc hnb
+
 /-- **The compiled verifier accepts only words committed under the proof's roots, or a hash
-collides.** For a world whose base field on words is a subfield through `emb`, odd
-characteristic, claims and lists that fit, and a token whose digest list is beside its word list:
-when `verifyC` ends live at the model instance, with `E` and `Wd` the elements and words its
+collides.** Assume the four laws of `EmbHom`, odd
+characteristic, claims and lists that fit, paired words and digests, and `CallerBinds`
+(automatic for built-in openings). When `verifyC` ends live at the model instance, with `E` and `Wd` the elements and words its
 transcript's replay drew, then for every commitment of the round words under the rounds' roots
 (round `0`'s word the base words `b` with salts `σ` and mask word `maskW`, round `i`'s word `g i`;
 the last round's when its leaves are sent without their pivot values hashed as the leaves the
@@ -235,7 +387,7 @@ verifier recovers), the protocol's verifier `whirVerifyAt` accepts the run the d
 parameters the statement's words name and the claims, or a round's opening names a collision of
 the node hash or of the leaf hash (`RoundBroken`; in a last round whose leaves are sent without
 their pivot values, `CmpBroken`). -/
-theorem verifyC_commits (hW : EmbHom W)
+theorem verifyC_commits (hW : EmbHom W) (hcb : CallerBinds W words claims pf)
     (hK : claims.length < 2 ^ 64) (hpt : ∀ cl ∈ claims, cl.1.length < 2 ^ 64)
     (h2 : (add one one : F) ≠ zero)
     (t₀ : Tok F Dg S) (hscap : t₀.s.length < cap) (hdsc : t₀.ds.length = t₀.ws.length)
@@ -272,7 +424,7 @@ theorem verifyC_commits (hW : EmbHom W)
       have htn : (qsOf words Wd i).length ≤ 1048575 := by
         unfold qsOf
         exact Nat.le_trans (rnd_sortDedup_length _) (by simp [rawQs]; omega)
-      exact round_opens W words pf Wd b σ maskW g trees i (by omega) k1 k2 k3 htn hg0 (hbind i hi hwb)
+      exact round_opens_checked W words claims pf Wd E hcb b σ maskW g trees i (by omega) k1 k2 k3 htn hg0 (hbind i hi hwb)
         (hcom i hi) (fun h => hB ⟨i, hi, Or.inl ⟨hwb, h⟩⟩)
     · rw [if_neg hwb]
       have hwf : wholeB W words claims pf i = false := by simpa using hwb
@@ -287,6 +439,61 @@ theorem verifyC_commits (hW : EmbHom W)
 
 end model
 
-#assert_std_axioms verifyC_commits round_opens round_opens_cmp
+#assert_std_axioms callerClimb_binds callerBinds_merkle
+#assert_std_axioms callerBinds_builtin round_opens_checked verifyC_commits round_opens round_opens_cmp
+
+/-! ## Execution check
+
+A one-variable hiding opening with one queried fiber. The challenge and the mask
+challenge are both one, and the toy digest is the first base word. -/
+namespace CallerExample
+
+def spec : List UInt64 := [1, 1, 1, 0, 1, 0, 1, 0, 4, 1, 1, 1, 0]
+
+def stmt : List (List Fp61 × Fp61) := [([zero], zero)]
+
+def opening : Proof Fp61 UInt64 :=
+  ⟨[], [⟨[(zero, zero)], some zero, none, [], [0, 0], [zero], [[]], []⟩], [zero], []⟩
+
+def world (root : UInt64) : World Fp61 UInt64 Nat where
+  emb a := Fp61.ofNat a.toNat
+  fmul a b := UInt64.ofNat (Fp61.mul (Fp61.ofNat a.toNat) (Fp61.ofNat b.toNat)).val
+  finv a := UInt64.ofNat (Fp61.inv (Fp61.ofNat a.toNat)).val
+  limbs a := [UInt64.ofNat a.val]
+  leaf0 _ xs _ := xs.getD 0 0
+  leaf xs := UInt64.ofNat (xs.getD 0 zero).val
+  node a b := a + b
+  root0 := root
+  noDg := 0
+  absorbW s _ _ := s
+  absorbD s _ := s
+  drawE s := (one, s)
+  drawW s := (0, s)
+
+def model (r : UInt64) := merkleCaller (world r) spec stmt opening 0
+
+theorem emb (r : UInt64) : EmbHom (model r) := by
+  have e (a : Fp61) : Fp61.ofNat (UInt64.ofNat a.val).toNat = a := by
+    apply Fp61.ext
+    exact (congrArg (· % p61) (mrk_ofNat_toNat a.val
+      (Nat.lt_trans a.isLt (show p61 < 2 ^ 64 by decide)))).trans (Nat.mod_eq_of_lt a.isLt)
+  exact ⟨fun _ _ => e _, fun _ => e _, rfl, by
+    change Fp61.ofNat inv2W.toNat = (Whir.inv2 : Fp61)
+    decide +kernel⟩
+
+def run (w : World Fp61 UInt64 Nat) : UInt64 :=
+  (verifyC (H := V w spec stmt opening) (⟨0, [], [], [], [], 0⟩ : Tok Fp61 UInt64 Nat)).err
+
+set_option maxRecDepth 4096 in
+set_option maxHeartbeats 2000000 in
+#tooth custom_verify_live :
+    custom (V (model 0) spec stmt opening) 0 = true ∧ run (model 0) = 0 ∧
+    run (model 1) = eMerkle 0 ∧
+    run { model 0 with round0 := fun _ _ _ => .ok [one] } = eFinalFold := by
+  decide +kernel
+
+#assert_std_axioms emb custom_verify_live
+
+end CallerExample
 
 end Dsig.Verifier.WhirCModel
