@@ -14,7 +14,7 @@ legs of the market's accounts in one transaction move (`fission::Book::settle`).
 
 An **open market** has no committee. Its orders are opened when they are paid for, and a batch is resolved with all that wait for it (`FillsAll` is
 `Fills` without its case `pass`). A batch takes `mostWaiting` deposits that buy and as many that sell, since all of them are read by whoever pays one in. When they are there, one
-that brings more takes the place of one that brings less (`OpenStep.makeRoom`).
+that brings more takes the place of one that brings less in one step (`OpenStep.makeRoom`). The run records the slot and both states of every step.
 
 * `OpenStep.step`: whatever an open market does, a market does. So all that is proved of a market holds of it.
 * `passed_over_for_more_alone`: along any run every deposit that waits holds what its order may cost, and one that is passed over made room for one of its side and batch that brought more.
@@ -148,9 +148,6 @@ inductive FillsAll (M : Market) (b : Nat) (p : Nat → Int) : List Entry → Lis
       (backed : M.collateral d.order = some d.held) (back : ∀ k, (g k : Int) ≤ d.order.sold M.K x k) (t : FillsAll M b p l m os zs gs) :
       FillsAll M b p (.waiting d :: l) (.filled d x p g :: m) (d.order.book :: os) (x :: zs) fun k => g k + gs k
 
-/-- What a deposit brings of its asset, or of each of its goods. -/
-def Deposit.each (d : Deposit) : Nat := (d.held.head?.map (·.2)).getD 0
-
 /-- Whether an entry waits on the side and for the batch of `d`. -/
 def Entry.beside (d : Deposit) : Entry → Bool
   | .waiting e => decide (e.batch = d.batch ∧ e.order.sell = d.order.sell)
@@ -170,7 +167,7 @@ inductive OpenStep (M : Market) (now : Nat) : State → State → Prop
   /-- For `d`, which comes with more than `o` has. -/
   | makeRoom (s : State) (l r : List Entry) (o d : Deposit) (there : s.entries = l ++ .waiting o :: r) (early : now < M.closes d.batch)
       (backed : M.collateral d.order = some d.held) (same : o.batch = d.batch ∧ o.order.sell = d.order.sell) (more : o.each < d.each) :
-      OpenStep M now s ⟨l ++ .passed o :: r, s.port⟩
+      OpenStep M now s ⟨(l ++ .passed o :: r) ++ [.waiting d], fun a => s.port a + own d a⟩
   | resolve (s : State) (b : Nat) (c : WalrasianCert) (after : List Entry) (os : List UnimodularOrder) (spare : Nat → Nat)
       (closed : M.closes b ≤ now) (intime : now < M.deadline b) (fills : FillsAll M b c.prices s.entries after os c.alloc spare)
       (valid : CertValid M.K os (fun _ => 0) M.facility c) (left : ∀ k < M.K, spare k = c.disposal k - c.venueSets.toNat) :
@@ -179,10 +176,17 @@ inductive OpenStep (M : Market) (now : Nat) : State → State → Prop
       OpenStep M now s ⟨l ++ r, fun a => s.port a - owed M d.order x p g a⟩
   | refund (s : State) (l r : List Entry) (d : Deposit) (there : s.entries = l ++ .waiting d :: r) (over : M.deadline d.batch ≤ now) :
       OpenStep M now s ⟨l ++ r, fun a => s.port a - own d a⟩
+  /-- A deposit that made room can leave even before the batch closes. -/
+  | refundPassed (s : State) (l r : List Entry) (d : Deposit) (there : s.entries = l ++ .passed d :: r) :
+      OpenStep M now s ⟨l ++ r, fun a => s.port a - own d a⟩
 
-inductive OpenRuns (M : Market) : State → Prop
-  | empty : OpenRuns M .empty
-  | next {s t : State} (now : Nat) (r : OpenRuns M s) (x : OpenStep M now s t) : OpenRuns M t
+/-- Newest first. Both states are recorded so the history identifies the actual incoming payment. -/
+abbrev OpenHistory := List (Nat × State × State)
+
+inductive OpenRuns (M : Market) : State → OpenHistory → Prop
+  | empty : OpenRuns M .empty []
+  | next {s t : State} {log : OpenHistory} (now : Nat) (r : OpenRuns M s log) (x : OpenStep M now s t) :
+      OpenRuns M t ((now, s, t) :: log)
 
 theorem FillsAll.fills {M : Market} {b : Nat} {p : Nat → Int} {l m : List Entry} {os : List UnimodularOrder} {zs : List Nat} {gs : Nat → Nat}
     (h : FillsAll M b p l m os zs gs) : Fills M b p l m os zs gs := by
@@ -195,20 +199,39 @@ theorem FillsAll.fills {M : Market} {b : Nat} {p : Nat → Int} {l m : List Entr
 theorem OpenStep.step {M : Market} {now : Nat} {s t : State} (h : OpenStep M now s t) : Step M now s t := by
   cases h with
   | payIn d early _ _ => exact .payIn s d early
-  | makeRoom l r o _ there _ _ _ _ => exact .makeRoom s l r o there
+  | makeRoom l r o d there early backed same more => exact .replace s l r o d there early backed same more
   | resolve b c after os spare closed intime fills valid left =>
     exact .resolve s b c after os spare closed intime fills.fills valid fun k hk => by rw [left k hk]; exact Nat.sub_le _ _
   | settle l r d x p g there => exact .settle s l r d x p g there
   | refund l r d there over => exact .refund s l r _ d there (.inr ⟨rfl, over⟩)
+  | refundPassed l r d there => exact .refund s l r _ d there (.inl rfl)
 
-/-- What an entry of an open market is: filled, or waiting with its collateral, or passed over for a deposit that held its own and brought more. -/
-def Entry.Open (M : Market) : Entry → Prop
-  | .waiting d => M.collateral d.order = some d.held
-  | .passed o => ∃ d : Deposit, M.collateral d.order = some d.held ∧ o.batch = d.batch ∧ o.order.sell = d.order.sell ∧ o.each < d.each
-  | .filled _ _ _ _ => True
+/-- A replacement also refines the two ordinary acts at this same slot. -/
+theorem replacement_steps {M : Market} {now : Nat} {s : State} {l r : List Entry} {o d : Deposit}
+    (there : s.entries = l ++ .waiting o :: r) (early : now < M.closes d.batch) :
+    Step M now s ⟨l ++ .passed o :: r, s.port⟩ ∧
+    Step M now ⟨l ++ .passed o :: r, s.port⟩ ⟨(l ++ .passed o :: r) ++ [.waiting d], fun a => s.port a + own d a⟩ :=
+  ⟨.makeRoom s l r o there, .payIn _ d early⟩
+
+/-- The historical transition that displaced `o` both admitted the larger order and credited its assets.
+The replacement may itself have been displaced, filled or refunded since. -/
+def Entry.Open (M : Market) (log : OpenHistory) : Entry → Prop
+  | .waiting d | .filled d _ _ _ => M.collateral d.order = some d.held
+  | .passed o => ∃ (now : Nat) (s : State) (l r : List Entry) (d : Deposit),
+      (now, s, ⟨(l ++ .passed o :: r) ++ [.waiting d], fun a => s.port a + own d a⟩) ∈ log ∧
+      s.entries = l ++ .waiting o :: r ∧ now < M.closes d.batch ∧ M.collateral d.order = some d.held ∧
+      o.batch = d.batch ∧ o.order.sell = d.order.sell ∧ o.each < d.each
+
+theorem Entry.Open.cons {M : Market} {log : OpenHistory} {e : Entry} (h : e.Open M log) (x : Nat × State × State) :
+    e.Open M (x :: log) := by
+  cases e with
+  | waiting | filled => exact h
+  | passed o =>
+    obtain ⟨now, s, l, r, d, mem, rest⟩ := h
+    exact ⟨now, s, l, r, d, List.mem_cons_of_mem _ mem, rest⟩
 
 theorem FillsAll.isOpen {M : Market} {b : Nat} {p : Nat → Int} {l m : List Entry} {os : List UnimodularOrder} {zs : List Nat} {gs : Nat → Nat}
-    (h : FillsAll M b p l m os zs gs) : (∀ e ∈ l, e.Open M) → ∀ e ∈ m, e.Open M ∧ ¬ e.waitsFor b := by
+    {log : OpenHistory} (h : FillsAll M b p l m os zs gs) : (∀ e ∈ l, e.Open M log) → ∀ e ∈ m, e.Open M log ∧ ¬ e.waitsFor b := by
   induction h with
   | nil => intro _ e he; exact nomatch he
   | keep e o _ ih =>
@@ -216,35 +239,61 @@ theorem FillsAll.isOpen {M : Market} {b : Nat} {p : Nat → Int} {l m : List Ent
     rcases List.mem_cons.1 hx with rfl | hx
     · exact ⟨g _ List.mem_cons_self, o⟩
     · exact ih (fun y hy => g y (List.mem_cons_of_mem _ hy)) x hx
-  | fill d n _ _ _ _ _ ih =>
+  | fill d n _ _ backed _ _ ih =>
     intro g x hx
     rcases List.mem_cons.1 hx with rfl | hx
-    · exact ⟨trivial, id⟩
+    · exact ⟨backed, id⟩
     · exact ih (fun y hy => g y (List.mem_cons_of_mem _ hy)) x hx
 
-/-- **Nobody is passed over but for one who brings more**, and whoever waits holds what the order may cost: so whoever resolves the batch can list it. -/
-theorem passed_over_for_more_alone {M : Market} {s : State} (r : OpenRuns M s) : ∀ e ∈ s.entries, e.Open M := by
-  have cut : ∀ {l r : List Entry} {e : Entry}, (∀ x ∈ l ++ e :: r, x.Open M) → ∀ x ∈ l ++ r, x.Open M := fun g x hx =>
+/-- **Nobody is passed over but for one who brings more** in the very same step of this run. -/
+theorem passed_over_for_more_alone {M : Market} {s : State} {log : OpenHistory} (r : OpenRuns M s log) : ∀ e ∈ s.entries, e.Open M log := by
+  have cut : ∀ {log : OpenHistory} {l r : List Entry} {e : Entry}, (∀ x ∈ l ++ e :: r, x.Open M log) → ∀ x ∈ l ++ r, x.Open M log := fun g x hx =>
     g x ((List.mem_append.1 hx).elim (List.mem_append_left _) fun h => List.mem_append_right _ (List.mem_cons_of_mem _ h))
   induction r with
   | empty => intro e he; exact nomatch he
-  | next now _ x ih =>
+  | @next s t log now _ x ih =>
+    have prev : ∀ e ∈ s.entries, e.Open M ((now, s, t) :: log) := fun e he => (ih e he).cons _
     cases x with
     | payIn d _ backed _ =>
       intro e he
       rcases List.mem_append.1 he with he | he
-      · exact ih e he
+      · exact prev e he
       · rw [List.mem_singleton.1 he]; exact backed
-    | makeRoom l r o d there _ backed same more =>
+    | makeRoom l r o d there early backed same more =>
       intro e he
       rcases List.mem_append.1 he with he | he
-      · exact ih e (there ▸ List.mem_append_left _ he)
-      · rcases List.mem_cons.1 he with rfl | he
-        · exact ⟨d, backed, same.1, same.2, more⟩
-        · exact ih e (there ▸ List.mem_append_right _ (List.mem_cons_of_mem _ he))
-    | resolve b c after os _ _ _ fills _ _ => exact fun e he => (fills.isOpen ih e he).1
-    | settle l r d x p _ there => exact cut (there ▸ ih)
-    | refund l r d there _ => exact cut (there ▸ ih)
+      · rcases List.mem_append.1 he with he | he
+        · exact prev e (there ▸ List.mem_append_left _ he)
+        · rcases List.mem_cons.1 he with rfl | he
+          · exact ⟨now, s, l, r, d, List.mem_cons_self, there, early, backed, same.1, same.2, more⟩
+          · exact prev e (there ▸ List.mem_append_right _ (List.mem_cons_of_mem _ he))
+      · rw [List.mem_singleton.1 he]; exact backed
+    | resolve b c after os _ _ _ fills _ _ => exact fun e he => (fills.isOpen prev e he).1
+    | settle l r d x p _ there => exact cut (there ▸ prev)
+    | refund l r d there _ => exact cut (there ▸ prev)
+    | refundPassed l r d there => exact cut (there ▸ prev)
+
+/-- Even an eligible alternative cannot justify a displacement missing from the run. -/
+#tooth tooth_unrecorded_replacement : noVenue.collateral pair.order = some pair.held ∧ first.each < pair.each ∧
+    first.batch = pair.batch ∧ first.order.sell = pair.order.sell ∧ ¬ Entry.Open noVenue [] (.passed first) := by
+  refine ⟨by decide, by decide, rfl, rfl, ?_⟩
+  rintro ⟨_, _, _, _, _, mem, _⟩
+  exact nomatch mem
+
+/-- The first seller is replaced by the pair and recovers all five units before the batch closes.
+Both parts of the pair remain in the market. -/
+#tooth tooth_replacement_refund : ∃ (s t u : State) (log : OpenHistory),
+    OpenRuns noVenue s log ∧ OpenStep noVenue 2 s t ∧ OpenStep noVenue 2 t u ∧
+    OpenRuns noVenue u ((2, t, u) :: (2, s, t) :: log) ∧
+    t.entries = [.passed first, .waiting pair] ∧ (t.port 20, t.port 21) = (15, 10) ∧
+    u.entries = [.waiting pair] ∧ (u.port 20, u.port 21) = (10, 10) ∧ 2 < noVenue.closes first.batch := by
+  let s : State := ⟨[.waiting first], fun a => 0 + own first a⟩
+  let t : State := ⟨[.passed first, .waiting pair], fun a => s.port a + own pair a⟩
+  have r : OpenRuns noVenue s [(1, .empty, s)] :=
+    .next 1 .empty (.payIn _ first (by decide) (by decide) (by decide))
+  have x : OpenStep noVenue 2 s t := .makeRoom s [] [] first pair rfl (by decide) (by decide) ⟨rfl, rfl⟩ (by decide)
+  have y := OpenStep.refundPassed (M := noVenue) (now := 2) t [] [.waiting pair] first rfl
+  exact ⟨s, t, _, _, r, x, y, .next 2 (.next 2 r x) y, rfl, by rfl, rfl, by rfl, by decide⟩
 
 theorem FillsAll.fewer {M : Market} {b : Nat} {p : Nat → Int} {l m : List Entry} {os : List UnimodularOrder} {zs : List Nat} {gs : Nat → Nat}
     (h : FillsAll M b p l m os zs gs) (d : Deposit) : besideOf d m ≤ besideOf d l := by
@@ -254,7 +303,7 @@ theorem FillsAll.fewer {M : Market} {b : Nat} {p : Nat → Int} {l m : List Entr
   | fill _ _ _ _ _ _ _ ih => simp only [besideOf, List.countP_cons, Entry.beside] at *; simp only [Bool.false_eq_true, ite_false]; omega
 
 /-- No batch has more on a side than it takes, whoever came. -/
-theorem never_more_than_most {M : Market} {s : State} (r : OpenRuns M s) (d : Deposit) : besideOf d s.entries ≤ mostWaiting := by
+theorem never_more_than_most {M : Market} {s : State} {log : OpenHistory} (r : OpenRuns M s log) (d : Deposit) : besideOf d s.entries ≤ mostWaiting := by
   have cut : ∀ (l r : List Entry) (e : Entry), besideOf d (l ++ r) ≤ besideOf d (l ++ e :: r) := fun l r e => by
     simp only [besideOf, List.countP_append, List.countP_cons]; omega
   induction r with
@@ -271,40 +320,40 @@ theorem never_more_than_most {M : Market} {s : State} (r : OpenRuns M s) (d : De
         rw [List.countP_append, List.countP_cons_of_pos h, List.countP_nil]; omega
       · unfold besideOf at ih ⊢
         rw [List.countP_append, List.countP_cons_of_neg h, List.countP_nil]; exact ih
-    | makeRoom l r o _ there _ _ _ _ =>
+    | makeRoom l r o n there _ _ same _ =>
       rw [there] at ih
-      simp only [besideOf, List.countP_append, List.countP_cons, Entry.beside, Bool.false_eq_true, ite_false] at ih ⊢; omega
+      by_cases h : n.batch = d.batch ∧ n.order.sell = d.order.sell <;>
+        simp only [besideOf, List.countP_append, List.countP_cons, List.countP_nil, Entry.beside, same.1, same.2, decide_eq_true_eq, h, Bool.false_eq_true, ite_true, ite_false] at ih ⊢ <;> omega
     | resolve b c after os _ _ _ fills _ _ => exact Nat.le_trans (fills.fewer d) ih
     | settle l r _ _ _ _ there => exact Nat.le_trans (cut l r _) (there ▸ ih)
     | refund l r _ there _ => exact Nat.le_trans (cut l r _) (there ▸ ih)
+    | refundPassed l r _ there => exact Nat.le_trans (cut l r _) (there ▸ ih)
 
 /-- **There is room for whoever brings more.** Whatever strangers did in an open market, and however much they left there: until its batch closes a deposit that holds what its order may cost comes in, unless
 as many as a batch takes wait on its side, each with as much or more. Everybody who was there still is, and whoever made room may leave at once. -/
-theorem room_for_more {M : Market} {now : Nat} {s : State} (r : OpenRuns M s) {d : Deposit} (early : now < M.closes d.batch) (backed : M.collateral d.order = some d.held)
+theorem room_for_more {M : Market} {now : Nat} {s : State} {log : OpenHistory} (r : OpenRuns M s log) {d : Deposit} (early : now < M.closes d.batch) (backed : M.collateral d.order = some d.held)
     (brings : besideOf d s.entries < mostWaiting ∨ ∃ o, .waiting o ∈ s.entries ∧ Entry.beside d (.waiting o) = true ∧ o.each < d.each) :
-    ∃ t u, (t = s ∨ OpenStep M now s t) ∧ OpenStep M now t u ∧ .waiting d ∈ u.entries ∧
-      ∀ e ∈ s.entries, e ∈ u.entries ∨ ∃ o l r, e = .waiting o ∧ u.entries = l ++ .passed o :: r ∧ Step M now u ⟨l ++ r, fun a => u.port a - own o a⟩ := by
+    ∃ u, OpenStep M now s u ∧ OpenRuns M u ((now, s, u) :: log) ∧ .waiting d ∈ u.entries ∧
+      (∀ a, u.port a = s.port a + own d a) ∧
+      ∀ e ∈ s.entries, e ∈ u.entries ∨ ∃ o l r, e = .waiting o ∧ u.entries = l ++ .passed o :: r ∧
+        OpenStep M now u ⟨l ++ r, fun a => u.port a - own o a⟩ := by
   by_cases room : besideOf d s.entries < mostWaiting
-  · exact ⟨s, _, .inl rfl, .payIn s d early backed room, List.mem_append_right _ List.mem_cons_self, fun e he => .inl (List.mem_append_left _ he)⟩
+  · have x := OpenStep.payIn s d early backed room
+    exact ⟨_, x, .next now r x, List.mem_append_right _ List.mem_cons_self, fun _ => rfl, fun e he => .inl (List.mem_append_left _ he)⟩
   · obtain ⟨o, mem, same, more⟩ := brings.resolve_left room
     obtain ⟨l, r', there⟩ := List.append_of_mem mem
-    have full := never_more_than_most r d
-    have room' : besideOf d (l ++ .passed o :: r') < mostWaiting := by
-      rw [there] at full
-      simp only [besideOf, List.countP_append, List.countP_cons, same, ite_true] at full
-      simp only [besideOf, List.countP_append, List.countP_cons, Entry.beside, Bool.false_eq_true, ite_false]; omega
-    refine ⟨_, _, .inr (.makeRoom s l r' o d there early backed (by simpa only [Entry.beside, decide_eq_true_eq] using same) more), .payIn _ d early backed room',
-      List.mem_append_right _ List.mem_cons_self, fun e he => ?_⟩
+    have x := OpenStep.makeRoom s l r' o d there early backed (by simpa only [Entry.beside, decide_eq_true_eq] using same) more
+    refine ⟨_, x, .next now r x, List.mem_append_right _ List.mem_cons_self, fun _ => rfl, fun e he => ?_⟩
     rw [there] at he
     rcases List.mem_append.1 he with he | he
     · exact .inl (List.mem_append_left _ (List.mem_append_left _ he))
     · rcases List.mem_cons.1 he with rfl | he
       · refine .inr ⟨o, l, r' ++ [.waiting d], rfl, List.append_assoc _ _ _, ?_⟩
-        exact .refund ⟨(l ++ .passed o :: r') ++ [.waiting d], _⟩ l (r' ++ [.waiting d]) (.passed o) o (List.append_assoc _ _ _) (.inl rfl)
+        exact .refundPassed ⟨(l ++ .passed o :: r') ++ [.waiting d], _⟩ l (r' ++ [.waiting d]) o (List.append_assoc _ _ _)
       · exact .inl (List.mem_append_left _ (List.mem_append_right _ (List.mem_cons_of_mem _ he)))
 
 /-- **A batch is resolved for everybody who waits for it.** -/
-theorem resolved_waits_for_nobody {M : Market} {s : State} (r : OpenRuns M s) {b : Nat} {p : Nat → Int} {after : List Entry}
+theorem resolved_waits_for_nobody {M : Market} {s : State} {log : OpenHistory} (r : OpenRuns M s log) {b : Nat} {p : Nat → Int} {after : List Entry}
     {os : List UnimodularOrder} {zs : List Nat} {gs : Nat → Nat} (fills : FillsAll M b p s.entries after os zs gs) : ∀ e ∈ after, ¬ e.waitsFor b :=
   fun e he => (fills.isOpen (passed_over_for_more_alone r) e he).2
 
@@ -335,18 +384,36 @@ theorem FillsAll.give {M : Market} {b : Nat} {p : Nat → Int} {l m : List Entry
     rw [whole] at all
     exact ⟨_, all⟩
 
+theorem FillsAll.no_waiting {M : Market} {b : Nat} {p : Nat → Int} {l m : List Entry} {os : List UnimodularOrder} {zs : List Nat} {gs : Nat → Nat}
+    (h : FillsAll M b p l m os zs gs) : ∀ e ∈ m, ¬ e.waitsFor b := by
+  induction h with
+  | nil => exact nofun
+  | keep e other _ ih =>
+    intro x hx
+    rcases List.mem_cons.1 hx with rfl | hx
+    · exact other
+    · exact ih x hx
+  | fill _ _ _ _ _ _ _ ih =>
+    intro x hx
+    rcases List.mem_cons.1 hx with rfl | hx
+    · exact id
+    · exact ih x hx
+
 /-- **A batch that clears is resolved**, whatever is left over: with fills of everybody who waits and a certificate for them there is a step. -/
 theorem a_cleared_batch_resolves {M : Market} {now : Nat} {s : State} {b : Nat} {c : WalrasianCert} {m : List Entry} {os : List UnimodularOrder}
     {gs : Nat → Nat} (closed : M.closes b ≤ now) (intime : now < M.deadline b) (fills : FillsAll M b c.prices s.entries m os c.alloc gs)
     (valid : CertValid M.K os (fun _ => 0) M.facility c) : ∃ (after : List Entry) (spare : Nat → Nat),
-      OpenStep M now s ⟨after, fun a => s.port a + cross M c spare a⟩ := by
+      FillsAll M b c.prices s.entries after os c.alloc spare ∧ (∀ k < M.K, spare k = c.disposal k - c.venueSets.toNat) ∧
+      (∀ e ∈ after, ¬ e.waitsFor b) ∧ OpenStep M now s ⟨after, fun a => s.port a + cross M c spare a⟩ := by
   let want : Nat → Nat := fun k => if k < M.K then c.disposal k - c.venueSets.toNat else 0
   obtain ⟨after, h⟩ := fills.give (want := want) fun k => by
     simp only [want]
     split
     · rename_i hk; exact leftovers_find_their_sellers fills.fills valid hk
     · exact (fills_sold fills.fills k).1
-  exact ⟨after, want, .resolve s b c after os want closed intime h valid fun k hk => ite_eq_left hk⟩
+  have left : ∀ k < M.K, want k = c.disposal k - c.venueSets.toNat := fun _ hk => ite_eq_left hk
+  refine ⟨after, want, h, left, ?_, .resolve s b c after os want closed intime h valid left⟩
+  exact h.no_waiting
 
 /-- **Without a venue it moves nothing.** -/
 theorem open_resolve_is_still {M : Market} {os : List UnimodularOrder} {c : WalrasianCert} (valid : CertValid M.K os (fun _ => 0) M.facility c)
@@ -501,10 +568,17 @@ theorem tooth_part_twice (a : Nat) (c : Nat → Int) : without a c a = 0 ∧ (wi
 /-! ## Runs -/
 
 /-- **A bundle comes in two parts**, and waits with both. -/
-theorem bundle_enters_in_parts : ∃ s, PartRuns noVenue s ∧ s.entries = [.waiting pair] ∧ s.rest = [] ∧ (s.port 20, s.port 21) = (10, 10) := by
+theorem bundle_enters_in_parts : ∃ a b s : Parted,
+    PartStep noVenue 1 ⟨[], [], fun _ => 0⟩ a ∧ a.entries = [] ∧ a.rest = [only 20 10] ∧ (a.port 20, a.port 21) = (10, 0) ∧
+    PartStep noVenue 2 a b ∧ b.entries = [] ∧ b.rest = [own pair] ∧ (b.port 20, b.port 21) = (10, 10) ∧
+    PartStep noVenue 3 b s ∧ s.port = b.port ∧ PartRuns noVenue s ∧ s.entries = [.waiting pair] ∧ s.rest = [] ∧ (s.port 20, s.port 21) = (10, 10) := by
   have whole : (fun b => only 20 10 b + only 21 10 b) = own pair := funext fun b => by simp only [only, own, pair, amount]; omega
-  exact ⟨_, .next 1 (.next 1 (.next 1 .empty (.begin _ 20 10)) (.more _ [] [] _ 21 10 rfl)) (.enter _ [] [] pair (by rw [whole]) (by decide)),
-    rfl, rfl, by decide⟩
+  have x := PartStep.begin (M := noVenue) (now := 1) ⟨[], [], fun _ => 0⟩ 20 10
+  have y := PartStep.more (M := noVenue) (now := 2) ⟨[], [only 20 10], fun b => 0 + only 20 10 b⟩ [] [] (only 20 10) 21 10 rfl
+  have z := PartStep.enter (M := noVenue) (now := 3)
+    ⟨[], [fun b => only 20 10 b + only 21 10 b], fun b => 0 + only 20 10 b + only 21 10 b⟩ [] [] pair (by rw [whole]; rfl) (by decide)
+  exact ⟨_, _, _, x, rfl, rfl, by decide, y, rfl, congrArg (fun c => [c]) whole, by decide, z, rfl,
+    .next 3 (.next 2 (.next 1 .empty x) y) z, rfl, rfl, by decide⟩
 
 /-- The market `0` has money and each good `20 + k` a store `1 + k`: what `both` and `first` pay in, spread so, is the port. -/
 theorem two_stores_run : ∃ s h, Spread twoGoods [0, 1, 2] s h ∧ (h 0 10, h 1 20, h 2 21) = (20, 5, 0) := by
@@ -523,6 +597,6 @@ theorem tooth_store_alone {M : Market} {accts : List Nat} {now : Nat} {s t : Sta
   simp only [moved, ite_true] at this; omega
 
 #assert_std_axioms stores_are_the_port stores_hold_the_claims OpenStep.step passed_over_for_more_alone never_more_than_most room_for_more resolved_waits_for_nobody two_stores_run
-  tooth_store_alone a_cleared_batch_resolves open_resolve_is_still parts_are_backed bundle_enters_in_parts tooth_part_twice
+  replacement_steps Entry.Open.cons tooth_unrecorded_replacement tooth_replacement_refund FillsAll.no_waiting tooth_store_alone a_cleared_batch_resolves open_resolve_is_still parts_are_backed bundle_enters_in_parts tooth_part_twice
 
 end PanZk.Zkvm.SolanaSquared.BasketMarket
