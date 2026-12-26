@@ -462,7 +462,7 @@ variable {A ι : Type} {L : Leaf} {H : Compress} {G : Combine} {k : PanZk.Zkvm.C
 theorem transfers (elf : ByteArray)
     (res : Residual (Relation transferStep ports) (fun _ _ _ _ => False) L H G k p e)
     (ok : Decision k e a f κ count coins)
-    (clean : ¬ Failure A (Relation transferStep ports) (fun _ _ _ _ => False) L H G k p κ
+    (clean : ¬ Failure e (Relation transferStep ports) (fun _ _ _ _ => False) L H G k p κ
       count coins) :
     ∃ (s : List Word) (es : List Entry), e.start a s ∧
       es.length = PanZk.Zkvm.CycleCounter.value count ∧

@@ -88,7 +88,7 @@ theorem chain_received_roots_are_execution {sched : List (Nat × Svm.Block)} {b 
     (hbc : ∀ s, SlotStart bc s → RootInv (dec s).h0 (dec s).h 1 (leafEnds s))
     (res : Residual (fun _ _ _ => False) (JoinRelation joinCircuit joinPorts) L H G k p ex)
     (ok : Decision k ex a fr κ count coins)
-    (clean : ¬ Failure A (fun _ _ _ => False) (JoinRelation joinCircuit joinPorts) L H G k p κ count coins)
+    (clean : ¬ Failure ex (fun _ _ _ => False) (JoinRelation joinCircuit joinPorts) L H G k p κ count coins)
     (hst : ∀ s, ex.start a s → SlotStart bc s)
     (hcp : cp.bank = (dec fr.state).h0) (ends : (dec fr.state).h = PanZk.Passkey.beBytes 32 t.bank)
     (len : value count + 1 = os.length) :
@@ -143,7 +143,7 @@ theorem chain_received_is_execution {sched : List (Nat × Svm.Block)} {b : Svm.S
     (hbc : ∀ s, SlotStart bc s → BankInvAt (dec s).h0 (dec s).h 1 (leafEnds s))
     (res : Residual (fun _ _ _ => False) (JoinRelation joinCircuit joinPorts) L H G k p ex)
     (ok : Decision k ex a fr κ count coins)
-    (clean : ¬ Failure A (fun _ _ _ => False) (JoinRelation joinCircuit joinPorts) L H G k p κ count coins)
+    (clean : ¬ Failure ex (fun _ _ _ => False) (JoinRelation joinCircuit joinPorts) L H G k p κ count coins)
     (hst : ∀ s, ex.start a s → SlotStart bc s)
     (hcp : cp.bank = (dec fr.state).h0) (ends : (dec fr.state).h = PanZk.Passkey.beBytes 32 t.bank)
     (len : value count + 1 = os.length) :
@@ -249,9 +249,9 @@ theorem slot_chain_is_execution {sched : List (Nat × Svm.Block)} {b : Svm.SlotB
     (ext : ∀ κ, κ ≠ .step → k.Has κ → ∀ tape a g n y π, P.parts.verifier.recorded tape (k.digest κ) a g n y π →
       P.parts.verifier.accepts (k.digest κ) π →
       ex.openBad ∨ (slotExp perm ex P k play bk rec.Rows bc tr).shell tape (k.digest κ) a g n y)
-    (closes : Closes P) (hPoolBad : ∀ pf ms, P.poolBad pf ms → ex.openBad)
+    (closes : Closes P) (hPoolBad : ∀ pf ms, P.pool pf ms → P.poolBad pf ms → ex.openBad)
     (ok : Decision k (slotExp perm ex P k play bk rec.Rows bc tr) a fr κ count coins)
-    (clean : ¬ Failure A (fun _ _ _ => False) (JoinRelation joinCircuit joinPorts) (leafDigest perm)
+    (clean : ¬ Failure (slotExp perm ex P k play bk rec.Rows bc tr) (fun _ _ _ => False) (JoinRelation joinCircuit joinPorts) (leafDigest perm)
       (stepDigest perm) (joinDigest perm) k play κ count coins)
     (hcp : cp.bank = (dec fr.state).h0) (ends : (dec fr.state).h = PanZk.Passkey.beBytes 32 t.bank)
     (len : value count + 1 = os.length) :
