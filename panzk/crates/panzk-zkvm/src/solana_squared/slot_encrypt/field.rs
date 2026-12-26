@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Barycentric interpolation in GF(2^16) = GF(2)[X] / (X^16 + X^12 + X^3 + X + 1),
 //! an element as a `u16` with bit `k` the coefficient of `X^k`, in time that
-//! depends on the number of the values only. Each row contains one or eight
-//! independent evaluations at the same point. The first 16 input words carry
-//! the key.
+//! depends on the number of the values only. Each row contains one, eight or
+//! sixteen independent evaluations at the same point. The first 16 input words
+//! carry the key.
 
 /// `X^16` reduced: `X^12 + X^3 + X + 1`.
 const REDUCTION: u16 = 0x100b;
@@ -198,7 +198,8 @@ pub fn interpolate(xs: &[u16], values: &[u16], targets: &[u16], width: usize) ->
     match width {
         1 => at_targets::<1>(&nodes, values, targets),
         8 => at_targets::<8>(&nodes, values, targets),
-        _ => panic!("a row holds one or eight values"),
+        16 => at_targets::<16>(&nodes, values, targets),
+        _ => panic!("a row holds one, eight or sixteen values"),
     }
 }
 

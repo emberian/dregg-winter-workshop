@@ -103,6 +103,9 @@ pub use ggm_envelope::{
     seat_attestation_report_data, single_use_envelope_seats, single_use_ticket_id, verify_all_ticket_columns,
     verify_single_use_column,
 };
+/// Shares of a key over GF(2^16), for what seals to a threshold of the committee beside the envelopes (`round_layer`).
+#[cfg(feature = "full")]
+pub(super) use field::interpolate as gf16_interpolate;
 pub use index::ChallengeCode;
 pub use l1_epoch_envelope::{
     L1EnvelopeError, L1EpochEnvelope, L1EpochHints, L1EpochPublicKey, L1EpochSeatShare, L1InboxDecryptionShare,

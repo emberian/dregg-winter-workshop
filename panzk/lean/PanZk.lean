@@ -419,6 +419,7 @@ import PanZk.Zkvm.BlindSequencing
 import PanZk.Zkvm.SlotEncryption
 import PanZk.Zkvm.TicketLease
 import PanZk.Zkvm.LockOpens
+import PanZk.Zkvm.RoundKeyLayer
 import PanZk.Zkvm.MemberVotes
 import PanZk.Zkvm.PositionFreeL1Envelope
 import PanZk.Zkvm.SequencerEconomics

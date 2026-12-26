@@ -132,6 +132,7 @@ pub mod portfolio;
 pub mod pq_wallet;
 pub mod private_l3;
 pub mod qwen_gate;
+pub mod round_layer;
 pub mod routed_nullifiers;
 pub mod samasika;
 pub mod samasika_keys;
