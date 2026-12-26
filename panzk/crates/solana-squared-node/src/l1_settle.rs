@@ -5,7 +5,10 @@
 //! often it is interrupted. Here is what each operation asks of L1 or does there. An operation answers yes or no only when L1 did: a
 //! transaction or a read without an answer ends the attempt ([`Unlanded::Unanswered`], [`Unlanded::Expired`]) and leaves the account of the work as it is, for the next one.
 //!
-//! A proof goes to L1 all at once: its pieces may land in any order, and so may the calls that check them, each of which goes on from whichever ran before it
+//! Clean proof custody uses the separate generated `program::clean` driver
+//! in `l1_external.rs`. Upload and verifier rent are refunded independently.
+//!
+//! In legacy custody a proof goes to L1 all at once: its pieces may land in any order, and so may the calls that check them, each of which goes on from whichever ran before it
 //! (`dsig_solana_wire::semvm::pieces`). The settlement goes out behind them, before the last of them is seen ([`Settling::rush`]), and it is what is waited for until it is
 //! confirmed. It is one transaction with the end of the work: a batch's deposits and exits are told, and the vault settles.
 //!
@@ -22,7 +25,7 @@ use super::*;
 
 #[rustfmt::skip]
 #[path = "l1_settlement.rs"]
-mod program;
+pub(super) mod program;
 use program::{SettlementOp, kept, vouched, worked};
 
 /// Deposits or exits told in one `CHECK_FLOWS`.
@@ -267,35 +270,73 @@ pub(super) struct Settling<'a, R> {
     refused: Vec<String>,
 }
 
+pub(super) fn clean_current(head: &clean::Head, batch: u64, predecessor: &[u8]) -> bool {
+    !head.frozen && batch == head.batch && predecessor == head.state
+}
+
 impl<R: L1Rpc> VaultClient<R> {
+    /// Bind an external proof to the supplied header before selecting
+    /// settlement or cleanup. No old inbox records are needed for cleanup.
+    pub(super) fn settle_clean_header(
+        &self,
+        h: &Header,
+        exits: &[Crossing],
+        proof: Option<(&[u8], usize)>,
+    ) -> Result<u64, String> {
+        let head = self.head()?;
+        if h.instance != self.vault_address {
+            return Err("batch is for another proof vault".into());
+        }
+        let leaves = clean::leaves(&exits.iter().map(Exit::of).collect::<Vec<_>>())?;
+        let post = *h.post_state.first_chunk().expect("state");
+        if !clean_current(&head, h.seq, &h.prev_state[..32]) {
+            // A different predecessor at the same height also invalidates
+            // the prefix. Even a future proof may have been staged already.
+            // Refund only that exact proof, requiring restaging if it becomes
+            // current later. Never turn this failed read into a new payment.
+            if let Some((bytes, size)) = proof {
+                let statement = vault::SettleStatementV3::from_bytes(bytes.first_chunk().ok_or("short proof")?)
+                    .ok_or("invalid proof statement")?;
+                if statement.instance_id == h.instance && statement.pre_root == h.prev_state[..32]
+                    && statement.post_root == post && statement.consumed_to == h.inbox
+                    && statement.next_committee_or_enc_update == [0; 32]
+                    && statement.exits_count as usize == leaves.len()
+                    && statement.exits_merkle_root == clean::root(&h.instance, h.seq, &leaves)?
+                {
+                    let old = clean::Frame { batch: h.seq, statement, rotation: None };
+                    return self.verify_and_settle_at(&old, bytes, size, Some(head));
+                }
+            }
+            return Err("batch does not follow the proof vault".into());
+        }
+        let frame = self.settlement_frame(post, &leaves, h.inbox, None)?;
+        if frame.batch != h.seq || frame.statement.pre_root != h.prev_state[..32] {
+            return Err("proof vault advanced while preparing settlement".into());
+        }
+        if let Some((proof, size)) = proof {
+            let mut prepared = frame;
+            // This reference was chosen before proving. Later entries may
+            // change the live boundary but never the proof's statement.
+            prepared.statement.l1_ref_slot = u64_at(proof, 248)?;
+            prepared.statement.proved_committee_root = bytes_at(proof, 176)?;
+            return self.verify_and_settle(&prepared, proof, size);
+        }
+        // A step proof and a last proof have different transcripts. Only a
+        // verified receipt can settle the former on a custody program.
+        self.settle_prepared(&frame)
+    }
+
     /// Settle batch `h`, going on from wherever an earlier attempt with this payer stopped: the compute units it took. An error is
     /// L1's reasons not to have it, or that L1 did not answer, and then it is to be tried again.
     pub(super) fn settle(&self, h: &Header, cert: &Warrant, work: Work<'_>, keep: bool) -> Result<u64, String> {
         if self.clean.is_some() {
-            let head = self.head()?;
-            if h.seq != head.batch || h.instance != self.vault_address || h.prev_state[..32] != head.state {
-                return Err("batch does not follow the proof vault".into());
-            }
             let (exits, proof) = match work {
                 Work::Check(c) if c.between.is_empty() => (c.flows[1], None::<(&[u8], usize)>),
                 #[cfg(feature = "last-proof")]
                 Work::Last(c) => (c.flows[1], Some((c.proof.bytes.as_slice(), c.proof.state))),
                 _ => return Err("a proof vault requires one verified batch".into()),
             };
-            let leaves = clean::leaves(&exits.iter().map(Exit::of).collect::<Vec<_>>())?;
-            let post = *h.post_state.first_chunk().expect("state");
-            let frame = self.settlement_frame(post, &leaves, h.inbox, None)?;
-            if let Some((proof, size)) = proof {
-                let mut prepared = frame;
-                // This reference was chosen before proving. Later entries may
-                // change the live boundary but never the proof's statement.
-                prepared.statement.l1_ref_slot = u64_at(proof, 248)?;
-                prepared.statement.proved_committee_root = bytes_at(proof, 176)?;
-                return self.verify_and_settle(&prepared, proof, size);
-            }
-            // A step proof and a last proof have different transcripts. Only a
-            // verified receipt can settle the former on a custody program.
-            return self.settle_prepared(&frame);
+            return self.settle_clean_header(h, exits, proof);
         }
         let by = self.payer()?;
         let keep = keep && matches!(work, Work::Check(_));

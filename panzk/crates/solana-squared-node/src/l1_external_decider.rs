@@ -174,8 +174,259 @@ fn four_cranks_and_close(l: &InMemoryLiteSvmL1, id: &Address, start: usize) {
     eprintln!("SSQBDEC1 opcodes and compute units {calls:?}");
 }
 
+// Lose one reply either before or after the indicated instruction runs.
+// A new client and a new RPC wrapper at every cut discard all local progress.
+struct Cut {
+    inner: Arc<LiteSvmRpc>,
+    program: Pubkey,
+    opcode: u8,
+    after: bool,
+    confirmed: bool,
+}
+
+impl L1Rpc for Cut {
+    fn accounts(&self, keys: &[Pubkey]) -> Result<Vec<Option<L1Account>>, String> {
+        self.inner.accounts(keys)
+    }
+
+    fn heads(&self, keys: &[Pubkey], len: usize) -> Result<Vec<Option<L1Account>>, String> {
+        self.inner.heads(keys, len)
+    }
+
+    fn owned(&self, program: &Pubkey, len: usize) -> Result<Vec<(Pubkey, L1Account)>, String> {
+        self.inner.owned(program, len)
+    }
+
+    fn rent_exempt_minimum(&self, len: usize) -> Result<u64, String> {
+        self.inner.rent_exempt_minimum(len)
+    }
+
+    fn latest_blockhash(&self) -> Result<Hash, String> {
+        self.inner.latest_blockhash()
+    }
+
+    fn submit(&self, tx: &VersionedTransaction) -> Result<u64, Unlanded> {
+        let keys = tx.message.static_account_keys();
+        if tx.message.instructions().iter().any(|ix| {
+            keys[ix.program_id_index as usize] == self.program && ix.data.first() == Some(&self.opcode)
+        }) {
+            if self.after {
+                self.inner.submit(tx)?;
+            }
+            return Err(Unlanded::Unanswered("lost reply".into()));
+        }
+        self.inner.submit(tx)
+    }
+
+    fn fate(&self, signature: &str, hash: &Hash) -> Result<Fate, String> {
+        if self.confirmed && self.inner.naming(&self.program, 1)?.iter().any(|tx| {
+            tx.signatures[0].to_string() == signature && tx.message.recent_blockhash() == hash
+        }) {
+            return Ok(Fate::Landed);
+        }
+        Ok(Fate::Open)
+    }
+}
+
+fn restart_at_every_phase(
+    l: &InMemoryLiteSvmL1,
+    m: &NetworkManifest,
+    frame: &clean::Frame,
+    proof: &[u8],
+) {
+    let before = funds(l);
+    let payer = l.payer().unwrap().pubkey();
+    let verifier = Pubkey::new_from_array(l.settings().unwrap().programs.decider);
+    let (_, buffer, state) = proof_accounts(&payer, &verifier, &sha256(proof)).unwrap();
+    let cut = |program, opcode, after| {
+        let rpc = Arc::new(Cut { inner: l.rpc.clone(), program, opcode, after, confirmed: false });
+        let fresh = VaultClient::new(rpc, m, l.payer.clone(), None).unwrap();
+        let e = fresh.verify_and_settle(frame, proof, DECIDER_STATE).unwrap_err();
+        assert!(e.contains("lost reply") && e.contains("pending rent"), "{e}");
+    };
+    let held = |key| l.account(&key).unwrap().unwrap().lamports;
+
+    // A second payer was interrupted with *both* accounts funded. The
+    // other payer's success must neither strand its rent nor be taken as its
+    // own settlement confirmation.
+    let rival_key = Arc::new(Keypair::new_from_array([0xbc; 32]));
+    let rival_payer = rival_key.pubkey();
+    l.airdrop(rival_payer.as_array(), 5_000_000_000).unwrap();
+    let rival = VaultClient::new(l.rpc.clone(), m, Some(rival_key), None).unwrap();
+    let rival_before = funds(&rival);
+    let (_, rival_buffer, rival_state) = proof_accounts(&rival_payer, &verifier, &sha256(proof)).unwrap();
+    assert_eq!(rival.crank_decider(proof, false).unwrap(), (rival_state.to_bytes(), false));
+    assert_eq!(funds(&rival) + held(rival_buffer) + held(rival_state), rival_before);
+
+    cut(LOADER, 0, false);
+    assert_eq!(funds(l), before);
+    assert!(l.account(&buffer).unwrap().is_none());
+    cut(LOADER, 0, true);
+    assert_eq!(funds(l) + held(buffer), before);
+    assert!(l.account(&state).unwrap().is_none());
+    cut(LOADER, 1, false);
+    assert_eq!(funds(l) + held(buffer), before);
+    cut(LOADER, 1, true);
+    assert_eq!(funds(l) + held(buffer), before);
+    for (opcode, phase) in [(1, 3), (3, 4), (3, 5), (3, CHECKED)] {
+        let staged = l.account(&state).unwrap();
+        cut(verifier, opcode, false);
+        assert_eq!(l.account(&state).unwrap(), staged);
+        cut(verifier, opcode, true);
+        assert_eq!(u64_at(&account(l, state.to_bytes()).data, 0).unwrap(), phase);
+        assert_eq!(funds(l) + held(buffer) + held(state), before);
+    }
+    cut(LOADER, 5, false);
+    assert_eq!(funds(l) + held(buffer) + held(state), before);
+    cut(LOADER, 5, true);
+    assert!(l.account(&buffer).unwrap().is_none());
+    assert_eq!(funds(l) + held(state), before);
+    let vault = l.program_id.into();
+    cut(vault, 3, false);
+    assert_eq!(l.head().unwrap().batch, frame.batch);
+    cut(vault, 3, true);
+    assert_eq!(l.head().unwrap().batch, frame.batch + 1);
+    let out = l.record(vault::OUTBOX_V3_SEED, frame.batch);
+    assert_eq!(funds(l) + held(state) + held(out), before);
+
+    // Submit the accepted instruction again, once with the checked receipt
+    // still funded, once after cleanup. A fresh hash and signature exclude
+    // transaction-cache deduplication as the reason the vault cannot pay twice.
+    let accepted = l.rpc.naming(&vault, 1).unwrap().pop().unwrap();
+    let reject_replay = || {
+        let mut message = accepted.message.clone();
+        message.set_recent_blockhash(l.rpc.latest_blockhash().unwrap());
+        let replay = VersionedTransaction::try_new(message, &[l.payer().unwrap()]).unwrap();
+        assert_ne!(replay.signatures[0], accepted.signatures[0]);
+        let vault_data = l.vault_data().unwrap();
+        let outbox = account(l, out.to_bytes());
+        let rejected = l.rpc.submit(&replay).unwrap_err();
+        assert!(matches!(rejected, Unlanded::Refused(_)), "{rejected}");
+        assert_eq!(l.vault_data().unwrap(), vault_data);
+        assert_eq!(account(l, out.to_bytes()), outbox);
+    };
+    reject_replay();
+
+    // A confirmed advance and a live receipt coexist. Losing the refund
+    // twice (first before, then after its effect) cannot trigger another pay.
+    cut(verifier, 2, false);
+    assert_eq!(funds(l) + held(state) + held(out), before);
+    cut(verifier, 2, true);
+    assert!(l.account(&state).unwrap().is_none());
+    reject_replay();
+    assert_eq!(funds(l) + held(out), before);
+    let e = l.verify_and_settle(frame, proof, DECIDER_STATE).unwrap_err();
+    assert!(e.contains("unconfirmed") && e.contains("accounts cleared"), "{e}");
+    assert!(l.account(&buffer).unwrap().is_none());
+    assert!(l.account(&state).unwrap().is_none());
+    assert_eq!(calls(l, &l.program_id), [1, 2, 2, 2, 3]);
+    let e = rival.verify_and_settle(frame, proof, DECIDER_STATE).unwrap_err();
+    assert!(e.contains("unconfirmed") && e.contains("accounts cleared"), "{e}");
+    assert_eq!(funds(&rival), rival_before);
+    assert!(l.account(&rival_buffer).unwrap().is_none());
+    assert!(l.account(&rival_state).unwrap().is_none());
+    assert_eq!(calls(l, verifier.as_array()), [1, 1, 3, 3, 3, 2, 2]);
+    assert_eq!(calls(l, &l.program_id), [1, 2, 2, 2, 3]);
+    assert_eq!(funds(l) + held(out), before);
+}
+
+fn noncurrent_header(l: &InMemoryLiteSvmL1, circuit: &Circuit) {
+    use panzk_zkvm::solana_squared::solana_key;
+
+    let before = funds(l);
+    let exits = [
+        Exit::pay([0xa1; 32], SOL),
+        Exit::pay([0xa2; 32], 1),
+        Exit::pay([0xa3; 32], CALL - 1),
+    ];
+    let crossings = exits.each_ref().map(Exit::crossing);
+    let leaves = clean::leaves(&exits).unwrap();
+    let bank = l.head().unwrap();
+    assert!(!bank.frozen);
+    let verifier = Pubkey::new_from_array(l.settings().unwrap().programs.decider);
+    let payer = l.payer().unwrap().pubkey();
+    let history = calls(l, &l.program_id);
+    for future in [false, true] {
+        let mut other = bank;
+        if future {
+            other.batch += 1;
+        } else {
+            other.state[0] ^= 1;
+        }
+        let frame = other.frame(l.vault_address, [0x71; 32], &leaves, other.total, other.tip, None, None).unwrap();
+        let bytes = l.prove_decider_settlement(&frame, circuit, &witness(&frame.bytes())).unwrap();
+        let (_, buffer, state) = proof_accounts(&payer, &verifier, &sha256(&bytes)).unwrap();
+        assert_eq!(l.crank_decider(&bytes, false).unwrap(), (state.to_bytes(), false));
+        let header = Header {
+            instance: l.vault_address,
+            seq: other.batch,
+            epoch: other.epoch,
+            prev_state: solana_key(&other.state),
+            post_state: solana_key(&frame.statement.post_root),
+            inbox: other.total,
+            inbox_chain: other.tip,
+            exits_root: panzk_zkvm::solana_squared::batch::exit_tree(&l.vault_address, other.batch, &exits).0,
+            exits_total: SOL + CALL,
+            zoda: [0; 144],
+            tip: Tip::GENESIS,
+            trail: [0; 32],
+        };
+        let retry = |h: &Header| {
+            #[cfg(feature = "last-proof")]
+            {
+                let proof = LastProof {
+                    program: verifier.to_bytes(),
+                    circuit: l.settings().unwrap().programs.batch_circuit,
+                    state: DECIDER_STATE,
+                    bytes: bytes.clone(),
+                };
+                let work = Work::Last(settling::LastCheck { proof: &proof, flows: [&[], &crossings] });
+                l.settle(h, &Warrant::Stake { block: [0; 32] }, work, false)
+            }
+            #[cfg(not(feature = "last-proof"))]
+            l.settle_clean_header(h, &crossings, Some((&bytes, DECIDER_STATE)))
+        };
+
+        // The wrong header must not close a different proof's accounts.
+        let mut wrong = header;
+        wrong.post_state[0] ^= 1;
+        let err = retry(&wrong).unwrap_err();
+        assert!(err.contains("does not follow"), "{err}");
+        assert_eq!(funds(l) + account(l, buffer.to_bytes()).lamports
+            + account(l, state.to_bytes()).lamports, before);
+
+        // The exact header has a noncurrent predecessor or height.
+        let err = retry(&header).unwrap_err();
+        assert!(err.contains("unconfirmed") && err.contains("accounts cleared"), "{err}");
+        assert_eq!(calls(l, &l.program_id), history);
+        assert!(l.account(&buffer).unwrap().is_none());
+        assert!(l.account(&state).unwrap().is_none());
+        assert_eq!(funds(l), before);
+    }
+}
+
+enum Scenario {
+    Recover,
+    Noncurrent,
+    Complete,
+}
+
+#[test]
+fn ssqbdec1_noncurrent_header_recovers_both_accounts() {
+    exercise_decider(Scenario::Noncurrent);
+}
+
+#[test]
+fn ssqbdec1_restart_returns_both_rents_without_repeating_settlement() {
+    exercise_decider(Scenario::Recover);
+}
+
 #[test]
 fn ssqbdec1_clean_vault_settles_claims_and_escapes() {
+    exercise_decider(Scenario::Complete);
+}
+
+fn exercise_decider(scenario: Scenario) {
     let dir = tempfile::tempdir().unwrap();
     let mut made = generate_cluster_configs(&KeygenOptions {
         pool: false,
@@ -245,6 +496,10 @@ fn ssqbdec1_clean_vault_settles_claims_and_escapes() {
     assert_eq!(tokens(source), 3_000);
     assert_eq!(l.head().unwrap().reserve, 12_000_000);
 
+    if matches!(scenario, Scenario::Noncurrent) {
+        return noncurrent_header(&l, &batch);
+    }
+
     let from = [0x33; 32];
     let tramp = m.trampoline_program_id().unwrap().unwrap();
     let caller = Pubkey::find_program_address(&[vault::CALLER_SEED, &v, &from], &tramp.into()).0;
@@ -291,6 +546,9 @@ fn ssqbdec1_clean_vault_settles_claims_and_escapes() {
         .unwrap();
     ssqbdec1::verify(sha256, p.batch_circuit, &frame.bytes(), &proof).unwrap();
     assert_eq!(proof.len(), 392_152);
+    if matches!(scenario, Scenario::Recover) {
+        return restart_at_every_phase(&l, m, &frame, &proof);
+    }
     reject_bad_proofs(&l, m, &frame, &proof);
 
     let before = funds(&l);
@@ -306,7 +564,17 @@ fn ssqbdec1_clean_vault_settles_claims_and_escapes() {
     assert_eq!(l.verify_external(&proof, DECIDER_STATE, false).unwrap(), at);
     receipt(&l, at, &proof, p.batch_circuit);
     assert_eq!(funds(&l) + account(&l, at).lamports, before);
-    l.verify_and_settle(&frame, &proof, DECIDER_STATE).unwrap();
+    // Lose the settlement reply, then establish the exact signature and
+    // blockhash from the bank. The consumed units are unavailable.
+    let rpc = Arc::new(Cut {
+        inner: l.rpc.clone(),
+        program: l.program_id.into(),
+        opcode: 3,
+        after: true,
+        confirmed: true,
+    });
+    let fresh = VaultClient::new(rpc, m, l.payer.clone(), None).unwrap();
+    assert_eq!(fresh.verify_and_settle(&frame, &proof, DECIDER_STATE).unwrap(), 0);
     four_cranks_and_close(&l, &p.decider, start);
     assert!(l.account(&at.into()).unwrap().is_none());
     let out = l

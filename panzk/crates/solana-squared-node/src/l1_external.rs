@@ -4,6 +4,7 @@
 //! loader's 37-byte Buffer header. Neither account belongs to the vault.
 
 use super::*;
+use super::settling::program::{CleanOp, clean as run_clean};
 use dsig_solana_wire::semvm::last_proof::{CHECKED, P_STATEMENT, S_WORK};
 use dsig_solana_wire::{field::Ext3, ssqbdec1};
 use sha2::{Digest as _, Sha256};
@@ -41,6 +42,18 @@ fn close_buffer(buffer: Pubkey, payer: &Keypair) -> Instruction {
         accounts: vec![rw(buffer), rw(payer.pubkey()), signer(payer)],
         data: 5u32.to_le_bytes().to_vec(),
     }
+}
+
+enum ExternalAction<'a> {
+    Crank,
+    Verify,
+    Settle(&'a clean::Frame, Option<clean::Head>),
+}
+
+struct Progress {
+    receipt: Address,
+    checked: bool,
+    settlement_units: u64,
 }
 
 impl<R: L1Rpc> VaultClient<R> {
@@ -84,7 +97,8 @@ impl<R: L1Rpc> VaultClient<R> {
         if bytes.len() != ssqbdec1::PAYLOAD {
             return Err("wrong SSQBDEC1 proof length".into());
         }
-        self.drive_external(bytes, DECIDER_STATE, escape, true)
+        self.drive_external(bytes, DECIDER_STATE, escape, ExternalAction::Crank)
+            .map(|p| (p.receipt, p.checked))
     }
 
     /// Verify a statement and its proof. The program and circuit are taken from
@@ -97,8 +111,8 @@ impl<R: L1Rpc> VaultClient<R> {
         state_size: usize,
         escape: bool,
     ) -> Result<Address, String> {
-        self.drive_external(bytes, state_size, escape, false)
-            .map(|(receipt, _)| receipt)
+        self.drive_external(bytes, state_size, escape, ExternalAction::Verify)
+            .map(|p| p.receipt)
     }
 
     fn drive_external(
@@ -106,8 +120,8 @@ impl<R: L1Rpc> VaultClient<R> {
         bytes: &[u8],
         state_size: usize,
         escape: bool,
-        one_crank: bool,
-    ) -> Result<(Address, bool), String> {
+        action: ExternalAction<'_>,
+    ) -> Result<Progress, String> {
         let p = &self.settings()?.programs;
         let circuit = if escape {
             p.escape_circuit
@@ -151,7 +165,6 @@ impl<R: L1Rpc> VaultClient<R> {
             accounts: vec![rw(buffer), signer(payer)],
             data,
         };
-        let close = close_buffer(buffer, payer);
         let step = |first| -> Result<u8, String> {
             let Some(s) = self.account(&state)?.filter(|a| a.owner == p.decider) else {
                 return if first {
@@ -181,26 +194,19 @@ impl<R: L1Rpc> VaultClient<R> {
             }
             u8::try_from(next).map_err(|_| "invalid verifier phase".into())
         };
-        let mut next = step(true)?;
-        let held = self
-            .account(&buffer)?
-            .filter(|a| a.owner == LOADER.to_bytes());
-        if u64::from(next) == CHECKED {
-            if held.is_some() {
-                self.send(&[close], &[payer], CALL_UNITS)?;
+        let stage = || -> Result<(), String> {
+            let held = self
+                .account(&buffer)?
+                .filter(|a| a.owner == LOADER.to_bytes());
+            if let Some(b) = &held {
+                if b.data.len() != P_STATEMENT + bytes.len() || b.data[5..37] != me.to_bytes() {
+                    return Err("wrong proof buffer".into());
+                }
+            } else {
+                let mut init = make(&buffer, &LOADER, P_STATEMENT + bytes.len())?;
+                init.push(upload(0u32.to_le_bytes().to_vec()));
+                self.send(&init, &[payer], HEAVY_UNITS)?;
             }
-            return Ok((state.to_bytes(), true));
-        }
-        if let Some(b) = &held {
-            if b.data.len() != P_STATEMENT + bytes.len() || b.data[5..37] != me.to_bytes() {
-                return Err("wrong proof buffer".into());
-            }
-        } else {
-            let mut init = make(&buffer, &LOADER, P_STATEMENT + bytes.len())?;
-            init.push(upload(0u32.to_le_bytes().to_vec()));
-            self.send(&init, &[payer], HEAVY_UNITS)?;
-        }
-        let mut verify = || -> Result<bool, String> {
             for (i, piece) in bytes.chunks(WRITE_SIZE).enumerate() {
                 let offset = P_STATEMENT + i * WRITE_SIZE;
                 if held
@@ -214,11 +220,14 @@ impl<R: L1Rpc> VaultClient<R> {
                 self.send(&[upload(data)], &[payer], CALL_UNITS)
                     .map_err(|e| format!("writing proof at {offset}: {e}"))?;
             }
+            Ok(())
+        };
+        let verify = |mut next: u8, one_crank: bool| -> Result<bool, Unlanded> {
             for _ in 0..=u8::MAX {
                 let mut all = vec![];
                 let mut accounts = vec![ro(buffer), rw(state)];
                 if next == 0 {
-                    all = make(&state, &verifier, state_size)?;
+                    all = make(&state, &verifier, state_size).map_err(Unlanded::Unanswered)?;
                     accounts.push(AccountMeta::new_readonly(me, true));
                 }
                 // LastProof stores the next instruction byte. SSQBDEC1 uses
@@ -240,11 +249,13 @@ impl<R: L1Rpc> VaultClient<R> {
                 } else {
                     HEAVY_UNITS
                 };
-                self.send(&all, &[payer], units)
-                    .map_err(|e| format!("verifier phase {next}: {e}"))?;
-                let phase = step(false)?;
+                self.try_send(&all, &[payer], units).map_err(|e| match e {
+                    Unlanded::Refused(e) => Unlanded::Refused(format!("verifier phase {next}: {e}")),
+                    unknown => unknown,
+                })?;
+                let phase = step(false).map_err(Unlanded::Unanswered)?;
                 if decider && !matches!((next, phase), (0, 3) | (3, 4) | (4, 5) | (5, 2)) {
-                    return Err(format!("unexpected SSQBDEC1 transition {next} -> {phase}"));
+                    return Err(Unlanded::Refused(format!("unexpected SSQBDEC1 transition {next} -> {phase}")));
                 }
                 if u64::from(phase) == CHECKED {
                     return Ok(true);
@@ -253,29 +264,128 @@ impl<R: L1Rpc> VaultClient<R> {
                     return Ok(false);
                 }
                 if phase <= next {
-                    return Err("verifier did not advance".into());
+                    return Err(Unlanded::Refused("verifier did not advance".into()));
                 }
                 next = phase;
             }
-            Err("too many verifier calls".into())
+            Err(Unlanded::Refused("too many verifier calls".into()))
         };
-        let result = verify();
-        if matches!(result, Ok(false)) {
-            return Ok((state.to_bytes(), false));
-        }
-        let cleanup = self.send(&[close], &[payer], CALL_UNITS);
-        if let Err(mut e) = result {
-            if let Err(err) = cleanup {
-                e.push_str(&format!(", closing buffer {buffer}: {err}"));
+        let receipt = state.to_bytes();
+        // Closing needs only the two account headers, even with a large
+        // proof. A missing RPC result must never count as an absent account.
+        let header = |key, owner, len| -> Result<Option<Vec<u8>>, String> {
+            let a = self.rpc.heads(&[key], len)?.pop().ok_or("missing staging account response")?;
+            Ok(a.filter(|a| a.owner == owner).map(|a| a.data))
+        };
+        let unstage = || -> Result<bool, String> {
+            let Some(d) = header(buffer, LOADER.to_bytes(), BUFFER)? else {
+                return Ok(false);
+            };
+            if d.len() != BUFFER || d[5..37] != me.to_bytes() {
+                return Err("wrong proof buffer".into());
             }
-            if self.account(&state)?.is_some_and(|a| a.owner == p.decider) {
-                self.close_receipt(state.to_bytes())
-                    .map_err(|err| format!("{e}, closing verifier state {state}: {err}"))?;
+            self.send(&[close_buffer(buffer, payer)], &[payer], CALL_UNITS)?;
+            Ok(true)
+        };
+        let refund = || -> Result<bool, String> {
+            let Some(d) = header(state, p.decider, 136)? else {
+                return Ok(false);
+            };
+            if d.len() != 136 || d[40..72] != buffer.to_bytes() || d[72..104] != digest || d[104..136] != me.to_bytes() {
+                return Err("cannot refund another proof's verifier account".into());
             }
-            return Err(e);
+            self.close_receipt(receipt)?;
+            Ok(true)
+        };
+
+        // CURRENT must precede even the first allocation. Another payer may
+        // have advanced the vault, or we may have missed our own confirmation.
+        // Either way we can still return both rents. A changed head alone
+        // cannot confirm that this particular statement was settled.
+        if let ExternalAction::Settle(frame, observed) = action {
+            let mut next = 0;
+            let mut units = None;
+            let mut reason = None;
+            let mut ask = |op| -> Result<bool, String> {
+                match op {
+                    CleanOp::Current => {
+                        let head = match observed {
+                            Some(head) => head,
+                            None => self.head()?,
+                        };
+                        if super::settling::clean_current(&head, frame.batch, &frame.statement.pre_root) {
+                            return Ok(true);
+                        }
+                        reason = Some(format!(
+                            "batch {} is not current (vault at {}), settlement unconfirmed",
+                            frame.batch, head.batch
+                        ));
+                        Ok(false)
+                    }
+                    CleanOp::Ready => {
+                        next = step(true)?;
+                        Ok(u64::from(next) == CHECKED)
+                    }
+                    CleanOp::Upload => {
+                        stage()?;
+                        Ok(true)
+                    }
+                    CleanOp::Verify => match verify(next, false) {
+                        Ok(checked) => Ok(checked),
+                        Err(Unlanded::Refused(e)) => {
+                            reason = Some(e);
+                            Ok(false)
+                        }
+                        Err(e) => Err(e.into()),
+                    },
+                    CleanOp::Unstage => unstage(),
+                    CleanOp::Settle => {
+                        units = Some(self.settle_receipt(receipt, frame)?);
+                        Ok(true)
+                    }
+                    CleanOp::Refund => refund(),
+                }
+            };
+            let complete = run_clean(|op| ask(op).map_err(|e| (op, e)));
+            return match complete {
+                Ok(true) => Ok(Progress {
+                    receipt,
+                    checked: true,
+                    settlement_units: units.ok_or("missing settlement confirmation")?,
+                }),
+                Ok(false) => Err(format!(
+                    "{}; staging accounts cleared",
+                    reason.as_deref().unwrap_or("proof was refused")
+                )),
+                Err((op, e)) => {
+                    let status = if units.is_some() { "settled" } else { "unconfirmed" };
+                    Err(format!(
+                        "batch {} {status}, {} interrupted: {e}; retry with the same proof to recover pending rent ({buffer}, {state})",
+                        frame.batch, op.name()
+                    ))
+                }
+            };
         }
-        cleanup.map_err(|e| format!("closing buffer {buffer} for receipt {state}: {e}"))?;
-        Ok((state.to_bytes(), true))
+
+        // Standalone verification and single-crank calls leave a checked
+        // receipt for a separate consumer (e.g. frozen escape).
+        let next = step(true)?;
+        if u64::from(next) != CHECKED {
+            let result = stage().and_then(|()| verify(next, matches!(action, ExternalAction::Crank)).map_err(String::from));
+            match result {
+                Ok(false) => return Ok(Progress { receipt, checked: false, settlement_units: 0 }),
+                Ok(true) => {}
+                Err(mut e) => {
+                    if let Err(err) = unstage() {
+                        e.push_str(&format!(", closing buffer {buffer}: {err}"));
+                    }
+                    refund().map_err(|err| format!("{e}, closing verifier state {state}: {err}"))?;
+                    return Err(e);
+                }
+            }
+        }
+        unstage().map_err(|e| format!("closing buffer {buffer} for receipt {state}: {e}"))?;
+        Ok(Progress { receipt, checked: true, settlement_units: 0 })
     }
 
     /// Refund both temporary accounts in one transaction after an interrupted
@@ -328,24 +438,34 @@ impl<R: L1Rpc> VaultClient<R> {
         )
     }
 
+    /// Replay the same frame and proof after an interrupted upload, crank,
+    /// settlement or refund. Success requires both confirmation and cleanup.
+    /// If the batch has passed, clear both temporary accounts and report
+    /// that this invocation could not confirm the settlement. A confirmed
+    /// signature with no compute meter available reports zero units.
     pub fn verify_and_settle(
         &self,
         frame: &clean::Frame,
         bytes: &[u8],
         state_size: usize,
     ) -> Result<u64, String> {
+        self.verify_and_settle_at(frame, bytes, state_size, None)
+    }
+
+    // A caller reconstructing a noncurrent statement from an old header
+    // supplies its observation so CURRENT cannot race into the pay path.
+    pub(super) fn verify_and_settle_at(
+        &self,
+        frame: &clean::Frame,
+        bytes: &[u8],
+        state_size: usize,
+        observed: Option<clean::Head>,
+    ) -> Result<u64, String> {
         if !bytes.starts_with(&frame.bytes()) {
             return Err("the proof names a different public statement".into());
         }
-        let receipt = self.verify_external(bytes, state_size, false)?;
-        let units = self.settle_receipt(receipt, frame)?;
-        if let Err(e) = self.close_receipt(receipt) {
-            eprintln!(
-                "settled, but could not refund receipt {}: {e}",
-                hex::encode(receipt)
-            );
-        }
-        Ok(units)
+        self.drive_external(bytes, state_size, false, ExternalAction::Settle(frame, observed))
+            .map(|p| p.settlement_units)
     }
 }
 
