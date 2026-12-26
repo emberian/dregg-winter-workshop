@@ -1129,9 +1129,15 @@ impl Common {
                 wrong = lock(k, c).err().or(wrong);
             }
         }
+        // A lock is of the block that its batch names, and only the batch says which that is.
+        let unshown: Vec<Digest> = locks.iter().map(|c| c.ballot.batch).filter(|d| k.lacks_batch(d)).collect();
         k.choose(l1)?;
         if lacks || blocks.len() == KEPT {
             out.extend(self.ask_chain(last).map(|m| send(from, m)));
+        }
+        // Who checks the batches asks for them below.
+        if self.bodies.is_none() {
+            out.extend(unshown.iter().map(|d| send(from, WireMsg::FetchBody { batch_root_hex: hex::encode(d) })));
         }
         self.weigh();
         out.extend(self.check_bodies(Some(from)));
@@ -1206,9 +1212,12 @@ impl Common {
     /// Keep the batch of a block that this node has. What it opens a quorum has sealed before, and it is what the seats opened: with something else nobody could sign the header, and once the block is locked it
     /// is too late to find that.
     fn keep_body(&mut self, body: Body) -> Result<(), String> {
+        // Whose block a batch is, the batch says and nothing else does: every node that follows the chain looks, also one that keeps no batches.
+        let Some(k) = &mut self.chain else { return Ok(()) };
+        let named = k.shown(&body.blind).ok_or("the batch of no block that this node has")?;
         let (Some(k), Some(all)) = (&self.chain, &self.bodies) else { return Ok(()) };
         let root = body.blind.root();
-        let block = k.of_batch(&root).and_then(|r| k.any(&r)).ok_or("the batch of no block that this node has")?;
+        let block = k.any(&named).ok_or("the batch of no block that this node has")?;
         if all.get(&root).is_none() {
             if block.public != PublicPart::digest(&body.public) {
                 return Err("not the public part of this block's batch".into());
@@ -1250,13 +1259,21 @@ impl Common {
         if body.as_ref().is_some_and(|b| !block.names(&b.blind)) {
             return Err("the block of another batch".into());
         }
-        let mut out = self.take(from, std::slice::from_ref(block), &locks, false)?;
+        let mut out = self.take(from, std::slice::from_ref(block), &[], false)?;
         if let Some(b) = body {
             let root = hex::encode(b.blind.root());
             if self.keep_body(b).is_ok() {
                 out.retain(|e| !matches!(e, NodeEffect::Send { msg: WireMsg::FetchBody { batch_root_hex }, .. } if *batch_root_hex == root));
                 out.extend(self.check_bodies(Some(from)));
                 self.weigh();
+            }
+        }
+        // The lock after the batch: it is of the block that the batch names.
+        if !locks.is_empty() {
+            match self.take(from, &[], &locks, false) {
+                Ok(more) => out.extend(more),
+                Err(e) if out.is_empty() => return Err(e),
+                Err(_) => {}
             }
         }
         Ok(out)
@@ -1901,8 +1918,10 @@ impl NodeCore {
             courses: BTreeMap::new(),
         };
         if let (Some(k), Some(f)) = (&mut common.chain, &mut common.finals) {
-            k.checks = common.bodies.is_some();
             f.certificates().try_for_each(|c| k.certify(c.statement.number - 1, c.block))?;
+            if common.bodies.is_some() {
+                k.checking()?;
+            }
             if cfg.role == RoleKind::Sequencer {
                 // Beside the key and not in this node's directory: what the key signed goes where the key goes.
                 let file = cfg.secret_key_file.as_ref().ok_or("this role needs secret_key_file")?;

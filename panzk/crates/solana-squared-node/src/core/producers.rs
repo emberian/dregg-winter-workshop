@@ -349,6 +349,10 @@ pub struct Chain {
     /// Whether this node checks the batches of blocks, and the blocks whose batch it has not checked yet: it holds no chain with one, but by a lock.
     pub checks: bool,
     doubt: BTreeSet<Root>,
+    /// The blocks with orders or actions whose batch this node has not been shown since it started. A batch names its block ([`Block::names`]) and nothing else says whose it is: any producer
+    /// can put another's batch root into a block of its own. So the votes for a batch are taken for none of these ([`Self::of_batch`]). It is what this node knows, as `doubt` is, and no
+    /// part of the index of the blocks beside the chain: such a block may be on the chain that a node holds which checks no batches.
+    unnamed: BTreeSet<Root>,
     /// The blocks before this number are locked for this node: it checked the lock itself. And whether a lock ends there, so that the members vote on this number next. A node that began at a
     /// certified block does not know that, since a block may be certified in the middle of what one lock has.
     seen: u64,
@@ -429,7 +433,7 @@ impl Chain {
         let positions = keys.iter().copied().enumerate().rev().map(|(i, k)| (k, i)).collect();
         let mut c = Chain {
             producers: producers.clone(), instance, epoch, profile, keys, positions, voters: BTreeMap::new(), were: BTreeMap::new(), sights: 0, stakers: BTreeSet::new(), done: 0, certified: BTreeMap::new(), sure: 0, proved: 0,
-            origin: genesis.root(), genesis, first: 0, blocks: vec![], at: BTreeMap::new(), side: BTreeMap::new(), branches: Branches::default(), crossings: BTreeMap::new(), checks: false, doubt: BTreeSet::new(), seen: 0, ends: true, locks: BTreeMap::new(),
+            origin: genesis.root(), genesis, first: 0, blocks: vec![], at: BTreeMap::new(), side: BTreeMap::new(), branches: Branches::default(), crossings: BTreeMap::new(), checks: false, doubt: BTreeSet::new(), unnamed: BTreeSet::new(), seen: 0, ends: true, locks: BTreeMap::new(),
             polka: None, stirred: true, tables: BTreeMap::from([(0, table.clone())]), known: vec![table], clock: None, dir,
         };
         if let Ok(b) = std::fs::read(c.stakes_file()) {
@@ -477,8 +481,27 @@ impl Chain {
             c.side.insert(root, b.unproved());
             c.index_side(root);
         }
+        // Whose batch a block with orders or actions has, this node has not seen since it started. Those that a lock or a quorum's prevotes are of it saw before (`read_locks`).
+        let unnamed: BTreeSet<Root> = c.blocks.iter().chain(c.side.values()).filter(|b| c.place(&b.parent).is_some_and(|p| !c.is_empty(&p, b))).map(|b| b.header.root()).collect();
+        c.unnamed = unnamed;
         c.read_locks()?;
         Ok(c)
+    }
+
+    /// This node checks the batches of blocks, and holds no chain with one that it has not checked. What it checked before it started it has to check again: that is nowhere on the disk, and a
+    /// member votes for what it holds. So the blocks it held of those are beside the chain until then; their batches are on the disk.
+    pub fn checking(&mut self) -> Result<(), String> {
+        if let Some(seq) = self.blocks.iter().find(|b| self.unnamed.contains(&b.header.root())).map(|b| b.seq) {
+            for b in &self.blocks[(seq - self.first) as usize..] {
+                self.moved(self.file(b.seq), self.side_file(&b.header.root()))?;
+            }
+            self.beside_from(seq);
+        }
+        (self.checks, self.doubt) = (true, self.unnamed.clone());
+        // What is in doubt is another set now, and so may be what is beside the chain.
+        self.reindex_side();
+        self.stirred = true;
+        Ok(())
     }
 
     fn file(&self, seq: u64) -> PathBuf {
@@ -526,8 +549,13 @@ impl Chain {
         }
         let last = self.locks.last_key_value().map(|l| l.0 + 1);
         (self.seen, self.ends) = (last.unwrap_or(if self.first == 0 { 0 } else { self.first + 1 }), last.is_some() || self.first == 0);
+        let locked: Vec<Root> = self.blocks.iter().take_while(|b| b.seq < self.seen).map(|b| b.header.root()).collect();
+        locked.iter().for_each(|r| drop(self.unnamed.remove(r)));
         if let Some(c) = std::fs::read(self.dir.join("polka")).ok().and_then(|b| decode_blind_cert(&b)) {
-            if let Some(root) = self.of_batch(&c.ballot.batch).filter(|_| self.ends && c.ballot.lane.seq == self.seen) {
+            // It was written for the block that its batch names, and since then this node has taken no other block with that batch (`add`).
+            let of = self.claiming(&c.ballot.batch).next();
+            if let Some(root) = of.filter(|_| self.ends && c.ballot.lane.seq == self.seen) {
+                self.unnamed.remove(&root);
                 self.polka = Some((c, root));
                 self.hold(&root)?;
             }
@@ -823,11 +851,47 @@ impl Chain {
         self.at.get(root).and_then(|s| self.block(*s)).or_else(|| self.side.get(root))
     }
 
-    /// The header's root of the block with the batch `batch`, among those that are not final.
+    /// The header's root of the block of the batch `batch`, among those that are not final: the one that the batch names, where this node has seen that it does.
     pub fn of_batch(&self, batch: &Digest) -> Option<Root> {
+        self.claiming(batch).find(|r| !self.unnamed.contains(r))
+    }
+
+    /// The blocks that are not final and say that `batch` is theirs, the one on the chain this node holds first.
+    fn claiming<'a>(&'a self, batch: &'a Digest) -> impl Iterator<Item = Root> + 'a {
         let from = self.locks.first_key_value().map_or(self.first, |l| l.1.from);
-        let held = self.blocks.iter().rev().take_while(|b| b.seq >= from).find(|b| b.batch == *batch);
-        held.or_else(|| self.side.values().find(|b| b.batch == *batch)).map(|b| b.header.root())
+        let held = self.blocks.iter().rev().take_while(move |b| b.seq >= from).filter(move |b| b.batch == *batch);
+        held.chain(self.side.values().filter(move |b| b.batch == *batch)).map(|b| b.header.root())
+    }
+
+    /// Whether a block here says that `batch` is its own, and this node has not seen whether it is: it asks for the batch.
+    pub fn lacks_batch(&self, batch: &Digest) -> bool {
+        self.of_batch(batch).is_none() && self.claiming(batch).next().is_some()
+    }
+
+    /// This node is shown the batch `batch`: the block that it names, if that is here. A block that says the batch is its own and is not the one it names has no batch at all, and is let go
+    /// of with what goes on from it.
+    pub fn shown(&mut self, batch: &BlindBatch) -> Option<Root> {
+        let root = batch.root();
+        let all: Vec<Root> = self.claiming(&root).collect();
+        let (mut named, mut gone) = (None, false);
+        for r in all {
+            let Some((names, seq)) = self.any(&r).map(|b| (b.names(batch), b.seq)) else { continue };
+            if names {
+                self.stirred |= self.unnamed.remove(&r);
+                named = Some(r);
+            } else if self.side.remove(&r).is_some() {
+                let _ = std::fs::remove_file(self.side_file(&r));
+                gone = true;
+            } else if seq >= self.floor() {
+                self.give_up(seq);
+                gone = true;
+            }
+        }
+        // It lets go of what went on from them, and makes the index of what is left beside the chain.
+        if gone {
+            self.prune();
+        }
+        named
     }
 
     /// Whether the chain this node holds has the batch `batch` at number `seq`.
@@ -1044,6 +1108,9 @@ impl Chain {
         }
         let doubt = std::mem::take(&mut self.doubt);
         self.doubt = doubt.into_iter().filter(|r| self.any(r).is_some_and(|b| b.seq >= floor)).collect();
+        // A block that is locked or certified is its batch's.
+        let unnamed = std::mem::take(&mut self.unnamed);
+        self.unnamed = unnamed.into_iter().filter(|r| self.any(r).is_some_and(|b| b.seq >= floor)).collect();
         if self.polka.as_ref().is_some_and(|p| !self.has(&p.1)) {
             self.polka = None;
         }
@@ -1211,18 +1278,24 @@ impl Chain {
         }
         let Some(p) = self.place(&b.parent) else { return Ok(Verdict::Apart) };
         self.follows(&p, b)?;
-        let empty = self.nothing(b.seq, p.batch, p.pair, &b.producer, b.slot());
-        let empty = (b.batch, b.public, b.pair) == (empty.0.root(), PublicPart::digest(&empty.1), p.pair);
+        let empty = self.is_empty(&p, b);
         if !empty && b.seq > floor {
             return Ok(Verdict::Early);
+        }
+        // A batch names one block, and this node has seen which.
+        if !empty && self.of_batch(&b.batch).is_some() {
+            return Err("a block with the batch of another block".into());
         }
         if proved {
             self.proved(&p.header, b)?;
             self.write(&self.side_file(&root), &b.to_bytes())?;
         }
         self.side.insert(root, b.unproved());
-        if !empty && self.checks {
-            self.doubt.insert(root);
+        if !empty {
+            self.unnamed.insert(root);
+            if self.checks {
+                self.doubt.insert(root);
+            }
         }
         self.index_side(root);
         self.stirred = true;
@@ -1254,8 +1327,9 @@ impl Chain {
         self.doubt.iter().filter_map(|r| self.any(r).cloned()).collect()
     }
 
-    /// The batch of the block with the root `root` is one that the members may vote for.
+    /// The batch of the block with the root `root` is one that the members may vote for, and so it is that block's.
     pub fn vouch(&mut self, root: &Root) {
+        self.stirred |= self.unnamed.remove(root);
         if self.doubt.remove(root) {
             self.stirred = true;
             if self.branches.tips.contains(root) {
@@ -1393,26 +1467,14 @@ impl Chain {
             return Ok(());
         }
         let (fork, path) = self.branch(root).ok_or("a block apart")?;
-        let bad = |e: std::io::Error| format!("{}: {e}", self.dir.display());
-        let moved = |from: PathBuf, to: PathBuf| match std::fs::rename(&from, &to) {
-            // One without a proof, of a test.
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            r => r.map_err(bad),
-        };
         for b in &self.blocks[(fork - self.first) as usize..] {
-            moved(self.file(b.seq), self.side_file(&b.header.root()))?;
+            self.moved(self.file(b.seq), self.side_file(&b.header.root()))?;
         }
         for r in &path {
-            moved(self.side_file(r), self.file(self.side[r].seq))?;
+            self.moved(self.side_file(r), self.file(self.side[r].seq))?;
         }
         let extends = fork == self.next_seq() && path.len() == 1 && self.branches.tips.contains(root);
-        let old = self.blocks.split_off((fork - self.first) as usize);
-        for b in old {
-            let r = b.header.root();
-            self.at.remove(&r);
-            self.crossings.remove(&b.seq);
-            self.side.insert(r, b);
-        }
+        self.beside_from(fork);
         for r in &path {
             let b = self.side.remove(r).expect("a block of the path");
             self.push(b);
@@ -1433,6 +1495,30 @@ impl Chain {
             self.reindex_side();
         }
         Ok(())
+    }
+
+    fn moved(&self, from: PathBuf, to: PathBuf) -> Result<(), String> {
+        match std::fs::rename(&from, &to) {
+            // One without a proof, of a test.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            r => r.map_err(|e| format!("{}: {e}", self.dir.display())),
+        }
+    }
+
+    /// The blocks of the chain this node holds from number `seq` on are beside it. Whoever calls this has moved their files, and makes the index of the blocks beside the chain after it.
+    fn beside_from(&mut self, seq: u64) {
+        for b in self.blocks.split_off((seq - self.first) as usize) {
+            let r = b.header.root();
+            self.at.remove(&r);
+            self.crossings.remove(&b.seq);
+            self.side.insert(r, b);
+        }
+    }
+
+    /// Whether `b`, which goes on from `p`, has nothing in it. Its batch is a function of its header then ([`empty`]): it is that batch's block, and no other is.
+    fn is_empty(&self, p: &Place, b: &Block) -> bool {
+        let (batch, public) = self.nothing(b.seq, p.batch, p.pair, &b.producer, b.slot());
+        (b.batch, b.public, b.pair) == (batch.root(), PublicPart::digest(&public), p.pair)
     }
 
     // --- For the others ---
@@ -1799,5 +1885,141 @@ mod tests {
         let all = |c: &Chain| c.tables.iter().map(|(e, t)| (*e, (*t.of).clone(), t.root, t.total, t.commitment)).collect::<Vec<_>>();
         assert_eq!(all(&again), all(&c));
         assert!(all(&c).iter().all(|(_, t, root, total, name)| (t.root(), t.total(), t.commitment()) == (*root, *total, *name)));
+    }
+
+    use dsig_solana_wire::bridge_vault::{Handoff, members_root, two_thirds_rule};
+    use dsig_solana_wire::keccak::HostKeccak256;
+    use ed25519_dalek::Signer as _;
+    use panzk_zkvm::solana_squared::blind_seq::{Ballot, Member, Round};
+
+    /// Four members with a vote each, of whom three precommit `batch` for number `seq` in `round`: the lock, the committee and its roster. `c` is told what L1 says of their stake.
+    fn lock_of(c: &mut Chain, seq: u64, round: u64, batch: Digest) -> (BlindCert, Committee, Vec<[u8; 32]>) {
+        let keys: Vec<SigningKey> = (11..15).map(key).collect();
+        let roster: Vec<[u8; 32]> = keys.iter().map(|k| k.verifying_key().to_bytes()).collect();
+        let entry = Handoff {
+            instance: HERE,
+            epoch: 0,
+            prev_entry: [0; 32],
+            prev_closing_batch: [0; 32],
+            members_root: members_root(&HostKeccak256, roster.as_flattened()),
+            committee_size: 4,
+            fault_bound: 1,
+            quorum: two_thirds_rule(4, 1),
+        };
+        let members: Vec<Member> = (0..4u32).map(|i| Member::new(&entry, i, &[i as u8 + 9; 32], 0..1, 1, 0).unwrap()).collect();
+        let registrations: Vec<_> = members.iter().zip(&keys).map(|(m, k)| m.register(&entry, |b| k.sign(b).to_bytes())).collect();
+        let com = Committee::new(entry, &roster, 0, &registrations).unwrap();
+        let ballot = Ballot { lane: Round { instance: HERE, epoch: 0, seq, round }, phase: Phase::Precommit, batch };
+        let votes: Vec<_> = members[..3].iter().map(|m| m.sign(&[ballot]).pop().unwrap()).collect();
+        c.voters.insert(0, Weights { total: 4, of: roster.iter().map(|k| (*k, 1)).collect() });
+        (BlindCert::gather(&com, ballot, &votes).unwrap(), com, roster)
+    }
+
+    /// A lock names a batch, and the batch names its block: who made it and in which slot ([`made_by`]). Another producer's block with the batch's root in it is not the locked one, whichever
+    /// of the two a node hears of first, and whether or not it checks batches.
+    #[test]
+    fn a_lock_is_of_the_block_that_its_batch_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let all = [(1, 1, 80), (2, 2, 20)];
+        let maker = chain(&dir.path().join("maker"), &all);
+        // The block of producer 1 in slot 10, with a batch that is not the empty one of that slot.
+        let public = PublicPart::digest(&PublicPart { slot: 10, ..PublicPart::default() }.to_bytes());
+        let lane = Lane { instance: HERE, epoch: 0, seq: 0, round: 1 };
+        let (batch, _) = BlindBatch::new(lane, [0; 50], 0, vec![], vec![], made_by(&public, &key(1).verifying_key().to_bytes(), 10)).unwrap();
+        let of = Some((batch.root(), batch.next_pair()));
+        let honest = maker.unproved(&key(1), 10, [10, 9, 9, 9], of).unwrap();
+        // Producer 2 puts the same root into a block of a slot of its own.
+        let other = maker.unproved(&key(2), 11, [11, 9, 9, 9], of).unwrap();
+        assert!(honest.names(&batch) && !other.names(&batch) && honest.batch == other.batch);
+
+        for checks in [false, true] {
+            let mut late = chain(&dir.path().join(format!("late-{checks}")), &all);
+            late.checks = checks;
+            let (lock, com, roster) = lock_of(&mut late, 0, 10, batch.root());
+            // It hears of the other block first, and of the lock.
+            late.told(&other, 100).unwrap();
+            check_branches(&late);
+            assert_eq!(late.lock_by(&lock, &com, &roster), Ok(Verdict::Apart), "the votes are not for this block");
+            assert_eq!(late.locked(), 0);
+            // Then of the block that the members voted for. Whose the batch is, the batch says.
+            late.told(&honest, 100).unwrap();
+            assert_eq!(late.lock_by(&lock, &com, &roster), Ok(Verdict::Apart), "nobody has shown the batch");
+            assert!(late.lacks_batch(&batch.root()));
+            check_branches(&late);
+            assert_eq!(late.shown(&batch), Some(honest.header.root()));
+            assert!(!late.has(&other.header.root()), "a block that has no batch");
+            check_branches(&late);
+            assert_eq!(late.lock_by(&lock, &com, &roster), Ok(Verdict::Taken));
+            check_branches(&late);
+            assert_eq!((late.locked(), late.blocks()[0].header.root()), (1, honest.header.root()));
+            // And the other is of no use to anybody any more.
+            assert!(late.told(&other, 100).is_err());
+        }
+    }
+
+    /// A batch of another number than a block's is not that block's, whatever root the block has in it. `Common::keep_body` goes by this, so nobody keeps a batch for such a block
+    /// (it would stay for good: `Bodies::retain` lets go of a batch by the number in it).
+    #[test]
+    fn a_batch_of_another_number_is_no_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = chain(dir.path(), &[(1, 1, 80), (2, 2, 20)]);
+        let public = PublicPart::digest(&PublicPart { slot: 10, ..PublicPart::default() }.to_bytes());
+        let far = Lane { instance: HERE, epoch: 0, seq: u64::MAX, round: 0 };
+        let (batch, _) = BlindBatch::new(far, [0; 50], 0, vec![], vec![], made_by(&public, &key(2).verifying_key().to_bytes(), 10)).unwrap();
+        let b = c.unproved(&key(2), 10, [10, 9, 9, 9], Some((batch.root(), 0))).unwrap();
+        c.told(&b, 100).unwrap();
+        assert!(c.lacks_batch(&batch.root()));
+        assert_eq!(c.shown(&batch), None);
+        assert!(!c.has(&b.header.root()) && !c.lacks_batch(&batch.root()));
+        check_branches(&c);
+    }
+
+    /// A node that begins to check batches sets what it held unchecked beside its chain, with what went on from that, and holds it again when it has checked it. The index of the blocks
+    /// beside the chain and the records of the chain's sub-windows follow both ways.
+    #[test]
+    fn what_was_held_unchecked_is_set_beside_the_chain() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = chain(dir.path(), &[(1, 1, 80), (2, 2, 20)]);
+        let step = SSQ.sub_window_slots;
+        let full = c.unproved(&key(2), step + 2, [3; 4], Some(([3; 50], 0))).unwrap();
+        c.told(&full, step + 2).unwrap();
+        grow(&mut c, 2, (2..=4).map(|i| step * i + 2));
+        assert_eq!(c.blocks().len(), 4);
+        check_branches(&c);
+        c.checking().unwrap();
+        assert!(c.blocks().is_empty() && c.side.len() == 4 && c.doubts().len() == 1);
+        check_branches(&c);
+        assert!(!c.choose(12 * step).unwrap());
+        c.vouch(&full.header.root());
+        check_branches(&c);
+        assert!(c.choose(12 * step).unwrap());
+        assert_eq!(c.blocks().len(), 4);
+        check_branches(&c);
+    }
+
+    /// A node that checks batches holds no chain with a block whose batch it has not checked, also after it started again: what it had checked is not on the disk, and a member votes for
+    /// what it holds. This makes one proof of a slot, as `tests/samasika_consensus.rs` does.
+    #[test]
+    fn what_was_not_checked_is_not_held_after_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let of = [(1, 1, 1_000)];
+        let (mut c, mut by) = (chain(dir.path(), &of), Draws::new(&key(1)));
+        c.checks = true;
+        let (now, win) = (1..4_000).find_map(|now| Some((now, c.draw(&mut by, now)?))).expect("a slot is won");
+        // A block with something in it, whose batch nobody shows.
+        let me = key(1).verifying_key().to_bytes();
+        let making = c.make(win, ([0x77; 50], [9; 50], 0), &me).unwrap();
+        let b = making.block(&HERE, &key(1), making.prove().unwrap());
+        assert_eq!(c.consider(&b, now), Ok(Verdict::Worse));
+        assert!(c.blocks().is_empty() && c.doubts().len() == 1);
+        drop(c);
+
+        let mut again = chain(dir.path(), &of);
+        again.checking().unwrap();
+        again.choose(now).unwrap();
+        check_branches(&again);
+        assert!(again.has(&b.header.root()), "the block is on the disk");
+        assert!(again.blocks().is_empty(), "it holds a block whose batch it never checked");
+        assert_eq!(again.doubts().len(), 1);
     }
 }
