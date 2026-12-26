@@ -3,6 +3,7 @@ import Dsig.Compiler.SlabPiopSound
 import Dsig.Compiler.SlabCall
 import Dsig.Piop.BinaryRouter
 import Dsig.Piop.MosaicGbf2Acc
+import Dsig.Tooth
 
 /-!
 # Aligned virtual witness segments
@@ -159,6 +160,47 @@ def Discharged (l : Layout) (t : Tables) (cols inst : List E) (v : Segment → E
     | .router => Router.tableAt (t.router s.col.tableId) (localPoint cols inst s)
     | .padding => zero
 
+/-- Evaluate the logical slices directly. For a packed owner the descriptor's
+alignment and capacity justify lifting the point into the global table. -/
+theorem segmentValue_discharged (l : Layout) (hl : l.Valid) (t : Tables) (cols inst : List E)
+    (hc : cols.length = l.colVars) (hi : inst.length = l.instVars) :
+    Discharged l t cols inst (segmentValue t cols inst) := by
+  intro s hs
+  unfold segmentValue Tables.bits
+  cases h : s.owner with
+  | direct d =>
+    obtain ⟨hm, _, hw⟩ := hl.direct s hs d h
+    have hval := hl.packed
+    simp only [MosaicSubcubeDesc.valid, Bool.and_eq_true, List.all_eq_true] at hval
+    obtain ⟨_, ha, hb⟩ := of_decide_eq_true (hval.1.2 d hm)
+    have hle := (of_decide_eq_true (hl.slots s hs).2).1
+    rw [← hc] at hle
+    have hlen : (localPoint cols inst s).length = d.logSize := by
+      simp [localPoint, hle, hi, hw]
+    dsimp only
+    rw [Router.tableAt_lift _ _ _ _ [] (by rw [hlen]; exact ha) (by rw [hlen]; exact hb)]
+    simp [Router.tableAt, mle, foldAll]
+  | padding => exact mle_const zero _
+  | _ => rfl
+
+/-- A claim is discharged exactly when it agrees with every local evaluation. -/
+theorem discharged_iff (l : Layout) (hl : l.Valid) (t : Tables) (cols inst : List E)
+    (hc : cols.length = l.colVars) (hi : inst.length = l.instVars) (v : Segment → E) :
+    Discharged l t cols inst v ↔ ∀ s ∈ l.segments, segmentValue t cols inst s = v s := by
+  have h := segmentValue_discharged l hl t cols inst hc hi
+  exact ⟨fun hd s hs => (h s hs).trans (hd s hs).symm,
+    fun he s hs => (he s hs).symm.trans (h s hs)⟩
+
+/-- Even a change at just one declared owner invalidates the claim. -/
+#tooth changed_segment_rejected :
+    ∀ (l : Layout), l.Valid → ∀ (t : Tables) (cols inst : List E),
+    cols.length = l.colVars → inst.length = l.instVars →
+    ∀ s ∈ l.segments, ∀ z : E, z ≠ segmentValue t cols inst s →
+      ¬ Discharged l t cols inst (fun u => if u = s then z else segmentValue t cols inst u) := by
+  intro l hl t cols inst hc hi s hs z hz hd
+  have h := (discharged_iff l hl t cols inst hc hi _).mp hd s hs
+  exact hz (by simpa using h.symm)
+
 theorem discharged_exact (l : Layout) (hl : l.Valid) (t : Tables) (cols inst : List E)
     (hc : cols.length = l.colVars) (hi : inst.length = l.instVars)
     (v : Segment → E) (hd : Discharged l t cols inst v) :
@@ -166,24 +208,7 @@ theorem discharged_exact (l : Layout) (hl : l.Valid) (t : Tables) (cols inst : L
       splitValue cols v l.segments := by
   have hv : ∀ s ∈ l.segments, s.col.validIn cols.length = true := fun s hs => hc.symm ▸ (hl.slots s hs).2
   rw [virtual_subcube_claim_split_exact t _ _ _ hv (fun c h => Nat.le_of_eq (hl.partition c (hc ▸ h)))]
-  have he : ∀ s ∈ l.segments, segmentValue t cols inst s = v s := by
-    intro s hs
-    rw [hd s hs]
-    unfold segmentValue Tables.bits
-    cases h : s.owner with
-    | direct d =>
-      obtain ⟨hm, _, hw⟩ := hl.direct s hs d h
-      have hval := hl.packed
-      simp only [MosaicSubcubeDesc.valid, Bool.and_eq_true, List.all_eq_true] at hval
-      obtain ⟨_, ha, hb⟩ := of_decide_eq_true (hval.1.2 d hm)
-      have hle := (of_decide_eq_true (hv s hs)).1
-      have hlen : (localPoint cols inst s).length = d.logSize := by
-        simp [localPoint, hle, hi, hw]
-      dsimp only
-      rw [Router.tableAt_lift _ _ _ _ [] (by rw [hlen]; exact ha) (by rw [hlen]; exact hb)]
-      simp [Router.tableAt, mle, foldAll]
-    | padding => exact mle_const zero _
-    | _ => rfl
+  have he := (discharged_iff l hl t cols inst hc hi v).mp hd
   suffices ∀ ss : List Segment, (∀ s ∈ ss, segmentValue t cols inst s = v s) →
       splitValue cols (segmentValue t cols inst) ss = splitValue cols v ss from this _ he
   intro ss
@@ -314,6 +339,7 @@ theorem virtualMosaic_sat_sound (l : Layout) (hl : l.Valid) (t : Tables)
     show (64 * w + b) % 64 = b by omega] at he
   exact (Router.bitVal_injective (eq_of_sub_eq_zero he)).symm
 
+#assert_std_axioms segmentValue_discharged discharged_iff changed_segment_rejected
 #assert_std_axioms virtual_subcube_claim_split_exact discharged_exact collision_bound virtualMosaic_sat_sound
 
 end Dsig.Compiler.VirtualMosaic

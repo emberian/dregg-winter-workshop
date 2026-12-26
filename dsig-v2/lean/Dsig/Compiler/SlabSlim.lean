@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dsig.Compiler.SlabSupercompile
 import Dsig.Tactics.StdAxioms
+import Dsig.Tooth
 
 /-!
 # `Dsig.Compiler.SlabSlim`: fewer rows for the same statement, and the order of its words
@@ -331,17 +332,35 @@ def Bounds : List (Item × Nat) → Prop
   | (_, n) :: l => (∀ y ∈ l, ∀ i ∈ y.1.words, i < n) ∧ Bounds l
 
 theorem annotate_spec : ∀ (xs : List Item) (n : Nat) (acc : List (Item × Nat)), Bounds acc → (∀ y ∈ acc, ∀ i ∈ y.1.words, i < n) →
-    Bounds (annotate xs n acc) ∧ ∀ x, x ∈ (annotate xs n acc).map (·.1) ↔ x ∈ xs ∨ x ∈ acc.map (·.1)
-  | [], n, acc, h, _ => ⟨h, fun x => by simp [annotate]⟩
+    Bounds (annotate xs n acc) ∧ (annotate xs n acc).map (·.1) = xs.reverse ++ acc.map (·.1)
+  | [], _, _, h, _ => ⟨h, rfl⟩
   | x :: xs, n, acc, h, hn => by
     unfold annotate
     rw [onNat_eq]
     obtain ⟨h1, h2⟩ := annotate_spec xs (max n (x.top + 1)) ((x, n) :: acc) ⟨hn, h⟩ (List.forall_mem_cons.2
       ⟨fun i (hi : i ∈ x.words) => by have : i ≤ x.top := Item.le_top hi; omega, fun y hy i hi => by have := hn y hy i hi; omega⟩)
-    refine ⟨h1, fun y => ?_⟩
-    rw [h2, List.map_cons, List.mem_cons, List.mem_cons]
-    exact ⟨fun h => h.elim (fun h => .inl (.inr h)) (Or.elim · (fun h => .inl (.inl h)) .inr),
-      fun h => h.elim (Or.elim · (fun h => .inr (.inl h)) .inl) fun h => .inr (.inr h)⟩
+    exact ⟨h1, by rw [h2, List.reverse_cons, List.append_assoc]; rfl⟩
+
+/-- Starting with no rows, the pass establishes every strict bound itself and
+preserves the exact reverse order, including repeated rows. -/
+theorem annotate_trim (xs : List Item) :
+    Bounds (annotate xs 0 []) ∧ (annotate xs 0 []).map (·.1) = xs.reverse := by
+  simpa only [List.map_nil, List.append_nil] using
+    annotate_spec xs 0 [] trivial fun _ h => (nomatch h)
+
+/-- A second assignment to word 7 cannot be dropped. Using the old maximum
+instead of its successor would let the backward scan discard both assignments. -/
+#tooth repeated_write_needs_strict_bound :
+    let x := Item.row ⟨.zero, .zero, .word 7⟩
+    let y := Item.row ⟨.const 1#64, .const 1#64, .word 7⟩
+    needed (annotate [x, y] 0 []) 0 = [y, x] ∧
+    ¬ Bounds [(y, 7), (x, 0)] ∧ needed [(y, 7), (x, 0)] 0 = [] ∧
+    ¬ ∃ w, x.Sat w ∧ y.Sat w := by
+  refine ⟨rfl, fun h => ?_, rfl, ?_⟩
+  · exact Nat.lt_irrefl 7 (h.1 _ List.mem_cons_self 7 List.mem_cons_self)
+  · rintro ⟨w, hx, hy⟩
+    simp [Item.Sat, SlabAndRow.Sat, eval_zero, eval_const, eval_word] at hx hy
+    simp [hx] at hy
 
 theorem setBits_testBit (i : Nat) : ∀ (is : List Nat) (live : Nat), (setBits live is).testBit i = true ↔ live.testBit i = true ∨ i ∈ is
   | [], live => by simp [setBits]
@@ -436,8 +455,9 @@ theorem mem_mulsOf {xs : List Item} {m : SlabMul64Row} : m ∈ mulsOf xs ↔ Ite
 
 theorem trim_mem (c : Rows) : (∀ r ∈ (trim c).ands, r ∈ c.ands) ∧ ∀ m ∈ (trim c).muls, m ∈ c.muls := by
   have key : ∀ x, x ∈ needed (annotate (weave c.ands c.muls) 0 []) (setBits 0 c.pub) → (∃ r ∈ c.ands, x = .row r) ∨ ∃ m ∈ c.muls, x = .mul m := fun x h => by
-    have := ((annotate_spec (weave c.ands c.muls) 0 [] trivial fun _ h => (nomatch h)).2 x).1 (needed_mem _ _ _ h)
-    exact mem_weave.1 (this.elim id fun h => (nomatch h))
+    have hx := needed_mem _ _ _ h
+    rw [(annotate_trim _).2, List.mem_reverse] at hx
+    exact mem_weave.1 hx
   constructor
   · intro r hr
     rcases key _ (List.mem_reverse.1 (mem_rowsOf.1 hr)) with ⟨r', h, e⟩ | ⟨m, _, e⟩ <;> cases e
@@ -450,12 +470,13 @@ theorem trim_mem (c : Rows) : (∀ r ∈ (trim c).ands, r ∈ c.ands) ∧ ∀ m 
 theorem trim_same (c : Rows) : c.Same (trim c) := fun v => by
   obtain ⟨m1, m2⟩ := trim_mem c
   refine ⟨fun ⟨w, h1, h2, h3⟩ => ⟨w, h1, fun r hr => h2 r (m1 r hr), fun m hm => h3 m (m2 m hm)⟩, fun ⟨w, h1, h2, h3⟩ => ?_⟩
-  obtain ⟨b, e⟩ := annotate_spec (weave c.ands c.muls) 0 [] trivial fun _ h => (nomatch h)
+  obtain ⟨b, e⟩ := annotate_trim (weave c.ands c.muls)
   obtain ⟨w', a, k⟩ := needed_exists _ (setBits 0 c.pub) w b fun x hx => by
     cases x with
     | row r => exact h2 r (mem_rowsOf.2 (List.mem_reverse.2 hx))
     | mul m => exact h3 m (mem_mulsOf.2 (List.mem_reverse.2 hx))
-  have all : ∀ x ∈ weave c.ands c.muls, x.Sat w' := fun x hx => k x ((e x).2 (.inl hx))
+  rw [e] at k
+  have all : ∀ x ∈ weave c.ands c.muls, x.Sat w' := fun x hx => k x (List.mem_reverse.2 hx)
   refine ⟨w', ?_, fun r hr => all _ (mem_weave.2 (.inl ⟨r, hr, rfl⟩)), fun m hm => all _ (mem_weave.2 (.inr ⟨m, hm, rfl⟩))⟩
   rw [h1]
   exact List.map_congr_left fun i hi => (a i ((setBits_testBit i _ _).2 (.inr hi))).symm
@@ -926,6 +947,7 @@ theorem runOk_of_ordered {c : Rows} {ds : List Placed} {n : Nat} (h : c.ordered 
   simp only [h3, Bool.true_and, List.all_eq_true]
   exact fun i hi => h4 i (List.mem_range.1 hi)
 
+#assert_std_axioms annotate_spec annotate_trim repeated_write_needs_strict_bound trim_same
 #assert_std_axioms slim_same slim_wf runOk_of_ordered
 
 end Dsig.Compiler.SlabSlim
