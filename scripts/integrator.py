@@ -1327,9 +1327,16 @@ def keep_small(ws):
     log(f"cleared builds that are gone: {was} GB before, {tree_gb()} now, {CAP_GB} allowed; {free_gb()} GB free on /")
 
 
+def own_target(p, dr):
+    """Whether `p`, a file of the crate in `dr`, is of a target beside the library: a test, a bench, an example or a program."""
+    at = Path(p).parts if dr == "." else Path(p).relative_to(dr).parts
+    return at[:1] in (("tests",), ("benches",), ("examples",)) or at[:2] == ("src", "bin")
+
+
 def heal(src, commit, libs, ws, d, rnd, swaps):
     """Take what keeps a library from compiling from the last commit it compiled in. True when
-    something was substituted, so another build is worth it."""
+    something was substituted, so another build is worth it. A test, bench, example or program that
+    the older commit did not have yet is left as it is: only the library goes back."""
     did = False
     files = error_files(d)
     for name, kinds in libs.items():
@@ -1350,6 +1357,10 @@ def heal(src, commit, libs, ws, d, rnd, swaps):
                 (src / p).unlink(missing_ok=True)      # a new file: a View has the old one
                 (src / p).write_bytes(subprocess.run(["git", "cat-file", "blob", blob], env=dict(os.environ, GIT_DIR=str(GIT)),
                                                      capture_output=True, check=True).stdout)
+            elif own_target(p, dr):
+                # It stays: a gate may name it, and cargo ends at a target it does not find, for every gate of the call.
+                # Against the older library it compiles, or it costs its own gates only.
+                continue
             else:
                 (src / p).unlink(missing_ok=True)
             swaps[(p, good)] = name
