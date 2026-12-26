@@ -2951,7 +2951,9 @@ def run():
         (ROOT / "tmp").mkdir()
         os.environ["TMPDIR"] = str(ROOT / "tmp")           # its /tmp is memory
         subprocess.run(["systemctl", "stop", SLICE], check=True)      # what the last loop left in it; this process is not in it
-        subprocess.run(["systemctl", "set-property", "--runtime", SLICE, "MemoryMax=14G", "MemoryHigh=12G", "MemorySwapMax=0"], check=True)
+        # No MemoryHigh: over it, and without swap, the steps stand still with all they hold, and none of them ends (guard's comment). On
+        # 2026-12-26 a build of 63 crates and two slow gates held 13.1 GB of 12 for an hour. The cap ends one, which then runs again with more.
+        subprocess.run(["systemctl", "set-property", "--runtime", SLICE, "MemoryMax=14G", "MemoryHigh=infinity", "MemorySwapMax=0"], check=True)
     threading.Thread(target=tools, daemon=True).start()
     os.environ["PATH"] = f"{ROOT}/tools:" + ":".join(f"{os.environ['HOME']}/{p}" for p in (".cargo/bin", ".elan/bin", ".local/bin", ".foundry/bin",
                                   ".local/share/solana/install/active_release/bin")) + ":" + os.environ["PATH"]
