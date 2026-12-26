@@ -78,7 +78,7 @@ use std::net::TcpListener;
 fn a_ledger_in_a_ledger_settles_by_its_own_proof() {
     let n = Net::with(|o| {
         o.execution = L1ExecutionKind::in_room("open");
-        o.lease_slots = solana_squared_node::cli::own_lease(&o.execution);
+        o.lease_slots = solana_squared_node::cli::own_lease(&o.execution, &o.producers, o.slot_len);
         o.pool = false;
     });
     let h = Hands { n: &n, dir: n.of.dir.join("holders") };

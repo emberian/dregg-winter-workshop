@@ -205,7 +205,7 @@ impl Net {
         let mut options = KeygenOptions { base_port: free_ports(), explorer: true, ..KeygenOptions::new(dir.path()) };
         change(&mut options);
         // As `keygen` has it: the vault's window is no longer than its lease, and a proof takes a while.
-        options.lease_slots = options.lease_slots.max(solana_squared_node::cli::own_lease(&options.execution));
+        options.lease_slots = options.lease_slots.max(solana_squared_node::cli::own_lease(&options.execution, &options.producers, options.slot_len));
         let made = generate_cluster_configs(&options).unwrap();
         for path in made.committee.iter().chain(&made.provers).chain([&made.sequencer, &made.watchtower, &made.light_client]) {
             let c = RoleConfig::load(path).unwrap();

@@ -116,7 +116,7 @@ pub enum Commands {
         #[arg(long)]
         wind_slots: Option<u64>,
         /// Slots the operator has to settle the next batch, and an idle one's longest time between two. An entry of L1's queue may wait for no longer, or no batch settles any
-        /// more, so on a cluster it is at least 9000. [default: 100, 3000 for a vault that checks proofs, and 216000 with `--l1-rpc-url`]
+        /// more, so on a cluster it is at least 9000. [default: 100, 3000 for a vault that checks proofs, 3000 for each slot of L1 in one of the ledger's where there are many producers, and 216000 with `--l1-rpc-url`]
         #[arg(long)]
         lease_slots: Option<u64>,
         /// Slots a bond waits before its operator has it back. [default: 50, and 216000 with `--l1-rpc-url`]
@@ -717,7 +717,7 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
         Commands::Keygen { out_dir, agent_lamports, committee_size, fault_bound, provers, ticket_bits, base_port, l1_rpc_url, execution, gpu, programs, program_id, trampoline_program_id, exit_verifier, wind_slots, no_pool, defer_flow, pool_lamports, faucet_lamports, slot_orders, producers, lease_slots, unbond_slots, slot_len, max_seqs, first_epoch, name, public_url, seats, credentials, credentials_faucet, gated_pool, tickets, relays, demo_cohort, eth_rpc_url, eth_beacon_url, base_rpc_url, robinhood_rpc_url, solana_anchors_url } => {
             // A Solana that is named goes on when the nodes stop, on this machine too.
             let execution: L1ExecutionKind = execution.into();
-            let [lease, unbond, wind] = if l1_rpc_url.is_some() { ON_A_CLUSTER } else { [own_lease(&execution), UNBOND_SLOTS, WIND_SLOTS] };
+            let [lease, unbond, wind] = if l1_rpc_url.is_some() { ON_A_CLUSTER } else { [own_lease(&execution, &producers, slot_len), UNBOND_SLOTS, WIND_SLOTS] };
             let relayer = demo_cohort
                 .then(|| crate::cohort_feeds::demo_relayer_config(None, eth_rpc_url, eth_beacon_url, base_rpc_url, robinhood_rpc_url, solana_anchors_url))
                 .flatten();
@@ -1003,6 +1003,11 @@ pub(crate) const ROOT_FILES: [&str; 2] = ["l1-root-key.words", "l1-root-circuits
 const LEASE_SLOTS: u64 = 100;
 /// The lease of a vault that checks proofs, on a Solana of one's own: it is the vault's window as well, and what waits for that long has to be proved and folded within it. Ten minutes where a slot takes 200 ms.
 const PROVING_LEASE_SLOTS: u64 = 3_000;
+/// Slots of the ledger from one block to the next, in the mean, where producers draw for them.
+const MEAN_GAP: u64 = 40;
+/// The lease of such a network on a Solana of one's own, in mean gaps. No block takes in what came to L1's queue after its first action, and the vault takes no block that leaves an entry behind which is
+/// older than this: with a lease of 100 slots one gap in twelve was longer, and one deposit in it stopped the vault for good.
+const GAPS_OF_A_LEASE: u64 = 75;
 const UNBOND_SLOTS: u64 = 50;
 /// Slots of L1 in one of the ledger's: a second where L1's take 200 ms, 1.2 s at the 0.24 s of Devnet and 2 s at 0.4 s. Lean `designDelay` is four of the ledger's.
 const SLOT_LEN: u64 = 5;
@@ -1165,8 +1170,9 @@ impl KeygenOptions {
 }
 
 /// The lease on a Solana of one's own.
-pub fn own_lease(execution: &L1ExecutionKind) -> u64 {
-    if matches!(execution, L1ExecutionKind::L1ZkProof { .. }) { PROVING_LEASE_SLOTS } else { LEASE_SLOTS }
+pub fn own_lease(execution: &L1ExecutionKind, producers: &[u64], slot_len: u64) -> u64 {
+    let least = if matches!(execution, L1ExecutionKind::L1ZkProof { .. }) { PROVING_LEASE_SLOTS } else { LEASE_SLOTS };
+    if producers.is_empty() { least } else { least.max(GAPS_OF_A_LEASE * MEAN_GAP * slot_len) }
 }
 
 /// The most producers whose ports leave one for the explorer.
@@ -2253,7 +2259,7 @@ pub fn localnet_up(o: &LocalnetOptions) -> Result<LocalnetHandle, String> {
             producers: o.producers.clone(),
             slot_orders: o.slot_orders,
             seats: o.seats,
-            lease_slots: own_lease(&o.execution),
+            lease_slots: own_lease(&o.execution, &o.producers, o.slot_len),
             slot_len: o.slot_len,
             max_seqs: o.max_seqs,
             pool: o.pool,

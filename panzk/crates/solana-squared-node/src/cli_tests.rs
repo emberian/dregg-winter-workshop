@@ -224,6 +224,12 @@ fn a_localnet_has_the_producers_it_is_asked_for() {
     assert_eq!((named.producers.len(), named.slot_orders, named.pool, named.slot_len, &named.execution), (4, true, true, 1, &L1ExecutionKind::CommitteeFastPath));
     assert!(named.producers.iter().all(|s| 3 * s < named.producers.iter().sum()), "any one may be away");
     assert!(Seating::by_stake(named.seats, &named.producers).is_some());
+    // A deposit has the lease to get into a block, and half of it is for the blocks before that one. A gap as long as the other half is not to be met with, whatever a slot's length.
+    for len in [1, SLOT_LEN] {
+        let gap = own_lease(&named.execution, &named.producers, len) / 2 / len;
+        assert!((1.0 - 1.0 / MEAN_GAP as f64).powf(gap as f64) < 1e-9, "{gap} slots without a block");
+    }
+    assert_eq!(own_lease(&plain.execution, &plain.producers, plain.slot_len), LEASE_SLOTS);
     let alpenglow = of(&["--profile", "alpenglow"]);
     assert_eq!((alpenglow.producers.len(), alpenglow.slot_orders, alpenglow.slot_len, alpenglow.execution), (4, true, 1, L1ExecutionKind::in_room(ROOM)));
     let other = of(&["--profile", "samasika", "--producers", "40,25,20,10,5", "--slot-len", "3", "--seats", "20", "--max-seqs", "64", "--no-pool", "--relays", "0"]);
