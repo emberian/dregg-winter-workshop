@@ -1,6 +1,9 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import SolanaLift.Vault.CleanClosedWorld
 import SolanaLift.Vault.AbsorbSound
+import SolanaLift.Ran.Invoke
+import SolanaLift.Ran.Plain
+import SolanaLift.Ran.World
 
 /-!
 # Scratch memory of the two-call trampoline
@@ -289,7 +292,7 @@ theorem copy_frame (T : Tidy' S) (F : Flat g) {src len : E} {dest : Nat}
 
 theorem first_bounds (T : Tidy' S) (F : Flat g) (w : Walked g c A L D l)
     (r : Runs S Trampoline.statements (trampRow.take firstInvokeIdx) g m) :
-    6 < c ∧ 481 ≤ l ∧ CountOK m D ∧ Short m ∧ Flat m := by
+    6 < c ∧ 481 ≤ l ∧ CountOK m D ∧ Short m ∧ Flat m ∧ Keeps (scratch input) g m := by
   rw [claim_text.1, show beforeClaim = checks ++ auth from (List.take_append_drop _ _).symm,
     List.append_assoc] at r
   obtain ⟨u, pre, r⟩ := Runs.cut r
@@ -303,7 +306,9 @@ theorem first_bounds (T : Tidy' S) (F : Flat g) (w : Walked g c A L D l)
     (fun _ h => by cases h; decide) (by decide) e
   have Km := (fixed_steps (a := claimMetas) (W := side) T.tidy Kz.flat (by decide +kernel)).keeps r
   have K := ((Ka.trans Kb).trans Kz).trans Km
-  exact ⟨many, len, ct.scratch Fu (K.widen (by decide)), short.keeps Fu K, Km.flat⟩
+  have first := (fixed_steps (a := checks) (W := scratch input) T.tidy F (by decide +kernel)).keeps pre
+  exact ⟨many, len, ct.scratch Fu (K.widen (by decide)), short.keeps Fu K, Km.flat,
+    first.trans (K.widen (by decide))⟩
 
 /-! ## Computed addresses of the account arrays and optional trailer -/
 
@@ -506,35 +511,205 @@ theorem between_frame (T : Tidy' S) (F : Flat g) (C : CountOK g D) (H : Short g)
     · exact trailer_frame T.tidy K3.flat (H.keeps F K3) go
   exact .cons (fun h => extra h) (fun h => fixed_steps T.tidy (extra h).flat (by decide +kernel))
 
-/-- Only the writable parts of the account images can be refreshed by the CPI.
-In particular the host does not write the caller's heap. -/
+/-! ## Returning CPI accounts
+
+The runtime brings back the owner, balance, data length and data of each
+account. A resize can also change the length in SolAccountInfo. Both are
+covered by the same frame as the SVM write-back in `Ran.InvokeBack`.
+-/
+
 def refreshed (c : Nat) (A L : Nat → Nat) :=
-  (List.range c).map fun i => (A i + aOwner, span (L i) - aOwner)
+  (vInfos, 56 * maxCallAccounts) ::
+    (List.range c).map fun i => (A i + aOwner, span (L i) - aOwner)
 
 def AccountReturn (S : Runtime) : Prop :=
   ∀ {g m v : GuestMem} {c D l : Nat} {A L : Nat → Nat} {args : List UInt64},
-    Flat m → Walked g c A L D l → Runs S Trampoline.statements (trampRow.take firstInvokeIdx) g m →
+    Flat g → Walked g c A L D l → Runs S Trampoline.statements (trampRow.take firstInvokeIdx) g m →
     S sysInvoke (.ofNat ixAt :: args) m = some (0, v) → Keeps (refreshed c A L) m v
+
+/-- A callee supplies account images, indexed by the caller's slot and the
+corresponding SolAccountInfo. The caller derives all write addresses. -/
+structure Update where
+  slot : Nat
+  info : Fin maxCallAccounts
+  image : Svm.Account
+
+def Update.payload (u : Update) (old : Nat) :=
+  (Ran.headed u.image).drop aOwner ++ List.replicate (old - u.image.data.size) (0 : UInt8)
+
+/-- Publish the mutable suffix of an account, zeroing the old tail on shrink,
+and report its returned size. Resolve every slot against the pre-call memory,
+so a repeated slot cannot build a new growth allowance from the first write. -/
+def publish (initial : GuestMem) (u : Update) (current : GuestMem) : Option GuestMem :=
+  (wd initial countAt).bind fun n =>
+    if u.slot < n.toNat then
+      (wd initial (table + 8 * u.slot)).bind fun p =>
+        (wd initial (p.toNat + aLen)).bind fun old =>
+          if u.image.data.size ≤ old.toNat + growth ∧
+              wd initial (vInfos + 56 * u.info.val) = some (p + .ofNat aKey) ∧
+              initial.load .b1 (.ofNat (vMetas + 16 * u.info.val + 8)) = some 1 then
+            (Vault.write (u.payload old.toNat) (.ofNat (p.toNat + aOwner)) current).bind fun next =>
+              next.store .b8 (.ofNat (vInfos + 56 * u.info.val + 16)) (.ofNat u.image.data.size)
+          else none
+    else none
+
+theorem publish_keeps {initial : GuestMem} {u : Update}
+    (w : Walked initial c A L D l) (F : Flat m) (put : publish initial u m = some v) :
+    Keeps (refreshed c A L) m v ∧
+    wd v (vInfos + 56 * u.info.val + 16) = some (.ofNat u.image.data.size) := by
+  have few := w.few
+  unfold publish at put
+  rw [w.count, Option.bind_some, lit_toNat (by omega)] at put
+  split at put
+  · rename_i hi
+    have bound := w.walk.top u.slot hi
+    have hd := w.high
+    have less : A u.slot + aOwner < 2 ^ 64 := by
+      simp only [span, aData, aOwner] at bound ⊢
+      omega
+    have len := w.walk.most u.slot hi
+    have l64 : L u.slot < 2^64 := Nat.lt_of_le_of_lt len (by decide)
+    rw [w.walk.table u.slot hi, Option.bind_some, lit_toNat (by omega),
+      w.walk.len u.slot hi, Option.bind_some, lit_toNat l64] at put
+    split at put
+    · rename_i ok
+      obtain ⟨z, body, sizeWrite⟩ := Option.bind_eq_some_iff.mp put
+      have K := (write_ok F body).1
+      rw [lit_toNat less] at K
+      have payload : Keeps (refreshed c A L) m z := by
+        apply K.widen
+        intro a ha
+        cases List.mem_singleton.mp ha
+        refine ⟨(A u.slot + aOwner, span (L u.slot) - aOwner),
+          List.mem_cons_of_mem _ (List.mem_map.mpr ⟨u.slot, List.mem_range.mpr hi, rfl⟩), Nat.le_refl _, ?_⟩
+        have cap := ok.1
+        simp only [Update.payload, List.length_append, List.length_drop, List.length_replicate,
+          Ran.headed_length, span, aOwner, aData]
+        omega
+      refine ⟨payload.trans ?_, store_load K.flat sizeWrite⟩
+      have H := store_keeps K.flat sizeWrite
+      have max := u.info.isLt
+      have top : vInfos + 56 * maxCallAccounts < 2^64 := by decide
+      rw [lit_toNat (by omega)] at H
+      apply H.widen
+      intro a ha
+      cases List.mem_singleton.mp ha
+      refine ⟨_, List.mem_cons_self, ?_⟩
+      change vInfos ≤ vInfos + 56 * u.info.val + 16 ∧
+        vInfos + 56 * u.info.val + 16 + 8 ≤ vInfos + 56 * maxCallAccounts
+      omega
+    · cases put
+  · cases put
+
+def publishAll (initial : GuestMem) : List Update → GuestMem → Option GuestMem
+  | [], m => some m
+  | u :: us, m => (publish initial u m).bind (publishAll initial us)
+
+theorem publish_all_keeps {initial : GuestMem} (w : Walked initial c A L D l)
+    {us : List Update} (F : Flat m) (out : publishAll initial us m = some v) :
+    Keeps (refreshed c A L) m v := by
+  induction us generalizing m with
+  | nil => cases out; exact .refl F
+  | cons u us ih =>
+    obtain ⟨z, one, rest⟩ := Option.bind_eq_some_iff.mp out
+    have K := (publish_keeps w F one).1
+    exact K.trans (ih K.flat rest)
+
+/-- Use the SVM runtime's plain syscalls with account-image answers for CPI. -/
+def accountInvoke (answer : List UInt64 → GuestMem → Option (List Update))
+    (vs : List UInt64) (m : GuestMem) : Option (UInt64 × GuestMem) :=
+  (answer vs m).bind fun us => (publishAll m us m).map (0, ·)
+
+theorem account_return (clock : Svm.ClockSysvar) (rent : Svm.RentSysvar)
+    (answer : List UInt64 → GuestMem → Option (List Update)) :
+    AccountReturn (Ran.runtimeOf clock rent (accountInvoke answer)) := by
+  intro g m v c D l A L args F w pre call
+  obtain ⟨-, -, -, -, -, K⟩ := first_bounds Ran.runtime_tidy F w pre
+  have wm := w.keeps F K (by decide)
+  rw [Ran.runtime_invoke] at call
+  obtain ⟨us, -, writes⟩ := Option.bind_eq_some_iff.mp call
+  obtain ⟨_, out, same⟩ := Option.map_eq_some_iff.mp writes
+  cases same
+  exact publish_all_keeps wm K.flat out
+
+/-- A returned image whose growth would invade another account is rejected,
+including on later updates to the same slot. -/
+#tooth tooth_return_growth : ∀ {initial current : GuestMem} {c D l : Nat} {A L : Nat → Nat}
+    {u : Update}, Walked initial c A L D l → L u.slot + growth < u.image.data.size →
+    publish initial u current = none := by
+  intro initial current c D l A L u w big
+  have few := w.few
+  unfold publish
+  rw [w.count, Option.bind_some, lit_toNat (by omega)]
+  split
+  · rename_i hi
+    have bound := w.walk.top u.slot hi
+    have hd := w.high
+    have l64 : L u.slot < 2^64 := Nat.lt_of_le_of_lt (w.walk.most _ hi) (by decide)
+    rw [w.walk.table u.slot hi, Option.bind_some, lit_toNat (by omega),
+      w.walk.len u.slot hi, Option.bind_some, lit_toNat l64]
+    exact if_neg (fun h => Nat.not_le_of_lt big h.1)
+  · rfl
+
+open Svm Svm.Sys in
+/-- For the SVM's own successful five-account invocation, the write-back
+theorem gives the same frame when both versions fit their allocated slots.
+The capacity includes the runtime's growth reserve. The info count remains
+five even when two slots refer to the same account. -/
+theorem svm_return {course : Ran.Course} {writable : Nat → Bool} {ci : CpiInstr}
+    {callee : InstrInfo} {U V : TxnCtx} {I : Nat → Nat} {old new : Memory}
+    (r : Ran.Ready course m v ixAt vInfos 5 A writable ci callee U V I old new)
+    (many : 5 ≤ c)
+    (fit : ∀ i, i < 5 → ∀ a b, U.accounts[I i]? = some a → V.accounts[I i]? = some b →
+      max a.data.size b.data.size ≤ L i + growth) :
+    Keeps (refreshed c A L) m v := by
+  obtain ⟨_, after, -⟩ := r.out
+  have back := (r.back (refreshed c A L) fun i hi _ a ha _ _ => by
+    have live : I i < V.accounts.size := by
+      rw [after, Ran.as_many]
+      exact (Array.getElem?_eq_some_iff.mp ha).1
+    have hb := Array.getElem?_eq_getElem live
+    have cap := fit i hi a _ ha hb
+    have cell : Ran.Cov (refreshed c A L) (A i + 40) (48 + L i + 10240) := by
+      refine ⟨(A i + aOwner, span (L i) - aOwner),
+        List.mem_cons_of_mem _ (List.mem_map.mpr ⟨i, List.mem_range.mpr (by omega), rfl⟩),
+        Nat.le_refl _, ?_⟩
+      simp only [span, aOwner, aData, growth]
+      omega
+    have infos : Ran.Cov (refreshed c A L) vInfos (56 * 5) :=
+      ⟨_, List.mem_cons_self, Nat.le_refl _, Nat.add_le_add_left (by decide : 56*5 ≤ 56*maxCallAccounts) _⟩
+    unfold growth at cap
+    exact ⟨_, hb, .inl (cell.less (by omega) (by omega)),
+      .inl (cell.less (by omega) (by omega)), .inl (cell.less (by omega) (by omega)),
+      .inr ⟨infos, cell.less (by omega) (by omega)⟩⟩).1
+  rw [r.before, r.now]
+  exact back.keeps
 
 theorem first_return (T : Tidy' S) (F : Flat g) (w : Walked g c A L D l)
     (frame : AccountReturn S) {args : List UInt64}
     (r : Runs S Trampoline.statements (trampRow.take firstInvokeIdx) g m)
     (call : S sysInvoke (.ofNat ixAt :: args) m = some (0, v)) :
     Keeps (mutableRanges c A L) m v ∧ CountOK v D ∧ Short v := by
-  obtain ⟨-, -, ct, short, Fm⟩ := first_bounds T F w r
-  have K := frame Fm w r call
-  have range : ∀ z ∈ refreshed c A L, input ≤ z.1 ∧ z.1 + z.2 ≤ D := by
+  obtain ⟨-, -, ct, short, Fm, -⟩ := first_bounds T F w r
+  have K := frame F w r call
+  have range : ∀ z ∈ refreshed c A L, vLen + 8 ≤ z.1 ∧ z.1 + z.2 ≤ D := by
     intro z hz
-    obtain ⟨i, hi, rfl⟩ := List.mem_map.mp hz
-    have low := w.walk.low i (List.mem_range.mp hi)
-    have high := w.walk.top i (List.mem_range.mp hi)
-    simp only [span, aOwner, aData] at high ⊢
-    omega
-  refine ⟨K.mono (fun _ h => List.mem_cons_of_mem _ h),
-    ct.keeps Fm K (fun z hz => ⟨Nat.le_trans (by decide : walkP ≤ input) (range z hz).1, (range z hz).2⟩), ?_⟩
-  obtain ⟨x, read, small⟩ := short
-  exact ⟨x, (K.wd Fm (by decide) (fun z hz => .inl (Nat.le_trans
-    (by decide : vLen + 8 ≤ input) (range z hz).1))).trans read, small⟩
+    rcases List.mem_cons.mp hz with rfl | hz
+    · exact ⟨by decide, Nat.le_trans (by decide : vInfos + 56 * maxCallAccounts ≤ input) ct.lo⟩
+    · obtain ⟨i, hi, rfl⟩ := List.mem_map.mp hz
+      have low := w.walk.low i (List.mem_range.mp hi)
+      have high := w.walk.top i (List.mem_range.mp hi)
+      have lt : vLen + 8 ≤ input := by decide
+      simp only [span, aOwner, aData] at high ⊢
+      omega
+  refine ⟨K.widen ?_, ct.keeps Fm K (fun z hz => ⟨Nat.le_trans
+    (by decide : walkP ≤ vLen + 8) (range z hz).1, (range z hz).2⟩), ?_⟩
+  · intro a ha
+    rcases List.mem_cons.mp ha with rfl | ha
+    · exact ⟨(walkP, input - walkP), List.mem_cons_self, by decide⟩
+    · exact ⟨a, List.mem_cons_of_mem _ ha, Nat.le_refl _, Nat.le_refl _⟩
+  · obtain ⟨x, read, small⟩ := short
+    exact ⟨x, (K.wd Fm (by decide) (fun z hz => .inl (range z hz).1)).trans read, small⟩
 
 theorem between_calls (T : Tidy' S) (F : Flat g) (w : Walked g c A L D l)
     (frame : AccountReturn S) {args : List UInt64}
@@ -691,6 +866,7 @@ theorem trampoline_accepted_claims_first {out : Assembled} (b : Trampoline.build
     len2, r2, t2, key2, read2, bytes2, i2⟩
 
 #assert_std_axioms before_claim checked first_bounds one_row row_loop trailer_frame between_frame
+  publish_keeps publish_all_keeps account_return tooth_return_growth svm_return
   first_return between_calls tooth_oversize_after_claim input_key input_claim restore trampoline_accepted_claims_first
 
 end SolanaLift.Vault.CleanClosedWorld
