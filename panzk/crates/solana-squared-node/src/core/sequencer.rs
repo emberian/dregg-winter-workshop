@@ -439,6 +439,8 @@ struct Lease {
 /// stranger's claims: keys cost nothing, so whoever claims under many of them would otherwise send the honest ones elsewhere. Or it says itself which batches it wants to prove.
 #[derive(Default)]
 struct Lent {
+    /// Set and cleared within one assignment, preserving the planner's task order.
+    wanted: bool,
     own: Option<Lease>,
     /// Those that are at it, the last [`KNOWN`] of them.
     strangers: Vec<Lease>,
@@ -3329,9 +3331,22 @@ impl Sequencer {
             self.provers.insert(id, now);
         }
         let tasks = self.tasks(c)?;
-        self.lent.retain(|t, _| tasks.contains(t));
         let lease = self.leases(c);
-        self.lent.iter_mut().for_each(|(t, l)| l.expire(now, lease(t)));
+        if !self.lent.is_empty() {
+            // Mark through the existing index once, without scanning the task list for each lease.
+            for task in &tasks {
+                if let Some(l) = self.lent.get_mut(task) {
+                    l.wanted = true;
+                }
+            }
+            self.lent.retain(|t, l| {
+                if !std::mem::take(&mut l.wanted) {
+                    return false;
+                }
+                l.expire(now, lease(t));
+                true
+            });
+        }
         let t = {
             let (none, wanted) = (Lent::default(), |t: &&Task| within.is_none_or(|(a, b)| a <= t.first() && t.last() <= b));
             let lent = |t: &Task| self.lent.get(t).unwrap_or(&none);
