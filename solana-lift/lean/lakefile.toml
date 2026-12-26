@@ -7,7 +7,7 @@ defaultTargets = ["SolanaLift", "solana-lift-emit", "solana-lift-replay", "solan
 # its theorems at a pinned commit and joins them to the word circuits of panzk.
 [[lean_lib]]
 name = "SolanaLift"
-globs = ["SolanaLift.+"]
+globs = ["SolanaLift", "SolanaLift.+"]
 
 # Writes artifacts/spl_token_transfer.wprg.
 [[lean_exe]]

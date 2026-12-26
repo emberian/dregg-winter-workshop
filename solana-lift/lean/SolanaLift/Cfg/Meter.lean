@@ -67,6 +67,7 @@ def mayDivide : AluOp → Bool
 def barrier : Insn → Bool
   | .alu64Imm op d _ | .alu64Reg op d _ | .alu32Imm op d _ | .alu32Reg op d _ =>
     mayDivide op || d == 10
+  | .lddw d _ | .endian _ d => d == 10
   | .ldx .. | .stx .. | .stImm .. | .callImm .. | .callReg .. | .exit | .callSyscall .. => true
   | _ => false
 
