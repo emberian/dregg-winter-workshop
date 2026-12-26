@@ -11,7 +11,7 @@
 //!   new verifier may do something else within the floor. It earns nothing;
 //! * [`Move::Improve`]: anybody puts another verifier in force, for a prize, on a proof of `AdmitsVerifier` and one of `ParetoEquiv`;
 //! * [`Move::Defer`]: the same for a committed account, by somebody who does not have its state. The root stays in the layout it is in
-//!   ([`Held::written`]), and the stewards move it when they like;
+//!   ([`Held::written`]). [`PrivateWallet::prepare`] folds the change of layout into the next step;
 //! * [`Move::Fund`]: anybody adds to the bounty;
 //! * [`Move::Deposit`]: anybody pays in. It waits in the inbox until a step takes it.
 //!
@@ -30,7 +30,7 @@
 //! cannot compute the new root. So the new verifier comes in force and the root waits: until the stewards move it, with the verifier of the change of layout
 //! that came with the improvement or another that is shown to carry, steps are taken by the verifier that the root is written for. Every step that the holders
 //! could take they still can, so nothing that the improver keeps to himself holds them (`deferred_way_out`), and a history with deferrals is a history without
-//! them (`run'_run`). A [`Move::Replace`] by the verifier in force is what settles it.
+//! them (`run'_run`). A hidden wallet step settles and executes atomically. Explicit replacement is also possible for legacy roots.
 //!
 //! **What the ledger adds.** Two things that the statements do not have:
 //!
@@ -43,7 +43,8 @@
 //!
 //! **What a committed account does not hide.** What comes in and goes out is public, and so the balance of a port of an asset is. The rest of the state is as
 //! private as the commitment and the proofs of its verifier make it: those of one message that opens the state, like the ones in
-//! [`chain`] and [`tree`], show it to whoever reads the step.
+//! [`chain`] and [`tree`], show it to whoever reads the step. Use [`PrivateWallet`] to hide the opening, migration
+//! and subsequent steps. The wallet retains the nonce off chain. Public port flows and the steward are still public.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -685,7 +686,7 @@ impl Held {
                 let gains = t.assets.iter().zip(amounts).map(|(a, n)| (*a, *n as i128)).collect();
                 After { held: Held { inbox, ..self.clone() }, state: public, gains, needs: vec![] }
             }
-            Move::Step { inn, out, swept, to, stewards, .. } => {
+            Move::Step { inn, out, swept, to, stewards, proof, .. } => {
                 let ports = t.identity.ports.len();
                 if inn.len() != ports || out.len() != ports || swept.len() != t.assets.len() {
                     return Err("not an amount for each port".into());
@@ -698,9 +699,14 @@ impl Held {
                     *waits = waits.checked_sub(*taken).ok_or("a sweep of more than waits")?;
                     gains.push((asset, moved as i128 - amount(&out[i])? as i128));
                 }
-                let (root, state) = landing(t, self.layout(), to)?;
+                let private = self.layout().rounds == 0 && hidden::marked(proof);
+                if private && (t.store != Store::Committed || t.identity != wallet() || !hidden::supported(self) || stewards != &self.stewards) {
+                    return Err("hidden step requires a committed wallet with its existing guard".into());
+                }
+                let (root, state) = landing(t, if private { &self.by } else { self.layout() }, to)?;
                 let needs = place(once(&self.stewards, stewards));
-                After { held: Held { root, inbox, stewards: stewards.clone(), ..self.clone() }, state, gains, needs }
+                let written = if private { None } else { self.written.clone() };
+                After { held: Held { root, inbox, stewards: stewards.clone(), written, ..self.clone() }, state, gains, needs }
             }
             Move::Replace { next, by, to, proof, .. } => {
                 runs(next.has_room(), "the verifier")?;
@@ -735,6 +741,9 @@ impl Held {
                     return Err("an account whose state is there to be moved".into());
                 }
                 self.betters(t, next, by)?;
+                if self.layout() == &chain() && **next == tree() && (**by != chain_to_tree() || *moves != to_tree()) {
+                    return Err("noncanonical wallet migration".into());
+                }
                 runs(moves.has_room(), "the verifier of the change of layout")?;
                 let prize = self.prize(t, next);
                 let written = (**next != *self.layout()).then(|| Box::new(self.layout().clone()));
@@ -764,6 +773,9 @@ impl Held {
     /// Whether the verifier that the root is written for takes the step `m` to `root` in the context `ctx`. Other moves have none to take.
     pub fn takes(&self, m: &Move, root: Cell, ctx: Cell) -> Result<(), String> {
         let Move::Step { inn, out, proof, .. } = m else { return Ok(()) };
+        if self.layout().rounds == 0 && hidden::marked(proof) {
+            return hidden::verify(self, m, root, ctx);
+        }
         let roots = [self.root, root];
         let st = Statement { roots, ctx, inn, out, seed: dig(&ctx, roots, inn.len(), inn, out) };
         taken(self.layout().accepts(&Production, &st, proof), "the verifier in force")
@@ -1306,6 +1318,8 @@ pub fn writable(i: &Impl) -> bool {
 }
 
 mod family;
+mod hidden;
+pub use hidden::{PrivateStep, PrivateWallet};
 mod offers;
 mod probe;
 #[cfg(test)]

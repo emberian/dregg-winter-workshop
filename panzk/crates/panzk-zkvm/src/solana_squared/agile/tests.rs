@@ -863,3 +863,107 @@ fn what_a_backdoor_breaks_is_named() {
     assert_eq!(of("skips-key-guard"), [GUARDS]);
     assert_eq!(of("smuggles-assumption"), [WITHIN]);
 }
+
+/// A funded chain wallet first hides its balance, then a finder changes
+/// the implementation, and a single signed step sweeps and exits.
+#[test]
+fn private_bounty_and_one_hidden_step() {
+    let t = terms_of(Store::Committed, REWARD);
+    let empty = Wallet { balances: [0, 0], key: rich().key };
+    let now = Held { stewards: vec![empty.key], bounty: 1_000_000, ..held(&empty, chain()).0 };
+    let private = PrivateWallet { wallet: empty, nonce: None };
+    let transact = |now: &Held, prepared: PrivateStep, tx| {
+        let (_, st) = leg(&t, now, None, prepared.draft().clone(), tx);
+        let (next, m) = prepared.prove(context(&st.digest()), &owner()).unwrap();
+        let l = AgileLeg { terms: t.clone(), before: now.clone(), state: None, action: m };
+        let l = signed(&l, &st, &[(0, &owner())]);
+        let bytes = l.to_bytes();
+        let parsed = AgileLeg::from_bytes(&bytes).unwrap();
+        assert_eq!(l, parsed);
+        check(&parsed, &st).unwrap();
+        let a = now.after(&t, None, &l.action).unwrap();
+        assert!(a.state.is_none());
+        assert_ne!(a.held.root, held(&next.wallet, a.held.by.clone()).0.root);
+        let nonce = next.nonce.unwrap().to_be_bytes();
+        assert!(!bytes.windows(32).any(|w| w == nonce));
+        eprintln!("private wallet leg {tx}: {} bytes", bytes.len());
+        (a.held, next, l, st)
+    };
+    let plan = private.prepare(&now, [1991, 77], [0; 2], [0; 2]).unwrap();
+    let (rich, private, _, _) = transact(&now, plan, 10);
+    let m = defer(&chain(), &tree()).unwrap();
+    let (l, st) = leg(&t, &rich, None, m.clone(), 11);
+    assert_eq!(check(&l, &st).unwrap_err(), UNCERTIFIED);
+    let a = rich.after(&t, None, &m).unwrap();
+    assert!(a.state.is_none() && a.needs.is_empty());
+    assert!(a.held.bounty < rich.bounty && a.held.root == rich.root);
+    let pending = a.held.after(&t, None, &Move::Deposit { amounts: vec![7, 2] }).unwrap().held;
+    let mut wrong = private.clone();
+    wrong.nonce = None;
+    assert!(wrong.prepare(&pending, [0; 2], [0; 2], [0; 2]).is_err());
+    let plan = private.prepare(&pending, [7, 2], [1998, 79], [7, 2]).unwrap();
+    let (paid, empty, mut l, st) = transact(&pending, plan, 12);
+    assert_eq!((paid.by.clone(), &paid.written, &paid.inbox, empty.wallet.balances), (tree(), &None, &vec![0, 0], [0; 2]));
+    assert_eq!(paid.bounty, pending.bounty);
+    assert_ne!(paid.root, pending.root);
+    let bytes = l.to_bytes();
+    for value in [1991u64, 77] {
+        assert!(!bytes.windows(32).any(|w| w == Cell::from(value).to_be_bytes()));
+    }
+    assert!(pending.takes(&l.action, paid.root, CTX).is_err());
+    let mut unsigned = l.clone();
+    unsigned.action = unsigned.action.signed(vec![]);
+    assert!(check(&unsigned, &st).unwrap_err().contains("steward"));
+    let Move::Step { proof, .. } = &mut l.action else { unreachable!() };
+    proof[1][3].0[0] ^= 1;
+    assert!(check(&l, &st).is_err());
+    let plan = empty.prepare(&paid, [5, 1], [0; 2], [0; 2]).unwrap();
+    let (_, next, _, _) = transact(&paid, plan, 13);
+    assert_eq!(next.wallet.balances, [5, 1]);
+    // Report the test process itself, separate from compilation. Run this
+    // filter alone to exclude the other provers in the library test binary.
+    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+        if let Some(peak) = status.lines().find(|l| l.starts_with("VmHWM:")) {
+            eprintln!("hidden wallet {peak}");
+        }
+    }
+}
+
+/// Check the actual .zolean offer at the ledger boundary too. Generating
+/// uncached admission certificates is a separate, much larger prover job.
+#[test]
+#[ignore = "needs the Agile admission shards or their prover"]
+fn certified_defer_and_private_exit() {
+    let (mut s, o) = certified().expect("Agile export");
+    let first = o.first(rich().key, 9, Store::Committed, REWARD, 1).unwrap();
+    first.check(&mut s).unwrap();
+    let t = first.terms.clone();
+    let initial = first.held().unwrap();
+    let (fund, fs) = leg(&t, &initial, None, Move::Fund { bounty: 1_000_000 }, 14);
+    check(&fund, &fs).unwrap();
+    let funded = initial.after(&t, None, &fund.action).unwrap().held;
+    let start = PrivateWallet { wallet: Wallet { key: rich().key, balances: [0; 2] }, nonce: None };
+    let plan = start.prepare(&funded, [12, 8], [0; 2], [0; 2]).unwrap();
+    let (mut deposit, ds) = leg(&t, &funded, None, plan.draft().clone(), 15);
+    let (opened, m) = plan.prove(context(&ds.digest()), &owner()).unwrap();
+    deposit.action = m;
+    check(&signed(&deposit, &ds, &[(0, &owner())]), &ds).unwrap();
+    let before = funded.after(&t, None, &deposit.action).unwrap().held;
+    let mut offer = defer(&chain(), &tree()).unwrap();
+    let Move::Defer { admits, same, carries, .. } = &mut offer else { unreachable!() };
+    *admits = o.good("tree").unwrap().cert.clone();
+    *same = o.same(&chain(), &tree()).unwrap().1.to_vec();
+    *carries = o.carries(&chain(), &tree()).to_vec();
+    let (l, st) = leg(&t, &before, None, offer, 16);
+    l.check(Some(&mut s), &|d| *d, &st, &st.digest()).unwrap();
+    let pending = before.after(&t, None, &l.action).unwrap().held;
+    assert_eq!(pending.root, before.root);
+    assert!(pending.bounty < before.bounty);
+    let plan = opened.prepare(&pending, [0; 2], [12, 8], [0; 2]).unwrap();
+    let (mut exit, es) = leg(&t, &pending, None, plan.draft().clone(), 17);
+    let (next, m) = plan.prove(context(&es.digest()), &owner()).unwrap();
+    exit.action = m;
+    check(&signed(&exit, &es, &[(0, &owner())]), &es).unwrap();
+    assert_eq!(next.wallet.balances, [0; 2]);
+    assert!(pending.after(&t, None, &exit.action).unwrap().held.written.is_none());
+}
