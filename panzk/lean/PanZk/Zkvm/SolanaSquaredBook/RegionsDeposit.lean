@@ -241,8 +241,8 @@ theorem bounce_region (hs : IsComp H Q sponge) :
 theorem arrive_region (hs : IsComp H Q sponge) :
     RegionSatisfiesContract solanaSquaredStepBook sponge (stepContracts H Q) arriveSrc := arrive_paid hs none
 
-theorem tokens_region (hs : IsComp H Q sponge) :
-    RegionSatisfiesContract solanaSquaredStepBook sponge (stepContracts H Q) tokensSrc := by
+theorem tokens_paid (hs : IsComp H Q sponge) (budget : Option Nat) :
+    PaysRow H Q sponge budget tokensSrc := by
   refine item_region _ _ (by decide) fun mem V es => ?_
   unfold tokensProg
   (try dsimp only)
@@ -280,6 +280,9 @@ theorem tokens_region (hs : IsComp H Q sponge) :
   · simp only [CW.cx, h34]
   · simp only [CW.ac, h35, h36, h38.1]; rfl
 
-#assert_std_axioms credit_region call_region refund_region bounce_region arrive_region tokens_region
+theorem tokens_region (hs : IsComp H Q sponge) :
+    RegionSatisfiesContract solanaSquaredStepBook sponge (stepContracts H Q) tokensSrc := tokens_paid hs none
+
+#assert_std_axioms credit_region call_region refund_region bounce_region arrive_region tokens_paid tokens_region
 
 end PanZk.Zkvm.SolanaSquared.Book
