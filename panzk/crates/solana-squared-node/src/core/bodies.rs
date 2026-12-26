@@ -30,8 +30,8 @@ impl Body {
     pub fn to_wire(&self) -> BodyWire {
         BodyWire {
             batch_wire_hex: hex::encode(encode_blind_batch(&self.blind)),
-            availability_wire_hex: hex::encode(encode_availability(&self.availability)),
-            public_hex: hex::encode(&self.public),
+            availability_wire_hex: encode_availability(&self.availability).into(),
+            public_hex: self.public.clone().into(),
             shows: self.shows.clone(),
         }
     }
@@ -39,15 +39,16 @@ impl Body {
     pub fn from_wire(w: &BodyWire) -> Result<Self, String> {
         Ok(Body {
             blind: decode_blind_batch(&unhex("a batch", &w.batch_wire_hex)?).ok_or("not a batch")?,
-            availability: decode_availability(&unhex("an opening", &w.availability_wire_hex)?).ok_or("not an opening")?,
-            public: unhex("a public part", &w.public_hex)?,
+            availability: decode_availability(w.availability_wire_hex.as_slice()).ok_or("not an opening")?,
+            public: w.public_hex.as_slice().to_vec(),
             shows: w.shows.clone(),
         })
     }
 
     pub(super) fn from_owned_wire(mut w: BodyWire) -> Result<Self, String> {
+        let public = std::mem::take(&mut w.public_hex).into_vec();
         let shows = std::mem::take(&mut w.shows);
-        Ok(Body { shows, ..Self::from_wire(&w)? })
+        Ok(Body { public, shows, ..Self::from_wire(&w)? })
     }
 
     fn to_bytes(&self) -> Vec<u8> {

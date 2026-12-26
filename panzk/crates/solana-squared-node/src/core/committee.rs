@@ -42,7 +42,7 @@ use crate::terms::{KeyJob, MadeKeys, secret_file};
 use crate::slots;
 use crate::tickets::{self, Keys, SlabJob, SlabKeys, ticket_of};
 use crate::wire::{
-    MempoolAction, Sequencing, decode_availability, decode_blind_batch, decode_blind_cert, decode_settled_step_batch, decode_ticket_key, decode_ticket_release, encode_blind_cert, encode_registration, encode_ticket_key,
+    MempoolAction, PayloadBytes, Sequencing, decode_availability, decode_blind_batch, decode_blind_cert, decode_settled_step_batch, decode_ticket_key, decode_ticket_release, encode_blind_cert, encode_registration, encode_ticket_key,
     encode_ticket_release, encode_vote,
 };
 
@@ -779,7 +779,7 @@ impl Seat {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn propose(&mut self, c: &mut Common, wal: &mut Wal, from: PeerId, lane: &str, batch: &str, a: &str, polka: Option<&str>, public: Option<&str>) -> Result<Effects, String> {
+    fn propose(&mut self, c: &mut Common, wal: &mut Wal, from: PeerId, lane: &str, batch: &str, a: &str, polka: Option<&str>, public: Option<&PayloadBytes>) -> Result<Effects, String> {
         if c.chain.is_some() {
             return Err("a batch without its block".into());
         }
@@ -810,11 +810,11 @@ impl Seat {
         let a = decode_availability(&unhex("an opening", a)?).ok_or("not an opening")?;
         batch.check(&c.com, &was.root, was.pair, &was.holders, &a).map_err(why)?;
         // Nobody votes for what it has not read: once a batch is locked, all that it holds is opened.
-        let public = unhex("a public part", public.ok_or("a batch without its public part")?)?;
-        if PublicPart::digest(&public) != batch.public {
+        let public = public.ok_or("a batch without its public part")?.as_slice();
+        if PublicPart::digest(public) != batch.public {
             return Err("not the public part that the batch names".into());
         }
-        self.may_take(c, lane.seq, &public)?;
+        self.may_take(c, lane.seq, public)?;
         let polka = polka.map(|p| decode_blind_cert(&unhex("a certificate", p)?).ok_or("not a certificate".to_string())).transpose()?;
         let member = own(&mut self.members, c.com.roster.epoch)?;
         let old = member.stand(lane.seq);
@@ -893,7 +893,7 @@ impl Seat {
         }
     }
 
-    fn release(&mut self, c: &mut Common, wal: &mut Wal, from: PeerId, batch: &str, lock: &str, public: Option<&str>) -> Result<Effects, String> {
+    fn release(&mut self, c: &mut Common, wal: &mut Wal, from: PeerId, batch: &str, lock: &str, public: Option<&PayloadBytes>) -> Result<Effects, String> {
         let batch = decode_blind_batch(&unhex("a batch", batch)?).ok_or("not a batch")?;
         let lock = decode_blind_cert(&unhex("a certificate", lock)?).ok_or("not a certificate")?;
         let seq = batch.lane.seq;
@@ -908,7 +908,7 @@ impl Seat {
         // The log has that this batch is locked. Its orders' sum and its envelopes open by that, and what keeps this member from giving its part keeps nobody from the keys of the blind orders.
         let (mut out, mut gave) = (vec![], Gave::default());
         if let Some(public) = public {
-            let lacks = match unhex("a public part", public).and_then(|p| self.open_locked(c, wal, &batch, &lock, &p)) {
+            let lacks = match self.open_locked(c, wal, &batch, &lock, public.as_slice()) {
                 Ok((g, lacks)) => {
                     gave = g;
                     lacks
@@ -1092,14 +1092,14 @@ impl Seat {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn certify(&mut self, c: &mut Common, wal: &mut Wal, from: PeerId, seq: u64, inbox: u64, pre_state: &str, settled: &str, how: &Sequencing) -> Result<Effects, String> {
+    fn certify(&mut self, c: &mut Common, wal: &mut Wal, from: PeerId, seq: u64, inbox: u64, pre_state: &str, settled: &[u8], how: &Sequencing) -> Result<Effects, String> {
         if !c.numbered(seq) {
             return Err(format!("number {seq} is not of epoch {}", c.com.roster.epoch));
         }
         if self.is_over(seq) {
             return Err(format!("L1 has settled number {seq}"));
         }
-        let settled = decode_settled_step_batch(&unhex("a batch", settled)?).ok_or("not a proved batch")?;
+        let settled = decode_settled_step_batch(settled).ok_or("not a proved batch")?;
         let header: [u8; HEADER_BYTES] = settled.header.to_bytes();
         if let Some((was, ..)) = self.said.committee_header_sigs.get(&seq) {
             if *was != header {
@@ -1133,8 +1133,8 @@ impl Seat {
             let ask = |(f, k): &crate::book::Admission| WireMsg::FetchAdmission { floor_hex: hex::encode(f), circuit_hex: hex::encode(k) };
             return Ok(lacks.iter().map(ask).flat_map(|m| [send(from, m.clone()), super::to_all(super::BroadcastTarget::AllCommittee, m)]).collect());
         }
-        let public = unhex("a public part", &how.public_hex)?;
-        let digest = PublicPart::locked(&public)?;
+        let public = how.public_hex.as_slice();
+        let digest = PublicPart::locked(public)?;
         let named = match &c.chain {
             Some(k) => k.block(seq).is_some_and(|b| b.public == digest && b.names(&batch)),
             None => digest == batch.public,
@@ -1353,12 +1353,12 @@ impl Seat {
                 Ok(vec![send(from, WireMsg::TicketKeyReply { member: self.index, key_wire_hex: hex::encode(encode_ticket_key(&key)?) })])
             }
             WireMsg::ProposeBlind { lane_hex, batch_wire_hex, availability_wire_hex, valid_polka_hex, public_hex } => {
-                self.propose(c, wal, from, &lane_hex, &batch_wire_hex, &availability_wire_hex, valid_polka_hex.as_deref(), public_hex.as_deref())
+                self.propose(c, wal, from, &lane_hex, &batch_wire_hex, &availability_wire_hex, valid_polka_hex.as_deref(), public_hex.as_ref())
             }
             WireMsg::PolkaReached { polka_cert_hex } => self.polka(c, wal, from, &polka_cert_hex),
-            WireMsg::RequestTicketRelease { batch_wire_hex, lock_cert_hex, public_hex } => self.release(c, wal, from, &batch_wire_hex, &lock_cert_hex, public_hex.as_deref()),
+            WireMsg::RequestTicketRelease { batch_wire_hex, lock_cert_hex, public_hex } => self.release(c, wal, from, &batch_wire_hex, &lock_cert_hex, public_hex.as_ref()),
             WireMsg::CertifySettledBatch { at_seq, inbox, pre_state_hex, settled_wire_hex, sequencing, .. } => {
-                self.certify(c, wal, from, at_seq, inbox, &pre_state_hex, &settled_wire_hex, &sequencing)
+                self.certify(c, wal, from, at_seq, inbox, &pre_state_hex, settled_wire_hex.as_slice(), &sequencing)
             }
             WireMsg::PublishDaStrip { .. } => self.strip(c, from, &msg),
             WireMsg::SampleDa { seq, include_full_data } => Ok(super::sample(c, from, seq, include_full_data)),
@@ -1460,7 +1460,7 @@ mod tests {
                 batch_wire_hex: hex::encode(crate::wire::encode_blind_batch(&b)),
                 availability_wire_hex: hex::encode(crate::wire::encode_availability(&a)),
                 valid_polka_hex: None,
-                public_hex: Some(hex::encode(&public)),
+                public_hex: Some(public.to_vec().into()),
             };
             node.handle(NodeIn::Net { from, msg }).unwrap_err()
         };
@@ -1563,7 +1563,7 @@ mod tests {
                 batch_wire_hex: hex::encode(crate::wire::encode_blind_batch(&b)),
                 availability_wire_hex: hex::encode(crate::wire::encode_availability(&a)),
                 valid_polka_hex: None,
-                public_hex: Some(hex::encode(public)),
+                public_hex: Some(public.to_vec().into()),
             }
         };
         let (theirs, ours) = (propose(&node, 3, 9), propose(&node, 0, 7));

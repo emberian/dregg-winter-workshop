@@ -181,7 +181,7 @@ impl Audit {
         match msg {
             WireMsg::CastVote { vote_wire_hex } => self.votes.push(decode_vote(&raw(vote_wire_hex)).unwrap()),
             WireMsg::ProposeBlind { lane_hex, batch_wire_hex, public_hex, .. } if from == SEQ => {
-                self.words.extend(public_hex.iter().map(|p| String::from_utf8(raw(p)).unwrap()));
+                self.words.extend(public_hex.iter().map(|p| String::from_utf8(p.as_slice().to_vec()).unwrap()));
                 let (lane, b) = (raw(lane_hex), decode_blind_batch(&raw(batch_wire_hex)).unwrap());
                 let was = self.proposals.insert((b.lane.seq, lane[48]), b.clone());
                 assert!(was.is_none_or(|w| w.root() == b.root()), "one round, two proposals");
@@ -213,8 +213,9 @@ impl Audit {
             WireMsg::CertifySettledBatch { at_seq, sequencing, .. } => {
                 // One that was opened again may have been opened with other members' shares: it is the same batch by its public part as it was locked.
                 let locked = |p: &str| solana_squared_node::book::PublicPart::locked(&raw(p)).unwrap();
-                let was = self.publics.insert(*at_seq, sequencing.public_hex.clone());
-                assert!(was.is_none_or(|w| locked(&w) == locked(&sequencing.public_hex)), "two batches {at_seq}");
+                let public = hex::encode(sequencing.public_hex.as_slice());
+                let was = self.publics.insert(*at_seq, public.clone());
+                assert!(was.is_none_or(|w| locked(&w) == locked(&public)), "two batches {at_seq}");
             }
             _ => {}
         }

@@ -68,6 +68,9 @@ use crate::credentials::admitted;
 use crate::wire::{DoorsQuery, MempoolAction, PeerId, ProverJob, ProverOutput, RpcRequest, RpcResponse, ShieldedRecordWire, WireMsg, WsEvent};
 use oblivious_naming::DirectoryRoot;
 
+#[path = "peer_frame.rs"]
+mod frame;
+
 /// The largest request body: a `.zolean` certificate or a batch's proofs, in hex.
 pub const MAX_BODY: usize = 16 << 20;
 /// The largest message of a peer: a batch for its members has the actions as they were sent and the proofs made of them, in hex.
@@ -144,9 +147,10 @@ struct Effects {
     pending: HashMap<u64, oneshot::Sender<RpcResponse>>,
 }
 
-/// A message to one peer or to several, which share it. The first that sends it writes it, and from then on only what was written is kept.
+/// A message to one peer or to several, which share it. The first that sends it writes it, and from then on only what was written is kept. One
+/// with orders by reference ([`frame`]) keeps its source as well, for a peer that lacks some of them.
 struct Said {
-    /// [`is_bulk`].
+    /// Whether it goes by the queue of [`is_bulk`].
     bulk: bool,
     body: Mutex<Body>,
 }
@@ -154,6 +158,10 @@ struct Said {
 enum Body {
     Msg(WireMsg),
     Written(Result<Bytes, String>),
+    // Keep the cheap shared payload handles until the last recipient has
+    // either acknowledged its references or fetched what was missing.
+    Framed(WireMsg, Bytes),
+    Fetch(Bytes),
 }
 
 impl Said {
@@ -166,10 +174,39 @@ impl Said {
         let mut b = self.body.lock().unwrap_or_else(|e| e.into_inner());
         let written = match &*b {
             Body::Written(w) => return w.clone(),
-            Body::Msg(msg) => serde_json::to_vec(&peers::Out { from, msg }).map(Bytes::from).map_err(|e| e.to_string()),
+            Body::Framed(_, bytes) | Body::Fetch(bytes) => return Ok(bytes.clone()),
+            Body::Msg(msg @ (WireMsg::FetchBody { .. } | WireMsg::SampleDa { .. })) => {
+                let bytes = Self::json(from, msg)?;
+                *b = Body::Fetch(bytes.clone());
+                return Ok(bytes);
+            }
+            Body::Msg(msg) if frame::hot(msg) => {
+                let bytes = frame::encode(Some(from), vec![msg.clone()], frame::Include::References)?;
+                let Body::Msg(msg) = std::mem::replace(&mut *b, Body::Written(Ok(Bytes::new()))) else { unreachable!() };
+                *b = Body::Framed(msg, bytes.clone());
+                return Ok(bytes);
+            }
+            Body::Msg(msg) => Self::json(from, msg),
         };
         *b = Body::Written(written.clone());
         written
+    }
+
+    fn json(from: PeerId, msg: &WireMsg) -> Result<Bytes, String> {
+        let b = serde_json::to_vec(&peers::Out { from, msg }).map_err(|e| e.to_string())?;
+        if b.len() > MAX_PEER_BODY {
+            return Err("legacy peer message too large".into());
+        }
+        Ok(b.into())
+    }
+
+    fn retry(&self, from: PeerId, include: Option<frame::Include<'_>>) -> Result<Bytes, String> {
+        let b = self.body.lock().unwrap_or_else(|e| e.into_inner());
+        let Body::Framed(msg, _) = &*b else { return Err("no retry for this message".into()) };
+        match include {
+            Some(how) => frame::encode(Some(from), vec![msg.clone()], how),
+            None => Self::json(from, msg),
+        }
     }
 }
 
@@ -279,7 +316,11 @@ impl Effects {
                 NodeEffect::Send { msg, .. } if crate::liar::keeps(crate::liar::of_this_process(), &msg) => {}
                 NodeEffect::Send { to, msg } => {
                     let of = part_of(&msg);
-                    if Some(to) == asker { answers.push(msg) } else { self.send(to, msg) }
+                    if Some(to) == asker {
+                        answers.push(msg)
+                    } else {
+                        self.send(to, msg)
+                    }
                     // Said once it is out: what this node did of a batch is then to be read in its log, whatever becomes of it.
                     if let Some(line) = of {
                         eprintln!("[{}] {line}", self.role.as_str());
@@ -408,12 +449,30 @@ fn core_loop(
                 peer(core, fx, NodeIn::Net { from, msg }, from, reply);
                 publish_studio(core);
             }
-            CoreCmd::Rpc { req, reply } => {
+            CoreCmd::Rpc { mut req, reply } => {
+                // Producers already gossip the whole order to each other.
+                // Warm seats once on submission, without the keeper capability.
+                let prime = match &mut req {
+                    RpcRequest::SubmitAction { action } if matches!(fx.me, PeerId::Producer(_) | PeerId::Sequencer) => frame::public_order(action),
+                    _ => None,
+                };
                 next_id += 1;
                 fx.pending.retain(|_, r| !r.is_closed());
                 fx.pending.insert(next_id, reply);
                 match core.handle(NodeIn::ClientRpc { req_id: next_id, req }) {
-                    Ok(effects) => drop(fx.run(effects, None, None)),
+                    Ok(effects) => {
+                        if let Some(order) = prime
+                            && !effects.iter().any(|e| matches!(e, NodeEffect::RpcReply { req_id, resp: RpcResponse::Err(_) } if *req_id == next_id))
+                            && let Ok(bytes) = frame::prime(fx.me, &order)
+                        {
+                            fx.seats.opens.orders.lock().unwrap_or_else(|e| e.into_inner()).keep(order);
+                            let msg = Arc::new(Said { bulk: true, body: Mutex::new(Body::Written(Ok(bytes))) });
+                            for i in &fx.committee {
+                                fx.queue(PeerId::Committee(*i), msg.clone());
+                            }
+                        }
+                        drop(fx.run(effects, None, None));
+                    }
                     Err(e) => {
                         if let Some(reply) = fx.pending.remove(&next_id) {
                             let _ = reply.send(RpcResponse::Err(e));
@@ -675,6 +734,7 @@ async fn read_limited(mut r: reqwest::Response) -> Result<Vec<u8>, String> {
 /// What a node opens the ways to its peers with.
 #[derive(Clone)]
 struct Opens {
+    orders: Arc<Mutex<frame::Cache>>,
     me: PeerId,
     vault: [u8; 32],
     /// What the processes of one operator know each other by, and the key of this node's own part in the network, by which everybody else knows it.
@@ -732,7 +792,7 @@ impl Outbox {
                     continue;
                 }
             };
-            let sent = self.post(&body).await;
+            let sent = self.deliver(&msg, body.clone()).await;
             let head = String::from_utf8_lossy(&body[..body.len().min(200)]);
             let kind = head.split_once("\"type\":\"").and_then(|h| h.1.split('"').next()).unwrap_or("a message");
             last = Some((body.len(), kind.into(), begun.elapsed()));
@@ -749,11 +809,55 @@ impl Outbox {
         }
     }
 
-    async fn post(&self, body: &Bytes) -> Result<Vec<WireMsg>, String> {
+    async fn deliver(&self, msg: &Said, mut body: Bytes) -> Result<Vec<WireMsg>, String> {
+        let mut retries = 0;
+        let mut full = false;
+        loop {
+            let (status, bytes) = self.post(&body, full).await?;
+            if status.is_success() {
+                if bytes.starts_with(frame::MAGIC) {
+                    let answer = frame::decode(&bytes, None, &mut self.by.orders.lock().unwrap_or_else(|e| e.into_inner()));
+                    match answer {
+                        Some(frame::Read::Answer(answer)) => return Ok(answer),
+                        Some(frame::Read::Missing(_)) if !full && matches!(&*msg.body.lock().unwrap_or_else(|e| e.into_inner()), Body::Fetch(_)) => {
+                            // Repeat only read-only requests. The response
+                            // to the second fetch must stand on its own.
+                            full = true;
+                            continue;
+                        }
+                        _ => return Err("malformed peer answer".into()),
+                    }
+                }
+                return serde_json::from_slice::<Success<Vec<WireMsg>>>(&bytes).map(|a| a.ok).map_err(|e| format!("its answer: {e}"));
+            }
+            if status == StatusCode::UNSUPPORTED_MEDIA_TYPE && body.starts_with(frame::MAGIC) {
+                // Older peers still take the original JSON envelope.
+                body = msg.retry(self.by.me, None)?;
+                continue;
+            }
+            if status == StatusCode::PRECONDITION_REQUIRED && body.starts_with(frame::MAGIC) && retries < 2 {
+                // One selective repair. If eviction raced it, send the
+                // self-contained message once. Each POST is signed anew.
+                if bytes.is_empty() || bytes.len() > 4096 * 32 || bytes.len() % 32 != 0 {
+                    return Err("malformed order request".into());
+                }
+                let ids = bytes.as_chunks::<32>().0.iter().copied().collect();
+                let include = if retries == 0 { frame::Include::Missing(&ids) } else { frame::Include::All };
+                body = msg.retry(self.by.me, Some(include))?;
+                retries += 1;
+                continue;
+            }
+            return Err(format!("{status}: {}", String::from_utf8_lossy(&bytes[..bytes.len().min(300)])));
+        }
+    }
+
+    async fn post(&self, body: &Bytes, full: bool) -> Result<(StatusCode, Vec<u8>), String> {
         let mut wait = Duration::from_millis(50);
         let mut tried = 0;
         let r = loop {
-            let mut req = self.by.http.post(&self.way.url).header(header::CONTENT_TYPE, "application/json").body(body.clone());
+            let mut req = self.by.http.post(&self.way.url)
+                .header(header::CONTENT_TYPE, if body.starts_with(frame::MAGIC) { frame::MIME } else { "application/json" })
+                .header(header::ACCEPT, if full { frame::FULL } else { frame::MIME }).body(body.clone());
             // The token goes to nobody else's process; when no shared bearer token is configured, seats sign `/peer` with Ed25519 `peers::sign`.
             if let Some(t) = self.by.token.as_ref().filter(|_| self.way.own) {
                 req = req.bearer_auth(t);
@@ -773,10 +877,7 @@ impl Outbox {
         };
         let status = r.status();
         let bytes = read_limited(r).await?;
-        if !status.is_success() {
-            return Err(format!("{status}: {}", String::from_utf8_lossy(&bytes[..bytes.len().min(300)])));
-        }
-        serde_json::from_slice::<Success<Vec<WireMsg>>>(&bytes).map(|a| a.ok).map_err(|e| format!("its answer: {e}"))
+        Ok((status, bytes))
     }
 }
 
@@ -1055,6 +1156,7 @@ pub(crate) struct Server {
     /// The signed messages it took.
     heard: Mutex<peers::Heard>,
     door: MemberDoor,
+    orders: Arc<Mutex<frame::Cache>>,
     provers: Outsiders,
     profile: String,
     /// Who takes what a gateway passes on: the first that answers.
@@ -1082,6 +1184,12 @@ pub(crate) struct Server {
     credentials: Option<Arc<crate::credentials::Desk>>,
     solana: Arc<L1Desk>,
     relay: crate::front::RelayLimits,
+}
+
+fn binary_reply(status: StatusCode, body: Bytes) -> Reply {
+    let mut response = reply_bytes(status, body, false);
+    response.headers_mut().insert(header::CONTENT_TYPE, header::HeaderValue::from_static(frame::MIME));
+    response
 }
 
 pub(crate) fn reply_bytes(status: StatusCode, body: Bytes, any_origin: bool) -> Reply {
@@ -1276,9 +1384,52 @@ impl Server {
     async fn peer(&self, by: Speaker, headers: &HeaderMap, body: &[u8]) -> Reply {
         // A web page can send this type only where the answer to a preflight allows it, and here it does not.
         let json_type = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|v| v.starts_with("application/json"));
-        if !json_type {
-            return reply(StatusCode::UNSUPPORTED_MEDIA_TYPE, json!({ "error": "a peer sends application/json" }).to_string().into_bytes(), false);
+        let framed = body.starts_with(frame::MAGIC);
+        if !json_type && !(framed && headers.get(header::CONTENT_TYPE).is_some_and(|v| v == frame::MIME)) {
+            return reply(StatusCode::UNSUPPORTED_MEDIA_TYPE, json!({ "error": "unsupported peer message type" }).to_string().into_bytes(), false);
         }
+        let (from, mut msg) = if framed {
+            let Some(sender) = frame::sender(body) else { return refuse(StatusCode::BAD_REQUEST, "missing peer") };
+            match by {
+                Speaker::Own => {}
+                Speaker::Signed(s) if s.from == sender && s.sent(body) => {
+                    if let Err(why) = self.heard.lock().unwrap_or_else(|e| e.into_inner()).take(&s) {
+                        return refuse(StatusCode::CONFLICT, &why);
+                    }
+                }
+                _ => return refuse(StatusCode::UNAUTHORIZED, "a frame needs its peer's word"),
+            }
+            let decoded = frame::decode(body, Some(sender), &mut self.orders.lock().unwrap_or_else(|e| e.into_inner()));
+            match decoded {
+                Some(frame::Read::Primed) => return success(Vec::<WireMsg>::new(), false),
+                Some(frame::Read::Missing(ids)) => {
+                    let bytes = ids.into_iter().flatten().collect();
+                    return binary_reply(StatusCode::PRECONDITION_REQUIRED, bytes);
+                }
+                Some(frame::Read::Message(p, msg)) => (p, msg),
+                _ => return refuse(StatusCode::BAD_REQUEST, "invalid peer frame"),
+            }
+        } else {
+            match self.legacy_peer(by, body) { Ok(pair) => pair, Err(r) => return r }
+        };
+        if let WireMsg::GossipAction { action } = &mut msg
+            && matches!(from, PeerId::Producer(_))
+            && let Some(order) = frame::public_order(action)
+        {
+            self.orders.lock().unwrap_or_else(|e| e.into_inner()).keep(order);
+        }
+        let accepts = headers.get(header::ACCEPT);
+        let compact = if accepts.is_some_and(|v| v == frame::MIME) && matches!(msg, WireMsg::FetchBody { .. } | WireMsg::SampleDa { .. }) {
+            Some(frame::Include::References)
+        } else if framed || accepts.is_some_and(|v| v == frame::MIME || v == frame::FULL) {
+            Some(frame::Include::All)
+        } else {
+            None
+        };
+        self.dispatch_peer(from, msg, compact).await
+    }
+
+    fn legacy_peer(&self, by: Speaker, body: &[u8]) -> Result<(PeerId, WireMsg), Reply> {
         let read = parse::<PeerBody>(body).map(|b| match b {
             PeerBody::Envelope(PeerEnvelope { from, msg }) | PeerBody::Pair(from, msg) => (from, msg),
         });
@@ -1287,28 +1438,36 @@ impl Server {
             _ => Err(e),
         }) {
             Ok(x) => x,
-            Err(e) => return reply(StatusCode::BAD_REQUEST, json!({ "error": e }).to_string().into_bytes(), false),
+            Err(e) => return Err(reply(StatusCode::BAD_REQUEST, json!({ "error": e }).to_string().into_bytes(), false)),
         };
         let no = |why: &str| reply(StatusCode::UNAUTHORIZED, json!({ "error": why }).to_string().into_bytes(), false);
         let from = match by {
             Speaker::Own => from,
-            Speaker::Signed(s) if !s.sent(body) => return no("another body than the one that is signed"),
+            Speaker::Signed(s) if !s.sent(body) => return Err(no("another body than the one that is signed")),
             Speaker::Signed(s) if s.from == from => match self.heard.lock().unwrap_or_else(|e| e.into_inner()).take(&s) {
                 Ok(()) => from,
                 // Who brings another's message once more has a stranger's word: what everybody may ask is answered as to anybody, and nothing else is done or told again.
                 Err(_) if peers::is_open(&msg) => PeerId::LightClient(u32::MAX),
-                Err(why) => return reply(StatusCode::CONFLICT, json!({ "error": why }).to_string().into_bytes(), false),
+                Err(why) => return Err(reply(StatusCode::CONFLICT, json!({ "error": why }).to_string().into_bytes(), false)),
             },
-            Speaker::Signed(_) => return no("signed for another peer than it says it is of"),
+            Speaker::Signed(_) => return Err(no("signed for another peer than it says it is of")),
             // Nobody's place in the network: the answer goes back by this connection and no other.
             Speaker::Nobody if peers::is_open(&msg) => PeerId::LightClient(u32::MAX),
-            Speaker::Nobody => return no("this node is told such things by the members and the sequencer, who sign them"),
+            Speaker::Nobody => return Err(no("this node is told such things by the members and the sequencer, who sign them")),
         };
+        Ok((from, msg))
+    }
+
+    async fn dispatch_peer(&self, from: PeerId, msg: WireMsg, compact: Option<frame::Include<'static>>) -> Reply {
         let (tx, got) = oneshot::channel();
         if self.core.send(CoreCmd::Peer { from, msg, reply: PeerReply { tx, prover: None } }).await.is_err() {
             return reply(StatusCode::SERVICE_UNAVAILABLE, json!({ "error": "the node is stopping" }).to_string().into_bytes(), false);
         }
         match got.await {
+            Ok(Ok(answers)) if compact.is_some() && answers.iter().any(frame::hot) => match frame::encode(None, answers, compact.expect("binary reply")) {
+                Ok(b) => binary_reply(StatusCode::OK, b),
+                Err(e) => refuse(StatusCode::INTERNAL_SERVER_ERROR, &e),
+            },
             Ok(Ok(answers)) => success(answers, false),
             Ok(Err(why)) => reply(StatusCode::BAD_REQUEST, json!({ "error": why }).to_string().into_bytes(), false),
             Err(_) => reply(StatusCode::SERVICE_UNAVAILABLE, json!({ "error": "the node is stopping" }).to_string().into_bytes(), false),
@@ -2386,7 +2545,8 @@ async fn start_daemon(
     let mut tasks = JoinSet::new();
     // The key by which others know this node: the operator's, or its seat's.
     let own_key = cfg.secret_key_file.as_ref().filter(|_| matches!(role, RoleKind::Sequencer | RoleKind::Committee)).map(crate::config::load_ed25519_signing_key).transpose()?;
-    let opens = Opens { me, vault: manifest.vault_address()?, token: cfg.auth_token.clone(), key: own_key.map(Arc::new), http: http.clone(), core: core_tx.clone(), stop: stopping.clone() };
+    let orders = Arc::<Mutex<frame::Cache>>::default();
+    let opens = Opens { orders: orders.clone(), me, vault: manifest.vault_address()?, token: cfg.auth_token.clone(), key: own_key.map(Arc::new), http: http.clone(), core: core_tx.clone(), stop: stopping.clone() };
     for (to, way) in addresses(&manifest, cfg.outside).into_iter().filter(|(p, _)| *p != me) {
         let tx = opens.outbox(&tokio::runtime::Handle::current(), to, way);
         queues.lock().expect("no holder panics").insert(to, tx);
@@ -2526,7 +2686,7 @@ async fn start_daemon(
     let proofs = Arc::new(Proofs::new(cfg.wal_dir.join("pieces")));
     let issuer = credentials.clone();
     let shown = serde_json::to_vec(&Success { ok: manifest.for_strangers() }).map_err(|e| e.to_string())?;
-    let server = Arc::new(Server { heard, door: MemberDoor::default(), role, me, vault: manifest.vault_address()?, token: cfg.auth_token, outside: cfg.outside, known, provers, profile: manifest.profile.clone(), sequencers, manifest: shown, layers: manifest.layers_url.clone(), explorer: manifest.explorer_url.clone(), http, core: core_tx.clone(), ws, l1: l1_watch, alarms, earned, stop: stopping.clone(), names: Arc::default(), local_names, private_from: cfg.private_names_from, proofs, studio, credentials, relay: Default::default(), solana: Arc::new(L1Desk::new(manifest.clone(), witness)) });
+    let server = Arc::new(Server { heard, orders, door: MemberDoor::default(), role, me, vault: manifest.vault_address()?, token: cfg.auth_token, outside: cfg.outside, known, provers, profile: manifest.profile.clone(), sequencers, manifest: shown, layers: manifest.layers_url.clone(), explorer: manifest.explorer_url.clone(), http, core: core_tx.clone(), ws, l1: l1_watch, alarms, earned, stop: stopping.clone(), names: Arc::default(), local_names, private_from: cfg.private_names_from, proofs, studio, credentials, relay: Default::default(), solana: Arc::new(L1Desk::new(manifest.clone(), witness)) });
     if let Some((listener, key)) = onion {
         tasks.spawn(crate::onion::serve(listener, key, server.clone(), stopping.clone()));
     }
@@ -2638,6 +2798,69 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn peer_flow_miss_is_repaired_before_dispatch_and_legacy_peer_gets_json() {
+        use std::io::{BufRead as _, Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/peer", listener.local_addr().unwrap());
+        let original = br#"{"kind":"flow_curve_order","spend_wire_hex":"0123"}"#.to_vec();
+        let msg = Said::new(WireMsg::RequestTicketRelease { batch_wire_hex: "01".into(), lock_cert_hex: "02".into(), public_hex: Some(original.clone().into()) });
+        let from = PeerId::Sequencer;
+        let wire = msg.body(from).unwrap();
+        assert_eq!(wire.as_ptr(), msg.body(from).unwrap().as_ptr());
+        let other = std::thread::spawn(move || {
+            let mut cache = frame::Cache::default();
+            for i in 0..4 {
+                let (conn, _) = listener.accept().unwrap();
+                let mut r = std::io::BufReader::new(conn);
+                let mut len = 0;
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(r.read_line(&mut line).unwrap(), 0);
+                    if line == "\r\n" { break }
+                    if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = n.trim().parse().unwrap();
+                    }
+                }
+                let mut b = vec![0; len];
+                r.read_exact(&mut b).unwrap();
+                let (status, reply) = match i {
+                    0 => {
+                        let Some(frame::Read::Missing(ids)) = frame::decode(&b, Some(from), &mut cache) else { panic!("expected a miss") };
+                        ("428 Precondition Required", ids.into_iter().flatten().collect::<Vec<u8>>())
+                    }
+                    1 => {
+                        let Some(frame::Read::Message(_, WireMsg::RequestTicketRelease { public_hex: Some(public), .. })) = frame::decode(&b, Some(from), &mut cache) else { panic!("expected the repaired message") };
+                        assert_eq!(public.as_slice(), original);
+                        ("200 OK", br#"{"ok":[]}"#.to_vec())
+                    }
+                    2 => ("415 Unsupported Media Type", vec![]),
+                    _ => {
+                        let PeerEnvelope { msg: WireMsg::RequestTicketRelease { public_hex: Some(public), .. }, .. } = serde_json::from_slice(&b).unwrap() else { panic!("expected JSON") };
+                        assert_eq!(public.as_slice(), original);
+                        ("200 OK", br#"{"ok":[]}"#.to_vec())
+                    }
+                };
+                write!(r.get_mut(), "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", reply.len()).unwrap();
+                r.get_mut().write_all(&reply).unwrap();
+            }
+        });
+        let (core, _rx) = mpsc::channel(1);
+        let (_stop, stop) = watch::channel(false);
+        let by = Opens { orders: Arc::default(), me: from, vault: [0; 32], token: None, key: None, http: reqwest::Client::new(), core, stop };
+        let to = PeerId::Committee(1);
+        let out = Outbox { by, to, way: Way { url, is: to, own: true } };
+        for _ in 0..2 {
+            assert!(out.deliver(&msg, wire.clone()).await.unwrap().is_empty());
+        }
+        other.join().unwrap();
+    }
+
+    #[test]
+    fn peer_flow_burst_is_bounded_and_recovers_missing_orders() {
+        frame::burst();
+    }
+
     #[test]
     fn seats_on_one_host_have_independent_room() {
         let door = MemberDoor::default();
@@ -2723,7 +2946,7 @@ mod tests {
         });
         let (core, _cmds) = mpsc::channel(1);
         let (stops, stop) = watch::channel(false);
-        let opens = Opens { me: PeerId::Sequencer, vault: [0; 32], token: None, key: None, http: reqwest::Client::new(), core, stop };
+        let opens = Opens { orders: Arc::default(), me: PeerId::Sequencer, vault: [0; 32], token: None, key: None, http: reqwest::Client::new(), core, stop };
         (opens.outbox(rt.handle(), PeerId::Committee(0), Way { url, is: PeerId::Committee(0), own: false }), got, stops)
     }
 

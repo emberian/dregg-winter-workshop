@@ -702,7 +702,7 @@ fn members_sign_only_what_they_locked(n: &Net, events: &Events, t: &Treasury, c:
         let answer = to_member(0, &WireMsg::SampleDa { seq: at, include_full_data: true }).unwrap();
         let [WireMsg::PublishDaStrip { header_bytes_hex, script_hex: Some(s), .. }] = &answer[..] else { panic!("not a batch with its script: {answer:?}") };
         let header = Header::from_bytes(&hex::decode(header_bytes_hex).unwrap().try_into().unwrap());
-        pre = again(&mut env, &pre, &Script::from_bytes(&hex::decode(s).unwrap()).unwrap(), &header).unwrap();
+        pre = again(&mut env, &pre, &Script::from_bytes(s.as_slice()).unwrap(), &header).unwrap();
     }
     assert_eq!((pre.seq, pre.ledger.commitment().to_vec()), (seq, n.see().state));
 
@@ -750,7 +750,7 @@ fn members_sign_only_what_they_locked(n: &Net, events: &Events, t: &Treasury, c:
         batch_wire_hex: batch_wire_hex.clone(),
         availability_wire_hex: hex::encode(encode_availability(&opening)),
         valid_polka_hex: None,
-        public_hex: Some(hex::encode(public.to_bytes())),
+        public_hex: Some(public.to_bytes().into()),
     });
     let polka = Certificate::gather(&com, Ballot { lane: lane.into(), phase: Phase::Prevote, batch: blind.root() }, &prevotes).unwrap();
     let precommits = votes(WireMsg::PolkaReached { polka_cert_hex: hex::encode(encode_blind_cert(&polka).unwrap()) });
@@ -778,11 +778,11 @@ fn members_sign_only_what_they_locked(n: &Net, events: &Events, t: &Treasury, c:
         at_inbox_chain_hex: hex::encode(honest.place.inbox_chain),
         inbox: pre.ledger.inbox,
         pre_state_hex: hex::encode(pre.ledger.commitment()),
-        settled_wire_hex: hex::encode(encode_settled_step_batch(s).unwrap()).into(),
+        settled_wire_hex: encode_settled_step_batch(s).unwrap().into(),
         sequencing: Sequencing {
             batch_wire_hex: batch_wire_hex.clone(),
             lock_cert_hex: hex::encode(encode_blind_cert(&lock).unwrap()),
-            public_hex: hex::encode(public.to_bytes()),
+            public_hex: public.to_bytes().into(),
             ticket_keys: vec![],
             releases: vec![],
             slot_part_hex: None,

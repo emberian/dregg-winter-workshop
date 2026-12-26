@@ -2950,13 +2950,47 @@ pub struct PreconfReceipt {
     pub operator_signature_hex: Option<String>,
 }
 
+/// A shared binary field. The JSON API keeps its original hex string,
+/// including for old peers. The framed peer path reads the bytes directly.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PayloadBytes(Arc<Vec<u8>>);
+
+impl PayloadBytes {
+    pub fn as_slice(&self) -> &[u8] {
+        &self.0
+    }
+
+    pub(crate) fn into_vec(self) -> Vec<u8> {
+        Arc::unwrap_or_clone(self.0)
+    }
+}
+
+impl From<Vec<u8>> for PayloadBytes {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self(Arc::new(bytes))
+    }
+}
+
+impl Serialize for PayloadBytes {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&hex::encode(self.as_slice()))
+    }
+}
+
+impl<'de> Deserialize<'de> for PayloadBytes {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let value = std::borrow::Cow::<'de, str>::deserialize(d)?;
+        hex::decode(value.as_bytes()).map(Self::from).map_err(serde::de::Error::custom)
+    }
+}
+
 /// How a batch came to be: the locked blind batch, what it did in public, and the members' keys and releases that open its orders.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Sequencing {
     pub batch_wire_hex: String,
     pub lock_cert_hex: String,
     /// `book::PublicPart::to_bytes`: the public part whose inputs the batch names ([`crate::book::PublicPart::locked`]), with what the lock opened of them.
-    pub public_hex: String,
+    pub public_hex: PayloadBytes,
     /// For each ticket, every member's key.
     pub ticket_keys: Vec<(u32, Vec<String>)>,
     pub releases: Vec<String>,
@@ -2985,8 +3019,8 @@ impl Sequencing {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BodyWire {
     pub batch_wire_hex: String,
-    pub availability_wire_hex: String,
-    pub public_hex: String,
+    pub availability_wire_hex: PayloadBytes,
+    pub public_hex: PayloadBytes,
     #[serde(default)]
     pub shows: crate::inputs::Shows,
 }
@@ -3053,7 +3087,7 @@ pub enum WireMsg {
         /// The public part that the batch names (`book::PublicPart::to_bytes` in hex), with nothing of it open. A member reads it before it votes: no batch is locked whose orders and envelopes
         /// a quorum has not checked.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        public_hex: Option<String>,
+        public_hex: Option<PayloadBytes>,
     },
     /// A producer asks for votes, where there are many: for a block of number `number` or any that goes on from there, in the round `round`. It is the slot of the block. With the prevotes of
     /// a quorum for the block it may be a later slot.
@@ -3168,7 +3202,7 @@ pub enum WireMsg {
         /// The public part that the locked batch names (`book::PublicPart::to_bytes` in hex), where it has orders of a flow curve to sum or envelopes to open and nothing of them is opened: the lock
         /// opens them. A member gives its share of that sum and its keys of those tickets to whoever shows it the lock, whether it voted for the batch or not (Lean `LockOpens`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        public_hex: Option<String>,
+        public_hex: Option<PayloadBytes>,
     },
     TicketReleaseReply {
         member: u32,
@@ -3202,7 +3236,7 @@ pub enum WireMsg {
         at_inbox_chain_hex: String,
         inbox: u64,
         pre_state_hex: String,
-        settled_wire_hex: std::sync::Arc<String>,
+        settled_wire_hex: PayloadBytes,
         /// The lock of the batch and what it opened to, from which a member makes the header again.
         sequencing: std::sync::Arc<Sequencing>,
     },
@@ -3222,8 +3256,8 @@ pub enum WireMsg {
         seq: u64,
         header_bytes_hex: String,
         cert_wire_hex: String,
-        data_hex: String,
-        availability_wire_hex: String,
+        data_hex: PayloadBytes,
+        availability_wire_hex: PayloadBytes,
         operator_sig_hex: String,
         /// [`After::to_bytes`](crate::again::After::to_bytes), which the members sign with the header, and their signatures.
         after_hex: String,
@@ -3232,7 +3266,7 @@ pub enum WireMsg {
         records: BatchNotes,
         /// [`Script::to_bytes`](crate::again::Script::to_bytes): what makes the state after the batch from the one before it. A member that has let go of it leaves it out.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        script_hex: Option<String>,
+        script_hex: Option<PayloadBytes>,
         /// What shows L1 the claims it leaves ([`crate::l1_shown::Shown`]).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         shown: Option<Shown>,

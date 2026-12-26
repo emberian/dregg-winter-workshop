@@ -275,7 +275,7 @@ impl Proposal {
             batch_wire_hex: hex::encode(encode_blind_batch(&self.blind)),
             availability_wire_hex: hex::encode(wire::encode_availability(&self.availability)),
             valid_polka_hex: self.polka.as_ref().map(encode_blind_cert).transpose()?.map(hex::encode),
-            public_hex: Some(hex::encode(&self.public)),
+            public_hex: Some(self.public.clone().into()),
         })
     }
 
@@ -567,7 +567,7 @@ struct Sequenced {
     job: ProverJob,
     /// Another producer's batch, whose maker sees to it until then.
     until_ms: Option<u64>,
-    settled: Option<Arc<String>>,
+    settled: Option<wire::PayloadBytes>,
     /// How many proofs of it were refused, and why the last one was.
     refused: Option<(u64, String)>,
     /// The members' signatures of its header, and of the state after it.
@@ -2242,7 +2242,7 @@ impl Sequencer {
 
     /// What shows the members the lock of `b`. With the batch's public part where it has something sealed: by it they give what opens that.
     fn release_msg(b: &BlindBatch, lock: &BlindCert, public: Option<&[u8]>) -> Result<WireMsg, String> {
-        Ok(WireMsg::RequestTicketRelease { batch_wire_hex: hex::encode(encode_blind_batch(b)), lock_cert_hex: hex::encode(encode_blind_cert(lock)?), public_hex: public.map(hex::encode) })
+        Ok(WireMsg::RequestTicketRelease { batch_wire_hex: hex::encode(encode_blind_batch(b)), lock_cert_hex: hex::encode(encode_blind_cert(lock)?), public_hex: public.map(|p| p.to_vec().into()) })
     }
 
     /// Send again what was not answered, and begin another round when this one had its time.
@@ -2942,7 +2942,7 @@ impl Sequencer {
         let r = if mine { self.recorded[&seq].clone() } else { RecordedPreconf { preconf: p, signature, value_at_risk: 0, promised: false } };
         let f = self.flight.take().expect("a flight");
         // The batch names its public part as it was locked. What the lock opened of it is beside, in the same bytes that the script has.
-        let public_hex = if public.opens() || public.flow_paid_hex.is_some() { hex::encode(public.to_bytes()) } else { hex::encode(&f.p.public) };
+        let public_hex = if public.opens() || public.flow_paid_hex.is_some() { public.to_bytes() } else { f.p.public.clone() }.into();
         let sums = public.summed();
         // What waits after this batch, of what waited before and what came in it.
         self.window = resting_orders(
@@ -3272,13 +3272,14 @@ impl Sequencer {
                 }
                 let Some(q) = self.behind.get_mut(&seq) else { return Ok(vec![]) };
                 // A prover is not trusted: what it sends is checked here as the members check it.
-                let s = unhex("a batch", &settled_wire_hex).and_then(|b| decode_settled_step_batch(&b).ok_or_else(|| "not a proved batch".into()));
+                let bytes = unhex("a batch", &settled_wire_hex);
+                let s = bytes.as_ref().map_err(Clone::clone).and_then(|b| decode_settled_step_batch(b).ok_or_else(|| "not a proved batch".to_string()));
                 let ok = s.and_then(|s| {
                     if s.header != q.a.header {
                         return Err("a proof of another batch".into());
                     }
                     c.env.prepare(s.batch.claims.iter().zip(&s.claims.proofs))?;
-                    let public = PublicPart::from_bytes(&unhex("a public part", &q.how.public_hex)?)?;
+                    let public = PublicPart::from_bytes(q.how.public_hex.as_slice())?;
                     c.env.with_tables(&public, |env| s.verify(&env.world, &env.of, &q.a.place, q.a.inbox, &q.pre_state))?;
                     checked::none_waits()?;
                     c.env.keep_admissions(&s.claims.proofs)
@@ -3288,7 +3289,7 @@ impl Sequencer {
                     q.refused = Some((q.refused.as_ref().map_or(1, |r| r.0 + 1), e.clone()));
                     return Err(self.not_proved(c, &t, by, &e));
                 }
-                q.settled = Some(Arc::new(settled_wire_hex));
+                q.settled = Some(bytes?.into());
                 let out = vec![self.proved(c, &t, by)];
                 after_proofs(out, self.certify(seq, c))
             }
@@ -3696,7 +3697,7 @@ impl Sequencer {
             return Ok(());
         }
         for q in self.behind.range(from..).map(|b| b.1) {
-            let ((blind, lock), public) = (q.how.locked()?, unhex("a public part", &q.how.public_hex)?);
+            let ((blind, lock), public) = (q.how.locked()?, q.how.public_hex.as_slice().to_vec());
             let availability = opening_of(&blind)?;
             let shows = Shows { seal: q.how.seal.clone(), tickets_hex: q.how.tickets_hex.clone() };
             let p = Proposal { round: lock.ballot.lane.round as u8, blind, availability, public, shows, polka: None, lock: Some(lock) };
@@ -3829,9 +3830,9 @@ mod apart {
         use super::{Arc, Sequencing, WireMsg};
         let msg = WireMsg::CertifySettledBatch {
             at_instance_hex: "01".into(), at_epoch: 2, at_seq: 3, at_inbox_chain_hex: "04".into(), inbox: 5,
-            pre_state_hex: "06".into(), settled_wire_hex: Arc::new("07".into()),
+            pre_state_hex: "06".into(), settled_wire_hex: vec![7].into(),
             sequencing: Arc::new(Sequencing {
-                batch_wire_hex: "08".into(), lock_cert_hex: "09".into(), public_hex: "ab".repeat(4096),
+                batch_wire_hex: "08".into(), lock_cert_hex: "09".into(), public_hex: vec![0xab; 4096].into(),
                 ticket_keys: vec![], releases: vec![], slot_part_hex: None, seal: None, tickets_hex: vec![], after_hex: "0a".into(),
             }),
         };
@@ -3843,7 +3844,7 @@ mod apart {
         let mut copies = vec![msg.clone(); 64];
         for other in &copies {
             let WireMsg::CertifySettledBatch { sequencing: s, settled_wire_hex: x, .. } = other else { unreachable!() };
-            assert!(Arc::ptr_eq(sequencing, s) && Arc::ptr_eq(settled_wire_hex, x));
+            assert!(Arc::ptr_eq(sequencing, s) && std::ptr::eq(settled_wire_hex.as_slice(), x.as_slice()));
         }
         let WireMsg::CertifySettledBatch { sequencing: s, .. } = &mut copies[0] else { unreachable!() };
         Arc::make_mut(s).slot_part_hex = Some("12".into());
@@ -3851,7 +3852,7 @@ mod apart {
         // A lock that opens nothing is shown as it always was, and one that does has the batch's public part.
         let shown = |public_hex| WireMsg::RequestTicketRelease { batch_wire_hex: "aa".into(), lock_cert_hex: "bb".into(), public_hex };
         assert_eq!(serde_json::to_string(&shown(None)).unwrap(), r#"{"type":"request_ticket_release","batch_wire_hex":"aa","lock_cert_hex":"bb"}"#);
-        assert_eq!(serde_json::to_string(&shown(Some("ff".into()))).unwrap(), r#"{"type":"request_ticket_release","batch_wire_hex":"aa","lock_cert_hex":"bb","public_hex":"ff"}"#);
+        assert_eq!(serde_json::to_string(&shown(Some(vec![255].into()))).unwrap(), r#"{"type":"request_ticket_release","batch_wire_hex":"aa","lock_cert_hex":"bb","public_hex":"ff"}"#);
     }
 
     #[test]

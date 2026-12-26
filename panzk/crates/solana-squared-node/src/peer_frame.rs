@@ -1,0 +1,381 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Transport only. A frame carries the ordinary JSON envelope with empty
+//! payload fields, followed by those fields in binary. Public parts and
+//! scripts can interleave literal spans and references to whole Flow actions.
+//! The exact original bytes reach the same admission, seal and replay checks.
+//! No reference is stored in the WAL or in the body store.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
+
+use bytes::Bytes;
+use serde::de::IgnoredAny;
+
+use super::MAX_PEER_BODY;
+use crate::wire::{BinReader, BinWriter, MempoolAction, PayloadBytes, PeerId, WireMsg};
+
+pub(super) const MIME: &str = "application/vnd.solsq.peer-v1";
+pub(super) const FULL: &str = "application/vnd.solsq.peer-v1; full=1";
+pub(super) const MAGIC: &[u8; 8] = b"SSQPEER1";
+const FLOW: &[u8] = br#"{"kind":"flow_curve_order","#;
+const MAX_ORDERS: usize = 4096;
+type Id = [u8; 32];
+
+#[derive(Default)]
+pub(super) struct Cache {
+    orders: BTreeMap<Id, Bytes>,
+    fifo: VecDeque<Id>,
+    bytes: usize,
+}
+
+impl Cache {
+    pub(super) fn keep(&mut self, order: Bytes) {
+        if !order.starts_with(FLOW) || order.len() > crate::book::MOST_ITEMS {
+            return;
+        }
+        let id = *blake3::hash(&order).as_bytes();
+        if self.orders.contains_key(&id) {
+            return;
+        }
+        while self.bytes + order.len() > MAX_PEER_BODY || self.fifo.len() >= MAX_ORDERS {
+            let old = self.fifo.pop_front().expect("an order to evict");
+            self.bytes -= self.orders.remove(&old).expect("queued order").len();
+        }
+        self.bytes += order.len();
+        self.fifo.push_back(id);
+        self.orders.insert(id, order);
+    }
+}
+
+/// Serialize exactly the action that Draft publishes. The capability stays
+/// on the producer path and is never passed to a seat.
+pub(super) fn public_order(action: &mut MempoolAction) -> Option<Bytes> {
+    let MempoolAction::FlowCurveOrder { keeper_cap_hex, .. } = action else { return None };
+    let private = keeper_cap_hex.take();
+    let bytes = serde_json::to_vec(&*action);
+    if let MempoolAction::FlowCurveOrder { keeper_cap_hex, .. } = action {
+        *keeper_cap_hex = private;
+    }
+    bytes.ok().map(Bytes::from)
+}
+
+/// Only canonical action boundaries are candidates. Everything else,
+/// including whitespace, stays literal. Never deserialize the proof strings.
+fn orders<'a>(mut bytes: &'a [u8], mut take: impl FnMut(&'a [u8], &'a [u8])) -> &'a [u8] {
+    let mut offset = 0;
+    while let Some(i) = bytes[offset..].iter().position(|b| *b == b'{') {
+        offset += i;
+        let tail = &bytes[offset..];
+        if tail.starts_with(FLOW) {
+            let mut read = serde_json::Deserializer::from_slice(tail).into_iter::<IgnoredAny>();
+            if let Some(Ok(_)) = read.next() {
+                let (order, rest) = tail.split_at(read.byte_offset());
+                take(&bytes[..offset], order);
+                bytes = rest;
+                offset = 0;
+                continue;
+            }
+            break;
+        }
+        offset += 1;
+    }
+    bytes
+}
+
+/// Single definition of payload order for both directions. Only public
+/// parts and the public prefix of a script can contain Flow actions.
+fn fields(msg: &mut WireMsg, mut visit: impl FnMut(&mut PayloadBytes, bool) -> Option<()>) -> Option<()> {
+    match msg {
+        WireMsg::ProposeBlind { public_hex: Some(public), .. } | WireMsg::RequestTicketRelease { public_hex: Some(public), .. } => visit(public, true)?,
+        WireMsg::BatchBody { body }
+        | WireMsg::ProposeBlock { body: Some(body), .. }
+        | WireMsg::LockedBlock { body: Some(body), .. } => {
+            visit(&mut body.availability_wire_hex, false)?;
+            visit(&mut body.public_hex, true)?;
+        }
+        WireMsg::CertifySettledBatch { settled_wire_hex, sequencing, .. } => {
+            visit(settled_wire_hex, false)?;
+            visit(&mut Arc::make_mut(sequencing).public_hex, true)?;
+        }
+        WireMsg::PublishDaStrip { data_hex, availability_wire_hex, script_hex, .. } => {
+            visit(data_hex, false)?;
+            visit(availability_wire_hex, false)?;
+            if let Some(s) = script_hex {
+                visit(s, true)?;
+            }
+        }
+        _ => {}
+    }
+    Some(())
+}
+
+pub(super) fn hot(msg: &WireMsg) -> bool {
+    matches!(msg, WireMsg::ProposeBlind { public_hex: Some(_), .. } | WireMsg::RequestTicketRelease { public_hex: Some(_), .. }
+        | WireMsg::BatchBody { .. }
+        | WireMsg::ProposeBlock { body: Some(_), .. } | WireMsg::LockedBlock { body: Some(_), .. }
+        | WireMsg::CertifySettledBatch { .. } | WireMsg::PublishDaStrip { .. })
+}
+
+pub(super) enum Include<'a> {
+    References,
+    Missing(&'a BTreeSet<Id>),
+    All,
+}
+
+fn header(from: Option<PeerId>, messages: &[WireMsg]) -> Result<BinWriter, String> {
+    let meta = serde_json::to_vec(&(from, messages)).map_err(|e| e.to_string())?;
+    let mut w = BinWriter::new();
+    w.fixed(MAGIC);
+    w.bytes(&meta);
+    Ok(w)
+}
+
+pub(super) fn prime(from: PeerId, order: &[u8]) -> Result<Bytes, String> {
+    if !order.starts_with(FLOW) || order.len() > crate::book::MOST_ITEMS {
+        return Err("oversized or malformed Flow action".into());
+    }
+    let mut w = header(Some(from), &[])?;
+    w.bytes(order);
+    Ok(w.finish().into())
+}
+
+/// The limit includes all framing, even if every cached order has to
+/// travel in the self-contained retry. Each span has two lengths and an id.
+fn charge(left: &mut usize, spans: usize, bytes: usize) -> Option<()> {
+    *left = left.checked_sub(8 + 40 * spans)?.checked_sub(bytes)?;
+    Some(())
+}
+
+pub(super) fn encode(from: Option<PeerId>, mut messages: Vec<WireMsg>, include: Include<'_>) -> Result<Bytes, String> {
+    let mut parts = Vec::new();
+    for msg in &mut messages {
+        fields(msg, |bytes, split| {
+            parts.push((std::mem::take(bytes), split));
+            Some(())
+        }).expect("infallible visitor");
+    }
+    let mut w = header(from, &messages)?;
+    let mut budget = MAX_PEER_BODY.checked_sub(w.0.len()).ok_or("peer metadata too large")?;
+    for (part, split) in parts {
+        let bytes = part.as_slice();
+        let mut spans = Vec::new();
+        let end = if split {
+            orders(bytes, |before, order| spans.push((before, order)))
+        } else {
+            bytes
+        };
+        if spans.len() > MAX_ORDERS {
+            return Err("too many Flow orders".into());
+        }
+        charge(&mut budget, spans.len(), bytes.len()).ok_or("expanded peer payload too large")?;
+        w.u32(spans.len() as u32);
+        for (literal, order) in spans {
+            w.bytes(literal);
+            let id = *blake3::hash(order).as_bytes();
+            w.fixed(&id);
+            let send = match include {
+                Include::All => true,
+                Include::References => false,
+                Include::Missing(ids) => ids.contains(&id),
+            };
+            w.bytes(if send { order } else { &[] });
+        }
+        w.bytes(end);
+    }
+    let bytes = w.finish();
+    if bytes.len() > MAX_PEER_BODY {
+        return Err("peer frame too large".into());
+    }
+    Ok(bytes.into())
+}
+
+pub(super) enum Read {
+    Message(PeerId, WireMsg),
+    Answer(Vec<WireMsg>),
+    Primed,
+    Missing(BTreeSet<Id>),
+}
+
+/// `sender` is checked before access to the dictionary. Cache entries are
+/// keyed solely by the hash of their bytes, including on a recovery retry.
+pub(super) fn decode(body: &[u8], sender: Option<PeerId>, cache: &mut Cache) -> Option<Read> {
+    if body.len() > MAX_PEER_BODY {
+        return None;
+    }
+    let mut r = BinReader::new(body.strip_prefix(MAGIC)?);
+    let meta = r.slice(MAX_PEER_BODY)?;
+    let (from, mut messages): (Option<PeerId>, Vec<WireMsg>) = serde_json::from_slice(meta).ok()?;
+    if from != sender || from.is_some() && messages.len() > 1 {
+        return None;
+    }
+    if from.is_some() && messages.is_empty() {
+        let order = r.slice(crate::book::MOST_ITEMS)?;
+        if !r.is_empty() || !order.starts_with(FLOW) {
+            return None;
+        }
+        cache.keep(Bytes::copy_from_slice(order));
+        return Some(Read::Primed);
+    }
+    let mut missing = BTreeSet::new();
+    let mut learned = Vec::new();
+    let mut budget = MAX_PEER_BODY.checked_sub(MAGIC.len() + 4 + meta.len())?;
+    for msg in &mut messages {
+        fields(msg, |payload, split| {
+            if !payload.as_slice().is_empty() {
+                return None;
+            }
+            let n = r.u32()? as usize;
+            if n > MAX_ORDERS || n != 0 && !split {
+                return None;
+            }
+            charge(&mut budget, n, 0)?;
+            let mut raw = Vec::new();
+            for _ in 0..n {
+                let literal = r.slice(budget)?;
+                budget -= literal.len();
+                raw.extend_from_slice(literal);
+                let id = r.fixed::<32>()?;
+                let supplied = r.slice(crate::book::MOST_ITEMS.min(budget))?;
+                let order = if supplied.is_empty() {
+                    let Some(order) = cache.orders.get(&id) else {
+                        missing.insert(id);
+                        continue;
+                    };
+                    order.as_ref()
+                } else {
+                    if !supplied.starts_with(FLOW) || *blake3::hash(supplied).as_bytes() != id {
+                        return None;
+                    }
+                    learned.push(supplied);
+                    supplied
+                };
+                budget = budget.checked_sub(order.len())?;
+                raw.extend_from_slice(order);
+            }
+            let end = r.slice(budget)?;
+            budget -= end.len();
+            raw.extend_from_slice(end);
+            *payload = raw.into();
+            Some(())
+        })?;
+    }
+    if !r.is_empty() {
+        return None;
+    }
+    for order in learned {
+        cache.keep(Bytes::copy_from_slice(order));
+    }
+    if !missing.is_empty() {
+        return Some(Read::Missing(missing));
+    }
+    Some(match from {
+        None => Read::Answer(messages),
+        Some(p) => Read::Message(p, messages.pop()?),
+    })
+}
+
+pub(super) fn sender(body: &[u8]) -> Option<PeerId> {
+    let mut r = BinReader::new(body.strip_prefix(MAGIC)?);
+    let (from, _): (PeerId, IgnoredAny) = serde_json::from_slice(r.slice(MAX_PEER_BODY)?).ok()?;
+    Some(from)
+}
+
+#[cfg(test)]
+pub(super) fn burst() {
+    use crate::book::PublicPart;
+    use crate::wire::{BodyWire, Sequencing, ShieldedRecordWire};
+    use std::time::{Duration, Instant};
+    let from = PeerId::Producer(3);
+    let mut left = MAX_PEER_BODY;
+    assert_eq!(charge(&mut left, 2, MAX_PEER_BODY - 88), Some(()));
+    assert_eq!(charge(&mut left, 0, 0), None);
+    let mut warm = Cache::default();
+    let (mut pre, mut old, mut new) = (0usize, 0usize, 0usize);
+    let (mut prep, mut before, mut after) = (Duration::ZERO, Duration::ZERO, Duration::ZERO);
+    // Eight batches within the hard byte limit. 2 MiB of binary proof per action becomes 4 MiB
+    // in its JSON, so the burst crosses the hard batch limit several times.
+    for i in 0..8 {
+        let mut public = PublicPart::default();
+        for j in 0..2 {
+            let mut order = MempoolAction::FlowCurveOrder {
+                venue_id_hex: String::new(), until: 2 * i + j, spend_wire_hex: "12".repeat(1 << 20),
+                flow_ciphertext_wire_hex: "ab".repeat(96), flow_admit_hex: Some("34".repeat(1 << 20)),
+                payout: ShieldedRecordWire { commitment_hex: String::new(), leaf_index: 0, ciphertext_hex: String::new(), body_hex: String::new(), sealed_hex: None },
+                change: None, keeper_cap_hex: Some("private".into()), admission_hex: None,
+            };
+            let start = Instant::now();
+            let raw = public_order(&mut order).unwrap();
+            assert!(!std::str::from_utf8(&raw).unwrap().contains("private"));
+            let b = prime(from, &raw).unwrap();
+            assert!(matches!(decode(&b, Some(from), &mut warm), Some(Read::Primed)));
+            prep += start.elapsed();
+            pre += b.len();
+            if let MempoolAction::FlowCurveOrder { keeper_cap_hex, .. } = &mut order {
+                assert_eq!(keeper_cap_hex.take().as_deref(), Some("private"));
+            }
+            public.items.push(order.into());
+        }
+        let raw = public.to_bytes();
+        let part: PayloadBytes = raw.clone().into();
+        let body = BodyWire { public_hex: part.clone(), batch_wire_hex: "ab".into(), availability_wire_hex: vec![4; 512].into(), shows: Default::default() };
+        let sequencing = Sequencing {
+            batch_wire_hex: "08".into(), lock_cert_hex: "09".into(), public_hex: part.clone(),
+            ticket_keys: vec![], releases: vec![], slot_part_hex: None, seal: None, tickets_hex: vec![], after_hex: "0a".into(),
+        };
+        let mut script = BinWriter::new();
+        script.bytes(&raw);
+        script.u32(0);
+        let msgs = [
+            WireMsg::ProposeBlind { lane_hex: "01".into(), batch_wire_hex: "02".into(), availability_wire_hex: "03".into(), valid_polka_hex: None, public_hex: Some(part.clone()) },
+            WireMsg::RequestTicketRelease { batch_wire_hex: "02".into(), lock_cert_hex: "03".into(), public_hex: Some(part) },
+            WireMsg::ProposeBlock { number: i, round: 0, block_hex: "01".into(), body: Some(body.clone()), polka_hex: None },
+            WireMsg::LockedBlock { lock_cert_hex: "02".into(), block_hex: "01".into(), body: Some(body.clone()) },
+            WireMsg::BatchBody { body },
+            WireMsg::CertifySettledBatch {
+                at_instance_hex: "01".into(), at_epoch: 2, at_seq: i, at_inbox_chain_hex: "04".into(), inbox: 5,
+                pre_state_hex: "06".into(), settled_wire_hex: vec![7; 1024].into(), sequencing: Arc::new(sequencing),
+            },
+            WireMsg::PublishDaStrip {
+                seq: i, header_bytes_hex: "01".into(), cert_wire_hex: "02".into(), data_hex: vec![3; 512].into(),
+                availability_wire_hex: vec![4; 512].into(), operator_sig_hex: "05".into(), after_hex: "06".into(),
+                after_cert_hex: "07".into(), records: Default::default(), script_hex: Some(script.finish().into()), shown: None,
+            },
+        ];
+        for msg in msgs {
+            let start = Instant::now();
+            let legacy = serde_json::to_vec(&crate::peers::Out { from, msg: &msg }).unwrap();
+            let _: super::PeerEnvelope = serde_json::from_slice(&legacy).unwrap();
+            before += start.elapsed();
+            let start = Instant::now();
+            let b = encode(Some(from), vec![msg.clone()], Include::References).unwrap();
+            let Some(Read::Message(who, decoded)) = decode(&b, Some(from), &mut warm) else { panic!("warm miss") };
+            after += start.elapsed();
+            assert_eq!(who, from);
+            assert_eq!(serde_json::to_vec(&crate::peers::Out { from, msg: &decoded }).unwrap(), legacy);
+            assert!(b.len() < 4096);
+            old += legacy.len();
+            new += b.len();
+            if i == 0 {
+                let mut cold = Cache::default();
+                let Some(Read::Missing(ids)) = decode(&b, Some(from), &mut cold) else { panic!("expected miss") };
+                assert_eq!(ids.len(), 2);
+                let mut full = encode(Some(from), vec![msg.clone()], Include::Missing(&ids)).unwrap().to_vec();
+                assert!(matches!(decode(&full, Some(from), &mut cold), Some(Read::Message(..))));
+                assert!(matches!(decode(&b, Some(from), &mut cold), Some(Read::Message(..))));
+                let pos = full.windows(FLOW.len()).position(|s| s == FLOW).unwrap() + FLOW.len() + 20;
+                full[pos] ^= 1;
+                assert!(decode(&full, Some(from), &mut cold).is_none());
+                assert!(decode(&b[..b.len() - 1], Some(from), &mut cold).is_none());
+                assert!(decode(&b, Some(PeerId::Sequencer), &mut cold).is_none());
+                let cached = encode(None, vec![msg.clone()], Include::References).unwrap();
+                assert!(cached.len() < 4096);
+                assert!(matches!(decode(&cached, None, &mut warm), Some(Read::Answer(_))));
+                assert!(matches!(decode(&cached, None, &mut Cache::default()), Some(Read::Missing(_))));
+                let reply = encode(None, vec![msg], Include::All).unwrap();
+                assert!(matches!(decode(&reply, None, &mut cold), Some(Read::Answer(_))));
+            }
+        }
+    }
+    eprintln!("16 x 2 MiB, 56 messages, legacy {old} bytes {before:?}, precache {pre} bytes {prep:?}, warm {new} bytes {after:?}");
+    assert!(5 * (pre + new) < old);
+}

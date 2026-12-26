@@ -443,7 +443,7 @@ fn what_is_bent_is_refused_and_only_who_signed_it_pays() {
     let with = |data: &[u8], signature: Option<[u8; 64]>| {
         let mut m = strip.clone();
         let WireMsg::PublishDaStrip { data_hex, operator_sig_hex, .. } = &mut m else { unreachable!() };
-        *data_hex = hex::encode(data);
+        *data_hex = data.to_vec().into();
         if let Some(s) = signature {
             *operator_sig_hex = hex::encode(s);
         }

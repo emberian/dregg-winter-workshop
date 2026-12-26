@@ -366,13 +366,13 @@ impl Strip {
         Ok(Strip {
             header: header_of_hex(header)?,
             cert: cert_of_hex(cert)?,
-            data: hex_of("published data", data)?,
-            availability: decode_availability(&hex_of("an opening", a)?).ok_or("not an opening")?,
+            data: data.as_slice().to_vec(),
+            availability: decode_availability(a.as_slice()).ok_or("not an opening")?,
             operator_sig: decode_hex_exact("the operator's signature", sig)?,
             after: After::from_bytes(&hex_of("what is signed of a state", after)?).ok_or("not what is signed of a state")?,
             after_cert: cert_of_hex(after_cert)?,
             records: records.clone(),
-            script: script.map(|s| hex_of("a script", s)).transpose()?,
+            script: script.map(|s| s.as_slice().to_vec()),
             shown: shown.clone(),
         })
     }
@@ -382,13 +382,13 @@ impl Strip {
             seq: self.header.seq,
             header_bytes_hex: hex::encode(self.header.to_bytes()),
             cert_wire_hex: cert_to_hex(&self.cert),
-            data_hex: hex::encode(&self.data),
-            availability_wire_hex: hex::encode(encode_availability(&self.availability)),
+            data_hex: self.data.clone().into(),
+            availability_wire_hex: encode_availability(&self.availability).into(),
             operator_sig_hex: hex::encode(self.operator_sig),
             after_hex: hex::encode(self.after.to_bytes()),
             after_cert_hex: cert_to_hex(&self.after_cert),
             records: self.records.clone(),
-            script_hex: self.script.as_ref().map(hex::encode),
+            script_hex: self.script.clone().map(Into::into),
             shown: self.shown.clone(),
         }
     }

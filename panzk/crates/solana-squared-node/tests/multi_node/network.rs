@@ -358,8 +358,8 @@ impl Net {
         Served {
             header: Header::from_bytes(&header),
             cert: read_op_cert(&mut BinReader::new(&cert)).unwrap(),
-            availability: decode_availability(&hex::decode(availability_wire_hex).unwrap()).unwrap(),
-            data: hex::decode(data).unwrap(),
+            availability: decode_availability(availability_wire_hex.as_slice()).unwrap(),
+            data: data.as_slice().to_vec(),
         }
     }
 

@@ -305,7 +305,7 @@ fn shows(b: &BlindBatch, l: &Certificate, p: Option<&PublicPart>) -> WireMsg {
     WireMsg::RequestTicketRelease {
         batch_wire_hex: hex::encode(encode_blind_batch(b)),
         lock_cert_hex: hex::encode(encode_blind_cert(l).unwrap()),
-        public_hex: p.map(|p| hex::encode(p.to_bytes())),
+        public_hex: p.map(|p| p.to_bytes().into()),
     }
 }
 
@@ -331,7 +331,7 @@ impl Sim {
             batch_wire_hex: hex::encode(encode_blind_batch(&b)),
             availability_wire_hex: hex::encode(solana_squared_node::wire::encode_availability(&availability)),
             valid_polka_hex: None,
-            public_hex: shown.then(|| hex::encode(p.to_bytes())),
+            public_hex: shown.then(|| p.to_bytes().into()),
         };
         (b, proposal)
     }
