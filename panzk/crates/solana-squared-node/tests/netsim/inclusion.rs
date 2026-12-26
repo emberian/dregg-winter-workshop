@@ -55,6 +55,34 @@ impl Sim {
     }
 }
 
+/// A seat shows another a batch that was, under a number that no batch has yet. The other asks nobody for the ones before that number: no quorum has said that there are any.
+#[test]
+fn a_seat_sends_no_member_after_batches_that_nobody_made() {
+    use std::{cell::RefCell, rc::Rc};
+    let c = cluster((4, 1), |_| ());
+    let mut s = Sim::new(&c, 13, 0, None);
+    let (was, asked) = (Rc::new(RefCell::new(None)), Rc::new(RefCell::new(BTreeSet::new())));
+    let (keeps, notes) = (was.clone(), asked.clone());
+    s.cuts.push(Box::new(move |from, _, m| {
+        match m {
+            WireMsg::CertifySettledBatch { .. } => drop(keeps.borrow_mut().replace(m.clone())),
+            WireMsg::SampleDa { seq, .. } if from == PeerId::Committee(0) => drop(notes.borrow_mut().insert(*seq)),
+            _ => {}
+        }
+        false
+    }));
+    s.until("a first batch", 30_000, |s| s.open().is_some());
+    s.step_on(1);
+    let mut msg = was.borrow_mut().take().expect("a batch that the members were asked to sign");
+    let WireMsg::CertifySettledBatch { at_seq, .. } = &mut msg else { unreachable!() };
+    *at_seq = c.manifest.shares().numbers(0).end - 1;
+    let next = s.open().expect("nothing is being made");
+    asked.borrow_mut().clear();
+    s.feed(PeerId::Committee(0), NodeIn::Net { from: PeerId::Committee(3), msg });
+    s.run(10_000);
+    assert!(asked.borrow().iter().all(|n| *n < next), "it asks for {:?}, and the next batch is {next}", asked.borrow());
+}
+
 /// One seat sends the others an empty batch of its own for the first number, in the last round there is. The ledger goes on.
 #[test]
 fn a_seat_that_proposes_stops_nothing() {

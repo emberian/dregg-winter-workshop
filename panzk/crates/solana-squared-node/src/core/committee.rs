@@ -957,6 +957,15 @@ impl Seat {
         if !self.sits(c, c.com.roster.epoch) {
             return Err(format!("this member has no seat in epoch {}", c.com.roster.epoch));
         }
+        // The lock, and what it opens to. It comes first: a quorum's word that there is such a batch is what this member goes on to its number for.
+        let batch = decode_blind_batch(&unhex("a batch", &how.batch_wire_hex)?).ok_or("not a batch")?;
+        let lock = decode_blind_cert(&unhex("a certificate", &how.lock_cert_hex)?).ok_or("not a certificate")?;
+        if batch.lane.seq != seq {
+            return Err("a lock of another number".into());
+        }
+        if !self.release_locked(c, wal, &batch, &lock)? {
+            return Ok(c.ask_chain(None).map(|m| send(from, m)).into_iter().collect());
+        }
         let Some(pre) = c.before.get(&seq).cloned() else {
             // It was away. It makes the states up to this one by the batches that it missed.
             c.until = c.until.max(seq);
@@ -970,15 +979,6 @@ impl Seat {
         if !lacks.is_empty() {
             let ask = |(f, k): &crate::book::Admission| WireMsg::FetchAdmission { floor_hex: hex::encode(f), circuit_hex: hex::encode(k) };
             return Ok(lacks.iter().map(ask).flat_map(|m| [send(from, m.clone()), super::to_all(super::BroadcastTarget::AllCommittee, m)]).collect());
-        }
-        // The lock, and what it opens to.
-        let batch = decode_blind_batch(&unhex("a batch", &how.batch_wire_hex)?).ok_or("not a batch")?;
-        let lock = decode_blind_cert(&unhex("a certificate", &how.lock_cert_hex)?).ok_or("not a certificate")?;
-        if batch.lane.seq != seq {
-            return Err("a lock of another number".into());
-        }
-        if !self.release_locked(c, wal, &batch, &lock)? {
-            return Ok(c.ask_chain(None).map(|m| send(from, m)).into_iter().collect());
         }
         let public = unhex("a public part", &how.public_hex)?;
         let digest = PublicPart::digest(&public);
@@ -1116,6 +1116,10 @@ impl Seat {
     /// Where there are many producers it signs for one that shows it won a slot for the next block, while this member votes on that number and holds no block for it: what is opened for a block that comes too
     /// late is opened for nothing.
     fn seal_inputs(&mut self, c: &mut Common, wal: &mut Wal, from: PeerId, seq: u64, inputs: Vec<u8>, won: Option<&str>) -> Result<Effects, String> {
+        // Nothing of it is read before: the proofs of its orders are the most work that a message can ask of a member.
+        if !matches!((from, &c.chain), (PeerId::Sequencer, None) | (PeerId::Producer(_), Some(_))) {
+            return Err("inputs from somebody who makes no batches".into());
+        }
         if !c.numbered(seq) || self.is_over(seq) || !self.sits(c, c.com.roster.epoch) {
             return Err(format!("batch {seq} is not this member's to seal"));
         }
@@ -1160,11 +1164,9 @@ impl Seat {
         Ok(vec![send(from, WireMsg::CastAnchorVote { seq, vote_wire_hex: hex::encode(vote.to_bytes()) })])
     }
 
-    /// Whether `from` makes batch `seq`, and may have `inputs` sealed for it.
+    /// Whether `from`, who makes batches, makes batch `seq`, and may have `inputs` sealed for it.
     fn may_seal(&self, c: &Common, from: PeerId, seq: u64, inputs: &[u8], slot: u64, won: Option<&str>) -> Result<(), String> {
-        let Some(k) = &c.chain else {
-            return if from == PeerId::Sequencer { Ok(()) } else { Err("inputs from somebody who makes no batches".into()) };
-        };
+        let Some(k) = &c.chain else { return Ok(()) };
         let PeerId::Producer(i) = from else { return Err("inputs from somebody who makes no batches".into()) };
         let b = Common::block_of(won.ok_or("inputs without a slot that was won")?)?;
         if k.producer_keys().get(i as usize) != Some(&b.producer) || (b.seq, b.batch) != (seq, won_for(inputs)) || slot != b.slot() {
@@ -1247,10 +1249,10 @@ impl Seat {
         if c.knows(&s) {
             return Ok(vec![]);
         }
+        c.check_strip(&s)?;
         if let Some(own) = self.shows.remove(&s.header.seq) {
             s.shown = Some(own);
         }
-        c.check_strip(&s)?;
         self.follows.take(c, from, &s, Some(self.index)).map(|t| t.1)
     }
 
@@ -1358,6 +1360,26 @@ mod tests {
         assert_eq!(seat.given.list(&seat.key, instance, 0, 1).unwrap().1.len(), 1);
         seat.given.has(&public.items);
         assert!(seat.given.list(&seat.key, instance, 0, 2).is_none());
+    }
+
+    /// Bytes that are no inputs tell what is looked at first: who sent them, and not what they are.
+    #[test]
+    fn inputs_are_read_for_who_makes_batches_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let made = generate_cluster_configs(&KeygenOptions {
+            max_seqs: 4, max_rounds: 1, tickets: 0, ticket_bits: 0, pool: false,
+            ..KeygenOptions::new(dir.path().join("net"))
+        }).unwrap();
+        let cfg = RoleConfig { wal_dir: dir.path().join("wal"), ..RoleConfig::load(&made.committee[0]).unwrap() };
+        let mut node = NodeCore::open(&cfg, &made.manifest).unwrap();
+        let mut told = |from| {
+            let msg = WireMsg::ProposeAnchor { seq: 0, inputs_hex: std::sync::Arc::new(hex::encode(b"no inputs")), won_hex: None };
+            node.handle(NodeIn::Net { from, msg }).unwrap_err()
+        };
+        assert!(told(PeerId::Sequencer).contains("a public part"));
+        for from in [PeerId::Committee(1), PeerId::Producer(0), PeerId::LightClient(0)] {
+            assert!(told(from).contains("who makes no batches"), "{from:?}");
+        }
     }
 
     #[test]

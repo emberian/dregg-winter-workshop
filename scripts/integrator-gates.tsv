@@ -1063,3 +1063,4 @@ solana-markets	solana-squared-node	test:multi_node_e2e	-	seeded_market_http_gaug
 q2-pass2	solana-squared-node	test:chaos_netsim	-	a_seat_that_proposes_stops_nothing	light	-	--nocapture
 q2-pass2	solana-squared-node	test:chaos_netsim	-	strangers_have_few_proofs_checked_at_once	light	-	--nocapture
 q2-pass2	solana-squared-node	lib	-	room_for_accounts_is_taken_for_so_many_calls	light	-	-
+q2-pass2	solana-squared-node	test:chaos_netsim	-	a_seat_sends_no_member_after_batches_that_nobody_made	light	-	--nocapture
