@@ -11,27 +11,31 @@ namespace Hfhss.BonsaiSyndrome
 
 def m31 : Nat := 2147483647
 
-/-- Exclude proper factors by trial division. Balanced recursion keeps the
-kernel reduction stack bounded. No native evaluator or imported certificates. -/
-private def check : Nat → Nat → Bool
-  | 0, a => m31 % a != 0
-  | k+1, a => check k a && check k (a + 2^k)
+/-- Test just the odd divisors from 3 through `2*k+1`. -/
+private def check : Nat → Bool
+  | 0 => true
+  | k+1 => (m31 % (2 * (k+1) + 1) != 0) && check k
 
-private theorem checked (k a : Nat) (h : check k a = true) (d : Nat)
-    (lo : a ≤ d) (hi : d < a + 2^k) : ¬d ∣ m31 := by
-  induction k generalizing a with
-  | zero =>
-    have eq : d = a := by simp at hi; omega
-    simpa [Nat.dvd_iff_mod_eq_zero, eq, check] using h
+private theorem checked (k : Nat) (h : check k = true) (i : Nat)
+    (lo : 0 < i) (hi : i ≤ k) : ¬ (2 * i + 1) ∣ m31 := by
+  induction k with
+  | zero => omega
   | succ k ih =>
     simp only [check, Bool.and_eq_true] at h
-    rw [Nat.pow_succ] at hi
-    by_cases lt : d < a + 2^k
-    · exact ih a h.1 lo lt
-    · exact ih (a + 2^k) h.2 (by omega) (by omega)
+    rcases Nat.lt_or_eq_of_le hi with lt | eq
+    · exact ih h.2 (Nat.le_of_lt_succ lt)
+    · subst i
+      simpa [Nat.dvd_iff_mod_eq_zero] using h.1
 
-set_option maxHeartbeats 4000000 in
-private theorem cert : check 16 2 = true := by decide +kernel
+-- 46341² > M31, and 46339 is the largest odd candidate below 46341.
+private theorem cert : check 23169 = true := by decide +kernel
+
+private theorem no_small (d : Nat) (lo : 2 ≤ d) (hi : d < 46341) : ¬ d ∣ m31 := by
+  intro hd
+  have odd : ¬ 2 ∣ d := fun h => (by decide : ¬ 2 ∣ m31) (Nat.dvd_trans h hd)
+  rw [Nat.dvd_iff_mod_eq_zero] at odd
+  have eq : 2 * (d / 2) + 1 = d := by omega
+  exact checked 23169 cert (d / 2) (by omega) (by omega) (by rw [eq]; exact hd)
 
 theorem m31_is_prime (a : Nat) (lo : 0 < a) (hi : a < m31) : Nat.gcd a m31 = 1 := by
   let g := Nat.gcd a m31
@@ -39,9 +43,9 @@ theorem m31_is_prime (a : Nat) (lo : 0 < a) (hi : a < m31) : Nat.gcd a m31 = 1 :
   have pos : 0 < g := Nat.gcd_pos_of_pos_right a (by decide : 0 < m31)
   have glt : g < m31 := Nat.lt_of_le_of_lt (Nat.gcd_le_left _ lo) hi
   have gd : g ∣ m31 := Nat.gcd_dvd_right _ _
-  by_cases small : g < 2 + 2^16
+  by_cases small : g < 46341
   · by_cases h : 2 ≤ g
-    · exact (checked 16 2 cert g h small gd).elim
+    · exact (no_small g h small gd).elim
     · omega
   obtain ⟨k, hk⟩ := gd
   have kl : 2 ≤ k := by
@@ -50,13 +54,13 @@ theorem m31_is_prime (a : Nat) (lo : 0 < a) (hi : a < m31) : Nat.gcd a m31 = 1 :
     · rw [Nat.mul_one] at hk
       omega
     · omega
-  have kh : k < 2 + 2^16 := by
+  have kh : k < 46341 := by
     apply Nat.lt_of_not_le
     intro ge
     have h := Nat.mul_le_mul (Nat.le_of_not_gt small) ge
     rw [← hk] at h
     exact absurd h (by decide)
-  exact (checked 16 2 cert k kl kh ⟨g, hk.trans (Nat.mul_comm _ _)⟩).elim
+  exact (no_small k kl kh ⟨g, hk.trans (Nat.mul_comm _ _)⟩).elim
 
 abbrev Edit := Nat × Int
 

@@ -1,4 +1,5 @@
 import Hfhss.DarkPouw
+import Hfhss.BonsaiSyndrome
 
 /-! Exact head selection from an authenticated signed high part.
     The adversary chooses a candidate, coarse row and possibly wrong decision
@@ -10,46 +11,12 @@ open Hfhss.DarkPouw
 
 abbrev P : Nat := 2147483647
 
-private def trial (start : Nat) : Nat → Bool
-  | 0 => P % start != 0
-  | n+1 => trial start n && trial (start+2^n) n
-
-private theorem trial_spec (n start : Nat) (pass : trial start n = true)
-    (d : Nat) (lo : start ≤ d) (hi : d < start + 2^n) : P % d ≠ 0 := by
-  induction n generalizing start with
-  | zero =>
-    have he : d = start := by simp at hi; omega
-    subst d
-    simpa [trial] using pass
-  | succ n ih =>
-    simp only [trial, Bool.and_eq_true] at pass
-    rw [Nat.pow_succ] at hi
-    by_cases h : d < start + 2 ^ n
-    · exact ih start pass.1 lo h
-    · exact ih _ pass.2 (by omega) (by omega)
-
-set_option maxHeartbeats 4000000 in
-private theorem small : trial 2 16 = true := by decide +kernel
-
+/-- Reuse the kernel-checked M31 certificate for both Bonsai modules. -/
 theorem prime : IsPrime P := by
-  refine ⟨by decide, ?_⟩
-  intro d h hd hzero
-  by_cases hsmall : d < 2 + 2^16
-  · exact trial_spec 16 2 small d h hsmall hzero
-  obtain ⟨e, he⟩ := Nat.dvd_of_mod_eq_zero hzero
-  have he2 : 2 ≤ e := by
-    by_cases hz : e = 0
-    · simp [hz, P] at he
-    by_cases ho : e = 1
-    · rw [ho, Nat.mul_one] at he; omega
-    omega
-  have he3 : e < 2 + 2^16 := by
-    apply Classical.byContradiction
-    intro hf
-    have hx := Nat.mul_le_mul (Nat.le_of_not_gt hsmall) (Nat.le_of_not_gt hf)
-    rw [← he] at hx
-    exact (by decide : ¬ (2+2^16)*(2+2^16) ≤ P) hx
-  exact trial_spec 16 2 small e he2 he3 (Nat.mod_eq_zero_of_dvd ⟨d,by rw [he, Nat.mul_comm]⟩)
+  refine ⟨by decide, fun d h hd hzero => ?_⟩
+  have hg : Nat.gcd d P = 1 := BonsaiSyndrome.m31_is_prime d (by omega) hd
+  rw [Nat.gcd_eq_left (Nat.dvd_of_mod_eq_zero hzero)] at hg
+  omega
 
 abbrev F := Fin P
 
