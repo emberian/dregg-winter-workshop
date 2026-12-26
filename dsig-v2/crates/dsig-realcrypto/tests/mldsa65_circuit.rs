@@ -6,7 +6,7 @@ use std::time::Instant;
 use dsig_field::keccak::{PI_SRC, RC, RHO, State, keccak_f};
 use dsig_field::rng::XofRng;
 use dsig_piop::ZkVerifyError;
-use dsig_realcrypto::mldsa65::{BETA, GAMMA1, K, N, OMEGA, TAU, verify_trace};
+use dsig_realcrypto::mldsa65::{self, BETA, GAMMA1, K, N, OMEGA, TAU, verify_trace};
 use dsig_realcrypto::mldsa65_circuit::*;
 use dsig_realcrypto::pinned::Pinned;
 
@@ -33,6 +33,33 @@ fn descriptor_loads_under_its_pin() {
     println!("mldsa65_verify: rows {}, committed cells {}", c.rows(), c.committed_cells());
 }
 
+/// Every public column that the verifier fills is, cell for cell, the prover's.
+fn public_columns_are_the_tables(st: &Statement, a: &Assignment) {
+    let c = MlDsaCircuit::get();
+    let public = c.public_inputs(st);
+    for t in c.descriptor().tables() {
+        for col in t.columns().iter().filter(|col| col.kind() == dsig_piop::ir::ColumnKind::Public) {
+            let (fill, values) = (a.fill(t.name()), public.get(t.name(), col.name()).unwrap());
+            assert_eq!(values.len(), fill.rows());
+            assert!(values.iter().enumerate().all(|(r, &x)| x == fill.get(col.name(), r)), "{}.{}", t.name(), col.name());
+        }
+    }
+}
+
+#[test]
+fn public_columns_at_the_ends_of_their_ranges() {
+    // No signature is needed: the columns are the statement's whether or not the witness closes.
+    let (st, ch) = instance(0);
+    for (a_hat, t1, mu) in [(0, 0, 0), (mldsa65::Q - 1, (1 << 10) - 1, 0xff)] {
+        let mut st = st.clone();
+        st.a_hat.iter_mut().flatten().flatten().for_each(|x| *x = a_hat);
+        st.t1.iter_mut().flatten().for_each(|x| *x = t1);
+        st.mu = [mu; 64];
+        assert!(st.in_range());
+        public_columns_are_the_tables(&st, &MlDsaCircuit::get().assign(&st, &ch));
+    }
+}
+
 #[test]
 fn honest_kats_satisfy_the_descriptor() {
     let c = MlDsaCircuit::get();
@@ -44,13 +71,7 @@ fn honest_kats_satisfy_the_descriptor() {
         keccak_f(&mut expected_k8);
         assert_eq!(ch.kout[8], expected_k8, "KAT {i}: kout[8] = keccak_f(kout[7])");
         let a = c.assign(&st, &ch);
-        let public = c.public_inputs(&st);
-        for (table, name) in [("m", "pub"), ("kin", "mub")] {
-            let fill = a.fill(table);
-            let values = public.get(table, name).unwrap();
-            assert_eq!(values.len(), fill.rows());
-            assert!(values.iter().enumerate().all(|(r, &x)| x == fill.get(name, r)), "KAT {i}: {table}.{name}");
-        }
+        public_columns_are_the_tables(&st, &a);
         assert!(a.closes, "KAT {i}: every derived equation closes");
         assert_eq!(c.violations(&a), Vec::<String>::new(), "KAT {i}");
         assert!(a.keccak_holds(), "KAT {i}: kout is Keccak-f of kin (all 9 permutations)");

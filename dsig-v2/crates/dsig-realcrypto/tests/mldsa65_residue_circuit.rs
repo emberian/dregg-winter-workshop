@@ -85,6 +85,33 @@ fn inverse_ntt_of_a_hat_gives_the_negacyclic_product() {
     }
 }
 
+/// Every public column that the verifier fills is, cell for cell, the prover's.
+fn public_columns_are_the_tables(st: &Statement, a: &Assignment) {
+    let c = circuit();
+    let public = c.public_inputs(st);
+    for t in c.descriptor().tables() {
+        for col in t.columns().iter().filter(|col| col.kind() == dsig_piop::ir::ColumnKind::Public) {
+            let (fill, values) = (a.fill(t.name()), public.get(t.name(), col.name()).unwrap());
+            assert_eq!(values.len(), fill.rows());
+            assert!(values.iter().enumerate().all(|(r, &x)| x == fill.get(col.name(), r)), "{}.{}", t.name(), col.name());
+        }
+    }
+}
+
+#[test]
+fn public_columns_at_the_ends_of_their_ranges() {
+    // No signature is needed: the columns are the statement's whether or not the witness closes.
+    let (st, ch) = instance(0);
+    for (a_hat, t1, mu) in [(0, 0, 0), (Q - 1, (1 << 10) - 1, 0xff)] {
+        let mut st = st.clone();
+        st.a_hat.iter_mut().flatten().flatten().for_each(|x| *x = a_hat);
+        st.t1.iter_mut().flatten().for_each(|x| *x = t1);
+        st.mu = [mu; 64];
+        assert!(st.in_range());
+        public_columns_are_the_tables(&st, &circuit().assign(&st, &ch));
+    }
+}
+
 #[test]
 fn honest_kats_satisfy_the_descriptor() {
     let c = circuit();
@@ -92,13 +119,7 @@ fn honest_kats_satisfy_the_descriptor() {
         let tr = verify_trace(&k.pk, &k.m_prime, &k.sig).expect("decodes");
         let st = Statement::for_message(&k.pk, &k.m_prime).expect("public key");
         let a = c.assign(&st, &Choices::honest(&tr));
-        let public = c.public_inputs(&st);
-        for (table, name) in [("pa", "a"), ("pt", "t"), ("kin", "mub")] {
-            let fill = a.fill(table);
-            let values = public.get(table, name).unwrap();
-            assert_eq!(values.len(), fill.rows());
-            assert!(values.iter().enumerate().all(|(r, &x)| x == fill.get(name, r)), "KAT {i}: {table}.{name}");
-        }
+        public_columns_are_the_tables(&st, &a);
         assert!(a.closes, "KAT {i}: every derived equation closes");
         assert_eq!(c.violations(&a), Vec::<String>::new(), "KAT {i}");
         assert!(a.keccak_holds(), "KAT {i}");

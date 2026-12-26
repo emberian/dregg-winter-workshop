@@ -173,16 +173,49 @@ fn ecdsa_extracted_signature_is_rfc6979() {
         let a = c.assign(&q, &e, &ch);
         assert!(a.closes && c.violations(&a).is_empty());
         assert_eq!(c.signature(&a), (r, s));
-        let public = c.public_inputs(&qx, &qy, &e);
-        for (name, fill) in [("ec", &a.ec), ("fin", &a.fin), ("key", &a.key)] {
-            for col in c.descriptor().table(name).unwrap().1.columns() {
-                let values = public.get(name, col.name());
-                if col.kind() == dsig_piop::ir::ColumnKind::Public {
-                    let values = values.unwrap();
-                    assert_eq!(values.len(), fill.rows());
-                    assert!(values.iter().enumerate().all(|(i, &x)| x == fill.get(col.name(), i)), "{name}.{}", col.name());
-                } else if col.kind() == dsig_piop::ir::ColumnKind::Committed {
-                    assert!(values.is_none());
+        public_columns_are_the_tables(c, &q, &e, &a);
+    }
+}
+
+/// Every public column that the verifier fills is, cell for cell, the prover's, and it fills no committed one.
+fn public_columns_are_the_tables(c: &EcdsaCircuit, q: &Pt, e: &U256, a: &Assignment) {
+    let public = c.public_inputs(&q.x, &q.y, e);
+    for (name, fill) in [("ec", &a.ec), ("fin", &a.fin), ("key", &a.key)] {
+        for col in c.descriptor().table(name).unwrap().1.columns() {
+            let values = public.get(name, col.name());
+            if col.kind() == dsig_piop::ir::ColumnKind::Public {
+                let values = values.unwrap();
+                assert_eq!(values.len(), fill.rows());
+                assert!(values.iter().enumerate().all(|(i, &x)| x == fill.get(col.name(), i)), "{name}.{}", col.name());
+            } else if col.kind() == dsig_piop::ir::ColumnKind::Committed {
+                assert!(values.is_none());
+            }
+        }
+    }
+}
+
+#[test]
+fn ecdsa_public_columns_at_edge_statements() {
+    // The keys of the secrets 1 and n - 1, and the digests at the ends of the scalar field and of 256 bits. No
+    // signature is needed: the columns are the statement's whether or not the witness closes.
+    let (_, _, _, r, s) = rfc6979();
+    let minus = |m: &U256, x: u64| m.sbb(&U256([x, 0, 0, 0])).0;
+    let digests = [U256::ZERO, U256([1, 0, 0, 0]), minus(&N, 1), N, U256([u64::MAX; 4])];
+    for q in [Pt::affine(GX, GY), Pt::affine(GX, P.sbb(&GY).0)] {
+        for e in &digests {
+            let ch = Choices::honest(&q, e, &r, &s);
+            for c in [EcdsaCircuit::get(), EcdsaCircuit::get_a(), EcdsaCircuit::get_a_shared()] {
+                public_columns_are_the_tables(c, &q, e, &c.assign(&q, e, &ch));
+                // Read back by weight, the limbs are the statement: nothing of a 256-bit number is cut off.
+                let (lay, public) = (c.layout(), c.public_inputs(&q.x, &q.y, e));
+                for (table, name, v) in [("key", "qx", &q.x), ("key", "qy", &q.y), ("fin", "e", e)] {
+                    for row in 0..2 {
+                        let back = (0..lay.l).rev().fold(Big::zero(), |acc, i| {
+                            let limb = public.get(table, &format!("{name}_l{i}")).unwrap()[row].value();
+                            acc.mul(&Big::pow2(lay.w)).add(&Big::from_u64(limb))
+                        });
+                        assert_eq!(back, Big::from_u256(v), "{table}.{name} row {row}");
+                    }
                 }
             }
         }
