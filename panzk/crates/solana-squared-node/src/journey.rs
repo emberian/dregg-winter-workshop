@@ -55,6 +55,20 @@ struct Journey {
     begun: Instant,
 }
 
+/// How long a node may be gone that starts again.
+const GONE: Duration = Duration::from_secs(30);
+
+/// `f`, tried again for as long as that when it fails: a node is killed and starts again while people use the network.
+fn patiently<T>(f: impl Fn() -> Result<T, String>) -> Result<T, String> {
+    let begun = Instant::now();
+    loop {
+        match f() {
+            Err(_) if begun.elapsed() < GONE => std::thread::sleep(Duration::from_millis(500)),
+            r => return r,
+        }
+    }
+}
+
 fn num(v: &Value) -> Result<u64, String> {
     v.as_u64().or_else(|| v.as_str()?.parse().ok()).ok_or_else(|| format!("not a number: {v}"))
 }
@@ -77,7 +91,7 @@ impl User {
 
 impl Journey {
     fn open(manifest: &Path, payer_key: &Path, patience: Duration) -> Result<Self, String> {
-        let m = NetworkManifest::load(manifest)?;
+        let m = patiently(|| NetworkManifest::load(manifest))?;
         let l1 = SolanaRpcL1Client::from_manifest(&m, Some(payer_key), None)?;
         Ok(Journey { m, l1, patience, begun: Instant::now() })
     }
@@ -124,15 +138,21 @@ impl Journey {
 
     fn ask(&self, path: &str, body: Option<&Value>) -> Result<Value, String> {
         let url = format!("{}{path}", self.m.light_client_url.trim_end_matches('/'));
-        let r = ureq::request(if body.is_some() { "POST" } else { "GET" }, &url).timeout(Duration::from_secs(300));
-        let sent = match body {
-            Some(b) => r.set("Content-Type", "application/json").send_string(&b.to_string()),
-            None => r.call(),
+        let once = || {
+            let r = ureq::request(if body.is_some() { "POST" } else { "GET" }, &url).timeout(Duration::from_secs(300));
+            let sent = match body {
+                Some(b) => r.set("Content-Type", "application/json").send_string(&b.to_string()),
+                None => r.call(),
+            };
+            match sent {
+                // What a front says when the node behind it does not answer.
+                Err(ureq::Error::Status(s @ (502 | 504), _)) => Err(format!("{url}: status code {s}")),
+                Ok(r) | Err(ureq::Error::Status(_, r)) => r.into_json::<Value>().map_err(|e| format!("{url}: {e}")),
+                Err(e) => Err(e.to_string()),
+            }
         };
-        let mut v: Value = match sent {
-            Ok(r) | Err(ureq::Error::Status(_, r)) => r.into_json().map_err(|e| format!("{url}: {e}"))?,
-            Err(e) => return Err(e.to_string()),
-        };
+        // A question that moves nothing is asked again. Of any other its asker has to look first whether it was heard.
+        let mut v = if body.is_none() { patiently(once) } else { once() }?;
         v.get_mut("ok").map(Value::take).ok_or_else(|| v["error"].as_str().map_or_else(|| format!("{url}: no answer"), str::to_owned))
     }
 
@@ -660,15 +680,38 @@ impl Journey {
 
         let mut seller = ShieldedWallet::open(dir, "shielded-seller")?;
         let seller_payee = seller.next_payee();
-        self.ask("/faucet", Some(&json!({ "address": hex::encode(seller_payee.0) })))?;
+        let mut asked = false;
+        self.until("the faucet to pay", || {
+            // Whoever did not hear its answer looks whether it has paid.
+            if asked {
+                self.certified()?;
+                if !seller.scan(&self.ask("/state", None)?, pool_env.amm.asset)?.0.is_empty() {
+                    return Ok(Some(()));
+                }
+            }
+            asked = true;
+            self.ask("/faucet", Some(&json!({ "address": hex::encode(seller_payee.0) }))).map(|_| Some(()))
+        })?;
         self.certified()?;
 
         // Others trade here too, and the sum of a batch's orders is opened and never one of them. So an order may wait for another, be summed with some that it meets no price with, or be met by a
         // stranger's. Whichever is not met is offered anew: its note is not spent, and no order is in two sums.
         let (mut bought, mut sold) = (None, None);
+        // The change and the nullifier of each order that went out, bought and sold: the node may have met one and been gone before it said so. Then the change is among the notes, and the order is not offered
+        // again.
+        let mut offered = [vec![], vec![]];
         self.until("both flow orders to be met", || {
             self.certified()?;
             let state = self.ask("/state", None)?;
+            let leaves = state["of"]["leaves"].as_array().ok_or("state.of.leaves is not an array")?;
+            for (went, done) in offered.iter().zip([&mut bought, &mut sold]) {
+                if done.is_none() {
+                    *done = went.iter().find(|(change, _)| leaves.iter().any(|l| l.as_str() == Some(&hex::encode(change)))).map(|(change, nf)| (Value::Null, *change, *nf));
+                }
+            }
+            if bought.is_some() && sold.is_some() {
+                return Ok(Some(()));
+            }
             let slot = num(&state["slot"])?;
             let (buyer_notes, tree) = buyer.scan(&state, pool_env.amm.asset)?;
             let (seller_notes, _) = seller.scan(&state, pool_env.amm.asset)?;
@@ -679,6 +722,9 @@ impl Journey {
                 .ok_or("seller USD note from /faucet not found or too small for 1 lot")?;
             let buy = bought.is_none().then(|| self.build_flow_order(pool_env, &flow_key, &ladder, buyer, &buy_owned, &tree, FlowSide::Buy, buy_collateral, 80, slot)).transpose()?;
             let sell = sold.is_none().then(|| self.build_flow_order(pool_env, &flow_key, &ladder, &mut seller, &sell_owned, &tree, FlowSide::Sell, sell_collateral, 50, slot)).transpose()?;
+            for (went, order) in offered.iter_mut().zip([&buy, &sell]) {
+                went.extend(order.as_ref().map(|(_, change, nf)| (*change, *nf)));
+            }
             // Together, so that one batch may have both.
             let [b, a] = std::thread::scope(|s| {
                 [&buy, &sell].map(|o| o.as_ref().map(|(body, ..)| s.spawn(move || self.ask("/swap", Some(body))))).map(|t| t.map(|t| t.join().unwrap_or_else(|_| Err("a thread that offered an order panicked".into()))))
@@ -698,8 +744,7 @@ impl Journey {
             }
         })?;
         let ((_, buy_change_cm, buy_nf), (sold, _, sell_nf)) = bought.zip(sold).ok_or("orders that were met and are gone")?;
-        let seller_money_cm = sold["money"].as_str().ok_or("no money note")?;
-        let clearing_tick = num(&sold["clearing_tick"])?;
+        let seller_money_cm = sold["money"].as_str();
         self.certified()?;
 
         let after = self.ask("/state", None)?;
@@ -708,6 +753,7 @@ impl Journey {
             return Err(format!("expected >= 2 filled orders in Op::Flow clearing, got {cleared}"));
         }
         let cleared_seq = num(&cleared["seq"])?;
+        let clearing_tick = num(if sold.is_null() { &cleared["clearing_tick"] } else { &sold["clearing_tick"] })?;
 
         // Verify both wallets scan their 2 output `DRGPOOL5` notes (plus buyer's change note).
         let (buyer_after, _) = buyer.scan(&after, pool_env.amm.asset)?;
@@ -718,7 +764,7 @@ impl Journey {
         if !buyer_after.iter().any(|(_, o)| o.note.asset_id == amm::note_asset(pool_env.amm.asset) && o.note.amount > 0) {
             return Err("buyer did not receive positive USD goods DRGPOOL5 payout note".into());
         }
-        if !seller_after.iter().any(|(_, o)| hex::encode(o.note.commitment()) == seller_money_cm && o.note.asset_id == amm::note_asset(NATIVE) && o.note.amount > 0) {
+        if !seller_after.iter().any(|(_, o)| seller_money_cm.is_none_or(|cm| hex::encode(o.note.commitment()) == cm) && o.note.asset_id == amm::note_asset(NATIVE) && o.note.amount > 0) {
             return Err("seller did not receive positive NATIVE money DRGPOOL5 payout note".into());
         }
 

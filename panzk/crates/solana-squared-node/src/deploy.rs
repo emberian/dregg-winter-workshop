@@ -642,6 +642,14 @@ pub fn emit_deployment(manifest: &ClusterManifest, out_dir: &Path, start: Start<
         }
     }
 
+    for (what, here, there) in [("explorer_url", &manifest.explorer_url, &mut network.explorer_url), ("layers_url", &manifest.layers_url, &mut network.layers_url)] {
+        let Some(url) = here else { continue };
+        if !url_ok(url) {
+            return Err(format!("{what} is not a plain http(s) URL"));
+        }
+        *there = Some(url.trim_end_matches('/').into());
+    }
+
     // Their keys are vouched for by seats, and where they are is this file's to say.
     match (&mut network.relays, &manifest.relays) {
         (Some(p), Some(hosts)) => {
@@ -787,8 +795,11 @@ mod tests {
     #[test]
     fn a_cluster_becomes_units_configs_and_a_script_that_parses() {
         let dir = tempfile::tempdir().unwrap();
-        let (m, out) = (cluster(dir.path()), dir.path().join("out"));
+        let (mut m, out) = (cluster(dir.path()), dir.path().join("out"));
+        m.explorer_url = Some("http://host9.example:7300/".into());
         let written = emit_systemd_deployment(&m, &out).unwrap();
+        let network = NetworkManifest::load(out.join("network.toml")).unwrap();
+        assert_eq!((network.explorer_url.as_deref(), network.layers_url), (Some("http://host9.example:7300"), None));
         assert_eq!(written.len(), 2 * m.nodes.len() + 2 + 3 + crate::book::STATEMENTS.len());
         // Strangers learn of the two relays, and each knows where to send what it gets and no more.
         let route = crate::onion::OnionRoute::of(&NetworkManifest::load(out.join("network.toml")).unwrap().for_strangers()).unwrap();

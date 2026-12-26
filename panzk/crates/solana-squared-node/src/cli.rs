@@ -1412,6 +1412,8 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
         binary_path: "target/release/solana-squared".into(),
         network_manifest: network.clone(),
         fault_bound: f,
+        explorer_url: None,
+        layers_url: None,
         relays: manifest.relays.as_ref().map(|p| {
             let on = |unit_name: &str, addr: &String| RelayHost {
                 unit_name: unit_name.into(),

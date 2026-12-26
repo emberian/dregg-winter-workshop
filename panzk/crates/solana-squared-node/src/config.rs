@@ -982,6 +982,12 @@ pub struct ClusterManifest {
     /// Without it the deployed network names no relays.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relays: Option<RelayHosts>,
+    /// Where the light client reaches the explorer and what shows the layers, which this deployment does not start. Without them it is where the network's manifest says, and an address of a loopback there
+    /// is one of the light client's own host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explorer_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layers_url: Option<String>,
 }
 
 impl ClusterManifest {

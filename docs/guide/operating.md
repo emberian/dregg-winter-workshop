@@ -72,7 +72,7 @@ It reads the manifest, the keys and who can read them, the log, the port, the va
 
 ## Several machines
 
-`keygen` writes `cluster.toml` with every node on this machine. Fill in each node's `ssh_host`, `ssh_user`, `remote_dir`, `bind_addr` and `public_url`, then:
+`keygen` writes `cluster.toml` with every node on this machine. Fill in each node's `ssh_host`, `ssh_user`, `remote_dir`, `bind_addr` and `public_url`. If an explorer or `solana-squared layers` runs on another machine than the light client, add `explorer_url` or `layers_url` at the top: where the light client reaches it. Then:
 
 ```sh
 solana-squared deploy-systemd --manifest <dir>/cluster.toml --out-dir rollout

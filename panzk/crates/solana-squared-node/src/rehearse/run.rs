@@ -311,6 +311,8 @@ fn line(r: &Running<'_>, n: u32, front: &str, dir: &Path, payer: &Path, done: &A
             drop(b);
             let text = fs::read_to_string(at.join("log")).unwrap_or_default();
             r.fails(format!("person {n}-{i}: {} ({})", text.lines().last().unwrap_or("said nothing"), at.join("log").display()));
+            // Nobody comes sooner behind one who was turned away at the door.
+            std::thread::sleep(Duration::from_secs(10).saturating_sub(t.elapsed()));
         }
     }
     Ok(())
