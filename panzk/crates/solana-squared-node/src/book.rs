@@ -2137,8 +2137,13 @@ impl Work {
                 if let Some(k) = other {
                     let (auth, shown) = authority(auth_hex, signer_pubkey_hex.as_deref())?;
                     let theirs = amount(-(lamports as i128) - gone)?;
-                    legs.insert(usize::from(theirs >= 0), leg(*k, *other_new_commitment, theirs, (token.0, -token.1), auth));
-                    proofs.extend(shown);
+                    // Claimed legs consume proofs in transaction order. A one-time
+                    // signature travels on the leg itself and consumes no proof.
+                    let at = usize::from(theirs >= 0);
+                    legs.insert(at, leg(*k, *other_new_commitment, theirs, (token.0, -token.1), auth));
+                    if let Some(proof) = shown {
+                        proofs.insert(at, proof);
+                    }
                 }
                 let exits = exits.iter().map(|(to, n)| Ok(Crossing::value(key_of(&decode_hex_exact("an exit's address", to)?), *n))).collect::<Result<Vec<_>, String>>()?;
                 self.run(&Transaction { salt: *salt, legs, exits, fee: *fee, ..Transaction::default() }, proofs)?;
