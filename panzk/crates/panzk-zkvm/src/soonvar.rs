@@ -84,6 +84,15 @@ pub enum SoonError {
     UnknownTrigger(u64),
 }
 
+/// The records whose values `id` adds to its own for a conserved sum.
+fn sum_peers(constraints: &[SoonConstraint], id: SoonId) -> impl Iterator<Item = SoonId> + '_ {
+    let named = |c: &SoonConstraint| match c {
+        SoonConstraint::CrossSoonRace { required_conserved_sum: Some(_), peer_soon_ids, .. } => peer_soon_ids.clone(),
+        _ => vec![],
+    };
+    constraints.iter().flat_map(named).filter(move |p| *p != id)
+}
+
 fn ts256_32(tag: &[u8], parts: &[&[u8]]) -> [u8; 32] {
     let mut buf = Vec::with_capacity(tag.len() + 64);
     buf.extend_from_slice(&(tag.len() as u64).to_le_bytes());
@@ -689,6 +698,18 @@ impl SoonTable {
             });
         }
         check_membranes_live(registry, &membrane_stack)?;
+        // A conserved sum is checked by the record that resolves last, once every peer it names has a value. Records that wait for
+        // each other, two or a ring of more, would never have one and would expire with nothing said: refuse the one that closes the ring.
+        let mut seen = BTreeSet::new();
+        let mut waits: Vec<SoonId> = sum_peers(&constraints, soon_id).collect();
+        while let Some(p) = waits.pop() {
+            if p == soon_id {
+                return Err(SoonError::ConstraintRefused("a conserved sum that waits for itself"));
+            }
+            if seen.insert(p) && let Some(peer) = self.entries.get(&p).filter(|peer| !peer.is_resolved()) {
+                waits.extend(sum_peers(&peer.constraints, p));
+            }
+        }
         let effective_bound = initial_bound.join(initial_bound_from_constraints(&constraints));
         let full_membrane_root = full_membrane_stack_root(&membrane_stack);
         let header = SoonPortHeader {
@@ -1360,6 +1381,28 @@ mod tests {
 
     fn test_salt(k: u64) -> [u64; 4] {
         [k + 1, k + 2, k + 3, k + 4]
+    }
+
+    #[test]
+    fn a_ring_of_conserved_sums_is_refused_when_it_closes() {
+        let reg = MembraneRegistry::new();
+        let mut table = SoonTable::new(64);
+        let sum = |peers| vec![SoonConstraint::CrossSoonRace { race_group_id: 7, peer_soon_ids: peers, required_conserved_sum: Some(100) }];
+        let add = |table: &mut SoonTable, id, constraints| table.allocate_with_id(id, &reg, 1, 2, PipelineMode::Arg, [1; 50], vec![], vec![],
+            0, 100, [0; 32], IntervalBound::Unbounded, constraints, test_salt(id)).map(|r| r.soon_id);
+        let ring = Err(SoonError::ConstraintRefused("a conserved sum that waits for itself"));
+        // One record states the sum and waits for the others, which state none. Its own name among its peers is not a wait.
+        assert_eq!(add(&mut table, 1, sum(vec![1, 2])), Ok(1));
+        assert_eq!(add(&mut table, 2, sum(vec![1])), ring);
+        assert!(table.get(2).is_none());
+        assert_eq!(add(&mut table, 2, vec![]), Ok(2));
+        // Through records between, and through one that is named before it is there.
+        assert_eq!(add(&mut table, 3, sum(vec![4])), Ok(3));
+        assert_eq!(add(&mut table, 4, sum(vec![5])), Ok(4));
+        assert_eq!(add(&mut table, 5, sum(vec![6, 3])), ring);
+        assert_eq!(add(&mut table, 5, sum(vec![6])), Ok(5));
+        assert_eq!(add(&mut table, 6, sum(vec![2, 4])), ring);
+        assert_eq!(add(&mut table, 6, sum(vec![2])), Ok(6));
     }
 
     #[test]
