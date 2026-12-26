@@ -809,6 +809,7 @@ dependencies = [
  "dsig-realcrypto",
  "dsig-sheetpan",
  "dsig-slab",
+ "ml-dsa",
  "panzk-passkey",
  "zeroize",
 ]

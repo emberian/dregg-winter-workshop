@@ -223,13 +223,13 @@ function LivingExchange(p: { session: Session; mode: Mode; text: string; clearSe
       const need = committee(), snapshot = goal() === "snapshot";
       if ((snapshot || need) && !new RegExp("^[a-f0-9]{" + (snapshot ? 64 : 100) + "}$", "i").test(pin()))
         throw new Error("Enter the pin you obtained separately.");
-      if (need && !/^(00[\da-f]{144}|01[\da-f]{160})$/i.test(ticket())) throw new Error("Enter a PayWord or GGM ticket in hex.");
+      if (need && !/^(5254303300[\da-f]{2788}|5254303301[\da-f]{10236})$/i.test(ticket())) throw new Error("Enter a private v3 PayWord or signed ticket in hex.");
       request = { action: "begin", text, goal: goal(), pin: pin(), token: ticket(), chain: chain(), scheme: scheme(),
         descriptor: snapshot || need ? await file(64 << 20) : new Uint8Array() };
     } else if (step() === "ready" && goal() === "seal") {
       request = { action: "seal", id: current.id, bytes: await file(16 << 10), slot: slot(), expiry: expiry() };
     } else {
-      request = { action: step() === "ready" ? "open" : "reply", id: current.id, bytes: await file(128 << 10) };
+      request = { action: step() === "ready" ? "open" : "reply", id: current.id, bytes: await file(step() === "blind" ? 256 << 10 : 128 << 10) };
     }
     try {
       // Reading a file can outlive its tab. Never clear a newer locator or
@@ -286,7 +286,7 @@ function LivingExchange(p: { session: Session; mode: Mode; text: string; clearSe
     <Show when={answer()?.bytes.length}>
       <button type="button" onClick={download}>Download {step() === "sealed" ? "sealed record" : step() === "blind" ? "blind request for the test committee" : "vPIR query for the test mirror"}</button>
     </Show>
-    <Show when={step() === "blind"}><p class="fine">The blind request includes your single-use ticket. Use it only with your test committee. Keep this tab open until its replies arrive.</p></Show>
+    <Show when={step() === "blind"}><p class="fine">The blind request includes a signature from your single-use ticket. Use it only with your test committee. Keep this tab open until its replies arrive.</p></Show>
     <Show when={step() === "absent"}><p>No matching record in this snapshot.</p></Show>
     <Show when={opened()} keyed>{r => <>
       <p>{r.pinned ? "Checked against the pinned snapshot." : "The record opened. Its owner and freshness have no ledger confirmation."}</p>

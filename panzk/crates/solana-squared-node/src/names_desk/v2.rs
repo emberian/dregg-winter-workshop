@@ -13,6 +13,8 @@
 //! from `ToprfSeat::export_private`, `rate.json` decoded by [`PrivateSeat`]
 //! and a pre-created append-only `spent.bin` in `names-v2/`. Never reset
 //! the ticket log under an existing issuer. Do not retain master seeds.
+//! Use fresh v3 credentials. Store the public issuer pin in rate.json.
+//! Each spent record is a u32 little-endian length and a bound v3 token.
 //!
 //! # Wire protocol
 //!
@@ -97,6 +99,7 @@ fn snapshot(v: &Value) -> Result<Hash, String> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PrivateSeat {
+    /// RateIssuer::issuer_pin(), the public verification key commitment.
     issuer: Hash,
     quorum: Vec<u16>,
     #[serde(default)]
@@ -126,23 +129,26 @@ impl BlindSeat {
         for (id, tip, n) in cfg.paywords { meter.enroll_payword_chain(id, tip, n); }
         let mut spent = File::options().read(true).append(true).open(dir.join("spent.bin")).map_err(err)?;
         spent.try_lock().map_err(err)?;
-        let mut size = [0];
-        while spent.read(&mut size).map_err(err)? != 0 {
-            let mut b = vec![0; size[0] as usize];
+        let mut size = [0; 4];
+        while spent.read(&mut size[..1]).map_err(err)? != 0 {
+            spent.read_exact(&mut size[1..]).map_err(err)?;
+            let len = u32::from_le_bytes(size) as usize;
+            if len == 0 || len > BoundRateToken::MAX_BYTES { return Err("invalid ticket length".into()); }
+            let mut b = vec![0; len];
             spent.read_exact(&mut b).map_err(err)?;
-            meter.verify_and_consume(&RateToken::from_bytes(&b).ok_or("invalid ticket log")?).map_err(err)?;
+            let token = BoundRateToken::from_bytes(&b).ok_or("invalid ticket log")?;
+            meter.restore(&token, seat.seat_id(), &cfg.quorum).map_err(err)?;
         }
         Ok(Self { seat, params, quorum: cfg.quorum, meter, spent: Some(spent) })
     }
 
     fn evaluate(&mut self, b: &[u8]) -> Result<Vec<u8>, String> {
         let req = ToprfBlindRequest::from_bytes(b).ok_or("bad blind request")?;
-        let seed = panzk_zkvm::fresh_zk_seed(b"solana-squared.toprf-seat/v2", [0; 32]).map_err(err)?;
         let mut next = self.meter.clone();
-        let share = self.seat.evaluate_blind(&self.params, &req, &self.quorum, &mut next, &seed).map_err(err)?;
+        let share = self.seat.evaluate_blind(&self.params, &req, &self.quorum, &mut next).map_err(err)?;
         let token = req.rate_token.to_bytes();
         let mut file = self.spent.take().ok_or("reopen the ticket log")?;
-        file.write_all(&[u8::try_from(token.len()).map_err(err)?]).map_err(err)?;
+        file.write_all(&u32::try_from(token.len()).map_err(err)?.to_le_bytes()).map_err(err)?;
         file.write_all(&token).map_err(err)?;
         file.sync_all().map_err(err)?;
         self.spent = Some(file);

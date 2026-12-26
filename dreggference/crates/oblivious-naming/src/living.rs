@@ -260,19 +260,8 @@ impl NameLocator {
             ToprfClient::blind_deterministic(params, &scope, &input, rate_token, blind_seed)?;
         let quorum_ids: Vec<u16> = quorum_seats.iter().map(|s| s.seat_id()).collect();
         let mut evals = Vec::with_capacity(quorum_seats.len());
-        for (idx, seat) in quorum_seats.iter().enumerate() {
-            let mut seat_seed = *blind_seed;
-            seat_seed[0] ^= (idx as u8).wrapping_add(0xA5);
-            seat_seed[31] ^= seat.seat_id() as u8;
-            // Each seat independently checks the caller's rate-limit token on a clone of admission
-            // state, advancing `admission` once across the broadcast request.
-            let resp = if idx == 0 {
-                seat.evaluate_blind(params, &req, &quorum_ids, admission, &seat_seed)?
-            } else {
-                let mut replica = admission.clone_without_last_consume();
-                seat.evaluate_blind(params, &req, &quorum_ids, &mut replica, &seat_seed)?
-            };
-            evals.push(resp);
+        for seat in quorum_seats {
+            evals.push(seat.evaluate_blind(params, &req, &quorum_ids, admission)?);
         }
         let out = ToprfClient::unblind(params, &blind_state, &quorum_ids, &evals)?;
         Ok((out.name_key, out.k_enc))

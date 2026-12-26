@@ -4,7 +4,7 @@ use oblivious_naming::{
     ledger,
     living::{LivingPrincipalRecord, RoutedCapSlot::*},
     remote::active::RecordServer,
-    toprf::{RateTokenAdmission, ToprfBlindRequest, ToprfCommitteeSetup},
+    toprf::{RateIssuer, RateTokenAdmission, ToprfBlindRequest, ToprfCommitteeSetup},
 };
 use serde_json::{Value, json};
 use solana2_names::Desk;
@@ -78,11 +78,12 @@ fn blind_unblind_checks_real_seats_and_consumes_state() {
     {
         let mut sealed = vec![];
         for n in 1..=4u8 {
-            let admission = RateTokenAdmission::new(7, [99; 32]);
-            let token = admission.issue_ggm_ticket(n.into(), [n; 32]);
+            let issuer = RateIssuer::new([99; 32]);
+            let admission = RateTokenAdmission::new(7, issuer.issuer_pin());
+            let token = issuer.issue(7, &[0, 1], [n; 32]).unwrap();
             let op = json!({"begin":{"instance":"00".repeat(32), "locator":locator,
                 "random":hex::encode([n; 32]),"committee":hex::encode(setup.public.toprf_key_commit),
-                "token":hex::encode(token.to_bytes())}});
+                "token":hex::encode(&token.to_bytes()[..])}});
             let server = if n == 4 {
                 Some(RecordServer::new(ledger::scope(&[0; 32]), 7, Some(&setup.public), &[sealed.clone()]).unwrap())
             } else {
@@ -99,10 +100,10 @@ fn blind_unblind_checks_real_seats_and_consumes_state() {
             let (_, wire) = call(&mut d, op, descriptor).unwrap();
             let req = ToprfBlindRequest::from_bytes(&wire).unwrap();
             let mut reply = vec![];
-            for (i, seat) in setup.seats[..2].iter().enumerate() {
+            for seat in &setup.seats[..2] {
                 // Each independent seat consumes its own copy of the issued ticket.
                 let share =
-                    seat.evaluate_blind(&setup.public, &req, &[0, 1], &mut admission.clone(), &[n + i as u8; 32]).unwrap();
+                    seat.evaluate_blind(&setup.public, &req, &[0, 1], &mut admission.clone()).unwrap();
                 reply.extend(share.to_bytes());
             }
             if n == 3 {

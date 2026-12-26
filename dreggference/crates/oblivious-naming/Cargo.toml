@@ -8,7 +8,7 @@ description = "Names registered by a proof that does not show them, looked up by
 [features]
 default = ["attested", "silent-preonboard"]
 # Committee seats persist a punctured schedule and a durable release log.
-silent-preonboard = ["dep:dregg-belt", "dep:ml-dsa", "dep:pqtr-core", "dep:pqtr-sched"]
+silent-preonboard = ["dep:dregg-belt", "dep:pqtr-core", "dep:pqtr-sched"]
 # Names that a notary or a gate's committee vouches for, and delivery by them.
 attested = ["dep:dsig-dark-coord", "dep:panzk-zktls"]
 
@@ -24,7 +24,7 @@ dsig-field = { workspace = true, features = ["std"] }
 dsig-realcrypto = { workspace = true }
 dsig-sheetpan = { workspace = true }
 dsig-slab = { workspace = true }
-ml-dsa = { version = "0.1.1", default-features = false, features = ["alloc", "zeroize"], optional = true }
+ml-dsa = { version = "0.1.1", default-features = false, features = ["alloc", "zeroize"] }
 panzk-passkey = { workspace = true }
 panzk-zktls = { workspace = true, optional = true }
 pqtr-core = { git = "https://github.com/emberian/pqtr", rev = "756c413fcb9c4c6eb1c6316c92536dfdeed498f9", optional = true }

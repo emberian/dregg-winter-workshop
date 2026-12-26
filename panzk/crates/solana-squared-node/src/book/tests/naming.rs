@@ -148,8 +148,9 @@ fn metered_toprf_survives_a_seat_restart() {
     let params = &committee.public;
     let (t, scope, _) = cluster(dir.path(), Some(params), vec![]);
     let meta = t.state.names.v2_metadata(true).unwrap();
-    let issuer = [52u8; 32];
-    let token = RateTokenAdmission::new(params.epoch, issuer).issue_ggm_ticket(77, [18; 32]);
+    let mint = RateIssuer::new([52u8; 32]);
+    let issuer = mint.issuer_pin();
+    let token = mint.issue(params.epoch, &[0], [18; 32]).unwrap();
     let (req, client) = ToprfClient::blind_deterministic(params, &scope, b"alice", token, &[15; 32]).unwrap();
     let path = format!("toprf/{}", hex::encode(params.toprf_key_commit));
     std::fs::write(dir.path().join("seat.bin"), committee.seats[0].export_private().as_slice()).unwrap();

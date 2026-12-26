@@ -203,16 +203,17 @@ fn resolve_discovery(
 ) -> MultiKeyFmdPublicKey {
     use oblivious_naming::{
         living::{LivingPrincipalRecord, NameLocator, RoutedCapSlot, ZookoNameResolver},
-        toprf::{RateTokenAdmission, ToprfCommitteeSetup},
+        toprf::{RateIssuer, RateTokenAdmission, ToprfCommitteeSetup},
         vpir::{COMPACT_RECORD_ROW_BYTES, CapabilityBlobStore, CompactRecordHeaderRow, seal_living_record},
     };
 
     let locator = NameLocator::GlobalHandle { handle: "alice".into() };
     let committee = ToprfCommitteeSetup::deal_deterministic(root.epoch, 2, 3, &[38; 32]).unwrap();
-    let mut admission = RateTokenAdmission::new(root.epoch, [39; 32]);
+    let issuer = RateIssuer::new([39; 32]);
+    let mut admission = RateTokenAdmission::new(root.epoch, issuer.issuer_pin());
     let mut derive = |seats: [usize; 2], seed: u8| {
         let quorum = seats.map(|i| &committee.seats[i]);
-        let ticket = admission.issue_ggm_ticket(5, [seed; 32]);
+        let ticket = issuer.issue(root.epoch, &seats.map(|i| i as u16), [seed; 32]).unwrap();
         locator.derive_keys_with_toprf(&committee.public, &quorum, &mut admission, ticket, &[seed + 2; 32]).unwrap()
     };
     let (name, write_key) = derive([0, 1], 71);

@@ -1792,7 +1792,8 @@ pub(crate) mod tests {
     fn public_locators_use_the_pinned_committee_for_lookup_and_opening() {
         let setup = ToprfCommitteeSetup::deal_deterministic(7, 2, 3, &[42; 32]).unwrap();
         let seats = [&setup.seats[0], &setup.seats[1]];
-        let mut admission = RateTokenAdmission::new(7, [99; 32]);
+        let issuer = crate::toprf::RateIssuer::new([99; 32]);
+        let mut admission = RateTokenAdmission::new(7, issuer.issuer_pin());
         let locators = [
             NameLocator::GlobalHandle { handle: "alice".into() },
             NameLocator::WebAttested {
@@ -1802,7 +1803,7 @@ pub(crate) mod tests {
         ];
         let mut entries = Vec::new();
         for (i, l) in locators.iter().enumerate() {
-            let ticket = admission.issue_ggm_ticket(1, [i as u8 + 3; 32]);
+            let ticket = issuer.issue(7, &[0, 1], [i as u8 + 3; 32]).unwrap();
             let (key, k) = l
                 .derive_keys_with_toprf(&setup.public, &seats, &mut admission, ticket, &[i as u8 + 1; 32])
                 .unwrap();
@@ -1830,7 +1831,7 @@ pub(crate) mod tests {
         let (mirror, mut client) = pair(&s);
         let state = s.dir_state_commit().unwrap();
         for (i, l) in locators.iter().enumerate() {
-            let token = admission.issue_ggm_ticket(2, [i as u8 + 5; 32]);
+            let token = issuer.issue(7, &[0, 1], [i as u8 + 5; 32]).unwrap();
             let committee = ToprfLookup {
                 params: &setup.public,
                 seats: &seats,
