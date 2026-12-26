@@ -215,8 +215,63 @@ private theorem e_sll16 (v : Word) : (ShiftOp.sll 16).eval v = v <<< 16 := rfl
 def msgVal (w : Nat → Word) (o j : Nat) : Word :=
   if j = 59 then (msgLin o 60).eval w &&& 0xffff#64 else (msgLin o j).eval w
 
-set_option maxRecDepth 200000 in
-set_option maxHeartbeats 8000000 in
+-- A byte shifted into place from the same word.
+private theorem byteOf_srl (x : Word) (s k k' : Nat) (hs : s + 8 * k = 8 * k') :
+    byteOf (x >>> s) k = byteOf x k' := by
+  apply byteOf_congr
+  intro i _
+  rw [BitVec.getLsbD_ushiftRight, ← Nat.add_assoc, hs]
+
+-- Through byte 171 the message words are just the two halves of each input word.
+private theorem msgVal_prefix (w : Nat → Word) (o p : Nat) (hp : p < 172) :
+    byteOf (msgVal w o (p / 4)) (p % 4) = imgByte w o p := by
+  have pos : imgByte w o p = byteOf (w (o + p / 8)) (p % 8) := by
+    by_cases h : p < 8
+    · rw [imgByte, ite_eq_left h, Nat.div_eq_of_lt h, Nat.mod_eq_of_lt h, Nat.add_zero]
+    rw [imgByte, ite_eq_right h, ite_eq_left (by omega),
+      show o + 1 + (p - 8) / 8 = o + p / 8 by omega, show (p - 8) % 8 = p % 8 by omega]
+  rw [pos, msgVal, ite_eq_right (by omega), msgLin]
+  by_cases hj : p / 4 < 42
+  · rw [ite_eq_left hj]
+    by_cases h : p / 4 % 2 = 0
+    · simp only [h, ↓reduceIte, wd, WordLin.eval_word, show p / 4 / 2 = p / 8 by omega,
+        show p % 4 = p % 8 by omega]
+    · simp only [h, ↓reduceIte, sh, WordLin.eval_shift, e_srl32, show p / 4 / 2 = p / 8 by omega]
+      exact byteOf_srl _ _ _ _ (by omega)
+  rw [ite_eq_right hj, ite_eq_left (by omega), wd, WordLin.eval_word,
+    show p / 8 = 21 by omega, show p % 4 = p % 8 by omega]
+
+-- A message word straddling two input words takes two bytes from each.
+private theorem byteOf_join (x y : Word) (k : Nat) (hk : k < 4) :
+    byteOf ((x >>> 48) ^^^ (y <<< 16)) k =
+      if k < 2 then byteOf x (6 + k) else byteOf y (k - 2) := by
+  split <;> apply byteOf_congr <;> intro i hi <;>
+    rw [BitVec.getLsbD_xor, BitVec.getLsbD_ushiftRight, BitVec.getLsbD_shiftLeft,
+      decide_eq_true (show 8 * k + i < 64 by omega), Bool.true_and]
+  · rw [decide_eq_true (show 8 * k + i < 16 by omega), Bool.not_true, Bool.false_and,
+      Bool.xor_false, show 48 + (8 * k + i) = 8 * (6 + k) + i by omega]
+  · rw [decide_eq_false (show ¬ 8 * k + i < 16 by omega), Bool.not_false, Bool.true_and,
+      BitVec.getLsbD_of_ge x _ (by omega), Bool.false_xor,
+      show 8 * k + i - 16 = 8 * (k - 2) + i by omega]
+
+-- The remaining full words of the owner and key alternate between a shift and a join.
+private theorem msgVal_suffix (w : Nat → Word) (o p : Nat) (lo : 176 ≤ p) (hi : p < 236) :
+    byteOf (msgVal w o (p / 4)) (p % 4) = imgByte w o p := by
+  rw [imgByte, ite_eq_right (by omega), ite_eq_right (by omega), ite_eq_right (by omega),
+    msgVal, ite_eq_right (by omega), msgLin, ite_eq_right (by omega), ite_eq_right (by omega),
+    ite_eq_right (by omega), ite_eq_left (by omega)]
+  by_cases h : (4 * (p / 4) - 174) % 8 = 2
+  · simp only [h, ↓reduceIte, sh, WordLin.eval_shift, e_srl16]
+    rw [show (4 * (p / 4) - 174) / 8 = (p - 174) / 8 by omega]
+    exact byteOf_srl _ _ _ _ (by omega)
+  · simp only [h, ↓reduceIte, sh, WordLin.eval_xor, WordLin.eval_shift, e_srl48, e_sll16]
+    rw [byteOf_join _ _ _ (by omega)]
+    split
+    · rw [show (4 * (p / 4) - 174) / 8 = (p - 174) / 8 by omega,
+        show 6 + p % 4 = (p - 174) % 8 by omega]
+    · rw [show o + 23 + (4 * (p / 4) - 174) / 8 + 1 = o + 23 + (p - 174) / 8 by omega,
+        show p % 4 - 2 = (p - 174) % 8 by omega]
+
 /-- **The packed message words hold the image's bytes.** For every trace
     satisfying the packing rows and the lattice rows' mask row, the 238
     bytes the lattice rows read are the byte stream of the 31 image words at
@@ -264,12 +319,18 @@ theorem pack_stream (w : Nat → Word) (b o : Nat) (hp : ∀ r ∈ packRows b o,
   have execEl : ∀ i (h : i < 64), (w (o + 22))[i] = false := fun i h => by
     rw [← BitVec.getLsbD_eq_getElem]; exact execBit i
   have key : ∀ p, p < 238 → byteOf (msgVal w o (p / 4)) (p % 4) = imgByte w o p := by
-    simp only [forall_lt_succ, forall_lt_zero, true_and]
-    repeat' apply And.intro
+    intro p h
+    by_cases pre : p < 172
+    · exact msgVal_prefix w o p pre
+    by_cases mid : 176 ≤ p ∧ p < 236
+    · exact msgVal_suffix w o p mid.1 mid.2
+    -- Only the word crossing the executable flag and the final masked word are special.
+    rcases (show p = 172 ∨ p = 173 ∨ p = 174 ∨ p = 175 ∨ p = 236 ∨ p = 237 by omega)
+      with rfl | rfl | rfl | rfl | rfl | rfl
     all_goals
       simp (config := {decide := true}) only [msgVal, msgLin, imgByte, Nat.reduceDiv, Nat.reduceMod,
-        Nat.reduceSub, Nat.reduceAdd, Nat.reduceMul, ↓reduceIte, wd, sh, WordLin.eval_xor,
-        WordLin.eval_word, WordLin.eval_shift, e_srl32, e_srl16, e_srl48, e_sll8, e_sll16,
+        Nat.reduceSub, Nat.reduceAdd, ↓reduceIte, sh, WordLin.eval_xor,
+        WordLin.eval_shift, e_srl32, e_srl48, e_sll8, e_sll16,
         Nat.add_assoc]
     all_goals apply byteOf_congr
     all_goals simp only [forall_lt_succ, forall_lt_zero, true_and]
