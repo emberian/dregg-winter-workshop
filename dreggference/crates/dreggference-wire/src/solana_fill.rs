@@ -105,8 +105,7 @@ mod tests {
     use super::*;
     use crate::interchain::{InterchainSettlementVerifier, SolanaOriginPayout};
 
-    #[test]
-    fn lean_target_log_to_open_origin() {
+    fn open_order() -> (SolanaFillLane, SolanaOpenOrder, CrossChainCoReceiptTerms) {
         let lane = SolanaFillLane {
             program: [1; 32],
             genesis: [2; 32],
@@ -132,6 +131,73 @@ mod tests {
             drglink_bus_commit48: core::array::from_fn(|i| i as u8),
             nonce: order.intent_nonce(lane.scope()).unwrap(),
         };
+        (lane, order, terms)
+    }
+
+    /// Same expiry, grace and clocks as InterchainRefund.Challenge.inclusion_deadline.
+    /// A root can exist before a refund without a claim having been included.
+    #[test]
+    fn challenge_inclusion_deadline() {
+        use crate::interchain::EscrowLifecycle;
+        use crate::protocol::NATIVE_SOL_MINT;
+        use origin::{open_fill, Reservation, ROOT_TAG};
+
+        let (lane, order, mut terms) = open_order();
+        terms.sell_asset = NATIVE_SOL_MINT;
+        let maker = [9; 32];
+        let payout = [7; 32];
+        let mut body = [0; 604];
+        body[..376].copy_from_slice(&terms.encode());
+        body[376..408].copy_from_slice(&order.salt);
+        body[408..440].copy_from_slice(&lane.genesis);
+        body[440..472].copy_from_slice(&lane.origin_pool);
+        body[472..480].copy_from_slice(&lane.chain_id.to_be_bytes());
+        body[480..500].copy_from_slice(&lane.vault);
+        body[500..532].copy_from_slice(&lane.target_pool);
+        body[532..564].copy_from_slice(&lane.spine_scope);
+        body[564..596].fill(12);
+        body[596..].copy_from_slice(&10u64.to_be_bytes());
+        let mut r = Reservation::reserve(lane.program, maker, &body, 1).unwrap();
+        assert_eq!(r.request(110), None);
+        assert_eq!(r.request(111), Some(()));
+        let mut packed = [0; Reservation::LEN];
+        r.pack(&mut packed).unwrap();
+        let mut pending = Reservation::unpack(&packed).unwrap();
+        assert_eq!(pending.status, EscrowLifecycle::RefundRequested {
+            requested_at: 111,
+            challenge_deadline: 121,
+        });
+        let mut proof = [0; 16];
+        proof[..8].copy_from_slice(&100u64.to_be_bytes());
+        let mut record = [0; 104];
+        record[..8].copy_from_slice(ROOT_TAG);
+        record[8..40].copy_from_slice(&lane.spine_scope);
+        record[40..72].copy_from_slice(&terms.target_chain_scope);
+        let root = open_fill(&terms, lane.spine_scope, payout, 100).leaf_hash();
+        record[72..].copy_from_slice(&root);
+        assert_eq!(pending.refund(121, maker, None), None);
+        assert_eq!(pending.refund(122, payout, None), None);
+        assert_eq!(pending.refund(122, maker, Some(&record)), None);
+        // A different recipient fails authentication, leaving the request intact.
+        assert_eq!(pending.claim(maker, &proof, &record), None);
+        let mut paid = pending;
+        assert_eq!(paid.claim(payout, &proof, &record), Some(()));
+        assert_eq!(paid.status, EscrowLifecycle::SettledOpenSolana { payout_account: payout });
+        assert_eq!(paid.refund(122, maker, None), None);
+        assert_eq!(pending.refund(122, maker, None), Some(()));
+        assert_eq!(pending.status, EscrowLifecycle::RefundedToMaker);
+        assert_eq!(pending.claim(payout, &proof, &record), None);
+
+        // Zero selects the authenticated-absence rule. Neither timer transition applies.
+        body[596..].fill(0);
+        let mut strict = Reservation::reserve(lane.program, maker, &body, 1).unwrap();
+        assert_eq!(strict.request(111), None);
+        assert_eq!(strict.refund(122, maker, None), None);
+    }
+
+    #[test]
+    fn lean_target_log_to_open_origin() {
+        let (lane, order, terms) = open_order();
         let payout = core::array::from_fn(|i| (255 - i) as u8);
         let (call, _) = lane.calldata(&order, &terms, 19, payout).unwrap();
         assert_eq!(&call[484..], &payout);

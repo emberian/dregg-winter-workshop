@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dreggference.InterchainConservation
+import Dsig.Tooth
 
 /-!
 # When a refund on one chain cannot meet a fill on the other
@@ -13,7 +14,7 @@ here: a fill is made while the origin's clock is at most `skew` ahead of the tar
 * `a_late_relay_loses`: one more, and some schedule reaches both. The solver has then paid on the target chain and has nothing.
 
 `InterchainConservation.tooth_cannot_both_fill_target_and_refund_origin` is of another machine, whose refund reads the target chain's fills at the same instant.
-No contract and no Rust is tied to either.
+The challenge lifecycle of the native Solana reservation is simulated below, with the Rust transitions tested in `solana_fill.rs`.
 -/
 
 namespace Dreggference.InterchainRefund
@@ -187,5 +188,172 @@ theorem a_late_relay_loses (id e g w : Nat) (late : g + w + 1 < skew + delay) :
     exact .step r4 (.finalize (by simp only [asyncFinalizeOriginRefund, st0]; rw [ite_eq_left ⟨by omega, trivial⟩]))
 
 #assert_std_axioms refund_meets_no_fill a_relayed_fill_is_paid a_late_relay_loses
+
+/-! ## Solana's native reservation, challenge branch
+
+The timer word is nonzero. Zero selects the separate authenticated-absence rule.
+`status` is the packed account's lifecycle. The claim timestamp is ghost data from
+the successful transaction. Only an included, committed claim (including its
+lamport transfer) counts toward the delay bound. Publication of an adapter
+root, an attempted claim or a rolled-back transfer leaves this projection
+unchanged. As in `Reservation::claim`, timeliness concerns the target stamp,
+not the origin time. Authenticating that stamp for this intent is a premise.
+-/
+namespace Challenge
+
+structure Terms where
+  id : Nat
+  maker : Nat
+  expiry : Nat
+  grace : Nat
+  nonzero : 0 < grace
+
+inductive Status where
+  | live
+  | requested (requestedAt : Nat)
+  | paid (payout stamp : Nat)
+  | refunded
+  deriving DecidableEq
+
+def request (p : Terms) (now : Nat) (status : Status) : Option Status :=
+  if status = .live ∧ p.expiry + p.grace + 1 ≤ now ∧ now + p.grace + 1 < 2 ^ 63
+    then some (.requested now) else none
+
+/-- The two-account REFUND instruction. No target or adapter state is read. -/
+def refund (p : Terms) (now to : Nat) : Status → Option Status
+  | .requested at_ =>
+    if to = p.maker ∧ at_ + p.grace < now then some .refunded else none
+  | _ => none
+
+def claim (p : Terms) (to ts : Nat) : Status → Option Status
+  | .live | .requested _ =>
+    if to ≠ 0 ∧ ts ≤ p.expiry then some (.paid to ts) else none
+  | _ => none
+
+structure State where
+  status : Status
+  origin : Nat
+  target : Nat
+  fills : List Nat
+  filledAt : Nat
+
+def project (p : Terms) (s : State) : Run :=
+  let escrow := match s.status with
+    | .live => AsyncEscrowStatus.open
+    | .requested r => .refundRequested (r + p.grace)
+    | .paid .. => .settledToSolver
+    | .refunded => .refundedToMaker
+  let included := match s.status with
+    | .paid _ t => [t]
+    | _ => []
+  ⟨⟨p.id, p.expiry, p.grace, p.grace, s.origin, s.target, escrow, s.fills, included⟩, s.filledAt⟩
+
+def initial (o t : Nat) : State := ⟨.live, o, t, [], 0⟩
+
+/-- Successful reservation transitions and independent chain clocks. The origin
+clock may advance past the relay bound only after a successful on-chain payout
+for the filled order. An uncommitted claim cannot unlock the clock. -/
+inductive Trace (p : Terms) (skew delay o t : Nat) : State → Prop where
+  | start : Trace p skew delay o t (initial o t)
+  | fill {s} (r : Trace p skew delay o t s) (early : s.target ≤ p.expiry) (fresh : s.fills = [])
+      (near : s.origin ≤ s.target + skew) :
+      Trace p skew delay o t {s with fills := [s.target], filledAt := s.origin}
+  | ask {s st} (r : Trace p skew delay o t s) (ok : request p s.origin s.status = some st) :
+      Trace p skew delay o t {s with status := st}
+  | finish {s st} (r : Trace p skew delay o t s) (to : Nat)
+      (ok : refund p s.origin to s.status = some st) :
+      Trace p skew delay o t {s with status := st}
+  | includeClaim {s st} (r : Trace p skew delay o t s) (to ts : Nat) (auth : ts ∈ s.fills)
+      (ok : claim p to ts s.status = some st) :
+      Trace p skew delay o t {s with status := st}
+  | targetTime {s} (r : Trace p skew delay o t s) (c : Nat) (later : s.target ≤ c) :
+      Trace p skew delay o t {s with target := c}
+  | originTime {s} (r : Trace p skew delay o t s) (c : Nat) (later : s.origin ≤ c)
+      (delivery : ∀ ts ∈ s.fills, c ≤ s.filledAt + delay ∨ ∃ to, s.status = .paid to ts) :
+      Trace p skew delay o t {s with origin := c}
+
+variable {p : Terms} {o t : Nat} {s : State}
+
+/-- One committed claim takes two abstract steps at the same clock. There is
+no interleaving in which a relayed but unpaid claim can block the maker. -/
+theorem Trace.simulates (r : Trace p skew delay o t s) :
+    Reached skew delay (project p (initial o t)).st (project p s) := by
+  induction r with
+  | start => exact .start 0
+  | fill _ early fresh near ih =>
+    exact .step ih (.fill (by simp [asyncTargetFill, project, early, fresh]) near)
+  | targetTime _ c later ih => exact .step ih (.targetTime c later)
+  | @originTime s _ c later delivery ih =>
+    refine .step ih (.originTime c later ?_)
+    intro ts mem missing
+    rcases delivery ts mem with bound | ⟨to, paid⟩
+    · exact bound
+    · exact absurd (by simp [project, paid]) missing
+  | @ask s st _ ok ih =>
+    unfold request at ok
+    split at ok <;> cases ok
+    next h =>
+      exact .step ih (.request (by simp [asyncRequestOriginRefund, project, h.1,
+        show p.expiry + p.grace < s.origin from h.2.1]))
+  | @finish s st _ to ok ih =>
+    unfold refund at ok
+    split at ok
+    · rename_i at_ req
+      split at ok <;> cases ok
+      next h =>
+        exact .step ih (.finalize (by simp [asyncFinalizeOriginRefund, project, req, h.2]))
+    · cases ok
+  | @includeClaim s st _ to ts auth ok ih =>
+    have live : s.status = .live ∨ ∃ a, s.status = .requested a := by
+      cases h : s.status <;> simp [claim, h] at ok ⊢
+    have good : (to ≠ 0 ∧ ts ≤ p.expiry) ∧ Status.paid to ts = st := by
+      rcases live with h | ⟨a, h⟩ <;> simpa [claim, h] using ok
+    obtain ⟨⟨_, early⟩, rfl⟩ := good
+    have rel := Reached.step ih (.relay ts
+      (t := { (project p s).st with originFinalizedFills := [ts] }) (by
+        rcases live with h | ⟨a, h⟩ <;> simp [asyncRelayFillToOrigin, project, auth, h]))
+    exact .step rel (.settle ts (by
+      rcases live with h | ⟨a, h⟩ <;> simp [asyncSettleOriginViaSpine, project, h, early]))
+
+/-- Both windows are the reservation's single grace word. -/
+theorem refund_excludes_fill (r : Trace p skew delay o t s)
+    (bound : skew + delay ≤ 2 * p.grace + 1) (paid : s.status = .refunded) :
+    s.fills = [] := by
+  apply refund_meets_no_fill (s := project p s) _ _ r.simulates
+  · simp [project, paid]
+  · exact ⟨rfl, rfl, rfl⟩
+  · change skew + delay ≤ p.grace + p.grace + 1
+    omega
+
+/-- The packed account stores the request time. Its reconstructed deadline
+is inclusive and the very next tick succeeds for the maker. -/
+theorem request_boundary {now : Nat} {st : Status} (ok : request p now .live = some st) :
+    now + p.grace + 1 < 2 ^ 63 ∧
+    refund p (now + p.grace) p.maker st = none ∧
+    refund p (now + p.grace + 1) p.maker st = some .refunded := by
+  unfold request at ok
+  split at ok <;> cases ok
+  next h => exact ⟨h.2.2, by simp [refund], by simp [refund]⟩
+
+/-- At exactly 2g+1 the pending order can still be claimed. An extra
+tick without inclusion allows a competing refund despite the target fill. -/
+#tooth inclusion_deadline :
+    let q : Terms := ⟨1, 9, 100, 10, by decide⟩
+    Trace q 0 21 100 100 ⟨.paid 7 100, 121, 100, [100], 100⟩ ∧
+    Trace q 0 22 100 100 ⟨.refunded, 122, 100, [100], 100⟩ := by
+  intro q
+  have opened (d : Nat) (hd : 21 ≤ d) :
+      Trace q 0 d 100 100 ⟨.requested 111, 111, 100, [100], 100⟩ :=
+    .ask (.originTime (.fill .start (by decide) rfl (by decide)) 111 (by decide)
+      (fun _ _ => Or.inl (by simp [initial]; omega))) (by decide)
+  constructor
+  · exact .includeClaim (.originTime (opened 21 (by decide)) 121 (by decide)
+      (fun _ _ => Or.inl (by decide))) 7 100 (by decide) (by decide)
+  · exact .finish (.originTime (opened 22 (by decide)) 122 (by decide)
+      (fun _ _ => Or.inl (by decide))) 9 (by decide)
+
+#assert_std_axioms Trace.simulates refund_excludes_fill request_boundary inclusion_deadline
+
+end Challenge
 
 end Dreggference.InterchainRefund
