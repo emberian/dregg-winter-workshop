@@ -25,7 +25,7 @@ fn number(v: &Value) -> Result<u64, String> {
 
 impl Running<'_> {
     /// Solana goes on `slots` later, with all that it had: the validator stops, and starts again in a later slot.
-    fn pass(&self, slots: u64) -> Result<(), String> {
+    pub(super) fn pass(&self, slots: u64) -> Result<(), String> {
         let (p, m) = (self.p, self.p.machine(&self.p.solana.machine)?);
         let Some(tools) = &p.solana.tools else {
             return crate::l1::SolanaRpcL1Client::from_manifest(&NetworkManifest::load(&self.net.manifest)?, None, None)?.warp_slots_rpc(slots).map(drop);

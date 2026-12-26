@@ -18,6 +18,7 @@ use crate::core::KEPT;
 
 pub(super) mod door;
 mod end;
+pub(super) mod turn;
 
 #[derive(Clone, Copy, Debug, clap::Args)]
 pub struct RunArgs {

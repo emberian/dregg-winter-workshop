@@ -57,6 +57,13 @@ pub enum RehearseCmd {
         #[arg(long)]
         plan: PathBuf,
     },
+    /// Between two uses of a network of producers: Solana goes on past the turn of the stakes' epoch, some nine days later, and the network has to go on in the new one.
+    Turn {
+        #[arg(long)]
+        plan: PathBuf,
+        #[command(flatten)]
+        how: run::turn::TurnArgs,
+    },
     /// Pass requests to Solana on, each so many milliseconds later as the file `ms` says at the time.
     #[command(hide = true)]
     Far {
@@ -89,6 +96,7 @@ pub fn run(cmd: RehearseCmd) -> Result<(), String> {
         RehearseCmd::Run { plan, how } => run::run(&Plan::load(&plan)?, &how),
         RehearseCmd::Use { plan, how } => run::use_it(&Plan::load(&plan)?, &how),
         RehearseCmd::Down { plan } => down(&Plan::load(&plan)?),
+        RehearseCmd::Turn { plan, how } => run::turn::turn(&Plan::load(&plan)?, &how),
         RehearseCmd::Far { bind_addr, to, ms } => far::run(&bind_addr, &to, &ms),
         RehearseCmd::Amid { root, part, within_s, nodes } => {
             println!("{}", serde_json::json!(amid::kill(&root, &nodes, part, Duration::from_secs(within_s))?));

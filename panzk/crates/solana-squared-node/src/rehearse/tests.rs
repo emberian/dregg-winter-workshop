@@ -377,6 +377,20 @@ fn a_build_says_whether_its_nodes_can_lie() {
     assert_eq!(crate::BUILD == crate::LIAR, cfg!(feature = "liars"));
 }
 
+/// The slot that Solana goes on in is of the next epoch by the ledger's own reckoning, a little after its beginning, wherever in an epoch it was.
+#[test]
+fn solana_goes_on_after_the_turn() {
+    use dsig_solana_wire::samasika::{EPOCH_SLOTS, epoch_of, slot_at};
+    for (genesis, len) in [(143, 2), (0, 1), (900_000_001, 5)] {
+        for at in [0, 1, EPOCH_SLOTS - 1, EPOCH_SLOTS, 3 * EPOCH_SLOTS + 7] {
+            let was = genesis + at * len + len - 1;
+            let (epoch, to) = run::turn::next_epoch(genesis, len, was, 3);
+            let slot = slot_at(genesis, len, to).unwrap();
+            assert!(to > was && epoch == epoch_of(at) + 1 && slot == epoch * EPOCH_SLOTS + 3, "{genesis} {len} {at}");
+        }
+    }
+}
+
 /// The front is told who asks by the door alone: what a visitor writes there itself is taken out.
 #[test]
 fn a_door_says_whose_it_is() {

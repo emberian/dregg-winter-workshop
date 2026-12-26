@@ -139,6 +139,22 @@ This makes the network, has it used, breaks it and takes it down, whatever happe
 
 `rehearse use`, with the same options, does all of this to a network that `up` made and leaves it there. A network that was ended is of no more use.
 
+## Over the turn of an epoch
+
+Producers are drawn by the stakes that L1 had when an epoch began, and an epoch has 1,032,192 of the ledger's slots: some nine days at a `slot_len` of 2. Between two uses of a network one command passes them:
+
+```sh
+solana-squared rehearse up --plan rehearsal.toml
+solana-squared rehearse use --plan rehearsal.toml --minutes 15 --calm
+solana-squared rehearse turn --plan rehearsal.toml --unstake producer-1 --away producer-2
+solana-squared rehearse use --plan rehearsal.toml --minutes 15 --calm
+solana-squared rehearse turn --plan rehearsal.toml
+solana-squared rehearse use --plan rehearsal.toml --minutes 15 --calm --to-the-end
+solana-squared rehearse down --plan rehearsal.toml
+```
+
+`producer-1` takes half of its stake back, `producer-2` is away over the turn, and Solana stops and starts again in a slot after it. The command is done when four batches of the new epoch are settled and every node is in it. A stake that changed counts from the epoch after the next, so a second turn is what shows it. The plan needs a `lease_slots` that is longer than an epoch, such as 5,000,000: otherwise the vault may be frozen on the way. A real network has blocks in all of those slots, and this one has none: it shows the turn and not the days before it.
+
 ## With members that lie
 
 A plan may have some of the nodes not follow the protocol, with the network's own keys:
