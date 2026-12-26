@@ -2446,6 +2446,8 @@ pub struct BodyWire {
     pub batch_wire_hex: String,
     pub availability_wire_hex: String,
     pub public_hex: String,
+    #[serde(default)]
+    pub shows: crate::inputs::Shows,
 }
 
 /// The records of the notes that a batch made, by which their owners find them.
@@ -2714,19 +2716,24 @@ pub enum WireMsg {
     SubmitProverOutput {
         output: ProverOutput,
     },
-    /// The sequencer shows a member all that batch `seq` takes in, for its signature. Nothing in it is opened yet: `book::PublicPart::inputs` in hex.
+    /// Who makes batch `seq` shows a member all that it takes in, for its signature. Nothing in it is opened yet: `book::PublicPart::inputs` in hex. Where there are many producers it shows also that it won the
+    /// slot: `core::Block::to_bytes` of a block that nobody signed, which has [`crate::inputs::won_for`] in place of a batch.
     ProposeAnchor {
         seq: u64,
         inputs_hex: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        won_hex: Option<String>,
     },
     /// A member's signature of them (`anchor::AnchorVote::to_bytes`), which its log has.
     CastAnchorVote {
         seq: u64,
         vote_wire_hex: String,
     },
-    /// A quorum signed them. Each member opens what is its to open: its share of the sum of the orders, and its keys of the envelopes' tickets.
+    /// A quorum signed them. Each member opens what is its to open: its share of the sum of the orders, and its keys of the envelopes' tickets. The other producers leave the number to who has the seal, for a
+    /// round. `named_hex`: what was signed, `AnchorSeal::to_bytes`.
     AnchorSealed {
         seq: u64,
+        named_hex: String,
         seal: crate::anchor::SealWire,
     },
     /// `FlowBatchShare::to_bytes` and `tickets::encode_releases`, each where the inputs have something for it.
@@ -2738,7 +2745,14 @@ pub enum WireMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tickets_hex: Option<String>,
     },
-    /// A member's key of a ticket that is used once ([`crate::tickets`]), with its path to the root in the manifest.
+    /// The member signs no inputs with these: orders that were in a sum it gave a share of, by their escrow notes, and tickets whose keys it gave.
+    AnchorSpent {
+        seq: u64,
+        member: u32,
+        orders_hex: Vec<String>,
+        tickets: Vec<u32>,
+    },
+    /// A member's key of a ticket that is used once ([`crate::tickets`]), with its path to the root in the manifest. Whoever has it may show it: the root says whose it is.
     FetchTicketColumn {
         ticket: u32,
     },

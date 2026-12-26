@@ -14,6 +14,7 @@ use dsig_solana_wire::bridge_vault::{
 };
 use dsig_solana_wire::finality::{AnchorSeal, quorum};
 use dsig_solana_wire::keccak::{HostKeccak256, Keccak256Oracle};
+use panzk_zkvm::solana_squared::blind_seq::Weights;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -209,6 +210,66 @@ impl SealWire {
             ));
         }
         self.to_witness_seal(roster)?.verify(seal, roster).map_err(|e| e.to_string())
+    }
+}
+
+/// Whose seals of a batch's inputs count, and for how much: a committee's members for one each, and stakers for what they have in the table by which the votes for that batch are weighed. So whoever locks a
+/// batch and whoever seals it are measured alike.
+pub struct Sealers {
+    /// What each member has of the stake now, and as it stood before each conviction since the table was made, both with what others have who run no seat. Seals are gathered by the first. One that was a
+    /// quorum's stays one for whoever checks it later.
+    views: Vec<AnchorRoster>,
+    qax: Option<(Params, Kinds)>,
+}
+
+impl Sealers {
+    pub fn new(members: &[[u8; 32]], w: &Weights, qax: Option<&QAxEpochConfig>) -> Self {
+        let view = |total: u64, of: &[u64]| {
+            let mut r = AnchorRoster::from_ed25519_stakes(members.iter().zip(of).map(|(k, s)| (*k, *s)));
+            r.others = total.saturating_sub(r.active_stake());
+            qax.iter().fold(r, |r, q| r.with_qax_keys(&q.pubkeys))
+        };
+        let views = std::iter::once(view(w.total, &w.of)).chain(w.before.iter().map(|(t, of)| view(*t, of))).collect();
+        Sealers { views, qax: qax.map(|q| (q.params, q.kinds)) }
+    }
+
+    fn now(&self) -> &AnchorRoster {
+        &self.views[0]
+    }
+
+    /// Whether the seats sign with one-time hash keys, for there are too many for signatures that L1 could check.
+    pub fn uses_qax(&self) -> bool {
+        self.now().uses_qax()
+    }
+
+    /// Whether `seats` are a quorum by what is staked now.
+    pub fn reached(&self, seats: impl Iterator<Item = u32>) -> bool {
+        let roster = self.now();
+        quorum(seats.filter_map(|s| roster.seats.get(s as usize)).fold(0u64, |n, s| n.saturating_add(s.stake)), roster.active_stake())
+    }
+
+    /// Whether `vote` is its seat's of `seal`.
+    pub fn is_vote(&self, seal: &AnchorSeal, vote: &AnchorVote) -> Result<(), String> {
+        if self.uses_qax() != matches!(vote, AnchorVote::QAx { .. }) {
+            return Err(format!("a roster of {} seats seals with other keys", self.now().seats.len()));
+        }
+        vote.verify(seal, self.now(), self.qax.filter(|_| self.uses_qax())).map(drop).map_err(|e| e.to_string())
+    }
+
+    /// The seal of a quorum, if `votes` have one.
+    pub fn assemble(&self, seal: &AnchorSeal, votes: &[AnchorVote]) -> Option<SealWire> {
+        // Before anything is proved.
+        if !self.reached(votes.iter().map(|v| u32::from(v.seat()))) {
+            return None;
+        }
+        SealWire::of(&WitnessSeal::assemble_auto(seal, self.now(), self.qax, votes).ok()?)
+    }
+
+    /// That a quorum sealed `seal`, now or before somebody was convicted.
+    pub fn check(&self, wire: &SealWire, seal: &AnchorSeal) -> Result<(), String> {
+        let mut all = self.views.iter().map(|roster| wire.check(seal, roster));
+        let first = all.next().expect("the stake of now");
+        first.or_else(|e| if all.any(|r| r.is_ok()) { Ok(()) } else { Err(e) })
     }
 }
 
@@ -1348,20 +1409,33 @@ mod tests {
     #[test]
     fn a_batch_s_seal_is_no_anchor_of_l1() {
         let keys: Vec<SigningKey> = (1..=4u8).map(|i| SigningKey::from_bytes(&[i; 32])).collect();
-        let roster = AnchorRoster::from_ed25519_stakes(keys.iter().map(|k| (k.verifying_key().to_bytes(), 1)));
+        let members: Vec<_> = keys.iter().map(|k| k.verifying_key().to_bytes()).collect();
+        let by = |of: [u64; 4], total: u64| Sealers::new(&members, &Weights { total, of: of.to_vec(), before: vec![] }, None);
+        let roster = by([1; 4], 4);
         let (vault, inputs) = ([7; 32], b"what batch 5 takes in");
         let seal = batch_seal(&vault, 5, inputs).unwrap();
         let sign = |s: &AnchorSeal, i: usize| AnchorVote::Ed25519 { seat: i as u16, voter_pk: keys[i].verifying_key().to_bytes(), sig: keys[i].sign(&s.to_bytes()).to_bytes() };
-        let cert = |n: usize| WitnessSeal::assemble_ed25519(&seal, &roster, &(0..n).map(|i| sign(&seal, i)).collect::<Vec<_>>());
-        assert!(cert(2).is_err());
-        let wire = SealWire::of(&cert(3).unwrap()).unwrap();
-        wire.check(&seal, &roster).unwrap();
+        let votes = |n: usize| (0..n).map(|i| sign(&seal, i)).collect::<Vec<_>>();
+        assert!(votes(4).iter().all(|v| roster.is_vote(&seal, v).is_ok()));
+        assert!(roster.assemble(&seal, &votes(2)).is_none());
+        let wire = roster.assemble(&seal, &votes(3)).unwrap();
+        roster.check(&wire, &seal).unwrap();
+        // Three of four are no quorum where they have two thirds of the stake, or where somebody without a seat has the rest; and two are one where they have more.
+        assert!(by([2, 1, 1, 2], 6).check(&wire, &seal).is_err() && by([1; 4], 5).check(&wire, &seal).is_err());
+        assert!(by([1; 4], 5).assemble(&seal, &votes(3)).is_none() && by([3, 2, 1, 1], 7).assemble(&seal, &votes(2)).is_some());
+        // It stays a quorum's when one of the three is convicted after it.
+        let later = Weights { total: 3, of: vec![0, 1, 1, 1], before: vec![(4, vec![1; 4])] };
+        Sealers::new(&members, &later, None).check(&wire, &seal).unwrap();
+        assert!(Sealers::new(&members, &Weights { before: vec![], ..later }, None).check(&wire, &seal).is_err());
+        // Nobody signs for another seat, and none counts twice.
+        let theirs = AnchorVote::Ed25519 { seat: 1, voter_pk: members[0], sig: keys[0].sign(&seal.to_bytes()).to_bytes() };
+        assert!(roster.is_vote(&seal, &theirs).is_err() && roster.assemble(&seal, &[sign(&seal, 0), sign(&seal, 0), sign(&seal, 1)]).is_none());
         for other in [batch_seal(&vault, 6, inputs), batch_seal(&vault, 5, b"other inputs"), batch_seal(&[8; 32], 5, inputs)] {
-            assert!(wire.check(&other.unwrap(), &roster).is_err());
+            assert!(roster.check(&wire, &other.unwrap()).is_err());
         }
         // An entry of L1's queue with the same number and the same roots.
         let entry = AnchorSeal { vault, ..seal };
-        assert!(wire.check(&entry, &roster).is_err());
+        assert!(roster.check(&wire, &entry).is_err());
         let signed = |s: &AnchorSeal| (*s, keys[0].sign(&s.to_bytes()).to_bytes());
         let (a, b) = (signed(&seal), signed(&AnchorSeal { inputs_root: [9; 32], ..entry }));
         assert!(DoubleSealEvidence::extract(keys[0].verifying_key().to_bytes(), (&a.0, &a.1), (&b.0, &b.1)).is_none());

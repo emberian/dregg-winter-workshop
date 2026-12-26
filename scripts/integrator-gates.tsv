@@ -952,6 +952,7 @@ sealed-inputs	solana-squared-node	lib	-	anchor::tests tickets::tests honest_core
 sealed-inputs	solana-squared-node	test:chaos_netsim	-	sealed::	light	-	--nocapture
 vault-slab	solana-squared-node	lib	-	liveness::tests inputs::tests the_vaults_slab_is_the_vaults_queues	light	-	--nocapture
 sealed-inputs	panzk-zkvm	lib	-	a_seats_secret_reads_back	light	-	-
+sealed-inputs	solana-squared-node	test:samasika_consensus	-	private::whoever_wins	light	-	--nocapture
 identity	dregg-id	test:verify_cursor	-	-	light	-	-
 condenser	dragons-breath-condenser	lib	-	condenser_net:: net_pool:: wire::	light	-	-
 condenser	dragons-breath-condenser	lib	-	dead_drop:: dead_drop_net::	light	-	-

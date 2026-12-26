@@ -57,6 +57,7 @@ mod json;
 mod light;
 #[path = "netsim/sealed.rs"]
 mod sealed;
+mod trader;
 #[allow(dead_code)]
 #[path = "netsim/scenario.rs"]
 mod scenario;

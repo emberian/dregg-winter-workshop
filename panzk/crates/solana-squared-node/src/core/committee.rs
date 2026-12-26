@@ -16,7 +16,7 @@ use dsig_solana_wire::bridge_vault::{Handoff, anchor_payload_digest};
 use ed25519_dalek::{Signer as _, SigningKey};
 use panzk_zkvm::checked;
 use panzk_zkvm::solana_squared::blind_seq::{Ballot, BlindBatch, Member, Phase, StandSnapshot};
-use panzk_zkvm::solana_squared::flow_curve::FlowSeatSecret;
+use panzk_zkvm::solana_squared::flow_curve::{FlowEpochKey, FlowSeatSecret};
 use panzk_zkvm::solana_squared::slot_encrypt::Secret;
 use panzk_zkvm::solana_squared::step::Root;
 
@@ -31,13 +31,12 @@ use crate::book::{PublicPart, assemble};
 use crate::config::{RoleConfig, load_secret_32};
 use crate::durable::forget;
 use crate::handover::{self, Above, Closed};
-use crate::inputs::{Inputs, check_opened};
+use crate::inputs::{Inputs, Shows, check_opened, won_for};
 use crate::l1_shown::Shown;
 use crate::terms::{KeyJob, MadeKeys, secret_file};
 use crate::slots;
 use crate::tickets::{self, Keys};
 use crate::wire::{
-    BinWriter,
     Sequencing, decode_availability, decode_blind_batch, decode_blind_cert, decode_settled_step_batch, decode_ticket_key, decode_ticket_release, encode_blind_cert, encode_registration, encode_ticket_key,
     encode_ticket_release, encode_vote,
 };
@@ -65,8 +64,8 @@ pub(super) struct Seat {
     unwritten: BTreeMap<u64, WalRecord>,
     /// The same of tickets' keys, by the batch: the seal they were made for, and the keys. Making them took them out of `tickets`.
     tickets_unwritten: BTreeMap<u64, ([u8; 32], Vec<u8>)>,
-    /// The inputs that it signed, of the last batches: what it opens is of these, and nobody else says what it is.
-    sealed: BTreeMap<u64, Inputs>,
+    /// The inputs that it signed, of the last batches, and for whom: what it opens is of these, and nobody else says what it is or is told.
+    sealed: BTreeMap<u64, (PeerId, Inputs)>,
     locked: BTreeMap<u64, Locked>,
     /// What shows L1 the claims of the batches it signed and has not seen published. It checked them, so it takes nobody else's.
     shows: BTreeMap<u64, Shown>,
@@ -77,7 +76,7 @@ pub(super) struct Seat {
     slots: Vec<Vec<Secret>>,
     /// Its keys of the tickets that are used once, and its share of the key that orders of the flow curve are encrypted to.
     tickets: Option<Keys>,
-    flow: Option<Box<FlowSeatSecret>>,
+    flow: Option<FlowSeatSecret>,
     /// Optional epoch `QAx` one-time hash signer used automatically whenever the active roster exceeds 27 seats.
     qax: Option<SeatQAxSigner>,
     /// Votes it was asked for where there are many producers: another block may still come that everybody takes.
@@ -139,15 +138,16 @@ fn own(members: &mut BTreeMap<u64, Member>, epoch: u64) -> Result<&mut Member, S
     members.get_mut(&epoch).ok_or_else(|| format!("this member has no keys of epoch {epoch}"))
 }
 
-/// The member's share of the flow key from its file. A share is some hundred kilobytes, and reading it makes copies of it on the stack: that is done on one of its own, since a node is also opened on threads
-/// whose stack has two megabytes in all.
-fn flow_share(f: &std::path::Path) -> Result<Box<FlowSeatSecret>, String> {
+/// The share of `key` that member `index` has in the file `f`.
+fn read_flow(f: &Path, index: u32, key: &FlowEpochKey) -> Result<FlowSeatSecret, String> {
     let mut b = std::fs::read(f).map_err(|e| format!("{}: {e}", f.display()))?;
-    let read = || FlowSeatSecret::from_bytes(&b).map(Box::new);
-    let of = std::thread::scope(|t| std::thread::Builder::new().stack_size(16 << 20).spawn_scoped(t, read).map(|t| t.join()));
+    let of = FlowSeatSecret::from_bytes(&b);
     b.fill(0);
-    let of = of.map_err(|e| format!("a thread: {e}"))?.map_err(|_| format!("{}: reading it failed", f.display()))?;
-    of.map_err(|e| format!("{}: {e:?}", f.display()))
+    let of = of.map_err(|e| format!("{}: {e:?}", f.display()))?;
+    if u32::from(of.seat) != index || !of.is_of(key) {
+        return Err(format!("{}: not this member's share of the network's flow key", f.display()));
+    }
+    Ok(of)
 }
 
 impl Seat {
@@ -191,11 +191,7 @@ impl Seat {
             }
             // It is for the first epoch, as they are, and beside that epoch's secret.
             if let (Some(f), Some(key)) = (&cfg.flow_secret_file, c.env.pool.as_ref().and_then(|p| p.flow_key.as_ref())) {
-                let of = flow_share(f)?;
-                if u32::from(of.seat) != index || !of.is_of(key) {
-                    return Err(format!("{}: not this member's share of the network's flow key", f.display()));
-                }
-                seat.flow = Some(of);
+                seat.flow = Some(read_flow(f, index, key)?);
             }
             if let Some(q) = &c.qax {
                 let candidate = SeatQAxSigner::from_seed(q.params, q.kinds, index, &load_secret_32(&seat.first_secret)?);
@@ -763,7 +759,10 @@ impl Seat {
             return Err("not the public part the committee locked".into());
         }
         let public = PublicPart::from_bytes(&public)?;
-        check_opened(&c.env, c.tickets.as_deref(), &c.anchor_roster(), seq, &public, how)?;
+        if public.opens() {
+            let shows = Shows { seal: how.seal.clone(), tickets_hex: how.tickets_hex.clone() };
+            check_opened(&c.env, c.tickets.as_deref(), &c.sealers(c.header_before(seq))?, seq, &public, &shows)?;
+        }
         if public.inbox == inbox {
             c.queued(seq, inbox, &public)?;
         }
@@ -878,39 +877,63 @@ impl Seat {
     }
 
     /// Sign all that batch `seq` takes in, before anything of it is opened. It signs one such thing of a batch, whatever it is shown later and however often it starts, and only what it could open.
-    fn seal_inputs(&mut self, c: &Common, wal: &mut Wal, from: PeerId, seq: u64, inputs: Vec<u8>) -> Result<Effects, String> {
-        if from != PeerId::Sequencer || c.chain.is_some() {
-            return Err("inputs from somebody who makes no batches".into());
-        }
+    ///
+    /// Where there are many producers it signs for one that shows it won a slot for the next block, while this member votes on that number and holds no block for it: what is opened for a block that comes too
+    /// late is opened for nothing.
+    fn seal_inputs(&mut self, c: &Common, wal: &mut Wal, from: PeerId, seq: u64, inputs: Vec<u8>, won: Option<&str>) -> Result<Effects, String> {
         if !c.numbered(seq) || self.is_over(seq) || !self.sits(c, c.com.roster.epoch) {
             return Err(format!("batch {seq} is not this member's to seal"));
+        }
+        if let Some(v) = c.chain.as_ref().map(|k| k.voting()).filter(|v| *v != Some(seq)) {
+            // It may lack a lock that the producer has.
+            let ask = if v.is_some_and(|v| v > seq) { None } else { c.ask_chain(None) };
+            return Ok(ask.map(|m| send(from, m)).into_iter().collect());
         }
         let mine = Inputs::read(&c.env, c.tickets.as_deref(), seq, &inputs)?;
         // What it opened before is another batch's. It opens again only what its log has it gave for this seal.
         let sealed_before = self.said.witness_seals.get(&seq).is_some_and(|s| (s.0, s.1) == (mine.seal.inputs_root, mine.seal.zoda_da_root));
+        if self.sealed.get(&seq).is_none_or(|s| (s.0, s.1.seal) != (from, mine.seal)) {
+            self.may_seal(c, from, seq, &inputs, won)?;
+        }
         if !sealed_before {
-            if let Some(cm) = mine.orders.iter().find(|o| self.said.flow_opened.contains(*o)) {
-                return Err(format!("the order with the escrow {} was in a sum before", hex::encode(cm)));
-            }
-            if let Some(e) = mine.envelopes.iter().find(|e| self.said.ggm_used.contains(&(e.slab_id, e.ticket_j))) {
-                return Err(format!("ticket {} was used before", e.ticket_j));
+            let orders_hex: Vec<String> = mine.orders.iter().filter(|o| self.said.flow_opened.contains(*o)).map(hex::encode).collect();
+            let tickets: Vec<u32> = mine.envelopes.iter().filter(|e| self.said.ggm_used.contains(&(e.slab_id, e.ticket_j))).map(|e| e.ticket_j).collect();
+            if !(orders_hex.is_empty() && tickets.is_empty()) {
+                // Whoever asks may not have heard: it was for another producer's block, which nobody locked.
+                return Ok(vec![send(from, WireMsg::AnchorSpent { seq, member: self.index, orders_hex, tickets })]);
             }
         }
-        let roster = c.anchor_roster();
-        let vote = if roster.uses_qax() {
+        let vote = if c.sealers(c.header_before(seq))?.uses_qax() {
             let qax = self.qax.as_ref().ok_or("roster with > 27 seats requires a QAx seat signer")?;
             qax.sign_once(wal, &mut self.said, self.index as u16, &mine.seal)?
         } else {
             sign_anchor_ed25519_once(wal, &mut self.said, &self.key, self.index as u16, &mine.seal)?
         };
-        keep(&mut self.sealed, seq, mine);
+        keep(&mut self.sealed, seq, (from, mine));
         Ok(vec![send(from, WireMsg::CastAnchorVote { seq, vote_wire_hex: hex::encode(vote.to_bytes()) })])
+    }
+
+    /// Whether `from` makes batch `seq`, and may have `inputs` sealed for it.
+    fn may_seal(&self, c: &Common, from: PeerId, seq: u64, inputs: &[u8], won: Option<&str>) -> Result<(), String> {
+        let Some(k) = &c.chain else {
+            return if from == PeerId::Sequencer { Ok(()) } else { Err("inputs from somebody who makes no batches".into()) };
+        };
+        let PeerId::Producer(i) = from else { return Err("inputs from somebody who makes no batches".into()) };
+        let b = Common::block_of(won.ok_or("inputs without a slot that was won")?)?;
+        if k.producers.keys()?.get(i as usize) != Some(&b.producer) || (b.seq, b.batch) != (seq, won_for(inputs)) || PublicPart::from_bytes(inputs)?.slot != b.slot() {
+            return Err("a slot that somebody else won, or for other inputs".into());
+        }
+        k.is_won(&b, c.l1_slot)
     }
 
     /// Open what is this member's to open of the inputs that it signed, now that a quorum did: its share of the sum of their orders, and its keys of their envelopes' tickets. The log has both first.
     fn open_inputs(&mut self, c: &Common, wal: &mut Wal, from: PeerId, seq: u64, seal: &SealWire) -> Result<Effects, String> {
-        let of = self.sealed.get(&seq).ok_or("inputs that this member did not sign")?;
-        seal.check(&of.seal, &c.anchor_roster())?;
+        // The other producers see the seal too, and are told nothing of what it was for.
+        let of = self.sealed.get(&seq).filter(|s| s.0 == from).map(|s| &s.1).ok_or("inputs that this member did not sign, or not for who asks")?;
+        if c.chain.as_ref().is_some_and(|k| k.next_seq() > seq) {
+            return Err(format!("number {seq} has a block: nothing is opened for another"));
+        }
+        c.sealers(c.header_before(seq))?.check(seal, &of.seal)?;
         let digest = anchor_payload_digest(&HostKeccak256, &of.seal.inputs_root, &of.seal.zoda_da_root);
         let flow = match (&of.sum, &self.flow) {
             (Some(sum), Some(secret)) => Some(wal.record_flow_share_once(&mut self.said, seq, sum.venue_id, digest, &of.orders, || {
@@ -980,12 +1003,10 @@ impl Seat {
                 Ok(vec![])
             }
             WireMsg::DaSampleReply { .. } => Ok(vec![]),
-            WireMsg::ProposeAnchor { seq, inputs_hex } => self.seal_inputs(c, wal, from, seq, unhex("a batch's inputs", &inputs_hex)?),
-            WireMsg::AnchorSealed { seq, seal } => self.open_inputs(c, wal, from, seq, &seal),
+            WireMsg::ProposeAnchor { seq, inputs_hex, won_hex } => self.seal_inputs(c, wal, from, seq, unhex("a batch's inputs", &inputs_hex)?, won_hex.as_deref()),
+            WireMsg::AnchorSealed { seq, seal, .. } => self.open_inputs(c, wal, from, seq, &seal),
             WireMsg::FetchTicketColumn { ticket } => {
-                let mut w = BinWriter::new();
-                tickets::write_column(&mut w, &self.tickets.as_ref().ok_or("this member has no tickets")?.column(ticket)?);
-                Ok(vec![send(from, WireMsg::TicketColumn { ticket, column_hex: hex::encode(w.finish()) })])
+                Ok(vec![send(from, tickets::column_msg(&self.tickets.as_ref().ok_or("this member has no tickets")?.column(ticket)?))])
             }
             _ => Err("not a message for a member of the committee".into()),
         }

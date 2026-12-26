@@ -54,7 +54,7 @@ use dsig_solana_wire::wind_out;
 use panzk_zkvm::checked::{self, Job};
 use panzk_zkvm::sem_vm::SemTileCounts;
 use panzk_zkvm::solana_squared::batch::{Availability, Place};
-use panzk_zkvm::solana_squared::blind_seq::{BlindBatch, Certificate as BlindCert, Committee, Lane, Registration};
+use panzk_zkvm::solana_squared::blind_seq::{BlindBatch, Certificate as BlindCert, Committee, Lane, Registration, Weights};
 use panzk_zkvm::solana_squared::operator::{Certificate, Step, certified, signed_by};
 use panzk_zkvm::solana_squared::samasika::{Header as SlotHeader, SlotProof};
 use panzk_zkvm::solana_squared::shielded_amm::{self as amm, Hash, Offer};
@@ -75,11 +75,13 @@ use panzk_zkvm::solana_squared::atomic::line::Sight;
 use panzk_zkvm::solana_squared::atomic::wire::Wire as _;
 
 use crate::again::{After, Parts, Script, records_digest};
+use crate::anchor::Sealers;
 use crate::book::{CLEARING_FEE, DeskState, Env, PublicPart, Seats, accounts_of, flows_of, unhex};
 use panzk_zkvm::ratchet_floor::Measure;
 use panzk_zkvm::solana_squared::{agile, bounty};
 
 use crate::config::{L1ExecutionKind, NetworkManifest, RoleConfig, RoleKind, decode_hex_exact, load_ed25519_signing_key};
+use crate::inputs::{Shows, check_opened};
 use crate::l1::{L1Action, L1VaultSnapshot, Warrant};
 use crate::l1_shown::Shown;
 use crate::prover_market::Event;
@@ -631,8 +633,21 @@ impl Common {
         }
     }
 
-    fn qax_anchor_params(&self) -> Option<(dsig_agg::qax::Params, dsig_agg::qax::Kinds)> {
-        self.qax.as_ref().map(|q| (q.params, q.kinds))
+    /// The header before the block of batch `seq`, where there are many producers and this node has it.
+    fn header_before(&self, seq: u64) -> Option<SlotHeader> {
+        self.chain.as_ref()?.header_before(seq).ok().copied()
+    }
+
+    /// Whose signatures seal the inputs of a batch. Where there are many producers they count as the votes for its block do: by the table that `before`, the header before that, leaves.
+    fn sealers(&self, before: Option<SlotHeader>) -> Result<Sealers, String> {
+        let weights = match &self.chain {
+            None => Weights { total: self.roster.len() as u64, of: vec![1; self.roster.len()], before: vec![] },
+            Some(k) => {
+                let h = before.ok_or("a batch after a block that is not here")?;
+                k.votes_of(drawn_with(epoch_of(h.summary.global_slot)), &self.roster).ok_or("this node does not know yet whose stake seals this number")?
+            }
+        };
+        Ok(Sealers::new(&self.roster, &weights, self.qax.as_ref()))
     }
 
     /// Where a producer or the one sequencer takes messages, by a number that goes round.
@@ -1094,12 +1109,22 @@ impl Common {
         Ok(())
     }
 
-    /// Keep the batch of a block that this node has.
+    /// Keep the batch of a block that this node has. What it opens a quorum has sealed before, and it is what the seats opened: with something else nobody could sign the header, and once the block is locked it
+    /// is too late to find that.
     fn keep_body(&mut self, body: Body) -> Result<(), String> {
-        let (Some(k), Some(all)) = (&self.chain, &mut self.bodies) else { return Ok(()) };
-        if k.of_batch(&body.blind.root()).is_none() {
-            return Err("the batch of no block that this node has".into());
+        let (Some(k), Some(all)) = (&self.chain, &self.bodies) else { return Ok(()) };
+        let root = body.blind.root();
+        let block = k.of_batch(&root).and_then(|r| k.any(&r)).ok_or("the batch of no block that this node has")?;
+        if all.get(&root).is_none() {
+            if block.public != PublicPart::digest(&body.public) {
+                return Err("not the public part of this block's batch".into());
+            }
+            let public = PublicPart::from_bytes(&body.public)?;
+            if public.opens() {
+                check_opened(&self.env, self.tickets.as_deref(), &self.sealers(k.header_of(&block.parent))?, block.seq, &public, &body.shows)?;
+            }
         }
+        let (Some(k), Some(all)) = (&self.chain, &mut self.bodies) else { return Ok(()) };
         // The others may still ask for those whose blocks it can show, and for none that was left behind.
         let from = k.proved_from();
         all.retain(|seq, root| seq >= from && (seq >= k.floor() || k.holds(seq, root)));
@@ -1111,7 +1136,7 @@ impl Common {
         let k = self.chain.as_ref()?;
         if let Some((blind, public)) = k.empty_at(seq) {
             let availability = opening_of(&blind).ok()?;
-            return Some(Body { blind, availability, public });
+            return Some(Body { blind, availability, public, shows: Shows::default() });
         }
         self.bodies.as_ref()?.get(&k.block(seq)?.batch).cloned()
     }

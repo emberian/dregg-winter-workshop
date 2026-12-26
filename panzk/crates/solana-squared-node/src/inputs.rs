@@ -7,18 +7,25 @@
 //!
 //! A sum of one order is that order, so one is never summed alone ([`LEAST_ORDERS`]); and no order is in two sums, for the difference of two that it alone is not in both of is the order too. An order
 //! whose sum was opened and which was not paid leaves the window: its owner has its note, and sends another.
+//!
+//! **Many producers.** Who wins a slot has its inputs sealed before it makes the block, and shows the seats first that it won, with the proof that a block has ([`won_for`]). Otherwise anybody could ask
+//! at every number, and the one seal that a seat gives of each would be gone. The seats count for their stake, by the table that the votes for the block are weighed by. The block has the openings, and what
+//! shows them ([`Shows`]) goes with its batch: a node keeps no batch, and a member votes for none, whose openings it has not checked ([`check_opened`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use dsig_field::keccak::digest50_framed;
 use dsig_solana_wire::finality::AnchorSeal;
+use panzk_zkvm::solana_squared::Digest;
 use panzk_zkvm::solana_squared::flow_curve::{FlowBatchAccumulator, FlowBatchAggregate, FlowOrderCiphertext};
 use panzk_zkvm::solana_squared::shielded_amm::{Hash, flow_venue};
 use panzk_zkvm::solana_squared::slot_encrypt::SingleUseTicketEnvelope;
+use serde::{Deserialize, Serialize};
 
-use crate::anchor::{AnchorRoster, batch_seal};
+use crate::anchor::{SealWire, Sealers, batch_seal};
 use crate::book::{Env, PublicPart, intent_of};
 use crate::tickets::{Opening, Tickets};
-use crate::wire::{MempoolAction, Sequencing};
+use crate::wire::MempoolAction;
 
 /// Orders of the flow curve that are opened together, at the least.
 pub const LEAST_ORDERS: usize = 2;
@@ -28,7 +35,7 @@ pub const LEAST_ORDERS: usize = 2;
 pub struct Inputs {
     pub seal: AnchorSeal,
     /// The sum of the orders that are to be summed, and the escrow note of each.
-    pub sum: Option<FlowBatchAggregate>,
+    pub sum: Option<Box<FlowBatchAggregate>>,
     pub orders: Vec<Hash>,
     /// The envelopes that are to be opened, in the order of their tickets in the inputs.
     pub envelopes: Vec<SingleUseTicketEnvelope>,
@@ -67,7 +74,7 @@ impl Inputs {
         if p.inputs() != bytes {
             return Err("not a batch's inputs, or something of them is opened already".into());
         }
-        let (sum, orders) = sum_of(env, &p)?.map_or((None, vec![]), |(s, o)| (Some(s), o));
+        let (sum, orders) = sum_of(env, &p)?.map_or((None, vec![]), |(s, o)| (Some(Box::new(s)), o));
         let mut under: BTreeMap<u32, SingleUseTicketEnvelope> = BTreeMap::new();
         if let Some(t) = tickets {
             // Of two under one ticket the first counts. The other is never opened, though the keys that open the first open it as well: who sends it has a ticket that is another's.
@@ -78,13 +85,28 @@ impl Inputs {
     }
 }
 
+/// What shows that a quorum sealed the inputs of a batch, and that what it says of its envelopes is what they hold.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Shows {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seal: Option<SealWire>,
+    /// For each envelope that is opened what opens it: [`Opening::to_bytes`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tickets_hex: Vec<String>,
+}
+
+/// What stands in the place of a batch's root in the proof that a slot was won, where a producer shows the seats that it may have these inputs sealed. It is the root of no batch.
+pub fn won_for(inputs: &[u8]) -> Digest {
+    digest50_framed(b"solana-squared.sealed-inputs/v1", &[inputs])
+}
+
 /// Whoever signs a batch's header sees first that what the batch says it opened is what the seats opened, of inputs that a quorum sealed. The sum of its orders it makes again with the batch.
-pub fn check_opened(env: &Env, tickets: Option<&Tickets>, roster: &AnchorRoster, seq: u64, p: &PublicPart, how: &Sequencing) -> Result<(), String> {
-    if p.flow_shares_hex.is_empty() && p.opened_ggm_hex.is_empty() {
+pub fn check_opened(env: &Env, tickets: Option<&Tickets>, by: &Sealers, seq: u64, p: &PublicPart, how: &Shows) -> Result<(), String> {
+    if !p.opens() {
         return Ok(());
     }
     let of = Inputs::read(env, tickets, seq, &p.inputs())?;
-    how.seal.as_ref().ok_or("a batch that opened what nobody sealed")?.check(&of.seal, roster)?;
+    by.check(how.seal.as_ref().ok_or("a batch that opened what nobody sealed")?, &of.seal)?;
     if p.opened_ggm_hex.is_empty() && how.tickets_hex.is_empty() {
         return Ok(());
     }

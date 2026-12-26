@@ -240,6 +240,11 @@ impl Making {
         let producer = key.verifying_key().to_bytes();
         Block { seq: self.seq, batch: self.batch, public: self.public, producer, parent: self.parent.root(), pair: self.pair, header: self.header, proof: Some(proof), signature }
     }
+
+    /// The same without its signature. It is no block, and shows alone that `producer` won the slot, for what stands in the batch's place ([`crate::inputs::won_for`]).
+    pub fn won(&self, producer: &[u8; 32], proof: SlotProof) -> Block {
+        Block { seq: self.seq, batch: self.batch, public: self.public, producer: *producer, parent: self.parent.root(), pair: self.pair, header: self.header, proof: Some(proof), signature: [0; 64] }
+    }
 }
 
 // --- The chain ---
@@ -719,6 +724,11 @@ impl Chain {
         of.ok_or_else(|| format!("the block of batch {seq}, where this node has none before it"))
     }
 
+    /// The header with the root `root`, of the genesis or of a block on the chain this node holds or beside it.
+    pub(super) fn header_of(&self, root: &Root) -> Option<Header> {
+        self.place(root).map(|p| p.header)
+    }
+
     /// The block of number `seq`, without its proof.
     pub fn block(&self, seq: u64) -> Option<&Block> {
         self.blocks.get(seq.checked_sub(self.first)? as usize)
@@ -1058,6 +1068,15 @@ impl Chain {
 
     /// Whether `b` is a block after `p`: all but its proof, and what its batch may have.
     fn follows(&self, p: &Place, b: &Block) -> Result<(), String> {
+        self.goes_after(p, b)?;
+        if !self.is_signed(b) {
+            return Err("no producer's signature".into());
+        }
+        Ok(())
+    }
+
+    /// The same of a block that nobody signed.
+    fn goes_after(&self, p: &Place, b: &Block) -> Result<(), String> {
         let s = &b.header.summary;
         let parent = p.header.root();
         if b.seq != p.seq || b.parent != parent || b.header.ledger != self.body_of(b) {
@@ -1067,10 +1086,22 @@ impl Chain {
         if p.header.summary.step(&SSQ, &of) != Some(*s) {
             return Err("a header that does not follow from the one before".into());
         }
-        if !self.is_signed(b) {
-            return Err("no producer's signature".into());
-        }
         Ok(())
+    }
+
+    /// Whether `b`, which nobody signed ([`Making::won`]), shows that its producer won a slot of these days for the block that comes next on the chain this node holds.
+    pub fn is_won(&self, b: &Block, l1_slot: u64) -> Result<(), String> {
+        /// Slots after which nobody begins a block any more.
+        const LATE: u64 = 32;
+        let now = self.now(l1_slot)?;
+        if b.seq != self.next_seq() || b.parent != self.tip().root() || !self.is_producer(&b.producer) {
+            return Err("a slot for another block than the next".into());
+        }
+        if b.slot() > now || b.slot() + LATE < now {
+            return Err("a slot that is over, or still to come".into());
+        }
+        self.goes_after(&self.place(&b.parent).ok_or("a block apart")?, b)?;
+        self.proved(self.tip(), b)
     }
 
     fn proved(&self, parent: &Header, b: &Block) -> Result<(), String> {

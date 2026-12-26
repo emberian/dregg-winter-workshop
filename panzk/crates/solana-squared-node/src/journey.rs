@@ -814,7 +814,7 @@ pub fn journey(manifest: &Path, dir: &Path, payer_key: &Path, patience: Duration
         j.say(format_args!("verified /pool/buckets ({buckets} oblivious epoch buckets, epoch {bucket_epoch})"));
 
         // Size the shielded note so it covers 1 Buy lot + change when FlowCurve is active.
-        let flow_active = !network["flow"].is_null() && pool_env.flow_key.is_some() && j.m.producers.is_none();
+        let flow_active = !network["flow"].is_null() && pool_env.flow_key.is_some();
         let shield_amt = if flow_active {
             let flow = &network["flow"];
             let ladder = FlowLadder { base: num(&flow["base"])?, step: num(&flow["step"])?, size: num(&flow["size"])? };
@@ -827,7 +827,7 @@ pub fn journey(manifest: &Path, dir: &Path, payer_key: &Path, patience: Duration
         shielded_note_cm = Some(hex::encode(cm));
         j.say(format_args!("shielded {shield_amt} lamports into DRGPOOL5 note {} in batch {shield_seq}", hex::encode(cm)));
 
-        if j.m.ticket_slab.is_some() && !network["tickets"].is_null() && j.m.producers.is_none() {
+        if j.m.ticket_slab.is_some() && !network["tickets"].is_null() {
             let ticket = j.exercise_ggm_envelope(&alice, &bob, &network)?;
             ggm_ticket = Some(ticket);
             j.say(format_args!("single-use GGM ticket {ticket} opened SealedGgEnvelope ({GGM_PAY} lamports to bob) and refused reuse"));

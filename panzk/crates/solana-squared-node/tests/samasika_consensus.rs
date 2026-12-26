@@ -33,8 +33,11 @@ use solana_squared_node::wire::{BinWriter, MempoolAction, PeerId, ProverOutput, 
 
 #[path = "samasika/agent.rs"]
 mod agent;
+#[path = "samasika/private.rs"]
+mod private;
 #[path = "samasika/standing.rs"]
 mod standing;
+mod trader;
 #[allow(dead_code)]
 #[path = "netsim/scenario.rs"]
 mod scenario;
@@ -145,6 +148,8 @@ struct Sim {
     refused: Vec<(PeerId, String)>,
     /// So many of the next evidences for L1 are lost on their way.
     evidence_lost: u32,
+    /// What seats sealed and opened of batches' inputs.
+    seals: private::Seals,
     /// The longest delay of a message, if a scenario says it, and what else that does to the network.
     delay: Option<u64>,
     weather: Weather,
@@ -198,7 +203,7 @@ impl Sim {
         let mut s = Sim {
             made, manifest, dir, l1, nodes: BTreeMap::new(), apart: BTreeSet::new(), queue: BTreeMap::new(), count: 0, now: 0, replies: BTreeMap::new(), asked: 0,
             alerts: vec![], acts: vec![], proposed: BTreeMap::new(), rng: 1, lost: 0, twice: 0, jumps: None, doubles: None, sign_twice: None, split: BTreeSet::new(), locked: BTreeMap::new(), locks: BTreeMap::new(), cast: BTreeMap::new(), slot_proofs: vec![], hold: false, held: vec![], together: BTreeSet::new(),
-            keep: false, silent: BTreeSet::new(), letters: vec![], heard: BTreeMap::new(), picks: vec![], frames: None, refused: vec![], evidence_lost: 0,
+            keep: false, silent: BTreeSet::new(), letters: vec![], heard: BTreeMap::new(), picks: vec![], frames: None, refused: vec![], evidence_lost: 0, seals: private::Seals::default(),
             delay: None, weather: Weather::default(),
         };
         let t = Instant::now();
@@ -366,6 +371,7 @@ impl Sim {
             NodeEffect::MakeKeys(job) => panic!("a vault of stakers has no committee that hands over: {job:?}"),
             NodeEffect::Send { to, msg } => {
                 self.see(&msg);
+                self.seals.sent(p, to, &msg);
                 self.send(p, to, msg);
             }
             NodeEffect::Broadcast { target, msg } => {
@@ -387,6 +393,9 @@ impl Sim {
                 let rival = self.doubles.clone().and_then(|k| self.rival(p, &k, &msg));
                 to.iter().for_each(|q| self.send(p, *q, msg.clone()));
                 rival.into_iter().for_each(|m| to.iter().for_each(|q| self.send(p, *q, m.clone())));
+                if self.seals.told(p, &msg) {
+                    self.nodes.insert(p, None);
+                }
             }
             NodeEffect::RpcReply { req_id, resp } => {
                 let r = if let RpcResponse::Ok(v) = resp { Ok(v) } else if let RpcResponse::Err(e) = resp { Err(e) } else { unreachable!() };

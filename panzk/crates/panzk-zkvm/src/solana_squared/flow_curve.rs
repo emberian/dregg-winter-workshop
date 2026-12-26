@@ -1679,7 +1679,7 @@ impl FlowV3sShortnessCert {
         let mut coordinates = DealerOpening(boxed);
         for i in 0..FLOW_RANK {
             let mut az = [[0; 2]; FLOW_DEGREE];
-            for (row, z) in a.iter().zip(&dealer.s_additive_ntt) {
+            for (row, z) in a.iter().zip(dealer.s_additive_ntt.iter()) {
                 crt_ntt_pointwise_mul_acc(&mut az, &row[i], z);
             }
             let error = crt_poly_sub(&expected_b[i], &az);
@@ -1744,10 +1744,10 @@ pub struct FlowSeatSecret {
     pub seat: u16,
     pub num_seats: u16,
     pub threshold: u16,
-    /// Degree-`2f` Shamir evaluation `\hat{S}(\alpha_{seat})` in NTT form (`S(0) = s`).
-    pub(super) s_shamir_ntt: [CrtPoly; FLOW_RANK],
+    /// Degree-`2f` Shamir evaluation `\hat{S}(\alpha_{seat})` in NTT form (`S(0) = s`). It has 100 kB, and so has the next: a secret is moved on the stacks of threads.
+    pub(super) s_shamir_ntt: Box<[CrtPoly; FLOW_RANK]>,
     /// Seat's own additive short secret `\hat{s}_{seat}^{add}` in NTT form (`\sum_i s_i^{add} = s`).
-    pub(super) s_additive_ntt: [CrtPoly; FLOW_RANK],
+    pub(super) s_additive_ntt: Box<[CrtPoly; FLOW_RANK]>,
     /// Degree-`2f` backup shares `\hat{P}_k(\alpha_{seat})` received from every dealer `k < N`
     /// (`P_k(0) = s_k^{add}`), enabling `> 2/3` quorum dropout recovery with integer weight `1`.
     pub(super) backup_from_dealer_ntt: Vec<[CrtPoly; FLOW_RANK]>,
@@ -1763,12 +1763,12 @@ pub struct FlowSeatSecret {
 
 impl Drop for FlowSeatSecret {
     fn drop(&mut self) {
-        for poly in &mut self.s_shamir_ntt {
+        for poly in self.s_shamir_ntt.iter_mut() {
             for c in poly {
                 c.zeroize();
             }
         }
-        for poly in &mut self.s_additive_ntt {
+        for poly in self.s_additive_ntt.iter_mut() {
             for c in poly {
                 c.zeroize();
             }
@@ -2246,8 +2246,8 @@ impl FlowKeyDeal {
                 seat: i as u16,
                 num_seats: num_seats as u16,
                 threshold: threshold as u16,
-                s_shamir_ntt: s_shamir_per_seat[i],
-                s_additive_ntt: s_additive_per_seat[i],
+                s_shamir_ntt: Box::new(s_shamir_per_seat[i]),
+                s_additive_ntt: Box::new(s_additive_per_seat[i]),
                 backup_from_dealer_ntt: core::mem::take(&mut backup_grid[i]),
                 local_flood_seed,
                 prss_terms: core::mem::take(&mut prss_per_seat[i]),
@@ -2283,7 +2283,7 @@ impl FlowSeatSecret {
         for n in [self.seat, self.num_seats, self.threshold, self.backup_from_dealer_ntt.len() as u16, self.prss_terms.len() as u16] {
             out.extend_from_slice(&n.to_le_bytes());
         }
-        for c in self.s_shamir_ntt.iter().chain(&self.s_additive_ntt).chain(self.backup_from_dealer_ntt.iter().flatten()).flatten().flatten() {
+        for c in self.s_shamir_ntt.iter().chain(self.s_additive_ntt.iter()).chain(self.backup_from_dealer_ntt.iter().flatten()).flatten().flatten() {
             out.extend_from_slice(&c.to_le_bytes());
         }
         out.extend_from_slice(&self.local_flood_seed);
@@ -2305,9 +2305,21 @@ impl FlowSeatSecret {
             let c = [u64::from_le_bytes(take(b)?), u64::from_le_bytes(take(b)?)];
             if c[0] < Q0 && c[1] < Q1 { Ok(c) } else { Err(FlowError::NonCanonicalResidue) }
         }
-        fn rows(b: &mut &[u8]) -> Result<[CrtPoly; FLOW_RANK], FlowError> {
-            let mut out = [[[0u64; 2]; FLOW_DEGREE]; FLOW_RANK];
+        // Where they stay: a few of them by value are more than a thread's stack has.
+        fn one(b: &mut &[u8]) -> Result<Box<[CrtPoly; FLOW_RANK]>, FlowError> {
+            let mut out = vec![[[0u64; 2]; FLOW_DEGREE]; FLOW_RANK].into_boxed_slice();
             for c in out.iter_mut().flatten() {
+                *c = residues(b)?;
+            }
+            out.try_into().map_err(|_| FlowError::MalformedWireBytes)
+        }
+        fn all(b: &mut &[u8], n: usize) -> Result<Vec<[CrtPoly; FLOW_RANK]>, FlowError> {
+            // Of a length that somebody wrote: no more is asked for than there are bytes.
+            if b.len() < n * FLOW_RANK * FLOW_DEGREE * 16 {
+                return Err(FlowError::MalformedWireBytes);
+            }
+            let mut out = vec![[[[0u64; 2]; FLOW_DEGREE]; FLOW_RANK]; n];
+            for c in out.iter_mut().flatten().flatten() {
                 *c = residues(b)?;
             }
             Ok(out)
@@ -2326,9 +2338,9 @@ impl FlowSeatSecret {
             seat,
             num_seats,
             threshold,
-            s_shamir_ntt: rows(&mut b)?,
-            s_additive_ntt: rows(&mut b)?,
-            backup_from_dealer_ntt: (0..dealers).map(|_| rows(&mut b)).collect::<Result<_, _>>()?,
+            s_shamir_ntt: one(&mut b)?,
+            s_additive_ntt: one(&mut b)?,
+            backup_from_dealer_ntt: all(&mut b, usize::from(dealers))?,
             local_flood_seed: take(&mut b)?,
             signing_secret: take(&mut b)?,
             prss_terms: (0..terms).map(|_| Ok(PrssTerm { seed: take(&mut b)?, z_at_seat: residues(&mut b)? })).collect::<Result<_, FlowError>>()?,
@@ -2460,7 +2472,7 @@ impl FlowSeatSecret {
 
         let lambdas = lagrange_at_zero_crt(active);
         let my_lambda = lambdas[my_pos];
-        let mut s_eff_ntt = self.s_additive_ntt;
+        let mut s_eff_ntt = self.s_additive_ntt.clone();
         for missing in 0..self.num_seats {
             if active.contains(&missing) {
                 continue;

@@ -504,8 +504,8 @@ impl FlowSeatSecret {
 
     /// Locally derive this seat's secret share at an explicit odd cyclotomic exponent `galois_exp`.
     pub fn derive_venue_secret_with_exp(&self, galois_exp: u16) -> Result<FlowSeatSecret, FlowError> {
-        let s_shamir_ntt = *galois_automorphism_vec_ntt(&self.s_shamir_ntt, galois_exp)?;
-        let s_additive_ntt = *galois_automorphism_vec_ntt(&self.s_additive_ntt, galois_exp)?;
+        let s_shamir_ntt = galois_automorphism_vec_ntt(&self.s_shamir_ntt, galois_exp)?;
+        let s_additive_ntt = galois_automorphism_vec_ntt(&self.s_additive_ntt, galois_exp)?;
         let mut backup_from_dealer_ntt = Vec::with_capacity(self.backup_from_dealer_ntt.len());
         for dealer_share in &self.backup_from_dealer_ntt {
             backup_from_dealer_ntt.push(*galois_automorphism_vec_ntt(dealer_share, galois_exp)?);
@@ -1155,7 +1155,7 @@ pub fn apply_epoch_handover(
         // - Dealers 0..c_len: sum over online old quorum Q of H_{c, m}(\alpha'_{new_seat})
         // - Dealers c_len..new_n: entering seat j's P_j(\alpha'_{new_seat})
         let mut backup_from_dealer_ntt = Vec::with_capacity(new_n);
-        let mut s_shamir_ntt = [[[[0u64; 2]; FLOW_DEGREE]; FLOW_RANK]; 1][0];
+        let mut s_shamir_ntt = Box::new([[[0u64; 2]; FLOW_DEGREE]; FLOW_RANK]);
 
         for c_idx in 0..c_len {
             let mut share_c = [[[[0u64; 2]; FLOW_DEGREE]; FLOW_RANK]; 1][0];
@@ -1195,7 +1195,7 @@ pub fn apply_epoch_handover(
                 num_seats: new_n as u16,
                 threshold: new_threshold as u16,
                 s_shamir_ntt,
-                s_additive_ntt: old_sk.s_additive_ntt,
+                s_additive_ntt: old_sk.s_additive_ntt.clone(),
                 backup_from_dealer_ntt,
                 local_flood_seed: old_sk.local_flood_seed,
                 prss_terms: core::mem::take(&mut prss_per_seat[new_seat]),
@@ -1210,7 +1210,7 @@ pub fn apply_epoch_handover(
                 num_seats: new_n as u16,
                 threshold: new_threshold as u16,
                 s_shamir_ntt,
-                s_additive_ntt: deal.s_additive_ntt,
+                s_additive_ntt: Box::new(deal.s_additive_ntt),
                 backup_from_dealer_ntt,
                 local_flood_seed: deal.local_flood_seed,
                 prss_terms: core::mem::take(&mut prss_per_seat[new_seat]),
@@ -1668,7 +1668,7 @@ mod tests {
             .flatten()
             .collect();
         assert_eq!(online_e1_secrets.len(), 7);
-        let before_refresh_share = online_e1_secrets[0].s_shamir_ntt;
+        let before_refresh_share = online_e1_secrets[0].s_shamir_ntt.clone();
         let z_pkt = deal_zero_sum_refresh(0, new_n, new_t, [0xD7; 32]).unwrap();
         apply_zero_sum_refresh(&mut online_e1_secrets, &[z_pkt]).unwrap();
         assert_ne!(

@@ -206,7 +206,7 @@ pub struct Env {
     /// Signs the faucet's payments ([`Draft::item`]).
     pub faucet: Option<SigningKey>,
     /// What this node was given to pay orders of the flow curve by, each by its escrow note. They are the orders in the clear: nothing that leaves the node has one.
-    flow_caps: BTreeMap<Hash, (KeeperFillCap, u64)>,
+    pub(crate) flow_caps: BTreeMap<Hash, (KeeperFillCap, u64)>,
     /// What is noted of the checks of the batch that is being made.
     checks: RefCell<Checks>,
     /// What the node's proofs draw their randomness from: the operating system's, drawn when this was made. Nobody else has it, whichever keys the node has or has not.
@@ -303,8 +303,7 @@ impl Env {
         Ok(Some((cm, cap, *until)))
     }
 
-    /// Take what pays an order of the flow curve out of `a`, and keep it if it is that order's. It reads the order, so nothing that leaves this node has it.
-    #[cfg(test)]
+    /// Take what pays an order of the flow curve out of `a`, and keep it if it is that order's. It reads the order, so no batch has it.
     pub(crate) fn keep_cap(&mut self, a: &mut MempoolAction, slot: u64) -> Result<(), String> {
         let res = self.read_cap(a, slot);
         if let MempoolAction::FlowCurveOrder { keeper_cap_hex, .. } = a {
@@ -1225,6 +1224,11 @@ impl PublicPart {
 
     pub fn digest(bytes: &[u8]) -> Digest {
         digest50_framed(b"solana-squared.public-part/v1", &[bytes])
+    }
+
+    /// Whether it opens something of its inputs.
+    pub fn opens(&self) -> bool {
+        !self.flow_shares_hex.is_empty() || !self.opened_ggm_hex.is_empty()
     }
 
     /// All that the batch takes in, without what was opened of it and what follows from that: the bytes that a quorum seals first ([`crate::inputs`]).

@@ -12,14 +12,16 @@ use panzk_zkvm::solana_squared::blind_seq::BlindBatch;
 
 use crate::book::unhex;
 use crate::durable::replace;
+use crate::inputs::Shows;
 use crate::wire::{BinReader, BinWriter, BodyWire, decode_availability, decode_blind_batch, encode_availability, encode_blind_batch};
 
-/// A blind batch with the opening of its ciphertexts and its public part.
+/// A blind batch with the opening of its ciphertexts and its public part, and what shows the members what that opened.
 #[derive(Clone)]
 pub struct Body {
     pub blind: BlindBatch,
     pub availability: Availability,
     pub public: Vec<u8>,
+    pub shows: Shows,
 }
 
 impl Body {
@@ -28,6 +30,7 @@ impl Body {
             batch_wire_hex: hex::encode(encode_blind_batch(&self.blind)),
             availability_wire_hex: hex::encode(encode_availability(&self.availability)),
             public_hex: hex::encode(&self.public),
+            shows: self.shows.clone(),
         }
     }
 
@@ -36,6 +39,7 @@ impl Body {
             blind: decode_blind_batch(&unhex("a batch", &w.batch_wire_hex)?).ok_or("not a batch")?,
             availability: decode_availability(&unhex("an opening", &w.availability_wire_hex)?).ok_or("not an opening")?,
             public: unhex("a public part", &w.public_hex)?,
+            shows: w.shows.clone(),
         })
     }
 
@@ -44,13 +48,14 @@ impl Body {
         w.bytes(&encode_blind_batch(&self.blind));
         w.bytes(&encode_availability(&self.availability));
         w.bytes(&self.public);
+        w.bytes(&serde_json::to_vec(&self.shows).expect("hex and numbers"));
         w.finish()
     }
 
     fn from_bytes(b: &[u8]) -> Option<Self> {
         const MOST: usize = 32 << 20;
         let mut r = BinReader::new(b);
-        let body = Body { blind: decode_blind_batch(r.slice(MOST)?)?, availability: decode_availability(r.slice(MOST)?)?, public: r.vec(MOST)? };
+        let body = Body { blind: decode_blind_batch(r.slice(MOST)?)?, availability: decode_availability(r.slice(MOST)?)?, public: r.vec(MOST)?, shows: serde_json::from_slice(r.slice(MOST)?).ok()? };
         r.is_empty().then_some(body)
     }
 }

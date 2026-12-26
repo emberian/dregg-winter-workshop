@@ -92,6 +92,21 @@ What is proved for every number of seats: an order that somebody encrypted hones
 
 **The keys run out.** The members register 256 keys for each seat when the network is made, and every batch with a sealed order in it uses one of each seat's. After 256 such batches no sealed order is taken any more: at one in every block of a network that makes a block in 40 seconds that is less than three hours, and one person who sends an order for each batch is enough. With one sequencer they end with the first epoch if that comes sooner. `slot_orders` in `/status` has `pair`, the next key, and `pairs`, how many there are. Everything but sealed orders goes on. New keys while a network runs are not built.
 
+## Private orders and envelopes
+
+An order at `POST /swap` and an envelope under a ticket (`sealed_gg_envelope`) are opened before their batch is made, for what they hold is part of it. A quorum seals first what the batch takes in:
+
+1. A producer that wins a slot for the block after a locked one collects what was sent. If that has an envelope or two private orders, it proves its slot for these inputs, and shows the members both.
+2. A member checks the proof, adds the orders up itself, writes its signature down and sends it. It signs one set of inputs for each number, and none with an order or a ticket that it opened before.
+3. With the signatures of more than two thirds of the stake each member gives that producer, and nobody else, its share of the orders' sum and its keys of the envelopes' tickets.
+4. The producer makes the batch, proves its slot again for the block that has it, and the members vote. A member votes for no block that has something opened without the seal and what shows the opening.
+
+A block with something to open comes later than others by one proof of a slot and two answers of the members. The other producers leave the number to whoever has the seal, for a round (`round_timeout_ms`). When the members do not answer in that time the block is made without opening anything.
+
+* **What is opened for a block that nobody locks is lost.** Its orders and tickets are not opened again. Whoever sent one is told, and sends another; the note of an order is not spent.
+* **It takes more members than a lock does.** A lock needs more than two thirds of the stake. A sum needs the shares of more than two thirds of the members by their number, and an envelope the keys of all but a third. Of five members four have to answer, whatever their stakes. With fewer the chain goes on, and orders and envelopes wait.
+* **A ticket needs every member's public key of it.** Each producer has those of its next 32 tickets ahead of time, so a member may be away.
+
 ## Keys that forget
 
 Two kinds of secret should be gone once their time is over, so that whoever takes a machine later cannot rewrite what it did.

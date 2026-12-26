@@ -18,11 +18,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::config::{NetworkManifest, decode_hex_exact};
-use crate::wire::{BinReader, BinWriter};
+use crate::wire::{BinReader, BinWriter, WireMsg};
 
 /// The slab of the first epoch. A network has no other yet.
 const SLAB: u32 = 0;
-/// Tickets that the sequencer takes from its slab at a time. The log has them before anybody gets one, so none is given to two after a restart.
+/// Tickets that a maker of batches takes from the slab at a time, at the most. The log has them before anybody gets one, so none is given to two after a restart.
 pub(crate) const TAKES: u32 = 32;
 
 /// Whom envelopes are sealed to, as the manifest has it.
@@ -146,6 +146,13 @@ pub fn write_column(w: &mut BinWriter, c: &SingleUseTicketColumn) {
     w.bytes(c.path.as_flattened());
 }
 
+/// What shows somebody a member's key of a ticket.
+pub fn column_msg(c: &SingleUseTicketColumn) -> WireMsg {
+    let mut w = BinWriter::new();
+    write_column(&mut w, c);
+    WireMsg::TicketColumn { ticket: c.ticket_j, column_hex: hex::encode(w.finish()) }
+}
+
 pub fn read_column(r: &mut BinReader<'_>) -> Option<SingleUseTicketColumn> {
     let (member, slab_id, ticket_j, u_bytes) = (r.u32()? as usize, r.u32()?, r.u32()?, r.vec(1 << 14)?);
     let path = r.vec(32 * 32)?;
@@ -234,19 +241,36 @@ impl Keys {
     }
 }
 
-/// The tickets that the sequencer has to give.
-#[derive(Default)]
+/// The tickets that a maker of batches has to give. Where there are many producers the slab is shared out among them by runs, one after another, so no two of them give one ticket and none asks another.
 pub struct Stock {
-    /// The next one, and the first that the log does not have as taken.
+    /// Which of how many producers it is, and how many tickets a run has.
+    of: (u32, u32),
+    run: u32,
+    /// How many of its runs the log has as taken, the next ticket of the last one, and where that ends.
+    runs: u32,
     next: u32,
     end: u32,
 }
 
 impl Stock {
-    /// After a restart it goes on behind all that the log says were taken.
-    pub fn after(taken: &BTreeSet<(u32, u32)>) -> Self {
-        let next = taken.iter().filter(|t| t.0 == SLAB).map(|t| t.1 + 1).max().unwrap_or(0);
-        Stock { next, end: next }
+    /// After a restart it goes on behind all of its own that the log says were taken.
+    pub fn after(t: Option<&Tickets>, of: (u32, u32), taken: &BTreeSet<(u32, u32)>) -> Self {
+        let tickets = t.map_or(0, |t| t.slab.tickets);
+        // Everybody has some of a small slab.
+        let run = if of.1 > 1 { TAKES.min(tickets / (4 * of.1)).max(1) } else { TAKES };
+        let own = |j: u32| (j / run % of.1 == of.0).then_some(j / run / of.1 + 1);
+        let runs = taken.iter().filter(|t| t.0 == SLAB).filter_map(|t| own(t.1)).max().unwrap_or(0);
+        Stock { of, run, runs, next: 0, end: 0 }
+    }
+
+    fn first(&self, run: u32) -> u32 {
+        run.saturating_mul(self.of.1).saturating_add(self.of.0).saturating_mul(self.run)
+    }
+
+    /// Its run `n`, as the log has it.
+    fn at(&self, t: &Tickets, n: u32) -> Option<(u32, u32, u32)> {
+        let first = Some(self.first(n)).filter(|f| *f < t.slab.tickets)?;
+        Some((SLAB, first, (first + self.run).min(t.slab.tickets) - 1))
     }
 
     /// What is to be in the log before [`Self::take`] gives another ticket: from which to which. `None`: it has some.
@@ -254,15 +278,13 @@ impl Stock {
         if self.next < self.end {
             return Ok(None);
         }
-        if self.end >= t.slab.tickets {
-            return Err("every ticket of this network's slab is given out: no envelope can be sealed any more".into());
-        }
-        Ok(Some((SLAB, self.end, (self.end + TAKES).min(t.slab.tickets) - 1)))
+        self.at(t, self.runs).map(Some).ok_or_else(|| "every ticket that this node has of the network's slab is given out: no envelope can be sealed with one of its own any more".into())
     }
 
-    /// The log has the tickets up to `last`.
-    pub fn has(&mut self, last: u32) {
-        self.end = last + 1;
+    /// The log has the run that [`Self::wants`] named.
+    pub fn has(&mut self, run: (u32, u32, u32)) {
+        (self.next, self.end) = (run.1, run.2 + 1);
+        self.runs += 1;
     }
 
     pub fn take(&mut self) -> Option<u32> {
@@ -271,9 +293,14 @@ impl Stock {
         Some(j)
     }
 
+    /// The next `n` tickets that it will give: the members' keys of them can be here before somebody asks, when a member may be away.
+    pub fn ahead(&self, t: &Tickets, n: usize) -> Vec<u32> {
+        (self.next..self.end).chain((self.runs..).map_while(|r| self.at(t, r)).flat_map(|r| r.1..=r.2)).take(n).collect()
+    }
+
     /// All that were taken, for a log that is written anew.
-    pub fn taken(&self) -> Option<(u32, u32, u32)> {
-        self.end.checked_sub(1).map(|last| (SLAB, 0, last))
+    pub fn taken(&self, t: &Tickets) -> Vec<(u32, u32, u32)> {
+        (0..self.runs).filter_map(|r| self.at(t, r)).collect()
     }
 }
 
@@ -331,17 +358,33 @@ mod tests {
         let c = keygen(&roster(), &[[1; 32], [2; 32], [3; 32], [4; 32]], [9; 32], 64).unwrap();
         let slab = c.slab().unwrap();
         let t = Tickets { setup: Setup::new_single_use(slab.seed, 4).unwrap(), slab };
-        let (mut log, mut given) = (BTreeSet::new(), BTreeSet::new());
-        for lives in 0..2 {
-            let mut s = Stock::after(&log);
-            for _ in 0..3 {
-                if let Some((slab, a, b)) = s.wants(&t).unwrap() {
-                    log.extend((a..=b).map(|j| (slab, j)));
-                    s.has(b);
+        for makers in [1, 3] {
+            let (mut logs, mut given) = (vec![BTreeSet::new(); makers as usize], BTreeSet::new());
+            for life in 0..2 {
+                for i in 0..makers {
+                    let log = &mut logs[i as usize];
+                    let mut s = Stock::after(Some(&t), (i, makers), log);
+                    for _ in 0..3 {
+                        let ahead = s.ahead(&t, 1);
+                        if let Some(run) = s.wants(&t).unwrap() {
+                            log.extend((run.1..=run.2).map(|j| (run.0, j)));
+                            s.has(run);
+                        }
+                        let j = s.take().unwrap();
+                        assert!(given.insert(j), "maker {i} of {makers}, life {life}");
+                        assert_eq!(ahead, [j]);
+                    }
+                    // A log that is written anew has the same of it, and what others gave does not count as its own.
+                    let own = s.taken(&t).iter().flat_map(|r| (r.1..=r.2).map(|j| (r.0, j))).collect::<BTreeSet<_>>();
+                    assert_eq!(own, *log);
                 }
-                assert!(given.insert(s.take().unwrap()), "life {lives}");
+            }
+            let all = logs.iter().flatten().copied().collect();
+            for (i, log) in (0..makers).zip(&logs) {
+                let [mine, with] = [log, &all].map(|l| Stock::after(Some(&t), (i, makers), l).ahead(&t, 64));
+                assert_eq!(mine, with);
+                assert_eq!(mine.is_empty(), makers == 1);
             }
         }
-        assert!(Stock::after(&log).wants(&t).is_err());
     }
 }
