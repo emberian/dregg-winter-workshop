@@ -6,6 +6,7 @@ import Dreggference.Evm.KeccakSlabBinding
 import Dreggference.Evm.KeccakSlabConstraints
 import Dreggference.Evm.Erc8551Envelope
 import Dreggference.Evm.Erc8551Meaning
+import Dreggference.Evm.CompileSoundLocated
 import Dreggference.Evm.P3AirInvoke
 
 /-!
@@ -21,8 +22,8 @@ Closes the end-to-end Jaune execution soundness chain from the compiled EVM byte
   establishes:
   1. `Bound ctx.calldata` (`keccak256(vkPayload) = vkDigest` and `rootOf(pubBlock) = statementsRoot`),
   2. `slot ctx s.world slotPcs ≠ 0` (the PCS contract is initialized),
-  3. `PcsAccepted s.world pcsCode`: the `STATICCALL` into `KeccakSlabPcs` executed
-     `keccakSlabPcsProg.eval`, preserved the world, and returned `word 1`, and
+  3. `PcsAccepted ctx s pcsCode` identifies the verifier's post-front memory, packet and
+     spawned PCS child. Its reply has at least 32 bytes, beginning with `word 1`, and
   4. the verifier itself returned `abi [1]` and preserved `s.world`.
 * `#tooth keccakSlabVerifierJ128_uninitialized_reverts`: when `slot ctx s.world slotPcs = 0`,
   compiled `keccakSlabVerifierJ128` `verifyReceipt` never finishes.
@@ -38,9 +39,9 @@ Closes the end-to-end Jaune execution soundness chain from the compiled EVM byte
   in its envelope, or a second opening of an authorized anchor digest; or it is a `FalseProof`.
 * `whirOrderGate_j128_settled_anchored`: without the last case, when the proof system is sound on the calls that were sent (`ExtractsOn`).
 
-**That a `FalseProof` is hard to make is the proof system's soundness, and it is not proved here.** `PcsAccepted` says that the commitment's contract ran and
-answered 1, on call data made from some memory: that it is the memory which the verifier's own checks left is in `WhirOrderGate.AcceptedBy`, the run of the whole
-verifier, so `Opened` has both. No theorem goes from that answer to a trace: `accepts_bound` and the evaluation of the constraints are about what the bytes compute,
+**The proof system's soundness remains a separate assumption.** `Opened` retains the gate's
+static call, its verifier child and the PCS child spawned on the bytes assembled by that verifier.
+No theorem goes from that answer to a trace: `accepts_bound` and the evaluation of the constraints are about what the bytes compute,
 and the distance of the committed word, the sumcheck and the Fiat-Shamir challenges are not joined to them. And a pinned batch is whatever the
 maker of the key pinned (`SolanaRecordsWprg`).
 -/
@@ -558,17 +559,6 @@ structure PcsDeployed (ctx : CallContext) (w : World) (pcsCode : ByteArray) : Pr
   notPrecompile : slot ctx w slotPcs ≠ 0 →
     ¬ ctx.block.rules.isPrecompile (Nat.toU256 (slot ctx w slotPcs)).toAddress
 
-/-- Compiled `KeccakSlabPcs` ran from world `w` on the exact `pcsVerify(uint256[64],bytes)` calldata
-laid out by `pcsCallData` from the verifier's own calldata `cd`, returned `word 1` (`true`), and preserved `w`. -/
-def PcsAccepted (cd : Bytes) (w : World) (pcsCode : ByteArray) : Prop :=
-  ∃ (F G : Nat → UInt8) (ctxP : CallContext) (sP : Frame.State) (oP : Bytes) (xP xP' : Frame.State),
-    prun cd pcsCallData (F, []) = some (G, []) ∧
-    ctxP.calldata = rd G mFrontBig (val G rKt) ∧
-    ctxP.code = pcsCode ∧ sP.machine.stack = [] ∧ sP.world = w ∧
-    Frame.run ⟨0, ctxP, sP⟩ = .ok (.finished oP xP) ∧
-    keccakSlabPcsProg.eval ctxP sP = .ok (.finished oP xP') ∧
-    32 ≤ oP.length ∧ oP.take 32 = word 1 ∧ xP.world = w
-
 theorem need_slot {fns : Array EvmFn} {ctx : CallContext} {rank hidden : Nat}
     {w : World} {F : Nat → UInt8} {P : Bytes → World → Prop}
     {key : EvmStmt} {k : Nat} (hk : Ev ctx.calldata F key k)
@@ -664,40 +654,276 @@ theorem need_pcs_ret_one {fns : Array EvmFn} {ctx : CallContext} {rank hidden : 
         (hoare_weaken (fun _ h => h) (fun t ⟨_, hg, _⟩ => hg) (fun _ h => h)
           (hoare_callFn_ex (Pg := fun _ => False) fin_halt hr hf fun h => reject_sound _ _ h))) s hs
 
-/-- The deployed PCS ran on exactly these bytes and returned one. -/
-def PacketAccepted (packet : Bytes) (w : World) (pcsCode : ByteArray) : Prop :=
+section Calls
+variable {ctx : CallContext} {fns : Array EvmFn} {rank hidden : Nat}
+  {R : Except Fault Frame.Exit → Prop}
+
+/-- Reached entries in a structured execution. Descending to a right operand requires the
+left operand to have actually continued. Branches retain every dispatch step. -/
+inductive Visit (fns : Array EvmFn) (ctx : CallContext) (rank hidden : Nat)
+    (body : EvmStmt) (start : Frame.State) : EvmStmt → Frame.State → Prop where
+  | root : Visit fns ctx rank hidden body start body start
+  | left {a b s} (atSeq : Visit fns ctx rank hidden body start (.seq a b) s) :
+      Visit fns ctx rank hidden body start a s
+  | right {a b s t} (atSeq : Visit fns ctx rank hidden body start (.seq a b) s)
+      (run : evalStmt fns ctx rank a hidden s = .cont t) :
+      Visit fns ctx rank hidden body start b t
+  | yes {a b s i j k iz} (atIf : Visit fns ctx rank hidden body start (.ifNz a b) s)
+      (h1 : stepGlueIszero ctx (padHiddenStack hidden s) = .ok i) (h2 : stepGluePush2 i 0 = .ok j)
+      (h3 : stepGlueJumpi j = .ok (iz, k)) (hz : iz = 0) :
+      Visit fns ctx rank hidden body start a (stripHiddenStack hidden k)
+  | no {a b s i j k iz l} (atIf : Visit fns ctx rank hidden body start (.ifNz a b) s)
+      (h1 : stepGlueIszero ctx (padHiddenStack hidden s) = .ok i) (h2 : stepGluePush2 i 0 = .ok j)
+      (h3 : stepGlueJumpi j = .ok (iz, k)) (hz : iz ≠ 0) (h4 : stepGlueJumpdest k = .ok l) :
+      Visit fns ctx rank hidden body start b (stripHiddenStack hidden l)
+
+variable {body : EvmStmt} {start : Frame.State}
+
+/-- Keep the precise input of the next statement when composing two partial correctness proofs. -/
+private theorem visit_seq {P M Q : Frame.State → Prop} {a b : EvmStmt}
+    (ha : EvmHoare fns ctx rank hidden P M R a)
+    (hb : EvmHoare fns ctx rank hidden (fun s => M s ∧ Visit fns ctx rank hidden body start b s) Q R b) :
+    EvmHoare fns ctx rank hidden (fun s => P s ∧ Visit fns ctx rank hidden body start (.seq a b) s)
+      Q R (.seq a b) := by
+  intro s hs
+  unfold evalStmt
+  have left := ha s hs.1
+  cases h : evalStmt fns ctx rank a hidden s with
+  | halt o => rw [h] at left; exact left
+  | cont t => rw [h] at left; exact hb t ⟨left, hs.2.right h⟩
+
+open ViewCall in
+private theorem visit_if (hR : HaltOk R) {Pt Pe : Frame.State → Prop} {t e : EvmStmt}
+    (ht : EvmHoare fns ctx rank hidden (fun s => Pt s ∧ Visit fns ctx rank hidden body start t s)
+      (fun _ => False) R t)
+    (he : EvmHoare fns ctx rank hidden (fun s => Pe s ∧ Visit fns ctx rank hidden body start e s)
+      (fun _ => False) R e) :
+    EvmHoare fns ctx rank hidden (fun s => Branch Pt Pe s ∧ Visit fns ctx rank hidden body start (.ifNz t e) s)
+      (fun _ => False) R (.ifNz t e) := by
+  intro s hs
+  obtain ⟨⟨c, rest, hst, hbr⟩, v⟩ := hs
+  simp only [evalStmt]
+  cases h1 : stepGlueIszero ctx (padHiddenStack hidden s) with
+  | error x => obtain ⟨a, u, rfl⟩ := glue_iszero_err h1; exact hR a u
+  | ok sIz =>
+    obtain ⟨e1, k1⟩ := glue_iszero_ok h1 (by rw [pad_stack, hst]; rfl)
+    simp only
+    cases h2 : stepGluePush2 sIz 0 with
+    | error x => obtain ⟨a, u, rfl⟩ := glue_push2_err h2; exact hR a u
+    | ok sP2 =>
+      obtain ⟨e2, k2⟩ := glue_push2_ok h2
+      simp only
+      cases h3 : stepGlueJumpi sP2 with
+      | error x => obtain ⟨a, u, rfl⟩ := glue_jumpi_err h3; exact hR a u
+      | ok p =>
+        obtain ⟨iz, sJi⟩ := p
+        obtain ⟨d, r3, e3, f3, k3⟩ := glue_jumpi_ok h3
+        rw [e2, e1] at e3
+        injection e3 with _ e3
+        injection e3 with ec e3
+        have kc := k1.trans (k2.trans k3)
+        simp only
+        by_cases hz : iz = 0
+        · simp only [hz, ↓reduceIte]
+          have hc0 : c ≠ 0 := by
+            intro e; rw [e, hz] at ec; exact absurd ec (by decide)
+          obtain ⟨kJ, eJ⟩ := keep_pad_strip kc (l := rest) (by rw [f3, ← e3]; rfl)
+          have spec := ht _ ⟨(hbr _ kJ eJ).1 hc0, v.yes h1 h2 h3 hz⟩
+          cases hev : evalStmt fns ctx rank t hidden (stripHiddenStack hidden sJi) with
+          | halt out => rw [hev] at spec; exact spec
+          | cont sT => rw [hev] at spec; exact False.elim spec
+        · simp only [hz, ↓reduceIte]
+          have hc0 : c = 0 := Classical.byContradiction fun hne => by
+            apply hz; rw [← ec]; simp [U256.eqCheck, hne]
+          cases h4 : stepGlueJumpdest sJi with
+          | error x => obtain ⟨a, u, rfl⟩ := glue_jumpdest_err h4; exact hR a u
+          | ok s4 =>
+            obtain ⟨e4, k4⟩ := glue_jumpdest_ok h4
+            obtain ⟨kJ, eJ⟩ := keep_pad_strip (kc.trans k4) (l := rest) (by rw [e4, f3, ← e3]; rfl)
+            have spec := he _ ⟨(hbr _ kJ eJ).2 hc0, v.no h1 h2 h3 hz h4⟩
+            simp only
+            cases hev : evalStmt fns ctx rank e hidden (stripHiddenStack hidden s4) with
+            | halt out => rw [hev] at spec; exact spec
+            | cont sE => rw [hev] at spec; exact False.elim spec
+
+end Calls
+
+section Compiled
+variable {fns : Array EvmFn} {ctx : CallContext} {basePc : Nat}
+  {s i j k : Frame.State} {iz : U256} {thenS elseS : EvmStmt}
+
+/-- Follow the selector branch in the emitted code. The structured evaluator pushes
+zero for a jump target. The actual PUSH2 pushes the checked destination, which JUMPI
+consumes before entering the selected body. -/
+private theorem located_branch
+    (h : Located fns ctx basePc (.ifNz thenS elseS) s)
+    (h1 : stepGlueIszero ctx (padHiddenStack 0 s) = .ok i) (h2 : stepGluePush2 i 0 = .ok j)
+    (h3 : stepGlueJumpi j = .ok (iz, k)) :
+    (iz = 0 → ∃ pc, RunPrefix ⟨basePc, ctx, s⟩ ⟨pc, ctx, k⟩ ∧ Located fns ctx pc thenS k) ∧
+    (iz ≠ 0 → ∀ l, stepGlueJumpdest k = .ok l →
+      ∃ pc, RunPrefix ⟨basePc, ctx, s⟩ ⟨pc, ctx, l⟩ ∧ Located fns ctx pc elseS l) := by
+  obtain ⟨fnOffsets, out, hf, hChk, ⟨hAt⟩⟩ := h
+  unfold checkStmtStack at hChk
+  by_cases hZero : s.machine.stack.length < 1
+  · simp [hZero] at hChk
+  simp only [hZero, ↓reduceIte, bind, Except.bind] at hChk
+  cases hChkT : checkStmtStack fns.size thenS (s.machine.stack.length - 1) with
+  | error _ => rw [hChkT] at hChk; cases hChk
+  | ok rThen =>
+    rw [hChkT] at hChk
+    cases hChkE : checkStmtStack fns.size elseS (s.machine.stack.length - 1) with
+    | error _ => rw [hChkE] at hChk; cases hChk
+    | ok rElse =>
+      let lThen := stmtByteSize thenS
+      let lElse := stmtByteSize elseS
+      let thenPc := basePc + 5
+      let elsePc := basePc + 9 + lThen
+      let joinPc := basePc + 10 + lThen + lElse
+      have wt := emitStmt_wfCode fnOffsets _ _ _ hChkT thenPc
+      have we := emitStmt_wfCode fnOffsets _ _ _ hChkE (elsePc + 1)
+      have cap := hAt.offset_lt_65536
+      have len : (emitStmt fnOffsets (.ifNz thenS elseS) basePc).length = 11 + lThen + lElse :=
+        emitStmt_length fnOffsets (.ifNz thenS elseS) basePc
+      have lt : elsePc < 65536 := by omega
+      have full : CodeAt ctx.code basePc
+          ([0x15] ++ (encodePush2 elsePc ++ ([0x57] ++ (emitStmt fnOffsets thenS thenPc ++
+            (encodePush2 joinPc ++ ([0x56] ++ ([0x5b] ++ (emitStmt fnOffsets elseS (elsePc + 1) ++ [0x5b])))))))) := by
+        simpa [emitStmt, List.append_assoc] using hAt
+      have wd : wfCode ([0x5b] ++ (emitStmt fnOffsets elseS (elsePc + 1) ++ [0x5b])) = true :=
+        wfCode_append rfl (wfCode_append we rfl)
+      have wj : wfCode ([0x56] ++ ([0x5b] ++ (emitStmt fnOffsets elseS (elsePc + 1) ++ [0x5b]))) = true :=
+        wfCode_append rfl wd
+      have wend := wfCode_append (encodePush2_wfCode joinPc) wj
+      have wthen := wfCode_append wt wend
+      have wji := wfCode_append (a := [0x57]) rfl wthen
+      have atPush := full.right rfl (wfCode_append (encodePush2_wfCode elsePc) wji)
+      have atJump := atPush.right (encodePush2_wfCode _) wji
+      have atT := atJump.right rfl wthen
+      have atSkip := atT.right wt wend
+      have atDest := (atSkip.right (encodePush2_wfCode _) wj).right rfl wd
+      simp only [List.length_cons, List.length_nil, encodePush2_length, emitStmt_length] at atPush atJump atT atDest
+      rw [show basePc + 1 + 3 + 1 + stmtByteSize thenS + 3 + 1 = elsePc by unfold elsePc lThen; omega] at atDest
+      have atE := (atDest.right rfl (wfCode_append we rfl)).left we
+      rw [padHiddenStack_zero] at h1
+      have hs : ∃ u r, s.machine.stack = u :: r := List.exists_cons_of_ne_nil (by
+        intro e; rw [e] at hZero; exact hZero (by decide))
+      obtain ⟨u, r, hs⟩ := hs
+      have hi := (ViewCall.glue_iszero_ok h1 hs).1
+      have hj := (ViewCall.glue_push2_ok h2).1
+      obtain ⟨_, rest, hstack, hk, _⟩ := ViewCall.glue_jumpi_ok h3
+      rw [hj] at hstack
+      have hi' := (List.cons.inj hstack).2
+      have hr : k.machine.stack.length = s.machine.stack.length - 1 := by
+        rw [hi] at hi'
+        rw [hk, hs, (List.cons.inj hi').2]
+        simp
+      have izStep := jaune_run_at_iszero (s := s) full
+      rw [h1] at izStep
+      have pushStep := jaune_run_at_push2 (s := i) atPush lt
+      have suf := stepGluePush2_suffix i (Nat.toU256 elsePc) 0 i.machine.stack [] [] rfl
+      simp only [List.append_nil, setStateStack_self, h2] at suf
+      cases hp : stepGluePush2 i (Nat.toU256 elsePc) with
+      | error e => rw [hp] at suf; exact False.elim suf
+      | ok y =>
+        rw [hp] at suf pushStep
+        obtain ⟨b, hy, hj'⟩ := suf
+        rw [hi'] at hy hj'
+        rw [hj'] at h3
+        rw [hy] at pushStep
+        have hjump : stepGlueJumpi (setStateStack b (Nat.toU256 elsePc :: iz :: rest)) = .ok (iz, k) := by
+          simp only [stepGlueJumpi, state_pop_setStateStack] at h3 ⊢
+          exact h3
+        have jumpStep := jaune_run_at_jumpi (base := b) (cond := iz) (restStk := rest)
+          atJump lt atDest.jumpable
+        rw [hjump] at jumpStep
+        have route := RunPrefix.trans (RunPrefix.trans izStep pushStep) jumpStep.2
+        constructor
+        · intro hz
+          simp only [hz, ↓reduceIte] at route
+          exact ⟨_, route, fnOffsets, _, hf, by rw [hr]; exact hChkT, ⟨atT.left wt⟩⟩
+        · intro hz l hd
+          simp only [hz, ↓reduceIte] at route
+          have destStep := jaune_run_at_jumpdest (s := k) atDest
+          rw [hd] at destStep
+          exact ⟨_, route.trans destStep, fnOffsets, _, hf,
+            by rw [(ViewCall.glue_jumpdest_ok hd).1, hr]; exact hChkE, ⟨atE⟩⟩
+
+/-- Every recorded visit is a prefix of the compiled execution from the same frame. -/
+theorem Visit.compiled {body target : EvmStmt} {start t : Frame.State}
+    (v : Visit fns ctx fns.size 0 body start target t)
+    (h : Located fns ctx basePc body start) :
+    ∃ pc, RunPrefix ⟨basePc, ctx, start⟩ ⟨pc, ctx, t⟩ ∧ Located fns ctx pc target t := by
+  induction v with
+  | root => exact ⟨_, .refl, h⟩
+  | left _ ih =>
+    obtain ⟨_, run, here⟩ := ih
+    exact ⟨_, run, here.left⟩
+  | right _ e ih =>
+    obtain ⟨_, run, here⟩ := ih
+    exact ⟨_, run.trans (here.left.advance e), here.right e⟩
+  | yes _ h1 h2 h3 hz ih =>
+    obtain ⟨_, run, here⟩ := ih
+    obtain ⟨_, jump, branch⟩ := (located_branch here h1 h2 h3).1 hz
+    rw [stripHiddenStack_zero]
+    exact ⟨_, run.trans jump, branch⟩
+  | no _ h1 h2 h3 hz h4 ih =>
+    obtain ⟨_, run, here⟩ := ih
+    obtain ⟨_, jump, branch⟩ := (located_branch here h1 h2 h3).2 hz _ h4
+    rw [stripHiddenStack_zero]
+    exact ⟨_, run.trans jump, branch⟩
+
+end Compiled
+
+/-- The child selected by `via` ran on exactly these bytes. The caller checks the first
+word and a lower bound on the reply length. No condition on trailing bytes is needed. -/
+def PacketAcceptedVia (packet : Bytes) (w : World) (pcsCode : ByteArray)
+    (via : CallContext → Frame.State → Prop) : Prop :=
   ∃ (ctxP : CallContext) (sP : Frame.State) (oP : Bytes) (xP xP' : Frame.State),
-    ctxP.calldata = packet ∧ ctxP.code = pcsCode ∧ sP.machine.stack = [] ∧ sP.world = w ∧
+    via ctxP sP ∧ ctxP.calldata = packet ∧ ctxP.code = pcsCode ∧ sP.machine.stack = [] ∧ sP.world = w ∧
     Frame.run ⟨0, ctxP, sP⟩ = .ok (.finished oP xP) ∧
     keccakSlabPcsProg.eval ctxP sP = .ok (.finished oP xP') ∧
     32 ≤ oP.length ∧ oP.take 32 = word 1 ∧ xP.world = w
 
-theorem invokePcs_sound {fns : Array EvmFn} {ctx : CallContext} {rank hidden : Nat}
+/-- The staged protocol can project away the invocation site while retaining the packet. -/
+def PacketAccepted (packet : Bytes) (w : World) (pcsCode : ByteArray) : Prop :=
+  PacketAcceptedVia packet w pcsCode (fun _ _ => True)
+
+def FromCall (fns : Array EvmFn) (ctx : CallContext) (rank hidden : Nat)
+    (body : EvmStmt) (start : Frame.State) (c : CallContext) (s : Frame.State) : Prop :=
+  ∃ u, Visit fns ctx rank hidden body start (.prim (.coreOp 0xfa)) u ∧
+    P3AirInvoke.Spawned ctx (padHiddenStack hidden u) c s
+
+theorem invokePcs_sound {body : EvmStmt} {start : Frame.State} {fns : Array EvmFn} {ctx : CallContext} {rank hidden : Nat}
     {w : World} {G : Nat → UInt8} {pcsCode : ByteArray} {P : Bytes → World → Prop}
     (hf : fns[fnReject]? = some fReject) (hr : fnReject < rank)
     (hnf : fns.all (fun f => noFinish f.body) = true)
     (hpcs : PcsDeployed ctx w pcsCode) (hInit : slot ctx w slotPcs ≠ 0) :
-    EvmHoare fns ctx rank hidden (Line w G [])
-      (fun s => PacketAccepted (rd G mFrontBig (val G rKt)) w pcsCode ∧ ∃ H, Line w H [] s)
+    EvmHoare fns ctx rank hidden (fun s => Line w G [] s ∧ Visit fns ctx rank hidden body start invokePcs s)
+      (fun s => PacketAcceptedVia (rd G mFrontBig (val G rKt)) w pcsCode
+        (fun c u => FromCall fns ctx rank hidden body start c u ∧
+          c.recipient = (Nat.toU256 (slot ctx w slotPcs)).toAddress) ∧ ∃ H, Line w H [] s)
       (FinOut P) invokePcs := by
   unfold invokePcs
   simp only [seqList]
   let G0 := upd G 0x0c00 (word 0)
-  refine hoare_seq (prun_sound finOut_halt _ (store (cd := ctx.calldata) (F := G) (by decide) (ev_push (by decide)) [])) ?_
+  refine visit_seq (prun_sound finOut_halt _ (store (cd := ctx.calldata) (F := G) (by decide) (ev_push (by decide)) [])) ?_
   -- Push the 6 STATICCALL arguments in reverse: 32, 0x0c00, ld rKt, mFrontBig, sload slotPcs, gas
-  refine hoare_seq (prun_sound finOut_halt _ (ev_push (cd := ctx.calldata) (F := G0) (show 32 < 2 ^ 256 by decide) [])) ?_
-  refine hoare_seq (prun_sound finOut_halt _ (ev_push (cd := ctx.calldata) (F := G0) (show 0x0c00 < 2 ^ 256 by decide) [32])) ?_
-  refine hoare_seq (prun_sound finOut_halt _ (ev_ld (cd := ctx.calldata) (F := G0) (show rKt < 2 ^ 256 by decide) rfl [0x0c00, 32])) ?_
-  refine hoare_seq (prun_sound finOut_halt _ (ev_push (cd := ctx.calldata) (F := G0) (show mFrontBig < 2 ^ 256 by decide) [val G0 rKt, 0x0c00, 32])) ?_
-  refine hoare_seq (hoare_seq (prun_sound finOut_halt _ (ev_push (cd := ctx.calldata) (F := G0) (show slotPcs < 2 ^ 256 by decide) [mFrontBig, val G0 rKt, 0x0c00, 32]))
+  refine visit_seq (prun_sound finOut_halt _ (ev_push (cd := ctx.calldata) (F := G0) (show 32 < 2 ^ 256 by decide) [])) ?_
+  refine visit_seq (prun_sound finOut_halt _ (ev_push (cd := ctx.calldata) (F := G0) (show 0x0c00 < 2 ^ 256 by decide) [32])) ?_
+  refine visit_seq (prun_sound finOut_halt _ (ev_ld (cd := ctx.calldata) (F := G0) (show rKt < 2 ^ 256 by decide) rfl [0x0c00, 32])) ?_
+  refine visit_seq (prun_sound finOut_halt _ (ev_push (cd := ctx.calldata) (F := G0) (show mFrontBig < 2 ^ 256 by decide) [val G0 rKt, 0x0c00, 32])) ?_
+  refine visit_seq (hoare_seq (prun_sound finOut_halt _ (ev_push (cd := ctx.calldata) (F := G0) (show slotPcs < 2 ^ 256 by decide) [mFrontBig, val G0 rKt, 0x0c00, 32]))
     (Wp.line_sload finOut_halt slotPcs [mFrontBig, val G0 rKt, 0x0c00, 32])) ?_
-  refine hoare_seq (P3OrdinaryFetch.line_gas finOut_halt [slot ctx w slotPcs, mFrontBig, val G0 rKt, 0x0c00, 32]) ?_
-  refine P3OrdinaryRun.hoare_ex fun g => ?_
+  refine visit_seq (P3OrdinaryFetch.line_gas finOut_halt [slot ctx w slotPcs, mFrontBig, val G0 rKt, 0x0c00, 32]) ?_
+  rintro u ⟨⟨g, hg⟩, vu⟩
   -- Execute STATICCALL (0xfa)
-  refine hoare_seq (P3AirInvoke.line_call finOut_halt (fun _ => trivial) hpcs.stateGas g (slot ctx w slotPcs)
-      mFrontBig (val G0 rKt) 0x0c00 32 (hpcs.code hInit) hpcs.plain (hpcs.notPrecompile hInit)) ?_
+  refine (hoare_seq (P3AirInvoke.line_call_from
+      (P := Visit fns ctx rank hidden body start (.prim (.coreOp 0xfa)))
+      (Q := FromCall fns ctx rank hidden body start)
+      (fun u _ _ v h => ⟨u, v, h⟩) finOut_halt (fun _ => trivial) hpcs.stateGas g (slot ctx w slotPcs)
+      mFrontBig (val G0 rKt) 0x0c00 32 (hpcs.code hInit) hpcs.plain (hpcs.notPrecompile hInit)) ?_) u ⟨hg, vu.left⟩
   intro s1 hs1
-  rcases hs1 with ⟨w', F', hs1⟩ | ⟨ctxP, sP, oP, xP, hcdP, hcodeP, hstkP, hwP, hrunP, hs1⟩
+  rcases hs1 with ⟨w', F', hs1⟩ | ⟨ctxP, sP, oP, xP, site, recipient, hcdP, hcodeP, hstkP, hwP, hrunP, hs1⟩
   · -- Status 0: MSTORE rKu 0, then `unlessDo (ld rKu)` takes the revert-bubble branch
     refine (hoare_seq (prun_sound finOut_halt _ (ev_push (cd := ctx.calldata) (F := F') (show rKu < 2 ^ 256 by decide) [0])) ?_) s1 hs1
     refine hoare_seq (prun_sound finOut_halt (.prim (.coreOp 0x52)) (σ := (upd F' rKu (word 0), [])) rfl) ?_
@@ -750,28 +976,38 @@ theorem invokePcs_sound {fns : Array EvmFn} {ctx : CallContext} {rank hidden : N
       rw [hcdP, hKtSame]
       exact rd_congr fun k hk _ => upd_apart G 0x0c00 (word 0) (.inr (by
         rw [word_length]; unfold mFrontBig at hk; omega))
-    exact ⟨⟨ctxP, sP, oP, xP, xP', hCdSame, hcodeP, hstkP, hwP, hrunP, hxEval, hlenO, hword1, hxW⟩, H, ht⟩
+    exact ⟨⟨ctxP, sP, oP, xP, xP', ⟨site, recipient⟩, hCdSame, hcodeP, hstkP, hwP, hrunP, hxEval, hlenO, hword1, hxW⟩, H, ht⟩
 
-/-- **`callPcs` soundness**: when `callPcs` continues under `PcsDeployed`, `slotPcs` is non-zero,
-compiled `keccakSlabPcsProg` ran and returned `word 1`, and the world is unchanged. -/
+/-- The packet is constructed from this input memory, and the child is the one
+spawned inside this evaluation of `callPcs`. -/
+def CalledPcs (fns : Array EvmFn) (ctx : CallContext) (rank hidden : Nat)
+    (start : Frame.State) (F : Nat → UInt8) (w : World) (pcsCode : ByteArray) : Prop :=
+  ∃ G, prun ctx.calldata pcsCallData (F, []) = some (G, []) ∧
+    PacketAcceptedVia (rd G mFrontBig (val G rKt)) w pcsCode
+      (fun c u => FromCall fns ctx rank hidden callPcs start c u ∧
+        c.recipient = (Nat.toU256 (slot ctx w slotPcs)).toAddress)
+
+/-- When `callPcs` continues, the initialized slot was used for the actual child,
+the first word of the reply was one, and the world is unchanged. -/
 theorem callPcs_sound {fns : Array EvmFn} {ctx : CallContext} {rank hidden : Nat}
     {w : World} {F : Nat → UInt8} {pcsCode : ByteArray} {P : Bytes → World → Prop}
     (hf : fns[fnReject]? = some fReject) (hr : fnReject < rank)
     (hnf : fns.all (fun f => noFinish f.body) = true)
-    (hpcs : PcsDeployed ctx w pcsCode) :
-    EvmHoare fns ctx rank hidden (Line w F [])
-      (fun s => slot ctx w slotPcs ≠ 0 ∧ PcsAccepted ctx.calldata w pcsCode ∧ ∃ H, Line w H [] s) (FinOut P)
-      callPcs := by
+    (hpcs : PcsDeployed ctx w pcsCode) (start : Frame.State) :
+    EvmHoare fns ctx rank hidden (fun s => Line w F [] s ∧ s = start)
+      (fun s => slot ctx w slotPcs ≠ 0 ∧ CalledPcs fns ctx rank hidden start F w pcsCode ∧
+        ∃ H, Line w H [] s) (FinOut P) callPcs := by
+  refine hoare_weaken (P := fun s => Line w F [] s ∧ Visit fns ctx rank hidden callPcs start callPcs s)
+    (by rintro _ ⟨h, rfl⟩; exact ⟨h, .root⟩) (fun _ h => h) (fun _ h => h) ?_
   unfold callPcs
   simp only [seqList]
-  refine hoare_seq (need_sload_pcs hf hr) fun s ⟨hInit, hs⟩ => ?_
+  refine visit_seq (need_sload_pcs hf hr) fun s ⟨⟨hInit, hs⟩, v⟩ => ?_
   obtain ⟨G, hG⟩ := pcsCallData_run ctx.calldata F
-  refine (hoare_seq (prun_sound finOut_halt _ hG) ?_) s hs
-  refine hoare_weaken (fun _ h => h) ?_ (fun _ h => h) (invokePcs_sound hf hr hnf hpcs hInit)
-  rintro t ⟨⟨c, s, o, x, y, h⟩, ht⟩
-  exact ⟨hInit, ⟨F, G, c, s, o, x, y, hG, h⟩, ht⟩
+  refine (visit_seq (prun_sound finOut_halt _ hG) ?_) s ⟨hs, v⟩
+  exact hoare_weaken (fun _ h => h) (fun _ ⟨child, ht⟩ => ⟨hInit, ⟨G, hG, child⟩, ht⟩)
+    (fun _ h => h) (invokePcs_sound hf hr hnf hpcs hInit)
 
-/-- When `slotPcs = 0`, `callPcs` immediately reverts and never continues or finishes. -/
+/-- When `slotPcs = 0`, `callPcs` cannot continue or finish normally. -/
 theorem callPcs_uninit_reverts {fns : Array EvmFn} {ctx : CallContext} {rank hidden : Nat}
     {w : World} {F : Nat → UInt8}
     (hf : fns[fnReject]? = some fReject) (hr : fnReject < rank)
@@ -819,15 +1055,24 @@ theorem verifierJ128_reject_at : keccakSlabVerifierJ128.fns[fnReject]? = some fR
 theorem verifierJ128_reject_lt : fnReject < keccakSlabVerifierJ128.fns.size :=
   (Array.getElem?_eq_some_iff.mp verifierJ128_reject_at).1
 
+/-- The exact entry into `callPcs` in the verifier execution from `start`. This is the
+memory left by dispatch, parsing, binding and `frontRun`. -/
+def FrontAccepted (ctx : CallContext) (start : Frame.State) (pcsCode : ByteArray) : Prop :=
+  ∃ front : Frame.State,
+    Visit keccakSlabVerifierJ128.fns ctx keccakSlabVerifierJ128.fns.size 0
+      keccakSlabVerifierJ128.main start callPcs front ∧
+    CalledPcs keccakSlabVerifierJ128.fns ctx keccakSlabVerifierJ128.fns.size 0
+      front (mb front.machine.memory) start.world pcsCode
+
 /-- Hoare specification of `keccakSlabVerifierJ128.main` on `verifyReceipt(bytes32,bytes32,bytes)`. -/
 theorem main_verifyReceipt_sound {ctx : CallContext} {w : World} {pcsCode : ByteArray}
     (hl : ctx.calldata.length < 2 ^ 128)
     (hsel : selector ctx.calldata = (abiSelector32 "verifyReceipt(bytes32,bytes32,bytes)").toNat)
-    (hpcs : PcsDeployed ctx w pcsCode) (F : Nat → UInt8) :
+    (hpcs : PcsDeployed ctx w pcsCode) (F : Nat → UInt8) (start : Frame.State) :
     let Post : Bytes → World → Prop := fun o w' =>
-      Bound ctx.calldata ∧ slot ctx w slotPcs ≠ 0 ∧ PcsAccepted ctx.calldata w pcsCode ∧ o = abi [1] ∧ w' = w
+      Bound ctx.calldata ∧ slot ctx w slotPcs ≠ 0 ∧ FrontAccepted ctx start pcsCode ∧ o = abi [1] ∧ w' = w
     EvmHoare keccakSlabVerifierJ128.fns ctx keccakSlabVerifierJ128.fns.size 0
-      (Line w F []) (fun _ => False) (FinOut Post) keccakSlabVerifierJ128.main := by
+      (fun s => Line w F [] s ∧ s = start) (fun _ => False) (FinOut Post) keccakSlabVerifierJ128.main := by
   intro Post
   have hf := verifierJ128_reject_at
   have hr := verifierJ128_reject_lt
@@ -836,22 +1081,33 @@ theorem main_verifyReceipt_sound {ctx : CallContext} {w : World} {pcsCode : Byte
         (Line w G []) Q (FinOut Post) (revertErr sig) :=
     fun sig G Q => hoare_weaken (fun _ _ => trivial) (fun _ h => h.elim) (fun o h => finOut_rev o h)
       (Tactics.revertErr_halts _ _ _ _ sig)
+  have beginRun : ∀ s : Frame.State, Line w F [] s ∧ s = start →
+      Line w F [] s ∧ Visit keccakSlabVerifierJ128.fns ctx keccakSlabVerifierJ128.fns.size 0
+        keccakSlabVerifierJ128.main start keccakSlabVerifierJ128.main s := by
+    rintro _ ⟨h, rfl⟩
+    exact ⟨h, .root⟩
+  by_cases ws : start.world = w
+  case neg =>
+    rintro _ ⟨h, rfl⟩
+    exact (ws h.1).elim
+  refine hoare_weaken beginRun (fun _ h => h) (fun _ h => h) ?_
   obtain ⟨qe, qo, pow, e⟩ := verifierJ128_eq
   rw [show keccakSlabVerifierJ128.main = (keccakSlabVerifierProg 4 qe qo pow).main by rw [e]]
   unfold keccakSlabVerifierProg selectorDispatch
   simp only [List.foldr, ifThenElse]
-  refine hoare_seq (prun_sound finOut_halt _ ((ev_lt (KeccakSlab.Binding.ev_size (by omega)) (ev_push (by decide))) [])) ?_
-  refine hoare_weaken (P := Branch (Line w F []) (Line w F []))
-    (fun s hs => P3WideRead.branch_st (fun _ t ht => ht) (fun _ t ht => ht) hs)
+  refine visit_seq (prun_sound finOut_halt _ ((ev_lt (KeccakSlab.Binding.ev_size (by omega)) (ev_push (by decide))) [])) ?_
+  refine hoare_weaken
+    (fun s hs => ⟨P3WideRead.branch_st (fun _ t ht => ht) (fun _ t ht => ht) hs.1, hs.2⟩)
     (fun _ h => h) (fun _ h => h)
-    (hoare_if finOut_halt (fun _ _ h _ _ => h) (rejects _ _ _) ?_)
+    (visit_if (Pt := Line w F []) (Pe := Line w F []) finOut_halt
+      (fun s hs => rejects _ _ _ s hs.1) ?_)
   simp only [seqList]
   have sv : Ev ctx.calldata F eCallSelector (selector ctx.calldata) := by
     have := ev_shr (KeccakSlab.Binding.ev_cdl (ev_push (F := F) (cd := ctx.calldata) (show 0 < 2 ^ 256 by decide))) (show 224 < 2 ^ 256 by decide)
     rw [Nat.shiftRight_eq_div_pow] at this; exact this
   have slt : selector ctx.calldata < 2 ^ 256 := by
     have := KeccakSlab.Binding.wordAt_lt ctx.calldata 0; unfold selector; omega
-  refine hoare_seq (prun_sound finOut_halt _ (store (a := varAddr 0) (by decide) sv [])) ?_
+  refine visit_seq (prun_sound finOut_halt _ (store (a := varAddr 0) (by decide) sv [])) ?_
   have v0 : val (upd F (varAddr 0) (word (selector ctx.calldata))) (varAddr 0) = selector ctx.calldata :=
     val_word F _ slt
   generalize upd F (varAddr 0) (word (selector ctx.calldata)) = G at v0 ⊢
@@ -860,18 +1116,82 @@ theorem main_verifyReceipt_sound {ctx : CallContext} {w : World} {pcsCode : Byte
       (show (abiSelector32 "verifyReceipt(bytes32,bytes32,bytes)").toNat < 2 ^ 256 from
         Nat.lt_trans (UInt32.toNat_lt _) (by decide)))
   rw [ite_eq_left hsel] at eq1
-  refine hoare_seq (prun_sound finOut_halt _ (eq1 [])) ?_
-  refine hoare_weaken (P := Branch (Line w G []) (fun _ => False))
-    (fun s hs => P3WideRead.branch_st (fun _ t ht => ht) (fun h _ _ => by cases h) hs)
+  refine visit_seq (prun_sound finOut_halt _ (eq1 [])) ?_
+  refine hoare_weaken
+    (fun s hs => ⟨P3WideRead.branch_st (fun _ t ht => ht) (fun h _ _ => by cases h) hs.1, hs.2⟩)
     (fun _ h => h) (fun _ h => h)
-    (hoare_if finOut_halt (fun _ _ h _ _ => h) ?_ (fun _ h => h.elim))
-  refine hoare_seq (hoare_weaken (fun _ h => h) (fun _ h => h) (fun _ h => fin_false_to_finOut h)
-      (parse_sound hf hr hl G)) fun s ⟨H1, hp, hs⟩ => ?_
-  refine (hoare_seq (hoare_weaken (fun _ h => h) (fun _ h => h) (fun _ h => fin_false_to_finOut h)
-      (bind_sound hf hr hp)) fun s ⟨hb, H2, hs⟩ => ?_) s hs
-  refine (hoare_seq frontRun_line fun s ⟨H3, hs⟩ => ?_) s hs
-  refine (hoare_seq (callPcs_sound hf hr verifierJ128_fns_noFinish hpcs) fun s ⟨hInit, hPcs, H4, hs⟩ => ?_) s hs
-  exact returnOne_sound ⟨hb, hInit, hPcs, rfl, rfl⟩ s hs
+    (visit_if (Pt := Line w G []) (Pe := fun _ => False) finOut_halt ?_ (fun _ h => h.1.elim))
+  refine visit_seq (hoare_weaken (fun _ h => h) (fun _ h => h) (fun _ h => fin_false_to_finOut h)
+      (parse_sound hf hr hl G)) fun s ⟨⟨H1, hp, hs⟩, vs⟩ => ?_
+  refine (visit_seq (hoare_weaken (fun _ h => h) (fun _ h => h) (fun _ h => fin_false_to_finOut h)
+      (bind_sound hf hr hp)) fun s ⟨⟨hb, H2, hs⟩, vs⟩ => ?_) s ⟨hs, vs⟩
+  refine (visit_seq frontRun_line fun t ⟨⟨H3, ht⟩, vt⟩ => ?_) s ⟨hs, vs⟩
+  refine (hoare_seq (callPcs_sound hf hr verifierJ128_fns_noFinish hpcs t)
+    fun u ⟨hInit, hPcs, H4, hu⟩ => ?_) t ⟨ht, rfl⟩
+  refine returnOne_sound (P := Post) ⟨hb, hInit, ⟨t, vt.left, ?_⟩, rfl, rfl⟩ u hu
+  rw [ht.2.1, ws]
+  exact hPcs
+
+/-- Prefixes of the compiled verifier, first to the entry of `callPcs`, then to its
+`STATICCALL` opcode. The first state determines the packet. The second determines the
+child which ran on that packet and returned a successful first word. -/
+def PcsAccepted (ctx : CallContext) (start : Frame.State) (pcsCode : ByteArray) : Prop :=
+  ∃ (frontPc : Nat) (front : Frame.State) (G : Nat → UInt8) (pc : Nat) (u : Frame.State),
+    RunPrefix ⟨0, ctx, start⟩ ⟨frontPc, ctx, front⟩ ∧
+    Located keccakSlabVerifierJ128.fns ctx frontPc callPcs front ∧
+    prun ctx.calldata pcsCallData (mb front.machine.memory, []) = some (G, []) ∧
+    RunPrefix ⟨frontPc, ctx, front⟩ ⟨pc, ctx, u⟩ ∧
+    Jaune.ByteArray.getOp ctx.code pc = some (.next (.message .staticcall)) ∧
+    PacketAcceptedVia (rd G mFrontBig (val G rKt)) start.world pcsCode
+      (fun c s => P3AirInvoke.Spawned ctx u c s ∧
+        c.recipient = (Nat.toU256 (slot ctx start.world slotPcs)).toAddress)
+
+theorem FrontAccepted.compiled {ctx : CallContext} {start : Frame.State} {code pcsCode : ByteArray}
+    (h : FrontAccepted ctx start pcsCode) (hc : keccakSlabVerifierJ128.compile = .ok code)
+    (hcode : ctx.code = code) (empty : start.machine.stack = []) : PcsAccepted ctx start pcsCode := by
+  obtain ⟨front, v, G, built, c, s, o, x, y, ⟨⟨u, v', spawn⟩, recipient⟩, rest⟩ := h
+  obtain ⟨frontPc, pref, here⟩ := v.compiled (Located.of_compile hc hcode empty)
+  obtain ⟨pc, steps, op⟩ := v'.compiled here
+  rw [padHiddenStack_zero] at spawn
+  exact ⟨frontPc, front, G, pc, u, pref, here, built, steps, op.staticcall,
+    c, s, o, x, y, ⟨spawn, recipient⟩, rest⟩
+
+/-- A different packet cannot be substituted even by supplying a fresh child run
+with the same code and world. The spawn and entry fix the child context. -/
+#tooth tooth_pcs_packet_substitution :
+    ∀ {ctx c : CallContext} {u s : Frame.State} {packet : Bytes} {w : World} {code : ByteArray},
+      P3AirInvoke.Spawned ctx u c s → c.calldata ≠ packet → ¬ PacketAcceptedVia packet w code (P3AirInvoke.Spawned ctx u) := by
+  rintro ctx c u s packet w code ⟨a, p, stepA, enterA⟩ neq
+    ⟨d, t, _, _, _, ⟨b, q, stepB, enterB⟩, data, _⟩
+  rw [stepA] at stepB
+  cases stepB
+  rw [enterA] at enterB
+  cases enterB
+  exact neq data
+
+/-- Recover the verifier front and its exact child invocation from the terminal
+observation of the compiled program. -/
+theorem front_of_finished {code pcsCode : ByteArray}
+    (hComp : keccakSlabVerifierJ128.compile = .ok code)
+    {ctx : CallContext} (hCode : ctx.code = code)
+    {s t : Frame.State} {o : Bytes} (hEmpty : s.machine.stack = [])
+    (hl : ctx.calldata.length < 2 ^ 128)
+    (hsel : selector ctx.calldata = (abiSelector32 "verifyReceipt(bytes32,bytes32,bytes)").toNat)
+    (hpcs : PcsDeployed ctx s.world pcsCode)
+    (hRun : Frame.run ⟨0, ctx, s⟩ = .ok (.finished o t)) :
+    Bound ctx.calldata ∧ slot ctx s.world slotPcs ≠ 0 ∧ FrontAccepted ctx s pcsCode ∧
+      o = abi [1] ∧ t.world = s.world := by
+  have hObs := keccakSlabVerifierJ128_refines code hComp ctx hCode s hEmpty
+  have hMain := main_verifyReceipt_sound hl hsel hpcs (mb s.machine.memory) s s ⟨⟨rfl, rfl, by rw [hEmpty]; rfl⟩, rfl⟩
+  have hEval : FinOut (fun o' w' => Bound ctx.calldata ∧ slot ctx s.world slotPcs ≠ 0 ∧
+      FrontAccepted ctx s pcsCode ∧ o' = abi [1] ∧ w' = s.world) (keccakSlabVerifierJ128.eval ctx s) := by
+    unfold EvmProg.eval
+    cases hSt : evalStmt keccakSlabVerifierJ128.fns ctx keccakSlabVerifierJ128.fns.size keccakSlabVerifierJ128.main 0 s with
+    | halt res => rw [hSt] at hMain; exact hMain
+    | cont s' => rw [hSt] at hMain; exact hMain.elim
+  have hRes := finOut_obs _ _ hObs hEval
+  rw [hRun] at hRes
+  exact hRes
 
 /-- **Jaune acceptance soundness of compiled `KeccakSlabVerifierJ128` + `KeccakSlabPcs`**:
 for any Jaune `Frame.run` of the compiled `keccakSlabVerifierJ128` bytecode on `verifyReceipt`
@@ -879,7 +1199,7 @@ that finishes normally with `(o, t)` under `PcsDeployed`:
 1. The envelope is bound to `(vkDigest, statementsRoot)` (`Bound ctx.calldata`),
 2. `slotPcs` is initialized (`slot ctx s.world slotPcs ≠ 0`),
 3. The `STATICCALL` into compiled `KeccakSlabPcs` finished, satisfied `keccakSlabPcsProg.eval`,
-   returned `word 1`, and preserved `s.world`, and
+   returned a reply beginning with `word 1`, and preserved `s.world`, and
 4. `verifyReceipt` returned `abi [1]` and preserved `s.world`. -/
 theorem keccakSlabVerifierJ128_accepts_sound {code pcsCode : ByteArray}
     (hComp : keccakSlabVerifierJ128.compile = .ok code)
@@ -889,19 +1209,11 @@ theorem keccakSlabVerifierJ128_accepts_sound {code pcsCode : ByteArray}
     (hsel : selector ctx.calldata = (abiSelector32 "verifyReceipt(bytes32,bytes32,bytes)").toNat)
     (hpcs : PcsDeployed ctx s.world pcsCode)
     (hRun : Frame.run ⟨0, ctx, s⟩ = .ok (.finished o t)) :
-    Bound ctx.calldata ∧ slot ctx s.world slotPcs ≠ 0 ∧ PcsAccepted ctx.calldata s.world pcsCode ∧
+    Bound ctx.calldata ∧ slot ctx s.world slotPcs ≠ 0 ∧ PcsAccepted ctx s pcsCode ∧
       o = abi [1] ∧ t.world = s.world := by
-  have hObs := keccakSlabVerifierJ128_refines code hComp ctx hCode s hEmpty
-  have hMain := main_verifyReceipt_sound hl hsel hpcs (mb s.machine.memory) s ⟨rfl, rfl, by rw [hEmpty]; rfl⟩
-  have hEval : FinOut (fun o' w' => Bound ctx.calldata ∧ slot ctx s.world slotPcs ≠ 0 ∧
-      PcsAccepted ctx.calldata s.world pcsCode ∧ o' = abi [1] ∧ w' = s.world) (keccakSlabVerifierJ128.eval ctx s) := by
-    unfold EvmProg.eval
-    cases hSt : evalStmt keccakSlabVerifierJ128.fns ctx keccakSlabVerifierJ128.fns.size keccakSlabVerifierJ128.main 0 s with
-    | halt res => rw [hSt] at hMain; exact hMain
-    | cont s' => rw [hSt] at hMain; exact hMain.elim
-  have hRes := finOut_obs _ _ hObs hEval
-  rw [hRun] at hRes
-  exact hRes
+  have hRes := front_of_finished hComp hCode hEmpty hl hsel hpcs hRun
+  obtain ⟨b, nz, pcs, out, hw⟩ := hRes
+  exact ⟨b, nz, pcs.compiled hComp hCode hEmpty, out, hw⟩
 
 /-- **Tooth: uninitialized `KeccakSlabVerifierJ128` (`slotPcs = 0`) never accepts any `verifyReceipt`.** -/
 #tooth keccakSlabVerifierJ128_uninitialized_reverts :
@@ -1022,32 +1334,85 @@ def Collision (env key block : Bytes) : Prop :=
   ([1, 0] ++ word (keccakNat (envBlock env)) ≠ [1, 0] ++ word (keccakNat block) ∧
     rootOf (envBlock env) = rootOf block)
 
-/-- **From `WhirOrderGate.AcceptedBy` to `Carries` + `PcsAccepted`**:
+/-- Open the gate's successful `STATICCALL` down to the actual instruction, its reply,
+the initiated verifier frame, the front's packet and the PCS frame. -/
+def VerifiedCall (p : Params) (ctx : CallContext) (w : World) (input : Bytes) (pcsCode : ByteArray) : Prop :=
+  ∃ (s t : Frame.State) (g : U256) (rest : List U256) (c : CallContext) (u v : Frame.State),
+    s.world = w ∧
+    s.machine.stack = g :: Nat.toU256 p.verifier :: Nat.toU256 0x1000 :: Nat.toU256 input.length ::
+      Nat.toU256 0xc00 :: Nat.toU256 32 :: rest ∧
+    rd (mb s.machine.memory) 0x1000 input.length = input ∧
+    runNextOpJaune ctx s (.message .staticcall) = .cont t ∧ t.machine.stack = 1 :: rest ∧
+    t.machine.returnData = abi [1] ∧ t.world = w ∧
+    32 ≤ (Nat.toU256 t.machine.returnData.length).toNat ∧
+    [1] = (List.range 1).map (fun i => val (mb t.machine.memory) (0xc00 + 32 * i)) ∧
+    P3AirInvoke.Spawned ctx s c u ∧ c.calldata = input ∧ c.recipient = (Nat.toU256 p.verifier).toAddress ∧
+    c.block = ctx.block ∧ keccakSlabVerifierJ128.compile = .ok c.code ∧ u.machine.stack = [] ∧
+    u.world = w ∧ Frame.run ⟨0, c, u⟩ = .ok (.finished (abi [1]) v) ∧ v.world = w ∧
+    PcsDeployed c w pcsCode ∧ slot c w slotPcs ≠ 0 ∧ PcsAccepted c u pcsCode
+
+/-- Reconstruct the gate's successful call from exactly the two parent states that
+are linked to the verifier child. -/
+theorem VerifiedCall.ran {p : Params} {ctx : CallContext} {w : World} {input : Bytes}
+    {pcsCode : ByteArray} (call : VerifiedCall p ctx w input pcsCode) :
+    Ran ctx true w w p.verifier 0 input [1] := by
+  obtain ⟨s, t, g, rest, _, _, _, hw, stk, inp, run, status, _, same, len, valEq, _⟩ := call
+  exact ⟨s, t, g, rest, rest, hw, stk, inp, run, ⟨1, by decide, status⟩, same, len, valEq⟩
+
+/-- The verifier child supplied by the gate instruction has the gate's arguments,
+and its own PCS call is reached from that same child. -/
+private theorem verify_child {p : Params} {ctx : CallContext} {w w' : World} {input : Bytes}
+    (hd : SlabDeployed p ctx w) (h : Ran ctx true w w' p.verifier 0 input [1])
+    (hl : input.length < 2 ^ 65)
+    (hsel : selector input = (abiSelector32 "verifyReceipt(bytes32,bytes32,bytes)").toNat) :
+    Bound input ∧ ∃ pcsCode, keccakSlabPcsProg.compile = .ok pcsCode ∧
+      VerifiedCall p ctx w input pcsCode := by
+  obtain ⟨code, hComp, hc, hdel, hpre⟩ := hd.slab
+  obtain ⟨pcsCode, hPcsComp, hPcsDep⟩ := hd.pcs
+  obtain ⟨s, t, g, rest, rest', hw, hst, hin, hrun, ⟨f, hf, hft⟩, _, hrd, hval⟩ := h
+  simp only [ite_true, List.nil_append] at hrun hst
+  have plain : getDelegatedCodeAddress (s.code (Nat.toU256 p.verifier).toAddress) = none := by
+    show getDelegatedCodeAddress (Jaune.State.get s.world.state _).code = none
+    rw [hw, hc]; exact hdel
+  rcases P3AirInvoke.run_cases_from hd.stateGas hst plain hpre hrun with fail | ok
+  · rw [hft] at fail
+    injection fail with e _
+    exact absurd e hf
+  obtain ⟨c, u, o, v, spawn, cd, codeEq, stack, world, run, status, _, final, reply, addr, blockEq, _⟩ := ok
+  have inputEq : c.calldata = input := by
+    rw [cd, U256.toNat_toU256_of_lt (by decide), U256.toNat_toU256_of_lt (by omega), hin]
+  have ccode : c.code = code := by
+    rw [codeEq]
+    show (Jaune.State.get s.world.state _).code = _
+    rw [hw, hc]
+  have worldEq := world.trans hw
+  have dep := hPcsDep c addr blockEq
+  obtain ⟨b, nz, pcs, out, same⟩ := keccakSlabVerifierJ128_accepts_sound hComp ccode stack
+    (by rw [inputEq]; omega) (by rw [inputEq]; exact hsel) (by rw [worldEq]; exact dep) run
+  rw [inputEq] at b
+  rw [worldEq] at nz same
+  rw [out] at reply run
+  exact ⟨b, pcsCode, hPcsComp, s, t, g, rest, c, u, v, hw, hst, hin, hrun, status,
+    reply, final.trans same, hrd, hval, spawn, inputEq, addr, blockEq, ccode.symm ▸ hComp, stack, worldEq,
+    run, same, dep, nz, pcs⟩
+
+/-- **From `WhirOrderGate.AcceptedBy` to `Carries` and the linked verifier calls**:
 when `WhirOrderGate` is deployed over compiled `KeccakSlabVerifierJ128` + `KeccakSlabPcs`,
 an envelope that it accepted carries `p.vk` and `WhirOrderGate.statementsRoot p seq root anchor`, and
-executed compiled `keccakSlabPcsProg` returning `word 1`. -/
+executed compiled `keccakSlabPcsProg` with a reply beginning with `word 1`. -/
 theorem accepted_j128_sound {p : Params} {ctx : CallContext} {w : World} {seq root anchor : Nat} {env : Bytes}
     (hd : SlabDeployed p ctx w) (hAcc : WhirOrderGate.AcceptedBy p ctx w seq root anchor env) :
     ∃ pcsCode : ByteArray,
       keccakSlabPcsProg.compile = .ok pcsCode ∧
       Carries env p.vk (WhirOrderGate.statementsRoot p seq root anchor) ∧
-      PcsAccepted (callInput Erc8551.Sel.verifyReceipt [p.vk, WhirOrderGate.statementsRoot p seq root anchor, 96, env.length] env) w pcsCode := by
-  obtain ⟨code, hComp, hc, hdel, hpre⟩ := hd.slab
-  obtain ⟨pcsCode, hPcsComp, hPcsDep⟩ := hd.pcs
+      VerifiedCall p ctx w (callInput Erc8551.Sel.verifyReceipt [p.vk, WhirOrderGate.statementsRoot p seq root anchor, 96, env.length] env) pcsCode := by
   obtain ⟨hseq, hroot, hanc, hsmall, w', hran⟩ := hAcc
   have hvk : p.vk < 2 ^ 256 := p.small.2.1
   have hsr : WhirOrderGate.statementsRoot p seq root anchor < 2 ^ 256 := keccak_lt _
   obtain ⟨i0, i1, i2, i3, i4⟩ := input_words hvk hsr env (by omega)
   have hlen : (callInput Erc8551.Sel.verifyReceipt [p.vk, WhirOrderGate.statementsRoot p seq root anchor, 96, env.length] env).length < 2 ^ 65 := by
     rw [callInput_length]; unfold pad32; simp only [List.length_cons, List.length_nil]; omega
-  obtain ⟨ctxC, sC, o, x, h1, h2, h3, h4, h5, -, -, -, h9, h10, -⟩ :=
-    hran.child hd.stateGas (by omega) (by decide) (by rw [hc]; exact hdel) hpre
-  have hpcsC : PcsDeployed ctxC sC.world pcsCode := by
-    rw [h4]; exact hPcsDep ctxC h9 h10
-  obtain ⟨b, -, hPcsAcc, -, -⟩ := keccakSlabVerifierJ128_accepts_sound hComp (h2.trans hc) h3
-    (by rw [h1]; omega) (by rw [h1]; exact i0.trans (by decide +kernel)) hpcsC h5
-  rw [h4, h1] at hPcsAcc
-  rw [h1] at b
+  obtain ⟨b, pcsCode, hPcsComp, hPcsAcc⟩ := verify_child hd hran hlen (i0.trans (by decide +kernel))
   generalize callInput Erc8551.Sel.verifyReceipt [p.vk, WhirOrderGate.statementsRoot p seq root anchor, 96, env.length] env = cd at *
   have k0 : keyLength cd = wordAt' env 0 / 2 ^ 224 := by
     unfold keyLength wordAt'; rw [← i4 0 32]
@@ -1081,7 +1446,7 @@ theorem accepted_j128_records_ok {cfg : RecordsConfig} {p : Params} {ctx : CallC
     ∃ pcsCode : ByteArray,
       keccakSlabPcsProg.compile = .ok pcsCode ∧
       Carries env (vkDigest cfg) (recordsStatementsRoot cfg seq root anchor) ∧
-      PcsAccepted (callInput Erc8551.Sel.verifyReceipt [vkDigest cfg, recordsStatementsRoot cfg seq root anchor, 96, env.length] env) w pcsCode ∧
+      VerifiedCall p ctx w (callInput Erc8551.Sel.verifyReceipt [vkDigest cfg, recordsStatementsRoot cfg seq root anchor, 96, env.length] env) pcsCode ∧
       (Collision env (recordsVkPayload cfg) (blockBytes (recordsPublicPairs cfg seq root anchor 1#64)) ∨
         (envKey env = recordsVkPayload cfg ∧
          envBlock env = blockBytes (recordsPublicPairs cfg seq root anchor 1#64) ∧
@@ -1113,12 +1478,12 @@ theorem accepted_j128_records_ok {cfg : RecordsConfig} {p : Params} {ctx : CallC
 /-! ## 7. The gate over this verifier -/
 
 /-- **What the envelope `env`, accepted in the world `w` for `(seq, root, anchor)`, showed**. -/
-def Shown (cfg : RecordsConfig) (p : Params) (w : World) (env : Bytes) (seq root anchor : Nat) : Prop :=
+def Shown (cfg : RecordsConfig) (p : Params) (ctx : CallContext) (w : World) (env : Bytes) (seq root anchor : Nat) : Prop :=
   seq < 2 ^ 64 ∧ root < 2 ^ 256 ∧ anchor < 2 ^ 256 ∧
   ∃ pcsCode : ByteArray,
     keccakSlabPcsProg.compile = .ok pcsCode ∧
     Carries env (vkDigest cfg) (recordsStatementsRoot cfg seq root anchor) ∧
-    PcsAccepted (callInput Erc8551.Sel.verifyReceipt [vkDigest cfg, recordsStatementsRoot cfg seq root anchor, 96, env.length] env) w pcsCode ∧
+    VerifiedCall p ctx w (callInput Erc8551.Sel.verifyReceipt [vkDigest cfg, recordsStatementsRoot cfg seq root anchor, 96, env.length] env) pcsCode ∧
     (Collision env (recordsVkPayload cfg) (blockBytes (recordsPublicPairs cfg seq root anchor 1#64)) ∨
       (envKey env = recordsVkPayload cfg ∧
        envBlock env = blockBytes (recordsPublicPairs cfg seq root anchor 1#64) ∧
@@ -1145,7 +1510,8 @@ def AnchorRegistered (p : Params) (log : List Sent) (anchor : Nat) : Prop :=
 /-- What the proof in this call of `admitBatch` showed of `(seq, root, anchor)` in its call data. -/
 def ShownBy (cfg : RecordsConfig) (p : Params) (x : Sent) : Prop :=
   WhirOrderGate.AcceptedBy p x.1 x.2 (OrderEscrow.at_ x.1 36) (OrderEscrow.at_ x.1 4) (OrderEscrow.at_ x.1 68) (WhirOrderGate.proofOf x.1) ∧
-  Shown cfg p x.2 (WhirOrderGate.proofOf x.1) (OrderEscrow.at_ x.1 36) (OrderEscrow.at_ x.1 4) (OrderEscrow.at_ x.1 68)
+  Pinned cfg p ∧ SlabDeployed p x.1 x.2 ∧
+  Shown cfg p x.1 x.2 (WhirOrderGate.proofOf x.1) (OrderEscrow.at_ x.1 36) (OrderEscrow.at_ x.1 4) (OrderEscrow.at_ x.1 68)
 
 /-- `root` is the root in one of these calls, whose proof showed it under an on-chain registered anchor. -/
 def ShownIn (cfg : RecordsConfig) (p : Params) (log : List Sent) (root : Nat) : Prop :=
@@ -1154,7 +1520,7 @@ def ShownIn (cfg : RecordsConfig) (p : Params) (log : List Sent) (root : Nat) : 
 theorem shown_of_accepted {cfg : RecordsConfig} {p : Params} {ctx : CallContext} {w : World}
     {seq root anchor : Nat} {env : Bytes}
     (hd : SlabDeployed p ctx w) (pin : Pinned cfg p)
-    (hAcc : WhirOrderGate.AcceptedBy p ctx w seq root anchor env) : Shown cfg p w env seq root anchor :=
+    (hAcc : WhirOrderGate.AcceptedBy p ctx w seq root anchor env) : Shown cfg p ctx w env seq root anchor :=
   accepted_j128_records_ok hd pin.key pin.program pin.genesis hAcc
 
 /-- **A finished call of the gate's bytes has one of the gate's outcomes, and the proof of a root that it admitted showed it.** -/
@@ -1169,7 +1535,7 @@ theorem whirOrderGate_j128_outcome {cfg : RecordsConfig} {p : Params} {ctx : Cal
   refine ⟨l, ho, out, fun hsel => ?_⟩
   generalize t.world = after at out
   cases out with
-  | admitted _ _ _ _ _ _ _ _ _ _ sent => exact ⟨sent, shown_of_accepted hd pin sent⟩
+  | admitted _ _ _ _ _ _ _ _ _ _ sent => exact ⟨sent, pin, hd, shown_of_accepted hd pin sent⟩
   | opened _ _ sel => exact absurd (hsel.symm.trans sel) (by decide)
   | anchorSet _ sel => exact absurd (hsel.symm.trans sel) (by decide)
   | said sel => exact absurd (hsel.symm.trans sel) (by decide)
@@ -1223,7 +1589,7 @@ theorem whirOrderGate_j128_grounded_reached {cfg : RecordsConfig} {p : Params}
       grounded_mono (fun _ ⟨x, m, r, ar, sb⟩ => ⟨x, List.mem_cons_of_mem _ m, r, anchorRegistered_cons ar, sb⟩) ih
     exact (WhirOrderGate.grounded_step o (old.congr here.symm) fun anc a =>
       ⟨(ctx, w1), List.mem_cons_self, rfl, anchorRegistered_cons (hanc _ (WhirOrderGate.at_lt 68) anc),
-        a, shown_of_accepted there pin a⟩).congr here
+        a, pin, there, shown_of_accepted there pin a⟩).congr here
   | other _ same ih => exact ih.of_slots same
 
 /-- **A settled order's record is under a root that a call of the gate showed under an on-chain
@@ -1249,12 +1615,42 @@ def BackedBy (cfg : RecordsConfig) (x : Sent) : Prop :=
 
 /-- **Both contracts took the proof in this call, for the circuit's own immutable key and public words**. -/
 structure Opened (cfg : RecordsConfig) (p : Params) (x : Sent) : Prop where
-  accepted : WhirOrderGate.AcceptedBy p x.1 x.2 (OrderEscrow.at_ x.1 36) (OrderEscrow.at_ x.1 4) (OrderEscrow.at_ x.1 68) (WhirOrderGate.proofOf x.1)
+  pinned : Pinned cfg p
+  deployed : SlabDeployed p x.1 x.2
+  bounds : OrderEscrow.at_ x.1 36 < 2 ^ 64 ∧ OrderEscrow.at_ x.1 4 < 2 ^ 256 ∧
+    OrderEscrow.at_ x.1 68 < 2 ^ 256 ∧ (WhirOrderGate.proofOf x.1).length < 2 ^ 64
   opening : ∃ pcsCode : ByteArray, keccakSlabPcsProg.compile = .ok pcsCode ∧
-    PcsAccepted (callInput Erc8551.Sel.verifyReceipt [vkDigest cfg, recordsStatementsRoot cfg (OrderEscrow.at_ x.1 36) (OrderEscrow.at_ x.1 4) (OrderEscrow.at_ x.1 68), 96,
-      (WhirOrderGate.proofOf x.1).length] (WhirOrderGate.proofOf x.1)) x.2 pcsCode
+    VerifiedCall p x.1 x.2 (callInput Erc8551.Sel.verifyReceipt [vkDigest cfg, recordsStatementsRoot cfg (OrderEscrow.at_ x.1 36) (OrderEscrow.at_ x.1 4) (OrderEscrow.at_ x.1 68), 96,
+      (WhirOrderGate.proofOf x.1).length] (WhirOrderGate.proofOf x.1)) pcsCode
   key : envKey (WhirOrderGate.proofOf x.1) = recordsVkPayload cfg
   block : envBlock (WhirOrderGate.proofOf x.1) = blockBytes (recordsPublicPairs cfg (OrderEscrow.at_ x.1 36) (OrderEscrow.at_ x.1 4) (OrderEscrow.at_ x.1 68) 1#64)
+
+/-- Gate acceptance follows from the very call that supplies the opening. -/
+theorem Opened.accepted {cfg : RecordsConfig} {p : Params} {x : Sent} (h : Opened cfg p x) :
+    WhirOrderGate.AcceptedBy p x.1 x.2 (OrderEscrow.at_ x.1 36) (OrderEscrow.at_ x.1 4)
+      (OrderEscrow.at_ x.1 68) (WhirOrderGate.proofOf x.1) := by
+  obtain ⟨seq, root, anc, len⟩ := h.bounds
+  obtain ⟨_, _, call⟩ := h.opening
+  refine ⟨seq, root, anc, len, x.2, ?_⟩
+  rw [h.pinned.key, ← recordsStatementsRoot_eq_gate h.pinned.program h.pinned.genesis]
+  exact call.ran
+
+/-- A matching envelope and block alone cannot authorize a different configured key. -/
+#tooth tooth_opened_wrong_key :
+    ∀ {cfg : RecordsConfig} {p : Params} {x : Sent},
+      p.vk ≠ vkDigest cfg → ¬ Opened cfg p x := by
+  intro _ _ _ changed h
+  exact changed h.pinned.key
+
+/-- Even with the same envelope, setting the PCS slot at the configured verifier
+to zero rules out any linked opening. -/
+#tooth tooth_opened_uninitialized :
+    ∀ {cfg : RecordsConfig} {p : Params} {x : Sent} {v : CallContext},
+      v.recipient = (Nat.toU256 p.verifier).toAddress → slot v x.2 slotPcs = 0 → ¬ Opened cfg p x := by
+  intro cfg p x v addr changed h
+  obtain ⟨_, _, call⟩ := h.opening
+  obtain ⟨_, _, _, _, c, _, _, _, _, _, _, _, _, _, _, _, _, _, toV, _, _, _, _, _, _, _, nz, _⟩ := call
+  exact nz ((WhirOrderGate.slot_congr (toV.trans addr.symm) _ _).trans changed)
 
 /-- A proof that was taken with nothing behind it: no trace of the circuit has these public words. -/
 def FalseProof (cfg : RecordsConfig) (p : Params) (x : Sent) : Prop := Opened cfg p x ∧ ¬ BackedBy cfg x
@@ -1267,13 +1663,13 @@ theorem ShownBy.opened {cfg : RecordsConfig} {p : Params} {x : Sent} (h : ShownB
     Collision (WhirOrderGate.proofOf x.1) (recordsVkPayload cfg)
       (blockBytes (recordsPublicPairs cfg (OrderEscrow.at_ x.1 36) (OrderEscrow.at_ x.1 4) (OrderEscrow.at_ x.1 68) 1#64)) ∨
       Opened cfg p x := by
-  obtain ⟨acc, _, _, _, code, comp, _, pcs, col | ⟨key, block, _⟩⟩ := h
+  obtain ⟨acc, pin, dep, _, _, _, code, comp, _, pcs, col | ⟨key, block, _⟩⟩ := h
   · exact .inl col
-  · exact .inr ⟨acc, ⟨code, comp, pcs⟩, key, block⟩
+  · exact .inr ⟨pin, dep, ⟨acc.1, acc.2.1, acc.2.2.1, acc.2.2.2.1⟩, ⟨code, comp, pcs⟩, key, block⟩
 
-/-- **A settled order's record is under an unboundedly anchored batch, or one of the calls shows why not.**
+/-- **A settled order's record is under an anchored batch, or one of the calls shows why not.**
 When every anchor registered on-chain by `p.anchorAuthority` corresponds to an authentic batch in
-`batches` (of ANY unbounded length `seq = 1, 2, ...`), a settled order's record climbs to a batch
+`batches` (an arbitrary list of batches with 64-bit sequence numbers), a settled order's record climbs to a batch
 in `batches`, or its envelope holds a Keccak-256 collision, or a bank hash collides with an
 authorized BLAKE3 anchor digest, or its proof is a `FalseProof`. -/
 theorem whirOrderGate_j128_settled_anchored_or_false {cfg : RecordsConfig} {p : Params}
@@ -1298,7 +1694,7 @@ theorem whirOrderGate_j128_settled_anchored_or_false {cfg : RecordsConfig} {p : 
   rcases shown.opened with col | opened
   · exact .inr (.inl col)
   by_cases backed : BackedBy cfg x
-  · obtain ⟨_, hseq, hroot, hancLt, _, _, _, _, col | ⟨_, _, ok⟩⟩ := shown
+  · obtain ⟨_, _, _, hseq, hroot, hancLt, _, _, _, _, col | ⟨_, _, ok⟩⟩ := shown
     · exact .inr (.inl col)
     · obtain ⟨bh, hlt, -, heq⟩ := (ok backed).anchored
       rcases records_member_or_second_opening hAnc hseq hroot hlt hreg heq with mem | second
@@ -1306,7 +1702,7 @@ theorem whirOrderGate_j128_settled_anchored_or_false {cfg : RecordsConfig} {p : 
       · exact .inr (.inr (.inl ⟨bh, hlt, second⟩))
   · exact .inr (.inr (.inr ⟨opened, backed⟩))
 
-/-- **A settled order's record is under an unboundedly anchored batch**, when the proof system is sound
+/-- **A settled order's record is under an anchored batch**, when the proof system is sound
 on the calls that were sent (`ExtractsOn`), or a hash is broken in one of them. -/
 theorem whirOrderGate_j128_settled_anchored {cfg : RecordsConfig} {p : Params}
     {batches : List AnchoredBatch}
@@ -1340,16 +1736,43 @@ theorem backed_of_traceCheck {cfg : RecordsConfig} {seq root anchor bankHash : N
   rw [recordsPublicPairs_values]
   exact sat_of_traceCheck h
 
+/-- Check a supplied bank hash for each logged call carrying this key and its
+matching public block. The trace solver checks every row and the public output. -/
+def checkRecordsLog (cfg : RecordsConfig) (bankHash : Nat → Nat → Nat → Nat) (log : List Sent) : Bool :=
+  let calls := log.filter fun x =>
+    envKey (WhirOrderGate.proofOf x.1) == recordsVkPayload cfg &&
+    envBlock (WhirOrderGate.proofOf x.1) == blockBytes (recordsPublicPairs cfg
+      (OrderEscrow.at_ x.1 36) (OrderEscrow.at_ x.1 4) (OrderEscrow.at_ x.1 68) 1#64)
+  calls.all fun x =>
+    let seq := OrderEscrow.at_ x.1 36
+    let root := OrderEscrow.at_ x.1 4
+    let anc := OrderEscrow.at_ x.1 68
+    traceCheck cfg (recordsWitnessInputs cfg seq root anc (bankHash seq root anc)) 1#64
+
+/-- Independently checked records traces discharge extraction on this log.
+Every opening passes the filter by its own key and public block equalities. -/
+theorem extractsOn_of_checkRecordsLog {cfg : RecordsConfig} {p : Params} {log : List Sent}
+    {bankHash : Nat → Nat → Nat → Nat} (h : checkRecordsLog cfg bankHash log = true) :
+    ExtractsOn cfg p log := by
+  intro x hx opened
+  unfold checkRecordsLog at h
+  have run := List.all_eq_true.mp h x (List.mem_filter.mpr
+    ⟨hx, Bool.and_eq_true_iff.mpr ⟨beq_iff_eq.mpr opened.key, beq_iff_eq.mpr opened.block⟩⟩)
+  exact backed_of_traceCheck run
+
 #assert_std_axioms
   noFinish_sound frontRun_stack keccakSlabPcs_world frontRun_line
+  visit_seq visit_if located_branch verify_child
+  Visit.compiled FrontAccepted.compiled front_of_finished tooth_pcs_packet_substitution
   pcsCallData_run ret_word_one callPcs_sound callPcs_uninit_reverts returnOne_sound
   keccakSlabVerifierJ128_accepts_sound keccakSlabVerifierJ128_uninitialized_reverts
   keccakSlabVerifierJ128_constraints_sound
   accepted_j128_sound accepted_j128_records_ok shown_of_accepted
   whirOrderGate_j128_outcome whirOrderGate_j128_anchors_reached
   whirOrderGate_j128_grounded_reached whirOrderGate_j128_settled_grounded
+  VerifiedCall.ran Opened.accepted tooth_opened_wrong_key tooth_opened_uninitialized
   ShownBy.opened whirOrderGate_j128_settled_anchored_or_false whirOrderGate_j128_settled_anchored backed_of_traceCheck
-
+  extractsOn_of_checkRecordsLog
 
 /-! ## The two-transaction deployment
 
@@ -1392,7 +1815,8 @@ def Result (ctx : CallContext) (w : World) (pcsCode : ByteArray) (o : Bytes) (w'
     (tagged ctx.calldata → key ctx.calldata (packetOf ctx.calldata) ≠ 0 ∧
       slot ctx w (key ctx.calldata (packetOf ctx.calldata)) ≠ 0 ∧
       PacketAccepted (packetOf ctx.calldata) w pcsCode) ∧
-    (¬ tagged ctx.calldata → Bound ctx.calldata ∧ PcsAccepted ctx.calldata w pcsCode)))
+    (¬ tagged ctx.calldata → Bound ctx.calldata ∧ ∃ t : Frame.State, t.world = w ∧
+      CalledPcs stagedJ128.fns ctx stagedJ128.fns.size 0 t (mb t.machine.memory) w pcsCode)))
 
 variable {ctx : CallContext} {w : World} {F : Nat → UInt8} {pc : ByteArray}
   {P : Bytes → World → Prop}
@@ -1526,9 +1950,11 @@ theorem finalizePcs_sound (hl : ctx.calldata.length < 2 ^ 128) (hd : PcsDeployed
   refine (hoare_seq (loadPacket_sound hl) fun s ⟨G, hs, msg⟩ => ?_) s hs
   refine (hoare_seq bindPacket_sound fun t ⟨H, ht, data, hk, nz⟩ => ?_) s hs
   refine (hoare_seq (need_slot hk verifierJ128_reject_at verifierJ128_reject_lt) fun u ⟨stored, hu⟩ => ?_) t ht
-  refine (hoare_seq (invokePcs_sound verifierJ128_reject_at verifierJ128_reject_lt verifierJ128_fns_noFinish hd init)
-    fun v ⟨yes, _, hv⟩ => ?_) u hu
+  refine (hoare_seq (invokePcs_sound (body := invokePcs) (start := u) verifierJ128_reject_at verifierJ128_reject_lt verifierJ128_fns_noFinish hd init)
+    fun v ⟨yes, _, hv⟩ => ?_) u ⟨hu, .root⟩
   rw [data, msg] at yes
+  obtain ⟨c, s, out, x, y, _, hrun⟩ := yes
+  have yes : PacketAccepted (packetOf ctx.calldata) w pc := ⟨c, s, out, x, y, trivial, hrun⟩
   rw [msg] at stored nz
   exact returnOne_sound (.inr ⟨rfl, fun _ => ⟨rfl, fun _ => ⟨nz, stored, yes⟩, fun h => (h tag).elim⟩⟩) v hv
 
@@ -1561,9 +1987,9 @@ theorem main_sound (hl : ctx.calldata.length < 2 ^ 128) (hd : PcsDeployed ctx w 
   · refine dispatch (by decide) (finalizePcs_sound hl hd) fun plain => ?_
     simp only [seqList]
     refine hoare_seq (checkedFront hl) fun t ⟨b, ht, _⟩ => ?_
-    refine (hoare_seq (callPcs_sound verifierJ128_reject_at verifierJ128_reject_lt verifierJ128_fns_noFinish hd)
-      fun s ⟨_, pcs, _, hs⟩ => ?_) t ht
-    exact returnOne_sound (.inr ⟨rfl, fun _ => ⟨rfl, fun h => (plain h).elim, fun _ => ⟨b, pcs⟩⟩⟩) s hs
+    refine (hoare_seq (callPcs_sound verifierJ128_reject_at verifierJ128_reject_lt verifierJ128_fns_noFinish hd t)
+      fun s ⟨_, pcs, _, hs⟩ => ?_) t ⟨ht, rfl⟩
+    exact returnOne_sound (.inr ⟨rfl, fun _ => ⟨rfl, fun h => (plain h).elim, fun _ => ⟨b, t, ht.1, pcs⟩⟩⟩) s hs
   · refine dispatch (by decide) (fun _ => ?_) fun _ => ?_
     · unfold returnWords
       simp only [List.zipIdx, List.map_cons, List.map_nil, List.cons_append, List.nil_append,
@@ -1678,6 +2104,24 @@ theorem marker_cases {log : List Sent} {vk sr : Nat} {packet : Bytes}
 
 variable {p : Params} {log : List Sent}
 
+/-- A tagged packet encoded by the gate is read back with its original tag,
+length and contents. The key and statements root occupy the preceding words. -/
+theorem tagged_input {vk sr : Nat} {packet cd : Bytes}
+    (hv : vk < 2 ^ 256) (hs : sr < 2 ^ 256) (hl : packet.length < 2 ^ 256)
+    (input : cd = callInput Erc8551.Sel.verifyReceipt [vk, sr, 96, packet.length] packet)
+    (tag : wordAt' packet 0 / 2 ^ 224 = (abiSelector32 openingSig).toNat) :
+    tagged cd ∧ packetOf cd = packet ∧ selector cd = Erc8551.Sel.verifyReceipt ∧
+      wordAt' cd 4 = vk ∧ wordAt' cd 36 = sr := by
+  obtain ⟨s0, v, r, n, bytes⟩ := input_words hv hs packet hl
+  rw [input]
+  refine ⟨?_, ?_, s0, v, r⟩
+  · unfold tagged wordAt'
+    rw [show (132 : Nat) = 132 + 0 from rfl, bytes 0 32]
+    exact tag
+  · unfold packetOf
+    rw [n, show (132 : Nat) = 132 + 0 from rfl, bytes 0 packet.length]
+    simp [range, List.sliceD, List.takeD_eq_take]
+
 /-- The gate's static call executed this exact packet on the PCS contract. A matching
 front exists in the earlier call history or the two calls exhibit a Keccak collision. -/
 theorem accepted {seq root anchor : Nat} {packet : Bytes}
@@ -1698,21 +2142,12 @@ theorem accepted {seq root anchor : Nat} {packet : Bytes}
   have pcs := hd.pcs c addr blockEq
   have res := runtime comp (codeEq.trans hc) stack (by rw [input]; exact len) (by rw [hw]; exact pcs) run
   rw [hw] at res
-  obtain ⟨s0, vk, rt, n, bytes⟩ := input_words p.small.2.1 srlt packet (by omega)
-  have sel : selector c.calldata = Erc8551.Sel.verifyReceipt := by rw [input]; exact s0
-  have kind : tagged c.calldata := by
-    unfold tagged wordAt'
-    rw [input, show (132 : Nat) = 132 + 0 from rfl, bytes 0 32]
-    exact tag
-  have msg : packetOf c.calldata = packet := by
-    unfold packetOf
-    rw [input, n, show (132 : Nat) = 132 + 0 from rfl, bytes 0 packet.length]
-    simp [range, List.sliceD, List.takeD_eq_take]
+  obtain ⟨kind, msg, sel, vk, rt⟩ := tagged_input p.small.2.1 srlt (by omega) input tag
   rcases res with ⟨bad, _⟩ | ⟨_, ok⟩
   · exact absurd (sel.symm.trans bad) (by decide +kernel)
   obtain ⟨nz, stored, opened⟩ := (ok sel).2.1 kind
   rw [msg] at nz stored opened
-  have k : key c.calldata packet = marker p.vk sr packet := by rw [key, input, vk, rt]
+  have k : key c.calldata packet = marker p.vk sr packet := by rw [key, vk, rt]
   rw [k] at stored nz
   exact ⟨pcs.compiled, opened, marker_cases p.small.2.1 srlt (origin hist addr nz (keccak_lt _) stored)⟩
 
@@ -1736,7 +2171,7 @@ theorem admit_staged_sound {s t : Frame.State} {o : Bytes}
   obtain ⟨anc, root, high, yes⟩ := WhirOrderGate.admitBatch_checked r sel run
   exact ⟨anc, root, high, accepted hd hist tag yes⟩
 
-#assert_std_axioms need_slot need_sload_pcs invokePcs_sound check bindPacket_sound loadPacket_sound checkedFront stageFront_sound finalizePcs_sound dispatch main_sound runtime origin marker_cases accepted admit_staged_sound
+#assert_std_axioms need_slot need_sload_pcs invokePcs_sound check bindPacket_sound loadPacket_sound checkedFront stageFront_sound finalizePcs_sound dispatch main_sound runtime origin marker_cases tagged_input accepted admit_staged_sound
 
 end Crank
 

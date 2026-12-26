@@ -35,6 +35,29 @@ variable {tier qe qo pow : Nat} {ctx : CallContext} {w : World} {C : Prop} {K : 
 
 /-! ## The weight -/
 
+/-- The weight function has filled the buckets canonically and preserved the points,
+scales, and dimensions used by the fold. -/
+theorem foldArgs_of_weights {L : Lay} {P : Challenges} {m : Nat} {μ ν : Mem} {data : Bytes}
+    (h : EvalArgs L K P m μ)
+    (post : (weightsSpec data L (tabs K P m) K.N K.M K.W K.offs K.terms).post μ ν) :
+    FoldArgs L.bk (K.n + K.k) K.k K.cv P.γ P.γ2 P.scale
+      (bsum (tabs K P m) (keyEnts data K.offs K.terms K.N)) P.r P.ρ P.rI P.ρW ν := by
+  obtain ⟨ok, sums, same⟩ := post
+  have lay := h.weights.lay
+  have lay' := lay
+  obtain ⟨⟨l1, l2⟩, l3, -, l5, l6, l7, l8, l9, -, -, -⟩ := lay'
+  have pj := Nat.two_pow_pos ((tabs K P m).a + (tabs K P m).b)
+  obtain ⟨s1, s2⟩ := h.small
+  have f : ∀ i, i < 4096 → ¬ ((128 ≤ i ∧ i ≤ 137) ∨ (181 ≤ i ∧ i ≤ 183) ∨ i = 658 ∨ (666 ≤ i ∧ i ≤ 677) ∨ (705 ≤ i ∧ i ≤ 707) ∨ (731 ≤ i ∧ i ≤ 741)) → ν i = μ i :=
+    fun i hi hn => same i (by simp only [rowD]; omega)
+  have arr : ∀ {p n : Nat} {z : Nat → F}, Arr μ p n z → 448 ≤ p → p + n ≤ 656 → Arr ν p n z := fun a h1 h2 i hi => (f _ (by omega) (by omega)).trans (a i hi)
+  exact
+    ⟨(f _ (by decide) (by decide)).trans h.gamma, (f _ (by decide) (by decide)).trans h.gamma2, (f _ (by decide) (by decide)).trans h.sc,
+      (f _ (by decide) (by decide)).trans h.weights.cx.rg.bk, sums, fun s _ hn => bsum_canon (fun e he => ⟨ok.ents e he, (ent_arg_lt he).1⟩) s hn,
+      ⟨arr h.points.pr (by decide) (by decide), arr h.points.pρ (by decide) (by decide), arr h.points.tr (by decide) (by decide), arr h.points.tρ (by decide) (by decide)⟩,
+      (f _ (by decide) (by decide)).trans h.rows, (f _ (by decide) (by decide)).trans h.copies, (f _ (by decide) (by decide)).trans h.words,
+      arr h.ptI (by decide) (by omega), arr h.ptW (by decide) (by omega), ⟨by omega, s1, s2, by omega, by omega⟩⟩
+
 /-- **The constraint weight, by the contract's functions.** From a memory as the earlier phases leave it, `_wprg_weights` and
 `_weight_fold` revert, or go on; and then the key is well-formed and `fWData` holds the scale times the weight of the key's
 word system at the two points. -/
@@ -43,23 +66,10 @@ theorem weights_evaluated (hl : ctx.calldata.length < 2 ^ 256) {L : Lay} {P : Ch
       KeyOk ctx.calldata K.offs K.terms K.N K.M K.W ∧
       ν 684 = rep (mul P.scale ((keySys ctx.calldata K).weight [one, P.γ, P.γ2] (outerPt K P) (innerPt K P m))) := by
   have hW : fnWeights < rank := Nat.lt_trans (by decide) hr
-  have lay := h.weights.lay
-  have lay' := lay
-  obtain ⟨⟨l1, l2⟩, l3, -, l5, l6, l7, l8, l9, -, -, -⟩ := lay'
-  have pj := Nat.two_pow_pos ((tabs K P m).a + (tabs K P m).b)
-  obtain ⟨s1, s2⟩ := h.small
-  refine seq_does (call_does hW weights_at (weights_eq ▸ S.sound (kernels_valid hl fnWeights) reject_at hl weightsS (weights_wp rfl (by decide) h.weights))) fun ν _ ⟨ok, sums, same⟩ => ?_
-  have f : ∀ i, i < 4096 → ¬ ((128 ≤ i ∧ i ≤ 137) ∨ (181 ≤ i ∧ i ≤ 183) ∨ i = 658 ∨ (666 ≤ i ∧ i ≤ 677) ∨ (705 ≤ i ∧ i ≤ 707) ∨ (731 ≤ i ∧ i ≤ 741)) → ν i = μ i :=
-    fun i hi hn => same i (by simp only [rowD]; omega)
+  refine seq_does (call_does hW weights_at (weights_eq ▸ S.sound (kernels_valid hl fnWeights) reject_at hl weightsS (weights_wp rfl (by decide) h.weights))) fun ν _ post => ?_
+  have args := foldArgs_of_weights h post
+  have ok := post.1
   have mem : ∀ e ∈ keyEnts ctx.calldata K.offs K.terms K.N, e.Ok K.W ∧ e.side < 3 ∧ e.arg < 256 := fun e he => ⟨ok.ents e he, ent_arg_lt he⟩
-  let B := bsum (tabs K P m) (keyEnts ctx.calldata K.offs K.terms K.N)
-  have arr : ∀ {p n : Nat} {z : Nat → F}, Arr μ p n z → 448 ≤ p → p + n ≤ 656 → Arr ν p n z := fun a h1 h2 i hi => (f _ (by omega) (by omega)).trans (a i hi)
-  have args : FoldArgs L.bk (K.n + K.k) K.k K.cv P.γ P.γ2 P.scale B P.r P.ρ P.rI P.ρW ν :=
-    ⟨(f _ (by decide) (by decide)).trans h.gamma, (f _ (by decide) (by decide)).trans h.gamma2, (f _ (by decide) (by decide)).trans h.sc,
-      (f _ (by decide) (by decide)).trans h.weights.cx.rg.bk, sums, fun s _ hn => bsum_canon (fun e he => ⟨(mem e he).1, (mem e he).2.1⟩) s hn,
-      ⟨arr h.points.pr (by decide) (by decide), arr h.points.pρ (by decide) (by decide), arr h.points.tr (by decide) (by decide), arr h.points.tρ (by decide) (by decide)⟩,
-      (f _ (by decide) (by decide)).trans h.rows, (f _ (by decide) (by decide)).trans h.copies, (f _ (by decide) (by decide)).trans h.words,
-      arr h.ptI (by decide) (by omega), arr h.ptW (by decide) (by omega), ⟨by omega, s1, s2, by omega, by omega⟩⟩
   refine does_mono ?_ (call_does hr fold_at (fold_eq ▸ S.sound (kernels_valid hl fnFold) reject_at hl foldAllS (fold_wp rfl rfl rfl args)))
   intro ξ ⟨v, _⟩
   refine ⟨ok, v.trans (congrArg rep ?_)⟩
@@ -85,6 +95,6 @@ theorem const_evaluated (hl : ctx.calldata.length < 2 ^ 256) {eB lB a : Nat} {P 
 
 end
 
-#assert_std_axioms weights_evaluated const_evaluated
+#assert_std_axioms foldArgs_of_weights weights_evaluated const_evaluated
 
 end Dreggference.Evm.KeccakSlab.Run
