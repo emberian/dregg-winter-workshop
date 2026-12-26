@@ -25,7 +25,7 @@ import {
 } from "../dcapi";
 import { size } from "../format";
 import type { Session } from "../session";
-import { Badge, Choice, Copy, Facts, Field, Go, Panel, doing } from "../ui";
+import { Choice, Copy, Facts, Field, Go, Panel, doing } from "../ui";
 
 const DOC = "org.iso.18013.5.1.mDL";
 const NS = "org.iso.18013.5.1";
@@ -116,9 +116,7 @@ export function DeviceCredential(p: { session?: Session | undefined; venueReques
     if (pol && p.session) {
       const admission = await present(pol.kind, pol.asked, wantedNow(), p.session.credentials);
       setProved({ kind: pol.kind, bytes: admission });
-      return pol.kind === "trade"
-        ? `Proved private zero-scope mDL trade admission (${size(admission.length)}) via session.credentials.presentTrade. The raw credential never left this device.`
-        : `Proved scoped door admission (${size(admission.length)}) via session.credentials.presentScoped. The raw credential never left this device.`;
+      return "Proof ready. The credential stayed on this device.";
     }
     if (p.session) {
       const { id, session: pub } = await p.session.credentials.dcapiBegin(crypto.getRandomValues(new Uint8Array(32)), location.origin);
@@ -127,7 +125,7 @@ export function DeviceCredential(p: { session?: Session | undefined; venueReques
         const answer = await ask(pub, DEFAULT_WANTED);
         consumed = true;
         setGot(await p.session.credentials.dcapiInspect({ id, answer, wanted: DEFAULT_WANTED }));
-        return "Your device signed for this page and this question inside the wallet worker. No venue policy was loaded, so the credential was zeroized immediately.";
+        return "Device signature verified locally. The wallet discarded the credential.";
       } finally {
         if (!consumed) await p.session.credentials.dcapiCancel(id).catch(() => {});
       }
@@ -137,7 +135,7 @@ export function DeviceCredential(p: { session?: Session | undefined; venueReques
       const answered = await open(await ask(s, DEFAULT_WANTED), s, DEFAULT_WANTED);
       try { setGot([...answered.disclosures.keys()]); }
       finally { wipePresented(answered); }
-      return "Your device signed for this page and this question. No venue policy was loaded, so the page has let go of the credential.";
+      return "Device signature verified locally. This page discarded the credential.";
     } finally {
       wipe(s);
     }
@@ -145,54 +143,34 @@ export function DeviceCredential(p: { session?: Session | undefined; venueReques
 
   const actionLabel = () => {
     const pol = validPolicy();
-    if (!pol || !p.session) return "Ask my wallet (local check)";
-    return pol.kind === "trade" ? "Prove zero-scope trade (presentTrade)" : "Prove scoped door (presentScoped)";
+    if (!pol || !p.session) return "Check my licence";
+    return pol.kind === "trade" ? "Create trade proof" : "Create access proof";
   };
 
   return (
     <Panel
       title="A licence from this device's wallet"
-      side={
-        <Badge kind={validPolicy() && p.session ? "ok" : "browser"}>
-          {validPolicy() && p.session
-            ? validPolicy()!.kind === "trade"
-              ? "Prover Wired · presentTrade"
-              : "Prover Wired · presentScoped"
-            : "W3C Digital Credentials API"}
-        </Badge>
-      }
-      note="A mobile driving licence stays in the wallet of your phone's system. When a venue policy is loaded, the raw credential goes straight to this browser's prover worker and only the zero-knowledge admission leaves."
+      note={validPolicy() && p.session ? "Create a proof for the loaded policy. The credential stays on this device." : "Check a mobile driving licence locally. Your wallet decides what to share with this page."}
     >
-      <Facts
-        of={[
-          ["This browser", has.offered ? `can ask, by ${has.protocols.join(" and ")}` : has.why ?? "cannot ask", has.offered ? "good" : "quiet"],
-          [
-            "Asked for",
-            validPolicy()
-              ? `${validPolicy()!.asked.claims.join(" and ")} (${validPolicy()!.kind === "trade" ? "mDL only, zero scope" : "mDL or SD-JWT, scoped door"})`
-              : "whether you are over 18, and nothing else",
-          ],
-          [
-            "Who learns it",
-            validPolicy() && p.session
-              ? `this device's prover (${validPolicy()!.kind === "trade" ? "session.credentials.presentTrade" : "session.credentials.presentScoped"}) — raw credential stays local; only the admission proof is produced`
-              : "this page alone. No venue policy is loaded yet, so asking checks the device signature locally and discards the credential",
-            validPolicy() && p.session ? "good" : "quiet",
-          ],
-        ]}
-      />
-      <Show when={policyError()}>{err => <p class="outcome" data-is="failed" role="alert">{err()}</p>}</Show>
-      <Go
-        of={go}
-        name={actionLabel()}
-        busy={validPolicy() && p.session ? "Asking wallet & proving on this device…" : "Waiting for your wallet…"}
-        disabled={!has.offered || policyError() !== undefined}
-      />
-      <Show when={got()}>{names => <p class="fine">It gave: {names().join(", ")}.</p>}</Show>
+      <div class="form">
+        <Facts of={[
+          ["Requested fields", validPolicy()
+            ? [...new Set(validPolicy()!.asked.claims)].join(", ")
+            : "Whether you are over 18"],
+          ["Browser support", has.offered ? "Can ask a compatible wallet" : has.why ?? "Unavailable", has.offered ? "good" : "quiet"],
+          ["Result", validPolicy() && p.session
+            ? "A proof you can copy and share with the venue"
+            : "This page checks the device signature and discards the credential."],
+        ]} />
+        <Show when={policyError()}>{err => <p class="outcome" data-is="failed" role="alert">{err()}</p>}</Show>
+        <Go of={go} name={actionLabel()} busy={validPolicy() && p.session ? "Creating proof…" : "Waiting for your wallet…"}
+          disabled={!has.offered || policyError() !== undefined} />
+      </div>
+      <Show when={got()}>{names => <p class="fine">The wallet shared {names().join(", ")}.</p>}</Show>
       <Show when={proved()}>
         {res => (
           <p class="fine">
-            Admission proof ({res().kind === "trade" ? "presentTrade" : "presentScoped"}, {size(res().bytes.length)}):{" "}
+            {res().kind === "trade" ? "Trade" : "Access"} proof ({size(res().bytes.length)}){" "}
             <Copy text={hex(res().bytes)} head={24} tail={12} what="the admission proof" />
           </p>
         )}
@@ -200,55 +178,55 @@ export function DeviceCredential(p: { session?: Session | undefined; venueReques
 
       <Show when={!p.venueRequest}>
         <details class="more">
-          <summary>Load a venue or door policy (<code>standard_vc</code>)</summary>
+          <summary>Load a venue policy</summary>
           <div class="form">
             <Choice
               name="Presentation scope"
               of={[
-                ["trade", "Private trade (presentTrade · zero scope, mDL only)"],
-                ["door", "Scoped door (presentScoped · mDL or SD-JWT)"],
+                ["trade", "Trade with a mobile licence"],
+                ["door", "Access with a licence or SD-JWT"],
               ]}
               value={mode()}
               set={setMode}
             />
             <div class="pair">
-              <Field name="Profile wire bytes (hex)" value={profileHex()} set={setProfileHex} placeholder="Profile::put_wire hex" />
-              <Field name="Request wire bytes (hex)" value={requestHex()} set={setRequestHex} placeholder="Request::put_wire hex" />
+              <Field name="Profile (hex)" value={profileHex()} set={setProfileHex} placeholder="Profile::put_wire hex" />
+              <Field name="Request (hex)" value={requestHex()} set={setRequestHex} placeholder="Request::put_wire hex" />
             </div>
             <div class="pair">
-              <Field name="Claim 1 identifier" value={claimFirst()} set={setClaimFirst} />
-              <Field name="Claim 2 identifier" value={claimSecond()} set={setClaimSecond} />
+              <Field name="First claim ID" value={claimFirst()} set={setClaimFirst} />
+              <Field name="Second claim ID" value={claimSecond()} set={setClaimSecond} />
             </div>
             <Field name="Proof tier" value={tierText()} set={setTierText} numeric />
             <p class="fine">
-              The session nonce is derived as <code>SHA-256("panzk-zkvm/standard-vc/session/v1" ‖ profile ‖ request)</code> so the phone's secure hardware signs strictly for this venue's policy.
+              Use the venue’s profile and request bytes. The signature binds them to this session. <a href="#/docs/credentials">Credential formats</a>
             </p>
           </div>
         </details>
       </Show>
 
       <details class="more">
-        <summary>The bytes of the question</summary>
-        <Choice name="Protocol" of={[["org-iso-mdoc", "ISO 18013-7"], ["openid4vp-v1-unsigned", "OpenID4VP"]] as const} value={by()} set={setBy} />
-        <Choice name="Part" of={[["signs", "What the phone signs"], ["session", "The session"], ["asks", "What is asked"]] as const} value={part()} set={setPart} />
-        <Show when={lines()} fallback={<pre>{JSON.stringify(request(), null, 2)}</pre>}>
-          {all => (
-            <pre>
-              <For each={all()}>
-                {l => (
-                  <>
-                    {String(l.at).padStart(4)} {"  ".repeat(l.depth)}
-                    {l.says} <span class="quiet">{l.bytes.length > 48 ? `${l.bytes.slice(0, 48)}…` : l.bytes}</span>
-                    {"\n"}
-                  </>
-                )}
-              </For>
-            </pre>
-          )}
-        </Show>
-        <p class="fine">
-          This page's address and the session nonce are hashed into the session transcript. The phone's secure hardware signs that hash with the credential's own key, so an answer to this page is no answer to another.
-        </p>
+        <summary>Inspect the request bytes</summary>
+        <div class="form">
+          <p class="fine">Preview a request for this site. Your wallet opens a separate session when you run the check.</p>
+          <Choice name="Protocol" of={[["org-iso-mdoc", "ISO 18013-7"], ["openid4vp-v1-unsigned", "OpenID4VP"]] as const} value={by()} set={setBy} />
+          <Choice name="Part" of={[["signs", "Signed data"], ["session", "The session"], ["asks", "Request"]] as const} value={part()} set={setPart} />
+          <Show when={lines()} fallback={<pre>{JSON.stringify(request(), null, 2)}</pre>}>
+            {all => (
+              <pre>
+                <For each={all()}>
+                  {l => (
+                    <>
+                      {String(l.at).padStart(4)} {"  ".repeat(l.depth)}
+                      {l.says} <span class="quiet">{l.bytes.length > 48 ? `${l.bytes.slice(0, 48)}…` : l.bytes}</span>
+                      {"\n"}
+                    </>
+                  )}
+                </For>
+              </pre>
+            )}
+          </Show>
+        </div>
       </details>
     </Panel>
   );
