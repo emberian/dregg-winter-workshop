@@ -351,6 +351,8 @@ import PanZk.ZkTls.ByteClassEmit
 import PanZk.Pool.CoReceiptFillSlabEmit
 import PanZk.Pool.SwapClearSlabEmit
 import PanZk.Pool.SwapClearBest
+import PanZk.Pool.FlowCurve
+import PanZk.Pool.FlowKeeperSettle
 import PanZk.Pool.NoteLedger
 import PanZk.Pool.Pool5ConsolidateSlabEmit
 import PanZk.Authmesh.UniformBlindVcSlabEmit
