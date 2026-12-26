@@ -250,13 +250,16 @@ impl Journey {
     /// The account of `k` by the light client, checked under the manifest's committee; `None` when there is none.
     fn shown(&self, k: &User) -> Result<Option<(Account, u64)>, String> {
         let (handoff, key) = (self.m.handoff()?, k.account());
-        let v = match self.ask(&format!("/light/account/{}", hex::encode(address_of(&key))), None) {
-            // The light client says so when nothing is at the address.
-            Ok(Value::Null) => return Ok(None),
-            Ok(v) => v,
-            Err(e) if e.contains("no certified batch yet") => return Ok(None),
-            Err(e) => return Err(e),
-        };
+        // By a state that is no older than the last one it showed: it may have begun again since.
+        let v = patiently(|| {
+            let v = self.ask(&format!("/light/account/{}", hex::encode(address_of(&key))), None)?;
+            let (batches, seen) = (if v.is_null() { num(&self.ask("/state", None)?["batches"])? } else { num(&v["seq"])? + 1 }, self.next.load(Ordering::Relaxed));
+            if batches >= seen { Ok(v) } else { Err(format!("the light client shows the state after {batches} batches, and had shown the one after {seen}")) }
+        })?;
+        // It says so when nothing is at the address.
+        if v.is_null() {
+            return Ok(None);
+        }
         let bytes = unhex(&v["account_hex"])?;
         let mut rest = &bytes[..];
         let account = Account::read(&mut rest).filter(|_| rest.is_empty()).ok_or("not an account")?;

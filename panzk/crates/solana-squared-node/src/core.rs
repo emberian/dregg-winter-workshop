@@ -1433,14 +1433,15 @@ impl Common {
 
     // --- Answers to wallets ---
 
-    /// Why this node cannot say what the ledger holds. One that begins with an empty disk has the genesis ledger until it is told of a later one, and by that an account that somebody has is not there. It is
-    /// the ledger only where L1 says that no batch is settled.
+    /// Why this node cannot say what the ledger holds: it has no state yet, or one from before what L1 has settled. One that begins with an empty disk has the genesis, and then one batch after another, and
+    /// by those an account that somebody has is not there.
     fn lacks_state(&self) -> Option<String> {
+        let yet = || format!("{} the state of this ledger yet: ask again", crate::health::LACKS);
         match (&self.l1, self.view()) {
             (Some(l), None) if l.frozen => Some("this node does not have the state the vault was frozen in".into()),
-            (Some(l), None) if l.seq == 0 => None,
-            (_, None) => Some(format!("{} the state of this ledger yet: ask again", crate::health::LACKS)),
-            _ => None,
+            (Some(l), _) if l.frozen => None,
+            (Some(l), _) => (self.wants() < l.seq).then(yet),
+            (None, v) => v.is_none().then(yet),
         }
     }
 
