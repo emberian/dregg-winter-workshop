@@ -157,11 +157,11 @@ function Holdings(p: Personal & { me: Me }) {
 }
 
 function Contacts(p: { session: Session }) {
-  const [contacts] = createResource(() => p.session.people());
+  const [contacts] = createResource(() => p.session.me()?.address, () => p.session.people());
   const list = () => contacts.error ? undefined : contacts();
   return <Show when={!contacts.error} fallback={<p class="empty">Contacts unavailable.</p>}>
     <Show when={list()?.length}><h3>Saved contacts</h3>
-      <ul class="rows"><For each={list()}>{c => <li><strong>{c.petname}</strong><div>{c.name ? "@" + c.name : "No name"}</div></li>}</For></ul>
+      <ul class="rows"><For each={list()}>{c => <li><strong>{c.name ? "@" + c.name : "No handle"}</strong></li>}</For></ul>
     </Show>
   </Show>;
 }
@@ -568,8 +568,9 @@ function Withdraw(p: { chain: Chain; session: Session; gate: Gate }) {
     if (!to().trim()) throw new Error(who.named() ? "Look the name up first." : "Enter the Solana address to pay.");
     const least = rent()?.least;
     if (least !== undefined && n < least) throw new Error(`Withdraw ${sol(least)} or more. Solana does not open an address with less.`);
-    if (address32(to()) === await session.accountKey()) throw new Error("That is your Solana² account. Enter the recipient’s Solana address.");
-    await session.act(x => x.withdraw(n, to()));
+    const target = typed() ? await who.solanaAddress() : own();
+    if (address32(target) === await session.accountKey()) throw new Error("That is your Solana² account. Enter the recipient’s Solana address.");
+    await session.act(x => x.withdraw(n, target));
     setAmount("");
     return "Withdrawal submitted. Follow it under In progress.";
   });

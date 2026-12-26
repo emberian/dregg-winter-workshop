@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import assert from "node:assert/strict";
 import test from "node:test";
+import { existsSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { MessageChannel, Worker } from "node:worker_threads";
+import { once } from "node:events";
 import { base58 } from "../wallet-ext/src/wire.ts";
 import { sealText, storeKey } from "../wallet-ext/src/vault.ts";
 import { Names } from "../wallet-ext/src/names.ts";
-import { asciiSkeleton, parseNameLocator as parse, resolveZooko, shadow } from "../src/lib/zooko_resolver.ts";
+import { asciiSkeleton, uts39AsciiSkeleton, parseNameLocator as parse, resolveZooko, shadow } from "../src/lib/zooko_resolver.ts";
 import { NamingBook, decryptBook, encryptBook } from "../src/lib/naming_book.ts";
 import { legacyKey, storedTurn } from "../src/lib/naming_storage.ts";
 
@@ -34,6 +38,8 @@ test("Local, global, scoped, web and direct locators have distinct canonical for
 });
 
 test("ASCII UTS #39 lookalikes and the wallet's stricter folds only block, never select", () => {
+  assert.equal(uts39AsciiSkeleton("0I1|m"), "Olllrn");
+  assert.deepEqual(parse("bsky:bob"), parse("@bob.bsky.social"));
   for (const [a, b] of [["molly", "rn0l1y"], ["Alice", "Ａ｜ісе"], ["Alice", "аlісе"], ["Alice", "a-Iice"], ["www", "vvvvvv"]])
     assert.equal(asciiSkeleton(a), asciiSkeleton(b));
   for (const source of ["DirectoryName", "EdgeName"]) {
@@ -55,6 +61,7 @@ test("Local pins, edges, directory and addresses resolve in priority order", () 
   assert.equal(resolveZooko(alice, [{ ...pin, petname: alice }], []).kind, "LocalPetname");
   assert.equal(resolveZooko(alice, [], [{ ...edge, label: alice }]).kind, "EdgeName");
   assert.equal(resolveZooko("molly", [pin], [{ ...edge, label: "Molly" }]).kind, "PhishingShadowRefusal");
+  assert.equal(resolveZooko("@molly", [pin], [{ ...edge, label: "Molly" }]).kind, "DirectoryName");
   assert.equal(resolveZooko("rn0l1y", [pin], [{ ...edge, label: "rn0l1y" }]).kind, "PhishingShadowRefusal");
   assert.throws(() => resolveZooko("~unknown", [pin], []));
 });
@@ -172,4 +179,91 @@ test("The private lookup keeps both binary PIR rounds in Names and checks the pi
   const core = { call: req => { assert.equal(req.verifyAccount.anchor, "pin"); return { commitment: alice }; } };
   assert.equal(await names.find("alice", core, node, { anchor: "pin" }), null);
   assert.deepEqual(calls, [["/names/tables", []], ["/names/key", [1]], ["/names/ask", [2, 0, 3]], ["/names/ask", [2, 1, 4]]]);
+});
+
+test("Failed or superseded turns cannot export labels, replay a save or overwrite another tab", async () => {
+  const c = await custody(), bad = async () => { throw new Error(pin.petname); };
+  const safe = e => !e.message.includes(pin.petname);
+  const worker = new NamingBook({ open: async () => ({ pins: [] }), seal: bad, pins: bad, pin: async () => ({ pins: [pin] }) },
+    async () => ({ name: "alice", owner: alice, changes: "1", warning: null, petname: null }), c);
+  await assert.rejects(worker.handle({ op: { kind: "seal", payment: "", seed: "" } }), safe);
+  const reviewed = (await worker.handle({ op: { kind: "lookup", text: "@alice" }, storage: empty })).result.of;
+  const save = () => worker.handle({ op: { kind: "save", reviewed, label: pin.petname }, storage: empty });
+  await assert.rejects(save(), safe);
+  await assert.rejects(save(), /again/);
+  const store = storage();
+  await assert.rejects(storedTurn(store, "p/", () => true, async () => {
+    store.setItem("p/naming.v2", "other");
+    return { write: "stale" };
+  }), /changed/);
+  assert.equal(store.getItem("p/naming.v2"), "other");
+});
+
+// A clean source tree can exercise the pure checks above. With the emitted module
+// present, exercise real worker messages and Rust snapshot validation as well.
+const wasm = new URL("../src/wasm/names.wasm", import.meta.url);
+async function namingWorker(t, options) {
+  const { build } = await import("esbuild");
+  const { outputFiles } = await build({
+    entryPoints: [new URL("../src/lib/naming_worker.ts", import.meta.url).pathname],
+    bundle: true, write: false, format: "esm",
+    plugins: [{ name: "worker-assets", setup(b) {
+      b.onResolve({ filter: /\?(worker&)?url$/ }, args => ({ path: args.path, namespace: "asset" }));
+      b.onLoad({ filter: /.*/, namespace: "asset" }, args => ({ contents: `export default ${JSON.stringify(args.path)}` }));
+    } }],
+  });
+  const bootstrap = `
+    import { parentPort } from "node:worker_threads";
+    import { readFile } from "node:fs/promises";
+    globalThis.self = globalThis;
+    globalThis.fetch = async url => {
+      if (!url.endsWith("/names.wasm?url")) throw new Error("Unexpected network request.");
+      return new Response(await readFile(new URL(${JSON.stringify(wasm.href)})), { headers: { "Content-Type": "application/wasm" } });
+    };
+    parentPort.once("message", data => self.onmessage({ data }));
+  `;
+  const worker = new Worker(new URL("data:text/javascript;base64," + Buffer.from(bootstrap + outputFiles[0].text).toString("base64")));
+  const { port1, port2 } = new MessageChannel();
+  t.after(() => { port1.close(); return worker.terminate(); });
+  worker.postMessage({ ...options, port: port2 }, [port2]);
+  return port1;
+}
+
+if (existsSync(wasm)) test("The naming worker migrates and removes a real names.wasm pin over a private port", { timeout: 30_000 }, async t => {
+  const key = await custody();
+  const port1 = await namingWorker(t, { network: { sequencer: "https://example.invalid" }, custody: key });
+  let id = 0;
+  async function call(op, storage) {
+    port1.postMessage({ id: ++id, method: "directory", args: [{ op, storage }] });
+    const [frame] = await once(port1, "message");
+    assert.equal(frame.reply, id);
+    assert.ok(!JSON.stringify(frame).includes(pin.petname));
+    assert.equal(frame.error, undefined);
+    return frame.value;
+  }
+  // One DRGPNB01 record, layout defined in oblivious-naming/src/persistence.rs.
+  const data = Buffer.concat([Buffer.from("DRGPNB01"), Buffer.from([1, 0, 0, 0, 5, 0, 5, 0]),
+    Buffer.from(alice, "hex"), Buffer.alloc(50, 7), Buffer.alloc(16), Buffer.from("Mollyalice")]);
+  const legacy = JSON.stringify({ digest: createHash("sha256").update(data).digest("hex"), snapshot: data.toString("hex") });
+  const { write, result } = await call({ kind: "contacts" }, { ...empty, legacy });
+  assert.deepEqual(result.contacts, [{ name: "alice", owner: alice }]);
+  assert.equal((await decryptBook(key, write)).book.snapshot, data.toString("hex"));
+  const removed = await call({ kind: "remove", owner: alice }, { ...empty, sealed: write });
+  assert.deepEqual((await call({ kind: "contacts" }, { ...empty, sealed: removed.write })).result.contacts, []);
+});
+
+if (existsSync(wasm)) test("A transferred registration job produces a checked zero-reveal transaction", { timeout: 90_000 }, async t => {
+  const { ml_kem1024 } = await import("@noble/post-quantum/ml-kem.js");
+  const { publicKey } = ml_kem1024.keygen(new Uint8Array(64).fill(6));
+  const port = await namingWorker(t, { stopped: "names-test" });
+  // DRGNJOB1 in oblivious-naming/src/job.rs. All keys here are disposable test inputs.
+  const job = new Uint8Array(Buffer.concat([Buffer.from("DRGNJOB1"), Buffer.alloc(32, 1), Buffer.alloc(32, 2),
+    Buffer.alloc(32, 3), Buffer.alloc(40), Buffer.alloc(32, 4), Buffer.alloc(32, 5), Buffer.alloc(16),
+    publicKey, Buffer.from("alice")]));
+  port.postMessage({ id: 1, method: "prove", args: [job] }, [job.buffer]);
+  assert.equal(job.byteLength, 0);
+  const [frame] = await once(port, "message");
+  assert.equal(frame.error, undefined);
+  assert.equal(new TextDecoder().decode(frame.value.made.subarray(0, 8)), "DRGNTX01");
+  assert.equal(frame.value.ran.threads, 1);
 });

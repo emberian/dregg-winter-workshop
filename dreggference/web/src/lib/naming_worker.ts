@@ -1,0 +1,51 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+import { ClerkRpc } from "../../wallet-ext/src/clerk-rpc";
+import { Core } from "../../wallet-ext/src/core";
+import { Desk } from "../../wallet-ext/src/module";
+import { Names } from "../../wallet-ext/src/names";
+import { Node } from "../../wallet-ext/src/node";
+import { answered, type Exports, fetched } from "../../wallet-ext/src/prover";
+import { browserKey } from "../../wallet-ext/src/vault";
+import { alone, compiled, run, timed } from "../../webgpu-prover/run";
+import { provers } from "../provers";
+import walletModule from "../wasm/wallet.wasm?url";
+import { NamingBook, type Request } from "./naming_book";
+import type { Registration, StartNaming } from "./naming_client";
+
+async function register(job: Uint8Array, stopped: string): Promise<Registration> {
+  try {
+    return await run(await compiled(provers.names), stopped, (exports, used) => timed(used, () => {
+      const x = exports as unknown as Exports;
+      if (used.gpu) x.ssq_gpu();
+      return answered(x, job);
+    }), true, { stopped, warm: false });
+  } catch { throw new Error("The name registration proof failed. Nothing was sent."); }
+  finally { job.fill(0); }
+}
+
+async function directory({ network, custody }: Extract<StartNaming, { network: unknown }>) {
+  const node = new Node(network.sequencer);
+  const names = new Names(() => compiled(provers.names).then(alone).then(Desk.of));
+  let core: Promise<Core> | undefined;
+  return new NamingBook(names, async name => {
+    // Names verifies the account against the pinned header and checks the root.
+    // Both PIR rounds, reader keys, whole-directory fallback and retries stay here.
+    core ??= fetched(walletModule).then(Core.load).catch(error => { core = undefined; throw error; });
+    return names.find(name, await core, node, network);
+  }, custody && ("key" in custody ? custody : { scope: custody.scope, key: await browserKey() }));
+}
+
+self.onmessage = ({ data }: MessageEvent<StartNaming>) => {
+  self.onmessage = null;
+  let desk: Promise<NamingBook> | undefined, queue: Promise<unknown> = Promise.resolve();
+  new ClerkRpc(data.port, async (method, [request]) => {
+    if ("stopped" in data && method === "prove" && request instanceof Uint8Array) return register(request, data.stopped);
+    if (!("network" in data) || method !== "directory") throw new Error("Unknown naming operation.");
+    const next = queue.then(async () => {
+      desk ??= directory(data).catch(error => { desk = undefined; throw error; });
+      return (await desk).handle(request as Request);
+    });
+    queue = next.catch(() => {});
+    return next;
+  });
+};

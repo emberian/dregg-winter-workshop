@@ -30,7 +30,8 @@ const DCAPI_SESSION_TTL_MS = 5 * 60_000;
 const DCAPI_MAX_SESSIONS = 16;
 
 /** Serve a private port in a dedicated worker. Only the page can show WebAuthn and approval dialogs. */
-export function serveClerk(start: StartClerk, warm?: Prove, passkeyUrl = "panzk_passkey.wasm", prepare?: () => Promise<unknown>): void {
+export function serveClerk(start: StartClerk, warm?: Prove, passkeyUrl = "panzk_passkey.wasm", prepare?: () => Promise<unknown>,
+    naming?: (wallet: Wallet, request: unknown) => Promise<unknown>): void {
   const attempts = new Map<number, Attempt>();
   const dcapiSessions = new Map<string, { session: DcApiSession; created: number }>();
   const pruneDcapi = () => {
@@ -166,12 +167,15 @@ export function serveClerk(start: StartClerk, warm?: Prove, passkeyUrl = "panzk_
       case "backup": return w.backup();
       case "credentials": return w.whole();
       case "preview": return w.preview(arg as { policy: Policy; act: Act });
+      case "naming":
+        if (!naming) throw new Error("This wallet has no naming worker.");
+        return naming(w, arg);
       case "historyRead":
       case "historyWrite": {
         const prefix = String(arg), { name, value } = second as { name: string; value?: unknown };
         if (!w.account || !/^solana2\/[0-9a-f]{16}\/[1-9A-HJ-NP-Za-km-z]+\/$/.test(prefix)
             || !prefix.endsWith("/" + w.account.address + "/")
-            || !["activity", "letters", "link", "names", "people", "way-out"].includes(name)) throw new Error("Unknown wallet history record.");
+            || !["activity", "letters", "link", "names", "way-out"].includes(name)) throw new Error("Unknown wallet history record.");
         const history = sealedIn({
           get: k => rpc.call("historyGet", [prefix + k]),
           set: (k, v) => rpc.call("historySet", [prefix + k, v]),

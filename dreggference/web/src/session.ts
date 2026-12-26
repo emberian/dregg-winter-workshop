@@ -8,9 +8,8 @@ import type { Core, Review } from "../wallet-ext/src/core";
 import { type Act, type Credential, type CredentialSummary, Doors, type Policy, type Presented, type Standing } from "../wallet-ext/src/credentials";
 import { type CredentialProver, type Keeper, extension, installEmbedded } from "../wallet-ext/src/embedded";
 import { type Crossing, type Entry, Ledger, type Overview, type Party, stillIn } from "../wallet-ext/src/ledger";
-import { ClerkRpc } from "../wallet-ext/src/clerk-rpc";
-import type { Answer } from "../wallet-ext/src/module";
-import { type Found, type Look, Names } from "../wallet-ext/src/names";
+import { NamingClient } from "./lib/naming_client";
+import type { Person } from "./lib/naming_book";
 import type { Held, Pieces, Proved, Secret } from "../wallet-ext/src/pieces";
 import { Node } from "../wallet-ext/src/node";
 import { type Support, support } from "../wallet-ext/src/passkey";
@@ -42,21 +41,6 @@ const KEPT = "This browser has a wallet that did not open. Its key is still here
 
 export type Me = { address: string; publicKey: string };
 
-/** One for the page: it keeps the directory it read, and the book of whoever's wallet is open. */
-let directory: ClerkRpc | undefined;
-const names = new Names(async () => ({ async call<T>(request: string | Record<string, unknown>, blob?: Uint8Array) {
-  if (!directory) {
-    const worker = new Worker(new URL("./cipherclerk.worker.ts", import.meta.url), { type: "module" });
-    const { port1, port2 } = new MessageChannel();
-    const rpc = new ClerkRpc(port1, async () => { throw new Error("Unknown directory callback."); });
-    worker.onerror = worker.onmessageerror = () => { rpc.close(); worker.terminate(); if (directory === rpc) directory = undefined; };
-    worker.postMessage({ directory: port2 }, [port2]);
-    directory = rpc;
-  }
-  const bytes = blob?.slice();
-  return directory.call<Answer<T>>("directory", [request, bytes], bytes ? [bytes.buffer] : []);
-} }));
-
 /** What the wallet's account is under where the ledger takes one-time keys. The wallet takes a moment to make them. */
 async function oneTimeKeyOf(wallet: SolanaSquaredWallet): Promise<string> {
   const account = wallet.accounts[0];
@@ -69,7 +53,7 @@ const pinsOf = ({ bridge, vault, chain, instance, solana, programs, sealers }: N
 /** The ledger as anybody reads it. */
 function reader(core: Core, network: Network): Ledger {
   const nobody = async () => { throw new Error("Connect the wallet first."); };
-  return new Ledger({ core, account: undefined, lists: () => ({ get: nobody, set: nobody }), network: async () => network, pins: async () => pinsOf(network), approve: nobody, holdings: nobody, claims: nobody, oneTimeKey: nobody, madeOneTime: nobody, receive: nobody, letters: nobody, pieces: nobody, readsLetters: () => false }, names);
+  return new Ledger({ core, account: undefined, lists: () => ({ get: nobody, set: nobody }), network: async () => network, pins: async () => pinsOf(network), approve: nobody, holdings: nobody, claims: nobody, oneTimeKey: nobody, madeOneTime: nobody, receive: nobody, letters: nobody, pieces: nobody, readsLetters: () => false }, new NamingClient(network));
 }
 
 /** Where this page keeps what a wallet did on a network: the network's vault, and the wallet's address. The seeds of its links are in it. */
@@ -119,6 +103,7 @@ export function createSession(chain: Chain) {
   const solana = solanaWallets();
   /** The lists of whoever is here, on the network of a vault. */
   let listsOf: ((vault: string) => Store) | undefined;
+  let names: NamingClient | undefined;
   let credentialProver: CredentialProver | undefined;
   let keeper: Keeper | undefined, paying = false, looks: ReturnType<typeof setTimeout> | undefined;
   /** Since when each exit could be paid out. */
@@ -146,6 +131,7 @@ export function createSession(chain: Chain) {
     ++generation;
     clearTimeout(retry); clearTimeout(looks);
     retry = looks = undefined;
+    names?.close(); names = undefined;
     reading = ledger = listsOf = undefined;
     seen = ""; paying = false; payable.clear();
     batch(() => {
@@ -177,7 +163,10 @@ export function createSession(chain: Chain) {
     if (current !== generation) return false;
     const still = () => current === generation && me()?.address === of.address;
     const lists = listsOf = (vault: string) => local ? local.pageLists(placeOf(vault, of.address), still) : listsAt(placeOf(vault, of.address) + "beside/", key!, still);
-    ledger = core ? new Ledger(party(w, core, network, of, showing, keeper !== undefined, setHanded, lists(network.vault), still), names) : undefined;
+    names?.close();
+    names = core ? new NamingClient(network, { keeper: local, still, address: of.address,
+      prefix: placeOf(network.vault, of.address) + (local ? "" : "beside/") }) : undefined;
+    ledger = core && names ? new Ledger(party(w, core, network, of, showing, keeper !== undefined, setHanded, lists(network.vault), still), names) : undefined;
     batch(() => { setElsewhere(other); setMe(of); });
     // Whoever is here on a network with private notes may soon wait for a proof about one.
     if (keeper && network.notes) ahead(keeper.warmSpend);
@@ -187,11 +176,11 @@ export function createSession(chain: Chain) {
       const m = LISTS.exec(k);
       if (m?.[2] !== of.address) continue;
       const name = k.slice(m[0].length);
-      if (["activity", "letters", "link", "names", "people", "way-out"].includes(name)) await local.pageLists(m[0], still).get(name);
+      if (["activity", "letters", "link", "names", "way-out"].includes(name)) await local.pageLists(m[0], still).get(name);
     }
-    // The names that this user saved are read before anybody is looked up.
+    // Every lookup opens the current sealed book. Migrate old storage even if nobody searches.
     if (!still()) return false;
-    if (ledger && network.oneTime) void ledger.people().catch(e => { if (still()) setTrouble(said(e)); });
+    await names?.migrate().catch(e => { if (still()) setTrouble(said(e)); });
     await refresh();
     return still();
   }
@@ -353,14 +342,13 @@ export function createSession(chain: Chain) {
     return ledger ?? reader(await checker(), network);
   }
 
-  /** Who has a name, with what the user saved them as if somebody else has it now. It takes no wallet. */
-  async function find(name: string): Promise<(Found & { savedAs: string | null }) | null | undefined> {
-    const found = await (await any()).find(name);
-    if (!found) return found;
-    return { ...found, savedAs: found.warning ? (await names.pins()).pins.find(p => p.name === found.name)?.petname ?? null : null };
+  /** Never start an unpinned guest lookup while a wallet is opening. */
+  function directory(): NamingClient {
+    const network = chain.network();
+    if (!network || (opening() && !me())) throw new Error("Wait for the network and wallet to open.");
+    if (waits() || elsewhere()) throw new Error("Open the wallet on this network to check saved contacts.");
+    return names ??= new NamingClient(network);
   }
-  /** What the node was asked for the last look-up, and how many names there are. */
-  const looked = (): { looks: Look[]; names: number } => ({ looks: names.looks, names: names.names });
 
   /** The studio's pieces, with what this wallet has of its own. */
   const pieces = async (studio: Pieces): Promise<Held[]> => (await any()).pieces(studio, ledger !== undefined);
@@ -402,7 +390,12 @@ export function createSession(chain: Chain) {
   };
 
   return {
-    find, looked, pieces, mint, handOn, people: () => mine().people(), save: (petname: string, again = false) => mine().save(petname, again), forget: (petname: string) => mine().forget(petname),
+    pieces, mint, handOn,
+    find: (text: string) => directory().person(text),
+    resolve: (text: string) => directory().resolve(text),
+    people: async () => directory().contacts({ kind: "contacts" }),
+    save: (label: string, { name, owner, changes }: Person) => directory().contacts({ kind: "save", label, reviewed: { name, owner, changes } }),
+    forget: (owner: string) => directory().contacts({ kind: "remove", owner }),
     passkeys, waits, ofPasskey: async () => await keeper?.ofPasskey() !== undefined,
     credentials, asset, crossing, payment, payIn, me, view, trouble, elsewhere, showing, opening, connect, resume, start, solana, refresh, moved, act, actEntry, ledger: mine,
     /** Whether an exit that Solana can pay has waited longer than the network takes to pay it out. */

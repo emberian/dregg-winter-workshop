@@ -52,6 +52,9 @@ export type Keeper = {
   credentials(): Promise<Credential[]>;
   /** What the newest of them would show a venue. Nothing is proved. */
   preview(request: { policy: Policy; act: Act }): Promise<Review>;
+  /** A request for the wallet's isolated directory. No raw WASM calls or key export. */
+  naming(request: unknown): Promise<unknown>;
+  closeNaming(scope: string): void;
   /** Encrypted history of this account, held under a worker-owned key. */
   pageLists(prefix: string, still: () => boolean): Store;
   /** Take the wallet and all it stored out of this browser. What the page noted is the page's to remove. */
@@ -202,6 +205,8 @@ export function installEmbedded(options: { wasm: BufferSource | string | URL | (
     backup: () => call("backup"),
     credentials: () => call("credentials"),
     preview: request => call("preview", [request]),
+    naming: request => call("naming", [request]),
+    closeNaming: scope => { void made?.then(r => r.call("naming", [{ scope, request: null }])).catch(() => {}); },
     pageLists: (prefix, still) => ({
       get: name => call("historyRead", [prefix, { name }]),
       set: (name, value) => still() ? call("historyWrite", [prefix, { name, value }]) : Promise.resolve(),

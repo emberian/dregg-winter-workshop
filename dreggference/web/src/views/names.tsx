@@ -5,8 +5,11 @@ import type { Letter } from "../../wallet-ext/src/ledger";
 import type { Chain } from "../chain";
 import { base58, count, said, size } from "../format";
 import { directory, objectHref } from "../objects";
+import { ShadowError } from "../lib/naming_client";
+import type { Lookup } from "../lib/naming_book";
+import { parseNameLocator } from "../lib/zooko_resolver";
 import type { Session } from "../session";
-import { Copy, type Doing, type Fact, Facts, Field, Go, Panel, bad, doing, good } from "../ui";
+import { Copy, type Doing, type Fact, Facts, Field, Go, Panel, Tabs, bad, doing, good } from "../ui";
 
 // Refresh the contact list when a name is saved, even if the wallet address is unchanged.
 const [contactRevision, bumpContacts] = createSignal(0);
@@ -15,17 +18,19 @@ const [contactRevision, bumpContacts] = createSignal(0);
 export type Somebody = NonNullable<Awaited<ReturnType<Session["find"]>>>;
 export function Who(p: { session: Session; of: Somebody; changed: () => void; destination?: "solana" | "payment" | "directory" }) {
   const [petname, setPetname] = createSignal("");
-  const save = doing(async () => { await p.session.save(petname().trim() || p.of.name); bumpContacts(n => n + 1); p.changed(); });
-  const sure = doing(async () => { const was = p.of.savedAs; if (was) { await p.session.save(was, true); bumpContacts(n => n + 1); } p.changed(); });
+  const save = doing(async () => { await p.session.save(petname().trim() || p.of.name, p.of); setPetname(""); bumpContacts(n => n + 1); p.changed(); });
   const addresses = (): Fact[] => {
     const facts: Fact[] = [], { account, solana } = p.of;
-    if (p.destination !== "solana") facts.push(["Solana²", account ? <Copy text={base58(account)} what="the Solana² account" /> : "No account"]);
-    if (p.destination === "solana" || p.destination === "directory")
+    if (p.of.via === "EdgeName") facts.push(["Found by", "Self-chosen label. Check the public handle."]);
+    if (p.of.via === "LocalPetname") facts.push(["Found by", "Private contact name"]);
+    if (p.of.slot === "pay") facts.push(["/pay", p.of.payment ? "Payment address verified" : "No payment address"]);
+    if (!p.of.slot && p.destination !== "solana") facts.push(["Solana²", account ? <Copy text={base58(account)} what="the Solana² account" /> : "No account"]);
+    if (p.of.slot !== "pay" && (p.destination === "solana" || p.destination === "directory"))
       facts.push(["Solana", solana ? <Copy text={base58(solana)} what="the Solana address" /> : "No address"]);
     return facts;
   };
   return <div class="somebody">
-    <p><strong>@{p.of.name}</strong> <Show when={p.of.petname} fallback={<Show when={!p.of.warning}><span class="quiet">not saved</span></Show>}>{n => <span class="saved">Saved as {n()}</span>}</Show></p>
+    <p><strong>@{p.of.name}</strong> <Show when={p.of.saved} fallback={<span class="quiet">not saved</span>}><span class="saved">Saved contact</span></Show></p>
     <Facts of={addresses()} />
     <Show when={p.destination === "directory" && !p.of.warning && p.of.account}>
       {a => <p class="fine"><a href={"#/network/account/" + base58(a())}>View account history</a> (shares the account address with the node)</p>}
@@ -34,10 +39,8 @@ export function Who(p: { session: Session; of: Somebody; changed: () => void; de
       <p class="fine">Use <Copy text={"@" + p.of.name} what="the name" head={64} tail={0} /> in <a href="#/you/pay">Payments</a>.</p>
     </Show>
     <Switch>
-      <Match when={p.of.warning}>{w => <><p class="banner" role="alert">{w()}</p>
-        <Show when={p.of.savedAs}><p class="fine">Ask them, in a way you trust, whether they changed it. If they did, save the new owner.</p><Go of={sure} name="Save the new owner" quiet /></Show></>}</Match>
-      <Match when={!p.of.petname && !p.session.me()}><p class="fine">Anybody can take any free name. Check with them that this one is theirs.</p></Match>
-      <Match when={!p.of.petname}><p class="fine">Anybody can take any free name. Check with them that this one is theirs. If you save them, this page warns you when the name changes hands.</p>
+      <Match when={!p.of.saved && !p.session.me()}><p class="fine">Anybody can take any free name. Check with them that this one is theirs.</p></Match>
+      <Match when={!p.of.saved}><p class="fine">Anybody can take any free name. Check with them that this one is theirs. Save a private name to check their identity on future lookups. Use ~ before it to find them.</p>
         <div class="form" onKeyDown={e => { if (e.key === "Enter" && e.target instanceof HTMLInputElement) { e.preventDefault(); void save.start(); } }}><Field name="Save as" value={petname()} set={setPetname} placeholder={p.of.name} /><Go of={save} name="Save" quiet /></div></Match>
     </Switch>
   </div>;
@@ -46,7 +49,12 @@ export function Who(p: { session: Session; of: Somebody; changed: () => void; de
 /** Take a name, or see the one there is. */
 export function YourName(p: { chain: Chain; session: Session }) {
   const { session } = p, [name, setName] = createSignal(""), names = () => session.view()?.names ?? [];
-  const go = doing(async () => { await session.act(x => x.takeName(name())); setName(""); return "It is yours."; });
+  const go = doing(async () => {
+    const input = name().trim(), locator = parseNameLocator(input.startsWith("@") ? input : "@" + input);
+    if (locator.kind !== "GlobalHandle") throw new Error("Choose a public handle to register.");
+    await session.act(x => x.takeName(locator.handle));
+    setName(""); return "It is yours.";
+  });
   return <Panel title={names().length ? "Your name" : "Take a name"} note="Let people pay you by name instead of copying your address.">
     <Show when={names().length}><ul class="rows"><For each={names()}>{n => <li><strong>@{n}</strong><div><small>Pays into this account</small></div></li>}</For></ul></Show>
     <form class="form" onSubmit={e => { e.preventDefault(); void go.start(); }}>
@@ -70,8 +78,8 @@ export function People(p: { session: Session; pick: (name: string) => void; pay?
     <Match when={p.pay}><p class="empty">{people.loading ? "Loading contacts…" : "Look up a name to save your first contact."}</p></Match>
   </Switch>}><div><Show when={!p.pay}><h3>Saved people</h3></Show><ul class="rows">
     <For each={list()}>{x => {
-      const drop = doing(async () => { mutate(await p.session.forget(x.petname)); });
-      return <li><strong>{x.petname}</strong><div><small>@{x.name}</small></div><div class="actions"><button type="button" onClick={() => p.pick(x.name ?? "")}>{p.pay ?? "Pay"}</button><Go of={drop} name="Remove" quiet /></div></li>;
+      const drop = doing(async () => { mutate(await p.session.forget(x.owner)); bumpContacts(n => n + 1); });
+      return <li><strong>{x.name ? "@" + x.name : "No handle"}</strong><div class="actions"><button type="button" disabled={!x.name} onClick={() => p.pick(x.name ?? "")}>{p.pay ?? "Pay"}</button><Go of={drop} name="Remove" quiet /></div></li>;
     }}</For></ul></div></Show>;
 }
 
@@ -84,13 +92,28 @@ export function Waits(p: { session: Session; of: Letter }) {
 /** What `@name` stands for, or an address as it was typed. */
 export function addressed(session: Session, want: "payment" | "solana") {
   const [text, write] = createSignal(""), [found, setFound] = createSignal<Somebody>();
-  const named = () => text().trim().startsWith("@");
+  const named = () => {
+    const s = text().trim();
+    if (!s || (want === "payment" && /^[0-9a-f]{65,}$/i.test(s))) return false;
+    try { return parseNameLocator(s).kind !== "Direct"; } catch { return true; }
+  };
   const look = doing(async () => {
     const query = text(), result = await known(session, query);
     if (text() === query) setFound(result);
   });
   return {
     text, named, found, look, want,
+    async solanaAddress(): Promise<string> {
+      const query = text().trim(), shown = found();
+      if (named()) {
+        if (!shown?.solana) throw new Error("Look up a Solana address first.");
+        return base58(shown.solana);
+      }
+      const direct = await session.resolve(query);
+      if (query !== text().trim() || direct.kind !== "Direct" || direct.hex.length !== 64)
+        throw new Error("Check the recipient. Use ~ to look up a saved contact.");
+      return base58(direct.hex);
+    },
     write: (v: string) => { write(v); setFound(undefined); look.clear(); },
     /** The address in hex, once a name was looked up and nothing is wrong with it. */
     at: (): string | undefined => { const f = found(); return named() && f && !f.warning ? f[want] ?? undefined : undefined; },
@@ -100,7 +123,7 @@ export type Addressed = ReturnType<typeof addressed>;
 /** Whoever has the name that was typed, or why there is nobody. */
 async function known(session: Session, text: string): Promise<Somebody> {
   const f = await session.find(text);
-  if (!f) throw new Error(f === null ? `Nobody has the name ${text.trim()}.` : "Nobody has taken a name on this network yet.");
+  if (!f) throw new Error(f === null ? "Nobody has that name." : "Nobody has taken a name on this network yet.");
   return f;
 }
 /** A field for an address or a name. A name is looked up and shown before anything goes to it. */
@@ -110,7 +133,7 @@ export function To(p: { session: Session; of: Addressed; name: string; placehold
 }
 
 /** What the node was asked for the last look-up. Nothing in it is of the name. */
-function Seen(p: { of: ReturnType<Session["looked"]> }) {
+function Seen(p: { of: Extract<Lookup, { kind: "Lookup" }> }) {
   const alone = () => p.of.looks.some(l => l.what === "GET /names/whole");
   return <div class="answer"><h3>Lookup requests</h3>
     <p class="fine">{alone() ? `Your browser searched all ${count(p.of.names)} ${p.of.names === 1 ? "name" : "names"} locally.`
@@ -129,38 +152,80 @@ export function Names(p: { chain: Chain; session: Session; at?: string }) {
     <p class="crumbs"><a href="#/apps">Apps</a><Show when={account()}>{t => <a href={objectHref(t())}>Directory account</a>}</Show></p>
     <h1>Names</h1>
     <Show when={p.chain.runs().names} fallback={<p class="empty" role="status">Names are unavailable on {p.chain.network()?.name}. <a href="#/network/node">Choose another node</a></p>}>
-      <Show when={JSON.stringify([p.at, p.chain.network()?.vault, p.session.me()?.address])} keyed>
+      <Show when={!p.session.opening() && JSON.stringify([p.at, p.chain.network()?.vault, p.session.me()?.address])} keyed>
         {_identity => <NameDirectory chain={p.chain} session={p.session} initial={p.at ?? ""} />}
       </Show>
     </Show>
   </>;
 }
 
-// A public @name search can arrive by URL. Local lookups and saved contacts never write it.
+const modes = [["handle", "@handle"], ["slot", "@owner/slot"], ["secret", "secret:"], ["web", "Web identity"]] as const;
+type Mode = typeof modes[number][0];
+const hints = {
+  handle: ["@alice", "Enter a handle, a saved name with ~, or a hex or base58 address."],
+  slot: ["@alice/pay", "Look up /pay or /sol. Preview /custody, /evm, /agent, /guard or a longer path."],
+  secret: ["secret:…/label", "Use a 64-digit hex secret. This checks the format locally and clears the field."],
+  web: ["github:alice", "Preview a recipient before they join. You can also enter @alice.bsky.social or web:site/handle."],
+} as const;
+
+function Answer(p: { result: Lookup; session: Session; again: () => void; handle: string }) {
+  const result = p.result;
+  switch (result.kind) {
+    case "WebAttested": return <p>Pre-onboarding preview for <strong>{result.handle}</strong> on <strong>{result.origin}</strong>. Ownership is unverified. No payment or invitation was sent.</p>;
+    case "ScopedSecret": return <p>Rendezvous format accepted ({result.depth} path segments). Secret lookup is unavailable on this directory. Nothing was sent.</p>;
+    case "ScopedPublic": return <p>Capability preview for <strong>@{result.owner}/{result.path.join("/")}</strong>. This directory has no verified route for this path.</p>;
+    case "Direct": return <><p>Direct address. No directory identity was checked.</p><Copy text={result.hex} what="the address in hex" /></>;
+    case "PhishingShadowRefusal": return <p class="banner" role="alert">{new ShadowError(result).message}</p>;
+    case "Lookup": return <><Switch>
+      <Match when={result.of}>{w => <Who session={p.session} of={w()} destination="directory" changed={p.again} />}</Match>
+      <Match when={result.of === null}><p>Nobody has <strong>@{p.handle}</strong> on this network.</p></Match>
+      <Match when={true}><p>The node reports no registered names on this network.</p></Match>
+    </Switch><Seen of={result} /></>;
+  }
+}
+
+// Only a public @handle can arrive by URL. Private labels and secrets never go into links.
 function NameDirectory(p: { chain: Chain; session: Session; initial: string }) {
-  const { session } = p, [text, setText] = createSignal(""), [found, setFound] = createSignal<{ of: Somebody | null | undefined; name: string; how: ReturnType<Session["looked"]> }>();
+  const { session } = p, [mode, setMode] = createSignal<Mode>("handle");
+  const [text, setText] = createSignal(""), [found, setFound] = createSignal<{ result: Lookup; handle: string }>();
+  let revision = 0;
+  const edit = (v: string) => { ++revision; setText(v); setFound(undefined); go.clear(); };
   const go: Doing = doing(async () => {
-    const query = text(), name = query.trim().replace(/^@/, "").toLowerCase();
+    const query = text(), current = revision;
     setFound(undefined);
-    const of = await session.find(query);
-    if (text() === query) setFound({ of, name, how: session.looked() });
+    if (mode() === "secret") setText("");
+    const loc = parseNameLocator(query);
+    const tab = loc.kind === "WebAttested" ? "web" : loc.kind === "ScopedPublic" ? "slot" : loc.kind === "ScopedSecret" ? "secret" : "handle";
+    if (mode() !== tab) throw new Error("Use the " + modes.find(([key]) => key === tab)![1] + " tab for this address.");
+    const result = await session.resolve(query).catch(error => {
+      if (current === revision) throw error;
+    });
+    if (!result || current !== revision) return;
+    const handle = loc.kind === "ScopedPublic" ? loc.owner : loc.kind === "GlobalHandle" ? loc.handle : query.trim().toLowerCase();
+    if (loc.kind === "LocalPetname" && result.kind === "Lookup" && result.of) setText("");
+    setFound({ result, handle: result.kind === "Lookup" && result.of === null ? handle : "" });
   });
-  const pick = (name: string) => { setText("@" + name); void go.start(); };
-  onMount(() => { if (p.initial) pick(p.initial); });
+  const pick = (name: string) => { setMode("handle"); edit("@" + name); void go.start(); };
+  onMount(() => { if (/^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/i.test(p.initial)) pick(p.initial); });
   return <div class="columns">
-      <Panel title="Look somebody up" note="Find a Solana² account or Solana address. The node sees when you search. Your browser hides the name.">
-        <form class="form" onSubmit={e => { e.preventDefault(); void go.start(); }}><Field name="Name" value={text()} set={v => { setText(v); setFound(undefined); go.clear(); }} placeholder="@alice" /><Go of={go} name="Look it up" busy="Checking it against the ledger…" /></form>
-        <Show when={found()}>{f => <><div class="found" aria-live="polite"><Switch>
-          <Match when={f().of}>{w => <Who session={session} of={w()} destination="directory" changed={() => void go.start()} />}</Match>
-          <Match when={f().of === null}><p>Nobody has <strong>@{f().name}</strong> on this network.</p></Match>
-          <Match when={true}><p>The node reports no registered names on this network.</p></Match></Switch></div><Seen of={f().how} /></>}</Show>
+      <Panel title="Look somebody up" note="Directory lookups hide the name from the node. The node can see when you search.">
+        <Tabs name="Name format" of={modes} value={mode()} set={v => { setMode(v); edit(""); }} />
+        <form class="form" onSubmit={e => { e.preventDefault(); void go.start(); }}>
+          <Show when={mode() === "secret"} fallback={<Field name="Name" value={text()} set={edit} placeholder={hints[mode()][0]} help={hints[mode()][1]} />}>
+            <label class="field"><span>Secret rendezvous</span><span class="box"><input type="password" autocomplete="off" spellcheck={false} placeholder={hints.secret[0]} value={text()} onInput={e => edit(e.currentTarget.value)} /></span><small>{hints.secret[1]}</small></label>
+          </Show>
+          <Go of={go} name={mode() === "web" ? "Preview recipient" : mode() === "secret" ? "Check format" : "Look it up"} busy="Checking…" />
+        </form>
+        <Show when={found()} keyed>{f => <div class="found" aria-live="polite">
+          <Answer result={f.result} handle={f.handle} session={session} again={() => { if (f.result.kind === "Lookup" && f.result.of) pick(f.result.of.name); }} />
+        </div>}</Show>
       </Panel>
       <div class="stack">
         <Show when={session.view()?.letters.length}><Panel title="Payments to your names">
           <ul class="rows"><For each={session.view()?.letters}>{letter => <Waits session={session} of={letter} />}</For></ul>
         </Panel></Show>
         <Show when={good(session.view()?.account)} fallback={<Panel title="Take a name"><p class="empty">Register a name for your account so people can pay you by name. Anyone who guesses it can find your Solana² account and Solana address.</p><a href="#/you">Open your account</a></Panel>}><YourName chain={p.chain} session={session} /></Show>
-        <Show when={session.me()}><Panel title="People you saved" note="This browser stores your contacts and warns you if a name changes hands."><People session={session} pick={pick} pay="Look up" /></Panel></Show>
+        <Show when={session.me()}><Panel title="People you saved" note="Your private names stay encrypted in this browser. Only public handles appear here."><People session={session} pick={pick} pay="Look up" /></Panel></Show>
       </div>
     </div>;
 }

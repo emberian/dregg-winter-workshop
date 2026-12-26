@@ -164,11 +164,11 @@ export class Ledger {
   /** What this instance is at. An entry of an earlier one that still says so was cut short. */
   readonly #working = new Set<string>();
   #writes: Promise<unknown> = Promise.resolve();
-  readonly #names: Names;
+  readonly #names: Names | Pick<Names, "find" | "seal">;
   #named: Promise<boolean> | undefined;
   /** The lists while something is under way: what became of it is noted also when the wallet is locked meanwhile. */
   #held: Store | undefined;
-  constructor(wallet: Party, names: Names) { this.wallet = wallet; this.#names = names; }
+  constructor(wallet: Party, names: Names | Pick<Names, "find" | "seal">) { this.wallet = wallet; this.#names = names; }
   get #lists(): Store { return this.#held ?? this.wallet.lists(); }
 
   async #sides(): Promise<{ n: Network; node: Node; solana: Solana }> {
@@ -1271,20 +1271,25 @@ export class Ledger {
   async find(name: string): Promise<Found | null | undefined> {
     const { n, node } = await this.#sides(), found = await this.#names.find(named(name), this.wallet.core, node, n);
     // What the user has seen of a name they saved is kept: an older state of it is not taken later.
-    if (found?.petname) await this.#keep(this.#names.pins());
+    if (found?.petname && "pins" in this.#names) await this.#keep(this.#names.pins());
     return found;
   }
 
+  // Only the standalone wallet manages the book here. The embedded wallet owns it in its naming worker.
+  get #book(): Names {
+    if (!("open" in this.#names)) throw new Error("Use the wallet’s contact list.");
+    return this.#names;
+  }
   async #keep(b: Promise<{ pins: Pin[]; book: Book }>): Promise<Pin[]> {
     const { pins, book } = await b;
     await this.#lists.set("people", book);
     return pins;
   }
   /** The people the user saved. This reads the book, and is called before any other look into it. */
-  async people(): Promise<Pin[]> { return (await this.#names.open(await this.#lists.get("people") as Book | undefined)).pins; }
+  async people(): Promise<Pin[]> { return (await this.#book.open(await this.#lists.get("people") as Book | undefined)).pins; }
   /** Save whoever was found last under what the user calls them. */
-  save(petname: string, again = false): Promise<Pin[]> { return this.#keep(this.#names.pin(petname, again)); }
-  forget(petname: string): Promise<Pin[]> { return this.#keep(this.#names.unpin(petname)); }
+  save(petname: string, again = false): Promise<Pin[]> { return this.#keep(this.#book.pin(petname, again)); }
+  forget(petname: string): Promise<Pin[]> { return this.#keep(this.#book.unpin(petname)); }
 
   /** Take a name for the wallet's account. */
   takeName(text: string): Promise<Entry> {

@@ -270,8 +270,8 @@ function Send(p: { session: Session; hand: Hand }) {
   const go = doing(async () => {
     const n = units(amount(), 9);
     if (!n) throw new Error("Enter an amount of SOL above zero.");
-    if (to.named() && !to.at()) throw new Error("Look the name up first.");
-    return p.session.act(x => x.exit(to.named() ? base58(to.at()!) : to.text().trim(), n));
+    const target = await to.solanaAddress();
+    return p.session.act(x => x.exit(target, n));
   });
   return <><div class="form" onInput={go.clear}>
     <Sum name="You send" label="Amount" of="SOL" value={amount()} set={setAmount} most={p.hand.held(true)} has={p.hand.held(true) === undefined ? undefined : dial(p.hand.held(true)!, 9) + " SOL"} />

@@ -47,7 +47,10 @@ export function parseNameLocator(input: string): NameLocator {
     return { kind: "ScopedSecret", salt: salt.toLowerCase(), path: pathOf(path) };
   }
   if (s.startsWith("github:")) return web("github.com", s.slice(7));
-  if (s.startsWith("bsky:")) return web("bsky.network", s.slice(5));
+  if (s.startsWith("bsky:")) {
+    const account = s.slice(5);
+    return web("bsky.network", account.includes(".") ? account : account + ".bsky.social");
+  }
   if (s.startsWith("web:")) {
     const parts = s.slice(4).replace(/^https:\/\//i, "").split("/");
     if (parts.length !== 2) throw new Error("Use web:site/handle.");
@@ -72,10 +75,18 @@ export function parseNameLocator(input: string): NameLocator {
   return { kind: "LocalPetname", label: checkPetname(s), explicit: false };
 }
 
-// UTS #39 confusables.txt, ASCII sources (including m → rn). Additional folds follow
-// oblivious_naming::petname_confusable_skeleton. This comparison is for refusals only.
+// UTS #39 confusables.txt ASCII sources, https://www.unicode.org/Public/security/latest/confusables.txt.
+// Only the ASCII repertoire is covered by this table. Never use skeletons as lookup keys.
+export function uts39AsciiSkeleton(text: string): string {
+  return text.normalize("NFD").replace(/\p{Default_Ignorable_Code_Point}/gu, "")
+    .replace(/[I1|]/g, "l").replace(/0/g, "O").replace(/m/g, "rn")
+    .replace(/`/g, "'").replace(/"/g, "''").replace(/%/g, "°/₀").normalize("NFD");
+}
+
+// Apply the wallet's additional case, width, punctuation and cross-script
+// refusals as well (oblivious_naming::petname_confusable_skeleton).
 export function asciiSkeleton(text: string): string {
-  return text.normalize("NFKD").toLowerCase().replace(/[\p{M}\p{Default_Ignorable_Code_Point}]/gu, "")
+  return uts39AsciiSkeleton(text.normalize("NFKD").toLowerCase()).toLowerCase().replace(/[\p{M}\p{Default_Ignorable_Code_Point}]/gu, "")
     .replace(/[0оοø]/g, "o").replace(/[1l|іιӏ]/g, "i").replace(/[4аα]/g, "a").replace(/[3еε]/g, "e")
     .replace(/[рρ]/g, "p").replace(/[сϲ]/g, "c").replace(/[хχ]/g, "x").replace(/[уγ]/g, "y")
     .replace(/[кκ]/g, "k").replace(/м/g, "m").replace(/[тτ]/g, "t").replace(/ν/g, "v")
@@ -113,12 +124,13 @@ export function resolveZooko(text: string, pins: readonly Pin[], edges: readonly
   const local = pins.find(p => equal(p.petname, query));
   const matches = edges.filter(e => equal(e.label, query));
   const explicit = loc.kind === "LocalPetname" && loc.explicit;
+  // Explicit public lookups must check the actual directory owner. A cached
+  // edge cannot vouch for it or prevent a fresh check of a stale label.
+  if (loc.kind === "GlobalHandle") return { kind: "DirectoryName", name: loc.handle };
   if (!explicit) for (const e of matches) {
     const refusal = shadow(pins, "EdgeName", e.label, e.principal_pin);
     if (refusal) return refusal;
   }
-  // An explicit @handle must actually check that handle's owner, even if the spelling is pinned.
-  if (loc.kind === "GlobalHandle") return { kind: "DirectoryName", name: loc.handle };
   if (local) {
     if (!local.name) throw new Error("This contact has no directory handle.");
     return { kind: "LocalPetname", name: local.name, owner: local.owner };

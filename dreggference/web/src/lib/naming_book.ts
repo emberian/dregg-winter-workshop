@@ -9,7 +9,7 @@ type Saved = { book: Book; edges: EdgeName[] };
 export type StorageInput = { sealed: string | null; previous: string | null; legacy: string | null };
 export type Contact = Pick<Pin, "name" | "owner">;
 type Reviewed = Pick<Found, "name" | "owner" | "changes">;
-export type Person = Found & { saved: boolean; via: "LocalPetname" | "EdgeName" | "DirectoryName" };
+export type Person = Found & { saved: boolean; via: "LocalPetname" | "EdgeName" | "DirectoryName"; slot?: "pay" | "sol" };
 export type Lookup =
   | { kind: "Lookup"; of: Person | null | undefined; looks: Look[]; names: number }
   | PhishingShadowRefusal
@@ -78,19 +78,24 @@ export class NamingBook {
 
   async handle({ op, storage }: Request): Promise<Response> {
     const { desk, custody } = this;
-    if (op.kind === "seal") return { result: { kind: "sealed", envelope: await desk.seal(op.payment, op.seed) } };
+    if (op.kind === "seal") {
+      try { return { result: { kind: "sealed", envelope: await desk.seal(op.payment, op.seed) } }; }
+      catch { throw new Error("Could not seal the payment."); }
+    }
     if (Boolean(custody) !== Boolean(storage) || (!custody && op.kind !== "lookup")) throw new Error("Open your wallet first.");
     let saved: Saved | undefined, pins: Pin[];
     try {
       if (custody && storage) saved = await restore(custody, storage);
-      pins = saved ? (await desk.open(saved.book)).pins : (await desk.open(undefined)).pins;
+      pins = saved ? (await desk.open(saved.book)).pins : [];
     } catch { throw new Error(damaged); }
     const edges = saved?.edges ?? [];
     let dirty = !!storage && (storage.previous !== null || storage.legacy !== null);
     const finish = async (result: Response["result"]): Promise<Response> => {
       if (!custody || !dirty) return { result };
-      const { book } = await desk.pins();
-      return { result, write: await encryptBook(custody, { book, edges }) };
+      try {
+        const { book } = await desk.pins();
+        return { result, write: await encryptBook(custody, { book, edges }) };
+      } catch { throw new Error("Could not seal the contact list."); }
     };
     if (op.kind === "lookup") {
       this.last = undefined;
@@ -105,12 +110,15 @@ export class NamingBook {
       }
       const name = route.kind === "ScopedPublic" ? route.owner : route.name;
       let found: Awaited<ReturnType<Read>>;
-      try { found = await this.read(name); }
+      try {
+        if (!saved) await desk.open(undefined);
+        found = await this.read(name);
+      }
       catch { throw new Error("The directory lookup failed or disagrees with a saved contact. Check the network and contact."); }
       const via = route.kind === "ScopedPublic" ? "DirectoryName" : route.kind;
       const lookup = (of: Person | undefined | null) => finish({ kind: "Lookup", of, looks: desk.looks, names: desk.names });
       if (!found) {
-        if (via !== "DirectoryName" || pins.some(p => p.name === name)) return finish(refused("DirectoryName"));
+        if (via !== "DirectoryName" || pins.some(p => p.name === name)) throw new Error("The saved identity is missing from this directory.");
         return lookup(found);
       }
       const { owner, changes, account, solana, payment, edge_label } = found;
@@ -121,7 +129,8 @@ export class NamingBook {
       if (conflict) return finish(conflict);
       // Only a verified record can populate the cache. A v1 record carries no edge.
       const index = edges.findIndex(e => e.name === name), old = edges[index];
-      if (old && (old.principal_pin !== owner || BigInt(old.changes) > BigInt(changes) ||
+      if (old && (old.principal_pin !== owner || !/^\d{1,20}$/.test(old.changes) || !/^\d{1,20}$/.test(changes) ||
+          BigInt(old.changes) > BigInt(changes) ||
           (old.changes === changes && edge_label !== old.label))) return finish(refused("EdgeName"));
       if (route.kind === "EdgeName" && edge_label?.toLowerCase() !== old?.label.toLowerCase()) return finish(refused("EdgeName"));
       if (old && !edge_label) { edges.splice(index, 1); dirty = true; }
@@ -133,19 +142,25 @@ export class NamingBook {
       dirty ||= pinned;
       this.last = { name, owner, changes };
       const slot = route.kind === "ScopedPublic" ? route.slot : undefined;
-      return lookup({ name, owner, changes, via, account: slot ? null : account, payment: slot === "sol" ? null : payment,
+      return lookup({ name, owner, changes, via: pinned ? "LocalPetname" : via, ...(slot === "pay" || slot === "sol" ? { slot } : {}),
+        account: slot ? null : account, payment: slot === "sol" ? null : payment,
         solana: slot === "pay" ? null : solana, petname: null, warning: null, saved: pinned });
     }
     if (op.kind === "save") {
       const { reviewed } = op;
       if (!this.last || reviewed.name !== this.last.name || reviewed.owner !== this.last.owner || reviewed.changes !== this.last.changes)
         throw new Error("Look up the contact again before saving.");
+      this.last = undefined;
       const label = checkPetname(op.label);
       if (shadow(pins, "DirectoryName", label, reviewed.owner)) throw new Error("That looks like another saved contact.");
-      try { pins = (await desk.pin(label)).pins; }
+      try {
+        if (!saved) await desk.open(undefined);
+        pins = (await desk.pin(label)).pins;
+      }
       catch { throw new Error("This contact or a similar name is already saved."); }
       dirty = true;
     } else if (op.kind === "remove") {
+      this.last = undefined;
       const pin = pins.find(p => p.owner === op.owner);
       if (!pin) throw new Error("That contact has changed. Reload contacts.");
       try { pins = (await desk.unpin(pin.petname)).pins; }

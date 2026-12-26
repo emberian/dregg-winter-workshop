@@ -87,7 +87,14 @@ try {
   nowhere(eve, [name, other]);
   step("eve looked two names up, and the node was asked the same both times:\n" + there.map(r => "             " + r.join("  ")).join("\n"));
   await ben.go("apps/names"); await ask(ben, name); await ben.page.getByLabel("Save as").fill("Ana K"); await ben.press("Save");
-  await ben.shows(ben.page.getByText("Saved as Ana K"), "her in his book"); await ben.shot("1-saved-ana");
+  await ben.shows(ben.page.locator(".somebody .saved"), "her in his book");
+  await ben.page.reload();
+  await ben.page.locator('section[aria-label="Look somebody up"] input').first().fill("~Ana K");
+  await ben.press("Look it up");
+  await ben.shows(ben.page.locator(".somebody strong", { hasText: "@" + name }), "her private name resolves after reload");
+  assert.equal(await ben.page.getByText("Ana K", { exact: false }).count(), 0, "private labels stay in the worker");
+  assert.equal(await ben.page.evaluate(() => Object.values(localStorage).some(value => value.includes("Ana K"))), false);
+  await ben.shot("1-saved-ana");
 
   // --- A piece ---
   await ben.go("apps/studio"); await ben.press("Draw a piece"); await until("a picture", async () => await ben.page.locator(".kinds canvas").count() === 3);
