@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dreggference.Finality.EthStep
+import Jaune.Basic
 import PanZk.Zkvm.CycleBlocks
 
 /-!
@@ -56,6 +57,18 @@ def msgOf (x : List (BitVec 64)) : Word := wordOf (fun i => x.getD i 0) (at_ 16)
 /-- The aggregate claim of a step's published words. -/
 def Claimed (agg : Aggregate) (x : List (BitVec 64)) : Prop :=
   Claim agg (signerOf x) (bitsOfPub x) (msgOf x)
+
+/-- All three published fields of this entry describe this particular signed update. -/
+def Publishes (n : Network) (p : Update × Committee) (q : Entry) : Prop :=
+  p.2.root sha = signerOf q.pub ∧ p.1.bits = bitsOfPub q.pub ∧ p.1.signingRoot n = msgOf q.pub
+
+private theorem publishes_snoc {n : Network} {ps : List (Update × Committee)} {es : List Entry}
+    {p : Update × Committee} {q : Entry}
+    (h : Jaune.List.Forall₂ (Publishes n) ps es) (last : Publishes n p q) :
+    Jaune.List.Forall₂ (Publishes n) (ps ++ [p]) (es ++ [q]) := by
+  induction h with
+  | nil => exact .cons last .nil
+  | cons head _ ih => exact .cons head ih
 
 /-- `EthSlab.wordOf_congr` for two traces. -/
 theorem wordOf_congr2 {w v : Nat → BitVec 64} {g h : Grp} (e : ∀ i, i < 8 → w (g i) = v (h i)) :
@@ -133,7 +146,8 @@ theorem registered_step (agg : Aggregate) (n : Network) (dom : Word) (e0 : Nat)
     (hrel : PanZk.Zkvm.CycleLanes.Hashed.Relation hf (withBlocks (flatOf c.base) Ps)
       (slbcPorts c.base 34 34) [] s x t)
     (claim : Claimed agg x) :
-    ∃ u cm, Step agg n (store s) u cm (store t) := by
+    ∃ u cm, Step agg n (store s) u cm (store t) ∧
+      cm.root sha = signerOf x ∧ u.bits = bitsOfPub x ∧ u.signingRoot n = msgOf x := by
   obtain ⟨hmul, hrd, hcalls, hblk, hpub⟩ := stepBlocked_shape h
   have hports : slbcPorts c.base 34 34 =
       ⟨List.range 34, (List.range 34).map (58 + ·), (List.range 24).map (34 + ·), []⟩ := by
@@ -179,7 +193,12 @@ theorem registered_step (agg : Aggregate) (n : Network) (dom : Word) (e0 : Nat)
     rw [stateOf_window, ← hout]
     exact congrArg store <| List.map_congr_left fun j hj => fix (sOut + j) (by simp [sOut] at hj ⊢; omega)
   rw [hs, ht] at st
-  exact ⟨_, _, st⟩
+  -- The circuit transports any aggregate predicate. Checking equality to the published
+  -- bytes on the same trace identifies the message even when agg accepts many messages.
+  have msg := stepBlocked_sound (fun bytes _ _ => bytes = (msgOf x).toList)
+    n dom e0 hdom he0 h _ w hc (c := cm) (σ := σ) (hroot.trans hsig)
+    (congrArg Vector.toList hmsg.symm)
+  exact ⟨_, _, st, hroot, hbits.symm, Vector.toList_inj.1 msg.signed.2⟩
 
 /-! ## Applications from the bootstrap's store are a `Receipt` -/
 
@@ -198,15 +217,18 @@ theorem chain_of_executed (hdom : ∀ e, e0 ≤ e → n.domainAt e = dom) (he0 :
     (h : stepBlocked dom e0 = some c) (hPs : ∀ b ∈ c.base.blocks, ∃ P ∈ Ps, ∃ k s0, pblockOf k s0 b = some P)
     {s t : List (BitVec 64)} {es : List Entry} (exec : Executed (Registered c Ps hf) s es t)
     (claims : ∀ q ∈ es, Claimed agg q.pub) :
-    ∃ ps, ps.length = es.length ∧ Chain agg n (store s) ps (store t) := by
+    ∃ ps, ps.length = es.length ∧ Jaune.List.Forall₂ (Publishes n) ps es.reverse ∧
+      Chain agg n (store s) ps (store t) := by
   induction exec with
-  | nil => exact ⟨[], rfl, Chain.nil _⟩
+  | nil => exact ⟨[], rfl, .nil, Chain.nil _⟩
   | @push es' m t' x _ rel ih =>
-    obtain ⟨ps, len, ch⟩ := ih fun q hq => claims q (List.mem_cons_of_mem _ hq)
+    obtain ⟨ps, len, pub, ch⟩ := ih fun q hq => claims q (List.mem_cons_of_mem _ hq)
     have cx : Claimed agg x := claims ⟨x, t'⟩ List.mem_cons_self
-    obtain ⟨u, cm, st⟩ := registered_step agg n dom e0 hdom he0 h Ps hPs hf rel cx
-    refine ⟨ps ++ [(u, cm)], ?_, Chain.snoc ch st⟩
-    simp only [List.length_append, List.length_cons, List.length_nil, len]
+    obtain ⟨u, cm, st, fields⟩ := registered_step agg n dom e0 hdom he0 h Ps hPs hf rel cx
+    refine ⟨ps ++ [(u, cm)], ?_, ?_, Chain.snoc ch st⟩
+    · simp only [List.length_append, List.length_cons, List.length_nil, len]
+    · rw [List.reverse_cons]
+      exact publishes_snoc pub fields
 
 /-- **A bootstrap trace and applications from its store, each with its claim, are a receipt**
 from the bootstrap's public root. Who discharges `br`, `bi`: the bootstrap proof
@@ -218,10 +240,10 @@ theorem receipt_of_executed (hdom : ∀ e, e0 ≤ e → n.domainAt e = dom) (he0
     {s t : List (BitVec 64)} (hs0 : s = (List.range 34).map fun j => wb (sOut + j))
     {es : List Entry} (exec : Executed (Registered c Ps hf) s es t)
     (claims : ∀ q ∈ es, Claimed agg q.pub) :
-    ∃ ps, ps.length = es.length ∧
+    ∃ ps, ps.length = es.length ∧ Jaune.List.Forall₂ (Publishes n) ps es.reverse ∧
       Receipt agg n (wordOf wb rootG) (bootstrapOf wb) ps (store t) := by
-  obtain ⟨ps, len, ch⟩ := chain_of_executed hdom he0 h hPs exec claims
-  refine ⟨ps, len, store s, ?_, ch⟩
+  obtain ⟨ps, len, pub, ch⟩ := chain_of_executed hdom he0 h hPs exec claims
+  refine ⟨ps, len, pub, store s, ?_, ch⟩
   rw [hs0, ← stateOf_window]
   exact boot_sound wb br bi
 
@@ -266,10 +288,12 @@ theorem decided {agg : Aggregate} {n : Network} {dom : Word} {e0 : Nat}
         (s = s0 ∧ es = want) ∨ Clash H (L s) (L s0) es want ∨ (s ≠ s0 ∧ L s = L s0)) ∨
       Failure e (Registered c Ps hf) (fun _ _ _ _ => False) L H G k play κ count coins) ∧
     (Executed (Registered c Ps hf) s0 want f.state → ∃ ps, ps.length = want.length ∧
+      Jaune.List.Forall₂ (Publishes n) ps want.reverse ∧
       Receipt agg n (wordOf wb rootG) (bootstrapOf wb) ps (store f.state)) :=
   ⟨checked_request res ok s0 want len pinned,
     fun exec => receipt_of_executed hdom he0 h hPs br bi hs0 exec claims⟩
 
+#assert_std_axioms publishes_snoc wordOf_congr2 getD_window stateOf_congr shaBase_gt
 #assert_std_axioms stateOf_window stepBlocked_shape registered_step chain_of_executed
   receipt_of_executed decided
 

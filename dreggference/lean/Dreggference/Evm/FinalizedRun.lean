@@ -92,6 +92,7 @@ theorem finalized_run {agg : Aggregate} {n : Network} {b : Beacon} (hon : Honest
     (Executed (Registered c Ps hf) l0 want f'.state →
       ∃ ps : List (Dreggference.Finality.EthereumChain.Update × Dreggference.Finality.Ssz.Committee),
         ps.length = want.length ∧
+        Jaune.List.Forall₂ (Dreggference.Finality.EthCycle.Publishes n) ps want.reverse ∧
         Dreggference.Finality.EthereumChain.Receipt agg n
           (Dreggference.Finality.EthSlab.wordOf wb Dreggference.Finality.EthStep.rootG)
           (Dreggference.Finality.EthStep.bootstrapOf wb) ps (store f'.state)) ∧
