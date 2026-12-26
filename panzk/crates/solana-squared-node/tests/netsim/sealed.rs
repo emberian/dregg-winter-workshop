@@ -6,7 +6,10 @@
 use panzk_zkvm::solana_squared::NATIVE;
 use panzk_zkvm::solana_squared::flow_curve::FlowSide;
 use panzk_zkvm::solana_squared::shielded_amm as amm;
+use panzk_zkvm::solana_squared::slot_encrypt::SingleUseTicketColumn;
+use solana_squared_node::anchor::{AnchorVote, SealWire, batch_seal};
 use solana_squared_node::book::{PublicItem, PublicPart, intent_of};
+use solana_squared_node::tickets;
 use solana_squared_node::wire::ShieldedRecordWire;
 
 use super::trader::{Trader, envelope, usd};
@@ -26,6 +29,26 @@ impl Sim {
         of(self) > before
     }
 
+    /// Every member signs these inputs, and `said` hears it. What shows them that a quorum did.
+    fn all_seal(&mut self, said: &Heard, seq: u64, p: &PublicPart) -> WireMsg {
+        said.take();
+        (0..4).for_each(|i| drop(self.seals(i, seq, p)));
+        // The proofs of the orders are checked beside, and the signature comes after.
+        self.until("every member has signed", 20_000, |s| (0..4).all(|i| s.audit.sealed.contains(&(i, seq))));
+        let votes = said.take();
+        let signers = votes.iter().filter_map(|m| {
+            let WireMsg::CastAnchorVote { seq: n, vote_wire_hex } = m else { return None };
+            match AnchorVote::from_bytes(&hex::decode(vote_wire_hex).unwrap()).unwrap() {
+                AnchorVote::Ed25519 { seat, voter_pk, sig } if *n == seq => Some((seat, (hex::encode(voter_pk), hex::encode(sig)))),
+                _ => None,
+            }
+        });
+        // Each seat once and in their order, whichever answered first.
+        let signers = signers.collect::<BTreeMap<_, _>>().into_iter().map(|(seat, (key, sig))| (seat, key, sig)).collect();
+        let named = batch_seal(&self.c.manifest.handoff().unwrap().instance, seq, &p.inputs()).unwrap();
+        WireMsg::AnchorSealed { seq, named_hex: hex::encode(named.to_bytes()), seal: SealWire::Ed25519 { signers } }
+    }
+
     /// What the last batch has for the owners of private notes.
     fn last_notes(&self) -> &[ShieldedRecordWire] {
         &self.sequencer().unwrap().head().unwrap().records.pool
@@ -42,6 +65,29 @@ impl Sim {
     pub(super) fn enclose(&self, v: &Value, plain: &[u8]) -> (u32, MempoolAction) {
         envelope(&self.c.manifest, v, plain)
     }
+}
+
+type Heard = std::rc::Rc<std::cell::RefCell<Vec<WireMsg>>>;
+
+/// What the members say from here on when they seal and open.
+fn hears(s: &mut Sim) -> Heard {
+    let said = Heard::default();
+    let to = said.clone();
+    s.cuts.push(Box::new(move |_, _, m| {
+        if matches!(m, WireMsg::CastAnchorVote { .. } | WireMsg::AnchorOpened { .. }) {
+            to.borrow_mut().push(m.clone());
+        }
+        false
+    }));
+    said
+}
+
+/// An order without what its keeper alone is given, as the members see it.
+fn bare(a: &MempoolAction) -> PublicItem {
+    let mut a = a.clone();
+    let MempoolAction::FlowCurveOrder { keeper_cap_hex, .. } = &mut a else { panic!("an order") };
+    *keeper_cap_hex = None;
+    PublicItem::from(a)
 }
 
 /// Two traders cross without anybody opening one order: a quorum seals the batch's inputs, each member gives its share of the sum that it made itself, and the keeper pays both in that batch with notes
@@ -98,14 +144,6 @@ fn orders_clear_by_their_sum_and_a_ticket_opens_once_across_a_restart() {
 
     // A sequencer that wants to read an order asks for its sum with nothing, or for another sum that it is in too. No member signs either.
     let ahead = s.sequencer().unwrap().head().unwrap().seq + 3;
-    let bare = |a: &MempoolAction| {
-        let MempoolAction::FlowCurveOrder { mut keeper_cap_hex, .. } = a.clone() else { panic!("an order") };
-        let _ = keeper_cap_hex.take();
-        let mut a = a.clone();
-        let MempoolAction::FlowCurveOrder { keeper_cap_hex, .. } = &mut a else { unreachable!() };
-        *keeper_cap_hex = None;
-        PublicItem::from(a)
-    };
     let (other, _) = buyer.offer(s.sequencer().unwrap(), FlowSide::Buy, SOL, 70);
     let of = |items: Vec<PublicItem>, flow_items: Vec<u32>| PublicPart { slot: 1, items, flow_items, ..PublicPart::default() };
     for i in members.clone() {
@@ -273,6 +311,114 @@ fn what_is_sealed_and_never_opened_is_told_to_its_owner() {
     let ids = [buyer.offer(s.sequencer().unwrap(), FlowSide::Buy, SOL, 80).0, seller.offer(s.sequencer().unwrap(), FlowSide::Sell, 200_000_000, 50).0].map(|a| s.submit(a));
     let told = ids.map(|id| s.told(id).unwrap());
     assert!(told.iter().any(|t| t["money"].is_string()), "{told:?}");
+}
+
+/// A member signs a batch's inputs and is never heard of again. Those that are left open the orders and the envelope at once: nothing waits for the one that is gone.
+#[test]
+fn a_member_that_is_silent_after_it_sealed_holds_up_nothing() {
+    let c = cluster((4, 1), |_| ());
+    let mut s = Sim::new(&c, 53, 0, None);
+    let [mut buyer, mut seller] = two_traders(&mut s);
+    let (buy, _) = buyer.offer(s.sequencer().unwrap(), FlowSide::Buy, SOL, 80);
+    let id = s.submit(buy);
+    assert_eq!(s.told(id).unwrap()["waits"], true);
+    let pay = serde_json::to_vec(&s.pay(&user(0), recipient(0xA1), SOL, 0)).unwrap();
+    let (_, sealed) = s.envelope(&pay);
+    let silent = PeerId::Committee(0);
+    s.cuts.push(Box::new(move |from, _, m| from == silent && !matches!(m, WireMsg::CastAnchorVote { .. })));
+    let (sell, _) = seller.offer(s.sequencer().unwrap(), FlowSide::Sell, 200_000_000, 50);
+    let ids = [s.submit(sell), s.submit(sealed)];
+    let (since, signed) = (s.now, s.audit.sealed.len());
+    let [sold, opened] = ids.map(|id| s.told(id).unwrap());
+    assert!(sold["money"].is_string() && opened["opened"] == true, "{sold} {opened}");
+    assert!(s.audit.sealed[signed..].iter().any(|x| x.0 == 0), "it signed");
+    assert!(!s.alerts.iter().any(|a| a.1 == "inputs_not_opened"));
+    assert!(s.now - since < 10_000, "{} ms", s.now - since);
+}
+
+/// A sequencer and a member that lies want to read an envelope and then have it sealed again beside a trade of their own. They show a quorum's seal to one honest member alone. The others have not
+/// heard that anything was opened and sign the next inputs, so what the two gave must open nothing.
+#[test]
+fn an_envelope_is_read_by_nobody_while_a_quorum_can_still_seal_it_again() {
+    let c = cluster((4, 1), |_| ());
+    let mut s = Sim::new(&c, 59, 0, None);
+    s.until("a first batch", 30_000, |s| s.open().is_some());
+    let id = s.ask(SEQ, RpcRequest::GetTicket);
+    let v = s.told(id).unwrap();
+    let pay = serde_json::to_vec(&s.pay(&user(0), recipient(0xA1), SOL, 0)).unwrap();
+    let (ticket, sealed) = s.enclose(&v, &pay);
+    let inputs = |items: Vec<PublicItem>| PublicPart { slot: 1, items, open_tickets: vec![ticket.into()], ..PublicPart::default() };
+    let first = inputs(vec![sealed.clone().into()]);
+    let ahead = s.sequencer().unwrap().head().unwrap().seq + 3;
+
+    let said = hears(&mut s);
+    let sealed_by_all = s.all_seal(&said, ahead, &first);
+    // The honest member is the first, and the last one lies.
+    for i in [0, 3] {
+        s.feed(PeerId::Committee(i), NodeIn::Net { from: SEQ, msg: sealed_by_all.clone() });
+    }
+    let gave: Vec<_> = said.take().iter().filter_map(|m| if let WireMsg::AnchorOpened { tickets_hex: Some(t), .. } = m { tickets::decode_releases(&hex::decode(t).unwrap()) } else { None }).flatten().collect();
+    assert_eq!(gave.len(), 2);
+
+    // Two honest members sign it again beside something else, and with the one that lies they are a quorum.
+    let again = inputs(vec![s.pay(&user(1), recipient(0xA2), SOL, 0).into(), sealed.clone().into()]);
+    assert!(!s.seals(0, ahead + 1, &again) && s.seals(1, ahead + 1, &again) && s.seals(2, ahead + 1, &again));
+
+    let columns = v["columns"].as_array().unwrap().iter().map(|k| {
+        let raw = |x: &Value| hex::decode(x.as_str().unwrap()).unwrap();
+        SingleUseTicketColumn { member: k["member"].as_u64().unwrap() as usize, slab_id: tickets::SLAB, ticket_j: ticket, u_bytes: raw(&k["key"]), path: raw(&k["path"]).as_chunks::<32>().0.to_vec() }
+    });
+    let by = tickets::Opening { columns: columns.collect(), releases: gave };
+    let t = tickets::Tickets::of(&c.manifest).unwrap().unwrap();
+    let e = solana_squared_node::book::envelope_of(&sealed).unwrap();
+    assert!(t.open(&e, &by).is_err(), "it was read, and a quorum still seals it");
+}
+
+/// A sequencer wants to read one order. It has two sums sealed before it asks for either to be opened, and the second has that order more. No member gives a share of both: their difference is the order.
+#[test]
+fn of_two_sealed_sums_with_one_order_in_both_only_one_is_opened() {
+    let c = cluster((4, 1), |_| ());
+    let mut s = Sim::new(&c, 61, 0, None);
+    let [mut buyer, mut seller] = two_traders(&mut s);
+    let (buy, _) = buyer.offer(s.sequencer().unwrap(), FlowSide::Buy, SOL, 80);
+    let (sell, _) = seller.offer(s.sequencer().unwrap(), FlowSide::Sell, 200_000_000, 50);
+    let (one, _) = buyer.offer(s.sequencer().unwrap(), FlowSide::Buy, SOL, 70);
+    let sum = |of: &[&MempoolAction]| PublicPart { slot: 1, items: of.iter().map(|a| bare(a)).collect(), flow_items: (0..of.len() as u32).collect(), ..PublicPart::default() };
+    let ahead = s.sequencer().unwrap().head().unwrap().seq + 3;
+    let said = hears(&mut s);
+    let fewer = s.all_seal(&said, ahead, &sum(&[&buy, &sell]));
+    let more = s.all_seal(&said, ahead + 1, &sum(&[&buy, &sell, &one]));
+    let mut gave = |msg: &WireMsg| {
+        (0..4).for_each(|i| s.feed(PeerId::Committee(i), NodeIn::Net { from: SEQ, msg: msg.clone() }));
+        s.run(2_000);
+        said.take().iter().filter(|m| matches!(m, WireMsg::AnchorOpened { flow_share_hex: Some(_), .. })).count()
+    };
+    assert_eq!((gave(&more), gave(&fewer)), (4, 0));
+    // Whoever asks again for what it was given has it again.
+    assert_eq!(gave(&more), 4);
+}
+
+/// One member signs nothing, since the batch leaves out a payment that it alone was given, and one that signed never gives its share. The one that did not sign gives its own, and the orders are paid.
+#[test]
+fn a_member_that_did_not_sign_opens_what_a_quorum_sealed() {
+    let c = cluster((4, 1), |_| ());
+    let mut s = Sim::new(&c, 67, 0, None);
+    let [mut buyer, mut seller] = two_traders(&mut s);
+    let (buy, _) = buyer.offer(s.sequencer().unwrap(), FlowSide::Buy, SOL, 80);
+    let id = s.submit(buy);
+    assert_eq!(s.told(id).unwrap()["waits"], true);
+    s.step_on(1);
+    s.cuts.push(Box::new(|_, _, m| matches!(m, WireMsg::InclusionList { .. })));
+    s.cuts.push(Box::new(|from, _, m| from == PeerId::Committee(0) && matches!(m, WireMsg::AnchorOpened { .. })));
+    let n = s.list(2, 2);
+    s.run(1_000);
+    assert_eq!(s.step_on(1), n - 1);
+    let (sell, _) = seller.offer(s.sequencer().unwrap(), FlowSide::Sell, 200_000_000, 50);
+    let id = s.submit(sell);
+    let sold = s.told(id).unwrap();
+    assert!(sold["money"].is_string(), "{sold}");
+    assert!(!s.audit.sealed.contains(&(2, n)), "it signed");
+    assert!(s.audit.shares.contains(&(2, n)), "{:?}", s.audit.shares);
 }
 
 /// The sequencer starts again and has lost the members' keys of a ticket, and one member is away. The envelope is not sealed before that member's key is there, so its ticket is not lost.

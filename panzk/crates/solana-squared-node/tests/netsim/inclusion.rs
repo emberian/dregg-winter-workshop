@@ -10,7 +10,7 @@ impl Sim {
     }
 
     /// Have a batch made, with a payment of `u` in it.
-    fn step_on(&mut self, u: usize) -> u64 {
+    pub(super) fn step_on(&mut self, u: usize) -> u64 {
         let id = self.submit(self.pay(&user(u), recipient(0x90), 1_000, 0));
         self.answer(id).unwrap();
         let seq = self.receipt(id).unwrap().seq;
@@ -37,7 +37,7 @@ impl Sim {
     }
 
     /// Give member `i` a payment of `u`, signed for the batch that it is listed for. That batch's number.
-    fn list(&mut self, i: u32, u: usize) -> u64 {
+    pub(super) fn list(&mut self, i: u32, u: usize) -> u64 {
         let action = self.pay_in(self.slot() + 1, &user(u), recipient(0xA0), SOL, 0);
         let id = self.ask(PeerId::Committee(i), RpcRequest::ListAction { action });
         let v = self.answer(id).unwrap();

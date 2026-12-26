@@ -11,12 +11,15 @@
 //! What is asked for without a signature a node outside answers only where everybody may ask it ([`is_open`]): published batches, states and hand-overs, all of which the front shows to strangers as well.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dsig_field::keccak::digest50_framed;
 use ed25519_dalek::{Signer as _, SigningKey};
 use panzk_zkvm::solana_squared::operator::signed_by;
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use serde::Serialize;
 
 use crate::config::decode_hex_exact;
@@ -221,15 +224,52 @@ pub fn post(url: &str, key: &SigningKey, vault: &[u8; 32], from: PeerId, to: Pee
     }
 }
 
-/// Whether a node of a network whose Solana is not on this machine may be sent to `url`, an address that somebody else named: not to what only this machine or its own network has.
-pub fn is_outside(url: &str) -> bool {
-    let host = url.split_once("://").map_or(url, |u| u.1).split('/').next().unwrap_or_default();
-    let host = host.strip_prefix('[').and_then(|h| h.split_once(']')).map_or_else(|| host.split(':').next().unwrap_or_default(), |h| h.0);
-    match host.parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V4(a)) => !(a.is_loopback() || a.is_private() || a.is_link_local() || a.is_unspecified()),
-        Ok(std::net::IpAddr::V6(a)) => !(a.is_loopback() || a.is_unspecified() || a.segments()[0] & 0xFE00 == 0xFC00 || a.segments()[0] & 0xFFC0 == 0xFE80 || a.to_ipv4_mapped().is_some()),
-        Err(_) => host.contains('.') && !host.ends_with(".localhost") && !host.ends_with(".local") && !host.ends_with(".internal"),
+/// Whether somebody on the open network can be at `ip`: it is not this machine's, its own network's, or a carrier's.
+fn is_public(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(a) => {
+            let [x, y, ..] = a.octets();
+            !(a.is_loopback() || a.is_private() || a.is_link_local() || a.is_broadcast() || a.is_multicast() || x == 0 || (x, y & 0xC0) == (100, 64))
+        }
+        // The v4 address in a mapped, a compatible or a translated one is where it leads.
+        IpAddr::V6(a) => match a.segments() {
+            [0, 0, 0, 0, 0, 0 | 0xFFFF, ..] | [0x64, 0xFF9B, ..] | [0x2002, ..] => false,
+            [first, ..] => !(first & 0xFE00 == 0xFC00 || first & 0xFFC0 == 0xFE80 || a.is_multicast()),
+        },
     }
+}
+
+/// Whether a node of a network whose Solana is not on this machine may be sent to `url`, an address that somebody else named: not to what only this machine or its own network has. The host is read as the HTTP
+/// client reads it, for which `127.1` and `0x7f000001` are addresses too. Where a name leads is seen when it is looked up ([`client`]).
+pub fn is_outside(url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(url) else { return false };
+    let Some(host) = url.host_str() else { return false };
+    if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
+        return is_public(ip);
+    }
+    let host = host.trim_end_matches('.');
+    host.contains('.') && ![".localhost", ".local", ".internal"].iter().any(|end| host.ends_with(end))
+}
+
+/// Finds only addresses outside.
+struct Outside;
+
+impl Resolve for Outside {
+    fn resolve(&self, name: Name) -> Resolving {
+        Box::pin(async move {
+            let all: Vec<SocketAddr> = tokio::net::lookup_host((name.as_str(), 0)).await?.filter(|a| is_public(a.ip())).collect();
+            if all.is_empty() {
+                return Err(format!("{} is nowhere outside", name.as_str()).into());
+            }
+            Ok(Box::new(all.into_iter()) as Addrs)
+        })
+    }
+}
+
+/// The client by which a node goes to addresses that others named. It goes to no name that leads into its own network, and nowhere that an answer sends it on to.
+pub fn client(connect: Duration, answer: Duration) -> Result<reqwest::Client, String> {
+    let c = reqwest::Client::builder().connect_timeout(connect).timeout(answer).redirect(reqwest::redirect::Policy::none()).no_proxy().dns_resolver(Arc::new(Outside));
+    c.build().map_err(|e| format!("the HTTP client: {e}"))
 }
 
 #[cfg(test)]
@@ -346,8 +386,32 @@ mod tests {
         for u in ["https://a.example", "http://203.0.113.4:18910", "https://[2001:db8::1]:443/x"] {
             assert!(is_outside(u), "{u}");
         }
-        for u in ["http://127.0.0.1:18901", "http://localhost:1", "http://10.0.0.2", "http://192.168.1.4:80/x", "http://169.254.169.254", "http://[::1]:3", "http://[fd00::1]", "http://[::ffff:127.0.0.1]", "http://db", "http://a.local"] {
+        for u in ["http://127.0.0.1:18901", "http://localhost:1", "http://10.0.0.2", "http://192.168.1.4:80/x", "http://169.254.169.254", "http://[::1]:3", "http://[fd00::1]", "http://[::ffff:127.0.0.1]", "http://db", "http://a.local",
+            "http://127.1", "http://0x7f.0.0.1", "http://2130706433", "http://0177.0.0.1", "http://localhost.", "http://a.local.", "http://a.example@127.0.0.1", "http://0.0.0.1", "http://100.64.0.1", "http://[::127.0.0.1]",
+            "http://[64:ff9b::7f00:1]", "http://[2002:7f00:1::]", "http://", "a.example"] {
             assert!(!is_outside(u), "{u}");
         }
+    }
+    /// A name may lead anywhere, and whoever is there may send on to anywhere.
+    #[tokio::test]
+    async fn no_name_and_no_answer_leads_a_node_into_its_own_network() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let came = tokio::spawn(async move {
+            let mut n = 0;
+            while let Ok(Ok((mut s, _))) = tokio::time::timeout(Duration::from_secs(2), l.accept()).await {
+                n += 1;
+                let _ = s.read(&mut [0; 1024]).await;
+                let to = format!("HTTP/1.1 307 Temporary Redirect\r\nLocation: http://127.0.0.1:{port}/on\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                let _ = s.write_all(to.as_bytes()).await;
+            }
+            n
+        });
+        let c = client(Duration::from_secs(1), Duration::from_secs(1)).unwrap();
+        assert!(c.post(format!("http://localhost:{port}/peer")).send().await.is_err());
+        // An address is judged before anybody goes there. This one stands for a node outside that answers with another.
+        assert_eq!(c.post(format!("http://127.0.0.1:{port}/peer")).send().await.unwrap().status(), 307);
+        assert_eq!(came.await.unwrap(), 1);
     }
 }

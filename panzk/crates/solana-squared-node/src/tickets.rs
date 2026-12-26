@@ -689,6 +689,19 @@ mod tests {
         assert_eq!(again[1].column((SLAB, 3)).unwrap(), by.columns[1]);
     }
 
+    /// Whoever opens an envelope has the keys of so many that a quorum without the honest among them is none: whatever seals the envelope a second time asks somebody whose log says that it was opened.
+    /// Fewer keys would let a sequencer read an envelope and seal it again beside its own trade.
+    #[test]
+    fn a_quorum_has_somebody_who_knows_what_was_opened() {
+        for n in 4..=40 {
+            for f in 0..=(n - 1) / 3 {
+                let r = Handoff { committee_size: n, fault_bound: f, quorum: dsig_solana_wire::bridge_vault::two_thirds_rule(n, f), ..entry(1, &seats(1)) };
+                let opens = slab_after(&TicketSlab { seed: [0; 32], epoch: 0, slab_id: SLAB, tickets: 8, threshold: 0, roots: vec![] }, &r, 1, vec![]).threshold;
+                assert!(n - (opens - f) < r.quorum, "{opens} of {n} open, {f} lie, {} seal", r.quorum);
+            }
+        }
+    }
+
     /// No ticket is given to two, whenever the sequencer goes down, and the last ones of a slab go slowly while no other is there.
     #[test]
     fn the_sequencer_gives_each_ticket_to_one() {

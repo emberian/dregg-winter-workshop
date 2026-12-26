@@ -153,6 +153,7 @@ struct Seated {
     first: HashMap<PeerId, Queue>,
     at: HashMap<u32, Holder>,
     known: Known,
+    /// With a client that goes to addresses which others name ([`peers::client`]).
     opens: Opens,
     /// Solana is on this machine, and then the members may be too.
     local: bool,
@@ -2084,6 +2085,7 @@ pub async fn spawn_daemon_with_release_seat(
         known.committee((0..).zip(manifest.member_pubkeys()?));
     }
     let (core_known, rt, local) = (known.clone(), tokio::runtime::Handle::current(), crate::l1::is_local(&manifest.l1_rpc_url));
+    let to_strangers = if local { http.clone() } else { peers::client(CONNECT_TIMEOUT, ANSWER_TIMEOUT)? };
     thread(&format!("ssq-{}", role.as_str()), &ended_tx, move || {
         let _closed = Ended(Arc::new(closed_tx));
         let mut core = match NodeCore::open(&core_cfg, &core_manifest) {
@@ -2102,7 +2104,7 @@ pub async fn spawn_daemon_with_release_seat(
             role,
             me,
             committee: if core_cfg.outside { members.filter(|i| PeerId::Committee(*i) != me).take(1).collect() } else { members.collect() },
-            seats: Seated { first: outboxes.clone(), at: HashMap::new(), known: core_known, opens, local, rt },
+            seats: Seated { first: outboxes.clone(), at: HashMap::new(), known: core_known, opens: Opens { http: to_strangers, ..opens }, local, rt },
             watchtowers: core_manifest.watchtower_urls.len() as u32,
             outboxes,
             ws: core_ws,

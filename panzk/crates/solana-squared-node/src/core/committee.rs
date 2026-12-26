@@ -72,7 +72,8 @@ pub(super) struct Seat {
     unwritten: BTreeMap<u64, WalRecord>,
     /// The same of tickets' keys, by the batch: the seal they were made for, and the keys. Making them took them out of `tickets`.
     tickets_unwritten: BTreeMap<u64, ([u8; 32], Vec<u8>)>,
-    /// The inputs that it signed, of the last batches, and for whom: what it opens is of these, and nobody else says what it is or is told.
+    /// The inputs that it signed, of the last batches, and for whom: what it opens is of these, and nobody else says what it is or is told. Those of a sequencer that it signed nothing for, since they
+    /// leave out what a member listed, are here too: it opens them once a quorum has sealed them without it.
     sealed: BTreeMap<u64, (PeerId, Inputs)>,
     /// What the members want in the next batches, what this one was given for that, and when it last sent it.
     lists: Lists,
@@ -1058,7 +1059,13 @@ impl Seat {
             if c.chain.is_none() {
                 c.know_draw(seq);
                 let pre = c.before.get(&seq).or(Some(&c.genesis).filter(|g| g.seq == seq));
-                self.lists.check(&mut c.env, pre.map(|s| s.as_ref()), seq, &public)?;
+                if let Err(e) = self.lists.check(&mut c.env, pre.map(|s| s.as_ref()), seq, &public) {
+                    // A quorum may find them good all the same. Then this member's part is wanted as much as any other's, for some that signed may not give theirs.
+                    if !self.said.witness_seals.contains_key(&seq) {
+                        keep(&mut self.sealed, seq, (from, mine));
+                    }
+                    return Err(e);
+                }
             }
         }
         let vote = if c.sealers(c.header_before(seq))?.uses_qax() {
@@ -1084,10 +1091,10 @@ impl Seat {
         k.is_won(&b, c.l1_slot)
     }
 
-    /// Open what is this member's to open of the inputs that it signed, now that a quorum did: its share of the sum of their orders, and its keys of their envelopes' tickets. The log has both first.
+    /// Open what is this member's to open of the inputs that it was shown, now that a quorum signed them: its share of the sum of their orders, and its keys of their envelopes' tickets. The log has both first.
     fn open_inputs(&mut self, c: &Common, wal: &mut Wal, from: PeerId, seq: u64, seal: &SealWire) -> Result<Effects, String> {
         // The other producers see the seal too, and are told nothing of what it was for.
-        let of = self.sealed.get(&seq).filter(|s| s.0 == from).map(|s| &s.1).ok_or("inputs that this member did not sign, or not for who asks")?;
+        let of = self.sealed.get(&seq).filter(|s| s.0 == from).map(|s| &s.1).ok_or("inputs that this member was not shown, or not for who asks")?;
         if c.chain.as_ref().is_some_and(|k| k.next_seq() > seq) {
             return Err(format!("number {seq} has a block: nothing is opened for another"));
         }

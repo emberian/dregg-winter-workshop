@@ -41,6 +41,8 @@ pub enum WalError {
     TooLarge(usize),
     #[error("SignsOnce violation at log_seq {log_seq} ({what}): refusing conflicting signing or key release")]
     SignsOnceConflict { log_seq: u64, what: &'static str },
+    #[error("{what} was opened under another number: this member opens nothing at {log_seq} that has it")]
+    OpenedBefore { log_seq: u64, what: String },
 }
 
 /// What is in the log.
@@ -953,6 +955,10 @@ impl Wal {
             }
             crate::honest_cores::HonestDecision::WriteThenSign => {}
         }
+        // The difference of two sums that this member opened is what one of them has more: an order by itself, if that is all.
+        if let Some(o) = orders.iter().find(|o| replay.flow_opened.contains(*o)) {
+            return Err(WalError::OpenedBefore { log_seq, what: format!("order {}", hex::encode(o)) }.to_string());
+        }
         let share_wire = make_share()?;
         let rec = WalRecord::FlowShareRelease { log_seq, venue_id, batch_digest, orders: orders.to_vec(), share_wire: share_wire.clone() };
         self.append(&rec).map_err(|e| e.to_string())?;
@@ -961,6 +967,7 @@ impl Wal {
     }
 
     /// `SignsOnce` WAL-before-release guard for single-use GGM ticket keys of unified-log `log_seq`.
+    /// A ticket that was opened at one number is opened at no other.
     /// Appends and `fsync`s [`WalRecord::GgmTicketRelease`] BEFORE any GGM ticket key leaves the node. `tickets` are those whose keys `make_tickets` gives.
     pub fn record_ggm_release_once(
         &mut self,
@@ -991,6 +998,9 @@ impl Wal {
                 return Err(WalError::SignsOnceConflict { log_seq, what: "ggm_ticket_release" }.to_string());
             }
             crate::honest_cores::HonestDecision::WriteThenSign => {}
+        }
+        if let Some((slab, j)) = tickets.iter().find(|t| replay.ggm_used.contains(*t)) {
+            return Err(WalError::OpenedBefore { log_seq, what: format!("ticket {j} of slab {slab}") }.to_string());
         }
         let tickets_wire = make_tickets()?;
         let rec = WalRecord::GgmTicketRelease { log_seq, batch_digest, tickets: tickets.to_vec(), tickets_wire: tickets_wire.clone() };
@@ -1356,12 +1366,35 @@ mod tests {
         assert_eq!(wal.record_witness_seal_once(&mut replay, 7, [0xAA; 32], [0xBB; 32], || Err("cached".into())).unwrap(), vec![1, 2, 3, 4]);
     }
 
+    /// Two sums that share an order are both sealed before either is opened. One of them is opened, whichever is asked for first, also after a restart; and so with a ticket.
+    #[test]
+    fn what_was_opened_under_one_number_is_opened_under_no_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b, c) = ([1; 32], [2; 32], [3; 32]);
+        let (mut wal, _) = Wal::open(dir.path()).unwrap();
+        let mut replay = ReplayState::default();
+        let share = |wal: &mut Wal, replay: &mut ReplayState, n: u64, orders: &[[u8; 32]]| wal.record_flow_share_once(replay, n, [9; 32], [n as u8; 32], orders, || Ok(vec![n as u8]));
+        let keys = |wal: &mut Wal, replay: &mut ReplayState, n: u64, of: &[(u32, u32)]| wal.record_ggm_release_once(replay, n, [n as u8; 32], of, || Ok(vec![n as u8]));
+        share(&mut wal, &mut replay, 8, &[a, b, c]).unwrap();
+        keys(&mut wal, &mut replay, 8, &[(0, 1), (0, 2)]).unwrap();
+        for _ in 0..2 {
+            assert!(share(&mut wal, &mut replay, 7, &[a, b]).unwrap_err().contains("under another number"));
+            assert!(keys(&mut wal, &mut replay, 7, &[(0, 3), (0, 2)]).unwrap_err().contains("under another number"));
+            assert_eq!((share(&mut wal, &mut replay, 8, &[a, b, c]).unwrap(), keys(&mut wal, &mut replay, 8, &[(0, 1), (0, 2)]).unwrap()), (vec![8], vec![8]));
+            drop(wal);
+            let (w, r) = Wal::open(dir.path()).unwrap();
+            (wal, replay) = (w, ReplayState::from_records(&r));
+        }
+        share(&mut wal, &mut replay, 7, &[[4; 32]]).unwrap();
+        keys(&mut wal, &mut replay, 7, &[(0, 3)]).unwrap();
+    }
+
     /// One request of each kind that is said once a place, at `log_seq`, for a batch that `batch` tells from others. The bytes that leave name both, and `life`.
     fn say(wal: &mut Wal, replay: &mut ReplayState, kind: usize, log_seq: u64, batch: u8, life: u8) -> Result<Vec<u8>, String> {
         let wire = [&[kind as u8 | 0x80, batch, life][..], &[0xEE; 30]].concat();
         match kind {
             0 => wal.record_witness_seal_once(replay, log_seq, [batch; 32], [0xDA; 32], || Ok(wire)),
-            1 => wal.record_flow_share_once(replay, log_seq, [0x0F; 32], [batch; 32], &[[batch; 32]], || Ok(wire)),
+            1 => wal.record_flow_share_once(replay, log_seq, [0x0F; 32], [batch; 32], &[[[batch; 16], [log_seq as u8; 16]].concat().try_into().unwrap()], || Ok(wire)),
             _ => wal.record_ggm_release_once(replay, log_seq, [batch; 32], &[(1, log_seq as u32)], || Ok(wire)),
         }
     }
