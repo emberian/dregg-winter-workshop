@@ -870,6 +870,78 @@ theorem Duty.replays_sound {P : Type} {cfg : Config} {be : Backend P} {law : Law
 /-- No message moves lamports from the ledger to L1. -/
 def Stays (law : Law) : Prop := ∀ u w m, law u m = some w → net w.vault native = net u.vault native
 
+section LocalReplay
+
+open SolanaSquared (Digest Exec amounts exec exec_clears clear_some net_adjust net_neg)
+
+/-- Replay an ordered call with the kernel. The replay desk pays refunds alone, so reject
+a call with a native exit before running it. Other assets have separate accounts. -/
+def replayCall {P : Type} (cfg : Config) (be : Backend P) (resolve : Digest → Option (Exec P)) : Law :=
+  fun u m => match resolve m with
+    | none => none
+    | some e => match e.evidence with
+      | .ordered _ =>
+        if e.writes ≠ [] ∧ cfg.salt e.tx = some m ∧ net (amounts e.exits) native = 0 then
+          exec cfg be u e
+        else none
+      | _ => none
+
+variable {P : Type} {cfg : Config} {be : Backend P} {resolve : Digest → Option (Exec P)}
+
+theorem replayCall_exec {u w : L2State} {m : Digest} (ok : replayCall cfg be resolve u m = some w) :
+    ∃ (e : Exec P) (p : P), resolve m = some e ∧ e.evidence = .ordered p ∧ e.writes ≠ [] ∧
+      cfg.salt e.tx = some m ∧ net (amounts e.exits) native = 0 ∧ exec cfg be u e = some w := by
+  cases h : resolve m with
+  | none => simp [replayCall, h] at ok
+  | some e =>
+    cases ev : e.evidence with
+    | ordered p =>
+      simp only [replayCall, h, ev] at ok
+      split at ok
+      · rename_i cond
+        exact ⟨e, p, rfl, ev, cond.1, cond.2.1, cond.2.2, ok⟩
+      · cases ok
+    | _ => simp [replayCall, h, ev] at ok
+
+/-- The kernel subtracts exactly the exits from the vault. No restriction on fees,
+the account writes, or the number and order of non-native exits is needed. -/
+theorem replayCall_stays (cfg : Config) (be : Backend P) (resolve : Digest → Option (Exec P)) :
+    Stays (replayCall cfg be resolve) := by
+  intro u w m ok
+  obtain ⟨e, _, _, _, _, _, zero, ran⟩ := replayCall_exec ok
+  obtain ⟨_, _, _, _, _, _, _, _, _, rfl⟩ := clear_some (exec_clears ran).2
+  simp only [net_adjust, net_neg, zero, Int.neg_zero, Int.add_zero]
+
+theorem replayCall_shown (cfg : Config) (be : Backend P) (resolve : Digest → Option (Exec P)) :
+    Shown cfg be (replayCall cfg be resolve) := by
+  intro u w m ok _
+  obtain ⟨e, p, _, ev, wrote, _, _, ran⟩ := replayCall_exec ok
+  exact ⟨e, p, ev, wrote, ran⟩
+
+theorem replayCall_keeps (cfg : Config) (be : Backend P) (resolve : Digest → Option (Exec P)) :
+    Keeps (replayCall cfg be resolve) := by
+  intro u w m ok
+  obtain ⟨_, _, _, _, _, _, _, ran⟩ := replayCall_exec ok
+  exact SolanaSquared.Mempool.exec_inbox ran
+
+open SolanaSquared.Example in
+/-- The 20-lamport transfer pays its fee. Replacing one lamport of the fee by
+a native exit balances the kernel action too, but the desk cannot pay it. -/
+#tooth tooth_replay_separates_fees_from_exits :
+    let c := { SolanaSquared.Example.cfg with salt := fun _ => some 1#400, deposits := [⟨native, 1, payer, some 1#400, none⟩] }
+    let b := { SolanaSquared.Example.be with ordered := fun _ _ => true }
+    let u := { start with inbox := 1, vault := [(native, 100)] }
+    let pay := { transfer with evidence := .ordered () }
+    let out := { pay with fee := 4, exits := [(native, 1)] }
+    (replayCall c b (fun _ => some pay) u 1#400).map (·.fees) = some 5 ∧
+      (exec c b u out).isSome = true ∧ replayCall c b (fun _ => some out) u 1#400 = none := by
+  decide +kernel
+
+#assert_std_axioms replayCall_exec replayCall_stays replayCall_shown replayCall_keeps
+  tooth_replay_separates_fees_from_exits
+
+end LocalReplay
+
 theorem take_moves {cfg : Config} {law : Law} (stays : Stays law) (s : L2State) (d : Deposit) (lamports : d.asset = native) :
     (goesBack cfg law s d = true ∧ net (SolanaSquared.Mempool.take cfg law s d).vault native = net s.vault native) ∨
     (goesBack cfg law s d = false ∧ net (SolanaSquared.Mempool.take cfg law s d).vault native = net s.vault native + (d.amount : Int)) := by
