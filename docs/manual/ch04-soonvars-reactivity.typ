@@ -97,15 +97,14 @@ narrowings update the table under the same original header.
   kind: image,
   stack(dir: ttb, spacing: 10pt,
     align(center, text(size: 8.6pt, weight: "bold", fill: rgb("#163857"))[
-      Header field data in Rust hash order, before length framing
+      Header in the order both Lean and Rust absorb it
     ]),
     bitfield-ruler((
-      (16, [ID, mode], [LE], rgb("#eaf0f6")),
-      (50, [Constraint book], [Digest50], rgb("#f1f5f9")),
+      (40, [Domain, ID, mode], [Open and expiry], rgb("#eaf0f6")),
       (32, [Membrane root], [Stack], rgb("#fbf5ec")),
-      (16, [Eras], [LE], rgb("#eaf0f6")),
       (32, [Stapled value], [Digest], rgb("#fdf8f2")),
       (32, [Initial bound], [Digest], rgb("#f6f2fa")),
+      (56, [Constraint book], [Padded Digest50], rgb("#f1f5f9")),
     ), total-width-cm: 15.8),
     align(center, text(size: 8.6pt, weight: "bold", fill: rgb("#163857"))[
       Word port under `SOONVR01` with a nonzero four-word salt
@@ -115,22 +114,34 @@ narrowings update the table under the same original header.
       (16, [Additional output], [Two words], rgb("#f3f7ee")),
     ), total-width-cm: 15.8),
   ),
-  caption: [`SoonPortHeader::payload_words` yields four words. The salted bus commitment to those words occupies 48 bytes. The first ruler groups adjacent scalars for display. Each scalar has its own length field in the hash input.],
+  caption: [`SoonPortHeader::payload_words` folds the 192 bytes above into four words. The salted bus commitment to those words occupies 48 bytes.],
 ) <fig-soon-port-header>
 
-The eight fields in @fig-soon-port-header occupy 178 bytes. Rust prefixes
-the 22-byte domain `DRGLINK/SOON/HEADER/v1` and each field with an
-eight-byte little-endian length. That gives $178 + 22 + 9 times 8 = 272$
-bytes before TurboSHAKE padding. `commit_port` computes a direct 48-byte
-word commitment and also a separate 256-bit commitment and its lift. Use
-the direct commitment for the origin port. The two 48-byte representations
-have different preimages.
+Lean's `SoonPortHeader.canonicalWords` and Rust's `canonical_words` lay out
+24 little-endian 64-bit words in @fig-soon-port-header. The first word is
+`SOONHDR1`. The last seven hold the 50-byte verification key digest followed
+by six zero bytes. Starting from `[SOONHDR1, SOONVR01, 0, 0]`, each call to
+`ts12` takes the four accumulator words and the next four header words.
+The sixth call returns the payload. There are no field lengths or closing block.
 
-The Lean binding lemma in `Bushel/Soonvar.lean` uses its own canonical
-words and abstract sponge. Applying it to a wire codec requires an
-encoding argument. The Rust header commits a book identifier and selected
-fields. The application must also retain the constraints and bind their
-meaning to the expected book and original request.
+#example-box("Checking the header codec")[
+  Lean's `Soonvar.Kat.sampleHeader` and the Rust test
+  `soon_port_header_and_membrane_root_match_lean_kat` use ID 42 in callee-target mode,
+  eras 100 through 500, membranes 11, 22 and 33, key bytes 0 through 49
+  and digest words `0x101` through `0x104` and `0x201` through `0x204`.
+  Both check the same four payload words in order.
+  ```
+  0x0f09a46408d4d0cb  0xa71a7ecca27aa232
+  0x3c0b3294e2555c1f  0xa106e1ec3cc07a6d
+  ```
+]
+
+`commit_port` uses the direct 48-byte commitment for the origin port.
+It also returns a separate 256-bit commitment and its lift to 48 bytes.
+For equal direct commitments, `soonPortHeader_binding_or_collision` in
+`Bushel/Soonvar.lean` gives equal payloads and salts or a collision among
+the bus commitment blocks. The application still has to compare the
+original header and enforce the constraints named by its book.
 
 === Resolving or breaking an entry
 
@@ -146,7 +157,7 @@ the supplied witness.
   [`LightconeWindow`], [Ancestor port and inclusive era range.], [Obtain a trusted clock and identify the correct ancestor.],
   [`StapledPool5Bounty`], [Expected Pool5 port commitment.], [Validate and settle the authorized value turn.],
   [`VeiledRabePolicy`], [Expected policy digest.], [Enforce access to the encrypted payload.],
-  [`CrossSoonRace`], [Optional checked sum of the scalar and supplied peer values.], [Authenticate the peer values and enroll all competitors under the intended race group.],
+  [`CrossSoonRace`], [A sum uses distinct other peers already resolved in this table. Without a sum, the entry joins a race.], [Select the peers and required sum, or have each competitor declare the same race group.],
   [`ConfluentLattice`], [Membership in the initial interval as well as the narrowed bound.], [Relate the scalar to the result being proved.],
 )
 

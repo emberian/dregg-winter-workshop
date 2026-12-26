@@ -7,15 +7,15 @@ What should Bob ask Alice to prove? A program can debit 500 units successfully w
 
 == Reading a SemVM statement
 
-A *book* defines regions of 64-bit computation and their effects. Lean emits metadata, constraint rows and ports to an `SVB6` file. Rust loads the selected book as a `SemVmProgram`. A 48-byte digest identifies the bytes. Verification also needs the layout and the constraint evaluations at challenge points.
+A *book* defines regions of 64-bit computation and their effects. Lean's `encodeSemBook` writes metadata, constraint rows and ports in `SVB7` format. Rust loads the book as a `SemVmProgram`. State books (`SVS1`) and root-bound books (`SVR1`) wrap an `SVB7` book with plain and oblivious entry circuits. The 48-byte program digest covers the entire selected file, including those entries. Verification also needs the layout and the constraint evaluations at challenge points.
 
 #spec-card(
   "One public invocation",
   tag: "SemVmStatement",
   purpose: [Check the result of entering a particular region with a particular request.],
-  inputs: [`entry_region`, `arg0`, `arg1`, `fuel_limit` and four words of `pre_root`. The transcript also binds the book digest, effective sponge domain and rounds, trace shape and channel topology.],
-  outputs: [`ret0`, `fuel_out`, `outcome` and four words of `settled_root`.],
-  law: [On success `RetWord` returns `[ret0, 0, 0, 0]`. In `ArenaHashPtr` the pair of cells at `ret0` and `ret0 ^ 1` supplies the four words. On `Trap` or `OutOfFuel` the settled root equals `pre_root`.],
+  inputs: [`entry_region`, `arg0`, `arg1`, `fuel_limit`, four words of `pre_root` and any state entry arguments (`args`). The transcript also binds the book digest, effective sponge domain and rounds, trace shape and channel topology.],
+  outputs: [`ret0`, `fuel_out`, `outcome`, four words of `settled_root` and any state entry outputs (`outs`).],
+  law: [On success `RetWord` returns `[ret0, 0, 0, 0]`. In `ArenaHashPtr` two cells at `p` and `p ^ 1` supply the four words. The entry determines how to find `p`. On `Trap` or `OutOfFuel` the settled root equals `pre_root` and state outputs are zero.],
   refusals: [Pin the opening protocol and profile. A trap can have a valid proof. A payment receiver requires `Ok`.],
   proof: [panzk-zkvm/src/sem_vm.rs · StateRootMode, statement_bytes],
 )
@@ -24,7 +24,17 @@ A *book* defines regions of 64-bit computation and their effects. Lean emits met
 
 The Arena is an immutable array of two-word cells. For each enabled read the proof must exhibit the requested pair at that index in one consistent heap. Allocation constrains the contents of the named cells. The interpreter uses a bump allocator. The generic relation leaves allocation freshness to the book.
 
-Both root modes use `ExistentialHeap`. The entry's only use of `pre_root` is the fallback on failure. To authenticate a successful read, the book can hash the relevant contents and the receiver can check the hash against an independently held root. For a large tree, authenticate just the accessed paths and bind the untouched subtrees by their sibling digests.
+The root mode says how to return a result. To tell what the proof establishes about the starting heap, check the entry as well.
+
+#manual-table(
+  (78pt, 1fr, 1fr),
+  [*Entry*], [*How it uses the starting root*], [*What a successful call returns*],
+  [Pinned (`SVB7`)], [Only the failure path uses `pre_root`. The book must bind any prior state some other way.], [A return word or the hash record at `p = ret0`.],
+  [State (`SVS1`)], [The root call carries `pre_root` followed by `args`. The book must open that root.], [The cell at `ret0` holds `(p, outs)`. The entry reads the hash record at `p` and the declared number of words from the output list.],
+  [Root-bound (`SVR1`)], [The entry reads the hash record at `arg0` and `arg0 ^ 1` and checks it against `pre_root` on every outcome.], [The hash record at `p = ret0`. The book must authenticate the data it reads under the starting root.],
+)
+
+For a large tree the book can rehash the accessed paths, binding untouched subtrees by their sibling digests. In `SemVmRootBound.lean`, `root_bound_trace_sound` needs a contract that establishes the program's traversal, together with the lane, link, entry and sponge checks. In `SemVmState.lean`, `state_entry_contract` connects a successful state entry to the region contract with its carried inputs. The following example uses the pinned entry.
 
 #example-box("The first transfer after a restart")[
   `tests/sem_vm_payment.rs` scales the treasury down to a payer with 100 and a fixed recipient with zero. Each transfer costs one unit. Paying 17 leaves the state $(82,17,1)$ in payer, recipient and fee order. Bob retains its digest $s$. A subsequent payment of 23 should leave $(58,40,2)$ with digest $t$.
@@ -46,7 +56,9 @@ After verification, consuming $s$ is still a host operation. The checkpoint prot
 
 A region has a `WordSystem` and effect ports for operations such as calls, Arena access, one-block hashing, $64 times 64$ integer products and arithmetic in $FF_(2^320)$. An activation uses the width of its own region. A rarely invoked sponge therefore need not widen every arithmetic row. The public shape can reveal which regions were used.
 
-For $n_k > 0$ calls of region $k$, the prover groups the activations into lanes and pads to a power of two with disabled lanes. Untaken regions need no witness rows. The transparent and OuterLab71 paths use a common `RaggedSimdWordAndCo` argument across the active regions. A rank-one reduction lets the verifier check each active region's static equations once, with additional work logarithmic in the lane count. Initialization, opening checks and links have their own costs.
+With a dynamic trace shape the prover pads $n_k > 0$ activations of region $k$ to a power of two with disabled lanes and omits regions with no activations. A fixed `CondSClkEnvelope` reserves lanes for every region and evaluates padding inputs even for an untaken branch. In `tests/sem_vm_v2.rs` the counts `[1, 1, 0, 2]` and `[1, 0, 1, 7]` both occupy `[1, 1, 1, 8]` lanes. Publishing the same shape costs eleven lanes for either run. The envelope also sets the fuel bucket used to report remaining fuel.
+
+The transparent and OuterLab71 paths use a common `RaggedSimdWordAndCo` argument across the active regions. A rank-one reduction lets the verifier check each active region's static equations once, with additional work logarithmic in the lane count. Initialization, opening checks and links have their own costs.
 
 === What ties a reply to a call?
 
@@ -58,11 +70,11 @@ enable   region   arg0   arg1   fuel_in   ret0   fuel_out   status
 
 An ordinary call uses a committed one-hot pointer to select a record in the callee table. An adjacent call uses the next lane in its own region. A row-zero call fixes the head of a chain. These links must agree on the arguments and the reply, including status and remaining fuel. Every enabled subcall descends in fuel. A region whose cost exceeds its input fuel takes the exhaustion branch.
 
-Arena and sponge ports also use record lookups. Each enabled hash port links eight input and four output words to a sponge instance. The transparent path can use `KeccakSponge1BlockCo`. The hiding path proves the corresponding word circuit. A lazy Merkle traversal thus pays for the hash instances it visits. The book must specify which path and root those instances establish.
+Arena and sponge ports also use record lookups. Each enabled hash port links eight input and four output words to a sponge instance. The transparent path can use `KeccakSponge1BlockCo`. The hiding path proves the corresponding word circuit. The book specifies which path and root the instances establish. The cost of a lazy Merkle traversal includes the padding for its hash table, or the full capacity reserved by an envelope.
 
 #invariant-box(
   "What a region contract buys",
-  [In `SemBookWP.lean` the author supplies a contract for each region and proves that each region satisfies it. `checkBookAnchors` checks costs, identifiers, entry presence, chain heads and lookup restrictions. Given these premises and a semantic execution, `prove_sembook_sound` derives the entry contract. The circuit version needs satisfying lanes and the corresponding call, heap and oracle conditions.],
+  [In `SemBookWP.lean` the author supplies a contract for each region and proves that each region satisfies it. `checkBookAnchors` checks costs, identifiers, entry presence, chain heads and lookup restrictions. Given these premises and a successful semantic execution at the specified entry, `prove_sembook_sound` derives the entry contract. The pinned circuit version needs satisfying word and field lanes, enabled call, heap, sponge and table checks, and an enabled successful entry linked to its root record.],
   src: "PanZk/Zkvm/SemBookWP.lean · prove_sembook_entry_circuit_sound",
 )
 
@@ -77,6 +89,12 @@ The RV64 experiment runs a small ELF guest through `rv64im_gpt_mmap.sembook`. Gu
 == Hiding an execution
 
 A transparent `BinPcs` opening, an OuterLab71 wrapper and a hiding slab proof have distinct verifier interfaces. The hiding interface runs the word, field and link checks over committed segments. The receiver selects the protocol and parameters before decoding. A smaller receipt is useful only if it opens the same requested relation under an acceptable profile.
+
+=== Which receiver ran?
+
+For a hiding slab circuit, `verify_slab_circuit` uses the Rust receivers. To require the receivers compiled from Lean, call `verify_slab_circuit_by` with `Receivers::Lean`. A plan with lookups or call coprocessors is unsupported there. The convenience function `verify_slab_circuit_compiled` tries Lean first, retries in Rust only on `Unsupported(COMPILED_RECEIVERS)` and returns the receiver that succeeded.
+
+In `FlatCHidEnd.lean`, `accepts` assumes sound operations, a successful evaluation and a bank satisfying the fold. It gives agreement with the model or one of two challenge exceptions, `FoldMiss` and `ProductMiss`. A separate distinction matters for PIOP proofs. Lean's `PiopZkVerifier.lean` checks zero, inverse and channel claims separately up to the openings. Rust's `zk/unified.rs` rejects those separate proof fields and replays a single masked sumcheck. Applying a result about the separate transcript to this encoding requires a correspondence proof.
 
 === Padding in characteristic two
 
@@ -98,7 +116,9 @@ In a hidden claim batch, let $M(y)$ be the committed multilinear after the six l
 $ K(y) = sum_i c_i "lane"_i(rho) "eq"(z_i,y). $
 Each sumcheck fold specializes the low variable of both $K$ and $M$. The final pair is $K(r), M(r)$. The prover can use that weight immediately, even when it is zero. A later receiver derives the weight independently from the registered claims and transcript. Alice can leave without maintaining a service to answer another query.
 
-The prover routes nonzero query terms to blocks of 2,048 words. It can skip empty initial blocks of $K$. It still folds all of $M$, including reserved randomness. The local Everyday80 comparison for the paired payment of 17 and 23 reached two of sixteen blocks (`docs/notes/panzk-query.md`). With fixed test seeds both implementations produced the same 148,344-byte proof. Median batch time went from 1.394 to 1.037 ms on two CPU threads. Proving the complete leaf took 65.55 ms after the change. This saving concerns one leaf.
+The CPU prover in `claim_batch.rs` stages terms on blocks of eight to 64 words, capped by table size. It groups terms by support and folds all of $M$, including reserved randomness. Later parallel rounds split the output tables into jobs of 2,048 entries.
+
+The earlier Everyday80 comparison in `docs/notes/panzk-query.md` used 2,048-word routing blocks. The paired payment of 17 and 23 reached two of sixteen blocks. With fixed test seeds both implementations produced the same 148,344-byte proof. Median batch time went from 1.394 to 1.037 ms on two CPU threads. Proving the complete leaf took 65.55 ms after the change. These figures measure that earlier implementation on one leaf.
 
 == What travels with a proof?
 
