@@ -452,7 +452,11 @@ Some verifiers lean on something that the kernel cannot see, such as another pro
   To go from `direct` to `tree` the account shows a proof of `Migrates`: the new root opens to a state that reads the same at every port.
 ]
 
-Replace the verifier a hundred times. `genealogy_chain_sound` says that the state behind the last root was reached from the first by steps within the floor. Otherwise it names the step and a bad challenge there, or two blocks that the run hashed have one digest (`replacements_keep_the_identity`, at the hash that the ledger computes; of a hash in general it could only name a second preimage, which nearly every block of a hash that shrinks has).
+Replace the verifier a hundred times. Begin with an admitted verifier and a state that meets its invariant. Assume lawful arithmetic and the labels of every verifier that the account takes. Fix the set of recorded hash queries. `QueryCover` says that two distinct blocks can share a digest only if both were queried.
+
+Under these conditions `genealogy_chain_sound` proves that the final verifier is admitted for the same identity. Its root opens to a state reached within the floor, unless a step or upgrade drew a bad challenge or two distinct queried blocks share a digest. The latter case identifies a node of a commitment in the tracked history.
+
+The ledger gives each unqueried block its own encoding, separate from the answers to queries (`book_query_cover`). For a deferred change of layout, `replacements_keep_the_identity` tracks the layout in which the root was last written. A bad challenge remains possible only for a history outside the one-message case.
 
 === What the kernel proof is worth
 
