@@ -741,7 +741,7 @@ theorem superpositionOrderSat_complete {V : Nat} (v : Fin V)
       · exact h
       · simp [h] at hv'
     rw [hv]
-    exact flowOrderNttSat_complete aHat bAggHat collateralPerLot
+    exact flowOrderNttSat_of_formulas aHat bAggHat collateralPerLot
       (fun _ => expectedAppTag v (extractVenue V v.val wide)) rRaw e1Tilde e2Tilde wide asset owner salt amount
       buy sell hr h1 h2
 
