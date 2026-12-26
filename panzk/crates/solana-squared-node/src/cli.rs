@@ -411,10 +411,13 @@ pub enum Commands {
         #[arg(long)]
         dir: PathBuf,
         /// Pays for it all: a key in hex or as the Solana CLI writes it.
+        #[arg(long, required_unless_present = "dry_run")]
+        funder_key: Option<PathBuf>,
+        /// Print what each program and each key costs on the cluster, what for and how it comes back, and pay nobody. With a funder's key also whether it can pay.
         #[arg(long)]
-        funder_key: PathBuf,
-        /// Lamports that whoever settles is brought up to. It lends L1 a few SOL while a proof is checked.
-        #[arg(long, default_value_t = 6_000_000_000)]
+        dry_run: bool,
+        /// Lamports that the payer has at least, beside what it deposits. Without it it has what sealing the keys, settling and some days of fees take.
+        #[arg(long, default_value_t = 0)]
         payer_lamports: u64,
         /// Lamports that the key of the network's faucet is brought up to. Zero: it is left as it is, and a faucet under it has nothing to give.
         #[arg(long, default_value_t = 0)]
@@ -936,7 +939,10 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
                 Ok(())
             }
         },
-        Commands::Bootstrap { dir, funder_key, payer_lamports, faucet_lamports } => crate::bootstrap::bootstrap(&dir, &funder_key, payer_lamports, faucet_lamports),
+        Commands::Bootstrap { dir, funder_key, dry_run, payer_lamports, faucet_lamports } => match funder_key {
+            Some(k) if !dry_run => crate::bootstrap::bootstrap(&dir, &k, payer_lamports, faucet_lamports),
+            k => crate::bootstrap::dry_run(&dir, k.as_deref(), payer_lamports, faucet_lamports),
+        },
         Commands::SeedDemo(args) => crate::demo_seed::run(&args),
         Commands::CohortSeed(args) => {
             println!("{}", crate::demo_seed::cohort::seed(&args.dir, args.timeout_secs)?);

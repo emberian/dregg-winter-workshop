@@ -829,6 +829,7 @@ web-wallet	tree:dreggference/web/wallet-ext	node	-	'tests/*.test.mjs'	light	-	-
 census	dsig-piop	test:law1_ast_gate	-	-	light	-	-
 one-network	panzk-zkvm	lib	-	l1_follows_an_account proofs_for_l1 solana_squared::tree::	light	-	--nocapture
 one-network	solana-squared-node	lib	-	accounts_and_private_notes_settle_by_proofs	light	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so	--nocapture
+one-network	solana-squared-node	lib	-	bootstrap::tests	light	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so	--nocapture
 one-network	solana-squared-node	test:multi_node_e2e	-	one_network::	heavy	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so	--nocapture --test-threads=1
 names	path:dreggference/web/wallet-ext/names-wasm	test:desk	-	-	light	-	-
 names	path:dreggference/web/wallet-ext/names-wasm	test:v2	-	-	light	-	-

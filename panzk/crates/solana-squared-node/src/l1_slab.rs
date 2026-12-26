@@ -87,6 +87,15 @@ fn proof_key(digest: [u8; 32]) -> Result<(&'static [u8], [u8; 32]), String> {
 }
 
 impl<R: L1Rpc> VaultClient<R> {
+    /// Lamports for the account of `vk_words` that [`Self::seal_key`] would still make.
+    pub fn key_cost(&self, vk_words: &[u64]) -> Result<u64, String> {
+        let (me, payload, digest) = (self.payer()?.pubkey(), sealed(vk_words), sealed_key_digest(vk_words));
+        // An account has all of its rent from the call that makes it.
+        let own = self.rpc.data_prefix(&self.pda(&[wire::VK_SEED, me.as_ref(), &digest]), wire::VK_HEADER_BYTES)?.is_some_and(|h| !h.is_empty());
+        let there = own || self.sealer.filter(|k| *k != me).map(|by| self.sealed_by(&by, &digest, &payload)).transpose()?.flatten().is_some();
+        if there { Ok(0) } else { self.rpc.rent_exempt_minimum(wire::VK_HEADER_BYTES + payload.len()) }
+    }
+
     /// The sealed key `payload`, a circuit's with the digest `digest`, of the slab verifier's program at `verifier`; made unless it is there.
     pub fn seal_circuit(&self, verifier: &Address, payload: &[u8], digest: &[u8; 32]) -> Result<Pubkey, String> {
         let mut keys = self.keys.lock().map_err(|_| "a thread stopped while it sealed a key")?;

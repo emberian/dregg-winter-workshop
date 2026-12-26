@@ -30,6 +30,7 @@ pub mod book;
 pub mod agile;
 pub mod bounty;
 pub mod bounty_hunter_service;
+pub mod bill;
 pub mod bootstrap;
 pub mod below;
 pub mod chain_heads;

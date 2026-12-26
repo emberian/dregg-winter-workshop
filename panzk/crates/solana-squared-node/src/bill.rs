@@ -1,0 +1,242 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! What a network costs on the cluster it is for, before anybody pays: `solana-squared bootstrap --dry-run`.
+//!
+//! [`crate::bootstrap`] pays by this list and by no other, so what is printed is what is paid. Most of it is rent, which Solana gives back for an account that is closed.
+
+use std::fmt;
+use std::path::Path;
+
+use solana_address::Address as Pubkey;
+use solana_keypair::Keypair;
+use solana_signer::Signer as _;
+
+use crate::cli::{KEY_FILES, ROOT_FILES};
+use crate::config::{NetworkManifest, decode_hex_exact, load_solana_keypair};
+use crate::l1::{L1Adapter as _, L1Rpc, VaultClient};
+
+/// What the operator, the authority, the watchtower and whoever settles have for fees, the token's accounts, the vault's and a stake's, and the rent of a batch's record or an answer to a lapsed lease.
+const FEES_OF_ONE: u64 = 200_000_000;
+/// What the payer has for the fees of the batches that it settles. They are some 0.33 SOL a day at the most that strangers can make it settle for nothing.
+const FEES_OF_THE_PAYER: u64 = 1_000_000_000;
+/// What the funder pays Solana for the transactions that fill the purses, and more.
+pub(crate) const FEES: u64 = 5_000_000;
+/// Bytes of a program's two accounts beside its own: the one at its address, and what is before it in the other.
+const PROGRAM_LEN: usize = 36;
+const PROGRAM_DATA_HEAD: usize = 45;
+
+/// A part of what a key is given: what for, and how it comes back when the network ends.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Part {
+    pub what: String,
+    pub lamports: u64,
+    pub back: &'static str,
+}
+
+/// A key that is brought up to the sum of its parts.
+#[derive(Clone, Debug)]
+pub struct Purse {
+    pub whose: String,
+    pub to: Pubkey,
+    pub has: u64,
+    pub parts: Vec<Part>,
+}
+
+impl Purse {
+    pub fn lamports(&self) -> Result<u64, String> {
+        sum(self.parts.iter().map(|p| p.lamports))
+    }
+
+    pub fn lacks(&self) -> Result<u64, String> {
+        Ok(self.lamports()?.saturating_sub(self.has))
+    }
+}
+
+/// A program that the network needs on its cluster, which is deployed before the vault is opened.
+#[derive(Clone, Debug)]
+pub struct Program {
+    pub name: String,
+    pub id: Pubkey,
+    /// The rent it is still to be given: nothing for one that is there, and why it is not known.
+    pub lacks: Result<u64, String>,
+    pub there: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct Bill {
+    pub programs: Vec<Program>,
+    pub purses: Vec<Purse>,
+    /// The rent of a million bytes more.
+    pub megabyte: u64,
+}
+
+fn sum(all: impl IntoIterator<Item = u64>) -> Result<u64, String> {
+    all.into_iter().try_fold(0u64, u64::checked_add).ok_or_else(|| "more lamports than there are".into())
+}
+
+fn part(what: impl Into<String>, lamports: u64, back: &'static str) -> Part {
+    Part { what: what.into(), lamports, back }
+}
+
+pub(crate) fn words(path: &Path) -> Result<Vec<u64>, String> {
+    let b = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let (w, rest) = b.as_chunks::<8>();
+    if rest.is_empty() { Ok(w.iter().map(|w| u64::from_le_bytes(*w)).collect()) } else { Err(format!("{}: not whole words", path.display())) }
+}
+
+/// What the pool, the genesis markets and an agent begin with, which the payer deposits.
+pub(crate) fn begins(m: &NetworkManifest) -> Result<Vec<([u8; 50], u64)>, String> {
+    let mut all = m.genesis_pool.as_ref().map(|p| p.deposits()).transpose()?.unwrap_or_default();
+    for (to, lamports) in m.genesis_markets.as_ref().map(crate::markets::MarketsConfig::deposits).transpose()?.into_iter().flatten() {
+        all.push((panzk_zkvm::solana_squared::solana_key(&to), lamports));
+    }
+    if let Some((to, lamports)) = m.genesis_agent.as_ref().map(|a| a.deposit()).transpose()? {
+        all.push((panzk_zkvm::solana_squared::solana_key(&to), lamports));
+    }
+    Ok(all)
+}
+
+/// The network's programs, and the file of each that is not there yet, whose length its rent goes by.
+fn programs<R: L1Rpc>(l1: &VaultClient<R>, m: &NetworkManifest) -> Result<Vec<Program>, String> {
+    type File = Result<Option<Vec<u8>>, String>;
+    let named = |var: &str| -> File { std::env::var_os(var).filter(|s| !s.is_empty()).map(|p| std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))).transpose() };
+    let mut all: Vec<(String, [u8; 32], File, &str)> = vec![];
+    let vault = "SOLANA_SQUARED_SBF_SO";
+    if m.custody.is_some() {
+        all.push(("the vault".into(), m.program_id()?, Ok(Some(crate::vault_program::LEAN.to_vec())), vault));
+        all.extend(crate::vault_program::beside(m)?.into_iter().map(|b| (b.name().to_string(), b.id, b.load().map(Some), b.var)));
+    } else {
+        all.push(("the vault".into(), m.program_id()?, named(vault), vault));
+        if let Some(id) = m.trampoline_program_id()? {
+            all.push(("the trampoline".into(), id, crate::vault_program::trampoline_of(None), crate::vault_program::TRAMPOLINE_SO_ENV));
+        }
+        if let Some(p) = m.genesis_pool.as_ref().filter(|p| p.shown_to_l1) {
+            all.push(("the verifier of private notes".into(), decode_hex_exact("exit_verifier_hex", &p.exit_verifier_hex)?, named("DSIG_SOLANA_SBF_SO"), "DSIG_SOLANA_SBF_SO"));
+        }
+    }
+    all.into_iter()
+        .map(|(name, id, file, var)| {
+            let id = Pubkey::new_from_array(id);
+            let there = l1.account(&id)?.is_some_and(|a| a.executable);
+            let of = |so: Vec<u8>| Ok(l1.rpc.rent_exempt_minimum(PROGRAM_LEN)? + l1.rpc.rent_exempt_minimum(PROGRAM_DATA_HEAD + so.len())?);
+            let lacks = if there { Ok(0) } else { file.and_then(|f| f.ok_or_else(|| format!("its size is not known: name its file in ${var}"))).and_then(of) };
+            Ok(Program { name, id, lacks, there })
+        })
+        .collect()
+}
+
+impl Bill {
+    /// Of the network in `dir`, for a client `l1` of its payer. `at_least` is what the payer is brought up to beside what it deposits, if its parts come to less, and `faucet` what the faucet's key is.
+    pub fn of<R: L1Rpc>(l1: &VaultClient<R>, m: &NetworkManifest, dir: &Path, at_least: u64, faucet: u64) -> Result<Self, String> {
+        const SWEPT: &str = "what is left of it, by a transfer from that key";
+        const LENT: &str = "within the minute of each settlement, to the same key, and from there by a transfer";
+        const CLOSED: &str = "when the key that sealed them closes their accounts, after the network has ended";
+        let keys = dir.join("keys");
+        let key = |name: &str| load_solana_keypair(keys.join(name));
+        let has = |to: &Pubkey| l1.balance(&to.to_bytes());
+        let purse = |whose: &str, to: Pubkey, parts: Vec<Part>| Ok::<_, String>(Purse { whose: whose.into(), to, has: has(&to)?, parts });
+        let fees = || part("fees and small accounts", FEES_OF_ONE, SWEPT);
+        // A prover settles when the sequencer is gone, and a producer its own batches.
+        let lent = l1.needs_to_settle(&m.execution)?;
+        let settles = || vec![fees(), part("lent to Solana while it settles a batch", lent, LENT)];
+
+        let mut of_payer = vec![part("fees of the batches it settles", FEES_OF_THE_PAYER, SWEPT), part("lent to Solana while it settles a batch", lent, LENT)];
+        if m.custody.is_none() {
+            let (mut rent, mut bytes) = (0, 0);
+            for (_, files) in m.execution.keys()?.into_iter().zip([KEY_FILES, ROOT_FILES]) {
+                for f in files {
+                    let w = words(&dir.join(f))?;
+                    let cost = l1.key_cost(&w)?;
+                    (rent, bytes) = (rent + cost, bytes + if cost > 0 { 8 * w.len() } else { 0 });
+                }
+            }
+            if rent > 0 {
+                of_payer.push(part(format!("sealed keys of the batches' proofs, {bytes} bytes"), rent, CLOSED));
+            }
+        }
+        let short = at_least.saturating_sub(sum(of_payer.iter().map(|p| p.lamports))?);
+        if short > 0 {
+            of_payer.push(part("more, by --payer-lamports", short, SWEPT));
+        }
+        // The queue of a vault that is open has some of them already.
+        let taken = l1.observe_vault().ok().map_or(0, |s| s.deposits_total_count);
+        let first = sum(begins(m)?.iter().skip(taken as usize).map(|d| d.1))?;
+        if first > 0 {
+            of_payer.push(part("what the ledger's pool and accounts begin with", first, "not by itself: it is the ledger's"));
+        }
+
+        let mut of_authority = vec![fees()];
+        if m.custody.is_none() {
+            let circuits = l1.circuits_cost(m)?;
+            if circuits > 0 {
+                of_authority.push(part("sealed circuits of private notes", circuits, CLOSED));
+            }
+        }
+
+        let mut purses = vec![
+            purse("payer", key("payer.key")?.pubkey(), of_payer)?,
+            purse("operator", key("operator.key")?.pubkey(), vec![fees()])?,
+            purse("authority", key("authority.key")?.pubkey(), of_authority)?,
+            purse("watchtower", Pubkey::new_from_array(m.finder_pubkey()?), vec![fees()])?,
+        ];
+        for j in 0.. {
+            let name = format!("prover-{j}.key");
+            if !keys.join(&name).exists() {
+                break;
+            }
+            purses.push(purse(&format!("prover {j}"), key(&name)?.pubkey(), settles())?);
+        }
+        for i in 1..m.producers.as_ref().map_or(0, |p| p.list.len()) {
+            purses.push(purse(&format!("producer {i}"), key(&format!("producer-{i}.key"))?.pubkey(), settles())?);
+        }
+        purses.push(purse("faucet", key("faucet.key")?.pubkey(), vec![part("what `solana-squared faucet` gives away", faucet, SWEPT)])?);
+        let rent = |n| l1.rpc.rent_exempt_minimum(n);
+        Ok(Self { programs: programs(l1, m)?, purses, megabyte: rent(1_000_000)?.saturating_sub(rent(0)?) })
+    }
+
+    /// What `bootstrap` takes from the funder.
+    pub fn lacks(&self) -> Result<u64, String> {
+        let all = self.purses.iter().map(Purse::lacks).collect::<Result<Vec<_>, _>>()?;
+        sum(all.into_iter().chain([FEES]))
+    }
+
+    /// The same with the rent of the programs that are not there, as far as that is known.
+    pub fn with_programs(&self) -> Result<u64, String> {
+        sum(self.programs.iter().filter_map(|p| p.lacks.as_ref().ok().copied()).chain([self.lacks()?]))
+    }
+
+    /// An error where the funder cannot pay all of it. One that runs dry in between leaves some purses full and no vault.
+    pub fn is_paid_by(&self, funder: &Keypair, has: u64) -> Result<(), String> {
+        let lacks = self.lacks()?;
+        if has < lacks { Err(format!("the funder {} has {has} lamports and this network's purses lack {lacks}: nobody was paid. `--dry-run` says what for", funder.pubkey())) } else { Ok(()) }
+    }
+}
+
+/// Lamports as SOL, rounded up, so that no sum that is printed is too little.
+fn sol(lamports: u64) -> String {
+    let n = lamports.div_ceil(10_000);
+    format!("{}.{:05}", n / 100_000, n % 100_000)
+}
+
+impl fmt::Display for Bill {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let bad = |_| fmt::Error;
+        writeln!(f, "a megabyte of accounts is {} SOL on this cluster", sol(self.megabyte))?;
+        writeln!(f, "\nprograms, before `bootstrap`; `solana program close` gives their rent back to who may replace them, when their vault owes nobody any more")?;
+        for p in &self.programs {
+            match &p.lacks {
+                Ok(_) if p.there => writeln!(f, "{:>12}  {} {} is there", sol(0), p.name, p.id)?,
+                Ok(n) => writeln!(f, "{:>12}  {} {}", sol(*n), p.name, p.id)?,
+                Err(e) => writeln!(f, "{:>12}  {} {}: {e}", "?", p.name, p.id)?,
+            }
+        }
+        for p in &self.purses {
+            writeln!(f, "\n{} {} is to have {}, has {} and gets {}", p.whose, p.to, sol(p.lamports().map_err(bad)?), sol(p.has), sol(p.lacks().map_err(bad)?))?;
+            for x in p.parts.iter().filter(|x| x.lamports > 0) {
+                writeln!(f, "{:>12}  {}\n{:14}comes back: {}", sol(x.lamports), x.what, "", x.back)?;
+            }
+        }
+        writeln!(f, "\n{:>12}  `bootstrap` takes this from the funder", sol(self.lacks().map_err(bad)?))?;
+        let unknown = if self.programs.iter().any(|p| p.lacks.is_err()) { ", and the programs whose size is not known" } else { "" };
+        write!(f, "{:>12}  with the programs that are not there yet{unknown}", sol(self.with_programs().map_err(bad)?))
+    }
+}
