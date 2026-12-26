@@ -1,0 +1,355 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Run the Solana² fixtures on a Linux burst worker and write JSON plus the guide tables."""
+import argparse
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import platform
+import re
+import statistics
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+VM = "panzk-zkvm"
+EXAMPLE = "protocol_benchmarks"
+AGILE = "solana_squared::agile::tests::certified_packed_escrow_upgrade"
+RIGHT = "note_out_l1::frozen_rights::frozen_step_bearer_redemption"
+GATE = "the_escrow_settles_by_the_records"
+VAULT = "dsig-v2/crates/crossing-counter-sbf/artifacts/vault_node.so"
+RUN = "python3 scripts/protocol-benchmarks"
+
+
+def run(*cmd, capture=False, cwd=ROOT):
+    print("+", *cmd, file=sys.stderr, flush=True)
+    r = subprocess.run(cmd, cwd=cwd, text=True, stdout=subprocess.PIPE if capture else sys.stderr,
+                       stderr=subprocess.STDOUT if capture else None)
+    if r.returncode and capture:
+        print(r.stdout, file=sys.stderr)
+    r.check_returncode()
+    return r.stdout
+
+
+def one(pattern, text):
+    matches = re.findall(pattern, text, re.MULTILINE)
+    if len(matches) != 1:
+        raise ValueError(f"Expected one match for {pattern!r}, got {len(matches)}\n{text[-2000:]}")
+    return matches[0]
+
+
+def sha(path):
+    with Path(path).open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def prepare():
+    # A fresh checkout has no generated descriptors. On an emitted checkout
+    # keep the same inputs for the entire run, including the final verification.
+    jobs = run("scripts/check-artifacts", "--jobs-for", VM, "wallet-authority", capture=True).split()
+    # --jobs-for covers the ordinary libraries. These also serve the test
+    # targets, include_bytes! in the example and the LiteSVM loader.
+    jobs += ["dsig/structured-kernels", "solift/vault-node", "panzk/zklean-agile",
+             "panzk/crossing-counter-sbf", "panzk/agile-kat", "panzk/fp-ragged", "panzk/fp-bank-product",
+             "panzk/sem-vm-tx", "panzk/recorded-shapes", "panzk/zolean-genesis"]
+    missing = []
+    for line in Path("scripts/artifacts.tsv").read_text().splitlines():
+        fields = line.split("\t")
+        if fields[0] in jobs and any(not Path(p).exists() for p in fields[5].split()):
+            missing.append(fields[0])
+    if missing:
+        run("scripts/emit-all", "--reuse", *missing)
+    lean = ROOT / "dreggference/lean"
+    run("lake", "build", "-q", "evm-order-escrow", "evm-order-gate", cwd=lean)
+    images = {"vault_node.so": sha(VAULT)}
+    for var, name in [("EVM_ORDER_GATE", "evm-order-gate"), ("EVM_ORDER_ESCROW", "evm-order-escrow")]:
+        os.environ[var] = str(lean / ".lake/build/bin" / name)
+        images[name] = sha(os.environ[var])
+    for crate, var in [("dsig-solana-sbf", "DSIG_SOLANA_SBF_SO"), ("solana-squared-sbf", "SOLANA_SQUARED_SBF_SO")]:
+        name = crate.replace("-", "_") + ".so"
+        dest = ROOT / "target/protocol-sbf"
+        run("cargo-build-sbf", "--manifest-path", f"dsig-v2/crates/{crate}/Cargo.toml",
+            "--sbf-out-dir", dest, "--arch", "v3", "--", "--locked")
+        os.environ[var] = str(dest / name)
+        images[name] = sha(os.environ[var])
+    for path in ("panzk/crates/panzk-zkvm/artifacts/polytope_margin/bands4.slbc",
+                 "dsig-v2/crates/dsig-slab/descriptors/structured_priced_lengths.slbc",
+                 "dsig-v2/crates/dsig-slab/descriptors/structured_priced_lengths.slrn"):
+        images[Path(path).name] = sha(path)
+    return images
+
+
+def bench(crate, target, name, ignored=True):
+    # Reuse the checked protocol journeys, including their negative controls.
+    cmd = ["cargo", "test", "--release", "--locked", "-q", "-p", crate, *target, "--",
+           "--exact", name, "--nocapture", "--test-threads=1"]
+    log = run(*cmd, *(["--ignored"] if ignored else []), capture=True)
+    one(r"^test result: ok\. 1 passed; 0 failed;", log)
+    return log
+
+
+def admission_files():
+    # Match escrow_shards' newest-file rule for the genesis and upgrade DAGs.
+    base = Path(os.environ.get("SSQ_ADMISSIONS", ROOT / "target/solana-squared-certs")).resolve()
+    os.environ["SSQ_ADMISSIONS"] = str(base)
+    inputs = {}
+    for spec in ("direct", "direct_admitted", "tree", "tree_admitted", "migrate_a_b",
+                 "pareto_a_b", "binding_a_b", "follows_a_b", "binding_b_a", "follows_b_a"):
+        paths = [p for p in base.glob(f"zklean_agile_shard_{spec}-*.zolean")
+                 if p.is_file() and not p.is_symlink()]
+        if paths:
+            newest = max(p.stat().st_mtime_ns for p in paths)
+            path, = [p for p in paths if p.stat().st_mtime_ns == newest]
+            inputs[path.name] = sha(path)
+    return inputs
+
+
+def collect(samples):
+    log = run("cargo", "run", "--release", "--locked", "-q", "-p", VM, "--example", EXAMPLE,
+              "--", str(samples), capture=True)
+    sizes, raw, inner = {}, {}, {}
+    for line in log.splitlines():
+        if line.startswith("SIZE "):
+            _, name, *values = line.split()
+            group = sizes.setdefault(name, {})
+            for field in values:
+                key, value = field.split("=")
+                if group.setdefault(key, int(value)) != int(value):
+                    raise ValueError(f"Non-reproducible size for {name}.{key}")
+        elif line.startswith("TIME "):
+            _, name, reps, elapsed = line.split()
+            if inner.setdefault(name, int(reps)) != int(reps) or int(elapsed) <= 0:
+                raise ValueError(line)
+            raw.setdefault(name, []).append(int(elapsed))
+    summary = {}
+    for name, values in raw.items():
+        if len(values) != samples + 1:
+            raise ValueError(f"Missing samples for {name}")
+        times = sorted(t / inner[name] / 1e6 for t in values[1:])
+        median = statistics.median(times)
+        row = dict(inner=inner[name], elapsed_ns=values[1:], median_ms=median,
+                   p95_ms=times[math.ceil(0.95 * samples) - 1])
+        if name.startswith("flow.") or name == "fmd.scan":
+            count = sizes["fmd"]["notes"] if name == "fmd.scan" else sizes[name]["orders"]
+            row["per_second"] = count * 1000 / median
+        summary[name] = row
+    for stage, expected in [("before", (2, 33, 95, 0)), ("factored", (1, 31, 93, 0))]:
+        if cost(sizes, stage) != expected:
+            raise ValueError(f"Unexpected priced-lengths costs: {sizes}")
+    if sizes["spend"]["proof_bytes"] + 192 != sizes["spend"]["wire_bytes"]:
+        raise ValueError("Unexpected receiver spend framing")
+    if not 0 < sizes["svp3"]["mldz1_bytes"] < sizes["svp3"]["proof_bytes"] < sizes["svp3"]["wire_bytes"]:
+        raise ValueError("Inconsistent presentation sizes")
+    result = dict(sizes=sizes, timings=summary)
+    recovery = bench("wallet-authority", ["--test", "naming_paper_costs"], "recovery_proof")
+    result["pqtr16"] = dict(
+        prove_ms=float(one(r"COST recovery\.prove = ([\d.]+) ms", recovery)),
+        verify_ms=float(one(r"COST recovery\.verify = ([\d.]+) ms", recovery)),
+        repeat_verify_ms=float(one(r"COST recovery\.verify_again = ([\d.]+) ms", recovery)),
+        wire_bytes=int(one(r"COST recovery\.proof = (\d+) bytes", recovery)))
+    rights = bench(VM, ["--test", "solana_squared_e2e"], RIGHT, ignored=False)
+    quote, pay = one(r"a right out of a frozen vault: the quote (\d+) CU, the payment (\d+) CU", rights)
+    result["rights"] = dict(quote_cu=int(quote), pay_cu=int(pay),
+        note_pay_cu=int(one(r"a note of a right out of a frozen vault: the payment (\d+) CU", rights)))
+    evm = bench(VM, ["--test", "solana_squared_e2e"], GATE)
+    admission = {}
+    for entry in ("stageFront", "admitBatch"):
+        gas, data, signed = map(int, one(entry + r" used (\d+) gas, (\d+) calldata bytes, at most (\d+) signed bytes", evm))
+        if not (0 < data < signed < 131072 and 0 < gas < 2**24):
+            raise ValueError(f"Transaction limits exceeded by {entry}")
+        admission[entry] = dict(gas=gas, calldata_bytes=data, max_signed_bytes=signed)
+    total = sum(x["gas"] for x in admission.values())
+    result["evm"] = dict(transactions=admission, total_gas=total,
+                         admission_gas_per_fill=[dict(fills=n, gas=total/n) for n in (1, 64, 1024, 65536)])
+    inputs = admission_files()
+    agile = bench(VM, ["--lib"], AGILE)
+    source = one(r"ESCROW_FACTORY source=(\S+) ", agile)
+    if source == "checked-files":
+        if len(inputs) != 10 or inputs != admission_files():
+            raise ValueError("Admission cache changed during verification")
+    else:
+        inputs = {}  # A partial cache does not identify the certificates the prover constructed.
+    cert, leg, us = one(r"ESCROW_DEFER shards=8 proof_bytes=(\d+) leg_bytes=(\d+) verify_us=(\d+)", agile)
+    peak = one(r"ESCROW_RESULT certified=true shards=8 vmhwm_kib=(\d+)", agile)
+    if not (0 < int(cert) < int(leg) and int(peak) > 0 and int(us) > 0):
+        raise ValueError("Missing receiver metrics")
+    result["zolean"] = dict(cert_bytes=int(cert), leg_bytes=int(leg), verify_ms=int(us)/1000,
+                            receiver_peak_kib=int(peak), shards=8, source=source, input_sha256=inputs)
+    return result
+
+
+def cost(sizes, stage):
+    c = sizes["word." + stage]
+    return tuple(c[k] for k in ("mul", "and", "shifted", "shout"))
+
+
+FIXTURES = {
+    "spend": "DRGPOOL5 Standard128 receiver, depth 12, index 9 of 10, 5000 → 2000 + 3000 + 0, dummy second input",
+    "svp3": "SVP3 Everyday80, ADA SD-JWT, 8 digests, 2 hidden claims, zero scope, MLDZ1 ML-DSA-65 issuer, ES256 holder",
+    "bands": "PolytopeMargin Standard128, bands4.slbc, 8 sets, sizes [8,7,3,5], salt [13,17]",
+    "dealer.quote": "ScoringDealer Q62 quadratic B-spline, grid 0 to 100 by 5, b = 2²⁰, receive [0,500000,0]",
+    "dealer.project": "Hull projection, same 3 legs and grid, inventory [0,500000,0]",
+    "dealer.hull": "Exact rational and rounded Q62 checks of that projection",
+    "ladder.sweep": "DLV2 clone and sweep, 64 lots priced 101–164, buy 40, sell 8, cursor 0 → 32",
+    "ladder.tap": "DLV2 clone and tap-out at price 116, bin 16 of 64 after sweep",
+    "gauge.tick": "AutopoieticVenue TickGauge, 20 bins, 2000 shares at bin 10, 50 slots, no feeds",
+    "word.run_ok": "Word64 runOkFast (Rust run_ok), decoded structured_priced_lengths SLBC and SLRN, 3 inputs",
+    "word.search": "Supercompile the same ULEB128 pair and unit price with default weights",
+    "toprf.blind": "TOPRF v4 blind, rank 12, d = 3072, mod 2⁶⁴, epoch 7, input desk",
+    "toprf.eval": "TOPRF v4 evaluate both shares serially, seats 0 and 2 of 3, checked local opening",
+    "toprf.unblind": "TOPRF v4 combine and unblind the same quorum",
+    "vpir.read": "Active vPIR, pinned descriptor for 1000 one-slot records, 3 tables",
+    "vpir.ask": "vPIR setup and query, scoped desk record 500",
+    "vpir.answer": "vPIR mirror answer, same query",
+    "vpir.finish": "vPIR finish and authenticate the returned record",
+    "fmd.scan": "PqMultiKeyFmd, 4 serial mirror scans and intersection, γ = 3 each, 1000 matching notes",
+    "flow": "FlowCurve, alternating unit buys at ticks 64–127 and sells at 0–63, 128 ticks, 1 good, 3 of 4 shares, UnimodularClearing",
+    "zolean": "certified_packed_escrow_upgrade, .zolean chain → tree, 2 admission + 5 equivalence + 1 migration shards",
+    "pqtr16": "naming_paper_costs recovery_proof, 2 of 3 guardians padded to 8, seat 0, request lane 1, 15 public words, 0 nullifiers",
+    "vault": "vault_node.so, SOL, 2 deposits settled and a third reclaimed, 0 outbox exits, preloaded decider receipts",
+    "rights": "solana_squared_sbf.so frozen_step_bearer_redemption, dealer issues 10000000 units, 6000000 shielded",
+    "evm": "WhirOrderGate Jaune EvmJohnson128, the_escrow_settles_by_the_records, 1 fill and 1 expiry",
+}
+
+
+def render(report):
+    m, s, t = report["environment"], report["sizes"], report["timings"]
+    fixtures = report["fixtures"]
+    lines = ["# Solana² protocol costs", "",
+             f"All tables below come from `{m['commit']}` on {m['cpu']} "
+             f"({m['physical_cores']} cores, {m['threads']} logical CPUs, Linux {m['arch']}). "
+             f"Rust {m['rust']}, locked release builds, LTO off, 16 codegen units, "
+             f"`RAYON_NUM_THREADS={m['threads']}`. The harness runs one fixture at a time on a shared worker.",
+             "", "Run from that revision at the repository root on the burst worker.", "",
+             f"`{m['command']}`", "",
+             "Use Python 3.11 or newer, the repository’s Lean and Rust toolchains and `cargo-build-sbf`. The [driver](../../scripts/protocol-benchmarks) builds missing inputs, runs the "
+             "[example](../../panzk/crates/panzk-zkvm/examples/protocol_benchmarks.rs) and checked end-to-end fixtures, "
+             "then writes `target/protocol-benchmarks/benchmarks.json` and `benchmarks.md`. "
+             "Use a clean checkout or artifacts emitted at that revision. The first run can also prove the upgrade shards. "
+             "Set `SSQ_ADMISSIONS` to a populated certificate directory to save that work. The receiver checks the certificates again.",
+             "",
+             f"Each latency distribution uses {m['samples']} observations after one discarded warm-up. "
+             "Times are wall milliseconds per operation. The median uses the middle sample and p95 uses nearest rank. "
+             "The calls column gives repetitions per observation, including disposal of intermediate results. Throughput divides input count by median seconds. "
+             "Single observations are marked separately. The JSON keeps timed totals in nanoseconds and program hashes. "
+             "Inputs and order are fixed. Recovery and fresh upgrade proofs use system entropy. Their byte counts, wall times and peak memory can vary.", ""]
+
+    def table(cols, rows):
+        lines.extend(["| " + " | ".join(cols) + " |", "|---|" + "---:|" * (len(cols)-1)])
+        lines.extend("| " + " | ".join(map(str, row)) + " |" for row in rows)
+        lines.append("")
+
+    def times(k):
+        return [f"{t[k][field]:.6f}" for field in ("median_ms", "p95_ms")]
+
+    def latencies(names):
+        table(["Fixture", "Calls", "Median ms", "p95 ms"],
+              ([fixtures[k], t[k]["inner"], *times(k)] for k in names))
+
+    lines.extend(["## Shielded spend, zero-PII credential and margin proofs", "",
+        "The wire column counts the serialized receiver spend, SVP3 presentation or slab proof. "
+        "Proof bytes exclude the spend’s public words and the presentation’s header, holder message and blob framing. "
+        "SVP3 passes the scope tag and port commitment separately. "
+        f"The {s['svp3']['doc_bytes']} B document yields an issuer subproof of {s['svp3']['mldz1_bytes']} B. "
+        "The spend timer bypasses the node’s success cache. Credential issuance and holder signing precede the timer. "
+        "The circuit counts are SlabCall words, AND rows, multiplication rows, reads and call instances. "
+        "For SVP3 they cover the credential circuit. The signature proofs are included in time and bytes.", ""])
+    table(["Fixture", "Proof B", "Wire B", "Prove median ms", "Prove p95 ms", "Verify median ms", "Verify p95 ms"],
+          ([fixtures[k], s[k]["proof_bytes"], s[k]["wire_bytes"], *times(k+".prove"), *times(k+".verify")] for k in ("spend", "svp3", "bands")))
+    table(["Same proof fixture", "Words", "AND", "Mul", "Reads", "Calls"],
+          ([k, *(s[k][field] for field in ("words", "and_rows", "mul_rows", "reads", "calls"))] for k in ("spend", "svp3", "bands")))
+    lines.extend(["## Trading and clearing", ""])
+    latencies(["dealer.quote", "dealer.project", "dealer.hull", "ladder.sweep", "ladder.tap", "gauge.tick"])
+    lines.extend([fixtures["flow"] + ". Each batch starts with distinct funded ciphertexts. "
+        "The timer includes summing, partial decryptions, reconstruction and the exact solver on the two aggregated tier schedules. "
+        "Order encryption, network delivery and settlement are outside it.", ""])
+    table(["Orders", "B per ciphertext", "Median ms", "p95 ms", "Orders/s"],
+          ([s[k]["orders"], s[k]["ciphertext_bytes"], *times(k), f"{t[k]['per_second']:.1f}"] for k in ("flow.16", "flow.64", "flow.256")))
+    z = report["zolean"]
+    lines.extend(["## PrAOD upgrades and compilers", "", fixtures["zolean"] + ". "
+        f"One fresh receiver verified {z['cert_bytes']} certificate bytes in {z['verify_ms']:.3f} ms "
+        f"for a {z['leg_bytes']} B leg. "
+        f"Peak RSS was {z['receiver_peak_kib']} KiB for the whole receiver, including genesis and the subsequent private exit. "
+        "The timer measures the decoded upgrade check alone. "
+        f"The factory reported `{z['source']}`. The JSON identifies reused files by SHA-256.", ""])
+    latencies(["word.run_ok", "word.search"])
+    w = s["word"]
+    lines.extend([f"The input circuit and schedule use {w['slbc_bytes']} and {w['slrn_bytes']} bytes with {w['definitions']} definitions. "
+        "The certificate checker replays the rewrite. In order of multiplication rows, AND rows, shifted terms and Shout lookups, "
+        f"the fixed certificate takes `{cost(s, 'before')}` to `{cost(s, 'factored')}` by removing two unused "
+        "words and factoring the common price. The timed search also substitutes the decoded quantities, "
+        f"reaching `{cost(s, 'after')}`. Both output schedules and certificates pass the checker.", "", "## Directory and recovery", ""])
+    latencies(["toprf.blind", "toprf.eval", "toprf.unblind", "vpir.read", "vpir.ask", "vpir.answer", "vpir.finish", "fmd.scan"])
+    d, v, f, p = s["toprf"], s["vpir"], s["fmd"], report["pqtr16"]
+    lines.extend([f"TOPRF uses {d['params_bytes']} serialized parameter bytes. The request payload per seat is "
+        f"{d['vector_bytes']} little-endian vector bytes plus a {d['commitment_bytes']}-byte commitment. "
+        f"A share is {d['share_bytes']} bytes and the result is {d['result_bytes']} bytes. "
+        "These are field widths. Transport framing and a remote request proof are excluded. "
+        "The local witness check runs outside the timers.", "",
+        f"The vPIR descriptor is {v['descriptor_bytes']} B. For a {v['record_bytes']} B sealed record, "
+        f"the query including evaluation key is {v['query_bytes']} B and the reply is {v['reply_bytes']} B. "
+        f"Scanning {f['flag_bytes']} B flags took four scans per note and reached {t['fmd.scan']['per_second']:.1f} notes/s.", "",
+        fixtures["pqtr16"] + f". One warm Standard128 proof was {p['wire_bytes']} B, "
+        f"proved in {p['prove_ms']:.3f} ms. Verification took {p['verify_ms']:.3f} ms on first use "
+        f"and {p['repeat_verify_ms']:.3f} ms on repeat.", ""])
+    a, b = s["vault"], report["rights"]
+    lines.extend(["## Solana settlement and frozen WindOut", "", "Each row measures one successful LiteSVM transaction. "
+        "The Lean vault consumes a preloaded decider receipt for settlement and escape. "
+        "The Step bearer-right fixture uses the separate Rust program. Its note payment excludes proof staging.", "",
+        fixtures["vault"] + ". " + fixtures["rights"] + ".", ""])
+    table(["Program and operation", "CU"], [
+        ("vault_node.so OP_ENQUEUE, 4000000 lamports, empty payload", a["enqueue_cu"]),
+        ("vault_node.so OP_SETTLE, 6000000 lamports consumed", a["settle_cu"]),
+        ("vault_node.so reclaim third deposit of 2500000 and freeze at slot 301", a["reclaim_cu"]),
+        ("vault_node.so OP_ESCAPE_FROZEN, 6000000 lamports", a["escape_cu"]),
+        ("Step issuer quote, 4000000 units", b["quote_cu"]),
+        ("Step signed bearer-right payment, 4000000 units", b["pay_cu"]),
+        ("Step note bearer-right payment, 6000000 units", b["note_pay_cu"])])
+    e = report["evm"]
+    lines.extend(["## Osaka admission", "", fixtures["evm"] + ". Transaction gas includes intrinsic and calldata gas. "
+        "The signed size is an upper bound for a type-2 transaction.", ""])
+    table(["Call", "Calldata B", "Max signed B", "Gas"],
+          ([k, e["transactions"][k]["calldata_bytes"], e["transactions"][k]["max_signed_bytes"], e["transactions"][k]["gas"]]
+           for k in ("stageFront", "admitBatch")))
+    lines.extend([f"Admission alone costs {e['total_gas']} gas on this batch. "
+        "The following projections divide that fixed bill by a hypothetical fill count. "
+        "They exclude funding, leaf proofs and settlement. Only the two-record case ran.", ""])
+    table(["Assumed fills", "Admission gas/fill"], ([x["fills"], f"{x['gas']:.4f}"] for x in e["admission_gas_per_fill"]))
+    return "\n".join(lines)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--samples", type=int, default=21, help="timed observations per distribution")
+    samples = parser.parse_args().samples
+    if samples < 1 or samples % 2 == 0:
+        parser.error("expected a positive odd sample count")
+    if platform.system() != "Linux" or len(os.sched_getaffinity(0)) != 48:
+        parser.error("run on a Linux burst worker with 48 logical CPUs")
+    os.chdir(ROOT)
+    out = ROOT / "target/protocol-benchmarks"
+    out.mkdir(parents=True, exist_ok=True)
+    os.environ.update(TMPDIR=str(out), CARGO_PROFILE_RELEASE_LTO="false",
+                      CARGO_PROFILE_RELEASE_CODEGEN_UNITS="16", CARGO_BUILD_JOBS="16",
+                      RAYON_NUM_THREADS="48")
+    run("git", "diff", "--quiet", "HEAD", "--")
+    info = Path("/proc/cpuinfo").read_text().split("\n\n")[0]
+    cores = run("lscpu", "-p=CORE,SOCKET", capture=True).splitlines()
+    meta = dict(commit=run("git", "rev-parse", "HEAD", capture=True).strip(),
+                cpu=one(r"^model name\s*:\s*(.+)$", info), arch=platform.machine(),
+                physical_cores=len({c for c in cores if not c.startswith("#")}),
+                threads=len(os.sched_getaffinity(0)), samples=samples,
+                rust=run("rustc", "--version", capture=True).split()[1],
+                command=RUN if samples == 21 else f"{RUN} --samples {samples}")
+    report = dict(environment=meta, fixtures=FIXTURES, images_sha256=prepare())
+    report.update(collect(samples))
+    guide = render(report)
+    (out / "benchmarks.json").write_text(json.dumps(report, indent=2, sort_keys=True, allow_nan=False) + "\n")
+    (out / "benchmarks.md").write_text(guide)
+    print(guide)
+
+
+if __name__ == "__main__":
+    main()
