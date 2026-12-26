@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import SolanaLift.SolanaSquaredTop
+import Svm.Spec.Block
 import PanZk.Zkvm.SolanaSquaredBook.Boundary
 import PanZk.Zkvm.SolanaSquaredBook.ClosedSound
 
@@ -18,7 +19,7 @@ namespace SolanaLift.SolanaSquared.Whole
 open PanZk.Zkvm SolanaLift.SolanaSquared
 open PanZk.Zkvm.SolanaSquared (Backend Config L2State Exec Action applyAll native supply net AllHomed Agreed Ideal)
 open PanZk.Zkvm.SolanaSquared.Book (Comp Asked Dg Word Left BookStep BookCfg TakesSigs Discharge Good StateIn RootIn NextDeposits Crossing rootOf chain ChainIn inBlocks outBlocks zeroAc exitsOf amt
-  Native Seen l1Backend l1Backend_sigs Backed backed_stays Vault Under Reached Moves Port Acts amt_append Broken
+  Native Seen EvItem wide l1Backend l1Backend_sigs Backed backed_stays Vault Under Reached Moves Port Acts amt_append Broken
   Permutation Seal ClosedStep closedBackend closedBackend_keys closedBackend_orders TakesKeys TakesOrders RunsHere Order stOf feeW dg_of_words Ac)
 
 set_option autoImplicit false
@@ -229,10 +230,126 @@ theorem grounded_acts [Nonempty P] (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) (
     simp only [flows_]
     omega
 
-/-- **Where what a program wrote on the ledger comes from.** L1 ran the message itself; or the closed book ran an order that says so. -/
-theorem written {N : Native M} {s s' : L2State} {e : Exec (Evident M)} (h : PanZk.Zkvm.SolanaSquared.apply cfg (everything H Q π N inst) s (.exec e) = some s') (some_ : e.writes ≠ []) :
-    (∃ m tx fee items slot, (N.carries m = some (tx, fee, items) ∨ N.ordered m = some (tx, fee, items)) ∧ PanZk.Zkvm.SolanaSquared.statementOf s e = stOf tx slot fee items) ∨
-      ∃ o : Order, o.Runs H ∧ RunsHere π inst o.here ∧ PanZk.Zkvm.SolanaSquared.statementOf s e = stOf (o.tx H π) o.slot feeW (o.items H π) := by
+/-- A decoded transaction committed at this slot. The fee, the keys that the bank
+admitted as writable, and their before and after images belong to this one run. -/
+def NativeRun (r : Reading) (name : Svm.Pubkey → PanZk.Zkvm.SolanaSquared.Key)
+    (decode : M → Option (Dg × Svm.Txn)) (slot : Nat) (m : M) (tx : Dg) (fee : Word) (items : List EvItem) : Prop :=
+  ∃ (t : Svm.Txn) (b next : Svm.SlotBank) (o : Svm.ExecutedTxn),
+    decode m = some (tx, t) ∧ b.slot = slot ∧
+    Svm.executeTxn b.toBank t = .ok (.executed o none) ∧ b.commit t (.executed o none) = .ok next ∧
+    fee.toNat = o.signatureFee + o.admitted.budget.priorityFee ∧
+    ∀ k old new, EvItem.write k old new ∈ items →
+      ∃ (i : Nat) (p : Svm.Pubkey), o.admitted.keys[i]? = some p ∧ o.admitted.writable[i]? = some true ∧ name p = wide k ∧
+        old = (b.account p).map r.account ∧ new = r.account (next.get p)
+
+/-- The two native entry points use the same decoder and bank interpretation.
+The ordered entry point carries no claim about a packet signature. -/
+structure NativeRuns (r : Reading) (name : Svm.Pubkey → PanZk.Zkvm.SolanaSquared.Key)
+    (decode : M → Option (Dg × Svm.Txn)) (slot : Nat) (N : Native M) : Prop where
+  carried : ∀ m tx fee items, N.carries m = some (tx, fee, items) → NativeRun r name decode slot m tx fee items
+  ordered : ∀ m tx fee items, N.ordered m = some (tx, fee, items) → NativeRun r name decode slot m tx fee items
+
+/-- Derive effects directly from the bank's writable account indices. -/
+def nativeEffect (r : Reading) (key : Svm.Pubkey → Dg) (b next : Svm.SlotBank) (o : Svm.ExecutedTxn)
+    (i : Nat) : Option EvItem :=
+  match o.admitted.keys[i]? with
+  | some p => if o.admitted.writable[i]? = some true then
+      some (.write (key p) ((b.account p).map r.account) (r.account (next.get p))) else none
+  | none => none
+
+/-- A concrete producer for either entry point. An ordered run starts with the queue marker. -/
+noncomputable def runNative (r : Reading) (key : Svm.Pubkey → Dg) (decode : M → Option (Dg × Svm.Txn))
+    (bank : M → Svm.SlotBank) (slot : Nat) (ordered : Bool) (m : M) : Option (Dg × Word × List EvItem) :=
+  match decode m with
+  | some (tx, t) =>
+    let b := bank m
+    if b.slot = slot then
+      match Svm.executeTxn b.toBank t with
+      | .ok (.executed o none) =>
+        match b.commit t (.executed o none) with
+        | .ok next =>
+          let charge := o.signatureFee + o.admitted.budget.priorityFee
+          if charge < 2 ^ 64 then
+            let es := (List.range o.admitted.keys.size).filterMap (nativeEffect r key b next o)
+            some (tx, BitVec.ofNat 64 charge, if ordered then .posted :: es else es)
+          else none
+        | _ => none
+      | _ => none
+    else none
+  | _ => none
+
+theorem runNative_ok {r : Reading} {key : Svm.Pubkey → Dg} {decode : M → Option (Dg × Svm.Txn)}
+    {bank : M → Svm.SlotBank} {slot : Nat} {ordered : Bool} {m : M} {tx : Dg} {fee : Word} {items : List EvItem}
+    (h : runNative r key decode bank slot ordered m = some (tx, fee, items)) :
+    NativeRun r (fun p => wide (key p)) decode slot m tx fee items := by
+  unfold runNative at h
+  split at h <;> try contradiction
+  rename_i tx' t dec
+  dsimp only at h
+  split at h <;> try contradiction
+  rename_i now
+  split at h <;> try contradiction
+  rename_i o ran
+  split at h <;> try contradiction
+  rename_i next committed
+  split at h <;> try contradiction
+  rename_i fits
+  cases h
+  refine ⟨t, bank m, next, o, dec, now, ran, committed, ?_, ?_⟩
+  · rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt fits]
+  · intro k old new mem
+    have inside : EvItem.write k old new ∈
+        (List.range o.admitted.keys.size).filterMap (nativeEffect r key (bank m) next o) := by
+      split at mem
+      · exact (List.mem_cons.mp mem).resolve_left (by intro e; cases e)
+      · exact mem
+    obtain ⟨i, _, effect⟩ := List.mem_filterMap.mp inside
+    unfold nativeEffect at effect
+    split at effect <;> try contradiction
+    rename_i p kp
+    split at effect <;> try contradiction
+    rename_i writable
+    cases effect
+    exact ⟨i, p, kp, writable, rfl, rfl, rfl⟩
+
+theorem bank_native_runs (N : Native M) (r : Reading) (key : Svm.Pubkey → Dg)
+    (decode : M → Option (Dg × Svm.Txn)) (bank : M → Svm.SlotBank) (slot : Nat) :
+    NativeRuns r (fun p => wide (key p)) decode slot { N with
+      carries := runNative r key decode bank slot false
+      ordered := runNative r key decode bank slot true } :=
+  ⟨fun _ _ _ _ h => runNative_ok h, fun _ _ _ _ h => runNative_ok h⟩
+
+/-- A tuple for a message that fails decoding cannot count as either native execution. -/
+#tooth tooth_native_undecodable : ∀ {r : Reading} {name : Svm.Pubkey → PanZk.Zkvm.SolanaSquared.Key}
+    {decode : M → Option (Dg × Svm.Txn)} {slot : Nat} {N : Native M} {m : M},
+    NativeRuns r name decode slot N → decode m = none → N.carries m = none ∧ N.ordered m = none := by
+  intro r name decode slot N m runs bad
+  have no : ∀ tx fee items, ¬ NativeRun r name decode slot m tx fee items := by
+    rintro tx fee items ⟨_, _, _, _, dec, -⟩
+    rw [bad] at dec
+    cases dec
+  constructor
+  · cases h : N.carries m with
+    | none => rfl
+    | some val => obtain ⟨tx, fee, items⟩ := val; exact absurd (runs.carried _ _ _ _ h) (no _ _ _)
+  · cases h : N.ordered m with
+    | none => rfl
+    | some val => obtain ⟨tx, fee, items⟩ := val; exact absurd (runs.ordered _ _ _ _ h) (no _ _ _)
+
+/-- A nonempty write has the execution of the very message in the evidence.
+The native cases require the interpreter agreement for both entry points.
+The closed book supplies its own run of the indicated order. -/
+theorem written {N : Native M} {s s' : L2State} {e : Exec (Evident M)} {r : Reading}
+    {name : Svm.Pubkey → PanZk.Zkvm.SolanaSquared.Key} {decode : M → Option (Dg × Svm.Txn)}
+    (runs : NativeRuns r name decode s.slot N)
+    (h : PanZk.Zkvm.SolanaSquared.apply cfg (everything H Q π N inst) s (.exec e) = some s') (some_ : e.writes ≠ []) :
+    (∃ m tx fee items slot,
+      ((e.evidence = .bytecode (.inl (.tx m)) ∧ N.carries m = some (tx, fee, items)) ∨
+       (e.evidence = .ordered (.inl (.tx m)) ∧ N.ordered m = some (tx, fee, items))) ∧
+      PanZk.Zkvm.SolanaSquared.statementOf s e = stOf tx slot fee items ∧
+      NativeRun r name decode slot.toNat m tx fee items) ∨
+    ∃ o : Order, e.evidence = .ordered (.inr (.some o)) ∧ o.Runs H ∧ RunsHere π inst o.here ∧
+      PanZk.Zkvm.SolanaSquared.statementOf s e = stOf (o.tx H π) o.slot feeW (o.items H π) := by
   classical
   obtain ⟨_, evid, _⟩ := PanZk.Zkvm.SolanaSquared.clear_some (PanZk.Zkvm.SolanaSquared.exec_clears h).2
   have acc := evid.resolve_left some_
@@ -241,24 +358,31 @@ theorem written {N : Native M} {s s' : L2State} {e : Exec (Evident M)} (h : PanZ
     rw [ev] at acc
     rcases p with p | p
     · cases p with
-      | tx m => obtain ⟨tx, fee, items, slot, a, b⟩ := of_decide_eq_true acc; exact .inl ⟨m, tx, fee, items, slot, .inl a, b⟩
+      | tx m =>
+        obtain ⟨tx, fee, items, slot, a, b⟩ := of_decide_eq_true acc
+        have atSlot : s.slot = slot.toNat := congrArg PanZk.Zkvm.SolanaSquared.SvmStatement.slot b
+        exact .inl ⟨m, tx, fee, items, slot, .inl ⟨rfl, a⟩, b, atSlot ▸ runs.carried _ _ _ _ a⟩
       | _ => cases acc
     · cases acc
   | ordered p =>
     rw [ev] at acc
     rcases p with p | p
     · cases p with
-      | tx m => obtain ⟨tx, fee, items, slot, a, b⟩ := of_decide_eq_true acc; exact .inl ⟨m, tx, fee, items, slot, .inr a, b⟩
+      | tx m =>
+        obtain ⟨tx, fee, items, slot, a, b⟩ := of_decide_eq_true acc
+        have atSlot : s.slot = slot.toNat := congrArg PanZk.Zkvm.SolanaSquared.SvmStatement.slot b
+        exact .inl ⟨m, tx, fee, items, slot, .inr ⟨rfl, a⟩, b, atSlot ▸ runs.ordered _ _ _ _ a⟩
       | _ => cases acc
     · cases p with
       | none => cases acc
       | some o =>
         obtain ⟨runs, names, -, st⟩ := of_decide_eq_true acc
-        exact .inr ⟨o, runs, names, st⟩
+        exact .inr ⟨o, rfl, runs, names, st⟩
   | builtin p => rw [ev] at acc; rcases p with p | p <;> cases acc
 end
 
 end SolanaLift.SolanaSquared.Whole
 
 #assert_std_axioms SolanaLift.SolanaSquared.Whole.everything_takes SolanaLift.SolanaSquared.Whole.checked_runs SolanaLift.SolanaSquared.Whole.grounded_opened SolanaLift.SolanaSquared.Whole.grounded_acts
-  SolanaLift.SolanaSquared.Whole.written SolanaLift.SolanaSquared.Whole.Waits.acts
+  SolanaLift.SolanaSquared.Whole.runNative_ok SolanaLift.SolanaSquared.Whole.bank_native_runs
+  SolanaLift.SolanaSquared.Whole.written SolanaLift.SolanaSquared.Whole.tooth_native_undecodable SolanaLift.SolanaSquared.Whole.Waits.acts

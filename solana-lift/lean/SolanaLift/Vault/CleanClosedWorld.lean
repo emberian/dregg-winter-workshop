@@ -1,5 +1,10 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import SolanaLift.Vault.Clean
+import Dsig.Tooth
+import Svm.Proof.Exec.Context
+import Svm.Proof.Invocation
+import SolanaLift.Vault.Sends
+import Svm.Spec.Bytes
 import SolanaLift.Vault.Stake
 import SolanaLift.Vault.Trampoline
 import SolanaLift.Vault.Stages
@@ -135,6 +140,26 @@ def StakeInvokes (q : List UInt64) : Prop :=
     Stake.build = .ok out ∧ LaysOut S ∧ Answers h S ∧ Entry vm ∧ Flat vm.mem ∧
     Accepts out.prog h k vm v ∧ InvokedIn S Stake.statements k 0 Stake.main vm.mem q
 
+/-- A refusal experiment on the accepted machine's terminal memory establishes
+the invocation witness using the corresponding compiler correctness theorem. -/
+theorem CleanInvokes.of_denied {S : Runtime} {out : Assembled} {h : SyscallHandler}
+    {vm v : VmState} {k : Nat} {q : List UInt64} (b : Clean.build = .ok out)
+    (K : LaysOut S) (hs : Answers h S) (E : Entry vm) (F : Flat vm.mem)
+    (run : Accepts out.prog h k vm v)
+    (denied : Clean.main.eval (S.only (· != q)) Clean.statements k 0 vm.mem ≠ .ok v.mem) :
+    CleanInvokes q :=
+  ⟨S, out, h, vm, v, k, b, K, hs, E, F, run, v.mem, clean_accepted b hs E run, denied⟩
+
+/-- A refusal experiment on the accepted machine's terminal memory establishes
+the invocation witness using the corresponding compiler correctness theorem. -/
+theorem StakeInvokes.of_denied {S : Runtime} {out : Assembled} {h : SyscallHandler}
+    {vm v : VmState} {k : Nat} {q : List UInt64} (b : Stake.build = .ok out)
+    (K : LaysOut S) (hs : Answers h S) (E : Entry vm) (F : Flat vm.mem)
+    (run : Accepts out.prog h k vm v)
+    (denied : Stake.main.eval (S.only (· != q)) Stake.statements k 0 vm.mem ≠ .ok v.mem) :
+    StakeInvokes q :=
+  ⟨S, out, h, vm, v, k, b, K, hs, E, F, run, v.mem, stake_accepted b hs E run, denied⟩
+
 /-- Transaction call stack with Solana's runtime rule (`ReentrancyNotAllowed` except direct self-CPI). -/
 inductive Stack (I : List UInt64) : List (List UInt64) → Prop where
   | sent (p : List UInt64) : Stack I [p]
@@ -155,8 +180,8 @@ theorem StakeInvokes.outside {q : List UInt64} (i : StakeInvokes q) : Clean.outs
   obtain ⟨S, out, h, vm, v, k, -, K, -, -, F, -, i⟩ := i
   exact stake_invokes K F i
 
-/-- **No program invoked while `vault_node.so` waits on the stack can ever re-enter `vault_node.so`.** -/
-theorem never_within_itself {I : List UInt64} (own : Clean.outside I = false) {st : List (List UInt64)}
+/-- Count in the abstract stack with the repeat-address rule. -/
+theorem stack_count {I : List UInt64} (own : Clean.outside I = false) {st : List (List UInt64)}
     (s : Stack I st) : st.count I ≤ 1 := by
   induction s with
   | sent p => by_cases h : p = I <;> simp [h]
@@ -171,13 +196,14 @@ theorem never_within_itself {I : List UInt64} (own : Clean.outside I = false) {s
       · rw [List.count_eq_zero.2 m]; simp
     · simp only [beq_iff_eq, h, ite_false]; exact ih
 
-/-- **Same non-reentrancy guarantee without Solana's runtime reentrancy rule.** -/
-theorem never_within_itself' {I : List UInt64} (own : Clean.outside I = false) {st : List (List UInt64)}
-    (s : Stack' I st) : st.count I ≤ 1 := by
-  have all : ∀ {st : List (List UInt64)}, Stack' I st →
-      (I ∉ st) ∨ (∃ below, st = I :: below ∧ I ∉ below) ∨
-      ∃ q below, st = q :: I :: below ∧ Clean.outside q = true ∧ I ∉ below := by
-    intro st s
+/-- When outside programs are leaves the vault can only be on top or just
+below one outside program. -/
+def LeafPosition (I : List UInt64) (st : List (List UInt64)) : Prop :=
+  I ∉ st ∨ (∃ below, st = I :: below ∧ I ∉ below) ∨
+    ∃ q below, st = q :: I :: below ∧ Clean.outside q = true ∧ I ∉ below
+
+theorem leaf_position {I : List UInt64} {st : List (List UInt64)} (s : Stack' I st) : LeafPosition I st := by
+    unfold LeafPosition
     induction s with
     | sent p =>
       by_cases h : p = I
@@ -191,11 +217,152 @@ theorem never_within_itself' {I : List UInt64} (own : Clean.outside I = false) {
       · cases e
         exact .inr (.inr ⟨q, _, rfl, (may rfl).outside, no⟩)
       · cases e; rw [o] at leaf; cases leaf
-  rcases all s with no | ⟨b, rfl, no⟩ | ⟨q, b, rfl, o, no⟩
+
+theorem leaf_count {I : List UInt64} (own : Clean.outside I = false) {st : List (List UInt64)}
+    (s : Stack' I st) : st.count I ≤ 1 := by
+  rcases leaf_position s with no | ⟨b, rfl, no⟩ | ⟨q, b, rfl, o, no⟩
   · rw [List.count_eq_zero.2 no]; decide
   · rw [List.count_cons_self, List.count_eq_zero.2 no]; decide
   · have ne : q ≠ I := by rintro rfl; rw [own] at o; cases o
     rw [List.count_cons_of_ne ne, List.count_cons_self, List.count_eq_zero.2 no]; decide
+
+/-- Read the program index of a live SVM frame in the transaction's key table.
+Missing indices are represented by the empty list and cannot be pushed. -/
+def programAt (keys : Array Svm.Pubkey) (i : Nat) : List UInt64 :=
+  match keys[i]? with
+  | none => []
+  | some p => (List.range 4).map fun j => Svm.loadLE64 p.bytes (8 * j) 8
+
+def programs (keys : Array Svm.Pubkey) (st : List Svm.InstrFrame) : List (List UInt64) :=
+  st.map fun f => programAt keys f.instr.programIdx
+
+/-- The indices of present keys are unique, measured in the four-word representation. -/
+def UniquePrograms (keys : Array Svm.Pubkey) : Prop :=
+  ∀ i j, programAt keys i ≠ [] → programAt keys i = programAt keys j → i = j
+
+/-- It suffices to check distinctness of the decoded keys at bounded indices. -/
+theorem unique_programs {keys : Array Svm.Pubkey}
+    (distinct : ∀ i j, i < keys.size → j < keys.size → i ≠ j → programAt keys i ≠ programAt keys j) :
+    UniquePrograms keys := by
+  intro i j present same
+  have bound : ∀ k, programAt keys k ≠ [] → k < keys.size := by
+    intro k h
+    refine Classical.byContradiction fun bad => ?_
+    exact h (by rw [programAt, Array.getElem?_eq_none (by omega)])
+  exact Classical.byContradiction (fun ne =>
+    distinct i j (bound i present) (bound j (same ▸ present)) ne same)
+
+/-- A spine of successful SVM pushes with the same transaction keys. A child
+of the vault must be justified by a call of the accepted image. Intermediate
+changes to accounts and the instruction trace are immaterial. The optional
+leaf policy restricts callers, independently of the SVM push check. -/
+inductive Active (I : List UInt64) (leaf : Bool) (keys : Array Svm.Pubkey) : List Svm.InstrFrame → Prop where
+  | root {t u : Svm.TxnCtx} {i : Svm.InstrInfo} (tableEq : t.keys = keys) (empty : t.stack = [])
+      (pushed : t.push i = .ok u) : Active I leaf keys u.stack
+  | child {t u : Svm.TxnCtx} {i : Svm.InstrInfo} {top : Svm.InstrFrame} {below : List Svm.InstrFrame}
+      (tableEq : t.keys = keys) (stackEq : t.stack = top :: below) (prev : Active I leaf keys t.stack)
+      (pushed : t.push i = .ok u)
+      (call : programAt keys top.instr.programIdx = I → CleanInvokes (programAt keys i.programIdx))
+      (policy : leaf = true → Clean.outside (programAt keys top.instr.programIdx) = false) :
+      Active I leaf keys u.stack
+
+/-- A real dispatch from an empty stack starts either reachability derivation. -/
+theorem Active.topLevel {t : Svm.TxnCtx} {i : Svm.InstrInfo} {key : Svm.Pubkey}
+    (I : List UInt64) (leaf : Bool) (idx : Nat) (empty : t.stack = [])
+    (program : t.programKey? i = some key) (room : t.trace.size < Svm.maxInstructionTraceLength) :
+    Active I leaf (t.topLevelContext i idx).keys (t.topLevelContext i idx).stack := by
+  have push := Svm.TxnCtx.push_topLevel i idx empty program room
+  refine Active.root ?_ ?_ push
+  · rw [Svm.TxnCtx.topLevelContext, Svm.TxnCtx.markCurrentInstr_keys]
+  · exact empty
+
+private theorem pushed_frames {t u : Svm.TxnCtx} {i : Svm.InstrInfo} (h : t.push i = .ok u) :
+    u.stack = ⟨i, t.instrLamports i⟩ :: t.stack := by
+  rw [Svm.TxnCtx.push_ok h]
+  unfold Svm.TxnCtx.markCurrentInstr
+  repeat' split
+  all_goals rfl
+
+private theorem pushed_program {t u : Svm.TxnCtx} {i : Svm.InstrInfo} (h : t.push i = .ok u) :
+    programAt t.keys i.programIdx ≠ [] := by
+  unfold programAt
+  cases e : t.keys[i.programIdx]? with
+  | some k => simp [List.range_succ]
+  | none =>
+    have none_ : (t.programKey? i).isNone = true := by rw [Svm.TxnCtx.programKey?, e]; rfl
+    unfold Svm.TxnCtx.push at h
+    simp [none_, bind, Except.bind, throw, throwThe, MonadExceptOf.throw] at h
+
+/-- Extract the repeat-address test from the successful SVM operation itself. -/
+private theorem pushed_repeat {t u : Svm.TxnCtx} {i : Svm.InstrInfo} {top : Svm.InstrFrame}
+    {below : List Svm.InstrFrame} (h : t.push i = .ok u) (st : t.stack = top :: below)
+    (un : UniquePrograms t.keys) (mem : programAt t.keys i.programIdx ∈ programs t.keys t.stack) :
+    programAt t.keys i.programIdx = programAt t.keys top.instr.programIdx := by
+  obtain ⟨f, hf, eq⟩ := List.mem_map.1 mem
+  have ix := un _ _ (pushed_program h) eq.symm
+  have found : (top :: below).any (·.instr.programIdx == i.programIdx) = true :=
+    List.any_eq_true.mpr ⟨f, st ▸ hf, beq_iff_eq.mpr ix.symm⟩
+  by_cases last : top.instr.programIdx = i.programIdx
+  · rw [last]
+  · have refused : t.push i = .error .reentrancyNotAllowed := by
+      have first : (t.programKey? i).isNone = false := by
+        unfold Svm.TxnCtx.programKey?
+        cases k : t.keys[i.programIdx]? with
+        | none => exact absurd (by simp [programAt, k]) (pushed_program h)
+        | some _ => rfl
+      have check : ((top :: below).any (·.instr.programIdx == i.programIdx) &&
+          !(top.instr.programIdx == i.programIdx)) = true := by rw [found]; simp [last]
+      unfold Svm.TxnCtx.push
+      simp only [first, st, check, Bool.false_eq_true, ↓reduceIte, bind, Except.bind, pure, Except.pure]
+      rfl
+    rw [refused] at h
+    cases h
+
+theorem Active.stack {I : List UInt64} {leaf : Bool} {keys : Array Svm.Pubkey} {st : List Svm.InstrFrame}
+    (a : Active I leaf keys st) (un : UniquePrograms keys) : Stack I (programs keys st) := by
+  induction a with
+  | root eq empty h =>
+    rw [pushed_frames h, empty]
+    exact .sent _
+  | @child t u i top below tableEq stackEq prev pushed call policy ih =>
+    rw [pushed_frames pushed, stackEq]
+    rw [stackEq] at ih
+    apply Stack.call ih call
+    intro mem
+    rw [← tableEq] at un mem ⊢
+    exact pushed_repeat pushed stackEq un (by rw [stackEq]; exact mem)
+
+theorem Active.leaves {I : List UInt64} {keys : Array Svm.Pubkey} {st : List Svm.InstrFrame}
+    (a : Active I true keys st) : Stack' I (programs keys st) := by
+  induction a with
+  | root eq empty h =>
+    rw [pushed_frames h, empty]
+    exact .sent _
+  | child tableEq stackEq prev pushed call policy ih =>
+    rw [pushed_frames pushed, stackEq]
+    rw [stackEq] at ih
+    exact .call ih call (policy rfl)
+
+/-- No repeat of the vault in the current SVM frames of a traced invocation. -/
+theorem never_within_itself {I : List UInt64} (own : Clean.outside I = false) {t : Svm.TxnCtx}
+    (un : UniquePrograms t.keys) (active : Active I false t.keys t.stack) :
+    Stack I (programs t.keys t.stack) ∧ (programs t.keys t.stack).count I ≤ 1 :=
+  ⟨active.stack un, stack_count own (active.stack un)⟩
+
+/-- With the outside-leaf policy, the same exclusion and exact position follow
+from the pushed frames alone, without the index-uniqueness or repeat test. -/
+theorem never_within_itself' {I : List UInt64} (own : Clean.outside I = false) {t : Svm.TxnCtx}
+    (active : Active I true t.keys t.stack) : Stack' I (programs t.keys t.stack) ∧
+    LeafPosition I (programs t.keys t.stack) ∧ (programs t.keys t.stack).count I ≤ 1 :=
+  ⟨active.leaves, leaf_position active.leaves, leaf_count own active.leaves⟩
+
+/-- Even a single intervening frame cannot make a second vault frame legal. -/
+#tooth tooth_reentrant_frames : ∀ {I q : List UInt64} {st : List (List UInt64)}, Clean.outside I = false →
+    ¬ Stack I (I :: q :: I :: st) := by
+  intro I q st own stack
+  have h := stack_count own stack
+  rw [List.count_cons_self, List.count_cons, List.count_cons_self] at h
+  omega
 
 /-- Neither `vault_node.so` nor `stake.so` ever invokes the other. -/
 theorem vault_and_stake_disjoint_cpi {V Stk : List UInt64}
@@ -334,17 +501,304 @@ private theorem cut_six {S : Runtime} {fs : List Stm} {g g' : GuestMem}
   obtain ⟨m3, r5, r6⟩ := Runs.cut r
   exact ⟨u1, m1, m2, u2, m3, r1, r2, r3, r4, r5, r6⟩
 
-/-- **`trampoline.so` ALWAYS claims via `vault_node.so` (`acct 5`, `OP_CLAIM_EXIT = 4`) FIRST, and only after
-that call returns `0` invokes the external target program (`acct 6`) as its final step.** -/
+/-- Scratch starts after all 32 table pointers. A CPI can also update the
+owner, balance, length and data of a caller account, including its growth area. -/
+def scratch (hi : Nat) := [(walkP, hi - walkP)]
+def mutableRanges (c : Nat) (A L : Nat → Nat) :=
+  (walkP, input - walkP) :: (List.range c).map fun i => (A i + aOwner, span (L i) - aOwner)
+
+def smallWrites (hi : Nat) (dynamic : Bool) (s : Stm) : Bool :=
+  match s.foot with
+  | some ws => ws.all fun w => decide (walkP ≤ w.1 ∧ w.1 + w.2 ≤ hi)
+  | none => dynamic && !isInvoke s
+
+/-- For the instructions with dynamic store addresses only, check the writes
+along the executed prefix. Static stores are checked against the actual code. -/
+def DynamicWrites (S : Runtime) (l : List Stm) (g : GuestMem) : Prop :=
+  ∀ (a : List Stm) (s : Stm) (b : List Stm) (m v : GuestMem) (n d : Nat),
+    l = a ++ s :: b → Runs S Trampoline.statements a g m → s.foot = none → isInvoke s = false →
+    s.eval S Trampoline.statements (n + 1) d m = .ok v →
+    ∃ ws, Keeps ws m v ∧ ∀ w ∈ ws, walkP ≤ w.1 ∧ w.1 + w.2 ≤ input
+
+theorem dynamic_nil (S : Runtime) (g : GuestMem) : DynamicWrites S [] g := by
+  intro a s b m v n d e
+  cases a <;> cases e
+
+theorem dynamic_cons {S : Runtime} {g : GuestMem} {s : Stm} {l : List Stm}
+    (head : ∀ v n d, s.foot = none → isInvoke s = false →
+      s.eval S Trampoline.statements (n + 1) d g = .ok v →
+      ∃ ws, Keeps ws g v ∧ ∀ w ∈ ws, walkP ≤ w.1 ∧ w.1 + w.2 ≤ input)
+    (tail : ∀ m, Runs S Trampoline.statements [s] g m → DynamicWrites S l m) :
+    DynamicWrites S (s :: l) g := by
+  intro a t b m v n d e pre foot inv ev
+  cases a with
+  | nil =>
+    cases e
+    cases pre
+    exact head v n d foot inv ev
+  | cons x a =>
+    obtain ⟨rfl, rfl⟩ := List.cons.inj e
+    obtain ⟨k, j, u, one, rest⟩ := pre.cons
+    exact tail u (Runs.one one) a t b m v n d rfl rest foot inv ev
+
+private theorem inside_scratch {ws : List (Nat × Nat)} {hi : Nat} {g m : GuestMem}
+    (K : Keeps ws g m) (bounds : ∀ w ∈ ws, walkP ≤ w.1 ∧ w.1 + w.2 ≤ hi) :
+    Keeps (scratch hi) g m := by
+  refine K.widen fun w hw => ⟨_, List.mem_singleton_self _, (bounds w hw).1, ?_⟩
+  show w.1 + w.2 ≤ walkP + (hi - walkP)
+  have := (bounds w hw).2
+  omega
+
+private theorem kept_slice {S : Runtime} {g m : GuestMem} {l : List Stm} {hi : Nat} {dyn : Bool}
+    (T : Tidy S) (F : Flat g) (checked : l.all (smallWrites hi dyn) = true)
+    (dynamic : dyn = true → hi = input ∧ DynamicWrites S l g)
+    (r : Runs S Trampoline.statements l g m) : Keeps (scratch hi) g m := by
+  induction l generalizing g with
+  | nil => cases r; exact .refl F
+  | cons s l ih =>
+    rw [List.all_cons, Bool.and_eq_true] at checked
+    obtain ⟨n, d, v, e, r⟩ := r.cons
+    have step : Keeps (scratch hi) g v := by
+      have h := checked.1
+      unfold smallWrites at h
+      split at h
+      · rename_i ws foot
+        exact inside_scratch (foot_keeps T _ _ _ _ foot _ _ F e)
+          fun w hw => of_decide_eq_true (List.all_eq_true.mp h w hw)
+      · rename_i foot
+        simp only [Bool.and_eq_true, Bool.not_eq_true'] at h
+        obtain ⟨rfl, dynOK⟩ := dynamic h.1
+        obtain ⟨ws, K, bounds⟩ := dynOK [] s l g v n d rfl rfl foot h.2 e
+        exact inside_scratch K bounds
+    refine step.trans (ih step.flat checked.2 (fun hd => ⟨(dynamic hd).1, ?_⟩) r)
+    intro a t b u u' k j split_ pre foot inv ev
+    exact (dynamic hd).2 (s :: a) t b u u' k j (by rw [split_]; rfl)
+      ⟨n + 1, d, v, e, pre⟩ foot inv ev
+
+def claimStore : Stm := .st .b1 (lit vClaimBuf) 0 (lit Clean.opClaimExit)
+def claimCopy : Stm := copyN (lit (vClaimBuf + 1)) (ixd + 1) (lit (Clean.claimExitIxLen - 1))
+def claimIndex := trampRow.idxOf claimStore
+def beforeClaim := trampRow.take claimIndex
+def claimMetas := (trampRow.drop (claimIndex + 2)).take (firstInvokeIdx - (claimIndex + 2))
+def betweenCalls := (trampRow.drop (firstInvokeIdx + 1)).take (secondInvokeIdx - (firstInvokeIdx + 1))
+
+theorem claim_text :
+    trampRow.take firstInvokeIdx = beforeClaim ++ claimStore :: claimCopy :: claimMetas ∧
+    beforeClaim.all (smallWrites input true) = true ∧
+    claimMetas.all (smallWrites vClaimBuf false) = true ∧
+    betweenCalls.all (smallWrites input true) = true :=
+  ⟨by decide +kernel, by decide +kernel, by decide +kernel, by decide +kernel⟩
+
+/-- The first CPI's SolInstruction fields and the contents to which they refer. -/
+structure ClaimInput (g m : GuestMem) (D : Nat) : Prop where
+  metas : wd m (ixAt + 8) = some (.ofNat vMetas)
+  count : wd m (ixAt + 16) = some 5
+  data : wd m (ixAt + 24) = some (.ofNat vClaimBuf)
+  length : wd m (ixAt + 32) = some 481
+  opcode : m.load .b1 (.ofNat vClaimBuf) = some 4
+  body : bytesAt m (.ofNat (vClaimBuf + 1)) 480 = bytesAt g (.ofNat (D + 1)) 480
+
+private theorem claim_words {S : Runtime} {g m : GuestMem} (F : Flat g)
+    (r : Runs S Trampoline.statements ((trampRow.drop (firstInvokeIdx - 7)).take 7) g m) :
+    wd m (ixAt + 8) = some (.ofNat vMetas) ∧ wd m (ixAt + 16) = some 5 ∧
+    wd m (ixAt + 24) = some (.ofNat vClaimBuf) ∧ wd m (ixAt + 32) = some 481 := by
+  have shape : (trampRow.drop (firstInvokeIdx - 7)).take 7 = [
+      put ixAt (acct 5 + lit aKey), put (ixAt + 8) (lit vMetas), put (ixAt + 16) 5,
+      put (ixAt + 24) (lit vClaimBuf), put (ixAt + 32) (lit Clean.claimExitIxLen),
+      put signersAt (lit slices), put (signersAt + 8) (lit 3)] := by decide +kernel
+  rw [shape] at r
+  obtain ⟨_, _, m1, e, r⟩ := r.cons
+  obtain ⟨v1, h1, w1, K1⟩ := put_word (by decide) F e
+  obtain ⟨_, _, m2, e, r⟩ := r.cons
+  obtain ⟨v2, h2, w2, K2⟩ := put_word (by decide) K1.flat e
+  obtain ⟨_, _, m3, e, r⟩ := r.cons
+  obtain ⟨v3, h3, w3, K3⟩ := put_word (by decide) K2.flat e
+  obtain ⟨_, _, m4, e, r⟩ := r.cons
+  obtain ⟨v4, h4, w4, K4⟩ := put_word (by decide) K3.flat e
+  obtain ⟨_, _, m5, e, r⟩ := r.cons
+  obtain ⟨v5, h5, w5, K5⟩ := put_word (by decide) K4.flat e
+  obtain ⟨_, _, m6, e, r⟩ := r.cons
+  obtain ⟨v6, h6, w6, K6⟩ := put_word (by decide) K5.flat e
+  obtain ⟨_, _, m7, e, r⟩ := r.cons
+  obtain ⟨v7, h7, w7, K7⟩ := put_word (by decide) K6.flat e
+  cases r
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · rw [K7.wd K6.flat (by decide) (by decide),
+        K6.wd K5.flat (by decide) (by decide),
+        K5.wd K4.flat (by decide) (by decide),
+        K4.wd K3.flat (by decide) (by decide),
+        K3.wd K2.flat (by decide) (by decide),
+        w2]
+    exact h2.symm
+  · rw [K7.wd K6.flat (by decide) (by decide),
+        K6.wd K5.flat (by decide) (by decide),
+        K5.wd K4.flat (by decide) (by decide),
+        K4.wd K3.flat (by decide) (by decide),
+        w3]
+    exact h3.symm
+  · rw [K7.wd K6.flat (by decide) (by decide),
+        K6.wd K5.flat (by decide) (by decide),
+        K5.wd K4.flat (by decide) (by decide),
+        w4]
+    exact h4.symm
+  · rw [K7.wd K6.flat (by decide) (by decide),
+        K6.wd K5.flat (by decide) (by decide),
+        w5]
+    exact h5.symm
+
+private theorem claim_body {S : Runtime} {g m : GuestMem} {c D l : Nat} {A L : Nat → Nat}
+    (F : Flat g) (W : Walked g c A L D l) (len : 481 ≤ l) (T : Tidy' S)
+    (cp : ∀ a b n u z v, Flat u → S sysMemcpy [a, b, n] u = some (z, v) →
+      bytesAt v a n.toNat = bytesAt u b n.toNat)
+    (bounds : DynamicWrites S beforeClaim g)
+    (r : Runs S Trampoline.statements (trampRow.take firstInvokeIdx) g m) :
+    Keeps (scratch input) g m ∧ m.load .b1 (.ofNat vClaimBuf) = some 4 ∧
+    bytesAt m (.ofNat (vClaimBuf + 1)) 480 = bytesAt g (.ofNat (D + 1)) 480 := by
+  obtain ⟨split_, before, after_, _⟩ := claim_text
+  rw [split_] at r
+  obtain ⟨u, pre, r⟩ := Runs.cut r
+  have K := kept_slice T.tidy F before (fun _ => ⟨rfl, bounds⟩) pre
+  obtain ⟨_, _, v, step, r⟩ := r.cons
+  have store : u.store .b1 (.ofNat vClaimBuf) 4 = some v := Res.of_ok step
+  have K1 := store_keeps K.flat store
+  have K01 := K.trans (inside_scratch K1 (by decide))
+  have read : (ixd + 1 : E).val v = some (.ofNat (D + 1)) := by
+    show ((at_ dataAt).val v).bind (fun a => some (a + 1)) = _
+    rw [at_val, K01.wd F (by decide) (by decide), W.data]
+    exact congrArg some (ofNat_add D 1)
+  change Runs S Trampoline.statements
+    (.sys sysMemcpy [lit (vClaimBuf + 1), ixd + 1, lit 480] :: claimMetas) v m at r
+  obtain ⟨vs, v', args, copy, r⟩ := r.sys
+  have args' : vs = [.ofNat (vClaimBuf + 1), .ofNat (D + 1), 480] := by
+    refine Option.some.inj (args.symm.trans ?_)
+    simp only [vals, read]
+    rfl
+  subst vs
+  have K2 := T.moves _ _ _ _ _ _ _ (.inr rfl) K1.flat copy
+  have K3 := kept_slice T.tidy K2.flat after_ (by intro bad; cases bad) r
+  have plus : Keeps (scratch input) v' m := K3.widen (by decide)
+  refine ⟨(K01.trans (inside_scratch K2 (by decide))).trans plus, ?_, ?_⟩
+  · rw [K3.load K2.flat (by decide), K2.load K1.flat (by decide), store_load_low K.flat store]
+    decide +kernel
+  · have copied : bytesAt v' (.ofNat (vClaimBuf + 1)) 480 = bytesAt v (.ofNat (D + 1)) 480 :=
+      cp _ _ _ _ _ _ K1.flat copy
+    have bound : D + 1 + 480 ≤ 2 ^ 64 := by have := W.high; omega
+    have lo := W.low
+    rw [K3.bytes (by decide) (by decide), copied]
+    apply K01.bytes
+    · rw [lit_toNat (by omega)]
+      intro w hw
+      obtain rfl := List.mem_singleton.mp hw
+      right
+      show walkP + (input - walkP) ≤ D + 1
+      have : walkP ≤ input := by decide
+      omega
+    · rw [lit_toNat (by omega)]; exact bound
+
+/-- The key decoding used by the runtime restriction reads four words. -/
+def DecodedKey (g m : GuestMem) (p : Nat) : Prop :=
+  ∃ a b c d, wd g p = some a ∧ wd g (p + 8) = some b ∧ wd g (p + 16) = some c ∧ wd g (p + 24) = some d ∧
+    calleeOf m (.ofNat ixAt) = some [a, b, c, d]
+
+private theorem decode_target {g m : GuestMem} {ws : List (Nat × Nat)} {p q : Nat} {len : UInt64}
+    (F : Flat g) (K : Keeps ws g m) (target : wd m ixAt = some (.ofNat p)) (anchor : wd g q = some len)
+    (low : input ≤ p) (high : p + 32 ≤ q) (limit : q + 8 < 2 ^ 41) (off : Off ws p 32) :
+    DecodedKey g m p := by
+  have each : ∀ j, j + 8 ≤ 32 → ∃ x, wd g (p + j) = some x ∧
+      m.load .b8 (.ofNat p + .ofNat j) = some x := by
+    intro j hj
+    obtain ⟨x, read⟩ := load_below F anchor limit (p := p + j) (w := .b8)
+      (by show p + j + 8 ≤ q + 8; omega) (.inl (by omega))
+    refine ⟨x, read, ?_⟩
+    rw [ofNat_add]
+    exact (K.wd F (by omega) (fun w hw => by have := off w hw; omega)).trans read
+  obtain ⟨a, ra, a'⟩ := each 0 (by decide)
+  obtain ⟨b, rb, b'⟩ := each 8 (by decide)
+  obtain ⟨c, rc, c'⟩ := each 16 (by decide)
+  obtain ⟨d, rd, d'⟩ := each 24 (by decide)
+  refine ⟨a, b, c, d, ra, rb, rc, rd, ?_⟩
+  change m.load .b8 (.ofNat p + 0) = some a at a'
+  rw [UInt64.add_zero] at a'
+  change m.load .b8 (.ofNat p + 8) = some b at b'
+  change m.load .b8 (.ofNat p + 16) = some c at c'
+  change m.load .b8 (.ofNat p + 24) = some d at d'
+  unfold wd at target
+  simp only [calleeOf, target, Option.bind_some, a', b', c', d', Option.map_some]
+
+/-- Decode the instruction's program pointer with the original walk, and read
+the key bytes at that address against the caller's initial memory. -/
+structure OriginalTarget (g m : GuestMem) (i a : Nat) : Prop where
+  header : wd g (table + 8 * i) = some (.ofNat a)
+  target : wd m ixAt = some (.ofNat (a + aKey))
+  key : bytesAt m (.ofNat (a + aKey)) 32 = bytesAt g (.ofNat (a + aKey)) 32
+  decoded : DecodedKey g m (a + aKey)
+
+private theorem target_original {g m : GuestMem} {i c D l : Nat} {A L : Nat → Nat}
+    (F : Flat g) (W : Walked g c A L D l) (hi : i < c) (K : Keeps (mutableRanges c A L) g m)
+    (tgt : TargetsAccount (table + 8 * i) m) : OriginalTarget g m i (A i) := by
+  have lo := W.walk.low i hi
+  have top := W.walk.top i hi
+  have small := W.high
+  have few := W.few
+  have htab : table + 8 * c ≤ walkP := by unfold table walkP; omega
+  have hheap : walkP ≤ input := by decide
+  have limit : input < 2 ^ 64 := by decide
+  have hk : A i + aKey + 32 ≤ 2 ^ 64 := by
+    simp only [span, aData, aKey] at top ⊢
+    omega
+  obtain ⟨v, slot, target⟩ := tgt
+  have off : Off (mutableRanges c A L) (table + 8 * i) 8 := by
+    intro w hw
+    rcases List.mem_cons.mp hw with rfl | hw
+    · left; show table + 8 * i + 8 ≤ walkP; omega
+    · obtain ⟨j, hj, rfl⟩ := List.mem_map.mp hw
+      have := W.walk.low j (List.mem_range.mp hj)
+      left; show table + 8 * i + 8 ≤ A j + aOwner; omega
+  rw [K.wd F (by omega) off, W.walk.table i hi] at slot
+  cases slot
+  rw [ofNat_add] at target
+  have away : Off (mutableRanges c A L) (A i + aKey) 32 := by
+    intro w hw
+    rcases List.mem_cons.mp hw with rfl | hw
+    · right; show walkP + (input - walkP) ≤ A i + aKey; omega
+    · obtain ⟨j, hj, rfl⟩ := List.mem_map.mp hw
+      have sep := W.walk.apart i j hi (List.mem_range.mp hj)
+      change A i + aKey + 32 ≤ A j + aOwner ∨ A j + aOwner + (span (L j) - aOwner) ≤ A i + aKey
+      simp only [span, aData, aKey, aOwner] at sep ⊢
+      omega
+  have bound : A i + aLen + 8 < 2 ^ 41 := by
+    simp only [span, aData, aLen] at top ⊢
+    omega
+  refine ⟨W.walk.table i hi, target, K.bytes ?_ ?_,
+    decode_target F K target (W.walk.len i hi) (by omega) (by simp only [aKey, aLen]; omega) bound away⟩
+  · rw [lit_toNat (by omega)]; exact away
+  · rw [lit_toNat (by omega)]; exact hk
+
+#tooth tooth_claim_opcode : ∀ {g m : GuestMem} {D : Nat} {op : UInt64},
+    op ≠ 4 → m.load .b1 (.ofNat vClaimBuf) = some op → ¬ ClaimInput g m D := by
+  intro g m D op wrong read claim
+  exact wrong (Option.some.inj (read.symm.trans claim.opcode))
+
+/-- At a walked input, the first call carries the vault claim with opcode 4
+and the original 480-byte body. The target key of each CPI is the original
+key at its respective index. The dynamic write bounds apply to this trace,
+and the returning CPI may change accounts only in their mutable ranges. -/
 theorem trampoline_claims_first {S : Runtime} {g g' : GuestMem} (K : LaysOut S) (F : Flat g) {n d : Nat}
+    {c D l : Nat} {A L : Nat → Nat} (walk : Walked g c A L D l) (many : 6 < c) (len : 481 ≤ l)
+    (T : Tidy' S) (cp : ∀ a b n u z v, Flat u → S sysMemcpy [a, b, n] u = some (z, v) →
+      bytesAt v a n.toNat = bytesAt u b n.toNat)
+    (bounds : DynamicWrites S beforeClaim g)
+    (ret : ∀ m v args, Runs S Trampoline.statements (trampRow.take firstInvokeIdx) g m →
+      S sysInvoke (.ofNat ixAt :: args) m = some (0, v) →
+      Keeps (mutableRanges c A L) m v ∧ DynamicWrites S betweenCalls v)
     (r : Trampoline.execute.eval S Trampoline.statements n d g = .ok g') :
-    ∃ m1 m2 m3 v1 v2,
+    ∃ m1 m2 m3 v2,
       Runs (S.only fun _ => false) Trampoline.statements (trampRow.take firstInvokeIdx) g m1 ∧
-      TargetsAccount (table + 40) m1 ∧
-      S sysInvoke (.ofNat ixAt :: v1) m1 = some (0, m2) ∧
+      TargetsAccount (table + 40) m1 ∧ OriginalTarget g m1 5 (A 5) ∧ ClaimInput g m1 D ∧
+      S sysInvoke [.ofNat ixAt, .ofNat vInfos, 5, .ofNat signersAt, 1] m1 = some (0, m2) ∧
       Runs (S.only fun _ => false) Trampoline.statements
         ((trampRow.drop (firstInvokeIdx + 1)).take (secondInvokeIdx - (firstInvokeIdx + 1))) m2 m3 ∧
-      TargetsAccount (table + 48) m3 ∧
+      TargetsAccount (table + 48) m3 ∧ OriginalTarget g m3 6 (A 6) ∧
       S sysInvoke (.ofNat ixAt :: v2) m3 = some (0, g') := by
   obtain ⟨tx, ⟨a1, s1⟩, ⟨a2, s2⟩, t1, t2, q1, q2⟩ := tramp_text_structure
   have fns : ([1, 2, 3].all fun f => match Trampoline.statements[f]? with
@@ -366,12 +820,38 @@ theorem trampoline_claims_first {S : Runtime} {g g' : GuestMem} (K : LaysOut S) 
   have p2 := part (e2 ▸ q2)
   obtain ⟨z1, F1⟩ := quiet_slice_ok K fns p1.1 F r1
   obtain ⟨z2, F2⟩ := quiet_slice_ok K fns p1.2 F1 r2
-  obtain ⟨v1, i1⟩ := sys_invoke_ok r3
+  have i1 : S sysInvoke [.ofNat ixAt, .ofNat vInfos, 5, .ofNat signersAt, 1] m1 = some (0, m2) := by
+    have ix : trampRow.getD firstInvokeIdx .skip =
+        .sys sysInvoke [lit ixAt, lit vInfos, 5, lit signersAt, 1] := by decide +kernel
+    rw [← s1, ix] at r3
+    obtain ⟨vs, v, args, called, rest⟩ := r3.sys
+    cases rest
+    have eq : some [UInt64.ofNat ixAt, .ofNat vInfos, 5, .ofNat signersAt, 1] = some vs := args
+    cases eq
+    exact called
   obtain ⟨z3, F3⟩ := quiet_slice_ok K fns p2.1 (K F2 i1) r4
   obtain ⟨z4, F4⟩ := quiet_slice_ok K fns p2.2 F3 r5
   obtain ⟨v2, i2⟩ := sys_invoke_ok r6
-  exact ⟨m1, m2, m3, v1, v2, e1 ▸ z1.join z2, told_target_ok (.inl rfl) t1 F1 r2, i1,
-    e2 ▸ z3.join z4, told_target_ok (.inr rfl) t2 F3 r5, i2⟩
+  have firstRun : Runs S Trampoline.statements (trampRow.take firstInvokeIdx) g m1 := e1 ▸ r1.join r2
+  have nextRun : Runs S Trampoline.statements betweenCalls m2 m3 := by
+    unfold betweenCalls
+    rw [← e2]
+    exact r4.join r5
+  have firstKey := told_target_ok (.inl rfl) t1 F1 r2
+  have nextKey := told_target_ok (.inr rfl) t2 F3 r5
+  obtain ⟨scratch1, opcode, body⟩ := claim_body F walk len T cp bounds firstRun
+  obtain ⟨metas, ct, data, length⟩ := claim_words F1 r2
+  obtain ⟨cpi, limits⟩ := ret m1 m2 [.ofNat vInfos, 5, .ofNat signersAt, 1] firstRun i1
+  have scratch2 := kept_slice T.tidy cpi.flat claim_text.2.2.2 (fun _ => ⟨rfl, limits⟩) nextRun
+  have sub : ∀ w ∈ scratch input, w ∈ mutableRanges c A L := by
+    intro w hw
+    obtain rfl := List.mem_singleton.mp hw
+    exact List.mem_cons.mpr (.inl rfl)
+  have frame1 := scratch1.mono sub
+  have frame2 := (frame1.trans cpi).trans (scratch2.mono sub)
+  exact ⟨m1, m2, m3, v2, e1 ▸ z1.join z2, firstKey,
+    target_original F walk (by omega) frame1 firstKey, ⟨metas, ct, data, length, opcode, body⟩, i1,
+    e2 ▸ z3.join z4, nextKey, target_original F walk many frame2 nextKey, i2⟩
 
 end TrampolineOrder
 
@@ -617,9 +1097,23 @@ theorem no_immediate_receipt_replay {preRoot postRoot vaultRoot : List UInt64}
   stake_invokes
   claim_call_invokes_nobody
   claim_call_full_path_invokes_nobody
+  CleanInvokes.of_denied
+  StakeInvokes.of_denied
+  unique_programs
+  stack_count
+  leaf_position
+  leaf_count
+  Active.topLevel
+  Active.stack
+  Active.leaves
+  tooth_reentrant_frames
   never_within_itself
   never_within_itself'
   vault_and_stake_disjoint_cpi
+  dynamic_nil
+  dynamic_cons
+  claim_text
+  tooth_claim_opcode
   trampoline_claims_first
   l1_ref_slot_proving_delay_never_invalidates_valid_batch
   settle_contains_committee_gate
