@@ -176,6 +176,8 @@ const NOT_HERE: [(&str, &str); 27] = [
 /// The largest action: a transfer with two one-time signatures in hex is 67 KB, a spend of notes 210 KB, and the mint of a
 /// piece 0.9 to 1.05 MB. A trade in a gated pool is 890 KB: its spend, and the four proofs of its admission.
 const MOST: usize = 2 << 20;
+/// A ticket that is used once. Each asker has one of its own, and each that is given is gone, so it is counted as an action is.
+const TICKET: &str = "/ggm/ticket";
 /// A reader's key for private look-ups of names, which the node works on for seconds.
 const KEY: &str = "/names/key";
 /// An Agile move submits both the admission and its equivalence or migration proof in hex.
@@ -340,12 +342,13 @@ enum What {
     Query,
     Proof,
     Peer,
+    Ticket,
 }
 
 const SPAN: fn(What) -> Duration = |w| match w {
     What::Look | What::Peer => Duration::from_secs(10),
     What::Solana => Duration::from_secs(10),
-    What::Act | What::Key | What::Query | What::Proof => Duration::from_secs(600),
+    What::Act | What::Key | What::Query | What::Proof | What::Ticket => Duration::from_secs(600),
     What::Faucet | What::SolanaDay => Duration::from_secs(86_400),
 };
 
@@ -356,6 +359,7 @@ struct Known {
     all: Option<Bucket>,
     all_keys: Option<Bucket>,
     all_queries: Option<Bucket>,
+    all_tickets: Option<Bucket>,
     /// Of each address, for events, or with `true` for a prover's job.
     sockets: HashMap<(IpAddr, bool), usize>,
     /// Bodies that are being sent, by address and by network as in `each`, and the bytes set aside for all of them.
@@ -384,6 +388,7 @@ impl Known {
             What::Solana => (l.solana, "you ask Solana too often: wait some seconds"),
             What::SolanaDay => (l.solana_day, "you have asked Solana all that one address may in a day here"),
             What::Act => (l.actions, "too many actions from your address: wait some minutes"),
+            What::Ticket => (l.actions, "too many tickets for your address: wait some minutes"),
             What::Peer => (l.peers, "too many messages from your address: wait some seconds"),
             What::Proof => (l.proofs, "too many proofs from your address: wait some minutes"),
             What::Query => (l.queries, "too many look-ups from your address: wait some minutes"),
@@ -394,6 +399,7 @@ impl Known {
             What::Look | What::Solana | What::SolanaDay | What::Proof | What::Peer => None,
             What::Key => Some((&mut self.all_keys, l.all_keys)),
             What::Query => Some((&mut self.all_queries, l.all_queries)),
+            What::Ticket => Some((&mut self.all_tickets, l.all_actions)),
             What::Act | What::Faucet => Some((&mut self.all, l.all_actions)),
         };
         let network = network_of(who).filter(|_| all.is_some()).map(|n| ((n, true, what), most.saturating_mul(NETWORK), "too many from the network that your address is in: wait some minutes"));
@@ -658,8 +664,8 @@ impl Front {
 
     /// A look, asked of the node once for all who want it within [`FRESH`].
     async fn look(&self, path: &str) -> Reply {
-        // The slot an action goes into has to be the one there is now.
-        if path == "/next" {
+        // The slot an action goes into has to be the one there is now, and a ticket is given to nobody else.
+        if matches!(path, "/next" | TICKET) {
             let (status, b) = self.ask(Method::GET, path, Bytes::new(), LOOK).await;
             return passed(status, b);
         }
@@ -799,7 +805,7 @@ impl Front {
                 Ok(()) => self.listen(who, &mut req),
                 Err(r) => r,
             },
-            Method::GET if looks(path) => match self.admit(who, What::Look) {
+            Method::GET if looks(path) => match self.admit(who, if path == TICKET { What::Ticket } else { What::Look }) {
                 Ok(()) => match asked_for(path, req.uri().query()) {
                     Some(of) => self.look(&of).await,
                     None => refuse(StatusCode::BAD_REQUEST, "from=<epoch>&to=<epoch>"),
@@ -1417,6 +1423,38 @@ mod tests {
         }
         assert_eq!(status(send("1.1.1.1", "/quote", 2, "{}").await).await, "502");
         assert!(front.known().bodies.is_empty());
+    }
+
+    /// What two ask for in one moment is one answer, but a ticket is each asker's own: of two envelopes under one the second is never opened, and the keys that open the first open it too.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_two_are_given_one_ticket() {
+        let ours = IpAddr::from([127, 0, 0, 1]);
+        let node = TcpListener::bind((ours, 0)).await.unwrap();
+        let at = node.local_addr().unwrap();
+        let given = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        tokio::spawn(listen(node, 16, move |_, _| {
+            let n = given.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async move { passed(StatusCode::OK, n.to_string().into()) }
+        }));
+        let a = Also { at: String::new(), web_root: None, node: format!("http://{at}"), faucet: None, solana: None, explorer: None, sequencer: None, limits: Limits::default() };
+        let (_running, stop) = watch::channel(false);
+        let front = Front::new(&a, &[], reqwest::Client::builder().no_proxy().build().unwrap(), stop);
+        let both = async |path: &str| {
+            let (a, b) = tokio::join!(front.look_bytes(path), front.look_bytes(path));
+            (a.unwrap(), b.unwrap())
+        };
+        // The clock may pass from one moment to the next between two looks, and not at each of three.
+        let mut shared = false;
+        for _ in 0..3 {
+            let (a, b) = both("/status").await;
+            shared |= a == b;
+        }
+        assert!(shared);
+        let (a, b) = both(TICKET).await;
+        assert_ne!(a, b);
+        let (l, now, mut k) = (Limits { actions: 2, ..Limits::default() }, Instant::now(), Known::default());
+        assert_eq!((0..5).filter(|_| k.admit(&l, ours, What::Ticket, now).is_ok()).count(), 2);
+        k.admit(&l, ours, What::Act, now).unwrap();
     }
 
     #[test]
