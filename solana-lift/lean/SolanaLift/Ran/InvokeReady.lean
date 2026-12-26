@@ -5,7 +5,7 @@ import SolanaLift.Ran.InvokeSystem
 /-!
 # An invocation of the run, as the vault's proofs ask of it
 
-`Careful` is what a run does not do in its invocations: it names no account by two addresses, asks for no lamports or data of an executable account or of the sysvar of the instructions, and passes on no empty instruction. `Ready` is an
+`Careful` is what a run does not do in its invocations: it names no account by two addresses, asks for no lamports or data of an executable account, and passes on no empty instruction. `Ready` is an
 invocation that came back, with the addresses by which the caller named its accounts, and `ready` that every answer that the run recorded is one.
 -/
 
@@ -21,12 +21,11 @@ attribute [local irreducible] near
 def Spoken (vs : List UInt64) (g : Sbpf.GuestMem) : Prop := ∀ v, wd g ((vs.getD 0 0).toNat + 32) = some v → v ≠ 0
 
 /-- **The invocations of the run are careful.** Of each that came back: different pointers lead to different keys (`Distinct`); the instruction has data (`Spoken`); no account that the callee may write is executable, of which the runtime would
-not tell the caller what became, and none is the sysvar of the instructions, in which the runtime notes the call. And the hash in the sysvar of the epoch's rewards has 32 bytes, as one that was decoded has. -/
+not tell the caller what became. And the hash in the sysvar of the epoch's rewards has 32 bytes, as one that was decoded has. -/
 structure Course.Careful (c : Course) : Prop where
   distinct : ∀ s e s' e', c.Comes sysInvoke s e → c.handler sysInvoke s e = ⟨.ok (), s', e'⟩ → Distinct (argsOf s 5) (guest s.mem)
   spoken : ∀ s e s' e', c.Comes sysInvoke s e → c.handler sysInvoke s e = ⟨.ok (), s', e'⟩ → Spoken (argsOf s 5) (guest s.mem)
   programs : ∀ s e s' e' callee U u, c.Comes sysInvoke s e → c.handler sysInvoke s e = ⟨.ok (), s', e'⟩ → c.Asks s e callee U u → ∀ a ∈ callee.accounts, a.isWritable = true → ∀ x, e.txn.accounts[a.indexInTxn]? = some x → x.executable = false
-  sysvar : ∀ s e s' e' callee U u, c.Comes sysInvoke s e → c.handler sysInvoke s e = ⟨.ok (), s', e'⟩ → c.Asks s e callee U u → ∀ a ∈ callee.accounts, a.isWritable = true → e.txn.keys[a.indexInTxn]? ≠ some Pubkey.sysvarInstructions
   hashed : c.Hashed
 
 variable {c : Course}
@@ -89,10 +88,11 @@ theorem ready (o : c.Older) (l : c.Clean) (f : c.Careful) {ix infos metas n : Na
       obtain ⟨x'', z1, -, z3⟩ := Q.acct i' hi'
       rw [y1] at z1; cases z1
       refine ⟨ca, mem, by rw [y2]; exact z3.2 (by rw [ii]; exact wi), c1, c2, by rw [← ii]; exact y5, ?_⟩
-      have := f.sysvar s e s' e' callee U u cm went B.asks x mx wx
-      rw [x2] at this
-      have e1 := A.kept.1.keys
-      rw [B.keys, ← e1]; exact this
+      -- The runtime notes the call in the sysvar of the instructions, which nobody may write.
+      have mx' : x ∈ callee.accounts.toList := by simpa using mx
+      obtain ⟨-, -, ix_⟩ := K.allowed.first x mx'
+      rw [B.keys]
+      exact fun h => l.reserved _ (K.allowed.writes x mx' wx) (by rw [ix_, x2]; exact h)
   have progs : U.programKey? callee = some ci.programId := by
     unfold TxnCtx.programKey?
     have := index_found K.prepared.prog

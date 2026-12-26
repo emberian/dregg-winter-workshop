@@ -102,7 +102,8 @@ structure Older : Prop where
   short : c.sr.buffer.size + 8 ≤ 2 ^ 32
   heap : 32768 ≤ c.env.heapSize ∧ c.env.heapSize ≤ Svm.heapMax
 /-- **What is so of the table and of the instruction** when a run begins: each address is there once and has its account, a byte can name each, no account is larger than an account may be, the System program is the runtime's
-own, and the instruction, whose program is another, is on top of the stack. -/
+own, and the instruction, whose program is another, is on top of the stack. And it may not write the sysvar of the instructions: a transaction has no reserved address to be written (`Svm.isWritable_reserved`), and an
+instruction that is invoked has no right that its caller has not. -/
 structure Clean : Prop where
   once : ∀ (i j : Nat) (k : Svm.Pubkey), c.table.keys[i]? = some k → c.table.keys[j]? = some k → i = j
   full : c.table.keys.size = c.table.accounts.size
@@ -114,6 +115,7 @@ structure Clean : Prop where
   program : ∃ k, c.table.programKey? c.instr = some k ∧ k ≠ Svm.Pubkey.systemProgram ∧ ¬ Keeper k
   named : Layout.Named c.table c.instr
   sane : Sane c.table
+  reserved : ∀ j, Svm.TxnCtx.isWritableIdx c.instr j = true → c.table.keys[SolanaLift.Refine.idxOf c.instr j]? ≠ some Svm.Pubkey.sysvarInstructions
   units : c.cu < 2 ^ 63
 
 /-- The instruction that is invoked by the call with the state `s` and what it sees, `e`: `callee`, on the accounts `U`, with `u` units. -/
