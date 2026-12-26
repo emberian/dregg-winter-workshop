@@ -8423,6 +8423,7 @@ dependencies = [
  "lean-c-link",
  "libc",
  "litesvm",
+ "ml-dsa",
  "oblivious-naming",
  "panzk-unimodular-clearing",
  "panzk-zkvm",
