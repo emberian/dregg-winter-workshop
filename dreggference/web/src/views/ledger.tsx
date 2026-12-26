@@ -31,19 +31,18 @@ type Page = typeof PAGES[number][0];
 const network = (page: string) => "#/network" + (page && "/" + page);
 
 export function NetworkTabs(p: { at: string }) {
-  let nav!: HTMLElement;
-  createEffect(on(() => p.at, () => {
-    // Keep the active link in view after a deep link or browser Back on a phone.
-    const active = nav.querySelector<HTMLElement>("[aria-current]");
-    if (active) {
-      const offset = active.getBoundingClientRect().left - nav.getBoundingClientRect().left;
-      if (offset < 0 || offset + active.offsetWidth > nav.clientWidth) nav.scrollLeft += offset - 24;
-    }
-  }));
-  return <nav class="tabs" aria-label="Network" ref={nav}>
+  return <>
+    <label class="network-picker">Network
+      <select onChange={e => { location.hash = network(e.currentTarget.value); }}>
+        <option value="">All sections</option>
+        <For each={PAGES}>{([id, name]) => <option value={id} selected={id === p.at}>{name}</option>}</For>
+      </select>
+    </label>
+    <nav class="tabs network-tabs" aria-label="Network">
     <a href={network("")}>Network</a>
     <For each={PAGES}>{([id, name]) => <a href={network(id)} aria-current={id === p.at ? "page" : undefined}>{name}</a>}</For>
-  </nav>;
+    </nav>
+  </>;
 }
 
 function NetworkList(p: { chain: Chain }) {
@@ -52,7 +51,7 @@ function NetworkList(p: { chain: Chain }) {
     const h = home.value(), v = s.vault;
     switch (id) {
       case "batches": return s.certified_seq == null ? "None certified" :
-        <><a href={network("batch/" + s.certified_seq)}>Batch {count(s.certified_seq)}</a> certified{h && <small class="under">{some(h.totals.transactions, "transaction")} indexed</small>}</>;
+        <><a href={network("batch/" + s.certified_seq)}>Batch {count(s.certified_seq)}</a>{" "}{!v ? "Certified, settlement unknown" : chain.settles(s.certified_seq).done ? "Settled" : "Certified · awaiting settlement"}{h && <small class="under">{some(h.totals.transactions, "transaction")} indexed</small>}</>;
       case "accounts": return h ? some(h.totals.accounts, "account") + " indexed" : home.error() ? "Index unavailable" : "Loading…";
       case "moves": return v ? some(v.deposits_waiting, "pending deposit") : "Queue unavailable";
       case "vault": return v ? <>{v.frozen ? "Frozen" : sol(v.held_lamports)}<small class="under">{v.seq ? <>Settled through <a href={network("batch/" + (v.seq - 1))}>batch {count(v.seq - 1)}</a></> : "None settled"}</small></> : "Unavailable";
@@ -60,13 +59,13 @@ function NetworkList(p: { chain: Chain }) {
       case "provers": return s.settled_by === "proof" ? "Proof settlement" : s.settled_by === "committee" ? "Committee settlement" : "Method unknown";
       case "sealed": return s.sealed ? <>{s.sealed.threshold} of {s.sealed.seats} keys required</> : "Unavailable";
       case "chains": return chain.runs().markets ? "Markets enabled" : "No markets";
-      case "node": return chain.link().is === "up" ? s.role : "Disconnected";
+      case "node": return chain.link().is === "up" ? s.role : chain.link().is === "down" ? "Disconnected" : "Connecting…";
     }
   };
   return <>
     <h1>Network</h1>
     <Show when={home.error()}>{e => <p class="banner" role="status">Index unavailable. {e()}</p>}</Show>
-    <table class="stacks">
+    <table class="stacks network-list">
       <thead><tr><th scope="col">Section</th><th scope="col">Records</th><th scope="col">Current state</th></tr></thead>
       <tbody><For each={PAGES}>{([id, name, description]) => <tr>
         <td><a href={network(id)}>{name}</a></td><td>{description}</td>
@@ -118,6 +117,9 @@ const places: Result[] = [
   { text: "Keys and recovery", href: "#/you/keys" }, { text: "Payments", href: "#/you/pay" },
   { text: "Move SOL", href: "#/you/crossing" }, { text: "How it works", href: "#/docs/about" },
   { text: "Build", href: "#/docs/build" },
+  { text: "Private swaps", href: "#/markets/notes", keywords: "shielded payments limit orders" },
+  { text: "Public swaps", href: "#/markets/pool" },
+  { text: "Open a claim market", href: "#/markets/new", keywords: "loan forecast" },
   ...PAGES.map(([id, name, keywords]) => ({ text: name, href: network(id), keywords })),
 ];
 
@@ -126,9 +128,14 @@ export function Search(p: { chain: Chain; at: string }) {
   const [query, setQuery] = createSignal(""), [above, setAbove] = createSignal<Found & { is: "solana" }>(), [called, setCalled] = createSignal<Result[]>([]);
   const dir = directory(p.chain);
   // A slow reply must not take someone away from a different page or a newer search.
-  let revision = 0;
-  const clear = (text: string) => { revision++; setQuery(text); setAbove(undefined); setCalled([]); find.clear(); };
-  onCleanup(() => revision++);
+  let revision = 0, wake: (() => void) | undefined;
+  // A submitted object name can arrive before the first snapshot. Reuse the in-flight read.
+  const stopWaiting = () => { wake?.(); wake = undefined; };
+  createEffect(() => {
+    if (dir.read() || p.chain.link().is === "down" || (!dir.loading() && p.chain.state())) stopWaiting();
+  });
+  const clear = (text: string) => { revision++; stopWaiting(); setQuery(text); setAbove(undefined); setCalled([]); find.clear(); };
+  onCleanup(() => { revision++; stopWaiting(); });
   createEffect(on([() => p.at, p.chain.url], () => clear(""), { defer: true }));
   const go = (to: string) => { clear(""); location.hash = to; };
   const find = doing(async () => {
@@ -143,8 +150,13 @@ export function Search(p: { chain: Chain; at: string }) {
     }
     if (!/^\d+$/.test(q) && !/^[0-9A-Za-z]{32,}$/.test(q)) {
       const contains = (n: string) => n.toLowerCase().includes(q.toLowerCase());
+      const destinations = places.filter(x => contains(x.text) || (x.keywords && contains(x.keywords)));
+      if (!destinations.length && !dir.read() && p.chain.link().is !== "down" && (dir.loading() || !p.chain.state())) {
+        await new Promise<void>(resolve => { wake = resolve; });
+        if (revision !== start) return;
+      }
       const objects = dir.all().filter(t => [label(t), KINDS[t.kind].one, KINDS[t.kind].many].some(contains));
-      const links = [...objects.map(t => ({ text: nameOf(t), href: objectHref(t) })), ...places.filter(x => contains(x.text) || (x.keywords && contains(x.keywords)))];
+      const links = [...objects.map(t => ({ text: nameOf(t), href: objectHref(t) })), ...destinations];
       const matches = [...new Map(links.map(x => [x.href, x])).values()];
       if (matches.length === 1) return go(matches[0]!.href);
       if (matches.length) { setCalled(matches); return; }
@@ -172,7 +184,7 @@ export function Search(p: { chain: Chain; at: string }) {
   });
   return <form class="search" role="search" onSubmit={e => { e.preventDefault(); void find.start(); }}>
     <label class="field"><span class="unseen">Object, address, transaction, batch or @name</span>
-      <span class="box"><input type="text" value={query()} placeholder="Object, address, tx, batch or @name" autocomplete="off" autocapitalize="off" spellcheck={false} onInput={e => clear(e.currentTarget.value)} onKeyDown={e => { if (e.key === "Escape") clear(""); }} /></span>
+      <span class="box"><input type="text" value={query()} placeholder="Account, market, batch or @name" autocomplete="off" autocapitalize="off" spellcheck={false} onInput={e => clear(e.currentTarget.value)} onKeyDown={e => { if (e.key === "Escape") clear(""); }} /></span>
     </label>
     <Go of={find} name="Search" busy="Searching…" disabled={!query().trim()} />
     <Show when={called().length}><div class="search-results">

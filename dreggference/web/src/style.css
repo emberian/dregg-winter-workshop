@@ -442,6 +442,7 @@ td.n, th.n { text-align: right; padding-right: 12px; white-space: nowrap; }
 tr[data-bad] td { color: var(--bad); }
 tr[data-here] td { font-weight: 650; background: var(--selected); }
 .waits { color: var(--wait); }
+.network-picker { display: none; }
 .window input { width: 7.5em; padding: 5px 8px; border: 1px solid var(--control-border); border-radius: 6px; background: var(--panel); color: inherit; font: 13px var(--mono); }
 .window td button { min-height: 30px; padding: 3px 9px; font-size: 14px; }
 td[data-ruling=CLEAN] { color: var(--good); font-weight: 600; } td[data-ruling=SUSPICIOUS] { color: var(--wait); font-weight: 600; }
@@ -465,7 +466,7 @@ td[data-ruling=CLEAN] { color: var(--good); font-weight: 600; } td[data-ruling=S
 .scroll.tall { max-height: 420px; overflow-y: auto; }
 time { white-space: nowrap; }
 .stacks :is(th, td).n { text-align: left; padding-right: 12px; }
-.crumbs { display: flex; flex-wrap: wrap; gap: 16px; margin: 14px 0 6px; font-size: 14px; }
+.crumbs { display: flex; flex-wrap: wrap; gap: 12px; margin: 0 0 8px; font-size: 14px; }
 .rows-plain { margin: 0; padding: 0; list-style: none; }
 .step > h3 { margin-top: 0; }
 .step > .actions { margin-top: 10px; }
@@ -626,6 +627,9 @@ tbody tr:hover { background: var(--well); }
   .top-inner > nav a { font-size: 13px; }
   .network { flex: 1; text-align: right; font-size: 12px; }
   .network:has(+ .search-trigger) { max-width: 8em; }
+  .tabs.network-tabs { display: none; }
+  .network-picker { display: flex; align-items: center; gap: 12px; margin-bottom: 16px; color: var(--muted); }
+  .network-picker select { flex: 1; color: var(--ink); }
   .overview-intro { align-items: start; flex-direction: column; }
   .overview-lists { gap: 24px; }
 }
@@ -658,6 +662,13 @@ tbody tr:hover { background: var(--well); }
   .stage-head :is(h1,h2) { font-size: 22px; }
   .lines > div { flex-wrap: wrap; gap: 0 8px; }
   .stacks td.n { white-space: normal; }
+  .stacks.network-list tr { display: grid; gap: 4px; padding-block: 12px; }
+  .network-list td:first-child { font-weight: 600; }
+  .network-list td:nth-child(2) { color: var(--soft); }
+  .stacks.window tr { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 8px 12px; }
+  .window td:first-child { grid-column: 1 / -1; font-weight: 600; }
+  .window td[data-name]:not(:first-child)::before { display: block; margin-bottom: 4px; }
+  .window :is(input,button) { width: 100%; min-height: 40px; font-size: 16px; }
 }
 @media (max-width: 380px) {
   .brand img { display: none; }

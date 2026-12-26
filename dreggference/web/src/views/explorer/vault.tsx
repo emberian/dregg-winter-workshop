@@ -75,7 +75,7 @@ export function Participants(p: { chain: Chain }) {
       {at.error() ?? (at.value() ? "Committee and stake data unavailable." : "Loading committee and stake…")}
     </p>}>{v => <div class="columns">
       <div class="stack wide">
-      <Show when={v().committee} fallback={<p class="empty">No committee listed by the vault.</p>}>{c => <Panel title="Committee" note={<>{c().quorum} of {c().size} members must sign each batch.</>}>
+      <Show when={v().committee?.size ? v().committee : undefined} fallback={<p class="empty">This vault does not list a committee quorum.</p>}>{c => <Panel title="Committee" note={<>{c().quorum} of {c().size} members must sign each batch.</>}>
         <table class="stacks"><thead><tr><th scope="col">Member</th><th scope="col">Key</th><th scope="col" class="n">Signed in last {count(c().counted)}</th></tr></thead>
           <tbody><For each={c().members}>{(m, i) => <tr><td data-name="Member">{i() + 1}</td><td data-name="Key"><Copy text={base58(m.key)} what="the member's key" head={8} tail={6} /></td><td class="n" data-name={"Signed in last " + count(c().counted)}>{count(m.signed)}</td></tr>}</For></tbody></table>
         <p class="fine">Epoch {count(c().epoch)}. Only the first {c().quorum} signatures count toward each batch. Members rotate keys at each handover.</p></Panel>}</Show>

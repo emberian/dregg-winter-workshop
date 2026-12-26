@@ -18,8 +18,9 @@ export function Gate() {
   const checks = gateChecks();
   onCleanup(() => checks.stop());
   return <>
-    <h1>Withdrawals that a model approves</h1>
-    <p class="lead">A vault can hold withdrawals until an AI model has judged them. A receipt proves which model judged which withdrawals and what it said, so the vault does not have to believe a server. The models here are too small a screen for real money: what is real is the proof. This is a demonstration: it holds no funds, and is not connected to the network on this site.</p>
+    <p class="crumbs"><a href="#/apps">Apps</a></p>
+    <h1>Withdrawal policy demo</h1>
+    <p class="lead">Test a model on sample withdrawals and check its receipt in your browser. This demo holds no funds and sends nothing to the network.</p>
     <Window checks={checks} />
     <Recorded checks={checks} />
   </>;
@@ -50,13 +51,13 @@ function Window(p: { checks: Checks }) {
   const again = doing(async () => { await check(made()!.receipt); return "Accepted: the receipt is for these withdrawals."; });
   const bend = doing(async () => { const b = made()!.receipt.slice(), i = b.length >> 1; b[i] = b[i]! ^ 1; await check(b); });
   const change = (at: number, to: Partial<Row>) => { setRows(rows().map((r, i) => i === at ? { ...r, ...to } : r)); setRuled(undefined); again.clear(); bend.clear(); };
-  return <Panel title="Judge some withdrawals" note="A very small model written by hand, which screens nothing real, runs in this browser and proves what it said. Change a withdrawal afterwards and the receipt is refused.">
-    <div class="scroll"><table class="window"><thead><tr><th scope="col">No.</th><th scope="col">Amount</th><th scope="col">Free balance</th><th scope="col">Recipient</th><th scope="col">Verdict</th></tr></thead><tbody>
-      <Index each={rows()}>{(r, i) => <tr><td>{i + 1}</td>
-        <td><input type="text" inputmode="decimal" aria-label={`Amount of withdrawal ${i + 1}`} value={r().amount} onInput={e => change(i, { amount: e.currentTarget.value })} /></td>
-        <td><input type="text" inputmode="decimal" aria-label={`Free balance at withdrawal ${i + 1}`} value={r().free} onInput={e => change(i, { free: e.currentTarget.value })} /></td>
-        <td><button type="button" aria-label={`Recipient of withdrawal ${i + 1}: ${r().known ? "paid before" : "new"}`} onClick={() => change(i, { known: !r().known })}>{r().known ? "paid before" : "new"}</button></td>
-        <td data-ruling={ruled()?.rulings[i]}>{ruled() ? word(ruled()!.rulings[i]!) : "–"}</td></tr>}</Index></tbody></table></div>
+  return <Panel title="Sample withdrawals" note="Change an amount or the recipient’s payment history, then run the model. You can test the proof by changing a value after the check.">
+    <div class="scroll"><table class="window stacks"><thead><tr><th scope="col">No.</th><th scope="col">Amount</th><th scope="col">Free balance</th><th scope="col">Recipient</th><th scope="col">Verdict</th></tr></thead><tbody>
+      <Index each={rows()}>{(r, i) => <tr><td data-name="Withdrawal">{i + 1}</td>
+        <td data-name="Amount"><input type="text" inputmode="decimal" aria-label={`Amount of withdrawal ${i + 1}`} value={r().amount} onInput={e => change(i, { amount: e.currentTarget.value })} /></td>
+        <td data-name="Free balance"><input type="text" inputmode="decimal" aria-label={`Free balance at withdrawal ${i + 1}`} value={r().free} onInput={e => change(i, { free: e.currentTarget.value })} /></td>
+        <td data-name="Recipient"><button type="button" aria-label={`Recipient of withdrawal ${i + 1}: ${r().known ? "paid before" : "new"}`} onClick={() => change(i, { known: !r().known })}>{r().known ? "paid before" : "new"}</button></td>
+        <td data-name="Verdict" data-ruling={ruled()?.rulings[i]}>{ruled() ? word(ruled()!.rulings[i]!) : "–"}</td></tr>}</Index></tbody></table></div>
     <div class="actions"><Go of={prove} name="Judge and prove" busy="Proving…" /><Show when={made()}><Go of={again} name="Check the receipt again" quiet /><Go of={bend} name="Check it with one bit changed" quiet /></Show></div>
     <Show when={made()}>{m => <Facts of={[["Receipt", `${size(m().receipt.length)} for ${rows().length} withdrawals, made in ${ms(m().ms)}`], ...(ruled() ? [["Checked", "in " + ms(ruled()!.ms)] as Fact] : [])]} />}</Show>
   </Panel>;
