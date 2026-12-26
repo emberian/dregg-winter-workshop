@@ -4,20 +4,7 @@ import { PasskeyProofs, type Delegation } from "./passkey-proofs.ts";
 import type { AuthorityRegistration, SignedAssertion, CheckedPasskey } from "./passkey.ts";
 import { concat } from "./wire.ts";
 import { Core } from "./core.ts";
-import {
-  type Answer,
-  type DcApiPresentRequest,
-  type Session as DcApiSession,
-  type Wanted,
-  open as openDcApi,
-  publicSession,
-  scopedJob,
-  session as newDcApiSession,
-  sessionChallenge,
-  tradeJob,
-  wipe as wipeDcApiSession,
-  wipePresented,
-} from "./dcapi-core.ts";
+import { type DcApiPresentRequest, DcApiSessions } from "./dcapi-core.ts";
 import type { Attempt } from "./gate.ts";
 import { fetched, prover, type Prove } from "./prover.ts";
 import { sealedIn, seedOf } from "./vault.ts";
@@ -26,23 +13,10 @@ import type { Act, Policy } from "./credentials.ts";
 
 export type StartClerk = { port: MessagePort; wasm: ArrayBuffer; spends?: string; credentials?: string; names?: string; pieces?: string; stopped: string };
 
-const DCAPI_SESSION_TTL_MS = 5 * 60_000;
-const DCAPI_MAX_SESSIONS = 16;
-
 /** Serve a private port in a dedicated worker. Only the page can show WebAuthn and approval dialogs. */
 export function serveClerk(start: StartClerk, warm?: Prove, passkeyUrl = "panzk_passkey.wasm", prepare?: () => Promise<unknown>,
     naming?: (wallet: Wallet, request: unknown) => Promise<unknown>): void {
   const attempts = new Map<number, Attempt>();
-  const dcapiSessions = new Map<string, { session: DcApiSession; created: number }>();
-  const pruneDcapi = () => {
-    const now = Date.now();
-    for (const [id, entry] of dcapiSessions) {
-      if (now - entry.created > DCAPI_SESSION_TTL_MS || dcapiSessions.size > DCAPI_MAX_SESSIONS) {
-        wipeDcApiSession(entry.session);
-        dcapiSessions.delete(id);
-      }
-    }
-  };
   let serial = 0;
   const load = (url?: string) => async () => {
     if (!url) throw new Error("This wallet has no prover for that job.");
@@ -55,6 +29,7 @@ export function serveClerk(start: StartClerk, warm?: Prove, passkeyUrl = "panzk_
   };
   const authority = new PasskeyProofs(passkeyUrl, store, (id, challenge) => rpc.call<SignedAssertion>("assert", [id, challenge]));
   const prove = warm ?? prover(load(start.spends), load(start.names), load(start.pieces), true, start.credentials ? load(start.credentials) : undefined);
+  const dcapi = new DcApiSessions(prove);
   const made = Core.load(start.wasm).then(core => new Wallet(core, store, async (kind, details, attempt) => {
     const id = ++serial;
     if (attempt) attempts.set(id, attempt);
@@ -74,52 +49,10 @@ export function serveClerk(start: StartClerk, warm?: Prove, passkeyUrl = "panzk_
         await prepare(); return;
       case "enrollAuthority": return authority.enroll(arg as AuthorityRegistration);
       case "approveAuthority": return authority.approve(arg as Uint8Array, second as Uint8Array | Delegation);
-      case "dcapiBegin": {
-        pruneDcapi();
-        const nonce = arg as Uint8Array, origin = String(second);
-        const s = newDcApiSession(nonce.slice(), origin);
-        const id = crypto.randomUUID();
-        dcapiSessions.set(id, { session: s, created: Date.now() });
-        return { id, session: publicSession(s) };
-      }
-      case "dcapiCancel": {
-        const id = String(arg), entry = dcapiSessions.get(id);
-        if (entry) { wipeDcApiSession(entry.session); dcapiSessions.delete(id); }
-        return;
-      }
-      case "dcapiInspect": {
-        const req = arg as { id: string; answer: Answer; wanted: Wanted };
-        const entry = dcapiSessions.get(req.id);
-        dcapiSessions.delete(req.id);
-        if (!entry) throw new Error("This credential session expired.");
-        try {
-          const presented = await openDcApi(req.answer, entry.session, req.wanted);
-          try { return [...presented.disclosures.keys()]; }
-          finally { wipePresented(presented); }
-        } finally { wipeDcApiSession(entry.session); }
-      }
-      case "dcapiPresent": {
-        const req = arg as DcApiPresentRequest;
-        const entry = dcapiSessions.get(req.id);
-        dcapiSessions.delete(req.id);
-        if (!entry) throw new Error("This credential session expired.");
-        try {
-          const expected = sessionChallenge(req.asked.profile, req.asked.request);
-          if (expected.length !== entry.session.nonce.length || !expected.every((b, i) => b === entry.session.nonce[i])) {
-            throw new Error("This credential session is for another request.");
-          }
-          const presented = await openDcApi(req.answer, entry.session, req.wanted);
-          try {
-            const job = req.kind === "trade" ? tradeJob(presented, req.asked) : scopedJob(presented, req.asked);
-            const signed = await job.signHolder(entry.session.nonce);
-            const seed = crypto.getRandomValues(new Uint8Array(32));
-            const tag = new TextEncoder().encode(req.kind === "trade" ? "SSQVCJ01" : "SSQVCJ02");
-            const input = concat([tag, Uint8Array.of(1), seed, job.body, signed]);
-            try { return await prove(input); }
-            finally { if (input.byteLength) input.fill(0); seed.fill(0); job.body.fill(0); signed.fill(0); }
-          } finally { wipePresented(presented); }
-        } finally { wipeDcApiSession(entry.session); }
-      }
+      case "dcapiBegin": return dcapi.begin(arg as Uint8Array, String(second));
+      case "dcapiCancel": return dcapi.cancel(String(arg));
+      case "dcapiInspect": return dcapi.inspect(arg as Parameters<DcApiSessions["inspect"]>[0]);
+      case "dcapiPresent": return dcapi.present(arg as DcApiPresentRequest);
       case "presentScoped":
       case "presentTrade": {
         const body = arg as Uint8Array, seed = crypto.getRandomValues(new Uint8Array(32));

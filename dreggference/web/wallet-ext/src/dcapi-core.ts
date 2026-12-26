@@ -51,7 +51,7 @@ export function cbor(v: Item): Uint8Array<ArrayBuffer> {
   return concat([head(4, v.length), ...v.map(cbor)]);
 }
 
-/** An item as it was read, with the bytes it was read from: what is signed or hashed is those. */
+/** An item as it was read, with the bytes it was read from: what is signed or hashed is those. They are views of what was read and no copies, so whoever wipes that has wiped them. */
 export type Read = { bytes: Uint8Array; at: number; head: number } & (
   | { is: "int"; n: bigint } | { is: "bytes"; b: Uint8Array } | { is: "text"; s: string } | { is: "array"; of: Read[] } | { is: "map"; of: [Read, Read][] } | { is: "tag"; tag: number; of: Read } | { is: "simple"; n: number });
 
@@ -68,13 +68,13 @@ export function readCbor(b: Uint8Array): Read {
       n = BigInt("0x" + hex(b.subarray(start, start + more))); start += more;
       if (major !== 7) need(n >= (low === 24 ? 24n : 1n << BigInt(4 * more)), bad);
     }
-    const len = Number(n), upTo = (end: number) => ({ bytes: b.slice(at, end), at, head: start - at });
+    const len = Number(n), upTo = (end: number) => ({ bytes: b.subarray(at, end), at, head: start - at });
     if (major === 0 || major === 1) return { ...upTo(start), is: "int", n: major === 0 ? n : -1n - n };
     if (major === 7) return { ...upTo(start), is: "simple", n: len };
     if (major === 6) { const of = item(start, depth + 1); return { ...upTo(of.at + of.bytes.length), is: "tag", tag: len, of }; }
     need(n <= BigInt(b.length - start), bad);
     if (major === 2 || major === 3) {
-      const raw = b.slice(start, start + len);
+      const raw = b.subarray(start, start + len);
       return major === 2 ? { ...upTo(start + len), is: "bytes", b: raw } : { ...upTo(start + len), is: "text", s: said(raw) };
     }
     let end = start;
@@ -113,7 +113,9 @@ export type PublicSession = { nonce: Uint8Array; origin: string; reader: { x: Ui
 /** Full session held inside the worker, including the ephemeral P-256 HPKE secret. `wipe` it when answered or cancelled. */
 export type Session = { nonce: Uint8Array; origin: string; reader: { x: Uint8Array; y: Uint8Array; secret: Uint8Array } };
 
-const blob = (b: Uint8Array) => { const n = new Uint8Array(4); new DataView(n.buffer).setUint32(0, b.length, true); return concat([n, b]); };
+/** The length before `b`, and `b` itself: for a `concat`, which makes the one copy. */
+const counted = (b: Uint8Array): [Uint8Array, Uint8Array] => { const n = new Uint8Array(4); new DataView(n.buffer).setUint32(0, b.length, true); return [n, b]; };
+const blob = (b: Uint8Array) => concat(counted(b));
 /** `standard_vc::session_challenge`, of the venue's profile and request as `put_wire` writes them. */
 export const sessionChallenge = (profile: Uint8Array, request: Uint8Array) =>
   sha256(concat([text("panzk-zkvm/standard-vc/session/v1"), blob(profile), blob(request)]));
@@ -242,12 +244,12 @@ export function openMdoc(response: Uint8Array, s: PublicSession, h: Handover, do
   const { payload, signature: issuerSignature } = sign1(member(issued, "issuerAuth"));
   const wrapped = readCbor(kind(payload, "bytes").b), mso = inside(wrapped);
   need(kind(member(mso, "docType"), "text").s === docType, "The signed document is of another kind.");
-  const disclosures = new Map<string, Uint8Array>();
+  const found = new Map<string, Uint8Array>();
   for (const [, items] of kind(member(issued, "nameSpaces"), "map").of) {
     for (const i of kind(items, "array").of) {
       const name = kind(member(inside(i), "elementIdentifier"), "text").s;
-      need(!disclosures.has(name), "The wallet gave one element twice.");
-      disclosures.set(name, i.bytes);
+      need(!found.has(name), "The wallet gave one element twice.");
+      found.set(name, i.bytes);
     }
   }
   need(same(kind(member(device, "nameSpaces"), "tag").bytes, cbor(embedded(new Map()))), "The device added elements of its own, which this page does not take.");
@@ -257,7 +259,9 @@ export function openMdoc(response: Uint8Array, s: PublicSession, h: Handover, do
   need(none.is === "simple" && none.n === 22, "The device's signature has another layout than the standard's.");
   const key = member(member(mso, "deviceKeyInfo"), "deviceKey"), x = kind(member(key, -2), "bytes").b, y = kind(member(key, -3), "bytes").b;
   need(signedBy(x, y, deviceSignature, deviceSigned(sessionTranscript(s, h), docType)), "The device signed for another page or another question.");
-  return { format: "mdl", doc: mso.bytes, issuerSignature, disclosures, holder: mdocHolder(s, h, docType), deviceSignature };
+  // Copies are made of what checked and of nothing else: the caller wipes `response`.
+  return { format: "mdl", doc: mso.bytes.slice(), issuerSignature: issuerSignature.slice(), disclosures: new Map([...found].map(([name, b]) => [name, b.slice()])),
+    holder: mdocHolder(s, h, docType), deviceSignature: deviceSignature.slice() };
 }
 
 const json = (part: string): Record<string, unknown> => {
@@ -398,7 +402,7 @@ export type Job = { body: Uint8Array<ArrayBuffer>; signHolder: (challenge: Uint8
 /** For a door that knows a credential again within its scope (`presentScoped`). */
 export function scopedJob(p: Presented, a: Asked): Job {
   const [first, second] = a.claims.map(c => { const d = p.disclosures.get(c); need(d, `The wallet did not give ${c}.`); return d; });
-  const body = concat([a.profile, a.request, u8(a.tier), blob(p.doc), p.issuerSignature, blob(first!), blob(second!), u8(0)]);
+  const body = concat([a.profile, a.request, u8(a.tier), ...counted(p.doc), p.issuerSignature, ...counted(first!), ...counted(second!), u8(0)]);
   return { body, signHolder: async () => concat([p.holder, p.deviceSignature]) };
 }
 
@@ -407,6 +411,68 @@ export function tradeJob(p: Presented, a: Asked): Job {
   need(p.holder[0] === (p.format === "sd-jwt" ? 4 : 3), "The credential requires device binding.");
   if (p.format === "sd-jwt") need(p.disclosures.size === new Set(a.claims).size, "A trade opens only the requested claims.");
   return scopedJob(p, a);
+}
+
+/** How long a question waits for its answer, and how many wait at once. */
+const WAITS_MS = 5 * 60_000, MOST_WAITING = 16;
+
+/** The questions that wait for an answer, in the worker that has their readers' keys. Each is answered once: its key is wiped with the answer, whatever comes of it. */
+export class DcApiSessions {
+  #open = new Map<string, { session: Session; until: number }>();
+  readonly #prove: (job: Uint8Array) => Promise<Uint8Array>;
+  readonly #now: () => number;
+  constructor(prove: (job: Uint8Array) => Promise<Uint8Array>, now: () => number = () => Date.now()) { this.#prove = prove; this.#now = now; }
+
+  begin(nonce: Uint8Array, origin: string): { id: string; session: PublicSession } {
+    for (const [id, { until }] of this.#open) if (until <= this.#now() || this.#open.size >= MOST_WAITING) this.cancel(id);
+    const s = session(nonce.slice(), origin), id = crypto.randomUUID();
+    this.#open.set(id, { session: s, until: this.#now() + WAITS_MS });
+    return { id, session: publicSession(s) };
+  }
+
+  cancel(id: string): void {
+    const of = this.#open.get(id);
+    this.#open.delete(id);
+    if (of) wipe(of.session);
+  }
+
+  async #answered<T>(id: string, use: (s: Session) => Promise<T>): Promise<T> {
+    const of = this.#open.get(id);
+    this.#open.delete(id);
+    try {
+      need(of && of.until > this.#now(), "This credential session expired.");
+      return await use(of.session);
+    } finally { if (of) wipe(of.session); }
+  }
+
+  /** The names of what a wallet gave. */
+  inspect(r: { id: string; answer: Answer; wanted: Wanted }): Promise<string[]> {
+    return this.#answered(r.id, async s => {
+      const p = await open(r.answer, s, r.wanted);
+      try { return [...p.disclosures.keys()]; } finally { wipePresented(p); }
+    });
+  }
+
+  /** The admission that the prover makes of an answer to the very question that `asked` is. */
+  present(r: DcApiPresentRequest): Promise<Uint8Array> {
+    return this.#answered(r.id, async s => {
+      need(same(sessionChallenge(r.asked.profile, r.asked.request), s.nonce), "This credential session is for another request.");
+      const p = await open(r.answer, s, r.wanted), left: Uint8Array[] = [];
+      try {
+        const job = (r.kind === "trade" ? tradeJob : scopedJob)(p, r.asked);
+        left.push(job.body);
+        const signed = await job.signHolder(s.nonce), seed = crypto.getRandomValues(new Uint8Array(32));
+        left.push(signed, seed);
+        const input = concat([text(r.kind === "trade" ? "SSQVCJ01" : "SSQVCJ02"), u8(1), seed, job.body, signed]);
+        left.push(input);
+        return await this.#prove(input);
+      } finally {
+        // One whose buffer went to another worker has no bytes left here.
+        for (const b of left) if (b.byteLength) b.fill(0);
+        wipePresented(p);
+      }
+    });
+  }
 }
 
 // --- To look at ---

@@ -129,6 +129,21 @@ assert(sd.doc.every(b => !b) && sd.holder.every(b => !b) && !sd.disclosures.size
 assert.equal((await d.scopedJob(claims, { ...venue, claims: ["birthdate", "birthdate"] }).signHolder(of(32, 0)))[0], 4);
 assert.throws(() => d.tradeJob(got, { ...venue, claims: ["birth_date", "portrait"] }), /portrait/);
 
+// Whoever wipes a decrypted answer has wiped every copy of it, also where the device's signature was for another question.
+{
+  const slice = Uint8Array.prototype.slice, copies = [], secret = hex(text("1990-05-17"));
+  Uint8Array.prototype.slice = function (...a) { const c = slice.apply(this, a); copies.push(c); return c; };
+  try {
+    const good = answer(vp), bad = answer(vp, { over: { ...s, nonce: of(32, 8) } });
+    for (const [plain, holds] of [[good, true], [bad, false]]) {
+      copies.length = 0;
+      if (holds) d.wipePresented(d.openMdoc(plain, s, vp, MDL)); else assert.throws(() => d.openMdoc(plain, s, vp, MDL), /another question/);
+      plain.fill(0);
+      assert(!copies.some(c => c instanceof Uint8Array && hex(c).includes(secret)), "a copy of the birth date is left");
+    }
+  } finally { Uint8Array.prototype.slice = slice; }
+}
+
 // A browser without the API says so, and is asked nothing.
 assert.deepEqual(d.support({ isSecureContext: true }).offered, false);
 assert.deepEqual(d.support({ isSecureContext: true, DigitalCredential: { userAgentAllowsProtocol: p => p === "org-iso-mdoc" } }), { offered: true, protocols: ["org-iso-mdoc"] });
@@ -151,36 +166,15 @@ assert.equal(copy.disclosures.size, 0);
 
 // End-to-end worker-isolated present(): Window sees only PublicSession and encrypted Answer; worker decrypts and proves.
 {
-  const workerSessions = new Map();
-  let provedJob = null;
+  // The worker's own sessions, with a prover that keeps a copy of its job.
+  let provedJob, input, now = 0, began;
   const venueReal = { profile: of(5, 1), request: of(6, 2), tier: 1, claims: ["birth_date", "family_name"] };
-  const fakeProvers = {
-    presentTrade: async () => { throw new Error("unexpected direct presentTrade"); },
-    presentScoped: async () => { throw new Error("unexpected direct presentScoped"); },
-    dcapiBegin: async (nonce, origin) => {
-      const ws = d.session(nonce, origin);
-      const id = "s1";
-      workerSessions.set(id, ws);
-      return { id, session: d.publicSession(ws) };
-    },
-    dcapiCancel: async id => {
-      const ws = workerSessions.get(id);
-      if (ws) { d.wipe(ws); workerSessions.delete(id); }
-    },
-    dcapiPresent: async req => {
-      const ws = workerSessions.get(req.id);
-      workerSessions.delete(req.id);
-      assert(ws, "worker session missing");
-      try {
-        const opened = await d.open(req.answer, ws, req.wanted);
-        try {
-          const j = req.kind === "trade" ? d.tradeJob(opened, req.asked) : d.scopedJob(opened, req.asked);
-          provedJob = { body: j.body.slice(), signed: (await j.signHolder(ws.nonce)).slice() };
-          return Uint8Array.of(0x53, 0x51, 0x41, 0x44, 0x32);
-        } finally { d.wipePresented(opened); }
-      } finally { d.wipe(ws); }
-    },
+  const worker = new d.DcApiSessions(async job => { provedJob = job.slice(); input = job; return Uint8Array.of(0x53, 0x51, 0x41, 0x44, 0x32); }, () => now);
+  const provers = {
+    dcapiBegin: async (nonce, origin) => began = worker.begin(nonce, origin), dcapiCancel: async id => worker.cancel(id), dcapiPresent: r => worker.present(r),
   };
+  // `SSQVCJ01`, that the device signed before, 32 bytes of entropy, the profile, the request, the tier.
+  const isTrade = venue => { assert.equal(new TextDecoder().decode(provedJob.subarray(0, 8)), "SSQVCJ01"); assert.equal(hex(provedJob.subarray(41, 53)), hex(concat([venue.profile, venue.request, Uint8Array.of(1)]))); };
   const savedNav = Object.getOwnPropertyDescriptor(globalThis, "navigator");
   const saved = { DigitalCredential: globalThis.DigitalCredential, isSecureContext: globalThis.isSecureContext, location: globalThis.location };
   try {
@@ -195,30 +189,48 @@ assert.equal(copy.disclosures.size, 0);
             const req = opts.digital.requests[0];
             assert.equal(req.protocol, "org-iso-mdoc");
             // Window only has public reader key inside encryptionInfo, never the secret!
-            const ws = workerSessions.get("s1");
-            return seal(answer(iso, { over: ws }), ws);
+            assert.equal("secret" in began.session.reader, false);
+            return seal(answer(iso, { over: began.session }), began.session);
           },
         },
       },
     });
-    const out = await d.present("trade", venueReal, wanted, fakeProvers);
+    const out = await d.present("trade", venueReal, wanted, provers);
     assert.equal(hex(out), "5351414432");
-    assert(provedJob && provedJob.signed[0] === 3);
-    assert.equal(workerSessions.size, 0);
+    isTrade(venueReal);
+    assert(input.every(b => !b), "the prover's job is wiped");
+    // The question is answered: its key is gone.
+    const again = { id: began.id, kind: "trade", answer: await seal(answer(iso, { over: began.session }), began.session), asked: venueReal, wanted };
+    await assert.rejects(worker.present(again), /expired/);
+    const nonce = d.sessionChallenge(venueReal.profile, venueReal.request), ask = async (over = {}) => {
+      const { id, session } = worker.begin(nonce, PAGE);
+      return { id, kind: "trade", answer: await seal(answer(iso, { over: session }), session), asked: venueReal, wanted, ...over };
+    };
+    // An answer to one question proves nothing for another venue's, comes in time or not at all, and one that is refused is not tried again.
+    provedJob = undefined;
+    await assert.rejects(worker.present(await ask({ asked: { ...venueReal, request: of(6, 3) } })), /another request/);
+    const late = await ask(); now += 5 * 60_000;
+    await assert.rejects(worker.present(late), /expired/);
+    const poor = await ask({ asked: { ...venueReal, claims: ["birth_date", "portrait"] } });
+    await assert.rejects(worker.present(poor), /portrait/);
+    await assert.rejects(worker.present({ ...poor, asked: venueReal }), /expired/);
+    // The oldest question gives way to a seventeenth.
+    const first = await ask(), others = []; for (let i = 0; i < 16; i++) others.push(await ask());
+    await assert.rejects(worker.present(first), /expired/);
+    assert.equal(provedJob, undefined);
+    assert.deepEqual(await worker.inspect(others[15]), ["birth_date", "family_name"]);
     globalThis.DigitalCredential = { userAgentAllowsProtocol: p => p === "openid4vp-v1-unsigned" };
     navigator.credentials.get = async ({ digital: { requests: [req] } }) => {
       assert.equal(req.protocol, "openid4vp-v1-unsigned");
-      const ws = workerSessions.get("s1");
-      assert.equal(req.data.nonce, d.base64url(ws.nonce));
-      const sealed = await encrypted(ws, () => ({ sdjwt: [bound({ nonce: req.data.nonce })] }));
+      assert.equal(req.data.nonce, d.base64url(began.session.nonce));
+      const sealed = await encrypted(began.session, () => ({ sdjwt: [bound({ nonce: req.data.nonce })] }));
       return { ...sealed, data: JSON.stringify(sealed.data) };
     };
-    assert.equal(hex(await d.present("trade", sdVenue, sdWant, fakeProvers)), "5351414432");
-    assert.equal(provedJob.signed[0], 4);
-    assert.equal(workerSessions.size, 0);
+    assert.equal(hex(await d.present("trade", sdVenue, sdWant, provers)), "5351414432");
+    isTrade(sdVenue);
     navigator.credentials.get = async () => null;
-    await assert.rejects(d.present("trade", sdVenue, sdWant, fakeProvers), /nothing/);
-    assert.equal(workerSessions.size, 0);
+    await assert.rejects(d.present("trade", sdVenue, sdWant, provers), /nothing/);
+    await assert.rejects(worker.inspect({ id: began.id, answer: null, wanted }), /expired/);
   } finally {
     Object.assign(globalThis, saved);
     if (savedNav) Object.defineProperty(globalThis, "navigator", savedNav);
