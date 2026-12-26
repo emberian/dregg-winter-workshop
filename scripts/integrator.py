@@ -341,24 +341,20 @@ def ahead(since=None):
 def guard():
     """forge's other tenants grow after a step of this loop has begun. Where less than 4 GB are available twice in six seconds, the youngest
     step ends and waits for its turn again (step). Not a moving MemoryHigh: without swap a group over it frees nothing, it only stands
-    still with all it holds (half of five minutes on 2026-12-24). So it is with the slice's own MemoryHigh: on 2026-12-26 a build and two
-    censuses held 13.7 GB over its 12, and nothing of this loop ran for an hour beside 15 GB available. The youngest ends there too."""
-    cg, short, over = Path("/sys/fs/cgroup") / SLICE, 0, 0
+    still with all it holds (half of five minutes on 2026-12-24)."""
+    cg, short = Path("/sys/fs/cgroup") / SLICE, 0
     while True:
         time.sleep(3)
         try:
             avail = int(re.search(r"MemAvailable: +(\d+)", Path("/proc/meminfo").read_text())[1]) >> 10       # MiB
             short = short + 1 if avail < 4 << 10 else 0
             scopes = sorted(cg.glob("dwwinteg-*.scope"), key=lambda x: int(x.stem.rsplit("-", 1)[1]))
-            high, stat = (cg / "memory.high").read_text().strip(), (cg / "memory.stat").read_text()
-            held = int(re.search(r"^anon (\d+)", stat, re.M)[1]) + int(re.search(r"^shmem (\d+)", stat, re.M)[1])       # what cannot be freed
-            over = over + 1 if high != "max" and held > int(high) else 0
-            if (short >= 2 or over >= 5 and len(scopes) > 1) and scopes:
+            if short >= 2 and scopes:
                 GAVE_WAY.add(scopes[-1].name)
                 mine = int((cg / "memory.current").read_text()) >> 20
                 (scopes[-1] / "cgroup.kill").write_text("1")
-                log(f"guard: {avail} MB available on the machine, {mine} in use by this loop ({held >> 20} not to be freed): {scopes[-1].name} ends and waits")
-                short = over = 0
+                log(f"guard: {avail} MB available on the machine, {mine} in use by this loop: {scopes[-1].name} ends and waits")
+                short = 0
         except (OSError, TypeError):                 # no slice, or a scope that ended meanwhile
             pass
 
