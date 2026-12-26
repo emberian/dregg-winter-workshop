@@ -3,6 +3,7 @@ import Dreggference.Evm.WhirOrderGate
 import Dreggference.Evm.Erc8551Meaning
 import Dreggference.Finality.MarketBridge
 import PanZk.Zkvm.SolanaSquaredBook.Boundary
+import PanZk.Zkvm.SolanaSquaredBook.Mempool
 
 /-!
 # A queue on an EVM chain that a Solana vault has to take from
@@ -13,21 +14,23 @@ The vault's rule is that no batch settles unless it opens that contract's storag
 1. **The contract** (`inbox`). `force(kind, recipient, payload)`: anybody, for nothing but gas. An entry is a trade or a pocket's exit, the hash of the payload, an address on
    this chain and a time. The payload is in the call data, so whoever has the chain can carry the entry out. Entry `i` is in the words `8 (i + 1) + 0 … 3`, and the first of them is
    `keccak256(chain before ‖ i ‖ kind, recipient ‖ hash ‖ time)`; word 4 has how many there are. No slot is the hash of a key.
-   The time is the block's, or `gap` seconds after the entry before, if that is later (`Port.counts`): without a gap whoever sends more than a batch takes stops the vault
+   The time is the later of the block time and `gap` seconds after the previous entry (after zero for the first entry).
+   Without a gap whoever sends more than a batch takes stops the vault
    (`tooth_many_entries_stop_a_vault_without_gaps`).
    * `forcedInbox_refines`: a finishing call of the compiled bytes appends one entry, or changes nothing. `later_grows`: no entry is ever changed or removed.
-2. **The rule** (`Settles`): the batch shows the length and the chain's hash at its cursor in block `b` (`MarketAccount.Evidence`), `b` is no older than `lag`, and the first entry
-   it leaves behind is no older than `window`.
+2. **The rule** in `Settles` uses the vault as the step book instance. The batch opens its records root as the commitment
+   of the account fixed at enrollment. It shows the length and the chain's hash at its cursor in block `b`
+   (`MarketAccount.Evidence`). That block is at or before the settlement time and no older than `lag`. The first omitted entry is no older than `window`.
    * `no_batch_leaves_it_behind`: from `max lag window` after an entry's time every batch that settles has taken it.
-   * `any_l1_forces_inclusion_or_crosschain_exit`: the entry was taken and answered; or none but such a batch settles, and once the lease is over anybody freezes the vault, and its holders leave.
-   * `exit_pays_the_recipient`: the record that answers a forced exit is one that `OrderEscrow` pays the entry's recipient for. The payload of such an entry is the terms of an order on the
-     chain, and the ether that is paid is what the order's maker locked: the rule makes no ether.
+   * Apart from a hash clash, `any_l1_forces_inclusion_or_crosschain_exit` gives an indexed answer from the settling batch or
+     a freeze once the lease and wind-out delay are over. Escape requires a backed ledger and authorization for an amount still there.
+   * `exit_pays_the_recipient` applies when the funded order's escrow call succeeds with the record of the indexed answer.
+     The ether the escrow sends to the entry's recipient comes from the maker's deposit. The answer alone cannot fund a payout.
    * `tooth_a_silent_chain_stops_the_vault`: the price. Without a recent final block of the chain nothing settles. For a rollup `lag` has to be longer than it takes the rollup to have
      a block final on Ethereum, which is days.
 3. **Who carries an entry** (`relay`). An entry that its signers signed whole goes in by whoever sends it, through whichever program, with one result
    (`caller_agnostic_forwarder_relay_sound`), and a carrier changes nothing of it (`relayer_cannot_divert_or_tamper`).
-   **`SEAL` and `POST` are not so** (`seal`): they ask that the signers sign the instruction, their commitment does not have who gets the lamports back, and a program in between that was given a
-   signer's word can send another entry in that signer's name (`tooth_a_forwarder_with_a_signers_word_sends_what_it_likes`).
+   The local `seal` model checks signer presence. Changing the refund address and sealed data preserves that check and changes the resulting port and mempool transitions (`tooth_a_forwarder_with_a_signers_word_sends_what_it_likes`).
 -/
 
 namespace Dreggference.Evm.ForcedInclusionInbox
@@ -591,6 +594,10 @@ theorem remote_of_blocks {c : CallContext} (world : Nat → World) (stamp : Nat 
 
 variable {c : CallContext}
 
+open PanZk.Zkvm.SolanaSquared (L2State Backend Config Exec exec applyAll)
+open PanZk.Zkvm.SolanaSquared.Book (BookStep BookCfg TakesSigs Held Crossing Left NextDeposits amt carried wide rootOf Pays ran_true step_refines)
+open PanZk.Zkvm.SolanaSquared.Book.MarketEvidence (Reading reading_unique)
+
 /-- An inbox that a vault takes from, and what the vault's receivers hold of its chain. -/
 structure Tie (p : Params) (c : CallContext) where
   /-- The chain and the contract: Ethereum's id is 1, Base's 8453 and Robinhood Chain's 4663. -/
@@ -612,9 +619,37 @@ structure Tie (p : Params) (c : CallContext) where
   /-- The program and the cluster in the records of orders. -/
   program : Nat
   genesis : Nat
-  /-- That a transaction of the ledger is the one a payload says, and that an entry can be carried out in no way in the state with this root: what the batch's proof is of. -/
-  names : Entry → Dg → Prop
-  stuck : Dg → Entry → Prop
+  recordWords : program < 2 ^ 256 ∧ genesis < 2 ^ 256
+  /-- The account whose commitment (block 4 of `enc`) is the root of the order records. -/
+  recordsKey : Dg
+  /-- Enrollment fixes the payload decoder and the kernel used to test feasibility. -/
+  decode : Kind → Nat → Bytes → Option Dg
+  Proof : Type
+  canProve : Nonempty Proof
+  cfg : Config
+  backend : Backend Proof
+
+/-- The same payload whose digest was posted must decode to the transaction. -/
+def Tie.names (T : Tie p c) (e : Entry) (tx : Dg) : Prop :=
+  ∃ payload : Bytes, 0 < payload.length ∧ payload.length < 2 ^ 16 ∧
+    keccakNat payload = e.digest ∧ T.decode e.kind e.recipient payload = some tx
+
+/-- A legal attempt is an actual successful kernel execution from a ledger under this root. -/
+def Tie.CanRun (T : Tie p c) (H : Comp) (root : Dg) (e : Entry) : Prop :=
+  ∃ (s s' : L2State) (call : Exec T.Proof) (tx : Dg), PanZk.Zkvm.SolanaSquared.Book.Good s ∧ rootOf H s = root ∧
+    T.names e tx ∧ call.tx = wide tx ∧ exec T.cfg T.backend s call = some s'
+
+def Tie.stuck (T : Tie p c) (H : Comp) (root : Dg) (e : Entry) : Prop :=
+  ¬ T.CanRun H root e
+
+/-- A successful call decoded from the posted payload witnesses feasibility. -/
+theorem Tie.canRun_of_exec {H : Comp} {Q : Asked} {T : Tie p c} {e : Entry} {v : Vault} {s s' : L2State}
+    (u : Under H Q v s) {call : Exec T.Proof} {tx : Dg} {payload : Bytes}
+    (len : 0 < payload.length ∧ payload.length < 2 ^ 16) (digest : keccakNat payload = e.digest)
+    (decoded : T.decode e.kind e.recipient payload = some tx) (named : call.tx = wide tx)
+    (ran : exec T.cfg T.backend s call = some s') : T.names e tx ∧ T.CanRun H v.root e := by
+  have name : T.names e tx := ⟨payload, len.1, len.2, digest, decoded⟩
+  exact ⟨name, s, s', call, tx, u.good, u.root.symm, name, named, ran⟩
 
 /-- `n` as `len` bytes, the highest first. -/
 def be (len n : Nat) : Bytes := (word n).drop (32 - len)
@@ -635,10 +670,52 @@ structure Done where
 
 /-- What a batch has to show of an entry. An exit's payload is the terms of an order on the inbox's chain, so its hash is that order's id. -/
 inductive Answers (H : Comp) (Q : Asked) (T : Tie p c) (e : Entry) : Done → Prop where
-  | ran (root : Dg) (records : Nat) (tx : Dg) (kind : e.kind = .trade) (names : T.names e tx) (done : DoneUnder H Q root tx) : Answers H Q T e ⟨root, records, .ran tx⟩
+  | ran (root : Dg) (records : Nat) (tx : Dg) (kind : e.kind = .trade) (names : T.names e tx)
+      (hashed : ∃ xs, Pays H Q tx xs) (done : DoneUnder H Q root tx) : Answers H Q T e ⟨root, records, .ran tx⟩
   | paid (root : Dg) (records address time payer index : Nat) (sibs : List Nat) (kind : e.kind = .pocketExit) (deep : sibs.length = WhirOrderGate.depth) (at_ : index < 2 ^ WhirOrderGate.depth)
+      (canonical : address < 2 ^ 256 ∧ time < 2 ^ 64 ∧ payer < 2 ^ 256)
       (path : climbs (keccakNat (record T.program T.genesis address e.digest time payer e.recipient)) index sibs = records) : Answers H Q T e ⟨root, records, .paid address time payer index sibs⟩
-  | back (root : Dg) (records : Nat) (stuck : T.stuck root e) : Answers H Q T e ⟨root, records, .back⟩
+  | back (root : Dg) (records : Nat) (tx : Dg) (names : T.names e tx)
+      (stuck : T.stuck H root e) : Answers H Q T e ⟨root, records, .back⟩
+
+/-- No `back` answer to an executable request at this root. -/
+#tooth tooth_no_back_for_a_runnable_entry : ∀ {H : Comp} {Q : Asked} {T : Tie p c} {e : Entry} {root : Dg} {records : Nat},
+    T.CanRun H root e → ¬ Answers H Q T e ⟨root, records, .back⟩ := by
+  intro H Q T e root records run h
+  cases h with
+  | back _ _ _ _ stuck => exact stuck run
+
+/-- Failure to decode every matching payload cannot stand in for an impossibility proof. -/
+#tooth tooth_no_back_without_decoding : ∀ {H : Comp} {Q : Asked} {T : Tie p c} {e : Entry} {root : Dg} {records : Nat},
+    (∀ payload, keccakNat payload = e.digest → T.decode e.kind e.recipient payload = none) →
+    ¬ Answers H Q T e ⟨root, records, .back⟩ := by
+  intro H Q T e root records rejects h
+  cases h with
+  | back _ _ tx names _ =>
+    obtain ⟨payload, _, _, digest, decoded⟩ := names
+    rw [rejects payload digest] at decoded
+    cases decoded
+
+/-- Two transaction names for one entry would exhibit two distinct payloads under
+its digest. The same decoder and recipient apply to each payload. -/
+theorem Tie.names_agree {T : Tie p c} {e : Entry} {x y : Dg} (hx : T.names e x) (hy : T.names e y) :
+    x = y ∨ ∃ a b, a ≠ b ∧ keccakNat a = e.digest ∧ keccakNat b = e.digest ∧
+      T.decode e.kind e.recipient a = some x ∧ T.decode e.kind e.recipient b = some y := by
+  obtain ⟨a, _, _, ha, da⟩ := hx
+  obtain ⟨b, _, _, hb, db⟩ := hy
+  by_cases same : a = b
+  · subst b
+    exact .inl (Option.some.inj (da.symm.trans db))
+  · exact .inr ⟨a, b, same, ha, hb, da, db⟩
+
+/-- A run answer locates the named transaction in the underlying ledger's done set. -/
+theorem Answers.ran_in_ledger {H : Comp} {Q : Asked} {T : Tie p c} {e : Entry} {v : Vault} {records : Nat} {tx : Dg}
+    (a : Answers H Q T e ⟨v.root, records, .ran tx⟩) {s : L2State} (u : Under H Q v s) (nb : ¬ Broken H Q) :
+    T.names e tx ∧ wide tx ∈ s.done := by
+  cases a with
+  | ran _ _ _ _ names hashed done =>
+    obtain ⟨xs, m, ks, eq, asked, _⟩ := hashed
+    exact ⟨names, (ran_true u.good u.within u.asked u.root eq asked done).resolve_left nb⟩
 
 /-- A vault, and what it took from the inbox, with what became of it. The program keeps the number of those entries and their chain. -/
 structure CrossPort where
@@ -649,12 +726,110 @@ def CrossPort.took (q : CrossPort) : List Entry := q.did.map (·.1)
 
 variable {M : Type}
 
+/-- A checked deposit names the refund address retained by the vault and the same amount. -/
+def DepositAt (H : Comp) (Q : Asked) (d : Crossing) (saved : Dg × Nat) : Prop :=
+  saved.2 = d.n.toNat ∧ ∃ what, Q saved.1 what ∧ d.data = carried H saved.1 what
+
+/-- The only port update admitted for a batch is `Acts.settle`. Its step book certificate uses
+the vault as its instance, advances the deposit cursor by the certified count and appends
+precisely the certified exits. The records root opens under this very post-state. -/
+inductive Batch (H : Comp) (Q : Asked) (vault : Dg) (T : Tie p c) (now : Nat) : Port → Port → Nat → Prop where
+  | settle (a : Port) (x : Left) (root records : Dg)
+      (step : BookStep H Q a.v.root vault root x)
+      (held : ∀ y ∈ x.claims, Held H Q T.backend vault y)
+      (cfg : BookCfg H Q T.cfg) (sigs : TakesSigs H Q T.backend vault)
+      (next : NextDeposits H Q T.cfg a.v.inbox x.deposits)
+      (opened : Reading H Q root T.recordsKey 4 [] records)
+      (live : a.v.frozen = false)
+      (recorded : a.v.inbox + x.deposits.length ≤ a.v.deposits.length)
+      (matchQueue : ∀ i (hi : i < x.deposits.length), ∃ saved, a.v.deposits[a.v.inbox + i]? = some saved ∧ DepositAt H Q x.deposits[i] saved)
+      (covered : amt (a.v.exits ++ x.exits.map (fun e => (e.to, e.n.toNat))) ≤ amt (a.v.deposits.take (a.v.inbox + x.deposits.length)))
+      (timely : ∀ t, a.sent[a.v.inbox + x.deposits.length]? = some t → now ≤ t + a.window) :
+      Batch H Q vault T now a
+        ⟨{ a.v with inbox := a.v.inbox + x.deposits.length, exits := a.v.exits ++ x.exits.map (fun e => (e.to, e.n.toNat)), root := root, settledAt := now },
+          a.sent, a.window, a.gap⟩ records.nat
+
+theorem Batch.acts {H : Comp} {Q : Asked} {vault : Dg} {T : Tie p c} {now records : Nat} {a b : Port}
+    (h : Batch H Q vault T now a b records) (N : Native M) : Acts H Q N vault now a [] b := by
+  cases h with
+  | settle x root records step held cfg sigs next opened live recorded matchQueue covered timely =>
+    exact .settle _ _ _ root live (Nat.le_add_right _ _) recorded covered timely
+
+theorem Batch.certified {H : Comp} {Q : Asked} {vault : Dg} {T : Tie p c} {now records : Nat} {a b : Port}
+    (h : Batch H Q vault T now a b records) :
+    b.v.settledAt = now ∧ (∃ x, BookStep H Q a.v.root vault b.v.root x ∧ ∀ y ∈ x.claims, Held H Q T.backend vault y) ∧
+      ∃ y, Reading H Q b.v.root T.recordsKey 4 [] y ∧ y.nat = records := by
+  cases h with
+  | settle x root records step held cfg sigs next opened => exact ⟨rfl, ⟨x, step, held⟩, records, opened, rfl⟩
+
+/-- Both the refusal test and the actual settling run use the same enrolled kernel.
+Starting from a backed ledger at the old cursor, the kernel reaches the new root. -/
+theorem Batch.runs {H : Comp} {Q : Asked} {vault : Dg} {T : Tie p c} {now records : Nat} {a b : Port}
+    (h : Batch H Q vault T now a b records) {s : L2State} (u : Under H Q a.v s) (cursor : s.inbox = a.v.inbox)
+    (nb : ¬ Broken H Q) : ∃ acts s', applyAll T.cfg T.backend s acts = some s' ∧
+      PanZk.Zkvm.SolanaSquared.Book.Good s' ∧ rootOf H s' = b.v.root := by
+  haveI : Nonempty T.Proof := T.canProve
+  cases h with
+  | settle x root records step held cfg sigs next =>
+    obtain ⟨acts, s', run, good, _, _, post, _⟩ :=
+      (step_refines cfg sigs step held u.good u.within u.asked u.root.symm (by rw [cursor]; exact next)).resolve_left nb
+    exact ⟨acts, s', run, good, post⟩
+
+open PanZk.Zkvm.SolanaSquared.Book (Cx ChainIn accBlocks topBlocks chain account_opens enc slotOf slot_wide nar_wide)
+
+/-- A tick already supplies a batch. The local deposit queue is caught up, and the record
+account opens under the root after the tick. No claim, deposit or exit needs to be invented. -/
+theorem tick_batch {H : Comp} {Q : Asked} {T : Tie p c} {now : Nat} {a : Port} {r : Dg}
+    (state : Cx) (idle : state.op = 0#64) (room : state.slot + 1#64 ≠ 0#64)
+    (cfg : BookCfg H Q T.cfg) (sigs : TakesSigs H Q T.backend state.inst)
+    (old : chain H (topBlocks H state) = a.v.root) (acc : ChainIn H Q Dg.zero (accBlocks state))
+    (pre : ChainIn H Q Dg.zero (topBlocks H state))
+    (post : ChainIn H Q Dg.zero (topBlocks H { state with slot := state.slot + 1#64 }))
+    {s : L2State} {v : Vault} (backed : Under H Q v s)
+    (after : v.root = chain H (topBlocks H { state with slot := state.slot + 1#64 }))
+    {account : PanZk.Zkvm.SolanaSquared.VkAccount}
+    (stored : (wide T.recordsKey, .vk account) ∈ s.accounts) (commitment : account.commitment = wide r)
+    (live : a.v.frozen = false) (caught : a.v.inbox = a.v.deposits.length)
+    (sent : a.sent.length = a.v.inbox) (covered : amt a.v.exits ≤ amt a.v.deposits) :
+    Batch H Q state.inst T now a
+      ⟨{ a.v with root := chain H (topBlocks H { state with slot := state.slot + 1#64 }), settledAt := now },
+        a.sent, a.window, a.gap⟩ r.nat := by
+  have step : BookStep H Q a.v.root state.inst (chain H (topBlocks H { state with slot := state.slot + 1#64 })) { acts := 1 } :=
+    ⟨4, state, idle, rfl, acc, pre, old, .more (.tick state idle room) (.halt _ idle acc post)⟩
+  have path := account_opens backed stored
+  change PanZk.Zkvm.SolanaSquared.Book.Opens H Q v.root (PanZk.Zkvm.SolanaSquared.Book.slot (wide T.recordsKey))
+    (enc (wide T.recordsKey) (.vk account)) at path
+  rw [slot_wide, after] at path
+  have opened : Reading H Q (chain H (topBlocks H { state with slot := state.slot + 1#64 })) T.recordsKey 4 [] r :=
+    ⟨enc (wide T.recordsKey) (.vk account), r, [], by simp [enc, nar_wide], path, by simp [enc, commitment, nar_wide], rfl, rfl⟩
+  have batch := Batch.settle (T := T) (now := now) a { acts := 1 } _ r step (by simp) cfg sigs
+    (by intro i hi; simp at hi) opened live (by simpa using caught.le) (by intro i hi; simp at hi)
+    (by simpa [caught] using covered) (by intro t ht; simp [List.getElem?_eq_none (Nat.le_of_eq sent)] at ht)
+  simpa using batch
+
+/-- The send instruction has the same empty payout list but it extends the queue. -/
+#tooth tooth_send_is_no_batch : ∀ {H : Comp} {Q : Asked} {vault : Dg} {T : Tie p c} {now records : Nat} {a b : Port},
+    b.sent = a.sent ++ [a.counts now] → ¬ Batch H Q vault T now a b records := by
+  intro H Q vault T now records a b grows batch
+  have same : b.sent = a.sent := by cases batch; rfl
+  have := congrArg List.length (same.symm.trans grows)
+  simp at this
+
+/-- Substituting a different records root for a particular settlement would break its opening. -/
+#tooth tooth_no_substitute_records_root : ∀ {H : Comp} {Q : Asked} {vault : Dg} {T : Tie p c} {now r r' : Nat} {a b : Port},
+    ¬ Broken H Q → Batch H Q vault T now a b r → r ≠ r' → ¬ Batch H Q vault T now a b r' := by
+  intro H Q vault T now r r' a b nb first ne second
+  obtain ⟨x, hx, rfl⟩ := first.certified.2.2
+  obtain ⟨y, hy, rfl⟩ := second.certified.2.2
+  exact ne (congrArg Dg.nat (reading_unique nb hx hy))
+
 /-- **A batch settles** in slot `now`: as `Port` has it, and it opened the inbox in the block `b`. -/
 structure Settles (H : Comp) (Q : Asked) (N : Native M) (vault : Dg) (T : Tie p c) (now : Nat) (q q' : CrossPort) (b : Nat) (new : List (Entry × Done)) (L : Nat) : Prop where
-  acts : Acts H Q N vault now q.p [] q'.p
+  batch : ∃ records, Batch H Q vault T now q.p q'.p records ∧
+    ∀ x ∈ new, x.2.root = q'.p.v.root ∧ x.2.records = records
   did : q'.did = q.did ++ new
-  /-- The block is recent. -/
-  fresh : T.time now ≤ T.remote.stamp b + T.lag
+  /-- The block is recent and its timestamp has passed. -/
+  fresh : T.remote.stamp b ≤ T.time now ∧ T.time now ≤ T.remote.stamp b + T.lag
   len : Evidence T.I T.N T.F (.evm T.chain T.address 4) b L
   within : q'.took.length ≤ L
   /-- The entries taken are the ones there: the chain after them is the contract's. -/
@@ -663,6 +838,19 @@ structure Settles (H : Comp) (Q : Asked) (N : Native M) (vault : Dg) (T : Tie p 
   /-- The first one left behind is not over its time. -/
   timely : q'.took.length < L → ∃ t, Evidence T.I T.N T.F (.evm T.chain T.address (8 * (q'.took.length + 1) + 1)) b t ∧ T.time now ≤ t + T.window
   answered : ∀ x ∈ new, Answers H Q T x.1 x.2
+
+theorem Settles.acts {H : Comp} {Q : Asked} {N : Native M} {vault : Dg} {T : Tie p c} {now b L : Nat}
+    {q q' : CrossPort} {new : List (Entry × Done)} (s : Settles H Q N vault T now q q' b new L) :
+    Acts H Q N vault now q.p [] q'.p := by
+  obtain ⟨_, batch, _⟩ := s.batch
+  exact batch.acts N
+
+/-- A block dated after the settlement cannot satisfy freshness even with a generous lag. -/
+#tooth tooth_no_future_inbox : ∀ {H : Comp} {Q : Asked} {N : Native M} {vault : Dg} {T : Tie p c}
+    {now b L : Nat} {q q' : CrossPort} {new : List (Entry × Done)}, T.time now < T.remote.stamp b →
+    ¬ Settles H Q N vault T now q q' b new L := by
+  intro H Q N vault T now b L q q' new future s
+  exact Nat.not_lt_of_ge s.fresh.1 future
 
 /-- One instruction in slot `now`: a batch, or one that settles nothing. -/
 inductive CrossActs (H : Comp) (Q : Asked) (N : Native M) (vault : Dg) (T : Tie p c) (now : Nat) : CrossPort → List (Dg × Nat) → CrossPort → Prop where
@@ -738,7 +926,7 @@ theorem no_batch_leaves_it_behind {now : Nat} {q q' : CrossPort} {b L : Nat} {ne
     (at_ : (T.remote.es b₀)[i]? = some e) (early : T.remote.stamp b₀ ≤ e.time) (late : e.time + max T.lag T.window < T.time now) : Bad T q' ∨ q'.took[i]? = some e := by
   rcases s.took_is with bad | ⟨len, took⟩
   · exact .inl bad
-  have fresh := s.fresh
+  have fresh := s.fresh.2
   -- The block is not before the entry's.
   have le : b₀ ≤ b := by
     by_cases q : b₀ ≤ b
@@ -770,15 +958,75 @@ theorem cross_port {start clock : Nat} {q : CrossPort} (h : CrossSince H Q N vau
     · exact .then_ now on ih s.acts
     · exact .then_ now on ih m
 
-/-- Each entry taken was answered. -/
-theorem cross_answered {start clock : Nat} {q : CrossPort} (h : CrossSince H Q N vault T start clock q) : ∀ x ∈ q.did, Answers H Q T x.1 x.2 := by
+/-- A suffix of the actual instruction history, including instructions that settle nothing. -/
+inductive Continues (H : Comp) (Q : Asked) (N : Native M) (vault : Dg) (T : Tie p c) (fromSlot : Nat) (z : CrossPort) :
+    Nat → CrossPort → Prop where
+  | here : Continues H Q N vault T fromSlot z fromSlot z
+  | step {clock now : Nat} {a b : CrossPort} {ps : List (Dg × Nat)}
+      (h : Continues H Q N vault T fromSlot z clock a) (on : clock ≤ now) (m : CrossActs H Q N vault T now a ps b) :
+      Continues H Q N vault T fromSlot z now b
+
+/-- The batch that appended this position, with the roots it certified. Later batches may
+change the vault root, so retain the original prefix through the end of that settlement. -/
+structure AnsweredAt (H : Comp) (Q : Asked) (N : Native M) (vault : Dg) (T : Tie p c)
+    (start clock : Nat) (q : CrossPort) (i : Nat) (e : Entry) (d : Done) : Prop where
+  fits : e.Fits
+  answer : Answers H Q T e d
+  settled : ∃ now a z b new L, Settles H Q N vault T now a z b new L ∧
+    a.did.length ≤ i ∧ z.did[i]? = some (e, d) ∧ z.did <+: q.did ∧
+    Batch H Q vault T now a.p z.p d.records ∧ d.root = z.p.v.root ∧
+    (∃ t, CrossSince H Q N vault T start t a ∧ t ≤ now) ∧ Continues H Q N vault T now z clock q
+
+theorem AnsweredAt.opened {start clock : Nat} {q : CrossPort} {i : Nat} {e : Entry} {d : Done}
+    (h : AnsweredAt H Q N vault T start clock q i e d) :
+    ∃ y, Reading H Q d.root T.recordsKey 4 [] y ∧ y.nat = d.records := by
+  obtain ⟨_, _, _, _, _, _, _, _, _, _, batch, root, _⟩ := h.settled
+  rw [root]; exact batch.certified.2.2
+
+/-- If the settling ledger is available and backed, the pinned account really has this
+records commitment in the ledger, even if a later batch changed the account. -/
+theorem AnsweredAt.in_ledger {start clock : Nat} {q : CrossPort} {i : Nat} {e : Entry} {d : Done}
+    (h : AnsweredAt H Q N vault T start clock q i e d) {s : L2State} {v : Vault} (u : Under H Q v s)
+    (root : d.root = v.root) (nb : ¬ Broken H Q) :
+    ∃ a ∈ s.accounts, (PanZk.Zkvm.SolanaSquared.Book.enc a.1 a.2).head? = some T.recordsKey ∧
+      ∃ y : Dg, (PanZk.Zkvm.SolanaSquared.Book.enc a.1 a.2)[4]? = some y ∧ y.nat = d.records := by
+  obtain ⟨y, read, num⟩ := h.opened
+  obtain ⟨a, ha, _, key, x, way, hx, hw, down⟩ :=
+    (PanZk.Zkvm.SolanaSquared.Book.MarketEvidence.reading_is_the_ledgers u.good u.within u.asked
+      (root.trans u.root) u.backed read).resolve_left nb
+  have empty : way = [] := List.map_eq_nil_iff.mp hw
+  subst way
+  have eq : x = y := down
+  exact ⟨a, ha, key, x, hx, by rw [eq, num]⟩
+
+/-- Keep the index, since two occurrences may even have identical entry and answer bytes. -/
+theorem cross_answered {start clock : Nat} {q : CrossPort} (h : CrossSince H Q N vault T start clock q) :
+    ∀ i e d, q.did[i]? = some (e, d) → AnsweredAt H Q N vault T start clock q i e d := by
   induction h with
   | opened => simp
-  | then_ now on _ m ih =>
-    rcases m.cases_ with ⟨_, _, _, s⟩ | ⟨did, _⟩
-    · rw [s.did]
-      exact fun x hx => (List.mem_append.1 hx).elim (ih x) (s.answered x)
-    · rw [did]; exact ih
+  | @then_ clock q q' ps now on prior m ih =>
+    intro i e d at_
+    have keep (more : List (Entry × Done)) (did : q'.did = q.did ++ more) (old : i < q.did.length) :
+        AnsweredAt H Q N vault T start now q' i e d := by
+      rw [did, List.getElem?_append_left old] at at_
+      obtain ⟨fit, answer, when_, a, z, b, new, L, s, le, pos, ⟨tail, pre⟩, batch, root, before, after⟩ := ih i e d at_
+      exact ⟨fit, answer, when_, a, z, b, new, L, s, le, pos, ⟨tail ++ more, by rw [← List.append_assoc, pre, did]⟩, batch, root, before, .step after on m⟩
+    rcases m.cases_ with ⟨b, new, L, s⟩ | ⟨did, _⟩
+    · by_cases old : i < q.did.length
+      · exact keep new s.did old
+      have mem := List.mem_of_getElem? at_
+      have here : (e, d) ∈ new := by
+        rw [s.did, List.getElem?_append_right (by omega)] at at_
+        exact List.mem_of_getElem? at_
+      obtain ⟨records, batch, pins⟩ := s.batch
+      obtain ⟨root, recs⟩ := pins _ here
+      refine ⟨s.fits e (List.mem_map_of_mem (f := Prod.fst) mem), s.answered _ here, now, q, q', b, new, L, s,
+        by omega, at_, ⟨[], List.append_nil _⟩, ?_, root, ⟨clock, prior, on⟩, .here⟩
+      change d.records = records at recs
+      rw [recs]; exact batch
+    · have lt := (List.getElem?_eq_some_iff.1 at_).1
+      rw [did] at lt
+      exact keep [] (by rw [did, List.append_nil]) lt
 
 /-- While an entry is not taken, the last batch settled in its time. -/
 theorem last_batch_in_time {start clock : Nat} {q : CrossPort} (h : CrossSince H Q N vault T start clock q) {b₀ i : Nat} {e : Entry} (at_ : (T.remote.es b₀)[i]? = some e)
@@ -797,33 +1045,21 @@ theorem last_batch_in_time {start clock : Nat} {q : CrossPort} (h : CrossSince H
       · rcases no_batch_leaves_it_behind s at_ early late with bad | took
         · exact .inl bad
         · exact .inr (.inl took)
-      · by_cases on_time : q'.p.v.settledAt = now
-        · exact .inr (.inr (.inr (by rw [on_time]; omega)))
-        · -- What the port did settled nothing.
-          have same : q'.p.v.settledAt = q.p.v.settledAt := by
-            have acts := s.acts
-            revert acts on_time
-            generalize q'.p = p₂
-            intro on_time acts
-            cases acts with
-            | send => rfl
-            | settle => exact absurd rfl on_time
-            | rest _ _ _ _ _ settled => exact settled
-          rw [same]; exact .inr (.inr old)
+      · obtain ⟨_, batch, _⟩ := s.batch
+        exact .inr (.inr (.inr (by rw [batch.certified.1]; omega)))
     · have same : q'.took = q.took := by unfold CrossPort.took; rw [did]
       unfold Bad at ih ⊢
       rw [same, settled]; exact ih
 
 /-- **Any chain forces an entry in, or opens the way out.** The entry `i` was in the inbox after block `b₀` of its chain, at a time no later than its own; no node of the ledger helps, and nobody takes what
-the holder sends on Solana. Slot `S` is one when `lag` and `window` are over, counted from the entry's time. Once the lease and the slots past it are over, counted from `S`, one of these is so:
+the holder sends on Solana. Slot `S` is one when `lag` and `window` are over, counted from the entry's time. Once the lease and the slots past it are over, counted from `S`, one of these is so, unless the opened storage or inbox chain exhibits a hash clash:
 
 * a batch took the entry and answered it: its transaction was done, a record that names its recipient is under the root of the batch's records, or it could not be carried out;
-* no batch settles from slot `S` on but one that has taken it, and anybody freezes the vault, if it is not frozen: each account of the settled ledger then pays its holder what it has, by an instruction
-  that asks no operator and no committee. -/
+* no batch settles from slot `S` on but one that has taken it, and anybody freezes the vault, if it is not frozen: given a backed ledger under that root and no broken book hash, each authorized positive amount within the remaining account balance can then be paid without the committee. -/
 theorem any_l1_forces_inclusion_or_crosschain_exit {start clock : Nat} {q : CrossPort} (h : CrossSince H Q N vault T start clock q) {b₀ i : Nat} {e : Entry}
     (at_ : (T.remote.es b₀)[i]? = some e) (early : T.remote.stamp b₀ ≤ e.time) {S now : Nat} (deadline : e.time + max T.lag T.window < T.time S)
     (over : max start S + q.p.v.lease + q.p.v.wind < now) :
-    Bad T q ∨ (∃ d, q.did[i]? = some (e, d) ∧ Answers H Q T e d) ∨
+    Bad T q ∨ (∃ d, q.did[i]? = some (e, d) ∧ AnsweredAt H Q N vault T start clock q i e d) ∨
       ((∀ slot q' b new L, S ≤ slot → Settles H Q N vault T slot q q' b new L → Bad T q' ∨ q'.took[i]? = some e) ∧
         ∃ v, (q.p.v.frozen = true ∧ v = q.p.v ∨ Moves H Q N vault now q.p.v [] v) ∧ v.frozen = true ∧ v.root = q.p.v.root ∧
           (¬ Broken H Q → ∀ s, Under H Q v s → ∀ a ∈ s.accounts, ∀ sig to n,
@@ -836,7 +1072,7 @@ theorem any_l1_forces_inclusion_or_crosschain_exit {start clock : Nat} {q : Cros
     unfold CrossPort.took at took
     rw [List.getElem?_map] at took
     obtain ⟨⟨e', d⟩, hd, rfl⟩ := Option.map_eq_some_iff.1 took
-    exact ⟨d, hd, cross_answered h _ (List.mem_of_getElem? hd)⟩
+    exact ⟨d, hd, cross_answered h i _ d hd⟩
   refine .inr (.inr ⟨fun slot q' b new L le s => no_batch_leaves_it_behind s at_ early (Nat.lt_of_lt_of_le deadline (T.forward _ _ le)), ?_⟩)
   have before : q.p.v.settledAt ≤ max start S := by
     rcases last with l | l
@@ -851,14 +1087,15 @@ theorem any_l1_forces_inclusion_or_crosschain_exit {start clock : Nat} {q : Cros
   · have m : Moves H Q N vault now q.p.v [] { q.p.v with frozen := true } := .windOut _ (by simpa using f) (by omega)
     exact ⟨_, .inr m, rfl, rfl, fun nb s u => ((no_permanent_lock_under_dead_committee nb (.then_ now reached m) now).2 rfl u).2.2.1⟩
 
-/-- **Whoever has a recent block goes on**: a batch of the port that takes all that is in the inbox settles. -/
-theorem whoever_takes_all_settles {now b : Nat} {q : CrossPort} {p' : Port} (m : Acts H Q N vault now q.p [] p') (known : T.F.evm T.chain b ≠ none)
-    (fresh : T.time now ≤ T.remote.stamp b + T.lag) {new : List (Entry × Done)} (all : q.took ++ new.map (·.1) = T.remote.es b) (answered : ∀ x ∈ new, Answers H Q T x.1 x.2) :
+/-- A certified port settlement that answers the full inbox at a recent known block lifts to a cross-chain settlement. -/
+theorem whoever_takes_all_settles {now b : Nat} {q : CrossPort} {p' : Port} {records : Nat} (m : Batch H Q vault T now q.p p' records) (known : T.F.evm T.chain b ≠ none)
+    (fresh : T.remote.stamp b ≤ T.time now ∧ T.time now ≤ T.remote.stamp b + T.lag) {new : List (Entry × Done)} (all : q.took ++ new.map (·.1) = T.remote.es b)
+    (pins : ∀ x ∈ new, x.2.root = p'.v.root ∧ x.2.records = records) (answered : ∀ x ∈ new, Answers H Q T x.1 x.2) :
     CrossActs H Q N vault T now q [] ⟨p', q.did ++ new⟩ := by
   have holds := T.remote.holds b
   have room := holds.room
   have took : (⟨p', q.did ++ new⟩ : CrossPort).took = T.remote.es b := by rw [← all]; simp [CrossPort.took]
-  refine .settle _ _ b (T.remote.es b).length new ⟨m, rfl, fresh, ?_, by rw [took], ?_, fun e he => ?_, fun lt => ?_, answered⟩
+  refine .settle _ _ b (T.remote.es b).length new ⟨⟨records, m, pins⟩, rfl, fresh, ?_, by rw [took], ?_, fun e he => ?_, fun lt => ?_, answered⟩
   · rw [← holds.len]; exact T.shows b known 4 (by decide)
   · rw [took]
     have := T.shows b known (8 * (T.remote.es b).length) (by omega)
@@ -868,12 +1105,12 @@ theorem whoever_takes_all_settles {now b : Nat} {q : CrossPort} {p' : Port} (m :
     exact (holds.rows i e hi).1
   · rw [took] at lt; exact absurd lt (Nat.lt_irrefl _)
 
-/-- **What the rule costs.** While no block of the inbox's chain that a receiver has is recent, no batch settles, whatever is in it: the vault waits for that chain, and is frozen when the lease is over. -/
+/-- **What the rule costs.** While no block of the inbox's chain that a receiver has is recent, no batch settles, whatever is in it: a freeze is a separate move once the lease and wind-out delay are over. -/
 theorem tooth_a_silent_chain_stops_the_vault {now : Nat} (silent : ∀ b, T.F.evm T.chain b ≠ none → T.remote.stamp b + T.lag < T.time now) (q q' : CrossPort) (b L : Nat)
     (new : List (Entry × Done)) : ¬ Settles H Q N vault T now q q' b new L := fun s => by
   obtain ⟨root, _, _, hr, _⟩ := s.len
   have := silent b (by rw [hr]; exact Option.some_ne_none _)
-  have := s.fresh
+  have := s.fresh.2
   omega
 
 /-! ### A forced exit is paid on the inbox's chain -/
@@ -911,9 +1148,8 @@ theorem field_at {pre a post : Bytes} {o : Nat} (h : ctx.calldata = pre ++ (a ++
   rw [List.length_takeD] at lt
   rw [r, P3OrdinaryRun.toNat_append, List.length_takeD, Nat.mul_comm, Nat.mul_add_div (Nat.pow_pos (by decide)), Nat.div_eq_of_lt lt, Nat.add_zero]
 
-/-- **The record that answers a forced exit pays the entry's recipient.** `OrderEscrow` settled an order on call data that has the record: the order is the one whose terms the entry's payload is, the gate knew
-the record's hash, and the ether went to the recipient, once. -/
-theorem exit_pays_the_recipient {pe : OrderEscrow.Params} {w w' : World} (o : OrderEscrow.Outcome pe ctx w w') (funded : slot ctx w (OrderEscrow.orderId ctx) = 1)
+/-- Parse the escrow call and recover the exact order and recipient from the record bytes. -/
+private theorem escrow_record_pays {pe : OrderEscrow.Params} {w w' : World} (o : OrderEscrow.Outcome pe ctx w w') (funded : slot ctx w (OrderEscrow.orderId ctx) = 1)
     {pre : Bytes} {program genesis address order time payer payee : Nat} (hp : payee < 2 ^ 160) (ho : order < 2 ^ 256) (len : pre.length = 394)
     (shown : ctx.calldata = pre ++ record program genesis address order time payer payee) :
     order = OrderEscrow.orderId ctx ∧ ∃ w0 w1, Ran ctx true w w0 pe.gate 0 (callInput OrderEscrow.Sel.known [keccakNat (record program genesis address order time payer payee)] []) [1] ∧
@@ -960,6 +1196,28 @@ theorem exit_pays_the_recipient {pe : OrderEscrow.Params} {w w' : World} (o : Or
     · rw [is, hpayee] at paid; exact paid
     · rw [hkind] at k; exact absurd k (by decide)
 
+/-- Given a successful `OrderEscrow.Outcome` on an already funded order, with the record
+of this indexed paid answer, the escrow closes the order before calling the entry's recipient. The gate is asked about the very same hash whose
+path opens under the records commitment of the settlement that took the entry. -/
+theorem exit_pays_the_recipient {start clock i : Nat} {q : CrossPort}
+    (history : CrossSince H Q N vault T start clock q) {e : Entry} {root : Dg}
+    {records address time payer index : Nat} {sibs : List Nat}
+    (paid : q.did[i]? = some (e, ⟨root, records, .paid address time payer index sibs⟩))
+    {pe : OrderEscrow.Params} {w w' : World} (o : OrderEscrow.Outcome pe ctx w w')
+    (funded : slot ctx w (OrderEscrow.orderId ctx) = 1) {pre : Bytes} (len : pre.length = 394)
+    (shown : ctx.calldata = pre ++ record T.program T.genesis address e.digest time payer e.recipient) :
+    e.kind = .pocketExit ∧ e.digest = OrderEscrow.orderId ctx ∧
+      (∃ y, Reading H Q root T.recordsKey 4 [] y ∧ y.nat = records) ∧
+      sibs.length = WhirOrderGate.depth ∧ index < 2 ^ WhirOrderGate.depth ∧
+      climbs (keccakNat (record T.program T.genesis address e.digest time payer e.recipient)) index sibs = records ∧
+      ∃ w0 w1, Ran ctx true w w0 pe.gate 0 (callInput OrderEscrow.Sel.known
+        [keccakNat (record T.program T.genesis address e.digest time payer e.recipient)] []) [1] ∧
+        slot ctx w1 (OrderEscrow.orderId ctx) = 2 ∧ Ran ctx false w1 w' e.recipient (OrderEscrow.amount ctx) [] [] := by
+  have h := cross_answered history i _ _ paid
+  obtain ⟨order, result⟩ := escrow_record_pays o funded h.fits.recipient h.fits.digest len shown
+  cases h.answer with
+  | paid _ _ _ _ _ _ _ kind deep bound _ path => exact ⟨kind, order, h.opened, deep, bound, path, result⟩
+
 /-! ## 3. Who carries an entry to Solana -/
 
 /-- What an entry says when it is posted: lamports, who has them back, the commitment and the digest of the envelope, and who signs the message. Each is a word. -/
@@ -989,18 +1247,9 @@ structure Entries where
   posted : List (Sealed × Nat)
   rent : List Nat
 
-/-- **`SEAL` as the vault program has it** (`program/sealed.rs`): the signers' word comes with the call. `POST` asks the same. -/
+/-- The signer check in the local queue model of `SEAL`. The carrier brings signer authority with the call. -/
 def «seal» (st : Entries) (now : Nat) (by_ : Carrier) (x : Sealed) : Option Entries :=
   if x.signers ≠ [] ∧ ∀ s ∈ x.signers, s ∈ by_.signed then some ⟨st.posted ++ [(x, now)], st.rent ++ [by_.payer]⟩ else none
-
-/-- **Whoever is between has the signers' word for anything.** A program that a signer called, or calls with, posts in its name another commitment and another envelope, and gives the lamports back to whom it likes:
-the vault takes that as it takes what the signer meant. So who uses `SEAL` through another program trusts that program with the account. -/
-theorem tooth_a_forwarder_with_a_signers_word_sends_what_it_likes (st : Entries) (now : Nat) (by_ : Carrier) (x : Sealed) (some_ : x.signers ≠ []) (word_ : ∀ s ∈ x.signers, s ∈ by_.signed)
-    (back commitment envelope : Nat) :
-    «seal» st now by_ { x with back := back, commitment := commitment, envelope := envelope } =
-      some ⟨st.posted ++ [({ x with back := back, commitment := commitment, envelope := envelope }, now)], st.rent ++ [by_.payer]⟩ := by
-  unfold «seal»
-  exact ite_eq_left ⟨some_, word_⟩
 
 /-- `SSQRELAY/v1`, on the left of a word. -/
 def relayTag : Nat := 0x53535152454c41592f7631 * 2 ^ 168
@@ -1026,6 +1275,50 @@ theorem orderBytes_inj {vault : Nat} (hv : vault < 2 ^ 256) {x y : Sealed} (hx :
   obtain ⟨a, b, c, d, s⟩ := e
   cases x; cases y; simp_all
 
+/-- Compare two messages under one carrier in the local queue model. The signer check
+permits every substitution. The port and mempool transitions record the new refund
+address and sealed data at the very same index. This is a statement about these
+instruction semantics, without a claim of executing the Solana bytecode. -/
+#tooth tooth_a_forwarder_with_a_signers_word_sends_what_it_likes :
+    ∀ {K X : Type} (S : PanZk.Zkvm.SolanaSquared.Mempool.Sealing K X Nat Nat) (n t keys : Nat)
+      (says : Nat → PanZk.Zkvm.SolanaSquared.Mempool.Word_ K X → Prop) [∀ i w, Decidable (says i w)]
+      (port : Port) (queue : PanZk.Zkvm.SolanaSquared.Mempool.Queue Nat Nat) (st st' : Entries)
+      (now : Nat) (by_ : Carrier) (x : Sealed) (first back : Dg) (commitment envelope : Nat),
+      port.v.frozen = false → «seal» st now by_ x = some st' → x.signers.head? = some first.nat →
+      st.posted.length = port.v.deposits.length → st.posted.length = port.sent.length →
+      st.posted.length = queue.posts.length →
+      let y := { x with back := back.nat, commitment := commitment, envelope := envelope }
+      let i := st.posted.length
+      «seal» st now by_ y = some ⟨st.posted ++ [(y, now)], st.rent ++ [by_.payer]⟩ ∧
+      (st'.posted = st.posted ++ [(y, now)] ↔
+        x.back = back.nat ∧ x.commitment = commitment ∧ x.envelope = envelope) ∧
+      first.nat ∈ by_.signed ∧
+      ∃ port' queue', Acts H Q N vault now port [] port' ∧
+        PanZk.Zkvm.SolanaSquared.Mempool.Turn S n t keys says now queue queue' ∧
+        port'.v.lamports = port.v.lamports + y.amount ∧
+        port'.v.deposits[i]? = some (back, y.amount) ∧ port'.sent[i]? = some (port.counts now) ∧
+        queue'.posts[i]? = some (port.counts now, .sealed (wide first) y.amount y.commitment y.envelope) := by
+  intro K X S n t keys says dec port queue st st' now by_ x first back commitment envelope live sent head ds ts qs y i
+  unfold «seal» at sent ⊢
+  split at sent
+  · rename_i ok
+    cases sent
+    have signed := ok.2 first.nat (List.mem_of_mem_head? head)
+    refine ⟨ite_eq_left ok, ?_, signed, _, _, .send _ back y.amount live,
+      .post _ (.sealed (wide first) y.amount y.commitment y.envelope) _ (port.counts_from now), rfl, ?_, ?_, ?_⟩
+    · change st.posted ++ [(x, now)] = st.posted ++ [(y, now)] ↔ _
+      constructor
+      · intro same
+        have eq : x = y := (Prod.mk.inj (List.cons.inj (List.append_cancel_left same)).1).1
+        exact ⟨congrArg Sealed.back eq, congrArg Sealed.commitment eq, congrArg Sealed.envelope eq⟩
+      · rintro ⟨hb, hc, he⟩
+        have eq : x = y := by unfold y; rw [← hb, ← hc, ← he]
+        rw [eq]
+    · unfold i; rw [ds]; exact List.getElem?_concat_length
+    · unfold i; rw [ts]; exact List.getElem?_concat_length
+    · unfold i; rw [qs]; exact List.getElem?_concat_length
+  · cases sent
+
 variable {S : Type}
 
 /-- **An entry whose signers signed it whole**: a signature of each, in their order, on the entry's order. `verify` is Ed25519. Nothing is asked of who sends it. -/
@@ -1033,7 +1326,7 @@ def relay (verify : Nat → Nat → S → Bool) (vault : Nat) (st : Entries) (no
   if x.signers ≠ [] ∧ sigs.length = x.signers.length ∧ (x.signers.zip sigs).all (fun s => verify s.1 (orderOf vault x) s.2) = true then
     some ⟨st.posted ++ [(x, now)], st.rent ++ [by_.payer]⟩ else none
 
-/-- **Any carrier will do.** Whoever pays, and whichever programs it goes through, the vault takes an entry or refuses it alike, and has the same queue after: who paid the rent has it back, and that is all that differs. -/
+/-- **Any carrier will do.** Whoever pays, and whichever programs it goes through, the vault takes an entry or refuses it alike, and has the same queue after. The rent list records which payer submitted it. -/
 theorem caller_agnostic_forwarder_relay_sound (verify : Nat → Nat → S → Bool) (vault : Nat) (st : Entries) (now : Nat) (a b : Carrier) (x : Sealed) (sigs : List S) :
     (relay verify vault st now a x sigs).map (·.posted) = (relay verify vault st now b x sigs).map (·.posted) ∧
       ∀ st', relay verify vault st now a x sigs = some st' → st'.posted = st.posted ++ [(x, now)] ∧ st'.rent = st.rent ++ [a.payer] := by
@@ -1049,7 +1342,7 @@ theorem caller_agnostic_forwarder_relay_sound (verify : Nat → Nat → S → Bo
 def Forged (verify : Nat → Nat → S → Bool) (vault s : Nat) (own : List Sealed) : Prop := ∃ m sig, verify s m sig = true ∧ ∀ y ∈ own, orderOf vault y ≠ m
 
 /-- **A carrier changes nothing.** An entry that names the signer `s` was taken, and `own` are the ones that `s` signed. Then it is one of those, with its lamports, who has them back, its commitment and its envelope;
-or a signature of `s` was forged; or the bytes of the entry and those of one that `s` signed have one hash. Sent twice it is posted twice, with lamports of whoever sends it, and the ledger does a message once. -/
+or a signature of `s` was forged, or the bytes of the entry and those of one that `s` signed have one hash. -/
 theorem relayer_cannot_divert_or_tamper {verify : Nat → Nat → S → Bool} {vault : Nat} (hv : vault < 2 ^ 256) {st st' : Entries} {now : Nat} {by_ : Carrier} {x : Sealed} {sigs : List S}
     (taken : relay verify vault st now by_ x sigs = some st') (fits : x.Fits) {s : Nat} (named : s ∈ x.signers) {own : List Sealed} (all : ∀ y ∈ own, y.Fits) :
     x ∈ own ∨ Forged verify vault s own ∨ ∃ y ∈ own, orderBytes vault x ≠ orderBytes vault y ∧ keccakNat (orderBytes vault x) = keccakNat (orderBytes vault y) := by
@@ -1073,8 +1366,10 @@ theorem relayer_cannot_divert_or_tamper {verify : Nat → Nat → S → Bool} {v
 
 #assert_std_axioms inbox_ok inbox_compiles inbox_fits Entry.who_lt Entry.who_inj keccak_lt chainFrom_append linksFrom_append chainOf_snoc linksOf_snoc snoc chainOf_lt LinkClash.mono chain_binds
   cell_ev stores_wp force_wp head_wp inbox_outcome lastTime_snoc holds_new Holds.mono Holds.step forcedInbox_refines Made.waits_from Holds.of_slots holds_unique Later.trans later_grows remote_of_blocks
+  Tie.canRun_of_exec tooth_no_back_for_a_runnable_entry tooth_no_back_without_decoding Tie.names_agree Answers.ran_in_ledger Batch.acts Batch.certified Batch.runs tick_batch
+  tooth_send_is_no_batch tooth_no_substitute_records_root Settles.acts tooth_no_future_inbox AnsweredAt.opened AnsweredAt.in_ledger
   Bad.grows evidence_is_storage CrossActs.cases_ Settles.took_is no_batch_leaves_it_behind cross_port cross_answered last_batch_in_time any_l1_forces_inclusion_or_crosschain_exit whoever_takes_all_settles
-  tooth_a_silent_chain_stops_the_vault be_length toNat_be field_at exit_pays_the_recipient tooth_a_forwarder_with_a_signers_word_sends_what_it_likes orderBytes_inj
+  tooth_a_silent_chain_stops_the_vault be_length toNat_be field_at escrow_record_pays exit_pays_the_recipient tooth_a_forwarder_with_a_signers_word_sends_what_it_likes orderBytes_inj
   caller_agnostic_forwarder_relay_sound relayer_cannot_divert_or_tamper
 
 end Dreggference.Evm.ForcedInclusionInbox
