@@ -49,7 +49,15 @@ pub struct ToolPlan {
 
 /// Tokens as text: their decimal forms separated by single spaces (`tokenText`).
 pub fn token_text(tokens: &[u32]) -> Vec<u8> {
-    tokens.iter().map(u32::to_string).collect::<Vec<_>>().join(" ").into_bytes()
+    use core::fmt::Write as _;
+    let mut text = String::with_capacity(tokens.len() * 2);
+    for (i, token) in tokens.iter().enumerate() {
+        if i != 0 {
+            text.push(' ');
+        }
+        write!(text, "{token}").expect("formatting into a String");
+    }
+    text.into_bytes()
 }
 
 impl Source {

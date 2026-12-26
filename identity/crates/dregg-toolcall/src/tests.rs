@@ -6,6 +6,14 @@ use zeroize::Zeroizing;
 
 use crate::*;
 
+#[test]
+fn token_text_uses_decimal_words_and_single_spaces() {
+    assert_eq!(token_text(&[]), b"");
+    assert_eq!(token_text(&[7]), b"7");
+    assert_eq!(token_text(&[0, 0]), b"0 0");
+    assert_eq!(token_text(&[0, 17, u32::MAX]), b"0 17 4294967295");
+}
+
 fn unhex(s: &str) -> Vec<u8> {
     (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
 }
