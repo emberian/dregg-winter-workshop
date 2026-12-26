@@ -2981,7 +2981,7 @@ mod tests {
         assert!(next().contains("chain_blocks"));
         // The peer has the first and is silent, and more is asked of it than there is room for.
         for ticket in 0..2 * PEER_QUEUE as u32 {
-            q.put(Instant::now(), Said::new(WireMsg::FetchTicketColumn { slab: 0, ticket }));
+            q.put(Instant::now(), Said::new(WireMsg::FetchTicketColumn { slab: 0, ticket, of: None }));
         }
         let block_hex = "cd".repeat(1 << 20);
         q.put(Instant::now(), Said::new(WireMsg::ProposeBlock { number: 7, round: 0, block_hex, body: None, polka_hex: None }));

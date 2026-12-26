@@ -836,8 +836,8 @@ impl Common {
     /// Go by the slabs of tickets that the state has of every member, beside the manifest's.
     fn knows_slabs(&mut self) {
         let Some(t) = &self.tickets else { return };
-        // The state takes no slab of other tickets than the network's, so nobody's word makes this fail.
-        if let Ok(Some(t)) = t.with(self.seats.1.later(&self.env, &t.slab)) {
+        // The state takes no slab of other tickets than the network's, and drops no seat that a slab cannot do without, so nobody's word makes this fail.
+        if let Ok(Some(t)) = t.knowing(self.seats.1.later(&self.env, &t.slab), self.seats.1.without_of(crate::tickets::SLAB)) {
             self.tickets = Some(Arc::new(t));
         }
         self.told_slabs.retain(|_, k| self.seats.1.takes_slab(&self.env, self.seats.0, k));

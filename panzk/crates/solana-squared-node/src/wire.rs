@@ -3339,11 +3339,16 @@ pub enum WireMsg {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         actions: Vec<MempoolAction>,
     },
-    /// A member's key of a ticket that is used once ([`crate::tickets`]), with its path to the root of its slab. Whoever has it may show it: the root says whose it is.
+    /// A member's key of a ticket that is used once ([`crate::tickets`]), with its path to the root of its slab. Whoever has it may show it: the root says whose it is. `of`: the seat
+    /// whose key is asked for, where that is not who is asked. A member that is asked for another's key gives it if it has it, and asks that seat for it otherwise. So a maker of batches
+    /// that a seat does not answer learns whether the members are answered, and they have asked before they vote on its word that the seat is silent
+    /// ([`crate::book::PublicPart::tickets_without`]).
     FetchTicketColumn {
         #[serde(default)]
         slab: u32,
         ticket: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        of: Option<u32>,
     },
     TicketColumn {
         #[serde(default)]

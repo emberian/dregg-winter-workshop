@@ -46,8 +46,9 @@ Five things are stated, for a committee of any numbers.
    by the `n - f` that are up, and nobody drops a seat that answers.
    `tooth_a_makers_bare_word_thins_a_slab_to_the_corrupt` is the same without the members' check.
 
-Rust: `solana-squared-node`, `tickets` (`SlabKeys`, `Later`, `Stock`, `Keys::forget`) and `book::Seats` (`wanted`,
-`take_slabs`).
+Rust: `solana-squared-node`, `tickets` (`SlabKeys`, `Later`, `Stock`, `Keys::forget`, `Tickets::seats`,
+`Tickets::sealed_to`), `book::Seats` (`wanted`, `take_slabs`, `drops`) and, for the members' check of section 5,
+`core::committee` (`Seat::is_silent`, asked of in `may_take`).
 -/
 
 namespace PanZk.Zkvm.EpochKeyReplenishment
@@ -628,7 +629,8 @@ theorem cnt_none : ∀ (n : Nat) (s : Nat → Bool), (∀ i, i < n → s i = fal
 
 /-- **Only a seat that is silent is dropped.** A batch that drops a seat is locked by `n - f` voters, of whom `f` at
 the most are corrupt, `3 f + 1 ≤ n`. A voter that is not corrupt votes for it only when it lacks the key that the maker
-says it lacks: it has asked the seat itself, and waited. Then `f + 1` honest voters were not answered. -/
+says it lacks: it has asked the seat itself, and waited (Rust `Seat::is_silent`). Then `f + 1` honest voters were
+not answered. -/
 theorem only_a_silent_seat_is_dropped {n f : Nat} (size : 3 * f + 1 ≤ n) (corrupt voted lacks : Nat → Bool)
     (few : cnt n corrupt ≤ f) (locked : n - f ≤ cnt n voted)
     (checks : ∀ i, i < n → voted i = true → corrupt i = false → lacks i = true) :

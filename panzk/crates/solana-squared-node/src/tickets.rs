@@ -301,6 +301,15 @@ impl Tickets {
         Ok(Some(Tickets { later: later.into_iter().map(|l| (l.slab.slab_id, l)).collect(), ..self.same() }))
     }
 
+    /// The same with the slabs `later` beside the manifest's, whose further tickets are without the seats `first_without`. `None`: so it is here.
+    pub fn knowing(&self, later: Vec<Later>, first_without: BTreeSet<u32>) -> Result<Option<Self>, String> {
+        match self.with(later)? {
+            Some(t) => t.first_without(first_without).map(Some),
+            None if first_without == self.first_without => Ok(None),
+            None => self.first_without(first_without).map(Some),
+        }
+    }
+
     /// The slab of this network with the number `slab`.
     pub fn slab_of(&self, slab: u32) -> Option<&TicketSlab> {
         if slab == SLAB { Some(&self.slab) } else { self.later.get(&slab).map(|l| &l.slab) }

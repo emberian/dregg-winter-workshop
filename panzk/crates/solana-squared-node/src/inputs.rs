@@ -206,8 +206,9 @@ pub struct Shows {
     pub tickets_hex: Vec<String>,
 }
 
-/// What goes with a batch before it is locked: for each envelope of `of`, every member's key of its ticket, under the roots of the ticket's slab, and nothing that opens anything. A batch that is
-/// locked without one of them could wait for a member that is away.
+/// What goes with a batch before it is locked: for each envelope of `of`, the key of its ticket of every member that the envelope is sealed to ([`Tickets::sealed_to`]), under the roots of the
+/// ticket's slab, and nothing that opens anything. A batch that is locked without one of them could wait for a member that is away. An envelope for other seats than its slab has holds
+/// nothing, and waits for no key.
 pub fn check_columns(tickets: Option<&Tickets>, of: &Inputs, how: &Shows) -> Result<(), String> {
     if how.seal.is_some() {
         return Err("a batch with the signatures of those who opened it, before it is locked".into());
@@ -219,7 +220,8 @@ pub fn check_columns(tickets: Option<&Tickets>, of: &Inputs, how: &Shows) -> Res
         let t = tickets.ok_or("envelopes in a network without tickets")?;
         let by = hex::decode(by).ok().and_then(|b| Opening::from_bytes(&b)).ok_or("not the keys of an envelope's ticket")?;
         let (at, seats) = (ticket_of(e), by.columns.iter().map(|c| c.member).collect::<BTreeSet<_>>());
-        if !by.releases.is_empty() || seats.len() != by.columns.len() || by.columns.len() != t.width(at.0) || !by.columns.iter().all(|c| t.is_key(at, c)) {
+        let wanted: Option<BTreeSet<usize>> = t.sealed_to(e).map(|s| s.into_iter().collect());
+        if !by.releases.is_empty() || seats.len() != by.columns.len() || wanted.is_some_and(|w| w != seats) || !by.columns.iter().all(|c| t.is_key(at, c)) {
             return Err(format!("not every member's key of ticket {}, or something that opens it before the lock", e.ticket_j));
         }
     }

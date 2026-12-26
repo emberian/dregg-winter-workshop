@@ -8,7 +8,7 @@
 //! Its keys are of one epoch at a time. It makes those of the next while this one runs, signs nothing of a number that is another epoch's, and signs the entry that ends its own only when it has the last
 //! batch's header and sees that L1 settled that one (Lean `CommitteeHandover.Keeps`). What it missed while it was away [`crate::terms`] says.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use dsig_solana_wire::keccak::HostKeccak256;
@@ -20,7 +20,7 @@ use panzk_zkvm::solana_squared::blind_seq::{Ballot, BlindBatch, Member, Phase, S
 use panzk_zkvm::solana_squared::flow_curve::{FlowBatchShare, FlowEpochKey, FlowSeatSecret};
 use panzk_zkvm::solana_squared::flow_share_proof::FlowShareProver;
 use panzk_zkvm::solana_squared::focil::FocilInclusionList;
-use panzk_zkvm::solana_squared::slot_encrypt::Secret;
+use panzk_zkvm::solana_squared::slot_encrypt::{Secret, SingleUseTicketColumn};
 use panzk_zkvm::solana_squared::step::Root;
 
 use super::observer::Follower;
@@ -42,7 +42,7 @@ use crate::terms::{KeyJob, MadeKeys, secret_file};
 use crate::slots;
 use crate::tickets::{self, Keys, SlabJob, SlabKeys, ticket_of};
 use crate::wire::{
-    MempoolAction, PayloadBytes, Sequencing, decode_availability, decode_blind_batch, decode_blind_cert, decode_settled_step_batch, decode_ticket_key, decode_ticket_release, encode_blind_cert, encode_registration, encode_ticket_key,
+    BinReader, MempoolAction, PayloadBytes, Sequencing, decode_availability, decode_blind_batch, decode_blind_cert, decode_settled_step_batch, decode_ticket_key, decode_ticket_release, encode_blind_cert, encode_registration, encode_ticket_key,
     encode_ticket_release, encode_vote,
 };
 
@@ -53,7 +53,22 @@ const SETTLED: u64 = 32;
 /// How often a member sends one list.
 const LISTED: u32 = 5;
 
+/// Another seat's key of a ticket that this member was asked for, or asks for by itself.
+#[derive(Default)]
+struct Asked {
+    /// When it first asked that seat, and when last. Zero: it has not yet.
+    since_ms: u64,
+    last_ms: u64,
+    /// The key, once it came.
+    key: Option<SingleUseTicketColumn>,
+    /// Who asked this member for it.
+    by: BTreeSet<PeerId>,
+}
+
 pub(super) struct Seat {
+    /// The keys of other seats that this member asks for, by ticket and seat ([`Self::asks_for`]): a maker of batches asked it, or said in a batch that it has none. By what is here a
+    /// member votes for a batch that drops a seat, or does not ([`Self::is_silent`]).
+    asked: BTreeMap<(tickets::Ticket, u32), Asked>,
     /// Its place in the roster, and its keys by epoch: of this one and the next, as far as they are made.
     index: u32,
     members: BTreeMap<u64, Member>,
@@ -206,7 +221,7 @@ impl Seat {
         c.advance(&state)?;
         let closed = c.terms.is_some().then(|| Closed::open(&c.dir)).transpose()?;
         let mut seat = Seat {
-            index, members: BTreeMap::new(), first_secret, closed, over: false, making: None, told_ms: 0, slabs_ms: 0, making_slab: false, forgot: 0, key, said, unwritten: BTreeMap::new(), tickets_unwritten: BTreeMap::new(), unlocked: BTreeMap::new(), lists: Lists::default(), given: Given::default(), listed_ms: 0, listed: (0, 0), next: 0, locked: BTreeMap::new(),
+            index, members: BTreeMap::new(), first_secret, closed, over: false, making: None, told_ms: 0, slabs_ms: 0, making_slab: false, asked: BTreeMap::new(), forgot: 0, key, said, unwritten: BTreeMap::new(), tickets_unwritten: BTreeMap::new(), unlocked: BTreeMap::new(), lists: Lists::default(), given: Given::default(), listed_ms: 0, listed: (0, 0), next: 0, locked: BTreeMap::new(),
             shows: BTreeMap::new(), follows: Follower::default(), slots: vec![], tickets: None, flow: None, flow_prover: None, flow_file: None, qax: None, step: None, step_ms: 0, calls: vec![], voted: None, tip: None, asked_ms: 0, ballots: 0,
         };
         // The keys of the epoch it was in are made before it says anything. An epoch that it closed has no secret any more.
@@ -501,10 +516,73 @@ impl Seat {
         out.extend(self.say_step(c));
         // What is wrong with its tickets keeps it from no vote.
         out.extend(self.keep_slabs(c).unwrap_or_else(|e| vec![super::alert("tickets", e)]));
+        out.extend(self.keep_asked(c));
         self.cut(c, wal)?;
         out.extend(self.decide(c, wal)?);
         out.extend(self.send_list(c)?);
         Ok(out)
+    }
+
+    // --- Another seat's keys of tickets, which a maker of batches says it is not sent ---
+
+    /// Ask the seat `seat` for its key of the ticket `at`, for `by` where somebody asked this member for it. What is here already is given at once.
+    fn asks_for(&mut self, c: &Common, by: Option<PeerId>, at: tickets::Ticket, seat: u32) -> Effects {
+        const MOST: usize = 256;
+        if self.asked.len() >= MOST && !self.asked.contains_key(&(at, seat)) {
+            self.asked.pop_first();
+        }
+        let a = self.asked.entry((at, seat)).or_default();
+        a.by.extend(by);
+        if let Some(k) = &a.key {
+            return by.into_iter().map(|p| send(p, tickets::column_msg(k))).collect();
+        }
+        if a.last_ms != 0 && c.now_ms < a.last_ms + c.retry_ms() {
+            return vec![];
+        }
+        a.last_ms = c.now_ms.max(1);
+        if a.since_ms == 0 {
+            a.since_ms = a.last_ms;
+        }
+        vec![send(PeerId::Committee(seat), WireMsg::FetchTicketColumn { slab: at.0, ticket: at.1, of: None })]
+    }
+
+    /// A seat's key of a ticket came, which this member asked for: whoever asked this member is given it.
+    fn hears_key(&mut self, c: &Common, at: tickets::Ticket, column: &[u8]) -> Result<Effects, String> {
+        let mut r = BinReader::new(column);
+        let k = tickets::read_column(&mut r).filter(|_| r.is_empty()).ok_or("not a ticket's key")?;
+        let Some(a) = self.asked.get_mut(&(at, k.member as u32)) else { return Ok(vec![]) };
+        if !c.tickets.as_ref().is_some_and(|t| t.is_key(at, &k)) {
+            return Err("not a member's key of the ticket".into());
+        }
+        let out = a.by.iter().map(|p| send(*p, tickets::column_msg(&k))).collect();
+        a.key = Some(k);
+        Ok(out)
+    }
+
+    /// Whether this member takes a batch whose maker says that it has no key of `seat` for the ticket `at` (Lean `only_a_silent_seat_is_dropped`): the seat is another's, this member
+    /// asked it for that key a retry ago or longer, and has none. Where it has not asked, it does from now on, and takes the batch that comes after: so a maker's word alone drops nobody,
+    /// and a seat that answers the members is dropped by no batch (`a_seat_that_answers_is_not_dropped`).
+    fn is_silent(&mut self, c: &Common, at: tickets::Ticket, seat: u32) -> Result<(), String> {
+        if seat == self.index {
+            return Err("this member has its keys of that ticket, and gives them to whoever asks".into());
+        }
+        match self.asked.get(&(at, seat)) {
+            Some(a) if a.key.is_some() => Err(format!("member {seat} gave this member its key of ticket {} of slab {}", at.1, at.0)),
+            Some(a) if a.since_ms != 0 && c.now_ms >= a.since_ms + c.retry_ms() => Ok(()),
+            Some(_) => Err(format!("this member asked member {seat} for its key of ticket {} a moment ago", at.1)),
+            None => {
+                self.asked.entry((at, seat)).or_default();
+                Err(format!("this member has not asked member {seat} for its key of ticket {} yet", at.1))
+            }
+        }
+    }
+
+    /// Ask again for the keys that it was asked for and has not, and forget what is old.
+    fn keep_asked(&mut self, c: &Common) -> Effects {
+        const KEPT_MS: u64 = 120_000;
+        self.asked.retain(|_, a| a.since_ms == 0 || c.now_ms < a.since_ms + KEPT_MS);
+        let lacking: Vec<_> = self.asked.iter().filter(|a| a.1.key.is_none()).map(|a| *a.0).collect();
+        lacking.into_iter().flat_map(|(at, seat)| self.asks_for(c, None, at, seat)).collect()
     }
 
     // --- What the sequencer is to take in ([`crate::inclusion`]) ---
@@ -840,11 +918,20 @@ impl Seat {
         if let Some(o) = of.orders.iter().find(|o| self.said.flow_opened.contains(*o)) {
             return Err(format!("order {} was in a sum that this member opened", hex::encode(o)));
         }
-        for at in of.envelopes.iter().map(ticket_of) {
+        for e in &of.envelopes {
+            let at = ticket_of(e);
             if self.said.ggm_used.contains(&at) {
                 return Err(format!("the keys of ticket {} of slab {} were given out before", at.1, at.0));
             }
-            self.tickets.as_ref().ok_or("this member has no tickets")?.column(at)?;
+            // Its own key of the ticket, where the envelope is sealed to this member. It owes none of a slab that was made without it, nor of an envelope that was sealed after a batch
+            // dropped it, nor of one that holds nothing ([`tickets::Tickets::sealed_to`]).
+            if c.tickets.as_ref().is_some_and(|t| t.sealed_to(e).is_some_and(|seats| seats.contains(&(self.index as usize)))) {
+                self.tickets.as_ref().ok_or("this member has no tickets")?.column(at)?;
+            }
+        }
+        // The maker says that a seat sends it no key, and the slab's further tickets are to be without that seat: this member has asked the seat itself, and was not answered either.
+        if let Some((slab, ticket, seat)) = p.tickets_without {
+            self.is_silent(c, (slab, ticket), seat)?;
         }
         if of.sum.is_some() && self.flow.is_none() {
             return Err("this member has no share of the key that the orders are encrypted to".into());
@@ -1374,9 +1461,11 @@ impl Seat {
             }
             WireMsg::DaSampleReply { .. } => Ok(vec![]),
             WireMsg::InclusionList { list_hex, actions } if c.chain.is_none() => self.hear_list(c, from, &list_hex, actions),
-            WireMsg::FetchTicketColumn { slab, ticket } => {
-                Ok(vec![send(from, tickets::column_msg(&self.tickets.as_ref().ok_or("this member has no tickets")?.column((slab, ticket))?))])
-            }
+            WireMsg::FetchTicketColumn { slab, ticket, of } => match of.filter(|seat| *seat != self.index) {
+                None => Ok(vec![send(from, tickets::column_msg(&self.tickets.as_ref().ok_or("this member has no tickets")?.column((slab, ticket))?))]),
+                Some(seat) => Ok(self.asks_for(c, Some(from), (slab, ticket), seat)),
+            },
+            WireMsg::TicketColumn { slab, ticket, column_hex } => self.hears_key(c, (slab, ticket), &unhex("a ticket's key", &column_hex)?),
             WireMsg::LeaseTicket { slab, ticket, owner_hex } => self.lease(c, wal, from, (slab, ticket), &owner_hex),
             _ => Err("not a message for a member of the committee".into()),
         }

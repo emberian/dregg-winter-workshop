@@ -703,13 +703,93 @@ fn ticket(s: &mut Sim) -> (Value, u32) {
 /// An envelope that pays from `u`, sealed under a ticket and sent: what the sequencer said of the ticket, the members that gave their keys of it, and whether the payment was made.
 fn pays_sealed(s: &mut Sim, u: usize) -> (Value, BTreeSet<u32>, bool) {
     let (v, _) = ticket(s);
+    let (gave, paid) = pays_under(s, &v, u);
+    (v, gave, paid)
+}
+
+/// The same under the ticket that the sequencer gave in its answer `v`.
+fn pays_under(s: &mut Sim, v: &Value, u: usize) -> (BTreeSet<u32>, bool) {
     let (before, nonce) = (s.audit.tickets.len(), s.account(&user(u)).nonce);
     let pay = serde_json::to_vec(&s.pay(&user(u), recipient(0xB0 + u as u8), SOL, 0)).unwrap();
-    let (_, sealed) = s.enclose(&v, &pay);
+    let (_, sealed) = s.enclose(v, &pay);
     let id = s.submit(sealed);
     assert_eq!(s.told(id).unwrap(), json!({ "opened": true, "ticket_j": v["ticket"] }));
     let gave = s.audit.tickets[before..].iter().map(|x| x.0).collect();
-    (v, gave, s.account(&user(u)).nonce == nonce + 1)
+    (gave, s.account(&user(u)).nonce == nonce + 1)
+}
+
+/// The seats that the further tickets of the manifest's slab are without, by the state.
+fn first_without(s: &Sim) -> Value {
+    s.sequencer().unwrap().status()["ticket_slabs"]["first_without"].clone()
+}
+
+/// The first run of the 25-member rehearsal (f-boxes §1), with four. A member goes away inside an epoch. The sequencer has the members' keys of its next 32 tickets, and then none of
+/// that member's: it asks the others, who ask the member themselves and are not answered, says so in a batch, and the slab's further tickets are sealed to the three. Nobody waits for
+/// the fourth: forty tickets are given, what is sealed under a later one is opened by the three, and so is what was sealed to all four before. When the member is back it begins the
+/// next slab, of which all four have keys. Before, the 33rd ticket was never given.
+#[test]
+fn a_member_that_goes_away_inside_an_epoch_stops_no_ticket() {
+    let c = cluster_with((4, 1), |o| o.tickets = 256, |_| ());
+    let mut s = Sim::new(&c, 59, 0, None);
+    s.until("a first batch", 30_000, |s| s.open().is_some());
+    let (early, _) = ticket(&mut s);
+    s.run(5_000);
+    s.down(PeerId::Committee(2), false);
+    let all: Vec<Value> = (0..40).map(|_| ticket(&mut s).0).collect();
+    let keys = |v: &Value| v["columns"].as_array().unwrap().iter().map(|k| k["member"].as_u64().unwrap()).collect::<Vec<_>>();
+    assert_eq!((keys(&early), keys(&all[0]), keys(&all[39]), first_without(&s)), (vec![0, 1, 2, 3], vec![0, 1, 2, 3], vec![0, 1, 3], json!([2])));
+    assert!(all.iter().all(|v| v["slab"]["slab"] == 0 && v["slab"]["threshold"] == 3));
+    // Under a ticket of the three, and under one that was sealed to all four before: the three that are there open both.
+    assert_eq!(pays_under(&mut s, &all[39], 1), (BTreeSet::from([0, 1, 3]), true));
+    assert_eq!(pays_under(&mut s, &early, 2), (BTreeSet::from([0, 1, 3]), true));
+    // The member is back, and begins the next slab: all four register it, and tickets are given of that.
+    s.up(PeerId::Committee(2));
+    s.until("the slab that member 2 began is made", 240_000, |s| slabs_of(s).iter().any(|x| x.0 == 0 && x.1 == [0, 1, 2, 3] && x.2));
+    let (v, gave, paid) = pays_sealed(&mut s, 3);
+    assert!(v["slab"]["slab"].as_u64() > Some(0) && keys(&v) == [0, 1, 2, 3] && gave.len() >= 3 && paid, "{} {gave:?}", v["slab"]);
+}
+
+/// A member's keys do not reach the sequencer, and reach the other members. The sequencer asks them: they have the member's key, or ask for it and are given it, and pass it on. So
+/// the tickets are sealed to all four, and nothing drops a member that answers the others.
+#[test]
+fn a_member_that_answers_the_others_is_not_dropped() {
+    let c = cluster_with((4, 1), |o| o.tickets = 256, |_| ());
+    let mut s = Sim::new(&c, 61, 0, None);
+    s.until("a first batch", 30_000, |s| s.open().is_some());
+    s.run(5_000);
+    s.cuts.push(Box::new(|from, to, m| from == PeerId::Committee(2) && to == SEQ && matches!(m, WireMsg::TicketColumn { .. })));
+    let all: Vec<Value> = (0..36).map(|_| ticket(&mut s).0).collect();
+    assert!(all.iter().all(|v| v["columns"].as_array().unwrap().len() == 4), "a ticket without a member's key");
+    assert_eq!(first_without(&s), json!([]));
+    let (gave, paid) = pays_under(&mut s, &all[35], 1);
+    assert!(gave.len() >= 3 && paid, "{gave:?}");
+}
+
+/// What a batch's maker says of a member's keys is not believed: a member votes for a batch that drops another only when it has asked that one itself and was not answered. A batch that
+/// drops a member that is up gets no vote, at the first try or later, and the one that it would drop votes for no such batch. One that drops a member that is away gets the others'
+/// votes, once they have asked.
+#[test]
+fn a_makers_word_drops_no_member_that_is_up() {
+    let c = cluster((4, 1), |_| ());
+    let mut s = Sim::new(&c, 67, 0, None);
+    s.until("a first batch", 30_000, |s| s.open().is_some());
+    // A batch that the members locked, for the next to stand on.
+    let id = s.submit(s.pay(&user(0), recipient(0xA1), SOL, 0));
+    s.told(id).unwrap();
+    let slot = s.slot() + 4;
+    s.down(SEQ, false);
+    let (before, _) = s.last_lock();
+    let seq = before.lane.seq + 1;
+    let without = |slot: u64, seat: u32| PublicPart { slot, tickets_without: Some((tickets::SLAB, 200, seat)), ..PublicPart::default() };
+    // Member 1 is up. Nobody has asked it yet, and then all have its key.
+    assert_eq!(s.prevotes(&before, seq, &without(slot, 1), true), 0, "a member was dropped by a maker's word alone");
+    s.run(3_000);
+    assert_eq!(s.prevotes(&before, seq, &without(slot + 1, 1), true), 0, "a member that answers was dropped");
+    // Member 2 is away. The others ask it, are not answered, and then vote: it is one that its slab can do without.
+    s.down(PeerId::Committee(2), false);
+    assert_eq!(s.prevotes(&before, seq, &without(slot + 2, 2), true), 0, "a member was dropped before anybody asked it");
+    s.run(3_000);
+    assert_eq!(s.prevotes(&before, seq, &without(slot + 3, 2), true), 3);
 }
 
 /// Epochs of twelve batches after a first of three: the members register the first slab of an epoch from the fifth batch of the one before.
