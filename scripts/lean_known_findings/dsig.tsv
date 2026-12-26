@@ -182,7 +182,6 @@ premise never established	Dsig.Spine.OpeningIop.StagesAre	to prove: that the ope
 premise never established	Dsig.Spine.SheetpanReceiptSlabEmit.ReceiptBatchOk	run: each receipt checked against the chain as absorbed
 premise never established	Dsig.Spine.StatelessGapAndClockWheel.ValidGapSplit	run: the nullifier falls strictly inside the gap leaf
 premise never established	Dsig.Spine.UniformZkVerifySound.DataRegionPlan	to prove: of each shipped plan, a decidable layout fact
-premise never established	Dsig.Spine.UniformZkVerifySound.Zku1ClaimBinding	trust: mul-row and lookup soundness over every table meeting the claims (suspect)
 premise never established	Dsig.Tactics.AxiomAudit.UndocumentedExternalRel	meant
 premise never established	Dsig.Verifier.ArxCEnd.Inv	meant: the invariant tying Rust's scratch list to the model, step by step
 premise never established	Dsig.Verifier.ArxCSlotRel.MulAdviceOk	to prove: from IntMulC.receive's output claim on the advice words

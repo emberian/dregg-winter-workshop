@@ -955,14 +955,16 @@ theorem verifyUniformSlabZkBytes_sound_exists_sat
     (c : SlabCircuit) (pubIo : Array UInt64) (dest : Destination) (proofBytes : ByteArray)
     (hAcc : verifyUniformSlabZkBytes c pubIo dest proofBytes = true)
     (P : Dsig.Compiler.SlabPiopSound.SlabPlan)
-    (rowVars N : Nat) (hN : 0 < N)
+    (rowVars mulVars shoutVars N : Nat) (hN : 0 < N)
     (hRows : c.allAndRows.length ≤ 2 ^ rowVars)
+    (hMuls : c.mulRows.length ≤ 2 ^ mulVars)
+    (hShouts : Dsig.Spine.UniformZkVerifySound.shoutCheckCount c ≤ 2 ^ shoutVars)
     (tBare : Transcript)
     (claimsOf : Dsig.Spine.UniformZkVerifySound.Zku1StmtCoin → List (Claim E))
     (pfOf : Dsig.Spine.UniformZkVerifySound.Zku1StmtCoin → BinPcsVerify.Proof)
-    (andP : List E → List E → UniPoly E)
+    (andP mulP shoutP : List E → List E → UniPoly E)
     (pubIoEval : E → E)
-    (andTermEval : List E → List E → E)
+    (andTermEval mulTermEval shoutTermEval : List E → List E → E)
     (cStmt₀ : Dsig.Spine.UniformZkVerifySound.Zku1StmtCoin)
     (traceCollision : Prop) (hnocoll : ¬ traceCollision)
     (members : List (Dsig.Spine.BinPcsMember bin320))
@@ -975,29 +977,34 @@ theorem verifyUniformSlabZkBytes_sound_exists_sat
         claimsOf cStmt₀ = [v.codeClaim] ∧
         pfOf cStmt₀ = v.wire.opening.pcs ∧
         pubIoEval cStmt₀.1 = zero ∧
-        Dsig.Piop.Twist.scRun (andP cStmt₀.2.1) (fun _ => 3) [] zero cStmt₀.2.2 =
-          some (andTermEval cStmt₀.2.1 cStmt₀.2.2) ∧
+        Dsig.Piop.Twist.scRun (andP cStmt₀.2.1.1) (fun _ => 3) [] zero cStmt₀.2.1.2 =
+          some (andTermEval cStmt₀.2.1.1 cStmt₀.2.1.2) ∧
+        Dsig.Piop.Twist.scRun (mulP cStmt₀.2.2.1.1) (fun _ => 2) [] zero cStmt₀.2.2.1.2 =
+          some (mulTermEval cStmt₀.2.2.1.1 cStmt₀.2.2.1.2) ∧
+        Dsig.Piop.Twist.scRun (shoutP cStmt₀.2.2.2.1) (fun _ => 2) [] zero cStmt₀.2.2.2.2 =
+          some (shoutTermEval cStmt₀.2.2.2.1 cStmt₀.2.2.2.2) ∧
         (∀ cs, (claimsOf cs).length ≤ Row.maxClaims) ∧
         (∀ cs, ∀ cl ∈ claimsOf cs, cl.1.length = 6 + v.plan.row.shape.wordVars) ∧
         Dsig.Spine.UniformZkVerifySound.Zku1ClaimBinding v.plan.toUniformPlanSpec c P
-          (pubIoToBitVecs pubIo) claimsOf pubIoEval andTermEval ∧
+          (pubIoToBitVecs pubIo) claimsOf pubIoEval andTermEval mulTermEval shoutTermEval ∧
         (∀ cs, ∀ m ∈ members,
           m.Honest v.plan.row.shape (claimsOf cs) none (finalEvalOf v.plan.row.finalVars)
             (wEvalOf (claimsOf cs))) ∧
         (∀ cs η α, Dsig.Spine.CWYZ26_AffineBaseFoldSound bin320 v.plan.row.shape
           (baseFoldOf (.turboShake v.plan.row.target.digestBytes) v.plan.row v.wire.opening.root (pfOf cs) η α)
           (members.map Dsig.Spine.BinPcsMember.trueFinal) traceCollision) ∧
-        (let AllZku1 := Dsig.Spine.UniformZkVerifySound.zku1CoinSpace v.plan.row N rowVars
+        (let AllZku1 := Dsig.Spine.UniformZkVerifySound.zku1CoinSpace v.plan.row N rowVars mulVars shoutVars
          let acc := AllZku1.filter (Dsig.Spine.UniformZkVerifySound.zku1VerifyAt
-           v.plan.toUniformPlanSpec v.wire.opening.root claimsOf pfOf andP pubIoEval andTermEval)
+           v.plan.toUniformPlanSpec v.wire.opening.root claimsOf pfOf andP mulP shoutP
+           pubIoEval andTermEval mulTermEval shoutTermEval)
          Dsig.Spine.UniformZkVerifySound.zku1SoundnessBound v.plan.row members.length
-           (pubIoToBitVecs pubIo).length rowVars <
+           (pubIoToBitVecs pubIo).length rowVars mulVars shoutVars <
            Dsig.ConcreteSecurity.Frac.ofDiv acc.length AllZku1.length)) :
     ∃ v : Zku1Verified,
       verifyUniformSlabZkWith c pubIo ByteArray.empty none dest proofBytes = .ok v ∧
       (let cn := BinPcsVerify.coins (.turboShake v.plan.row.target.digestBytes) v.plan.row v.wire.opening.root [v.codeClaim] v.wire.opening.pcs tBare
        Dsig.Spine.UniformZkVerifySound.zku1VerifyAt v.plan.toUniformPlanSpec v.wire.opening.root
-         claimsOf pfOf andP pubIoEval andTermEval
+         claimsOf pfOf andP mulP shoutP pubIoEval andTermEval mulTermEval shoutTermEval
          (cStmt₀, (cn.powWord, ((cn.eta, cn.alpha), (cn.rs, cn.qIdx)))) = true) ∧
       (∃ m ∈ members,
         SlabCircuit.Sat c (pubIoToBitVecs pubIo)
@@ -1013,8 +1020,8 @@ theorem verifyUniformSlabZkBytes_sound_exists_sat
     (verifyUniformSlabZkBytes_accept_iff c pubIo dest proofBytes).mp hAcc
   have hPubLen : (pubIoToBitVecs pubIo).length = c.pubIoWords.length :=
     verifyUniformSlabZkWith_pubIoLen c pubIo ByteArray.empty none dest proofBytes v hOk
-  obtain ⟨hDeploy, hNoWc, hAlign, hData, hCl₀, hPf₀, hPub₀, hSc₀, hK, hclLen, hBind, hhonest, hbf, hAbove⟩ :=
-    hSoundCtx v hOk
+  obtain ⟨hDeploy, hNoWc, hAlign, hData, hCl₀, hPf₀, hPub₀, hSc₀, hMul₀, hShout₀,
+    hK, hclLen, hBind, hhonest, hbf, hAbove⟩ := hSoundCtx v hOk
   have hValid : v.plan.toUniformPlanSpec.Valid :=
     (UniformPlanConfig.planDeployableValid_implies_specValid v.plan hDeploy).1
   have hBinOk : BinPcsVerify.verify (.turboShake v.plan.row.target.digestBytes) v.plan.row v.wire.opening.root [v.codeClaim] v.wire.opening.pcs tBare = .ok () :=
@@ -1025,21 +1032,23 @@ theorem verifyUniformSlabZkBytes_sound_exists_sat
   have hRunAcc :
       (let cn := BinPcsVerify.coins (.turboShake v.plan.row.target.digestBytes) v.plan.row v.wire.opening.root [v.codeClaim] v.wire.opening.pcs tBare
        Dsig.Spine.UniformZkVerifySound.zku1VerifyAt v.plan.toUniformPlanSpec v.wire.opening.root
-         claimsOf pfOf andP pubIoEval andTermEval
+         claimsOf pfOf andP mulP shoutP pubIoEval andTermEval mulTermEval shoutTermEval
          (cStmt₀, (cn.powWord, ((cn.eta, cn.alpha), (cn.rs, cn.qIdx)))) = true) := by
     dsimp only
     unfold Dsig.Spine.UniformZkVerifySound.zku1VerifyAt
-    simp only [hPub₀, hSc₀, hCl₀, hPf₀, decide_true, Bool.true_and]
+    simp only [hPub₀, hSc₀, hMul₀, hShout₀, hCl₀, hPf₀, decide_true, Bool.true_and]
     exact hPowAcc
   obtain ⟨m, hm, hSatM⟩ :=
     Dsig.Spine.UniformZkVerifySound.uniformZkVerify_sound_extracts_sat
       v.plan.toUniformPlanSpec hValid c P (pubIoToBitVecs pubIo) hPubLen rowVars hRows
-      v.wire.opening.root N hN claimsOf pfOf andP pubIoEval andTermEval hK hclLen hBind
+      mulVars hMuls shoutVars hShouts v.wire.opening.root N hN claimsOf pfOf andP mulP shoutP
+      pubIoEval andTermEval mulTermEval shoutTermEval hK hclLen hBind
       traceCollision hnocoll members hhonest hbf hAbove
   have hExSat : ∃ w : Nat → BitVec 64, SlabCircuit.Sat c (pubIoToBitVecs pubIo) w :=
     Dsig.Spine.UniformZkVerifySound.uniformZkVerify_sound_exists_sat
       v.plan.toUniformPlanSpec hValid c P (pubIoToBitVecs pubIo) hPubLen rowVars hRows
-      v.wire.opening.root N hN claimsOf pfOf andP pubIoEval andTermEval hK hclLen hBind
+      mulVars hMuls shoutVars hShouts v.wire.opening.root N hN claimsOf pfOf andP mulP shoutP
+      pubIoEval andTermEval mulTermEval shoutTermEval hK hclLen hBind
       traceCollision hnocoll members hhonest hbf hAbove
   refine ⟨v, hOk, hRunAcc, ⟨m, hm, hSatM, fun t' hSame i hi => ?_⟩, hExSat⟩
   exact Dsig.Spine.UniformZkVerifySound.extractUniformWitness_mask_invariant

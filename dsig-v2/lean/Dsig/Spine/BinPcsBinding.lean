@@ -238,10 +238,10 @@ some member of the `[CWYZ26]` list projects (`extractUniformWitness`) to a witne
 or the opening's query phase has the Merkle event `MerkleCollision (.turboShake u.row.target.digestBytes) u.row root (pfOf cs)` at some
 statement coin `cs`.
 
-Who discharges each hypothesis: `hValid`, `hPubLen`, `hRows`, `hK`, `hclLen` are the plan and the
-circuit's shape (`planDeployableValid`, the layout); `hBind` (`Zku1ClaimBinding`) is the slab
-verifier's claim derivation, stated in `UniformZkVerifySound`, and also assumes that the witness
-satisfies the multiplication rows and the lookups, which no theorem yet composes with this one; `hhonest` and `hbf` are as in
+Who discharges each hypothesis: `hValid`, `hPubLen`, `hRows`, `hMuls`, `hShouts`, `hK`, `hclLen` are
+the plan and the circuit's shape (`planDeployableValid`, the layout); `hBind` (`Zku1ClaimBinding`) is
+the slab verifier's claim-to-evaluation binding contract (established in general by
+`UniformZkVerifySound.zku1ClaimBinding_of_witnessBitClaims`); `hhonest` and `hbf` are as in
 `verify_opening_sound_or_collision` (`hbf` open, `[CWYZ26]`); `hAbove` is the case the statement is
 about. Fiat–Shamir is not a hypothesis here: the fraction is over the interactive coins. -/
 theorem uniformZkVerify_sound_extracts_sat_or_collision
@@ -249,15 +249,18 @@ theorem uniformZkVerify_sound_extracts_sat_or_collision
     (c : SlabCircuit) (P : SlabPlan) (pubIo : List (BitVec 64))
     (hPubLen : pubIo.length = c.pubIoWords.length)
     (rowVars : Nat) (hRows : c.allAndRows.length ≤ 2 ^ rowVars)
+    (mulVars : Nat) (hMuls : c.mulRows.length ≤ 2 ^ mulVars)
+    (shoutVars : Nat) (hShouts : UniformZkVerifySound.shoutCheckCount c ≤ 2 ^ shoutVars)
     (root : Bytes) (N : Nat) (hN : 0 < N)
     (claimsOf : UniformZkVerifySound.Zku1StmtCoin → List (Claim E))
     (pfOf : UniformZkVerifySound.Zku1StmtCoin → Proof)
-    (andP : List E → List E → UniPoly E)
+    (andP mulP shoutP : List E → List E → UniPoly E)
     (pubIoEval : E → E)
-    (andTermEval : List E → List E → E)
+    (andTermEval mulTermEval shoutTermEval : List E → List E → E)
     (hK : ∀ cStmt, (claimsOf cStmt).length ≤ Dsig.ConcreteSecurity.BinPcsPlan.Row.maxClaims)
     (hclLen : ∀ cStmt, ∀ cl ∈ claimsOf cStmt, cl.1.length = 6 + u.row.shape.wordVars)
-    (hBind : UniformZkVerifySound.Zku1ClaimBinding u c P pubIo claimsOf pubIoEval andTermEval)
+    (hBind : UniformZkVerifySound.Zku1ClaimBinding u c P pubIo claimsOf pubIoEval
+      andTermEval mulTermEval shoutTermEval)
     (members : List (BinPcsMember bin320))
     (hhonest : ∀ cStmt, ∀ m ∈ members,
       m.Honest u.row.shape (claimsOf cStmt) none (finalEvalOf u.row.finalVars) (wEvalOf (claimsOf cStmt)))
@@ -265,16 +268,19 @@ theorem uniformZkVerify_sound_extracts_sat_or_collision
       (baseFoldOf (.turboShake u.row.target.digestBytes) u.row root (pfOf cStmt) η α) (members.map BinPcsMember.trueFinal)
       (∃ cs, MerkleCollision (.turboShake u.row.target.digestBytes) u.row root (pfOf cs)))
     (hAbove :
-      let AllZku1 := UniformZkVerifySound.zku1CoinSpace u.row N rowVars
-      let acc := AllZku1.filter (UniformZkVerifySound.zku1VerifyAt u root claimsOf pfOf andP pubIoEval andTermEval)
-      UniformZkVerifySound.zku1SoundnessBound u.row members.length pubIo.length rowVars <
+      let AllZku1 := UniformZkVerifySound.zku1CoinSpace u.row N rowVars mulVars shoutVars
+      let acc := AllZku1.filter (UniformZkVerifySound.zku1VerifyAt u root claimsOf pfOf
+        andP mulP shoutP pubIoEval andTermEval mulTermEval shoutTermEval)
+      UniformZkVerifySound.zku1SoundnessBound u.row members.length pubIo.length rowVars mulVars shoutVars <
         Frac.ofDiv acc.length AllZku1.length) :
     (∃ m ∈ members, c.Sat pubIo (UniformZkVerifySound.extractUniformWitness u P m.wTable)) ∨
       ∃ cs, MerkleCollision (.turboShake u.row.target.digestBytes) u.row root (pfOf cs) := by
   by_cases hc : ∃ cs, MerkleCollision (.turboShake u.row.target.digestBytes) u.row root (pfOf cs)
   · exact .inr hc
-  · exact .inl (UniformZkVerifySound.uniformZkVerify_sound_extracts_sat u hValid c P pubIo hPubLen rowVars hRows root N hN
-      claimsOf pfOf andP pubIoEval andTermEval hK hclLen hBind (∃ cs, MerkleCollision (.turboShake u.row.target.digestBytes) u.row root (pfOf cs))
+  · exact .inl (UniformZkVerifySound.uniformZkVerify_sound_extracts_sat u hValid c P pubIo hPubLen
+      rowVars hRows mulVars hMuls shoutVars hShouts root N hN claimsOf pfOf andP mulP shoutP
+      pubIoEval andTermEval mulTermEval shoutTermEval hK hclLen hBind
+      (∃ cs, MerkleCollision (.turboShake u.row.target.digestBytes) u.row root (pfOf cs))
       hc members hhonest hbf hAbove)
 
 #assert_std_axioms hashLeafGf_eq hashLeafExt_eq not_merkleCollision_of_openings_length
