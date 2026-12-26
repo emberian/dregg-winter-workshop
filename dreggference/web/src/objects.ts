@@ -31,24 +31,25 @@ export type Thing =
 export type Kind = Thing["kind"];
 
 /** A kind by its names, what it is in a sentence, and the page where somebody acts on it. */
-export const KINDS: Record<Kind, { one: string; many: string; is: string; place: "markets" | "apps"; guide: string }> = {
-  notes: { one: "Shielded account", many: "Shielded account", is: "This account records commitments to private notes. It does not identify their owners.", place: "markets", guide: "trading" },
+export const KINDS: Record<Kind, { one: string; many: string; is: string; place: "markets" | "apps" | "network"; guide: string }> = {
+  notes: { one: "Private swap", many: "Private swaps", is: "This account records commitments to private notes. It does not identify their owners.", place: "markets", guide: "trading" },
   pool: { one: "Public pool", many: "Public pool", is: "The ratio of these reserves gives the current price.", place: "markets", guide: "trading" },
   proved: { one: "Pool for one-time keys", many: "Pool for one-time keys", is: "The batch proof includes the proof of orders in this pool.", place: "markets", guide: "trading" },
   clmm: { one: "Concentrated pool", many: "Concentrated pool", is: "Each range supplies liquidity between its lower and upper prices.", place: "markets", guide: "trading" },
   book: { one: "Order book", many: "Order books", is: "Orders fill against offers in this book.", place: "markets", guide: "trading" },
   hall: { one: "Bundle hall", many: "Bundle hall", is: "Each batch clears orders for bundles at a single price per good.", place: "markets", guide: "trading" },
-  store: { one: "Bundle asset", many: "Bundle assets", is: "Where the hall keeps one of its goods.", place: "markets", guide: "trading" },
+  store: { one: "Store account", many: "Store accounts", is: "The bundle hall holds one of its goods in this account.", place: "network", guide: "trading" },
   claims: { one: "Claim market", many: "Claim markets", is: "The outcome determines how the cost of a set is divided among its claims.", place: "markets", guide: "trading" },
   contract: { one: "Bounty contract", many: "Bounty contracts", is: "The bounty pays for a cheaper circuit that does the same work.", place: "apps", guide: "replaceable-verifiers" },
   identity: { one: "Account with a replaceable verifier", many: "Accounts with a replaceable verifier", is: "A new verifier must preserve the terms of the account.", place: "apps", guide: "replaceable-verifiers" },
   agent: { one: "Agent", many: "Agents", is: "The terms of this account govern how the agent can spend.", place: "apps", guide: "http-api/agents" },
-  directory: { one: "Directory", many: "Directory", is: "Registered names and pieces minted in the studio.", place: "apps", guide: "user-manual" },
+  directory: { one: "Directory", many: "Directory", is: "Registered names and pieces minted in the studio.", place: "network", guide: "user-manual" },
   child: { one: "Ledger inside this one", many: "Ledgers inside this one", is: "A child ledger settles here with its own proof.", place: "apps", guide: "ledgers" },
 };
 
 /** The canonical address belongs to the object, regardless of which list or search found it. */
 export function objectHref(t: Thing): string {
+  if (KINDS[t.kind].place === "network") return "#/network/account/" + base58(t.address);
   return "#/" + KINDS[t.kind].place + "/" + t.kind + "/" + base58(t.address);
 }
 
