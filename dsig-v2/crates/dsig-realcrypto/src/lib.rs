@@ -12,6 +12,7 @@
 //!   and one opening (Keccak GKR + Dovetail lift + integer linear identities).
 //! * [`p256_ecdsa`]: FIPS 186-5 ECDSA verification over P-256 (`secp256r1`).
 //! * [`mlkem_diversified`]: many unlinkable ML-KEM-1024 addresses of one wallet.
+//! * [`pq_multikey_fmd`]: experimental split-key fuzzy payment detection (off chain, with allocation).
 //! * [`sha256_circuit`], [`aes128_gcm_circuit`], [`mldsa65_circuit`], [`mldsa65_residue_circuit`]
 //!   and [`p256_ecdsa_circuit`]: witnesses for the Lean-emitted descriptors of [`pinned`].
 //!
@@ -52,6 +53,8 @@ pub mod p256_ecdsa;
 pub mod p256_ecdsa_circuit;
 #[cfg(feature = "std")]
 pub mod pinned;
+#[cfg(all(feature = "alloc", not(target_os = "solana")))]
+pub mod pq_multikey_fmd;
 #[cfg(feature = "std")]
 pub mod sha256;
 #[cfg(feature = "std")]
