@@ -442,3 +442,41 @@ fn guide_has_every_flag_of_a_local_network() {
     let missing: Vec<_> = up.get_arguments().filter_map(|a| a.get_long()).filter(|f| !page.contains(&format!("--{f}"))).collect();
     assert!(missing.is_empty(), "not in docs/guide/localnet.md: {missing:?}");
 }
+
+#[test]
+fn demo_flags_and_credentials_faucet_wire_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let made = generate_cluster_configs(&KeygenOptions {
+        max_seqs: 1,
+        max_rounds: 1,
+        ticket_bits: 1,
+        credentials: true,
+        credentials_faucet: Some("http://127.0.0.1:18890".into()),
+        gated_pool: true,
+        ..KeygenOptions::new(dir.path().join("net"))
+    })
+    .unwrap();
+    let gc = made.manifest.genesis_credentials.as_ref().expect("genesis_credentials enabled");
+    assert!(gc.gated_pool && !gc.issuer_pubkey_hex.is_empty());
+    let seq_cfg = RoleConfig::load(&made.sequencer).unwrap();
+    assert_eq!(
+        seq_cfg.credentials.as_ref().and_then(|c| c.faucet.as_deref()),
+        Some("http://127.0.0.1:18890")
+    );
+
+    let cli = Cli::try_parse_from(["solana-squared", "localnet", "up", "--dir", "net", "--demo"]).unwrap();
+    let Commands::Localnet { action } = cli.command else { panic!("expected localnet") };
+    let opts = action.options().unwrap();
+    assert!(opts.credentials && opts.pool);
+
+    let seed_cli = Cli::try_parse_from([
+        "solana-squared",
+        "seed-demo",
+        "--dir",
+        "net",
+        "--payer-key",
+        "net/keys/payer.key",
+    ])
+    .unwrap();
+    assert!(matches!(seed_cli.command, Commands::SeedDemo(_)));
+}

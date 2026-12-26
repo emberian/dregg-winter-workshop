@@ -950,3 +950,4 @@ sealed-inputs	solana-squared-node	lib	-	anchor::tests tickets::tests honest_core
 sealed-inputs	solana-squared-node	test:chaos_netsim	-	sealed::	light	-	--nocapture
 sealed-inputs	panzk-zkvm	lib	-	a_seats_secret_reads_back	light	-	-
 mosaic-gbf2	dsig-binfield	lib	-	mosaic_gbf2::tests::	light	-	-
+demo-seeder	solana-squared-node	lib	-	demo_seed::tests::	light	-	--nocapture

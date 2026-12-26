@@ -14,7 +14,6 @@ use dsig_solana_wire::bridge_vault::{HANDOFF_BYTES, HEADER_BYTES, Handoff, Heade
 use dsig_solana_wire::keccak::HostKeccak256;
 use dsig_solana_wire::ledger_run::Crossing;
 use ed25519_dalek::SigningKey;
-use panzk_zkvm::solana_squared::agent::{Agent, Brain, Mind, Move, Terms};
 use panzk_zkvm::solana_squared::batch::Availability;
 use panzk_zkvm::solana_squared::evidence::Exit;
 use panzk_zkvm::solana_squared::flow_curve::{FlowEpochKey, FlowOrderSpec, FlowSide, encrypt_flow_limit_order};
@@ -37,7 +36,7 @@ use crate::config::{NetworkManifest, decode_hex_exact, load_secret_32, write_sec
 use crate::holder::Holder;
 use crate::l1::{L1Action, L1Adapter as _, SolanaRpcL1Client};
 use crate::note_history::{History, Told};
-use crate::wire::{AgentAct, AgentParty, BinReader, MempoolAction, PaidNote, ShieldedRecordWire, decode_availability, read_op_cert};
+use crate::wire::{BinReader, MempoolAction, PaidNote, ShieldedRecordWire, decode_availability, read_op_cert};
 
 /// Lamports paid in, paid on, and taken out.
 const IN: u64 = 20_000_000;
@@ -281,11 +280,11 @@ impl ShieldedWallet {
     fn scan(&self, state: &Value, usd_asset: u64) -> Result<(Vec<(u32, Owned)>, SparsePool5Tree), String> {
         let of = state.get("of").filter(|v| !v.is_null()).ok_or("state has no shielded account (`of`)")?;
         let leaves = of["leaves"].as_array().ok_or("state.of.leaves is not an array")?;
-        let mut tree = SparsePool5Tree::new(POOL5_QUAD_DEPTH).map_err(|e| format!("pool5 tree: {e:?}"))?;
+        let mut tree = SparsePool5Tree::new(POOL5_QUAD_DEPTH).ok_or("pool5 tree: invalid depth")?;
         let mut positions = std::collections::BTreeMap::new();
         for (idx, h) in leaves.iter().enumerate() {
             let cm: [u8; 32] = unhex(h)?.try_into().map_err(|_| "leaf commitment is not 32 bytes".to_string())?;
-            tree.insert(cm).map_err(|e| format!("pool5 tree insert: {e:?}"))?;
+            tree.insert(cm).ok_or("pool5 tree insert failed")?;
             positions.insert(cm, idx as u32);
         }
         let records = of["records"].as_array().ok_or("state.of.records is not an array")?;
@@ -358,7 +357,7 @@ fn verify_light_package(handoff: &Handoff, package: &[u8]) -> Result<Header, Str
         let cert = read_cert(&mut r).ok_or("light package: step cert")?;
         walk.push(Step { next, closing, cert });
     }
-    let roster = follow(handoff, &walk).map_err(|e| format!("light package walk: {e:?}"))?;
+    let roster = follow(handoff, &walk).ok_or("light package walk: handoff verification failed")?;
     let header = Header::from_bytes(&r.fixed::<HEADER_BYTES>().ok_or("light package: header")?);
     let cert = read_cert(&mut r).ok_or("light package: header cert")?;
     if header.instance != roster.instance || header.epoch != roster.epoch {
@@ -860,31 +859,7 @@ pub fn journey(manifest: &Path, dir: &Path, payer_key: &Path, patience: Duration
 /// Give the network an agent that nobody has the key of, with lamports of its own: its address. Somebody has to pay them in, and that is a user who is made for it. The agent's mind is
 /// the network that reads letters.
 pub fn seed_agent(dir: &Path, payer_key: &Path, lamports: u64, patience: Duration) -> Result<String, String> {
-    let j = Journey::open(&dir.join("network.toml"), payer_key, patience)?;
-    let patron = j.user(dir, "patron")?;
-    let terms = Terms { least: 5_000, reserve: lamports / 2, epoch_cap: lamports / 20, epoch_slots: 1_800, bounty: 5_000, room: 8, words: 16, lapse: 3_600, delay: 1_800 };
-    let mind = Mind::Vk(Brain::letters().digest());
-    let key = crate::agent::home(&terms, &mind, 0);
-    let made = MempoolAction::AgentCreate { terms_hex: hex::encode(terms.to_bytes()), mind_hex: hex::encode(mind.to_bytes()), number: 0, brain: None };
-    let address = hex::encode(address_of(&key));
-    j.made(&made, || Ok(j.ask("/agents", None)?.as_array().is_some_and(|l| l.iter().any(|a| a["address"] == address))))?;
-    j.pay_in(&patron, lamports)?;
-    let (from, agent) = (wide(&patron.account()), Agent::new(mind));
-    let number = u64::from_le_bytes(fresh_secret()?[..8].try_into().expect("8 bytes"));
-    let seq = j.act(|slot| {
-        let (account, _) = j.shown(&patron)?.ok_or("no account")?;
-        let a = account.as_vk().ok_or("not an account of a key")?;
-        let inst = j.m.step_chain()?.instance();
-        let turn = patron.keys.turn(a, 0)?;
-        let at = (narrow(&a.commitment).ok_or("a commitment")?, turn.nonce, slot);
-        let m = crate::agent::word(&inst, &key, &agent, &Move::Fund { from, lamports }, number, &patron.account(), -(lamports as i64), at, turn.vk())?;
-        let auth_hex = turn.sign(&m)?;
-        let with = Some(AgentParty { account: patron.account(), new_commitment: COMMITMENT, auth_hex, signer_pubkey_hex: None });
-        Ok(turn.then(MempoolAction::AgentMove { address_hex: hex::encode(address_of(&key)), what: AgentAct::Fund { lamports }, number, with }))
-    })?;
-    j.certified()?;
-    j.say(format_args!("the agent {} has {lamports} lamports, in batch {seq}, and nobody has a key of it", Pubkey::new_from_array(address_of(&key))));
-    Ok(address)
+    crate::demo_seed::seed_agent_idempotent(&dir.join("network.toml"), dir, payer_key, lamports, patience)
 }
 
 #[cfg(test)]

@@ -117,10 +117,14 @@ Subcommands:
   stage         Start staged faucet, explorer, and front on `--stage-bind`
                 (default 127.0.0.1:18847) serving both /node and /play/node.
   unstage       Stop `ssqnew-front`, `ssqnew-faucet`, `ssqnew-explorer`.
-  seed          Run optional demo seeder (`STAGE_SEED_CMD`) against staged net.
+  seed          Idempotently seed demo credentials, funded SovereignAgent, FlowCurve
+                counterparty liquidity, and bounties (`solana-squared seed-demo`, or
+                custom `STAGE_SEED_CMD`).
   journey       Run `solana-squared journey` against the staged network.
   playwright    Run `dreggference/web/scripts/demo-flow-e2e.mjs` in real Chromium
                 with unpacked wallet-ext against the staged front & onion gateway.
+  stranger      Run `dreggference/web/scripts/stranger-journey-e2e.mjs` in a blank
+                incognito Chromium browser (zero extension) against the staged front.
   sync-manifest Export public `dreggference/web/ops/network/devnet.toml` and update
                 `dreggference/web/ops/network/devnet.json` from `net-<rev>/network.toml`.
   swap          Cut over live `net-fi`, `bin/current`, `web/current`, units
@@ -617,7 +621,7 @@ cmd_network() {
     keygen_args+=(--gpu)
   fi
   if [[ "$WITH_CREDENTIALS" -eq 1 ]]; then
-    keygen_args+=(--credentials)
+    keygen_args+=(--credentials --credentials-faucet "${SSQ_CREDENTIALS_FAUCET:-http://$STAGE_FAUCET_ADDR}")
   fi
 
   if [[ "$EXECUTE" -eq 1 ]]; then
@@ -841,23 +845,36 @@ cmd_unstage() {
 }
 
 cmd_seed() {
-  local seed_cmd="${STAGE_SEED_CMD:-${EXTRA_ARGS[*]:-}}"
-  [[ -n "$seed_cmd" ]] || die "seed requires STAGE_SEED_CMD or a command argument"
+  if [[ -n "$STAGE_SEED_CMD" ]]; then
+    if [[ "$EXECUTE" -eq 1 ]]; then
+      (
+        set -a
+        [[ -r "$NET_DIR/node.env" ]] && source "$NET_DIR/node.env"
+        export NETWORK_DIR="$NET_DIR"
+        export NETWORK_MANIFEST="$NET_DIR/network.toml"
+        export SOLANA_SQUARED_BIN="$BIN"
+        export PAYER_KEY="$NET_DIR/keys/payer.key"
+        export STAGE_URL="http://$STAGE_BIND_ADDR"
+        set +a
+        bash -lc "$STAGE_SEED_CMD"
+      )
+    else
+      printf '[dry-run] NETWORK_DIR=%s NETWORK_MANIFEST=%s/network.toml SOLANA_SQUARED_BIN=%s PAYER_KEY=%s/keys/payer.key STAGE_URL=http://%s bash -lc %q\n' \
+        "$NET_DIR" "$NET_DIR" "$BIN" "$NET_DIR" "$STAGE_BIND_ADDR" "$STAGE_SEED_CMD"
+    fi
+    return
+  fi
+
+  local seed_args=("$BIN" seed-demo --dir "$NET_DIR" --manifest "$NET_DIR/network.toml" --payer-key "$NET_DIR/keys/payer.key" "${EXTRA_ARGS[@]}")
   if [[ "$EXECUTE" -eq 1 ]]; then
     (
       set -a
       [[ -r "$NET_DIR/node.env" ]] && source "$NET_DIR/node.env"
-      export NETWORK_DIR="$NET_DIR"
-      export NETWORK_MANIFEST="$NET_DIR/network.toml"
-      export SOLANA_SQUARED_BIN="$BIN"
-      export PAYER_KEY="$NET_DIR/keys/payer.key"
-      export STAGE_URL="http://$STAGE_BIND_ADDR"
       set +a
-      bash -lc "$seed_cmd"
+      "${seed_args[@]}"
     )
   else
-    printf '[dry-run] NETWORK_DIR=%s NETWORK_MANIFEST=%s/network.toml SOLANA_SQUARED_BIN=%s PAYER_KEY=%s/keys/payer.key STAGE_URL=http://%s bash -lc %q\n' \
-      "$NET_DIR" "$NET_DIR" "$BIN" "$NET_DIR" "$STAGE_BIND_ADDR" "$seed_cmd"
+    printf '[dry-run] (set -a; source %s/node.env; set +a; %s)\n' "$NET_DIR" "$(quote_cmd "${seed_args[@]}")"
   fi
 }
 
@@ -894,6 +911,25 @@ cmd_playwright() {
   else
     printf '[dry-run] NODE_PATH=%s STAGE_URL=%s ONION_URL=%s %s\n' \
       "$PLAYWRIGHT_NODE_MODULES" "$stage_url" "$onion_url" "$(quote_cmd "${pw_args[@]}")"
+  fi
+}
+
+cmd_stranger() {
+  local script="$REPO_ROOT/dreggference/web/scripts/stranger-journey-e2e.mjs"
+  local stage_url="http://$STAGE_BIND_ADDR"
+  local sw_args=(node "$script" --site "$stage_url")
+  if [[ -n "$PLAYWRIGHT_SHOTS" ]]; then
+    sw_args+=(--shots "$PLAYWRIGHT_SHOTS")
+  fi
+  sw_args+=("${EXTRA_ARGS[@]}")
+
+  if [[ "$EXECUTE" -eq 1 ]]; then
+    [[ -r "$script" ]] || die "missing incognito stranger Playwright script: $script"
+    NODE_PATH="$PLAYWRIGHT_NODE_MODULES" STAGE_URL="$stage_url" "${sw_args[@]}"
+    note "Incognito zero-extension stranger journey passed against $stage_url"
+  else
+    printf '[dry-run] NODE_PATH=%s STAGE_URL=%s %s\n' \
+      "$PLAYWRIGHT_NODE_MODULES" "$stage_url" "$(quote_cmd "${sw_args[@]}")"
   fi
 }
 
@@ -1177,6 +1213,7 @@ case "$SUBCMD" in
   seed)       cmd_seed ;;
   journey)    cmd_journey ;;
   playwright)    cmd_playwright ;;
+  stranger)      cmd_stranger ;;
   sync-manifest) cmd_sync_manifest ;;
   swap)          cmd_swap ;;
   back)       cmd_back ;;

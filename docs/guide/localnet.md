@@ -72,6 +72,7 @@ That starts thirteen processes:
 | `--no-agent` | off | A network with producers that a committee settles begins with an agent that nobody has the key of. This leaves it out. A network of one sequencer never has one: an agent's episode waits for the random draw of a block, which producers make |
 | `--name`, `--public-url` | | What the network calls itself, and where wallets reach it from outside |
 | `--credentials`, `--gated-pool` | off | [Credentials](credentials.md) for tests: an issuer, a poll and a faucet; and the shielded pool takes a trade only from whoever has one |
+| `--demo` | off | Enables test credentials and runs `solana-squared seed-demo` right after startup (demo credential enrollment, funded keyless `SovereignAgent`, and resting `FlowCurve` counterparty liquidity) |
 | `--gpu` | off | Provers use a graphics card, in a build with `--features vulkan` |
 | `--on-cluster` | off | Solana is the cluster that the directory's network names. Start the nodes alone |
 

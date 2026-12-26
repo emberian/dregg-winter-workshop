@@ -34,6 +34,7 @@ mod confine;
 pub mod config;
 pub mod core;
 pub mod credentials;
+pub mod demo_seed;
 pub mod deploy;
 pub mod doors;
 pub mod durable;

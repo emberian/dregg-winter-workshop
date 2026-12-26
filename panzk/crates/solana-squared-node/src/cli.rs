@@ -134,6 +134,9 @@ pub enum Commands {
         /// Begin with an issuer of credentials for tests: a claim at a faucet once a day for each credential, and a poll ([`crate::doors`]).
         #[arg(long)]
         credentials: bool,
+        /// Explicit URL of the faucet process that pays credential claims (`[credentials] faucet` in `sequencer.toml`).
+        #[arg(long, requires = "credentials")]
+        credentials_faucet: Option<String>,
         /// Have the shielded pool take a trade only from an adult of one region whose note is clean.
         #[arg(long, requires = "credentials")]
         gated_pool: bool,
@@ -340,6 +343,8 @@ pub enum Commands {
         #[arg(long, default_value_t = 0)]
         faucet_lamports: u64,
     },
+    /// Idempotently seed a live network so every visitor surface is populated (demo credential holder, funded keyless SovereignAgent, resting FlowCurve liquidity, and optional bounty offers).
+    SeedDemo(crate::demo_seed::SeedDemoArgs),
     /// Do what a user does on a network that runs, and check each step: two accounts, a deposit from L1, a payment, and an exit that L1 pays.
     Journey {
         /// Where the two users' keys are kept, under `keys`: the directory `keygen` wrote, or any other.
@@ -427,6 +432,9 @@ pub enum LocalnetAction {
         /// As `keygen`'s.
         #[arg(long, requires = "credentials")]
         gated_pool: bool,
+        /// Turnkey demo mode: enables test credentials and runs `seed-demo` (demo credential enrollment, funded SovereignAgent, and resting FlowCurve counterparty liquidity) right after startup.
+        #[arg(long, conflicts_with = "on_cluster")]
+        demo: bool,
         /// What a new network calls itself, as `keygen` has it.
         #[arg(long)]
         name: Option<String>,
@@ -450,7 +458,7 @@ impl LocalnetAction {
     /// What `up` starts.
     fn options(self) -> Option<LocalnetOptions> {
         let LocalnetAction::Up {
-            dir, committee_size, fault_bound, provers, base_port, program, gpu, execution, profile, producers, slot_orders, seats, slot_len, max_seqs, no_pool, programs, program_id, trampoline_program_id, relays, on_cluster, layers, name, public_url, credentials, gated_pool,
+            dir, committee_size, fault_bound, provers, base_port, program, gpu, execution, profile, producers, slot_orders, seats, slot_len, max_seqs, no_pool, programs, program_id, trampoline_program_id, relays, on_cluster, layers, name, public_url, credentials, gated_pool, demo,
             no_agent: _,
         } = self
         else {
@@ -476,7 +484,7 @@ impl LocalnetAction {
             slot_len: slot_len.unwrap_or(named.slot_len),
             max_seqs: max_seqs.unwrap_or(named.max_seqs),
             pool: !no_pool,
-            credentials,
+            credentials: credentials || demo,
             gated_pool,
             layers,
             name,
@@ -556,7 +564,7 @@ pub struct NodeDaemonArgs {
 
 pub fn run_cli(cli: Cli) -> Result<(), String> {
     match cli.command {
-        Commands::Keygen { out_dir, committee_size, fault_bound, provers, ticket_bits, base_port, l1_rpc_url, execution, gpu, programs, program_id, trampoline_program_id, exit_verifier, wind_slots, no_pool, pool_lamports, faucet_lamports, slot_orders, producers, lease_slots, unbond_slots, slot_len, max_seqs, first_epoch, name, public_url, seats, credentials, gated_pool, tickets, relays } => {
+        Commands::Keygen { out_dir, committee_size, fault_bound, provers, ticket_bits, base_port, l1_rpc_url, execution, gpu, programs, program_id, trampoline_program_id, exit_verifier, wind_slots, no_pool, pool_lamports, faucet_lamports, slot_orders, producers, lease_slots, unbond_slots, slot_len, max_seqs, first_epoch, name, public_url, seats, credentials, credentials_faucet, gated_pool, tickets, relays } => {
             // A Solana that is named goes on when the nodes stop, on this machine too.
             let execution: L1ExecutionKind = execution.into();
             let [lease, unbond, wind] = if l1_rpc_url.is_some() { ON_A_CLUSTER } else { [own_lease(&execution), UNBOND_SLOTS, WIND_SLOTS] };
@@ -582,6 +590,7 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
                 seats,
                 public_url,
                 credentials,
+                credentials_faucet,
                 gated_pool,
                 lease_slots: lease_slots.unwrap_or(lease),
                 unbond_slots: unbond_slots.unwrap_or(unbond),
@@ -684,8 +693,9 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
         }
         Commands::Localnet { action } => match action {
             up @ LocalnetAction::Up { .. } => {
-                let LocalnetAction::Up { no_agent, on_cluster, execution, .. } = &up else { unreachable!() };
-                let seeds = !no_agent && !on_cluster && *execution == ExecutionArg::CommitteeFastPath;
+                let LocalnetAction::Up { no_agent, on_cluster, execution, demo, .. } = &up else { unreachable!() };
+                let (no_agent, on_cluster, demo) = (*no_agent, *on_cluster, *demo);
+                let seeds = !no_agent && !on_cluster && !demo && *execution == ExecutionArg::CommitteeFastPath;
                 let options = up.options().ok_or("no network to start")?;
                 // An agent waits for the draws of blocks, which producers make.
                 if seeds && options.producers.is_empty() {
@@ -697,7 +707,14 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
                     println!("{:<14} {}", p.name, p.url);
                 }
                 println!("stop it with: solana-squared localnet down --dir {}", net.dir.display());
-                if seeds {
+                if demo && !on_cluster {
+                    let mut seed_args = crate::demo_seed::SeedDemoArgs::for_localnet(&net.dir);
+                    seed_args.no_agent = no_agent;
+                    match crate::demo_seed::seed_demo(&seed_args) {
+                        Ok(report) => println!("demo-seed      {}", serde_json::to_string(&report).unwrap_or_default()),
+                        Err(e) => eprintln!("demo-seed: {e}"),
+                    }
+                } else if seeds {
                     // The network is good without it.
                     match crate::journey::seed_agent(&net.dir, &net.dir.join("keys/payer.key"), 2_000_000_000, Duration::from_secs(300)) {
                         Ok(address) => println!("agent          {address}"),
@@ -740,6 +757,7 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
             }
         },
         Commands::Bootstrap { dir, funder_key, payer_lamports, faucet_lamports } => crate::bootstrap::bootstrap(&dir, &funder_key, payer_lamports, faucet_lamports),
+        Commands::SeedDemo(args) => crate::demo_seed::run(&args),
         Commands::Journey { dir, manifest, payer_key, patience_s } => {
             crate::journey::journey(&manifest.unwrap_or_else(|| dir.join("network.toml")), &dir, &payer_key, Duration::from_secs(patience_s))
         }
@@ -871,6 +889,8 @@ pub struct KeygenOptions {
     pub explorer: bool,
     /// Whether the ledger has doors that take a credential, with an issuer for tests at the first node that makes batches, and whether one is before the shielded pool.
     pub credentials: bool,
+    /// Optional explicit URL for `[credentials] faucet` in `sequencer.toml` (defaults to the local faucet port).
+    pub credentials_faucet: Option<String>,
     pub gated_pool: bool,
     /// Tickets that are used once ([`crate::tickets`]), a power of two; zero for a network without them. Every member makes its keys of all of them when it starts.
     pub tickets: u32,
@@ -913,6 +933,7 @@ impl KeygenOptions {
             layers: false,
             explorer: false,
             credentials: false,
+            credentials_faucet: None,
             gated_pool: false,
             tickets: 256,
             relays: None,
@@ -1338,7 +1359,7 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
             config.credentials = Some(crate::credentials::CredentialsConfig {
                 issuer_key_file: keys_dir.join("issuer.key"),
                 dir: dir.join("credentials"),
-                faucet: Some(url(ports.faucet(o.provers))),
+                faucet: Some(o.credentials_faucet.clone().unwrap_or_else(|| url(ports.faucet(o.provers)))),
             });
         }
         config.auth_token = Some(token.clone());

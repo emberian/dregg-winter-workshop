@@ -88,8 +88,11 @@ fn words(path: &Path) -> Result<Vec<u64>, String> {
 
 pub fn bootstrap(dir: &Path, funder: &Path, payer_lamports: u64, faucet_lamports: u64) -> Result<(), String> {
     let m = NetworkManifest::load(dir.join("network.toml"))?;
-    // What the pool and the faucet begin with is deposited here, by the payer.
-    let begins = m.genesis_pool.as_ref().map(|p| p.deposits()).transpose()?.unwrap_or_default();
+    // What the pool, the faucet, and any genesis markets begin with is deposited here, by the payer.
+    let mut begins = m.genesis_pool.as_ref().map(|p| p.deposits()).transpose()?.unwrap_or_default();
+    for (to, lamports) in m.genesis_markets.as_ref().map(crate::markets::MarketsConfig::deposits).transpose()?.into_iter().flatten() {
+        begins.push((panzk_zkvm::solana_squared::solana_key(&to), lamports));
+    }
     let circuits = m.genesis_pool.as_ref().filter(|p| p.shown_to_l1);
     let keys = dir.join("keys");
     let key = |name: &str| load_solana_keypair(keys.join(name)).map(Arc::new);
