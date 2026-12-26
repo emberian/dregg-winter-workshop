@@ -557,7 +557,89 @@ the claimed value is rejected, for every choice of the transcript. -/
     ForestIndex.coef, Dsig.Sheetpan.ForestSound.prodTo, forestClaimAt, forestTableAt, forestWeightAt,
     Lean.Grind.Semiring.pow_zero, Lean.Grind.Semiring.one_mul, hz]
 
-#assert_std_axioms paired_mem paired_imp_mem pool_extraction_at pool_extraction resolve2_field tree_residual
+/-- An experiment of one submitted opening. Another transcript or another
+ordered list cannot discharge the pool check of this experiment. -/
+def Pool.atOpening (P : Pool A ι H O Pf) (pf : Pf) (ms : List (Digest × H × (List E × E))) :
+    Pool A ι H O Pf :=
+  { P with pool := fun q ns => q = pf ∧ ns = ms ∧ P.pool q ns }
+
+/-- A producer for applications that read the table value from the statement.
+The wiring hypothesis concerns only the held verifier's claimed scalar. Extraction
+identifies it with the actual table pairing, for this proof and these members. -/
+theorem forest_value_extraction (A : Type) (k : Nat) (idx : List ι)
+    (kl : KeyList ι)
+    (keyFn : Digest → Option (Shape × Key))
+    (heldFn : Digest → ForestHeld ι → List (List E × E) → Prop)
+    (recFn : List E → Digest → A → Frame → Counter → Carry ι → ChildProof (ForestHeld ι) → Prop)
+    (consts : Consts E) (node : Nat → E) (inv : E → E) (emb : GF2_64 → E) (g : Geo)
+    (start : A → List Word → Prop) (claim : A → Frame → E)
+    (pf : ForestProof) (ms : List (Digest × ForestHeld ι × (List E × E))) :
+    let P := forestPool A k idx keyFn heldFn recFn consts node inv emb g
+    let Q := P.atOpening pf ms
+    let e : Experiment A ι := {
+      start := start
+      shell := fun tape d a f n y =>
+        ∃ π, recFn tape d a f n y π ∧ ForestRound.pair π.rest.table π.rest.weight idx = claim a f
+      pending := Q.parts.verifier.pending
+      pooled := Q.pooled
+      openBad := P.poolBad pf ms
+    }
+    (∀ tape d a f n y π cl, recFn tape d a f n y π → P.heldAccepts d π cl → cl.2 = claim a f) →
+    Extraction kl Q.parts.verifier e ∧ PoolExtraction kl Q e := by
+  intro P Q e wired
+  have ext : Extraction kl Q.parts.verifier e := by
+    intro κ _ tape a f n y π rec acc
+    obtain ⟨sh, key, out, hk, dyn, held, paired, val⟩ := acc
+    have eq := wired tape (kl.digest κ) a f n y (heldOf π) (out.rho, out.tableVal)
+      rec ⟨sh, key, out, hk, dyn, held, rfl⟩
+    exact .inr ⟨heldOf π, rec, paired.symm.trans (val.trans eq)⟩
+  have closes : Closes Q := fun q ns ok =>
+    forest_pool_closes A k idx keyFn heldFn recFn consts node inv emb g q ns ok.2.2
+  refine ⟨ext, pool_extraction kl Q e ext closes ?_⟩
+  intro q ns ok bad
+  change q = pf ∧ ns = ms ∧ P.pool q ns at ok
+  obtain ⟨rfl, rfl, _⟩ := ok
+  exact bad
+
+/-- With two zero tables, the clean claim list passes. Another accepted list
+at the same transcript has a bad batching coin. Only the latter is exceptional. -/
+#tooth tooth_bad_opening_is_local :
+    ∀ (keyFn : Digest → Option (Shape × Key))
+      (heldFn : Digest → ForestHeld ι → List (List E × E) → Prop)
+      (recFn : List E → Digest → A → Frame → Counter → Carry ι → ChildProof (ForestHeld ι) → Prop)
+      (consts : Consts E) (node : Nat → E) (inv : E → E) (emb : GF2_64 → E) (g : Geo)
+      (d : Digest),
+    let P := forestPool A 1 [0] keyFn heldFn recFn consts node inv emb g
+    let pf : ForestProof := ⟨0, fun _ => 0, fun _ => 0, fun _ => 0⟩
+    let tab : ForestHeld ι := ⟨fun _ => 0, fun _ => 0⟩
+    let row := fun v : E => (d, tab, [(0 : E)], v)
+    let good := [row 0, row 0]
+    let other := [row 0, row 1]
+    P.pool pf good ∧ ¬ P.poolBad pf good ∧ P.pool pf other ∧ P.poolBad pf other ∧
+      ¬ (P.atOpening pf good).pool pf other := by
+  intro keyFn heldFn recFn consts node inv emb g d P pf tab row good other
+  have ne : (0 : E) ≠ 1 := by decide
+  have zeroMul : ∀ x : E, 0 * x = 0 := by intro x; grind
+  have mulZero : ∀ x : E, x * 0 = 0 := by intro x; grind
+  have zeroAdd : ∀ x : E, 0 + x = x := by intro x; grind
+  have h0 : (0 : E) ^ 1 = 0 := by grind
+  have pass : ∀ v, P.pool pf [row 0, row v] := by
+    intro v
+    simp [P, forestPool, pf, row, tab, forestClaimAt, forestTableAt, forestWeightAt, ForestIndex.claims,
+      ForestRound.pair, ForestRound.sent, Dsig.Sheetpan.ForestSound.sumTo, h0, zeroMul, mulZero, zeroAdd]
+  refine ⟨pass _, ?_, pass _, Or.inl ?_, fun eq => ?_⟩
+  · have one : List.range 2 = [0, 1] := by decide
+    simp [P, forestPool, good, pf, row, tab, forestClaimAt, forestTableAt, forestWeightAt, ForestIndex.batchExc,
+      ForestIndex.exc, ForestIndex.total, ForestIndex.after, ForestIndex.claims, ForestRound.pair,
+      List.any_eq_true, one, Dsig.Sheetpan.ForestSound.sumTo, mulZero, zeroAdd]
+  · simp [other, pf, row, tab, forestClaimAt, forestTableAt, forestWeightAt, ForestIndex.batchExc,
+      ForestRound.pair, show List.range 2 = [0, 1] by decide, Dsig.Sheetpan.ForestSound.sumTo,
+      ne, h0, zeroMul, mulZero, zeroAdd]
+  · have same : other = good := eq.2.1
+    exact ne (congrArg (fun l => l.2.2.2) (List.cons.inj (List.cons.inj same).2).1).symm
+
+#assert_std_axioms forest_value_extraction tooth_bad_opening_is_local
+  paired_mem paired_imp_mem pool_extraction_at pool_extraction resolve2_field tree_residual
   forest_pool_closes forest_pool_bad_count_le forest_pool_extraction tooth_forest_changed_claim
 
 end PanZk.Zkvm.CyclePool
