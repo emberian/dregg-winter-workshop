@@ -2,7 +2,7 @@
 // Numbers, addresses and pins as the wallet hands them to a node. `node --test wallet-ext/tests/`
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { U64, actionJson, baseUrl, words } from "../src/node.ts";
+import { Node, RetryTicket, U64, Unconfirmed, actionJson, baseUrl, words } from "../src/node.ts";
 import { backupOf } from "../src/vault.ts";
 import { Wallet, readNetwork } from "../src/wallet.ts";
 import { address32, base58, eitherWay, units } from "../src/wire.ts";
@@ -124,4 +124,58 @@ test("an action that may have run is not one that was refused", async () => {
     assert.ok(open instanceof Unanswered); assert.match(open.message, /it may have run/);
     const no = await says("the signature is of another slot"); assert.ok(no instanceof Error && !(no instanceof Unanswered));
   } finally { globalThis.fetch = real; }
+});
+
+test("an ambiguous submission never becomes a refusal or an automatic retry", async t => {
+  let calls = 0, reply;
+  t.mock.method(globalThis, "fetch", async () => { calls++; return Response.json(reply); });
+  const node = new Node("https://node.example");
+  reply = { error: "it may have run: here it is refused" };
+  await assert.rejects(node.reviewed("/submit", "{}"), Unconfirmed);
+  assert.equal(calls, 1);
+  reply = { ok: { seq: -1, promised: false } };
+  await assert.rejects(node.reviewed("/improve", "{}"), Unconfirmed);
+  for (const error of ["Nothing in it ran: seal it to another ticket", "It is in no batch: send it again"]) {
+    reply = { error };
+    await assert.rejects(node.submit({}), RetryTicket);
+  }
+  reply = { error: "If none did before, seal it to another ticket" };
+  await assert.rejects(node.submit({}), Unconfirmed);
+  reply = { error: "refused" };
+  await assert.rejects(node.submit({}), /^Error: The node: refused$/);
+  reply = { ok: { seq: 0, promised: false } };
+  assert.deepEqual(await node.reviewed("/improve", "{}"), reply.ok);
+  assert.equal(calls, 7);
+});
+
+test("the unlocked wallet leases each ticket to its own fresh key before review", async t => {
+  const h = n => "11".repeat(n), network = { name: "n", rpc: "https://rpc.example", sequencer: "https://node.example",
+    bridge: h(32), vault: h(32), chain: h(50), instance: h(32), anchor: h(156), tickets: h(32) };
+  const kept = new Map([["network", network]]), nonces = [], holds = { name: { transaction: "01" } };
+  let leased = true, approved = 0;
+  const core = { open() {}, takeJob: () => undefined, call(r) {
+    if (r === "account") return { address: "me" };
+    if (r.ticketOwner) { nonces.push(r.ticketOwner.nonce); return "ab".repeat(32); }
+    const envelope = (r.review ?? r.authorize).request.submitSealedEnvelope;
+    assert.equal(envelope.nonce, nonces.at(-1));
+    assert.deepEqual(envelope.holds, holds);
+    assert.equal(envelope.ticket, 7);
+    assert.equal(envelope.lease.owner, "ab".repeat(32));
+    if (r.review) return { title: "", effects: [], shown: "s", refused: null };
+    approved++;
+    return { envelope: "abcd" };
+  } };
+  const wallet = new Wallet(core, { get: async k => kept.get(k), set: async (k, v) => { kept.set(k, v); } },
+    async kind => kind === "intent" ? "s" : true, async () => new Uint8Array());
+  await wallet.create(await backupOf(new Uint8Array(32).fill(1)), "correct horse battery");
+  t.mock.method(globalThis, "fetch", async url => {
+    assert.equal(url, network.sequencer + "/ggm/ticket?owner=" + "ab".repeat(32));
+    return Response.json({ ok: { ticket: 7, lease: { owner: leased ? "ab".repeat(32) : h(32) }, columns: [], slab: {} } });
+  });
+  const ask = () => wallet.approve({ submitSealedEnvelope: { holds } });
+  assert.equal((await ask()).envelope, "abcd");
+  leased = false;
+  await assert.rejects(ask(), /did not lease/);
+  assert.equal(approved, 1);
+  assert.equal(new Set(nonces).size, 2);
 });

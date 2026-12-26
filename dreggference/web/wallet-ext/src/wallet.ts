@@ -383,6 +383,19 @@ export class Wallet {
   }
 
   async #approved(origin: string, request: Record<string, unknown>, chain?: string): Promise<Record<string, unknown>> {
+    // The page can check evidence but has no keys. Obtain a lease here,
+    // on the pinned node, before reviewing and signing the complete request.
+    if (request.submitSealedEnvelope && Object.keys(request).length === 1) {
+      const envelope = request.submitSealedEnvelope as Record<string, unknown>;
+      if (envelope.holds && Object.keys(envelope).length === 1) {
+        const network = await this.network();
+        if (!network?.tickets) throw new Error("This network does not issue sealed tickets.");
+        const nonce = hex(random()), owner = this.core.call<string>({ ticketOwner: { nonce } });
+        const { slab, ticket, columns, by, lease } = await new Node(network.sequencer).ticket(owner);
+        if (lease?.owner !== owner) throw new Error("The node did not lease this ticket to the wallet.");
+        request = { submitSealedEnvelope: { holds: envelope.holds, slab, by: by ?? null, ticket, columns, token: null, lease, nonce } };
+      }
+    }
     if (request.submitFlowOrder) {
       const flow = request.submitFlowOrder as Record<string, unknown>, network = await this.network(), account = this.account;
       if (!network?.flow || !account) throw new Error("No open wallet and pinned flow keeper.");
@@ -419,9 +432,10 @@ export class Wallet {
         await store.set(key, null);
         return receipt({ pendingSelfSettle: true, escrowCm });
       }
-      if (state.window.some(w => w.intent === escrowCm)) {
+      const waiting = state.window.find(w => w.intent === escrowCm);
+      if (waiting) {
         await store.set(key, null);
-        return receipt({ waits: true });
+        return receipt(waiting.shut ? { shut: true } : { waits: true });
       }
       if (state.of?.spent.includes(order.nullifier) || BigInt(state.slot) > BigInt(order.until)) {
         await store.set(key, null);

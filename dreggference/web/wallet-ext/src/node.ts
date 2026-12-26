@@ -21,6 +21,24 @@ const MAY_HAVE_RUN = "it may have run";
 /** Something that says nothing of the request itself: it was let through by nobody, or nobody knows what became of it. */
 export class Unanswered extends Error {}
 
+/** A write for which the node cannot rule out execution. Preserve the
+ * distinction across extension boundaries that carry only error text. */
+export class Unconfirmed extends Unanswered {
+  constructor(why: string) { super("Submission unconfirmed. Check the account or batch history before trying again. " + why); }
+}
+export function unconfirmed(e: unknown): boolean {
+  return e instanceof Unconfirmed || (e instanceof Error && /^(Submission unconfirmed\.|(?:The node: )?it may have run\b)/i.test(e.message));
+}
+export class RetryTicket extends Error {}
+function refusal(why: string): Error {
+  if (why.includes("Nothing in it ran") && why.endsWith("seal it to another ticket") ||
+      why.includes("It is in no batch: send it again"))
+    return new RetryTicket("This ticket did not run. Review and submit again to request a fresh ticket.");
+  if (why.endsWith("seal it to another ticket")) return new Unconfirmed("If the request did not run, review and submit again to seal it to a fresh ticket.");
+  if (why.endsWith("send it again")) return new Error("The node could not include this request. Review it and try again.");
+  return new Error("The node: " + why);
+}
+
 /** What a node says of the ledger while it has not yet taken in the batch that L1 has just settled (`core.rs`, `lacks_state`). A moment later it answers. */
 const NOT_YET = /the state of this ledger yet: ask again$/;
 
@@ -36,7 +54,8 @@ async function asked(url: string, what: string, body: string | undefined, wait: 
     const error = (v as { error?: unknown }).error;
     // The node asks to be asked again, so a reading is: a page that showed this as an error would drop what it shows, and a form with it. What is sent is not sent twice.
     if (body === undefined && asks < 8 && typeof error === "string" && NOT_YET.test(error)) { await new Promise(done => setTimeout(done, 250)); continue; }
-    if (typeof error === "string" && (r.status === 429 || r.status >= 500 || error.startsWith(MAY_HAVE_RUN))) throw new Unanswered(what + ": " + error);
+    if (typeof error === "string" && (error.startsWith(MAY_HAVE_RUN) || r.status === 429 || r.status >= 500)) throw new Unanswered(what + ": " + error);
+    if (!r.ok && typeof error !== "string") throw new Unanswered(what + " returned HTTP " + r.status + " without a receipt.");
     return v as Record<string, unknown>;
   }
 }
@@ -77,7 +96,7 @@ export type ProofMode = "l1_proof" | "circuit_checked" | "committee_checked" | "
 export type VenueStatus = { proofMode?: ProofMode };
 export type VenueSettlement = VenueStatus & { venue: string; address: string };
 
-export type NodeState = { venueProofs?: VenueSettlement[]; flowPendingBase?: string | null; pendingFlowSettles?: PendingFlow[]; batches: string; slot: string; commitment: string; light: string; of: (VenueStatus & Record<string, unknown> & { account: string; asset: string; pool: string; records: unknown[]; spent: string[] }) | null; pool: (VenueStatus & { lamports: string; tokens: string }) | null; window: { intent: string; until: string }[]; cleared: Cleared | null; contracts?: Contract[]; cells?: Evolving[]; agents?: Agent[] };
+export type NodeState = { venueProofs?: VenueSettlement[]; flowPendingBase?: string | null; pendingFlowSettles?: PendingFlow[]; batches: string; slot: string; commitment: string; light: string; of: (VenueStatus & Record<string, unknown> & { account: string; asset: string; pool: string; records: unknown[]; spent: string[] }) | null; pool: (VenueStatus & { lamports: string; tokens: string }) | null; window: { intent: string; until: string; shut?: string }[]; cleared: Cleared | null; contracts?: Contract[]; cells?: Evolving[]; agents?: Agent[] };
 /** The last batch of private swaps as everybody sees it: one order to the pool, one rate, how many were filled, and the intents that were not. */
 /** What a flow curve's clearing took beside the orders' own trades, each where the ledger has it (the node's `FlowFees`). The orders trade with each
  * other at one price for nothing; the grains they do not have of each other cross with the pool, which keeps `poolFee`. What it pays beyond the batch's
@@ -236,9 +255,16 @@ export class Node {
         await new Promise(r => setTimeout(r, left[0])); return again(left.slice(1));
       }
     };
-    const v = await again([300, 1_000, 2_000]);
-    if (typeof v.error === "string") throw new Error("The node: " + v.error);
-    return v.ok as T;
+    const writes = body !== undefined && !["/markets/quote", "/quote", "/improve/check", "/verifier/check"].includes(path);
+    try {
+      const v = await again([300, 1_000, 2_000]);
+      if (typeof v.error === "string") throw refusal(v.error);
+      if (writes && !("ok" in v)) throw new Unanswered("No receipt from the node.");
+      return v.ok as T;
+    } catch (e) {
+      if (writes && e instanceof Unanswered && !(e instanceof Unconfirmed)) throw new Unconfirmed(e.message);
+      throw e;
+    }
   }
   buckets(from: string): Promise<{ first_epoch: string; from: string; epoch: string; notes_hex: string; buckets: string[][]; account: NodeAccount | null }> {
     return this.#ask("/pool/buckets?from=" + encodeURIComponent(from) + "&to=18446744073709551615");
@@ -314,6 +340,13 @@ export class Node {
     if (r.ok) return new Uint8Array(await r.arrayBuffer());
     const why = ((await r.json().catch(() => undefined)) as { error?: string } | undefined)?.error ?? "HTTP " + r.status;
     throw r.status === 409 ? new Changed(why) : new Error("The node: " + why);
+  }
+  /** Send exactly the bytes the user reviewed, including integers wider than JS numbers. */
+  async reviewed(path: "/submit" | "/improve", body: string): Promise<Receipt> {
+    const r = await this.#ask<Receipt>(path, body);
+    if (!r || !Number.isSafeInteger(r.seq) || r.seq < 0 || typeof r.promised !== "boolean")
+      throw new Unconfirmed("The node returned an incomplete receipt.");
+    return r;
   }
   /** One of the node's `MempoolAction`s, answered with a receipt. */
   submit(action: Record<string, unknown>): Promise<Receipt> {
