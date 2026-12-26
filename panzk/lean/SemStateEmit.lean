@@ -1,6 +1,7 @@
 import PanZk.Zkvm.SemVmTabTurnSound
 import PanZk.Zkvm.SemVmTabBatchSound
 import PanZk.Zkvm.SolanaSquaredBook.ClosedSound
+import PanZk.Zkvm.SolanaSquaredBook.SettleV3Facts
 import PanZk.Zkvm.ProofFission.Sound
 import PanZk.Zkvm.ProofFission.ClmmSound
 import PanZk.Zkvm.ProofFission.OrderbookSound
@@ -17,6 +18,7 @@ book: its file name and the digest that names it in a statement.
 * `tab_batch.semstate`: `n` calls under one context (`PanZk.Zkvm.SemVmTabBatch.tabBatchStateBook`).
 * `solana_squared_step.semstate`: a batch of a SolanaSquared ledger (`PanZk.Zkvm.SolanaSquared.Book.stepStateBook`).
 * `solana_squared_closed_step.semstate`: the same, and the checks of what it claims (`PanZk.Zkvm.SolanaSquared.Book.closedStateBook`).
+* `solana_squared_custody.semstate`: a closed batch and the statement that the seven-instruction vault settles it by (`PanZk.Zkvm.SolanaSquared.Book.custodyStateBook`).
 * `cpmm_fission.semstate`: a batch of orders on one pool (`PanZk.Zkvm.ProofFission.Book.cpmmStateBook`).
 * `clmm_fission.semstate`: a batch of orders on one concentrated-liquidity pool (`PanZk.Zkvm.ProofFission.Clmm.clmmStateBook`).
 * `lob_fission.semstate`: a batch of makers' and takers' operations on one order book (`PanZk.Zkvm.ProofFission.Lob.lobStateBook`).
@@ -34,6 +36,7 @@ def stateBooks (_ : Unit) : List (String × ByteArray × List UInt8) :=
    ("tab_batch.semstate", SemVmTabBatch.tabBatchStateBook, SemVmTabBatch.tabBatchDigest),
    ("solana_squared_step.semstate", SolanaSquared.Book.stepStateBook, SolanaSquared.Book.stepBookDigest),
    ("solana_squared_closed_step.semstate", SolanaSquared.Book.closedStateBook, SolanaSquared.Book.closedBookDigest),
+   ("solana_squared_custody.semstate", SolanaSquared.Book.custodyStateBook, SolanaSquared.Book.custodyBookDigest),
    ("cpmm_fission.semstate", ProofFission.Book.cpmmStateBook, ProofFission.Book.cpmmBookDigest),
    ("clmm_fission.semstate", ProofFission.Clmm.clmmStateBook, ProofFission.Clmm.clmmBookDigest),
    ("lob_fission.semstate", ProofFission.Lob.lobStateBook, ProofFission.Lob.lobBookDigest),

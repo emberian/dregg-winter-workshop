@@ -413,6 +413,16 @@ import PanZk.Zkvm.ShieldedIntentReclaim
 import PanZk.Zkvm.ShieldedFrozenExit
 import PanZk.Zkvm.SolanaSquaredBook.CrossRootPanelSound
 import PanZk.Zkvm.SolanaSquaredBook.NotesOut
+import PanZk.Zkvm.SolanaSquaredBook.SettleV3
+import PanZk.Zkvm.SolanaSquaredBook.SettleV3Program
+import PanZk.Zkvm.SolanaSquaredBook.SettleV3Facts
+import PanZk.Zkvm.SolanaSquaredBook.SettleV3Rules
+import PanZk.Zkvm.SolanaSquaredBook.SettleV3Lanes
+import PanZk.Zkvm.SolanaSquaredBook.SettleV3Tree
+import PanZk.Zkvm.SolanaSquaredBook.SettleV3Lifts
+import PanZk.Zkvm.SolanaSquaredBook.SettleV3Entry
+import PanZk.Zkvm.SolanaSquaredBook.SettleV3Sound
+import PanZk.Zkvm.SolanaSquaredBook.SettleV3Kernel
 import PanZk.Zkvm.PrivateTier
 import PanZk.Zkvm.PrivateL3Svm
 import PanZk.Zkvm.LedgersAtAnyDepth
