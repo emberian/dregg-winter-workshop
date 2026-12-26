@@ -728,6 +728,18 @@ fn standby_ms(c: &Common) -> u64 {
     12 * c.round_ms
 }
 
+/// Once a proof has been stored or the frontier advanced, its journal event
+/// must survive a failure to prepare the next action. Report that failure
+/// separately. The next tick tries the action again.
+fn after_proofs(mut out: Effects, next: Result<Effects, String>) -> Result<Effects, String> {
+    match next {
+        Ok(more) => out.extend(more),
+        Err(e) if out.iter().any(|x| matches!(x, NodeEffect::Proofs(_))) => out.push(alert("settlement", e)),
+        Err(e) => return Err(e),
+    }
+    Ok(out)
+}
+
 impl Sequencer {
     pub(super) fn open(c: &mut Common, cfg: &RoleConfig, key: SigningKey, replay: ReplayState) -> Result<Self, String> {
         let me = key.verifying_key().to_bytes();
@@ -3161,9 +3173,8 @@ impl Sequencer {
                     return Err(self.not_proved(c, &t, by, &e));
                 }
                 q.settled = Some(settled_wire_hex);
-                let mut out = vec![self.proved(c, &t, by)];
-                out.extend(self.certify(seq, c)?);
-                Ok(out)
+                let out = vec![self.proved(c, &t, by)];
+                after_proofs(out, self.certify(seq, c))
             }
             ProverOutput::L1TransparentSpan { first_seq: first, last_seq: last, key_hex, proof_words, .. } => {
                 // A batch may settle by a root of its own, and which of the two a proof is its key says.
@@ -3188,13 +3199,12 @@ impl Sequencer {
                 if let Err(e) = good {
                     return Err(self.not_proved(c, &t, by, &e));
                 }
-                let mut out = vec![self.proved(c, &t, by)];
+                let out = vec![self.proved(c, &t, by)];
                 match (&t, &mut self.roots) {
                     (Task::Root { .. }, Some(r)) => r.take_root(&t, proof_words),
                     _ => self.behind.get_mut(&first).ok_or("a batch")?.l1_proof = Some(proof_words),
                 }
-                out.extend(self.push(c)?);
-                Ok(out)
+                after_proofs(out, self.push(c))
             }
             ProverOutput::Folded { first_seq: first, mid_seq: mid, last_seq: last, child, .. } => {
                 let t = if first == last { Task::Child(first) } else { Task::Fold { first, mid, last } };
@@ -3440,8 +3450,7 @@ impl Sequencer {
             out.push(NodeEffect::Proofs(prover_market::Event::Settled { next }));
         }
         out.extend(left.then_some(NodeEffect::SubmitL1(L1Action::Tidy)));
-        out.extend(self.push(c)?);
-        Ok(out)
+        after_proofs(out, self.push(c))
     }
 
     /// Let go of the batches L1 has settled: their promises are kept, and the log need not go behind them.
@@ -3674,6 +3683,19 @@ mod apart {
 mod tests {
     use super::super::{NodeIn, Role};
     use super::*;
+
+    #[test]
+    fn settlement_preparation_failure_keeps_proof_and_frontier_events() {
+        use prover_market::Event;
+        let failed = || Err("cannot prepare settlement".to_string());
+        for event in [Event::Proved { by: 7, task: Task::Alone(0) }, Event::Settled { next: 1 }] {
+            let out = after_proofs(vec![NodeEffect::Proofs(event)], failed()).unwrap();
+            assert!(matches!(out.as_slice(), [
+                NodeEffect::Proofs(kept), NodeEffect::WsBroadcast(WsEvent::WatchtowerAlert { kind, .. })
+            ] if *kept == event && kind == "settlement"));
+        }
+        assert!(after_proofs(vec![], failed()).is_err());
+    }
 
     /// Any number of strangers, whatever they do, leave the network's own provers what they would have without them, and those leave each job to one of them.
     #[test]
