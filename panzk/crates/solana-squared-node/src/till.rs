@@ -14,8 +14,10 @@
 //!
 //! What is owed is paid from [`LEAST`] on, which opens an address that has nothing yet. A payment is a transaction that is written down
 //! before it is sent, and that same transaction is sent again until a block has it or none can: so whatever stops this process, nobody is paid twice, and nobody's pay is forgotten.
+//! A payment that L1 does not take is made for half as many the next time, and one to a single prover is left for the others' first: so no prover's account keeps the rest from their pay.
 
 use std::collections::BTreeMap;
+use std::ops::Bound;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
@@ -26,13 +28,13 @@ use solana_transaction::versioned::VersionedTransaction;
 use panzk_zkvm::solana_squared::evidence::Address;
 
 use crate::durable::{Frames, Log, Records};
-use crate::l1::{Fate, L1Rpc, Unlanded, VaultClient, decode_transaction, encode_transaction, landed_before};
+use crate::l1::{Fate, L1Rpc, Unlanded, VaultClient, decode_transaction, encode_transaction};
 use crate::prove::Asker;
 use crate::prover_market::{Attribution, Event};
 
 /// Nobody is paid less at once. Solana opens an address with 890,880 lamports or more.
 const LEAST: u64 = 1_000_000;
-/// Provers paid by one transaction.
+/// Provers paid by one transaction, at most.
 const AT_ONCE: usize = 16;
 /// How often it looks whether somebody is to be paid.
 const EVERY: Duration = Duration::from_secs(30);
@@ -87,6 +89,10 @@ pub struct Till {
     journal: Arc<Mutex<Journal>>,
     sent: Option<Sent>,
     looked: Option<Instant>,
+    /// How many the next payment is for, at most.
+    most: usize,
+    /// Whom L1 did not take a payment to alone: the next is for those after it.
+    after: Option<Address>,
 }
 
 /// Shared only while reading or committing local state. Payment RPCs never
@@ -208,7 +214,7 @@ impl Till {
                 }
             }
         }
-        Ok(Till { journal: Arc::new(Mutex::new(journal)), sent, looked: None })
+        Ok(Till { journal: Arc::new(Mutex::new(journal)), sent, looked: None, most: AT_ONCE, after: None })
     }
 
     pub(crate) fn recorder(&self, price: u64) -> (Recorder, Receiver<()>) {
@@ -323,8 +329,12 @@ impl Till {
             if self.looked.is_some_and(|t| t.elapsed() < EVERY) {
                 return Ok(0);
             }
-            let due: Vec<(Address, Account)> = self.journal.lock().expect("prover journal").of.iter()
-                .filter(|x| x.1.owed() >= LEAST).take(AT_ONCE).map(|(k, a)| (*k, *a)).collect();
+            let due: Vec<(Address, Account)> = {
+                let journal = self.journal.lock().expect("prover journal");
+                let later = journal.of.range((self.after.map_or(Bound::Unbounded, Bound::Excluded), Bound::Unbounded));
+                let before = self.after.iter().flat_map(|a| journal.of.range(..=*a));
+                later.chain(before).filter(|x| x.1.owed() >= LEAST).take(self.most).map(|(k, a)| (*k, *a)).collect()
+            };
             if due.is_empty() {
                 return Ok(0);
             }
@@ -336,11 +346,8 @@ impl Till {
         }
         let Some(sent) = &self.sent else { return Ok(0) };
         let mut r = l1.rpc.submit(&sent.tx);
-        if matches!(&r, Err(Unlanded::Refused(e)) if landed_before(e)) {
-            r = Ok(0);
-        }
-        if let Err(Unlanded::Unanswered(e)) = &r {
-            // It may be from before a restart, and too old to be sent.
+        if let Err(Unlanded::Unanswered(e) | Unlanded::Refused(e)) = &r {
+            // It may be from before a restart, and too old to be sent. And a refusal is of the state that it was tried on: what was sent of it earlier may land yet.
             let name = sent.tx.signatures.first().ok_or("a payment nobody signed")?.to_string();
             r = match l1.rpc.fate(&name, sent.tx.message.recent_blockhash()) {
                 Ok(Fate::Landed) => Ok(0),
@@ -360,10 +367,15 @@ impl Till {
                     journal.has(who, Account { paid, ..a })?;
                 }
                 self.over()?;
+                self.most = (2 * self.most).min(AT_ONCE);
                 Ok(now)
             }
             Err(e) => {
                 self.over()?;
+                if let [(who, _)] = of[..] {
+                    self.after = Some(who);
+                }
+                self.most = (of.len() / 2).max(1);
                 Err(format!("provers are not paid yet: {e:?}"))
             }
         }
@@ -719,6 +731,33 @@ mod tests {
         }
         drop(t);
         assert_eq!(Till::open(dir.path()).unwrap().account(&ann), Account { earned: 5 * LEAST, paid: 5 * LEAST });
+    }
+
+    /// Seven provers have ten megabytes each at their addresses, more together than one transaction may load, so no payment to all of them lands. The others are paid, and so are they.
+    #[test]
+    fn no_account_of_a_prover_keeps_the_others_from_their_pay() {
+        let n = net();
+        let l = opened(&n);
+        let dir = tempfile::tempdir().unwrap();
+        let mut t = Till::open(dir.path()).unwrap();
+        let (large, honest): (Vec<Address>, Address) = ((1..=7).map(|i| [i; 32]).collect(), [0xC7; 32]);
+        for (i, k) in large.iter().enumerate() {
+            l.rpc.put(k, &[9; 32], vec![0; 10 << 20]).unwrap();
+            earns(&mut t, i as u64, *k, LEAST);
+        }
+        earns(&mut t, 7, honest, LEAST);
+        let has: Vec<u64> = large.iter().map(|k| l.balance(k).unwrap()).collect();
+        let mut looks = 0;
+        while t.owes(&honest) > 0 || large.iter().any(|k| t.owes(k) > 0) {
+            assert!(looks < 40, "after {looks} looks {} lamports are owed to the honest one", t.owes(&honest));
+            // Half a minute passes. What was refused is too old to land.
+            t.looked = None;
+            let _ = t.pay(&l);
+            (0..400).for_each(|_| drop(l.rpc.latest_blockhash().unwrap()));
+            looks += 1;
+        }
+        assert_eq!(l.balance(&honest).unwrap(), LEAST);
+        assert!(large.iter().zip(has).all(|(k, had)| l.balance(k).unwrap() == had + LEAST), "each is paid once");
     }
 
     /// Who made the proofs of a span is known after a restart, and they are paid for it once and in full, whenever the machine stops.

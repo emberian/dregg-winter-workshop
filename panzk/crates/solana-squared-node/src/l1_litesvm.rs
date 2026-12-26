@@ -372,6 +372,15 @@ impl L1Rpc for LiteSvmRpc {
         let sent = self.lock().map_err(Unlanded::Unanswered)?.submit(tx.clone());
         sent.map(|(_, units)| units).map_err(|e| if not_seen(&e) { Unlanded::Unanswered(e) } else { Unlanded::Refused(e) })
     }
+
+    fn fate(&self, signature: &str, hash: &Hash) -> Result<Fate, String> {
+        let (l, signature) = (self.lock()?, signature.parse::<Signature>().map_err(|_| "not a signature")?);
+        Ok(match l.landed.get(&signature) {
+            Some(t) if t.err.is_none() => Fate::Landed,
+            None if l.recent.contains(hash) => Fate::Open,
+            _ => Fate::Never,
+        })
+    }
 }
 
 /// L1 for one process.

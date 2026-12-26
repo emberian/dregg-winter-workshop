@@ -84,6 +84,8 @@ pub enum Found {
     Nothing { address: [u8; 32] },
     /// The circuit is none that the search reads.
     Passed { address: [u8; 32], why: HuntError },
+    /// No offer for it could be made or handed in this time. It is looked at again.
+    Failed { address: [u8; 32], why: String },
 }
 
 pub struct BountyHunterService<B> {
@@ -118,8 +120,14 @@ impl<B: Board> BountyHunterService<B> {
             let mark = (l.address, *h.finalize().as_bytes());
             live.insert(mark);
             if !self.seen.contains(&mark) {
-                out.push(self.look(&l)?);
-                self.seen.insert(mark);
+                // Whoever lists one that no offer gets through for keeps nobody from the others.
+                match self.look(&l) {
+                    Ok(found) => {
+                        out.push(found);
+                        self.seen.insert(mark);
+                    }
+                    Err(why) => out.push(Found::Failed { address: l.address, why }),
+                }
             }
         }
         self.seen.retain(|mark| live.contains(mark));
@@ -409,8 +417,33 @@ mod tests {
         assert_eq!(BountyHunterService::new(&hall, [8; 32], 1).tick().unwrap(), [Found::Nothing { address: [9; 32] }]);
 
         let hall = Hall::new(false);
-        assert!(BountyHunterService::new(&hall, [7; 32], 1).tick().is_err() && hall.paid.borrow().is_empty());
+        assert!(matches!(&BountyHunterService::new(&hall, [7; 32], 1).tick().unwrap()[..], [Found::Failed { .. }]) && hall.paid.borrow().is_empty());
         assert_eq!(BountyHunterService::new(&hall, [7; 32], 101).tick().unwrap(), [Found::TooLittle { address: [9; 32], prize: 100 }]);
+    }
+
+    /// Two contracts, and the board takes no offer for the first.
+    struct Refuses<'a>(&'a Hall, Cell<u32>);
+
+    impl Board for &Refuses<'_> {
+        fn listings(&self) -> Result<Vec<Listing>, String> {
+            let l = self.0.listing.borrow().clone();
+            Ok(vec![Listing { address: [1; 32], ..l.clone() }, l])
+        }
+        fn place(&self) -> Result<Place, String> {
+            self.0.place()
+        }
+        fn hand_in(&self, e: &SingleUseTicketEnvelope) -> Result<(), String> {
+            if self.1.replace(self.1.get() + 1) % 2 == 0 { Err("an envelope that is too long".into()) } else { self.0.hand_in(e) }
+        }
+    }
+
+    #[test]
+    fn a_contract_that_no_offer_gets_through_for_hides_no_other() {
+        let hall = Hall::new(true);
+        let board = Refuses(&hall, Cell::new(0));
+        let found = BountyHunterService::new(&board, [7; 32], 1).tick().unwrap();
+        assert!(matches!(&found[..], [Found::Failed { address: [1, ..], .. }, Found::Offered { address: [9, ..], .. }]), "{found:?}");
+        assert_eq!(hall.paid.borrow().len(), 1);
     }
 
     /// Integration check against the actual `crate::tickets::Tickets::told` `/ggm/ticket` JSON wire

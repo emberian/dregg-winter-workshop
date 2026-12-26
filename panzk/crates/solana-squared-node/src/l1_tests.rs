@@ -1336,6 +1336,67 @@ impl L1Rpc for Silent {
     }
 }
 
+/// An L1 on which the first transaction is on its way, unanswered, and which refuses it when it comes again: it is tried on a state in which the payer has less.
+struct Short {
+    l1: Arc<LiteSvmRpc>,
+    seen: AtomicU64,
+    first: Mutex<Option<VersionedTransaction>>,
+}
+
+impl L1Rpc for Short {
+    fn owned(&self, program: &Pubkey, len: usize) -> Result<Vec<(Pubkey, L1Account)>, String> {
+        self.l1.owned(program, len)
+    }
+    fn accounts(&self, keys: &[Pubkey]) -> Result<Vec<Option<L1Account>>, String> {
+        self.l1.accounts(keys)
+    }
+    fn heads(&self, keys: &[Pubkey], len: usize) -> Result<Vec<Option<L1Account>>, String> {
+        self.l1.heads(keys, len)
+    }
+    fn rent_exempt_minimum(&self, len: usize) -> Result<u64, String> {
+        self.l1.rent_exempt_minimum(len)
+    }
+    fn latest_blockhash(&self) -> Result<Hash, String> {
+        self.l1.latest_blockhash()
+    }
+    fn fate(&self, signature: &str, hash: &Hash) -> Result<Fate, String> {
+        self.l1.fate(signature, hash)
+    }
+    fn submit(&self, tx: &VersionedTransaction) -> Result<u64, Unlanded> {
+        match self.seen.fetch_add(1, Ordering::Relaxed) {
+            0 => {
+                *self.first.lock().unwrap() = Some(tx.clone());
+                Err(Unlanded::Unanswered("no answer".into()))
+            }
+            1 => Err(Unlanded::Refused("insufficient lamports".into())),
+            _ => self.l1.submit(tx),
+        }
+    }
+}
+
+/// A payment that L1 refuses to try again may be on its way since before. No other is made while it can land.
+#[test]
+fn a_refusal_of_what_was_sent_before_pays_nobody_twice() {
+    use crate::{core::Task, prover_market::Event, till::Till};
+    let (n, who, pay) = (net(), [0xA7; 32], 2_000_000);
+    let l = n.open();
+    let key = |k: &str| Some(Arc::new(load_solana_keypair(n.keys.join(k)).unwrap()));
+    let short = VaultClient::new(Arc::new(Short { l1: l.rpc.clone(), seen: 0.into(), first: Mutex::default() }), &n.manifest, key("payer.key"), key("operator.key")).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut t = Till::open(dir.path()).unwrap();
+    t.hears(Event::Proved { by: Some(who), task: Task::Alone(0) }, pay).unwrap();
+    t.hears(Event::Settled { next: 1 }, pay).unwrap();
+    assert!(t.pay(&short).unwrap_err().contains("not known yet"));
+    t.pay(&short).unwrap_err();
+    let first = short.rpc.first.lock().unwrap().take().unwrap();
+    l.rpc.submit(&first).unwrap();
+    // Started again, so that it looks at once.
+    drop(t);
+    let mut t = Till::open(dir.path()).unwrap();
+    t.pay(&short).unwrap();
+    assert_eq!((l.balance(&who).unwrap(), t.owes(&who)), (pay, 0), "paid once");
+}
+
 impl Net {
     /// A client of the same keys whose L1 answers no transaction.
     fn cutting(&self, l: &InMemoryLiteSvmL1, loses: Loses) -> VaultClient<Silent> {
