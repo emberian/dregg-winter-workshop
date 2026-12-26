@@ -1559,12 +1559,15 @@ def quote(line):
     n = places(kind)
     lg = LOGS / "rust-tests.log"
     built = SECOND and js and lg.exists() and "Executable unittests" in lg.read_text(errors="replace") and lg.stat().st_mtime < json.loads(js[-1].read_text())["at"]
+    if HERE and (W / "state.json").exists():                  # once built, the tree has it whatever is being built again now
+        built = built or json.loads((W / "state.json").read_text()).get("tests")
     if SECOND and req["do"] == "test" and not (built or js and json.loads(js[-1].read_text()).get("tests")):
         n = 0                                                 # its test build is not there yet: a test would compile everything
     if HERE and js and (req["kind"] == "lean" or "lake" in req["cmd"]):
         at = sorted(GENS.glob("lean-*.json"))                 # nor does it bid on a Lean project that it has not built once
         known = json.loads(at[-1].read_text()) if at else {"projects": [], "lean": {}}
-        asked = {max((q for q in known["projects"] if I.under(f, [q])), key=len, default=None) for f in req["files"]} if req["kind"] == "lean" else set(known["projects"]) or {None}
+        asked = {max((q for q in known["projects"] if I.under(f, [q])), key=len, default=None) for f in req["files"]} if req["kind"] == "lean" \
+            else {p for p in known["projects"] if re.search(rf"\b{re.escape(p)}(?![\w/-])", req["cmd"])} or set(known["projects"]) or {None}
         n = n if all(p in known["lean"] for p in asked) else 0
     print(json.dumps({"wait": 1e9 if not n or not js else 0 if same < n else ahead / n, "est": req["est"], "behind": age, "mine": any(topic(r) == topic(req) and r["lane"] == req["lane"] for r in rs)}))
 
