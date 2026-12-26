@@ -519,6 +519,8 @@ fn the_interpreter_is_the_only_slbc_loader() {
 /// * The synthetic slot in canonical_markets/fixtures.rs. Both its
 ///   deterministic-testing guard and its exact commitment are pinned below.
 /// * Research drivers over public chain data or fixed inputs: `evm-quad`, `research/bank`.
+/// * The cross-vendor SHOUT benchmark commits only to synthetic indexed reads. Pin the
+///   generator seed and the route from that fixture to its commitment below.
 /// * Hazards with no private-witness production caller (examples, the dev harness, tests), to be
 ///   gated or deleted: `panzk-xorand` `prove_blake3_compress` and the
 ///   `BinPcs` / `OuterLab71` modes of `SemVmProgram::prove`.
@@ -534,6 +536,7 @@ const TRANSPARENT_PROVER_ALLOWLIST: &[(&str, usize)] = &[
     ("dsig-v2/crates/dsig-slab/src/cfg_slab.rs", 1),
     ("dsig-v2/crates/dsig-slab/src/deferred.rs", 2),
     ("dsig-v2/crates/dsig-slab/src/slab_circuit.rs", 2),
+    ("dsig-v2/crates/dsig-vulkan/examples/cross_vendor_roofline.rs", 1),
     ("hfhss/spikes/fhe_native/xorand_ddlgn/src/main.rs", 1),
     ("panzk/crates/panzk-voleith/examples/scale.rs", 1),
     ("panzk/crates/panzk-voleith/examples/sha256_spine.rs", 1),
@@ -595,6 +598,19 @@ fn rv_transparent_commit_and_wire_source_digest_stay_in_place() {
                 let mut t = BinTranscript::new(self.tag);
                 let mut p = SlabProver::commit(
         "),
+        ("dsig-v2/crates/dsig-vulkan/examples/cross_vendor_roofline.rs", r"
+            let mut rng = dsig_field::rng::SplitMix64::new(0x5100_0017);
+            let arena: Vec<_> = (0..1usize << log_k).map(|_| rng.next_u64()).collect();
+        "),
+        ("dsig-v2/crates/dsig-vulkan/examples/cross_vendor_roofline.rs", r#"
+            let (layout, co, words) = indexed_reads(16, 14);
+            let (target, dest) = (BinTarget::Classical128, Destination::Offchain);
+            let tx = || BinTranscript::new(b"cross-vendor/shout/v1");
+            let mut t = tx();
+            let mut rng = XofRng::from_seed([0x51; 32]);
+            let start = std::time::Instant::now();
+            let mut p = SlabProver::commit(layout.clone(), words, target, dest, b"reads", &mut t).unwrap();
+        "#),
         ("panzk/crates/panzk-zkvm/src/solana_squared/canonical_markets.rs", r#"
             #[cfg(any(test, feature = "deterministic-testing"))]
             pub mod fixtures;
@@ -760,14 +776,6 @@ fn gated_alias_sites(src: &str) -> Vec<(usize, &'static str)> {
     out
 }
 
-/// Ratcheted legacy ceiling (`<= max_allowed`) for Tripwire A: non-test `fresh_*seed` /
-/// `split_prover_seeds` helpers with a silent WASM zero-entropy fallback (`let os = [0u8; 32]`).
-/// Sorted by path; zero new sites or files may ever be added.
-const ZERO_ENTROPY_SEED_MAX_ALLOWLIST: &[(&str, usize)] = &[
-    ("panzk/crates/panzk-passkey/src/zk_passkey.rs", 1),
-    ("panzk/crates/panzk-zkvm/src/pancake_weld.rs", 1),
-];
-
 fn is_fresh_seed_helper_name(name: &str) -> bool {
     let segs: Vec<&str> = name.split('_').collect();
     (segs.contains(&"fresh") && segs.iter().any(|s| *s == "seed" || *s == "seeds")) || name == "split_prover_seeds"
@@ -896,12 +904,21 @@ fn zero_entropy_seed_sites(src: &str) -> Vec<usize> {
             }
             let body_close = j;
             for m in (body_open + 1)..body_close.saturating_sub(4) {
+                if !is_zero_32_byte_array_at(&t, m) {
+                    continue;
+                }
                 // `if entropy == [0; 32] { return Err(..) }` is the refusal this rule asks for.
                 let compared = {
                     let e = if at(m - 1) == "&" { m - 2 } else { m - 1 };
                     at(e) == "==" || at(e) == "!=" || at(e) == "=" && matches!(at(e - 1), "=" | "!")
                 };
-                if is_zero_32_byte_array_at(&t, m) && !compared && !is_mutable_buffer_init(&t, body_open, m) {
+                // Passkey seed splitting performs the same refusal in constant time.
+                let rejects_zero = m >= body_open + 10
+                    && [at(m - 9), at(m - 8), at(m - 7), at(m - 6), at(m - 5), at(m - 4)]
+                        == ["if", "dregg_tab", "::", "ct_eq_32", "(", "&"]
+                    && [at(m - 2), at(m - 1)] == [",", "&"]
+                    && [at(m + 5), at(m + 6), at(m + 7), at(m + 8), at(m + 9)] == [")", "{", "return", "Err", "("];
+                if !compared && !rejects_zero && !is_mutable_buffer_init(&t, body_open, m) {
                     out.push(t[m].line);
                 }
             }
@@ -1006,18 +1023,11 @@ fn no_include_escapes_into_tests_or_gated_aliases() {
 #[test]
 fn tripwire_a_no_silent_wasm_zero_entropy_fallback_in_seed_helpers() {
     let files = tree();
-    for pair in ZERO_ENTROPY_SEED_MAX_ALLOWLIST.windows(2) {
-        assert!(pair[0].0 < pair[1].0, "{} and {} are out of order", pair[0].0, pair[1].0);
-    }
     let mut violations = Vec::new();
     for (path, text) in files {
         let found = zero_entropy_seed_sites(text);
-        let max_allowed = ZERO_ENTROPY_SEED_MAX_ALLOWLIST.iter().find(|(p, _)| p == path).map_or(0, |&(_, n)| n);
-        if found.len() > max_allowed {
-            violations.push(format!(
-                "  {path}: {} zero-entropy seed site(s) > {max_allowed} ratcheted ceiling at lines {found:?}",
-                found.len()
-            ));
+        if !found.is_empty() {
+            violations.push(format!("  {path}: zero-entropy seed site(s) at lines {found:?}"));
         }
     }
     assert!(
@@ -1095,8 +1105,12 @@ fn new_hardened_tripwires_bite_on_planted_bypasses() {
         fn fresh_test_seed() -> [u8; 32] { let os = [0u8; 32]; os }
         fn fresh_checked_seed(e: [u8; 32]) -> Result<[u8; 32], E> { if e == [0; 32] { return Err(E); } Ok(e) }
         fn fresh_swapped_seed(e: [u8; 32]) -> [u8; 32] { if e != [0; 32] { return e; } [0; 32] }
+        fn split_prover_seeds(e: [u8; 32]) -> Result<[u8; 32], E> {
+            if dregg_tab::ct_eq_32(&e, &[0u8; 32]) { return Err(E); }
+            Ok([0u8; 32])
+        }
     "#;
-    assert_eq!(zero_entropy_seed_sites(seed_src), [6, 8, 14]);
+    assert_eq!(zero_entropy_seed_sites(seed_src), [6, 8, 14, 17]);
 
     // 5. Tripwire B catches direct and imported `ZoleanDeclKind::Axiom` in non-test code only.
     let zolean_src = r#"
