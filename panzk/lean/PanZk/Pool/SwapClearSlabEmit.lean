@@ -169,8 +169,8 @@ structure ClearOk (p : Pair) (r : Rate) (near : Nat) (da db : Border) (back : Li
 
 /-! ## Division -/
 
-/-- `q = ⌊x * n / d⌋`, with a remainder below `d`: two products of 128 bits that differ by the remainder. -/
-def divideW (x n d : WWord) : SlabM WWord := do
+/-- `(q, r) = (⌊x * n / d⌋, (x * n) % d)`, with `r < d`: two products of 128 bits that differ by the remainder. -/
+def divModW (x n d : WWord) : SlabM (WWord × WWord) := do
   let q ← allocPrivWord
   let r ← allocPrivWord
   let l₁ ← allocPrivWord
@@ -188,6 +188,14 @@ def divideW (x n d : WWord) : SlabM WWord := do
     , SlabAndRow.eqLin ((h₂.lin.xor SlabLin.zero).xor ((sl1 k.idx).xor (sr63 c.idx))) h₁.lin
     , topBitRow .always k.idx 0#64 ]
   assertLtW r d
+  return (q, r)
+
+@[simp] theorem divModW_pubIoRev (x n d : WWord) (s : SlabSt) : ((divModW x n d).run s).2.pubIoRev = s.pubIoRev := by
+  simp [divModW]
+
+/-- `q = ⌊x * n / d⌋`, with a remainder below `d`. -/
+def divideW (x n d : WWord) : SlabM WWord := do
+  let (q, _) ← divModW x n d
   return q
 
 @[simp] theorem divideW_pubIoRev (x n d : WWord) (s : SlabSt) : ((divideW x n d).run s).2.pubIoRev = s.pubIoRev := by
@@ -208,10 +216,12 @@ theorem top_bit (c : Word) : ((c >>> 63).getLsbD 0).toNat = (c >>> 63).toNat := 
   · rw [decide_eq_true e, Bool.toNat_true]; omega
   · rw [decide_eq_false e, Bool.toNat_false]; omega
 
-theorem divideW_sound (w : Nat → Word) (x n d : WWord) :
-    SlabSound w (divideW x n d) (fun q => (q.val w).toNat = (x.val w).toNat * (n.val w).toNat / (d.val w).toNat ∧
+theorem divModW_sound (w : Nat → Word) (x n d : WWord) :
+    SlabSound w (divModW x n d) (fun qr =>
+      (qr.1.val w).toNat = (x.val w).toNat * (n.val w).toNat / (d.val w).toNat ∧
+      (qr.2.val w).toNat = (x.val w).toNat * (n.val w).toNat % (d.val w).toNat ∧
       0 < (d.val w).toNat) := by
-  unfold divideW
+  unfold divModW
   apply (allocPrivWord_sound w).step; intro q _
   apply (allocPrivWord_sound w).step; intro r _
   apply (allocPrivWord_sound w).step; intro l₁ _
@@ -248,9 +258,20 @@ theorem divideW_sound (w : Nat → Word) (x n d : WWord) :
     split at b₁
     · cases b₁
     · omega
-  refine ⟨(Nat.div_eq_of_lt_le ?_ ?_).symm, by omega⟩
-  · rw [m₁, m₂, hh, Nat.mul_add]; omega
-  · rw [Nat.succ_mul, m₁, m₂, hh, Nat.mul_add]; omega
+  have heq : (x.val w).toNat * (n.val w).toNat = (r.val w).toNat + (q.val w).toNat * (d.val w).toNat := by
+    rw [m₁, m₂, hh, Nat.mul_add]; omega
+  dsimp only
+  refine ⟨(Nat.div_eq_of_lt_le ?_ ?_).symm, ?_, by omega⟩
+  · omega
+  · rw [Nat.succ_mul]; omega
+  · rw [heq, Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt lt]
+
+theorem divideW_sound (w : Nat → Word) (x n d : WWord) :
+    SlabSound w (divideW x n d) (fun q => (q.val w).toNat = (x.val w).toNat * (n.val w).toNat / (d.val w).toNat ∧
+      0 < (d.val w).toNat) := by
+  unfold divideW
+  apply (divModW_sound w x n d).step; intro qr hqr
+  exact SlabSound.pure w qr.1 ⟨hqr.1, hqr.2.2⟩
 
 /-! ## The circuit -/
 
@@ -1078,7 +1099,7 @@ theorem clearKey_clears {n : Nat} {key : SlabCircuit} {kept : Array Nat} (h : cl
 
 end PanZk.Pool.SwapClear
 
-#assert_std_axioms PanZk.Pool.SwapClear.divideW_sound PanZk.Pool.SwapClear.clearCircuit_sound PanZk.Pool.SwapClear.note_inj
+#assert_std_axioms PanZk.Pool.SwapClear.divModW_sound PanZk.Pool.SwapClear.divideW_sound PanZk.Pool.SwapClear.clearCircuit_sound PanZk.Pool.SwapClear.note_inj
   PanZk.Pool.SwapClear.clearKey_clears PanZk.Pool.SwapClear.clearKey_complete
   PanZk.Pool.SwapClear.filled_or_out_of_reach PanZk.Pool.SwapClear.ClearOk.backed PanZk.Pool.SwapClear.tooth_limit_violated
   PanZk.Pool.SwapClear.tooth_passed_over PanZk.Pool.SwapClear.tooth_underpaid_note PanZk.Pool.SwapClear.tooth_unbacked_payout

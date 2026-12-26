@@ -7,6 +7,7 @@ import type { SolanaSignMessageFeature, SolanaSignTransactionFeature } from "@so
 import type { Account } from "./core.ts";
 import type { Act, CredentialSummary, Policy, Standing } from "./credentials.ts";
 import type { Disclosure } from "./disclosure.ts";
+import { RecordCursor } from "./record-history.ts";
 import { clusterOf } from "./node.ts";
 import { CHAINS, type DisclosureRequest, type Claim, type Holding, type PageRequest, type Recovered, type ShieldedAccount } from "./wallet.ts";
 import type { SeenPiece } from "./wallet.ts";
@@ -127,6 +128,7 @@ export type SolanaSquaredWallet = Wallet & {
 const ICON = "data:image/svg+xml;base64," + btoa('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="7" fill="#17231f"/><path d="M8 11h13l3-3H11zM8 17h13l3-3H11zM8 23h13l3-3H11z" fill="#e2b45c"/></svg>') as `data:image/svg+xml;base64,${string}`;
 
 export function createWallet(transport: Transport): SolanaSquaredWallet {
+  const cursor = new RecordCursor();
   const listeners = new Set<StandardEventsListeners["change"]>();
   const devices = new WeakMap<WalletAccount, Account>();
   let accounts: readonly WalletAccount[] = [], network: PinnedNetwork | null = null;
@@ -222,7 +224,24 @@ export function createWallet(transport: Transport): SolanaSquaredWallet {
       }) as Record<string, unknown> },
       [Shielded]: { version: "1.0.0" as const,
         notes: async of => await transport.request({ method: "notes", of }) as Holding[],
-        syncedNotes: async of => await transport.request({ method: "syncedNotes", of }) as Holding[],
+        syncedNotes: async of => {
+          // Slice before crossing the worker boundary. A restarted worker
+          // replies null to a stale cursor. Replay the full snapshot once.
+          for (const reset of [false, true]) {
+            const part = cursor.prepare(of, reset);
+            if (!part) return await transport.request({ method: "syncedNotes", of }) as Holding[];
+            const reply = await transport.request({ method: "syncedNotes", of: part.of, sync: part.sync }) as [string, Holding[]] | Holding[] | null;
+            if (!reply) continue;
+            if (typeof reply[0] !== "string") {
+              // An older worker ignores the cursor. Accept its answer only for a full snapshot.
+              if (part.sync.prefix) continue;
+              return reply as Holding[];
+            }
+            part.accept(reply[0]);
+            return reply[1] as Holding[];
+          }
+          throw new Error("The wallet could not resume the payment history.");
+        },
         claims: async of => await transport.request({ method: "claims", of }) as Claim[],
         swap: async ({ account, ...swap }) => {
           const r = await transport.request({ method: "sign", account: own(account).address, request: { submitFlowOrder: swap } }) as Omit<SubmittedOrder, "spend"> & { spend: string };

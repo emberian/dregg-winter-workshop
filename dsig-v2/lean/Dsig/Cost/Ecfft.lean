@@ -26,20 +26,22 @@ open Dsig.Crypto.EcfftSchedules Dsig.Crypto.CircleP256
 def leastQueries (s : CircleBaseFoldSchedule) : Option Nat :=
   ((List.range 1024).find? fun q => ({ s with queries := q + 1 } : CircleBaseFoldSchedule).check).map (· + 1)
 
-/-- Expected opening bytes: the first tree's fibers (`2^fold0` base elements, the mask symbol and a
-salt a query) and siblings, then each later round's fibers of `2^foldStep` scalars and siblings,
-the sum-checks and the final coefficients. `elemBytes` is a base-field element's width. -/
+/-- Expected opening bytes: the first tree's fibers (`2^fold0` base elements and a salt a query; the
+verifier derives the mask symbol) and siblings, then each later round's fibers of `2^foldStep`
+scalars and siblings (after the first of them without the symbols that the previous folds are), the
+sum-checks and the final coefficients. `elemBytes` is a base-field element's width. -/
 def expectedBytes (s : CircleBaseFoldSchedule) (elemBytes : Nat) : Float :=
   let q := s.queries.toFloat
   let scalar := (elemBytes * s.extDeg).toFloat
   let digest := (s.digestBits / 8).toFloat
   let h0 := s.logDeg + s.logInvRate - s.fold0
   let first := Dsig.Cost.expectedDistinct (2 ^ h0) q *
-      ((2 ^ s.fold0 * elemBytes).toFloat + scalar + (s.saltBits / 8).toFloat)
+      ((2 ^ s.fold0 * elemBytes).toFloat + (s.saltBits / 8).toFloat)
     + Dsig.Cost.expectedSiblings h0 q * digest
   let later := (List.range s.laterRounds).foldl (fun acc j =>
     let h := h0 - s.foldStep * (j + 1)
-    acc + digest + Dsig.Cost.expectedDistinct (2 ^ h) q * (2 ^ s.foldStep).toFloat * scalar
+    let folds := if j = 0 then 0 else Dsig.Cost.expectedDistinct (2 ^ (h0 - s.foldStep * j)) q
+    acc + digest + (Dsig.Cost.expectedDistinct (2 ^ h) q * (2 ^ s.foldStep).toFloat - folds) * scalar
       + Dsig.Cost.expectedSiblings h q * digest) 0
   let sumchecks := (2 * (s.logDeg - s.finalLog)).toFloat * scalar
   first + later + sumchecks + (2 ^ s.finalLog).toFloat * scalar + 8

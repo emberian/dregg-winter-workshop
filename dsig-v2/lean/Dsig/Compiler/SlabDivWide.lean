@@ -2,6 +2,7 @@
 import Dsig.Compiler.SlabDiv
 import Dsig.Tactics.StdAxioms
 import Std.Data.HashMap
+import Std.Data.HashSet
 
 /-!
 # `Dsig.Compiler.SlabDivWide`: a 128-bit word pair divided by a word
@@ -156,9 +157,38 @@ theorem wdivOk_holds {c : SlabCircuit} {q r hi lo d : Nat} (h : wdivOk c q r hi 
   rw [show q - 1 + 2 = q + 1 by omega] at e2
   simp only [List.map_cons, List.map_nil, wdivRun, e1, e2]
 
+/-- Exact membership in the flat rows. Shared by both division widths. The
+thunk lets schedules and orders with no division avoid building either set. -/
+structure RowLookup where
+  row : SlabAndRow → Bool
+  mul : SlabMul64Row → Bool
+
+deriving instance Hashable for SlabShiftOp, SlabLin, SlabAndRow, SlabMul64Row
+
+def lookup (c : SlabCircuit) : Thunk RowLookup :=
+  ⟨fun _ => ⟨c.andRows.contains, c.mulRows.contains⟩⟩
+
+private def indexed (c : SlabCircuit) : Thunk RowLookup :=
+  ⟨fun _ =>
+    let rs := Std.HashSet.ofList c.andRows
+    let ms := Std.HashSet.ofList c.mulRows
+    ⟨rs.contains, ms.contains⟩⟩
+
+@[csimp] theorem lookup_eq : lookup = indexed := by
+  funext c
+  unfold lookup indexed
+  congr 1
+  funext u
+  congr 1 <;> funext x <;> simp only [Std.HashSet.contains_ofList]
+
+def wideOk (ix : RowLookup) (q r hi lo d : Nat) : Bool :=
+  decide (1 ≤ q) && r == q + 1 && (rows hi lo d (q - 1)).all ix.row && ix.mul (mulRow d (q - 1))
+
+theorem wideOk_eq (c : SlabCircuit) : wideOk (lookup c).get = wdivOk c := rfl
+
 /-- The divisions of `c` that `wdivOk` accepts: quotient, remainder, dividend and divisor words. Found from the two rows
 that mask the dividend's halves, which name their division's first word. -/
-def divisions (c : SlabCircuit) : Array (Nat × Nat × Nat × Nat × Nat) := Id.run do
+def divisionsWith (c : SlabCircuit) (ix : Thunk RowLookup) : Array (Nat × Nat × Nat × Nat × Nat) := Id.run do
   let mut los : Std.HashMap Nat Nat := {}
   let mut his : Std.HashMap Nat Nat := {}
   for r in c.andRows do
@@ -173,11 +203,13 @@ def divisions (c : SlabCircuit) : Array (Nat × Nat × Nat × Nat × Nat) := Id.
     match m.lhs.terms, m.rhs.terms with
     | [(q, _)], [(d, _)] =>
       match his[q - 1]?, los[q - 1]? with
-      | some hi, some lo => if wdivOk c q (q + 1) hi lo d then out := out.push (q, q + 1, hi, lo, d)
+      | some hi, some lo => if wideOk ix.get q (q + 1) hi lo d then out := out.push (q, q + 1, hi, lo, d)
       | _, _ => pure ()
     | _, _ => pure ()
   return out
 
-#assert_std_axioms rows_sound wdivOk_holds
+def divisions (c : SlabCircuit) := divisionsWith c (lookup c)
+
+#assert_std_axioms rows_sound wdivOk_holds wideOk_eq lookup_eq
 
 end Dsig.Compiler.SlabDivWide

@@ -554,4 +554,316 @@ lemma side_aware_tie_trades:
     and "bought [(c, 1, False), (c, 1, True)] (side_fills c 1 [(c, 1, False), (c, 1, True)]) = 1"
   by (simp_all add: side_fills_def Let_def at_buy_def bought_def lessThan_Suc numeral_2_eq_2)
 
+section \<open>The residuals of both sides as one falling sequence (clear.rs \<open>clamp\<close>)\<close>
+
+text \<open>
+  The units left after the strict demand are taken first by the buyers at the price, in the order
+  of their slots, then by the sellers' buy-backs at the price, in the reverse order. \<open>resid p X k\<close>
+  is what is left before the k-th of these 2 B takings. The sequence only falls, stays within the
+  units of the book, and is at most 0 at the end if p is an equilibrium price. An order's
+  side-aware fill is its units above the price plus the drops of max(resid, 0) at its two places
+  (\<open>side_fill_telescoped\<close>).
+\<close>
+
+definition mbuy :: "nat \<Rightarrow> block \<Rightarrow> nat" where
+  "mbuy p b = (if fst b = p \<and> \<not> snd (snd b) then fst (snd b) else 0)"
+definition msell :: "nat \<Rightarrow> block \<Rightarrow> nat" where
+  "msell p b = (if fst b = p \<and> snd (snd b) then fst (snd b) else 0)"
+
+definition wdr :: "nat \<Rightarrow> block list \<Rightarrow> nat \<Rightarrow> nat" where
+  "wdr p X i = (if i < length X then mbuy p (X ! i) else msell p (X ! (2 * length X - 1 - i)))"
+
+definition resid :: "nat \<Rightarrow> block list \<Rightarrow> nat \<Rightarrow> int" where
+  "resid p X k = int (offered X) - int (strict X p) - (\<Sum>i\<leftarrow>[0..<k]. int (wdr p X i))"
+
+fun tstep :: "(block \<Rightarrow> nat) \<Rightarrow> nat \<Rightarrow> block list \<Rightarrow> nat list" where
+  "tstep g left [] = []"
+| "tstep g left (b # B) = min left (g b) # tstep g (left - g b) B"
+
+lemma buy_tstep: "buy_at_step p left B = tstep (mbuy p) left B"
+  by (induction B arbitrary: left) (auto simp add: mbuy_def)
+lemma sell_tstep: "sell_at_step p left B = tstep (msell p) left B"
+  by (induction B arbitrary: left) (auto simp add: msell_def)
+
+lemma tstep_telescoped:
+  "i < length B \<Longrightarrow> int (tstep g left B ! i)
+     = max (int left - int (\<Sum>b\<leftarrow>take i B. g b)) 0 - max (int left - int (\<Sum>b\<leftarrow>take (Suc i) B. g b)) 0"
+proof (induction B arbitrary: left i)
+  case Nil
+  then show ?case by simp
+next
+  case (Cons b B)
+  show ?case
+  proof (cases i)
+    case 0
+    then show ?thesis by (auto simp add: max_def)
+  next
+    case (Suc j)
+    then have j: "j < length B" using Cons.prems by simp
+    have m: "max (int (left - g b) - int a) 0 = max (int left - int (g b + a)) 0" for a
+      by (cases "g b \<le> left") auto
+    show ?thesis unfolding Suc using Cons.IH[OF j, of "left - g b"] by (simp add: m)
+  qed
+qed
+
+lemma wdr_buys: "k \<le> length X \<Longrightarrow> (\<Sum>i\<leftarrow>[0..<k]. int (wdr p X i)) = int (\<Sum>b\<leftarrow>take k X. mbuy p b)"
+  by (induction k) (simp_all add: wdr_def take_Suc_conv_app_nth)
+
+lemma wdr_sells:
+  "j \<le> length X \<Longrightarrow> (\<Sum>i\<leftarrow>[0..<length X + j]. int (wdr p X i)) = int (at_buy X p) + int (\<Sum>b\<leftarrow>take j (rev X). msell p b)"
+proof (induction j)
+  case 0
+  show ?case using wdr_buys[of "length X" X p] by (simp add: at_buy_def mbuy_def)
+next
+  case (Suc j)
+  have r: "rev X ! j = X ! (length X - Suc j)" using Suc.prems by (simp add: rev_nth)
+  have "2 * length X - 1 - (length X + j) = length X - Suc j" using Suc.prems by linarith
+  then have w: "wdr p X (length X + j) = msell p (rev X ! j)" by (simp add: wdr_def r)
+  have t: "take (Suc j) (rev X) = take j (rev X) @ [rev X ! j]" using Suc.prems by (simp add: take_Suc_conv_app_nth)
+  show ?case using Suc.IH Suc.prems unfolding t by (simp add: w)
+qed
+
+lemma wdr_all: "(\<Sum>i\<leftarrow>[0..<2 * length X]. int (wdr p X i)) = int (at_price X p)"
+proof -
+  have "(\<Sum>b\<leftarrow>rev X. msell p b) = at_sell (rev X) p" by (simp add: at_sell_def msell_def)
+  then show ?thesis using wdr_sells[of "length X" X p] by (simp add: mult_2 at_price_split)
+qed
+
+lemma resid_dec: "i \<le> j \<Longrightarrow> resid p X j \<le> resid p X i"
+proof (induction j)
+  case (Suc j)
+  show ?case
+  proof (cases "i = Suc j")
+    case False
+    then have "resid p X j \<le> resid p X i" using Suc by simp
+    then show ?thesis by (simp add: resid_def)
+  qed simp
+qed simp
+
+lemma strict_at_total: "strict X p + at_price X p \<le> units_total X"
+  by (induction X) (auto simp add: strict_def at_price_def units_total_def)
+
+lemma resid_bound:
+  assumes "strict X p \<le> offered X" "k \<le> 2 * length X"
+  shows "\<bar>resid p X k\<bar> \<le> int (units_total X)"
+proof -
+  have "resid p X (2 * length X) \<le> resid p X k" "resid p X k \<le> resid p X 0" using assms(2) by (simp_all add: resid_dec)
+  moreover have "resid p X (2 * length X) = int (offered X) - int (strict X p) - int (at_price X p)" by (simp only: resid_def wdr_all)
+  moreover have "resid p X 0 = int (offered X) - int (strict X p)" by (simp add: resid_def)
+  moreover note strict_at_total[of X p] supply_le_total[of X]
+  ultimately show ?thesis using assms(1) by linarith
+qed
+
+lemma resid_end: "equilibrium X p \<Longrightarrow> resid p X (2 * length X) \<le> 0"
+proof -
+  assume "equilibrium X p"
+  then have "offered X \<le> weak X p" by (simp add: equilibrium_iff_interval)
+  moreover have "weak X p = strict X p + at_price X p" by (rule weak_strict)
+  ultimately show ?thesis unfolding resid_def wdr_all by linarith
+qed
+
+theorem side_fill_telescoped:
+  assumes cl: "strict X p \<le> offered X" and i: "i < length X"
+  shows "int (side_fills p (offered X - strict X p) X ! i) = (if p < fst (X ! i) then int (fst (snd (X ! i))) else 0)
+     + ((max (resid p X i) 0 - max (resid p X (Suc i)) 0) + (max (resid p X (2 * length X - 1 - i)) 0 - max (resid p X (2 * length X - i)) 0))"
+proof -
+  let ?l = "offered X - strict X p" and ?j = "length X - Suc i"
+  have l: "int ?l = int (offered X) - int (strict X p)" using cl by simp
+  have j: "?j < length (rev X)" using i by simp
+  have b: "resid p X k = int ?l - int (\<Sum>b\<leftarrow>take k X. mbuy p b)" if "k \<le> length X" for k
+    unfolding resid_def wdr_buys[OF that] l ..
+  have s: "max (int (?l - at_buy X p) - int (\<Sum>b\<leftarrow>take k (rev X). msell p b)) 0 = max (resid p X (length X + k)) 0" if "k \<le> length X" for k
+    unfolding resid_def wdr_sells[OF that] l[symmetric] by (cases "at_buy X p \<le> ?l") auto
+  have e: "2 * length X - 1 - i = length X + ?j" "2 * length X - i = length X + Suc ?j" using i by linarith+
+  have "side_fills p ?l X ! i = (if p < fst (X ! i) then fst (snd (X ! i)) else 0) + tstep (mbuy p) ?l X ! i
+      + tstep (msell p) (?l - at_buy X p) (rev X) ! ?j"
+    using i by (simp add: side_fills_def Let_def buy_tstep[symmetric] sell_tstep[symmetric] rev_nth)
+  moreover have "int (tstep (mbuy p) ?l X ! i) = max (resid p X i) 0 - max (resid p X (Suc i)) 0"
+    unfolding tstep_telescoped[OF i] using b[of i] b[of "Suc i"] i by simp
+  moreover have "int (tstep (msell p) (?l - at_buy X p) (rev X) ! ?j) = max (resid p X (length X + ?j)) 0 - max (resid p X (length X + Suc ?j)) 0"
+    unfolding tstep_telescoped[OF j] using s[of ?j] s[of "Suc ?j"] i by simp
+  ultimately show ?thesis unfolding e by simp
+qed
+
+lemma (in falling) R_place:
+  assumes q: "q < s"
+  shows "R q = 0 \<or> (\<exists>k<m. R q = x k)"
+proof (cases "\<exists>j. e j = 1 \<and> j * s + q < m")
+  case True
+  then show ?thesis using R_marked[OF _ q] by blast
+next
+  case False
+  have "(if j * s + q < m then P (j * s + q) else 0) = 0" for j
+    using False e_01[of j] by (auto simp add: P_def place_div[OF q])
+  then show ?thesis unfolding R_def by simp
+qed
+
+section \<open>The width of the blocks, and what the search uses (lib.rs \<open>Clamp\<close>)\<close>
+
+text \<open>The width is the square root of the length, rounded up; at least 1.\<close>
+
+definition csz :: "nat \<Rightarrow> nat" where "csz m = (LEAST s. 0 < s \<and> m \<le> s * s)"
+definition cct :: "nat \<Rightarrow> nat" where "cct m = (m + csz m - 1) div csz m"
+definition ccmp :: "nat \<Rightarrow> nat" where "ccmp m = cct m + csz m - 1"
+definition cmul :: "nat \<Rightarrow> nat" where "cmul m = m + (cct m - 1) * csz m + (m - cct m)"
+
+lemma csz_pos: "0 < csz m" and csz_ge: "m \<le> csz m * csz m"
+proof -
+  have "0 < Suc m \<and> m \<le> Suc m * Suc m" by simp
+  from LeastI[where P = "\<lambda>s. 0 < s \<and> m \<le> s * s", OF this] show "0 < csz m" "m \<le> csz m * csz m" by (simp_all add: csz_def)
+qed
+
+lemma csz_eq: "0 < s \<Longrightarrow> m \<le> s * s \<Longrightarrow> (s - 1) * (s - 1) < m \<or> s = 1 \<Longrightarrow> csz m = s"
+  unfolding csz_def
+proof (rule Least_equality)
+  fix y assume a: "(s - 1) * (s - 1) < m \<or> s = 1" "0 < y \<and> m \<le> y * y"
+  show "s \<le> y"
+  proof (rule ccontr)
+    assume "\<not> s \<le> y"
+    then have "y \<le> s - 1" "s \<noteq> 1" using a(2) by auto
+    then have "y * y \<le> (s - 1) * (s - 1)" by (intro mult_le_mono) simp_all
+    then show False using a \<open>s \<noteq> 1\<close> by linarith
+  qed
+qed simp
+
+lemma csz_Suc:
+  shows "Suc m \<le> csz m * csz m \<Longrightarrow> csz (Suc m) = csz m" and "m = csz m * csz m \<Longrightarrow> csz (Suc m) = Suc (csz m)"
+proof -
+  let ?s = "csz m"
+  have l: "(?s - 1) * (?s - 1) < Suc m \<or> ?s = 1"
+  proof (rule ccontr)
+    assume "\<not> ((?s - 1) * (?s - 1) < Suc m \<or> ?s = 1)"
+    then have a: "0 < ?s - 1 \<and> m \<le> (?s - 1) * (?s - 1)" "0 < ?s" using csz_pos[of m] by linarith+
+    have "?s \<le> ?s - 1" unfolding csz_def[of m] by (rule Least_le) (use a(1) in \<open>simp add: csz_def\<close>)
+    then show False using a(2) by linarith
+  qed
+  show "csz (Suc m) = ?s" if "Suc m \<le> ?s * ?s" by (rule csz_eq[OF csz_pos that l])
+  show "csz (Suc m) = Suc ?s" if "m = ?s * ?s"
+    by (rule csz_eq) (use that in simp_all)
+qed
+
+lemma cct_le: "cct m \<le> m"
+proof (cases m)
+  case (Suc k)
+  have "k div csz m \<le> k" by simp
+  moreover have "(m + csz m - 1) = k + csz m" using Suc by simp
+  ultimately show ?thesis unfolding cct_def using csz_pos[of m] Suc by simp
+qed (use csz_pos[of 0] in \<open>simp add: cct_def\<close>)
+
+lemma clamp_step: "ccmp m \<le> ccmp (Suc m) \<and> cmul m \<le> cmul (Suc m)"
+proof -
+  let ?s = "csz m"
+  have p: "0 < ?s" by (rule csz_pos)
+  show ?thesis
+  proof (cases "Suc m \<le> ?s * ?s")
+    case True
+    note s = csz_Suc(1)[OF True]
+    have c: "cct (Suc m) = (Suc (m + ?s - 1)) div ?s" using p by (simp add: cct_def s)
+    have c': "cct m \<le> cct (Suc m)" "cct (Suc m) \<le> Suc (cct m)"
+      unfolding c unfolding cct_def by (simp add: div_le_mono) (simp add: div_Suc)
+    have "(cct m - 1) * ?s \<le> (cct (Suc m) - 1) * ?s" using c'(1) by (intro mult_le_mono1) simp
+    moreover have "m - cct m \<le> Suc m - cct (Suc m)" using c'(2) by linarith
+    ultimately show ?thesis using c'(1) unfolding ccmp_def cmul_def s by linarith
+  next
+    case False
+    then have m: "m = ?s * ?s" using csz_ge[of m] by simp
+    note s = csz_Suc(2)[OF m]
+    have a: "cct m = ?s"
+    proof -
+      have e: "m + ?s - 1 = ?s * ?s + (?s - 1)" using m p by linarith
+      have "(?s * ?s + (?s - 1)) div ?s = ?s + (?s - 1) div ?s" by (rule div_mult_self4) (use p in simp)
+      then show ?thesis unfolding cct_def e using p by simp
+    qed
+    have b: "cct (Suc m) = ?s"
+    proof -
+      have e: "Suc m + Suc ?s - 1 = Suc (Suc ?s * ?s)" using m by simp
+      show ?thesis unfolding cct_def s e by (rule div_nat_eqI) (use p in simp_all)
+    qed
+    have "(?s - 1) * ?s \<le> (?s - 1) * Suc ?s" by simp
+    then show ?thesis unfolding ccmp_def cmul_def a b s by linarith
+  qed
+qed
+
+lemma ccmp_mono: "m \<le> m' \<Longrightarrow> ccmp m \<le> ccmp m'" and cmul_mono: "m \<le> m' \<Longrightarrow> cmul m \<le> cmul m'"
+  using clamp_step by (blast intro: lift_Suc_mono_le)+
+
+text \<open>The products of the last stage: \<open>(k, False)\<close> is the next head's sign times the k-th residual,
+  \<open>(k, True)\<close> a place's sign times the k-th entry of the marked block.\<close>
+
+definition clst :: "nat \<Rightarrow> (nat \<times> bool) list" where
+  "clst m = concat (map (\<lambda>k. (if Suc (k div csz m) < cct m then [(k, False)] else [])
+     @ (if 0 < k mod csz m then [(k, True)] else [])) [0..<m])"
+
+lemma cct_iff: "j < cct m \<longleftrightarrow> j * csz m < m"
+proof -
+  have "j < cct m \<longleftrightarrow> Suc j \<le> (m + csz m - 1) div csz m" by (simp add: cct_def Suc_le_eq)
+  also have "\<dots> \<longleftrightarrow> Suc j * csz m \<le> m + csz m - 1" using csz_pos[of m] by (simp add: less_eq_div_iff_mult_less_eq)
+  also have "\<dots> \<longleftrightarrow> j * csz m < m" using csz_pos[of m] by auto
+  finally show ?thesis .
+qed
+
+lemma clst_in: "(k, b) \<in> set (clst m) \<longleftrightarrow> k < m \<and> (if b then 0 < k mod csz m else Suc (k div csz m) < cct m)"
+  by (auto simp add: clst_def)
+
+lemma clst_dist: "distinct (clst m)"
+proof -
+  have "distinct (concat (map (\<lambda>k. (if Suc (k div csz m) < cct m then [(k, False)] else [])
+     @ (if 0 < k mod csz m then [(k, True)] else [])) xs))" if "distinct xs" for xs
+    using that by (induction xs) auto
+  then show ?thesis by (simp add: clst_def)
+qed
+
+lemma clst_len: "length (clst m) = (cct m - 1) * csz m + (m - cct m)"
+proof -
+  let ?s = "csz m" and ?c = "cct m"
+  have p: "0 < ?s" by (rule csz_pos)
+  have e: "set (clst m) = (\<lambda>k. (k, False)) ` {..<(?c - 1) * ?s} \<union> (\<lambda>k. (k, True)) ` ({..<m} - (\<lambda>j. j * ?s) ` {..<?c})"
+    (is "_ = ?A \<union> ?B")
+  proof -
+    have "(k, b) \<in> set (clst m) \<longleftrightarrow> (k, b) \<in> ?A \<union> ?B" for k b
+    proof (cases b)
+      case False
+      have "Suc (k div ?s) < ?c \<longleftrightarrow> k div ?s < ?c - 1" by linarith
+      also have "\<dots> \<longleftrightarrow> k < (?c - 1) * ?s" using p by (rule div_less_iff_less_mult)
+      finally have a: "Suc (k div ?s) < ?c \<longleftrightarrow> k < (?c - 1) * ?s" .
+      have "k < m" if "k < (?c - 1) * ?s"
+      proof -
+        have "0 < ?c" using that by (cases ?c) simp_all
+        then have "(?c - 1) * ?s < m" using cct_iff[of "?c - 1" m] by simp
+        then show ?thesis using that by linarith
+      qed
+      then show ?thesis unfolding clst_in using False a by auto
+    next
+      case True
+      have "0 < k mod ?s \<longleftrightarrow> k \<notin> (\<lambda>j. j * ?s) ` {..<?c}" if k: "k < m"
+      proof
+        show "0 < k mod ?s \<Longrightarrow> k \<notin> (\<lambda>j. j * ?s) ` {..<?c}" by auto
+        assume n: "k \<notin> (\<lambda>j. j * ?s) ` {..<?c}"
+        show "0 < k mod ?s"
+        proof (rule ccontr)
+          assume "\<not> 0 < k mod ?s"
+          then have "k = k div ?s * ?s" by (metis add_0_right div_mult_mod_eq gr0I)
+          moreover from this have "k div ?s < ?c" using k cct_iff[of "k div ?s" m] by simp
+          ultimately show False using n by blast
+        qed
+      qed
+      then show ?thesis unfolding clst_in using True by auto
+    qed
+    note m = this
+    show ?thesis
+    proof (rule Set.set_eqI)
+      fix y :: "nat \<times> bool"
+      show "y \<in> set (clst m) \<longleftrightarrow> y \<in> ?A \<union> ?B" using m[of "fst y" "snd y"] by (simp only: prod.collapse)
+    qed
+  qed
+  have i: "inj_on (\<lambda>j. j * ?s) {..<?c}" by (rule inj_onI) (use p in simp)
+  have sb: "(\<lambda>j. j * ?s) ` {..<?c} \<subseteq> {..<m}" by (auto simp add: cct_iff)
+  have "length (clst m) = card (?A \<union> ?B)" unfolding e[symmetric] by (rule distinct_card[OF clst_dist, symmetric])
+  also have "\<dots> = card ?A + card ?B" by (rule card_Un_disjoint) auto
+  also have "card ?A = (?c - 1) * ?s" by (subst card_image) (auto intro: inj_onI)
+  also have "card ?B = m - ?c"
+    by (subst card_image) (auto intro: inj_onI simp add: card_Diff_subset[OF _ sb] card_image[OF i])
+  finally show ?thesis .
+qed
+
 end

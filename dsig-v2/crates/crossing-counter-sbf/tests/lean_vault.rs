@@ -23,6 +23,8 @@ mod claims;
 mod crank;
 #[path = "lean_vault/crossing.rs"]
 mod crossing;
+#[path = "lean_vault/decider.rs"]
+mod decider;
 #[path = "lean_vault/guests.rs"]
 mod guests;
 #[path = "lean_vault/invoke.rs"]

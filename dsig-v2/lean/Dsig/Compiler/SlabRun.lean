@@ -1314,6 +1314,12 @@ theorem Circuit.run_eq (c : Circuit) (fn : Fns) (hfn : FnOk c fn) (inputs : List
 arrays made once (`Circuit.ix`: `ix_step`, the same steps) and checks each step as it resolves
 it, in one tail-recursive pass (`Ix.check`); `runOk_of_fast` says it implies `runOk`. -/
 
+def narrowOk (ix : SlabDivWide.RowLookup) (q r n d : Nat) : Bool :=
+  let st := (SlabDiv.divW n d).run { nextWord := q - 2 }
+  decide (2 ≤ q) && st.1 == (q, r) && st.2.rowsRev.all ix.row && st.2.mulRowsRev.all ix.mul
+
+theorem narrowOk_eq (c : SlabCircuit) : narrowOk (SlabDivWide.lookup c).get = divOk c := rfl
+
 /-- A circuit's rows, blocks, call blocks and multiplication rows as arrays. -/
 structure Circuit.Ix where
   c : Circuit
@@ -1321,6 +1327,7 @@ structure Circuit.Ix where
   blocks : Array (UniformRowBlock × Array SlabAndRow)
   calls : Array (CallBlock × Array Family)
   muls : Array SlabMul64Row
+  divRows : Thunk SlabDivWide.RowLookup
 
 def Circuit.ix (c : Circuit) : Circuit.Ix where
   c := c
@@ -1328,6 +1335,7 @@ def Circuit.ix (c : Circuit) : Circuit.Ix where
   blocks := (c.base.blocks.map fun b => (b, b.templateAndRows.toArray)).toArray
   calls := (c.calls.map fun b => (b, b.families.toArray)).toArray
   muls := c.base.mulRows.toArray
+  divRows := SlabDivWide.lookup c.base
 
 def Circuit.Ix.blockRow (x : Circuit.Ix) (k i j : Nat) : Option SlabAndRow :=
   match x.blocks[k]? with
@@ -1352,8 +1360,8 @@ def Circuit.Ix.step (x : Circuit.Ix) (fn : Fns) : Def → Option Step
     match x.muls[idx]? with
     | some r => (mulOut r).map fun p => .mul p.1 p.2 r
     | none => none
-  | .div q r n d => if divOk x.c.base q r n d then some (.call divRun [n, d] [q, r]) else none
-  | .wdiv q r hi lo d => if SlabDivWide.wdivOk x.c.base q r hi lo d then some (.call SlabDivWide.wdivRun [hi, lo, d] [q, r]) else none
+  | .div q r n d => if narrowOk x.divRows.get q r n d then some (.call divRun [n, d] [q, r]) else none
+  | .wdiv q r hi lo d => if SlabDivWide.wideOk x.divRows.get q r hi lo d then some (.call SlabDivWide.wdivRun [hi, lo, d] [q, r]) else none
   | .mcarry dst m idx midx =>
     match x.rows[idx]?, x.rows[midx]? with
     | some rc, some rm => some (mcarryStep dst m rc rm)
@@ -1469,22 +1477,49 @@ def Circuit.instances (c : Circuit) : Array (Nat × Nat × Nat × List Nat × Li
     k := k + 1
   return out
 
-/-- The divisions of `c` (`SlabDiv.divW`) `divOk` accepts: quotient, remainder, dividend and divisor
-words, found from each multiplication row whose operands are bare words and the row before it that
-masks the dividend. -/
-def Circuit.divisions (c : Circuit) : Array (Nat × Nat × Nat × Nat) := Id.run do
+/-- The bare dividends with this mask and output, in row order. -/
+private def dividends (rs : List SlabAndRow) : SlabLin × SlabLin → List Nat :=
+  fun key => rs.filterMap fun r => if (r.b, r.c) = key then bareWord? r.a else none
+
+-- Prepending from the right preserves duplicates without copying long buckets.
+private def bucket (r : SlabAndRow) (m : Std.HashMap (SlabLin × SlabLin) (List Nat)) :=
+  match bareWord? r.a with
+  | none => m
+  | some n => m.insert (r.b, r.c) (n :: m[(r.b, r.c)]?.getD [])
+
+-- Return the table itself. A curried lookup lets the compiler eta-expand
+-- the producer and re-run the fold for every product.
+private def dividendIndex (rs : List SlabAndRow) := rs.foldr bucket {}
+
+private theorem dividends_eq (rs : List SlabAndRow) (key : SlabLin × SlabLin) :
+    dividends rs key = (dividendIndex rs)[key]?.getD [] := by
+  unfold dividends dividendIndex
+  induction rs with
+  | nil => simp
+  | cons r rs ih =>
+    simp only [List.filterMap_cons, List.foldr_cons, bucket]
+    cases h : bareWord? r.a <;> by_cases e : (r.b, r.c) = key <;>
+      simp [e, ih, Std.HashMap.getElem?_insert]
+
+/-- Each bare product probes only its matching mask rows. -/
+private def Circuit.divisionsWith (c : Circuit) (ix : Thunk SlabDivWide.RowLookup) :
+    Array (Nat × Nat × Nat × Nat) := Id.run do
+  if c.base.mulRows.isEmpty then return #[]
+  let index := dividendIndex c.base.andRows
   let mut out := #[]
   for m in c.base.mulRows do
     match bareWord? m.lhs, bareWord? m.rhs with
     | some q, some d =>
       if 2 ≤ q then
-        for r in c.base.andRows do
-          if r.b == (SlabDiv.topMask (q - 2)).not && r.c == SlabLin.word (q - 1) then
-            match bareWord? r.a with
-            | some n => if divOk c.base q (q + 1) n d then out := out.push (q, q + 1, n, d)
-            | none => pure ()
+        let key := ((SlabDiv.topMask (q - 2)).not, SlabLin.word (q - 1))
+        for n in index[key]?.getD [] do
+          if narrowOk ix.get q (q + 1) n d then out := out.push (q, q + 1, n, d)
     | _, _ => pure ()
   return out
+
+def Circuit.divisions (c : Circuit) := c.divisionsWith (SlabDivWide.lookup c.base)
+
+#assert_std_axioms dividends_eq narrowOk_eq
 
 /-- An order of definitions from the words `inputs`, found by a work list: each row, call instance,
 multiplication row, division and table read waits on its distinct unknown words, and each word lists who reads
@@ -1507,8 +1542,9 @@ def Circuit.schedule (c : Circuit) (inputs : List Nat) : List Def := Id.run do
     bk := bk + 1
   let insts := c.instances
   let muls := c.base.mulRows.toArray
-  let divs := c.divisions
-  let wides := SlabDivWide.divisions c.base
+  let ix := SlabDivWide.lookup c.base
+  let divs := c.divisionsWith ix
+  let wides := SlabDivWide.divisionsWith c.base ix
   let nR := rows.size
   let nI := insts.size
   let nM := muls.size
@@ -1677,6 +1713,16 @@ private def runDemo : Circuit := ⟨{ numWords := 4, pubIoWords := [], andRows :
 private def divDemo : Circuit :=
   ⟨SlabM.build (do let _ ← allocPubWord; let _ ← allocPubWord; let _ ← SlabDiv.divW 0 1; pure ()),
     []⟩
+
+-- Two eligible products with the same mask and two dividends. Both the
+-- product order and the mask-row order matter to the scheduler's queue.
+#guard Id.run do
+  let a := (SlabDiv.divW 0 1).run { nextWord := 3 }
+  let b := (SlabDiv.divW 2 1).run { nextWord := 3 }
+  let c : Circuit :=
+    ⟨{ numWords := 11, pubIoWords := [], andRows := a.2.rowsRev ++ b.2.rowsRev,
+       mulRows := a.2.mulRowsRev ++ b.2.mulRowsRev }, []⟩
+  return c.divisions == #[(5,6,0,1), (5,6,2,1), (5,6,0,1), (5,6,2,1)]
 
 private def divDemoRun (n d : BitVec 64) : Nat → BitVec 64 :=
   divDemo.run (fun _ => none) (divDemo.schedule [0, 1])

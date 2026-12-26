@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // The WebAssembly module (`wallet-wasm`), which holds the keys while the wallet is open. It imports nothing.
+import { RecordCursor } from "./record-history.ts";
 import { type Reply, concat, encode } from "./wire.ts";
 
 type Exports = {
@@ -20,6 +21,7 @@ export type Review = { title: string; effects: Effect[]; shown: string; refused:
 export class Core {
   readonly #x: Exports;
   #broken = false;
+  readonly #records = new RecordCursor();
   private constructor(x: Exports) { this.#x = x; }
 
   static async load(module: BufferSource): Promise<Core> {
@@ -60,6 +62,23 @@ export class Core {
 
   /** One of the module's calls (`wallet-wasm/src/lib.rs` `Call`): its name, or its name and what comes with it. */
   call<T>(request: string | Record<string, unknown>, blob: Uint8Array = new Uint8Array()): T {
+    // Public node snapshots can be sliced before encode walks their fields.
+    if (typeof request !== "string" && Object.keys(request).length === 1 && (request.holdingsWithScope || request.holdings)) {
+      const { of, ...args } = (request.holdingsWithScope ?? request.holdings) as { of: Record<string, unknown> };
+      for (const reset of [false, true]) {
+        const part = this.#records.prepare(of, reset);
+        if (!part) break;
+        const result = this.#call<[string, [unknown[], string]] | null>({ syncRecords: { ...args, of: part.of, ...part.sync } }, blob);
+        if (result) {
+          part.accept(result[0]);
+          return (request.holdings ? result[1][0] : result[1]) as T;
+        }
+      }
+    }
+    return this.#call(request, blob);
+  }
+
+  #call<T>(request: string | Record<string, unknown>, blob: Uint8Array): T {
     // After a trap the module's memory means nothing.
     if (this.#broken) throw new Error("The wallet stopped. Reload it.");
     const text = new TextEncoder().encode(JSON.stringify(encode(request)));

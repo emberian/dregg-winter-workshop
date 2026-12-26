@@ -276,50 +276,117 @@ proof (rule ends_Opn)
     unfolding e ends_def okres_def by simp
 qed
 
+lemma ends_clamp:
+  assumes aa: "\<forall>x. zr (aa x)" and st: "\<forall>x. zr (st x)" and su: "\<forall>x. zr (su x)" and sel: "\<forall>x. zr (sel x)"
+    and k: "\<And>x i q c h. (\<And>o1. o1 < B \<Longrightarrow> zr (x o1)) \<Longrightarrow> ends adv Q (lrun adv K (k x) i q c h)"
+  shows "ends adv Q (lrun adv K (sclamp B sel aa st su k) i q c h)"
+proof -
+  let ?m = "2 * B" and ?s = "csz (2 * B)" and ?c = "cct (2 * B)"
+  have s: "0 < ?s" by (rule csz_pos)
+  show ?thesis unfolding sclamp_def
+  proof (rule ends_prods)
+    show "zr (fst x) \<and> zr (snd x)" if "x \<in> set (map (\<lambda>o1. (aa o1, sel o1)) [0..<B])" for x using that aa sel by auto
+    fix Ss :: "'f poly list" and vs :: "'f list" and i q c h
+    assume S: "length Ss = length (map (\<lambda>o1. (aa o1, sel o1)) [0..<B])" "\<forall>R\<in>set Ss. zr R"
+    have w: "zr (wrow B aa Ss j)" if "j < ?m" for j
+      unfolding wrow_def using S aa that by (auto intro!: zr_diff)
+    have x: "zr (rrow B aa st su Ss j)" if "j \<le> ?m" for j
+      unfolding rrow_def by (intro zr_diff zr_sum w) (use st su that in auto)
+    show "ends adv Q (lrun adv K (sgts (bd B) (map (\<lambda>j. rrow B aa st su Ss (j * ?s)) [0..<?c]) (\<lambda>us.
+        sprods (map (\<lambda>i. (erow ?m us (i div ?s), rrow B aa st su Ss i)) [0..<?m]) [] (\<lambda>pk _.
+        sgts (bd B) (map (brow ?m pk) [1..<?s]) (\<lambda>vs.
+        sprods (map (cfac ?m (rrow B aa st su Ss) us pk vs) (clst ?m)) [] (\<lambda>ts _. k (frow B st pk ts)))))) i q c h)"
+    proof (rule ends_gts)
+      show "\<forall>y\<in>set (map (\<lambda>j. rrow B aa st su Ss (j * ?s)) [0..<?c]). zr y" by (auto intro!: x simp add: cct_iff)
+      fix Us :: "'f poly list" and i q c h
+      assume U: "length Us = length (map (\<lambda>j. rrow B aa st su Ss (j * ?s)) [0..<?c])" "\<forall>R\<in>set Us. zr R"
+      have u: "zr (Us ! j)" if "j < ?c" for j using U that by simp
+      have bl: "j div ?s < ?c" if "j < ?m" for j
+        unfolding cct_iff by (rule le_less_trans[OF div_times_less_eq_dividend that])
+      show "ends adv Q (lrun adv K (sprods (map (\<lambda>i. (erow ?m Us (i div ?s), rrow B aa st su Ss i)) [0..<?m]) [] (\<lambda>pk _.
+          sgts (bd B) (map (brow ?m pk) [1..<?s]) (\<lambda>vs.
+          sprods (map (cfac ?m (rrow B aa st su Ss) Us pk vs) (clst ?m)) [] (\<lambda>ts _. k (frow B st pk ts))))) i q c h)"
+      proof (rule ends_prods)
+        show "zr (fst y) \<and> zr (snd y)" if "y \<in> set (map (\<lambda>i. (erow ?m Us (i div ?s), rrow B aa st su Ss i)) [0..<?m])" for y
+          using that by (auto simp add: erow_def intro!: x u zr_diff bl)
+        fix Ps :: "'f poly list" and vs :: "'f list" and i q c h
+        assume P: "length Ps = length (map (\<lambda>i. (erow ?m Us (i div ?s), rrow B aa st su Ss i)) [0..<?m])" "\<forall>R\<in>set Ps. zr R"
+        have p: "zr (Ps ! j)" if "j < ?m" for j using P that by simp
+        show "ends adv Q (lrun adv K (sgts (bd B) (map (brow ?m Ps) [1..<?s]) (\<lambda>vs.
+            sprods (map (cfac ?m (rrow B aa st su Ss) Us Ps vs) (clst ?m)) [] (\<lambda>ts _. k (frow B st Ps ts)))) i q c h)"
+        proof (rule ends_gts)
+          show "\<forall>y\<in>set (map (brow ?m Ps) [1..<?s]). zr y" by (auto simp add: brow_def intro!: zr_sum p)
+          fix Vs :: "'f poly list" and i q c h
+          assume V: "length Vs = length (map (brow ?m Ps) [1..<?s])" "\<forall>R\<in>set Vs. zr R"
+          have v: "zr (Vs ! (l mod ?s - 1))" if "0 < l mod ?s" for l
+          proof -
+            have "l mod ?s < ?s" using s by simp
+            then have "l mod ?s - 1 < length Vs" using V(1) that by simp
+            then show ?thesis using V(2) nth_mem by blast
+          qed
+          show "ends adv Q (lrun adv K (sprods (map (cfac ?m (rrow B aa st su Ss) Us Ps Vs) (clst ?m)) [] (\<lambda>ts _. k (frow B st Ps ts))) i q c h)"
+          proof (rule ends_prods)
+            fix y assume "y \<in> set (map (cfac ?m (rrow B aa st su Ss) Us Ps Vs) (clst ?m))"
+            then obtain l b where lb: "(l, b) \<in> set (clst ?m)" "y = cfac ?m (rrow B aa st su Ss) Us Ps Vs (l, b)" by auto
+            have l: "l < ?m" "if b then 0 < l mod ?s else Suc (l div ?s) < ?c" using lb(1) unfolding clst_in by simp_all
+            show "zr (fst y) \<and> zr (snd y)"
+            proof (cases b)
+              case True
+              then show ?thesis using v[of l] p[OF l(1)] l(2) unfolding lb(2) by (simp only: cfac_def fst_conv snd_conv if_True simp_thms)
+            next
+              case False
+              then show ?thesis using u[of "Suc (l div ?s)"] x[of l] l unfolding lb(2) by (simp only: cfac_def fst_conv snd_conv if_False less_imp_le simp_thms)
+            qed
+          next
+            fix Ts :: "'f poly list" and vs :: "'f list" and i q c h
+            assume T: "length Ts = length (map (cfac ?m (rrow B aa st su Ss) Us Ps Vs) (clst ?m))" "\<forall>R\<in>set Ts. zr R"
+            have t: "zr (lkp (clst ?m) Ts kb)" if "kb \<in> set (clst ?m)" for kb
+            proof -
+              have "map fst (zip (clst ?m) Ts) = clst ?m" using T(1) by simp
+              then have "kb \<in> dom (map_of (zip (clst ?m) Ts))" using that by (metis dom_map_of_conv_image_fst list.set_map)
+              then obtain R where R: "map_of (zip (clst ?m) Ts) kb = Some R" by blast
+              then have "R \<in> set Ts" by (meson map_of_SomeD set_zip_rightD)
+              then show ?thesis using T(2) R by (simp add: lkp_def)
+            qed
+            have M: "zr (mrow ?m Ps Ts l)" for l
+              unfolding mrow_def by (auto intro!: zr_add t p simp add: clst_in)
+            show "ends adv Q (lrun adv K (k (frow B st Ps Ts)) i q c h)"
+              by (rule k) (unfold frow_def, intro zr_add zr_diff M, use st in blast)
+          qed simp
+        qed
+      qed simp
+    qed
+  qed simp
+qed
+
 lemma ends_fill:
   assumes aa: "\<forall>x. zr (aa x)" and st: "\<forall>x. zr (st x)" and su: "\<forall>x. zr (su x)"
   shows "ends adv (okres p0 zv B) (lrun adv K (sfill zv B pl p0 aa st su) i q c h)"
-proof -
-  have tn: "zr (turnf B aa st su x)" for x unfolding turnf_def by (intro zr_sum zr_diff) (use assms in blast)+
-  have nz: "zr (Rs ! x)" if "length Rs = length (map g [0..<B])" "\<forall>R\<in>set Rs. zr R" "x < B" for Rs :: "'f poly list" and g :: "nat \<Rightarrow> 'g" and x
-    using that by simp
-  show ?thesis
+  unfolding sfill_def
+proof (rule ends_clamp[OF aa st su])
+  show "\<forall>x. zr (pl (PS x))" using pl by blast
+  fix x :: "nat \<Rightarrow> 'f poly" and i q c h
+  assume x: "\<And>o1. o1 < B \<Longrightarrow> zr (x o1)"
+  show "ends adv (okres p0 zv B) (lrun adv K (if \<not> bit then sfin zv B pl p0 x else scoins nc (\<lambda>co. rnds nc (\<lambda>cs.
+      sprods (arg B st aa x) (map2 up cs co) (\<lambda>tm cv. Opn (map (\<lambda>l. up 0 (acc B (wts cv l) x su tm)) [0..<nl]) (\<lambda>_. sfin zv B pl p0 x))))) i q c h)"
   proof (cases bit)
     case False
-    show ?thesis unfolding sfill_def if_P[OF False]
-    proof (rule ends_prods)
-      show "zr (fst x) \<and> zr (snd x)" if "x \<in> set (map (\<lambda>o1. (aa o1, turnf B aa st su o1)) [0..<B])" for x using that aa tn by auto
-    qed (simp, rule ends_fin, rule nz)
+    show ?thesis unfolding if_P[OF False] by (rule ends_fin[OF x])
   next
     case True
     then have nn: "\<not> \<not> bit" by blast
-    show ?thesis unfolding sfill_def if_not_P[OF nn]
-    proof (rule ends_gts)
-      show "\<forall>x\<in>set (map (turnf B aa st su) [0..<B]). zr x" using tn by simp
-      fix Ts :: "'f poly list" and i q c h
-      assume T: "length Ts = length (map (turnf B aa st su) [0..<B])" "\<forall>R\<in>set Ts. zr R"
-      show "ends adv (okres p0 zv B) (lrun adv K (scoins nc (\<lambda>co. rnds nc (\<lambda>cs. sprods (map (\<lambda>o1. (aa o1, Ts ! o1)) [0..<B]) (map2 up cs co) (\<lambda>tk cv.
-          sprods (arg B st aa tk) [] (\<lambda>tm _. Opn [up 0 (acc B (wts cv) st su aa tk tm)] (\<lambda>_. sfin zv B pl p0 (\<lambda>o1. st o1 + tk ! o1))))))) i q c h)"
-        unfolding lrun_scoins lrun_rnds
-      proof (rule ends_bind, rule ends_prods)
-        show "zr (fst x) \<and> zr (snd x)" if "x \<in> set (map (\<lambda>o1. (aa o1, Ts ! o1)) [0..<B])" for x using that aa nz[OF T] by auto
-        show "degree F \<le> f" if "F \<in> set (map2 up cs (map (\<lambda>x. K (CO x)) [c..<c + nc]))" for F cs
-          by (rule up_degs[OF _ that]) (use K in \<open>simp add: wfK_def\<close>)
-        fix Rs :: "'f poly list" and vs :: "'f list" and i q c h
-        assume R: "length Rs = length (map (\<lambda>o1. (aa o1, Ts ! o1)) [0..<B])" "\<forall>R\<in>set Rs. zr R"
-        note rz = nz[OF R]
-        show "ends adv (okres p0 zv B) (lrun adv K (sprods (arg B st aa Rs) [] (\<lambda>tm _. Opn [up 0 (acc B (wts vs) st su aa Rs tm)] (\<lambda>_. sfin zv B pl p0 (\<lambda>o1. st o1 + Rs ! o1)))) i q c h)"
-        proof (rule ends_prods)
-          show "zr (fst x) \<and> zr (snd x)" if "x \<in> set (arg B st aa Rs)" for x
-            using that aa st rz unfolding arg_def by (auto intro!: zr_diff zr_add)
-          fix Ms :: "'f poly list" and ws :: "'f list" and i q c h
-          assume M: "length Ms = length (arg B st aa Rs)" "\<forall>R\<in>set Ms. zr R"
-          have "zr (acc B (wts vs) st su aa Rs Ms)"
-            unfolding acc_def by (intro zr_add zr_smult zr_sum zr_diff) (use st su rz nz[OF M[unfolded arg_def]] in auto)
-          then show "ends adv (okres p0 zv B) (lrun adv K (Opn [up 0 (acc B (wts vs) st su aa Rs Ms)] (\<lambda>_. sfin zv B pl p0 (\<lambda>o1. st o1 + Rs ! o1))) i q c h)"
-            by (intro ends_Opn ends_fin zr_add) (use up_deg st rz in auto)
-        qed simp
-      qed
+    show ?thesis unfolding if_not_P[OF nn] lrun_scoins lrun_rnds
+    proof (rule ends_bind, rule ends_prods)
+      show "zr (fst y) \<and> zr (snd y)" if "y \<in> set (arg B st aa x)" for y
+        using that aa st x unfolding arg_def by (auto intro!: zr_diff)
+      show "degree F \<le> f" if "F \<in> set (map2 up cs (map (\<lambda>x. K (CO x)) [c..<c + nc]))" for F cs
+        by (rule up_degs[OF _ that]) (use K in \<open>simp add: wfK_def\<close>)
+      fix Ms :: "'f poly list" and vs :: "'f list" and i q c h
+      assume M: "length Ms = length (arg B st aa x)" "\<forall>R\<in>set Ms. zr R"
+      have "zr (acc B w x su Ms)" for w
+        unfolding acc_def by (intro zr_add zr_smult zr_sum zr_diff) (use su x M in \<open>auto simp add: arg_def\<close>)
+      then show "ends adv (okres p0 zv B) (lrun adv K (Opn (map (\<lambda>l. up 0 (acc B (wts vs l) x su Ms)) [0..<nl]) (\<lambda>_. sfin zv B pl p0 x)) i q c h)"
+        by (intro ends_Opn ends_fin x) (auto intro!: up_deg)
     qed
   qed
 qed

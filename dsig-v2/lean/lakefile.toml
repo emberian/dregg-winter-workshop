@@ -131,3 +131,8 @@ supportInterpreter = true
 [[lean_lib]]
 name = "AuditProbe"
 globs = ["AuditProbe.+"]
+
+# Generate the upgrade reader's division templates from the checked slab rows.
+[[lean_exe]]
+name = "slab-upgrade-source"
+root = "SlabUpgradeSource"

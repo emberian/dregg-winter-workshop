@@ -59,22 +59,11 @@ private def packAdmission (b : ByteArray) : ByteArray := Id.run do
   if start < b.size then out := header (header out (b.size - start)) 0 ++ b.extract start b.size
   return out
 
--- Build the chosen circuit only after mode dispatch. A closed circuit value would
--- otherwise initialize both production circuits even for a tiny clearing or split.
-@[noinline] private def emitBank {α : Type} (name out : String)
-    (body : Dsig.Compiler.SlabDsl.WVec 4 → Dsig.Compiler.SlabDsl.SlabM α)
-    (base blocks : Nat) : IO UInt32 :=
-  emit name out (Dsig.Compiler.SlabHashBank.withBank 4 body base blocks)
-
-open PanZk.Zkvm.BlindCombinatorialClearing
-open PanZk.Pool
-
 def main (args : List String) : IO UInt32 := do
   match args with
-  | ["root-admission", out] =>
-    emitBank "root order admission" out RootFlowAdmission.relationBodyM RootFlowAdmission.admitBankBase RootFlowAdmission.admitBankBlocks
+  | ["root-admission", out] => emit "root order admission" out PanZk.Pool.RootFlowAdmission.circuit
   | ["flow-dealer", out] =>
-    emitBank "flow dealer" out Dealer.relationBodyM Dealer.dealerBankBase Dealer.dealerBankBlocks
+    emit "flow dealer" out PanZk.Zkvm.BlindCombinatorialClearing.Dealer.circuit
   | ["combinatorial", n, k, circuit, order] =>
     let some n := n.toNat? | throw (IO.userError "expected an order count")
     let some k := k.toNat? | throw (IO.userError "expected a good count")

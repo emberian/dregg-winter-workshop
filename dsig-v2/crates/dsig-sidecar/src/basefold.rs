@@ -1583,10 +1583,6 @@ fn open_with<S: Scalar>(
     };
     S::absorb_slice(t, b"cbf/mask_claim", &[mask_claim]);
     let beta = S::sample_transcript(t);
-    // CBF2 recovers the mask by division. Never emit a proof the reader must reject.
-    if beta.is_zero() {
-        return Err(BaseFoldError::FoldConsistency);
-    }
 
     // Masked folded polynomial `g = Fold_r(f_0) + beta * R`.
     match &mut tables {
@@ -1691,7 +1687,7 @@ fn open_with<S: Scalar>(
     }
     let final_poly = match tables {
         Folded::Host(mut g, w) => {
-            if shifted_round == Some(steps.len()) && g.len() >= 2 {
+            if shifted_round == Some(steps.len()) {
                 g[0] += w[1];
                 g[1] -= w[0];
             }
@@ -2144,8 +2140,7 @@ mod tests {
             // masks or of that round's fibers, are not what was committed. Clear coefficients that
             // are not the last codeword's, though they meet the claim, fail the last check.
             let later = params.round_steps().len();
-            // The claim-preserving change to the final polynomial needs two coefficients.
-            for j in 0..later + usize::from(params.final_len() >= 2) {
+            for j in 0..=later {
                 let mut tp = Transcript::new(b"test-cbf");
                 let shifted = open_with(&state, Weights::Dense(&weights), claim, &mut tp, Some(j)).unwrap();
                 let mut tv_bad = Transcript::new(b"test-cbf");
