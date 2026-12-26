@@ -75,29 +75,18 @@ export function Ledger(p: { chain: Chain; session: Session; at: string; embedded
         <Plate
           label="Settled Batches"
           value={`#${latestBatch()}`}
-          sub={chain.state()?.slot ? `L1 slot ${count(BigInt(chain.state()!.slot))}` : "Live root transition"}
-        />
-        <Plate
-          label="L1 Verifier Footprint"
-          value="~22 sBPF ops"
-          sub="vault_node.so + trampoline.so"
-        />
-        <Plate
-          label="Root Frame Arity"
-          value="5 × 32-byte roots"
-          sub="(pre, post, inputs, exits, qax)"
+          sub={chain.state()?.slot ? `slot ${count(BigInt(chain.state()!.slot))} of the ledger` : undefined}
         />
       </Plates>
 
-      <Panel
-        title="Flip a byte of a framed specimen"
-        note="An 80-byte frame laid out as the head of a proof is. Flip one bit and its verifier says which check refuses the frame, and at which byte. It is not a proof of a batch: those are checked on the batch's own page."
-        side={<Badge kind="browser">Checked in this browser</Badge>}
-      >
-        <ByteFlipperVerifier initialKind="mosaic_gbf2" />
-      </Panel>
-
       <Show when={lens() === "verify"}>
+        <Panel
+          title="Flip a byte of a framed specimen"
+          note="An 80-byte frame laid out as the head of a proof is. Flip one bit and its verifier says which check refuses the frame, and at which byte. It is not a proof of a batch: those are checked on the batch's own page."
+          side={<Badge kind="browser">Checked in this browser</Badge>}
+        >
+          <ByteFlipperVerifier initialKind="mosaic_gbf2" />
+        </Panel>
         <Panel title="Root Public Input Frame & Mechanized Soundness" side={<Badge kind="browser">Verify / Math</Badge>}>
           <div class="theorem-chips">
             <TheoremChip name="SolanaSquaredBook.ClosedSound" path="panzk/lean/PanZk/Zkvm/SolanaSquaredBook/ClosedSound.lean" />
