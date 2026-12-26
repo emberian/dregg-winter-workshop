@@ -137,7 +137,7 @@ function InvoicePreview(p: { bill: NamedCrosschainInvoice }) {
         ? `Approve exactly ${decimal(p.bill.plan.wei, 6)} USDC for this escrow and send 0 ETH.`
         : `Send ${decimal(p.bill.plan.wei, 18)} ETH.`}</p>
       <Facts of={[["To", <Copy text={p.bill.transaction.to} what="escrow address" />], ["From", <Copy text={p.bill.transaction.from} what="maker address" />]]} />
-      <pre style={{ "white-space": "pre-wrap", "overflow-wrap": "anywhere" }}>{p.bill.transaction.data}</pre>
+      <pre>{p.bill.transaction.data}</pre>
       <div class="actions"><CopyButton text={p.bill.transaction.data} name="Copy calldata" />
         <CopyButton text={hex(p.bill.invoice)} name="Copy vault invoice" /></div>
     </details>

@@ -6,7 +6,7 @@
 import { keccak_256 } from "@noble/hashes/sha3.js";
 import { agentTerms, checkProtocolActions } from "./protocol-actions.mjs";
 import { createServer } from "node:http";
-import { readFileSync, existsSync, mkdirSync } from "node:fs";
+import { readFileSync, readdirSync, existsSync, mkdirSync } from "node:fs";
 import { extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -58,7 +58,7 @@ const word = n => n.toString(16).padStart(2, "0").repeat(32);
 function fixture() {
   return {
     "/network": { name: "Shell fixture", rpc: "http://127.0.0.1", anchor: "00".repeat(156), chain: "00".repeat(50),
-      bridge: word(1), instance: word(2), vault: word(3), oneTime: true, notes: false, markets: true, contracts: true },
+      bridge: word(1), instance: word(2), vault: word(3), oneTime: true, notes: false, markets: true, contracts: true, agents: true, solana: "00".repeat(50) },
     "/status": { certified_seq: null, vault: null }, "/relays": { relays: 2 },
     "/state": { batches: "0", slot: "0", commitment: word(1), of: null, pool: null, window: [], contracts: [], agents: [], cells: [] },
     "/evm": { accounts: [], admittedCircuits: [] },
@@ -132,11 +132,11 @@ async function clearingChecks() {
     await page.getByText("Originally posted", { exact: true }).waitFor();
     check("margin links its covered market", (await text(page, "main")).includes("Weather") && await fit());
     await go("markets/blind-combinatorial", "RootBook");
-    await fill({ owner_hex: word(8), lots: "1 0" });
-    await button("Review order").click();
-    await page.getByText(/Enter 8 numbers/).waitFor();
-    check("invalid tier vector cannot send", sent.length === 0 && !await button("Send order").count());
-    await fill({ lots: "1 0 0 0 0 0 0 0" });
+    const tier = page.getByRole("textbox", { name: "Tier 1 lots", exact: true });
+    await tier.fill("1.5");
+    await page.getByText(/needs whole lots/).waitFor();
+    check("invalid tier vector cannot send", sent.length === 0 && await button("Review order").isDisabled() && !await button("Send order").count());
+    await tier.fill("1");
     const order = await dispatch("order");
     check("RootBook submits quoted amounts and distinct salts", order.path === "/market" && order.body.act === "root_book_order" &&
       order.body.cash_amount === 80 && order.body.good_amounts[0] === 0 && order.body.cash_salt_hex.length === 48 &&
@@ -146,8 +146,9 @@ async function clearingChecks() {
     check("clear uses the bounded search", clear.body.act === "root_book_clear" && clear.body.search_budget === 4096);
     await go("markets/dark-ladder", "DarkLadder");
     const sign = async (act, index = 0) => {
-      const panel = page.locator("section.panel").filter({has: page.getByRole("heading", { name: index ? "Sweep lots" : "Reversible liquidity ladder" })});
-      if (!await panel.locator("details").evaluate(d => d.open)) await panel.locator("summary").click();
+      const panel = page.locator("section.panel").filter({has: page.getByRole("heading", { name: index ? "Sweep lots" : "Shielded Price Ladder" })});
+      const approval = panel.locator("details").filter({ hasText: "Review and submit with an external signer" });
+      if (!await approval.evaluate(d => d.open)) await approval.locator("summary").click();
       await panel.getByLabel(/Signer public key/).fill(word(2));
       await panel.getByLabel(/Owner account address/).fill(word(255));
       await panel.getByText("Enter signatures for this request").click();
@@ -413,6 +414,9 @@ try {
     await app.context().close();
   }
 
+  // The page's policy refuses a style attribute, and a view that no check opens reports none. A static `style` ends up in the markup of a compiled template.
+  const styled = readdirSync(join(DIST, "assets")).filter(f => f.endsWith(".js") && /<[a-z][\w-]*(?:\s[^<>`]*)?\sstyle=/.test(readFileSync(join(DIST, "assets", f), "utf8")));
+  check("no built template has a style attribute", /style-src 'self'[;"]/.test(index) && !styled.length, styled.join(" "));
   check("no console error and no page error", errors.length === 0, errors.slice(0, 6).join(" | "));
 } finally {
   await browser.close();
