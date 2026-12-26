@@ -430,6 +430,45 @@ theorem open_resolve_is_still {M : Market} {os : List UnimodularOrder} {c : Walr
   have none : c.venueSets = 0 := by have := valid.facilityOk; rw [alone] at this; exact this
   exact no_venue_no_cross valid alone (fun k hk => by rw [left k hk, none]; rfl) a
 
+/-- `noVenue` with a batch every hundred slots. -/
+def hundreds : Market := { noVenue with closes := fun b => 100 * (b + 1), deadline := fun b => 100 * (b + 2) }
+
+/-- An order for no lots, in the batch after. -/
+def idle : Deposit := ⟨1, [(20, 0)], ⟨.singleGood 0, true, 3, 0⟩, 9⟩
+
+/-- **A step that moves what a resolution would is not one.** The pair and its buyer wait for batch `0`, which has a certificate and the fills of both. In the same slot somebody pays in an order for no lots
+of batch `1`: a step of the market that leaves the port what the resolution leaves it, with everybody of batch `0` still waiting. So a step and its port alone say nothing of the batch, and what
+that step leaves is no fills of it. -/
+#tooth tooth_a_step_that_resolves_nobody : ∃ (s x : State) (m : List Entry) (os : List UnimodularOrder) (gs spare : Nat → Nat),
+    hundreds.closes 0 ≤ 100 ∧ 100 < hundreds.deadline 0 ∧ FillsAll hundreds 0 pairCert.prices s.entries m os pairCert.alloc gs ∧
+    CertValid hundreds.K os (fun _ => 0) hundreds.facility pairCert ∧
+    (∀ k < hundreds.K, spare k = pairCert.disposal k - pairCert.venueSets.toNat) ∧
+    OpenStep hundreds 100 s ⟨x.entries, fun a => s.port a + cross hundreds pairCert spare a⟩ ∧
+    (∃ e ∈ x.entries, e.waitsFor 0) ∧
+    ∀ os' zs gs', ¬ FillsAll hundreds 0 pairCert.prices s.entries x.entries os' zs gs' := by
+  let s : State := ⟨[.waiting pair, .waiting single], claims hundreds [.waiting pair, .waiting single]⟩
+  let g : Nat → Nat := fun k => if k = 1 then 1 else 0
+  have back : ∀ k, (g k : Int) ≤ pair.order.sold hundreds.K 1 k := fun k => by
+    by_cases h : k = 1
+    · subst h; decide
+    · simp only [g, h, ite_false]; exact sold_nonneg _ _ _ _
+  have fills : FillsAll hundreds 0 pairCert.prices s.entries [.filled pair 1 pairCert.prices g, .filled single 1 pairCert.prices fun _ => 0]
+      [pair.order.book, single.order.book] pairCert.alloc fun k => g k + (0 + 0) :=
+    .fill _ _ g rfl (by decide) back (.fill _ _ (fun _ => 0) rfl (by decide) (fun k => sold_nonneg _ _ _ k) .nil)
+  have valid : CertValid hundreds.K [pair.order.book, single.order.book] (fun _ => 0) hundreds.facility pairCert := by
+    refine ⟨by decide, by decide, by decide, rfl, ?_, by decide⟩
+    exact ⟨by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide, trivial⟩
+  let spare : Nat → Nat := fun k => pairCert.disposal k - pairCert.venueSets.toNat
+  have still : (fun a => s.port a + cross hundreds pairCert spare a) = fun a => s.port a + own idle a := funext fun a => by
+    rw [open_resolve_is_still valid rfl (fun _ _ => rfl) a]
+    simp [own, idle, amount]
+  have there : Entry.waiting pair ∈ s.entries ++ [Entry.waiting idle] := List.mem_cons_self
+  have waits : (Entry.waiting pair).waitsFor 0 := show pair.batch = 0 from rfl
+  refine ⟨s, ⟨s.entries ++ [.waiting idle], s.port⟩, _, _, _, spare, by decide, by decide, fills, valid, fun _ _ => rfl, ?_, ⟨_, there, waits⟩,
+    fun _ _ _ f => f.no_waiting _ there waits⟩
+  rw [still]
+  exact .payIn s idle (by decide) (by decide) (by decide)
+
 /-! ## Deposits that come and orders that leave asset by asset -/
 
 /-- The account while some deposits are half paid in and some filled orders half taken out: what there is of each is in `rest`. -/
@@ -605,6 +644,6 @@ theorem tooth_store_alone {M : Market} {accts : List Nat} {now : Nat} {s t : Sta
   simp only [moved, ite_true] at this; omega
 
 #assert_std_axioms stores_are_the_port stores_hold_the_claims OpenStep.step passed_over_for_more_alone never_more_than_most room_for_more resolved_waits_for_nobody two_stores_run
-  replacement_steps Entry.Open.cons tooth_unrecorded_replacement tooth_replacement_refund FillsAll.no_waiting tooth_store_alone a_cleared_batch_resolves open_resolve_is_still parts_are_backed bundle_enters_in_parts tooth_part_twice
+  replacement_steps Entry.Open.cons tooth_unrecorded_replacement tooth_replacement_refund FillsAll.no_waiting tooth_a_step_that_resolves_nobody tooth_store_alone a_cleared_batch_resolves open_resolve_is_still parts_are_backed bundle_enters_in_parts tooth_part_twice
 
 end PanZk.Zkvm.SolanaSquared.BasketMarket

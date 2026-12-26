@@ -655,6 +655,19 @@ theorem whoever_jumped_comes_back (s : Late) (le : s.has ≤ s.total) (hist : Li
   rw [show hist.length - t.has = 0 by omega, List.drop_zero] at r
   exact ⟨t, path, total, last, start.symm ▸ r⟩
 
+/-- A ledger whose batches differ in what they do. -/
+def summing : Ledger := ⟨Nat, Nat, 0, fun s b => s + b, id, fun _ => 1⟩
+
+/-- **To have counted every batch is not to have the state.** The node's count goes to the last batch by steps with certificates, which is all that `catches_total` says. Beside
+that count stand any state for all it says, the first one included. A replay from the first state ends in the ledger's alone. -/
+#tooth tooth_a_count_is_no_state : ∃ s t : Late, Catches true s t ∧ t.total = s.total ∧ t.has = s.total ∧
+    Replay (L := summing) [(7 : Nat)] s (0 : Nat) t (7 : Nat) ∧
+    ∀ y : Nat, y ≠ 7 → ¬ Replay (L := summing) [(7 : Nat)] s (0 : Nat) t y := by
+  let s : Late := ⟨1, 0, fun k => k = 0⟩
+  have step : Catch true s { s with has := s.has + 1 } := .follow s (Nat.zero_lt_one) rfl
+  refine ⟨s, _, .more step (.none _), rfl, rfl, .run (b := (7 : Nat)) step rfl rfl rfl (.done _ _), fun y other r => other ?_⟩
+  exact r.value rfl
+
 /-- **A node that went past the certificate of its next batch, and asks for none before those it has, stays where it is** whatever it is shown from then on. That was `solana-squared-node` until 2026-12-24. -/
 #tooth tooth_no_way_back : ∀ (s t : Late), Catches false s t → ¬ s.knows s.has → (∃ m, s.has < m ∧ s.knows m) → t.has = s.has := by
   intro s t l
@@ -691,6 +704,6 @@ theorem certified_from_the_last_down {Δ St : Type} (name : St → Δ) (before :
 
 end Certificates
 
-#assert_std_axioms parts_cover reached_good tooth_a_byte_of_nobodys Steps.through tooth_empty_part_refused Replay.value Catches.replay catches_total whoever_jumped_comes_back certified_from_the_last_down every_message_is_short within_the_limit whoever_is_away_comes_back a_whole_state_is_enough a_part_is_of_the_state one_history_one_state
+#assert_std_axioms tooth_a_count_is_no_state parts_cover reached_good tooth_a_byte_of_nobodys Steps.through tooth_empty_part_refused Replay.value Catches.replay catches_total whoever_jumped_comes_back certified_from_the_last_down every_message_is_short within_the_limit whoever_is_away_comes_back a_whole_state_is_enough a_part_is_of_the_state one_history_one_state
 
 end PanZk.Zkvm.BoundedMessages
