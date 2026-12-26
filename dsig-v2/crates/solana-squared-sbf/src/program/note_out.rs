@@ -14,7 +14,7 @@ use crate::bridge_vault::{V_ESCAPED, V_EXECUTION, V_EXITED, V_INBOX, V_LAST_BATC
 use crate::claim_run::{Reader, dg};
 use crate::keccak::SolKeccak256 as H;
 use crate::ledger_name;
-use crate::note_out::{CLOSE, ITEMS, MARK_SEED, NoteOut, OPEN, OUT, RUN_LEN, RUN_SEED, Refused, OneChunk};
+use crate::note_out::{CLOSE, ITEMS, MARK_SEED, NoteOut, OPEN, OPEN_LEG, OUT, RUN_LEN, RUN_SEED, Refused, OneChunk};
 use crate::wire::OP_FINALIZE_EPHEMERAL_CLOSE;
 
 fn refused(e: Refused) -> ProgramError {
@@ -35,7 +35,7 @@ fn save(run: &mut AccountView, r: &NoteOut) -> ProgramResult {
 
 /// Begin a run for a spend out of an account of the frozen vault's settled state ([`OPEN`]).
 #[inline(never)]
-fn open(id: &Address, a: &mut [AccountView], data: &[u8], right: bool) -> ProgramResult {
+fn open(id: &Address, a: &mut [AccountView], op: u8, data: &[u8]) -> ProgramResult {
     let [payer, vault, run, system] = a else { return Err(BAD) };
     let Some((salt, data)) = data.split_first_chunk::<8>() else { return Err(BAD) };
     if system.address() != &pinocchio_system::ID {
@@ -46,7 +46,11 @@ fn open(id: &Address, a: &mut [AccountView], data: &[u8], right: bool) -> Progra
     let key = |at: usize| <&[u8; 32]>::try_from(&v[at..at + 32]).expect("32 bytes");
     let mut r = Reader(data);
     let inst = ledger_name::instance(&H, at, key(V_EXECUTION), key(V_NAMESPACE), &mut r).map_err(|_| refused(Refused::Ledger))?;
-    let begin = if right { NoteOut::open_right } else { NoteOut::open };
+    let begin = match op {
+        crate::wind_out::rights::OPEN_NOTE => NoteOut::open_right,
+        OPEN_LEG => NoteOut::open_leg,
+        _ => NoteOut::open,
+    };
     let r = begin(&H, by, at, &v[V_STATE..V_LAST_BATCH], rd_u64(&v, V_INBOX), &inst, r.0).map_err(refused)?;
     create_pda_funded(id, payer, run, &[RUN_SEED, at, by, salt], RUN_LEN, RUN_LEN)?;
     save(run, &r)
@@ -133,8 +137,8 @@ fn close(id: &Address, a: &mut [AccountView]) -> ProgramResult {
 
 pub(super) fn process(id: &Address, a: &mut [AccountView], op: u8, data: &[u8]) -> ProgramResult {
     match op {
-        OPEN => open(id, a, data, false),
-        crate::wind_out::rights::OPEN_NOTE => open(id, a, data, true),
+        OPEN | OPEN_LEG => open(id, a, op, data),
+        crate::wind_out::rights::OPEN_NOTE => open(id, a, op, data),
         ITEMS => items(id, a, data),
         OUT if data.is_empty() => out(id, a),
         CLOSE if data.is_empty() => close(id, a),

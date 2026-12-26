@@ -29,7 +29,7 @@ use crate::checked;
 pub const SIZES: [usize; 2] = [4, 16];
 /// The orders that the L1 slab verifier circuit (`flow_settle_4.slbc`) settles at most.
 pub const L1_SIZE: usize = SIZES[0];
-const NOTE_TAG: &[u8] = b"DRGPN5\x01";
+pub(super) const NOTE_TAG: &[u8] = b"DRGPN5\x01";
 
 const L1_FLOW: &[u8] = include_bytes!("../../artifacts/private_defi/flow_settle_4.slbc");
 
@@ -262,7 +262,7 @@ impl Terms {
 }
 
 /// Reserve the entire unpruned tape before writing any private words.
-fn settlement_tape(public: &[u64], private: &[u64], size: usize) -> Tape {
+pub(super) fn settlement_tape(public: &[u64], private: &[u64], size: usize) -> Tape {
     // asksM, order fields, arithmetic and selects, five 13-state sponges, running sums.
     const SLOT: usize = 19 + 21 + 10 + 5 * 13 * 25 + 4;
     let mut t = Tape(Vec::with_capacity(public.len() + private.len() + 7 + size * SLOT + 1));
@@ -273,7 +273,7 @@ fn settlement_tape(public: &[u64], private: &[u64], size: usize) -> Tape {
 
 /// The words that Lean `FlowKeeperSettle.bodyM` allocates for `size` slots, appended to `t`.
 #[allow(clippy::too_many_arguments)]
-fn body_witness(
+pub(super) fn body_witness(
     venue_h: Hash,
     money_h: Hash,
     goods_h: Hash,

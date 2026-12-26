@@ -172,7 +172,7 @@ record! {
 
 impl PendingProof {
     fn check(&self, pins: &Pins, address: Hex<32>, escrow: [u8; 32], clear: &FlowClear) -> Result<(), String> {
-        use crate::engine::shielded_note::{nullifiers_commitment_of_shown, words};
+        use crate::engine::shielded_note::{nullifiers_commitment_of_shown, pending_growing, pending_leaf, words};
         if self.account.at() != address.0 {
             return Err("The clearing is for another account.".into());
         }
@@ -181,7 +181,7 @@ impl PendingProof {
         let root = account.commitment.ok_or("No certified shielded account commitment.")?;
         nullifiers_commitment_of_shown(&self.notes.0, &words(root.0.first_chunk().unwrap()))
             .ok_or("The node did not open the certified account.")?;
-        let mut buf = Vec::with_capacity(65 * self.entries.len());
+        let mut leaves = Vec::with_capacity(self.entries.len());
         let mut last = [0; 32];
         let mut found = false;
         for entry in &self.entries {
@@ -191,10 +191,9 @@ impl PendingProof {
             }
             last = entry.escrow_cm.0;
             found |= last == escrow && terms == *clear;
-            buf.extend_from_slice(&last);
-            buf.extend_from_slice(&terms.to_bytes());
+            leaves.push(pending_leaf(&last, &terms.to_bytes()));
         }
-        let growing = digest50(b"solana-squared.flow-pending/v1", &[&self.base.0, &buf]);
+        let growing = pending_growing(&self.base.0, &leaves);
         if !found || !self.notes.0.starts_with(&growing) {
             return Err("The certified account has no matching pending payout.".into());
         }

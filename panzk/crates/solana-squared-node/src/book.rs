@@ -6930,15 +6930,8 @@ mod tests {
         assert_eq!((x.reserve, t.state.cleared.as_ref().unwrap().fee), ([0, 85_147], 5_521));
 
         // Verify `flow_pending_base` authenticates `View::shown()[..50]`.
-        let mut pending_buf = Vec::new();
-        for (cm, c) in notes_after_clear.pending() {
-            pending_buf.extend_from_slice(cm);
-            pending_buf.extend_from_slice(&c.to_bytes());
-        }
-        let expected_growing = digest50_framed(
-            b"solana-squared.flow-pending/v1",
-            &[&notes_after_clear.flow_pending_base(), &pending_buf],
-        );
+        let leaves: Vec<_> = notes_after_clear.pending().iter().map(|(cm, c)| panzk_zkvm::solana_squared::shielded_note::pending_leaf(cm, &c.to_bytes())).collect();
+        let expected_growing = panzk_zkvm::solana_squared::shielded_note::pending_growing(&notes_after_clear.flow_pending_base(), &leaves);
         assert_eq!(&notes_after_clear.shown()[..50], &expected_growing[..]);
 
         // 4. DeskState::to_bytes / from_bytes preserves `pending` and `View::commitment()` across restart,

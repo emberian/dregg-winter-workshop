@@ -17,6 +17,9 @@
 //!
 //! This is more hashing than one transaction has units for, so it is a run, an account of [`RUN_LEN`] bytes: opened with the spend, the
 //! account's record and its key ([`NoteOut::open`]), then given the notes' state and one block after another ([`NoteOut::items`]).
+//!
+//! **An order that a batch cleared and nobody settled** leaves as well: the money that it is owed (Lean `PanZk.Zkvm.ShieldedFlowFrozenExit.a_pending_order_leaves_with_its_fill`). Its run begins with the
+//! escrow, what that cleared at and a proof by the owner's key ([`NoteOut::open_leg`]), reads the same state, and then the path to the escrow among those that wait. It leaves once, by two records of its own.
 
 use core::cmp::Ordering;
 
@@ -50,6 +53,23 @@ pub const ITEMS: u8 = 91;
 pub const OUT: u8 = 92;
 /// Close a run, for its payer. Accounts: the payer (signer), the run.
 pub const CLOSE: u8 = 93;
+/// Begin a run for an order that waits ([`NoteOut::open_leg`]). The data before `open_leg`'s and the accounts are [`OPEN`]'s.
+pub const OPEN_LEG: u8 = 95;
+
+/// Bytes of an order's way out before the key: whom it pays, how much, the escrow, and what that cleared at.
+pub const LEG: usize = 32 + 8 + 32 + CLEAR;
+/// What a batch cleared at (`FlowClear::to_bytes`): the tick, the price, the size, the two rations.
+pub const CLEAR: usize = 33;
+/// Levels of the tree of escrows that wait (`shielded_note::PENDING_DEPTH`).
+pub const WAIT_DEPTH: usize = 24;
+/// Bytes that show an escrow among them: what they are folded over, the leaf's place, the siblings.
+pub const WAITS: usize = 50 + 8 + 50 * WAIT_DEPTH;
+/// The digest that the verifier's program seals the circuit of a leg's way out under (Lean `PanZk.Pool.FrozenEscape.legKey`). The account's key names the verifier and the spends' circuit; this one is the
+/// vault's to know. The engine checks it against the circuit (`frozen_escape::leg_key`).
+pub const LEG_KEY_SBF: Key = [
+    0x3b, 0xa9, 0xa0, 0x8d, 0x96, 0xcd, 0x62, 0x5e, 0xd1, 0x97, 0xe4, 0xa0, 0xa1, 0xf7, 0x9b, 0x60, 0x0c, 0xec, 0xa9, 0xd7, 0x5d, 0xa1, 0xf9, 0x78,
+    0xe5, 0x75, 0x26, 0xc0, 0x87, 0xde, 0xc9, 0x33,
+];
 
 /// That a nullifier of an account left a frozen vault (Lean `shown`), at `[MARK_SEED, vault, the account, the nullifier]`. The record has no data but
 /// its name, and is made once: nothing is shown twice (Lean `no_note_leaves_twice`).
@@ -234,6 +254,12 @@ fn closed_as(h: &impl Blake3, r: &mut Reader<'_>, closed: &Key, b: &Block, root:
 
 // --- What a spend states ---
 
+/// The token of the account whose key is at the beginning of `b`: the first of the key's words.
+fn asset_of(b: &[u8]) -> Res<u64> {
+    let k = shape(Reader(b).take(KEY))?;
+    Ok(u64::from_le_bytes(k[150..158].try_into().expect("8 bytes")))
+}
+
 /// What an account's notes are scoped to: the ledger's instance and the account (the engine's `shielded_note::scope`).
 pub fn scope(inst: &Dg, account: &Dg) -> Key {
     short(&digest50_framed(b"solana-squared.shielded-scope/v1", &[bytes(inst), bytes(account)]))
@@ -242,6 +268,45 @@ pub fn scope(inst: &Dg, account: &Dg) -> Key {
 /// What a spend that has `to` paid `out` lamports is bound to (the engine's `exit_binding`, without a fee).
 pub fn binding(scope: &Key, to: &Key, out: u64) -> Key {
     short(&digest50_framed(b"solana-squared.shielded-exit/v1", &[scope, to, &out.to_le_bytes(), &[0; 8]]))
+}
+
+/// The root of the one statement of these public words, a circuit's first, that a receipt of the slab verifier is for.
+pub fn statement_root<const N: usize>(h: &impl Keccak256Oracle, words: &[u64; N]) -> Key {
+    let mut cells = [[0u8; 10]; N];
+    for (i, (c, w)) in cells.iter_mut().zip(words).enumerate() {
+        c[..2].copy_from_slice(&(i as u16).to_le_bytes());
+        c[2..].copy_from_slice(&w.to_le_bytes());
+    }
+    h.keccak256_slices(&[&1u16.to_le_bytes(), &h.keccak256_slices(&[&(N as u16).to_le_bytes(), cells.as_flattened()])])
+}
+
+/// What the proof of an item that leaves is bound to (the engine's `frozen_escape::binding`).
+pub fn escape_binding(scope: &Key, to: &Key, out: u64) -> Key {
+    short(&digest50_framed(b"solana-squared.frozen-escape/v1", &[scope, to, &out.to_le_bytes()]))
+}
+
+/// The public words of the money of an escrow (Lean `PanZk.Pool.FrozenEscape.legPublics`): the pool's address, lamports, the token, the clearing, the escrow, that it is the money, how much, and the binding.
+pub fn leg_words(pool: &Key, token: u64, clear: &[u8; CLEAR], escrow: &Key, out: u64, binding: &Key) -> [u64; 27] {
+    let mut w = [0u64; 27];
+    let key = |k: &Key, i: usize| u64::from_le_bytes(k[8 * i..8 * i + 8].try_into().expect("8 bytes"));
+    for i in 0..4 {
+        w[i] = key(pool, i);
+        w[13 + i] = u64::from_le_bytes(clear[1 + 8 * i..9 + 8 * i].try_into().expect("8 bytes"));
+        w[17 + i] = key(escrow, i);
+        w[23 + i] = key(binding, i);
+    }
+    (w[8], w[12], w[22]) = (token, clear[0].into(), out);
+    w
+}
+
+/// The id that the money of an escrow leaves by, and a second that is made with it, as a spend has two nullifiers.
+pub fn leg_ids(h: &impl Keccak256Oracle, escrow: &Key) -> [Key; 2] {
+    [h.keccak256_slices(&[b"SSQEPNDM", escrow]), h.keccak256_slices(&[b"SSQEPNDN", escrow])]
+}
+
+/// The leaf of an escrow that waits and what it cleared at (the engine's `shielded_note::pending_leaf`).
+fn waiting_leaf(escrow: &Key, clear: &[u8]) -> D50 {
+    digest50_framed(b"solana-squared.flow-waiting/v1", &[escrow, clear])
 }
 
 /// The root of the one statement that the slab verifier's receipt is for: of the public words of Lean `Pool5Spend.pool5SpendCircuit` (Lean
@@ -282,6 +347,9 @@ const STATE: u64 = 1;
 const BLOCKS: u64 = 2;
 /// Every block is read.
 const WHOLE: u64 = 3;
+/// Of an order that waits: the notes' state comes next, and then the path to its escrow.
+const WAITING: u64 = 4;
+const PATH: u64 = 5;
 
 pub const RUN_LEN: usize = 8 + 12 * 32 + 56 + 8 * 8;
 
@@ -348,6 +416,36 @@ impl NoteOut {
         let (to, out) = (key_at(&mut r)?, shape(r.u64())?);
         let (anchor, nfs) = (key_at(&mut r)?, [key_at(&mut r)?, key_at(&mut r)?]);
         let made = [key_at(&mut r)?, key_at(&mut r)?, key_at(&mut r)?];
+        let asset = asset_of(r.0)?;
+        let run = Self::begun(payer, vault, state, inbox, inst, to, out, r, right)?;
+        // Lean `Moves.note` asks that the two differ (since 816f89df9): the circuit forbids equal ones, and the vault does not lean on that alone.
+        if nfs[0] == nfs[1] {
+            return Err(Refused::Twice);
+        }
+        let scope = run.anchor;
+        let (port, statement) = if right {
+            let bind = right_binding(vault, &scope, &to, asset, out);
+            (asset, asset_statement(h, &anchor, &scope, &nfs, &made, bytes(&[asset, 0, 0, 0]), out, &bind))
+        } else {
+            (run.port, statement(h, &anchor, &scope, &nfs, &made, out, &binding(&scope, &to, out)))
+        };
+        Ok(NoteOut { statement, nfs, anchor, port, ..run })
+    }
+
+    /// Begin for an order that a batch cleared and nobody settled: the money that it is owed. Data: [`LEG`] bytes of it, then as [`Self::open`]'s after the spend.
+    pub fn open_leg(h: &impl Keccak256Oracle, payer: &Key, vault: &Key, state: &[u8], inbox: u64, inst: &Dg, data: &[u8]) -> Res<Self> {
+        let mut r = Reader(data);
+        let (to, out, escrow) = (key_at(&mut r)?, shape(r.u64())?, key_at(&mut r)?);
+        let clear: &[u8; CLEAR] = shape(r.take(CLEAR))?.try_into().expect("33 bytes");
+        let (token, pool) = (asset_of(r.0)?, r.0[100..132].try_into().expect("32 bytes"));
+        let run = Self::begun(payer, vault, state, inbox, inst, to, out, r, false)?;
+        let words = leg_words(pool, token, clear, &escrow, out, &escape_binding(&run.anchor, &to, out));
+        Ok(NoteOut { statement: statement_root(h, &words), nfs: leg_ids(h, &escrow), vk: LEG_KEY_SBF, open: waiting_leaf(&escrow, clear), phase: WAITING, ..run })
+    }
+
+    /// A run of the account whose key and record `r` has, with nothing said of what leaves it but whom that pays and how much. Its scope is where the root of a spend will be.
+    #[allow(clippy::too_many_arguments)]
+    fn begun(payer: &Key, vault: &Key, state: &[u8], inbox: u64, inst: &Dg, to: Key, out: u64, mut r: Reader<'_>, right: bool) -> Res<Self> {
         let k = shape(r.take(KEY))?;
         let [account, x, m, _, commitment, pt] = wind_out::account(state, inbox, &mut r).map_err(|e| match e {
             crate::claim_run::Refused::Shape => Refused::Shape,
@@ -355,10 +453,6 @@ impl NoteOut {
         })?;
         if !r.0.is_empty() {
             return Err(Refused::Shape);
-        }
-        // Lean `Moves.note` asks that the two differ (since 816f89df9): the circuit forbids equal ones, and the vault does not lean on that alone.
-        if nfs[0] == nfs[1] {
-            return Err(Refused::Twice);
         }
         if !matches!(m[0], 5 | 6) {
             return Err(Refused::Account);
@@ -379,14 +473,6 @@ impl NoteOut {
         if out == 0 || out >= LIMIT || port >= LIMIT || (!right && out > port) || (right && word(0) >> 63 != 1) {
             return Err(Refused::Amount);
         }
-        let scope = scope(inst, &account);
-        let (port, statement) = if right {
-            let asset = word(0);
-            let bind = right_binding(vault, &scope, &to, asset, out);
-            (asset, asset_statement(h, &anchor, &scope, &nfs, &made, bytes(&[asset, 0, 0, 0]), out, &bind))
-        } else {
-            (port, statement(h, &anchor, &scope, &nfs, &made, out, &binding(&scope, &to, out)))
-        };
         Ok(NoteOut {
             payer: *payer,
             vault: *vault,
@@ -394,9 +480,9 @@ impl NoteOut {
             to,
             verifier: way[..32].try_into().expect("32 bytes"),
             vk: way[32..64].try_into().expect("32 bytes"),
-            statement,
-            nfs,
-            anchor,
+            statement: [0; 32],
+            nfs: [[0; 32]; 2],
+            anchor: scope(inst, &account),
             commitment: *bytes(&commitment),
             closed: [0; 32],
             open: [0; 50],
@@ -419,8 +505,11 @@ impl NoteOut {
     /// What the run reads next, all of `data`: first the notes' state ([`Self::state`]), then the blocks, one after another ([`Self::block`]).
     pub fn items(&mut self, h: &impl Blake3, data: &[u8]) -> Res {
         let mut r = Reader(data);
-        if self.phase == STATE {
+        if matches!(self.phase, STATE | WAITING) {
             self.state(&mut r)?;
+        }
+        if self.phase == PATH && !r.0.is_empty() {
+            return self.path(&mut r);
         }
         while !r.0.is_empty() {
             self.block(h, &mut r)?;
@@ -453,12 +542,35 @@ impl NoteOut {
         if word(head, 0) != LEVELS as u64 || word(head, 1) != TREE as u64 || start > cur || cur >= LIMIT || word(open, 0) != cur {
             return Err(Refused::State);
         }
+        if self.phase == WAITING {
+            // The digest that the escrows are folded in is kept where a spend has its root and the map's.
+            self.anchor.copy_from_slice(&notes[..32]);
+            self.closed[..18].copy_from_slice(&notes[32..]);
+            self.phase = PATH;
+            return Ok(());
+        }
         if !anchors.chunks_exact(32).any(|a| a == self.anchor) {
             return Err(Refused::Anchor);
         }
         self.closed.copy_from_slice(closed);
         self.open.copy_from_slice(&open[8..58]);
         (self.start, self.cur, self.blocks, self.phase) = (start, cur, cover(LEVELS, start, cur, 0).0, BLOCKS);
+        Ok(())
+    }
+
+    /// That the escrow waits in the state, with this clearing: what those that wait are folded over, the leaf's place, and its siblings from the lowest.
+    fn path(&mut self, r: &mut Reader<'_>) -> Res {
+        let (base, at) = (shape(r.take(50))?, shape(r.u64())?);
+        let siblings = shape(r.take(50 * WAIT_DEPTH))?;
+        if !r.0.is_empty() || at >> WAIT_DEPTH != 0 {
+            return Err(Refused::Shape);
+        }
+        let root = siblings.as_chunks::<50>().0.iter().enumerate().fold(self.open, |x, (l, s)| if at >> l & 1 == 1 { hash_node(s, &x) } else { hash_node(&x, s) });
+        let growing = digest50_framed(b"solana-squared.flow-pending/v2", &[base, &root]);
+        if growing[..32] != self.anchor || growing[32..] != self.closed[..18] {
+            return Err(Refused::Block);
+        }
+        self.phase = WHOLE;
         Ok(())
     }
 

@@ -1070,6 +1070,10 @@ dreggference/web/public/*.wasm
 /panzk/crates/panzk-zkvm/artifacts/private_defi/flow_order_admit.slbc
 /panzk/crates/panzk-zkvm/artifacts/private_defi/flow_self_settle.kept
 /panzk/crates/panzk-zkvm/artifacts/private_defi/flow_self_settle.slbc
+/panzk/crates/panzk-zkvm/artifacts/private_defi/escape_leg.kept
+/panzk/crates/panzk-zkvm/artifacts/private_defi/escape_leg.slbc
+/panzk/crates/panzk-zkvm/artifacts/private_defi/escape_note.kept
+/panzk/crates/panzk-zkvm/artifacts/private_defi/escape_note.slbc
 /panzk/crates/panzk-zkvm/artifacts/private_defi/flow_settle_16.kept
 /panzk/crates/panzk-zkvm/artifacts/private_defi/flow_settle_16.slbc
 /panzk/crates/panzk-zkvm/artifacts/private_defi/flow_settle_4.kept
@@ -1329,6 +1333,7 @@ dreggference/web/public/*.wasm
 /dsig-v2/crates/crossing-counter-sbf/artifacts/vault_handlers.so
 /dsig-v2/crates/crossing-counter-sbf/artifacts/vault_parity.so
 /dsig-v2/crates/crossing-counter-sbf/artifacts/vault_note_out.so
+/dsig-v2/crates/crossing-counter-sbf/artifacts/escape_item.so
 /dsig-v2/crates/crossing-counter-sbf/artifacts/vault_node.so
 /dsig-v2/crates/crossing-counter-sbf/artifacts/vault_node.opcodes
 /dsig-v2/crates/crossing-counter-sbf/artifacts/stake.so

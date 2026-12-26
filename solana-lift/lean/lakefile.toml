@@ -124,6 +124,11 @@ root = "SolanaLiftDecider"
 name = "solana-lift-vault-handlers"
 root = "SolanaLiftVaultHandlers"
 
+# What leaves a frozen vault beside its verifier (SolanaLift.Shown.EscapeItem), the program whose receipts `escapeFrozen` pays: `solana-lift-escape-item OUT.so`.
+[[lean_exe]]
+name = "solana-lift-escape-item"
+root = "SolanaLiftEscapeItem"
+
 # Standalone check image used by the vault parity suite.
 [[lean_exe]]
 name = "solana-lift-vault-crank"

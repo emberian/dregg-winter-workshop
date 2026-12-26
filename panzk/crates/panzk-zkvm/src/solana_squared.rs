@@ -103,6 +103,7 @@ pub mod flow_curve;
 pub mod flow_handover;
 pub mod flow_keeper;
 pub mod flow_settle;
+pub mod frozen_escape;
 pub mod flow_share_proof;
 #[cfg(test)]
 mod refusals;

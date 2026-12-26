@@ -865,8 +865,7 @@ fn an_order_is_shown_and_then_left_for_the_prover() {
     // The pending list is committed inside the growing digest in a v3 account opening.
     use dsig_solana_wire::ledger_run::ZERO;
     let base = [13; 50];
-    let pending = [&ct.escrow_note_cm[..], &clear.to_bytes()].concat();
-    let growing = digest50(b"solana-squared.flow-pending/v1", &[&base, &pending]);
+    let growing = solana2_wallet::engine::shielded_note::pending_growing(&base, &[solana2_wallet::engine::shielded_note::pending_leaf(&ct.escrow_note_cm, &clear.to_bytes())]);
     let open = [0; 66 * (solana2_wallet::engine::shielded_note::LADDER_LEVELS as usize + 1)];
     let nullifiers = digest50(b"solana-squared.routed-nullifiers/v2", &[&[0; 32], &[0; 50], &[0; 50], &open, &[0; 32]]);
     let root = short(&digest50(b"solana-squared.shielded/v3", &[&growing, &[], &nullifiers]));

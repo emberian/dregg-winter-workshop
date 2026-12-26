@@ -130,8 +130,8 @@ def isRun (a : E) : Stm := .all [put bRun a, owned 1020 nrun, must 1021 (eq (w8 
 def ofPayer : Stm := .all [signer 1022 (acct 0), isRun (acct 1), same 1023 32 nrun (acct 0) (nk 0) aKey]
 
 /-- The notes' state, which is what the account's commitment is of: the digest of the notes' tree as it grows, the roots, and of the nullifiers the ladder, the two active epochs' digests, the open blocks and the root
-of the map. -/
-def state : Stm :=
+of the map. The digest of the tree is at `qI` after it, and the roots from there on up to `qJ`. -/
+def stateRead : Stm :=
   let a := at_ qI
   let r := at_ qJ
   let word_ (i : Nat) : E := w8 r (8 * i)
@@ -140,28 +140,42 @@ def state : Stm :=
     framed "solana-squared.routed-nullifiers/v2" [(r, 32), (r + 32, 50), (r + 82, 50), (r + 132, 594), (r + 726, 32)], copy 50 (lit qA50) (lit lanes),
     framed "solana-squared.shielded/v3" [(a, 50), (a + 52, at_ qK), (lit qA50, 50)], same 1031 32 (lit lanes) nrun 0 (nk 10),
     must 1031 (eq (word_ 0) (lit levels)), must 1031 (eq (word_ 1) (lit depth)), must 1031 (le (word_ 2) (word_ 3)), must 1031 (lt (word_ 3) limit), must 1031 (eq (w8 r 132) (word_ 3)),
-    -- The spend's root is among them.
-    put qU 0, put qL (a + 52), .unless (eq (at_ qL) r) <| .loop (.all [.unless (ne (keyDiff (at_ qL) nrun 0 (nk 9)) 0) <| put qU 1, put qL (at_ qL + 32)]) (ne (at_ qL) r), must 1032 (eq (at_ qU) 1),
     copy 32 nrun r (nk 11) 726, copy 50 nrun r nOpen 140, .st .b8 nrun (nw 3) (word_ 2), .st .b8 nrun (nw 4) (word_ 3),
     -- How many blocks there are before the epoch of the state: none of them is so far on.
-    put cBorn (word_ 2), put cH (word_ 3), put cLeft (.lit 0x8000000000000000), .call fCover, .st .b8 nrun (nw 5) (.lit 0x8000000000000000 - at_ cLeft), .st .b8 nrun (nw 7) 2]
+    put cBorn (word_ 2), put cH (word_ 3), put cLeft (.lit 0x8000000000000000), .call fCover, .st .b8 nrun (nw 5) (.lit 0x8000000000000000 - at_ cLeft)]
 where a_ := qI
+
+/-- The spend's root is among those of the state. -/
+def rooted : Stm :=
+  let r := at_ qJ
+  .all [
+    put qU 0, put qL (at_ qI + 52), .unless (eq (at_ qL) r) <| .loop (.all [.unless (ne (keyDiff (at_ qL) nrun 0 (nk 9)) 0) <| put qU 1, put qL (at_ qL + 32)]) (ne (at_ qL) r), must 1032 (eq (at_ qU) 1)]
+
+def state : Stm := .all [stateRead, rooted, .st .b8 nrun (nw 7) 2]
 
 /-- The value at `qRt` is inside a gap of the tree under the root at `nNext`: read are the gap's place and ends, and its path. -/
 def unspent : Stm := .all [
   gap, has 1040 (lit pathLen), put nPath (at_ gFrom), pass (lit pathLen), must 1041 (eq (.bin .rsh (at_ nGap) (lit depth)) 0), leaf50 (at_ nLo) (at_ nHi), over (at_ nGap) (at_ nPath), same 1042 50 (lit qX) (at_ nNext)]
 
-/-- One block: neither nullifier is in it. The closed blocks of the cover come first, each with the root of its tree and its path in the map, from the leaf up; the open one of the first level is last. -/
-def block : Stm := .all [
+/-- The root of the next block, at `nNext`. The closed blocks of the cover come first, each with the root of its tree and its path in the map, from the leaf up; the open one of the first level is last. -/
+def blockRoot : Stm := .all [
   must 1043 (eq (nd (nw 7)) 2),
   .ite (lt (nd (nw 6)) (nd (nw 5)))
     (.all [
       put cBorn (nd (nw 3)), put cH (nd (nw 4)), put cLeft (nd (nw 6)), .call fCover, must 1043 (eq (at_ cHit) 1), has 1044 51, put nNext (at_ gFrom), pass 50,
       value (at_ nNext), copy 32 (lit mVal) (lit bCv), place (at_ cL) (at_ cAt), entry (lit qPl) (lit mVal), put mI (w1 (at_ gFrom)), pass 1, has 1044 (.bin .lsh (at_ mI) 5),
       .unless (eq (at_ mI) 0) <| .loop (.all [put mI (at_ mI - 1), put mO (at_ gFrom), pass 32, .call fBranch]) (ne (at_ mI) 0), same 1045 32 (lit bCv) nrun 0 (nk 11)])
-    (.all [put nNext (nrun + lit nOpen), put cL 0, put cAt (nd (nw 4))]),
-  routed (nrun + lit (nk 7)) (at_ cL) (at_ cAt), unspent, routed (nrun + lit (nk 8)) (at_ cL) (at_ cAt), unspent,
+    (.all [put nNext (nrun + lit nOpen), put cL 0, put cAt (nd (nw 4))])]
+
+/-- The nullifier that is key `i` of the run is not in that block. -/
+def absent (i : Nat) : Stm := .all [routed (nrun + lit (nk i)) (at_ cL) (at_ cAt), unspent]
+
+/-- And the block is read. -/
+def blockRead : Stm := .all [
   .st .b8 nrun (nw 6) (nd (nw 6) + 1), .unless (le (nd (nw 6)) (nd (nw 5))) <| .st .b8 nrun (nw 7) 3]
+
+/-- One block: neither nullifier is in it. -/
+def block : Stm := .all [blockRoot, absent 7, absent 8, blockRead]
 
 /-- Data: a 0 and what the run reads next, or a 1 and where that begins in an account and how many bytes. Accounts: the run's payer (signer), the run, and that account. -/
 def items : Stm := .all [

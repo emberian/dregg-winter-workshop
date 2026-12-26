@@ -8,7 +8,7 @@
 use dreggference_wire::pool_spend::{QuadStep, quad_path_root};
 use dreggference_wire::pool5::{DrgPool5Note, POOL5_NOTE_PREIMAGE_LEN, POOL5_QUAD_DEPTH, SparsePool5Tree, pool5_nullifier, pool5_owner_root, pool5_pk_prf};
 use dsig_binfield::BinZkProfile;
-use dsig_field::keccak::{shake256_parts, turboshake256};
+use dsig_field::keccak::{hash_node, shake256_parts, turboshake256};
 use dsig_realcrypto::mlkem_diversified::{Address, CT_BYTES, Wallet, encapsulate};
 use zeroize::Zeroizing;
 
@@ -29,7 +29,7 @@ pub fn bytes(w: &Root) -> Hash {
     std::array::from_fn(|i| w[i / 8].to_le_bytes()[i % 8])
 }
 
-fn hash32(tag: &[u8], parts: &[&[u8]]) -> Hash {
+pub(super) fn hash32(tag: &[u8], parts: &[&[u8]]) -> Hash {
     digest50(tag, parts)[..32].try_into().expect("32 bytes")
 }
 
@@ -284,6 +284,43 @@ pub fn flow_self_settle_binding(scope: &Hash) -> Hash {
 /// What a flow-order ciphertext admission proof is bound to (`PanZk.Pool.FlowOrderAdmission`).
 pub fn flow_admit_binding(venue_id: &Hash, escrow_cm: &Hash, digest: &Hash, ciphertext_digest: &Hash) -> Hash {
     hash32(b"solana-squared.flow-admit/v1", &[venue_id, escrow_cm, digest, ciphertext_digest])
+}
+
+// --- The escrows that wait for their owners ---
+
+/// Levels of the tree of cleared escrows that nobody has settled: as many as the tree of notes has leaves for, since each becomes notes of it.
+pub const PENDING_DEPTH: usize = 2 * POOL5_QUAD_DEPTH;
+
+/// The leaf of an escrow and what its batch cleared at (`FlowClear::to_bytes`).
+pub fn pending_leaf(escrow: &Hash, clear: &[u8; 33]) -> Digest {
+    digest50(b"solana-squared.flow-waiting/v1", &[escrow, clear])
+}
+
+/// The level above `row`, whose missing places have `empty`.
+fn pending_above(row: &[Digest], empty: &Digest) -> Vec<Digest> {
+    row.chunks(2).map(|p| hash_node(&p[0], p.get(1).unwrap_or(empty))).collect()
+}
+
+/// The root over `leaves`, which are in the order of their escrows, and the siblings of the leaf `at`, from the lowest.
+fn pending_climb(leaves: &[Digest], at: usize) -> (Digest, Vec<Digest>) {
+    let (mut row, mut empty, mut path) = (leaves.to_vec(), [0; 50], Vec::with_capacity(PENDING_DEPTH));
+    for level in 0..PENDING_DEPTH {
+        path.push(row.get((at >> level) ^ 1).copied().unwrap_or(empty));
+        row = pending_above(&row, &empty);
+        empty = hash_node(&empty, &empty);
+    }
+    (row.first().copied().unwrap_or(empty), path)
+}
+
+/// The digest of the notes' tree as it grows ([`nullifiers_commitment_of_shown`]'s first 50 bytes): `base` where no escrow waits, and else that and the root of
+/// those that do. One escrow is shown of it by [`pending_path`], in as many hashes as the tree is deep.
+pub fn pending_growing(base: &Digest, leaves: &[Digest]) -> Digest {
+    if leaves.is_empty() { *base } else { digest50(b"solana-squared.flow-pending/v2", &[base, &pending_climb(leaves, 0).0]) }
+}
+
+/// The siblings of the leaf `at`, from the lowest.
+pub fn pending_path(leaves: &[Digest], at: usize) -> Option<Vec<Digest>> {
+    (at < leaves.len()).then(|| pending_climb(leaves, at).1)
 }
 
 /// Extract and authenticate the 50-byte `RoutedVerifier` commitment from a shielded account's

@@ -248,18 +248,19 @@ impl View {
 
     /// The digest of the notes' tree as it grows: how many notes, and the full nodes left of the next one.
     fn growing(&self) -> Digest {
-        let tree = self.flow_pending_base();
-        if self.pending.is_empty() {
-            return tree;
-        }
-        // Bind the sorted map inside the existing 50-byte growing digest.
-        // The v3 framing and the frozen vault's reader stay unchanged.
-        let mut buf = Vec::with_capacity(self.pending.len() * 65);
-        for (cm, clear) in &self.pending {
-            buf.extend_from_slice(cm);
-            buf.extend_from_slice(&clear.to_bytes());
-        }
-        digest50(b"solana-squared.flow-pending/v1", &[&tree, &buf])
+        super::shielded_note::pending_growing(&self.flow_pending_base(), &self.pending_leaves())
+    }
+
+    fn pending_leaves(&self) -> Vec<Digest> {
+        self.pending.iter().map(|(cm, clear)| super::shielded_note::pending_leaf(cm, &clear.to_bytes())).collect()
+    }
+
+    /// What shows a frozen vault that the escrow `cm` waits here, cleared at what is returned beside it: the base that the waiting escrows are folded over, the
+    /// leaf's place, and its siblings (Lean `SolanaLift.Shown.EscapeItem`).
+    pub fn pending_shown(&self, cm: &Hash) -> Option<(FlowClear, Vec<u8>)> {
+        let at = self.pending.keys().position(|k| k == cm)?;
+        let path = super::shielded_note::pending_path(&self.pending_leaves(), at)?;
+        Some((self.pending[cm], [&self.flow_pending_base()[..], &(at as u64).to_le_bytes(), path.as_flattened()].concat()))
     }
 
     pub fn commitment(&self) -> Root {
@@ -349,8 +350,8 @@ impl View {
 
     /// Record a cleared keeperless escrow awaiting owner self-settlement (Lean `Pending`, preserving `Nodup`).
     pub(super) fn add_pending(&mut self, cm: Hash, clear: FlowClear) -> Result<(), String> {
-        if cm == [0; 32] || self.pending.contains_key(&cm) {
-            return Err("zero or duplicate pending flow escrow commitment".into());
+        if cm == [0; 32] || self.pending.contains_key(&cm) || self.pending.len() >> super::shielded_note::PENDING_DEPTH != 0 {
+            return Err("a flow escrow of nothing, one that waits already, or one more than the account holds".into());
         }
         self.pending.insert(cm, clear);
         Ok(())
@@ -2385,6 +2386,24 @@ impl Shielded {
         Some(pool5_nullifier(&owned.key, &cm, self.find(&cm)?.into(), &self.scope()))
     }
 
+    /// The account with `cm` waiting, as a batch that cleared at `clear` leaves it.
+    #[cfg(test)]
+    pub(super) fn with_waiting(mut self, cm: Hash, clear: FlowClear) -> Self {
+        Arc::make_mut(&mut self.view).add_pending(cm, clear).unwrap();
+        self
+    }
+
+    /// What shows that the escrow `cm` waits in this state, and the state's own bytes before it: what an escape of its money reads (`super::frozen_escape`).
+    pub fn shown_pending(&self, cm: &Hash) -> Option<(FlowClear, Vec<Vec<u8>>)> {
+        self.view.pending_shown(cm).map(|(clear, path)| (clear, vec![self.view.shown(), path]))
+    }
+
+    /// Where a note of the account is in its tree, the path to it, and the root.
+    pub(super) fn placed_note(&self, cm: &Hash) -> Option<(u32, Vec<dreggference_wire::pool_spend::QuadStep>, Hash)> {
+        let at = self.find(cm)?;
+        self.tree.opening(at).map(|(path, root)| (at, path, root))
+    }
+
     /// The key as a frozen vault reads it: what its digest is of (`dsig_solana_wire::note_out::KEY`).
     pub fn key_shown(&self) -> Vec<u8> {
         self.key.parts([spend_circuit().digest50(), clear_circuit().digest50()]).concat()
@@ -2394,6 +2413,11 @@ impl Shielded {
     /// for each closed block of the cover of the account's epochs (the block's root, what shows it in the map of closed blocks, and an
     /// opening for each nullifier), then the two openings of the current epoch's block. `Err` when one of them was spent.
     pub fn shown_unspent(&self, nfs: &[Hash; 2]) -> Result<Vec<Vec<u8>>, String> {
+        self.shown_unspent_of(nfs)
+    }
+
+    /// [`Self::shown_unspent`] of as many nullifiers as whoever reads it asks for: a vault beside its verifier takes one note at a time (`super::frozen_escape`).
+    pub fn shown_unspent_of(&self, nfs: &[Hash]) -> Result<Vec<Vec<u8>>, String> {
         let v = &self.view.nullifiers;
         let (start, now) = (v.start(), v.epoch());
         // An archive opens a block it has not seen by making it.
@@ -2410,10 +2434,10 @@ impl Shielded {
         for (i, b) in cover(LADDER.levels, start, now).iter().enumerate() {
             let path = v.closed_path(b).ok_or("a closed block this part of the state does not reach")?;
             let depth = u8::try_from(path.len()).map_err(|_| "a map deeper than its keys")?;
-            let both = [opening(&asked[0].0.openings[i]), opening(&asked[1].0.openings[i])].concat();
-            items.push([&asked[0].0.roots[i][..], &[depth], path.as_flattened(), &both].concat());
+            let each = asked.iter().flat_map(|a| opening(&a.0.openings[i])).collect::<Vec<_>>();
+            items.push([&asked.first().ok_or("no nullifier")?.0.roots[i][..], &[depth], path.as_flattened(), &each].concat());
         }
-        items.push([opening(&asked[0].1), opening(&asked[1].1)].concat());
+        items.push(asked.iter().flat_map(|a| opening(&a.1)).collect());
         Ok(items)
     }
 
@@ -2612,10 +2636,50 @@ mod tests {
         // Pending escrows are folded over it, as a wallet folds them.
         let clear = FlowClear { tick: 63, price: 1000, size: 4096, k_buy: 256, k_sell: 256 };
         v.add_pending([3; 32], clear).unwrap();
-        let entry = [&[3u8; 32][..], &clear.to_bytes()[..]].concat();
-        assert_eq!(&v.shown()[..50], &digest50(b"solana-squared.flow-pending/v1", &[&v.flow_pending_base(), &entry])[..]);
+        let leaf = super::super::shielded_note::pending_leaf(&[3; 32], &clear.to_bytes());
+        assert_eq!(&v.shown()[..50], &super::super::shielded_note::pending_growing(&v.flow_pending_base(), &[leaf])[..]);
         let back = View::from_bytes(&v.to_bytes()).unwrap();
         assert_eq!((back.reserve, back.pending.len(), back.commitment()), (v.reserve, 1, v.commitment()));
+    }
+
+    /// Every waiting escrow has a path to the digest that the account's state begins with, by the hash of a node and the leaf's place alone; and no other clearing,
+    /// place or base has it. A state in which none waits is as it was.
+    #[test]
+    fn a_waiting_escrow_is_shown_by_a_path() {
+        use super::super::shielded_note::{PENDING_DEPTH, pending_leaf};
+        use dsig_field::keccak::hash_node;
+        let mut v = (*account().view).clone();
+        v.add([[7; 32], [8; 32]]).unwrap();
+        v.close();
+        assert_eq!(&v.shown()[..50], &v.flow_pending_base()[..]);
+        let over = |cm: &Hash, clear: &FlowClear, shown: &[u8]| {
+            let (at, path) = (u64::from_le_bytes(shown[50..58].try_into().unwrap()), shown[58..].as_chunks::<50>().0);
+            assert_eq!(path.len(), PENDING_DEPTH);
+            let root = path.iter().enumerate().fold(pending_leaf(cm, &clear.to_bytes()), |x, (l, s)| if at >> l & 1 == 1 { hash_node(s, &x) } else { hash_node(&x, s) });
+            digest50(b"solana-squared.flow-pending/v2", &[&shown[..50], &root])
+        };
+        let clear = |i: u64| FlowClear { tick: 63, price: 1000 + i, size: 4096, k_buy: 256, k_sell: i };
+        for n in 1..=9u8 {
+            // Not in the order of their commitments.
+            v.add_pending([n.wrapping_mul(83); 32], clear(n.into())).unwrap();
+            for (cm, c) in v.pending.clone() {
+                let (of, shown) = v.pending_shown(&cm).unwrap();
+                assert_eq!((of, &over(&cm, &c, &shown)[..]), (c, &v.shown()[..50]));
+                assert_ne!(over(&cm, &clear(99), &shown)[..], v.shown()[..50]);
+                for byte in [0, 50, 58, shown.len() - 1] {
+                    let mut other = shown.clone();
+                    other[byte] ^= 1;
+                    assert_ne!(over(&cm, &c, &other)[..], v.shown()[..50], "{n} {byte}");
+                }
+            }
+        }
+        assert!(v.pending_shown(&[1; 32]).is_none());
+        let back = View::from_bytes(&v.to_bytes()).unwrap();
+        assert_eq!(back.commitment(), v.commitment());
+        for cm in v.pending.keys().copied().collect::<Vec<_>>() {
+            v.take_pending(&cm).unwrap();
+        }
+        assert_eq!(&v.shown()[..50], &v.flow_pending_base()[..]);
     }
 
     /// Batches drawn at random against a pool that takes a fee, one after another. Whichever clearing is paid, the orders' notes, what the pool was given

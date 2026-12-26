@@ -1,17 +1,19 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.Zkvm.ShieldedFrozenExit
 import PanZk.Pool.FlowKeeperSettle
+import PanZk.Pool.FrozenEscape
 
 /-!
 # Orders of a flow curve, and a vault that is frozen
 
-Here every order is paid in the batch that clears it. The account has no deferred escrows.
 An order of a flow curve is a spend its owner proved: of a note of the account into an *escrow note*, whose tag names the order, and change. The leg
-that clears a batch (`Op::Flow`) spends the source notes and pays each escrow by two notes without a tag, in one step. The escrow's commitment is a
-word of that leg, and no note of the tree (`FlowPub.made`). So when a vault is frozen an order is in one of two states, and none is between them:
+that clears a batch (`Op::Flow`) spends the source notes. An order whose opening a keeper has is paid by two notes without a tag in that leg. One whose owner gave its opening to nobody
+is recorded beside what the batch cleared at (`Pending`), and in a later leg its owner proves the two notes. The escrow's commitment is no note of the tree (`FlowPub.made`).
+So when a vault is frozen an order is in one of three states, and `the_three_states_are_apart` says that it is in no two of them:
 
-* it was cleared in a settled batch: its source note is spent, and its two notes are in the tree;
-* it was not: nothing of it is in the settled state, and its source note is there as if there had been no order.
+* it was not cleared: nothing of it is in the settled state, and its source note is there as if there had been no order;
+* it was cleared and nobody settled it: its source note is spent, and its escrow waits in the state with its clearing. It leaves by its legs, each once (`a_pending_order_leaves_with_its_fill`);
+* it was cleared and settled, by a keeper or by its owner: its source note is spent, its escrow does not wait, and its two notes are in the tree.
 
 `Pool5Spend` takes no note with a tag, and it does not have to: no order leaves one behind.
 
@@ -632,6 +634,252 @@ up, for the same movement of the port. -/
   simp only [total_append, total, ite_true, Nat.add_zero] at x y
   have : n.amount.toNat ≠ 0 := fun h => pos (BitVec.eq_of_toNat_eq h)
   omega
+
+/-! ## Escrows that wait, at the freeze
+
+A vault takes an item once, under one id (`SolanaLift.Vault.Clean`): a note under its nullifier, and a leg of a waiting escrow under a digest of the escrow and of which leg it is. -/
+
+open PanZk.Pool.FlowSelfSettle (Pending)
+open PanZk.Pool.FrozenEscape (legCircuit legPublics leg_is_the_fill fillOf payeeOf legNote)
+open PanZk.Pool.PoolSpend (TraceCollision)
+
+/-- What the vault is asked to pay: a note by its nullifier, or the money that a waiting escrow is owed. -/
+inductive Item where
+  | note (nf : List Word)
+  | leg (escrow : List Word)
+  deriving DecidableEq
+
+/-- Of a frozen account: the items that left, and the lamports they were paid. -/
+structure Gone where
+  items : List Item
+  paid : Nat
+
+/-- The vault takes an item: it did not leave before, and there are lamports for it. The rest is what an accepted proof of the item says of the frozen state. -/
+def leaves (port : Nat) (G : Gone) (i : Item) (out : Nat) : Option Gone :=
+  if i ∉ G.items ∧ G.paid + out ≤ port then some ⟨i :: G.items, G.paid + out⟩ else none
+
+/-- The waiting escrows of the frozen state, each with the order that made it. Nobody but its owner knows it: this is what stands behind the state and is in no check. -/
+structure Waits where
+  order : Order
+  clear : Clear
+
+def Waits.entry (m : Market) (x : Waits) : List Word × Clear := (x.order.note m, x.clear)
+/-- The money that a waiting order is owed. -/
+def Waits.money (x : Waits) : Nat := (x.order.mint x.clear).1
+
+/-- The money of the waiting orders that did not leave. -/
+def owed (m : Market) (G : Gone) : List Waits → Nat
+  | [] => 0
+  | x :: l => (if Item.leg (x.order.note m) ∈ G.items then 0 else x.money) + owed m G l
+
+/-- The ledger behind what the vault keeps: the settled notes with those that left spent, the settled escrows, and what both are worth yet. -/
+structure Stands (Q : Asked) (d : Nat) (scope : List Word) (m : Market) (L₀ : Notes) (W : List Waits) (port : Nat) (G : Gone) (L : Notes) : Prop where
+  good : Good Q d scope L
+  made : L.made = L₀.made
+  anchors : L.anchors = L₀.anchors
+  spent : ∀ n, n ∈ L.spent ↔ Item.note n ∈ G.items ∨ n ∈ L₀.spent
+  worth : L.live lamports + owed m G W + G.paid ≤ port
+
+theorem owed_nothing_gone (m : Market) : ∀ W : List Waits, owed m ⟨[], 0⟩ W = (W.map Waits.money).sum
+  | [] => rfl
+  | x :: l => by simp [owed, owed_nothing_gone m l]
+
+/-- At the freeze: the port has what the unspent notes and the waiting orders are worth. -/
+theorem stands_at_the_freeze {Q : Asked} {m : Market} {L₀ : Notes} (g : Good Q d scope L₀) {W : List Waits} {port : Nat}
+    (covered : L₀.live lamports + (W.map Waits.money).sum ≤ port) : Stands Q d scope m L₀ W port ⟨[], 0⟩ L₀ :=
+  ⟨g, rfl, rfl, fun n => by simp, by rw [owed_nothing_gone]; simpa using covered⟩
+
+theorem owed_note (m : Market) (G : Gone) (nf : List Word) (p : Nat) : ∀ W : List Waits, owed m ⟨.note nf :: G.items, p⟩ W = owed m G W
+  | [] => rfl
+  | x :: l => by simp [owed, owed_note m G nf p l]
+
+theorem owed_leg_other (m : Market) (G : Gone) (cm : List Word) (p : Nat) : ∀ W : List Waits, cm ∉ W.map (fun x => x.order.note m) →
+    owed m ⟨.leg cm :: G.items, p⟩ W = owed m G W
+  | [], _ => rfl
+  | x :: l, h => by
+    simp only [List.map_cons, List.mem_cons, not_or] at h
+    have e : ¬ x.order.note m = cm := fun e => h.1 e.symm
+    simp [owed, e, owed_leg_other m G cm p l h.2]
+
+/-- A leg that leaves takes what its order was owed, and nothing of another's. -/
+theorem owed_leg (m : Market) (G : Gone) (p : Nat) : ∀ {W : List Waits} {x : Waits}, (W.map fun x => x.order.note m).Nodup → x ∈ W →
+    Item.leg (x.order.note m) ∉ G.items → owed m ⟨.leg (x.order.note m) :: G.items, p⟩ W + x.money = owed m G W
+  | y :: l, x, once, h, new => by
+    simp only [List.map_cons, List.nodup_cons] at once
+    rcases List.mem_cons.1 h with rfl | h
+    · have r := owed_leg_other m G (x.order.note m) p l once.1
+      rw [owed, owed, ite_eq_left (List.mem_cons_self : Item.leg (x.order.note m) ∈ Item.leg (x.order.note m) :: G.items), ite_eq_right new, r]; omega
+    · have r := owed_leg m G p once.2 h new
+      have there := List.mem_map_of_mem (f := fun x : Waits => x.order.note m) h
+      have e : ¬ y.order.note m = x.order.note m := by
+        intro e
+        rw [e] at once
+        exact once.1 there
+      simp only [owed, List.mem_cons, Item.leg.injEq, e, false_or]; omega
+
+/-- **A note leaves whole, whatever left before.** One proof is of one real note (`FrozenEscape.noteCircuit_sound`). Under a root that the frozen state keeps, with a nullifier that the state
+has not and that did not leave, the vault takes it, and whoever has yet to leave is covered as before. -/
+theorem a_note_leaves_whole {Q : Asked} {m : Market} {L₀ L : Notes} {W : List Waits} {port : Nat} {G : Gone} (b : Stands Q d scope m L₀ W port G L)
+    {x : Input d scope} (hx : x.Hashed Q) (asset : x.asset = lamports) (known : x.anchor ∈ L₀.anchors) (unspent : x.nf ∉ L₀.spent) (here : Item.note x.nf ∉ G.items) :
+    (∃ H M, leaves port G (.note x.nf) x.value.toNat = some H ∧ Stands Q d scope m L₀ W port H M) ∨ Break Q d L₀.made x := by
+  have fresh : x.nf ∉ L.spent := fun h => ((b.spent _).1 h).elim here unspent
+  rcases consume_ok b.good x hx (b.anchors ▸ known) fresh with ⟨g, v⟩ | br
+  rotate_left
+  · exact .inr (b.made ▸ br)
+  have v := v lamports
+  rw [asset] at v
+  simp only [ite_true] at v
+  have w := b.worth
+  refine .inl ⟨⟨.note x.nf :: G.items, G.paid + x.value.toNat⟩, L.spend x, ite_eq_left ⟨here, by omega⟩, g, b.made, b.anchors, fun n => ?_, ?_⟩
+  · show n ∈ x.nf :: L.spent ↔ Item.note n ∈ Item.note x.nf :: G.items ∨ n ∈ L₀.spent
+    simp only [List.mem_cons, Item.note.injEq, b.spent n, or_assoc]
+  · rw [owed_note]
+    show (L.spend x).live lamports + owed m G W + (G.paid + x.value.toNat) ≤ port
+    omega
+
+/-- **An order that a settled batch cleared and nobody settled leaves with its fill.** Its owner shows the opening and its key for the money of the escrow. The vault takes it whoever left before, and pays
+exactly what a keeper would have paid it (`Order.mint`); whoever has yet to leave is covered as before. Otherwise the escrow's commitment is that of nothing, or two hashed blocks collide. -/
+theorem a_pending_order_leaves_with_its_fill {Q : Asked} {m : Market} (hm : m.Shaped) {L₀ L : Notes} {W : List Waits} {port : Nat} {G : Gone} (b : Stands Q d scope m L₀ W port G L)
+    (once : (W.map fun x => x.order.note m).Nodup) {x : Waits} (waits : x ∈ W) (ho : x.order.Shaped) (here : Item.leg (x.order.note m) ∉ G.items)
+    {out : Word} {binding : List Word} {w : Nat → Word} (sat : legCircuit.Sat (legPublics m x.clear (x.order.note m) false out binding) w) :
+    (∃ H, leaves port G (.leg (x.order.note m)) out.toNat = some H ∧ H.paid = G.paid + (x.order.mint x.clear).1 ∧ Stands Q d scope m L₀ W port H L ∧
+      ∃ sk guard, sk.length = 4 ∧ guard.length = 4 ∧ x.order.moneyOwner = PanZk.Pool.Pool5Spend.ownerRoot5 (PanZk.Pool.Pool5Spend.pkPrf5 sk) guard) ∨
+    x.order.note m = none4 ∨ (∃ j : Order, TraceCollision (x.order.queries m ++ j.queries m)) ∨
+      ∃ z : PanZk.Pool.FlowKeeperSettle.Opened, TraceCollision [z.query, (legNote m x.clear x.order false).query] := by
+  rcases leg_is_the_fill hm ho sat with ⟨e, _, key⟩ | r
+  rotate_left
+  · exact .inr r
+  have e : out.toNat = x.money := e
+  have o := owed_leg m G (G.paid + out.toNat) once waits here
+  have w := b.worth
+  refine .inl ⟨⟨.leg (x.order.note m) :: G.items, G.paid + out.toNat⟩, ite_eq_left ⟨here, by omega⟩, by rw [e]; rfl,
+    ⟨b.good, b.made, b.anchors, fun n => ?_, ?_⟩, key⟩
+  · rw [b.spent n]; simp only [List.mem_cons, reduceCtorEq, false_or]
+  · show L.live lamports + owed m ⟨.leg (x.order.note m) :: G.items, G.paid + out.toNat⟩ W + (G.paid + out.toNat) ≤ port
+    omega
+
+/-- **An item leaves once**, whatever left between. -/
+theorem no_item_leaves_twice {port : Nat} {G H : Gone} {i : Item} {out : Nat} (t : leaves port G i out = some H) {K : Gone} (more : ∀ j ∈ H.items, j ∈ K.items) (out' : Nat) :
+    leaves port K i out' = none := by
+  unfold leaves at t
+  split at t
+  · obtain rfl := Option.some.inj t
+    exact ite_eq_right fun c => c.1 (more i List.mem_cons_self)
+  · cases t
+
+/-! ## The three states -/
+
+/-- The settled state: the notes, and the escrows that wait. -/
+structure Settled where
+  notes : Notes
+  waits : Pending
+
+/-- The steps of an account. `src` is what stands behind an escrow: the nullifier of a note that its order spent. A leg may let some of its orders wait, each of which spent its source in
+that leg; and an owner settles one that waits. -/
+inductive Step (d : Nat) (scope : List Word) (src : List Word → List Word) : Settled → Settled → Prop
+  | leg {S : Settled} {M : Notes} (t : Act d scope) (h : S.notes.act t = some M) (new : Pending) (once : (new.names ++ S.waits.names).Nodup)
+      (spends : ∀ cm ∈ new.names, ∃ x ∈ t.ins, x.nf = src cm) : Step d scope src S ⟨M, new ++ S.waits⟩
+  | settle {S : Settled} {cm : List Word} {c : Clear} {P : Pending} (l : List Note) (h : S.waits.take cm = some (c, P)) :
+      Step d scope src S ⟨{ S.notes with made := S.notes.made ++ l, anchors := PanZk.Pool.Pool5Spend.pool5Root d (leavesOf (S.notes.made ++ l)) :: S.notes.anchors }, P⟩
+
+inductive Steps (d : Nat) (scope : List Word) (src : List Word → List Word) : Settled → Settled → Prop
+  | refl (S : Settled) : Steps d scope src S S
+  | tail {S T U : Settled} (h : Steps d scope src S T) (s : Step d scope src T U) : Steps d scope src S U
+
+/-- No escrow waits twice, and the source of each that waits is spent. -/
+structure Apart (src : List Word → List Word) (S : Settled) : Prop where
+  once : S.waits.names.Nodup
+  spent : ∀ cm ∈ S.waits.names, src cm ∈ S.notes.spent
+
+theorem Step.spent {src : List Word → List Word} {S T : Settled} (s : Step d scope src S T) : ∀ n ∈ S.notes.spent, n ∈ T.notes.spent := by
+  cases s with
+  | leg t h new once spends => exact (act_spent h).1
+  | settle l h => exact fun _ h => h
+
+theorem Step.apart {src : List Word → List Word} {S T : Settled} (s : Step d scope src S T) (a : Apart src S) : Apart src T := by
+  cases s with
+  | leg t h new once spends =>
+    refine ⟨by simpa [Pending.names] using once, fun cm m => ?_⟩
+    have m : cm ∈ new.names ∨ cm ∈ S.waits.names := by simpa [Pending.names] using m
+    rcases m with m | m
+    · obtain ⟨x, hx, e⟩ := spends cm m
+      exact e ▸ (act_spent h).2.1 x hx
+    · exact (act_spent h).1 _ (a.spent cm m)
+  | settle l h =>
+    refine ⟨(PanZk.Pool.FlowSelfSettle.self_settle_nullifier_prevents_double_claim a.once h).1, fun x m => a.spent x ?_⟩
+    exact (Pending.take_spec h).2.symm.subset (List.mem_cons_of_mem _ m)
+
+theorem Steps.apart {src : List Word → List Word} {S T : Settled} (s : Steps d scope src S T) (a : Apart src S) : Apart src T := by
+  induction s with
+  | refl => exact a
+  | tail _ s ih => exact s.apart ih
+
+theorem Steps.spent {src : List Word → List Word} {S T : Settled} (s : Steps d scope src S T) : ∀ n ∈ S.notes.spent, n ∈ T.notes.spent := by
+  induction s with
+  | refl => exact fun _ h => h
+  | tail _ s ih => exact fun n h => s.spent n (ih n h)
+
+/-- **An order is in one state.** Take any settled state that an account without waiting escrows comes to, and an escrow `cm`.
+
+* While it waits its source does not leave: the state has the source's nullifier, so whatever proof names it is refused. (Not cleared and waiting are apart.)
+* When its owner settles it, in the leg that adds the two notes it is taken out of the table: it does not wait beside its notes, no second settlement is taken, and its source stays spent
+  whatever comes after. (Waiting and settled are apart, and so are not cleared and settled.) -/
+theorem the_three_states_are_apart {src : List Word → List Word} {L : Notes} {S : Settled} (run : Steps d scope src ⟨L, []⟩ S) {cm : List Word} (waits : cm ∈ S.waits.names) :
+    (∀ {held : Nat} {F : Left} {y : SpendPub} {out : Word}, y.nf₀ = src cm ∨ y.nf₁ = src cm → takes S.notes held F y out = none) ∧
+    ∃ c P, S.waits.take cm = some (c, P) ∧ ∀ l : List Note, ∃ T : Settled, Step d scope src S T ∧ T.notes.made = S.notes.made ++ l ∧
+      cm ∉ T.waits.names ∧ T.waits.take cm = none ∧ ∀ U, Steps d scope src T U → src cm ∈ U.notes.spent := by
+  have a : Apart src S := run.apart ⟨List.nodup_nil, fun _ h => nomatch h⟩
+  have old := a.spent cm waits
+  refine ⟨fun again => ?_, ?_⟩
+  · simp only [takes]
+    split
+    · rename_i c
+      rcases again with e | e
+      · exact absurd (e ▸ old) c.2.1.1
+      · exact absurd (e ▸ old) c.2.1.2
+    · rfl
+  · have found : ∀ P : Pending, cm ∈ P.names → ∃ c Q, P.take cm = some (c, Q) := by
+      intro P
+      induction P with
+      | nil => intro h; cases h
+      | cons e l ih =>
+        intro h
+        unfold Pending.take
+        by_cases q : e.1 = cm
+        · exact ⟨_, _, ite_eq_left q⟩
+        · obtain ⟨c, Q, r⟩ := ih ((List.mem_cons.1 h).resolve_left fun x => q x.symm)
+          exact ⟨c, e :: Q, by rw [ite_eq_right q, r]; rfl⟩
+    obtain ⟨c, P, h⟩ := found _ waits
+    have one := PanZk.Pool.FlowSelfSettle.self_settle_nullifier_prevents_double_claim a.once h
+    exact ⟨c, P, h, fun l => ⟨_, .settle l h, rfl, one.2.1, one.2.2, fun U more => more.spent _ old⟩⟩
+
+/-- **A settlement moves value from the table to the tree and makes none**: what the notes and the waiting orders are worth together stays, when the owner's two notes are what the rule makes of the
+escrow (`self_settle_payout_eq_keeper_payout`). So the covering that `stands_at_the_freeze` asks for is not lost by it. -/
+theorem a_settlement_keeps_the_covering {Q : Asked} {m : Market} (money : m.money = lamports) (ne : m.money ≠ m.goods) {L : Notes} (g : Good Q d scope L) {W W' : List Waits} {x : Waits}
+    (taken : W.Perm (x :: W')) {p : Paid} (of : p.order = x.order) (ok : p.Ok x.clear) {port : Nat} (covered : L.live lamports + (W.map Waits.money).sum ≤ port) :
+    ({ L with made := L.made ++ p.notes m } : Notes).live lamports + (W'.map Waits.money).sum ≤ port := by
+  have e := (taken.map Waits.money).sum_nat
+  simp only [List.map_cons, List.sum_cons] at e
+  have v := liveFrom_append L.used lamports L.made (p.notes m) 0 g.used_lt
+  have t : total lamports (p.notes m) = x.money := by
+    have ne' : ¬ m.goods = lamports := fun e => ne (money.trans e.symm)
+    simp only [Paid.notes, total, moneyNote, goodsNote, money, ite_true, ne', ite_false, Nat.add_zero, ok.money, of]; rfl
+  show liveFrom L.used lamports 0 (L.made ++ p.notes m) + _ ≤ port
+  rw [v, t]
+  simp only [Notes.live] at covered
+  omega
+
+/-- **A waiting escrow whose legs could leave by the opening alone would be a keeper's.** The key is asked for: where nobody has one for whom the order pays, no trace is one of its money. -/
+#tooth tooth_a_leg_without_its_key : ∀ {m : Market} {x : Waits} {out : Word} {binding : List Word} {w : Nat → Word}, m.Shaped → x.order.Shaped →
+    (∀ sk guard, x.order.moneyOwner ≠ PanZk.Pool.Pool5Spend.ownerRoot5 (PanZk.Pool.Pool5Spend.pkPrf5 sk) guard) → x.order.note m ≠ none4 →
+    legCircuit.Sat (legPublics m x.clear (x.order.note m) false out binding) w →
+    (∃ j : Order, TraceCollision (x.order.queries m ++ j.queries m)) ∨
+      ∃ z : PanZk.Pool.FlowKeeperSettle.Opened, TraceCollision [z.query, (legNote m x.clear x.order false).query] := by
+  intro m x out binding w hm ho nokey live sat
+  exact PanZk.Pool.FrozenEscape.keeper_has_no_key (goods := false) hm ho nokey live sat
+
+#assert_std_axioms stands_at_the_freeze a_note_leaves_whole a_pending_order_leaves_with_its_fill no_item_leaves_twice Step.apart Steps.apart Steps.spent the_three_states_are_apart
+  a_settlement_keeps_the_covering tooth_a_leg_without_its_key
 
 #assert_std_axioms atPrice_of_moves tooth_pool_underpays flowShown_of_traces tooth_missing_payout settleHashed_of_queries runHashed_of_queries
   tooth_unrecorded_escrow flow_is_an_act_on_record escrows_total pays_total empty_slots escrows_match runs_add_up FlowShown.opens flow_is_an_act a_flow_leg_keeps_the_notes_covered

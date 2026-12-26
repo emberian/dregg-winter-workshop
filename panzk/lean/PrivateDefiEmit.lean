@@ -3,6 +3,7 @@ import PanZk.Pool.RootFlowAdmission
 import PanZk.Pool.FlowKeeperSettle
 import PanZk.Pool.FlowSelfSettle
 import PanZk.Pool.FlowOrderAdmission
+import PanZk.Pool.FrozenEscape
 import PanZk.Pool.SwapClearSlabEmit
 import PanZk.Zkvm.BlindCombinatorialClearing
 import PanZk.Zkvm.DispatchCircuit
@@ -12,6 +13,7 @@ import PanZk.Zkvm.PartitionSplit
 `clearCircuit N` it is (`u32`, little-endian).
 `private-defi-emit settle N OUT.slbc OUT.kept`: the same of `PanZk.Pool.FlowKeeperSettle.settleKey N` and `settleCircuit N`.
 `private-defi-emit self-settle OUT.slbc OUT.kept`: the same of `PanZk.Pool.FlowSelfSettle.selfKey` and `selfCircuit`.
+`private-defi-emit escape-note OUT.slbc OUT.kept`, `escape-leg OUT.slbc OUT.kept`: what leaves a frozen vault, the same of `PanZk.Pool.FrozenEscape.noteKey` and `legKey`.
 `private-defi-emit flow-order-admit OUT.slbc OUT.kept`: the same of `PanZk.Pool.FlowOrderAdmission.admitKey` and `admitCircuit`, both files packed (FAP1). Use `flow-order-admit-raw` for plain SLBC and u32 indices.
 `private-defi-emit dispatch DIR`: `PanZk.Zkvm.SolanaSquared.ShieldedDispatch.planCircuit` and `sumCircuit` of each of `planShapes` and `sumShapes`,
 `DIR/dispatch_plan_TxB_P.slbc` and `DIR/dispatch_sum_CxM.slbc`.
@@ -95,6 +97,14 @@ def main (args : List String) : IO UInt32 := do
     let some (key, kept) := PanZk.Pool.FlowSelfSettle.selfKey | throw (IO.userError "the self-settlement's linear words do not eliminate")
     IO.FS.writeBinFile words (kept.foldl Dsig.Compiler.SlabCircuit.pushU32LE ByteArray.empty)
     emit "flow-self-settle" out key
+  | ["escape-note", out, words] =>
+    let some (key, kept) := PanZk.Pool.FrozenEscape.noteKey | throw (IO.userError "the linear words of a note's way out do not eliminate")
+    IO.FS.writeBinFile words (kept.foldl Dsig.Compiler.SlabCircuit.pushU32LE ByteArray.empty)
+    emit "escape-note" out key
+  | ["escape-leg", out, words] =>
+    let some (key, kept) := PanZk.Pool.FrozenEscape.legKey | throw (IO.userError "the linear words of a leg's way out do not eliminate")
+    IO.FS.writeBinFile words (kept.foldl Dsig.Compiler.SlabCircuit.pushU32LE ByteArray.empty)
+    emit "escape-leg" out key
   | [mode, out, words] =>
     unless mode == "flow-order-admit" || mode == "flow-order-admit-raw" do
       throw (IO.userError s!"unknown three-argument mode: {mode}")
@@ -122,4 +132,4 @@ def main (args : List String) : IO UInt32 := do
     for n in PanZk.Zkvm.SolanaSquared.PartitionMarket.Split.sizes do
       let _ ← emit s!"split {n}" s!"{dir}/split_{n}.slbc" (PanZk.Zkvm.SolanaSquared.PartitionMarket.Split.splitCircuit n)
     return 0
-  | _ => throw (IO.userError "usage: private-defi-emit root-admission OUT.slbc | flow-dealer OUT.slbc | combinatorial ORDERS GOODS OUT.slbc OUT.slrn | clear N OUT KEPT | settle N OUT KEPT | self-settle OUT KEPT | flow-order-admit OUT KEPT | flow-order-admit-raw OUT KEPT | dispatch DIR | split DIR")
+  | _ => throw (IO.userError "usage: private-defi-emit root-admission OUT.slbc | flow-dealer OUT.slbc | combinatorial ORDERS GOODS OUT.slbc OUT.slrn | clear N OUT KEPT | settle N OUT KEPT | self-settle OUT KEPT | escape-note OUT KEPT | escape-leg OUT KEPT | flow-order-admit OUT KEPT | flow-order-admit-raw OUT KEPT | dispatch DIR | split DIR")
