@@ -237,8 +237,8 @@ theorem grounded_acts [Nonempty P] (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) (
 /-- A decoded transaction committed at this slot. The fee, the keys that the bank
 admitted as writable, and their before and after images belong to this one run. -/
 def NativeRun (r : Reading) (name : Svm.Pubkey → PanZk.Zkvm.SolanaSquared.Key)
-    (decode : M → Option (Dg × Svm.Txn)) (slot : Nat) (m : M) (tx : Dg) (fee : Word) (items : List EvItem) : Prop :=
-  ∃ (t : Svm.Txn) (b next : Svm.SlotBank) (o : Svm.ExecutedTxn),
+    (decode : M → Option (Dg × Svm.Txn)) (b : Svm.SlotBank) (slot : Nat) (m : M) (tx : Dg) (fee : Word) (items : List EvItem) : Prop :=
+  ∃ (t : Svm.Txn) (next : Svm.SlotBank) (o : Svm.ExecutedTxn),
     decode m = some (tx, t) ∧ b.slot = slot ∧
     Svm.executeTxn b.toBank t = .ok (.executed o none) ∧ b.commit t (.executed o none) = .ok next ∧
     fee.toNat = o.signatureFee + o.admitted.budget.priorityFee ∧
@@ -246,12 +246,25 @@ def NativeRun (r : Reading) (name : Svm.Pubkey → PanZk.Zkvm.SolanaSquared.Key)
       ∃ (i : Nat) (p : Svm.Pubkey), o.admitted.keys[i]? = some p ∧ o.admitted.writable[i]? = some true ∧ name p = wide k ∧
         old = (b.account p).map r.account ∧ new = r.account (next.get p)
 
-/-- The two native entry points use the same decoder and bank interpretation.
-The ordered entry point carries no claim about a packet signature. -/
-structure NativeRuns (r : Reading) (name : Svm.Pubkey → PanZk.Zkvm.SolanaSquared.Key)
-    (decode : M → Option (Dg × Svm.Txn)) (slot : Nat) (N : Native M) : Prop where
-  carried : ∀ m tx fee items, N.carries m = some (tx, fee, items) → NativeRun r name decode slot m tx fee items
-  ordered : ∀ m tx fee items, N.ordered m = some (tx, fee, items) → NativeRun r name decode slot m tx fee items
+/-- The native transaction selected by this action, with the result from the
+entry point it actually used. -/
+def NativeUse (N : Native M) (e : Exec (Evident M)) (m : M) (tx : Dg) (fee : Word) (items : List EvItem) : Prop :=
+  (e.evidence = .bytecode (.inl (.tx m)) ∧ N.carries m = some (tx, fee, items)) ∨
+  (e.evidence = .ordered (.inl (.tx m)) ∧ N.ordered m = some (tx, fee, items))
+
+/-- Check the bank's clock only for the message selected by the step. Other
+messages in the same interpreter can have banks from earlier or later slots. -/
+def AtBankSlot (bank : M → Svm.SlotBank) (s : L2State) (e : Exec (Evident M)) : Prop :=
+  ∀ m, e.evidence = .bytecode (.inl (.tx m)) ∨ e.evidence = .ordered (.inl (.tx m)) →
+    (bank m).slot = s.slot
+
+/-- The selected transaction ran on its designated bank at the actual
+pre-state slot. The other transactions of the ledger have their own slots. -/
+def NativeRuns (r : Reading) (name : Svm.Pubkey → PanZk.Zkvm.SolanaSquared.Key)
+    (decode : M → Option (Dg × Svm.Txn)) (bank : M → Svm.SlotBank)
+    (N : Native M) (s : L2State) (e : Exec (Evident M)) : Prop :=
+  ∀ m tx fee items, NativeUse N e m tx fee items →
+    NativeRun r name decode (bank m) s.slot m tx fee items
 
 /-- Derive effects directly from the bank's writable account indices. -/
 def nativeEffect (r : Reading) (key : Svm.Pubkey → Dg) (b next : Svm.SlotBank) (o : Svm.ExecutedTxn)
@@ -263,35 +276,31 @@ def nativeEffect (r : Reading) (key : Svm.Pubkey → Dg) (b next : Svm.SlotBank)
 
 /-- A concrete producer for either entry point. An ordered run starts with the queue marker. -/
 noncomputable def runNative (r : Reading) (key : Svm.Pubkey → Dg) (decode : M → Option (Dg × Svm.Txn))
-    (bank : M → Svm.SlotBank) (slot : Nat) (ordered : Bool) (m : M) : Option (Dg × Word × List EvItem) :=
+    (bank : M → Svm.SlotBank) (ordered : Bool) (m : M) : Option (Dg × Word × List EvItem) :=
   match decode m with
   | some (tx, t) =>
     let b := bank m
-    if b.slot = slot then
-      match Svm.executeTxn b.toBank t with
-      | .ok (.executed o none) =>
-        match b.commit t (.executed o none) with
-        | .ok next =>
-          let charge := o.signatureFee + o.admitted.budget.priorityFee
-          if charge < 2 ^ 64 then
-            let es := (List.range o.admitted.keys.size).filterMap (nativeEffect r key b next o)
-            some (tx, BitVec.ofNat 64 charge, if ordered then .posted :: es else es)
-          else none
-        | _ => none
+    match Svm.executeTxn b.toBank t with
+    | .ok (.executed o none) =>
+      match b.commit t (.executed o none) with
+      | .ok next =>
+        let charge := o.signatureFee + o.admitted.budget.priorityFee
+        if charge < 2 ^ 64 then
+          let es := (List.range o.admitted.keys.size).filterMap (nativeEffect r key b next o)
+          some (tx, BitVec.ofNat 64 charge, if ordered then .posted :: es else es)
+        else none
       | _ => none
-    else none
+    | _ => none
   | _ => none
 
 theorem runNative_ok {r : Reading} {key : Svm.Pubkey → Dg} {decode : M → Option (Dg × Svm.Txn)}
-    {bank : M → Svm.SlotBank} {slot : Nat} {ordered : Bool} {m : M} {tx : Dg} {fee : Word} {items : List EvItem}
-    (h : runNative r key decode bank slot ordered m = some (tx, fee, items)) :
-    NativeRun r (fun p => wide (key p)) decode slot m tx fee items := by
+    {bank : M → Svm.SlotBank} {ordered : Bool} {m : M} {tx : Dg} {fee : Word} {items : List EvItem}
+    (h : runNative r key decode bank ordered m = some (tx, fee, items)) :
+    NativeRun r (fun p => wide (key p)) decode (bank m) (bank m).slot m tx fee items := by
   unfold runNative at h
   split at h <;> try contradiction
   rename_i tx' t dec
   dsimp only at h
-  split at h <;> try contradiction
-  rename_i now
   split at h <;> try contradiction
   rename_i o ran
   split at h <;> try contradiction
@@ -299,7 +308,7 @@ theorem runNative_ok {r : Reading} {key : Svm.Pubkey → Dg} {decode : M → Opt
   split at h <;> try contradiction
   rename_i fits
   cases h
-  refine ⟨t, bank m, next, o, dec, now, ran, committed, ?_, ?_⟩
+  refine ⟨t, next, o, dec, rfl, ran, committed, ?_, ?_⟩
   · rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt fits]
   · intro k old new mem
     have inside : EvItem.write k old new ∈
@@ -316,42 +325,42 @@ theorem runNative_ok {r : Reading} {key : Svm.Pubkey → Dg} {decode : M → Opt
     cases effect
     exact ⟨i, p, kp, writable, rfl, rfl, rfl⟩
 
-theorem bank_native_runs (N : Native M) (r : Reading) (key : Svm.Pubkey → Dg)
-    (decode : M → Option (Dg × Svm.Txn)) (bank : M → Svm.SlotBank) (slot : Nat) :
-    NativeRuns r (fun p => wide (key p)) decode slot { N with
-      carries := runNative r key decode bank slot false
-      ordered := runNative r key decode bank slot true } :=
-  ⟨fun _ _ _ _ h => runNative_ok h, fun _ _ _ _ h => runNative_ok h⟩
+/-- A single interpreter for the whole run. Both entry points use each
+message's own bank, independently of the slot of any other action. -/
+noncomputable def bankNative (N : Native M) (r : Reading) (key : Svm.Pubkey → Dg)
+    (decode : M → Option (Dg × Svm.Txn)) (bank : M → Svm.SlotBank) : Native M :=
+  { N with carries := runNative r key decode bank false, ordered := runNative r key decode bank true }
 
-/-- A tuple for a message that fails decoding cannot count as either native execution. -/
+theorem bank_native_runs (N : Native M) (r : Reading) (key : Svm.Pubkey → Dg)
+    (decode : M → Option (Dg × Svm.Txn)) (bank : M → Svm.SlotBank)
+    {s : L2State} {e : Exec (Evident M)} (at_ : AtBankSlot bank s e) :
+    NativeRuns r (fun p => wide (key p)) decode bank (bankNative N r key decode bank) s e := by
+  rintro m tx fee items (⟨ev, got⟩ | ⟨ev, got⟩)
+  · rw [← at_ m (.inl ev)]
+    exact runNative_ok (ordered := false) got
+  · rw [← at_ m (.inr ev)]
+    exact runNative_ok (ordered := true) got
+
+/-- A tuple for a message that fails decoding cannot justify the native
+branch selected by this action. -/
 #tooth tooth_native_undecodable : ∀ {r : Reading} {name : Svm.Pubkey → PanZk.Zkvm.SolanaSquared.Key}
-    {decode : M → Option (Dg × Svm.Txn)} {slot : Nat} {N : Native M} {m : M},
-    NativeRuns r name decode slot N → decode m = none → N.carries m = none ∧ N.ordered m = none := by
-  intro r name decode slot N m runs bad
-  have no : ∀ tx fee items, ¬ NativeRun r name decode slot m tx fee items := by
-    rintro tx fee items ⟨_, _, _, _, dec, -⟩
-    rw [bad] at dec
-    cases dec
-  constructor
-  · cases h : N.carries m with
-    | none => rfl
-    | some val => obtain ⟨tx, fee, items⟩ := val; exact absurd (runs.carried _ _ _ _ h) (no _ _ _)
-  · cases h : N.ordered m with
-    | none => rfl
-    | some val => obtain ⟨tx, fee, items⟩ := val; exact absurd (runs.ordered _ _ _ _ h) (no _ _ _)
+    {decode : M → Option (Dg × Svm.Txn)} {bank : M → Svm.SlotBank} {N : Native M} {s e m tx fee items},
+    NativeRuns r name decode bank N s e → decode m = none → ¬ NativeUse N e m tx fee items := by
+  intro r name decode bank N s e m tx fee items runs bad use
+  obtain ⟨_, _, _, dec, -⟩ := runs m tx fee items use
+  rw [bad] at dec
+  cases dec
 
 /-- A nonempty write has the execution of the very message in the evidence.
 The native cases require the interpreter agreement for both entry points.
 The closed book supplies its own run of the indicated order. -/
 theorem written {N : Native M} {s s' : L2State} {e : Exec (Evident M)} {r : Reading}
     {name : Svm.Pubkey → PanZk.Zkvm.SolanaSquared.Key} {decode : M → Option (Dg × Svm.Txn)}
-    (runs : NativeRuns r name decode s.slot N)
+    {bank : M → Svm.SlotBank} (runs : NativeRuns r name decode bank N s e)
     (h : PanZk.Zkvm.SolanaSquared.apply cfg (everything H Q π N inst) s (.exec e) = some s') (some_ : e.writes ≠ []) :
     (∃ m tx fee items slot,
-      ((e.evidence = .bytecode (.inl (.tx m)) ∧ N.carries m = some (tx, fee, items)) ∨
-       (e.evidence = .ordered (.inl (.tx m)) ∧ N.ordered m = some (tx, fee, items))) ∧
-      PanZk.Zkvm.SolanaSquared.statementOf s e = stOf tx slot fee items ∧
-      NativeRun r name decode slot.toNat m tx fee items) ∨
+      NativeUse N e m tx fee items ∧ PanZk.Zkvm.SolanaSquared.statementOf s e = stOf tx slot fee items ∧
+      s.slot = slot.toNat ∧ NativeRun r name decode (bank m) s.slot m tx fee items) ∨
     ∃ o : Order, e.evidence = .ordered (.inr (.some o)) ∧ o.Runs H ∧ RunsHere π inst o.here ∧
       PanZk.Zkvm.SolanaSquared.statementOf s e = stOf (o.tx H π) o.slot feeW (o.items H π) := by
   classical
@@ -365,7 +374,8 @@ theorem written {N : Native M} {s s' : L2State} {e : Exec (Evident M)} {r : Read
       | tx m =>
         obtain ⟨tx, fee, items, slot, a, b⟩ := of_decide_eq_true acc
         have atSlot : s.slot = slot.toNat := congrArg PanZk.Zkvm.SolanaSquared.SvmStatement.slot b
-        exact .inl ⟨m, tx, fee, items, slot, .inl ⟨rfl, a⟩, b, atSlot ▸ runs.carried _ _ _ _ a⟩
+        have used : NativeUse N e m tx fee items := .inl ⟨ev, a⟩
+        exact .inl ⟨m, tx, fee, items, slot, used, b, atSlot, runs m tx fee items used⟩
       | _ => cases acc
     · cases acc
   | ordered p =>
@@ -375,7 +385,8 @@ theorem written {N : Native M} {s s' : L2State} {e : Exec (Evident M)} {r : Read
       | tx m =>
         obtain ⟨tx, fee, items, slot, a, b⟩ := of_decide_eq_true acc
         have atSlot : s.slot = slot.toNat := congrArg PanZk.Zkvm.SolanaSquared.SvmStatement.slot b
-        exact .inl ⟨m, tx, fee, items, slot, .inr ⟨rfl, a⟩, b, atSlot ▸ runs.ordered _ _ _ _ a⟩
+        have used : NativeUse N e m tx fee items := .inr ⟨ev, a⟩
+        exact .inl ⟨m, tx, fee, items, slot, used, b, atSlot, runs m tx fee items used⟩
       | _ => cases acc
     · cases p with
       | none => cases acc
@@ -383,10 +394,26 @@ theorem written {N : Native M} {s s' : L2State} {e : Exec (Evident M)} {r : Read
         obtain ⟨runs, names, -, st⟩ := of_decide_eq_true acc
         exact .inr ⟨o, rfl, runs, names, st⟩
   | builtin p => rw [ev] at acc; rcases p with p | p <;> cases acc
+
+/-- Executing a native step again at a different ledger slot cannot reuse
+its original bank, even with the same message and visible effects. -/
+#tooth tooth_native_wrong_slot : ∀ {r : Reading} {name : Svm.Pubkey → PanZk.Zkvm.SolanaSquared.Key}
+    {decode : M → Option (Dg × Svm.Txn)} {bank : M → Svm.SlotBank} {N : Native M}
+    {s s' : L2State} {e : Exec (Evident M)} {m : M},
+    (e.evidence = .bytecode (.inl (.tx m)) ∨ e.evidence = .ordered (.inl (.tx m))) →
+    (bank m).slot ≠ s.slot → e.writes ≠ [] →
+    PanZk.Zkvm.SolanaSquared.apply cfg (everything H Q π N inst) s (.exec e) = some s' →
+    ¬ NativeRuns r name decode bank N s e := by
+  intro r name decode bank N s s' e m ev wrong writes h runs
+  rcases written runs h writes with ⟨m', _, _, _, _, used, _, _, _, _, _, _, slot, -⟩ | ⟨o, closed, -⟩
+  · rcases used with ⟨which, -⟩ | ⟨which, -⟩ <;> rcases ev with ev | ev <;>
+      rw [ev] at which <;> cases which <;> exact wrong slot
+  · rcases ev with ev | ev <;> rw [ev] at closed <;> cases closed
 end
 
 end SolanaLift.SolanaSquared.Whole
 
 #assert_std_axioms SolanaLift.SolanaSquared.Whole.everything_takes SolanaLift.SolanaSquared.Whole.checked_runs SolanaLift.SolanaSquared.Whole.grounded_opened SolanaLift.SolanaSquared.Whole.grounded_acts
   SolanaLift.SolanaSquared.Whole.runNative_ok SolanaLift.SolanaSquared.Whole.bank_native_runs
-  SolanaLift.SolanaSquared.Whole.written SolanaLift.SolanaSquared.Whole.tooth_native_undecodable SolanaLift.SolanaSquared.Whole.Waits.acts
+  SolanaLift.SolanaSquared.Whole.written SolanaLift.SolanaSquared.Whole.tooth_native_wrong_slot
+  SolanaLift.SolanaSquared.Whole.tooth_native_undecodable SolanaLift.SolanaSquared.Whole.Waits.acts

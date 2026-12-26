@@ -288,6 +288,13 @@ theorem Setup.receipt_matches {W : World} {P : Port} {Bs : List (List Exit)} {re
   rw [same, key, ← hn] at found
   exact found
 
+/-- Each kind of crossing records the quantity of its own asset.
+The native-only sum is a separate projection. -/
+private theorem entry_amount {Q : Asked} {d : Deposit} {x : PanZk.Zkvm.SolanaSquared.Book.Crossing}
+    (entry : PanZk.Zkvm.SolanaSquared.Book.EntryIs turbo Q d x) : d.amount = x.n.toNat := by
+  unfold PanZk.Zkvm.SolanaSquared.Book.EntryIs at entry
+  grind
+
 /-- Every consumed index has a checked crossing, a ledger deposit and a
 matching vault entry. The witness includes the batch and offset. -/
 def Setup.Consumed (v : Vault) : Prop :=
@@ -479,8 +486,7 @@ theorem story_carried (a : Supposed s) (ok : ¬ Broke s) : Carries s.Story s.day
       have hj : j < c.ins.length := by have := sh.inbox; omega
       obtain ⟨d, queued, entry⟩ := sh.next j hj
       obtain ⟨back, salt, found, record⟩ := s.receipt_matches nb b sh (a.indexed r hr P P' took moved c hc sh) j hj
-      have am : d.amount = c.ins[j].n.toNat := by
-        rcases entry with ⟨_, rfl⟩ | ⟨_, _, _, _, _, rfl⟩ | ⟨_, _, _, _, _, rfl⟩ <;> rfl
+      have am : d.amount = c.ins[j].n.toNat := entry_amount entry
       refine ⟨c, hc, P.v, P'.v, j, hj, d, back, salt, sh, idx, ?_, entry, am, ?_, r, hr, ?_⟩
       · rw [idx]; exact queued
       · rw [idx, am, ext, List.getElem?_append_left (List.getElem?_eq_some_iff.1 found).1, found]
