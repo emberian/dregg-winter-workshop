@@ -464,13 +464,21 @@ pub struct Transaction {
 impl Transaction {
     /// The digest it is done under, which its salt, exits and accounts fix.
     pub fn digest(&self) -> Root {
-        tx_of(&self.salt, &self.exits, self.writes.iter().map(|w| w.0).chain(self.legs.iter().map(|g| g.key)))
+        self.digest_with_owed(owed(&self.exits))
+    }
+
+    fn digest_with_owed(&self, due: Root) -> Root {
+        tx_with_owed(&self.salt, due, self.writes.iter().map(|w| w.0).chain(self.legs.iter().map(|g| g.key)))
     }
 }
 
 /// The digest of the transaction that pays `exits` and touches `keys`, both in order.
 pub fn tx_of(salt: &Root, exits: &[Crossing], keys: impl Iterator<Item = Root>) -> Root {
-    chain(&std::iter::once(h(*salt, owed(exits))).chain(keys).collect::<Vec<_>>())
+    tx_with_owed(salt, owed(exits), keys)
+}
+
+fn tx_with_owed(salt: &Root, due: Root, keys: impl Iterator<Item = Root>) -> Root {
+    keys.fold(h(ZERO, h(*salt, due)), h)
 }
 
 /// The instance's name inside the program, from its identity above.
@@ -843,7 +851,13 @@ impl Batch {
         if t.exits.iter().any(|x| x.kind == wire::BACK || (x.kind != wire::VALUE && t.writes.is_empty())) {
             return Err(StepError::Shape("an exit that is not a transaction's to make"));
         }
-        let tx = t.digest();
+        // What is owed before each exit, then nothing. Keep the full digest
+        // for both the transaction and its header.
+        let mut suffix = vec![ZERO; t.exits.len() + 1];
+        for i in (0..t.exits.len()).rev() {
+            suffix[i] = wire::owe(&t.exits[i], &suffix[i + 1]);
+        }
+        let tx = t.digest_with_owed(suffix[0]);
         let mut items = Vec::new();
         if ordered {
             self.tape.extend(tx);
@@ -853,7 +867,7 @@ impl Batch {
             self.tape.extend(tx);
             self.tape.extend(t.salt);
         }
-        self.tape.extend(owed(&t.exits));
+        self.tape.extend(suffix[0]);
         for (k, a) in &t.writes {
             let was = self.ledger.get(k).map(|a| record(k, a).ok_or(StepError::Shape("an account"))).transpose()?;
             let new = record(k, a).ok_or(StepError::Shape("an account"))?;
@@ -913,7 +927,9 @@ impl Batch {
         }
         for (i, x) in t.exits.iter().enumerate() {
             self.tag(9);
-            self.tape.extend([x.to, owed(&t.exits[i + 1..]), x.data].concat());
+            self.tape.extend(x.to);
+            self.tape.extend(suffix[i + 1]);
+            self.tape.extend(x.data);
             self.tape.extend([x.n, x.kind, 0, 0]);
             self.ledger.vault = self.ledger.vault.checked_sub(x.n).ok_or(StepError::Refused)?;
             self.exits.push(*x);
@@ -1319,6 +1335,50 @@ pub fn verify_batch_zk(
     }
     let statement = b.statement(inst, pre, deposits, exits).ok_or(SemVmError::InvalidStatement("a claim the program does not make".into()))?;
     crate::checked::vm(step_book(), &statement, &b.proof, profile, None)
+}
+
+#[test]
+fn exit_suffixes_match_the_original_digest_and_proving_tape() {
+    for count in [0, 1, 2, 64, 256] {
+        let exits = (0..count).map(|i| Crossing::value([i, 9, 8, 7], i + 1)).collect();
+        let t = Transaction { salt: [4, 3, 2, 1], exits, fee: 7, ..Transaction::default() };
+        let first = h(t.salt, owed(&t.exits));
+        let tx = chain(&[first]);
+        assert_eq!(t.digest(), tx);
+        let keys = [[11; 4], [12; 4]];
+        assert_eq!(tx_of(&t.salt, &t.exits, keys.into_iter()), chain(&[first, keys[0], keys[1]]));
+
+        // Build the former tape independently for both transaction headers.
+        let ledger = Ledger { vault: 100_000, ..Ledger::default() };
+        for ordered in [false, true] {
+            let mut old = Batch::new([5; 4], &ledger);
+            if ordered {
+                old.tape.extend(tx);
+            } else {
+                old.tag(6);
+                old.tape.extend(tx);
+                old.tape.extend(t.salt);
+            }
+            old.tape.extend(owed(&t.exits));
+            for (i, x) in t.exits.iter().enumerate() {
+                old.tag(9);
+                old.tape.extend([x.to, owed(&t.exits[i + 1..]), x.data].concat());
+                old.tape.extend([x.n, x.kind, 0, 0]);
+                old.ledger.vault -= x.n;
+                old.exits.push(*x);
+            }
+            let done = Ledger::mark(&mut old.ledger.done, tx).unwrap();
+            old.tag(10);
+            old.tape.push(t.fee);
+            old.far(done);
+            old.tape.extend([0, 0]);
+            old.ledger.fees += t.fee;
+            old.acts += 1;
+            let mut batch = Batch::new([5; 4], &ledger);
+            batch.perform(&t, ordered).unwrap();
+            assert_eq!(batch.proving_tape(), old.proving_tape(), "{count} exits, ordered={ordered}");
+        }
+    }
 }
 
 #[cfg(test)]
