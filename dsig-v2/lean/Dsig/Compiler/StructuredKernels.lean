@@ -160,7 +160,12 @@ theorem varintCircuit_sat_iff {c : SlabCircuit} (h : varintCircuit = some c) (pu
 /-- It has no more rows of any kind than the circuit of the loop as written. -/
 theorem varintCircuit_rows_le {a c : SlabCircuit} (ha : RvsdgSlab.ofCode [] [] 1 varint = some a) (h : varintCircuit = some c) :
     c.andRows.length ≤ a.andRows.length ∧ c.mulRows.length ≤ a.mulRows.length ∧ c.shoutReads.length ≤ a.shoutReads.length :=
-  RvsdgLoops.ofCode_rows_le (limit := 64) (T := []) (pubIn := []) (n := 1) (code := varint) ha h
+  by
+    obtain ⟨d, hd, le, _⟩ := RvsdgLoops.ofCode_rows_le (limit := 64) ha
+    unfold varintCircuit at h
+    rw [h] at hd
+    cases hd
+    exact le
 
 /-- Two integers, each in the bytes of one variable, and their sum. -/
 def lengths : LcnfCode Word64 :=
@@ -178,7 +183,12 @@ theorem lengthsCircuit_sat_iff {c : SlabCircuit} (h : lengthsCircuit = some c) (
 
 theorem lengthsCircuit_rows_le {a c : SlabCircuit} (ha : RvsdgSlab.ofCode [] [] 2 lengths = some a) (h : lengthsCircuit = some c) :
     c.andRows.length ≤ a.andRows.length ∧ c.mulRows.length ≤ a.mulRows.length ∧ c.shoutReads.length ≤ a.shoutReads.length :=
-  RvsdgLoops.ofCode_rows_le (limit := 64) (T := []) (pubIn := []) (n := 2) (code := lengths) ha h
+  by
+    obtain ⟨d, hd, le, _⟩ := RvsdgLoops.ofCode_rows_le (limit := 64) ha
+    unfold lengthsCircuit at h
+    rw [h] at hd
+    cases hd
+    exact le
 
 #assert_std_axioms varintCircuit_sat_iff varintCircuit_rows_le lengthsCircuit_sat_iff lengthsCircuit_rows_le
 
@@ -217,12 +227,14 @@ def size (c? : Option SlabCircuit) : Option (Nat × Nat × Nat) :=
 -- the loop as written, and driven
 #guard size (RvsdgSlab.ofCode [] [] 1 varint) = some (54, 6, 0)
 #guard size varintCircuit = some (16, 0, 0)
+#guard size (RvsdgLoops.drivenCode 64 [] [] 1 varint) = some (16, 0, 0)
 #guard ((RvsdgSlab.ofCode [] [] 1 varint).map (·.numWords), varintCircuit.map (·.numWords)) = (some 67, some 17)
 -- two of them and their sum: a loop with code after it is driven too
 #guard (evalLcnf (wordEnv []) [0xAA268EE5#64, 0x7f#64] [] lengths).1 == 624612#64
 #guard (artifact "structured_lengths8" 2 lengthsCircuit).length = 2
 #guard size (RvsdgSlab.ofCode [] [] 2 lengths) = some (107, 12, 0)
 #guard size lengthsCircuit = some (31, 0, 0)
+#guard size (RvsdgLoops.drivenCode 64 [] [] 2 lengths) = some (31, 0, 0)
 #guard ((RvsdgSlab.ofCode [] [] 2 lengths).map (·.numWords), lengthsCircuit.map (·.numWords)) = (some 133, some 33)
 
 end Dsig.Compiler.StructuredKernels

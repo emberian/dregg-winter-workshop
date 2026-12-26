@@ -52,14 +52,76 @@ theorem ofCode_sat_iff {limit : Nat} {T : List (List Word64)} {pubIn : List Nat}
   subst hl
   rw [evalLcnf_eq_evalRvsdg (wordEnv T) code vars [] 0 h.1]
 
-theorem ofCode_rows_le {limit : Nat} {T : List (List Word64)} {pubIn : List Nat} {n : Nat} {code : LcnfCode Word64}
-    {a c : SlabCircuit} (ha : RvsdgSlab.ofCode T pubIn n code = some a) (h : ofCode limit T pubIn n code = some c) :
-    c.andRows.length ≤ a.andRows.length ∧ c.mulRows.length ≤ a.mulRows.length ∧ c.shoutReads.length ≤ a.shoutReads.length := by
-  unfold RvsdgSlab.ofCode at ha
-  unfold ofCode at h
-  rw [Option.ite_none_right_eq_some] at ha h
-  exact ofRegion_rows_le ha.2 h.2
+/-- Compile the driven region directly. No row comparison or fallback occurs here. -/
+def drivenCode (limit : Nat) (T : List (List Word64)) (pubIn : List Nat) (n : Nat)
+    (code : LcnfCode Word64) : Option SlabCircuit :=
+  if code.wf then
+    (toWRegion T (lowerLcnfToRvsdg n code)).bind fun g =>
+      Slab.compileOpt T pubIn (Loop.superAll limit g)
+  else none
 
-#assert_std_axioms ofRegion_sat_iff ofRegion_rows_le ofCode_sat_iff ofCode_rows_le
+/-- The driven candidate implements the source even when the selector discards it. -/
+theorem drivenCode_sat_iff {limit : Nat} {T : List (List Word64)} {pubIn : List Nat} {n : Nat}
+    {code : LcnfCode Word64} {c : SlabCircuit} (hc : drivenCode limit T pubIn n code = some c)
+    (pub : List Word64) :
+    (∃ w, c.Sat pub w) ↔ ∃ vars, vars.length = n ∧ pub = pubOf pubIn vars [(evalLcnf (wordEnv T) vars [] code).1] := by
+  unfold drivenCode at hc
+  rw [Option.ite_none_right_eq_some] at hc
+  obtain ⟨g, hg, h⟩ := Option.bind_eq_some_iff.mp hc.2
+  rw [Slab.compileOpt_sat_iff h]
+  refine exists_congr fun vars => ?_
+  rw [Loop.superAll_statement, statement_iff hg]
+  have hn : (lowerLcnfToRvsdg n code (R := Word64)).numInputs = n := by unfold lowerLcnfToRvsdg lowerLcnfSubregion; rfl
+  rw [hn]
+  refine and_congr_right fun hl => ?_
+  subst hl
+  rw [evalLcnf_eq_evalRvsdg (wordEnv T) code vars [] 0 hc.1]
+
+def NoMoreRows (c a : SlabCircuit) : Prop :=
+  c.andRows.length ≤ a.andRows.length ∧ c.mulRows.length ≤ a.mulRows.length ∧
+    c.shoutReads.length ≤ a.shoutReads.length
+
+/-- The baseline alone suffices to establish success. The comparison below is exact,
+including ties. If either circuit improves on a row count, we can tell whether the
+driver produced the selected circuit and, on fallback, which count grew. -/
+theorem ofCode_rows_le {limit : Nat} {T : List (List Word64)} {pubIn : List Nat} {n : Nat} {code : LcnfCode Word64}
+    {a : SlabCircuit} (ha : RvsdgSlab.ofCode T pubIn n code = some a) :
+    ∃ c, ofCode limit T pubIn n code = some c ∧ NoMoreRows c a ∧
+      match drivenCode limit T pubIn n code with
+      | none => c = a
+      | some d => (c = d ∧ NoMoreRows d a) ∨ (c = a ∧
+          (a.andRows.length < d.andRows.length ∨ a.mulRows.length < d.mulRows.length ∨
+            a.shoutReads.length < d.shoutReads.length)) := by
+  unfold RvsdgSlab.ofCode at ha
+  rw [Option.ite_none_right_eq_some] at ha
+  obtain ⟨g, hg, h⟩ := Option.bind_eq_some_iff.mp ha.2
+  simp only [ofCode, drivenCode, ha.1, ↓reduceIte, ofRegion, hg, Option.bind_some,
+    Loop.compileBest, h]
+  have refl : NoMoreRows a a := ⟨Nat.le_refl _, Nat.le_refl _, Nat.le_refl _⟩
+  cases hd : Slab.compileOpt T pubIn (Loop.superAll limit g) with
+  | none => exact ⟨a, rfl, refl, rfl⟩
+  | some d =>
+    by_cases small : NoMoreRows d a
+    · exact ⟨d, ite_eq_left small, small, Or.inl ⟨rfl, small⟩⟩
+    · refine ⟨a, ite_eq_right small, refl, Or.inr ⟨rfl, ?_⟩⟩
+      unfold NoMoreRows at small
+      omega
+
+/-- A strict win in any coordinate rules out fallback and bounds the raw candidate. -/
+theorem drivenCode_of_improvement {limit : Nat} {T : List (List Word64)} {pubIn : List Nat} {n : Nat}
+    {code : LcnfCode Word64} {a c : SlabCircuit} (ha : RvsdgSlab.ofCode T pubIn n code = some a)
+    (hc : ofCode limit T pubIn n code = some c) (gain : Loop.rowsOf c ≠ Loop.rowsOf a) :
+    drivenCode limit T pubIn n code = some c ∧ NoMoreRows c a := by
+  obtain ⟨d, hd, le, sel⟩ := ofCode_rows_le (limit := limit) ha
+  rw [hc] at hd
+  cases hd
+  refine ⟨?_, le⟩
+  split at sel
+  · exact False.elim (gain (congrArg _ sel))
+  · rcases sel with ⟨rfl, _⟩ | ⟨e, _⟩
+    · assumption
+    · exact False.elim (gain (congrArg _ e))
+
+#assert_std_axioms ofRegion_sat_iff ofRegion_rows_le ofCode_sat_iff drivenCode_sat_iff ofCode_rows_le drivenCode_of_improvement
 
 end Dsig.Compiler.RvsdgLoops
