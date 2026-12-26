@@ -212,7 +212,9 @@ impl Wallet {
     pub fn step(&self, by: &Impl, inn: [u64; 2], out: [u64; 2], key: Option<Cell>, holder: Option<(&SigningKey, Cell)>) -> Option<(Wallet, Move)> {
         let mut next = Wallet { key: key.unwrap_or(self.key), ..*self };
         for i in 0..2 {
-            next.balances[i] = self.balances[i].checked_add(inn[i])?.checked_sub(out[i])?;
+            let gross = u128::from(self.balances[i]) + u128::from(inn[i]);
+            let net = gross.checked_sub(u128::from(out[i]))?;
+            next.balances[i] = u64::try_from(net).ok()?;
         }
         let (was, state) = (self.laid(by)?, next.laid(by)?);
         let roots = [root(&Production, &by.com, &was).ok()?, root(&Production, &by.com, &state).ok()?];

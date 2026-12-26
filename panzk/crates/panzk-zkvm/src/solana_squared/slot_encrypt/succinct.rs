@@ -1001,6 +1001,15 @@ fn bytes_to_u16s(bytes: &[u8]) -> Vec<u16> {
         .collect()
 }
 
+fn mode_index(mode: Mode) -> usize {
+    match mode {
+        Mode::Ramp => 0,
+        Mode::Exact128 => 1,
+        Mode::Rom48 => 2,
+        Mode::RomCompact => 3,
+    }
+}
+
 /// Validate every `Opened` ticket via deterministic re-encryption and validate/parse
 /// every `Void` ticket's public evidence, rejecting any false `Void` immediately.
 fn check_verdicts_and_parse_voids(
@@ -1040,6 +1049,7 @@ fn check_verdicts_and_parse_voids(
     let mut opened: OpenedTickets = Vec::with_capacity(cts.len());
     let mut ev_cursor = 0usize;
 
+    let mut contexts: [Option<BlockCtx<'_>>; 4] = std::array::from_fn(|_| None);
     for (ticket_idx, (verdict, &ct)) in statement.verdicts.iter().zip(cts).enumerate() {
         if ct_digest(ct) != verdict.ct_digest() {
             return Err(SuccinctError::CiphertextDigestMismatch(ticket_idx));
@@ -1048,7 +1058,8 @@ fn check_verdicts_and_parse_voids(
         if t < 16 / mode.width() {
             return Err(SuccinctError::Parameters);
         }
-        let ctx = BlockCtx::new(setup, slot, t, mode, statement.block_id, u_keys);
+        let ctx = contexts[mode_index(mode)]
+            .get_or_insert_with(|| BlockCtx::new(setup, slot, t, mode, statement.block_id, u_keys));
         match verdict {
             TicketVerdict::Opened { tape, .. } => {
                 if tape.len() != tape_len_for(t, mode) {
@@ -1308,6 +1319,7 @@ fn build_void_evidences(
     let slot = statement.slot;
     let keyed: Vec<(usize, Vector)> = seats.iter().copied().zip(z_keys.iter().cloned()).collect();
     let mut out = Vec::new();
+    let mut contexts: [Option<BlockCtx<'_>>; 4] = std::array::from_fn(|_| None);
     for (ticket_idx, (verdict, &ct)) in statement.verdicts.iter().zip(cts).enumerate() {
         let TicketVerdict::Void { mode, .. } = *verdict else {
             continue;
@@ -1317,7 +1329,8 @@ fn build_void_evidences(
             out.push(VoidEvidence::MalformedLength);
             continue;
         }
-        let ctx = BlockCtx::new(setup, slot, t, mode, statement.block_id, u_keys);
+        let ctx = contexts[mode_index(mode)]
+            .get_or_insert_with(|| BlockCtx::new(setup, slot, t, mode, statement.block_id, u_keys));
         let c1_du = adaptive::c1_bits(setup, mode);
         let c1_len = setup.k * D * c1_du / 8;
         let (c1_raw, wraps) = ct[..hdr_len].split_at(c1_len);
@@ -2683,12 +2696,14 @@ fn check_verdicts_with_keys(
     let t = statement.threshold;
     let slot = statement.slot;
     let mut opened = Vec::with_capacity(cts.len());
+    let mut contexts: [Option<BlockCtx<'_>>; 4] = std::array::from_fn(|_| None);
     for (i, (v, &ct)) in statement.verdicts.iter().zip(cts).enumerate() {
         let mode = v.mode();
         if t < 16 / mode.width() {
             return Err(SuccinctError::Parameters);
         }
-        let ctx = BlockCtx::new(setup, slot, t, mode, statement.block_id, u_keys);
+        let ctx = contexts[mode_index(mode)]
+            .get_or_insert_with(|| BlockCtx::new(setup, slot, t, mode, statement.block_id, u_keys));
         match v {
             TicketVerdict::Opened { tape, .. } => {
                 if tape.len() != tape_len_for(t, mode) {

@@ -204,9 +204,9 @@ fn markets_come_to_what_solana_and_their_ledger_say() {
     let (circuit, changes, base) = bank_step(&mut rng);
     let at = BankOpenStructure::from_circuit(&circuit).unwrap();
     let venue = |price: u64| account(VENUE, 5_000_000, OWNER, [&[1; 8][..], &price.to_le_bytes(), &[2; 40]].concat());
-    let other = |n: u8| (([n; 32], None, Some(account([n; 32], 1_000 + u64::from(n), OWNER, vec![]))) as AccountChange);
+    let other = |n: u8| ([n; 32], None, Some(account([n; 32], 1_000 + u64::from(n), OWNER, vec![]))) as AccountChange;
     let writes = |price| -> AccountChange { (VENUE, Some(venue(1)), Some(venue(price))) };
-    let mut slot = |i: u64, images: &[AccountChange], rng: &mut XofRng| {
+    let slot = |i: u64, images: &[AccountChange], rng: &mut XofRng| {
         let (table, opened) = commit_images(&base, &changes, images, rng);
         let anchor = LightClientSlotAnchor::from_verified_slot(SLOT + i, [i as u8; 32], BankTable::of_committed(&table), Everyday80::BANK, &circuit).unwrap();
         let record = |k: usize| (changes[opened[k].change].new.unwrap() - at.after_base) / 64;
@@ -276,7 +276,7 @@ fn markets_come_to_what_solana_and_their_ledger_say() {
     let claimed = |key, commitment, lamports| StepLeg { key, commitment, moves: Moves::lamports(lamports), auth: Auth::Claimed };
     let mut evidence = vec![];
     // One batch with one transaction, each of whose claims its receiver checks; then the receiver has the ledger's next root.
-    let mut run = |world: &mut World, ledger: &mut Ledger, deposit: u64, t: Transaction, proofs: &dyn Fn(&Batch, &Root) -> Vec<Proof>| -> Result<(), String> {
+    let run = |world: &mut World, ledger: &mut Ledger, deposit: u64, t: Transaction, proofs: &dyn Fn(&Batch, &Root) -> Vec<Proof>| -> Result<(), String> {
         let mut b = Batch::new(inst, ledger);
         b.tick();
         if deposit != 0 {
@@ -330,8 +330,8 @@ fn markets_come_to_what_solana_and_their_ledger_say() {
         let action = markets[i].resolve(shown, &inst, &world.seen).unwrap();
         assert!(matches!(action, Move::Resolve { number: n, .. } if n == number));
         // Another number, by the same states: the ledger's receiver refuses the batch.
-        let Move::Resolve { evidence, .. } = action.clone() else { unreachable!() };
-        let (t, made) = resolves(&markets, i, Move::Resolve { number: number + 100, evidence }, &ledger);
+        let Move::Resolve { shown, .. } = action.clone() else { unreachable!() };
+        let (t, made) = resolves(&markets, i, Move::Resolve { number: number + 100, shown }, &ledger);
         refused(run(&mut world, &mut ledger.clone(), 0, t, &|_, _| vec![Proof::Partition(Box::new(made.leg.clone()))]), "another number");
         let (t, made) = resolves(&markets, i, action, &ledger);
         run(&mut world, &mut ledger, 0, t, &|_, _| vec![Proof::Partition(Box::new(made.leg.clone()))]).unwrap();

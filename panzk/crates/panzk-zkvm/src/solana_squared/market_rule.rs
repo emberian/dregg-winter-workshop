@@ -5,8 +5,7 @@
 //! is a path, the median of several, or the cell of two rules together. Whoever knows enough of the chains evaluates it ([`Rule::eval`]) and everybody comes to one number (Lean
 //! `receivers_agree`). What a receiver takes as knowledge is [`super::market_evidence`]'s.
 //!
-//! [`Rule::Signers`] is of another kind: it is no function of any state, and whoever holds its keys says what the market comes to (Lean `tooth_signers_say_two`). It stands alone, so no
-//! number that is read is mixed with one that is told.
+//! Every rule is a function of states and of nothing else (Lean `Rule.proved`, `says_iff_eval`): nobody's word is in it, and no key says what a market comes to.
 //!
 //! It needs no hash and no prover, so a wallet includes this file.
 
@@ -198,8 +197,6 @@ pub enum Rule {
     Joint { a: Box<Rule>, cuts: Vec<u64>, b: Box<Rule>, then: Vec<u64> },
     /// The cell of `b` where `a` is in the cell `row`; and one more cell where it is in another, whatever `b` comes to.
     Given { a: Box<Rule>, cuts: Vec<u64>, row: u32, b: Box<Rule>, then: Vec<u64> },
-    /// **Not of any state**: a median of the words of at least `quorum` of `signers`.
-    Signers { signers: Vec<[u8; 32]>, quorum: u16 },
 }
 
 /// Lean `cellOf`.
@@ -208,34 +205,22 @@ pub fn cell(cuts: &[u64], x: u64) -> u64 {
 }
 
 /// Whether `m` is one of `l` and at most half are on either side (Lean `IsMedian`).
-pub fn is_median(m: u64, l: &[u64]) -> bool {
+fn is_median(m: u64, l: &[u64]) -> bool {
     let few = |p: &dyn Fn(u64) -> bool| 2 * l.iter().filter(|x| p(**x)).count() <= l.len();
     l.contains(&m) && few(&|x| x < m) && few(&|x| x > m)
 }
 
 impl Rule {
-    /// Whether there are no signers in it (Lean `Rule.Proved`).
-    pub fn proved(&self) -> bool {
-        !matches!(self, Rule::Signers { .. })
-    }
-
     pub fn paths(&self) -> Vec<&Path> {
         match self {
             Rule::Path(p) => vec![p],
             Rule::Median(l) => l.iter().collect(),
             Rule::Joint { a, b, .. } | Rule::Given { a, b, .. } => [a.paths(), b.paths()].concat(),
-            Rule::Signers { .. } => vec![],
         }
     }
 
     pub fn sound(&self) -> bool {
-        match self {
-            Rule::Signers { signers, quorum } => {
-                let named = |i: usize| signers[..i].contains(&signers[i]);
-                *quorum != 0 && usize::from(*quorum) <= signers.len() && !(0..signers.len()).any(named)
-            }
-            _ => self.shape(3) && (1..=MOST_PATHS).contains(&self.paths().len()) && self.paths().iter().all(|p| p.sound()),
-        }
+        self.shape(3) && (1..=MOST_PATHS).contains(&self.paths().len()) && self.paths().iter().all(|p| p.sound())
     }
 
     fn shape(&self, deep: u8) -> bool {
@@ -244,11 +229,10 @@ impl Rule {
             Rule::Path(_) => true,
             Rule::Median(l) => !l.is_empty(),
             Rule::Joint { a, cuts: c, b, then } | Rule::Given { a, cuts: c, b, then, .. } => deep != 0 && cuts(c) && cuts(then) && a.shape(deep - 1) && b.shape(deep - 1),
-            Rule::Signers { .. } => false,
         }
     }
 
-    /// Lean `Rule.eval`. `None` where not enough is known, and of signers.
+    /// Lean `Rule.eval`. `None` where not enough is known.
     pub fn eval(&self, view: &dyn Fn(&Feed, u64) -> Option<Block>) -> Option<u64> {
         match self {
             Rule::Path(p) => p.eval(view),
@@ -261,7 +245,6 @@ impl Rule {
                 true => Some(cell(then, b.eval(view)?)),
                 false => Some(then.len() as u64 + 1),
             },
-            Rule::Signers { .. } => None,
         }
     }
 
@@ -301,12 +284,6 @@ impl Rule {
                 other.write(b);
                 list(b, then);
             }
-            Rule::Signers { signers, quorum } => {
-                b.push(4);
-                b.extend(quorum.to_le_bytes());
-                b.extend((signers.len() as u16).to_le_bytes());
-                b.extend(signers.as_flattened());
-            }
         }
     }
 
@@ -331,10 +308,6 @@ impl Rule {
             }
             2 => Rule::Joint { a: below(b)?, cuts: list(b)?, b: below(b)?, then: list(b)? },
             3 => Rule::Given { a: below(b)?, cuts: list(b)?, row: u32::from_le_bytes(take(b)?), b: below(b)?, then: list(b)? },
-            4 => {
-                let (quorum, n) = (u16::from_le_bytes(take(b)?), u16::from_le_bytes(take(b)?));
-                Rule::Signers { signers: (0..n).map(|_| take(b)).collect::<Option<_>>()?, quorum }
-            }
             _ => return None,
         })
     }

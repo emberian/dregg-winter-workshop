@@ -82,6 +82,8 @@ zeroize = { workspace = true, optional = true }
 sha3 = { workspace = true, optional = true }
 chacha20poly1305 = { workspace = true, optional = true }
 libm = { version = "0.2", optional = true }
+# Whose key signed a leg of an account with Ethereum's state (`solana_squared::evm_vk_account`).
+k256 = { version = "0.13.4", features = ["ecdsa"], optional = true }
 ed25519-dalek = { version = "2.2", optional = true }
 # The committee's schedule of ML-KEM-768 keys and its votes (`solana_squared::blind_seq`).
 pqtr-sched = { git = "https://github.com/emberian/pqtr", rev = "756c413fcb9c4c6eb1c6316c92536dfdeed498f9", optional = true }
@@ -119,6 +121,8 @@ dsig-slab = { workspace = true, features = ["test-tamper"] }
 # notary's real certificate policy.
 panzk-zktls = { path = "../panzk-zktls", features = ["test-fixtures"] }
 dregg-id = { path = "../../../identity/crates/dregg-id" }
+# A passkey delegation, one of the proofs `examples/proof_size_accounting` takes apart.
+panzk-passkey = { workspace = true }
 # A post-quantum wallet's device keys and signatures (solana_squared_pq_wallet), checked by `dsig-realcrypto`.
 ml-dsa = { version = "0.1.1", default-features = false, features = ["alloc"] }
 # The L1 vault in an SVM, and the ELF loader of the deployed programs (solana_squared_e2e).
@@ -167,6 +171,7 @@ full = [
     "dep:sha3",
     "dep:chacha20poly1305",
     "dep:libm",
+    "dep:k256",
     "dep:ed25519-dalek",
     "dep:pqtr-sched",
     "dep:pqtr-core",

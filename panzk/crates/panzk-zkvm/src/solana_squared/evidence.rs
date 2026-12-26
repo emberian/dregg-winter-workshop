@@ -73,16 +73,20 @@ use std::sync::Arc;
 use dsig_binfield::BinZkProfile;
 use dsig_field::rng::XofRng;
 use dsig_slab::SlabCircuitProof;
+use dsig_slab::slab_circuit::LoadedSlabCircuit;
 
 use super::agent::{self, AgentLeg};
 use super::atomic::panel::PanelLeg;
 use super::atomic::{self, BookLeg, LaneKey, LaneLeg};
+use super::autopoietic_venue::{AutopoieticLeg, VenueKey};
 use super::basket_market::{MarketKey, MarketLeg, Store};
 use super::batch::{BatchProof, receive};
 use super::certified::Weights;
 use super::collection::{CollectionKey, CollectionLeg};
 use super::agile::{self, AgileLeg, First, Statements};
-use super::bounty::{BountyLeg, Ratchets, Terms};
+use super::bounty::{BountyLeg, KernelLeg, KernelTerms, Ratchets, Terms};
+use super::dark_ladder::{DarkLadderKey, DarkLadderLeg};
+use super::evm_vk_account::{self, EvmAccountLeg};
 use super::fission::{self, Filled, Limited, PoolKey, PoolLeg};
 use super::fission_clmm::ClmmKey;
 use super::fission_clmm::ranges::{OrdersLeg, RangeLeg};
@@ -96,6 +100,8 @@ use super::payword::{Channel, PayLeg};
 use super::pq_wallet::{self, DeviceKeys, Keyset, Proven, SigClaim, SignedApproval, StrippedApproval};
 use super::qwen_gate::{self, GateKey, GateLeg, Opening, Screens};
 use super::private_l3::{self, PrivateLeg};
+use super::scoring_dealer::{DealerKey, ScoringDealerLeg};
+use super::note_box::NoteBox;
 use super::shielded_amm::{ShieldedKey, ShieldedLeg};
 use super::shielded_dispatch::{CellKey, CellLeg};
 use super::step::claims::{ClaimBundle, discharge};
@@ -329,6 +335,8 @@ pub enum VkDesc {
     FissionedClmm(ClmmKey),
     FissionedOrderbook(LobKey),
     Shielded(ShieldedKey),
+    /// An account whose lamports go into one note and nowhere else.
+    NoteBox,
     Collection(CollectionKey),
     /// A child ledger of private programs, by its [`StepChain::code`].
     PrivateStep(Digest),
@@ -340,6 +348,17 @@ pub enum VkDesc {
     Book,
     /// A contract that pays whoever makes its circuit cheaper.
     Bounty(Terms),
+    /// A contract that pays whoever supercompiles its `(SLBC, SLRN)` 64-bit word kernel.
+    KernelBounty(KernelTerms),
+    /// A keyless Q62 hull-projected `ScoringDealer` quoting for a claims market.
+    ScoringDealer(DealerKey),
+    /// A keyless reversible min-plus tap-out `DarkLadder` liquidity vault.
+    DarkLadder(DarkLadderKey),
+    /// A venue that notes hold shares of, and that pays for what it depends on.
+    AutopoieticVenue(Box<VenueKey>),
+    /// An account whose state is an Ethereum token MPT root (`evm_vk_account::Terms`), settled
+    /// via `Weth9BlockCircuit` zero-knowledge proofs or direct MPT transition steps.
+    EvmAccount(Box<evm_vk_account::Terms>),
     /// An account whose verifier can be replaced.
     Agile(Box<agile::Terms>),
 }
@@ -368,12 +387,18 @@ impl VkDesc {
             VkDesc::FissionedClmm(key) => key.digest(),
             VkDesc::FissionedOrderbook(key) => key.digest(),
             VkDesc::Shielded(key) => key.digest(),
+            VkDesc::NoteBox => super::note_box::note_box_digest(),
             VkDesc::Collection(key) => key.digest(),
             VkDesc::PrivateStep(chain) => private_l3::vk_digest(chain),
             VkDesc::Child(code) => code.digest(),
             VkDesc::Lane(key) => key.digest(),
             VkDesc::Book => atomic::book::key_digest(),
             VkDesc::Bounty(terms) => terms.digest(),
+            VkDesc::KernelBounty(terms) => terms.digest(),
+            VkDesc::ScoringDealer(key) => key.digest(),
+            VkDesc::DarkLadder(key) => key.digest(),
+            VkDesc::AutopoieticVenue(key) => key.digest(),
+            VkDesc::EvmAccount(terms) => terms.vk(),
             VkDesc::Agile(terms) => terms.digest(),
         }
     }
@@ -401,12 +426,18 @@ impl VkDesc {
             | VkDesc::FissionedClmm(_)
             | VkDesc::FissionedOrderbook(_)
             | VkDesc::Shielded(_)
+            | VkDesc::NoteBox
             | VkDesc::Collection(_)
             | VkDesc::Lane(_)
             | VkDesc::Book
             | VkDesc::PrivateStep(_)
             | VkDesc::Child(_)
             | VkDesc::Bounty(_)
+            | VkDesc::KernelBounty(_)
+            | VkDesc::ScoringDealer(_)
+            | VkDesc::DarkLadder(_)
+            | VkDesc::AutopoieticVenue(_)
+            | VkDesc::EvmAccount(_)
             | VkDesc::Agile(_) => None,
         }
     }
@@ -482,6 +513,8 @@ pub enum Proof {
     LobMaker(Box<MakerFilled>),
     /// A leg of an account of shielded notes.
     Shielded(Box<ShieldedLeg>),
+    /// The leg of a [`NoteBox`], by the note that the same transaction makes.
+    NoteBox(NoteBox),
     /// A mint or a move of a collection of generative pieces.
     Collection(Box<CollectionLeg>),
     /// A batch of a child ledger of private programs.
@@ -496,6 +529,16 @@ pub enum Proof {
     Book(Box<BookLeg>),
     /// A move of a contract with a bounty.
     Bounty(Box<BountyLeg>),
+    /// A move of a `(SLBC, SLRN)` supercompiler kernel bounty contract.
+    KernelBounty(Box<KernelLeg>),
+    /// A keyless Q62 hull-projected `ScoringDealer` transition.
+    ScoringDealer(Box<ScoringDealerLeg>),
+    /// A keyless reversible min-plus tap-out `DarkLadder` transition.
+    DarkLadder(Box<DarkLadderLeg>),
+    /// A move of a venue that notes hold shares of.
+    AutopoieticVenue(Box<AutopoieticLeg>),
+    /// A transition of an Ethereum-state account (`Weth9BlockCircuit` ZK proof or MPT step).
+    EvmAccount(Box<EvmAccountLeg>),
     /// How an account whose verifier can be replaced begins, in place of [`Proof::Floor`]; and a move of one.
     AgileFirst(Box<First>),
     Agile(Box<AgileLeg>),
@@ -1416,9 +1459,19 @@ pub struct World {
     pub tables: BTreeMap<u64, Weights>,
     /// The chains that the receiver follows, by which it reads what a market's number is.
     pub seen: super::market_evidence::Seen,
+    /// Admitted Lean-emitted `Weth9BlockCircuit` circuits keyed by `LoadedSlabCircuit::digest50`
+    /// for zero-knowledge [`Proof::EvmAccount`] settlement.
+    pub evm_circuits: BTreeMap<Digest, Arc<LoadedSlabCircuit>>,
 }
 
 impl World {
+    /// Admit a Lean-emitted `Weth9BlockCircuit` for [`Proof::EvmAccount`] zero-knowledge settlement.
+    pub fn add_evm_circuit(&mut self, circuit: LoadedSlabCircuit) -> Digest {
+        let d = *circuit.digest50();
+        self.evm_circuits.insert(d, Arc::new(circuit));
+        d
+    }
+
     /// Know `chain`, and return the digest it goes by.
     pub fn add(&mut self, chain: Chain) -> Digest {
         let d = chain.digest();
@@ -1728,7 +1781,7 @@ impl<'a> Verifier<'a> {
         let mut floors = self.world.floors.as_ref().ok_or("no registry of floors")?.borrow_mut();
         let (statement, cert) = admission.ok_or("a contract without the certificate of its first circuit")?;
         let (of, circuit) = floors.interface().claim_of_statement(statement).map_err(|e| format!("{e:?}"))?;
-        if floors.interface().digest() != terms.admits || of != terms.floor || circuit.digest() != terms.genesis {
+        if floors.interface().digest() != terms.admits || of != terms.floor || super::bounty::circuit_name(&circuit) != terms.genesis {
             return Err("a certificate of another circuit or floor".into());
         }
         super::bounty::direct(&circuit)?;
@@ -1755,6 +1808,10 @@ impl<'a> Verifier<'a> {
             // Every update is the rule's: there is nothing to prove of a key that is the rule's name and its terms.
             let same = self.name(&terms.digest()) == *vk && self.name(&terms.floor_digest()) == *floor;
             return if same && terms.fits() { Ok(()) } else { Err("not the terms of an agent".into()) };
+        }
+        if let VkDesc::KernelBounty(terms) = desc {
+            let same = self.name(&terms.digest()) == *vk && self.name(&terms.floor_digest()) == *floor;
+            return if same && terms.fits() { Ok(()) } else { Err("not the terms of a kernel bounty".into()) };
         }
         if let VkDesc::Bounty(terms) = desc {
             return self.check_first(floor, vk, terms, admission.as_ref());
@@ -1830,8 +1887,9 @@ impl Backend<Proof> for Verifier<'_> {
                 self.step_ledger().and_then(|of| self.orders.quoted(&step::wide(&of.instance()), st, m))
             }
             Proof::Shielded(p) if self.name(&p.key.digest()) == *vk => {
-                self.step_ledger().and_then(|of| p.verify(&of.instance(), st, &self.orders, of.profile))
+                self.step_ledger().and_then(|of| super::note_box::verify_shield(p, &of.instance(), st, &self.orders, of.profile))
             }
+            Proof::NoteBox(b) if self.name(&super::note_box::note_box_digest()) == *vk => self.step_ledger().and_then(|_| b.verify(st, &self.orders)),
             Proof::Collection(p) if self.name(&p.key.digest()) == *vk => {
                 self.step_ledger().and_then(|of| p.verify(&|d| self.name(d), st, of.profile))
             }
@@ -1860,6 +1918,23 @@ impl Backend<Proof> for Verifier<'_> {
                     let mut ratchets = self.world.ratchets.as_ref().map(RefCell::borrow_mut);
                     p.check(ratchets.as_deref_mut(), &|d| self.name(d), st, &self.usage(vk, st))
                 })
+            }
+            Proof::KernelBounty(p) if self.name(&p.terms.digest()) == *vk => {
+                self.step_ledger().and_then(|_| p.check(&|d| self.name(d), st, &self.usage(vk, st)))
+            }
+            Proof::ScoringDealer(p) if self.name(&p.key.digest()) == *vk => {
+                self.step_ledger().and_then(|_| p.check(&|d| self.name(d), st))
+            }
+            Proof::DarkLadder(p) if self.name(&p.key.digest()) == *vk => {
+                self.step_ledger().and_then(|_| p.check(&|d| self.name(d), st, &self.usage(vk, st)))
+            }
+            Proof::AutopoieticVenue(p) if self.name(&p.key.digest()) == *vk => {
+                self.step_ledger().and_then(|of| p.check(&|d| self.name(d), st, &of.instance(), &self.world.seen))
+            }
+            Proof::EvmAccount(p) if self.name(&p.terms.vk()) == *vk => {
+                p.verify(&|d| self.name(d), st, None, &self.world.evm_circuits)
+                    .map(|_| ())
+                    .map_err(|e| format!("evm account leg: {e:?}"))
             }
             Proof::BasketMarket(p) if self.name(&p.key.digest()) == *vk => p.verify(&self.ledger(), &|d| self.name(d), st).and_then(|rest| {
                 // Only a step ledger's receiver looks at a transaction's legs together.

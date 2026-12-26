@@ -670,6 +670,18 @@ pub fn write_proof(w: &mut BinWriter, p: &Proof) -> bool {
                 }
             }
         }
+        Proof::ScoringDealer(l) => {
+            b.u8(8);
+            b.bytes(&l.to_bytes());
+        }
+        Proof::DarkLadder(l) => {
+            b.u8(9);
+            b.bytes(&l.to_bytes());
+        }
+        Proof::AutopoieticVenue(l) => {
+            b.u8(10);
+            b.bytes(&l.to_bytes());
+        }
         Proof::Partition(l) => {
             b.u8(6);
             b.bytes(&l.to_bytes());
@@ -678,6 +690,7 @@ pub fn write_proof(w: &mut BinWriter, p: &Proof) -> bool {
         // that has no form would be the last.
         Proof::Solana(_) | Proof::Signed { .. } | Proof::Program(_) | Proof::Vault(_) | Proof::Instance(_) | Proof::Step(_) | Proof::Floor { .. } | Proof::PqSigned { .. } | Proof::PqStripped { .. }
         | Proof::GuardedWallet(_) | Proof::WalletBook(_) | Proof::House(_) | Proof::PayWord(_) | Proof::Dispatch(_) | Proof::Agent(_) | Proof::Gate(_) | Proof::QwenGate(_) | Proof::FissionedPool(_) | Proof::Filled(_)
+        | Proof::NoteBox(_) | Proof::KernelBounty(_) | Proof::EvmAccount(_)
         | Proof::Shielded(_) | Proof::Collection(_) | Proof::PrivateStep(_) | Proof::Child(_) | Proof::Lane(_) | Proof::Panel(_) | Proof::Book(_) | Proof::Bounty(_) | Proof::AgileFirst(_)
         | Proof::Agile(_) | Proof::Stuck(_) => return false,
     }
@@ -711,6 +724,9 @@ fn read_one(r: &mut BinReader<'_>) -> Option<Proof> {
             let order = MakerOrder { book, asset, maker, quote: Quote { slot, ask, price, qty }, fee, until };
             Proof::LobMaker(Box::new(MakerFilled { signer, order, signature: r.fixed()?, gained: [r.i64()?, r.i64()?] }))
         }
+        8 => Proof::ScoringDealer(Box::new(panzk_zkvm::solana_squared::scoring_dealer::ScoringDealerLeg::from_bytes(r.slice(MOST)?)?)),
+        9 => Proof::DarkLadder(Box::new(panzk_zkvm::solana_squared::dark_ladder::DarkLadderLeg::from_bytes(r.slice(MOST)?)?)),
+        10 => Proof::AutopoieticVenue(Box::new(panzk_zkvm::solana_squared::autopoietic_venue::AutopoieticLeg::from_bytes(r.slice(MOST)?)?)),
         6 => Proof::Partition(Box::new(panzk_zkvm::solana_squared::partition_market::MarketLeg::from_bytes(r.slice(MOST)?)?)),
         4 => Proof::BasketStore(Store { market: r.fixed()?, asset: r.u64()? }),
         5 => {
@@ -1063,7 +1079,7 @@ impl Work {
             self.run(&Transaction { salt: [*b, HALL_SALT, 0, 0], legs, ..Transaction::default() }, vec![proof])?;
         }
         // A batch that is over is resolved before its market ends, and what a market has for nobody is paid as soon as it has ended.
-        let of_claims = self.clear_claims(&mut m)? + self.settle_claims(env, &mut m)? + self.sweep_claims(&mut m)?;
+        let of_claims = self.clear_claims(&mut m)? + self.settle_claims(env, &mut m)? + self.burn_claims(&mut m)?;
         self.state.markets = Some(m);
         Ok(due.len() + of_claims)
     }

@@ -9,11 +9,13 @@
 //! * [`Move::Merge`]: as many of every leg in, and their lamports out, at any time;
 //! * [`Move::Pay`]: a note becomes others of the same leg. A receiver does not learn which leg;
 //! * [`Move::Resolve`]: anybody shows the states of chains that the key's [`Rule`] is a function of, once, before the deadline ([`super::market_evidence`]). So the outcome is what
-//!   those states say, and all receivers come to one (Lean `payout_is_of_state`, `anyone_settles`). A rule can be of signers, whose word is then taken instead;
+//!   those states say, and all receivers come to one (Lean `payout_is_of_state`, `anyone_settles`);
 //! * [`Move::Unwind`]: nobody did, and anybody says so from the deadline on. Each leg is paid an even part;
 //! * [`Move::Redeem`]: a note for what its leg is paid at the outcome, with no last slot;
-//! * [`Move::Bid`], [`Move::Offer`], [`Move::Clear`], [`Move::Take`] and [`Move::Sweep`]: where the key has a hall, its legs are bought and sold in the
-//!   account itself ([`super::partition_hall`]).
+//! * [`Move::Bid`], [`Move::Offer`], [`Move::Clear`] and [`Move::Take`]: where the key has a hall, its legs are bought and sold in the account itself
+//!   ([`super::partition_hall`]);
+//! * [`Move::Burn`]: at the outcome anybody burns what is stranded of a leg, which no order of the hall took even for nothing. What it would have been paid stays in the account for good, and
+//!   nobody has it, whoever began the market (Lean `stranded_residual_burned`, `no_founder_sweep_option`).
 //!
 //! Several markets move in one transaction when each names what the others do ([`super::portfolio`]): sets split in all of them for one payer, or notes of all of them redeemed for one
 //! payee, whole or not at all.
@@ -38,7 +40,7 @@ use panzk_unimodular_clearing::bind::Terms;
 use panzk_unimodular_clearing::ticket;
 
 use super::market_evidence::{Seen, Shown, number};
-use super::market_rule::{MOST_PATHS, MOST_TIMES, Rule, is_median};
+use super::market_rule::{MOST_PATHS, MOST_TIMES};
 use super::operator::signed_by;
 pub use super::partition_key::*;
 use super::partition_key::{take, word};
@@ -67,16 +69,8 @@ pub struct State {
 impl State {
     pub fn commitment(&self) -> Digest {
         let view: Vec<u8> = self.view.commitment().iter().flat_map(|w| w.to_le_bytes()).collect();
-        wide(&short(&digest50(b"solana-squared.partition/v1", &[&view, &self.numbers(), &self.hall.as_ref().map_or(vec![], Hall::committed)])))
+        wide(&short(&digest50(b"solana-squared.partition/v2", &[&view, &self.numbers(), &self.hall.as_ref().map_or(vec![], Hall::committed)])))
     }
-}
-
-/// One signer's word: its place in the key, and the number.
-#[derive(Clone, Copy, Debug)]
-pub struct Word {
-    pub signer: u16,
-    pub number: u64,
-    pub signature: [u8; 64],
 }
 
 #[derive(Clone, Debug)]
@@ -88,7 +82,8 @@ pub enum Move {
     Merge { sets: u64, spends: Vec<Spend>, payout: Payout, with: Vec<Part> },
     /// `salt`: the transaction's. The spend is bound to it.
     Pay { spend: Box<Spend>, salt: Root },
-    Resolve { number: u64, evidence: Evidence },
+    /// The market comes to `number`, which its rule makes of the states `shown`.
+    Resolve { number: u64, shown: Vec<Shown> },
     Unwind,
     /// Notes of legs, each leg once and in order. `with`: as in [`Move::Merge`].
     Redeem { notes: Vec<Redeemed>, payout: Payout, with: Vec<Part> },
@@ -100,8 +95,8 @@ pub enum Move {
     Clear { resolution: Resolution },
     /// A deposit leaves: its lamports, if it has any, to `to` less a fee, and its legs as notes, with a proof that they are those.
     Take { name: Hash, notes: Vec<NoteRecord>, proof: Option<Box<SlabCircuitProof>>, to: Option<(To, u64)>, signature: [u8; 64] },
-    /// What the account kept of a leg is paid.
-    Sweep { leg: u16, salt: Root },
+    /// What is stranded of a leg is burned.
+    Burn { leg: u16 },
 }
 
 /// So much of a leg's note, for what the leg is paid.
@@ -110,15 +105,6 @@ pub struct Redeemed {
     pub leg: u16,
     pub amount: u64,
     pub spend: Spend,
-}
-
-/// Why a market comes to a number.
-#[derive(Clone, Debug)]
-pub enum Evidence {
-    /// The states of chains, for every rule but one of signers.
-    Shown(Vec<Shown>),
-    /// The words of signers, for a rule of these.
-    Words(Vec<Word>),
 }
 
 /// A leg of such an account.
@@ -137,24 +123,6 @@ fn check_spend(s: &Spend, view: &View, scope: &Hash, asset: Hash, amount: u64, b
         return Err("a spend under a root the account does not keep".into());
     }
     s.check_of(scope, (&asset, amount), &binding, profile, false).map_err(|e| format!("of a leg: {e}"))
-}
-
-/// Whether the rule says `x` by `evidence`, for a receiver that has `seen` what it has of the chains (Lean `Rule.Says`).
-fn says(rule: &Rule, scope: &Hash, x: u64, evidence: &Evidence, here: &Root, seen: &Seen) -> Result<(), String> {
-    match (rule, evidence) {
-        (Rule::Signers { signers, quorum }, Evidence::Words(words)) => {
-            let ok = words.len() >= usize::from(*quorum)
-                && words.is_sorted_by(|a, b| a.signer < b.signer)
-                && is_median(x, &words.iter().map(|w| w.number).collect::<Vec<_>>())
-                && words.iter().all(|w| signers.get(usize::from(w.signer)).is_some_and(|k| signed_by(k, &word_digest(scope, w.number), &w.signature)));
-            if ok { Ok(()) } else { Err("not a median of the market's signers".into()) }
-        }
-        (Rule::Signers { .. }, Evidence::Shown(_)) | (_, Evidence::Words(_)) => Err("evidence of another kind than the market's rule".into()),
-        (_, Evidence::Shown(shown)) => match number(rule, shown, here, seen)? == x {
-            true => Ok(()),
-            false => Err("another number than the states shown say".into()),
-        },
-    }
 }
 
 impl Move {
@@ -197,7 +165,7 @@ impl Move {
                 -of_sets(*sets)?
             }
             Move::Pay { .. } => 0,
-            Move::Resolve { .. } if slot < key.opens || slot >= key.deadline => return Err("a word outside the market's time".into()),
+            Move::Resolve { .. } if slot < key.opens || slot >= key.deadline => return Err("a number outside the market's time".into()),
             Move::Resolve { number, .. } => {
                 s.outcome = Some(Outcome::Valid(*number));
                 0
@@ -211,13 +179,16 @@ impl Move {
                 if notes.is_empty() || !notes.is_sorted_by(|a, b| a.leg < b.leg) {
                     return Err("notes of legs, each leg once".into());
                 }
+                let outcome = s.outcome.ok_or("the market has no outcome")?;
+                let pays = key.pays(&outcome).ok_or("the market's basis")?;
                 let mut worth = 0u128;
                 for n in notes {
-                    let paid = u128::from(n.amount) * u128::from(self::each(key, s, n.leg)?);
+                    let unit = *pays.get(usize::from(n.leg)).ok_or("no such leg")?;
+                    let paid = u128::from(n.amount) * u128::from(unit);
                     if paid == 0 {
                         return Err("a leg that is paid nothing".into());
                     }
-                    worth += paid;
+                    worth = worth.checked_add(paid).ok_or("an amount")?;
                 }
                 -money(worth)?
             }
@@ -244,14 +215,10 @@ impl Move {
                 s.hall = Some(h);
                 -money(paid.into())?
             }
-            Move::Sweep { leg, .. } => {
+            Move::Burn { leg } => {
                 let each = self::each(key, s, *leg)?;
-                let kept = s.hall.as_mut().and_then(|h| h.kept.get_mut(usize::from(*leg))).ok_or("no such leg")?;
-                let worth = money(u128::from(std::mem::take(kept)) * u128::from(each))?;
-                if worth == 0 {
-                    return Err("nothing was kept, or it is paid nothing".into());
-                }
-                -worth
+                s.hall.as_mut().ok_or("a market without a hall")?.burn(usize::from(*leg), each)?;
+                0
             }
         })
     }
@@ -328,8 +295,13 @@ impl MarketLeg {
                 }
                 check_spend(spend, &view, &scope, [0; 32], 0, pay_binding(&scope, salt), profile)?;
             }
-            Move::Resolve { number, evidence } => says(&key.rule, &scope, *number, evidence, inst, seen)?,
-            Move::Unwind => {}
+            // Lean `Rule.Says`.
+            Move::Resolve { number: x, shown } => {
+                if number(&key.rule, shown, inst, seen)? != *x {
+                    return Err("another number than the states shown say".into());
+                }
+            }
+            Move::Unwind | Move::Clear { .. } | Move::Burn { .. } => {}
             Move::Redeem { notes, payout, with } => {
                 if !paid(&st.tx, &st.key, moved, payout, with) {
                     return Err("the transaction pays somebody else".into());
@@ -351,7 +323,6 @@ impl MarketLeg {
                 let binding = offer_binding(&scope, &deposit.commitment(&m), salt);
                 spends.iter().zip(&legs).try_for_each(|(s, (leg, n))| check_spend(s, &view, &scope, leg_asset(&scope, *leg), *n, binding, profile))?;
             }
-            Move::Clear { .. } => {}
             Move::Take { name, notes, proof, to, signature } => {
                 let m = partition_hall::market(key).ok_or("a market without a hall")?;
                 let (owner, paid_, legs) = before.hall.clone().ok_or("a market without a hall")?.leave(&m, st.slot, name)?;
@@ -368,12 +339,6 @@ impl MarketLeg {
                     Some(p) => partition_split::check(&scope, &legs, &cms, p, profile)?,
                     None if legs.is_empty() && cms.is_empty() => {}
                     None => return Err("legs without a proof of their notes".into()),
-                }
-            }
-            Move::Sweep { salt, .. } => {
-                let to = key.hall.as_ref().ok_or("a market without a hall")?.rest;
-                if !paid(&st.tx, &st.key, moved, &Payout { to: To::Above(to), fee: 0, salt: *salt }, &[]) {
-                    return Err("the transaction pays somebody else".into());
                 }
             }
         }
@@ -449,7 +414,7 @@ impl Market {
 
     /// The number that the market's rule makes of the states `shown`, for whoever has `seen` what it has of the chains, and the move that says so. `here`: the ledger that the market is in.
     pub fn resolve(&self, shown: Vec<Shown>, here: &Root, seen: &Seen) -> Result<Move, String> {
-        Ok(Move::Resolve { number: number(&self.key.rule, &shown, here, seen)?, evidence: Evidence::Shown(shown) })
+        Ok(Move::Resolve { number: number(&self.key.rule, &shown, here, seen)?, shown })
     }
 
     /// The owner's part of a redemption of `amount` of leg `leg`, and the record of what is left for `change`.
@@ -567,9 +532,19 @@ pub struct Holding<'a> {
 pub fn redeem_together(of: &[Holding<'_>], (to, fee): (To, u64), change: &PayTo, profile: BinZkProfile, seed: Hash) -> Result<Vec<(Move, Vec<NoteRecord>)>, String> {
     let seeds = |m: usize, i: usize| -> Hash { digest50(b"solana-squared.partition-redeem/v1", &[&seed, &[m as u8, i as u8]])[..32].try_into().expect("32 bytes") };
     let left = of.iter().enumerate().map(|(m, h)| h.notes.iter().enumerate().map(|(i, (o, _, n))| becomes(o, *n, None, change, &seeds(m, i))).collect::<Result<Vec<_>, _>>());
-    let left = left.collect::<Result<Vec<_>, _>>()?;
-    let records: Vec<Vec<NoteRecord>> = left.iter().map(|m| m.iter().flat_map(|p| p.1.clone()).collect()).collect();
-    let payout = Payout { to, fee, salt: spend_salt(&records.concat()) };
+    let mut left = left.collect::<Result<Vec<_>, _>>()?;
+    let mut flat = Vec::new();
+    let mut lengths = Vec::with_capacity(left.len());
+    for row in &mut left {
+        let start = flat.len();
+        for (_, records) in row {
+            flat.append(records);
+        }
+        lengths.push(flat.len() - start);
+    }
+    let payout = Payout { to, fee, salt: spend_salt(&flat) };
+    let mut flat = flat.into_iter();
+    let records = lengths.into_iter().map(move |n| flat.by_ref().take(n).collect::<Vec<_>>());
     let gone = |h: &Holding<'_>| {
         let pays = h.market.key.pays(&h.market.state.outcome.ok_or("the market has no outcome")?).ok_or("the market's basis")?;
         let worth = h.notes.iter().try_fold(0u128, |s, (_, leg, n)| Some(s + u128::from(*n) * u128::from(*pays.get(usize::from(*leg))?)));
@@ -763,13 +738,8 @@ impl Move {
                 put(b, &spend.to_bytes());
                 salt.iter().for_each(|w| b.extend(w.to_le_bytes()));
             }
-            Move::Resolve { number, evidence: Evidence::Words(words) } => {
+            Move::Resolve { number, shown } => {
                 b.push(3);
-                b.extend([*number, words.len() as u64].map(u64::to_le_bytes).as_flattened());
-                words.iter().for_each(|w| b.extend([&w.signer.to_le_bytes()[..], &w.number.to_le_bytes(), &w.signature].concat()));
-            }
-            Move::Resolve { number, evidence: Evidence::Shown(shown) } => {
-                b.push(11);
                 b.extend([*number, shown.len() as u64].map(u64::to_le_bytes).as_flattened());
                 shown.iter().for_each(|s| s.write(b));
             }
@@ -813,9 +783,9 @@ impl Move {
                     put_payout(b, &Payout { to: *to, fee: *fee, salt: [0; 4] });
                 }
             }
-            Move::Sweep { leg, salt } => {
+            Move::Burn { leg } => {
                 b.push(10);
-                salt.iter().chain([&u64::from(*leg)]).for_each(|w| b.extend(w.to_le_bytes()));
+                b.extend(leg.to_le_bytes());
             }
         }
     }
@@ -839,9 +809,8 @@ impl Move {
             }
             2 => Move::Pay { spend: spend(b)?, salt: read_root(b)? },
             3 => {
-                let (number, n) = (word(b)?, few(word(b)?)?);
-                let one = |b: &mut &[u8]| Some(Word { signer: u16::from_le_bytes(take(b)?), number: word(b)?, signature: take(b)? });
-                Move::Resolve { number, evidence: Evidence::Words((0..n).map(|_| one(b)).collect::<Option<_>>()?) }
+                let (number, n) = (word(b)?, word(b).filter(|n| *n <= u64::from(MOST_TIMES) * MOST_PATHS as u64)?);
+                Move::Resolve { number, shown: (0..n).map(|_| Shown::read(b)).collect::<Option<_>>()? }
             }
             4 => Move::Unwind,
             5 => {
@@ -872,11 +841,7 @@ impl Move {
                 };
                 Move::Take { name, notes, proof, to, signature }
             }
-            10 => Move::Sweep { salt: read_root(b)?, leg: u16::try_from(word(b)?).ok()? },
-            11 => {
-                let (number, n) = (word(b)?, word(b).filter(|n| *n <= u64::from(MOST_TIMES) * MOST_PATHS as u64)?);
-                Move::Resolve { number, evidence: Evidence::Shown((0..n).map(|_| Shown::read(b)).collect::<Option<_>>()?) }
-            }
+            10 => Move::Burn { leg: u16::from_le_bytes(take(b)?) },
             _ => return None,
         })
     }

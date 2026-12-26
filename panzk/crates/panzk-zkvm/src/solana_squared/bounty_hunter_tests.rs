@@ -1,0 +1,233 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+use dsig_slab::slab_circuit::LoadedSlabCircuit;
+
+use super::super::slot_encrypt::{GgmTicketMaster, Release, open_single_use_ticket, verify_all_ticket_columns};
+use super::*;
+
+const SIPHASH: [&[u8]; 2] =
+    [include_bytes!("../../../../../dsig-v2/crates/dsig-slab/descriptors/structured_siphash24.slbc"), include_bytes!("../../../../../dsig-v2/crates/dsig-slab/descriptors/structured_siphash24.slrn")];
+const BATCH: [&[u8]; 2] =
+    [include_bytes!("../../../../../dsig-v2/crates/dsig-slab/descriptors/structured_batch8.slbc"), include_bytes!("../../../../../dsig-v2/crates/dsig-slab/descriptors/structured_batch8.slrn")];
+
+fn w(i: u32) -> Form {
+    Form::word(i)
+}
+
+fn con(k: u64) -> Form {
+    Form { k, terms: vec![] }
+}
+
+/// `x = l`.
+fn is(x: u32, l: &Form) -> Row {
+    Row([con(0), con(0), w(x).xor(l)])
+}
+
+fn circuit(words: u32, public: &[u32], rows: Vec<Row>, muls: Vec<Mul>) -> Circuit {
+    Circuit { words, public: public.to_vec(), rows, muls, tables: vec![], reads: vec![] }
+}
+
+/// The circuit and an order for it, as bytes.
+fn bytes(c: &Circuit, inputs: &[u32]) -> [Vec<u8>; 2] {
+    let ins: Vec<(u32, u32)> = inputs.iter().zip(0..).map(|(w, v)| (*w, v)).collect();
+    let o = schedule(c, &ins, &[]).expect("the circuit of a test has an order");
+    [c.encode(), o.encode(c)]
+}
+
+fn adder(x: &Form, y: &Form, z: u32) -> Row {
+    Ops::default().adder(x, y, false, z).unwrap()
+}
+
+/// Search, then check in every way there is: the certificate, the interpreter's own reader and run of both circuits, and Lean's compiled check of the witness.
+fn hunt(name: &str, old: [&[u8]; 2], values: usize) -> Option<Upgrade> {
+    let weights = Weights::default();
+    let up = supercompile_slbc_slrn(old[0], old[1], &weights).unwrap()?;
+    let finder = [7; 32];
+    let cert = up.certificate(old[0], old[1], &finder);
+    // One whose inputs are all public is held to what a bounty asks; private-input circuits are refused by `check`.
+    let (c, o) = (Circuit::decode(old[0]).unwrap(), Order::decode(old[1]).unwrap());
+    let open = o.inputs.iter().all(|(w, at)| c.public.get(*at as usize) == Some(w));
+    if open {
+        check((old[0], old[1]), (&up.slbc, &up.slrn), &cert, &finder, &weights, values).unwrap();
+    } else {
+        assert_eq!(check((old[0], old[1]), (&up.slbc, &up.slrn), &cert, &finder, &weights, values), Err(HuntError::Refused("an input that is not of the prompt")));
+    }
+    assert!(run_ok(&Circuit::decode(&up.slbc).unwrap(), &Order::decode(&up.slrn).unwrap()));
+    let (a, b) = (LoadedSlabCircuit::from_slbc_bytes(old[0]).unwrap(), LoadedSlabCircuit::from_slbc_bytes(&up.slbc).unwrap());
+    let mut z = 0x9e37_79b9_7f4a_7c15u64;
+    let (mut fine, mut tried) = (0, 0);
+    for round in 0..64 {
+        let v: Vec<u64> = (0..values)
+            .map(|_| {
+                z = z.wrapping_mul(0xd134_2543_de82_ef95).wrapping_add(1);
+                let x = z ^ z >> 29;
+                match round % 4 {
+                    0 => x,
+                    1 => x & 7,
+                    2 => 0u64.wrapping_sub(x & 3),
+                    _ => x >> 32,
+                }
+            })
+            .collect();
+        let (p, q) = (a.run(old[1], &v).unwrap(), b.run(&up.slrn, &v).unwrap());
+        let public = |c: &LoadedSlabCircuit, w: &[u64]| c.pub_io_words().iter().map(|i| w[*i]).collect::<Vec<_>>();
+        let (pa, pb) = (public(&a, &p), public(&b, &q));
+        let (sa, sb) = (a.check_witness(&pa, &p).is_ok(), b.check_witness(&pb, &q).is_ok());
+        assert_eq!(sa, sb, "{name}: one of the circuits accepts {v:x?}");
+        tried += 1;
+        if sa {
+            fine += 1;
+            assert_eq!(pa, pb, "{name}: {v:x?}");
+        }
+    }
+    eprintln!("{name}: {:?} -> {:?}, words {:?}, weight {} -> {}, {} passes, {fine} of {tried} inputs accepted", up.before, up.after, up.words, up.before.weigh(&weights), up.after.weigh(&weights), up.passes.len());
+    if let Ok(dir) = std::env::var("BOUNTY_HUNTER_OUT") {
+        let put = |what: &str, b: &[u8]| std::fs::write(format!("{dir}/{name}.{what}"), b).unwrap();
+        put("old", old[0]);
+        put("new", &up.slbc);
+        put("order", &up.slrn);
+        put("passes", &encode_passes(&up.passes));
+    }
+    assert_eq!(supercompile_slbc_slrn(&up.slbc, &up.slrn, &weights).unwrap(), None, "{name}: the search stops where it can go no further");
+    Some(up)
+}
+
+/// `x = c * a + c * b`.
+fn two_products() -> Circuit {
+    let muls = vec![Mul([w(0), w(1), w(3), w(4)]), Mul([w(2), w(0), w(5), w(6)])];
+    circuit(8, &[0, 1, 2, 7], vec![adder(&w(3), &w(5), 7)], muls)
+}
+
+#[test]
+fn bounty_hunter_factors_two_products_into_one() {
+    let old = bytes(&two_products(), &[0, 1, 2]);
+    let up = hunt("factor", [&old[0], &old[1]], 3).unwrap();
+    assert_eq!((up.before.mul_rows, up.after.mul_rows), (2, 1));
+    assert!(up.passes.iter().any(|p| matches!(p, Pass::Factor { .. })));
+}
+
+#[test]
+fn bounty_hunter_leaves_products_whose_high_half_is_read() {
+    let mut c = two_products();
+    c.public.push(4);
+    let old = bytes(&c, &[0, 1, 2]);
+    assert_eq!(hunt("high-half", [&old[0], &old[1]], 3), None);
+}
+
+#[test]
+fn bounty_hunter_folds_masks_copies_powers_and_what_nothing_reads() {
+    // 0, 1 in; 2 = 0 & ff; 3 = 2 & f; 4 = 1 & f; 5 = 3 & 4; 6 = 4 & 3 again; 7 = 5 ^ 6 is zero; 8 = 16; 9, 10 = 8 * 5; 11, 12 = 0 * 1 and nobody asks; 13 = 9 + 7
+    let and = |a: Form, b: Form, x: u32| Row([a, b, w(x)]);
+    let rows = vec![
+        and(w(0), con(0xff), 2),
+        and(w(2), con(0xf), 3),
+        and(w(1), con(0xf), 4),
+        and(w(3), w(4), 5),
+        and(w(3), w(4), 6),
+        is(7, &w(5).xor(&w(6))),
+        is(8, &con(16)),
+        is(13, &w(9).xor(&w(7))),
+    ];
+    let muls = vec![Mul([w(8), w(5), w(9), w(10)]), Mul([w(0), w(1), w(11), w(12)])];
+    let old = bytes(&circuit(14, &[0, 1, 13], rows, muls), &[0, 1]);
+    let up = hunt("folds", [&old[0], &old[1]], 2).unwrap();
+    assert_eq!((up.after.mul_rows, up.after.and_rows, up.words[1]), (0, 2, 4), "one AND and the public word's row");
+}
+
+#[test]
+fn bounty_hunter_makes_a_carry_and_its_sum_one_row() {
+    let sum = w(0).xor(&w(1)).xor(&Form::doubled(2));
+    let old = bytes(&circuit(4, &[0, 1, 3], vec![carry_row(&w(0), &w(1), &con(0), 2), is(3, &sum)], vec![]), &[0, 1]);
+    let up = hunt("fuse", [&old[0], &old[1]], 2).unwrap();
+    assert_eq!((up.after.and_rows, up.words), (1, [4, 3]));
+}
+
+#[test]
+fn bounty_hunter_on_the_compilers_own_circuits() {
+    for (name, c, n) in [("siphash24", SIPHASH, 4), ("batch8", BATCH, 18)] {
+        let (d, o) = (Circuit::decode(c[0]).unwrap(), Order::decode(c[1]).unwrap());
+        assert_eq!((d.encode(), o.encode(&d)), (c[0].to_vec(), c[1].to_vec()), "{name}: read and written again");
+        if hunt(name, c, n).is_none() {
+            eprintln!("{name}: nothing lighter found, cost {:?}, {} words", d.cost(), d.words);
+        }
+    }
+}
+
+/// The network that reads an agent's letters.
+#[test]
+fn bounty_hunter_on_the_agents_brain() {
+    let brain = super::super::agent::brain::Brain::letters();
+    let (c, o) = brain.parts();
+    let began = std::time::Instant::now();
+    let order = Order::decode(o).unwrap();
+    if hunt("letters", [c, o], order.inputs.iter().map(|p| p.1 as usize + 1).max().unwrap_or(0)).is_none() {
+        let c = Circuit::decode(c).unwrap();
+        eprintln!("letters: nothing lighter found, cost {:?}, {} words", c.cost(), c.words);
+    }
+    eprintln!("letters: {:.1?} with its checks", began.elapsed());
+}
+
+#[test]
+fn bounty_hunter_refuses_what_a_receiver_must() {
+    let old = bytes(&two_products(), &[0, 1, 2]);
+    let old = (&old[0][..], &old[1][..]);
+    let weights = Weights::default();
+    let up = supercompile_slbc_slrn(old.0, old.1, &weights).unwrap().unwrap();
+    let new = (&up.slbc[..], &up.slrn[..]);
+    let cert = up.certificate(old.0, old.1, &[1; 32]);
+    assert!(check(old, new, &cert, &[1; 32], &weights, 3).is_ok());
+    assert_eq!(check(old, new, &cert, &[2; 32], &weights, 3), Err(HuntError::Refused("it names another finder")));
+    let mut other = cert.clone();
+    other[8..40].copy_from_slice(&[2; 32]);
+    assert!(check(old, new, &other, &[2; 32], &weights, 3).is_ok(), "whoever reads the circuit can name themselves: the envelope is what hides it");
+    assert_eq!(check(new, old, &cert, &[1; 32], &weights, 3), Err(HuntError::Refused("it is of other circuits")));
+    let none = Upgrade { slbc: old.0.to_vec(), slrn: old.1.to_vec(), passes: vec![], ..up.clone() };
+    assert_eq!(check(old, old, &none.certificate(old.0, old.1, &[1; 32]), &[1; 32], &weights, 3), Err(HuntError::Refused("it is no cheaper")));
+    // An order that marks all wires (including output wires) as fake inputs with `defs: []` is always refused because `given` is mandatory.
+    let c = Circuit::decode(new.0).unwrap();
+    let fake_order = Order { inputs: (0..c.words).map(|w| (w, w.min(2))).collect(), defs: vec![] };
+    let fake = Upgrade { slrn: fake_order.encode(&c), ..up.clone() };
+    assert_eq!(
+        check(old, (&fake.slbc, &fake.slrn), &fake.certificate(old.0, old.1, &[1; 32]), &[1; 32], &weights, 3),
+        Err(HuntError::Refused("an input that is not of the prompt")),
+    );
+    // An order that takes the answer as given reaches every word too, and nobody with the prompt alone could run it.
+    let mut o = Order::decode(new.1).unwrap();
+    o.inputs.push((*c.public.last().unwrap(), 0));
+    let told = Upgrade { slrn: o.encode(&c), ..up.clone() };
+    let r = check(old, (&told.slbc, &told.slrn), &told.certificate(old.0, old.1, &[1; 32]), &[1; 32], &weights, 3);
+    assert_eq!(r, Err(HuntError::Refused("an input that is not of the prompt")));
+    // So does one with two inputs exchanged, and it gives the words of another prompt.
+    let mut o = Order::decode(new.1).unwrap();
+    (o.inputs[0].1, o.inputs[1].1) = (o.inputs[1].1, o.inputs[0].1);
+    let turned = Upgrade { slrn: o.encode(&c), ..up.clone() };
+    let r = check(old, (&turned.slbc, &turned.slrn), &turned.certificate(old.0, old.1, &[1; 32]), &[1; 32], &weights, 3);
+    assert_eq!(r, Err(HuntError::Refused("an input that is not of the prompt")));
+    // And one that leaves a word out is none.
+    let mut o = Order::decode(new.1).unwrap();
+    o.defs.pop();
+    assert!(!run_ok(&c, &o));
+    assert_eq!(decode_passes(&encode_passes(&up.passes)), Ok(up.passes));
+}
+
+#[test]
+fn bounty_hunter_offer_opens_from_its_envelope_with_the_committees_releases() {
+    let old = bytes(&two_products(), &[0, 1, 2]);
+    let old = (&old[0][..], &old[1][..]);
+    let weights = Weights::default();
+    let up = supercompile_slbc_slrn(old.0, old.1, &weights).unwrap().unwrap();
+    let (n, t, epoch, slab, index) = (4, 3, 7, 3, 2);
+    let setup = Setup::new_single_use([0x51; 32], n).unwrap();
+    let mut masters: Vec<GgmTicketMaster> = (0..n).map(|i| GgmTicketMaster::from_seed(i, epoch, [i as u8 + 1; 32])).collect();
+    let trees: Vec<_> = masters.iter().map(|m| m.build_slab_tree(&setup, slab, 8).unwrap()).collect();
+    let roots: Vec<_> = trees.iter().map(|t| t.root()).collect();
+    let columns: Vec<_> = trees.iter().map(|t| t.open_column(index).unwrap()).collect();
+    let keys = verify_all_ticket_columns(&setup, epoch, slab, index, 8, &roots, &columns).unwrap();
+    let ticket = Ticket { setup: &setup, epoch, slab, index, threshold: t, keys: &keys, token: None };
+    let sealed = seal(&up, old, [9; 32], [1; 32], &weights, ticket, &[0x77; 32]).unwrap();
+    assert!(!sealed.to_bytes().windows(16).any(|w| up.slbc.windows(16).any(|v| v == w)), "nothing of the circuit is in the envelope");
+    let releases: Vec<Release> = masters.iter_mut().take(t).map(|m| m.release_and_puncture(&setup, slab, index).unwrap().into_release()).collect();
+    let (_, open) = open_single_use_ticket(&setup, t, &keys, &sealed, &releases).unwrap();
+    let SealedPayload::ZoleanSupercompilerBounty { submitter_owner, slbc_bytes, slrn_bytes, ratchet_cert_bytes, .. } = SealedPayload::from_bytes(&open).unwrap() else { panic!("another payload") };
+    assert!(check(old, (&slbc_bytes, &slrn_bytes), &ratchet_cert_bytes, &submitter_owner, &weights, 3).is_ok());
+    eprintln!("an offer of {} bytes is {} in its envelope", open.len(), sealed.to_bytes().len());
+}

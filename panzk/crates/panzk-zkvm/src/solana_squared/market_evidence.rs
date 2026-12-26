@@ -7,13 +7,14 @@
 //! * **a ledger** (Lean `PanZk.Zkvm.MarketEvidence`): a record of the state under its root ([`dsig_solana_wire::wind_out::account`]), and a way down from one of its blocks, to a word of
 //!   what the account's commitment is of. The state at a slot is that after its last batch, so a slot is read when a later one is settled;
 //! * **Solana** (Lean `Solana.MarketAccount`): the account as the last slot that wrote it left it, opened in that slot's bank step, and for every slot since that it wrote no such account;
-//! * **Ethereum** (Lean `Solana.MarketAccount`, `Dreggference.Finality.MarketBridge`, `Dreggference.Evm.MarketEvidence`): an execution state root anchored by a finalized Beacon / `EthStep` light-client store (or RLP header ancestry), a path in the state trie, and one in the account's storage.
+//! * **Ethereum** (Lean `Solana.MarketAccount`, `Dreggference.Evm.MarketEvidence`): the state root of a block under a final one, by its headers down from that block's hash (`EvmAncestry`), a path in the
+//!   state trie, and one in the account's storage. A state root alone names no block: the store of Ethereum's light client has the final beacon root and its execution state root and neither
+//!   the block's number nor its hash, so a head comes from an opening of the block hash under that beacon root, and never from a header that merely has the state root in it.
 
 use std::collections::BTreeMap;
 
 use dreggference_wire::solana_fill::evidence::state::{Header, header, storage_word};
 use dsig_solana_wire::claim_run::Reader;
-use dsig_solana_wire::keccak::{HostKeccak256, Keccak256Oracle};
 use dsig_solana_wire::ledger_run::{compress, wide};
 use dsig_solana_wire::wind_out;
 
@@ -66,7 +67,7 @@ impl Settled {
 }
 
 /// Consecutive slots of Solana that a receiver received the receipts of ([`crate::solana_slot::stream::WarmChainReceiver`]), each the child of the one before.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Slots(Vec<LightClientSlotAnchor>);
 
 impl Slots {
@@ -84,94 +85,150 @@ impl Slots {
         self.0.last().filter(|l| l.slot >= t)?;
         self.0.partition_point(|a| a.slot <= t).checked_sub(1)
     }
+
+    /// The slots, in their order.
+    pub fn iter(&self) -> impl Iterator<Item = &LightClientSlotAnchor> {
+        self.0.iter()
+    }
+
+    /// The first slot and the last, where there is one.
+    pub fn span(&self) -> Option<(u64, u64)> {
+        Some((self.0.first()?.slot, self.0.last()?.slot))
+    }
+
+    /// As a receiver keeps them. Whoever reads them back has them as its own.
+    pub fn write(&self, b: &mut Vec<u8>) {
+        b.extend((self.0.len() as u32).to_le_bytes());
+        for a in &self.0 {
+            let x = a.to_bytes();
+            b.extend((x.len() as u32).to_le_bytes());
+            b.extend(x);
+        }
+    }
+
+    pub fn read(b: &mut &[u8]) -> Option<Self> {
+        let mut all = Slots::default();
+        for _ in 0..u32::from_le_bytes(take(b, 4)?.try_into().ok()?) {
+            let n = u32::from_le_bytes(take(b, 4)?.try_into().ok()?) as usize;
+            all.push(LightClientSlotAnchor::from_bytes(take(b, n)?).ok()?).ok()?;
+        }
+        Some(all)
+    }
 }
 
-/// Number of public I/O words of `Dreggference.Finality.EthStep.stepCircuit` (`List.range 92`).
-pub const ETH_STEP_PUB_IO_WORDS: usize = 92;
-
-/// Start index of `sOut.stateRoot` (`sOut = 58`, `srootG sOut = 67..75`, 8 big-endian `u32` words) in `EthStep` public I/O.
-pub const ETH_STEP_OUT_STATE_ROOT_OFFSET: usize = 67;
-
-/// Extract the finalized 32-byte execution `stateRoot` from a verified `EthStep` 92-word public I/O vector (`EthStep.be32`).
-pub fn eth_step_out_state_root(step_pub_io: &[u64]) -> Result<[u8; 32], String> {
-    if step_pub_io.len() != ETH_STEP_PUB_IO_WORDS {
-        return Err("unexpected EthStep public I/O length".into());
-    }
-    let mut out = [0u8; 32];
-    for (i, &w) in step_pub_io[ETH_STEP_OUT_STATE_ROOT_OFFSET..ETH_STEP_OUT_STATE_ROOT_OFFSET + 8].iter().enumerate() {
-        let limb = u32::try_from(w).map_err(|_| "EthStep stateRoot word exceeds u32")?;
-        out[4 * i..4 * i + 4].copy_from_slice(&limb.to_be_bytes());
-    }
-    Ok(out)
+fn take<'a>(b: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
+    let (x, rest) = b.split_at_checked(n)?;
+    *b = rest;
+    Some(x)
 }
 
-/// State roots of consecutive blocks of an Ethereum chain, by number.
+/// Authenticated `(block_hash, state_root)` pair of an Ethereum block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlockAnchor {
+    pub hash: [u8; 32],
+    pub state_root: [u8; 32],
+}
+
+/// Authenticated block hashes and state roots of consecutive blocks of an Ethereum chain, by number.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Blocks(BTreeMap<u64, [u8; 32]>);
+pub struct Blocks(BTreeMap<u64, BlockAnchor>);
 
 impl Blocks {
-    /// Look up the anchored execution state root at `block_number`.
-    pub fn state_root(&self, block_number: u64) -> Option<&[u8; 32]> {
+    /// Look up the authenticated `(block_hash, state_root)` anchor at `block_number`.
+    pub fn block(&self, block_number: u64) -> Option<&BlockAnchor> {
         self.0.get(&block_number)
     }
 
-    /// Anchor a finalized execution `state_root` directly at `block_number` (e.g. from `LightHeader.execution` / `MarketBridge.followedWithBeacon`).
-    pub fn anchor_state_root(&mut self, block_number: u64, state_root: [u8; 32]) -> Result<(), String> {
-        if self.0.get(&block_number).is_some_and(|r| *r != state_root) {
-            return Err("conflicting finalized state root for block".into());
-        }
-        self.0.insert(block_number, state_root);
-        Ok(())
+    /// Look up the anchored execution block hash at `block_number`.
+    pub fn block_hash(&self, block_number: u64) -> Option<&[u8; 32]> {
+        self.0.get(&block_number).map(|b| &b.hash)
     }
 
-    /// Anchor `tip_header` against a Beacon-finalized execution `expected_state_root` and walk contiguous `parent_headers` backwards.
-    pub fn follow_from_state_root(
-        &mut self,
-        expected_state_root: &[u8; 32],
-        tip_header: &[u8],
-        parent_headers: &[Vec<u8>],
-    ) -> Result<u64, String> {
-        let tip_hash = HostKeccak256.keccak256(tip_header);
-        let tip = header(tip_header, &tip_hash)?;
-        if tip.state != *expected_state_root {
-            return Err("header state root does not match finalized Beacon state root".into());
-        }
-        self.anchor_state_root(tip.number, tip.state)?;
-        let (mut hash, mut child) = (tip.parent, tip);
-        for raw in parent_headers {
+    /// Look up the anchored execution state root at `block_number`.
+    pub fn state_root(&self, block_number: u64) -> Option<&[u8; 32]> {
+        self.0.get(&block_number).map(|b| &b.state_root)
+    }
+
+    /// How many followed blocks have a number strictly greater than `block_number`.
+    pub fn count_above(&self, block_number: u64) -> usize {
+        self.0.range((std::ops::Bound::Excluded(block_number), std::ops::Bound::Unbounded)).count()
+    }
+
+    /// Validate a contiguous chain of `headers` under `head` against already-followed blocks without mutating `self`.
+    pub fn parse_chain(&self, head: &[u8; 32], headers: &[Vec<u8>]) -> Result<Option<(Vec<(u64, BlockAnchor)>, Header)>, String> {
+        let (mut hash, mut child, mut all): ([u8; 32], Option<Header>, Vec<(u64, BlockAnchor)>) = (*head, None, Vec::with_capacity(headers.len()));
+        for raw in headers {
             let h = header(raw, &hash)?;
-            if h.number.checked_add(1) != Some(child.number) {
+            let anchor = BlockAnchor { hash, state_root: h.state };
+            if child.is_some_and(|c| h.number.checked_add(1) != Some(c.number))
+                || self.0.get(&h.number).is_some_and(|prev| *prev != anchor)
+            {
                 return Err("a header of another chain".into());
             }
-            self.anchor_state_root(h.number, h.state)?;
-            (hash, child) = (h.parent, h);
+            all.push((h.number, anchor));
+            (hash, child) = (h.parent, Some(h));
         }
-        Ok(tip.number)
+        Ok(child.map(|last| (all, last)))
     }
 
-    /// Anchor `tip_header` (and optional `parent_headers`) directly from a verified 92-word `EthStep` public I/O vector.
-    pub fn anchor_eth_step_io(
-        &mut self,
-        step_pub_io: &[u64],
-        tip_header: &[u8],
-        parent_headers: &[Vec<u8>],
-    ) -> Result<u64, String> {
-        let sr = eth_step_out_state_root(step_pub_io)?;
-        self.follow_from_state_root(&sr, tip_header, parent_headers)
+    /// Insert previously validated block anchors from [`Self::parse_chain`].
+    pub fn insert_parsed(&mut self, entries: Vec<(u64, BlockAnchor)>) {
+        self.0.extend(entries);
     }
 
     /// The blocks under the final block `head`: its header, its parent's and so on.
     pub fn follow(&mut self, head: &[u8; 32], headers: &[Vec<u8>]) -> Result<(), String> {
-        let (mut hash, mut child): ([u8; 32], Option<Header>) = (*head, None);
-        for raw in headers {
-            let h = header(raw, &hash)?;
-            if child.is_some_and(|c| h.number.checked_add(1) != Some(c.number)) || self.0.get(&h.number).is_some_and(|r| *r != h.state) {
-                return Err("a header of another chain".into());
-            }
-            self.0.insert(h.number, h.state);
-            (hash, child) = (h.parent, Some(h));
+        self.follow_to(head, headers).map(drop)
+    }
+
+    /// The same, and the last of the headers: the block before it has the hash that it names for its parent, and the number before its own. Nothing is kept of headers that are refused.
+    pub fn follow_to(&mut self, head: &[u8; 32], headers: &[Vec<u8>]) -> Result<Option<Header>, String> {
+        let Some((all, child)) = self.parse_chain(head, headers)? else {
+            return Ok(None);
+        };
+        self.insert_parsed(all);
+        Ok(Some(child))
+    }
+
+    /// Forget the lowest until at most `most` are left.
+    pub fn keep(&mut self, most: usize) {
+        while self.0.len() > most {
+            self.0.pop_first();
         }
-        Ok(())
+    }
+
+    /// The numbers of the blocks and their state roots.
+    pub fn iter(&self) -> impl Iterator<Item = (u64, &[u8; 32])> {
+        self.0.iter().map(|e| (*e.0, &e.1.state_root))
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// As a receiver keeps them. Whoever reads them back has them as its own.
+    pub fn write(&self, b: &mut Vec<u8>) {
+        b.extend((self.0.len() as u32).to_le_bytes());
+        for (n, anchor) in &self.0 {
+            b.extend(n.to_le_bytes());
+            b.extend(&anchor.hash);
+            b.extend(&anchor.state_root);
+        }
+    }
+
+    pub fn read(b: &mut &[u8]) -> Option<Self> {
+        let n = u32::from_le_bytes(take(b, 4)?.try_into().ok()?);
+        let one = |b: &mut &[u8]| {
+            let num = u64::from_le_bytes(take(b, 8)?.try_into().ok()?);
+            let hash: [u8; 32] = take(b, 32)?.try_into().ok()?;
+            let state_root: [u8; 32] = take(b, 32)?.try_into().ok()?;
+            Some((num, BlockAnchor { hash, state_root }))
+        };
+        (0..n).map(|_| one(b)).collect::<Option<_>>().map(Blocks)
     }
 }
 
@@ -216,6 +273,47 @@ fn data_at(data: &[u8], offset: u32) -> Option<Block> {
 }
 
 impl Shown {
+    fn check_solana(rule: &Rule, f: &Feed, address: &[u8; 32], offset: u32, wrote: &AccountInfoProof, silent: &[SilenceProof], slots: &Slots, known: &mut Known) -> Result<(), String> {
+        let first = slots.upto(wrote.slot).filter(|&i| slots.0[i].slot == wrote.slot)
+            .ok_or("a slot that this receiver has not received")?;
+        let account = wrote.verify(&slots.0[first])?;
+        if account.pubkey != *address {
+            return Err("another account".into());
+        }
+        let after = slots.0.get(first + 1..first + 1 + silent.len()).ok_or("a slot that this receiver has not received")?;
+        for (s, a) in silent.iter().zip(after) {
+            if s.address != *address {
+                return Err("another account".into());
+            }
+            s.verify(a)?;
+        }
+        let x = data_at(&account.data, offset).ok_or("the account has no such bytes")?;
+        let last = slots.0[first + silent.len()].slot;
+        for p in rule.paths().into_iter().filter(|p| p.feed == *f) {
+            let w = p.window;
+            if w.every == 0 {
+                return Err("zero sample interval".into());
+            }
+            let begin = wrote.slot.saturating_sub(w.start).div_ceil(w.every);
+            for i in begin..u64::from(w.count) {
+                let t = i.checked_mul(w.every).and_then(|d| w.start.checked_add(d)).ok_or("sample time overflow")?;
+                if t > last {
+                    break;
+                }
+                known.insert((f.clone(), t), x);
+            }
+        }
+        Ok(())
+    }
+
+    fn check_evm(f: &Feed, at: &[u8; 20], slot: &[u8; 32], time: u64, account: &[Vec<u8>], storage: &[Vec<u8>], blocks: &Blocks, known: &mut Known) -> Result<(), String> {
+        let root = blocks.state_root(time).ok_or("a block that this receiver does not have")?;
+        let mut word = storage_word(root, at, slot, account, storage)?;
+        word.reverse();
+        known.insert((f.clone(), time), le(&word));
+        Ok(())
+    }
+
     /// Check it by what the receiver has followed, and add what it shows of what `rule` asks. `here`: the market's own ledger.
     fn check(&self, rule: &Rule, here: &Root, seen: &Seen, known: &mut Known) -> Result<(), String> {
         match self {
@@ -232,27 +330,11 @@ impl Shown {
             }
             Shown::Solana { feed: f @ Feed::Solana { chain, address, offset }, wrote, silent } => {
                 let slots = seen.solana.get(chain).ok_or("a chain that this receiver does not follow")?;
-                let first = slots.0.iter().position(|a| a.slot == wrote.slot).ok_or("a slot that this receiver has not received")?;
-                let account = wrote.verify(&slots.0[first])?;
-                if account.pubkey != *address {
-                    return Err("another account".into());
-                }
-                let after = slots.0.get(first + 1..first + 1 + silent.len()).ok_or("a slot that this receiver has not received")?;
-                for (s, a) in silent.iter().zip(after) {
-                    if s.address != *address {
-                        return Err("another account".into());
-                    }
-                    s.verify(a)?;
-                }
-                let x = data_at(&account.data, *offset).ok_or("the account has no such bytes")?;
-                let times = rule.paths().into_iter().filter(|p| p.feed == *f).flat_map(|p| p.window.times());
-                known.extend(times.filter(|t| slots.upto(*t).is_some_and(|i| (first..=first + silent.len()).contains(&i))).map(|t| ((f.clone(), t), x)));
+                Self::check_solana(rule, f, address, *offset, wrote, silent, slots, known)?;
             }
             Shown::Evm { feed: f @ Feed::Evm { chain, account: at, slot }, time, account, storage } => {
-                let root = seen.evm.get(chain).and_then(|b| b.0.get(time)).ok_or("a block that this receiver does not have")?;
-                let mut word = storage_word(root, at, slot, account, storage)?;
-                word.reverse();
-                known.insert((f.clone(), *time), le(&word));
+                let blocks = seen.evm.get(chain).ok_or("a block that this receiver does not have")?;
+                Self::check_evm(f, at, slot, *time, account, storage, blocks, known)?;
             }
             _ => return Err("evidence of another kind than its feed".into()),
         }
@@ -263,6 +345,47 @@ impl Shown {
         match self {
             Shown::Ledger { feed, time, .. } | Shown::Evm { feed, time, .. } => Some((feed, *time)),
             Shown::Solana { .. } => None,
+        }
+    }
+
+    /// What this alone shows of what `rule` asks, for whoever has `seen` this much: the blocks of its feed at the times that it shows. `Err` where it is not so, where the receiver has not
+    /// followed the chain so far, and where the rule asks nothing of it.
+    pub fn shows(&self, rule: &Rule, here: &Root, seen: &Seen) -> Result<Known, String> {
+        if self.time().is_some_and(|(f, t)| !rule.asks(f, t)) {
+            return Err("evidence that the rule does not ask".into());
+        }
+        let mut known = Known::new();
+        self.check(rule, here, seen, &mut known)?;
+        if known.is_empty() { Err("evidence that the rule does not ask".into()) } else { Ok(known) }
+    }
+
+    /// Check an EVM proof directly against `blocks` without cloning them into a [`Seen`].
+    pub fn shows_evm(&self, rule: &Rule, blocks: &Blocks) -> Result<Known, String> {
+        let Shown::Evm { feed: f @ Feed::Evm { account: at, slot, .. }, time, account, storage } = self else {
+            return Err("evidence of another kind than its feed".into());
+        };
+        if !rule.asks(f, *time) {
+            return Err("evidence that the rule does not ask".into());
+        }
+        let mut known = Known::new();
+        Self::check_evm(f, at, slot, *time, account, storage, blocks, &mut known)?;
+        if known.is_empty() { Err("evidence that the rule does not ask".into()) } else { Ok(known) }
+    }
+
+    /// Check a Solana proof directly against `slots` without cloning them into a [`Seen`].
+    pub fn shows_solana(&self, rule: &Rule, slots: &Slots) -> Result<Known, String> {
+        let Shown::Solana { feed: f @ Feed::Solana { address, offset, .. }, wrote, silent } = self else {
+            return Err("evidence of another kind than its feed".into());
+        };
+        let mut known = Known::new();
+        Self::check_solana(rule, f, address, *offset, wrote, silent, slots, &mut known)?;
+        if known.is_empty() { Err("evidence that the rule does not ask".into()) } else { Ok(known) }
+    }
+
+    /// The feed that it is of.
+    pub fn feed(&self) -> &Feed {
+        match self {
+            Shown::Ledger { feed, .. } | Shown::Evm { feed, .. } | Shown::Solana { feed, .. } => feed,
         }
     }
 }
@@ -335,11 +458,6 @@ impl Shown {
     }
 
     pub fn read(b: &mut &[u8]) -> Option<Self> {
-        fn take<'a>(b: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
-            let (x, rest) = b.split_at_checked(n)?;
-            *b = rest;
-            Some(x)
-        }
         let u32_ = |b: &mut &[u8]| Some(u32::from_le_bytes(take(b, 4)?.try_into().ok()?));
         let u64_ = |b: &mut &[u8]| Some(u64::from_le_bytes(take(b, 8)?.try_into().ok()?));
         let part = |b: &mut &[u8]| {

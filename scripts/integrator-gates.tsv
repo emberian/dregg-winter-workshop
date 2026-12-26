@@ -983,6 +983,7 @@ census	panzk-unimodular-clearing	test:adversarial_cohort_sim	-	-	light	-	-
 scenarios	solana-squared-node	test:chaos_netsim	-	storm:: scenario::	light	-	--nocapture
 scenarios	solana-squared-node	test:samasika_consensus	-	storm:: scenario::	heavy	CHAOS_THREADS=2 GATE_GB=6	--nocapture --test-threads=1
 scenarios	solana-squared-node	lib	-	core::shelf::tests	light	-	-
+flow-share-proof	panzk-zkvm	lib	-	flow_share_proof::tests accountable_liveness::tests	light	-	-
 double-seal	solana-squared-node	test:watchtower_doubleseal_slash	-	-	light	-	--nocapture
 focil	solana-squared-node	lib	-	inclusion::tests	light	-	-
 focil	solana-squared-node	test:chaos_netsim	-	what_a_member_lists_is_in_the_batch_or_the_batch_has_no_seal	light	-	--nocapture

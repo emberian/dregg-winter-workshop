@@ -122,20 +122,39 @@ impl Committee<'_> {
         cts: &[(u32, &[u8])],
         releases: &[Release],
     ) -> Result<KeyPart, Error> {
-        let valid: Vec<&Release> = releases
-            .iter()
-            .filter(|r| self.check(id, r).is_ok())
-            .collect();
-        let mut chosen: Vec<Release> = Vec::with_capacity(self.t);
-        for r in valid {
-            if chosen.len() < self.t && chosen.iter().all(|c| c.member != r.member) {
-                chosen.push(r.clone());
+        let mut seen = vec![false; self.setup.n];
+        let mut chosen = Vec::with_capacity(self.t);
+        let mut keys = Vec::with_capacity(self.t);
+
+        for r in releases {
+            if r.member >= seen.len() || seen[r.member] {
+                continue;
+            }
+
+            let Ok(z) = self.checked(id, r) else {
+                continue;
+            };
+
+            seen[r.member] = true;
+            keys.push((r.member, z));
+            chosen.push(r);
+
+            if keys.len() == self.t {
+                break;
             }
         }
-        let key = self.combine(id, &chosen)?;
-        let entries: Vec<Entry> = cts
-            .iter()
-            .map(|&(ticket, ct)| match key.open(ct) {
+
+        if keys.len() < self.t {
+            return Err(Error::TooFew);
+        }
+
+        let public = self.all_public_keys(id);
+        let ctx = super::cipher::BlockCtx::new(
+            self.setup, self.slot, self.t, self.mode, *id, &public,
+        );
+
+        let entries: Vec<Entry> = cts.iter()
+            .map(|&(ticket, ct)| match ctx.open(&keys, ct) {
                 Ok((tape, _)) => Entry::Opened { ticket, tape },
                 Err(_) => Entry::Void { ticket },
             })
@@ -143,7 +162,7 @@ impl Committee<'_> {
         let void = entries.iter().any(|e| matches!(e, Entry::Void { .. }));
         Ok(KeyPart {
             entries,
-            keys: void.then_some(chosen),
+            keys: void.then(|| chosen.into_iter().cloned().collect()),
         })
     }
 

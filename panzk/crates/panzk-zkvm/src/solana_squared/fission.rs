@@ -408,6 +408,9 @@ pub struct Book {
     owed: RefCell<BTreeMap<(Digest, Root, u64), i64>>,
     /// What the legs of markets of baskets leave to their stores, less what the stores moved: by transaction, market and asset.
     stores: RefCell<BTreeMap<Place, i128>>,
+    /// The notes made of what others paid in, by transaction, account of notes and commitment, and those that boxes asked for ([`super::note_box`]).
+    noted: RefCell<BTreeMap<(Digest, Key, [u8; 32]), u64>>,
+    boxed: RefCell<BTreeMap<(Digest, Key, [u8; 32]), u64>>,
     /// The accounts whose legs' proofs sign their transactions, and those whose word a house's calls are ([`super::home`]).
     signed: RefCell<BTreeSet<(Digest, Key)>>,
     called: RefCell<BTreeSet<(Digest, Key)>>,
@@ -477,6 +480,16 @@ impl Book {
         *self.owed.borrow_mut().entry((tx, order, lamports)).or_default() -= 1;
     }
 
+    /// The account `notes` makes `note` in `tx`.
+    pub(super) fn makes_note(&self, tx: Digest, notes: Key, note: [u8; 32]) {
+        *self.noted.borrow_mut().entry((tx, notes, note)).or_default() += 1;
+    }
+
+    /// A box in `tx` pays for `note` in the account `notes`.
+    pub(super) fn asks_note(&self, tx: Digest, notes: Key, note: [u8; 32]) {
+        *self.boxed.borrow_mut().entry((tx, notes, note)).or_default() += 1;
+    }
+
     /// The leg `st` of a market of baskets leaves `rest` to its stores.
     pub(super) fn stores_owe(&self, st: &LegStatement, rest: &[Delta]) {
         rest.iter().for_each(|d| *self.stores.borrow_mut().entry((st.tx, st.key, d.asset)).or_default() += i128::from(d.delta));
@@ -531,6 +544,10 @@ impl Book {
         }
         if self.owed.borrow().values().any(|n| *n != 0) {
             return Err("a child's order that is not delivered, or not paid for".into());
+        }
+        let noted = self.noted.borrow();
+        if self.boxed.borrow().iter().any(|(k, n)| noted.get(k).is_none_or(|m| m < n)) {
+            return Err("a box that pays for a note that is not made".into());
         }
         if self.stores.borrow().values().any(|n| *n != 0) {
             return Err("a market's stores do not move what its deposits do".into());

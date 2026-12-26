@@ -280,6 +280,9 @@ impl SlotBlindCommittee {
     /// The builder's opening of the batch that `lane` locked with `orders`, from the members' releases for its
     /// identity. Nothing for a batch without orders.
     pub fn open(&self, lane: &Lane, anchor: &Digest, batch: usize, orders: &[SlotSealedOrder], releases: &[FullRelease]) -> Result<DirectoryFreeWitness, SlotBlindError> {
+        if orders.is_empty() {
+            return Ok(DirectoryFreeWitness::Empty);
+        }
         let cts = listed(orders)?;
         let spec = spec(lane, anchor, self.threshold, self.mode);
         Ok(build_directory_free_witness(&self.setup, self.trees(), &self.admitted, batch, &spec, &cts, releases)?)

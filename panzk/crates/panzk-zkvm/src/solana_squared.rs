@@ -23,9 +23,14 @@
 //! * [`payword`]: accounts a payer streams from, a hash a payment, settled by one leg whatever their number;
 //! * [`atomic`]: one step of several people in instances that know nothing of each other, done whole or not at all by the word of a chain of others;
 //! * [`partition_market`]: accounts whose claims add up: cells, tranches, term loans and forecasts, paid out of one hoard whatever happens;
-//! * [`market_rule`], [`market_evidence`]: what such a market comes to, as a function of the states of ledgers, of Solana and of Ethereum, and what shows it; [`portfolio`]: programs over several markets;
+//! * [`market_rule`], [`market_evidence`]: what such a market comes to, as a function of the states of ledgers, of Solana and of Ethereum, and what shows it; [`portfolio`]: programs over several markets, and [`polytope_margin`]: one collateral under all of them;
+//! * [`l2_rollup_finality`]: blocks of Base and of Robinhood Chain from a final state of Ethereum's, for markets and fills there;
 //! * [`shielded_dispatch`]: cells where credentialed providers serve a demand together, at prices that all see, by plans that nobody does;
+//! * [`evm_vk_account`]: accounts whose state is Ethereum's, a token's ledger under a Merkle-Patricia root, and one transaction over them, Solana's accounts and
+//!   shielded notes (`SolanaSquaredEvmAccount.lean`);
 //! * [`basket_market`]: accounts where orders on baskets of goods meet, a batch at a time, at one price a good;
+//! * [`autopoietic_venue`]: a venue whose reserves are owned by shares that notes hold, and which pays for the depth, the news of other chains, the lighter circuits and
+//!   the batches it needs;
 //! * [`clock`]: sequential hash steps beside a ledger's slots, for receivers that do not take a proposer's word for time;
 //! * [`qwen_gate`]: accounts that hold many withdrawals and release each on the verdict of a 24-layer language model, by a
 //!   receipt, a matured bond or time;
@@ -33,20 +38,28 @@
 //!   `solanaSquaredStepBook`;
 //! * [`vault`]: treasuries that count what they release, under circuits admitted for a floor;
 //! * [`self_upgrade`]: such a treasury replacing its own key by a proof, batch by batch;
+//! * [`frozen_subasset_unwind`]: a note of a right leaves a frozen vault, for what the right is worth at the venue that issued it (`FinancialNonGriefdomCapstone.lean`);
 //! * [`credentials`]: who may come to a venue by a credential that says nothing else of them, a spent note shown innocent without
 //!   saying which, and one act a credential a scope (`CredentialGate.lean`);
 //! * `devnet` and `lifecycle` (feature `devnet`): the L1 vault in LiteSVM, and an instance's life against it, for the
 //!   `solana_squared` program;
-//! * [`focil`]: what the seats have seen for a batch, and which batches they sign for it: a leader leaves out nothing that there is room for
-//!   (`FocilInclusionList.lean`);
 //! * [`blind_seq`]: orders sealed to a round of the committee, ordered as ciphertexts and opened by the batch it locks
 //!   (`BlindSequencing.lean`);
+//! * [`focil`]: what the seats have seen for a batch, and which batches they sign for it: a leader leaves out nothing that there is room for
+//!   (`FocilInclusionList.lean`);
+//! * [`forced_inbox`]: a queue on Ethereum, Base or Robinhood Chain that a vault has to take from, and entries that anybody may carry to Solana (`ForcedInclusionInbox.lean`);
 //! * [`slot_encrypt`]: orders sealed to the whole committee under one short lattice ciphertext, opened by the keys
 //!   its members release for the batch they lock, and what an order that does not open pays (`SlotEncryption.lean`);
+//! * [`venue_superposition`]: every sealed payload in a cell of one length, and flow orders of several markets under one key
+//!   that do not say which market they are for until their batch is opened (`MultiVenueSuperposition.lean`);
 //! * [`samasika`]: who may make a slot's block, by a draw that stays private until the block is out, and which chain to follow
 //!   (`Samasika/*.lean`, `SamasikaBook.lean`);
 //! * [`samasika_keys`]: a producer's key, which forgets the slots behind it, and the file it lives in
 //!   (`Samasika/KeySchedule.lean`, `Samasika/ForwardSecure.lean`);
+//! * [`accountable_liveness`]: seats that keep silent pay for it, and from half the window on whoever proves a batch settles it
+//!   (`AccountableLivenessAndTakeover.lean`);
+//! * [`flow_share_proof`]: a seat's key by which its share of a batch's sum is checked, and the proof that a share is that seat's
+//!   (`FlowShareCheck.lean`);
 //! * [`economics`]: what an action pays, and how much a bonded sequencer may promise (`SequencerEconomics.lean`);
 //! * `simulator` (tests): an instance over several epochs with people in it who cheat;
 //! * [`operator`]: committee certificates and hand-offs, and the operator's faults
@@ -55,23 +68,31 @@
 //! **A child instance** settles on its parent as a [`VkAccount`]: its key names the child's
 //! configuration, its commitment is the child's state, and its `port` is what the parent holds for
 //! it (Lean `Kids.cons port`). A leg pays out of the port and no more: [`State::apply`] refuses a
-//! port that would go below zero whatever the child's proof says.
+//! port that would go below zero whatever the child's proof says. The one asset that an account may owe is a
+//! bearer asset of its own ([`Backend::sub_asset_owner`]): what it owes is what others hold.
 
+pub mod accountable_liveness;
 pub mod agent;
 pub mod agile;
 pub mod atomic;
+pub mod autopoietic_venue;
 pub mod basket_market;
 pub mod batch;
 pub mod blind_seq;
 pub mod bounty;
+pub mod bounty_hunter;
+pub mod canonical_markets;
 pub mod certified;
 pub mod clock;
 pub mod collection;
 pub mod credentials;
+pub mod dark_ladder;
 #[cfg(feature = "devnet")]
 pub mod devnet;
 pub mod economics;
 pub mod evidence;
+pub mod evm_onboarding;
+pub mod evm_vk_account;
 pub mod fission;
 pub mod fission_child;
 pub mod fission_clmm;
@@ -80,23 +101,29 @@ pub mod flow_curve;
 pub mod flow_handover;
 pub mod flow_keeper;
 pub mod flow_settle;
-pub mod focil;
+pub mod flow_share_proof;
 #[cfg(test)]
 mod refusals;
+pub mod focil;
+pub mod forced_inbox;
+pub mod frozen_subasset_unwind;
 pub mod gate;
 pub mod guarded_wallet;
 pub mod home;
+pub mod l2_rollup_finality;
 #[cfg(feature = "devnet")]
 pub mod lifecycle;
 pub mod market_evidence;
 pub mod market_rule;
 pub mod mempool;
+pub mod note_box;
 pub mod operator;
 pub mod partition_hall;
 pub mod partition_key;
 pub mod partition_market;
 pub mod partition_split;
 pub mod payword;
+pub mod polytope_margin;
 pub mod portfolio;
 pub mod pq_wallet;
 pub mod private_l3;
@@ -104,6 +131,7 @@ pub mod qwen_gate;
 pub mod routed_nullifiers;
 pub mod samasika;
 pub mod samasika_keys;
+pub mod scoring_dealer;
 pub mod sealed_queue;
 pub mod self_upgrade;
 pub mod shielded_amm;
@@ -118,6 +146,7 @@ pub mod step;
 mod tape;
 pub mod tree;
 pub mod vault;
+pub mod venue_superposition;
 pub mod wallet_book;
 
 use std::collections::BTreeMap;
@@ -157,6 +186,17 @@ pub fn balanced(x: &[(Asset, i128)]) -> bool {
 
 fn solvent(x: &[(Asset, i128)]) -> bool {
     x.iter().all(|e| e.1 >= 0)
+}
+
+/// Whether `a` is a bearer asset that the account at `home` alone issues (Lean `isHomeSubAsset`).
+fn is_home_sub_asset<P>(cfg: &Rules<'_>, be: &impl Backend<P>, home: &Key, a: Asset) -> bool {
+    let own = |(h, kind): (Key, u64)| h == *home && scoring_dealer::derive_drg_right_sub_asset(home, kind) == a;
+    a != NATIVE && !(cfg.bridged)(a) && be.sub_asset_owner(a).is_some_and(own)
+}
+
+/// Nothing below zero but what the account at `home` issued of its own bearer assets (Lean `portSolvent`).
+fn port_solvent<P>(cfg: &Rules<'_>, be: &impl Backend<P>, home: &Key, port: &[(Asset, i128)]) -> bool {
+    port.iter().all(|e| e.1 >= 0 || is_home_sub_asset(cfg, be, home, e.0))
 }
 
 /// Add `n` of `a`.
@@ -590,6 +630,12 @@ pub trait Backend<P> {
     fn handover(&self, vk: &Digest, tx: &Digest, key: &Key, nonce: u64, next: &Digest, p: &P) -> bool;
     /// A proof that a key refines a floor.
     fn floor(&self, floor: &Digest, vk: &Digest, p: Option<&P>) -> bool;
+    /// The account that issues the bearer asset `a`, and the kind it is of (Lean `Config.subAssetOwner`). The kernel derives the asset again from the two. A receiver that
+    /// knows of none takes no account that owes anything.
+    fn sub_asset_owner(&self, a: Asset) -> Option<(Key, u64)> {
+        let _ = a;
+        None
+    }
 }
 
 /// Why the kernel refuses an action.
@@ -749,7 +795,7 @@ impl State {
                 return Err(Refused::Leg);
             }
             let after = v.after(g)?;
-            if !solvent(&after.port) {
+            if !port_solvent(cfg, be, &g.key, &after.port) {
                 return Err(Refused::Port);
             }
             flow.extend(of_deltas(&g.deltas));
@@ -1008,6 +1054,55 @@ mod tests {
             let cell = VkAccount { vk: d(FOLDED), floor: Some(d(FLOOR5)), commitment: d(90), port: vec![(USD, 200), (NATIVE, 30)], nonce: 1_024 };
             assert_eq!(s.accounts.get(&d(CELL)).unwrap(), Some(&Account::Vk(cell)));
             assert_eq!((s.supply(USD), vault(&s, USD), s.fees), (460, 460, 5));
+        });
+    }
+
+    /// Lean `portSolvent`, `subAsset_sole_issuer_backed`: an account issues its own bearer asset, and owes what others hold of it. Nobody else owes any, and it owes nothing else.
+    #[test]
+    fn an_account_owes_its_own_bearer_asset_alone() {
+        struct Knows(Asset);
+        impl Backend<()> for Knows {
+            fn builtin(&self, st: &SvmStatement, p: &()) -> bool {
+                Be.builtin(st, p)
+            }
+            fn bytecode(&self, st: &SvmStatement, p: &()) -> bool {
+                Be.bytecode(st, p)
+            }
+            fn leg(&self, vk: &Digest, st: &LegStatement, p: &()) -> bool {
+                Be.leg(vk, st, p)
+            }
+            fn handover(&self, vk: &Digest, tx: &Digest, k: &Key, n: u64, next: &Digest, p: &()) -> bool {
+                Be.handover(vk, tx, k, n, next, p)
+            }
+            fn floor(&self, f: &Digest, vk: &Digest, p: Option<&()>) -> bool {
+                Be.floor(f, vk, p)
+            }
+            fn sub_asset_owner(&self, a: Asset) -> Option<(Key, u64)> {
+                (a == self.0).then(|| (d(POOL), 3))
+            }
+        }
+        const HOLDER: u8 = 5;
+        let share = scoring_dealer::derive_drg_right_sub_asset(&d(POOL), 3);
+        let mut s = start();
+        s.accounts.put(d(HOLDER), Account::Vk(VkAccount { vk: d(ANY), floor: None, commitment: d(0), port: vec![(NATIVE, 300)], nonce: 0 })).unwrap();
+        with(0, |cfg| {
+            let issue = |n: i64, t| exec(t, &[], &[(POOL, 1, &[(share, -n), (NATIVE, 100)]), (HOLDER, 1, &[(share, n), (NATIVE, -100)])], &[], 0);
+            let of = |s: &State, k| net(&s.accounts.get(&d(k)).unwrap().unwrap().holds(), share);
+            let t = s.apply(cfg, &Knows(share), &issue(40, 6)).unwrap();
+            assert_eq!((of(&t, POOL), of(&t, HOLDER), t.supply(share)), (-40, 40, 0));
+            // Back again, and no more than there are.
+            let back = t.apply(cfg, &Knows(share), &issue(-40, 7)).unwrap();
+            assert_eq!((of(&back, POOL), of(&back, HOLDER)), (0, 0));
+            assert_eq!(t.apply(cfg, &Knows(share), &issue(-41, 7)).unwrap_err(), Refused::Port);
+            // A receiver that does not know the asset, one that is told of another preimage, somebody else's issue, and another asset.
+            assert_eq!(s.apply(cfg, &Be, &issue(40, 6)).unwrap_err(), Refused::Port);
+            let other = exec(6, &[], &[(POOL, 1, &[(share ^ 1, -40)]), (HOLDER, 1, &[(share ^ 1, 40)])], &[], 0);
+            assert_eq!(s.apply(cfg, &Knows(share ^ 1), &other).unwrap_err(), Refused::Port);
+            assert_eq!(s.apply(cfg, &Knows(share), &other).unwrap_err(), Refused::Port);
+            let theirs = exec(6, &[], &[(HOLDER, 1, &[(share, -40)]), (POOL, 1, &[(share, 40)])], &[], 0);
+            assert_eq!(s.apply(cfg, &Knows(share), &theirs).unwrap_err(), Refused::Port);
+            let lamports = exec(6, &[], &[(POOL, 1, &[(NATIVE, -301)]), (HOLDER, 1, &[(NATIVE, 301)])], &[], 0);
+            assert_eq!(s.apply(cfg, &Knows(share), &lamports).unwrap_err(), Refused::Port);
         });
     }
 

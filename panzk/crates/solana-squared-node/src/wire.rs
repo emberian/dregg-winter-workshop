@@ -36,6 +36,11 @@ use panzk_zkvm::solana_squared::blind_seq::{
 };
 use panzk_zkvm::solana_squared::collection::{CollectionKey, CollectionLeg};
 use panzk_zkvm::solana_squared::agile;
+use panzk_zkvm::solana_squared::bounty_hunter::Weights as KernelWeights;
+use panzk_zkvm::solana_squared::dark_ladder::DarkLadderKey;
+use panzk_zkvm::solana_squared::evm_vk_account;
+use panzk_zkvm::solana_squared::note_box::NoteBox;
+use panzk_zkvm::solana_squared::scoring_dealer::DealerKey;
 use panzk_zkvm::solana_squared::bounty;
 use panzk_zkvm::solana_squared::evidence::{Aside, Exit, Proof, SolanaProof, StepProof, VkDesc};
 use panzk_zkvm::solana_squared::fission::{Ask, Filled, Order as FissionOrder, Pool, PoolKey, PoolLeg, Rate, Terms as PoolTerms};
@@ -899,6 +904,41 @@ pub fn read_contract(r: &mut BinReader<'_>) -> Option<bounty::Contract> {
 }
 
 
+/// Largest `(SLBC, SLRN)` or supercompiler certificate payload accepted on the wire (`16 MiB`).
+pub const MOST_KERNEL: usize = 16 << 20;
+
+pub fn write_kernel_bounty_terms(w: &mut BinWriter, t: &bounty::KernelTerms) {
+    w.fixed(&t.owner);
+    w.fixed(&t.sponsor);
+    [t.reward, t.given, t.weights.mul, t.weights.and, t.weights.shifted, t.weights.shout, t.max_steps, t.max_nodes, t.number]
+        .into_iter()
+        .for_each(|n| w.u64(n));
+}
+
+pub fn read_kernel_bounty_terms(r: &mut BinReader<'_>) -> Option<bounty::KernelTerms> {
+    Some(bounty::KernelTerms {
+        owner: r.fixed()?,
+        sponsor: r.fixed()?,
+        reward: r.u64()?,
+        given: r.u64()?,
+        weights: KernelWeights { mul: r.u64()?, and: r.u64()?, shifted: r.u64()?, shout: r.u64()? },
+        max_steps: r.u64()?,
+        max_nodes: r.u64()?,
+        number: r.u64()?,
+    })
+}
+
+pub fn write_kernel_contract(w: &mut BinWriter, c: &bounty::KernelContract) {
+    w.bytes(&c.slbc);
+    w.bytes(&c.slrn);
+    w.u64(c.principal);
+    w.u64(c.bounty);
+}
+
+pub fn read_kernel_contract(r: &mut BinReader<'_>) -> Option<bounty::KernelContract> {
+    Some(bounty::KernelContract { slbc: r.vec(MOST_KERNEL)?, slrn: r.vec(MOST_KERNEL)?, principal: r.u64()?, bounty: r.u64()? })
+}
+
 pub fn write_vk_desc(w: &mut BinWriter, d: &VkDesc) -> Result<(), String> {
     match d {
         VkDesc::Signer(pk) => {
@@ -949,6 +989,27 @@ pub fn write_vk_desc(w: &mut BinWriter, d: &VkDesc) -> Result<(), String> {
             t.write(&mut b);
             w.bytes(&b);
         }
+        VkDesc::NoteBox => w.u8(30),
+        VkDesc::KernelBounty(t) => {
+            w.u8(24);
+            write_kernel_bounty_terms(w, t);
+        }
+        VkDesc::ScoringDealer(k) => {
+            w.u8(26);
+            w.bytes(&k.to_bytes());
+        }
+        VkDesc::DarkLadder(k) => {
+            w.u8(27);
+            w.fixed(&k.to_bytes());
+        }
+        VkDesc::AutopoieticVenue(k) => {
+            w.u8(29);
+            w.bytes(&k.to_bytes());
+        }
+        VkDesc::EvmAccount(t) => {
+            w.u8(25);
+            w.bytes(&t.to_bytes());
+        }
         VkDesc::Bounty(t) => {
             w.u8(7);
             write_bounty_terms(w, t);
@@ -986,6 +1047,12 @@ pub fn read_vk_desc(r: &mut BinReader<'_>) -> Option<VkDesc> {
         23 => VkDesc::Child(Code { tree: r.root()? }),
         20 => VkDesc::Collection(CollectionKey { name: String::from_utf8(r.vec(64)?).ok()?, pieces: [r.fixed()?, r.fixed()?, r.fixed()?], moving: r.fixed()? }),
         8 => VkDesc::Agent(agent::Terms::from_bytes(r.slice(agent::MOST_TERMS)?)?),
+        30 => VkDesc::NoteBox,
+        24 => VkDesc::KernelBounty(read_kernel_bounty_terms(r)?),
+        25 => VkDesc::EvmAccount(Box::new(evm_vk_account::Terms::from_bytes(r.slice(512)?)?)),
+        26 => VkDesc::ScoringDealer(DealerKey::from_bytes(r.slice(256)?)?),
+        27 => VkDesc::DarkLadder(DarkLadderKey::from_bytes(&r.fixed::<24>()?)?),
+        29 => VkDesc::AutopoieticVenue(Box::new(panzk_zkvm::solana_squared::autopoietic_venue::VenueKey::from_bytes(r.slice(1 << 20)?)?)),
         7 => VkDesc::Bounty(read_bounty_terms(r)?),
         22 => {
             let mut b = r.slice(1 << 14)?;
@@ -1319,6 +1386,50 @@ pub fn write_claim_proof(w: &mut BinWriter, p: &Proof) -> Result<(), String> {
                 }
                 write_claim_proof(w, c)?;
             }
+        }
+        Proof::NoteBox(b) => {
+            w.u8(30);
+            w.fixed(&b.to_bytes());
+        }
+        Proof::KernelBounty(l) => {
+            w.u8(24);
+            write_kernel_bounty_terms(w, &l.terms);
+            write_kernel_contract(w, &l.before);
+            match &l.action {
+                bounty::KernelMove::Fund { principal, bounty } => {
+                    w.u8(0);
+                    w.u64(*principal);
+                    w.u64(*bounty);
+                }
+                bounty::KernelMove::Pay { lamports } => {
+                    w.u8(1);
+                    w.u64(*lamports);
+                }
+                bounty::KernelMove::Improve { slbc, slrn, certificate, finder } => {
+                    w.u8(2);
+                    w.bytes(slbc);
+                    w.bytes(slrn);
+                    w.bytes(certificate);
+                    w.fixed(finder);
+                }
+                bounty::KernelMove::Refund { lamports } => {
+                    w.u8(3);
+                    w.u64(*lamports);
+                }
+            }
+            w.root(&l.salt);
+            match l.payout {
+                bounty::KernelPayout::Above => w.u8(0),
+                bounty::KernelPayout::Here(to) => {
+                    w.u8(1);
+                    w.root(&to);
+                }
+            }
+            w.opt(l.signature.as_ref(), |w, s| w.fixed(s));
+        }
+        Proof::EvmAccount(l) => {
+            w.u8(25);
+            w.bytes(&l.to_bytes());
         }
         Proof::Bounty(l) => {
             w.u8(9);
@@ -1900,6 +2011,31 @@ pub fn read_claim_proof(r: &mut BinReader<'_>) -> Option<Proof> {
         22 => Proof::Agile(Box::new(agile::AgileLeg::from_bytes(r.slice(MOST_VERIFIER)?)?)),
         23 => Proof::AgileFirst(Box::new(agile::First::from_bytes(r.slice(MOST_VERIFIER)?)?)),
         28 => Proof::WalletBook(Box::new(read_wallet_leg(r)?)),
+        25 => Proof::EvmAccount(Box::new(evm_vk_account::EvmAccountLeg::from_bytes(r.slice(32 << 20)?)?)),
+        24 => Proof::KernelBounty(Box::new(bounty::KernelLeg {
+            terms: read_kernel_bounty_terms(r)?,
+            before: read_kernel_contract(r)?,
+            action: match r.u8()? {
+                0 => bounty::KernelMove::Fund { principal: r.u64()?, bounty: r.u64()? },
+                1 => bounty::KernelMove::Pay { lamports: r.u64()? },
+                2 => bounty::KernelMove::Improve {
+                    slbc: r.vec(MOST_KERNEL)?,
+                    slrn: r.vec(MOST_KERNEL)?,
+                    certificate: r.vec(MOST_KERNEL)?,
+                    finder: r.fixed()?,
+                },
+                3 => bounty::KernelMove::Refund { lamports: r.u64()? },
+                _ => return None,
+            },
+            salt: r.root()?,
+            payout: match r.u8()? {
+                0 => bounty::KernelPayout::Above,
+                1 => bounty::KernelPayout::Here(r.root()?),
+                _ => return None,
+            },
+            signature: r.opt(|r| r.fixed::<64>())?,
+        })),
+        30 => Proof::NoteBox(NoteBox::from_bytes(&r.fixed()?)),
         9 => Proof::Bounty(Box::new(bounty::BountyLeg {
             terms: read_bounty_terms(r)?,
             before: read_contract(r)?,

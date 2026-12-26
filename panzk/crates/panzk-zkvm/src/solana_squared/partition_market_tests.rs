@@ -9,7 +9,7 @@ use dsig_realcrypto::mlkem_diversified::Wallet;
 use super::*;
 use crate::solana_squared::Delta;
 use crate::solana_squared::market_evidence::tests::{feed, history};
-use crate::solana_squared::market_rule::{Bits, Path, Read, Stat, Window};
+use crate::solana_squared::market_rule::{Bits, Path, Read, Rule, Stat, Window};
 use crate::solana_squared::partition_split::split_circuits;
 use crate::solana_squared::portfolio::Prog;
 use crate::solana_squared::shielded_note::{CIRCUITS, receive};
@@ -39,19 +39,6 @@ fn price(stat: Stat) -> Path {
 /// Lean `loan`: sets of 100 atoms, 50 of which are worth the number; the lender is owed 300. The number is the pool's last price.
 fn loan() -> MarketKey {
     MarketKey { basis: Basis::Waterfall { unit: 50, owed: vec![300] }, q: 100, rule: Rule::Path(price(Stat::Last)), opens: 1_000, deadline: 2_000, epoch_slots: 100_000, hall: None }
-}
-
-/// The same loan at the word of three keys.
-fn signed_loan() -> MarketKey {
-    MarketKey { rule: Rule::Signers { signers: (1..4).map(|i| signer(i).verifying_key().to_bytes()).collect(), quorum: 3 }, ..loan() }
-}
-
-fn words(number: u64, words: Vec<Word>) -> Move {
-    Move::Resolve { number, evidence: Evidence::Words(words) }
-}
-
-fn word(m: &Market, i: u16, number: u64) -> Word {
-    Word { signer: i, number, signature: signer(i as u8 + 1).sign(&word_digest(&m.scope(), number)).to_bytes() }
 }
 
 /// Holder `i`: what spends its notes, and what finds them.
@@ -206,8 +193,8 @@ fn a_loan_from_its_first_set_to_its_last_note() {
 
 #[test]
 fn a_receiver_takes_no_more_than_the_rules() {
-    let mut m = Market::new(signed_loan(), &INST, &short(&at()), 0);
-    let seen = history().0;
+    let mut m = Market::new(loan(), &INST, &short(&at()), 0);
+    let (seen, shown) = history();
     let (a, tx, mine) = split(&m, 4, 1);
 
     // A leg short; one twice; one more of a leg than was paid for; the legs in another order; and another market's: each with the proof its payer can make.
@@ -259,25 +246,20 @@ fn a_receiver_takes_no_more_than_the_rules() {
     assert!(made.leg.verify(&INST, &cheap, &seen, P).is_err());
     go(&mut m, a, tx, 5);
 
-    // Words: too few, one signer twice, not the median, another market's, too early and too late.
-    let try_ = |m: &Market, number, w: Vec<Word>, slot| {
-        let made = m.leg(words(number, w), slot)?;
+    // The number: too early and too late.
+    let try_ = |m: &Market, slot| {
+        let made = m.leg(Move::Resolve { number: 200, shown: shown[..4].to_vec() }, slot)?;
         made.leg.verify(&INST, &statement(m, &made, [0; 50], slot), &seen, P)
     };
-    let good = vec![word(&m, 0, 200), word(&m, 1, 210), word(&m, 2, 90_000)];
-    let other = Market::new(signed_loan(), &INST, &[1; 4], 0);
-    assert!(try_(&m, 200, good[..2].to_vec(), 1_500).is_err());
-    assert!(try_(&m, 210, vec![good[0], good[1], good[1]], 1_500).is_err());
-    assert!(try_(&m, 200, good.clone(), 1_500).is_err() && try_(&m, 90_000, good.clone(), 1_500).is_err());
-    assert!(try_(&m, 210, vec![good[0], word(&other, 1, 210), good[2]], 1_500).is_err());
-    assert!(try_(&m, 210, good.clone(), 999).is_err() && try_(&m, 210, good.clone(), 2_000).is_err());
-    try_(&m, 210, good.clone(), 1_999).unwrap();
+    assert!(try_(&m, 999).is_err() && try_(&m, 2_000).is_err());
+    try_(&m, 1_000).unwrap();
+    try_(&m, 1_999).unwrap();
     // Nobody says so before the deadline.
     assert!(m.leg(Move::Unwind, 1_999).is_err());
     go(&mut m, Move::Unwind, [0; 50], 2_000);
-    assert!(try_(&m, 210, good, 1_999).is_err() && m.leg(Move::Unwind, 2_001).is_err());
+    assert!(try_(&m, 1_999).is_err() && m.leg(Move::Unwind, 2_001).is_err());
 
-    // No oracle: each leg has half. A note is redeemed as its own leg, for its own amount, to who its owner named, once.
+    // Nobody showed the number: each leg has half. A note is redeemed as its own leg, for its own amount, to who its owner named, once.
     let out = (To::Above(TO), 0);
     let (r, _) = m.redeem(&mine[0], 0, 4, out, &address(0), P, [2; 32]).unwrap();
     let Move::Redeem { notes, payout, .. } = &r else { unreachable!() };
@@ -301,7 +283,7 @@ fn a_receiver_takes_no_more_than_the_rules() {
     assert_eq!(go(&mut m, r, tx, 3_000), -200);
 }
 
-/// What a receiver takes for the number of a market without signers: what the states shown under its own roots say, and no word.
+/// What a receiver takes for the number of a market: what the states shown under its own roots say.
 #[test]
 fn nobody_signs_a_proved_number() {
     let m = Market::new(loan(), &INST, &short(&at()), 0);
@@ -310,16 +292,12 @@ fn nobody_signs_a_proved_number() {
         let made = m.leg(action, 1_500)?;
         made.leg.verify(&INST, &statement(m, &made, [0; 50], 1_500), seen, P)
     };
-    let states = |number, s: &[Shown]| Move::Resolve { number, evidence: Evidence::Shown(s.to_vec()) };
+    let states = |number, s: &[Shown]| Move::Resolve { number, shown: s.to_vec() };
     take(&m, states(200, &shown[..4]), &seen).unwrap();
-    // Another number, fewer states, every signer's word, and a receiver that has not followed the ledger.
+    // Another number, fewer states, and a receiver that has not followed the ledger.
     assert!(take(&m, states(201, &shown[..4]), &seen).is_err());
     assert!(take(&m, states(200, &shown[3..4]), &seen).is_err());
-    assert!(take(&m, words(200, vec![word(&m, 0, 200), word(&m, 1, 200), word(&m, 2, 200)]), &seen).unwrap_err().contains("another kind"));
     assert!(take(&m, states(200, &shown[..4]), &Seen::default()).is_err());
-    // And where the rule is of signers no state takes the place of their word.
-    let s = Market::new(signed_loan(), &INST, &short(&at()), 0);
-    assert!(take(&s, states(200, &shown[..4]), &seen).unwrap_err().contains("another kind"));
     assert!(m.resolve(shown[..2].to_vec(), &INST, &seen).is_err());
 
     // A barrier pays on the one slot that touched it, though the window's others are not shown; that it was not touched takes all of them.

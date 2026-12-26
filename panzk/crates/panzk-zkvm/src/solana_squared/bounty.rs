@@ -29,11 +29,15 @@ use std::time::Duration;
 
 use dsig_binfield::BinZkProfile;
 use dsig_solana_wire::claim_run::Reader;
+use dsig_solana_wire::ledger_run::{Crossing, compress};
 use dsig_solana_wire::vault_floor::{Circuit, floor_digest, satisfied};
 
-use super::evidence::Address;
+use super::bounty_hunter::{self, Order, Weights};
+use super::evidence::{Address, VkDesc};
 use super::operator::signed_by;
 use super::self_upgrade::{Candidate, certificate, interface, read};
+use super::step::claims::{key_of, vk_of};
+use super::step::{Root, home_of, short, tx_of, wide};
 use super::vault::FloorSpec;
 use super::{Digest, LegStatement, NATIVE};
 use crate::bushel_host::digest50;
@@ -52,7 +56,7 @@ pub struct Terms {
     pub floor: FloorSpec,
     /// Lamports for each constraint row that an improvement saves.
     pub reward: u64,
-    /// The first circuit.
+    /// The first circuit, as [`circuit_name`] has it.
     pub genesis: Digest,
     /// What the statements `VaultAdmits` and `Ratchets` are here: [`super::vault::FloorInterface::digest`] and [`Ratchets::digest`].
     pub admits: Digest,
@@ -102,8 +106,18 @@ pub struct Contract {
     pub bounty: u64,
 }
 
+/// What a contract calls a circuit: its digest beside a block with the rows that it costs, so that whoever has the contract's commitment can be shown the rows alone ([`Contract::COST`]).
+pub fn circuit_name(c: &CircuitDesc) -> Digest {
+    wide(&compress(&short(&c.digest()), &rows_of(c)))
+}
+
+/// The rows that a circuit costs, or the most there is.
+fn rows_of(c: &CircuitDesc) -> Root {
+    [u64::try_from(Measure::of(c).cost).unwrap_or(u64::MAX), 0, 0, 0]
+}
+
 fn commitment(circuit: &Digest, released: u64, principal: u64, bounty: u64) -> Digest {
-    digest50(b"solana-squared.bounty/v1", &[circuit, &[released, principal, bounty].map(u64::to_le_bytes).concat()])
+    wide(&compress(&short(circuit), &[released, principal, bounty, 0]))
 }
 
 impl Contract {
@@ -113,7 +127,17 @@ impl Contract {
     }
 
     pub fn commitment(&self) -> Digest {
-        commitment(&self.circuit.digest(), self.released, self.principal, self.bounty)
+        commitment(&circuit_name(&self.circuit), self.released, self.principal, self.bounty)
+    }
+
+    /// The way from the commitment down to the block that begins with the rows that the circuit in force costs: `true` is the right side.
+    pub const COST: [bool; 2] = [false, true];
+
+    /// The two sides of a digest that is on that way, for whoever shows the rows under a root of the ledger ([`super::market_evidence::show_ledger`]).
+    pub fn sides(&self, x: &Root) -> Option<[Root; 2]> {
+        let name = short(&circuit_name(&self.circuit));
+        let there = [[name, [self.released, self.principal, self.bounty, 0]], [short(&self.circuit.digest()), rows_of(&self.circuit)]];
+        there.into_iter().find(|[l, r]| compress(l, r) == *x)
     }
 
     /// The contract after `m`, and the lamports the account gains by it (Lean `Step`, `Move.gain`). What needs a proof or a
@@ -359,11 +383,364 @@ impl Offers {
             owner,
             floor: self.genesis.floor,
             reward,
-            genesis: self.genesis.circuit.digest(),
+            genesis: circuit_name(&self.genesis.circuit),
             admits: interface(dir)?.digest(),
             ratchets: Ratchets::read(dir)?.digest(),
             number,
         })
+    }
+}
+
+// --- Kernels ---
+
+/// What an account with a kernel is, for good (Lean `PanZk.ZkLean.SkewRatchetBounty`). A kernel is a circuit of 64-bit words (`SLBC`) with the order in which its
+/// words are computed (`SLRN`). The account pays whoever puts a lighter kernel in force that takes the same public words and that anybody runs from the given ones.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KernelTerms {
+    /// Who may release the principal.
+    pub owner: Address,
+    /// Who takes back what of the bounty no prize can reach.
+    pub sponsor: Address,
+    /// Lamports for each unit of weight that an improvement saves.
+    pub reward: u64,
+    /// How many of a kernel's public words are given from outside. The kernel computes the others, and no word of it comes from elsewhere (Lean `Kernel.direct`).
+    pub given: u64,
+    pub weights: Weights,
+    /// The most definitions of an order, and the most nodes of a kernel (Lean `Budgets`).
+    pub max_steps: u64,
+    pub max_nodes: u64,
+    /// Contracts with the same terms are told apart by it.
+    pub number: u64,
+}
+
+impl KernelTerms {
+    fn digest_as(&self, what: &[u8]) -> Digest {
+        let w = self.weights;
+        let n = [self.reward, self.given, w.mul, w.and, w.shifted, w.shout, self.max_steps, self.max_nodes, self.number].map(u64::to_le_bytes).concat();
+        digest50(what, &[&self.owner, &self.sponsor, &n])
+    }
+
+    pub fn digest(&self) -> Digest {
+        self.digest_as(b"solana-squared.vk.kernel-bounty/v1")
+    }
+
+    /// The floor the kernel bounty account is under in the ledger.
+    pub fn floor_digest(&self) -> Digest {
+        self.digest_as(b"solana-squared.kernel-bounty-floor/v1")
+    }
+
+    /// Whether the terms have positive row weights and non-zero run budgets.
+    pub fn fits(&self) -> bool {
+        let w = self.weights;
+        (w.mul | w.and | w.shifted | w.shout) != 0 && self.max_steps > 0 && self.max_nodes > 0
+    }
+}
+
+/// The kernel in force, a principal and a bounty (Lean `Contract`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KernelContract {
+    pub slbc: Vec<u8>,
+    pub slrn: Vec<u8>,
+    pub principal: u64,
+    pub bounty: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum KernelMove {
+    Fund { principal: u64, bounty: u64 },
+    Pay { lamports: u64 },
+    /// Put another kernel in force. `certificate` is of the two kernels and of `finder` ([`bounty_hunter::check`]), and `finder` has the prize.
+    Improve { slbc: Vec<u8>, slrn: Vec<u8>, certificate: Vec<u8>, finder: [u8; 32] },
+    /// The sponsor takes back what no prize can reach.
+    Refund { lamports: u64 },
+}
+
+/// Whom a move pays out of the account, and how much (Lean `Move.credit`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Paid {
+    Nobody,
+    Owner(u64),
+    Finder([u8; 32], u64),
+    Sponsor(u64),
+}
+
+/// Where the prize of a [`KernelMove::Improve`] is credited.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KernelPayout {
+    /// Paid via an L1 exit (`Crossing::value(key_of(&finder), prize)`), needing no signature from `finder`.
+    Above,
+    /// Paid to an L2 account belonging to `finder` in the same transaction.
+    Here(Root),
+}
+
+/// A leg of a kernel bounty account (Lean `PanZk.ZkLean.SkewRatchetBounty.Leg`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KernelLeg {
+    pub terms: KernelTerms,
+    pub before: KernelContract,
+    pub action: KernelMove,
+    /// Transaction salt (binds `exits` / `to` in `Improve` so the prize cannot be redirected away from `finder`).
+    pub salt: Root,
+    /// Where an improvement prize is credited (`Above` for sealed GGM openings, `Here(to)` for signed L2 claims).
+    pub payout: KernelPayout,
+    /// Owner signature for `Pay`, sponsor signature for `Refund`; `None` for `Fund` / `Improve`.
+    pub signature: Option<[u8; 64]>,
+}
+
+impl KernelContract {
+    /// One that nobody has paid into yet.
+    pub fn new(slbc: Vec<u8>, slrn: Vec<u8>) -> Self {
+        KernelContract { slbc, slrn, principal: 0, bounty: 0 }
+    }
+
+    /// Whether the kernel is direct from the `given` prompt public words and fits `t`'s budgets (Lean `Kernel.direct`, `Budgets`).
+    pub fn direct(&self, t: &KernelTerms) -> Result<(), String> {
+        let given = usize::try_from(t.given).map_err(|_| "more given words than a kernel has")?;
+        let c = bounty_hunter::Circuit::decode(&self.slbc).map_err(|e| format!("the kernel in force: {e:?}"))?;
+        let o = Order::decode(&self.slrn).map_err(|e| format!("the kernel order: {e:?}"))?;
+        if !bounty_hunter::run_ok(&c, &o) {
+            return Err("the kernel order does not reach every word".into());
+        }
+        if !o.inputs.iter().all(|(w, at)| (*at as usize) < given && c.public.get(*at as usize) == Some(w)) {
+            return Err("the kernel order takes an input that is not of the prompt".into());
+        }
+        if o.defs.len() as u64 > t.max_steps {
+            return Err("the kernel order has more definitions than the terms allow".into());
+        }
+        if c.nodes(&o) > t.max_nodes {
+            return Err("the kernel has more nodes than the terms allow".into());
+        }
+        Ok(())
+    }
+
+    /// What the kernel in force weighs (Lean `Kernel.cost`).
+    pub fn weight(&self, t: &KernelTerms) -> Result<u128, String> {
+        Ok(bounty_hunter::Circuit::decode(&self.slbc).map_err(|e| format!("the kernel in force: {e:?}"))?.cost().weigh(&t.weights))
+    }
+
+    /// What the account calls its kernel: the digest of its circuit and of its order beside a block that begins with what it weighs, where [`circuit_name`] has a
+    /// circuit's rows.
+    pub fn kernel_name(&self, t: &KernelTerms) -> Result<Digest, String> {
+        let weight = u64::try_from(self.weight(t)?).unwrap_or(u64::MAX);
+        Ok(wide(&compress(&short(&digest50(b"solana-squared.kernel/v1", &[&self.slbc, &self.slrn])), &[weight, 0, 0, 0])))
+    }
+
+    pub fn commitment(&self, t: &KernelTerms) -> Result<Digest, String> {
+        Ok(wide(&compress(&short(&self.kernel_name(t)?), &[0, self.principal, self.bounty, 0])))
+    }
+
+    /// The two sides of a digest on the way down to the kernel's weight (`Contract::COST`), for whoever shows it under a root of the ledger.
+    pub fn sides(&self, t: &KernelTerms, x: &Root) -> Option<[Root; 2]> {
+        let weight = u64::try_from(self.weight(t).ok()?).unwrap_or(u64::MAX);
+        let name = short(&self.kernel_name(t).ok()?);
+        let inner = short(&digest50(b"solana-squared.kernel/v1", &[&self.slbc, &self.slrn]));
+        let there = [[name, [0, self.principal, self.bounty, 0]], [inner, [weight, 0, 0, 0]]];
+        there.into_iter().find(|[l, r]| compress(l, r) == *x)
+    }
+
+    /// The contract after `m`, the lamports that the account gains by it, and whom it pays (Lean `Leg`). That the owner or the sponsor signed is not looked at.
+    ///
+    /// An improvement is taken when its certificate is of the kernel in force, of the new one and of the finder, its passes lead from the one circuit to the other,
+    /// the new order reaches every word from given public words alone, in no more definitions than the old one and within the terms' budgets, and the new kernel
+    /// weighs less. The finder has `reward` for each unit of weight saved, or what is left of the bounty. A refund leaves `reward` for each unit of the weight of the
+    /// kernel in force, which is all that improvements of it can ever earn (Lean `prizes_bounded`, `refund_leaves_prizes`).
+    pub fn after(&self, t: &KernelTerms, m: &KernelMove) -> Result<(KernelContract, i128, Paid), String> {
+        let c = self.clone();
+        Ok(match m {
+            KernelMove::Fund { principal, bounty } => {
+                let sum = |a: u64, b: u64| a.checked_add(b).ok_or("more lamports than there are");
+                (KernelContract { principal: sum(self.principal, *principal)?, bounty: sum(self.bounty, *bounty)?, ..c }, i128::from(*principal) + i128::from(*bounty), Paid::Nobody)
+            }
+            KernelMove::Pay { lamports } => {
+                let principal = self.principal.checked_sub(*lamports).ok_or("more than the principal")?;
+                (KernelContract { principal, ..c }, -i128::from(*lamports), Paid::Owner(*lamports))
+            }
+            KernelMove::Improve { slbc, slrn, certificate, finder } => {
+                let given = usize::try_from(t.given).map_err(|_| "more given words than a kernel has")?;
+                let [was, is] = bounty_hunter::check((&self.slbc, &self.slrn), (slbc, slrn), certificate, finder, &t.weights, given).map_err(|e| format!("no improvement: {e:?}"))?;
+                let order = |b: &[u8]| Order::decode(b).map_err(|e| format!("an order: {e:?}"));
+                let (old, new) = (order(&self.slrn)?, order(slrn)?);
+                let nodes = bounty_hunter::Circuit::decode(slbc).map_err(|e| format!("a circuit: {e:?}"))?.nodes(&new);
+                if new.defs.len() > old.defs.len() || new.defs.len() as u64 > t.max_steps {
+                    return Err("an order of more definitions than the kernel in force has, or than the terms allow".into());
+                }
+                if nodes > t.max_nodes {
+                    return Err("a kernel of more nodes than the terms allow".into());
+                }
+                let prize = (u128::from(t.reward).saturating_mul(was - is)).min(u128::from(self.bounty)) as u64;
+                (KernelContract { slbc: slbc.clone(), slrn: slrn.clone(), bounty: self.bounty - prize, ..c }, -i128::from(prize), Paid::Finder(*finder, prize))
+            }
+            KernelMove::Refund { lamports } => {
+                let kept = u128::from(t.reward).saturating_mul(self.weight(t)?).saturating_add(u128::from(*lamports));
+                if kept > u128::from(self.bounty) {
+                    return Err("a prize could still reach it".into());
+                }
+                (KernelContract { bounty: self.bounty - lamports, ..c }, -i128::from(*lamports), Paid::Sponsor(*lamports))
+            }
+        })
+    }
+}
+
+/// Whether the transaction of the leg `st` gives `prize` to `finder` and to nobody else: it touches the account that pays and, unless the prize leaves the ledger, an account
+/// of the finder's.
+pub(super) fn pays_finder(salt: &Root, payout: KernelPayout, st: &LegStatement, finder: &[u8; 32], prize: u64) -> Result<(), String> {
+    let expected_tx = match payout {
+        KernelPayout::Above => {
+            let exits = if prize > 0 { vec![Crossing::value(key_of(finder), prize)] } else { vec![] };
+            wide(&tx_of(salt, &exits, std::iter::once(short(&st.key))))
+        }
+        KernelPayout::Here(to) => {
+            let allowed = to == key_of(finder) || to == home_of(&vk_of(&VkDesc::Signer(*finder)), None, &[0; 4], 0);
+            if !allowed {
+                return Err("the improvement payout account is not the finder's".into());
+            }
+            wide(&tx_of(salt, &[], [short(&st.key), to].into_iter()))
+        }
+    };
+    if expected_tx == st.tx { Ok(()) } else { Err("the improvement transaction does not credit the finder".into()) }
+}
+
+impl KernelLeg {
+    /// Whether the leg `st` of a kernel bounty account with these terms is this move.
+    pub fn check(&self, name: &dyn Fn(&Digest) -> Digest, st: &LegStatement, signed: &Digest) -> Result<(), String> {
+        if !self.terms.fits() {
+            return Err("invalid kernel bounty terms".into());
+        }
+        if name(&self.before.commitment(&self.terms)?) != st.before {
+            return Err("not the kernel contract as it is now".into());
+        }
+        let (after, gain, paid) = self.before.after(&self.terms, &self.action)?;
+        if name(&after.commitment(&self.terms)?) != st.after {
+            return Err("the kernel contract after it is another".into());
+        }
+        if st.deltas.iter().any(|d| d.asset != NATIVE && d.delta != 0) || st.deltas.iter().map(|d| d.delta as i128).sum::<i128>() != gain {
+            return Err("the leg does not move what the kernel contract does".into());
+        }
+        match (&self.action, paid) {
+            (KernelMove::Fund { .. }, Paid::Nobody) => Ok(()),
+            (KernelMove::Pay { .. }, Paid::Owner(_)) => {
+                let sig = self.signature.as_ref().ok_or("the owner's signature")?;
+                if signed_by(&self.terms.owner, signed, sig) { Ok(()) } else { Err("the owner's signature".into()) }
+            }
+            (KernelMove::Refund { .. }, Paid::Sponsor(_)) => {
+                let sig = self.signature.as_ref().ok_or("the sponsor's signature")?;
+                if signed_by(&self.terms.sponsor, signed, sig) { Ok(()) } else { Err("the sponsor's signature".into()) }
+            }
+            (KernelMove::Improve { .. }, Paid::Finder(finder, prize)) => pays_finder(&self.salt, self.payout, st, &finder, prize),
+            _ => Err("unexpected kernel bounty payout".into()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod kernel_tests {
+    use dsig_slab::word_ops::ShiftOp;
+
+    use super::bounty_hunter::{Circuit, Def, Form, Kind, Row, supercompile_slbc_slrn};
+    use super::*;
+
+    /// `c = a + b` without carries, by way of a word of its own: public `a`, `b`, `c`, of which the first two are given.
+    fn twice() -> (Vec<u8>, Vec<u8>) {
+        let mut empty = b"SLBC".to_vec();
+        empty.extend([1u32, 0, 0, 0, 0, 0, 0].iter().flat_map(|n| n.to_le_bytes()));
+        let is = |x: u32, of: &[u32]| {
+            let terms = std::iter::once(x).chain(of.iter().copied()).map(|w| (w, ShiftOp::Id)).collect();
+            Row([Form::default(), Form::default(), Form { k: 0, terms }])
+        };
+        let mut c = Circuit::decode(&empty).unwrap();
+        (c.words, c.public, c.rows) = (4, vec![0, 1, 2], vec![is(3, &[0, 1]), is(2, &[3])]);
+        let word = |x, row| Def::Word { kind: Kind::Row, x, row };
+        let order = Order { inputs: vec![(0, 0), (1, 1)], defs: vec![word(3, 0), word(2, 1)] };
+        (c.encode(), order.encode(&c))
+    }
+
+    fn terms() -> KernelTerms {
+        KernelTerms { owner: [1; 32], sponsor: [2; 32], reward: 100, given: 2, weights: Weights::default(), max_steps: 8, max_nodes: 64, number: 0 }
+    }
+
+    /// Lean `Leg`: an improvement pays the finder that its certificate names and nobody else, out of the bounty; a refund takes what no prize can reach; and neither
+    /// touches the principal.
+    #[test]
+    fn a_lighter_kernel_pays_its_finder_and_the_sponsor_takes_back_the_rest() {
+        let (t, (slbc, slrn), finder) = (terms(), twice(), [9; 32]);
+        let up = supercompile_slbc_slrn(&slbc, &slrn, &t.weights).unwrap().expect("a lighter kernel");
+        let certificate = up.certificate(&slbc, &slrn, &finder);
+        let c = KernelContract { slbc, slrn, principal: 1_000, bounty: 10_000 };
+        let improve = |finder: [u8; 32]| KernelMove::Improve { slbc: up.slbc.clone(), slrn: up.slrn.clone(), certificate: certificate.clone(), finder };
+
+        let (next, gain, paid) = c.after(&t, &improve(finder)).unwrap();
+        let saved = u64::try_from(c.weight(&t).unwrap() - next.weight(&t).unwrap()).unwrap();
+        assert!(saved > 0);
+        assert_eq!((gain, paid), (-i128::from(100 * saved), Paid::Finder(finder, 100 * saved)));
+        assert_eq!((next.principal, next.bounty, &next.slbc), (1_000, 10_000 - 100 * saved, &up.slbc));
+        assert_ne!(c.commitment(&t).unwrap(), next.commitment(&t).unwrap());
+
+        // Whoever sees the certificate cannot hand it in for themselves.
+        assert!(c.after(&t, &improve([8; 32])).unwrap_err().contains("another finder"));
+        // Nor is it of another kernel, or taken past the budgets.
+        assert!(next.after(&t, &improve(finder)).is_err());
+        assert!(c.after(&KernelTerms { max_steps: 0, ..t }, &improve(finder)).unwrap_err().contains("definitions"));
+        assert!(c.after(&KernelTerms { max_nodes: 1, ..t }, &improve(finder)).unwrap_err().contains("nodes"));
+        // A bounty that does not reach pays what it has.
+        let poor = KernelContract { bounty: 7, ..c.clone() };
+        assert_eq!(poor.after(&t, &improve(finder)).unwrap().2, Paid::Finder(finder, 7));
+
+        // The sponsor takes back what is over `reward` for each unit of the kernel's weight, and no more.
+        let spare = next.bounty - 100 * u64::try_from(next.weight(&t).unwrap()).unwrap();
+        let (back, gain, paid) = next.after(&t, &KernelMove::Refund { lamports: spare }).unwrap();
+        assert_eq!((gain, paid, back.principal, back.bounty), (-i128::from(spare), Paid::Sponsor(spare), 1_000, next.bounty - spare));
+        assert!(next.after(&t, &KernelMove::Refund { lamports: spare + 1 }).unwrap_err().contains("prize"));
+        // The principal is the owner's, and the bounty is not.
+        let (paid_out, gain, paid) = back.after(&t, &KernelMove::Pay { lamports: 1_000 }).unwrap();
+        assert_eq!((gain, paid, paid_out.principal, paid_out.bounty), (-1_000, Paid::Owner(1_000), 0, back.bounty));
+        assert_eq!(back.after(&t, &KernelMove::Pay { lamports: 1_001 }).unwrap_err(), "more than the principal");
+    }
+
+    #[test]
+    fn kernel_leg_binds_finder_payout_and_signatures() {
+        use super::super::Delta;
+        use ed25519_dalek::{Signer as _, SigningKey};
+
+        let owner_sk = SigningKey::from_bytes(&[11; 32]);
+        let sponsor_sk = SigningKey::from_bytes(&[12; 32]);
+        let t = KernelTerms { owner: owner_sk.verifying_key().to_bytes(), sponsor: sponsor_sk.verifying_key().to_bytes(), ..terms() };
+        let (slbc, slrn) = twice();
+        let c = KernelContract { slbc: slbc.clone(), slrn: slrn.clone(), principal: 1_000, bounty: 10_000 };
+        c.direct(&t).unwrap();
+        let finder = [9; 32];
+        let up = supercompile_slbc_slrn(&slbc, &slrn, &t.weights).unwrap().unwrap();
+        let cert = up.certificate(&slbc, &slrn, &finder);
+        let action = KernelMove::Improve { slbc: up.slbc.clone(), slrn: up.slrn.clone(), certificate: cert, finder };
+        let (after, gain, Paid::Finder(_, prize)) = c.after(&t, &action).unwrap() else { unreachable!() };
+        let key = key_of(&[0x55; 32]);
+        let salt = [7, 8, 9, 10];
+
+        // Above exit payout bound strictly to `finder`.
+        let exits = vec![Crossing::value(key_of(&finder), prize)];
+        let tx = wide(&tx_of(&salt, &exits, std::iter::once(key)));
+        let st = LegStatement { tx, key: wide(&key), nonce: 0, slot: 1, before: c.commitment(&t).unwrap(), after: after.commitment(&t).unwrap(), deltas: vec![Delta { asset: NATIVE, delta: gain as i64 }] };
+        let leg = KernelLeg { terms: t, before: c.clone(), action: action.clone(), salt, payout: KernelPayout::Above, signature: None };
+        leg.check(&|d| *d, &st, &st.digest()).unwrap();
+
+        // Redirecting the exit to another pubkey is refused because `st.tx` mismatches.
+        let stolen = LegStatement { tx: wide(&tx_of(&salt, &[Crossing::value(key_of(&[0xaa; 32]), prize)], std::iter::once(key))), ..st.clone() };
+        assert!(leg.check(&|d| *d, &stolen, &stolen.digest()).unwrap_err().contains("credit the finder"));
+
+        // Pay requires owner signature; Refund requires sponsor signature.
+        let (paid_c, pay_gain, _) = c.after(&t, &KernelMove::Pay { lamports: 500 }).unwrap();
+        let pay_st = LegStatement { before: c.commitment(&t).unwrap(), after: paid_c.commitment(&t).unwrap(), deltas: vec![Delta { asset: NATIVE, delta: pay_gain as i64 }], ..st.clone() };
+        let mut pay_leg = KernelLeg { terms: t, before: c.clone(), action: KernelMove::Pay { lamports: 500 }, salt, payout: KernelPayout::Above, signature: Some(owner_sk.sign(&pay_st.digest()).to_bytes()) };
+        pay_leg.check(&|d| *d, &pay_st, &pay_st.digest()).unwrap();
+        pay_leg.signature = Some(sponsor_sk.sign(&pay_st.digest()).to_bytes());
+        assert_eq!(pay_leg.check(&|d| *d, &pay_st, &pay_st.digest()).unwrap_err(), "the owner's signature");
+
+        let spare = after.bounty - t.reward * u64::try_from(after.weight(&t).unwrap()).unwrap();
+        let (ref_c, ref_gain, _) = after.after(&t, &KernelMove::Refund { lamports: spare }).unwrap();
+        let ref_st = LegStatement { before: after.commitment(&t).unwrap(), after: ref_c.commitment(&t).unwrap(), deltas: vec![Delta { asset: NATIVE, delta: ref_gain as i64 }], ..st };
+        let mut ref_leg = KernelLeg { terms: t, before: after, action: KernelMove::Refund { lamports: spare }, salt, payout: KernelPayout::Above, signature: Some(sponsor_sk.sign(&ref_st.digest()).to_bytes()) };
+        ref_leg.check(&|d| *d, &ref_st, &ref_st.digest()).unwrap();
+        ref_leg.signature = None;
+        assert_eq!(ref_leg.check(&|d| *d, &ref_st, &ref_st.digest()).unwrap_err(), "the sponsor's signature");
     }
 }
 
@@ -403,7 +780,7 @@ mod tests {
 
     fn terms(reward: u64) -> Terms {
         let owner = owner().verifying_key().to_bytes();
-        Terms { owner, floor: FloorSpec { unit: UNIT, count: 20 }, reward, genesis: pay(5, 4).digest(), admits: [1; 50], ratchets: [2; 50], number: 0 }
+        Terms { owner, floor: FloorSpec { unit: UNIT, count: 20 }, reward, genesis: circuit_name(&pay(5, 4)), admits: [1; 50], ratchets: [2; 50], number: 0 }
     }
 
     fn full(circuit: CircuitDesc) -> Contract {
@@ -433,6 +810,19 @@ mod tests {
         assert_eq!(t.first(), Contract::new(pay(5, 4)).commitment());
         assert_ne!(t.first(), Contract::new(over()).commitment());
         assert_ne!(t.digest(), Terms { number: 1, ..t }.digest());
+    }
+
+    /// The rows of the circuit in force are down the way that a market reads, before and after an improvement.
+    #[test]
+    fn the_rows_are_under_the_commitment() {
+        let t = terms(100);
+        let c = full(pay(5, 4));
+        let next = c.after(&t, &improve(pay(20, 1))).unwrap().0;
+        for c in [c, next] {
+            let end = Contract::COST.iter().fold(short(&c.commitment()), |x, right| c.sides(&x).unwrap()[usize::from(*right)]);
+            assert_eq!(u128::from(end[0]), Measure::of(&c.circuit).cost);
+            assert_eq!(c.sides(&end), None);
+        }
     }
 
     /// Rows saved are paid once, however they are cut, and the principal is not what pays.

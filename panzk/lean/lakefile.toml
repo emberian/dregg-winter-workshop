@@ -309,6 +309,11 @@ root = "PanZk.Zkvm.InferenceGateEmit"
 name = "private-defi-emit"
 root = "PrivateDefiEmit"
 
+# The circuit under which sold bands of a price stay hidden (PanZk.Zkvm.PolytopeMarginKernel), for panzk-zkvm/artifacts/polytope_margin: `lake exe polytope-margin-emit DIR`.
+[[lean_exe]]
+name = "polytope-margin-emit"
+root = "PolytopeMarginEmit"
+
 # The network that reads the letters of an agent of SolanaSquared (PanZk.Zkvm.SovereignMind), for panzk-zkvm/artifacts/agent_mind: `lake exe sovereign-mind-emit DIR`.
 [[lean_exe]]
 name = "sovereign-mind-emit"

@@ -14,7 +14,7 @@
 //! ([`panzk_zkvm::solana_squared::portfolio`]).
 //!
 //! **The legs trade** in a hall of the market's own account ([`partition_hall`]). A batch of it is resolved with all its orders, by itself, in the first batch of
-//! the ledger after its window ([`Work::clear_claims`]), and what nobody would have of a leg is paid when there is an outcome ([`Work::sweep_claims`]).
+//! the ledger after its window ([`Work::clear_claims`]), and stranded legs burn on resolution ([`Work::burn_claims`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -182,8 +182,8 @@ impl ClaimsConfig {
         (all().map(|w| w.from).min().unwrap_or(0), all().map(|w| w.end()).max().unwrap_or(0))
     }
 
-    /// What the market is under, whose number is of the pool at `pool`. What nobody would have of its legs is paid to `house`.
-    pub fn key(&self, house: &[u8; 32], pool: Root) -> Result<MarketKey, String> {
+    /// What the market is under, whose number is of the pool at `pool`.
+    pub fn key(&self, _house: &[u8; 32], pool: Root) -> Result<MarketKey, String> {
         let (basis, rule) = match (&self.given, &self.shape) {
             (None, s) => (s.basis(), outcomes::rule(self.reads, &self.watch, None, pool)?),
             // The rule gives a cell already, and the basis pays the leg of its number.
@@ -192,7 +192,7 @@ impl ClaimsConfig {
         };
         let (first, last) = self.asks();
         // A leg's price is so many hundredths of a set, and never over a hundred: whoever goes to one more has it at any price.
-        let hall = HallTerms { lot: 1, level: (self.q / 100).max(1), levels: 102, start: 0, open: OPEN, clear: CLEAR, rest: key_of(house) };
+        let hall = HallTerms { lot: 1, level: (self.q / 100).max(1), levels: 102, start: 0, open: OPEN, clear: CLEAR };
         let k = MarketKey { basis, q: self.q, rule, opens: first, deadline: self.deadline, epoch_slots: 1_000, hall: Some(hall) };
         let named = self.legs.len() == k.basis.legs() && self.legs.iter().chain([&self.name]).all(|n| (1..=48).contains(&n.len()));
         if k.sound() && partition_hall::market(&k).is_some() && last.saturating_add(1) < self.deadline && named { Ok(k) } else { Err("not a market of claims".into()) }
@@ -454,7 +454,7 @@ impl Work {
             Act::Open { of } => {
                 // One that is over and whose sets are all paid gives its place to a new one.
                 if m.claims.len() >= MOST_MARKETS {
-                    let over = m.claims.iter().find(|(k, h)| h.market.state.outcome.is_some() && self.batch.ledger().get(k).is_none_or(|a| net(&a.holds(), NATIVE) == 0)).map(|(k, _)| *k);
+                    let over = m.claims.iter().find(|(k, h)| h.market.state.outcome.is_some() && self.batch.ledger().get(k).is_none_or(|a| net(&a.holds(), NATIVE) == i128::from(h.burned()))).map(|(k, _)| *k);
                     m.claims.remove(&over.ok_or("this network has all the markets it takes at once: try again when one is over")?);
                 }
                 if of.asks().0 <= self.slot() {
@@ -600,20 +600,16 @@ impl Work {
         Ok(n)
     }
 
-    /// Pay the legs that nobody would have, of the markets that have an outcome, to the address that each market's key names.
-    pub(crate) fn sweep_claims(&mut self, m: &mut Markets) -> Result<usize, String> {
+    /// Burn the legs that nobody would have, of the markets that have an outcome, where they are paid something: that stays in the account for good, and nobody has it. Everybody who makes the
+    /// batch makes the same.
+    pub(crate) fn burn_claims(&mut self, m: &mut Markets) -> Result<usize, String> {
         let mut n = 0;
         for (at, h) in &mut m.claims {
-            let (Some(outcome), Some(hall), Some(terms)) = (h.market.state.outcome, &h.market.state.hall, &h.market.key.hall) else { continue };
-            let (pays, to) = (h.market.key.pays(&outcome).ok_or("the market's basis")?, terms.rest);
-            let owed: Vec<u16> = (0..).zip(hall.kept.iter().zip(&pays)).filter(|(_, (n, p))| **n != 0 && **p != 0).map(|(i, _)| i).collect();
-            for i in owed {
-                let salt = [u64::from(i), u64::from_le_bytes(*b"ssq-rest"), at[0], at[1]];
-                let made = h.market.leg(Move::Sweep { leg: i, salt }, self.slot())?;
-                let legs = vec![leg(*at, commitment(&made.after), made.moved, (NATIVE, 0), Auth::Claimed)];
-                let exits = vec![Crossing::value(to, made.moved.unsigned_abs())];
-                h.take(*at, made.after, &[], &mut self.state.records);
-                self.run(&Transaction { salt, legs, exits, ..Transaction::default() }, vec![Proof::Partition(Box::new(made.leg))])?;
+            let (Some(outcome), Some(hall)) = (h.market.state.outcome, &h.market.state.hall) else { continue };
+            let pays = h.market.key.pays(&outcome).ok_or("the market's basis")?;
+            let stranded: Vec<u16> = (0..).zip(hall.stranded.iter().zip(&pays)).filter(|(_, (n, p))| **n != 0 && **p != 0).map(|(i, _)| i).collect();
+            for i in stranded {
+                self.alone(*at, h, Move::Burn { leg: i }, [i.into(), u64::from_le_bytes(*b"ssq-burn"), at[0], at[1]], &[])?;
                 n += 1;
             }
         }
@@ -685,6 +681,11 @@ impl Work {
 }
 
 impl Held {
+    /// The lamports of burned legs, which its account has for good.
+    fn burned(&self) -> u64 {
+        self.market.state.hall.as_ref().map_or(0, |h| h.burned)
+    }
+
     /// The market at `at` after a move. Of the records those count that are of its notes, and they go with the batch's.
     fn take(&mut self, at: Root, after: Market, told: &[ShieldedRecordWire], batch: &mut BatchNotes) {
         let old = self.market.leaves().len();
@@ -728,7 +729,7 @@ fn hall_view(h: &Held, slot: u64) -> Value {
 
 /// What a market's hall is under, as its key has it.
 fn hall_terms(x: &HallTerms) -> Value {
-    json!({ "lot": dec(x.lot), "level": dec(x.level), "levels": x.levels, "start": dec(x.start), "open": dec(x.open), "clear": dec(x.clear), "rest": hex::encode(address_of(&x.rest)) })
+    json!({ "lot": dec(x.lot), "level": dec(x.level), "levels": x.levels, "start": dec(x.start), "open": dec(x.open), "clear": dec(x.clear) })
 }
 
 fn rule_bytes(k: &MarketKey) -> Vec<u8> {

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The hall of a market of claims, with real proofs: legs that are bought without a seller, sold again and paid, until the account has nothing.
+//! The hall of a market of claims, with real proofs: legs that are bought without a seller, sold again and paid, until the account has only what was burned.
 
 use panzk_unimodular_clearing::ticket::Ticket;
 
@@ -9,7 +9,7 @@ const FEE: u64 = 1;
 
 /// Lean `loan`, with a hall whose prices are parts of a hundred of a set, and one more for whoever would have a leg at any price, a batch every ten slots.
 fn traded() -> MarketKey {
-    MarketKey { hall: Some(HallTerms { lot: 1, level: 1, levels: 102, start: 0, open: 10, clear: 1_000, rest: [8; 4] }), ..loan() }
+    MarketKey { hall: Some(HallTerms { lot: 1, level: 1, levels: 102, start: 0, open: 10, clear: 1_000 }), ..loan() }
 }
 
 /// Holder `i`'s order, and its deposit.
@@ -62,7 +62,7 @@ fn clear(m: &mut Market, batch: u64) -> Resolution {
 }
 
 #[test]
-fn a_loan_is_made_by_two_who_never_met_and_is_paid_to_the_last_lamport() {
+fn a_loan_is_made_by_two_who_never_met_and_what_nobody_took_is_burned() {
     let mut m = Market::new(traded(), &INST, &short(&at()), 0);
     let mut port = 0;
     // A lender pays up to 80 for its leg and a borrower up to 30 for the other. Nobody sells: the batch makes five sets.
@@ -110,16 +110,18 @@ fn a_loan_is_made_by_two_who_never_met_and_is_paid_to_the_last_lamport() {
     port += paid;
     assert_eq!((port, bought[0].note.amount), (500, 2));
 
-    // Somebody would have the lender's leg at any price, and pays the whole of a set and no more. The other leg finds nobody for nothing, and the account keeps it.
+    // Somebody would have the lender's leg at any price, and pays the whole of a set and no more. The other leg finds nobody for nothing, and is stranded.
     let (whole, paid) = bid(&mut m, 4, 4, 0, 101, 3);
     port += paid;
     let r = clear(&mut m, 4);
-    assert_eq!((r.prices.clone(), r.sets, m.state.hall.as_ref().unwrap().kept.clone()), (vec![100, 0], 3, vec![0, 3]));
+    assert_eq!((r.prices.clone(), r.sets, m.state.hall.as_ref().unwrap().stranded.clone()), (vec![100, 0], 3, vec![0, 3]));
+    // Not before there is an outcome.
+    assert!(m.leg(Move::Burn { leg: 1 }, 50).is_err());
     let (paid, rest) = take_out(&mut m, 4, whole, 51);
     port += paid;
     assert_eq!((paid, port), (-3, 800));
 
-    // The outcome. No order comes in any more; everybody is paid, and what was kept goes to whom the key names.
+    // The outcome. No order comes in any more; everybody is paid, and what is stranded is burned.
     let (seen, shown) = history();
     let says = m.resolve(shown[..4].to_vec(), &INST, &seen).unwrap();
     go(&mut m, says, [0; 50], 1_500);
@@ -132,10 +134,20 @@ fn a_loan_is_made_by_two_who_never_met_and_is_paid_to_the_last_lamport() {
         port += go(&mut m, r, tx, 1_600);
     }
     assert_eq!(port, 75);
-    let to = wide(&tx_of(&[1; 4], &[Crossing::value([8; 4], 75)], [short(&at())].into_iter()));
-    port += go(&mut m, Move::Sweep { leg: 1, salt: [1; 4] }, to, 1_601);
-    assert!(m.leg(Move::Sweep { leg: 1, salt: [1; 4] }, 1_602).is_err());
-    assert_eq!(port, 0);
+    // Three of the borrower's leg, 25 each. No receiver takes a burn that pays them out, to anybody.
+    let burn = || Move::Burn { leg: 1 };
+    let made = m.leg(burn(), 1_601).unwrap();
+    let mut pays = statement(&m, &made, [0; 50], 1_601);
+    pays.deltas[0].delta = -75;
+    assert!(made.leg.verify(&INST, &pays, &history().0, P).is_err());
+    let before = m.clone();
+    port += go(&mut m, burn(), [0; 50], 1_601);
+    let hall = m.state.hall.as_ref().unwrap();
+    assert_eq!((port, hall.burned, hall.stranded.clone()), (75, 75, vec![0, 0]), "the account has what was burned, for good");
+    assert_eq!((m.leaves(), m.spent(), m.state.sets, &hall.book), (before.leaves(), before.spent(), before.state.sets, &before.state.hall.as_ref().unwrap().book));
+    assert_ne!(m.state.commitment(), before.state.commitment());
+    // Once, and only of a leg that has some.
+    assert!([0, 1, 2].iter().all(|leg| m.leg(Move::Burn { leg: *leg }, 1_602).is_err()));
 }
 
 /// Whoever has a set can sell it whole: with nobody else there the market takes it back at its price.

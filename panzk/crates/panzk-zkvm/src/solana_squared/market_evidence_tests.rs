@@ -275,6 +275,7 @@ fn a_price_of_ethereums_mainnet() {
     let mut blocks = Blocks::default();
     blocks.follow(&head, &headers).unwrap();
     assert_eq!(blocks.0.keys().copied().collect::<Vec<_>>(), (26_651_199..=26_651_203).collect::<Vec<_>>());
+    assert_eq!(blocks.block_hash(26_651_203), Some(&head));
     // Headers that do not hang together, or under another head.
     let mut other = headers.clone();
     other.remove(1);
@@ -283,7 +284,7 @@ fn a_price_of_ethereums_mainnet() {
     let account: [u8; 20] = unhex("88e6a0c2ddd26feeb64f039a2c41296fcb3f5640").try_into().unwrap();
     let feed = Feed::Evm { chain: 1, account, slot: [0; 32] };
     let shown: Vec<Shown> = (26_651_202..=26_651_203u64).map(|time| {
-        let (a, leaf) = walk(&all, blocks.0[&time], &keccak256_hash(&account));
+        let (a, leaf) = walk(&all, *blocks.state_root(time).unwrap(), &keccak256_hash(&account));
         let storage = rlp(&items(&leaf)[2]).1.try_into().unwrap();
         let (s, _) = walk(&all, storage, &keccak256_hash(&[0; 32]));
         Shown::Evm { feed: feed.clone(), time, account: a, storage: s }
@@ -323,10 +324,9 @@ fn a_price_of_ethereums_mainnet() {
     assert_eq!(Shown::read(&mut &b[..]).unwrap(), shown[1]);
 }
 
-/// Zero-signer multi-chain (`Rule::Joint` & `Rule::Given` over `.evm` + `.ledger`) resolution anchored directly to a
-/// finalized `EthStep` 92-word public I/O vector (`MarketBridge.ethStep_to_market_evidence`, `Solana.MarketAccount.accounts_agree`).
+/// Rules over Ethereum and a ledger at once (`Rule::Joint`, `Rule::Given`), under a final block of the mainnet by its hash (`Solana.MarketAccount.ancestry_accounts_agree`).
 #[test]
-fn beacon_eth_step_anchors_multichain_evm_and_ledger_market() {
+fn a_final_block_anchors_rules_over_ethereum_and_a_ledger() {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../consensus/ethcap/mainnet/26651203");
     let mut all = HashMap::new();
     for f in ["pre.nodes", "post.nodes"] {
@@ -345,37 +345,27 @@ fn beacon_eth_step_anchors_multichain_evm_and_ledger_market() {
         from[..end.unwrap()].split('"').filter(|x| x.starts_with("0x")).map(unhex).collect()
     };
     let headers: Vec<Vec<u8>> = strings("headers").into_iter().rev().take(5).collect();
-    let tip_state_root: [u8; 32] = rlp(&items(&headers[0])[3]).1.try_into().unwrap();
-
-    // Pack finalized sOut.stateRoot into EthStep's 92-word public I/O vector (words 67..75, big-endian u32 limbs).
-    let mut step_pub_io = vec![0u64; ETH_STEP_PUB_IO_WORDS];
-    for i in 0..8 {
-        let limb = u32::from_be_bytes(tip_state_root[4 * i..4 * i + 4].try_into().unwrap());
-        step_pub_io[ETH_STEP_OUT_STATE_ROOT_OFFSET + i] = u64::from(limb);
-    }
-    assert_eq!(eth_step_out_state_root(&step_pub_io).unwrap(), tip_state_root);
-
-    // Anchor tip + 4 parent headers via EthStep public I/O (no pre-trusted block hash required).
+    let head: [u8; 32] = strings("hash")[0].clone().try_into().unwrap();
     let mut blocks = Blocks::default();
-    let tip_num = blocks.anchor_eth_step_io(&step_pub_io, &headers[0], &headers[1..]).unwrap();
-    assert_eq!(tip_num, 26_651_203);
-    assert_eq!(blocks.state_root(26_651_203), Some(&tip_state_root));
-    assert_eq!(blocks.0.keys().copied().collect::<Vec<_>>(), (26_651_199..=26_651_203).collect::<Vec<_>>());
+    let last = blocks.follow_to(&head, &headers).unwrap().unwrap();
+    assert_eq!((last.number, blocks.len()), (26_651_199, 5));
+    assert_eq!(Blocks::read(&mut &{ let mut b = vec![]; blocks.write(&mut b); b }[..]).unwrap(), blocks);
 
-    // Negative tamper checks on EthStep & Beacon state-root anchoring.
-    assert!(eth_step_out_state_root(&step_pub_io[..91]).is_err());
-    let mut over_u32 = step_pub_io.clone();
-    over_u32[ETH_STEP_OUT_STATE_ROOT_OFFSET] = 1u64 << 32;
-    assert!(Blocks::default().anchor_eth_step_io(&over_u32, &headers[0], &[]).is_err());
-    let mut wrong_sr = step_pub_io.clone();
-    wrong_sr[ETH_STEP_OUT_STATE_ROOT_OFFSET] ^= 1;
-    assert!(Blocks::default().anchor_eth_step_io(&wrong_sr, &headers[0], &[]).is_err());
-    let mut gapped = headers[1..].to_vec();
-    gapped.remove(0);
-    assert!(Blocks::default().anchor_eth_step_io(&step_pub_io, &headers[0], &gapped).is_err());
-    let mut bad_root = tip_state_root;
-    bad_root[0] ^= 0xff;
-    assert!(blocks.anchor_state_root(26_651_203, bad_root).is_err());
+    // A header that has the final block's state root and another number is no header of that block: its hash is not the block's. So nobody numbers a state as it likes,
+    // or hangs parents of its own under it.
+    let fields = items(&headers[0]);
+    let state = fields[3].clone();
+    let mut forged: Vec<Vec<u8>> = fields.clone();
+    forged[8] = vec![0x84, 0x01, 0x96, 0xaa, 0x00];
+    let body = forged.concat();
+    let forged = [&[0xf9, (body.len() >> 8) as u8, body.len() as u8][..], &body].concat();
+    assert_eq!(items(&forged)[3], state);
+    let mut none = Blocks::default();
+    assert!(none.follow(&head, &[forged]).is_err() && none.is_empty());
+    // Headers that do not hang together leave nothing behind either.
+    let mut gapped = headers.clone();
+    gapped.remove(1);
+    assert!(none.follow(&head, &gapped).is_err() && none.is_empty());
 
     // Combine finalized Ethereum mainnet Uniswap V3 slot0 (.evm) with a settled Solana² ledger pool (.ledger) in zero-signer Joint & Given rules.
     let (mut seen, ledger_shown) = history();
@@ -385,7 +375,7 @@ fn beacon_eth_step_anchors_multichain_evm_and_ledger_market() {
     let evm_feed = Feed::Evm { chain: 1, account, slot: [0; 32] };
     let evm_shown: Vec<Shown> = (26_651_202..=26_651_203u64)
         .map(|time| {
-            let (a, leaf) = walk(&all, blocks.0[&time], &keccak256_hash(&account));
+            let (a, leaf) = walk(&all, *blocks.state_root(time).unwrap(), &keccak256_hash(&account));
             let storage = rlp(&items(&leaf)[2]).1.try_into().unwrap();
             let (s, _) = walk(&all, storage, &keccak256_hash(&[0; 32]));
             Shown::Evm { feed: evm_feed.clone(), time, account: a, storage: s }

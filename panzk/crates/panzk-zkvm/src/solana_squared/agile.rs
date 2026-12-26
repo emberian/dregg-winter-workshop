@@ -443,7 +443,7 @@ fn fm_steps(f: &Fm) -> u128 {
 }
 
 fn code_steps(c: &Code) -> u128 {
-    1 + match c {
+    let body = match c {
         Code::Set(t) => tm_steps(t),
         Code::Assert(f) => fm_steps(f),
         Code::Seq(c, d) => code_steps(c).saturating_add(code_steps(d)),
@@ -451,7 +451,8 @@ fn code_steps(c: &Code) -> u128 {
             let n = n.value().ok().and_then(|n| n.as_u64()).map_or(u128::MAX, u128::from);
             n.saturating_mul(code_steps(c))
         }
-    }
+    };
+    body.saturating_add(1)
 }
 
 /// The most steps of the machine that a run of this program takes, whatever is on the tapes. The machine counts the same nodes and leaves out what a

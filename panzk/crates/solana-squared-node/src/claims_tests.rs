@@ -416,7 +416,7 @@ fn legs_are_bought_when_nobody_sells_them_and_whole_sets_go_back() {
     assert_eq!(n.has(&at, NATIVE)[0], 0);
 }
 
-/// Somebody would have a leg at any price and pays the whole of a set, and nobody would have the other for nothing: the account keeps it, and at the outcome it is paid to whom the key names. An order that still
+/// Somebody would have a leg at any price and pays the whole of a set, and nobody would have the other for nothing: it is stranded, and at the outcome it is burned: what it would have been paid stays in the account, and nobody has it. An order that still
 /// waited then has no batch any more, and leaves as it came.
 #[test]
 fn a_market_ends_with_an_order_in_its_hall_and_a_leg_that_nobody_would_have() {
@@ -431,12 +431,11 @@ fn a_market_ends_with_an_order_in_its_hall_and_a_leg_that_nobody_would_have() {
     let made = act(&mut n, Act::Open { of: c });
     assert!(n.refused(again).contains("\"Whether it has a price\" is open on the same terms"));
     let at = key_of(&hex::decode(made[0]["address_hex"].as_str().unwrap()).unwrap().try_into().unwrap());
-    assert_eq!(n.m().claims[&at].market.key.hall.as_ref().unwrap().rest, key_of(&n.e().house));
 
     let (x, whole) = bid(&n, &a, at, [0, 0], 101, 3, 1);
     act(&mut n, x);
     let r = cleared(&mut n, &at);
-    assert_eq!((r.sets, r.prices, n.m().claims[&at].market.state.hall.as_ref().unwrap().kept.clone()), (3, vec![1_000_000, 0], vec![0, 3]));
+    assert_eq!((r.sets, r.prices, n.m().claims[&at].market.state.hall.as_ref().unwrap().stranded.clone()), (3, vec![1_000_000, 0], vec![0, 3]));
     let t = take_out(&n, &a, at, &who, whole);
     act(&mut n, t);
     assert_eq!((who.finds(&n, &at)[0].note.amount, n.has(&at, NATIVE)[0]), (3, 3_000_000));
@@ -447,11 +446,11 @@ fn a_market_ends_with_an_order_in_its_hall_and_a_leg_that_nobody_would_have() {
     let (x, late) = bid(&n, &b, at, [1, 1], 40, 2, 2);
     act(&mut n, x);
     assert_eq!(n.has(&at, NATIVE)[0], 3_800_000);
-    // The next batch, with nothing in it, ends the market and pays what it kept.
+    // The next batch, with nothing in it, ends the market and burns what is stranded.
     n.batch(&[], vec![]);
     let h = &n.m().claims[&at];
-    assert_eq!((h.market.key.pays(&h.market.state.outcome.unwrap()).unwrap(), h.market.state.hall.as_ref().unwrap().kept.clone()), (vec![0, 1_000_000], vec![0, 0]));
-    assert_eq!(n.has(&at, NATIVE)[0], 800_000);
+    assert_eq!((h.market.key.pays(&h.market.state.outcome.unwrap()).unwrap(), h.market.state.hall.as_ref().unwrap().stranded.clone()), (vec![0, 1_000_000], vec![0, 0]));
+    assert_eq!((h.burned(), n.has(&at, NATIVE)[0]), (3_000_000, 3_800_000));
     let mut w = BinWriter::new();
     write(&mut w, &n.m().claims);
     assert_eq!(read(&n.member.inst, &n.e().house, n.e().clmm, &mut BinReader::new(&w.finish())).unwrap(), n.m().claims);
@@ -467,7 +466,7 @@ fn a_market_ends_with_an_order_in_its_hall_and_a_leg_that_nobody_would_have() {
     let had = n.has(&b.at(0), NATIVE)[0];
     let t = take_out(&n, &b, at, &who, late);
     act(&mut n, t);
-    assert_eq!((n.has(&b.at(0), NATIVE)[0] - had, n.has(&at, NATIVE)[0]), (i128::from(800_000 - FEE), 0));
+    assert_eq!((n.has(&b.at(0), NATIVE)[0] - had, n.has(&at, NATIVE)[0]), (i128::from(800_000 - FEE), 3_000_000));
 }
 
 /// Two orders of one wallet that got nothing come back as lamports alone, with no note in either transaction, and each of them comes back.

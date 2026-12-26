@@ -72,32 +72,35 @@ pub fn take_digest(scope: &Hash, tx: &Digest, name: &Name) -> Digest {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Hall {
     pub book: Book,
-    /// Of each leg, what the account has for nobody: sets were made, and no order took that leg of them for nothing (Lean `State.kept`).
-    pub kept: Vec<u64>,
+    /// Of each leg, what is stranded in the account: sets were made, and no order took that leg of them even for nothing (Lean `State.stranded`).
+    pub stranded: Vec<u64>,
+    /// Lamports that burned legs would have been paid (Lean `State.burned`). They stay in the account for good, so it holds them beside what everybody may still have of it (`State.port`).
+    pub burned: u64,
 }
 
 impl Hall {
     pub fn new(legs: usize) -> Self {
-        Hall { book: Book::default(), kept: vec![0; legs] }
+        Hall { book: Book::default(), stranded: vec![0; legs], burned: 0 }
     }
 
     /// What the account's commitment is of.
     pub fn committed(&self) -> Vec<u8> {
-        self.kept.iter().flat_map(|n| n.to_le_bytes()).chain(self.book.committed()).collect()
+        self.stranded.iter().chain([&self.burned]).flat_map(|n| n.to_le_bytes()).chain(self.book.committed()).collect()
     }
 
     /// What a receiver is shown of it, to follow it to `after` by a move of the deposit `name`.
     pub fn part(&self, name: Option<Name>, after: &Hall) -> Hall {
-        Hall { book: self.book.part(name.as_slice(), &after.book), kept: self.kept.clone() }
+        Hall { book: self.book.part(name.as_slice(), &after.book), stranded: self.stranded.clone(), burned: self.burned }
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
-        self.kept.iter().flat_map(|n| n.to_le_bytes()).chain(self.book.to_bytes()).collect()
+        self.stranded.iter().chain([&self.burned]).flat_map(|n| n.to_le_bytes()).chain(self.book.to_bytes()).collect()
     }
 
     pub fn from_bytes(m: &Market, b: &[u8]) -> Option<Self> {
-        let (kept, book) = b.split_at_checked(8 * m.goods.len())?;
-        Some(Hall { kept: kept.as_chunks().0.iter().map(|c| u64::from_le_bytes(*c)).collect(), book: Book::from_bytes(m, book)? })
+        let (stranded, b) = b.split_at_checked(8 * m.goods.len())?;
+        let (burned, book) = b.split_first_chunk()?;
+        Some(Hall { stranded: stranded.as_chunks().0.iter().map(|c| u64::from_le_bytes(*c)).collect(), burned: u64::from_le_bytes(*burned), book: Book::from_bytes(m, book)? })
     }
 
     /// A deposit comes in with its order (Lean `Step.payIn`): what it has.
@@ -114,10 +117,10 @@ impl Hall {
         }
         let cross: BTreeMap<Asset, i64> = self.book.resolve(m, slot, r).map_err(refused)?.into_iter().collect();
         let lots = i64::try_from(m.lot).ok().and_then(|l| l.checked_mul(r.sets)).ok_or("an amount")?;
-        // The orders have the sets, less what the account keeps of each leg, which has no price.
-        for (i, kept) in self.kept.iter_mut().enumerate() {
+        // The orders have the sets, less what is stranded of each leg, which has no price.
+        for (i, stranded) in self.stranded.iter_mut().enumerate() {
             let left = lots.checked_sub(cross.get(&good(i)).copied().unwrap_or(0)).and_then(|n| u64::try_from(n).ok()).ok_or("a leg from nowhere")?;
-            *kept = kept.checked_add(left).ok_or("an amount")?;
+            *stranded = stranded.checked_add(left).ok_or("an amount")?;
         }
         let set = m.facility.map_or(0, |f| i128::from(f.set_price));
         if i128::from(cross.get(&NATIVE).copied().unwrap_or(0)) != -set * i128::from(r.sets) {
@@ -131,6 +134,14 @@ impl Hall {
         let (owner, owed) = self.book.leave(m, slot, &[*name]).map_err(refused)?;
         let (money, legs) = comes_to(&owed);
         Ok((owner, money, legs))
+    }
+
+    /// Burn what is stranded of leg `leg`, each of which is paid `each` at the outcome (Lean `Step.burnStranded`). Nothing leaves the account, and nobody has it.
+    pub fn burn(&mut self, leg: usize, each: u64) -> Result<(), String> {
+        let stranded = self.stranded.get_mut(leg).filter(|n| **n != 0).ok_or("nothing is stranded of such a leg")?;
+        self.burned = stranded.checked_mul(each).and_then(|n| n.checked_add(self.burned)).ok_or("an amount")?;
+        *stranded = 0;
+        Ok(())
     }
 }
 
