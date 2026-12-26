@@ -97,6 +97,7 @@ fn qax_128_unequal_stake_clean_settle_atomic_rotation() {
     let made = generate_cluster_configs(&KeygenOptions {
         drawn: Some([0x38; 32]),
         pool: false,
+        custody: true,
         execution: L1ExecutionKind::in_room("open"),
         max_rounds: 1,
         max_seqs: 2,
