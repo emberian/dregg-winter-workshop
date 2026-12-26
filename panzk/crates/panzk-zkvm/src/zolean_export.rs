@@ -5697,7 +5697,7 @@ impl<'a> ZoleanDerivationCompiler<'a> {
 
         let env_root = compiler.env.env_root();
         let (witness, mut stats) = compiler.finish_pruned(cur_fact, goal_ty, bus_ports)?;
-        let (witness, _pc_stats) = ProofCompiler::new().compile(&env.holo, &witness)?;
+        let (witness, _pc_stats) = ProofCompiler::new().compile_owned(&env.holo, witness)?;
         stats.levels = witness.levels.len();
         stats.exprs = witness.exprs.len();
         stats.facts_pruned = witness.facts.len();
