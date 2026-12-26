@@ -733,6 +733,10 @@ impl<'a> TableFoldState<'a> {
         out: &mut [Ext5],
         work: &mut [Ext5],
     ) {
+        // Every term for this table is multiplied by mask_z (input 0).
+        if lo[0] == Ext5::ZERO && step[0] == Ext5::ZERO {
+            return;
+        }
         eval_line(
             lo,
             step,
@@ -1360,6 +1364,8 @@ pub(super) fn zk_finish_linked(
         let b_t = blinding_vars(tb);
         let rows_t = tb.rows();
         let cells_t = 1usize << block_vars(tb);
+        // Equality and channel weights repeat unchanged along the padded
+        // row and blinding coordinates. Only their real rows need storage.
         let row_copies = cells_t / rows_t;
         let inv_rep = pow2_inv(schema.max_eff_row_vars - n_t);
 
@@ -1376,39 +1382,25 @@ pub(super) fn zk_finish_linked(
 
         let zc = plan.zerochecks.iter().enumerate().find(|(_, z)| z.table == ti).map(|(zi, z)| {
             let (ref gp, ref tau) = zc_challenges[zi];
-            let mut eq_full = Vec::with_capacity(cells_t);
-            let eq_row = poly::eq_table(tau);
-            for _ in 0..row_copies {
-                eq_full.extend_from_slice(&eq_row);
-            }
-            (zi, z, gp.clone(), SumTable::plain(Cells::Owned(eq_full)))
+            let eq = SumTable::lifted(Cells::Owned(poly::eq_table(tau)), rows_t, row_copies);
+            (zi, z, gp.clone(), eq)
         });
 
         let gkr = plan.gkrs.iter().enumerate().find(|(_, g)| g.table == ti).map(|(gi, g)| {
             let (ref ip, ref tau) = inv_challenges[gi];
-            let mut eq_full = Vec::with_capacity(cells_t);
-            let eq_row = poly::eq_table(tau);
-            for _ in 0..row_copies {
-                eq_full.extend_from_slice(&eq_row);
-            }
+            let eq = SumTable::lifted(Cells::Owned(poly::eq_table(tau)), rows_t, row_copies);
             // Each GKR belongs to one table. Only the packed stack is needed again.
             let psis = core::mem::take(&mut psi_ext_tables[gi])
                 .into_iter()
                 .map(|p| SumTable::plain(Cells::Owned(p)))
                 .collect();
-            (gi, g, ip.clone(), SumTable::plain(Cells::Owned(eq_full)), psis)
+            (gi, g, ip.clone(), eq, psis)
         });
 
         let eval_et = plan.evals.iter().enumerate().find(|(_, e)| e.table == ti).map(|(ei, e)| {
             let ws = eval_w[ei]
                 .iter()
-                .map(|wg| {
-                    let mut w_full = Vec::with_capacity(cells_t);
-                    for _ in 0..row_copies {
-                        w_full.extend_from_slice(wg);
-                    }
-                    SumTable::plain(Cells::Owned(w_full))
-                })
+                .map(|wg| SumTable::lifted(Cells::Owned(wg.clone()), rows_t, row_copies))
                 .collect();
             (e, ws)
         });

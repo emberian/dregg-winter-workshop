@@ -1532,8 +1532,11 @@ impl<'a> SumTable<'a> {
 
 /// Run a Libra-masked `m`-round sumcheck on `sum_x f(T_0(x), ..., T_{k-1}(x)) = 0`, pushing one
 /// [`libra_claim`] per round onto `libra_claims`.
+/// If the entire summand has the public selector for the first `rows` cells
+/// as a factor, `selector_rows` can be `Some(rows)`.
 fn prove_masked_sumcheck(
     mut tables: Vec<SumTable<'_>>,
+    selector_rows: Option<usize>,
     raw_deg: usize,
     f: impl Fn(&[Ext5], &[Ext5], usize, &mut [Ext5], &mut [Ext5]) + Sync,
     pool: &mut LibraPool,
@@ -1544,6 +1547,8 @@ fn prove_masked_sumcheck(
     let (ell, d_zk) = zk_degree_params(raw_deg);
     let m = tables[0].len().trailing_zeros() as usize;
     assert!(m >= 1 && tables.iter().all(|tab| tab.len() == 1 << m));
+    let rows = selector_rows.unwrap_or(1 << m);
+    assert!(rows.is_power_of_two() && rows <= 1 << m);
     let start_slot = pool.cursor;
     pool.cursor += m;
 
@@ -1566,7 +1571,11 @@ fn prove_masked_sumcheck(
                 (lo[c], step[c]) = tab.pair(j);
             }
         };
-        let mut f_evals = line_round_evals_by(1 << (m - 1 - i), k, raw_deg, (raw_deg + 1) * (k + 1), &gather, &line);
+        // Pair j covers 2^(i+1) consecutive original cells. Past this
+        // prefix both selector endpoints are zero, so the whole line is
+        // zero. Still fold every cell for the final evaluations.
+        let pairs = (rows >> (i + 1)).max(1);
+        let mut f_evals = line_round_evals_by(pairs, k, raw_deg, (raw_deg + 1) * (k + 1), &gather, &line);
         f_evals.resize(d_zk + 1, Ext5::ZERO);
         f_evals[1] = f_claim - f_evals[0];
         for x in raw_deg + 1..=d_zk {
@@ -2218,6 +2227,7 @@ fn zk_finish(
         let raw_deg = zc.degree + 1; // The row selector is multilinear.
         let (point, finals, sc) = prove_masked_sumcheck(
             tables,
+            Some(rows),
             raw_deg,
             |lo, step, degree, out, work| protocol::gate_line(desc, zc, &gpows, &slot, lo, step, degree, out, work),
             &mut pool,
@@ -2263,6 +2273,7 @@ fn zk_finish(
         let raw_deg = groups.inverse_degree(gi);
         let (point, finals, sc) = prove_masked_sumcheck(
             tables,
+            Some(rows),
             raw_deg,
             |lo, step, degree, out, work| {
                 eval_line(
@@ -2412,6 +2423,7 @@ fn zk_finish(
         let raw_deg = groups.channel_degree();
         let (pt_bus, _, sc) = prove_masked_sumcheck(
             tables,
+            None,
             raw_deg,
             |lo, step, degree, out, work| {
                 eval_line(
@@ -3695,6 +3707,36 @@ mod tests {
         }
     }
 
+    #[test]
+    fn public_selector_prefix_matches_full_sumcheck() {
+        let m = 7;
+        let mut rng = XofRng::from_seed([19; 32]);
+        let mut values: Vec<_> = (0..1 << m).map(|_| rng.ext5()).collect();
+        for rows in [1, 2, 8, 32, 128] {
+            values[0] = -values[1..rows].iter().copied().sum::<Ext5>();
+            let ones = vec![Fp::ONE; rows];
+            let run = |prefix| {
+                let mut pool = LibraPool::new(m, &mut XofRng::from_seed([7; 32]));
+                let mut claims = Vec::new();
+                let (point, finals, sc) = prove_masked_sumcheck(
+                    vec![
+                        SumTable::plain(Cells::Owned(values.clone())),
+                        SumTable::plain(Cells::Base { vals: &ones, len: 1 << m }),
+                    ],
+                    prefix,
+                    2,
+                    |lo, step, degree, out, work| eval_line(lo, step, degree, |v| v[0] * v[1], out, work),
+                    &mut pool,
+                    MIN_WHIR_VARS,
+                    &mut claims,
+                    &mut Transcript::new(b"selector-unit"),
+                );
+                (point, finals, sc.rounds, sc.mask_evals, claims)
+            };
+            assert_eq!(run(Some(rows)), run(None));
+        }
+    }
+
     /// A lifted table runs the same sumcheck as its explicit replication: the same round
     /// messages, point, final values and Libra claims, for base cells, zero-extended base cells (a
     /// public column: raw rows only), `E` cells, and every replication factor down to one row.
@@ -3722,6 +3764,7 @@ mod tests {
                 let mut claims = Vec::new();
                 let (point, finals, sc) = prove_masked_sumcheck(
                     tables,
+                    None,
                     3,
                     |lo, step, degree, out, work| {
                         eval_line(lo, step, degree, |v| v.iter().fold(weight, |acc, x| acc * *x) + v.iter().copied().sum::<Ext5>(), out, work)
@@ -3787,6 +3830,7 @@ mod tests {
             let mut p_claims = Vec::new();
             let (point, finals, sc) = prove_masked_sumcheck(
                 vec![SumTable::plain(Cells::Owned(table))],
+                None,
                 raw_deg,
                 |lo, step, degree, out, work| eval_line(lo, step, degree, |v| v[0], out, work),
                 &mut pool,
