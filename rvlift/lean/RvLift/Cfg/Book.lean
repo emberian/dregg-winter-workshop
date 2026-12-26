@@ -1,0 +1,76 @@
+-- SPDX-License-Identifier: AGPL-3.0-or-later
+import RvLift.Cfg.Superblock
+
+/-!
+The book has two views. The backend consumes one SLBC and the link ports
+per region. The semantic checker consumes the same blocks as instruction
+lists. A Visit describes one block including its selected arm, or one
+architectural instruction at a legal halfword entry. Consecutive IO
+microsteps make one such visit, on completion of the call.
+-/
+namespace RvLift.Cfg
+open RvLift.Isa RvLift.Run
+
+structure CfgBook where
+  elf : Elf
+  text : List TextRow
+  fetch : Std.HashMap Word TextRow
+  blocks : Array Superblock
+  hot : Std.HashMap Word Nat
+  nets : Array Net
+
+def textOf (e : Elf) : List TextRow := Id.run do
+  let mut rows := #[]
+  for s in e.segments do
+    if s.flags &&& Elf.PF_X == 0 || s.flags &&& Elf.PF_W != 0 then continue
+    let lo := s.vaddr.toNat
+    let stop := lo + s.memsz.toNat
+    for pos in [lo + lo%2:stop:2] do
+      let pc := BitVec.ofNat 64 pos
+      let some (ins,len) := decodeWord (e.codeWord pc) | continue
+      if pos + len.toNat ≤ stop then rows := rows.push (TextRow.mk pc ins len)
+  return rows.toList.mergeSort (fun x y => x.pc ≤ y.pc)
+
+def partitionElf (e : Elf) : CfgBook :=
+  let text := textOf e
+  let blocks := blocksOf e.entry.toBitVec text
+  let fetch := text.foldl (fun (m : Std.HashMap Word TextRow) r => m.insert r.pc r) ∅
+  let hot := (Array.range blocks.size).foldl (fun (m : Std.HashMap Word Nat) i =>
+    match blocks[i]? with | some b => m.insert b.leader i | none => m) ∅
+  ⟨e, text, fetch, blocks, hot, (blocks.map Superblock.compile).push R_step⟩
+
+inductive Visit where
+  | fast (index : Nat) (taken : Bool)
+  | one (pc : Word)
+  deriving Repr
+
+def Visit.rows (book : CfgBook) : Visit → Option (List TextRow)
+  | .one pc => book.fetch[pc]?.map (fun t => [t])
+  | .fast i taken => do
+    let b ← book.blocks[i]?
+    match b.fork with
+    | none => return b.body
+    | some d => return b.body ++ (if taken then d.right else d.left)
+
+def expand (book : CfgBook) : List Visit → Option (List TextRow)
+  | [] => some []
+  | v :: vs => do return (← v.rows book) ++ (← expand book vs)
+
+def checksFetch (t : TextRow) (s : IState) : Bool :=
+  s.status == .running && alignedU s.pc && t.pc == s.pc.toBitVec &&
+    decodeWord (fetchI s).toBitVec == some (t.ins, t.len)
+
+def replay : List TextRow → IState → Option IState
+  | [], s => some s
+  | r :: rs, s =>
+    if checksFetch r s then replay rs (execI ⟨r.len⟩ r.ins s) else none
+
+def accepts (book : CfgBook) (input output : List UInt8) (vs : List Visit) : Bool :=
+  match expand book vs with
+  | none => false
+  | some rows =>
+    match replay rows (book.elf.initI input) with
+    | none => false
+    | some t => t.status == .halted 0 && t.output.toList == output
+
+end RvLift.Cfg

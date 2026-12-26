@@ -24,6 +24,7 @@ structure Frame where
   trace : Array Arx.PW := #[]
   output : ByteArray := .empty
   bad : Bool := false
+  taken : Bool := false
 
 def Frame.atW (f : Frame) (i : Wire) : Word := f.words[i]!
 

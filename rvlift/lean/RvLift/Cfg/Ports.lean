@@ -72,27 +72,27 @@ def single (addr : SymAddr) (n : Nat) : Option Nat :=
 
 abbrev Buffer := List (SRec Wire)
 
-def flush (log : Buffer) : Build Unit := do
+def flush (log : Buffer) (active := en) : Build Unit := do
   for r in log do
     let n := r.width.bytes
-    let _ ← access en en (← address r.addr) (← lit (widthMask n)) r.val (single r.addr n)
+    let _ ← access active active (← address r.addr) (← lit (widthMask n)) r.val (single r.addr n)
 
-def spill (log : Buffer) (r : SRec Wire) : Build Buffer := do
+def spill (log : Buffer) (r : SRec Wire) (active := en) : Build Buffer := do
   if !allKnownOffsets log r.addr then
-    flush log
+    flush log active
     return [r]
   return symPushOverwrite log r
 
-def reload (log : Buffer) (op : LOp) (addr : SymAddr) : Build (Wire × Buffer) := do
+def reload (log : Buffer) (op : LOp) (addr : SymAddr) (active := en) : Build (Wire × Buffer) := do
   let mut keep := log
   match symForwardLoad log op addr with
   | .hit r off => return (← ext op (← right r.val (8*off)), log)
   | .mustFlush =>
-    flush log
+    flush log active
     keep := []
   | .bypass => pure ()
   let n := op.width.bytes
-  let raw ← access en zero (← address addr) (← lit (widthMask n)) zero (single addr n)
+  let raw ← access active zero (← address addr) (← lit (widthMask n)) zero (single addr n)
   return (← ext op raw, keep)
 
 /-- This checks the actual emission path, including the port list. -/
