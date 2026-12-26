@@ -38,8 +38,10 @@ pub(crate) struct Upload {
 }
 
 /// What an entry of L1's queue was to the directory.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Taken {
+    /// A complete v2 payload for the ledger's compact directory.
+    Compact(Id, Vec<u8>),
     /// It is no part of an upload that is under way, or is there already.
     Nothing,
     /// The upload goes on.
@@ -147,7 +149,11 @@ impl ObliviousDirectory {
             return Taken::Kept;
         }
         let u = self.uploads.remove(at);
-        let tx = ZeroRevealTx::from_bytes(&u.parts.into_iter().flatten().flatten().collect::<Vec<_>>());
+        let bytes: Vec<u8> = u.parts.into_iter().flatten().flatten().collect();
+        if bytes.starts_with(b"DRGNAM02") {
+            return Taken::Compact(u.id, bytes);
+        }
+        let tx = ZeroRevealTx::from_bytes(&bytes);
         match tx.map(|tx| self.enqueue_forced_at(tx, slot)) {
             Some(Ok(_)) => Taken::Queued(u.id),
             _ => Taken::Bad(u.id),

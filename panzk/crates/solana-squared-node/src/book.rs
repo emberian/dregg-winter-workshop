@@ -27,6 +27,8 @@ use dsig_solana_wire::samasika::Tip;
 use dsig_solana_wire::crossing::marked;
 use dsig_solana_wire::ledger_run::{ACCOUNT, CALL, Crossing, EMPTY_DATA, VALUE, carried};
 use std::cell::RefCell;
+pub mod custody;
+
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -202,6 +204,7 @@ impl PoolEnv {
 
 /// What a node knows of the instance beside its state.
 pub struct Env {
+    naming_authority: [u8; 32],
     pub of: StepChain,
     pub inst: Root,
     /// The vault's address, its first committee, whose numbers every later one has, its members, and which batches each has. Who has the seats later is in the state ([`Seats`]).
@@ -308,11 +311,13 @@ impl Env {
         let of = m.step_chain()?;
         let mut world = World::default();
         world.add_step(of);
+        world.wallet_authority = Some(custody::verify);
         let solana = m.solana_chain()?;
         world.chains.extend(solana.iter().map(|c| (c.digest(), c.clone())));
         let has = |p: &Path| p.join(STATEMENTS[0]).is_file();
         let floors = floors.filter(|p| has(p)).map(Path::to_path_buf).or_else(|| std::env::var_os("SSQ_FLOOR_DIR").map(PathBuf::from));
         Ok(Env {
+            naming_authority: m.authority_pubkey()?,
             inst: of.instance(),
             of,
             instance: m.vault_address()?,
@@ -1125,7 +1130,8 @@ impl DeskState {
             Some(e) => Doors::new(e)?.digest(e),
             None => doors::NONE,
         };
-        if self.doors.is_some() != env.doors.is_some() || self.studio.key != names::studio().key || !names::held_by(&self.names, &self.studio, &self.doors_digest(env), &closed, &env.inst, &self.ledger) {
+        if self.names.v2.setup.as_ref().is_some_and(|s| s.authority != env.naming_authority)
+            || self.doors.is_some() != env.doors.is_some() || self.studio.key != names::studio().key || !names::held_by(&self.names, &self.studio, &self.doors_digest(env), &closed, &env.inst, &self.ledger) {
             return Err("the directory of names, the studio or the doors are not the ledger's".into());
         }
         if env.solana.is_some() {
@@ -2143,6 +2149,74 @@ impl Work {
     }
 
     /// Run one action. `prove` is whether the proposer's own proofs are wanted.
+    fn land(&mut self, env: &Env, note: &PaidNote, fee: u64, record: &Option<ShieldedRecordWire>, memo: Hash, salt: Root,
+            escrow: Option<&names::v2::Lock>) -> Result<Value, String> {
+        let (mut b, n) = note_box(env, note, fee, memo)?;
+        let discovery = if let Some(r) = record {
+            // Swap metadata switches the wallet to a different opener and is outside memo_digest.
+            if !r.sized() || (b.memo != [0; 32] && r.sealed_hex.is_some()) {
+                return Err("record does not match the invoice".into());
+            }
+            Some(amm::NoteRecord {
+                cm: decode_hex_exact("commitment_hex", &r.commitment_hex)?,
+                kem: Box::new(decode_hex_exact("ciphertext_hex", &r.ciphertext_hex)?),
+                body: decode_hex_exact("body_hex", &r.body_hex)?,
+            })
+        } else {
+            None
+        };
+        if !b.accepts_record(discovery.as_ref()) {
+            return Err("missing or incorrect invoice memo".into());
+        }
+        if let Some(lock) = escrow {
+            b = lock.invoice(&self.state.names.dir.directory_scope(), b.notes)?;
+        }
+        let (at, takes) = (b.address(), b.takes().filter(|n| (*n as u64) < LIMIT).ok_or("an amount")?);
+        let there = self.batch.ledger().get(&at);
+        if there.map_or(0, |a| net(&a.holds(), NATIVE)) < i128::from(takes) {
+            return Err("the box of this note has less than the note and the fee".into());
+        }
+        // What came before there was an account is at its address, and is the account's once it is made.
+        if there.and_then(Account::as_vk).is_none() {
+            self.batch.create(b.vk(), None, b.commitment(), 0).map_err(why)?;
+        }
+        let nonce = vk_account(self.batch.ledger(), &at)?.nonce;
+        if salt != amm::shield_salt(&[n], nonce) {
+            return Err("the transaction salt does not open the note".into());
+        }
+        let (salt, keys) = (salt, vec![at, b.notes]);
+        let m = self.state.notes.as_ref().ok_or("no shielded account")?.shield(vec![n], nonce, Opening { exits: vec![], keys }, self.slot())?;
+        let legs = vec![leg(at, b.commitment(), -takes, (NATIVE, 0), Auth::Claimed), leg(b.notes, m.after.commitment(), m.moved[0], (NATIVE, 0), Auth::Claimed)];
+        self.notes_made(env, m.after, [b.note], record.iter().cloned().collect(), true);
+        self.run(&Transaction { salt, legs, fee, ..Transaction::default() }, vec![Proof::NoteBox(b), Proof::Shielded(Box::new(m.leg))])?;
+        Ok(json!({ "commitment": hex::encode(b.note) }))
+    }
+
+    fn onboard(&mut self, env: &Env, payload: &[u8]) -> Result<Value, String> {
+        use names::v2::Op;
+        let scope = self.state.names.dir.directory_scope();
+        let notes = env.pool.as_ref().ok_or("no shielded pool")?.notes;
+        match Op::decode(payload)? {
+            Op::Lock { lock, .. } => {
+                let b = lock.invoice(&scope, notes)?;
+                let amount = b.takes().filter(|n| (*n as u64) < LIMIT).ok_or("invalid note amount")?;
+                if self.batch.ledger().get(&b.address()).map_or(0, |a| net(&a.holds(), NATIVE)) < i128::from(amount) {
+                    return Err("unfunded pre-onboarding invoice".into());
+                }
+            }
+            Op::Approve { .. } | Op::Graduate { .. } => {}
+            _ => return Err("expected an onboarding action".into()),
+        }
+        let slot = self.slot();
+        let Some((lock, discovery)) = self.book.v2(&mut self.state.names, &env.naming_authority, slot, payload, false)? else {
+            return Ok(Value::Null);
+        };
+        let at = lock.invoice(&scope, notes)?.address();
+        let nonce = self.batch.ledger().get(&at).and_then(Account::as_vk).map_or(0, |a| a.nonce);
+        let salt = amm::shield_salt(&[lock.note.note()?], nonce);
+        self.land(env, &lock.note, 0, &Some(discovery), lock.memo, salt, Some(&lock))
+    }
+
     fn act(&mut self, env: &Env, action: &MempoolAction, beside: Beside) -> Result<Value, String> {
         let none = Ok(Value::Null);
         // Everybody has that account's keys: its state is a batch's to make, and nobody's to sign for.
@@ -2160,44 +2234,7 @@ impl Work {
                 let key = self.batch.create(*vk, None, *commitment, *number).map_err(why)?;
                 Ok(json!({ "address_hex": hex::encode(address_of(&key)) }))
             }
-            MempoolAction::LandNote { note, fee, record, memo, salt } => {
-                let (b, n) = note_box(env, note, *fee, *memo)?;
-                let discovery = if let Some(r) = record {
-                    // Swap metadata switches the wallet to a different opener and is outside memo_digest.
-                    if !r.sized() || (b.memo != [0; 32] && r.sealed_hex.is_some()) {
-                        return Err("record does not match the invoice".into());
-                    }
-                    Some(amm::NoteRecord {
-                        cm: decode_hex_exact("commitment_hex", &r.commitment_hex)?,
-                        kem: Box::new(decode_hex_exact("ciphertext_hex", &r.ciphertext_hex)?),
-                        body: decode_hex_exact("body_hex", &r.body_hex)?,
-                    })
-                } else {
-                    None
-                };
-                if !b.accepts_record(discovery.as_ref()) {
-                    return Err("missing or incorrect invoice memo".into());
-                }
-                let (at, takes) = (b.address(), b.takes().filter(|n| (*n as u64) < LIMIT).ok_or("an amount")?);
-                let there = self.batch.ledger().get(&at);
-                if there.map_or(0, |a| net(&a.holds(), NATIVE)) < i128::from(takes) {
-                    return Err("the box of this note has less than the note and the fee".into());
-                }
-                // What came before there was an account is at its address, and is the account's once it is made.
-                if there.and_then(Account::as_vk).is_none() {
-                    self.batch.create(b.vk(), None, b.commitment(), 0).map_err(why)?;
-                }
-                let nonce = vk_account(self.batch.ledger(), &at)?.nonce;
-                if *salt != amm::shield_salt(&[n], nonce) {
-                    return Err("the transaction salt does not open the note".into());
-                }
-                let (salt, keys) = (*salt, vec![at, b.notes]);
-                let m = self.state.notes.as_ref().ok_or("no shielded account")?.shield(vec![n], nonce, Opening { exits: vec![], keys }, self.slot())?;
-                let legs = vec![leg(at, b.commitment(), -takes, (NATIVE, 0), Auth::Claimed), leg(b.notes, m.after.commitment(), m.moved[0], (NATIVE, 0), Auth::Claimed)];
-                self.notes_made(env, m.after, [b.note], record.iter().cloned().collect(), true);
-                self.run(&Transaction { salt, legs, fee: *fee, ..Transaction::default() }, vec![Proof::NoteBox(b), Proof::Shielded(Box::new(m.leg))])?;
-                Ok(json!({ "commitment": hex::encode(b.note) }))
-            }
+            MempoolAction::LandNote { note, fee, record, memo, salt } => self.land(env, note, *fee, record, *memo, *salt, None),
             MempoolAction::TransferOrExit { .. } => self.transfer(action).map(|()| Value::Null),
             MempoolAction::ChangeKey { account, next, auth_hex, then } => {
                 let by = Signature::from_bytes(&unhex("a signature", auth_hex)?).ok_or("not a one-time signature")?;
@@ -2711,7 +2748,27 @@ impl Work {
             MempoolAction::Market { act } => self.market(env, act, beside.paid),
             MempoolAction::FissionOrder { .. } | MempoolAction::FlowCurveOrder { .. } => Err("trades run together".into()),
             MempoolAction::SealedGgEnvelope { .. } => Err("single-use GGM envelopes open in phase 3".into()),
-            MempoolAction::Name { tx_hex } => self.book.name(&mut self.state.names, &unhex("a name's transaction", tx_hex)?, env.of.profile).map(|()| Value::Null),
+            MempoolAction::Name { tx_hex } => {
+                let payload = unhex("a name's transaction", tx_hex)?;
+                if payload.starts_with(names::v2::MAGIC) {
+                    use names::v2::Op;
+                    if !matches!(Op::decode(&payload)?, Op::Configure { .. } | Op::Register { .. }) {
+                        return Err("onboarding needs a ledger action".into());
+                    }
+                    let slot = self.slot();
+                    self.book.v2(&mut self.state.names, &env.naming_authority, slot, &payload, false)?;
+                } else {
+                    self.book.name(&mut self.state.names, &payload, env.of.profile)?;
+                }
+                Ok(Value::Null)
+            }
+            MempoolAction::NameV2 { tx_hex } => {
+                let mut next = self.clone();
+                let result = next.onboard(env, &unhex("an onboarding action", tx_hex)?)?;
+                *self = next;
+                Ok(result)
+            }
+            MempoolAction::WalletAuthority { turn_hex } => custody::run(self, env, unhex("wallet turn", turn_hex)?),
             MempoolAction::NameLetter { envelope_hex } => {
                 let number = self.book.letter(&mut self.state.names, &unhex("a letter", envelope_hex)?)?;
                 Ok(json!({ "letter": number.to_string() }))
@@ -3168,6 +3225,8 @@ pub(crate) fn touches(env: &Env, a: &MempoolAction) -> Vec<Root> {
         MempoolAction::Market { act } => markets::touches(env, act),
         MempoolAction::ShieldedFaucet { .. } => env.pool.iter().map(|p| key_of(&p.faucet)).collect(),
         MempoolAction::Shield { from, .. } => vec![*from],
+        MempoolAction::WalletAuthority { turn_hex } => custody::address(&env.inst, turn_hex).into_iter().collect(),
+        MempoolAction::NameV2 { .. } => env.pool.iter().map(|p| p.notes).collect(),
         MempoolAction::LandNote { note, fee, memo, .. } => note_box(env, note, *fee, *memo).map(|(b, _)| b.address()).into_iter().collect(),
         MempoolAction::PrivateL3Settle { child_account, funder_account, .. } => std::iter::once(*child_account).chain(*funder_account).collect(),
         MempoolAction::TreasuryPay { address_hex, .. }
@@ -3254,6 +3313,7 @@ impl Draft {
         let mut w = Work { history: DraftHistory::default(), batch, proofs: vec![], state, gone: vec![], svm_undo: vec![], book: names::Book::default(), unsigned: None };
         let slot = w.slot();
         w.book.unfinished(&mut w.state.names, slot);
+        w.book.expire(&w.state.names, slot);
         for (index, e) in (inbox..).zip(entries) {
             w.take_in(env, index, e)?;
         }
@@ -4578,6 +4638,7 @@ mod tests {
 
     mod across_tests;
     mod child_tests;
+    mod naming;
     mod doors_tests;
     mod work_parity;
     use crate::cli::{KeygenOptions, generate_cluster_configs};

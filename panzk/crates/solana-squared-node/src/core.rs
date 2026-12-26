@@ -1705,6 +1705,7 @@ impl Common {
             "letters_chain_hex": hex::encode(chain), "letters": sent.to_string(), "names": s.names.dir.registered_count(),
             "studio_hex": hex::encode(s.studio.state().commitment()), "doors_hex": hex::encode(s.doors_digest(&self.env)),
         });
+        v["v2"] = s.names.v2_metadata(whole)?;
         if whole {
             v["whole_hex"] = Value::String(hex::encode(s.names.dir.published()));
         }

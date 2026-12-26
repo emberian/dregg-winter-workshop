@@ -1083,6 +1083,7 @@ pub fn write_vk_desc(w: &mut BinWriter, d: &VkDesc) -> Result<(), String> {
             w.bytes(&t.to_bytes());
             w.bytes(&mind.to_bytes());
         }
+        VkDesc::WalletAuthority(k) => { w.u8(60); w.fixed(k); }
         VkDesc::WalletBook(book) => {
             w.u8(28);
             w.fixed(book);
@@ -1124,6 +1125,7 @@ pub fn read_vk_desc(r: &mut BinReader<'_>) -> Option<VkDesc> {
             let mut b = r.slice(1 << 14)?;
             VkDesc::Agile(Box::new(agile::Terms::read(&mut b).filter(|_| b.is_empty())?))
         }
+        60 => VkDesc::WalletAuthority(r.fixed()?),
         28 => VkDesc::WalletBook(r.fixed::<32>()?),
         _ => return None,
     })
@@ -1532,6 +1534,7 @@ pub fn write_claim_proof(w: &mut BinWriter, p: &Proof) -> Result<(), String> {
             w.u8(10);
             w.bytes(&l.to_bytes());
         }
+        Proof::WalletAuthority(turn) => { w.u8(60); w.bytes(turn); }
         Proof::WalletBook(l) => {
             w.u8(28);
             write_wallet_leg(w, l);
@@ -2121,6 +2124,7 @@ pub fn read_claim_proof(r: &mut BinReader<'_>) -> Option<Proof> {
         }
         22 => Proof::Agile(Box::new(agile::AgileLeg::from_bytes(r.slice(MOST_VERIFIER)?)?)),
         23 => Proof::AgileFirst(Box::new(agile::First::from_bytes(r.slice(MOST_VERIFIER)?)?)),
+        60 => Proof::WalletAuthority(r.vec(16 << 20)?),
         28 => Proof::WalletBook(Box::new(read_wallet_leg(r)?)),
         25 => Proof::EvmAccount(Box::new(evm_vk_account::EvmAccountLeg::from_bytes(r.slice(32 << 20)?)?)),
         24 => Proof::KernelBounty(Box::new(bounty::KernelLeg {
@@ -2725,6 +2729,10 @@ pub enum MempoolAction {
         /// Of the message's signers, in its order.
         signatures_hex: Vec<String>,
     },
+    /// Certified directory operations with a ledger leg (onboarding).
+    NameV2 { tx_hex: String },
+    /// Native wallet leg. Public evidence contains no guardian openings.
+    WalletAuthority { turn_hex: String },
 }
 
 impl MempoolAction {

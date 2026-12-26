@@ -10,6 +10,8 @@
 //! the directory changed, one at a time, and so is what a reader's key becomes for them, which is seconds of work. So readers are few, and the one that asked
 //! longest ago goes first.
 
+pub mod v2;
+
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;

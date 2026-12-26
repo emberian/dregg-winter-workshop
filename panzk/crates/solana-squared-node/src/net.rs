@@ -951,6 +951,7 @@ pub(crate) struct Server {
     alarms: Arc<Alarms>,
     stop: watch::Receiver<bool>,
     names: Arc<Desk>,
+    local_names: Option<Arc<crate::names_desk::v2::Local>>,
     /// [`RoleConfig::private_names_from`].
     private_from: Option<usize>,
     proofs: Arc<Proofs>,
@@ -1395,6 +1396,27 @@ impl Server {
         }
     }
 
+    async fn names_v2(&self, method: &Method, path: &str, body: Vec<u8>) -> Result<Reply, Reply> {
+        let Some(local) = self.local_names.clone() else {
+            return Err(refuse(StatusCode::NOT_FOUND, "experimental naming is disabled"));
+        };
+        let post = matches!(path.split('/').next(), Some("ask" | "query" | "release" | "blame")) || path.starts_with("toprf/");
+        if (post && method != Method::POST) || (!post && method != Method::GET) {
+            return Err(refuse(StatusCode::METHOD_NOT_ALLOWED, "wrong directory method"));
+        }
+        let limit = if path.starts_with("toprf/") { MAX_BODY } else { crate::names_desk::MOST_ASK };
+        if body.len() > limit {
+            return Err(refuse(StatusCode::PAYLOAD_TOO_LARGE, "oversized query"));
+        }
+        let mut value = self.directory(false).await?.0;
+        if path.is_empty() { return Ok(answer(RpcResponse::Ok(value))); }
+        let full = matches!(path.split('/').next(), Some("toprf" | "release" | "blame" | "escrow" | "approval"));
+        if full || !local.cached(&value["v2"]) { value = self.directory(true).await?.0; }
+        let path = path.to_owned();
+        let served = aside(move || local.serve(&value["v2"], &path, &body)).await?;
+        served.map(octets).map_err(|e| refuse(StatusCode::BAD_REQUEST, &e))
+    }
+
     async fn agents(&self) -> Result<Vec<Value>, Reply> {
         match self.ask(RpcRequest::GetDeskState).await? {
             RpcResponse::Ok(mut v) => Ok(v.get_mut("agents").and_then(Value::as_array_mut).map(std::mem::take).unwrap_or_default()),
@@ -1541,6 +1563,22 @@ impl Server {
 
     async fn route(&self, method: &Method, path: &str, q: Option<&str>, body: Vec<u8>) -> Reply {
         let bad = |e: String| refuse(StatusCode::BAD_REQUEST, &e);
+        if path == "/names/v2" || path.starts_with("/names/v2/") {
+            let sub = path.strip_prefix("/names/v2/").unwrap_or("");
+            if method == Method::POST && sub == "submit" {
+                return self.act(path, body, |b| {
+                    use crate::names::v2::Op;
+                    let op: Op = parse(b)?;
+                    let tx_hex = hex::encode(op.encode());
+                    Ok(if matches!(op, Op::Register { .. } | Op::Configure { .. }) {
+                        MempoolAction::Name { tx_hex }
+                    } else {
+                        MempoolAction::NameV2 { tx_hex }
+                    })
+                }).await;
+            }
+            return self.names_v2(method, sub, body).await.unwrap_or_else(|r| r);
+        }
         if path == "/layers" || path.starts_with("/layers/") {
             let Some(at) = &self.layers else { return refuse(StatusCode::NOT_FOUND, "nothing shows the layers of this network") };
             let (status, b) = self.pass(std::slice::from_ref(at), method.clone(), path, body).await;
@@ -1658,6 +1696,7 @@ impl Server {
         }
         match path {
             "/rpc" => self.rpc(body).await,
+            "/custody" => self.act(path, body, |b| Ok(MempoolAction::WalletAuthority { turn_hex: hex::encode(b) })).await,
             "/names/key" | "/names/ask" => self.read_names(path, body).await,
             "/quote" => match parse::<QuoteRequest>(&body) {
                 Ok(r) => self.asked(RpcRequest::QuoteAmm { sell: r.sell, amount: r.amount.0 }).await,
@@ -1729,8 +1768,8 @@ impl Server {
     pub(crate) async fn answer_onion(&self, r: crate::onion::OnionRequest) -> Reply {
         let method = if r.post { Method::POST } else { Method::GET };
         let (path, q) = r.target.split_once('?').map_or((r.target.as_str(), None), |(p, q)| (p, Some(q)));
-        if path == "/peer" {
-            return refuse(StatusCode::NOT_FOUND, "peers have an address");
+        if path == "/peer" || path.starts_with("/names/v2") {
+            return refuse(StatusCode::NOT_FOUND, "not available through a relay");
         }
         // Others ask Solana themselves, or the faucet by the front, which counts by address.
         if r.post && path == "/solana" {
@@ -1748,6 +1787,10 @@ impl Server {
         let path = req.uri().path().to_string();
         if req.method() == Method::OPTIONS {
             return reply(StatusCode::NO_CONTENT, Vec::new(), path != "/peer");
+        }
+        if path.starts_with("/names/v2") && path != "/names/v2/submit"
+            && (self.local_names.is_none() || !self.authorized(req.headers())) {
+            return refuse(StatusCode::NOT_FOUND, "no such endpoint");
         }
         if path == "/ws" && req.method() == Method::GET {
             return websocket(&mut req, self.ws.subscribe(), self.stop.clone(), ());
@@ -1942,6 +1985,15 @@ impl Daemon {
 
 /// Start a node. It serves when this returns.
 pub async fn spawn_daemon_with_shutdown(cfg: RoleConfig, manifest: NetworkManifest) -> Result<Daemon, String> {
+    spawn_daemon_with_release_seat(cfg, manifest, None).await
+}
+
+/// An operator can supply a provisioned or restored, exclusively held WAL
+/// seat. Do not keep unpunctured master seeds in the role configuration.
+pub async fn spawn_daemon_with_release_seat(
+    cfg: RoleConfig, manifest: NetworkManifest,
+    seat: Option<oblivious_naming::silent_preonboard::SilentPreOnboardSeat>,
+) -> Result<Daemon, String> {
     let role = cfg.role;
     // Before anybody can reach it: that this program makes the network's ledger, and the proofs that its vault takes.
     let name = crate::l1::execution_name(&manifest)?;
@@ -1962,6 +2014,17 @@ pub async fn spawn_daemon_with_shutdown(cfg: RoleConfig, manifest: NetworkManife
     let heard = Mutex::<peers::Heard>::default();
     let listener = TcpListener::bind(&cfg.bind_addr).await.map_err(|e| format!("{}: {e}", cfg.bind_addr))?;
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
+    let local_names = if std::env::var("SSQ_EXPERIMENTAL_NAMES").as_deref() == Ok("loopback-test") {
+        if !addr.ip().is_loopback() || cfg.auth_token.as_deref().is_none_or(str::is_empty) || cfg.outside {
+            return Err("experimental names require an authenticated loopback test node".into());
+        }
+        let dir = cfg.wal_dir.join("names-v2");
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        Some(Arc::new(crate::names_desk::v2::Local::new(&dir, seat)))
+    } else {
+        if seat.is_some() { return Err("release seat supplied to a disabled responder".into()); }
+        None
+    };
     let onion = match (&cfg.onion_bind_addr, &cfg.onion_key_file) {
         (Some(bind), Some(key)) => Some((TcpListener::bind(bind).await.map_err(|e| format!("{bind}: {e}"))?, crate::onion::load_key(key)?)),
         (None, None) => None,
@@ -2196,7 +2259,7 @@ pub async fn spawn_daemon_with_shutdown(cfg: RoleConfig, manifest: NetworkManife
     let proofs = Arc::new(Proofs::new(cfg.wal_dir.join("pieces")));
     let issuer = credentials.clone();
     let shown = serde_json::to_vec(&json!({ "ok": manifest.for_strangers() })).map_err(|e| e.to_string())?;
-    let server = Arc::new(Server { heard, role, me, vault: manifest.vault_address()?, token: cfg.auth_token, outside: cfg.outside, known, provers, profile: manifest.profile.clone(), sequencers, manifest: shown, layers: manifest.layers_url.clone(), explorer: manifest.explorer_url.clone(), http, core: core_tx.clone(), ws, l1: l1_watch, alarms, stop: stopping.clone(), names: Arc::default(), private_from: cfg.private_names_from, proofs, studio, credentials, solana: Arc::new(L1Desk::new(manifest.clone())) });
+    let server = Arc::new(Server { heard, role, me, vault: manifest.vault_address()?, token: cfg.auth_token, outside: cfg.outside, known, provers, profile: manifest.profile.clone(), sequencers, manifest: shown, layers: manifest.layers_url.clone(), explorer: manifest.explorer_url.clone(), http, core: core_tx.clone(), ws, l1: l1_watch, alarms, stop: stopping.clone(), names: Arc::default(), local_names, private_from: cfg.private_names_from, proofs, studio, credentials, solana: Arc::new(L1Desk::new(manifest.clone())) });
     if let Some((listener, key)) = onion {
         tasks.spawn(crate::onion::serve(listener, key, server.clone(), stopping.clone()));
     }

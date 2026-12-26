@@ -20,6 +20,8 @@
 //! record ([`oblivious_naming::mail`]). The last [`KEPT`] are kept. One that is gone before it was read is not money lost: the payer has the seed too.
 
 use std::collections::VecDeque;
+pub mod v2;
+
 use std::sync::{Arc, Mutex, OnceLock};
 
 use dsig_binfield::BinZkProfile;
@@ -150,6 +152,7 @@ fn accepted(profile: BinZkProfile) -> &'static [ZeroRevealProofBackend] {
 /// The directory and the letters between two batches.
 #[derive(Clone)]
 pub struct Names {
+    pub(crate) v2: Arc<v2::State>,
     pub dir: Arc<ObliviousDirectory>,
     letters: VecDeque<Letter>,
     sent: u64,
@@ -164,12 +167,12 @@ impl Names {
 
     pub fn new(inst: &Root) -> Result<Self, String> {
         let dir = ObliviousDirectory::new(Self::scope(inst), DEPTH, WINDOW).map_err(|e| format!("{e:?}"))?;
-        Ok(Names { dir: Arc::new(dir), letters: VecDeque::new(), sent: 0, mail: [0; 32] })
+        Ok(Names { v2: Arc::default(), dir: Arc::new(dir), letters: VecDeque::new(), sent: 0, mail: [0; 32] })
     }
 
     /// The names' part of the account's state: of the directory's root digest, the letters' chain and their number.
     pub fn digest(&self) -> [u8; 32] {
-        ledger::names(&self.dir.directory_root(), &self.mail, self.sent)
+        ledger::names(&self.dir.directory_root(), &self.mail().0, self.sent)
     }
 
     pub fn letters(&self) -> impl Iterator<Item = &Letter> {
@@ -178,7 +181,11 @@ impl Names {
 
     /// The letters' chain and number, which open [`Self::commitment`] beside the root.
     pub fn mail(&self) -> ([u8; 32], u64) {
-        (self.mail, self.sent)
+        (self.v2.mail(&self.dir.directory_scope(), &self.mail), self.sent)
+    }
+
+    pub fn v2_metadata(&self, whole: bool) -> Result<serde_json::Value, String> {
+        self.v2.metadata(&self.dir.directory_scope(), &self.mail, whole)
     }
 
     fn post(&mut self, envelope: &[u8]) -> Letter {
@@ -199,6 +206,7 @@ impl Names {
         w.fixed(&self.mail);
         w.u32(self.letters.len() as u32);
         self.letters.iter().for_each(|l| w.fixed::<ENVELOPE_BYTES>(l.envelope[..].try_into().expect("an envelope")));
+        self.v2.write(&mut w);
         w.finish()
     }
 
@@ -210,7 +218,8 @@ impl Names {
             return None;
         }
         let letters = (sent - n..sent).map(|number| Some(Letter { number, envelope: r.fixed::<ENVELOPE_BYTES>()?.to_vec() })).collect::<Option<_>>()?;
-        r.is_empty().then_some(Names { dir: Arc::new(dir), letters, sent, mail })
+        let v2 = Arc::new(v2::State::read(&Self::scope(inst), &mut r)?);
+        r.is_empty().then_some(Names { v2, dir: Arc::new(dir), letters, sent, mail })
     }
 
 }
@@ -284,6 +293,8 @@ impl Outcome {
 /// What a batch does to what is kept.
 #[derive(Clone, Default)]
 pub struct Book {
+    v2_ops: Vec<Vec<u8>>,
+    v2_expiry: bool,
     /// What came of what L1 ordered, by what each upload goes by ([`oblivious_naming::forced::upload`]).
     ordered: Vec<([u8; 32], Outcome)>,
     entries: Vec<SealedDirectoryEntry>,
@@ -299,7 +310,7 @@ pub struct Book {
 
 impl Book {
     pub fn is_empty(&self) -> bool {
-        !self.moved && self.letters.is_empty() && self.pieces.is_empty() && self.doors.is_empty()
+        !self.v2_expiry && self.v2_ops.is_empty() && !self.moved && self.letters.is_empty() && self.pieces.is_empty() && self.doors.is_empty()
     }
 
     fn room(&self) -> Result<(), String> {
@@ -376,6 +387,14 @@ impl Book {
         let dir = Arc::make_mut(&mut Arc::make_mut(names).dir);
         match dir.take_forced(payload, slot) {
             Taken::Nothing => return,
+            Taken::Compact(id, payload) => {
+                let before = names.v2.machine.receipts().len();
+                let what = match self.v2(names, &[0; 32], slot, &payload, true) {
+                    Ok(_) if names.v2.machine.receipts().len() == before => Outcome::Done,
+                    _ => Outcome::Refused,
+                };
+                self.ordered.push((id, what));
+            }
             Taken::Kept => {}
             Taken::Bad(id) => self.ordered.push((id, Outcome::Malformed)),
             Taken::Queued(id) => {
@@ -408,6 +427,7 @@ impl Book {
         if self.is_empty() {
             return Ok(());
         }
+        self.close_v2(names, batch.ledger().slot)?;
         let root = if self.moved {
             let dir = Arc::make_mut(&mut Arc::make_mut(names).dir);
             dir.finalize_epoch(batch.ledger().slot).map_err(|e| format!("the directory: {e:?}"))?
@@ -422,6 +442,12 @@ impl Book {
         if self.is_empty() {
             return Ok(());
         }
+        let mut trial;
+        let names = if self.v2_expiry || !self.v2_ops.is_empty() {
+            trial = Arc::new(names.clone());
+            self.close_v2(&mut trial, batch.ledger().slot)?;
+            trial.as_ref()
+        } else { names };
         let root = if self.moved {
             names.dir.preview_epoch(batch.ledger().slot).map_err(|e| format!("the directory: {e:?}"))?
         } else {
@@ -431,7 +457,7 @@ impl Book {
     }
 
     fn seal_root(names: &Names, root: &oblivious_naming::DirectoryRoot, studio: &Studio, doors: &[u8; 32], batch: &mut Batch, seq: u64) -> Result<(), String> {
-        let digest = ledger::names(root, &names.mail, names.sent);
+        let digest = ledger::names(root, &names.mail().0, names.sent);
         let state = commitment_of(&digest, studio, doors);
         let key = account();
         let v = held(batch.ledger()).ok_or("this ledger does not begin with the directory's account")?;
@@ -470,6 +496,11 @@ impl Book {
             w.fixed(id);
             w.u8(*what as u8);
         }
+        if !self.v2_ops.is_empty() {
+            w.fixed(v2::MAGIC);
+            w.u32(self.v2_ops.len() as u32);
+            self.v2_ops.iter().for_each(|b| w.bytes(b));
+        }
         let mut b = w.finish();
         b.resize((b.len() + 16).next_multiple_of(32) - 16, 0);
         let words = b.len() as u64 / 8;
@@ -497,6 +528,7 @@ fn step(batch: &mut Batch, key: Root, state: Root, seq: u64, signer: &Keys) -> R
 /// What a batch published of what it changed.
 #[derive(Debug, Default)]
 pub struct Published {
+    pub v2_ops: Vec<Vec<u8>>,
     pub entries: Vec<SealedDirectoryEntry>,
     pub letters: Vec<Vec<u8>>,
     /// [`Given::body`] of each piece minted or moved.
@@ -522,7 +554,11 @@ pub fn published_in(data: &[u8], accounts: usize) -> Option<Published> {
     let pieces = (0..r.u32()?).map(|_| r.vec(MOST_PIECE)).collect::<Option<_>>()?;
     let doors = (0..r.u32()?).map(|_| crate::doors::Entry::from_bytes(r.slice(crate::doors::MOST_ENTRY)?)).collect::<Option<_>>()?;
     let ordered = (0..r.u32()?).map(|_| Some((r.fixed()?, *Outcome::ALL.get(usize::from(r.u8()?))?))).collect::<Option<_>>()?;
-    Some(Published { entries, letters, pieces, doors, ordered })
+    let v2_ops = if r.0.starts_with(v2::MAGIC) {
+        r.fixed::<8>()?;
+        (0..r.u32()?).map(|_| r.vec(MAX_TX_BYTES)).collect::<Option<_>>()?
+    } else { vec![] };
+    Some(Published { entries, letters, pieces, doors, ordered, v2_ops })
 }
 
 #[cfg(test)]

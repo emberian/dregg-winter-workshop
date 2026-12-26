@@ -1,0 +1,288 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Experimental local responders. All snapshot and approval data comes from
+//! GetNames at the certified tip. A caller cannot supply a board approval.
+//!
+//! # Isolated test deployment
+//!
+//! Bind the wallet listener to loopback, set a nonempty role auth token
+//! and set `SSQ_EXPERIMENTAL_NAMES=loopback-test`. Use fresh test keys.
+//! Keep the directory under the role WAL private. Provision one seat per
+//! process. The host supplies its own exclusively held scheduled-release
+//! seat to [`crate::net::spawn_daemon_with_release_seat`]. Preserve its WAL
+//! and checkpoint when restarting. A test blind seat needs `seat.bin`
+//! from `ToprfSeat::export_private`, `rate.json` decoded by [`PrivateSeat`]
+//! and a pre-created append-only `spent.bin` in `names-v2/`. Never reset
+//! the ticket log under an existing issuer. Do not retain master seeds.
+//!
+//! # Wire protocol
+//!
+//! * POST a [`crate::names::v2::Op`] as JSON to `/names/v2/submit`.
+//!   Sign the setup using the manifest authority. A sender must fund
+//!   [`crate::names::v2::Lock::invoice`] before submitting a lock.
+//! * Authenticate the account opening returned by GET `/names/v2` using
+//!   the same light-client checks as v1. Only then pass its authenticated
+//!   letters chain to [`crate::names::v2::Pins::read`]. Independently pin
+//!   the descriptor from GET `/names/v2/snapshot` before any queries.
+//! * Both clients send one binary request for the gap, header and padded
+//!   sidecar tables to POST `/names/v2/ask/<snapshot>`. The native aliases
+//!   are `tables` and `query/<snapshot>`. The client consumes the pending
+//!   verifier once, including on a rejected response. A separate GET to
+//!   `blob/<digest>` reveals the digest to that mirror.
+//! * GET `toprf` returns the public committee. POST a metered request to
+//!   `toprf/<toprfKeyCommit>` at each seat. All path digests are hex.
+//! * GET `escrow/<tag>` for the lock JSON (including the encrypted
+//!   seed). GET `approval/<nullifier>` for the raw approval digest.
+//!   These lookups disclose their identifiers to the serving node.
+//! * POST the raw ML-DSA-65 ledger signature to `release/<nullifier>`.
+//!   The attester checks finalized state and signs the 32 bytes named by
+//!   `approvalDigests[nullifier]` under `APPROVAL_CTX`. The seat pins its
+//!   ledger key at provision. The signed setup pins a separate `fact_notary`
+//!   which signs the salted claim fact under `PREONBOARD_FACT_TAG`.
+//!   The reply is a [`Share`] sealed for the claimant. A complaint at
+//!   `blame/<nullifier>` discloses the ephemeral key to this test server.
+//! * POST a [`crate::book::custody::Request`] as JSON to `/custody`.
+//!   Keep the returned opening for the next turn and check the committed
+//!   account state. Only SOL transfers and the configured policy are supported.
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::Path;
+use dsig_field::rng::XofRng;
+use dsig_realcrypto::sha256::sha256;
+use oblivious_naming::remote::compact::CompactServer;
+use oblivious_naming::vpir::VpirSnapshot;
+use oblivious_naming::silent_preonboard::*;
+use oblivious_naming::toprf::*;
+use oblivious_naming::vpir::{COMPACT_RECORD_ROW_BYTES, CapabilityBlobStore};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use super::{Mutex, lock};
+use crate::names::v2::{Approval, Hash, Lock, Setup, bytes, err, header};
+
+struct Mirror {
+    pins: Hash,
+    native: CompactServer,
+    blobs: CapabilityBlobStore,
+}
+
+impl Mirror {
+    fn build(v: &Value, setup: &Setup) -> Result<Self, String> {
+        let scope = field(v, "scope")?;
+        let state = field(v, "dirStateCommit")?;
+        let mut blobs = CapabilityBlobStore::new();
+        let rows = v["records"].as_array().ok_or("no records")?.iter().map(|e| {
+            let raw = hex::decode(e.as_str().ok_or("not a record")?).map_err(err)?;
+            let h = header(&raw)?;
+            if raw.len() > COMPACT_RECORD_ROW_BYTES && blobs.put(raw[COMPACT_RECORD_ROW_BYTES..].to_vec()) != h.blob_digest {
+                return Err("wrong capability blob".into());
+            }
+            Ok(raw)
+        }).collect::<Result<Vec<_>, String>>()?;
+        let data = VpirSnapshot::from_account(scope, &field(v, "preimage")?, rows).map_err(err)?;
+        if data.dir_state_commit().map_err(err)? != state { return Err("wrong directory state".into()); }
+        let native = CompactServer::from_snapshot(&data, setup.committee()?.as_ref()).map_err(err)?;
+        let pins = sha256(&native.descriptor);
+        if pins != snapshot(v)? { return Err("mirror disagrees with the certified snapshot".into()); }
+        Ok(Self { pins, native, blobs })
+    }
+}
+
+fn field<const N: usize>(v: &Value, key: &str) -> Result<[u8; N], String> {
+    bytes(v[key].as_str().ok_or("missing digest")?)
+}
+
+fn snapshot(v: &Value) -> Result<Hash, String> {
+    field(v, "snapshot")
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PrivateSeat {
+    issuer: Hash,
+    quorum: Vec<u16>,
+    #[serde(default)]
+    paywords: Vec<(Hash, Hash, u64)>,
+}
+
+struct BlindSeat {
+    seat: ToprfSeat,
+    params: ToprfPublicParams,
+    quorum: Vec<u16>,
+    meter: RateTokenAdmission,
+    spent: Option<File>,
+}
+
+impl BlindSeat {
+    /// The issuer enrolls the chains and provisions an *existing* empty log.
+    /// Never replace a missing or damaged log with a fresh allowance.
+    fn open(dir: &Path, params: ToprfPublicParams) -> Result<Self, String> {
+        let cfg: PrivateSeat = serde_json::from_slice(&fs::read(dir.join("rate.json")).map_err(err)?).map_err(err)?;
+        let mut private = fs::read(dir.join("seat.bin")).map_err(err)?;
+        let seat = ToprfSeat::from_private(&params, &private);
+        private.fill(0);
+        let seat = seat.ok_or("seat does not match the committed key")?;
+        params.canonical_quorum_weights(&cfg.quorum).map_err(err)?;
+        if !cfg.quorum.contains(&seat.seat_id()) { return Err("seat outside configured quorum".into()); }
+        let mut meter = RateTokenAdmission::new(params.epoch, cfg.issuer);
+        for (id, tip, n) in cfg.paywords { meter.enroll_payword_chain(id, tip, n); }
+        let mut spent = File::options().read(true).append(true).open(dir.join("spent.bin")).map_err(err)?;
+        spent.try_lock().map_err(err)?;
+        let mut size = [0];
+        while spent.read(&mut size).map_err(err)? != 0 {
+            let mut b = vec![0; size[0] as usize];
+            spent.read_exact(&mut b).map_err(err)?;
+            meter.verify_and_consume(&RateToken::from_bytes(&b).ok_or("invalid ticket log")?).map_err(err)?;
+        }
+        Ok(Self { seat, params, quorum: cfg.quorum, meter, spent: Some(spent) })
+    }
+
+    fn evaluate(&mut self, b: &[u8]) -> Result<Vec<u8>, String> {
+        let req = ToprfBlindRequest::from_bytes(b).ok_or("bad blind request")?;
+        let seed = panzk_zkvm::fresh_zk_seed(b"solana-squared.toprf-seat/v2", [0; 32]).map_err(err)?;
+        let mut next = self.meter.clone();
+        let share = self.seat.evaluate_blind(&self.params, &req, &self.quorum, &mut next, &seed).map_err(err)?;
+        let token = req.rate_token.to_bytes();
+        let mut file = self.spent.take().ok_or("reopen the ticket log")?;
+        file.write_all(&[u8::try_from(token.len()).map_err(err)?]).map_err(err)?;
+        file.write_all(&token).map_err(err)?;
+        file.sync_all().map_err(err)?;
+        self.spent = Some(file);
+        self.meter = next;
+        Ok(share.to_bytes())
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Share {
+    pub seat: u32,
+    pub commitment: String,
+    pub pk_digest: Hash,
+    pub kem: String,
+    pub siv: Hash,
+    pub body: String,
+    pub signature: String,
+}
+
+impl Share {
+    pub fn open(&self, r: &ModeEClaimRequest) -> Result<ModeESealedShare, String> {
+        Ok(ModeESealedShare {
+            commitment_56: bytes(&self.commitment)?, seat_mldsa_pk_digest: self.pk_digest,
+            seat: self.seat, slot_tag: r.slot_tag, claim_policy_commit: r.claim_policy_commit,
+            claim_nullifier: r.claim_nullifier, ek_r: r.ek_r, kem_ct: bytes(&self.kem)?, siv: self.siv,
+            body: hex::decode(&self.body).map_err(err)?, signature: hex::decode(&self.signature).map_err(err)?,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Complaint { key: String, share: Share }
+
+pub struct Local {
+    dir: std::path::PathBuf,
+    mirror: Mutex<Option<Mirror>>,
+    blind: Mutex<Option<BlindSeat>>,
+    release: Mutex<Option<SilentPreOnboardSeat>>,
+}
+
+impl Local {
+    pub fn new(dir: &Path, seat: Option<SilentPreOnboardSeat>) -> Self {
+        Self { dir: dir.to_owned(), mirror: Mutex::default(), blind: Mutex::default(), release: Mutex::new(seat) }
+    }
+
+    pub fn cached(&self, v: &Value) -> bool {
+        lock(&self.mirror).as_ref().is_some_and(|m| snapshot(v) == Ok(m.pins))
+    }
+
+    fn mode_e(&self, v: &Value, setup: &Setup, path: &str, body: &[u8]) -> Result<Vec<u8>, String> {
+        let (op, id) = path.split_once('/').ok_or("missing claim id")?;
+        let nf: Hash = bytes(id)?;
+        let claims: Vec<Approval> = serde_json::from_value(v["approved"].clone()).map_err(err)?;
+        let claim = claims.into_iter().find(|c| c.nf == nf).ok_or("no such outstanding certified approval")?;
+        let req = claim.request()?;
+        let verifier = claim.verifier(&field(v, "scope")?, setup)?;
+        let seat_of = |member| setup.schedules.iter().find_map(|s| {
+            let c = decode_schedule_commitment_56(&bytes(&s.commitment).ok()?);
+            (c.member == member).then_some((c, hex::decode(&s.auth_pk).ok()?))
+        }).ok_or("seat not in this schedule");
+        if op == "blame" {
+            let report: Complaint = serde_json::from_slice(body).map_err(err)?;
+            let share = report.share.open(&req)?;
+            let (commit, vk) = seat_of(share.seat)?;
+            let result = ModeEBlameJudge::verify_blame(&bytes(&report.key)?, &req.ek_r, req.slot_tag, &req.claim_policy_commit, &commit, &vk, &share);
+            return Ok(match result {
+                BlameVerdict::ValidShare(_) => json!({"valid": true}),
+                BlameVerdict::ConvictedSeat { seat } => json!({"convicted": seat}),
+                BlameVerdict::InvalidComplaint => json!({"invalid": true}),
+            }.to_string().into_bytes());
+        }
+        if op != "release" || body.len() != dsig_realcrypto::mldsa65::SIG_BYTES {
+            return Err("expected the ledger ML-DSA-65 approval signature".into());
+        }
+        // Reconstruct the matching lock and approval from the certified view.
+        // No part of the request body selects the lock or the recipient.
+        let locks: Vec<Lock> = serde_json::from_value(v["locks"].clone()).map_err(err)?;
+        let escrow = locks.into_iter().find(|l| bytes::<41>(&l.tag).ok() == Some(req.slot_tag.encode()))
+            .ok_or("missing certified escrow")?;
+        let mut board = PreOnboardIncarnationBoard::default();
+        board.lock_escrow(escrow.gate, escrow.incarnation, escrow.anchor()?, None).map_err(err)?;
+        board.approve_claim(req, &verifier).map_err(err)?;
+        let cert = board.approved_certificate(&nf, body).map_err(err)?;
+        let mut guard = lock(&self.release);
+        let seat = guard.as_mut().ok_or("no release seat")?;
+        let (commit, pk) = seat_of(seat.member())?;
+        if seat.commitment() != commit || pk != seat.auth_pk_bytes() { return Err("another schedule".into()); }
+        let s = seat.seal_mode_e_release(&cert, &verifier, &mut XofRng::from_os().map_err(err)?).map_err(err)?;
+        serde_json::to_vec(&Share {
+            seat: s.seat, commitment: hex::encode(s.commitment_56), pk_digest: s.seat_mldsa_pk_digest,
+            kem: hex::encode(s.kem_ct), siv: s.siv, body: hex::encode(s.body), signature: hex::encode(s.signature),
+        }).map_err(err)
+    }
+
+    pub(crate) fn serve(&self, v: &Value, path: &str, body: &[u8]) -> Result<Vec<u8>, String> {
+        if let Some(id) = path.strip_prefix("escrow/") {
+            let tag = bytes::<41>(id)?;
+            let locks: Vec<Lock> = serde_json::from_value(v["locks"].clone()).map_err(err)?;
+            let escrow = locks.into_iter().find(|l| bytes::<41>(&l.tag).ok() == Some(tag)).ok_or("no such escrow")?;
+            return serde_json::to_vec(&escrow).map_err(err);
+        }
+        if let Some(id) = path.strip_prefix("approval/") {
+            let nf = bytes::<32>(id)?;
+            let value = v["approvalDigests"][hex::encode(nf)].as_str().ok_or("no such approval")?;
+            return Ok(bytes::<32>(value)?.to_vec());
+        }
+        if path.starts_with("toprf") || path.starts_with("release/") || path.starts_with("blame/") {
+            let setup: Setup = serde_json::from_value(v["setup"].clone()).map_err(err)?;
+            if !path.starts_with("toprf") { return self.mode_e(v, &setup, path, body); }
+            let params = setup.committee()?.ok_or("no committee")?;
+            if params.toprf_key_commit != field(v, "toprfKeyCommit")? { return Err("uncommitted committee".into()); }
+            if path == "toprf" { return Ok(params.to_bytes()); }
+            let pin = path.strip_prefix("toprf/").ok_or("missing commitment")?;
+            if bytes::<50>(pin)? != params.toprf_key_commit { return Err("wrong TOPRF commitment".into()); }
+            let mut blind = lock(&self.blind);
+            if blind.is_none() { *blind = Some(BlindSeat::open(&self.dir, params.clone())?); }
+            let seat = blind.as_mut().unwrap();
+            if seat.params != params { return Err("another TOPRF epoch".into()); }
+            return seat.evaluate(body);
+        }
+        let mut guard = lock(&self.mirror);
+        let pins = snapshot(v)?;
+        if guard.as_ref().is_none_or(|m| m.pins != pins) {
+            let setup = serde_json::from_value(v["setup"].clone()).map_err(err)?;
+            *guard = Some(Mirror::build(v, &setup)?);
+        }
+        let m = guard.as_ref().unwrap();
+        match path {
+            "snapshot" | "tables" => Ok(m.native.descriptor.clone()),
+            _ => {
+                let (kind, digest) = path.split_once('/').ok_or("missing digest")?;
+                let pin: Hash = bytes(digest)?;
+                match kind {
+                    "blob" => m.blobs.get_verified(&pin).map(<[u8]>::to_vec).map_err(err),
+                    "ask" | "query" if pin == pins => m.native.answer(body).map_err(err),
+                    _ => Err("unknown or stale snapshot".into()),
+                }
+            }
+        }
+    }
+}
