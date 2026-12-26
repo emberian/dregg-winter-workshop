@@ -32,6 +32,9 @@
 //! lives whoever has the key makes the account, and it has them. In a frozen vault nobody makes one: they are paid as that account's would be, to whoever shows what
 //! the address is made of and what the key's kind asks above. A book's key is not served, as its legs go on from an account that is there.
 
+#[path = "frozen_rights.rs"]
+pub mod rights;
+
 use crate::claim_run::{Key, Reader, Refused, bytes, canon, canon_digest, cell, dg, program_vk, proves, signer_vk, vault_vk};
 use crate::crossing::name_below;
 use crate::ledger_run::{DEPTH, Dg, EMPTY_DATA, LIMIT, ZERO, chain_from, compress, home_of, wide};

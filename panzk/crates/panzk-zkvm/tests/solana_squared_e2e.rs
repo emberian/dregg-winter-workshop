@@ -470,6 +470,11 @@ impl L1 {
 
     /// The same; with `later`, a vault of its stakers, without a committee, whose ledger begins that many slots later.
     fn open_by(genesis: &Digest, execution: [u8; 32], queue: &l1::Mempool, later: u64) -> Self {
+        let wind = if execution == [0; 32] { 0 } else { WIND_SLOTS };
+        Self::open_named(genesis, execution, queue, later, [7; 32], wind)
+    }
+
+    fn open_named(genesis: &Digest, execution: [u8; 32], queue: &l1::Mempool, later: u64, namespace: Address, wind: u64) -> Self {
         // What mainnet has. A program with a syscall that is not active there does not load, as on a cluster.
         let mut svm = LiteSVM::new().with_mainnet_features().with_builtins();
         let so = std::env::var_os("SOLANA_SQUARED_SBF_SO")
@@ -478,7 +483,7 @@ impl L1 {
         svm.add_builtin(ED25519, Ed25519Precompile::register);
         let [payer, operator] = [41, 42].map(|n| Keypair::new_from_array([n; 32]));
         [&payer, &operator].iter().for_each(|k| drop(svm.airdrop(&k.pubkey(), 100_000_000_000).unwrap()));
-        let vault = Self::vault_address();
+        let vault = Pubkey::find_program_address(&[l1::VAULT_SEED, payer.pubkey().as_ref(), &namespace], &PROGRAM).0;
         let token = Pubkey::new_from_array(TOKEN);
         let mut put = |k, data: Vec<u8>| {
             let lamports = 10_000_000;
@@ -491,10 +496,9 @@ impl L1 {
         let committee: Vec<SigningKey> = (100..104).map(user).collect();
         let roster = roster_of(&vault, 0, &committee, 1);
         let mut l = L1 { svm, payer, operator, vault, committee, roster, checks: BTreeMap::new() };
-        let wind = if execution == [0; 32] { 0 } else { WIND_SLOTS };
         let numbers = [LEASE_SLOTS, UNBOND_WINDOW, BOND, wind].map(u64::to_le_bytes).concat();
         let (body, begins) = if later == 0 { (roster.body(), 0) } else { ([0; l1::HANDOFF_BODY], l.now() + later) };
-        let data = [&[l1::OPEN][..], &[7; 32], DREGG.as_ref(), genesis, &body, &numbers, &execution, &WINDOW.to_le_bytes(), &queue.to_bytes(), &begins.to_le_bytes(), &1u64.to_le_bytes(), &ENTRY_GAP.to_le_bytes()].concat();
+        let data = [&[l1::OPEN][..], &namespace, DREGG.as_ref(), genesis, &body, &numbers, &execution, &WINDOW.to_le_bytes(), &queue.to_bytes(), &begins.to_le_bytes(), &1u64.to_le_bytes(), &ENTRY_GAP.to_le_bytes()].concat();
         let accounts = vec![AccountMeta::new(l.payer.pubkey(), true), rw(vault), ro(token_account(BOND_ACCOUNT)), ro(Pubkey::default())];
         l.send(&[l.ix(accounts, data)], false).unwrap();
         if queue.entries {

@@ -35,7 +35,7 @@ fn save(run: &mut AccountView, r: &NoteOut) -> ProgramResult {
 
 /// Begin a run for a spend out of an account of the frozen vault's settled state ([`OPEN`]).
 #[inline(never)]
-fn open(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
+fn open(id: &Address, a: &mut [AccountView], data: &[u8], right: bool) -> ProgramResult {
     let [payer, vault, run, system] = a else { return Err(BAD) };
     let Some((salt, data)) = data.split_first_chunk::<8>() else { return Err(BAD) };
     if system.address() != &pinocchio_system::ID {
@@ -46,7 +46,8 @@ fn open(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     let key = |at: usize| <&[u8; 32]>::try_from(&v[at..at + 32]).expect("32 bytes");
     let mut r = Reader(data);
     let inst = ledger_name::instance(&H, at, key(V_EXECUTION), key(V_NAMESPACE), &mut r).map_err(|_| refused(Refused::Ledger))?;
-    let r = NoteOut::open(&H, by, at, &v[V_STATE..V_LAST_BATCH], rd_u64(&v, V_INBOX), &inst, r.0).map_err(refused)?;
+    let begin = if right { NoteOut::open_right } else { NoteOut::open };
+    let r = begin(&H, by, at, &v[V_STATE..V_LAST_BATCH], rd_u64(&v, V_INBOX), &inst, r.0).map_err(refused)?;
     create_pda_funded(id, payer, run, &[RUN_SEED, at, by, salt], RUN_LEN, RUN_LEN)?;
     save(run, &r)
 }
@@ -84,6 +85,7 @@ fn out(id: &Address, a: &mut [AccountView]) -> ProgramResult {
     }
     let v = frozen(id, vault)?;
     let r = run_of(id, run)?;
+    if r.port >= crate::ledger_run::LIMIT { return Err(DENIED); }
     // The stage is its writer's, who signs here: the verifier gives its receipt to nobody else.
     let metas = [InstructionAccount::writable_signer(writer.address()), InstructionAccount::writable(stage.address())];
     pinocchio::cpi::invoke(&InstructionView { program_id: verifier.address(), accounts: &metas, data: &[OP_FINALIZE_EPHEMERAL_CLOSE] }, &[&*writer, &*stage])?;
@@ -100,6 +102,25 @@ fn out(id: &Address, a: &mut [AccountView]) -> ProgramResult {
     credit(to, lamports)
 }
 
+/// A bearer spend shares the ordinary note marks. It releases no cash
+/// at this account. The caller pays out of the issuing venue instead.
+#[inline(never)]
+pub(super) fn burn(id: &Address, writer: &AccountView, vault: &AccountView, to: &Address, a: &mut [AccountView]) -> Result<crate::note_out::Burn, ProgramError> {
+    let [run, record, first, second, verifier, stage] = a else { return Err(BAD) };
+    let r = run_of(id, run)?;
+    if verifier.address().as_array() != &r.verifier || r.port >> 63 != 1 { return Err(DENIED); }
+    let metas = [InstructionAccount::writable_signer(writer.address()), InstructionAccount::writable(stage.address())];
+    pinocchio::cpi::invoke(&InstructionView { program_id: verifier.address(), accounts: &metas, data: &[OP_FINALIZE_EPHEMERAL_CLOSE] }, &[writer, &*stage])?;
+    let returned = pinocchio::cpi::get_return_data().ok_or(refused(Refused::Receipt))?;
+    let mut before = went(id, vault, record, r.place())?;
+    let burn = r.burn(vault.address().as_array(), to.as_array(), before, returned.program_id().as_array(), returned.as_slice()).map_err(refused)?;
+    mark(id, writer, vault, first, r.place(), &r.nfs[0])?;
+    mark(id, writer, vault, second, r.place(), &r.nfs[1])?;
+    before.shown = before.shown.checked_add(2).ok_or(OVERFLOW)?;
+    has_gone(id, writer, vault, record, r.place(), &before)?;
+    Ok(burn)
+}
+
 /// Close a run, for its payer ([`CLOSE`]).
 #[inline(never)]
 fn close(id: &Address, a: &mut [AccountView]) -> ProgramResult {
@@ -112,7 +133,8 @@ fn close(id: &Address, a: &mut [AccountView]) -> ProgramResult {
 
 pub(super) fn process(id: &Address, a: &mut [AccountView], op: u8, data: &[u8]) -> ProgramResult {
     match op {
-        OPEN => open(id, a, data),
+        OPEN => open(id, a, data, false),
+        crate::wind_out::rights::OPEN_NOTE => open(id, a, data, true),
         ITEMS => items(id, a, data),
         OUT if data.is_empty() => out(id, a),
         CLOSE if data.is_empty() => close(id, a),

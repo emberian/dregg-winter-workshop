@@ -288,3 +288,6 @@ fn notes_leave_the_frozen_vault() {
     l.send(&[l.ix(accounts, vec![note_out::CLOSE])], false).unwrap();
     assert!(l.svm.get_account(&l.note_run(7)).is_none_or(|a| a.lamports == 0));
 }
+
+#[path = "frozen_rights.rs"]
+mod frozen_rights;

@@ -247,10 +247,20 @@ pub fn binding(scope: &Key, to: &Key, out: u64) -> Key {
 /// The root of the one statement that the slab verifier's receipt is for: of the public words of Lean `Pool5Spend.pool5SpendCircuit` (Lean
 /// `exitWords`): the root, the scope, the nullifiers, the notes made, lamports as the asset, how many leave, and the binding.
 pub fn statement(h: &impl Keccak256Oracle, anchor: &Key, scope: &Key, nfs: &[Key; 2], made: &[Key; 3], out: u64, binding: &Key) -> Key {
+    asset_statement(h, anchor, scope, nfs, made, &[0; 32], out, binding)
+}
+
+/// A bearer spend cannot be submitted as a cash payment or to another vault.
+pub fn right_binding(vault: &Key, scope: &Key, to: &Key, asset: u64, units: u64) -> Key {
+    short(&digest50_framed(b"solana-squared.frozen-right/v1", &[vault, scope, to, &asset.to_le_bytes(), &units.to_le_bytes()]))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn asset_statement(h: &impl Keccak256Oracle, anchor: &Key, scope: &Key, nfs: &[Key; 2], made: &[Key; 3], asset: &Key, out: u64, binding: &Key) -> Key {
     const WORDS: usize = 37;
     let mut io = [0; 2 + 10 * WORDS];
     io[..2].copy_from_slice(&(WORDS as u16).to_le_bytes());
-    let parts: [&Key; 9] = [anchor, scope, &nfs[0], &nfs[1], &made[0], &made[1], &made[2], &[0; 32], binding];
+    let parts: [&Key; 9] = [anchor, scope, &nfs[0], &nfs[1], &made[0], &made[1], &made[2], asset, binding];
     let mut put = |i: usize, w: &[u8]| {
         io[2 + 10 * i..4 + 10 * i].copy_from_slice(&(i as u16).to_le_bytes());
         io[4 + 10 * i..12 + 10 * i].copy_from_slice(w);
@@ -297,7 +307,8 @@ pub struct NoteOut {
     /// The root of the map of closed blocks, and of the tree of the open block of level 0.
     closed: Key,
     open: D50,
-    /// The lamports of the account's port in the settled state.
+    /// The settled native balance (< LIMIT), or, only for a right
+    /// burn, the asset id (high bit set). Cash exits reject the latter.
     pub port: u64,
     pub out: u64,
     /// The least tier of a proof.
@@ -311,11 +322,28 @@ pub struct NoteOut {
     phase: u64,
 }
 
+/// A finished spend for redemption. Only burn() constructs this after
+/// checking the vault, recipient, unspent paths and verifier receipt.
+pub struct Burn {
+    pub(crate) account: Key,
+    pub(crate) asset: u64,
+    pub(crate) units: u64,
+}
+
 impl NoteOut {
     /// Begin, for the state `state` of the frozen `vault`, which took in `inbox` entries and whose ledger is the instance `inst`: not what the vault has in its place
     /// ([`crate::ledger_name`]), for under another scope a note that was spent has a nullifier that no block has. Data: [`SPEND`] bytes of the
     /// spend, [`KEY`] bytes of the account's key, and what [`wind_out::account`] reads of the account's record.
     pub fn open(h: &impl Keccak256Oracle, payer: &Key, vault: &Key, state: &[u8], inbox: u64, inst: &Dg, data: &[u8]) -> Res<Self> {
+        Self::begin(h, payer, vault, state, inbox, inst, data, false)
+    }
+
+    pub fn open_right(h: &impl Keccak256Oracle, payer: &Key, vault: &Key, state: &[u8], inbox: u64, inst: &Dg, data: &[u8]) -> Res<Self> {
+        Self::begin(h, payer, vault, state, inbox, inst, data, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn begin(h: &impl Keccak256Oracle, payer: &Key, vault: &Key, state: &[u8], inbox: u64, inst: &Dg, data: &[u8], right: bool) -> Res<Self> {
         let mut r = Reader(data);
         let (to, out) = (key_at(&mut r)?, shape(r.u64())?);
         let (anchor, nfs) = (key_at(&mut r)?, [key_at(&mut r)?, key_at(&mut r)?]);
@@ -348,10 +376,17 @@ impl NoteOut {
         }
         let port = if pt[0] == 0 { 0 } else { pt[1] };
         // A spend that moves nothing out need not be of lamports (Lean `exit_opens`).
-        if out == 0 || out >= LIMIT || out > port {
+        if out == 0 || out >= LIMIT || port >= LIMIT || (!right && out > port) || (right && word(0) >> 63 != 1) {
             return Err(Refused::Amount);
         }
         let scope = scope(inst, &account);
+        let (port, statement) = if right {
+            let asset = word(0);
+            let bind = right_binding(vault, &scope, &to, asset, out);
+            (asset, asset_statement(h, &anchor, &scope, &nfs, &made, bytes(&[asset, 0, 0, 0]), out, &bind))
+        } else {
+            (port, statement(h, &anchor, &scope, &nfs, &made, out, &binding(&scope, &to, out)))
+        };
         Ok(NoteOut {
             payer: *payer,
             vault: *vault,
@@ -359,7 +394,7 @@ impl NoteOut {
             to,
             verifier: way[..32].try_into().expect("32 bytes"),
             vk: way[32..64].try_into().expect("32 bytes"),
-            statement: statement(h, &anchor, &scope, &nfs, &made, out, &binding(&scope, &to, out)),
+            statement,
             nfs,
             anchor,
             commitment: *bytes(&commitment),
@@ -461,6 +496,19 @@ impl NoteOut {
     /// is paid out of the frozen `vault`, and what has left the account then, with two more shown of it. `went` is what left it before,
     /// and it stands where it was settled. `receipt` is what the program `verifier` returned.
     pub fn takes(&self, vault: &Key, to: &Key, went: Went, verifier: &Key, receipt: &[u8]) -> Res<(u64, Went)> {
+        if self.port >= LIMIT { return Err(Refused::Amount); }
+        self.verify(vault, to, went, verifier, receipt)?;
+        let after = went.less(self.out, self.port).map_err(|_| Refused::Amount)?;
+        Ok((self.out, Went { shown: after.shown.wrapping_add(2), ..after }))
+    }
+
+    pub fn burn(&self, vault: &Key, to: &Key, went: Went, verifier: &Key, receipt: &[u8]) -> Res<Burn> {
+        if self.port >> 63 != 1 { return Err(Refused::Amount); }
+        self.verify(vault, to, went, verifier, receipt)?;
+        Ok(Burn { account: self.account, asset: self.port, units: self.out })
+    }
+
+    fn verify(&self, vault: &Key, to: &Key, went: Went, verifier: &Key, receipt: &[u8]) -> Res {
         if !self.whole() || self.vault != *vault || self.to != *to {
             return Err(Refused::Order);
         }
@@ -481,8 +529,7 @@ impl NoteOut {
         {
             return Err(Refused::Receipt);
         }
-        let after = went.less(self.out, self.port).map_err(|_| Refused::Amount)?;
-        Ok((self.out, Went { shown: after.shown.wrapping_add(2), ..after }))
+        Ok(())
     }
 
     pub fn write(&self, out: &mut [u8; RUN_LEN]) {

@@ -13,13 +13,16 @@
 //! cannot move without that owner's leg, even on holder-to-holder transfers.
 //! See Lean `SolanaSquared.Book.StepRightsBook`.
 
+#[path = "frozen.rs"]
+pub mod frozen;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::super::evidence::{Chain, Proof};
 use super::super::scoring_dealer::derive_drg_right_sub_asset;
 use super::super::{Asset, Delta};
 use super::{Account, Auth, Batch, Claim, Digest, LIMIT, Ledger, Moves, NATIVE, Root, StepError, StepLeg, Transaction, ZERO,
-    chain, digest50, home_of, narrow, place, short, wide};
+    chain, digest50, home_of, narrow, place, wide};
 
 /// Opening of a single signed cell. A shielded pool is the holder for
 /// all its notes of this asset, counted once.
@@ -36,9 +39,7 @@ impl OwingPort {
     }
 
     pub fn vk(&self) -> Root {
-        let mut vk = short(&digest50(b"solana-squared.owing-port/v1", &[&wide(&self.home), &self.kind.to_le_bytes()]));
-        vk[0] = self.asset();
-        vk
+        dsig_solana_wire::wind_out::rights::cell_vk(&self.home, self.kind)
     }
 
     fn state(&self, n: i64) -> Root {

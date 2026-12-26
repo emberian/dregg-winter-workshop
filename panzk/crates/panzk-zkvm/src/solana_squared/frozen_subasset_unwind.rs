@@ -7,8 +7,11 @@
 //!
 //! [`Worth`] is what a venue at rest owes for one of a kind: [`FrozenSubAssetUnwind::claim`] makes the redemption of it.
 //!
-//! The step book keeps no record of an account that owes rights (`step::record` has no word for less than nothing), so no batch that it settles has a venue with rights out. A record here is read as Lean `rightsIn` reads it, where
-//! a debt is a negative word and is no right that anybody has. The program on Solana has no instruction for this.
+//! This model reads single-port records. For a settled Step state use
+//! [`StepExit`]. Its two authenticated cell openings carry signed units,
+//! and the bridge program charges the venue's ordinary lamport balance.
+
+pub use super::step::rights::frozen::{StepExit, Valuation};
 
 use std::collections::{BTreeMap, BTreeSet};
 
