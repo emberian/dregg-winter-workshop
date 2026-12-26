@@ -1,20 +1,21 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // A funded autopoietic venue, on a site backed by a localnet with --demo-cohort.
 // The desk quotes redemption for a cohort. No liquidity owner's signature is needed or requested.
-//   PLAYWRIGHT=/path/to/playwright/index.mjs node scripts/lp-check.mjs http://127.0.0.1:8080/play
+//   PLAYWRIGHT=/path/to/playwright/index.mjs node scripts/lp-check.mjs http://127.0.0.1:8080/play [<the node, where it is not at /node of the site>]
 import assert from "node:assert/strict";
 import { optionalLine } from "./demo-checks.mjs";
 
 const { chromium } = await import(process.env.PLAYWRIGHT ?? "playwright");
 const site = process.argv[2]?.replace(/\/$/, "");
 if (!site) throw new Error("Name a served site with a funded venue.");
-const node = site + "/node", quote = node + "/markets/quote";
+const node = process.argv[3]?.replace(/\/$/, "") ?? site + "/node", quote = node + "/markets/quote";
 const { ok: markets } = await (await fetch(node + "/markets")).json();
 const venue = markets?.autopoieticVenues?.[0];
 assert.ok(venue && BigInt(venue.totalShares) > 0n, "no funded autopoietic venue");
 const browser = await chromium.launch();
 try {
   const page = await browser.newPage(), errors = [], orders = [];
+  await page.addInitScript(node => localStorage.setItem("solana2/node", node), node);
   page.on("pageerror", e => errors.push(e.message));
   page.on("console", m => {
     if (m.type() === "error" && !optionalLine(m)) errors.push(m.text());
