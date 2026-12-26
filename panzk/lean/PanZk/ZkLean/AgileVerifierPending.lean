@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.ZkLean.AgileVerifierChain
+import Dsig.Crypto.PadCouplingZk
 
 /-!
 # PanZk.ZkLean.AgileVerifierPending — a better verifier for a state that nobody shows
@@ -266,5 +267,78 @@ end
 #assert_std_axioms Lucked.none history_kept genealogy_kept ransom_eliminated pending_step_kept
 #assert_std_axioms run'_run run'_admits deferred_chain_sound defer_any_root deferred_way_out pending_migration_step_sound
   deferred_then_settled
+
+
+namespace PendingMigration
+
+variable (I : Interp) (blind : Nat → Nat → Nat)
+
+/-- The statement proved inside a hidden step, with a separate guard signature on its public digest. -/
+def Accepted (p : PendingMigration) : Prop :=
+  (∃ w, p.Opens I.H blind wallet.ports w) ∧ Signed I.sg p.guard p.signedDigest
+
+/-- Refinement of the hidden relation to the two original machine predicates. Only one public step
+is needed. Its holder can reconstruct both messages directly, even for an exit. -/
+theorem one_move_sound {p : PendingMigration} (accepted : Accepted I blind p) :
+    ∃ (w : Opening) (msg : Nat → Nat),
+      let s := w.before p.guard
+      let next := w.after p.guard
+      let moved := look I.H I.alu I.sg I.ex chainToTree.to s
+      let old := root I.H I.alu I.sg I.ex chainCom s
+      let mid := root I.H I.alu I.sg I.ex treeCom moved
+      let post := root I.H I.alu I.sg I.ex treeCom next
+      p.oldRoot = wrap blind w.prior old ∧ p.newRoot = blind w.fresh post ∧
+      (∀ i, look I.H I.alu I.sg I.ex chainView s i = look I.H I.alu I.sg I.ex treeView moved i) ∧
+      Took I toTree.code toTree.vk 0 (pair old mid) zeros zeros (fun _ => s) zeros ∧
+      Took I treeImpl.code treeImpl.vk 0 (head mid post (I.H w.fresh p.ctx)) p.inn p.out (fun _ => msg) zeros ∧
+      Floor I.H I.alu I.sg I.ex wallet.ports treeView p.signedDigest moved next p.inn p.out := by
+  obtain ⟨⟨w, ho, hn, hd, ha, hb⟩, r, t, hs⟩ := accepted
+  refine ⟨w, push w.a (push w.b (push p.guard (push w.a' (push w.b' (push p.guard (push r (push t zeros))))))),
+    ho, hn, ?_, ⟨rfl, rfl⟩, ?_, ?_⟩
+  · rintro (_ | _ | _ | i) <;> rfl
+  · rw [hd] at hs
+    exact ⟨⟨rfl, rfl⟩, ⟨ha, hb⟩, fun _ _ yes => yes hs⟩
+  · rintro (_ | _ | _ | i)
+    · exact ha
+    · exact hb
+    · exact fun _ _ yes => yes ⟨r, t, hs⟩
+    · trivial
+
+/-- An explicit opening for taking both balances out. No migration witness has to be supplied
+by the party who offered the upgrade. -/
+theorem exit_available (a b k ctx fresh : Nat) (prior : Option Nat) :
+    let d := dig I.H wallet.ports (I.H fresh ctx) (I.H (I.H a b) k) (I.H (I.H 0 0) k) zeros (pair a b)
+    Signed I.sg k d →
+    Accepted I blind ⟨wrap blind prior (I.H a (I.H b (I.H k 0))), blind fresh (I.H (I.H 0 0) k),
+      k, ctx, zeros, pair a b, d⟩ := by
+  have plus : ∀ n, n = VkRefinement.add 0 n := by
+    intro n
+    induction n with
+    | zero => rfl
+    | succ n ih => exact congrArg Nat.succ ih
+  intro d signed
+  refine ⟨⟨⟨a, b, 0, 0, prior, fresh⟩, rfl, rfl, rfl, ?_, ?_⟩, signed⟩
+  · exact plus a
+  · exact plus b
+
+open Dsig.Crypto.PadCouplingZk
+
+/-- The private input slots of this relation always have the same shape. -/
+def Opening.tape (w : Opening) : List (BitVec 64) :=
+  let limbs := fun n : Nat => (List.range 4).map fun i => BitVec.ofNat 64 (n / 2 ^ (64 * i))
+  [w.a, w.b, w.a', w.b'].map (BitVec.ofNat 64) ++ limbs (w.prior.getD 0) ++ limbs w.fresh
+
+/-- One-time pads on the private input messages admit a bijective change of coins. This
+concerns the masked view, leaving the hiding of commitments to the opening protocol. -/
+theorem private_view (G : Char2Group (BitVec 64)) (w v : Opening) (pads : PadStream (BitVec 64)) :
+    let x := w.tape
+    let y := v.tape
+    maskStream G pads x = maskStream G (shiftStream G x y pads) y ∧
+    shiftStream G x y (shiftStream G x y pads) = pads :=
+  ⟨maskStream_shift G w.tape v.tape rfl pads, shiftStream_involutive G w.tape v.tape pads⟩
+
+#assert_std_axioms one_move_sound exit_available private_view
+
+end PendingMigration
 
 end PanZk.ZkLean.AgileVerifier

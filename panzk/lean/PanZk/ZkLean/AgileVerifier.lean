@@ -1373,4 +1373,50 @@ end Proofs
   Proofs.fold_admitted Proofs.attested_admits Proofs.attested_admitted Proofs.migrate_a_b Proofs.migrate_b_a
   Proofs.migrate_same Proofs.dead_caged Proofs.follows_a_b Proofs.follows_b_a Proofs.pareto_a_b Proofs.pareto_b_a
 
+
+/-- The public part of a single wallet leg. The guard is an existing steward. The signed
+digest is randomized by the private opening of the new root. -/
+structure PendingMigration where
+  oldRoot : Nat
+  newRoot : Nat
+  guard : Nat
+  ctx : Nat
+  inn : Nat → Nat
+  out : Nat → Nat
+  signedDigest : Nat
+
+namespace PendingMigration
+
+/-- Only the holder has these values. A chain created before blinding has no initial nonce. -/
+structure Opening where
+  a : Nat
+  b : Nat
+  a' : Nat
+  b' : Nat
+  prior : Option Nat
+  fresh : Nat
+
+def wrap (blind : Nat → Nat → Nat) (nonce : Option Nat) (r : Nat) : Nat :=
+  match nonce with
+  | none => r
+  | some n => blind n r
+
+def Opening.before (w : Opening) (k : Nat) := push w.a (push w.b (push k zeros))
+def Opening.after (w : Opening) (k : Nat) := push k (push w.a' (push w.b' zeros))
+
+/-- The two equations of the hidden wallet circuit use full sums, including bit 64. -/
+def Balanced (p : PendingMigration) (w : Opening) : Prop :=
+  add w.a (p.inn 0) = add w.a' (p.out 0) ∧ add w.b (p.inn 1) = add w.b' (p.out 1)
+
+/-- A single public statement binds the chain opening, the permutation into tree layout
+and the result. Neither the intervening tree root nor its opening is a public input. -/
+def Opens (H blind : Nat → Nat → Nat) (ports : Ports) (p : PendingMigration) (w : Opening) : Prop :=
+  let pre := H w.a (H w.b (H p.guard 0))
+  let mid := H (H w.a w.b) p.guard
+  let post := H (H w.a' w.b') p.guard
+  p.oldRoot = wrap blind w.prior pre ∧ p.newRoot = blind w.fresh post ∧
+    p.signedDigest = dig H ports (H w.fresh p.ctx) mid post p.inn p.out ∧ p.Balanced w
+
+end PendingMigration
+
 end PanZk.ZkLean.AgileVerifier
