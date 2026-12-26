@@ -2089,20 +2089,20 @@ fn wots_walk(public: &WotsVal, chain: usize, from: u8, to: u8, x: &WotsVal) -> W
     (from..to).fold(*x, |v, at| wots_step(public, chain, at, &v))
 }
 
-fn wots_digits(w: Winternitz, public: &WotsVal, salt: u64, msg: &Hash) -> Vec<u8> {
+fn wots_digits(w: Winternitz, public: &WotsVal, salt: u64, msg: &Hash) -> [u8; 48] {
     let mut d = [0u8; 24];
     shake256(&[b"pqtr/v2/ots-digest", public, &salt.to_le_bytes(), msg], &mut d);
+    let mut digits = [0; 48];
     match w {
-        Winternitz::W256 => d.to_vec(),
+        Winternitz::W256 => digits[..24].copy_from_slice(&d),
         Winternitz::W16 => {
-            let mut out = Vec::with_capacity(48);
-            for &byte in &d {
-                out.push(byte & 0x0f);
-                out.push(byte >> 4);
+            for (pair, byte) in digits.chunks_exact_mut(2).zip(d) {
+                pair[0] = byte & 15;
+                pair[1] = byte >> 4;
             }
-            out
         }
     }
+    digits
 }
 
 fn wots_sum(d: &[u8]) -> u32 {
@@ -2144,10 +2144,12 @@ impl WotsOneTimeKey {
 
     pub fn sign(self, msg: &Hash) -> WotsSignature {
         let target = self.w.sum();
-        let salt = (0u64..)
-            .find(|&s| wots_sum(&wots_digits(self.w, &self.public, s, msg)) == target)
+        let (salt, d) = (0..=u64::MAX)
+            .find_map(|s| {
+                let digits = wots_digits(self.w, &self.public, s, msg);
+                (wots_sum(&digits[..self.w.chains()]) == target).then_some((s, digits))
+            })
             .expect("fixed-sum salt exists");
-        let d = wots_digits(self.w, &self.public, salt, msg);
         WotsSignature {
             w: self.w,
             public: self.public,
@@ -2172,7 +2174,7 @@ impl WotsSignature {
             return None;
         }
         let d = wots_digits(self.w, &self.public, self.salt, msg);
-        if wots_sum(&d) != self.w.sum() {
+        if wots_sum(&d[..self.w.chains()]) != self.w.sum() {
             return None;
         }
         let top = self.w.top();
@@ -3411,6 +3413,32 @@ mod tests {
 
     /// A seat stopped between the log's record and the replacement of its frontier file comes back. One whose
     /// frontier is an older file, with nothing beside it, does not: that file still has the slot's key.
+    #[test]
+    fn wots_signing_keeps_the_first_salt_and_digit_order() {
+        let msg = [0x45; 32];
+        for w in [Winternitz::W16, Winternitz::W256] {
+            let key = WotsOneTimeKey::with_parameter(Zeroizing::new([0x23; 32]), w);
+            let holder = key.holder();
+            let (salt, digits) = (0u64..).find_map(|salt| {
+                let mut hash = [0u8; 24];
+                shake256(&[b"pqtr/v2/ots-digest", &key.public, &salt.to_le_bytes(), &msg], &mut hash);
+                let d: Vec<u8> = match w {
+                    Winternitz::W16 => hash.iter().flat_map(|b| [b & 15, b >> 4]).collect(),
+                    Winternitz::W256 => hash.to_vec(),
+                };
+                (wots_sum(&d) == w.sum()).then_some((salt, d))
+            }).unwrap();
+            let expected = WotsSignature {
+                w, salt, public: key.public,
+                chains: digits.iter().enumerate().map(|(i, &d)| wots_walk(&key.public, i, 0, d, &key.secret(i))).collect(),
+            };
+            let sig = key.sign(&msg);
+            assert_eq!(sig.encode(), expected.encode());
+            assert_eq!(sig.holder_for(&msg), Some(holder));
+            assert_eq!(WotsSignature::read_with(&mut sig.encode().as_slice(), w), Some(sig));
+        }
+    }
+
     #[test]
     fn a_wots_seat_survives_a_stop_at_each_point_of_a_puncture() {
         let dir = tempfile::tempdir().unwrap();
