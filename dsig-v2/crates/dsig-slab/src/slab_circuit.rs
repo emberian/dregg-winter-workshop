@@ -158,7 +158,7 @@ use crate::word_ops::{
     MaskCode, ShiftOp, UniformWordBlock, WordAndCo, WordAndProof, WordBlockRef, WordLin, WordOpsError, WordSystem,
 };
 use crate::slab::{OpeningError, SlabError, SlabOpening, SlabProver, SlabVerifier};
-use crate::zk::{ZkSlabError, ZkSlabOpening, ZkSlabProver, ZkSlabVerifier};
+use crate::zk::{ZkSlabError, ZkSlabOpening, ZkSlabProver, ZkSlabVerifier, replay_table};
 
 const SLBC_MAGIC: &[u8; 4] = b"SLBC";
 const SLBC_V1: usize = 1;
@@ -2808,15 +2808,16 @@ pub fn prove_slab_circuit_at<E: MulField>(
     let wiring = plan.wiring.explicit().over::<E>();
     let shapes = plan.shapes();
     let statement = circuit.statement_bytes(pub_io, context);
-    let data = circuit.fill_table_words(&plan, witness, &statement, rng)?;
+    let table = replay_table(rng, |r| circuit.fill_table_words(&plan, witness, &statement, r))?;
     #[cfg(feature = "vulkan")]
     let _reservation = crate::gpu::reserve_proof("slab proof");
 
     for _ in 0..MAX_GP_RETRIES {
         let mut t = BinTranscript::new(TRANSCRIPT_TAG);
-        let mut prover = ZkSlabProver::<E>::commit_uniform_at(
+        let mut prover = ZkSlabProver::<E>::commit_uniform_owned_at(
             plan.layout.clone(),
-            &data,
+            table(),
+            &table,
             &shapes,
             &statement,
             profile,
@@ -2881,12 +2882,13 @@ pub fn prove_slab_circuit_linked<Er>(
     let wiring = plan.wiring.explicit();
     let shapes = plan.linked_shapes();
     let statement = circuit.statement_bytes(pub_io, context);
-    let data = circuit.fill_table_words(&plan, witness, &statement, rng)?;
+    let table = replay_table(rng, |r| circuit.fill_table_words(&plan, witness, &statement, r))?;
     for _ in 0..MAX_GP_RETRIES {
         let mut t = BinTranscript::new(LINKED_TRANSCRIPT_TAG);
-        let mut prover = ZkSlabProver::commit_uniform(
+        let mut prover = ZkSlabProver::commit_uniform_owned(
             plan.layout.clone(),
-            &data,
+            table(),
+            &table,
             &shapes,
             &statement,
             profile,
@@ -4262,20 +4264,32 @@ pub fn prove_slab_circuit_batch(
     let shapes = plan.shapes();
     let statement = batch_statement(items);
     rng.rebind(PROVER_RNG_TAG, &[&statement], witnesses);
-    let mut data = vec![0u64; plan.layout.words()];
-    for ((item, witness), (word_co, mul_cos, shout_cos)) in items.iter().zip(witnesses).zip(&plan.members) {
-        item.circuit.fill_instance(&plan.layout, word_co, mul_cos, shout_cos, witness, rng, &mut data);
-    }
     let circuits: Vec<&LoadedSlabCircuit> = items.iter().map(|item| item.circuit).collect();
-    fill_arx_slots(&circuits, witnesses, &plan.arx_cos, &plan.layout, &mut data)?;
+    let table = replay_table(rng, |r| {
+        let mut data = vec![0u64; plan.layout.words()];
+        for ((item, witness), (word_co, mul_cos, shout_cos)) in items.iter().zip(witnesses).zip(&plan.members) {
+            item.circuit.fill_instance(&plan.layout, word_co, mul_cos, shout_cos, witness, r, &mut data);
+        }
+        fill_arx_slots(&circuits, witnesses, &plan.arx_cos, &plan.layout, &mut data)?;
+        Ok::<_, SlabCircuitError>(data)
+    })?;
 
     #[cfg(feature = "vulkan")]
     let _reservation = crate::gpu::reserve_proof("slab batch proof");
     for _ in 0..MAX_GP_RETRIES {
         let mut t = BinTranscript::new(BATCH_TRANSCRIPT_TAG);
-        let mut prover =
-            ZkSlabProver::commit_uniform(plan.layout.clone(), &data, &shapes, &statement, profile, &crate::zk::PlanChoice::Table(dest), rng, &mut t)
-                .map_err(SlabCircuitError::Slab)?;
+        let mut prover = ZkSlabProver::commit_uniform_owned(
+            plan.layout.clone(),
+            table(),
+            &table,
+            &shapes,
+            &statement,
+            profile,
+            &crate::zk::PlanChoice::Table(dest),
+            rng,
+            &mut t,
+        )
+        .map_err(SlabCircuitError::Slab)?;
         let mut members = Vec::with_capacity(plan.members.len());
         for (word_co, mul_cos, shout_cos) in &plan.members {
             let and_proof =
@@ -4946,6 +4960,34 @@ mod tests {
             verify_slab_circuit(&c, &pub_io, b"gp-retry", BinZkProfile::Everyday80, dsig_binfield::Destination::Offchain, &proof),
             Ok(())
         );
+    }
+
+    #[test]
+    fn linked_slab_retries_bind_fresh_roots_to_the_same_witness() {
+        let c = LoadedSlabCircuit::from_slbc_bytes(&kat_bytes()).unwrap();
+        let (io, words) = kat_witness();
+        let (profile, dest) = (BinZkProfile::Everyday80, Destination::Offchain);
+        let link = |plan: &SlabCircuitPlan<'_>| LinearBitsCo {
+            labels: [b"fixed", b"round", b"value"],
+            fixed: vec![(plan.bit_position(0, 0), words[0] & 1 != 0)],
+            forms: Vec::new(),
+            header: Vec::new(),
+        };
+        let mut roots = Vec::new();
+        crate::zk::set_force_general_position_fails_for_test(2);
+        let (proof, linked) = prove_slab_circuit_linked(
+            &c, &io, &words, b"linked", profile, dest, &mut XofRng::from_seed([0x53; 32]),
+            |plan, root| {
+                roots.push(root.to_vec());
+                Ok::<_, ()>(link(plan))
+            },
+        ).unwrap().unwrap();
+        assert_eq!(roots.len(), 3);
+        assert!(roots.windows(2).all(|r| r[0] != r[1]));
+        assert_eq!(roots[2], proof.opening.commitment_root());
+        verify_slab_circuit_linked(&c, &io, b"linked", profile, dest, &proof, &linked, |plan| {
+            Ok::<_, ()>(link(plan))
+        }).unwrap().unwrap();
     }
 
     #[test]

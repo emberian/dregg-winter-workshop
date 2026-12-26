@@ -1066,14 +1066,18 @@ pub fn prove_umem_turn(
         boundary.final_root,
         bw,
     )?;
-    let mut words = vec![0u64; layout.words()];
-    co.fill(layout, trace, &mut words)?;
+    let table = crate::zk::replay_table(rng, |_| {
+        let mut words = vec![0u64; layout.words()];
+        co.fill(layout, trace, &mut words)?;
+        Ok::<_, TwistError>(words)
+    })?;
     let shapes = vec![co.hidden_shape(layout).mask_shape()];
     for _ in 0..UMEM_MAX_GP_RETRIES {
         let mut t = turn_transcript(turn_idx, &boundary);
-        let mut prover = crate::zk::ZkSlabProver::commit_uniform(
+        let mut prover = crate::zk::ZkSlabProver::commit_uniform_owned(
             layout.clone(),
-            &words,
+            table(),
+            &table,
             &shapes,
             &boundary.to_bytes(),
             profile,
