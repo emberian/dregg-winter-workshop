@@ -206,6 +206,9 @@ if [ $BUILD = 1 ]; then
   for p in "${ordered[@]}"; do fetched "$p" lake resolve-deps; done
   if [[ " ${K[*]} " == *" cmd "* ]]; then fetched . cargo fetch --locked; fi
   if grep -q 'riscv-rustc' <<<"${T[*]} ${A[*]}"; then fetched . scripts/riscv-rustc; fi
+  # The platform tools come down on the first use of cargo-build-sbf, into one directory of the home. Two programs built at once on a machine that
+  # has none yet both begin that, and the second finds half of it ("not a directory: .../platform-tools/rust/lib").
+  if grep -q 'cargo-build-sbf' <<<"${T[*]} ${A[*]}"; then fetched . cargo-build-sbf --install-only; fi
   for p in "${ordered[@]}"; do
     exes=()
     for i in "${!N[@]}"; do
