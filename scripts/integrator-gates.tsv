@@ -943,3 +943,4 @@ condenser	dragons-breath-condenser	test:dead_drop_daemon	-	-	light	-	-
 condenser	dragons-breath-condenser	test:triad_e2e	-	-	light	-	-
 condenser	dragons-breath-condenser	test:net_workers	-	-	light	-	-
 ssq-crossing	panzk-zkvm	test:solana_squared_e2e	-	crossing::	light	-	--nocapture
+peer-replay	solana-squared-node	test:peer_replay	-	a_members_message_is_taken_once	light	-	--nocapture
