@@ -460,16 +460,18 @@ impl UserVault {
             .reserved_balance
             .checked_sub(paid)
             .ok_or(VaultError::Overflow)?;
-        channel.settled_tick = tick;
         let released = if release.is_some() || tick == channel.cap_ticks {
-            let rest = channel.unsettled()?;
+            let rest = PayChannel { settled_tick: tick, ..*channel }.unsettled()?;
             reserved = reserved.checked_sub(rest).ok_or(VaultError::Overflow)?;
-            self.free_balance = self.free_balance.checked_add(rest).ok_or(VaultError::Overflow)?;
-            self.open_channels = self.open_channels.checked_sub(1).ok_or(VaultError::Overflow)?;
+            let free = self.free_balance.checked_add(rest).ok_or(VaultError::Overflow)?;
+            let open = self.open_channels.checked_sub(1).ok_or(VaultError::Overflow)?;
+            self.free_balance = free;
+            self.open_channels = open;
             Some(rest)
         } else {
             None
         };
+        channel.settled_tick = tick;
         self.reserved_balance = reserved;
         Ok(Settlement { ticks, paid, split, released })
     }
@@ -709,6 +711,29 @@ mod tests {
         assert_eq!(v.last_channel_id, CHANNEL);
         assert_eq!(UserVault::unpack(&vbuf), Some(v));
         assert_eq!(UserVault::unpack(&buf), None);
+    }
+
+    #[test]
+    fn failed_release_preserves_the_vault_and_channel() {
+        let (mut v, id) = vault(10_000);
+        let (t, mut payer) = terms(&id, CHANNEL, 1000);
+        let ch = v.open_channel(&t, 0).unwrap();
+        let tick = payer.issue_tick(10).unwrap();
+        // Pay 50, then refund 4,950. Fail each balance check in turn.
+        for mut broken in [
+            UserVault { reserved_balance: 49, ..v },
+            UserVault { reserved_balance: 4_999, ..v },
+            UserVault { free_balance: u64::MAX, ..v },
+            UserVault { open_channels: 0, ..v },
+        ] {
+            let before = broken;
+            let mut channel = ch;
+            assert_eq!(
+                broken.settle(&id, &mut channel, 10, &tick.frame.preimage, tick.path(), Some(&RELEASE), 0, k),
+                Err(VaultError::Overflow)
+            );
+            assert_eq!((broken, channel), (before, ch));
+        }
     }
 
     #[test]
