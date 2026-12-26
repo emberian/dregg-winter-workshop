@@ -10,10 +10,8 @@ whatever the transaction is. With the soundness of `InferenceGateCircuit` and a 
 for the three circuits (`GateProofs`, of the proofs an action shows), the kernel theorems of `InferenceActionGate` hold of this gate with no
 hypothesis about a circuit:
 
-* `gate_release` identifies the accepted debit and payment message. Recipient credit uses
-  transfer execution and binding of this transaction's message. `transferBackend` supplies
-  the execution premise for the checked Lean adapter. Equivalence to the Rust verifier's
-  conservation check is separate.
+* `gate_release` identifies the accepted debit and the payment message. `gate_release_lands`: the recipient then has the amount, at an address
+  with an account or without one. It takes of the verifier of writes that it replays messages (`Replays`), as `evidence::rerun` does.
 * `gate_fallback` constructs a fresh transaction for a late cell when a reserved name is
   available and the slot fits the circuit. `kernel_fallback` obtains one from gate-only
   legacy messages with distinct 64-bit nonces, or exhibits a collision in that list.
@@ -604,7 +602,7 @@ theorem flat_inj : ∀ {x y : List (BitVec 64)}, x.length = y.length → x.flatM
 /-- A payment message names one payee and one amount. -/
 theorem payMessage_inj {p p' g g' r r' l l' : List (BitVec 64)} {a a' : Nat} (hp : p.length = 4) (hp' : p'.length = 4) (hg : g.length = 4) (hg' : g'.length = 4)
     (hr : r.length = 4) (hr' : r'.length = 4) (hl : l.length = 4) (hl' : l'.length = 4) (h : payMessage p g r l a = payMessage p' g' r' l' a') :
-    r = r' ∧ BitVec.ofNat 64 a = BitVec.ofNat 64 a' := by
+    g = g' ∧ r = r' ∧ BitVec.ofNat 64 a = BitVec.ofNat 64 a' := by
   unfold payMessage at h
   have len : ∀ (x y z : List (BitVec 64)) (u : List (BitVec 64)), x.length = 4 → y.length = 4 → z.length = 4 → u.length = 4 →
       (x ++ (y ++ (z ++ (List.replicate 4 0#64 ++ u)))).length = 20 := fun x y z u a b c d => by simp [a, b, c, d]
@@ -613,10 +611,10 @@ theorem payMessage_inj {p p' g g' r r' l l' : List (BitVec 64)} {a a' : Nat} (hp
   obtain ⟨-, h1⟩ := List.append_inj h1 rfl
   have h1 := flat_inj ((len p g r l hp hg hr hl).trans (len p' g' r' l' hp' hg' hr' hl').symm) h1
   obtain ⟨-, h1⟩ := List.append_inj h1 (hp.trans hp'.symm)
-  obtain ⟨-, h1⟩ := List.append_inj h1 (hg.trans hg'.symm)
+  obtain ⟨h0, h1⟩ := List.append_inj h1 (hg.trans hg'.symm)
   obtain ⟨h1, -⟩ := List.append_inj h1 (hr.trans hr'.symm)
   obtain ⟨-, h2⟩ := List.append_inj h2 rfl
-  exact ⟨h1, le8_inj h2⟩
+  exact ⟨h0, h1, le8_inj h2⟩
 
 /-- **A substituted payee needs a collision.** If a gate leg pays and its transaction is the message that sends lamports from the gate
 to `thief`, then `thief` is the recipient of the gate's withdrawal and the amount is the withdrawal's; or two different
@@ -631,7 +629,7 @@ theorem substituted_payee {S : Setup} {st : SolanaSquared.LegStatement} (mv : In
   have hd : PanZk.Bushel.DeltaVec.net st.deltas SolanaSquared.native = -(paid : Int) := hd
   obtain ⟨id, -, -, amount, payer', life', hp', hl', tx'⟩ := pay (by intro e; rw [e] at hd; exact pays hd)
   by_cases e : payMessage payer gate thief life a = payMessage payer' (addressWords st.key) (limbs 4 (gs.action id).recipient) life' paid
-  · obtain ⟨e1, e2⟩ := payMessage_inj hp hp' hg (addressWords_length _) ht rfl hl hl' e
+  · obtain ⟨-, e1, e2⟩ := payMessage_inj hp hp' hg (addressWords_length _) ht rfl hl hl' e
     exact .inl ⟨gs, id, h1, by rw [hd, amount], e1, by rw [e2, amount]⟩
   · exact .inr ⟨_, _, e, tx.symm, tx'.symm⟩
 
@@ -662,94 +660,104 @@ theorem gate_key {P : Type} {be : Backend P} {S : Setup} {vk : SolanaSquared.Dig
   · exact fallback_sound S shape hw
   · exact release_sound S shape hw
 
-open PanZk.Zkvm.SolanaSquared (Key Digest Ledger Balances native writeAll write_held putAll get_putAll
-  clear_some exec_clears legAllCfg_other creditTo creditTo_holds)
+open PanZk.Zkvm.SolanaSquared (Key Digest Ledger Balances native write writable writeAll write_held putAll get_putAll get_put
+  clear_some exec_clears legAllCfg_other legAllCfg_each legAllCfg_vk legAllCfg_port legFlow heldBy ofDeltas creditTo creditTo_holds)
 
 /-- The ledger key encoded in the four recipient words of a transfer. -/
 def recipientKey (r : List (BitVec 64)) : Key := BitVec.ofNat 400 (number r)
 
-/-- What the transfer interpreter must establish about the **writes** of this execution.
-The instruction's credit is a write to a distinct ordinary account, with no competing write
-or key leg. The post-state of the kernel is not a premise. -/
-def TransferWrites {P : Type} (s : L2State) (e : Exec P) (k : Key) (msg : List UInt8) : Prop :=
-  ∃ (payer r life : List (BitVec 64)) (amount : BitVec 64) (old new : Account),
-    payer.length = 4 ∧ r.length = 4 ∧ life.length = 4 ∧
-    msg = payMessage payer (addressWords k) r life amount.toNat ∧ e.tx = txDigest msg ∧
-    recipientKey (addressWords k) = k ∧ recipientKey r ≠ k ∧ get (recipientKey r) s.accounts = some old ∧
-    creditTo native amount.toNat old = some new ∧ (recipientKey r, new) ∈ e.writes ∧
-    (e.writes.map (·.1)).Nodup ∧ recipientKey r ∉ e.legs.map (·.key)
+/-- An account's lamports after `n` more came. An address with no account gets one, of the System program and
+without data, whose digest is `empty`. -/
+def creditLamports (empty : Digest) (n : Nat) : Option Account → Option Account
+  | none => some (.svm n none empty)
+  | some a => creditTo native n a
 
-/-- A System transfer from a gate, with a separate fee payer. -/
-structure GateTransfer where
-  payer : Key
-  gate : Key
-  payee : Key
-  lifetime : BitVec 256
-  amount : BitVec 64
+theorem creditLamports_holds {empty : Digest} {n : Nat} {was : Option Account} {new : Account} (h : creditLamports empty n was = some new) :
+    net new.holds native = net (heldBy was) native + (n : Int) := by
+  cases was with
+  | none =>
+    simp only [creditLamports, Option.some.injEq] at h
+    subst h
+    simp [Account.holds, heldBy, net]
+  | some a =>
+    have := creditTo_holds h native
+    rw [ite_eq_left rfl] at this
+    exact this
 
-def GateTransfer.message (t : GateTransfer) : List UInt8 :=
-  payMessage (addressWords t.payer) (addressWords t.gate) (addressWords t.payee)
-    (limbs 4 t.lifetime.toNat) t.amount.toNat
+/-- **The message ran**: it is a transfer from the account at `k`, and its recipient has the amount by a write, over what the
+address had or over nothing, or by the legs of a key's account. -/
+def TransferRuns {P : Type} (empty : Digest) (s : L2State) (e : Exec P) (k : Key) (msg : List UInt8) : Prop :=
+  ∃ (payer r life : List (BitVec 64)) (amount : BitVec 64),
+    payer.length = 4 ∧ r.length = 4 ∧ life.length = 4 ∧ msg = payMessage payer (addressWords k) r life amount.toNat ∧ e.tx = txDigest msg ∧
+    ((recipientKey r ∉ e.legs.map (·.key) ∧ (e.writes.map (·.1)).Nodup ∧
+        ∃ new, creditLamports empty amount.toNat (get (recipientKey r) s.accounts) = some new ∧ (recipientKey r, new) ∈ e.writes) ∨
+      (recipientKey r ∈ e.legs.map (·.key) ∧ net (legFlow (recipientKey r) e.legs) native = (amount.toNat : Int)))
 
-/-- Replay the one-instruction transfer against the kernel statement. The payer
-covers the fee, the gate alone supplies the debit, and the two ordinary accounts
-keep their data and token fields. The proof backend still checks authorization. -/
-def GateTransfer.check (t : GateTransfer) (st : SolanaSquared.SvmStatement) : Bool :=
-  decide (st.tx = txDigest t.message) &&
-  match st.before with
-  | [(p, some (.svm funds pt pd)), (r, some (.svm balance rt rd))] =>
-    decide (p = t.payer ∧ r = t.payee ∧ t.payer ≠ t.payee ∧ t.payer ≠ t.gate ∧ t.payee ≠ t.gate ∧
-      recipientKey (addressWords t.payer) = t.payer ∧ recipientKey (addressWords t.gate) = t.gate ∧
-      recipientKey (addressWords t.payee) = t.payee ∧ st.fee ≤ funds ∧
-      0 < t.amount.toNat ∧ t.amount.toNat < 2 ^ 48 ∧ balance + t.amount.toNat < 2 ^ 64 ∧
-      st.after = [(t.payer, .svm (funds - st.fee) pt pd), (t.payee, .svm (balance + t.amount.toNat) rt rd)] ∧
-      st.calls.map (fun c => (c.1, c.2.2)) = [(t.gate, deltasOf t.amount.toNat)] ∧
-      st.exits = [])
-  | _ => false
+/-! ### What the verifier replays
 
-/-- Restrict builtin evidence to a transfer opened by the proof and checked
-against the statement. Other verification methods and the gate's own key are unchanged. -/
-def transferBackend {P : Type} (be : Backend P) (read : P → GateTransfer) : Backend P :=
-  { be with builtin := fun st p => be.builtin st p && (read p).check st }
+`evidence::rerun` takes the message with the digest of the statement, carries it out on the accounts before (`walk_images`) and compares: the
+accounts after, and for each account of a leg the lamports that its legs move. `replayed` is what that says of a gate's transfer: its two
+accounts, whatever else the statement has. -/
 
-/-- Successful builtin verification supplies the transfer writes on the actual execution. -/
-theorem TransferWrites.of_builtin {P : Type} {be : Backend P} {read : P → GateTransfer}
-    {s : L2State} {e : Exec P} {p : P}
-    (ok : (transferBackend be read).builtin (SolanaSquared.statementOf s e) p = true) :
-    TransferWrites s e (read p).gate (read p).message := by
-  simp only [transferBackend, GateTransfer.check, Bool.and_eq_true, decide_eq_true_eq] at ok
-  obtain ⟨-, tx, checked⟩ := ok
-  generalize read p = t at checked tx ⊢
-  split at checked
-  · rename_i payer funds pt pd payee balance rt rd before
-    obtain ⟨rfl, rfl, distinct, -, away, -, gate, recipient, -, -, -, -, written, called, -⟩ :=
-      of_decide_eq_true checked
-    have prior : get t.payee s.accounts = some (.svm balance rt rd) := by
-      have mem : (t.payee, some (.svm balance rt rd)) ∈ (SolanaSquared.statementOf s e).before := by
-        rw [before]; exact List.mem_cons_of_mem _ List.mem_cons_self
-      obtain ⟨a, _, eq⟩ := List.mem_map.mp mem
-      obtain ⟨key, value⟩ := Prod.mk.inj eq
-      exact (congrArg (fun k => get k s.accounts) key.symm).trans value
-    have keys := congrArg (List.map Prod.fst) called
-    simp only [SolanaSquared.statementOf, List.map_map, Function.comp_def, List.map_cons, List.map_nil] at keys
-    change e.writes = _ at written
-    refine ⟨addressWords t.payer, addressWords t.payee, limbs 4 t.lifetime.toNat, t.amount,
-      .svm balance rt rd, .svm (balance + t.amount.toNat) rt rd, rfl, rfl, rfl, rfl, tx, gate, ?_⟩
-    rw [recipient, written, keys]
-    exact ⟨away, prior, by cases rt <;> simp [creditTo], List.mem_cons_of_mem _ List.mem_cons_self,
-      by simp [distinct], by simp [away]⟩
-  · cases checked
+/-- The lamports that the legs of the account at `j` move into it. -/
+def called (st : SolanaSquared.SvmStatement) (j : Key) : Int :=
+  net ((st.calls.filter fun c => c.1 == j).flatMap fun c => ofDeltas c.2.2) native
 
-/-- The kernel must have checked builtin evidence whenever there is a write.
-Hence the interpreter supplies the premise of `gate_release` for every such transfer. -/
-theorem TransferWrites.of_execution {P : Type} {be : Backend P} {read : P → GateTransfer}
-    {cfg : Config} {s s' : L2State} {e : Exec P} {p : P}
-    (h : apply cfg (transferBackend be read) s (.exec e) = some s')
-    (builtin : e.evidence = .builtin p) (writes : e.writes ≠ []) :
-    TransferWrites s e (read p).gate (read p).message := by
-  have accepted := (clear_some (exec_clears h).2).2.1.resolve_left writes
-  rw [builtin] at accepted
-  exact TransferWrites.of_builtin (be := be) accepted
+def replayed (empty : Digest) (k : Key) (r : List (BitVec 64)) (amount : Nat) (st : SolanaSquared.SvmStatement) : Bool :=
+  decide ((st.after.map (·.1)).Nodup ∧ called st k = -(amount : Int)) &&
+  if recipientKey r ∈ st.calls.map (·.1) then decide (called st (recipientKey r) = (amount : Int))
+  else ((st.before.find? fun w => w.1 == recipientKey r).bind fun w => creditLamports empty amount w.2).any fun new =>
+    decide ((recipientKey r, new) ∈ st.after)
+
+/-- `SolanaSquared bridge program v1.`: a transfer there is an exit. -/
+def bridgeKey : Key := 0x2e3176206d6172676f7270206567646972622064657261757153616e616c6f53#400
+
+/-- The evidence for writes was accepted, as steps of the built-in programs or as runs. -/
+def Accepted {P : Type} (be : Backend P) (st : SolanaSquared.SvmStatement) (p : P) : Prop := be.builtin st p = true ∨ be.bytecode st p = true
+
+/-- **The verifier of writes replays messages** (`SolanaProof::verify`, for both kinds of evidence): `message p` is the message that the proof carries.
+It has the statement's digest; and when it is a gate's transfer, the statement is of what the transfer does. -/
+structure Replays {P : Type} (be : Backend P) (empty : Digest) (message : P → List UInt8) : Prop where
+  digest : ∀ {st p}, Accepted be st p → st.tx = txDigest (message p)
+  transfer : ∀ {st p} {payer r life : List (BitVec 64)} {k : Key} {amount : BitVec 64}, Accepted be st p →
+    message p = payMessage payer (addressWords k) r life amount.toNat → payer.length = 4 → r.length = 4 → life.length = 4 →
+    recipientKey (addressWords k) = k → recipientKey r ≠ bridgeKey → 0 < amount.toNat → replayed empty k r amount.toNat st = true
+  /-- The kernel's ledger has no queue of ordered messages. -/
+  ordered : ∀ st p, be.ordered st p = false
+
+theorem called_legs {P : Type} (s : L2State) (e : Exec P) (j : Key) :
+    called (SolanaSquared.statementOf s e) j = net (legFlow j e.legs) native := by
+  unfold called legFlow SolanaSquared.statementOf
+  rw [List.filter_map, List.flatMap_map]
+  rfl
+
+/-- A replayed statement of an execution is of a transfer that ran in it. -/
+theorem TransferRuns.of_replayed {P : Type} {empty : Digest} {s : L2State} {e : Exec P} {k : Key} {payer r life : List (BitVec 64)} {amount : BitVec 64}
+    (hp : payer.length = 4) (hr : r.length = 4) (hl : life.length = 4) (tx : e.tx = txDigest (payMessage payer (addressWords k) r life amount.toNat))
+    (ok : replayed empty k r amount.toNat (SolanaSquared.statementOf s e) = true) :
+    TransferRuns empty s e k (payMessage payer (addressWords k) r life amount.toNat) := by
+  unfold replayed at ok
+  rw [Bool.and_eq_true] at ok
+  obtain ⟨both, ok⟩ := ok
+  have distinct := (of_decide_eq_true both).1
+  have keys : (SolanaSquared.statementOf s e).calls.map (·.1) = e.legs.map (·.key) := by
+    simp only [SolanaSquared.statementOf, List.map_map, Function.comp_def]
+  rw [keys] at ok
+  refine ⟨payer, r, life, amount, hp, hr, hl, rfl, tx, ?_⟩
+  split at ok
+  · next m => exact .inr ⟨m, (called_legs s e _).symm.trans (of_decide_eq_true ok)⟩
+  · next m =>
+    refine .inl ⟨m, distinct, ?_⟩
+    cases bound : (((SolanaSquared.statementOf s e).before.find? fun w => w.1 == recipientKey r).bind fun w => creditLamports empty amount.toNat w.2) with
+    | none => rw [bound] at ok; cases ok
+    | some new =>
+      rw [bound] at ok
+      obtain ⟨w, found, credit⟩ := Option.bind_eq_some_iff.1 bound
+      have key : w.1 = recipientKey r := by simpa using List.find?_some found
+      obtain ⟨a, _, eq⟩ := List.mem_map.1 (List.mem_of_find?_eq_some found)
+      obtain ⟨e1, e2⟩ := Prod.mk.inj eq
+      have was : w.2 = get (recipientKey r) s.accounts := by rw [← key, ← e1]; exact e2.symm
+      exact ⟨new, was ▸ credit, of_decide_eq_true ok⟩
 
 private theorem written_ledger {cfg : Config} :
     ∀ (ws : List (Key × Account)) {l l' : Ledger} {b : Balances},
@@ -769,72 +777,124 @@ private theorem written_ledger {cfg : Config} :
     rw [written_ledger ws more, (write_held one native).2]
     rfl
 
-/-- Identify the payee and amount from the bytes, then follow the write through the
-kernel's two phases. Distinct writes and the absence of a leg at the payee prevent overwrite. -/
+/-- No write makes a key's account: one that is there after the writes was there before. -/
+private theorem unwritten_vk {cfg : Config} {k : Key} {v : VkAccount} :
+    ∀ (ws : List (Key × Account)) {l l' : Ledger} {b : Balances},
+    writeAll cfg l ws = some (l', b) → get k l' = some (.vk v) → get k l = some (.vk v)
+  | [], l, _, _, h, g => by
+    simp only [writeAll, Option.some.injEq, Prod.mk.injEq] at h
+    exact h.1 ▸ g
+  | (j, a) :: ws, l, _, _, h, g => by
+    simp only [writeAll] at h
+    split at h
+    · cases h
+    rename_i l₁ y one
+    split at h
+    · cases h
+    rename_i l₂ z more
+    obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Option.some.inj h)
+    have g := unwritten_vk ws more g
+    rw [(write_held one native).2, get_put] at g
+    split at g
+    · obtain rfl := Option.some.inj g
+      simp [write, writable] at one
+    · exact g
+
+/-- A leg is of a key's account, which was there before the action. -/
+private theorem leg_was_vk {P : Type} {be : Backend P} {cfg : Config} {s s' : L2State} {e : Exec P} (h : apply cfg be s (.exec e) = some s')
+    {j : Key} (m : j ∈ e.legs.map (·.key)) : ∃ v, get j s.accounts = some (.vk v) := by
+  obtain ⟨-, -, l, _, l', ew, el, -, -, -⟩ := clear_some (exec_clears h).2
+  obtain ⟨g, mem, rfl⟩ := List.mem_map.1 m
+  obtain ⟨v, -, there, -⟩ := legAllCfg_each _ el g mem
+  exact ⟨v, unwritten_vk _ ew there⟩
+
+/-- The recipient and the amount are those of the bytes, and nothing later in the action takes the credit back. -/
 theorem transfer_credit {P : Type} {be : Backend P} {cfg : Config} {s s' : L2State} {e : Exec P}
-    (h : apply cfg be s (.exec e) = some s') {k : Key} {p r life : List (BitVec 64)} {amount : Nat}
-    (hp : p.length = 4) (hr : r.length = 4) (hl : life.length = 4) (bound : amount < 2 ^ 48)
-    (run : TransferWrites s e k (payMessage p (addressWords k) r life amount)) :
-    ∃ old new, get (recipientKey r) s.accounts = some old ∧ get (recipientKey r) s'.accounts = some new ∧
-      net new.holds native = net old.holds native + (amount : Int) := by
-  obtain ⟨p', r', life', n, old, new, hp', hr', hl', eq, -, -, -, before, credit, mem, distinct, away⟩ := run
-  obtain ⟨rfl, hn⟩ := payMessage_inj hp hp' (addressWords_length _) (addressWords_length _) hr hr' hl hl' eq
+    (h : apply cfg be s (.exec e) = some s') {empty : Digest} {k : Key} {p r life : List (BitVec 64)} {amount : Nat}
+    (hp : p.length = 4) (hr : r.length = 4) (hl : life.length = 4) (bound : amount < 2 ^ 64)
+    (run : TransferRuns empty s e k (payMessage p (addressWords k) r life amount)) :
+    net (heldBy (get (recipientKey r) s'.accounts)) native = net (heldBy (get (recipientKey r) s.accounts)) native + (amount : Int) := by
+  obtain ⟨p', r', life', n, hp', hr', hl', eq, -, how⟩ := run
+  obtain ⟨-, rfl, hn⟩ := payMessage_inj hp hp' (addressWords_length _) (addressWords_length _) hr hr' hl hl' eq
   have amount_eq : amount = n.toNat := by
     have := congrArg BitVec.toNat hn
     simp only [BitVec.toNat_ofNat] at this
     omega
+  subst amount_eq
   obtain ⟨-, -, l, written, l', ew, el, -, -, rfl⟩ := clear_some (exec_clears h).2
-  refine ⟨old, new, before, ?_, ?_⟩
-  · change get _ l' = _
-    rw [legAllCfg_other _ el away, written_ledger _ ew]
-    exact get_putAll _ _ distinct mem
-  · rw [creditTo_holds credit, ite_eq_left rfl, amount_eq]
+  show net (heldBy (get _ l')) native = _
+  rcases how with ⟨away, distinct, new, credit, mem⟩ | ⟨mem, flow⟩
+  · rw [legAllCfg_other _ el away, written_ledger _ ew, get_putAll _ _ distinct mem, ← creditLamports_holds credit]
+    rfl
+  · obtain ⟨g, m, key⟩ := List.mem_map.1 mem
+    obtain ⟨v, -, there, -⟩ := legAllCfg_each _ el g m
+    rw [key] at there
+    obtain ⟨w, after, -⟩ := legAllCfg_vk _ el there
+    rw [after, unwritten_vk _ ew there, ← flow]
+    exact legAllCfg_port _ el there after native
 
-/-- A checked instruction supplies the payment opening used by the gate.
-The recipient is a canonical ledger address and the amount is in circuit range. -/
-theorem GateTransfer.pays {t : GateTransfer} {st : SolanaSquared.SvmStatement}
-    (ok : t.check st = true) :
-    Pays t.gate st.tx t.payee.toNat t.amount.toNat ∧
-      recipientKey (addressWords t.payee) = t.payee ∧ t.amount.toNat < 2 ^ 48 := by
-  simp only [GateTransfer.check, Bool.and_eq_true, decide_eq_true_eq] at ok
-  obtain ⟨tx, checked⟩ := ok
-  split at checked
-  · obtain ⟨_, _, _, _, _, _, _, addr, _, _, bound, _⟩ := of_decide_eq_true checked
-    exact ⟨⟨addressWords t.payer, limbs 4 t.lifetime.toNat, rfl, rfl, tx⟩, addr, bound⟩
-  · cases checked
+/-- The message that the evidence of an action carries, where it carries one. -/
+def shownMessage {P : Type} (message : P → List UInt8) : Evidence P → List UInt8
+  | .builtin p | .bytecode p | .ordered p => message p
 
-/-- A successful builtin transfer in the restricted backend supplies both
-the exact payment opening and the increase at the address it names. -/
-theorem paid_and_credited {P : Type} {be : Backend P} {read : P → GateTransfer}
-    {cfg : Config} {s s' : L2State} {e : Exec P} {p : P}
-    (h : apply cfg (transferBackend be read) s (.exec e) = some s')
-    (builtin : e.evidence = .builtin p) (writes : e.writes ≠ []) :
-    let t := read p
-    Pays t.gate e.tx t.payee.toNat t.amount.toNat ∧
-      ∃ old new, get t.payee s.accounts = some old ∧ get t.payee s'.accounts = some new ∧
-        net new.holds native = net old.holds native + (t.amount.toNat : Int) := by
-  intro t
-  have accepted := (clear_some (exec_clears h).2).2.1.resolve_left writes
-  rw [builtin] at accepted
-  change (be.builtin (SolanaSquared.statementOf s e) p && t.check (SolanaSquared.statementOf s e)) = true at accepted
-  simp only [Bool.and_eq_true] at accepted
-  have checked : t.check (SolanaSquared.statementOf s e) = true := accepted.2
-  obtain ⟨payment, address, bound⟩ := GateTransfer.pays checked
-  have credit := transfer_credit h (p := addressWords t.payer) (r := addressWords t.payee)
-    (life := limbs 4 t.lifetime.toNat) (k := t.gate) rfl rfl rfl bound
-    (TransferWrites.of_execution h builtin writes)
-  rw [address] at credit
-  exact ⟨payment, credit⟩
+/-- **A transaction that pays pays.** `m` is the message that came with the action, of which the ledger read the accounts it names. If the action is accepted and
+its digest is that of a payment to an address where no key's account is, the address has the amount more afterwards, whether or not it had an account; or `m`, or the message in the
+evidence, is another message with that digest. That something ran is no premise: the recipient is named, so it was written, so the verifier replayed a message. -/
+theorem payment_lands {P : Type} {be : Backend P} {cfg : Config} {message : P → List UInt8} (replays : Replays be cfg.empty message)
+    {s s' : L2State} {e : Exec P} (h : apply cfg be s (.exec e) = some s') {k : Key} (address : recipientKey (addressWords k) = k) {recipient amount : Nat}
+    (payment : Pays k e.tx recipient amount) (pos : 0 < amount) (bound : amount < 2 ^ 64)
+    (inside : recipientKey (limbs 4 recipient) ≠ bridgeKey) (ordinary : ∀ v, get (recipientKey (limbs 4 recipient)) s.accounts ≠ some (.vk v))
+    {m : List UInt8} (came : e.tx = txDigest m)
+    (names : ∀ payer life, m = payMessage payer (addressWords k) (limbs 4 recipient) life amount →
+      ∃ ks, cfg.names e.tx = some ks ∧ recipientKey (limbs 4 recipient) ∈ ks) :
+    net (heldBy (get (recipientKey (limbs 4 recipient)) s'.accounts)) native =
+        net (heldBy (get (recipientKey (limbs 4 recipient)) s.accounts)) native + (amount : Int) ∨
+      ∃ payer life : List (BitVec 64), payer.length = 4 ∧ life.length = 4 ∧
+        let paid := payMessage payer (addressWords k) (limbs 4 recipient) life amount
+        e.tx = txDigest paid ∧ ∃ other, (other = m ∨ other = shownMessage message e.evidence) ∧ other ≠ paid ∧ e.tx = txDigest other := by
+  obtain ⟨payer, life, hp, hl, tx⟩ := payment
+  by_cases same : m = payMessage payer (addressWords k) (limbs 4 recipient) life amount
+  case neg => exact .inr ⟨payer, life, hp, hl, tx, m, .inl rfl, same, came⟩
+  obtain ⟨ks, named, mem⟩ := names payer life same
+  have away : recipientKey (limbs 4 recipient) ∉ e.legs.map (·.key) := fun m => by
+    obtain ⟨v, there⟩ := leg_was_vk h m
+    exact ordinary v there
+  have does := (exec_clears h).1
+  unfold Exec.does at does
+  rw [Bool.and_eq_true, named] at does
+  have touched := List.contains_iff_mem.1 (List.all_eq_true.1 does.2 _ mem)
+  have wrote : e.writes ≠ [] := fun none => by
+    rcases List.mem_append.1 touched with t | t
+    · rw [none] at t; cases t
+    · exact away t
+  have ok := (clear_some (exec_clears h).2).2.1.resolve_left wrote
+  have shown : ∃ p, Accepted be (SolanaSquared.statementOf s e) p ∧ shownMessage message e.evidence = message p := by
+    cases ev : e.evidence with
+    | builtin p => rw [ev] at ok; exact ⟨p, .inl ok, rfl⟩
+    | bytecode p => rw [ev] at ok; exact ⟨p, .inr ok, rfl⟩
+    | ordered p =>
+      rw [ev] at ok
+      have no := replays.ordered (SolanaSquared.statementOf s e) p
+      have yes : be.ordered (SolanaSquared.statementOf s e) p = true := ok
+      rw [no] at yes; cases yes
+  obtain ⟨p, accepted, is⟩ := shown
+  have digest : e.tx = txDigest (message p) := replays.digest accepted
+  by_cases carried : message p = payMessage payer (addressWords k) (limbs 4 recipient) life amount
+  case neg => exact .inr ⟨payer, life, hp, hl, tx, _, .inr rfl, by rw [is]; exact carried, by rw [is]; exact digest⟩
+  have word : (BitVec.ofNat 64 amount).toNat = amount := by rw [BitVec.toNat_ofNat]; exact Nat.mod_eq_of_lt bound
+  have ran := replays.transfer (amount := BitVec.ofNat 64 amount) accepted (by rw [word]; exact carried) hp rfl hl address inside (by rw [word]; exact pos)
+  have runs := TransferRuns.of_replayed hp rfl hl (by rw [word]; exact tx) ran
+  rw [word] at runs
+  exact .inl (transfer_credit h hp rfl hl bound runs)
 
 /-- Compare any executed message with the withdrawal's payment. If the balance fails
 to rise, there are two different messages with this very transaction digest. -/
 theorem transfer_credit_or_collision {P : Type} {be : Backend P} {cfg : Config} {s s' : L2State} {e : Exec P}
-    (h : apply cfg be s (.exec e) = some s') {k : Key} {recipient amount : Nat}
-    (payment : Pays k e.tx recipient amount) (bound : amount < 2 ^ 48)
-    {actual : List UInt8} (run : TransferWrites s e k actual) :
+    (h : apply cfg be s (.exec e) = some s') {empty : Digest} {k : Key} {recipient amount : Nat}
+    (payment : Pays k e.tx recipient amount) (bound : amount < 2 ^ 64)
+    {actual : List UInt8} (run : TransferRuns empty s e k actual) :
     let r := limbs 4 recipient
-    (∃ old new, get (recipientKey r) s.accounts = some old ∧ get (recipientKey r) s'.accounts = some new ∧
-      net new.holds native = net old.holds native + (amount : Int)) ∨
+    net (heldBy (get (recipientKey r) s'.accounts)) native = net (heldBy (get (recipientKey r) s.accounts)) native + (amount : Int) ∨
     (∃ payer life : List (BitVec 64), payer.length = 4 ∧ life.length = 4 ∧
       let msg := payMessage payer (addressWords k) r life amount
       actual ≠ msg ∧ e.tx = txDigest actual ∧ e.tx = txDigest msg) := by
@@ -842,41 +902,112 @@ theorem transfer_credit_or_collision {P : Type} {be : Backend P} {cfg : Config} 
   by_cases same : actual = payMessage payer (addressWords k) (limbs 4 recipient) life amount
   · subst actual
     exact .inl (transfer_credit h hp rfl hl bound run)
-  · obtain ⟨_, _, _, _, _, _, _, _, _, _, digest, _⟩ := run
+  · obtain ⟨_, _, _, _, _, _, _, _, digest, _⟩ := run
     exact .inr ⟨payer, life, hp, hl, same, digest, tx⟩
 
-/-- Keeping the message and all its digests but dropping the writes cannot certify a transfer. -/
-#tooth tooth_transfer_without_writes :
-    ∀ (P : Type) (s : L2State) (e : Exec P) (k : Key) (msg : List UInt8),
-    ¬ TransferWrites s { e with writes := [] } k msg := by
-  rintro P s e k msg ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, m, _⟩
-  exact List.not_mem_nil m
+/-! ### A verifier that replays -/
 
-set_option exponentiation.threshold 512 in
-open PanZk.Zkvm.SolanaSquared.Example in
-/-- The transfer premise is inhabited on an executed debit. The pool pays twenty to
-the wallet and the payer separately pays the fee. Erasing the writes keeps the digest. -/
-#tooth tooth_transfer_executes :
-    let msg := payMessage (addressWords payer) (addressWords pool) (addressWords wallet) (limbs 4 0) 20
-    let e : Exec Unit := ⟨txDigest msg, [(payer, .svm 995 none 0#400), (wallet, .svm 70 (some (usd, 0)) 0#400)],
-      .builtin (), [⟨pool, 1#400, [⟨native, -20#64⟩], (), 0⟩], [], 5⟩
-    let c := { cfg with names := fun _ => some [payer, pool, wallet] }
-    let read := fun (_ : Unit) => (⟨payer, pool, wallet, 0#256, 20#64⟩ : GateTransfer)
-    (transferBackend be read).builtin (SolanaSquared.statementOf start e) () = true ∧
-      (transferBackend be read).builtin (SolanaSquared.statementOf start
-        { e with writes := [(payer, .svm 995 none 0#400), (wallet, .svm 69 (some (usd, 0)) 0#400)] }) () = false ∧
-    TransferWrites start e pool msg ∧ ¬ TransferWrites start { e with writes := [] } pool msg ∧
-      (apply c be start (.exec e)).map (fun s =>
-        ((get pool s.accounts).map fun a => net a.holds native,
-         (get wallet s.accounts).map fun a => net a.holds native)) = some (some 280, some 70) := by
-  intro msg e c read
-  have ok : (transferBackend be read).builtin (SolanaSquared.statementOf start e) () = true := by
-    simp only [transferBackend, GateTransfer.check, Bool.and_eq_true, decide_eq_true_eq]
-    exact ⟨rfl, rfl, by dsimp only [e, msg, read]; kernel_decide⟩
-  refine ⟨ok, ?_, TransferWrites.of_builtin (be := be) (read := read) (s := start) (e := e) ok,
-    tooth_transfer_without_writes _ _ _ _ _, rfl⟩
-  simp only [transferBackend, GateTransfer.check, Bool.and_eq_false_iff]
-  exact .inr (.inr (by dsimp only [e, msg, read]; kernel_decide))
+/-- A payment, opened. -/
+structure GatePayment where
+  payer : Key
+  gate : Key
+  payee : Key
+  lifetime : BitVec 256
+  amount : BitVec 64
+
+def GatePayment.message (t : GatePayment) : List UInt8 :=
+  payMessage (addressWords t.payer) (addressWords t.gate) (addressWords t.payee) (limbs 4 t.lifetime.toNat) t.amount.toNat
+
+/-- The verifier that takes payments of gates and nothing else for writes, and replays each. -/
+def payBackend (be : Backend Unit) (empty : Digest) : Backend GatePayment where
+  builtin st t := decide (recipientKey (addressWords t.gate) = t.gate ∧ st.tx = txDigest t.message) && replayed empty t.gate (addressWords t.payee) t.amount.toNat st
+  bytecode _ _ := false
+  leg vk st _ := be.leg vk st ()
+  handover vk tx k n next _ := be.handover vk tx k n next ()
+  floor f vk _ := be.floor f vk ()
+
+theorem payBackend_builtin {be : Backend Unit} {empty : Digest} {st : SolanaSquared.SvmStatement} {t : GatePayment}
+    (canon : recipientKey (addressWords t.gate) = t.gate) (tx : st.tx = txDigest t.message) :
+    (payBackend be empty).builtin st t = replayed empty t.gate (addressWords t.payee) t.amount.toNat st := by
+  show (decide (_ ∧ _) && _) = _
+  rw [decide_eq_true ⟨canon, tx⟩, Bool.true_and]
+
+/-- There are such verifiers. -/
+theorem payBackend_replays (be : Backend Unit) (empty : Digest) : Replays (payBackend be empty) empty GatePayment.message := by
+  have accepted : ∀ {st t}, Accepted (payBackend be empty) st t → (recipientKey (addressWords t.gate) = t.gate ∧ st.tx = txDigest t.message) ∧
+      replayed empty t.gate (addressWords t.payee) t.amount.toNat st = true := by
+    rintro st t (ok | ok)
+    · simp only [payBackend, Bool.and_eq_true, decide_eq_true_eq] at ok; exact ok
+    · cases ok
+  refine ⟨fun a => (accepted a).1.2, ?_, fun _ _ => rfl⟩
+  intro st t payer r life k amount a is hp hr hl address _ _
+  obtain ⟨⟨canon, _⟩, ran⟩ := accepted a
+  obtain ⟨gate, rfl, n⟩ := payMessage_inj (addressWords_length _) hp (addressWords_length _) (addressWords_length _) (addressWords_length _) hr rfl hl is
+  have gate : t.gate = k := by rw [← canon, gate, address]
+  have n : t.amount = amount := by simpa only [BitVec.ofNat_toNat, BitVec.setWidth_eq] using n
+  rw [← gate, ← n]; exact ran
+
+/-- Keeping the message and its digest but neither writing nor moving anything is no run of it. -/
+#tooth tooth_transfer_without_writes :
+    ∀ (P : Type) (empty : Digest) (s : L2State) (e : Exec P) (k : Key) (msg : List UInt8),
+    ¬ TransferRuns empty s { e with writes := [], legs := [] } k msg := by
+  rintro P empty s e k msg ⟨_, _, _, _, _, _, _, _, _, ⟨_, _, _, _, m⟩ | ⟨m, _⟩⟩ <;> exact List.not_mem_nil m
+
+section NewAddress
+set_option exponentiation.threshold 512
+open PanZk.Zkvm.SolanaSquared.Example
+
+/-- The pool pays twenty to an address with no account. -/
+private def toNew : GatePayment := ⟨payer, pool, 77#400, 0#256, 20#64⟩
+
+/-- The action of it that writes `n` at `k`. The payer pays the fee. -/
+private def pays (tx : Digest) (k : Key) (n : Nat) : Exec GatePayment :=
+  ⟨tx, [(payer, .svm 995 none 0#400), (k, .svm n none 0#400)], .builtin toNew, [⟨pool, 1#400, [⟨native, -20#64⟩], toNew, 0⟩], [], 5⟩
+
+private def naming : Config := { SolanaSquared.Example.cfg with names := fun _ => some [payer, pool, 77#400] }
+
+private theorem pays_replayed (tx : Digest) : ([(77#400, 20), (77#400, 19), (78#400, 20)] : List (Key × Nat)).map
+    (fun x => replayed 0#400 pool (addressWords 77#400) 20 (SolanaSquared.statementOf start (pays tx x.1 x.2))) = [true, false, false] := by rfl
+
+private theorem pays_runs (tx : Digest) : (apply naming { payBackend SolanaSquared.Example.be 0#400 with builtin := fun _ _ => true } start (.exec (pays tx 77#400 20))).map
+    (fun s => (get 77#400 s.accounts, (get pool s.accounts).map fun a => net a.holds native)) = some (some (.svm 20 none 0#400), some 280) := by rfl
+
+private theorem pays_checked {tx : Digest} (is : tx = txDigest toNew.message) (k : Key) (n : Nat) :
+    (payBackend SolanaSquared.Example.be 0#400).builtin (SolanaSquared.statementOf start (pays tx k n)) toNew =
+      replayed 0#400 pool (addressWords 77#400) 20 (SolanaSquared.statementOf start (pays tx k n)) :=
+  payBackend_builtin (t := toNew) (show recipientKey (addressWords pool) = pool by kernel_decide) is
+
+private theorem pays_new {tx : Digest} (is : tx = txDigest toNew.message) :
+    (apply naming (payBackend SolanaSquared.Example.be 0#400) start (.exec (pays tx 77#400 20))).map
+        (fun s => (get 77#400 s.accounts, (get pool s.accounts).map fun a => net a.holds native)) = some (some (.svm 20 none 0#400), some 280) ∧
+      (payBackend SolanaSquared.Example.be 0#400).builtin (SolanaSquared.statementOf start (pays tx 77#400 19)) toNew = false ∧
+      (payBackend SolanaSquared.Example.be 0#400).builtin (SolanaSquared.statementOf start (pays tx 78#400 20)) toNew = false := by
+  have each := pays_replayed tx
+  simp only [List.map_cons, List.map_nil, List.cons.injEq, and_true] at each
+  refine ⟨?_, (pays_checked is _ _).trans each.2.1, (pays_checked is _ _).trans each.2.2⟩
+  have good := (pays_checked is 77#400 20).trans each.1
+  refine Eq.trans (congrArg _ ?_) (pays_runs tx)
+  show SolanaSquared.exec _ _ _ _ = SolanaSquared.exec _ _ _ _
+  unfold SolanaSquared.exec SolanaSquared.clear
+  have ev : SolanaSquared.evidenceOk (payBackend SolanaSquared.Example.be 0#400) (SolanaSquared.statementOf start (pays tx 77#400 20)) (pays tx 77#400 20).evidence = true := good
+  have ev' : SolanaSquared.evidenceOk { payBackend SolanaSquared.Example.be 0#400 with builtin := fun _ _ => true } (SolanaSquared.statementOf start (pays tx 77#400 20))
+      (pays tx 77#400 20).evidence = true := rfl
+  rw [ev, ev']
+  simp only [InferenceActionGate.legAllCfg_congr (be := payBackend SolanaSquared.Example.be 0#400) (be' := { payBackend SolanaSquared.Example.be 0#400 with builtin := fun _ _ => true }) rfl]
+
+/-- The verifier takes the payment to an address with no account, and the kernel makes the account with the twenty. The verifier
+does not take nineteen written there, nor the twenty written to somebody else. -/
+#tooth tooth_transfer_to_a_new_address :
+    ∀ tx : Digest, tx = txDigest toNew.message →
+    let v := payBackend SolanaSquared.Example.be 0#400
+    get 77#400 start.accounts = none ∧
+    (apply naming v start (.exec (pays tx 77#400 20))).map (fun s => (get 77#400 s.accounts, (get pool s.accounts).map fun a => net a.holds native)) =
+      some (some (.svm 20 none 0#400), some 280) ∧
+    v.builtin (SolanaSquared.statementOf start (pays tx 77#400 19)) toNew = false ∧
+    v.builtin (SolanaSquared.statementOf start (pays tx 78#400 20)) toNew = false :=
+  fun _ is => ⟨rfl, pays_new is⟩
+
+end NewAddress
 
 /-- **A gate debit identifies its accepted leg and the exact transfer message.**
 For a pending withdrawal the verdict was clean and in time. For every transfer execution
@@ -895,13 +1026,13 @@ theorem gate_release {P : Type} {be : Backend P} {S : Setup} {cfg : Config} {s s
       (gs.action id).released = 0 ∧ (gt.action id).released = 1 ∧
       Shape st (gs.action id).amount ∧ Satisfied S st (gs.action id).amount ∧
       Pays k e.tx (gs.action id).recipient (gs.action id).amount ∧
-      (∀ actual, TransferWrites s e k actual →
+      (∀ actual, TransferRuns cfg.empty s e k actual →
         let r := limbs 4 (gs.action id).recipient
         (∀ payer life : List (BitVec 64), payer.length = 4 → life.length = 4 →
           let msg := payMessage payer (addressWords k) r life (gs.action id).amount
           e.tx = txDigest msg → actual = msg) →
-        ∃ old new, get (recipientKey r) s.accounts = some old ∧ get (recipientKey r) s'.accounts = some new ∧
-          net new.holds native = net old.holds native + ((gs.action id).amount : Int)) ∧
+        net (heldBy (get (recipientKey r) s'.accounts)) native =
+          net (heldBy (get (recipientKey r) s.accounts)) native + ((gs.action id).amount : Int)) ∧
       ((gs.action id).status = 1 → s.slot ≤ (gs.action id).deadline ∧ ∃ x : Withdrawal, (gs.action id).input = inputOf x ∧ verdict S.model x = 1) ∧
       ((gs.action id).status ≠ 1 → (gs.action id).unlockAt ≠ 0 ∧ (gs.action id).unlockAt ≤ s.slot) := by
   obtain ⟨e, he, sts, st, gs, gt, id, debit, c0, c1, step, hd, r0, r1, pays, pend, rest⟩ :=
@@ -914,7 +1045,7 @@ theorem gate_release {P : Type} {be : Backend P} {S : Setup} {cfg : Config} {s s
   refine ⟨e, he, sts, st, gs, gt, id, debit, c0, c1, step, hd, r0, r1, shape, sat, pays, ?_, fun hp => ?_, rest⟩
   · intro actual run r binds
     have exec : apply cfg be s (.exec e) = some s' := by rw [← he]; exact h
-    rcases transfer_credit_or_collision exec pays shape.paid_lt run with credit | ⟨payer, life, hp, hl, ne, -, tx⟩
+    rcases transfer_credit_or_collision exec pays (Nat.lt_trans shape.paid_lt (by decide)) run with credit | ⟨payer, life, hp, hl, ne, -, tx⟩
     · exact credit
     · exact (ne (binds payer life hp hl tx)).elim
   · obtain ⟨cls, ground, -, -, intime⟩ := pend hp
@@ -922,6 +1053,31 @@ theorem gate_release {P : Type} {be : Backend P} {S : Setup} {cfg : Config} {s s
     cases ground with
     | proof ev => obtain ⟨-, -, x, hx, -, -, hv⟩ := ev; exact ⟨x, hx, hv.symm⟩
     | bond m _ => exact False.elim m
+
+/-- **What leaves a gate arrives.** `gate_release` with a verifier that replays (`Replays`) and the message `m` that came with the action, of which the ledger read the
+accounts it names: the withdrawal's recipient, where no key's account is, has the amount more after the action, whether or not it had an account; or `m`, or the
+message in the evidence, is another message with the digest of the withdrawal's payment. -/
+theorem gate_release_lands {P : Type} {be : Backend P} {S : Setup} {cfg : Config} {message : P → List UInt8} (replays : Replays be cfg.empty message)
+    {s s' : L2State} {act : Action P} (h : apply cfg be s act = some s') {k : Key} (address : recipientKey (addressWords k) = k)
+    {v w : VkAccount} (g : get k s.accounts = some (.vk v)) (g' : get k s'.accounts = some (.vk w)) (hb : GateProofs (be.shown cfg s act) S v.vk)
+    (less : net w.port native < net v.port native) :
+    ∃ e, act = .exec e ∧ ∃ (st : LegStatement) (gs : InferenceGate.View) (id : Nat), (cellGate S).commit gs = st.before ∧ (gs.action id).released = 0 ∧
+      PanZk.Bushel.DeltaVec.net st.deltas native = -((gs.action id).amount : Int) ∧ 0 < (gs.action id).amount ∧
+      let r := limbs 4 (gs.action id).recipient
+      ∀ m, e.tx = txDigest m → recipientKey r ≠ bridgeKey → (∀ u, get (recipientKey r) s.accounts ≠ some (.vk u)) →
+        (∀ payer life, m = payMessage payer (addressWords k) r life (gs.action id).amount → ∃ ks, cfg.names e.tx = some ks ∧ recipientKey r ∈ ks) →
+        net (heldBy (get (recipientKey r) s'.accounts)) native =
+            net (heldBy (get (recipientKey r) s.accounts)) native + ((gs.action id).amount : Int) ∨
+          ∃ payer life : List (BitVec 64), payer.length = 4 ∧ life.length = 4 ∧
+            let paid := payMessage payer (addressWords k) r life (gs.action id).amount
+            e.tx = txDigest paid ∧ ∃ other, (other = m ∨ other = shownMessage message e.evidence) ∧ other ≠ paid ∧ e.tx = txDigest other := by
+  obtain ⟨e, he, sts, st, gs, gt, id, debit, c0, -, -, hd, r0, -, shape, -, pays, -⟩ := gate_release h g g' hb less
+  have pos : 0 < (gs.action id).amount := by
+    have neg := debit.negative
+    have hd' : PanZk.Bushel.DeltaVec.net st.deltas native = -((gs.action id).amount : Int) := hd
+    omega
+  exact ⟨e, he, st, gs, id, c0, r0, hd, pos, fun m came inside ordinary names =>
+    payment_lands replays (by rw [← he]; exact h) address pays pos (Nat.lt_trans shape.paid_lt (by decide)) inside ordinary came names⟩
 
 /-- A configuration reserves distinct transaction names for this account alone. -/
 structure FallbackNames (cfg : Config) (k : Key) (pool : List Digest) : Prop where
@@ -959,7 +1115,7 @@ def gateMessage (chainId : Digest) (k : Key) (nonce : BitVec 64) : List UInt8 :=
 /-- System, the bridge (`SolanaSquared bridge program v1.`), and deployed programs
 are omitted by `ledger_accounts` even with an empty list of called accounts. -/
 def programKeys (deployed : List Key) : List Key :=
-  0#400 :: 0x2e3176206d6172676f7270206567646972622064657261757153616e616c6f53#400 :: deployed
+  0#400 :: bridgeKey :: deployed
 
 private def readLE (bs : List UInt8) : BitVec 64 := limbOfBytes (byteAt bs) 0
 
@@ -1039,6 +1195,26 @@ theorem FallbackNames.of_kernel {chainId : Digest} {deployed : List Key} {k : Ke
     refine gateTable_names (fun x hx => ?_) hm
     obtain ⟨n, -, rfl⟩ := List.mem_map.mp hx
     rw [gateAccounts_message address, ite_eq_right ordinary]
+
+set_option exponentiation.threshold 512 in
+/-- The names table of one gate-only message reserves its digest for the gate, with nothing assumed of the hash. Where a program is
+deployed at that address, the same message reserves nothing. -/
+#tooth tooth_kernel_reserves_names :
+    ∀ (cfg : Config) (chainId : Digest) (n : BitVec 64),
+    let m := gateMessage chainId 1#400 n
+    FallbackNames { cfg with names := gateTable chainId [] [m] } 1#400 [txDigest m] ∧
+      ¬ FallbackNames { cfg with names := gateTable chainId [1#400] [m] } 1#400 [txDigest m] := by
+  intro cfg chainId n m
+  have addr : recipientKey (addressWords 1#400) = 1#400 := by kernel_decide
+  have one : ∀ deployed, gateTable chainId deployed [m] (txDigest m) = some (if 1#400 ∈ programKeys deployed then [] else [1#400]) := fun deployed => by
+    refine Eq.trans ?_ (gateAccounts_message (chainId := chainId) (deployed := deployed) addr n)
+    simp [gateTable, m]
+  refine ⟨⟨by simp, fun tx mem => ?_⟩, fun bad => ?_⟩
+  · obtain rfl := List.mem_singleton.mp mem
+    exact (one []).trans (by rw [ite_eq_right (by decide)])
+  · have := (one [1#400]).symm.trans (bad.names _ List.mem_cons_self)
+    rw [ite_eq_left (by decide)] at this
+    cases this
 
 set_option exponentiation.threshold 512 in
 /-- Deploying the same address as a program removes it from the names table,
@@ -1159,10 +1335,10 @@ theorem kernel_fallback {P : Type} {be : Backend P} {S : Setup} (cfg : Config)
   · exact .inr collision
 
 #assert_std_axioms readLE_word readNonce_message readKey_message gateAccounts_message gateTable_names
-  FallbackNames.of_kernel tooth_fallback_program_key tooth_fallback_wrong_instance kernel_fallback
+  FallbackNames.of_kernel tooth_kernel_reserves_names tooth_fallback_program_key tooth_fallback_wrong_instance kernel_fallback
 
 #assert_std_axioms fallback_complete substituted_payee gate_key written_ledger transfer_credit transfer_credit_or_collision
-#assert_std_axioms GateTransfer.pays paid_and_credited TransferWrites.of_builtin TransferWrites.of_execution tooth_transfer_without_writes FallbackNames.of_book
-#assert_std_axioms tooth_transfer_executes gate_release FallbackNames.fresh tooth_duplicate_fallback_name gate_fallback
+#assert_std_axioms creditLamports_holds called_legs TransferRuns.of_replayed unwritten_vk leg_was_vk payment_lands payBackend_builtin payBackend_replays pays_new gate_release_lands tooth_transfer_without_writes FallbackNames.of_book
+#assert_std_axioms tooth_transfer_to_a_new_address gate_release FallbackNames.fresh tooth_duplicate_fallback_name gate_fallback
 
 end PanZk.Zkvm.InferenceGateComplete
