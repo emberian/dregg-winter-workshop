@@ -30,8 +30,8 @@ impl L1 {
         key
     }
 
-    fn leave(&mut self, place: u32, to: Address, data: &[u8], check: Pubkey) -> TransactionResult {
-        let went = Pubkey::find_program_address(&[l1::WENT_SEED, self.vault.as_ref(), &place.to_le_bytes()], &PROGRAM).0;
+    fn leave(&mut self, key: &Address, to: Address, data: &[u8], check: Pubkey) -> TransactionResult {
+        let went = Pubkey::find_program_address(&[l1::WENT_SEED, self.vault.as_ref(), key], &PROGRAM).0;
         let accounts = vec![
             AccountMeta::new(self.payer.pubkey(), true), rw(self.vault), rw(went), rw(Pubkey::new_from_array(to)), ro(Pubkey::default()), ro(check),
         ];
@@ -62,7 +62,7 @@ fn a_books_account_leaves_a_frozen_vault_by_its_proofs() {
     let settled = l.vault_u64(l1::V_SETTLED);
 
     let at = settled + LEASE_SLOTS + WIND_SLOTS + 1;
-    let (place, path) = (key[0] as u32, last.escape(&key, PROVED).unwrap());
+    let (at_, path) = (dsig_solana_wire::ledger_run::bytes(&key), last.escape(&key, PROVED).unwrap());
     let vault = l.vault.to_bytes();
     let data = |after: &Root, n: u64, at: u64| [&path[..], claimed::bytes(after), &n.to_le_bytes(), &at.to_le_bytes()].concat();
     let leg = |to: &Address, before: &Root, after: &Root, n: u64, nonce: u64| exit_leg(&vault, &key, &vk, to, before, after, n, nonce, last.slot + (at - settled));
@@ -71,42 +71,42 @@ fn a_books_account_leaves_a_frozen_vault_by_its_proofs() {
 
     // Not before the freeze.
     l.warp(LEASE_SLOTS + WIND_SLOTS + 1);
-    assert!(bad_state(l.leave(place, bob, &data(&s1, 0, at), first), &[14]));
+    assert!(bad_state(l.leave(&at_, bob, &data(&s1, 0, at), first), &[14]));
     l.wind_out().unwrap();
     // One leg changes the state alone, and is not shown twice.
-    l.leave(place, bob, &data(&s1, 0, at), first).unwrap();
-    refuses(l.leave(place, bob, &data(&s1, 0, at), first), Unshown::Signature, &[768]);
+    l.leave(&at_, bob, &data(&s1, 0, at), first).unwrap();
+    refuses(l.leave(&at_, bob, &data(&s1, 0, at), first), Unshown::Signature, &[768]);
     // The next one pays, to whom it names and as much as it says, by a check that is finished, of this book, in an account of the program.
     let proof = leg(&bob, &s1, &s2, 2_000_000, 1);
     let second = l.put_check(&BOOK, DONE, &proof);
     let good = data(&s2, 2_000_000, at);
     let (unfinished, other) = (l.put_check(&BOOK, CHECKING, &proof), l.put_check(&[0xB1; 32], DONE, &proof));
-    refuses(l.leave(place, thief, &good, second), Unshown::Signature, &[768]);
-    refuses(l.leave(place, bob, &data(&s2, 2_000_001, at), second), Unshown::Signature, &[768]);
-    refuses(l.leave(place, bob, &good, unfinished), Unshown::Signature, &[763]);
-    refuses(l.leave(place, bob, &good, other), Unshown::Signature, &[769]);
+    refuses(l.leave(&at_, thief, &good, second), Unshown::Signature, &[768]);
+    refuses(l.leave(&at_, bob, &data(&s2, 2_000_001, at), second), Unshown::Signature, &[768]);
+    refuses(l.leave(&at_, bob, &good, unfinished), Unshown::Signature, &[763]);
+    refuses(l.leave(&at_, bob, &good, other), Unshown::Signature, &[769]);
     let forged = Pubkey::new_unique();
     let copy = SvmAccount { owner: Pubkey::default(), ..l.svm.get_account(&second).unwrap() };
     l.svm.set_account(forged, copy).unwrap();
-    assert!(refused_with(&error_of(l.leave(place, bob, &good, forged)), "InvalidInstructionData", &[760]));
+    assert!(refused_with(&error_of(l.leave(&at_, bob, &good, forged)), "InvalidInstructionData", &[760]));
     // Nor is a book's account anybody's to take whole.
     let whole = last.escape(&key, wind_out::SELF).unwrap();
-    refuses(l.escape(place, bob, &whole, None, None), Unshown::Rule, &[607]);
+    refuses(l.escape(&at_, bob, &whole, None, None), Unshown::Rule, &[607]);
     let had = (l.svm.get_balance(&Pubkey::new_from_array(bob)).unwrap_or(0), l.svm.get_balance(&l.vault).unwrap());
-    l.leave(place, bob, &good, second).unwrap();
+    l.leave(&at_, bob, &good, second).unwrap();
     // More than is left does not leave; what is left does.
     let much = l.put_check(&BOOK, DONE, &leg(&bob, &s2, &s3, 3_000_001, 2));
-    refuses(l.leave(place, bob, &data(&s3, 3_000_001, at), much), Unshown::Amount, &[766]);
+    refuses(l.leave(&at_, bob, &data(&s3, 3_000_001, at), much), Unshown::Amount, &[766]);
     let third = l.put_check(&BOOK, DONE, &leg(&bob, &s2, &s3, 3_000_000, 2));
     l.warp(PROOF_AGE);
-    let r = l.leave(place, bob, &data(&s3, 3_000_000, at), third).unwrap();
+    let r = l.leave(&at_, bob, &data(&s3, 3_000_000, at), third).unwrap();
     println!("one proved leg out of a frozen vault: {} CU", r.compute_units_consumed);
     assert_eq!(l.svm.get_balance(&Pubkey::new_from_array(bob)).unwrap(), had.0 + HELD);
     assert_eq!(l.svm.get_balance(&l.vault).unwrap(), had.1 - HELD);
     // A proof that is too old is none.
     let old = l.put_check(&BOOK, DONE, &leg(&bob, &s3, &s0, 0, 3));
     l.warp(1);
-    refuses(l.leave(place, bob, &data(&s0, 0, at), old), Unshown::State, &[764]);
+    refuses(l.leave(&at_, bob, &data(&s0, 0, at), old), Unshown::State, &[764]);
 }
 
 /// A leg under a book's key in the live ledger is a claim that L1 establishes by a finished check of its proof (Lean `Call.provenLeg`), and by nothing less.

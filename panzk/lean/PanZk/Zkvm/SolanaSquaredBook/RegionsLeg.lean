@@ -59,7 +59,7 @@ theorem leg_paid (hs : IsComp H Q sponge) (budget : Option Nat) :
   bfrag chainM_bwp hs _ (by dlt) (by dall) with head h23
   bfrag chainM_bwp hs _ (by dlt) (by dall) with old h24
   bfrag chainM_bwp hs _ (by dlt) (by dall) with new h25
-  bfrag putM_bwp (by wlt) (by dlt) (by dlt) (by dlt) (by dlt) with acc h26
+  bfrag putM_bwp hs (by wlt) (by dlt) (by dlt) (by dlt) (by dlt) with acc h26
   bfrag chainM_bwp hs _ (by dlt) (by dall) with call h27
   bfrag chainM_bwp hs _ (by dlt) (by dall) with l h28
   bstep seven h29

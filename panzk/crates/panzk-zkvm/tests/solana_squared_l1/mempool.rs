@@ -379,7 +379,7 @@ fn solana_alone_gives_the_state_and_brings_an_account_home() {
     let key = root_of(&at(&ben));
     let has = third.account(&at(&ben)).unwrap().lamports;
     let was = n.l.svm.get_balance(&ben.pubkey()).unwrap();
-    n.l.escape(key[0] as u32, at(&ben), &third.ledger.escape(&key, wind_out::SELF).unwrap(), None, None).unwrap();
+    n.l.escape(&dsig_solana_wire::ledger_run::bytes(&key), at(&ben), &third.ledger.escape(&key, wind_out::SELF).unwrap(), None, None).unwrap();
     assert_eq!(n.l.svm.get_balance(&ben.pubkey()), Some(was + has));
     assert_eq!(has, 2_000_000 - 700_000 - 5_000);
 }

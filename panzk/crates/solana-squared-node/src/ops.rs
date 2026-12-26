@@ -1077,12 +1077,12 @@ fn escape(
         None if recipient == at => (opening("self")?, None, None),
         None => return Err("only the account's holder sends it elsewhere: name --recovery-code, --signer-key or --one-time-key".into()),
     };
-    let place = key[0] as u32;
+    let key = at;
     let units = l1.execute_action(&if let Some(of) = unmade {
         escape_data.extend(of.bytes());
-        L1Action::EscapeUnmade { place, recipient, escape_data, ed25519_consent, onetime_consent_run }
+        L1Action::EscapeUnmade { key, recipient, escape_data, ed25519_consent, onetime_consent_run }
     } else {
-        L1Action::EscapeAccount { place, recipient, escape_data, ed25519_consent, onetime_consent_run }
+        L1Action::EscapeAccount { key, recipient, escape_data, ed25519_consent, onetime_consent_run }
     })?;
     println!("{lamports} lamports of {address} went to {} ({units} units)", Pubkey::new_from_array(recipient));
     Ok(())
@@ -1124,7 +1124,7 @@ fn escape_notes(by: &Payer, to: Pubkey, code: &Path, from: Option<String>) -> Re
         let salt = crate::cli::fresh_secret()?[..24].try_into().expect("24 bytes");
         let leaving = s.leave(o, &to_, n, salt, crate::cli::fresh_secret()?)?;
         let unspent = s.shown_unspent(&leaving.nullifiers)?;
-        let units = l1.pay_note(&m, &NoteOut { leaving: &leaving, verifier, key: &key, record: &record, place: pool.notes[0] as u32, unspent: &unspent })?;
+        let units = l1.pay_note(&m, &NoteOut { leaving: &leaving, verifier, key: &key, record: &record, account: &dsig_solana_wire::ledger_run::bytes(&pool.notes), unspent: &unspent })?;
         Ok(format!("a note of {n} lamports went to {to} ({units} units)"))
     })
 }

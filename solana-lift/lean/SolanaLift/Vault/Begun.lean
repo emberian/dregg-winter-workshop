@@ -132,10 +132,10 @@ theorem one_b1 (F : Flat m) {p : Nat} (r : Readable m (.ofNat p) 1) (h : bytesAt
 
 /-- **A vault is opened by one transaction** of whoever signs it and has what the account costs: one more step of the program's life. Afterwards the vault is a port on its first day, which is the slot of that transaction, with the
 lease and the slots past it that the instruction names, and no batch. Asked of the address are that nobody has an account there, whatever lamports somebody sent to it, and that it is no record's of a vault. -/
-theorem anyone_opens {out : Assembled} (b : build = .ok out) (names : Names S₀ I Vs) {Nt : Native Unit} {rs : List Past_} {clock now : Nat} (life : Life S₀ K Q I Vs out rs clock W)
+theorem anyone_opens {out : Assembled} (b : build = .ok out) (names : Names S₀ Q I Vs) {Nt : Native Unit} {rs : List Past_} {clock now : Nat} (life : Life S₀ K Q I Vs out rs clock W)
     (st : Stands S₀ (WasTold K) K Q Nt I Vs rs.length clock W) (on : clock ≤ now) (host : Host S₀ S K I h now) (Sv : Serves S) (Py : Pays S I) {rate years : UInt64} (Rn : Rents S rate years) (cheap : (perByte rate years).toNat < 2 ^ 40)
-    {who V bond : Dg} (vs : Vs V) (lone : ∀ U, Vs U → ∀ (t : Kind) (n : Nat), ¬ At S₀ I U t n V) (len : data.length = openLen) (op : data[0]? = some (.ofNat Life.opOpen)) (terms : termsFit data = true)
-    (at_ : Derived S₀ I [tagB "SSQVAULT", dgB who, (data.drop iNamespace).take 32] V) (four : who ≠ V ∧ who ≠ bond ∧ who ≠ Dg.zero ∧ V ≠ bond ∧ V ≠ Dg.zero ∧ bond ≠ Dg.zero) (apart : Nowhere S₀ I Vs who) (sys : Nowhere S₀ I Vs Dg.zero)
+    {who V bond : Dg} (vs : Vs V) (lone : ∀ U, Vs U → ∀ (t : Kind) (n : Nat), ¬ At S₀ Q I U t n V) (len : data.length = openLen) (op : data[0]? = some (.ofNat Life.opOpen)) (terms : termsFit data = true)
+    (at_ : Derived S₀ I [tagB "SSQVAULT", dgB who, (data.drop iNamespace).take 32] V) (four : who ≠ V ∧ who ≠ bond ∧ who ≠ Dg.zero ∧ V ≠ bond ∧ V ≠ Dg.zero ∧ bond ≠ Dg.zero) (apart : Nowhere S₀ Q I Vs who) (sys : Nowhere S₀ Q I Vs Dg.zero)
     (payer : (W who).nobodys ∧ (W who).hw aLen = some 0) (free : (W V).nobodys ∧ (W V).hw aLen = some 0) (bonds : Bonds (W bond) V data) {x : UInt64} (hx : (W who).hw aLamports = some x) (has : (vaultCost (perByte rate years)).toNat ≤ x.toNat)
     (full : ∀ x, x = who ∨ x = V ∨ x = bond ∨ x = Dg.zero → Full (W x)) (few : ∀ x, x = who ∨ x = V → ∀ z, (W x).hw aLamports = some z → z.toNat < 2 ^ 62)
     (heard : Heard S Q (inputOf W I (openSlots who V bond) data)) {vm : VmState} (En : Entry vm) (hm : vm.mem = inputOf W I (openSlots who V bond) data) {k : Nat} (pays : Affords out.prog h k vm) :
@@ -241,7 +241,7 @@ theorem anyone_opens {out : Assembled} (b : build = .ok out) (names : Names S₀
   have hl : (openSlots who V bond).length = 4 := rfl
   -- No new account but the vault's is there, and that is at no address of a record.
   have made : ∀ {m u : GuestMem}, Begins W I (openSlots who V bond) data m → Whole m (dataOf W (openSlots who V bond)) data.length → Walks S (inputOf W I (openSlots who V bond) data) m → Leaves_ S m u → ∀ i, i < (openSlots who V bond).length →
-      (Acc.mk m (headOf W (openSlots who V bond) i)).nobodys → (Acc.mk u (headOf W (openSlots who V bond) i)).own I → ∀ U, Vs U → ∀ {t : Kind} {n : Nat}, At S₀ I U t n (keyOf_ m (headOf W (openSlots who V bond)) i) →
+      (Acc.mk m (headOf W (openSlots who V bond) i)).nobodys → (Acc.mk u (headOf W (openSlots who V bond) i)).own I → ∀ U, Vs U → ∀ {t : Kind} {n : Nat}, At S₀ Q I U t n (keyOf_ m (headOf W (openSlots who V bond)) i) →
         (Acc.mk u (headOf W (openSlots who V bond) i)).w 0 = some (Kit.word t.tag) := fun {m u} B _ _ _ i hi no _ U hU t n a => by
     exfalso
     obtain ⟨j, x, s, w, h1, h2, h3, sh, fu⟩ := began_shows N d B hi
@@ -284,7 +284,7 @@ theorem anyone_opens {out : Assembled} (b : build = .ok out) (names : Names S₀
   have dv := host.derives
   have key : ∀ {i}, headOf W (openSlots who V bond) i = headOf W (openSlots who V bond) 1 → keyOf_ m (headOf W (openSlots who V bond)) i = V := fun e => by unfold keyOf_ at k1 ⊢; rw [e]; exact k1
   have was : ¬ IsVault (W V) I := fun v => free.1.not_own nz v.own
-  have foot : ∀ i, i < (openSlots who V bond).length → Did S (WasTold K) I V (keyOf_ m (headOf W (openSlots who V bond)) i) ⟨m, headOf W (openSlots who V bond) i⟩ ⟨u.mem, headOf W (openSlots who V bond) i⟩ := fun i hi => by
+  have foot : ∀ i, i < (openSlots who V bond).length → Did S Q (WasTold K) I V (keyOf_ m (headOf W (openSlots who V bond)) i) ⟨m, headOf W (openSlots who V bond) i⟩ ⟨u.mem, headOf W (openSlots who V bond) i⟩ := fun i hi => by
     rcases rest_ i hi with e | ⟨a, b⟩
     · rw [key e, e]; exact .made vaultTag_ no iv.own iv.tag AtName.vault_ others_apart.1 (unkind (by simp [otherNames]))
     · exact .left a b
@@ -312,7 +312,7 @@ theorem anyone_opens {out : Assembled} (b : build = .ok out) (names : Names S₀
   have books : BooksOf S₀ K Q I (afterOf W (openSlots who V bond) u.mem) V (fresh_ root start lease wind window gap) [] rent more := by
     refine ⟨by rw [we]; exact held, by rw [we]; exact seat, fun k => ?_, ⟨(fun _ h => by cases h), fun _ h => by cases h⟩, rich⟩
     -- Nobody has an account at its addresses yet.
-    have none_ : ∀ {t : Kind} {n : Nat}, At S₀ I V t n k → (afterOf W (openSlots who V bond) u.mem k).nobodys := fun {t n} a => by
+    have none_ : ∀ {t : Kind} {n : Nat}, At S₀ Q I V t n k → (afterOf W (openSlots who V bond) u.mem k).nobodys := fun {t n} a => by
       have old := st.free _ vs was t n k a
       by_cases h : ∃ i, i < (openSlots who V bond).length ∧ k = keyOf_ m (headOf W (openSlots who V bond)) i
       · obtain ⟨i, hi, rfl⟩ := h
@@ -325,7 +325,7 @@ theorem anyone_opens {out : Assembled} (b : build = .ok out) (names : Names S₀
     cases t with
     | entry => exact fun h => absurd h (Nat.not_lt_zero _)
     | batch => exact fun _ h => by cases h
-    | places => exact fun j _ q => by have := q.1; simp [placed, fresh_] at this
+    | places => exact fun q => by have := q.1; simp [placed, fresh_] at this
     | went => exact fun _ => ⟨rfl, fun _ => rfl⟩
   have still : Stands S₀ (WasTold K) K Q Nt I Vs (rs.length + 1) now' (afterOf W (openSlots who V bond) u.mem) := by
     refine st.next on tn.sound begun (· = V) (fun U hU ne k => tn.spares B lv nz st.sound hU (fun i hi => ⟨S, _, foot i hi, fun u a => ⟨fun t n e => ?_, fun e => ?_⟩⟩) k) (fun U e => ?_)
@@ -395,11 +395,11 @@ theorem sends_only {Nt : Native Unit} {V : Dg} {now : Nat} {P P' : Port} {ps : L
 set_option maxHeartbeats 800000 in
 /-- **An entry is sent by one transaction** of whoever signs it and has the lamports and what the entry's record costs: one more step of the program's life, after which the port has the entry, with who has it back. Whatever
 lamports somebody sent to the record's address before do not stop it. -/
-theorem anyone_deposits {out : Assembled} (b : build = .ok out) (names : Names S₀ I Vs) {Nt : Native Unit} {rs : List Past_} {clock now : Nat} (life : Life S₀ K Q I Vs out rs clock W)
+theorem anyone_deposits {out : Assembled} (b : build = .ok out) (names : Names S₀ Q I Vs) {Nt : Native Unit} {rs : List Past_} {clock now : Nat} (life : Life S₀ K Q I Vs out rs clock W)
     (st : Stands S₀ (WasTold K) K Q Nt I Vs rs.length clock W) (hn : rs.length < 2 ^ 36) (ht : now < 2 ^ 62) (on : clock ≤ now) (host : Host S₀ S K I h now) (Sv : Serves S) (Py : Pays S I) {rate years : UInt64} (Rn : Rents S rate years)
     (cheap : (perByte rate years).toNat < 2 ^ 40) {V : Dg} (iv : IsVault (W V) I) {P : Port} {Bs : List (List Exit)} {rent more slot : Nat} (le : slot ≤ clock) (since : Since turbo Q Nt V slot (Settle.patient P more))
     (early : Early rs.length clock P) (bk : BooksOf S₀ K Q I W V P Bs rent more) (live : P.v.frozen = false) {who E to back : Dg} {n : UInt64} (some_ : n ≠ 0) (sum : amt P.v.deposits + n.toNat < 2 ^ 64)
-    (at_ : At S₀ I V .entry P.v.deposits.length E) (free : (W E).nobodys ∧ (W E).hw aLen = some 0) (apart : Nowhere S₀ I Vs who) (sys : Nowhere S₀ I Vs Dg.zero) (three : who ≠ Dg.zero)
+    (at_ : At S₀ Q I V .entry P.v.deposits.length E) (free : (W E).nobodys ∧ (W E).hw aLen = some 0) (apart : Nowhere S₀ Q I Vs who) (sys : Nowhere S₀ Q I Vs Dg.zero) (three : who ≠ Dg.zero)
     (payer : (W who).nobodys ∧ (W who).hw aLen = some 0) {x : UInt64} (hx : (W who).hw aLamports = some x) (has : n.toNat + (Life.entryCost (perByte rate years)).toNat ≤ x.toNat)
     (full : ∀ x, x = who ∨ x = V ∨ x = E ∨ x = Dg.zero → Full (W x)) (few : ∀ x, x = who ∨ x = V ∨ x = E → ∀ z, (W x).hw aLamports = some z → z.toNat < 2 ^ 62)
     (heard : Heard S Q (inputOf W I (depositSlots who V E) (depositData n to back))) {vm : VmState} (En : Entry vm) (hm : vm.mem = inputOf W I (depositSlots who V E) (depositData n to back)) {k : Nat} (pays : Affords out.prog h k vm) :
@@ -503,7 +503,7 @@ theorem anyone_deposits {out : Assembled} (b : build = .ok out) (names : Names S
     simp only [wordOf]
     rw [h0, show (memOf m).byte (.ofNat (dataOf W (depositSlots who V E) + 57) + 1) = 0 from h1]; rfl
   have made : ∀ {m u : GuestMem}, Begins W I (depositSlots who V E) (depositData n to back) m → Whole m (dataOf W (depositSlots who V E)) (depositData n to back).length → Walks S (inputOf W I (depositSlots who V E) (depositData n to back)) m → Leaves_ S m u →
-      ∀ i, i < (depositSlots who V E).length → (Acc.mk m (headOf W (depositSlots who V E) i)).nobodys → (Acc.mk u (headOf W (depositSlots who V E) i)).own I → ∀ U, Vs U → ∀ {t : Kind} {n' : Nat}, At S₀ I U t n' (keyOf_ m (headOf W (depositSlots who V E)) i) →
+      ∀ i, i < (depositSlots who V E).length → (Acc.mk m (headOf W (depositSlots who V E) i)).nobodys → (Acc.mk u (headOf W (depositSlots who V E) i)).own I → ∀ U, Vs U → ∀ {t : Kind} {n' : Nat}, At S₀ Q I U t n' (keyOf_ m (headOf W (depositSlots who V E)) i) →
         (Acc.mk u (headOf W (depositSlots who V E) i)).w 0 = some (Kit.word t.tag) := fun {m u} B Wm wk lv i hi no _ U hU t n' a => by
     obtain ⟨j, x, s, w, h1, h2, h3, sh, fu⟩ := began_shows N d B hi
     rw [h3] at a

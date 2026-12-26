@@ -275,7 +275,7 @@ pub fn leaving(b: &mut Both, whom: Address, tag: u64, n: u64) -> (Vec<AccountMet
     let key = dg(whom.as_ref());
     let (state, opening) = crossing::state_of(1, &[[key, [2; 4], [tag, n, 0, 0], ZERO, ZERO, ZERO]]);
     b.vault_put(V_STATE, &state);
-    let paid = at(&[ESCAPE_SEED, b.vault.as_ref(), &(key[0] as u32 >> ESCAPE_BITS).to_le_bytes()]);
+    let paid = at(&[ESCAPE_SEED, b.vault.as_ref(), whom.as_ref()]);
     (vec![by(b.payer.pubkey()), rw(b.vault), rw(paid), rw(whom), ro(SYSTEM)], [&[ESCAPE, 0][..], &opening[0]].concat())
 }
 

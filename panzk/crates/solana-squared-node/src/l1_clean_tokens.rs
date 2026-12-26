@@ -12,8 +12,8 @@ use dsig_solana_wire::claim_run::dg;
 use dsig_solana_wire::ledger_run::Crossing;
 
 const WHO: Address = [0xA1; 32];
-/// Another address, whose place in the ledger's tree is the same.
-const CROWDED: Address = {
+/// Another address that differs only in its last byte.
+const NEIGHBOUR: Address = {
     let mut a = WHO;
     a[31] = 0xB2;
     a
@@ -71,31 +71,34 @@ fn tokens_in_the_queue_go_back_and_the_queue_goes_on() {
     let reserve = |mint: &Address| l.token(mint).unwrap().reserve.to_bytes();
     l.rpc.put(&at(&new), &TOKEN_2022.to_bytes(), holding(&new, &payer, 900)).unwrap();
 
-    // Tokens are at the head of the queue, for an account of the ledger and for an address whose place that account has, and one comes with a message. Lamports are between them,
-    // and the last of those are for the taken place.
+    // Token entries return to their payer. The two lamport deposits credit distinct accounts even though
+    // both recipients have the same first 31 bytes.
     let send = |kind, to, n, payload: &[u8], mint: Option<Address>| l.enqueue(kind, to, n, None, payload, mint.map(|m| (m, at(&m)))).unwrap();
-    send(Kind::Deposit, CROWDED, 2_000, &[], Some(old));
+    send(Kind::Deposit, NEIGHBOUR, 2_000, &[], Some(old));
     send(Kind::Deposit, WHO, 12_000_000, &[], None);
     send(Kind::Deposit, WHO, 900, &[], Some(new));
     send(Kind::Public, WHO, 1, b"a message", Some(old));
-    send(Kind::Deposit, CROWDED, 3_000_000, &[], None);
+    send(Kind::Deposit, NEIGHBOUR, 3_000_000, &[], None);
     assert_eq!((tokens(at(&old)), tokens(at(&new)), tokens(reserve(&old)), tokens(reserve(&new))), (2_999, 0, 2_001, 900));
 
-    // The batch takes in all five, and its header has the lamports that leave alone.
+    // The batch takes in all five. Only the three token entries leave.
     let mut env = Env::new(m, None, &made.keys_dir).unwrap();
     let genesis = DeskState::genesis(&env, m).unwrap();
     let a = next(&mut env, &l, &genesis, 1, |_| ());
-    assert_eq!((a.deposits.len(), a.after.ledger.inbox, a.after.ledger.vault), (5, 5, 12_000_000));
+    assert_eq!((a.deposits.len(), a.after.ledger.inbox, a.after.ledger.vault), (5, 5, 15_000_000));
+    for (who, balance) in [(WHO, 12_000_000), (NEIGHBOUR, 3_000_000)] {
+        let held = a.after.ledger.get(&dg(&who)).unwrap().holds();
+        assert_eq!(panzk_zkvm::solana_squared::net(&held, NATIVE), balance);
+    }
     let back = dg(&payer);
     let gone = [
         Crossing::token_back(back, 2_000, 6, dg(&old)),
         Crossing::token_back(back, 900, 9, dg(&new)),
         Crossing::token_back(back, 1, 6, dg(&old)),
-        Crossing::given_back(back, 3_000_000, 4),
     ];
     assert_eq!(a.exits, gone.map(|x| Exit::of(&x)));
     assert!(a.batch.claims().is_empty(), "nobody has to show anything for them");
-    assert_eq!(a.header.exits_total, 3_000_000);
+    assert_eq!(a.header.exits_total, 0);
     // Whoever reads the batch's data has the same of it.
     assert_eq!(flows_of(&a.data).unwrap(), (a.tape.deposits.clone(), a.exits.clone()));
     let read: Vec<_> = steps(&a.data).unwrap().into_iter().flat_map(|s| s.items).filter(|i| matches!(i, Item::Tokens { .. })).collect();
@@ -103,7 +106,7 @@ fn tokens_in_the_queue_go_back_and_the_queue_goes_on() {
     assert_eq!(read.len(), 3);
 
     let frame = a.root_public_frame(&l, None).unwrap();
-    assert_eq!((frame.statement.consumed_to, frame.statement.exits_count, frame.statement.exits_sol_total), (5, 4, 3_000_000));
+    assert_eq!((frame.statement.consumed_to, frame.statement.exits_count, frame.statement.exits_sol_total), (5, 3, 0));
     // One that says that the tokens were lamports is a batch, and not of this queue.
     let lie = next(&mut env, &l, &genesis, 1, |e| {
         if ledger_run::is_token(e.of.kind) {
@@ -142,15 +145,15 @@ fn tokens_in_the_queue_go_back_and_the_queue_goes_on() {
     assert_eq!((tokens(reserve(&old)), tokens(reserve(&new)), tokens(theirs)), (2_001, 900, 0));
 
     // Each is claimed as whoever pays a batch's exits does it, and everybody has what they had.
-    for index in 0..4 {
+    for index in 0..3 {
         l.execute_action(&L1Action::ClaimExit { first: 0, exits: a.exits.clone(), index }).unwrap();
         assert!(l.execute_action(&L1Action::ClaimExit { first: 0, exits: a.exits.clone(), index }).is_err(), "once");
     }
     assert_eq!((tokens(at(&old)), tokens(at(&new)), tokens(reserve(&old)), tokens(reserve(&new))), (5_000, 900, 0, 0));
-    assert_eq!(l.head().unwrap().reserve, 12_000_000);
+    assert_eq!(l.head().unwrap().reserve, 15_000_000);
 
     // The queue goes on behind them.
     send(Kind::Deposit, WHO, 1_000_000, &[], None);
     let b = next(&mut env, &l, &a.after, 2, |_| ());
-    assert_eq!((b.deposits.len(), b.after.ledger.vault, b.root_public_frame(&l, None).unwrap().batch), (1, 13_000_000, 1));
+    assert_eq!((b.deposits.len(), b.after.ledger.vault, b.root_public_frame(&l, None).unwrap().batch), (1, 16_000_000, 1));
 }

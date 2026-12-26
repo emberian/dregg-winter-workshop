@@ -326,8 +326,8 @@ pub const PORT_LEN: usize = 16;
 
 /// An account of a settled state, followed down through the instances it went on into (Lean `At`, `Step.escape`).
 pub struct Found {
-    /// Its place in the ledger of the vault.
-    pub place: u32,
+    /// Its address.
+    pub key: Dg,
     /// The digest of it where it is, and all its lamports, with what somebody paid its places above.
     pub x: Dg,
     pub lamports: u64,
@@ -341,8 +341,8 @@ pub struct Found {
 pub struct Below {
     /// Of all those above it too.
     pub name: Dg,
-    /// Its place in the ledger it is settled on.
-    pub place: u32,
+    /// Its address in the ledger it is settled on.
+    pub key: Dg,
     /// What that ledger holds for it, and the lamports that come out of it.
     pub port: u64,
     pub amount: u64,
@@ -363,7 +363,7 @@ pub fn find(vault: &Key, state: &[u8], inbox: u64, key: &Key, mark: u64, went: W
         if at != k || m[0] != 1 || m[1] >= LIMIT { Err(Refused::Account) } else { Ok((x, m[1])) }
     };
     let (mut x, lamports) = read(state, inbox, r)?;
-    let mut f = Found { place: k[0] as u32, x, lamports, below: [Below::default(); MAX_BELOW], depth };
+    let mut f = Found { key: k, x, lamports, below: [Below::default(); MAX_BELOW], depth };
     let (mut at, mut inbox, mut name) = ([0; 50], inbox, dg(vault));
     at.copy_from_slice(state);
     for i in 0..depth {
@@ -380,7 +380,7 @@ pub fn find(vault: &Key, state: &[u8], inbox: u64, key: &Key, mark: u64, went: W
         let n;
         (x, n) = read(&at, inbox, r)?;
         name = dg(&inst.name(&name));
-        f.below[i] = Below { name, place: inst.place(), port: inst.port, amount: 0 };
+        f.below[i] = Below { name, key: inst.key, port: inst.port, amount: 0 };
         f.lamports = f.lamports.checked_add(n).ok_or(Refused::Amount)?;
         f.below[..=i].iter_mut().for_each(|b| b.amount += n);
     }

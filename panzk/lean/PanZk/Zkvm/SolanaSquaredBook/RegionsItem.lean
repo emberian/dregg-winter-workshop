@@ -161,7 +161,7 @@ theorem finish_paid (hs : IsComp H Q sponge) (budget : Option Nat) :
   intro _ _ _ _ ⟨_, h16⟩
   refine SemBWP.step (sameD_bwp (by dlt) (by dlt)) ?_
   intro _ _ _ _ ⟨_, h24⟩
-  bfrag putM_bwp (by wlt) (by dlt) (by dlt) (by dlt) (by dlt) with done h17
+  bfrag enterM_bwp hs (by wlt) (by dlt) (by dlt) (by dlt) with done h17
   bstep nine h18
   bfrag hashD_bwp hs (by dlt) (by dlt) with e h19
   refine bwp_withGuard_bind (by wlt) fun g₁ _ _ _ _ => ?_
@@ -225,7 +225,7 @@ theorem deposit_paid (hs : IsComp H Q sponge) (budget : Option Nat) :
   bfrag chainM_bwp hs _ (by dlt) (by dall) with head h8
   bfrag hashD_bwp hs (by dlt) (by dlt) with old h9
   bfrag hashD_bwp hs (by dlt) (by dlt) with new h10
-  bfrag putM_bwp (by wlt) (by dlt) (by dlt) (by dlt) (by dlt) with acc h11
+  bfrag putM_bwp hs (by wlt) (by dlt) (by dlt) (by dlt) (by dlt) with acc h11
   bstep vault h15
   refine SemBWP.step (amountM_bwp (by wlt)) ?_
   intro _ _ _ _ ⟨_, h16⟩

@@ -317,16 +317,14 @@ theorem accLeaf_new {k : Dg} {v : Account} : ∀ {l : Ledger}, (∀ e ∈ l, slo
 /-- **One put, under the tree.** The leaf at `k` was what the ledger has there, and with the account `v` written the tree
 is that of `put`. -/
 theorem ledger_put (nb : ¬ Broken H Q) {l : Ledger} (g : GoodLedger l) (hi : LedgerIn H Q l) {k old r r' : Dg} {v : Account}
-    (hr : r = treeRoot H depth (accLeaf H l)) (hv : GoodAcc v) (hq : ChainIn H Q Dg.zero (enc (wide k) v))
-    (hold : old = Dg.zero ∨ ∃ R, R.head? = some k ∧ ChainIn H Q Dg.zero R ∧ old = chain H R)
+    (hr : r = mapRoot H (accLeaf H l)) (hv : GoodAcc v) (hq : ChainIn H Q Dg.zero (enc (wide k) v))
+    (hold : old = Dg.zero ∨ ∃ R, R.head? = some k ∧ 2 ≤ R.length ∧ ChainIn H Q Dg.zero R ∧ old = chain H R)
     (h : Put H Q (slotOf k) old (chain H (enc (wide k) v)) r r') :
     old = leafOf H k (get (wide k) l) ∧ (∀ R, ChainIn H Q Dg.zero R → R ≠ [] → old = chain H R → ∃ a, get (wide k) l = some a ∧ enc (wide k) a = R) ∧
-      GoodLedger (put (wide k) v l) ∧ LedgerIn H Q (put (wide k) v l) ∧ r' = treeRoot H depth (accLeaf H (put (wide k) v l)) := by
-  obtain ⟨sibs, hl, p, p'⟩ := h
-  have ht := hi.tree
-  rw [← hl] at ht hr
-  obtain ⟨_, ev, er, hin⟩ := path_opens nb ht p p' hr
-  rw [hl] at er hin
+      GoodLedger (put (wide k) v l) ∧ LedgerIn H Q (put (wide k) v l) ∧ r' = mapRoot H (accLeaf H (put (wide k) v l)) := by
+  have vw : Val H Q (slotOf k) (chain H (enc (wide k) v)) := by rw [← slot_wide k]; exact enc_val hq
+  have vo : old = Dg.zero ∨ Val H Q (slotOf k) old := hold.imp id fun ⟨R, hh, l, hR, e⟩ => by rw [e]; exact val_of hh l hR
+  obtain ⟨ev, er, hin⟩ := put_opens nb vo vw h hi.tree hr
   have keys : ∀ e ∈ put (wide k) v l, Narrow e.1 := fun e m => by
     rcases mem_put m with rfl | m
     · exact narrow_wide k
@@ -339,7 +337,7 @@ theorem ledger_put (nb : ¬ Broken H Q) {l : Ledger} (g : GoodLedger l) (hi : Le
     rcases mem_put m with rfl | m
     · exact hq
     · exact hi.records e m
-  rcases hold with rfl | ⟨R, hh, hR, rfl⟩
+  rcases hold with rfl | ⟨R, hh, _, hR, rfl⟩
   · have away := absent_of_leaf nb hi.records ev.symm
     have eq : accLeaf H (put (wide k) v l) = set (accLeaf H l) (slotOf k) (chain H (enc (wide k) v)) := by
       rw [put_new away]; exact accLeaf_new away
@@ -361,73 +359,45 @@ theorem mem_of_get_at {k : Key} {a : Account} : ∀ {l : Ledger}, get k l = some
     · rename_i q; subst q; cases g; exact List.mem_cons_self
     · exact List.mem_cons_of_mem _ (mem_of_get_at g)
 
-/-- **What is at a place.** A leaf that is a record starting with `j` is the record of an account at `wide j`, and no other address
-of that place has one. -/
-theorem taken_by (nb : ¬ Broken H Q) {l : Ledger} (g : GoodLedger l) (hc : ∀ e ∈ l, ChainIn H Q Dg.zero (enc e.1 e.2)) {k j : Dg}
-    {R : List Dg} (hR : ChainIn H Q Dg.zero R) (hh : R.head? = some j) (h : accLeaf H l (slotOf k) = chain H R) :
-    (∃ e ∈ l, e.1 = wide j ∧ slot e.1 = slotOf k) ∧ (j ≠ k → get (wide k) l = none) := by
-  unfold accLeaf at h
-  split at h
-  · rename_i e he
-    have m := List.mem_of_find?_eq_some he
-    have pl : slot e.1 = slotOf k := by simpa using List.find?_some he
-    have q := chain_eq nb (hc e m) hR h
-    have hj : nar e.1 = j := by
-      have : (enc e.1 e.2).head? = some (nar e.1) := by
-        obtain ⟨a, b⟩ := e
-        cases b with
-        | svm l t x => cases t with
-          | none => rfl
-          | some t => obtain ⟨_, _⟩ := t; rfl
-        | mint => rfl
-        | vk => rfl
-      rw [q, hh] at this; exact (Option.some.inj this).symm
-    have ej : e.1 = wide j := by rw [← hj]; exact g.keys e m
-    refine ⟨⟨e, m, ej, pl⟩, fun ne => ?_⟩
-    cases gk : get (wide k) l with
-    | none => rfl
-    | some a =>
-      have one : ∀ {l : Ledger}, l.Pairwise (fun a b => slot a.1 ≠ slot b.1) → ∀ {x y}, x ∈ l → y ∈ l → slot x.1 = slot y.1 → x = y := by
-        intro l
-        induction l with
-        | nil => intro _ x _ hx; cases hx
-        | cons z l ih =>
-          intro p x y hx hy e
-          obtain ⟨p₁, p₂⟩ := List.pairwise_cons.1 p
-          rcases List.mem_cons.1 hx with rfl | hx' <;> rcases List.mem_cons.1 hy with rfl | hy'
-          · rfl
-          · exact absurd e (p₁ _ hy')
-          · exact absurd e.symm (p₁ _ hx')
-          · exact ih p₂ hx' hy' e
-      have := congrArg Prod.fst (one g.slots m (mem_of_get_at gk) (pl.trans (slot_wide k).symm))
-      exact absurd (wide_inj (ej.symm.trans this)) ne
-  · exact absurd h.symm (chain_ne_zero nb hR (by rintro rfl; cases hh))
-
 theorem good_get {l : Ledger} (g : GoodLedger l) {k : Key} {a : Account} (h : get k l = some a) : GoodAcc a := by
   obtain ⟨j, m⟩ := mem_of_get h; exact g.accounts _ m
 
-/-- The digest `x` was not in the set, and is put there. -/
-theorem set_put (nb : ¬ Broken H Q) {l : List Digest} {x r r' : Dg} (g : GoodSet l) (ht : TreeIn H Q depth (setLeaf l)) (hx : x ≠ Dg.zero)
-    (hr : r = treeRoot H depth (setLeaf l)) (h : Put H Q (slotOf x) Dg.zero x r r') :
-    wide x ∉ l ∧ GoodSet (wide x :: l) ∧ TreeIn H Q depth (setLeaf (wide x :: l)) ∧ r' = treeRoot H depth (setLeaf (wide x :: l)) := by
-  obtain ⟨sibs, hl, p, p'⟩ := h
-  rw [← hl] at ht hr
-  obtain ⟨_, ev, er, hin⟩ := path_opens nb ht p p' hr
-  rw [hl] at er hin
-  have eq : setLeaf (wide x :: l) = set (setLeaf l) (slotOf x) x := by rw [setLeaf_cons, slot_wide, nar_wide]
-  have fresh := fresh_of_setLeaf (fun y m => (g.all y m).2) ev.symm
-  refine ⟨fun m => fresh _ m (slot_wide x), ⟨fun y m => ?_, List.pairwise_cons.2 ⟨fun y m e => fresh y m (e.symm.trans (slot_wide x)), g.slots⟩⟩, by rw [eq]; exact hin, by rw [eq]; exact er⟩
-  rcases List.mem_cons.1 m with rfl | m
-  · exact ⟨narrow_wide x, by rw [nar_wide]; exact hx⟩
-  · exact g.all y m
+/-- The element `x` was not in the set, and is put there. -/
+theorem set_put (nb : ¬ Broken H Q) {l : List Digest} {x : Digest} {r r' : Dg} (g : GoodSet l) (ht : SetIn H Q l) (hx : Elem x) (hq : ChainIn H Q Dg.zero (regL x))
+    (hr : r = mapRoot H (setLeaf H l)) (h : Put H Q (regNum x) Dg.zero (chain H (regL x)) r r') :
+    x ∉ l ∧ GoodSet (x :: l) ∧ SetIn H Q (x :: l) ∧ r' = mapRoot H (setLeaf H (x :: l)) := by
+  obtain ⟨ev, er, hin⟩ := put_opens nb (.inl rfl) (entry_val hq) h ht.tree hr
+  rw [← setLeaf_cons] at er hin
+  have fresh := fresh_of_setLeaf nb ht.records ev.symm
+  refine ⟨fun m => fresh _ m rfl, ⟨fun y m => ?_, List.pairwise_cons.2 ⟨fun y m e => fresh y m e.symm, g.slots⟩⟩, ⟨hin, fun y m => ?_⟩, er⟩
+  · rcases List.mem_cons.1 m with rfl | m
+    · exact hx
+    · exact g.all y m
+  · rcases List.mem_cons.1 m with rfl | m
+    · exact hq
+    · exact ht.records y m
 
 /-- `x` is in the set. -/
-theorem set_mem (nb : ¬ Broken H Q) {l : List Digest} {x r r' : Dg} (hn : ∀ y ∈ l, Narrow y) (ht : TreeIn H Q depth (setLeaf l))
-    (hr : r = treeRoot H depth (setLeaf l)) (hx : x ≠ Dg.zero) (h : Put H Q (slotOf x) x x r r') : wide x ∈ l := by
-  obtain ⟨sibs, hl, p, p'⟩ := h
-  rw [← hl] at ht hr
-  exact mem_of_setLeaf hn hx (path_opens nb ht p p' hr).2.1.symm
+theorem set_mem (nb : ¬ Broken H Q) {l : List Digest} {x : Digest} {r r' : Dg} (g : GoodSet l) (ht : SetIn H Q l) (hx : Elem x) (hq : ChainIn H Q Dg.zero (regL x))
+    (hr : r = mapRoot H (setLeaf H l)) (h : Put H Q (regNum x) (chain H (regL x)) (chain H (regL x)) r r') : x ∈ l :=
+  mem_of_setLeaf nb g.all ht.records hx hq (put_was nb ht.tree hr (.inr (entry_val hq)) (entry_val hq) h).symm
 
-#assert_std_axioms items_inj leg_held consent_held floor_held evidence_held taken_by ledger_put set_put set_mem
+theorem Enters.key_put (nb : ¬ Broken H Q) {l : List Digest} {x r r' : Dg} (h : Enters H Q x Dg.zero r r') (g : GoodSet l) (ht : SetIn H Q l) (hx : x ≠ Dg.zero)
+    (hr : r = mapRoot H (setLeaf H l)) : wide x ∉ l ∧ GoodSet (wide x :: l) ∧ SetIn H Q (wide x :: l) ∧ r' = mapRoot H (setLeaf H (wide x :: l)) :=
+  set_put nb g ht (.key x hx) (by rw [regL_wide]; exact h.hashed) hr (by rw [regNum_wide, regL_wide]; exact h.put)
+
+theorem Enters.mint_put (nb : ¬ Broken H Q) {l : List Digest} {m r r' : Dg} (h : Enters H Q (idKey m.a) m r r') (g : GoodSet l) (ht : SetIn H Q l) (hm : m ≠ Dg.zero)
+    (hr : r = mapRoot H (setLeaf H l)) : mintReg m ∉ l ∧ GoodSet (mintReg m :: l) ∧ SetIn H Q (mintReg m :: l) ∧ r' = mapRoot H (setLeaf H (mintReg m :: l)) :=
+  set_put nb g ht (.mint m hm) (by rw [regL_mint]; exact h.hashed) hr (by rw [regNum_mint, regL_mint]; exact h.put)
+
+theorem IsIn.key_mem (nb : ¬ Broken H Q) {l : List Digest} {x r : Dg} (h : IsIn H Q x Dg.zero r) (g : GoodSet l) (ht : SetIn H Q l) (hx : x ≠ Dg.zero)
+    (hr : r = mapRoot H (setLeaf H l)) : wide x ∈ l :=
+  h.put.elim fun _ p => set_mem nb g ht (.key x hx) (by rw [regL_wide]; exact h.hashed) hr (by rw [regNum_wide, regL_wide]; exact p)
+
+theorem IsIn.mint_mem (nb : ¬ Broken H Q) {l : List Digest} {m r : Dg} (h : IsIn H Q (idKey m.a) m r) (g : GoodSet l) (ht : SetIn H Q l) (hm : m ≠ Dg.zero)
+    (hr : r = mapRoot H (setLeaf H l)) : mintReg m ∈ l :=
+  h.put.elim fun _ p => set_mem nb g ht (.mint m hm) (by rw [regL_mint]; exact h.hashed) hr (by rw [regNum_mint, regL_mint]; exact p)
+
+#assert_std_axioms items_inj leg_held consent_held floor_held evidence_held ledger_put set_put set_mem
 
 end PanZk.Zkvm.SolanaSquared.Book

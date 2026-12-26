@@ -320,43 +320,12 @@ theorem rights_le {k : Key} {x : Account} (g : OwingAcc x) {a : Asset} (na : a �
 /-- A record that opens under the root is an account of the ledger (`opens_state`, of keys alone). -/
 theorem beneath_opens (nb : ¬ Broken H Q) {v : Vault} {s : L2State} (u : Beneath H Q v s) {i : Nat} {R : List Dg} (h : Opens H Q v.root i R) : ∃ e ∈ s.accounts, slot e.1 = i ∧ enc e.1 e.2 = R := by
   rw [u.root] at h
-  obtain ⟨k, acc, done, reg, x, y, hh, rfl, hR, ⟨sibs, hl, p⟩, h₁, h₂, e⟩ := h
-  have e' : chain H [chain H [acc, done, x], reg, y] = chain H [nar (header (commit H) s).accountTreeRoot, treeRoot H depth (setLeaf s.registry),
-      ⟨vaultW s.vault, w64 s.slot, w64 s.bondPool, 0#64⟩] := by
-    rw [← e]; simp only [rootOf, headerRoot, header, commit, nar_wide]
-  have t := (List.cons.inj (chain_eq nb h₂ u.asked.2 e')).1
-  simp only [header, commit, nar_wide] at t
-  have a := (List.cons.inj (chain_eq nb h₁ u.asked.1 t)).1
-  have ht := u.within.tree
-  rw [← hl] at ht a
-  have leaf := (path_opens nb ht p p a).2.1
-  obtain ⟨b, gb, eb⟩ := get_of_leaf nb hR hh u.keys u.within.records leaf.symm
-  exact ⟨_, mem_of_get_at gb, slot_wide k, eb⟩
+  exact opens_state_of_keys nb u.keys u.within u.asked h
 
 /-- Each account of the ledger opens (`state_opens`, of places alone). -/
-theorem beneath_has {v : Vault} {s : L2State} (u : Beneath H Q v s) {e : Key × Account} (m : e ∈ s.accounts) : Opens H Q v.root (slot e.1) (enc e.1 e.2) := by
-  obtain ⟨sibs, hl, p⟩ := path_in depth (accLeaf H s.accounts) (slot e.1) (Nat.mod_lt _ (Nat.two_pow_pos _)) u.within.tree
-  have leaf : accLeaf H s.accounts (slot e.1) = chain H (enc e.1 e.2) := by
-    unfold accLeaf
-    split
-    · rename_i x hx
-      rw [one_at_place u.slots (List.mem_of_find?_eq_some hx) m (by simpa using List.find?_some hx)]
-    · rename_i hx
-      exact absurd (List.find?_eq_none.1 hx e m) (by simp)
-  rw [leaf] at p
-  have head : (enc e.1 e.2).head? = some (nar e.1) := by
-    obtain ⟨k, a⟩ := e
-    cases a with
-    | svm l t x => cases t with
-      | none => rfl
-      | some t => obtain ⟨_, _⟩ := t; rfl
-    | mint => rfl
-    | vk => rfl
+theorem beneath_has (nb : ¬ Broken H Q) {v : Vault} {s : L2State} (u : Beneath H Q v s) {e : Key × Account} (m : e ∈ s.accounts) : Opens H Q v.root (slot e.1) (enc e.1 e.2) := by
   rw [u.root]
-  refine ⟨nar e.1, treeRoot H depth (accLeaf H s.accounts), treeRoot H depth (setLeaf s.done), treeRoot H depth (setLeaf s.registry),
-    ⟨w64 s.fees, w64 s.inbox, 0#64, 0#64⟩, ⟨vaultW s.vault, w64 s.slot, w64 s.bondPool, 0#64⟩, head, rfl, u.within.records e m, ⟨sibs, hl, p⟩, u.asked.1, ?_, ?_⟩
-  · have := u.asked.2; simpa only [header, commit, nar_wide] using this
-  · simp only [rootOf, headerRoot, header, commit, nar_wide]
+  exact state_opens_of_slots nb u.slots u.within u.asked m
 
 /-- What was counted is of accounts of the ledger. -/
 theorem charged_sum (nb : ¬ Broken H Q) {v : Vault} {s : L2State} (u : Beneath H Q v s) {f : List Dg → Nat} : ∀ {m : List (Nat × Nat)}, Charged H Q v.root f m → (m.map (·.2)).sum = outOf s.accounts m
@@ -386,7 +355,7 @@ theorem beneath_solvent (nb : ¬ Broken H Q) {v : Vault} (h : Reached H Q N vaul
   have k := reached_kept h
   have ch := reached_charged nb h
   have low : ∀ e ∈ s.accounts, out v.escaped (slot e.1) ≤ lam e.2 := fun e he => by
-    rw [← (owing_lamports (k := e.1) (u.accounts e he)).1]; exact ch.2 _ _ (beneath_has u he)
+    rw [← (owing_lamports (k := e.1) (u.accounts e he)).1]; exact ch.2 _ _ (beneath_has nb u he)
   have l : v.left = outOf s.accounts v.escaped := charged_sum nb u ch
   have a := gone_still v.untaken v.inbox v.reclaimed
   have b := gone_still v.exits 0 v.claimed
@@ -481,7 +450,7 @@ theorem get_of_mem_slots {e : Key × Account} : ∀ {l : Ledger}, l.Pairwise (fu
 theorem rights_within (nb : ¬ Broken H Q) {v : Vault} {s : L2State} (u : Beneath H Q v s) {home : Key} {a : Asset} (na : a ≠ native) (sole : Sole s.accounts home a) {m : List (Nat × Nat)}
     (c : Charged H Q v.root (rightsIn a) m) : (((m.map (·.2)).sum : Nat) : Int) ≤ bearerCirculating home s.accounts a := by
   rw [charged_sum nb u c]
-  refine counted_le_circulating na u.accounts sole.1 (fun e he q => ?_) fun e he => c.2 _ _ (beneath_has u he)
+  refine counted_le_circulating na u.accounts sole.1 (fun e he q => ?_) fun e he => c.2 _ _ (beneath_has nb u he)
   have := circulating_nonneg sole.1
   rw [sole.2, ← q, get_of_mem_slots u.slots he] at this
   simp only [heldBy, Option.map_some, Option.getD_some] at this; omega
@@ -543,7 +512,7 @@ theorem stand_unmoved {i : Nat} {c : Dg} : ∀ {l : List (Nat × Dg)}, (∀ e �
 /-- Nothing that a frozen vault does without rights takes from such a venue. -/
 theorem keyless_is_quiet (nb : ¬ Broken H Q) {v v' : Vault} {ps : List (Dg × Nat)} {now : Nat} (f : v.frozen = true) {s : L2State} (u : Beneath H Q v s) {k : Key} {w : VkAccount} (here : (k, .vk w) ∈ s.accounts)
     (key : Keyless H Q N vault k w) (un : ∀ e ∈ v.went, e.1 ≠ slot k) (m : Moves H Q N vault now v ps v') : out v'.escaped (slot k) = out v.escaped (slot k) ∧ ∀ e ∈ v'.went, e.1 ≠ slot k := by
-  have rec_ : ∀ R, Opens H Q v.root (slot k) R → R = enc k (.vk w) := fun R o => opened_unique nb o (beneath_has u here)
+  have rec_ : ∀ R, Opens H Q v.root (slot k) R → R = enc k (.vk w) := fun R o => opened_unique nb o (beneath_has nb u here)
   obtain ⟨mk, flk, ptk, e, keyedk, _⟩ := keyed_vk k w
   rw [e] at rec_
   have shut : ∀ i R, ¬ Opens H Q (stand v.went (slot k) (nar w.commitment)) i R := by rw [stand_unmoved un]; exact key.inner
@@ -642,7 +611,7 @@ theorem Covers.step (nb : ¬ Broken H Q) {s : L2State} {k : Key} {w : VkAccount}
     have hw := V.home_ u
     by_cases at_ : slotOf h = slot k
     · obtain ⟨mk, flk, ptk, e, _, _⟩ := keyed_vk k w
-      have same := opened_unique nb (at_ ▸ venue) (beneath_has u V.here)
+      have same := opened_unique nb (at_ ▸ venue) (beneath_has nb u V.here)
       rw [show enc (k, Account.vk w).1 (k, Account.vk w).2 = _ from e] at same
       simp only [List.cons.injEq, and_true] at same
       obtain ⟨rfl, rfl, -, -, rfl, -⟩ := same
@@ -715,8 +684,8 @@ theorem every_right_is_paid (nb : ¬ Broken H Q) {v : Vault} (h : Reached H Q N 
     omega
   have rich := rights_of_vk (k := kp) (port_owing (u.accounts _ pool)) na
   have has' : out (burntOf (cfg.subAsset k kind) x.burnt) (slot kp) + q ≤ rightsIn (cfg.subAsset k kind) (enc kp (.vk wp)) := by omega
-  have openP := beneath_has u' pool
-  have openV := beneath_has u' V.here
+  have openP := beneath_has nb u' pool
+  have openV := beneath_has nb u' V.here
   have room := V.room nb kept u' hκ openP has'
   have fits : out x.v.escaped (slot k) + n ≤ lam (.vk w) := by
     have a : (owes w (cfg.subAsset k kind) - redeemed (cfg.subAsset k kind) x.burnt) * T.rate kind ≤ worthLeft cfg k w T x.burnt :=
@@ -2119,7 +2088,12 @@ namespace Example
 
 set_option exponentiation.threshold 512
 
-def tag (i : Nat) : Dg := ⟨w64 i, 0#64, 0#64, 0#64⟩
+/-- The two first key hashes are distinct from the keys and have low digits zero and one. -/
+def tag (i : Nat) : Dg :=
+  ⟨w64 (if i = 100 then 4294967296 else if i = 300 then 4294967297 else i), 0#64, 0#64, 0#64⟩
+
+def label (x : Dg) : Nat :=
+  if x.a = 4294967296#64 then 100 else if x.a = 4294967297#64 then 300 else x.a.toNat
 
 def venue : VkAccount := ⟨0#400, none, 0#400, [(native, 10), (7#64, -5)], 1⟩
 def pool : VkAccount := ⟨4#400, none, 0#400, [(native, 0), (7#64, 5)], 1⟩
@@ -2146,17 +2120,19 @@ def actions : List (Action Nat) := [.deposit, .exec ⟨1#400, [], .builtin 0,
 
 theorem issuance : applyAll config verifier initial actions = some issued := by kernel_decide
 
-/-- The labels 100, 200 and 300 start the empty, accounts and done subtrees. -/
+/-- The labels 100, 200 and 500 start the empty, accounts and done subtrees. -/
 def compress (x y : Dg) : Dg :=
   if y.a = 18#64 ∨ y.a = 19#64 then y
   else if y.a = 1#64 ∨ y.a = 13#64 then tag 300
-  else match x.a.toNat, y.a.toNat with
+  else match label x, label y with
     | 0, 0 => tag 100
     | 100, 0 => tag 41
     | 41, 5 => tag 42
     | 42, 0 => tag 43
     | 43, 0 => tag 44
     | 44, 2 => tag 45
+    | 300, 0 => tag 400
+    | 0, 400 => tag 500
     | 300, 4 => tag 52
     | 52, 5 => tag 53
     | 53, 0 => tag 54
@@ -2164,7 +2140,7 @@ def compress (x y : Dg) : Dg :=
     | 55, 2 => tag 56
     | 45, 56 => tag 200
     | 0, 231 => tag 61
-    | 61, 331 => tag 62
+    | 61, 531 => tag 62
     | 62, 0 => tag 63
     | 0, 63 => tag 64
     | 64, 131 => tag 65
@@ -2172,7 +2148,7 @@ def compress (x y : Dg) : Dg :=
     | a, _ => tag (a + 1)
 
 def decode (z : Dg) : Dg × Dg :=
-  match z.a.toNat with
+  match label z with
   | 100 => (tag 0, tag 0)
   | 41 => (tag 100, tag 0)
   | 42 => (tag 41, ⟨tagPlain, 1#64, 0#64, 0#64⟩)
@@ -2180,6 +2156,8 @@ def decode (z : Dg) : Dg × Dg :=
   | 44 => (tag 43, tag 0)
   | 45 => (tag 44, portW venue.port)
   | 300 => (tag 0, tag 1)
+  | 400 => (tag 300, tag 0)
+  | 500 => (tag 0, tag 400)
   | 52 => (tag 300, tag 4)
   | 53 => (tag 52, ⟨tagPlain, 1#64, 0#64, 0#64⟩)
   | 54 => (tag 53, tag 0)
@@ -2187,7 +2165,7 @@ def decode (z : Dg) : Dg × Dg :=
   | 56 => (tag 55, portW pool.port)
   | 200 => (tag 45, tag 56)
   | 61 => (tag 0, tag 231)
-  | 62 => (tag 61, tag 331)
+  | 62 => (tag 61, tag 531)
   | 63 => (tag 62, ⟨0#64, 1#64, 0#64, 0#64⟩)
   | 64 => (tag 0, tag 63)
   | 65 => (tag 64, tag 131)
@@ -2204,13 +2182,13 @@ theorem sound : ¬ Broken compress asked := by
 def level (base i j : Nat) : Dg := if j = 0 then tag (base + i) else tag (100 + i)
 
 set_option maxHeartbeats 1500000 in
-theorem checkLevels : ∀ b ∈ [100, 200, 300], ∀ i ∈ List.range 31,
+theorem checkLevels : ∀ b ∈ [100, 200, 500], ∀ i ∈ List.range 31,
     compress (tag (b + i)) (tag (100 + i)) = tag (b + (i + 1)) ∧
     asked (tag (b + i)) (tag (100 + i)) := by
   unfold asked
   kernel_decide
 
-theorem tower {b : Nat} (hb : b ∈ [100, 200, 300]) :
+theorem tower {b : Nat} (hb : b ∈ [100, 200, 500]) :
     ∀ n i, i + n ≤ 31 → TreeIn compress asked n (level b i) ∧ treeRoot compress n (level b i) = tag (b + (i + n))
   | 0, i, _ => ⟨trivial, rfl⟩
   | n + 1, i, lim => by
@@ -2233,10 +2211,35 @@ theorem tower {b : Nat} (hb : b ∈ [100, 200, 300]) :
       simp only [level, Nat.mul_succ, Nat.succ_ne_zero, ite_false]
       exact lo.2
 
-theorem sparse : TreeIn compress asked depth (accLeaf compress issued.accounts) ∧
-    treeRoot compress depth (accLeaf compress issued.accounts) = tag 231 ∧
-    treeRoot compress depth (setLeaf issued.done) = tag 331 ∧
-    treeRoot compress depth (setLeaf issued.registry) = tag 131 := by
+/-- Both keys already separate at their first digit. This identifies the cells
+of the example and discharges the recursive obligations below each cell. -/
+theorem firstDigit (f : Nat → Dg) (small : ∀ i, f i ≠ Dg.zero → i = 0 ∨ i = 1) :
+    (fun d => cell compress 7 1 (only compress 0 d f)) = f ∧
+    ∀ d, CellIn compress asked 7 1 (only compress 0 d f) := by
+  have addr (i) (hi : f i ≠ Dg.zero) : digit 0 (placeOf compress i) = i := by
+    rcases small i hi with rfl | rfl <;> decide
+  have uniq (d i) (hi : only compress 0 d f i ≠ Dg.zero) : i = d :=
+    (addr i (only_ne hi).2).symm.trans (only_ne hi).1
+  constructor
+  · funext d
+    by_cases h : f d = Dg.zero
+    · rw [h]
+      apply cell_none
+      intro i
+      apply Classical.byContradiction; intro hi
+      exact (only_ne hi).2 ((uniq d i hi).symm ▸ h)
+    · have e : only compress 0 d f d = f d := by rw [only, if_pos (addr d h)]
+      exact (cell_sole (i := d) ⟨by rw [e]; exact h, uniq d⟩).trans e
+  · intro d
+    rw [CellIn]
+    rintro ⟨i, j, ne, hi, hj⟩
+    exact False.elim (ne ((uniq d i hi).trans (uniq d j hj).symm))
+
+set_option maxHeartbeats 1500000 in
+theorem sparse : WholeIn compress asked (accLeaf compress issued.accounts) ∧
+    mapRoot compress (accLeaf compress issued.accounts) = tag 231 ∧
+    mapRoot compress (setLeaf compress issued.done) = tag 531 ∧
+    mapRoot compress (setLeaf compress issued.registry) = tag 131 := by
   have leaves : ∀ j, accLeaf compress issued.accounts j =
       if j = 0 then tag 45 else if j = 1 then tag 56 else Dg.zero := by
     intro j
@@ -2248,9 +2251,9 @@ theorem sparse : TreeIn compress asked depth (accLeaf compress issued.accounts) 
     by_cases b : j = 1
     · subst j; rfl
     simp [a, b, show (0 == j) = false by simp [Ne.symm a], show (1 == j) = false by simp [Ne.symm b]]
-  have done : ∀ j, setLeaf issued.done j = if j = 1 then tag 1 else Dg.zero := by
+  have done : ∀ j, setLeaf compress issued.done j = if j = 1 then tag 400 else Dg.zero := by
     intro j
-    have one : slot 1#400 = 1 := by decide
+    have one : regNum 1#400 = 1 := by decide
     simp only [issued, setLeaf, List.find?_cons, List.find?_nil, one]
     by_cases b : j = 1
     · subst j; rfl
@@ -2264,23 +2267,46 @@ theorem sparse : TreeIn compress asked depth (accLeaf compress issued.accounts) 
     rw [ite_eq_right (by omega), ite_eq_right (by omega), ite_eq_right (by omega), ite_eq_right (by omega), ite_eq_right h]
     unfold asked; decide
   have eq : up compress (accLeaf compress issued.accounts) = level 200 0 := funext fun j => (pairs j).2
-  have d : up compress (setLeaf issued.done) = level 300 0 := by
+  have d : up compress (setLeaf compress issued.done) = level 500 0 := by
     funext j
     rw [up, done, done, level]
     by_cases h : j = 0
     · subst j; rfl
     rw [ite_eq_right (by omega), ite_eq_right (by omega), ite_eq_right h]
     rfl
-  have r : up compress (setLeaf issued.registry) = level 100 0 := by
+  have r : up compress (setLeaf compress issued.registry) = level 100 0 := by
     funext j
     unfold level; split <;> rfl
-  change TreeIn compress asked (31+1) _ ∧ treeRoot compress (31+1) _ = _ ∧
-    treeRoot compress (31+1) _ = _ ∧ treeRoot compress (31+1) _ = _
-  have step (f : Nat → Dg) : treeRoot compress (31+1) f = treeRoot compress 31 (up compress f) := rfl
-  rw [TreeIn, step, step, step, eq, d, r]
+  obtain ⟨ac, cells⟩ := firstDigit (accLeaf compress issued.accounts) (by
+    intro j hj
+    rw [leaves] at hj
+    by_cases e : j = 0
+    · exact .inl e
+    · exact .inr (by apply Classical.byContradiction; intro ne; simp [e, ne] at hj))
+  have dc := (firstDigit (setLeaf compress issued.done) (by
+    intro j hj
+    rw [done] at hj
+    exact .inr (by apply Classical.byContradiction; intro ne; simp [ne] at hj))).1
+  have rc := (firstDigit (setLeaf compress issued.registry) (fun _ h => absurd rfl h)).1
+  have step (f : Nat → Dg) : treeRoot compress 32 f = treeRoot compress 31 (up compress f) := rfl
   have a := tower (b := 200) (by decide) 31 0 (by decide)
-  exact ⟨⟨fun j _ => (pairs j).1, a.1⟩, a.2, (tower (b := 300) (by decide) 31 0 (by decide)).2,
-    (tower (b := 100) (by decide) 31 0 (by decide)).2⟩
+  refine ⟨⟨?_, ?_, cells⟩, ?_⟩
+  · intro j hj
+    rw [leaves] at hj
+    by_cases h : j = 0
+    · subst j
+      exact enc_val (k := 0#400) (a := .vk venue) (by simp only [enc, ChainIn, asked]; kernel_decide)
+    have e : j = 1 := by apply Classical.byContradiction; intro ne; simp [h, ne] at hj
+    subst j
+    exact enc_val (k := 1#400) (a := .vk pool) (by simp only [enc, ChainIn, asked]; kernel_decide)
+  · rw [ac]
+    change TreeIn compress asked (31+1) _
+    rw [TreeIn, eq]
+    exact ⟨fun j _ => (pairs j).1, a.1⟩
+  · unfold mapRoot PanZk.Zkvm.SolanaSquared.Book.level
+    rw [ac, dc, rc, step, step, step, eq, d, r]
+    exact ⟨a.2, (tower (b := 500) (by decide) 31 0 (by decide)).2,
+      (tower (b := 100) (by decide) 31 0 (by decide)).2⟩
 
 theorem root : rootOf compress issued = tag 66 := by
   unfold rootOf headerRoot
@@ -2448,7 +2474,7 @@ obtained under the same native verifier as the live trace. -/
   refine ⟨history, rfl, beneath, issuance, checked, ?_, rfl, circ, y, paid, burnt, debit, left⟩
   exact checked.2.2.elim And.right (fun h => absurd h.1 (by decide))
 
-#assert_std_axioms issuance sound checkLevels tower sparse root ledger root_asked path_ne_zero shut rated tooth_votes_bind_message history beneath ports rights tooth_capstone_pays
+#assert_std_axioms issuance sound checkLevels tower firstDigit sparse root ledger root_asked path_ne_zero shut rated tooth_votes_bind_message history beneath ports rights tooth_capstone_pays
 end Example
 
 end Live

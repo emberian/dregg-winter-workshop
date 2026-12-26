@@ -36,10 +36,9 @@ fn words_of(tag: u64) -> Option<usize> {
         6 => 12,
         7 => 24,
         8 | 11 => 36,
-        9 | 17 | 18 | 19 => 16,
+        9 | 13 | 17 | 18 => 16,
         10 => 4,
         12 | 14 => 20,
-        13 => 40,
         15 => 8,
         _ => return None,
     })
@@ -80,8 +79,8 @@ impl Ledger {
                     tx = w.root(24);
                 }
                 // An entry that goes back is taken in and paid at once.
-                13 | 17 | 19 => self.inbox += 1,
-                18 => {
+                17 | 18 => self.inbox = self.next_inbox()?,
+                13 => {
                     let (to, lamports) = (w.root(0), w.0[4]);
                     let was = match self.get(&to) {
                         None => 0,
@@ -115,13 +114,13 @@ impl Ledger {
                 9 => self.vault = self.vault.checked_sub(w.0[12]).ok_or(AMOUNT)?,
                 10 => {
                     self.fees = self.fees.checked_add(w.0[0]).ok_or(AMOUNT)?;
-                    Self::mark(&mut self.done, tx)?;
+                    Self::mark(&mut self.done, tx, ZERO)?;
                 }
                 11 => {
                     let (key, next) = (w.root(0), w.root(24));
                     let mut v = self.of_key(&key)?;
                     let nonce = signed_for(&v, w.0[31])?;
-                    Self::mark(&mut self.done, chain(&[key, next, [3, nonce, 0, 0]]))?;
+                    Self::mark(&mut self.done, chain(&[key, next, [3, nonce, 0, 0]]), ZERO)?;
                     (v.vk, v.nonce) = (wide(&next), next_first(nonce).ok_or(NONCE)?);
                     self.put(key, Account::Vk(v))?;
                 }
@@ -132,14 +131,15 @@ impl Ledger {
                     let key = home_of(&vk, floor.as_ref(), &commitment, w.0[15]);
                     self.put(key, Account::Vk(VkAccount { vk: wide(&vk), floor: floor.as_ref().map(wide), commitment: wide(&commitment), port, nonce: 0 }))?;
                 }
-                _ => drop(Self::mark(&mut self.registry, w.root(0))?),
+                _ if w.0[5] == 1 => drop(self.mark_mint(&w.root(0))?),
+                _ => drop(self.mark_vk(w.root(0))?),
             }
         }
     }
 
     /// One more entry of L1's queue, whose lamports are here now.
     fn took(&mut self, lamports: u64) -> Result<(), StepError> {
-        (self.vault, self.inbox) = (sum(self.vault, lamports)?, self.inbox + 1);
+        (self.vault, self.inbox) = (sum(self.vault, lamports)?, self.next_inbox()?);
         Ok(())
     }
 
@@ -169,7 +169,7 @@ impl Ledger {
 #[cfg(test)]
 mod tests {
     use super::super::{Batch, Keys, Moves, StepLeg, Transaction, account};
-    use super::super::{Auth, mint_entry};
+    use super::super::Auth;
     use super::*;
     use dsig_solana_wire::ledger_run::{ACCOUNT, CALL, Crossing, VALUE};
 
@@ -182,19 +182,25 @@ mod tests {
         let (vk, com) = (keys.vk(), [1, 0, 0, 0]);
         let (sol, other, key) = ([11, 1, 1, 1], [12, 1, 1, 1], [13, 1, 1, 1]);
         let mint = [14, 1, 1, 1];
-        // At the place of `sol`, and another address.
-        let taken = [11, 2, 2, 2];
+        // Only the last byte of each pair differs.
+        let like = [11, 1, 1, 1 | (1 << 56)];
+        let beside = [12, 1, 1, 1 | (1 << 56)];
         let pre = Ledger::genesis(vec![(key, account(&vk, &com))], &[vk]).unwrap();
         let mut b = Batch::new([5; 4], &pre);
         b.tick();
         b.deposit(sol, 1_000).unwrap();
         b.deposit(key, 5_000).unwrap();
-        b.deposit(taken, 70).unwrap();
+        b.deposit(like, 70).unwrap();
         b.arrive(other, 40, sol, DATA).unwrap();
+        // Occupied at `other` does not mean occupied at `beside`. Both arrive and neither goes back.
+        let before = (b.tape.len(), b.ledger().inbox);
+        b.arrive(beside, 41, sol, [7; 4]).unwrap();
+        assert_eq!((b.tape[before.0], b.ledger().inbox, b.exits.len()), (13, before.1 + 1, 0));
+        assert_eq!(b.arrive(other, 41, sol, [7; 4]), Err(StepError::Place));
         b.send_back(sol, 30, other, DATA).unwrap();
         b.bounce(sol, 20, other, [8; 4]).unwrap();
         b.tokens_back(key, u64::MAX, other, [9; 4], 6).unwrap();
-        b.register(mint_entry(&mint)).unwrap();
+        b.register_mint(mint).unwrap();
         let next = Keys::new([4; 32]).vk();
         b.register(next).unwrap();
         let made = b.create(vk, None, com, 7).unwrap();
@@ -213,7 +219,7 @@ mod tests {
         b.call(sol, 10, other, &Transaction { salt: [7; 4], writes: vec![(sol, svm(910, EMPTY_DATA))], exits: vec![], fee: 0, legs: vec![] }).unwrap();
         b.upgrade(key, next, Auth::ClaimedFor(9)).unwrap();
         assert_eq!(b.ledger().get(&key).unwrap().as_vk().unwrap().nonce, 1 << super::super::KEY_DEPTH);
-        assert_eq!(b.deposits.iter().map(|d| d.kind).filter(|k| *k == ACCOUNT || *k == CALL).count(), 4);
+        assert_eq!(b.deposits.iter().map(|d| d.kind).filter(|k| *k == ACCOUNT || *k == CALL).count(), 5);
         let tags: std::collections::BTreeSet<u64> = {
             let (mut t, mut seen) = (&b.tape[HEADER..], std::collections::BTreeSet::new());
             while let Some(&tag) = t.first() {
@@ -222,13 +228,15 @@ mod tests {
             }
             seen
         };
-        assert_eq!(tags, (4..=19).collect(), "every kind of item but the end is in this tape");
+        assert_eq!(tags, (4..=18).collect(), "every kind of item but the end is in this tape");
         let mut l = pre.clone();
         l.replay(&b.published()).unwrap();
         assert_eq!((l.root(), l.accounts().collect::<Vec<_>>()), (b.ledger().root(), b.ledger().accounts().collect()));
+        assert_eq!(l.data_of(&beside), Some([7; 4]));
+        assert_eq!((l.inbox, l.vault), (b.ledger().inbox, b.ledger().vault));
         // From another ledger, and cut short, it is none.
         assert!(l.clone().replay(&b.published()).is_err());
         assert!(pre.clone().replay(&b.published()[..8 * 40]).is_err());
-        assert_eq!((l.data_of(&other), l.data_of(&sol), l.data_of(&taken)), (Some(DATA), None, None));
+        assert_eq!((l.data_of(&other), l.data_of(&sol), l.data_of(&like)), (Some(DATA), None, None));
     }
 }

@@ -122,7 +122,7 @@ pub const ESCAPE_CONSENT: u8 = 63;
 pub const ESCAPE_BELOW: u8 = 83;
 /// Pay the lamports that wait in a frozen vault at the address of an account of a key that was not made ([`crate::wind_out::Unmade`], Lean `Takes.unmade`). Data:
 /// [`crate::wind_out::Escape::unmade`]'s; for an Ed25519 key the index of the signature's instruction, then what [`crate::wind_out::Escape::asks`] reads. Accounts: payer (signer),
-/// vault, the record of the places paid, the record of what left the place ([`WENT_SEED`]; made only if a treasury's update leaves something there), the recipient, system
+/// vault, the record that it was paid, the record of what left the account ([`WENT_SEED`]; made only if a treasury's update leaves something there), the recipient, system
 /// program; and the run that read a one-time signature ([`ESCAPE_CONSENT`]), or the instructions sysvar. The holder signs what they would for the account.
 pub const ESCAPE_UNMADE: u8 = 94;
 
@@ -211,11 +211,10 @@ pub const DEPOSIT_SEED: &[u8; 8] = b"SSQDEPST";
 /// disjoint from `SSQDEPST` crossing entries (`VALUE`, `CALL`, `ACCOUNT`) so `SolanaSquaredBook` crossing chains never diverge.
 pub const ULOG_SEED: &[u8; 8] = b"SSQULOG1";
 pub const BATCH_SEED: &[u8; 8] = b"SSQBATCH";
-/// The places of the ledger whose Solana accounts have left a frozen vault, 2,048 to a record, at `[ESCAPE_SEED, vault, place >> 11]`.
+/// That the Solana account of an address has left a frozen vault, at `[ESCAPE_SEED, vault, address]`: the record is the word [`ESCAPE_SEED`].
 pub const ESCAPE_SEED: &[u8; 8] = b"SSQESCAP";
-pub const ESCAPE_BITS: u32 = 11;
-pub const ESCAPE_LEN: usize = 8 + (1 << ESCAPE_BITS) / 8;
-/// What an account of a key was paid since the freeze and where it stands ([`crate::wind_out::Went`]), at `[WENT_SEED, vault, place]`. Every way out of the account reads it and
+pub const ESCAPE_LEN: usize = 8;
+/// What an account of a key was paid since the freeze and where it stands ([`crate::wind_out::Went`]), at `[WENT_SEED, vault, address]`. Every way out of the account reads it and
 /// writes it, that of the accounts below it too, where it is an instance's.
 pub const WENT_SEED: &[u8; 8] = b"SSQWENT1";
 pub const WENT_LEN: usize = 8 + crate::wind_out::WENT;

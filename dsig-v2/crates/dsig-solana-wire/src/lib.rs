@@ -21,6 +21,7 @@ pub mod ledger_run;
 pub mod meter;
 pub mod note_out;
 pub mod pcs;
+pub mod places;
 #[cfg(feature = "std")]
 pub mod prover;
 pub mod samasika;

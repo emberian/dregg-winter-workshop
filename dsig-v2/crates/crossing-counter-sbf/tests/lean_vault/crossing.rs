@@ -6,7 +6,8 @@ use dsig_solana_wire::bridge_vault::{EXIT_DEPTH, exit_leaf, exit_root_of_path};
 use dsig_solana_wire::claim_run::{BRIDGE, TOKEN, bytes, dg};
 use dsig_solana_wire::crossing::*;
 use dsig_solana_wire::wind_out::Went;
-use dsig_solana_wire::ledger_run::{ACCOUNT, Crossing, DEPTH, ZERO, chain_from, compress, wide};
+use dsig_solana_wire::places::{among, digit, place};
+use dsig_solana_wire::ledger_run::{ACCOUNT, Crossing, ZERO, chain_from, wide};
 
 pub const COUNTERS: Address = Address::new_from_array([0xC0; 32]);
 pub const COUNTER: Address = Address::new_from_array([0xC1; 32]);
@@ -286,21 +287,16 @@ fn a_departure_no_batch_took_in() {
 
 pub const BOTTOM: [[u64; 4]; 2] = [[1; 4], [2; 4]];
 
-/// A state with `records` in it, at places that differ in their last bit alone, after `inbox` entries; and what opens each.
+/// A state with `records` in it and no others, after `inbox` entries; and what opens each.
 pub fn state_of(inbox: u64, records: &[[[u64; 4]; 6]]) -> ([u8; 50], Vec<Vec<u8>>) {
-    let leaf = |r: &[[u64; 4]; 6]| chain_from(ZERO, r);
-    let lowest = |r: &[[u64; 4]; 6]| records.iter().find(|x| x[0] != r[0]).map_or([3; 4], leaf);
-    let up = |r: &[[u64; 4]; 6]| {
-        let sibs: Vec<[u64; 4]> = (0..DEPTH).map(|l| if l == 0 { lowest(r) } else { [l as u64 + 3; 4] }).collect();
-        let acc = sibs.iter().enumerate().fold(leaf(r), |n, (l, s)| if r[0][0] >> l & 1 == 1 { compress(s, &n) } else { compress(&n, s) });
-        (acc, sibs)
-    };
-    let (acc, _) = up(&records[0]);
-    assert!(records.iter().all(|r| up(r).0 == acc), "places that share their path");
+    let leaves: Vec<_> = records.iter().map(|r| (digit(&place(&r[0]), 0), chain_from(ZERO, r))).collect();
+    let up = |r: &[[u64; 4]; 6]| among(&leaves, digit(&place(&r[0]), 0));
+    let acc = up(&records[0]).1;
     let counters = [LAMPORTS, 4, 5, 6];
     let top = chain_from(ZERO, &[acc, BOTTOM[0], [counters[1], inbox, 0, 0]]);
     let state = wide(&chain_from(ZERO, &[top, BOTTOM[1], [counters[0], counters[2], counters[3], 0]]));
-    let opening = |r: &[[u64; 4]; 6]| [&[BOTTOM[0], BOTTOM[1], counters][..], r, &up(r).1].concat().iter().flat_map(|x| *bytes(x)).collect();
+    let words = |l: &[[u64; 4]]| l.iter().flat_map(|x| *bytes(x)).collect::<Vec<u8>>();
+    let opening = |r: &[[u64; 4]; 6]| [words(&[BOTTOM[0], BOTTOM[1], counters]), words(r), 1u64.to_le_bytes().to_vec(), words(&up(r).0)].concat();
     (state, records.iter().map(opening).collect())
 }
 
@@ -317,8 +313,7 @@ fn escape(b: &mut Both, mut data: Vec<u8>, ports: &[Address]) -> Sent {
         data = [&[ESCAPE, 1][..], &5u32.to_le_bytes(), &(held.len() as u32 - 5).to_le_bytes()].concat();
         b.put(from, SYSTEM, 100_000_000, held);
     }
-    let place = dg(COUNTER.as_ref())[0] as u32;
-    let places = at(&[v::ESCAPE_SEED, b.vault.as_ref(), &(place >> v::ESCAPE_BITS).to_le_bytes()]);
+    let places = at(&[v::ESCAPE_SEED, b.vault.as_ref(), COUNTER.as_ref()]);
     let mut accounts = vec![by(b.payer.pubkey()), rw(b.vault), rw(places), rw(COUNTER), rw(shell()), ro(SYSTEM), ro(from)];
     accounts.extend(ports.iter().map(|p| rw(*p)));
     b.send(&[], accounts, data, &[])
@@ -377,7 +372,7 @@ pub fn two_down(ports: [u64; 2], held: u64) -> (Both, Vec<u8>, Vec<u8>, [Address
     let found = [&[2][..], &o0[0], &step(&one, &three, &o0[1], 6, &o1[0]), &step(&two, &five, &o1[1], 8, &o2[0])].concat();
     let first = name_below(&dg(b.vault.as_ref()), &one);
     let records = [
-        at(&[v::WENT_SEED, b.vault.as_ref(), &(dg(&one)[0] as u32).to_le_bytes()]),
+        at(&[v::WENT_SEED, b.vault.as_ref(), &one]),
         at(&[PORT_SEED, b.vault.as_ref(), &name_below(&dg(&first), &two)]),
     ];
     (b, found, o0[0].clone(), records)
@@ -421,7 +416,7 @@ fn out_of_an_instance_that_went_on() {
         let (s0, o0) = state_of(1, &[sol(away, 0), [dg(&child), [7; 4], [5, 3, 0, 0], ZERO, dg(&old[..32]), [1, LAMPORTS + 9, 0, 0]]]);
         settled_at(&mut b, &s0, 3 * LAMPORTS);
         b.vault_put(v::V_FROZEN, &[1]);
-        let record = at(&[v::WENT_SEED, b.vault.as_ref(), &(dg(&child)[0] as u32).to_le_bytes()]);
+        let record = at(&[v::WENT_SEED, b.vault.as_ref(), &child]);
         let went = Went { paid, legs, commitment: dg(&new[..32]), shown: 3 };
         b.put(record, PROGRAM, 10_000_000, [&v::WENT_SEED[..], &went.bytes()].concat());
         let there = if now == 5 { &o5[0] } else { &o12[0] };

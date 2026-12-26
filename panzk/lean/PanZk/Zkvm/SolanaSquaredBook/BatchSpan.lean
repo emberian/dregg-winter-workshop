@@ -65,14 +65,11 @@ theorem Run.same {k : Nat} {c : Cx} {x : Left} {r : Dg} (h : Run H Q k c x r) : 
     | leg _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ opened => exact absurd idle opened
     | exit _ _ _ opened => exact absurd idle opened
     | finish _ _ _ opened => exact absurd idle opened
-    | upgrade _ k vk m fl cm pt vk' acc' done' r signed _ n later tag room some_ known old new put hu hc hf putDone sig =>
-      exact .more (.upgrade _ k vk m fl cm pt vk' acc' done' r signed rfl n later tag room some_ known old new put hu hc hf putDone sig)
+    | upgrade _ k vk m fl cm pt vk' acc' done' signed _ n later tag room some_ known old new put hu hc hf putDone sig =>
+      exact .more (.upgrade _ k vk m fl cm pt vk' acc' done' signed rfl n later tag room some_ known old new put hu hc hf putDone sig)
         (ih ⟨idle, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩)
     | credit _ k x m acc' data there n _ room amount kind fresh total held old new put =>
       exact .more (.credit _ k x m acc' data there n rfl room amount kind fresh total held old new put)
-        (ih ⟨idle, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩)
-    | refund _ k j x m fl cm pt r back what n _ room amount other leaf taken hd =>
-      exact .more (.refund _ k j x m fl cm pt r back what n rfl room amount other leaf taken hd)
         (ih ⟨idle, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩)
     | call _ k x m acc' back s tx pay there n _ room amount kind fresh total held old new put hd hs hn he =>
       exact .more (.call _ k x m acc' back s tx pay there n rfl room amount kind fresh total held old new put hd hs hn he) rest
@@ -83,11 +80,13 @@ theorem Run.same {k : Nat} {c : Cx} {x : Left} {r : Dg} (h : Run H Q k c x r) : 
         (ih ⟨idle, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩)
     | tokens _ k back mint n kind token low _ room hd =>
       exact .more (.tokens _ k back mint n kind token low rfl room hd) (ih ⟨idle, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩)
-    | create _ k vk fl cm acc' r floored there number l _ some_ plain known home at_ old new put hf =>
-      exact .more (.create _ k vk fl cm acc' r floored there number l rfl some_ plain known home at_ old new put hf)
+    | create _ k vk fl cm acc' floored there number l _ some_ plain known home at_ old new put hf =>
+      exact .more (.create _ k vk fl cm acc' floored there number l rfl some_ plain known home at_ old new put hf)
         (ih ⟨idle, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩)
     | register _ vk reg' _ some_ put =>
       exact .more (.register _ vk reg' rfl some_ put) (ih ⟨idle, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩)
+    | mint _ k reg' _ some_ hashed put =>
+      exact .more (.mint _ k reg' rfl some_ hashed put) (ih ⟨idle, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩)
 
 theorem Step.inst {k : Nat} {c c' : Cx} {x : Left} (h : Step H Q k c x c') : c'.inst = c.inst := by cases h <;> rfl
 

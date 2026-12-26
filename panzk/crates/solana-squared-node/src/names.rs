@@ -9,8 +9,7 @@
 //! **Who may change it.** The account's keys are no secret ([`keys`]): everybody computes them, and each batch that finds the next one due goes over to it. What makes a change good is that whoever makes the batch again
 //! gets the same root: each registration carries the proof that `obliviousNameCircuit` is satisfied, and [`Names`] applies it by the directory's own rules; each piece carries the proof of its
 //! RISC-V program, and the collection its own rules. No other action may touch the account ([`is_names`]). So a wrong directory or collection needs a quorum of the committee.
-//! Every ledger begins with this account ([`genesis`]). An account's place in a ledger is the first four bytes of its address, and this address is known to all,
-//! so a place that waited to be taken could be taken by anybody's deposit of one lamport to an address that begins like it.
+//! Every ledger begins with this account ([`genesis`]).
 //! L1's proof does not speak of them: it says that the account's state is what the batch made it, and not what that state is of. A batch on a vault whose proofs L1
 //! checks leaves no claim to be shown, so a piece there is a move here and not a leg of a collection's own account.
 //!

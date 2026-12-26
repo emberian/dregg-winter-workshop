@@ -8,7 +8,8 @@ use dsig_solana_wire::bridge_vault::{self as v, EXIT_DEPTH, exit_leaf, exit_root
 use dsig_solana_wire::claim_run::{BRIDGE, bytes, dg};
 use dsig_solana_wire::crossing::*;
 use dsig_solana_wire::keccak::HostKeccak256 as H;
-use dsig_solana_wire::ledger_run::{ACCOUNT, Crossing, DEPTH, EMPTY_DATA, RUN_LEN, RUN_SEED, Run, SIG_CHAINS, ZERO, carried, chain_from, compress, wide};
+use dsig_solana_wire::places::{among, digit, place};
+use dsig_solana_wire::ledger_run::{ACCOUNT, Crossing, EMPTY_DATA, RUN_LEN, RUN_SEED, Run, SIG_CHAINS, ZERO, carried, chain_from, wide};
 use dsig_solana_wire::{vault_floor, wind_out};
 use litesvm::LiteSVM;
 use solana_account::Account;
@@ -343,21 +344,16 @@ fn a_dead_instance_gives_its_accounts_back() {
 
 const BOTTOM: [[u64; 4]; 2] = [[1; 4], [2; 4]];
 
-/// A state with `records` in it, at places that differ in their last bit alone, after `inbox` entries; and what opens each.
+/// A state with `records` in it and no others, after `inbox` entries; and what opens each.
 fn state_of(inbox: u64, records: &[[[u64; 4]; 6]]) -> ([u8; 50], Vec<Vec<u8>>) {
-    let leaf = |r: &[[u64; 4]; 6]| chain_from(ZERO, r);
-    let lowest = |r: &[[u64; 4]; 6]| records.iter().find(|x| x[0] != r[0]).map_or([3; 4], leaf);
-    let up = |r: &[[u64; 4]; 6]| {
-        let sibs: Vec<[u64; 4]> = (0..DEPTH).map(|l| if l == 0 { lowest(r) } else { [3; 4] }).collect();
-        let acc = sibs.iter().enumerate().fold(leaf(r), |n, (l, s)| if r[0][0] >> l & 1 == 1 { compress(s, &n) } else { compress(&n, s) });
-        (acc, sibs)
-    };
-    let (acc, _) = up(&records[0]);
-    assert!(records.iter().all(|r| up(r).0 == acc), "places that share their path");
+    let leaves: Vec<_> = records.iter().map(|r| (digit(&place(&r[0]), 0), chain_from(ZERO, r))).collect();
+    let up = |r: &[[u64; 4]; 6]| among(&leaves, digit(&place(&r[0]), 0));
+    let acc = up(&records[0]).1;
     let counters = [LAMPORTS, 0, 5, 0];
     let top = chain_from(ZERO, &[acc, BOTTOM[0], [counters[1], inbox, 0, 0]]);
     let state = wide(&chain_from(ZERO, &[top, BOTTOM[1], [counters[0], counters[2], counters[3], 0]]));
-    let opening = |r: &[[u64; 4]; 6]| [&[BOTTOM[0], BOTTOM[1], counters][..], r, &up(r).1].concat().iter().flat_map(|x| *bytes(x)).collect();
+    let words = |l: &[[u64; 4]]| l.iter().flat_map(|x| *bytes(x)).collect::<Vec<u8>>();
+    let opening = |r: &[[u64; 4]; 6]| [words(&[BOTTOM[0], BOTTOM[1], counters]), words(r), 1u64.to_le_bytes().to_vec(), words(&up(r).0)].concat();
     (state, records.iter().map(opening).collect())
 }
 
@@ -375,7 +371,7 @@ impl Net {
 
     /// Where it is kept what left the account of a key at `key`.
     fn went(&self, key: &[u8; 32]) -> Address {
-        at(&[v::WENT_SEED, self.vault.as_ref(), &(dg(key)[0] as u32).to_le_bytes()], &PROGRAM)
+        at(&[v::WENT_SEED, self.vault.as_ref(), key], &PROGRAM)
     }
 
     /// The instruction by which alice signs `m`.
@@ -402,8 +398,7 @@ impl Net {
 
     /// What waits at `key`, the address of an account that was not made, goes to `to`: `found` is the kind, what opens the record there and what the address is made of.
     fn unmade(&mut self, key: &[u8; 32], found: &[u8], more: &[u8], to: Address, shown: Shown) -> Result<u64, String> {
-        let place = dg(key)[0] as u32;
-        let places = at(&[v::ESCAPE_SEED, self.vault.as_ref(), &(place >> v::ESCAPE_BITS).to_le_bytes()], &PROGRAM);
+        let places = at(&[v::ESCAPE_SEED, self.vault.as_ref(), key], &PROGRAM);
         let mut accounts = vec![AccountMeta::new(self.payer.pubkey(), true), rw(self.vault), rw(places), rw(self.went(key)), rw(to), ro(SYSTEM)];
         let (first, index) = match shown {
             Shown::Signed(m) => {
@@ -421,8 +416,7 @@ impl Net {
 
     /// The account at `key`, which `opening` opens, is paid at its own address, as a Solana account of the ledger is.
     fn to_itself(&mut self, key: &[u8; 32], opening: &[u8]) -> Result<u64, String> {
-        let place = dg(key)[0] as u32;
-        let places = at(&[v::ESCAPE_SEED, self.vault.as_ref(), &(place >> v::ESCAPE_BITS).to_le_bytes()], &PROGRAM);
+        let places = at(&[v::ESCAPE_SEED, self.vault.as_ref(), key], &PROGRAM);
         let accounts = vec![AccountMeta::new(self.payer.pubkey(), true), rw(self.vault), rw(places), rw(Address::new_from_array(*key)), ro(SYSTEM)];
         self.send_after(None, accounts, [&[v::ESCAPE, wind_out::SELF][..], opening].concat())
     }
@@ -482,8 +476,7 @@ impl Net {
             data = [&[ESCAPE, 1][..], &5u32.to_le_bytes(), &(held.len() as u32 - 5).to_le_bytes()].concat();
             self.put(from, SYSTEM, 100_000_000, held);
         }
-        let place = dg(self.counter.as_ref())[0] as u32;
-        let places = at(&[v::ESCAPE_SEED, self.vault.as_ref(), &(place >> v::ESCAPE_BITS).to_le_bytes()], &PROGRAM);
+        let places = at(&[v::ESCAPE_SEED, self.vault.as_ref(), self.counter.as_ref()], &PROGRAM);
         let mut accounts = vec![AccountMeta::new(self.payer.pubkey(), true), rw(self.vault), rw(places), rw(self.counter), rw(self.shell()), ro(SYSTEM), ro(from)];
         accounts.extend(ports.iter().map(|p| rw(*p)));
         self.send(PROGRAM, accounts, data)

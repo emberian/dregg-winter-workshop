@@ -53,14 +53,14 @@ pub fn closed_book() -> &'static SemVmProgram {
 /// Lean `feeW`.
 pub const FEE: u64 = 5_000;
 /// Lean `rEnd`, `rSent`, `rPaid`, `rConsent`, `rFloor`, `rLeg`, `rAgreed`; and `rProg`, the lane of the first program.
-const END: u64 = 21;
-const SENT: u64 = 22;
-const PAID: u64 = 23;
-const CONSENT: u64 = 24;
-const LISTED: u64 = 25;
-const LEG: u64 = 26;
-const AGREED: u64 = 27;
-const PROGRAM: u64 = 29;
+const END: u64 = 23;
+const SENT: u64 = 24;
+const PAID: u64 = 25;
+const CONSENT: u64 = 26;
+const LISTED: u64 = 27;
+const LEG: u64 = 28;
+const AGREED: u64 = 29;
+const PROGRAM: u64 = 31;
 /// Lean `listDepth`.
 pub const LIST_DEPTH: usize = 10;
 /// The words of the header that have where the claims' tape is and where the instance's opening: cell `9`.
@@ -560,6 +560,8 @@ pub struct Room {
     /// Deposits to Solana accounts and free addresses, and to accounts of keys.
     pub credits: usize,
     pub deposits: usize,
+    /// Deposits to an address that shares the first digit of its place with an account ([`super::l1::Room`]). A room without would leave a vault an entry that its proofs cannot take in.
+    pub shared: usize,
     /// Orders of lamports, and of tokens.
     pub lamports: usize,
     pub tokens: usize,
@@ -582,7 +584,7 @@ pub struct Room {
 }
 
 const NONE: Room = Room {
-    ticks: 0, credits: 0, deposits: 0, lamports: 0, tokens: 0, registers: 0, transactions: 0, exits: 0, legs: 0, several: 0, signed: 0, agreed: 0, floors: 0, members: 0, signers: 0,
+    ticks: 0, credits: 0, deposits: 0, shared: 0, lamports: 0, tokens: 0, registers: 0, transactions: 0, exits: 0, legs: 0, several: 0, signed: 0, agreed: 0, floors: 0, members: 0, signers: 0,
     panels: 0,
 };
 
@@ -590,12 +592,12 @@ const NONE: Room = Room {
 /// `closed` is for orders alone. `keyed` has every kind of claim that the program checks, so a batch may have orders and claims of keys, and it has every region that
 /// `closed` has: the rows of its circuits serve both ([`super::l1::Programs`]). `panel` is for the accounts that a panel of arbiters lets go, whose lane is a wide circuit, and has rows of its own.
 pub const ROOMS: [(&str, Room); 3] = [
-    ("closed", Room { ticks: 4, credits: 8, lamports: 8, tokens: 8, ..NONE }),
+    ("closed", Room { ticks: 4, credits: 8, shared: 4, lamports: 8, tokens: 8, ..NONE }),
     ("keyed", Room {
-        ticks: 4, credits: 4, deposits: 4, lamports: 4, tokens: 4, registers: 4, transactions: 4, exits: 4, legs: 4, several: 4, signed: 2, agreed: 2, floors: 4, members: 5,
+        ticks: 4, credits: 4, deposits: 4, shared: 4, lamports: 4, tokens: 4, registers: 4, transactions: 4, exits: 4, legs: 4, several: 4, signed: 2, agreed: 2, floors: 4, members: 5,
         signers: 3, ..NONE
     }),
-    ("panel", Room { ticks: 4, credits: 4, deposits: 4, registers: 2, panels: 2, ..NONE }),
+    ("panel", Room { ticks: 4, credits: 4, deposits: 4, shared: 4, registers: 2, panels: 2, ..NONE }),
 ];
 
 impl Room {
@@ -622,8 +624,14 @@ impl Room {
         let sign = |m: &Root| keys.sign_change(0, m).expect("the first of its nonces");
         let agree = |m: &Root| Shown::Several { threshold, members: (0..self.members).map(|i| (keys.vk(), (i < self.signers).then(|| sign(m)))).collect() };
 
+        let (one, other) = super::l1::SHARING;
+        // In the panel room the first escrow itself shares the path split by the deposit.
+        let nested_panel = self.shared > 0 && self.panels > 0;
+        genesis.extend((self.shared > 0 && !nested_panel).then(|| (one, super::account(&keys.vk(), &ZERO))));
+
         // An account that a panel lets go, for each such leg, and one that it pays, whose holder has the same keys.
-        let (escrow, payee) = (|i: usize| -> Root { [1 << 25 | i as u64, 0, 0, 0] }, |i: usize| -> Root { [1 << 26 | i as u64, 0, 0, 0] });
+        let escrow = |i: usize| if i == 0 && nested_panel { one } else { [1 << 25 | i as u64, 0, 0, 0] };
+        let payee = |i: usize| [1 << 26 | i as u64, 0, 0, 0];
         let trees: Vec<Keys> = (0..if self.panels > 0 { panel::SEATS as u8 } else { 0 }).map(|i| Keys::new([32 + i; 32])).collect();
         let sealers = panel::Sealers { answers: panel::SEATS as u64, trees: trees.iter().map(Keys::vk).collect() };
         let terms = panel::PanelTerms { root: sealers.root(), step: [6; 4], payee: keys.vk(), payer: keys.vk(), lamports: 0, asset: 0, amount: 0 };
@@ -638,6 +646,7 @@ impl Room {
         [src, dst].into_iter().chain((2..self.credits).map(|_| payer)).try_for_each(|k| b.deposit(k, 1))?;
         let funded = if of_several.is_empty() { payee(0) } else { holder(0) };
         (0..self.deposits).try_for_each(|_| b.deposit(funded, self.exits as u64))?;
+        (0..self.shared).try_for_each(|_| b.deposit(other, 1))?;
         (0..self.registers as u64).try_for_each(|i| b.register([1 << 20 | i, 1, 0, 0]))?;
         let mut shown = Vec::new();
         for i in 0..self.lamports as u64 {
@@ -694,13 +703,13 @@ impl Room {
     /// The counts of every proof in this room.
     pub fn counts(&self) -> Result<SemTileCounts, StepError> {
         static COUNTS: [OnceLock<Result<SemTileCounts, StepError>>; ROOMS.len()] = [const { OnceLock::new() }; ROOMS.len()];
-        super::l1::room_counts(self, &ROOMS, &COUNTS, || Ok(SemTileCounts::of(&self.full()?.run()?)))
+        super::l1::room_counts(self, &ROOMS, &COUNTS, || super::l1::counts_with_splits(&self.full()?.run()?, self.shared))
     }
 
     /// What `ssq-l1-emit` reads of the room ([`super::l1::Room::shape_files`]).
     pub fn shape_files(&self) -> Result<Vec<(&'static str, String)>, StepError> {
         let exec = self.full()?.run()?;
-        let counts = SemTileCounts::of(&exec);
+        let counts = super::l1::counts_with_splits(&exec, self.shared)?;
         super::l1::shape_files_of_run(closed_book(), exec, &counts)
     }
 }

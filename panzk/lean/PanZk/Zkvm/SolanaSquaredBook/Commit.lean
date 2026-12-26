@@ -1,21 +1,14 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
-import PanZk.Zkvm.SolanaSquaredL2
-import Dsig.Tactics.StdAxioms
+import PanZk.Zkvm.SolanaSquaredBook.Places
 
 /-!
 # The commitment of a SolanaSquared state that the step book opens
 
-`H` compresses two digests of four words into one. A list of digests is committed by `chain`, a set of records by a
-binary tree of depth `depth` in which a record's place is the low bits of its key (`slot`): an absent place holds the
-zero digest. `rootOf` commits an `L2State`.
+A state is committed by three maps under one root each (`Places.mapRoot`), in which no two keys share a place: its accounts by address, the
+transactions done, and what is registered. `rootOf` commits an `L2State`.
 
-`Broken H Q`: among the blocks `Q` that were hashed, two different ones have one digest, or one has the zero digest.
-`Q` is a parameter: the blocks of one proof and of one state's own commitment are enough (`StateIn`), so `Broken` is a
-collision that can be written down, not the existence of one.
-
-* `chain_inj`: chains with one digest are of one list, or `Broken`.
-* `path_opens`: a path from a value to the root of a tree shows the tree's own value there, and the same siblings
-  carry any other value to the root of the tree with that value put there; or `Broken`.
+**The registry** has verifier keys, by the whole key, and the entries of mints, by the id of their asset (`regKey`): ids have 64 bits, and
+one of them is one mint's (`one_mint_an_asset`). The entry of a mint is `mintReg`, which is no key's digest, so nobody has the id of a mint by registering a key of their choice.
 -/
 
 namespace PanZk.Zkvm.SolanaSquared.Book
@@ -24,173 +17,7 @@ open PanZk.Zkvm.SolanaSquared
 
 set_option autoImplicit false
 
-abbrev Word := BitVec 64
-
-/-- Four words: a digest, or a block of a record. -/
-@[ext] structure Dg where
-  a : Word
-  b : Word
-  c : Word
-  d : Word
-  deriving DecidableEq, Repr
-
-def Dg.zero : Dg := ⟨0#64, 0#64, 0#64, 0#64⟩
-def Dg.words (x : Dg) : List Word := [x.a, x.b, x.c, x.d]
-
-/-- The compression function, and which blocks were given to it. -/
-abbrev Comp := Dg → Dg → Dg
-abbrev Asked := Dg → Dg → Prop
-
-def Clash (H : Comp) (Q : Asked) : Prop := ∃ a b c d, Q a b ∧ Q c d ∧ (a, b) ≠ (c, d) ∧ H a b = H c d
-def ZeroBlock (H : Comp) (Q : Asked) : Prop := ∃ a b, Q a b ∧ H a b = Dg.zero
-
-/-- The blocks `Q` hold a collision, or a block with the zero digest. -/
-def Broken (H : Comp) (Q : Asked) : Prop := Clash H Q ∨ ZeroBlock H Q
-
 variable {H : Comp} {Q : Asked}
-
-theorem block_inj (nb : ¬ Broken H Q) {a b c d : Dg} (h₁ : Q a b) (h₂ : Q c d) (e : H a b = H c d) : a = c ∧ b = d := by
-  by_cases h : (a, b) = (c, d)
-  · exact Prod.mk.inj h
-  · exact absurd (.inl ⟨a, b, c, d, h₁, h₂, h, e⟩) nb
-
-theorem block_ne_zero (nb : ¬ Broken H Q) {a b : Dg} (h : Q a b) : H a b ≠ Dg.zero := fun e => nb (.inr ⟨a, b, h, e⟩)
-
-/-- Any queried block pair hashing to `Dg.zero` breaks `Q` via `ZeroBlock`. -/
-theorem broken_of_zeroBlock (H : Comp) (a b : Dg) (hz : H a b = Dg.zero) :
-    Broken H (fun x y => x = a ∧ y = b) :=
-  .inr ⟨a, b, ⟨rfl, rfl⟩, hz⟩
-
-/-! ## Lists -/
-
-def chainFrom (H : Comp) (x : Dg) (l : List Dg) : Dg := l.foldl H x
-
-/-- The digest of a list of digests. -/
-def chain (H : Comp) (l : List Dg) : Dg := chainFrom H Dg.zero l
-
-/-- The blocks of `chainFrom` were asked. -/
-def ChainIn (H : Comp) (Q : Asked) : Dg → List Dg → Prop
-  | _, [] => True
-  | x, y :: l => Q x y ∧ ChainIn H Q (H x y) l
-
-theorem chainFrom_append (x : Dg) (l m : List Dg) : chainFrom H x (l ++ m) = chainFrom H (chainFrom H x l) m :=
-  List.foldl_append ..
-
-theorem ChainIn.append {x : Dg} : ∀ {l m : List Dg}, ChainIn H Q x (l ++ m) ↔ ChainIn H Q x l ∧ ChainIn H Q (chainFrom H x l) m
-  | [], m => by simp [ChainIn, chainFrom]
-  | y :: l, m => by simp only [List.cons_append, ChainIn, ChainIn.append, and_assoc]; rfl
-
-theorem chain_inj (nb : ¬ Broken H Q) : ∀ (n : Nat) {l m : List Dg}, l.length ≤ n → ChainIn H Q Dg.zero l → ChainIn H Q Dg.zero m →
-    chain H l = chain H m → l = m := by
-  intro n
-  induction n with
-  | zero =>
-    intro l m hn hl hm e
-    obtain rfl := List.eq_nil_of_length_eq_zero (Nat.le_zero.1 hn)
-    rcases List.eq_nil_or_concat m with rfl | ⟨m', y, rfl⟩
-    · rfl
-    · rw [List.concat_eq_append] at hm e
-      simp only [chain, chainFrom_append] at e
-      exact absurd e.symm (block_ne_zero nb (ChainIn.append.1 hm).2.1)
-  | succ n ih =>
-    intro l m hn hl hm e
-    rcases List.eq_nil_or_concat l with rfl | ⟨l', x, rfl⟩ <;> rcases List.eq_nil_or_concat m with rfl | ⟨m', y, rfl⟩
-    · rfl
-    · rw [List.concat_eq_append] at hm e
-      simp only [chain, chainFrom_append] at e
-      exact absurd e.symm (block_ne_zero nb (ChainIn.append.1 hm).2.1)
-    · rw [List.concat_eq_append] at hl e
-      simp only [chain, chainFrom_append] at e
-      exact absurd e (block_ne_zero nb (ChainIn.append.1 hl).2.1)
-    · simp only [List.concat_eq_append] at hl hm hn e ⊢
-      simp only [chain, chainFrom_append] at e
-      obtain ⟨hl₁, hl₂⟩ := ChainIn.append.1 hl
-      obtain ⟨hm₁, hm₂⟩ := ChainIn.append.1 hm
-      obtain ⟨e₁, rfl⟩ := block_inj nb hl₂.1 hm₂.1 e
-      rw [ih (by simp only [List.length_append, List.length_singleton] at hn; omega) hl₁ hm₁ e₁]
-
-theorem chain_eq (nb : ¬ Broken H Q) {l m : List Dg} (hl : ChainIn H Q Dg.zero l) (hm : ChainIn H Q Dg.zero m)
-    (e : chain H l = chain H m) : l = m := chain_inj nb l.length (Nat.le_refl _) hl hm e
-
-theorem chain_ne_zero (nb : ¬ Broken H Q) {l : List Dg} (hl : ChainIn H Q Dg.zero l) (ne : l ≠ []) : chain H l ≠ Dg.zero :=
-  fun e => ne (chain_eq (m := []) nb hl trivial e)
-
-/-! ## Trees -/
-
-/-- The level above the leaves `f`. -/
-def up (H : Comp) (f : Nat → Dg) : Nat → Dg := fun i => H (f (2 * i)) (f (2 * i + 1))
-
-/-- The root of the tree of depth `n` over the leaves `f 0 .. f (2^n - 1)`. -/
-def treeRoot (H : Comp) : Nat → (Nat → Dg) → Dg
-  | 0, f => f 0
-  | n + 1, f => treeRoot H n (up H f)
-
-/-- The blocks of the tree were asked. -/
-def TreeIn (H : Comp) (Q : Asked) : Nat → (Nat → Dg) → Prop
-  | 0, _ => True
-  | n + 1, f => (∀ i, i < 2 ^ n → Q (f (2 * i)) (f (2 * i + 1))) ∧ TreeIn H Q n (up H f)
-
-/-- `siblings` take the value `v` at leaf `i` to `r`, by blocks that were asked. -/
-def Path (H : Comp) (Q : Asked) : List Dg → Nat → Dg → Dg → Prop
-  | [], i, v, r => i = 0 ∧ v = r
-  | s :: l, i, v, r =>
-    if i % 2 = 1 then Q s v ∧ Path H Q l (i / 2) (H s v) r else Q v s ∧ Path H Q l (i / 2) (H v s) r
-
-def set (f : Nat → Dg) (i : Nat) (v : Dg) : Nat → Dg := fun j => if j = i then v else f j
-
-theorem up_set (f : Nat → Dg) (i : Nat) (v : Dg) :
-    up H (set f i v) = set (up H f) (i / 2) (if i % 2 = 1 then H (f (i - 1)) v else H v (f (i + 1))) := by
-  funext j
-  unfold up set
-  by_cases h : j = i / 2
-  · subst h
-    rcases Nat.mod_two_eq_zero_or_one i with m | m
-    · rw [ite_eq_left (show 2 * (i / 2) = i by omega), ite_eq_right (show ¬ 2 * (i / 2) + 1 = i by omega), ite_eq_left rfl,
-        ite_eq_right (show ¬ i % 2 = 1 by omega), show 2 * (i / 2) + 1 = i + 1 by omega]
-    · rw [ite_eq_right (show ¬ 2 * (i / 2) = i by omega), ite_eq_left (show 2 * (i / 2) + 1 = i by omega), ite_eq_left rfl,
-        ite_eq_left m, show 2 * (i / 2) = i - 1 by omega]
-  · rw [ite_eq_right (show ¬ 2 * j = i by omega), ite_eq_right (show ¬ 2 * j + 1 = i by omega), ite_eq_right h]
-
-/-- **A path opens the tree, and writes it.** -/
-theorem path_opens (nb : ¬ Broken H Q) : ∀ {l : List Dg} {i : Nat} {f : Nat → Dg} {v w r r' : Dg},
-    TreeIn H Q l.length f → Path H Q l i v r → Path H Q l i w r' → r = treeRoot H l.length f →
-      i < 2 ^ l.length ∧ v = f i ∧ r' = treeRoot H l.length (set f i w) ∧ TreeIn H Q l.length (set f i w)
-  | [], i, f, v, w, r, r', _, ⟨hi, hv⟩, ⟨_, hw⟩, e => by
-    subst hi hv hw
-    exact ⟨by simp, e, by simp [treeRoot, set], trivial⟩
-  | s :: l, i, f, v, w, r, r', ⟨ht, hu⟩, hp, hp', e => by
-    simp only [Path] at hp hp'
-    by_cases m : i % 2 = 1
-    · rw [ite_eq_left m] at hp hp'
-      obtain ⟨hi, hv, hr, hn⟩ := path_opens nb hu hp.2 hp'.2 e
-      have hj : i / 2 < 2 ^ l.length := hi
-      obtain ⟨es, ev⟩ := block_inj nb hp.1 (ht _ hj) hv
-      rw [show 2 * (i / 2) = i - 1 by omega] at es
-      rw [show 2 * (i / 2) + 1 = i by omega] at ev
-      subst es
-      have hs : set (up H f) (i / 2) (H (f (i - 1)) w) = up H (set f i w) := by rw [up_set, ite_eq_left m]
-      rw [hs] at hr hn
-      refine ⟨by rw [List.length_cons, Nat.pow_succ]; omega, ev, hr, fun j hj' => ?_, hn⟩
-      by_cases q : j = i / 2
-      · subst q
-        simp only [set, ite_eq_right (show ¬ 2 * (i / 2) = i by omega), ite_eq_left (show 2 * (i / 2) + 1 = i by omega)]
-        rw [show 2 * (i / 2) = i - 1 by omega]; exact hp'.1
-      · simp only [set, ite_eq_right (show ¬ 2 * j = i by omega), ite_eq_right (show ¬ 2 * j + 1 = i by omega)]; exact ht j hj'
-    · rw [ite_eq_right m] at hp hp'
-      obtain ⟨hi, hv, hr, hn⟩ := path_opens nb hu hp.2 hp'.2 e
-      have hj : i / 2 < 2 ^ l.length := hi
-      obtain ⟨ev, es⟩ := block_inj nb hp.1 (ht _ hj) hv
-      rw [show 2 * (i / 2) = i by omega] at ev
-      rw [show 2 * (i / 2) + 1 = i + 1 by omega] at es
-      subst es
-      have hs : set (up H f) (i / 2) (H w (f (i + 1))) = up H (set f i w) := by rw [up_set, ite_eq_right m]
-      rw [hs] at hr hn
-      refine ⟨by rw [List.length_cons, Nat.pow_succ]; omega, ev, hr, fun j hj' => ?_, hn⟩
-      by_cases q : j = i / 2
-      · subst q
-        simp only [set, ite_eq_left (show 2 * (i / 2) = i by omega), ite_eq_right (show ¬ 2 * (i / 2) + 1 = i by omega)]
-        rw [show 2 * (i / 2) + 1 = i + 1 by omega]; exact hp'.1
-      · simp only [set, ite_eq_right (show ¬ 2 * j = i by omega), ite_eq_right (show ¬ 2 * j + 1 = i by omega)]; exact ht j hj'
 
 /-! ## Digests of the ledger as four words
 
@@ -230,10 +57,17 @@ def Narrow (x : Digest) : Prop := x = wide (nar x)
 
 theorem narrow_wide (x : Dg) : Narrow (wide x) := by unfold Narrow; rw [nar_wide]
 
-/-- The place of a key: its low `depth` bits. -/
-def depth : Nat := 32
-def slotOf (k : Dg) : Nat := k.a.toNat % 2 ^ depth
+/-- **The number of a key**, all of it: two keys have one number only if they are one (`slotOf_inj`). Where the tree has it is `placeOf`. -/
+def slotOf (k : Dg) : Nat := k.nat
 def slot (k : Digest) : Nat := slotOf (nar k)
+
+theorem slotOf_inj {j k : Dg} (h : slotOf j = slotOf k) : j = k := Dg.nat_inj h
+theorem slotOf_lt (k : Dg) : slotOf k < 2 ^ 256 := k.nat_lt
+theorem dgOf_slotOf (k : Dg) : dgOf (slotOf k) = k := dgOf_nat k
+
+theorem slot_inj {j k : Digest} (hj : Narrow j) (hk : Narrow k) (h : slot j = slot k) : j = k := by
+  have : nar j = nar k := slotOf_inj h
+  rw [hj, hk, this]
 
 theorem slot_wide (k : Dg) : slot (wide k) = slotOf k := by rw [slot, nar_wide]
 
@@ -283,25 +117,120 @@ inductive GoodAcc : Account → Prop where
       GoodAcc (.mint l a n x)
   | vk (v : VkAccount) (h : GoodVk v) : GoodAcc (.vk v)
 
-/-- The leaf of the ledger's tree at place `i`. -/
+theorem enc_two (k : Key) (a : Account) : 2 ≤ (enc k a).length := by
+  cases a with
+  | svm l t x => cases t with
+    | none => simp [enc]
+    | some t => obtain ⟨_, _⟩ := t; simp [enc]
+  | mint => simp [enc]
+  | vk => simp [enc]
+
+/-- The digest of an account's record is a value of its address. -/
+theorem enc_val {k : Key} {a : Account} (h : ChainIn H Q Dg.zero (enc k a)) : Val H Q (slot k) (chain H (enc k a)) := by
+  refine ⟨slotOf_lt _, enc k a, ?_, ?_, h, rfl⟩
+  · rw [show slot k = slotOf (nar k) from rfl, dgOf_slotOf]
+    cases a with
+    | svm l t x => cases t with
+      | none => rfl
+      | some t => obtain ⟨_, _⟩ := t; rfl
+    | mint => rfl
+    | vk => rfl
+  · exact enc_two k a
+
+/-- And of any record that begins with its address. -/
+theorem val_of {k : Dg} {R : List Dg} (hh : R.head? = some k) (l : 2 ≤ R.length) (h : ChainIn H Q Dg.zero R) : Val H Q (slotOf k) (chain H R) :=
+  ⟨slotOf_lt _, R, by rw [dgOf_slotOf]; exact hh, l, h, rfl⟩
+
+/-- What a leaf was where it may have had nothing. -/
+theorem val_if {k : Dg} {R : List Dg} {b : Bool} (hh : R.head? = some k) (l : 2 ≤ R.length) (h : ChainIn H Q Dg.zero R) :
+    (if b then chain H R else Dg.zero) = Dg.zero ∨ Val H Q (slotOf k) (if b then chain H R else Dg.zero) := by
+  cases b
+  · exact .inl rfl
+  · exact .inr (val_of hh l h)
+
+/-- The value of the ledger's map at the address numbered `i`. -/
 def accLeaf (H : Comp) (l : Ledger) (i : Nat) : Dg :=
   match l.find? fun e => slot e.1 == i with
   | some e => chain H (enc e.1 e.2)
   | none => Dg.zero
 
-/-- The entry a mint is registered by, and its blocks. The first word is the id of its asset, and the entry's place in the
-registry is the low bits of that word: while one mint is registered no other can be whose asset has its id. -/
+/-- The digest a mint is registered by, and its blocks. The first word is the id of its asset. -/
 def assetOfL (key : Dg) : List Dg := [key, ⟨2#64, 0#64, 0#64, 0#64⟩]
 def mintOf (H : Comp) (key : Dg) : Dg := chain H (assetOfL key)
+
+/-! ## What a set's tree keeps
+
+An element is a digest of four words, or a mint's: that of four words with a bit beside them. -/
+
+/-- The entry in the registry of the mint whose digest is `m`. -/
+def mintReg (m : Dg) : Digest := wide m ||| 1#400 <<< 256
+def isMint (x : Digest) : Bool := x.getLsbD 256
+
+/-- Where the id `a` of an asset is in the registry. No verifier key is there: the first word of one is not zero. -/
+def idKey (a : Word) : Dg := ⟨0#64, a, 0#64, 0#64⟩
+
+/-- What an element is kept by: a digest by itself, a mint by the id of its asset. -/
+def regKey (x : Digest) : Dg := if isMint x then idKey (nar x).a else nar x
+def regNum (x : Digest) : Nat := slotOf (regKey x)
+/-- And what is kept: the key, and the mint's digest. -/
+def regL (x : Digest) : List Dg := [regKey x, if isMint x then nar x else Dg.zero]
+/-- The record of the digest `x`, and of the mint `m`. -/
+def elemL (x : Dg) : List Dg := [x, Dg.zero]
+def mintL (m : Dg) : List Dg := [idKey m.a, m]
+
+theorem wide_low (x : Dg) (i : Nat) (h : 256 ≤ i) : (wide x).getLsbD i = false := by
+  simp only [wide, BitVec.getLsbD_setWidth]
+  rw [BitVec.getLsbD_of_ge _ _ (by omega)]; simp
+
+theorem isMint_wide (x : Dg) : isMint (wide x) = false := wide_low x 256 (Nat.le_refl _)
+
+theorem isMint_mintReg (m : Dg) : isMint (mintReg m) = true := by
+  unfold isMint mintReg
+  rw [BitVec.getLsbD_or, BitVec.getLsbD_shiftLeft]; simp
+
+theorem nar_mintReg (m : Dg) : nar (mintReg m) = m := by
+  have low : ∀ k i : Nat, k + i < 256 → (mintReg m).getLsbD (k + i) = (wide m).getLsbD (k + i) := fun k i h => by
+    unfold mintReg
+    rw [BitVec.getLsbD_or, BitVec.getLsbD_shiftLeft]; simp [h]
+  have e : nar (mintReg m) = nar (wide m) := by
+    simp only [nar, Dg.mk.injEq]
+    refine ⟨?_, ?_, ?_, ?_⟩ <;>
+    · ext i hi
+      simp only [BitVec.getElem_extractLsb']
+      exact low _ i (by omega)
+  rw [e, nar_wide]
+
+theorem mintReg_inj {m n : Dg} (h : mintReg m = mintReg n) : m = n := by rw [← nar_mintReg m, h, nar_mintReg]
+
+theorem regKey_wide (x : Dg) : regKey (wide x) = x := by simp [regKey, isMint_wide, nar_wide]
+theorem regNum_wide (x : Dg) : regNum (wide x) = slotOf x := by rw [regNum, regKey_wide]
+theorem regL_wide (x : Dg) : regL (wide x) = elemL x := by simp [regL, elemL, regKey_wide, isMint_wide]
+theorem regKey_mint (m : Dg) : regKey (mintReg m) = idKey m.a := by simp [regKey, isMint_mintReg, nar_mintReg]
+theorem regNum_mint (m : Dg) : regNum (mintReg m) = slotOf (idKey m.a) := by rw [regNum, regKey_mint]
+theorem regL_mint (m : Dg) : regL (mintReg m) = mintL m := by simp [regL, mintL, regKey_mint, isMint_mintReg, nar_mintReg]
+
+/-- An element of a set: a digest that is not zero, or a mint's. -/
+inductive Elem : Digest → Prop where
+  | key (x : Dg) (h : x ≠ Dg.zero) : Elem (wide x)
+  | mint (m : Dg) (h : m ≠ Dg.zero) : Elem (mintReg m)
+
+theorem regL_inj {x y : Digest} (hx : Elem x) (hy : Elem y) (h : regL x = regL y) : x = y := by
+  cases hx with
+  | key a ha => cases hy with
+    | key b hb => rw [regL_wide, regL_wide] at h; rw [(List.cons.inj h).1]
+    | mint n hn => rw [regL_wide, regL_mint] at h; simp only [elemL, mintL, List.cons.injEq, and_true] at h; exact absurd h.2.symm hn
+  | mint m hm => cases hy with
+    | key b hb => rw [regL_wide, regL_mint] at h; simp only [elemL, mintL, List.cons.injEq, and_true] at h; exact absurd h.2 hm
+    | mint n hn => rw [regL_mint, regL_mint] at h; simp only [mintL, List.cons.injEq, and_true] at h; rw [h.2]
 
 /-- Every mint of the ledger `l` is registered in `reg`, and its asset is the one of its entry. -/
 def MintsIn (H : Comp) (Q : Asked) (reg : List Digest) (l : Ledger) : Prop :=
   ∀ e ∈ l, ∀ n b m d, e.2 = .mint n b m d →
-    b = (mintOf H (nar e.1)).a ∧ wide (mintOf H (nar e.1)) ∈ reg ∧ ChainIn H Q Dg.zero (assetOfL (nar e.1))
+    b = (mintOf H (nar e.1)).a ∧ mintReg (mintOf H (nar e.1)) ∈ reg ∧ ChainIn H Q Dg.zero (assetOfL (nar e.1))
 
 theorem MintsIn.put {reg : List Digest} {l : Ledger} (h : MintsIn H Q reg l) {k : Key} {v : Account}
     (hv : ∀ n b m d, v = .mint n b m d →
-      b = (mintOf H (nar k)).a ∧ wide (mintOf H (nar k)) ∈ reg ∧ ChainIn H Q Dg.zero (assetOfL (nar k))) :
+      b = (mintOf H (nar k)).a ∧ mintReg (mintOf H (nar k)) ∈ reg ∧ ChainIn H Q Dg.zero (assetOfL (nar k))) :
     MintsIn H Q reg (put k v l) := by
   intro e he n b m d eq
   rcases mem_put he with rfl | he
@@ -311,39 +240,45 @@ theorem MintsIn.put {reg : List Digest} {l : Ledger} (h : MintsIn H Q reg l) {k 
 theorem MintsIn.cons {reg : List Digest} {l : Ledger} (h : MintsIn H Q reg l) (x : Digest) : MintsIn H Q (x :: reg) l :=
   fun e he n b m d eq => let ⟨a, r, q⟩ := h e he n b m d eq; ⟨a, List.mem_cons_of_mem _ r, q⟩
 
-/-- The leaf of a set of digests at place `i`. -/
-def setLeaf (l : List Digest) (i : Nat) : Dg :=
-  match l.find? fun x => slot x == i with
-  | some x => nar x
+/-- The value of a set's map at the number `i`. -/
+def setLeaf (H : Comp) (l : List Digest) (i : Nat) : Dg :=
+  match l.find? fun x => regNum x == i with
+  | some x => chain H (regL x)
   | none => Dg.zero
 
-theorem setLeaf_cons (x : Digest) (l : List Digest) : setLeaf (x :: l) = set (setLeaf l) (slot x) (nar x) := by
+theorem setLeaf_cons (x : Digest) (l : List Digest) : setLeaf H (x :: l) = set (setLeaf H l) (regNum x) (chain H (regL x)) := by
   funext j
   unfold setLeaf set
   rw [List.find?_cons]
-  by_cases h : slot x = j
+  by_cases h : regNum x = j
   · subst h; simp
-  · have q : (slot x == j) = false := by simp [h]
+  · have q : (regNum x == j) = false := by simp [h]
     rw [ite_eq_right (fun q => h q.symm)]; simp only [q]
 
-theorem mem_of_setLeaf {x : Dg} {l : List Digest} (hn : ∀ y ∈ l, Narrow y) (hx : x ≠ Dg.zero) (h : setLeaf l (slotOf x) = x) :
-    wide x ∈ l := by
+theorem regL_ne (x : Digest) : regL x ≠ [] := by simp [regL]
+
+theorem mem_of_setLeaf (nb : ¬ Broken H Q) {x : Digest} {l : List Digest} (hn : ∀ y ∈ l, Elem y) (hq : ∀ y ∈ l, ChainIn H Q Dg.zero (regL y)) (hx : Elem x)
+    (qx : ChainIn H Q Dg.zero (regL x)) (h : setLeaf H l (regNum x) = chain H (regL x)) : x ∈ l := by
   unfold setLeaf at h
   split at h
   · rename_i y e
     have m := List.mem_of_find?_eq_some e
-    rw [← h, ← hn y m]; exact m
-  · exact absurd h.symm hx
+    rw [← regL_inj (hn y m) hx (chain_eq nb (hq y m) qx h)]; exact m
+  · exact absurd h.symm (chain_ne_zero nb qx (regL_ne x))
 
-theorem fresh_of_setLeaf {x : Dg} {l : List Digest} (hz : ∀ y ∈ l, nar y ≠ Dg.zero) (h : setLeaf l (slotOf x) = Dg.zero) :
-    ∀ y ∈ l, slot y ≠ slotOf x := by
+theorem fresh_of_setLeaf (nb : ¬ Broken H Q) {i : Nat} {l : List Digest} (hq : ∀ y ∈ l, ChainIn H Q Dg.zero (regL y)) (h : setLeaf H l i = Dg.zero) :
+    ∀ y ∈ l, regNum y ≠ i := by
   unfold setLeaf at h
   split at h
-  · rename_i y e; exact absurd h (hz y (List.mem_of_find?_eq_some e))
+  · rename_i y e; exact absurd h (chain_ne_zero nb (hq y (List.mem_of_find?_eq_some e)) (regL_ne y))
   · rename_i e
     intro y hy q
     have := List.find?_eq_none.1 e y hy
     simp [q] at this
+
+/-- The record of an element is a value of what it is kept by. -/
+theorem entry_val {x : Digest} (h : ChainIn H Q Dg.zero (regL x)) : Val H Q (regNum x) (chain H (regL x)) :=
+  val_of rfl (by simp [regL]) h
 
 theorem get_of_leaf (nb : ¬ Broken H Q) {R : List Dg} {k : Dg} (hR : ChainIn H Q Dg.zero R) (hh : R.head? = some k) :
     ∀ {l : Ledger}, (∀ e ∈ l, Narrow e.1) → (∀ e ∈ l, ChainIn H Q Dg.zero (enc e.1 e.2)) →
@@ -440,32 +375,77 @@ theorem put_slots {k : Key} {v : Account} : ∀ {l : Ledger}, (get k l).isSome =
         exact h₁ (k, z) hz
       · exact h₁ _ hx
 
+/-- What the map has at the address of an account that is there. -/
+theorem accLeaf_get {k : Key} {a : Account} : ∀ {l : Ledger}, l.Pairwise (fun a b => slot a.1 ≠ slot b.1) → get k l = some a → accLeaf H l (slot k) = chain H (enc k a)
+  | (j, b) :: l, p, g => by
+    obtain ⟨p₁, p₂⟩ := List.pairwise_cons.1 p
+    unfold accLeaf
+    rw [List.find?_cons]
+    unfold get at g
+    by_cases e : j = k
+    · subst e; rw [ite_eq_left rfl] at g; cases g; simp
+    · rw [ite_eq_right e] at g
+      have m : (k, a) ∈ l := by
+        clear p p₁ p₂ e
+        induction l with
+        | nil => cases g
+        | cons y l ih =>
+          obtain ⟨m, b⟩ := y
+          unfold get at g
+          split at g
+          · rename_i s; subst s; cases g; exact List.mem_cons_self
+          · exact List.mem_cons_of_mem _ (ih g)
+      rw [show (slot j == slot k) = false by simpa using p₁ _ m]
+      exact accLeaf_get p₂ g
+
+theorem get_ne_none {k : Key} {a : Account} : ∀ {l : Ledger}, (k, a) ∈ l → get k l ≠ none
+  | (j, b) :: l, m => by
+    unfold get
+    split
+    · simp
+    · rename_i ne
+      rcases List.mem_cons.1 m with e | m
+      · exact absurd (congrArg Prod.fst e).symm ne
+      · exact get_ne_none m
+
+/-- One element is kept by one key. -/
+theorem one_by_key {l : List Digest} (p : l.Pairwise fun a b => regNum a ≠ regNum b) {x y : Digest} (hx : x ∈ l) (hy : y ∈ l) (e : regNum x = regNum y) : x = y := by
+  induction l with
+  | nil => cases hx
+  | cons z l ih =>
+    obtain ⟨p₁, p₂⟩ := List.pairwise_cons.1 p
+    rcases List.mem_cons.1 hx with rfl | hx' <;> rcases List.mem_cons.1 hy with rfl | hy'
+    · rfl
+    · exact absurd e (p₁ _ hy')
+    · exact absurd e.symm (p₁ _ hx')
+    · exact ih p₂ hx' hy'
+
 /-! ## The state -/
 
 def vaultW : Balances → Word
   | [(_, n)] => BitVec.ofInt 64 n
   | _ => 0#64
 
-/-- The hashes of a header (`SolanaSquared.Commit`), by the trees of this file. -/
-def commit (H : Comp) : Commit where
-  accounts x := wide (chain H [treeRoot H depth (accLeaf H x.1), treeRoot H depth (setLeaf x.2.2.2), ⟨w64 x.2.1, w64 x.2.2.1, 0#64, 0#64⟩])
-  registry r := wide (treeRoot H depth (setLeaf r))
+/-- The hashes of a header (`SolanaSquared.Commit`), by the maps of this file. -/
+noncomputable def commit (H : Comp) : Commit where
+  accounts x := wide (chain H [mapRoot H (accLeaf H x.1), mapRoot H (setLeaf H x.2.2.2), ⟨w64 x.2.1, w64 x.2.2.1, 0#64, 0#64⟩])
+  registry r := wide (mapRoot H (setLeaf H r))
 
 /-- The four words a statement holds of a header. -/
 def headerRoot (H : Comp) (h : Header) : Dg :=
   chain H [nar h.accountTreeRoot, nar h.vkRegistryRoot, ⟨vaultW h.l1BridgeVaultBalances, w64 h.slot, w64 h.dreggBondPool, 0#64⟩]
 
-def rootOf (H : Comp) (s : L2State) : Dg := headerRoot H (header (commit H) s)
+noncomputable def rootOf (H : Comp) (s : L2State) : Dg := headerRoot H (header (commit H) s)
 
 structure GoodLedger (l : Ledger) : Prop where
   keys : ∀ e ∈ l, Narrow e.1
   accounts : ∀ e ∈ l, GoodAcc e.2
   slots : l.Pairwise fun a b => slot a.1 ≠ slot b.1
 
-/-- A set of digests a tree keeps: none of them zero, no two at one place. -/
+/-- A set of digests a tree keeps: none of them zero, no two kept by one key. -/
 structure GoodSet (l : List Digest) : Prop where
-  all : ∀ x ∈ l, Narrow x ∧ nar x ≠ Dg.zero
-  slots : l.Pairwise fun a b => slot a ≠ slot b
+  all : ∀ x ∈ l, Elem x
+  slots : l.Pairwise fun a b => regNum a ≠ regNum b
 
 /-- The states the book keeps. -/
 structure Good (s : L2State) : Prop where
@@ -480,47 +460,38 @@ structure Good (s : L2State) : Prop where
 
 /-- The blocks of the ledger's part of the commitment were asked. -/
 structure LedgerIn (H : Comp) (Q : Asked) (l : Ledger) : Prop where
-  tree : TreeIn H Q depth (accLeaf H l)
+  tree : WholeIn H Q (accLeaf H l)
   records : ∀ e ∈ l, ChainIn H Q Dg.zero (enc e.1 e.2)
+
+/-- And those of a set's. -/
+structure SetIn (H : Comp) (Q : Asked) (l : List Digest) : Prop where
+  tree : WholeIn H Q (setLeaf H l)
+  records : ∀ x ∈ l, ChainIn H Q Dg.zero (regL x)
 
 /-- The blocks of the state's trees were asked, and its mints are registered. -/
 structure StateIn (H : Comp) (Q : Asked) (s : L2State) : Prop where
   ledger : LedgerIn H Q s.accounts
-  done : TreeIn H Q depth (setLeaf s.done)
-  registry : TreeIn H Q depth (setLeaf s.registry)
+  done : SetIn H Q s.done
+  registry : SetIn H Q s.registry
   mints : MintsIn H Q s.registry s.accounts
 
 /-- **One mint an asset**: two mints of a ledger whose asset has one id are one mint. Nothing is assumed of 64-bit ids: the
-registry has one place for both entries. -/
+registry keeps an entry by its asset's id. -/
 theorem one_mint_an_asset (nb : ¬ Broken H Q) {s : L2State} (g : Good s) (w : StateIn H Q s) {k k' : Key} {n n' m m' : Nat} {b : Asset}
     {d d' : Digest} (h : (k, .mint n b m d) ∈ s.accounts) (h' : (k', .mint n' b m' d') ∈ s.accounts) : k = k' := by
   obtain ⟨e, r, q⟩ := w.mints _ h _ _ _ _ rfl
   obtain ⟨e', r', q'⟩ := w.mints _ h' _ _ _ _ rfl
-  have place : slot (wide (mintOf H (nar k))) = slot (wide (mintOf H (nar k'))) := by
-    rw [slot_wide, slot_wide, slotOf, slotOf, ← e, ← e']
-  have same : ∀ {l : List Digest}, l.Pairwise (fun a b => slot a ≠ slot b) → ∀ {x y}, x ∈ l → y ∈ l → slot x = slot y → x = y := by
-    intro l
-    induction l with
-    | nil => intro _ x _ hx; cases hx
-    | cons z l ih =>
-      intro p x y hx hy e
-      obtain ⟨p₁, p₂⟩ := List.pairwise_cons.1 p
-      rcases List.mem_cons.1 hx with rfl | hx' <;> rcases List.mem_cons.1 hy with rfl | hy'
-      · rfl
-      · exact absurd e (p₁ _ hy')
-      · exact absurd e.symm (p₁ _ hx')
-      · exact ih p₂ hx' hy' e
-  have t := wide_inj (same g.registry.slots r r' place)
+  have t := mintReg_inj (one_by_key g.registry.slots r r' (by rw [regNum_mint, regNum_mint, ← e, ← e']))
   have k0 := (List.cons.inj (chain_eq nb q q' t)).1
   exact (g.ledger.keys _ h).trans ((congrArg wide k0).trans (g.ledger.keys _ h').symm)
 
 /-- The blocks from the trees' roots up to the state's root were asked. -/
 def RootIn (H : Comp) (Q : Asked) (s : L2State) : Prop :=
-  ChainIn H Q Dg.zero [treeRoot H depth (accLeaf H s.accounts), treeRoot H depth (setLeaf s.done), ⟨w64 s.fees, w64 s.inbox, 0#64, 0#64⟩] ∧
-    ChainIn H Q Dg.zero [nar (header (commit H) s).accountTreeRoot, treeRoot H depth (setLeaf s.registry),
+  ChainIn H Q Dg.zero [mapRoot H (accLeaf H s.accounts), mapRoot H (setLeaf H s.done), ⟨w64 s.fees, w64 s.inbox, 0#64, 0#64⟩] ∧
+    ChainIn H Q Dg.zero [nar (header (commit H) s).accountTreeRoot, mapRoot H (setLeaf H s.registry),
       ⟨vaultW s.vault, w64 s.slot, w64 s.bondPool, 0#64⟩]
 
-#assert_std_axioms broken_of_zeroBlock chain_inj path_opens nar_wide get_of_leaf accLeaf_put put_slots mem_of_setLeaf fresh_of_setLeaf
+#assert_std_axioms nar_wide enc_val entry_val regL_inj get_of_leaf accLeaf_put put_slots mem_of_setLeaf fresh_of_setLeaf
   one_mint_an_asset
 
 end PanZk.Zkvm.SolanaSquared.Book

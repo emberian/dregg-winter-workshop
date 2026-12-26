@@ -675,7 +675,7 @@ its accounts (`i_sys < cnt`) and a 14-byte signature entry `j < N`: covers `CERT
 theorem ed25519At_verified {out : Assembled} {Q : Asked} {I : Svm.Pubkey} {Vs : Dg → Prop}
     {B : Svm.Pubkey → Svm.Account} {env : Svm.ExecEnv} {tx : Svm.Txn} {writable : Array Bool}
     {t : Svm.TxnCtx} {cu fuel : Nat} {l : List Course}
-    (built : build = .ok out) (ownI : I ≠ Svm.Pubkey.systemProgram) (apart : ¬ Ours I Vs Svm.Pubkey.sysvarInstructions)
+    (built : build = .ok out) (ownI : I ≠ Svm.Pubkey.systemProgram) (apart : ¬ Ours Q I Vs Svm.Pubkey.sysvarInstructions)
     (native : Svm.SystemNative t) (loader : Svm.Pubkey.nativeLoader ∉ t.keys)
     (sysvar : ∀ i, t.keys[i]? = some Svm.Pubkey.sysvarInstructions →
       t.accounts[i]? = some (tx.instructionsSysvar t.keys writable) ∧ writable.getD i false = false)
@@ -683,7 +683,7 @@ theorem ed25519At_verified {out : Assembled} {Q : Asked} {I : Svm.Pubkey} {Vs : 
     (instrData : t.txnInstrData = tx.instrs.map (·.data))
     (full : tx.instrs.size ≤ fuel)
     (went_tx : (Svm.runInstructions env tx writable t cu 0 fuel).status = .ok ())
-    (log : LogAll I (Ours I Vs) env tx writable t cu 0 fuel l)
+    (log : LogAll I (Ours Q I Vs) env tx writable t cu 0 fuel l)
     (fair : ∀ c ∈ l, Fair out Q I Vs ⟨B, c⟩)
     {c : Course} (hc : c ∈ l)
     {g : GuestMem} {cnt D l_ix : Nat} {A L : Nat → Nat}
@@ -781,7 +781,7 @@ the key (`Stakers.sKey`) of the staker's record that is account `A (j + 2)`. -/
 theorem certified_was_signed {out : Assembled} {Q : Asked} {I : Svm.Pubkey} {Vs : Dg → Prop}
     {B : Svm.Pubkey → Svm.Account} {env : Svm.ExecEnv} {tx : Svm.Txn} {writable : Array Bool}
     {t : Svm.TxnCtx} {cu fuel : Nat} {l : List Course}
-    (built : build = .ok out) (ownI : I ≠ Svm.Pubkey.systemProgram) (apart : ¬ Ours I Vs Svm.Pubkey.sysvarInstructions)
+    (built : build = .ok out) (ownI : I ≠ Svm.Pubkey.systemProgram) (apart : ¬ Ours Q I Vs Svm.Pubkey.sysvarInstructions)
     (native : Svm.SystemNative t) (loader : Svm.Pubkey.nativeLoader ∉ t.keys)
     (sysvar : ∀ i, t.keys[i]? = some Svm.Pubkey.sysvarInstructions →
       t.accounts[i]? = some (tx.instructionsSysvar t.keys writable) ∧ writable.getD i false = false)
@@ -789,7 +789,7 @@ theorem certified_was_signed {out : Assembled} {Q : Asked} {I : Svm.Pubkey} {Vs 
     (instrData : t.txnInstrData = tx.instrs.map (·.data))
     (full : tx.instrs.size ≤ fuel)
     (went_tx : (Svm.runInstructions env tx writable t cu 0 fuel).status = .ok ())
-    (log : LogAll I (Ours I Vs) env tx writable t cu 0 fuel l)
+    (log : LogAll I (Ours Q I Vs) env tx writable t cu 0 fuel l)
     (fair : ∀ c ∈ l, Fair out Q I Vs ⟨B, c⟩)
     {c : Course} (hc : c ∈ l)
     {g : GuestMem} {cnt D l_ix k w N : Nat} {A L : Nat → Nat} {e : UInt64}

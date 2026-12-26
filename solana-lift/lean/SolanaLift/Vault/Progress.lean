@@ -1324,17 +1324,39 @@ end
 
 /-! ## An address whose number is a word of the heap -/
 
-/-- As `findsAt`, where the third seed is the first `n` bytes of a word of the heap, at `q`, that is known. -/
-def findsWord (c : Call) (name : String) (r1 q n : Nat) (v : V) : Bool :=
+/-- The third of three seeds: the first `n` bytes of the word `v`, which is at `q` in the heap; or the address of the account in place `r`. -/
+inductive Third where
+  | word (q n : Nat) (v : V)
+  | key (r : Nat)
+  deriving DecidableEq, Repr
+
+/-- The slice of it, and its bytes. -/
+def Third.slice (ε : Env) : Third → UInt64 × UInt64
+  | .word q n _ => (.ofNat q, .ofNat n)
+  | .key r => (ε.at_ r aKey, 32)
+def Third.bytes (ε : Env) : Third → List UInt8
+  | .word _ n v => leB n (v.val ε)
+  | .key r => dgB (dgOf ε.g0 (ε.at_ r aKey))
+/-- The slice is in the memory. -/
+def Third.told (cells : List Cell) : Third → Bool
+  | .word q n v => decide (heap ≤ q ∧ q + 8 ≤ heap + 32768 ∧ n ≤ 8) && Sym.look .b8 0 (q - heap) cells = some v &&
+    Sym.look .b8 0 (slices + 32 - heap) cells = some (.lit (.ofNat q)) && Sym.look .b8 0 (slices + 40 - heap) cells = some (.lit (.ofNat n))
+  | .key r => Sym.look .b8 0 (slices + 32 - heap) cells = some (.ptr r aKey) && Sym.look .b8 0 (slices + 40 - heap) cells = some (.lit 32)
+/-- An account's address can be read. -/
+def Third.fine (ε : Env) (U : List Nat) (C : Nat → Nat) : Third → Prop
+  | .word .. => True
+  | .key r => r ∈ U ∧ aKey + 32 ≤ C r ∧ input ≤ ε.base r ∧ ε.base r < 2 ^ 41
+
+/-- The address of a name, a key of region `r1` and such a seed was asked for. -/
+def findsWord (c : Call) (name : String) (r1 : Nat) (w : Third) : Bool :=
   c.name = sysFindPda && c.args = [.lit (.ofNat slices), .lit (.ofNat 3), .ptr rProg 0, .lit (.ofNat pdaAt), .lit (.ofNat bumpAt)] && c.cells.all Cell.inHeap &&
-  c.notes = findNotes ++ [(0, bumpAt - heap)] && seedsWord c.cells name r1 q n v
+  c.notes = findNotes ++ [(0, bumpAt - heap)] && seedsWord c.cells name r1 w
 where
   /-- The three seeds. -/
-  seedsWord (cells : List Cell) (name : String) (r1 q n : Nat) (v : V) : Bool :=
-    Sym.look .b8 0 (nameAt 0 - heap) cells = some (.lit (word name)) && decide (heap ≤ q ∧ q + 8 ≤ heap + 32768 ∧ n ≤ 8) && Sym.look .b8 0 (q - heap) cells = some v &&
+  seedsWord (cells : List Cell) (name : String) (r1 : Nat) (w : Third) : Bool :=
+    Sym.look .b8 0 (nameAt 0 - heap) cells = some (.lit (word name)) &&
     Sym.look .b8 0 (slices - heap) cells = some (.lit (.ofNat (nameAt 0))) && Sym.look .b8 0 (slices + 8 - heap) cells = some (.lit 8) &&
-    Sym.look .b8 0 (slices + 16 - heap) cells = some (.ptr r1 aKey) && Sym.look .b8 0 (slices + 24 - heap) cells = some (.lit 32) &&
-    Sym.look .b8 0 (slices + 32 - heap) cells = some (.lit (.ofNat q)) && Sym.look .b8 0 (slices + 40 - heap) cells = some (.lit (.ofNat n))
+    Sym.look .b8 0 (slices + 16 - heap) cells = some (.ptr r1 aKey) && Sym.look .b8 0 (slices + 24 - heap) cells = some (.lit 32) && w.told cells
 
 section
 variable {S : Runtime} {ε : Env} {U : List Nat} {C : Nat → Nat} {s : Sym} {g : GuestMem}
@@ -1343,42 +1365,64 @@ theorem bytes_take (g : GuestMem) (a : UInt64) {n m : Nat} (h : n ≤ m) : bytes
   simp only [bytesAt, ← List.map_take, List.take_range, Nat.min_eq_left h]
 
 /-- The three slices, as the memory has them, and their bytes. -/
-theorem seeds_ok (H : Holds ε U s g) (R : Reach ε U C) (h0 : 0 ∈ U) (c0 : C 0 = 32768) {name : String} {r1 q n : Nat} {v : V} (is : findsWord.seedsWord s.cells name r1 q n v = true) (u1 : r1 ∈ U) (k1 : aKey + 32 ≤ C r1)
-    (same : dgOf g (ε.at_ r1 aKey) = dgOf ε.g0 (ε.at_ r1 aKey)) : Sliced g [(.ofNat (nameAt 0), 8), (ε.at_ r1 aKey, 32), (.ofNat q, .ofNat n)] ∧
-      [(.ofNat (nameAt 0), 8), (ε.at_ r1 aKey, 32), (.ofNat q, .ofNat n)].map (fun y : UInt64 × UInt64 => bytesAt g y.1 y.2.toNat) = [tagB name, dgB (dgOf ε.g0 (ε.at_ r1 aKey)), leB n (v.val ε)] := by
+theorem seeds_ok (H : Holds ε U s g) (R : Reach ε U C) (h0 : 0 ∈ U) (c0 : C 0 = 32768) {name : String} {r1 : Nat} {w : Third} (is : findsWord.seedsWord s.cells name r1 w = true) (u1 : r1 ∈ U) (k1 : aKey + 32 ≤ C r1) (fw : w.fine ε U C)
+    (Kg : Keeps [(heap, 32768)] ε.g0 g) (a1 : input ≤ ε.base r1 ∧ ε.base r1 < 2 ^ 41) : Sliced g [(.ofNat (nameAt 0), 8), (ε.at_ r1 aKey, 32), w.slice ε] ∧
+      [(.ofNat (nameAt 0), 8), (ε.at_ r1 aKey, 32), w.slice ε].map (fun y : UInt64 × UInt64 => bytesAt g y.1 y.2.toNat) = [tagB name, dgB (dgOf ε.g0 (ε.at_ r1 aKey)), w.bytes ε] := by
   simp only [findsWord.seedsWord, Bool.and_eq_true, decide_eq_true_eq] at is
-  obtain ⟨⟨⟨⟨⟨⟨⟨⟨i6, q1, q2, q3⟩, iv⟩, s1⟩, s2⟩, s3⟩, s4⟩, s5⟩, s6⟩ := is
+  obtain ⟨⟨⟨⟨⟨i6, s1⟩, s2⟩, s3⟩, s4⟩, tw⟩ := is
   have cs : slices = 12884902192 := rfl
   have ch : heap = 12884901888 := rfl
   have cn : nameAt 0 = 12884903640 := rfl
-  have w : ∀ {p : Nat} {v : V}, heap ≤ p → p + 8 ≤ heap + 1760 → Sym.look .b8 0 (p - heap) s.cells = some v → wd g p = some (v.val ε) := fun a b l => H.hword R h0 c0 a (Nat.le_trans b (Nat.add_le_add_left (by decide) _)) l
+  have ck : aKey = 8 := rfl
+  have wo : ∀ {p : Nat} {v : V}, heap ≤ p → p + 8 ≤ heap + 1760 → Sym.look .b8 0 (p - heap) s.cells = some v → wd g p = some (v.val ε) := fun a b l => H.hword R h0 c0 a (Nat.le_trans b (Nat.add_le_add_left (by decide) _)) l
   have hr : ∀ {p n : Nat}, heap ≤ p → p + n ≤ heap + 32768 → Readable g (.ofNat p) n := fun a b => heap_there (R.roomy H.lay.heap h0 c0 H.frame.rd) (by rw [lit_toNat (by omega)]; exact ⟨a, b⟩)
-  have wq := H.hword R h0 c0 q1 q2 iv
+  have key : ∀ {r : Nat}, input ≤ ε.base r ∧ ε.base r < 2 ^ 41 → dgOf g (ε.at_ r aKey) = dgOf ε.g0 (ε.at_ r aKey) := fun {r} a => by
+    have e : (ε.at_ r aKey).toNat = ε.base r + aKey := lit_toNat (by omega)
+    exact Kg.dg (by rw [e]; exact off_heap (by omega)) (by rw [e]; omega)
+  obtain ⟨t1, t2, t3⟩ : (wd g (slices + 32) = some (w.slice ε).1 ∧ wd g (slices + 40) = some (w.slice ε).2) ∧ Readable g (w.slice ε).1 (w.slice ε).2.toNat ∧ bytesAt g (w.slice ε).1 (w.slice ε).2.toNat = w.bytes ε := by
+    cases w with
+    | word q n v =>
+      simp only [Third.told, Bool.and_eq_true, decide_eq_true_eq] at tw
+      obtain ⟨⟨⟨⟨q1, q2, q3⟩, iv⟩, s5⟩, s6⟩ := tw
+      have wq := H.hword R h0 c0 q1 q2 iv
+      refine ⟨⟨wo (by omega) (by omega) s5, wo (by omega) (by omega) s6⟩, ?_, ?_⟩
+      · show Readable g _ (UInt64.ofNat n).toNat
+        rw [lit_toNat (by omega)]; exact hr q1 (by omega)
+      · show bytesAt g _ (UInt64.ofNat n).toNat = _
+        rw [lit_toNat (by omega)]
+        show bytesAt g (.ofNat q) n = leB n (v.val ε)
+        rw [bytes_take g _ q3, bytes_word, wAt_load H.flat wq]
+        simp only [leB, ← List.map_take, List.take_range, Nat.min_eq_left q3]
+    | key r =>
+      simp only [Third.told, Bool.and_eq_true, decide_eq_true_eq] at tw
+      obtain ⟨u, k, a⟩ := fw
+      refine ⟨⟨wo (by omega) (by omega) tw.1, wo (by omega) (by omega) tw.2⟩, ?_, ?_⟩
+      · show Readable g (ε.at_ r aKey) 32
+        unfold Readable; rw [H.frame.rd]; exact R.bytes u k
+      · show bytesAt g (ε.at_ r aKey) 32 = dgB _
+        rw [bytes_dg, key a]
   refine ⟨⟨fun i y hy => ?_, fun y hy => ?_⟩, ?_⟩
   · rw [ofNat_add, ofNat_add]
     match i, hy with
-    | 0, hy => cases hy; exact ⟨w (by omega) (by omega) s1, w (by omega) (by omega) s2⟩
-    | 1, hy => cases hy; exact ⟨w (by omega) (by omega) s3, w (by omega) (by omega) s4⟩
-    | 2, hy => cases hy; exact ⟨w (by omega) (by omega) s5, w (by omega) (by omega) s6⟩
+    | 0, hy => cases hy; exact ⟨wo (by omega) (by omega) s1, wo (by omega) (by omega) s2⟩
+    | 1, hy => cases hy; exact ⟨wo (by omega) (by omega) s3, wo (by omega) (by omega) s4⟩
+    | 2, hy => cases hy; exact t1
     | i + 3, hy => simp at hy
   · simp only [List.mem_cons, List.not_mem_nil, or_false] at hy
     rcases hy with rfl | rfl | rfl
     · exact hr (n := 8) (by omega) (by omega)
     · unfold Readable; rw [H.frame.rd]; exact R.bytes u1 k1
-    · show Readable g _ (UInt64.ofNat n).toNat
-      rw [lit_toNat (by omega)]; exact hr q1 (by omega)
+    · exact t2
   · simp only [List.map_cons, List.map_nil, List.cons.injEq, and_true]
-    refine ⟨?_, ?_, ?_⟩
-    · rw [show (8 : UInt64).toNat = 8 from rfl, bytes_word, wAt_load H.flat (w (p := nameAt 0) (by omega) (by omega) i6)]; rfl
-    · rw [show (32 : UInt64).toNat = 32 from rfl, bytes_dg, same]
-    · rw [lit_toNat (by omega), bytes_take g _ q3, bytes_word, wAt_load H.flat wq]
-      simp only [leB, ← List.map_take, List.take_range, Nat.min_eq_left q3]
+    refine ⟨?_, ?_, t3⟩
+    · rw [show (8 : UInt64).toNat = 8 from rfl, bytes_word, wAt_load H.flat (wo (p := nameAt 0) (by omega) (by omega) i6)]; rfl
+    · rw [show (32 : UInt64).toNat = 32 from rfl, bytes_dg, key a1]
 
 /-- **An address that there is is found**, and the call was noted with its bump. -/
-theorem finds_word (Sv : Serves S) {c : Call} {fs : List (List Fact)} (H : Holds ε U ⟨c.cells, fs, c.given⟩ g) (R : Reach ε U C) (h0 : 0 ∈ U) (c0 : C 0 = 32768) {name : String} {r1 q n : Nat} {v : V}
-    (is : findsWord c name r1 q n v = true) (u1 : r1 ∈ U) (up : rProg ∈ U) (k1 : aKey + 32 ≤ C r1) (kp : 32 ≤ C rProg) (a1 : input ≤ ε.base r1 ∧ ε.base r1 < 2 ^ 41) (ap : input ≤ ε.base rProg ∧ ε.base rProg < 2 ^ 41) {x : Dg}
-    (h : Derived S (dgOf ε.g0 (ε.at_ rProg 0)) [tagB name, dgB (dgOf ε.g0 (ε.at_ r1 aKey)), leB n (v.val ε)] x) :
-    ∃ (l : List (UInt64 × UInt64)) (m : GuestMem), l.length = 3 ∧ dgOf g (ε.at_ rProg 0) = dgOf ε.g0 (ε.at_ rProg 0) ∧ Sliced g l ∧ l.map (fun y => bytesAt g y.1 y.2.toNat) = [tagB name, dgB (dgOf ε.g0 (ε.at_ r1 aKey)), leB n (v.val ε)] ∧
+theorem finds_word (Sv : Serves S) {c : Call} {fs : List (List Fact)} (H : Holds ε U ⟨c.cells, fs, c.given⟩ g) (R : Reach ε U C) (h0 : 0 ∈ U) (c0 : C 0 = 32768) {name : String} {r1 : Nat} {w : Third}
+    (is : findsWord c name r1 w = true) (fw : w.fine ε U C) (u1 : r1 ∈ U) (up : rProg ∈ U) (k1 : aKey + 32 ≤ C r1) (kp : 32 ≤ C rProg) (a1 : input ≤ ε.base r1 ∧ ε.base r1 < 2 ^ 41) (ap : input ≤ ε.base rProg ∧ ε.base rProg < 2 ^ 41) {x : Dg}
+    (h : Derived S (dgOf ε.g0 (ε.at_ rProg 0)) [tagB name, dgB (dgOf ε.g0 (ε.at_ r1 aKey)), w.bytes ε] x) :
+    ∃ (l : List (UInt64 × UInt64)) (m : GuestMem), l.length = 3 ∧ dgOf g (ε.at_ rProg 0) = dgOf ε.g0 (ε.at_ rProg 0) ∧ Sliced g l ∧ l.map (fun y => bytesAt g y.1 y.2.toNat) = [tagB name, dgB (dgOf ε.g0 (ε.at_ r1 aKey)), w.bytes ε] ∧
       S sysFindPda [.ofNat slices, .ofNat l.length, ε.at_ rProg 0, .ofNat pdaAt, .ofNat bumpAt] g = some (0, m) ∧ S c.name (c.args.map (V.val ε)) g = some (0, m) ∧ dgOf m (.ofNat pdaAt) = x := by
   simp only [findsWord, Bool.and_eq_true, decide_eq_true_eq] at is
   obtain ⟨⟨⟨⟨i1, i2⟩, i3⟩, -⟩, sw⟩ := is
@@ -1386,19 +1430,19 @@ theorem finds_word (Sv : Serves S) {c : Call} {fs : List (List Fact)} (H : Holds
   have dsame : ∀ {r : Nat}, input ≤ ε.base r ∧ ε.base r < 2 ^ 41 → ∀ (o : Nat), o < 32768 → dgOf g (ε.at_ r o) = dgOf ε.g0 (ε.at_ r o) := fun {r} a o ho => by
     have e : (ε.at_ r o).toNat = ε.base r + o := lit_toNat (by omega)
     exact Kg.dg (by rw [e]; exact off_heap (by omega)) (by rw [e]; omega)
-  obtain ⟨sl, bs⟩ := seeds_ok (s := ⟨c.cells, fs, c.given⟩) H R h0 c0 sw u1 k1 (dsame a1 _ (by decide))
+  obtain ⟨sl, bs⟩ := seeds_ok (s := ⟨c.cells, fs, c.given⟩) H R h0 c0 sw u1 k1 fw Kg a1
   have dp := dsame ap 0 (by decide)
   obtain ⟨m, hm, hx⟩ := Sv.finds (p := ε.at_ rProg 0) (x := x) H.flat (R.whole H.lay.heap h0 c0 H.flat H.frame.rd) (by unfold Readable; rw [H.frame.rd]; exact R.bytes up (by omega)) dp sl (by rw [bs]; exact h)
   exact ⟨_, m, rfl, dp, sl, bs, hm, by rw [i1, i2]; exact hm, hx⟩
 
 /-- The names that such a call was noted to give are the address, and the bump that was found with it. -/
-theorem word_gave (Sv : Serves S) (T : Tidy' S) {c : Call} (h : c.holds S ε U) (R : Reach ε U C) (h0 : 0 ∈ U) (c0 : C 0 = 32768) {name : String} {r1 q n : Nat} {v : V}
-    (is : findsWord c name r1 q n v = true) (u1 : r1 ∈ U) (up : rProg ∈ U) (k1 : aKey + 32 ≤ C r1) (kp : 32 ≤ C rProg) (a1 : input ≤ ε.base r1 ∧ ε.base r1 < 2 ^ 41) (ap : input ≤ ε.base rProg ∧ ε.base rProg < 2 ^ 41) {x : Dg}
-    (d : Derived S (dgOf ε.g0 (ε.at_ rProg 0)) [tagB name, dgB (dgOf ε.g0 (ε.at_ r1 aKey)), leB n (v.val ε)] x) : dg4 (fun j => ε.gave (c.given + j)) = x ∧
-      ∃ (u u' : GuestMem) (l : List (UInt64 × UInt64)), l.length = 3 ∧ dgOf u (ε.at_ rProg 0) = dgOf ε.g0 (ε.at_ rProg 0) ∧ Sliced u l ∧ l.map (fun y => bytesAt u y.1 y.2.toNat) = [tagB name, dgB (dgOf ε.g0 (ε.at_ r1 aKey)), leB n (v.val ε)] ∧
+theorem word_gave (Sv : Serves S) (T : Tidy' S) {c : Call} (h : c.holds S ε U) (R : Reach ε U C) (h0 : 0 ∈ U) (c0 : C 0 = 32768) {name : String} {r1 : Nat} {w : Third}
+    (is : findsWord c name r1 w = true) (fw : w.fine ε U C) (u1 : r1 ∈ U) (up : rProg ∈ U) (k1 : aKey + 32 ≤ C r1) (kp : 32 ≤ C rProg) (a1 : input ≤ ε.base r1 ∧ ε.base r1 < 2 ^ 41) (ap : input ≤ ε.base rProg ∧ ε.base rProg < 2 ^ 41) {x : Dg}
+    (d : Derived S (dgOf ε.g0 (ε.at_ rProg 0)) [tagB name, dgB (dgOf ε.g0 (ε.at_ r1 aKey)), w.bytes ε] x) : dg4 (fun j => ε.gave (c.given + j)) = x ∧
+      ∃ (u u' : GuestMem) (l : List (UInt64 × UInt64)), l.length = 3 ∧ dgOf u (ε.at_ rProg 0) = dgOf ε.g0 (ε.at_ rProg 0) ∧ Sliced u l ∧ l.map (fun y => bytesAt u y.1 y.2.toNat) = [tagB name, dgB (dgOf ε.g0 (ε.at_ r1 aKey)), w.bytes ε] ∧
         S sysFindPda [.ofNat slices, .ofNat l.length, ε.at_ rProg 0, .ofNat pdaAt, .ofNat bumpAt] u = some (0, u') ∧ dgOf u' (.ofNat pdaAt) = x ∧ wAt u' (.ofNat bumpAt) = ε.gave (c.given + 4) := by
   obtain ⟨u, m, H, e, k⟩ := h
-  obtain ⟨l, m', l3, dp, sl, bs, e1, e2, hx⟩ := finds_word Sv H R h0 c0 is u1 up k1 kp a1 ap d
+  obtain ⟨l, m', l3, dp, sl, bs, e1, e2, hx⟩ := finds_word Sv H R h0 c0 is fw u1 up k1 kp a1 ap d
   rw [e] at e2; cases e2
   simp only [findsWord, Bool.and_eq_true, decide_eq_true_eq] at is
   obtain ⟨⟨⟨⟨-, -⟩, -⟩, i5⟩, -⟩ := is
@@ -1466,12 +1510,12 @@ def perByte (rate years : UInt64) : UInt64 := if years = 0x4000000000000000 then
 
 /-! ## An account made, and a transfer -/
 
-def Need.isMake (U : List Nat) (p t : Nat) (name : String) (r1 q n : Nat) (v : V) (ok : List Call → V → Bool → Bool) : Need → Bool
+def Need.isMake (U : List Nat) (p t : Nat) (name : String) (r1 : Nat) (w : Third) (ok : List Call → V → Bool → Bool) : Need → Bool
   | .call nm us s log _ => match toMake U s.cells with
     | some (p', t', pay, _, two) => p' = p && t' = t && ok log pay two && nm = sysInvoke && us = [.lit (.ofNat ixAt), .lit (.ofNat infosAt), .lit (if two then 2 else 1), .lit (.ofNat signersAt), .lit 1] && s.cells.all Cell.inHeap &&
-      findsWord.seedsWord s.cells name r1 q n v && Sym.look .b8 0 (slices + 48 - heap) s.cells = some (.lit (.ofNat bumpAt)) && Sym.look .b8 0 (slices + 56 - heap) s.cells = some (.lit 1) &&
+      findsWord.seedsWord s.cells name r1 w && Sym.look .b8 0 (slices + 48 - heap) s.cells = some (.lit (.ofNat bumpAt)) && Sym.look .b8 0 (slices + 56 - heap) s.cells = some (.lit 1) &&
       Sym.look .b8 0 (signersAt - heap) s.cells = some (.lit (.ofNat slices)) && Sym.look .b8 0 (signersAt + 8 - heap) s.cells = some (.lit 4) &&
-      log.any fun c => findsWord c name r1 q n v && Sym.look .b8 0 (bumpAt - heap) s.cells = some (.new (c.given + 4))
+      log.any fun c => findsWord c name r1 w && Sym.look .b8 0 (bumpAt - heap) s.cells = some (.new (c.given + 4))
     | none => false
   | _ => false
 
@@ -1545,12 +1589,12 @@ theorem make_does {I : Dg} (Py : Pays S I) (R : Reach ε U C) (gd : Ground ε U)
   · cases hm
 
 /-- **The account is made**, where it is nobody's at an address of this program's, and who pays has what it costs. -/
-theorem make_met {I : Dg} (Py : Pays S I) (Sv : Serves S) (T : Tidy' S) (R : Reach ε U C) (gd : Ground ε U) (h0 : 0 ∈ U) (c0 : C 0 = 32768) {name : String} {p t z r1 q n : Nat} {v : V} (u1 : r1 ∈ U) (up : rProg ∈ U)
+theorem make_met {I : Dg} (Py : Pays S I) (Sv : Serves S) (T : Tidy' S) (R : Reach ε U C) (gd : Ground ε U) (h0 : 0 ∈ U) (c0 : C 0 = 32768) {name : String} {p t z r1 : Nat} {w : Third} (fw : w.fine ε U C) (u1 : r1 ∈ U) (up : rProg ∈ U)
     (k1 : aKey + 32 ≤ C r1) (kp : 32 ≤ C rProg) (ct : C t = room t) (a1 : input ≤ ε.base r1 ∧ ε.base r1 < 2 ^ 41) (ap : input ≤ ε.base rProg ∧ ε.base rProg < 2 ^ 41) (bt : ε.base t < 2 ^ 41) (bp : ε.base p < 2 ^ 41)
-    (hI : dgOf ε.g0 (ε.at_ rProg 0) = I) (d : Derived S I [tagB name, dgB (dgOf ε.g0 (ε.at_ r1 aKey)), leB n (v.val ε)] (dgOf ε.g0 (.ofNat (ε.base t + aKey))))
+    (hI : dgOf ε.g0 (ε.at_ rProg 0) = I) (d : Derived S I [tagB name, dgB (dgOf ε.g0 (ε.at_ r1 aKey)), w.bytes ε] (dgOf ε.g0 (.ofNat (ε.base t + aKey))))
     (sys : input ≤ ε.base z ∧ ε.base z < 2 ^ 41 ∧ ∀ j, j < 4 → wd ε.g0 (ε.base z + (aKey + 8 * j)) = some 0) (pt : Plain ε.g0 (ε.base t)) (pp : Plain ε.g0 (ε.base p)) (sg : ε.g0.load .b1 (.ofNat (ε.base p + aSigner)) = some 1)
     {x y : UInt64} (hx : wd ε.g0 (ε.base p + aLamports) = some x) (hy : wd ε.g0 (ε.base t + aLamports) = some y) {ok : List Call → V → Bool → Bool}
-    (pays : ∀ log pay two, ok log pay two = true → (∀ c ∈ log, c.holds S ε U) → if two = true then (pay.val ε).toNat ≤ x.toNat ∧ y.toNat + (pay.val ε).toNat < 2 ^ 64 else pay.val ε = 0) {m : Need} (e : m.isMake U p t name r1 q n v ok = true) : m.met S ε U := by
+    (pays : ∀ log pay two, ok log pay two = true → (∀ c ∈ log, c.holds S ε U) → if two = true then (pay.val ε).toNat ≤ x.toNat ∧ y.toNat + (pay.val ε).toNat < 2 ^ 64 else pay.val ε = 0) {m : Need} (e : m.isMake U p t name r1 w ok = true) : m.met S ε U := by
   cases m with
   | fact => cases e
   | call nm us s log evs =>
@@ -1558,7 +1602,7 @@ theorem make_met {I : Dg} (Py : Pays S I) (Sv : Serves S) (T : Tidy' S) (R : Rea
     split at e
     · rename_i p' t' pay len two hm
       simp only [Bool.and_eq_true, decide_eq_true_eq, List.any_eq_true] at e
-      obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨rfl, rfl⟩, hok⟩, rfl⟩, rfl⟩, ih⟩, sw⟩, b1⟩, b2⟩, g1⟩, g2⟩, c, hc, fw, bu⟩ := e
+      obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨rfl, rfl⟩, hok⟩, rfl⟩, rfl⟩, ih⟩, sw⟩, b1⟩, b2⟩, g1⟩, g2⟩, c, hc, fd, bu⟩ := e
       intro lg _ g H
       have i0 : input = 17179869184 := rfl
       have ch : heap = 12884901888 := rfl
@@ -1577,10 +1621,10 @@ theorem make_met {I : Dg} (Py : Pays S I) (Sv : Serves S) (T : Tidy' S) (R : Rea
       have dkey : ∀ {a}, input ≤ a → a < 2 ^ 42 → dgOf g (.ofNat a) = dgOf ε.g0 (.ofNat a) := fun h h' => Kg.dg (by rw [lit_toNat (by omega)]; exact off_heap h) (by rw [lit_toNat (by omega)]; omega)
       have hw : ∀ {p : Nat} {v : V}, heap ≤ p → p + 8 ≤ heap + 32768 → Sym.look .b8 0 (p - heap) s.cells = some v → wd g p = some (v.val ε) := fun a b l => H.hword R h0 c0 a b l
       have who : SignedBy S I g (ε.base t') := by
-        obtain ⟨-, u, u', l, l3, dp, sl, bs, e1, hx', bump⟩ := word_gave Sv T (lg c hc) R h0 c0 fw u1 up k1 kp a1 ap (by rw [hI]; exact d)
-        obtain ⟨sl', bs'⟩ := seeds_ok H R h0 c0 sw u1 k1 (dkey (by omega) (by omega))
+        obtain ⟨-, u, u', l, l3, dp, sl, bs, e1, hx', bump⟩ := word_gave Sv T (lg c hc) R h0 c0 fd fw u1 up k1 kp a1 ap (by rw [hI]; exact d)
+        obtain ⟨sl', bs'⟩ := seeds_ok H R h0 c0 sw u1 k1 fw Kg a1
         have wb := hw (p := bumpAt) (by omega) (by omega) bu
-        obtain ⟨l4, h4⟩ : ∃ l4 : List (UInt64 × UInt64), l4 = [((.ofNat (nameAt 0) : UInt64), (8 : UInt64)), (ε.at_ r1 aKey, 32), (.ofNat q, .ofNat n)] ++ [((.ofNat bumpAt : UInt64), (1 : UInt64))] := ⟨_, rfl⟩
+        obtain ⟨l4, h4⟩ : ∃ l4 : List (UInt64 × UInt64), l4 = [((.ofNat (nameAt 0) : UInt64), (8 : UInt64)), (ε.at_ r1 aKey, 32), w.slice ε] ++ [((.ofNat bumpAt : UInt64), (1 : UInt64))] := ⟨_, rfl⟩
         have n4 : l4.length = 4 := by rw [h4]; rfl
         refine ⟨u, u', _, l, l4, dp.trans hI, sl, e1, by rw [hx', dkey (by omega) (by have : aKey = 8 := rfl; omega)], hw (by omega) (by omega) g1, by rw [n4]; exact hw (by omega) (by omega) g2,
           ⟨fun i y hy => ?_, fun y hy => ?_⟩, ?_⟩
@@ -1711,9 +1755,9 @@ end
 /-! Needs of the calls that `deposit` makes. -/
 
 /-- An address is to be found whose number is a word of the heap; or its words are to be the key of the account in place `r`. -/
-def Need.isWordFind (r : Nat) (name : String) (r1 q n : Nat) (v : V) : Need → Bool
-  | .call nm us s _ _ => findsWord ⟨nm, us, s.cells, s.given, findNotes ++ [(0, bumpAt - heap)]⟩ name r1 q n v
-  | .fact l log _ => (List.range 4).any fun j => log.any fun c => findsWord c name r1 q n v && l = [⟨.eq, .old .b8 r (aKey + 8 * j), .new (c.given + j), true⟩]
+def Need.isWordFind (r : Nat) (name : String) (r1 : Nat) (w : Third) : Need → Bool
+  | .call nm us s _ _ => findsWord ⟨nm, us, s.cells, s.given, findNotes ++ [(0, bumpAt - heap)]⟩ name r1 w
+  | .fact l log _ => (List.range 4).any fun j => log.any fun c => findsWord c name r1 w && l = [⟨.eq, .old .b8 r (aKey + 8 * j), .new (c.given + j), true⟩]
 /-- Nothing is to be copied. -/
 def Need.isNoCopy : Need → Bool
   | .call nm us _ _ _ => nm = sysMemcpy && match us with | [_, _, .lit n] => n = 0 | _ => false
@@ -1729,20 +1773,20 @@ def Need.toldBy (nm : UInt32) (us : List V) (k : Nat) (notes : List (Nat × Nat)
 section
 variable {S : Runtime} {ε : Env} {U : List Nat} {C : Nat → Nat} {s : Sym} {g : GuestMem}
 
-theorem word_met (Sv : Serves S) (T : Tidy' S) (R : Reach ε U C) (h0 : 0 ∈ U) (c0 : C 0 = 32768) {name : String} {r r1 q n : Nat} {v : V} (u1 : r1 ∈ U) (up : rProg ∈ U) (k1 : aKey + 32 ≤ C r1) (kp : 32 ≤ C rProg)
+theorem word_met (Sv : Serves S) (T : Tidy' S) (R : Reach ε U C) (h0 : 0 ∈ U) (c0 : C 0 = 32768) {name : String} {r r1 : Nat} {w : Third} (fw : w.fine ε U C) (u1 : r1 ∈ U) (up : rProg ∈ U) (k1 : aKey + 32 ≤ C r1) (kp : 32 ≤ C rProg)
     (a1 : input ≤ ε.base r1 ∧ ε.base r1 < 2 ^ 41) (ap : input ≤ ε.base rProg ∧ ε.base rProg < 2 ^ 41) {k : Nat → UInt64} (hk : ∀ j, j < 4 → (V.old .b8 r (aKey + 8 * j)).val ε = k j)
-    (d : Derived S (dgOf ε.g0 (ε.at_ rProg 0)) [tagB name, dgB (dgOf ε.g0 (ε.at_ r1 aKey)), leB n (v.val ε)] (dg4 k)) {x : Need} (e : x.isWordFind r name r1 q n v = true) : x.met S ε U := by
+    (d : Derived S (dgOf ε.g0 (ε.at_ rProg 0)) [tagB name, dgB (dgOf ε.g0 (ε.at_ r1 aKey)), w.bytes ε] (dg4 k)) {x : Need} (e : x.isWordFind r name r1 w = true) : x.met S ε U := by
   cases x with
   | call nm us s =>
     intro _ _ g H
-    obtain ⟨-, m, -, -, -, -, -, h, -⟩ := finds_word Sv (c := ⟨nm, us, s.cells, s.given, findNotes ++ [(0, bumpAt - heap)]⟩) (fs := s.facts) H R h0 c0 e u1 up k1 kp a1 ap d
+    obtain ⟨-, m, -, -, -, -, -, h, -⟩ := finds_word Sv (c := ⟨nm, us, s.cells, s.given, findNotes ++ [(0, bumpAt - heap)]⟩) (fs := s.facts) H R h0 c0 e fw u1 up k1 kp a1 ap d
     exact ⟨m, h⟩
   | fact l log =>
     simp only [Need.isWordFind, List.any_eq_true, List.mem_range, Bool.and_eq_true, decide_eq_true_eq] at e
     obtain ⟨j, hj, c, hc, is, rfl⟩ := e
     intro lg _
     refine ⟨_, List.mem_singleton_self _, ?_⟩
-    have := (word_gave Sv T (lg c hc) R h0 c0 is u1 up k1 kp a1 ap d).1
+    have := (word_gave Sv T (lg c hc) R h0 c0 is fw u1 up k1 kp a1 ap d).1
     simp only [dg4, Dg.mk.injEq] at this
     obtain ⟨e0, e1, e2, e3⟩ := this
     show ((V.old .b8 r (aKey + 8 * j)).val ε == ε.gave (c.given + j)) = true

@@ -82,10 +82,10 @@ theorem run_pays {k : Nat} {c : Cx} {x : Left} {r : Dg} (run : Run H Q k c x r) 
     | deposit _ _ _ _ _ _ _ _ _ _ _ idle => exact ⟨fun _ => plain idle rfl, fun b => absurd idle b⟩
     | credit _ _ _ _ _ _ _ _ idle => exact ⟨fun _ => plain idle rfl, fun b => absurd idle b⟩
     | arrive _ _ _ _ _ _ _ _ idle => exact ⟨fun _ => plain idle rfl, fun b => absurd idle b⟩
-    | create _ _ _ _ _ _ _ _ _ _ _ idle => exact ⟨fun _ => plain idle rfl, fun b => absurd idle b⟩
-    | register _ _ _ idle => exact ⟨fun _ => plain idle rfl, fun b => absurd idle b⟩
-    | upgrade _ _ _ _ _ _ _ _ _ _ _ _ idle => exact ⟨fun _ => plain idle rfl, fun b => absurd idle b⟩
-    | refund _ k _ _ _ _ _ _ _ back what n idle _ _ _ _ _ hd | bounce _ k back what n _ _ idle _ _ hd _ _ _ =>
+    | create _ _ _ _ _ _ _ _ _ _ idle => exact ⟨fun _ => plain idle rfl, fun b => absurd idle b⟩
+    | register _ _ _ idle | mint _ _ _ idle => exact ⟨fun _ => plain idle rfl, fun b => absurd idle b⟩
+    | upgrade _ _ _ _ _ _ _ _ _ _ _ idle => exact ⟨fun _ => plain idle rfl, fun b => absurd idle b⟩
+    | bounce _ k back what n _ _ idle _ _ hd _ _ _ =>
       refine ⟨fun _ => ?_, fun b => absurd idle b⟩
       obtain ⟨ps, h, all⟩ := ih.1 idle
       refine ⟨[givenBack back n c.inbox] :: ps, by simp only [Left.add, h, List.flatten_cons], fun xs m => ?_⟩
@@ -179,9 +179,9 @@ theorem run_answers {k : Nat} {c : Cx} {x : Left} {r : Dg} (run : Run H Q k c x 
       exact ⟨ks' ++ ks, l' ++ l, fee, slot, by rw [chainFrom_append, ← et]; exact t,
         fun w => List.mem_append_right _ (by rw [chainFrom_append]; exact m (ew w))⟩
     cases step with
-    | tick _ idle | create _ _ _ _ _ _ _ _ _ _ _ idle | register _ _ _ idle | upgrade _ _ _ _ _ _ _ _ _ _ _ _ idle =>
+    | tick _ idle | create _ _ _ _ _ _ _ _ _ _ idle | register _ _ _ idle | mint _ _ _ idle | upgrade _ _ _ _ _ _ _ _ _ _ _ idle =>
       exact ⟨none_ (fun _ m => by cases m), fun b => absurd idle b⟩
-    | deposit _ _ _ _ _ _ _ _ _ _ _ idle | credit _ _ _ _ _ _ _ _ idle | refund _ _ _ _ _ _ _ _ _ _ _ _ idle =>
+    | deposit _ _ _ _ _ _ _ _ _ _ _ idle | credit _ _ _ _ _ _ _ _ idle =>
       exact ⟨none_ (fun _ m => by rw [List.mem_singleton.1 m]; exact show kValue ≠ kCall by decide), fun b => absurd idle b⟩
     | arrive _ _ _ _ _ _ _ _ idle =>
       exact ⟨none_ (fun _ m => by rw [List.mem_singleton.1 m]; exact show kAccount ≠ kCall by decide), fun b => absurd idle b⟩

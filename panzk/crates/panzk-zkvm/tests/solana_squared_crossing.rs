@@ -577,7 +577,7 @@ fn tokens_that_came_down_do_not_mix_with_the_ledgers_own() {
         mint.data[36..44].copy_from_slice(&supply.to_le_bytes());
         mint.data[45] = 1;
         let first = own.into_iter().chain([&mint]).map(|a| (at(&a.pubkey), step_account_of(a, &marks).unwrap())).collect();
-        let mut batch = Batch::new(nested().above.instance(), &Ledger::genesis(first, &[step::mint_entry(&at(&MINT))]).unwrap());
+        let mut batch = Batch::new(nested().above.instance(), &Ledger::genesis_with(first, &[], &[at(&MINT)]).unwrap());
         batch.deposit(at(&hers), 1_000_000).unwrap();
         for a in came {
             batch.arrive(at(&a.pubkey), a.lamports, [9; 4], marked(marks[&a.pubkey], &TOKEN, &a.data)).unwrap();

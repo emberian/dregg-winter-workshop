@@ -3,7 +3,7 @@
 //! venue state, the ledger and, for a note, the holder's note history.
 //! No batch, venue signature or new L2 state transition is involved.
 
-use super::{Ledger, OwingPort, Root, place, wide};
+use super::{Ledger, OwingPort, Root, wide};
 use crate::solana_squared::{
     autopoietic_venue::{AutopoieticLeg, AutopoieticMove, AutopoieticVenue, VenueKey, kernel_digest},
     dark_ladder::{DarkLadderKey, DarkLadderVault, write_ladder_vault},
@@ -98,8 +98,11 @@ pub struct StepExit {
 impl OwingPort {
     pub fn frozen_exit(&self, ledger: &Ledger, units: u64, state: Valuation<'_>) -> Result<StepExit, String> {
         let debt = OwingPort { owner: self.home, ..*self };
-        let balance = self.balance(ledger).map_err(|_| "invalid holder cell")?;
-        let liability = debt.balance(ledger).map_err(|_| "invalid debt cell")?;
+        // This quote opens the two cells under the exact key, as Quote::read
+        // and Quote::holder do. Another registered key with the same asset
+        // number must not prevent redemption of an existing frozen debt.
+        let balance = self.balance_at(ledger).map_err(|_| "invalid holder cell")?;
+        let liability = debt.balance_at(ledger).map_err(|_| "invalid debt cell")?;
         if units == 0 || balance < 0 || units > balance as u64 || liability >= 0 || balance as u64 > liability.unsigned_abs() {
             return Err("unbacked bearer claim".into());
         }
@@ -107,7 +110,7 @@ impl OwingPort {
         let mut issuer = [self.kind.to_le_bytes(), units.to_le_bytes()].concat();
         issuer.extend(open(&self.home)?);
         issuer.extend(open(&debt.key())?);
-        for s in ledger.registry.siblings(place(&self.vk())) { issuer.extend(bytes(&s)); }
+        issuer.extend(ledger.registry.way(&self.vk()).words().into_iter().flat_map(u64::to_le_bytes));
         state.write(ledger, &mut issuer)?;
         let quote = Quote::read(&wide(&ledger.root()), ledger.inbox, &issuer).map_err(|e| format!("frozen quote refused: {e:?}"))?;
         let holder = [open(&self.owner)?, open(&self.key())?].concat();

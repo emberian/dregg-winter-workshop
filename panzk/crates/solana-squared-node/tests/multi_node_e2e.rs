@@ -1706,7 +1706,7 @@ fn a_dead_committee_leaves_nothing_in_the_vault() {
     let escape = |key: &Root, recipient: [u8; 32], escape_data: Vec<u8>, signed: Option<[u8; 64]>, run: Option<[u8; 32]>| {
         let message = escape_message(&n.vault(), key, &recipient).to_vec();
         n.l1.execute_action(&L1Action::EscapeAccount {
-            place: key[0] as u32,
+            key: dsig_solana_wire::ledger_run::bytes(key),
             recipient,
             escape_data,
             ed25519_consent: signed.map(|s| ((addr(&holder), s, message), vec![])),
@@ -1784,8 +1784,7 @@ fn a_dead_committee_sends_the_accounts_home() {
     c.fetch(late.pubkey());
     c.is_there(late.pubkey(), 3);
     let (was, escape_data) = (n.l1.balance(&hers).unwrap(), unhex(&shows(&hers)["escape"]["self"]));
-    let place = key_of(&hers)[0] as u32;
-    let paid = n.l1.execute_action(&L1Action::EscapeAccount { place, recipient: hers, escape_data, ed25519_consent: None, onetime_consent_run: None }).unwrap();
+    let paid = n.l1.execute_action(&L1Action::EscapeAccount { key: hers, recipient: hers, escape_data, ed25519_consent: None, onetime_consent_run: None }).unwrap();
     assert_eq!(n.l1.balance(&hers).unwrap(), was + purse);
     println!("out of a dead network: a counter for {landed} units, one that no batch took in for {back}, a wallet's lamports for {paid}");
     assert_eq!(n.see().vault_lamports, rent + fees, "the fees are nobody's to take");

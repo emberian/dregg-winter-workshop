@@ -610,10 +610,12 @@ fn the_shapes_are_the_rooms() {
 
 // --- An account that a panel of arbiters lets go ---
 
-const ESCROW: Root = [606, 6, 6, 6];
+// The same pair as ClosedWorld.Ends.sharingTooth. Both sides of the leg descend through a shared digit.
+const ESCROW: Root = super::super::l1::SHARING.0;
+const COUNTERPARTY: Root = super::super::l1::SHARING.1;
 const LOCKED: i64 = 600;
 
-/// The trees of a panel of three of whom two decide, of the payee and of the payer, whose own account is the one under [`ONE`].
+/// The trees of a panel of three of whom two decide, of the payee and of the payer, whose own account is the one under [`COUNTERPARTY`].
 struct Escrow {
     trees: Vec<Keys>,
     payee: Keys,
@@ -628,7 +630,7 @@ fn escrow() -> (Escrow, Ledger) {
     let [payee, payer, own] = [54, 55, 56].map(|n| Keys::new([n; 32]));
     let sealers = panel::Sealers { answers: 2, trees: trees.iter().map(Keys::vk).collect() };
     let terms = panel::PanelTerms { root: sealers.root(), step: [8, 8, 8, 8], payee: payee.vk(), payer: payer.vk(), lamports: LOCKED as u64, asset: 0, amount: 0 };
-    let genesis = vec![(ESCROW, account(&terms.vk(), &panel::OPEN)), (ONE, account(&own.vk(), &ZERO))];
+    let genesis = vec![(ESCROW, account(&terms.vk(), &panel::OPEN)), (COUNTERPARTY, account(&own.vk(), &ZERO))];
     (Escrow { trees, payee, payer, own, sealers, terms }, Ledger::genesis(genesis, &[]).unwrap())
 }
 
@@ -642,14 +644,14 @@ impl Escrow {
     /// One transaction between the account and the other: `moves` lamports come into it, and `action` says why, of the leg's digest.
     fn step(&self, b: &mut Batch, salt: u64, after: Root, moves: i64, action: impl Fn(&Root) -> panel::PanelMove) -> panel::PanelLeg {
         let salt = [salt, 0, 0, 0];
-        let tx = tx_of(&salt, &[], [ESCROW, ONE].into_iter());
+        let tx = tx_of(&salt, &[], [ESCROW, COUNTERPARTY].into_iter());
         let (mine, others) = (Moves::lamports(moves), Moves::lamports(-moves - 5));
         let leg = b.leg_digest(&tx, &ESCROW, &after, &mine).unwrap();
-        let nonce = b.ledger().get(&ONE).and_then(Account::as_vk).unwrap().nonce;
-        let other = self.own.sign(nonce, &b.leg_digest(&tx, &ONE, &ZERO, &others).unwrap()).unwrap();
+        let nonce = b.ledger().get(&COUNTERPARTY).and_then(Account::as_vk).unwrap().nonce;
+        let other = self.own.sign(nonce, &b.leg_digest(&tx, &COUNTERPARTY, &ZERO, &others).unwrap()).unwrap();
         let legs = vec![
             StepLeg { key: ESCROW, commitment: after, moves: mine, auth: Auth::Claimed },
-            StepLeg { key: ONE, commitment: ZERO, moves: others, auth: Auth::Signed(other) },
+            StepLeg { key: COUNTERPARTY, commitment: ZERO, moves: others, auth: Auth::Signed(other) },
         ];
         b.transaction(&Transaction { salt, legs, fee: 5, ..Transaction::default() }).unwrap();
         panel::PanelLeg { terms: self.terms, action: action(&leg) }
@@ -658,7 +660,7 @@ impl Escrow {
     /// The account is given what it holds.
     fn locked(&self, from: &Ledger) -> (Batch, Shown) {
         let mut b = Batch::new(NAMES.instance(), from);
-        b.deposit(ONE, 1_000).unwrap();
+        b.deposit(COUNTERPARTY, 1_000).unwrap();
         let fund = self.step(&mut b, 90, panel::OPEN, LOCKED, |_| panel::PanelMove::Fund);
         (b, Shown::from(&fund))
     }
@@ -682,6 +684,26 @@ pub fn panel_batch() -> Closed {
 fn a_room_has_a_panel() {
     let room = ROOMS.iter().find(|r| r.0 == "panel").unwrap().1.counts().unwrap();
     println!("panel: {room:?}");
+    // Each split needs one lone-tree run, including its terminal lane (Lean rLone).
+    use dsig_solana_wire::places::{LEVELS, TREES};
+    let lone = (TREES - 1) * (LEVELS + 1);
+    let claims = super::super::l1::ROOMS.iter().find(|r| r.0 == "claims").unwrap().1.counts().unwrap();
+    for counts in [&room, &claims] {
+        assert_eq!(counts.activations[21], lone);
+        assert!(counts.activations[20] >= TREES - 1);
+    }
+    // All five accesses (one credit and two pairs of legs) traverse every digit.
+    let (e, mut from) = escrow();
+    from.acc = from.acc.at_full_depth();
+    let (mut b, funded) = e.locked(&from);
+    let paid = e.paid(&mut b, &e.seals(&[1, 2], 1, Outcome::Commit), &e.payee, LOCKED);
+    let step = SemTileCounts::of(&b.run().unwrap());
+    assert_eq!(step.activations[20], 5 * (TREES - 1));
+    assert!(step.fits(&claims), "{step:?}");
+    let full = Closed::of(b, NAMES, &[funded, Shown::from(&paid)]).unwrap();
+    let deep = SemTileCounts::of(&full.run().unwrap());
+    assert_eq!(deep.activations[20], step.activations[20]);
+    assert!(deep.fits(&room), "{deep:?}");
     let counts = SemTileCounts::of(&panel_batch().run().unwrap());
     assert!(counts.fits(&room), "{counts:?}");
     assert!(!counts.fits(&ROOMS[1].1.counts().unwrap()), "the room of keys has no lane of a program");
@@ -691,7 +713,17 @@ fn a_room_has_a_panel() {
 #[test]
 fn a_closed_batch_reads_the_seals_of_a_panel() {
     use Outcome::*;
+    use dsig_solana_wire::places::{digit, place};
     let (e, from) = escrow();
+    let [a, b] = [ESCROW, COUNTERPARTY].map(|k| place(&k));
+    assert_eq!(digit(&a, 0), digit(&b, 0));
+    assert_ne!(digit(&a, 1), digit(&b, 1));
+    for k in [ESCROW, COUNTERPARTY] {
+        let opening = from.open(&k);
+        assert_eq!(opening.byte_len(), opening.to_bytes().len());
+        assert_eq!(opening.byte_len(), super::super::settle::Opening::BYTES + 32 * super::super::DEPTH);
+        assert_eq!(opening.root(&k, from.get(&k).unwrap()), Some(from.root()));
+    }
     for (who, view, outcome) in [(&[0, 1][..], 0, Commit), (&[1, 2], 1, Commit), (&[0, 1, 2], 1, Commit), (&[0, 2], 7, Fail)] {
         let (mut b, funded) = e.locked(&from);
         let paid = e.paid(&mut b, &e.seals(who, view, outcome), if outcome == Commit { &e.payee } else { &e.payer }, LOCKED);

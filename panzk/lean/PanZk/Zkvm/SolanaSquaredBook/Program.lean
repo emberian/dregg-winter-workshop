@@ -13,10 +13,10 @@ roots and counters (`Cx`) and the running digests of what it leaves to others (`
 **What the book checks itself**: each opening and each new root; that what an execution moves in lamports and in one other
 asset comes to nothing; that no balance goes below zero; that the transaction was not done; that it is the transaction of
 the accounts it touches and pays the exits it names (`owed`); that a mint is registered and of its own asset, and none of
-lamports; that a new account takes no other's place; that the vault holds what leaves.
+lamports; that nothing is at a new account's address but lamports; that the vault holds what leaves.
 
-**What comes from above is never in the way** (`Liveness.lean`): `deposit` adds lamports to a key's account, `credit` to a Solana account or to
-a new one where the place is free, and `refund` gives them back where another account has the place. An entry may be a **call**: a Solana
+**What comes from above always has a place** (`Liveness.lean`): `deposit` adds lamports to a key's account, and `credit` to a Solana account or to
+a new one. No address is ever in another's way (`Places`). An entry may be a **call**: a Solana
 message whose signers signed it above. `call` takes one: its lamports go to the account that pays for the message, and the next thing
 to end is that message's transaction, whose evidence says `posted` where another's has signatures. `bounce` gives one back instead, and claims that its message does not run (`stuckOf`). A batch
 that takes a call in has done one or the other. Or it may be an **account** of a Solana program, with its data: `arrive` puts it at its address, or
@@ -60,9 +60,6 @@ def sigChains : Nat := 128
 /-- What the digits of a signed message add up to. Of 128 digits drawn evenly, one message in about eight thousand has this sum,
 and its signature is checked by `3 * 128 - 234 = 150` steps. -/
 def sigSum : Nat := 234
-
-/-- A digest as a number, its first word lowest. -/
-def Dg.nat (m : Dg) : Nat := m.a.toNat + 2 ^ 64 * (m.b.toNat + 2 ^ 64 * (m.c.toNat + 2 ^ 64 * m.d.toNat))
 
 /-- The value `k` steps along a chain from `x`. -/
 def walk (H : Comp) : Nat → Dg → Dg
@@ -269,9 +266,15 @@ def WriteOk (m : Dg) : Prop :=
 
 variable (H : Comp) (Q : Asked)
 
-/-- A leaf of the tree with root `r` at place `i` is `v`, and with `w` there the root is `r'`. -/
-def Put (i : Nat) (v w r r' : Dg) : Prop :=
-  ∃ sibs : List Dg, sibs.length = depth ∧ Path H Q sibs i v r ∧ Path H Q sibs i w r'
+/-- The set with the root `r` has nothing kept by `key`, and with the record `[key, y]` there its root is `r'`. -/
+structure Enters (key y r r' : Dg) : Prop where
+  hashed : ChainIn H Q Dg.zero [key, y]
+  put : Put H Q (slotOf key) Dg.zero (chain H [key, y]) r r'
+
+/-- The set with the root `r` has the record `[key, y]`. -/
+structure IsIn (key y r : Dg) : Prop where
+  hashed : ChainIn H Q Dg.zero [key, y]
+  put : ∃ r', Put H Q (slotOf key) (chain H [key, y]) (chain H [key, y]) r r'
 
 /-- The blocks of the root of `c`: the trees and counters, then the registry, then what L1 holds. -/
 def accBlocks (c : Cx) : List Dg := [c.acc, c.done, ⟨c.fees, c.inbox, 0#64, 0#64⟩]
@@ -297,7 +300,7 @@ inductive Step : Nat → Cx → Left → Cx → Prop where
       (put : Put H Q (slotOf k) (if there then chain H (solRec k x m) else Dg.zero) (chain H (solRec k x' m')) c.acc acc')
       (hw : ChainIn H Q Dg.zero [if there then chain H (solRec k x m) else Dg.zero, chain H (solRec k x' m')])
       (ha : ChainIn H Q Dg.zero (assetOfL k)) (hn : Q c.nm k)
-      (minted : m'.a = 3#64 → m'.c = (mintOf H k).a ∧ ∃ r, Put H Q (slotOf (mintOf H k)) (mintOf H k) (mintOf H k) c.reg r)
+      (minted : m'.a = 3#64 → m'.c = (mintOf H k).a ∧ IsIn H Q (idKey (mintOf H k).a) (mintOf H k) c.reg)
       (he : ChainIn H Q c.ev [⟨6#64, 0#64, 0#64, 0#64⟩,
         chain H [if there then chain H (solRec k x m) else Dg.zero, chain H (solRec k x' m')]]) :
       Step 7 c {}
@@ -332,19 +335,19 @@ inductive Step : Nat → Cx → Left → Cx → Prop where
                  ev := chainFrom H c.ev [⟨8#64, x.n, x.kind, 0#64⟩, x.to, x.data] }
   | finish (c : Cx) (fee : Word) (done' : Dg) (opened : c.op ≠ 0#64) (some_ : c.op = 2#64 ∨ c.wr = 1#64) (ran : c.wr ≠ 2#64) (amount : fee.toNat < lim)
       (native : c.fn + fee = 0#64) (other : c.fv = 0#64) (fees : (c.fees + fee).toNat < lim) (named : c.nm = c.tx)
-      (paid : c.pay = Dg.zero) (put : Put H Q (slotOf c.tx) Dg.zero c.tx c.done done') (he : Q c.ev (evEnd fee c.slot)) :
+      (paid : c.pay = Dg.zero) (put : Enters H Q c.tx Dg.zero c.done done') (he : Q c.ev (evEnd fee c.slot)) :
       Step 10 c { claims := if c.wr = 1#64 then [H c.ev (evEnd fee c.slot)] else [], acts := 1 }
         { c with done := done', fees := c.fees + fee, op := 0#64 }
   /-- A change of key, for the nonce `n` as a leg is, on to the next generation of one-time keys. The present key signs it, or that it agrees is a claim. -/
-  | upgrade (c : Cx) (k vk m fl cm pt vk' acc' done' r : Dg) (signed : Bool) (idle : c.op = 0#64)
+  | upgrade (c : Cx) (k vk m fl cm pt vk' acc' done' : Dg) (signed : Bool) (idle : c.op = 0#64)
       (n : Word) (turn : MayBe m.b n) (tag : m.a = tagPlain ∨ m.a = tagFloor) (room : nextFirst n ≠ 0#64) (some_ : vk' ≠ Dg.zero)
-      (known : Put H Q (slotOf vk') vk' vk' c.reg r)
+      (known : IsIn H Q vk' Dg.zero c.reg)
       (old : ChainIn H Q Dg.zero [k, vk, m, fl, cm, pt])
       (new : ChainIn H Q Dg.zero [k, vk', ⟨m.a, nextFirst n, m.c, m.d⟩, fl, cm, pt])
       (put : Put H Q (slotOf k) (chain H [k, vk, m, fl, cm, pt]) (chain H [k, vk', ⟨m.a, nextFirst n, m.c, m.d⟩, fl, cm, pt]) c.acc acc')
       (hu : ChainIn H Q Dg.zero (handoverOf k vk' n)) (hc : ChainIn H Q Dg.zero (consentOf vk (chain H (handoverOf k vk' n))))
       (hf : ChainIn H Q Dg.zero (floorOf fl vk'))
-      (putDone : Put H Q (slotOf (chain H (handoverOf k vk' n))) Dg.zero (chain H (handoverOf k vk' n)) c.done done')
+      (putDone : Enters H Q (chain H (handoverOf k vk' n)) Dg.zero c.done done')
       (sig : signed = true → n.toNat % 2 ^ keyDepth < changeKeys ∧ ∃ ps path, SigOk H Q vk n.toNat (chain H (changeOf H vk k vk' n c.inst)) ps path) :
       Step 11 c { claims := (if signed then [] else [chain H (consentOf vk (chain H (handoverOf k vk' n)))]) ++
           (if m.a = tagFloor then [chain H (floorOf fl vk')] else []), acts := 1 }
@@ -355,12 +358,6 @@ inductive Step : Nat → Cx → Left → Cx → Prop where
       (old : ChainIn H Q Dg.zero (solRec k x m)) (new : ChainIn H Q Dg.zero (solRec k x ⟨m.a, m.b + n, m.c, m.d⟩))
       (put : Put H Q (slotOf k) (if there then chain H (solRec k x m) else Dg.zero) (chain H (solRec k x ⟨m.a, m.b + n, m.c, m.d⟩)) c.acc acc') :
       Step 12 c { deposits := [⟨k, n, kValue, data⟩], acts := 1 } { c with acc := acc', inbox := c.inbox + 1#64, vault := c.vault + n }
-  | refund (c : Cx) (k j x m fl cm pt r back what : Dg) (n : Word) (idle : c.op = 0#64) (room : c.inbox + 1#64 ≠ 0#64) (amount : n.toNat < lim)
-      (other : j ≠ k) (leaf : ChainIn H Q Dg.zero [j, x, m, fl, cm, pt])
-      (taken : Put H Q (slotOf k) (chain H [j, x, m, fl, cm, pt]) (chain H [j, x, m, fl, cm, pt]) c.acc r)
-      (hd : Q back what) :
-      Step 13 c { deposits := [⟨k, n, kValue, carried H back what⟩], exits := [givenBack back n c.inbox], acts := 1 }
-        { c with inbox := c.inbox + 1#64 }
   /-- A call is taken: its lamports go to the account that pays for the message, and the message's transaction is open. No other item can
   come before that transaction's end, and it does not end without evidence of what the message did. -/
   | call (c : Cx) (k x m acc' back s tx pay : Dg) (there : Bool) (n : Word) (idle : c.op = 0#64) (room : c.inbox + 1#64 ≠ 0#64)
@@ -387,17 +384,17 @@ inductive Step : Nat → Cx → Left → Cx → Prop where
       (old : ChainIn H Q Dg.zero (solRec k emptyData ⟨1#64, l, 0#64, 0#64⟩)) (new : ChainIn H Q Dg.zero (solRec k what ⟨1#64, l + n, 0#64, 0#64⟩))
       (put : Put H Q (slotOf k) (if there then chain H (solRec k emptyData ⟨1#64, l, 0#64, 0#64⟩) else Dg.zero)
         (chain H (solRec k what ⟨1#64, l + n, 0#64, 0#64⟩)) c.acc acc') (hd : Q back what) :
-      Step 18 c { deposits := [⟨k, n, kAccount, carried H back what⟩], acts := 1 }
+      Step 13 c { deposits := [⟨k, n, kAccount, carried H back what⟩], acts := 1 }
         { c with acc := acc', inbox := c.inbox + 1#64, vault := c.vault + n }
   /-- An entry of tokens goes back whole: the book keeps no asset of the layer above but lamports. `kind` is `kToken` with the mint's decimals in its second byte, and
   `mint` the mint's address. -/
   | tokens (c : Cx) (k back mint : Dg) (n kind : Word) (token : kind &&& 0xff#64 = kToken) (low : kind.toNat < 2 ^ 16) (idle : c.op = 0#64)
       (room : c.inbox + 1#64 ≠ 0#64) (hd : Q back mint) :
-      Step 19 c { deposits := [⟨k, n, kind, carried H back mint⟩], exits := [⟨back, n, kind, mint⟩], acts := 1 }
+      Step 18 c { deposits := [⟨k, n, kind, carried H back mint⟩], exits := [⟨back, n, kind, mint⟩], acts := 1 }
         { c with inbox := c.inbox + 1#64 }
   /-- An account of a key, at the address of what it is made of (`homeOf`). `l` lamports are there already, or nothing is. -/
-  | create (c : Cx) (k vk fl cm acc' r : Dg) (floored there : Bool) (number l : Word) (idle : c.op = 0#64) (some_ : vk ≠ Dg.zero)
-      (plain : floored = false → fl = Dg.zero) (known : Put H Q (slotOf vk) vk vk c.reg r)
+  | create (c : Cx) (k vk fl cm acc' : Dg) (floored there : Bool) (number l : Word) (idle : c.op = 0#64) (some_ : vk ≠ Dg.zero)
+      (plain : floored = false → fl = Dg.zero) (known : IsIn H Q vk Dg.zero c.reg)
       (home : ChainIn H Q Dg.zero (homeOf floored vk fl cm number)) (at_ : k = chain H (homeOf floored vk fl cm number))
       (old : ChainIn H Q Dg.zero (solRec k emptyData ⟨1#64, l, 0#64, 0#64⟩))
       (new : ChainIn H Q Dg.zero [k, vk, ⟨if floored then tagFloor else tagPlain, 0#64, 0#64, 0#64⟩, fl, cm, if there then ⟨1#64, l, 0#64, 0#64⟩ else Dg.zero])
@@ -405,7 +402,11 @@ inductive Step : Nat → Cx → Left → Cx → Prop where
         (chain H [k, vk, ⟨if floored then tagFloor else tagPlain, 0#64, 0#64, 0#64⟩, fl, cm, if there then ⟨1#64, l, 0#64, 0#64⟩ else Dg.zero]) c.acc acc')
       (hf : ChainIn H Q Dg.zero (floorOf fl vk)) :
       Step 14 c { claims := if floored then [chain H (floorOf fl vk)] else [], acts := 1 } { c with acc := acc' }
-  | register (c : Cx) (vk reg' : Dg) (idle : c.op = 0#64) (some_ : vk.a ≠ 0#64) (put : Put H Q (slotOf vk) Dg.zero vk c.reg reg') :
+  | register (c : Cx) (vk reg' : Dg) (idle : c.op = 0#64) (some_ : vk.a ≠ 0#64) (put : Enters H Q vk Dg.zero c.reg reg') :
+      Step 15 c { acts := 1 } { c with reg := reg' }
+  /-- A mint is registered by its address, so whoever wants the id of another's asset has to find an address with it. -/
+  | mint (c : Cx) (k reg' : Dg) (idle : c.op = 0#64) (some_ : (mintOf H k).a ≠ 0#64) (hashed : ChainIn H Q Dg.zero (assetOfL k))
+      (put : Enters H Q (idKey (mintOf H k).a) (mintOf H k) c.reg reg') :
       Step 15 c { acts := 1 } { c with reg := reg' }
 
 /-- From an item to the end of the tape: what was left, and the last root. -/
@@ -600,14 +601,32 @@ def SigLeft (n : Nat) (m acc : Dg) (sum : Word) (key : Dg) : Prop :=
   n ≠ 0 → ∃ xs : List Dg, xs.length = 4 * n ∧ EndsIn H Q xs m.nat ∧ ChainIn H Q acc (ends H xs m.nat) ∧
     chainFrom H acc (ends H xs m.nat) = key ∧ sum + w64 (digitSum (4 * n) m.nat) = w64 sigSum
 
+/-- `n` levels over the leaf `x` at `idx`, all other leaves being `e`: the root. -/
+def Lone (idx n : Nat) (x e r : Dg) : Prop :=
+  idx < 2 ^ n ∧ r = treeRoot H n (set (fun _ => e) idx x) ∧ TreeIn H Q n (set (fun _ => e) idx x)
+
+/-- Under the digit `q` of its place, the key numbered `i` has `v` in the tree `T`, and with `w` there instead it is `T'`. -/
+def Under32 (i : Nat) (v w : Dg) (q : Nat) (T T' : Dg) : Prop :=
+  ∃ (u u' : Dg) (sibs : List Dg), sibs.length = 32 ∧ Path H Q sibs (digit q (placeOf H i)) u T ∧ Path H Q sibs (digit q (placeOf H i)) u' T' ∧ Rises H Q i v w (q + 1) u u'
+
+/-- `x` is what is left of the place of the key numbered `i` after its first `q` digits. -/
+def LeftOf (x : Dg) (q i : Nat) : Prop := x.nat = placeOf H i / 2 ^ (32 * q)
+
 /-! ## The programs -/
 
-/-- Call the region of the next item, whose tag is the first word of cell `p`; its own cells follow. The regions below
-`3` are not items. -/
+/-- How many regions are items: those from `3` on. -/
+def items : Nat := 16
+def rTree : Nat := 19
+def rNest : Nat := 20
+def rLone : Nat := 21
+
+/-- Call the region of the next item, whose tag is the first word of cell `p`; its own cells follow. -/
 def jumpM (p : W .u64) (c : CW) : SemM (W .u64) := do
   let t ← consReadW p.toConsPtr
-  let two ← constW 2#64
-  requireLtW two t.1
+  let three ← constW 3#64
+  let k ← t.1 -w three
+  let all ← constW (BitVec.ofNat 64 items)
+  requireLtW k all
   let q ← addKW p 2#64
   callW t.1 q q c.wires
 
@@ -621,20 +640,42 @@ def climbM (sib idx : W .u64) (levels : Word) (v w : DW) : SemM (DW × DW) := do
   let y ← readD r.2
   pure (x, y)
 
-/-- Replace the leaf `v` of the tree with root `r` at the place of `key` by `w`: the new root. -/
-def putM (sib : W .u64) (key : DW) (v w r : DW) : SemM DW := do
-  let hi ← shlW key.a 32
-  let idx ← shrW hi 32
-  let x ← climbM sib idx (BitVec.ofNat 64 depth) v w
+/-- The two digests at `p`, two records. -/
+def rootsM (p : W .u64) : SemM (DW × DW) := do
+  let r ← consReadW p.toConsPtr
+  let x ← readD r.1
+  let y ← readD r.2
+  pure (x, y)
+
+/-- The key whose place is `at_` has `v` in the map with root `r`: the root with `w` there. What shows it is at `sib`. -/
+def placeM (sib : W .u64) (at_ v w r : DW) : SemM DW := do
+  let t ← constW (BitVec.ofNat 64 rTree)
+  let q ← constW 0#64
+  let p ← callW t sib q (at_.wires ++ (v.wires ++ w.wires))
+  let x ← rootsM p
   sameD x.1 r
   pure x.2
 
-/-- `e` is a leaf of the tree with root `r`, at its own place. -/
-def memberM (sib : W .u64) (e r : DW) : SemM Unit := do
-  let hi ← shlW e.a 32
-  let idx ← shrW hi 32
-  let x ← climbM sib idx (BitVec.ofNat 64 depth) e e
-  sameD x.1 r
+/-- The same, of the key itself. -/
+def putM (sib : W .u64) (key v w r : DW) : SemM DW := do
+  let zero ← constW 0#64
+  let at_ ← hashD ⟨zero, zero, zero, zero⟩ key
+  placeM sib at_ v w r
+
+/-- `Enters`: the new root. -/
+def enterM (sib : W .u64) (key y r : DW) : SemM DW := do
+  let zero ← constW 0#64
+  let z : DW := ⟨zero, zero, zero, zero⟩
+  let at_ ← hashD z key
+  let x ← hashD at_ y
+  placeM sib at_ z x r
+
+/-- `IsIn`. -/
+def memberM (sib : W .u64) (key y r : DW) : SemM Unit := do
+  let zero ← constW 0#64
+  let at_ ← hashD ⟨zero, zero, zero, zero⟩ key
+  let x ← hashD at_ y
+  let _ ← placeM sib at_ x x r
 
 /-- `PortAdd`. -/
 def portM (p : DW) (d0 a d1 zero : W .u64) : SemM DW := do
@@ -706,6 +747,138 @@ def climbProg : SemM (W .u64) := do
     let y ← allocD w
     consAllocW x.fromHashPtr y.fromHashPtr)
   muxW more r (⟨e.id⟩ : W .u64)
+
+/-- A digest as a number, 32 bits to the right. -/
+def shiftD (x : DW) : SemM DW := do
+  let a₀ ← shrW x.a 32
+  let a₁ ← shlW x.b 32
+  let a ← a₀ ||w a₁
+  let b₀ ← shrW x.b 32
+  let b₁ ← shlW x.c 32
+  let b ← b₀ ||w b₁
+  let c₀ ← shrW x.c 32
+  let c₁ ← shlW x.d 32
+  let c ← c₀ ||w c₁
+  let d ← shrW x.d 32
+  pure ⟨a, b, c, d⟩
+
+/-- The digit `q` of the place `x`, `q` below eight. -/
+def digitM (x : DW) (q : W .u64) : SemM (W .u64) := do
+  let b₀ ← bit0W q
+  let q₁ ← shrW q 1
+  let b₁ ← bit0W q₁
+  let q₂ ← shrW q 2
+  let b₂ ← bit0W q₂
+  let l ← muxW b₁ x.b x.a
+  let h ← muxW b₁ x.d x.c
+  let w ← muxW b₂ h l
+  let r ← shrW w 32
+  let y ← muxW b₀ r w
+  let t ← shlW y 32
+  shrW t 32
+
+/-- `19`: one tree of the 32 levels over a digit. Carried: what is left of the key's place, and what the key has and gets; `arg1` is the digit's number. At `p`: `(siblings, whether
+the leaf is more than the key's own)`, `_`; what shows that follows. Returns the roots before and after. -/
+def treeProg : SemM (W .u64) := do
+  let p ← arg0W
+  let q ← arg1W
+  let at_ : DW := dwAt 2
+  let v : DW := dwAt 6
+  let w : DW := dwAt 10
+  let (sib, how) ← consReadW p.toConsPtr
+  let more ← bit0W how
+  let below ← withGuard more (do
+    let p' ← addKW p 2#64
+    let nest ← constW (BitVec.ofNat 64 rNest)
+    let o ← callW nest p' q (at_.wires ++ (v.wires ++ w.wires))
+    rootsM o)
+  let u ← muxD more below.1 v
+  let u' ← muxD more below.2 w
+  let hi ← shlW at_.a 32
+  let idx ← shrW hi 32
+  let one ← constW 1#64
+  let levels ← constW 32#64
+  callW one sib levels (idx :: (u.wires ++ u'.wires))
+
+/-- `20`: a leaf that is more than the key's own: the tree of several, or another key's record, for which the two get a tree. Carried as in `18`. At `p`: `(what shows the tree
+of the next digit, how)`; then the other key and the five blocks of its record, or one. The lowest bit of `how` says whether it is another's record, and the next whether that has six blocks. -/
+def nestProg : SemM (W .u64) := do
+  let p ← arg0W
+  let q ← arg1W
+  let at_ : DW := dwAt 2
+  let v : DW := dwAt 6
+  let w : DW := dwAt 10
+  let zero ← constW 0#64
+  let z : DW := ⟨zero, zero, zero, zero⟩
+  let (next, how) ← consReadW p.toConsPtr
+  let one ← constW 1#64
+  let q' ← q +w one
+  let seven ← constW 7#64
+  requireLtW q seven
+  let left ← shiftD at_
+  let tree ← constW (BitVec.ofNat 64 rTree)
+  let o ← callW tree next q' (left.wires ++ (v.wires ++ w.wires))
+  let T ← rootsM o
+  let down ← hashD z T.1
+  let new ← hashD z T.2
+  let split ← bit0W how
+  let how' ← shrW how 1
+  let long ← bit0W how'
+  let p₁ ← addKW p 2#64
+  let j ← readD p₁
+  let p₂ ← addKW p 4#64
+  let b ← readD p₂
+  let place ← hashD z j
+  let short ← hashD place b
+  let p₃ ← addKW p 6#64
+  let b₂ ← readD p₃
+  let p₄ ← addKW p 8#64
+  let b₃ ← readD p₄
+  let p₅ ← addKW p 10#64
+  let b₄ ← readD p₅
+  let p₆ ← addKW p 12#64
+  let b₅ ← readD p₆
+  let six ← chainM short [b₂, b₃, b₄, b₅]
+  let x ← muxD long six short
+  let idx ← digitM place q'
+  withGuard split (do
+    sameD v z
+    let lone ← constW (BitVec.ofNat 64 rLone)
+    let levels ← constW 32#64
+    let o ← callW lone zero levels (idx :: (x.wires ++ z.wires))
+    let t ← readD o
+    sameD t T.1)
+  let u ← muxD split x down
+  let a ← allocD u
+  let c ← allocD new
+  let ret ← consAllocW a.fromHashPtr c.fromHashPtr
+  pure ret.fromConsPtr
+
+/-- `21`: one lane a level of a tree with one leaf `x` at `idx`, all others being `e` (`Lone`). -/
+def loneProg : SemM (W .u64) := do
+  let p ← arg0W
+  let n ← arg1W
+  let idx ← carryInW 0
+  let x : DW := dwAt 3
+  let e : DW := dwAt 7
+  let zero ← constW 0#64
+  let one ← constW 1#64
+  let self ← constW (BitVec.ofNat 64 rLone)
+  let more ← neZeroW n
+  let r ← withGuard more (do
+    let odd ← bit0W idx
+    let l ← muxD odd e x
+    let r ← muxD odd x e
+    let x' ← hashD l r
+    let e' ← hashD e e
+    let idx' ← shrW idx 1
+    let n' ← n -w one
+    callNextW self p n' (idx' :: (x'.wires ++ e'.wires)))
+  let last ← ~w more
+  let o ← withGuard last (do
+    requireEqW idx zero
+    allocD x)
+  muxW more r (⟨o.id⟩ : W .u64)
 
 /-- A chain's value at `p`, walked to the chain's end from the place the two bits of `w` at `off` say, and hashed into `acc`; `sum`
 with those bits added. An even digit is one step from the next odd one, and a digit below two is two steps from the one two above. -/
@@ -925,10 +1098,10 @@ def tokenM (m : DW) (zero three : W .u64) : SemM (W .u64) := do
   muxW u neg m.d
 
 /-- A mint at `k` is of the asset of its entry `e`, which is registered. -/
-def mintedM (mint : W .mask) (rsib a : W .u64) (e reg : DW) : SemM Unit :=
+def mintedM (mint : W .mask) (rsib a zero : W .u64) (e reg : DW) : SemM Unit :=
   withGuard mint (do
     requireEqW a e.a
-    memberM rsib e reg)
+    memberM rsib ⟨zero, e.a, zero, zero⟩ e reg)
 
 /-- `7`: the key; data and block before; data and block after; `(siblings, whether it was there)`, `(siblings of the mint in
 the registry, _)`. -/
@@ -978,7 +1151,7 @@ def writeProg : SemM (W .u64) := do
   let ev ← chainM c.ev [⟨six, zero, zero, zero⟩, w]
   let nm ← hashD c.nm k
   let e ← chainM z [k, ⟨two, zero, zero, zero⟩]
-  let _ ← mintedM mint rsib m'.c e c.reg
+  let _ ← mintedM mint rsib m'.c zero e c.reg
   let q ← addKW p 12#64
   jumpM q { c with acc, nm, ev, fn, fa := f₂.1, fv := f₂.2, wr := one }
 
@@ -1130,7 +1303,7 @@ def finishProg : SemM (W .u64) := do
   amountM fees
   sameD c.nm c.tx
   sameD c.pay z
-  let done ← putM sib c.tx z c.tx c.done
+  let done ← enterM sib c.tx z c.done
   let nine ← constW 9#64
   let e ← hashD c.ev ⟨nine, fee, c.slot, zero⟩
   let cl ← withGuard wrote (hashD c.claims e)
@@ -1197,7 +1370,7 @@ def upgradeProg : SemM (W .u64) := do
   let nonce ← nextNonceM n one
   let ok ← neZeroW vk'.a
   requireW ok
-  memberM rsib vk' c.reg
+  memberM rsib vk' z c.reg
   let old ← chainM z [k, vk, m, fl, cm, pt]
   let new ← chainM z [k, vk', ⟨m.a, nonce, m.c, m.d⟩, fl, cm, pt]
   let acc ← putM sib k old new c.acc
@@ -1205,7 +1378,7 @@ def upgradeProg : SemM (W .u64) := do
   let four ← constW 4#64
   let five ← constW 5#64
   let u ← chainM z [k, vk', ⟨three, n, zero, zero⟩]
-  let done ← putM dsib u z u c.done
+  let done ← enterM dsib u z c.done
   let h ← chainM z [vk, u, ⟨four, zero, zero, zero⟩]
   let f ← chainM z [fl, vk', ⟨five, zero, zero, zero⟩]
   let c₁ ← agreeM z h vk c.inst c.claims how n salt sig ksib zero
@@ -1303,35 +1476,6 @@ def backM (c : CW) (p : W .u64) (k : DW) (n kind zero one : W .u64) : SemM (W .u
   let exits ← chainM c.exits [back, ⟨c.inbox, zero, zero, zero⟩, ⟨two, n, three, zero⟩]
   pure (inbox, deposits, exits, acts, what)
 
-/-- `13`: the key an entry is for; the record at its place, another key's; `(amount, siblings)`, `_`; who has it back; what it carried. -/
-def refundProg : SemM (W .u64) := do
-  let p ← arg0W
-  let c := cw
-  let zero ← constW 0#64
-  let one ← constW 1#64
-  let z : DW := ⟨zero, zero, zero, zero⟩
-  requireEqW c.op zero
-  let k ← readD p
-  let p₁ ← addKW p 2#64
-  let (j, x, m, fl, cm, pt) ← readVk p₁
-  let p₂ ← addKW p 14#64
-  let (n, sib) ← consReadW p₂.toConsPtr
-  let e₁ ← j.a === k.a
-  let e₂ ← j.b === k.b
-  let e₃ ← j.c === k.c
-  let e₄ ← j.d === k.d
-  let e₅ ← e₁ &&w e₂
-  let e₆ ← e₅ &&w e₃
-  let e₇ ← e₆ &&w e₄
-  let ne ← ~w e₇
-  requireW ne
-  let leaf ← chainM z [j, x, m, fl, cm, pt]
-  let _ ← putM sib k leaf leaf c.acc
-  let p₃ ← addKW p 16#64
-  let (inbox, deposits, exits, acts, _) ← backM c p₃ k n zero zero one
-  let q ← addKW p 20#64
-  jumpM q { c with inbox, deposits, exits, acts }
-
 /-- `17`: whom a call or an account was for; who has it back; what it carried; `(amount, kind)`. The claim names the root of the state it is in. -/
 def bounceProg : SemM (W .u64) := do
   let p ← arg0W
@@ -1358,7 +1502,7 @@ def bounceProg : SemM (W .u64) := do
   let q ← addKW p 8#64
   jumpM q { c with inbox, deposits, exits, claims, acts }
 
-/-- `18`: the address; `(amount, siblings)`; `(whether an account is there, its lamports)`; who has the entry back; the account's digest. -/
+/-- `13`: the address; `(amount, siblings)`; `(whether an account is there, its lamports)`; who has the entry back; the account's digest. -/
 def arriveProg : SemM (W .u64) := do
   let p ← arg0W
   let c := cw
@@ -1395,7 +1539,7 @@ def arriveProg : SemM (W .u64) := do
   let q ← addKW p 8#64
   jumpM q { c with acc, inbox, vault, deposits, acts }
 
-/-- `19`: whom tokens were for; who has them back; the mint; `(amount, kind)`. -/
+/-- `18`: whom tokens were for; who has them back; the mint; `(amount, kind)`. -/
 def tokensProg : SemM (W .u64) := do
   let p ← arg0W
   let c := cw
@@ -1450,7 +1594,7 @@ def createProg : SemM (W .u64) := do
   let tag ← muxW floored a b
   let ok ← neZeroW vk.a
   requireW ok
-  memberM rsib vk c.reg
+  memberM rsib vk z c.reg
   let k ← chainM z [vk, fl, cm, ⟨tag, number, zero, zero⟩]
   let ea ← constW emptyData.a
   let eb ← constW emptyData.b
@@ -1469,8 +1613,8 @@ def createProg : SemM (W .u64) := do
   let q ← addKW p 10#64
   jumpM q { c with acc, claims, acts }
 
-/-- `15`: a verifier key, or the entry of a mint (`mintOf`); `(siblings in the registry, _)`. Its first word is no zero: that
-is lamports' id. -/
+/-- `15`: a verifier key, or the address of a mint; `(siblings in the registry, whether it is a mint)`. The first word of a key is no zero, and so with the id of an asset, zero
+being lamports'. -/
 def registerProg : SemM (W .u64) := do
   let p ← arg0W
   let c := cw
@@ -1478,12 +1622,18 @@ def registerProg : SemM (W .u64) := do
   let one ← constW 1#64
   let z : DW := ⟨zero, zero, zero, zero⟩
   requireEqW c.op zero
-  let vk ← readD p
+  let x ← readD p
   let p₁ ← addKW p 2#64
-  let (sib, _) ← consReadW p₁.toConsPtr
-  let ok ← neZeroW vk.a
+  let (sib, kind) ← consReadW p₁.toConsPtr
+  let mint ← bit0W kind
+  let two ← constW 2#64
+  let m ← chainM z [x, ⟨two, zero, zero, zero⟩]
+  let key ← muxD mint ⟨zero, m.a, zero, zero⟩ x
+  let y ← muxD mint m z
+  let first ← muxW mint m.a x.a
+  let ok ← neZeroW first
   requireW ok
-  let reg ← putM sib vk z vk c.reg
+  let reg ← enterM sib key y c.reg
   let acts ← c.acts +w one
   let q ← addKW p 4#64
   jumpM q { c with reg, acts }
@@ -1528,21 +1678,23 @@ def exitSrc : SemSrc := SemM.regionC 9 "ssq_exit" 1 ncarry exitProg
 def finishSrc : SemSrc := SemM.regionC 10 "ssq_end" 1 ncarry finishProg
 def upgradeSrc : SemSrc := SemM.regionC 11 "ssq_upgrade" 1 ncarry upgradeProg
 def creditSrc : SemSrc := SemM.regionC 12 "ssq_credit" 1 ncarry creditProg
-def refundSrc : SemSrc := SemM.regionC 13 "ssq_refund" 1 ncarry refundProg
+def arriveSrc : SemSrc := SemM.regionC 13 "ssq_arrive" 1 ncarry arriveProg
 def createSrc : SemSrc := SemM.regionC 14 "ssq_create" 1 ncarry createProg
 def registerSrc : SemSrc := SemM.regionC 15 "ssq_register" 1 ncarry registerProg
 def callSrc : SemSrc := SemM.regionC 16 "ssq_call" 1 ncarry callProg
 def bounceSrc : SemSrc := SemM.regionC 17 "ssq_bounce" 1 ncarry bounceProg
-def arriveSrc : SemSrc := SemM.regionC 18 "ssq_arrive" 1 ncarry arriveProg
-def tokensSrc : SemSrc := SemM.regionC 19 "ssq_tokens" 1 ncarry tokensProg
+def tokensSrc : SemSrc := SemM.regionC 18 "ssq_tokens" 1 ncarry tokensProg
+def treeSrc : SemSrc := SemM.regionC rTree "ssq_tree" 1 12 treeProg
+def nestSrc : SemSrc := SemM.regionC rNest "ssq_nest" 1 12 nestProg
+def loneSrc : SemSrc := SemM.regionC rLone "ssq_lone" 1 9 loneProg
 
 /-- **The SolanaSquared step book.** -/
 def solanaSquaredStepBook : SemBook where
-  name := "solana_squared_step_v6"
+  name := "solana_squared_step_v7"
   hashKind := .turboShake12
   rootMode := .arenaHashPtr
   srcs := [entrySrc, climbSrc, sigSrc, haltSrc, tickSrc, depositSrc, beginSrc, writeSrc, legSrc, exitSrc, finishSrc, upgradeSrc,
-    creditSrc, refundSrc, createSrc, registerSrc, callSrc, bounceSrc, arriveSrc, tokensSrc]
+    creditSrc, arriveSrc, createSrc, registerSrc, callSrc, bounceSrc, tokensSrc, treeSrc, nestSrc, loneSrc]
 
 /-- Four public argument words, the instance; thirteen public outputs, `Ac.words`. -/
 def stepAbi : StateAbi := ⟨4, 13⟩
@@ -1559,7 +1711,11 @@ def stepContractsAt (budget : Option Nat) : BookContracts solanaSquaredStepBook
   | 1, mem, _, n, cs, ret =>
       Climbs H Q (cs.getD 0 0#64).toNat n.toNat (dgAt cs 1) (dgAt cs 5) (recAt mem (mem ret).1) (recAt mem (mem ret).2)
   | 2, mem, _, n, cs, ret => SigLeft H Q n.toNat (dgAt cs 0) (dgAt cs 4) (cs.getD 8 0#64) (recAt mem ret)
-  | k + 3, mem, _, _, cs, ret => ItemAt H Q budget (k + 3) mem (Cx.of cs) (Ac.of cs) ret
+  | k + 3, mem, _, n, cs, ret =>
+      if k < items then ItemAt H Q budget (k + 3) mem (Cx.of cs) (Ac.of cs) ret
+      else if k + 3 = rTree then ∀ i, LeftOf H (dgAt cs 0) n.toNat i → Under32 H Q i (dgAt cs 4) (dgAt cs 8) n.toNat (recAt mem (mem ret).1) (recAt mem (mem ret).2)
+      else if k + 3 = rNest then ∀ i, LeftOf H (dgAt cs 0) n.toNat i → Rises H Q i (dgAt cs 4) (dgAt cs 8) (n.toNat + 1) (recAt mem (mem ret).1) (recAt mem (mem ret).2)
+      else Lone H Q (cs.getD 0 0#64).toNat n.toNat (dgAt cs 1) (dgAt cs 5) (recAt mem ret)
 
 abbrev stepContracts := stepContractsAt H Q none
 

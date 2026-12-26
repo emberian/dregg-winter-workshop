@@ -166,7 +166,7 @@ fn a_token_account_leaves_a_dead_vault() {
                 let key = dg(HERS.as_ref());
                 let (state, opening) = crossing::state_of(1, &[[key, marked(0, &program, &now), [1, lamports, 0, 0], [0; 4], [0; 4], [0; 4]]]);
                 crossing::settled_at(&mut b, &state, lamports);
-                let places = at(&[v::ESCAPE_SEED, b.vault.as_ref(), &(key[0] as u32 >> v::ESCAPE_BITS).to_le_bytes()]);
+                let places = at(&[v::ESCAPE_SEED, b.vault.as_ref(), HERS.as_ref()]);
                 (vec![by(payer), rw(b.vault), rw(places), rw(HERS), rw(shell()), ro(SYSTEM), ro(SYSTEM)], [&[ESCAPE, 0, 0][..], &opening[0], &[0], &program, &[0], &now].concat())
             } else {
                 (vec![rw(b.vault), rw(record), rw(payer), rw(HERS), rw(shell())], vec![RECLAIM])

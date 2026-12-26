@@ -45,7 +45,7 @@ theorem aside_kept {Ks : List Nat} {s : Stm} {v : Nat} (kv : v ∈ Ks) (few : �
       simp only [staked, Bool.and_eq_true, Bool.or_eq_true] at h
       have p := placeIn (who := who) B e0 eb (lt j hj) hj wj
       have go : ∀ {u : UInt64}, u ∈ otherNames → u ≠ vaultTag_ → u ≠ Settle.checkTag → named (j + 1) u o = true →
-          (∃ u ∈ otherNames, (Acc.mk g (A j)).own (progOf g D l) ∧ (Acc.mk g (A j)).w 0 = some u) ∧ Did S Tx (progOf g D l) (keyOf_ g A v) (keyOf_ g A j) ⟨g, A j⟩ ⟨g', A j⟩ := fun {u} hu n1 n2 n => by
+          (∃ u ∈ otherNames, (Acc.mk g (A j)).own (progOf g D l) ∧ (Acc.mk g (A j)).w 0 = some u) ∧ Did S Q Tx (progOf g D l) (keyOf_ g A v) (keyOf_ g A j) ⟨g, A j⟩ ⟨g', A j⟩ := fun {u} hu n1 n2 n => by
         obtain ⟨own, tag⟩ := named_ok W B H' e0 eb (lt j hj) n
         refine ⟨⟨u, hu, own, tag⟩, .kept u own tag (.other (by simp only [List.cons_append, List.mem_cons, List.mem_append]; exact .inr (.inl hu)) n1) (fun e => absurd e n2) ?_⟩
         rcases h.2 with k | k

@@ -5,8 +5,8 @@ import Dsig.Tactics.StdAxioms
 /-!
 # Signed bearer balances in the step book
 
-A cell lives at a plain VK address. Its VK has the asset as first word
-(the registry slot shared with mints) and binds its opening. The other
+A cell lives at a plain VK address. Its whole VK is registered. The first
+word names the asset and the rest bind its opening. The other
 three words of the initial commitment and the creation number name the
 holder. The first word starts at zero. Each update is a zero-flow leg
 whose claim fixes both commitments. The receiver reads the difference

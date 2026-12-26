@@ -35,7 +35,7 @@ def shut (r : Nat) (o : Trail) : Bool := named r (Kit.word "SSQDEPST") o && gone
 
 /-- Such an account is at none of the addresses, whatever is written there. -/
 theorem Rec.elsewhere {k : Dg} {x y : Acc} (r : Rec S K Q I V P Bs k x) (o : x.own I) {u : UInt64} (hu : u ∈ otherNames) (n : x.w 0 = some u) : Rec S K Q I V P' Bs' k y :=
-  have no : ∀ {t : Kind} {m : Nat}, ¬ At S I V t m k := fun {t _} a => names_apart t u (by simp only [List.cons_append, List.mem_cons, List.mem_append]; exact .inr (.inl hu)) (Option.some.inj ((r.says a o).1.symm.trans n))
+  have no : ∀ {t : Kind} {m : Nat}, ¬ At S Q I V t m k := fun {t _} a => names_apart t u (by simp only [List.cons_append, List.mem_cons, List.mem_append]; exact .inr (.inl hu)) (Option.some.inj ((r.says a o).1.symm.trans n))
   ⟨fun a => absurd a no, fun a => absurd a no⟩
 
 theorem dg4_zero : dg4 (fun _ => 0) = Dg.zero := rfl
@@ -49,15 +49,15 @@ theorem Rec.alien {k : Dg} {x y : Acc} (r : Rec S K Q I V P Bs k x) (no : ¬ x.o
   ⟨fun a => absurd (r.unsaid a no).1 some_, fun a => absurd (r.unsaid a no).1 some_⟩
 
 /-- A record of an entry that is closed: nothing is said there any more, but that the entry was taken or given back (`done`). -/
-theorem Rec.gone {k : Dg} {x y : Acc} (ad : Addresses S I V) (ne : I ≠ Dg.zero) (r : Rec S K Q I V P Bs k x) (o : x.own I) (n : x.w 0 = some (Kit.word "SSQDEPST")) (z : y.nobodys)
-    (done : ∀ {m : Nat}, At S I V .entry m k → Unsaid Q P' Bs' .entry m) : Rec S K Q I V P' Bs' k y :=
+theorem Rec.gone {k : Dg} {x y : Acc} (ad : Addresses S Q I V) (ne : I ≠ Dg.zero) (r : Rec S K Q I V P Bs k x) (o : x.own I) (n : x.w 0 = some (Kit.word "SSQDEPST")) (z : y.nobodys)
+    (done : ∀ {m : Nat}, At S Q I V .entry m k → Unsaid Q P' Bs' .entry m) : Rec S K Q I V P' Bs' k y :=
   ⟨fun _ q => absurd q (z.not_own ne), fun {t m} a _ => ⟨z, by
     obtain rfl := tags_apart t .entry (Option.some.inj ((r.says a o).1.symm.trans n))
     exact done a⟩⟩
 
 /-- An account made under a name that is of no address of the vault's is at none of them. -/
-theorem Rec.strange_ {k : Dg} {x y : Acc} (made : ∀ {t : Kind} {n : Nat}, At S I V t n k → y.w 0 = some (Kit.word t.tag)) {u : UInt64} (hu : u ∈ strangeNames) (n : y.w 0 = some u) : Rec S K Q I V P Bs k x :=
-  have no : ∀ {t : Kind} {m : Nat}, ¬ At S I V t m k := fun {t _} a => names_apart t u (by simp only [List.cons_append, List.mem_cons, List.mem_append]; exact .inr (.inr hu)) (Option.some.inj ((made a).symm.trans n))
+theorem Rec.strange_ {k : Dg} {x y : Acc} (made : ∀ {t : Kind} {n : Nat}, At S Q I V t n k → y.w 0 = some (Kit.word t.tag)) {u : UInt64} (hu : u ∈ strangeNames) (n : y.w 0 = some u) : Rec S K Q I V P Bs k x :=
+  have no : ∀ {t : Kind} {m : Nat}, ¬ At S Q I V t m k := fun {t _} a => names_apart t u (by simp only [List.cons_append, List.mem_cons, List.mem_append]; exact .inr (.inr hu)) (Option.some.inj ((made a).symm.trans n))
   ⟨fun a => absurd a no, fun a => absurd a no⟩
 
 /-- **A run that changes no other record.** Each account is as it was, or was another's record of this program, or was made under another name, or is one that `spec` speaks of, for which `h` has what is so of
@@ -174,7 +174,7 @@ theorem _root_.PanZk.Zkvm.SolanaSquared.Book.Acts.wait {M : Type} {H : Comp} {N 
 def BooksKept (H : Comp) (N : Native Unit) (vault : Dg) (S : Runtime) (T : Acc → Prop) (K : List UInt8 → Nat → UInt64) (Q : Asked) (g g' : GuestMem) (c : Nat) (A : Nat → Nat) (D l v : Nat) : Prop :=
   ∀ {P : Port} {Bs : List (List Exit)} {rent more slot now : Nat}, slot ≤ now → Tells S now → Since H Q N vault slot (Settle.patient P more) → Mine P → Slots S P → Held P rent g (A v) → Seat more P Bs g (A v) → Right S K Q g g c A D l v P Bs →
     Clash K g c A D v Bs ∨ ∃ P' Bs' ps, (P' = P ∨ Acts H Q N vault now (Settle.patient P more) ps (Settle.patient P' more)) ∧ Mine P' ∧ Held P' rent g' (A v) ∧ Seat more P' Bs' g' (A v) ∧ TagSame g g' ∧ Right S K Q g g' c A D l v P' Bs' ∧ Beside S K Q g c A D l v P P' Bs Bs' ∧
-      Foot S T g g' c A D l v
+      Foot S Q T g g' c A D l v
 
 /-- **A handler's books**, in the runs of which `W` holds. -/
 def KeptWhen (W : GuestMem → Nat → (Nat → Nat) → Nat → Nat → Prop) (H : Comp) (N : Native Unit) (vault : Dg) (S : Runtime) (T : Acc → Prop) (K : List UInt8 → Nat → UInt64) (Q : Asked) (v : Nat) (s : Stm) : Prop :=
@@ -192,7 +192,7 @@ def Sure (H : Comp) (N : Native Unit) (vault : Dg) (S : Runtime) (T : Acc → Pr
     (∀ i, i < c → (Acc.mk g (A i)).own (progOf g D l) → (Acc.mk g (A i)).w 0 = some Settle.checkTag → T ⟨g, A i⟩) →
   ∀ {P : Port} {Bs : List (List Exit)} {rent more slot now : Nat}, slot ≤ now → Tells S now → Since H Q N vault slot (Settle.patient P more) → Mine P → Slots S P → Held P rent g (A v) → Seat more P Bs g (A v) → Right S K Q g g c A D l v P Bs →
     ∃ P' Bs' ps, (P' = P ∨ Acts H Q N vault now (Settle.patient P more) ps (Settle.patient P' more)) ∧ Mine P' ∧ Held P' rent g' (A v) ∧ Seat more P' Bs' g' (A v) ∧ TagSame g g' ∧ Right S K Q g g' c A D l v P' Bs' ∧ Beside S K Q g c A D l v P P' Bs Bs' ∧
-      Foot S T g g' c A D l v
+      Foot S Q T g g' c A D l v
 theorem Sure.kept {H : Comp} {N : Native Unit} {vault : Dg} {s : Stm} (h : Sure H N vault S Tx K Q v s) : Kept H N vault S Tx K Q v s := by
   intro _ _ _ _ _ _ _ _ _ b1 b2 b3 b4 b5 _ _ _ _ _ _ c1 c2 c3 c4 c5 c6 c7 c8
   exact .inr (h b1 b2 b3 b4 b5 c1 c2 c3 c4 c5 c6 c7 c8)
@@ -205,7 +205,7 @@ theorem quiet_ends {Ks : List Nat} {s : Stm} {H : Comp} {N : Native Unit} {vault
       ∃ P' ps, (P' = P ∨ P' = ⟨{ P.v with frozen := true }, P.sent, P.window, P.gap⟩) ∧ (P' = P ∨ Acts H Q N vault now P ps P') ∧ Held P' rent g' (A v) ∧ TagSame g g')
     (own : ∀ {g0 g g' : GuestMem} {c D l n : Nat} {A L : Nat → Nat} {who : Nat → Nat} {o : Trail} {ε : Env}, Began g0 g c A L D l → s.eval S statements (n + 1) 1 g = .ok g' → Whole g D l → SameOf Ks A who →
       Holds ε (regionsOf Ks who) o.at_.sym g' → ε.g0 = g → ε.base = baseOf A D l → ∀ j ∈ Ks, who j = j → spec who (j + 1) o = true →
-        (∃ u ∈ otherNames, (Acc.mk g (A j)).own (progOf g D l) ∧ (Acc.mk g (A j)).w 0 = some u) ∧ Did S Tx (progOf g D l) (keyOf_ g A v) (keyOf_ g A j) ⟨g, A j⟩ ⟨g', A j⟩) : Sure H N vault S Tx K Q v s := by
+        (∃ u ∈ otherNames, (Acc.mk g (A j)).own (progOf g D l) ∧ (Acc.mk g (A j)).w 0 = some u) ∧ Did S Q Tx (progOf g D l) (keyOf_ g A v) (keyOf_ g A j) ⟨g, A j⟩ ⟨g', A j⟩) : Sure H N vault S Tx K Q v s := by
   intro g0 g g' c D l n A L B r st _ _ P Bs rent more slot now _ clk _ mine _ hV seat right
   obtain ⟨P', ps, which, acts, held, tag⟩ := port B r clk hV
   obtain ⟨who, o, ε, q, says, eb, ex, e0, H', -, evs⟩ := e B (count B r) r
@@ -235,7 +235,7 @@ theorem quiet_kept (T : Tidy' S) (Y : SystemDoes S) {Ks : List Nat} (nd : Ks.Nod
       ∃ P' ps, (P' = P ∨ P' = ⟨{ P.v with frozen := true }, P.sent, P.window, P.gap⟩) ∧ (P' = P ∨ Acts H Q N vault now P ps P') ∧ Held P' rent g' (A v) ∧ TagSame g g')
     (own : ∀ {g0 g g' : GuestMem} {c D l n : Nat} {A L : Nat → Nat} {who : Nat → Nat} {o : Trail} {ε : Env}, Began g0 g c A L D l → s.eval S statements (n + 1) 1 g = .ok g' → Whole g D l → SameOf Ks A who →
       Holds ε (regionsOf Ks who) o.at_.sym g' → ε.g0 = g → ε.base = baseOf A D l → ∀ j ∈ Ks, who j = j → spec who (j + 1) o = true →
-        (∃ u ∈ otherNames, (Acc.mk g (A j)).own (progOf g D l) ∧ (Acc.mk g (A j)).w 0 = some u) ∧ Did S Tx (progOf g D l) (keyOf_ g A v) (keyOf_ g A j) ⟨g, A j⟩ ⟨g', A j⟩) : Sure H N vault S Tx K Q v s :=
+        (∃ u ∈ otherNames, (Acc.mk g (A j)).own (progOf g D l) ∧ (Acc.mk g (A j)).w 0 = some u) ∧ Did S Q Tx (progOf g D l) (keyOf_ g A v) (keyOf_ g A j) ⟨g, A j⟩ ⟨g', A j⟩) : Sure H N vault S Tx K Q v s :=
   quiet_ends kv count (endsAs_of T Y nd e) port own
 
 /-- **A handler that writes nothing that a port or a record is read from** leaves all books as they are: each account that it writes is as it was, or another record of this program's, or another program's. -/
@@ -268,7 +268,7 @@ def checkOwn (who : Nat → Nat) (r : Nat) (o : Trail) : Bool := r == who 2 + 1 
 
 theorem check_own {Ks : List Nat} (k2 : 2 ∈ Ks) (lt : ∀ i ∈ Ks, i < c) (B : Began g0 g c A L D l) (W : Whole g D l) (q : SameOf Ks A who) {o : Trail} (H : Holds ε (regionsOf Ks who) o.at_.sym g') (e0 : ε.g0 = g)
     (eb : ε.base = baseOf A D l) (tells : Tx ⟨g, A 2⟩ → Tx ⟨g', A 2⟩) {j : Nat} (hj : j ∈ Ks) (wj : who j = j) (s : checkOwn who (j + 1) o = true) :
-    (∃ u ∈ otherNames, (Acc.mk g (A j)).own (progOf g D l) ∧ (Acc.mk g (A j)).w 0 = some u) ∧ Did S Tx (progOf g D l) (keyOf_ g A v) (keyOf_ g A j) ⟨g, A j⟩ ⟨g', A j⟩ := by
+    (∃ u ∈ otherNames, (Acc.mk g (A j)).own (progOf g D l) ∧ (Acc.mk g (A j)).w 0 = some u) ∧ Did S Q Tx (progOf g D l) (keyOf_ g A v) (keyOf_ g A j) ⟨g, A j⟩ ⟨g', A j⟩ := by
   simp only [checkOwn, Bool.and_eq_true] at s
   obtain ⟨⟨e, n⟩, k⟩ := s
   obtain rfl : j = who 2 := by have := eq_of_beq e; omega
@@ -309,7 +309,7 @@ def entryAt (v r : Nat) (o : Trail) : Bool := o.at_.log.any fun c => findsAt c "
 /-- So it is at the address of the entry whose number it has. -/
 theorem entryAt_ok (T : Tidy' S) (W : Whole g D l) (B : Began g0 g c A L D l) {U : List Nat} {o : Trail} (H : Holds ε U o.at_.sym g') (e0 : ε.g0 = g) (eb : ε.base = baseOf A D l) (h0 : 0 ∈ U)
     (log : ∀ x ∈ o.at_.log, x.holds S ε U) {v j : Nat} (hv : v < c) (hj : j < c) (h : entryAt (v + 1) (j + 1) o = true) {x : UInt64} (hx : (Acc.mk g (A j)).w dIndex = some x) :
-    At S (progOf g D l) (keyOf_ g A v) .entry x.toNat (keyOf_ g A j) := by
+    At S Q (progOf g D l) (keyOf_ g A v) .entry x.toNat (keyOf_ g A j) := by
   have few := B.walked.few
   obtain ⟨cl, hc, h⟩ := List.any_eq_true.1 h
   simp only [Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq, List.mem_range] at h
@@ -319,7 +319,7 @@ theorem entryAt_ok (T : Tidy' S) (W : Whole g D l) (B : Began g0 g c A L D l) {U
   have bs : ∀ {i}, i < c → ε.base (i + 1) = A i := fun {i} hi => by rw [eb]; exact base_acct (by omega)
   have bp : ε.base rProg = D + l := by rw [eb]; rfl
   have d := derived_then T (log cl hc) h0 R (by decide) h.1 (by rw [bs hv]; omega) (by rw [bs hj]; omega) (by rw [bp]; omega) (by decide)
-  refine ⟨by have := x.toNat_lt; simpa [Kind.bound, Kind.bytes] using this, ?_⟩
+  refine ⟨by have := x.toNat_lt; simpa [Kind.has] using this, ?_⟩
   have at1 : ∀ {i p}, i < c → ε.at_ (i + 1) p = .ofNat (A i + p) := fun {i p} hi => congrArg (fun a => UInt64.ofNat (a + p)) (bs hi)
   have at2 : ε.at_ rProg 0 = .ofNat (D + l) := congrArg (fun a => UInt64.ofNat (a + 0)) bp
   rw [at1 hv, at1 hj, at2, e0, bytes_word, wAt_load B.flat (v := x) hx] at d
@@ -343,14 +343,14 @@ theorem EntryRec.is_ {x : Acc} {i : Nat} (r : EntryRec P x i) : IsEntry P x.g x.
 def shutOne (who : Nat → Nat) (r : Nat) (o : Trail) : Bool := r == who 1 + 1 && shut r o
 def shutSays (Ks : List Nat) (who : Nat → Nat) (o : Trail) : Bool := tidy (who 0 + 1) Ks who (shutOne who) o && shut (who 1 + 1) o && entryAt (who 0 + 1) (who 1 + 1) o && sits (who 0 + 1) o
 /-- What a closed record leaves: nothing is said of its account. -/
-theorem shut_rec (W : Whole g D l) (B : Began g0 g c A L D l) {U : List Nat} {o : Trail} (H : Holds ε U o.at_.sym g') (e0 : ε.g0 = g) (eb : ε.base = baseOf A D l) (ad : Addresses S (progOf g D l) V) (nz : progOf g D l ≠ Dg.zero)
+theorem shut_rec (W : Whole g D l) (B : Began g0 g c A L D l) {U : List Nat} {o : Trail} (H : Holds ε U o.at_.sym g') (e0 : ε.g0 = g) (eb : ε.base = baseOf A D l) (ad : Addresses S Q (progOf g D l) V) (nz : progOf g D l ≠ Dg.zero)
     {j : Nat} (hj : j < c) (hU : j + 1 ∈ U) (s : shut (j + 1) o = true) {k : Dg} (r : Rec S K Q (progOf g D l) V P Bs k ⟨g, A j⟩)
-    (done : ∀ {m : Nat}, At S (progOf g D l) V .entry m k → Unsaid Q P' Bs' .entry m) : Rec S K Q (progOf g D l) V P' Bs' k ⟨g', A j⟩ := by
+    (done : ∀ {m : Nat}, At S Q (progOf g D l) V .entry m k → Unsaid Q P' Bs' .entry m) : Rec S K Q (progOf g D l) V P' Bs' k ⟨g', A j⟩ := by
   simp only [shut, Bool.and_eq_true] at s
   obtain ⟨own, tag⟩ := named_ok W B H e0 eb hj s.1
   exact Rec.gone ad nz r own tag (gone_ok W B H e0 eb hj hU s.2) done
 theorem shut_did (W : Whole g D l) (B : Began g0 g c A L D l) {U : List Nat} {o : Trail} (H : Holds ε U o.at_.sym g') (e0 : ε.g0 = g) (eb : ε.base = baseOf A D l) {j n : Nat} (hj : j < c) (hU : j + 1 ∈ U)
-    (s : shut (j + 1) o = true) {k : Dg} (a : At S (progOf g D l) V .entry n k) : Did S Tx (progOf g D l) V k ⟨g, A j⟩ ⟨g', A j⟩ := by
+    (s : shut (j + 1) o = true) {k : Dg} (a : At S Q (progOf g D l) V .entry n k) : Did S Q Tx (progOf g D l) V k ⟨g, A j⟩ ⟨g', A j⟩ := by
   simp only [shut, Bool.and_eq_true] at s
   obtain ⟨own, tag⟩ := named_ok W B H e0 eb hj s.1
   have ne := fun u h => names_apart .entry u h
@@ -380,7 +380,7 @@ theorem returned_kept (T : Tidy' S) (Y : SystemDoes S) {Ks : List Nat} (nd : Ks.
   obtain ⟨own, tag⟩ := named_ok st.whole B H' e0 eb c1 sh'.1
   obtain ⟨x, hx⟩ := st.whole.there B c1 (o := aData + dIndex) (by decide)
   have kv : keyOf_ g A (who 0) = keyOf_ g A 0 := by unfold keyOf_; rw [← f3]
-  have a := entryAt_ok T st.whole B H' e0 eb z0 log c0 c1 at_ hx
+  have a := entryAt_ok (Q := Q) T st.whole B H' e0 eb z0 log c0 c1 at_ hx
   rw [kv] at a
   have entry : EntryRec P ⟨g, A (who 1)⟩ x.toNat := (rec1.says a own).2
   have kv1 : ∀ {j}, shutOne who (j + 1) o = true → j = who 1 := fun s => by simp only [shutOne, Bool.and_eq_true] at s; have := eq_of_beq s.1; omega
@@ -420,7 +420,7 @@ theorem deposit_close_kept (T : Tidy' S) (Y : SystemDoes S) : Kept H N vault S T
   have c0 := lt _ f1; have c1 := lt _ h1
   have p0 := placeIn (who := who) B e0 eb c0 f1 f2; have p1 := placeIn (who := who) B e0 eb c1 h1 h2
   obtain ⟨x, hx⟩ := st.whole.there B c1 (o := aData + dIndex) (by decide)
-  have a := entryAt_ok T st.whole B H' e0 eb (mem_regionsOf.2 (.inl rfl)) log c0 c1 at_ hx
+  have a := entryAt_ok (Q := Q) T st.whole B H' e0 eb (mem_regionsOf.2 (.inl rfl)) log c0 c1 at_ hx
   rw [show keyOf_ g A (who 0) = keyOf_ g A 0 by unfold keyOf_; rw [← f3]] at a
   have kv1 : ∀ {j}, shutOne who (j + 1) o = true → j = who 1 := fun s => by simp only [shutOne, Bool.and_eq_true] at s; have := eq_of_beq s.1; omega
   rw [f3] at hV seat ⊢

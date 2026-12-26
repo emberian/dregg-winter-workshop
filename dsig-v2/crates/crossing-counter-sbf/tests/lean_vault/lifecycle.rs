@@ -122,7 +122,7 @@ fn a_vaults_whole_life() {
     assert_eq!(settle(&mut b, &h), Err(Some(13)));
     let back = vec![rw(b.vault), rw(sealed::entry(&b, 4)), rw(who(3)), rw(b.payer.pubkey())];
     b.send(&[], back, vec![RECLAIM], &[]).unwrap();
-    let places = at(&[ESCAPE_SEED, b.vault.as_ref(), &(u32::from_le_bytes([1; 4]) >> ESCAPE_BITS).to_le_bytes()]);
+    let places = at(&[ESCAPE_SEED, b.vault.as_ref(), who(1).as_ref()]);
     let leaves = vec![by(b.payer.pubkey()), rw(b.vault), rw(places), rw(who(1)), ro(SYSTEM)];
     b.send(&[], leaves.clone(), [&[ESCAPE, 0][..], &opening[0]].concat(), &[]).unwrap();
     assert_eq!(b.send(&[], leaves, [&[ESCAPE, 0][..], &opening[0]].concat(), &[]), Err(Some(352)));

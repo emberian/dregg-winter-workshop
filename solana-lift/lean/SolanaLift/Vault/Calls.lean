@@ -29,30 +29,20 @@ def rNext := own + 1424
 /-- The root of the transactions done. -/
 def rDone := own + 1432
 
-/-- The node at `xNode` with the 32 siblings at `path` for the place `zPlace`, from the leaf up. -/
-def climb (path : E) : Stm :=
-  let n := lit xNode
-  .loop (
-    let s := path + .bin .lsh (at_ zLevel) 5
-    .all [
-      put zOne (.bin .and (.bin .rsh (at_ zPlace) (at_ zLevel)) 1),
-      .unless (ne (at_ zOne) 0) <| compress fPermute n n s,
-      .unless (ne (at_ zOne) 1) <| compress fPermute n s n,
-      put zLevel (at_ zLevel + 1)]) (lt (at_ zLevel) 32)
-
 /-- The salt of the message of a transaction that the ledger has done is what is told. Data: the roots of the accounts and of the registry; the ledger's vault, fees, slot and bond pool; the salt, the digest of what
-the transaction owed; how many accounts it touched, and each; the siblings of its place among those done. -/
+the transaction owed; how many accounts it touched, and each; and what `rise` reads, for the transaction's place among those done. A transaction that is done has the record `[tx, 0]` there (`IsIn`). -/
 def ran : Stm :=
   let n := lit xNode
   let o := ixd + 2
   let count := w1 o 160
   .all [
-    must 760 (le 161 (at_ xLeft)), must 761 (eq (at_ xLeft) (lit (161 + 1024) + .bin .lsh count 5)),
+    must 760 (le 161 (at_ xLeft)), must 761 (le (lit 161 + .bin .lsh count 5) (at_ xLeft)),
     copy 32 (lit (rSay + 8)) o 0 96, put rLen 40,
     compress fPermute n o o 0 96 128, zero 32 (lit xDigest), compress fPermute n (lit xDigest) n,
     put rLeft count, put rNext (o + 161),
     .unless (eq (at_ rLeft) 0) <| .loop (.all [compress fPermute n n (at_ rNext), put rNext (at_ rNext + 32), put rLeft (at_ rLeft - 1)]) (ne (at_ rLeft) 0),
-    put zPlace (w4 n), put zLevel 0, climb (at_ rNext),
+    zero 32 (lit xDigest), compress fPermute n (lit xDigest) n, copy 32 (lit zHome) n, compress fPermute n n (lit xDigest),
+    put xAt (at_ rNext), put xLeft (at_ xLeft - (lit 161 + .bin .lsh count 5)), rise, must 761 (eq (at_ xLeft) 0),
     -- The accounts, the done and the fees with the entries taken in; that, the registry and the rest.
     copy 32 (lit rDone) n, zero 32 (lit xDigest), compress fPermute n (lit xDigest) o, compress fPermute n n (lit rDone),
     put xDigest (w8 o 72), put (xDigest + 8) (at_ zInbox), compress fPermute n n (lit xDigest),

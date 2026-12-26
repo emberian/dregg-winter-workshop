@@ -472,14 +472,16 @@ fn a_batch_is_the_bytes_that_its_header_commits_to() {
     assert!(show(&data, &data[..4_098], &data[..4_098]).is_err());
 }
 
-// A state of one record, with siblings of zero.
+// A state of one record, with one tree of empty siblings.
 fn opened_account(rec: [dsig_solana_wire::ledger_run::Dg; 6]) -> (Handoff, Package, Vec<u8>) {
-    use dsig_solana_wire::ledger_run::{ZERO, bytes, chain_from};
+    use dsig_solana_wire::ledger_run::{Dg, ZERO, bytes, chain_from};
+    use dsig_solana_wire::places::{EMPTY, digit, lone, place};
     use solana2_wallet::engine::step::wide;
-    let v = (0..32).fold(chain_from(ZERO, &rec), |v, l| if rec[0][0] >> l & 1 == 1 { dsig_solana_wire::ledger_run::compress(&ZERO, &v) } else { dsig_solana_wire::ledger_run::compress(&v, &ZERO) });
+    let v = lone(digit(&place(&rec[0]), 0), chain_from(ZERO, &rec));
     let a = chain_from(ZERO, &[v, ZERO, [0, 3, 0, 0]]);
     let state = wide(&chain_from(ZERO, &[a, ZERO, [8, 6, 0, 0]]));
-    let words: Vec<u8> = [&[ZERO, ZERO, [8, 0, 6, 0]][..], &rec, &[ZERO; 32]].concat().iter().flat_map(bytes).collect();
+    let of = |l: &[Dg]| l.iter().flat_map(bytes).collect::<Vec<u8>>();
+    let words = [of(&[ZERO, ZERO, [8, 0, 6, 0]]), of(&rec), 1u64.to_le_bytes().to_vec(), of(&EMPTY)].concat();
     let (anchor, mut p) = package(8);
     p.header.post_state = state;
     (anchor, p, [&[2][..], &words].concat())

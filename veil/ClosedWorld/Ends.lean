@@ -6,7 +6,7 @@ import PanZk.Zkvm.SolanaSquaredBook.Commit
 # The vault to its end, searched
 
 The bytes of a vault program under `Svm.executeTxn`, as in `ClosedWorld.Vault`, and below it the ledger's kernel itself, `SolanaSquared.apply`, whose state is hashed as the model has it
-(`SolanaSquaredBook.rootOf`, over the few places that are taken). Two ledgers: the vault's, and an instance settled on it. An address, `nest`, crosses with its lamports, may go on into the instance, and comes
+(`SolanaSquaredBook.rootOf`, over the few places that are taken: a tree by the first 32 bits of the hash of an address, and under a leaf that more than one address has, a tree of those by the next). Two ledgers: the vault's, and an instance settled on it. An address, `nest`, crosses with its lamports, may go on into the instance, and comes
 home by an exit, by what no batch took, or out of the frozen vault.
 
 What is looked for is a state from which the vault cannot be emptied to everybody's due (`ends`). In each state that is come to, a copy of the chain is let go past the lease and frozen; then whoever cares sends
@@ -43,19 +43,48 @@ def sparse : Nat → List (Nat × Dg) → Dg
 
 /-- What lies beside the way from the leaf `p` up. -/
 def beside (l : List (Nat × Dg)) (p : Nat) : List Dg :=
-  (List.range depth).map fun i => sparse i ((l.filter fun e => e.1 / 2 ^ i == (p / 2 ^ i) ^^^ 1).map fun e => (e.1 % 2 ^ i, e.2))
+  (List.range 32).map fun i => sparse i ((l.filter fun e => e.1 / 2 ^ i == (p / 2 ^ i) ^^^ 1).map fun e => (e.1 % 2 ^ i, e.2))
 
-def leavesOf (s : L2State) : List (Nat × Dg) := s.accounts.map fun e => (slot e.1, chain H (enc e.1 e.2))
-def doneRoot (s : L2State) : Dg := sparse depth (s.done.map fun x => (slot x, nar x))
-def registryRoot (s : L2State) : Dg := sparse depth (s.registry.map fun x => (slot x, nar x))
+/-- A set of records, each by the number of its key. -/
+abbrev Leaves := List (Nat × Dg)
+/-- The digit number `q` of the place that the key numbered `i` has. -/
+def digitOf (q i : Nat) : Nat := digit q (placeOf H i)
+
+mutual
+/-- `mapRoot`'s `level`: the root of the tree of `l` by the digit `q`, for `n` more digits after it. -/
+def levelOf : Nat → Nat → Leaves → Dg
+  | n, q, l => sparse 32 (((l.map fun e => digitOf q e.1).eraseDups).map fun d => (d, cellOf n (q + 1) (l.filter fun e => digitOf q e.1 == d)))
+termination_by n => (n, 1)
+/-- `cell`: a record alone is its digest, and more of them are a tree's after zeros. -/
+def cellOf : Nat → Nat → Leaves → Dg
+  | _, _, [] => Dg.zero
+  | _, _, [e] => e.2
+  | 0, _, _ => Dg.zero
+  | n + 1, q, l => H Dg.zero (levelOf n q l)
+termination_by n => (n, 0)
+end
+def mapOf (l : Leaves) : Dg := levelOf 7 0 l
+
+/-- What lies beside the way of the key numbered `i`, tree by tree, the undermost last. -/
+def wayOf : Nat → Nat → Leaves → Nat → List (List Dg)
+  | 0, _, _, _ => []
+  | n + 1, q, l, i =>
+    let there := l.filter fun e => digitOf q e.1 == digitOf q i
+    beside (((l.map fun e => digitOf q e.1).eraseDups).map fun d => (d, cellOf n (q + 1) (l.filter fun e => digitOf q e.1 == d))) (digitOf q i) :: if there.length ≤ 1 then [] else wayOf n (q + 1) there i
+
+def leavesOf (s : L2State) : Leaves := s.accounts.map fun e => (slot e.1, chain H (enc e.1 e.2))
+def setOf (l : List Digest) : Leaves := l.map fun x => (regNum x, chain H (regL x))
+def doneRoot (s : L2State) : Dg := mapOf (setOf s.done)
+def registryRoot (s : L2State) : Dg := mapOf (setOf s.registry)
 /-- `rootOf`. -/
 def rootOf (s : L2State) : Dg :=
-  chain H [chain H [sparse depth (leavesOf s), doneRoot s, ⟨w64 s.fees, w64 s.inbox, 0, 0⟩], registryRoot s, ⟨vaultW s.vault, w64 s.slot, w64 s.bondPool, 0⟩]
+  chain H [chain H [mapOf (leavesOf s), doneRoot s, ⟨w64 s.fees, w64 s.inbox, 0, 0⟩], registryRoot s, ⟨vaultW s.vault, w64 s.slot, w64 s.bondPool, 0⟩]
 
-/-- What opens the record of `k`. -/
+/-- What opens the record of `k`: how many trees its place is found through comes before their siblings, and the undermost is the first. -/
 def openingOf (s : L2State) (k : Key) (a : Account) : B :=
-  ofDg (doneRoot s) ++ ofDg (registryRoot s) ++ u64 (vaultW s.vault).toNat ++ u64 s.fees ++ u64 s.slot ++ u64 s.bondPool ++
-    (enc k a ++ beside (leavesOf s) (slot k)).foldl (fun b x => b ++ ofDg x) .empty
+  let way := wayOf 8 0 (leavesOf s) (slot k)
+  let blocks (b : B) (l : List Dg) : B := l.foldl (fun b x => b ++ ofDg x) b
+  way.reverse.foldl blocks (blocks (ofDg (doneRoot s) ++ ofDg (registryRoot s) ++ u64 (vaultW s.vault).toNat ++ u64 s.fees ++ u64 s.slot ++ u64 s.bondPool) (enc k a) ++ u64 way.length)
 
 /-- The digest of an account that is away under the number `mark` (`dsig_solana_wire::crossing::marked`). -/
 def marked (mark : Nat) (owner data : B) : Dg :=
@@ -77,16 +106,17 @@ def husk := key 61
 
 def shellOf (k : Pubkey) : Pubkey := (pda program [text "SSQSHELL", k.bytes]).1
 def nestShell := shellOf nest
-def placesOf (k : Pubkey) : Pubkey := (pda program [text "SSQESCAP", vault.bytes, Bytes.le 4 (slot (keyOf k) / 2048)]).1
+/-- The record that the account of an address was paid. -/
+def placesOf (k : Pubkey) : Pubkey := (pda program [text "SSQESCAP", vault.bytes, k.bytes]).1
 
 /-- The instance: its key, and its address in the vault's ledger. -/
 def instVk : Digest := .ofNat _ 0x71
 def instKey := key 0x1234567
-def wentOf (k : Pubkey) : Pubkey := (pda program [text "SSQWENT1", vault.bytes, Bytes.le 4 (slot (keyOf k))]).1
+def wentOf (k : Pubkey) : Pubkey := (pda program [text "SSQWENT1", vault.bytes, k.bytes]).1
 
-/-- The places paid below the instance, which has a name of its own (`crossing::name_below`). A program that keeps no such record reads one account too many, and nothing of it. -/
+/-- What was paid below the instance, which has a name of its own (`crossing::name_below`). A program that keeps no such record reads one account too many, and nothing of it. -/
 def placesBelow (k : Pubkey) : Pubkey :=
-  (pda program [text "SSQESCAP", ofDg (chain H [dgOf vault.bytes, dgOf instKey.bytes]), Bytes.le 4 (slot (keyOf k) / 2048)]).1
+  (pda program [text "SSQESCAP", ofDg (chain H [dgOf vault.bytes, dgOf instKey.bytes]), k.bytes]).1
 
 /-- Every proof is good: what the ledger's own rules refuse is in question elsewhere (`ClosedWorld.Ledger`). -/
 def be : Backend Unit := { builtin := fun _ _ => true, bytecode := fun _ _ => true, leg := fun _ _ _ => true, handover := fun _ _ _ _ _ _ => true, floor := fun _ _ _ => true }
@@ -313,7 +343,7 @@ def gives (a b : Pubkey) : Int :=
 
 def fresh (w : World) : Digest := wide (H (dgOf (u64 w.s.done.length ++ zeros 24)) (dgOf (u64 7 ++ zeros 24)))
 
-/-- An action of the ledger that writes these and has these legs. An account is made where the place of its address is free: the step book opens the leaf there, and it has nothing. -/
+/-- An action of the ledger that writes these and has these legs. An account is made where its address has none. -/
 def act (s : L2State) (writes : List (Key × Account)) (legs : List (Leg Unit)) (exits : Nat) (tx : Digest) : Option L2State :=
   if writes.any fun (k, _) => (get k s.accounts).isNone && !free (cfg []) k s.accounts then none else
   apply (cfg []) be s (.exec ⟨tx, writes, .builtin (), legs, if exits = 0 then [] else [(native, exits)], 0⟩)
@@ -511,5 +541,58 @@ def tell (w : World) : Move → String
   | .due i => ((dues w)[i]?.map (·.what)).getD "" | .freeze => "the lease is over, and the vault is frozen"
   | .wrong i j k => s!"{((dues w)[i]?.map (·.what)).getD ""}, with account {j} the one of number {k}"
 where name : Nat → String | 0 => "alice" | 1 => "mallory" | _ => "nest"
+
+/-- In a frozen vault, neither an address that shares the victim's low 32 bits (`key (1231 + 2^32)`) nor one whose
+place shares all 32 bits of digit 0 (`key 37303`, found by searching `H(0, key n) % 2^32` against `key 1231`) can
+keep the victim from being deposited or paid out in full, even when both others are paid first. -/
+def sharingTooth (elf : B) : Except String Unit := do
+  let victim := key 1231
+  let sharer := key 37303
+  let lowTwin := key (1231 + 2 ^ 32)
+  if digitOf 0 (slot (keyOf victim)) != digitOf 0 (slot (keyOf sharer)) then
+    throw "sharer does not share digit 0 of victim's place"
+  if digitOf 1 (slot (keyOf victim)) == digitOf 1 (slot (keyOf sharer)) then
+    throw "sharer unexpectedly shares digit 1 too"
+  if slot (keyOf victim) % 2 ^ 32 != slot (keyOf lowTwin) % 2 ^ 32 then
+    throw "lowTwin does not share victim's raw low 32 bits"
+  let t : Terms := { terms with room := 4 }
+  let s0 : L2State := ⟨[], [], [], 0, 0, [], 0, 0⟩
+  let c0 := genesis elf |>.put lowTwin (wallet start_) |>.put sharer (wallet start_) |>.put victim (wallet start_)
+  let c ← c0.send authority [(program, [by_ authority, rw vault, ro bonds, ro system], openData t (ofDg (rootOf s0)))]
+  let rent := c.lamports vault
+  let c := { c with slot := c.slot + 1 }
+  let c ← deposit carrier lowTwin carrier 200 c
+  let c ← deposit carrier sharer carrier 300 c
+  let c ← deposit carrier victim carrier 500 c
+  let entries : List Entry := [
+    ⟨⟨lowTwin.bytes, 200, kValue, zeros 32⟩, carrier, carrier, none, none⟩,
+    ⟨⟨sharer.bytes, 300, kValue, zeros 32⟩, carrier, carrier, none, none⟩,
+    ⟨⟨victim.bytes, 500, kValue, zeros 32⟩, carrier, carrier, none, none⟩]
+  let cf := cfg (entries.map depositOf)
+  let some s1 := apply cf be s0 .deposit | throw "lowTwin deposit refused"
+  let some s2 := apply cf be s1 .deposit | throw "sharer deposit refused"
+  let some s := apply cf be s2 .deposit | throw "victim deposit refused"
+  let some aLow := get (keyOf lowTwin) s.accounts | throw "lowTwin missing"
+  let some aSharer := get (keyOf sharer) s.accounts | throw "sharer missing"
+  let some aVictim := get (keyOf victim) s.accounts | throw "victim missing"
+  if (wayOf 8 0 (leavesOf s) (slot (keyOf victim))).length != 2 then
+    throw "victim does not sit in a nested 2-level tree"
+  if (wayOf 8 0 (leavesOf s) (slot (keyOf sharer))).length != 2 then
+    throw "sharer does not sit in a nested 2-level tree"
+  let ins := (List.range 3).map fun i => entryOf c i
+  let c ← settleAs t c ⟨ins, [], ofDg (rootOf s)⟩
+  let c ← freeze_ { c with slot := c.slot + 100000 }
+  let esc (k : Pubkey) (a : Account) : Call :=
+    ⟨"ESCAPE", [by_ carrier, rw vault, rw (placesOf k), rw k, ro system], ⟨#[62, 0]⟩ ++ openingOf s (keyOf k) a⟩
+  -- Both the low-32-bit twin and the 32-bit place-digit-0 sharer leave first.
+  let c ← (esc lowTwin aLow).go c
+  let c ← (esc sharer aSharer).go c
+  if ((esc sharer aSharer).go c).isOk then throw "sharer was paid twice"
+  -- The victim still leaves in full through its 2-level nested opening.
+  let c ← (esc victim aVictim).go c
+  if c.lamports lowTwin != start_ + 200 || c.lamports sharer != start_ + 300 || c.lamports victim != start_ + 500 then
+    throw s!"wrong payouts: lowTwin={c.lamports lowTwin - start_}, sharer={c.lamports sharer - start_}, victim={c.lamports victim - start_}"
+  if c.lamports vault != rent then
+    throw s!"vault keeps {c.lamports vault - rent} above rent"
 
 end ClosedWorld.Ends

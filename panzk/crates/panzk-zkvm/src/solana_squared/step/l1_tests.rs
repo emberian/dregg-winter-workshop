@@ -115,7 +115,15 @@ fn without_grinding(mut key: Vec<u64>) -> Vec<u64> {
 #[test]
 fn room_counts_match_full_runs_and_are_independent() {
     for room in [ROOMS[0].1, ROOMS[3].1, Room { ticks: 2, ..ROOMS[0].1 }] {
-        let want = SemTileCounts::of(&room.full().unwrap().run().unwrap());
+        let exec = room.full().unwrap().run().unwrap();
+        let want = counts_with_splits(&exec, room.shared).unwrap();
+        let run = SemTileCounts::of(&exec);
+        if room.shared == 0 {
+            assert_eq!(run, want);
+        } else {
+            assert!(run.fits(&want));
+            assert!(run.hash_ops < want.hash_ops);
+        }
         std::thread::scope(|scope| {
             for _ in 0..2 {
                 scope.spawn(|| {

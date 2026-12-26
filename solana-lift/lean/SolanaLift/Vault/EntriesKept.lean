@@ -50,7 +50,7 @@ variable {S : Runtime} {Tx : Acc → Prop} {K : List UInt8 → Nat → UInt64} {
 theorem made_entry (T : Tidy' S) (W : Whole g D l) (B : Began g0 g c A L D l) {o : Trail} (H : Holds ε U o.at_.sym g') (e0 : ε.g0 = g) (eb : ε.base = baseOf A D l) (h0 : 0 ∈ U) (hP : rProg ∈ U) (evs : ∀ e ∈ o.evs, e.holds S ε U)
     {v r : Nat} (hv : v < c) (hr : r < c) (uv : v + 1 ∈ U) (ur : r + 1 ∈ U) (h : madeEntry (v + 1) (r + 1) o = true) {rent rent' : Nat} (hV : Held P rent g (A v)) (kp : Kept' P.v) (ts : P.sent.length = P.v.deposits.length)
     {n now : Nat} (clk : Tells S now) {back : Dg} (hb : back = dgOf g' (.ofNat (A r + (aData + dBack)))) (hV' : Held (P.sends back n now) rent' g' (A v)) :
-    At S (progOf g D l) (keyOf_ g A v) .entry P.v.deposits.length (keyOf_ g A r) ∧ (Acc.mk g' (A r)).own (progOf g D l) ∧ (Acc.mk g' (A r)).w 0 = some (Kit.word "SSQDEPST") ∧
+    At S Q (progOf g D l) (keyOf_ g A v) .entry P.v.deposits.length (keyOf_ g A r) ∧ (Acc.mk g' (A r)).own (progOf g D l) ∧ (Acc.mk g' (A r)).w 0 = some (Kit.word "SSQDEPST") ∧
       EntryRec (P.sends back n now) ⟨g', A r⟩ P.v.deposits.length := by
   have few := B.walked.few
   have sv := B.small hv; have sr := B.small hr
@@ -155,8 +155,8 @@ theorem made_entry (T : Tidy' S) (W : Whole g D l) (B : Began g0 g c A L D l) {o
   have kv := kee hv uv fun j hj => (keys j hj).1.1.1
   have kr := kee hr ur fun j hj => (keys j hj).1.1.2
   obtain ⟨u, call, ad⟩ := cr.address
-  have a : At S (progOf g D l) (keyOf_ g A v) .entry P.v.deposits.length (keyOf_ g A r) := by
-    refine ⟨by simpa [Kind.bound, Kind.bytes] using small, ?_⟩
+  have a : At S Q (progOf g D l) (keyOf_ g A v) .entry P.v.deposits.length (keyOf_ g A r) := by
+    refine ⟨by simpa [Kind.has] using small, ?_⟩
     have Fu : Flat u := (T.tidy sysFindPda _ [(3, 32), (4, 1)] ge 0 u He.flat rfl call).flat
     have d := derived_at (S := S) He.flat (name := "SSQDEPST") (hw (by decide) (by decide) s0) (hw (by decide) (by decide) s1) ((hw (by decide) (by decide) s2).trans (congrArg some (at1 hv))) (hw (by decide) (by decide) s3)
       (hw (by decide) (by decide) s4) (hw (by decide) (by decide) s5) (hw (by decide) (by decide) nm) call
@@ -250,7 +250,7 @@ def handed (r : Nat) (o : Trail) : Bool := ([⟨.ne, .old .b1 r aSigner, .lit 0,
 
 /-- So it is at no address of a record's, and has no data still. -/
 theorem handed_ok (B : Began g0 g c A L D l) {v : Nat} (st : Setting S Q g g' c A D l v) {o : Trail} (H : Holds ε U o.at_.sym g') {j : Nat} (p : Place ε U g A D l c j) (h : handed (j + 1) o = true) :
-    (∀ {t : Kind} {n : Nat}, ¬ At S (progOf g D l) (keyOf_ g A v) t n (keyOf_ g A j)) ∧ Did S Tx (progOf g D l) (keyOf_ g A v) (keyOf_ g A j) ⟨g, A j⟩ ⟨g', A j⟩ := by
+    (∀ {t : Kind} {n : Nat}, ¬ At S Q (progOf g D l) (keyOf_ g A v) t n (keyOf_ g A j)) ∧ Did S Q Tx (progOf g D l) (keyOf_ g A v) (keyOf_ g A j) ⟨g, A j⟩ ⟨g', A j⟩ := by
   simp only [handed, Bool.and_eq_true, decide_eq_true_eq] at h
   obtain ⟨⟨sg, br⟩, ln⟩ := h
   obtain ⟨x, hx⟩ := st.whole.there B p.lt (o := 0) (by decide)

@@ -76,7 +76,8 @@ impl Room {
     /// with this opening, and in `shape.txt` the opening's own numbers ([`LastWireProof::files`]).
     pub fn last_wire_files(&self, opening: LastOpening) -> Result<Vec<(&'static str, String)>, StepError> {
         let exec = self.full()?.run()?;
-        let counts = SemTileCounts::of(&exec);
+        // Recursive children use the same split allowance as direct proofs in this room.
+        let counts = super::l1::counts_with_splits(&exec, self.shared)?;
         Ok(LastWireProof::of(step_book(), exec, opening, &counts, [0; 32])?.files()?)
     }
 }

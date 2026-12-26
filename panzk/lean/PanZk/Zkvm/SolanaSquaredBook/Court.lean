@@ -35,7 +35,7 @@ structure SameLedger (l m : Ledger) : Prop where
 
 structure SameSet (l m : List Digest) : Prop where
   has : ∀ x, l.contains x = m.contains x
-  place : ∀ i, l.find? (fun x => slot x == i) = m.find? fun x => slot x == i
+  place : ∀ i, l.find? (fun x => regNum x == i) = m.find? fun x => regNum x == i
 
 /-- The states differ in the order of their lists at most. -/
 structure Same (s t : L2State) : Prop where
@@ -50,8 +50,8 @@ structure Same (s t : L2State) : Prop where
 
 theorem Same.header {s t : L2State} (h : Same s t) : header (commit H) s = header (commit H) t := by
   have a : accLeaf H s.accounts = accLeaf H t.accounts := funext fun i => by unfold accLeaf; rw [h.accounts.place i]
-  have d : setLeaf s.done = setLeaf t.done := funext fun i => by unfold setLeaf; rw [h.done.place i]
-  have r : setLeaf s.registry = setLeaf t.registry := funext fun i => by unfold setLeaf; rw [h.registry.place i]
+  have d : setLeaf H s.done = setLeaf H t.done := funext fun i => by unfold setLeaf; rw [h.done.place i]
+  have r : setLeaf H s.registry = setLeaf H t.registry := funext fun i => by unfold setLeaf; rw [h.registry.place i]
   simp only [SolanaSquared.header, commit, a, d, r, h.vault, h.fees, h.inbox, h.bond, h.slot]
 
 theorem find_put (k : Key) (v : Account) (i : Nat) : ∀ l : Ledger, (put k v l).find? (fun e => slot e.1 == i) =
@@ -248,25 +248,6 @@ theorem apply_same {s t : L2State} (h : Same s t) (a : Action P) : SameS (apply 
 
 /-! ## One header is of states that hold the same -/
 
-/-- One root is of one tree. -/
-theorem tree_inj (nb : ¬ Broken H Q) : ∀ {n : Nat} {f g : Nat → Dg}, TreeIn H Q n f → TreeIn H Q n g → treeRoot H n f = treeRoot H n g →
-    ∀ i, i < 2 ^ n → f i = g i
-  | 0, _, _, _, _, e, i, hi => by
-    obtain rfl : i = 0 := by simpa using hi
-    exact e
-  | n + 1, f, g, ⟨hf, tf⟩, ⟨hg, tg⟩, e, i, hi => by
-    have hj : i / 2 < 2 ^ n := by rw [Nat.pow_succ] at hi; omega
-    obtain ⟨a, b⟩ := block_inj nb (hf _ hj) (hg _ hj) (tree_inj nb tf tg e _ hj)
-    rcases Nat.mod_two_eq_zero_or_one i with m | m
-    · rwa [show 2 * (i / 2) = i by omega] at a
-    · rwa [show 2 * (i / 2) + 1 = i by omega] at b
-
-theorem slot_lt (k : Digest) : slot k < 2 ^ depth := Nat.mod_lt _ (Nat.two_pow_pos _)
-
-/-- Nothing is at a place past the tree's. -/
-theorem no_place {α : Type} {f : α → Digest} {l : List α} {i : Nat} (h : ¬ i < 2 ^ depth) : l.find? (fun e => slot (f e) == i) = none :=
-  List.find?_eq_none.2 fun e _ q => h (by rw [← eq_of_beq q]; exact slot_lt _)
-
 theorem GoodLedger.get_eq {l : Ledger} (h : l.Pairwise fun a b => slot a.1 ≠ slot b.1) (k : Key) :
     get k l = (l.find? fun e => slot e.1 == slot k).bind fun e => if e.1 = k then some e.2 else none := by
   induction l with
@@ -284,56 +265,53 @@ theorem GoodLedger.get_eq {l : Ledger} (h : l.Pairwise fun a b => slot a.1 ≠ s
         rw [ih h₂, none_]; simp [s, q]
       · rw [ih h₂, show (slot j == slot k) = false by simp [s]]
 
-theorem GoodSet.contains_eq {l : List Digest} (h : l.Pairwise fun a b => slot a ≠ slot b) (x : Digest) :
-    l.contains x = (l.find? (fun y => slot y == slot x) == some x) := by
+theorem GoodSet.contains_eq {l : List Digest} (h : l.Pairwise fun a b => regNum a ≠ regNum b) (x : Digest) :
+    l.contains x = (l.find? (fun y => regNum y == regNum x) == some x) := by
   induction l with
   | nil => rfl
   | cons y l ih =>
     obtain ⟨h₁, h₂⟩ := List.pairwise_cons.1 h
     rw [List.contains_cons, List.find?_cons]
-    by_cases s : slot y = slot x
+    by_cases s : regNum y = regNum x
     · have none_ : l.contains x = false := by
         rw [ih h₂, List.find?_eq_none.2 fun e m q => h₁ e m (s.trans (eq_of_beq q).symm)]; rfl
-      rw [none_, Bool.or_false, show (slot y == slot x) = true from beq_iff_eq.2 s, Bool.eq_iff_iff, beq_iff_eq, beq_iff_eq, Option.some.injEq]
+      rw [none_, Bool.or_false, show (regNum y == regNum x) = true from beq_iff_eq.2 s, Bool.eq_iff_iff, beq_iff_eq, beq_iff_eq, Option.some.injEq]
       exact eq_comm
     · have ne : (x == y) = false := by simp only [beq_eq_false_iff_ne]; exact fun e => s (by rw [e])
-      rw [ih h₂, ne, Bool.false_or, show (slot y == slot x) = false by simp [s]]
+      rw [ih h₂, ne, Bool.false_or, show (regNum y == regNum x) = false by simp [s]]
 
 theorem same_ledger (nb : ¬ Broken H Q) {l m : Ledger} (gl : GoodLedger l) (gm : GoodLedger m) (il : LedgerIn H Q l) (im : LedgerIn H Q m)
-    (e : treeRoot H depth (accLeaf H l) = treeRoot H depth (accLeaf H m)) : SameLedger l m := by
+    (e : mapRoot H (accLeaf H l) = mapRoot H (accLeaf H m)) : SameLedger l m := by
   have place : ∀ i, l.find? (fun e => slot e.1 == i) = m.find? fun e => slot e.1 == i := by
     intro i
-    by_cases hi : i < 2 ^ depth
-    · have q := tree_inj nb il.tree im.tree e i hi
-      unfold accLeaf at q
-      cases f : l.find? (fun e => slot e.1 == i) <;> cases f' : m.find? (fun e => slot e.1 == i) <;> rw [f, f'] at q
-      · exact absurd q.symm (chain_ne_zero nb (im.records _ (List.mem_of_find?_eq_some f')) (enc_ne _ _))
-      · exact absurd q (chain_ne_zero nb (il.records _ (List.mem_of_find?_eq_some f)) (enc_ne _ _))
-      · rename_i x y
-        have mx := List.mem_of_find?_eq_some f
-        have my := List.mem_of_find?_eq_some f'
-        have qx := il.records _ mx
-        have qy := im.records _ my
-        simp only at q
-        rw [gl.keys _ mx] at q qx
-        rw [gm.keys _ my] at q qy
-        obtain ⟨hk, ha⟩ := leaf_inj nb (gl.accounts _ mx) (gm.accounts _ my) qx qy q
-        exact congrArg some (Prod.ext (nar_inj (gl.keys _ mx) (gm.keys _ my) hk) ha)
-    · rw [no_place (f := Prod.fst) hi, no_place (f := Prod.fst) hi]
+    have q := congrFun (whole_inj nb il.tree im.tree e) i
+    unfold accLeaf at q
+    cases f : l.find? (fun e => slot e.1 == i) <;> cases f' : m.find? (fun e => slot e.1 == i) <;> rw [f, f'] at q
+    · exact absurd q.symm (chain_ne_zero nb (im.records _ (List.mem_of_find?_eq_some f')) (enc_ne _ _))
+    · exact absurd q (chain_ne_zero nb (il.records _ (List.mem_of_find?_eq_some f)) (enc_ne _ _))
+    · rename_i x y
+      have mx := List.mem_of_find?_eq_some f
+      have my := List.mem_of_find?_eq_some f'
+      have qx := il.records _ mx
+      have qy := im.records _ my
+      simp only at q
+      rw [gl.keys _ mx] at q qx
+      rw [gm.keys _ my] at q qy
+      obtain ⟨hk, ha⟩ := leaf_inj nb (gl.accounts _ mx) (gm.accounts _ my) qx qy q
+      exact congrArg some (Prod.ext (nar_inj (gl.keys _ mx) (gm.keys _ my) hk) ha)
   exact ⟨fun k => by rw [GoodLedger.get_eq gl.slots, GoodLedger.get_eq gm.slots, place], place⟩
 
-theorem same_set (nb : ¬ Broken H Q) {l m : List Digest} (gl : GoodSet l) (gm : GoodSet m) (il : TreeIn H Q depth (setLeaf l))
-    (im : TreeIn H Q depth (setLeaf m)) (e : treeRoot H depth (setLeaf l) = treeRoot H depth (setLeaf m)) : SameSet l m := by
-  have place : ∀ i, l.find? (fun x => slot x == i) = m.find? fun x => slot x == i := by
+theorem same_set (nb : ¬ Broken H Q) {l m : List Digest} (gl : GoodSet l) (gm : GoodSet m) (il : SetIn H Q l)
+    (im : SetIn H Q m) (e : mapRoot H (setLeaf H l) = mapRoot H (setLeaf H m)) : SameSet l m := by
+  have place : ∀ i, l.find? (fun x => regNum x == i) = m.find? fun x => regNum x == i := by
     intro i
-    by_cases hi : i < 2 ^ depth
-    · have q := tree_inj nb il im e i hi
-      unfold setLeaf at q
-      cases f : l.find? (fun x => slot x == i) <;> cases f' : m.find? (fun x => slot x == i) <;> rw [f, f'] at q
-      · exact absurd q.symm (gm.all _ (List.mem_of_find?_eq_some f')).2
-      · exact absurd q (gl.all _ (List.mem_of_find?_eq_some f)).2
-      · exact congrArg some (nar_inj (gl.all _ (List.mem_of_find?_eq_some f)).1 (gm.all _ (List.mem_of_find?_eq_some f')).1 q)
-    · exact (no_place (f := id) hi).trans (no_place (f := id) hi).symm
+    have q := congrFun (whole_inj nb il.tree im.tree e) i
+    unfold setLeaf at q
+    cases f : l.find? (fun x => regNum x == i) <;> cases f' : m.find? (fun x => regNum x == i) <;> rw [f, f'] at q
+    · exact absurd q.symm (chain_ne_zero nb (im.records _ (List.mem_of_find?_eq_some f')) (regL_ne _))
+    · exact absurd q (chain_ne_zero nb (il.records _ (List.mem_of_find?_eq_some f)) (regL_ne _))
+    · exact congrArg some (regL_inj (gl.all _ (List.mem_of_find?_eq_some f)) (gm.all _ (List.mem_of_find?_eq_some f'))
+        (chain_eq nb (il.records _ (List.mem_of_find?_eq_some f)) (im.records _ (List.mem_of_find?_eq_some f')) q))
   exact ⟨fun x => by rw [GoodSet.contains_eq gl.slots, GoodSet.contains_eq gm.slots, place], place⟩
 
 /-- **One header is of states that hold the same**, or a block among those of the two commitments is broken. -/

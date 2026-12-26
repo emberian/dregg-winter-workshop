@@ -484,7 +484,7 @@ pub enum L1Action {
     },
     /// Escape a settled L2 account's lamports from a frozen vault (`ESCAPE`, with optional `ESCAPE_CONSENT` or Ed25519 sig).
     EscapeAccount {
-        place: u32,
+        key: Address,
         recipient: Address,
         escape_data: Vec<u8>,
         ed25519_consent: Option<((Address, [u8; 64], Vec<u8>), Vec<u8>)>,
@@ -493,7 +493,7 @@ pub enum L1Action {
     /// Pay what waits in a frozen vault at the address of an account of a key that was not made (`ESCAPE_UNMADE`), by what [`Self::EscapeAccount`] shows for the account.
     /// `escape_data` is `Ledger::escape`'s for the address and the key's kind, then what the address is made of ([`wind_out::Unmade::bytes`]).
     EscapeUnmade {
-        place: u32,
+        key: Address,
         recipient: Address,
         escape_data: Vec<u8>,
         ed25519_consent: Option<((Address, [u8; 64], Vec<u8>), Vec<u8>)>,
@@ -766,17 +766,21 @@ fn tipped_tx(instructions: &[Instruction], by: &[&Keypair], units: u32, tip: u64
     VersionedTransaction::try_new(message, by).map_err(|e| format!("signing: {e:?}"))
 }
 
-/// The hashes an item of a run makes, by its tag.
+/// Hash allowance for packing a run. Each path starts after the tag and the fixed words of
+/// Batch::l1_items. A nested path climbs two roots per tree and may also expand a singleton.
+/// Give those items and the ones with multiple paths a transaction of their own.
 fn item_hashes(item: &[u8]) -> usize {
+    const ALONE: usize = ITEM_UNITS.div_ceil(HASH_UNITS);
+    let path = |words: usize, hashes| if item.get(1 + 8 * words) == Some(&1) { hashes } else { ALONE };
     match item.first() {
-        Some(&ledger_run::DEPOSIT) => 71,
-        Some(&(ledger_run::CREDIT | ledger_run::REFUND)) => 76,
-        // The place of the account, twice, and that of its key; and for a change the change's place, twice, and the signed digests.
-        Some(&ledger_run::CREATE) => 108,
-        Some(&ledger_run::UPGRADE) => 182,
-        Some(&(ledger_run::REGISTER | ledger_run::END)) => 64,
-        Some(&(ledger_run::BEGIN | ledger_run::EXIT)) => 4,
-        Some(&ledger_run::LEG) => 84,
+        Some(&ledger_run::DEPOSIT) => path(25, 72),
+        Some(&ledger_run::CREDIT) => path(14, 76),
+        Some(&ledger_run::ARRIVE) => path(15, 80),
+        Some(&ledger_run::LEG) => path(32, 84),
+        Some(&ledger_run::REGISTER) => path(5, 69),
+        Some(&ledger_run::END) => path(1, 66),
+        Some(&(ledger_run::CREATE | ledger_run::UPGRADE)) => ALONE,
+        Some(&(ledger_run::BEGIN | ledger_run::EXIT | ledger_run::BOUNCE)) => 4,
         // Three steps of a chain at most, and one into the key.
         Some(&ledger_run::SHOWN) => 4 * item.get(1).copied().unwrap_or(0) as usize,
         Some(&ledger_run::KEY_PATH) => 10,
@@ -1609,8 +1613,7 @@ impl<R: L1Rpc> VaultClient<R> {
         };
         // The record that the accounts of its owner cross, which one made below needs.
         let mover = self.pda(&[crossing::MOVER_SEED, &self.vault_address, owner]);
-        let place = u32::from_le_bytes(key[..4].try_into().expect("4 bytes"));
-        let paid = self.pda(&[vault::ESCAPE_SEED, &self.vault_address, &(place >> vault::ESCAPE_BITS).to_le_bytes()]);
+        let paid = self.pda(&[vault::ESCAPE_SEED, &self.vault_address, key]);
         let (key, shell) = (Pubkey::new_from_array(*key), self.pda(&[crossing::SHELL_SEED, key]));
         let send = |from: Pubkey, brings: Vec<u8>| {
             let accounts = vec![signer(payer), rw(self.vault()), rw(paid), rw(key), rw(shell), ro(SYSTEM), ro(from), ro(mover)];
@@ -2121,13 +2124,13 @@ impl<R: L1Rpc> L1Adapter for VaultClient<R> {
                 };
                 self.send(&[self.ix(accounts, vec![op])], &[self.payer()?], CALL_UNITS)
             }
-            L1Action::EscapeAccount { place, recipient, escape_data, ed25519_consent, onetime_consent_run }
-            | L1Action::EscapeUnmade { place, recipient, escape_data, ed25519_consent, onetime_consent_run } => {
+            L1Action::EscapeAccount { key, recipient, escape_data, ed25519_consent, onetime_consent_run }
+            | L1Action::EscapeUnmade { key, recipient, escape_data, ed25519_consent, onetime_consent_run } => {
                 let payer = self.payer()?;
-                // Of a Solana account its place is marked; of one of a key it is written what left it. What waits for a key is there as a Solana account is, and may leave
+                // That a Solana account left is marked; of one of a key it is written what left it. What waits for a key is there as a Solana account is, and may leave
                 // in parts as a key's does.
-                let marks = self.pda(&[vault::ESCAPE_SEED, &self.vault_address, &(place >> vault::ESCAPE_BITS).to_le_bytes()]);
-                let went = self.pda(&[vault::WENT_SEED, &self.vault_address, &place.to_le_bytes()]);
+                let marks = self.pda(&[vault::ESCAPE_SEED, &self.vault_address, key]);
+                let went = self.pda(&[vault::WENT_SEED, &self.vault_address, key]);
                 let (op, records) = match action {
                     L1Action::EscapeUnmade { .. } => (vault::ESCAPE_UNMADE, vec![marks, went]),
                     _ if escape_data.first() == Some(&wind_out::SELF) => (vault::ESCAPE, vec![marks]),
@@ -2151,9 +2154,9 @@ impl<R: L1Rpc> L1Adapter for VaultClient<R> {
             L1Action::EscapeAccountBelow { way, account, recipient, escape_data, ed25519_consent, onetime_consent_run } => {
                 let payer = self.payer()?;
                 let first = way.first().ok_or("an account of the vault's own ledger leaves by another call")?;
-                // What left the first ledger is written at its place in the vault's; what left each other, and the account, under its name.
+                // What left the first ledger is written under its address; what left each other, and the account, under its name.
                 let lies: Vec<Address> = way.iter().chain([account]).copied().collect();
-                let mut records = vec![rw(self.pda(&[vault::WENT_SEED, &self.vault_address, &first[..4]]))];
+                let mut records = vec![rw(self.pda(&[vault::WENT_SEED, &self.vault_address, first]))];
                 records.extend((2..=lies.len()).map(|n| rw(self.pda(&[crossing::PORT_SEED, &self.vault_address, &crossing::name_along(&self.vault_address, &lies[..n])]))));
                 let mut data = escape_data.clone();
                 let mut shown = Vec::new();

@@ -124,6 +124,11 @@ root = "SolanaLiftDecider"
 name = "solana-lift-vault-handlers"
 root = "SolanaLiftVaultHandlers"
 
+# Standalone check image used by the vault parity suite.
+[[lean_exe]]
+name = "solana-lift-vault-crank"
+root = "SolanaLiftCrank"
+
 # Clean-slate 7-opcode non-reentrant custody vault program (SolanaLift.Vault.Clean), and its opcodes:
 # `solana-lift-vault-node OUT.so OUT.opcodes`.
 [[lean_exe]]

@@ -75,13 +75,13 @@ theorem write_paid (hs : IsComp H Q sponge) (budget : Option Nat) :
   bfrag chainM_bwp hs _ (by dlt) (by dall) with r₀ h51
   bfrag muxD_bwp (by wlt) (by dlt) (by dlt) with old h52
   bfrag chainM_bwp hs _ (by dlt) (by dall) with new h53
-  bfrag putM_bwp (by wlt) (by dlt) (by dlt) (by dlt) (by dlt) with acc h54
+  bfrag putM_bwp hs (by wlt) (by dlt) (by dlt) (by dlt) (by dlt) with acc h54
   bfrag chainM_bwp hs _ (by dlt) (by dall) with w h55
   bstep six h56
   bfrag chainM_bwp hs _ (by dlt) (by dall) with ev h57
   bfrag hashD_bwp hs (by dlt) (by dlt) with nm h58
   bfrag chainM_bwp hs _ (by dlt) (by dall) with e h59
-  refine SemBWP.step (mintedM_bwp (by wlt) (by wlt) (by wlt) (by dlt) (by dlt) h21) ?_
+  refine SemBWP.step (mintedM_bwp hs (by wlt) (by wlt) (by wlt) (by wlt) (by dlt) (by dlt) h21 h0) ?_
   intro _ _ _ _ ⟨_, h60⟩
   (try dsimp only)
   bstep q h62

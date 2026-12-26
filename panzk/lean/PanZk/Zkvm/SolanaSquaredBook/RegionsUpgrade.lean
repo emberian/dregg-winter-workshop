@@ -43,17 +43,17 @@ theorem upgrade_paid (hs : IsComp H Q sponge) (budget : Option Nat) :
   intro nonce _ _ _ ⟨_, _, hn, ne⟩
   bstep ok2 h17
   bstep u h18
-  refine SemBWP.step (memberM_bwp (by wlt) (by dlt) (by dlt)) ?_
+  refine SemBWP.step (memberM_bwp hs (by wlt) (by dlt) (by dlt) (by dlt)) ?_
   intro _ _ _ _ ⟨_, h19⟩
   (try dsimp only)
   bfrag chainM_bwp hs _ (by dlt) (by dall) with old h20
   bfrag chainM_bwp hs _ (by dlt) (by dall) with new h21
-  bfrag putM_bwp (by wlt) (by dlt) (by dlt) (by dlt) (by dlt) with acc h22
+  bfrag putM_bwp hs (by wlt) (by dlt) (by dlt) (by dlt) (by dlt) with acc h22
   bstep three h23
   bstep four h24
   bstep five h25
   bfrag chainM_bwp hs _ (by dlt) (by dall) with ud h26
-  bfrag putM_bwp (by wlt) (by dlt) (by dlt) (by dlt) (by dlt) with done h27
+  bfrag enterM_bwp hs (by wlt) (by dlt) (by dlt) (by dlt) with done h27
   bfrag chainM_bwp hs _ (by dlt) (by dall) with hd h28
   bfrag chainM_bwp hs _ (by dlt) (by dall) with fd h29
   refine SemBWP.step (agreeM_bwp (C := stepContractsAt H Q budget) rfl rfl hs (by dlt) (by dlt) (by dlt) (by dlt) (by dlt) (by wlt) (by wlt) (by wlt) (by wlt) (by wlt) (by wlt) (dw0 h0) h0) ?_
@@ -81,8 +81,9 @@ theorem upgrade_paid (hs : IsComp H Q sponge) (budget : Option Nat) :
   rw [h10, maskOf_getLsbD_zero] at h31 h32
   have c1_ : c1.v V = chainFrom H (cw.claims.v V) (if (V s2.2.id).getLsbD 0 then [] else [chain H (consentOf (vk.v V) (chain H (handoverOf (k.v V) (vk'.v V) (V n.id))))]) ∧
       ChainIn H Q (cw.claims.v V) (if (V s2.2.id).getLsbD 0 then [] else [chain H (consentOf (vk.v V) (chain H (handoverOf (k.v V) (vk'.v V) (V n.id))))]) := c1_
-  obtain ⟨r, h19⟩ := h19 rfl
-  refine next.next' (.upgrade (cw.cx V) (k.v V) (vk.v V) (m.v V) (fl.v V) (cm.v V) (pt.v V) (vk'.v V) (acc.v V) (done.v V) r
+  have h19 := h19 rfl
+  rw [dw0 h0] at h19
+  refine next.next' (.upgrade (cw.cx V) (k.v V) (vk.v V) (m.v V) (fl.v V) (cm.v V) (pt.v V) (vk'.v V) (acc.v V) (done.v V)
     ((V s2.2.id).getLsbD 0) h2 (V n.id) later h9 ne ne' h19 h20.2 h21.2 h22 h26.2 h28.2 h29.2 h27 (fun t => ?_)) ?_ ?_ ⟨ChainIn.append.2 ⟨c1_.2, ?_⟩, trivial, trivial⟩
   · exact says t
   · simp only [CW.cx]

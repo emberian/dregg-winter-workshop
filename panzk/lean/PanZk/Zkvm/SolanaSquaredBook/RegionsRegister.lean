@@ -15,7 +15,7 @@ set_option autoImplicit false
 
 variable {H : Comp} {Q : Asked} {sponge : SpongeRel}
 
-theorem register_paid (budget : Option Nat) :
+theorem register_paid (hs : IsComp H Q sponge) (budget : Option Nat) :
     PaysRow H Q sponge budget registerSrc := by
   refine item_region _ _ (by decide) fun mem V es => ?_
   unfold registerProg
@@ -25,23 +25,46 @@ theorem register_paid (budget : Option Nat) :
   bstep one h1
   bstep u h2
   refine SemBWP.step (readD_bwp (by wlt)) ?_
-  intro vk _ _ _ ⟨_, hv, h3⟩
-  have ⟨_, _, _, _⟩ := hv
+  intro x _ _ _ ⟨_, hx, h3⟩
+  have ⟨_, _, _, _⟩ := hx
   bstep p1 h4
   bstep s h5
-  bstep ok h6
-  bstep u h7
-  bfrag putM_bwp (by wlt) (by dlt) (by dlt) (by dlt) (by dlt) with reg h8
-  bstep acts h9
-  bstep q h10
+  bstep mint h6
+  bstep two h7
+  refine SemBWP.step (chainM_bwp hs _ (by dlt) (by dall)) ?_
+  intro m _ _ _ ⟨_, hm, h8⟩
+  have ⟨_, _, _, _⟩ := hm
+  have h8 := h8 rfl
+  bfrag muxD_bwp (by wlt) (by dlt) (by dlt) with key h9
+  bfrag muxD_bwp (by wlt) (by dlt) (by dlt) with y h10
+  bstep first h11
+  bstep ok h12
+  bstep u h13
+  bfrag enterM_bwp hs (by wlt) (by dlt) (by dlt) (by dlt) with reg h14
+  bstep acts h15
+  bstep q h16
   bjump next_ next
   rw [h0] at h2
-  rw [dw0 h0] at h8
-  refine next.next' (.register (cw.cx V) (vk.v V) (reg.v V) h2 (ne_of_mask h6 h7) h8) ?_ ?_ ⟨trivial, trivial, trivial⟩
-  · simp only [CW.cx]
-  · simp only [CW.ac, h9, h1]; rfl
+  have some_ := ne_of_mask h12 h13
+  simp only [List.map_cons, List.map_nil, dw0 h0, dwv, h0, h7] at h8 h9 h10
+  rw [h6, maskOf_getLsbD_zero] at h9 h10 h11
+  have em : m.v V = mintOf H (x.v V) := h8.1
+  by_cases b : (V s.2.id).getLsbD 0 = true
+  · rw [b, ite_eq_left rfl] at h9 h10 h11
+    rw [h11, show V m.a.id = (m.v V).a from rfl, em] at some_
+    rw [h9, h10, show V m.a.id = (m.v V).a from rfl, em] at h14
+    refine next.next' (.mint (cw.cx V) (x.v V) (reg.v V) h2 some_ h8.2 h14) ?_ ?_ ⟨trivial, trivial, trivial⟩
+    · simp only [CW.cx]
+    · simp only [CW.ac, h15, h1]; rfl
+  · have b : (V s.2.id).getLsbD 0 = false := by simpa using b
+    rw [b, ite_eq_right (by decide)] at h9 h10 h11
+    rw [h11] at some_
+    rw [h9, h10] at h14
+    refine next.next' (.register (cw.cx V) (x.v V) (reg.v V) h2 some_ h14) ?_ ?_ ⟨trivial, trivial, trivial⟩
+    · simp only [CW.cx]
+    · simp only [CW.ac, h15, h1]; rfl
 
-theorem register_region : RegionSatisfiesContract solanaSquaredStepBook sponge (stepContracts H Q) registerSrc := register_paid none
+theorem register_region (hs : IsComp H Q sponge) : RegionSatisfiesContract solanaSquaredStepBook sponge (stepContracts H Q) registerSrc := register_paid hs none
 
 #assert_std_axioms register_region
 

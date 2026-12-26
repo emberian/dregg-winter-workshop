@@ -49,51 +49,87 @@ theorem path_is_climb : ∀ (l : List Dg) (i : Nat) (v r : Dg), Path H Q l i v r
     · simp only [Path, ClimbIn, climb, m, ite_false, path_is_climb l, List.length_cons, half]
       exact ⟨fun ⟨a, b, c, d⟩ => ⟨b, ⟨a, c⟩, d⟩, fun ⟨b, ⟨a, c⟩, d⟩ => ⟨a, b, c, d⟩⟩
 
-/-- What a holder keeps of an account: its record, the siblings of its place, and what else a ledger's root is of. -/
+/-- What a holder keeps of an account: its record, the siblings of its places, and what else a ledger's root is of. -/
 structure Page where
   record : List Dg
-  siblings : List Dg
+  /-- Of its place in the ledger's tree, and in each tree under that one, where another account shares the place so far. -/
+  siblings : List (List Dg)
   done : Dg
   registry : Dg
   /-- The fees and the inbox; and the vault, the slot and the bond pool. -/
   counts : Dg
   sums : Dg
 
-/-- The place that the record's address has. -/
+/-- The number of the record's address. -/
 def Page.place (p : Page) : Nat := slotOf (p.record.headD Dg.zero)
 
-def Page.accounts (H : Comp) (p : Page) : Dg := climb H p.siblings p.place (chain H p.record)
+/-- From the record's digest `v` up through the trees `l`, the one of the digit `q` first: the root of that. -/
+def climbs (H : Comp) (i : Nat) (v : Dg) : Nat → List (List Dg) → Dg
+  | _, [] => v
+  | q, [s] => climb H s (digit q (placeOf H i)) v
+  | q, s :: t :: l => climb H s (digit q (placeOf H i)) (H Dg.zero (climbs H i v (q + 1) (t :: l)))
+
+/-- The blocks of it were asked. -/
+def ClimbsIn (H : Comp) (Q : Asked) (i : Nat) (v : Dg) : Nat → List (List Dg) → Prop
+  | _, [] => False
+  | q, [s] => s.length = 32 ∧ ClimbIn H Q s (digit q (placeOf H i)) v
+  | q, s :: t :: l => s.length = 32 ∧ Q Dg.zero (climbs H i v (q + 1) (t :: l)) ∧ ClimbIn H Q s (digit q (placeOf H i)) (H Dg.zero (climbs H i v (q + 1) (t :: l))) ∧
+      ClimbsIn H Q i v (q + 1) (t :: l)
+
+/-- What is found under a root is what climbs to it. -/
+theorem climbs_found {i : Nat} {v : Dg} : ∀ {l : List (List Dg)} {q : Nat}, ClimbsIn H Q i v q l →
+    ∃ (u : Dg) (s : List Dg), s.length = 32 ∧ Path H Q s (digit q (placeOf H i)) u (climbs H i v q l) ∧ Found H Q i v (q + 1) u
+  | [s], q, ⟨len, up⟩ => ⟨v, s, len, (path_is_climb ..).2 ⟨by rw [len]; exact digit_lt _ _, up, rfl⟩, .here _⟩
+  | s :: t :: l, q, ⟨len, a, up, rest⟩ => by
+    obtain ⟨u, s', len', path, found⟩ := climbs_found rest
+    exact ⟨_, s, len, (path_is_climb ..).2 ⟨by rw [len]; exact digit_lt _ _, up, rfl⟩, .down _ _ u s' len' path a found⟩
+
+theorem found_climbs {i : Nat} {v : Dg} {q : Nat} {u : Dg} (h : Found H Q i v q u) : ∀ {p : Nat} {s : List Dg} {r : Dg}, q = p + 1 → s.length = 32 →
+    Path H Q s (digit p (placeOf H i)) u r → ∃ l, ClimbsIn H Q i v p l ∧ climbs H i v p l = r := by
+  induction h with
+  | here q =>
+    intro p s r _ len path
+    obtain ⟨_, up, e⟩ := (path_is_climb ..).1 path
+    exact ⟨[s], ⟨len, up⟩, e⟩
+  | down q T u sibs len' path' hT rest ih =>
+    intro p s r e len path
+    subst e
+    obtain ⟨l, inn, e⟩ := ih rfl len' path'
+    obtain ⟨_, up, er⟩ := (path_is_climb ..).1 path
+    cases l with
+    | nil => exact inn.elim
+    | cons t l =>
+      subst e
+      exact ⟨s :: t :: l, ⟨len, hT, up, inn⟩, er⟩
+
+def Page.accounts (H : Comp) (p : Page) : Dg := climbs H p.place (chain H p.record) 0 p.siblings
 
 /-- The root of the ledger that has it. -/
 def Page.root (H : Comp) (p : Page) : Dg := chain H [chain H [p.accounts H, p.done, p.counts], p.registry, p.sums]
 
 /-- **The page is good under `root`**: it has the shape, and hashed up it gives the root. `asked` is that hashing it was done, and nothing that anybody else has to do. -/
 structure Page.Shows (H : Comp) (Q : Asked) (p : Page) (root : Dg) : Prop where
-  some_ : p.record ≠ []
-  tall : p.siblings.length = depth
-  asked : ChainIn H Q Dg.zero p.record ∧ ClimbIn H Q p.siblings p.place (chain H p.record) ∧ ChainIn H Q Dg.zero [p.accounts H, p.done, p.counts] ∧
+  two : 2 ≤ p.record.length
+  asked : ChainIn H Q Dg.zero p.record ∧ ClimbsIn H Q p.place (chain H p.record) 0 p.siblings ∧ ChainIn H Q Dg.zero [p.accounts H, p.done, p.counts] ∧
     ChainIn H Q Dg.zero [chain H [p.accounts H, p.done, p.counts], p.registry, p.sums]
   root : p.root H = root
 
 /-- What the vault is shown by a page is what an escape shows. -/
 theorem Page.Shows.opens {p : Page} {root : Dg} (h : p.Shows H Q root) : Opens H Q root p.place p.record := by
-  obtain ⟨hr, hl, ⟨a, b, c, d⟩, e⟩ := h
-  refine ⟨p.record.headD Dg.zero, p.accounts H, p.done, p.registry, p.counts, p.sums, ?_, rfl, a, ⟨p.siblings, hl, ?_⟩, c, d, e.symm⟩
-  · cases q : p.record with
-    | nil => exact absurd q hr
-    | cons x l => rfl
-  · rw [path_is_climb, hl]
-    exact ⟨Nat.mod_lt _ (Nat.two_pow_pos _), b, rfl⟩
+  obtain ⟨hr, ⟨a, b, c, d⟩, e⟩ := h
+  refine ⟨p.record.headD Dg.zero, p.accounts H, p.done, p.registry, p.counts, p.sums, ?_, rfl, a, ⟨hr, climbs_found b⟩, c, d, e.symm⟩
+  cases q : p.record with
+  | nil => rw [q] at hr; simp at hr
+  | cons x l => rfl
 
 /-- And whatever opens has a page. -/
 theorem Opens.page {root : Dg} {i : Nat} {R : List Dg} (h : Opens H Q root i R) : ∃ p : Page, p.record = R ∧ p.place = i ∧ p.Shows H Q root := by
-  obtain ⟨k, acc, done, reg, x, y, hh, rfl, hR, ⟨sibs, hl, path⟩, h₁, h₂, rfl⟩ := h
+  obtain ⟨k, acc, done, reg, x, y, hh, rfl, hR, ⟨two, u, s, len, path, found⟩, h₁, h₂, rfl⟩ := h
   have hk : R.headD Dg.zero = k := by cases R with
     | nil => cases hh
     | cons _ _ => simpa using hh
-  obtain ⟨_, up, rfl⟩ := (path_is_climb ..).1 path
-  refine ⟨⟨R, sibs, done, reg, x, y⟩, rfl, by simp only [Page.place, hk], ⟨?_, hl, ⟨hR, ?_, ?_, ?_⟩, ?_⟩⟩
-  · rintro rfl; cases hh
+  obtain ⟨sibs, up, rfl⟩ := found_climbs found rfl len path
+  refine ⟨⟨R, sibs, done, reg, x, y⟩, rfl, by simp only [Page.place, hk], ⟨two, ⟨hR, ?_, ?_, ?_⟩, ?_⟩⟩
   all_goals simp only [Page.root, Page.accounts, Page.place, hk]
   · exact up
   · exact h₁
@@ -158,12 +194,12 @@ theorem follower_has_the_settled_ledger (nb : ¬ Broken H Q) {v : Vault} {s t : 
     (root : rootOf H t = v.root) (R : List Dg) : (∃ e ∈ t.accounts, enc e.1 e.2 = R) ↔ ∃ e ∈ s.accounts, enc e.1 e.2 = R := by
   constructor
   · rintro ⟨e, he, rfl⟩
-    have o := state_opens good within asked he
+    have o := state_opens nb good within asked he
     rw [root] at o
     obtain ⟨x, hx, _, q⟩ := opens_account nb u o
     exact ⟨x, hx, q⟩
   · rintro ⟨e, he, rfl⟩
-    have o := account_opens u he
+    have o := account_opens nb u he
     rw [← root] at o
     obtain ⟨x, hx, _, q⟩ := opens_state nb good within asked o
     exact ⟨x, hx, q⟩
@@ -172,7 +208,7 @@ theorem follower_has_the_settled_ledger (nb : ¬ Broken H Q) {v : Vault} {s t : 
 theorem follower_shows_a_page (nb : ¬ Broken H Q) {v : Vault} {s t : L2State} (u : Under H Q v s) (good : GoodLedger t.accounts) (within : LedgerIn H Q t.accounts) (asked : RootIn H Q t)
     (root : rootOf H t = v.root) {e : Key × Account} (mine : e ∈ s.accounts) : ∃ x ∈ t.accounts, ∃ p : Page, p.record = enc x.1 x.2 ∧ p.record = enc e.1 e.2 ∧ p.Shows H Q v.root := by
   obtain ⟨x, hx, q⟩ := (follower_has_the_settled_ledger nb u good within asked root _).2 ⟨e, mine, rfl⟩
-  have o := state_opens good within asked hx
+  have o := state_opens nb good within asked hx
   rw [root] at o
   obtain ⟨p, a, _, b⟩ := o.page
   exact ⟨x, hx, p, a, a.trans q, b⟩

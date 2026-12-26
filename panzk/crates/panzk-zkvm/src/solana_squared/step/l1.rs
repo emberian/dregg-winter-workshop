@@ -21,7 +21,7 @@ use dsig_solana_wire::semvm::key::{self, Event, Form, Opening, make};
 use super::fold::shape_files_of;
 use crate::transparent_child::TransparentChild;
 use super::super::Account;
-use super::{Auth, Batch, Keys, Ledger, Moves, Root, StepError, StepLeg, Transaction, ZERO, account, asset_of, mint_entry, step_book, tx_of};
+use super::{Auth, Batch, Keys, Ledger, Moves, Root, StepError, StepLeg, Transaction, ZERO, account, asset_of, step_book, tx_of};
 use crate::sem_vm::{ChainOpening, SemBinPcsPolicy, SemExecution, SemVmProgram, SemProveInput, SemProveOptions, SemTileCounts, SemVmBinPcsProof, SemVmError, SemVmStatement};
 
 /// The opening of a proof for L1: its target, and its shape.
@@ -64,10 +64,12 @@ pub fn policy() -> SemBinPcsPolicy {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Room {
     pub ticks: usize,
-    /// Deposits to accounts of keys, to Solana accounts and free addresses, and ones paid back.
+    /// Deposits to accounts of keys, and to Solana accounts and free addresses.
     pub deposits: usize,
     pub credits: usize,
-    pub refunds: usize,
+    /// Deposits to an address that shares the first digit of its place with another ([`dsig_solana_wire::places`]). A batch that touches such an account fits no room without: each time takes a tree more, and the
+    /// first time, when the two get it, one that is hashed.
+    pub shared: usize,
     /// Accounts that come down, and calls or accounts given back.
     pub arrivals: usize,
     pub bounces: usize,
@@ -90,7 +92,7 @@ pub struct Room {
     pub upgrades: usize,
 }
 
-const NONE: Room = Room { ticks: 0, deposits: 0, credits: 0, refunds: 0, arrivals: 0, bounces: 0, tokens: 0, calls: 0, registers: 0, creates: 0, transactions: 0, legs: 0, exits: 0, writes: 0, mints: 0, floors: 0, upgrades: 0 };
+const NONE: Room = Room { ticks: 0, deposits: 0, credits: 0, shared: 0, arrivals: 0, bounces: 0, tokens: 0, calls: 0, registers: 0, creates: 0, transactions: 0, legs: 0, exits: 0, writes: 0, mints: 0, floors: 0, upgrades: 0 };
 
 /// The rooms with programs beside the crate, the smallest first. `large` is the largest whose tables are no longer than `2^13` lanes,
 /// and `huge` the largest at `2^15`: a hundred transactions of 127 signed legs between them.
@@ -105,13 +107,13 @@ pub const ROOMS: [(&str, Room); 7] = [
     ("small", Room { ticks: 1, deposits: 1, transactions: 2, legs: 3, exits: 1, ..NONE }),
     ("large", Room { ticks: 4, deposits: 4, transactions: 20, legs: 31, exits: 16, ..NONE }),
     ("huge", Room { ticks: 4, deposits: 4, transactions: 100, legs: 127, exits: 64, ..NONE }),
-    ("open", Room { ticks: 4, deposits: 4, credits: 4, refunds: 4, arrivals: 4, bounces: 4, tokens: 4, registers: 2, creates: 2, upgrades: 2, transactions: 20, legs: 31, exits: 16, ..NONE }),
+    ("open", Room { ticks: 4, deposits: 4, credits: 4, shared: 4, arrivals: 4, bounces: 4, tokens: 4, registers: 2, creates: 2, upgrades: 2, transactions: 20, legs: 31, exits: 16, ..NONE }),
     ("claims", Room {
-        ticks: 4, deposits: 4, credits: 4, refunds: 4, arrivals: 4, bounces: 4, tokens: 4, calls: 4, registers: 4, creates: 4, transactions: 8, legs: 15, exits: 8, writes: 16, mints: 2,
+        ticks: 4, deposits: 4, credits: 4, shared: 4, arrivals: 4, bounces: 4, tokens: 4, calls: 4, registers: 4, creates: 4, transactions: 8, legs: 15, exits: 8, writes: 16, mints: 2,
         floors: 2, upgrades: 2,
     }),
     ("span", Room { ticks: 16, deposits: 16, transactions: 1_000, legs: 1_023, exits: 128, ..NONE }),
-    ("queue", Room { deposits: 2, credits: 8, refunds: 2, arrivals: 2, bounces: 8, tokens: 2, calls: 8, exits: 16, writes: 32, ..NONE }),
+    ("queue", Room { deposits: 2, credits: 8, shared: 2, arrivals: 2, bounces: 8, tokens: 2, calls: 8, exits: 16, writes: 32, ..NONE }),
 ];
 
 /// What the keys of a room are made of.
@@ -157,6 +159,38 @@ impl Programs {
     }
 }
 
+/// The same pair as ClosedWorld.Ends.sharingTooth, sharing digit zero alone.
+pub(super) const SHARING: (Root, Root) = ([1231, 0, 0, 0], [37303, 0, 0, 0]);
+
+/// Both books use the same tree regions. The sizing batch splits one digit on the first deposit
+/// and follows the nested paths on subsequent accesses. Allow all these paths to go the full
+/// eight digits. Each extra digit repeats treeProg, nestProg and the 32-level climb, plus loneProg
+/// only when splitting. Measure those costs separately, changing just the presence of a neighbour.
+pub(super) fn counts_with_splits(exec: &SemExecution, shared: usize) -> Result<SemTileCounts, StepError> {
+    use dsig_solana_wire::places::TREES;
+    let mut room = SemTileCounts::of(exec);
+    if shared == 0 {
+        return Ok(room);
+    }
+    let measure = |neighbour: bool, existing: bool| -> Result<SemTileCounts, StepError> {
+        let accounts = [neighbour.then_some(SHARING.0), existing.then_some(SHARING.1)].into_iter().flatten().map(|k| (k, account(&[1; 4], &ZERO))).collect();
+        let mut b = Batch::new([1; 4], &Ledger::genesis(accounts, &[])?);
+        b.deposit(SHARING.1, 1)?;
+        Ok(SemTileCounts::of(&b.run()?))
+    };
+    let (empty, split) = (measure(false, false)?, measure(true, false)?);
+    let (single, nested) = (measure(false, true)?, measure(true, true)?);
+    // Each activation of rNest in the fixture is one shared digit. Only the first is a split.
+    let updates = room.activations[20].checked_sub(1).ok_or(StepError::Shape("no nested path in the sizing batch"))?;
+    let extra = |a: usize, b: usize, c: usize, d: usize| (TREES - 2) * ((b - a) + updates * (d - c));
+    for i in 0..empty.activations.len() {
+        room.activations[i] += extra(empty.activations[i], split.activations[i], single.activations[i], nested.activations[i]);
+    }
+    room.arena_words += extra(empty.arena_words, split.arena_words, single.arena_words, nested.arena_words);
+    room.hash_ops += extra(empty.hash_ops, split.hash_ops, single.hash_ops, nested.hash_ops);
+    Ok(room)
+}
+
 /// Only named rooms have a cache slot. Serialize their first measurements so two full
 /// sizing runs do not overlap. Warm lookups only copy the counts.
 pub(super) fn room_counts<R: PartialEq, const N: usize>(
@@ -180,14 +214,16 @@ impl Room {
         let most = (self.legs + 1).checked_sub(self.transactions).filter(|n| *n > 0).ok_or(StepError::Shape("a transaction without a leg"))?;
         let who = |i: usize| -> Root { [i as u64 + 1, 0, 0, 0] };
         let mint = |i: usize| -> Root { [1 << 22 | i as u64, 0, 0, 0] };
-        let registry: Vec<Root> = (0..self.mints).map(|i| mint_entry(&mint(i))).collect();
-        let ledger = Ledger::genesis((0..most).map(|i| (who(i), account(&keys.vk(), &ZERO))).collect(), &registry)?;
+        let mints: Vec<Root> = (0..self.mints).map(mint).collect();
+        let (one, other) = SHARING;
+        let accounts = (0..most).map(|i| (who(i), account(&keys.vk(), &ZERO))).chain((self.shared > 0).then(|| (one, account(&keys.vk(), &ZERO))));
+        let ledger = Ledger::genesis_with(accounts.collect(), &[], &mints)?;
         let mut b = Batch::new([1; 4], &ledger);
         (0..self.ticks).for_each(|_| b.tick());
         (0..self.deposits).try_for_each(|_| b.deposit(who(0), self.exits as u64))?;
-        // To an address nobody has, and to one whose place account 1 has.
-        (0..self.credits).try_for_each(|_| b.deposit([u32::MAX as u64, 0, 0, 0], 1))?;
-        (0..self.refunds).try_for_each(|_| b.deposit([1, 1, 0, 0], 1))?;
+        // To an address nobody has: the first of them, where some may, is one that shares a digit with an account's, so that the two get a tree.
+        let to = if self.shared > 0 { other } else { [u32::MAX as u64, 0, 0, 0] };
+        (0..self.credits + self.shared).try_for_each(|_| b.deposit(to, 1))?;
         (0..self.arrivals as u64).try_for_each(|i| b.arrive([1 << 24 | i, 0, 0, 0], 1, ZERO, [5; 4]))?;
         (0..self.bounces).try_for_each(|_| b.send_back([1 << 24, 0, 0, 0], 1, ZERO, [5; 4]))?;
         (0..self.tokens).try_for_each(|_| b.tokens_back(who(0), 1, ZERO, [5; 4], 6))?;
@@ -240,14 +276,14 @@ impl Room {
     /// The counts of every proof in this room.
     pub fn counts(&self) -> Result<SemTileCounts, StepError> {
         static COUNTS: [OnceLock<Result<SemTileCounts, StepError>>; ROOMS.len()] = [const { OnceLock::new() }; ROOMS.len()];
-        room_counts(self, &ROOMS, &COUNTS, || Ok(SemTileCounts::of(&self.full()?.run()?)))
+        room_counts(self, &ROOMS, &COUNTS, || counts_with_splits(&self.full()?.run()?, self.shared))
     }
 
     /// What `ssq-l1-emit` reads of the room: the shape of a proof in it, `(name, text)`. The programs are of the coprocessors and the
     /// claim batch, which are the same under either hash; the emitter reads the transcript of the kind recursion uses.
     pub fn shape_files(&self) -> Result<Vec<(&'static str, String)>, StepError> {
         let exec = self.full()?.run()?;
-        let counts = SemTileCounts::of(&exec);
+        let counts = counts_with_splits(&exec, self.shared)?;
         shape_files_of_run(step_book(), exec, &counts)
     }
 }

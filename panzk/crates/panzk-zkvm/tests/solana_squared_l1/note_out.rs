@@ -135,9 +135,9 @@ impl L1 {
     }
 
     /// Pay by the run `salt` and the checked proof in `stage`.
-    fn note_pay(&mut self, salt: u64, place: u32, to: Address, nfs: &[[u8; 32]; 2], stage: Pubkey) -> TransactionResult {
-        let at = |seed: &[u8], last: &[u8]| Pubkey::find_program_address(&[seed, self.vault.as_ref(), &place.to_le_bytes(), last], &PROGRAM).0;
-        let went = Pubkey::find_program_address(&[l1::WENT_SEED, self.vault.as_ref(), &place.to_le_bytes()], &PROGRAM).0;
+    fn note_pay(&mut self, salt: u64, account: &Address, to: Address, nfs: &[[u8; 32]; 2], stage: Pubkey) -> TransactionResult {
+        let at = |seed: &[u8], last: &[u8]| Pubkey::find_program_address(&[seed, self.vault.as_ref(), account, last], &PROGRAM).0;
+        let went = Pubkey::find_program_address(&[l1::WENT_SEED, self.vault.as_ref(), account], &PROGRAM).0;
         let accounts = vec![
             AccountMeta::new(self.payer.pubkey(), true), rw(self.vault), ro(self.note_run(salt)), rw(went), rw(Pubkey::new_from_array(to)),
             rw(at(note_out::MARK_SEED, &nfs[0])), rw(at(note_out::MARK_SEED, &nfs[1])), ro(Pubkey::default()), ro(VERIFIER), rw(stage),
@@ -198,7 +198,7 @@ fn notes_leave_the_frozen_vault() {
     l.settle_with(&h, &l.certificate(&h, &[0, 1, 2]), true, &[check]).unwrap();
 
     // What each owner makes on its own device, and what anybody reads of the settled state.
-    let (place, record) = (address[0] as u32, last.escape(&address, wind_out::ONE_TIME).unwrap()[1..].to_vec());
+    let (account, record) = (dsig_solana_wire::ledger_run::bytes(&address), last.escape(&address, wind_out::ONE_TIME).unwrap()[1..].to_vec());
     let (bob, eve) = ([0xB0; 32], [0xE0; 32]);
     let prove = |o: &Owned, n: u64, seed: u8| {
         let t = std::time::Instant::now();
@@ -232,24 +232,24 @@ fn notes_leave_the_frozen_vault() {
     // A proof that has bob paid pays nobody else: the run for eve is whole, and the receipt is not its spend's.
     let to_eve = Leaving { to: eve, ..ann_out.clone() };
     l.note_read(1, &begun(&to_eve), &items);
-    assert!(no(&l.note_pay(1, place, eve, &ann_out.nullifiers, stage), No::Receipt));
-    assert!(no(&l.note_pay(1, place, bob, &ann_out.nullifiers, stage), No::Order));
+    assert!(no(&l.note_pay(1, &account, eve, &ann_out.nullifiers, stage), No::Receipt));
+    assert!(no(&l.note_pay(1, &account, bob, &ann_out.nullifiers, stage), No::Order));
 
     // The owner leaves with her note: a run of five calls, and the payment.
     let read = l.note_read(2, &begun(&ann_out), &items);
     // A run that is not whole pays nothing.
     let early = l.note_run(3);
     l.note_open(3, &begun(&ann_out)).unwrap();
-    assert!(l.svm.get_account(&early).is_some() && no(&l.note_pay(3, place, bob, &ann_out.nullifiers, stage), No::Order));
+    assert!(l.svm.get_account(&early).is_some() && no(&l.note_pay(3, &account, bob, &ann_out.nullifiers, stage), No::Order));
     let had = (l.svm.get_balance(&Pubkey::new_from_array(bob)).unwrap_or(0), l.svm.get_balance(&l.vault).unwrap());
-    let paid = units(l.note_pay(2, place, bob, &ann_out.nullifiers, stage));
+    let paid = units(l.note_pay(2, &account, bob, &ann_out.nullifiers, stage));
     println!("a note out of a frozen vault: the run {read:?} CU ({} blocks), the payment {paid} CU", items.len() - 1);
     assert_eq!(l.svm.get_balance(&Pubkey::new_from_array(bob)).unwrap(), had.0 + 1_500_000);
     assert_eq!(l.svm.get_balance(&l.vault).unwrap(), had.1 - 1_500_000);
 
     // The same note again: the proof is checked once more, the port has the lamports, and the vault has the nullifiers.
     let again = l.stage_proof(vk, 2, &ann_out.proof);
-    let r = l.note_pay(2, place, bob, &ann_out.nullifiers, again);
+    let r = l.note_pay(2, &account, bob, &ann_out.nullifiers, again);
     assert!(says(&r, "InvalidSeeds", &[22]), "{r:?}");
 
     // A note that was spent before the freeze: its nullifier is in the block of epoch 2, whatever is shown for it.
@@ -275,12 +275,12 @@ fn notes_leave_the_frozen_vault() {
     let much = prove(&ben, 3_000_000, 8);
     l.note_read(6, &begun(&much), &s.shown_unspent(&much.nullifiers).unwrap());
     let stage = l.stage_proof(vk, 3, &much.proof);
-    assert!(no(&l.note_pay(6, place, bob, &much.nullifiers, stage), No::Amount));
+    assert!(no(&l.note_pay(6, &account, bob, &much.nullifiers, stage), No::Amount));
     let rest = prove(&ben, 2_500_000, 9);
     assert_eq!(rest.nullifiers[0], much.nullifiers[0]);
     l.note_read(7, &begun(&rest), &s.shown_unspent(&rest.nullifiers).unwrap());
     let stage = l.stage_proof(vk, 4, &rest.proof);
-    units(l.note_pay(7, place, bob, &rest.nullifiers, stage));
+    units(l.note_pay(7, &account, bob, &rest.nullifiers, stage));
     assert_eq!(l.svm.get_balance(&Pubkey::new_from_array(bob)).unwrap(), had.0 + held);
     assert_eq!(l.svm.get_balance(&l.vault).unwrap(), had.1 - held);
     // Its payer closes a run.

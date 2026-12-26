@@ -31,7 +31,7 @@ all of them together, with a vault that ended and an entry that goes back; `Whol
 namespace SolanaLift.SolanaSquared.Whole
 open Trjitt.Sbpf PanZk.Zkvm SolanaLift.SolanaSquared SolanaLift.Vault SolanaLift.Asm Kit Life Crossing
 open PanZk.Zkvm.SolanaSquared (Backend Config L2State Action native AllHomed Deposit)
-open PanZk.Zkvm.SolanaSquared.Book (Asked Dg Native Vault Under Moves Port Acts Since Permutation Broken bookCfg bookCfg_ok rootOf still amt slot out nar depth port_reached ChainIn chain inBlocks inBlocks_inj chain_eq)
+open PanZk.Zkvm.SolanaSquared.Book (Asked Dg Native Vault Under Moves Port Acts Since Permutation Broken bookCfg bookCfg_ok rootOf still amt slot out nar port_reached ChainIn chain inBlocks inBlocks_inj chain_eq)
 open PanZk.Zkvm.HiddenSponge (turbo)
 open PanZk.Zkvm.Samasika (Block ssqParams)
 open PanZk.Zkvm.Samasika.Finality (Net Votes Statement SignsAhead certified_blocks_agree signsAhead_ruled)
@@ -158,13 +158,13 @@ def Setup.Does (t : Nat) (ns : List Passed) (data : List UInt8) (after : World �
 def Setup.Gets (to : Dg) (n cost : Nat) (W : World) : Prop := ∃ a b, (s.world to).hw aLamports = some a ∧ (W to).hw aLamports = some b ∧ a.toNat + n ≤ b.toNat + cost
 
 /-- No vault has this address and no record of one's. -/
-abbrev Setup.Apart (k : Dg) : Prop := Nowhere s.day s.program s.vaults k
+abbrev Setup.Apart (k : Dg) : Prop := Nowhere s.day s.asked s.program s.vaults k
 
 /-- The record `R` names who paid for it, at the place `o` of its data. -/
 def Setup.PaidBy (R : Dg) (o : Nat) (who : Dg) : Prop := ∃ y : Nat → UInt64, (∀ j, j < 4 → (s.world R).w (o + 8 * j) = some (y j)) ∧ dg4 y = who
 
-/-- What the record of 2,048 places costs, which the first of them who leaves pays for. -/
-def Setup.placesCost : Nat := (392 * perByte s.rate s.years).toNat
+/-- What the record that an account was paid costs, eight bytes, which whoever sends its escape pays for. -/
+def Setup.placesCost : Nat := (136 * perByte s.rate s.years).toNat
 
 /-- A wallet with enough for that record: the System program's, without data, and at no address of a vault's. -/
 structure Setup.Purse (who : Dg) : Prop where
@@ -176,8 +176,9 @@ structure Setup.Purse (who : Dg) : Prop where
 
 /-! ## What is taken for granted -/
 
-/-- **Two records of the vaults that there are have one address**: of different vaults, of different kinds or of different numbers. An address is SHA-256 of these three, so it would be a collision of that. -/
-def Setup.OneAddress : Prop := ∃ V V' t t' n n' x, s.vaults V ∧ s.vaults V' ∧ At s.day s.program V t n x ∧ At s.day s.program V' t' n' x ∧ ¬ (V = V' ∧ t = t' ∧ n = n')
+/-- **Two records of the vaults that there are have one address**: of different vaults, of different kinds or of different numbers. An address is SHA-256 of these three, so it would be a collision of that. Of the records that go by
+an account's whole address, those of accounts whose place was hashed are meant (`Kind.has`, by `s.asked`): of all there could be, some two have to have one. -/
+def Setup.OneAddress : Prop := ∃ V V' t t' n n' x, s.vaults V ∧ s.vaults V' ∧ At s.day s.asked s.program V t n x ∧ At s.day s.asked s.program V' t' n' x ∧ ¬ (V = V' ∧ t = t' ∧ n = n')
 
 /-- An exception belongs to a specific movement of this vault. Membership
 in the list of checks alone does not give this provenance. -/
@@ -214,7 +215,7 @@ def ReadsDigest (x : Acc) (off : Nat) (d : Dg) : Prop :=
 The beneficiary is the first 32 bytes of the 50-byte address. The vault's
 flow handler pads those bytes with 18 zeros when it computes the link. -/
 def Setup.ReadEntry (W : World) (i : Nat) (d : PanZk.Zkvm.SolanaSquared.Book.Crossing) (back salt : Dg) : Prop :=
-  ∃ k, At s.day s.program s.vault .entry i k ∧ (W k).own s.program ∧
+  ∃ k, At s.day s.asked s.program s.vault .entry i k ∧ (W k).own s.program ∧
     (W k).w dAmount = some ⟨d.n⟩ ∧ ReadsDigest (W k) dBack back ∧
     ReadsDigest (W k) dTo d.to ∧ (W k).w (dTo + 32) = some 0 ∧
     (W k).w (dTo + 40) = some 0 ∧
@@ -331,7 +332,7 @@ structure Grants : Prop where
   /-- The program has an address of its own. -/
   program_ : s.program ≠ Dg.zero
   /-- The runtime derives one address for one record. -/
-  one : ∀ V, s.vaults V → ∀ {t : Kind} {n : Nat} {x y : Dg}, At s.day s.program V t n x → At s.day s.program V t n y → x = y
+  one : ∀ V, s.vaults V → ∀ {t : Kind} {n : Nat} {x y : Dg}, At s.day s.asked s.program V t n x → At s.day s.asked s.program V t n y → x = y
   /-- The System program's is none of these. -/
   system : s.Apart Dg.zero
   few : s.runs.length < 2 ^ 36
@@ -408,7 +409,7 @@ structure Out (P : Port) (Bs : List (List Exit)) (more first : Nat) (l : L2State
   /-- An exit is paid, whether the vault goes on or not: number `j` of batch `b`, which has a record at `R` while anything of it was not claimed, and `by_` paid for that. It is a payment (`kind`) of something, to an address that is
   not the program's; and not to whoever settled the batch, whom the record names. -/
   exit : ∀ (b j : Nat) (es : List Exit) (e : Exit) (R by_ : Dg), Bs[b]? = some es → es[j]? = some e → before Bs b + j ∉ P.v.claimed → 0 < e.n.toNat → e.kind = .ofNat kValue ∨ e.kind = .ofNat kBack →
-    At s.day s.program s.vault .batch b R → s.PaidBy R bPayer by_ → s.Apart e.to → e.to ≠ Life.whoever → ¬ (s.world e.to).own s.program → s.Apart by_ →
+    At s.day s.asked s.program s.vault .batch b R → s.PaidBy R bPayer by_ → s.Apart e.to → e.to ≠ Life.whoever → ¬ (s.world e.to).own s.program → s.Apart by_ →
     let ns := reclaimSlots s.vault R e.to by_; let data := claimData b j e (treeSibs (nodeH s.keccak) 8 (leaves s.keccak s.vault (.ofNat b) es) j)
     s.Fits t ns data → s.Clashes ns data Bs ∨ s.Does t ns data (s.Gets e.to e.n.toNat 0)
   /-- When nothing was settled for the lease and the slots past it, the vault ends, if it was opened to end some day. -/
@@ -419,18 +420,19 @@ structure Out (P : Port) (Bs : List (List Exit)) (more first : Nat) (l : L2State
   waits : ∀ i sent, P.v.inbox ≤ i → P.sent[i]? = some sent → P.v.settledAt ≤ max (sent + (P.window + more)) first
   /-- A vault that ended gives back an entry that no batch took. Its record is at `E`, and `by_` paid for that. An account that crossed goes back by another instruction, of which nothing is said. -/
   entry : P.v.frozen = true → ∀ (i : Nat) (to : Dg) (n : Nat) (E by_ : Dg), P.v.inbox ≤ i → P.v.deposits[i]? = some (to, n) → i ∉ P.v.reclaimed →
-    At s.day s.program s.vault .entry i E → (s.world E).w dKind ≠ some (.ofNat kAccount) → s.PaidBy E dPayer by_ → s.Apart to → s.Apart by_ →
+    At s.day s.asked s.program s.vault .entry i E → (s.world E).w dKind ≠ some (.ofNat kAccount) → s.PaidBy E dPayer by_ → s.Apart to → s.Apart by_ →
     let ns := reclaimSlots s.vault E to by_
     s.Fits t ns reclaimData → s.Does t ns reclaimData (s.Gets to n 0)
-  /-- And it pays each Solana account of the ledger that was not paid, at its own address, all that it has there; `who` sends it, the account itself or anybody, and pays for the record `R` of its place if that is not there.
+  /-- And it pays each Solana account of the ledger that was not paid, at its own address, all that it has there; `who` sends it, the account itself or anybody, and pays for the record `R` that it was paid.
+  Others may share digits of its place: the opening has a tree more for each digit that is shared, and is as good. A transaction of Solana has room for three trees; whoever wants a fourth in it has to find 96 bits of a hash.
   What the bytes show, whoever has the ledger has (`openingOf`). `tail`: the root in the vault is followed by zeros, as the program leaves it. Accounts under a key of the ledger's own are not among these. -/
   account : P.v.frozen = true → bytesAt (s.world s.vault).g (.ofNat ((s.world s.vault).a + (aData + (vState + 32)))) 18 = List.replicate 18 0 →
-    ∀ e ∈ l.accounts, Solanas e.2 → 0 < PanZk.Zkvm.SolanaSquared.Book.lam e.2 → slot e.1 ∉ placed P.v → ∀ (R who : Dg), At s.day s.program s.vault .places (slot e.1 / 2048) R →
+    ∀ e ∈ l.accounts, Solanas e.2 → 0 < PanZk.Zkvm.SolanaSquared.Book.lam e.2 → slot e.1 ∉ placed P.v → ∀ (R who : Dg), At s.day s.asked s.program s.vault .places (slot e.1) R →
     (s.world R).own s.program ∨ (s.world R).hw aLen = some 0 → s.Apart (nar e.1) → ¬ (s.world (nar e.1)).own s.program → nar e.1 ≠ Dg.zero → s.Purse who →
     let ns := escapeSlots who s.vault R (nar e.1); let data := escapeData (openingOf l e.1 e.2)
     s.Fits t ns data → s.Does t ns data fun W' => ∃ (z n : UInt64),
       (s.world R).hw aLamports = some z ∧ n.toNat = PanZk.Zkvm.SolanaSquared.Book.lam e.2 ∧
-      EscapePaid s.program R (nar e.1) who s.world W' (392 * perByte s.rate s.years) n ∧
+      EscapePaid s.program R (nar e.1) who s.world W' (136 * perByte s.rate s.years) n ∧
       s.Gets (nar e.1) (PanZk.Zkvm.SolanaSquared.Book.lam e.2)
         (open Classical in if nar e.1 = who ∧ ¬ (s.world R).own s.program then s.placesCost - z.toNat else 0) W'
 
@@ -452,7 +454,7 @@ theorem Setup.takes_ : Takes turbo s.asked s.perm s.be s.instance_ := everything
 variable {s}
 
 /-- No two records have one address, unless that is what happened. -/
-theorem Supposed.names (a : Supposed s) (ok : ¬ Broke s) : Names s.day s.program s.vaults where
+theorem Supposed.names (a : Supposed s) (ok : ¬ Broke s) : Names s.day s.asked s.program s.vaults where
   prog := a.program_
   one h _ _ _ _ p q := a.one _ h p q
   two h h' _ _ _ _ _ p q := Classical.byContradiction fun no => ok (.inr (.inr (.inr ⟨_, _, _, _, _, _, _, h, h', p, q, no⟩)))
@@ -513,12 +515,12 @@ theorem story_carried (a : Supposed s) (ok : ¬ Broke s) : Carries s.Story s.day
         exact tip.imp (e.trans ·) fun c => by show s.Certified P'.v.root; rw [e]; exact c
 
 /-- **An entry that waits has its record**: at its address is an account of the program. -/
-theorem an_entry_has_its_record {W : World} {P : Port} {Bs : List (List Exit)} {rent more i n : Nat} {to E' : Dg} (bk : s.Books W P Bs rent more) (at_ : At s.day s.program s.vault .entry i E') (un : P.v.inbox ≤ i)
+theorem an_entry_has_its_record {W : World} {P : Port} {Bs : List (List Exit)} {rent more i n : Nat} {to E' : Dg} (bk : s.Books W P Bs rent more) (at_ : At s.day s.asked s.program s.vault .entry i E') (un : P.v.inbox ≤ i)
     (is : P.v.deposits[i]? = some (to, n)) (fresh : i ∉ P.v.reclaimed) : (W E').own s.program :=
   Classical.byContradiction fun no => ((bk.recs E').unsaid at_ no).2 (List.getElem?_eq_some_iff.1 is).1 |>.elim (fun lt => absurd un (Nat.not_le.2 lt)) fresh
 
 /-- **And so has a batch of which something was not claimed.** -/
-theorem a_claim_has_its_record {W : World} {P : Port} {Bs : List (List Exit)} {rent more b j : Nat} {es : List Exit} {e : Exit} {R : Dg} (bk : s.Books W P Bs rent more) (at_ : At s.day s.program s.vault .batch b R)
+theorem a_claim_has_its_record {W : World} {P : Port} {Bs : List (List Exit)} {rent more b j : Nat} {es : List Exit} {e : Exit} {R : Dg} (bk : s.Books W P Bs rent more) (at_ : At s.day s.asked s.program s.vault .batch b R)
     (hs : Bs[b]? = some es) (is : es[j]? = some e) (fresh : before Bs b + j ∉ P.v.claimed) (pos : 0 < e.n.toNat) : (W R).own s.program :=
   Classical.byContradiction fun no => by
     have z := ((bk.recs R).unsaid at_ no).2 es hs
@@ -569,9 +571,9 @@ theorem holds_of_life (a : Supposed s) : Broke s ∨ Holds s := by
     exact ⟨W', next, y, y', h1, h2, h3⟩
   · intro froz tail e he sol_ pos fresh R who at_R room to_ other nz purse ns data ⟨⟨vm, k, En, hm, pays⟩, heard⟩
     obtain ⟨x, kd, n, p, q, rec, k0, k3, worth, most⟩ := solanas_record (k := e.1) (u.good.ledger.accounts e he) sol_
-    have opens := opening_opens u.good he
+    have opens := opening_opens nb u.good u.within.ledger he
     obtain ⟨g', m, B, next, -, -, ⟨_, _, _, _, paid, _⟩, _⟩ := anyone_escapes a.emitted (a.names ok) a.life st a.few small on host Sv Py Rn nb iv le since early books froz tail (O := openingOf l e.1 e.2) (key := nar e.1) rec
-      (treeSibs_length ..) (by refine Eq.trans u.root (Eq.trans opens.symm ?_); rw [i]; rfl) ⟨k0, k3⟩ (fun z => by rw [z] at worth; have : (0 : UInt64).toNat = 0 := rfl; omega) most (by rw [worth]; exact left_fits nb reached u he (out_none fresh))
+      (openingOf_few ..).1 (openingOf_few ..).2 (by refine Eq.trans u.root (Eq.trans opens.symm ?_); rw [i]; rfl) ⟨k0, k3⟩ (fun z => by rw [z] at worth; have : (0 : UInt64).toNat = 0 := rfl; omega) most (by rw [worth]; exact left_fits nb reached u he (out_none fresh))
       (fun p => fresh p.1) at_R other ⟨(to_ _ hV).1, fun e' => (to_ _ hV).2 _ _ (e' ▸ at_R), nz, purse.some_⟩ (fun _ => to_) purse.apart a.system
       (fun no => ⟨room.resolve_left no, purse.plain, purse.empty, purse.has⟩) (fun x _ => (a.accounts x).1) (fun x _ => (a.accounts x).2) heard En hm pays
     obtain ⟨z, y, y', hz, h1, h2, eq⟩ := paid

@@ -85,6 +85,23 @@ theorem panel_leg_of_closed_batch (nb : ¬ Broken H Q) {asset : Word} {t : Terms
   · obtain rfl := wide_inj ev
     exact (ran_takes nb hk ran).imp id fun ⟨x, y⟩ => ⟨tx, key, com, d0, a, d1, before, nonce, slot, est, x, y⟩
 
+/-- The account update of a panel leg (the `put` of `Step.leg`) preserves every other
+address, even one whose place starts with the same digits. The account path uses the whole
+address. The one-time key paths read by `panelCode` are independent of it. -/
+theorem panel_put_keeps_other (nb : ¬ Broken H Q) {f : Nat → Dg} (hf : WholeIn H Q f)
+    {asset : Word} {t : Terms} {k j m fl cm pt m' cm' pt' root : Dg} (ne : j ≠ k)
+    (old : ChainIn H Q Dg.zero [k, panelKey H asset t, m, fl, cm, pt])
+    (new : ChainIn H Q Dg.zero [k, panelKey H asset t, m', fl, cm', pt'])
+    (put : Put H Q (slotOf k) (chain H [k, panelKey H asset t, m, fl, cm, pt])
+      (chain H [k, panelKey H asset t, m', fl, cm', pt']) (mapRoot H f) root)
+    (present : f (slotOf j) ≠ Dg.zero) : FoundIn H Q (slotOf j) (f (slotOf j)) root := by
+  obtain ⟨_, e, after⟩ := put_opens nb (.inr (val_of (k := k) rfl (by simp) old))
+    (val_of (k := k) rfl (by simp) new) put hf rfl
+  have apart : slotOf j ≠ slotOf k := fun h => ne (slotOf_inj h)
+  rw [e]
+  have other := whole_found nb after (i := slotOf j) (by simpa only [set, ite_eq_right apart] using present)
+  simpa only [set, ite_eq_right apart] using other
+
 /-! ## The panel that a root is of -/
 
 theorem rootAt_inj (nb : ¬ Broken H Q) {m l m' l' : Word} {keys keys' : Nat → Dg} : ∀ {k : Nat}, RootIn H Q m l keys k → RootIn H Q m' l' keys' k →
@@ -533,7 +550,7 @@ theorem a_certificate_is_taken {t : Terms} {v : Word} {y : Dg} (c : PanelCert H 
       (tapeOf [t.lamports.toNat, t.amount.toNat]) y.nat [msg.map Dg.nat] = true := by
   exact certified_release c by_
 
-#assert_std_axioms panel_go panel_takes ran_takes panel_leg_of_closed_batch rootAt_inj PanelCert.places tooth_l_minus_one_arbiters_rejected one_seal_a_view repeated_key_seals_preimage tooth_duplicate_seat_index_rejected
+#assert_std_axioms panel_put_keeps_other panel_go panel_takes ran_takes panel_leg_of_closed_batch rootAt_inj PanelCert.places tooth_l_minus_one_arbiters_rejected one_seal_a_view repeated_key_seals_preimage tooth_duplicate_seat_index_rejected
   tooth_two_outcomes_in_a_view inbook_panel_cert_implies_panel_agrees fail_authorization Refund.honored_of_reservation Refund.decode tooth_refund_substitution
   rogue_prover_cannot_forge_atomic_commit_without_l_arbiters certified_release a_certificate_is_taken
 

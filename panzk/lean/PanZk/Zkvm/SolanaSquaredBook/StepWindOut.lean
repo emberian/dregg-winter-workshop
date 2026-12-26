@@ -49,19 +49,26 @@ def rightsIn (H : Comp) (c : Cell) : List Dg → Int
 
 /-- A path shows the key `vk` in the registry under `root`. -/
 def Registered (H : Comp) (Q : Asked) (root vk : Dg) : Prop :=
-  ∃ a r b path, ChainIn H Q Dg.zero [a, r, b] ∧ root = chain H [a, r, b] ∧
-    path.length = depth ∧ Path H Q path (slotOf vk) vk r
+  ∃ a r b, ChainIn H Q Dg.zero [a, r, b] ∧ root = chain H [a, r, b] ∧
+    ChainIn H Q Dg.zero (regL (wide vk)) ∧
+    FoundIn H Q (regNum (wide vk)) (chain H (regL (wide vk))) r
 
-private theorem leaf {l : List Digest} (g : l.Pairwise fun x y => slot x ≠ slot y)
-    {x : Digest} (m : x ∈ l) : setLeaf l (slot x) = nar x := by
-  induction l with
-  | nil => cases m
-  | cons y l ih =>
-    obtain ⟨ne, rest⟩ := List.pairwise_cons.mp g
-    rw [setLeaf_cons]
-    rcases List.mem_cons.mp m with rfl | h
-    · simp [set]
-    · simp [set, Ne.symm (ne x h), ih rest h]
+private theorem leaf {l : List Digest} (g : l.Pairwise fun x y => regNum x ≠ regNum y)
+    {x : Digest} (m : x ∈ l) : setLeaf H l (regNum x) = chain H (regL x) := by
+  unfold setLeaf
+  split
+  · rename_i y h
+    rw [one_by_key g (List.mem_of_find?_eq_some h) m (by simpa using List.find?_some h)]
+  · rename_i h
+    exact absurd (List.find?_eq_none.1 h x m) (by simp)
+
+private theorem named_key {k : Dg} (h : Elem (wide k)) : k ≠ Dg.zero := by
+  have nz : ∀ {x}, Elem x → nar x ≠ Dg.zero := by
+    intro x hx
+    cases hx with
+    | key a n => rwa [nar_wide]
+    | mint m n => rwa [nar_mintReg]
+  simpa only [nar_wide] using nz h
 
 private theorem get_of_mem {e : Key × Account} : ∀ {l : Ledger},
     l.Pairwise (fun a b => slot a.1 ≠ slot b.1) → e ∈ l → SolanaSquared.get e.1 l = some e.2
@@ -91,15 +98,16 @@ theorem open_cell (nb : ¬ Broken H Q) (u : Under H Q v s) (c : Cell)
       next ok =>
         obtain ⟨key, floor, mem, hb, hc, hd⟩ := ok
         have reg : wide c.vk ∈ s.registry := key ▸ mem
-        have l := leaf u.good.registry.slots reg
-        rw [slot_wide, nar_wide] at l
-        obtain ⟨path, len, hp⟩ := path_in depth _ (slotOf c.vk) (Nat.mod_lt _ (Nat.two_pow_pos _)) u.within.registry
+        have l := leaf (H := H) u.good.registry.slots reg
+        have q := u.within.registry.records _ reg
+        have hp := whole_found nb u.within.registry.tree (i := regNum (wide c.vk))
+          (by rw [l]; exact (entry_val q).ne_zero nb)
         rw [l] at hp
-        have opening := account_opens u (mem_of_get_at found)
+        have opening := account_opens nb u (mem_of_get_at found)
         have dec : rightsIn H c (enc (c.key H) (.vk w)) = (nar w.commitment).a.toInt := by
           simp [rightsIn, enc, key, floor, nar_wide, hb, hc, hd]
         simp only [key, floor, reg, hb, hc, hd, and_self, ite_true]
-        refine ⟨⟨_, _, _, path, u.asked.2, ?_, len, hp⟩, ⟨_, opening, dec⟩, ?_⟩
+        refine ⟨⟨_, _, _, u.asked.2, ?_, q, hp⟩, ⟨_, opening, dec⟩, ?_⟩
         · simp only [u.root, rootOf, headerRoot, header, commit, nar_wide]
         · intro R o
           rw [opened_unique nb o opening]
@@ -118,14 +126,13 @@ theorem registry_of_read {c : Cell} (nz : c.read H s ≠ 0) : wide c.vk ∈ s.re
 /-- A path in the registry is of a key that somebody registered. -/
 theorem registered_mem (nb : ¬ Broken H Q) (u : Under H Q v s) {k : Dg} (ne : k ≠ Dg.zero)
     (r : Registered H Q v.root k) : wide k ∈ s.registry := by
-  obtain ⟨a, t, b, path, asked, e, len, p⟩ := r
-  have e' : chain H [a, t, b] = chain H [nar (header (commit H) s).accountTreeRoot, treeRoot H depth (setLeaf s.registry),
+  obtain ⟨a, t, b, asked, e, q, p⟩ := r
+  have e' : chain H [a, t, b] = chain H [nar (header (commit H) s).accountTreeRoot, mapRoot H (setLeaf H s.registry),
       ⟨vaultW s.vault, w64 s.slot, w64 s.bondPool, 0#64⟩] := by
     rw [← e, u.root]; simp only [rootOf, headerRoot, header, commit, nar_wide]
   have top := (List.cons.inj (List.cons.inj (chain_eq nb asked u.asked.2 e')).2).1
-  have tree := u.within.registry
-  rw [← len] at tree top
-  exact mem_of_setLeaf (fun y hy => (u.good.registry.all y hy).1) ne (path_opens nb tree p p top).2.1.symm
+  exact mem_of_setLeaf nb u.good.registry.all u.within.registry.records (.key k ne) q
+    (found_opens nb (entry_val q) p u.within.registry.tree top)
 
 /-- **What is read of a cell is its balance**, whatever record and paths are shown: nothing where the settled ledger has no such cell. -/
 theorem open_sound (nb : ¬ Broken H Q) (u : Under H Q v s) {c : Cell} (ne : c.vk ≠ Dg.zero)
@@ -388,10 +395,9 @@ theorem unilateral (nb : ¬ Broken H Q) {x : Frozen} (u : Under H Q x.vault s)
   obtain ⟨reg, ⟨R, op, eq⟩, _⟩ := open_cell nb u c.holder (by omega)
   obtain ⟨_, ⟨S, od, ed⟩, _⟩ := open_cell nb u (c.debt h) (by omega)
   have named : c.holder.vk ≠ Dg.zero := by
-    have := (u.good.registry.all _ (registry_of_read (H := H) (s := s) (c := c.holder) (by omega))).2
-    rwa [nar_wide] at this
-  have hp := account_opens u owner
-  have hv := account_opens u venue
+    exact named_key (u.good.registry.all _ (registry_of_read (H := H) (s := s) (c := c.holder) (by omega)))
+  have hp := account_opens nb u owner
+  have hv := account_opens nb u venue
   simp only [slot_wide] at hp hv
   have port := lamportsOf_enc (k := wide h) (u.good.ledger.accounts _ venue)
   dsimp only at port
@@ -568,23 +574,15 @@ private theorem net_one {a : Asset} {z : Cell} (za : z.vk.a = a) : ∀ {l : List
         simp [h, e, this]
       · simp [h, e]
 
-private theorem same_place {l : List Digest} (p : l.Pairwise fun x y => slot x ≠ slot y) {x y : Digest} (hx : x ∈ l) (hy : y ∈ l)
-    (e : slot x = slot y) : x = y := by
-  have a := leaf p hx
-  have b := leaf p hy
-  induction l with
-  | nil => cases hx
-  | cons z l ih =>
-    obtain ⟨ne, rest⟩ := List.pairwise_cons.mp p
-    rcases List.mem_cons.mp hx with rfl | hx' <;> rcases List.mem_cons.mp hy with rfl | hy'
-    · rfl
-    · exact absurd e (ne _ hy')
-    · exact absurd e.symm (ne _ hx')
-    · exact ih rest hx' hy' (leaf rest hx') (leaf rest hy')
+/-- Rights name an asset by one word. The issuer check of the signed cells
+requires a single verification key for that asset. Ordinary registrations
+with a common prefix do not supply this fact. -/
+def Issuers (cells : List Cell) : Prop :=
+  ∀ i ∈ cells, ∀ j ∈ cells, i.vk.a = j.vk.a → i.vk = j.vk
 
 /-- **What holders claim of a right, its venue owes.** The rights began at nothing and every transaction kept their sum, so what the
 holders have between them, notes in pools counted once, is the venue's debt. -/
-theorem claimed_is_owed {cfg : Config} {cells : List Cell} {start : L2State} (checked : StepRightsBook.Checked cfg H cells start s) (good : Good s)
+theorem claimed_is_owed {cfg : Config} {cells : List Cell} {start : L2State} (checked : StepRightsBook.Checked cfg H cells start s) (issuers : Issuers cells)
     (once : (cells.map fun c => (c.vk.a, c.owner)).Nodup) {h k : Dg} (home : isHomeSubAsset cfg (wide h) k.a = true)
     (zero : net (balances H start cells) k.a = 0) {cs : List Claim} (kind : ∀ c ∈ cs, c.holder.vk = k ∧ c.holder.owner ≠ h)
     (within : ∀ i, heldUnits cs i ≤ (i.read H s).toNat) :
@@ -629,20 +627,19 @@ theorem claimed_is_owed {cfg : Config} {cells : List Cell} {start : L2State} (ch
       obtain ⟨c, hc, rfl⟩ := List.mem_map.mp hn
       have : i ≠ c.holder := fun q => e (by rw [q, (kind c hc).1])
       simp [this]
-  -- The registry has one place for the asset, so the venue has one cell of it.
-  have reg : wide k ∈ s.registry := by
+  -- One holder has a nonzero cell of this asset.
+  have reg : ∃ i ∈ cells, i.vk = k := by
     have : ∃ c ∈ cs, c.units ≠ 0 := Classical.byContradiction fun no => none_ (List.sum_eq_zero_iff_forall_eq_nat.mpr fun n hn => by
       obtain ⟨c, hc, rfl⟩ := List.mem_map.mp hn
       exact Classical.byContradiction fun z => no ⟨c, hc, z⟩)
     obtain ⟨c, hc, z⟩ := this
     have a := on c hc
     have b := within c.holder
-    rw [← (kind c hc).1]
-    exact registry_of_read (H := H) (by omega)
+    exact ⟨c.holder, complete c.holder (by omega), (kind c hc).1⟩
   have debt := net_one (H := H) (s := s) (z := ⟨h, k⟩) rfl (nd.filter fun c => wide c.owner == wide h) fun j hj ja nz => by
     have own : j.owner = h := wide_inj (by simpa using (List.mem_filter.mp hj).2)
-    have place : slot (wide j.vk) = slot (wide k) := by rw [slot_wide, slot_wide]; unfold slotOf; rw [ja]
-    have vk : j.vk = k := wide_inj (same_place good.registry.slots (registry_of_read nz) reg place)
+    obtain ⟨i, mi, rfl⟩ := reg
+    have vk : j.vk = i.vk := issuers j (complete j nz) i mi ja
     cases j; simp_all
   have total_ := holder_split H s cells (wide h) k.a
   rw [checked.conserves, zero] at total_
@@ -659,11 +656,11 @@ private theorem heldUnits_filter (p : Claim → Bool) (i : Cell) : ∀ cs : List
     split <;> simp only [List.map_cons, List.sum_cons] <;> omega
 
 /-- **Whoever holds a right, its venue owes it**: so `Held.owed` is so in any ledger that the step book made. -/
-theorem holder_is_owed {cfg : Config} {cells : List Cell} {start : L2State} (checked : StepRightsBook.Checked cfg H cells start s) (good : Good s)
+theorem holder_is_owed {cfg : Config} {cells : List Cell} {start : L2State} (checked : StepRightsBook.Checked cfg H cells start s) (issuers : Issuers cells)
     (once : (cells.map fun c => (c.vk.a, c.owner)).Nodup) {h : Dg} {c : Cell} (other : c.owner ≠ h)
     (home : isHomeSubAsset cfg (wide h) c.vk.a = true) (zero : net (balances H start cells) c.vk.a = 0) (held : 0 < c.read H s) :
     (⟨h, c.vk⟩ : Cell).read H s ≤ -c.read H s := by
-  have most := claimed_is_owed checked good once home zero (cs := [⟨c, (c.read H s).toNat, 0, h, []⟩])
+  have most := claimed_is_owed checked issuers once home zero (cs := [⟨c, (c.read H s).toNat, 0, h, []⟩])
     (fun d hd => by obtain rfl := List.mem_singleton.mp hd; exact ⟨rfl, other⟩)
     fun i => by
       by_cases e : i = c
@@ -679,7 +676,7 @@ theorem holder_is_owed {cfg : Config} {cells : List Cell} {start : L2State} (che
   omega
 
 /-- **Every cell has the units that are claimed of it**, the venue's as well as the holders', when no holder claims more than it has. -/
-theorem ledger_units {cfg : Config} {cells : List Cell} {start : L2State} (checked : StepRightsBook.Checked cfg H cells start s) (good : Good s)
+theorem ledger_units {cfg : Config} {cells : List Cell} {start : L2State} (checked : StepRightsBook.Checked cfg H cells start s) (issuers : Issuers cells)
     (once : (cells.map fun c => (c.vk.a, c.owner)).Nodup) {h : Dg} {cs : List Claim}
     (right : ∀ c ∈ cs, c.holder.owner ≠ h ∧ isHomeSubAsset cfg (wide h) c.holder.vk.a = true ∧ net (balances H start cells) c.holder.vk.a = 0)
     (within : ∀ i, heldUnits cs i ≤ (i.read H s).toNat) : ∀ i, unitsAt h cs i ≤ (i.read H s).natAbs := by
@@ -709,7 +706,7 @@ theorem ledger_units {cfg : Config} {cells : List Cell} {start : L2State} (check
       have r := right c hc
       rw [e] at r
       rw [is]
-      refine claimed_is_owed checked good once r.2.1 r.2.2 (fun d hd => ?_) fun j => Nat.le_trans (heldUnits_filter _ j cs) (within j)
+      refine claimed_is_owed checked issuers once r.2.1 r.2.2 (fun d hd => ?_) fun j => Nat.le_trans (heldUnits_filter _ j cs) (within j)
       obtain ⟨m, q⟩ := List.mem_filter.mp hd
       exact ⟨by simpa using q, (right d m).1⟩
     · have : cs.filter (fun c => c.holder.vk = i.vk) = [] := List.filter_eq_nil_iff.mpr fun c hc q => some_ ⟨c, hc, by simpa using q⟩
@@ -765,7 +762,7 @@ theorem priced_cash {worth : Dg → Nat → Nat} (split_ : ∀ k a b, worth k a 
 book's conservation, and the lamports by what the venue's whole debt is worth. -/
 theorem at_freeze {M : Type} {N : Native M} {vault : Dg} (nb : ¬ Broken H Q)
     (r : Reached H Q N vault v) (f : v.frozen = true) (u : Under H Q v s)
-    {cfg : Config} {cells : List Cell} {start : L2State} (checked : StepRightsBook.Checked cfg H cells start s)
+    {cfg : Config} {cells : List Cell} {start : L2State} (checked : StepRightsBook.Checked cfg H cells start s) (issuers : Issuers cells)
     (once : (cells.map fun c => (c.vk.a, c.owner)).Nodup)
     {h : Dg} {w : VkAccount} (untouched : out v.escaped (slotOf h) = 0) {cs : List Claim}
     (right : ∀ c ∈ cs, c.holder.owner ≠ h ∧ isHomeSubAsset cfg (wide h) c.holder.vk.a = true ∧ net (balances H start cells) c.holder.vk.a = 0)
@@ -776,7 +773,7 @@ theorem at_freeze {M : Type} {N : Native M} {vault : Dg} (nb : ¬ Broken H Q)
     (fresh : ((cs.flatMap Claim.marks) ++ v.shown).Nodup)
     (unmoved : legs v.went (slotOf h) = 0 ∧ ∀ c ∈ cs, legs v.went (slotOf c.holder.owner) = 0) :
     CoveredBy H s h w ⟨v, fun _ => 0, [], fun _ => 0⟩ cs := by
-  have units := ledger_units checked u.good once right within
+  have units := ledger_units checked issuers once right within
   refine ⟨f, .reached nb r u, ?_, fun i => by simpa using units i, by simpa using fresh, unmoved⟩
   rw [untouched, Nat.add_zero]
   refine priced_cash split_ nd room priced fun k _ => ?_
@@ -787,7 +784,7 @@ theorem at_freeze {M : Type} {N : Native M} {vault : Dg} (nb : ¬ Broken H Q)
 
 #assert_std_axioms leaf get_of_mem open_cell registry_of_read registered_mem open_sound Books.reached Books.enough Books.charge Books.others
 #assert_std_axioms redeem_sound spent_cell no_second_redemption no_replay unilateral sum_eq reorder others_paid never_stranded all_paid
-#assert_std_axioms sum_add sum_one by_cell sum_le_net net_one same_place claimed_is_owed holder_is_owed heldUnits_filter ledger_units priced_cash at_freeze
+#assert_std_axioms sum_add sum_one by_cell sum_le_net net_one claimed_is_owed holder_is_owed heldUnits_filter ledger_units priced_cash at_freeze
 
 /-! ## A ledger of which all of it holds
 
@@ -835,11 +832,14 @@ def climbs (base lo : Nat) : List ((Dg × Dg) × Dg) :=
 /-- Every block that the ledger's commitment and the addresses of its cells take, and its digest. -/
 def table : List ((Dg × Dg) × Dg) :=
   ((Dg.zero, Dg.zero), tag 101) :: climbs 100 1 ++
-  (((right, Dg.zero), tag 301) :: climbs 300 1) ++
+  (((tag 42, Dg.zero), tag 301) :: climbs 300 1) ++
   [((tag 1006, tag 1016), tag 401), ((tag 1026, tag 1036), tag 402), ((tag 1046, tag 1056), tag 403),
     ((tag 401, tag 402), tag 411), ((tag 403, tag 101), tag 412), ((tag 411, tag 412), tag 203)] ++ climbs 200 3 ++
-  (List.zip (List.range 6) issued.accounts).flatMap (fun e => row (1000 + 10 * e.1) Dg.zero (enc e.2.1 e.2.2)) ++
-  row 40 Dg.zero [right, Dg.zero, ⟨0#64, 7#64, 0#64, 0#64⟩] ++
+  (List.zip (List.range 6) issued.accounts).flatMap (fun e =>
+    let loc : Dg := ⟨w64 e.1, 0#64, 0#64, 3#64⟩
+    ((Dg.zero, nar e.2.1), loc) :: row (1001 + 10 * e.1) loc (enc e.2.1 e.2.2).tail) ++
+  [((Dg.zero, right), ⟨0#64, 0#64, 0#64, 4#64⟩), ((⟨0#64, 0#64, 0#64, 4#64⟩, Dg.zero), tag 42)] ++
+  row 42 (tag 42) [⟨0#64, 7#64, 0#64, 0#64⟩] ++
   [((tag 43, ⟨tagPlain, 0#64, 0#64, 0#64⟩), cellAt 0), ((tag 43, ⟨tagPlain, 1#64, 0#64, 0#64⟩), cellAt 1),
     ((tag 43, ⟨tagPlain, 2#64, 0#64, 0#64⟩), cellAt 2)] ++
   row 500 Dg.zero [tag 232, tag 132, ⟨0#64, 1#64, 0#64, 0#64⟩] ++ row 503 Dg.zero [tag 503, tag 332, ⟨10#64, 5#64, 0#64, 0#64⟩]
@@ -919,42 +919,89 @@ theorem bare₀ : comp Dg.zero Dg.zero = tag 101 ∧ asked Dg.zero Dg.zero := by
 theorem bare₁ : comp (tag 101) (tag 101) = tag 102 ∧ asked (tag 101) (tag 101) := by kernel_decide
 theorem bare₂ : comp (tag 102) (tag 102) = tag 103 ∧ asked (tag 102) (tag 102) := by kernel_decide
 
-theorem done_tree : TreeIn comp asked depth (setLeaf issued.done) ∧ treeRoot comp depth (setLeaf issued.done) = tag 132 := by
+/-- A complete first digit suffices when the occupied keys have distinct
+first digits. The indices of the map are still their full numbers. -/
+private theorem packed {f : Nat → Dg} {k : Nat → Nat} {g : Nat → Dg} {n : Nat} {r : Dg}
+    (live : ∀ i, f i ≠ Dg.zero → Val comp asked i (f i) ∧ digit 0 (placeOf comp i) < n ∧ k (digit 0 (placeOf comp i)) = i)
+    (low : ∀ j ∈ List.range n, Book.only comp 0 j f (k j) = g j)
+    (high : ∀ j, n ≤ j → g j = Dg.zero)
+    (tree : TreeIn comp asked 32 g ∧ treeRoot comp 32 g = r) :
+    WholeIn comp asked f ∧ mapRoot comp f = r := by
+  have atKey {j i} (h : Book.only comp 0 j f i ≠ Dg.zero) : i = k j ∧ j < n := by
+    obtain ⟨e, a⟩ := only_ne h
+    obtain ⟨_, l, p⟩ := live i a
+    rw [e] at l p
+    exact ⟨p.symm, l⟩
+  have flat : (fun j => cell comp 7 1 (Book.only comp 0 j f)) = g := by
+    funext j
+    by_cases l : j < n
+    · rw [← low j (List.mem_range.2 l)]
+      by_cases z : Book.only comp 0 j f (k j) = Dg.zero
+      · rw [cell_none (fun i => Classical.byContradiction fun h => h (by rw [(atKey h).1, z])), z]
+      · exact cell_sole ⟨z, fun i h => (atKey h).1⟩
+    · rw [cell_none (fun i => Classical.byContradiction fun h => l (atKey h).2), high j (by omega)]
+  refine ⟨⟨fun i h => (live i h).1, by rw [flat]; exact tree.1, ?_⟩, ?_⟩
+  · intro j
+    rw [CellIn]
+    rintro ⟨i, z, ne, hi, hz⟩
+    exact absurd ((atKey hi).1.trans (atKey hz).1.symm) ne
+  · unfold mapRoot Book.level; rw [flat]; exact tree.2
+
+theorem done_tree : WholeIn comp asked (setLeaf comp issued.done) ∧ mapRoot comp (setLeaf comp issued.done) = tag 132 := by
+  refine packed (k := id) (n := 0) (g := fun _ => Dg.zero) (fun i h => absurd rfl h) (by simp) (fun _ _ => rfl) ?_
   refine lift (n := 31) (k := 0) (g := level 100 1) (fun j h => absurd h (Nat.not_lt_zero _)) (fun j _ => ?_)
     (tower (b := (100, 1)) (by decide) 31 1 (by decide) (by decide))
   cases j <;> exact bare₀
 
-theorem registry_leaf (j : Nat) : setLeaf issued.registry j = if j = 0 then right else Dg.zero := by
-  have z : slot (wide right) = 0 := by kernel_decide
-  simp only [issued, world, setLeaf, List.find?_cons, List.find?_nil, z]
-  by_cases a : j = 0
-  · subst j; simp [nar_wide]
-  · simp [a, show (0 == j) = false by simp [Ne.symm a]]
+theorem registry_record : ∀ x ∈ issued.registry, ChainIn comp asked Dg.zero (regL x) := by
+  intro x hx
+  obtain rfl := List.mem_singleton.mp hx
+  rw [regL_wide]
+  simp only [elemL, ChainIn]; kernel_decide
 
-theorem registry_tree : TreeIn comp asked depth (setLeaf issued.registry) ∧ treeRoot comp depth (setLeaf issued.registry) = tag 332 := by
-  have first : comp right Dg.zero = tag 301 ∧ asked right Dg.zero := by kernel_decide
+theorem registry_tree : WholeIn comp asked (setLeaf comp issued.registry) ∧ mapRoot comp (setLeaf comp issued.registry) = tag 332 := by
+  refine packed (k := fun _ => slotOf right) (n := 1) (g := fun j => if j = 0 then tag 42 else Dg.zero) ?_ (by kernel_decide) (fun j h => ite_eq_right (by omega)) ?_
+  · intro i hi
+    unfold setLeaf at hi ⊢
+    split at hi
+    · rename_i x hx
+      have m := List.mem_of_find?_eq_some hx
+      have e : regNum x = i := by simpa using List.find?_some hx
+      subst i
+      refine ⟨entry_val (registry_record x m), ?_⟩
+      obtain rfl := List.mem_singleton.mp m
+      kernel_decide
+    · exact absurd rfl hi
+  have first : comp (tag 42) Dg.zero = tag 301 ∧ asked (tag 42) Dg.zero := by kernel_decide
   refine lift (n := 31) (k := 1) (g := level 300 1) (fun j h => ?_) (fun j h => ?_)
     (tower (b := (300, 1)) (by decide) 31 1 (by decide) (by decide))
   · obtain rfl : j = 0 := by omega
-    rw [registry_leaf, registry_leaf]; exact first
+    exact first
   · obtain ⟨j, rfl⟩ : ∃ i, j = i + 1 := ⟨j - 1, by omega⟩
-    rw [registry_leaf, registry_leaf, ite_eq_right (by omega), ite_eq_right (by omega)]; exact bare₀
+    simp only [ite_eq_right (show 2 * (j + 1) ≠ 0 by omega), ite_eq_right (show 2 * (j + 1) + 1 ≠ 0 by omega)]; exact bare₀
 
 def leaves : List Dg := [tag 1006, tag 1016, tag 1026, tag 1036, tag 1046, tag 1056]
 
-theorem account_leaf (j : Nat) : accLeaf comp issued.accounts j = (leaves[j]?).getD Dg.zero := by
-  have low : ∀ j ∈ List.range 6, accLeaf comp issued.accounts j = (leaves[j]?).getD Dg.zero := by kernel_decide
-  by_cases h : j < 6
-  · exact low j (List.mem_range.2 h)
-  · have out_ : ∀ e ∈ issued.accounts, slot e.1 < 6 := by kernel_decide
-    have none_ : issued.accounts.find? (fun e => slot e.1 == j) = none := List.find?_eq_none.2 fun e he q => by
-      have := out_ e he
-      have : slot e.1 = j := by simpa using q
-      omega
-    unfold accLeaf
-    rw [none_, List.getElem?_eq_none (by simp only [leaves, List.length_cons, List.length_nil]; omega)]; rfl
+theorem records : ∀ e ∈ issued.accounts, ChainIn comp asked Dg.zero (enc e.1 e.2) := by
+  intro e he
+  simp only [issued, world, List.mem_cons, List.not_mem_nil, or_false] at he
+  rcases he with rfl | rfl | rfl | rfl | rfl | rfl <;> simp only [enc, ChainIn] <;> kernel_decide
 
-theorem account_tree : TreeIn comp asked depth (accLeaf comp issued.accounts) ∧ treeRoot comp depth (accLeaf comp issued.accounts) = tag 232 := by
+def accountNumber (j : Nat) : Nat := slotOf ⟨w64 j, 7#64, 0#64, 0#64⟩
+
+theorem account_tree : WholeIn comp asked (accLeaf comp issued.accounts) ∧ mapRoot comp (accLeaf comp issued.accounts) = tag 232 := by
+  refine packed (k := accountNumber) (n := 6) (g := fun j => (leaves[j]?).getD Dg.zero) ?_ (by kernel_decide) ?_ ?_
+  · have where_ : ∀ e ∈ issued.accounts, digit 0 (placeOf comp (slot e.1)) < 6 ∧ accountNumber (digit 0 (placeOf comp (slot e.1))) = slot e.1 := by kernel_decide
+    intro i hi
+    unfold accLeaf at hi ⊢
+    split at hi
+    · rename_i x hx
+      have m := List.mem_of_find?_eq_some hx
+      have e : slot x.1 = i := by simpa using List.find?_some hx
+      subst i
+      exact ⟨enc_val (records x m), where_ x m⟩
+    · exact absurd rfl hi
+  · intro j hj; rw [List.getElem?_eq_none (by simpa [leaves] using hj)]; rfl
   have h₀ : ∀ j < 3, comp ((leaves[2 * j]?).getD Dg.zero) ((leaves[2 * j + 1]?).getD Dg.zero) = ([tag 401, tag 402, tag 403][j]?).getD (tag 101) ∧
       asked ((leaves[2 * j]?).getD Dg.zero) ((leaves[2 * j + 1]?).getD Dg.zero) := by kernel_decide
   have h₁ : ∀ j < 2, comp (([tag 401, tag 402, tag 403][2 * j]?).getD (tag 101)) (([tag 401, tag 402, tag 403][2 * j + 1]?).getD (tag 101)) =
@@ -962,7 +1009,6 @@ theorem account_tree : TreeIn comp asked depth (accLeaf comp issued.accounts) �
       asked (([tag 401, tag 402, tag 403][2 * j]?).getD (tag 101)) (([tag 401, tag 402, tag 403][2 * j + 1]?).getD (tag 101)) := by kernel_decide
   have h₂ : comp (tag 411) (tag 412) = tag 203 ∧ asked (tag 411) (tag 412) := by kernel_decide
   have past {l : List Dg} {i : Nat} {z : Dg} (h : l.length ≤ i) : (l[i]?).getD z = z := by rw [List.getElem?_eq_none h]; rfl
-  rw [show accLeaf comp issued.accounts = fun j => (leaves[j]?).getD Dg.zero from funext account_leaf]
   refine lift (n := 31) (k := 3) (g := fun j => ([tag 401, tag 402, tag 403][j]?).getD (tag 101)) h₀ (fun j h => ?_) ?_
   · rw [past (by simp only [leaves, List.length_cons, List.length_nil]; omega), past (by simp only [leaves, List.length_cons, List.length_nil]; omega),
       past (by simpa using h)]
@@ -992,11 +1038,6 @@ theorem rooted_asked : RootIn comp asked issued := by
   simp only [RootIn, header, commit, nar_wide, account_tree.2, done_tree.2, registry_tree.2, ChainIn]
   kernel_decide
 
-theorem records : ∀ e ∈ issued.accounts, ChainIn comp asked Dg.zero (enc e.1 e.2) := by
-  intro e he
-  simp only [issued, world, List.mem_cons, List.not_mem_nil, or_false] at he
-  rcases he with rfl | rfl | rfl | rfl | rfl | rfl <;> simp only [enc, ChainIn] <;> kernel_decide
-
 theorem good : Good issued := by
   have vk (x cm : Dg) (n : Nat) (p : Balances) (hn : n < 2 ^ 64) (hp : GoodPort p) : GoodAcc (.vk ⟨wide x, none, wide cm, p, n⟩) :=
     .vk _ ⟨narrow_wide x, nofun, narrow_wide cm, hn, hp⟩
@@ -1011,10 +1052,10 @@ theorem good : Good issued := by
     · exact vk _ _ _ _ (by decide) (.one 10 (by decide))
     all_goals exact vk _ _ _ _ (by decide) .none
   · obtain rfl := List.mem_singleton.mp h
-    exact ⟨narrow_wide _, by rw [nar_wide]; decide⟩
+    exact .key right (by decide)
 
 theorem within : StateIn comp asked issued :=
-  ⟨⟨account_tree.1, records⟩, done_tree.1, registry_tree.1, fun e he n b m d eq => by
+  ⟨⟨account_tree.1, records⟩, ⟨done_tree.1, nofun⟩, ⟨registry_tree.1, registry_record⟩, fun e he n b m d eq => by
     simp only [issued, world, List.mem_cons, List.not_mem_nil, or_false] at he
     rcases he with rfl | rfl | rfl | rfl | rfl | rfl <;> cases eq⟩
 
@@ -1134,7 +1175,8 @@ theorem held : ∀ c ∈ claims, Held comp issued quoted venueKey venueAcc c := 
 theorem covered : CoveredBy comp issued venueKey venueAcc ⟨vault, fun _ => 0, [], fun _ => 0⟩ claims := by
   obtain ⟨⟨d₀, a₀, p₀⟩, d, a, p⟩ := reads
   have home : isHomeSubAsset config (wide venueKey) right.a = true ∧ net (balances comp before cells) right.a = 0 := by kernel_decide
-  refine at_freeze sound reached rfl under issuance once rfl (fun c hc => ?_) (fun i => ?_) (worth := fun _ q => q)
+  have issuers : Issuers cells := by unfold Issuers; kernel_decide
+  refine at_freeze sound reached rfl under issuance issuers once rfl (fun c hc => ?_) (fun i => ?_) (worth := fun _ q => q)
     (fun _ _ _ => Nat.le_refl _) (kinds := [right]) (List.pairwise_singleton _ _) (fun c hc => ?_) ?_ (by kernel_decide) ⟨rfl, fun _ _ => rfl⟩
   · simp only [claims, List.mem_cons, List.not_mem_nil, or_false] at hc
     rcases hc with rfl | rfl <;> exact ⟨by decide, home⟩

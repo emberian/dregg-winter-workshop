@@ -826,33 +826,22 @@ fn escape_consent(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramRe
     save(run, &Run::consent(*payer.address().as_array(), *vault, m, words(&data[40..]), word(104)?, word(112)?))
 }
 
-/// Mark the place of a Solana account of the last settled state of the vault `of` left, in the record of the places around it, for the first time.
-pub(super) fn leave_place(id: &Address, payer: &AccountView, of: &[u8; 32], paid: &mut AccountView, place: u32) -> ProgramResult {
-    let chunk = (place >> ESCAPE_BITS).to_le_bytes();
-    let seeds: [&[u8]; 3] = [ESCAPE_SEED, of, &chunk];
+/// Mark that the Solana account at `key` of the last settled state of the vault `of` left, for the first time: the record is there already if it did.
+pub(super) fn leave_place(id: &Address, payer: &AccountView, of: &[u8; 32], paid: &mut AccountView, key: &Dg) -> ProgramResult {
     if paid.owned_by(id) {
-        if paid.address() != &Address::find_program_address(&seeds, id).0 {
-            return Err(STATE);
-        }
-    } else {
-        create_pda_funded(id, payer, paid, &seeds, ESCAPE_LEN, ESCAPE_LEN)?;
-        paid.try_borrow_mut()?[..8].copy_from_slice(ESCAPE_SEED);
-    }
-    let mut b = paid.try_borrow_mut()?;
-    let i = (place & ((1 << ESCAPE_BITS) - 1)) as usize;
-    if b[8 + i / 8] >> (i % 8) & 1 == 1 {
         return Err(STATE);
     }
-    b[8 + i / 8] |= 1 << (i % 8);
+    create_pda_funded(id, payer, paid, &[ESCAPE_SEED, of, &ledger_run::bytes(key)], ESCAPE_LEN, ESCAPE_LEN)?;
+    paid.try_borrow_mut()?.copy_from_slice(ESCAPE_SEED);
     Ok(())
 }
 
-/// What left the account of a key at `place` since the freeze, by its record; nothing where there is none.
-pub(super) fn went(id: &Address, vault: &AccountView, record: &AccountView, place: u32) -> Result<Went, ProgramError> {
+/// What left the account of a key at `key` since the freeze, by its record; nothing where there is none.
+pub(super) fn went(id: &Address, vault: &AccountView, record: &AccountView, key: &Dg) -> Result<Went, ProgramError> {
     if !record.owned_by(id) {
         return Ok(Went::default());
     }
-    if record.address() != &Address::find_program_address(&[WENT_SEED, vault.address().as_ref(), &place.to_le_bytes()], id).0 {
+    if record.address() != &Address::find_program_address(&[WENT_SEED, vault.address().as_ref(), &ledger_run::bytes(key)], id).0 {
         return Err(STATE);
     }
     let b = record.try_borrow()?;
@@ -864,9 +853,9 @@ pub(super) fn went(id: &Address, vault: &AccountView, record: &AccountView, plac
 }
 
 /// Write it, in the record that [`went`] read, which is made when there is none.
-pub(super) fn has_gone(id: &Address, payer: &AccountView, vault: &AccountView, record: &mut AccountView, place: u32, after: &Went) -> ProgramResult {
+pub(super) fn has_gone(id: &Address, payer: &AccountView, vault: &AccountView, record: &mut AccountView, key: &Dg, after: &Went) -> ProgramResult {
     if !record.owned_by(id) {
-        create_pda_funded(id, payer, record, &[WENT_SEED, vault.address().as_ref(), &place.to_le_bytes()], WENT_LEN, WENT_LEN)?;
+        create_pda_funded(id, payer, record, &[WENT_SEED, vault.address().as_ref(), &ledger_run::bytes(key)], WENT_LEN, WENT_LEN)?;
         record.try_borrow_mut()?[..8].copy_from_slice(WENT_SEED);
     }
     record.try_borrow_mut()?[8..].copy_from_slice(&after.bytes());
@@ -885,12 +874,12 @@ fn leave(
     if !check.owned_by(id) || check.address() == to.address() {
         return Err(BAD);
     }
-    let (at, home, before) = (*vault.address().as_array(), *to.address().as_array(), went(id, vault, record, e.place)?);
+    let (at, home, before) = (*vault.address().as_array(), *to.address().as_array(), went(id, vault, record, &e.key)?);
     let (lamports, after) = {
         let c = check.try_borrow()?;
         e.leaves(&at, &home, before, rd_u64(v, V_SETTLED), Clock::get()?.slot, data, super::semvm::words(&c)?).map_err(|e| ProgramError::Custom(e as u32))?
     };
-    has_gone(id, payer, vault, record, e.place, &after)?;
+    has_gone(id, payer, vault, record, &e.key, &after)?;
     let most = rd_u64(v, V_TAKEN).checked_sub(rd_u64(v, V_EXITED)).ok_or(OVERFLOW)?;
     pay(vault, to, v, V_ESCAPED, lamports, most)
 }
@@ -943,7 +932,7 @@ fn escape(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
         return leave(id, payer, vault, paid, to, shown, &v, &e, r.0);
     }
     let at = *vault.address().as_array();
-    let before = if e.by == wind_out::SELF { Went::default() } else { went(id, vault, paid, e.place)? };
+    let before = if e.by == wind_out::SELF { Went::default() } else { went(id, vault, paid, &e.key)? };
     if before.paid == e.lamports {
         return Err(STATE);
     }
@@ -952,9 +941,9 @@ fn escape(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
         if payer.address() == system.address() {
             return Err(BAD);
         }
-        leave_place(id, payer, &at, paid, e.place)?;
+        leave_place(id, payer, &at, paid, &e.key)?;
     } else {
-        has_gone(id, payer, vault, paid, e.place, &before.less(lamports, e.lamports).map_err(refused)?)?;
+        has_gone(id, payer, vault, paid, &e.key, &before.less(lamports, e.lamports).map_err(refused)?)?;
     }
     // The state's accounts are paid out of what batches took in and did not pay: never out of an exit or a deposit no batch took.
     let most = rd_u64(&v, V_TAKEN).checked_sub(rd_u64(&v, V_EXITED)).ok_or(OVERFLOW)?;
@@ -975,7 +964,7 @@ fn escape_unmade(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramRes
     let mut r = Reader(data);
     let e = Escape::unmade(&v[V_STATE..V_LAST_BATCH], rd_u64(&v, V_INBOX), &mut r).map_err(refused)?;
     let at = *vault.address().as_array();
-    let before = went(id, vault, record, e.place)?;
+    let before = went(id, vault, record, &e.key)?;
     if before.paid == e.lamports {
         return Err(STATE);
     }
@@ -983,10 +972,10 @@ fn escape_unmade(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramRes
     let after = before.less(lamports, e.lamports).map_err(refused)?;
     // Whoever gives another account for the record finds the place marked.
     if before.paid == 0 {
-        leave_place(id, payer, &at, places, e.place)?;
+        leave_place(id, payer, &at, places, &e.key)?;
     }
     if before.paid != 0 || after.paid != e.lamports {
-        has_gone(id, payer, vault, record, e.place, &after)?;
+        has_gone(id, payer, vault, record, &e.key, &after)?;
     }
     let most = rd_u64(&v, V_TAKEN).checked_sub(rd_u64(&v, V_EXITED)).ok_or(OVERFLOW)?;
     pay(vault, to, &v, V_ESCAPED, lamports, most)
@@ -1015,13 +1004,13 @@ fn escape_below(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResu
             return Err(BAD);
         }
         let mut way = Way::of(vault.address().as_array(), &v[V_STATE..V_LAST_BATCH], rd_u64(&v, V_INBOX)).map_err(refused)?;
-        let (mut place, mut before) = (0, Went::default());
+        let (mut place, mut before) = (ZERO, Went::default());
         for i in 0..n {
             let inst = way.instance(&mut r).map_err(refused)?;
             let mut left = Went::default();
             if i == 0 {
-                left = went(id, vault, &rest[0], inst.place())?;
-                (place, before) = (inst.place(), left);
+                left = went(id, vault, &rest[0], &inst.key)?;
+                (place, before) = (inst.key, left);
             }
             way = way.down(&inst, &left, &mut r).map_err(refused)?;
             (names[i], most[i]) = (way.name, inst.port);
@@ -1041,7 +1030,7 @@ fn escape_below(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResu
     // Out of a ledger comes no more than is held for it: by this way, by its key's and by the accounts that go home, together. The proofs of the first do not go on from here.
     let mut after = before.less(lamports, most[0]).map_err(|_| ProgramError::InsufficientFunds)?;
     after.shown = after.shown.wrapping_add(1);
-    has_gone(id, payer, vault, &mut rest[0], place, &after)?;
+    has_gone(id, payer, vault, &mut rest[0], &place, &after)?;
     for i in 1..=n {
         charge(id, payer, vault, &mut rest[i], &names[i], lamports, most[i])?;
     }

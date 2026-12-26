@@ -34,7 +34,7 @@ structure Due (S : Runtime) (K : List UInt8 → Nat → UInt64) (Q : Asked) (P :
   covers : amt P.v.exits + amt (Life.flows es) ≤ amt (P.v.deposits.take ib.toNat)
   sys : ∀ j, j < 4 → wd g (A 6 + (aKey + 8 * j)) = some 0
   others : Others A
-  make : amt (Life.flows es) ≠ 0 → MakesBatch S (progOf g D 443) (keyOf_ g A 1) Bs.length g A per
+  make : amt (Life.flows es) ≠ 0 → MakesBatch S Q (progOf g D 443) (keyOf_ g A 1) Bs.length g A per
 
 /-- Exactly the settler signs. Repeated account references add no signer. -/
 structure SoleSettler (ns : List Passed) (who : Dg) : Prop where
@@ -91,7 +91,7 @@ theorem Due.step {m u : GuestMem} {A : Nat → Nat} {D l : Nat} {P : Port} {Bs :
     let P' := settledPort P ib.toNat es (dgOf m (.ofNat (D + hPost))) now
     Acts turbo Q Nt V now (patient P more) [] (patient P' more) ∧ Mine P' ∧ Held P' rent u (A 1) ∧
       Seat more P' (Bs ++ [es]) u (A 1) ∧ TagSame m u ∧ Right S K Q m u 8 A D l 1 P' (Bs ++ [es]) ∧
-      Beside S K Q m 8 A D l 1 P P' Bs (Bs ++ [es]) ∧ Foot S (WasTold K) m u 8 A D l 1 := by
+      Beside S K Q m 8 A D l 1 P P' Bs (Bs ++ [es]) ∧ Foot S Q (WasTold K) m u 8 A D l 1 := by
   obtain ⟨i, q, n, hi, hq, hn, rest⟩ := leaves
   obtain ⟨x, hx, len⟩ := seat.seq
   obtain rfl := Option.some.inj (hi.symm.trans due.inbox)
@@ -112,14 +112,14 @@ theorem Began.input_post {g m : GuestMem} {c D l : Nat} {A L : Nat → Nat}
     (by rw [lit_toNat (by omega)]; omega)
 
 /-- **Whoever holds a finished check of the next batch that takes what is due settles it**, by one transaction that nobody else signs. The new books append precisely this batch and carry the header's root and inbox. -/
-theorem anyone_settles {out : Assembled} (b : build = .ok out) (names : Names S₀ I Vs) {Nt : Native Unit} {rs : List Past_} {clock now : Nat} (life : Life S₀ K Q I Vs out rs clock W)
+theorem anyone_settles {out : Assembled} (b : build = .ok out) (names : Names S₀ Q I Vs) {Nt : Native Unit} {rs : List Past_} {clock now : Nat} (life : Life S₀ K Q I Vs out rs clock W)
     (st : Stands S₀ (WasTold K) K Q Nt I Vs rs.length clock W) (on : clock ≤ now) (host : Host S₀ S K I h now) (Sv : Serves S) (Py : Pays S I) {rate years : UInt64} (Rn : Rents S rate years)
     {V : Dg} {s' w' : Bool} (N : Allowed W ns) (eight : ns.length = 8) (len : data.length = 443) (op : data[0]? = some (.ofNat Settle.opSettle)) (here : ns[1]? = some (Passed.new V s' w')) (iv : IsVault (W V) I)
     {P : Port} {Bs : List (List Exit)} {rent more slot : Nat} (le : slot ≤ clock) (since : Since turbo Q Nt V slot (Settle.patient P more)) (early : Early rs.length clock P) (bk : BooksOf S₀ K Q I W V P Bs rent more)
     (live : P.v.frozen = false) (numbers : Bs.length + 1 < 2 ^ 64) (alone : ∀ {m : GuestMem}, Begins W I ns data m → m.load .b1 (.ofNat (headOf W ns 1 + (aData + vEntries))) = some 1) {es : List Exit} {ib : UInt64}
     (due : ∀ {m : GuestMem}, Begins W I ns data m → Due S K Q P Bs more now (perByte rate years) m (headOf W ns) (dataOf W ns) es ib) {who : Dg}
-    (signer : SoleSettler ns who) (quiet : Nowhere S₀ I Vs who)
-    (free : ∀ (j : Nat) k s w, ns[j]? = some (Passed.new k s w) → (W k).nobodys → Nowhere S₀ I Vs k ∨ j = 2 ∧ amt (Life.flows es) ≠ 0 ∧ ∀ U, Vs U → ∀ (t : Kind) (n : Nat), At S₀ I U t n k → t = .batch)
+    (signer : SoleSettler ns who) (quiet : Nowhere S₀ Q I Vs who)
+    (free : ∀ (j : Nat) k s w, ns[j]? = some (Passed.new k s w) → (W k).nobodys → Nowhere S₀ Q I Vs k ∨ j = 2 ∧ amt (Life.flows es) ≠ 0 ∧ ∀ U, Vs U → ∀ (t : Kind) (n : Nat), At S₀ Q I U t n k → t = .batch)
     (heard : Heard S Q (inputOf W I ns data)) {vm : VmState} (En : Entry vm) (hm : vm.mem = inputOf W I ns data) {k : Nat} (pays : Affords out.prog h k vm) :
     ∃ g' m, Begins W I ns data m ∧ Thru S 1 Settle.settle m g' ∧ SettlerSigned m (headOf W ns) ns.length who ∧
       BatchWritten es g' (headOf W ns 2) ∧
@@ -143,7 +143,7 @@ theorem anyone_settles {out : Assembled} (b : build = .ok out) (names : Names S�
     exact settle_accepted Sv (by rw [show progOf m _ 443 = I from prog]; exact Py) Rn T Y host.hashes host.clock B' Wm (by rw [show progOf m _ 443 = I from prog]; exact IsVault.ours Wm B' (by decide) (iv.like l1)) held
       (bk.seat.like l1 iv.len) live (alone B) numbers u.header u.batch u.check u.inbox u.on u.resolved u.last u.none_ u.left u.covers (signer.signed N d B).first u.sys u.others u.make
   let post := fun m => settledPort P ib.toNat es (dgOf m (.ofNat (dataOf W ns + hPost))) now
-  have signs : ∀ (j : Nat) k w, ns[j]? = some (Passed.new k true w) → Nowhere S₀ I Vs k :=
+  have signs : ∀ (j : Nat) k w, ns[j]? = some (Passed.new k true w) → Nowhere S₀ Q I Vs k :=
     fun j k w h => by rw [(signer.only j k w h).2]; exact quiet
   obtain ⟨g', m, B, Wm, t, _, result⟩ := one_more_using b names life st on host N d (op := Settle.opSettle) (v := 1) (s := Settle.settle)
     (C := fun _ _ _ _ _ => False) (by decide +kernel) (fun _ => by omega) op here iv signs heard (fun {m u} B Wm wk lv i hi no _ U hU t n a => by

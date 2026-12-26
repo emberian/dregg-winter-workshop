@@ -88,10 +88,10 @@ pub fn said(by: u8, name: &[u8; 32], key: &Dg, paid: u64) -> [u8; 50] {
 pub type Call = (Vec<Instruction>, Vec<AccountMeta>, Vec<u8>);
 
 pub fn went(b: &Both, key: &Dg) -> Address {
-    at(&[WENT_SEED, b.vault.as_ref(), &(key[0] as u32).to_le_bytes()])
+    at(&[WENT_SEED, b.vault.as_ref(), bytes(key)])
 }
 pub fn places(name: &[u8], key: &Dg) -> Address {
-    at(&[ESCAPE_SEED, name, &(key[0] as u32 >> ESCAPE_BITS).to_le_bytes()])
+    at(&[ESCAPE_SEED, name, bytes(key)])
 }
 pub fn frozen(state: &[u8; 50]) -> Both {
     let mut b = node::legacy();

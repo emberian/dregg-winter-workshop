@@ -391,7 +391,7 @@ theorem whoever_is_below_can_leave (nb : ¬ Broken H Q) {d : Deep} (h : Led H Q 
     ∃ d', Goes H Q N vault now d [(to, n)] d' ∧ paidAt d'.under (q ++ [k]) = paidAt d.under (q ++ [k]) + n ∧ Under H Q d'.v s := by
   obtain ⟨v', m, rfl, u'⟩ := every_account_below_can_leave_frozen_vault (now := now) nb h.reached f u here nested opens takes pos fits
   have g := u.good.ledger.accounts _ here
-  have open_ := account_opens u here
+  have open_ := account_opens nb u here
   have all := lamportsOf_enc (k := i) g
   obtain ⟨mt, fl, pt, e, keyed, _⟩ := keyed_vk i w
   simp only at open_

@@ -329,10 +329,23 @@ abbrev PaysRow (H : Comp) (Q : Asked) (sponge : SpongeRel) (budget : Option Nat)
 
 variable {budget : Option Nat}
 
-theorem item_of_call {k : Nat} (h : 3 ≤ k) {a0 a1 : Word} {cs : List Word} {ret : Word} (c : stepContractsAt H Q budget k mem a0 a1 cs ret) :
-    ItemAt H Q budget k mem (Cx.of cs) (Ac.of cs) ret := by
+theorem contract_item {k : Nat} (h : 3 ≤ k) (l : k < 3 + items) {a0 a1 : Word} {cs : List Word} {ret : Word} :
+    stepContractsAt H Q budget k mem a0 a1 cs ret = ItemAt H Q budget k mem (Cx.of cs) (Ac.of cs) ret := by
   obtain ⟨j, rfl⟩ : ∃ j, k = j + 3 := ⟨k - 3, by omega⟩
-  exact c
+  dsimp only [stepContractsAt]
+  rw [ite_eq_left (show j < items by omega)]
+
+theorem item_of_call {k : Nat} (h : 3 ≤ k) (l : k < 3 + items) {a0 a1 : Word} {cs : List Word} {ret : Word} (c : stepContractsAt H Q budget k mem a0 a1 cs ret) :
+    ItemAt H Q budget k mem (Cx.of cs) (Ac.of cs) ret := by rwa [contract_item h l] at c
+
+theorem contract_tree {a0 n : Word} {cs : List Word} {ret : Word} : stepContractsAt H Q budget rTree mem a0 n cs ret =
+    ∀ i, LeftOf H (dgAt cs 0) n.toNat i → Under32 H Q i (dgAt cs 4) (dgAt cs 8) n.toNat (recAt mem (mem ret).1) (recAt mem (mem ret).2) := rfl
+
+theorem contract_nest {a0 n : Word} {cs : List Word} {ret : Word} : stepContractsAt H Q budget rNest mem a0 n cs ret =
+    ∀ i, LeftOf H (dgAt cs 0) n.toNat i → Rises H Q i (dgAt cs 4) (dgAt cs 8) (n.toNat + 1) (recAt mem (mem ret).1) (recAt mem (mem ret).2) := rfl
+
+theorem contract_lone {a0 n : Word} {cs : List Word} {ret : Word} : stepContractsAt H Q budget rLone mem a0 n cs ret =
+    Lone H Q (cs.getD 0 0#64).toNat n.toNat (dgAt cs 1) (dgAt cs 5) (recAt mem ret) := rfl
 
 /-- The call of the next item, whichever it is. -/
 theorem jumpM_bwp {p : W .u64} {c : CW} (hp : p.id < n) (hc : c.Lt n) :
@@ -340,19 +353,26 @@ theorem jumpM_bwp {p : W .u64} {c : CW} (hp : p.id < n) (hc : c.Lt n) :
       ∃ k, ItemAt H Q budget k mem (c.cx V) (c.ac V) (V o.id)) := by
   unfold jumpM
   bstep t h1
-  bstep two h2
+  bstep three h2
+  bstep k h5
+  bstep all h6
   bstep u h3
   bstep q h4
   refine (bwp_callW (by wlt) (by wlt) (by wlt) fun w m => Nat.lt_of_lt_of_le (hc.wires w m) (by omega)).weaken ?_
   intro o _ _ _ ⟨_, _, h, _⟩
-  rw [h2] at h3
-  have three : 3 ≤ (V t.1.id).toNat := h3
-  have := item_of_call three (h rfl rfl)
+  rw [h6, h5, h2] at h3
+  have lt := (V t.1.id).isLt
+  have low : ((V t.1.id) - 3#64).toNat < 16 := h3
+  rw [BitVec.toNat_sub] at low
+  simp only [BitVec.toNat_ofNat, Nat.reducePow, Nat.reduceMod] at low lt
+  have := h rfl rfl
+  dsimp only at this
+  rw [contract_item (by omega) (by simp only [items]; omega)] at this
   rw [cx_of, ac_of] at this
   exact ⟨_, this⟩
 
 /-- **An item's region meets its contract** when its program does on the wires `cw`. -/
-theorem item_region {k : Nat} (name : String) (prog : SemM (W .u64)) (three : 3 ≤ k)
+theorem item_region {k : Nat} (name : String) (prog : SemM (W .u64)) (is : 3 ≤ k ∧ k < 3 + items)
     (h : ∀ (mem : Heap) (V : Nat → Word) (es : ESt),
       SemBWP mem sponge (ContractCallOk (stepContractsAt H Q budget) mem) V ⟨57⟩ true 58 es prog
         (fun o _ _ => ItemAt H Q (budget.map Nat.succ) k mem (cw.cx V) (cw.ac V) (V o.id))) :
@@ -374,8 +394,8 @@ theorem item_region {k : Nat} (name : String) (prog : SemM (W .u64)) (three : 3 
       rw [List.getElem?_eq_getElem (by simpa using h₂)] at a
       exact (Option.some.inj a).symm
   rw [← cx_of, ← ac_of, ← e] at hi
-  obtain ⟨j, rfl⟩ : ∃ j, k = j + 3 := ⟨k - 3, by omega⟩
-  exact hi
+  show stepContractsAt H Q (budget.map Nat.succ) k mem a0 a1 cs (V o.id)
+  rw [contract_item is.1 is.2]; exact hi
 
 /-- After its step an item's program jumps: `k` is the next region and `h` its contract. -/
 macro "bjump" k:ident h:ident : tactic => `(tactic| (
@@ -419,41 +439,94 @@ theorem slot_shift (x : Word) : (x <<< 32 >>> 32).toNat = x.toNat % 2 ^ 32 := by
   rw [BitVec.toNat_ushiftRight, BitVec.toNat_shiftLeft, Nat.shiftRight_eq_div_pow, Nat.shiftLeft_eq]
   omega
 
-theorem putM_bwp {sib : W .u64} {key v w r : DW} (hs : sib.id < n) (hk : key.Lt n) (hv : v.Lt n) (hw : w.Lt n) (hr : r.Lt n) :
+theorem rootsM_bwp {CallOk : SRec → Prop} {gVal : Bool} {p : W .u64} (hp : p.id < n) :
+    SemBWP mem sponge CallOk V g gVal n es (rootsM p) (fun o n' _ => n ≤ n' ∧ (o.1.Lt n' ∧ o.2.Lt n') ∧
+      (gVal = true → o.1.v V = recAt mem (mem (V p.id)).1 ∧ o.2.v V = recAt mem (mem (V p.id)).2)) := by
+  unfold rootsM
+  bstep r h1
+  bfrag readD_bwp (by wlt) with x h2
+  bfrag readD_bwp (by wlt) with y h3
+  refine .pure fun _ _ _ => ⟨by omega, ⟨by dlt, by dlt⟩, fun t => ?_⟩
+  have h1 := h1 t
+  exact ⟨by rw [h2 t, h1.1]; rfl, by rw [h3 t, h1.2]; rfl⟩
+
+/-- The words that `tree` and `nest` carry. -/
+theorem carried_lt {x y z : DW} (hx : x.Lt n) (hy : y.Lt n) (hz : z.Lt n) : ∀ w ∈ x.wires ++ (y.wires ++ z.wires), w.id < n := by
+  obtain ⟨_, _, _, _⟩ := hx
+  obtain ⟨_, _, _, _⟩ := hy
+  obtain ⟨_, _, _, _⟩ := hz
+  intro w hw
+  simp only [DW.wires, List.cons_append, List.nil_append, List.mem_cons, List.not_mem_nil, or_false] at hw
+  rcases hw with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> assumption
+
+theorem placeM_bwp {gVal : Bool} {sib : W .u64} {at_ key v w r : DW} (hs : sib.id < n) (hk : at_.Lt n) (hv : v.Lt n) (hw : w.Lt n) (hr : r.Lt n)
+    (is : gVal = true → at_.v V = H Dg.zero (key.v V)) :
+    SemBWP mem sponge (ContractCallOk (stepContractsAt H Q budget) mem) V g gVal n es (placeM sib at_ v w r) (fun o n' _ => n ≤ n' ∧ o.Lt n' ∧
+      (gVal = true → Put H Q (slotOf (key.v V)) (v.v V) (w.v V) (r.v V) (o.v V))) := by
+  unfold placeM
+  bstep t h1
+  bstep q h2
+  refine SemBWP.step (bwp_callW (by wlt) (by wlt) (by wlt) (carried_lt (by dlt) (by dlt) (by dlt))) ?_
+  intro p _ _ _ ⟨_, _, h3, _⟩
+  refine SemBWP.step (rootsM_bwp (by wlt)) ?_
+  intro x _ _ _ ⟨_, ⟨_, _⟩, h4⟩
+  refine SemBWP.step (sameD_bwp (by dlt) (by dlt)) ?_
+  intro _ _ _ _ ⟨_, h5⟩
+  refine .pure fun _ _ _ => ⟨by omega, by dlt, fun t => ?_⟩
+  have h3 := h3 t rfl
+  dsimp only at h3
+  rw [h1, h2] at h3
+  have h3 : ∀ i, LeftOf H (at_.v V) 0 i → Under32 H Q i (v.v V) (w.v V) 0 (recAt mem (mem (V p.id)).1) (recAt mem (mem (V p.id)).2) := h3
+  have := h3 (slotOf (key.v V)) (by rw [is t]; simp [LeftOf, placeOf, dgOf_slotOf])
+  rw [← (h4 t).1, ← (h4 t).2, h5 t] at this
+  exact this
+
+theorem putM_bwp (hs : IsComp H Q sponge) {sib : W .u64} {key v w r : DW} (hi : sib.id < n) (hk : key.Lt n) (hv : v.Lt n) (hw : w.Lt n) (hr : r.Lt n) :
     SemBWP mem sponge (ContractCallOk (stepContractsAt H Q budget) mem) V g true n es (putM sib key v w r) (fun o n' _ => n ≤ n' ∧ o.Lt n' ∧
       Put H Q (slotOf (key.v V)) (v.v V) (w.v V) (r.v V) (o.v V)) := by
-  have ka := hk.a
   unfold putM
-  bstep hi h1
-  bstep idx h2
-  bfrag climbM_bwp (by wlt) (by wlt) (by dlt) (by dlt) with x h3
-  rename_i hx
-  obtain ⟨_, _⟩ := hx
-  refine SemBWP.step (sameD_bwp (by dlt) (by dlt)) ?_
-  intro _ _ _ _ ⟨_, h4⟩
-  refine .pure fun _ _ _ => ⟨by omega, by dlt, ?_⟩
-  rw [h4 rfl, h2, h1] at h3
-  obtain ⟨sibs, hl, p₁, p₂⟩ := h3
-  have e : slotOf (key.v V) = (V key.a.id <<< 32 >>> 32).toNat := (slot_shift _).symm
-  exact ⟨sibs, hl, by rw [e]; exact p₁, by rw [e]; exact p₂⟩
+  bstep zero h0
+  bfrag hashD_bwp hs (by dlt) (by dlt) with at_ h1
+  refine (placeM_bwp (key := key) (by wlt) (by dlt) (by dlt) (by dlt) (by dlt) fun _ => ?_).weaken fun _ _ _ _ ⟨a, b, c⟩ => ⟨by omega, b, c rfl⟩
+  rw [h1.1]; simp only [DW.v, h0]; rfl
 
-theorem memberM_bwp {gVal : Bool} {sib : W .u64} {e r : DW} (hs : sib.id < n) (he : e.Lt n) (hr : r.Lt n) :
-    SemBWP mem sponge (ContractCallOk (stepContractsAt H Q budget) mem) V g gVal n es (memberM sib e r) (fun _ n' _ => n ≤ n' ∧
-      (gVal = true → ∃ r', Put H Q (slotOf (e.v V)) (e.v V) (e.v V) (r.v V) r')) := by
-  have ka := he.a
+theorem enterM_bwp (hs : IsComp H Q sponge) {sib : W .u64} {key y r : DW} (hi : sib.id < n) (hk : key.Lt n) (hy : y.Lt n) (hr : r.Lt n) :
+    SemBWP mem sponge (ContractCallOk (stepContractsAt H Q budget) mem) V g true n es (enterM sib key y r) (fun o n' _ => n ≤ n' ∧ o.Lt n' ∧
+      Enters H Q (key.v V) (y.v V) (r.v V) (o.v V)) := by
+  unfold enterM
+  bstep zero h0
+  (try dsimp only)
+  bfrag hashD_bwp hs (by dlt) (by dlt) with at_ h1
+  bfrag hashD_bwp hs (by dlt) (by dlt) with x h2
+  have z : DW.v V ⟨zero, zero, zero, zero⟩ = Dg.zero := by simp only [DW.v, h0]; rfl
+  rw [z] at h1
+  refine (placeM_bwp (key := key) (by wlt) (by dlt) (by dlt) (by dlt) (by dlt) fun _ => h1.1).weaken fun _ _ _ _ ⟨a, b, c⟩ => ⟨by omega, b, ?_⟩
+  have c := c rfl
+  rw [z, h2.1, h1.1] at c
+  rw [h1.1] at h2
+  exact ⟨⟨h1.2, h2.2, trivial⟩, c⟩
+
+theorem memberM_bwp (hs : IsComp H Q sponge) {gVal : Bool} {sib : W .u64} {key y r : DW} (hi : sib.id < n) (hk : key.Lt n) (hy : y.Lt n) (hr : r.Lt n) :
+    SemBWP mem sponge (ContractCallOk (stepContractsAt H Q budget) mem) V g gVal n es (memberM sib key y r) (fun _ n' _ => n ≤ n' ∧
+      (gVal = true → IsIn H Q (key.v V) (y.v V) (r.v V))) := by
   unfold memberM
-  bstep hi h1
-  bstep idx h2
-  refine SemBWP.step (climbM_bwp (by wlt) (by wlt) (by dlt) (by dlt)) ?_
-  intro x _ _ _ ⟨_, ⟨_, _⟩, h3⟩
-  refine (sameD_bwp (by dlt) (by dlt)).weaken ?_
-  intro _ _ _ _ ⟨_, h4⟩
-  refine ⟨by omega, fun t => ?_⟩
+  bstep zero h0
+  (try dsimp only)
+  refine SemBWP.step (hashD_bwp hs (by dlt) (by dlt)) ?_
+  intro at_ _ _ _ ⟨_, _, h1⟩
+  refine SemBWP.step (hashD_bwp hs (by dlt) (by dlt)) ?_
+  intro x _ _ _ ⟨_, _, h2⟩
+  have z : DW.v V ⟨zero, zero, zero, zero⟩ = Dg.zero := by simp only [DW.v, h0]; rfl
+  rw [z] at h1
+  refine SemBWP.step (placeM_bwp (key := key) (by wlt) (by dlt) (by dlt) (by dlt) (by dlt) fun t => (h1 t).1) ?_
+  intro o _ _ _ ⟨_, _, h3⟩
+  refine .pure fun _ _ _ => ⟨by omega, fun t => ?_⟩
+  obtain ⟨e1, q1⟩ := h1 t
+  obtain ⟨e2, q2⟩ := h2 t
   have h3 := h3 t
-  rw [h4 t, h2, h1] at h3
-  obtain ⟨sibs, hl, p₁, p₂⟩ := h3
-  have e' : slotOf (e.v V) = (V e.a.id <<< 32 >>> 32).toNat := (slot_shift _).symm
-  exact ⟨_, sibs, hl, by rw [e']; exact p₁, by rw [e']; exact p₂⟩
+  rw [e2, e1] at h3
+  rw [e1] at q2
+  exact ⟨⟨q1, q2, trivial⟩, _, h3⟩
 
 /-- `ItemAt.next`, with the wires' values rewritten apart. -/
 theorem ItemAt.next' {k k' : Nat} {c c' c₁ : Cx} {a a₁ : Ac} {x : Left} {ret : Word} (h : ItemAt H Q budget k' mem c₁ a₁ ret)
@@ -472,6 +545,6 @@ theorem ne_of_mask {x : Word} {o : W .mask} (e : V o.id = maskOf (decide (x ≠ 
 theorem w64_one : w64 1 = 1#64 := rfl
 theorem w64_zero (x : Word) : x + w64 0 = x := BitVec.add_zero x
 
-#assert_std_axioms regionAdvances_of_bwp ItemAt.next' portM_bwp flowM_bwp tagM_bwp readVk_bwp jumpM_bwp item_region climbM_bwp putM_bwp memberM_bwp
+#assert_std_axioms regionAdvances_of_bwp ItemAt.next' portM_bwp flowM_bwp tagM_bwp readVk_bwp jumpM_bwp item_region climbM_bwp placeM_bwp putM_bwp enterM_bwp memberM_bwp
 
 end PanZk.Zkvm.SolanaSquared.Book

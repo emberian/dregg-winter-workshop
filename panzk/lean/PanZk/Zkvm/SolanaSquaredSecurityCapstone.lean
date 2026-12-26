@@ -64,7 +64,7 @@ signature `RO ⊕ₒ Sign ⊕ₒ KemRelease ⊕ₒ SvmHost`:
 
 4. **`inhabited_solanaSquared_capstone_world` & Four `#tooth` Mutation Gates:**
    Constructs a concrete 4-seat (`f = 1`, quorum `3`) settled-batch, shielded-note, and Option B
-   `PqQuorumWallet` world over a `depth = 32` `SolanaSquared` state tree built inside `lazyRoRun`
+   `PqQuorumWallet` world over a whole-key `SolanaSquared` state tree built inside `lazyRoRun`
    at `2^256` digest cardinality, instantiating Theorems 1–3 simultaneously, alongside four
    checked examples showing why the corresponding hypotheses matter. The example uses finite
    model handlers. It establishes joint satisfiability, without assigning concrete security levels
@@ -88,7 +88,7 @@ open Dsig.Crypto.PadCouplingZk
 open PanZk.Zkvm.SolanaSquared (L2State Account VkAccount Key Asset native header FloorHolds applyAll supply net Ideal Agreed AllHomed every_run_is_ideal)
 open PanZk.Zkvm.SolanaSquared.Book (Dg Word Comp Asked Broken Clash ZeroBlock Vault Moves Reached Under
   ClosedStep Permutation Seal Crossing chain chainFrom ChainIn TreeIn Path treeRoot accLeaf setLeaf
-  rootOf commit wide nar nar_wide w64 depth lim vaultW enc portW tagPlain tagFloor emptyData
+  rootOf commit wide nar nar_wide w64 lim vaultW enc portW tagPlain tagFloor emptyData
   inBlocks outBlocks zeroAc Ac Left Cx Step Run BookStep RunsHere Rest D50 headDg headD50 twoBlocks
   instanceBlocks solanaBlocks accBlocks topBlocks NextDeposits bookCfg bookCfg_ok closedBackend
   closed_settles_on_l1 no_permanent_lock_under_dead_committee every_vk_account_can_escape_frozen_vault
@@ -4042,6 +4042,230 @@ private theorem withinBudget_bindM {spec : OracleSpec} {α β : Type} [Decidable
     WithinBudget (b₁.add b₂) (c >>= k) :=
   withinBudget_bind hc hk
 
+/-! The example ledgers have at most three addresses. At each level at most one
+digit contains two or more of them. Its index is either the common digit of
+the first two or the third digit. This gives a fixed query bound even when
+several leading digits agree. A branch with no shared digit discards the
+extra result. The construction works for every tape, including zero replies. -/
+
+open PanZk.Zkvm.SolanaSquared.Book (digit placeOf dgOf mapRoot level cell CellIn Two Sole
+  forms cell_none cell_sole cell_two not_sole WholeIn accLeaf_vals Val)
+
+private def AtThree (a b c : Nat) (f : Nat → Dg) : Prop :=
+  ∀ i, f i ≠ Dg.zero → i = a ∨ i = b ∨ i = c
+
+private def pickThree (a b c : Nat) (f : Nat → Dg) : Nat :=
+  if f a ≠ Dg.zero then a else if f b ≠ Dg.zero then b else c
+
+private def leafThree (a b c : Nat) (f : Nat → Dg) (nested : Dg) : Dg :=
+  let i := pickThree a b c f
+  if (f a = Dg.zero ∨ a = i) ∧ (f b = Dg.zero ∨ b = i) ∧ (f c = Dg.zero ∨ c = i)
+  then f i else nested
+
+private theorem leafThree_eq {H : Comp} {n q a b c : Nat} {f : Nat → Dg} {v : Dg}
+    (hf : AtThree a b c f) (hv : Two f → v = cell H n q f) :
+    leafThree a b c f v = cell H n q f := by
+  unfold leafThree
+  dsimp only
+  rcases forms f with h | ⟨i, hi⟩ | h
+  · rw [cell_none h]
+    simp [h]
+  · have hp : pickThree a b c f = i := by
+      unfold pickThree
+      split
+      · exact hi.2 _ ‹_›
+      · rename_i ha
+        split
+        · exact hi.2 _ ‹_›
+        · rename_i hb
+          rcases hf i hi.1 with rfl | rfl | e
+          · exact absurd hi.1 ha
+          · exact absurd hi.1 hb
+          · exact e.symm
+    have atOne (j : Nat) : f j = Dg.zero ∨ j = i :=
+      by
+        by_cases h : f j = Dg.zero
+        · exact Or.inl h
+        · exact Or.inr (hi.2 j h)
+    rw [hp, if_pos ⟨atOne a, atOne b, atOne c⟩, cell_sole hi]
+  · split
+    · rename_i one
+      have eq (j : Nat) (hj : f j ≠ Dg.zero) : j = pickThree a b c f := by
+        rcases hf j hj with rfl | rfl | rfl
+        · exact one.1.resolve_left hj
+        · exact one.2.1.resolve_left hj
+        · exact one.2.2.resolve_left hj
+      obtain ⟨i,j,ne,hi,hj⟩ := h
+      exact absurd ((eq i hi).trans (eq j hj).symm) ne
+    · exact hv h
+
+private def cutThree (p : Nat → Nat) (q d : Nat) (f : Nat → Dg) (i : Nat) : Dg :=
+  if digit q (p i) = d then f i else Dg.zero
+
+private def sharedThree (a b c : Nat) (p : Nat → Nat) (q : Nat) : Nat :=
+  if digit q (p a) = digit q (p b) then digit q (p a) else digit q (p c)
+
+private def rowsThree (a b c : Nat) (p : Nat → Nat) (q : Nat) (f : Nat → Dg) (v : Dg) :=
+  let item (i : Nat) :=
+    let d := digit q (p i)
+    (d, leafThree a b c (cutThree p q d f) v)
+  [item a, item b, item c]
+
+private theorem cutThree_ne {p : Nat → Nat} {q d i : Nat} {f : Nat → Dg}
+    (h : cutThree p q d f i ≠ Dg.zero) : digit q (p i) = d ∧ f i ≠ Dg.zero := by
+  unfold cutThree at h
+  split at h
+  · exact ⟨‹_›, h⟩
+  · exact absurd rfl h
+
+private theorem cutThree_support {a b c : Nat} {f : Nat → Dg} (hf : AtThree a b c f)
+    (p : Nat → Nat) (q d : Nat) : AtThree a b c (cutThree p q d f) :=
+  fun i hi => hf i (cutThree_ne hi).2
+
+private theorem cutThree_shared {a b c q d : Nat} {p : Nat → Nat} {f : Nat → Dg}
+    (hf : AtThree a b c f) (h : Two (cutThree p q d f)) : d = sharedThree a b c p q := by
+  obtain ⟨i,j,hij,hi,hj⟩ := h
+  obtain ⟨ei,hi⟩ := cutThree_ne hi
+  obtain ⟨ej,hj⟩ := cutThree_ne hj
+  unfold sharedThree
+  rcases hf i hi with rfl | rfl | rfl <;> rcases hf j hj with rfl | rfl | rfl <;>
+    split <;> grind
+
+private theorem cutThree_eq {H : Comp} {p : Nat → Nat} {f : Nat → Dg}
+    (hp : ∀ i, f i ≠ Dg.zero → p i = placeOf H i) (q d : Nat) :
+    cutThree p q d f = PanZk.Zkvm.SolanaSquared.Book.only H q d f := by
+  funext i
+  by_cases h : f i = Dg.zero
+  · simp [cutThree, PanZk.Zkvm.SolanaSquared.Book.only, h]
+  · simp only [cutThree, PanZk.Zkvm.SolanaSquared.Book.only, hp i h]
+
+private theorem rowsThree_eq {H : Comp} {p : Nat → Nat} {a b c n q : Nat} {f : Nat → Dg} {v : Dg}
+    (hf : AtThree a b c f) (hp : ∀ i, f i ≠ Dg.zero → p i = placeOf H i)
+    (hv : ∀ d, Two (cutThree p q d f) → v = cell H n (q+1) (cutThree p q d f)) :
+    evalSparse Dg.zero (rowsThree a b c p q f v) =
+      fun d => cell H n (q+1) (PanZk.Zkvm.SolanaSquared.Book.only H q d f) := by
+  funext d
+  rw [← cutThree_eq hp]
+  have he := leafThree_eq (cutThree_support hf p q d) (hv d)
+  unfold evalSparse rowsThree
+  by_cases ha : digit q (p a) = d
+  · simpa [ha] using he
+  by_cases hb : digit q (p b) = d
+  · simpa [ha, hb] using he
+  by_cases hc : digit q (p c) = d
+  · simpa [ha, hb, hc] using he
+  have none : ∀ i, cutThree p q d f i = Dg.zero := by
+    intro i
+    apply Classical.byContradiction
+    intro h
+    obtain ⟨e,t⟩ := cutThree_ne h
+    rcases hf i t with rfl | rfl | rfl <;> contradiction
+  rw [cell_none none]
+  simp [ha, hb, hc]
+
+private def roLevelThree (a b c : Nat) (p : Nat → Nat) : Nat → Nat → (Nat → Dg) →
+    OracleComp (roSpec (Dg × Dg) R256) Dg
+  | 0, q, f => roSparseTreeCapped 3 32 Dg.zero (rowsThree a b c p q f Dg.zero)
+  | n+1, q, f => do
+    let child ← roLevelThree a b c p n (q+1) (cutThree p q (sharedThree a b c p q) f)
+    let v ← roChain [child]
+    roSparseTreeCapped 3 32 Dg.zero (rowsThree a b c p q f v)
+
+private def LevelThreeIn (H : Comp) (Q : Asked) (n q : Nat) (f : Nat → Dg) : Prop :=
+  TreeIn H Q 32 (fun d => cell H n (q+1) (PanZk.Zkvm.SolanaSquared.Book.only H q d f)) ∧
+  ∀ d, CellIn H Q n (q+1) (PanZk.Zkvm.SolanaSquared.Book.only H q d f)
+
+private theorem roLevelThree_sound (a b c : Nat) (p : Nat → Nat) (n q : Nat) (f : Nat → Dg)
+    (hf : AtThree a b c f) :
+    RoEnsures (roLevelThree a b c p n q f) (fun H Q r =>
+      (∀ i, f i ≠ Dg.zero → p i = placeOf H i) → r = level H n q f ∧ LevelThreeIn H Q n q f) := by
+  induction n generalizing q f with
+  | zero =>
+    rw [roLevelThree]
+    intro k t ω tf ext hp
+    obtain ⟨e,h⟩ := roEnsures_sparseTreeCapped 3 32 Dg.zero (rowsThree a b c p q f Dg.zero)
+      (by simp [rowsThree]) k t ω tf ext
+    have he := rowsThree_eq (n := 0) (q := q) (v := Dg.zero) hf hp (fun d two => by
+      unfold cell
+      rw [dif_neg (not_sole two), if_pos two])
+    rw [he] at e h
+    exact ⟨e,h,fun _ => trivial⟩
+  | succ n ih =>
+    rw [roLevelThree]
+    intro k t ω tf ext hp
+    let s := sharedThree a b c p q
+    have chainProof := roEnsures_bind (ih (q+1) _ (cutThree_support hf p q s)) fun child =>
+      roEnsures_bind (roEnsures_chain [child]) fun v =>
+      roEnsures_sparseTreeCapped 3 32 Dg.zero (rowsThree a b c p q f v) (by simp [rowsThree])
+    obtain ⟨child,hchild,v,⟨ev,hv⟩,e,h⟩ := chainProof k t ω tf ext
+    obtain ⟨ec,ht,hs⟩ := hchild (fun i hi => hp i (cutThree_ne hi).2)
+    have he := rowsThree_eq (n := n+1) (q := q) (v := v) hf hp (fun d two => by
+      have ed : d = s := cutThree_shared hf two
+      rw [cell_two two, ed, ← ec]
+      exact ev)
+    rw [he] at e h
+    refine ⟨e,h,fun d => ?_⟩
+    rw [← cutThree_eq hp, CellIn]
+    intro two
+    have ed : d = s := cutThree_shared hf two
+    rw [ed]
+    exact ⟨by rw [← ec]; exact hv.1, ht, hs⟩
+
+private def roMapThree (a b c : Nat) (f : Nat → Dg) : OracleComp (roSpec (Dg × Dg) R256) Dg := do
+  let pa ← roChain [dgOf a]
+  let pb ← roChain [dgOf b]
+  let pc ← roChain [dgOf c]
+  roLevelThree a b c (fun i => if i = a then pa.nat else if i = b then pb.nat else pc.nat) 7 0 f
+
+private theorem roMapThree_sound (a b c : Nat) (f : Nat → Dg) (hf : AtThree a b c f) :
+    RoEnsures (roMapThree a b c f) (fun H Q r => r = mapRoot H f ∧ LevelThreeIn H Q 7 0 f) := by
+  intro k t ω tf ext
+  have ch := roEnsures_bind (roEnsures_chain [dgOf a]) fun pa =>
+    roEnsures_bind (roEnsures_chain [dgOf b]) fun pb =>
+    roEnsures_bind (roEnsures_chain [dgOf c]) fun pc =>
+    roLevelThree_sound a b c (fun i => if i = a then pa.nat else if i = b then pb.nat else pc.nat) 7 0 f hf
+  obtain ⟨pa,⟨ea,_⟩,pb,⟨eb,_⟩,pc,⟨ec,_⟩,r⟩ := ch k t ω tf ext
+  apply r
+  intro i hi
+  rw [ea, eb, ec]
+  split
+  · subst i; rfl
+  · rename_i ha
+    split
+    · subst i; rfl
+    · rename_i hb
+      have e := ((hf i hi).resolve_left ha).resolve_left hb
+      subst i; rfl
+
+private theorem withinBudget_roLevelThree (a b c : Nat) (p : Nat → Nat) (n q : Nat) (f : Nat → Dg) :
+    WithinBudget (⟨fun _ => 128 + 129*n, 128 + 129*n⟩ : Budget (roSpec (Dg × Dg) R256))
+      (roLevelThree a b c p n q f) := by
+  induction n generalizing q f with
+  | zero => exact withinBudget_roSparseTreeCapped 3 32 Dg.zero _
+  | succ n ih =>
+    rw [roLevelThree]
+    have h := withinBudget_bindM (ih (q+1) (cutThree p q (sharedThree a b c p q) f)) fun child =>
+      withinBudget_bindM (withinBudget_roChain_len [child] 1 rfl) fun v =>
+      withinBudget_roSparseTreeCapped 3 32 Dg.zero (rowsThree a b c p q f v)
+    refine withinBudget_mono h ⟨fun _ => ?_, ?_⟩ <;> (unfold Budget.add; dsimp only; omega)
+
+private theorem withinBudget_roMapThree (a b c : Nat) (f : Nat → Dg) :
+    WithinBudget (⟨fun _ => 1034, 1034⟩ : Budget (roSpec (Dg × Dg) R256)) (roMapThree a b c f) := by
+  have h := withinBudget_bindM (withinBudget_roChain_len [dgOf a] 1 rfl) fun pa =>
+    withinBudget_bindM (withinBudget_roChain_len [dgOf b] 1 rfl) fun pb =>
+    withinBudget_bindM (withinBudget_roChain_len [dgOf c] 1 rfl) fun pc =>
+    withinBudget_roLevelThree a b c (fun i => if i = a then pa.nat else if i = b then pb.nat else pc.nat) 7 0 f
+  refine withinBudget_mono h ⟨fun _ => ?_, ?_⟩ <;> (unfold Budget.add; dsimp only; decide)
+
+private theorem ledgerThree {H : Comp} {Q : Asked} {l : PanZk.Zkvm.SolanaSquared.Ledger}
+    (h : LevelThreeIn H Q 7 0 (accLeaf H l))
+    (hr : ∀ e ∈ l, ChainIn H Q Dg.zero (enc e.1 e.2)) : PanZk.Zkvm.SolanaSquared.Book.LedgerIn H Q l :=
+  ⟨⟨accLeaf_vals hr, h.1, h.2⟩, hr⟩
+
+private theorem emptyThree {H : Comp} {Q : Asked} (h : LevelThreeIn H Q 7 0 (setLeaf H [])) :
+    PanZk.Zkvm.SolanaSquared.Book.SetIn H Q [] :=
+  ⟨⟨fun _ hi => absurd rfl hi, h.1, h.2⟩, by simp⟩
+
 /-- Result bundle returned by executing `buildCapstoneRoWorld` inside `lazyRoRun` at `R256 = 2^256`. -/
 structure CapstoneWorldHashes where
   cmWallet      : Dg
@@ -4118,8 +4342,8 @@ def capstoneNative : PanZk.Zkvm.SolanaSquared.Book.Native Unit where
   stuck     := fun _ _ _ _ _ _ => false
   proves    := fun vk _ => (vk == capstoneWalletBookKey) || (vk == capstonePoolBookKey)
 
-/-- `OracleComp (roSpec (Dg × Dg) R256)` builder populating both the 3-account multi-custody
-`depth = 32` state tree (`mkCapstoneMultiState`) and the `AllHomed` batch `depth = 32` state tree
+/-- `OracleComp (roSpec (Dg × Dg) R256)` builder populating both the three-account multi-custody
+whole-key state tree (`mkCapstoneMultiState`) and the `AllHomed` batch whole-key state tree
 (`mkCapstoneBatchState`) together with its 1-action `.tick` `ClosedStep` and frozen-vault exits. -/
 def buildCapstoneRoWorld : OracleComp (roSpec (Dg × Dg) R256) CapstoneWorldHashes := do
   let pol := PanZk.Bushel.PqQuorumWallet.alone
@@ -4136,15 +4360,15 @@ def buildCapstoneRoWorld : OracleComp (roSpec (Dg × Dg) R256) CapstoneWorldHash
   let leafPool ← roChain (enc (wide capstonePoolSlot2)
     (.vk ⟨wide capstonePoolBookKey, none, wide Dg.zero, [(native, 400)], 0⟩))
   let leafNat  ← roChain (enc (wide capstoneNatSlot3) (.svm 100 none (wide emptyData)))
-  let accRootM ← roSparseTreeCapped 3 32 Dg.zero [(1, leafWal), (2, leafPool), (3, leafNat)]
-  let emptyRoot ← roSparseTreeCapped 0 32 Dg.zero []
+  let accRootM ← roMapThree 1 2 3 (evalSparse Dg.zero [(1, leafWal), (2, leafPool), (3, leafNat)])
+  let emptyRoot ← roMapThree 0 0 0 (evalSparse Dg.zero [])
   let hdrAccM  ← roChain [accRootM, emptyRoot, ⟨0#64, 1#64, 0#64, 0#64⟩]
   let preRootM ← roChain [hdrAccM, emptyRoot, ⟨1000#64, 10#64, 0#64, 0#64⟩]
   -- 3. `AllHomed` batch state (`kHomed`) and 1-action `.tick` (`slot = 10 → 11`) roots:
   let kHomed    ← roChain (homeOf false capstoneWalletBookKey Dg.zero cmWal 0#64)
   let leafHomed ← roChain (enc (wide kHomed)
     (.vk ⟨wide capstoneWalletBookKey, none, wide cmWal, [(native, 500)], 0⟩))
-  let accRootB  ← roSparseTreeCapped 1 32 Dg.zero [(slotOf kHomed, leafHomed)]
+  let accRootB  ← roMapThree (slotOf kHomed) (slotOf kHomed) (slotOf kHomed) (evalSparse Dg.zero [(slotOf kHomed, leafHomed)])
   let hdrAccB   ← roChain [accRootB, emptyRoot, ⟨0#64, 0#64, 0#64, 0#64⟩]
   let preRootB  ← roChain [hdrAccB, emptyRoot, ⟨500#64, 10#64, 0#64, 0#64⟩]
   let postRootB ← roChain [hdrAccB, emptyRoot, ⟨500#64, 11#64, 0#64, 0#64⟩]
@@ -4156,7 +4380,8 @@ def buildCapstoneRoWorld : OracleComp (roSpec (Dg × Dg) R256) CapstoneWorldHash
     capstoneNf0, capstoneNf1, ⟨13#64, 150#64, 0#64, 0#64⟩]
   return ⟨cmWal, kHomed, preRootM, preRootB, postRootB, outLegWal, noteOutP⟩
 
-def capstoneRoBudget : Nat := 400
+/-- Three whole-key maps, each charged for eight levels, and all the record and header chains. -/
+def capstoneRoBudget : Nat := 3200
 
 theorem withinBudget_buildCapstoneRoWorld :
     WithinBudget (⟨fun _ => capstoneRoBudget, capstoneRoBudget⟩ : Budget (roSpec (Dg × Dg) R256))
@@ -4170,13 +4395,13 @@ theorem withinBudget_buildCapstoneRoWorld :
       withinBudget_bindM (withinBudget_roChain_len _ 6 rfl) fun leafWal =>
       withinBudget_bindM (withinBudget_roChain_len _ 6 rfl) fun leafPool =>
       withinBudget_bindM (withinBudget_roChain_len _ 6 rfl) fun leafNat =>
-      withinBudget_bindM (withinBudget_roSparseTreeCapped 3 32 Dg.zero _) fun accRootM =>
-      withinBudget_bindM (withinBudget_roSparseTreeCapped 0 32 Dg.zero []) fun emptyRoot =>
+      withinBudget_bindM (withinBudget_roMapThree 1 2 3 _) fun accRootM =>
+      withinBudget_bindM (withinBudget_roMapThree 0 0 0 (evalSparse Dg.zero [])) fun emptyRoot =>
       withinBudget_bindM (withinBudget_roChain_len _ 3 rfl) fun hdrAccM =>
       withinBudget_bindM (withinBudget_roChain_len _ 3 rfl) fun preRootM =>
       withinBudget_bindM (withinBudget_roChain_len _ 4 rfl) fun kHomed =>
       withinBudget_bindM (withinBudget_roChain_len _ 6 rfl) fun leafHomed =>
-      withinBudget_bindM (withinBudget_roSparseTreeCapped 1 32 Dg.zero _) fun accRootB =>
+      withinBudget_bindM (withinBudget_roMapThree (slotOf kHomed) (slotOf kHomed) (slotOf kHomed) _) fun accRootB =>
       withinBudget_bindM (withinBudget_roChain_len _ 3 rfl) fun hdrAccB =>
       withinBudget_bindM (withinBudget_roChain_len _ 3 rfl) fun preRootB =>
       withinBudget_bindM (withinBudget_roChain_len _ 3 rfl) fun postRootB =>
@@ -4333,14 +4558,14 @@ theorem buildCapstoneRoWorld_all_invariants
       roEnsures_bind (roEnsures_chain (enc (wide capstonePoolSlot2)
         (.vk ⟨wide capstonePoolBookKey, none, wide Dg.zero, [(native, 400)], 0⟩))) fun leafPool =>
       roEnsures_bind (roEnsures_chain (enc (wide capstoneNatSlot3) (.svm 100 none (wide emptyData)))) fun leafNat =>
-      roEnsures_bind (roEnsures_sparseTreeCapped 3 32 Dg.zero [(1, leafWal), (2, leafPool), (3, leafNat)] (by simp)) fun accRootM =>
-      roEnsures_bind (roEnsures_sparseTreeCapped 0 32 Dg.zero [] (by decide)) fun emptyRoot =>
+      roEnsures_bind (roMapThree_sound 1 2 3 (evalSparse Dg.zero [(1, leafWal), (2, leafPool), (3, leafNat)]) (by intro i hi; by_cases h : i = 1 ∨ i = 2 ∨ i = 3; exact h; simp only [not_or] at h; simp [evalSparse, Ne.symm h.1, Ne.symm h.2.1, Ne.symm h.2.2] at hi)) fun accRootM =>
+      roEnsures_bind (roMapThree_sound 0 0 0 (evalSparse Dg.zero []) (by intro i hi; exact absurd rfl hi)) fun emptyRoot =>
       roEnsures_bind (roEnsures_chain [accRootM, emptyRoot, ⟨0#64, 1#64, 0#64, 0#64⟩]) fun hdrAccM =>
       roEnsures_bind (roEnsures_chain [hdrAccM, emptyRoot, ⟨1000#64, 10#64, 0#64, 0#64⟩]) fun preRootM =>
       roEnsures_bind (roEnsures_chain (homeOf false capstoneWalletBookKey Dg.zero cmWal 0#64)) fun kHomed =>
       roEnsures_bind (roEnsures_chain (enc (wide kHomed)
         (.vk ⟨wide capstoneWalletBookKey, none, wide cmWal, [(native, 500)], 0⟩))) fun leafHomed =>
-      roEnsures_bind (roEnsures_sparseTreeCapped 1 32 Dg.zero [(slotOf kHomed, leafHomed)] (by simp)) fun accRootB =>
+      roEnsures_bind (roMapThree_sound (slotOf kHomed) (slotOf kHomed) (slotOf kHomed) (evalSparse Dg.zero [(slotOf kHomed, leafHomed)]) (by intro i hi; by_cases h : i = slotOf kHomed; exact Or.inl h; simp [evalSparse, Ne.symm h] at hi)) fun accRootB =>
       roEnsures_bind (roEnsures_chain [accRootB, emptyRoot, ⟨0#64, 0#64, 0#64, 0#64⟩]) fun hdrAccB =>
       roEnsures_bind (roEnsures_chain [hdrAccB, emptyRoot, ⟨500#64, 10#64, 0#64, 0#64⟩]) fun preRootB =>
       roEnsures_bind (roEnsures_chain [hdrAccB, emptyRoot, ⟨500#64, 11#64, 0#64, 0#64⟩]) fun postRootB =>
@@ -4397,19 +4622,19 @@ theorem buildCapstoneRoWorld_all_invariants
       dsimp only [List.find?]
       rw [hs1, hs2, hs3]
       cases (1 == i) <;> cases (2 == i) <;> cases (3 == i) <;> rfl
-    have hEmptySetEq : evalSparse Dg.zero [] = setLeaf ([] : List PanZk.Zkvm.SolanaSquared.Digest) := rfl
+    have hEmptySetEq : evalSparse Dg.zero [] = setLeaf H ([] : List PanZk.Zkvm.SolanaSquared.Digest) := rfl
     rw [hSparseEqM] at hArME hArMI
     rw [hEmptySetEq] at hEmE hEmI
     have hStateInM : PanZk.Zkvm.SolanaSquared.Book.StateIn H Q (mkCapstoneMultiState cmWal) :=
-      ⟨⟨hArMI, fun e he => by
+      ⟨ledgerThree hArMI (fun e he => by
         rcases List.mem_cons.mp he with rfl | h1
         · exact hLwI
         · rcases List.mem_cons.mp h1 with rfl | h2
           · exact hLpI
           · rcases List.mem_cons.mp h2 with rfl | h3
             · exact hLnI
-            · nomatch h3⟩,
-       hEmI, hEmI,
+            · nomatch h3),
+       emptyThree hEmI, emptyThree hEmI,
        fun e he _ _ _ _ hMint => by
         rcases List.mem_cons.mp he with rfl | h1
         · cases hMint
@@ -4457,11 +4682,11 @@ theorem buildCapstoneRoWorld_all_invariants
       cases (slotOf kHomed == i) <;> rfl
     rw [hSparseEqB] at hArBE hArBI
     have hStateInB : PanZk.Zkvm.SolanaSquared.Book.StateIn H Q (mkCapstoneBatchState kHomed cmWal) :=
-      ⟨⟨hArBI, fun e he => by
+      ⟨ledgerThree hArBI (fun e he => by
         rcases List.mem_cons.mp he with rfl | h1
         · exact hLhI
-        · nomatch h1⟩,
-       hEmI, hEmI,
+        · nomatch h1),
+       emptyThree hEmI, emptyThree hEmI,
        fun e he _ _ _ _ hMint => by
         rcases List.mem_cons.mp he with rfl | h1
         · cases hMint
@@ -4478,9 +4703,9 @@ theorem buildCapstoneRoWorld_all_invariants
       exact hPrBE
     -- Build 1-action `.tick` `ClosedStep` advancing `slot = 10#64` to `11#64`:
     let cx₀ : Cx := {
-      acc   := treeRoot H depth (accLeaf H (mkCapstoneBatchState kHomed cmWal).accounts)
-      done  := treeRoot H depth (setLeaf [])
-      reg   := treeRoot H depth (setLeaf [])
+      acc   := mapRoot H (accLeaf H (mkCapstoneBatchState kHomed cmWal).accounts)
+      done  := mapRoot H (setLeaf H [])
+      reg   := mapRoot H (setLeaf H [])
       inst  := capstoneInst
       tx    := Dg.zero
       nm    := Dg.zero
@@ -4498,17 +4723,17 @@ theorem buildCapstoneRoWorld_all_invariants
       wr    := 0#64
     }
     have hAccBlk : accBlocks cx₀ =
-        [treeRoot H 32 (accLeaf H (mkCapstoneBatchState kHomed cmWal).accounts),
-         treeRoot H 32 (setLeaf []), ⟨0#64, 0#64, 0#64, 0#64⟩] := rfl
+        [mapRoot H (accLeaf H (mkCapstoneBatchState kHomed cmWal).accounts),
+         mapRoot H (setLeaf H []), ⟨0#64, 0#64, 0#64, 0#64⟩] := rfl
     have hAccBlk₁ : accBlocks { cx₀ with slot := 11#64 } = accBlocks cx₀ := rfl
     have hCxTop₀ : topBlocks H cx₀ =
         [nar (header (commit H) (mkCapstoneBatchState kHomed cmWal)).accountTreeRoot,
-         treeRoot H 32 (setLeaf []), ⟨500#64, 10#64, 0#64, 0#64⟩] := by
-      simp [topBlocks, accBlocks, cx₀, depth, header, commit, nar_wide, mkCapstoneBatchState, w64]
+         mapRoot H (setLeaf H []), ⟨500#64, 10#64, 0#64, 0#64⟩] := by
+      simp [topBlocks, accBlocks, cx₀, header, commit, nar_wide, mkCapstoneBatchState, w64]
     have hCxTop₁ : topBlocks H { cx₀ with slot := 11#64 } =
         [hdrAccB, emptyRoot, ⟨500#64, 11#64, 0#64, 0#64⟩] := by
       rw [← hHdrBEq, hEmE]
-      simp [topBlocks, accBlocks, cx₀, depth, header, commit, nar_wide, mkCapstoneBatchState, w64, H]
+      simp [topBlocks, accBlocks, cx₀, header, commit, nar_wide, mkCapstoneBatchState, w64, H]
     have hRunTick : Run H Q 4 cx₀ { acts := 1 } postRootB := by
       have hStep : PanZk.Zkvm.SolanaSquared.Book.Step H Q 4 cx₀ { acts := 1 } { cx₀ with slot := 10#64 + 1#64 } :=
         PanZk.Zkvm.SolanaSquared.Book.Step.tick cx₀ rfl (by change (10#64 : Word) + 1#64 ≠ 0#64; decide)
@@ -4642,8 +4867,11 @@ theorem buildCapstoneRoWorld_all_invariants
     hAllHomed, hStInB, hRtInB, hPreBEq, hClosed⟩
 
 private theorem capstone_tape_fits : 1 + capstoneRoBudget < R256 := by
-  have h10 : 1 + capstoneRoBudget < 2 ^ 10 := by decide
-  exact Nat.lt_of_lt_of_le h10 (Nat.pow_le_pow_right (by decide) (by decide : 10 ≤ 256))
+  have h12 : 1 + capstoneRoBudget < 2 ^ 12 := by decide
+  exact Nat.lt_of_lt_of_le h12 (Nat.pow_le_pow_right (by decide) (by decide : 12 ≤ 256))
+
+-- Later statements use the tape symbolically. Avoid normalizing its entire coin space.
+attribute [local irreducible] capstoneRoBudget
 
 /-- Concrete `RoTable` and `CapstoneWorldHashes` generated inside `lazyRoRun` over `R256 = 2^256`. -/
 def capstoneRoResult : RoTable (Dg × Dg) R256 × CapstoneWorldHashes :=
@@ -4803,7 +5031,7 @@ private theorem runHaltedOffChainGame_lift_hash {β : Type}
             CartesianLens.inl, Lens.inl, hL] using ih _ _ _ _ _ _ g
   exact hStep world budget [] cRo ⟨0, [], cFs⟩ ((), ((), ())) emit
 
-set_option maxRecDepth 4096 in
+set_option maxRecDepth 16384 in
 set_option maxHeartbeats 1200000 in
 private theorem runHaltedOffChainGame_capstoneEnv_eq
     (ω : Fin ((powCoins R256 capstoneRoBudget * powCoins 16 0) * (1 * (1 * 1)))) :
@@ -4918,13 +5146,14 @@ theorem withinBudget_capstonePrivacyAdv
   .query _ _ _ (by decide) (by decide) fun _ =>
   .pure _ _
 
-set_option maxRecDepth 4096 in
-set_option maxHeartbeats 900000 in
+section
+set_option maxRecDepth 16384
+set_option maxHeartbeats 1200000
 /-- **Inhabited End-to-End 4-Seat (`f = 1`, Quorum `3`) Capstone World Witness
 (`inhabited_solanaSquared_capstone_world`).**
 Simultaneously instantiates and discharges all hypotheses of Theorems 1–3 on one concrete 4-seat
 (`f = 1`, quorum `3`) settled-batch, shielded-note, Option B `PqQuorumWallet` world over a
-`depth = 32` `SolanaSquared` state tree built inside `lazyRoRun` at `2^256` digest cardinality:
+whole-key `SolanaSquared` state tree built inside `lazyRoRun` at `2^256` digest cardinality:
 1. `¬ Broken capstoneH capstoneQ` + settled 1-action `.tick` `ValidConservingBatch` (multi-asset
    conservation & `Ideal.Run`) + concrete `safety_and_finality` bound;
 2. Concrete unilateral frozen-vault L1 exits (`HolderExitsWithinWindow`) and `censorship_and_exit`
@@ -4959,7 +5188,7 @@ theorem inhabited_solanaSquared_capstone_world :
       (by decide : 0 < 16) (by decide : 0 < 16) 2
       capstoneSignHostHandler ⟨0, by decide⟩ true  sec₂ capstonePrivacyAdv
     let stExp : ShareExposureState 4 Bool := ⟨capstoneIsCorrupt, fun _ _ => false⟩
-    -- 1. Concrete `depth = 32` world integrity & settled multi-asset conserving batch:
+    -- 1. Concrete whole-key world integrity & settled multi-asset conserving batch:
     (¬ Broken capstoneH capstoneQ) ∧
     ValidConservingBatch capstoneH capstoneQ id [] capstoneInst
       (mkCapstoneBatchState capstoneHashes.kHomedBatch capstoneHashes.cmWallet)
@@ -5265,6 +5494,8 @@ funds permanently on our funded settled vault `v₀ = mkCapstoneVault Dg.zero` (
   | settleWithCommittee cert _ _ _ _ _ hCert => exact absurd hCert (hNoCert cert)
   | claim i _ _ hIs => simp [mkCapstoneVault] at hIs
   | windOut => exact ⟨rfl, rfl⟩
+
+end
 
 end PanZk.Zkvm.SolanaSquaredSecurityCapstone
 

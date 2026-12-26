@@ -23,7 +23,7 @@ set_option autoImplicit false
 theorem clean_life_of_history {out : Assembled} {Q : Asked} {I : Svm.Pubkey} {Vs : Dg → Prop}
     {xs : List Event} {now : Nat} {B : Svm.Pubkey → Svm.Account}
     (built : Clean.build = .ok out) (own : I ≠ Svm.Pubkey.systemProgram)
-    (apart : ¬ Ours I Vs Svm.Pubkey.sysvarInstructions) (h : History out Q I Vs xs now B) :
+    (apart : ¬ Ours Q I Vs Svm.Pubkey.sysvarInstructions) (h : History out Q I Vs xs now B) :
     Life anyDay keccak Q (dgK I) Vs out (xs.map Event.past) now (worldOf B) ∧
       Fit B ∧ (B Svm.Pubkey.sysvarInstructions).owner ≠ I :=
   life_of_history_v3 (Clean.clean_loaded built).version own apart h
@@ -33,7 +33,7 @@ agreement across a call is assumed of the token program. -/
 theorem clean_frames {out : Assembled} {Q : Asked} {I : Svm.Pubkey} {Vs : Dg → Prop}
     {xs : List Event} {now : Nat} {B : Svm.Pubkey → Svm.Account}
     (built : Clean.build = .ok out) (own : I ≠ Svm.Pubkey.systemProgram)
-    (apart : ¬ Ours I Vs Svm.Pubkey.sysvarInstructions) (h : History out Q I Vs xs now B) :
+    (apart : ¬ Ours Q I Vs Svm.Pubkey.sysvarInstructions) (h : History out Q I Vs xs now B) :
     ∀ x ∈ xs, Clean.Framed x.course.runtime := by
   induction h with
   | deployed => simp
@@ -82,7 +82,7 @@ and logged events. Its last bank still fits the machine and cannot place
 the instructions sysvar under the deployment's control. -/
 theorem CleanAssumes.of_history (built : Clean.build = .ok d.setup.file)
     (different : d.address ≠ Svm.Pubkey.systemProgram)
-    (aside : ¬ Ran.Ours d.address d.setup.vaults Svm.Pubkey.sysvarInstructions)
+    (aside : ¬ Ran.Ours d.setup.asked d.address d.setup.vaults Svm.Pubkey.sysvarInstructions)
     (log : Ran.History d.setup.file d.setup.asked d.address d.setup.vaults d.history d.setup.now d.bank) :
     CleanAssumes d ∧ Ran.Fit d.bank ∧ (d.bank Svm.Pubkey.sysvarInstructions).owner ≠ d.address := by
   have key : Ran.dgK d.address ≠ Dg.zero :=

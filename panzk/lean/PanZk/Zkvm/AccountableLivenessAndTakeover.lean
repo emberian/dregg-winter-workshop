@@ -847,7 +847,7 @@ def refunds (cfg : Config) (law : Law) (home : Nat → Dg) : L2State → List De
 
 /-- **The check that runs the batch again.** What is shown is the state under the root. The entries are replayed from it: the new root is that of the replay, the exits are the entries that went back, and
 the lamports of the vault and of the exits are those that it had and that came in. A batch in which a message sends lamports to L1 is refused: the replay does not say to whom. -/
-def Duty.replays (H : Comp) (cfg : Config) (law : Law) (home : Nat → Dg) (leader : Nat → Dg) (rate : Nat) : Duty L2State where
+noncomputable def Duty.replays (H : Comp) (cfg : Config) (law : Law) (home : Nat → Dg) (leader : Nat → Dg) (rate : Nat) : Duty L2State where
   leader := leader
   rate := rate
   verifies _ pre lo hi ds es post s := decide (rootOf H s = pre ∧ s.inbox = lo ∧ hi = lo + ds.length ∧ es = refunds cfg law home s ds ∧ rootOf H (replay cfg law s ds) = post ∧

@@ -26,16 +26,9 @@ pub fn plain(floors: bool) -> Vec<u8> {
 pub fn opening(b: &Both) -> Vec<AccountMeta> {
     vec![by(b.payer.pubkey()), ro(b.vault), rw(CLAIMS)]
 }
-/// The Rust program and the node's, which has these instructions.
-pub fn node() -> Both {
-    let mut b = Both::new();
-    let so = std::env::var("LEAN_NODE_VAULT_SO").unwrap_or_else(|_| format!("{}/artifacts/vault_node.so", env!("CARGO_MANIFEST_DIR")));
-    b.lean_is(&std::fs::read(so).unwrap());
-    b
-}
 /// The account that its payer made, with something in it past its first word.
 pub fn unopened() -> Both {
-    let mut b = node();
+    let mut b = Both::new();
     let mut d = vec![0x5a; space(4096, 1024, 2_000, 1_000)];
     d[..8].fill(0);
     b.put(CLAIMS, PROGRAM, 100_000_000, d);
@@ -209,7 +202,7 @@ pub fn record_of(sealed: &[u8; 32]) -> Address {
     at(&[run::RECORD_SEED, sealed])
 }
 pub fn ledger(version: u64, entry: usize, code: &[u64], ro: &[u8]) -> Ledger {
-    let mut b = node();
+    let mut b = Both::new();
     let program = [88; 32];
     let sealed = sealed_as(&mut b, SEALED, &program, version, entry, code, ro);
     let record = record_of(&sealed);
@@ -445,7 +438,7 @@ fn an_entry_does_not_stay() {
         let r = l.b.send(&[], mine(&l.b), say(keys[0], 9, salt, NOT_OURS, &(m.len() as u16).to_le_bytes()), &[]);
         assert_eq!(r.is_ok(), !ours, "{r:?}");
     }
-    let rest = [&[3; 32 * 6][..], &[5; 32 * 32]].concat();
+    let rest = [&[3; 32 * 6][..], &1u64.to_le_bytes(), &[5; 32 * 32]].concat();
     assert!(l.b.send(&[], mine(&l.b), say([4; 32], 9, ZERO, TAKEN, &rest), &[]).is_err());
 }
 

@@ -97,13 +97,17 @@ export function steps(data: string, at: (key: string) => string): Step[] {
   const signed = (i: number) => BigInt.asIntN(64, w(i)), named = (i: number) => root(i) === NONE ? null : root(i);
   const holds = (i: number): Holds => w(i) === 0n ? null : { lamports: w(i + 1), asset: String(w(i + 2)), tokens: w(i + 3) };
   /** The nonce that an update is for: the account's, and as many after it as the word says that also says how it is authorized. */
-  const count = (i: number) => w(i + 9) + (w(i + 31) >> 1n);
+  const count = (i: number) => {
+    const nonce = w(i + 9) + (w(i + 31) >> 1n);
+    if (nonce >= 1n << 64n) throw new Error("The account nonce exceeds 64 bits.");
+    return nonce;
+  };
   let open: Step | undefined;
   const put = (item: Item) => { if (open) open.items.push(item); else out.push({ digest: null, items: [item] }); };
   // Past the header's cells.
   for (let t = 20; ;) {
     const tag = Number(w(t)), i = t + 4;
-    if (tag === 3) return out;
+    if (tag === 3) { w(t + 3); return out; }
     const length = LENGTH[tag];
     if (length === undefined) throw new Error("The batch has an item of a kind this page does not know (" + tag + ").");
     switch (tag) {
@@ -115,12 +119,16 @@ export function steps(data: string, at: (key: string) => string): Step[] {
       case 10: put({ is: "fee", lamports: w(i) }); open = undefined; break;
       case 11: put({ is: "upgrade", account: root(i), from: root(i + 4), to: root(i + 24), floor: named(i + 12), nonce: count(i) }); break;
       case 12: put({ is: "deposit", to: root(i), lamports: w(i + 12), made: w(i + 14) === 0n }); break;
-      case 13: put({ is: "returned", lamports: w(i + 28) }); break;
+      case 13: put({ is: "arrival", account: root(i), lamports: w(i + 4) }); break;
       case 14: put({ is: "created", account: w(i + 14) === 0n && w(i + 15) === 0n && root(i + 8) === PLAIN ? at(root(i)) : null, key: root(i), floor: w(i + 14) ? named(i + 4) : null }); break;
       case 16: out.push(open = { digest: root(i + 24), items: [{ is: "call", from: root(i), lamports: w(i + 12) }] }); break;
       case 17: put({ is: "returned", lamports: w(i + 12) }); break;
-      case 18: put({ is: "arrival", account: root(i), lamports: w(i + 4) }); break;
-      case 19: put({ is: "tokens", to: root(i), back: root(i + 4), mint: root(i + 8), amount: w(i + 12), decimals: Number(w(i + 13) >> 8n) }); break;
+      case 18: {
+        const decimals = Number(w(i + 13) >> 8n);
+        if (decimals > 255) throw new Error("The token has more than 255 decimals.");
+        put({ is: "tokens", to: root(i), back: root(i + 4), mint: root(i + 8), amount: w(i + 12), decimals });
+        break;
+      }
     }
     t = i + length;
   }

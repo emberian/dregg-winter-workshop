@@ -71,7 +71,11 @@ impl Span {
             w.tape[i] += digests;
             w.refs.push(i);
         }
+        let words = 4 * digests as usize;
+        w.far_refs.extend(next.far_refs.iter().map(|i| i + words));
+        w.ways.extend(next.ways.into_iter().map(|(at, way)| (at + digests, way)));
         w.far.extend(next.far);
+        next.far_refs.iter().for_each(|i| w.far.as_flattened_mut()[i + words] += digests);
         w.claims.extend(next.claims);
         w.deposits.extend(next.deposits);
         w.exits.extend(next.exits);
@@ -217,7 +221,7 @@ mod tests {
     }
 
     /// Neither a single batch nor a span can accumulate more exits than an L1 settlement records (`MAX_EXITS = 256`),
-    /// whether by transactions or by deposit-collision refunds, and `batch::header_of` rejects `> MAX_EXITS` exits
+    /// whether by transactions or by entries given back, and `batch::header_of` rejects `> MAX_EXITS` exits
     /// instead of panicking inside `exit_tree`.
     #[test]
     fn exits_past_settlement_cap_are_refused() {
@@ -229,18 +233,17 @@ mod tests {
         let mut b = Batch::new(INST, &from);
         b.deposit(A, 1_000).unwrap();
 
-        // 256 collision-refund deposits fill the batch's L1 exit capacity (`place([1 | (k << 32), ..]) == place(A) == 1`).
+        // As many calls given back as a settlement has exits for.
         for i in 1..=(MAX_EXITS as u64) {
-            let colliding = [A[0] | (i << 32), i, 0, 0];
-            b.deposit(colliding, 1).unwrap();
+            b.bounce([i, 7, 0, 0], 1, L1, [i, 0, 0, 0]).unwrap();
         }
         assert_eq!(b.exits.len(), MAX_EXITS);
 
-        // Exit #257 via another collision refund is rejected without mutating `exits` or `inbox`.
+        // One more is refused, and changes nothing.
         let inbox_before = b.ledger().inbox;
         assert_eq!(
-            b.deposit([A[0] | (999 << 32), 999, 0, 0], 1),
-            Err(StepError::Shape("more exits than a settlement records")),
+            b.bounce([999, 7, 0, 0], 1, L1, [999, 0, 0, 0]),
+            Err(StepError::Shape("an amount, or more exits than a settlement records")),
         );
         assert_eq!(b.exits.len(), MAX_EXITS);
         assert_eq!(b.ledger().inbox, inbox_before);

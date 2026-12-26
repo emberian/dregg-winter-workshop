@@ -10,7 +10,7 @@ use dsig_solana_wire::crossing;
 use super::super::evidence::{Chain, Marks, ledger_accounts};
 use super::super::solana_key;
 use super::claims::message_salt;
-use super::{DEPTH, Ledger, Root, ZERO, place, record, short, tx_of};
+use super::{Ledger, Root, ZERO, record, short, tx_of};
 use crate::sbpf_zk_exec::cpi::{derive_address, on_curve};
 use crate::solana_slot::account_proof::AccountInfoSnapshot;
 
@@ -48,6 +48,10 @@ impl StuckProof {
     }
 }
 
+fn shows(words: &[u64]) -> Vec<u8> {
+    words.iter().flat_map(|w| w.to_le_bytes()).collect()
+}
+
 /// The data of `CLAIMS_STUCK` up to what depends on why.
 fn front(ledger: &Ledger, to: &Root, lamports: u64, what: &Root, why: u8) -> Vec<u8> {
     let state = [ledger.acc.root(), ledger.done.root(), ledger.registry.root()];
@@ -61,10 +65,10 @@ pub fn no_programs(ledger: &Ledger, to: &Root, lamports: u64, what: &Root) -> St
     StuckProof { data: front(ledger, to, lamports, what, why), ..Default::default() }
 }
 
-/// For an account that comes down to `to` and finds its place taken; `None` where it does not.
+/// For an account that comes down to `to`, where something is already; `None` where nothing is.
 pub fn taken(ledger: &Ledger, to: &Root, lamports: u64, what: &Root) -> Option<StuckProof> {
-    let (k, a) = ledger.near(to)?;
-    let data = [&front(ledger, to, lamports, what, stuck::TAKEN)[..], &le(&record(k, a)?), &le(&ledger.acc.siblings(place(to)))].concat();
+    let a = ledger.get(to)?;
+    let data = [&front(ledger, to, lamports, what, stuck::TAKEN)[..], &le(&record(to, a)?), &shows(&ledger.acc.way(to).words())].concat();
     Some(StuckProof { data, ..Default::default() })
 }
 
@@ -94,11 +98,10 @@ pub(super) fn ways(
     let named = message[4..].as_chunks::<32>().0;
     // An account in the way.
     for (k, address) in keys.iter().zip(&written).filter(|_| room.is_none()) {
-        let there = ledger.near(k);
-        if let Some((j, a)) = there.filter(|(j, a)| j != k || a.as_vk().is_some()) {
+        if let Some(a) = ledger.get(k).filter(|a| a.as_vk().is_some()) {
             let at = named.iter().position(|n| n == address).expect("an account of the message") as u8;
-            let rec = record(j, a).expect("an account the ledger keeps");
-            all.push(of(stuck::BLOCKED, [&[at][..], &le(&rec), &le(&ledger.acc.siblings(place(k)))].concat()));
+            let rec = record(k, a).expect("an account the ledger keeps");
+            all.push(of(stuck::BLOCKED, [&[at][..], &le(&rec), &shows(&ledger.acc.way(k).words())].concat()));
         }
     }
     // One with an instruction for the bridge that is none asks for no exits. It never ran, and stops where it is carried out.
@@ -106,13 +109,24 @@ pub(super) fn ways(
         let owed: Vec<_> = exits.iter().map(|e| e.crossing()).collect();
         let tx = tx_of(&what, &owed, keys.iter().copied());
         if ledger.is_done(&tx) {
-            all.push(of(stuck::DONE, le(&ledger.done.siblings(place(&tx)))));
+            all.push(of(stuck::DONE, shows(&ledger.done.way(&tx).words())));
         }
     }
     let Some(room) = room else { return all };
     // Carried out.
-    let paths: Vec<_> = keys.iter().map(|k| le(&ledger.acc.siblings(place(k)))).collect();
-    debug_assert!(paths.iter().all(|p| p.len() == 32 * DEPTH));
+    let paths: Vec<_> = keys.iter().map(|k| {
+        let mut way = ledger.acc.way(k);
+        if ledger.get(k).is_some() {
+            return shows(&way.words());
+        }
+        // Nothing is there: the last leaf over the key is empty, or another's alone, in the tree before the first that the two would get.
+        let mut front = vec![0];
+        if let Some((from, rec)) = way.other.take() {
+            way.trees.truncate(from);
+            front = [&[1][..], &le(&rec)].concat();
+        }
+        [front, shows(&way.words())].concat()
+    }).collect();
     let mut accounts = Vec::new();
     for k in &written {
         let was = before.iter().find(|a| a.pubkey == *k);

@@ -138,8 +138,8 @@ theorem Holds.is (nb : ¬ Broken H Q) {st : Dg} {s : L2State} (h : Holds H Q st 
   obtain ⟨e, he, _, r⟩ := opens_state nb h.good h.within h.asked (h.root ▸ o)
   exact ⟨e, he, Option.some.inj ((enc_head e.1 e.2).symm.trans (r ▸ head)), r⟩
 
-theorem Holds.opens {st : Dg} {s : L2State} (h : Holds H Q st s) {e : Key × Account} (he : e ∈ s.accounts) : Opens H Q st (slotOf (nar e.1)) (enc e.1 e.2) :=
-  h.root ▸ state_opens h.good h.within h.asked he
+theorem Holds.opens (nb : ¬ Broken H Q) {st : Dg} {s : L2State} (h : Holds H Q st s) {e : Key × Account} (he : e ∈ s.accounts) : Opens H Q st (slotOf (nar e.1)) (enc e.1 e.2) :=
+  h.root ▸ state_opens nb h.good h.within h.asked he
 
 /-- No account that came down has a place in it. -/
 theorem Plain.nobody_crosses (nb : ¬ Broken H Q) {st : Dg} {s : L2State} (h : Holds H Q st s) (plain : Plain s) {k x m a b c : Dg} (o : Opens H Q st (slotOf k) [k, x, m, a, b, c]) (sol : m.a = 1#64)
@@ -399,7 +399,7 @@ theorem _root_.PanZk.Zkvm.SolanaSquared.Book.Own.shut {k : Key} {w : VkAccount} 
 
 theorem _root_.PanZk.Zkvm.SolanaSquared.Book.Own.shutTop (nb : ¬ Broken H Q) {v : Vault} {s : L2State} (u : Under H Q v s) {k : Key} {w : VkAccount} (here : (k, .vk w) ∈ s.accounts) (own : Own H Q N (nar w.vk)) :
     ShutTop H Q N vault v (nar k) := by
-  have is : ∀ R, Opens H Q v.root (slotOf (nar k)) R → R = enc k (.vk w) := fun R o => opened_unique nb o (account_opens u here)
+  have is : ∀ R, Opens H Q v.root (slotOf (nar k)) R → R = enc k (.vk w) := fun R o => opened_unique nb o (account_opens nb u here)
   obtain ⟨m, fl, pt, e, _, _⟩ := keyed_vk k w
   refine ⟨fun R o => is R o ▸ own.shut, fun R o x hx _ _ _ _ _ _ _ => ?_, fun R o x hx _ _ _ _ _ _ => ?_⟩ <;>
   · rw [is R o, e] at hx
@@ -434,13 +434,13 @@ theorem Fine.enough (nb : ¬ Broken H Q) {d : Deep} (h : Led H Q N vault d) {s�
       ∀ e ∈ s.accounts, ∀ n, paidAt d.under (p ++ [nar e.1]) + n ≤ lam e.2 → out d.v.escaped (slot i) + n ≤ lam (.vk w) ∧ ∀ u ∈ us, paidAt d.under u.1 + n ≤ u.2 := by
   -- No account below was paid more than it has.
   have low : ∀ {p : List Dg} {st : Dg} {s : L2State}, At H Q d.v p st → Holds H Q st s → ∀ x ∈ s.accounts, paidAt d.under (p ++ [nar x.1]) ≤ lam x.2 := fun at_ holds x hx => by
-    have := nobody_below_has_more_than_theirs nb h (at_.has (holds.opens hx))
+    have := nobody_below_has_more_than_theirs nb h (at_.has (holds.opens nb hx))
     rwa [lamportsOf_enc (holds.good.accounts x hx)] at this
   induction fine with
   | first i w s here own holds plain backed =>
     have shut := own.shutTop (vault := vault) nb u here
     obtain ⟨m, fl, pt, e, keyed, _⟩ := keyed_vk i w
-    have o := account_opens u here
+    have o := account_opens nb u here
     simp only at o
     rw [e] at o
     have at_ : At H Q d.v [nar i] (stand d.v.went (slot i) (nar w.commitment)) := ⟨_, m, fl, _, pt, o, .here _⟩
@@ -456,7 +456,7 @@ theorem Fine.enough (nb : ¬ Broken H Q) {d : Deep} (h : Led H Q N vault d) {s�
     obtain ⟨at_, j, w', us, here', nested, enough⟩ := ih
     obtain ⟨holds', plain'⟩ := above.holds
     obtain ⟨m, fl, pt, e, keyed, _⟩ := keyed_vk i w
-    have o := holds'.opens here
+    have o := holds'.opens nb here
     have has_ := at_.has o
     have all := lamportsOf_enc (k := i) (holds'.good.accounts _ here)
     simp only at o all has_
@@ -537,7 +537,7 @@ theorem payment_below (nb : ¬ Broken H Q) {d : Deep} (h : Led H Q N vault d) (f
   obtain ⟨_, i, w, us, top, nested, enough⟩ := fine.enough nb h u
   obtain ⟨holds, plain⟩ := fine.holds
   obtain ⟨fits, held⟩ := enough _ here n left
-  exact whoever_is_below_can_leave nb h f u top nested (holds.opens here) (enc_head k a) (plain _ here) takes pos (by rw [lamportsOf_enc (holds.good.accounts _ here)]; exact left) held fits
+  exact whoever_is_below_can_leave nb h f u top nested (holds.opens nb here) (enc_head k a) (plain _ here) takes pos (by rw [lamportsOf_enc (holds.good.accounts _ here)]; exact left) held fits
 
 /-- **Everybody below gets out.** At any depth, the account's credentials suffice
 to pay its entire remainder. The path is charged up to the original balance,

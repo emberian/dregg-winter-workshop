@@ -39,12 +39,12 @@ impl L1 {
     }
 
     fn cash_right(&mut self, salt: u64, x: &StepExit, to: Address, note: Option<(&Leaving, u64, Pubkey)>) -> TransactionResult {
-        let went = |key: Root| Pubkey::find_program_address(&[l1::WENT_SEED, self.vault.as_ref(), &(key[0] as u32).to_le_bytes()], &PROGRAM).0;
+        let went = |key: Root| Pubkey::find_program_address(&[l1::WENT_SEED, self.vault.as_ref(), &dsig_solana_wire::ledger_run::bytes(&key)], &PROGRAM).0;
         let mut accounts = vec![AccountMeta::new(self.payer.pubkey(), true), rw(self.vault), rw(self.quote_at(salt)), rw(went(x.cell.home)),
             rw(self.right_counter(x, &x.cell.owner)), rw(self.right_counter(x, &x.cell.home)), rw(Pubkey::new_from_array(to)), ro(Pubkey::default()), ro(Pubkey::default())];
         if let Some((leaving, run, stage)) = note {
             accounts.extend([ro(self.note_run(run)), rw(went(x.cell.owner))]);
-            accounts.extend(leaving.nullifiers.map(|nf| rw(Pubkey::find_program_address(&[note_out::MARK_SEED, self.vault.as_ref(), &(x.cell.owner[0] as u32).to_le_bytes(), &nf], &PROGRAM).0)));
+            accounts.extend(leaving.nullifiers.map(|nf| rw(Pubkey::find_program_address(&[note_out::MARK_SEED, self.vault.as_ref(), &dsig_solana_wire::ledger_run::bytes(&x.cell.owner), &nf], &PROGRAM).0)));
             accounts.extend([ro(VERIFIER), rw(stage)]);
         }
         self.send_in(&[self.ix(accounts, [&[rights::REDEEM, 0][..], &x.holder].concat())], false, 1_400_000)
@@ -183,7 +183,7 @@ fn frozen_step_bearer_redemption() {
     };
     read(&mut l, 73, &x);
     // It is no spend of lamports: neither by the run for a right, nor by one of its own.
-    assert!(says(&l.note_pay(73, pool[0] as u32, bob, &x.nullifiers, stage), "MissingRequiredSignature", &[]));
+    assert!(says(&l.note_pay(73, &dsig_solana_wire::ledger_run::bytes(&pool), bob, &x.nullifiers, stage), "MissingRequiredSignature", &[]));
     assert!(no(&l.note_open(74, &begun(&x)), No::Amount));
     // The proof names bob, and six million units.
     let eve = [0xe0; 32];

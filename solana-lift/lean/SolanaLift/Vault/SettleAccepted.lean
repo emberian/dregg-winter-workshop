@@ -109,7 +109,7 @@ def isHash_ (who : Nat → Nat) (x : Need) : Bool := x.isHash (setU who) setCap
 def isWait (who : Nat → Nat) (c5 c6 : Bool) (x : Need) : Bool :=
   x.plain (waitAsks (who 4) c5 c6) || (x.isFind "SSQDEPST" 2 (who 4 + 1) (aData + dIndex) 8 || x.isKey (who 4 + 1) "SSQDEPST" 2 (who 4 + 1) (aData + dIndex) 8) ||
     x.toldBy sysClock [.lit (.ofNat clockAt)] 8 [(0, clockAt - heap), (0, clockAt + 32 - heap)] [[⟨.le, .new 8, untilV (who 4) c5 c6, true⟩]]
-def isLast (x : Need) : Bool := x.plain (coverAsks false ++ lastAsks) || x.isWordFind 4 "SSQDEPST" 2 zUntil 8 lastV
+def isLast (x : Need) : Bool := x.plain (coverAsks false ++ lastAsks) || x.isWordFind 4 "SSQDEPST" 2 (.word zUntil 8 lastV)
 def isMade (who : Nat → Nat) (c3 c4 : Bool) (x : Need) : Bool :=
   x.plain makeAsks || (x.isFind "SSQBATCH" 2 2 (aData + vSeq) 8 || x.isKey 3 "SSQBATCH" 2 2 (aData + vSeq) 8) || x.isRent || x.toldBy sysRent [.lit (.ofNat rentAt)] 15 rentNotes (rentAsks 304 15 c3 c4) ||
     x.isMakeFor (setU who) 1 3 "SSQBATCH" 2 2 (aData + vSeq) 8 (fun log pay two => rentIn 15 log && pay = payV 304 15 c3 c4 && two = c4)
@@ -201,8 +201,8 @@ structure Finished (K : List UInt8 → Nat → UInt64) (I : Dg) (g : GuestMem) (
 def batchCost (per : UInt64) : UInt64 := 304 * per
 
 /-- Who makes the record of the batch number `s`: the record is at its address, where nobody is, whatever lamports somebody sent there; and the settler is an account without data that has the lamports. -/
-structure MakesBatch (S : Runtime) (I V : Dg) (s : Nat) (g : GuestMem) (A : Nat → Nat) (per : UInt64) : Prop where
-  at_ : At S I V .batch s (keyOf_ g A 2)
+structure MakesBatch (S : Runtime) (Q : Asked) (I V : Dg) (s : Nat) (g : GuestMem) (A : Nat → Nat) (per : UInt64) : Prop where
+  at_ : At S Q I V .batch s (keyOf_ g A 2)
   free : Plain g (A 2)
   payer : Plain g (A 0)
   has : ∃ x, wd g (A 0 + aLamports) = some x ∧ (batchCost per).toNat ≤ x.toNat
@@ -499,7 +499,7 @@ theorem tip_facts (eb : ε.base = baseOf A D 443) (e0 : ε.g0 = g) (h : GoesOn g
 
 /-- An account with the record of the vault's entry `n`, as the chain has it. -/
 structure EntryHere (S : Runtime) (K : List UInt8 → Nat → UInt64) (Q : Asked) (I V : Dg) (P : Port) (Bs : List (List Exit)) (x : Acc) (n : Nat) : Prop where
-  at_ : At S I V .entry n (dgOf x.g (.ofNat (x.a + aKey)))
+  at_ : At S Q I V .entry n (dgOf x.g (.ofNat (x.a + aKey)))
   own : x.own I
   rec_ : Rec S K Q I V P Bs (dgOf x.g (.ofNat (x.a + aKey))) x
 
@@ -686,7 +686,7 @@ theorem settle_accepted (Sv : Serves S) (Py : Pays S (progOf g D 443)) {rate yea
     (last : P.v.inbox < ib.toNat → EntryHere S K Q (progOf g D 443) (keyOf_ g A 1) P Bs ⟨g, A 3⟩ (ib.toNat - 1) ∧ SameBytes g 32 (A 3 + (aData + dChain)) (D + hChain)) (none_ : ib.toNat = P.v.inbox → SameBytes g 32 (D + hChain) (A 1 + (aData + vInboxChain)))
     (left : ib.toNat < P.v.deposits.length → EntryHere S K Q (progOf g D 443) (keyOf_ g A 1) P Bs ⟨g, A 4⟩ ib.toNat ∧ ∀ u, P.sent[ib.toNat]? = some u → now ≤ u + P.window + more)
     (covers : amt P.v.exits + amt (Life.flows es) ≤ amt (P.v.deposits.take ib.toNat)) (signs : g.load .b1 (.ofNat (A 0 + aSigner)) = some 1) (sys : ∀ j, j < 4 → wd g (A 6 + (aKey + 8 * j)) = some 0) (others : Others A)
-    (make : amt (Life.flows es) ≠ 0 → MakesBatch S (progOf g D 443) (keyOf_ g A 1) Bs.length g A (perByte rate years)) :
+    (make : amt (Life.flows es) ≠ 0 → MakesBatch S Q (progOf g D 443) (keyOf_ g A 1) Bs.length g A (perByte rate years)) :
     ∃ g', Thru S 1 settle g g' ∧ Ends g g' ∧ BatchWritten es g' (A 2) := by
   have F := B.flat
   have h0 : heap = 12884901888 := rfl
@@ -884,13 +884,13 @@ theorem settle_accepted (Sv : Serves S) (Py : Pays S (progOf g D 443)) {rate yea
         rcases Bool.or_eq_true_iff.1 h with h | h
         · exact plain_met (and_facts (cover_facts a.1 a.2.1 hV header (vt a) xt2 hib (decide_eq_false nn).symm v1 (by rw [v2, show ib.toNat - 1 + 1 = ib.toNat by omega]; exact covers) sq1 (by omega))
             (and_facts (and_facts (one_holds (ge_fact (b := .lit (.ofNat depositLen)) p1)) (owner_facts W B a.1 a.2.1 (i := 3) (by decide) rec_.own)) (same_facts a.2.1 chain_ (by rw [base (i := 3) a (by decide)]) (by rw [a.1]; rfl)))) h
-        · refine word_at Sv T W B a.1 a.2.1 a.2.2.1 (v := 1) (r := 3) ⟨by decide, w1, by decide⟩ (by decide) ?_ h
+        · refine word_at Sv T W B a.1 a.2.1 a.2.2.1 (w := .word zUntil 8 lastV) trivial (v := 1) (r := 3) ⟨by decide, w1, by decide⟩ (by decide) ?_ h
           have e : lastV.val ε = .ofNat (ib.toNat - 1) := by
             show (hd hInbox).val ε - 1 = _
             rw [vib a]; apply UInt64.toNat_inj.mp
             have := ib.toNat_lt
             rw [UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.2 (by show 1 ≤ _; omega)), lit_toNat (by omega)]; rfl
-          rw [e]; exact rec_.at_.2
+          simp only [Third.bytes]; rw [e]; exact rec_.at_.2
       exact ⟨ε', m', grows good6 G, r, st'⟩
   subst hE
   have hl := last_fits hw

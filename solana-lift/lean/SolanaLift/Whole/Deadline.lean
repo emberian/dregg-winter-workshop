@@ -230,7 +230,7 @@ window, the lease, the slots after it, the key holders' slots `more` and the vau
 the entry's lamports to whom it names. `E` is the address of the entry's record, which is there while no batch took the entry (`an_entry_has_its_record`), and `by_` is who paid for it. Or one of the four things happened that `Broke` says. -/
 theorem an_entry_comes_back (a : Supposed s) (one : s.runs.length + 1 < 2 ^ 36) (iv : IsVault (s.world s.vault) s.program) :
     Broke s ∨ ∃ P Bs rent more first, s.Books s.world P Bs rent more ∧ s.OpenedAt first ∧ ∀ (i : Nat) (to : Dg) (n sent : Nat) (E by_ : Dg), P.v.frozen = false → P.v.wind ≠ 0 →
-      P.v.inbox ≤ i → P.v.deposits[i]? = some (to, n) → P.sent[i]? = some sent → At s.day s.program s.vault .entry i E → (s.world E).w dKind ≠ some (.ofNat kAccount) → s.PaidBy E dPayer by_ →
+      P.v.inbox ≤ i → P.v.deposits[i]? = some (to, n) → P.sent[i]? = some sent → At s.day s.asked s.program s.vault .entry i E → (s.world E).w dKind ≠ some (.ofNat kAccount) → s.PaidBy E dPayer by_ →
       s.Apart to → s.Apart by_ → ∀ t, s.now ≤ t → t < 2 ^ 62 → max (sent + (P.window + more)) first + P.v.lease + P.v.wind < t → s.Fits t (freezeSlots s.vault) freezeData →
       ∃ W, let s' := s.next t (freezeSlots s.vault) freezeData W; Supposed s' ∧ ∀ u, t ≤ u → u < 2 ^ 62 → s'.Fits u (reclaimSlots s.vault E to by_) reclaimData →
         Broke s' ∨ ∃ W', Life s'.day s'.keccak s'.asked s'.program s'.vaults s'.file

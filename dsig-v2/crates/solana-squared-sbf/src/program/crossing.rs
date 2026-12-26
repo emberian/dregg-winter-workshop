@@ -395,14 +395,14 @@ fn escape(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     if !f.is(s.mark, owner.as_array(), to, content) {
         return Err(DENIED);
     }
-    leave_place(id, lander, vault.address().as_array(), paid, f.place)?;
+    leave_place(id, lander, vault.address().as_array(), paid, &f.key)?;
     // No more comes out of an instance below than the ledger it is settled on holds for it.
     for (i, (record, b)) in ports.iter_mut().zip(&f.below).enumerate() {
         if i == 0 {
             // Its key may take what is held for it as well: there is one count.
-            let mut after = went(id, vault, record, b.place)?.less(b.amount, b.port).map_err(|_| SHORT)?;
+            let mut after = went(id, vault, record, &b.key)?.less(b.amount, b.port).map_err(|_| SHORT)?;
             after.shown = after.shown.wrapping_add(1);
-            has_gone(id, lander, vault, record, b.place, &after)?;
+            has_gone(id, lander, vault, record, &b.key, &after)?;
             continue;
         }
         charge(id, lander, vault, record, bytes(&b.name), b.amount, b.port)?;

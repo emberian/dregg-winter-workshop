@@ -35,16 +35,16 @@ def ownerJ : List Join :=
       | none => { stm := s, outs := [sp lanes 520] }
 /-- One instance further down, of which no more is needed than that it writes the heap, and which words are read after it. -/
 def downJ : List Join := [down 0, down 1].map fun s =>
-  { stm := s, outs := [sp zState 336, sp xAt 16, sp xNode 32, sp xDigest 32, sp lanes 520], names := nm [xAt, xLeft, zPlaceOut, zDepth, zMark, zLamports, zInbox, zState, zState + 8, zState + 16, zState + 24, zName, zName + 8, zName + 16, zName + 24] }
+  { stm := s, outs := [sp zState 336, sp zHome 48, sp xAt 16, sp xNode 32, sp xDigest 32, sp lanes 520], names := nm [xAt, xLeft, zDepth, zMark, zLamports, zInbox, zState, zState + 8, zState + 16, zState + 24, zName, zName + 8, zName + 16, zName + 24] }
 def portsTag : UInt64 := Kit.word "SSQPORTS"
 /-- The record of an instance that is not the vault's own was made, or it was there under its name. -/
 def portAt (r : Nat) (o : Trail) : Bool :=
   ((o.evs.any fun e => ownBy r e o) && Sym.look .b8 r (aData + 0) o.at_.sym.cells = some (.lit portsTag)) ||
     (ownX r o && ([⟨.eq, .old .b8 r (aData + 0), .lit portsTag, true⟩] : List Fact) ∈ o.at_.sym.facts && headKept r o)
-/-- The records that are changed: of the places, of what left the first instance, and of the second. -/
+/-- The records that are changed: that the account was paid, of what left the first instance, and of the second. -/
 def wayOf (d r : Nat) : Bool := r == 3 || (decide (1 ≤ d) && r == 8) || (decide (2 ≤ d) && r == 9)
 def wayKeeps (d : Nat) (who : Nat → Nat) (o : Trail) : Bool := tidy 2 (wayKs d) who (fun r _ => wayOf d r) o && sits 2 o
-def wayMarks (d : Nat) (o : Trail) : Bool := recAt 3 (Kit.word "SSQESCAP") 264 o && (d == 0 || recAt 8 (Kit.word "SSQWENT1") 64 o) && (decide (d < 2) || portAt 9 o)
+def wayMarks (d : Nat) (o : Trail) : Bool := recAt 3 (Kit.word "SSQESCAP") 8 o && (d == 0 || recAt 8 (Kit.word "SSQWENT1") 64 o) && (decide (d < 2) || portAt 9 o)
 /-- Each last state is as `ok` says, but for those that cannot be. -/
 def wayTo (d : Nat) (who : Nat → Nat) (ok : Trail → Bool) : Bool := match sweep (regionsOf (wayKs d) who) (downJ ++ homeJ ++ rentsJ ++ ownerJ) 6000 ⟨⟨begins (wayKs d) who, [], homeText d⟩, []⟩ with
   | some outs => outs.all fun o => absurd_ o.at_.sym || ok o

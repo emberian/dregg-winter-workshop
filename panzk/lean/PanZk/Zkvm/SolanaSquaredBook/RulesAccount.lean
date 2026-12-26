@@ -88,19 +88,21 @@ theorem tokenM_bwp {m : DW} {zero three : W .u64} (hm : m.Lt n) (h0 : zero.id < 
   rw [e3, e2, e1, v0, v3, maskOf_getLsbD_zero]
   by_cases w : V m.a.id = 3#64 <;> simp [tokenOf, DW.v, w]
 
-theorem mintedM_bwp {mint : W .mask} {rsib a : W .u64} {e r : DW} {b : Bool} (hm : mint.id < n) (hs : rsib.id < n) (ha : a.id < n) (he : e.Lt n)
-    (hr : r.Lt n) (vm : V mint.id = maskOf b) :
-    SemBWP mem sponge (ContractCallOk (stepContractsAt H Q budget) mem) V g true n es (mintedM mint rsib a e r) (fun _ n' _ => n ≤ n' ∧
-      (b = true → V a.id = (e.v V).a ∧ ∃ r', Put H Q (slotOf (e.v V)) (e.v V) (e.v V) (r.v V) r')) := by
+theorem mintedM_bwp (hs : IsComp H Q sponge) {mint : W .mask} {rsib a zero : W .u64} {e r : DW} {b : Bool} (hm : mint.id < n) (hi : rsib.id < n) (ha : a.id < n)
+    (h0 : zero.id < n) (he : e.Lt n) (hr : r.Lt n) (vm : V mint.id = maskOf b) (v0 : V zero.id = 0#64) :
+    SemBWP mem sponge (ContractCallOk (stepContractsAt H Q budget) mem) V g true n es (mintedM mint rsib a zero e r) (fun _ n' _ => n ≤ n' ∧
+      (b = true → V a.id = (e.v V).a ∧ IsIn H Q (idKey (e.v V).a) (e.v V) (r.v V))) := by
   have ka := he.a
   unfold mintedM
   refine bwp_withGuard_tail (by wlt) fun g₁ _ _ _ _ => ?_
   refine (SemBWP.of_semWP (wp_requireEqW (by wlt) (by wlt))).step ?_
   intro _ _ _ _ ⟨_, _, e1⟩
-  refine (memberM_bwp (by wlt) (by dlt) (by dlt)).weaken ?_
+  refine (memberM_bwp hs (by wlt) (by dlt) (by dlt) (by dlt)).weaken ?_
   intro _ _ _ _ ⟨_, e2⟩
   rw [vm, maskOf_getLsbD_zero] at e1 e2
-  exact ⟨by omega, fun t => ⟨e1 (by simpa using t), e2 (by simpa using t)⟩⟩
+  refine ⟨by omega, fun t => ⟨e1 (by simpa using t), ?_⟩⟩
+  have := e2 (by simpa using t)
+  rwa [show DW.v V ⟨zero, e.a, zero, zero⟩ = idKey (e.v V).a by simp only [DW.v, v0]; rfl] at this
 
 /-- What `takeM` checks and makes of an entry for `k`. -/
 theorem takeM_bwp (hs : IsComp H Q sponge) {c : CW} {k data : DW} {a kind zero one : W .u64} (hc : c.Lt n) (hk : k.Lt n) (hd : data.Lt n)
@@ -187,7 +189,7 @@ theorem creditM_bwp (hs : IsComp H Q sponge) {c : CW} {p zero one : W .u64} (hc 
   bfrag chainM_bwp hs _ (by dlt) (by dall) with r₀ h26
   bfrag muxD_bwp (by wlt) (by dlt) (by dlt) with old h27
   bfrag chainM_bwp hs _ (by dlt) (by dall) with new h28
-  bfrag putM_bwp (by wlt) (by dlt) (by dlt) (by dlt) (by dlt) with acc h29
+  bfrag putM_bwp hs (by wlt) (by dlt) (by dlt) (by dlt) (by dlt) with acc h29
   bstep vault h30
   refine SemBWP.step (amountM_bwp (by wlt)) ?_
   intro _ _ _ _ ⟨_, h31⟩

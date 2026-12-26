@@ -297,7 +297,7 @@ def pairM (tb : W .u64) (t : Nat) (x y : DW) : SemM Unit := do
   let v ← readD q
   sameD v y
 
-/-- `29 + i`: a leg under the key that is program `i`. At `p`: the transaction, the account, the commitment after, `(lamports, asset)`, `(amount, the asset of the
+/-- `31 + i`: a leg under the key that is program `i`. At `p`: the transaction, the account, the commitment after, `(lamports, asset)`, `(amount, the asset of the
 key's second port)`, the commitment before, the key, `(count, slot)`, `(the table of the tapes, the hints)`. Tape `0` is the key's, `1` the commitment before, the
 commitment after and the leg's digest, `2` and `3` what comes in and goes out at the two ports, `4` is empty, and `5` is the message. -/
 def progProg (i : Nat) (pr : Prog) : SemM (W .u64) := do
@@ -370,11 +370,11 @@ def progSrcs : List SemSrc := programs.zipIdx.map fun x => progSrc x.2 x.1
 
 /-- The step book's regions but its entry. -/
 def stepSrcs : List SemSrc := [climbSrc, sigSrc, haltSrc, tickSrc, depositSrc, beginSrc, writeSrc, legSrc, exitSrc, finishSrc, upgradeSrc,
-    creditSrc, refundSrc, createSrc, registerSrc, callSrc, bounceSrc, arriveSrc, tokensSrc]
+    creditSrc, arriveSrc, createSrc, registerSrc, callSrc, bounceSrc, tokensSrc, treeSrc, nestSrc, loneSrc]
 
 /-- **The closed step book.** -/
 def closedStepBook : SemBook where
-  name := "solana_squared_closed_step_v2"
+  name := "solana_squared_closed_step_v3"
   hashKind := .turboShake12
   rootMode := .arenaHashPtr
   srcs := closeSrc :: (stepSrcs ++ [openSrc, endSrc, sentSrc, paidSrc, consentSrc, floorSrc, legClaimSrc, agreedSrc, memberSrc] ++ progSrcs)

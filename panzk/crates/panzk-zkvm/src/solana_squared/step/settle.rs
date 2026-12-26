@@ -15,7 +15,9 @@ use super::super::evidence::{Exit, StepChain, World};
 use super::super::operator::{Certificate, Step};
 use super::super::{Account, Deposit, Digest};
 use super::claims::ClaimBundle;
-use super::{Batch, BatchZk, DEPTH, FUEL, Ledger, Root, ZERO, chain, h, narrow, place, record, step_book, wide};
+use dsig_solana_wire::places::{TREES, found, place};
+
+use super::{Batch, BatchZk, DEPTH, FUEL, Ledger, Root, ZERO, chain, narrow, record, step_book, wide};
 
 impl Batch {
     /// The batch's data: the advice its run reads.
@@ -105,7 +107,8 @@ impl Settled {
 /// One account under a ledger's root.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Opening {
-    siblings: Vec<Root>,
+    /// Of each tree that the key is in, the last first ([`dsig_solana_wire::places::found`]).
+    siblings: Vec<Vec<Root>>,
     done: Root,
     registry: Root,
     fees: u64,
@@ -119,7 +122,7 @@ impl Ledger {
     /// What shows the account at `k`.
     pub fn open(&self, k: &Root) -> Opening {
         Opening {
-            siblings: self.acc.siblings(place(k)),
+            siblings: self.acc.way(k).trees.into_iter().rev().collect(),
             done: self.done.root(),
             registry: self.registry.root(),
             fees: self.fees,
@@ -132,17 +135,16 @@ impl Ledger {
 }
 
 impl Opening {
-    /// Of [`Self::to_bytes`].
+    /// Of [`Self::to_bytes`], for an account that shares no digit of its place.
     pub const BYTES: usize = 4 + 32 * (DEPTH + 2) + 40;
 
     /// The root of the ledger that has the account `a` at `k`; `None` when no ledger does.
     pub fn root(&self, k: &Root, a: &Account) -> Option<Root> {
-        if self.siblings.len() != DEPTH {
+        if !(1..=TREES).contains(&self.siblings.len()) || self.siblings.iter().any(|t| t.len() != DEPTH) {
             return None;
         }
-        let at = place(k);
-        let up = |x: Root, (l, s): (usize, &Root)| if at >> l & 1 == 1 { h(*s, x) } else { h(x, *s) };
-        let acc = self.siblings.iter().enumerate().fold(chain(&record(k, a)?), up);
+        let mut next = self.siblings.iter().flatten().copied();
+        let acc = found(&place(k), chain(&record(k, a)?), self.siblings.len(), || next.next().ok_or(())).ok()?;
         let first = chain(&[acc, self.done, [self.fees, self.inbox, 0, 0]]);
         Some(chain(&[first, self.registry, [self.vault, self.slot, self.bond_pool, 0]])).filter(|r| *r != ZERO)
     }
@@ -153,14 +155,14 @@ impl Opening {
     }
 
     pub fn byte_len(&self) -> usize {
-        4 + 32 * (self.siblings.len() + 2) + 40
+        4 + 32 * (DEPTH * self.siblings.len() + 2) + 40
     }
 
-    /// Canonical wire encoding of an account opening ([`Self::BYTES`] bytes).
+    /// Canonical wire encoding of an account opening ([`Self::byte_len`] bytes).
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.byte_len());
         out.extend((self.siblings.len() as u32).to_le_bytes());
-        for s in &self.siblings {
+        for s in self.siblings.iter().flatten() {
             out.extend(s.iter().flat_map(|w| w.to_le_bytes()));
         }
         for r in [&self.done, &self.registry] {
@@ -188,10 +190,10 @@ impl Opening {
             Some([take_u64(b)?, take_u64(b)?, take_u64(b)?, take_u64(b)?])
         }
         let n = take_u32(&mut b)? as usize;
-        if n != DEPTH {
+        if !(1..=TREES).contains(&n) {
             return None;
         }
-        let siblings = (0..n).map(|_| take_root(&mut b)).collect::<Option<Vec<_>>>()?;
+        let siblings = (0..n).map(|_| (0..DEPTH).map(|_| take_root(&mut b)).collect::<Option<Vec<_>>>()).collect::<Option<Vec<_>>>()?;
         let done = take_root(&mut b)?;
         let registry = take_root(&mut b)?;
         let (fees, inbox, vault, slot, bond_pool) =

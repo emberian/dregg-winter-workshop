@@ -271,20 +271,20 @@ def reclaim : Stm :=
     otherKey 595 key vault, must 599 (ne (at_ xLander) vault), must 596 (ne (w8 r (aData + dKind)) (lit kAccount)), must 597 (le (field vault vTaken) (field vault vDeposited)),
     put xAmount (w8 r (aData + dAmount)), draw vReclaimed (at_ xAmount) (field vault vDeposited - field vault vTaken), credit 598 key (at_ xAmount), close r (at_ xLander)]
 
-/-- The opening that `escape` reads, after the byte that says how the account asks. -/
-def openingLen := 96 + 192 + 1024
+/-- The least that an opening has, after the byte that says how the account asks: where others share the first digits of its place there is one more tree of 1,024 bytes for each of those (`Crossing.rise`). -/
+def openingLen := 96 + 192 + 8 + 1024
 
 /-- All the lamports of an account of the last settled state, once. A Solana account of the ledger is paid at its own address, which asks for nothing. Data: 0, and the opening of its
-record. Accounts: payer (signer), vault, the record of the places paid, whom it is, System program. -/
+record. Accounts: payer (signer), vault, the record that it was paid, whom it is, System program. -/
 def escape : Stm := .all [
-  must 600 (eq (at_ countAt) 5), must 601 (eq ixl (lit (2 + openingLen))) ++ apart 613 [(0, 1), (0, 2), (1, 2), (0, 4), (1, 4), (2, 4), (3, 4)], must 602 (eq (w1 ixd 1) 0), isSystem 603 (acct 4),
+  must 600 (eq (at_ countAt) 5), must 601 (le (lit (2 + openingLen)) ixl) ++ apart 613 [(0, 1), (0, 2), (1, 2), (0, 4), (1, 4), (2, 4), (3, 4)], must 602 (eq (w1 ixd 1) 0), isSystem 603 (acct 4),
   put xLander (acct 0), put xVault (acct 1), put xRecord (acct 2), put xKey (acct 3), otherKey 604 key vault, otherKey 605 key (at_ xRecord), isFrozen vault,
   copy 32 (lit zState) vault 0 (aData + vState), allZero 606 18 vault (aData + vState + 32), put zInbox (field vault vInbox),
-  put xAt (ixd + 2), put xLeft (lit openingLen), .call fAccount,
+  put xAt (ixd + 2), put xLeft (ixl - 2), .call fAccount, must 601 (eq (at_ xLeft) 0),
   must 607 (ne (w8 rec_ 64) 0), must 607 (le (w8 rec_ 64) 3), must 608 (ne (w8 rec_ 72) 0), must 608 (lt (w8 rec_ 72) (.lit limit)),
   -- An account that is away has its address in the bridge's hands: it is landed with its data.
   differ 609 32 key pid aOwner 0, same 610 32 key rec_ aKey 0,
-  put zPlaceOut (w4 rec_), put xAmount (w8 rec_ 72), leavePlace,
+  put xAmount (w8 rec_ 72), leavePlace (key + lit aKey),
   must 611 (le (field vault vExited) (field vault vTaken)), draw vEscaped (at_ xAmount) (field vault vTaken - field vault vExited), credit 612 key (at_ xAmount)]
 
 end SolanaLift.Vault.Life

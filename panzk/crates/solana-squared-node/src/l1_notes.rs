@@ -18,10 +18,10 @@ pub struct NoteOut<'a> {
     pub leaving: &'a Leaving,
     /// The verifier's program, which the account's key names.
     pub verifier: Address,
-    /// The account's key ([`panzk_zkvm::solana_squared::shielded_amm::Shielded::key_shown`]), its record in the settled state, and its place there.
+    /// The account's key ([`panzk_zkvm::solana_squared::shielded_amm::Shielded::key_shown`]), its record in the settled state, and its address.
     pub key: &'a [u8],
     pub record: &'a [u8],
-    pub place: u32,
+    pub account: &'a Address,
     /// That neither nullifier is among the spent ones.
     pub unspent: &'a [Vec<u8>],
 }
@@ -39,8 +39,7 @@ impl<R: L1Rpc> VaultClient<R> {
     pub fn pay_note(&self, m: &NetworkManifest, n: &NoteOut<'_>) -> Result<u64, String> {
         let (payer, x) = (self.payer()?, n.leaving);
         let mut units = 0;
-        let place = n.place.to_le_bytes();
-        let marks = x.nullifiers.map(|nf| self.pda(&[note_out::MARK_SEED, &self.vault_address, &place, &nf]));
+        let marks = x.nullifiers.map(|nf| self.pda(&[note_out::MARK_SEED, &self.vault_address, n.account, &nf]));
         if self.rpc.heads(&marks, 0)?.iter().any(Option::is_some) {
             return Err("this note has left the vault already".into());
         }
@@ -64,7 +63,7 @@ impl<R: L1Rpc> VaultClient<R> {
             units += read.map_err(|e| format!("the vault does not take part {i} of the settled state of the notes: {e}"))?;
         }
         let accounts = vec![
-            signer(payer), rw(self.vault()), ro(run), rw(self.pda(&[vault::WENT_SEED, &self.vault_address, &place])), rw(Pubkey::new_from_array(x.to)), rw(marks[0]), rw(marks[1]), ro(SYSTEM),
+            signer(payer), rw(self.vault()), ro(run), rw(self.pda(&[vault::WENT_SEED, &self.vault_address, n.account])), rw(Pubkey::new_from_array(x.to)), rw(marks[0]), rw(marks[1]), ro(SYSTEM),
             ro(Pubkey::new_from_array(n.verifier)), rw(stage),
         ];
         units += self.send(&[self.ix(accounts, vec![note_out::OUT])], &[payer], CALL_UNITS).map_err(|e| format!("the vault does not pay this note: {e}"))?;

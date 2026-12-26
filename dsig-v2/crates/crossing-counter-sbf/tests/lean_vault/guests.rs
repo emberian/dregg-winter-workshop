@@ -310,11 +310,11 @@ fn a_program_moves_bytes() {
 #[test]
 fn a_message_stops() {
     use dsig_solana_wire::claim_run::stuck::STOPS;
+    use dsig_solana_wire::places::{climb, digit, place};
     let me = payer().pubkey().to_bytes();
     let (sent, siblings) = (9_000_000u64, (0..32u64).map(|l| [l + 3; 4]).collect::<Vec<Dg>>());
     // Nobody has an account at the payer's place.
-    let climb = |place: u64, siblings: &[Dg]| siblings.iter().enumerate().fold(ZERO, |x, (l, s)| if place >> l & 1 == 1 { compress(s, &x) } else { compress(&x, s) });
-    let accounts = climb(dg(&me)[0], &siblings);
+    let accounts = climb::<()>(digit(&place(&dg(&me)), 0), ZERO, |l| Ok(siblings[l])).unwrap();
     let [done, registry]: [Dg; 2] = [[5, 6, 7, 8], [9, 10, 11, 12]];
     let counters = [100u64, 200, 3, 42, 5];
     let root = chain_from(ZERO, &[chain_from(ZERO, &[accounts, done, [counters[1], counters[2], 0, 0]]), registry, [counters[0], counters[3], counters[4], 0]]);
@@ -343,7 +343,7 @@ fn a_message_stops() {
         let was = l.b.get(&CLAIMS);
         l.b.send(&[], mine(&l.b), [&[v::CLAIMS_GO][..], &1_300_000u32.to_le_bytes()].concat(), &[]).unwrap();
         assert!(l.b.get(&CLAIMS) == was, "it was carried out on accounts that nobody opened");
-        let path = |s: &[Dg]| [&[v::CLAIMS_OPENED][..], &bytes(&s.concat())].concat();
+        let path = |s: &[Dg]| [&[v::CLAIMS_OPENED, 0][..], &1u64.to_le_bytes(), &bytes(&s.concat())].concat();
         let mut other = siblings.clone();
         other[17][2] ^= 1;
         assert!(l.b.send(&[], mine(&l.b), path(&other), &[]).is_err());
@@ -353,5 +353,49 @@ fn a_message_stops() {
         let after = dg(&l.b.get(&CLAIMS).data[13 * 8..13 * 8 + 32]);
         let claim = chain_from(ZERO, &[root, dg(&me), salt, [11, sent, 1, 0]]);
         assert_eq!(after, if stuck { compress(&before, &claim) } else { before });
+    }
+}
+
+/// Both kinds of occupied leaf use the whole address. A completed transaction is a set
+/// element, whereas an account commits to six blocks. The deepest siblings come first.
+#[test]
+fn a_stuck_entry_opens_both_trees() {
+    use dsig_solana_wire::claim_run::stuck::{BLOCKED, DONE, TAKEN};
+    use dsig_solana_wire::places::{element, found, place};
+    let mut l = ledger(3, 0, &[ix(0xb7, 0, 0, 0, 0), ix(0x95, 0, 0, 0, 0)], b"");
+    let me = payer().pubkey().to_bytes();
+    let m = message(&l.chain, 1, 2, &[me, run::BRIDGE, l.program], &[(2, vec![0], vec![1, 2, 3])]);
+    l.b.send(&[], mine(&l.b), [&[v::CLAIMS_WRITE][..], &[0; 4], &m].concat(), &[]).unwrap();
+    let salt = v::message_salt(&m);
+    // No exits, and the payer is the only writable account.
+    let tx = compress(&compress(&ZERO, &compress(&salt, &ZERO)), &dg(&me));
+    let rec = [dg(&me), [7; 4], [5, 0, 0, 0], ZERO, [8; 4], ZERO];
+    let siblings: Vec<Dg> = (0..64).map(|i| [i + 1; 4]).collect();
+    let root = |key: Dg, leaf| {
+        let mut it = siblings.iter();
+        found::<()>(&place(&key), leaf, 2, || Ok(*it.next().unwrap())).unwrap()
+    };
+    let state = bytes(&[root(dg(&me), chain_from(ZERO, &rec)), root(tx, element(&tx)), ZERO].concat());
+    let len = (m.len() as u16).to_le_bytes();
+    for why in [TAKEN, BLOCKED, DONE] {
+        let mut d = [&[v::CLAIMS_STUCK][..], &state, &bytes(&[100, 200, 3, 42, 5]), &me, &9u64.to_le_bytes(), &bytes(&salt), &[why]].concat();
+        if why != TAKEN {
+            d.extend(len);
+        }
+        if why == BLOCKED {
+            d.push(0);
+        }
+        if why != DONE {
+            d.extend(bytes(&rec.concat()));
+        }
+        let count = d.len();
+        d.extend(2u64.to_le_bytes());
+        d.extend(bytes(&siblings.concat()));
+        for at in [count, count + 8, count + 8 + 1024] {
+            let mut bad = d.clone();
+            bad[at] ^= 1;
+            assert!(l.b.send(&[], mine(&l.b), bad, &[]).is_err());
+        }
+        l.b.send(&[], mine(&l.b), d, &[]).unwrap();
     }
 }

@@ -87,8 +87,8 @@ charges each fee and leaves out the orders that do not pay. `opened_batch_is_a_k
 
 1. **L1 reads three kinds of key.** An account under any other key in a vault that L1 checks holds what nobody can move. A proof on L1 of the claims
    themselves would let every kind settle and leave. Until then do not deposit to one there.
-2. **An account's place is the low 32 bits of its key.** Whoever takes the place of an address first keeps an account from being made there, at no cost. A
-   deposit to it is paid back.
+2. Taking the low 32 bits of an account key once let a deposit to a different address block account creation. The 2026-12-26 change hashes the whole key and follows
+   shared digits through nested trees (`Places`, `Liveness.no_address_squatting`). Frozen-vault withdrawal records also use the whole key. Existing deployments need a new network to adopt this format.
 3. **Published data rests on the quorum.** L1 checks what a batch did and not that its data can be had. Without the data nobody has the siblings an escape
    needs.
 4. A treasury's numbers were unary in the kernel's statement, so L1 took none over 65,536. Closed on 2026-12-23: they are written by their bits (`VaultFloor.num`), and

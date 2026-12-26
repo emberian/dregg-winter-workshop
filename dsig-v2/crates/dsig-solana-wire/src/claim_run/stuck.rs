@@ -13,7 +13,9 @@
 
 use super::*;
 use crate::bridge_vault::message_salt;
-use crate::ledger_run::{DEPTH, EMPTY_DATA};
+use crate::ledger_run::EMPTY_DATA;
+use crate::places::element;
+use crate::wind_out::under;
 
 // Why a call does not run.
 /// It has no message: a sealed entry that opened to none ([`crate::sealed`]).
@@ -67,15 +69,6 @@ impl Refused {
     }
 }
 
-/// The root over the siblings read next of the leaf `v` at `place`.
-fn climb(place: u32, mut v: Dg, r: &mut Reader<'_>) -> Res<Dg> {
-    for l in 0..DEPTH {
-        let s = r.dg()?;
-        v = if place >> l & 1 == 1 { compress(&s, &v) } else { compress(&v, &s) };
-    }
-    Ok(v)
-}
-
 fn record_of(r: &mut Reader<'_>) -> Res<[Dg; 6]> {
     let b = r.take(6 * 32)?;
     Ok(core::array::from_fn(|i| dg(&b[32 * i..])))
@@ -84,9 +77,9 @@ fn record_of(r: &mut Reader<'_>) -> Res<[Dg; 6]> {
 /// Say that a call does not run, or begin to show it. Data: the state's roots of accounts, of done transactions and of the registry; its vault, fees, inbox, slot
 /// and bond pool; whom the call is for, its lamports, its message's salt; why ([`NO_MESSAGE`] and on), and by that:
 /// * [`NOT_OURS`]: the message's bytes (`u16`), which are written at the front of the memory, as for all below;
-/// * [`BLOCKED`]: the same, the account's place in the message (one byte), the record at its place in the tree, the siblings;
-/// * [`DONE`]: the same, the siblings of its transaction among the done ones;
-/// * [`TAKEN`]: no message; the record at the account's place, the siblings;
+/// * [`BLOCKED`]: the same, the account's place in the message (one byte), its record, a key's, and what shows it;
+/// * [`DONE`]: the same, what shows its transaction among the done ones;
+/// * [`TAKEN`]: no message; the record at the address, and what shows it;
 /// * [`STOPS`]: the data of [`begin`], with no legs. The accounts are opened next ([`opened`]), and then [`Tx::go`] carries it out.
 pub fn stuck(h: &mut Head, m: &mut [u8], data: &[u8]) -> Res {
     h.idle()?;
@@ -101,7 +94,7 @@ pub fn stuck(h: &mut Head, m: &mut [u8], data: &[u8]) -> Res {
     if why == TAKEN {
         let rec = record_of(&mut r)?;
         let room = rec[0] == to && rec[1] == EMPTY_DATA && matches!(rec[2], [1, l, 0, 0] if l.checked_add(lamports).is_some_and(|l| l < LIMIT));
-        if room || climb(to[0] as u32, chain(&rec), &mut r)? != acc || !r.0.is_empty() {
+        if room || rec[0] != to || under(&to, chain(&rec), &mut r)? != acc || !r.0.is_empty() {
             return Err(Refused::Runs);
         }
         h.holds(&call.blocks());
@@ -149,8 +142,8 @@ pub fn stuck(h: &mut Head, m: &mut [u8], data: &[u8]) -> Res {
             let i = r.u8()? as usize;
             let key = dg(msg.key(i)?);
             let rec = record_of(&mut r)?;
-            let own = rec[0] == key && matches!(rec[2][0], 1..=3);
-            if own || !written(h, &programs, i, &key) || climb(key[0] as u32, chain(&rec), &mut r)? != acc {
+            let own = rec[0] != key || matches!(rec[2][0], 1..=3);
+            if own || !written(h, &programs, i, &key) || under(&key, chain(&rec), &mut r)? != acc {
                 return Err(Refused::Account);
             }
         }
@@ -167,7 +160,7 @@ pub fn stuck(h: &mut Head, m: &mut [u8], data: &[u8]) -> Res {
                     tx = compress(&tx, &k);
                 }
             }
-            if climb(tx[0] as u32, tx, &mut r)? != done {
+            if under(&tx, element(&tx), &mut r)? != done {
                 return Err(Refused::Account);
             }
         }
@@ -180,7 +173,8 @@ pub fn stuck(h: &mut Head, m: &mut [u8], data: &[u8]) -> Res {
     Ok(())
 }
 
-/// Open the next account of the message under the state's root: that it is as it was written into the memory, or that nothing is there. Data: the siblings of its place.
+/// Open the next account of the message under the state's root: that it is as it was written into the memory, or that nothing is there. Data: for the last, whether another address has the leaf over
+/// it alone (one byte), and that one's record; then what shows the account's place ([`crate::wind_out`]).
 /// After the last one the call's lamports go to the account that pays for the message.
 pub fn opened(h: &mut Head, m: &[u8], data: &[u8]) -> Res {
     if h.magic != MAGIC || h.phase != OPENS {
@@ -192,7 +186,17 @@ pub fn opened(h: &mut Head, m: &[u8], data: &[u8]) -> Res {
     let key = dg(Message::read(b)?.key(i.index as usize)?);
     let v = if i.there == 1 { leaf(m, &key, &i)? } else { ZERO };
     let mut r = Reader(data);
-    if climb(key[0] as u32, v, &mut r)? != h.stuck.acc || !r.0.is_empty() {
+    // Where nothing is, a record of another address may be alone.
+    let v = if v == ZERO && r.u8()? == 1 {
+        let rec = record_of(&mut r)?;
+        if rec[0] == key {
+            return Err(Refused::Account);
+        }
+        chain(&rec)
+    } else {
+        v
+    };
+    if under(&key, v, &mut r)? != h.stuck.acc || !r.0.is_empty() {
         return Err(Refused::Account);
     }
     h.at += 1;

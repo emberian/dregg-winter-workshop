@@ -23,12 +23,12 @@ def vaultTag_ : UInt64 := Kit.word "SSQVAULT"
 def ByClaims (g : GuestMem) : Prop := ∃ x ∈ Shown.handled, wd g tagAt = some (.ofNat x.1)
 
 section
-variable (S : Runtime) (T : Acc → Prop) (I V k : Dg)
+variable (S : Runtime) (Q : Asked) (T : Acc → Prop) (I V k : Dg)
 
 /-- A record with the name `u` at the address `k` is the vault `V`, or one of its records at the address of a number. -/
 structure AtName (u : UInt64) : Prop where
   vault : u = vaultTag_ → k = V
-  record : ∀ t : Kind, u = Kit.word t.tag → ∃ n, At S I V t n k
+  record : ∀ t : Kind, u = Kit.word t.tag → ∃ n, At S Q I V t n k
   /-- And it is not that of an account of claims. -/
   plain : u ≠ Settle.claimsTag
 
@@ -39,9 +39,9 @@ def NoLess (x y : Acc) : Prop := ∃ m n, x.hw aLamports = some m ∧ y.hw aLamp
 /-- What became of the account `x` with the address `k`; `T`: it was told some exits. -/
 inductive Did (x y : Acc) : Prop where
   | left (like : x.Like y) (more : x.len ≠ 0 → NoLess x y)
-  | kept (u : UInt64) (own : x.own I) (tag : x.w 0 = some u) (here : AtName S I V k u) (told : u = Settle.checkTag → T x → y.own I → T y)
+  | kept (u : UInt64) (own : x.own I) (tag : x.w 0 = some u) (here : AtName S Q I V k u) (told : u = Settle.checkTag → T x → y.own I → T y)
       (after : u ≠ vaultTag_ ∧ y.nobodys ∨ y.own I ∧ y.w 0 = some u ∧ (u = vaultTag_ → y.len = x.len) ∧ ∀ t : Kind, u = Kit.word t.tag → NoLess x y)
-  | made (u : UInt64) (no : x.nobodys) (own : y.own I) (tag : y.w 0 = some u) (here : AtName S I V k u) (other : u ≠ Settle.checkTag) (paid : ∀ t : Kind, u = Kit.word t.tag → Priced S → Funded y)
+  | made (u : UInt64) (no : x.nobodys) (own : y.own I) (tag : y.w 0 = some u) (here : AtName S Q I V k u) (other : u ≠ Settle.checkTag) (paid : ∀ t : Kind, u = Kit.word t.tag → Priced S → Funded y)
   | given (signed : ∃ s, x.g.load .b1 (.ofNat (x.a + aSigner)) = some s ∧ s ≠ 0) (none_ : y.len = 0)
   | back (own : x.own I) (none_ : x.len = 0) (after : y.nobodys ∨ y.len = 0)
   | check (own : x.own I) (zero : x.w 0 = some 0) (own' : y.own I) (tag : y.w 0 = some Settle.checkTag) (told : T y)
@@ -53,20 +53,20 @@ end
 structure Setting (S : Runtime) (Q : Asked) (g g' : GuestMem) (c : Nat) (A : Nat → Nat) (D l v : Nat) : Prop where
   whole : Whole g D l
   keys : ∀ i j, i < c → j < c → keyOf_ g A i = keyOf_ g A j → A i = A j
-  addresses : Addresses S (progOf g D l) (keyOf_ g A v)
+  addresses : Addresses S Q (progOf g D l) (keyOf_ g A v)
   /-- An account made at one of the vault's addresses has the name that the address is of: no other name and seeds have that address. -/
-  made : ∀ i, i < c → (Acc.mk g (A i)).nobodys → (Acc.mk g' (A i)).own (progOf g D l) → ∀ {t : Kind} {n : Nat}, At S (progOf g D l) (keyOf_ g A v) t n (keyOf_ g A i) → (Acc.mk g' (A i)).w 0 = some (Kit.word t.tag)
+  made : ∀ i, i < c → (Acc.mk g (A i)).nobodys → (Acc.mk g' (A i)).own (progOf g D l) → ∀ {t : Kind} {n : Nat}, At S Q (progOf g D l) (keyOf_ g A v) t n (keyOf_ g A i) → (Acc.mk g' (A i)).w 0 = some (Kit.word t.tag)
   /-- The ledger's hash was asked of whatever the input can open: the blocks of an opening at any place of it, of a state that took in as many entries as a word of the input says. -/
-  asked : ∀ o p y, input ≤ o → o < 2 ^ 41 → input ≤ p → wd g p = some y → ∀ b ∈ openBlocks g o (slotOf (blockAt g o 0)) y.toNat, Q b.1 b.2
+  asked : ∀ o p y, input ≤ o → o < 2 ^ 41 → input ≤ p → wd g p = some y → ∀ b ∈ openBlocks g o y.toNat, Q b.1 b.2
   /-- Nobody signs for the address of a record: only the program could, and it calls nobody that comes back to it. -/
-  signs : ∀ i, i < c → ∀ s, g.load .b1 (.ofNat (A i + aSigner)) = some s → s ≠ 0 → ∀ {t : Kind} {n : Nat}, ¬ At S (progOf g D l) (keyOf_ g A v) t n (keyOf_ g A i)
+  signs : ∀ i, i < c → ∀ s, g.load .b1 (.ofNat (A i + aSigner)) = some s → s ≠ 0 → ∀ {t : Kind} {n : Nat}, ¬ At S Q (progOf g D l) (keyOf_ g A v) t n (keyOf_ g A i)
 
 section
 variable {S : Runtime} {T : Acc → Prop} {K : List UInt8 → Nat → UInt64} {Q : Asked} {g0 g g' : GuestMem} {c D l v : Nat} {A L : Nat → Nat} {who : Nat → Nat} {ε : Env} {U : List Nat}
 
 /-- **What a run did to every account of its transaction**, by the vault that is account `v`. -/
-def Foot (S : Runtime) (T : Acc → Prop) (g g' : GuestMem) (c : Nat) (A : Nat → Nat) (D l v : Nat) : Prop :=
-  ∀ i, i < c → Did S T (progOf g D l) (keyOf_ g A v) (keyOf_ g A i) ⟨g, A i⟩ ⟨g', A i⟩
+def Foot (S : Runtime) (Q : Asked) (T : Acc → Prop) (g g' : GuestMem) (c : Nat) (A : Nat → Nat) (D l v : Nat) : Prop :=
+  ∀ i, i < c → Did S Q T (progOf g D l) (keyOf_ g A v) (keyOf_ g A i) ⟨g, A i⟩ ⟨g', A i⟩
 
 /-! ## The names -/
 
@@ -101,11 +101,11 @@ theorem strange_apart (u : UInt64) (h : u ∈ strangeNames) : u ≠ vaultTag_ �
   simpa only [Bool.and_eq_true, bne_iff_ne] using this
 
 /-- The name of a kind of record, and where that is. -/
-theorem AtName.kind {I V k : Dg} {t : Kind} {n : Nat} (h : At S I V t n k) : AtName S I V k (Kit.word t.tag) :=
+theorem AtName.kind {I V k : Dg} {t : Kind} {n : Nat} (h : At S Q I V t n k) : AtName S Q I V k (Kit.word t.tag) :=
   ⟨fun e => absurd e (names_apart t _ (by simp [otherNames])), fun u e => by obtain rfl := tags_apart t u e; exact ⟨n, h⟩, claims_kind t⟩
-theorem AtName.other {I V k : Dg} {u : UInt64} (h : u ∈ 0 :: otherNames ++ strangeNames) (ne : u ≠ vaultTag_) : AtName S I V k u :=
+theorem AtName.other {I V k : Dg} {u : UInt64} (h : u ∈ 0 :: otherNames ++ strangeNames) (ne : u ≠ vaultTag_) : AtName S Q I V k u :=
   ⟨fun e => absurd e ne, fun t e => absurd e.symm (names_apart t u h), claims_other h⟩
-theorem AtName.vault_ {I V : Dg} : AtName S I V V vaultTag_ := ⟨fun _ => rfl, fun t e => absurd e.symm (names_apart t _ (by simp [otherNames])), claims_apart.1.symm⟩
+theorem AtName.vault_ {I V : Dg} : AtName S Q I V V vaultTag_ := ⟨fun _ => rfl, fun t e => absurd e.symm (names_apart t _ (by simp [otherNames])), claims_apart.1.symm⟩
 
 /-! ## Lamports that are no fewer -/
 
@@ -357,7 +357,7 @@ theorem beside_lam (B : Began g0 g c A L D l) {o : Trail} (H : Holds ε U o.at_.
 /-- **What a run did to all the accounts of its transaction**, by the last state it came to. Of those that `spec` names, `h` says what was done. -/
 theorem foot_after (B : Began g0 g c A L D l) (W : Whole g D l) {Ks : List Nat} (lt : ∀ i ∈ Ks, i < c) (q : SameOf Ks A who) {o : Trail} (H : Holds ε (regionsOf Ks who) o.at_.sym g') (e0 : ε.g0 = g)
     (eb : ε.base = baseOf A D l) (ex : ε.ext = extOf L) (evs : ∀ e ∈ o.evs, e.holds S ε (regionsOf Ks who)) {v : Nat} (hv : v ∈ Ks) {spec : Nat → Trail → Bool} (t : tidy (who v + 1) Ks who spec o = true)
-    (h : ∀ j ∈ Ks, who j = j → spec (j + 1) o = true → Did S T (progOf g D l) (keyOf_ g A v) (keyOf_ g A j) ⟨g, A j⟩ ⟨g', A j⟩) : Foot S T g g' c A D l v := fun i hi => by
+    (h : ∀ j ∈ Ks, who j = j → spec (j + 1) o = true → Did S Q T (progOf g D l) (keyOf_ g A v) (keyOf_ g A j) ⟨g, A j⟩ ⟨g', A j⟩) : Foot S Q T g g' c A D l v := fun i hi => by
   have few := B.walked.few
   simp only [tidy, Bool.and_eq_true] at t
   have hP : rProg ∈ regionsOf Ks who := mem_regionsOf.2 (.inr (.inr (.inl rfl)))
@@ -371,7 +371,7 @@ theorem foot_after (B : Began g0 g c A L D l) (W : Whole g D l) {Ks : List Nat} 
       · rw [Bool.or_eq_true]; exact .inr h
     · simp [wj]
   -- One of `Ks`, by its first number.
-  have one : ∀ j ∈ Ks, who j = j → Did S T (progOf g D l) (keyOf_ g A v) (keyOf_ g A j) ⟨g, A j⟩ ⟨g', A j⟩ := fun j hj wj => by
+  have one : ∀ j ∈ Ks, who j = j → Did S Q T (progOf g D l) (keyOf_ g A v) (keyOf_ g A j) ⟨g, A j⟩ ⟨g', A j⟩ := fun j hj wj => by
     have p := placeIn (who := who) B e0 eb (lt j hj) hj wj
     rcases tt j hj wj with s | s
     · simp only [plain, Bool.and_eq_true] at s

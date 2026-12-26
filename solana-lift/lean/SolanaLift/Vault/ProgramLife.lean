@@ -17,7 +17,7 @@ open Trjitt Trjitt.Sbpf SolanaLift.Asm Kit PanZk.Zkvm.SolanaSquared.Book Crossin
 set_option autoImplicit false
 
 section
-variable {S : Runtime} {Tx : Acc → Prop} {K : List UInt8 → Nat → UInt64} {g0 g g' : GuestMem} {c D l : Nat} {A L : Nat → Nat} {who : Nat → Nat} {ε : Env} {U : List Nat}
+variable {S : Runtime} {Tx : Acc → Prop} {K : List UInt8 → Nat → UInt64} {Q : Asked} {g0 g g' : GuestMem} {c D l : Nat} {A L : Nat → Nat} {who : Nat → Nat} {ε : Env} {U : List Nat}
 
 /-! ## A piece of the text, in one shape -/
 
@@ -90,8 +90,8 @@ theorem touched (B : Began g0 g c A L D l) (W : Whole g D l) {Ks : List Nat} (lt
   · exact .inr s
 
 /-- What a run without a vault did: `Did` of each account, whatever vault is asked of and whatever addresses its records have. So the names that it kept or made are those of no vault's record. -/
-def FootAny (T : Acc → Prop) (g g' : GuestMem) (c : Nat) (A : Nat → Nat) (D l : Nat) : Prop :=
-  ∀ (S : Runtime) V i, i < c → Did S T (progOf g D l) V (keyOf_ g A i) ⟨g, A i⟩ ⟨g', A i⟩
+def FootAny (Q : Asked) (T : Acc → Prop) (g g' : GuestMem) (c : Nat) (A : Nat → Nat) (D l : Nat) : Prop :=
+  ∀ (S : Runtime) V i, i < c → Did S Q T (progOf g D l) V (keyOf_ g A i) ⟨g, A i⟩ ⟨g', A i⟩
 
 /-- What is asked of its states. -/
 def loose (Ks : List Nat) (who : Nat → Nat) (spec : Nat → Trail → Bool) (o : Trail) : Bool :=
@@ -99,7 +99,7 @@ def loose (Ks : List Nat) (who : Nat → Nat) (spec : Nat → Trail → Bool) (o
 
 theorem foot_any (B : Began g0 g c A L D l) (W : Whole g D l) {Ks : List Nat} (lt : ∀ i ∈ Ks, i < c) (q : SameOf Ks A who) {o : Trail} (H : Holds ε (regionsOf Ks who) o.at_.sym g') (e0 : ε.g0 = g)
     (eb : ε.base = baseOf A D l) (ex : ε.ext = extOf L) {spec : Nat → Trail → Bool} (t : loose Ks who spec o = true)
-    (h : ∀ j ∈ Ks, who j = j → spec (j + 1) o = true → ∀ (S : Runtime) V, Did S Tx (progOf g D l) V (keyOf_ g A j) ⟨g, A j⟩ ⟨g', A j⟩) : FootAny Tx g g' c A D l := fun S V i hi => by
+    (h : ∀ j ∈ Ks, who j = j → spec (j + 1) o = true → ∀ (S : Runtime) V, Did S Q Tx (progOf g D l) V (keyOf_ g A j) ⟨g, A j⟩ ⟨g', A j⟩) : FootAny Q Tx g g' c A D l := fun S V i hi => by
   simp only [loose, Bool.and_eq_true] at t
   rcases touched B W lt q H e0 eb ex (spec := fun i => spec (i + 1) o) t.1.2 t.2 i hi with ⟨a, b⟩ | ⟨j, hj, wj, e, s⟩
   · exact .left a b
@@ -113,9 +113,9 @@ theorem loose_tag {Ks : List Nat} {o : Trail} (H : Holds ε (regionsOf Ks who) o
 /-- A record under another name, whose head stays or which is closed. -/
 theorem other_did (W : Whole g D l) (B : Began g0 g c A L D l) {o : Trail} (H : Holds ε U o.at_.sym g') (e0 : ε.g0 = g) (eb : ε.base = baseOf A D l) {j : Nat} (p : Place ε U g A D l c j) (nz : progOf g D l ≠ Dg.zero)
     {u : UInt64} (hu : u ∈ otherNames) (ne : u ≠ vaultTag_) (n : named (j + 1) u o = true) (k : (headKept (j + 1) o && u != Settle.checkTag || gone_ (j + 1) o) = true) (S : Runtime) (V : Dg) :
-    Did S Tx (progOf g D l) V (keyOf_ g A j) ⟨g, A j⟩ ⟨g', A j⟩ := by
+    Did S Q Tx (progOf g D l) V (keyOf_ g A j) ⟨g, A j⟩ ⟨g', A j⟩ := by
   obtain ⟨own, tag⟩ := named_ok W B H e0 eb p.lt n
-  have name : AtName S (progOf g D l) V (keyOf_ g A j) u := .other (by simp only [List.cons_append, List.mem_cons, List.mem_append]; exact .inr (.inl hu)) ne
+  have name : AtName S Q (progOf g D l) V (keyOf_ g A j) u := .other (by simp only [List.cons_append, List.mem_cons, List.mem_append]; exact .inr (.inl hu)) ne
   rcases Bool.or_eq_true_iff.1 k with k | k
   · simp only [Bool.and_eq_true, bne_iff_ne] at k
     obtain ⟨own', tag'⟩ := headKept_ok W B H p k.1 own tag
@@ -128,7 +128,7 @@ theorem other_did (W : Whole g D l) (B : Began g0 g c A L D l) {o : Trail} (H : 
 def closesCheck (r : Nat) (o : Trail) : Bool := named r Settle.checkTag o && gone_ r o
 
 theorem check_close_foot (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g c A L D l) (W : Whole g D l) (nz : progOf g D l ≠ Dg.zero) {n : Nat} (r : Settle.checkClose.eval S statements (n + 1) 1 g = .ok g') :
-    TagSame g g' ∧ FootAny Tx g g' c A D l := by
+    TagSame g g' ∧ FootAny Q Tx g g' c A D l := by
   have lt : ∀ i ∈ [0, 1], i < c := by rw [count_is (N := 2) (by decide +kernel) B r]; decide
   obtain ⟨who, o, ε, q, says, eb, ex, e0, H, -, -⟩ := sweepsOf_ok T Y B (K := [0, 1]) (J := fun _ => []) (n := 4000) (ok := fun who o => loose [0, 1] who closesCheck o) (by decide) lt (by decide +kernel) r
   refine ⟨loose_tag H e0 says, foot_any B W lt q H e0 eb ex says fun j hj wj s S' V => ?_⟩
@@ -159,7 +159,7 @@ def takeStart : List Stm := Settle.take.list.take 11 ++ [zeroRound]
 theorem take_start : ∃ t, Settle.take.list = Settle.take.list.take 11 ++ (.loop zeroRound t :: Settle.take.list.drop 12) := ⟨Kit.lt (at_ Settle.yI) (lit (8 * Settle.checkWords)), by decide +kernel⟩
 
 theorem take_foot (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g c A L D l) (W : Whole g D l) {n : Nat} (r : Settle.take.eval S statements (n + 1) 1 g = .ok g') (told : Tx ⟨g', A 2⟩) :
-    TagSame g g' ∧ FootAny Tx g g' c A D l := by
+    TagSame g g' ∧ FootAny Q Tx g g' c A D l := by
   have lt : ∀ i ∈ [2], i < c := by rw [count_is (N := 3) (by decide +kernel) B r]; decide
   obtain ⟨who, o, ε, q, says, eb, ex, e0, H, -, -⟩ := sweepsOf_ok T Y B (K := [2]) (J := fun _ => takeJ) (n := 4000) (ok := fun who o => loose [2] who makesCheck o && who 2 == 2) (by decide) lt (by decide +kernel) r
   rw [Bool.and_eq_true] at says
@@ -237,7 +237,7 @@ def backJ : List Join := rentJ ++ (Crossing.back.branches.filter fun s => match 
 def handsBack (r : Nat) (o : Trail) : Bool := (ours r o && bare r o && (lenKept r o || nobodyNow r o)) || (named r shellTag o && (headKept r o || gone_ r o))
 
 theorem back_did (W : Whole g D l) (B : Began g0 g c A L D l) {o : Trail} (H : Holds ε U o.at_.sym g') (e0 : ε.g0 = g) (eb : ε.base = baseOf A D l) {j : Nat} (p : Place ε U g A D l c j) (nz : progOf g D l ≠ Dg.zero)
-    (s : handsBack (j + 1) o = true) (S : Runtime) (V : Dg) : Did S Tx (progOf g D l) V (keyOf_ g A j) ⟨g, A j⟩ ⟨g', A j⟩ := by
+    (s : handsBack (j + 1) o = true) (S : Runtime) (V : Dg) : Did S Q Tx (progOf g D l) V (keyOf_ g A j) ⟨g, A j⟩ ⟨g', A j⟩ := by
   simp only [handsBack, Bool.or_eq_true (_ && _) (_ && _), Bool.and_eq_true] at s
   rcases s with ⟨⟨a, b⟩, d⟩ | ⟨n, k⟩
   · have z : (Acc.mk g (A j)).len = 0 := by
@@ -294,10 +294,10 @@ theorem Runs.glue {fs : List Stm} : ∀ {a b : List Stm} {u v w : GuestMem}, Run
   | _ :: _, _, _, _, _, ⟨i, d, m, e, h⟩, k => ⟨i, d, m, e, Runs.glue h k⟩
 
 theorem back_foot (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g c A L D l) (W : Whole g D l) (nz : progOf g D l ≠ Dg.zero) {n : Nat} (r : Crossing.back.eval S statements (n + 1) 1 g = .ok g') :
-    TagSame g g' ∧ FootAny Tx g g' c A D l := by
+    TagSame g g' ∧ FootAny Q Tx g g' c A D l := by
   have lt : ∀ i ∈ [0, 2, 3, 4], i < c := by rw [count_is (N := 5) (by decide +kernel) B r]; decide
   obtain ⟨w, hw, q⟩ := shapedOf A (K := [0, 2, 3, 4]) (by decide)
-  have fin : ∀ {ss : List Stm}, runOk [0, 2, 3, 4] (whoAt [0, 2, 3, 4] w) backJ ss 4000 (fun o => twoPhases (whoAt [0, 2, 3, 4] w 2 + 1) o || loose [0, 2, 3, 4] (whoAt [0, 2, 3, 4] w) handsBack o) = true → Runs S statements ss g g' → TagSame g g' ∧ FootAny Tx g g' c A D l := fun e rs => by
+  have fin : ∀ {ss : List Stm}, runOk [0, 2, 3, 4] (whoAt [0, 2, 3, 4] w) backJ ss 4000 (fun o => twoPhases (whoAt [0, 2, 3, 4] w 2 + 1) o || loose [0, 2, 3, 4] (whoAt [0, 2, 3, 4] w) handsBack o) = true → Runs S statements ss g g' → TagSame g g' ∧ FootAny Q Tx g g' c A D l := fun e rs => by
     obtain ⟨o, ε, says, eb, ex, e0, H, -⟩ := runOk_ok T Y B lt q e rs
     rw [not_twoPhases H, Bool.false_or] at says
     exact ⟨loose_tag H e0 says, foot_any B W lt q H e0 eb ex says fun j hj wj s S' V => back_did W B H e0 eb (placeIn B e0 eb (lt j hj) hj wj) nz s S' V⟩

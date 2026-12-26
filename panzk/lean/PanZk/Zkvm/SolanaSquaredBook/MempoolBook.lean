@@ -132,7 +132,7 @@ theorem acts_at_least {k : Nat} {c : Cx} {x : Left} {r : Dg} (run : Run H Q k c 
             · rw [ite_eq_right fun q => kd q.1]; omega
           · rw [z, back_word, ite_eq_right (by simp)]; omega
     cases step with
-    | tick _ idle | register _ _ _ idle | create _ _ _ _ _ _ _ _ _ _ _ idle | upgrade _ _ _ _ _ _ _ _ _ _ _ _ idle =>
+    | tick _ idle | register _ _ _ idle | mint _ _ _ idle | create _ _ _ _ _ _ _ _ _ _ idle | upgrade _ _ _ _ _ _ _ _ _ _ _ idle =>
       exact plain rfl rfl (fun _ m => nomatch m) (by simp [idle])
     | begin _ _ _ _ idle => exact plain rfl rfl (fun _ m => nomatch m) (by simp [idle])
     | write _ _ _ _ _ _ _ _ _ _ _ _ _ first => exact plain rfl rfl (fun _ m => nomatch m) (by simp [first])
@@ -141,7 +141,6 @@ theorem acts_at_least {k : Nat} {c : Cx} {x : Left} {r : Dg} (run : Run H Q k c 
     | finish _ _ _ opened => exact plain rfl rfl (fun _ m => nomatch m) (by simp [opened])
     | deposit _ _ _ _ _ _ _ _ _ _ _ idle room => exact entry _ idle room rfl rfl rfl (.inl ⟨(fun _ m => nomatch m), fun e => absurd e (show kValue ≠ kCall by decide)⟩)
     | credit _ _ _ _ _ _ _ _ idle room => exact entry _ idle room rfl rfl rfl (.inl ⟨(fun _ m => nomatch m), fun e => absurd e (show kValue ≠ kCall by decide)⟩)
-    | refund _ _ _ _ _ _ _ _ _ back _ n idle room => exact entry _ idle room rfl rfl rfl (.inr ⟨⟨back, n, rfl⟩, idle⟩)
     | arrive _ _ _ _ _ _ _ _ idle room => exact entry _ idle room rfl rfl rfl (.inl ⟨(fun _ m => nomatch m), fun e => absurd e (show kAccount ≠ kCall by decide)⟩)
     | tokens _ _ _ _ _ kind token _ idle room =>
       exact entry _ idle room rfl rfl rfl (.inl ⟨fun _ m => by rw [List.mem_singleton.1 m]; exact fun e : kind = kBack => absurd (e ▸ token) (by decide),
@@ -237,7 +236,7 @@ theorem run_entries [Nonempty P] (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) (ho
       simp only [Left.add, hd, he, List.nil_append] at e
       omega
     cases step with
-    | tick _ idle | register _ _ _ idle | create _ _ _ _ _ _ _ _ _ _ _ idle | upgrade _ _ _ _ _ _ _ _ _ _ _ _ idle =>
+    | tick _ idle | register _ _ _ idle | mint _ _ _ idle | create _ _ _ _ _ _ _ _ _ _ idle | upgrade _ _ _ _ _ _ _ _ _ _ _ idle =>
       exact ⟨fun _ _ e _ _ => (other rfl rfl rfl (by simp) e).elim, fun _ _ _ _ _ _ _ h _ _ _ => absurd idle h.busy⟩
     | begin _ _ _ _ idle => exact ⟨fun _ _ e _ _ => (other rfl rfl rfl (by simp) e).elim, fun _ _ _ _ _ _ _ h _ _ _ => absurd idle h.busy⟩
     | deposit _ k vk m fl cm pt pt' acc' data n idle room tag amount paid held_ old new put =>
@@ -258,25 +257,6 @@ theorem run_entries [Nonempty P] (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) (ho
       have e' := owes_rest least _ idle room rfl rfl rfl (.inl rfl) e
       have ei : t.inbox = s.inbox + 1 := by rw [h'.inbox, succ_word room, ← h.inbox]
       exact (go t idle (by simpa [show kValue ≠ kCall by decide] using e') h' (by rw [ei]; exact nd)).before ei fun _ _ took => ⟨_, .value _ first rfl ap took⟩
-    | refund _ k j x₀ m fl cm pt r' back what n idle room amount other_ leaf taken hd =>
-      obtain ⟨go, _⟩ := ih rfl hy
-      refine ⟨fun s _ e h nd => ?_, fun _ _ _ _ _ _ _ h _ _ _ => absurd idle h.busy⟩
-      obtain ⟨⟨d, first, is⟩, nd⟩ := NextDeposits.tail nd
-      rw [is.value] at first
-      obtain ⟨t, ap, h'⟩ := refund_refines (be := be) nb bc h room other_ leaf taken first
-      have why : credit cfg s ⟨native, n.toNat, wide k, none, none⟩ = none := by
-        have := ap
-        simp only [apply] at this
-        split at this
-        · rename_i q
-          rcases q.2 with q | q | q
-          · simp only [credit, q, Option.map_none]
-          · cases q
-          · cases q
-        · cases this
-      have e' := owes_rest least _ idle room rfl rfl rfl (.inr (.inl ⟨_, _, rfl⟩)) e
-      have ei : t.inbox = s.inbox + 1 := by rw [h'.inbox, succ_word room, ← h.inbox]
-      exact (go t idle (by simpa using e') h' (by rw [ei]; exact nd)).before ei fun _ _ took => ⟨_, .refund _ first rfl why ap took⟩
     | arrive _ k acc' back what l n there idle room amount fresh total held_ old new put hd =>
       obtain ⟨go, _⟩ := ih rfl hy
       refine ⟨fun s _ e h nd => ?_, fun _ _ _ _ _ _ _ h _ _ _ => absurd idle h.busy⟩

@@ -29,17 +29,9 @@ variable {H : Comp} {Q : Asked}
 
 /-! ## Digits -/
 
-theorem Dg.nat_lt (m : Dg) : m.nat < 4 ^ sigChains := by
-  have := m.a.isLt; have := m.b.isLt; have := m.c.isLt; have := m.d.isLt
-  simp only [Dg.nat, sigChains]
-  omega
-
-theorem Dg.nat_inj {m m' : Dg} (e : m.nat = m'.nat) : m = m' := by
-  have := m.a.isLt; have := m.b.isLt; have := m.c.isLt; have := m.d.isLt
-  have := m'.a.isLt; have := m'.b.isLt; have := m'.c.isLt; have := m'.d.isLt
-  simp only [Dg.nat] at e
-  exact Dg.ext (BitVec.eq_of_toNat_eq (by omega)) (BitVec.eq_of_toNat_eq (by omega)) (BitVec.eq_of_toNat_eq (by omega))
-    (BitVec.eq_of_toNat_eq (by omega))
+theorem Dg.nat_digits (m : Dg) : m.nat < 4 ^ sigChains := by
+  have := m.nat_lt
+  simp only [sigChains, Nat.reducePow] at *; omega
 
 /-- **Digits of one sum.** Two numbers of `n` digits that differ, the second's digits adding up to no more than the first's:
 some digit of the second is smaller. -/
@@ -175,7 +167,7 @@ theorem sig_once (nb : ¬ Broken H Q) {vk m₁ m₂ : Dg} {i : Nat} {s₁ s₂ :
   obtain ⟨l₂, _, q₂, t₂, e₂, _, _⟩ := h₂
   have nm : salted H m₁ s₁.salt ≠ salted H m₂ s₂.salt := fun e => ne (block_inj nb q₁ q₂ (Dg.nat_inj e)).1
   obtain ⟨j, hj, lt⟩ : ∃ j, j < sigChains ∧ salted H m₂ s₂.salt / 4 ^ j % 4 < salted H m₁ s₁.salt / 4 ^ j % 4 :=
-    digit_below sigChains (Dg.nat_lt _) (Dg.nat_lt _) nm (Nat.le_of_eq (t₂.trans t₁.symm))
+    digit_below sigChains (Dg.nat_digits _) (Dg.nat_digits _) nm (Nat.le_of_eq (t₂.trans t₁.symm))
   have g₁ : s₁.shown[j]? = some (s₁.shown[j]'(by rw [l₁]; exact hj)) := List.getElem?_eq_getElem _
   have g₂ : s₂.shown[j]? = some (s₂.shown[j]'(by rw [l₂]; exact hj)) := List.getElem?_eq_getElem _
   generalize s₁.shown[j]'(by rw [l₁]; exact hj) = x at g₁

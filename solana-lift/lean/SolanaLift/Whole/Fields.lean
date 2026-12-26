@@ -19,7 +19,7 @@ What is not here is a last proof that L1 took (`Shown.taken`): its table is too 
 namespace SolanaLift.SolanaSquared.Whole
 open Trjitt.Sbpf PanZk.Zkvm SolanaLift.SolanaSquared SolanaLift.Vault SolanaLift.Asm Kit Life
 open PanZk.Zkvm.SolanaSquared (Backend Config L2State native net AllHomed)
-open PanZk.Zkvm.SolanaSquared.Book (Asked Comp Dg Word Left Cx Native Vault Permutation Good StateIn RootIn rootOf Backed Crossing BookStep Discharge zeroAc chain ChainIn depth treeRoot accLeaf setLeaf vaultW w64 nar_wide
+open PanZk.Zkvm.SolanaSquared.Book (Asked Comp Dg Word Left Cx Native Vault Permutation Good StateIn RootIn rootOf Backed Crossing BookStep Discharge zeroAc chain ChainIn mapRoot accLeaf setLeaf vaultW w64 nar_wide
   accBlocks topBlocks lim Port EvItem wide)
 open PanZk.Zkvm.HiddenSponge (turbo)
 open PanZk.Zkvm.Samasika (Block)
@@ -54,8 +54,8 @@ theorem nobody_is_genesis (w : StateIn H Q nobody) (r : RootIn H Q nobody) : Gen
 /-! ## A batch that was proved -/
 
 /-- The book's registers for the state `s`. -/
-def registers (H : Comp) (inst : Dg) (s : L2State) : Cx :=
-  ⟨treeRoot H depth (accLeaf H s.accounts), treeRoot H depth (setLeaf s.done), treeRoot H depth (setLeaf s.registry), inst, Dg.zero, Dg.zero, Dg.zero, Dg.zero, vaultW s.vault, w64 s.fees, w64 s.inbox, w64 s.slot, w64 s.bondPool,
+noncomputable def registers (H : Comp) (inst : Dg) (s : L2State) : Cx :=
+  ⟨mapRoot H (accLeaf H s.accounts), mapRoot H (setLeaf H s.done), mapRoot H (setLeaf H s.registry), inst, Dg.zero, Dg.zero, Dg.zero, Dg.zero, vaultW s.vault, w64 s.fees, w64 s.inbox, w64 s.slot, w64 s.bondPool,
     0#64, 0#64, 0#64, 0#64, 0#64⟩
 
 theorem registers_in {inst : Dg} {s : L2State} (r : RootIn H Q s) :

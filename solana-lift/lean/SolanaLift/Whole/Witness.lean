@@ -20,7 +20,7 @@ checks nothing, and the emitter's passes the same tests when it is written.
 namespace SolanaLift.SolanaSquared.Whole
 open Trjitt Trjitt.Sbpf PanZk.Zkvm SolanaLift.SolanaSquared SolanaLift.Vault SolanaLift.Asm Kit Life Crossing
 open PanZk.Zkvm.SolanaSquared (L2State AllHomed)
-open PanZk.Zkvm.SolanaSquared.Book (Asked Dg Native Vault Moves Port Acts Since Permutation Broken rootOf StateIn RootIn TreeIn ChainIn depth accLeaf setLeaf treeRoot w64 vaultW nar slotOf)
+open PanZk.Zkvm.SolanaSquared.Book (Asked Dg Native Vault Moves Port Acts Since Permutation Broken rootOf StateIn RootIn ChainIn WholeIn accLeaf setLeaf mapRoot cell cell_none only only_ne w64 vaultW nar)
 open PanZk.Zkvm.HiddenSponge (turbo)
 open PanZk.Zkvm.Samasika (Block ssqParams)
 open PanZk.Zkvm.Samasika.Finality (toyTable toyOff)
@@ -32,31 +32,44 @@ set_option autoImplicit false
 
 /-- What the ledger's hash may be asked of in a run on the input `g0`. -/
 def hashedIn (S : Runtime) (g0 : GuestMem) : Asked := fun a b =>
-  ∃ m o p y, Walks S g0 m ∧ input ≤ o ∧ o < 2 ^ 41 ∧ input ≤ p ∧ wd m p = some y ∧ (a, b) ∈ openBlocks m o (slotOf (blockAt m o 0)) y.toNat
+  ∃ m o p y, Walks S g0 m ∧ input ≤ o ∧ o < 2 ^ 41 ∧ input ≤ p ∧ wd m p = some y ∧ (a, b) ∈ openBlocks m o y.toNat
 
 theorem heard_of {S : Runtime} {g0 : GuestMem} {Q : Asked} (h : ∀ a b, hashedIn S g0 a b → Q a b) : Heard S Q g0 := fun m w o p y o1 o2 p1 hy b hb => h _ _ ⟨m, o, p, y, w, o1, o2, p1, hy, hb⟩
 
-/-- **A life is one for any list of hashed blocks that has what its runs opened.** -/
-theorem life_asked {S₀ : Runtime} {K : List UInt8 → Nat → UInt64} {Q Q' : Asked} {I : Dg} {Vs : Dg → Prop} {out : Assembled} {rs : List Past_} {c : Nat} {W : World} (l : Life S₀ K Q I Vs out rs c W) :
+/-- With fewer blocks there are fewer records that are spoken of. -/
+theorem At.fewer {S : Runtime} {Q Q' : Asked} {I V x : Dg} {t : Kind} {n : Nat} (sub : ∀ a b, Q' a b → Q a b) (h : At S Q' I V t n x) : At S Q I V t n x :=
+  ⟨by have := h.1; cases t <;> first | exact this | exact ⟨this.1, sub _ _ this.2⟩, h.2⟩
+theorem Nowhere.fewer {S : Runtime} {Q Q' : Asked} {I k : Dg} {Vs : Dg → Prop} (sub : ∀ a b, Q' a b → Q a b) (h : Nowhere S Q I Vs k) : Nowhere S Q' I Vs k := fun V hV => ⟨(h V hV).1, fun t n a => (h V hV).2 t n (At.fewer sub a)⟩
+
+/-- **A life is one for any fewer hashed blocks that have what its runs opened.** -/
+theorem life_asked {S₀ : Runtime} {K : List UInt8 → Nat → UInt64} {Q Q' : Asked} {I : Dg} {Vs : Dg → Prop} {out : Assembled} {rs : List Past_} {c : Nat} {W : World} (sub : ∀ a b, Q' a b → Q a b) (l : Life S₀ K Q I Vs out rs c W) :
     (∀ r ∈ rs, Heard r.runtime Q' r.input) → Life S₀ K Q' I Vs out rs c W := by
   induction l with
-  | deployed now sound none_ free => exact fun _ => .deployed now sound none_ free
+  | deployed now sound none_ free => exact fun _ => .deployed now sound none_ fun V hV t n k a => free V hV t n k (At.fewer sub a)
   | ran _ on host V F run turn begun ih =>
     refine fun h => .ran (ih fun r hr => h r (List.mem_cons_of_mem _ hr)) on host V F run (fun wk B => ?_) begun
     have t := turn wk B
-    exact ⟨t.prog, t.whole, t.keys, t.given_, t.past, t.made, t.signs, h _ List.mem_cons_self _ wk, t.after, t.rest, t.sound, t.certified⟩
-  | other _ on sound owned made quiet ih => exact fun h => .other (ih h) on sound owned made quiet
+    exact ⟨t.prog, t.whole, t.keys, t.given_, t.past, fun u lv i hi no own V hV _ _ a => t.made u lv i hi no own V hV (At.fewer sub a), fun i hi s h1 h2 => Nowhere.fewer sub (t.signs i hi s h1 h2), h _ List.mem_cons_self _ wk, t.after, t.rest, t.sound, t.certified⟩
+  | other _ on sound owned made quiet ih => exact fun h => .other (ih h) on sound owned made fun k no => quiet k fun w => no (Nowhere.fewer sub w)
 
-/-- The blocks of the first ledger's commitment. -/
-def nobodysBlocks : List (Dg × Dg) :=
-  treeBlocks turbo depth (accLeaf turbo nobody.accounts) ++ (treeBlocks turbo depth (setLeaf nobody.done) ++ (treeBlocks turbo depth (setLeaf nobody.registry) ++
-    (chained turbo Dg.zero [treeRoot turbo depth (accLeaf turbo nobody.accounts), treeRoot turbo depth (setLeaf nobody.done), ⟨w64 nobody.fees, w64 nobody.inbox, 0#64, 0#64⟩] ++
-      chained turbo Dg.zero [nar (PanZk.Zkvm.SolanaSquared.header (PanZk.Zkvm.SolanaSquared.Book.commit turbo) nobody).accountTreeRoot, treeRoot turbo depth (setLeaf nobody.registry), ⟨vaultW nobody.vault, w64 nobody.slot, w64 nobody.bondPool, 0#64⟩])))
+/-- The blocks of the first ledger's commitment: of a tree with nothing in it, and of the two chains over three such. -/
+noncomputable def nobodysBlocks : List (Dg × Dg) :=
+  treeBlocks turbo 32 (fun _ => Dg.zero) ++
+    (chained turbo Dg.zero [mapRoot turbo (accLeaf turbo nobody.accounts), mapRoot turbo (setLeaf turbo nobody.done), ⟨w64 nobody.fees, w64 nobody.inbox, 0#64, 0#64⟩] ++
+      chained turbo Dg.zero [nar (PanZk.Zkvm.SolanaSquared.header (PanZk.Zkvm.SolanaSquared.Book.commit turbo) nobody).accountTreeRoot, mapRoot turbo (setLeaf turbo nobody.registry), ⟨vaultW nobody.vault, w64 nobody.slot, w64 nobody.bondPool, 0#64⟩])
+
+/-- A map with nothing in it is a tree with nothing in it. -/
+theorem empty_in {Q : Asked} {f : Nat → Dg} (z : ∀ i, f i = Dg.zero) (h : ∀ b ∈ treeBlocks turbo 32 (fun _ => Dg.zero), Q b.1 b.2) : WholeIn turbo Q f := by
+  have none_ : ∀ d i, only turbo 0 d f i = Dg.zero := fun d i => Classical.byContradiction fun ne => (only_ne ne).2 (z i)
+  refine ⟨fun i ne => absurd (z i) ne, ?_, fun d => .of_not_two fun ⟨i, _, _, a, _⟩ => a (none_ d i)⟩
+  rw [show (fun d => cell turbo 7 1 (only turbo 0 d f)) = fun _ => Dg.zero from funext fun d => cell_none (none_ d)]
+  exact tree_in _ _ h
 
 theorem nobodys_in {Q : Asked} (h : ∀ b ∈ nobodysBlocks, Q b.1 b.2) : StateIn turbo Q nobody ∧ RootIn turbo Q nobody := by
   simp only [nobodysBlocks, List.mem_append] at h
-  exact ⟨⟨⟨tree_in _ _ fun b hb => h b (.inl hb), fun _ q => by cases q⟩, tree_in _ _ fun b hb => h b (.inr (.inl hb)), tree_in _ _ fun b hb => h b (.inr (.inr (.inl hb))), fun _ q => by cases q⟩,
-    chained_in fun b hb => h b (.inr (.inr (.inr (.inl hb)))), chained_in fun b hb => h b (.inr (.inr (.inr (.inr hb))))⟩
+  have t := fun b hb => h b (.inl hb)
+  exact ⟨⟨⟨empty_in (fun _ => rfl) t, fun _ q => by cases q⟩, ⟨empty_in (fun _ => rfl) t, fun _ q => by cases q⟩, ⟨empty_in (fun _ => rfl) t, fun _ q => by cases q⟩, fun _ q => by cases q⟩,
+    chained_in fun b hb => h b (.inr (.inl hb)), chained_in fun b hb => h b (.inr (.inr hb))⟩
 
 /-! ## What an account's bytes say of its port -/
 
@@ -227,7 +240,7 @@ theorem a_world {out : Assembled} (b : build = .ok out) (K : List UInt8 → Nat 
       Supposed s ∧ s.runs.length = 3 ∧ s.now = 4 ∧ s.checks = [] ∧ IsVault (s.world s.vault) s.program ∧
       (∃ P Bs rent more, s.Books s.world P Bs rent more ∧ P.v.frozen = true ∧
         P.v.inbox = 0 ∧ P.v.deposits[0]? = some (backK, 5) ∧ P.v.reclaimed = []) ∧
-      At s.day s.program s.vault .entry 0 entryK ∧ (s.world entryK).own s.program ∧
+      At s.day s.asked s.program s.vault .entry 0 entryK ∧ (s.world entryK).own s.program ∧
       s.PaidBy entryK dPayer senderK ∧
       s.Does 5 (reclaimSlots s.vault entryK backK senderK) reclaimData (s.Gets backK 5 0) := by
   obtain ⟨W1, W2, W, P, Bs, rent, more, slot, D⟩ := a_vault_ends b K (silent Unit) cost enough (fun _ _ => True) (fun _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ => trivial) (rootOf turbo nobody)
@@ -253,10 +266,10 @@ theorem a_world {out : Assembled} (b : build = .ok out) (K : List UInt8 → Nat 
   have first := nobodys_in (Q := s.asked) fun b hb => .inl hb
   have a : Supposed s :=
     { emitted := b
-      program_ := (names_hold K 1).prog
+      program_ := (names_hold (Q := s.asked) K 1).prog
       one := fun _ h => (names_hold K 1).one h
       system := nowhere K 1 (by decide)
-      life := life_asked D.life fun r hr => heard_of fun x y h => .inr (.inl ⟨r, hr, h⟩)
+      life := life_asked (fun _ _ _ => trivial) D.life fun r hr => heard_of fun x y h => .inr (.inl ⟨r, hr, h⟩)
       few := by show 3 < _; decide
       soon := by show 4 < _; decide
       accounts := D.all
@@ -281,7 +294,7 @@ theorem a_world {out : Assembled} (b : build = .ok out) (K : List UInt8 → Nat 
     (fun _ _ _ _ _ _ _ _ _ _ _ => trivial)
   refine ⟨W1, W2, W, a, rfl, rfl, rfl, D.ended,
     ⟨P, Bs, rent, more, D.booksFor s.asked, D.frozen.1, D.untaken⟩, entryK_at K 1,
-    D.record.1, D.record.2.2, W4, life_asked life4 ?_, y, y', hy, hy', paid⟩
+    D.record.1, D.record.2.2, W4, life_asked (fun _ _ _ => trivial) life4 ?_, y, y', hy, hy', paid⟩
   intro r hr
   rcases List.mem_cons.1 hr with rfl | hr
   · exact heard_of fun _ _ q => .inr (.inr q)

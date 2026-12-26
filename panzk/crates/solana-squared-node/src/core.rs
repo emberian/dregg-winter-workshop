@@ -490,7 +490,6 @@ impl Headed<'_> {
             // Of a Solana account that came down: whose it is, its data, and the number it left L1 under.
             "owner_hex": held.map(|h| hex::encode(h.owner)), "data_hex": held.map(|h| hex::encode(&h.data)), "number": held.map(|h| h.mark.to_string()),
             // What takes the account's lamports out of a frozen vault, by who the program knows its holder by.
-            "place": key[0] & 0xffff_ffff,
             "escape": {
                 "self": escape(wind_out::SELF), "signer": escape(wind_out::SIGNER), "owner": escape(wind_out::OWNER), "one_time": escape(wind_out::ONE_TIME),
                 "runs": escape(wind_out::RUNS), "treasury": escape(wind_out::TREASURY),

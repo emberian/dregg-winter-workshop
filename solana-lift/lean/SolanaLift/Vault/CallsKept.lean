@@ -15,7 +15,8 @@ section
 variable {S : Runtime} {Tx : Acc → Prop} {K : List UInt8 → Nat → UInt64} {Q : Asked} {H : Comp} {N : Native Unit} {vault : Dg}
 
 /-- The opening of an account, and the two loops of `ran`. -/
-def readJ : List Join := (accountF.loops ++ ran.loops).map fun s => { stm := s, outs := [heapAt lanes 448, heapAt xNode 32, heapAt zPlace 16, heapAt zOne 8, heapAt rLeft 16] }
+def readJ : List Join := (accountF.loops ++ ran.loops).map fun s =>
+  { stm := s, outs := [heapAt xAt 8, heapAt xLeft 8, heapAt lanes 448, heapAt xNode 32, heapAt xDigest 32, heapAt zOpening 8, heapAt zPlace 8, heapAt zLevel 8, heapAt zOne 8, heapAt zHome 32, heapAt zSibs 8, heapAt zTree 8, heapAt rLeft 16] }
 
 theorem read_runs : sweepsOf [0] (fun _ => readJ) Calls.read 4000 (fun who o => tidy (who 0 + 1) [0] who (fun _ _ => false) o && sits (who 0 + 1) o && untouches o.at_ (who 0 + 1)) = true := by decide +kernel
 theorem read_kept (T : Tidy' S) (Y : SystemDoes S) : Kept H N vault S Tx K Q 0 Calls.read :=

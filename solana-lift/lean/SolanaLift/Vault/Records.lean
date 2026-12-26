@@ -7,18 +7,21 @@ import SolanaLift.Vault.Settles
 /-!
 # What the program's records say
 
-A vault has accounts beside its own, each at the address of a name, the vault and a number: of an entry, of a batch, of 2,048 places of the ledger, and of what left an account of a key. `Rec` says of an
+A vault has accounts beside its own, each at the address of a name, the vault and a number: of an entry, of a batch, of an account of the ledger that was paid, and of what left an account of a key. The last two numbers are
+whole addresses (`slotOf`), so no account's record is another's. `Rec` says of an
 account that, if it is at such an address and the program's, it says what the port and the vault's batches say; and if it is at one and not the program's, that it is nobody's. `Books`: so it is of every
 account there is.
 
 What an instruction takes for granted of the records that it is given follows (`entry_there`, `batch_there`, `places_there`, `went_there`). That the program's writes keep it so is `RecordsKept`.
 
 * `Rec.other`: an instruction of the model changes what is to be said of one address at most. What another says stays true.
-* `Addresses`: no two of a vault's addresses are one. There are about 2^65 of them, of 2^256 that there are.
+* `Addresses`: no two of a vault's addresses are one. There are about 2^65 of them and two for each address of the ledger whose place was hashed (`Kind.has`), of 2^256 that there are.
 -/
 
 namespace SolanaLift.Vault
 open Trjitt Trjitt.Sbpf SolanaLift.Asm Kit PanZk.Zkvm.SolanaSquared.Book Crossing Life
+
+open PanZk.Zkvm.SolanaSquared (Book.dgOf)
 
 set_option autoImplicit false
 
@@ -60,26 +63,31 @@ theorem Acc.Like.nobodys_ {x y : Acc} (h : x.Like y) : y.nobodys ↔ x.nobodys :
 section
 variable (S : Runtime) (K : List UInt8 → Nat → UInt64) (Q : Asked) (I V : Dg)
 
-/-- The four kinds of a vault's records, and how many bytes of the number are in the address. -/
+/-- The four kinds of a vault's records. -/
 inductive Kind where
   | entry | batch | places | went
   deriving DecidableEq
 
 def Kind.tag : Kind → String
   | .entry => "SSQDEPST" | .batch => "SSQBATCH" | .places => "SSQESCAP" | .went => "SSQWENT1"
-def Kind.bytes : Kind → Nat
-  | .entry | .batch => 8
-  | .places | .went => 4
-/-- The numbers that there are. -/
-def Kind.bound (k : Kind) : Nat := 2 ^ (8 * k.bytes)
+/-- What the address is of beside the name and the vault: eight bytes, or the whole address of an account of the ledger. -/
+def Kind.seed : Kind → Nat → List UInt8
+  | .entry, n | .batch, n => leB 8 (.ofNat n)
+  | .places, n | .went, n => dgB (Book.dgOf n)
+/-- **The numbers that there are.** Of the records that go by an account's address it is every address whose place was hashed, among the blocks `Q` that the ledger's hash was asked of. There are as many addresses of accounts as there
+are addresses at all, so of all of them it could not be so that no two records have one. Whichever record the program makes or reads is of such an account: it is reached by an opening that has the account's record, whose first hash
+is that place (`key_asked`; `escape_acts` and `Homed.asked` say it of the record that an account was paid, `Homed.way` of what left an instance). -/
+def Kind.has (Q : Asked) : Kind → Nat → Prop
+  | .entry, n | .batch, n => n < 2 ^ 64
+  | .places, n | .went, n => n < 2 ^ 256 ∧ Q Dg.zero (Book.dgOf n)
 
 /-- `x` is the address that the runtime gives for the record number `n` of a kind. -/
-def At (k : Kind) (n : Nat) (x : Dg) : Prop := n < k.bound ∧ Derived S I [tagB k.tag, dgB V, leB k.bytes (.ofNat n)] x
+def At (k : Kind) (n : Nat) (x : Dg) : Prop := k.has Q n ∧ Derived S I [tagB k.tag, dgB V, k.seed n] x
 
 /-- **No two of a vault's addresses are one**, and each number has one: the runtime computes them. -/
 structure Addresses : Prop where
-  one : ∀ {k : Kind} {n : Nat} {x y : Dg}, At S I V k n x → At S I V k n y → x = y
-  two : ∀ {k l : Kind} {n m : Nat} {x : Dg}, At S I V k n x → At S I V l m x → k = l ∧ n = m
+  one : ∀ {k : Kind} {n : Nat} {x y : Dg}, At S Q I V k n x → At S Q I V k n y → x = y
+  two : ∀ {k l : Kind} {n m : Nat} {x : Dg}, At S Q I V k n x → At S Q I V l m x → k = l ∧ n = m
 
 /-! ## What is there -/
 
@@ -96,7 +104,7 @@ structure EntryRec (P : Port) (x : Acc) (i : Nat) : Prop where
 /-- The exits of the batches before number `s`: how many. -/
 def before (Bs : List (List Exit)) (s : Nat) : Nat := ((Bs.take s).map List.length).sum
 
-/-- The record of what left the account of a key at the place `i`. -/
+/-- The record of what left the account of a key with the number `i`. -/
 structure WentRec (P : Port) (x : Acc) (i : Nat) : Prop where
   size : x.len = wentLen
   is : WentIs P x.g x.a i
@@ -106,20 +114,20 @@ structure WentRec (P : Port) (x : Acc) (i : Nat) : Prop where
 def Says_ (P : Port) (Bs : List (List Exit)) (x : Acc) : Kind → Nat → Prop
   | .entry, i => EntryRec P x i
   | .batch, s => x.len = batchLen ∧ ∃ es, Bs[s]? = some es ∧ IsBatch K P x.g x.a V (.ofNat s) (before Bs s) es
-  | .places, b => P.v.frozen = true ∧ x.len = 264 ∧ Places Q P x.g x.a b
+  | .places, i => P.v.frozen = true ∧ x.len = 8 ∧ paidAt Q P.v i
   | .went, i => P.v.frozen = true ∧ WentRec Q P x i
-/-- Of the places and of what left an account a record is made with the first, and stays. **An entry's is made with it, and goes only when a batch took the entry or it was given back**: so one that waits has its record.
+/-- **The record that an account was paid is made when it is, and stays**: it is there exactly when the account was paid. So is that of what left an account of a key, made with the first. **An entry's is made with it, and goes only when a batch took the entry or it was given back**: so one that waits has its record.
 **A batch's is made with it, if it pays anything, and goes when all that it paid was claimed**: so whoever has an exit still to come finds the record that it is claimed by. -/
 def Unsaid (P : Port) (Bs : List (List Exit)) : Kind → Nat → Prop
   | .entry, i => i < P.v.deposits.length → i < P.v.inbox ∨ i ∈ P.v.reclaimed
   | .batch, s => ∀ es, Bs[s]? = some es → still (Life.flows es) (before Bs s) P.v.claimed = 0
-  | .places, b => ∀ j, j < 2048 → ¬ paidAt Q P.v (b * 2048 + j)
+  | .places, i => ¬ paidAt Q P.v i
   | .went, i => KeyAt Q P.v.root i → out P.v.escaped i = 0 ∧ ∀ c, stand P.v.went i c = c
 
 /-- **What is to be said of the account `x` with the address `k`.** -/
 structure Rec (P : Port) (Bs : List (List Exit)) (k : Dg) (x : Acc) : Prop where
-  says : ∀ {t : Kind} {n : Nat}, At S I V t n k → x.own I → x.w 0 = some (Kit.word t.tag) ∧ Says_ K Q V P Bs x t n
-  unsaid : ∀ {t : Kind} {n : Nat}, At S I V t n k → ¬ x.own I → x.nobodys ∧ Unsaid Q P Bs t n
+  says : ∀ {t : Kind} {n : Nat}, At S Q I V t n k → x.own I → x.w 0 = some (Kit.word t.tag) ∧ Says_ K Q V P Bs x t n
+  unsaid : ∀ {t : Kind} {n : Nat}, At S Q I V t n k → ¬ x.own I → x.nobodys ∧ Unsaid Q P Bs t n
 
 /-! ## The same account -/
 
@@ -158,7 +166,7 @@ theorem dgAt4_wd (g : GuestMem) (p : Nat) : dgAt4 g (.ofNat p) = ⟨((wd g p).ge
   unfold dgAt4 wd
   rw [UInt64.ofNat_add, UInt64.ofNat_add, UInt64.ofNat_add]; rfl
 
-theorem Rec.map (h : ∀ {t : Kind} {n : Nat}, At S I V t n k → Says_ K Q V P Bs x t n → Says_ K Q V P' Bs' x t n) (u : ∀ {t : Kind} {n : Nat}, At S I V t n k → Unsaid Q P Bs t n → Unsaid Q P' Bs' t n)
+theorem Rec.map (h : ∀ {t : Kind} {n : Nat}, At S Q I V t n k → Says_ K Q V P Bs x t n → Says_ K Q V P' Bs' x t n) (u : ∀ {t : Kind} {n : Nat}, At S Q I V t n k → Unsaid Q P Bs t n → Unsaid Q P' Bs' t n)
     (r : Rec S K Q I V P Bs k x) : Rec S K Q I V P' Bs' k x :=
   ⟨fun a o => ⟨(r.says a o).1, h a (r.says a o).2⟩, fun a o => ⟨(r.unsaid a o).1, u a (r.unsaid a o).2⟩⟩
 
@@ -184,11 +192,7 @@ theorem Rec.like (h : x.Like y) (bx : x.a < 2 ^ 41) (by_ : y.a < 2 ^ 41) (r : Re
         rw [this]; exact b.left
     | places =>
       obtain ⟨f, len, b⟩ := r
-      refine ⟨(word (by omega)).trans tag, f, h.len_.trans len, fun j hj => ?_⟩
-      rw [← b j hj]
-      have e : ∀ a : Nat, a + (aData + 8) + j / 8 = a + (aData + (8 + j / 8)) := fun a => by omega
-      unfold bitOf
-      rw [e, e, h.byte (8 + j / 8) (by rw [len]; omega)]
+      exact ⟨(word (by omega)).trans tag, f, h.len_.trans len, b⟩
     | went =>
       obtain ⟨f, r⟩ := r
       have len := r.size
@@ -243,7 +247,7 @@ theorem still_far {j : Nat} {m : List Nat} : ∀ (l : List (Dg × Nat)) (i : Nat
     rw [still_far l (i + 1) fun k hk => by have := h (k + 1) (by simp; omega); omega]
 
 /-- **An entry is sent**: what was said of the others stays so. Its own address is not one of theirs (`ne`). -/
-theorem Rec.sent (ts : P.sent.length = P.v.deposits.length) {back : Dg} {n now : Nat} (r : Rec S K Q I V P Bs k x) (ne : ¬ At S I V .entry P.v.deposits.length k) : Rec S K Q I V (P.sends back n now) Bs k x := by
+theorem Rec.sent (ts : P.sent.length = P.v.deposits.length) {back : Dg} {n now : Nat} (r : Rec S K Q I V P Bs k x) (ne : ¬ At S Q I V .entry P.v.deposits.length k) : Rec S K Q I V (P.sends back n now) Bs k x := by
   refine r.map (fun {t m} _ h => ?_) fun {t m} a h => ?_
   · cases t with
     | entry =>
@@ -278,7 +282,7 @@ theorem Rec.froze (r : Rec S K Q I V P Bs k x) : Rec S K Q I V ⟨{ P.v with fro
     | places | went => exact h
 
 /-- **An entry goes back**: another's record says what it said. -/
-theorem Rec.reclaimed {i m : Nat} (ne : ¬ At S I V .entry i k) (r : Rec S K Q I V P Bs k x) :
+theorem Rec.reclaimed {i m : Nat} (ne : ¬ At S Q I V .entry i k) (r : Rec S K Q I V P Bs k x) :
     Rec S K Q I V ⟨{ P.v with reclaimed := i :: P.v.reclaimed, lamports := P.v.lamports - m }, P.sent, P.window, P.gap⟩ Bs k x := by
   refine r.map (fun {t m} a h => ?_) fun {t m} _ h => ?_
   · cases t with
@@ -297,7 +301,7 @@ theorem Rec.reclaimed {i m : Nat} (ne : ¬ At S I V .entry i k) (r : Rec S K Q I
     | places | went => exact h
 
 /-- **An exit is claimed**: another batch's record says what it said. -/
-theorem Rec.claimed_ {s i m : Nat} {es : List Exit} (his : Bs[s]? = some es) (hi : i < es.length) (ne : ¬ At S I V .batch s k) (r : Rec S K Q I V P Bs k x) :
+theorem Rec.claimed_ {s i m : Nat} {es : List Exit} (his : Bs[s]? = some es) (hi : i < es.length) (ne : ¬ At S Q I V .batch s k) (r : Rec S K Q I V P Bs k x) :
     Rec S K Q I V (claimedPort P (before Bs s + i) m) Bs k x := by
   refine r.map (fun {t m} a h => ?_) fun {t m} a h => ?_
   · cases t with
@@ -322,7 +326,7 @@ theorem Rec.claimed_ {s i m : Nat} {es : List Exit} (his : Bs[s]? = some es) (hi
 
 /-- **A batch settles**, while nothing has left the vault. -/
 theorem Rec.settled {inbox now : Nat} {es : List Exit} {root : Dg} (live : P.v.frozen = false) (kp : Kept' P.v) (went : P.v.went = []) (ex : P.v.exits.length = before Bs Bs.length) (on : P.v.inbox ≤ inbox)
-    (made : ¬ At S I V .batch Bs.length k ∨ amt (Life.flows es) = 0) (r : Rec S K Q I V P Bs k x) : Rec S K Q I V (Settle.settledPort P inbox es root now) (Bs ++ [es]) k x := by
+    (made : ¬ At S Q I V .batch Bs.length k ∨ amt (Life.flows es) = 0) (r : Rec S K Q I V P Bs k x) : Rec S K Q I V (Settle.settledPort P inbox es root now) (Bs ++ [es]) k x := by
   have none_ := (kp.live live).2
   refine r.map (fun {t m} a h => ?_) fun {t m} a h => ?_
   · cases t with
@@ -352,11 +356,11 @@ theorem Rec.settled {inbox now : Nat} {es : List Exit} {root : Dg} (live : P.v.f
           show still _ _ P.v.claimed = 0
           omega
       · rw [List.getElem?_eq_none (by simp; omega)] at at_; cases at_
-    | places => exact fun j _ q => by have := q.1; simp [placed, Settle.settledPort, none_] at this
+    | places => exact fun q => by have := q.1; simp [placed, Settle.settledPort, none_] at this
     | went => exact fun _ => ⟨by show out P.v.escaped m = 0; rw [none_]; rfl, fun c => by show stand P.v.went m c = c; rw [went]; rfl⟩
 
-/-- **An account of the last state is paid** at its own place: what is said of other places, and of accounts of a key, stays. -/
-theorem Rec.escaped_ {p n : Nat} (plain : ¬ KeyAt Q P.v.root p) (ne : ¬ At S I V .places (p / 2048) k) (r : Rec S K Q I V P Bs k x) : Rec S K Q I V (leftPort P p n) Bs k x := by
+/-- **An account of the last state is paid**: what is said of others, and of accounts of a key, stays. -/
+theorem Rec.escaped_ {p n : Nat} (plain : ¬ KeyAt Q P.v.root p) (ne : ¬ At S Q I V .places p k) (r : Rec S K Q I V P Bs k x) : Rec S K Q I V (leftPort P p n) Bs k x := by
   have off : ∀ {m c}, KeyAt Q P.v.root m → out ((p, c) :: P.v.escaped) m = out P.v.escaped m := fun {m c} h => by
     have : p ≠ m := fun e => plain (e ▸ h)
     simp [out, this]
@@ -364,15 +368,12 @@ theorem Rec.escaped_ {p n : Nat} (plain : ¬ KeyAt Q P.v.root p) (ne : ¬ At S I
   · cases t with
     | entry => have h : EntryRec P x m := h; exact ⟨h.size, h.index, h.here, h.back, h.sum, h.slot, h.fresh⟩
     | batch => obtain ⟨l, es, a, b⟩ := h; exact ⟨l, es, a, ⟨b.few, b.run, b.root, b.bits, b.left⟩⟩
-    | places =>
-      obtain ⟨f, l, b⟩ := h
-      refine ⟨f, l, fun j hj => (b j hj).trans ⟨fun q => ⟨List.mem_cons_of_mem _ q.1, q.2⟩, fun q => ⟨(List.mem_cons.1 q.1).resolve_left fun (e : m * 2048 + j = p) => ne ?_, q.2⟩⟩⟩
-      rw [show p / 2048 = m by omega]; exact a
+    | places => exact ⟨h.1, h.2.1, List.mem_cons_of_mem _ h.2.2.1, h.2.2.2⟩
     | went => obtain ⟨f, a, b, c⟩ := h; exact ⟨f, a, ⟨fun z hz => (b.paid z hz).trans (off c).symm, b.legs⟩, c⟩
   · cases t with
     | entry => exact h
     | batch => exact h
-    | places => exact fun j hj q => h j hj ⟨(List.mem_cons.1 q.1).resolve_left fun (e : m * 2048 + j = p) => ne (by rw [show p / 2048 = m by omega]; exact a), q.2⟩
+    | places => exact fun q => h ⟨(List.mem_cons.1 q.1).resolve_left fun (e : m = p) => ne (e ▸ a), q.2⟩
     | went => exact fun c => ⟨(off c).trans (h c).1, (h c).2⟩
 
 theorem out_off {m : Nat} {l : List (Nat × Nat)} : ∀ {ds : List (Nat × Nat)}, (∀ d ∈ ds, d.1 ≠ m) → out (ds ++ l) m = out l m
@@ -381,14 +382,14 @@ theorem out_off {m : Nat} {l : List (Nat × Nat)} : ∀ {ds : List (Nat × Nat)}
     simp only [List.cons_append, out, h d List.mem_cons_self, ite_false, Nat.zero_add]
     exact out_off fun e he => h e (List.mem_cons_of_mem _ he)
 
-/-- **An account comes home**: of its own place `p`, and of the instance that it was in, more is said now; of nothing else. -/
-theorem Rec.homed {p n : Nat} {ds : List (Nat × Nat)} {sh : List (Nat × Dg)} (plain : ¬ KeyAt Q P.v.root p) (at_ : ∀ d ∈ ds, d.1 = p ∨ KeyAt Q P.v.root d.1 ∧ ¬ At S I V .went d.1 k)
-    (ne : ¬ At S I V .places (p / 2048) k) (r : Rec S K Q I V P Bs k x) : Rec S K Q I V (homePort P ds sh n) Bs k x := by
-  have off : ∀ {m}, At S I V .went m k → KeyAt Q P.v.root m → out (ds ++ P.v.escaped) m = out P.v.escaped m := fun {m} a h => out_off fun d hd e => by
+/-- **An account comes home**: of itself, whose number is `p`, and of the instance that it was in, more is said now; of nothing else. -/
+theorem Rec.homed {p n : Nat} {ds : List (Nat × Nat)} {sh : List (Nat × Dg)} (plain : ¬ KeyAt Q P.v.root p) (at_ : ∀ d ∈ ds, d.1 = p ∨ KeyAt Q P.v.root d.1 ∧ ¬ At S Q I V .went d.1 k)
+    (ne : ¬ At S Q I V .places p k) (r : Rec S K Q I V P Bs k x) : Rec S K Q I V (homePort P ds sh n) Bs k x := by
+  have off : ∀ {m}, At S Q I V .went m k → KeyAt Q P.v.root m → out (ds ++ P.v.escaped) m = out P.v.escaped m := fun {m} a h => out_off fun d hd e => by
     rcases at_ d hd with q | ⟨-, q⟩
     · exact plain (q ▸ e ▸ h)
     · exact q (e ▸ a)
-  have old : ∀ {m : Nat}, m / 2048 ≠ p / 2048 → paidAt Q (homePort P ds sh n).v m → paidAt Q P.v m := fun {m} hm q => by
+  have old : ∀ {m : Nat}, m ≠ p → paidAt Q (homePort P ds sh n).v m → paidAt Q P.v m := fun {m} hm q => by
     refine ⟨?_, q.2⟩
     have q1 : m ∈ (ds ++ P.v.escaped).map (·.1) := q.1
     rw [List.map_append] at q1
@@ -401,19 +402,16 @@ theorem Rec.homed {p n : Nat} {ds : List (Nat × Nat)} {sh : List (Nat × Dg)} (
   have more : ∀ {m : Nat}, paidAt Q P.v m → paidAt Q (homePort P ds sh n).v m := fun q => ⟨by
     show _ ∈ (ds ++ P.v.escaped).map (·.1)
     rw [List.map_append]; exact List.mem_append_right _ q.1, q.2⟩
-  have there : ∀ {m j : Nat}, At S I V .places m k → j < 2048 → (m * 2048 + j) / 2048 ≠ p / 2048 := fun {m j} a hj e => ne (by rw [← e, show (m * 2048 + j) / 2048 = m by omega]; exact a)
   refine r.map (fun {t m} a h => ?_) fun {t m} a h => ?_
   · cases t with
     | entry => have h : EntryRec P x m := h; exact ⟨h.size, h.index, h.here, h.back, h.sum, h.slot, h.fresh⟩
     | batch => obtain ⟨l, es, a, b⟩ := h; exact ⟨l, es, a, ⟨b.few, b.run, b.root, b.bits, b.left⟩⟩
-    | places =>
-      obtain ⟨f, l, b⟩ := h
-      exact ⟨f, l, fun j hj => (b j hj).trans ⟨more, old (there a hj)⟩⟩
+    | places => exact ⟨h.1, h.2.1, more h.2.2⟩
     | went => obtain ⟨f, l, b, c⟩ := h; exact ⟨f, l, ⟨fun z hz => (b.paid z hz).trans (off a c).symm, b.legs⟩, c⟩
   · cases t with
     | entry => exact h
     | batch => exact h
-    | places => exact fun j hj q => h j hj (old (there a hj) q)
+    | places => exact fun q => h (old (fun e => ne (e ▸ a)) q)
     | went => exact fun c => ⟨(off a c).trans (h c).1, (h c).2⟩
 
 end

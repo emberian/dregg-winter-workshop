@@ -4806,8 +4806,10 @@ fn told_of(data: &[u8]) -> Option<Told> {
                 20
             }
             13 => {
-                back(entry(0, 28, VALUE, [0; 4])?, 32)?;
-                40
+                let (to, what) = (root(w, 0)?, root(w, 12)?);
+                there.insert(to, what);
+                deposits.push(entry(0, 4, ACCOUNT, carried(&root(w, 8)?, &what))?);
+                16
             }
             16 => {
                 deposits.push(entry(0, 12, CALL, carried(&root(w, 16)?, &root(w, 20)?))?);
@@ -4817,16 +4819,10 @@ fn told_of(data: &[u8]) -> Option<Told> {
                 back(entry(0, 12, *w.get(13)?, [0; 4])?, 4)?;
                 16
             }
-            19 => {
+            18 => {
                 let (back, mint, x) = (root(w, 4)?, root(w, 8)?, entry(0, 12, *w.get(13)?, [0; 4])?);
                 exits.push(Exit::of(&Crossing { to: back, data: mint, ..x }));
                 deposits.push(Crossing { data: carried(&back, &mint), ..x });
-                16
-            }
-            18 => {
-                let (to, what) = (root(w, 0)?, root(w, 12)?);
-                there.insert(to, what);
-                deposits.push(entry(0, 4, ACCOUNT, carried(&root(w, 8)?, &what))?);
                 16
             }
             14 => 20,
@@ -5449,13 +5445,20 @@ mod tests {
             a
         };
         t.batch(&[(like(1), 1), (like(2), 1)], vec![], &[]);
-        assert!([1, 2].iter().all(|n| t.state.ledger.get(&key_of(&like(*n))).is_none()), "they go back");
+        let funded = |t: &Two| {
+            for n in [1, 2] {
+                let held = t.state.ledger.get(&key_of(&like(n))).unwrap().holds();
+                assert_eq!(net(&held, NATIVE), 1);
+            }
+        };
+        funded(&t);
         let a = t.batch(&[], vec![name("alice", 1, None), name("alice", 2, None), name("bob", 2, None), by(Fast128, "carol", 3, None)], &[]);
         assert_eq!(a.results.iter().map(Result::is_ok).collect::<Vec<_>>(), [true, false, true, false], "a name is one owner's, and its proof is as strong as the network's");
         assert!(a.results[3].as_ref().unwrap_err().contains("Fast128"));
         assert!(a.batch.claims().is_empty());
         let entries = names_of(&a.data).unwrap().entries;
         assert_eq!(entries.len(), 2);
+        funded(&t);
         let key = names::account();
         assert_eq!(t.commitment(&key), wide(&names::commitment(&t.state.names, &t.state.studio, &doors::NONE)));
         // A batch without names keeps the root, and the next with some moves it again.

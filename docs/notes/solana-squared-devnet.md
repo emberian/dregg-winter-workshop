@@ -123,9 +123,8 @@ settling falls behind by as much. Thirty addresses with two actions each use up 
 many separate ones do not. Opening an account costs nothing, and a batch has room for two that are opened by themselves, so one address can have a batch made for every two, use up the allowance in little over an hour,
 and hold newcomers up after that. What a batch costs the payer
 they can ask for as often as the sequencer's allowance has it (`[purse]`): 50 batches at once and 15 an hour, which is 0.33 SOL a day, and then deposits share a batch every four minutes, or one that is made
-because the oldest has waited for half of the vault's window. The ledger's tree has 2^32 places and an address is in the one that its first four bytes name. So somebody who sees an address before anything is at it can
-take its place with a deposit of one lamport to an address like it. What is paid to the first address then goes back to its sender, and its owner has to make an account under another number, which `CreateAccount` takes and no page or wallet offers yet. An account that is there,
-or lamports, cannot be moved out of the way.
+because the oldest has waited for half of the vault's window. Networks opened with the new state format use the hash of all 32 bytes of an address.
+Two addresses whose hashes start with the same 32 bits get a nested tree at that leaf. A deposit to one leaves the other available.
 
 **Addresses.** An account of a key is at the hash of what it is made of: its key, its first commitment and a number. So nobody has another account at it, and lamports that are paid to it
 before it is made are its own.

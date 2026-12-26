@@ -540,7 +540,7 @@ structure NewRec (S : Runtime) (g g' : GuestMem) (A : Nat → Nat) (D l : Nat) (
 theorem create_ran : createRuns 1 3 3 (.lit (.ofNat 176)) = true := by decide +kernel
 
 section
-variable {S : Runtime} {K : List UInt8 → Nat → UInt64} {g0 g g' m : GuestMem} {c D l : Nat} {A L : Nat → Nat} {ε : Env} {U : List Nat} {o : Trail} (R : Ran S g0 g g' c D l A L ε U o)
+variable {S : Runtime} {K : List UInt8 → Nat → UInt64} {Q : Asked} {g0 g g' m : GuestMem} {c D l : Nat} {A L : Nat → Nat} {ε : Env} {U : List Nat} {o : Trail} (R : Ran S g0 g g' c D l A L ε U o)
 include R
 
 /-- An account's length is as it says, and the data that it has are in its region. -/
@@ -654,7 +654,7 @@ theorem Ran.record (T : Tidy' S) (Y : SystemDoes S) (ex : ε.ext = extOf L) (p0 
 
 /-- The last entry taken is at the address of its number. -/
 theorem Ran.last (T : Tidy' S) (p1 : Place ε U g A D l c 1) (p3 : Place ε U g A D l c 3) {cl : Call} (hc : cl ∈ o.at_.log) (h : lastAt cl o = true) :
-    At S (progOf g D l) (keyOf_ g A 1) .entry ((hd hInbox).val ε - 1).toNat (keyOf_ g A 3) := by
+    At S Q (progOf g D l) (keyOf_ g A 1) .entry ((hd hInbox).val ε - 1).toNat (keyOf_ g A 3) := by
   have B := R.began; have W := R.whole; have F := B.flat
   have s1 := B.small p1.lt; have s3 := B.small p3.lt
   have i0 : input = 17179869184 := rfl
@@ -683,7 +683,7 @@ theorem Ran.last (T : Tidy' S) (p1 : Place ε U g A D l c 1) (p3 : Place ε U g 
   rw [show (8 : UInt64).toNat = 8 from rfl, Ku.dg (a := .ofNat (D + l)) (by rw [lit_toNat (by omega)]; exact off_heap (by omega)) (by rw [lit_toNat (by omega)]; omega),
     Ku.dg (a := .ofNat (A 1 + aKey)) (by rw [lit_toNat (by omega)]; exact off_heap (by omega)) (by rw [lit_toNat (by omega)]; omega), bytes_word, wAt_load Ku.flat (R.heapw H' (by decide) (by decide) wz), key] at a
   have lt := ((hd hInbox).val ε - 1).toNat_lt
-  refine ⟨by simpa [Kind.bound, Kind.bytes] using lt, ?_⟩
+  refine ⟨by simpa [Kind.has] using lt, ?_⟩
   show Derived S _ [tagB "SSQDEPST", _, leB 8 (.ofNat ((hd hInbox).val ε - 1).toNat)] _
   rw [UInt64.ofNat_toNat]; exact a
 
@@ -699,7 +699,7 @@ theorem Ran.own_ {i : Nat} (p : Place ε U g A D l c i) (h : ∀ j, j < 4 → ha
 /-- What the batches took in, by the vault's own word or the record of the last entry taken. -/
 theorem Ran.sum (T : Tidy' S) (p1 : Place ε U g A D l c 1) (p3 : Place ε U g A D l c 3) {tot : V} (h : takenIs tot o = true) : ∃ s : V, lk o vTaken = some s ∧ ((V.bin .add (was 2 vExited) tot).val ε).toNat ≤ (s.val ε).toNat ∧
     ((s.val ε = (was 2 vTaken).val ε ∧ (hd hInbox).val ε = (was 2 vInbox).val ε) ∨
-      (dw g (A 3) dSum = some (s.val ε) ∧ (hd hInbox).val ε ≠ (was 2 vInbox).val ε ∧ (Acc.mk g (A 3)).own (progOf g D l) ∧ At S (progOf g D l) (keyOf_ g A 1) .entry ((hd hInbox).val ε - 1).toNat (keyOf_ g A 3))) := by
+      (dw g (A 3) dSum = some (s.val ε) ∧ (hd hInbox).val ε ≠ (was 2 vInbox).val ε ∧ (Acc.mk g (A 3)).own (progOf g D l) ∧ At S Q (progOf g D l) (keyOf_ g A 1) .entry ((hd hInbox).val ε - 1).toNat (keyOf_ g A 3))) := by
   unfold takenIs at h
   split at h
   · rename_i s e
@@ -714,7 +714,7 @@ theorem Ran.sum (T : Tidy' S) (p1 : Place ε U g A D l c 1) (p3 : Place ε U g A
 
 /-- What waits. -/
 theorem Ran.waits (T : Tidy' S) (p1 : Place ε U g A D l c 1) {f : Nat} (pf : Place ε U g A D l c f) (h : waitIs (f + 1) o = true) {t : V} (ht : lk o vSettled = some t) :
-    ((was 2 vDeposits).val ε).toNat ≤ ((hd hInbox).val ε).toNat ∨ ((Acc.mk g (A f)).own (progOf g D l) ∧ At S (progOf g D l) (keyOf_ g A 1) .entry ((hd hInbox).val ε).toNat (keyOf_ g A f) ∧
+    ((was 2 vDeposits).val ε).toNat ≤ ((hd hInbox).val ε).toNat ∨ ((Acc.mk g (A f)).own (progOf g D l) ∧ At S Q (progOf g D l) (keyOf_ g A 1) .entry ((hd hInbox).val ε).toNat (keyOf_ g A f) ∧
       ∃ x, (Acc.mk g (A f)).w dSlot = some x ∧ (t.val ε).toNat ≤ x.toNat + ((was 2 vWindow).val ε).toNat + ((was 2 vKeys).val ε).toNat) := by
   simp only [waitIs, Bool.or_eq_true, Bool.and_eq_true, List.any_eq_true] at h
   rcases h with h | ⟨⟨⟨n, a⟩, ix⟩, e, he, ad, e', he', ad', l⟩
@@ -824,10 +824,10 @@ theorem Ran.withBare_ (R : Ran S g0 g g' c D l A L ε U o) (p0 : Place ε U g A 
     rw [show (V.old .b8 1 aLen).val ε = 0 from this]; rfl
 
 /-- The new record is at the address of the number that the vault had for its next batch. -/
-theorem NewRec.at_ (F : Flat g) {tot : UInt64} {rt : Nat → UInt64} (nr : NewRec S g g' A D l tot rt) {x : UInt64} (hx : dw g (A 1) vSeq = some x) : At S (progOf g D l) (keyOf_ g A 1) .batch x.toNat (keyOf_ g A 2) := by
+theorem NewRec.at_ (F : Flat g) {tot : UInt64} {rt : Nat → UInt64} (nr : NewRec S g g' A D l tot rt) {x : UInt64} (hx : dw g (A 1) vSeq = some x) : At S Q (progOf g D l) (keyOf_ g A 1) .batch x.toNat (keyOf_ g A 2) := by
   have pl := nr.place
   rw [wAt_load F (show g.load .b8 (.ofNat (A 1 + (aData + vSeq))) = some x from hx)] at pl
-  refine ⟨by have := x.toNat_lt; simpa [Kind.bound, Kind.bytes] using this, ?_⟩
+  refine ⟨by have := x.toNat_lt; simpa [Kind.has] using this, ?_⟩
   show Derived S _ [tagB "SSQBATCH", _, leB 8 (.ofNat x.toNat)] _
   rw [UInt64.ofNat_toNat]; exact pl
 
@@ -877,7 +877,7 @@ def Leaves_ (H : Comp) (N : Native Unit) (vault : Dg) (S : Runtime) (Tx : Acc �
     let Bs' := more_ (Bs ++ [es]) n
     Acts H Q N vault now (patient P more) [] (patient P' more) ∧
     Mine P' ∧ Held P' rent g' (A 1) ∧ Seat more P' Bs' g' (A 1) ∧ TagSame g g' ∧
-    Right S K Q g g' c A D l 1 P' Bs' ∧ Beside S K Q g c A D l 1 P P' Bs Bs' ∧ Foot S Tx g g' c A D l 1
+    Right S K Q g g' c A D l 1 P' Bs' ∧ Beside S K Q g c A D l 1 P P' Bs Bs' ∧ Foot S Q Tx g g' c A D l 1
 
 /-- A stale header cannot justify the post-state of a later batch. -/
 #tooth tooth_settlement_replayed :
@@ -890,7 +890,7 @@ def Leaves_ (H : Comp) (N : Native Unit) (vault : Dg) (S : Runtime) (Tx : Acc �
 
 /-- **What a settlement did to every account that it was given**, whatever the books of its vault say and whoever certified it. -/
 theorem settled_foot (T : Tidy' S) (Y : SystemDoes S) {Tx : Acc → Prop} {Ks : List Nat} {who : Nat → Nat} (kt : ∀ i ∈ K7, i ∈ Ks) (lt : ∀ i ∈ Ks, i < c) (q : SameOf Ks A who) (ex : ε.ext = extOf L)
-    (R : Ran S g0 g g' c D l A L ε (regionsOf Ks who) o) {tot : V} {rt : Nat → V} (says : settledSays Ks who tot rt o = true) : Foot S Tx g g' c A D l 1 := by
+    (R : Ran S g0 g g' c D l A L ε (regionsOf Ks who) o) {tot : V} {rt : Nat → V} (says : settledSays Ks who tot rt o = true) : Foot S Q Tx g g' c A D l 1 := by
   have B := R.began; have W := R.whole
   simp only [settledSays, restIs, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at says
   obtain ⟨⟨⟨⟨⟨⟨⟨⟨h0, h1⟩, h2⟩, -⟩, -⟩, -⟩, -⟩, -⟩, rst⟩ := says
@@ -962,7 +962,7 @@ theorem settled_kept (T : Tidy' S) (Y : SystemDoes S) {H : Comp} {N : Native Uni
       omega
   have acts : Acts H Q N vault now (patient P more) [] (patient (settledPort P ((hd hInbox).val ε).toNat es (dgOf g (.ofNat (D + hPost))) now) more) := .settle (patient P more) _ (Life.flows es) _ live on recorded cov timely
   have went : P.v.went = [] := by have := went_none (port_reached since) live; exact this
-  have F : ∀ {k x}, ¬ At S (progOf g D l) (keyOf_ g A 1) .batch Bs.length k ∨ amt (Life.flows es) = 0 → Rec S K Q (progOf g D l) (keyOf_ g A 1) P Bs k x → Rec S K Q (progOf g D l) (keyOf_ g A 1) (settledPort P ((hd hInbox).val ε).toNat es (dgOf g (.ofNat (D + hPost))) now) (Bs ++ [es]) k x := fun made r => r.settled live kp went seat.exits on made
+  have F : ∀ {k x}, ¬ At S Q (progOf g D l) (keyOf_ g A 1) .batch Bs.length k ∨ amt (Life.flows es) = 0 → Rec S K Q (progOf g D l) (keyOf_ g A 1) P Bs k x → Rec S K Q (progOf g D l) (keyOf_ g A 1) (settledPort P ((hd hInbox).val ε).toNat es (dgOf g (.ofNat (D + hPost))) now) (Bs ++ [es]) k x := fun made r => r.settled live kp went seat.exits on made
   obtain ⟨sx, sx1, sx2⟩ := seat.seq
   have es_ : (was 2 vSeq).val ε = sx := old (by decide) sx1
   have here : (Bs ++ [es])[Bs.length]? = some es := by simp
@@ -989,7 +989,7 @@ theorem settled_kept (T : Tidy' S) (Y : SystemDoes S) {H : Comp} {N : Native Uni
     rcases rst with ⟨z, -⟩ | ⟨⟨-, rc⟩, -⟩
     · exact (F (.inr (nothing z)) r).more_ n
     · have nr := R.record T Y ex p0 p1 p2 rc
-      have a : At S (progOf g D l) (keyOf_ g A 1) .batch Bs.length (keyOf_ g A 2) := sx2 ▸ nr.at_ B.flat sx1
+      have a : At S Q (progOf g D l) (keyOf_ g A 1) .batch Bs.length (keyOf_ g A 2) := sx2 ▸ nr.at_ B.flat sx1
       exact (F (.inl fun a' => ne 2 (lt _ k2) (st.addresses.one a' a)) r).more_ n
   rcases rst with ⟨z, td⟩ | ⟨⟨-, rc⟩, td⟩
   · exact right_after B st lt q H' e0 eb ex R.evs td right (fun _ _ _ s => by cases s) fun _ _ _ _ r => (F (.inr (nothing z)) r).more_ n
@@ -997,7 +997,7 @@ theorem settled_kept (T : Tidy' S) (Y : SystemDoes S) {H : Comp} {N : Native Uni
     have H2 := R.withBare_ p0 nr
     refine right_after B st lt q H2 e0 eb ex R.evs td right (fun j hj wj s => ?_) fun i hi ne y r => (F (.inl fun a' => ne 2 k2 h2 rfl (st.keys _ _ hi (lt _ k2) (st.addresses.one a' (sx2 ▸ nr.at_ B.flat sx1)))) r).more_ n
     obtain rfl : j = 2 := by have := eq_of_beq (show (j + 1 == 3) = true from s); omega
-    have a : At S (progOf g D l) (keyOf_ g A 1) .batch Bs.length (keyOf_ g A 2) := sx2 ▸ nr.at_ B.flat sx1
+    have a : At S Q (progOf g D l) (keyOf_ g A 1) .batch Bs.length (keyOf_ g A 2) := sx2 ▸ nr.at_ B.flat sx1
     refine Rec.more_ (Bs := Bs ++ [es]) ⟨fun {t m} a' _ => ?_, fun _ no => absurd nr.own no⟩ n
     obtain ⟨rfl, rfl⟩ := st.addresses.two a a'
     refine ⟨nr.tag, nr.len, es, here, paid.few, fun j e he => ?_, ?_, fun j hj => ?_, ?_⟩
@@ -1073,10 +1073,23 @@ theorem legsIn_cut {ls : List (List Nat)} {K : List Nat} {n : Nat} {J : List Joi
   unfold legsIn at *
   rw [← List.take_append_drop k ls, List.all_append, a, b]; rfl
 theorem runs_8a : legsIn ((shapes 6).take 1) K8 8 settleJ allLegs says8 = true := by decide +kernel
-theorem runs_8b : legsIn (((shapes 6).drop 1).take 40) K8 8 settleJ allLegs says8 = true := by decide +kernel
-theorem runs_8c : legsIn ((((shapes 6).drop 1).drop 40).take 80) K8 8 settleJ allLegs says8 = true := by decide +kernel
-theorem runs_8d : legsIn ((((shapes 6).drop 1).drop 40).drop 80) K8 8 settleJ allLegs says8 = true := by decide +kernel
-theorem runs_8 : legsIn (shapes K8.length) K8 8 settleJ allLegs says8 = true := legsIn_cut 1 runs_8a (legsIn_cut 40 runs_8b (legsIn_cut 80 runs_8c runs_8d))
+theorem runs_8b1 : legsIn (((shapes 6).drop 1).take 10) K8 8 settleJ allLegs says8 = true := by decide +kernel
+theorem runs_8b2 : legsIn ((((shapes 6).drop 1).drop 10).take 10) K8 8 settleJ allLegs says8 = true := by decide +kernel
+theorem runs_8b3 : legsIn (((((shapes 6).drop 1).drop 10).drop 10).take 10) K8 8 settleJ allLegs says8 = true := by decide +kernel
+theorem runs_8b4 : legsIn ((((((shapes 6).drop 1).drop 10).drop 10).drop 10).take 10) K8 8 settleJ allLegs says8 = true := by decide +kernel
+theorem runs_8b : legsIn (((shapes 6).drop 1).take 40) K8 8 settleJ allLegs says8 = true := by
+  have h1 : (((shapes 6).drop 1).take 40).take 10 = ((shapes 6).drop 1).take 10 := by rw [List.take_take]; rfl
+  have h2 : ((((shapes 6).drop 1).take 40).drop 10).take 10 = (((shapes 6).drop 1).drop 10).take 10 := by rw [List.drop_take, List.take_take]; rfl
+  have h3 : (((((shapes 6).drop 1).take 40).drop 10).drop 10).take 10 = ((((shapes 6).drop 1).drop 10).drop 10).take 10 := by simp [List.drop_take, List.drop_drop, List.take_take]
+  have h4 : (((((shapes 6).drop 1).take 40).drop 10).drop 10).drop 10 = (((((shapes 6).drop 1).drop 10).drop 10).drop 10).take 10 := by simp [List.drop_take, List.drop_drop]
+  exact legsIn_cut 10 (h1 ▸ runs_8b1) (legsIn_cut 10 (h2 ▸ runs_8b2) (legsIn_cut 10 (h3 ▸ runs_8b3) (h4 ▸ runs_8b4)))
+theorem runs_8c1 : legsIn ((((shapes 6).drop 1).drop 40).take 20) K8 8 settleJ allLegs says8 = true := by decide +kernel
+theorem runs_8c2 : legsIn (((((shapes 6).drop 1).drop 40).drop 20).take 20) K8 8 settleJ allLegs says8 = true := by decide +kernel
+theorem runs_8d : legsIn (((((shapes 6).drop 1).drop 40).drop 40).take 40) K8 8 settleJ allLegs says8 = true := by decide +kernel
+theorem runs_8e : legsIn ((((((shapes 6).drop 1).drop 40).drop 40).drop 40).take 40) K8 8 settleJ allLegs says8 = true := by decide +kernel
+theorem runs_8f : legsIn ((((((shapes 6).drop 1).drop 40).drop 40).drop 40).drop 40) K8 8 settleJ allLegs says8 = true := by decide +kernel
+theorem runs_8 : legsIn (shapes K8.length) K8 8 settleJ allLegs says8 = true :=
+  legsIn_cut 1 runs_8a (legsIn_cut 40 runs_8b (legsIn_cut 20 runs_8c1 (legsIn_cut 20 runs_8c2 (legsIn_cut 40 runs_8d (legsIn_cut 40 runs_8e runs_8f)))))
 
 /-- **What a vault that names no step ledger has for the exits of a batch**: the word of who certified it, that the header is of some exits. No check comes with such a settlement, so its accounts are
 seven. L1 compares nothing else with the root and the total that the header has. -/
@@ -1122,7 +1135,7 @@ theorem ran_of {S : Runtime} {Q : Asked} {g0 g g' : GuestMem} {c D l : Nat} {A L
 /-- **What a settlement does to the accounts of its transaction**, of any vault: with no premise on its books nor on who certified it. So the books of every other vault stay right, even where a committee signs for a header
 that is of nothing. -/
 theorem settle_foot {S : Runtime} (T : Tidy' S) (Y : SystemDoes S) {Q : Asked} {Tx : Acc → Prop} {g0 g g' : GuestMem} {c D l n : Nat} {A L : Nat → Nat} (B : Began g0 g c A L D l) (r : settle.eval S statements (n + 1) 1 g = .ok g')
-    (st : Setting S Q g g' c A D l 1) : Foot S Tx g g' c A D l 1 := by
+    (st : Setting S Q g g' c A D l 1) : Foot S Q Tx g g' c A D l 1 := by
   obtain ⟨Ks, who, o, ε, -, -, -, says, kt, lt, q, eb, ex, e0, H', log, evs, -⟩ := settle_ran T Y B r
   rcases says with ⟨-, rfl, says⟩ | ⟨-, rfl, says⟩
   · simp only [says7, Bool.and_eq_true] at says

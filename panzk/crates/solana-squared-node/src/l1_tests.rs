@@ -597,7 +597,7 @@ fn everybody_leaves(n: &Net, l: &(impl L1Adapter + Give), warp: &dyn Fn(u64) -> 
         let was = l.balance(&home).unwrap();
         let run = l.record_onetime_escape_consent(40 + i as u64, &root_of(&k), &keys[i], home, &[]).unwrap();
         let escape = |recipient| L1Action::EscapeAccount {
-            place: root_of(&k)[0] as u32,
+            key: k,
             recipient,
             escape_data: last.escape(&root_of(&k), wind_out::ONE_TIME).unwrap(),
             ed25519_consent: None,
@@ -821,18 +821,21 @@ fn a_vault_that_checks_proofs_settles_by_one() {
     assert!(calm.account(&calm.check_address().unwrap().0).unwrap().is_none());
 }
 
-/// What a stranger can put into the queue of a vault that settles by proofs, beside lamports: a message, which no program here runs; an empty address of theirs; one whose
-/// place in the ledger somebody took by a deposit to an address like it; and a token account.
+/// What a stranger can put into the queue of a vault that settles by proofs, beside lamports: two messages, which no program here runs; two empty addresses of
+/// theirs; and a token account.
 fn strangers(l: &InMemoryLiteSvmL1, tokens: (&Address, &Keypair)) {
     let (payer, ann) = (l.payer().unwrap(), Keypair::new_from_array([0x71; 32]));
     let entry = || l.record(vault::DEPOSIT_SEED, l.observe_vault().unwrap().deposits_total_count);
     let gift = |k: &Keypair| solana_system_interface::instruction::transfer(&payer.pubkey(), &k.pubkey(), l.rpc.rent_exempt_minimum(0).unwrap());
-    // A Solana message of ann's that pays, as any wallet makes one.
-    let pays = solana_system_interface::instruction::transfer(&ann.pubkey(), &Pubkey::new_from_array(B), 1_000);
-    let m = Message::new_with_blockhash(&[pays], Some(&ann.pubkey()), &Hash::default()).serialize();
-    let data = [&[vault::POST][..], &50_000u64.to_le_bytes(), ann.pubkey().as_ref(), &m].concat();
-    let accounts = vec![signer(payer), rw(l.vault()), rw(entry()), ro(SYSTEM), AccountMeta::new_readonly(ann.pubkey(), true)];
-    l.send(&[l.ix(accounts, data)], &[payer, &ann], CALL_UNITS).unwrap();
+    // Solana messages of ann's that pay, as any wallet makes them.
+    let posts = |n: u64| {
+        let pays = solana_system_interface::instruction::transfer(&ann.pubkey(), &Pubkey::new_from_array(B), n);
+        let m = Message::new_with_blockhash(&[pays], Some(&ann.pubkey()), &Hash::default()).serialize();
+        let data = [&[vault::POST][..], &50_000u64.to_le_bytes(), ann.pubkey().as_ref(), &m].concat();
+        let accounts = vec![signer(payer), rw(l.vault()), rw(entry()), ro(SYSTEM), AccountMeta::new_readonly(ann.pubkey(), true)];
+        l.send(&[l.ix(accounts, data)], &[payer, &ann], CALL_UNITS).unwrap();
+    };
+    posts(1_000);
     let away = |n: u8| {
         let k = Keypair::new_from_array([n; 32]);
         let accounts = vec![
@@ -842,10 +845,7 @@ fn strangers(l: &InMemoryLiteSvmL1, tokens: (&Address, &Keypair)) {
         l.send(&[gift(&k), l.ix(accounts, vec![crossing::TAKE])], &[payer, &k], CALL_UNITS).unwrap();
     };
     away(0x72);
-    // The first four bytes of an address are its place.
-    let mut like = Keypair::new_from_array([0x73; 32]).pubkey().to_bytes();
-    like[4..].fill(9);
-    l.deposit(1, &solana_key(&like), None).unwrap();
+    posts(2_000);
     away(0x73);
     l.send_token(tokens.0, tokens.1).unwrap();
 }
@@ -890,7 +890,7 @@ fn a_strangers_message_does_not_stop_a_vault_of_proofs() {
     let genesis = DeskState::genesis(&env, &n.manifest).unwrap();
     let (a, words) = batch(&mut env, &l, &genesis);
     let shown = Shown::of(&env, a.batch.claims(), &a.proofs).unwrap();
-    assert_eq!(shown.as_ref().unwrap().calls.len(), 2, "the message, and the address whose place is taken");
+    assert_eq!(shown.as_ref().unwrap().calls.len(), 2, "the two messages");
     assert_eq!(Shown::from_bytes(&shown.as_ref().unwrap().to_bytes()), shown);
     let action = |a: &crate::book::Assembled, w: &[Vec<u64>; 3], shown: Option<Shown>| L1Action::SettleTrustlessProof {
         header: a.header,
@@ -936,13 +936,13 @@ fn a_strangers_message_does_not_stop_a_vault_of_proofs() {
     let s = l.observe_vault().unwrap();
     assert_eq!((s.seq, s.inbox, s.pending_deposits.len()), (1, 5, 0));
 
-    // What went back is its sender's, once something is at the sender's address, and the address is home.
+    // What went back is its sender's, once something is at the sender's address.
     l.airdrop(&Keypair::new_from_array([0x71; 32]).pubkey().to_bytes(), l.rpc.rent_exempt_minimum(0).unwrap()).unwrap();
     let had = l.balance(&Keypair::new_from_array([0x71; 32]).pubkey().to_bytes()).unwrap();
     assert_eq!(a.exits.len(), 2);
     l.execute_action(&L1Action::ClaimExit { first: a.header.seq, exits: a.exits.clone(), index: 0 }).unwrap();
     assert!(l.balance(&Keypair::new_from_array([0x71; 32]).pubkey().to_bytes()).unwrap() >= had + 50_000);
-    l.execute_action(&L1Action::LandAccount { first: a.header.seq, exits: a.exits.clone(), index: 1, owner: [0; 32], data: vec![] }).unwrap();
+    l.execute_action(&L1Action::ClaimExit { first: a.header.seq, exits: a.exits.clone(), index: 1 }).unwrap();
     // The next batch settles, and so does one with a message again.
     l.warp_slots(n.manifest.slot_len).unwrap();
     let ann = Keypair::new_from_array([0x71; 32]);
@@ -1786,6 +1786,20 @@ mod by_last_proof {
     }
 }
 
+#[test]
+fn a_nested_run_item_gets_its_own_transaction() {
+    // The two addresses share a hashed digit. The first two deposits touch a single tree,
+    // the third splits a leaf, and the fourth updates the earlier account under that split.
+    let (a, b) = ([1231, 0, 0, 0], [37303, 0, 0, 0]);
+    let ledger = Ledger::genesis(vec![(a, step::account(&Keys::new([27; 32]).vk(), &[1, 0, 0, 0]))], &[]).unwrap();
+    let mut batch = Batch::new([9; 4], &ledger);
+    for key in [a, a, b, a] {
+        batch.deposit(key, 1).unwrap();
+    }
+    let items = batch.l1_items(RUN_SHOWN).unwrap();
+    assert_eq!(pack_items(&items), vec![items[..2].concat(), items[2].clone(), items[3].clone()]);
+}
+
 /// The payer of a run stops at every transaction; one that stopped after the vault settled, or in the run of another batch, leaves an account that the
 /// next attempt closes; and when the operator is gone for good, somebody else settles the batch from nothing.
 #[test]
@@ -2060,7 +2074,7 @@ fn what_waits_for_a_key_leaves_a_dead_vault() {
         let message = escape_message(&l.vault_address, &hers.address(), &homes[0]).to_vec();
         let signed = (pk, holder.sign(&message).to_bytes(), message);
         let escape_data = [last.escape(&hers.address(), wind_out::SIGNER).unwrap(), of.bytes().to_vec()].concat();
-        l.execute_action(&L1Action::EscapeUnmade { place: hers.address()[0] as u32, recipient: to, escape_data, ed25519_consent: Some((signed, vec![])), onetime_consent_run: None })
+        l.execute_action(&L1Action::EscapeUnmade { key: dsig_solana_wire::ledger_run::bytes(&hers.address()), recipient: to, escape_data, ed25519_consent: Some((signed, vec![])), onetime_consent_run: None })
     };
     refused(by_key(&hers, homes[0]), STATE);
     l.warp_slots(n.manifest.lease_slots + n.manifest.wind_slots + 1).unwrap();
@@ -2073,7 +2087,7 @@ fn what_waits_for_a_key_leaves_a_dead_vault() {
     let run = l.record_onetime_escape_consent(60, &his.address(), &keys, homes[1], &[]).unwrap();
     let leave = |recipient| {
         let escape_data = [last.escape(&his.address(), wind_out::ONE_TIME).unwrap(), his.bytes().to_vec()].concat();
-        l.execute_action(&L1Action::EscapeUnmade { place: his.address()[0] as u32, recipient, escape_data, ed25519_consent: None, onetime_consent_run: Some(run) })
+        l.execute_action(&L1Action::EscapeUnmade { key: dsig_solana_wire::ledger_run::bytes(&his.address()), recipient, escape_data, ed25519_consent: None, onetime_consent_run: Some(run) })
     };
     refused(leave(homes[0]), DENIED);
     println!("what waited for an account that was not made: {units} units for an Ed25519 key, {} for one-time keys", leave(homes[1]).unwrap());

@@ -115,7 +115,7 @@ theorem write_refines (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {c : Cx} {s : 
     (put_ : Put H Q (slotOf k) (if there then chain H (solRec k x m) else Dg.zero) (chain H (solRec k x' m')) c.acc acc')
     (hw : ChainIn H Q Dg.zero [if there then chain H (solRec k x m) else Dg.zero, chain H (solRec k x' m')])
     (ha : ChainIn H Q Dg.zero (assetOfL k)) (hn : Q c.nm k)
-    (minted : m'.a = 3#64 → m'.c = (mintOf H k).a ∧ ∃ r, Put H Q (slotOf (mintOf H k)) (mintOf H k) (mintOf H k) c.reg r)
+    (minted : m'.a = 3#64 → m'.c = (mintOf H k).a ∧ IsIn H Q (idKey (mintOf H k).a) (mintOf H k) c.reg)
     (he : ChainIn H Q c.ev [⟨6#64, 0#64, 0#64, 0#64⟩,
       chain H [if there then chain H (solRec k x m) else Dg.zero, chain H (solRec k x' m')]]) :
     ∃ it l', it.exit? = none ∧ Mid H Q cfg be
@@ -128,10 +128,10 @@ theorem write_refines (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {c : Cx} {s : 
   obtain ⟨gv, ev⟩ := solAcc_enc (k := k) (x := x') ok
   rw [← ev] at new put_
   have oldForm : (if there = true then chain H (solRec k x m) else Dg.zero) = Dg.zero ∨
-      ∃ R, R.head? = some k ∧ ChainIn H Q Dg.zero R ∧ (if there = true then chain H (solRec k x m) else Dg.zero) = chain H R := by
+      ∃ R, R.head? = some k ∧ 2 ≤ R.length ∧ ChainIn H Q Dg.zero R ∧ (if there = true then chain H (solRec k x m) else Dg.zero) = chain H R := by
     cases there with
     | false => exact .inl rfl
-    | true => exact .inr ⟨_, rfl, old, rfl⟩
+    | true => exact .inr ⟨_, rfl, by simp [solRec], old, rfl⟩
   obtain ⟨e₁, back, gl, li, ea⟩ := ledger_put nb h.ledger h.within h.acc gv new oldForm put_
   -- What was there: its holdings, and that it is no key's.
   have was : Holds (heldBy (get (wide k) l₁)) m ∧ isVk (get (wide k) l₁) = false ∧
@@ -196,10 +196,9 @@ theorem write_refines (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {c : Cx} {s : 
       rcases ok.2.2 with q | q
       · exact absurd q.1 n₁
       · exact q.1.resolve_left n₂
-    obtain ⟨as, r, known⟩ := minted t3.1
+    obtain ⟨as, known⟩ := minted t3.1
     rw [nar_wide]
-    exact ⟨t3.2.symm.trans as, set_mem nb (fun y m => (h.base.good.registry.all y m).1) h.base.within.registry h.base.reg
-      (chain_ne_zero nb ha (by simp [assetOfL])) known, ha⟩
+    exact ⟨t3.2.symm.trans as, known.mint_mem nb h.base.good.registry h.base.within.registry (chain_ne_zero nb ha (by simp [assetOfL])) h.base.reg, ha⟩
   let it : EvItem := .write k (get (wide k) l₁) (solAcc x' m')
   have hb : it.blocks H c.tx = [⟨6#64, 0#64, 0#64, 0#64⟩, chain H [if there then chain H (solRec k x m) else Dg.zero, chain H (solRec k x' m')]] := by
     show [_, chain H [leafOf H k (get (wide k) l₁), chain H (enc (wide k) (solAcc x' m'))]] = _
@@ -253,11 +252,7 @@ theorem leg_refines (nb : ¬ Broken H Q) {c : Cx} {s : L2State} {salt : Dg} {ite
       { c with acc := acc', nm := H c.nm k, fn := fn', fa := fa', fv := fv', op := 2#64
                ev := chainFrom H c.ev [⟨7#64, 0#64, 0#64, 0#64⟩, chain H (callOf c.tx k cm' d0 a d1)] }
       s salt (items ++ [it]) (gs ++ [g]) l₁ l' := by
-  obtain ⟨sibs, hs, p, p'⟩ := id put_
-  have ht := h.within.tree
-  have hr := h.acc
-  rw [← hs] at ht hr
-  obtain ⟨_, ev, _, _⟩ := path_opens nb ht p p' hr
+  have ev := put_was nb h.within.tree h.acc (.inr (val_of rfl (by simp) old)) (val_of rfl (by simp) new) put_
   obtain ⟨acct, ga, ea⟩ := get_of_leaf nb old rfl h.ledger.keys h.within.records ev.symm
   obtain ⟨v, rfl, gv, b⟩ := vk_of_enc (good_get h.ledger ga) ea tag
   have moved' := moved
@@ -270,7 +265,7 @@ theorem leg_refines (nb : ¬ Broken H Q) {c : Cx} {s : L2State} {salt : Dg} {ite
   rw [← enew] at put_ new
   have gnew : GoodVk { v with vk := wide vk, commitment := wide cm', port := adjust v.port (ofDeltas (deltasOf d0 a d1)), nonce := v.nonce + (n.toNat - m.b.toNat) + 1 } :=
     ⟨narrow_wide vk, gv.floor, narrow_wide cm', nlt, gp⟩
-  obtain ⟨_, _, gl, li, ha⟩ := ledger_put nb h.ledger h.within h.acc (.vk _ gnew) new (.inr ⟨_, rfl, old, rfl⟩) put_
+  obtain ⟨_, _, gl, li, ha⟩ := ledger_put nb h.ledger h.within h.acc (.vk _ gnew) new (.inr ⟨_, rfl, by simp [solRec], old, rfl⟩) put_
   have acc_ : ∃ q, be.leg (wide vk) (legSt c.tx k cm' d0 a d1 cm n c.slot) q = true := by
     cases signed with
     | true => obtain ⟨few, ps, path, ok⟩ := sig rfl; exact sigs.leg _ _ _ _ _ _ _ _ _ _ _ _ few ok
@@ -366,7 +361,7 @@ theorem finish_refines (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {c : Cx} {s :
     {l₁ l : Ledger} (h : Mid H Q cfg be c s salt items gs l₁ l) {fee : Word} {done' : Dg} (amount : fee.toNat < lim)
     (some_ : c.op = 2#64 ∨ c.wr = 1#64)
     (native_ : c.fn + fee = 0#64) (other : c.fv = 0#64) (fees : (c.fees + fee).toNat < lim) (named : c.nm = c.tx)
-    (put_ : Put H Q (slotOf c.tx) Dg.zero c.tx c.done done') (he : Q c.ev (evEnd fee c.slot))
+    (put_ : Enters H Q c.tx Dg.zero c.done done') (he : Q c.ev (evEnd fee c.slot))
     (held : ∀ y ∈ (if c.wr = 1#64 then [H c.ev (evEnd fee c.slot)] else []), Held H Q be c.inst y) :
     ∃ e t, exitsOf e = items.filterMap EvItem.exit? ∧ (EvItem.posted ∈ items → c.wr = 1#64 → Ordered e) ∧ apply cfg be s e = some t ∧
       Rel H Q { c with done := done', fees := c.fees + fee, op := 0#64 } t := by
@@ -397,7 +392,7 @@ theorem finish_refines (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {c : Cx} {s :
   obtain ⟨evd, once, evok⟩ := evid
   obtain ⟨hl₁, each⟩ := h.wrote.all once
   let e : Exec P := ⟨wide c.tx, ws, evd, gs, items.filterMap EvItem.exit?, fee.toNat⟩
-  have fresh := set_put nb h.base.good.done h.base.within.done (by rw [← named, k₂]; exact chain_ne_zero nb k₁ (by simp)) h.base.done put_
+  have fresh := put_.key_put nb h.base.good.done h.base.within.done (by rw [← named, k₂]; exact chain_ne_zero nb k₁ (by simp)) h.base.done
   have onceK : (ws.map (·.1)).Nodup := by
     rw [wsk]
     exact List.pairwise_map.2 ((List.pairwise_map.1 once).imp fun ne e => ne (wide_inj e))

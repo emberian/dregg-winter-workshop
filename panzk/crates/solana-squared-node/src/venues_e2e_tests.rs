@@ -874,9 +874,48 @@ fn cell_registration_and_insufficient_funds_roll_back_atomically() {
         assert!(b.transaction_with_rights(t, r).is_err());
         assert_eq!(before, b.proving_tape());
     };
+    // The low 32 bits alone cannot reserve an account or a bearer asset.
+    let mut prefix = cell.vk();
+    prefix[0] ^= 1 << 32;
+    let mut independent = Batch::new([4; 4], &genesis(&[prefix]));
+    independent.transaction_with_rights(&t, &rights).unwrap();
+    assert!(independent.ledger().is_registered(&prefix));
+    assert!(independent.ledger().is_registered(&cell.vk()));
+    assert_eq!(cell.balance(independent.ledger()).unwrap(), 11);
+    // Two issuers naming the same full asset still conflict.
     let mut occupied = cell.vk();
     occupied[2] ^= 1;
     refuse(genesis(&[occupied]), &t, &rights);
+    // Registration changes the derived issuer index in the draft only.
+    let snapshot = independent.ledger().to_snapshot_bytes();
+    let failed = independent.try_append(|draft| {
+        draft.register(occupied)?;
+        assert!(cell.balance(draft.ledger()).is_err());
+        Err(panzk_zkvm::solana_squared::step::StepError::Refused)
+    });
+    assert!(failed.is_err());
+    assert_eq!(cell.balance(independent.ledger()).unwrap(), 11);
+    let restored = Ledger::from_snapshot_bytes(&snapshot).unwrap();
+    assert_eq!(cell.balance(&restored).unwrap(), 11);
+    for i in 1..4 {
+        let mut other = cell.vk();
+        other[i] ^= 1;
+        let mut register = Batch::new([4; 4], &restored);
+        register.register(other).unwrap();
+        let data = register.proving_tape().published();
+        let mut replayed = restored.clone();
+        replayed.replay(&data).unwrap();
+        let conflict = Err(panzk_zkvm::solana_squared::step::StepError::Place);
+        assert_eq!(cell.balance(&replayed), conflict);
+        assert_eq!(cell.balance(&restored).unwrap(), 11);
+        // Also apply the same tape to a private, warm index.
+        let mut fresh = Ledger::from_snapshot_bytes(&snapshot).unwrap();
+        assert_eq!(cell.balance(&fresh).unwrap(), 11);
+        fresh.replay(&data).unwrap();
+        assert_eq!(cell.balance(&fresh), conflict);
+        assert_eq!(fresh.to_snapshot_bytes(), replayed.to_snapshot_bytes());
+        assert_eq!(cell.balance(&Ledger::from_snapshot_bytes(&fresh.to_snapshot_bytes()).unwrap()), conflict);
+    }
     let mut more = rights.clone();
     more.0[0].1 += 1;
     refuse(genesis(&[]), &t, &more);

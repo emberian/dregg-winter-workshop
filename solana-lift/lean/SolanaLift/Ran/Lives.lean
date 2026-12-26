@@ -18,7 +18,7 @@ section
 variable {out : Assembled} {Q : Asked} {I : Svm.Pubkey} {Vs : Dg → Prop} {rs : List Past_} {clock now : Nat} {W W' : World} {f g : Svm.Pubkey → Svm.Account}
 
 /-- **What else happened is a step of the life.** -/
-theorem other_step (was : Life anyDay keccak Q (dgK I) Vs out rs clock W) (on : clock ≤ now) (hw : ShowsW W f) (hw' : ShowsW W' g) (h : ∀ k, Aside I (Ours I Vs) k (f k) (g k)) : Life anyDay keccak Q (dgK I) Vs out rs now W' := by
+theorem other_step (was : Life anyDay keccak Q (dgK I) Vs out rs clock W) (on : clock ≤ now) (hw : ShowsW W f) (hw' : ShowsW W' g) (h : ∀ k, Aside I (Ours Q I Vs) k (f k) (g k)) : Life anyDay keccak Q (dgK I) Vs out rs now W' := by
   have all : ∀ (P : Dg → Prop), (∀ k, P (dgK k)) → ∀ d, P d := fun P hP d => by rw [← dgK_keyOf d]; exact hP _
   refine .other was on hw'.sound (all _ fun k own len fd => ?_) (all _ fun k no own long => ?_) (all _ fun k ours z => ?_)
   · rcases (h k).each with ⟨h1, h2, h3⟩ | ⟨h1, -⟩
@@ -34,8 +34,8 @@ theorem other_step (was : Life anyDay keccak Q (dgK I) Vs out rs clock W) (on : 
   · exact (hw'.shows_ k).nobodys_iff.2 ((h k).quiet ours ((hw.shows_ k).nobodys_iff.1 z))
 
 /-- What the tables `t` and `u` have at each address, when `u` comes from `t` while the program did not run. -/
-theorem look_aside {t u : Svm.TxnCtx} {B : Svm.Pubkey → Svm.Account} (apart : ¬ Ours I Vs Svm.Pubkey.sysvarInstructions) (o : Others I t u) (q : Quiet (Ours I Vs) t u) (h1 : (look t B Svm.Pubkey.sysvarInstructions).owner ≠ I)
-    (h2 : (look u B Svm.Pubkey.sysvarInstructions).owner ≠ I) (k : Svm.Pubkey) : Aside I (Ours I Vs) k (look t B k) (look u B k) := by
+theorem look_aside {t u : Svm.TxnCtx} {B : Svm.Pubkey → Svm.Account} (apart : ¬ Ours Q I Vs Svm.Pubkey.sysvarInstructions) (o : Others I t u) (q : Quiet (Ours Q I Vs) t u) (h1 : (look t B Svm.Pubkey.sysvarInstructions).owner ≠ I)
+    (h2 : (look u B Svm.Pubkey.sysvarInstructions).owner ≠ I) (k : Svm.Pubkey) : Aside I (Ours Q I Vs) k (look t B k) (look u B k) := by
   by_cases e : k = Svm.Pubkey.sysvarInstructions
   · subst e; exact ⟨.inr ⟨fun c => h1 c.1, fun c => absurd c h2⟩, fun c => absurd c apart⟩
   · unfold look
@@ -70,9 +70,9 @@ theorem story_mem {I : Svm.Pubkey} {Ours : Svm.Pubkey → Prop} {T u : Svm.TxnCt
       exact ⟨own, set, ok⟩
 
 /-- **The runs of one transaction.** -/
-theorem story_life_v3 (v3 : out.prog.version = .v3) {B : Svm.Pubkey → Svm.Account} (apart : ¬ Ours I Vs Svm.Pubkey.sysvarInstructions) (fitB : Fit B) {T t : Svm.TxnCtx} {l : List Course} (h : Story I (Ours I Vs) T l t) :
+theorem story_life_v3 (v3 : out.prog.version = .v3) {B : Svm.Pubkey → Svm.Account} (apart : ¬ Ours Q I Vs Svm.Pubkey.sysvarInstructions) (fitB : Fit B) {T t : Svm.TxnCtx} {l : List Course} (h : Story I (Ours Q I Vs) T l t) :
     (∀ c ∈ l, Fair out Q I Vs ⟨B, c⟩ ∧ c.clock.slot = now) → Life anyDay keccak Q (dgK I) Vs out rs now W → ShowsW W (look T B) → (look T B Svm.Pubkey.sysvarInstructions).owner ≠ I →
-      ∃ u W', Life anyDay keccak Q (dgK I) Vs out (l.reverse.map (fun c => Event.past ⟨B, c⟩) ++ rs) now W' ∧ ShowsW W' (look u B) ∧ (look u B Svm.Pubkey.sysvarInstructions).owner ≠ I ∧ Others I u t ∧ Quiet (Ours I Vs) u t := by
+      ∃ u W', Life anyDay keccak Q (dgK I) Vs out (l.reverse.map (fun c => Event.past ⟨B, c⟩) ++ rs) now W' ∧ ShowsW W' (look u B) ∧ (look u B Svm.Pubkey.sysvarInstructions).owner ≠ I ∧ Others I u t ∧ Quiet (Ours Q I Vs) u t := by
   induction h with
   | still => exact fun _ was sh told => ⟨T, W, was, sh, told, .refl I T, .refl _ T⟩
   | others _ o q ih =>
@@ -134,13 +134,13 @@ theorem story_life_v3 (v3 : out.prog.version = .v3) {B : Svm.Pubkey → Svm.Acco
         rw [Array.getElem?_eq_getElem this] at hx; cases hx
       | some a => rw [hx] at e; exact fc.told i a hki hx e
 
-theorem story_life (built : build = .ok out) {B : Svm.Pubkey → Svm.Account} (apart : ¬ Ours I Vs Svm.Pubkey.sysvarInstructions) (fitB : Fit B) {T t : Svm.TxnCtx} {l : List Course} (h : Story I (Ours I Vs) T l t) :
+theorem story_life (built : build = .ok out) {B : Svm.Pubkey → Svm.Account} (apart : ¬ Ours Q I Vs Svm.Pubkey.sysvarInstructions) (fitB : Fit B) {T t : Svm.TxnCtx} {l : List Course} (h : Story I (Ours Q I Vs) T l t) :
     (∀ c ∈ l, Fair out Q I Vs ⟨B, c⟩ ∧ c.clock.slot = now) → Life anyDay keccak Q (dgK I) Vs out rs now W → ShowsW W (look T B) → (look T B Svm.Pubkey.sysvarInstructions).owner ≠ I →
-      ∃ u W', Life anyDay keccak Q (dgK I) Vs out (l.reverse.map (fun c => Event.past ⟨B, c⟩) ++ rs) now W' ∧ ShowsW W' (look u B) ∧ (look u B Svm.Pubkey.sysvarInstructions).owner ≠ I ∧ Others I u t ∧ Quiet (Ours I Vs) u t :=
+      ∃ u W', Life anyDay keccak Q (dgK I) Vs out (l.reverse.map (fun c => Event.past ⟨B, c⟩) ++ rs) now W' ∧ ShowsW W' (look u B) ∧ (look u B Svm.Pubkey.sysvarInstructions).owner ≠ I ∧ Others I u t ∧ Quiet (Ours Q I Vs) u t :=
   story_life_v3 (built_v3 built) apart fitB h
 
 /-- **What happened on Solana is a life of the program**, as the vault's proofs have it: with the runs that there were, now, and all accounts that there are. -/
-theorem life_of_history_v3 (v3 : out.prog.version = .v3) (own : I ≠ Svm.Pubkey.systemProgram) (apart : ¬ Ours I Vs Svm.Pubkey.sysvarInstructions) {xs : List Event} {B : Svm.Pubkey → Svm.Account} (h : History out Q I Vs xs now B) :
+theorem life_of_history_v3 (v3 : out.prog.version = .v3) (own : I ≠ Svm.Pubkey.systemProgram) (apart : ¬ Ours Q I Vs Svm.Pubkey.sysvarInstructions) {xs : List Event} {B : Svm.Pubkey → Svm.Account} (h : History out Q I Vs xs now B) :
     Life anyDay keccak Q (dgK I) Vs out (xs.map Event.past) now (worldOf B) ∧ Fit B ∧ (B Svm.Pubkey.sysvarInstructions).owner ≠ I := by
   induction h with
   | @deployed B now fit none_ free =>
@@ -165,7 +165,7 @@ theorem life_of_history_v3 (v3 : out.prog.version = .v3) (own : I ≠ Svm.Pubkey
     exact other_step l2 (Nat.le_refl _) s2 (worldOf_shows fit) (look_aside apart o2 q2 t2 told)
   | between was on fit aside told ih => exact ⟨other_step ih.1 on (worldOf_shows ih.2.1) (worldOf_shows fit) aside, fit, told⟩
 
-theorem life_of_history (built : build = .ok out) (own : I ≠ Svm.Pubkey.systemProgram) (apart : ¬ Ours I Vs Svm.Pubkey.sysvarInstructions) {xs : List Event} {B : Svm.Pubkey → Svm.Account} (h : History out Q I Vs xs now B) :
+theorem life_of_history (built : build = .ok out) (own : I ≠ Svm.Pubkey.systemProgram) (apart : ¬ Ours Q I Vs Svm.Pubkey.sysvarInstructions) {xs : List Event} {B : Svm.Pubkey → Svm.Account} (h : History out Q I Vs xs now B) :
     Life anyDay keccak Q (dgK I) Vs out (xs.map Event.past) now (worldOf B) ∧ Fit B ∧ (B Svm.Pubkey.sysvarInstructions).owner ≠ I :=
   life_of_history_v3 (built_v3 built) own apart h
 end

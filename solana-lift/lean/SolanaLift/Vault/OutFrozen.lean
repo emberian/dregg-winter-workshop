@@ -10,7 +10,7 @@ import SolanaLift.Vault.OutKeys
 * `unmade`: lamports that wait at the address of an account of a key which was not made, as that account's would leave;
 * `below`: an account of a ledger below, as deep as one transaction opens, charged to it and to every ledger it lies in: the program's side of `SolanaSquaredBook.LedgersOut`.
 
-What left the account of a key is in one record of its place, whichever way it went (`wPaid` and what follows it). A Solana account is `Life.escape`'s.
+What left the account of a key is in one record of its address, whichever way it went (`wPaid` and what follows it). A Solana account is `Life.escape`'s.
 -/
 
 namespace SolanaLift.Vault.Out
@@ -53,9 +53,9 @@ def keyed (tag kept held : E) : Stm := .all [
 def account : Stm := .all [
   keyed (w8 rec_ 64) (w8 rec_ 160) (w8 rec_ 168), copy 32 (lit oKey) rec_, copy 32 (lit oVk) rec_ 0 32, copy 32 (lit oCm) rec_ 0 128]
 
-def wentSeeds (place : Nat) : List (E × E) := [(lit (nameAt 0), 8), (vault + lit aKey, 32), (lit place, 4)]
+def wentSeeds (place : Nat) : List (E × E) := [(lit (nameAt 0), 8), (vault + lit aKey, 32), (lit place, 32)]
 
-/-- `s` where the account's record is there: it is at the address of its place, whose four bytes are at `place`. -/
+/-- `s` where the account's record is there: it is at the address of the account's own, which is at `place`. -/
 def wentIn (place : Nat) (s : Stm) : Stm := .all [
   putName 0 "SSQWENT1", ifOwned went_ (.all [findPda (wentSeeds place), isPda 753 went_, must 754 (eq (w8 went_ aData) (.lit (word "SSQWENT1"))), must 754 (eq (w8 went_ aLen) (lit wentLen)), s]) .skip]
 
@@ -123,9 +123,9 @@ def escape : Stm := .all [
 def emptyData : List UInt64 := [0x8d0d4daa0a22a69f, 0xd2225da9f93fa9ce, 0x2963a44310df515a, 0x6125b3c4f7c0e17f]
 def unmadeLen := 105
 
-/-- Lamports at the address of a key whose account was not made. The record there is of lamports alone, as a Solana account's that has nothing: its place is marked with those, so what was paid one way is not
+/-- Lamports at the address of a key whose account was not made. The record there is of lamports alone, as a Solana account's that has nothing: that it was paid is noted with those, so what was paid one way is not
 paid the other. Data: how the account would ask, the opening, whether it would have a floor, its key, floor, first commitment and number, and what its kind shows. Accounts: payer (signer), vault, the
-record of the places paid, the record of what left this one, whom it is paid to, System program, the instructions sysvar. -/
+record that the address was paid, the record of what left this one, whom it is paid to, System program, the instructions sysvar. -/
 def unmade : Stm :=
   let u := at_ oUnmade
   .all [
@@ -142,8 +142,8 @@ def unmade : Stm :=
     compress fPermute (lit oLeg) (lit oZero) (lit oVk), compress fPermute (lit oLeg) (lit oLeg) u 0 0 33, compress fPermute (lit oLeg) (lit oLeg) (lit oCm), compress fPermute (lit oLeg) (lit oLeg) (lit oLast),
     same 777 32 (lit oLeg) (lit oKey),
     copy 32 (lit oName) vault 0 aKey, put oPaid 0, wentIn oKey (put oPaid (w8 went_ wPaid)), .call fTakes,
-    -- Whoever gives another account for the record finds the place marked.
-    put zPlaceOut (w4 (lit oKey)), .unless (ne (at_ oPaid) 0) leavePlace,
+    -- Whoever gives another account for the record finds that the address was paid.
+    .unless (ne (at_ oPaid) 0) (leavePlace (lit oKey)),
     put oSaid (at_ oPaid + at_ xAmount),
     .unless (eq (.bin .or (at_ oPaid) (.bin .xor (at_ oSaid) (at_ oLam))) 0) <| wentOut oKey (at_ oSaid),
     paysOut]

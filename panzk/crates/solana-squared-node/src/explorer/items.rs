@@ -106,7 +106,7 @@ pub fn steps(data: &[u8]) -> Option<Vec<Step>> {
             10 => (Some(Item::Fee { lamports: n(0)? }), 4),
             11 => (Some(Item::Upgrade { account: root(0)?, from: root(4)?, to: root(24)?, floor: named(12)?, nonce: count(31)? }), 36),
             12 => (Some(Item::Deposit { to: root(0)?, lamports: n(12)?, made: w(14)? == 0 }), 20),
-            13 => (Some(Item::Returned { lamports: n(28)? }), 40),
+            13 => (Some(Item::Arrival { account: root(0)?, lamports: n(4)? }), 16),
             14 => {
                 // As a wallet makes it: with no floor, the number zero and a plain commitment.
                 let plain = w(14)? == 0 && w(15)? == 0 && raw(8)? == [1, 0, 0, 0];
@@ -120,8 +120,7 @@ pub fn steps(data: &[u8]) -> Option<Vec<Step>> {
                 (None, 32)
             }
             17 => (Some(Item::Returned { lamports: n(12)? }), 16),
-            18 => (Some(Item::Arrival { account: root(0)?, lamports: n(4)? }), 16),
-            19 => {
+            18 => {
                 let (amount, decimals) = (n(12)?, u8::try_from(w(13)? >> 8).ok()?);
                 (Some(Item::Tokens { to: root(0)?, back: root(4)?, mint: root(8)?, amount, decimals }), 16)
             }
@@ -162,8 +161,8 @@ mod tests {
         put(&mut t, 8, 36, &[(0, 7), (9, 4), (28, (-300i64).cast_unsigned()), (31, 2 << 1 | 1)]);
         put(&mut t, 9, 16, &[(0, 8), (12, 295)]);
         put(&mut t, 10, 4, &[(0, 5)]);
-        put(&mut t, 13, 40, &[(28, 11)]);
-        put(&mut t, 19, 16, &[(0, 1), (4, 2), (8, 3), (12, 40), (13, 5 | 6 << 8)]);
+        put(&mut t, 17, 16, &[(12, 11)]);
+        put(&mut t, 18, 16, &[(0, 1), (4, 2), (8, 3), (12, 40), (13, 5 | 6 << 8)]);
         put(&mut t, 11, 36, &[(0, 7), (9, 7), (31, 1)]);
         put(&mut t, 3, 0, &[]);
         let s = steps(&bytes(&t)).unwrap();

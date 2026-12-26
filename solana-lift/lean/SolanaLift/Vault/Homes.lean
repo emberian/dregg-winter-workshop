@@ -24,38 +24,23 @@ set_option autoImplicit false
 section
 variable {S : Runtime} {n d : Nat} {g m : GuestMem}
 
-/-- The digest at `p` is the root of a state over the opening at `o`, which took in `ib` entries. -/
-def Rooted (g : GuestMem) (root : Dg) (o ib : Nat) : Prop :=
-  root = chain turbo [chain turbo [openAcc g o (slotOf (dgAt4 g (.ofNat (o + 96)))), dgAt4 g (.ofNat o), openIn g o ib], dgAt4 g (.ofNat (o + 32)), openEnd g o]
-
-theorem far_opened {p k : Nat} (h : input ≤ p) : Off openedW p k := fun w hw => by
-  have : ∀ w ∈ openedW, w.1 + w.2 ≤ input := by decide
-  exact .inr (Nat.le_trans (this w hw) h)
+/-- The digest is the root of a state over the opening at `o`, which took in `ib` entries. The opening goes up through one tree at least. -/
+def Rooted (g : GuestMem) (root : Dg) (o ib : Nat) : Prop := 1 ≤ openCount g o ∧ root = openRoot g o ib
 
 theorem heap_far {p k : Nat} (h : input ≤ p) : Off [(heap, 32768)] p k := off_heap h
-
-/-- The words of a digest that is read. -/
-theorem slot_of_low (F : Flat g) {o : Nat} {pl : UInt64} (h : g.load .b4 (.ofNat (o + 96)) = some pl) (h8 : ∃ x, wd g (o + 96) = some x) : pl.toNat = slotOf (dgAt4 g (.ofNat (o + 96))) := by
-  obtain ⟨x, hx⟩ := h8
-  rw [slot_low F hx h]
-  show _ = (dgAt4 g (.ofNat (o + 96))).a.toNat % 2 ^ depth
-  unfold dgAt4; rw [show g.load .b8 (.ofNat (o + 96)) = some x from hx]; rfl
 
 /-- An account's opening, with where the record is read from then on. -/
 theorem opened_ok {o ib : Nat} (F : Flat g) (ho : input ≤ o ∧ o < 2 ^ 41) (ha : wd g xAt = some (.ofNat o)) (hb : ∃ x, wd g zInbox = some x ∧ x.toNat = ib)
     (h : (Stm.call fAccount).eval S statements (n + 1) d g = .ok m) :
-    Keeps openedW g m ∧ wd m xAt = some (.ofNat (o + 1312)) ∧ wd m zOpening = some (.ofNat o) ∧
-      (∃ pl, g.load .b4 (.ofNat (o + 96)) = some pl ∧ ((∃ x, wd g (o + 96) = some x) → pl.toNat = slotOf (dgAt4 g (.ofNat (o + 96))) ∧ Rooted g (dgAt4 g (.ofNat zState)) o ib)) ∧
+    Keeps openedW g m ∧ wd m xAt = some (.ofNat (openPast g o)) ∧ wd m zOpening = some (.ofNat o) ∧ Rooted g (dgAt4 g (.ofNat zState)) o ib ∧
       ∀ {q : GuestMem} {w : MemWidth} {j : Nat}, Keeps [(heap, 32768)] g q → wd q zOpening = some (.ofNat o) → j < 1000 → (E.ld w rec_ j).val q = g.load w (.ofNat (o + 96 + j)) := by
   obtain ⟨n', d', m', e, r⟩ := Runs.called (fs := statements) (b := accountF) (k := []) rfl (Runs.one h)
   cases r
   cases n' with
   | zero => cases e
   | succ n' =>
-  obtain ⟨K, z, a, pl, hp, root⟩ := account_ok F ho ha hb e
-  refine ⟨K, a, z, ⟨pl, hp, fun h8 => ?_⟩, fun {q w j} Kq hz hj => ?_⟩
-  · have sl := slot_of_low F hp h8
-    exact ⟨sl, by unfold Rooted; rw [← sl]; exact root⟩
+  obtain ⟨K, z, c, a, -, root⟩ := account_ok F ho ha hb e
+  refine ⟨K, a, z, ⟨c, root⟩, fun {q w j} Kq hz hj => ?_⟩
   show (((at_ zOpening).val q).bind fun x => some (x + 96)).bind (fun a => q.load w (a + off (.ofNat j))) = _
   rw [at_val, hz]
   show q.load w (UInt64.ofNat o + .ofNat 96 + off (.ofNat j)) = _
@@ -201,9 +186,9 @@ abbrev blockAt (g : GuestMem) (o i : Nat) : Dg := dgAt4 g (.ofNat (o + 96 + 32 *
 /-- **The account is in the state that is open**, a Solana account at its own address, and all its lamports are more of what comes home. -/
 theorem sees_ok {o ib a : Nat} (F : Flat g) (ho : input ≤ o ∧ o + 1312 < 2 ^ 41) (ha : wd g xAt = some (.ofNat o)) (hb : ∃ x, wd g zInbox = some x ∧ x.toNat = ib) (hk : wd g xKey = some (.ofNat a)) (hA : input ≤ a ∧ a < 2 ^ 41)
     (h : sees.eval S statements (n + 1) d g = .ok m) : ∃ x l : UInt64, wd g zLamports = some l ∧ Rooted g (dgAt4 g (.ofNat zState)) o ib ∧ blockAt g o 0 = dgOf g (.ofNat (a + aKey)) ∧ (blockAt g o 2).a = 1#64 ∧
-      (blockAt g o 2).b = x.toBitVec ∧ wd m zLamports = some (l + x) ∧ l.toNat + x.toNat < 2 ^ 64 ∧ wd m xAt = some (.ofNat (o + 1312)) := by
+      (blockAt g o 2).b = x.toBitVec ∧ wd m zLamports = some (l + x) ∧ l.toNat + x.toNat < 2 ^ 64 ∧ wd m xAt = some (.ofNat (openPast g o)) := by
   obtain ⟨m1, h1, h⟩ := all_ok h
-  obtain ⟨K1, a1, z1, ⟨pl, hp, sl⟩, rd⟩ := opened_ok F ⟨ho.1, by omega⟩ ha hb h1
+  obtain ⟨K1, a1, z1, root, rd⟩ := opened_ok F ⟨ho.1, by omega⟩ ha hb h1
   have H1 := opened_heap K1
   obtain ⟨m2, h2, h⟩ := all_ok h
   obtain ⟨e2, sm⟩ := same_words h2
@@ -217,7 +202,6 @@ theorem sees_ok {o ib a : Nat} (F : Flat g) (ho : input ≤ o ∧ o + 1312 < 2 ^
       rw [ld_at (by rw [K1.wd F (by decide) (by decide)]; exact hk), ofNat_off _ (by simp only [aKey]; omega)] at q
       rw [← q, Nat.add_assoc]
       exact (H1.load F (by rw [lit_toNat (by simp only [aKey]; omega)]; exact heap_far (by omega))).symm
-  obtain ⟨-, root⟩ := sl (by obtain ⟨x, p, -⟩ := key 0 (by decide); exact ⟨x, p⟩)
   obtain ⟨m3, h3, h⟩ := all_ok h
   obtain ⟨t3, e3⟩ := must_ok h3
   rw [e3] at h
@@ -383,19 +367,16 @@ theorem Stood.back {q : GuestMem} {a pr : Nat} {x y : Dg} (F : Flat g) (K : Keep
 /-- **An instance is in the state that is open**, under a key; what is held for it is noted, and its own state is open, where it stands. -/
 theorem inst_ok (T : Tidy S) {i : Nat} (hi : i = 0 ∨ i = 1) {o ib a pr : Nat} (F : Flat g) (ho : input ≤ o ∧ o + 1312 < 2 ^ 41) (ha : wd g xAt = some (.ofNat o)) (hb : ∃ x, wd g zInbox = some x ∧ x.toNat = ib)
     (hc : i = 0 → wd g (table + 56) = some (.ofNat a)) (hp : wd g idAt = some (.ofNat pr)) (hA : input ≤ a ∧ a + 10328 < 2 ^ 41) (hP : input ≤ pr ∧ pr + 32 < 2 ^ 41)
-    (h : (inst i).eval S statements (n + 1) d g = .ok m) : Rooted g (dgAt4 g (.ofNat zState)) o ib ∧ ((blockAt g o 2).a = 5#64 ∨ (blockAt g o 2).a = 6#64) ∧ wd m xAt = some (.ofNat (o + 1312)) ∧
-      (∃ held, wd m (zBelow + 48 * i + 32) = some held ∧ held.toNat = lamportsOf (openRec g o)) ∧ (i = 0 → ∃ pl, wd m zBelow = some pl ∧ pl.toNat = slotOf (blockAt g o 0)) ∧
+    (h : (inst i).eval S statements (n + 1) d g = .ok m) : Rooted g (dgAt4 g (.ofNat zState)) o ib ∧ ((blockAt g o 2).a = 5#64 ∨ (blockAt g o 2).a = 6#64) ∧ wd m xAt = some (.ofNat (openPast g o)) ∧
+      (∃ held, wd m (zBelow + 48 * i + 32) = some held ∧ held.toNat = lamportsOf (openRec g o)) ∧ (i = 0 → ∀ j, j < 4 → ∃ x, wd m (zBelow + 8 * j) = some x ∧ wd g (o + 96 + 8 * j) = some x) ∧
       (i = 0 → Stood g a pr (blockAt g o 4) (dgAt4 m (.ofNat zState))) ∧ (i = 1 → dgAt4 m (.ofNat zState) = blockAt g o 4) ∧ Keeps [(heap, 32768)] g m := by
   obtain ⟨m1, h1, h⟩ := all_ok h
-  obtain ⟨K1, a1, z1, ⟨pl, hpl, sl⟩, rd⟩ := opened_ok F ⟨ho.1, by omega⟩ ha hb h1
+  obtain ⟨K1, a1, z1, root, rd⟩ := opened_ok F ⟨ho.1, by omega⟩ ha hb h1
   have H1 := opened_heap K1
   have wd8 : ∀ {q : GuestMem}, Keeps [(heap, 32768)] g q → wd q zOpening = some (.ofNat o) → ∀ j, j < 1000 → (w8 rec_ j).val q = wd g (o + 96 + j) := fun Kq z j hj => rd (w := .b8) Kq z hj
   obtain ⟨m2, h2, h⟩ := all_ok h
   obtain ⟨e2, sm⟩ := same_words h2
   rw [e2] at h
-  obtain ⟨sl, root⟩ := sl (by
-    obtain ⟨x, p, -⟩ := sm 0 (by decide)
-    exact ⟨x, (wd8 H1 z1 0 (by decide)).symm.trans p⟩)
   obtain ⟨m3, h3, h⟩ := all_ok h
   have e3 := need_same h3
   obtain ⟨t, ht, tv⟩ := need_held h3
@@ -412,17 +393,18 @@ theorem inst_ok (T : Tidy S) {i : Nat} (hi : i = 0 ∨ i = 1) {o ib a pr : Nat} 
     · exact .inl (this tv)
     · exact .inr (this tv)
   obtain ⟨m4, h4, h⟩ := all_ok h
-  -- Its place, or its name.
+  -- Its address, or its name.
   have c0 : zBelow = 12884904792 := rfl
   have ch : heap = 12884901888 := rfl
-  obtain ⟨K4, pl4⟩ : Keeps [(zBelow + 48 * i, 32)] m1 m4 ∧ (i = 0 → wd m4 zBelow = some pl) := by
+  obtain ⟨K4, pl4⟩ : Keeps [(zBelow + 48 * i, 32)] m1 m4 ∧ (i = 0 → ∀ j, j < 4 → ∃ x, wd m4 (zBelow + 8 * j) = some x ∧ wd g (o + 96 + 8 * j) = some x) := by
     rcases hi with rfl | rfl
-    · have h4 : (put zBelow (w4 rec_)).eval S statements (n + 1) d m1 = .ok m4 := h4
-      obtain ⟨v, hv, w, k, -⟩ := put_heap (p := zBelow) (by decide) K1.flat h4
-      have hv := (rd (w := .b4) (j := 0) H1 z1 (by decide)).symm.trans hv
-      have hv : g.load .b4 (.ofNat (o + 96)) = some v := hv
-      rw [hpl] at hv; cases hv
-      exact ⟨k.widen fun w hw => ⟨_, List.mem_singleton_self _, by cases List.mem_singleton.1 hw; simp only; omega⟩, fun _ => w⟩
+    · have h4 : (copy 32 (lit zBelow) rec_).eval S statements (n + 1) d m1 = .ok m4 := h4
+      obtain ⟨k, w⟩ := copied_words (out := zBelow) (e := rec_) (b := o + 96) (oe := 0) K1.flat (by decide) (fun q k => by
+        show ((at_ zOpening).val q).bind (fun x => some (x + 96)) = _
+        rw [at_val, k.wd K1.flat (by decide) (by decide), z1]; show some (UInt64.ofNat o + .ofNat 96) = _; rw [ofNat_add]) (by omega) (by decide) h4
+      refine ⟨k, fun _ j hj => ?_⟩
+      obtain ⟨x, p, q⟩ := w j hj
+      exact ⟨x, p, by rw [← H1.wd F (p := o + 96 + 8 * j) (by omega) (heap_far (by omega))]; exact q⟩
     · have h4 : (copy 32 (lit (zBelow + 48)) (lit zName)).eval S statements (n + 1) d m1 = .ok m4 := h4
       exact ⟨(foot_keeps T (n + 1) d _ _ (show (copy 32 (lit (zBelow + 48)) (lit zName)).foot = some _ from rfl) m1 m4 K1.flat h4).widen fun w hw => ⟨_, List.mem_singleton_self _, by
         revert w; decide⟩, fun h => by cases h⟩
@@ -491,11 +473,21 @@ theorem inst_ok (T : Tidy S) {i : Nat} (hi : i = 0 ∨ i = 1) {o ib a pr : Nat} 
     rw [K9.wd K8.flat (by omega) (off9 h1), K8.wd K7.flat (by omega) h2, K7.wd K6.flat (by omega) h2]
   have sf : dgAt4 m (.ofNat zState) = dgAt4 m6 (.ofNat zState) := by
     rw [K9.dg4At K8.flat (by decide) (off9 (.inl (by have : zState = 12884904592 := rfl; omega))), K8.dg4At K7.flat (by decide) (by decide), K7.dg4At K6.flat (by decide) (by decide)]
-  refine ⟨root, tag, ?_, ⟨held, w9, eh⟩, fun e => ⟨pl, ?_, sl⟩, fun e => by rw [sf]; exact st0 e, fun e => by rw [sf]; exact st1 e, (H7.trans (K8.widen fun w hw => ⟨_, List.mem_singleton_self _, by cases List.mem_singleton.1 hw; decide⟩)).trans (K9.widen fun w hw => ⟨_, List.mem_singleton_self _, by
+  refine ⟨root, tag, ?_, ⟨held, w9, eh⟩, fun e j hj => ?_, fun e => by rw [sf]; exact st0 e, fun e => by rw [sf]; exact st1 e, (H7.trans (K8.widen fun w hw => ⟨_, List.mem_singleton_self _, by cases List.mem_singleton.1 hw; decide⟩)).trans (K9.widen fun w hw => ⟨_, List.mem_singleton_self _, by
     cases List.mem_singleton.1 hw; simp only; omega⟩)⟩
   · have cx : xAt = 12884904304 := rfl
     rw [late (by decide) (.inl (by omega)) (by decide), K6.wd K5.flat (by decide) (by decide), K5.wd K4.flat (by decide) (by decide), K4.wd K1.flat (by decide) (off4 (.inl (by decide)))]; exact a1
-  · rw [late (by decide) (.inl (by omega)) (by decide), K6.wd K5.flat (by decide) (by decide), K5.wd K4.flat (by decide) (by decide)]; exact pl4 e
+  · have cz : zState = 12884904592 := rfl
+    have cp : zPort = 12884904912 := rfl
+    have co : zOne = 12884904904 := rfl
+    have o1 : ∀ {p : Nat}, zBelow ≤ p → p + 8 ≤ zBelow + 32 → Off [(zPort, 8)] p 8 ∧ Off [(zOne, 8), (zState, 32)] p 8 ∧ Off [(zState, 32)] p 8 := fun h1 h2 => by
+      refine ⟨fun w hw => ?_, fun w hw => ?_, fun w hw => ?_⟩ <;> simp only [List.mem_cons, List.not_mem_nil, or_false] at hw
+      · rw [hw]; dsimp only; omega
+      · rcases hw with rfl | rfl <;> dsimp only <;> omega
+      · rw [hw]; dsimp only; omega
+    obtain ⟨p1, p2, p3⟩ := o1 (p := zBelow + 8 * j) (by omega) (by omega)
+    obtain ⟨x, hx, hy⟩ := pl4 e j hj
+    exact ⟨x, by rw [late (by omega) (.inl (by omega)) p1, K6.wd K5.flat (by omega) p2, K5.wd K4.flat (by omega) p3]; exact hx, hy⟩
 
 theorem took_ok {o : Nat} (F : Flat g) (ho : input ≤ o ∧ o < 2 ^ 41) (ha : wd g xAt = some (.ofNat o)) (h : took.eval S statements (n + 1) d g = .ok m) :
     ∃ x, wd g o = some x ∧ wd m zInbox = some x ∧ wd m xAt = some (.ofNat (o + 8)) := by

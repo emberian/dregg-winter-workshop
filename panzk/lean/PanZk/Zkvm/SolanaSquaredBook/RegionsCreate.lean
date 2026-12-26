@@ -46,7 +46,7 @@ theorem create_paid (hs : IsComp H Q sponge) (budget : Option Nat) :
   bstep tag h18
   bstep ok h19
   bstep u h20
-  refine SemBWP.step (memberM_bwp (by wlt) (by dlt) (by dlt)) ?_
+  refine SemBWP.step (memberM_bwp hs (by wlt) (by dlt) (by dlt) (by dlt)) ?_
   intro _ _ _ _ ⟨_, h21⟩
   (try dsimp only)
   bfrag chainM_bwp hs _ (by dlt) (by dall) with k h3
@@ -58,7 +58,7 @@ theorem create_paid (hs : IsComp H Q sponge) (budget : Option Nat) :
   bfrag muxD_bwp (by wlt) (by dlt) (by dlt) with old h37
   bfrag muxD_bwp (by wlt) (by dlt) (by dlt) with pt h38
   bfrag chainM_bwp hs _ (by dlt) (by dall) with new h22
-  bfrag putM_bwp (by wlt) (by dlt) (by dlt) (by dlt) (by dlt) with acc h23
+  bfrag putM_bwp hs (by wlt) (by dlt) (by dlt) (by dlt) (by dlt) with acc h23
   bstep five h24
   bfrag chainM_bwp hs _ (by dlt) (by dall) with f h25
   refine bwp_withGuard_bind (by wlt) fun g₁ _ _ _ _ => ?_
@@ -78,8 +78,9 @@ theorem create_paid (hs : IsComp H Q sponge) (budget : Option Nat) :
   rw [h36.1] at h37
   rw [h37, h22.1] at h23
   rw [h25.1] at h26
-  obtain ⟨r, h21⟩ := h21 rfl
-  refine next.next' (.create (cw.cx V) (k.v V) (vk.v V) (fl.v V) (cm.v V) (acc.v V) r ((V how.1.id).getLsbD 0) ((V was.1.id).getLsbD 0) (V how.2.id)
+  have h21 := h21 rfl
+  rw [dw0 h0] at h21
+  refine next.next' (.create (cw.cx V) (k.v V) (vk.v V) (fl.v V) (cm.v V) (acc.v V) ((V how.1.id).getLsbD 0) ((V was.1.id).getLsbD 0) (V how.2.id)
     (V was.2.id) h2 ne (fun t => by rw [h15, t]; rfl) h21 h3.2 h3.1 h36.2 h22.2 h23 h25.2) ?_ ?_ ⟨?_, trivial, trivial⟩
   · simp only [CW.cx]
   · simp only [CW.ac, Ac.after, h27, h28, h1, w64_one]

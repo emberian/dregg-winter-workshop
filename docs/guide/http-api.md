@@ -59,7 +59,7 @@ What a node answers. A wallet asks a light client, which answers reads itself an
 
 | Field | |
 |---|---|
-| `key_hex`, `seq`, `place` | Its address, the batch this is after, its place in the tree |
+| `key_hex`, `seq` | Its address, the batch this is after |
 | `account_hex`, `opening_hex`, `package_hex` | The record, its path, and the header with certificate and sample |
 | `lamports`, `nonce`, `commitment_hex` | Read out of the record |
 | `owner_hex`, `data_hex`, `number` | Of a Solana account that came down |

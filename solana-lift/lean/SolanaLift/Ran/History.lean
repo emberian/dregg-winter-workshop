@@ -85,14 +85,14 @@ section
 variable (out : Assembled) (Q : Asked) (I : Svm.Pubkey) (Vs : Dg → Prop)
 
 /-- An address of one of the vaults, or of one of their records. -/
-def Ours (k : Svm.Pubkey) : Prop := ¬ Nowhere anyDay (dgK I) Vs (dgK k)
+def Ours (k : Svm.Pubkey) : Prop := ¬ Nowhere anyDay Q (dgK I) Vs (dgK k)
 
 /-- **What is said of a run by others than the runtime**, in the words of the vault's proofs: `made`, that an account which it made at the address of a record has that record's name, for an address is the hash of a name; `asked`, that `Q`
 has what its input opens; and `certified`, that a header which was certified for a vault without a step ledger is of some exits. -/
 structure Words (r : Past_) : Prop where
   made : ∀ {m u : Sbpf.GuestMem} {c D l : Nat} {A L : Nat → Nat}, Walks r.runtime r.input m → Began r.input m c A L D l → Leaves_ r.runtime m u → ∀ i, i < c → (Acc.mk m (A i)).nobodys → (Acc.mk u (A i)).own (dgK I) → ∀ V, Vs V →
-    ∀ {t : Kind} {n : Nat}, At anyDay (dgK I) V t n (keyOf_ m A i) → (Acc.mk u (A i)).w 0 = some (Kit.word t.tag)
-  asked : ∀ {m : Sbpf.GuestMem}, Walks r.runtime r.input m → ∀ o p y, input ≤ o → o < 2 ^ 41 → input ≤ p → wd m p = some y → ∀ b ∈ openBlocks m o (slotOf (blockAt m o 0)) y.toNat, Q b.1 b.2
+    ∀ {t : Kind} {n : Nat}, At anyDay Q (dgK I) V t n (keyOf_ m A i) → (Acc.mk u (A i)).w 0 = some (Kit.word t.tag)
+  asked : ∀ {m : Sbpf.GuestMem}, Walks r.runtime r.input m → ∀ o p y, input ≤ o → o < 2 ^ 41 → input ≤ p → wd m p = some y → ∀ b ∈ openBlocks m o y.toNat, Q b.1 b.2
   certified : ∀ {m : Sbpf.GuestMem} {c D l : Nat} {A L : Nat → Nat}, Walks r.runtime r.input m → Began r.input m c A L D l → (at_ tagAt).val m = some (.ofNat Settle.opSettle) → Settle.HeaderSays keccak m c A D
   /-- `Vs` has every vault that there is. -/
   begun : ∀ d, IsVault (r.after d) (dgK I) → Vs d
@@ -120,7 +120,7 @@ structure Fair (x : Event) : Prop where
   /-- How it invokes them: no address in its input was written over, no instruction is empty, and what it gives to be written is no program. -/
   careful : x.course.Careful
   /-- **Nobody signs for the address of a vault or a record.** -/
-  signs : ∀ (j : Nat) (a : Svm.InstrAccount) (k : Svm.Pubkey), x.course.instr.accounts[j]? = some a → a.isSigner = true → x.course.table.keys[a.indexInTxn]? = some k → ¬ Ours I Vs k
+  signs : ∀ (j : Nat) (a : Svm.InstrAccount) (k : Svm.Pubkey), x.course.instr.accounts[j]? = some a → a.isSigner = true → x.course.table.keys[a.indexInTxn]? = some k → ¬ Ours Q I Vs k
   /-- The account of the instructions is the runtime's afterwards too. -/
   told : ∀ (i : Nat) (a : Svm.Account), x.course.table.keys[i]? = some Svm.Pubkey.sysvarInstructions → x.course.done.txn.accounts[i]? = some a → a.owner ≠ I
   words : Words Q I Vs x.past
@@ -129,18 +129,18 @@ structure Fair (x : Event) : Prop where
 inductive History : List Event → Nat → (Svm.Pubkey → Svm.Account) → Prop where
   /-- The day it was deployed: it owned no account, and nobody had one at an address of its vaults' records. -/
   | deployed {B : Svm.Pubkey → Svm.Account} (now : Nat) (fit : Fit B) (none_ : ∀ k, (B k).owner ≠ I)
-      (free : ∀ V, Vs V → ∀ (t : Kind) (n : Nat) k, At anyDay (dgK I) V t n (dgK k) → (B k).owner = Svm.Pubkey.systemProgram) : History [] now B
+      (free : ∀ V, Vs V → ∀ (t : Kind) (n : Nat) k, At anyDay Q (dgK I) V t n (dgK k) → (B k).owner = Svm.Pubkey.systemProgram) : History [] now B
   /-- The entire transaction went through. The instruction budget covers the
   whole message, including instructions that do not run the vault. -/
   | transaction {xs : List Event} {clock : Nat} {B : Svm.Pubkey → Svm.Account} (was : History xs clock B) {env : Svm.ExecEnv} {tx : Svm.Txn} {writable : Array Bool} {t : Svm.TxnCtx}
       {cu : Nat} {fuel : {n : Nat // tx.instrs.size ≤ n}} {now : Nat} {l : List Course}
       (on : clock ≤ now) (slot : ∀ c ∈ l, c.clock.slot = now)
       (listed : ∀ (i : Nat) (k : Svm.Pubkey), t.keys[i]? = some k → t.accounts[i]? = some (B k)) (native : Svm.SystemNative t) (loader : Svm.Pubkey.nativeLoader ∉ t.keys)
-      (went : (Svm.runInstructions env tx writable t cu 0 fuel).status = .ok ()) (log : LogAll I (Ours I Vs) env tx writable t cu 0 fuel l) (fair : ∀ c ∈ l, Fair out Q I Vs ⟨B, c⟩)
+      (went : (Svm.runInstructions env tx writable t cu 0 fuel).status = .ok ()) (log : LogAll I (Ours Q I Vs) env tx writable t cu 0 fuel l) (fair : ∀ c ∈ l, Fair out Q I Vs ⟨B, c⟩)
       (fit : Fit (look (Svm.runInstructions env tx writable t cu 0 fuel).txn B)) (told : (look (Svm.runInstructions env tx writable t cu 0 fuel).txn B Svm.Pubkey.sysvarInstructions).owner ≠ I) :
       History (l.reverse.map (⟨B, ·⟩) ++ xs) now (look (Svm.runInstructions env tx writable t cu 0 fuel).txn B)
   /-- Between transactions: fees are taken and paid, sysvars are written, accounts without lamports are gone. -/
-  | between {xs : List Event} {clock now : Nat} {B B' : Svm.Pubkey → Svm.Account} (was : History xs clock B) (on : clock ≤ now) (fit : Fit B') (aside : ∀ k, Aside I (Ours I Vs) k (B k) (B' k))
+  | between {xs : List Event} {clock now : Nat} {B B' : Svm.Pubkey → Svm.Account} (was : History xs clock B) (on : clock ≤ now) (fit : Fit B') (aside : ∀ k, Aside I (Ours Q I Vs) k (B k) (B' k))
       (told : (B' Svm.Pubkey.sysvarInstructions).owner ≠ I) : History xs now B'
 end
 

@@ -18,13 +18,13 @@ export function evidence(b: Published): { package: Uint8Array; data: Uint8Array 
 }
 
 /** The words of each kind of item after its tag. */
-export const LENGTH: Record<number, number> = { 4: 0, 5: 32, 6: 12, 7: 24, 8: 36, 9: 16, 10: 4, 11: 36, 12: 20, 13: 40, 14: 20, 15: 8, 16: 32, 17: 16, 18: 16, 19: 16 };
+export const LENGTH: Record<number, number> = { 4: 0, 5: 32, 6: 12, 7: 24, 8: 36, 9: 16, 10: 4, 11: 36, 12: 20, 13: 16, 14: 20, 15: 8, 16: 32, 17: 16, 18: 16 };
 
 /** The digests of the transactions of a batch, in order, each once however often it was handed in: the ledger does none twice. */
 export function transactions(data: string): string[] {
   const words = data.length / 16, view = new DataView(unhex(data).buffer), out: string[] = [];
   // Past the header's cells.
-  for (let t = 20; t < words;) {
+  for (let t = 20; t + 4 <= words;) {
     const tag = Number(view.getBigUint64(8 * t, true)), length = LENGTH[tag];
     if (tag === 3) return out;
     if (length === undefined) throw new Error("The batch has an item of a kind this wallet does not know (" + tag + ").");

@@ -620,18 +620,18 @@ theorem run_leg_pays (nb : ¬ Broken H Q) {k : Nat} {c : Cx} {x : Left} {r : Dg}
       · exact .inr (up ((all t z).resolve_left (by rw [et]; exact q)) fun m l => q (mine t z m l))
     have none_ : ∀ {l : List Dg}, l = [] → ∀ z ∈ l, Other H Q z := fun e z m => by rw [e] at m; cases m
     cases step with
-    | tick _ idle | register _ _ _ idle => exact ⟨fun _ => alone idle (none_ rfl), fun b => absurd idle b⟩
+    | tick _ idle | register _ _ _ idle | mint _ _ _ idle => exact ⟨fun _ => alone idle (none_ rfl), fun b => absurd idle b⟩
     | deposit _ _ _ _ _ _ _ _ _ _ _ idle => exact ⟨fun _ => alone idle (none_ rfl), fun b => absurd idle b⟩
     | credit _ _ _ _ _ _ _ _ idle | arrive _ _ _ _ _ _ _ _ idle => exact ⟨fun _ => alone idle (none_ rfl), fun b => absurd idle b⟩
-    | refund _ _ _ _ _ _ _ _ _ _ _ _ idle | tokens _ _ _ _ _ _ _ _ idle => exact ⟨fun _ => alone idle (none_ rfl), fun b => absurd idle b⟩
+    | tokens _ _ _ _ _ _ _ _ idle => exact ⟨fun _ => alone idle (none_ rfl), fun b => absurd idle b⟩
     | bounce _ _ _ _ _ _ _ idle _ _ _ _ _ hs =>
       exact ⟨fun _ => alone idle fun z m => by rw [List.mem_singleton.1 m]; exact ⟨_, _, rfl, hs.2.2.2.1, by simp⟩, fun b => absurd idle b⟩
-    | create _ _ _ _ _ _ _ floored _ _ _ idle _ _ _ _ _ _ _ _ hf =>
+    | create _ _ _ _ _ _ floored _ _ _ idle _ _ _ _ _ _ _ _ hf =>
       refine ⟨fun _ => alone idle fun z m => ?_, fun b => absurd idle b⟩
       cases floored
       · cases m
       · rw [List.mem_singleton.1 m]; exact .of_two hf (by decide)
-    | upgrade _ _ _ _ _ _ _ _ _ _ _ signed idle _ _ _ _ _ _ _ _ _ _ hc hf =>
+    | upgrade _ _ _ _ _ _ _ _ _ _ signed idle _ _ _ _ _ _ _ _ _ _ hc hf =>
       refine ⟨fun _ => alone idle fun z m => ?_, fun b => absurd idle b⟩
       rcases List.mem_append.1 m with m | m
       · split at m
@@ -801,11 +801,11 @@ but refuses the redirected execution because its transaction names the cell. -/
     let s := { start with accounts := (thief, .vk ⟨keyUnrolled, some floor5, 100#400, [], 0⟩) :: start.accounts }
     let pay := fun k : Key => (⟨3#400, [], .builtin (),
       [⟨pool, 1#400, [⟨native, -7#64⟩], (), 0⟩, ⟨k, 95#400, [⟨native, 7#64⟩], (), 0⟩], [], 0⟩ : Exec Unit)
-    Example.cfg.names (pay thief).tx = some [cell, pool] ∧
+    Example.cfg.names (pay thief).tx = some [Example.cell, pool] ∧
     balanced (flow (pay thief) []) = true ∧
     (clear Example.cfg Example.be s (pay thief)).bind (fun u => get thief u.accounts) =
       some (.vk ⟨keyUnrolled, some floor5, 95#400, [(native, 7)], 1⟩) ∧
-    (exec Example.cfg Example.be s (pay cell)).bind (fun u => get cell u.accounts) =
+    (exec Example.cfg Example.be s (pay Example.cell)).bind (fun u => get Example.cell u.accounts) =
       some (.vk ⟨keyUnrolled, some floor5, 95#400, [(native, 7)], 1⟩) ∧
     (pay thief).does Example.cfg = false ∧
     exec Example.cfg Example.be s (pay thief) = none := by kernel_decide

@@ -5,7 +5,8 @@ use dsig_solana_wire::bridge_vault::READ;
 use dsig_solana_wire::claim_run::{self as run, bytes, dg};
 use dsig_solana_wire::crossing::{MOVER, MOVER_SEED, strict_elf};
 use dsig_solana_wire::semvm::settle;
-use dsig_solana_wire::ledger_run::{DEPTH, Dg, ZERO, chain_from, compress, wide};
+use dsig_solana_wire::places::{LEVELS, climb, digit, element, place};
+use dsig_solana_wire::ledger_run::{Dg, ZERO, chain_from, compress, wide};
 
 /// What both programs answer.
 fn told(b: &mut Both, data: Vec<u8>) -> Result<Vec<u8>, Option<u64>> {
@@ -36,12 +37,12 @@ pub fn done(n: u8) -> (Both, Vec<u8>, Dg) {
     let (acc, reg, top, salt, pay): (Dg, Dg, Dg, Dg, Dg) = ([1; 4], [2; 4], [5, 6, 7, 8], [9; 4], [10; 4]);
     let touched: Vec<Dg> = (0..n as u64).map(|i| [i + 11; 4]).collect();
     let tx = touched.iter().fold(compress(&ZERO, &compress(&salt, &pay)), |t, a| compress(&t, a));
-    let sibs: Vec<Dg> = (0..DEPTH as u64).map(|l| [l + 3; 4]).collect();
-    let root = sibs.iter().enumerate().fold(tx, |x, (l, s)| if tx[0] >> l & 1 == 1 { compress(s, &x) } else { compress(&x, s) });
+    let sibs: Vec<Dg> = (0..LEVELS as u64).map(|l| [l + 3; 4]).collect();
+    let root = climb::<()>(digit(&place(&tx), 0), element(&tx), |l| Ok(sibs[l])).unwrap();
     let a = chain_from(ZERO, &[acc, root, [top[1], 3, 0, 0]]);
     let state = wide(&chain_from(ZERO, &[a, reg, [top[0], top[2], top[3], 0]]));
     let words = |l: &[Dg]| -> Vec<u8> { l.iter().flat_map(|x| *bytes(x)).collect() };
-    let data = [&[READ, 1][..], &words(&[acc, reg, top, salt, pay]), &[n], &words(&touched), &words(&sibs)].concat();
+    let data = [&[READ, 1][..], &words(&[acc, reg, top, salt, pay]), &[n], &words(&touched), &1u64.to_le_bytes(), &words(&sibs)].concat();
     (vault_at(&state), data, salt)
 }
 pub fn an_account() -> (Both, Vec<u8>, Vec<u8>) {
@@ -60,7 +61,8 @@ fn an_account_of_the_ledger_is_told() {
         assert!(told(&mut b, d).is_err(), "byte {k}");
     }
     assert_eq!(told(&mut b, [&data[..], &[0]].concat()), Err(Some(767)));
-    assert_eq!(told(&mut b, data[..data.len() - 1].to_vec()), Err(Some(340)));
+    assert_eq!(told(&mut b, data[..data.len() - 1].to_vec()), Err(Some(338)));
+    assert_eq!(told(&mut b, data[..289].to_vec()), Err(Some(340)));
     assert_eq!((told(&mut b, vec![READ, 2]), told(&mut b, vec![READ])), (Err(Some(766)), Err(Some(764))));
     // In a frozen vault too.
     b.vault_put(v::V_FROZEN, &[1]);

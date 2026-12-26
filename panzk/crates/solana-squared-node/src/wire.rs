@@ -782,9 +782,11 @@ pub fn write_proving_tape(w: &mut BinWriter, t: &ProvingTape) {
     for f in &t.far {
         w.root(f);
     }
-    w.u32(t.refs.len() as u32);
-    for &idx in &t.refs {
-        w.u64(idx as u64);
+    for refs in [&t.refs, &t.far_refs] {
+        w.u32(refs.len() as u32);
+        for &idx in refs {
+            w.u64(idx as u64);
+        }
     }
     w.u32(t.claims.len() as u32);
     for c in &t.claims {
@@ -807,11 +809,14 @@ pub fn read_proving_tape(r: &mut BinReader<'_>) -> Option<ProvingTape> {
         return None;
     }
     let far = (0..n_far).map(|_| r.root()).collect::<Option<Vec<_>>>()?;
-    let n_refs = r.u32()? as usize;
-    if n_refs > 4 << 20 {
-        return None;
-    }
-    let refs = (0..n_refs).map(|_| r.u64().and_then(|v| usize::try_from(v).ok())).collect::<Option<Vec<_>>>()?;
+    let mut pointers = || {
+        let n = r.u32()? as usize;
+        if n > 4 << 20 {
+            return None;
+        }
+        (0..n).map(|_| r.u64().and_then(|v| usize::try_from(v).ok())).collect::<Option<Vec<_>>>()
+    };
+    let (refs, far_refs) = (pointers()?, pointers()?);
     let n_claims = r.u32()? as usize;
     if n_claims > 65_536 {
         return None;
@@ -828,7 +833,7 @@ pub fn read_proving_tape(r: &mut BinReader<'_>) -> Option<ProvingTape> {
     }
     let exits = (0..n_ex).map(|_| Some(Crossing::from_bytes(&r.fixed()?))).collect::<Option<Vec<_>>>()?;
     let acts = r.u64()?;
-    Some(ProvingTape { inst, pre, post, tape, far, refs, claims, deposits, exits, acts })
+    Some(ProvingTape { inst, pre, post, tape, far, refs, far_refs, claims, deposits, exits, acts })
 }
 
 pub fn encode_proving_tape(t: &ProvingTape) -> Vec<u8> {

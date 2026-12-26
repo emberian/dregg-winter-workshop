@@ -229,7 +229,7 @@ fn escaping() -> Case {
     let (state, opening) = crossing::state_of(1, &[[key, marked(0, crossing::COUNTERS.as_array(), &twelve), [1, crossing::LAMPORTS, 0, 0], ZERO, ZERO, ZERO]]);
     crossing::settled_at(&mut b, &state, crossing::LAMPORTS);
     b.vault_put(v::V_FROZEN, &[1]);
-    let places = at(&[v::ESCAPE_SEED, b.vault.as_ref(), &(key[0] as u32 >> v::ESCAPE_BITS).to_le_bytes()]);
+    let places = at(&[v::ESCAPE_SEED, b.vault.as_ref(), crossing::COUNTER.as_ref()]);
     let accounts = vec![by(b.payer.pubkey()), rw(b.vault), rw(places), rw(crossing::COUNTER), rw(crossing::shell()), ro(SYSTEM), ro(SYSTEM)];
     Case { before: vec![], accounts, data: crossing::escaping(&[&[0][..], &opening[0]].concat(), None, &twelve), signers: vec![], from: Some(6), b }
 }
@@ -248,7 +248,7 @@ fn escaping_from_below() -> Case {
     let (state, opening) = crossing::state_of(1, &[sol(away, 7), [dg(&child), [7; 4], [5, 3, 0, 0], ZERO, [8; 4], [1, 2 * crossing::LAMPORTS, 0, 0]]]);
     crossing::settled_at(&mut b, &state, 3 * crossing::LAMPORTS);
     b.vault_put(v::V_FROZEN, &[1]);
-    let record = at(&[v::WENT_SEED, b.vault.as_ref(), &(dg(&child)[0] as u32).to_le_bytes()]);
+    let record = at(&[v::WENT_SEED, b.vault.as_ref(), &child]);
     let went = Went { paid: 9, legs: 1, commitment: dg(&below[..32]), shown: 0 };
     b.put(record, PROGRAM, 10_000_000, [&v::WENT_SEED[..], &went.bytes()].concat());
     let found = [&[1][..], &opening[0], &child[..], own, bytes(&left), &opening[1], &6u64.to_le_bytes(), &there[0]].concat();
@@ -257,23 +257,9 @@ fn escaping_from_below() -> Case {
     let from = Address::new_from_array([0xBB; 32]);
     b.put(from, SYSTEM, 100_000_000, whole[2..].to_vec());
     let data = [&[ESCAPE, 1][..], &0u32.to_le_bytes(), &(whole.len() as u32 - 2).to_le_bytes()].concat();
-    let places = at(&[v::ESCAPE_SEED, b.vault.as_ref(), &(key[0] as u32 >> v::ESCAPE_BITS).to_le_bytes()]);
+    let places = at(&[v::ESCAPE_SEED, b.vault.as_ref(), crossing::COUNTER.as_ref()]);
     let accounts = vec![by(b.payer.pubkey()), rw(b.vault), rw(places), rw(crossing::COUNTER), rw(crossing::shell()), ro(SYSTEM), ro(from), rw(record)];
     Case { before: vec![], accounts, data, signers: vec![], from: Some(6), b }
-}
-
-/// The places that are paid of those around the account's, which is not among them.
-fn others_left(b: &mut Both, places: Address, key: u64) {
-    let mut r = [&v::ESCAPE_SEED[..], &[0x5a; 256]].concat();
-    let i = key as usize & ((1 << v::ESCAPE_BITS) - 1);
-    r[8 + i / 8] &= !(1 << (i % 8));
-    b.put(places, PROGRAM, 10_000_000, r);
-}
-
-fn escaping_after_others() -> Case {
-    let mut c = escaping();
-    others_left(&mut c.b, c.accounts[2].pubkey, dsig_solana_wire::claim_run::dg(crossing::COUNTER.as_ref())[0]);
-    c
 }
 
 /// Out of the second instance further down, out of which something was paid before.
@@ -284,7 +270,7 @@ fn escaping_from_two_below() -> Case {
     let from = Address::new_from_array([0xBB; 32]);
     b.put(from, SYSTEM, 100_000_000, whole[2..].to_vec());
     let data = [&[ESCAPE, 1][..], &0u32.to_le_bytes(), &(whole.len() as u32 - 2).to_le_bytes()].concat();
-    let places = at(&[v::ESCAPE_SEED, b.vault.as_ref(), &(dg(crossing::COUNTER.as_ref())[0] as u32 >> v::ESCAPE_BITS).to_le_bytes()]);
+    let places = at(&[v::ESCAPE_SEED, b.vault.as_ref(), crossing::COUNTER.as_ref()]);
     let mut accounts = vec![by(b.payer.pubkey()), rw(b.vault), rw(places), rw(crossing::COUNTER), rw(crossing::shell()), ro(SYSTEM), ro(from)];
     accounts.extend(records.map(rw));
     Case { before: vec![], accounts, data, signers: vec![], from: Some(6), b }
@@ -378,12 +364,6 @@ fn leaving() -> Case {
     b.vault_put(v::V_FROZEN, &[1]);
     let (accounts, data) = life::leaving(&mut b, life::who(1), 1, 4_000_000);
     plain(b, accounts, data)
-}
-
-fn leaving_after_others() -> Case {
-    let mut c = leaving();
-    others_left(&mut c.b, c.accounts[2].pubkey, dg(life::who(1).as_ref())[0]);
-    c
 }
 
 fn handing_over() -> Case {
@@ -535,8 +515,8 @@ macro_rules! each {
 }
 mod each {
     use super::mutants;
-    each! { filling 700; expiring 700; posting 700; resolving 700; expired 700; taking 700; landing 700; giving_back 700; escaping 250; escaping_after_others 500; escaping_from_below 250; escaping_from_two_below 250; reclaiming 700;
-        opening 700; depositing 700; calling 700; claiming 700; paying_the_settler 700; freezing 700; giving_a_deposit_back 700; closing_a_record 700; leaving 400; leaving_after_others 700; handing_over 700;
+    each! { filling 700; expiring 700; posting 700; resolving 700; expired 700; taking 700; landing 700; giving_back 700; escaping 250; escaping_from_below 250; escaping_from_two_below 250; reclaiming 700;
+        opening 700; depositing 700; calling 700; claiming 700; paying_the_settler 700; freezing 700; giving_a_deposit_back 700; closing_a_record 700; leaving 400; handing_over 700;
         a_last_proofs_word_taken 700; telling_deposits 700; telling_exits 700; making_it_the_vaults 700; closing_a_check 700; settling_by_a_committee 700; settling_by_stakers 700; settling_entries 700;
         staking_first 500; staking_more 500; unstaking 500; paying_a_stake_back 500; convicting 500; sharing 500; certifying 500; a_later_table 500; settling_three_batches 700;
         sending_tokens 700; fetching_tokens 700; reading_an_account 250; reading_what_ran 250; a_program_crossing 700; a_program_of_the_ledger_crossing 700; }

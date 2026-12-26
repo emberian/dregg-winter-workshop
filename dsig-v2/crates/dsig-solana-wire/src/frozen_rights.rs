@@ -9,7 +9,7 @@
 //! No price, asset, key or balance is taken on the word of who submits it. A venue that cannot pay all that it owes at that price pays nobody, so nobody gains by being first.
 
 use dsig_field::keccak::{digest50_framed as hash, turboshake256};
-use super::{Went, account, climb, held};
+use super::{Went, account, held, under};
 use crate::claim_run::{Key, Reader, Refused, bytes, dg, signer_vk};
 use crate::ledger_run::{Dg, LIMIT, ZERO, chain_from, home_of, wide};
 
@@ -101,7 +101,7 @@ impl Quote {
         let home = rec[0];
         let vk = cell_vk(&home, kind);
         let signed = rights_in(&home, &vk, &account(state, inbox, &mut r)?)?;
-        if rec[2][0] != 5 || signed >= 0 || climb(vk[0] as u32 as u64, vk, &mut r)? != reg {
+        if rec[2][0] != 5 || signed >= 0 || under(&vk, crate::places::element(&vk), &mut r)? != reg {
             return Err(Refused::Account);
         }
         let (debt, port) = (signed.unsigned_abs(), held(&rec[5]));
@@ -500,14 +500,14 @@ mod tests {
             // Anybody may make an account under a cell's key, with any commitment to begin with. Its address is of that commitment, and a cell's is of the word 0.
             [home_of(&vk[0], None, &[4, ALICE[1], ALICE[2], ALICE[3]], ALICE[0]), vk[0], [5, 0, 0, 0], ZERO, [4, ALICE[1], ALICE[2], ALICE[3]], ZERO],
         ];
-        let at = |k: &Dg| k[0] as u32 as u64;
+        let at = |k: &Dg| crate::places::digit(&crate::places::place(k), 0);
         let (accounts, paths) = tree(&records.map(|r| (at(&r[0]), chain_from(ZERO, &r))));
-        let (reg, ways) = tree(&vk.map(|k| (at(&k), k)));
+        let (reg, ways) = tree(&vk.map(|k| (at(&k), crate::places::element(&k))));
         let top = [[0; 4], reg, [1_000, 0, 5, 0]];
         let a = chain_from(ZERO, &[accounts, top[0], [0, INBOX, 0, 0]]);
         let state = wide(&chain_from(ZERO, &[a, reg, [1_000, 5, 0, 0]]));
-        let open = records.iter().zip(&paths).map(|(r, p)| flat(&[&top[..], r, p].concat())).collect();
-        Settled { state, home, vk, open, registry: ways.iter().map(|w| flat(w)).collect() }
+        let open = records.iter().zip(&paths).map(|(r, p)| [flat(&top), flat(r), 1u64.to_le_bytes().to_vec(), flat(p)].concat()).collect();
+        Settled { state, home, vk, open, registry: ways.iter().map(|w| [1u64.to_le_bytes().to_vec(), flat(w)].concat()).collect() }
     }
 
     impl Settled {

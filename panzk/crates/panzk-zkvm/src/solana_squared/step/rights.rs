@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Signed DRGRIGHT balances beside the fixed-size ordinary port.
 //!
-//! One plain VK account per (asset, owner). The registry reserves the same
-//! slot as a mint of that asset. Its other three words bind the issuer and
+//! One plain VK account per (asset, owner). The full VK identifies the
+//! registration. Its first word names the asset. The other words bind the issuer and
 //! kind, so a collision of two 63-bit asset names cannot give a second
 //! issuer authority. Creation starts the signed word at zero. No extra
 //! tree, snapshot format or replay data is needed.
@@ -21,8 +21,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::super::evidence::{Chain, Proof};
 use super::super::scoring_dealer::derive_drg_right_sub_asset;
 use super::super::{Asset, Delta};
-use super::{Account, Auth, Batch, Claim, Digest, LIMIT, Ledger, Moves, NATIVE, Root, StepError, StepLeg, Transaction, ZERO,
-    chain, digest50, home_of, narrow, place, wide};
+use super::{Account, Auth, Batch, Claim, Digest, LIMIT, Ledger, Moves, NATIVE, Root, StepError, StepLeg, Transaction,
+    chain, digest50, home_of, id_key, narrow, wide};
 
 /// Opening of a single signed cell. A shielded pool is the holder for
 /// all its notes of this asset, counted once.
@@ -31,6 +31,26 @@ pub struct OwingPort {
     pub home: Root,
     pub kind: u64,
     pub owner: Root,
+}
+
+impl Ledger {
+    // The asset namespace is narrower than the registry. Index it once per
+    // registry version without reserving the prefix of a ledger address.
+    fn check_issuer(&self, vk: &Root) -> Result<(), StepError> {
+        let issuers = self.issuers.get_or_init(|| {
+            let mut index = BTreeMap::new();
+            for (key, _) in self.registry.entries() {
+                if key[0] != NATIVE {
+                    index.entry(key[0]).and_modify(|v| *v = None).or_insert(Some(*key));
+                }
+            }
+            index.into()
+        });
+        if self.registry.get(&id_key(vk)).is_some() || issuers.get(&vk[0]).is_some_and(|v| v.as_ref() != Some(vk)) {
+            return Err(StepError::Place);
+        }
+        Ok(())
+    }
 }
 
 impl OwingPort {
@@ -59,14 +79,15 @@ impl OwingPort {
     }
 
     pub fn balance(&self, ledger: &Ledger) -> Result<i64, StepError> {
+        ledger.check_issuer(&self.vk())?;
+        self.balance_at(ledger)
+    }
+
+    fn balance_at(&self, ledger: &Ledger) -> Result<i64, StepError> {
         let vk = self.vk();
-        let registered = ledger.registry.leaf(place(&vk));
-        if registered != ZERO && registered != vk {
-            return Err(StepError::Place);
-        }
         match ledger.get(&self.key()) {
             None | Some(Account::Svm { token: None, .. }) => Ok(0),
-            Some(Account::Vk(v)) if registered == vk && v.vk == wide(&vk) && v.floor.is_none() =>
+            Some(Account::Vk(v)) if ledger.is_registered(&vk) && v.vk == wide(&vk) && v.floor.is_none() =>
                 self.read(narrow(&v.commitment).ok_or(StepError::Refused)?),
             _ => Err(StepError::Place),
         }
@@ -174,6 +195,11 @@ impl Batch {
         if !t.writes.is_empty() || t.legs.iter().any(|g| matches!(g.auth, Auth::Signed(_))) {
             return Err(StepError::Refused);
         }
+        // conserved() ensures one issuer per asset within this transaction.
+        // Check all issuers against the same registry before making any edits.
+        for (cell, _) in &rights.0 {
+            self.ledger.check_issuer(&cell.vk())?;
+        }
         let mut proofs = Vec::new();
         let mut tx = t.clone();
         for &(cell, delta) in &rights.0 {
@@ -182,14 +208,14 @@ impl Batch {
                 return Err(StepError::Refused);
             }
             let vk = cell.vk();
-            if self.ledger.registry.leaf(place(&vk)) == ZERO {
+            if !self.ledger.is_registered(&vk) {
                 self.register(vk)?;
             }
             let key = cell.key();
             if self.ledger.get(&key).and_then(Account::as_vk).is_none() {
                 self.create(vk, None, cell.state(0), cell.owner[0])?;
             }
-            let n = cell.balance(&self.ledger)?.checked_add(delta).ok_or(StepError::Refused)?;
+            let n = cell.balance_at(&self.ledger)?.checked_add(delta).ok_or(StepError::Refused)?;
             let commitment = cell.state(n);
             cell.read(commitment)?;
             tx.legs.push(StepLeg { key, commitment, moves: Moves::default(), auth: Auth::Claimed });

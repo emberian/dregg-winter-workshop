@@ -78,7 +78,7 @@ fn redeem(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
         let evidence = evidence.try_borrow()?;
         q.holder(&v[V_STATE..V_LAST_BATCH], rd_u64(&v, V_INBOX), brought(&mut Reader(data), &evidence)?, by).map_err(refused)?
     };
-    let place = q.home[0] as u32;
+    let place = &q.home;
     let before = Paid {
         units: counter(id, payer, vault, holder, bytes(&q.vk), bytes(&opened.owner))?,
         retired: counter(id, payer, vault, issuer, bytes(&q.vk), bytes(&q.home))?,

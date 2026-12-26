@@ -8,7 +8,7 @@
 //! * the spend's root is one that the settled state keeps;
 //! * neither of its two nullifiers was spent when the state was settled: for each block of the nullifiers' ladder that covers the account's
 //!   epochs, the value the nullifier would have there lies inside a gap of the block's tree ([`cover`], [`routed`]);
-//! * neither left since the freeze: the vault makes a record for each, at `[MARK_SEED, vault, the account's place, the nullifier]` (Lean `shown`);
+//! * neither left since the freeze: the vault makes a record for each, at `[MARK_SEED, vault, the account, the nullifier]` (Lean `shown`);
 //! * the port has the lamports the spend moves out, with all that left the account before ([`Went`]).
 //!
 //! The proof is checked by the slab verifier program that the account's key names, under the digest of the spend circuit's key that it
@@ -51,7 +51,7 @@ pub const OUT: u8 = 92;
 /// Close a run, for its payer. Accounts: the payer (signer), the run.
 pub const CLOSE: u8 = 93;
 
-/// That a nullifier of the account at a place left a frozen vault (Lean `shown`), at `[MARK_SEED, vault, the place, the nullifier]`. The record has no data but
+/// That a nullifier of an account left a frozen vault (Lean `shown`), at `[MARK_SEED, vault, the account, the nullifier]`. The record has no data but
 /// its name, and is made once: nothing is shown twice (Lean `no_note_leaves_twice`).
 pub const MARK_SEED: &[u8; 8] = b"SSQNFOUT";
 /// A run, at `[RUN_SEED, vault, payer, salt]`.
@@ -416,11 +416,6 @@ impl NoteOut {
         self.phase == WHOLE
     }
 
-    /// The account's place in the ledger's tree.
-    pub fn place(&self) -> u32 {
-        u32::from_le_bytes(self.account[..4].try_into().expect("4 bytes"))
-    }
-
     /// What the run reads next, all of `data`: first the notes' state ([`Self::state`]), then the blocks, one after another ([`Self::block`]).
     pub fn items(&mut self, h: &impl Blake3, data: &[u8]) -> Res {
         let mut r = Reader(data);
@@ -576,7 +571,8 @@ impl NoteOut {
 mod tests {
     use super::*;
     use crate::keccak::HostKeccak256;
-    use crate::ledger_run::{DEPTH, ZERO, chain_from, compress, wide};
+    use crate::ledger_run::{ZERO, chain_from, wide};
+    use crate::places::{EMPTY, digit, lone, place};
     use alloc::vec;
     use alloc::vec::Vec;
 
@@ -705,13 +701,11 @@ mod tests {
             let cm = dg(&digest50_framed(b"solana-squared.shielded/v3", &[&[3; 50], w.anchors.as_flattened(), &nullifiers])[..32]);
             let rec = [ACCOUNT, x, [5, 0, 0, 0], ZERO, cm, [1, port, 0, 0]];
             let mut v = chain_from(ZERO, &rec);
-            for l in 0..DEPTH {
-                v = if ACCOUNT[0] >> l & 1 == 1 { compress(&ZERO, &v) } else { compress(&v, &ZERO) };
-            }
+            v = lone(digit(&place(&ACCOUNT), 0), v);
             let a = chain_from(ZERO, &[v, [7; 4], [2, 3, 0, 0]]);
             w.state = wide(&chain_from(ZERO, &[a, [8; 4], [1, 4, 5, 0]]));
-            let blocks = [&[[7; 4], [8; 4], [1, 2, 4, 5]][..], &rec, &[ZERO; DEPTH]].concat();
-            w.account = blocks.as_flattened().iter().flat_map(|w| w.to_le_bytes()).collect();
+            let blocks = [[&[[7; 4], [8; 4], [1, 2, 4, 5]][..], &rec].concat().as_flattened(), &[1], EMPTY.as_flattened()].concat();
+            w.account = blocks.iter().flat_map(|w| w.to_le_bytes()).collect();
             w
         }
 
@@ -785,7 +779,6 @@ mod tests {
         assert_eq!(w.open(400, &[0x52; 32], &NFS).unwrap().takes(&VAULT, &TO, before, &VERIFIER, &good), Err(Refused::Order));
         // An account that a proof moved on since is at another state.
         assert_eq!(run.takes(&VAULT, &TO, Went { legs: 1, commitment: [1; 4], ..before }, &VERIFIER, &good), Err(Refused::State));
-        assert_eq!(run.place(), ACCOUNT[0] as u32);
     }
 
     /// The statement is of who is paid, how much, the root, each nullifier and each note made, the account and the ledger.

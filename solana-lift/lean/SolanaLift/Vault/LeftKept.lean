@@ -4,13 +4,14 @@ import SolanaLift.Vault.HomeWaysDeep
 /-!
 # The books after an account of the last state was paid
 
-A frozen vault pays the accounts of its last state in two ways: a Solana account at its own address (`Life.escape`), and one that had crossed, in its shell (`Crossing.escape`). Each notes that the place
-was paid, in the record of the 2,048 places around it, which it makes when there is none.
+A frozen vault pays the accounts of its last state in two ways: a Solana account at its own address (`Life.escape`), and one that had crossed, in its shell (`Crossing.escape`). Each makes the
+record that the account was paid, at an address of the account's own, where nobody was.
 -/
 
 namespace SolanaLift.Vault
 open Trjitt Trjitt.Sbpf SolanaLift.Asm Kit PanZk.Zkvm.SolanaSquared.Book Crossing Life
 open PanZk.Zkvm.HiddenSponge (turbo)
+open PanZk.Zkvm.SolanaSquared (Book.dgOf)
 
 set_option autoImplicit false
 
@@ -76,9 +77,9 @@ theorem ownX_own (h : ownX (j + 1) o = true) : (Acc.mk g (A j)).own (progOf g D 
   ownX_ok H p.base p.prog h hk (by rw [p.start]; exact hx) (by rw [p.start]; exact hy)
 
 /-- **A record at the address of its number**, made or kept: this program's, under its name, with its length; and what was done to its account. `len`: so long it was if it was there. -/
-theorem recAt_ok (hP : rProg ∈ U) (evs : ∀ e ∈ o.evs, e.holds S ε U) {V : Dg} {t : Kind} {k n : Nat} (hn : n < 2 ^ 64) (a : At S (progOf g D l) V t k (keyOf_ g A j)) (r : Rec S K Q (progOf g D l) V P Bs (keyOf_ g A j) ⟨g, A j⟩)
+theorem recAt_ok (hP : rProg ∈ U) (evs : ∀ e ∈ o.evs, e.holds S ε U) {V : Dg} {t : Kind} {k n : Nat} (hn : n < 2 ^ 64) (a : At S Q (progOf g D l) V t k (keyOf_ g A j)) (r : Rec S K Q (progOf g D l) V P Bs (keyOf_ g A j) ⟨g, A j⟩)
     (len : (Acc.mk g (A j)).own (progOf g D l) → (Acc.mk g (A j)).len = n) (h : recAt (j + 1) (Kit.word t.tag) n o = true) :
-    (Acc.mk g' (A j)).own (progOf g D l) ∧ (Acc.mk g' (A j)).w 0 = some (Kit.word t.tag) ∧ (Acc.mk g' (A j)).len = n ∧ Did S Tx (progOf g D l) V (keyOf_ g A j) ⟨g, A j⟩ ⟨g', A j⟩ := by
+    (Acc.mk g' (A j)).own (progOf g D l) ∧ (Acc.mk g' (A j)).w 0 = some (Kit.word t.tag) ∧ (Acc.mk g' (A j)).len = n ∧ Did S Q Tx (progOf g D l) V (keyOf_ g A j) ⟨g, A j⟩ ⟨g', A j⟩ := by
   have ne := fun u h => names_apart t u h
   simp only [recAt, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq] at h
   rcases h with ⟨⟨lg, fd⟩, tg⟩ | ⟨⟨⟨x, hk⟩, lk⟩, lm⟩
@@ -97,7 +98,7 @@ end
 def placeOne (who : Nat → Nat) (r : Nat) (_ : Trail) : Bool := r == who 2 + 1
 /-- No two of the accounts are one but, it may be, who pays and who is paid. -/
 def selfOnly (who : Nat → Nat) : Bool := who 0 = 0 && who 1 = 1 && who 2 = 2 && (who 3 = 3 || who 3 = 0)
-def leftSays (who : Nat → Nat) (o : Trail) : Bool := selfOnly who && tidy (who 1 + 1) [0, 1, 2, 3] who (placeOne who) o && sits (who 1 + 1) o && recAt (who 2 + 1) (Kit.word "SSQESCAP") 264 o
+def leftSays (who : Nat → Nat) (o : Trail) : Bool := selfOnly who && tidy (who 1 + 1) [0, 1, 2, 3] who (placeOne who) o && sits (who 1 + 1) o && recAt (who 2 + 1) (Kit.word "SSQESCAP") 8 o
 
 theorem escape_sure (T : Tidy' S) (Y : SystemDoes S) {N : Native Unit} {vault : Dg} (nb : ¬ Broken turbo Q) : Sure turbo N vault S Tx K Q 1 Life.escape := by
   intro g0 g g' c D l n A L B run st nz _ P Bs rent more slot now _ _ since mine _ hV seat right
@@ -114,7 +115,7 @@ theorem escape_sure (T : Tidy' S) (Y : SystemDoes S) {N : Native Unit} {vault : 
     have r0 := (Runs.one run).list
     obtain ⟨n1, d1, m1, e1, r1⟩ := Runs.cons (b := must 600 (Kit.eq (at_ countAt) 5)) (k := Life.escape.list.drop 1) r0
     rw [(must_ok e1).2] at r1
-    obtain ⟨n2, d2, m2, e2, -⟩ := Runs.cons (b := must 601 (Kit.eq ixl (lit (2 + openingLen))) ++ apart 613 [(0, 1), (0, 2), (1, 2), (0, 4), (1, 4), (2, 4), (3, 4)]) (k := Life.escape.list.drop 2) r1
+    obtain ⟨n2, d2, m2, e2, -⟩ := Runs.cons (b := must 601 (Kit.le (lit (2 + openingLen)) ixl) ++ apart 613 [(0, 1), (0, 2), (1, 2), (0, 4), (1, 4), (2, 4), (3, 4)]) (k := Life.escape.list.drop 2) r1
     obtain ⟨u, e3, e4⟩ := Res.bind_ok e2
     rw [(must_ok (n := n2) (d := d2) e3).2] at e4
     have := (apart_ran (n := n2) (d := d2) B.walked.walk.table (by decide) (by simp) e4).2 (i, 4) (by rcases (by omega : i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3) with rfl | rfl | rfl | rfl <;> simp)
@@ -152,18 +153,17 @@ theorem escape_sure (T : Tidy' S) (Y : SystemDoes S) {N : Native Unit} {vault : 
   obtain ⟨xi, i1, i2⟩ := hV.inbox
   have dlow := W.low
   have i0 : input = 17179869184 := rfl
-  have small : slotOf (dgAt4 g (.ofNat (D + 98))) < 2 ^ 32 := slot_small _
-  have a_ : ∀ {i : Nat}, i < 2 ^ 32 → Derived S (progOf g D l) [tagB "SSQESCAP", dgB (keyOf_ g A 1), leB 4 (.ofNat (i / 2048))] (keyOf_ g A 2) → At S (progOf g D l) (keyOf_ g A 1) .places (i / 2048) (keyOf_ g A 2) := fun hi d =>
-    ⟨by show _ < 2 ^ (8 * 4); omega, d⟩
-  obtain ⟨-, x, ⟨froz, -, plain_, der⟩, acts, held, places, tag, -⟩ := escape_acts (Q := Q) (N := N) (vault := vault) (now := now) T Y B run hw sm hV (by have := reached_kept (port_reached since); exact this) rfl
-    (by have := st.asked (D + 2) (A 1 + (aData + vInbox)) xi (by omega) (by omega) (by omega) i1; rw [i2] at this; exact this)
-    (fun d => ⟨fun own => ((rec2.says (a_ small d) ((own_iff st.whole B cc).2 own)).2).2.2, fun no => (rec2.unsaid (a_ small d) (Acc.nobodys.not_own (x := ⟨g, A 2⟩) no nz)).2⟩) nb
-  have a := a_ small der
+  have hQ : ∀ b ∈ openBlocks g (D + 2) P.v.inbox, Q b.1 b.2 := by have := st.asked (D + 2) (A 1 + (aData + vInbox)) xi (by omega) (by omega) (by omega) i1; rw [i2] at this; exact this
+  have a_ : Derived S (progOf g D l) [tagB "SSQESCAP", dgB (keyOf_ g A 1), dgB (Book.dgOf (slotOf (dgAt4 g (.ofNat (D + 98)))))] (keyOf_ g A 2) → At S Q (progOf g D l) (keyOf_ g A 1) .places (slotOf (dgAt4 g (.ofNat (D + 98)))) (keyOf_ g A 2) := fun d =>
+    ⟨⟨slotOf_lt _, by rw [dgOf_slotOf]; exact key_asked hQ⟩, d⟩
+  obtain ⟨-, x, ⟨froz, -, plain_, der, -, -⟩, acts, held, ⟨paid, -⟩, tag, -⟩ := escape_acts (Q := Q) (N := N) (vault := vault) (now := now) T Y B run hw sm hV (by have := reached_kept (port_reached since); exact this) rfl hQ
+    (fun d => ⟨fun own => ((rec2.says (a_ d) ((own_iff st.whole B cc).2 own)).2).2.2, fun no => (rec2.unsaid (a_ d) (Acc.nobodys.not_own (x := ⟨g, A 2⟩) no nz)).2⟩) nb
+  have a := a_ der
   have p1 := placeIn (who := who) B e0 eb (by decide : 1 < 5) (by decide : 1 ∈ [0, 1, 2, 3]) w1
   have p2 := placeIn (who := who) B e0 eb cc (by decide : 2 ∈ [0, 1, 2, 3]) w2
-  obtain ⟨own', tag', len', did⟩ := recAt_ok (Tx := Tx) st.whole B H' p2 (mem_regionsOf.2 (.inr (.inr (.inl rfl)))) evs (n := 264) (by decide) a rec2 (fun own => (rec2.says a own).2.2.1) ra
+  obtain ⟨own', tag', len', did⟩ := recAt_ok (Tx := Tx) st.whole B H' p2 (mem_regionsOf.2 (.inr (.inr (.inl rfl)))) evs (n := 8) (by decide) a rec2 (fun own => (rec2.says a own).2.2.1) ra
   have new : Rec S K Q (progOf g D l) (keyOf_ g A 1) (leftPort P (slotOf (dgAt4 g (.ofNat (D + 98)))) x) Bs (keyOf_ g A 2) ⟨g', A 2⟩ :=
-    ⟨fun {t n} a' _ => by obtain ⟨rfl, rfl⟩ := ad.two a a'; exact ⟨tag', froz, len', places⟩, fun _ no => absurd own' no⟩
+    ⟨fun {t n} a' _ => by obtain ⟨rfl, rfl⟩ := ad.two a a'; exact ⟨tag', froz, len', paid⟩, fun _ no => absurd own' no⟩
   have is2 : ∀ {j : Nat}, placeOne who (j + 1) o = true → j = 2 := fun s => by have := eq_of_beq s; omega
   refine ⟨_, Bs, _, .inr (acts.wait more), ⟨mine.1, fun e he => ?_⟩, held, Seat.stays (P := P) (P' := leftPort P _ x) H' e0 p1.there p1.base si rfl rfl rfl seat, tag,
     right_after B st lt q H' e0 eb ex evs t right (fun j hj wj s => ?_) (fun i hi ne y r => r.escaped_ plain_ fun a' => ne 2 (by decide) w2 (by simp only [placeOne, w2, beq_self_eq_true]) (st.keys _ _ hi cc (ad.one a' a))),
@@ -282,9 +282,9 @@ theorem ports_other : portsTag ≠ vaultTag_ ∧ portsTag ≠ Settle.checkTag :=
 
 /-- Such a record is at no address of the vault's records, and it was this program's under its name, or nobody's. -/
 theorem portAt_ok (W : Whole g D l) (B : Began g0 g c A L D l) {o : Trail} (H : Holds ε U o.at_.sym g') {j : Nat} (p : Place ε U g A D l c j) (hP : rProg ∈ U) (evs : ∀ e ∈ o.evs, e.holds S ε U) {V : Dg} (r : Rec S K Q (progOf g D l) V P Bs (keyOf_ g A j) ⟨g, A j⟩)
-    (made : (Acc.mk g (A j)).nobodys → (Acc.mk g' (A j)).own (progOf g D l) → ∀ {t : Kind} {n : Nat}, At S (progOf g D l) V t n (keyOf_ g A j) → (Acc.mk g' (A j)).w 0 = some (Kit.word t.tag)) (h : portAt (j + 1) o = true) :
-    (∀ {t : Kind} {n : Nat}, ¬ At S (progOf g D l) V t n (keyOf_ g A j)) ∧ Did S Tx (progOf g D l) V (keyOf_ g A j) ⟨g, A j⟩ ⟨g', A j⟩ := by
-  have here : AtName S (progOf g D l) V (keyOf_ g A j) portsTag := ⟨fun e => absurd e ports_other.1, fun t e => absurd e.symm (ports_apart t), by decide +kernel⟩
+    (made : (Acc.mk g (A j)).nobodys → (Acc.mk g' (A j)).own (progOf g D l) → ∀ {t : Kind} {n : Nat}, At S Q (progOf g D l) V t n (keyOf_ g A j) → (Acc.mk g' (A j)).w 0 = some (Kit.word t.tag)) (h : portAt (j + 1) o = true) :
+    (∀ {t : Kind} {n : Nat}, ¬ At S Q (progOf g D l) V t n (keyOf_ g A j)) ∧ Did S Q Tx (progOf g D l) V (keyOf_ g A j) ⟨g, A j⟩ ⟨g', A j⟩ := by
+  have here : AtName S Q (progOf g D l) V (keyOf_ g A j) portsTag := ⟨fun e => absurd e ports_other.1, fun t e => absurd e.symm (ports_apart t), by decide +kernel⟩
   simp only [portAt, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq] at h
   rcases h with ⟨e, tg⟩ | ⟨⟨x, tg⟩, hk⟩
   · obtain ⟨no, own⟩ := made_own W B H p hP evs e
@@ -318,11 +318,11 @@ theorem home_kept (T : Tidy' S) (Y : SystemDoes S) {N : Native Unit} {vault : Dg
       rcases h with rfl | ⟨p, y, h3, h4, rfl⟩
       · rw [← i2]; exact st.asked o (A 1 + (aData + vInbox)) xi h1 h2 (by omega) i1
       · exact st.asked o p y h1 h2 h3 h4,
-    fun i hi d => by
-      have a : At S (progOf g D l) (keyOf_ g A 1) .places (i / 2048) (keyOf_ g A 2) := ⟨by show _ < 2 ^ (8 * 4); omega, d⟩
+    fun i hi qi d => by
+      have a : At S Q (progOf g D l) (keyOf_ g A 1) .places i (keyOf_ g A 2) := ⟨⟨hi, qi⟩, d⟩
       exact ⟨fun own => (rec2.says a (owned_own st.whole B c2 own)).2.2.2, fun no => (rec2.unsaid a (Acc.nobodys.not_own (x := ⟨g, A 2⟩) no nz)).2⟩,
-    fun c8 i hi d => by
-      have a : At S (progOf g D l) (keyOf_ g A 1) .went i (keyOf_ g A 7) := ⟨hi, d⟩
+    fun c8 i hi qi d => by
+      have a : At S Q (progOf g D l) (keyOf_ g A 1) .went i (keyOf_ g A 7) := ⟨⟨hi, qi⟩, d⟩
       exact ⟨fun own => ((right 7 (by omega)).says a (owned_own st.whole B (by omega) own)).2.2.is, fun no => ((right 7 (by omega)).unsaid a (Acc.nobodys.not_own (x := ⟨g, A 7⟩) no nz)).2⟩⟩
   obtain ⟨x, ds, sh, acts, held, tag, shown, hm⟩ := home_acts (Q := Q) (N := N) (vault := vault) (now := now) T Y B run c7 hV (by have := reached_kept (port_reached since); exact this) fit mine.2 nb
   obtain ⟨who, hw, q⟩ := fit.apart
@@ -363,23 +363,23 @@ theorem home_kept (T : Tidy' S) (Y : SystemDoes S) {N : Native Unit} {vault : Dg
   have zp : rProg ∈ regionsOf (wayKs dp) who := mem_regionsOf.2 (.inr (.inr (.inl rfl)))
   have p1 := placeIn (who := who) B e0 eb c1 (five (by decide)) (wi 1 (by decide))
   have p2 := placeIn (who := who) B e0 eb c2 (five (by decide)) (wi 2 (by decide))
-  -- The record of the places.
-  have a2 : At S (progOf g D l) (keyOf_ g A 1) .places (slotOf (homeKey g A) / 2048) (keyOf_ g A 2) := ⟨by have := slot_small (homeKey g A); show _ < 2 ^ (8 * 4); omega, hm.place⟩
-  obtain ⟨own2, tag2, len2, did2⟩ := recAt_ok (Tx := Tx) st.whole B H' p2 zp evs (n := 264) (by decide) a2 rec2 (fun own => (rec2.says a2 own).2.2.1) ra
+  -- The record that it was paid.
+  have a2 : At S Q (progOf g D l) (keyOf_ g A 1) .places (slotOf (homeKey g A)) (keyOf_ g A 2) := ⟨⟨slotOf_lt _, hm.asked⟩, hm.place⟩
+  obtain ⟨own2, tag2, len2, did2⟩ := recAt_ok (Tx := Tx) st.whole B H' p2 zp evs (n := 8) (by decide) a2 rec2 (fun own => (rec2.says a2 own).2.2.1) ra
   have is : ∀ {j : Nat}, wayOf dp (j + 1) = true → j = 2 ∨ (1 ≤ dp ∧ j = 7) ∨ (2 ≤ dp ∧ j = 8) := fun {j} s => by
     simp only [wayOf, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at s; omega
   -- That of the first instance.
-  have first : 1 ≤ dp → ∃ i, At S (progOf g D l) (keyOf_ g A 1) .went i (keyOf_ g A 7) ∧ KeyAt Q P.v.root i ∧ (∀ e ∈ ds, e.1 = slotOf (homeKey g A) ∨ e.1 = i) ∧
-      Rec S K Q (progOf g D l) (keyOf_ g A 1) (homePort P ds sh x) Bs (keyOf_ g A 7) ⟨g', A 7⟩ ∧ Did S Tx (progOf g D l) (keyOf_ g A 1) (keyOf_ g A 7) ⟨g, A 7⟩ ⟨g', A 7⟩ := fun h1 => by
-    rcases way with ⟨z, -⟩ | ⟨-, i, hi, key, der, wis, each⟩
+  have first : 1 ≤ dp → ∃ i, At S Q (progOf g D l) (keyOf_ g A 1) .went i (keyOf_ g A 7) ∧ KeyAt Q P.v.root i ∧ (∀ e ∈ ds, e.1 = slotOf (homeKey g A) ∨ e.1 = i) ∧
+      Rec S K Q (progOf g D l) (keyOf_ g A 1) (homePort P ds sh x) Bs (keyOf_ g A 7) ⟨g', A 7⟩ ∧ Did S Q Tx (progOf g D l) (keyOf_ g A 1) (keyOf_ g A 7) ⟨g, A 7⟩ ⟨g', A 7⟩ := fun h1 => by
+    rcases way with ⟨z, -⟩ | ⟨-, i, hi, qi, key, der, wis, each⟩
     · omega
     have c8 : 7 < c := by omega
-    have a7 : At S (progOf g D l) (keyOf_ g A 1) .went i (keyOf_ g A 7) := ⟨hi, der⟩
+    have a7 : At S Q (progOf g D l) (keyOf_ g A 1) .went i (keyOf_ g A 7) := ⟨⟨hi, qi⟩, der⟩
     have p7 := placeIn (who := who) (Ks := wayKs dp) B e0 eb c8 (List.mem_append_left _ (List.mem_append_right _ (by simp [h1]))) (wi 7 (by decide))
     obtain ⟨own7, tag7, len7, did7⟩ := recAt_ok (Tx := Tx) st.whole B H' p7 zp evs (n := 64) (by decide) a7 (right 7 c8) (fun own => ((right 7 c8).says a7 own).2.2.size) ((Bool.or_eq_true_iff.1 ra7).resolve_left (by simp; omega))
     exact ⟨i, a7, key, each, ⟨fun {t n} a' _ => by obtain ⟨rfl, rfl⟩ := ad.two a7 a'; exact ⟨tag7, hm.frozen, len7, wis, key⟩, fun _ no => absurd own7 no⟩, did7⟩
   -- And that of the second.
-  have second : 2 ≤ dp → (∀ {t : Kind} {n : Nat}, ¬ At S (progOf g D l) (keyOf_ g A 1) t n (keyOf_ g A 8)) ∧ Did S Tx (progOf g D l) (keyOf_ g A 1) (keyOf_ g A 8) ⟨g, A 8⟩ ⟨g', A 8⟩ := fun h2 => by
+  have second : 2 ≤ dp → (∀ {t : Kind} {n : Nat}, ¬ At S Q (progOf g D l) (keyOf_ g A 1) t n (keyOf_ g A 8)) ∧ Did S Q Tx (progOf g D l) (keyOf_ g A 1) (keyOf_ g A 8) ⟨g, A 8⟩ ⟨g', A 8⟩ := fun h2 => by
     have c9 : 8 < c := by omega
     have p8 := placeIn (who := who) (Ks := wayKs dp) B e0 eb c9 (List.mem_append_right _ (by simp [h2])) (wi 8 (by decide))
     exact portAt_ok st.whole B H' p8 zp evs (right 8 c9) (st.made 8 c9) ((Bool.or_eq_true_iff.1 ra8).resolve_left (by simp; omega))
@@ -397,7 +397,7 @@ theorem home_kept (T : Tidy' S) (Y : SystemDoes S) {N : Native Unit} {vault : Dg
     right_after B st lt q' H' e0 eb ex evs t right (fun j hj wj s => ?_) (fun i hi ne y r => stay (fun e => ne 2 (five (by decide)) (wi 2 (by decide)) rfl (st.keys _ _ hi c2 e)) (fun h1 e => ne 7 (w7 h1) (wi 7 (by decide)) (by simp [wayOf, h1]) (st.keys _ _ hi (by omega) e)) r),
     fun k y ne r => stay (ne 2 c2) (fun _ => ne 7 (by omega)) r, foot_after B st.whole lt q' H' e0 eb ex evs (v := 1) (five (by decide)) (by rw [wi 1 (by decide)]; exact t) fun j hj wj s => ?_⟩
   · rcases is s with rfl | ⟨h1, rfl⟩ | ⟨h2, rfl⟩
-    · exact ⟨fun {t n} a' _ => by obtain ⟨rfl, rfl⟩ := ad.two a2 a'; exact ⟨tag2, hm.frozen, len2, hm.places⟩, fun _ no => absurd own2 no⟩
+    · exact ⟨fun {t n} a' _ => by obtain ⟨rfl, rfl⟩ := ad.two a2 a'; exact ⟨tag2, hm.frozen, len2, hm.paid⟩, fun _ no => absurd own2 no⟩
     · obtain ⟨i, -, -, -, r, -⟩ := first h1; exact r
     · exact ⟨fun a' => absurd a' (second h2).1, fun a' => absurd a' (second h2).1⟩
   · rcases is s with rfl | ⟨h1, rfl⟩ | ⟨h2, rfl⟩

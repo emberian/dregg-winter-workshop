@@ -1,4 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
+import PanZk.Zkvm.SolanaSquaredBook.RegionsTree
 import PanZk.Zkvm.SolanaSquaredBook.RefineExec
 import PanZk.Zkvm.SolanaSquaredBook.Court
 import PanZk.Zkvm.SolanaSquaredBook.RegionsItem
@@ -112,7 +113,7 @@ theorem run_refines [Nonempty P] (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {in
       obtain ⟨e, t, ex, _, ap, h'⟩ := finish_refines nb bc h amount some_ native other fees named put he hx
       exact .after ap (by rw [ex]; exact (List.append_nil _).symm) rfl
         (go t rfl h' (by rw [h'.inbox, show c.inbox.toNat = s.inbox from h.base.inbox.symm]; exact nd))
-    | upgrade _ k vk m fl cm pt vk' acc' done' r' signed idle n later tag room some_ known old new put hu hc hf putDone sig =>
+    | upgrade _ k vk m fl cm pt vk' acc' done' signed idle n later tag room some_ known old new put hu hc hf putDone sig =>
       obtain ⟨go, _⟩ := ih rfl hy
       refine ⟨fun s _ h nd => ?_, fun _ _ _ _ _ _ h _ => absurd idle h.busy⟩
       obtain ⟨a, t, ex, ap, h'⟩ := upgrade_refines nb bc h sigs later tag room some_ known old new put hu hc hf putDone sig hx
@@ -124,13 +125,6 @@ theorem run_refines [Nonempty P] (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {in
       rw [is.value] at first
       obtain ⟨t, ap, h'⟩ := credit_refines (be := be) nb bc h room amount kind fresh total held_ old new put first
       exact .after ap rfl rfl (go t idle h' (by rw [h'.inbox, succ_word room, ← h.inbox]; exact nd))
-    | refund _ k j x m fl cm pt r' back what n idle room amount other leaf taken hd =>
-      obtain ⟨go, _⟩ := ih rfl hy
-      refine ⟨fun s _ h nd => ?_, fun _ _ _ _ _ _ h _ => absurd idle h.busy⟩
-      obtain ⟨⟨d, first, is⟩, nd⟩ := NextDeposits.tail nd
-      rw [is.value] at first
-      obtain ⟨t, ap, h'⟩ := refund_refines (be := be) nb bc h room other leaf taken first
-      exact .after ap (congrArg (fun p => [p]) (givenBack_pays back n c.inbox).symm) rfl (go t idle h' (by rw [h'.inbox, succ_word room, ← h.inbox]; exact nd))
     | call _ k x m acc' back s₀ tx pay there n idle room amount kind fresh total held_ old new put hd hs hn he =>
       obtain ⟨_, go⟩ := ih rfl hy
       refine ⟨fun s _ h nd => ?_, fun _ _ _ _ _ _ h _ => absurd idle h.busy⟩
@@ -167,7 +161,7 @@ theorem run_refines [Nonempty P] (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {in
       · rw [is.account nb hd] at first
         obtain ⟨t, ap, h'⟩ := back_rel (be := be) h room first (.inr (.inr rfl))
         exact .after ap (congrArg (fun p => [p]) (givenBack_pays back n c.inbox).symm) rfl (go t idle h' (by rw [h'.inbox, succ_word room, ← h.inbox]; exact next))
-    | create _ k vk fl cm acc' r' floored there number l idle some_ plain known home at_ old new put hf =>
+    | create _ k vk fl cm acc' floored there number l idle some_ plain known home at_ old new put hf =>
       obtain ⟨go, _⟩ := ih rfl hy
       refine ⟨fun s _ h nd => ?_, fun _ _ _ _ _ _ h _ => absurd idle h.busy⟩
       obtain ⟨a, t, ex, ap, h'⟩ := create_refines nb bc h some_ plain known home at_ old new put hf hx
@@ -176,6 +170,11 @@ theorem run_refines [Nonempty P] (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {in
       obtain ⟨go, _⟩ := ih rfl hy
       refine ⟨fun s _ h nd => ?_, fun _ _ _ _ _ _ h _ => absurd idle h.busy⟩
       obtain ⟨t, ap, h'⟩ := register_refines (be := be) (cfg := cfg) nb h some_ put
+      exact .after ap rfl rfl (go t idle h' (by rw [h'.inbox, ← h.inbox]; exact nd))
+    | mint _ k reg' idle some_ hashed put =>
+      obtain ⟨go, _⟩ := ih rfl hy
+      refine ⟨fun s _ h nd => ?_, fun _ _ _ _ _ _ h _ => absurd idle h.busy⟩
+      obtain ⟨t, ap, h'⟩ := mint_refines (be := be) (cfg := cfg) nb h some_ put
       exact .after ap rfl rfl (go t idle h' (by rw [h'.inbox, ← h.inbox]; exact nd))
 
 /-- What a proof of the book from the root `pre` to `post`, for the instance `inst`, leaves: `x`. -/
@@ -186,7 +185,7 @@ def BookStep (H : Comp) (Q : Asked) (pre inst post : Dg) (x : Left) : Prop :=
 /-- The counters under a root are the state's. -/
 theorem rel_of_root (nb : ¬ Broken H Q) {c : Cx} {s : L2State} (g : Good s) (w : StateIn H Q s) (ri : RootIn H Q s)
     (h₁ : ChainIn H Q Dg.zero (accBlocks c)) (h₂ : ChainIn H Q Dg.zero (topBlocks H c)) (e : chain H (topBlocks H c) = rootOf H s) : Rel H Q c s := by
-  have e' : chain H (topBlocks H c) = chain H [nar (header (commit H) s).accountTreeRoot, treeRoot H depth (setLeaf s.registry),
+  have e' : chain H (topBlocks H c) = chain H [nar (header (commit H) s).accountTreeRoot, mapRoot H (setLeaf H s.registry),
       ⟨vaultW s.vault, w64 s.slot, w64 s.bondPool, 0#64⟩] := by
     rw [e]; simp only [rootOf, headerRoot, header, commit, nar_wide]
   have t := chain_eq nb h₂ ri.2 e'
@@ -231,7 +230,7 @@ theorem solanaSquaredStepBook_regions {sponge : SpongeRel} (hs : IsComp H Q spon
     ∀ src ∈ solanaSquaredStepBook.srcs, RegionSatisfiesContract solanaSquaredStepBook sponge (stepContracts H Q) src := by
   intro src m
   simp only [solanaSquaredStepBook, List.mem_cons, List.not_mem_nil, or_false] at m
-  rcases m with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+  rcases m with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
   · exact entry_region hs
   · exact climb_region hs
   · exact sig_region hs
@@ -245,13 +244,15 @@ theorem solanaSquaredStepBook_regions {sponge : SpongeRel} (hs : IsComp H Q spon
   · exact finish_region hs
   · exact upgrade_region hs
   · exact credit_region hs
-  · exact refund_region hs
+  · exact arrive_region hs
   · exact create_region hs
-  · exact register_region
+  · exact register_region hs
   · exact call_region hs
   · exact bounce_region hs
-  · exact arrive_region hs
   · exact tokens_region hs
+  · exact tree_region
+  · exact nest_region hs
+  · exact lone_region hs
 
 /-- The blocks a run's return names, as the public outputs. -/
 theorem entry_step {mem : Heap} {pre inst : Dg} {ret : Word} (h : Entry H Q mem pre inst ret) :
@@ -728,7 +729,7 @@ theorem sigBackend_ok (inst : Dg) : TakesSigs H Q (sigBackend H Q inst) inst whe
 At the regions themselves: for every heap, every advice and every reply consistent with them, the lane does not end with
 status `0`. -/
 
-theorem refused {sponge : SpongeRel} {src : SemSrc} {k : Nat} (three : 3 ≤ k) (ek : src.regionId = k) (en : src.ncarry = ncarry)
+theorem refused {sponge : SpongeRel} {src : SemSrc} {k : Nat} (three : 3 ≤ k ∧ k < 3 + items) (ek : src.regionId = k) (en : src.ncarry = ncarry)
     (h : RegionSatisfiesContract solanaSquaredStepBook sponge (stepContracts H Q) src) (cs : List Word) (hc : cs.length = ncarry)
     (no : ∀ x r, ¬ Run H Q k (Cx.of cs) x r) (mem : Heap) (a0 a1 fuel : Word) (rs : List Reply)
     (log : ∀ qr ∈ (evalSrc src a0 a1 fuel cs rs).log, EnvLogOk mem sponge (ContractCallOk (stepContracts H Q) mem) qr) :
@@ -736,7 +737,7 @@ theorem refused {sponge : SpongeRel} {src : SemSrc} {k : Nat} (three : 3 ≤ k) 
   intro z
   have := h mem a0 a1 fuel cs rs (hc.trans en.symm) z log
   rw [ek] at this
-  obtain ⟨x, r, run, _⟩ := item_of_call three this
+  obtain ⟨x, r, run, _⟩ := item_of_call three.1 three.2 this
   exact no x r run
 
 /-- **An execution that moved one lamport out of nowhere does not end**, whatever fee it names. -/
@@ -795,12 +796,8 @@ of: whoever has the address of an account of theirs, and hashed it, finds no oth
         ∃ n : Nat, pt = ⟨1#64, w64 n, 0#64, 0#64⟩ ∧ get (wide k) s.accounts = some (.svm n none (wide emptyData))) := by
   intro nb c c' x s h step
   cases step with
-  | create _ k vk fl cm acc' r floored there number l idle some_ plain known home at_ old new put hf =>
-    obtain ⟨sibs, hl, p, p'⟩ := id put
-    have ht := h.within.ledger.tree
-    have hr := h.acc
-    rw [← hl] at ht hr
-    have ev := (path_opens nb ht p p' hr).2.1
+  | create _ k vk fl cm acc' floored there number l idle some_ plain known home at_ old new put hf =>
+    have ev := put_was nb h.within.ledger.tree h.acc (val_if rfl (by simp [solRec]) old) (val_of rfl (by simp) new) put
     refine ⟨k, vk, fl, cm, _, _, floored, put, fun floored' vk' fl' cm' n' q e => ?_, ?_⟩
     · have t := chain_eq nb q home (e.trans at_)
       simp only [homeOf, List.cons.injEq, Dg.mk.injEq, and_true] at t
@@ -818,28 +815,33 @@ of: whoever has the address of an account of theirs, and hashed it, finds no oth
         have away := absent_of_leaf nb h.within.ledger.records ev.symm
         exact .inl ⟨trivial, get_none away, away⟩
 
-/-- **A key or a mint is registered once, and none for lamports**: what `register` adds was not there, nor anything at its place,
-and its first word, which is a mint's asset, is not zero. -/
+/-- **A key or a mint is registered once, and none for lamports**: what `register` adds was not there, nor anything kept by what it is kept by. That is the whole key, whose first word
+is not zero; or of a mint the id of its asset, which is not zero either, and then the mint's address is shown. -/
 #tooth tooth_register_twice : ¬ Broken H Q → ∀ {c c' : Cx} {x : Left} {s : L2State}, Rel H Q c s → Step H Q 15 c x c' →
-    ∃ vk : Dg, Put H Q (slotOf vk) Dg.zero vk c.reg c'.reg ∧ vk.a ≠ native ∧ wide vk ∉ s.registry ∧ (∀ y ∈ s.registry, slot y ≠ slotOf vk) := by
+    ∃ y : Digest, ((∃ vk : Dg, y = wide vk ∧ vk.a ≠ native ∧ Enters H Q vk Dg.zero c.reg c'.reg) ∨
+        ∃ k : Dg, y = mintReg (mintOf H k) ∧ (mintOf H k).a ≠ native ∧ Enters H Q (idKey (mintOf H k).a) (mintOf H k) c.reg c'.reg) ∧
+      y ∉ s.registry ∧ ∀ z ∈ s.registry, regKey z ≠ regKey y := by
   intro nb c c' x s h step
+  have apart : ∀ {y : Digest}, GoodSet (y :: s.registry) → ∀ z ∈ s.registry, regKey z ≠ regKey y := fun g z m e =>
+    (List.pairwise_cons.1 g.slots).1 z m (by rw [regNum, regNum, e])
   cases step with
   | register _ vk reg' idle some_ put =>
-    have fresh := set_put nb h.good.registry h.within.registry (fun e => some_ (by rw [e]; rfl)) h.reg put
-    refine ⟨vk, put, some_, fresh.1, fun y m e => ?_⟩
-    have := (List.pairwise_cons.1 fresh.2.1.slots).1 y m
-    rw [slot_wide] at this; exact this e.symm
+    have fresh := put.key_put nb h.good.registry h.within.registry (fun e => some_ (by rw [e]; rfl)) h.reg
+    exact ⟨_, .inl ⟨vk, rfl, some_, put⟩, fresh.1, apart fresh.2.1⟩
+  | mint _ k reg' idle some_ hashed put =>
+    have fresh := put.mint_put nb h.good.registry h.within.registry (fun e => some_ (by rw [e]; rfl)) h.reg
+    exact ⟨_, .inr ⟨k, rfl, some_, put⟩, fresh.1, apart fresh.2.1⟩
 
 /-- **A mint nobody registered is not written**, nor one whose asset is another's. -/
 #tooth tooth_an_unregistered_mint : ¬ Broken H Q → ∀ {c c' : Cx} {x : Left} {s : L2State}, Rel H Q c s → Step H Q 7 c x c' →
     ∃ k old x' m', c'.nm = H c.nm k ∧ c'.ev = chainFrom H c.ev [⟨6#64, 0#64, 0#64, 0#64⟩, chain H [old, chain H (solRec k x' m')]] ∧
-      (m'.a = 3#64 → m'.c = (mintOf H k).a ∧ wide (mintOf H k) ∈ s.registry) := by
+      (m'.a = 3#64 → m'.c = (mintOf H k).a ∧ mintReg (mintOf H k) ∈ s.registry) := by
   intro nb c c' x s h step
   cases step with
   | write _ k x m x' m' acc' there fn' fa₁ fv₁ fa' fv' first kind gone ok lamports out in_ old new put hw ha hn minted he =>
     refine ⟨k, _, x', m', rfl, rfl, fun t => ?_⟩
-    obtain ⟨a, r, known⟩ := minted t
-    exact ⟨a, set_mem nb (fun y m => (h.good.registry.all y m).1) h.within.registry h.reg (chain_ne_zero nb ha (by simp [assetOfL])) known⟩
+    obtain ⟨a, known⟩ := minted t
+    exact ⟨a, known.mint_mem nb h.good.registry h.within.registry (chain_ne_zero nb ha (by simp [assetOfL])) h.reg⟩
 
 /-- The rules are met: a run of two items from a state between actions, on any counters with room. -/
 theorem a_run (c : Cx) (idle : c.op = 0#64) (room : c.slot + 1#64 ≠ 0#64) :

@@ -2802,7 +2802,8 @@ mod tests {
     use dreggference_wire::pool5::Pool5SpendPublic;
     use dreggference_wire::pool5_banked::verify_banked_sbf;
     use dsig_solana_wire::keccak::HostKeccak256;
-    use dsig_solana_wire::ledger_run::{DEPTH, ZERO, chain_from, compress};
+    use dsig_solana_wire::ledger_run::{ZERO, chain_from};
+    use dsig_solana_wire::places::{EMPTY, digit, lone, place};
     use dsig_solana_wire::note_out::{self, NoteOut, Refused};
 
     const VAULT: Hash = [8; 32];
@@ -2813,10 +2814,10 @@ mod tests {
     fn settled(s: &Shielded, port: u64) -> ([u8; 50], Vec<u8>) {
         let rec = [s.address, short(&s.key.digest()), [5, 3, 0, 0], ZERO, s.commitment(), [1, port, 0, 0]];
         let leaf = chain_from(ZERO, &rec);
-        let accounts = (0..DEPTH).fold(leaf, |v, l| if s.address[0] >> l & 1 == 1 { compress(&ZERO, &v) } else { compress(&v, &ZERO) });
+        let accounts = lone(digit(&place(&s.address), 0), leaf);
         let a = chain_from(ZERO, &[accounts, [7; 4], [2, 3, 0, 0]]);
-        let blocks = [&[[7; 4], [8; 4], [1, 2, 4, 5]][..], &rec, &[ZERO; DEPTH]].concat();
-        (wide(&chain_from(ZERO, &[a, [8; 4], [1, 4, 5, 0]])), blocks.as_flattened().iter().flat_map(|w| w.to_le_bytes()).collect())
+        let blocks = [[&[[7; 4], [8; 4], [1, 2, 4, 5]][..], &rec].concat().as_flattened(), &[1], EMPTY.as_flattened()].concat();
+        (wide(&chain_from(ZERO, &[a, [8; 4], [1, 4, 5, 0]])), blocks.iter().flat_map(|w| w.to_le_bytes()).collect())
     }
 
     fn open(s: &Shielded, state: &[u8; 50], begun: &[u8]) -> Result<NoteOut, Refused> {
@@ -3463,6 +3464,7 @@ mod tests {
     /// code; the account's record and key; its state, and every block of its nullifiers. The run is the same bytes after each call, and neither takes a changed bit that the other refuses.
     #[test]
     fn both_vaults_read_a_note_out() {
+        use crate::solana_squared::step::{Batch, account as vk_account};
         use dsig_solana_wire::bridge_vault::{V_EXECUTION, V_FROZEN, V_INBOX, V_NAMESPACE, V_STATE, VAULT_SEED, VAULT_SPACE};
         use dsig_solana_wire::claim_run::Reader;
         use dsig_solana_wire::ledger_name::{Parts, namespace};
@@ -3486,13 +3488,28 @@ mod tests {
                 _ => (vec![0], [0; 32]),
             };
             // An account with notes spent in four epochs, the last of them its current one.
-            let mut s = Shielded::new(account().key, inst, [5, 6, 7, 8], 0);
+            let shared = turn == 0;
+            let address = if shared { [1231, 0, 0, 0] } else { [5, 6, 7, 8] };
+            let mut s = Shielded::new(account().key, inst, address, 0);
             for (i, slot) in [0, 3, 6, 23 + 40 * turn].into_iter().enumerate() {
                 s = spent(&s, &[[0x11 + i as u8; 32], [0x21 + i as u8; 32]], slot);
                 Arc::make_mut(&mut s.view).add([[0x60 + i as u8; 32]]).unwrap();
                 Arc::make_mut(&mut s.view).close();
             }
-            let (state, record) = settled(&s, 1_000);
+            let (state, record) = if shared {
+                // The second deposit splits the first leaf. Read both trees back from the settled ledger.
+                let acc = vk_account(&short(&s.key.digest()), &s.commitment());
+                let mut batch = Batch::new(inst, &Ledger::genesis(vec![(address, acc)], &[]).unwrap());
+                batch.deposit(address, 500).unwrap();
+                batch.deposit([37303, 0, 0, 0], 1).unwrap();
+                batch.deposit(address, 500).unwrap();
+                let ledger = batch.ledger();
+                let opening = ledger.opening(&address).unwrap();
+                assert_eq!(&opening[9 * 32..9 * 32 + 8], &2u64.to_le_bytes());
+                (wide(&ledger.root()), opening)
+            } else {
+                settled(&s, 1_000)
+            };
             v[..8].copy_from_slice(VAULT_SEED);
             v[V_NAMESPACE..V_NAMESPACE + 32].copy_from_slice(&namespace([9; 8], &ledger.code()));
             v[V_STATE..V_STATE + 50].copy_from_slice(&state);
@@ -3526,6 +3543,14 @@ mod tests {
             };
             let whole = read(&mut both, &format!("turn {turn}"), &begun, &items).unwrap_or_else(|| panic!("turn {turn}: refused by both"));
             assert!(NoteOut::read(whole.as_slice().try_into().unwrap()).unwrap().whole(), "turn {turn}");
+            if shared {
+                let count = begun.len() - record.len() + 9 * 32;
+                for at in [count, count + 8, count + 8 + 32 * 32] {
+                    let mut bad = begun.clone();
+                    bad[at] ^= 1;
+                    assert!(read(&mut both, "changed opening", &bad, &[]).is_none());
+                }
+            }
             for n in 0..40 {
                 let (mut begun, mut items) = (begun.clone(), items.clone());
                 let b = if n < 16 { &mut begun } else { let i = (rng.next_u64() % items.len() as u64) as usize; &mut items[i] };

@@ -36,10 +36,10 @@ theorem Seat.paid {o : Trail} (H : Holds ε U o.at_.sym g') (e0 : ε.g0 = g) {r 
 /-- **A record of this program at the address of a batch's number is that batch's.** -/
 theorem batch_there (W : Whole g D l) (B : Began g0 g c A L D l) {j : Nat} (hj : j < c) {V k : Dg} (r : Rec S K Q (progOf g D l) V P Bs k ⟨g, A j⟩) {seq : UInt64}
     (ours : ∀ i, i < 4 → ∀ x, wd g (A j + (aOwner + 8 * i)) = some x → ∀ y, wd g (D + l + 8 * i) = some y → x = y) (place : Derived S (progOf g D l) [tagB "SSQBATCH", dgB V, leB 8 seq] k) :
-    At S (progOf g D l) V .batch seq.toNat k ∧ (Acc.mk g (A j)).own (progOf g D l) ∧ (Acc.mk g (A j)).w 0 = some (Kit.word "SSQBATCH") ∧ (Acc.mk g (A j)).len = batchLen ∧
+    At S Q (progOf g D l) V .batch seq.toNat k ∧ (Acc.mk g (A j)).own (progOf g D l) ∧ (Acc.mk g (A j)).w 0 = some (Kit.word "SSQBATCH") ∧ (Acc.mk g (A j)).len = batchLen ∧
       Bs[seq.toNat]? = some (Bs[seq.toNat]?.getD []) ∧ IsBatch K P g (A j) V seq (before Bs seq.toNat) (Bs[seq.toNat]?.getD []) := by
   have own := (own_iff W B hj).2 ours
-  have a : At S (progOf g D l) V .batch seq.toNat k := ⟨by have := seq.toNat_lt; simpa [Kind.bound, Kind.bytes] using this, by
+  have a : At S Q (progOf g D l) V .batch seq.toNat k := ⟨by have := seq.toNat_lt; simpa [Kind.has] using this, by
     show Derived S _ [tagB "SSQBATCH", _, leB 8 (.ofNat seq.toNat)] _
     rw [UInt64.ofNat_toNat]; exact place⟩
   obtain ⟨tag, len, es, at_, b⟩ := r.says a own
@@ -52,15 +52,15 @@ theorem owner_gone {I : Dg} {a : Nat} (same : ∀ j, j < 4 → wd g' (a + (aOwne
   Acc.nobodys.not_own (x := ⟨g, a⟩) (fun j hj => (same j hj).symm.trans (z j hj)) nz
 
 /-- **What the books say of it after an exit of it is claimed**, and what was done to it. -/
-theorem batch_claimed (W : Whole g D l) (B : Began g0 g c A L D l) (ad : Addresses S (progOf g D l) V) (nz : progOf g D l ≠ Dg.zero) {o : Trail} (H : Holds ε U o.at_.sym g') (e0 : ε.g0 = g) (eb : ε.base = baseOf A D l) {j : Nat}
-    (p : Place ε U g A D l c j) (kept : batchKept (j + 1) o = true) {k : Dg} {seq : UInt64} {es : List Exit} (a : At S (progOf g D l) V .batch seq.toNat k) (own : (Acc.mk g (A j)).own (progOf g D l))
+theorem batch_claimed (W : Whole g D l) (B : Began g0 g c A L D l) (ad : Addresses S Q (progOf g D l) V) (nz : progOf g D l ≠ Dg.zero) {o : Trail} (H : Holds ε U o.at_.sym g') (e0 : ε.g0 = g) (eb : ε.base = baseOf A D l) {j : Nat}
+    (p : Place ε U g A D l c j) (kept : batchKept (j + 1) o = true) {k : Dg} {seq : UInt64} {es : List Exit} (a : At S Q (progOf g D l) V .batch seq.toNat k) (own : (Acc.mk g (A j)).own (progOf g D l))
     (tag : (Acc.mk g (A j)).w 0 = some (Kit.word "SSQBATCH")) (len : (Acc.mk g (A j)).len = batchLen) (at_ : Bs[seq.toNat]? = some es)
     (after : IsBatch K P' g' (A j) V seq (before Bs seq.toNat) es ∨ (Acc.mk g' (A j)).nobodys) (none_ : (Acc.mk g' (A j)).nobodys → still (Life.flows es) (before Bs seq.toNat) P'.v.claimed = 0) :
-    Rec S K Q (progOf g D l) V P' Bs k ⟨g', A j⟩ ∧ Did S Tx (progOf g D l) V k ⟨g, A j⟩ ⟨g', A j⟩ := by
+    Rec S K Q (progOf g D l) V P' Bs k ⟨g', A j⟩ ∧ Did S Q Tx (progOf g D l) V k ⟨g, A j⟩ ⟨g', A j⟩ := by
   have ne := fun u h => names_apart .batch u h
   have told : Kit.word "SSQBATCH" = Settle.checkTag → Tx ⟨g, A j⟩ → (Acc.mk g' (A j)).own (progOf g D l) → Tx ⟨g', A j⟩ := fun e => absurd e (ne _ (by simp [otherNames]))
   have shut : (Acc.mk g' (A j)).nobodys → _ := fun z => (⟨⟨fun _ q => absurd q (z.not_own nz), fun {t m} a' _ => ⟨z, by obtain ⟨rfl, rfl⟩ := ad.two a a'; exact fun fs hf => by cases at_.symm.trans hf; exact none_ z⟩⟩,
-    .kept _ own tag (.kind a) told (.inl ⟨ne _ (by simp [otherNames]), z⟩)⟩ : Rec S K Q (progOf g D l) V P' Bs k ⟨g', A j⟩ ∧ Did S Tx (progOf g D l) V k ⟨g, A j⟩ ⟨g', A j⟩)
+    .kept _ own tag (.kind a) told (.inl ⟨ne _ (by simp [otherNames]), z⟩)⟩ : Rec S K Q (progOf g D l) V P' Bs k ⟨g', A j⟩ ∧ Did S Q Tx (progOf g D l) V k ⟨g, A j⟩ ⟨g', A j⟩)
   rcases after with b | z
   · rcases Bool.or_eq_true_iff.1 kept with h | h
     · rw [Bool.and_eq_true, Bool.and_eq_true] at h
@@ -186,7 +186,7 @@ theorem land_kept (T : Tidy' S) (Y : SystemDoes S) (hK : Hashes S K) : Kept H N 
 /-! ## Entries take their turns -/
 
 /-- **An entry's record of which the kind, the digest and the chain were written says what it said.** -/
-theorem Rec.resolved {I k : Dg} {x y : Acc} (ad : Addresses S I V) {n : Nat} (a : At S I V .entry n k) (own : x.own I) (own' : y.own I) (len : y.len = x.len)
+theorem Rec.resolved {I k : Dg} {x y : Acc} (ad : Addresses S Q I V) {n : Nat} (a : At S Q I V .entry n k) (own : x.own I) (own' : y.own I) (len : y.len = x.len)
     (same : ∀ p, p + 8 ≤ dChain ∨ dSum ≤ p ∧ p + 8 ≤ dKind ∨ p = dSlot → y.w p = x.w p) (r : Rec S K Q I V P Bs k x) : Rec S K Q I V P Bs k y := by
   obtain ⟨tag, e⟩ := r.says a own
   have e : EntryRec P x n := e
@@ -263,7 +263,7 @@ theorem resolve_kept (T : Tidy' S) (Y : SystemDoes S) : Kept H N vault S Tx K Q 
     obtain ⟨x, hx⟩ := W.there B hi (o := aData + 0) (by decide)
     rw [show g.load .b8 _ = some x from hx] at e
     exact hx.trans (congrArg some e)
-  have each : ∀ i, i < c → Rec S K Q (progOf g D l) (keyOf_ g A 0) P Bs (keyOf_ g A i) ⟨g', A i⟩ ∧ Did S Tx (progOf g D l) (keyOf_ g A 0) (keyOf_ g A i) ⟨g, A i⟩ ⟨g', A i⟩ := fun i hi => by
+  have each : ∀ i, i < c → Rec S K Q (progOf g D l) (keyOf_ g A 0) P Bs (keyOf_ g A i) ⟨g', A i⟩ ∧ Did S Q Tx (progOf g D l) (keyOf_ g A 0) (keyOf_ g A i) ⟨g, A i⟩ ⟨g', A i⟩ := fun i hi => by
     by_cases v : A i = A 0
     · have own := (own_iff W B hi).2 (by rw [v]; exact ours0)
       have tag : (Acc.mk g (A i)).w 0 = some vaultTag_ := tagged hi (by rw [v]; exact tag0)
@@ -278,7 +278,7 @@ theorem resolve_kept (T : Tidy' S) (Y : SystemDoes S) : Kept H N vault S Tx K Q 
         have own := (own_iff W B hi).2 tj.ours
         have tag := tagged hi tj.tag
         obtain ⟨x, d⟩ := tj.place op
-        have a : At S (progOf g D l) (keyOf_ g A 0) .entry x.toNat (keyOf_ g A i) := ⟨by have := x.toNat_lt; simpa [Kind.bound, Kind.bytes] using this, by
+        have a : At S Q (progOf g D l) (keyOf_ g A 0) .entry x.toNat (keyOf_ g A i) := ⟨by have := x.toNat_lt; simpa [Kind.has] using this, by
           show Derived S _ [tagB "SSQDEPST", _, leB 8 (.ofNat x.toNat)] _
           rw [UInt64.ofNat_toNat]; exact d⟩
         have ne := fun u h => names_apart .entry u h

@@ -40,7 +40,9 @@ private def checkClock (start : Ends.World) : IO Unit := do
 
 def main (args : List String) : IO Unit := do
   let so :: depth :: more := args | throw (IO.userError "PROGRAM.so DEPTH [wrongs] or PROGRAM.so clock")
-  let w ← match start (← IO.FS.readBinFile so) terms with | .ok w => pure w | .error e => throw (IO.userError s!"OPEN: {e}")
+  let elf ← IO.FS.readBinFile so
+  match sharingTooth elf with | .ok () => pure () | .error e => throw (IO.userError s!"SHARING: {e}")
+  let w ← match start elf terms with | .ok w => pure w | .error e => throw (IO.userError s!"OPEN: {e}")
   if depth == "clock" then return ← checkClock w
   match ← search [w] (moves (more.contains "wrongs")) (step terms) (fun w => w.refused.isNone && (ends w).isNone) depth.toNat! with
   | .broken found => do

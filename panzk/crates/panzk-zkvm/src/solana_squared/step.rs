@@ -8,20 +8,19 @@
 //! and no signature, and its work does not grow with the number of actions but for the logarithm in the
 //! proof's size. Lean `settles` is what it learns.
 //!
-//! * [`Ledger`] is the state as its operator holds it, committed by trees of [`DEPTH`] levels in which a
-//!   record's place is the low bits of its key (Lean `rootOf`). Two keys with one place cannot both be
-//!   there: the operator refuses the second.
+//! * [`Ledger`] is the state as its operator holds it, committed by three maps in which no two keys share
+//!   a place ([`dsig_solana_wire::places`]; Lean `rootOf`).
 //! * [`Keys`] are the account keys the program checks itself: a tree of one-time keys made of hash chains,
 //!   one an update, chosen by the account's nonce (Lean `SigOk`). A change of key ([`Batch::upgrade`]) starts a new tree of them, so an account never runs out. An owner signs [`Batch::leg_digest`]. A key
 //!   that signs two statements at one nonce shows, in each signature, a value the other kept (Lean `sig_once`).
 //! * What the program cannot check it leaves as [`claims`]: a digest of a statement that somebody else must
 //!   check (Lean `Meaning`). [`BatchZk::claims`] lists them, and a [`claims::ClaimBundle`] shows them to a receiver: the
 //!   evidence of a Solana transaction, the proof of a leg under a key the program does not read, a consent, a floor.
-//! * A deposit is never in the way. It goes to a key's account, to a Solana account, to a new one where the place is
-//!   free, and where it is not, back to its own address as an exit ([`Batch::deposit`]; Lean `deposit_never_blocks`). An entry of tokens goes back whole ([`Batch::tokens_back`]).
+//! * A deposit always has a place: a key's account, a Solana account, or a new one ([`Batch::deposit`]; Lean `deposit_never_blocks`). No address is ever in another's way
+//!   ([`dsig_solana_wire::places`]; Lean `no_address_squatting`).
+//! * Tokens from the layer above go back whole ([`Batch::tokens_back`]).
 //! * A transaction's digest names its exits ([`tx_of`]), so whoever signs a leg of it signs who is paid (Lean `step_pays`).
-//! * A mint is registered by its entry, whose first word is its asset's id ([`asset_of`]). The registry has one place for all
-//!   entries of one id, so no two mints share an asset (Lean `one_mint_an_asset`).
+//! * A mint is registered by its address ([`Batch::register_mint`]), and kept by the id of its asset ([`asset_of`]), so no two mints share one (Lean `one_mint_an_asset`).
 //!
 //! * [`fold`] makes one proof of two consecutive batches.
 //! * [`l1`] makes a proof L1 checks, at a cost that hardly grows with the batch, and [`l1_claims`] what L1 establishes the batch's
@@ -57,7 +56,8 @@ pub mod span;
 pub mod stuck;
 mod tree;
 
-use std::sync::OnceLock;
+use std::collections::BTreeMap;
+use std::sync::{Arc, OnceLock};
 
 use dsig_binfield::{BinZkProfile, Destination};
 pub use dsig_solana_wire::ledger_run::home_of;
@@ -65,7 +65,7 @@ use dsig_solana_wire::ledger_run::{self as wire, Crossing, EMPTY_DATA, carried, 
 
 use claims::{Claim, EvItem};
 pub use keys::{CHANGE_FROM, CHANGE_PLACES, CHOICES, JUMP, Keys, Plan, Signature, due, plan, plan_shared, seed_in, sig_ok};
-use tree::Tree;
+use tree::{Map, Record, Way};
 
 use super::{Account, Balances, Digest, NATIVE, VkAccount};
 use crate::bushel_host::digest50;
@@ -75,8 +75,8 @@ use crate::sem_vm::{CondSClkEnvelope, HashSpongeKind, SemExecution, SemHidingPol
 pub type Root = [u64; 4];
 
 pub(crate) const ZERO: Root = [0; 4];
-/// Lean `depth`.
-pub const DEPTH: usize = 32;
+/// The levels of a tree over one digit of a place.
+pub const DEPTH: usize = dsig_solana_wire::places::LEVELS;
 /// Lean `keyDepth`: a key has `2^KEY_DEPTH` one-time keys, and an account a new key before they are used up.
 pub const KEY_DEPTH: usize = wire::KEY_DEPTH;
 /// Amounts are below this (Lean `lim`).
@@ -128,7 +128,7 @@ pub fn short(d: &Digest) -> Root {
     std::array::from_fn(|i| u64::from_le_bytes(d[8 * i..8 * i + 8].try_into().expect("8 bytes")))
 }
 
-/// What a mint is registered by (Lean `mintOf`).
+/// The digest a mint is registered by (Lean `mintOf`).
 pub fn mint_entry(mint: &Root) -> Root {
     chain(&[*mint, [2, 0, 0, 0]])
 }
@@ -138,8 +138,32 @@ pub fn asset_of(mint: &Root) -> u64 {
     mint_entry(mint)[0]
 }
 
-fn place(k: &Root) -> u64 {
-    k[0] & ((1 << DEPTH) - 1)
+/// An element of the registry as the engine names it (Lean `mintReg`): a mint's digest with a bit beside its four words, which no key has.
+pub fn mint_digest(mint: &Root) -> Digest {
+    let mut d = wide(&mint_entry(mint));
+    d[32] = 1;
+    d
+}
+
+/// What an element of a set is kept with: zero, or a mint's digest (Lean `elemL`, `mintL`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Kept(Root);
+
+impl Record for Kept {
+    fn blocks(&self, key: &Root) -> Vec<Root> {
+        vec![*key, self.0]
+    }
+}
+
+impl Record for Account {
+    fn blocks(&self, key: &Root) -> Vec<Root> {
+        record(key, self).expect("an account the program keeps").to_vec()
+    }
+}
+
+/// By what the mint whose digest is `m` is kept in the registry: the id of its asset (Lean `idKey`), so that one id is one mint's.
+fn id_key(m: &Root) -> Root {
+    [0, m[0], 0, 0]
 }
 
 // --- Records ---
@@ -176,10 +200,13 @@ fn record(k: &Root, a: &Account) -> Option<[Root; 6]> {
 /// The ledger, as its operator holds it.
 #[derive(Clone, Debug, Default)]
 pub struct Ledger {
-    /// The accounts, each under the digest of its record.
-    acc: Tree<(Root, Account)>,
-    done: Tree<()>,
-    registry: Tree<()>,
+    /// The accounts by their addresses, the transactions done, and the registry: keys by themselves, mints by the ids of their assets.
+    acc: Map<Account>,
+    done: Map<Kept>,
+    registry: Map<Kept>,
+    /// Derived, never committed. None at an asset means more than one VK names it.
+    /// Snapshots start cold and ledger clones share the index until a registration.
+    issuers: OnceLock<Arc<BTreeMap<u64, Option<Root>>>>,
     /// Lamports the parent holds for this ledger.
     pub vault: u64,
     pub fees: u64,
@@ -195,7 +222,7 @@ pub enum StepError {
     NoAccount,
     /// The account, amount or key is not one the program keeps.
     Shape(&'static str),
-    /// Another record is at the key's place in its tree.
+    /// What is at the key is something else, or there already.
     Place,
     /// The program does not accept the batch.
     Refused,
@@ -209,47 +236,80 @@ impl From<SemVmError> for StepError {
 }
 
 impl Ledger {
-    pub fn get(&self, k: &Root) -> Option<&Account> {
-        self.near(k).filter(|e| e.0 == *k).map(|e| &e.1)
+    /// All entries advance the inbox once, including ones given back (Lean `takeM`).
+    fn next_inbox(&self) -> Result<u64, StepError> {
+        self.inbox.checked_add(1).ok_or(StepError::Shape("a full inbox"))
     }
 
-    /// The account at the place of `k`, whichever it is.
-    fn near(&self, k: &Root) -> Option<&(Root, Account)> {
-        self.acc.get(place(k))
+    pub fn get(&self, k: &Root) -> Option<&Account> {
+        self.acc.get(k)
     }
 
     /// The accounts in the order of their keys.
     pub fn accounts(&self) -> impl Iterator<Item = (&Root, &Account)> {
-        let mut l: Vec<_> = self.acc.leaves().into_iter().map(|(_, _, (k, a))| (k, a)).collect();
+        let mut l = self.acc.entries();
         l.sort_unstable_by_key(|e| e.0);
         l.into_iter()
     }
 
     /// Whether the transaction is done.
     pub fn is_done(&self, tx: &Root) -> bool {
-        self.done.leaf(place(tx)) == *tx
+        self.done.get(tx).is_some()
     }
 
-    /// Set the account at `k`; its path's siblings, and the leaf before.
-    fn put(&mut self, k: Root, a: Account) -> Result<(Vec<Root>, Root), StepError> {
-        let leaf = chain(&record(&k, &a).ok_or(StepError::Shape("an account"))?);
-        if self.near(&k).is_some_and(|e| e.0 != k) {
-            return Err(StepError::Place);
-        }
-        let old = self.acc.leaf(place(&k));
-        Ok((self.acc.put(place(&k), leaf, (k, a)), old))
+    /// Whether the verifier key is registered.
+    pub fn is_registered(&self, vk: &Root) -> bool {
+        vk[0] != NATIVE && self.registry.get(vk).is_some()
     }
 
-    fn mark(tree: &mut Tree<()>, x: Root) -> Result<Vec<Root>, StepError> {
-        if tree.leaf(place(&x)) != ZERO || x == ZERO {
+    /// Set the account at `k`; what showed what was there.
+    fn put(&mut self, k: Root, a: Account) -> Result<Way, StepError> {
+        record(&k, &a).ok_or(StepError::Shape("an account"))?;
+        Ok(self.acc.put(k, a))
+    }
+
+    fn mark(set: &mut Map<Kept>, key: Root, kept: Root) -> Result<Way, StepError> {
+        if set.get(&key).is_some() || key == ZERO {
             return Err(StepError::Place);
         }
-        Ok(tree.put(place(&x), x, ()))
+        Ok(set.put(key, Kept(kept)))
+    }
+
+    fn mark_vk(&mut self, vk: Root) -> Result<Way, StepError> {
+        let way = Self::mark(&mut self.registry, vk, ZERO)?;
+        // A private warm index can absorb the registration in logarithmic time.
+        // When a draft shares it with another ledger, leave that copy intact.
+        if let Some(index) = self.issuers.get_mut().and_then(Arc::get_mut) {
+            index.entry(vk[0]).and_modify(|v| *v = None).or_insert(Some(vk));
+        } else {
+            self.issuers.take();
+        }
+        Ok(way)
+    }
+
+    /// Register the mint at `mint`, whose asset nobody else's may be.
+    fn mark_mint(&mut self, mint: &Root) -> Result<Way, StepError> {
+        let m = mint_entry(mint);
+        if m[0] == NATIVE {
+            return Err(StepError::Shape("an entry of lamports"));
+        }
+        Self::mark(&mut self.registry, id_key(&m), m)
+    }
+
+    fn is_minted(&self, mint: &Root) -> bool {
+        let m = mint_entry(mint);
+        self.registry.get(&id_key(&m)) == Some(&Kept(m))
     }
 
     /// A ledger's first accounts and registered keys. Batches change it after that.
-    pub fn genesis(accounts: Vec<(Root, Account)>, registry: &[Root]) -> Result<Self, StepError> {
+    pub fn genesis(accounts: Vec<(Root, Account)>, keys: &[Root]) -> Result<Self, StepError> {
+        Self::genesis_with(accounts, keys, &[])
+    }
+
+    /// The same with the addresses of its first mints.
+    pub fn genesis_with(accounts: Vec<(Root, Account)>, keys: &[Root], mints: &[Root]) -> Result<Self, StepError> {
         let mut l = Ledger::default();
+        mints.iter().try_for_each(|m| l.mark_mint(m).map(drop))?;
         for (k, a) in accounts {
             if super::net(&a.holds(), NATIVE) != 0 {
                 return Err(StepError::Shape("an account that holds what no deposit brought"));
@@ -258,17 +318,17 @@ impl Ledger {
                 return Err(StepError::Place);
             }
             if let Account::Mint { asset, .. } = &a {
-                if *asset != asset_of(&k) || !registry.contains(&mint_entry(&k)) {
+                if *asset != asset_of(&k) || !l.is_minted(&k) {
                     return Err(StepError::Shape("a mint that is not registered"));
                 }
             }
             l.put(k, a)?;
         }
-        for r in registry {
-            if r[0] == NATIVE {
-                return Err(StepError::Shape("an entry of lamports"));
+        for k in keys {
+            if k[0] == NATIVE {
+                return Err(StepError::Shape("a key whose first word is zero"));
             }
-            Self::mark(&mut l.registry, *r)?;
+            l.mark_vk(*k)?;
         }
         Ok(l)
     }
@@ -289,8 +349,8 @@ impl Ledger {
     pub(super) fn opening(&self, k: &Root) -> Option<Vec<u8>> {
         let rec = record(k, self.get(k)?)?;
         let state = [self.done.root(), self.registry.root(), [self.vault, self.fees, self.slot, self.bond_pool]];
-        let words = [&state[..], &rec, &self.acc.siblings(place(k))].concat();
-        Some(words.as_flattened().iter().flat_map(|w| w.to_le_bytes()).collect())
+        let words = [[&state[..], &rec].concat().as_flattened(), &self.acc.way(k).words()].concat();
+        Some(words.iter().flat_map(|w| w.to_le_bytes()).collect())
     }
 
     /// The data with which the account at `k` leaves a frozen vault ([`dsig_solana_wire::wind_out::Escape::read`]), its recipient
@@ -324,7 +384,7 @@ impl Ledger {
     /// Deterministic binary snapshot of the full step [`Ledger`], verified against [`Self::root`] on decode.
     pub fn to_snapshot_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
-        out.extend_from_slice(b"SSQLED01");
+        out.extend_from_slice(b"SSQLED02");
         let put_root = |out: &mut Vec<u8>, r: &Root| out.extend(r.iter().flat_map(|w| w.to_le_bytes()));
         put_root(&mut out, &self.root());
         for v in [self.vault, self.fees, self.inbox, self.slot, self.bond_pool] {
@@ -339,11 +399,12 @@ impl Ledger {
             out.extend(ab);
         }
         for tree in [&self.done, &self.registry] {
-            let leaves = tree.leaves();
-            out.extend((leaves.len() as u32).to_le_bytes());
-            for (idx, val, ()) in leaves {
-                out.extend(idx.to_le_bytes());
-                put_root(&mut out, &val);
+            let mut all = tree.entries();
+            all.sort_unstable_by_key(|e| e.0);
+            out.extend((all.len() as u32).to_le_bytes());
+            for (key, Kept(second)) in all {
+                put_root(&mut out, key);
+                put_root(&mut out, second);
             }
         }
         out
@@ -351,7 +412,7 @@ impl Ledger {
 
     /// Restore a step [`Ledger`] from [`Self::to_snapshot_bytes`], checking the reconstructed root matches.
     pub fn from_snapshot_bytes(mut b: &[u8]) -> Option<Self> {
-        b = b.strip_prefix(b"SSQLED01")?;
+        b = b.strip_prefix(b"SSQLED02")?;
         fn take_u32(b: &mut &[u8]) -> Option<u32> {
             let (c, rest) = b.split_first_chunk::<4>()?;
             *b = rest;
@@ -384,9 +445,8 @@ impl Ledger {
         for tree in [&mut l.done, &mut l.registry] {
             let n_leaves = take_u32(&mut b)? as usize;
             for _ in 0..n_leaves {
-                let idx = take_u64(&mut b)?;
-                let val = take_root(&mut b)?;
-                tree.put(idx, val, ());
+                let (key, second) = (take_root(&mut b)?, take_root(&mut b)?);
+                Self::mark(tree, key, second).ok()?;
             }
         }
         (b.is_empty() && l.root() == expected_root).then_some(l)
@@ -497,6 +557,33 @@ fn leg_claim(tx: &Root, slot: u64, key: &Root, v: &[Root; 6], com: &Root, m: &Mo
     Claim::Leg { tx: *tx, key: *key, commitment: *com, moves: *m, before: v[4], vk: v[1], nonce, slot }
 }
 
+/// What shows a key to a run on L1 ([`dsig_solana_wire::ledger_run`]): how many trees; the first that two keys get, zero where none; the other's record, by how many blocks; then of each tree, the last
+/// first, which siblings are not an empty tree's, and those.
+fn l1_way(w: &Way) -> Vec<u8> {
+    let le = |r: &Root| r.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
+    let mut out = vec![w.trees.len() as u8, w.other.as_ref().map_or(0, |o| o.0 as u8)];
+    if let Some((_, r)) = &w.other {
+        out.push(r.len() as u8);
+        r.iter().for_each(|b| out.extend(le(b)));
+    }
+    for t in w.trees.iter().rev() {
+        let some = |l: &usize| t[*l] != dsig_solana_wire::places::EMPTY[*l];
+        out.extend((0..DEPTH).filter(some).fold(0u32, |m, l| m | 1 << l).to_le_bytes());
+        (0..DEPTH).filter(some).for_each(|l| out.extend(le(&t[l])));
+    }
+    out
+}
+
+/// The words that a run begins with: the tape and its end, then the digests that it points to, each pointer a cell.
+fn arena(tape: &[u64], far: &[Root], refs: &[usize], far_refs: &[usize]) -> Vec<u64> {
+    let mut a = [tape, &[3, 0, 0, 0]].concat();
+    let at = a.len();
+    let base = at as u64 / 2;
+    a.extend(far.as_flattened());
+    refs.iter().copied().chain(far_refs.iter().map(|i| at + i)).for_each(|i| a[i] = base + 2 * a[i]);
+    a
+}
+
 /// A batch being made: the run's advice, item by item, and the ledger it leaves.
 #[derive(Clone)]
 pub struct Batch {
@@ -506,8 +593,11 @@ pub struct Batch {
     /// The header's cells and the tape, then the siblings and signatures its items point to.
     tape: Vec<u64>,
     far: Vec<Root>,
-    /// Words of the tape that hold an index into `far`.
+    /// Words of the tape that hold an index into `far`, and words of `far` that do.
     refs: Vec<usize>,
+    far_refs: Vec<usize>,
+    /// The ways kept in `far`, by where.
+    ways: BTreeMap<u64, Way>,
     claims: Vec<Claim>,
     deposits: Vec<Crossing>,
     exits: Vec<Crossing>,
@@ -527,6 +617,8 @@ impl Batch {
             tape,
             far: Vec::new(),
             refs: Vec::new(),
+            far_refs: Vec::new(),
+            ways: BTreeMap::new(),
             claims: Vec::new(),
             deposits: Vec::new(),
             exits: Vec::new(),
@@ -558,6 +650,7 @@ impl Batch {
     pub fn try_append<E>(&mut self, append: impl FnOnce(&mut Self) -> Result<(), E>) -> Result<(), E> {
         let (ledger, acts) = (self.ledger.clone(), self.acts);
         let (tape, far, refs) = (self.tape.len(), self.far.len(), self.refs.len());
+        let far_refs = self.far_refs.len();
         let (claims, deposits, exits) = (self.claims.len(), self.deposits.len(), self.exits.len());
         if let Err(e) = append(self) {
             self.ledger = ledger;
@@ -565,6 +658,9 @@ impl Batch {
             self.tape.truncate(tape);
             self.far.truncate(far);
             self.refs.truncate(refs);
+            self.far_refs.truncate(far_refs);
+            // A way starts at the first digest it appended, including its nested pointers.
+            self.ways.split_off(&(far as u64));
             self.claims.truncate(claims);
             self.deposits.truncate(deposits);
             self.exits.truncate(exits);
@@ -582,6 +678,33 @@ impl Batch {
         self.refs.push(self.tape.len());
         self.tape.push(self.far.len() as u64);
         self.far.extend(l);
+    }
+
+    /// A pointer to what shows a key, as the program's regions of the trees read it (Lean `treeProg`, `nestProg`): of each tree its siblings, whether there is a tree under its leaf, where that one is, and
+    /// the record of the other key where it is alone there.
+    fn way(&mut self, w: Way) {
+        self.refs.push(self.tape.len());
+        let first = self.far.len() as u64;
+        self.tape.push(first);
+        let n = w.trees.len();
+        for (q, sibs) in w.trees.iter().enumerate() {
+            let at = self.far.len() as u64;
+            let mut point = |far: &mut Vec<Root>, to: u64, word: u64| {
+                self.far_refs.push(4 * far.len());
+                far.push([to, word, 0, 0]);
+            };
+            if q + 1 == n {
+                point(&mut self.far, at + 1, 0);
+            } else {
+                // Eight digests, and the siblings after them.
+                point(&mut self.far, at + 8, 1);
+                let other = w.other.as_ref().filter(|(from, _)| q + 1 >= *from).map(|o| &o.1);
+                point(&mut self.far, at + 8 + DEPTH as u64, other.map_or(0, |r| 1 | ((r.len() == 6) as u64) << 1));
+                self.far.extend((0..6).map(|i| other.and_then(|r| r.get(i)).copied().unwrap_or(ZERO)));
+            }
+            self.far.extend(sibs);
+        }
+        self.ways.insert(first, w);
     }
 
     /// The digest the owner of the account at `key` signs: that in the transaction `tx`, as the ledger now
@@ -603,61 +726,42 @@ impl Batch {
         self.acts += 1;
     }
 
-    /// Take in the next entry made above: `lamports` for `to`, wherever they go: to the account of a key, to a Solana account or a mint, to a new
-    /// account where the address has none, or, where another address has its place, back to `back` as an exit.
+    /// Take in the next entry made above: `lamports` for `to`, wherever they go: to the account of a key, to a Solana account or a mint, or to a new
+    /// account where the address has none. `back` is whom the entry names to have it back.
     pub fn deposit_back(&mut self, to: Root, lamports: u64, back: Root) -> Result<(), StepError> {
+        let inbox = self.ledger.next_inbox()?;
         let amount = StepError::Shape("an amount");
         let data = carried(&back, &ZERO);
         if lamports >= LIMIT {
             return Err(amount);
         }
-        let taken = |a: &Self| a.ledger.acc.leaf(place(&to)) != ZERO;
-        match self.ledger.get(&to).cloned() {
-            None if taken(self) => {
-                if self.exits.len() >= dsig_solana_wire::bridge_vault::MAX_EXITS {
-                    return Err(StepError::Shape("more exits than a settlement records"));
-                }
-                let (k, a) = self.ledger.near(&to).expect("the account at a taken place");
-                let rec = record(k, a).ok_or(StepError::Shape("an account"))?;
-                let sibs = self.ledger.acc.siblings(place(&to));
-                self.tag(13);
-                self.tape.extend(to);
-                self.tape.extend(rec.concat());
-                self.tape.push(lamports);
-                self.far(sibs);
-                self.tape.extend([0, 0]);
-                self.tape.extend([back, ZERO].concat());
-                self.exits.push(Crossing::given_back(back, lamports, self.ledger.inbox));
-            }
-            old => {
-                let vault = self.ledger.vault.checked_add(lamports).filter(|v| *v < LIMIT).ok_or(amount)?;
-                let was = old.as_ref().map(|a| record(&to, a).ok_or(StepError::Shape("an account"))).transpose()?;
-                let mut new = old.clone().unwrap_or(Account::Svm { lamports: 0, token: None, data: wide(&EMPTY_DATA) });
-                match &mut new {
-                    Account::Svm { lamports: l, .. } | Account::Mint { lamports: l, .. } => *l += lamports,
-                    Account::Vk(v) => super::bump(&mut v.port, NATIVE, lamports as i128),
-                }
-                let (sibs, _) = self.ledger.put(to, new.clone())?;
-                if new.as_vk().is_some() {
-                    self.tag(5);
-                    self.tape.extend(was.expect("a key's account is there").concat());
-                    self.tape.push(lamports);
-                    self.far(sibs);
-                    self.tape.extend([0, 0]);
-                    self.tape.extend(data);
-                } else {
-                    self.tag(12);
-                    let r = was.unwrap_or([ZERO; 6]);
-                    self.tape.extend([to, r[1], r[2]].concat());
-                    self.tape.push(lamports);
-                    self.far(sibs);
-                    self.tape.extend([was.is_some() as u64, 0]);
-                    self.tape.extend(data);
-                }
-                self.ledger.vault = vault;
-            }
+        let old = self.ledger.get(&to).cloned();
+        let vault = self.ledger.vault.checked_add(lamports).filter(|v| *v < LIMIT).ok_or(amount)?;
+        let was = old.as_ref().map(|a| record(&to, a).ok_or(StepError::Shape("an account"))).transpose()?;
+        let mut new = old.clone().unwrap_or(Account::Svm { lamports: 0, token: None, data: wide(&EMPTY_DATA) });
+        match &mut new {
+            Account::Svm { lamports: l, .. } | Account::Mint { lamports: l, .. } => *l += lamports,
+            Account::Vk(v) => super::bump(&mut v.port, NATIVE, lamports as i128),
         }
-        self.ledger.inbox += 1;
+        let way = self.ledger.put(to, new.clone())?;
+        if new.as_vk().is_some() {
+            self.tag(5);
+            self.tape.extend(was.expect("a key's account is there").concat());
+            self.tape.push(lamports);
+            self.way(way);
+            self.tape.extend([0, 0]);
+            self.tape.extend(data);
+        } else {
+            self.tag(12);
+            let r = was.unwrap_or([ZERO; 6]);
+            self.tape.extend([to, r[1], r[2]].concat());
+            self.tape.push(lamports);
+            self.way(way);
+            self.tape.extend([was.is_some() as u64, 0]);
+            self.tape.extend(data);
+        }
+        self.ledger.vault = vault;
+        self.ledger.inbox = inbox;
         self.deposits.push(Crossing { to, n: lamports, kind: wire::VALUE, data });
         self.acts += 1;
         Ok(())
@@ -678,7 +782,7 @@ impl Batch {
     fn wallet_at(&self, key: &Root) -> Result<Option<u64>, StepError> {
         match self.ledger.get(key) {
             Some(Account::Svm { lamports, token: None, data }) if *data == wide(&EMPTY_DATA) => Ok(Some(*lamports)),
-            None if self.ledger.acc.leaf(place(key)) == ZERO => Ok(None),
+            None => Ok(None),
             _ => Err(StepError::Place),
         }
     }
@@ -687,18 +791,19 @@ impl Batch {
     /// is or lamports alone, with the digest `what` of its owner and data (Lean `account_arrives`). Where something else is, [`StepError::Place`], and
     /// [`Self::send_back`] is what is left.
     pub fn arrive(&mut self, to: Root, lamports: u64, back: Root, what: Root) -> Result<(), StepError> {
+        let inbox = self.ledger.next_inbox()?;
         let amount = StepError::Shape("an amount");
         let was = self.wallet_at(&to)?;
         let total = was.unwrap_or(0).checked_add(lamports).filter(|n| *n < LIMIT).ok_or(amount.clone())?;
         self.ledger.vault = self.ledger.vault.checked_add(lamports).filter(|v| *v < LIMIT).ok_or(amount)?;
-        let (sibs, _) = self.ledger.put(to, Account::Svm { lamports: total, token: None, data: wide(&what) })?;
-        self.tag(18);
+        let way = self.ledger.put(to, Account::Svm { lamports: total, token: None, data: wide(&what) })?;
+        self.tag(13);
         self.tape.extend(to);
         self.tape.push(lamports);
-        self.far(sibs);
+        self.way(way);
         self.tape.extend([was.is_some() as u64, was.unwrap_or(0)]);
         self.tape.extend([back, what].concat());
-        self.ledger.inbox += 1;
+        self.ledger.inbox = inbox;
         self.deposits.push(Crossing { to, n: lamports, kind: wire::ACCOUNT, data: carried(&back, &what) });
         self.acts += 1;
         Ok(())
@@ -710,6 +815,7 @@ impl Batch {
     }
 
     fn turn_back(&mut self, to: Root, lamports: u64, back: Root, what: Root, kind: u64) -> Result<(), StepError> {
+        let inbox = self.ledger.next_inbox()?;
         if lamports >= LIMIT || self.exits.len() >= dsig_solana_wire::bridge_vault::MAX_EXITS {
             return Err(StepError::Shape("an amount, or more exits than a settlement records"));
         }
@@ -718,7 +824,7 @@ impl Batch {
         self.tape.extend([lamports, kind, 0, 0]);
         self.claims.push(Claim::Stuck { root: self.ledger.root(), to, what, lamports, kind });
         self.exits.push(Crossing::given_back(back, lamports, self.ledger.inbox));
-        self.ledger.inbox += 1;
+        self.ledger.inbox = inbox;
         self.deposits.push(Crossing { to, n: lamports, kind, data: carried(&back, &what) });
         self.acts += 1;
         Ok(())
@@ -727,15 +833,16 @@ impl Batch {
     /// Take in the next entry made above, `amount` tokens of the mint at `mint` for `to`, and give them back whole to `back`. Nothing is asked of the accounts here and nothing is
     /// claimed, so no such entry holds up the queue (Lean `Step.tokens`, `tokens_never_block`). `to` is whom the entry names; it may have an account here or none.
     pub fn tokens_back(&mut self, to: Root, amount: u64, back: Root, mint: Root, decimals: u8) -> Result<(), StepError> {
+        let inbox = self.ledger.next_inbox()?;
         if self.exits.len() >= dsig_solana_wire::bridge_vault::MAX_EXITS {
             return Err(StepError::Shape("more exits than a settlement records"));
         }
         let x = Crossing::token_back(back, amount, decimals, mint);
-        self.tag(19);
+        self.tag(18);
         self.tape.extend([to, back, mint].concat());
         self.tape.extend([amount, x.kind, 0, 0]);
         self.exits.push(x);
-        self.ledger.inbox += 1;
+        self.ledger.inbox = inbox;
         self.deposits.push(Crossing { to, data: carried(&back, &mint), ..x });
         self.acts += 1;
         Ok(())
@@ -760,6 +867,7 @@ impl Batch {
 
     /// The part of a call that is a deposit to a Solana account.
     fn credited(&mut self, to: Root, lamports: u64) -> Result<(), StepError> {
+        let inbox = self.ledger.next_inbox()?;
         let amount = StepError::Shape("an amount");
         let old = self.ledger.get(&to).cloned();
         let was = old.as_ref().map(|a| record(&to, a).ok_or(StepError::Shape("an account"))).transpose()?;
@@ -768,35 +876,44 @@ impl Batch {
             Account::Svm { lamports: l, .. } | Account::Mint { lamports: l, .. } => *l = l.checked_add(lamports).filter(|v| *v < LIMIT).ok_or(amount)?,
             Account::Vk(_) => return Err(StepError::Shape("a call paid for by an account of a key")),
         }
-        if lamports >= LIMIT || (was.is_none() && self.ledger.acc.leaf(place(&to)) != ZERO) {
-            return Err(StepError::Place);
+        if lamports >= LIMIT {
+            return Err(StepError::Shape("an amount"));
         }
         self.ledger.vault = self.ledger.vault.checked_add(lamports).filter(|v| *v < LIMIT).ok_or(StepError::Shape("an amount"))?;
-        let (sibs, _) = self.ledger.put(to, new)?;
+        let way = self.ledger.put(to, new)?;
         self.tag(16);
         let r = was.unwrap_or([ZERO; 6]);
         self.tape.extend([to, r[1], r[2]].concat());
         self.tape.push(lamports);
-        self.far(sibs);
+        self.way(way);
         self.tape.extend([was.is_some() as u64, 0]);
-        self.ledger.inbox += 1;
+        self.ledger.inbox = inbox;
         Ok(())
     }
 
-    /// Register a verifier key, or a mint by its [`mint_entry`]. Anyone may.
-    /// Every error precedes mutation. Ledger::mark checks the place before
-    /// writing it, and appending the registration after that cannot fail.
-    pub fn register(&mut self, entry: Root) -> Result<(), StepError> {
-        if entry[0] == NATIVE {
-            return Err(StepError::Shape("an entry of lamports"));
+    /// Register a verifier key. Anyone may. All checks precede the write to the registry.
+    pub fn register(&mut self, vk: Root) -> Result<(), StepError> {
+        if vk[0] == NATIVE {
+            return Err(StepError::Shape("a key whose first word is zero"));
         }
-        let sibs = Ledger::mark(&mut self.ledger.registry, entry)?;
-        self.tag(15);
-        self.tape.extend(entry);
-        self.far(sibs);
-        self.tape.extend([0; 3]);
-        self.acts += 1;
+        let way = self.ledger.mark_vk(vk)?;
+        self.registered(vk, way, false);
         Ok(())
+    }
+
+    /// Register the mint at the address `mint`. Anyone may; the id of its asset is then no other mint's.
+    pub fn register_mint(&mut self, mint: Root) -> Result<(), StepError> {
+        let way = self.ledger.mark_mint(&mint)?;
+        self.registered(mint, way, true);
+        Ok(())
+    }
+
+    fn registered(&mut self, x: Root, way: Way, mint: bool) {
+        self.tag(15);
+        self.tape.extend(x);
+        self.way(way);
+        self.tape.extend([mint as u64, 0, 0]);
+        self.acts += 1;
     }
 
     /// Make an account under the registered key `vk`, and return its address, which is [`home_of`] what it is made of. It has the lamports that came there
@@ -804,28 +921,27 @@ impl Batch {
     pub fn create(&mut self, vk: Root, floor: Option<Root>, commitment: Root, number: u64) -> Result<Root, StepError> {
         let key = home_of(&vk, floor.as_ref(), &commitment, number);
         let was = self.wallet_at(&key)?;
-        if vk[0] == NATIVE || self.ledger.registry.leaf(place(&vk)) != vk {
+        if !self.ledger.is_registered(&vk) {
             return Err(StepError::Shape("a key that is not registered"));
         }
-        let known = self.ledger.registry.siblings(place(&vk));
+        let known = self.ledger.registry.way(&vk);
         let port = was.map(|n| (NATIVE, i128::from(n))).into_iter().collect();
         let v = VkAccount { vk: wide(&vk), floor: floor.as_ref().map(wide), commitment: wide(&commitment), port, nonce: 0 };
-        let (sibs, _) = self.ledger.put(key, Account::Vk(v))?;
+        let way = self.ledger.put(key, Account::Vk(v))?;
         self.tag(14);
         self.tape.extend([vk, floor.unwrap_or(ZERO), commitment].concat());
-        self.far(sibs);
-        self.far(known);
+        self.way(way);
+        self.way(known);
         self.tape.extend([floor.is_some() as u64, number, was.is_some() as u64, was.unwrap_or(0), 0, 0]);
         self.claims.extend(floor.map(|floor| Claim::Floor { floor, vk }));
         self.acts += 1;
         Ok(key)
     }
 
-    /// Whether the account at `key` can have the key `next` now, by a change for its nonce `nonce`: that has a place in the registry, or is there, and the change has one among what is done.
+    /// Whether the account at `key` can have the key `next` now, by a change for its nonce `nonce`, which was not done.
     pub fn may_change(&self, key: &Root, next: &Root, nonce: u64) -> bool {
-        let known = self.ledger.registry.leaf(place(next));
         let u = chain(&[*key, *next, [3, nonce, 0, 0]]);
-        self.ledger.get(key).and_then(Account::as_vk).is_some_and(|v| v.nonce <= nonce) && next[0] != NATIVE && (known == ZERO || known == *next) && self.ledger.done.leaf(place(&u)) == ZERO
+        self.ledger.get(key).and_then(Account::as_vk).is_some_and(|v| v.nonce <= nonce) && next[0] != NATIVE && !self.ledger.is_done(&u)
     }
 
     /// Give the account at `key` another key on its holder's one-time signature ([`Keys::changes`]), and register that key if nobody did.
@@ -834,7 +950,7 @@ impl Batch {
             return Err(StepError::Place);
         }
         self.try_append(|b| {
-            if b.ledger.registry.leaf(place(&next)) != next {
+            if !b.ledger.is_registered(&next) {
                 b.register(next)?;
             }
             b.upgrade(key, next, Auth::Signed(by))
@@ -850,19 +966,19 @@ impl Batch {
         let (nonce, how) = (auth.nonce(v.nonce)?, auth.word(v.nonce)?);
         let floor = v.floor.as_ref().and_then(narrow);
         (v.vk, v.nonce) = (wide(&next), wire::next_first(nonce).ok_or(StepError::Shape("an account that has counted to its end"))?);
-        if self.ledger.registry.leaf(place(&next)) != next {
+        if !self.ledger.is_registered(&next) {
             return Err(StepError::Shape("a key that is not registered"));
         }
-        let known = self.ledger.registry.siblings(place(&next));
+        let known = self.ledger.registry.way(&next);
         let u = chain(&[key, next, [3, nonce, 0, 0]]);
-        let done = Ledger::mark(&mut self.ledger.done, u)?;
-        let (sibs, _) = self.ledger.put(key, Account::Vk(v))?;
+        let done = Ledger::mark(&mut self.ledger.done, u, ZERO)?;
+        let way = self.ledger.put(key, Account::Vk(v))?;
         self.tag(11);
         self.tape.extend(rec.concat());
         self.tape.extend(next);
-        self.far(sibs);
-        self.far(known);
-        self.far(done);
+        self.way(way);
+        self.way(known);
+        self.way(done);
         self.tape.push(how);
         match auth {
             Auth::Signed(s) => {
@@ -921,17 +1037,17 @@ impl Batch {
             let was = self.ledger.get(k).map(|a| record(k, a).ok_or(StepError::Shape("an account"))).transpose()?;
             let new = record(k, a).ok_or(StepError::Shape("an account"))?;
             let old = self.ledger.get(k).cloned();
-            let (sibs, _) = self.ledger.put(*k, a.clone())?;
+            let way = self.ledger.put(*k, a.clone())?;
             self.tag(7);
             self.tape.extend(k);
             let w = was.unwrap_or([ZERO; 6]);
             [w[1], w[2], new[1], new[2]].iter().for_each(|b| self.tape.extend(b));
-            self.far(sibs);
+            self.way(way);
             self.tape.push(was.is_some() as u64);
             // A mint shows its registration.
             if new[2][0] == 3 {
-                let known = self.ledger.registry.siblings(place(&mint_entry(k)));
-                self.far(known);
+                let known = self.ledger.registry.way(&id_key(&mint_entry(k)));
+                self.way(known);
             } else {
                 self.tape.push(0);
             }
@@ -953,7 +1069,7 @@ impl Batch {
             }
             v.commitment = wide(&g.commitment);
             v.nonce = nonce + 1;
-            let (sibs, _) = self.ledger.put(g.key, Account::Vk(v))?;
+            let way = self.ledger.put(g.key, Account::Vk(v))?;
             self.tag(8);
             self.tape.extend(rec.concat());
             self.tape.extend(g.commitment);
@@ -961,13 +1077,13 @@ impl Batch {
             self.tape.push(how);
             match &g.auth {
                 Auth::Signed(s) => {
-                    self.far(sibs);
+                    self.way(way);
                     self.far(s.shown.iter().copied());
                     self.far(s.path.iter().copied());
                     self.tape.push(s.salt);
                 }
                 Auth::Claimed | Auth::ClaimedFor(_) => {
-                    self.far(sibs);
+                    self.way(way);
                     self.tape.extend([0; 3]);
                     self.claims.push(claim);
                 }
@@ -984,10 +1100,10 @@ impl Batch {
             self.exits.push(*x);
             items.push(EvItem::Exit(*x));
         }
-        let done = Ledger::mark(&mut self.ledger.done, tx)?;
+        let done = Ledger::mark(&mut self.ledger.done, tx, ZERO)?;
         self.tag(10);
         self.tape.push(t.fee);
-        self.far(done);
+        self.way(done);
         self.tape.extend([0, 0]);
         self.ledger.fees = self.ledger.fees.checked_add(t.fee).ok_or(StepError::Shape("an amount"))?;
         if !t.writes.is_empty() {
@@ -1005,6 +1121,7 @@ impl Batch {
         let le = |w: &[u64]| w.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
         let far = |at: u64, n: usize| self.far[at as usize..at as usize + n].as_flattened();
         let item = |tag: u8, parts: &[&[u64]]| [&[tag][..], &le(&parts.concat())].concat();
+        let way = |at: u64| l1_way(&self.ways[&at]);
         let signature = |values: u64, path: u64| {
             let mut items: Vec<Vec<u8>> = far(values, l1::SIG_CHAINS).chunks(4 * shown).map(|some| [&[l1::SHOWN, (some.len() / 4) as u8][..], &le(some)].concat()).collect();
             items.push(item(l1::KEY_PATH, &[far(path, KEY_DEPTH)]));
@@ -1020,7 +1137,7 @@ impl Batch {
                     0
                 }
                 l1::DEPOSIT => {
-                    out.push(item(l1::DEPOSIT, &[&words[..25], far(words[25], DEPTH), &words[28..32]]));
+                    out.push([item(l1::DEPOSIT, &[&words[..25]]), way(words[25]), le(&words[28..32])].concat());
                     32
                 }
                 l1::BEGIN => {
@@ -1028,13 +1145,13 @@ impl Batch {
                     12
                 }
                 l1::LEG if words[31] & 1 == 1 => {
-                    out.push(item(l1::LEG, &[&words[..31], &[words[31] >> 1], far(words[32], DEPTH), &words[35..36]]));
+                    out.push([item(l1::LEG, &[&words[..31], &[words[31] >> 1]]), way(words[32]), le(&words[35..36])].concat());
                     out.extend(signature(words[33], words[34]));
                     36
                 }
                 // The record, the next key, three paths and how; then the signature's values, its path and its salt. A record without a floor.
                 l1::UPGRADE if words[31] & 1 == 1 && words[8] == 5 => {
-                    out.push(item(l1::UPGRADE, &[&words[..28], &[words[31] >> 1], far(words[28], DEPTH), far(words[29], DEPTH), far(words[30], DEPTH), &words[34..35]]));
+                    out.push([item(l1::UPGRADE, &[&words[..28], &[words[31] >> 1]]), way(words[28]), way(words[29]), way(words[30]), le(&words[34..35])].concat());
                     out.extend(signature(words[32], words[33]));
                     36
                 }
@@ -1043,31 +1160,27 @@ impl Batch {
                     16
                 }
                 l1::CREDIT => {
-                    out.push(item(l1::CREDIT, &[&words[..13], &words[14..15], far(words[13], DEPTH), &words[16..20]]));
+                    out.push([item(l1::CREDIT, &[&words[..13], &words[14..15]]), way(words[13]), le(&words[16..20])].concat());
                     20
-                }
-                l1::REFUND => {
-                    out.push(item(l1::REFUND, &[&words[..29], far(words[29], DEPTH), &words[32..40]]));
-                    40
                 }
                 l1::BOUNCE => {
                     out.push(item(l1::BOUNCE, &[&words[..4], &words[12..14], &words[4..12]]));
                     16
                 }
                 l1::ARRIVE => {
-                    out.push(item(l1::ARRIVE, &[&words[..5], &words[6..16], far(words[5], DEPTH)]));
+                    out.push([item(l1::ARRIVE, &[&words[..5], &words[6..16]]), way(words[5])].concat());
                     16
                 }
                 l1::CREATE if words[14] == 0 => {
-                    out.push(item(l1::CREATE, &[&words[..4], &words[8..12], &words[15..18], far(words[12], DEPTH), far(words[13], DEPTH)]));
+                    out.push([item(l1::CREATE, &[&words[..4], &words[8..12], &words[15..18]]), way(words[12]), way(words[13])].concat());
                     20
                 }
                 l1::REGISTER => {
-                    out.push(item(l1::REGISTER, &[&words[..4], far(words[4], DEPTH)]));
+                    out.push([item(l1::REGISTER, &[&words[..4], &words[5..6]]), way(words[4])].concat());
                     8
                 }
                 l1::END => {
-                    out.push(item(l1::END, &[&words[..1], far(words[1], DEPTH)]));
+                    out.push([item(l1::END, &[&words[..1]]), way(words[1])].concat());
                     4
                 }
                 _ => return None,
@@ -1079,12 +1192,7 @@ impl Batch {
 
     /// The run's arena: every pointer is to a cell after the tape.
     fn arena(&self) -> Vec<u64> {
-        let mut a = self.tape.clone();
-        a.extend([3, 0, 0, 0]);
-        let base = a.len() as u64 / 2;
-        self.refs.iter().for_each(|&i| a[i] = base + 2 * a[i]);
-        a.extend(self.far.as_flattened());
-        a
+        arena(&self.tape, &self.far, &self.refs, &self.far_refs)
     }
 
     /// Whether the program takes the batch, without a proof of it.
@@ -1157,6 +1265,7 @@ impl Batch {
             tape: self.tape.clone(),
             far: self.far.clone(),
             refs: self.refs.clone(),
+            far_refs: self.far_refs.clone(),
             claims: self.claims.clone(),
             deposits: self.deposits.clone(),
             exits: self.exits.clone(),
@@ -1174,7 +1283,9 @@ pub struct ProvingTape {
     pub post: Root,
     pub tape: Vec<u64>,
     pub far: Vec<Root>,
+    /// Words of `tape`, and of `far`, that hold an index into `far`.
     pub refs: Vec<usize>,
+    pub far_refs: Vec<usize>,
     pub claims: Vec<Claim>,
     pub deposits: Vec<Crossing>,
     pub exits: Vec<Crossing>,
@@ -1186,7 +1297,7 @@ impl ProvingTape {
     const HEADER: usize = 20;
 
     /// Concatenate `next` onto this tape as one consecutive span run (`SolanaSquaredBook/BatchSpan`).
-    pub fn push(&mut self, next: ProvingTape) -> Result<(), StepError> {
+    pub fn push(&mut self, mut next: ProvingTape) -> Result<(), StepError> {
         if next.inst != self.inst {
             return Err(StepError::Shape("a batch of another instance"));
         }
@@ -1199,35 +1310,40 @@ impl ProvingTape {
         if next.tape.len() < Self::HEADER {
             return Err(StepError::Shape("a tape shorter than the header"));
         }
+        // Relocate the incoming tape first. A bad reference, even to the last
+        // nested tree, must leave the accepted span ready for another append.
         let (cells, digests) = (self.tape.len(), self.far.len() as u64);
-        self.tape.extend(&next.tape[Self::HEADER..]);
-        for i in next.refs {
-            if i < Self::HEADER || i - Self::HEADER + cells >= self.tape.len() {
-                return Err(StepError::Shape("a far pointer outside the tape"));
+        let outside = StepError::Shape("a far pointer outside the tape");
+        let acts = self.acts.checked_add(next.acts).ok_or(StepError::Shape("too many actions"))?;
+        for i in &mut next.refs {
+            if *i < Self::HEADER {
+                return Err(outside);
             }
-            let idx = i - Self::HEADER + cells;
-            self.tape[idx] += digests;
-            self.refs.push(idx);
+            let v = next.tape.get_mut(*i).ok_or_else(|| outside.clone())?;
+            *v = v.checked_add(digests).ok_or_else(|| outside.clone())?;
+            *i = *i - Self::HEADER + cells;
         }
+        let words = 4 * self.far.len();
+        for i in &mut next.far_refs {
+            let v = next.far.as_flattened_mut().get_mut(*i).ok_or_else(|| outside.clone())?;
+            *v = v.checked_add(digests).ok_or_else(|| outside.clone())?;
+            *i += words;
+        }
+        self.tape.extend(&next.tape[Self::HEADER..]);
+        self.refs.extend(next.refs);
         self.far.extend(next.far);
+        self.far_refs.extend(next.far_refs);
         self.claims.extend(next.claims);
         self.deposits.extend(next.deposits);
         self.exits.extend(next.exits);
-        self.acts += next.acts;
+        self.acts = acts;
         self.post = next.post;
         Ok(())
     }
 
     /// The run's arena words.
     pub fn arena(&self) -> Vec<u64> {
-        let mut a = self.tape.clone();
-        a.extend([3, 0, 0, 0]);
-        let base = a.len() as u64 / 2;
-        for &i in &self.refs {
-            a[i] = base + 2 * a[i];
-        }
-        a.extend(self.far.as_flattened());
-        a
+        arena(&self.tape, &self.far, &self.refs, &self.far_refs)
     }
 
     /// The published ZODA data bytes ([`Batch::published`]).
@@ -1237,7 +1353,7 @@ impl ProvingTape {
 
     /// Execute `solanaSquaredStepBook` on this tape and check its post-root matches `self.post`.
     pub fn run(&self) -> Result<SemExecution, StepError> {
-        if self.refs.iter().any(|&i| i >= self.tape.len()) {
+        if self.refs.iter().any(|&i| i >= self.tape.len()) || self.far_refs.iter().any(|&i| i >= 4 * self.far.len()) {
             return Err(StepError::Shape("a far pointer outside the tape"));
         }
         let exec = step_book().execute_with_args(0, 0, 0, &self.inst, FUEL, self.pre, self.arena())?;
@@ -1417,10 +1533,10 @@ fn exit_suffixes_match_the_original_digest_and_proving_tape() {
                 old.ledger.vault -= x.n;
                 old.exits.push(*x);
             }
-            let done = Ledger::mark(&mut old.ledger.done, tx).unwrap();
+            let done = Ledger::mark(&mut old.ledger.done, tx, ZERO).unwrap();
             old.tag(10);
             old.tape.push(t.fee);
-            old.far(done);
+            old.way(done);
             old.tape.extend([0, 0]);
             old.ledger.fees += t.fee;
             old.acts += 1;

@@ -174,9 +174,9 @@ def items : Stm := .all [
 /-- `sol_get_return_data`. -/
 def sysReturned : UInt32 := 0x5d2245e4
 
-/-- That a nullifier left, made now: a second time there is one already. -/
+/-- That a nullifier of the account at `Out.oKey` left, made now at an address of the whole key and the whole nullifier: a second time there is one already. -/
 def mark (r : E) (i : Nat) : Stm := .all [
-  putName 0 markTag, create (at_ xLander) r [(lit (nameAt 0), 8), (vault + lit aKey, 32), (lit Out.oKey, 4), (nrun + lit (nk (7 + i)), 32)] 8, .st .b8 r aData (.lit (word markTag))]
+  putName 0 markTag, create (at_ xLander) r [(lit (nameAt 0), 8), (vault + lit aKey, 32), (lit Out.oKey, 32), (nrun + lit (nk (7 + i)), 32)] 8, .st .b8 r aData (.lit (word markTag))]
 
 /-- Accounts: who wrote the account of the proof (signer), the vault, the run, the record of what left the account, whom it is paid to, the records of the two nullifiers, System program, the verifier's program, the
 account of the proof. -/

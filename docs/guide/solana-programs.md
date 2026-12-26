@@ -95,7 +95,9 @@ About 11,000 units. The payer lends about 0.0009 SOL of rent for the record, and
 
 **A vault that settles by proof has no way back for an account.** The instructions that take an account into the ledger are open to anybody at every vault. Coming home is an instruction of a message, and such a vault's ledger runs no messages. So a token account or an empty address that you send to the public Devnet vault stays there for as long as the vault lives. Send accounts only to a network whose `settledBy` in `GET /network` is `committee` and whose `programs` name the program that owns them.
 
-**An address may be taken by another that begins like it.** The ledger has one place for each value of an address's first four bytes. Somebody who sees an address before anything is at it can take the place with a deposit of one lamport to an address like it. What is then paid to yours goes back to its sender, and you open an account under another number. An account that is there stays. So make the account before you publish its address, or look with `GET /light/account/<address in hex>`.
+**A matching prefix no longer reserves your address.** The current ledger hashes all 32 bytes of an address. When two hashes share their first 32 bits, the ledger reads the next 32 bits in a tree below that leaf. It can use up to eight trees. A deposit to another address with the same prefix leaves yours available.
+
+This format changes the state root, account openings, proof keys and frozen-vault records. Operators must open a new network with the matching programs and keys. An existing vault continues to use the format it opened with.
 
 ## Force an action in
 

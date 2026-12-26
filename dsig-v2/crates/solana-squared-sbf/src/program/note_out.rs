@@ -11,7 +11,7 @@ use pinocchio::{
 use super::bridge::{DENIED, OVERFLOW, draw, frozen, has_gone, went};
 use super::crossing::brought;
 use crate::bridge_vault::{V_ESCAPED, V_EXECUTION, V_EXITED, V_INBOX, V_LAST_BATCH, V_NAMESPACE, V_STATE, V_TAKEN};
-use crate::claim_run::Reader;
+use crate::claim_run::{Reader, dg};
 use crate::keccak::SolKeccak256 as H;
 use crate::ledger_name;
 use crate::note_out::{CLOSE, ITEMS, MARK_SEED, NoteOut, OPEN, OUT, RUN_LEN, RUN_SEED, Refused, OneChunk};
@@ -69,8 +69,8 @@ fn items(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
 }
 
 /// The record of a nullifier that leaves, made now: a second time there is one already.
-fn mark(id: &Address, payer: &AccountView, vault: &AccountView, record: &mut AccountView, place: u32, nf: &[u8; 32]) -> ProgramResult {
-    create_pda_funded(id, payer, record, &[MARK_SEED, vault.address().as_ref(), &place.to_le_bytes(), nf], 8, 8)?;
+fn mark(id: &Address, payer: &AccountView, vault: &AccountView, record: &mut AccountView, key: &[u8; 32], nf: &[u8; 32]) -> ProgramResult {
+    create_pda_funded(id, payer, record, &[MARK_SEED, vault.address().as_ref(), key, nf], 8, 8)?;
     record.try_borrow_mut()?.copy_from_slice(MARK_SEED);
     Ok(())
 }
@@ -90,12 +90,12 @@ fn out(id: &Address, a: &mut [AccountView]) -> ProgramResult {
     let metas = [InstructionAccount::writable_signer(writer.address()), InstructionAccount::writable(stage.address())];
     pinocchio::cpi::invoke(&InstructionView { program_id: verifier.address(), accounts: &metas, data: &[OP_FINALIZE_EPHEMERAL_CLOSE] }, &[&*writer, &*stage])?;
     let returned = pinocchio::cpi::get_return_data().ok_or(refused(Refused::Receipt))?;
-    let before = went(id, vault, record, r.place())?;
+    let before = went(id, vault, record, &dg(&r.account))?;
     let (lamports, after) =
         r.takes(vault.address().as_array(), to.address().as_array(), before, returned.program_id().as_array(), returned.as_slice()).map_err(refused)?;
-    mark(id, writer, vault, first, r.place(), &r.nfs[0])?;
-    mark(id, writer, vault, second, r.place(), &r.nfs[1])?;
-    has_gone(id, writer, vault, record, r.place(), &after)?;
+    mark(id, writer, vault, first, &r.account, &r.nfs[0])?;
+    mark(id, writer, vault, second, &r.account, &r.nfs[1])?;
+    has_gone(id, writer, vault, record, &dg(&r.account), &after)?;
     // As every account of the state: out of what batches took in and did not pay.
     let most = rd_u64(&v, V_TAKEN).checked_sub(rd_u64(&v, V_EXITED)).ok_or(OVERFLOW)?;
     draw(vault, &v, V_ESCAPED, lamports, most)?;
@@ -112,12 +112,12 @@ pub(super) fn burn(id: &Address, writer: &AccountView, vault: &AccountView, to: 
     let metas = [InstructionAccount::writable_signer(writer.address()), InstructionAccount::writable(stage.address())];
     pinocchio::cpi::invoke(&InstructionView { program_id: verifier.address(), accounts: &metas, data: &[OP_FINALIZE_EPHEMERAL_CLOSE] }, &[writer, &*stage])?;
     let returned = pinocchio::cpi::get_return_data().ok_or(refused(Refused::Receipt))?;
-    let mut before = went(id, vault, record, r.place())?;
+    let mut before = went(id, vault, record, &dg(&r.account))?;
     let burn = r.burn(vault.address().as_array(), to.as_array(), before, returned.program_id().as_array(), returned.as_slice()).map_err(refused)?;
-    mark(id, writer, vault, first, r.place(), &r.nfs[0])?;
-    mark(id, writer, vault, second, r.place(), &r.nfs[1])?;
+    mark(id, writer, vault, first, &r.account, &r.nfs[0])?;
+    mark(id, writer, vault, second, &r.account, &r.nfs[1])?;
     before.shown = before.shown.checked_add(2).ok_or(OVERFLOW)?;
-    has_gone(id, writer, vault, record, r.place(), &before)?;
+    has_gone(id, writer, vault, record, &dg(&r.account), &before)?;
     Ok(burn)
 }
 

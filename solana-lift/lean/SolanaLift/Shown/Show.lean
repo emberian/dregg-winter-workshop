@@ -1,11 +1,12 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import SolanaLift.Shown.Machine
+import SolanaLift.Vault.Escape
 
 /-!
 # A transaction shown, and an entry of the queue that does not run
 
 `CLAIMS_PROGRAM` hashes a sealed program, `CLAIMS_GO` carries a message on, and `CLAIMS_STUCK` and `CLAIMS_OPENED` show that an entry of the queue does not stay in the ledger
-(`dsig_solana_wire::claim_run::stuck`, Lean `stuckOf`): its message is none for this ledger, or an account that it writes is another's, or it ran before, or it is carried out on the accounts that paths open
+(`dsig_solana_wire::claim_run::stuck`, Lean `stuckOf`): its message is none for this ledger, or an account that it writes belongs to a verifier key, or it ran before, or it is carried out on the accounts that paths open
 under the state's root and stops.
 -/
 
@@ -110,25 +111,25 @@ where
 
 /-! ## A call that does not run -/
 
-def kPlace := y0 + 208
 def kLeaf := y0 + 216
-def kL := y0 + 248
 def kWhy := y0 + 256
 def kKind := y0 + 264
 def kNew := y0 + 272
 def kRec := y0 + 424
 def kI := y0 + 432
 def kGood := y0 + 440
-def depth := 32
 /-- The digest of an account of the System program without data. -/
 def emptyData : List UInt64 := [0x8d0d4daa0a22a69f, 0xd2225da9f93fa9ce, 0x2963a44310df515a, 0x6125b3c4f7c0e17f]
 
-/-- The root over the siblings that the data has next, of the leaf at `kLeaf` in the place `kPlace`. -/
-def climb : Stm := .all [
-  has 870 (lit (32 * depth)), put kL 0,
-  .loop (.all [
-    put kGood (.bin .and (.bin .rsh (at_ kPlace) (at_ kL)) 1),
-    .unless (eq (at_ kGood) 1) <| comp (lit kLeaf) (lit kLeaf) (at_ gFrom), .unless (eq (at_ kGood) 0) <| comp (lit kLeaf) (at_ gFrom) (lit kLeaf), pass 32, put kL (at_ kL + 1)]) (lt (at_ kL) (lit depth))]
+/-- Follow the same counted path as a withdrawal, from the deepest tree out. A transaction
+is a set element with digest `compress (place tx) 0`. An account uses the record at `kLeaf`.
+The shared reader uses scratch space only after the message and record are read. -/
+def openLeaf (key : E) (done : Bool := false) : Stm := .all [
+  zero 32 (lit gZero), comp (lit Crossing.zHome) (lit gZero) key,
+  (if done then comp (lit Crossing.xNode) (lit Crossing.zHome) (lit gZero)
+   else copy 32 (lit Crossing.xNode) (lit kLeaf)),
+  put Crossing.xAt (at_ gFrom), put Crossing.xLeft left_, Crossing.rise,
+  put gFrom (at_ Crossing.xAt), copy 32 (lit kLeaf) (lit Crossing.xNode)]
 
 /-- The digest of the record of six blocks that the data has next, at `kLeaf`; `kRec` is where it is. -/
 def record : Stm := .all [
@@ -150,9 +151,9 @@ def stuck : Stm :=
     is 6 <| .all [
       record,
       -- Lamports at its own address have room for more.
-      put kGood 0, .unless (ne (keyDiff (at_ kRec) (dat 137)) 0) <| .unless (ne (keyIs (at_ kRec) emptyData 32) 0) <| .unless (ne (w8 (at_ kRec) 64) 1) <|
+      same 875 32 (at_ kRec) (dat 137), put kGood 0, .unless (ne (keyIs (at_ kRec) emptyData 32) 0) <| .unless (ne (w8 (at_ kRec) 64) 1) <|
         .unless (ne (.bin .or (w8 (at_ kRec) 80) (w8 (at_ kRec) 88)) 0) <| .unless (lt (.lit maxWord - w8 (at_ kRec) 72) (w8 ixd 169)) <| .unless (.mk .ge (w8 (at_ kRec) 72 + w8 ixd 169) (.lit limit_)) <| put kGood 1,
-      must 875 (eq (at_ kGood) 0), put kPlace (w4 ixd 137), climb, same 876 32 (lit kLeaf) (dat 1), must 877 (eq left_ 0), stops],
+      must 875 (eq (at_ kGood) 0), openLeaf (dat 137), same 876 32 (lit kLeaf) (dat 1), must 877 (eq left_ 0), stops],
     is 0 <| .all [must 877 (eq left_ 0), allZero 878 32 (dat 177), stops],
     is 1 <| .all [must 877 (eq left_ 0), must 879 (ne (hd hSolana) 1), stops],
     .unless (lt (at_ kWhy) 2) <| .unless (eq (at_ kWhy) 6) <| .all [
@@ -166,24 +167,28 @@ def stuck : Stm :=
         .unless (eq (at_ kWhy) 2) <| must 886 (eq (at_ yLeft) 0),
         is 3 <| .all [
           has 887 1, put kI (w1 (at_ gFrom)), pass 1, must 888 (lt (at_ kI) (at_ mN)), record, written (at_ kI), must 889 (eq (at_ wIs) 1),
-          -- What is there is another's, or a key's.
-          put kGood 0, .unless (ne (keyDiff (at_ kRec) (mKey (at_ kI))) 0) <| .unless (eq (w8 (at_ kRec) 64) 0) <| .unless (lt 3 (w8 (at_ kRec) 64)) <| put kGood 1, must 890 (eq (at_ kGood) 0),
-          put kPlace (w4 (mKey (at_ kI))), climb, same 891 32 (lit kLeaf) (dat 1)],
+          -- Only a verifier account at this very address blocks the write.
+          same 890 32 (at_ kRec) (mKey (at_ kI)), put kGood 0, .unless (eq (w8 (at_ kRec) 64) 0) <| .unless (lt 3 (w8 (at_ kRec) 64)) <| put kGood 1, must 890 (eq (at_ kGood) 0),
+          openLeaf (mKey (at_ kI)), same 891 32 (lit kLeaf) (dat 1)],
         is 4 <| .all [
           -- The transaction's digest, among those that are done.
           copy 32 (lit oSalt) (dat 177), steps (exits ++ owedOf), must 892 (eq (at_ gErr) 0), put kI 0,
           .loop (.all [written (at_ kI), .unless (eq (at_ wIs) 0) <| comp (lit oTx) (lit oTx) (at_ wK), put kI (at_ kI + 1)]) (lt (at_ kI) (at_ mN)),
-          copy 32 (lit kLeaf) (lit oTx), put kPlace (w4 (lit oTx)), put gFrom (at_ yRec), put gEnd (ixd + ixl), climb, same 893 32 (lit kLeaf) (dat 33)],
+          put gFrom (at_ yRec), put gEnd (ixd + ixl), openLeaf (lit oTx) true, same 893 32 (lit kLeaf) (dat 33)],
         must 877 (eq left_ 0), stops]]]
 
-/-- Open the next account of the message under the state's root: that it is as it was written into the memory, or that nothing is there. Data: the siblings of its place. After the last one the call's
+/-- Open the next account of the message under the state's root: that it is as it was written into the memory, or that nothing is there. An empty account may be shown by the lone record of a different address. The counted path follows. After the last one the call's
 lamports go to the account that pays for the message. -/
 def openedPath : Stm :=
   let p := hp hImage
   .all [
-    opened, must 894 (eq (at_ countAt) 2), must 895 (eq ixl (lit (1 + 32 * depth))), must 896 (eq (hd hPhase) (lit pOpens)), must 897 (lt (hd hAt) (hd hImages)),
+    opened, must 894 (eq (at_ countAt) 2), must 895 (le 1 ixl), must 896 (eq (hd hPhase) (lit pOpens)), must 897 (lt (hd hAt) (hd hImages)),
     put mAt mem, put mLen (hd hMessage), .call fMsg, must 864 (eq (at_ gErr) 0), put eImg (imageAt (hd hAt)), put eKey (mKey (im eImg iIndex)), zero 32 (lit eOut_),
-    .unless (ne (im eImg iThere) 1) <| .call fLeaf ++ must 898 (eq (at_ gErr) 0), copy 32 (lit kLeaf) (lit eOut_), put kPlace (w4 (at_ eKey)), from_ 1, climb, same 899 32 (lit kLeaf) (hp hAcc),
+    .unless (ne (im eImg iThere) 1) <| .call fLeaf ++ must 898 (eq (at_ gErr) 0), copy 32 (lit kLeaf) (lit eOut_), from_ 1,
+    when (eq (keyIs (lit kLeaf) [0, 0, 0, 0]) 0) <| .all [
+      has 895 1, put kI (w1 (at_ gFrom)), pass 1,
+      when (eq (at_ kI) 1) <| .all [record, must 898 (ne (keyDiff (at_ kRec) (at_ eKey)) 0)]],
+    openLeaf (at_ eKey), must 895 (eq left_ 0), same 899 32 (lit kLeaf) (hp hAcc),
     setHd hAt (hd hAt + 1),
     .unless (lt (hd hAt) (hd hImages)) <| .all [
       put kGood 0, .unless (lt (.lit maxWord - w8 p (8 * iLamports)) (hd hLamports)) <| .unless (.mk .ge (w8 p (8 * iLamports) + hd hLamports) (.lit limit_)) <| put kGood 1,

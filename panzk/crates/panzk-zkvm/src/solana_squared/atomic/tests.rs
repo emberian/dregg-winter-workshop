@@ -21,7 +21,7 @@ use crate::solana_squared::evidence::{Proof, StepChain, VkDesc, World};
 use crate::solana_squared::operator;
 use crate::solana_squared::step::claims::{ClaimBundle, discharge, vk_of};
 use crate::solana_squared::step::settle::header_of;
-use crate::solana_squared::step::{Auth, Batch, Ledger, Moves, StepLeg, Transaction, asset_of, mint_entry, tx_of};
+use crate::solana_squared::step::{Auth, Batch, Ledger, Moves, StepLeg, Transaction, asset_of, tx_of};
 use crate::solana_squared::{Account, NATIVE, VkAccount, solana_key};
 
 mod panel;
@@ -84,8 +84,8 @@ impl Net {
         };
         let supply = has.map(|(_, m, supply)| (mint(m), Account::Mint { lamports: 0, asset: asset_of(&mint(m)), supply, data: wide(&PLAIN) }));
         let accounts = [holder(ALICE), holder(BO)].into_iter().chain(supply).collect();
-        let registry: Vec<Root> = has.iter().map(|h| mint_entry(&mint(h.1))).collect();
-        let ledger = Ledger::genesis(accounts, &registry).unwrap();
+        let mints: Vec<Root> = has.iter().map(|h| mint(h.1)).collect();
+        let ledger = Ledger::genesis_with(accounts, &[], &mints).unwrap();
         let genesis = Final::genesis([n; 32], [n; 32]);
         let mut net = Net { chain, vault: [n; 32], tables: tables.iter().cloned().collect(), ledger, book: Book::default(), genesis, slot: 1, line: vec![], states: vec![], salt: 0 };
         net.batch(true, |_, b| {

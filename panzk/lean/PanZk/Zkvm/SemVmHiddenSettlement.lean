@@ -40,15 +40,15 @@ def mintInputs (H : Comp) (e : Key × Account) : Queries :=
   | .mint .. => chainInputs H Dg.zero (assetOfL (nar e.1))
   | _ => []
 
-def stateInputs (H : Comp) (s : L2State) : Queries :=
-  let a := treeRoot H depth (accLeaf H s.accounts)
-  let d := treeRoot H depth (setLeaf s.done)
-  let r := treeRoot H depth (setLeaf s.registry)
+noncomputable def stateInputs (H : Comp) (s : L2State) : Queries :=
+  let a := mapRoot H (accLeaf H s.accounts)
+  let d := mapRoot H (setLeaf H s.done)
+  let r := mapRoot H (setLeaf H s.registry)
   s.accounts.flatMap (mintInputs H) ++
-  (treeInputs H depth (accLeaf H s.accounts) ++
+  (mapInputs H (accLeaf H s.accounts) ++
   ((s.accounts.flatMap fun e => chainInputs H Dg.zero (enc e.1 e.2)) ++
-  (treeInputs H depth (setLeaf s.done) ++
-  (treeInputs H depth (setLeaf s.registry) ++
+  (setInputs H s.done ++
+  (setInputs H s.registry ++
   (chainInputs H Dg.zero [a, d, ⟨w64 s.fees, w64 s.inbox, 0#64, 0#64⟩] ++
    chainInputs H Dg.zero [nar (header (commit H) s).accountTreeRoot, r, ⟨vaultW s.vault, w64 s.slot, w64 s.bondPool, 0#64⟩])))))
 
@@ -60,15 +60,15 @@ theorem Covers.state {s : L2State} (reg : RegisteredMints H s) (h : Covers Q (st
   obtain ⟨hd,h⟩ := h.split
   obtain ⟨hr,h⟩ := h.split
   obtain ⟨hx,hy⟩ := h.split
-  refine ⟨⟨⟨ha.tree, fun e hm => Covers.chain fun a b hab => he a b (List.mem_flatMap.mpr ⟨e,hm,hab⟩)⟩,
-    hd.tree, hr.tree, ?_⟩, hx.chain, hy.chain⟩
+  have recs : ∀ e ∈ s.accounts, ChainIn H Q Dg.zero (enc e.1 e.2) := fun e hm => Covers.chain fun a b hab => he a b (List.mem_flatMap.mpr ⟨e,hm,hab⟩)
+  refine ⟨⟨⟨ha.map (accLeaf_vals recs), recs⟩, hd.set, hr.set, ?_⟩, hx.chain, hy.chain⟩
   intro e mem n b m d eq
   obtain ⟨hb,hr,_⟩ := reg e mem n b m d eq
   refine ⟨hb, hr, Covers.chain fun a b hab => hm a b (List.mem_flatMap.mpr ⟨e,mem,?_⟩)⟩
   simpa only [mintInputs, eq] using hab
 
 /-- An explicit collision domain for this proof, state and pair of public lists. -/
-def settlementInputs (T : Trace) (s : L2State) (ds es : List Crossing) : Queries :=
+noncomputable def settlementInputs (T : Trace) (s : L2State) (ds es : List Crossing) : Queries :=
   blocks T ++ (stateInputs turbo s ++
     (chainInputs turbo Dg.zero (inBlocks ds) ++ chainInputs turbo Dg.zero (outBlocks es)))
 

@@ -204,7 +204,7 @@ def out : List (Nat × Nat) → Nat → Nat
 /-- `R` is a record under `root`, at the place `i`: the hashes `Escape::read` makes. -/
 def Opens (H : Comp) (Q : Asked) (root : Dg) (i : Nat) (R : List Dg) : Prop :=
   ∃ (k acc done reg x y : Dg), R.head? = some k ∧ i = slotOf k ∧ ChainIn H Q Dg.zero R ∧
-    (∃ sibs : List Dg, sibs.length = depth ∧ Path H Q sibs i (chain H R) acc) ∧
+    (2 ≤ R.length ∧ FoundIn H Q i (chain H R) acc) ∧
     ChainIn H Q Dg.zero [acc, done, x] ∧ ChainIn H Q Dg.zero [chain H [acc, done, x], reg, y] ∧ root = chain H [chain H [acc, done, x], reg, y]
 
 /-- The commitment of the account at the place `i`, which the settled state has with `c`. -/
@@ -231,7 +231,9 @@ def noteOut (H : Comp) (vault k to cm nf₀ nf₁ : Dg) (n : Nat) : Dg := chain 
 def nameBelow (H : Comp) (of i : Dg) : Dg := chain H [of, i]
 
 /-- A place below, as the vault keeps that it was shown. -/
-def placeBelow (j : Nat) : Dg := ⟨w64 j, 0#64, 0#64, 0#64⟩
+def placeBelow (j : Nat) : Dg := dgOf j
+
+theorem placeBelow_slotOf (k : Dg) : placeBelow (slotOf k) = k := dgOf_slotOf k
 
 /-- The settled ledger's slot, by the blocks over its root. -/
 def Clock (H : Comp) (Q : Asked) (root : Dg) (slot : Word) : Prop :=
@@ -541,21 +543,24 @@ structure Under (H : Comp) (Q : Asked) (v : Vault) (s : L2State) : Prop where
   backed : Backed s
   vault : net s.vault native = (v.taken : Int) - amt v.exits
 
-/-- A record that opens under the root of the state `s` is an account of it. -/
-theorem opens_state (nb : ¬ Broken H Q) {s : L2State} (good : GoodLedger s.accounts) (within : LedgerIn H Q s.accounts) (asked : RootIn H Q s) {i : Nat} {R : List Dg} (h : Opens H Q (rootOf H s) i R) :
+/-- For this direction only the width of each key matters. -/
+theorem opens_state_of_keys (nb : ¬ Broken H Q) {s : L2State} (keys : ∀ e ∈ s.accounts, Narrow e.1) (within : LedgerIn H Q s.accounts) (asked : RootIn H Q s) {i : Nat} {R : List Dg} (h : Opens H Q (rootOf H s) i R) :
     ∃ e ∈ s.accounts, slot e.1 = i ∧ enc e.1 e.2 = R := by
-  obtain ⟨k, acc, done, reg, x, y, hh, rfl, hR, ⟨sibs, hl, p⟩, h₁, h₂, e⟩ := h
-  have e' : chain H [chain H [acc, done, x], reg, y] = chain H [nar (header (commit H) s).accountTreeRoot, treeRoot H depth (setLeaf s.registry),
+  obtain ⟨k, acc, done, reg, x, y, hh, rfl, hR, ⟨len, p⟩, h₁, h₂, e⟩ := h
+  have e' : chain H [chain H [acc, done, x], reg, y] = chain H [nar (header (commit H) s).accountTreeRoot, mapRoot H (setLeaf H s.registry),
       ⟨vaultW s.vault, w64 s.slot, w64 s.bondPool, 0#64⟩] := by
     rw [← e]; simp only [rootOf, headerRoot, header, commit, nar_wide]
   have t := (List.cons.inj (chain_eq nb h₂ asked.2 e')).1
   simp only [header, commit, nar_wide] at t
   have a := (List.cons.inj (chain_eq nb h₁ asked.1 t)).1
-  have ht := within.tree
-  rw [← hl] at ht a
-  have leaf := (path_opens nb ht p p a).2.1
-  obtain ⟨b, gb, eb⟩ := get_of_leaf nb hR hh good.keys within.records leaf.symm
+  have leaf := found_opens nb (val_of hh len hR) p within.tree a
+  obtain ⟨b, gb, eb⟩ := get_of_leaf nb hR hh keys within.records leaf
   exact ⟨_, mem_of_get_at gb, slot_wide k, eb⟩
+
+/-- A record that opens under the root of the state `s` is an account of it. -/
+theorem opens_state (nb : ¬ Broken H Q) {s : L2State} (good : GoodLedger s.accounts) (within : LedgerIn H Q s.accounts) (asked : RootIn H Q s) {i : Nat} {R : List Dg} (h : Opens H Q (rootOf H s) i R) :
+    ∃ e ∈ s.accounts, slot e.1 = i ∧ enc e.1 e.2 = R :=
+  opens_state_of_keys nb good.keys within asked h
 
 /-- **A record that opens is an account of the ledger.** Nobody escapes with what the settled state does not have. -/
 theorem opens_account (nb : ¬ Broken H Q) {v : Vault} {s : L2State} (u : Under H Q v s) {i : Nat} {R : List Dg} (h : Opens H Q v.root i R) :
@@ -564,12 +569,12 @@ theorem opens_account (nb : ¬ Broken H Q) {v : Vault} {s : L2State} (u : Under 
 
 /-- **One place of one root has one record.** -/
 theorem opened_unique (nb : ¬ Broken H Q) {root : Dg} {i : Nat} {R R' : List Dg} (h : Opens H Q root i R) (h' : Opens H Q root i R') : R = R' := by
-  obtain ⟨k, acc, done, reg, x, y, _, _, hR, ⟨sibs, hl, p⟩, h₁, h₂, e⟩ := h
-  obtain ⟨k', acc', done', reg', x', y', _, _, hR', ⟨sibs', hl', p'⟩, h₁', h₂', e'⟩ := h'
+  obtain ⟨k, acc, done, reg, x, y, hh, rfl, hR, ⟨len, p⟩, h₁, h₂, e⟩ := h
+  obtain ⟨k', acc', done', reg', x', y', hh', ek, hR', ⟨len', p'⟩, h₁', h₂', e'⟩ := h'
   have top := (List.cons.inj (chain_eq nb h₂ h₂' (e.symm.trans e'))).1
   have same := (List.cons.inj (chain_eq nb h₁ h₁' top)).1
   subst same
-  exact chain_eq nb hR hR' (path_leaf nb (hl.trans hl'.symm) p p')
+  exact chain_eq nb hR hR' (found_unique nb (val_of hh len hR) (by rw [ek]; exact val_of hh' len' hR') p p')
 
 /-- What goes home is of accounts of the ledger, one or two, and no two places are one. -/
 theorem Lies.accounts (nb : ¬ Broken H Q) {v : Vault} {s : L2State} (u : Under H Q v s) {k : Dg} {went : List (Nat × Dg)} {n : Nat} {ds : List (Nat × Nat × Nat)} (h : Lies H Q k went v.root n ds) :
@@ -719,41 +724,19 @@ theorem windout_solvent {v : Vault} (h : Reached H Q N vault v) {s : L2State} (u
 
 /-! ## Nothing is locked -/
 
-/-- A tree has a path to each leaf, by the tree's own blocks. -/
-theorem path_in : ∀ (n : Nat) (f : Nat → Dg) (i : Nat), i < 2 ^ n → TreeIn H Q n f → ∃ sibs : List Dg, sibs.length = n ∧ Path H Q sibs i (f i) (treeRoot H n f)
-  | 0, f, i, hi, _ => by
-    obtain rfl : i = 0 := by simpa using hi
-    exact ⟨[], rfl, rfl, rfl⟩
-  | n + 1, f, i, hi, ⟨ht, hu⟩ => by
-    have hj : i / 2 < 2 ^ n := by rw [Nat.pow_succ] at hi; omega
-    obtain ⟨sibs, hl, p⟩ := path_in n (up H f) (i / 2) hj hu
-    have q := ht (i / 2) hj
-    by_cases m : i % 2 = 1
-    · have e : up H f (i / 2) = H (f (i - 1)) (f i) := by
-        unfold up; rw [show 2 * (i / 2) = i - 1 by omega, show i - 1 + 1 = i by omega]
-      rw [show 2 * (i / 2) = i - 1 by omega, show i - 1 + 1 = i by omega] at q
-      refine ⟨f (i - 1) :: sibs, by rw [List.length_cons, hl], ?_⟩
-      unfold Path; rw [ite_eq_left m]
-      exact ⟨q, by rw [← e]; exact p⟩
-    · have e : up H f (i / 2) = H (f i) (f (i + 1)) := by unfold up; rw [show 2 * (i / 2) = i by omega]
-      rw [show 2 * (i / 2) = i by omega] at q
-      refine ⟨f (i + 1) :: sibs, by rw [List.length_cons, hl], ?_⟩
-      unfold Path; rw [ite_eq_right m]
-      exact ⟨q, by rw [← e]; exact p⟩
-
-/-- Each account of a state opens under its root. -/
-theorem state_opens {s : L2State} (good : GoodLedger s.accounts) (within : LedgerIn H Q s.accounts) (asked : RootIn H Q s) {e : Key × Account} (m : e ∈ s.accounts) :
+/-- Distinct places suffice even for accounts with additional kinds of assets. -/
+theorem state_opens_of_slots (nb : ¬ Broken H Q) {s : L2State} (slots : s.accounts.Pairwise fun a b => slot a.1 ≠ slot b.1) (within : LedgerIn H Q s.accounts) (asked : RootIn H Q s) {e : Key × Account} (m : e ∈ s.accounts) :
     Opens H Q (rootOf H s) (slot e.1) (enc e.1 e.2) := by
-  obtain ⟨sibs, hl, p⟩ := path_in depth (accLeaf H s.accounts) (slot e.1) (Nat.mod_lt _ (Nat.two_pow_pos _)) within.tree
   have leaf : accLeaf H s.accounts (slot e.1) = chain H (enc e.1 e.2) := by
     unfold accLeaf
     split
     · rename_i x hx
       have mx := List.mem_of_find?_eq_some hx
       have px : slot x.1 = slot e.1 := by simpa using List.find?_some hx
-      rw [one_at_place good.slots mx m px]
+      rw [one_at_place slots mx m px]
     · rename_i hx
       exact absurd (List.find?_eq_none.1 hx e m) (by simp)
+  have p := whole_found nb within.tree (i := slot e.1) (by rw [leaf]; exact (enc_val (within.records e m)).ne_zero nb)
   rw [leaf] at p
   have head : (enc e.1 e.2).head? = some (nar e.1) := by
     obtain ⟨k, a⟩ := e
@@ -763,15 +746,20 @@ theorem state_opens {s : L2State} (good : GoodLedger s.accounts) (within : Ledge
       | some t => obtain ⟨_, _⟩ := t; rfl
     | mint => rfl
     | vk => rfl
-  refine ⟨nar e.1, treeRoot H depth (accLeaf H s.accounts), treeRoot H depth (setLeaf s.done), treeRoot H depth (setLeaf s.registry),
-    ⟨w64 s.fees, w64 s.inbox, 0#64, 0#64⟩, ⟨vaultW s.vault, w64 s.slot, w64 s.bondPool, 0#64⟩, head, rfl, within.records e m, ⟨sibs, hl, p⟩, asked.1, ?_, ?_⟩
+  refine ⟨nar e.1, mapRoot H (accLeaf H s.accounts), mapRoot H (setLeaf H s.done), mapRoot H (setLeaf H s.registry),
+    ⟨w64 s.fees, w64 s.inbox, 0#64, 0#64⟩, ⟨vaultW s.vault, w64 s.slot, w64 s.bondPool, 0#64⟩, head, rfl, within.records e m, ⟨enc_two _ _, p⟩, asked.1, ?_, ?_⟩
   · have := asked.2; simpa only [header, commit, nar_wide] using this
   · simp only [rootOf, headerRoot, header, commit, nar_wide]
 
+/-- Each account of a state opens under its root. -/
+theorem state_opens (nb : ¬ Broken H Q) {s : L2State} (good : GoodLedger s.accounts) (within : LedgerIn H Q s.accounts) (asked : RootIn H Q s) {e : Key × Account} (m : e ∈ s.accounts) :
+    Opens H Q (rootOf H s) (slot e.1) (enc e.1 e.2) :=
+  state_opens_of_slots nb good.slots within asked m
+
 /-- **Each account of the ledger opens**: whoever has the ledger has the path. -/
-theorem account_opens {v : Vault} {s : L2State} (u : Under H Q v s) {e : Key × Account} (m : e ∈ s.accounts) :
+theorem account_opens (nb : ¬ Broken H Q) {v : Vault} {s : L2State} (u : Under H Q v s) {e : Key × Account} (m : e ∈ s.accounts) :
     Opens H Q v.root (slot e.1) (enc e.1 e.2) := by
-  rw [u.root]; exact state_opens u.good.ledger u.within.ledger u.asked m
+  rw [u.root]; exact state_opens nb u.good.ledger u.within.ledger u.asked m
 
 /-- **A dead committee locks nothing.** Once the lease and the slots past it are over with no batch settled, anybody freezes the vault. And in
 a frozen vault, whatever left it before: each deposit no batch took goes back, each settled exit is claimed, each account of the
@@ -799,7 +787,7 @@ theorem no_permanent_lock_under_dead_committee (nb : ¬ Broken H Q) {v : Vault} 
     have w := u.vault
     unfold Backed supply at b
     simp only [ite_true] at b
-    exact ⟨_, .escape v (slot e.1) to (enc e.1 e.2) p n f (account_opens u m) takes pos (by rw [lamportsOf_enc g]; exact fits) (by omega) (by omega)⟩
+    exact ⟨_, .escape v (slot e.1) to (enc e.1 e.2) p n f (account_opens nb u m) takes pos (by rw [lamportsOf_enc g]; exact fits) (by omega) (by omega)⟩
   · obtain ⟨l, low⟩ := left_is nb h u
     have c := outOf_stays u.good.ledger.accounts low
     have b := u.backed
@@ -890,7 +878,7 @@ theorem who_could_move_it_can_leave (nb : ¬ Broken H Q) {v : Vault} (h : Reache
 /-- The slot shown is the settled ledger's. -/
 theorem clock_true (nb : ¬ Broken H Q) {v : Vault} {s : L2State} (u : Under H Q v s) {began : Word} (h : Clock H Q v.root began) : began.toNat = s.slot := by
   obtain ⟨a, reg, vlt, bond, hq, e⟩ := h
-  have e' : chain H [a, reg, ⟨vlt, began, bond, 0#64⟩] = chain H [nar (header (commit H) s).accountTreeRoot, treeRoot H depth (setLeaf s.registry),
+  have e' : chain H [a, reg, ⟨vlt, began, bond, 0#64⟩] = chain H [nar (header (commit H) s).accountTreeRoot, mapRoot H (setLeaf H s.registry),
       ⟨vaultW s.vault, w64 s.slot, w64 s.bondPool, 0#64⟩] := by
     rw [← e, u.root]; simp only [rootOf, headerRoot, header, commit, nar_wide]
   have t := (List.cons.inj (List.cons.inj (List.cons.inj (chain_eq nb hq u.asked.2 e')).2).2).1
@@ -918,7 +906,7 @@ theorem vk_account_leaves (nb : ¬ Broken H Q) {v : Vault} (h : Reached H Q N va
     ∃ v', Moves H Q N vault now v [(to, n)] v' ∧ v'.frozen = true ∧ Under H Q v' s ∧ out v'.escaped (slot k) = out v.escaped (slot k) + n ∧
       stand v'.went (slot k) (nar w.commitment) = com ∧ legs v'.went (slot k) = legs v.went (slot k) + 1 ∧ v'.settledAt = v.settledAt ∧ v'.shown = v.shown := by
   have g := u.good.ledger.accounts _ here
-  have open_ := account_opens u here
+  have open_ := account_opens nb u here
   have still_ := stays_ge (m := v.escaped) here
   obtain ⟨l, low⟩ := left_is nb h u
   have sol := (windout_solvent h u).resolve_left nb
@@ -1046,7 +1034,7 @@ theorem every_note_can_leave_frozen_vault (nb : ¬ Broken H Q) {v : Vault} (h : 
     ∃ v', Moves H Q N vault now v [(to, n)] v' ∧ v'.frozen = true ∧ Under H Q v' s ∧ out v'.escaped (slot k) = out v.escaped (slot k) + n ∧
       (slot k, nf₀) ∈ v'.shown ∧ (slot k, nf₁) ∈ v'.shown := by
   have g := u.good.ledger.accounts _ here
-  have open_ := account_opens u here
+  have open_ := account_opens nb u here
   have still_ := stays_ge (m := v.escaped) here
   obtain ⟨l, low⟩ := left_is nb h u
   have sol := (windout_solvent h u).resolve_left nb
@@ -1072,7 +1060,7 @@ theorem every_account_below_can_leave_frozen_vault (nb : ¬ Broken H Q) {v : Vau
     (pos : 0 < n) (fits : out v.escaped (slot i) + n ≤ lam (.vk w)) :
     ∃ v', Moves H Q N vault now v [(to, n)] v' ∧ v' = { v with escaped := (slot i, n) :: v.escaped, shown := (slot i, nm) :: v.shown, lamports := v.lamports - n } ∧ Under H Q v' s := by
   have g := u.good.ledger.accounts _ here
-  have open_ := account_opens u here
+  have open_ := account_opens nb u here
   have still_ := stays_ge (m := v.escaped) here
   obtain ⟨l, low⟩ := left_is nb h u
   have sol := (windout_solvent h u).resolve_left nb
@@ -1369,7 +1357,7 @@ theorem what_waits_is_paid_as_if_made (nb : ¬ Broken H Q) {v : Vault} (h : Reac
   have here := mem_of_get_at waits
   have g := u.good.ledger.accounts _ here
   have still_ := stays_ge (m := v.escaped) here
-  have open_ := account_opens u here
+  have open_ := account_opens nb u here
   simp only [lam_svm] at still_ open_
   have all := lamportsOf_enc (k := k) g
   simp only [lam_svm] at all
@@ -1490,7 +1478,7 @@ account's, or is what the account of `x` with that floor and that commitment ask
     rw [← ek] at made
     exact .inr made
 
-#assert_std_axioms reached_kept windout_no_double_claim frozen_for_good opened_unique opens_account left_is windout_solvent Lies.accounts account_opens
+#assert_std_axioms opens_state_of_keys state_opens_of_slots reached_kept windout_no_double_claim frozen_for_good opened_unique opens_account left_is windout_solvent Lies.accounts account_opens
   escapes_within shown_stays vk_account_leaves every_note_can_leave_frozen_vault every_account_below_can_leave_frozen_vault no_note_leaves_twice no_permanent_lock_under_dead_committee taken_as_by_a_leg who_could_move_it_can_leave clock_true proved_leg every_vk_account_can_escape_frozen_vault leaves_whole proved_exit_keeps_the_floor only_lamports_are_owed
   unread_key_never_moves tooth_a_proof_for_one_is_no_proof_for_another
   frozen_treasury_keeps_its_floor evalCircuit_of_sat treasury_has_a_next_update tooth_an_owner_does_not_empty_a_treasury tooth_no_early_freeze tooth_double_escape tooth_reclaim_a_taken_deposit tooth_frozen_takes_nothing

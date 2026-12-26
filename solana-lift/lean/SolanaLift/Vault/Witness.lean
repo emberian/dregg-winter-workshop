@@ -16,14 +16,16 @@ Of the premises one is left standing, `Enough`: that a machine has units enough 
 namespace SolanaLift.Vault
 open Trjitt Trjitt.Sbpf SolanaLift.Asm Kit PanZk.Zkvm.SolanaSquared.Book Crossing Life
 open PanZk.Zkvm.HiddenSponge (turbo)
+open PanZk.Zkvm.SolanaSquared (Book.dgOf)
 
 set_option autoImplicit false
 
 /-! ## A chain -/
 
-/-- An address of three seeds: what the first and the last begin with, and two words that no other account here has. -/
+/-- An address of three seeds: what the first and the last begin with, and two words that no other account here has. Where the last seed goes on with something else than zeros there is none, so that no two have one:
+of the whole addresses of accounts those have records here which are below 2^64. -/
 def addrOf : List (List UInt8) → Option Dg
-  | [a, _, c, [b]] => if b = 255 then some ⟨(wordIn a .b8 0).toBitVec, (wordIn c .b8 0).toBitVec, 7, 7⟩ else none
+  | [a, _, c, [b]] => if b = 255 ∧ (c.drop 8).all (· == 0) = true then some ⟨(wordIn a .b8 0).toBitVec, (wordIn c .b8 0).toBitVec, 7, 7⟩ else none
   | _ => none
 
 /-- The chain in the slot `t`, with the hash `K`. -/
@@ -51,7 +53,7 @@ theorem leB_past {k i : Nat} {v : UInt64} (h : k ≤ i) : (leB k v).getD i 0 = 0
   rw [List.getD_eq_getElem?_getD, List.getElem?_eq_none (by rw [leB_length]; exact h)]; rfl
 
 /-- The word that `k` bytes of a small number begin with is the number. -/
-theorem wordIn_leB {k : Nat} {v : UInt64} (hk : k ≤ 8) (h : v.toNat < 2 ^ (8 * k)) : wordIn (leB k v) .b8 0 = v := by
+theorem wordIn_leB {k : Nat} {v : UInt64} (_hk : k ≤ 8) (h : v.toNat < 2 ^ (8 * k)) : wordIn (leB k v) .b8 0 = v := by
   refine leB_inj ?_
   rw [wordIn_low]
   refine List.map_congr_left fun i hi => ?_
@@ -65,18 +67,18 @@ theorem wordIn_leB {k : Nat} {v : UInt64} (hk : k ≤ 8) (h : v.toNat < 2 ^ (8 *
 section
 variable {K : List UInt8 → Nat → UInt64} {t t' : UInt64} {I P x : Dg} {a k c : List UInt8}
 
-theorem addr_is (d : Derived ((chainAt K t).run I) P [a, k, c] x) : x = ⟨(wordIn a .b8 0).toBitVec, (wordIn c .b8 0).toBitVec, 7, 7⟩ := by
+theorem addr_is (d : Derived ((chainAt K t).run I) P [a, k, c] x) : x = ⟨(wordIn a .b8 0).toBitVec, (wordIn c .b8 0).toBitVec, 7, 7⟩ ∧ (c.drop 8).all (· == 0) = true := by
   obtain ⟨b, h⟩ := derived_finds d
   have h := Chain.find_derives h
-  have h : (if b = 255 then some (⟨(wordIn a .b8 0).toBitVec, (wordIn c .b8 0).toBitVec, 7, 7⟩ : Dg) else none) = some x := h
+  have h : (if b = 255 ∧ (c.drop 8).all (· == 0) = true then some (⟨(wordIn a .b8 0).toBitVec, (wordIn c .b8 0).toBitVec, 7, 7⟩ : Dg) else none) = some x := h
   split at h
-  · exact (Option.some.inj h).symm
+  · rename_i q; exact ⟨(Option.some.inj h).symm, q.2⟩
   · cases h
 
-theorem finds_first : (chainAt K t).find P [a, k, c] = some (⟨(wordIn a .b8 0).toBitVec, (wordIn c .b8 0).toBitVec, 7, 7⟩, 255) := by
+theorem finds_first (z : (c.drop 8).all (· == 0) = true) : (chainAt K t).find P [a, k, c] = some (⟨(wordIn a .b8 0).toBitVec, (wordIn c .b8 0).toBitVec, 7, 7⟩, 255) := by
   have one : ((chainAt K t).derive P ([a, k, c] ++ [[UInt8.ofNat (255 - 0)]])).map (·, UInt8.ofNat (255 - 0)) = some (⟨(wordIn a .b8 0).toBitVec, (wordIn c .b8 0).toBitVec, 7, 7⟩, 255) := by
-    show ((if (255 : UInt8) = 255 then some (⟨(wordIn a .b8 0).toBitVec, (wordIn c .b8 0).toBitVec, 7, 7⟩ : Dg) else none).map fun x => (x, (255 : UInt8))) = _
-    rw [ite_eq_left rfl]; rfl
+    show ((if (255 : UInt8) = 255 ∧ (c.drop 8).all (· == 0) = true then some (⟨(wordIn a .b8 0).toBitVec, (wordIn c .b8 0).toBitVec, 7, 7⟩ : Dg) else none).map fun x => (x, (255 : UInt8))) = _
+    rw [ite_eq_left ⟨rfl, z⟩]; rfl
   unfold Chain.find
   rw [show List.range 255 = 0 :: (List.range 254).map (· + 1) from List.range_succ_eq_map, List.findSome?_cons, one]
 
@@ -97,7 +99,7 @@ theorem six_words {g g' : GuestMem} (F : Flat g) {p : Nat} {v1 v2 v3 v4 v5 v6 : 
     go (leB 8 v1 ++ leB 8 v2 ++ leB 8 v3 ++ leB 8 v4 ++ leB 8 v5) [] v6 40 ?_ ?_⟩ <;> simp only [List.length_append, leB_length, List.append_assoc, List.append_nil]
 
 /-- **An address that the chain has for three seeds is found**: there is a memory in which a program asks for it. -/
-theorem there_is (ha : a.length < 2 ^ 20) (hk : k.length < 2 ^ 20) (hc : c.length < 2 ^ 20) : Derived ((chainAt K t).run I) P [a, k, c] ⟨(wordIn a .b8 0).toBitVec, (wordIn c .b8 0).toBitVec, 7, 7⟩ := by
+theorem there_is (ha : a.length < 2 ^ 20) (hk : k.length < 2 ^ 20) (hc : c.length < 2 ^ 20) (z : (c.drop 8).all (· == 0) = true) : Derived ((chainAt K t).run I) P [a, k, c] ⟨(wordIn a .b8 0).toBitVec, (wordIn c .b8 0).toBitVec, 7, 7⟩ := by
   have i0 : input = 17179869184 := rfl
   have h0 : heap = 12884901888 := rfl
   have cs : slices = heap + 304 := rfl
@@ -145,7 +147,7 @@ theorem there_is (ha : a.length < 2 ^ 20) (hk : k.length < 2 ^ 20) (hc : c.lengt
     have := (far (p := input) (n := 32) (by omega) (by omega)).trans p1.1
     rw [bytes_dg] at this; exact dgB_inj this
   have rp : Readable g (.ofNat input) 32 := by unfold Readable; rw [Kg.rd]; exact p1.2
-  have found := finds_first (K := K) (t := t) (P := P) (a := a) (k := k) (c := c)
+  have found := finds_first (K := K) (t := t) (P := P) (a := a) (k := k) (c := c) z
   obtain ⟨m, h1⟩ := write_goes (l := dgB ⟨(wordIn a .b8 0).toBitVec, (wordIn c .b8 0).toBitVec, 7, 7⟩) Fg (a := .ofNat pdaAt) (fun i hi => by
     rw [dgB_length] at hi; rw [Kg.rd, ofNat_add, show pdaAt = heap + 1016 from rfl, Nat.add_assoc]; exact hp _ (by omega)) (.inr (by decide))
   have Km := (write_ok Fg h1).1
@@ -257,34 +259,65 @@ theorem bondData_length : bondData.length = 165 := by simp only [bondData, List.
 /-- All accounts on the first day: two people with lamports, the bonds' account, and nobody else. -/
 def firstDay : World := fun k => if k = openerK ∨ k = senderK then accWith Dg.zero (2 ^ 40) [] else if k = bondK then accWith tokenK 1000 bondData else accWith Dg.zero 0 []
 
+/-- Eight bytes of zeros are of no number but zero. -/
+theorem leB_zeros {v : UInt64} (h : (leB 8 v).all (· == 0) = true) : v = 0 := by
+  refine leB_inj (List.ext_getElem (by rw [leB_length, leB_length]) fun i h1 h2 => ?_)
+  have a := List.all_eq_true.mp h _ (List.getElem_mem h1)
+  have b := List.all_eq_true.mp (show (leB 8 0).all (· == 0) = true by decide) _ (List.getElem_mem h2)
+  rw [beq_iff_eq] at a b; rw [a, b]
+
 /-- The address of a record of the vault: its last two words are of no account here. -/
-theorem at_is {K : List UInt8 → Nat → UInt64} {t : UInt64} {I V x : Dg} {k : Kind} {n : Nat} (a : At ((chainAt K t).run I) I V k n x) : x = ⟨(word k.tag).toBitVec, (UInt64.ofNat n).toBitVec, 7, 7⟩ := by
-  obtain ⟨lt, d⟩ := a
-  have small : n < 2 ^ 64 := Nat.lt_of_lt_of_le lt (by cases k <;> decide)
-  have h := addr_is d
-  rw [show wordIn (tagB k.tag) .b8 0 = word k.tag from wordIn_leB (k := 8) (by decide) (word k.tag).toNat_lt, wordIn_leB (by cases k <;> decide) (by rw [lit_toNat small]; exact lt)] at h
-  exact h
+theorem at_is {K : List UInt8 → Nat → UInt64} {t : UInt64} {Q : Asked} {I V x : Dg} {k : Kind} {n : Nat} (a : At ((chainAt K t).run I) Q I V k n x) : x = ⟨(word k.tag).toBitVec, (UInt64.ofNat n).toBitVec, 7, 7⟩ ∧ n < 2 ^ 64 := by
+  obtain ⟨has, d⟩ := a
+  obtain ⟨h, z⟩ := addr_is d
+  rw [show wordIn (tagB k.tag) .b8 0 = word k.tag from wordIn_leB (k := 8) (by decide) (word k.tag).toNat_lt] at h
+  have eight : ∀ v : UInt64, wordIn (leB 8 v) .b8 0 = v := fun v => wordIn_leB (k := 8) (by decide) v.toNat_lt
+  -- Of a whole address the words after the first are zero.
+  have whole : n < 2 ^ 256 → ((dgB (Book.dgOf n)).drop 8).all (· == 0) = true → wordIn (dgB (Book.dgOf n)) .b8 0 = .ofNat n ∧ n < 2 ^ 64 := fun lt z => by
+    obtain ⟨y, ey⟩ : ∃ y, y = Book.dgOf n := ⟨_, rfl⟩
+    rw [← ey] at z ⊢
+    have e : dgB y = leB 8 ⟨y.a⟩ ++ (leB 8 ⟨y.b⟩ ++ (leB 8 ⟨y.c⟩ ++ leB 8 ⟨y.d⟩)) := by simp only [dgB, List.append_assoc]
+    rw [e, List.drop_left' (leB_length _ _), List.all_append, List.all_append, Bool.and_eq_true, Bool.and_eq_true] at z
+    have b0 : y.b.toNat = 0 := congrArg UInt64.toNat (leB_zeros z.1)
+    have c0 : y.c.toNat = 0 := congrArg UInt64.toNat (leB_zeros z.2.1)
+    have d0 : y.d.toNat = 0 := congrArg UInt64.toNat (leB_zeros z.2.2)
+    have nn : n = y.a.toNat := by
+      have := nat_dgOf lt
+      rw [← ey] at this
+      unfold Dg.nat at this; rw [b0, c0, d0] at this; omega
+    refine ⟨?_, by rw [nn]; exact y.a.isLt⟩
+    have w : wordIn (dgB y) .b8 0 = ⟨y.a⟩ := by
+      refine leB_inj ?_
+      rw [wordIn_low, e]
+      refine Eq.trans (List.map_congr_left fun i hi => ?_) ((wordIn_low (bs := leB 8 ⟨y.a⟩)).symm.trans (congrArg _ (eight _)))
+      have hi := List.mem_range.1 hi
+      rw [List.getD_eq_getElem?_getD, List.getElem?_append_left (by rw [leB_length]; exact hi), ← List.getD_eq_getElem?_getD]
+    rw [w]; apply UInt64.toNat_inj.mp; rw [lit_toNat (by rw [nn]; exact y.a.isLt)]; exact nn.symm
+  cases k with
+  | entry | batch => exact ⟨by rw [h]; show (⟨_, (wordIn (leB 8 (.ofNat n)) .b8 0).toBitVec, 7, 7⟩ : Dg) = _; rw [eight], has⟩
+  | places | went =>
+    obtain ⟨w, lt⟩ := whole has.1 z
+    exact ⟨by rw [h]; show (⟨_, (wordIn (dgB (Book.dgOf n)) .b8 0).toBitVec, 7, 7⟩ : Dg) = _; rw [w], lt⟩
 
 theorem vaultK_is : vaultK = ⟨(word "SSQVAULT").toBitVec, 0, 7, 7⟩ := by
   unfold vaultK
   rw [show wordIn (tagB "SSQVAULT") .b8 0 = word "SSQVAULT" from wordIn_leB (k := 8) (by decide) (word "SSQVAULT").toNat_lt, show wordIn (List.replicate 32 0) .b8 0 = 0 by decide +kernel]; rfl
 
-theorem names_hold (K : List UInt8 → Nat → UInt64) (t : UInt64) : Names ((chainAt K t).run progK) progK (· = vaultK) where
+theorem names_hold (K : List UInt8 → Nat → UInt64) (t : UInt64) {Q : Asked} : Names ((chainAt K t).run progK) Q progK (· = vaultK) where
   prog := by decide
-  one := fun _ _ _ _ _ a b => (at_is a).trans (at_is b).symm
+  one := fun _ _ _ _ _ a b => (at_is a).1.trans (at_is b).1.symm
   two := fun {V V'} hV hV' {k k' n n' x} a b => by
-    have e := (at_is a).symm.trans (at_is b)
+    have e := (at_is a).1.symm.trans (at_is b).1
     simp only [Dg.mk.injEq, UInt64.toBitVec_inj, and_true] at e
     obtain ⟨e1, e2⟩ := e
-    have small : ∀ {k : Kind} {n : Nat}, n < k.bound → n < 2 ^ 64 := fun {k n} lt => Nat.lt_of_lt_of_le lt (by cases k <;> decide)
     have := congrArg UInt64.toNat e2
-    rw [lit_toNat (small a.1), lit_toNat (small b.1)] at this
+    rw [lit_toNat (at_is a).2, lit_toNat (at_is b).2] at this
     exact ⟨hV.trans hV'.symm, tags_apart _ _ e1, this⟩
 
 /-- Who has another third word than 7 is no vault and no record. -/
-theorem nowhere (K : List UInt8 → Nat → UInt64) (t : UInt64) {k : Dg} (h : k.c ≠ 7) : Nowhere ((chainAt K t).run progK) progK (· = vaultK) k := fun U hU => by
+theorem nowhere (K : List UInt8 → Nat → UInt64) (t : UInt64) {Q : Asked} {k : Dg} (h : k.c ≠ 7) : Nowhere ((chainAt K t).run progK) Q progK (· = vaultK) k := fun U hU => by
   subst hU
-  exact ⟨fun e => h (by rw [e]; rfl), fun k' n a => h (by rw [at_is a])⟩
+  exact ⟨fun e => h (by rw [e]; rfl), fun k' n a => h (by rw [(at_is a).1])⟩
 
 /-- Each day's runtime is a host for the first day's addresses. -/
 theorem host_at (K : List UInt8 → Nat → UInt64) (cost : UInt32 → VmState → Int64) (t : UInt64) : Host ((chainAt K 1).run progK) ((chainAt K t).run progK) K progK (handlerOf ((chainAt K t).run progK) cost) t.toNat where
@@ -367,8 +400,8 @@ theorem firstDay_none (k : Dg) : ¬ (firstDay k).own progK := fun o => by
     have : dg4 y = dg4 z := dg4_congr fun j hj => Option.some.inj ((y1 j hj).symm.trans (z1 j hj))
     exact absurd (y2.symm.trans (this.trans z2)) (by decide)
   · exact (firstDay_plain h).1.not_own (by decide) o
-theorem firstDay_free {K : List UInt8 → Nat → UInt64} {V : Dg} {t : Kind} {n : Nat} {k : Dg} (a : At ((chainAt K 1).run progK) progK V t n k) : (firstDay k).nobodys :=
-  (firstDay_plain (fun e => by have := at_is a; rw [e] at this; have c := congrArg Dg.c this; exact absurd (show (0 : BitVec 64) = 7 from c) (by decide))).1
+theorem firstDay_free {K : List UInt8 → Nat → UInt64} {Q : Asked} {V : Dg} {t : Kind} {n : Nat} {k : Dg} (a : At ((chainAt K 1).run progK) Q progK V t n k) : (firstDay k).nobodys :=
+  (firstDay_plain (fun e => by have := (at_is a).1; rw [e] at this; have c := congrArg Dg.c this; exact absurd (show (0 : BitVec 64) = 7 from c) (by decide))).1
 
 /-- The first day is one. -/
 theorem firstDay_life (K : List UInt8 → Nat → UInt64) (Q : Asked) (out : Assembled) : Life ((chainAt K 1).run progK) K Q progK (· = vaultK) out [] 0 firstDay :=
@@ -394,43 +427,49 @@ theorem four_allowed {W : World} {a b c d : Dg} {s1 w1 s2 w2 s3 w3 s4 w4 : Bool}
 
 /-- The address of the vault's first entry. -/
 def entryK : Dg := ⟨(word "SSQDEPST").toBitVec, 0, 7, 7⟩
-theorem entryK_at (K : List UInt8 → Nat → UInt64) (t : UInt64) : At ((chainAt K t).run progK) progK vaultK .entry 0 entryK := by
-  refine ⟨by decide, ?_⟩
-  have h := there_is (K := K) (t := t) (I := progK) (P := progK) (a := tagB "SSQDEPST") (k := dgB vaultK) (c := leB 8 (.ofNat 0)) (by decide) (by rw [dgB_length]; decide) (by decide)
+theorem entryK_at (K : List UInt8 → Nat → UInt64) (t : UInt64) {Q : Asked} : At ((chainAt K t).run progK) Q progK vaultK .entry 0 entryK := by
+  refine ⟨show 0 < 2 ^ 64 by decide, ?_⟩
+  have h := there_is (K := K) (t := t) (I := progK) (P := progK) (a := tagB "SSQDEPST") (k := dgB vaultK) (c := leB 8 (.ofNat 0)) (by decide) (by rw [dgB_length]; decide) (by decide) (by decide)
   rwa [show wordIn (tagB "SSQDEPST") .b8 0 = word "SSQDEPST" from wordIn_leB (k := 8) (by decide) (word "SSQDEPST").toNat_lt, wordIn_leB (k := 8) (by decide) (by decide)] at h
 
 /-- The operational first day of the four-run example. OPEN has
-a derived vault address and an allowed account list. Every valid
-record number has an address and the account there is available.
+a derived vault address and an allowed account list. On this example chain a valid record has an available address exactly when
+its seed is zero above the low word. This includes every entry and batch number.
 The runtime model takes its assembly as a parameter. The installed ELF
 in an SVM bank is witnessed separately in `Whole.SolanaWorld`. -/
 theorem first_day (K : List UInt8 → Nat → UInt64) (Q : Asked) (out : Assembled)
     (cost : UInt32 → VmState → Int64) :
     let S := (chainAt K 1).run progK
-    Names S progK (· = vaultK) ∧ Life S K Q progK (· = vaultK) out [] 0 firstDay ∧
+    Names S Q progK (· = vaultK) ∧ Life S K Q progK (· = vaultK) out [] 0 firstDay ∧
     Host S S K progK (handlerOf S cost) 1 ∧ Serves S ∧ Pays S progK ∧
     Rents S (chainAt K 1).rate (chainAt K 1).years ∧
     (∀ k, Full (firstDay k)) ∧ (firstDay openerK).hw aLamports = some ((2 : UInt64) ^ 40) ∧
     Allowed firstDay (openSlots openerK vaultK bondK) ∧
     Derived S progK [tagB "SSQVAULT", dgB openerK, List.replicate 32 0] vaultK ∧
-    At S progK vaultK .entry 0 entryK ∧
-    ∀ t : Kind, ∀ n, n < t.bound → ∃ x, At S progK vaultK t n x ∧ (firstDay x).nobodys := by
+    At S Q progK vaultK .entry 0 entryK ∧
+    ∀ t : Kind, ∀ n, t.has Q n → ((∃ x, At S Q progK vaultK t n x ∧ (firstDay x).nobodys) ↔
+      ((t.seed n).drop 8).all (· == 0) = true) := by
   have ne7 : ∀ {k : Dg}, k.c ≠ 7 → k ≠ vaultK := fun h e => h (by rw [e]; rfl)
   refine ⟨names_hold K 1, firstDay_life K Q out, host_at K cost 1, run_serves, run_pays,
     run_rents, firstDay_full, firstDay_rich (.inl rfl),
     four_allowed (ne7 (by decide)) (by decide) (by decide) (ne7 (by decide)).symm
       (ne7 (by decide)).symm (by decide) (firstDay_full _) (firstDay_full _) (firstDay_full _) (firstDay_full _),
-    there_is (by decide) (by rw [dgB_length]; decide) (by decide),
+    there_is (by decide) (by rw [dgB_length]; decide) (by decide) (by decide),
     entryK_at K 1, fun t n hn => ?_⟩
+  constructor
+  · rintro ⟨x, a, _⟩
+    exact (addr_is a.2).2
+  intro fits
+  have len : (t.seed n).length < 2 ^ 20 := by
+    cases t <;> simp only [Kind.seed, leB_length, dgB_length] <;> decide
   have d := there_is (K := K) (t := 1) (I := progK) (P := progK)
-    (a := tagB t.tag) (k := dgB vaultK) (c := leB t.bytes (.ofNat n))
-    (by cases t <;> decide) (by rw [dgB_length]; decide)
-    (by rw [leB_length]; cases t <;> decide)
-  exact ⟨_, ⟨hn, d⟩, firstDay_free (V := vaultK) (t := t) (n := n) ⟨hn, d⟩⟩
+    (a := tagB t.tag) (k := dgB vaultK) (c := t.seed n)
+    (by cases t <;> decide) (by rw [dgB_length]; decide) len fits
+  exact ⟨_, ⟨hn, d⟩, firstDay_free (Q := Q) (V := vaultK) (t := t) (n := n) ⟨hn, d⟩⟩
 
 /-- A runtime that never answers cannot witness even the first entry. -/
-#tooth tooth_unavailable_entry : ∀ I V x, ¬ At (fun _ _ _ => none) I V .entry 0 x := by
-  rintro I V x ⟨_, _, _, _, _, _, _, _, h, _⟩
+#tooth tooth_unavailable_entry : ∀ (Q : Asked) I V x, ¬ At (fun _ _ _ => none) Q I V .entry 0 x := by
+  rintro Q I V x ⟨_, _, _, _, _, _, _, _, h, _⟩
   cases h
 
 /-- The three inputs, newest first. Each starts from the preceding result. -/
@@ -450,7 +489,8 @@ structure Ended (K : List UInt8 → Nat → UInt64) (Q : Asked) (Nt : Native Uni
   frozen : P.v.frozen = true ∧ P.v.settledAt = 1
   untaken : P.v.inbox = 0 ∧ P.v.deposits[0]? = some (backK, 5) ∧ P.v.reclaimed = []
   untouched : P.v.escaped = [] ∧ P.v.went = [] ∧
-    ∀ k (t : Kind) n, t = .places ∨ t = .went → At ((chainAt K 1).run progK) progK vaultK t n k → ¬ (W k).own progK
+    ∀ (q : Asked) k (t : Kind) n, t = .places ∨ t = .went →
+      At ((chainAt K 1).run progK) q progK vaultK t n k → W k = firstDay k
   since : slot ≤ 4 ∧ Since turbo Q Nt vaultK slot (Settle.patient P more) ∧ Early 3 4 P
   record : (W entryK).own progK ∧ (W entryK).w dKind = some (.ofNat kValue) ∧ ∃ y : Nat → UInt64, (∀ j, j < 4 → (W entryK).w (dPayer + 8 * j) = some (y j)) ∧ dg4 y = senderK
   back : W backK = firstDay backK
@@ -466,16 +506,19 @@ theorem Ended.booksFor {K Q Nt out r W1 W2 W P Bs rent more slot}
   refine ⟨E.books.held, E.books.seat, fun k => ⟨fun {t n} a o => ?_, fun {t n} a o => ?_⟩,
     E.books.mine, E.books.rich⟩
   · cases t with
-    | entry | batch => exact (E.books.recs k).says a o
-    | places => exact absurd o (free k _ _ (.inl rfl) a)
-    | went => exact absurd o (free k _ _ (.inr rfl) a)
-  · obtain ⟨no, u⟩ := (E.books.recs k).unsaid a o
-    refine ⟨no, ?_⟩
-    cases t with
-    | entry | batch => exact u
-    | places => exact fun _ _ p => by simpa [placed, esc] using p.1
+    | entry => exact (E.books.recs k).says (t := .entry) (n := n) a o
+    | batch => exact (E.books.recs k).says (t := .batch) (n := n) a o
+    | places => rw [free q k _ n (.inl rfl) a] at o; exact absurd o (firstDay_none k)
+    | went => rw [free q k _ n (.inr rfl) a] at o; exact absurd o (firstDay_none k)
+  · cases t with
+    | entry => exact (E.books.recs k).unsaid (t := .entry) (n := n) a o
+    | batch => exact (E.books.recs k).unsaid (t := .batch) (n := n) a o
+    | places =>
+      rw [free q k _ n (.inl rfl) a]
+      exact ⟨firstDay_free a, fun p => by simpa [placed, esc] using p.1⟩
     | went =>
-      intro _
+      rw [free q k _ n (.inr rfl) a]
+      refine ⟨firstDay_free a, fun _ => ?_⟩
       rw [esc, went]
       exact ⟨rfl, fun _ => rfl⟩
 
@@ -516,7 +559,7 @@ theorem ends_from_transactions {out : Assembled} (b : build = .ok out)
   have cv : (vaultCost (perByte 3480 0x4000000000000000)).toNat ≤ 2 ^ 30 := by decide
   have ce : (Life.entryCost (perByte 3480 0x4000000000000000)).toNat ≤ 2 ^ 30 := by decide
   have big : ((2 : UInt64) ^ 40).toNat = 2 ^ 40 := by decide
-  have apart : ∀ {k : Dg}, k.c ≠ 7 → Nowhere ((chainAt K 1).run progK) progK (· = vaultK) k := nowhere K 1
+  have apart : ∀ {k : Dg}, k.c ≠ 7 → Nowhere ((chainAt K 1).run progK) Q progK (· = vaultK) k := nowhere K 1
   have v7 : vaultK.c = 7 := rfl
   have ne7 : ∀ {k : Dg}, k.c ≠ 7 → k ≠ vaultK := fun h e => h (by rw [e]; rfl)
   -- The vault opens, in slot 1.
@@ -524,7 +567,7 @@ theorem ends_from_transactions {out : Assembled} (b : build = .ok out)
   obtain ⟨vm1, k1, en1, hm1, pay1⟩ := openRun
   obtain ⟨W1, P1, rent1, more1, life1, st1, iv1, bk1, since1, early1, ⟨window, gap, eP⟩, same1, ⟨a1, a2, a3, a4, a5⟩, fullV1, others1⟩ := anyone_opens b names (Nt := Nt) life0 st0 (Nat.zero_le _) host1 serves1 pays1 rents1 cheap
     (who := openerK) (V := vaultK) (bond := bondK) (data := openTerms r) rfl (fun U hU t n a => by
-      have := at_is a; rw [vaultK_is] at this
+      have := (at_is a).1; rw [vaultK_is] at this
       exact names_apart t vaultTag_ (by simp [otherNames]) (UInt64.toBitVec_inj.1 (congrArg Dg.a this)).symm) (openTerms_length r) rfl (openTerms_fit r)
     (by rw [openTerms_name]; exact derived) ⟨ne7 (by decide), by decide, by decide, nv, (ne7 (by decide)).symm, by decide⟩ (apart (by decide)) (apart (by decide))
     ⟨(firstDay_plain (by decide)).1, (firstDay_plain (by decide)).2.1⟩ ⟨(firstDay_plain nv).1, (firstDay_plain nv).2.1⟩ (by rw [firstDay_bond]; exact bonds_hold r) funded (by rw [big]; exact Nat.le_trans cv (by decide))
@@ -582,17 +625,22 @@ theorem ends_from_transactions {out : Assembled} (b : build = .ok out)
   have xE : W3 entryK = W2 entryK := same3 _ e6
   have xS : W3 senderK = W2 senderK := same3 _ ns2
   have xB : W3 backK = firstDay backK := (same3 _ (ne7 (by decide))).trans ((same2 _ (by decide) (ne7 (by decide)) (by decide +kernel) (by decide)).trans (untouched (by decide) (ne7 (by decide)) (by decide) (by decide)))
-  have noExit : ∀ k (t : Kind) n, t = .places ∨ t = .went →
-      At ((chainAt K 1).run progK) progK vaultK t n k → ¬ (W3 k).own progK := by
-    intro k t n ht a own
+  have noExit : ∀ (q : Asked) k (t : Kind) n, t = .places ∨ t = .went →
+      At ((chainAt K 1).run progK) q progK vaultK t n k → W3 k = firstDay k := by
+    intro q k t n ht a
+    have h := (at_is a).1
     have ne : k ≠ vaultK := by
       intro e
-      have h := at_is a
       rw [e, vaultK_is] at h
       exact names_apart t vaultTag_ (by simp [otherNames]) (UInt64.toBitVec_inj.1 (congrArg Dg.a h)).symm
-    rw [same3 k ne] at own
-    have says := ((bk2.recs k).says a own).2
-    rcases ht with rfl | rfl <;> exact Bool.false_ne_true says.1
+    have neE : k ≠ entryK := by
+      intro e
+      rw [e] at h
+      have bad : entryK.a = (word t.tag).toBitVec := congrArg Dg.a h
+      rcases ht with rfl | rfl <;> exact absurd bad (by decide +kernel)
+    have far : ∀ {x : Dg}, x.c ≠ 7 → k ≠ x := fun z e => z (by rw [← e, h])
+    rw [same3 _ ne, same2 _ (far (by decide)) ne neE (far (by decide))]
+    exact untouched (far (by decide)) ne (far (by decide)) (far (by decide))
   refine ⟨W1, W2, W3, P3, Bs3, rent3, more1, s3, life3, st3, ⟨iv1, window, gap, rent1, more1, bk1⟩, ⟨iv2, _, Bs2, rent2, more1, bk2, rfl⟩, iv3, bk3, by rw [eP3]; exact ⟨rfl, rfl⟩, by rw [eP3]; exact ⟨rfl, rfl, rfl⟩, ⟨by rw [eP3]; rfl, by rw [eP3]; rfl, noExit⟩, ⟨le3, since3, early3⟩, by rw [xE]; exact ⟨own2, kind2, paid2⟩, xB, fun k => ?_⟩
   -- Each account, by the last run that was given it.
   have day : ∀ {k : Dg}, k ≠ bondK → ∀ z, (firstDay k).hw aLamports = some z → z.toNat ≤ 2 ^ 40 := fun h z hz => by

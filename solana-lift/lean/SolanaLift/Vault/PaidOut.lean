@@ -64,12 +64,12 @@ def reclaimData : List UInt8 := [.ofNat Life.opReclaim]
 /-- **An entry of a frozen vault that no batch took goes back by one transaction of anybody's**, to whom it names: that is one more step of the program's life, the vault's books are those of a port again, and `to` has the
 entry's lamports more. Of the four accounts it is asked what the chain has: that they are accounts as Solana's are (`Full`), that nobody has more than 2^62 lamports, and that neither who is paid nor who paid for the record
 is a vault or a record. -/
-theorem anyone_reclaims {out : Assembled} (b : build = .ok out) (names : Names S₀ I Vs) {Nt : Native Unit} {rs : List Past_} {clock now : Nat} (life : Life S₀ K Q I Vs out rs clock W)
+theorem anyone_reclaims {out : Assembled} (b : build = .ok out) (names : Names S₀ Q I Vs) {Nt : Native Unit} {rs : List Past_} {clock now : Nat} (life : Life S₀ K Q I Vs out rs clock W)
     (st : Stands S₀ (WasTold K) K Q Nt I Vs rs.length clock W) (hn : rs.length < 2 ^ 36) (ht : now < 2 ^ 62) (on : clock ≤ now) (host : Host S₀ S K I h now) (Sv : Serves S) {V : Dg} (iv : IsVault (W V) I)
     {P : Port} {Bs : List (List Exit)} {rent more slot : Nat} (le : slot ≤ clock) (since : Since turbo Q Nt V slot (Settle.patient P more)) (early : Early rs.length clock P) (bk : BooksOf S₀ K Q I W V P Bs rent more)
     (froz : P.v.frozen = true) {i n : Nat} {to E who : Dg} (is : P.v.deposits[i]? = some (to, n)) (waits : P.v.inbox ≤ i) (fresh : i ∉ P.v.reclaimed)
-    (at_ : At S₀ I V .entry i E) (own : (W E).own I) (kind : (W E).w dKind ≠ some (.ofNat kAccount)) {yp : Nat → UInt64} (paid : (∀ j, j < 4 → (W E).w (dPayer + 8 * j) = some (yp j)) ∧ dg4 yp = who)
-    (apart : Nowhere S₀ I Vs to ∧ Nowhere S₀ I Vs who) (full : ∀ x, x = V ∨ x = E ∨ x = to ∨ x = who → Full (W x)) (few : ∀ x, x = V ∨ x = E ∨ x = to ∨ x = who → ∀ z, (W x).hw aLamports = some z → z.toNat < 2 ^ 62)
+    (at_ : At S₀ Q I V .entry i E) (own : (W E).own I) (kind : (W E).w dKind ≠ some (.ofNat kAccount)) {yp : Nat → UInt64} (paid : (∀ j, j < 4 → (W E).w (dPayer + 8 * j) = some (yp j)) ∧ dg4 yp = who)
+    (apart : Nowhere S₀ Q I Vs to ∧ Nowhere S₀ Q I Vs who) (full : ∀ x, x = V ∨ x = E ∨ x = to ∨ x = who → Full (W x)) (few : ∀ x, x = V ∨ x = E ∨ x = to ∨ x = who → ∀ z, (W x).hw aLamports = some z → z.toNat < 2 ^ 62)
     (heard : Heard S Q (inputOf W I (reclaimSlots V E to who) reclaimData)) {vm : VmState} (En : Entry vm) (hm : vm.mem = inputOf W I (reclaimSlots V E to who) reclaimData) {k : Nat} (pays : Affords out.prog h k vm) :
     ∃ W' P' Bs' rent' y y', Life S₀ K Q I Vs out (⟨W, W', now, S, inputOf W I (reclaimSlots V E to who) reclaimData⟩ :: rs) now W' ∧ BooksOf S₀ K Q I W' V P' Bs' rent' more ∧
       (W to).hw aLamports = some y ∧ (W' to).hw aLamports = some y' ∧ y.toNat + n ≤ y'.toNat := by
@@ -144,7 +144,7 @@ theorem anyone_reclaims {out : Assembled} (b : build = .ok out) (names : Names S
     have ri : Rec S K Q (progOf m (dataOf W (reclaimSlots V E to who)) 1) (keyOf_ m (headOf W (reclaimSlots V E to who)) 0) P Bs (keyOf_ m (headOf W (reclaimSlots V E to who)) 1) ⟨m, headOf W (reclaimSlots V E to who) 1⟩ := by
       rw [show progOf m _ 1 = I from prog, k0, k1]
       exact (rec_iff dv).2 (rE.like l1 (st.sound _).small (began_sound B' (i := 1) (by decide)).small)
-    have a' : At S (progOf m (dataOf W (reclaimSlots V E to who)) 1) (keyOf_ m (headOf W (reclaimSlots V E to who)) 0) .entry i (keyOf_ m (headOf W (reclaimSlots V E to who)) 1) := by
+    have a' : At S Q (progOf m (dataOf W (reclaimSlots V E to who)) 1) (keyOf_ m (headOf W (reclaimSlots V E to who)) 0) .entry i (keyOf_ m (headOf W (reclaimSlots V E to who)) 1) := by
       rw [show progOf m _ 1 = I from prog, k0, k1]; exact (at_iff dv).2 at_
     have own' : (Acc.mk m (headOf W (reclaimSlots V E to who) 1)).own (progOf m (dataOf W (reclaimSlots V E to who)) 1) := by rw [show progOf m _ 1 = I from prog]; exact l1.own_.2 own
     have Er : EntryRec P (W E) i := (rE.says at_ own).2

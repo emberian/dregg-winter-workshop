@@ -36,7 +36,7 @@ fn ledger() -> Ledger {
     let sol = |token| Account::Svm { lamports: 0, token, data: wide(&r(9)) };
     accounts.push((r(5), Account::Mint { lamports: 0, asset: usd(), supply: 0, data: wide(&r(8)) }));
     accounts.push((r(6), sol(Some((usd(), 0)))));
-    Ledger::genesis(accounts, &[keys(1).vk(), r(77), mint_entry(&r(5))]).unwrap()
+    Ledger::genesis_with(accounts, &[keys(1).vk(), r(77)], &[r(5)]).unwrap()
 }
 
 const INST: Root = [11, 22, 33, 44];
@@ -112,7 +112,7 @@ fn with_rules<R>(first: u64, deposits: &[Crossing], txs: &[&Transaction], f: imp
         first,
         deposits: &deposits,
         empty: wide(&EMPTY_DATA),
-        place: Some(&|k| place(&narrow(k).unwrap())),
+        place: None,
         names: &|tx| named.get(tx).cloned(),
         handover_tx: &|k, n, vk| wide(&chain(&[narrow(k).unwrap(), narrow(vk).unwrap(), [3, n, 0, 0]])),
         home: &|vk, floor, c, n| wide(&home_of(&narrow(vk).unwrap(), floor.map(|f| narrow(f).unwrap()).as_ref(), &narrow(c).unwrap(), n)),
@@ -439,41 +439,107 @@ fn item_at(b: &Batch, tag: u64) -> usize {
     (20..b.tape.len()).step_by(2).find(|&i| b.tape[i..i + 4] == [tag, 0, 0, 0]).unwrap() + 4
 }
 
-/// Every deposit is taken in: to a key's account, a Solana account, a mint, an address nobody has, the same again, and one whose
-/// place another address has, which is paid back. The kernel does the same, and accepts neither of its two actions for the other.
+/// Every deposit is taken in, and none goes back: to a key's account, a Solana account, a mint, an address nobody has, the same again, and one that begins as another's does. So does the
+/// kernel.
 #[test]
 fn no_deposit_is_in_the_way() {
     let from = ledger();
-    // The low 32 bits are account 1's.
-    let taken: Root = [1 | 5 << 32, 9, 9, 9];
-    let to = [taken, r(1), r(6), r(5), r(50), r(50), taken];
+    // Its low 32 bits are account 1's.
+    let like: Root = [1 | 5 << 32, 9, 9, 9];
+    let to = [like, r(1), r(6), r(5), r(50), r(50), like];
     let deposits: Vec<_> = to.iter().zip(100..).map(|(k, n)| put_in(*k, n)).collect();
     let mut b = Batch::new(INST, &from);
     deposits.iter().for_each(|x| b.deposit(x.to, x.n).unwrap());
     both(&from, &b).unwrap();
-    assert_eq!(b.exits, [(100, 0), (106, 6)].map(|(n, i)| Crossing::given_back(taken, n, from.inbox + i)));
-    let e = b.run().unwrap();
-    assert_eq!((&e.statement.outs[1..5], &e.statement.outs[5..9], &e.statement.outs[9..13]), (&ZERO[..], &flows(1, &deposits)[..], &flows(2, &b.exits)[..]));
-    assert_eq!(b.ledger.get(&r(50)), Some(&Account::Svm { lamports: 104 + 105, token: None, data: wide(&EMPTY_DATA) }));
-    assert_eq!((b.ledger.get(&taken), b.ledger.vault), (None, 101 + 102 + 103 + 104 + 105));
-    let of = |x: &Crossing| Deposit::value(x.n, wide(&x.to));
-    let acts: Vec<_> = deposits.iter().map(|d| if d.to == taken { Action::Refund(of(d)) } else { Action::Deposit }).collect();
+    assert_eq!((b.exits.len(), b.ledger.vault), (0, (100..107).sum()));
+    assert_eq!(b.ledger.get(&like).unwrap().holds(), [(NATIVE, 206)]);
+    let acts: Vec<_> = deposits.iter().map(|_| Action::Deposit).collect();
     agrees(&from, &b.ledger, &deposits, &[], &acts);
-    let refused = |a: Action<Option<Signature>>, n: usize| with_rules(0, &deposits[n..], &[], |cfg| kernel_of(&from).apply(cfg, &Sigs, &a).map(|_| ()));
-    assert_eq!(refused(Action::Deposit, 0), Err(super::super::Refused::Deposit), "no account is made at a taken place");
-    assert_eq!(refused(Action::Refund(of(&deposits[1])), 1), Err(super::super::Refused::Deposit), "what an account can take is not sent back");
-    // The program does not take the one item for the other: account 1's own record is no other's, and a leaf there is not empty.
-    let mut b = Batch::new(INST, &from);
-    b.deposit(taken, 5).unwrap();
-    let at = item_at(&b, 13);
-    b.tape[at..at + 4].copy_from_slice(&r(1));
-    assert_eq!(both(&from, &b), Err(StepError::Refused));
+    let of = |x: &Crossing| Deposit::value(x.n, wide(&x.to));
+    let refused = with_rules(0, &deposits, &[], |cfg| kernel_of(&from).apply(cfg, &Sigs, &Action::Refund(of(&deposits[0]))).map(|_| ()));
+    assert_eq!(refused, Err(super::super::Refused::Deposit), "what an account can take is not sent back");
+    // An address that is there is not shown as one that is not.
     let mut b = Batch::new(INST, &from);
     b.deposit(r(50), 5).unwrap();
     let at = item_at(&b, 12);
-    b.tape[at..at + 4].copy_from_slice(&taken);
-    b.far[..DEPTH].copy_from_slice(&from.acc.siblings(1));
-    assert_eq!(both(&from, &b), Err(StepError::Refused));
+    b.tape[at..at + 4].copy_from_slice(&r(1));
+    assert_eq!(b.run().map(|_| ()), Err(StepError::Refused));
+}
+
+/// Reject a prefix after splitting a leaf. No pointers into the discarded advice may survive the retry.
+#[test]
+fn rejected_split_restores_the_whole_proving_tape() {
+    let (first, second) = l1::SHARING;
+    let from = Ledger::genesis(vec![(first, account(&keys(0).vk(), &r(1)))], &[]).unwrap();
+    let mut b = Batch::new(INST, &from);
+    b.deposit(first, 1).unwrap();
+    let mut clean = b.clone();
+    let refused = b.try_append(|b| {
+        b.deposit(second, 2)?;
+        b.deposit(first, 3)?;
+        Err(StepError::Refused)
+    });
+    assert_eq!(refused, Err(StepError::Refused));
+    assert_eq!(b.ways, clean.ways);
+    assert_eq!(b.proving_tape(), clean.proving_tape());
+    b.deposit(second, 2).unwrap();
+    clean.deposit(second, 2).unwrap();
+    assert_eq!(b.proving_tape(), clean.proving_tape());
+    both(&from, &b).unwrap();
+}
+
+/// **Whoever shares the first digit of a place keeps nobody out.** An account is made over another's leaf, by the program and by a run on L1; both are paid, spend and are opened; and what shows one is not taken
+/// for the other.
+#[test]
+fn an_account_is_made_where_another_shares_its_digit() {
+    let (first, second) = l1::SHARING;
+    let from = Ledger::genesis(vec![(first, account(&keys(0).vk(), &r(1)))], &[]).unwrap();
+    let mut b = Batch::new(INST, &from);
+    // Nobody is at the second: it gets its account, and the two a tree. Then each is paid again under it.
+    for (to, n) in [(second, 50), (first, 600), (second, 7)] {
+        b.deposit(to, n).unwrap();
+    }
+    let t = transfer(&mut b, r(1), &[(0, first, r(2), Moves::lamports(-400))], vec![out(r(900), 400)], 0);
+    b.transaction(&t).unwrap();
+    both(&from, &b).unwrap();
+    // As it goes to a prover, alone and after another batch.
+    let mut next = Batch::new(INST, b.ledger());
+    next.deposit(second, 1).unwrap();
+    let mut tape = b.proving_tape();
+    tape.run().unwrap();
+    let before = tape.clone();
+    let mut bad = next.proving_tape();
+    bad.refs.push(bad.tape.len());
+    assert!(tape.push(bad).is_err());
+    assert_eq!(tape, before);
+    let mut bad = next.proving_tape();
+    assert!(!bad.far_refs.is_empty());
+    bad.far_refs.push(4 * bad.far.len());
+    assert!(tape.push(bad).is_err());
+    assert_eq!(tape, before);
+    tape.push(next.proving_tape()).unwrap();
+    let mut span = span::Span::new(b.clone());
+    span.push(next).unwrap();
+    assert_eq!(tape, span.whole().proving_tape());
+    tape.run().unwrap();
+    assert_eq!([first, second].map(|k| b.ledger.get(&k).unwrap().holds()), [vec![(NATIVE, 200)], vec![(NATIVE, 57)]]);
+    for k in [first, second] {
+        let (o, a) = (b.ledger.open(&k), b.ledger.get(&k).unwrap());
+        assert_eq!((o.root(&k, a), settle::Opening::from_bytes(&o.to_bytes()).as_ref()), (Some(b.ledger.root()), Some(&o)));
+        assert_ne!(o.root(&if k == first { second } else { first }, a), Some(b.ledger.root()));
+    }
+    // The tree the two get is hashed from the other's record alone: another tree, another record of theirs, or none, is refused.
+    let mut one = Batch::new(INST, &from);
+    one.deposit(second, 50).unwrap();
+    assert_eq!(one.run().map(|_| ()), Ok(()));
+    let words = one.far.len() * 4;
+    // That there is a tree below; that another's record is there, and of six blocks; two of its words; a sibling in the tree below.
+    for (w, flip) in [(1, 1), (5, 1), (5, 2), (8, 1), (13, 1), (4 * (8 + DEPTH + 1), 1)] {
+        assert!(w < words);
+        let mut bad = one.clone();
+        bad.far.as_flattened_mut()[w] ^= flip;
+        assert!(bad.run().is_err(), "word {w}");
+    }
 }
 
 /// A key is registered, an account made under it, paid and spent from, all in one batch; and an account with a floor, which is
@@ -523,28 +589,16 @@ fn accounts_and_keys_are_made_in_a_batch() {
         both(&from, &b)
     };
     assert_eq!(changed(&|_| ()), Ok(()));
-    // Account 2's place, with its siblings; lamports that nobody sent there.
-    assert_eq!(changed(&|b| b.far[DEPTH..2 * DEPTH].copy_from_slice(&from.acc.siblings(2))), Err(StepError::Refused));
+    // Lamports that nobody sent there.
     assert_eq!(changed(&|b| { let at = item_at(b, 14); b.tape[at + 16..at + 18].copy_from_slice(&[1, 5]) }), Err(StepError::Refused));
-    // Another number is another address, and the account is made at that one: the ledger both leave is that of a batch with the number.
-    let made = |number: u64, tape: u64| {
-        let mut b = Batch::new(INST, &from);
-        b.register(vk).unwrap();
-        b.create(vk, None, r(1), number).unwrap();
-        let at = item_at(&b, 14);
-        b.tape[at + 15] = tape;
-        (b.run().map(|e| e.statement.settled_root), on_l1(&from, &b).unwrap().c.root())
-    };
-    let one = made(1, 1);
-    assert_eq!(one.0, Ok(one.1));
-    assert_eq!(made(0, 1), (Err(StepError::Shape("a ledger that is not the one the program leaves")), one.1));
-    assert_ne!(made(0, 0).1, one.1);
+    // Another number is another address, and what shows the one shows nothing of the other.
+    assert_eq!(changed(&|b| { let at = item_at(b, 14); b.tape[at + 15] = 1 }), Err(StepError::Refused));
     // Another key than the one registered; the registered one over a key that is there.
     assert_eq!(changed(&|b| { let at = item_at(b, 14); b.tape[at] ^= 1 }), Err(StepError::Refused));
     assert_eq!(changed(&|b| {
         let at = item_at(b, 15);
         b.tape[at..at + 4].copy_from_slice(&r(77));
-        b.far[..DEPTH].copy_from_slice(&from.registry.siblings(77));
+        b.far[1..1 + DEPTH].copy_from_slice(&from.registry.way(&r(77)).trees[0]);
     }), Err(StepError::Refused));
 }
 
@@ -557,7 +611,7 @@ fn a_mint_has_the_asset_it_registered() {
     let run = |registered: bool, asset: u64| {
         let mut b = Batch::new(INST, &from);
         if registered {
-            b.register(mint_entry(&r(30))).unwrap();
+            b.register_mint(r(30)).unwrap();
         }
         let t = Transaction { salt: r(1), writes: vec![(r(30), mint(asset, 9)), (r(31), holder(asset, 9))], ..Transaction::default() };
         b.transaction(&t).unwrap();
@@ -568,6 +622,15 @@ fn a_mint_has_the_asset_it_registered() {
     assert_eq!(run(false, own), Err(StepError::Refused));
     assert_eq!(run(true, usd()), Err(StepError::Refused), "another mint's asset");
     assert!(Ledger::genesis(vec![(r(30), mint(own, 0))], &[]).is_err());
+    // Its digest as a key registers no mint: whoever wants the id has to find an address that has it.
+    let mut b = Batch::new(INST, &from);
+    b.register(mint_entry(&r(30))).unwrap();
+    b.transaction(&Transaction { salt: r(1), writes: vec![(r(30), mint(own, 0))], ..Transaction::default() }).unwrap();
+    assert_eq!(b.run().map(|_| ()), Err(StepError::Refused));
+    let mut b = Batch::new(INST, &from);
+    b.register_mint(r(30)).unwrap();
+    assert_eq!((b.register_mint(r(30)), b.register(mint_entry(&r(30)))), (Err(StepError::Place), Ok(())));
+    both(&from, &b).unwrap();
 }
 
 /// Who a transaction pays is in its digest, which every leg signs.
@@ -694,14 +757,40 @@ fn a_call_runs_or_goes_back() {
     both(&l, &b).unwrap();
 }
 
-/// Tokens that came down go back whole in the batch that takes them in, whoever they were for: a key's account, a wallet, nobody, or an address whose place another has. Nothing of the ledger
-/// changes but its count of the entries, no lamports move, and whoever holds the proof reads the amount, the mint and the decimals of each (Lean `Step.tokens`, `tokens_never_block`).
+/// The last inbox entry can be taken exactly once. A rejected return must not append even part of its item.
+#[test]
+fn taking_the_last_entry_never_wraps_the_inbox() {
+    let mut l = ledger();
+    l.inbox = u64::MAX - 1;
+    let (to, back, mint) = ([1, 2, 3, 4], [5, 6, 7, 8], [9, 10, 11, 12]);
+    let mut b = Batch::new(INST, &l);
+    b.tokens_back(to, u64::MAX, back, mint, 6).unwrap();
+    let e = b.run().unwrap();
+    assert_eq!(crate::sem_vm::SemTileCounts::of(&e).activations[18], 1);
+    let data = b.published();
+    l.replay(&data).unwrap();
+    assert_eq!(l.inbox, u64::MAX);
+    assert_eq!(l.root(), e.statement.settled_root);
+    assert!(b.tokens_back(to, 1, back, mint, 6).is_err());
+    assert!(b.bounce(to, 1, back, mint).is_err());
+    assert!(b.deposit(to, 1).is_err());
+    assert!(b.arrive(to, 1, back, mint).is_err());
+    assert_eq!(b.published(), data);
+    assert_eq!(b.ledger().root(), l.root());
+    assert_eq!((b.acts, b.deposits.len(), b.exits.len(), b.claims.len()), (1, 1, 1, 0));
+    // Replay the token item against a matching header whose cursor is already at the end.
+    b.tape[14] = u64::MAX;
+    assert!(l.replay(&b.published()).is_err());
+}
+
+/// Tokens that came down go back whole, whether the recipient has an account or shares the first word with an existing key.
+/// Only the entry count changes. No lamports move, and whoever holds the proof reads the amount, the mint and the decimals of each (Lean `Step.tokens`, `tokens_never_block`).
 #[test]
 fn an_entry_of_tokens_goes_back_whole() {
     let mut l = ledger();
     l.put(r(50), Account::Svm { lamports: 0, token: None, data: wide(&EMPTY_DATA) }).unwrap();
     let (back, mint) = (r(41), [0, 7, 8, 9]);
-    // The place of the first account, and another address.
+    // Another address with the first word of account 1.
     let taken = [r(1)[0], 9, 9, 9];
     let sent = [(r(1), 5, 6), (r(50), 0, 0), (r(4_000), u64::MAX, 255), (taken, LIMIT, 9)];
     let mut b = Batch::new(INST, &l);
@@ -732,7 +821,7 @@ fn an_entry_of_tokens_goes_back_whole() {
     assert!(b.l1_items(4).is_none());
 
     // The book itself: a kind that is no tokens', or with more than the decimals beside it, is no item. Another amount, mint or address is another batch.
-    let at = item_at(&b, 19);
+    let at = item_at(&b, 18);
     let with = |i: usize, w: u64| {
         let mut b = b.clone();
         b.tape[at + i] = w;
@@ -741,7 +830,7 @@ fn an_entry_of_tokens_goes_back_whole() {
     for kind in [0, 1, 2, 3, 4, 6, 5 | 1 << 16, 5 | 1 << 40, 0x104] {
         assert!(matches!(with(13, kind), Err(StepError::Refused)), "{kind:#x}");
     }
-    for (i, x) in [(0, 1), (4, 1), (8, 1), (12, 1), (13, 1 << 8)] {
+    for (i, x) in [(0, 1), (3, 1), (4, 1), (7, 1), (8, 1), (11, 1), (12, 1), (13, 1 << 8)] {
         assert_ne!(with(i, b.tape[at + i] ^ x).unwrap().statement.outs, e.statement.outs, "word {i}");
     }
 
@@ -1064,7 +1153,7 @@ fn a_signature_stays_in_the_accounts_generation() {
         assert_eq!((b.tape[leg + 9], b.tape[leg + 31]), (1_024, 6 << 1 | 1));
         c.tape.truncate(20);
         c.tape.extend(&b.tape[20..]);
-        (c.far, c.refs) = (b.far.clone(), b.refs.clone());
+        (c.far, c.refs, c.far_refs, c.ways) = (b.far.clone(), b.refs.clone(), b.far_refs.clone(), b.ways.clone());
         (c.tape[leg + 9], c.tape[leg + 31]) = (nonce, (1_030 - nonce) << 1 | 1);
         (program_takes(&c), on_l1(&from, &c).is_ok_and(|r| r.c.idle()))
     };

@@ -17,6 +17,13 @@ const BOOK_DIGEST: [u8; 32] = [8; 32];
 const REGS: usize = 200;
 const HEADER: usize = 40;
 
+/// Compare the Rust checker with the standalone Lean checker (opcodes 45–47 and 105).
+fn checker_programs() -> Both {
+    let mut b = Both::new();
+    let so = std::env::var("LEAN_VAULT_CRANK_SO").unwrap_or_else(|_| format!("{}/artifacts/vault_crank.so", env!("CARGO_MANIFEST_DIR")));
+    b.lean_is(&std::fs::read(so).unwrap());
+    b
+}
 struct Rng(u64);
 impl Rng {
     fn word(&mut self) -> u64 {
@@ -364,7 +371,7 @@ const BUDGETS: [u32; 5] = [14_000, 30_000, 100_000, 400_000, 1_380_000];
 
 /// `n` keys of one operation of the kind, each in calls of some size.
 fn each(kind: u8, n: usize) {
-    let mut b = claims::node();
+    let mut b = checker_programs();
     b.quiet = true;
     let mut r = Rng(u64::from(kind) << 32 | 1);
     let (mut done, mut calls) = (0, 0);
@@ -404,7 +411,7 @@ operations! {
 /// Programs of many operations beside a transcript that they have go on, with bodies that they call, in calls of any size and over a proof that arrives a word at a time.
 #[test]
 fn programs_beside_their_transcripts() {
-    let mut b = claims::node();
+    let mut b = checker_programs();
     b.quiet = true;
     let mut r = Rng(99);
     let turn = |absorb: usize, draw: usize, times: usize| absorb as u64 | (draw as u64) << 16 | (times as u64) << 32;
@@ -468,7 +475,7 @@ fn programs_beside_their_transcripts() {
 /// Programs of a thousand small operations of one kind: a call costs no more than it charges, however little each of them is.
 #[test]
 fn what_small_operations_cost() {
-    let mut b = claims::node();
+    let mut b = checker_programs();
     b.quiet = true;
     let mut r = Rng(21);
     for kind in [op::ABSORBED, op::DRAWN, op::SUM, op::SELECT, op::SAME, op::GRIND, op::MUL, op::ADD, op::MUL_ADD, op::HALVE, op::COPY, op::MOVE, op::PROD, op::DOT, op::BITS, op::GATHER, op::LAY] {
@@ -497,7 +504,7 @@ fn what_small_operations_cost() {
 /// Whatever the key, the program and the book are, both go on with a check alike or both refuse it.
 #[test]
 fn any_key_and_book() {
-    let mut b = claims::node();
+    let mut b = checker_programs();
     b.quiet = true;
     let mut r = Rng(7);
     let mut ends = [0; 3];
@@ -557,7 +564,7 @@ fn any_key_and_book() {
 /// The openings on words that are no proof: the queries in order, the factors, and the fibers and the tree of the first stage, whose root is not the transcript's.
 #[test]
 fn openings_of_any_words() {
-    let mut b = claims::node();
+    let mut b = checker_programs();
     b.quiet = true;
     let mut r = Rng(5);
     for i in 0..60 {
@@ -597,7 +604,7 @@ fn write(id: u64, i: u32, piece: &[u8]) -> Vec<u8> {
 /// A check is opened, and its proof written in any order, some of it twice; what is no piece of it neither program writes.
 #[test]
 fn a_proof_arrives() {
-    let mut b = claims::node();
+    let mut b = checker_programs();
     b.quiet = true;
     let mut r = Rng(3);
     let p = Program { ops: vec![op::END as u16], ..Program::default() };
@@ -689,7 +696,7 @@ fn a_check_begins_again() {
 
 /// A check about to be opened, one about to have the second piece of its proof, and one about to go on: the transaction, for `mutants`.
 pub fn to_open() -> (Both, Vec<AccountMeta>, Vec<u8>) {
-    let (mut b, mut r) = (claims::node(), Rng(11));
+    let (mut b, mut r) = (checker_programs(), Rng(11));
     let p = Program { ops: vec![op::END as u16], ..Program::default() };
     let key = key_of(&p, DRAWS, PROOF, &mut r);
     let n = state_words(&key).unwrap() + machine::written_from(&key);
@@ -712,7 +719,7 @@ pub fn to_begin_again() -> (Both, Vec<AccountMeta>, Vec<u8>) {
     (b, accounts, again(u64::from_le_bytes([2; 8]), n + 40))
 }
 pub fn to_go_on() -> (Both, Vec<AccountMeta>, Vec<u8>) {
-    let (mut b, mut r) = (claims::node(), Rng(12));
+    let (mut b, mut r) = (checker_programs(), Rng(12));
     let (consts, scalars) = constants(&mut r);
     let mut p = Program { consts, scalars, turns: vec![45 | 3 << 16 | 1 << 32, 255 | 57 << 16 | 1 << 32, NEVER as u64 | 1 << 32], ..Program::default() };
     p.ops = [vec![op::ABSORBED as u16 | 2 << 8, 1, 39, op::DRAWN as u16 | 1 << 8, 3, 0], vec![op::MUL as u16, 4, 1, 3, op::TABLE as u16 | 3 << 8, 10, 8, 1], wait()].concat();
@@ -735,7 +742,7 @@ fn whole_proofs() {
         let (book, proof) = (read("book").unwrap(), read("proof").unwrap());
         let key = words(&sealed_key[88..]);
         let own = &proof[8 * machine::written_from(&key)..];
-        let mut b = claims::node();
+        let mut b = checker_programs();
         b.quiet = true;
         b.put(KEY, PROGRAM_ID, 1 << 40, sealed_key.clone());
         b.put(BOOK, PROGRAM_ID, 1 << 40, book);

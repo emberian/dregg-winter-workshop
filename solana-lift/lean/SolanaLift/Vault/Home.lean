@@ -7,13 +7,14 @@ import SolanaLift.Vault.HomeRecords
 `home_acts`: an escape of an account that crossed, when it goes through, is the model's `Moves.home`: the account lies where the openings say (`Lies`), in the vault's ledger and up to two instances further
 down, it was not paid before, and all it has there leaves the vault, out of the first instance no more than is held for it after all that left it.
 
-What it takes for granted is `HomeFit`: that the accounts which are written are different ones, but for the account and who carries it; that a record of this program at the address of a place says what the
-port paid there; and that the ledger's hash was asked of the blocks of the openings. `LeftKept` has all of that from the run, the runtime and the books. `Homed` is what the records say afterwards.
+What it takes for granted is `HomeFit`: that the accounts which are written are different ones, but for the account and who carries it; that a record of this program at the address of an account's says what the
+port paid it; and that the ledger's hash was asked of the blocks of the openings. `LeftKept` has all of that from the run, the runtime and the books. `Homed` is what the records say afterwards.
 -/
 
 namespace SolanaLift.Vault.Crossing
 open Trjitt Trjitt.Sbpf SolanaLift.Asm SolanaLift.Vault Kit PanZk.Zkvm.SolanaSquared.Book Life
 open PanZk.Zkvm.HiddenSponge (turbo)
+open PanZk.Zkvm.SolanaSquared (Book.dgOf)
 
 set_option autoImplicit false
 
@@ -95,21 +96,22 @@ structure HomeFit (Q : Asked) (S : Runtime) (P : Port) (g : GuestMem) (c : Nat) 
   whole : Whole g D l
   apart : ∃ who, (who = id ∨ who = keyToo) ∧ SameOf (homeKs c) A who
   /-- An opening of the input, of a state that took in as many entries as the vault did, or as a word of the input says. -/
-  asked : ∀ o ib, input ≤ o → o < 2 ^ 41 → (ib = P.v.inbox ∨ ∃ p y, input ≤ p ∧ wd g p = some y ∧ ib = y.toNat) → ∀ b ∈ openBlocks g o (slotOf (blockAt g o 0)) ib, Q b.1 b.2
-  places : ∀ i, i < 2 ^ 32 → Derived S (dgOf g (.ofNat (D + l))) [tagB "SSQESCAP", dgB (dgOf g (.ofNat (A 1 + aKey))), leB 4 (.ofNat (i / 2048))] (dgOf g (.ofNat (A 2 + aKey))) →
-    (OwnedAt g (A 2) (D + l) → Places Q P g (A 2) (i / 2048)) ∧ ((∀ j, j < 4 → wd g (A 2 + (aOwner + 8 * j)) = some 0) → ∀ j, j < 2048 → ¬ paidAt Q P.v (i / 2048 * 2048 + j))
-  went : 8 ≤ c → ∀ i, i < 2 ^ 32 → Derived S (dgOf g (.ofNat (D + l))) [tagB "SSQWENT1", dgB (dgOf g (.ofNat (A 1 + aKey))), leB 4 (.ofNat i)] (dgOf g (.ofNat (A 7 + aKey))) →
+  asked : ∀ o ib, input ≤ o → o < 2 ^ 41 → (ib = P.v.inbox ∨ ∃ p y, input ≤ p ∧ wd g p = some y ∧ ib = y.toNat) → ∀ b ∈ openBlocks g o ib, Q b.1 b.2
+  /-- The two kinds of records, of every key whose place was hashed: so of every one that an opening shows (`key_asked`). -/
+  places : ∀ i, i < 2 ^ 256 → Q Dg.zero (Book.dgOf i) → Derived S (dgOf g (.ofNat (D + l))) [tagB "SSQESCAP", dgB (dgOf g (.ofNat (A 1 + aKey))), dgB (Book.dgOf i)] (dgOf g (.ofNat (A 2 + aKey))) →
+    (OwnedAt g (A 2) (D + l) → paidAt Q P.v i) ∧ ((∀ j, j < 4 → wd g (A 2 + (aOwner + 8 * j)) = some 0) → ¬ paidAt Q P.v i)
+  went : 8 ≤ c → ∀ i, i < 2 ^ 256 → Q Dg.zero (Book.dgOf i) → Derived S (dgOf g (.ofNat (D + l))) [tagB "SSQWENT1", dgB (dgOf g (.ofNat (A 1 + aKey))), dgB (Book.dgOf i)] (dgOf g (.ofNat (A 7 + aKey))) →
     (OwnedAt g (A 7) (D + l) → WentIs P g (A 7) i) ∧ ((∀ j, j < 4 → wd g (A 7 + (aOwner + 8 * j)) = some 0) → KeyAt Q P.v.root i → out P.v.escaped i = 0 ∧ ∀ c, stand P.v.went i c = c)
 
-/-- All that was shown of an account that holds for others is of accounts that came home, whose own places were paid: this program pays no account that was made below, and no note. -/
-def Shown (P : Port) : Prop := ∀ e ∈ P.v.shown, ∃ p, p < 2 ^ 32 ∧ e.2 = placeBelow p ∧ p ∈ placed P.v
+/-- All that was shown of an account that holds for others is of accounts that came home, which were themselves paid: this program pays no account that was made below, and no note. -/
+def Shown (P : Port) : Prop := ∀ e ∈ P.v.shown, ∃ p, p < 2 ^ 256 ∧ e.2 = placeBelow p ∧ p ∈ placed P.v
 
-theorem placeBelow_inj {p q : Nat} (hp : p < 2 ^ 32) (hq : q < 2 ^ 32) (e : placeBelow p = placeBelow q) : p = q := by
-  have := congrArg (fun d : Dg => d.a.toNat) e
-  simp only [placeBelow, w64, BitVec.toNat_ofNat] at this
-  omega
+theorem placeBelow_inj {p q : Nat} (hp : p < 2 ^ 256) (hq : q < 2 ^ 256) (e : placeBelow p = placeBelow q) : p = q := by
+  have := congrArg Dg.nat e
+  unfold placeBelow at this
+  rwa [nat_dgOf hp, nat_dgOf hq] at this
 
-theorem Shown.new {P : Port} (h : Shown P) {p i : Nat} (hp : p < 2 ^ 32) (once : p ∉ placed P.v) : (i, placeBelow p) ∉ P.v.shown := fun m => by
+theorem Shown.new {P : Port} (h : Shown P) {p i : Nat} (hp : p < 2 ^ 256) (once : p ∉ placed P.v) : (i, placeBelow p) ∉ P.v.shown := fun m => by
   obtain ⟨q, hq, e, there⟩ := h _ m
   rw [placeBelow_inj hp hq e] at once
   exact once there
@@ -136,55 +138,62 @@ def portsT : Nat → List Stm
   | 1 => [port 0]
   | _ => [port 0, port 1]
 /-- `escape` for such an account: what is asked of the depth is known. -/
-def homeText (d : Nat) : List Stm := headS ++ ((prepS ++ downsT d) ++ (ownerS ++ ([leavePlace] ++ (portsT d ++ drawS))))
+def homeText (d : Nat) : List Stm := headS ++ ((prepS ++ downsT d) ++ (ownerS ++ ([leavePlace (key + lit aKey)] ++ (portsT d ++ drawS))))
 
-/-- **What an account's way home did to the records**: `p` is the account's place, `d` how far down it was. Its place is among those that are paid, and what came out of the first instance is counted there. -/
+/-- **What an account's way home did to the records**: `p` is the account's number, `d` how far down it was. It is among those that are paid, nobody had the address of the record that says so, and what came out of the first instance is counted in that one's. -/
 structure Homed (Q : Asked) (S : Runtime) (P P' : Port) (g g' : GuestMem) (c : Nat) (A : Nat → Nat) (D l p : Nat) (ds : List (Nat × Nat)) : Prop where
   frozen : P.v.frozen = true
   plain : ¬ KeyAt Q P.v.root p
-  place : Derived S (dgOf g (.ofNat (D + l))) [tagB "SSQESCAP", dgB (dgOf g (.ofNat (A 1 + aKey))), leB 4 (.ofNat (p / 2048))] (dgOf g (.ofNat (A 2 + aKey)))
-  places : Places Q P' g' (A 2) (p / 2048)
-  way : ∃ d, d ≤ 2 ∧ d + 7 ≤ c ∧ Runs S statements (homeText d) g g' ∧ ((d = 0 ∧ ∀ e ∈ ds, e.1 = p) ∨ (1 ≤ d ∧ ∃ i, i < 2 ^ 32 ∧ KeyAt Q P.v.root i ∧
-    Derived S (dgOf g (.ofNat (D + l))) [tagB "SSQWENT1", dgB (dgOf g (.ofNat (A 1 + aKey))), leB 4 (.ofNat i)] (dgOf g (.ofNat (A 7 + aKey))) ∧ WentIs P' g' (A 7) i ∧ ∀ e ∈ ds, e.1 = p ∨ e.1 = i))
+  place : Derived S (dgOf g (.ofNat (D + l))) [tagB "SSQESCAP", dgB (dgOf g (.ofNat (A 1 + aKey))), dgB (Book.dgOf p)] (dgOf g (.ofNat (A 2 + aKey)))
+  asked : Q Dg.zero (Book.dgOf p)
+  was : (∀ j, j < 4 → wd g (A 2 + (aOwner + 8 * j)) = some 0) ∧ ¬ paidAt Q P.v p
+  paid : paidAt Q P'.v p
+  way : ∃ d, d ≤ 2 ∧ d + 7 ≤ c ∧ Runs S statements (homeText d) g g' ∧ ((d = 0 ∧ ∀ e ∈ ds, e.1 = p) ∨ (1 ≤ d ∧ ∃ i, i < 2 ^ 256 ∧ Q Dg.zero (Book.dgOf i) ∧ KeyAt Q P.v.root i ∧
+    Derived S (dgOf g (.ofNat (D + l))) [tagB "SSQWENT1", dgB (dgOf g (.ofNat (A 1 + aKey))), dgB (Book.dgOf i)] (dgOf g (.ofNat (A 7 + aKey))) ∧ WentIs P' g' (A 7) i ∧ ∀ e ∈ ds, e.1 = p ∨ e.1 = i))
 
 /-! ## Where the account lies -/
 
 /-- The account that comes home. -/
 abbrev homeKey (g : GuestMem) (A : Nat → Nat) : Dg := dgOf g (.ofNat (A 3 + aKey))
 
-theorem lies_here {Q : Asked} {root : Dg} {o ib : Nat} {x : UInt64} (s : Seen g root o ib (A 3) x) (hQ : ∀ b ∈ openBlocks g o (slotOf (blockAt g o 0)) ib, Q b.1 b.2) (went : List (Nat × Dg)) :
+theorem lies_here {Q : Asked} {root : Dg} {o ib : Nat} {x : UInt64} (s : Seen g root o ib (A 3) x) (hQ : ∀ b ∈ openBlocks g o ib, Q b.1 b.2) (went : List (Nat × Dg)) :
     Lies turbo Q (homeKey g A) went root x.toNat [(slotOf (homeKey g A), x.toNat, x.toNat)] := by
   have e : (blockAt g o 2).b.toNat = x.toNat := by rw [s.lams]; rfl
   rw [← e]; exact .here went root _ _ _ _ _ s.sol (opens_seen s hQ)
 
-theorem lies_further {Q : Asked} {root next : Dg} {o ib o' ib' n : Nat} {x held : UInt64} {ds : List (Nat × Nat × Nat)} (s : Seen g root o ib (A 3) x) (hQ : ∀ b ∈ openBlocks g o (slotOf (blockAt g o 0)) ib, Q b.1 b.2)
-    (dn : Down g root o' ib' held) (hQ' : ∀ b ∈ openBlocks g o' (slotOf (blockAt g o' 0)) ib', Q b.1 b.2) (there : Lies turbo Q (homeKey g A) [] next n ds) {went : List (Nat × Dg)} (st : stand went (slotOf (blockAt g o' 0)) (blockAt g o' 4) = next) :
+theorem lies_further {Q : Asked} {root next : Dg} {o ib o' ib' n : Nat} {x held : UInt64} {ds : List (Nat × Nat × Nat)} (s : Seen g root o ib (A 3) x) (hQ : ∀ b ∈ openBlocks g o ib, Q b.1 b.2)
+    (dn : Down g root o' ib' held) (hQ' : ∀ b ∈ openBlocks g o' ib', Q b.1 b.2) (there : Lies turbo Q (homeKey g A) [] next n ds) {went : List (Nat × Dg)} (st : stand went (slotOf (blockAt g o' 0)) (blockAt g o' 4) = next) :
     Lies turbo Q (homeKey g A) went root (x.toNat + n) [(slotOf (homeKey g A), x.toNat, x.toNat), (slotOf (blockAt g o' 0), n, held.toNat)] := by
   have e : (blockAt g o 2).b.toNat = x.toNat := by rw [s.lams]; rfl
-  have op : Opens turbo Q root (slotOf (blockAt g o' 0)) (openRec g o') := opens_ok (Q := Q) hQ' rfl dn.root
+  have op : Opens turbo Q root (slotOf (blockAt g o' 0)) (openRec g o') := opens_ok (Q := Q) hQ' dn.root.1 dn.root.2
   have := Lies.further (H := turbo) (Q := Q) (k := homeKey g A) went root _ _ _ _ _ (blockAt g o' 0) (blockAt g o' 1) (blockAt g o' 2) (blockAt g o' 3) (blockAt g o' 4) (blockAt g o' 5) n ds s.sol (opens_seen s hQ) op
     (by rcases dn.tag with t | t; exact .inl t; exact .inr t) (by rw [st]; exact there)
   rw [e] at this
   rw [dn.held]; exact this
 
-/-- What the reading of the openings comes to: `n` lamports, and where they are. Of the first instance on the way its place `pl`, what is held for it, and what comes out of it are noted; where its state
+/-- Four words that are in two memories. -/
+theorem words_dg {a b : GuestMem} (F : Flat a) {p q : Nat} (h : ∀ j, j < 4 → ∃ x, wd a (p + 8 * j) = some x ∧ wd b (q + 8 * j) = some x) : dgOf a (.ofNat p) = dgAt4 b (.ofNat q) := by
+  rw [← dgAt4_words F fun j hj => by obtain ⟨x, e, -⟩ := h j hj; exact ⟨x, e⟩]; exact dgAt4_same h
+
+/-- What the reading of the openings comes to: `n` lamports, and where they are. Of the first instance on the way its address `ky`, what is held for it, and what comes out of it are noted; where its state
 stood is `Stood`'s to say, by the record that is asked for later. -/
 def Found (Q : Asked) (g m : GuestMem) (A : Nat → Nat) (D l d : Nat) (root : Dg) (n : UInt64) : Prop :=
   (d = 0 ∧ ∀ went, Lies turbo Q (homeKey g A) went root n.toNat [(slotOf (homeKey g A), n.toNat, n.toNat)]) ∨
-  (1 ≤ d ∧ ∃ (x pl held am : UInt64) (cm next : Dg), wd m zBelow = some pl ∧ wd m (zBelow + 32) = some held ∧ wd m (zBelow + 40) = some am ∧ pl.toNat < 2 ^ 32 ∧ Stood g (A 7) (D + l) cm next ∧
-    ∀ went, stand went pl.toNat cm = next → Lies turbo Q (homeKey g A) went root n.toNat [(slotOf (homeKey g A), x.toNat, x.toNat), (pl.toNat, am.toNat, held.toNat)])
-
-theorem slot_small (k : Dg) : slotOf k < 2 ^ 32 := Nat.mod_lt _ (by decide)
+  (1 ≤ d ∧ ∃ (x held am : UInt64) (ky cm next : Dg), dgOf m (.ofNat zBelow) = ky ∧ Q Dg.zero ky ∧ wd m (zBelow + 32) = some held ∧ wd m (zBelow + 40) = some am ∧ Stood g (A 7) (D + l) cm next ∧
+    ∀ went, stand went (slotOf ky) cm = next → Lies turbo Q (homeKey g A) went root n.toNat [(slotOf (homeKey g A), x.toNat, x.toNat), (slotOf ky, am.toNat, held.toNat)])
 
 /-- **The openings, one after another.** -/
 theorem found_ok {Q : Asked} (T : Tidy' S) (Y : SystemDoes S) (F : Flat g) (W : Walked g c A L D l) (c7 : 7 ≤ c) (R : Roomy 32768 g) (hw : who = id ∨ who = keyToo) (q : SameOf Ks5 A who) (N : Here who g m A D l) {o d : Nat}
     (ho : input ≤ o ∧ o < 2 ^ 40 + 2 ^ 34) (ha : wd m xAt = some (.ofNat o)) (d2 : d ≤ 2) (dc : d + 7 ≤ c) (hd : wd m zDepth = some (.ofNat d)) {xi : UInt64} (hi : dw g (A 1) vInbox = some xi) {xr : Nat → UInt64}
-    (hr : ∀ i, i < 4 → dw g (A 1) (vState + 8 * i) = some (xr i)) {xk : UInt64} (hk : g.load .b4 (.ofNat (A 3 + aKey)) = some xk)
-    (hQ : ∀ o ib, input ≤ o → o < 2 ^ 41 → (ib = xi.toNat ∨ ∃ p y, input ≤ p ∧ wd g p = some y ∧ ib = y.toNat) → ∀ b ∈ openBlocks g o (slotOf (blockAt g o 0)) ib, Q b.1 b.2)
+    (hr : ∀ i, i < 4 → dw g (A 1) (vState + 8 * i) = some (xr i))
+    (hQ : ∀ o ib, input ≤ o → o < 2 ^ 41 → (ib = xi.toNat ∨ ∃ p y, input ≤ p ∧ wd g p = some y ∧ ib = y.toNat) → ∀ b ∈ openBlocks g o ib, Q b.1 b.2)
     (r : Runs S statements (prepS ++ [.unless (Kit.lt (at_ zDepth) 1) (down 0), .unless (Kit.lt (at_ zDepth) 2) (down 1)]) m m') :
-    Here who g m' A D l ∧ wd m' zDepth = some (.ofNat d) ∧ wd m' zPlaceOut = some xk ∧ Runs S statements (prepS ++ downsT d) m m' ∧ ∃ n, wd m' zLamports = some n ∧ Found Q g m' A D l d (dg4 xr) n := by
+    Here who g m' A D l ∧ wd m' zDepth = some (.ofNat d) ∧ Runs S statements (prepS ++ downsT d) m m' ∧ Q Dg.zero (homeKey g A) ∧ ∃ n, wd m' zLamports = some n ∧ Found Q g m' A D l d (dg4 xr) n := by
   obtain ⟨m1, r1, r2⟩ := Runs.cut r
-  obtain ⟨x0, s0, N1, M1, p1, z1, b1, -⟩ := prep_ok T Y F W c7 R hw q N (by omega) ha hi hr hk r1
+  obtain ⟨x0, s0, N1, M1, z1, b1, -⟩ := prep_ok T Y F W c7 R hw q N (by omega) ha hi hr r1
+  obtain ⟨o1, e1o⟩ : ∃ o1, o1 = openPast g o := ⟨_, rfl⟩
+  have o1b : input ≤ o1 ∧ o1 < 2 ^ 40 + 2 ^ 35 := by have := openCount_le g o; unfold openPast at e1o; omega
+  rw [← e1o] at M1
   rw [hd] at z1
   obtain ⟨n1, u1, m2, e2, r3⟩ := r2.cons
   obtain ⟨n2, u2, e3⟩ := r3.single
@@ -196,23 +205,26 @@ theorem found_ok {Q : Asked} (T : Tidy' S) (Y : SystemDoes S) (F : Flat g) (W : 
     have : (UInt64.ofNat d < UInt64.ofNat k) ↔ d < k := by rw [UInt64.lt_iff_toNat_lt, lit_toNat (by omega), lit_toNat (by omega)]
     simp only [evalJcc64, this]
   have q0 := hQ o xi.toNat ho.1 (by omega) (.inl rfl)
+  have qk : Q Dg.zero (homeKey g A) := by have := key_asked q0; rwa [show openKey g o = blockAt g o 0 from rfl, s0.key] at this
   rcases unless_ok e2 with ⟨t, e⟩ | ⟨t, e2⟩
   · -- It is in the vault's own ledger.
     have t := test (k := 1) z1 (by decide) t
     have d0 : d = 0 := by have := of_decide_eq_true t.symm; omega
     rw [e] at e3
     rcases unless_ok e3 with ⟨-, e⟩ | ⟨t', -⟩
-    · rw [e]; exact ⟨N1, z1, p1, by rw [d0]; show Runs S statements (prepS ++ []) _ _; rw [List.append_nil]; exact r1, x0, M1.lams, .inl ⟨d0, lies_here s0 q0⟩⟩
+    · rw [e]; exact ⟨N1, z1, by rw [d0]; show Runs S statements (prepS ++ []) _ _; rw [List.append_nil]; exact r1, qk, x0, M1.lams, .inl ⟨d0, lies_here s0 q0⟩⟩
     · have := of_decide_eq_false (test (k := 2) z1 (by decide) t').symm; omega
   · have t := test (k := 1) z1 (by decide) t
     have d1 : 1 ≤ d := by have := of_decide_eq_false t.symm; omega
-    obtain ⟨h1, nx1, x1, y1, D1, yy1, s1, o1, N2, M2, z2, -, w1, am1, st1⟩ := down_ok T Y F W (.inl rfl) (by omega) R hw q N1 (by omega) M1 (Runs.one e2)
-    obtain ⟨pl, w0, epl, sd⟩ := z2 rfl
+    obtain ⟨h1, nx1, x1, y1, p, ep, D1, yy1, s1, o1_, N2, M2, z2, -, w1, am1, st1⟩ := down_ok T Y F W (.inl rfl) (by omega) R hw q N1 (by omega) M1 (Runs.one e2)
+    obtain ⟨kw, sd⟩ := z2 rfl
+    have pb : input ≤ p ∧ p < 2 ^ 40 + 2 ^ 36 := by have := openCount_le g (o1 + 96); unfold openPast at ep; omega
+    have w0 : dgOf m2 (.ofNat zBelow) = blockAt g (o1 + 96) 0 := words_dg N2.keeps.flat kw
     have a1 := am1 0 (Nat.le_refl _) 0 b1
     have zd2 : wd m2 zDepth = some (.ofNat d) := (st1 zDepth (by simp)).trans z1
-    have zp2 : wd m2 zPlaceOut = some xk := (st1 zPlaceOut (by simp)).trans p1
-    have qi := hQ (o + 1312 + 96) xi.toNat (by omega) (by omega) (.inl rfl)
-    have q1 := hQ (o + 1312 + 1416) y1.toNat (by omega) (by omega) (.inr ⟨o + 1312 + 1408, y1, by omega, yy1, rfl⟩)
+    have qi := hQ (o1 + 96) xi.toNat (by omega) (by omega) (.inl rfl)
+    have q1 := hQ (p + 8) y1.toNat (by omega) (by omega) (.inr ⟨p, y1, pb.1, yy1, rfl⟩)
+    have qy : Q Dg.zero (blockAt g (o1 + 96) 0) := key_asked qi
     have e1 : (x0 + x1).toNat = x0.toNat + x1.toNat := by rw [UInt64.toNat_add]; omega
     have ea : 0 + (x0 + x1 - x0) = x1 := by rw [UInt64.zero_add, UInt64.add_comm, UInt64.add_sub_cancel]
     rw [ea] at a1
@@ -220,23 +232,28 @@ theorem found_ok {Q : Asked} (T : Tidy' S) (Y : SystemDoes S) (F : Flat g) (W : 
     · -- One instance down.
       rw [e]
       have d1' : d = 1 := by have := of_decide_eq_true (test (k := 2) zd2 (by decide) t').symm; omega
-      refine ⟨N2, zd2, zp2, by rw [d1']; exact r1.join (Runs.one e2), x0 + x1, M2.lams, .inr ⟨d1, x0, pl, h1, x1, blockAt g (o + 1312 + 96) 4, nx1, w0, w1, a1, by rw [epl]; exact slot_small _, sd, fun went st => ?_⟩⟩
-      rw [epl] at st ⊢
+      refine ⟨N2, zd2, by rw [d1']; exact r1.join (Runs.one e2), qk, x0 + x1, M2.lams, .inr ⟨d1, x0, h1, x1, blockAt g (o1 + 96) 0, blockAt g (o1 + 96) 4, nx1, w0, qy, w1, a1, sd, fun went st => ?_⟩⟩
       rw [e1]; exact lies_further s0 q0 D1 qi (lies_here s1 q1 []) st
     · -- Two.
       have t' := test (k := 2) zd2 (by decide) t'
       have dd : d = 2 := by have := of_decide_eq_false t'.symm; omega
-      obtain ⟨h2, nx2, x2, y2, D2, yy2, s2, o2, N3, M3, -, z3, -, am2, st2⟩ := down_ok T Y F W (.inr rfl) (by omega) R hw q N2 (by omega) M2 (Runs.one e3)
+      obtain ⟨o2_, eo2⟩ : ∃ o2_, o2_ = openPast g (p + 8) := ⟨_, rfl⟩
+      have o2b : input ≤ o2_ ∧ o2_ < 2 ^ 40 + 2 ^ 37 := by have := openCount_le g (p + 8); unfold openPast at eo2; omega
+      rw [← eo2] at M2
+      obtain ⟨h2, nx2, x2, y2, p', ep', D2, yy2, s2, o2, N3, M3, -, z3, -, am2, st2⟩ := down_ok T Y F W (.inr rfl) (by omega) R hw q N2 (by omega) M2 (Runs.one e3)
       have a2 := am2 0 (by omega) x1 a1
-      have qi2 := hQ (o + 1312 + 2728 + 96) y1.toNat (by omega) (by omega) (.inr ⟨o + 1312 + 1408, y1, by omega, yy1, rfl⟩)
-      have q2 := hQ (o + 1312 + 2728 + 1416) y2.toNat (by omega) (by omega) (.inr ⟨o + 1312 + 2728 + 1408, y2, by omega, yy2, rfl⟩)
+      have pb' : input ≤ p' ∧ p' < 2 ^ 40 + 2 ^ 38 := by have := openCount_le g (o2_ + 96); unfold openPast at ep'; omega
+      have qi2 := hQ (o2_ + 96) y1.toNat (by omega) (by omega) (.inr ⟨p, y1, pb.1, yy1, rfl⟩)
+      have q2 := hQ (p' + 8) y2.toNat (by omega) (by omega) (.inr ⟨p', y2, pb'.1, yy2, rfl⟩)
       have e12 : (x0 + x1 + x2).toNat = x0.toNat + (x1.toNat + x2.toNat) := by rw [UInt64.toNat_add, e1]; rw [e1] at o2; omega
       have ex : (x1 + x2).toNat = x1.toNat + x2.toNat := by rw [UInt64.toNat_add]; rw [e1] at o2; omega
       have ea2 : x1 + (x0 + x1 + x2 - (x0 + x1)) = x1 + x2 := by rw [UInt64.add_comm (x0 + x1) x2, UInt64.add_sub_cancel]
       rw [ea2] at a2
-      refine ⟨N3, (st2 zDepth (by simp)).trans zd2, (st2 zPlaceOut (by simp)).trans zp2, by rw [dd]; exact r1.join (a := prepS) (b := [down 0, down 1]) (Runs.join (a := [down 0]) (b := [down 1]) (Runs.one e2) (Runs.one e3)), _, M3.lams, .inr ⟨d1, x0, pl, h1, x1 + x2, blockAt g (o + 1312 + 96) 4, nx1, (st2 zBelow (by simp)).trans w0, (st2 (zBelow + 32) (by simp)).trans w1, a2, by
-        rw [epl]; exact slot_small _, sd, fun went st => ?_⟩⟩
-      rw [epl] at st ⊢
+      have kept : ∀ j, j < 4 → wd m' (zBelow + 8 * j) = wd m2 (zBelow + 8 * j) := fun j hj => st2 _ (by
+        rcases (by omega : j = 0 ∨ j = 1 ∨ j = 2 ∨ j = 3) with rfl | rfl | rfl | rfl <;> simp [belowAt_])
+      have w0' : dgOf m' (.ofNat zBelow) = blockAt g (o1 + 96) 0 := words_dg N3.keeps.flat fun j hj => by rw [kept j hj]; exact kw j hj
+      refine ⟨N3, (st2 zDepth (by simp)).trans zd2, by rw [dd]; exact r1.join (a := prepS) (b := [down 0, down 1]) (Runs.join (a := [down 0]) (b := [down 1]) (Runs.one e2) (Runs.one e3)), qk, _, M3.lams,
+        .inr ⟨d1, x0, h1, x1 + x2, blockAt g (o1 + 96) 0, blockAt g (o1 + 96) 4, nx1, w0', qy, (st2 (zBelow + 32) (by simp [belowAt_])).trans w1, a2, sd, fun went st => ?_⟩⟩
       rw [e12, ex]
       exact lies_further s0 q0 D1 qi (lies_further s1 q1 D2 qi2 (lies_here s2 q2 []) (z3 rfl).symm) st
 
@@ -283,16 +300,7 @@ theorem home_acts {M : Type} {Q : Asked} {N : Native M} {vault : Dg} (T : Tidy' 
   obtain ⟨xr, hr, er⟩ := hV.root
   have a3 := acct_in W (i := 3) (by omega); have a1 := acct_in W (i := 1) (by omega); have a0 := acct_in W (i := 0) (by omega); have a2 := acct_in W (i := 2) (by omega)
   have ck : aKey = 8 := rfl
-  obtain ⟨k8, hk8⟩ := there (A 3 + aKey) (by omega) (by omega)
-  obtain ⟨xk, hk⟩ : ∃ xk, g.load .b4 (.ofNat (A 3 + aKey)) = some xk := by
-    obtain ⟨y, hy⟩ := fit.whole.input
-    exact load_below F hy (by omega) (w := .b4) (by simp only [size]; omega) (.inl (by omega))
-  have pk : xk.toNat = slotOf (homeKey g A) := by
-    rw [slot_low F hk8 hk]
-    show _ = (dgOf g (.ofNat (A 3 + aKey))).a.toNat % 2 ^ depth
-    show _ = ((wAt g (.ofNat (A 3 + aKey) + .ofNat (8 * 0))).toBitVec).toNat % 2 ^ 32
-    rw [ofNat_add, Nat.mul_zero, Nat.add_zero, wAt_load F hk8]; rfl
-  obtain ⟨N2, zd2, zp2, rf, x, zl2, fd⟩ := found_ok (Q := Q) T Y F W c7 R hw q5 N1 ⟨o1, o2⟩ xa d2 dc zd i1 hr hk (by rw [i2]; exact fit.asked) r2
+  obtain ⟨N2, zd2, rf, qk, x, zl2, fd⟩ := found_ok (Q := Q) T Y F W c7 R hw q5 N1 ⟨o1, o2⟩ xa d2 dc zd i1 hr (by rw [i2]; exact fit.asked) r2
   obtain ⟨N3, cw⟩ := owner_ok T Y F W c7 R hw q5 N2 r3
   have R3 := R.keeps N3.keeps
   have ne : ∀ i j, i ∈ homeKs c → j ∈ homeKs c → who i = i → who j = j → i ≠ j → i < c → j < c → A i + 10328 ≤ A j ∨ A j + 10328 ≤ A i := fun i j => apart_ok W q
@@ -304,13 +312,14 @@ theorem home_acts {M : Type} {Q : Asked} {N : Native M} {vault : Dg} (T : Tidy' 
   have rdk : ∀ {u : GuestMem} {W' : List (Nat × Nat)}, Keeps W' g u → ∀ p, input ≤ p → p + 8 ≤ D + l + 32 → ∃ x, wd u p = some x := fun K p h1 h2 => (G.keeps K).load K.flat (w := .b8) h1 (by simp only [size]; omega)
   have K3 := N3.keeps
   have w3 : ∀ {p : Nat}, input ≤ p → p < 2 ^ 42 → wd m3 p = wd g p := fun h1 h2 => K3.wd F (by omega) (heap_far h1)
-  -- The place.
-  obtain ⟨m4, r41, r42⟩ := Runs.cut (a := [leavePlace]) r4
+  -- The record that it is paid.
+  obtain ⟨m4, r41, r42⟩ := Runs.cut (a := [leavePlace (key + lit aKey)]) r4
   have low : ∀ {K : List Nat}, (∀ i ∈ K, i < c) → ∀ i ∈ K, aData + ((wd m3 (A i + aLen)).getD 0).toNat ≤ extOf L (i + 1) := fun h => lens_of F W K3 h
-  have q0 : SameOf Ks0 A id := q.sub (fun i hi => f5 ((by decide : ∀ i ∈ Ks0, i < 5) i hi)) fun i hi => ⟨wi i ((by decide : ∀ i ∈ Ks0, i < 5) i hi) (by rintro rfl; revert hi; decide), hi⟩
+  have q0 : SameOf Ks0 A who := q.sub (fun i hi => f5 ((by decide : ∀ i ∈ Ks0, i < 5) i hi)) fun i hi => ⟨rfl, by
+    have : ∀ i ∈ Ks0, id i ∈ Ks0 ∧ keyToo i ∈ Ks0 := by decide
+    rcases hw with rfl | rfl; exact (this i hi).1; exact (this i hi).2⟩
   have cwz : ∀ p ∈ counted_, wd m3 p = wd m2 p := cw
-  obtain ⟨K4, N4, rec4, bit4⟩ := place_ok T Y F W c7 K3.flat R3 hw q0 (low fun i hi => Nat.lt_of_lt_of_le ((by decide : ∀ i ∈ Ks0, i < 3) i hi) (by omega)) (rdk K3) N3.notes ((cwz zPlaceOut (by simp [counted_])).trans zp2) r41
-  have after4 := place_after T Y F W c7 K3.flat R3 hw q0 (low fun i hi => Nat.lt_of_lt_of_le ((by decide : ∀ i ∈ Ks0, i < 3) i hi) (by omega)) (rdk K3) N3.notes ((cwz zPlaceOut (by simp [counted_])).trans zp2) r41
+  obtain ⟨K4, N4, der2, nob⟩ := place_ok T Y F W c7 K3.flat R3 hw q0 (low fun i hi => Nat.lt_of_lt_of_le ((by decide : ∀ i ∈ Ks0, i < 4) i hi) (by omega)) (rdk K3) N3.notes r41
   have t3 : ∀ p ∈ tableAt, wd m3 p = wd g p := N3.table
   have p20 := ne 2 0 (f5 (by decide)) (f5 (by decide)) (wi 2 (by decide) (by decide)) (wi 0 (by decide) (by decide)) (by decide) (by omega) (by omega)
   have p12 := ne 1 2 (f5 (by decide)) (f5 (by decide)) (wi 1 (by decide) (by decide)) (wi 2 (by decide) (by decide)) (by decide) (by omega) (by omega)
@@ -323,42 +332,19 @@ theorem home_acts {M : Type} {Q : Asked} {N : Native M} {vault : Dg} (T : Tidy' 
   have own3 : ∀ {a : Nat}, input ≤ a → a + 10328 ≤ D → ((OwnedAt m3 a (D + l) ↔ OwnedAt g a (D + l)) ∧ ((∀ j, j < 4 → wd m3 (a + (aOwner + 8 * j)) = some 0) ↔ ∀ j, j < 4 → wd g (a + (aOwner + 8 * j)) = some 0)) := fun h1 h2 =>
     ⟨forall_congr' fun j => forall_congr' fun hj => by rw [w3 (by omega) (by omega), w3 (by omega) (by omega)], forall_congr' fun j => forall_congr' fun hj => by rw [w3 (by omega) (by omega)]⟩
   -- It was not paid.
-  have sk := slot_small (homeKey g A)
+  have sk := slotOf_lt (homeKey g A)
   have plain : ¬ KeyAt Q P.v.root (slotOf (homeKey g A)) := by
     rw [← er]
-    rcases fd with ⟨-, lies⟩ | ⟨-, _, pl, _, _, cm, next, -, -, -, -, -, lies⟩
+    rcases fd with ⟨-, lies⟩ | ⟨-, _, _, _, ky, cm, next, -, -, -, -, -, lies⟩
     · exact Lies.plain nb (lies [])
-    · exact Lies.plain nb (lies [(pl.toNat, next)] (by simp [stand]))
-  obtain ⟨der2, own2⟩ := rec4
-  rw [dg3 (by omega) (by omega), dg3 (by omega) (by omega), dg3 (by omega) (by omega), pk] at der2
-  obtain ⟨f1, f2⟩ := fit.places _ sk der2
-  have split_ : slotOf (homeKey g A) / 2048 * 2048 + slotOf (homeKey g A) % 2048 = slotOf (homeKey g A) := by omega
-  -- The bits of its record once the place's is set.
-  have bits4 : ∀ j, j < 2048 → (bitOf m4 (A 2 + (aData + 8)) j = true ↔ paidAt Q P.v (slotOf (homeKey g A) / 2048 * 2048 + j) ∨ j = slotOf (homeKey g A) % 2048) := fun j hj => by
-    rcases after4 with ⟨o, b⟩ | ⟨z, b⟩
-    · rw [b j hj, bit_off K3 (by omega) (heap_far (by omega)), Bool.or_eq_true, decide_eq_true_eq, pk]
-      exact or_congr_left (f1 ((own3 a2.1 a2.2.1).1.1 o) j hj)
-    · rw [b j hj, decide_eq_true_eq, pk]
-      exact ⟨.inr, fun h => h.resolve_left (f2 ((own3 a2.1 a2.2.1).2.1 z) j hj)⟩
-  have once : slotOf (homeKey g A) ∉ placed P.v := by
-    have own := own2
-    have none_ : (∀ j, j < 4 → wd m3 (A 2 + (aOwner + 8 * j)) = some 0) → slotOf (homeKey g A) ∉ placed P.v := fun z x => by
-      have := f2 ((own3 a2.1 a2.2.1).2.1 z) (slotOf (homeKey g A) % 2048) (Nat.mod_lt _ (by decide))
-      rw [split_] at this
-      exact this ⟨x, plain⟩
-    rcases own with o | z
-    · rcases bit4 o with b | z
-      · intro there_
-        have := (f1 ((own3 a2.1 a2.2.1).1.1 o) (slotOf (homeKey g A) % 2048) (Nat.mod_lt _ (by decide))).2 (by rw [split_]; exact ⟨there_, plain⟩)
-        rw [pk] at b
-        have same : bitOf m3 (A 2 + (aData + 8)) (slotOf (homeKey g A) % 2048) = bitOf g (A 2 + (aData + 8)) (slotOf (homeKey g A) % 2048) := by
-          unfold bitOf
-          have : ¬ In [(heap, 32768)] (UInt64.ofNat (A 2 + (aData + 8) + slotOf (homeKey g A) % 2048 / 8)).toNat := fun ⟨w, hw', p1, p2⟩ => by
-            cases List.mem_singleton.1 hw'; rw [lit_toNat (by omega)] at p1 p2; dsimp only at p1 p2; omega
-          rw [K3.byte _ this]
-        rw [← same, b] at this; cases this
-      · exact none_ z
-    · exact none_ z
+    · exact Lies.plain nb (lies [(slotOf ky, next)] (by simp [stand]))
+  rw [dg3 (by omega) (by omega), dg3 (by omega) (by omega), dg3 (by omega) (by omega), dg3 (by omega) (by omega)] at der2
+  have ek : Book.dgOf (slotOf (homeKey g A)) = homeKey g A := dgOf_slotOf _
+  have qk' : Q Dg.zero (Book.dgOf (slotOf (homeKey g A))) := by rw [ek]; exact qk
+  have der2 : Derived S (dgOf g (.ofNat (D + l))) [tagB "SSQESCAP", dgB (dgOf g (.ofNat (A 1 + aKey))), dgB (Book.dgOf (slotOf (homeKey g A)))] (dgOf g (.ofNat (A 2 + aKey))) := by rw [ek]; exact der2
+  have nob' := (own3 a2.1 a2.2.1).2.1 nob
+  have unpaid := (fit.places _ sk qk' der2).2 nob'
+  have once : slotOf (homeKey g A) ∉ placed P.v := fun x => unpaid ⟨x, plain⟩
   have zl3 : wd m3 zLamports = some x := (cwz zLamports (by simp [counted_])).trans zl2
   have zd3 : wd m3 zDepth = some (.ofNat dp) := (cwz zDepth (by simp [counted_])).trans zd2
   have zl4 : wd m4 zLamports = some x := (N4.words zLamports (by simp [counted_])).trans zl3
@@ -392,12 +378,12 @@ theorem home_acts {M : Type} {Q : Asked} {N : Native M} {vault : Dg} (T : Tidy' 
     rw [len_step K4 K3.flat (by omega) (pairs i 2 (f5 this) (by omega) (f5 (by decide)) (by omega) (wi 2 (by decide) (by decide)) (w4 i hi 2 (by decide) (by decide) (by decide))), w3 (by omega) (by omega)]
   -- What is left to say: the lamports, once the instances' records are written.
   have last : ∀ {ds : List (Nat × Nat × Nat)}, Flat m6 → Roomy 32768 m6 → (∀ x ∈ noteWs who, wd m6 x.1 = some (x.2.val ⟨baseOf A D l, fun _ => 0, fun _ => 0, g⟩)) → Held P rent m6 (A 1) → wd m6 zLamports = some x → (∀ i ∈ Ks4, wd m6 (A i + aLen) = wd g (A i + aLen)) →
-      TagSame g m6 → Lies turbo Q (homeKey g A) P.v.went (dg4 xr) x.toNat ds → (∀ d ∈ ds, out P.v.escaped d.1 + d.2.1 ≤ d.2.2) → Runs S statements (portsT dp) m4 m6 → (∀ j, j < 2048 → bitOf m6 (A 2 + (aData + 8)) j = bitOf m4 (A 2 + (aData + 8)) j) →
+      TagSame g m6 → Lies turbo Q (homeKey g A) P.v.went (dg4 xr) x.toNat ds → (∀ d ∈ ds, out P.v.escaped d.1 + d.2.1 ≤ d.2.2) → Runs S statements (portsT dp) m4 m6 →
       (∀ e ∈ ds, e.1 = slotOf (homeKey g A) ∨ KeyAt Q P.v.root e.1) →
-      ((dp = 0 ∧ ∀ e ∈ ds, e.1 = slotOf (homeKey g A)) ∨ (1 ≤ dp ∧ ∃ i, i < 2 ^ 32 ∧ KeyAt Q P.v.root i ∧ Derived S (dgOf g (.ofNat (D + l))) [tagB "SSQWENT1", dgB (dgOf g (.ofNat (A 1 + aKey))), leB 4 (.ofNat i)] (dgOf g (.ofNat (A 7 + aKey))) ∧
+      ((dp = 0 ∧ ∀ e ∈ ds, e.1 = slotOf (homeKey g A)) ∨ (1 ≤ dp ∧ ∃ i, i < 2 ^ 256 ∧ Q Dg.zero (Book.dgOf i) ∧ KeyAt Q P.v.root i ∧ Derived S (dgOf g (.ofNat (D + l))) [tagB "SSQWENT1", dgB (dgOf g (.ofNat (A 1 + aKey))), dgB (Book.dgOf i)] (dgOf g (.ofNat (A 7 + aKey))) ∧
         (∀ sh n, WentIs (homePort P (ds.map fun d => (d.1, d.2.1)) sh n) m6 (A 7) i) ∧ ∀ e ∈ ds, e.1 = slotOf (homeKey g A) ∨ e.1 = i)) →
       ∃ x ds sh, Acts turbo Q N vault now P [(homeKey g A, x)] (homePort P ds sh x) ∧ Held (homePort P ds sh x) rent g' (A 1) ∧ TagSame g g' ∧ Shown (homePort P ds sh x) ∧ Homed Q S P (homePort P ds sh x) g g' c A D l (slotOf (homeKey g A)) ds := by
-    intro ds F6 R6 n6 h6 z6 l6 t6 lies fits ports bits6 kinds_ way
+    intro ds F6 R6 n6 h6 z6 l6 t6 lies fits ports kinds_ way
     have q4 : SameOf Ks4 A who := q.sub (fun i hi => f5 (four i hi).1) fun i hi => ⟨rfl, by
       have : ∀ i ∈ Ks4, id i ∈ Ks4 ∧ keyToo i ∈ Ks4 := by decide
       rcases hw with rfl | rfl; exact (this i hi).1; exact (this i hi).2⟩
@@ -423,23 +409,11 @@ theorem home_acts {M : Type} {Q : Asked} {N : Native M} {vault : Dg} (T : Tidy' 
         have := pairs k a (f5 (four k hk).1) (by have := (four k hk).1; omega) ha ca ea (w4 k hk a h1 h2 h3)
         omega
       have own : slotOf (homeKey g A) ∈ ds.map (·.1) := Lies.own lies
-      refine ⟨frozen, plain, der2, fun j hj => ?_, dp, d2, dc, ?_, ?_⟩
-      · rw [bit_off K7 (by omega) (off7 2 (by omega) (none4 2 (f5 (by decide)) (by omega) (wi 2 (by decide) (by decide)) (by decide) (by decide) (by decide)) _ _ (by omega) (by omega)), bits6 j hj, bits4 j hj]
-        show _ ↔ _ ∈ ((ds.map fun d => (d.1, d.2.1)) ++ P.v.escaped).map (·.1) ∧ ¬ KeyAt Q P.v.root _
-        rw [List.map_append, List.map_map, List.mem_append]
-        constructor
-        · rintro (h | h)
-          · exact ⟨.inr h.1, h.2⟩
-          · rw [h, split_]; exact ⟨.inl own, plain⟩
-        · rintro ⟨h | h, nk⟩
-          · obtain ⟨d, hd, e⟩ := List.mem_map.1 h
-            have e : d.1 = _ := e
-            rcases kinds_ d hd with e' | key
-            · right; omega
-            · exact absurd (e ▸ key) nk
-          · exact .inl ⟨h, nk⟩
+      refine ⟨frozen, plain, der2, qk', ⟨nob', unpaid⟩, ⟨?_, plain⟩, dp, d2, dc, ?_, ?_⟩
+      · show _ ∈ ((ds.map fun d => (d.1, d.2.1)) ++ P.v.escaped).map (·.1)
+        rw [List.map_append, List.map_map]; exact List.mem_append_left _ own
       · exact r1.join (rf.join (r3.join (r41.join (ports.join r5))))
-      · refine way.imp (fun ⟨e, h⟩ => ⟨e, fun d hd => ?_⟩) fun ⟨h1, i, hi, key, der, wi_, h⟩ => ⟨h1, i, hi, key, der, ?_, fun d hd => ?_⟩
+      · refine way.imp (fun ⟨e, h⟩ => ⟨e, fun d hd => ?_⟩) fun ⟨h1, i, hi, qi, key, der, wi_, h⟩ => ⟨h1, i, hi, qi, key, der, ?_, fun d hd => ?_⟩
         · obtain ⟨d', hd', rfl⟩ := List.mem_map.1 hd; exact h d' hd'
         · have k7 : ∀ o, o + 8 ≤ 10328 → wd g' (A 7 + o) = wd m6 (A 7 + o) := fun o ho => K7.wd F6 (by have := acct_in W (i := 7) (by omega); omega)
             (off7 7 (by omega) (none4 7 (homeKs_7 (by omega)) (by omega) w7.1 (by decide) (by decide) (by decide)) _ _ (by omega) (by omega))
@@ -468,12 +442,12 @@ theorem home_acts {M : Type} {Q : Asked} {N : Native M} {vault : Dg} (T : Tidy' 
     rw [e] at e6
     rcases unless_ok e6 with ⟨-, e⟩ | ⟨t', -⟩
     · rcases fd with ⟨-, lies⟩ | ⟨d1', -⟩
-      · refine last (by rw [e]; exact K4.flat) (by rw [e]; exact R4) (by rw [e]; exact N4.notes) (by rw [e]; exact hV4) (by rw [e]; exact zl4) (by rw [e]; exact l4) (by rw [e]; exact t4) (lies _) (fun d hd => ?_) (by rw [d1]; exact e) (fun j hj => by rw [e]) (fun d hd => .inl (by cases List.mem_singleton.1 hd; rfl)) (.inl ⟨d1, fun d hd => by cases List.mem_singleton.1 hd; rfl⟩)
+      · refine last (by rw [e]; exact K4.flat) (by rw [e]; exact R4) (by rw [e]; exact N4.notes) (by rw [e]; exact hV4) (by rw [e]; exact zl4) (by rw [e]; exact l4) (by rw [e]; exact t4) (lies _) (fun d hd => ?_) (by rw [d1]; exact e) (fun d hd => .inl (by cases List.mem_singleton.1 hd; rfl)) (.inl ⟨d1, fun d hd => by cases List.mem_singleton.1 hd; rfl⟩)
         cases List.mem_singleton.1 hd; simp only [o0]; omega
       · omega
     · have := of_decide_eq_false (test (k := 2) zd4 (by decide) t').symm; omega
   have d1 := of_decide_eq_false (test (k := 1) zd4 (by decide) t).symm
-  rcases fd with ⟨z, -⟩ | ⟨-, x0, pl, held, am, cm, next, b0, b1, b2, pl32, sd, lies⟩
+  rcases fd with ⟨z, -⟩ | ⟨-, x0, held, am, ky, cm, next, b0, qy, b1, b2, sd, lies⟩
   · omega
   -- What left the first.
   have c8 : 8 ≤ c := by omega
@@ -496,7 +470,7 @@ theorem home_acts {M : Type} {Q : Asked} {N : Native M} {vault : Dg} (T : Tidy' 
       · exact fromLen (by omega) (l4 1 (by decide))
       · exact fromLen (by omega) l47) (rdk ((K3.mono (W' := [(heap, 32768)] ++ recW (A 2) (A 0)) fun w hw => List.mem_append_left _ hw).trans (K4.mono fun w hw => List.mem_append_right _ hw))) N4.notes
     (by rw [show table + 56 + 8 * 0 = table + 56 from rfl, N4.words (table + 56) (by simp [tableAt]), t3 (table + 56) (by simp [tableAt])]; exact W.walk.table 7 (by omega))
-    (fun _ => (b4 zBelow (by simp [counted_])).trans b0) (fun _ => (b4 (zBelow + 40) (by simp [counted_])).trans b2) (fun _ => (b4 (zBelow + 32) (by simp [counted_])).trans b1) (Runs.one e5)
+    (fun _ => (b4 (zBelow + 40) (by simp [counted_])).trans b2) (fun _ => (b4 (zBelow + 32) (by simp [counted_, belowAt_])).trans b1) (Runs.one e5)
   have after5 := port_after T Y F W c8 K4.flat R4 hw q7 (fun i hi => by
       simp only [List.mem_cons, List.not_mem_nil, or_false] at hi
       rcases hi with rfl | rfl | rfl
@@ -507,6 +481,17 @@ theorem home_acts {M : Type} {Q : Asked} {N : Native M} {vault : Dg} (T : Tidy' 
     ((b4 (zBelow + 40) (by simp [counted_])).trans b2) (Runs.one e5)
   have K5 : Keeps (recW (A 7) (A 0)) m4 m5 := K5
   obtain ⟨⟨der, own⟩, le0, paid⟩ := port5 rfl
+  have b0' : dgOf m4 (.ofNat zBelow) = Book.dgOf (slotOf ky) := by
+    rw [dgOf_slotOf, ← b0]
+    have F2 := N2.keeps.flat
+    have R2 := R.keeps N2.keeps
+    refine Life.dg4_congr fun j hj => ?_
+    have cz : zBelow = 12884904792 := rfl
+    obtain ⟨y, hy⟩ := R2.word F2 (p := zBelow + 8 * j) (by omega) (by omega)
+    have hy4 : wd m4 (zBelow + 8 * j) = some y := by
+      rw [← hy]; refine b4 _ ?_
+      rcases (by omega : j = 0 ∨ j = 1 ∨ j = 2 ∨ j = 3) with rfl | rfl | rfl | rfl <;> simp [counted_, belowAt_]
+    rw [ofNat_add, wAt_load K4.flat hy4, wAt_load F2 hy]
   have cw : wPaid = 96 := rfl
   have cg : wLegs = 104 := rfl
   have cs : wStands = 112 := rfl
@@ -515,33 +500,35 @@ theorem home_acts {M : Type} {Q : Asked} {N : Native M} {vault : Dg} (T : Tidy' 
       rw [Gf (by omega) (by omega) (by omega) (by omega)]⟩
   have dg4_ : ∀ {p : Nat}, input ≤ p → p < 2 ^ 40 → (p + 32 ≤ A 2 + 40 ∨ A 2 + 10328 ≤ p) → (p + 32 ≤ A 0 + 72 ∨ A 0 + 80 ≤ p) → dgOf m4 (.ofNat p) = dgOf g (.ofNat p) := fun h1 h2 h3 h4 => by
     rw [K4.dg (by rw [lit_toNat (by omega)]; exact off_three h1 h3 h4) (by rw [lit_toNat (by omega)]; omega), dg3 h1 (by omega)]
-  rw [dg4_ (by omega) (by omega) (by omega) (by omega), dg4_ (by omega) (by omega) (by omega) (by omega), dg4_ (by omega) (by omega) (by omega) (by omega), ← UInt64.ofNat_toNat (x := pl)] at der
-  have keyed : KeyAt Q P.v.root pl.toNat := by rw [← er]; exact Lies.keyed (lies [(pl.toNat, next)] (by simp [stand]))
-  obtain ⟨g1, g2⟩ := fit.went c8 _ pl32 der
+  rw [dg4_ (p := D + l) (by omega) (by omega) (by omega) (by omega), dg4_ (p := A 1 + aKey) (by omega) (by omega) (by omega) (by omega), b0', dg4_ (p := A 7 + aKey) (by omega) (by omega) (by omega) (by omega)] at der
+  have keyed : KeyAt Q P.v.root (slotOf ky) := by rw [← er]; exact Lies.keyed (lies [(slotOf ky, next)] (by simp [stand]))
+  have pl32 := slotOf_lt ky
+  have qy' : Q Dg.zero (Book.dgOf (slotOf ky)) := by rw [dgOf_slotOf]; exact qy
+  obtain ⟨g1, g2⟩ := fit.went c8 _ pl32 qy' der
   have g2 := fun z => g2 z keyed
   have own := own.imp own4.1.1 own4.2.1
   -- Its state is where it stands, and what comes out of it is within what is held for it.
-  have st : stand P.v.went pl.toNat cm = next := by
+  have st : stand P.v.went (slotOf ky) cm = next := by
     rcases sd with ⟨rfl, z⟩ | ⟨e, o, y, y1, y2⟩
     · rcases own with o | o
       · exact ((g1 o).legs _ (z o)).1 rfl _
       · exact (g2 o).2 _
     · rw [((g1 o).legs _ y1).2 y2, e]
-  have fit7 : out P.v.escaped pl.toNat + am.toNat ≤ held.toNat := by
+  have fit7 : out P.v.escaped (slotOf ky) + am.toNat ≤ held.toNat := by
     rcases paid with z | ⟨y, y1, y2⟩
     · rw [(g2 (own4.2.1 z)).1, Nat.zero_add]; exact UInt64.le_iff_toNat_le.1 le0
     · rcases own with o | o
       · rw [Gf (by omega) (by omega) (by omega) (by omega)] at y1
         rw [← (g1 o).paid y y1]; exact y2
       · rw [(g2 o).1, Nat.zero_add]; exact UInt64.le_iff_toNat_le.1 le0
-  have fits : ∀ d ∈ [(slotOf (homeKey g A), x0.toNat, x0.toNat), (pl.toNat, am.toNat, held.toNat)], out P.v.escaped d.1 + d.2.1 ≤ d.2.2 := fun d hd => by
+  have fits : ∀ d ∈ [(slotOf (homeKey g A), x0.toNat, x0.toNat), ((slotOf ky), am.toNat, held.toNat)], out P.v.escaped d.1 + d.2.1 ≤ d.2.2 := fun d hd => by
     simp only [List.mem_cons, List.not_mem_nil, or_false] at hd
     rcases hd with rfl | rfl
     · simp only [o0]; omega
     · exact fit7
-  have far : slotOf (homeKey g A) ≠ pl.toNat := fun e => plain (e ▸ keyed)
-  have went5 : ∀ sh n, WentIs (homePort P [(slotOf (homeKey g A), x0.toNat), (pl.toNat, am.toNat)] sh n) m5 (A 7) pl.toNat := fun sh n => by
-    have o7 : out ((slotOf (homeKey g A), x0.toNat) :: (pl.toNat, am.toNat) :: P.v.escaped) pl.toNat = am.toNat + out P.v.escaped pl.toNat := by simp [out, far]
+  have far : slotOf (homeKey g A) ≠ (slotOf ky) := fun e => plain (e ▸ keyed)
+  have went5 : ∀ sh n, WentIs (homePort P [(slotOf (homeKey g A), x0.toNat), ((slotOf ky), am.toNat)] sh n) m5 (A 7) (slotOf ky) := fun sh n => by
+    have o7 : out ((slotOf (homeKey g A), x0.toNat) :: ((slotOf ky), am.toNat) :: P.v.escaped) (slotOf ky) = am.toNat + out P.v.escaped (slotOf ky) := by simp [out, far]
     have small := held.toNat_lt
     have ca : wShown = 144 := rfl
     rcases after5 with ⟨o, ⟨y, y1, y2⟩, k⟩ | ⟨z, y1, y2⟩
@@ -563,10 +550,9 @@ theorem home_acts {M : Type} {Q : Asked} {N : Native M} {vault : Dg} (T : Tidy' 
         rw [z.1]; rfl
       · rw [y2] at hv; cases hv
         exact ⟨fun _ => z.2, fun nz => absurd rfl nz⟩
-  have bits5 : ∀ j, j < 2048 → bitOf m5 (A 2 + (aData + 8)) j = bitOf m4 (A 2 + (aData + 8)) j := fun j hj => bit_off K5 (by omega) (off_three (by omega) (by omega) (by omega))
-  have kinds2 : ∀ e ∈ [(slotOf (homeKey g A), x0.toNat, x0.toNat), (pl.toNat, am.toNat, held.toNat)], e.1 = slotOf (homeKey g A) ∨ e.1 = pl.toNat := fun e he => by
+  have kinds2 : ∀ e ∈ [(slotOf (homeKey g A), x0.toNat, x0.toNat), ((slotOf ky), am.toNat, held.toNat)], e.1 = slotOf (homeKey g A) ∨ e.1 = (slotOf ky) := fun e he => by
     simp only [List.mem_cons, List.not_mem_nil, or_false] at he; rcases he with rfl | rfl; exact .inl rfl; exact .inr rfl
-  have kinds3 : ∀ e ∈ [(slotOf (homeKey g A), x0.toNat, x0.toNat), (pl.toNat, am.toNat, held.toNat)], e.1 = slotOf (homeKey g A) ∨ KeyAt Q P.v.root e.1 := fun e he => (kinds2 e he).imp id fun h => by rw [h]; exact keyed
+  have kinds3 : ∀ e ∈ [(slotOf (homeKey g A), x0.toNat, x0.toNat), ((slotOf ky), am.toNat, held.toNat)], e.1 = slotOf (homeKey g A) ∨ KeyAt Q P.v.root e.1 := fun e he => (kinds2 e he).imp id fun h => by rw [h]; exact keyed
   have hV5 : Held P rent m5 (A 1) := hV4.kept K5 K4.flat (by omega) fun w hw' => by
     simp only [recW, List.mem_cons, List.not_mem_nil, or_false] at hw'
     rcases hw' with rfl | rfl | rfl <;> simp only <;> omega
@@ -579,8 +565,8 @@ theorem home_acts {M : Type} {Q : Asked} {N : Native M} {vault : Dg} (T : Tidy' 
   have R5 := R4.keeps K5
   rcases unless_ok e6 with ⟨t', e⟩ | ⟨t', e6⟩
   · have d1' : dp = 1 := by have := of_decide_eq_true (test (k := 2) zd5 (by decide) t').symm; omega
-    exact last (by rw [e]; exact K5.flat) (by rw [e]; exact R5) (by rw [e]; exact N5.notes) (by rw [e]; exact hV5) (by rw [e]; exact zl5) (by rw [e]; exact l5) (by rw [e]; exact t4.trans N5.tag) (lies _ st) fits (by rw [d1', e]; exact Runs.one e5) (by rw [e]; exact bits5) kinds3
-      (.inr ⟨by omega, _, pl32, keyed, der, by rw [e]; exact went5, kinds2⟩)
+    exact last (by rw [e]; exact K5.flat) (by rw [e]; exact R5) (by rw [e]; exact N5.notes) (by rw [e]; exact hV5) (by rw [e]; exact zl5) (by rw [e]; exact l5) (by rw [e]; exact t4.trans N5.tag) (lies _ st) fits (by rw [d1', e]; exact Runs.one e5) kinds3
+      (.inr ⟨by omega, _, pl32, qy', keyed, der, by rw [e]; exact went5, kinds2⟩)
   -- What left the second is counted by its name, which is no account of the vault's ledger.
   have d2' := of_decide_eq_false (test (k := 2) zd5 (by decide) t').symm
   have c9 : 9 ≤ c := by omega
@@ -595,17 +581,17 @@ theorem home_acts {M : Type} {Q : Asked} {N : Native M} {vault : Dg} (T : Tidy' 
   have l58 : wd m5 (A 8 + aLen) = wd g (A 8 + aLen) := by
     rw [len_step (a := 7) K5 K4.flat (by omega) p87, len_step (a := 2) K4 K3.flat (by omega) p82, w3 (by omega) (by omega)]
   have G5 : ∀ p, input ≤ p → p + 8 ≤ D + l + 32 → ∃ x, wd m5 p = some x := fun p h1 h2 => (((G.keeps K3).keeps K4).keeps K5).load K5.flat (w := .b8) h1 (by simp only [size]; omega)
-  obtain ⟨K6, N6, -⟩ := port_ok (pl := 0) (am := 0) (held := 0) T Y F W (.inr rfl) (by omega) K5.flat R5 hw q8 (fun i hi => by
+  obtain ⟨K6, N6, -⟩ := port_ok (am := 0) (held := 0) T Y F W (.inr rfl) (by omega) K5.flat R5 hw q8 (fun i hi => by
       simp only [List.mem_cons, List.not_mem_nil, or_false] at hi
       rcases hi with rfl | rfl | rfl
       · exact fromLen (by omega) (l5 0 (by decide))
       · exact fromLen (by omega) (l5 1 (by decide))
       · exact fromLen (by omega) l58) G5 N5.notes
     (by rw [show table + 56 + 8 * 1 = table + 64 from rfl, N5.words (table + 64) (by simp), N4.words (table + 64) (by simp [tableAt]), t3 (table + 64) (by simp [tableAt])]; exact W.walk.table 8 (by omega))
-    (fun h => by cases h) (fun h => by cases h) (fun h => by cases h) (Runs.one e6)
+    (fun h => by cases h) (fun h => by cases h) (Runs.one e6)
   have K6 : Keeps (recW (A 8) (A 0)) m5 m6 := K6
   refine last K6.flat (R5.keeps K6) N6.notes (hV5.kept K6 K5.flat (by omega) fun w hw' => ?_) ((N6.words zLamports (by simp [counted_])).trans zl5) (fun i hi => ?_) ((t4.trans N5.tag).trans N6.tag) (lies _ st) fits (by rw [show dp = 2 by omega]; exact Runs.join (a := [port 0]) (b := [port 1]) (Runs.one e5) (Runs.one e6))
-    (fun j hj => (bit_off K6 (by omega) (off_three (by omega) (by omega) (by omega))).trans (bits5 j hj)) kinds3 (.inr ⟨by omega, _, pl32, keyed, der, fun sh n => ?_, kinds2⟩)
+    kinds3 (.inr ⟨by omega, _, pl32, qy', keyed, der, fun sh n => ?_, kinds2⟩)
   · simp only [recW, List.mem_cons, List.not_mem_nil, or_false] at hw'
     rcases hw' with rfl | rfl | rfl <;> simp only <;> omega
   · have := (four i hi).1

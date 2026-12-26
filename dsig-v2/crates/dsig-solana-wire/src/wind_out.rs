@@ -3,7 +3,7 @@
 //!
 //! The vault has the root of the state (Lean `rootOf`). Whoever has the ledger opens it down to one record
 //! ([`Escape::read`]), and the record says how many lamports there are and whose. Nobody's word is taken for
-//! either, and a place of the tree is paid once (Lean `PanZk.Zkvm.SolanaSquared.Book.WindOut`).
+//! either, and an address is paid once (Lean `PanZk.Zkvm.SolanaSquared.Book.WindOut`).
 //!
 //! **To whom.** The lamports of a Solana account go to its address, which is an address here too. An account of a
 //! key has only a key: its holder signs where they go ([`consent`]), with the last of its one-time keys or with
@@ -37,11 +37,12 @@ pub mod rights;
 
 use crate::claim_run::{Key, Reader, Refused, bytes, canon, canon_digest, cell, dg, program_vk, proves, signer_vk, vault_vk};
 use crate::crossing::name_below;
-use crate::ledger_run::{DEPTH, Dg, EMPTY_DATA, LIMIT, ZERO, chain_from, compress, home_of, wide};
+use crate::ledger_run::{Dg, EMPTY_DATA, LIMIT, ZERO, chain_from, compress, home_of, wide};
+use crate::places::{LEVELS, TREES, element, found, place};
 use crate::vault_floor::{Circuit, satisfied};
 
-/// The record opened, 1 + 96 + 192 + 1,024 bytes of [`Escape::read`]'s data.
-pub const DATA: usize = 1 + 96 + 6 * 32 + 32 * DEPTH;
+/// The record opened, 1 + 96 + 192 + 8 + 1,024 bytes of [`Escape::read`]'s data, where the key shares no digit of its place; 1,024 more for each it does.
+pub const DATA: usize = 1 + 96 + 6 * 32 + 8 + 32 * LEVELS;
 
 /// An account of the state, and how its lamports are asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,8 +55,6 @@ pub struct Escape {
     /// The commitment to its state.
     pub commitment: Dg,
     pub lamports: u64,
-    /// Its place in the tree.
-    pub place: u32,
     pub nonce: u64,
     /// The settled ledger's slot.
     pub slot: u64,
@@ -142,17 +141,17 @@ impl Asked<'_> {
     }
 }
 
-/// The root over the siblings read next of the leaf `v` at `place`.
-fn climb(place: u64, mut v: Dg, r: &mut Reader<'_>) -> Result<Dg, Refused> {
-    for l in 0..DEPTH {
-        let s = r.dg()?;
-        v = if place >> l & 1 == 1 { compress(&s, &v) } else { compress(&v, &s) };
+/// The root of the map that has the record `v` at `key` (Lean `FoundIn`). Data: in how many trees the key is (eight bytes), then the siblings in each from the leaf up, the last tree's first.
+pub(crate) fn under(key: &Dg, v: Dg, r: &mut Reader<'_>) -> Result<Dg, Refused> {
+    let trees = r.u64()?;
+    if !(1..=TREES as u64).contains(&trees) {
+        return Err(Refused::Account);
     }
-    Ok(v)
+    found(&place(key), v, trees as usize, || r.dg())
 }
 
 /// The six blocks of an account of the state `state` of a vault that took in `inbox` entries (Lean `Opens`, `read_true`). Data: the roots of the
-/// done transactions and of the registry, the ledger's vault, fees, slot and bond pool, the record, the siblings of its place from the leaf up.
+/// done transactions and of the registry, the ledger's vault, fees, slot and bond pool, the record, and what [`under`] reads.
 pub fn account(state: &[u8], inbox: u64, r: &mut Reader<'_>) -> Result<[Dg; 6], Refused> {
     account_at(state, inbox, r).map(|(rec, _)| rec)
 }
@@ -163,7 +162,7 @@ fn account_at(state: &[u8], inbox: u64, r: &mut Reader<'_>) -> Result<([Dg; 6], 
     let (vault, fees, slot, bond) = (r.u64()?, r.u64()?, r.u64()?, r.u64()?);
     let blocks = r.take(6 * 32)?;
     let rec: [Dg; 6] = core::array::from_fn(|i| dg(&blocks[32 * i..]));
-    let v = climb(rec[0][0] as u32 as u64, chain_from(ZERO, &rec), r)?;
+    let v = under(&rec[0], chain_from(ZERO, &rec), r)?;
     let a = chain_from(ZERO, &[v, done, [fees, inbox, 0, 0]]);
     if wide(&chain_from(ZERO, &[a, reg, [vault, slot, bond, 0]]))[..] != *state {
         return Err(Refused::Account);
@@ -172,8 +171,8 @@ fn account_at(state: &[u8], inbox: u64, r: &mut Reader<'_>) -> Result<([Dg; 6], 
 }
 
 /// The salt of the message of a transaction the ledger has done (Lean `DoneUnder`, `ran_true`). Data: the roots of the accounts and of the registry, the
-/// ledger's vault, fees, slot and bond pool; the salt, the digest of what the transaction owed, how many accounts it touched (one byte), each; the siblings of
-/// its place among those done.
+/// ledger's vault, fees, slot and bond pool; the salt, the digest of what the transaction owed, how many accounts it touched (one byte), each; and what [`under`] reads
+/// among those done.
 pub fn ran(state: &[u8], inbox: u64, r: &mut Reader<'_>) -> Result<Dg, Refused> {
     let (acc, reg) = (r.dg()?, r.dg()?);
     let (vault, fees, slot, bond) = (r.u64()?, r.u64()?, r.u64()?, r.u64()?);
@@ -182,7 +181,7 @@ pub fn ran(state: &[u8], inbox: u64, r: &mut Reader<'_>) -> Result<Dg, Refused> 
     for _ in 0..r.u8()? {
         tx = compress(&tx, &r.dg()?);
     }
-    let done = climb(tx[0] as u32 as u64, tx, r)?;
+    let done = under(&tx, element(&tx), r)?;
     let a = chain_from(ZERO, &[acc, done, [fees, inbox, 0, 0]]);
     if wide(&chain_from(ZERO, &[a, reg, [vault, slot, bond, 0]]))[..] != *state {
         return Err(Refused::Account);
@@ -214,11 +213,6 @@ impl Instance {
             return Err(Refused::Account);
         }
         Ok(Instance { key, commitment, port: held(&pt) })
-    }
-
-    /// Its place in the ledger it is settled on.
-    pub fn place(&self) -> u32 {
-        self.key[0] as u32
     }
 
     /// Its name, settled on the ledger of the name `of` ([`name_below`]): what the holder of an account of it signs.
@@ -332,7 +326,6 @@ impl Escape {
 
     /// The account of the record, for a recipient known by `by`.
     fn of(by: u8, [key, x, m, _, commitment, pt]: [Dg; 6], slot: u64) -> Result<Self, Refused> {
-        let place = key[0] as u32;
         let (lamports, vk) = match (m[0], by) {
             (1..=3, SELF) => (m[1], ZERO),
             (5 | 6, ONE_TIME | SIGNER | TREASURY | PROVED) | (5, OWNER) | (6, RUNS) => (held(&pt), x),
@@ -341,7 +334,7 @@ impl Escape {
         if lamports == 0 || lamports >= LIMIT {
             return Err(Refused::Amount);
         }
-        Ok(Escape { by, key, vk, commitment, lamports, place, nonce: m[1], slot })
+        Ok(Escape { by, key, vk, commitment, lamports, nonce: m[1], slot })
     }
 
     /// What an Ed25519 key signs to have `to` paid out of the account, of which `paid` left before (Lean `Takes`). Data: nothing for a
@@ -446,13 +439,11 @@ mod tests {
     /// The data that opens a state of one record at its place, with siblings of zero, and the state.
     fn state(by: u8, rec: [Dg; 6]) -> (Vec<u8>, [u8; 50]) {
         let mut v = chain_from(ZERO, &rec);
-        for l in 0..DEPTH {
-            v = if rec[0][0] >> l & 1 == 1 { compress(&ZERO, &v) } else { compress(&v, &ZERO) };
-        }
+        v = crate::places::climb::<()>(crate::places::digit(&place(&rec[0]), 0), v, |_| Ok(ZERO)).unwrap();
         let a = chain_from(ZERO, &[v, [7; 4], [2, 3, 0, 0]]);
         let root = chain_from(ZERO, &[a, [8; 4], [1, 4, 5, 0]]);
-        let words = [&[[7; 4], [8; 4], [1, 2, 4, 5]][..], &rec, &[ZERO; DEPTH]].concat();
-        ([by].into_iter().chain(words.as_flattened().iter().flat_map(|w| w.to_le_bytes())).collect(), wide(&root))
+        let words = [[&[[7; 4], [8; 4], [1, 2, 4, 5]][..], &rec].concat().as_flattened(), &[1], [ZERO; LEVELS].as_flattened()].concat();
+        ([by].into_iter().chain(words.iter().flat_map(|w| w.to_le_bytes())).collect(), wide(&root))
     }
 
     /// Each kind of account by each kind of consent. The owner of a program with a floor cannot take what the program keeps.
@@ -463,7 +454,7 @@ mod tests {
         let read = |by, rec| {
             let (d, s) = state(by, rec);
             assert_eq!(d.len(), DATA);
-            Escape::read(&s, 3, &mut Reader(&d)).map(|e| (e.lamports, e.place))
+            Escape::read(&s, 3, &mut Reader(&d)).map(|e| (e.lamports, e.key[0]))
         };
         for tag in 1..=3 {
             assert_eq!(read(SELF, sol(tag)), Ok((50, 9)));
@@ -495,7 +486,7 @@ mod tests {
         for (of, whole) in [(plain, OWNER), (floored, RUNS)] {
             for by in [ONE_TIME, SIGNER, TREASURY, whole] {
                 let e = read(by, waits(&of), &of.bytes()).unwrap();
-                assert_eq!(e, Escape { by, key: of.address(), vk: of.vk, commitment: of.commitment, lamports: 50, place: of.address()[0] as u32, nonce: 0, slot: 4 });
+                assert_eq!(e, Escape { by, key: of.address(), vk: of.vk, commitment: of.commitment, lamports: 50, nonce: 0, slot: 4 });
             }
             // An owner has not the whole of what a floor keeps; a book's legs are of an account that is there; and it is not paid at its address by this.
             for by in [SELF, PROVED, OWNER + RUNS - whole] {
@@ -533,7 +524,7 @@ mod tests {
         let record = |tag, port| [[5, 1, 1, 1], [2; 4], [tag, 0, 0, 0], ZERO, root(&settled), port];
         let (d, top) = state(0, record(6, [1, 100, 0, 0]));
         let inst = Instance::read(&top, 3, &mut Reader(&d[1..])).unwrap();
-        assert_eq!((inst, inst.place()), (Instance { key: [5, 1, 1, 1], commitment: root(&settled), port: 100 }, 5));
+        assert_eq!(inst, Instance { key: [5, 1, 1, 1], commitment: root(&settled), port: 100 });
         // A Solana account is no instance, and a port that is closed holds nothing.
         let (d, s) = state(0, record(1, [1, 100, 0, 0]));
         assert_eq!(Instance::read(&s, 3, &mut Reader(&d[1..])), Err(Refused::Account));
@@ -551,7 +542,7 @@ mod tests {
             there.account(&mut r)
         };
         let e = open(&Went::default(), 3, &below).unwrap();
-        assert_eq!((e.by, e.key, e.lamports, e.place), (SIGNER, [9, 1, 1, 1], 60, 9));
+        assert_eq!((e.by, e.key, e.lamports), (SIGNER, [9, 1, 1, 1], 60));
         // Another count of entries is another state, and a proof of the account itself would be of the ledger below.
         assert_eq!(open(&Went::default(), 2, &below), Err(Refused::Account));
         assert_eq!(open(&Went::default(), 3, &[&[PROVED][..], &below[1..]].concat()), Err(Refused::Rule));
@@ -578,7 +569,7 @@ mod tests {
     }
 
     fn account(by: u8, vk: Dg, state: u64) -> Escape {
-        Escape { by, key: [9, 1, 1, 1], vk, commitment: cell(state), lamports: 60, place: 9, nonce: 7, slot: 100 }
+        Escape { by, key: [9, 1, 1, 1], vk, commitment: cell(state), lamports: 60, nonce: 7, slot: 100 }
     }
 
     /// Lean `treasury`: an update of three lamports, `3 * 1 = w0`, `inp + w0 = out`, from the count that was settled and what was paid since.

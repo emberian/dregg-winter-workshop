@@ -19,7 +19,7 @@ open Trjitt Trjitt.Sbpf SolanaLift.Asm SolanaLift.Vault Kit PanZk.Zkvm.SolanaSqu
 set_option autoImplicit false
 
 section
-variable {S : Runtime} {Tx : Acc → Prop} {g0 g g' m : GuestMem} {c D l : Nat} {A L : Nat → Nat} {C len : Nat}
+variable {S : Runtime} {Tx : Acc → Prop} {Q : PanZk.Zkvm.SolanaSquared.Book.Asked} {g0 g g' m : GuestMem} {c D l : Nat} {A L : Nat → Nat} {C len : Nat}
 
 /-! ## The functions that they call -/
 
@@ -204,7 +204,7 @@ theorem other_same (B : Began g0 g c A L D l) {i j low : Nat} (hi : i < c) (hj :
 
 /-- Project the unchanged account to the footprint used by the vault. -/
 theorem other_left (B : Began g0 g c A L D l) (W : Whole g D l) {i j low : Nat} (hi : i < c) (hj : j < c) (hl : low ≤ 8) (ne : A i ≠ A j) (K : Keeps (wrote_ (A j) (L j) low) g g') (S : Runtime) (I V k : Dg) :
-    Did S Tx I V k ⟨g, A i⟩ ⟨g', A i⟩ := by
+    Did S Q Tx I V k ⟨g, A i⟩ ⟨g', A i⟩ := by
   obtain ⟨same, money⟩ := other_same B hi hj hl ne K
   obtain ⟨x, hx⟩ := W.there B hi (o := aLamports) (by decide)
   exact .left same fun _ => ⟨x, x, hx, money.trans hx, Nat.le_refl _⟩
@@ -246,7 +246,7 @@ theorem tag_is : tag = Settle.claimsTag := by decide +kernel
 
 /-- **A run that wrote behind the account's name.** -/
 theorem named_foot (by_ : ByClaims g) (B : Began g0 g c A L D l) (W : Whole g D l) {j : Nat} (hj : j < c) (own : (Acc.mk g (A j)).own (progOf g D l)) (tg : (Acc.mk g (A j)).w 0 = some Settle.claimsTag)
-    (K : Keeps (wrote_ (A j) (L j) 8) g g') : FootAny Tx g g' c A D l := fun S V i hi => by
+    (K : Keeps (wrote_ (A j) (L j) 8) g g') : FootAny Q Tx g g' c A D l := fun S V i hi => by
   by_cases e : A i = A j
   · rw [e]
     exact .claims by_ own (.inr tg) (.inr ⟨own_same B hj (Nat.le_refl _) K own, (word_same B hj hj K (o := aData + 0) (by omega) (Nat.le_refl _)).trans tg⟩)
@@ -277,7 +277,7 @@ def Retained (g g' : GuestMem) (c : Nat) (A : Nat → Nat) (I : Dg) : Prop :=
 /-- One that begins with `opened`, and after that writes where it may. -/
 theorem body_foot (by_ : ByClaims g) (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g c A L D l) (W : Whole g D l) {b : Stm} (hb : b.safe known headLen 8 fine = true) {n : Nat}
     (r : (Stm.seq opened b).eval S statements (n + 1) 1 g = .ok g') :
-    (TagSame g g' ∧ FootAny Tx g g' c A D l) ∧ Retained g g' c A (progOf g D l) := by
+    (TagSame g g' ∧ FootAny Q Tx g g' c A D l) ∧ Retained g g' c A (progOf g D l) := by
   obtain ⟨m, r1, r2⟩ := Res.bind_ok r
   have two : 2 ≤ c := at_least (N := 2) B (by decide) rfl r1
   have lt : ∀ i ∈ [0, 1], i < c := by intro i hi; simp only [List.mem_cons, List.not_mem_nil, or_false] at hi; omega
@@ -319,7 +319,7 @@ def Closed (g g' : GuestMem) (c : Nat) (A : Nat → Nat) (I : Dg) : Prop :=
   ExceptAt g g' c A [0, 1]
 
 theorem close_foot (by_ : ByClaims g) (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g c A L D l) (W : Whole g D l) {n : Nat} (r : close_.eval S statements (n + 1) 1 g = .ok g') :
-    (TagSame g g' ∧ FootAny Tx g g' c A D l) ∧ Closed g g' c A (progOf g D l) := by
+    (TagSame g g' ∧ FootAny Q Tx g g' c A D l) ∧ Closed g g' c A (progOf g D l) := by
   have two : 2 ≤ c := by obtain ⟨m, r1, -⟩ := Res.bind_ok r; exact at_least (N := 2) B (by decide) rfl r1
   have lt : ∀ i ∈ [0, 1], i < c := by intro i hi; simp only [List.mem_cons, List.not_mem_nil, or_false] at hi; omega
   obtain ⟨who, o, ε, q, says, eb, ex, e0, H, -, -⟩ := sweepsOf_ok T Y B (by decide) lt close_runs r
@@ -363,7 +363,7 @@ def Opened (g g' : GuestMem) (c : Nat) (A : Nat → Nat) (I : Dg) : Prop :=
 
 /-- **An account of the program whose data begins with zero gets the name of one of claims**, and every other is as it was. -/
 theorem open_foot (by_ : ByClaims g) (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g c A L D l) (W : Whole g D l) {n : Nat} (r : open_.eval S statements (n + 1) 1 g = .ok g') :
-    (TagSame g g' ∧ FootAny Tx g g' c A D l) ∧ Opened g g' c A (progOf g D l) := by
+    (TagSame g g' ∧ FootAny Q Tx g g' c A D l) ∧ Opened g g' c A (progOf g D l) := by
   obtain ⟨m2, r12, r3⟩ := Res.bind_ok r
   obtain ⟨m1, r1, r2⟩ := Res.bind_ok r12
   have three : 3 ≤ c := at_least (N := 3) B (by decide) rfl r1
@@ -428,7 +428,7 @@ def ClaimsEffect (op : Nat) (g g' : GuestMem) (c : Nat) (A : Nat → Nat) (I : D
 retain the claims record at slot 1. Addresses outside each footprint are unchanged. -/
 theorem handled_foot (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g c A L D l) (W : Whole g D l) {x : Nat × Stm} (hx : x ∈ handled) (at_x : wd g tagAt = some (.ofNat x.1)) {n : Nat}
     (r : x.2.eval S statements (n + 1) 1 g = .ok g') :
-    (TagSame g g' ∧ FootAny Tx g g' c A D l) ∧ ClaimsEffect x.1 g g' c A (progOf g D l) := by
+    (TagSame g g' ∧ FootAny Q Tx g g' c A D l) ∧ ClaimsEffect x.1 g g' c A (progOf g D l) := by
   have by_ : ByClaims g := ⟨x, hx, at_x⟩
   by_cases h1 : x.1 = 51
   · obtain rfl : x = (51, open_) := (by decide +kernel : ∀ y ∈ handled, y.1 = 51 → y = (51, open_)) x hx h1
@@ -478,7 +478,7 @@ def ProgramRecord (g g' : GuestMem) (c : Nat) (A : Nat → Nat) (I : Dg) : Prop 
 
 /-- CLAIMS_PROGRAM creates or retains the sealed program record. -/
 theorem program_foot (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g c A L D l) (W : Whole g D l) {n : Nat} (r : program.eval S statements (n + 1) 1 g = .ok g') :
-    (TagSame g g' ∧ FootAny Tx g g' c A D l) ∧ ProgramRecord g g' c A (progOf g D l) := by
+    (TagSame g g' ∧ FootAny Q Tx g g' c A D l) ∧ ProgramRecord g g' c A (progOf g D l) := by
   have lt : ∀ i ∈ [0, 2], i < c := by rw [count_is (N := 4) (by decide +kernel) B r]; decide
   obtain ⟨who, o, ε, q, says, eb, ex, e0, H, -, evs⟩ := sweepsOf_ok T Y B (by decide) lt program_runs r
   rw [Bool.and_eq_true] at says
@@ -504,7 +504,7 @@ theorem program_foot (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g c A L D l)
   refine ⟨⟨loose_tag H e0 loose', foot_any B W lt q H e0 eb ex loose' ?_⟩, record⟩
   intro j hj wj s S' V
   have p := placeIn (who := who) B e0 eb (lt j hj) hj wj
-  have name : AtName S' (progOf g D l) V (keyOf_ g A j) recordTag := .other record_name.1 record_name.2.1
+  have name : AtName S' Q (progOf g D l) V (keyOf_ g A j) recordTag := .other record_name.1 record_name.2.1
   simp only [recorded, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq] at s
   rcases s with ⟨m, t⟩ | ⟨a, k⟩
   · obtain ⟨no, own, -⟩ := strange_ok W B H p (mem_regionsOf.2 (.inr (.inr (.inl rfl)))) evs m

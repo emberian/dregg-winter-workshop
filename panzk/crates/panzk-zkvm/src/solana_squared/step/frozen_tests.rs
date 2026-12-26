@@ -204,6 +204,14 @@ fn a_receipt_of_a_frozen_cover_has_what_was_posted() {
     let at = |nonce, state| settled_at(home, key, cover.bearer_state(state).unwrap(), nonce, 0, 1, 5_000, vec![]);
     let (l, c) = at(1, 1);
     assert_eq!(paid(&l, &c, 1, Valuation::Cover(&cover)), Ok(5_000));
+    // A later registration shares the asset number and all but the
+    // last byte. It cannot take part in live issuance or stop an exit.
+    let mut b = Batch::new([1; 4], &l);
+    let mut like = c.vk();
+    like[3] ^= 1 << 56;
+    b.register(like).unwrap();
+    assert!(c.balance(b.ledger()).is_err());
+    assert_eq!(paid(b.ledger(), &c, 1, Valuation::Cover(&cover)), Ok(5_000));
     assert!(paid(&l, &c, 1, Valuation::Cover(&PolytopeEscrow { posted: 5_001, ..cover })).is_err());
     for (nonce, state) in [(0, 0), (2, 2), (1, 2)] {
         let (l, c) = at(nonce, state);

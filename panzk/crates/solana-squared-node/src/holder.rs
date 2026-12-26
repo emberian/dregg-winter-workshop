@@ -27,7 +27,7 @@ use crate::cli::fresh_secret;
 use crate::config::load_secret_32;
 use crate::wire::{MempoolAction, PaidNote, ShieldedRecordWire};
 
-/// How the ledger says that a key or its change has another's place: whoever signs has [`CHOICES`] keys to choose from.
+/// Keep the retry message recognized by existing wallets when a proposed change cannot be used.
 pub const TAKEN: &str = "another has the place of this key or of the change to it: sign the change to your next choice";
 
 /// In place of a nonce: the account was made in that network by whoever has the file.
@@ -171,7 +171,7 @@ impl Holder {
         })
     }
 
-    /// Send what `send` makes of a turn, by another choice of the next key where the ledger has no place for one.
+    /// Send what `send` makes of a turn, trying another key if the ledger refuses the proposed change.
     pub fn send<T>(&self, mut send: impl FnMut(u32) -> Result<T, String>) -> Result<T, String> {
         let mut last = Err(TAKEN.to_string());
         for choice in 0..CHOICES {
@@ -278,16 +278,17 @@ mod tests {
         l.get(&h.account).unwrap().as_vk().unwrap().nonce
     }
 
-    /// A holder whose nonce is at three quarters of its key's sends the change with what it signs, by another choice when the ledger has no place for the first; before that it signs as it did.
+    /// A holder whose nonce is at three quarters of its key's sends the change with what it signs, even if the registry holds a key with the same first word.
     #[test]
     fn a_holder_changes_keys_by_itself() {
         let inst = [7; 4];
         let h = Holder::new([9; 32], &inst);
         *match &h.signed { Signed::Here(l) => l, _ => unreachable!() }.lock().unwrap() = vec![766];
         assert_eq!(taken(&h, &at(&h, 767, &[]), 0, 1).unwrap().1.change, None);
-        // The first choice's place in the registry has another key.
+        // A shared first word no longer forces a second choice.
         let first = h.keys(at(&h, 768, &[]).get(&h.account).unwrap().as_vk().unwrap()).unwrap().next(768, 0).unwrap().vk();
-        let ledger = at(&h, 768, &[[first[0], 1, 1, 1]]);
+        let neighbour = [first[0], first[1], first[2], first[3] ^ 1];
+        let ledger = at(&h, 768, &[neighbour]);
         let mut tried = vec![];
         let (after, turn) = h
             .send(|choice| {
@@ -295,7 +296,11 @@ mod tests {
                 taken(&h, &ledger, choice, 2)
             })
             .unwrap();
-        assert_eq!(tried, vec![0, 1]);
+        assert_eq!(tried, vec![0]);
+        assert_eq!(turn.vk(), first);
+        assert!(after.is_registered(&first) && after.is_registered(&neighbour));
+        // The retry protocol still handles an explicit refusal.
+        assert_eq!(h.send(|choice| if choice == 0 { Err(TAKEN.into()) } else { Ok(choice) }).unwrap(), 1);
         assert!((1_024..1_024 + 257).contains(&turn.nonce) && nonce(&after, &h) == turn.nonce + 1);
         // Whoever has the file and the record has the keys, whichever choice it was.
         assert_eq!(h.keys(after.get(&h.account).unwrap().as_vk().unwrap()).unwrap().vk(), turn.vk());

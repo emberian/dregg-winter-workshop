@@ -127,7 +127,7 @@ theorem step_regions (hs : IsComp H Q sponge) : ∀ src ∈ stepSrcs, RegionSati
   simp only [Bool.and_eq_true, decide_eq_true_eq] at c
   exact region_lifts c.1 c.2 (solanaSquaredStepBook_regions hs src (List.mem_cons_of_mem _ m))
 
-/-- The step book's entry, at region `20`. -/
+/-- The step book's entry, at region `22`. -/
 theorem open_region (hs : IsComp H Q sponge) : RegionSatisfiesContract closedStepBook sponge (closedContracts H Q P) openSrc := by
   intro mem a0 a1 fuel cs rs hcs st log
   have h := entry_region hs mem a0 a1 fuel cs rs hcs st fun qr m =>

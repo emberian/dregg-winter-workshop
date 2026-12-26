@@ -489,7 +489,7 @@ theorem tooth_a_reader_without_the_kind : ((enc 1#400 (.svm 7 none 0#400))[5]?.m
 
 /-- The transaction `tx` is among those done of the ledger with the root `root`. -/
 def DoneUnder (H : Comp) (Q : Asked) (root tx : Dg) : Prop :=
-  ∃ acc done reg x y : Dg, (∃ sibs : List Dg, sibs.length = depth ∧ Path H Q sibs (slotOf tx) tx done) ∧
+  ∃ acc done reg x y : Dg, IsIn H Q tx Dg.zero done ∧
     ChainIn H Q Dg.zero [acc, done, x] ∧ ChainIn H Q Dg.zero [chain H [acc, done, x], reg, y] ∧ root = chain H [chain H [acc, done, x], reg, y]
 
 /-- **The outcome of a call can be read**: a transaction of the message with the salt `m`, shown under the settled root, was done. With
@@ -498,14 +498,14 @@ theorem ran_true {root m pay tx : Dg} {ks : List Dg} {s : L2State} (g : Good s) 
     (is : tx = chain H (H m pay :: ks)) (hq : ChainIn H Q Dg.zero (H m pay :: ks)) (h : DoneUnder H Q root tx) : Broken H Q ∨ wide tx ∈ s.done := by
   by_cases nb : Broken H Q
   · exact .inl nb
-  obtain ⟨acc, done, reg, x, y, ⟨sibs, hl, p⟩, h₁, h₂, er⟩ := h
-  have e' : chain H [chain H [acc, done, x], reg, y] = chain H [nar (header (commit H) s).accountTreeRoot, treeRoot H depth (setLeaf s.registry),
+  obtain ⟨acc, done, reg, x, y, is_, h₁, h₂, er⟩ := h
+  have e' : chain H [chain H [acc, done, x], reg, y] = chain H [nar (header (commit H) s).accountTreeRoot, mapRoot H (setLeaf H s.registry),
       ⟨vaultW s.vault, w64 s.slot, w64 s.bondPool, 0#64⟩] := by
     rw [← er, e]; simp only [rootOf, headerRoot, header, commit, nar_wide]
   have t := (List.cons.inj (chain_eq nb h₂ ri.2 e')).1
   simp only [header, commit, nar_wide] at t
   have a := (List.cons.inj (List.cons.inj (chain_eq nb h₁ ri.1 t)).2).1
-  exact .inr (set_mem nb (fun y m => (g.done.all y m).1) w.done a (by rw [is]; exact chain_ne_zero nb hq (by simp)) ⟨sibs, hl, p, p⟩)
+  exact .inr (is_.key_mem nb g.done w.done (by rw [is]; exact chain_ne_zero nb hq (by simp)) a)
 
 /-! ## The instance below -/
 

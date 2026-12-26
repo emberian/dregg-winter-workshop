@@ -23,7 +23,7 @@ use panzk_zkvm::solana_squared::certified::{Certified, Named, Signature, Weights
 use panzk_zkvm::solana_squared::evidence::{Proof, StepChain, VkDesc, World};
 use panzk_zkvm::solana_squared::step::claims::{ClaimBundle, discharge, vk_of};
 use panzk_zkvm::solana_squared::step::settle::header_of;
-use panzk_zkvm::solana_squared::step::{Auth, Batch, Ledger, Moves, Root, StepLeg, Transaction, asset_of, mint_entry, tx_of, wide};
+use panzk_zkvm::solana_squared::step::{Auth, Batch, Ledger, Moves, Root, StepLeg, Transaction, asset_of, tx_of, wide};
 use panzk_zkvm::solana_squared::{Account, Digest, NATIVE, VkAccount, net, solana_key};
 use serde_json::{Value, json};
 
@@ -95,7 +95,7 @@ impl Net {
         let has = |who: usize| if who == i { vec![(NATIVE, 0), (asset(i), i128::from(supply))] } else { vec![] };
         let of = mint([101, 102][i]);
         let accounts = vec![(at(0), holder(0, has(0))), (at(1), holder(1, has(1))), (of, Account::Mint { lamports: 0, asset: asset(i), supply, data: wide(&PLAIN) })];
-        let ledger = Ledger::genesis(accounts, &[mint_entry(&of)]).map_err(why)?;
+        let ledger = Ledger::genesis_with(accounts, &[], &[of]).map_err(why)?;
         let stakers = (0..4).map(|s| key(seed, &[b's', n], s)).collect();
         let mut net = Net { chain, vault, stakers, ledger, book: Book::default(), genesis: Final::genesis(vault, vault), line: vec![], states: vec![], salt: 0 };
         net.batch(true, |_, b| {

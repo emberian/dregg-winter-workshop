@@ -7,8 +7,7 @@
 //! transaction is done twice, and a leg or a change of key is signed by the account's own one-time key (`SigOk`). A proof of
 //! the book and a run here from one root over one tape end in one root.
 //!
-//! A deposit is never in the way: it goes to a key's account ([`DEPOSIT`]), to a Solana account or a new one
-//! ([`CREDIT`]), or, where another address has its place, back to whom it names as an exit ([`REFUND`]). An entry that is a call may go back too
+//! A deposit always has a place: it goes to a key's account ([`DEPOSIT`]), or to a Solana account or a new one ([`CREDIT`]). An entry that is a call may go back
 //! ([`BOUNCE`]); running its message is a claim. So is that it does not run, which nothing here establishes: a vault settled by runs gives every call back on its
 //! quorum's word that it had to, and a vault of entries alone settles on proofs. One that is an account is put at its address with its data ([`ARRIVE`]), or goes back the same way.
 //!
@@ -23,13 +22,14 @@ use dsig_field::keccak::keccak_p12;
 
 use crate::bridge_vault::{Digest50, EXIT_DEPTH, MAX_EXITS, deposit_link, exit_leaf, exit_node};
 use crate::keccak::{Digest, Keccak256Oracle};
+use crate::places::{EMPTY, TREES, digit, element, lone, place};
 
 /// Lean `Dg`: four words.
 pub type Dg = [u64; 4];
 
 pub const ZERO: Dg = [0; 4];
-/// Levels of the ledger's trees (Lean `depth`), and of the tree of one-time keys (`keyDepth`).
-pub const DEPTH: usize = 32;
+/// Levels of a tree of the ledger's maps, and of the tree of one-time keys (Lean `keyDepth`).
+pub const DEPTH: usize = crate::places::LEVELS;
 pub const KEY_DEPTH: usize = 10;
 /// How many one-time keys a key has (Lean `generation`). An account's nonce says which one signs, by its remainder, and by its quotient of which generation the key is.
 pub const GENERATION: u64 = 1 << KEY_DEPTH;
@@ -55,11 +55,10 @@ pub const EXIT: u8 = 9;
 pub const END: u8 = 10;
 pub const UPGRADE: u8 = 11;
 pub const CREDIT: u8 = 12;
-pub const REFUND: u8 = 13;
+pub const ARRIVE: u8 = 13;
 pub const CREATE: u8 = 14;
 pub const REGISTER: u8 = 15;
 pub const BOUNCE: u8 = 17;
-pub const ARRIVE: u8 = 18;
 /// Values of the signature under way: how many, then one of a chain each.
 pub const SHOWN: u8 = 32;
 /// The siblings of its one-time key.
@@ -278,6 +277,12 @@ fn small(x: u64) -> bool {
 struct Reader<'a>(&'a [u8]);
 
 impl Reader<'_> {
+    fn byte(&mut self) -> Result<u8, Refused> {
+        let (b, rest) = self.0.split_first().ok_or(Refused::Shape)?;
+        self.0 = rest;
+        Ok(*b)
+    }
+
     fn word(&mut self) -> Result<u64, Refused> {
         let (w, rest) = self.0.split_first_chunk().ok_or(Refused::Shape)?;
         self.0 = rest;
@@ -296,32 +301,65 @@ pub fn home_of(vk: &Dg, floor: Option<&Dg>, commitment: &Dg, number: u64) -> Dg 
     chain_from(ZERO, &[*vk, floor.copied().unwrap_or(ZERO), *commitment, [tag, number, 0, 0]])
 }
 
-/// Lean `Put`: under the siblings read next, leaf `v` at the place of `key` gives the root `*r`, and with `w`
-/// there the root is the new `*r`.
-fn put(b: &mut Reader<'_>, levels: usize, place: u64, mut v: Dg, mut w: Dg, r: &mut Dg) -> Result<(), Refused> {
-    for l in 0..levels {
-        let s = b.dg()?;
-        (v, w) = if place >> l & 1 == 1 { (compress(&s, &v), compress(&s, &w)) } else { (compress(&v, &s), compress(&w, &s)) };
-    }
-    if v != *r {
+/// Which siblings of a leaf are read: the others are an empty tree's.
+fn some(b: &mut Reader<'_>) -> Result<u32, Refused> {
+    let (n, rest) = b.0.split_first_chunk().ok_or(Refused::Shape)?;
+    b.0 = rest;
+    Ok(u32::from_le_bytes(*n))
+}
+
+/// Lean `Put`: by what is read next, the map with the root `*r` has `v` at `key`, zero where nothing is, and with `w` there the root is the new `*r`. Data: how many trees are over the key; the first of
+/// them that it shares with one other key, whose record then is where `v` would be (zero where there is none), and that record, by how many blocks; then of each tree, the last first, which siblings are not an empty tree's, a bit each from the leaf up, and those.
+fn put(b: &mut Reader<'_>, key: &Dg, v: Dg, w: Dg, r: &mut Dg) -> Result<(), Refused> {
+    let (at, trees, from) = (place(key), b.byte()? as usize, b.byte()? as usize);
+    if trees == 0 || trees > TREES || from >= trees || (from > 0 && v != ZERO) {
         return Err(Refused::Opening);
     }
-    *r = w;
-    Ok(())
-}
-
-/// `x` is at its place in the tree of the root `r`, under the siblings read next (Lean `memberM`).
-fn member(b: &mut Reader<'_>, x: &Dg, r: &Dg) -> Result<(), Refused> {
-    let (mut v, at) = (*x, place(x));
-    for l in 0..DEPTH {
-        let s = b.dg()?;
-        v = if at >> l & 1 == 1 { compress(&s, &v) } else { compress(&v, &s) };
+    let mut other = (ZERO, ZERO);
+    if from > 0 {
+        let n = b.byte()?;
+        if !matches!(n, 2 | 6) {
+            return Err(Refused::Opening);
+        }
+        let first = compress(&ZERO, &b.dg()?);
+        other = (first, first);
+        for _ in 1..n {
+            other.1 = compress(&other.1, &b.dg()?);
+        }
     }
-    if v == *r { Ok(()) } else { Err(Refused::Opening) }
+    let (mut u, mut n) = (v, w);
+    for q in (0..trees).rev() {
+        let i = digit(&at, q);
+        let some = some(b)?;
+        let mut pair = (u, n);
+        for l in 0..DEPTH {
+            let s = if some >> l & 1 == 1 { b.dg()? } else { EMPTY[l] };
+            pair = if i >> l & 1 == 1 { (compress(&s, &pair.0), compress(&s, &pair.1)) } else { (compress(&pair.0, &s), compress(&pair.1, &s)) };
+        }
+        if q == 0 {
+            if pair.0 != *r {
+                return Err(Refused::Opening);
+            }
+            *r = pair.1;
+            return Ok(());
+        }
+        u = if from > 0 && q >= from {
+            if pair.0 != lone(digit(&other.0, q), other.1) {
+                return Err(Refused::Opening);
+            }
+            other.1
+        } else {
+            compress(&ZERO, &pair.0)
+        };
+        n = compress(&ZERO, &pair.1);
+    }
+    Err(Refused::Opening)
 }
 
-fn place(k: &Dg) -> u64 {
-    k[0] & 0xFFFF_FFFF
+/// The set with the root `r` has `x` (Lean `IsIn`), by what is read next.
+fn member(b: &mut Reader<'_>, x: &Dg, r: &Dg) -> Result<(), Refused> {
+    let v = element(x);
+    put(b, x, v, v, &mut { *r })
 }
 
 /// Lean `PortAdd`.
@@ -507,7 +545,6 @@ impl Run {
             TICK => self.tick(),
             DEPOSIT => self.deposit(h, b),
             CREDIT => self.credit(h, b),
-            REFUND => self.refund(h, b),
             CREATE => self.create(b),
             REGISTER => self.register(b),
             BOUNCE => self.bounce(h, b),
@@ -550,7 +587,7 @@ impl Run {
         }
         let new = port_add(&pt, n, 0, 0)?;
         let head = chain_from(ZERO, &[k, vk, m, fl, cm]);
-        put(b, DEPTH, place(&k), compress(&head, &pt), compress(&head, &new), &mut self.c.acc)?;
+        put(b, &k, compress(&head, &pt), compress(&head, &new), &mut self.c.acc)?;
         self.hold(n)?;
         self.queue(h, &Crossing { to: k, n, kind: VALUE, data: b.dg()? })
     }
@@ -604,7 +641,7 @@ impl Run {
         let (back, what) = (b.dg()?, b.dg()?);
         let old = if there { chain_from(ZERO, &[k, EMPTY_DATA, [1, l, 0, 0], ZERO, ZERO, ZERO]) } else { ZERO };
         let new = chain_from(ZERO, &[k, what, [1, total, 0, 0], ZERO, ZERO, ZERO]);
-        put(b, DEPTH, place(&k), old, new, &mut self.c.acc)?;
+        put(b, &k, old, new, &mut self.c.acc)?;
         self.hold(n)?;
         self.queue(h, &Crossing { to: k, n, kind: ACCOUNT, data: carried(&back, &what) })
     }
@@ -628,26 +665,9 @@ impl Run {
         let head = chain_from(ZERO, &[k, x]);
         let old = if there { chain_from(head, &[m, ZERO, ZERO, ZERO]) } else { ZERO };
         let new = chain_from(head, &[[m[0], total, m[2], m[3]], ZERO, ZERO, ZERO]);
-        put(b, DEPTH, place(&k), old, new, &mut self.c.acc)?;
+        put(b, &k, old, new, &mut self.c.acc)?;
         self.hold(n)?;
         self.queue(h, &Crossing { to: k, n, kind: VALUE, data: b.dg()? })
-    }
-
-    /// The key an entry was for; the record at its place, another key's; the amount; the siblings; who has it back, what it carried.
-    #[inline(never)]
-    fn refund(&mut self, h: &impl Keccak256Oracle, b: &mut Reader<'_>) -> Result<(), Refused> {
-        self.between()?;
-        let (k, r) = (b.dg()?, [b.dg()?, b.dg()?, b.dg()?, b.dg()?, b.dg()?, b.dg()?]);
-        let n = b.word()?;
-        if n >= LIMIT {
-            return Err(Refused::Amount);
-        }
-        if r[0] == k {
-            return Err(Refused::Kind);
-        }
-        let leaf = chain_from(ZERO, &r);
-        put(b, DEPTH, place(&k), leaf, leaf, &mut self.c.acc)?;
-        self.give_back(h, k, n, VALUE, b)
     }
 
     /// The address, its key, its commitment; the siblings of the address's place, and of the key in the registry.
@@ -661,21 +681,23 @@ impl Run {
         let k = home_of(&vk, None, &com, number);
         let (old, port) = if there { (chain_from(ZERO, &[k, EMPTY_DATA, [1, l, 0, 0], ZERO, ZERO, ZERO]), [1, l, 0, 0]) } else { (ZERO, ZERO) };
         let new = chain_from(ZERO, &[k, vk, [TAG_PLAIN, 0, 0, 0], ZERO, com, port]);
-        put(b, DEPTH, place(&k), old, new, &mut self.c.acc)?;
+        put(b, &k, old, new, &mut self.c.acc)?;
         member(b, &vk, &self.c.reg)?;
         self.c.acts += 1;
         Ok(())
     }
 
-    /// A verifier key, or the entry of a mint; the siblings of its place.
+    /// A verifier key and a zero, or the address of a mint and a one; its siblings. A mint is kept by the id of its asset (Lean `Step.mint`).
     #[inline(never)]
     fn register(&mut self, b: &mut Reader<'_>) -> Result<(), Refused> {
         self.between()?;
-        let vk = b.dg()?;
-        if vk[0] == 0 {
+        let (x, mint) = (b.dg()?, b.word()? & 1 == 1);
+        let m = chain_from(ZERO, &[x, [2, 0, 0, 0]]);
+        let (key, first, kept) = if mint { ([0, m[0], 0, 0], m[0], m) } else { (x, x[0], ZERO) };
+        if first == 0 {
             return Err(Refused::Kind);
         }
-        put(b, DEPTH, place(&vk), ZERO, vk, &mut self.c.reg)?;
+        put(b, &key, ZERO, chain_from(ZERO, &[key, kept]), &mut self.c.reg)?;
         self.c.acts += 1;
         Ok(())
     }
@@ -696,10 +718,10 @@ impl Run {
         }
         let nonce = next_first(n).ok_or(Refused::Amount)?;
         let old = chain_from(ZERO, &[k, vk, m, fl, cm, pt]);
-        put(b, DEPTH, place(&k), old, chain_from(ZERO, &[k, next, [m[0], nonce, m[2], m[3]], fl, cm, pt]), &mut self.c.acc)?;
+        put(b, &k, old, chain_from(ZERO, &[k, next, [m[0], nonce, m[2], m[3]], fl, cm, pt]), &mut self.c.acc)?;
         member(b, &next, &self.c.reg)?;
         let [u, signed] = change_of(&vk, &k, &next, n, &self.c.inst);
-        put(b, DEPTH, place(&u), ZERO, u, &mut self.c.done)?;
+        put(b, &u, ZERO, element(&u), &mut self.c.done)?;
         self.c.sign(&signed, b.word()?, vk, n);
         self.c.acts += 1;
         Ok(())
@@ -735,7 +757,7 @@ impl Run {
         self.flow(d0, a, d1)?;
         let head = chain_from(ZERO, &[k, vk]);
         let old = chain_from(head, &[m, fl, cm, pt]);
-        put(b, DEPTH, place(&k), old, chain_from(head, &[[m[0], nonce, m[2], m[3]], fl, com, new]), &mut self.c.acc)?;
+        put(b, &k, old, chain_from(head, &[[m[0], nonce, m[2], m[3]], fl, com, new]), &mut self.c.acc)?;
         let salt = b.word()?;
         let c = &mut self.c;
         c.nm = compress(&c.nm, &k);
@@ -847,7 +869,7 @@ impl Run {
         if c.nm != c.tx || c.pay != ZERO {
             return Err(Refused::Names);
         }
-        put(b, DEPTH, place(&c.tx), ZERO, c.tx, &mut c.done)?;
+        put(b, &c.tx, ZERO, element(&c.tx), &mut c.done)?;
         c.fees = c.fees.checked_add(fee).filter(|v| *v < LIMIT).ok_or(Refused::Amount)?;
         c.op = 0;
         c.acts += 1;

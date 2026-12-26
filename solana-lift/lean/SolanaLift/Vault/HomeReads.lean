@@ -128,8 +128,8 @@ theorem acct_in (W : Walked g c A L D l) {i : Nat} (h : i < c) : input ≤ A i �
 
 theorem Rooted.back {r : Dg} {o ib : Nat} (F : Flat g) (K : Keeps [(heap, 32768)] g m) (ho : input ≤ o ∧ o < 2 ^ 41) (h : Rooted m r o ib) : Rooted g r o ib := by
   unfold Rooted at *
-  obtain ⟨s1, s2, s3, s4, s5, -, -⟩ := open_same (ib := ib) (pl := slotOf (dgAt4 g (.ofNat (o + 96)))) F K (fun h => heap_far h) ho
-  rwa [K.dg4At F (by omega) (heap_far (by omega)), s1, s2, s3, s4, s5] at h
+  obtain ⟨s1, -, s3, -⟩ := open_same (ib := ib) F K (fun h => heap_far h) ho
+  rwa [s1, s3] at h
 theorem block_back {o i : Nat} (F : Flat g) (K : Keeps [(heap, 32768)] g m) (ho : input ≤ o ∧ o < 2 ^ 41) (hi : i < 6) : blockAt m o i = blockAt g o i := K.dg4At F (by omega) (heap_far (by omega))
 
 /-- **The account at `a` in the state `root`**, by the opening at `o`, with `x` lamports. -/
@@ -212,20 +212,21 @@ theorem head_ok (T : Tidy' S) (Y : SystemDoes S) {g0 : GuestMem} (B : Began g0 g
   rw [UInt64.toNat_add, show (7 : UInt64).toNat = 7 from rfl] at f2
   exact ⟨b + 1, (v.val ε).toNat, by omega, by omega, xa, f1, by omega, by rw [UInt64.ofNat_toNat]; exact xd⟩
 
-theorem opens_seen {g : GuestMem} {root : Dg} {o ib a : Nat} {x : UInt64} (s : Seen g root o ib a x) {Q : Asked} (hQ : ∀ b ∈ openBlocks g o (slotOf (blockAt g o 0)) ib, Q b.1 b.2) :
+theorem opens_seen {g : GuestMem} {root : Dg} {o ib a : Nat} {x : UInt64} (s : Seen g root o ib a x) {Q : Asked} (hQ : ∀ b ∈ openBlocks g o ib, Q b.1 b.2) :
     Opens turbo Q root (slotOf (dgOf g (.ofNat (a + aKey)))) [dgOf g (.ofNat (a + aKey)), blockAt g o 1, blockAt g o 2, blockAt g o 3, blockAt g o 4, blockAt g o 5] := by
-  have := opens_ok (Q := Q) (o := o) (pl := slotOf (blockAt g o 0)) (ib := ib) hQ rfl s.root
+  have := opens_ok (Q := Q) (o := o) (ib := ib) hQ s.root.1 s.root.2
   rw [← s.key]; exact this
 
 /-- What `sees` did, from its memory to ours. -/
 theorem seen_ok (F : Flat g) {gc mc : GuestMem} (K : Keeps [(heap, 32768)] g gc) {n d o ib a : Nat} {root : Dg} {x0 : UInt64} (ho : input ≤ o ∧ o + 1312 < 2 ^ 41) (hA : input ≤ a ∧ a + 10328 < 2 ^ 41) (M : Mid gc root o ib x0)
-    (hk : wd gc xKey = some (.ofNat a)) (h : sees.eval S statements (n + 1) d gc = .ok mc) : ∃ x, Seen g root o ib a x ∧ wd mc zLamports = some (x0 + x) ∧ x0.toNat + x.toNat < 2 ^ 64 ∧ wd mc xAt = some (.ofNat (o + 1312)) := by
+    (hk : wd gc xKey = some (.ofNat a)) (h : sees.eval S statements (n + 1) d gc = .ok mc) : ∃ x, Seen g root o ib a x ∧ wd mc zLamports = some (x0 + x) ∧ x0.toNat + x.toNat < 2 ^ 64 ∧ wd mc xAt = some (.ofNat (openPast g o)) := by
   obtain ⟨x, l, h1, h2, h3, h4, h5, h6, h7, h8⟩ := sees_ok K.flat ho M.at_ M.inbox hk ⟨hA.1, by omega⟩ h
   rw [M.lams] at h1; cases h1
   have oo : input ≤ o ∧ o < 2 ^ 41 := ⟨ho.1, by omega⟩
   rw [M.root] at h2
   rw [block_back F K oo (by decide)] at h3 h4 h5
-  refine ⟨x, ⟨ho, h2.back F K oo, h3.trans ?_, h4, h5⟩, h6, h7, h8⟩
+  have past : openPast gc o = openPast g o := by unfold openPast; rw [(open_same (ib := ib) F K (fun h => heap_far h) oo).2.2.1]
+  refine ⟨x, ⟨ho, h2.back F K oo, h3.trans ?_, h4, h5⟩, h6, h7, by rw [← past]; exact h8⟩
   have ck : aKey = 8 := rfl
   exact K.dg (by rw [lit_toNat (by omega)]; exact heap_far (by omega)) (by rw [lit_toNat (by omega)]; omega)
 
@@ -239,8 +240,8 @@ theorem key_note (hw : who = id ∨ who = keyToo) (q : SameOf Ks5 A who) (eb : �
 
 /-- **The vault's own state is open, and the account is in it.** -/
 theorem prep_ok (T : Tidy' S) (Y : SystemDoes S) (F : Flat g) (W : Walked g c A L D l) (c7 : 7 ≤ c) (R : Roomy 32768 g) (hw : who = id ∨ who = keyToo) (q : SameOf Ks5 A who) (N : Here who g m A D l) {o : Nat} (ho : input ≤ o ∧ o + 1312 < 2 ^ 41)
-    (ha : wd m xAt = some (.ofNat o)) {xi : UInt64} (hi : dw g (A 1) vInbox = some xi) {xr : Nat → UInt64} (hr : ∀ i, i < 4 → dw g (A 1) (vState + 8 * i) = some (xr i)) {xk : UInt64} (hk : g.load .b4 (.ofNat (A 3 + aKey)) = some xk)
-    (r : Runs S statements prepS m m') : ∃ x, Seen g (dg4 xr) o xi.toNat (A 3) x ∧ Here who g m' A D l ∧ Mid m' (dg4 xr) (o + 1312) xi.toNat x ∧ wd m' zPlaceOut = some xk ∧ wd m' zDepth = wd m zDepth ∧ wd m' (zBelow + 40) = some 0 ∧ wd m' (zBelow + 88) = some 0 := by
+    (ha : wd m xAt = some (.ofNat o)) {xi : UInt64} (hi : dw g (A 1) vInbox = some xi) {xr : Nat → UInt64} (hr : ∀ i, i < 4 → dw g (A 1) (vState + 8 * i) = some (xr i))
+    (r : Runs S statements prepS m m') : ∃ x, Seen g (dg4 xr) o xi.toNat (A 3) x ∧ Here who g m' A D l ∧ Mid m' (dg4 xr) (openPast g o) xi.toNat x ∧ wd m' zDepth = wd m zDepth ∧ wd m' (zBelow + 40) = some 0 ∧ wd m' (zBelow + 88) = some 0 := by
   have lt : ∀ i ∈ Ks5, i < c := fun i hi => by have : ∀ i ∈ Ks5, i < 5 := by decide
                                                have := this i hi; omega
   obtain ⟨o', ε, k, eb, -, e0, H, -, ev⟩ := part_ok T Y F W N.keeps.flat lt q (lens_of F W N.keeps lt) N.begin
@@ -286,20 +287,16 @@ theorem prep_ok (T : Tidy' S) (Y : SystemDoes S) (F : Flat g) (W : Walked g c A 
     rw [cw (xKey, .ptr (who 3 + 1) 0) (by simp)]; exact congrArg some (key_note hw q eb)) did
   have g0_ := gave_is hb gave (j := 0) (p := xAt) (by decide) (by rw [a2]; rfl) w2
   have g2_ := gave_is hb gave (j := 2) (p := zLamports) (by decide) (by rw [a2]; rfl) w1
-  have fin : ∀ x ∈ ([(xAt, .new e.given), (zLamports, .new (e.given + 2)), (zPlaceOut, .old .b4 (who 3 + 1) aKey), (zBelow + 40, .lit 0), (zBelow + 88, .lit 0)] : List (Nat × V)), wd m' x.1 = some (x.2.val ε) := fun x hx =>
+  have fin : ∀ x ∈ ([(xAt, .new e.given), (zLamports, .new (e.given + 2)), (zBelow + 40, .lit 0), (zBelow + 88, .lit 0)] : List (Nat × V)), wd m' x.1 = some (x.2.val ε) := fun x hx =>
     fw x (List.mem_append_left _ (List.mem_append_left _ hx))
   have N' : Here who g m' A D l := N.on H m0 Rm e0 eb k1 k2 k3b (tag_run H m0 e0 k4)
-  refine ⟨x, s, N', ⟨dgAt4_state fun j hj => ?_, ⟨xi, ?_, rfl⟩, ?_, ?_⟩, ?_, ?_, fin (zBelow + 40, .lit 0) (by simp), fin (zBelow + 88, .lit 0) (by simp)⟩
+  refine ⟨x, s, N', ⟨dgAt4_state fun j hj => ?_, ⟨xi, ?_, rfl⟩, ?_, ?_⟩, ?_, fin (zBelow + 40, .lit 0) (by simp), fin (zBelow + 88, .lit 0) (by simp)⟩
   · have := fw (zState + 8 * j, was 2 (vState + 8 * j)) (List.mem_append_left _ (List.mem_append_right _ (by
       rcases (by omega : j = 0 ∨ j = 1 ∨ j = 2 ∨ j = 3) with rfl | rfl | rfl | rfl <;> decide)))
     rw [this]; exact congrArg some (vw (Nat.lt_of_le_of_lt (Nat.add_le_add_left (show 8 * j ≤ 24 by omega) _) (by decide)) (hr j hj))
   · rw [fw (zInbox, was 2 vInbox) (List.mem_append_right _ List.mem_cons_self)]; exact congrArg some (vw (by decide) hi)
   · rw [fin (xAt, .new e.given) (by simp)]; exact congrArg some g0_
   · rw [fin (zLamports, .new (e.given + 2)) (by simp)]; exact congrArg some (g2_.trans (UInt64.zero_add x))
-  · rw [fin (zPlaceOut, .old .b4 (who 3 + 1) aKey) (by simp)]
-    have bk : ε.base (who 3 + 1) = A 3 := by rw [eb, base_acct (by have := (who_ok hw).2.2; omega)]; exact (q.first 3 (by decide)).2.2.symm
-    show some ((ε.g0.load .b4 (.ofNat (ε.base (who 3 + 1) + aKey))).getD 0) = _
-    rw [bk, e0, N.keeps.load F (by rw [lit_toNat (by simp only [aKey]; omega)]; exact heap_far (by simp only [aKey]; omega)), hk]; rfl
   · rw [still_ok H m0 R' k3a zDepth List.mem_cons_self, e0]
 
 /-- **An instance was gone into**: its record is in the state `root` by the opening at `o`, with `held` lamports held for it, and its own state, where it stands, is `next`. -/
@@ -311,11 +308,11 @@ structure Down (g : GuestMem) (root : Dg) (o ib : Nat) (held : UInt64) : Prop wh
 
 /-- The words of what each instance has on the way, by part. -/
 theorem down_ok (T : Tidy' S) (Y : SystemDoes S) (F : Flat g) (W : Walked g c A L D l) {i : Nat} (hi : i = 0 ∨ i = 1) (c8 : 8 + i ≤ c) (R : Roomy 32768 g) (hw : who = id ∨ who = keyToo) (q : SameOf Ks5 A who) (N : Here who g m A D l)
-    {o ib : Nat} {root : Dg} {x0 : UInt64} (ho : input ≤ o ∧ o + 4000 < 2 ^ 41) (M : Mid m root o ib x0) (r : Runs S statements [down i] m m') :
-    ∃ (held : UInt64) (next : Dg) (x y : UInt64), Down g root (o + 96) ib held ∧ wd g (o + 1408) = some y ∧ Seen g next (o + 1416) y.toNat (A 3) x ∧ x0.toNat + x.toNat < 2 ^ 64 ∧ Here who g m' A D l ∧
-      Mid m' next (o + 2728) y.toNat (x0 + x) ∧ (i = 0 → ∃ pl, wd m' zBelow = some pl ∧ pl.toNat = slotOf (blockAt g (o + 96) 0) ∧ Stood g (A 7) (D + l) (blockAt g (o + 96) 4) next) ∧ (i = 1 → next = blockAt g (o + 96) 4) ∧
+    {o ib : Nat} {root : Dg} {x0 : UInt64} (ho : input ≤ o ∧ o + 20000 < 2 ^ 41) (M : Mid m root o ib x0) (r : Runs S statements [down i] m m') :
+    ∃ (held : UInt64) (next : Dg) (x y : UInt64) (p : Nat), p = openPast g (o + 96) ∧ Down g root (o + 96) ib held ∧ wd g p = some y ∧ Seen g next (p + 8) y.toNat (A 3) x ∧ x0.toNat + x.toNat < 2 ^ 64 ∧ Here who g m' A D l ∧
+      Mid m' next (openPast g (p + 8)) y.toNat (x0 + x) ∧ (i = 0 → (∀ j, j < 4 → ∃ x, wd m' (zBelow + 8 * j) = some x ∧ wd g (o + 96 + 96 + 8 * j) = some x) ∧ Stood g (A 7) (D + l) (blockAt g (o + 96) 4) next) ∧ (i = 1 → next = blockAt g (o + 96) 4) ∧
       wd m' (zBelow + 48 * i + 32) = some held ∧ (∀ j, j ≤ i → ∀ v, wd m (zBelow + 48 * j + 40) = some v → wd m' (zBelow + 48 * j + 40) = some (v + (x0 + x - x0))) ∧
-      (∀ p ∈ [zDepth, zPlaceOut] ++ (if i = 0 then [zBelow + 88] else [zBelow, zBelow + 32]), wd m' p = wd m p) := by
+      (∀ p ∈ [zDepth] ++ (if i = 0 then [zBelow + 88] else belowAt_), wd m' p = wd m p) := by
   have lt : ∀ i ∈ Ks5, i < c := fun i hi => by have : ∀ i ∈ Ks5, i < 5 := by decide
                                                have := this i hi; omega
   obtain ⟨o', ε, k, eb, -, e0, H, -, ev⟩ := part_ok T Y F W N.keeps.flat lt q (lens_of F W N.keeps lt) N.begin
@@ -372,6 +369,10 @@ theorem down_ok (T : Tidy' S) (Y : SystemDoes S) (F : Flat g) (W : Walked g c A 
     (by rw [wf (idAt, .ptr rProg 0) (by simp)]; show some (UInt64.ofNat (ε.base rProg + 0)) = _; rw [eb]; rfl) (by omega) (by omega) didf
   rw [fz] at rt
   have oo : input ≤ o + 96 ∧ o + 96 < 2 ^ 41 := by omega
+  obtain ⟨p, ep⟩ : ∃ p, p = openPast g (o + 96) := ⟨_, rfl⟩
+  have pe : openPast gf (o + 96) = p := by rw [ep]; unfold openPast; rw [(open_same (ib := ib) F Kf (fun h => heap_far h) oo).2.2.1]
+  have pb : input ≤ p ∧ p + 10000 < 2 ^ 41 := by have := openCount_le g (o + 96); unfold openPast at ep; omega
+  rw [pe] at xa
   have ne : heap ≤ zBelow + 48 * i ∧ zBelow + 48 * i + 40 ≤ heap + 32768 := by rcases hi with rfl | rfl <;> decide
   have f0 := gave_is hb gavef (j := 0) (p := xAt) (by decide) (by rw [a2]; rfl) xa
   have f3 := gave_is hb gavef (j := 3) (p := zBelow + 48 * i + 32) (by omega) (by rw [a2]; rfl) h1
@@ -384,30 +385,41 @@ theorem down_ok (T : Tidy' S) (Y : SystemDoes S) (F : Flat g) (W : Walked g c A 
       rw [a2]; rcases (by omega : j = 0 ∨ j = 1 ∨ j = 2 ∨ j = 3) with rfl | rfl | rfl | rfl <;> rfl) hy]
   have nx := dgAt4_state (p := zState) fzj
   -- How many entries it took in.
-  obtain ⟨y, y1, y2, y3⟩ := took_ok (o := o + 1408) Ht.flat (by omega) (by rw [wt (xAt, .new f.given) (by simp)]; exact congrArg some f0) didt
+  obtain ⟨y, y1, y2, y3⟩ := took_ok (o := p) Ht.flat (by omega) (by rw [wt (xAt, .new f.given) (by simp)]; exact congrArg some f0) didt
   rw [Kt.wd F (by omega) (heap_far (by omega))] at y1
   have t0 := gave_is hb gavet (j := 0) (p := xAt) (by decide) (by rw [b2]; rfl) y3
   have t2 := gave_is hb gavet (j := 2) (p := zInbox) (by decide) (by rw [b2]; rfl) y2
   -- The account there.
   have wsl : ∀ x ∈ ([(xAt, .new t.given), (zInbox, .new (t.given + 2)), (xKey, .ptr (who 3 + 1) 0), (zLamports, heapV zLamports)] : List (Nat × V)), wd gs x.1 = some (x.2.val ε) := fun x hx => ws x (List.mem_append_left _ hx)
-  obtain ⟨x, s, w1, w3, w2⟩ := seen_ok (a := A 3) (o := o + 1416) (ib := y.toNat) (root := dgAt4 mf (.ofNat zState)) (x0 := x0) F Ks (by omega) (by omega)
+  obtain ⟨x, s, w1, w3, w2⟩ := seen_ok (a := A 3) (o := p + 8) (ib := y.toNat) (root := dgAt4 mf (.ofNat zState)) (x0 := x0) F Ks (by omega) (by omega)
     ⟨by rw [nx]; exact dgAt4_state fun j hj => ws (zState + 8 * j, .new (f.given + (4 + j))) (List.mem_append_right _ (List.mem_map.2 ⟨j, List.mem_range.2 hj, rfl⟩)),
       ⟨y, (wsl (zInbox, .new (t.given + 2)) (by simp)).trans (congrArg some t2), rfl⟩, (wsl (xAt, .new t.given) (by simp)).trans (congrArg some t0), by
         rw [wsl (zLamports, heapV zLamports) (by simp), heapV_val hb (by decide), e0, M.lams]; rfl⟩
     (by rw [wsl (xKey, .ptr (who 3 + 1) 0) (by simp)]; exact congrArg some (key_note hw q eb)) dids
   have g0_ := gave_is hb gaves (j := 0) (p := xAt) (by decide) (by rw [c2]; rfl) w2
   have g2_ := gave_is hb gaves (j := 2) (p := zLamports) (by decide) (by rw [c2]; rfl) w1
-  have fl : ∀ x ∈ ([(xAt, .new e.given), (zLamports, .new (e.given + 2)), (zInbox, .new (t.given + 2)), (zBelow + 48 * i, .new (f.given + 2)), (zBelow + 48 * i + 32, .new (f.given + 3))] : List (Nat × V)), wd m' x.1 = some (x.2.val ε) :=
+  have fl : ∀ x ∈ ([(xAt, .new e.given), (zLamports, .new (e.given + 2)), (zInbox, .new (t.given + 2)), (zBelow + 48 * i, .new (f.given + 2)), (zBelow + 48 * i + 32, .new (f.given + 3)), (zBelow + 48 * i + 8, .new (f.given + 8)), (zBelow + 48 * i + 16, .new (f.given + 9)),
+      (zBelow + 48 * i + 24, .new (f.given + 10))] : List (Nat × V)), wd m' x.1 = some (x.2.val ε) :=
     fun x hx => fin x (List.mem_append_left _ (List.mem_append_left _ hx))
-  obtain ⟨k3a, k3b⟩ := still_part (a := [zDepth, zPlaceOut]) (b := tableAt) k3
-  refine ⟨held, dgAt4 mf (.ofNat zState), x, y, ⟨by omega, rt.back F Kf oo, by rw [← block_back F Kf oo (by decide)]; exact tg, by rw [h2, (open_same (ib := ib) (pl := 0) F Kf (fun h => heap_far h) oo).2.2.2.2.2.1]⟩, y1, s, w3,
+  obtain ⟨k3a, k3b⟩ := still_part (a := [zDepth]) (b := tableAt) k3
+  refine ⟨held, dgAt4 mf (.ofNat zState), x, y, p, ep, ⟨by omega, rt.back F Kf oo, by rw [← block_back F Kf oo (by decide)]; exact tg, by rw [h2, (open_same (ib := ib) F Kf (fun h => heap_far h) oo).2.1]⟩, y1, s, w3,
     N.on H m0 Rm e0 eb k1 k2 k3b (tag_run H m0 e0 k4), ⟨?_, ⟨y, (fl (zInbox, .new (t.given + 2)) (by simp)).trans (congrArg some t2), rfl⟩, (fl (xAt, .new e.given) (by simp)).trans (congrArg some g0_),
       (fl (zLamports, .new (e.given + 2)) (by simp)).trans (congrArg some g2_)⟩, fun e_ => ?_, fun e_ => ?_, (fl (zBelow + 48 * i + 32, .new (f.given + 3)) (by simp)).trans (congrArg some f3), fun j hj v hv => ?_, fun p hp => ?_⟩
   · rw [nx]; exact dgAt4_state fun j hj => fin (zState + 8 * j, .new (f.given + (4 + j))) (List.mem_append_right _ (List.mem_map.2 ⟨j, List.mem_range.2 hj, rfl⟩))
   · subst e_
-    obtain ⟨pl, p1, p2⟩ := pl0 rfl
-    have f2 := gave_is hb gavef (j := 2) (p := zBelow) (by decide) (by rw [a2]; rfl) p1
-    refine ⟨pl, (fl (zBelow + 48 * 0, .new (f.given + 2)) (by simp)).trans (congrArg some f2), by rw [p2, block_back F Kf oo (by decide)], ?_⟩
+    refine ⟨fun j hj => ?_, ?_⟩
+    · obtain ⟨x, p1, p2⟩ := pl0 rfl j hj
+      refine ⟨x, ?_, by rw [← Kf.wd F (by omega) (heap_far (by omega))]; exact p2⟩
+      have h0 : heap ≤ zBelow := by decide
+      have rest : ∀ k, k < 3 → f.notes[8 + k]? = some (0, zBelow + 48 * 0 + 8 * (k + 1) - heap) := fun k hk => by
+        rw [a2]; rcases (by omega : k = 0 ∨ k = 1 ∨ k = 2) with rfl | rfl | rfl <;> rfl
+      have nd : ∀ y ∈ ([(zBelow + 48 * 0 + 8, .new (f.given + 8)), (zBelow + 48 * 0 + 16, .new (f.given + 9)), (zBelow + 48 * 0 + 24, .new (f.given + 10))] : List (Nat × V)), wd m' y.1 = some (y.2.val ε) := fun y hy =>
+        fin y (List.mem_append_left _ (List.mem_append_left _ (by simp only [List.mem_cons, List.not_mem_nil, or_false] at hy ⊢; rcases hy with rfl | rfl | rfl <;> simp)))
+      rcases (by omega : j = 0 ∨ j = 1 ∨ j = 2 ∨ j = 3) with rfl | rfl | rfl | rfl
+      · exact (fl (zBelow + 48 * 0, .new (f.given + 2)) (by simp)).trans (congrArg some (gave_is hb gavef (j := 2) (p := zBelow) (by decide) (by rw [a2]; rfl) p1))
+      · exact (nd (zBelow + 48 * 0 + 8, .new (f.given + 8)) (by simp)).trans (congrArg some (gave_is hb gavef (j := 8) (p := zBelow + 8 * 1) (by omega) (rest 0 (by decide)) p1))
+      · exact (nd (zBelow + 48 * 0 + 16, .new (f.given + 9)) (by simp)).trans (congrArg some (gave_is hb gavef (j := 9) (p := zBelow + 8 * 2) (by omega) (rest 1 (by decide)) p1))
+      · exact (nd (zBelow + 48 * 0 + 24, .new (f.given + 10)) (by simp)).trans (congrArg some (gave_is hb gavef (j := 10) (p := zBelow + 8 * 3) (by omega) (rest 2 (by decide)) p1))
     have := (st0 rfl).back F Kf (by omega) (by omega)
     rwa [block_back F Kf oo (by decide)] at this
   · rw [st1 e_, block_back F Kf oo (by decide)]
@@ -419,7 +431,7 @@ theorem down_ok (T : Tidy' S) (Y : SystemDoes S) (F : Flat g) (W : Walked g c A 
   · rw [← e0]
     rcases List.mem_append.1 hp with hp | hp
     · exact still_ok H m0 R' k3a p hp
-    · refine still_ok H m0 R' (ps := if i = 0 then [zBelow + 88] else [zBelow, zBelow + 32]) ?_ p hp
+    · refine still_ok H m0 R' (ps := if i = 0 then [zBelow + 88] else belowAt_) ?_ p hp
       split at d2 <;> rename_i h <;> simp only [h, ite_true, ite_false] <;> exact d2
 
 /-- Whose the account is and its bytes: nothing of it is needed here. -/

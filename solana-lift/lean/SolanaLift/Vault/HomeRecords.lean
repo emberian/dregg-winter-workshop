@@ -4,8 +4,8 @@ import SolanaLift.Vault.HomeReads
 /-!
 # What an account's way home writes
 
-The parts of `HomeRuns` that write more than the heap: `place_ok`, the bit of the account's place; `port_ok`, what left an instance; `draw_ok`, the lamports. Of the first two a record is at the address of
-its seeds, and it is this program's, or nobody's until now (`Recorded`).
+The parts of `HomeRuns` that write more than the heap: `place_ok`, the record that the account was paid; `port_ok`, what left an instance; `draw_ok`, the lamports. Of the first two a record is at the address of
+its seeds. The first was nobody's until now; the second is this program's, or was nobody's (`Recorded`).
 -/
 
 namespace SolanaLift.Vault.Crossing
@@ -27,8 +27,8 @@ variable {S : Runtime} {g m m' u : GuestMem} {c D l : Nat} {A L : Nat → Nat} {
 def recW (a b : Nat) : List (Nat × Nat) := [(heap, 32768), (a + 40, 10288), (b + aLamports, 8)]
 
 /-- The record at `a` is at the address of those seeds; and it is this program's, or was nobody's. -/
-def Recorded (S : Runtime) (m : GuestMem) (name : String) (vault prog a : Nat) (v : UInt64) : Prop :=
-  Derived S (dgOf m (.ofNat prog)) [tagB name, dgB (dgOf m (.ofNat (vault + aKey))), leB 4 v] (dgOf m (.ofNat (a + aKey))) ∧ (OwnedAt m a prog ∨ ∀ j, j < 4 → wd m (a + (aOwner + 8 * j)) = some 0)
+def Recorded (S : Runtime) (m : GuestMem) (name : String) (vault prog a : Nat) (v : Dg) : Prop :=
+  Derived S (dgOf m (.ofNat prog)) [tagB name, dgB (dgOf m (.ofNat (vault + aKey))), dgB v] (dgOf m (.ofNat (a + aKey))) ∧ (OwnedAt m a prog ∨ ∀ j, j < 4 → wd m (a + (aOwner + 8 * j)) = some 0)
 
 theorem onlyAt_ok {s : Sym} (H : Holds ε U s m) {r a b : Nat} (hr : ε.base r = a) (h1 : ε.base 1 = b) (h : onlyAt r s.cells = true) : Keeps (recW a b) ε.g0 m := by
   refine H.frame.widen fun w hw => ?_
@@ -49,16 +49,16 @@ theorem onlyAt_ok {s : Sym} (H : Holds ε U s m) {r a b : Nat} (hr : ε.base r =
       · refine ⟨(a + 40, 10288), by simp [recW], ?_⟩; simp only [Cell.range, hr]; omega
       · refine ⟨(b + aLamports, 8), by simp [recW], ?_⟩; simp only [Cell.range, h1]; omega
 
-/-- The address of seeds of the heap. -/
-theorem seeded_ok (T : Tidy' S) {s : Sym} (H : Holds ε U s m) (h0 : 0 ∈ U) (R : Roomy 32768 ε.g0) (eb : ε.base = baseOf A D l) {name : String} {p : Nat} {pv : V} (h : seeded s.cells name p 4 = true) (hv : says [(p, pv)] s.cells = true) {u : GuestMem}
+/-- The address of a name, the vault and the 32 bytes at `k2`. -/
+theorem seeded_ok (T : Tidy' S) {s : Sym} (H : Holds ε U s m) (h0 : 0 ∈ U) (R : Roomy 32768 ε.g0) (eb : ε.base = baseOf A D l) {name : String} {p : V} {k2 : Nat} (h : seeded s.cells name p = true) (hp : p.val ε = .ofNat k2) {u : GuestMem}
     (call : S sysFindPda [.ofNat slices, .ofNat 3, .ofNat (D + l), .ofNat pdaAt, .ofNat bumpAt] m = some (0, u)) :
-    Derived S (dgOf m (.ofNat (D + l))) [tagB name, dgB (dgOf m (.ofNat (A 1 + aKey))), leB 4 (pv.val ε)] (dgOf u (.ofNat pdaAt)) := by
+    Derived S (dgOf m (.ofNat (D + l))) [tagB name, dgB (dgOf m (.ofNat (A 1 + aKey))), dgB (dgOf m (.ofNat k2))] (dgOf u (.ofNat pdaAt)) := by
   have w := says_ok H h0 R h
   have b2 : (V.ptr 2 aKey).val ε = .ofNat (A 1 + aKey) := by show UInt64.ofNat (ε.base 2 + aKey) = _; rw [eb]; exact congrArg (fun x => UInt64.ofNat (x + aKey)) (base_acct (i := 1) (by decide))
-  have a := derived_at (S := S) (g := m) (m := u) H.flat (k1 := A 1 + aKey) (k2 := p) (pr := D + l) (n2 := 4) (name := name) (w (slices, .lit (.ofNat (nameAt 0))) (by simp)) (w (slices + 8, .lit 8) (by simp))
-    ((w (slices + 16, .ptr 2 aKey) (by simp)).trans (congrArg some b2)) (w (slices + 24, .lit 32) (by simp)) (w (slices + 32, .lit (.ofNat p)) (by simp)) (w (slices + 40, .lit (.ofNat 4)) (by simp))
+  have a := derived_at (S := S) (g := m) (m := u) H.flat (k1 := A 1 + aKey) (k2 := k2) (pr := D + l) (n2 := 32) (name := name) (w (slices, .lit (.ofNat (nameAt 0))) (by simp)) (w (slices + 8, .lit 8) (by simp))
+    ((w (slices + 16, .ptr 2 aKey) (by simp)).trans (congrArg some b2)) (w (slices + 24, .lit 32) (by simp)) ((w (slices + 32, p) (by simp)).trans (congrArg some hp)) (w (slices + 40, .lit 32) (by simp))
     (w (nameAt 0, .lit (word name)) (by simp)) call
-  rwa [show (4 : UInt64).toNat = 4 from rfl, bytes_four H.flat (says_ok H h0 R hv (p, pv) (by simp))] at a
+  rwa [show (32 : UInt64).toNat = 32 from rfl, bytes_dg] at a
 
 /-- This program was found to own the account in place `r`: no word of the two is another. -/
 def ownX (r : Nat) (o : Trail) : Bool :=
@@ -83,15 +83,16 @@ theorem ownX_ok {o : Trail} (H : Holds ε U o.at_.sym m) {r a pr : Nat} (hr : ε
 /-- Either way a record is what `Recorded` says. -/
 theorem recorded_ok (T : Tidy' S) {o : Trail} {r k : Nat} (h0 : 0 ∈ U) (R : Roomy 32768 ε.g0) (eb : ε.base = baseOf A D l) (hk : ε.base r = A k) (H : Holds ε U o.at_.sym m') (hA : input ≤ A 1 ∧ A 1 + 10328 ≤ D ∧ D + l < 2 ^ 40) (hB : input ≤ A k ∧ A k + 10328 ≤ D)
     (rd : ∀ p, input ≤ p → p + 8 ≤ D + l + 32 → ∃ x, wd ε.g0 p = some x)
-    (log : ∀ x ∈ o.at_.log, x.holds S ε U) (ev : ∀ e ∈ o.evs, e.holds S ε U) {name : String} {p len : Nat} {pv : V} (h : madeSays r name p 4 len pv o = true ∨ thereSays_ r name p 4 pv o = true) :
-    Recorded S ε.g0 name (A 1) (D + l) (A k) (pv.val ε) := by
+    (log : ∀ x ∈ o.at_.log, x.holds S ε U) (ev : ∀ e ∈ o.evs, e.holds S ε U) {name : String} {len k2 : Nat} {p : V} {v : Dg} (hp : p.val ε = .ofNat k2)
+    (hs : ∀ {s : Sym} {q : GuestMem}, Holds ε U s q → Keeps [(heap, 32768)] ε.g0 q → keyHeld p s.cells = true → dgOf q (.ofNat k2) = v) (h : madeSays r name p len o = true ∨ thereSays_ r name p o = true) :
+    Recorded S ε.g0 name (A 1) (D + l) (A k) v := by
   have i0 : input = 17179869184 := rfl
   have ck : aKey = 8 := rfl
   have co : aOwner = 40 := rfl
   have bp : ε.base rProg = D + l := by rw [eb]; rfl
   have F := H.flat0
-  have back : ∀ {q : GuestMem} {name : String} {v : UInt64} {x : Dg}, Keeps [(heap, 32768)] ε.g0 q → Derived S (dgOf q (.ofNat (D + l))) [tagB name, dgB (dgOf q (.ofNat (A 1 + aKey))), leB 4 v] x →
-      Derived S (dgOf ε.g0 (.ofNat (D + l))) [tagB name, dgB (dgOf ε.g0 (.ofNat (A 1 + aKey))), leB 4 v] x := fun K h => by
+  have back : ∀ {q : GuestMem} {name : String} {v : Dg} {x : Dg}, Keeps [(heap, 32768)] ε.g0 q → Derived S (dgOf q (.ofNat (D + l))) [tagB name, dgB (dgOf q (.ofNat (A 1 + aKey))), dgB v] x →
+      Derived S (dgOf ε.g0 (.ofNat (D + l))) [tagB name, dgB (dgOf ε.g0 (.ofNat (A 1 + aKey))), dgB v] x := fun K h => by
     rwa [K.dg (a := .ofNat (D + l)) (by rw [lit_toNat (by omega)]; exact heap_far (by omega)) (by rw [lit_toNat (by omega)]; omega),
       K.dg (a := .ofNat (A 1 + aKey)) (by rw [lit_toNat (by omega)]; exact heap_far (by omega)) (by rw [lit_toNat (by omega)]; omega)] at h
   have key : ∀ {u : GuestMem}, (∀ j, j < 4 → ∃ x, wd ε.g0 (A k + (aKey + 8 * j)) = some x ∧ wAt u (.ofNat (pdaAt + 8 * j)) = x) → dgOf u (.ofNat pdaAt) = dgOf ε.g0 (.ofNat (A k + aKey)) := fun h =>
@@ -109,7 +110,8 @@ theorem recorded_ok (T : Tidy' S) {o : Trail} {r k : Nat} (h0 : 0 ∈ U) (R : Ro
     rw [hk, bp] at did
     have Kc := Hc.only_heap a2
     obtain ⟨u, call, addr⟩ := did.address
-    have a := back Kc (seeded_ok T (s := ⟨e.cells, [], e.given⟩) Hc h0 R eb a3 a4 call)
+    have a := back Kc (seeded_ok T (s := ⟨e.cells, [], e.given⟩) Hc h0 R eb a3 hp call)
+    rw [hs (s := ⟨e.cells, [], e.given⟩) Hc Kc a4] at a
     have Ku := T.tidy sysFindPda _ [(3, 32), (4, 1)] gc 0 u Hc.flat rfl call
     refine ⟨?_, .inr fun j hj => ?_⟩
     · rwa [key fun j hj => ?_] at a
@@ -129,7 +131,8 @@ theorem recorded_ok (T : Tidy' S) {o : Trail} {r k : Nat} (h0 : 0 ∈ U) (R : Ro
     have Kc := Hc.only_heap c3
     have call : S sysFindPda [.ofNat slices, .ofNat 3, .ofNat (D + l), .ofNat pdaAt, .ofNat bumpAt] gc = some (0, mc) := by
       rw [← call]; simp only [List.map_cons, List.map_nil, V.val, Env.at_, bp]; rfl
-    have a := back Kc (seeded_ok T (s := ⟨cl.cells, [], cl.given⟩) Hc h0 R eb c5 c6 call)
+    have a := back Kc (seeded_ok T (s := ⟨cl.cells, [], cl.given⟩) Hc h0 R eb c5 hp call)
+    rw [hs (s := ⟨cl.cells, [], cl.given⟩) Hc Kc c6] at a
     have Km := T.tidy sysFindPda _ [(3, 32), (4, 1)] gc 0 mc Hc.flat rfl call
     have old : ∀ {o : Nat} {x : UInt64}, wd ε.g0 (A k + o) = some x → (V.old .b8 r o).val ε = x := fun h => by
       show (ε.g0.load _ (.ofNat (ε.base r + _))).getD 0 = _; rw [hk, show ε.g0.load .b8 (.ofNat (A k + _)) = _ from h]; rfl
@@ -161,92 +164,51 @@ theorem begin_of (h : ∀ x ∈ noteWs who, wd m x.1 = some (x.2.val ⟨baseOf A
     ∀ x ∈ noteWs who, heap ≤ x.1 ∧ x.2.before 0 = true ∧ wd m x.1 = some (x.2.val ⟨baseOf A D l, extOf L, fun _ => 0, m⟩) := fun x hx =>
   ⟨(note_low x hx).1, (note_low x hx).2, (h x hx).trans (congrArg some (note_val (ε := ⟨baseOf A D l, fun _ => 0, fun _ => 0, g⟩) (ε' := ⟨baseOf A D l, extOf L, fun _ => 0, m⟩) rfl x hx))⟩
 
-/-- **The account's place was not paid**: its bit in the record of the places around it was not set, or there was no such record. -/
-theorem place_ok (T : Tidy' S) (Y : SystemDoes S) (F : Flat g) (W : Walked g c A L D l) (c7 : 7 ≤ c) (Fm : Flat m) (R : Roomy 32768 m) (hw : who = id ∨ who = keyToo) (q : SameOf Ks0 A id)
+/-- **The account was not paid**: nobody had the address of the record that says so, and it is made here. -/
+theorem place_ok (T : Tidy' S) (Y : SystemDoes S) (F : Flat g) (W : Walked g c A L D l) (c7 : 7 ≤ c) (Fm : Flat m) (R : Roomy 32768 m) (hw : who = id ∨ who = keyToo) (q : SameOf Ks0 A who)
     (len : ∀ i ∈ Ks0, aData + ((wd m (A i + aLen)).getD 0).toNat ≤ extOf L (i + 1)) (rd : ∀ p, input ≤ p → p + 8 ≤ D + l + 32 → ∃ x, wd m p = some x)
-    (N : ∀ x ∈ noteWs who, wd m x.1 = some (x.2.val ⟨baseOf A D l, fun _ => 0, fun _ => 0, g⟩)) {pl : UInt64} (hp : wd m zPlaceOut = some pl) (r : Runs S statements [leavePlace] m m') :
-    Keeps (recW (A 2) (A 0)) m m' ∧ Noted who g m m' A D l (counted_ ++ tableAt) ∧ Recorded S m "SSQESCAP" (A 1) (D + l) (A 2) (.ofNat (pl.toNat / 2048)) ∧
-      (OwnedAt m (A 2) (D + l) → bitOf m (A 2 + (aData + 8)) (pl.toNat % 2048) = false ∨ ∀ j, j < 4 → wd m (A 2 + (aOwner + 8 * j)) = some 0) := by
-  have lt : ∀ i ∈ Ks0, i < c := fun i hi => by have : ∀ i ∈ Ks0, i < 3 := by decide
+    (N : ∀ x ∈ noteWs who, wd m x.1 = some (x.2.val ⟨baseOf A D l, fun _ => 0, fun _ => 0, g⟩)) (r : Runs S statements [leavePlace (key + lit aKey)] m m') :
+    Keeps (recW (A 2) (A 0)) m m' ∧ Noted who g m m' A D l (counted_ ++ tableAt) ∧
+      Derived S (dgOf m (.ofNat (D + l))) [tagB "SSQESCAP", dgB (dgOf m (.ofNat (A 1 + aKey))), dgB (dgOf m (.ofNat (A 3 + aKey)))] (dgOf m (.ofNat (A 2 + aKey))) ∧ ∀ j, j < 4 → wd m (A 2 + (aOwner + 8 * j)) = some 0 := by
+  have lt : ∀ i ∈ Ks0, i < c := fun i hi => by have : ∀ i ∈ Ks0, i < 4 := by decide
                                                have := this i hi; omega
   obtain ⟨o, ε, k, eb, -, e0, H, log, ev⟩ := part_ok T Y F W Fm lt q len (begin_of N)
-    (show partRuns (regionsOf Ks0 id) [placeJ] (noteWs who) [leavePlace] (placeSays who) = true by rcases hw with rfl | rfl; exact place_runs.1; exact place_runs.2) r
-  have m0 : 0 ∈ regionsOf Ks0 id := by decide
-  have hb : ε.base 0 = heap := H.lay.heap
+    (show partRuns (regionsOf Ks0 who) [] (noteWs who) [leavePlace (key + lit aKey)] (placeSays who) = true by rcases hw with rfl | rfl; exact place_runs.1; exact place_runs.2) r
+  have m0 : 0 ∈ regionsOf Ks0 who := by rcases hw with rfl | rfl <;> decide
   have R' : Roomy 32768 ε.g0 := by rw [e0]; exact R
   have b3 : ε.base 3 = A 2 := by rw [eb]; exact base_acct (i := 2) (by decide)
   have b1 : ε.base 1 = A 0 := by rw [eb]; exact base_acct (i := 0) (by decide)
-  have i1 := acct_in W (i := 1) (by omega); have i2 := acct_in W (i := 2) (by omega)
+  have b4 : ε.base (who 3 + 1) = A 3 := by rw [eb, base_acct (by rcases hw with rfl | rfl <;> decide)]; exact (q.first 3 (by decide)).2.2.symm
+  have i1 := acct_in W (i := 1) (by omega); have i2 := acct_in W (i := 2) (by omega); have i3 := acct_in W (i := 3) (by omega)
   have i0 : input = 17179869184 := rfl
+  have ck : aKey = 8 := rfl
   unfold placeSays at k
   simp only [Bool.and_eq_true] at k
   obtain ⟨⟨⟨⟨k1, k2⟩, k3⟩, k4⟩, k5⟩ := k
   have K := onlyAt_ok H b3 b1 k1
-  have pz : (V.bin .rsh (heapV zPlaceOut) (.lit 11)).val ε = .ofNat (pl.toNat / 2048) := by
-    show (heapV zPlaceOut).val ε >>> ((11 : UInt64) &&& 63) = _
-    rw [heapV_val hb (by decide), e0, hp, Option.getD_some]
-    apply UInt64.toNat_inj.mp
-    have := pl.toNat_lt
-    rw [UInt64.toNat_shiftRight, show ((11 : UInt64) &&& 63).toNat % 64 = 11 from by decide, lit_toNat (by omega), Nat.shiftRight_eq_div_pow]
-  have rec_ := recorded_ok T (k := 2) m0 R' eb b3 H ⟨i1.1, i1.2.1, i1.2.2⟩ ⟨i2.1, i2.2.1⟩ (by rw [e0]; exact rd) log ev (name := "SSQESCAP") (p := zPlace) (len := 264) (pv := .bin .rsh (heapV zPlaceOut) (.lit 11))
-    ((Bool.or_eq_true_iff.1 k5).imp id fun h => (Bool.and_eq_true_iff.1 h).1)
-  rw [e0, pz] at rec_
-  rw [e0] at K
-  refine ⟨K, ⟨fun x hx => by rw [says_ok H m0 R' k2 x hx, note_val (ε' := ⟨baseOf A D l, fun _ => 0, fun _ => 0, g⟩) eb x hx], fun p hp => by rw [← e0]; exact still_ok H m0 R' k3 p hp, tag_run H m0 e0 k4⟩, rec_, fun _ => ?_⟩
-  rcases Bool.or_eq_true_iff.1 k5 with h | h
-  · -- It is made: nobody had it.
-    obtain ⟨e, he, h⟩ := List.any_eq_true.1 h
-    simp only [Bool.and_eq_true, decide_eq_true_eq] at h
-    obtain ⟨⟨⟨a1, a2⟩, -⟩, -⟩ := h
-    obtain ⟨gc, mc, Hc, did, -⟩ := ev e he
-    rw [a1] at did
-    have did : Created S (ε.base 1) (ε.base 3) (ε.base rProg) 3 264 gc mc := did
-    rw [b3] at did
-    have Kc := Hc.only_heap a2
-    rw [e0] at Kc
-    exact .inr fun j hj => by rw [← Kc.wd Fm (by simp only [aOwner]; omega) (heap_far (by omega))]; exact did.nobody j hj
-  · obtain ⟨e, he, h⟩ := List.any_eq_true.1 (Bool.and_eq_true_iff.1 h).2
-    simp only [Bool.and_eq_true, decide_eq_true_eq] at h
-    obtain ⟨⟨a1, a2⟩, a3⟩ := h
-    obtain ⟨gc, mc, Hc, did, -⟩ := ev e he
-    rw [a1] at did
-    obtain ⟨n, d, did⟩ := did
-    have Kc := Hc.only_heap a2
-    rw [e0] at Kc
-    have w := says_ok (s := ⟨e.cells, [], e.given⟩) Hc m0 R' a3
-    have zv : (at_ zPlaceOut).val gc = some pl := by
-      rw [at_val, w (zPlaceOut, heapV zPlaceOut) (by simp), heapV_val hb (by decide), e0, hp]; rfl
-    have rv : (at_ xRecord).val gc = some (.ofNat (A 2)) := by
-      rw [at_val, w (xRecord, .ptr 3 0) (by simp)]; show some (UInt64.ofNat (ε.base 3 + 0)) = _; rw [b3]; rfl
-    obtain ⟨u, e1, e2⟩ := Res.bind_ok did
-    have e1 : (must 352 (Kit.eq (.bin .and (.bin .rsh (w1 (at_ xRecord + .bin .rsh (.bin .and (at_ zPlaceOut) 0x7ff) 3) (aData + 8)) (.bin .and (.bin .and (at_ zPlaceOut) 0x7ff) 7)) 1) 0)).eval S statements (n + 1) d gc = .ok u := e1
-    have eu := (must_ok e1).2
-    rw [eu] at e1 e2
-    have pm : (pl &&& 0x7ff).toNat = pl.toNat % 2048 := by rw [UInt64.toNat_and, show (0x7ff : UInt64).toNat = 2 ^ 11 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod]
-    obtain ⟨-, b0, -⟩ := set_ok (a := A 2) (j := pl.toNat % 2048) (o := aData + 8) (v := pl &&& 0x7ff &&& 7) Hc.flat (by simp only [aData]; omega) (by decide)
-      (by
-        show ((at_ xRecord).val gc).bind (fun x => ((((at_ zPlaceOut).val gc).bind fun a => some (a &&& 0x7ff)).bind fun a => some (a >>> ((3 : UInt64) &&& 63))).map (x + ·)) = _
-        rw [rv, zv]
-        have : (pl &&& 0x7ff) >>> ((3 : UInt64) &&& 63) = .ofNat (pl.toNat % 2048 / 8) := by
-          apply UInt64.toNat_inj.mp
-          rw [UInt64.toNat_shiftRight, show ((3 : UInt64) &&& 63).toNat % 64 = 3 from by decide, pm, lit_toNat (by omega), Nat.shiftRight_eq_div_pow]
-        simp only [Option.bind_some, Option.map_some, this, ofNat_add])
-      (by show (((at_ zPlaceOut).val gc).bind fun a => some (a &&& 0x7ff)).bind (fun a => some (a &&& 7)) = _; rw [zv]; rfl)
-      (by rw [UInt64.toNat_and, pm, show (7 : UInt64).toNat = 2 ^ 3 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod]) e1 e2
-    refine .inl ?_
-    rw [← b0]; unfold bitOf
-    have : ¬ In [(heap, 32768)] (UInt64.ofNat (A 2 + (aData + 8) + pl.toNat % 2048 / 8)).toNat := fun ⟨w, hw', p1, p2⟩ => by
-      have h0 : heap = 12884901888 := rfl
-      cases List.mem_singleton.1 hw'; rw [lit_toNat (by simp only [aData]; omega)] at p1 p2; dsimp only at p1 p2; omega
-    rw [Kc.byte _ this]
+  have rec_ := recorded_ok T (k := 2) m0 R' eb b3 H ⟨i1.1, i1.2.1, i1.2.2⟩ ⟨i2.1, i2.2.1⟩ (by rw [e0]; exact rd) log ev (name := "SSQESCAP") (len := 8) (p := .ptr (who 3 + 1) aKey) (k2 := A 3 + aKey) (v := dgOf ε.g0 (.ofNat (A 3 + aKey)))
+    (by show UInt64.ofNat (ε.base _ + _) = _; rw [b4]) (fun _ K _ => K.dg (by rw [lit_toNat (by omega)]; exact heap_far (by omega)) (by rw [lit_toNat (by omega)]; omega)) (.inl k5)
+  rw [e0] at rec_ K
+  refine ⟨K, ⟨fun x hx => by rw [says_ok H m0 R' k2 x hx, note_val (ε' := ⟨baseOf A D l, fun _ => 0, fun _ => 0, g⟩) eb x hx], fun p hp => by rw [← e0]; exact still_ok H m0 R' k3 p hp, tag_run H m0 e0 k4⟩, rec_.1, ?_⟩
+  -- It is made: nobody had it.
+  obtain ⟨e, he, h⟩ := List.any_eq_true.1 k5
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+  obtain ⟨⟨⟨a1, a2⟩, -⟩, -⟩ := h
+  obtain ⟨gc, mc, Hc, did, -⟩ := ev e he
+  rw [a1] at did
+  have did : Created S (ε.base 1) (ε.base 3) (ε.base rProg) 3 8 gc mc := did
+  rw [b3] at did
+  have Kc := Hc.only_heap a2
+  rw [e0] at Kc
+  exact fun j hj => by rw [← Kc.wd Fm (by simp only [aOwner]; omega) (heap_far (by omega))]; exact did.nobody j hj
 
 /-- **What leaves an instance** is within what is held for it, together with all that left it before, as its record says. -/
 theorem port_ok (T : Tidy' S) (Y : SystemDoes S) (F : Flat g) (W : Walked g c A L D l) {i : Nat} (hi : i = 0 ∨ i = 1) (c8 : 8 + i ≤ c) (Fm : Flat m) (R : Roomy 32768 m) (hw : who = id ∨ who = keyToo) (q : SameOf [0, 1, 7 + i] A id)
     (len : ∀ j ∈ [0, 1, 7 + i], aData + ((wd m (A j + aLen)).getD 0).toNat ≤ extOf L (j + 1)) (rd : ∀ p, input ≤ p → p + 8 ≤ D + l + 32 → ∃ x, wd m p = some x)
-    (N : ∀ x ∈ noteWs who, wd m x.1 = some (x.2.val ⟨baseOf A D l, fun _ => 0, fun _ => 0, g⟩)) (ht : wd m (table + 56 + 8 * i) = some (.ofNat (A (7 + i)))) {pl am held : UInt64} (hp : i = 0 → wd m zBelow = some pl)
+    (N : ∀ x ∈ noteWs who, wd m x.1 = some (x.2.val ⟨baseOf A D l, fun _ => 0, fun _ => 0, g⟩)) (ht : wd m (table + 56 + 8 * i) = some (.ofNat (A (7 + i)))) {am held : UInt64}
     (hm : i = 0 → wd m (zBelow + 40) = some am) (hh : i = 0 → wd m (zBelow + 32) = some held) (r : Runs S statements [port i] m m') :
     Keeps (recW (A (7 + i)) (A 0)) m m' ∧ Noted who g m m' A D l (counted_ ++ (if i = 0 then [table + 64] else [])) ∧
-      (i = 0 → Recorded S m "SSQWENT1" (A 1) (D + l) (A 7) pl ∧ am ≤ held ∧ ((∀ j, j < 4 → wd m (A 7 + (aOwner + 8 * j)) = some 0) ∨ ∃ x, wd m (A 7 + wPaid) = some x ∧ x.toNat + am.toNat ≤ held.toNat)) := by
+      (i = 0 → Recorded S m "SSQWENT1" (A 1) (D + l) (A 7) (dgOf m (.ofNat zBelow)) ∧ am ≤ held ∧ ((∀ j, j < 4 → wd m (A 7 + (aOwner + 8 * j)) = some 0) ∨ ∃ x, wd m (A 7 + wPaid) = some x ∧ x.toNat + am.toNat ≤ held.toNat)) := by
   have lt : ∀ j ∈ [0, 1, 7 + i], j < c := fun j hj => by simp only [List.mem_cons, List.not_mem_nil, or_false] at hj; omega
   have run : partRuns (regionsOf [0, 1, 7 + i] id) [] (portWs who i) [port i] (portSays who i) = true := by
     rcases hw with rfl | rfl <;> rcases hi with rfl | rfl
@@ -274,14 +236,24 @@ theorem port_ok (T : Tidy' S) (Y : SystemDoes S) (F : Flat g) (W : Walked g c A 
   rw [e0] at K
   refine ⟨K, ⟨fun x hx => by rw [says_ok H m0 R' k2 x hx, note_val (ε' := ⟨baseOf A D l, fun _ => 0, fun _ => 0, g⟩) eb x hx], fun p hp => by rw [← e0]; exact still_ok H m0 R' k3 p hp, tag_run H m0 e0 k4⟩, fun ei => ?_⟩
   subst ei
-  have hp := hp rfl; have hm := hm rfl; have hh := hh rfl
-  have k5 : ([⟨.le, heapV (zBelow + 40), heapV (zBelow + 32), true⟩] ∈ o.at_.sym.facts) ∧ (madeSays 8 "SSQWENT1" zBelow 4 64 (heapV zBelow) o = true ∨ (thereSays_ 8 "SSQWENT1" zBelow 4 (heapV zBelow) o = true ∧ paidSays 8 o = true)) := by
+  have hm := hm rfl; have hh := hh rfl
+  have k5 : ([⟨.le, heapV (zBelow + 40), heapV (zBelow + 32), true⟩] ∈ o.at_.sym.facts) ∧ (madeSays 8 "SSQWENT1" (.lit (.ofNat zBelow)) 64 o = true ∨ (thereSays_ 8 "SSQWENT1" (.lit (.ofNat zBelow)) o = true ∧ paidSays 8 o = true)) := by
     simpa only [bne_self_eq_false, Bool.false_or, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] using k5
-  have vp : (heapV zBelow).val ε = pl := by rw [heapV_val hb (by decide), e0, hp]; rfl
   have vm : (heapV (zBelow + 40)).val ε = am := by rw [heapV_val hb (by decide), e0, hm]; rfl
   have vh : (heapV (zBelow + 32)).val ε = held := by rw [heapV_val hb (by decide), e0, hh]; rfl
-  have rec_ := recorded_ok T (k := 7) m0 R' eb b8 H ⟨i1.1, i1.2.1, i1.2.2⟩ ⟨i7.1, i7.2.1⟩ (by rw [e0]; exact rd) log ev (name := "SSQWENT1") (p := zBelow) (len := 64) (pv := heapV zBelow) (k5.2.imp id (·.1))
-  rw [e0, vp] at rec_
+  have rec_ := recorded_ok T (k := 7) m0 R' eb b8 H ⟨i1.1, i1.2.1, i1.2.2⟩ ⟨i7.1, i7.2.1⟩ (by rw [e0]; exact rd) log ev (name := "SSQWENT1") (len := 64) (p := .lit (.ofNat zBelow)) (k2 := zBelow) (v := dgOf ε.g0 (.ofNat zBelow)) rfl
+    (fun {s q} Hq _ held => by
+      have held : still_ [zBelow, zBelow + 8, zBelow + 16, zBelow + 24] s.cells = true := (Bool.or_eq_true_iff.1 held).resolve_left (by simp)
+      have w := still_ok Hq m0 R' held
+      have cz : zBelow = 12884904792 := rfl
+      have ch : heap = 12884901888 := rfl
+      refine Life.dg4_congr fun j hj => ?_
+      obtain ⟨x, hx⟩ := R'.word H.flat0 (p := zBelow + 8 * j) (by omega) (by omega)
+      have hq : wd q (zBelow + 8 * j) = some x := by
+        rw [← hx]; refine w _ ?_
+        rcases (by omega : j = 0 ∨ j = 1 ∨ j = 2 ∨ j = 3) with rfl | rfl | rfl | rfl <;> simp
+      rw [ofNat_add, wAt_load Hq.flat hq, wAt_load H.flat0 hx]) (k5.2.imp id (·.1))
+  rw [e0] at rec_
   have f0 := H.fact k5.1
   simp only [Fact.holds, evalJcc64, decide_eq_true_eq] at f0
   rw [vm, vh] at f0
@@ -460,69 +432,8 @@ theorem st_at {n d x o a : Nat} {v : E} (F : Flat m) (ho : o < 32768) (ha : a + 
   rw [lit_toNat ha] at K
   exact ⟨y, hy, store_load F e', K⟩
 
-def placePre : List Stm := leavePlace.list.take 2
-def placeSeeds : List (E × E) := [(lit (nameAt 0), 8), (vault + lit aKey, 32), (lit zPlace, 4)]
-def placeThere : Stm := .all [findPda placeSeeds, isPda 351 (at_ xRecord), must 357 (Kit.lt (8 + .bin .rsh (.bin .and (at_ zPlaceOut) 0x7ff) 3) (w8 (at_ xRecord) aLen))]
-theorem place_text : leavePlace.list = (placePre ++ [ifOwned (at_ xRecord) placeThere (.all [create (at_ xLander) (at_ xRecord) placeSeeds (lit 264), .st .b8 (at_ xRecord) aData (.lit (word "SSQESCAP"))])]) ++ leavePlace.list.drop 3 := rfl
-def placeOld : List Stm := placePre ++ (asksOwner (at_ xRecord) ++ ([.unless (Kit.ne (at_ zOne) 1) placeThere] ++ [must 0 (Kit.ne (at_ zOne) 0)]))
-def placeNew : List Stm := placePre ++ (asksOwner (at_ xRecord) ++ ([.unless (Kit.ne (at_ zOne) 1) placeThere] ++ ([must 0 (Kit.eq (at_ zOne) 0)] ++ (create (at_ xLander) (at_ xRecord) placeSeeds (lit 264)).list.take 5)))
-theorem place_two : (partRuns (regionsOf Ks0 id) [] (noteWs id) placeOld (oldSays 3 xRecord [zPlaceOut]) = true ∧ partRuns (regionsOf Ks0 id) [] (noteWs keyToo) placeOld (oldSays 3 xRecord [zPlaceOut]) = true) ∧
-    (partRuns (regionsOf Ks0 id) [] (noteWs id) placeNew (newSays 3 264 xRecord [zPlaceOut]) = true ∧ partRuns (regionsOf Ks0 id) [] (noteWs keyToo) placeNew (newSays 3 264 xRecord [zPlaceOut]) = true) ∧ createRuns 1 3 3 (.lit (.ofNat 264)) = true := by decide +kernel
-
-/-- **The place's bit is set**, and no other of the record's: as they were in a record that was there, and none in one that is made. -/
-theorem place_after (T : Tidy' S) (Y : SystemDoes S) (F : Flat g) (W : Walked g c A L D l) (c7 : 7 ≤ c) (Fm : Flat m) (R : Roomy 32768 m) (hw : who = id ∨ who = keyToo) (q : SameOf Ks0 A id)
-    (len : ∀ i ∈ Ks0, aData + ((wd m (A i + aLen)).getD 0).toNat ≤ extOf L (i + 1)) (rd : ∀ p, input ≤ p → p + 8 ≤ D + l + 32 → ∃ x, wd m p = some x)
-    (N : ∀ x ∈ noteWs who, wd m x.1 = some (x.2.val ⟨baseOf A D l, fun _ => 0, fun _ => 0, g⟩)) {pl : UInt64} (hp : wd m zPlaceOut = some pl) (r : Runs S statements [leavePlace] m m') :
-    (OwnedAt m (A 2) (D + l) ∧ ∀ j, j < 2048 → bitOf m' (A 2 + (aData + 8)) j = (bitOf m (A 2 + (aData + 8)) j || decide (j = pl.toNat % 2048))) ∨
-      ((∀ j, j < 4 → wd m (A 2 + (aOwner + 8 * j)) = some 0) ∧ ∀ j, j < 2048 → bitOf m' (A 2 + (aData + 8)) j = decide (j = pl.toNat % 2048)) := by
-  have lt : ∀ i ∈ Ks0, i < c := fun i hi => by have : ∀ i ∈ Ks0, i < 3 := by decide
-                                               have := this i hi; omega
-  have i2 := acct_in W (i := 2) (by omega)
-  have i0 : input = 17179869184 := rfl
-  have h0 : heap = 12884901888 := rfl
-  have cd : aData = 88 := rfl
-  have wr : wd m xRecord = some (.ofNat (A 2)) := by
-    rw [N (xRecord, .ptr 3 0) (by simp [noteWs])]; show some (UInt64.ofNat (baseOf A D l 3 + 0)) = _; rw [base_acct (i := 2) (by decide)]; rfl
-  have r := r.list
-  rw [place_text] at r
-  obtain ⟨u, r1, r2⟩ := Runs.cut r
-  obtain ⟨st, h⟩ := own_or_new T Y F W Fm R lt q len rd (begin_of N) (k := 2) (x := xRecord) (len := 264) (ps := [zPlaceOut]) (by decide) (by omega) wr (by decide) rfl (by decide) rfl (by decide) (by decide) (name := "SSQESCAP")
-    (show partRuns (regionsOf Ks0 id) [] (noteWs who) placeOld _ = true by rcases hw with rfl | rfl; exact place_two.1.1; exact place_two.1.2)
-    (show partRuns (regionsOf Ks0 id) [] (noteWs who) placeNew _ = true by rcases hw with rfl | rfl; exact place_two.2.1.1; exact place_two.2.1.2) place_two.2.2 r1
-  have Fu : Flat u := by rcases h with ⟨-, K⟩ | ⟨-, K, -⟩ <;> exact K.flat
-  have zv : (at_ zPlaceOut).val u = some pl := by rw [at_val, st zPlaceOut (by simp), hp]
-  have rv : (at_ xRecord).val u = some (.ofNat (A 2)) := by rw [at_val, st xRecord (by simp), wr]
-  obtain ⟨n1, d1, u1, e1, r3⟩ := Runs.cons (k := leavePlace.list.drop 4) (b := must 352 (Kit.eq (.bin .and (.bin .rsh (w1 (at_ xRecord + .bin .rsh (.bin .and (at_ zPlaceOut) 0x7ff) 3) (aData + 8)) (.bin .and (.bin .and (at_ zPlaceOut) 0x7ff) 7)) 1) 0)) r2
-  have eu := (must_ok e1).2
-  rw [eu] at e1 r3
-  obtain ⟨n2, d2, e2⟩ := r3.single
-  have pm : (pl &&& 0x7ff).toNat = pl.toNat % 2048 := by rw [UInt64.toNat_and, show (0x7ff : UInt64).toNat = 2 ^ 11 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod]
-  obtain ⟨-, -, b1⟩ := set_ok (a := A 2) (j := pl.toNat % 2048) (o := aData + 8) (v := pl &&& 0x7ff &&& 7) Fu (by omega) (by decide)
-    (by
-      show ((at_ xRecord).val u).bind (fun x => ((((at_ zPlaceOut).val u).bind fun a => some (a &&& 0x7ff)).bind fun a => some (a >>> ((3 : UInt64) &&& 63))).map (x + ·)) = _
-      rw [rv, zv]
-      have : (pl &&& 0x7ff) >>> ((3 : UInt64) &&& 63) = .ofNat (pl.toNat % 2048 / 8) := by
-        apply UInt64.toNat_inj.mp
-        rw [UInt64.toNat_shiftRight, show ((3 : UInt64) &&& 63).toNat % 64 = 3 from by decide, pm, lit_toNat (by omega), Nat.shiftRight_eq_div_pow]
-      simp only [Option.bind_some, Option.map_some, this, ofNat_add])
-    (by show (((at_ zPlaceOut).val u).bind fun a => some (a &&& 0x7ff)).bind (fun a => some (a &&& 7)) = _; rw [zv]; rfl)
-    (by rw [UInt64.toNat_and, pm, show (7 : UInt64).toNat = 2 ^ 3 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod]) e1 e2
-  rcases h with ⟨own, K⟩ | ⟨no, -, z⟩
-  · refine .inl ⟨own, fun j hj => ?_⟩
-    rw [b1 j (by omega)]
-    unfold bitOf
-    have : ¬ In [(heap, 32768)] (UInt64.ofNat (A 2 + (aData + 8) + j / 8)).toNat := fun ⟨w, hw', p1, p2⟩ => by
-      cases List.mem_singleton.1 hw'; rw [lit_toNat (by omega)] at p1 p2; dsimp only at p1 p2; omega
-    rw [K.byte _ this]
-  · refine .inr ⟨no, fun j hj => ?_⟩
-    rw [b1 j (by omega)]
-    have := z (8 + j / 8) (by omega) (by omega)
-    rw [show A 2 + aData + (8 + j / 8) = A 2 + (aData + 8) + j / 8 by omega] at this
-    unfold bitOf
-    rw [this, show (0 : UInt8).toNat = 0 from rfl, Nat.zero_testBit, Bool.false_or]
-
 def wentPre : List Stm := (port 0).list.take 2
-def wentSeeds : List (E × E) := [(lit (nameAt 0), 8), (vault + lit aKey, 32), (lit zBelow, 4)]
+def wentSeeds : List (E × E) := [(lit (nameAt 0), 8), (vault + lit aKey, 32), (lit zBelow, 32)]
 def wentThere : Stm := .all [findPda wentSeeds, isPda 353 (at_ (table + 56)), must 358 (Kit.eq (w8 (at_ (table + 56)) aLen) (lit wentLen)), must 356 (Kit.eq (w8 (at_ (table + 56)) aData) (.lit (word "SSQWENT1")))]
 theorem went_text : (port 0).list = (wentPre ++ [ifOwned (at_ (table + 56)) wentThere (.all [create (at_ xLander) (at_ (table + 56)) wentSeeds (lit 64), .st .b8 (at_ (table + 56)) aData (.lit (word "SSQWENT1"))])]) ++ (port 0).list.drop 3 := rfl
 def wentOld : List Stm := wentPre ++ (asksOwner (at_ (table + 56)) ++ ([.unless (Kit.ne (at_ zOne) 1) wentThere] ++ [must 0 (Kit.ne (at_ zOne) 0)]))
@@ -637,13 +548,6 @@ theorem draw_frame (T : Tidy' S) (Y : SystemDoes S) (F : Flat g) (W : Walked g c
   | word w r o v => simp only [Bool.and_eq_true, decide_eq_true_eq] at ok; have := far ok.1; simp only [Cell.range]; omega
   | gone r o k => simp only [Bool.and_eq_true, decide_eq_true_eq] at ok; have := far ok.1; simp only [Cell.range]; omega
   | tail r o => simp only [Bool.and_eq_true, decide_eq_true_eq] at ok; have := far ok.1; simp only [Cell.range]; omega
-
-theorem bit_off {W' : List (Nat × Nat)} (K : Keeps W' m m') {a j : Nat} (ha : a + j < 2 ^ 63) (o : Off W' (a + j / 8) 1) : bitOf m' a j = bitOf m a j := by
-  unfold bitOf
-  have : ¬ In W' (UInt64.ofNat (a + j / 8)).toNat := fun ⟨w, hw, p1, p2⟩ => by
-    rw [lit_toNat (by omega)] at p1 p2
-    have := o w hw; omega
-  rw [K.byte _ this]
 
 theorem dg4At_words {p q : Nat} (h : ∀ j, j < 4 → wd m' (p + 8 * j) = wd m (q + 8 * j)) : dgAt4 m' (.ofNat p) = dgAt4 m (.ofNat q) := by
   have e : ∀ (g : GuestMem) (p : Nat), dgAt4 g (.ofNat p) = ⟨((wd g p).getD 0).toBitVec, ((wd g (p + 8)).getD 0).toBitVec, ((wd g (p + 16)).getD 0).toBitVec, ((wd g (p + 24)).getD 0).toBitVec⟩ := fun g p => by
