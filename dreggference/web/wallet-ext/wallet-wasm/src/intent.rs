@@ -424,6 +424,7 @@ choice! {
     pub enum Request {
         Message { message: Bytes },
         Transaction { transaction: Bytes },
+        Custody(Box<crate::custody::Custody>),
         Leg(Leg),
         Handover(Handover),
         Gate(Box<GateLeg>),
@@ -870,6 +871,17 @@ fn read(r: &Request, pins: &Pins, me: &Account, notes: &NoteKeys) -> Result<Read
             let effects = vec![info("Text", text), warn("What this is good for", "whoever has the signature can show that you signed this text. It moves nothing on Solana")];
             Ok(Read { title: "Sign a text".into(), effects, signs: Signs::Message(message.0.clone()) })
         }
+        Request::Custody(c) => {
+            let built = c.build(pins, me.public_key.0)?;
+            let wire = built.wire.0;
+            // One payer. V1 signs the prefix through the last instruction, legacy the message after the signature.
+            let (at, message) = if wire[0] == 0x81 {
+                (wire.len() - 64, wire[..wire.len() - 64].to_vec())
+            } else {
+                (1, wire[65..].to_vec())
+            };
+            Ok(Read { title: "Solana vault transaction".into(), effects: built.effects, signs: Signs::Transaction { wire, at, message } })
+        }
         Request::Transaction { transaction } => {
             let (n, at, m) = split(&transaction.0).ok_or("not a transaction")?;
             let msg = Message::parse(m).filter(|m| m.signers == n).ok_or("a transaction the wallet does not read")?;
@@ -987,7 +999,11 @@ fn read(r: &Request, pins: &Pins, me: &Account, notes: &NoteKeys) -> Result<Read
 pub fn review(r: &Request, pins: &Pins, me: &Account, notes: &NoteKeys) -> Review {
     match read(r, pins, me, notes) {
         Ok(x) => {
-            let blockhash = if let Signs::Transaction { message, .. } = &x.signs { Message::parse(message).and_then(|m| m.blockhash(pins)).map(Hex) } else { None };
+            let blockhash = match (r, &x.signs) {
+                (Request::Custody(c), _) => Some(c.blockhash),
+                (_, Signs::Transaction { message, .. }) => Message::parse(message).and_then(|m| m.blockhash(pins)).map(Hex),
+                _ => None,
+            };
             Review { title: x.title, shown: Hex(x.signs.shown()), effects: x.effects, refused: None, blockhash }
         }
         Err(why) => Review {

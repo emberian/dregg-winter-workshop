@@ -147,12 +147,16 @@ fn le(b: &[u8], at: usize) -> u64 {
 }
 
 /// The address of the pinned program with these seeds: of the first bump, from 255 down, whose digest is no point of the curve.
-fn derived(seeds: &[&[u8]], program: &Address) -> Address {
+pub(crate) fn derived(seeds: &[&[u8]], program: &Address) -> Address {
+    with_bump(seeds, program).0
+}
+
+pub(crate) fn with_bump(seeds: &[&[u8]], program: &Address) -> (Address, u8) {
     let at = |bump: u8| -> Address {
         let h = seeds.iter().fold(Sha256::new(), |h, s| h.chain_update(s));
         h.chain_update([bump]).chain_update(program).chain_update(b"ProgramDerivedAddress").finalize().into()
     };
-    (0..=255).rev().map(at).find(|a| VerifyingKey::from_bytes(a).is_err()).expect("half of all digests are no points")
+    (0..=255).rev().map(|b| (at(b), b)).find(|(a, _)| VerifyingKey::from_bytes(a).is_err()).expect("half of all digests are no points")
 }
 
 fn batch_record(pins: &Pins, seq: u64) -> Result<Address, String> {
@@ -224,6 +228,27 @@ fn transaction(payer: &Address, blockhash: &Address, call: Instruction<'_>) -> B
 
 /// The same with these instructions alone, for L1 or for the ledger, by its lifetime.
 fn message(payer: &Address, lifetime: &Address, instructions: &[Instruction<'_>]) -> Bytes {
+    compile(payer, lifetime, instructions, false)
+}
+
+/// A single custody instruction. The encrypted inbox exceeds a legacy packet even with an empty body.
+pub(crate) fn custody_transaction(
+    payer: &Address, lifetime: &Address, program: Address,
+    metas: &[dsig_solana_wire::bridge_vault::V3AccountMeta], data: Vec<u8>,
+) -> Bytes {
+    let accounts: Vec<_> = metas.iter().map(|m| (m.pubkey, m.is_signer, m.is_writable)).collect();
+    let call = Instruction { program, accounts: &accounts, data };
+    if call.data.len() > 1232 {
+        compile(payer, lifetime, &[call], true)
+    } else {
+        let budget = Instruction { program: BUDGET, accounts: &[], data: [&[2][..], &CUSTODY_UNITS.to_le_bytes()].concat() };
+        message(payer, lifetime, &[budget, call])
+    }
+}
+
+const CUSTODY_UNITS: u32 = 1_400_000;
+
+fn compile(payer: &Address, lifetime: &Address, instructions: &[Instruction<'_>], v1: bool) -> Bytes {
     let all = || instructions.iter();
     let mut keys = vec![(*payer, true, true)];
     for (k, signs, written) in all().flat_map(|i| i.accounts.iter().copied()).chain(all().map(|i| (i.program, false, false))) {
@@ -236,7 +261,30 @@ fn message(payer: &Address, lifetime: &Address, instructions: &[Instruction<'_>]
     let count = |f: fn(&(Address, bool, bool)) -> bool| keys.iter().filter(|e| f(e)).count() as u8;
     let at = |k: &Address| keys.iter().position(|e| e.0 == *k).expect("a key of the message") as u8;
     let signers = count(|e| e.1);
-    let mut out = [vec![signers], vec![0; 64 * signers as usize], vec![signers, count(|e| e.1 && !e.2), count(|e| !e.1 && !e.2)]].concat();
+    let header = [signers, count(|e| e.1 && !e.2), count(|e| !e.1 && !e.2)];
+    if v1 {
+        // SIMD-0385. Fixed-width instruction headers precede all payloads.
+        // Bits 2 and 3 request compute and loaded account bytes. Both default to zero.
+        let mut out = vec![0x81];
+        out.extend(header);
+        out.extend(12u32.to_le_bytes());
+        out.extend(lifetime);
+        out.extend([instructions.len() as u8, keys.len() as u8]);
+        keys.iter().for_each(|e| out.extend(e.0));
+        out.extend(CUSTODY_UNITS.to_le_bytes());
+        out.extend((64u32 << 20).to_le_bytes());
+        for i in all() {
+            out.extend([at(&i.program), i.accounts.len() as u8]);
+            out.extend((i.data.len() as u16).to_le_bytes());
+        }
+        for i in all() {
+            out.extend(i.accounts.iter().map(|a| at(&a.0)));
+            out.extend(&i.data);
+        }
+        out.resize(out.len() + 64 * signers as usize, 0);
+        return Bytes(out);
+    }
+    let mut out = [vec![signers], vec![0; 64 * signers as usize], header.to_vec()].concat();
     compact(&mut out, keys.len());
     keys.iter().for_each(|e| out.extend(e.0));
     out.extend(lifetime);

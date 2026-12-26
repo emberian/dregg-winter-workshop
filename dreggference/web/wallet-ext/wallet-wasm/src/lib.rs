@@ -18,6 +18,7 @@
 pub mod json;
 
 pub mod credentials;
+pub mod custody;
 pub mod disclose;
 pub mod engine;
 pub mod guardian;
@@ -154,6 +155,12 @@ choice! {
         Places { pins: intent::Pins, seq: Option<json::Num>, account: Option<Hex<32>> },
         /// What the pinned vault's account on L1 says. The blob is its data.
         Vault,
+        /// V3 account and record addresses. The blob is the pinned vault account.
+        VaultV3 { pins: intent::Pins, seq: Option<json::Num> },
+        /// Seal without a ticket or position. The blob is the pinned vault account.
+        SealL1 { pins: intent::Pins, key: json::Bytes, plaintext: json::Bytes, random: Hex<32> },
+        /// The unsigned wire of a typed custody request.
+        VaultTransaction { pins: intent::Pins, custody: Box<custody::Custody>, me: Option<Hex<32>> },
         /// The same of an account that a node shows. The blob is the [`light::Package`] of the last batch that it has settled, of `light` bytes, and then its data.
         SettledVault { anchor: Hex<{ light::ANCHOR_BYTES }>, light: usize },
         /// What the shell of `account` says. The blob is its data.
@@ -267,6 +274,9 @@ pub fn call(request: &[u8], blob: &[u8]) -> Result<Value, String> {
         }
         Call::Places { pins, seq, account } => out(node::places(&pins, seq, account)?),
         Call::Vault => out(node::vault(blob)?),
+        Call::VaultV3 { pins, seq } => out(custody::head(&pins, blob, seq)?),
+        Call::SealL1 { pins, key, plaintext, random } => out(custody::seal(&pins, blob, &key.0, &plaintext.0, &random.0)?),
+        Call::VaultTransaction { pins, custody, me } => out(custody.build(&pins, asker(me)?)?.wire),
         Call::SettledVault { anchor, light } => {
             let (package, data) = blob.split_at_checked(light).ok_or("Not a vault with its evidence.")?;
             out(light::settled(&anchor.0, package, data)?)

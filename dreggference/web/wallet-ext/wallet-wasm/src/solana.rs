@@ -58,9 +58,9 @@ const fn unbase58(s: &str) -> Address {
 
 pub const SYSTEM: Address = [0; 32];
 pub const BUDGET: Address = unbase58("ComputeBudget111111111111111111111111111111");
-const TOKEN: Address = unbase58("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
-const TOKEN_2022: Address = unbase58("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb");
-const ASSOCIATED: Address = unbase58("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
+pub(crate) const TOKEN: Address = unbase58("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
+pub(crate) const TOKEN_2022: Address = unbase58("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb");
+pub(crate) const ASSOCIATED: Address = unbase58("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
 const MEMO: Address = unbase58("MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr");
 
 /// How an instruction begins by which a program sends its account to the other side of a bridge, or fetches it: `solana_crossing::{TAG, LEAVE, FETCH}`.

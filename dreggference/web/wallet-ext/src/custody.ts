@@ -1,0 +1,210 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Direct Solana custody, including when the sequencer cannot serve a request.
+// All keys are 32-byte lower-case hex. All amounts are in the smallest unit.
+import { keccak_256 } from "@noble/hashes/sha3.js";
+import type { Party, Payer } from "./ledger.ts";
+import type { Network } from "./wallet.ts";
+import { type NodeBatch, Node, Solana, Unanswered, actionJson, type Receipt } from "./node.ts";
+import { address32, base58, concat, encode, hex, unhex } from "./wire.ts";
+
+export type VaultHead = {
+  epoch: string; epochEncKeyHash: string; inboxSeq: string; consumedSeq: string; batchSeq: string;
+  frozen: boolean; stateRoot: string; decider: string; inbox: string; outbox: string;
+};
+export type Enqueued = { inboxSeq: string; inbox: string; signature: string };
+export type ExitProof = {
+  batch: bigint; index: bigint; amount: bigint; recipient: string; mint?: string;
+  /** From leaf to root, exactly eleven 32-byte hashes. */
+  siblings: readonly string[];
+};
+type Reader = Pick<Party, "account" | "network" | "core" | "approve">;
+type Snapshot = { data: Uint8Array; head: VaultHead };
+const SOL = "00".repeat(32);
+const TOKEN = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
+const TOKEN_2022 = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
+
+const tag = (text: string) => new TextEncoder().encode(text);
+const le = (x: bigint) => {
+  if (x < 0n || x > 0xffffffffffffffffn) throw new Error("Not an unsigned 64-bit integer.");
+  const b = new Uint8Array(8);
+  new DataView(b.buffer).setBigUint64(0, x, true);
+  return b;
+};
+
+/** Convert the node's published native exits to the V3 tree. A call can be a
+ * sibling of a value exit. Only the supplied value is claimed, after WASM
+ * checks the path against Solana. Empty subtrees are shared at each level. */
+export function nativeExitProof(vault: string, batch: bigint, exits: NodeBatch["exits"], index: number): ExitProof {
+  const x = exits[index];
+  if (!x || x.kind === 1 || exits.length > 2048) throw new Error("No native value exit at this index.");
+  const settler = hex(tag("SSQ exit to whoever settled this"));
+  const to = (e: typeof x) => e.kind === 0 && e.recipient_hex === settler ? "ff".repeat(32) : e.recipient_hex;
+  const leaf = concat([tag("SSQEXIT3"), unhex(vault), le(batch)]), zero = unhex(SOL);
+  let layer = exits.map((e, i) => {
+    // l1_clean::leaves pays every non-call as lamports, including returned entries.
+    return keccak_256(concat([leaf, le(BigInt(i)), zero, le(BigInt(e.lamports)), le(0n), unhex(to(e)), e.kind === 1 ? unhex(e.what_hex) : zero]));
+  });
+  const node = tag("SSQENOD3"), parent = (a: Uint8Array, b: Uint8Array) => keccak_256(concat([node, a, b]));
+  const siblings = [];
+  let empty = zero;
+  for (let d = 0; d < 11; d++) {
+    siblings.push(hex(layer[(index >> d) ^ 1] ?? empty));
+    const next = [];
+    for (let i = 0; i < layer.length; i += 2) next.push(parent(layer[i]!, layer[i + 1] ?? empty));
+    layer = next;
+    empty = parent(empty, empty);
+  }
+  return { batch, index: BigInt(index), recipient: to(x), amount: BigInt(x.lamports), siblings };
+}
+
+/** A client for one pinned vault. The program checks the accounts again on execution. */
+export class CleanVault {
+  readonly #wallet: Reader;
+  readonly #network: Network;
+  readonly #rpc: Solana;
+  readonly #pins: { bridge: string; vault: string };
+
+  constructor(wallet: Reader, network: Network) {
+    this.#wallet = wallet;
+    this.#network = network;
+    // Do not ask the refusing sequencer to supply the vault's encryption key
+    // or forward the transaction. Preserve the wallet's local relay policy.
+    const local = ["localhost", "127.0.0.1"].includes(new URL(network.sequencer).hostname);
+    this.#rpc = new Solana(network.rpc, local ? network.sequencer : undefined);
+    this.#pins = { bridge: network.bridge, vault: network.vault };
+  }
+
+  async #account(key: string, owner: string): Promise<Uint8Array> {
+    const a = await this.#rpc.account(base58(key));
+    if (!a || address32(a.owner) !== owner) throw new Error("Missing Solana account or wrong owner for " + base58(key));
+    return a.data;
+  }
+
+  async #read(seq?: bigint): Promise<Snapshot> {
+    const data = await this.#account(this.#pins.vault, this.#pins.bridge);
+    const head = this.#wallet.core.call<VaultHead>({ vaultV3: { pins: this.#pins, seq } }, data);
+    return { data, head };
+  }
+
+  /** Return the next inbox PDA or look up both record addresses at a specific sequence. */
+  async head(seq?: bigint): Promise<VaultHead> { return (await this.#read(seq)).head; }
+
+  async #asset(mint: string) {
+    if (mint === SOL) return { decimals: 0, token2022: false };
+    const a = await this.#rpc.account(base58(mint));
+    if (!a || (a.owner !== TOKEN && a.owner !== TOKEN_2022) || a.data.length < 82 || a.data[45] !== 1) throw new Error("Invalid SPL mint.");
+    return { decimals: a.data[44]!, token2022: a.owner === TOKEN_2022 };
+  }
+
+  async #send(s: Snapshot, operation: object, token2022 = false, tokenAccount?: string, by?: Payer): Promise<string> {
+    const blockhash = address32(await this.#rpc.blockhash()), w = this.#wallet, n = await w.network();
+    if (n?.vault !== this.#pins.vault || n.bridge !== this.#pins.bridge || n.rpc !== this.#network.rpc) throw new Error("The pinned vault changed.");
+    const custody = encode({ vault: s.data, operation, blockhash, token2022, tokenAccount });
+    const me = by?.publicKey ?? w.account?.publicKey;
+    if (!me) throw new Error("The wallet is locked.");
+    const transaction = w.core.call<string>({ vaultTransaction: { pins: this.#pins, custody, me } });
+    const signed = by ? await by.sign(transaction) : (await w.approve({ custody })).signedTransaction;
+    if (typeof signed !== "string") throw new Error("The wallet did not sign.");
+    const at = transaction.startsWith("81") ? transaction.length - 128 : 2;
+    if (signed.length !== transaction.length || signed.slice(0, at) !== transaction.slice(0, at) ||
+        signed.slice(at + 128) !== transaction.slice(at + 128)) throw new Error("The signed transaction changed.");
+    return this.#rpc.send(unhex(signed));
+  }
+
+  async #enqueue(start: Snapshot, operation: object, token2022 = false, source?: string, by?: Payer): Promise<Enqueued> {
+    let s = start;
+    for (let tries = 1; ; tries++) {
+      const { inboxSeq, inbox } = s.head;
+      try {
+        return { inboxSeq, inbox, signature: await this.#send(s, operation, token2022, source, by) };
+      } catch (e) {
+        // A missing response could mean it landed. Only a definite refusal and a
+        // moved PDA permit a new signature. Never reseal for a different epoch.
+        if (tries === 3 || e instanceof Unanswered || !(e instanceof Error) || !/^Solana(:| refused)/.test(e.message)) throw e;
+        s = await this.#read();
+        if (BigInt(s.head.inboxSeq) <= BigInt(inboxSeq)) throw e;
+      }
+    }
+  }
+
+  /** Deposit SOL or SPL tokens. The wallet funds the first reserve, if needed. */
+  async deposit(to: string, amount: bigint, mint = SOL, source?: string, by?: Payer): Promise<Enqueued> {
+    const { decimals, token2022 } = await this.#asset(mint);
+    return this.#enqueue(await this.#read(), { deposit: { to, amount, mint, decimals } }, token2022, source, by);
+  }
+
+  /** Already signed MempoolAction JSON or a serialized SealedPayload. */
+  async force(plaintext: Uint8Array, key = this.#network.l1EpochKey): Promise<Enqueued> {
+    if (!key) throw new Error("This network has no L1 epoch public key.");
+    if (!plaintext.length || plaintext.length > 568) throw new Error("A forced action must fit in 568 bytes.");
+    const message = plaintext.slice();
+    const s = await this.#read(), random = crypto.getRandomValues(new Uint8Array(32));
+    let envelope: string;
+    try { envelope = this.#wallet.core.call<string>({ sealL1: { pins: this.#pins, key, plaintext: message, random } }, s.data); }
+    finally { random.fill(0); message.fill(0); }
+    return this.#enqueue(s, { force: { envelope } });
+  }
+
+  /** The program closes the outbox when the last exit is paid. */
+  async claimed(batch: bigint, index: number): Promise<boolean> {
+    const h = await this.head(batch);
+    if (BigInt(h.batchSeq) <= batch) return false;
+    const a = await this.#rpc.account(base58(h.outbox));
+    if (!a) return true;
+    const d = a.data;
+    if (address32(a.owner) !== this.#pins.bridge || d.length !== 344 || hex(d.subarray(0, 8)) !== hex(tag("SSQOUTBX")) ||
+        !Number.isInteger(index) || index < 0 || index >= 2048 || BigInt(index) >= new DataView(d.buffer, d.byteOffset).getBigUint64(72, true)) {
+      throw new Error("Invalid exit or outbox.");
+    }
+    return (d[88 + (index >> 3)]! & (1 << (index & 7))) !== 0;
+  }
+
+  async claimExit(proof: ExitProof, destination?: string, by?: Payer): Promise<string> {
+    const s = await this.#read(proof.batch), mint = proof.mint ?? SOL;
+    const outbox = await this.#account(s.head.outbox, this.#pins.bridge);
+    const { decimals, token2022 } = await this.#asset(mint);
+    return this.#send(s, { claim: { ...proof, mint, decimals, outbox } }, token2022, destination, by);
+  }
+
+  async closeConsumedInbox(seq: bigint): Promise<string> {
+    const s = await this.#read(seq), record = await this.#account(s.head.inbox, this.#pins.bridge);
+    return this.#send(s, { close: { seq, record } });
+  }
+
+  async #slot(s: Snapshot): Promise<bigint> {
+    return s.head.frozen ? 0n : BigInt(await this.#rpc.ask<number>("getSlot", { commitment: "confirmed" }));
+  }
+
+  async reclaimUnconsumedInbox(seq: bigint, destination?: string): Promise<string> {
+    const s = await this.#read(seq), record = await this.#account(s.head.inbox, this.#pins.bridge);
+    if (record.length < 200) throw new Error("Short inbox record.");
+    const { token2022, decimals } = await this.#asset(hex(record.subarray(24, 56)));
+    if (record[132] !== decimals) throw new Error("Wrong inbox mint decimals.");
+    return this.#send(s, { reclaim: { seq, record, slot: await this.#slot(s) } }, token2022, destination);
+  }
+
+  /** The decider must already have verified the escape proof on Solana. */
+  async escapeFrozen(receipt: string, destination?: string): Promise<string> {
+    const s = await this.#read(), owner = s.head.decider, data = await this.#account(receipt, owner);
+    if (data.length < 448) throw new Error("Short escape receipt.");
+    const { token2022, decimals } = await this.#asset(hex(data.subarray(232, 264)));
+    if (data[296] !== decimals) throw new Error("Wrong receipt mint decimals.");
+    return this.#send(s, { escape: { receipt, owner, data: data.subarray(0, 448), slot: await this.#slot(s) } }, token2022, destination);
+  }
+}
+
+/** Try the signed packet once. A sequencing receipt without a preconfirmation
+ * still counts. A queued L1 entry has no batch number or fill yet. */
+export async function submitOrEnqueue(wallet: Reader, n: Network, node: Node, action: Record<string, unknown>): Promise<Receipt | Enqueued> {
+  const body = actionJson(action);
+  try {
+    const receipt = await node.submit(action);
+    if (!receipt || receipt.seq === undefined) throw new Unanswered("The node gave no receipt.");
+    return receipt;
+  } catch (e) {
+    if (!n.l1EpochKey || (!(e instanceof Unanswered) && !(e instanceof Error && e.message.startsWith("The node:")))) throw e;
+    if (!(e instanceof Unanswered) && /^The node: (invalid (action|signature)|an order past its last slot|more than the account has|the owner's signature of an order)\b/i.test(e.message)) throw e;
+    if (action.kind === "flow_curve_order") throw new Error("The ledger cannot clear a FlowCurve order inside an epoch envelope.");
+    return new CleanVault(wallet, n).force(new TextEncoder().encode(body));
+  }
+}

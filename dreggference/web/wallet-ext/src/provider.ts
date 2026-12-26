@@ -213,7 +213,10 @@ export function createWallet(transport: Transport): SolanaSquaredWallet {
         held: async pieces => await transport.request({ method: "pieces", pieces }) as Mine[],
         give: async ({ account, piece, to, level }) =>
           unhex((await transport.request({ method: "sign", account: own(account).address, request: { piece: { piece, to, level: String(level) } } }) as { spend: string }).spend) },
-      [Acting]: { version: "1.0.0" as const, act: async ({ account, request }) => await transport.request({ method: "sign", account: own(account).address, request }) as Record<string, unknown> },
+      [Acting]: { version: "1.0.0" as const, act: async ({ account, request }) => await transport.request({
+        method: "sign", account: own(account).address, request,
+        ...(request.custody ? { chain: await clusterOf(network ?? unpinned()) } : {}),
+      }) as Record<string, unknown> },
       [Shielded]: { version: "1.0.0" as const,
         notes: async of => await transport.request({ method: "notes", of }) as Holding[],
         syncedNotes: async of => await transport.request({ method: "syncedNotes", of }) as Holding[],

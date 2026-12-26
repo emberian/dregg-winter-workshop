@@ -66,6 +66,41 @@ The flow worker checks the order's five-NTT encryption relation locally. The Poo
 To hide from the node who asks, and from relays what is asked, run `solana-squared onion-gateway --route route.toml` and give the wallet the gateway's
 address. The wallet's calls to Solana's RPC do not go that way.
 
+## Direct Solana custody
+
+Use `const vault = await ledger.custody()` with a pinned V3 program, vault and Solana RPC.
+The client reads Solana accounts and checks their owners. The wallet derives the PDAs,
+checks the proofs and shows the transaction before signing. Addresses here are 32 bytes
+in lower-case hex, amounts and sequence numbers are bigint.
+
+* `vault.head(seq)` returns the vault head and the inbox and outbox addresses at that sequence.
+* `vault.deposit(recipient, amount, mint?, source?)` uses SOL by default. SPL deposits use
+  the mint's decimals and token program. The source defaults to the payer's associated token account.
+* `vault.claimExit({batch, index, recipient, amount, mint, siblings}, destination?)` takes eleven
+  sibling hashes, leaf first. For native payouts `ledger.claim(id)` also builds this path from the
+  published batch. Supply an initialized token account or use the recipient's existing associated account.
+* `vault.closeConsumedInbox(seq)` returns rent. After the wind deadline or once frozen,
+  `vault.reclaimUnconsumedInbox(seq, destination?)` refunds an unconsumed entry and
+  `vault.escapeFrozen(receipt, destination?)` pays the item in an already verified decider receipt.
+  Both operations freeze the vault if still live.
+
+For automatic fallback, include `l1EpochKey` in the network settings before the sequencer
+goes offline. This is the hex of the full `SSQEKEY1` preimage used by `L1EpochPublicKey::key_hash`.
+It contains the eight-byte tag, epoch, threshold weight, seat count, seat weights (all integers
+little-endian u64), 32-byte matrix seed and five 256-coefficient polynomials (little-endian u32).
+Refresh it after key rotation. The wallet checks the epoch and hash against Solana before sealing.
+
+If submission fails, a public pool order or signed ledger message that fits in 568 bytes
+can go to the inbox with a separate approval for rent and fees. The L1 payer is public.
+`vault.force(bytes, key?)` accepts a signed action in the node's JSON format or a serialized
+`SealedPayload`. The V1 transaction needs a cluster that accepts large packets.
+Keep the returned `inboxSeq`, `inbox` and `signature` until the ledger processes the entry.
+A confirmed enqueue alone says nothing about the action's execution.
+
+Private `/swap` orders carry a FlowCurve ciphertext, spend proof and admission. The ledger
+excludes these orders from epoch envelopes. Retry the same terms to reconcile the saved
+packet with the keeper. The wallet never turns a private swap into a public trade.
+
 ## Build and check
 
 From `dreggference/web`, after `npm ci`. The module needs the Rust target `wasm32-unknown-unknown`, the Lean toolchain of
@@ -122,7 +157,7 @@ from `pqtr-sched`.
 * A Solana transaction with an instruction it does not read is refused, whatever the user would say. It reads the System program's
   transfer, the token programs' transfers, approvals and authorities, token account creation, memos, compute budgets, the pinned vault's
   deposit, claim and posted message, and accounts of the pinned programs that cross. As in `wallet-authority`, an allowance without a limit,
-  an account named twice and a lookup table refuse the transaction. It reads messages of version 0 and legacy ones.
+  an account named twice and a lookup table refuse the transaction. For arbitrary transactions it reads version 0 and legacy messages. Only the typed custody builder can sign a V1 enqueue.
 * It signs no other instruction of a program, so an app's own calls on the ledger need another wallet. It does not land accounts
   that come home: `solana-squared claim` does, for anybody.
 * The address of the wallet has room for one account on the ledger: a public one, for orders, or a Solana account, for messages. Whoever is

@@ -36,10 +36,12 @@ export type Network = {
   sealers: string | null;
   /** Whom envelopes are sealed to under tickets that are used once, by the digest of their slab (`slot_encrypt::TicketSlab`); `null` where the network opens none. */
   tickets: string | null;
+  /** Full SSQEKEY1 public key, available even if the node is offline. Its digest must match the vault at submission. */
+  l1EpochKey?: string;
   /** The pinned sequencer may act as settlement keeper and read submitted order terms. */
   flow?: { epochKey: string; base: string; step: string; size: string; keeper: string };
 };
-const SHAPE: Record<Exclude<keyof Network, "name" | "rpc" | "sequencer" | "solana" | "programs" | "oneTime" | "notes" | "sealers" | "tickets" | "flow">, number> = { bridge: 32, vault: 32, chain: 50, instance: 32, anchor: 156 };
+const SHAPE: Record<Exclude<keyof Network, "name" | "rpc" | "sequencer" | "solana" | "programs" | "oneTime" | "notes" | "sealers" | "tickets" | "flow" | "l1EpochKey">, number> = { bridge: 32, vault: 32, chain: 50, instance: 32, anchor: 156 };
 
 export function readNetwork(v: unknown): Network {
   const n = v as Record<string, unknown> | null;
@@ -53,6 +55,9 @@ export function readNetwork(v: unknown): Network {
   if (tickets !== null && !of(tickets, 32)) throw new Error("tickets is not 32 bytes in hex.");
   if (!Array.isArray(programs) || programs.length > 64 || !programs.every(p => of(p, 32)) || (programs.length > 0 && solana === null)) throw new Error("programs is not a list of addresses in hex.");
   const sequencer = baseUrl(n.sequencer, "sequencer");
+  const l1EpochKey = n.l1EpochKey;
+  if (l1EpochKey != null && (typeof l1EpochKey !== "string" || l1EpochKey.length > 43136 ||
+      !/^535351454b455931(?:[0-9a-f]{2})+$/.test(l1EpochKey))) throw new Error("Invalid L1 epoch key.");
   let flow: Network["flow"];
   if (n.flow != null) {
     const f = n.flow as Record<string, unknown>;
@@ -65,7 +70,7 @@ export function readNetwork(v: unknown): Network {
     if (f.keeper !== "sequencer" && f.keeper !== sequencer) throw new Error("The flow market must name the pinned sequencer as its keeper.");
     flow = { epochKey: f.epochKey, base: quantity("base"), step: quantity("step"), size: quantity("size"), keeper: sequencer };
   }
-  return { ...(flow ? { flow } : {}), name: n.name, rpc: baseUrl(n.rpc, "rpc"), sequencer, ...Object.fromEntries(Object.keys(SHAPE).map(k => [k, n[k]])), solana, programs, oneTime, notes, sealers, tickets } as Network;
+  return { ...(l1EpochKey ? { l1EpochKey } : {}), ...(flow ? { flow } : {}), name: n.name, rpc: baseUrl(n.rpc, "rpc"), sequencer, ...Object.fromEntries(Object.keys(SHAPE).map(k => [k, n[k]])), solana, programs, oneTime, notes, sealers, tickets } as Network;
 }
 
 /** What a page asks. `account` is the address it was given. */
@@ -114,7 +119,7 @@ type SignedFor = Record<string, Record<string, string>>;
 /** One page of a site at a time: they share what is stored, and each of them could sign for the same nonce. */
 const alone = <T>(f: () => Promise<T>): Promise<T> => globalThis.navigator?.locks ? navigator.locks.request("solana2-one-time-keys", f) as Promise<T> : f();
 
-const METHOD_OF: Record<string, Method> = { message: "signMessage", transaction: "signTransaction", submitFlowOrder: "spendNotes", settleFlowOrder: "spendNotes", shieldedExit: "spendNotes", shieldedRenew: "spendNotes", present: "credentials", shieldedBasket: "spendNotes",
+const METHOD_OF: Record<string, Method> = { message: "signMessage", transaction: "signTransaction", custody: "signTransaction", submitFlowOrder: "spendNotes", settleFlowOrder: "spendNotes", shieldedExit: "spendNotes", shieldedRenew: "spendNotes", present: "credentials", shieldedBasket: "spendNotes",
   claimsSplit: "spendNotes", claimsMerge: "spendNotes", claimsRedeem: "spendNotes", claimsPay: "spendNotes", claimsOrder: "spendNotes", claimsTake: "spendNotes" };
 const random = () => crypto.getRandomValues(new Uint8Array(32));
 const OWN = "This wallet";
@@ -363,7 +368,7 @@ export class Wallet {
     const kind = Object.keys(request)[0] ?? "";
     if (kind === "present") throw new Error("Not a request this wallet knows.");
     // A Solana transaction does not say which cluster it is for, so whoever asks has to.
-    if ((kind === "transaction" || r.chain !== undefined) && !(CHAINS as readonly (string | undefined)[]).includes(r.chain))
+    if ((kind === "transaction" || kind === "custody" || r.chain !== undefined) && !(CHAINS as readonly (string | undefined)[]).includes(r.chain))
       throw new Error(r.chain === undefined ? "This wallet signs for Solana test networks only, and the site does not say which network the transaction is for." : "This wallet signs for Solana test networks only.");
     await this.#allow(origin, METHOD_OF[kind] ?? "signPqLeg");
     const { address } = await this.#unlocked(origin);
@@ -381,12 +386,19 @@ export class Wallet {
     if (request.submitFlowOrder) {
       const flow = request.submitFlowOrder as Record<string, unknown>, network = await this.network(), account = this.account;
       if (!network?.flow || !account) throw new Error("No open wallet and pinned flow keeper.");
-      const terms = [origin, account.address, network.vault, network.anchor, network.flow, flow.useKeeper === true, flow.sell, flow.amount, flow.least, flow.to ?? null, (flow.gate as { policy?: unknown } | undefined)?.policy ?? null];
-      const key = "pending-flow/" + hex(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(terms)))));
+      // A change of keeper or key must find the old spend before authorizing
+      // another. Older wallets included both in the journal address.
+      const address = async (market: Network["flow"] | null) => {
+        const terms = [origin, account.address, network.vault, network.anchor, market, flow.useKeeper === true, flow.sell, flow.amount, flow.least, flow.to ?? null, (flow.gate as { policy?: unknown } | undefined)?.policy ?? null];
+        return "pending-flow/" + hex(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(terms)))));
+      };
+      const key = await address(null);
       const store = this.lists();
       const submit = async () => {
         const held = await store.get(key) as SubmittedFlow | null | undefined;
         if (held) return this.#submitFlow(store, key, held, true);
+        const old = await address(network.flow), earlier = await store.get(old) as SubmittedFlow | null | undefined;
+        if (earlier) return this.#submitFlow(store, old, earlier, true);
         return this.#authorize(origin, request, chain, { store, key });
       };
       return navigator.locks.request(key, submit);
@@ -396,8 +408,8 @@ export class Wallet {
 
   async #submitFlow(store: Store, key: string, order: SubmittedFlow, recovering: boolean): Promise<Record<string, unknown>> {
     const current = (await this.network())?.flow;
-    if (!current || current.keeper !== order.keeper || current.epochKey !== order.body.epochKey) throw new Error("The pinned flow keeper or epoch key changed.");
-    const node = new Node(order.keeper);
+    if (!current) throw new Error("No pinned flow market.");
+    const node = new Node(current.keeper);
     const receipt = (settled: unknown) => ({ spend: order.spend, nullifier: order.nullifier, secondNullifier: order.secondNullifier, until: order.until, settled });
     if (recovering) {
       const state = await node.state();
@@ -415,13 +427,19 @@ export class Wallet {
         await store.set(key, null);
         return receipt({ closed: true });
       }
-    } else { await store.set(key, order); }
+    }
+    if (current.keeper !== order.keeper || current.epochKey !== order.body.epochKey) {
+      throw new Error("The pinned flow keeper or epoch key changed. Check the original order after it expires.");
+    }
+    if (!recovering) await store.set(key, order);
     try {
       const settled = await node.desk("/swap", order.body);
       await store.set(key, null);
       return receipt(settled);
     } catch (e) {
-      // Keep the exact packet on a lost response. An explicit retry never signs a replacement.
+      // /swap carries a FlowCurve spend and admission. The ledger rejects these
+      // inside epoch envelopes. Keep the exact packet for reconciliation, even
+      // on a V3 network, and never replace a private spend with a public order.
       if (e instanceof Unanswered) return receipt({ unanswered: true });
       throw e;
     }
@@ -451,7 +469,7 @@ export class Wallet {
     const review = this.core.call<Review>({ review: { request, pins } });
     // A proof authorizes a spend of a note, the taking of a name and the move of a piece, and shows what is shown of a credential. It is made here and now, while the user looks on.
     const kind = Object.keys(request)[0] ?? "", presents = kind === "present", proves = presents || METHOD_OF[kind] === "spendNotes" || kind === "name" || kind === "piece";
-    if (kind === "transaction" && review.refused === null) await this.#onPinned(review, chain, origin === OWN || this.own);
+    if ((kind === "transaction" || kind === "custody") && review.refused === null) await this.#onPinned(review, chain, origin === OWN || this.own);
     const gated = !!(request[kind] as { gate?: unknown } | undefined)?.gate;
     let done!: () => void;
     const work = new Promise<void>(r => { done = r; });

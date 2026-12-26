@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The wallet's module, called as the extension calls it: JSON in, JSON out.
 
+#[path = "wallet/custody.rs"]
+mod custody;
+
 use dsig_binfield::zoda::{commit_zoda, open_zoda_mle};
 use dsig_binfield::{BinTranscript, GF2_64, TensorZodaPlan, ZodaSecurityTarget};
 use dsig_field::keccak::digest50_framed as digest50;

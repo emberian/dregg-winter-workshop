@@ -5,6 +5,7 @@
 // The node is not believed: a state counts when the pinned committee signed its header, and an account when it opens under that header.
 // The list of notes is the node's word. One that is made up cannot be spent, and one kept back is missing here.
 import { type ClaimsEnded, type Contract, type HallResult, type L1Snapshot, type Markets, type Agent, Node, type NodeAccount, type NodeBatch, type NodeState, Solana, U64, Unanswered, type VenueProof, behindRelays, words } from "./node.ts";
+import { CleanVault, type Enqueued, nativeExitProof, submitOrEnqueue } from "./custody.ts";
 import type { Core } from "./core.ts";
 import { type Policy, policyOf } from "./credentials.ts";
 import type { Book, Found, Names, Pin } from "./names.ts";
@@ -46,6 +47,9 @@ export type Entry = {
   moved?: string;
   /** What Solana ran for it. */
   signature?: string;
+  /** A forced L1 entry, before the ledger executes it. */
+  inboxSeq?: string;
+  inbox?: string;
   /** Lamports on their way to L1. */
   exit?: { to: string; lamports: string; index: number; claimed: boolean; ofNote?: boolean };
   /** The same before a batch is known to have it: noted before the action is handed in, so that no lost answer and no closed page loses it. The batches from `from` on
@@ -159,6 +163,10 @@ export interface Party {
   pieces(pieces: readonly SeenPiece[]): Promise<readonly Mine[]>;
 }
 
+const queued = (entry: Enqueued): Partial<Entry> => ({
+  ...entry, status: "unconfirmed", detail: `Solana confirmed inbox entry ${entry.inboxSeq}. Its execution on Solana² is still unconfirmed.`,
+});
+
 export class Ledger {
   readonly wallet: Party;
   /** What this instance is at. An entry of an earlier one that still says so was cut short. */
@@ -182,6 +190,11 @@ export class Ledger {
     if (!a) throw new Error("The wallet is locked.");
     const sides = await this.#sides(), under = sides.n.oneTime ? await this.wallet.oneTimeKey() : this.wallet.core.call<string>({ signerKey: { me: a.publicKey } }).slice(0, 64);
     return { ...sides, me: a.publicKey, address: a.address, under, here: this.wallet.core.call<string>({ accountAt: { key: under } }) };
+  }
+
+  /** Direct V3 deposits, forced submissions, claims and frozen-vault recovery. */
+  async custody(): Promise<CleanVault> {
+    return new CleanVault(this.wallet, (await this.#sides()).n);
   }
 
   /** The address of the wallet's account in the ledger. */
@@ -232,9 +245,13 @@ export class Ledger {
   }
 
   async #settled(n: Network, solana: Solana): Promise<{ settled: string; data: Uint8Array }> {
-    if (await behindRelays(n.sequencer)) return this.#shownVault(n, await new Node(n.sequencer).l1());
+    if (!n.l1EpochKey && await behindRelays(n.sequencer)) return this.#shownVault(n, await new Node(n.sequencer).l1());
     const { vault } = this.wallet.core.call<{ vault: string }>({ places: { pins: await this.wallet.pins() } }), a = await solana.account(vault);
     if (!a || address32(a.owner) !== n.bridge) throw new Error("The pinned vault is not on this Solana.");
+    if (a.data.length === 416) {
+      const { batchSeq } = this.wallet.core.call<{ batchSeq: string }>({ vaultV3: { pins: await this.wallet.pins() } }, a.data);
+      return { settled: batchSeq, data: a.data };
+    }
     return { settled: this.wallet.core.call<{ settled: string }>("vault", a.data).settled, data: a.data };
   }
 
@@ -248,7 +265,7 @@ export class Ledger {
     const { n, node, solana, address } = await this.#pinned();
     const [s, account, l1] = await Promise.all([node.state(), failing(this.#own()),
       // What the ledger has does not wait for Solana. A public RPC can take a quarter of a minute to let a call through.
-      Promise.race([failing(Promise.all([solana.balance(address), this.#settled(n, solana)]).then(([b, v]) => ({ balance: String(b), settled: v.settled }))),
+      Promise.race([failing(Promise.all([solana.balance(address), this.#settled(n, solana)]).then(([b, v]) => ({ balance: String(b), settled: v.settled, clean: v.data.length === 416 }))),
         wait(2_500).then(() => ({ error: "Solana has not answered yet." }))])]);
     let batch: Overview["batch"];
     try { const c = this.#checked(n, s); batch = c && { seq: c.seq, postState: c.postState, signers: c.signers, soundnessBits: c.soundnessBits, bytes: s.light.length / 2 }; } catch (e) { batch = { error: said(e) }; }
@@ -262,7 +279,9 @@ export class Ledger {
     }
     const exits = await Promise.all(activity.filter(a => a.exit && a.seq).map(async (a): Promise<Exit> => {
       const settled = !("error" in l1) && BigInt(l1.settled) > BigInt(a.seq!);
-      const claimed = a.exit!.claimed || (settled && (await failing(this.#claim(a)) as { claimed?: boolean }).claimed === true);
+      const claimed = a.exit!.claimed || (settled && await failing(l1.clean
+        ? new CleanVault(this.wallet, n).claimed(BigInt(a.seq!), a.exit!.index)
+        : this.#claim(a).then(x => x.claimed)) === true);
       // Somebody else had it paid, as the network's faucet does.
       if (claimed && !a.exit!.claimed) { a.exit = { ...a.exit!, claimed }; await this.#note(a.id, { exit: a.exit }); }
       return { id: a.id, seq: a.seq!, to: a.exit!.to, lamports: a.exit!.lamports, settled, claimed, ofNote: a.exit!.ofNote === true };
@@ -409,7 +428,7 @@ export class Ledger {
       const offer = { intent: String(p.spend).slice(192, 256), nullifier: String(p.nullifier),
         ...(typeof p.secondNullifier === "string" ? { secondNullifier: p.secondNullifier } : {}), ...(to ? { to } : {}), sell, amount: String(amount), least: String(least), until: String(p.until) };
       const result = p.settled as { pendingSelfSettle?: boolean; unanswered?: boolean; closed?: boolean; waits?: boolean; price?: string; money?: string; goods?: string };
-      if (result.unanswered) return { status: "unconfirmed", offer, detail: "The keeper did not acknowledge the order. Submit the same terms again to check it and retry the original order if needed." };
+      if (result.unanswered) return { status: "unconfirmed", offer, detail: "The keeper did not acknowledge the order. Private swaps cannot enter the L1 inbox. Submit the same terms to check the original order and retry it if needed." };
       if (result.closed) return { detail: "The earlier order expired or its note was spent. Check the wallet balance before placing another order." };
       if (result.pendingSelfSettle) return { offer, detail: "The order cleared. Collect the payout from your waiting offers." };
       if (result.waits) return { offer, detail: "The encrypted order is waiting for a clearing batch." };
@@ -510,10 +529,12 @@ export class Ledger {
   }
 
   /** Hand in the action `act`, which takes `lamports` to `to` on Solana and says the first batch that may have it; and find it there. */
-  async #leaves(id: string, node: Node, n: Network, to: string, lamports: bigint, act: () => Promise<bigint>, ofNote = false): Promise<Partial<Entry>> {
+  async #leaves(id: string, node: Node, n: Network, to: string, lamports: bigint, act: () => Promise<bigint | Enqueued>, ofNote = false): Promise<Partial<Entry>> {
     const from = BigInt((await node.state()).batches);
     await this.#note(id, { leaving: { to, lamports: String(lamports), from: String(from), until: String(from + LOOKS), ofNote } });
-    const seq = await act(), s = await node.state();
+    const seq = await act();
+    if (typeof seq !== "bigint") return queued(seq);
+    const s = await node.state();
     this.#checked(n, s);
     const left = await this.#left(node, seq, BigInt(s.batches), to, lamports, ofNote);
     if (!left) throw new Error("The node took this, and shows no batch that pays it yet. The wallet goes on looking.");
@@ -859,7 +880,7 @@ export class Ledger {
     return this.#do("Added from Solana", async () => {
       const { n, solana, me, here } = await this.#pinned(), at = await this.#own();
       const before = at?.plain || (at === null && n.solana !== null) ? at : await this.#mine(), to = before && !before.plain ? here : me;
-      const signature = await this.#depositL1(n, solana, to, lamports, by ?? this.#self(me));
+      const signature = await this.#depositL1(n, solana, to, lamports, by);
       for (const end = Date.now() + 90_000; Date.now() < end; await wait(500)) {
         const now = await this.#account(to);
         if (now && BigInt(now.lamports) >= BigInt(before?.lamports ?? 0) + lamports) return { seq: now.seq, moved: String(lamports), signature, detail: "" };
@@ -876,12 +897,14 @@ export class Ledger {
     return this.#depositL1(n, solana, to, lamports, by);
   }
 
-  async #depositL1(n: Network, solana: Solana, to: string, lamports: bigint, by: Payer): Promise<string> {
+  async #depositL1(n: Network, solana: Solana, to: string, lamports: bigint, by?: Payer): Promise<string> {
     const pins = await this.wallet.pins(), entries = (data: Uint8Array) => this.wallet.core.call<{ deposits: string }>("vault", data).deposits;
     for (let tries = 1; ; tries++) {
-      const { data } = await this.#settled(n, solana), blockhash = address32(await solana.blockhash());
-      const transaction = this.wallet.core.call<string>({ deposit: { pins, me: by.publicKey, deposit: { to, lamports: String(lamports), blockhash } } }, data);
-      try { return await this.#sendL1(solana, transaction, by); } catch (e) {
+      const { data } = await this.#settled(n, solana);
+      if (data.length === 416) return (await new CleanVault(this.wallet, n).deposit(to, lamports, undefined, undefined, by)).signature;
+      const blockhash = address32(await solana.blockhash()), payer = by ?? this.#self((await this.#pinned()).me);
+      const transaction = this.wallet.core.call<string>({ deposit: { pins, me: payer.publicKey, deposit: { to, lamports: String(lamports), blockhash } } }, data);
+      try { return await this.#sendL1(solana, transaction, payer); } catch (e) {
         // A deposit names its number in the vault's queue. Solana refuses it, and moves nothing, when somebody else's took that number first: then it is made, and signed, for the next.
         if (e instanceof Unanswered || tries === 4 || !/^Solana(:| refused)/.test(said(e)) || entries((await this.#settled(n, solana)).data) === entries(data)) throw e;
       }
@@ -902,7 +925,9 @@ export class Ledger {
       if (!s.of) throw new Error("This network has no pool.");
       const until = BigInt(s.slot) + GOOD_FOR;
       const signed = await this.wallet.approve({ order: { pool: s.of.pool, asset: s.of.asset, sell, amount, least, fee: FEE, until, owner: here, nonce: a.nonce } });
-      const { seq } = await node.submit({ kind: "fission_order", owner_key: words(here), signer_pubkey_hex: me, sell, amount: new U64(amount), least: new U64(least), fee: new U64(FEE), until: new U64(until), signature_hex: signed.signature });
+      const receipt = await submitOrEnqueue(this.wallet, n, node, { kind: "fission_order", owner_key: words(here), signer_pubkey_hex: me, sell, amount: new U64(amount), least: new U64(least), fee: new U64(FEE), until: new U64(until), signature_hex: signed.signature });
+      if ("inboxSeq" in receipt) return queued(receipt);
+      const { seq } = receipt;
       await this.#until(node, n, BigInt(seq));
       const now = await this.#mine(), got = sell ? BigInt(now.lamports) - BigInt(a.lamports) + FEE : BigInt(now.tokens) - BigInt(a.tokens);
       return { seq: String(seq), detail: got >= least ? `Filled: ${got} ${sell ? "lamports" : "units of asset " + s.of.asset}.` : "Not filled: the pool's price was past the limit." };
@@ -1247,7 +1272,9 @@ export class Ledger {
         const signed = String((await this.wallet.approve({ transaction: { transaction } })).signedTransaction);
         // One signature, and the message.
         return this.#leaves(id, node, n, me, lamports, async () => {
-          const { seq } = await node.submit({ kind: "message", message_hex: signed.slice(2 + 128), signatures_hex: [signed.slice(2, 2 + 128)] });
+          const receipt = await submitOrEnqueue(this.wallet, n, node, { kind: "message", message_hex: signed.slice(2 + 128), signatures_hex: [signed.slice(2, 2 + 128)] });
+          if ("inboxSeq" in receipt) return receipt;
+          const { seq } = receipt;
           await this.#until(node, n, BigInt(seq));
           return BigInt(seq);
         });
@@ -1479,7 +1506,21 @@ export class Ledger {
     return this.#do("Paid out on Solana", async () => {
       const a = (await this.activity()).find(e => e.id === id), { n, solana, me } = await this.#pinned();
       if (!a?.exit || a.seq === undefined) throw new Error("There is no such exit.");
-      if (BigInt((await this.#settled(n, solana)).settled) <= BigInt(a.seq)) throw new Error("Its batch is not settled on Solana yet.");
+      const vault = await this.#settled(n, solana);
+      if (BigInt(vault.settled) <= BigInt(a.seq)) throw new Error("Its batch is not settled on Solana yet.");
+      if (vault.data.length === 416) {
+        const client = new CleanVault(this.wallet, n), batch = BigInt(a.seq);
+        if (!await client.claimed(batch, a.exit.index)) {
+          const b = await new Node(n.sequencer).batch(batch);
+          const proof = nativeExitProof(n.vault, batch, b.exits, a.exit.index);
+          if (proof.recipient !== a.exit.to || proof.amount !== BigInt(a.exit.lamports)) throw new Error("The exit has changed.");
+          const signature = await client.claimExit(proof, undefined, by);
+          await this.#note(id, { exit: { ...a.exit, claimed: true } });
+          return { seq: a.seq, signature, detail: `${a.exit.lamports} lamports arrived at the address on Solana.` };
+        }
+        await this.#note(id, { exit: { ...a.exit, claimed: true } });
+        return { seq: a.seq, detail: "It was paid already." };
+      }
       const { of, record, claimed } = await this.#claim(a);
       if (!claimed) {
         const [has, least] = await Promise.all([solana.balance(base58(a.exit.to)), solana.rent(0)]);
