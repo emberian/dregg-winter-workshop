@@ -302,7 +302,7 @@ What is proved of Solana² is proved under premises. This page has those that ar
 
 **A transaction's units are enough.** A run that would end well does not run out of compute units first.
 
-*What stands behind it.* On every input, 1,350,000 of Solana's 1,400,000 units are enough for the vault's four witness instructions (`Meter.four_afford`) and the seven instructions of the custody program (`Clean.Budget.clean_afford`), if no call of the runtime costs more than a tariff. The specification's prices for hashes, addresses and the System program are below the tariff; what a token program costs is up to its code. Other transactions were measured by the tests.
+*What stands behind it.* 1,350,000 of Solana's 1,400,000 units are enough, for an instruction that is taken or refused, if no call of the runtime costs more than a tariff: for the vault's four witness instructions with at most four accounts and no more data than an opening has (`Meter.four_afford`), and for the seven instructions of the custody program with at most ten accounts and less than 1 MB of data (`Clean.Budget.clean_afford`, of a run whose tables of accounts are as the runtime keeps them: `Older`, `Clean`, `Hashed`). The specification's prices for hashes, addresses and the System program are below the tariff; what a token program costs is up to its code. Other transactions were measured by the tests.
 
 | Where it enters | What is taken there |
 |---|---|
