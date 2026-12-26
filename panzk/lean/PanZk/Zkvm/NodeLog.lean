@@ -10,8 +10,7 @@ the disk whole, and of that one any blocks may be missing, in the middle too: th
 
 What it takes of the disk is that it writes in blocks no shorter than a header, 24 bytes, each of which arrives or does not (`Left.of_blocks`; a sector has 512). With single bytes missing it is false:
 `tooth_single_bytes`. The other thing that it takes is `Unforged`: that no damaged frame passes for a whole one, at its beginning or, with a later number, inside. That is what the checksum is for. It has no key, so a stranger
-whose bytes are in a frame can make the second half false; the reader may then call the log damaged. And it is of a power cut alone: a length that a disk's error made larger, in the
-middle of a log, is taken for an unfinished append, and what follows it is lost.
+whose bytes are in a frame can make the second half false; the reader may then call the log damaged. Even if a damaged length reaches or passes the end of the file, a whole later frame rules out truncation.
 What a payload says is not modelled: here every payload is a record.
 -/
 
@@ -89,9 +88,9 @@ noncomputable def scan (n : Nat) (r : Bytes) : Option (List Bytes) :=
   if short : r.length < 24 then some []
   else if r.take 4 ≠ magic then if Holed r ∧ ¬GoesOn C r n then some [] else none
   else if most < lenOf r then none
-  else if r.length < 24 + lenOf r then some []
+  else if r.length < 24 + lenOf r then if GoesOn C r n then none else some []
   else if sumOf r ≠ C.of (numberOf r) (payloadOf r) then
-    if 24 + lenOf r = r.length ∨ (Holed r ∧ ¬GoesOn C r n) then some [] else none
+    if (24 + lenOf r = r.length ∨ Holed r) ∧ ¬GoesOn C r n then some [] else none
   else if numberOf r ≠ n then none
   else (scan (n + 1) (r.drop (24 + lenOf r))).map (payloadOf r :: ·)
 termination_by r.length
@@ -194,19 +193,19 @@ theorem cut_holed {n : Nat} {r : Bytes} (u : Unforged C n r) (h : Holed r) (smal
   rename_i is
   have is : r.take 4 = magic := Classical.not_not.1 is
   rw [ite_eq_right (Nat.not_lt.2 (small is))]
-  split; · rfl
+  split; · exact ite_eq_right u.2
   rename_i fits
   have bad : sumOf r ≠ C.of (numberOf r) (payloadOf r) := fun e => u.1 ⟨is, by omega, e⟩
-  rw [ite_eq_left bad, ite_eq_left (Or.inr ⟨h, u.2⟩)]
+  rw [ite_eq_left bad, ite_eq_left ⟨Or.inr h, u.2⟩]
 
 theorem cut_at_end {n : Nat} {r : Bytes} (u : Unforged C n r) (is : r.take 4 = magic) (small : lenOf r ≤ most) (ends : r.length ≤ 24 + lenOf r) :
     scan C n r = some [] := by
   rw [scan]
   split; · rfl
   rw [ite_eq_right (by simp [is]), ite_eq_right (Nat.not_lt.2 small)]
-  split; · rfl
+  split; · exact ite_eq_right u.2
   have bad : sumOf r ≠ C.of (numberOf r) (payloadOf r) := fun e => u.1 ⟨is, by omega, e⟩
-  rw [ite_eq_left bad, ite_eq_left (Or.inl (by omega))]
+  rw [ite_eq_left bad, ite_eq_left ⟨Or.inl (by omega), u.2⟩]
 
 /-- What is left of an append reads as nothing, unless it is all there. -/
 theorem left_reads {n : Nat} {p r : Bytes} (small : p.length ≤ most) (left : Left (frame C n p) r) (u : r ≠ frame C n p → Unforged C n r) :

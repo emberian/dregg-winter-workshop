@@ -1,4 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
+import Dsig.Tactics.StdAxioms
 import PanZk.Zkvm.NodeLog
 import PanZk.Zkvm.SignsOnce
 
@@ -75,7 +76,9 @@ theorem read_is_there (n : Nat) (d : Bytes) (ps : List Bytes) (h : scan C n d = 
   split at h
   · cases h
   split at h
-  · cases h; exact ⟨d, rfl⟩
+  · split at h
+    · cases h
+    · cases h; exact ⟨d, rfl⟩
   split at h
   · split at h
     · cases h; exact ⟨d, rfl⟩
@@ -468,12 +471,15 @@ theorem a_life {m x : μ} (hm : (E.to (.said m)).length ≤ most) (hx : (E.to (.
 abbrev B32 := { b : Bytes // b.length = 32 }
 /-- Bytes whose length is written in four. -/
 abbrev Wire := { b : Bytes // b.length < 2 ^ 32 }
+/-- The flattened order commitments in a flow share. The u32 prefix counts bytes,
+and Rust's `take_hashes` requires a whole number of 32-byte commitments. -/
+abbrev Orders := { w : Wire // w.val.length % 32 = 0 }
 
 inductive Said where
   /-- The vote for the anchor of `log_seq` (`WitnessAnchorSeal`). -/
   | seal (at_ : UInt64) (inputs da : B32) (vote : Wire)
   /-- The share of a venue's flow (`FlowShareRelease`). -/
-  | share (at_ : UInt64) (venue digest : B32) (wire : Wire)
+  | share (at_ : UInt64) (venue digest : B32) (orders : Orders) (wire : Wire)
   /-- The keys of tickets, and which tickets they are of (`GgmTicketRelease`). -/
   | tickets (at_ : UInt64) (digest : B32) (used wire : Wire)
 
@@ -481,12 +487,12 @@ inductive Said where
 def kind : Kind (Nat × UInt64 × Bytes) Bytes Said where
   place
     | .seal n _ _ _ => (1, n, [])
-    | .share n v _ _ => (2, n, v.1)
+    | .share n v _ _ _ => (2, n, v.1)
     | .tickets n _ _ _ => (3, n, [])
   number p := p.2.1.toNat
   body
     | .seal _ i d _ => i.1 ++ d.1
-    | .share _ _ d _ => d.1
+    | .share _ _ d _ _ => d.1
     | .tickets _ d _ _ => d.1
 
 def putWire (w : Wire) : Bytes := le 4 w.1.length ++ w.1
@@ -521,7 +527,8 @@ theorem takeWire_put (w : Wire) (t : Bytes) : takeWire (putWire w ++ t) = some (
 def write : Rec Said → Bytes
   | .floor k => 10 :: (le 8 k.toNat ++ le 4 0)
   | .said (.seal n i d w) => 11 :: (le 8 n.toNat ++ (i.1 ++ (d.1 ++ (putWire w ++ []))))
-  | .said (.share n v d w) => 12 :: (le 8 n.toNat ++ (v.1 ++ (d.1 ++ (putWire w ++ []))))
+  | .said (.share n v d os w) =>
+      12 :: (le 8 n.toNat ++ (v.1 ++ (d.1 ++ (putWire os.1 ++ (putWire w ++ [])))))
   | .said (.tickets n d u w) => 13 :: (le 8 n.toNat ++ (d.1 ++ (putWire u ++ (putWire w ++ []))))
 
 /-- `WalRecord::from_bytes`, of these. Bytes that are left over are no record. -/
@@ -539,8 +546,11 @@ def read : Bytes → Option (Rec Said)
     let (n, b) ← takeNum b
     let (v, b) ← take32 b
     let (d, b) ← take32 b
-    let (w, b) ← takeWire b
-    if b = [] then some (.said (.share (.ofNat n) v d w)) else none
+    let (os, b) ← takeWire b
+    if h : os.1.length % 32 = 0 then
+      let (w, b) ← takeWire b
+      if b = [] then some (.said (.share (.ofNat n) v d ⟨os, h⟩ w)) else none
+    else none
   | 13 :: b => do
     let (n, b) ← takeNum b
     let (d, b) ← take32 b
@@ -552,7 +562,9 @@ def read : Bytes → Option (Rec Said)
 theorem read_write : ∀ x, read (write x) = some x
   | .floor k => by simp [write, read, takeNum_put _ k.toNat_lt]
   | .said (.seal n i d w) => by simp only [write, read, takeNum_put _ n.toNat_lt, take32_put, takeWire_put, Option.bind_eq_bind, Option.bind_some, ite_true, UInt64.ofNat_toNat]
-  | .said (.share n v d w) => by simp only [write, read, takeNum_put _ n.toNat_lt, take32_put, takeWire_put, Option.bind_eq_bind, Option.bind_some, ite_true, UInt64.ofNat_toNat]
+  | .said (.share n v d os w) => by
+    simp only [write, read, takeNum_put _ n.toNat_lt, take32_put, takeWire_put, Option.bind_eq_bind,
+      Option.bind_some, dite_eq_left os.property, ite_true, UInt64.ofNat_toNat]
   | .said (.tickets n d u w) => by simp only [write, read, takeNum_put _ n.toNat_lt, take32_put, takeWire_put, Option.bind_eq_bind, Option.bind_some, ite_true, UInt64.ofNat_toNat]
 
 def code : Code Said := ⟨write, read, read_write⟩
@@ -564,8 +576,9 @@ theorem one_anchor_a_number {C : Sum} {out : List Said} {d : Bytes} (a : Life C 
   simpa using this
 
 /-- One share for a venue at a number: whoever asks twice has the same bytes twice, and no second noise to compare them by. -/
-theorem one_share_a_venue {C : Sum} {out : List Said} {d : Bytes} (a : Life C code kind [] out d) {n : UInt64} {u g g' : B32} {w w' : Wire}
-    (h : Said.share n u g w ∈ out) (h' : Said.share n u g' w' ∈ out) : g = g' ∧ w = w' := by
+theorem one_share_a_venue {C : Sum} {out : List Said} {d : Bytes} (a : Life C code kind [] out d) {n : UInt64} {u g g' : B32}
+    {os os' : Orders} {w w' : Wire} (h : Said.share n u g os w ∈ out) (h' : Said.share n u g' os' w' ∈ out) :
+    g = g' ∧ os = os' ∧ w = w' := by
   have := says_one_thing a h' h rfl
   simpa using this
 
@@ -577,6 +590,29 @@ theorem one_release_a_number {C : Sum} {out : List Said} {d : Bytes} (a : Life C
 
 /-- A member votes for the anchor of 7, loses the power within the record of a venue's share, and gives the vote again: `Life` of these records is not empty. -/
 example (C : Sum) (z : B32) : ∃ d, Life C code kind [] [Said.seal 7 z z ⟨[1], by decide⟩, Said.seal 7 z z ⟨[1], by decide⟩] d :=
-  a_life (x := .share 7 z z ⟨[2], by decide⟩) (k := 23) (by simp [code, write, putWire, z.2, most]) (by simp [code, write, putWire, z.2, most]) (by simp [kind]) (by omega)
+  a_life (x := .share 7 z z ⟨⟨[], by decide⟩, by decide⟩ ⟨[2], by decide⟩) (k := 23) (by simp [code, write, putWire, z.2, most]) (by simp [code, write, putWire, z.2, most]) (by simp [kind]) (by omega)
+
+/-- Reopening the log recovers the complete share record above the floor. -/
+theorem share_replayed {C : Sum} {out : List Said} {d : Bytes} (a : Life C code kind [] out d)
+    {n : UInt64} {v g : B32} {os : Orders} {w : Wire} (h : Said.share n v g os w ∈ out) :
+    ∃ l, Reads C code d l ∧ (n.toNat < (memory kind l).floor.toNat ∨
+      said (memory kind l).has (2, n, v.1) = some (.share n v g os w)) := by
+  obtain ⟨l, r, k⟩ := always_opens a
+  exact ⟨l, r, k _ h⟩
+
+-- Independent tag-12 payload from wal.rs, including two distinct order commitments.
+#guard
+  let header : Bytes := [12, 65, 0, 0, 0, 0, 0, 0, 0] ++ List.replicate 32 0x41 ++ List.replicate 32 0x42
+  let orders : Bytes := List.replicate 32 0x44 ++ List.replicate 32 0x45
+  let share : Bytes := List.replicate 128 0x43
+  let b := header ++ [64, 0, 0, 0] ++ orders ++ [128, 0, 0, 0] ++ share
+  match read b with
+  | some (.said (.share n v g os w)) =>
+    n == 65 && v.1 == List.replicate 32 0x41 && g.1 == List.replicate 32 0x42 &&
+    os.1.1 == orders && w.1 == share && write (.said (.share n v g os w)) == b &&
+    (read (header ++ [1, 0, 0, 0, 0x44, 0, 0, 0, 0])).isNone && (read (b ++ [0])).isNone
+  | _ => false
+
+#assert_std_axioms read_write read_is_there a_cut_keeps_the_log always_opens says_one_thing one_share_a_venue share_replayed
 
 end PanZk.Zkvm.NodeLogSigns

@@ -690,10 +690,9 @@ impl ReplayState {
     }
 }
 
-/// The whole records at the start of a log, and where they end: what follows was being written when the node went down.
-/// Whether a whole frame of a later number than `seq` begins somewhere after the first byte of `rem`. Each append is durable before the next begins, so then what is before it was whole
-/// once, and is damaged. It is asked only of what would be an error otherwise: a stranger's bytes are in the frames and the checksum has no key, so somebody can have such a frame inside an
-/// unfinished one.
+/// A complete later frame rules out discarding the suffix as a torn append, even
+/// if the damaged length reaches or passes EOF. An embedded frame in a torn
+/// payload can also trigger this conservative refusal (Lean's `Unforged`).
 fn goes_on(rem: &[u8], seq: u64) -> bool {
     let whole = |b: &[u8]| {
         let Some(h) = b.get(..FRAME_HEADER_BYTES) else { return false };
@@ -740,14 +739,19 @@ fn scan(raw: &[u8]) -> Result<(Vec<WalRecord>, usize), WalError> {
         let tag: [u8; 8] = rem[16..24].try_into().expect("8 bytes");
 
         if rem.len() < FRAME_HEADER_BYTES + len {
-            // Torn trailing payload at EOF: truncate cleanly back to `offset`.
+            if goes_on(rem, expected_seq) {
+                return Err(WalError::Corrupt {
+                    offset: offset as u64,
+                    reason: "incomplete frame precedes intact records".into(),
+                });
+            }
             break;
         }
         let payload = &rem[FRAME_HEADER_BYTES..FRAME_HEADER_BYTES + len];
         if frame_checksum(seq, payload) != tag {
             // If this is the very last frame in the file, treat a checksum mismatch at tail as a torn write
             // during crash before `fsync` completed; mid-file corruption is a hard error.
-            if offset + FRAME_HEADER_BYTES + len == raw.len() || holed(rem) && !goes_on(rem, expected_seq) {
+            if (FRAME_HEADER_BYTES + len == rem.len() || holed(rem)) && !goes_on(rem, expected_seq) {
                 break;
             }
             return Err(WalError::Corrupt {
@@ -1216,6 +1220,54 @@ mod tests {
         assert_eq!(s.committee_floor, (3, 2));
         assert_eq!(s.committee_stands.keys().chain(s.committee_releases.keys()).chain(s.committee_header_sigs.keys()).copied().collect::<Vec<_>>(), [3, 4, 3, 4, 3, 4]);
         assert_eq!(s.committee_votes.keys().map(|k| k.0).collect::<Vec<_>>(), [3, 4]);
+    }
+
+    #[test]
+    fn flow_share_payload_matches_node_log_signs() {
+        let record = sample_records().into_iter().find(|r| matches!(r, WalRecord::FlowShareRelease { .. })).unwrap();
+        let mut bytes = vec![12, 65, 0, 0, 0, 0, 0, 0, 0];
+        bytes.extend([0x41; 32]);
+        bytes.extend([0x42; 32]);
+        let header = bytes.len();
+        bytes.extend([64, 0, 0, 0]);
+        bytes.extend([0x44; 32]);
+        bytes.extend([0x45; 32]);
+        bytes.extend([128, 0, 0, 0]);
+        bytes.extend([0x43; 128]);
+        assert_eq!(record.to_bytes(), bytes);
+        assert_eq!(WalRecord::from_bytes(&bytes), Some(record));
+        bytes.push(0);
+        assert!(WalRecord::from_bytes(&bytes).is_none());
+        bytes.truncate(header);
+        bytes.extend([1, 0, 0, 0, 0x44, 0, 0, 0, 0]);
+        assert!(WalRecord::from_bytes(&bytes).is_none());
+    }
+
+    #[test]
+    fn a_damaged_length_cannot_hide_a_later_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut wal, _) = Wal::open(dir.path()).unwrap();
+        let path = wal.path().to_path_buf();
+        let floor = |seq| WalRecord::CommitteeFloor { seq, pairs: 0 };
+        for n in 0..3 {
+            wal.append(&floor(n)).unwrap();
+        }
+        drop(wal);
+        let mut bytes = fs::read(&path).unwrap();
+        let frame = FRAME_HEADER_BYTES + floor(0).to_bytes().len();
+        // Every proper prefix of the last append leaves the first two records.
+        for cut in 2 * frame..bytes.len() {
+            let (records, end) = scan(&bytes[..cut]).unwrap();
+            assert_eq!(end, 2 * frame);
+            assert_eq!(records, [floor(0), floor(1)]);
+        }
+        // The middle frame claims all the remaining bytes, or extends past EOF.
+        for len in [(2 * frame - FRAME_HEADER_BYTES) as u32, 141] {
+            bytes[frame + 4..frame + 8].copy_from_slice(&len.to_le_bytes());
+            fs::write(&path, &bytes).unwrap();
+            assert!(matches!(Wal::open(dir.path()), Err(WalError::Corrupt { offset, .. }) if offset == frame as u64));
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
     }
 
     #[test]
