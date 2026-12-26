@@ -173,11 +173,13 @@ struct One<'a> {
     at: Pubkey,
     /// What the account begins with before each call that checks, and after the last.
     heads: Option<Vec<Vec<u8>>>,
+    /// How many calls that check went out before.
+    asked: u32,
 }
 
 impl One<'_> {
-    /// What can go out together next, from wherever the account is; nothing when the proof is checked. `others` is how many calls that check went out before.
-    fn next<R: L1Rpc>(&mut self, by: &impl By<R>, others: &mut u32) -> Result<Vec<Call>, String> {
+    /// What can go out together next, from wherever the account is; nothing when the proof is checked.
+    fn next<R: L1Rpc>(&mut self, by: &impl By<R>) -> Result<Vec<Call>, String> {
         let (p, at, key, payer) = (&self.c.proof, self.at, self.key, by.l1().payer()?.pubkey());
         let ix = |accounts: Vec<AccountMeta>, data: Vec<u8>| Instruction { program_id: Pubkey::new_from_array(self.c.verifier), accounts, data };
         let own = || vec![AccountMeta::new(payer, true), rw(at)];
@@ -217,9 +219,10 @@ impl One<'_> {
                 // Where it is not among them, the next call says.
                 let left = heads.iter().rposition(|x| **x == h[wire::STAGE_TIER..wire::STAGE_STATE_OFF]).map_or(1, |n| heads.len() - 1 - n);
                 let crank = || ix(vec![ro(key), rw(at)], [&[wire::OP_VERIFY_CRANK, u8::MAX][..], &COUNTED.to_le_bytes()].concat());
-                // Each asks for other units than any other, or L1 would take two for one transaction.
-                *others += left as u32;
-                Ok((0..left as u32).map(|i| Call::new(vec![crank()], HEAVY_UNITS - (*others - i) % 20_000)).collect())
+                // Each asks for other units than any other of this account, or L1 would take two for one transaction.
+                self.asked += left as u32;
+                let asked = self.asked;
+                Ok((0..left as u32).map(|i| Call::new(vec![crank()], HEAVY_UNITS - (asked - i) % 20_000)).collect())
             }
         }
     }
@@ -228,13 +231,17 @@ impl One<'_> {
 /// Have the proofs checked, from wherever their accounts are: whether they are, and where. What can go out together does, of each and of all of them: the pieces, which the program takes in any order, and
 /// then the calls that check, of which each goes on from the one before and it is known here how many it takes. So any number of proofs take some blocks, and not some for each of them, nor one for each
 /// of its hundred transactions, while every later batch waits.
-fn checked<R: L1Rpc>(by: &mut impl By<R>, all: &[SlabCheck]) -> Result<Option<Vec<Pubkey>>, String> {
-    let mut all = all.iter().map(|c| Ok(One { c, key: by.l1().circuit_of(c)?, at: by.l1().stage(c)?, heads: None })).collect::<Result<Vec<_>, String>>()?;
-    let mut others = 0;
+fn checked<R: L1Rpc>(by: &mut (impl By<R> + Sync), all: &[SlabCheck]) -> Result<Option<Vec<Pubkey>>, String> {
+    let mut all = all.iter().map(|c| Ok(One { c, key: by.l1().circuit_of(c)?, at: by.l1().stage(c)?, heads: None, asked: 0 })).collect::<Result<Vec<_>, String>>()?;
     for _ in 0..MOST_CALLS {
-        let mut calls = vec![];
-        for one in &mut all {
-            calls.extend(one.next(by, &mut others)?);
+        // Each reads its account, and one of them is reckoned with here before its check. None waits for another's answer.
+        let (seen, mut calls) = (&*by, vec![]);
+        let next: Vec<Result<Vec<Call>, String>> = std::thread::scope(|s| {
+            let work: Vec<_> = all.iter_mut().map(|one| s.spawn(move || one.next(seen))).collect();
+            work.into_iter().map(|w| w.join().unwrap_or_else(|_| Err("a thread that looked after a proof panicked".into()))).collect()
+        });
+        for some in next {
+            calls.extend(some?);
         }
         if calls.is_empty() {
             return Ok(Some(all.iter().map(|one| one.at).collect()));
