@@ -103,7 +103,8 @@ theorem settled_vk {S : Runtime} {K : List UInt8 → Nat → UInt64}
 section
 variable {S : Runtime} {g₀ g : GuestMem} {A L : Nat → Nat} {c D l : Nat}
 
-private theorem input_tag (F : Flat g₀) (B : Began g₀ g c A L D l) (w : Walks S g₀ g) :
+/-- The instruction's first byte is the word that the dispatch reads. -/
+theorem input_tag (F : Flat g₀) (B : Began g₀ g c A L D l) (w : Walks S g₀ g) :
     g₀.load .b1 (.ofNat D) = wd g tagAt := by
   obtain ⟨n, u, tag, runs, byte, kept, final⟩ := w
   obtain ⟨_, _, _, _, _, before, _⟩ := walked F runs

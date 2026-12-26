@@ -595,6 +595,29 @@ theorem settled_committee {S : Runtime} {K : List UInt8 → Nat → UInt64} {g0 
     · rw [← pre, ← k 2 (by decide) _ (by omega)]
       exact opens j hj
 
+/-- **A settlement that the deployed program accepts.** Of a successful run of the assembled
+image whose instruction begins with 3: the handler began with seven accounts at `A` and the
+instruction at `D`, as the runtime wrote them, and the memory the program ends with is as
+`Committee` says. -/
+theorem accepted_committee {out : Assembled} {h : SyscallHandler}
+    {S : Runtime} {K : List UInt8 → Nat → UInt64} {vm v : VmState} {k : Nat}
+    (b : build = .ok out) (hs : Answers h S) (V : Entry vm) (F : Flat vm.mem)
+    (T : Tidy' S) (Y : SystemDoes S) (H : Hashes S K)
+    (run : Accepts out.prog h k vm v) :
+    ∃ g c A L D l, Began vm.mem g c A L D l ∧ Walks S vm.mem g ∧
+      (vm.mem.load .b1 (.ofNat D) = some 3 → c = 7 ∧ Committee K g v.mem A D l) := by
+  obtain ⟨g, c, A, L, D, l, op, m, B, w, t, act, finish⟩ :=
+    main_dispatched F (clean_accepted b hs V run)
+  refine ⟨g, c, A, L, D, l, B, w, fun code => ?_⟩
+  have tag : UInt64.ofNat op = 3 :=
+    Option.some.inj (t.symm.trans ((input_tag F B w).symm.trans code))
+  cases act with
+  | settle r =>
+    obtain ⟨-, roots⟩ := settled_roots T Y B r
+    rw [finish (roots.tag.trans t)]
+    exact settled_committee T Y H B r
+  | _ => exact absurd tag (by decide)
+
 /-! ## What follows -/
 
 /-- A receipt that names a committee names the vault's. -/
@@ -659,6 +682,6 @@ theorem qax_clean_settle_atomic_rotation_sound {ι : Type} {T : Table ι} {key :
   obtain ⟨x, hr, hv⟩ := C.named some_ j hj
   rw [hr, ← pinned j hj, hv]
 
-#assert_std_axioms settled_committee Committee.named Committee.rotates Rotates.advances Rotates.then_named
+#assert_std_axioms settled_committee accepted_committee Committee.named Committee.rotates Rotates.advances Rotates.then_named
   qax_clean_settle_atomic_rotation_sound
 end SolanaLift.Vault.Clean
