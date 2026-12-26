@@ -13,8 +13,9 @@ the list of its uses (`Uses`): every leg and every change of key the ledger took
 * `what_is_left_out_is_void`: a leg or a change of key may be for a later nonce than the account has come to. Then nothing that was signed for a nonce up to it is taken any more.
 * `each_one_time_key_signs_once`: **in the life of an account no one-time key signs twice**, whatever changes of key lie between, one back to a key of before too. `old_keys_are_silent` is the same
   about what comes before and after one use: the keys of before a change sign nothing after it that they signed for.
-* `a_change_is_left`, `never_out_of_keys`: whatever batches without claims do, an account that can change its key still can; `a_change_is_taken`, `a_leg_is_taken`: and the ledger takes it, and a leg,
-  for any nonce of the generation from the account's on. What the holder of the keys does with that is `Holder`.
+* `never_out_of_keys`: within the generation budget, a signature account with no floor retains an eligible change nonce and room for its successor.
+  The ledger takes a signed change to a registered key with a fresh digest. `a_change_is_taken` and `a_leg_is_taken` allow skipping ahead in the generation.
+  What the holder of the keys does with that is `Holder`.
 * `always_a_next`: **nobody else brings an account to its end.** Whatever verifiers there are, and whatever the makers of the batches chose, an account that began at zero has, until its update `2 ^ 54 - 1`, a leg
   and a change of key left. The nonce of a leg that a proof shows is its batch's maker's to name; it is of the generation the account is in (`inKey`), so an update takes one generation of `2 ^ 54` at most.
 
@@ -184,9 +185,9 @@ theorem a_change_is_left {v w : VkAccount} {l : List Use} (h : Uses cfg be k v l
 theorem legSt_nonce {v : VkAccount} {tx' : Digest} {slot' : Nat} {g : Leg P} {tx key com : Dg} {d0 a d1 : Word} {before : Dg} {nonce slot : Word}
     (e : v.states tx' slot' g = legSt tx key com d0 a d1 before nonce slot) : v.nonce + g.skip = nonce.toNat := congrArg LegStatement.nonce e
 
-/-- **An account whose batches leave no claims never runs out of keys.** Its verifiers take one-time signatures alone (`sigBackend`), which is what a proof or a run of L1 without claims stands for
-(`settles`). Whatever is done, an account that had a change of key left has one left; every use of it had a one-time signature, and no two of one one-time key. -/
-theorem never_out_of_keys (nb : ¬ Broken H Q) {inst : Dg} {acts : List (Action (Sig × List Dg))} {s s' : L2State} {v : VkAccount}
+/-- A run under the signature backend preserves the reserved position within the generation.
+The separate bound in `never_out_of_keys` ensures the next generation fits. -/
+theorem signed_change_position (nb : ¬ Broken H Q) {inst : Dg} {acts : List (Action (Sig × List Dg))} {s s' : L2State} {v : VkAccount}
     (run : applyAll cfg (sigBackend H Q inst) s acts = some s') (g : get k s.accounts = some (.vk v)) (now : v.nonce % 2 ^ keyDepth < changeKeys) :
     ∃ w l, get k s'.accounts = some (.vk w) ∧ Uses cfg (sigBackend H Q inst) k v l w ∧ w.nonce % 2 ^ keyDepth < changeKeys ∧ (∀ u ∈ l, u.Signed H Q) ∧
       (w.nonce < 2 ^ 64 → l.Pairwise fun a b => a.oneTime ≠ b.oneTime) := by
@@ -364,7 +365,61 @@ theorem always_a_next {acts : List (Action P)} {s s' : L2State} {v : VkAccount} 
     simp only [Bool.and_eq_true, Bool.not_eq_true', beq_iff_eq]
     exact ⟨⟨⟨⟨by simpa using fresh, List.contains_iff_mem.2 known⟩, agreed⟩, adm⟩, trivial⟩
 
-#assert_std_axioms change_keeps_the_account a_key_is_of_its_generation uses_of_batch Uses.grows each_one_time_key_signs_once old_keys_are_silent a_change_is_left never_out_of_keys
+/-- The signature backend admits only keys encoded by the book. Neither kind of use changes the floor. -/
+theorem Uses.signature_key {inst : Dg} {v w : VkAccount} {l : List Use}
+    (uses : Uses cfg (sigBackend H Q inst) k v l w) (key : ∃ x, v.vk = wide x) :
+    (∃ x, w.vk = wide x) ∧ w.floor = v.floor := by
+  classical
+  induction uses with
+  | here => exact ⟨key, rfl⟩
+  | paid _ _ ih => exact ih key
+  | leg _ _ _ _ _ ih => exact ih key
+  | change vk skip auth ok _ ih =>
+    obtain ⟨_, _, x, _, _, _, ex, _⟩ := of_decide_eq_true ok
+    exact ih ⟨x, ex⟩
+
+/-- A batch within the update budget leaves the holder a word-sized change nonce and a full
+successor generation. Every use has a distinct signing key and position. Once the holder
+signs a fresh change to a registered key, the ledger takes it at this very nonce. -/
+theorem never_out_of_keys (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg)
+    {inst k : Dg} {acts : List (Action (Sig × List Dg))} {s s' : L2State} {v : VkAccount}
+    (run : applyAll cfg (sigBackend H Q inst) s acts = some s') (g : get (wide k) s.accounts = some (.vk v))
+    (key : ∃ x, v.vk = wide x) (free_ : v.floor = none) (now : v.nonce % 2 ^ keyDepth < changeKeys)
+    (few : v.nonce / generation + (acts.map (updatesOf (wide k))).sum + 1 < 2 ^ 54) :
+    ∃ w l x, get (wide k) s'.accounts = some (.vk w) ∧ Uses cfg (sigBackend H Q inst) (wide k) v l w ∧
+      w.vk = wide x ∧ w.floor = none ∧ w.nonce % 2 ^ keyDepth < changeKeys ∧ HasNext w.nonce ∧
+      w.nonce < firstOfNext w.nonce ∧ firstOfNext w.nonce < 2 ^ 64 ∧
+      (∀ u ∈ l, u.Signed H Q) ∧ (l.Pairwise fun a b => a.oneTime ≠ b.oneTime) ∧
+      ∀ (next : Dg) (ps : Sig) (path : List Dg), wide next ∈ s'.registry →
+        wide (chain H (handoverOf k next (w64 w.nonce))) ∉ s'.done →
+        SigOk H Q x w.nonce (chain H (changeOf H x k next (w64 w.nonce) inst)) ps path →
+        ∃ t, apply cfg (sigBackend H Q inst) s' (.upgrade (wide k) (wide next) 0 (ps, path) (ps, path)) = some t ∧
+          get (wide k) t.accounts = some (.vk { w with vk := wide next, nonce := firstOfNext w.nonce }) := by
+  obtain ⟨w, l, gw, uses, left, signed, unique⟩ := signed_change_position nb run g now
+  obtain ⟨u, gu, le⟩ := generation_of_batch acts run g
+  have same : u = w := Account.vk.inj (Option.some.inj (gu.symm.trans gw))
+  subst u
+  obtain ⟨⟨x, ex⟩, floor⟩ := uses.signature_key key
+  have room : w.nonce / generation + 1 < 2 ^ 54 := by omega
+  have fits : firstOfNext w.nonce < 2 ^ 64 := by
+    unfold firstOfNext generation
+    unfold generation at room
+    omega
+  have small := Nat.lt_trans (lt_firstOfNext w.nonce) fits
+  refine ⟨w, l, x, gw, uses, ex, floor.trans free_, left, hasNext_of room, lt_firstOfNext _, fits,
+    signed, unique small, fun next ps path known fresh sig => ?_⟩
+  simpa only [Nat.sub_self] using
+    a_change_is_taken bc gw ex (Nat.le_refl w.nonce) rfl small (floor.trans free_) left known fresh sig
+
+/-- A reserved position alone would allow the last generation, whose successor wraps to zero. -/
+#tooth tooth_last_generation_has_no_successor :
+    let n := 2 ^ 64 - generation
+    n % 2 ^ keyDepth < changeKeys ∧ n < 2 ^ 64 ∧ firstOfNext n = 2 ^ 64 ∧ ¬ HasNext n := by
+  refine ⟨by decide, by decide, by decide, fun h => h.change ?_⟩
+  decide
+
+#assert_std_axioms change_keeps_the_account a_key_is_of_its_generation uses_of_batch Uses.grows each_one_time_key_signs_once old_keys_are_silent a_change_is_left signed_change_position
+  Uses.signature_key never_out_of_keys tooth_last_generation_has_no_successor
   a_change_is_taken a_leg_is_taken what_is_left_out_is_void generation_of_batch hasNext_of always_a_next
 
 end PanZk.Zkvm.SolanaSquared.Book

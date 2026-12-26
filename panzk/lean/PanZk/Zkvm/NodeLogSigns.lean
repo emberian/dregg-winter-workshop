@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dsig.Tactics.StdAxioms
+import Dsig.Tooth
 import PanZk.Zkvm.NodeLog
 import PanZk.Zkvm.SignsOnce
 
@@ -595,12 +596,25 @@ theorem one_release_a_number {C : Sum} {out : List Said} {d : Bytes} (a : Life C
   have := says_one_thing a h' h rfl
   simpa using this
 
-/-- A member votes for the anchor of 7, loses the power within the record of a venue's share, and gives the vote again: `Life` of these records is not empty. -/
-example (C : Sum) (z : B32) : ∃ d, Life C code kind [] [Said.seal 7 z z ⟨[1], by decide⟩, Said.seal 7 z z ⟨[1], by decide⟩] d :=
-  by
-    obtain ⟨d, _, _, _, _, _, _, _, _, _, life⟩ :=
-      a_life (C := C) (K := kind) (E := code) (m := .seal 7 z z ⟨[1], by decide⟩) (x := .share 7 z z ⟨⟨[], by decide⟩, by decide⟩ ⟨[2], by decide⟩) (k := 23) (by simp [code, write, putWire, z.2, most]) (by simp [code, write, putWire, z.2, most]) (by simp [kind]) (by omega)
-    exact ⟨d, life⟩
+/-- A seal is replayed after 23 bytes of a venue share reached disk.
+The cut changes the disk and the share cannot be read as a complete record. -/
+#tooth tooth_torn_share : ∀ (C : Sum) (z : B32),
+    let m := Said.seal 7 z z ⟨[1], by decide⟩
+    let x := Said.share 7 z z ⟨⟨[], by decide⟩, by decide⟩ ⟨[2], by decide⟩
+    ∃ d cut, Life C code kind [] [m, m] d ∧
+      Step C code kind [] (some m) d ∧ Step C code kind d none cut ∧ Step C code kind cut (some m) d ∧
+      cut = d ++ (frame C 1 (code.to (.said x))).take 23 ∧ cut ≠ d ∧
+      Reads C code cut [.said m] ∧ ¬ Reads C code cut [.said m, .said x] := by
+  intro C z m x
+  obtain ⟨d, cut, _, torn, len, one, _, two, recovered, three, life⟩ :=
+    a_life (C := C) (K := kind) (E := code) (m := m) (x := x) (k := 23)
+      (by simp [m, code, write, putWire, z.2, most]) (by simp [x, code, write, putWire, z.2, most])
+      (by simp [m, x, kind]) (by decide)
+  refine ⟨d, cut, life, one, two, three, torn, ?_, recovered, fun full => ?_⟩
+  · intro eq
+    rw [eq] at len
+    omega
+  · cases recovered.one full
 
 /-- Reopening the log recovers the complete share record above the floor. -/
 theorem share_replayed {C : Sum} {out : List Said} {d : Bytes} (a : Life C code kind [] out d)
@@ -623,6 +637,6 @@ theorem share_replayed {C : Sum} {out : List Said} {d : Bytes} (a : Life C code 
     (read (header ++ [1, 0, 0, 0, 0x44, 0, 0, 0, 0])).isNone && (read (b ++ [0])).isNone
   | _ => false
 
-#assert_std_axioms a_life read_write read_is_there a_cut_keeps_the_log always_opens says_one_thing one_share_a_venue share_replayed
+#assert_std_axioms a_life tooth_torn_share read_write read_is_there a_cut_keeps_the_log always_opens says_one_thing one_share_a_venue share_replayed
 
 end PanZk.Zkvm.NodeLogSigns

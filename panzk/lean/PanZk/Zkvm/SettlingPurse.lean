@@ -13,7 +13,7 @@ allowance.
 * `spent_is_bounded`: whoever sends whatever, by time `t` the operator settled at most `burst + t / every` batches out of the allowance. Beside those there is at most one in as many slots of L1 as the entries
   of a full batch lie apart, and none before entries have waited for half a window (`Boundary.pressed_are_bounded`).
 * `nobody_waits_longer`: a batch is made after at most `every`, whoever else sends what. It takes in as much of what waits as it has room for.
-* `waits_for_those_ahead`: so with a room of `most` and `n` ahead in the queue, a request is in the batch after `n / most + 1` times `every`. A stranger who sends much makes everybody behind it wait, or
+* `waits_for_those_ahead`: with positive capacity `most` and `n` ahead in the queue, one FIFO batch per refill includes the request after `n / most + 1` times `every`. A stranger who sends much makes everybody behind it wait, or
   pay for a batch.
 -/
 
@@ -128,18 +128,65 @@ def drained (t : Terms) (most : Nat) : Nat → Purse → Nat → Option (Purse �
   | 0, p, n => some (p, n)
   | k + 1, p, n => (p.batch t (p.at_ + t.every) false).bind fun q => drained t most k q (n - most)
 
-/-- **Whoever is in the queue waits for those ahead**: after `k` times `every`, `k * most` of them are in batches, and no fewer. -/
-theorem waits_for_those_ahead (t : Terms) (some_ : 0 < t.burst) (most : Nat) :
-    ∀ (k : Nat) (p : Purse) (n : Nat), ∃ q, drained t most k p n = some (q, n - k * most) ∧ q.at_ = p.at_ + k * t.every
-  | 0, p, n => ⟨p, by simp [drained], by simp⟩
-  | k + 1, p, n => by
+variable {α : Type}
+
+/-- At the next refill, settle the initial segment that fits. Return the purse, the batch and the queue left. -/
+def fifoBatch (t : Terms) (most : Nat) (p : Purse) (xs : List α) : Option (Purse × List α × List α) :=
+  (p.batch t (p.at_ + t.every) false).map fun q => (q, xs.take most, xs.drop most)
+
+/-- The queue left after `k` successful FIFO batches, one per refill. -/
+def fifo (t : Terms) (most : Nat) : Nat → Purse → List α → Option (Purse × List α)
+  | 0, p, xs => some (p, xs)
+  | k + 1, p, xs => (fifoBatch t most p xs).bind fun (q, _, rest) => fifo t most k q rest
+
+/-- The ordered run agrees with the purse and count of `drained`. -/
+theorem fifo_drained (t : Terms) (some_ : 0 < t.burst) (most : Nat) :
+    ∀ (k : Nat) (p : Purse) (xs : List α), ∃ q,
+      fifo t most k p xs = some (q, xs.drop (k * most)) ∧
+      drained t most k p xs.length = some (q, xs.length - k * most) ∧ q.at_ = p.at_ + k * t.every
+  | 0, p, xs => ⟨p, by simp [fifo], by simp [drained], by simp⟩
+  | k + 1, p, xs => by
     obtain ⟨q, made, at_⟩ := next_batch t some_ p
-    obtain ⟨r, rest, at'⟩ := waits_for_those_ahead t some_ most k q (n - most)
-    refine ⟨r, ?_, ?_⟩
-    · simp only [drained, made, Option.bind_some, rest]
+    obtain ⟨r, left, rest, at'⟩ := fifo_drained t some_ most k q (xs.drop most)
+    refine ⟨r, ?_, ?_, ?_⟩
+    · simp only [fifo, fifoBatch, made, Option.map_some, Option.bind_some, left]
+      rw [List.drop_drop, Nat.succ_mul, Nat.add_comm most]
+    · rw [List.length_drop] at rest
+      simp only [drained, made, Option.bind_some, rest]
       rw [Nat.sub_sub, Nat.succ_mul, Nat.add_comm most]
     · rw [at', at_, Nat.succ_mul]
       omega
+
+/-- With positive capacity, the specified occurrence is still waiting after the full batches
+ahead of it. The very next batch includes it at the exact offset and time shown, for any tail. -/
+theorem waits_for_those_ahead (t : Terms) (some_ : 0 < t.burst) (most : Nat) (room : 0 < most)
+    (p : Purse) (ahead : List α) (request : α) (behind : List α) :
+    let k := ahead.length / most
+    let waiting := ahead.drop (k * most) ++ request :: behind
+    ∃ q r batch rest, fifo t most k p (ahead ++ request :: behind) = some (q, waiting) ∧
+      fifoBatch t most q waiting = some (r, batch, rest) ∧
+      batch[ahead.length % most]? = some request ∧ r.at_ = p.at_ + (k + 1) * t.every := by
+  dsimp only
+  have div := Nat.div_add_mod' ahead.length most
+  have offset := Nat.mod_lt ahead.length room
+  obtain ⟨q, left, _, time⟩ := fifo_drained t some_ most (ahead.length / most) p (ahead ++ request :: behind)
+  rw [List.drop_append_of_le_length (Nat.div_mul_le_self _ _)] at left
+  obtain ⟨r, made, at'⟩ := next_batch t some_ q
+  let waiting := ahead.drop (ahead.length / most * most) ++ request :: behind
+  refine ⟨q, r, waiting.take most, waiting.drop most, left, ?_, ?_, ?_⟩
+  · rw [fifoBatch, made, Option.map_some]
+  · unfold waiting
+    rw [List.getElem?_take_of_lt offset, List.getElem?_append_right (by rw [List.length_drop]; omega)]
+    rw [List.length_drop, show ahead.length % most - (ahead.length - ahead.length / most * most) = 0 by omega]
+    rfl
+  · rw [at', time, Nat.succ_mul]
+    omega
+
+/-- Zero room permits spending the allowance while the entire queue waits. -/
+#tooth tooth_no_room_no_service :
+    let next := fun most => (fifoBatch ⟨1, 10, by decide⟩ most ⟨0, 0⟩ [7, 8, 9]).map (·.2)
+    next 0 = some ([], [7, 8, 9]) ∧ next 2 = some ([7, 8], [9]) := by
+  decide +kernel
 
 /-- **An empty purse is a long wait**: with the terms of a public network and four deposits a batch, whoever comes behind 400 deposits is in the batch after 101 times four minutes, 6.7 hours, and in none before. -/
 #tooth tooth_behind_four_hundred_deposits :
@@ -157,6 +204,7 @@ ten at once and one in ten minutes they are eleven. -/
     (run ⟨1, 1, Nat.one_pos⟩ ⟨1, 0⟩ asks).2 = 1000 ∧ (run ⟨10, 600000, by decide⟩ ⟨10, 0⟩ asks).2 = 11 := by
   decide +kernel
 
-#assert_std_axioms now_le run_bound spent_is_bounded nobody_waits_longer next_batch waits_for_those_ahead who_pays_does_not_wait
+#assert_std_axioms now_le run_bound spent_is_bounded nobody_waits_longer next_batch fifo_drained waits_for_those_ahead who_pays_does_not_wait
+  tooth_no_room_no_service
 
 end PanZk.Zkvm.SettlingPurse
