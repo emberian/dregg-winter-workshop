@@ -62,6 +62,8 @@ use solana_squared_node::wal::{ReplayState, Wal};
 use solana_squared_node::wire::{PeerId, WireMsg};
 
 const SEAT_STAKES: [u64; 7] = [310, 210, 140, 120, 90, 70, 60];
+/// Nearly the same parts for a committee whose word is proved: each place is a signature in the proof, so it has 64 at the most. These have as many of the 20 seats as those above.
+const PLACES: [u64; 7] = [19, 13, 9, 8, 6, 4, 4];
 
 fn cluster(dir: &Path, key: &L1EpochPublicKey, circuit: [u8; 32]) -> GeneratedCluster {
     let mut made = generate_cluster_configs(&KeygenOptions {
@@ -72,7 +74,7 @@ fn cluster(dir: &Path, key: &L1EpochPublicKey, circuit: [u8; 32]) -> GeneratedCl
         relays: Some(0),
         seats: 20,
         pool: false,
-        producers: SEAT_STAKES.to_vec(),
+        producers: PLACES.to_vec(),
         custody: true,
         execution: L1ExecutionKind::in_room("open"),
         ..KeygenOptions::new(dir.join("net"))
@@ -131,12 +133,12 @@ fn stake_lifecycle(l: &InMemoryLiteSvmL1, made: &GeneratedCluster) {
     let m = &made.manifest;
     let start = l.observe_vault().unwrap();
     assert_eq!(start.stakers.len(), 7);
-    assert_eq!(start.staked, 1000 * m.min_bond);
+    assert_eq!(start.staked, PLACES.iter().sum::<u64>() * m.min_bond);
     let vault = data(l, l.vault_address);
     let operator = m.operator_pubkey().unwrap();
     let bonds = m.bond_account().unwrap();
     assert_eq!(tokens(l, bonds), start.staked);
-    let amount = 310 * m.min_bond;
+    let amount = PLACES[0] * m.min_bond;
     let before = tokens(l, m.operator_tokens().unwrap());
     l.unstake(amount).unwrap();
     assert!(l.release_stake(&operator).is_err());
@@ -162,7 +164,7 @@ fn stake_lifecycle(l: &InMemoryLiteSvmL1, made: &GeneratedCluster) {
     assert!(slash(1, 1).is_err());
     slash(1, 2).unwrap();
     let end = l.observe_vault().unwrap();
-    let slashed = 210 * m.min_bond;
+    let slashed = PLACES[1] * m.min_bond;
     assert_eq!(end.finder_dregg - start.finder_dregg, slashed / 10);
     assert_eq!(
         start.dregg_supply - end.dregg_supply,
@@ -595,9 +597,13 @@ fn direct_l1_unified_log_and_240_deposit_anti_dos_flood() {
         .unwrap();
     let base = format!("http://{}", daemon.addr);
 
-    // Poll `/status` and `/manifest` continuously while the sequencer digests the 240-deposit flood!
+    // Poll `/status` and `/manifest` until the sequencer has seen the flood and begun its first draft over it, and then for 40 of its poll ticks more: how many deposits fit is searched for
+    // once, and no tick may search again.
+    const FIRST_DRAFT: Duration = Duration::from_secs(60);
+    let begun = Instant::now();
     let mut saw_pending_240 = false;
-    for _ in 0..20 {
+    let mut drafted: Option<Instant> = None;
+    while drafted.is_none_or(|t| t.elapsed() < Duration::from_secs(2)) {
         let t_req = Instant::now();
         let (st_status, body_status) = http_req("GET", &format!("{base}/status"), &[], None);
         let (st_manifest, body_manifest) = http_req("GET", &format!("{base}/manifest"), &[], None);
@@ -628,16 +634,17 @@ fn direct_l1_unified_log_and_240_deposit_anti_dos_flood() {
         {
             saw_pending_240 = true;
             if draft_runs_begun() > before_runs {
-                break;
+                drafted.get_or_insert_with(Instant::now);
             }
         }
+        assert!(
+            drafted.is_some() || begun.elapsed() < FIRST_DRAFT,
+            "no draft over the 240-deposit queue in {FIRST_DRAFT:?} (queue seen: {saw_pending_240}): {body_status}"
+        );
         std::thread::sleep(Duration::from_millis(50));
     }
-    // Give the sequencer several extra poll ticks after observing 240 deposits to verify it does NOT re-run drafts!
-    std::thread::sleep(Duration::from_millis(300));
-    let (st_after, _) = http_req("GET", &format!("{base}/status"), &[], None);
-    assert_eq!(st_after, 200);
     let runs_during_flood = draft_runs_begun() - before_runs;
+    println!("{runs_during_flood} drafts begun over the 240-deposit queue, the first {:?} after the sequencer started", drafted.unwrap() - begun);
     rt.block_on(daemon.shutdown());
     drop(rpc_srv);
 
@@ -646,8 +653,8 @@ fn direct_l1_unified_log_and_240_deposit_anti_dos_flood() {
         "sequencer must observe the 240-deposit L1 queue"
     );
     assert!(
-        runs_during_flood <= 10,
-        "3a9d0b061 regression: expected <= 10 Draft::new runs for 240-deposit flood, got {runs_during_flood}"
+        (1..=10).contains(&runs_during_flood),
+        "expected 1 to 10 Draft::new runs for the 240-deposit flood, got {runs_during_flood}"
     );
 }
 
