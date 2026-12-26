@@ -634,6 +634,7 @@ ssq-cohort	solana-squared-node	test:multi_node_e2e	-	rehearsal::rich_cohort_sett
 ssq-cohort	solana-squared-node	test:multi_node_e2e	-	rehearsal::rich_cohort_with_committee_settlement	heavy	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so GATE_GB=10	--nocapture --test-threads=1
 ssq-custody	solana-squared-node	test:multi_node_e2e	-	rehearsal::custody_opens_under_the_two_named_circuits	heavy	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so GATE_GB=10	--nocapture --test-threads=1
 watch	solana-squared-node	lib	-	watch::tests	light	-	-
+ssq-resources	solana-squared-node	test:multi_node_e2e	-	resources::resource_smoke	heavy	-	--nocapture --test-threads=1
 watch	solana-squared-node	test:multi_node_e2e	-	watched::	heavy	-	--nocapture --test-threads=1
 chain-heads	solana-squared-node	lib	-	chain_relayer:: chains:: cohort_feeds::	light	-	-
 durable-voter	solana-squared-node	lib	-	durable:: voter:: handover::	light	-	-

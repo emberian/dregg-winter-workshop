@@ -93,6 +93,9 @@ mod producers;
 mod rehearsal;
 #[path = "multi_node/roots.rs"]
 mod roots;
+#[cfg(target_os = "linux")]
+#[path = "multi_node/resources.rs"]
+mod resources;
 #[path = "multi_node/studio.rs"]
 mod studio;
 #[path = "multi_node/seats.rs"]
