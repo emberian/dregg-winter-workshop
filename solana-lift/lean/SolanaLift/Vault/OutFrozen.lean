@@ -115,7 +115,9 @@ def escapeKey : Stm := .all [
   paysOut]
 
 /-- A Solana account of the last state at its own address, or an account of a key. -/
-def escape : Stm := .all [.unless (ne (w1 ixd 1) 0) Life.escape, .unless (eq (w1 ixd 1) 0) escapeKey]
+def escape : Stm := .all [
+  need 600 [eq (at_ countAt) 5, eq (at_ countAt) 6], must 601 (le (lit (2 + Life.openingLen)) ixl),
+  .ite (eq (w1 ixd 1) 0) Life.escape escapeKey]
 
 /-- The digest of an account of the System program without data (`emptyData`). -/
 def emptyData : List UInt64 := [0x8d0d4daa0a22a69f, 0xd2225da9f93fa9ce, 0x2963a44310df515a, 0x6125b3c4f7c0e17f]

@@ -4,6 +4,7 @@ import SolanaLift.Vault.Calls
 import SolanaLift.Vault.Tokens
 import SolanaLift.Vault.Stakers
 import SolanaLift.Vault.OutFrozen
+import SolanaLift.Vault.Invokes
 import SolanaLift.Vault.Trampoline
 
 /-!
@@ -13,7 +14,7 @@ The deployed L1 vault program (`vault_node.so`), stripped to 23 pure-`Stm` non-r
 crossing queue (`SSQDEPST` -> `vDeposits`/`vChain`) disjoint from the zero-lamport `ANCHOR`/`SEAL` input log
 (`SSQULOG1` -> `vLogSeq`/`vInputsChain`/`vConsumedLogSeq`), and dual-verifier settlement (`SSQLAST1` `[100]` + `SSQBDEC1` `[100, 1]`):
 
-* **Zero self-CPI & zero arbitrary external CPI** (`node_only_system_or_token_cpi`, `claim_call_zero_cpi`): external
+* **Zero self-CPI & zero arbitrary external CPI** (`node_only_system_or_token_cpi`; `NodeClosedWorld.node_invokes`, `claim_invokes_nobody`): external
   `kCall` exits live in the standalone stateless `SolanaLift.Vault.Trampoline` (`trampoline.so`), which CPIs `CLAIM (35)`
   (`Life.claimCall`, 0 CPIs) signed by `[SSQTRAMP, vault]` and then CPIs the external target program (`acct 6 != acct 5`
   and `acct 6 != pid`).
@@ -144,7 +145,7 @@ def open_ : Stm :=
 /-- Unified `CLAIM (35)`: 4 accounts for plain `kValue`/`kBack` exits (`Life.claim`), or 5 accounts for `kCall` exits
 authorized by `[SSQTRAMP, vault]` under `vault.vTrampoline` (`Life.claimCall`, zero self-CPI). -/
 def claim : Stm := .all [
-  need 560 [eq (at_ countAt) 4, eq (at_ countAt) 5],
+  need 560 [eq (at_ countAt) 4, eq (at_ countAt) 5], must 561 (eq ixl (lit Crossing.claimLen)),
   .unless (ne (at_ countAt) 4) Life.claim,
   .unless (ne (at_ countAt) 5) Life.claimCall]
 
@@ -471,7 +472,7 @@ def takeDecider : Stm :=
 - `[100]` (`ixl == 1`): live `LastProof` (`SSQLAST1`, `Settle.take`, leaves `cw kCheckMode = 0`) so live `LastProof` provers settle immediately.
 - `[100, 1]` (`ixl == 2`): Direct Lean sBPF Binary Decider (`SSQBDEC1`, `takeDecider`, sets `cw kCheckMode = 1`). -/
 def takeCheckOrDecider : Stm := .all [
-  need 411 [eq ixl 1, eq ixl 2],
+  must 410 (eq (at_ countAt) 3), need 411 [eq ixl 1, eq ixl 2],
   .unless (ne ixl 1) Settle.take,
   .unless (ne ixl 2) takeDecider]
 
@@ -486,7 +487,7 @@ def checkSettle : Stm :=
   let qaxNonzero : E := .bin .or (.bin .or (b bRosterOrQax) (b (bRosterOrQax + 1))) (.bin .or (b (bRosterOrQax + 2)) (b (bRosterOrQax + 3)))
   let ulogNonzero : E := .bin .or (.bin .or (b bUlogChain) (b (bUlogChain + 1))) (.bin .or (b (bUlogChain + 2)) (b (bUlogChain + 3)))
   .all [
-    need 440 [eq (at_ countAt) 3, eq (at_ countAt) 4], put yPayer (acct 0), put yVault (acct 1), put yCheck (acct 2),
+    need 440 [eq (at_ countAt) 3, eq (at_ countAt) 4], must 447 (le 33 ixl), put yPayer (acct 0), put yVault (acct 1), put yCheck (acct 2),
     isVault (at_ yVault), opened, ofBatch, must 441 (eq (w8 check (cw kPhase)) (lit kDone)),
     must 441 (le (w8 check (cw kCheckMode)) 1),
     same 442 32 check (at_ yVault) (bw bVault) aKey, must 443 (eq (b bBegun) 1), same 444 64 check check (bw bTold) (bw bDigests),
@@ -613,23 +614,11 @@ def calls : Stm → List Nat
   | .unless _ s | .loop s _ => calls s
   | _ => []
 
-/-- Syntactic non-reentrancy gate: every literal-address store overlapping `ixAt` writes exclusively `lit systemId`
-or `lit tokenAt`, every `sysInvoke` reads `lit ixAt` (`0` self-CPI `pid`, `0` arbitrary external program CPI), and
-`.raw` blocks (`roundF` Keccak) cannot invoke syscalls (`rawStep` has no syscall constructor). -/
-def onlySystemOrTokenCpi : Stm → Bool
-  | .skip | .refuse _ | .call _ | .raw _ => true
-  | .st w a o v =>
-    match a with
-    | .lit p =>
-      let dst := p.toNat + o
-      if dst + w.bytes.toNat ≤ ixAt || ixAt + 8 ≤ dst then true
-      else decide (w = .b8) && decide (dst = ixAt) && (decide (v = lit systemId) || decide (v = lit tokenAt))
-    | _ => true
-  | .sys name args =>
-    if name == sysInvoke then decide (args[0]? = some (lit ixAt)) else true
-  | .ask name _ _ => name != sysInvoke
-  | .seq a b | .ite _ a b => onlySystemOrTokenCpi a && onlySystemOrTokenCpi b
-  | .unless _ s | .loop s _ => onlySystemOrTokenCpi s
+/-- The System program, or one of the two token programs, by the four words of its address. -/
+def outside (k : List UInt64) : Bool := k == [0, 0, 0, 0] || Crossing.tokenKeys.contains k
+
+/-- Whoever this statement invokes is one of those (`Stm.only`, `Vault/Invokes`: what that says of its runs, `node_invokes`). -/
+def outsideOnly (s : Stm) : Bool := (s.only outside (List.range statements.length).contains []).isSome
 
 theorem node_opcodes_eq :
     handlers.map (·.1) =
@@ -640,12 +629,12 @@ theorem node_opcodes_nodup : (handlers.map (·.1)).Nodup := by decide +kernel
 
 theorem node_calls_in_bounds : (statements.all fun s => (calls s).all (· < statements.length)) = true := by decide +kernel
 
-theorem node_only_system_or_token_cpi : statements.all onlySystemOrTokenCpi = true := by decide +kernel
+theorem node_only_system_or_token_cpi : statements.all outsideOnly = true := by decide +kernel
 
 def build : Except String Assembled :=
   if !(statements.all fun s => (calls s).all (· < statements.length)) then .error "a call of a function that is not there" else
   if !(handlers.map (·.1)).Nodup then .error "two instructions with one opcode" else
-  if !(statements.all onlySystemOrTokenCpi) then .error "non-system/non-token CPI in vault_node.so" else
+  if !(statements.all outsideOnly) then .error "non-system/non-token CPI in vault_node.so" else
   buildOf statements
 
 theorem node_loaded {out : Assembled} (h : build = .ok out) : Loaded out.prog statements := by
@@ -665,27 +654,10 @@ theorem node_taken {out : Assembled} (b : build = .ok out) {h : SyscallHandler} 
     (∃ v, runFuel out.prog h k vm = .halt .outOfCompute v) ∨ ∃ v, Accepts out.prog h k vm v ∧ v.mem = g :=
   taken (node_loaded b) hS rfl V e k
 
-/-! ## Concrete non-reentrancy gates over `vault_node.so` and `trampoline.so` -/
-
-/-- Count `sysInvoke` CPI sites in a `Stm`. -/
-def countInvokes : Stm → Nat
-  | .sys name _ => if name == sysInvoke then 1 else 0
-  | .ask name _ _ => if name == sysInvoke then 1 else 0
-  | .seq a b | .ite _ a b => countInvokes a + countInvokes b
-  | .unless _ s | .loop s _ => countInvokes s
-  | _ => 0
-
 /-- Neither legacy `HANDOFF (36)` nor self-CPI `TRAMPOLINE_OP (81)` exists in `vault_node.so`. -/
 theorem node_opcodes_exclude_legacy :
     (!(handlers.map (·.1)).contains Invoke.opTrampoline && !(handlers.map (·.1)).contains Life.opHandOff) = true := by
   decide +kernel
-
-/-- The `kCall` exit claim branch (`Life.claimCall`) invoked by `trampoline.so` makes zero CPIs (`0` re-entry path). -/
-theorem claim_call_zero_cpi : countInvokes Life.claimCall = 0 := by decide +kernel
-
-/-- `trampoline.so` contains exactly two CPI sites across its entire image: Phase 1 `CLAIM (35)` on `acct 5` (`vault_node.so`),
-followed by Phase 2 external call on `acct 6` (`acct 6 != acct 5` and `acct 6 != pid`). -/
-theorem trampoline_two_phase_cpi : Trampoline.statements.foldl (fun acc s => acc + countInvokes s) 0 = 2 := by decide +kernel
 
 #assert_std_axioms
   node_opcodes_eq
@@ -693,8 +665,6 @@ theorem trampoline_two_phase_cpi : Trampoline.statements.foldl (fun acc s => acc
   node_opcodes_exclude_legacy
   node_calls_in_bounds
   node_only_system_or_token_cpi
-  claim_call_zero_cpi
-  trampoline_two_phase_cpi
   node_loaded
   node_accepted
   node_taken

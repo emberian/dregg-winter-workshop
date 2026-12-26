@@ -74,12 +74,12 @@ theorem need_same {fs : List Stm} {n d r : Nat} : ∀ {ts : List Test} {g g' : G
     · exact need_same h
 
 /-- The entries after the one of the tag do nothing, as long as the tag is there. -/
-theorem passed {fs : List Stm} {n d : Nat} {tag : UInt64} : ∀ (l : List (Nat × Stm)) (k : Nat), (∀ x ∈ l, tag ≠ .ofNat x.1) → ∀ (ts : List Test) {g g' : GuestMem}, (at_ tagAt).val g = some tag →
-    (Stm.all ((l.zipIdx k).map (fun ((op, _), i) => Stm.unless (Kit.ne (at_ tagAt) (lit op)) (.call (fHandlers + i))) ++ [need 8 ts])).eval S fs (n + 1) d g = .ok g' → g' = g
+theorem passed {fs : List Stm} {n d first : Nat} {tag : UInt64} : ∀ (l : List (Nat × Stm)) (k : Nat), (∀ x ∈ l, tag ≠ .ofNat x.1) → ∀ (ts : List Test) {g g' : GuestMem}, (at_ tagAt).val g = some tag →
+    (Stm.all ((l.zipIdx k).map (fun ((op, _), i) => Stm.unless (Kit.ne (at_ tagAt) (lit op)) (.call (first + i))) ++ [need 8 ts])).eval S fs (n + 1) d g = .ok g' → g' = g
   | [], _, _, _, _, _, _, h => need_same h
   | (op, s) :: l, k, no, ts, g, g', t, h => by
-    have cut : ∃ m, (Stm.unless (Kit.ne (at_ tagAt) (lit op)) (.call (fHandlers + k))).eval S fs (n + 1) d g = .ok m ∧
-        (Stm.all ((l.zipIdx (k + 1)).map (fun ((op, _), i) => Stm.unless (Kit.ne (at_ tagAt) (lit op)) (.call (fHandlers + i))) ++ [need 8 ts])).eval S fs (n + 1) d m = .ok g' := by
+    have cut : ∃ m, (Stm.unless (Kit.ne (at_ tagAt) (lit op)) (.call (first + k))).eval S fs (n + 1) d g = .ok m ∧
+        (Stm.all ((l.zipIdx (k + 1)).map (fun ((op, _), i) => Stm.unless (Kit.ne (at_ tagAt) (lit op)) (.call (first + i))) ++ [need 8 ts])).eval S fs (n + 1) d m = .ok g' := by
       cases l with
       | nil => exact Res.bind_ok h
       | cons x l => exact Res.bind_ok h
@@ -94,14 +94,14 @@ theorem passed {fs : List Stm} {n d : Nat} {tag : UInt64} : ∀ (l : List (Nat �
     exact passed l (k + 1) (fun x hx => no x (List.mem_cons_of_mem _ hx)) ts t h2
 
 /-- The entries of the table, tried one after another: the one of the tag is called, and before it nothing is written. -/
-theorem dispatch {fs : List Stm} {n d : Nat} (hd : d < 63) {tag : UInt64} : ∀ (l : List (Nat × Stm)) (k : Nat), (∀ (j : Nat) (x : Nat × Stm), l[j]? = some x → fs[fHandlers + (k + j)]? = some x.2 ∧ x.1 < 256) →
+theorem dispatch {fs : List Stm} {n d first : Nat} (hd : d < 63) {tag : UInt64} : ∀ (l : List (Nat × Stm)) (k : Nat), (∀ (j : Nat) (x : Nat × Stm), l[j]? = some x → fs[first + (k + j)]? = some x.2 ∧ x.1 < 256) →
     (l.map (·.1)).Nodup → (∀ x ∈ l, x.1 < 256) → ∀ (ts : List Test) {g g' : GuestMem}, (at_ tagAt).val g = some tag →
-    (Stm.all ((l.zipIdx k).map (fun ((op, _), i) => Stm.unless (Kit.ne (at_ tagAt) (lit op)) (.call (fHandlers + i))) ++ [need 8 ts])).eval S fs (n + 1) d g = .ok g' →
+    (Stm.all ((l.zipIdx k).map (fun ((op, _), i) => Stm.unless (Kit.ne (at_ tagAt) (lit op)) (.call (first + i))) ++ [need 8 ts])).eval S fs (n + 1) d g = .ok g' →
     (∀ x ∈ l, tag ≠ .ofNat x.1) ∨ ∃ x ∈ l, tag = .ofNat x.1 ∧ ∃ m, x.2.eval S fs n (d + 1) g = .ok m ∧ ((at_ tagAt).val m = some tag → g' = m)
   | [], _, _, _, _, _, _, _, _, _ => .inl fun _ h => by cases h
   | (op, s) :: l, k, at_', nd, sm, ts, g, g', ht, h => by
-    have cut : ∃ m, (Stm.unless (Kit.ne (at_ tagAt) (lit op)) (.call (fHandlers + k))).eval S fs (n + 1) d g = .ok m ∧
-        (Stm.all ((l.zipIdx (k + 1)).map (fun ((op, _), i) => Stm.unless (Kit.ne (at_ tagAt) (lit op)) (.call (fHandlers + i))) ++ [need 8 ts])).eval S fs (n + 1) d m = .ok g' := by
+    have cut : ∃ m, (Stm.unless (Kit.ne (at_ tagAt) (lit op)) (.call (first + k))).eval S fs (n + 1) d g = .ok m ∧
+        (Stm.all ((l.zipIdx (k + 1)).map (fun ((op, _), i) => Stm.unless (Kit.ne (at_ tagAt) (lit op)) (.call (first + i))) ++ [need 8 ts])).eval S fs (n + 1) d m = .ok g' := by
       cases l with
       | nil => exact Res.bind_ok h
       | cons x l => exact Res.bind_ok h
@@ -110,7 +110,7 @@ theorem dispatch {fs : List Stm} {n d : Nat} (hd : d < 63) {tag : UInt64} : ∀ 
       show ((at_ tagAt).val g).bind (fun a => some (evalJcc64 .ne a (.ofNat op))) = _
       rw [ht]; rfl
     change (match (Kit.ne (at_ tagAt) (lit op)).val g with
-      | none => Res.no | some true => .ok g | some false => (Stm.call (fHandlers + k)).evalWith S fs (Stm.eval S fs n) d g) = .ok m at h1
+      | none => Res.no | some true => .ok g | some false => (Stm.call (first + k)).evalWith S fs (Stm.eval S fs n) d g) = .ok m at h1
     rw [tv] at h1
     simp only [List.map_cons, List.nodup_cons] at nd
     by_cases c : tag = .ofNat op
@@ -118,7 +118,7 @@ theorem dispatch {fs : List Stm} {n d : Nat} (hd : d < 63) {tag : UInt64} : ∀ 
       rw [this] at h1
       refine .inr ⟨_, List.mem_cons_self, c, ?_⟩
       simp only [Stm.evalWith, hd, ite_true] at h1
-      rw [show fs[fHandlers + k]? = some s from (at_' 0 _ rfl).1] at h1
+      rw [show fs[first + k]? = some s from (at_' 0 _ rfl).1] at h1
       refine ⟨m, h1, fun t => passed l (k + 1) (fun x hx e => nd.1 ?_) ts t h2⟩
       have a := sm (op, s) List.mem_cons_self; have b := sm x (List.mem_cons_of_mem _ hx)
       have e := congrArg UInt64.toNat (c.symm.trans e)
@@ -132,18 +132,29 @@ theorem dispatch {fs : List Stm} {n d : Nat} (hd : d < 63) {tag : UInt64} : ∀ 
       · exact .inl fun x hx => (List.mem_cons.1 hx).elim (fun e => e ▸ c) (a x)
       · exact .inr ⟨x, List.mem_cons_of_mem _ hx, e, r⟩
 
-/-- What `main` means: its handlers, by the instruction's first byte. `m0` is the memory after the walk of the accounts. -/
-theorem main_runs {n : Nat} {g g' : GuestMem} (F : Flat g) (h : main.eval S statements (n + 1) 0 g = .ok g') :
-    ∃ m0 m1 tag, Flat m1 ∧ accounts.eval S statements (n + 1) 0 g = .ok m0 ∧ (w1 ixd).val m0 = some tag ∧ Keeps [(tagAt, 8)] m0 m1 ∧ (at_ tagAt).val m1 = some tag ∧
-      ∃ x ∈ handlers, tag = .ofNat x.1 ∧ ∃ m, x.2.eval S statements n 1 m1 = .ok m ∧ ((at_ tagAt).val m = some tag → g' = m) := by
-  obtain ⟨m0, h1, h2⟩ := Res.bind_ok (show (accounts.eval S statements (n + 1) 0 g).bind (fun g => (Stm.all _).eval S statements (n + 1) 0 g) = .ok g' from h)
-  obtain ⟨m0', h3, h4⟩ := Res.bind_ok (show ((must 7 (Kit.ne ixl 0)).eval S statements (n + 1) 0 m0).bind (fun g => (Stm.all _).eval S statements (n + 1) 0 g) = .ok g' from h2)
+/-- The entry of a program with the table `hs`, whose handlers are its functions from number `first` on. -/
+def mainOf (hs : List (Nat × Stm)) (first : Nat) : Stm := .all <| [accounts, must 7 (Kit.ne ixl 0), put tagAt (w1 ixd)] ++
+  (hs.zipIdx.map fun ((op, _), i) => .unless (Kit.ne (at_ tagAt) (lit op)) (.call (first + i))) ++
+  [need 8 (hs.map fun (op, _) => Kit.eq (at_ tagAt) (lit op))]
+
+theorem all_cut {fs : List Stm} {n d : Nat} {a : Stm} {g g' : GuestMem} : ∀ {l : List Stm}, l ≠ [] → (Stm.all (a :: l)).eval S fs (n + 1) d g = .ok g' → ∃ m, a.eval S fs (n + 1) d g = .ok m ∧ (Stm.all l).eval S fs (n + 1) d m = .ok g'
+  | [], h, _ => absurd rfl h
+  | _ :: _, _, h => Res.bind_ok h
+
+/-- What such an entry means: its handlers, by the instruction's first byte. `m0` is the memory after the walk of the accounts. -/
+theorem table_runs {fs : List Stm} {hs : List (Nat × Stm)} {first : Nat} (places : ∀ (j : Nat) (x : Nat × Stm), hs[j]? = some x → fs[first + (0 + j)]? = some x.2) (nd : (hs.map (·.1)).Nodup)
+    (small : ∀ x ∈ hs, x.1 < 256) {n : Nat} {g g' : GuestMem} (F : Flat g) (h : (mainOf hs first).eval S fs (n + 1) 0 g = .ok g') :
+  ∃ m0 m1 tag, Flat m1 ∧ accounts.eval S fs (n + 1) 0 g = .ok m0 ∧ (w1 ixd).val m0 = some tag ∧ Keeps [(tagAt, 8)] m0 m1 ∧ (at_ tagAt).val m1 = some tag ∧
+      ∃ x ∈ hs, tag = .ofNat x.1 ∧ ∃ m, x.2.eval S fs n 1 m1 = .ok m ∧ ((at_ tagAt).val m = some tag → g' = m) := by
+  obtain ⟨m0, h1, h2⟩ := Res.bind_ok (show (accounts.eval S fs (n + 1) 0 g).bind (fun g => (Stm.all _).eval S fs (n + 1) 0 g) = .ok g' from h)
+  obtain ⟨m0', h3, h4⟩ := Res.bind_ok (show ((must 7 (Kit.ne ixl 0)).eval S fs (n + 1) 0 m0).bind (fun g => (Stm.all _).eval S fs (n + 1) 0 g) = .ok g' from h2)
   have e0 : m0' = m0 := by
     have k := must_held h3
     change (match (Kit.ne ixl 0).val m0 with | none => Res.no | some true => .ok m0 | some false => .no) = _ at h3
     rw [k] at h3; cases h3; rfl
   subst e0
-  obtain ⟨m1, h5, h6⟩ := Res.bind_ok (show ((put tagAt (w1 ixd)).eval S statements (n + 1) 0 m0').bind (fun g => (Stm.all _).eval S statements (n + 1) 0 g) = .ok g' from h4)
+  obtain ⟨m1, h5, h6⟩ := all_cut (a := put tagAt (w1 ixd)) (l := (hs.zipIdx.map fun ((op, _), i) => .unless (Kit.ne (at_ tagAt) (lit op)) (.call (first + i))) ++ [need 8 (hs.map fun (op, _) => Kit.eq (at_ tagAt) (lit op))])
+    (by simp) h4
   have t0 : tagAt = 12884903064 := rfl
   have tn : (UInt64.ofNat tagAt).toNat = tagAt := lit_toNat (by omega)
   obtain ⟨tag, e1, e2, k⟩ := put_ok (plain_flat _ _ accounts (by decide +kernel) F h1) h5
@@ -153,26 +164,17 @@ theorem main_runs {n : Nat} {g g' : GuestMem} (F : Flat g) (h : main.eval S stat
     show m1.load .b8 (.ofNat tagAt + off (.ofNat 0)) = _
     rw [show off (.ofNat 0) = 0 from by decide, UInt64.add_zero]; exact e2
   refine ⟨m0', m1, tag, k.flat, h1, e1, k, ht, ?_⟩
-  have places : ∀ (j : Nat) (x : Nat × Stm), handlers[j]? = some x → statements[fHandlers + (0 + j)]? = some x.2 ∧ x.1 < 256 := by
-    intro j x hx
-    refine ⟨?_, ?_⟩
-    · rw [show statements = [main, roundF, permuteF fRound, absorbF fPermute, createF, enqueueF] ++ parts ++ Shown.functions ++ Stakers.functions ++ handlers.map (·.2) from rfl,
-        List.getElem?_append_right (by show 82 ≤ fHandlers + (0 + j); simp only [fHandlers]; omega), List.getElem?_map,
-        show fHandlers + (0 + j) - ([main, roundF, permuteF fRound, absorbF fPermute, createF, enqueueF] ++ parts ++ Shown.functions ++ Stakers.functions).length = j from by
-          show fHandlers + (0 + j) - 82 = j; simp only [fHandlers]; omega, hx]; rfl
-    · have small : handlers.all (fun x => decide (x.1 < 256)) = true := by decide
-      exact of_decide_eq_true (List.all_eq_true.mp small x (List.mem_of_getElem? hx))
-  rcases dispatch (by decide) handlers 0 places (by decide) (fun x hx => of_decide_eq_true (List.all_eq_true.mp (show handlers.all (fun x => decide (x.1 < 256)) = true by decide) x hx)) _ ht h6 with a | a
+  rcases dispatch (by decide) hs 0 (fun j x hx => ⟨places j x hx, small x (List.mem_of_getElem? hx)⟩) nd small _ ht h6 with a | a
   · -- None is its: the last check says no.
     exfalso
-    have last : ∀ (l : List Stm) (r : Stm) {u u' : GuestMem}, (Stm.all (l ++ [r])).eval S statements (n + 1) 0 u = .ok u' → (∀ s ∈ l, ∀ v v', (at_ tagAt).val v = some tag → s.eval S statements (n + 1) 0 v = .ok v' → v' = v) →
-        (at_ tagAt).val u = some tag → r.eval S statements (n + 1) 0 u = .ok u' := by
+    have last : ∀ (l : List Stm) (r : Stm) {u u' : GuestMem}, (Stm.all (l ++ [r])).eval S fs (n + 1) 0 u = .ok u' → (∀ s ∈ l, ∀ v v', (at_ tagAt).val v = some tag → s.eval S fs (n + 1) 0 v = .ok v' → v' = v) →
+        (at_ tagAt).val u = some tag → r.eval S fs (n + 1) 0 u = .ok u' := by
       intro l r
       induction l with
       | nil => intro u u' h _ _; exact h
       | cons s l ih =>
         intro u u' h q t
-        have : ∃ m, s.eval S statements (n + 1) 0 u = .ok m ∧ (Stm.all (l ++ [r])).eval S statements (n + 1) 0 m = .ok u' := by
+        have : ∃ m, s.eval S fs (n + 1) 0 u = .ok m ∧ (Stm.all (l ++ [r])).eval S fs (n + 1) 0 m = .ok u' := by
           cases l with
           | nil => exact Res.bind_ok h
           | cons x l => exact Res.bind_ok h
@@ -196,6 +198,17 @@ theorem main_runs {n : Nat} {g g' : GuestMem} (F : Flat g) (h : main.eval S stat
     rw [ht] at p1; cases p1; cases p2
     exact a _ ho rfl
   · exact a
+
+/-- What `main` means. -/
+theorem main_runs {n : Nat} {g g' : GuestMem} (F : Flat g) (h : main.eval S statements (n + 1) 0 g = .ok g') :
+  ∃ m0 m1 tag, Flat m1 ∧ accounts.eval S statements (n + 1) 0 g = .ok m0 ∧ (w1 ixd).val m0 = some tag ∧ Keeps [(tagAt, 8)] m0 m1 ∧ (at_ tagAt).val m1 = some tag ∧
+      ∃ x ∈ handlers, tag = .ofNat x.1 ∧ ∃ m, x.2.eval S statements n 1 m1 = .ok m ∧ ((at_ tagAt).val m = some tag → g' = m) :=
+  table_runs (first := fHandlers) (hs := handlers) (fun j x hx => by
+    rw [show statements = [main, roundF, permuteF fRound, absorbF fPermute, createF, enqueueF] ++ parts ++ Shown.functions ++ Stakers.functions ++ handlers.map (·.2) from rfl,
+      List.getElem?_append_right (by show 82 ≤ fHandlers + (0 + j); simp only [fHandlers]; omega), List.getElem?_map,
+      show fHandlers + (0 + j) - ([main, roundF, permuteF fRound, absorbF fPermute, createF, enqueueF] ++ parts ++ Shown.functions ++ Stakers.functions).length = j from by
+        show fHandlers + (0 + j) - 82 = j; simp only [fHandlers]; omega, hx]; rfl) (by decide)
+    (fun x hx => of_decide_eq_true (List.all_eq_true.mp (show handlers.all (fun x => decide (x.1 < 256)) = true by decide) x hx)) F h
 
 /-- **A success of the deployed program is a handler's.** `m0` is the memory after the walk of the accounts; the handler starts from it, with the first byte of the data written down. -/
 theorem vault_runs {out : Assembled} (b : build = .ok out) {h : SyscallHandler} (hS : Answers h S) {vm v : VmState} (V : Entry vm) (F : Flat vm.mem) {k : Nat}
@@ -293,7 +306,7 @@ theorem vault_expires {K : List UInt8 → Nat → UInt64} (T : Tidy S) (H : Hash
   have c4 := counted (r := 70) (N := 4) T OrderFill.expireChecks_quiet B h1 (by decide) (by decide +kernel)
   exact ⟨c4, OrderFill.expire_accepts T H B.flat B.walked.data_points (B.walked.acct_points (i := 1) (by omega)) B.walked.prog_points r⟩
 
-#assert_std_axioms main_runs vault_runs vault_began vault_fills vault_expires
+#assert_std_axioms table_runs main_runs vault_runs vault_began vault_fills vault_expires
 
 end
 end SolanaLift.Vault
