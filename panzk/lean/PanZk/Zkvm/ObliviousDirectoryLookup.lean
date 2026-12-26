@@ -413,6 +413,97 @@ theorem concrete_radius :
     2 * radius 252 10 1 < inputBound ∧
     8 * radius 252 10 (q / (4 * 31 * inputBound)) < q := by decide
 
+/-- A secret subshare has six half-weight key polynomials and three
+ternary errors in its public key. -/
+def weight (p : Poly) : Nat :=
+  (List.finRange 256).foldr (fun j total => (p j).natAbs + total) 0
+
+structure Subshare where
+  key : Pair
+  err : Vec3
+  keyWeight : ∀ b k, weight (key b k) ≤ 128
+  errShort : ∀ k, short (err k) 1
+
+theorem product_short_right (a : Poly) {b : Poly} (h : short b 1) (i : Coeff) :
+    (product a b i).natAbs ≤ weight a := by
+  have aux (l : List Coeff) :
+      (sumQuorum l fun j => a j * twist b j i).natAbs ≤
+        l.foldr (fun j total => (a j).natAbs + total) (0 : Nat) := by
+    induction l with
+    | nil => simp [sumQuorum]
+    | cons j l ih =>
+      have ht : (twist b j i).natAbs ≤ 1 := by
+        unfold twist
+        dsimp only
+        split <;> try rw [Int.natAbs_neg]
+        all_goals exact h _
+      have hp := natAbs_mul_le (Nat.le_refl (a j).natAbs) ht
+      rw [Nat.mul_one] at hp
+      exact Nat.le_trans (Int.natAbs_add_le _ _) (Nat.add_le_add hp ih)
+  exact aux _
+
+/-- kᵀe - e_vkᵀr is the error left by cancelling the common matrix product. -/
+def subsetNoise {X : Type} (w : Opening X) (s : Subshare) (i : Coeff) : Int :=
+  row (s.key false) (w.e false) i + row (s.key true) (w.e true) i - row s.err w.r i
+
+theorem subset_noise_bound {X : Type} {A : Matrices} {H : X → Pair} {B : Pair} {w : Opening X}
+    (hw : valid A H B w) (s : Subshare) (i : Coeff) :
+    (subsetNoise w s i).natAbs ≤ 6*128 + 3*256 := by
+  have block (b : Bool) : (row (s.key b) (w.e b) i).natAbs ≤ 3*128 := by
+    unfold row
+    apply Nat.le_trans (natAbs_sumQuorum_le _ _ 128 ?_)
+    · simp
+    · intro j _
+      exact Nat.le_trans (product_short_right _ (hw.2.1 b j) i) (s.keyWeight b j)
+  have err : (row s.err w.r i).natAbs ≤ 3*256 := by
+    unfold row
+    apply Nat.le_trans (natAbs_sumQuorum_le _ _ 256 ?_)
+    · simp
+    · intro j _
+      unfold product
+      apply Nat.le_trans (natAbs_sumQuorum_le _ _ 1 ?_)
+      · simp
+      · intro k _
+        have ht : (twist (w.r j) k i).natAbs ≤ 1 := by
+          unfold twist
+          dsimp only
+          split <;> try rw [Int.natAbs_neg]
+          all_goals exact hw.1 j _
+        exact natAbs_mul_le (s.errShort j k) ht
+  unfold subsetNoise
+  rw [Int.sub_eq_add_neg]
+  apply Nat.le_trans (Int.natAbs_add_le _ _)
+  rw [Int.natAbs_neg]
+  have both := Nat.add_le_add (block false) (block true)
+  have first := Nat.le_trans (Int.natAbs_add_le _ _) both
+  exact Nat.add_le_add first err
+
+def noise {X : Type} (w : Opening X) (ss : List Subshare) (smudges : List Poly) : Poly :=
+  fun i => (sumQuorum ss fun s => subsetNoise w s i) + (sumQuorum smudges fun p => p i)
+
+/-- For an admitted witness and honest shares, the runtime guard accounts for
+every term in the error, including the inverse rotation and output gain. -/
+theorem honest_rounding {X : Type} {A : Matrices} {H : X → Pair} {B : Pair} {w : Opening X}
+    (hw : valid A H B w) (ss : List Subshare) (smudges : List Poly)
+    (hs : ∀ p ∈ smudges, short p 4096) (shift i : Coeff) (neg : Bool) (gain z : Nat)
+    (hz : z < q) (hm : margin z (radius ss.length smudges.length gain)) :
+    roundModP q 4 (addSignedModQ q z
+      (-(monomial (noise w ss smudges) shift neg i * (gain : Int)))) = roundModP q 4 z := by
+  have h : short (noise w ss smudges) (radius ss.length smudges.length 1) := by
+    intro j
+    have hu := natAbs_sumQuorum_le ss (fun s => subsetNoise w s j) (6*128 + 3*256)
+      (fun s _ => subset_noise_bound hw s j)
+    have hv := natAbs_sumQuorum_le smudges (fun p => p j) 4096 (fun p hp => hs p hp j)
+    unfold radius
+    rw [Nat.mul_one]
+    exact Nat.le_trans (Int.natAbs_add_le _ _) (Nat.add_le_add hu hv)
+  apply margin_rounds_exactly hz hm
+  rw [Int.natAbs_neg, Int.natAbs_mul, Int.natAbs_natCast]
+  have hrot := monomial_short h shift neg i
+  unfold radius at hrot
+  rw [Nat.mul_one] at hrot
+  exact Nat.mul_le_mul_right gain hrot
+
 end Request
 
 /-- 61-bit Mersenne modulus `q₆₁ = 2^61 - 1` for naive Shamir Lagrange overflow counterexample. -/
@@ -1202,3 +1293,6 @@ end PanZk.Zkvm.ObliviousDirectoryLookup
   PanZk.Zkvm.ObliviousDirectoryLookup.Request.bitDifference_short
   PanZk.Zkvm.ObliviousDirectoryLookup.Request.signEncoding_short
   PanZk.Zkvm.ObliviousDirectoryLookup.Request.concrete_radius
+  PanZk.Zkvm.ObliviousDirectoryLookup.Request.product_short_right
+  PanZk.Zkvm.ObliviousDirectoryLookup.Request.subset_noise_bound
+  PanZk.Zkvm.ObliviousDirectoryLookup.Request.honest_rounding
