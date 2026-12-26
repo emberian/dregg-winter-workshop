@@ -12,6 +12,7 @@ use dsig_binfield::{BinTarget, BinZkProfile};
 use dsig_field::keccak::digest50_framed;
 
 use super::{HolographicEnv, ZoleanBusPort, ZoleanCert, ZoleanProof, ZoleanWitness, zklean_semvm_program};
+use crate::proof_compiler::ProofCompiler;
 use crate::zklean::ZkLeanTables;
 
 /// The directory that `SSQ_ADMISSIONS` names.
@@ -83,10 +84,12 @@ pub fn certificate(
     padded: bool,
     seed: [u8; 32],
 ) -> Result<(Vec<u8>, Option<Duration>), String> {
-    let wit = {
+    let input = {
         let raw = ZkLeanTables::parse(tables).map_err(|e| format!("{stem}: {e:?}"))?;
         ZoleanWitness::from_zlwit_in_env(&raw, env, &Default::default()).map_err(|e| format!("{stem}: {e:?}"))?
     };
+    let (wit, _) = ProofCompiler::new().compile(env, &input).map_err(|e| format!("{stem}: {e:?}"))?;
+    drop(input);
     let goal = wit.compute_goal_hash().map_err(|e| format!("{stem}: {e:?}"))?;
     let form = [profile.id(), u8::from(padded)];
     let (bytes, (), took) = kept_with_bytes(

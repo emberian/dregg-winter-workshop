@@ -141,6 +141,25 @@ impl ProofCompiler {
         self
     }
 
+    /// Register an authenticated `DRGLINK/BUS/v1` reflective-tactic cut (`R_lrat_rup`,
+    /// `R_farkas_lia`, `R_pac_grobner`, or `R_cc_node`, matching
+    /// `PanZk.ZkLean.AgileVerifierShards.reflectiveCutTable_of_tactic`): replaces any closed
+    /// `cls == 1` (`[] ⊢ pf : Q`) derivation whose 256-bit `expr_hash` matches `goal_hash256`
+    /// with a single `R_8 sub = 3` (`BusImportHyp`) citation of `bus_ports[port_idx]`.
+    pub fn with_reflective_tactic_cut(
+        self,
+        goal_hash256: [u64; 4],
+        port_idx: usize,
+    ) -> Self {
+        self.with_cert_cut(
+            move |_wit, _q_expr, q_hash| q_hash == goal_hash256,
+            CertCutTarget::BusHyp {
+                port_idx,
+                schema: ZOLEAN_PROP_BUS_SCHEMA,
+            },
+        )
+    }
+
     /// Share and prune a [`ZoleanWitness`] using premise citation costs under
     /// the identical universal `zklean_semvm.sembook` `book_digest`.
     pub fn compile(

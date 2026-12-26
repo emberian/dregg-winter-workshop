@@ -13415,5 +13415,22 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.is_no_certificate(), "transparent ZOLDAG01 must report is_no_certificate(): {err:?}");
+
+        // `ProofCompiler::with_reflective_tactic_cut` replaces a matching closed sub-goal with 1-row `BusImportHyp`.
+        let mut tactic_wit = s1.witness.clone();
+        let goal_h256 = s1.witness.bus_ports[0].payload_words;
+        tactic_wit.bus_ports = vec![ZoleanBusWitness {
+            direction: BusPortDir::ImportHyp,
+            schema: ZOLEAN_PROP_BUS_SCHEMA,
+            payload_words: goal_h256,
+            salt: [0x99; 4],
+        }];
+        let (cut_wit, cut_stats) = ProofCompiler::new()
+            .with_reflective_tactic_cut(goal_h256, 0)
+            .compile(&env.holo, &tactic_wit)
+            .expect("compile with reflective tactic cut");
+        assert!(cut_stats.cert_cuts_applied >= 1);
+        assert_eq!(cut_wit.facts.len(), 1, "reflective tactic cut collapses closed goal to 1 BusImportHyp row");
+        cut_wit.execute(&env.holo).expect("reflective tactic cut witness executes Ok");
     }
 }
