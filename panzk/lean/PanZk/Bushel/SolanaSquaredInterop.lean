@@ -438,7 +438,7 @@ theorem callers_take_part {K : Host B} {open_ : Reading P B} {s s' : L2State} {e
   have says := hosted v gv _ _ acc
   refine ⟨v, u, gv, says, fun c hc => ?_⟩
   obtain ⟨ks, nk, mk⟩ := named _ _ says.calls c hc
-  rcases SolanaSquared.no_foreign_tx_squatting h (tx := e.tx) List.mem_cons_self
+  rcases SolanaSquared.done_by_exec_or_upgrade h (tx := e.tx) List.mem_cons_self
     (fun m => by rw [List.contains_iff_mem.2 m] at fresh; cases fresh) with ⟨e', ks', eq, _, _, nk', all⟩ | ⟨_, _, _, _, _, _, eq, _⟩
   · cases eq
     obtain rfl := Option.some.inj (nk.symm.trans nk')

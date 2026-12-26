@@ -22,15 +22,18 @@ step of the component is read from every proof under it, and the deltas and the 
 * `claim_is_delivered`: the action of that leg and of the holder's own, with nothing written, nothing out to L1 and no fee,
   is one the kernel accepts, and after it the holder's account has exactly what the terms pay, less what they ask. So a
   holder that is paid needs nobody's action but its own, and none of what it is paid is a fee or leaves the ledger.
+  The transaction the holder asked for names the receiving account. The kernel checks its proof at the address and
+  verifier in the trusted holder directory (`AuthorizedDestination`). Any action first marking that transaction done
+  needs this account's consent, barring an actual handover with the same digest (`RequiresConsent`).
   `leg_stands` says the other half: a holder's step is in no transaction but the one the holder asked for.
 * `upgrade_keeps_component`, `upgrade_keeps_claims`: an account that was made with a floor stands for the same component in
   the same state after a change of its key, and where every key the floor admits is the component's (`FloorOf`), a holder's
-  claim is taken under the new key as under the old.
+  claim is taken under the new key and delivered when the holder supplies its matching authorized leg.
 
-A claim that is an asset of the ledger (`Terms.hand`) needs no signature under the key. `handed_in_was_held`: the ledger
-clears an action only when what a leg takes in was given up by the writes and the other legs of the same action. So an
-asset is handed in by an account that had it. `leg_is_met`: what a leg pays out goes to the rest of its action, the fee
-included.
+A claim that is an asset of the ledger (`Terms.hand`) needs no separate signature under the component's key.
+`handed_in_was_held`: the ledger checks the writes and all the legs funding a receipt. Each non-issuing account
+had enough before the action for its own net debit, even when several payers share the cost and use repeated legs.
+`sole_payer_covers_receipt` gives the stronger bound on one payer if it alone funds the receipt.
 
 The port has each asset once (`Tidy`), which an account keeps (`tidy_adjust`).
 
@@ -295,10 +298,8 @@ theorem leg_is_met {e : Exec P} {written : Balances} (bal : balanced (flow e wri
   rw [net_ofDeltas] at b
   omega
 
-/-- **What a leg takes in was given up by accounts of the same action**: its writes and its other legs lose no less of the
-asset than the leg takes in. So a claim that is an asset is handed in by an account that had it, by the evidence of that
-action's writes or by a proof under the other account's key, and by nothing else. -/
-theorem handed_in_was_held {e : Exec P} {written : Balances} (bal : balanced (flow e written) = true)
+/-- Writes and other legs together lose at least what this leg takes in. -/
+theorem other_accounts_cover {e : Exec P} {written : Balances} (bal : balanced (flow e written) = true)
     {pre post : List (Leg P)} {g : Leg P} (at_ : e.legs = pre ++ g :: post) (a : Asset) :
     net written a + net ((pre ++ post).flatMap fun g => ofDeltas g.deltas) a + DeltaVec.net g.deltas a ≤ 0 := by
   have m := leg_is_met bal at_ a
@@ -309,10 +310,147 @@ theorem handed_in_was_held {e : Exec P} {written : Balances} (bal : balanced (fl
     split <;> omega
   omega
 
+/-- The last leg touching an account leaves its port solvent. Earlier legs may touch it too. -/
+private theorem touched_solvent {tx : Digest} {slot : Nat} {k : Key} :
+    ∀ (gs : List (Leg P)) {l l' : Ledger}, legAllCfg cfg be tx slot l gs = some l' →
+      k ∈ gs.map (·.key) → ∃ v, get k l' = some (.vk v) ∧ portSolvent cfg k v.port = true
+  | [], _, _, _, mem => by cases mem
+  | g :: gs, l, l', ok, mem => by
+    simp only [legAllCfg] at ok
+    split at ok
+    · cases ok
+    rename_i l₁ leg
+    by_cases later : k ∈ gs.map (·.key)
+    · exact touched_solvent gs ok later
+    · have eq := (List.mem_cons.mp mem).resolve_right later
+      subst k
+      obtain ⟨v, _, _, sol, rfl⟩ := legCfg_some leg
+      exact ⟨v.after g, by rw [legAllCfg_other gs ok later, get_put, ite_eq_left rfl], sol⟩
+
+/-- **Every non-issuer held enough for its part of the payment.** Writes and
+other legs cover the receipt together. Every participating leg account consented,
+and the net debit across its legs fits its original balance for assets it cannot issue. -/
+theorem handed_in_was_held {σ σ' : L2State} {e : Exec P} (ok : apply cfg be σ (.exec e) = some σ')
+    {pre post : List (Leg P)} {g : Leg P} (at_ : e.legs = pre ++ g :: post) (a : Asset) :
+    ∃ l written, writeAll cfg σ.accounts e.writes = some (l, written) ∧
+      net written a + net ((pre ++ post).flatMap fun x => ofDeltas x.deltas) a + DeltaVec.net g.deltas a ≤ 0 ∧
+      ∀ payer ∈ e.legs, ∃ v w : VkAccount,
+        get payer.key σ.accounts = some (.vk v) ∧ get payer.key σ'.accounts = some (.vk w) ∧
+        Updated be e.tx σ.slot payer.key v w ∧ Consents be σ e.tx e payer.key ∧
+        net w.port a = net v.port a + net (legFlow payer.key e.legs) a ∧
+        (isHomeSubAsset cfg payer.key a = false →
+          0 ≤ net w.port a ∧ -net (legFlow payer.key e.legs) a ≤ net v.port a) := by
+  obtain ⟨_, _, l, written, l', ew, el, bal, _, rfl⟩ := clear_some (exec_clears ok).2
+  refine ⟨l, written, ew, other_accounts_cover bal at_ a, fun payer paid => ?_⟩
+  obtain ⟨v, u, old, vk, auth⟩ := legAllCfg_each _ el payer paid
+  have original := writeAll_isVk _ ew v old
+  obtain ⟨w, final, changes⟩ := legAllCfg_vk _ el old
+  obtain ⟨w', final', sol⟩ := touched_solvent _ el (List.mem_map_of_mem (f := Leg.key) paid)
+  have eq : w' = w := Account.vk.inj (Option.some.inj (final'.symm.trans final))
+  subst w'
+  have moved := legAllCfg_port _ el old final a
+  refine ⟨v, w, original, final, changes, .inr ⟨v, u, payer, original, vk, paid, rfl, auth⟩, moved, fun foreign => ?_⟩
+  have after := net_nonneg_of_portSolvent foreign sol
+  exact ⟨after, by omega⟩
+
+private theorem legFlow_le (source : Key) (a : Asset) :
+    ∀ (gs : List (Leg P)), (∀ g ∈ gs, g.key ≠ source → 0 ≤ DeltaVec.net g.deltas a) →
+      net (legFlow source gs) a ≤ net (gs.flatMap fun g => ofDeltas g.deltas) a
+  | [], _ => Int.le_refl _
+  | g :: gs, h => by
+    have ih := legFlow_le source a gs (fun x hx => h x (List.mem_cons_of_mem _ hx))
+    unfold legFlow at ih ⊢
+    simp only [List.filter_cons, beq_iff_eq]
+    split
+    · rw [List.flatMap_cons, List.flatMap_cons, net_append, net_append]
+      omega
+    · rename_i ne
+      have := h g List.mem_cons_self ne
+      rw [List.flatMap_cons, net_append, net_ofDeltas]
+      omega
+
+/-- **A receipt from one non-issuer debits an account that already held enough.**
+The named payer may have several legs. No write or other account contributes a net
+debit. The execution supplies the old and new accounts and the authorization of
+each update under the payer's own key. An issuer can instead create its own debt. -/
+theorem sole_payer_covers_receipt {σ σ' : L2State} {e : Exec P}
+    (ok : apply cfg be σ (.exec e) = some σ') {pre post : List (Leg P)} {g payer : Leg P}
+    (at_ : e.legs = pre ++ g :: post) (a : Asset) (takes : 0 < DeltaVec.net g.deltas a)
+    (paid : payer ∈ e.legs) (apart : g.key ≠ payer.key) (foreign : isHomeSubAsset cfg payer.key a = false)
+    (writes : ∀ l written, writeAll cfg σ.accounts e.writes = some (l, written) → 0 ≤ net written a)
+    (others : ∀ x ∈ pre ++ post, x.key ≠ payer.key → 0 ≤ DeltaVec.net x.deltas a) :
+    ∃ v w : VkAccount, get payer.key σ.accounts = some (.vk v) ∧ get payer.key σ'.accounts = some (.vk w) ∧
+      Updated be e.tx σ.slot payer.key v w ∧ Consents be σ e.tx e payer.key ∧
+      net w.port a = net v.port a + net (legFlow payer.key e.legs) a ∧
+      0 ≤ net w.port a ∧ net w.port a < net v.port a ∧
+      net w.port a + DeltaVec.net g.deltas a ≤ net v.port a ∧ DeltaVec.net g.deltas a ≤ net v.port a := by
+  obtain ⟨l, written, ew, cover, each⟩ := handed_in_was_held ok at_ a
+  obtain ⟨v, w, original, final, changes, consent, moved, enough⟩ := each payer paid
+  have after := (enough foreign).1
+  have le := legFlow_le payer.key a (pre ++ post) others
+  have same : legFlow payer.key e.legs = legFlow payer.key (pre ++ post) := by
+    simp only [at_, legFlow, List.filter_append, List.filter_cons, beq_iff_eq, ite_eq_right apart]
+  rw [← same] at le
+  have := writes l written ew
+  exact ⟨v, w, original, final, changes, consent, moved, after, by omega, by omega, by omega⟩
+
 /-- The action of a claim: the component's leg and the holder's own. It writes no account, sends nothing to L1 and pays
 no fee. -/
 def claimExec (tx : Digest) (ev : Evidence P) (g gh : Leg P) : Exec P :=
   { tx := tx, writes := [], evidence := ev, legs := [g, gh], exits := [], fee := 0 }
+
+/-- The same balanced pair of legs clears with 300 lamports in the pool and
+fails when the pool held only 29 before the requested debit of 30. -/
+#tooth tooth_balanced_overdraft_refused :
+    let g : Leg Unit := ⟨SolanaSquared.Example.cell, 95#400, [⟨native, 30#64⟩], (), 0⟩
+    let gh : Leg Unit := ⟨SolanaSquared.Example.pool, 1#400, [⟨native, -30#64⟩], (), 0⟩
+    let e := claimExec 3#400 (.builtin ()) g gh
+    let start := SolanaSquared.Example.start
+    let reduced := Account.vk ⟨SolanaSquared.Example.keyAny, none, 0#400, [(native, 29)], 0⟩
+    let poor := { start with accounts := put gh.key reduced start.accounts }
+    balanced (flow e []) = true ∧
+      (apply SolanaSquared.Example.cfg SolanaSquared.Example.be start (.exec e)).isSome = true ∧
+      (apply SolanaSquared.Example.cfg SolanaSquared.Example.be poor (.exec e)).isSome = false := by
+  kernel_decide
+
+/-- The trusted holder directory binds both the address and the verifier. The
+proof at that verifier covers this transaction, account, nonce, slot and deltas. -/
+structure AuthorizedDestination (be : Backend P) (accounts : H → Key × Digest) (who : H)
+    (tx : Digest) (slot : Nat) (v : VkAccount) (g : Leg P) : Prop where
+  bound : accounts who = (g.key, v.vk)
+  approved : be.leg (accounts who).2 (v.states tx slot g) g.proof = true
+  current : inKey v.nonce g.skip = true
+
+/-- The named destination has a veto over every first use of the transaction.
+For an upgrade, compare the digest of that particular handover. -/
+def RequiresConsent (cfg : Config) (be : Backend P) (tx : Digest) (recipient : Key) : Prop :=
+  ∀ (σ σ' : L2State) (act : Action P),
+    (∀ k v vk skip auth p, act = .upgrade k vk skip auth p →
+      get k σ.accounts = some (.vk v) → tx ≠ cfg.handoverTx k (v.nonce + skip) vk) →
+    apply cfg be σ act = some σ' → tx ∈ σ'.done → tx ∉ σ.done →
+    ∃ e, act = .exec e ∧ e.tx = tx ∧ recipient ∈ e.touches ∧ Consents be σ tx e recipient
+
+theorem named_requires_consent {tx : Digest} {ks : List Key} {recipient : Key}
+    (names : cfg.names tx = some ks) (named : recipient ∈ ks) : RequiresConsent cfg be tx recipient := by
+  intro σ σ' act separate ok now before
+  obtain ⟨e, action, id, touched, consent, _⟩ := no_foreign_tx_squatting names named separate ok now before
+  exact ⟨e, action, id, touched, consent⟩
+
+/-- The redirected leg has the same proof, verifier, opening and deltas. Alone
+the ledger clearing rules accept it, but the transaction names the original cell. -/
+#tooth tooth_destination_cannot_change :
+    let cfg := SolanaSquared.Example.cfg
+    let be := SolanaSquared.Example.be
+    let start := SolanaSquared.Example.start
+    let other := Account.vk ⟨SolanaSquared.Example.keyUnrolled, some SolanaSquared.Example.floor5, 100#400, [], 0⟩
+    let σ := { start with accounts := put 5#400 other start.accounts }
+    let g : Leg Unit := ⟨SolanaSquared.Example.pool, 1#400, [⟨native, -30#64⟩], (), 0⟩
+    let gh : Leg Unit := ⟨SolanaSquared.Example.cell, 95#400, [⟨native, 30#64⟩], (), 0⟩
+    let good := claimExec 3#400 (.builtin ()) g gh
+    let bad := claimExec 3#400 (.builtin ()) g { gh with key := 5#400 }
+    cfg.names good.tx = some [gh.key, g.key] ∧ (apply cfg be σ (.exec good)).isSome = true ∧
+      (clear cfg be σ bad).isSome = true ∧ bad.does cfg = false ∧ (apply cfg be σ (.exec bad)).isSome = false := by
+  kernel_decide
 
 /-- **A claim is delivered in full to its holder's account.** The holder `who` has an account `vh` under its own key at
 `gh.key`, and a leg `gh` of it that takes what the claim pays and gives what the claim asks, which the ledger takes after
@@ -327,6 +465,8 @@ theorem claim_is_delivered {v vh : VkAccount} (key : KeyOf be v.vk c com asked) 
     (sig : asked who tx s (ch.collect who j n i can pos has).act (ch.collect who j n i can pos has).next)
     {σ : L2State} (st : Stands cfg k credit c com v s) (at_ : get k σ.accounts = some (.vk v)) (now : c.now s = σ.slot)
     (ev : Evidence P) (gh : Leg P) (apart : gh.key ≠ k) (hat : get gh.key σ.accounts = some (.vk vh))
+    (accounts : H → Key × Digest) (dest : accounts who = (gh.key, vh.vk))
+    {ks : List Key} (names : cfg.names tx = some ks) (named : gh.key ∈ ks)
     (mirror : ∀ a, DeltaVec.net gh.deltas a = ((n * p a : Nat) : Int) - (n * c.unitPut s j a : Nat)) {l' : Ledger}
     (holder : legCfg cfg be tx σ.slot
       (put k (.vk (v.after (claimLeg key ch i who j n can pos has tx k v.nonce))) σ.accounts) gh = some l')
@@ -337,13 +477,16 @@ theorem claim_is_delivered {v vh : VkAccount} (key : KeyOf be v.vk c com asked) 
       get k σ'.accounts = some (.vk (v.after (claimLeg key ch i who j n can pos has tx k v.nonce))) ∧
       Stands cfg k credit c com (v.after (claimLeg key ch i who j n can pos has tx k v.nonce))
         (ch.collect who j n i can pos has).next ∧
-      get gh.key σ'.accounts = some (.vk (vh.after gh)) ∧
+      AuthorizedDestination be accounts who tx σ.slot vh gh ∧ get gh.key σ'.accounts = some (.vk (vh.after gh)) ∧
+      RequiresConsent cfg be tx gh.key ∧
+      Consents be σ tx (claimExec tx ev (claimLeg key ch i who j n can pos has tx k v.nonce) gh) gh.key ∧
       (∀ a, net (vh.after gh).port a = net vh.port a + ((n * p a : Nat) : Int) - (n * c.unitPut s j a : Nat)) ∧
       ∀ k', k' ≠ k → k' ≠ gh.key → get k' σ'.accounts = get k' σ.accounts := by
   obtain ⟨taken, _, stands, _, _, mv⟩ := claim_is_taken key ch i st who j n can pos has sig at_
   rw [now] at taken
   generalize claimLeg key ch i who j n can pos has tx k v.nonce = g at taken stands mv holder does ⊢
-  obtain ⟨w, gw, _, _, rfl⟩ := legCfg_some holder
+  obtain ⟨w, gw, approved, _, rfl⟩ := legCfg_some holder
+  have current := legCfg_inKey holder gw
   rw [get_put, ite_eq_right (Ne.symm apart), hat] at gw
   obtain rfl := Account.vk.inj (Option.some.inj gw)
   have legs : legAllCfg cfg be tx σ.slot σ.accounts [g, gh] =
@@ -356,9 +499,15 @@ theorem claim_is_delivered {v vh : VkAccount} (key : KeyOf be v.vk c com asked) 
     simp only [List.nil_append, List.flatMap_cons, List.flatMap_nil, List.append_nil, net_append, net_ofDeltas, amounts,
       List.map_nil, net]
     split <;> omega
-  refine ⟨_, exec_accepts_cfg does fresh (.inl rfl) (by show ([] : List Key).Nodup; exact List.nodup_nil)
-    (fun w hw => absurd (show w ∈ ([] : List (Key × Account)) from hw) List.not_mem_nil) legs even backed (.inl rfl),
-    rfl, rfl, ?_, stands, ?_, fun a => ?_, fun k' nk nh => ?_⟩
+  have accepted := exec_accepts_cfg (s := σ) does fresh (.inl rfl) (by show ([] : List Key).Nodup; exact List.nodup_nil)
+    (fun w hw => absurd (show w ∈ ([] : List (Key × Account)) from hw) List.not_mem_nil) legs even backed (.inl rfl)
+  have required : RequiresConsent cfg be tx gh.key := named_requires_consent names named
+  have unused : tx ∉ σ.done := fun h => Bool.false_ne_true (fresh.symm.trans (List.contains_iff_mem.2 h))
+  obtain ⟨_, eq, _, _, agreed⟩ := required σ _ (.exec (claimExec tx ev g gh))
+    (fun _ _ _ _ _ _ impossible => nomatch impossible) accepted List.mem_cons_self unused
+  cases eq
+  refine ⟨_, accepted, rfl, rfl, ?_, stands, ⟨dest, by rw [dest]; exact approved, current⟩, ?_, required, agreed,
+    fun a => ?_, fun k' nk nh => ?_⟩
   · show get k (put gh.key (.vk (vh.after gh)) (put k (.vk (v.after g)) σ.accounts)) = _
     rw [get_put, ite_eq_right apart, get_put, ite_eq_left rfl]
   · show get gh.key (put gh.key (.vk (vh.after gh)) (put k (.vk (v.after g)) σ.accounts)) = _
@@ -389,8 +538,9 @@ theorem upgrade_keeps_component {σ σ' : L2State} {k : Key} {vk : Digest} {skip
   exact ⟨{ v' with vk, nonce := firstOfNext (v'.nonce + skip) }, by rw [get_put]; simp, rfl, floor, adm,
     ⟨st.commitment, st.tidy, st.port, st.issued⟩⟩
 
-/-- **A holder is paid under the new key as under the old.** Where every key that the floor admits is the component's, a
-holder's claim that can be given up is taken by the ledger after the account's key was changed, whoever changed it. -/
+/-- **A holder is paid under the new key as under the old.** The new key accepts the claim.
+The upgrade preserves the holder's old account, so its own approved solvent leg
+still delivers the matching credit in a fresh, correctly named transaction. -/
 theorem upgrade_keeps_claims {σ σ' : L2State} {k : Key} {vk : Digest} {skip : Nat} {auth p : P}
     (h : apply cfg be σ (.upgrade k vk skip auth p) = some σ') {v : VkAccount} (at_ : get k σ.accounts = some (.vk v))
     {f : Digest} (floor : v.floor = some f) (fl : FloorOf be f c com asked) (ch : ConstructiveHonors c inv) {s : S}
@@ -399,10 +549,40 @@ theorem upgrade_keeps_claims {σ σ' : L2State} {k : Key} {vk : Digest} {skip : 
     ∃ (w : VkAccount) (key' : KeyOf be w.vk c com asked), get k σ'.accounts = some (.vk w) ∧ w.floor = some f ∧
       ∀ tx, asked who tx s (ch.collect who j n i can pos has).act (ch.collect who j n i can pos has).next →
         legCfg cfg be tx (c.now s) σ'.accounts (claimLeg key' ch i who j n can pos has tx k w.nonce) =
-          some (put k (.vk (w.after (claimLeg key' ch i who j n can pos has tx k w.nonce))) σ'.accounts) := by
+          some (put k (.vk (w.after (claimLeg key' ch i who j n can pos has tx k w.nonce))) σ'.accounts) ∧
+        ∀ (accounts : H → Key × Digest) (ev : Evidence P) (gh : Leg P) (vh : VkAccount) (ks : List Key),
+          let g := claimLeg key' ch i who j n can pos has tx k w.nonce
+          accounts who = (gh.key, vh.vk) → gh.key ≠ k → get gh.key σ.accounts = some (.vk vh) →
+          cfg.names tx = some ks → gh.key ∈ ks →
+          c.now s = σ.slot → (∀ a, DeltaVec.net gh.deltas a = ((n * q a : Nat) : Int) - (n * c.unitPut s j a : Nat)) →
+          be.leg vh.vk (vh.states tx σ.slot gh) gh.proof = true →
+          portSolvent cfg gh.key (vh.after gh).port = true → inKey vh.nonce gh.skip = true →
+          (claimExec tx ev g gh).does cfg = true → σ'.done.contains tx = false → solvent σ.vault = true →
+          ∃ σ'', apply cfg be σ' (.exec (claimExec tx ev g gh)) = some σ'' ∧
+            AuthorizedDestination be accounts who tx σ.slot vh gh ∧ get gh.key σ''.accounts = some (.vk (vh.after gh)) ∧
+            RequiresConsent cfg be tx gh.key ∧ Consents be σ' tx (claimExec tx ev g gh) gh.key ∧
+            (∀ a, net (vh.after gh).port a = net vh.port a + ((n * q a : Nat) : Int) - (n * c.unitPut s j a : Nat)) ∧
+            get k σ''.accounts = some (.vk (w.after g)) ∧
+            Stands cfg k credit c com (w.after g) (ch.collect who j n i can pos has).next := by
   obtain ⟨w, gw, rfl, wf, adm, st'⟩ := upgrade_keeps_component h at_ floor st
-  exact ⟨w, fl.key w.vk p adm, gw, wf, fun tx sig =>
-    (claim_is_taken (fl.key w.vk p adm) ch i st' who j n can pos has sig gw).1⟩
+  let key' := fl.key w.vk p adm
+  refine ⟨w, key', gw, wf, fun tx sig => ⟨(claim_is_taken key' ch i st' who j n can pos has sig gw).1, ?_⟩⟩
+  intro accounts ev gh vh ks g dest apart hat names named now mirror approved funds current does fresh backed
+  obtain ⟨_, _, _, change⟩ := upgrade_some h
+  have hat' : get gh.key σ'.accounts = some (.vk vh) := by
+    simp only [change, get_put, ite_eq_right (Ne.symm apart), hat]
+  have sameSlot : σ'.slot = σ.slot := by rw [change]
+  have sameVault : σ'.vault = σ.vault := by rw [change]
+  have holder : legCfg cfg be tx σ'.slot (put k (.vk (w.after g)) σ'.accounts) gh =
+      some (put gh.key (.vk (vh.after gh)) (put k (.vk (w.after g)) σ'.accounts)) := by
+    unfold legCfg
+    rw [get_put, ite_eq_right (Ne.symm apart), hat', sameSlot]
+    simp only [approved, funds, current, Bool.and_self, ite_true]
+  obtain ⟨σ'', done, _, _, account, stands, verified, paid, required, agreed, amount, _⟩ :=
+    claim_is_delivered key' ch i who j n can pos has sig st' gw (now.trans sameSlot.symm) ev gh apart hat' accounts dest
+      names named mirror holder does fresh (sameVault.symm ▸ backed)
+  rw [sameSlot] at verified
+  exact ⟨σ'', done, verified, paid, required, agreed, amount, account, stands⟩
 
 /-! ## A key, a floor and an account that there are -/
 
@@ -464,7 +644,9 @@ theorem stands (cfg : Config) (k : Key) (vk : Digest) (floor : Option Digest) (s
 end Example
 
 #assert_std_axioms portSolvent_of Stands.after leg_stands step_is_taken tick_is_taken claim_is_taken leg_is_met
-  handed_in_was_held claim_is_delivered upgrade_keeps_component upgrade_keeps_claims Example.keyOf Example.floorOf
+  other_accounts_cover handed_in_was_held sole_payer_covers_receipt tooth_balanced_overdraft_refused
+  named_requires_consent tooth_destination_cannot_change claim_is_delivered
+  upgrade_keeps_component upgrade_keeps_claims Example.keyOf Example.floorOf
   Example.stands
 
 end PanZk.Zkvm.Rights.Ledger

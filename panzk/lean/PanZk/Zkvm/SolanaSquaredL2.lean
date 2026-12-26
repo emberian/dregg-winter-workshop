@@ -38,9 +38,8 @@ carries every way to act, cleared together:
 * `vkAccount_needs_its_key`: a `VkAccount` changes only by a proof under its own key, an upgrade, or a deposit to it.
 * `no_stranger_can_squat_derived_account`: an account of a key is made at the address of its key, floor and first commitment (`Config.home`), so nobody
   makes another there; `lamports_before_the_account`: lamports that came to the address first are the account's.
-* `no_foreign_tx_squatting`: a transaction is done only by an action in which every account it names takes part, by accepted
-  evidence about that transaction or by a proof under its own key that names it; a change of key is done under a digest of
-  what it does.
+* `no_foreign_tx_squatting`: for a transaction distinguished from the action's handover digest, an intended account in its message
+  must take part in the action that first marks it done, by accepted evidence about that transaction or a proof under its own key.
 * `solanaSquared_upgrade_preserves_floor`: an account with a floor keeps it, and every update it ever takes is one the
   floor allows, across upgrades, given that an accepted floor proof is true (`FloorSound`). `floorHolds_of_admits` is
   that fact for a floor that is a canonical program and a key whose circuit is admitted for it (`VkAdmits`).
@@ -1938,13 +1937,9 @@ def Consents (be : Backend P) (s : L2State) (tx : Digest) (e : Exec P) (k : Key)
     ∃ (v u : VkAccount) (g : Leg P), get k s.accounts = some (.vk v) ∧ u.vk = v.vk ∧ g ∈ e.legs ∧ g.key = k ∧
       be.leg v.vk (u.states tx s.slot g) g.proof = true
 
-/-- **Nobody uses up another's transaction.** If an action does a transaction `tx` that was not done, it is an execution of
-`tx` in which every account `tx` names takes part (`Consents`): by evidence accepted for a statement about `tx`, or by a
-proof under its own key that names `tx`. Or it is a change of key, whose digest is of the account, its nonce and the next
-key, and which the account's present key agreed to.
-
-What accepted evidence says of `tx` is the backend's: the receiver of a Solana transaction checks its signatures. -/
-theorem no_foreign_tx_squatting {cfg : Config} {be : Backend P} {s s' : L2State} {act : Action P} {tx : Digest}
+/-- A new done digest comes from an execution with evidence for all the names in its message,
+or from a change of key authorized under the old key. A configuration may give the two the same digest. -/
+theorem done_by_exec_or_upgrade {cfg : Config} {be : Backend P} {s s' : L2State} {act : Action P} {tx : Digest}
     (h : apply cfg be s act = some s') (now : tx ∈ s'.done) (before : tx ∉ s.done) :
     (∃ e ks, act = .exec e ∧ e.tx = tx ∧ e.touches ≠ [] ∧ cfg.names tx = some ks ∧ ∀ k ∈ ks, Consents be s tx e k) ∨
       ∃ k v vk skip auth p, act = .upgrade k vk skip auth p ∧ get k s.accounts = some (.vk v) ∧ tx = cfg.handoverTx k (v.nonce + skip) vk ∧
@@ -1987,6 +1982,27 @@ theorem no_foreign_tx_squatting {cfg : Config} {be : Backend P} {s s' : L2State}
     obtain rfl := (Option.some.inj h).symm; exact absurd now before
   | refund d => obtain ⟨_, _, rfl⟩ := refund_some h; exact absurd now before
   | tick => obtain rfl := (Option.some.inj h).symm; exact absurd now before
+
+/-- The receiver has identified the intended account in this message. For a change of key it compares
+the transaction digest to the one computed for this action and the current account nonce.
+The action that first puts the digest in `done` must execute the transaction,
+touch this account and have its consent. The backend defines what the accepted evidence establishes. -/
+theorem no_foreign_tx_squatting {cfg : Config} {be : Backend P} {s s' : L2State} {act : Action P} {tx : Digest}
+    {ks : List Key} {who : Key} (names : cfg.names tx = some ks) (named : who ∈ ks)
+    (separate : ∀ k v vk skip auth p, act = .upgrade k vk skip auth p →
+      get k s.accounts = some (.vk v) → tx ≠ cfg.handoverTx k (v.nonce + skip) vk)
+    (h : apply cfg be s act = some s') (now : tx ∈ s'.done) (before : tx ∉ s.done) :
+    ∃ e, act = .exec e ∧ e.tx = tx ∧ who ∈ e.touches ∧ Consents be s tx e who ∧
+      ∀ k ∈ ks, Consents be s tx e k := by
+  rcases done_by_exec_or_upgrade h now before with
+    ⟨e, js, ha, et, _, names', all⟩ | ⟨k, v, vk, skip, auth, p, ha, gv, eq, _⟩
+  · obtain rfl := Option.some.inj (names.symm.trans names')
+    have agreed := all who named
+    refine ⟨e, ha, et, ?_, agreed, all⟩
+    rcases agreed with ⟨m, _⟩ | ⟨_, _, g, _, _, m, eq, _⟩
+    · exact List.mem_append.2 (.inl m)
+    · exact List.mem_append.2 (.inr (List.mem_map.2 ⟨g, m, eq⟩))
+  · exact absurd eq (separate k v vk skip auth p ha gv)
 
 /-! ## What the kernel accepts -/
 
@@ -2875,6 +2891,18 @@ own digest for it leaves the transfer to be done. -/
       ((apply cfg be start (.upgrade cell keyFolded 0 () ())).map fun s => (apply cfg be s (.exec transfer)).isSome) = some true := by
   kernel_decide
 
+/-- Both receiver checks matter. Erasing the message's names admits the unrelated pool leg.
+Reusing the transfer digest for a handover lets a change of the cell's key consume it. -/
+#tooth tooth_missing_names_or_overlapping_namespace :
+    let unnamed := { cfg with names := fun _ => some [] }
+    let overlap := { cfg with handoverTx := fun _ _ _ => transfer.tx }
+    (apply unnamed be start (.exec idleLeg)).map (·.done) = some [transfer.tx] ∧
+      apply cfg be start (.exec idleLeg) = none ∧
+      overlap.names transfer.tx = some [payer, wallet] ∧
+      (apply overlap be start (.upgrade cell keyFolded 0 () ())).map (·.done) = some [transfer.tx] ∧
+      (apply cfg be start (.upgrade cell keyFolded 0 () ())).map (·.done) ≠ some [transfer.tx] := by
+  kernel_decide
+
 /-- Lamports to an address with no account make one. -/
 theorem deposit_makes_an_account :
     ((apply { cfg with bridged := fun _ => true, deposits := [⟨native, 5, 9#400, none, none⟩] } be start .deposit).bind
@@ -2938,7 +2966,8 @@ with a state that has another key registered they have one, and its header is th
 
 end Example
 
-#assert_std_axioms subAsset_ne_native subAssetMsg_inj subAsset_sole_issuer_backed upgrade_some leg_inKey rekey_inKey Example.tooth_the_last_count_is_not_named applyAll_floored solanaSquared_zero_inflation solanaSquared_bridged vkAccount_needs_its_key no_replay no_foreign_tx_squatting
+#assert_std_axioms subAsset_ne_native subAssetMsg_inj subAsset_sole_issuer_backed upgrade_some leg_inKey rekey_inKey Example.tooth_the_last_count_is_not_named applyAll_floored solanaSquared_zero_inflation solanaSquared_bridged vkAccount_needs_its_key no_replay done_by_exec_or_upgrade no_foreign_tx_squatting
+  Example.tooth_missing_names_or_overlapping_namespace
   vk_by_create no_stranger_can_squat_derived_account lamports_before_the_account
   exec_accepts legAll_port apply_floored
   solanaSquared_upgrade_preserves_floor floorHolds_of_admits solanaSquared_court_never_slashes_honest court_refutes_false

@@ -436,10 +436,12 @@ theorem Honors.idle_drifts (h : Honors c inv) {s t : S} (i : inv s) (r : Idle c 
 /-- **From the due slot on, a holder is paid for all it has of a kind, by steps that need nobody else.** -/
 theorem Honors.due_paid (h : Honors c inv) {s : S} (i : inv s) (who : H) (k : K) (pos : 0 < c.has s who k) (u : Nat)
     (due : (c.terms k).due ≤ u) (later : c.now s ≤ u) :
-    ∃ t x v p, Reach c s t ∧ c.now t = u ∧ c.has t who k = c.has s who k ∧ (c.terms k).exit (c.view k t) = some p ∧
-      c.step t x v ∧ x.who = some who ∧ x.to = some who ∧ (∀ a, x.out a = c.has s who k * p a) ∧ c.has v who k = 0 ∧
+    ∃ tick : TickWitness c s u, ∃ t x v p, Idle c tick.next t ∧ Reach c s t ∧ c.now t = u ∧
+      c.has t who k = c.has s who k ∧ (c.terms k).exit (c.view k t) = some p ∧
+      c.step t x v ∧ x.who = some who ∧ x.to = some who ∧ (∀ a, x.out a = c.has s who k * p a) ∧
+      (∀ a, x.put a = c.has s who k * c.unitPut t k a) ∧ c.now v = u ∧ c.has v who k = 0 ∧
       (c.terms k).Drifts (c.view k s) (c.view k t) := by
-  obtain ⟨x₁, t₁, st₁, _, now₁, has₁⟩ := h.ticks u i later
+  obtain ⟨x₁, t₁, st₁, free₁, now₁, has₁⟩ := h.ticks u i later
   have i₁ := h.keeps i st₁
   have out₁ : c.Out t₁ k := ⟨who, by rw [has₁]; exact pos⟩
   have d₁ : (c.terms k).Drifts (c.view k s) (c.view k t₁) := h.drift1 k i st₁ ⟨who, pos⟩ out₁
@@ -447,27 +449,38 @@ theorem Honors.due_paid (h : Honors c inv) {s : S} (i : inv s) (who : H) (k : K)
   have r : Reach c s t := (Reach.tail .refl st₁).trans idle.reach
   have ht : c.has t who k = c.has s who k := (idle.same.2 who k).trans (has₁ who k)
   obtain ⟨p, hp⟩ := Option.isSome_iff_exists.mp op
-  obtain ⟨x, v, tv, w, to, out, _, hk, _, _, _⟩ :=
+  obtain ⟨x, v, tv, w, to, out, put, hk, _, time, _⟩ :=
     h.collects who k (c.has t who k) (h.reach i r) hp (by rw [ht]; exact pos) (Nat.le_refl _)
-  exact ⟨t, x, v, p, r, idle.same.1.trans now₁, ht, hp, tv, w, to, fun a => by rw [out a, ht], by omega,
+  exact ⟨⟨x₁, t₁, st₁, free₁, now₁, has₁⟩, t, x, v, p, idle, r, idle.same.1.trans now₁, ht, hp, tv, w, to,
+    fun a => by rw [out a, ht], fun a => by rw [put a, ht], time.trans (idle.same.1.trans now₁), by omega,
     d₁.trans (h.idle_drifts i₁ idle k out₁)⟩
 
 /-- The exit at a due slot, as data: the tick witness, open trace, and final
 collection witness paying `who` in full at slot `u ≥ due`. -/
 structure DueExitPlan (c : Component S A K H) (s : S) (who : H) (k : K) (u : Nat) where
-  ticked : S
+  due : (c.terms k).due ≤ u
+  later : c.now s ≤ u
+  positive : 0 < c.has s who k
+  tick : TickWitness c s u
   opened : S
+  idle : IdleTrace c tick.next opened
   final : S
   payout : A → Nat
   claimAct : Act H A
-  preTrace : ReachTrace c s opened
   claimStep : c.step opened claimAct final
   nowOpened : c.now opened = u
   exitEq : (c.terms k).exit (c.view k opened) = some payout
   whoEq : claimAct.who = some who
   toEq : claimAct.to = some who
   outEq : ∀ a, claimAct.out a = c.has s who k * payout a
+  putEq : ∀ a, claimAct.put a = c.has s who k * c.unitPut opened k a
+  nowFinal : c.now final = u
   cleared : c.has final who k = 0
+
+/-- The only prefix of this plan is its own free tick followed by its idle opening. -/
+def DueExitPlan.preTrace {s : S} {who : H} {k : K} {u : Nat} (plan : DueExitPlan c s who k u) :
+    ReachTrace c s plan.opened :=
+  (ReachTrace.tail .refl plan.tick.act plan.tick.step).trans plan.idle.toReachTrace
 
 def ConstructiveHonors.buildDueExit (ch : ConstructiveHonors c inv) {s : S} (i : inv s) (who : H) (k : K)
     (pos : 0 < c.has s who k) (u : Nat) (due : (c.terms k).due ≤ u) (later : c.now s ≤ u) :
@@ -481,18 +494,21 @@ def ConstructiveHonors.buildDueExit (ch : ConstructiveHonors c inv) {s : S} (i :
   let ht : c.has ow.opened who k = c.has s who k := (ow.trace.same.2 who k).trans (tw.hasEq who k)
   let cw := ch.collect who k (c.has ow.opened who k) (h.reach i pre.toReach) ow.exitEq
     (by rw [ht]; exact pos) (Nat.le_refl _)
-  { ticked := tw.next
+  { due, later, positive := pos
+    tick := tw
     opened := ow.opened
+    idle := ow.trace
     final := cw.next
     payout := ow.payout
     claimAct := cw.act
-    preTrace := pre
     claimStep := cw.step
     nowOpened := ow.trace.same.1.trans tw.nowEq
     exitEq := ow.exitEq
     whoEq := cw.whoEq
     toEq := cw.toEq
     outEq := fun a => by rw [cw.outEq a, ht]
+    putEq := fun a => by rw [cw.putEq a, ht]
+    nowFinal := cw.nowEq.trans (ow.trace.same.1.trans tw.nowEq)
     cleared := by have := cw.hasSelf; omega }
 
 /-- What a list of claims given up comes to in `s`: the holder and the kind of each, and how many. -/
@@ -545,19 +561,60 @@ theorem Component.handedIn_congr (c : Component S A K H) {s t : S} (a : A) :
     · have e := v x (List.mem_cons_self ..) pos
       unfold Component.unitPut; rw [e]
 
+/-- Each positive request is paid by a separate collection in list order. Only a zero
+request may be skipped. The next request starts at that collection's post-state. -/
+inductive PaymentTrace (c : Component S A K H) : S → List ((H × K) × Nat) → S → Prop
+  | nil {s} : PaymentTrace c s [] s
+  | skip {s t who k xs} (rest : PaymentTrace c s xs t) : PaymentTrace c s (((who, k), 0) :: xs) t
+  | collect {s t who k n p xs} (pos : 0 < n) (can : (c.terms k).exit (c.view k s) = some p)
+      (receipt : CollectWitness c s who k p n) (rest : PaymentTrace c receipt.next xs t) :
+      PaymentTrace c s (((who, k), n) :: xs) t
+
+theorem PaymentTrace.reach {s t : S} {xs} (trace : PaymentTrace c s xs t) : Reach c s t := by
+  induction trace with
+  | nil => exact .refl
+  | skip _ ih => exact ih
+  | collect _ _ receipt _ ih => exact Reach.head receipt.step ih
+
+theorem PaymentTrace.nil_eq {s t : S} (trace : PaymentTrace c s [] t) : s = t := by
+  cases trace
+  rfl
+
+/-- A reflexive path can never stand in for a positive collection. -/
+#tooth tooth_skipping_payment_refused :
+    ∀ (s : S) (who : H) (k : K) (n : Nat),
+      Reach c s s ∧ ¬ PaymentTrace c s [((who, k), n + 1)] s := by
+  intro s who k n
+  refine ⟨.refl, fun trace => ?_⟩
+  cases trace with
+  | collect _ _ receipt rest =>
+    have self := receipt.hasSelf
+    rw [rest.nil_eq] at self
+    omega
+
+/-- A plan cannot claim an early collection or use an intervening transfer to
+change anyone's holdings between its tick and the claim. -/
+#tooth tooth_due_plan_refuses_early_or_changed :
+    ∀ {s : S} {who : H} {k : K} {u : Nat} (plan : DueExitPlan c s who k u),
+      ¬ (u < (c.terms k).due ∨ ∃ h j, c.has plan.opened h j ≠ c.has s h j) := by
+  intro s who k u plan bad
+  rcases bad with early | ⟨h, j, changed⟩
+  · exact Nat.not_lt_of_le plan.due early
+  · exact changed ((plan.idle.same.2 h j).trans (plan.tick.hasEq h j))
+
 /-- **All holders are paid for all that can be given up now, in any order.** -/
 theorem Honors.all_paid [DecidableEq H] [DecidableEq K] (h : Honors c inv) :
     ∀ (xs : List ((H × K) × Nat)) {s : S}, inv s →
       (∀ x ∈ xs, 0 < x.2 → c.Open s x.1.2) → (∀ j, asked xs j ≤ c.has s j.1 j.2) →
-      ∃ t, Reach c s t ∧ (∀ a, c.held t a + c.owed s xs a = c.held s a + c.handedIn s xs a) ∧
+      ∃ t, PaymentTrace c s xs t ∧ (∀ a, c.held t a + c.owed s xs a = c.held s a + c.handedIn s xs a) ∧
         ∀ j, c.has t j.1 j.2 + asked xs j = c.has s j.1 j.2
-  | [], s, _, _, _ => ⟨s, .refl, fun _ => rfl, fun _ => rfl⟩
+  | [], s, _, _, _ => ⟨s, .nil, fun _ => rfl, fun _ => rfl⟩
   | ((who, k), n) :: xs, s, i, op, fit => by
     rcases Nat.eq_zero_or_pos n with rfl | pos
     · have fit' : ∀ j, asked xs j ≤ c.has s j.1 j.2 := fun j => by
         have := fit j; simp only [asked, ite_self, Nat.zero_add] at this; exact this
       obtain ⟨u, su, hu, pu⟩ := Honors.all_paid h xs i (fun x hx => op x (List.mem_cons_of_mem _ hx)) fit'
-      refine ⟨u, su, fun a => ?_, fun j => ?_⟩
+      refine ⟨u, .skip su, fun a => ?_, fun j => ?_⟩
       · simp only [Component.owed, Component.handedIn, Nat.zero_mul, Nat.zero_add]; exact hu a
       · simp only [asked, ite_self, Nat.zero_add]; exact pu j
     · obtain ⟨p, hp⟩ := Option.isSome_iff_exists.mp (op ((who, k), n) (List.mem_cons_self ..) pos)
@@ -565,7 +622,7 @@ theorem Honors.all_paid [DecidableEq H] [DecidableEq K] (h : Honors c inv) :
         have := fit (who, k)
         simp only [asked, ite_true] at this
         omega
-      obtain ⟨x, t, st, _, _, out, put, sk, so, _, vv⟩ := h.collects who k n i hp pos hn
+      obtain ⟨x, t, st, byWho, to, out, put, sk, so, time, vv⟩ := h.collects who k n i hp pos hn
       have other : ∀ j : H × K, ¬ (who, k) = j → c.has t j.1 j.2 = c.has s j.1 j.2 := fun j e =>
         if hj : j.1 = who then
           so j.1 j.2 (.inr fun b => e (by cases j; simp only at hj b; rw [hj, b]))
@@ -583,7 +640,7 @@ theorem Honors.all_paid [DecidableEq H] [DecidableEq K] (h : Honors c inv) :
       have op' : ∀ x ∈ xs, 0 < x.2 → c.Open t x.1.2 := fun x hx px => by
         unfold Component.Open; rw [same x hx px]; exact op x (List.mem_cons_of_mem _ hx) px
       obtain ⟨u, tu, hu, su⟩ := Honors.all_paid h xs (h.keeps i st) op' fit'
-      refine ⟨u, Reach.head st tu, fun a => ?_, fun j => ?_⟩
+      refine ⟨u, .collect pos hp ⟨x, t, st, byWho, to, out, put, sk, so, time, vv⟩ tu, fun a => ?_, fun j => ?_⟩
       · have e : c.pays s k a = p a := by unfold Component.pays; rw [hp]
         have h1 := hu a
         have h2 := h.balance i st a
@@ -1240,16 +1297,21 @@ redemptions of anybody, by a step of its own after anybody's that lets time pass
 theorem pocket_is_paid (hneAsset : claimAsset ≠ cash) {s w : State H} (i : Inv s)
     (before : Reach (component (H := H) cash claimAsset dueSlot) s w) (who : H) (pos : 0 < w.pocket who) (u : Nat)
     (due : dueSlot ≤ u) (later : w.now ≤ u) :
-    ∃ t x v, Reach (component (H := H) cash claimAsset dueSlot) w t ∧ t.now = u ∧ Step cash claimAsset dueSlot t x v ∧
-      x.who = some who ∧ x.to = some who ∧ x.out cash = w.pocket who ∧ v.pocket who = 0 := by
+    ∃ t x v, t = { w with now := u } ∧
+      Step cash claimAsset dueSlot w ⟨none, none, fun _ => 0, fun _ => 0, fun _ _ => 0⟩ t ∧
+      Step cash claimAsset dueSlot t x v ∧ x.who = some who ∧ x.to = some who ∧
+      x.out cash = w.pocket who ∧ x.put claimAsset = w.pocket who ∧ v.pocket who = 0 ∧
+      v.cashHeld + w.pocket who = w.cashHeld ∧ v.totalOut + w.pocket who = w.totalOut ∧
+      (∀ h, h ≠ who → v.pocket h = w.pocket h) ∧ Inv v := by
   have hon := honors (H := H) (dueSlot := dueSlot) hneAsset
-  obtain ⟨t, x, v, p, r, nt, _, hp, tv, hw, to, paid, gone, _⟩ :=
-    hon.due_paid (hon.reach i before) who () pos u due later
-  have pe := (exit_some hp).2
-  refine ⟨t, x, v, r, nt, tv, hw, to, ?_, gone⟩
-  rw [paid cash, pe]
-  show w.pocket who * (if cash = cash then 1 else 0) = w.pocket who
-  rw [ite_eq_left rfl, Nat.mul_one]
+  have iw := hon.reach i before
+  have funded := pocket_le iw who
+  have waitStep := Step.wait (cash := cash) (claimAsset := claimAsset) (dueSlot := dueSlot) w u later
+  have redeemStep := Step.redeem (cash := cash) (claimAsset := claimAsset) (dueSlot := dueSlot)
+    { w with now := u } who (w.pocket who) due pos (Nat.le_refl _)
+  exact ⟨_, _, _, rfl, waitStep, redeemStep, rfl, rfl, ite_eq_left rfl, ite_eq_left rfl,
+    by simp [upd_self], Nat.sub_add_cancel (Nat.le_trans funded iw.1), Nat.sub_add_cancel funded,
+    fun _ ne => upd_other _ _ ne, hon.keeps (hon.keeps iw waitStep) redeemStep⟩
 
 /-- **A holder's exit is its own pocket's alone.** The step by which `who` hands in `n` claims that are due pays `n` of
 cash, takes `n` of the claim, and leaves every other holder's pocket, the time and what is seen of the claim as they
@@ -1276,7 +1338,9 @@ end BearerSeries
 
 #assert_std_axioms Terms.Drifts.weaklyImproves tenderedBy_le_of_single_kind ConstructiveHonors.toHonors Honors.clock_reach
   Honors.untouched Honors.kept Honors.open_persists_for_holder Honors.stayer_payout_monotone Honors.paid Honors.due_paid
-  Honors.all_paid Honors.funded Honors.funded_no_fee Honors.lowered_is_paid Honors.reindexAsset
+  DueExitPlan.preTrace ConstructiveHonors.buildDueExit PaymentTrace.reach PaymentTrace.nil_eq tooth_skipping_payment_refused
+  tooth_due_plan_refuses_early_or_changed Honors.all_paid Honors.funded
+  Honors.funded_no_fee Honors.lowered_is_paid Honors.reindexAsset
   Component.reindexAsset_held RationalRepresentation.payout_funded RationalRepresentation.split_payout_superadditive
   thirds_redeem tooth_multikind_max_wipeout_refused BearerSeries.sum_upd BearerSeries.inv_start BearerSeries.honors
   BearerSeries.pocket_is_paid BearerSeries.exit_leaves_frame BearerSeries.open_at_due
