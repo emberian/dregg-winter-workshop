@@ -217,8 +217,38 @@ theorem extraction (P : Pool A ι H O Pf) (L : Digest → Link) (bind : Digest �
   exact ext κ has tape a f n y π recorded
     ⟨sh, key, o, hk, dyn, (held_model P L bind (shape κ has) proof).1, opening⟩
 
+/-- The emitted piece's rows are the lowered rows of `lowered_count`. -/
+theorem rows_good {L : Link} {S : Streams} (r : rows L S) :
+    ∃ w, TransparentSheetpan.Good (lower (progOf L)) w S := by
+  obtain ⟨seg, piece, inputs, words⟩ := r
+  rw [tmpl_piece] at piece
+  exact ⟨seg 0, (piece.1 (region (progOf L)) (by simp [Dsig.Sheetpan.Piece.regions])).1, inputs, words⟩
+
+open Classical in
+/-- **A child whose table breaks the pointer relation is held on few draws.**
+`h u` is the held proof a child gives when the draws of its lookup are `u`,
+`Q` its lookup prover and `W` its table, fixed before them. Where the tape
+bound to `h u` carries `Q`'s messages, `u` and the claims true of `W`, and
+`W` has a pointer that is not one-hot or an enabled read that is not the
+entry its pointer selects (`One.Good` fails), at most
+`errorNumerator / 2^320` of the draws have any priors under which the held
+verifier, with the emitted rows, accepts. -/
+theorem held_count (P : Pool A ι H O Pf) (L : Digest → Link) (bind : Digest → H → Streams → Prop)
+    {d : Digest} {p : Part} {ho : Host} (shape : OneShape (L d) p ho) (h : List BinExt320 → H)
+    (Q : One.Prover BinExt320) (W : Nat → Nat) (hW : ∀ q, W q < 2 ^ 64)
+    (tape : ∀ u S, bind d (h u) S → S = TransparentLinksLowered.streamsOf (L d) Q u W)
+    (bad : ¬ One.Good (shapeOf (L d)) (TransparentLinksLowered.tablesOf (L d) W)) :
+    ((Dsig.Piop.Twist.tuples BinExt320.elems (shapeOf (L d)).N).filter fun u =>
+        decide (∃ priors, (links P L bind rows).held d (h u) priors)).length * 2 ^ 320 ≤
+      One.errorNumerator (shapeOf (L d)) * (2 ^ 320) ^ (shapeOf (L d)).N := by
+  refine Nat.le_trans (Nat.mul_le_mul_right _ (TransparentLinksLowered.length_filter_mono _ _ _ fun u _ hu => ?_))
+    (TransparentLinksLowered.lowered_count shape Q W hW bad)
+  obtain ⟨_, _, _, S, _, bound, good, _⟩ := of_decide_eq_true hu
+  rw [tape u S bound] at good
+  exact decide_eq_true (rows_good good)
+
 #assert_std_axioms of_segment rows_model point_lengths readClaim_eq lookupClaims_eq held_model
-  other_lookup_claims_refused extraction
+  other_lookup_claims_refused extraction rows_good held_count
 
 
 open PanZk.Zkvm.CycleResidualSound PanZk.Zkvm.CycleSegment PanZk.Zkvm.CycleWork
