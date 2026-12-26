@@ -56,6 +56,7 @@ naming	panzk-zkvm	lib	-	named_crosschain_invoice_refuses_replacement_or_replay	l
 naming	panzk-zkvm	lib	-	named_crosschain_invoice_org_pay_uses_both_directory_openings	light	-	-
 naming	panzk-zkvm	lib	-	named_crosschain_invoice_solver_rejects_excess_costs_and_wrong_funding	light	-	-
 naming	panzk-zkvm	lib	-	named_crosschain_invoice_from_signature_to_fill_gate_and_recipient	light	-	-
+naming	panzk-zkvm	lib	-	named_crosschain_invoice_directory_compares_owner_pin_and_current_address	light	-	-
 naming	panzk-zkvm	lib	-	oblivious_directory_account::	light	-	-
 naming	panzk-zkvm	test:named_invoice_lifecycle	-	named_eth_and_base_invoices_open_only_the_recipients_notes	light	-	--exact
 naming	panzk-zkvm	lib	-	a_note_box_requires_its_committed_record	light	-	-

@@ -13,6 +13,13 @@ for the same name. Signature soundness below is local to the presented bill.
 The escrow closes on the vault's record. After a fill, anyone with the opening and
 the signed discovery record can land the note once the box receives the deposit.
 The gate's bank interpretation and the hash exceptions are those of the escrow proof.
+
+* `DirectoryEntry.check`, `directoryCheck`: the compares of `compile_with_directory` on the record that the
+  payer's checkpoint opens at the bill's name key. `DirectoryEntry.check_ok` says which records it takes,
+  `directoryCheck_refuses_superseded` that one below the bill's floor is refused, and
+  `directoryReview_iff_check` that `DirectoryReview` is that answer.
+* `landNote_iff_accepts`: the bill's record gate is the premise of the ledger's step `Lands.land`.
+  `landing_publishes_record` is of one such step, `named_box_notes_have_records` of every run of the ledger.
 -/
 
 namespace Dreggference.NamedCrosschainInvoice
@@ -75,6 +82,9 @@ structure DirectoryEntry where
   addressDigest : Bytes32
   owner : Bytes32
   leaseEra : Nat
+  /-- The principal that a scoped record pins. A global handle and a web-attested name pin none:
+  their `owner_cap_commit` is a guardian root. -/
+  principal : Option Bytes32
 
 structure DirectoryReview (verify : Bytes32 → NamedInvoice → Bytes → Prop)
     (checkpoint : Digest50 → Option DirectoryEntry) (key : Digest50)
@@ -86,6 +96,7 @@ structure DirectoryReview (verify : Bytes32 → NamedInvoice → Bytes → Prop)
   live : era < entry.leaseEra
   fresh : x.minRecordSeq ≤ entry.recordSeq
   recipient : entry.addressDigest = x.addressDigest
+  pinned : entry.principal = none ∨ entry.principal = some x.principalPin
 
 section
 variable {verify : Bytes32 → NamedInvoice → Bytes → Prop} {checkpoint : Digest50 → Option DirectoryEntry}
@@ -102,6 +113,152 @@ theorem pre_rotation_record_refused (old : entry.recordSeq < floor) :
     ¬ DirectoryReview verify checkpoint key pin owner floor era id x entry :=
   fun ok => Nat.not_le_of_gt old (directory_payment_current ok).2.1
 end
+
+/-- Which refusal of `compile_with_directory` a record gets. -/
+inductive DirectoryRefusal where
+  | directory
+  | recipient
+
+/-- The compares of `NamedCrosschainInvoice::compile_with_directory` on the record it opened, in the
+code's order, for a bill that `compile` took: the owner root, the sequence against the bill's floor, the
+lease against the payer's era, the pin of a scoped record against the billing key, and then the digest of
+the payment address. The answer is the record's sequence, which the payer keeps as the contact's floor.
+The compare of the address's owner with the note's is `checksEndpoint`, on the note's opening. -/
+def DirectoryEntry.check (e : DirectoryEntry) (owner : Bytes32) (era : Nat) (x : NamedInvoice) :
+    Except DirectoryRefusal Nat :=
+  if e.owner = owner ∧ x.minRecordSeq ≤ e.recordSeq ∧ era < e.leaseEra ∧
+      (e.principal = none ∨ e.principal = some x.principalPin) then
+    if e.addressDigest = x.addressDigest then .ok e.recordSeq else .error .recipient
+  else .error .directory
+
+/-- The same on the checkpoint: the record at the bill's name key, and a refusal where there is none. -/
+def directoryCheck (checkpoint : Digest50 → Option DirectoryEntry) (owner : Bytes32) (era : Nat)
+    (x : NamedInvoice) : Except DirectoryRefusal Nat :=
+  match checkpoint x.nameKey with
+  | none => .error .directory
+  | some e => e.check owner era x
+
+/-- The check without the sequence compare. -/
+def DirectoryEntry.unfloored (e : DirectoryEntry) (owner : Bytes32) (era : Nat) (x : NamedInvoice) :
+    Except DirectoryRefusal Nat :=
+  if e.owner = owner ∧ era < e.leaseEra ∧ (e.principal = none ∨ e.principal = some x.principalPin) then
+    if e.addressDigest = x.addressDigest then .ok e.recordSeq else .error .recipient
+  else .error .directory
+
+/-- **What an accepted record is.** The check answers `s` for exactly the records of the pinned owner,
+at or above the bill's floor, with a lease beyond the payer's era, pinning the billing key where they pin
+any, whose payment address has the bill's digest; and `s` is the record's sequence. -/
+theorem DirectoryEntry.check_ok {e : DirectoryEntry} {owner : Bytes32} {era : Nat} {x : NamedInvoice} {s : Nat} :
+    e.check owner era x = .ok s ↔
+      (e.owner = owner ∧ x.minRecordSeq ≤ e.recordSeq ∧ era < e.leaseEra ∧
+        (e.principal = none ∨ e.principal = some x.principalPin)) ∧
+      e.addressDigest = x.addressDigest ∧ e.recordSeq = s := by
+  unfold DirectoryEntry.check
+  by_cases checks : e.owner = owner ∧ x.minRecordSeq ≤ e.recordSeq ∧ era < e.leaseEra ∧
+      (e.principal = none ∨ e.principal = some x.principalPin)
+  · rw [ite_eq_left checks]
+    by_cases pays : e.addressDigest = x.addressDigest
+    · rw [ite_eq_left pays]
+      exact ⟨fun h => ⟨checks, pays, Except.ok.inj h⟩, fun h => by rw [h.2.2]⟩
+    · rw [ite_eq_right pays]
+      exact ⟨(fun h => nomatch h), fun h => absurd h.2.1 pays⟩
+  · rw [ite_eq_right checks]
+    exact ⟨(fun h => nomatch h), fun h => absurd h.1 checks⟩
+
+theorem directoryCheck_found {checkpoint : Digest50 → Option DirectoryEntry} {owner : Bytes32} {era : Nat}
+    {x : NamedInvoice} {e : DirectoryEntry} (found : checkpoint x.nameKey = some e) :
+    directoryCheck checkpoint owner era x = e.check owner era x := by
+  simp only [directoryCheck, found]
+
+theorem directoryCheck_missing {checkpoint : Digest50 → Option DirectoryEntry} {owner : Bytes32} {era : Nat}
+    {x : NamedInvoice} (missing : checkpoint x.nameKey = none) :
+    directoryCheck checkpoint owner era x = .error .directory := by
+  simp only [directoryCheck, missing]
+
+/-- The check answers for the record at the bill's name key and for no other. -/
+theorem directoryCheck_ok {checkpoint : Digest50 → Option DirectoryEntry} {owner : Bytes32} {era : Nat}
+    {x : NamedInvoice} {s : Nat} :
+    directoryCheck checkpoint owner era x = .ok s ↔
+      ∃ e, checkpoint x.nameKey = some e ∧ e.check owner era x = .ok s := by
+  constructor
+  · intro h
+    rcases Option.eq_none_or_eq_some (checkpoint x.nameKey) with missing | ⟨e, found⟩
+    · rw [directoryCheck_missing missing] at h
+      exact nomatch h
+    · rw [directoryCheck_found found] at h
+      exact ⟨e, found, h⟩
+  · rintro ⟨e, found, h⟩
+    rw [directoryCheck_found found]
+    exact h
+
+/-- **A record below the bill's floor is refused as the directory's**, whatever else it says: its owner,
+its lease and its payment address are not looked at. -/
+theorem directoryCheck_refuses_superseded {checkpoint : Digest50 → Option DirectoryEntry} {owner : Bytes32}
+    {era : Nat} {x : NamedInvoice} {e : DirectoryEntry} (found : checkpoint x.nameKey = some e)
+    (old : e.recordSeq < x.minRecordSeq) :
+    directoryCheck checkpoint owner era x = .error .directory := by
+  rw [directoryCheck_found found]
+  unfold DirectoryEntry.check
+  exact ite_eq_right fun c => Nat.not_le_of_gt old c.2.1
+
+/-- Without the sequence compare a record that the name's owner has replaced still names where the bill
+is paid: everything else of it is as the payer pinned it. -/
+#tooth tooth_unfloored_directory_accepts_superseded_record :
+    ∀ (e : DirectoryEntry) (owner : Bytes32) (era : Nat) (x : NamedInvoice),
+      e.owner = owner → era < e.leaseEra → e.principal = none → e.addressDigest = x.addressDigest →
+      e.recordSeq < x.minRecordSeq →
+      e.unfloored owner era x = .ok e.recordSeq ∧ e.check owner era x = .error .directory := by
+  intro e owner era x owns live unpinned pays old
+  have rest : e.owner = owner ∧ era < e.leaseEra ∧ (e.principal = none ∨ e.principal = some x.principalPin) :=
+    ⟨owns, live, .inl unpinned⟩
+  refine ⟨?_, ?_⟩
+  · unfold DirectoryEntry.unfloored
+    rw [ite_eq_left rest, ite_eq_left pays]
+  · unfold DirectoryEntry.check
+    exact ite_eq_right fun c => Nat.not_le_of_gt old c.2.1
+
+section
+variable {verify : Bytes32 → NamedInvoice → Bytes → Prop} {checkpoint : Digest50 → Option DirectoryEntry}
+  {key : Digest50} {pin owner id : Bytes32} {floor era : Nat} {x : NamedInvoice} {entry : DirectoryEntry}
+
+/-- **A directory review is the bill's own review and that answer of the check**, for the record that
+the checkpoint has at the pinned key. -/
+theorem directoryReview_iff_check :
+    DirectoryReview verify checkpoint key pin owner floor era id x entry ↔
+      Reviewed verify key pin floor id x ∧ checkpoint key = some entry ∧
+        entry.check owner era x = .ok entry.recordSeq := by
+  constructor
+  · intro ok
+    exact ⟨ok.reviewed, ok.found,
+      DirectoryEntry.check_ok.2 ⟨⟨ok.owns, ok.fresh, ok.live, ok.pinned⟩, ok.recipient, rfl⟩⟩
+  · rintro ⟨reviewed, found, accepted⟩
+    obtain ⟨⟨owns, fresh, live, pinned⟩, pays, _⟩ := DirectoryEntry.check_ok.1 accepted
+    exact ⟨reviewed, found, owns, live, fresh, pays, pinned⟩
+
+/-- A bill that `compile` took and for which the directory check answers `s` is reviewed against the
+record at the pinned key, whose sequence is `s`. -/
+theorem directoryCheck_review {s : Nat} (reviewed : Reviewed verify key pin floor id x)
+    (answer : directoryCheck checkpoint owner era x = .ok s) :
+    ∃ entry, DirectoryReview verify checkpoint key pin owner floor era id x entry ∧ entry.recordSeq = s := by
+  obtain ⟨e, found, accepted⟩ := directoryCheck_ok.1 answer
+  have seq : e.recordSeq = s := (DirectoryEntry.check_ok.1 accepted).2.2
+  rw [← seq] at accepted
+  rw [reviewed.name] at found
+  exact ⟨e, directoryReview_iff_check.2 ⟨reviewed, found, accepted⟩, seq⟩
+
+/-- And a review is that answer of the check on the checkpoint. -/
+theorem DirectoryReview.answer (ok : DirectoryReview verify checkpoint key pin owner floor era id x entry) :
+    directoryCheck checkpoint owner era x = .ok entry.recordSeq := by
+  have found : checkpoint x.nameKey = some entry := by
+    rw [ok.reviewed.name]
+    exact ok.found
+  rw [directoryCheck_found found]
+  exact (directoryReview_iff_check.1 ok).2.2
+end
+
+#assert_std_axioms DirectoryEntry.check_ok directoryCheck_found directoryCheck_missing directoryCheck_ok
+  directoryCheck_refuses_superseded tooth_unfloored_directory_accepts_superseded_record
+  directoryReview_iff_check directoryCheck_review DirectoryReview.answer
 
 /-- The two endpoint tests in `compile_with_directory`, with the note opening
 checked against the signed commitment. The address on the directory record
@@ -242,6 +399,90 @@ theorem landing_publishes_record
     rw [List.getElem?_concat_length] at stored
     obtain rfl := (Prod.mk.inj (Option.some.inj stored)).2
     exact same_record matchesRecord original
+
+/-- The record gate of the bill and the premise of the ledger's step are one condition on what is sent. -/
+theorem landNote_iff_accepts {x : NamedInvoice} {home : BoxState → Book.Dg} {sent : Option Record} :
+    LandNote x.state x.noteCm sent ↔ (x.box home).accepts sent := by
+  refine ⟨landNote_accepts, fun ok => ?_⟩
+  rcases ok with ⟨zero, check⟩ | ⟨r, hr, cm, regular, digest⟩
+  · exact ⟨rfl, .inl ⟨zero, fun a h => Dreggference.Tactics.vector_eq_of_toList_eq (check a h)⟩⟩
+  · exact ⟨rfl, .inr ⟨r, hr, Dreggference.Tactics.vector_eq_of_toList_eq cm, regular, digest⟩⟩
+
+/-- **Every note that a named box paid for has its record.** Over any instructions of the ledger, in
+which the box paid `k` times: what was published before is still there, and there are `k` places of the
+tree, each with the box's note, and for each a record published at that very place that matches the
+bill's box. So no state that the ledger comes to has a note of this box's lamports without the record
+that its owner finds it by. -/
+theorem named_box_notes_have_records
+    {Q : Asked} {d : Nat} {scope : List PanZk.Pool.NoteLedger.Word} {x : NamedInvoice}
+    {home : BoxState → Book.Dg} {n k : Nat} {A S : Boxed}
+    (required : x.memoDigest ≠ Vector.replicate 32 0)
+    (run : Landed Q d scope (x.box home) n k A S) :
+    (∃ more, S.published = A.published ++ more) ∧
+    ∃ places : List Nat, places.length = k ∧ places.Nodup ∧ ∀ j ∈ places,
+      (∃ m, S.notes.made[j]? = some m ∧ cmBytes m = x.noteCm.toList) ∧
+      ∃ r, (j, r) ∈ S.published ∧ Matches x.state r := by
+  induction run with
+  | same => exact ⟨⟨[], (List.append_nil _).symm⟩, [], rfl, List.nodup_nil, fun _ h => (List.not_mem_nil h).elim⟩
+  | @step n k n' k' A B C _ m ih =>
+    obtain ⟨⟨more, grown⟩, places, len, apart, there⟩ := ih
+    have stays : ∀ {L : PanZk.Pool.NoteLedger.Notes} {l : List Note}, L.made = B.notes.made ++ l →
+        ∀ {j : Nat} {m : Note}, B.notes.made[j]? = some m → L.made[j]? = some m := by
+      intro L l e j m h
+      rw [e]
+      exact (List.getElem?_append_left (List.getElem?_eq_some_iff.1 h).1).trans h
+    cases m with
+    | comes _ a => exact ⟨⟨more, grown⟩, places, len, apart, there⟩
+    | credit c =>
+      rw [c.result]
+      exact ⟨⟨more, grown⟩, places, len, apart, there⟩
+    | rest _ t L did =>
+      have e := (act_made did).1
+      refine ⟨⟨more, grown⟩, places, len, apart, fun j hj => ?_⟩
+      obtain ⟨⟨m, h, name⟩, record⟩ := there j hj
+      exact ⟨⟨m, stays e h, name⟩, record⟩
+    | land _ m L _ _ _ named _ _ made sent publication =>
+      have e : L.made = B.notes.made ++ [m] := (act_made made).1
+      rcases publication with z | ⟨r, rfl, cm, regular, digest⟩
+      · exact absurd z.1 required
+      have fits : Matches x.state r := ⟨Dreggference.Tactics.vector_eq_of_toList_eq cm, regular, digest⟩
+      refine ⟨⟨more ++ [(B.notes.made.length, r)], ?_⟩, B.notes.made.length :: places, by simp [len],
+        List.nodup_cons.2 ⟨fun hj => ?_, apart⟩, fun j hj => ?_⟩
+      · show B.published ++ [(B.notes.made.length, r)] = A.published ++ (more ++ [(B.notes.made.length, r)])
+        rw [grown, List.append_assoc]
+      · obtain ⟨⟨_, h, _⟩, _⟩ := there _ hj
+        exact absurd (List.getElem?_eq_some_iff.1 h).1 (Nat.lt_irrefl _)
+      · rcases List.mem_cons.1 hj with rfl | hj
+        · refine ⟨⟨m, ?_, named⟩, r, ?_, fits⟩
+          · show L.made[B.notes.made.length]? = some m
+            rw [e]
+            exact List.getElem?_concat_length
+          · show (B.notes.made.length, r) ∈ B.published ++ [(B.notes.made.length, r)]
+            exact List.mem_append_right _ (List.mem_singleton.2 rfl)
+        · obtain ⟨⟨m', h, name⟩, r', mem, ok⟩ := there j hj
+          refine ⟨⟨m', stays e h, name⟩, r', ?_, ok⟩
+          show (j, r') ∈ B.published ++ [(B.notes.made.length, r)]
+          exact List.mem_append_left _ mem
+
+/-- The same with the recipient's own record `wanted`: at each of those places it is the record that
+was published, or one with its memo digest and other bytes. -/
+theorem named_box_notes_have_the_record
+    {Q : Asked} {d : Nat} {scope : List PanZk.Pool.NoteLedger.Word} {x : NamedInvoice}
+    {home : BoxState → Book.Dg} {n k : Nat} {A S : Boxed} {wanted : Record}
+    (required : x.memoDigest ≠ Vector.replicate 32 0) (original : Matches x.state wanted)
+    (run : Landed Q d scope (x.box home) n k A S) :
+    ∃ places : List Nat, places.length = k ∧ places.Nodup ∧ ∀ j ∈ places,
+      (∃ m, S.notes.made[j]? = some m ∧ cmBytes m = x.noteCm.toList) ∧
+      ((j, wanted) ∈ S.published ∨ ∃ r, (j, r) ∈ S.published ∧ Clash [r.preimage] [wanted.preimage]) := by
+  obtain ⟨_, places, len, apart, there⟩ := named_box_notes_have_records required run
+  refine ⟨places, len, apart, fun j hj => ?_⟩
+  obtain ⟨note, r, mem, ok⟩ := there j hj
+  refine ⟨note, ?_⟩
+  rcases same_record ok original with same | clash
+  · exact .inl (same ▸ mem)
+  · exact .inr ⟨r, mem, clash⟩
+
+#assert_std_axioms landNote_iff_accepts named_box_notes_have_records named_box_notes_have_the_record
 
 /-- A replacement presented for this payment must itself have been issued for the
 pinned principal and payment id. Even an unsigned relayer spending the funded address
@@ -463,7 +704,9 @@ theorem named_crosschain_fill_atomic_or_refund
       ((∃ p t j, Ran ctx false w1 w' (payee ctx) x.amount [] [] ∧
           payee ctx = Bytes.toNat ((raw p).take 20) ∧ (k, .filled p t j) ∈ v.records ∧
           (j, x.deposit home) ∈ v.made ∧ v.v.deposits[j]? = some (x.back, x.lamports + x.fee) ∧
-          LandNote x.state x.noteCm (some r) ∧ ¬ LandNote x.state x.noteCm none ∧
+          (∀ (incoming : Nat) (S T : Boxed), Lands Q d scope (x.box home) incoming 1 S T →
+            ∃ s, T.published = S.published ++ [(S.notes.made.length, s)] ∧
+              (s = r ∨ Clash [s.preimage] [r.preimage])) ∧
           (x.deposit home).to = (x.box home).address ∧
           (∀ z, Book.Then H q N vault here (fun k => asks (said k)) (Book.program H) v z →
             j < z.v.inbox → ∀ S : Boxed, PanZk.Pool.NoteLedger.Good Q d scope S.notes → S.notes.made.length < 4 ^ d →
@@ -482,6 +725,12 @@ theorem named_crosschain_fill_atomic_or_refund
   have takes : (x.deposit home).amount.toNat = x.lamports + x.fee := by
     simp only [NamedInvoice.deposit, BitVec.toNat_ofNat, Nat.mod_eq_of_lt plan.fits]
   have land : LandNote x.state x.noteCm (some r) := record.land
+  have every : ∀ (incoming : Nat) (S T : Boxed), Lands Q d scope (x.box home) incoming 1 S T →
+      ∃ s, T.published = S.published ++ [(S.notes.made.length, s)] ∧
+        (s = r ∨ Clash [s.preimage] [r.preimage]) := by
+    intro incoming S T step
+    obtain ⟨⟨s, grown, fits, _⟩, _⟩ := landing_publishes_record review.required record step
+    exact ⟨s, grown, same_record fits record⟩
   have h := keyless_box_onboarding (b := x.box home) (d := d) (scope := scope)
     o was dep hG new hist means tm op desk plan.invoice hashed plan.note rfl takes shaped asked native named worth
     (sent := some r) (landNote_accepts land)
@@ -489,8 +738,7 @@ theorem named_crosschain_fill_atomic_or_refund
   refine h.imp_right (Or.imp_right ?_)
   rintro ⟨w1, k, closed, once, order, ⟨p, t, j, paid, py, mem, made, dp, lands⟩ | back⟩
   · exact ⟨w1, k, closed, once, order, .inl ⟨p, t, j, paid, py, mem, made, dp,
-      land,
-      (tooth_unbound_landnote_record_strips_recipient_discovery x.state review.required).2, lands⟩⟩
+      every, lands⟩⟩
   · exact ⟨w1, k, closed, once, order, .inr back⟩
 
 #assert_std_axioms Matches.land reviewed_landing_agrees landNote_accepts directory_payment_current pre_rotation_record_refused landing_publishes_record

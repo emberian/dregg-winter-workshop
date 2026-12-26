@@ -402,9 +402,16 @@ mod tests {
     use dark_pouw::{stream_reinspire::BsgsSubringConfig, xof::SeedSource};
     use dregg_onion::hornet::AffineSurbMode;
     use dreggference_wire::pool5::pool5_pk_prf;
+    use dsig_field::rng::XofRng;
     use dsig_realcrypto::{mlkem1024::MlKem1024DecapsKey, mlkem_diversified::Wallet};
+    use dsig_slab::micro_voleith::MicroVoleithProfile;
     use dsig_solana_wire::vault_order::{EXPIRED, Outcome};
-    use oblivious_naming::{NamingRecord, ObliviousDirectory, Solana2Endpoints};
+    use oblivious_naming::{
+        ACTION_REGISTER, ACTION_UPDATE, NamingRecord, ObliviousDirectory, SealedNamingRecord, Solana2Endpoints,
+        ZeroRevealProofBackend, ZeroRevealTx, ZeroRevealWitnessInput, derive_owner_auth_root,
+        prove_zero_reveal_action_with_rng,
+    };
+    use zeroize::Zeroizing;
 
     const BILLING: Hash = [1; 32];
     const SK: Hash = [2; 32];
@@ -516,6 +523,110 @@ mod tests {
         assert_eq!(open(&other_bill, &root, 7), Err(Refused::Recipient));
         assert_eq!(open(&bill, &DirectoryRoot { record_root: [0; 50], ..root }, 7), Err(Refused::Directory));
         assert_eq!(open(&bill, &DirectoryRoot { gap_root: [0; 50], ..root }, 7), Err(Refused::Directory));
+    }
+
+    /// One epoch of a directory, as a mirror serves it to one client.
+    struct Served {
+        root: DirectoryRoot,
+        mirror: EpochPirMirror,
+        client: EpochPirClient,
+        gap: BsgsPrestagedMasks,
+        records: BsgsPrestagedMasks,
+    }
+
+    impl Served {
+        fn new(directory: &mut ObliviousDirectory, slot: u64) -> Self {
+            let root = directory.finalize_epoch(slot).unwrap();
+            let entropy = SeedSource::FixedForBenchmark(b"named-invoice");
+            let cfg = BsgsSubringConfig::everyday80();
+            let mirror = EpochPirMirror::compile_snapshot_for_testing(directory, cfg, 3, [36; 32], &entropy).unwrap();
+            let client = EpochPirClient::new_for_testing(cfg, [36; 32], &entropy).unwrap();
+            let (gap, records) = mirror.prestage_client(&client).unwrap();
+            Self { root, mirror, client, gap, records }
+        }
+
+        /// The payer's check of `bill` against the request it approved and this epoch's record of the name.
+        fn open(
+            &mut self, bill: &NamedCrosschainInvoice, approved: &Request, mode: &NamingScopeMode, reader: Option<&[u8; DK_BYTES]>,
+            owner: Hash, era: u64,
+        ) -> Result<(CompiledInvoice, u64), Refused> {
+            let lookup = DirectoryLookup {
+                client: &mut self.client, mirror: &self.mirror, gap: &self.gap, records: &self.records,
+                checkpoint: &self.root, mode, reader, owner, era,
+            };
+            bill.compile_with_directory(approved, NOW, lookup)
+        }
+    }
+
+    /// Each compare of the directory's record refuses by itself: the owner root, the pin of a scoped record, and the payment address
+    /// of a handle's record after its owner replaced it. A handle's record pins no billing key, and is still held to the bill's address.
+    #[test]
+    fn named_crosschain_invoice_directory_compares_owner_pin_and_current_address() {
+        let (wallet, addr) = recipient();
+        let record = |pin: Hash, address: &PaymentAddress, record_seq: u64| NamingRecord {
+            ek_mlkem1024: address.ek().try_into().unwrap(), pk_prf: pool5_pk_prf(&SK),
+            onion_intro_surb: vec![], onion_surb_mode: AffineSurbMode::SingleMac,
+            owner_cap_commit: pin, lease_era: 8, record_seq,
+            solana2: Some(Solana2Endpoints { account: [34; 32], solana: [12; 32], payment_index: address.index() }),
+        };
+
+        // An organization's `pay`: the record pins the billing key, under the organization's root.
+        let owner = [31; 32];
+        let reader = MlKem1024DecapsKey::keygen_from_seed(&[32; 32], &[33; 32]);
+        let reader_key = reader.to_bytes();
+        let mode = NamingScopeMode::ScopedPublic { owner_root: owner, label: "pay".into() };
+        let req = Request { min_record_seq: 0, name_key: mode.derive_name_key().unwrap(), ..request() };
+        let bill = issue(req);
+        let scoped = |pin: Hash| {
+            let mut directory = ObliviousDirectory::new([1; 32], 8, 16).unwrap();
+            directory.register_scoped_public(&owner, "pay", owner, reader.encapsulation_key(), &record(pin, &addr, 0), [35; 32]).unwrap();
+            Served::new(&mut directory, 5)
+        };
+        let mut pinned = scoped(req.principal_pin);
+        assert_eq!(pinned.open(&bill, &req, &mode, Some(&reader_key), owner, 7), Ok((bill.compile(&req, NOW).unwrap(), 0)));
+        let mut another = owner;
+        another[0] ^= 1;
+        assert_eq!(pinned.open(&bill, &req, &mode, Some(&reader_key), another, 7), Err(Refused::Directory));
+        // The same record but for the key it pins: the billing key is not the name's.
+        assert_eq!(scoped([9; 32]).open(&bill, &req, &mode, Some(&reader_key), owner, 7), Err(Refused::Directory));
+
+        // A handle: its record commits to a guardian root and to no billing key. Its owner root is of the spending secret.
+        let (scope, guardian) = ([1; 32], [41; 32]);
+        let handle_owner = derive_owner_auth_root(&SK, &guardian);
+        let handle = NamingScopeMode::GlobalHandle { handle: "alice".into() };
+        let backend = ZeroRevealProofBackend::MicroVoleith(MicroVoleithProfile::Fast128);
+        let mut rng = XofRng::from_seed([42; 32]);
+        let mut write = |directory: &mut ObliviousDirectory, r: &NamingRecord, action_kind: u64| {
+            let sealed_record = SealedNamingRecord::seal_with_nonce("alice", &scope, &handle_owner, r, [r.record_seq as u8; 24]).unwrap();
+            let input = ZeroRevealWitnessInput {
+                canonical_name: Zeroizing::new(b"alice".to_vec()), sk_spend: Zeroizing::new(SK), guardian_policy_root: guardian,
+                directory_scope: scope, new_owner_auth_root: handle_owner, record_ct_digest: sealed_record.ct_digest(),
+                fee_nonce: r.record_seq, lease_era: r.lease_era, action_kind,
+            };
+            let (statement, proof) = prove_zero_reveal_action_with_rng(&input, backend, &mut rng).unwrap();
+            let tx = ZeroRevealTx { statement, sealed_record, proof, expected_record_seq: r.record_seq.saturating_sub(1) };
+            directory.apply_tx(&tx, &[backend]).unwrap();
+        };
+        let mut directory = ObliviousDirectory::new(scope, 8, 16).unwrap();
+        write(&mut directory, &record(guardian, &addr, 0), ACTION_REGISTER);
+        let mut first = Served::new(&mut directory, 5);
+        let req = Request { min_record_seq: 0, ..request() };
+        let bill = issue(req);
+        assert_eq!(first.open(&bill, &req, &handle, None, handle_owner, 7), Ok((bill.compile(&req, NOW).unwrap(), 0)));
+        let elsewhere = wallet.address(&wallet.index(&[38; 8]));
+        let stray = NamedCrosschainInvoice::issue(req, &elsewhere, &BILLING, &[39; 32]).unwrap();
+        assert_eq!(first.open(&stray, &req, &handle, None, handle_owner, 7), Err(Refused::Recipient));
+
+        // The owner replaces the record: the next sequence, and another of its addresses. The bill for the old address is no
+        // longer the name's, the one for the new address is, and its sequence is the floor to keep.
+        write(&mut directory, &record(guardian, &elsewhere, 1), ACTION_UPDATE);
+        let mut second = Served::new(&mut directory, 6);
+        assert_eq!(second.open(&bill, &req, &handle, None, handle_owner, 7), Err(Refused::Recipient));
+        let next = Request { min_record_seq: 1, ..req };
+        let current = NamedCrosschainInvoice::issue(next, &elsewhere, &BILLING, &[40; 32]).unwrap();
+        assert_eq!(second.open(&current, &next, &handle, None, handle_owner, 7), Ok((current.compile(&next, NOW).unwrap(), 1)));
+        // The checkpoint from before the change holds the record that this bill's floor refuses.
+        assert_eq!(first.open(&current, &next, &handle, None, handle_owner, 7), Err(Refused::Directory));
     }
 
     fn quote(c: &CompiledInvoice) -> (SolverQuoteValidator, Funding, Costs) {
