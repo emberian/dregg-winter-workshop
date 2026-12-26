@@ -973,11 +973,19 @@ fn is_rule(program: &Address, data: &[u8]) -> bool {
 pub fn walk(
     chain: &Chain, message: &[u8], images: &[AccountInfoSnapshot], aside: &Aside, calls: &BTreeMap<Address, i128>, run: &mut RunStep<'_>,
 ) -> Result<Walked, String> {
+    walk_images(chain, message, images.into(), aside, calls, run)
+}
+
+// The prover, verifier and size rehearsal already own an ordered set of working images.
+// A caller with a borrowed slice needs one copy, after the message has parsed.
+fn walk_images(
+    chain: &Chain, message: &[u8], images: std::borrow::Cow<'_, [AccountInfoSnapshot]>, aside: &Aside, calls: &BTreeMap<Address, i128>, run: &mut RunStep<'_>,
+) -> Result<Walked, String> {
     let msg = parse(message)?;
     let (ro_signed, ro_unsigned) = (message[1] as usize, message[2] as usize);
     let (signers, n) = (msg.num_required_signatures, msg.static_keys.len());
     let writable = |i: usize| if i < signers { i + ro_signed < signers } else { i + ro_unsigned < n };
-    let mut images = images.to_vec();
+    let mut images = images.into_owned();
     let place = |images: &[AccountInfoSnapshot], k: &Address| images.iter().position(|a| a.pubkey == *k);
     let held = HeldAccounts::default();
     let mut ports = Vec::new();
@@ -1071,8 +1079,11 @@ pub fn walk(
                         return Err("an account that leaves is read-only".into());
                     }
                     stays(a, was[i])?;
-                    gone.push((mark, AccountInfoSnapshot { owner, data: data.to_vec(), ..a.clone() }));
-                    images[i] = AccountInfoSnapshot { lamports: a.lamports, ..absent(&k) };
+                    let empty = AccountInfoSnapshot { lamports: a.lamports, ..absent(&k) };
+                    let mut released = std::mem::replace(&mut images[i], empty);
+                    released.owner = owner;
+                    released.data.drain(..SEALED);
+                    gone.push((mark, released));
                     exits.push(exit);
                     step(&mut images, Act::System { src: k, dst: BRIDGE_PROGRAM, amount: exit.amount }, exit.amount)?;
                     continue;
@@ -1152,11 +1163,13 @@ pub fn walk(
                 deployed && !writable(a) && !marks.contains_key(k) && signing(ix.data).is_some_and(own) && place(&images, k).is_some_and(|i| images[i].owner == SYSTEM_PROGRAM_ID && images[i].data.is_empty())
             });
             let aside = aside.map(|a| msg.static_keys[a]);
+            // The parser requires distinct keys. Move each payload into the invocation once,
+            // leaving the image metadata in place until the executor returns its new state.
             let state = |k: &Address| match place(&images, k) {
                 Some(_) if aside == Some(*k) => cpi::Account { lamports: 0, data: Vec::new(), owner: BRIDGE_PROGRAM, executable: false },
                 Some(i) => {
-                    let a = &images[i];
-                    cpi::Account { lamports: a.lamports, data: a.data.clone(), owner: a.owner, executable: a.executable }
+                    let a = &mut images[i];
+                    cpi::Account { lamports: a.lamports, data: std::mem::take(&mut a.data), owner: a.owner, executable: a.executable }
                 }
                 // An account of a key is the bridge's to a program: it may name one, sees nothing of it and changes nothing of it.
                 None if calls.contains_key(k) => cpi::Account { lamports: 0, data: Vec::new(), owner: BRIDGE_PROGRAM, executable: false },
@@ -1170,12 +1183,20 @@ pub fn walk(
                 resize: 0,
                 came: Some(msg.static_keys.iter().map(|k| marks.contains_key(k)).collect()),
             };
-            let before = txn.accounts.clone();
             txn.push(&instr).map_err(|e| format!("{e:?}"))?;
             let mut after = if deployed { run(i, &txn, &instr)? } else { cpi::rule(&txn, &instr, INSTRUCTION_UNITS).map_err(|e| format!("{e:?}"))?.0 };
             after.pop().map_err(|e| format!("{e:?}"))?;
             trace = after.trace;
-            for ((k, was), a) in msg.static_keys.iter().zip(before).zip(after.accounts) {
+            // push changes only the stack and trace. The invocation still has the before-images,
+            // including any trailing accounts omitted by a custom executor.
+            let mut returned = after.accounts.into_iter();
+            for (k, was) in msg.static_keys.iter().zip(txn.accounts) {
+                let Some(a) = returned.next() else {
+                    if aside != Some(*k) && let Some(i) = place(&images, k) {
+                        images[i].data = was.data;
+                    }
+                    continue;
+                };
                 match place(&images, k) {
                     Some(_) if aside == Some(*k) => {
                         if was != a {
@@ -1258,9 +1279,9 @@ pub fn sizes(
         Ok(after)
     };
     let images: Vec<_> = written.iter().map(|k| before.iter().find(|a| a.pubkey == *k).cloned().unwrap_or(absent(k))).collect();
-    let w = walk(chain, message, &images, aside, calls, &mut run)?;
+    let w = walk_images(chain, message, images.into(), aside, calls, &mut run)?;
     // What a message's own instructions of the bridge and the System program make of an account no run has seen.
-    images.iter().zip(&w.most).for_each(|(a, n)| see(&a.pubkey, *n));
+    written.iter().zip(&w.most).for_each(|(k, n)| see(k, *n));
     Ok(most.into_inner())
 }
 
@@ -1307,7 +1328,7 @@ impl SolanaProof {
             runs.insert(i, p);
             Ok(after)
         };
-        let walked = walk(chain, &message, &images, aside, &calls, &mut run)?;
+        let walked = walk_images(chain, &message, images.into(), aside, &calls, &mut run)?;
         let mut rng = XofRng::bound(seed, b"solana-squared/conservation/v1", &[&message], &[]);
         let steps = prove_batched_conservation_zk(&walked.ports, &[], chain.profile, &mut rng).map_err(conservation_error)?;
         Ok((SolanaProof { message, signatures, before, aside: aside.clone(), runs, steps: Some(steps) }, walked))
@@ -1319,7 +1340,7 @@ impl SolanaProof {
     ) -> Result<(Self, Walked), String> {
         let calls = native_calls(calls.iter().map(|c| (&c.0, &c.1[..])))?;
         let images = images_of(named.iter().copied(), &before)?;
-        let walked = walk(chain, &message, &images, aside, &calls, &mut executed(chain))?;
+        let walked = walk_images(chain, &message, images.into(), aside, &calls, &mut executed(chain))?;
         check_conservation_steps(&walked.ports).map_err(conservation_error)?;
         Ok((SolanaProof { message, signatures, before, aside: aside.clone(), runs: BTreeMap::new(), steps: None }, walked))
     }
@@ -1406,7 +1427,7 @@ pub(super) fn rerun(
         }
     }
     let calls = native_calls(st.calls.iter().map(|c| (&c.0, &c.2[..])))?;
-    let w = walk(chain, message, &images, aside, &calls, run)?;
+    let w = walk_images(chain, message, images.into(), aside, &calls, run)?;
     let exits: Vec<(Asset, u64)> = w.exits.iter().map(|e| (NATIVE, e.amount)).collect();
     if (w.fee, &exits) != (st.fee, &st.exits) {
         return Err("the fee or the exits".into());

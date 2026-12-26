@@ -74,7 +74,36 @@ fn keys_of(chain: &Chain, s: &State, acts: &[Action<Proof>], deposits: &[Deposit
 /// The part of `s` that `acts` and `deposits` touch.
 pub fn witness(chain: &Chain, s: &State, acts: &[Action<Proof>], deposits: &[Deposit]) -> State {
     let (keys, txs, vks) = keys_of(chain, s, acts, deposits);
-    State { accounts: s.accounts.witness(&keys), registry: s.registry.prune(&vks), done: s.done.prune(&txs), ..s.clone() }
+    State {
+        accounts: s.accounts.witness(&keys),
+        registry: s.registry.prune(&vks),
+        done: s.done.prune(&txs),
+        vault: s.vault.clone(),
+        fees: s.fees,
+        inbox: s.inbox,
+        bond_pool: s.bond_pool,
+        slot: s.slot,
+    }
+}
+
+#[test]
+fn a_sparse_witness_preserves_the_state_header() {
+    use crate::sbpf_zk_exec::cpi::{Programs, Reserved, RENT};
+    let chain = Chain {
+        id: [4; 50], assets: BTreeMap::new(), bridged: BTreeSet::new(),
+        programs: Programs { deployed: Vec::new(), token: [1; 32], reserved: Reserved::runtime(), rent: RENT },
+        profile: dsig_binfield::BinZkProfile::Everyday80,
+    };
+    let mut state = State { vault: vec![(3, 20)], fees: 11, inbox: 12, slot: 13, bond_pool: 14, ..State::default() };
+    for i in 1..=64 {
+        state.accounts.put([i; 50], Account::Svm { lamports: i as u64, token: None, data: [i; 50] }).unwrap();
+    }
+    state.registry.put(&[1; 50], [3; 32]).unwrap();
+    state.done.put(&[2; 50], [4; 32]).unwrap();
+    let partial = witness(&chain, &state, &[Action::Tick], &[Deposit::value(5, [7; 50])]);
+    assert_eq!(partial.header(), state.header());
+    assert_eq!(partial.accounts.iter().count(), 1);
+    assert_eq!(partial.accounts.get(&[7; 50]), state.accounts.get(&[7; 50]));
 }
 
 #[derive(Clone, Debug)]

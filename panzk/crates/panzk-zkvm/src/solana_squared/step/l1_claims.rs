@@ -294,12 +294,48 @@ pub fn finished(key: &Root, st: &crate::sem_vm::SemVmStatement) -> Vec<u64> {
 /// Run the L1 code on `s`: the digest of the claims it establishes, or the first it does not and why. The signatures are checked. `checks`
 /// are the finished checks of certificates, by floor and circuit.
 pub fn rehearse(world: &World, of: &StepChain, s: &Script, checks: &BTreeMap<(Digest, Digest), Vec<u64>>) -> Result<Root, String> {
-    let mut account = carried_out(world, of, s, checks)?;
-    Ok(l1::split(bytes_mut(&mut account)).ok_or("the account's size")?.0.claims)
+    in_account(world, of, s, |h, m, progs| {
+        for (i, show) in s.shows.iter().enumerate() {
+            let signed: &[Signed] = match show {
+                Show::Call { signed, .. } | Show::Transaction { signed, .. } => signed,
+                Show::Admitted { .. } | Show::Stuck(_) | Show::Notes { .. } | Show::Proved { .. } => &[],
+            };
+            let by = |k: &Address, m: &[u8]| signed.iter().any(|s| s.0 == *k && s.2 == m && super::super::operator::signed_by(k, m, &s.1));
+            let r = match show {
+                Show::Call { op: CLAIMS_LEG, data, .. } => l1::leg(h, data, by),
+                Show::Call { op: CLAIMS_CONSENT, data, .. } => l1::consent(h, data, by),
+                Show::Call { op: CLAIMS_POOL, data, .. } => shielded::pool(h, data),
+                Show::Notes { verifier, begin, leg } => leg.run(h, m, l1::data_at(s.stack, s.heap), begin, verifier, 1_300_000).map(|_| ()),
+                Show::Proved { book, statement, data } => l1::proven_leg(h, data, checks.get(&(wide(&l1::dg(book)), wide(statement))).map_or(&[], |c| c)),
+                Show::Call { data, .. } => l1::floor(h, data),
+                Show::Admitted { floor, circuit, numbers, data } => numbers
+                    .iter()
+                    .try_for_each(|n| l1::number(h, *n))
+                    .and_then(|()| l1::admitted(h, data, checks.get(&(*floor, *circuit)).map_or(&[], |c| c))),
+                Show::Stuck(p) => p.run(h, m, l1::data_at(s.stack, s.heap), progs),
+                Show::Transaction { message, accounts, begin, ordered, .. } => l1::write(h, m, 0, message)
+                    .and_then(|()| l1::write(h, m, l1::data_at(s.stack, s.heap), accounts))
+                    .and_then(|()| l1::begin(h, m, begin, (!ordered).then_some(by)))
+                    .and_then(|()| {
+                        loop {
+                            let mut tx = Tx::of(h, m, |seeds, program| derive_address(&seeds.iter().map(|s| s.to_vec()).collect::<Vec<_>>(), program), on_curve);
+                            let p = tx.wants();
+                            if tx.go(p.map(|i| &progs[i]), 1_300_000)? {
+                                return Ok(());
+                            }
+                        }
+                    }),
+            };
+            r.map_err(|e| format!("claim {i}: {e:?}"))?;
+        }
+        Ok(())
+    })
 }
 
-/// The account of claims when all of `s` is shown.
-fn carried_out(world: &World, of: &StepChain, s: &Script, checks: &BTreeMap<(Digest, Digest), Vec<u64>>) -> Result<Vec<u64>, String> {
+/// Open the same account for a full script or one borrowed recovery candidate.
+fn in_account(
+    world: &World, of: &StepChain, s: &Script, run: impl FnOnce(&mut l1::Head, &mut [u8], &[Prog<'_>]) -> Result<(), String>,
+) -> Result<Root, String> {
     let sealed = of.solana.as_ref().and_then(|c| world.chains.get(c)).map_or(Vec::new(), programs);
     let progs: Vec<Prog<'_>> = sealed.iter().map(|w| Prog::read(w).ok_or("a program L1 does not run")).collect::<Result<_, _>>()?;
     let records = progs
@@ -317,50 +353,21 @@ fn carried_out(world: &World, of: &StepChain, s: &Script, checks: &BTreeMap<(Dig
     let (h, m) = l1::split(bytes_mut(&mut account)).ok_or("the account's size")?;
     let vault: Address = of.id[..32].try_into().expect("32 bytes");
     l1::open(h, m, &[0; 32], &vault, &opening(world, of, s)?, records.len(), |i| records.get(i).copied()).map_err(|e| format!("the opening: {e:?}"))?;
-    for (i, show) in s.shows.iter().enumerate() {
-        let signed: &[Signed] = match show {
-            Show::Call { signed, .. } | Show::Transaction { signed, .. } => signed,
-            Show::Admitted { .. } | Show::Stuck(_) | Show::Notes { .. } | Show::Proved { .. } => &[],
-        };
-        let by = |k: &Address, m: &[u8]| signed.iter().any(|s| s.0 == *k && s.2 == m && super::super::operator::signed_by(k, m, &s.1));
-        let r = match show {
-            Show::Call { op: CLAIMS_LEG, data, .. } => l1::leg(h, data, by),
-            Show::Call { op: CLAIMS_CONSENT, data, .. } => l1::consent(h, data, by),
-            Show::Call { op: CLAIMS_POOL, data, .. } => shielded::pool(h, data),
-            Show::Notes { verifier, begin, leg } => leg.run(h, m, l1::data_at(s.stack, s.heap), begin, verifier, 1_300_000).map(|_| ()),
-            Show::Proved { book, statement, data } => l1::proven_leg(h, data, checks.get(&(wide(&l1::dg(book)), wide(statement))).map_or(&[], |c| c)),
-            Show::Call { data, .. } => l1::floor(h, data),
-            Show::Admitted { floor, circuit, numbers, data } => numbers
-                .iter()
-                .try_for_each(|n| l1::number(h, *n))
-                .and_then(|()| l1::admitted(h, data, checks.get(&(*floor, *circuit)).map_or(&[], |c| c))),
-            Show::Stuck(p) => p.run(h, m, l1::data_at(s.stack, s.heap), &progs),
-            Show::Transaction { message, accounts, begin, ordered, .. } => l1::write(h, m, 0, message)
-                .and_then(|()| l1::write(h, m, l1::data_at(s.stack, s.heap), accounts))
-                .and_then(|()| l1::begin(h, m, begin, (!ordered).then_some(by)))
-                .and_then(|()| {
-                    loop {
-                        let mut tx = Tx::of(h, m, |seeds, program| derive_address(&seeds.iter().map(|s| s.to_vec()).collect::<Vec<_>>(), program), on_curve);
-                        let p = tx.wants();
-                        if tx.go(p.map(|i| &progs[i]), 1_300_000)? {
-                            return Ok(());
-                        }
-                    }
-                }),
-        };
-        r.map_err(|e| format!("claim {i}: {e:?}"))?;
-    }
-    Ok(account)
+    run(h, m, &progs)?;
+    Ok(h.claims)
 }
 
 /// Whether `p` shows the claim `c`, a call that does not run, to the L1 program run here.
 pub fn stuck_holds(world: &World, of: &StepChain, c: &Claim, p: &StuckProof) -> Result<(), String> {
-    let s = alone(p);
-    if Ok(rehearse(world, of, &s, &BTreeMap::new())?) == digest(of, std::slice::from_ref(c)) { Ok(()) } else { Err("another call's".into()) }
+    if Ok(rehearse_stuck(world, of, p)?) == digest(of, std::slice::from_ref(c)) { Ok(()) } else { Err("another call's".into()) }
 }
 
-fn alone(p: &StuckProof) -> Script {
-    Script { shows: vec![Show::Stuck(p.clone())], stack: l1::STACK, heap: l1::HEAP, space: l1::space(l1::STACK, l1::HEAP, p.accounts.len(), p.input).next_multiple_of(8) }
+fn rehearse_stuck(world: &World, of: &StepChain, p: &StuckProof) -> Result<Root, String> {
+    let space = l1::space(l1::STACK, l1::HEAP, p.accounts.len(), p.input).next_multiple_of(8);
+    let s = Script { shows: Vec::new(), stack: l1::STACK, heap: l1::HEAP, space };
+    in_account(world, of, &s, |h, m, progs| {
+        p.run(h, m, l1::data_at(s.stack, s.heap), progs).map_err(|e| format!("claim 0: {e:?}"))
+    })
 }
 
 /// Show that a call does not run in the state `ledger`, or that it does: `None`. `before` are the Solana accounts there that its message names.
@@ -369,7 +376,7 @@ pub fn stuck(
 ) -> Option<StuckProof> {
     let chain = of.solana.as_ref().and_then(|c| world.chains.get(c));
     let ways = |room| super::stuck::ways(chain, ledger, to, lamports, message, before, marks, room);
-    let run = |p: &StuckProof| rehearse(world, of, &alone(p), &BTreeMap::new());
+    let run = |p: &StuckProof| rehearse_stuck(world, of, p);
     if let Some(p) = ways(None).into_iter().find(|p| run(p).is_ok()) {
         return Some(p);
     }
@@ -446,6 +453,29 @@ mod tests {
     use crate::sbpf_zk_exec::cpi::{Program, Programs, Reserved, SYSTEM_PROGRAM, execute};
     use crate::sbpf_zk_exec::{self, SbpfVersion, sbpf_raw as op, syscall_number as number};
     use crate::solana_slot::account_proof::AccountInfoSnapshot;
+
+    #[test]
+    fn a_borrowed_stuck_candidate_runs_as_a_one_claim_script() {
+        let world = World::default();
+        let of = StepChain { id: solana_key(&[9; 32]), profile: BinZkProfile::Everyday80, solana: None, floors: None };
+        let ledger = Ledger::genesis(Vec::new(), &[]).unwrap();
+        let to = [7; 4];
+        let mut p = stuck(&world, &of, &ledger, &to, 1, None, &[], &Marks::new()).unwrap();
+        assert_eq!(p, super::super::stuck::no_programs(&ledger, &to, 1, &[0; 4]));
+        let claim = Claim::Stuck { root: ledger.root(), to, what: [0; 4], lamports: 1, kind: dsig_solana_wire::ledger_run::CALL };
+        let expected = digest(&of, &[claim]).unwrap();
+        for valid in [true, false] {
+            if !valid {
+                p.data.clear();
+                p.accounts.resize(1 << 17, 0);
+            }
+            let got = rehearse_stuck(&world, &of, &p);
+            let space = l1::space(l1::STACK, l1::HEAP, p.accounts.len(), p.input).next_multiple_of(8);
+            let s = Script { shows: vec![Show::Stuck(p.clone())], stack: l1::STACK, heap: l1::HEAP, space };
+            assert_eq!(got, if valid { Ok(expected) } else { Err(format!("claim 0: {:?}", l1::Refused::Shape)) });
+            assert_eq!(got, rehearse(&world, &of, &s, &BTreeMap::new()));
+        }
+    }
 
     const RUNNER: Address = [0x51; 32];
     const CELL: Address = [0xD5; 32];
@@ -651,6 +681,54 @@ mod tests {
         let (book, here) = with(&[&zero[..], &(0..4).map(|i| op(0x7a, 1, 0, 48 + 8 * i, 0)).collect::<Vec<_>>()].concat());
         assert!(book.is_some() && book == here);
         assert_eq!(with(&[&zero[..], &[op(0x7a, 1, 0, 48, 1)]].concat()), (None, None));
+    }
+
+    #[test]
+    fn owned_and_borrowed_walks_release_the_same_image() {
+        use super::super::super::evidence::{Aside, release_data};
+        use dsig_solana_wire::crossing::{SEALED, marked};
+        let programs = Programs { deployed: vec![], token: [1; 32], reserved: Reserved::runtime(), rent: crate::sbpf_zk_exec::cpi::RENT };
+        let chain = Chain { id: solana_key(&[9; 32]), assets: BTreeMap::new(), bridged: Default::default(), programs, profile: BinZkProfile::Everyday80 };
+        let payer = [7; 32];
+        let purse = AccountInfoSnapshot { pubkey: payer, lamports: 1_000_000, owner: [0; 32], executable: false, data: vec![] };
+        let data: Vec<u8> = (0..8193).map(|i| (i * 7) as u8).collect();
+        let amount = 100_000_000;
+        let sealed = [&BRIDGE_PROGRAM[..], &RUNNER, &data].concat();
+        let cell = AccountInfoSnapshot { pubkey: CELL, lamports: amount, owner: BRIDGE_PROGRAM, executable: false, data: sealed };
+        let ix = Instruction { program: BRIDGE_PROGRAM, accounts: vec![(CELL, false, true)], data: release_data(amount, &marked(17, &RUNNER, &data)) };
+        let msg = message(&chain, 0, &payer, &[ix]);
+        let aside = Aside::from(Marks::from([(CELL, 17)]));
+        let before = vec![purse, cell];
+        let calls = BTreeMap::new();
+        let w = walk(&chain, &msg, &before, &aside, &calls, &mut |_, _, _| unreachable!()).unwrap();
+        let written = [payer, CELL];
+        let maxima = sizes(&chain, &msg, &written, &before, &aside, &calls).unwrap();
+        assert_eq!(maxima[&CELL], SEALED + data.len());
+        let (proof, owned) = SolanaProof::run(&chain, msg, vec![], &written, before, &aside, &[]).unwrap();
+        assert_eq!(proof.before[1].data.len(), SEALED + data.len());
+        assert_eq!(owned.after, w.after);
+        assert_eq!(owned.most, w.most);
+        assert_eq!(owned.fee, w.fee);
+        assert_eq!(owned.gone, w.gone);
+        assert!(owned.marks.is_empty());
+        assert_eq!(owned.gone, [(17, AccountInfoSnapshot { pubkey: CELL, lamports: amount, owner: RUNNER, executable: false, data })]);
+    }
+
+    #[test]
+    fn consecutive_invocations_read_the_updated_image() {
+        let code = vec![
+            op(0x79, 2, 1, DATA, 0), op(0x07, 2, 0, 0, 1), op(0x7b, 1, 2, DATA, 0),
+            op(0xb7, 0, 0, 0, 0), op(0x95, 0, 0, 0, 0),
+        ];
+        let mut data = vec![0; 8192];
+        data[8191] = 42;
+        let cell = AccountInfoSnapshot { pubkey: CELL, lamports: 100_000_000, owner: RUNNER, executable: false, data: data.clone() };
+        let ix = || Instruction { program: RUNNER, accounts: vec![(CELL, false, true)], data: vec![] };
+        let (book, here, after) = after_both(Program::new(SbpfVersion::V0, code, 0, vec![]), vec![cell], &Marks::new(), &[ix(), ix()]);
+        assert!(book.is_some());
+        assert_eq!(book, here);
+        data[0] = 2;
+        assert_eq!(after.iter().find(|a| a.pubkey == CELL).unwrap().data, data);
     }
 
     /// The counter's program, `crossing-counter-sbf`, as the instances have it.
