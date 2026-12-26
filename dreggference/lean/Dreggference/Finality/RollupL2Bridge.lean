@@ -36,7 +36,7 @@ open Dreggference.Evm.MarketEvidence (storageWord word_unique binds be Apart)
 open Dreggference.Finality.MarketBridge (execRootNat)
 open Solana.MarketAccount (EvmAncestry decodeEvmHeader rlpItems rlpBlob evmTopNumber)
 open PanZk.Zkvm.SolanaSquared.MarketRule (Feed Shown Rule)
-open PanZk.Zkvm.SolanaSquared.Book (Broken)
+open PanZk.Zkvm.SolanaSquared.Book (ZeroBlock)
 
 set_option autoImplicit false
 
@@ -587,27 +587,30 @@ theorem base_and_robinhood_market_evidence {I N : Raw → Prop} {F : Solana.Mark
     {account slot val : Nat} {ap sp : List Raw} (hN : ∀ e ∈ head.raw :: hs, N e) (hap : ∀ e ∈ ap, N e) (hsp : ∀ e ∈ sp, N e)
     (opened : storageWord x.state account slot ap sp = some val) :
     (base.anchor root a = some head →
+      base.follow root a hs = some x ∧
       Solana.MarketAccount.Evidence I N (withBlock F 8453 x) (.evm 8453 account slot) x.height val ∧
       Solana.MarketAccount.AncestryEvidence I N F (fun c => if c = 8453 then some head.hash else none) (.evm 8453 account slot) x.height val) ∧
     (robinhood.anchor root a = some head →
+      robinhood.follow root a hs = some x ∧
       Solana.MarketAccount.Evidence I N (withBlock F 4663 x) (.evm 4663 account slot) x.height val ∧
       Solana.MarketAccount.AncestryEvidence I N F (fun c => if c = 4663 then some head.hash else none) (.evm 4663 account slot) x.height val) :=
-  ⟨fun ha => (rollup_market_evidence (r := base) final ha hd hN hap hsp opened).2,
-    fun ha => (rollup_market_evidence (r := robinhood) final ha hd hN hap hsp opened).2⟩
+  ⟨fun ha => rollup_market_evidence (r := base) final ha hd hN hap hsp opened,
+    fun ha => rollup_market_evidence (r := robinhood) final ha hd hN hap hsp opened⟩
 
 /-- **Two receivers settle a rule on a rollup's block at one number**, whichever proofs each was shown, or a collision is at hand. -/
 theorem rollup_markets_agree {I N : Raw → Prop} {F : Solana.MarketAccount.Followed} (sh : ∀ c, ∀ e ∈ F.solana c, Solana.Root.Shape e.2.delta)
-    {r : Rollup} {root : Nat} {a a' : Anchor} {hs hs' : List Raw} {x y : L2}
+    (nz : ¬ ZeroBlock F.comp F.asked) {r : Rollup} {root : Nat} {a a' : Anchor} {hs hs' : List Raw} {x y : L2}
     (h : r.follow root a hs = some x) (h' : r.follow root a' hs' = some y) (same : x.height = y.height) {l l' : Shown}
     (ok : ∀ e ∈ l, Solana.MarketAccount.Evidence I N (withBlock F r.chain x) e.1.1 e.1.2 e.2)
     (ok' : ∀ e ∈ l', Solana.MarketAccount.Evidence I N (withBlock F r.chain y) e.1.1 e.1.2 e.2)
-    {rule : Rule} {v v' : Nat} (hv : rule.eval l.view = some v) (hv' : rule.eval l'.view = some v') :
+    {rule : Rule} {v v' : Nat} (hv : rule.eval l.view = some v) (hv' : rule.eval l'.view = some v') (fits : v < 2 ^ 256) :
     Clash (followSeen a hs ++ followSeen a' hs') ∨
     (∃ i j, I i ∧ I j ∧ Solana.MarketAccount.Collides i j) ∨
     (∃ c d, N c ∧ N d ∧ c ≠ d ∧ Osaka.keccak c = Osaka.keccak d) ∨
-    Broken F.comp F.asked ∨ v = v' := by
+    PanZk.Zkvm.SolanaSquared.Book.Clash F.comp F.asked ∨
+    v = v' ∧ v < 2 ^ 256 ∧ v' < 2 ^ 256 := by
   rcases rollup_unique h h' same with rfl | c
-  · exact .inr (Solana.MarketAccount.accounts_agree (F := withBlock F r.chain x) sh ok ok' hv hv')
+  · exact .inr (MarketBridge.accounts_agree_word (F := withBlock F r.chain x) sh nz ok ok' hv hv' fits)
   · exact .inl c
 
 /-! ## Fills
