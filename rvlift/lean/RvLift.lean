@@ -37,5 +37,7 @@ import RvLift.Arx.CertifiedKey
 import RvLift.Arx.KeyCertFile
 import RvLift.Cfg.GateSound
 import RvLift.Cfg.RegionSound
+import RvLift.Cfg.FallbackPorts
+import RvLift.Cfg.FallbackSound
 import RvLift.Cfg.Sound
 import RvLift.Cfg.Examples
