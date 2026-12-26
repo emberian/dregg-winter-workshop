@@ -372,7 +372,8 @@ impl Seat {
         Ok(())
     }
 
-    /// Have this member's keys of every slab of tickets that it knows, and say which it has of those that are to be next, until a batch has brought that.
+    /// Have this member's keys of every slab of tickets that it knows and has a part in, and say which it has of those that are to be next, until a batch has brought that. Where the newest slab of
+    /// the epoch was made without it, it begins another.
     fn keep_slabs(&mut self, c: &mut Common) -> Result<Effects, String> {
         if c.tickets.is_none() || c.now_ms < self.slabs_ms + 2 * c.retry_ms() {
             return Ok(vec![]);
@@ -381,7 +382,7 @@ impl Seat {
         self.has_secrets(c)?;
         let (Some(t), Some(keys)) = (&c.tickets, &self.tickets) else { return Ok(vec![]) };
         let (mut out, mut lacks) = (vec![], keys.lacks(t));
-        for (epoch, slab) in c.newest().seats.wanted(&c.env, c.newest().seq) {
+        for (epoch, slab) in c.newest().seats.wanted_of(&c.env, c.newest().seq, self.index) {
             if !keys.has(epoch) || c.newest().seats.has_slab(slab, self.index) {
                 continue;
             }

@@ -1836,6 +1836,22 @@ fn a_later_slab_is_its_committees_by_their_signatures() {
     let e = SingleUseTicketEnvelope::from_bytes(&un(&made["envelope"])).unwrap();
     assert_eq!((e.epoch, e.slab_id, e.ticket_j), (2, 12, 3));
 
+    // A slab that was made without a member that was away: the three others signed their roots, three open, and the envelope is as long. With two members away it is no slab.
+    let mut short = v.clone();
+    short["slab"]["roots"][1] = json!(hex(&[0; 32]));
+    short["by"]["signatures"][1] = json!(hex(&[0; 64]));
+    short["columns"].as_array_mut().unwrap().remove(1);
+    let mut two = short.clone();
+    two["slab"]["roots"][2] = json!(hex(&[0; 32]));
+    two["by"]["signatures"][2] = json!(hex(&[0; 64]));
+    two["columns"].as_array_mut().unwrap().remove(1);
+    assert!(look(&two)["refused"].as_str().is_some_and(|w| w.contains("could read it now")));
+    let r = look(&short);
+    assert_eq!(r["refused"], Value::Null, "{r}");
+    let made = ask1("authorize", json!({ "request": { "submitSealedEnvelope": short }, "pins": pins, "shown": r["shown"], "random": hex(&[3; 32]) })).unwrap();
+    let of_three = SingleUseTicketEnvelope::from_bytes(&un(&made["envelope"])).unwrap();
+    assert!(of_three.ciphertext.len() == e.ciphertext.len() && of_three.ciphertext != e.ciphertext);
+
     let others: Vec<_> = committee(20).iter().map(|k| hex(k.verifying_key().as_bytes())).collect();
     for (at, x) in [
         ("slab/roots/1", json!(hex(&[6; 32]))), ("slab/epoch", json!("1")), ("slab/threshold", json!(2)), ("slab/tickets", json!(4)), ("slab/slab", json!(13)), ("slab/seed", json!(hex(&[4; 32]))),

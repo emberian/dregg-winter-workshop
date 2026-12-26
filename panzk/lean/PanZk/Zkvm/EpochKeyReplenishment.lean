@@ -8,11 +8,12 @@ import PanZk.Zkvm.CommitteeSeats
 A sealed order is under a ticket, and a ticket is used once (`SlotEncryption`, section 3). The tickets come in slabs: a
 slab is each member's keys of so many tickets, made of the secret that the member has for one epoch, and named by the
 root that the member signs (`Registration`). A batch brings the registrations into the state, and a slab that every seat
-of its epoch has registered is whole: the sequencer gives tickets of whole slabs alone. A registration here also has
-a share of the key that orders of the flow curve are encrypted to; the node registers the root of the ticket keys, and
-the flow key stays the manifest's until its members deal another.
+of its epoch has registered is whole: the sequencer gives tickets of it. So it does of a slab that all seats but `f`
+have registered when its time is over (`isMade`), which section 1 counts among the whole ones. A registration here also
+has a share of the key that orders of the flow curve are encrypted to; the node registers the root of the ticket keys,
+and the flow key stays the manifest's until its members deal another.
 
-Three things are stated, for a committee of any numbers.
+Four things are stated, for a committee of any numbers.
 
 1. **There is always a ticket** (`zero_gap_ticket_replenishment`, `a_ticket_is_left`). The members register the first
    slab of an epoch in the last quarter of the epoch before, and another slab when three quarters of the newest are
@@ -29,15 +30,24 @@ Three things are stated, for a committee of any numbers.
    state takes a registration that the holder of the seat in that epoch signed, for the epoch of the batch or the next,
    and one for a seat and slab. `unauthorized_staker_registration_rejected` is a staker without a seat, and what its
    roots would open.
+4. **A slab waits for no seat that is away** (`quorum_slab_activation_survives_f_absent_seats`,
+   `quorum_slab_preserves_s2_honest_log_intersection`). With `f` seats away, the slab is made of the others, and those
+   of them that are up are as many as open an envelope: `n - f`, as under a slab of all seats. So what is opened under
+   it is in the logs of `f + 1` honest seats, one of whom is in every quorum that could seal it again.
+   `tooth_two_who_open_leave_a_quorum_that_knows_nothing` is the lower number, and
+   `tooth_another_quorum_does_not_open_a_quorum_slab` is why a seat that such a slab was made without begins the next
+   one when it is back. Tickets are given of that one from then on; it is whole at that batch and none of its tickets
+   is given, so there is a ticket then too.
 
-Rust: `solana-squared-node`, `tickets` (`SlabKeys`, `Stock`, `Keys::forget`) and `book::Seats` (`wanted`, `take_slabs`).
+Rust: `solana-squared-node`, `tickets` (`SlabKeys`, `Later`, `Stock`, `Keys::forget`) and `book::Seats` (`wanted`,
+`take_slabs`).
 -/
 
 namespace PanZk.Zkvm.EpochKeyReplenishment
 
-open PanZk.Zkvm.FractalSolanaSquared (cnt)
+open PanZk.Zkvm.FractalSolanaSquared (cnt cnt_le cnt_and_or cnt_split exists_of_cnt_pos)
 open PanZk.Zkvm.BlindSequencing (Votes Locked Follows)
-open PanZk.Zkvm.SlotEncryption (TicketId SingleUseReleaseRule excluded_single_use_ticket_stays_sealed)
+open PanZk.Zkvm.SlotEncryption (TicketId SingleUseReleaseRule excluded_single_use_ticket_stays_sealed cnt_mono)
 open PanZk.Zkvm.CommitteeHandover (Shares)
 open PanZk.Zkvm.CommitteeSeats (Holder Rosters)
 
@@ -47,7 +57,8 @@ set_option autoImplicit false
 
 /-- The tickets as the batches have them. A batch's number is its time; `Shares` says which epoch it is of. -/
 structure Stock where
-  /-- `whole e s`: the slabs of the epoch `e` that every seat has registered when batch `s` is made. -/
+  /-- `whole e s`: the slabs of the epoch `e` of which tickets are given when batch `s` is made: those that every
+  seat has registered, and those that were made of all seats but `f` (`isMade`). -/
   whole : Nat → Nat → Nat
   /-- `out e s`: the tickets of the epoch `e` that the sequencer has given by then. It gives them in their order, slab
   after slab, so these are the first `out e s`. -/
@@ -494,9 +505,103 @@ the adversary's: every order under a ticket of that slab would be open to it. -/
       3 ≤ cnt 4 (fun i => decide (i = 3) || [forged 0, forged 1].any fun r => r.seat == i) := by
   decide
 
+/-! ## 4. A slab waits for no seat that is away -/
+
+/-- Whether the state has a registration of the slab `slab` of `epoch` by seat `i`. -/
+def registered (b : Book) (epoch slab i : Nat) : Bool := b.any fun x => x.epoch == epoch && x.slab == slab && x.seat == i
+
+/-- Whether tickets of the slab are given, of `n` seats of which `f` may fail (Rust `book::Seats::take_slabs`): every
+seat has registered it, or all but `f` have and its time is over (`over`): its epoch runs or begins with the next
+batch, some batches after the last of those registrations. The seats that have registered it then are the slab's, and
+as many seats open an envelope under it as under any other: `n - f`. -/
+def isMade (n f : Nat) (b : Book) (epoch slab : Nat) (over : Bool) : Bool :=
+  decide (cnt n (registered b epoch slab) = n) || (over && decide (n - f ≤ cnt n (registered b epoch slab)))
+
+theorem cnt_all : ∀ (n : Nat) (s : Nat → Bool), (∀ i, i < n → s i = true) → cnt n s = n
+  | 0, _, _ => rfl
+  | n + 1, s, all => by
+    simp only [cnt]
+    rw [cnt_all n s fun i hi => all i (Nat.lt_succ_of_lt hi), all n (Nat.lt_succ_self n)]
+    simp
+
+/-- A whole slab is made, whenever. -/
+theorem a_whole_slab_is_made {b : Book} {epoch slab f : Nat} {over : Bool}
+    (whole : isWhole (h := h) b epoch slab = true) : isMade (h epoch).length f b epoch slab over = true := by
+  have all : cnt (h epoch).length (registered b epoch slab) = (h epoch).length :=
+    cnt_all _ _ fun i hi => List.all_eq_true.1 whole i (List.mem_range.2 hi)
+  simp [isMade, all]
+
+/-- **A slab is made without the seats that are away.** `away` are `f` seats at the most, and every other seat has
+registered the slab when its time is over. Then tickets of it are given, and the seats that have keys of it and are up
+are `n - f` at the least: as many as open an envelope, whoever of the `f` comes back or stays away. -/
+theorem quorum_slab_activation_survives_f_absent_seats {n f : Nat} {b : Book} {epoch slab : Nat} (away : Nat → Bool)
+    (few : cnt n away ≤ f) (there : ∀ i, i < n → away i = false → registered b epoch slab i = true) :
+    isMade n f b epoch slab true = true ∧ n - f ≤ cnt n (fun i => registered b epoch slab i && !away i) := by
+  have split : n ≤ cnt n (fun i => true && !away i) + cnt n away := by
+    have := cnt_split n (fun _ => true) away
+    rwa [cnt_all n (fun _ => true) fun _ _ => rfl] at this
+  have up : cnt n (fun i => true && !away i) ≤ cnt n (fun i => registered b epoch slab i && !away i) :=
+    cnt_mono n _ _ fun i hi a => by
+      have off : away i = false := by simpa using a
+      simp [there i hi off, off]
+  have has : cnt n (fun i => registered b epoch slab i && !away i) ≤ cnt n (registered b epoch slab) :=
+    cnt_mono n _ _ fun i _ a => by
+      simp only [Bool.and_eq_true] at a
+      exact a.1
+  have enough : n - f ≤ cnt n (registered b epoch slab) := by omega
+  exact ⟨by simp [isMade, enough], by omega⟩
+
+/-- **What is opened under a slab of a quorum is in a later quorum's logs.** `n` seats of which `f` are corrupt at the
+most, `3 f + 1 ≤ n`. An envelope under the slab is opened with the keys of `n - f` seats, each of which has a
+registration in the slab and writes the ticket into its log before it gives its key (`gave`). Then `f + 1` honest
+seats have it in their logs, and of any `n - f` seats, which is what seals a batch's inputs, one is honest and has:
+it signs no inputs with that envelope again. So a slab that is made of fewer seats than all keeps what a slab of all
+seats keeps (`SlotEncryption`, section 3), because as many open an envelope. -/
+theorem quorum_slab_preserves_s2_honest_log_intersection {n f : Nat} (size : 3 * f + 1 ≤ n) {b : Book}
+    {epoch slab : Nat} (corrupt gave quorum : Nat → Bool) (few : cnt n corrupt ≤ f)
+    (of_slab : ∀ i, i < n → gave i = true → registered b epoch slab i = true)
+    (opened : n - f ≤ cnt n gave) (seals : n - f ≤ cnt n quorum) :
+    f + 1 ≤ cnt n (fun i => gave i && !corrupt i) ∧
+      ∃ i, i < n ∧ quorum i = true ∧ corrupt i = false ∧ gave i = true ∧ registered b epoch slab i = true := by
+  have honest : f + 1 ≤ cnt n (fun i => gave i && !corrupt i) := by
+    have := cnt_split n gave corrupt
+    omega
+  have both : cnt n (fun i => quorum i && (gave i && !corrupt i)) + cnt n (fun i => quorum i || (gave i && !corrupt i))
+      = cnt n quorum + cnt n (fun i => gave i && !corrupt i) := cnt_and_or n quorum fun i => gave i && !corrupt i
+  have most : cnt n (fun i => quorum i || (gave i && !corrupt i)) ≤ n := cnt_le n _
+  have meet : 0 < cnt n (fun i => quorum i && (gave i && !corrupt i)) := by omega
+  obtain ⟨i, hi, at_⟩ := exists_of_cnt_pos n _ meet
+  simp only [Bool.and_eq_true, Bool.not_eq_true'] at at_
+  exact ⟨honest, i, hi, at_.1, at_.2.2, at_.2.1, of_slab i hi at_.2.1⟩
+
+/-- **Fewer who open leave a quorum that knows nothing.** Four seats, of which seat 0 is corrupt. Were an envelope
+opened by two, the seats 0 and 1 would open it, and the seats 0, 2 and 3 are a quorum in which no honest seat has it
+in its log: they seal it again, beside an order of the corrupt seat's. So three open, also under a slab of three. -/
+#tooth tooth_two_who_open_leave_a_quorum_that_knows_nothing :
+    let corrupt : Nat → Bool := fun i => decide (i = 0)
+    let gave : Nat → Bool := fun i => decide (i ≤ 1)
+    let quorum : Nat → Bool := fun i => decide (i ≠ 1)
+    cnt 4 corrupt = 1 ∧ cnt 4 gave = 2 ∧ cnt 4 quorum = 3 ∧ cnt 4 (fun i => quorum i && (gave i && !corrupt i)) = 0 := by
+  decide
+
+/-- **Another quorum does not open a slab of a quorum.** Four seats, three open. Seat 0 was away, so the slab 5 is of
+the seats 1, 2 and 3, once its time is over and not before. Seat 0 is back and seat 1 is away: the seats 0, 2 and 3
+are a quorum, and two of them have keys of the slab. Of the slab 6, which seat 0 began and all four registered, three
+of them have. -/
+#tooth tooth_another_quorum_does_not_open_a_quorum_slab :
+    let first : Book := [⟨2, 5, 1, 7, 7⟩, ⟨2, 5, 2, 7, 7⟩, ⟨2, 5, 3, 7, 7⟩]
+    let next : Book := [⟨2, 6, 0, 7, 7⟩, ⟨2, 6, 1, 7, 7⟩, ⟨2, 6, 2, 7, 7⟩, ⟨2, 6, 3, 7, 7⟩]
+    let up : Nat → Bool := fun i => decide (i ≠ 1)
+    isMade 4 1 first 2 5 true = true ∧ isMade 4 1 first 2 5 false = false ∧ cnt 4 up = 3 ∧
+      cnt 4 (fun i => registered first 2 5 i && up i) = 2 ∧ isMade 4 1 next 2 6 false = true ∧
+      cnt 4 (fun i => registered next 2 6 i && up i) = 3 := by
+  decide
+
 #assert_std_axioms Keeps.whole_mono Keeps.out_le Keeps.begins zero_gap_ticket_replenishment a_ticket_is_left
   toyShares_start toy_keeps toy_has_a_ticket erased_keys_stay_unknown old_epoch_puncture_erasure
   tooth_a_kept_secret_opens_an_old_envelope of_takes a_registration_needs_its_seats_key registered_by_its_seat
-  one_root_a_seat a_whole_slab_is_its_members unauthorized_staker_registration_rejected
+  one_root_a_seat a_whole_slab_is_its_members unauthorized_staker_registration_rejected cnt_all a_whole_slab_is_made
+  quorum_slab_activation_survives_f_absent_seats quorum_slab_preserves_s2_honest_log_intersection
+  tooth_two_who_open_leave_a_quorum_that_knows_nothing tooth_another_quorum_does_not_open_a_quorum_slab
 
 end PanZk.Zkvm.EpochKeyReplenishment

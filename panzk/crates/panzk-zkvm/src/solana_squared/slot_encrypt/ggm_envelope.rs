@@ -514,6 +514,10 @@ impl TicketSlabTree {
     }
 }
 
+/// The root of a seat that a slab is made without: it has no keys of the slab's tickets, an envelope has no share for it, and nothing that it gives opens one. A slab has
+/// as many seats with keys as open an envelope, at the least.
+pub const NO_TICKET_KEYS: Hash = [0; 32];
+
 /// Whom the envelopes of a slab are sealed to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TicketSlab {
@@ -524,11 +528,21 @@ pub struct TicketSlab {
     pub tickets: u32,
     /// Seats that open an envelope.
     pub threshold: u32,
-    /// [`TicketSlabTree::root`] by seat.
+    /// [`TicketSlabTree::root`] by seat, and [`NO_TICKET_KEYS`] for a seat that the slab is made without.
     pub roots: Vec<Hash>,
 }
 
 impl TicketSlab {
+    /// The seats that have keys of it, in their order.
+    pub fn seats(&self) -> impl Iterator<Item = usize> + '_ {
+        self.roots.iter().enumerate().filter(|r| *r.1 != NO_TICKET_KEYS).map(|r| r.0)
+    }
+
+    /// Whether it is made without some seat.
+    pub fn is_partial(&self) -> bool {
+        self.roots.contains(&NO_TICKET_KEYS)
+    }
+
     /// What a wallet pins of it: whoever names other seats, other keys, or fewer seats that open an envelope, has another digest.
     pub fn digest(&self) -> Hash {
         read(&mut xof(&[
@@ -582,7 +596,8 @@ pub fn verify_single_use_column(
     Ok(u)
 }
 
-/// Verify all `N` columns of `(epoch, slab_id, ticket_j)` against the committee's `slab_roots`.
+/// Verify the columns of `(epoch, slab_id, ticket_j)` against the committee's `slab_roots`: one of every seat that has keys of the slab, and none of a seat that has not
+/// ([`NO_TICKET_KEYS`]), whose key here is the empty vector.
 pub fn verify_all_ticket_columns(
     setup: &Setup,
     epoch: u64,
@@ -592,12 +607,13 @@ pub fn verify_all_ticket_columns(
     slab_roots: &[Hash],
     columns: &[SingleUseTicketColumn],
 ) -> Result<Vec<Vector>, GgmEnvelopeError> {
-    if slab_roots.len() != setup.n || columns.len() != setup.n {
+    let held = slab_roots.iter().filter(|r| **r != NO_TICKET_KEYS).count();
+    if slab_roots.len() != setup.n || columns.len() != held {
         return Err(GgmEnvelopeError::Parameters);
     }
     let mut out: Vec<Option<Vector>> = vec![None; setup.n];
     for col in columns {
-        if col.member >= setup.n {
+        if col.member >= setup.n || slab_roots[col.member] == NO_TICKET_KEYS {
             return Err(GgmEnvelopeError::InvalidColumn(col.member));
         }
         if out[col.member].is_some() {
@@ -615,8 +631,17 @@ pub fn verify_all_ticket_columns(
     }
     out.into_iter()
         .enumerate()
-        .map(|(i, v)| v.ok_or(GgmEnvelopeError::MissingMember(i)))
+        .map(|(i, v)| match v {
+            None if slab_roots[i] == NO_TICKET_KEYS => Ok(Vector::new()),
+            v => v.ok_or(GgmEnvelopeError::MissingMember(i)),
+        })
         .collect()
+}
+
+/// Whether an envelope that `t` seats open can be sealed to `u_keys`: one key a seat, the empty vector for a seat without keys, and `t` seats with keys at the least.
+fn seals_to(setup: &Setup, t: usize, u_keys: &[Vector]) -> bool {
+    let held = u_keys.iter().filter(|u| !u.is_empty()).count();
+    (4..=5).contains(&setup.k) && setup.n >= 4 && t >= 2 && t <= held && u_keys.len() == setup.n && u_keys.iter().all(|u| u.is_empty() || u.len() == setup.k)
 }
 
 // ============================================================================
@@ -687,6 +712,13 @@ fn ggm_ticket_domain(
     parts_acc.push(profile as u8);
     for u in u_keys {
         parts_acc.extend_from_slice(&pack(u.iter().flatten().copied(), setup.bits));
+    }
+    // Which seats have no key. Where all have one, nothing is added, and the domain is what it was before a slab could be made without a seat.
+    if u_keys.iter().any(|u| u.is_empty()) {
+        parts_acc.extend_from_slice(b"ssq/ggm-ticket/without/v1");
+        for (i, _) in u_keys.iter().enumerate().filter(|u| u.1.is_empty()) {
+            parts_acc.extend_from_slice(&(i as u32).to_le_bytes());
+        }
     }
     read(&mut xof(&[b"ssq/ggm-ticket/domain/v1", &parts_acc]))
 }
@@ -772,6 +804,11 @@ fn build_ggm_header(
     raw.reserve(setup.n * profile.wrap_bytes());
 
     for (i, share) in shares.chunks_exact(width).enumerate() {
+        // A seat without keys has no share: its place in the header is empty, and the polynomial's value there is thrown away.
+        if u_keys[i].is_empty() {
+            raw.resize(raw.len() + profile.wrap_bytes(), 0);
+            continue;
+        }
         let dot = adaptive::inner_stride4(&u_keys[i], &r);
         let mut noise64 = [0i32; adaptive::COMPACT_COORDS];
         sample_normals(&mut rng, flood, &mut noise64);
@@ -923,7 +960,8 @@ pub fn canonical_ggm_tape(
 }
 
 /// Seal `plaintext` (typically [`SealedPayload::to_bytes`]) to single-use ticket `(slab_id, ticket_j)`
-/// for ANY committee size `N >= 4` and threshold `2 <= t <= N` (`Setup` rank 4 or 5).
+/// for ANY committee size `N >= 4` and threshold `2 <= t <= N` (`Setup` rank 4 or 5). A seat whose key is the empty vector has none
+/// ([`NO_TICKET_KEYS`]): the envelope has no share for it, and `t` is at most the number of the others.
 pub fn seal_single_use_ticket(
     setup: &Setup,
     epoch: u64,
@@ -935,7 +973,7 @@ pub fn seal_single_use_ticket(
     plaintext: &[u8],
     raw_seed: &[u8; GGM_TAPE_BYTES],
 ) -> Result<(SingleUseTicketEnvelope, [u8; GGM_TAPE_BYTES]), GgmEnvelopeError> {
-    if !(4..=5).contains(&setup.k) || setup.n < 4 || t < 2 || t > setup.n || u_keys.len() != setup.n {
+    if !seals_to(setup, t, u_keys) {
         return Err(GgmEnvelopeError::Parameters);
     }
     if let Some(tok) = &blind_token {
@@ -984,7 +1022,7 @@ pub fn reopen_single_use_ticket(
     env: &SingleUseTicketEnvelope,
     tape: &[u8; GGM_TAPE_BYTES],
 ) -> Result<Vec<u8>, GgmEnvelopeError> {
-    if !(4..=5).contains(&setup.k) || setup.n < 4 || t < 2 || t > setup.n || u_keys.len() != setup.n {
+    if !seals_to(setup, t, u_keys) {
         return Err(GgmEnvelopeError::Parameters);
     }
     let profile = GgmWrapProfile::for_threshold(t);
@@ -1027,7 +1065,7 @@ pub fn open_single_use_ticket(
     env: &SingleUseTicketEnvelope,
     releases: &[Release],
 ) -> Result<([u8; GGM_TAPE_BYTES], Vec<u8>), GgmEnvelopeError> {
-    if !(4..=5).contains(&setup.k) || setup.n < 4 || t < 2 || t > setup.n || u_keys.len() != setup.n {
+    if !seals_to(setup, t, u_keys) {
         return Err(GgmEnvelopeError::Parameters);
     }
     let profile = GgmWrapProfile::for_threshold(t);
@@ -1039,7 +1077,7 @@ pub fn open_single_use_ticket(
     let mut seen = vec![false; setup.n];
     let mut keys = Vec::with_capacity(t);
     for rel in releases {
-        if rel.member >= setup.n {
+        if rel.member >= setup.n || u_keys[rel.member].is_empty() {
             return Err(GgmEnvelopeError::InvalidRelease(rel.member));
         }
         if seen[rel.member] {
@@ -1981,6 +2019,56 @@ mod tests {
             master.build_slab_root(&setup, 3, 4),
             Err(GgmEnvelopeError::TicketAlreadyPunctured { slab_id: 3, ticket_j: 2 })
         );
+    }
+
+    /// A slab that is made without some seats. An envelope under it is as long as one for all seats, has no share for those without keys, and is opened by as many of the others as open any
+    /// envelope, and by no fewer, whatever a seat without keys gives. Its domain says which seats those are.
+    #[test]
+    fn a_slab_without_some_seats_is_opened_by_as_many_of_the_others() {
+        for (n, t, without) in [(4usize, 3usize, vec![0usize]), (4, 3, vec![2]), (7, 5, vec![1, 6]), (27, 19, vec![0, 3, 9, 26])] {
+            let setup = Setup::new_single_use([0x51; 32], n).unwrap();
+            let (epoch, slab, tickets, j) = (7u64, 3u32, 8u32, 2u32);
+            let mut masters: Vec<_> = (0..n).map(|i| GgmTicketMaster::from_seed(i, epoch, [i as u8 + 1; 32])).collect();
+            let trees: Vec<_> = masters.iter().map(|m| m.build_slab_tree(&setup, slab, tickets).unwrap()).collect();
+            let all: Vec<Hash> = trees.iter().map(TicketSlabTree::root).collect();
+            let roots: Vec<Hash> = (0..n).map(|i| if without.contains(&i) { NO_TICKET_KEYS } else { all[i] }).collect();
+            let of = TicketSlab { seed: [0x51; 32], epoch, slab_id: slab, tickets, threshold: t as u32, roots: roots.clone() };
+            assert!(of.is_partial() && of.seats().count() == n - without.len() && of.seats().all(|i| !without.contains(&i)));
+            let columns = |with: &[usize]| trees.iter().filter(|tr| with.contains(&tr.member())).map(|tr| tr.open_column(j).unwrap()).collect::<Vec<_>>();
+            let held: Vec<usize> = of.seats().collect();
+
+            // One column of every seat with keys, and none of a seat without.
+            let u = verify_all_ticket_columns(&setup, epoch, slab, j, tickets, &roots, &columns(&held)).unwrap();
+            assert!((0..n).all(|i| u[i].is_empty() == without.contains(&i)));
+            let everybody: Vec<usize> = (0..n).collect();
+            assert_eq!(verify_all_ticket_columns(&setup, epoch, slab, j, tickets, &roots, &columns(&everybody)), Err(GgmEnvelopeError::Parameters));
+            let mut swapped = held.clone();
+            swapped[0] = without[0];
+            assert_eq!(verify_all_ticket_columns(&setup, epoch, slab, j, tickets, &roots, &columns(&swapped)), Err(GgmEnvelopeError::InvalidColumn(without[0])));
+            assert!(verify_all_ticket_columns(&setup, epoch, slab, j, tickets, &roots, &columns(&held[1..])).is_err());
+
+            let (envelope, tape) = seal_single_use_ticket(&setup, epoch, slab, j, t, &u, None, b"a quorum's slab", &[0x33; 32]).unwrap();
+            assert_eq!(envelope.ciphertext.len(), SingleUseTicketEnvelope::header_bytes_for(n, t) + b"a quorum's slab".len() + GGM_AEAD_TAG_BYTES);
+            assert_eq!(reopen_single_use_ticket(&setup, t, &u, &envelope, &tape).unwrap(), b"a quorum's slab");
+            // More seats than have keys open nothing: such an envelope is not made.
+            assert_eq!(seal_single_use_ticket(&setup, epoch, slab, j, held.len() + 1, &u, None, b"", &[0x33; 32]).map(|_| ()), Err(GgmEnvelopeError::Parameters));
+
+            let mut give = |i: usize| masters[i].release_and_puncture(&setup, slab, j).unwrap().into_release();
+            let given: Vec<Release> = held.iter().map(|i| give(*i)).collect();
+            let stray: Vec<Release> = without.iter().map(|i| give(*i)).collect();
+            assert_eq!(open_single_use_ticket(&setup, t, &u, &envelope, &given[..t]).unwrap().1, b"a quorum's slab");
+            assert_eq!(open_single_use_ticket(&setup, t, &u, &envelope, &given[held.len() - t..]).unwrap().1, b"a quorum's slab");
+            assert_eq!(open_single_use_ticket(&setup, t, &u, &envelope, &given[..t - 1]).map(|_| ()), Err(GgmEnvelopeError::TooFewReleases { got: t - 1, need: t }));
+            // What a seat without keys gives is none of the slab's, also beside fewer of the others than open it.
+            let with_stray: Vec<Release> = given[..t - 1].iter().chain(&stray[..1]).cloned().collect();
+            assert_eq!(open_single_use_ticket(&setup, t, &u, &envelope, &with_stray).map(|_| ()), Err(GgmEnvelopeError::InvalidRelease(without[0])));
+
+            // The same keys with another seat left out, or with none, are another domain: nothing sealed for one is read for the other.
+            let full = verify_all_ticket_columns(&setup, epoch, slab, j, tickets, &all, &columns(&everybody)).unwrap();
+            assert!(open_single_use_ticket(&setup, t, &full, &envelope, &given[..t]).is_err());
+            let (whole, _) = seal_single_use_ticket(&setup, epoch, slab, j, t, &full, None, b"a quorum's slab", &[0x33; 32]).unwrap();
+            assert_ne!(whole.ciphertext, envelope.ciphertext);
+        }
     }
 
     #[test]

@@ -1599,8 +1599,7 @@ impl Sequencer {
             out.push(NodeEffect::ProveSlot(Box::new(making.clone())));
             Ok::<_, String>((win, making, None))
         });
-        let width = c.tickets.as_ref().map_or(0, |t| t.slab.roots.len());
-        let required = RequiredColumns::new(of.envelopes.iter().map(ticket_of), |at| self.columns.get(at).is_some_and(|k| k.len() == width));
+        let required = RequiredColumns::new(of.envelopes.iter().map(ticket_of), |at| self.has_keys_of(c, *at));
         let s = Sealing { public, of, required, inputs_hex: Arc::new(hex::encode(inputs)), won: won.transpose()?, votes: SealVotes::default(), told: BTreeSet::new(), seal: None, shares: BTreeMap::new(), proofs: BTreeMap::new(), given: BTreeMap::new(), since_ms: c.now_ms, sent_ms: c.now_ms, sent: 0, sealed_ms: 0 };
         out.extend(s.asks().map(|m| to_all(BroadcastTarget::AllCommittee, m)));
         self.sealing = Some(s);
@@ -1982,7 +1981,7 @@ impl Sequencer {
     fn opens_envelopes(&self, c: &Common, s: &Sealing) -> Option<Vec<(String, String)>> {
         let t = c.tickets.as_ref().filter(|_| !s.of.envelopes.is_empty() && s.required.missing.is_empty())?;
         let one = |(i, e): (usize, &SingleUseTicketEnvelope)| {
-            let columns = self.columns.get(&ticket_of(e)).filter(|k| k.len() == t.slab.roots.len())?;
+            let columns = self.columns.get(&ticket_of(e)).filter(|k| k.len() == t.width(e.slab_id))?;
             let by = tickets::Opening { columns: columns.values().cloned().collect(), releases: s.given.values().map(|r| r[i].clone()).collect() };
             let holds = t.open(e, &by).ok()?;
             Some((hex::encode(holds.unwrap_or_default()), hex::encode(by.to_bytes())))
@@ -2033,7 +2032,7 @@ impl Sequencer {
             // The log has them as given before anybody gets one.
             if let Some(run) = self.stock.wants(t, epoch)? {
                 // Before a quorum has signed the state that has the slab, the members may not know it, and would seal nothing under it.
-                if !c.newest().seats.is_whole(&c.env, run.0) {
+                if !c.newest().seats.is_made(run.0) {
                     return Err("the members have just registered their keys of the next tickets: try again".into());
                 }
                 wal.append(&WalRecord::GgmTicketsUsed { runs: vec![run] }).map_err(|e| e.to_string())?;
@@ -2057,19 +2056,26 @@ impl Sequencer {
         c.tickets.as_ref().map_or(vec![], |t| self.stock.ahead(t, c.env.shares.epoch_of(self.head.seq), AHEAD))
     }
 
-    /// Whether the epoch has few tickets left, or none, and a batch would bring more: a member's keys of the next slab, or the word that those are to be made.
+    /// Whether a batch would bring the epoch more tickets: a member's keys of its next slab, a batch more for a slab that a quorum has registered and that is made without the others some
+    /// batches later, or, where few are left, the word that the next are to be made. A slab that a member begins because the newest was made without it is no less urgent than one that follows
+    /// a slab that is used up: every member of the newest may be needed to open an envelope, and one of them may be away.
     fn restocks(&self, c: &Common) -> bool {
         let (Some(t), epoch) = (&c.tickets, c.env.shares.epoch_of(self.head.seq)) else { return false };
         let is_due = |n| tickets::is_due(n, t.slab.tickets);
-        self.stock.is_low(t, epoch)
-            && (c.slabs_for(&self.head).any(|k| k.epoch == epoch) || self.stock.given(t, epoch).is_some_and(|g| is_due(g.1) && !is_due(self.head.seats.given_of(g.0))))
+        c.slabs_for(&self.head).any(|k| k.epoch == epoch) || self.head.seats.waits(&c.env, epoch)
+            || (self.stock.is_low(t, epoch) && self.stock.given(t, epoch).is_some_and(|g| is_due(g.1) && !is_due(self.head.seats.given_of(g.0))))
+    }
+
+    /// Whether a key of `at` is here of every member that has one.
+    fn has_keys_of(&self, c: &Common, at: Ticket) -> bool {
+        c.tickets.as_ref().is_some_and(|t| self.columns.get(&at).is_some_and(|k| k.len() == t.width(at.0)))
     }
 
     /// Ask the members for their keys of `at` that are not here.
     fn ask_columns(&self, c: &Common, at: Ticket) -> Effects {
-        let have = self.columns.get(&at);
-        let n = c.tickets.as_ref().map_or(0, |t| t.slab.roots.len());
-        (0..n).filter(|m| have.is_none_or(|h| !h.contains_key(m))).map(|m| send(PeerId::Committee(m as u32), WireMsg::FetchTicketColumn { slab: at.0, ticket: at.1 })).collect()
+        let (have, t) = (self.columns.get(&at), c.tickets.as_ref());
+        let seats = t.into_iter().flat_map(|t| t.seats(at.0));
+        seats.filter(|m| have.is_none_or(|h| !h.contains_key(m))).map(|m| send(PeerId::Committee(m as u32), WireMsg::FetchTicketColumn { slab: at.0, ticket: at.1 })).collect()
     }
 
     /// The same for an envelope that is to be opened. Another producer may have given its ticket, and have what a member that is away cannot send.
@@ -2086,7 +2092,7 @@ impl Sequencer {
     fn lacks_keys(&mut self, c: &Common, a: &MempoolAction) -> Option<Result<Effects, String>> {
         let (t, e) = c.tickets.as_ref().zip(envelope_of(a))?;
         let of = ticket_of(&e);
-        if !t.names(&e, c.env.shares.epoch_of(self.head.seq)) || self.opened_tickets.contains(&of) || self.columns.get(&of).is_some_and(|k| k.len() == t.slab.roots.len()) {
+        if !t.names(&e, c.env.shares.epoch_of(self.head.seq)) || self.opened_tickets.contains(&of) || self.has_keys_of(c, of) {
             self.lacks.remove(&of);
             return None;
         }
@@ -2122,20 +2128,20 @@ impl Sequencer {
         let columns = self.columns.entry(at).or_default();
         columns.insert(k.member, k);
         if let Some(s) = &mut self.sealing {
-            s.required.update(at, columns.len() == t.slab.roots.len());
+            s.required.update(at, columns.len() == t.width(at.0));
         }
         let mut out = self.answer_tickets(c, at);
         out.extend(self.seal_try(c, wal)?);
         Ok(out)
     }
 
-    /// Tell whoever asked for `at`, when every member's key of it is here.
+    /// Tell whoever asked for `at`, when the key of it of every member that has one is here.
     fn answer_tickets(&mut self, c: &Common, at: Ticket) -> Effects {
         let Some(t) = &c.tickets else { return vec![] };
         let mut out = vec![];
         // Until L1 has the entry of a slab's committee nobody could see whose the slab is, and no batch of that epoch is made.
         let Some(epoch) = t.slab_of(at.0).map(|s| s.epoch).filter(|e| c.leads_to(*e)) else { return vec![] };
-        if let Some(all) = self.columns.get(&at).filter(|k| k.len() == t.slab.roots.len()) {
+        if let Some(all) = self.columns.get(&at).filter(|k| k.len() == t.width(at.0)) {
             if !self.ticket_asks.iter().any(|a| a.1 == at) {
                 return out;
             }
@@ -2182,7 +2188,7 @@ impl Sequencer {
     }
 
     /// Whether this would be the last batch of its epoch, and members whose keys of the next one are not here may still send them. For a quorum it waits, for nobody could go on; for the others for a
-    /// while: who is not among them has no part in the next epoch's tickets.
+    /// while: who is not among them has no part in the next epoch's first tickets, which are made of the others ([`crate::book::Seats::take_slabs`]).
     fn lacks_heirs(&mut self, c: &Common) -> bool {
         let next = c.com.roster.epoch + 1;
         if c.terms.is_none() || self.head.seq + 1 != c.env.shares.start(next) {
@@ -2191,7 +2197,7 @@ impl Sequencer {
         }
         let since = *self.heirs_ms.get_or_insert(c.now_ms);
         let there = (0..c.roster.len() as u32).filter(|i| self.head.seats.has(next, *i) || c.told.contains_key(&(next, *i))).count();
-        // The first tickets of that epoch are theirs too, and there are none without each of them.
+        // The first tickets of that epoch are theirs too, and whoever is not here by then has no keys of them.
         let slabs = c.tickets.is_none() || (0..c.roster.len() as u32).all(|i| self.head.seats.has_slab_of(next, i) || c.told_slabs.values().any(|k| (k.epoch, k.member) == (next, i)));
         there < c.com.roster.quorum as usize || ((there < c.roster.len() || !slabs) && c.now_ms < since + HEIRS_ROUNDS * c.round_ms)
     }

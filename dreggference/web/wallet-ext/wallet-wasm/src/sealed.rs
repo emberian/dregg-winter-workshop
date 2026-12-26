@@ -19,7 +19,7 @@ use crate::engine::sealed_order::{Lane, Payload, SealedOrder, slot_ticket};
 use crate::engine::slot_encrypt::dirfree::SilentColumn;
 use crate::engine::slot_encrypt::seal::{Place, Sealers, seal};
 use crate::engine::slot_encrypt::{
-    CombinatorialLeg, EPOCH_SLOTS, PreFetchedTicket, SealedPayload, Setup, SingleUseTicketColumn, TicketSlab, seal_single_use_ticket, verify_all_ticket_columns,
+    CombinatorialLeg, EPOCH_SLOTS, NO_TICKET_KEYS, PreFetchedTicket, SealedPayload, Setup, SingleUseTicketColumn, TicketSlab, seal_single_use_ticket, verify_all_ticket_columns,
 };
 use crate::engine::step;
 use crate::engine::{Digest, NATIVE, solana_key};
@@ -371,7 +371,8 @@ impl Slab {
 }
 
 impl By {
-    /// Whether `slab` is one that the network gives after the first, and every member of its epoch's committee signed its root.
+    /// Whether `slab` is one that the network gives after the first: every seat of its epoch's committee that has a root in it signed that root, and those are as many as open an envelope at
+    /// the least. A seat that the slab was made without has no root ([`NO_TICKET_KEYS`]) and no share of what is sealed.
     fn shows(&self, slab: &TicketSlab, anchor: &[u8; ANCHOR_BYTES]) -> bool {
         let Ok(roster) = leads_to(anchor, &self.handoffs.0) else { return false };
         let (first, members) = (self.first.of(), self.members.iter().map(|m| m.0).collect::<Vec<_>>());
@@ -380,7 +381,8 @@ impl By {
             && (slab.seed, slab.tickets, slab.epoch, slab.threshold) == (first.seed, first.tickets, roster.epoch, opens)
             && [slab.roots.len(), members.len(), self.signatures.len()] == [n; 3]
             && members_root(&HostKeccak256, members.as_flattened()) == roster.members_root
-            && (0..).zip(&members).zip(&slab.roots).zip(&self.signatures).all(|(((i, m), root), s)| signed_by(m, &slab_word(&roster, slab.slab_id, i, slab.tickets, root), &s.0))
+            && slab.seats().count() >= opens as usize
+            && (0..).zip(&members).zip(&slab.roots).zip(&self.signatures).all(|(((i, m), root), s)| *root == NO_TICKET_KEYS || signed_by(m, &slab_word(&roster, slab.slab_id, i, slab.tickets, root), &s.0))
     }
 }
 
@@ -414,7 +416,7 @@ impl Envelope {
         self.token()?;
         let (title, mut effects) = self.holds.effects(me)?;
         effects.extend([
-            info("Sealed to", format!("{} seats, of which {} together open it. They give out their keys for its ticket once its place in the ledger is fixed", slab.roots.len(), slab.threshold)),
+            info("Sealed to", format!("{} seats, of which {} together open it. They give out their keys for its ticket once its place in the ledger is fixed", slab.seats().count(), slab.threshold)),
             danger("Then everybody reads it", "an envelope hides what it holds until nothing can come before it, and no longer"),
             info("Fee", "none"),
         ]);

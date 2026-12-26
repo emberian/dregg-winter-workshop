@@ -871,16 +871,31 @@ pub struct Seats {
     keys: BTreeMap<(u64, u32), (Vec<u8>, bool)>,
     /// Who has the seats from an epoch on, for each epoch in which some went to others (Lean `CommitteeSeats.Rosters`). Before the first of them they are the manifest's members'.
     held: BTreeMap<u64, Vec<Holder>>,
-    /// The slabs of tickets after the manifest's, as the members register them (Lean `EpochKeyReplenishment.Book`): by slab, its epoch and each member's word of its keys ([`SlabKeys`]) by its place.
-    slabs: BTreeMap<u32, (u64, BTreeMap<u32, Vec<u8>>)>,
+    /// The slabs of tickets after the manifest's, as the members register them (Lean `EpochKeyReplenishment.Book`), by slab.
+    slabs: BTreeMap<u32, Slab>,
     /// How many slabs there have been, the manifest's among them: the number of the next. Zero while no batch has brought one.
     made: u32,
     /// The slabs that makers of batches said they give tickets of, each with how far they had come when they last said so.
     given: BTreeMap<u32, u32>,
 }
 
+/// A slab of tickets after the manifest's, as the state has it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Slab {
+    epoch: u64,
+    /// The batch that brought the word with which as many members had registered it as open an envelope.
+    enough: Option<u64>,
+    /// Tickets are given of it, to the seats whose words are here: every seat, or as many as open an envelope. No word of it is taken after that, so everybody who reads the state seals to the same.
+    made: bool,
+    /// Each member's word of its keys ([`SlabKeys`]) by its place.
+    words: BTreeMap<u32, Vec<u8>>,
+}
+
 /// The members register the first slab of the next epoch so many batches before it begins, where a quarter of the epoch is less.
 const LEAD: u64 = 8;
+/// A slab that as many members have registered as open an envelope is made without the others so many batches later, at the earliest: that long their words are waited for. With the batch or two
+/// that the first words take it is within the eight batches that the last quarter of a slab lasts (`tickets::rate`).
+const GRACE: u64 = 4;
 
 impl Seats {
     pub fn has(&self, epoch: u64, member: u32) -> bool {
@@ -949,78 +964,117 @@ impl Seats {
     // --- The slabs of tickets that are used once ---
 
     pub fn has_slab(&self, slab: u32, member: u32) -> bool {
-        self.slabs.get(&slab).is_some_and(|s| s.1.contains_key(&member))
+        self.slabs.get(&slab).is_some_and(|s| s.words.contains_key(&member))
     }
 
     /// Whether `member` has registered a slab of `epoch`.
     pub fn has_slab_of(&self, epoch: u64, member: u32) -> bool {
-        self.slabs.values().any(|s| s.0 == epoch && s.1.contains_key(&member))
+        self.slabs.values().any(|s| s.epoch == epoch && s.words.contains_key(&member))
     }
 
-    pub fn is_whole(&self, env: &Env, slab: u32) -> bool {
-        slab == tickets::SLAB || self.slabs.get(&slab).is_some_and(|s| s.1.len() == env.members.len())
+    /// Whether tickets of `slab` are given: the manifest's, and one that is made.
+    pub fn is_made(&self, slab: u32) -> bool {
+        slab == tickets::SLAB || self.slabs.get(&slab).is_some_and(|s| s.made)
     }
 
-    /// The slabs after the manifest's that every member of their epoch has registered. `first`: the manifest's.
+    /// The slabs after the manifest's that are made, each of the members that registered it. `first`: the manifest's.
     pub fn later(&self, env: &Env, first: &TicketSlab) -> Vec<Later> {
-        let whole = |(id, (epoch, words)): (&u32, &(u64, BTreeMap<u32, Vec<u8>>))| {
-            let roots: Vec<[u8; 32]> = words.values().filter_map(|b| SlabKeys::from_bytes(b)).map(|k| k.root).collect();
-            let slab = tickets::slab_after(first, &self.roster(env, *epoch), *id, roots);
-            Later { slab, members: self.members(env, *epoch), words: words.values().cloned().collect() }
-        };
-        self.slabs.iter().filter(|s| self.is_whole(env, *s.0)).map(whole).collect()
+        let one = |(id, s): (&u32, &Slab)| Later::of(first, &self.roster(env, s.epoch), self.members(env, s.epoch), *id, &s.words);
+        self.slabs.iter().filter(|s| s.1.made).map(one).collect()
     }
 
-    /// The slabs that the members are to register for the batch `seq`, each with its epoch: another of this epoch when three quarters of every one that it has are given (Lean `Keeps.more`), and the first
-    /// of the next epoch in the last quarter of this one (`Keeps.ahead`). One that is begun keeps its number, and one waits for no other: a member that is away for the rest of an epoch keeps nobody
-    /// from the next.
-    pub fn wanted(&self, env: &Env, seq: u64) -> Vec<(u64, u32)> {
+    /// How many members open an envelope: no slab is made of fewer.
+    fn opens(env: &Env) -> usize {
+        (env.roster.committee_size - env.roster.fault_bound) as usize
+    }
+
+    /// Whether the newest slab of `epoch` was made without `member`, who may begin another: its own key is in none of that slab's envelopes, and every member of that slab may be needed to open
+    /// one (Lean `tooth_another_quorum_does_not_open_a_quorum_slab`). No more than a slab a seat is begun so in an epoch, whoever comes and goes.
+    fn is_left_out(&self, env: &Env, epoch: u64, member: u32) -> bool {
+        let all = env.members.len();
+        let short = self.slabs.values().filter(|s| s.epoch == epoch && s.made && s.words.len() < all).count();
+        let newest = self.slabs.values().filter(|s| s.epoch == epoch).next_back();
+        (member as usize) < all && short <= all && newest.is_some_and(|s| s.made && !s.words.contains_key(&member))
+    }
+
+    /// The slabs that `member` is to register for the batch `seq`, each with its epoch, or with `None` those that every member is: another of this epoch when three quarters of every one that it gives
+    /// tickets of are given (Lean `Keeps.more`), the first of the next epoch in the last quarter of this one (`Keeps.ahead`), and another of this epoch for a member that its newest was made
+    /// without. One that is begun keeps its number and is every member's, and one waits for no other: a member that is away for the rest of an epoch keeps nobody from the next.
+    fn plan(&self, env: &Env, seq: u64, member: Option<u32>) -> Vec<(u64, u32)> {
         let (each, now) = (env.slab_tickets, env.shares.epoch_of(seq));
         if each == 0 {
             return vec![];
         }
-        let begun = |epoch: u64| self.slabs.iter().find(|(id, s)| s.0 == epoch && !self.is_whole(env, **id)).map(|(id, _)| (epoch, *id));
-        let of = |epoch: u64| (env.roster.epoch == epoch).then_some(tickets::SLAB).into_iter().chain(self.slabs.iter().filter(move |s| s.1.0 == epoch).map(|s| *s.0));
+        let begun = |epoch: u64| self.slabs.iter().find(|(_, s)| s.epoch == epoch && !s.made).map(|(id, _)| (epoch, *id));
+        let of = |epoch: u64| (env.roster.epoch == epoch).then_some(tickets::SLAB).into_iter().chain(self.slabs.iter().filter(move |s| s.1.epoch == epoch).map(|s| *s.0));
         let mut next = self.made.max(1);
         let mut new = |epoch: u64| {
             next += 1;
             (epoch, next - 1)
         };
-        let more = of(now).all(|id| tickets::is_due(self.given.get(&id).copied().unwrap_or(0), each));
-        let mut all: Vec<_> = begun(now).or_else(|| more.then(|| new(now))).into_iter().collect();
+        // Of a slab that was made without a member no ticket is given once the epoch has a later one ([`tickets::Tickets::gives`]): what is given of it says nothing of what is left.
+        let (all, newest) = (env.members.len(), of(now).last());
+        let gives = |id: &u32| Some(*id) == newest || self.slabs.get(id).is_none_or(|s| s.words.len() == all);
+        let more = of(now).filter(gives).all(|id| tickets::is_due(self.given.get(&id).copied().unwrap_or(0), each));
+        let back = || member.is_some_and(|m| self.is_left_out(env, now, m));
+        let mut plan: Vec<_> = begun(now).or_else(|| (more || back()).then(|| new(now))).into_iter().collect();
         let (begins, ends) = (env.shares.start(now), env.shares.start(now + 1));
         if seq >= ends.saturating_sub(((ends - begins) / 4).max(LEAD)) {
-            all.extend(begun(now + 1).or_else(|| of(now + 1).next().is_none().then(|| new(now + 1))));
+            plan.extend(begun(now + 1).or_else(|| of(now + 1).next().is_none().then(|| new(now + 1))));
         }
-        all
+        plan
     }
 
-    /// Whether the batch `seq` takes the word `k` (Lean `takes`): it is of a slab that is to be made, by the holder of its seat in that slab's epoch, and the state has none of that seat.
+    /// The slabs that every member is to register for the batch `seq`, each with its epoch.
+    pub fn wanted(&self, env: &Env, seq: u64) -> Vec<(u64, u32)> {
+        self.plan(env, seq, None)
+    }
+
+    /// The same for `member`: those, and the one that it begins where the newest slab of the epoch was made without it.
+    pub fn wanted_of(&self, env: &Env, seq: u64, member: u32) -> Vec<(u64, u32)> {
+        self.plan(env, seq, Some(member))
+    }
+
+    /// Whether the batch `seq` takes the word `k` (Lean `takes`): it is of a slab that its member is to register, by the holder of its seat in that slab's epoch, and the state has none of that seat.
     pub fn takes_slab(&self, env: &Env, seq: u64, k: &SlabKeys) -> bool {
-        if k.tickets != env.slab_tickets || self.has_slab(k.slab, k.member) || !self.wanted(env, seq).contains(&(k.epoch, k.slab)) {
+        if k.tickets != env.slab_tickets || self.has_slab(k.slab, k.member) || !self.wanted_of(env, seq, k.member).contains(&(k.epoch, k.slab)) {
             return false;
         }
         let roster = self.roster(env, k.epoch);
         tickets::takes(&roster) && self.members(env, k.epoch).get(k.member as usize).is_some_and(|holder| k.is_of(&roster, holder))
     }
 
-    /// Take what batch `seq` brings of the slabs: the members' words, and what its maker says it has given. A word that does not hold is passed over.
+    /// Whether a slab of `epoch` has the words of as many members as open an envelope and is not made: batches make it, with or without the others (Lean `quorum_slab_activation_survives_f_absent_seats`).
+    pub fn waits(&self, env: &Env, epoch: u64) -> bool {
+        self.slabs.values().any(|s| s.epoch == epoch && !s.made && s.words.len() >= Self::opens(env))
+    }
+
+    /// Take what batch `seq` brings of the slabs: the members' words, and what its maker says it has given. A word that does not hold is passed over. A slab is made when every member has
+    /// registered it. One that as many have as open an envelope is made without the others when its epoch runs or begins with the next batch, [`GRACE`] batches after the last of those words at
+    /// the earliest: nobody who is away keeps the others from sealing, and whoever is up has had the time.
     pub(crate) fn take_slabs(&mut self, env: &Env, seq: u64, words: &[String], given: Option<(u32, u32)>) {
         for w in words.iter().take(2 * env.members.len()) {
             let Some((b, k)) = hex::decode(w).ok().and_then(|b| SlabKeys::from_bytes(&b).map(|k| (b, k))) else { continue };
             if self.takes_slab(env, seq, &k) {
-                self.slabs.entry(k.slab).or_insert_with(|| (k.epoch, BTreeMap::new())).1.insert(k.member, b);
+                self.slabs.entry(k.slab).or_insert_with(|| Slab { epoch: k.epoch, ..Slab::default() }).words.insert(k.member, b);
                 self.made = self.made.max(k.slab + 1);
             }
         }
+        let (all, opens, begins) = (env.members.len(), Self::opens(env), env.shares.epoch_of(seq + 1));
+        for s in self.slabs.values_mut().filter(|s| !s.made) {
+            if s.words.len() >= opens {
+                s.enough.get_or_insert(seq);
+            }
+            s.made = s.words.len() == all || s.enough.is_some_and(|at| s.epoch <= begins && seq >= at.saturating_add(GRACE));
+        }
         // Its word of a slab that is there, and no less than was said before.
-        if let Some((slab, n)) = given.filter(|g| env.slab_tickets != 0 && self.is_whole(env, g.0)) {
+        if let Some((slab, n)) = given.filter(|g| env.slab_tickets != 0 && self.is_made(g.0)) {
             let had = self.given.entry(slab).or_default();
             *had = (*had).max(n.min(env.slab_tickets));
         }
         // Those of the epoch before stay, as the members' keys do.
         let kept = env.shares.epoch_of(seq + 1).saturating_sub(1);
-        self.slabs.retain(|_, s| s.0 >= kept);
+        self.slabs.retain(|_, s| s.epoch >= kept);
         self.given.retain(|id, _| if *id == tickets::SLAB { env.roster.epoch >= kept } else { self.slabs.contains_key(id) });
     }
 
@@ -1029,9 +1083,9 @@ impl Seats {
         self.given.get(&slab).copied().unwrap_or(0)
     }
 
-    /// The slabs for a status: each with its epoch, how many members have registered, and how many of its tickets are given.
+    /// The slabs for a status: each with its epoch, how many members have registered and which, whether it is made, and how many of its tickets are given.
     pub fn slabs_json(&self, env: &Env, seq: u64) -> Value {
-        let one = |(id, (epoch, words)): (&u32, &(u64, BTreeMap<u32, Vec<u8>>))| json!({ "slab": id, "epoch": epoch.to_string(), "registered": words.len(), "given": self.given_of(*id) });
+        let one = |(id, s): (&u32, &Slab)| json!({ "slab": id, "epoch": s.epoch.to_string(), "registered": s.words.len(), "seats": s.words.keys().collect::<Vec<_>>(), "made": s.made, "given": self.given_of(*id) });
         json!({
             "tickets": env.slab_tickets,
             "first_given": self.given_of(tickets::SLAB),
@@ -1412,11 +1466,13 @@ impl DeskState {
         }
         w.u32(self.seats.made);
         w.u32(self.seats.slabs.len() as u32);
-        for (slab, (epoch, words)) in &self.seats.slabs {
+        for (slab, s) in &self.seats.slabs {
             w.u32(*slab);
-            w.u64(*epoch);
-            w.u32(words.len() as u32);
-            words.values().for_each(|b| w.bytes(b));
+            w.u64(s.epoch);
+            w.opt(s.enough.as_ref(), |w, at| w.u64(*at));
+            w.u8(u8::from(s.made));
+            w.u32(s.words.len() as u32);
+            s.words.values().for_each(|b| w.bytes(b));
         }
         w.u32(self.seats.given.len() as u32);
         for (slab, n) in &self.seats.given {
@@ -1493,9 +1549,10 @@ impl DeskState {
             let held = (0..r.u32()?).map(|_| Some((r.u64()?, env.members.iter().map(|_| holder(&mut r)).collect::<Option<_>>()?))).collect::<Option<_>>()?;
             let made_slabs = r.u32()?;
             let slab = |r: &mut BinReader<'_>| {
-                let (id, epoch) = (r.u32()?, r.u64()?);
+                let (id, epoch, enough, made) = (r.u32()?, r.u64()?, r.opt(BinReader::u64)?, r.u8()?);
                 let word = |r: &mut BinReader<'_>| r.vec(256).and_then(|b| Some((SlabKeys::from_bytes(&b)?.member, b)));
-                Some((id, (epoch, (0..r.u32()?).map(|_| word(r)).collect::<Option<_>>()?)))
+                (made <= 1).then_some(())?;
+                Some((id, Slab { epoch, enough, made: made == 1, words: (0..r.u32()?).map(|_| word(r)).collect::<Option<_>>()? }))
             };
             let slabs = (0..r.u32()?).map(|_| slab(&mut r)).collect::<Option<_>>()?;
             let given = (0..r.u32()?).map(|_| Some((r.u32()?, r.u32()?))).collect::<Option<_>>()?;

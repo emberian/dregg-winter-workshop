@@ -105,7 +105,8 @@ A block with something to open comes later than others by one proof of a slot an
 
 * **What is opened for a block that nobody locks is lost.** Its orders and tickets are not opened again. Whoever sent one is told, and sends another; the note of an order is not spent.
 * **It takes more members than a lock does.** A lock needs more than two thirds of the stake. A sum needs the shares of more than two thirds of the members by their number, and an envelope the keys of all but a third. Of five members four have to answer, whatever their stakes. With fewer the chain goes on, and orders and envelopes wait.
-* **A ticket needs every member's public key of it.** Each producer has those of its next 32 tickets ahead of time, so a member may be away. A new slab of tickets needs the word of every member too: while one is away nobody has tickets of the next slab, and what is left of this one is given slowly.
+* **A ticket needs the public key of it of every member of its slab.** Each producer has those of its next 32 tickets ahead of time, so a member may be away.
+* **A slab of tickets waits for no member that is away.** It is made when every member has registered its keys of it. When as many have as open an envelope (all but a third), it is made of those four batches later, or when its epoch begins: the others have no keys of it and no share of what is sealed under it. As many members open an envelope as under any other slab, so every member of such a slab may be needed. A member that a slab was made without registers the next one of the epoch as soon as it is back, the others register it too, and tickets are given of that one from then on.
 
 ## Keys that forget
 

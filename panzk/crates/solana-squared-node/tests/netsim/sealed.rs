@@ -708,6 +708,108 @@ fn envelopes_open_in_every_epoch_whoever_starts_again() {
     s.until("L1 has settled all of it", 240_000, |s| s.vault().seq >= last);
 }
 
+/// The slabs of tickets after the manifest's, as the state has them: each with its epoch, the seats that registered it, and whether tickets are given of it.
+fn slabs_of(s: &Sim) -> Vec<(u64, Vec<u64>, bool)> {
+    let v = s.sequencer().unwrap().status();
+    let one = |x: &Value| (x["epoch"].as_str().unwrap().parse().unwrap(), x["seats"].as_array().unwrap().iter().map(|i| i.as_u64().unwrap()).collect(), x["made"] == true);
+    v["ticket_slabs"]["slabs"].as_array().unwrap().iter().map(one).collect()
+}
+
+/// A ticket of the sequencer's, with how often it had none before: the members' keys of a slab may be on their way. It has one within a minute.
+fn ticket(s: &mut Sim) -> (Value, u32) {
+    for refused in 0..120 {
+        let id = s.ask(SEQ, RpcRequest::GetTicket);
+        match s.told(id) {
+            Ok(v) => return (v, refused),
+            Err(e) => assert!(e.contains("until they have") || e.contains("just registered") || e.contains("ask again"), "{e}"),
+        }
+        s.run(500);
+    }
+    panic!("no ticket in a minute: {}", s.sequencer().unwrap().status()["ticket_slabs"]);
+}
+
+/// An envelope that pays from `u`, sealed under a ticket and sent: what the sequencer said of the ticket, the members that gave their keys of it, and whether the payment was made.
+fn pays_sealed(s: &mut Sim, u: usize) -> (Value, BTreeSet<u32>, bool) {
+    let (v, _) = ticket(s);
+    let (before, nonce) = (s.audit.tickets.len(), s.account(&user(u)).nonce);
+    let pay = serde_json::to_vec(&s.pay(&user(u), recipient(0xB0 + u as u8), SOL, 0)).unwrap();
+    let (_, sealed) = s.enclose(&v, &pay);
+    let id = s.submit(sealed);
+    assert_eq!(s.told(id).unwrap(), json!({ "opened": true, "ticket_j": v["ticket"] }));
+    let gave = s.audit.tickets[before..].iter().map(|x| x.0).collect();
+    (v, gave, s.account(&user(u)).nonce == nonce + 1)
+}
+
+/// Epochs of twelve batches after a first of three: the members register the first slab of an epoch from the fifth batch of the one before.
+fn long_epochs() -> Arc<Cluster> {
+    cluster_with((4, 1), |o| (o.first_epoch, o.max_seqs) = (Some(3), 12), |_| ())
+}
+
+/// The second epoch runs, and member 0 has gone away in it before anybody registered a slab of the third.
+fn member_0_goes_away(s: &mut Sim, c: &Cluster) {
+    s.until("a first batch", 30_000, |s| s.open().is_some());
+    comes_to(s, c, 1);
+    let seq = s.sequencer().unwrap().head().unwrap().seq;
+    assert!(seq < 7 && slabs_of(s).iter().all(|x| x.0 < 2), "batch {seq}: {:?}", slabs_of(s));
+    s.down(PeerId::Committee(0), false);
+}
+
+/// Run 21 of the rehearsal. One member of four goes away before the others register the next epoch's tickets, and stays away over two hand-overs. In every epoch the slab is made of the three
+/// that are there, an envelope is sealed to them, the three open it, and what it holds is paid: nobody waits for the fourth. Before, a slab needed every member's keys, and from the hand-over on
+/// the sequencer had no ticket to give.
+#[test]
+fn envelopes_are_sealed_and_opened_in_every_epoch_while_a_member_is_away() {
+    let c = long_epochs();
+    let mut s = Sim::new(&c, 47, 0, None);
+    member_0_goes_away(&mut s, &c);
+    // The slab of the epoch that runs has all four, who registered it when all were up: three of them open what is sealed under it.
+    let (v, gave, paid) = pays_sealed(&mut s, 1);
+    assert_eq!((v["slab"]["epoch"].as_str(), v["columns"].as_array().unwrap().len(), gave, paid), (Some("1"), 4, BTreeSet::from([1, 2, 3]), true));
+    for epoch in 2..=3u64 {
+        comes_to(&mut s, &c, epoch);
+        // Its first slab is made of the three: when the epoch begins, where they registered it some batches before, and a few batches later where they did not.
+        s.until("the slab of the epoch is made", 120_000, |s| slabs_of(s).iter().any(|x| x.0 == epoch && x.2));
+        let made: Vec<_> = slabs_of(&s).into_iter().filter(|x| x.0 == epoch).collect();
+        assert_eq!(made, [(epoch, vec![1, 2, 3], true)]);
+        let (v, refused) = ticket(&mut s);
+        println!("epoch {epoch}: a ticket of slab {} at batch {}, after {refused} refusals", v["slab"]["slab"], s.sequencer().unwrap().head().unwrap().seq);
+        assert_eq!((v["slab"]["epoch"].as_str(), v["slab"]["threshold"].as_u64()), (Some(epoch.to_string().as_str()), Some(3)));
+        // Whoever seals is told so: the seat without keys has no root, and there are three keys to seal to.
+        assert_eq!((v["slab"]["roots"][0].as_str(), v["columns"].as_array().unwrap().len()), (Some(hex::encode([0; 32]).as_str()), 3));
+        let (v, gave, paid) = pays_sealed(&mut s, epoch as usize);
+        assert_eq!((v["slab"]["epoch"].as_str(), gave, paid), (Some(epoch.to_string().as_str()), BTreeSet::from([1, 2, 3]), true));
+    }
+    let last = s.sequencer().unwrap().head().unwrap().seq;
+    s.until("L1 has settled all of it", 240_000, |s| s.vault().seq >= last);
+}
+
+/// Two members are away, one after the other. Member 0 is away while the others register an epoch's tickets, so the slab is made of members 1, 2 and 3, and all three are needed to open what
+/// is sealed under it. Member 0 comes back and begins another slab, which all four register, and tickets are given of that at once. Then member 1 goes away: members 0, 2 and 3 are a
+/// quorum, and they open what is sealed from then on. Without the later slab they could not: member 0 has no key of the first.
+#[test]
+fn a_member_that_is_back_begins_a_slab_that_opens_when_another_is_away() {
+    let c = long_epochs();
+    let mut s = Sim::new(&c, 53, 0, None);
+    member_0_goes_away(&mut s, &c);
+    comes_to(&mut s, &c, 2);
+    s.until("the slab of the epoch is made", 120_000, |s| slabs_of(s).iter().any(|x| x.0 == 2 && x.2));
+    assert_eq!(slabs_of(&s).into_iter().filter(|x| x.0 == 2).collect::<Vec<_>>(), [(2, vec![1, 2, 3], true)]);
+    let (first, gave, paid) = pays_sealed(&mut s, 1);
+    assert_eq!((gave, paid), (BTreeSet::from([1, 2, 3]), true));
+
+    s.up(PeerId::Committee(0));
+    s.until("the slab that member 0 began is made", 240_000, |s| slabs_of(s).iter().filter(|x| x.0 == 2).count() == 2 && slabs_of(s).iter().all(|x| x.2));
+    assert_eq!(slabs_of(&s).into_iter().filter(|x| x.0 == 2).map(|x| x.1).collect::<Vec<_>>(), [vec![1, 2, 3], vec![0, 1, 2, 3]]);
+    // The sequencer has the members' keys of the next tickets before anybody asks, and they are of the later slab.
+    s.run(5_000);
+    s.down(PeerId::Committee(1), false);
+    let (v, gave, paid) = pays_sealed(&mut s, 2);
+    assert!(v["slab"]["slab"].as_u64() > first["slab"]["slab"].as_u64() && v["slab"]["epoch"] == "2", "{}", v["slab"]);
+    assert_eq!((v["columns"].as_array().unwrap().len(), gave, paid), (4, BTreeSet::from([0, 2, 3]), true));
+    let last = s.sequencer().unwrap().head().unwrap().seq;
+    s.until("L1 has settled all of it", 240_000, |s| s.vault().seq >= last);
+}
+
 /// Three quarters of a slab are given and nobody has sealed anything: the next batch says so, the members register another, and there are tickets as long as anybody asks. A restart gives none twice.
 #[test]
 fn tickets_do_not_run_out_within_an_epoch() {
