@@ -13,6 +13,7 @@ premise never established	Dreggference.Evm.BlockKeys.TreesIn	run: every frame of
 premise never established	Dreggference.Evm.BlockLog.Source	run: the read's source entry in the log (the block plan)
 premise never established	Dreggference.Evm.BlockLog.Stmts.Wired	run: the block plan gives every read a source and chains pre/post
 premise never established	Dreggference.Evm.BlockLog.WdOk	size: no withdrawal credit wraps a balance (ether supply far below 2^256)
+premise never established	Dreggference.Evm.BlockTrie.Closed	run: what the block circuit checks of the touched accounts after the block: storage writes, emptied roots, the state trie written
 premise never established	Dreggference.Evm.Elab.PackedFieldM.Respected	to prove: by structural recursion over the field's elaboration
 premise never established	Dreggference.Evm.Erc8551.Verifier.Backed	trust: the proof system, at the proof shown
 premise never established	Dreggference.Evm.Erc8551.Verifier.Clash	trust: no keccak collision between the two lists' blocks, nor one to zero (located)
@@ -104,6 +105,7 @@ premise never established	Dreggference.Evm.Sym.CallCode	run: a check on the call
 premise never established	Dreggference.Evm.Sym.CallEnds	to prove: along the run, from each child's own statement
 premise never established	Dreggference.Evm.Sym.CallMatch	run: what call i's gas words say, checked against the child's ending
 premise never established	Dreggference.Evm.Sym.CallTree.AllSound	to prove: from each frame statement's compile soundness
+premise never established	Dreggference.Evm.Sym.CodesApart	trust: keccak separates the two states' codes at the account and the empty code, three named inputs
 premise never established	Dreggference.Evm.Sym.Final	to prove: from the lifter's compile soundness at the leaf
 premise never established	Dreggference.Evm.Sym.FrameEnd.Res	run: the published ending, compared with the result
 premise never established	Dreggference.Evm.Sym.FrameGas.Meters	run: the frame circuit's gas rows price each node against one gas word
@@ -117,6 +119,7 @@ premise never established	Dreggference.Evm.Sym.KeyTree.LinkedAt	run: the stateme
 premise never established	Dreggference.Evm.Sym.MemShape.Ok	run: each named word sits at its named offset mod 32
 premise never established	Dreggference.Evm.Sym.ObsLink	run: the observed word from the word its key holds, checked with the code table
 premise never established	Dreggference.Evm.Sym.PathHyp	run: what the published words claim of the environment, checked on the receiver
+premise never established	Dreggference.Evm.Sym.RdSame	trust: the states agree where an instruction reads, by rdSame_of_view from the views and CodesApart there
 premise never established	Dreggference.Evm.Sym.SettleAgree	to prove: from the view of the world states the settlement reads
 premise never established	Dreggference.Evm.Sym.StageOk	run: what stage s checks of its bases and outputs
 premise never established	Dreggference.Evm.Sym.Tree.ChildEnds	to prove: from the children's own statements along the run (CallTreeGas.Tree.acc_gas)
@@ -142,6 +145,7 @@ premise never established	Dreggference.Evm.TxTreeStmt.RootEnd.OfEnd	run: a check
 premise never established	Dreggference.Evm.TxTreeStmt.RootEnd.Rest	to prove: that the root's logs are the published ones, not yet given by the statements
 premise never established	Dreggference.Evm.Weth9Block.AcctAt	run: the account update piece's opened path
 premise never established	Dreggference.Evm.Weth9Block.StepsRun	run
+premise never established	Dreggference.Evm.Weth9Block.WriteAt	run: the opened storage path of a slot, with the root its write gives
 premise never established	Dreggference.Evm.Weth9Block.Writes	run: the opened storage paths, one write per slot
 premise never established	Dreggference.Evm.Weth9BlockCircuit.Moves	run
 premise never established	Dreggference.Evm.Weth9Tx.StorageOf	meant: the storage trie of a storage map (keys not assumed injective)
