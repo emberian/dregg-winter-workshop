@@ -2304,7 +2304,15 @@ pub struct BackwardPacket {
 
 impl BackwardPacket {
     pub fn to_wire(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(BWD_WIRE_HDR_LEN + self.payload.len());
+        let mut out = Vec::new();
+        self.write_wire_into(&mut out);
+        out
+    }
+
+    /// Replace a batch writer's scratch space with this frame.
+    pub(crate) fn write_wire_into(&self, out: &mut Vec<u8>) {
+        out.clear();
+        out.reserve(BWD_WIRE_HDR_LEN + self.payload.len());
         out.extend_from_slice(&self.tick_id.to_le_bytes());
         out.extend_from_slice(&self.cohort_id.to_le_bytes());
         out.extend_from_slice(&self.iv);
@@ -2313,7 +2321,6 @@ impl BackwardPacket {
             out.extend_from_slice(tag);
         }
         out.extend_from_slice(&self.payload);
-        out
     }
 
     pub fn from_wire(buf: &[u8]) -> Result<Self, HornetError> {

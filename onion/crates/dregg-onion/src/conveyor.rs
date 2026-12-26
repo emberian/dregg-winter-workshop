@@ -3310,8 +3310,9 @@ impl TcpConveyorClient {
 
 fn write_bwd_batch(w: &mut impl Write, packets: &[BackwardPacket]) -> io::Result<()> {
     w.write_all(&(packets.len() as u32).to_le_bytes())?;
+    let mut wire = Vec::new();
     for p in packets {
-        let wire = p.to_wire();
+        p.write_wire_into(&mut wire);
         w.write_all(&(wire.len() as u32).to_le_bytes())?;
         w.write_all(&wire)?;
     }
@@ -3351,6 +3352,7 @@ fn read_bwd_batch(
         ));
     }
     let mut out = Vec::with_capacity(count);
+    let mut wire = Vec::new();
     for _ in 0..count {
         let mut l_buf = [0u8; 4];
         r.read_exact(&mut l_buf)?;
@@ -3361,7 +3363,7 @@ fn read_bwd_batch(
                 "backward packet wire length exceeds limit",
             ));
         }
-        let mut wire = vec![0u8; len];
+        wire.resize(len, 0);
         r.read_exact(&mut wire)?;
         let pkt = BackwardPacket::from_wire(&wire)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
@@ -3415,6 +3417,7 @@ fn read_client_bwd_response(
     }
     let mut wire_bytes = 4usize;
     let mut out = Vec::with_capacity(count);
+    let mut wire = Vec::new();
     for _ in 0..count {
         let mut l_buf = [0u8; 4];
         r.read_exact(&mut l_buf)?;
@@ -3425,7 +3428,7 @@ fn read_client_bwd_response(
                 want: max_wire_len,
             });
         }
-        let mut wire = vec![0u8; len];
+        wire.resize(len, 0);
         r.read_exact(&mut wire)?;
         wire_bytes = wire_bytes.saturating_add(4).saturating_add(len);
         let pkt = BackwardPacket::from_wire(&wire)?;
@@ -3445,6 +3448,30 @@ mod tests {
     use dregg_id::ed448::Ed448SigningKey;
     use dsig_mldsa::{ml_dsa_keygen_from_seed, MlDsaLevel};
     use std::sync::Barrier;
+
+    #[test]
+    fn backward_batch_reuses_storage_across_cell_sizes() {
+        let packets: Vec<_> = (0..64)
+            .map(|i| {
+                let class = if i % 2 == 0 { CellClass::Large64KiB } else { CellClass::Small4KiB };
+                build_random_cover_backward(i, 7, class)
+            })
+            .collect();
+        let mut wire = Vec::new();
+        write_bwd_batch(&mut wire, &packets).unwrap();
+        let mut expected = (packets.len() as u32).to_le_bytes().to_vec();
+        for p in &packets {
+            let frame = p.to_wire();
+            expected.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+            expected.extend_from_slice(&frame);
+        }
+        assert_eq!(wire, expected);
+        let relay = read_bwd_batch(&mut wire.as_slice(), 64, MAX_BWD_WIRE_BYTES).unwrap();
+        assert_eq!(relay, packets);
+        let (client, bytes) = read_client_bwd_response(&mut wire.as_slice(), 64, MAX_BWD_WIRE_BYTES).unwrap();
+        assert_eq!(client, packets);
+        assert_eq!(bytes, wire.len());
+    }
 
     /// The middle relay's substitute replies toward `R_1` must be indistinguishable to `R_1` from
     /// honest ones: an authentic header MAC, a sealed hop authenticator `R_1` opens and checks

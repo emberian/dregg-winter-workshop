@@ -382,6 +382,8 @@ struct PartialStream {
     tag: [u8; 32],
     params: CodeParams,
     chunks: Vec<Option<Vec<u8>>>,
+    // All earlier chunks are present. Each slot passes this cursor at most once.
+    first_missing: usize,
     received: usize,
     received_bytes: usize,
     authentic: usize,
@@ -552,6 +554,7 @@ impl CodedStreamAssembler {
                     tag,
                     params,
                     chunks: (0..meta.total_chunks).map(|_| None).collect(),
+                    first_missing: 0,
                     received: 0,
                     received_bytes: 0,
                     authentic: 0,
@@ -574,6 +577,9 @@ impl CodedStreamAssembler {
         s.authentic += opened.authentic;
         s.rejected += opened.rejected;
         s.chunks[usize::from(chunk_idx)] = Some(data);
+        while s.chunks.get(s.first_missing).is_some_and(Option::is_some) {
+            s.first_missing += 1;
+        }
         if s.received < s.chunks.len() {
             events.push(StreamEvent::Progress {
                 stream_id: id,
@@ -640,8 +646,13 @@ impl CodedStreamAssembler {
         } else {
             None
         };
-        let payload = logical[surb_len..].to_vec();
-        zeroize::Zeroize::zeroize(&mut logical);
+        let payload = if surb_len == 0 {
+            logical
+        } else {
+            let payload = logical[surb_len..].to_vec();
+            zeroize::Zeroize::zeroize(&mut logical);
+            payload
+        };
         StreamEvent::Complete(AssembledStream {
             stream_id: id,
             payload,
@@ -658,7 +669,8 @@ impl CodedStreamAssembler {
             .open
             .values()
             .filter_map(|s| {
-                let j = s.chunks.iter().position(Option::is_none)?;
+                let j = s.first_missing;
+                debug_assert!(j < s.chunks.len()); // Completed streams have been removed.
                 let due = s.meta.base_tick + j as u64;
                 (due <= tick_id).then_some((s.meta.stream_id, s.meta.last_tick(), j as u16))
             })
