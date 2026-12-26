@@ -69,6 +69,9 @@ structure Reviewed (verify : Bytes32 → NamedInvoice → Bytes → Prop)
 The billing signer is pinned separately, even for a global handle. -/
 structure DirectoryEntry where
   recordSeq : Nat
+  /-- The bytes returned by the checkpoint lookup. The 16-byte index is followed
+  by four 384-byte polynomials and the 32-byte Pool5 owner root. -/
+  paymentAddress : Vector UInt8 1584
   addressDigest : Bytes32
   owner : Bytes32
   leaseEra : Nat
@@ -99,6 +102,60 @@ theorem pre_rotation_record_refused (old : entry.recordSeq < floor) :
     ¬ DirectoryReview verify checkpoint key pin owner floor era id x entry :=
   fun ok => Nat.not_le_of_gt old (directory_payment_current ok).2.1
 end
+
+/-- The two endpoint tests in `compile_with_directory`, with the note opening
+checked against the signed commitment. The address on the directory record
+identifies the note owner. The escrow deposits to the box. -/
+def checksEndpoint (e : DirectoryEntry) (x : NamedInvoice) (n : Note) : Bool :=
+  decide (keccakNat e.paymentAddress.toList = Bytes.toNat x.addressDigest.toList ∧
+    n.owner.flatMap le = e.paymentAddress.toList.drop 1552 ∧ cmBytes n = x.noteCm.toList)
+
+private theorem owner_words_inj {a b : List (BitVec 64)}
+    (eq : a.flatMap le = b.flatMap le) : a = b := by
+  induction a generalizing b with
+  | nil =>
+    cases b with
+    | nil => rfl
+    | cons x xs =>
+      simp only [List.flatMap_cons, List.flatMap_nil] at eq
+      have bad := congrArg List.length eq
+      simp only [List.length_nil, List.length_append, le_length] at bad
+      omega
+  | cons x xs ih =>
+    cases b with
+    | nil =>
+      simp only [List.flatMap_cons, List.flatMap_nil] at eq
+      have bad := congrArg List.length eq
+      simp only [List.length_nil, List.length_append, le_length] at bad
+      omega
+    | cons y ys =>
+      simp only [List.flatMap_cons] at eq
+      obtain ⟨head, tail⟩ := List.append_inj eq ((le_length x).trans (le_length y).symm)
+      rw [le_inj head, ih tail]
+
+/-- The endpoint checked for this bill fixes the owner of every opening of
+the signed commitment, up to two distinct note blocks with the same digest. -/
+theorem endpoint_owner {e : DirectoryEntry} {x : NamedInvoice} {n : Note}
+    (shaped : n.Shaped) (ok : checksEndpoint e x n = true) :
+    keccakNat e.paymentAddress.toList = Bytes.toNat x.addressDigest.toList ∧
+    ∀ m : Note, m.Shaped → cmBytes m = x.noteCm.toList →
+      m.owner.flatMap le = e.paymentAddress.toList.drop 1552 ∨
+        (m.block ≠ n.block ∧ m.cm = n.cm) := by
+  unfold checksEndpoint at ok
+  obtain ⟨digest, owner, cm⟩ := of_decide_eq_true ok
+  refine ⟨digest, fun m valid opened => ?_⟩
+  by_cases same : m.block = n.block
+  · rw [Note.block_inj valid shaped same]
+    exact .inl owner
+  · exact .inr ⟨same, owner_words_inj (opened.trans cm.symm)⟩
+
+#tooth wrong_address_owner_refused :
+    ∀ (e : DirectoryEntry) (x : NamedInvoice) (n : Note),
+      n.owner.flatMap le ≠ e.paymentAddress.toList.drop 1552 → checksEndpoint e x n = false := by
+  intro e x n wrong
+  simp [checksEndpoint, wrong]
+
+#assert_std_axioms owner_words_inj endpoint_owner wrong_address_owner_refused
 
 /-- The same discovery record that the ledger stores. -/
 abbrev Record := DiscoveryRecord
@@ -240,16 +297,15 @@ structure Compiled (H : Book.Comp) (pe : OrderEscrow.Params) (ctx : CallContext)
   fits : x.lamports + x.fee < 2 ^ 64
   invoice : Book.Names H (asks (cdRange ctx 18 376)) (x.deposit home)
 
-/-- Even two genuinely signed invoices cannot give the same escrow order
-different landing instructions without a clash in the terms or the nonce. -/
-theorem compiled_order_binds_box {H : Book.Comp} {pe : OrderEscrow.Params}
+/-- The nonce binds the escrow-facing plan, including the two note fields.
+This comparison needs no injectivity assumption on box addresses. -/
+theorem compiled_order_binds_plan {H : Book.Comp} {pe : OrderEscrow.Params}
     {ctx ctx' : CallContext} {home : BoxState → Book.Dg} {x y : NamedInvoice}
     (a : Compiled H pe ctx home x) (b : Compiled H pe ctx' home y)
-    (same : orderId ctx = orderId ctx')
-    (separate : home x.state = home y.state → x.state = y.state) :
-    (x.state = y.state ∧ x.notes = y.notes ∧ x.noteCm = y.noteCm ∧ x.memoDigest = y.memoDigest ∧
-      x.lamports = y.lamports ∧ x.fee = y.fee ∧ home x.state = home y.state ∧ x.nullifier = y.nullifier) ∨
-    Clash [cdRange ctx 4 390] [cdRange ctx' 4 390] ∨ Clash [x.planInput home] [y.planInput home] := by
+    (same : orderId ctx = orderId ctx') :
+    (x.noteCm = y.noteCm ∧ x.memoDigest = y.memoDigest ∧ home x.state = home y.state ∧
+      x.nullifier = y.nullifier) ∨ Clash [cdRange ctx 4 390] [cdRange ctx' 4 390] ∨
+      Clash [x.planInput home] [y.planInput home] := by
   rcases one_note_an_order same with ⟨_, _, nonce⟩ | clash
   · have h := one_plan_an_order (ctx := ctx)
       (note := x.noteCm.toList) (note' := y.noteCm.toList)
@@ -260,12 +316,29 @@ theorem compiled_order_binds_box {H : Book.Comp} {pe : OrderEscrow.Params}
       (by simp) (by simp) (by simp [raw_length]) a.nonce (nonce.trans b.nonce)
     rcases h with ⟨cm, memo, address, nf⟩ | clash
     · have eq := raw_inj (List.append_inj address (by rw [raw_length, raw_length])).1
-      have state := separate eq
-      exact .inl ⟨state, congrArg BoxState.notes state, Dreggference.Tactics.vector_eq_of_toList_eq cm,
-        Dreggference.Tactics.vector_eq_of_toList_eq memo, congrArg BoxState.lamports state,
-        congrArg BoxState.fee state, eq, Dreggference.Tactics.vector_eq_of_toList_eq nf⟩
+      exact .inl ⟨Dreggference.Tactics.vector_eq_of_toList_eq cm,
+        Dreggference.Tactics.vector_eq_of_toList_eq memo, eq, Dreggference.Tactics.vector_eq_of_toList_eq nf⟩
     · exact .inr (.inr clash)
   · exact .inr (.inl clash)
+
+/-- Even two genuinely signed invoices cannot give the same escrow order
+different landing instructions without a clash in the terms, nonce or box address. -/
+theorem compiled_order_binds_box {H : Book.Comp} {pe : OrderEscrow.Params}
+    {ctx ctx' : CallContext} {home : BoxState → Book.Dg} {x y : NamedInvoice}
+    (a : Compiled H pe ctx home x) (b : Compiled H pe ctx' home y)
+    (same : orderId ctx = orderId ctx') :
+    (x.state = y.state ∧ x.notes = y.notes ∧ x.noteCm = y.noteCm ∧ x.memoDigest = y.memoDigest ∧
+      x.lamports = y.lamports ∧ x.fee = y.fee ∧ home x.state = home y.state ∧ x.nullifier = y.nullifier) ∨
+    (x.state ≠ y.state ∧ home x.state = home y.state) ∨
+    Clash [cdRange ctx 4 390] [cdRange ctx' 4 390] ∨ Clash [x.planInput home] [y.planInput home] := by
+  rcases compiled_order_binds_plan a b same with ⟨cm, memo, eq, nf⟩ | clash
+  · by_cases state : x.state = y.state
+    · exact .inl ⟨state, congrArg BoxState.notes state, cm, memo, congrArg BoxState.lamports state,
+        congrArg BoxState.fee state, eq, nf⟩
+    · exact .inr (.inl ⟨state, eq⟩)
+  · exact .inr (.inr clash)
+
+#assert_std_axioms compiled_order_binds_plan
 
 /-- Fields the payer supplies to the cross-chain invoice compiler. The
 directory authenticates the address digest. The recipient supplies the
@@ -297,9 +370,31 @@ def InvoiceRequest.complete (x : InvoiceRequest) (addressDigest note memo : Byte
     note, memo, x.expiry, x.nullifier, x.notes, x.lamports, x.fee, x.vaultScope, x.back, x.gate,
     x.escrow, x.payer⟩
 
-/-- A relayer presenting a second invoice for the approved request, the
-same directory checkpoint and the funded order cannot replace the
-recipient or memo. The issuer may have signed multiple invoices. -/
+/-- Changing just the address digest preserves both the payer's request and
+the compiled escrow order. A review at the original checkpoint rejects it. -/
+#tooth endpoint_replacement_refused_at_checkpoint :
+    ∀ {verify : Bytes32 → NamedInvoice → Bytes → Prop} {checkpoint : Digest50 → Option DirectoryEntry}
+      {key : Digest50} {pin owner id : Bytes32} {floor era : Nat} {x : NamedInvoice} {entry : DirectoryEntry}
+      {H : Book.Comp} {pe : OrderEscrow.Params} {ctx : CallContext} {home : BoxState → Book.Dg},
+      DirectoryReview verify checkpoint key pin owner floor era id x entry → Compiled H pe ctx home x →
+      ∀ digest : Bytes32, digest ≠ x.addressDigest →
+        let y := { x with addressDigest := digest }
+        y.request = x.request ∧ Compiled H pe ctx home y ∧
+          ∀ other, ¬ DirectoryReview verify checkpoint key pin owner floor era id y other := by
+  intro verify checkpoint key pin owner id floor era x entry H pe ctx home ok plan digest ne y
+  refine ⟨rfl, ⟨plan.chain, plan.contract, plan.gate, plan.origin, plan.target, plan.native, plan.wei,
+    plan.from_, plan.expiry, plan.nullifier, plan.note, plan.nonce, plan.fits, plan.invoice⟩, ?_⟩
+  intro other changed
+  have same := Option.some.inj (changed.found.symm.trans ok.found)
+  exact ne (changed.recipient.symm.trans ((congrArg DirectoryEntry.addressDigest same).trans ok.recipient))
+
+#assert_std_axioms endpoint_replacement_refused_at_checkpoint
+
+/-- For one approved request, directory checkpoint and funded escrow order,
+the presented invoice fields agree unless the terms or plan hashes clash.
+The owner conclusion exposes a conflicting note opening. The landing
+conclusion also exposes a box address alias or a record hash clash.
+The issuer may have signed multiple invoices. -/
 theorem named_invoice_prevents_recipient_and_memo_substitution
     {verify : Bytes32 → NamedInvoice → Bytes → Prop} {issued : Bytes32 → NamedInvoice → Prop}
     {checkpoint : Digest50 → Option DirectoryEntry} {key : Digest50}
@@ -307,21 +402,26 @@ theorem named_invoice_prevents_recipient_and_memo_substitution
     {bill shown : NamedInvoice} {original entry : DirectoryEntry}
     (a : DirectoryReview verify checkpoint key pin owner floor era id bill original)
     (b : DirectoryReview verify checkpoint key pin owner floor era id shown entry)
+    {issuedNote : Note} (wellFormed : issuedNote.Shaped) (endpoint : checksEndpoint original bill issuedNote = true)
     (approved : bill.request = expected) (checked : shown.request = expected)
     (authentic : ∀ sig, verify pin shown sig → issued pin shown)
     {H : Book.Comp} {pe : OrderEscrow.Params} {ctx ctx' : CallContext} {home : BoxState → Book.Dg}
     (plan : Compiled H pe ctx home bill) (presented : Compiled H pe ctx' home shown)
     (same : orderId ctx = orderId ctx')
-    (separate : home bill.state = home shown.state → bill.state = shown.state)
     {box : BoxState} (funded : home box = home bill.state)
     {cm : Bytes32} {wanted : Record} {sent : Option Record}
     (wantedRecord : Matches bill.state wanted) (land : LandNote box cm sent) :
     Clash [cdRange ctx 4 390] [cdRange ctx' 4 390] ∨ Clash [bill.planInput home] [shown.planInput home] ∨
-    (shown = bill ∧ issued pin shown ∧ shown.nameKey = key ∧ shown.principalPin = pin ∧ shown.nullifier = id ∧
+    (shown = bill ∧
+      keccakNat original.paymentAddress.toList = Bytes.toNat shown.addressDigest.toList ∧
+      (∀ m : Note, m.Shaped → cmBytes m = shown.noteCm.toList →
+        m.owner.flatMap le = original.paymentAddress.toList.drop 1552 ∨
+          (m.block ≠ issuedNote.block ∧ m.cm = issuedNote.cm)) ∧
+      issued pin shown ∧ shown.nameKey = key ∧ shown.principalPin = pin ∧ shown.nullifier = id ∧
       ((box = bill.state ∧ cm = bill.noteCm ∧ sent = some wanted) ∨
       (box ≠ bill.state ∧ home box = home bill.state) ∨
       ∃ r, sent = some r ∧ Clash [r.preimage] [wanted.preimage])) := by
-  rcases compiled_order_binds_box plan presented same separate with ⟨_, _, note, memo, _⟩ | clash | clash
+  rcases compiled_order_binds_plan plan presented same with ⟨note, memo, _⟩ | clash | clash
   · have found := Option.some.inj (b.found.symm.trans a.found)
     have address : shown.addressDigest = bill.addressDigest :=
       b.recipient.symm.trans ((congrArg DirectoryEntry.addressDigest found).trans a.recipient)
@@ -330,7 +430,8 @@ theorem named_invoice_prevents_recipient_and_memo_substitution
         bill.request.complete bill.addressDigest bill.noteCm bill.memoDigest
       rw [checked, approved, address, note, memo]
     subst shown
-    exact .inr (.inr ⟨rfl, reviewed_landing_agrees b.reviewed authentic funded wantedRecord land⟩)
+    obtain ⟨digest, owners⟩ := endpoint_owner wellFormed endpoint
+    exact .inr (.inr ⟨rfl, digest, owners, reviewed_landing_agrees b.reviewed authentic funded wantedRecord land⟩)
   · exact .inl clash
   · exact .inr (.inl clash)
 
