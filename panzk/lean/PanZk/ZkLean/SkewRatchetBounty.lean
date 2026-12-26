@@ -31,14 +31,15 @@ bounty, and the sponsor takes back what of the bounty no prize can reach.
 
 * `books`, `principal_conservation_under_any_ratchet_sequence`: prizes and refunds come out of the bounty and never out of the principal;
 * `prizes_bounded`: all prizes together are at most `reward` for each unit of cost by which the kernel is cheaper at the end;
-* `refund_leaves_prizes`: a refund changes no prize that is ever paid afterwards;
+* `refund_leaves_prizes`, `refund_takes_nothing_from_finders`: a refund changes no prize that is ever paid afterwards, and stops no move that would have been paid;
 * `same_statement`, `keeps_direct`, `owner_exit_after`: after any improvements by anybody, whoever has the given words of a statement that the first
   kernel took runs the kernel in force on it;
 * `no_locked`: the circuit that asks for factors is never put in force.
 
 A prize goes to the finder named by the admitted candidate. `checks` compares that finder, both kernel keys and the drop with the public
-claim. `taken_is_leg_or_collision` yields a paying leg or a key collision involving the current or proposed kernel. `front_run_refused` binds
-every successful presentation of one certificate to the same finder. Anyone who can submit a new certificate can name a different finder.
+claim. `taken_is_leg_or_collision` yields a paying leg or a key collision involving the current or proposed kernel. `certificate_names_one_finder` binds
+every successful presentation of one certificate to the same finder. Anyone who can read an improvement can make another certificate of it that names themselves
+(`claimed_of_checkSyntax`). `PanZk.ZkLean.SealedBounty` says who is paid then, and what a finder gets by sealing the offer until its batch is locked.
 -/
 
 namespace PanZk.ZkLean.SkewRatchetBounty
@@ -572,6 +573,44 @@ theorem refund_leaves_prizes {k : Nat} (spare : reward * s.kernel.cost W + k ≤
   simpa only [restore, Nat.sub_add_cancel (show k ≤ s.bounty by omega)] using
     restore_run run (by dsimp; omega) k
 
+private theorem drop_leg {t u : Contract} {k : Nat} {m : Move} (leg : Leg W fns budgets reward (restore t k) m u)
+    (reserve : reward * t.kernel.cost W ≤ t.bounty) (no : ∀ j, m ≠ .refund j) :
+    ∃ u', u = restore u' k ∧ Leg W fns budgets reward t m u' := by
+  cases leg with
+  | fund p b => exact ⟨{ t with principal := t.principal + p, bounty := t.bounty + b }, by simp only [restore, Nat.add_right_comm], .fund p b⟩
+  | pay w has => exact ⟨_, rfl, .pay w has⟩
+  | refund j _ => exact absurd rfl (no j)
+  | improve next cert =>
+    have step := Leg.improve (s := t) (reward := reward) next cert
+    have same : prize reward t cert.cand.drop = prize reward (restore t k) cert.cand.drop := (restore_leg step reserve k).2.1
+    have le := prize_le_bounty (reward := reward) (s := t) cert.cand.drop
+    refine ⟨_, ?_, step⟩
+    rw [← same]
+    simp only [restore, show t.bounty + k - prize reward t cert.cand.drop = t.bounty - prize reward t cert.cand.drop + k by omega]
+
+private theorem drop_run {a : Contract} {k : Nat} (run : Run W fns budgets reward a ms n s') : ∀ t : Contract, a = restore t k →
+    reward * t.kernel.cost W ≤ t.bounty → (∀ m ∈ ms, ∀ j, m ≠ .refund j) →
+    ∃ t', s' = restore t' k ∧ Run W fns budgets reward t ms n t' ∧ SamePayments W fns budgets reward t (restore t k) ms := by
+  induction run with
+  | nil => rintro t rfl _ _; exact ⟨t, rfl, .nil _, .nil _ _⟩
+  | cons one _ ih =>
+    rintro t rfl reserve no
+    obtain ⟨u, rfl, step⟩ := drop_leg one reserve (no _ List.mem_cons_self)
+    obtain ⟨whole, same, next⟩ := restore_leg step reserve k
+    obtain ⟨t', e, tail, paired⟩ := ih u rfl next fun m hm => no m (List.mem_cons_of_mem _ hm)
+    exact ⟨t', e, by rw [← same]; exact .cons step tail, .cons step whole same paired⟩
+
+/-- **A refund takes nothing from whoever is still to be paid.** Whatever moves could have been made without it, but for other refunds, can be made after it, with the same
+payment at each step. -/
+theorem refund_takes_nothing_from_finders {k : Nat} (spare : reward * s.kernel.cost W + k ≤ s.bounty) (run : Run W fns budgets reward s ms n s')
+    (no : ∀ m ∈ ms, ∀ j, m ≠ .refund j) :
+    ∃ t, s' = { t with bounty := t.bounty + k } ∧ Run W fns budgets reward { s with bounty := s.bounty - k } ms n t ∧
+      SamePayments W fns budgets reward { s with bounty := s.bounty - k } s ms := by
+  have e : s = restore { s with bounty := s.bounty - k } k := by simp only [restore, Nat.sub_add_cancel (show k ≤ s.bounty by omega)]
+  obtain ⟨t, end_, short, paired⟩ := drop_run run _ e (by dsimp only; omega) no
+  rw [← e] at paired
+  exact ⟨t, end_, short, paired⟩
+
 /-- The drop of an admitted improvement is one that the kernel in force has. -/
 theorem drop_le_cost {old new : Kernel} (cert : ReifiedSkewRatchetCert W fns budgets old new) : cert.cand.drop ≤ old.cost W := by
   have := cert.ratchets.1.cost_strict
@@ -712,7 +751,7 @@ theorem taken_is_leg_or_collision {old new : Kernel} {vk : Kernel → Digest} {n
   · exact .inr ⟨s.kernel, old, e1, ho.symm, .inl rfl⟩
 
 /-- Two successful checks of one admitted certificate agree on the payee and the entire claim. -/
-theorem front_run_refused {old new : Kernel} {vk : Kernel → Digest}
+theorem certificate_names_one_finder {old new : Kernel} {vk : Kernel → Digest}
     {cert : ReifiedSkewRatchetCert W fns budgets old new} {a b : Claim}
     (first : checks vk cert a = true) (second : checks vk cert b = true) :
     a.finder = b.finder ∧ a = b := by
@@ -849,7 +888,7 @@ if the account, kernel keys and requested drop remain identical. -/
   refine ⟨cert, admitted, accepted, ?_, step, credit⟩
   intro copied
   unfold Taken at copied accepted
-  exact ne (front_run_refused copied accepted).1
+  exact ne (certificate_names_one_finder copied accepted).1
 
 /-- A real refund leaves the three-unit prize intact. Returning six units instead of
 two would cut the prize to two, so the reserve guard must reject it. -/
@@ -876,10 +915,10 @@ two would cut the prize to two, so the reserve guard must reject it. -/
     omega
 
 #assert_std_axioms tooth_refund_reserve placeIn_spec at_of_getElem? locked_threeFive locked_fiveThree shlShr_takes aos_iff soa_iff pub_low
-  prize_le_bounty nominal_bound Run.kernel_bounds tooth_unbounded_output restore_leg restore_run checks_iff insAll_contains check_of_checkL direct_of_checkL gf192Soa_direct
+  prize_le_bounty nominal_bound Run.kernel_bounds tooth_unbounded_output restore_leg restore_run drop_leg drop_run refund_takes_nothing_from_finders checks_iff insAll_contains check_of_checkL direct_of_checkL gf192Soa_direct
 #assert_std_axioms owner_runs outputs_determined checkSyntax_iff admitReifiedSkewRatchet?_isSome_iff ReifiedSkewRatchetCert.ratchets ransom_free_exit
   not_admitted_of_not_direct sat_rows sat_rows_of lockedPay_never_direct lockedPay_refused wrapping_shift_refuted gf192_same books
   principal_conservation_under_any_ratchet_sequence prizes_bounded refund_leaves_prizes drop_le_cost same_statement keeps_direct owner_exit_after
-  no_locked taken_is_leg_or_collision front_run_refused claimed_of_checkSyntax flagship_claimed flagship_taken taken_for_its_finder_only
+  no_locked taken_is_leg_or_collision certificate_names_one_finder claimed_of_checkSyntax flagship_claimed flagship_taken taken_for_its_finder_only
 
 end PanZk.ZkLean.SkewRatchetBounty

@@ -208,15 +208,6 @@ theorem sealed_offer_is_paid {T C R : Type} {Z : Sealing T (Offer P) C R} {Can :
   ⟨hide seats shut.below front _ can,
     Sealing.no_better (Lost := fun l => ¬ Paid S w x (played S w l)) hide shut reads can' fun _ lost idle => lost (paid_of_idle takes idle)⟩
 
-/-- **The passes of an offer do for whoever names themselves**: the same list is accepted under any finder. -/
-theorem replays_any_finder {A : Asks} {c : Claim} {p : ReplayProof} (ok : (replays A).accepts c p = true) (finder : Key) :
-    (replays A).accepts { c with finder := finder } ⟨{ c with finder := finder }, p.passes⟩ = true := by
-  obtain ⟨goal, passes⟩ := p
-  have e : goal = c := (replays A).checked_goal ok
-  subst e
-  simp only [Checker.accepts, Bool.and_eq_true, decide_eq_true_eq] at ok ⊢
-  exact ⟨rfl, ok.2⟩
-
 /-- **On a board that all can read the thief is paid**, by the checker that replays passes: it writes the same passes under its own name, is ahead, has the whole prize, and
 the offer that it copied is not taken. -/
 theorem open_offer_is_front_run {S : Setting M ReplayProof} (replayed : S.checker = replays S.asks) {x : Offer ReplayProof} (takes : Takes S w x)
@@ -228,7 +219,10 @@ theorem open_offer_is_front_run {S : Setting M ReplayProof} (replayed : S.checke
   have ty : Takes S w y := ⟨takes.current, rfl, by
     have p := takes.proved
     rw [replayed] at p ⊢
-    exact replays_any_finder p thief⟩
+    have goal : x.proof.goal = x.claim := (replays S.asks).checked_goal p
+    have copy := (tooth_replay_fixes_finder S.asks x.proof (by rw [goal]; exact p) thief (by rw [goal]; exact other)).2
+    rw [goal] at copy
+    exact copy⟩
   have one : played S w [y] = w.after S x.claim.new thief := by
     show offered S w y = _
     unfold offered
@@ -621,7 +615,7 @@ set_option maxRecDepth 8000 in
 end Lap
 
 #assert_std_axioms Sealing.chances_mono Sealing.chances_eq_zero Shut.below Sealing.no_better
-#assert_std_axioms Loop.offered_turns Loop.played_turns Loop.played_idle Loop.paid_of_idle Loop.sealed_offer_is_paid Loop.replays_any_finder Loop.open_offer_is_front_run
+#assert_std_axioms Loop.offered_turns Loop.played_turns Loop.played_idle Loop.paid_of_idle Loop.sealed_offer_is_paid Loop.open_offer_is_front_run
 #assert_std_axioms SkewRatchetBounty.ReifiedSkewRatchetCert.lighter Skew.after_leg Skew.played_run Skew.run_cost Skew.played_idle Skew.paid_of_idle Skew.sealed_offer_is_paid Skew.open_offer_is_front_run
 #assert_std_axioms one_seat_sees_nothing pad_hides pad_reads two_seats_open shut_before_the_lock insAll_mem runs_of_checkL demo_runs demo_accepted lap_funded demo_takes one_lap demo_is_paid
   demo_is_stolen_in_the_open

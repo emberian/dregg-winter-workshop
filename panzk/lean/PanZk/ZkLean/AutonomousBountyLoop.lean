@@ -25,10 +25,10 @@ of a number, and only its author would have it. `Brain.runs` closes that: the or
 (`Circuit.runOkFast`), so whoever has the prompt has the witness (`anybody_runs_it`). The inputs are among the first `given` public words: a brain
 that took its own answer as an input would be one that nobody can run.
 
-**What naming the finder does.** A fixed proof names one finder (`front_run_refused`). Only that finder is
+**What naming the finder does.** A fixed proof names one finder (`proof_names_one_finder`). Only that finder is
 credited (`finder_is_paid`), and a successful offer cannot be taken again (`no_second_prize`). A replay proof contains
 a claim and a public list of passes. A second finder can put their name into a new proof using the same passes
-(`tooth_replay_fixes_finder`). Keeping offers sealed until their place in the ledger is fixed lies outside this model.
+(`tooth_replay_fixes_finder`). Offers are therefore sent sealed until their place in the ledger is fixed, and `PanZk.ZkLean.SealedBounty` says what that gives.
 
 **What this does not say.** That the agent's brain names only the brain in force is a condition of `Turn.act`: a mind is its own choice, and
 nothing in the ledger holds it to its bounty. The bounds on money hold without it (`reserve_never_touched`).
@@ -559,7 +559,7 @@ theorem earned_by_an_offer (h : Turn S u v) {k : Key} (more : v.earned k ≠ u.e
 
 /-- A fixed proof determines the claim and the recipient across all accepting worlds.
 Changing the envelope owner and claim finder together still fails. -/
-theorem front_run_refused {x : Offer P} (accepted : Takes S w x) :
+theorem proof_names_one_finder {x : Offer P} (accepted : Takes S w x) :
     (∀ c, S.checker.accepts c x.proof = true → c = x.claim) ∧
     (∀ y : Offer P, y.proof = x.proof → Takes S v y → y.owner = x.owner ∧ y.claim.finder = x.claim.finder) ∧
     (∀ thief, thief ≠ x.claim.finder →
@@ -649,6 +649,6 @@ changing the proof's own goal as well lets a second finder replay them. -/
 #assert_std_axioms tooth_fabricated_schedule tooth_replay_fixes_finder
 #assert_std_axioms Checker.checked_goal Checker.sound nomination_source Turn.agent Kept.refl Kept.trans Turn.kept Turn.thinks
 #assert_std_axioms anybody_runs_it one_thought Turns.append Turns.agent Turns.kept mind_changes Turns.thinks adopted_in_its_time IsMembrane.of_same IsMembrane.gives
-  self_optimizing_agent_ratchet_converges_and_preserves_floor settles finder_is_paid earned_by_an_offer front_run_refused no_second_prize no_ransom
+  self_optimizing_agent_ratchet_converges_and_preserves_floor settles finder_is_paid earned_by_an_offer proof_names_one_finder no_second_prize no_ransom
 
 end PanZk.ZkLean.AutonomousBountyLoop
