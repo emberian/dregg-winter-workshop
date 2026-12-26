@@ -4,7 +4,6 @@ premise never established	SolanaLift.Asm.Tower.Acc	meant: the product kernel's l
 premise never established	SolanaLift.Asm.Tower.ZerosOk	run: the runtime's zeroed stack beyond every frame
 premise never established	SolanaLift.Compile.Bushel.Chk.fits	size: comparison offsets within reach of the base register
 premise never established	SolanaLift.Compile.Bushel.Chk.inBuf	size: comparison bytes inside the input
-premise never established	SolanaLift.Consensus.Finality.Runs	run: the chain statement records what Svm computed at each bank
 premise never established	SolanaLift.Consensus.Finality.Within	run: each block's limits against its bank
 premise never established	SolanaLift.LastProof.HashSpec.Agree	meant: the invariant of run_val over a straight-line piece; hash_vals_at starts it with no room known
 premise never established	SolanaLift.LastProof.Opening.OpeningSound	cited: WHIR round-by-round soundness (ePrint 2024/1586) with the Johnson-regime bounds of 2026/2056 Thm 5.12
@@ -41,7 +40,6 @@ premise never established	SolanaLift.SolanaSquared.Recorded	meant: the queue of 
 premise never established	SolanaLift.SolanaSquared.Settled	run: the life of the vault: opened over an empty ledger, then batches its receiver checked (Checks) and other Moves
 premise never established	SolanaLift.SolanaSquared.Whole.Broke	trust: four located events: a hash collision, a record-address collision, unlucky coins, a taken proof of no run
 premise never established	SolanaLift.SolanaSquared.Whole.Run	run: the batches that the ledger applied, one after another (applyAll); Run.append chains them
-premise never established	SolanaLift.SolanaSquared.Whole.RunsAsSolana	trust: L1's program for claims carries a message out as Solana's runtime does; Whole/Fields shows that it can fail
 premise never established	SolanaLift.SolanaSquared.Whole.Shown	run: L1 took this proof, and its statement has the vault's two roots and what is new in its queue
 premise never established	SolanaLift.SolanaSquared.Whole.Solanas	run: the account is one of Solana's, not one under a key of the ledger's own
 premise never established	SolanaLift.Surface.Agree	meant: the invariant of A.tidy_run on the labels; Agree.cons keeps it from the empty lists
@@ -64,7 +62,6 @@ premise never established	SolanaLift.Vault.Permuted	run: the permutation was app
 premise never established	SolanaLift.Vault.Queued	meant: the invariant of the loop of turns; entry_turned keeps it, resolve's own check starts it
 premise never established	SolanaLift.Vault.Right	run: the books are right of each account before the instruction; ran_feet reads it off BooksOf
 premise never established	SolanaLift.Vault.Settle.GoesOn	run: the header that is settled goes on from where the vault is
-premise never established	SolanaLift.Vault.Settle.HeaderSays	trust: who certified a header without a step ledger, that it is of some exits
 premise never established	SolanaLift.Vault.Settle.Others	run: whoever settles names different accounts
 premise never established	SolanaLift.Vault.Settle.ZeroBytes	run: the bytes of the header, or of the vault, that say nothing are zero (fields of GoesOn)
 premise never established	SolanaLift.Vault.Some_	meant: the half of Mine about entries, that each is of something; it holds of the first port and sent_port keeps it

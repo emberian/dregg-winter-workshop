@@ -143,8 +143,28 @@ end
   exact ne e.symm
 
 /-- L1 that carries nothing out meets it, as a vault does that takes batches of the closed book alone. -/
-example {M : Type} {r : Reading} {name : Svm.Pubkey → PanZk.Zkvm.SolanaSquared.Key} {N : Native M} (none_ : ∀ m, N.carries m = none) : RunsAsSolana r name N := fun m _ _ _ c => by
+theorem RunsAsSolana.of_no_carries {M : Type} {r : Reading} {name : Svm.Pubkey → PanZk.Zkvm.SolanaSquared.Key} {N : Native M} (none_ : ∀ m, N.carries m = none) : RunsAsSolana r name N := fun m _ _ _ c => by
   rw [none_ m] at c; cases c
+
+/-- Under a closed book, a transaction presented as a native carry cannot
+produce even one ledger write. This uses the ledger's admission rule at the
+actual pre-state, independently of how account names are interpreted. -/
+theorem no_carried_writes {M : Type} {N : Native M} (none_ : ∀ m, N.carries m = none)
+    {H : Comp} {Q : Asked} {π : Permutation} {cfg : Config} {inst : Dg}
+    {s s' : L2State} {e : PanZk.Zkvm.SolanaSquared.Exec (Evident M)} {m : M}
+    (ev : e.evidence = .bytecode (.inl (.tx m)))
+    (applied : PanZk.Zkvm.SolanaSquared.apply cfg (everything H Q π N inst) s (.exec e) = some s') :
+    e.writes = [] := by
+  classical
+  rcases (PanZk.Zkvm.SolanaSquared.clear_some
+    (PanZk.Zkvm.SolanaSquared.exec_clears applied).2).2.1 with empty | accepted
+  · exact empty
+  · rw [ev] at accepted
+    obtain ⟨tx, fee, items, slot, carried, _⟩ := of_decide_eq_true accepted
+    rw [none_ m] at carried
+    cases carried
+
+#assert_std_axioms RunsAsSolana.of_no_carries no_carried_writes
 
 /-! ## The program and its life -/
 

@@ -4,6 +4,8 @@ import Solana.Root
 import Solana.Consensus
 import Solana.AlpenglowBlock
 import Solana.SlotReceipt
+import Dsig.Tactics.StdAxioms
+import Dsig.Tooth
 
 /-!
 # Svm's execution of a chain of blocks, finalized, is what a receipt states
@@ -83,7 +85,25 @@ structure Limits (b : Svm.SlotBank) (slot : Nat) (blk : Svm.Block) (o : Svm.Bloc
 /-- The limits of every block of a run, each against the bank it runs on. -/
 def Within : Svm.SlotBank → List (Nat × Svm.Block) → List Svm.BlockOutcome → Prop
   | b, (slot, blk) :: rest, o :: os => Limits b slot blk o ∧ Within o.bank rest os
-  | _, _, _ => True
+  | _, [], [] => True
+  | _, _, _ => False
+
+/-- A missing or extra outcome cannot pass the per-block limits. -/
+#tooth tooth_within_wrong_count : ∀ {b : Svm.SlotBank} {sched : List (Nat × Svm.Block)}
+    {os : List Svm.BlockOutcome}, sched.length ≠ os.length → ¬ Within b sched os := by
+  intro b sched
+  induction sched generalizing b with
+  | nil =>
+    intro os ne within
+    cases os with
+    | nil => exact ne rfl
+    | cons _ _ => exact within
+  | cons pair rest ih =>
+    obtain ⟨slot, blk⟩ := pair
+    intro os ne within
+    cases os with
+    | nil => exact within
+    | cons o os => exact ih (b := o.bank) (os := os) (fun h => ne (congrArg Nat.succ h)) within.2
 
 /-- The state a run ends at: the last outcome's bank and hash, or the start if there is none. -/
 def final (b : Svm.SlotBank) (h : ByteArray) : List Svm.BlockOutcome → State
@@ -108,6 +128,39 @@ theorem Runs.length : ∀ {b : Svm.SlotBank} {sched : List (Nat × Svm.Block)} {
   | _, [], _ :: _, _, h | _, [], [], _ :: _, h | _, _ :: _, [], _, h | _, _ :: _, _ :: _, [], h =>
     h.elim
 
+/-- Construct the first receipt block from the executed child. The same change
+table witnesses the per-account specification and the lattice transition. The
+size, hard fork and change limits are exactly the checks of the block loader. -/
+theorem single_run {b : Svm.SlotBank} {h : ByteArray} {slot : Nat} {blk : Svm.Block}
+    {o : Svm.BlockOutcome} (run : Svm.executeBlock (b.child h slot) blk = .ok o)
+    (size : b.lthash.size = 2048)
+    (noFork : ∀ f ∈ b.hardForks, ¬ (b.slot < f.1 ∧ f.1 ≤ slot))
+    (last : blk.blockhash.size = 32) (sig : o.bank.signatureCount < 2 ^ 64)
+    (fits : ∀ k a, o.bank.account k ≠ b.account k → (b.account k = some a ∨ o.bank.account k = some a) →
+      a.lamports < 2 ^ 64 ∧ a.data.size ≤ PanZk.Solana.maxData)
+    (few : ∀ K : List Svm.Pubkey, K.Nodup → (∀ k ∈ K, o.bank.account k ≠ b.account k) → K.length ≤ 65536) :
+    ∃ x : Block, Runs b [(slot, blk)] [o] [x] ∧
+      Chain (stateOf b h) [x] (stateOf o.bank o.bankHash) := by
+  obtain ⟨cs, mem, step⟩ := executeBlock_step b h slot blk o run noFork size last sig fits few
+  exact ⟨⟨UInt64.ofNat o.bank.signatureCount, Sha256.bytes blk.blockhash, cs⟩,
+    ⟨rfl, rfl, mem, trivial⟩, Chain.snoc (Chain.nil _) (Solana.Step.step_of_table step)⟩
+
+/-- The next run must start at the bank returned by the very first block. -/
+theorem Runs.prepend {b : Svm.SlotBank} {slot : Nat} {blk : Svm.Block} {o : Svm.BlockOutcome}
+    {x : Block} {rest : List (Nat × Svm.Block)} {os : List Svm.BlockOutcome} {xs : List Block}
+    (first : Runs b [(slot, blk)] [o] [x]) (tail : Runs o.bank rest os xs) :
+    Runs b ((slot, blk) :: rest) (o :: os) (x :: xs) :=
+  ⟨first.1, first.2.1, first.2.2.1, tail⟩
+
+/-- Changing the first receipt blockhash breaks agreement even when the
+number of blocks, all signatures and all account images are unchanged. -/
+#tooth tooth_runs_wrong_blockhash : ∀ {b : Svm.SlotBank} {slot : Nat} {blk : Svm.Block}
+    {o : Svm.BlockOutcome} {x : Block} {rest os xs},
+    x.last ≠ Sha256.bytes blk.blockhash →
+    ¬ Runs b ((slot, blk) :: rest) (o :: os) (x :: xs) := by
+  intro _ _ _ _ _ _ _ _ ne run
+  exact ne run.2.1
+
 /-- **A run of Svm is a chain of the chain statement.** From the state of the finished bank `b`
 with hash `h` to the state the run ends at, through blocks that are Svm's (`Runs`). -/
 theorem chain_of_run : ∀ (sched : List (Nat × Svm.Block)) (b : Svm.SlotBank) (h : ByteArray)
@@ -128,14 +181,13 @@ theorem chain_of_run : ∀ (sched : List (Nat × Svm.Block)) (b : Svm.SlotBank) 
         simp only [ho, hr, Except.ok.injEq] at run
         subst run
         obtain ⟨lim, within'⟩ := within
-        obtain ⟨cs, mem, step⟩ :=
-          executeBlock_step b h slot blk o ho lim.noFork size lim.last lim.sig lim.fits lim.few
+        obtain ⟨x, first, step⟩ :=
+          single_run (b := b) (h := h) (slot := slot) ho size lim.noFork lim.last lim.sig lim.fits lim.few
         have size' : o.bank.lthash.size = 2048 := (Tracks.executeBlock ho).size size
         obtain ⟨xs, runs, chain⟩ := chain_of_run rest o.bank o.bankHash os' hr size' within'
-        let x : Block := ⟨UInt64.ofNat o.bank.signatureCount, Sha256.bytes blk.blockhash, cs⟩
-        have first : Chain (stateOf b h) [x] (stateOf o.bank o.bankHash) :=
-          Chain.snoc (Chain.nil _) (Solana.Step.step_of_table step)
-        exact ⟨x :: xs, ⟨rfl, rfl, mem, runs⟩, chain_append first chain⟩
+        exact ⟨x :: xs, first.prepend runs, chain_append step chain⟩
+
+#assert_std_axioms tooth_within_wrong_count single_run Runs.prepend tooth_runs_wrong_blockhash chain_of_run
 
 /-- The 32-byte inner hash opening the finished bank `b` at blockhash `bh`. -/
 def finishedInner (b : Svm.SlotBank) (bh : ByteArray) : List UInt8 :=
