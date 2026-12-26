@@ -2028,6 +2028,28 @@ fn a_deposit_that_no_batch_can_take_in_is_refused() {
 }
 
 /// A node whose vault was opened for another ledger, or for proofs under another key, takes nothing from L1, and without that it signs no header.
+/// Many producers open their vault on the program that `keygen` names for their network, however it settles. One settled by proof was opened with what Lean's program reads of a roster, and that
+/// program cannot open it for want of other instructions, so none could.
+#[test]
+fn many_producers_open_their_vault_however_it_settles() {
+    for execution in [L1ExecutionKind::CommitteeFastPath, L1ExecutionKind::in_room("open")] {
+        let dir = tempfile::tempdir().unwrap();
+        let options = KeygenOptions {
+            producers: vec![30, 25, 25, 20], committee_size: 4, fault_bound: 1, slot_orders: true, seats: 5, relays: Some(0), max_seqs: 4, max_rounds: 1, ticket_bits: 0, pool: false, execution,
+            ..KeygenOptions::new(dir.path().join("net"))
+        };
+        let made = generate_cluster_configs(&options).unwrap();
+        let lean = crate::vault_program::lacks(&made.manifest).is_empty();
+        let so = if lean { crate::vault_program::LEAN.to_vec() } else { program() };
+        if !lean && so == crate::vault_program::LEAN {
+            continue;
+        }
+        let l = crate::cli::bootstrap_l1(&made.manifest, &so, &made.keys_dir).unwrap();
+        let s = l.observe_vault().unwrap();
+        assert!(s.seq == 0 && !s.frozen && made.manifest.is_with(&s.roster.to_handoff().unwrap()), "{s:?}");
+    }
+}
+
 #[test]
 fn a_vault_of_another_ledger_is_not_the_networks() {
     use crate::config::RoleConfig;

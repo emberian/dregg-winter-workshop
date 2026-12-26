@@ -271,18 +271,15 @@ fn multi_seat_keygen_enables_tickets_flow_keys_and_two_relays() {
     assert_eq!(m.trampoline_program_id().unwrap(), Some([0x7a; 32]));
     assert_eq!(m.cipherclerk_network_json().unwrap()["trampoline"], serde_json::json!(hex::encode([0x7a; 32])));
     assert_eq!(m.cipherclerk_network_json().unwrap()["rosterOrQaxRoot"], serde_json::json!(hex::encode(m.roster_or_qax_root().unwrap())));
-    // CommitteeFastPath multi-producer vaults keep all-zero iBody for legacy sbf OPEN,
-    // while L1ZkProof multi-seat vaults pack trampoline_program_id at [8..40] and roster_or_qax_root at [40..72].
-    assert_eq!(m.vault_committee().unwrap(), [0u8; dsig_solana_wire::bridge_vault::HANDOFF_BODY]);
-    let mut proved_m = m.clone();
-    proved_m.execution = L1ExecutionKind::in_room(ROOM);
+    // The Rust program opens a vault of producers with no committee at all. Lean's has the trampoline and the roster there, and is the vault's once it has all that a network sends.
+    let none = [0u8; dsig_solana_wire::bridge_vault::HANDOFF_BODY];
+    assert_eq!(m.vault_committee().unwrap(), none);
+    let proved_m = NetworkManifest { execution: L1ExecutionKind::in_room(ROOM), ..m.clone() };
     let body = proved_m.vault_committee().unwrap();
-    assert_eq!(&body[..8], &[0u8; 8]);
-    assert_eq!(&body[8..40], &[0x7a; 32]);
-    assert_eq!(&body[40..72], &m.roster_or_qax_root().unwrap());
-    assert_eq!(&body[72..], &[0u8; 44]);
+    let of_lean = [&[0; 8][..], &[0x7a; 32], &m.roster_or_qax_root().unwrap(), &[0; 44]].concat();
+    assert_eq!(body[..], if crate::vault_program::lacks(&proved_m).is_empty() { of_lean } else { none.to_vec() });
     let held = dsig_solana_wire::bridge_vault::Handoff::from_body(m.vault_address().unwrap(), &body);
-    assert!(proved_m.is_with(&held) && !m.is_with(&held));
+    assert!(proved_m.is_with(&held));
     assert_eq!(m.producers.as_ref().unwrap().list.len(), 4);
 
     // Single-use GGM ticket slab (4096 tickets, threshold 3 of 4 seats) opens cleanly on every seat.

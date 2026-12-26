@@ -513,15 +513,15 @@ impl NetworkManifest {
     }
 
     /// The `OPEN (32)` `iBody` (`116` bytes) that the vault on L1 goes by at first:
-    /// - For a proof-settled multi-seat vault (`producers.is_some()` + `L1ZkProof`, targeting Lean `vault_node.so`):
+    /// - For a proof-settled multi-seat vault (`producers.is_some()` + `L1ZkProof`) on Lean's `vault_node.so`, once that has every instruction which such a network sends ([`crate::vault_program::lacks`]):
     ///   `iBody[0..8) = 0`, `iBody[8..40) = trampoline_program_id` (`V_TRAMPOLINE_PROGRAM = 178`),
     ///   `iBody[40..72) = roster_or_qax_root` (`V_ROSTER_OR_QAX_ROOT = 73`), `iBody[72..116) = 0`.
-    /// - For a legacy multi-producer vault (`CommitteeFastPath` / `StepLedgerRun`, targeting `solana_squared_sbf.so`): `[0; HANDOFF_BODY]`.
+    /// - For any other vault of many producers, which is on `solana_squared_sbf.so`: `[0; HANDOFF_BODY]`. That program opens none with another body but a committee's.
     /// - For a single-sequencer committee vault: `Handoff::body()`.
     pub fn vault_committee(&self) -> Result<[u8; HANDOFF_BODY], String> {
         if self.producers.is_some() {
             let mut body = [0u8; HANDOFF_BODY];
-            if matches!(self.execution, L1ExecutionKind::L1ZkProof { .. }) {
+            if matches!(self.execution, L1ExecutionKind::L1ZkProof { .. }) && crate::vault_program::lacks(self).is_empty() {
                 if let Some(tramp) = self.trampoline_program_id()? {
                     body[8..40].copy_from_slice(&tramp);
                 }
