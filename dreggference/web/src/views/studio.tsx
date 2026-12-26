@@ -142,7 +142,7 @@ function Make(p: { chain: Chain; session: Session; all: () => readonly Held[]; r
           <button type="button" class="primary big" disabled={!p.ready() || !drawn() || drawn()!.of !== draft() || full()} onClick={() => void mint.start()}>{session.me() ? "Mint it" : "Open wallet and mint"}</button></Show>
         <Outcome of={mint} />
         <div class="studio-seed">
-          <small>Minting is free. <Show when={p.room()}>{n => full() ? "The collection is full." : `${count(n() - p.all().length)} of ${count(n())} places left.`}</Show></small>
+          <small>Minting is free. <Show when={p.room()}>{n => <>{full() ? "The collection is full." : `${count(n() - p.all().length)} of ${count(n())} places left.`}</>}</Show></small>
           <button type="button" class="text" aria-expanded={open()} onClick={() => setOpen(!open())}>{open() ? "Hide the seed" : "Show the seed"}</button>
         </div>
         <Show when={open()}><Field name="Secret seed" value={draft()?.seed ?? ""} set={seed => change({ seed })} area help={short() ? "Use a longer secret. The public digest lets people check their guesses." : "Enter text or 64 lowercase hexadecimal digits. The seed stays in this browser."} /></Show>

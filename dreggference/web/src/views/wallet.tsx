@@ -145,7 +145,7 @@ function Holdings(p: Personal & { me: Me }) {
         <h3>On Solana</h3>
         <Facts of={[
           ["Address", <Copy text={me.address} what="your Solana address" />],
-          ["Solana balance", <Show when={good(session.view()?.solana)} fallback={bad(session.view()?.solana) ?? "Reading…"}>{s => sol(s().balance)}</Show>],
+          ["Solana balance", <Show when={good(session.view()?.solana)} fallback={bad(session.view()?.solana) ?? "Reading…"}>{/* An element: Show runs a child that is a bare value once, and it never changes after. */ s => <>{sol(s().balance)}</>}</Show>],
         ]} />
         <Show when={second.latest}>{a => <>
           <h3>Payments and apps</h3>
