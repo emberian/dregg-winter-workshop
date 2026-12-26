@@ -180,6 +180,10 @@ fn guest(v: SbpfVersion, code: Vec<u64>, ro: Vec<u8>, regions: Vec<Region>, inpu
 // Fixed-point interest accrual. Each iteration spills and reuses the current
 // principal at [r10-8] inside the same basic block.
 fn interest() -> Case {
+    accrual(1_000_000, 37)
+}
+
+fn accrual(principal: u64, rounds: u64) -> Case {
     let v = SbpfVersion::V3;
     guest(
         v,
@@ -199,7 +203,7 @@ fn interest() -> Case {
         ],
         vec![],
         vec![(0, 16, true)],
-        &[1_000_000, 37],
+        &[principal, rounds],
     )
 }
 
@@ -419,6 +423,13 @@ fn mapped_guests() {
     let t = record("interest", 0, interest(), 0);
     let expected = (0..37).fold(1_000_000u64, |p, _| p + ((p * 97) >> 16));
     assert_eq!(t.post_ram[&INPUT], expected);
+    // Both multiplication and the final addition wrap at the first step.
+    for n in [1u64, 2] {
+        let t = record("interest", n as usize, accrual(u64::MAX, n), 0);
+        let x = (0..n).fold(u64::MAX, |x, _| x.wrapping_add(x.wrapping_mul(97) >> 16));
+        assert_eq!(t.post_ram[&INPUT], x);
+        assert_eq!(t.cu_used, 5 + 7 * n);
+    }
     for (k, (tag, dec, exit_code)) in [(3, 6, 0), (12, 6, 0), (9, 6, 0), (12, 7, 18)]
         .into_iter()
         .enumerate()

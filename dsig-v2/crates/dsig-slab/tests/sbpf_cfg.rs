@@ -155,6 +155,26 @@ fn sbpf_cfg_interest() {
     println!("interest active_twist=40 stack={stack} capacity=64 final_reads=2");
     let proof = check(&k, &w, &s, &cover, HIDE);
     mutations(&k, &s, &cover, &proof);
+    // A one- or two-iteration wraparound must use this same registration
+    // and the same padded cover as 37 iterations.
+    for n in [1u64, 2] {
+        let data = |x: u64| [x.to_le_bytes(), n.to_le_bytes()].concat();
+        let x = (0..n).fold(u64::MAX, |x, _| x.wrapping_add(x.wrapping_mul(97) >> 16));
+        if n == 1 {
+            assert_eq!(x, 0x0000fffffffffffe);
+        }
+        let short = statement(data(u64::MAX), data(x), 0, 5 + 7 * n, 0);
+        let bytes = read("interest", &format!("wit{n}"));
+        check(&k, &bytes, &short, &cover, HIDE);
+    }
+    // Change the branch displacement in the registered text table. Even
+    // a caller that recomputes the new key cannot reuse the old proof.
+    let mut table = read("interest", "key");
+    let elf_size = u32::from_le_bytes(table[8..12].try_into().unwrap()) as usize;
+    table[32 + elf_size + 8 * 8 + 2] ^= 1;
+    assert!(Key::from_bytes(&table, &k.mosvk()).is_err());
+    let wrong = Key::register(&table).unwrap();
+    assert!(wrong.verify(&s, &cover, HIDE, &proof).is_err());
     // First stack read must see zero. Next stack read must see the previous spill.
     let mut rng = XofRng::from_os().unwrap();
     for i in [2, 3] {
@@ -472,6 +492,13 @@ fn sbpf_cfg_spl_token() {
             counts.iter().sum::<usize>(),
             cells.len()
         );
+        for mode in [
+            Mode::Transparent(BinTarget::Everyday80),
+            Mode::Transparent(BinTarget::Qrom128),
+            Mode::Hiding(BinZkProfile::Standard128),
+        ] {
+            check(&k, w, s, &shape, mode);
+        }
         let proof = check(&k, w, s, &shape, HIDE);
         let mut altered = s.clone();
         altered.accounts[1].after[64] ^= 1;
