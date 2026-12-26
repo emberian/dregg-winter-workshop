@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import RvLift.Cfg.Wire
+import RvLift.Arx.PlanSound
 import RvLift.Isa.StepLemmas
 
 /-!
@@ -93,6 +94,145 @@ def Covered (book : CfgBook) : Nat → State → Prop
       aligned2 s.pc = true ∧ decodeAt s = some (r.ins,r.len)) ∧
     Covered book n (step s)
 
+/-- A legal image parcel. This mentions only the ELF, the ISA and the
+current pc. It makes no assumption about the table built by the lifter. -/
+def ImageFetch (e : Elf) (s : State) : Prop :=
+  aligned2 s.pc = true ∧
+  ∃ seg ∈ e.segments, executable seg = true ∧
+    seg.vaddr.toNat ≤ s.pc.toNat ∧ s.pc.toNat < seg.vaddr.toNat + seg.memsz.toNat ∧
+    ∃ ins len, decodeWord (e.codeWord s.pc) = some (ins,len) ∧
+      s.pc.toNat + len.toNat ≤ seg.vaddr.toNat + seg.memsz.toNat ∧
+      decodeAt s = some (ins,len)
+
+/-- Derive the dynamic part of ImageFetch from the very same port contract
+as the data instructions. For a two-byte instruction at the end of a
+segment, the next two bytes need not be immutable, mapped or even present. -/
+theorem imageFetch_of_portValid {e : Elf} {s : State} {ops : List Arx.PW}
+    {seg : Segment} {i : Instr} {len : Word}
+    (he : e.imageOk = true) (hs : seg ∈ e.segments) (hx : executable seg = true)
+    (ha : aligned2 s.pc = true) (hlo : seg.vaddr.toNat ≤ s.pc.toNat)
+    (hd : decodeWord (e.codeWord s.pc) = some (i,len))
+    (hfit : s.pc.toNat + len.toNat ≤ seg.vaddr.toNat + seg.memsz.toNat)
+    (hm : s.mem = Arx.portMem e.imageByte ops) (hv : Arx.PortValid e ops) :
+    ImageFetch e s := by
+  have hl : len = (if isWide ((e.codeWord s.pc).setWidth 16) then 4 else 2) := by
+    unfold decodeWord at hd
+    split at hd <;> rename_i hw
+    · cases hh : decode (e.codeWord s.pc) <;> simp [hh] at hd
+      simp [hw, ← hd.2]
+    · cases hh : decode16 ((e.codeWord s.pc).setWidth 16) <;> simp [hh] at hd
+      simp [hw, ← hd.2]
+  have hlen : 2 ≤ len.toNat ∧ len.toNat ≤ 4 := by
+    rw [hl]; split <;> decide
+  refine ⟨ha,seg,hs,hx,hlo,by omega,i,len,hd,hfit,?_⟩
+  simp only [Elf.imageOk, Bool.and_eq_true, List.all_eq_true] at he
+  have hseg := he.1 seg hs
+  simp only [Segment.fits, Bool.and_eq_true, decide_eq_true_eq] at hseg
+  simp only [executable, Bool.and_eq_true] at hx
+  have stable : ∀ j < len.toNat, s.mem (s.pc + BitVec.ofNat 64 j) =
+      e.imageByte (s.pc + BitVec.ofNat 64 j) := by
+    intro j hj
+    let x := s.pc + BitVec.ofNat 64 j
+    have hpos : x.toNat = s.pc.toNat + j := by
+      simp only [x, BitVec.toNat_add, BitVec.toNat_ofNat]
+      omega
+    have inside : seg.vaddr.toNat ≤ x.toNat ∧ x.toNat < seg.vaddr.toNat + seg.memsz.toNat := by
+      omega
+    have hit : (seg.byteAt x).isSome = true := by simp [Segment.byteAt, inside]
+    have rom : (e.romByte x).isSome = true := by
+      have anyRo : e.segments.any (fun t => t.flags &&& Elf.PF_W == 0 && (t.byteAt x).isSome) = true :=
+        List.any_eq_true.mpr ⟨seg, hs, by simp only [hx.2, hit, Bool.and_self]⟩
+      simp only [Elf.romByte, anyRo, ite_true, Option.isSome_some]
+    rw [hm]
+    exact Arx.portMem_far (fun _ hk => Arx.portKey_far hk rom) (Arx.portRun_of_valid hv)
+  rw [decodeAt_eq]
+  by_cases wide : isWide ((e.codeWord s.pc).setWidth 16)
+  · have h4 : len.toNat = 4 := by rw [hl, ite_eq_left wide]; rfl
+    have hword : fetch s = e.codeWord s.pc :=
+      Arx.read32_congr (fun j hj => stable j (by omega))
+    rw [hword, hd]
+  · have h0 : s.mem s.pc = e.imageByte s.pc := by simpa using stable 0 (by omega)
+    have h1 : s.mem (s.pc+1) = e.imageByte (s.pc+1) := stable 1 (by omega)
+    have hparcel : (fetch s).setWidth 16 = (e.codeWord s.pc).setWidth 16 := by
+      rw [← parcel_eq]
+      exact (Arx.read16_congr h0 h1).trans (parcel_eq {s with mem := e.imageByte})
+    rw [← hd]
+    simp [decodeWord, hparcel, wide]
+
+def TextRun (e : Elf) : Nat → State → Prop
+  | 0, _ => True
+  | n+1, s => s.status = .running → ImageFetch e s ∧ TextRun e n (step s)
+
+theorem textOf_decoded {e : Elf} {r : TextRow} (h : r ∈ textOf e) :
+    decodeWord (e.codeWord r.pc) = some (r.ins,r.len) := by
+  unfold textOf at h
+  obtain ⟨seg,_,hm⟩ := List.mem_flatMap.mp ((List.mergeSort_perm _ _).mem_iff.mp h)
+  unfold segmentText at hm
+  split at hm
+  · obtain ⟨j,_,hj⟩ := List.mem_filterMap.mp hm
+    unfold parcelRow at hj
+    dsimp only at hj
+    split at hj
+    · contradiction
+    · rename_i i l hd
+      split at hj
+      · cases hj; exact hd
+      · contradiction
+  · contradiction
+
+private theorem lookup_row (e : Elf) (r : TextRow)
+    (hd : decodeWord (e.codeWord r.pc) = some (r.ins,r.len)) :
+    ∀ (rs : List TextRow) (m : Std.HashMap Word TextRow),
+      (∀ t ∈ rs, t ∈ textOf e) → (r ∈ rs ∨ m[r.pc]? = some r) →
+      (rs.foldl (fun a t => a.insert t.pc t) m)[r.pc]? = some r
+  | [], m, _, h => by simpa using h
+  | t :: ts, m, sub, h => by
+    apply lookup_row e r hd ts _ (fun a ha => sub a (List.mem_cons_of_mem _ ha))
+    by_cases hp : t.pc = r.pc
+    · have ht := textOf_decoded (sub t (List.mem_cons_self ..))
+      rw [hp, hd] at ht
+      have he : t = r := by
+        cases r; cases t; simp_all only [Option.some.injEq, Prod.mk.injEq]
+      subst t
+      right; simp
+    · rcases h with h | h
+      · exact .inl ((List.mem_cons.mp h).resolve_left fun he => hp (congrArg TextRow.pc he.symm))
+      · right; simp [Std.HashMap.getElem?_insert, hp, h]
+
+/-- Every legal halfword entry is recoverable from the actual hash index.
+In particular the linear sweep need not have visited this pc. -/
+theorem fetch_complete {e : Elf} {s : State} (h : ImageFetch e s) :
+    ∃ r, (partitionElf e).fetch[s.pc]? = some r ∧ r.pc = s.pc ∧
+      aligned2 s.pc = true ∧ decodeAt s = some (r.ins,r.len) := by
+  obtain ⟨ha,seg,hs,hx,hlo,hhi,i,l,hd,hfit,hm⟩ := h
+  let r : TextRow := ⟨s.pc,i,l⟩
+  refine ⟨r,?_,rfl,ha,hm⟩
+  change (textIndex (textOf e))[r.pc]? = some r
+  apply lookup_row e r hd _ _ (fun _ h => h)
+  left
+  unfold textOf
+  apply (List.mergeSort_perm _ _).mem_iff.mpr
+  refine List.mem_flatMap.mpr ⟨seg,hs,?_⟩
+  rw [segmentText, ite_eq_left hx]
+  have heven : s.pc.toNat % 2 = 0 := by
+    have he := congrArg BitVec.toNat (beq_iff_eq.mp ha)
+    simp only [BitVec.extractLsb'_toNat, Nat.shiftRight_zero, BitVec.ofNat_eq_ofNat,
+      BitVec.toNat_ofNat, Nat.reducePow] at he
+    omega
+  let j := (s.pc.toNat - seg.vaddr.toNat) / 2
+  have hp : seg.vaddr.toNat + seg.vaddr.toNat % 2 + 2*j = s.pc.toNat := by
+    unfold j; omega
+  refine List.mem_filterMap.mpr ⟨j,List.mem_range.mpr (by omega),?_⟩
+  simp [parcelRow, hp, hd, hfit, r]
+
+theorem TextRun.covered {e : Elf} {s : State} {n : Nat} (h : TextRun e n s) :
+    Covered (partitionElf e) n s := by
+  induction n generalizing s with
+  | zero => trivial
+  | succ n ih =>
+    intro hs
+    exact ⟨fetch_complete (h hs).1, ih (h hs).2⟩
+
 /-- A universal fallback visit always suffices. In particular it can enter
 anywhere in the middle of an optimized block, even mid-diamond. -/
 theorem expand_complete (book : CfgBook) (n : Nat) (s : IState)
@@ -124,7 +264,7 @@ theorem expand_complete (book : CfgBook) (n : Nat) (s : IState)
         rw [he] at hn
         omega
 
-theorem cfgBook_complete {book : CfgBook} {input output : List UInt8} {n : Nat} {t : State}
+theorem complete_of_covered {book : CfgBook} {input output : List UInt8} {n : Nat} {t : State}
     (hc : Covered book n (book.elf.initState (input.map UInt8.toBitVec)))
     (hr : (run n (book.elf.initState (input.map UInt8.toBitVec))).2 = t)
     (hh : t.status = .halted 0) (ho : t.output = output.map UInt8.toBitVec) :
@@ -139,6 +279,15 @@ theorem cfgBook_complete {book : CfgBook} {input output : List UInt8} {n : Nat} 
     simpa [List.map_map, Function.comp_def] using h
   change u.status = .halted 0 at hh
   exact ⟨vs, by simp [accepts, he, hu, hh, out]⟩
+
+/-- Every successful ISA execution within the immutable executable image
+has an accepted schedule in the static book, regardless of its path. -/
+theorem cfgBook_complete {e : Elf} {input output : List UInt8} {n : Nat} {t : State}
+    (hc : TextRun e n (e.initState (input.map UInt8.toBitVec)))
+    (hr : (run n (e.initState (input.map UInt8.toBitVec))).2 = t)
+    (hh : t.status = .halted 0) (ho : t.output = output.map UInt8.toBitVec) :
+    ∃ vs, accepts (partitionElf e) input output vs = true :=
+  complete_of_covered hc.covered hr hh ho
 
 /-- The theorem used at export, including all checks made by runBook.
 The bytes claimed as public output come from the executed lane actions. -/
@@ -190,7 +339,7 @@ private def sample : State :=
       if r = 17 then ABI.callRead else if r = 12 then 7 else 0}
     (ecallExec s).reg 10 ≠ s.reg 12 := by decide
 
-#assert_std_axioms Net.valid_sat replay_sound expand_complete cfgBook_halts_sound cfgBook_complete
+#assert_std_axioms imageFetch_of_portValid fetch_complete textOf_decoded Net.valid_sat replay_sound expand_complete cfgBook_halts_sound cfgBook_complete
   proveInput_halts cfgKey_path_independent jalr_mask_order compressed_link short_read_count
 
 end RvLift.Cfg

@@ -19,22 +19,33 @@ structure CfgBook where
   hot : Std.HashMap Word Nat
   nets : Array Net
 
-def textOf (e : Elf) : List TextRow := Id.run do
-  let mut rows := #[]
-  for s in e.segments do
-    if s.flags &&& Elf.PF_X == 0 || s.flags &&& Elf.PF_W != 0 then continue
-    let lo := s.vaddr.toNat
-    let stop := lo + s.memsz.toNat
-    for pos in [lo + lo%2:stop:2] do
-      let pc := BitVec.ofNat 64 pos
-      let some (ins,len) := decodeWord (e.codeWord pc) | continue
-      if pos + len.toNat ≤ stop then rows := rows.push (TextRow.mk pc ins len)
-  return rows.toList.mergeSort (fun x y => x.pc ≤ y.pc)
+def executable (s : Segment) : Bool :=
+  s.flags &&& Elf.PF_X != 0 && s.flags &&& Elf.PF_W == 0
+
+def parcelRow (e : Elf) (s : Segment) (j : Nat) : Option TextRow :=
+  let lo := s.vaddr.toNat
+  let pos := lo + lo%2 + 2*j
+  let pc := BitVec.ofNat 64 pos
+  match decodeWord (e.codeWord pc) with
+  | none => none
+  | some (ins,len) =>
+    if pos + len.toNat ≤ lo + s.memsz.toNat then some ⟨pc,ins,len⟩ else none
+
+def segmentText (e : Elf) (s : Segment) : List TextRow :=
+  if executable s then
+    (List.range ((s.memsz.toNat + 1) / 2)).filterMap (parcelRow e s)
+  else []
+
+def textOf (e : Elf) : List TextRow :=
+  (e.segments.flatMap (segmentText e)).mergeSort (fun x y => x.pc ≤ y.pc)
+
+def textIndex (text : List TextRow) : Std.HashMap Word TextRow :=
+  text.foldl (fun (m : Std.HashMap Word TextRow) r => m.insert r.pc r) ∅
 
 def partitionElf (e : Elf) : CfgBook :=
   let text := textOf e
   let blocks := blocksOf e.entry.toBitVec text
-  let fetch := text.foldl (fun (m : Std.HashMap Word TextRow) r => m.insert r.pc r) ∅
+  let fetch := textIndex text
   let hot := (Array.range blocks.size).foldl (fun (m : Std.HashMap Word Nat) i =>
     match blocks[i]? with | some b => m.insert b.leader i | none => m) ∅
   ⟨e, text, fetch, blocks, hot, (blocks.map Superblock.compile).push R_step⟩

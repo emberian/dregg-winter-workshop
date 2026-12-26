@@ -31,6 +31,10 @@ private def bothArms : Bool := Id.run do
     unless t.visits.any (fun v => match v with
       | .fast j taken => j == i && taken == (byte == 0)
       | _ => false) do return false
+    let flipped := t.visits.map fun v => match v with
+      | .fast j taken => Visit.fast j (if j == i then !taken else taken)
+      | .one pc => .one pc
+    if accepts b [byte] t.output.data.toList flipped then return false
   -- Disabled lanes can carry arbitrary registers. Exercise an independent
   -- branch with no preceding load so the comparison sees nonzero advice.
   let s : Superblock :=
