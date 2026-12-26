@@ -35,7 +35,7 @@ mod tests {
         // ObliviousDirectoryAccount's independently computed genesis vector.
         let digest = snapshot.dir_state_commit().unwrap();
         let hex: String = digest.iter().map(|x| format!("{x:02x}")).collect();
-        assert_eq!(hex, "947c3a96c3a58593475a1964e72c46db4c1b169965540b060f447cf1b059b7ae8a3c5fe0ccd3ebe233868b89709b4a098a5e");
+        assert_eq!(hex, "0ceefb00eef02c10ba1c269d3e6034e475166090e457c60e683fe7abeeb257bbc119b82a374d5269f37e44b22bfa74456fa2");
         snapshot.context.toprf_key_commit = [0; 50];
         let state = snapshot.dir_state_commit().unwrap();
         let server = CompactServer::from_snapshot(&snapshot, None).unwrap();

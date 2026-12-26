@@ -601,6 +601,62 @@ pub struct EpochContext {
     pub batch_seq: u64,
 }
 
+/// The account commits to two histories which the live records alone
+/// cannot reconstruct. These values are inputs to the trusted state pin.
+#[derive(Clone, Copy)]
+pub struct AccountHistory {
+    pub nullifier_root: Digest50,
+    pub receipts_root: Digest50,
+    pub slot: u64,
+    pub force_window: u64,
+}
+
+impl AccountHistory {
+    fn empty(slot: u64, force_window: u64) -> Self {
+        Self {
+            nullifier_root: KEY_MIN,
+            receipts_root: KEY_MIN,
+            slot,
+            force_window,
+        }
+    }
+}
+
+/// The v3 account format shared with ObliviousDirectoryAccount.
+pub const DIR_STATE_PREIMAGE_BYTES: usize = 15 + 7 * DIGEST_BYTES + 4 * 8;
+pub type DirectoryPreimage = [u8; DIR_STATE_PREIMAGE_BYTES];
+
+fn account_fields(raw: &DirectoryPreimage) -> Result<(EpochContext, u64, AccountHistory), NamingError> {
+    let mut r = crate::wire::Reader(raw);
+    if r.take(15) != Some(b"DRGDIR/STATE/v3".as_slice()) {
+        return Err(BAD);
+    }
+    // The first three roots are checked by reconstruction.
+    r.take(3 * DIGEST_BYTES).ok_or(BAD)?;
+    let queue_head = r.fixed().ok_or(BAD)?;
+    let toprf_key_commit = r.fixed().ok_or(BAD)?;
+    let epoch = r.u64().ok_or(BAD)?;
+    let batch_seq = r.u64().ok_or(BAD)?;
+    let history = AccountHistory {
+        nullifier_root: r.fixed().ok_or(BAD)?,
+        receipts_root: r.fixed().ok_or(BAD)?,
+        slot: r.u64().ok_or(BAD)?,
+        force_window: r.u64().ok_or(BAD)?,
+    };
+    if !r.0.is_empty() || history.force_window == 0 {
+        return Err(BAD);
+    }
+    Ok((
+        EpochContext {
+            queue_head,
+            toprf_key_commit,
+            batch_seq,
+        },
+        epoch,
+        history,
+    ))
+}
+
 /// Records in slot order, excluding the sentinel. Each entry is a header
 /// followed by its exact sidecar. There are no server-supplied matrix
 /// parameters, masks, projections, bucket assignments or padding to trust.
@@ -609,6 +665,10 @@ pub struct VpirSnapshot {
     pub root: DirectoryRoot,
     pub context: EpochContext,
     pub entries: Vec<Vec<u8>>,
+    // A v1 directory epoch counts finalized batches. A living directory's
+    // epoch is the account's epoch, independent of its batch counter.
+    account_epoch: u64,
+    pub history: AccountHistory,
 }
 
 struct Index {
@@ -616,6 +676,7 @@ struct Index {
     records: SlotRecordMerkleTree,
     slots: BTreeMap<Digest50, usize>,
     headers: Vec<[u8; 32]>,
+    preimage: DirectoryPreimage,
     state: Digest50,
 }
 
@@ -625,8 +686,14 @@ fn split_entry(bytes: &[u8]) -> Result<(CompactRecordHeaderRow, &[u8]), NamingEr
 }
 
 impl Index {
-    fn build(depth: usize, epoch: u64, ctx: EpochContext, entries: &[Vec<u8>]) -> Result<Self, NamingError> {
-        if !(4..=32).contains(&depth) || entries.len() as u64 >= (1u64 << depth) {
+    fn build(
+        depth: usize,
+        epoch: u64,
+        ctx: EpochContext,
+        history: AccountHistory,
+        entries: &[Vec<u8>],
+    ) -> Result<Self, NamingError> {
+        if history.force_window == 0 || !(4..=32).contains(&depth) || entries.len() as u64 >= (1u64 << depth) {
             return Err(BAD);
         }
         let mut gaps = SortedGapTree::new(depth)?;
@@ -653,19 +720,28 @@ impl Index {
                 return Err(BAD);
             }
             records.set_leaf(i as u64 + 1, leaf);
+            // Translate only the account view. The Merkle and AEAD checks
+            // above use the actual on-wire sequence and lease.
+            let (seq, expiry) = if h.flags & ROW_FLAG_LIVING_RECORD == 0 {
+                let seq = h.record_seq.checked_add(1).ok_or(NamingError::RecordSeqOverflow)?;
+                let expiry = if h.mode_tag == 2 { u64::MAX } else { h.lease_expiry };
+                (seq, expiry)
+            } else {
+                (h.record_seq, h.lease_expiry)
+            };
             rec = tshake50(&[
                 b"DRGDIR/REC/v2",
                 &rec,
                 &h.name_key,
                 &[h.mode_tag],
-                &h.record_seq.to_le_bytes(),
+                &seq.to_le_bytes(),
                 &h.owner_principal_commit,
                 &ct,
                 &h.blob_digest,
-                &h.lease_expiry.to_le_bytes(),
+                &expiry.to_le_bytes(),
             ]);
             if h.mode_tag == 2 {
-                wheel = tshake50(&[b"DRGDIR/WHEEL/v2", &wheel, &h.lease_expiry.to_le_bytes(), &h.name_key]);
+                wheel = tshake50(&[b"DRGDIR/WHEEL/v2", &wheel, &expiry.to_le_bytes(), &h.name_key]);
             }
         }
         for entry in entries {
@@ -678,8 +754,8 @@ impl Index {
         let gap = ordered
             .iter()
             .fold(KEY_MIN, |acc, g| tshake50(&[b"DRGDIR/GAP/v2", &acc, &g.lo, &g.hi]));
-        let state = tshake50(&[
-            b"DRGDIR/STATE/v2",
+        let parts: [&[u8]; 12] = [
+            b"DRGDIR/STATE/v3",
             &gap,
             &rec,
             &wheel,
@@ -687,8 +763,15 @@ impl Index {
             &ctx.toprf_key_commit,
             &epoch.to_le_bytes(),
             &ctx.batch_seq.to_le_bytes(),
-        ]);
+            &history.nullifier_root,
+            &history.receipts_root,
+            &history.slot.to_le_bytes(),
+            &history.force_window.to_le_bytes(),
+        ];
+        let preimage: DirectoryPreimage = parts.concat().try_into().map_err(|_| BAD)?;
+        let state = tshake50(&[&preimage]);
         Ok(Self {
+            preimage,
             gaps,
             records,
             slots,
@@ -699,6 +782,37 @@ impl Index {
 }
 
 impl VpirSnapshot {
+    /// Project the legacy directory with empty history roots. Use `from_v1_account`
+    /// for a ledger with an ordered history. The native directory
+    /// does not expire handles or rotate a committee. Each finalized epoch
+    /// is one sealed batch. The caller supplies the account queue head.
+    pub fn from_v1_directory(dir: &ObliviousDirectory, queue_head: Digest50) -> Result<Self, NamingError> {
+        let context = EpochContext {
+            queue_head,
+            toprf_key_commit: KEY_MIN,
+            batch_seq: dir.directory_root().epoch,
+        };
+        Self::from_directory(dir, context)
+    }
+
+    /// Project a legacy directory using the ordered history roots from a
+    /// ledger opening. The legacy directory retains only a set of spent fees.
+    pub fn from_v1_account(dir: &ObliviousDirectory, preimage: &DirectoryPreimage) -> Result<Self, NamingError> {
+        let (ctx, _, history) = account_fields(preimage)?;
+        let mut snapshot = Self::from_v1_directory(dir, ctx.queue_head)?;
+        snapshot.history = history;
+        if snapshot.account_preimage()? != *preimage {
+            return Err(NamingError::StaleDirectory);
+        }
+        Ok(snapshot)
+    }
+
+    /// The exact bytes hashed by the directory account, after verifying both
+    /// native Merkle roots and every compact record.
+    pub fn account_preimage(&self) -> Result<DirectoryPreimage, NamingError> {
+        Ok(self.rebuild(&self.root)?.preimage)
+    }
+
     /// Publisher conversion. The account commitment also covers reader
     /// encapsulations which the legacy record Merkle tree does not include.
     pub fn from_directory(dir: &ObliviousDirectory, context: EpochContext) -> Result<Self, NamingError> {
@@ -715,6 +829,8 @@ impl VpirSnapshot {
         }
         Ok(Self {
             root: dir.directory_root(),
+            account_epoch: 0,
+            history: AccountHistory::empty(dir.current_slot(), dir.force_inclusion_window),
             context,
             entries,
         })
@@ -727,12 +843,26 @@ impl VpirSnapshot {
         context: EpochContext,
         entries: Vec<Vec<u8>>,
     ) -> Result<Self, NamingError> {
+        Self::living_at(scope, epoch, context, AccountHistory::empty(0, 16), entries, None)
+    }
+
+    fn living_at(
+        scope: [u8; 32],
+        epoch: u64,
+        context: EpochContext,
+        history: AccountHistory,
+        entries: Vec<Vec<u8>>,
+        expected: Option<&DirectoryPreimage>,
+    ) -> Result<Self, NamingError> {
         for e in &entries {
             if split_entry(e)?.0.flags & ROW_FLAG_LIVING_RECORD == 0 {
                 return Err(BAD);
             }
         }
-        let index = Index::build(32, epoch, context, &entries)?;
+        let index = Index::build(32, epoch, context, history, &entries)?;
+        if expected.is_some_and(|raw| *raw != index.preimage) {
+            return Err(NamingError::StaleDirectory);
+        }
         let root = DirectoryRoot::of_parts(
             scope,
             32,
@@ -741,34 +871,26 @@ impl VpirSnapshot {
             index.records.root(),
             [0; 32],
             epoch,
-            0,
+            history.slot,
         );
-        Ok(Self { root, context, entries })
+        Ok(Self {
+            root,
+            context,
+            entries,
+            account_epoch: epoch,
+            history,
+        })
     }
 
-    /// Rebuild from the exact directory account preimage. Its five digests
-    /// are the sorted gaps, records, lease wheel, queue and committee. Recompute
-    /// the first three and require the resulting commitment to match.
-    pub fn from_account(scope: [u8; 32], preimage: &[u8; 281], entries: Vec<Vec<u8>>) -> Result<Self, NamingError> {
-        let mut r = crate::wire::Reader(preimage);
-        if r.take(15) != Some(b"DRGDIR/STATE/v2".as_slice()) {
-            return Err(BAD);
-        }
-        r.take(3 * DIGEST_BYTES).ok_or(BAD)?;
-        let queue_head = r.fixed().ok_or(BAD)?;
-        let toprf_key_commit = r.fixed().ok_or(BAD)?;
-        let epoch = r.u64().ok_or(BAD)?;
-        let batch_seq = r.u64().ok_or(BAD)?;
-        let context = EpochContext {
-            queue_head,
-            toprf_key_commit,
-            batch_seq,
-        };
-        let snapshot = Self::living(scope, epoch, context, entries)?;
-        if snapshot.dir_state_commit()? != tshake50(&[preimage]) {
-            return Err(NamingError::StaleDirectory);
-        }
-        Ok(snapshot)
+    /// Rebuild from the exact directory account preimage. The reader compares
+    /// its hash with the certified pin before issuing a query.
+    pub fn from_account(
+        scope: [u8; 32],
+        preimage: &DirectoryPreimage,
+        entries: Vec<Vec<u8>>,
+    ) -> Result<Self, NamingError> {
+        let (context, epoch, history) = account_fields(preimage)?;
+        Self::living_at(scope, epoch, context, history, entries, Some(preimage))
     }
 
     /// Publisher computation. A reader must obtain this value independently.
@@ -783,7 +905,16 @@ impl VpirSnapshot {
         {
             return Err(NamingError::StaleDirectory);
         }
-        let index = Index::build(self.root.depth, self.root.epoch, self.context, &self.entries)?;
+        if self.history.slot != trusted_root.current_slot {
+            return Err(NamingError::StaleDirectory);
+        }
+        let index = Index::build(
+            self.root.depth,
+            self.account_epoch,
+            self.context,
+            self.history,
+            &self.entries,
+        )?;
         if index.gaps.root() != self.root.gap_root || index.records.root() != self.root.record_root {
             return Err(NamingError::StaleDirectory);
         }
@@ -1313,6 +1444,57 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn v1_account_projection_preserves_the_sealed_native_record() {
+        let mut dir = ObliviousDirectory::new(SCOPE, 8, 16).unwrap();
+        let (custody, owner) = make_test_custody(4);
+        let mut record = make_test_naming_record(&custody, 5);
+        record.lease_era = 0;
+        let key = [17; 50];
+        let sealed =
+            SealedNamingRecord::seal_with_key_and_nonce(&key, &[2; 32], &SCOPE, &owner, &record, [3; 24]).unwrap();
+        let slot = dir
+            .insert_authenticated_entry(key, [0; 32], owner, 0, 0, sealed.clone(), [7; 32])
+            .unwrap();
+        let root = dir.finalize_epoch(5).unwrap();
+        let snap = VpirSnapshot::from_v1_directory(&dir, [9; 50]).unwrap();
+        let raw = snap.account_preimage().unwrap();
+        assert_eq!(snap.root, root);
+        assert_eq!(snap.dir_state_commit().unwrap(), tshake50(&[&raw]));
+        let dig = CapabilityBlobStore::compute_digest(&sealed.to_bytes());
+        assert_eq!(
+            &raw[65..115],
+            &tshake50(&[
+                b"DRGDIR/REC/v2",
+                &KEY_MIN,
+                &key,
+                &[2],
+                &1u64.to_le_bytes(),
+                &owner,
+                &sealed.ct_digest(),
+                &dig,
+                &u64::MAX.to_le_bytes(),
+            ])
+        );
+        assert_eq!(
+            &raw[115..165],
+            &tshake50(&[b"DRGDIR/WHEEL/v2", &KEY_MIN, &u64::MAX.to_le_bytes(), &key])
+        );
+        assert_eq!(&raw[165..215], &[9; 50]);
+        assert_eq!(&raw[215..273], &[0; 58]);
+        assert_eq!(&raw[273..281], &root.epoch.to_le_bytes());
+        assert_eq!(&raw[381..389], &root.current_slot.to_le_bytes());
+        assert_eq!(&raw[389..], &16u64.to_le_bytes());
+        let mut account = raw;
+        account[281..331].copy_from_slice(&[22; 50]);
+        let imported = VpirSnapshot::from_v1_account(&dir, &account).unwrap();
+        assert_eq!(imported.account_preimage().unwrap(), account);
+        assert_ne!(imported.dir_state_commit().unwrap(), snap.dir_state_commit().unwrap());
+        let (h, blob) = split_entry(&snap.entries[0]).unwrap();
+        assert_eq!((h.record_seq, h.lease_expiry), (0, 0));
+        assert_eq!(h.legacy_entry(blob).unwrap(), *dir.entry_at_slot(slot).unwrap());
+    }
+
+    #[test]
     fn scoped_records_open_only_with_the_committed_sidecars() {
         let scope = tshake32(&[b"TEST/VPIR-COMPACT-DIET"]);
         let mut dir = ObliviousDirectory::new(scope, 16, 16).unwrap();
@@ -1440,7 +1622,7 @@ pub(crate) mod tests {
         assert_eq!(h.slot_idx, 1);
         // After removing the first entry the remaining registration occupies
         // the first live Merkle position, retaining its original signed slot.
-        let mut raw = b"DRGDIR/STATE/v2".to_vec();
+        let mut raw = b"DRGDIR/STATE/v3".to_vec();
         let first = tshake50(&[b"DRGDIR/GAP/v2", &KEY_MIN, &KEY_MIN, &h.name_key]);
         raw.extend(tshake50(&[b"DRGDIR/GAP/v2", &first, &h.name_key, &KEY_MAX]));
         raw.extend(tshake50(&[
@@ -1459,13 +1641,25 @@ pub(crate) mod tests {
         raw.extend(KEY_MIN);
         raw.extend(2u64.to_le_bytes());
         raw.extend(5u64.to_le_bytes());
-        let mut preimage: [u8; 281] = raw.try_into().unwrap();
+        raw.extend([33; 50]);
+        raw.extend([44; 50]);
+        raw.extend(6u64.to_le_bytes());
+        raw.extend(16u64.to_le_bytes());
+        let mut preimage: DirectoryPreimage = raw.try_into().unwrap();
         let s = VpirSnapshot::from_account(SCOPE, &preimage, vec![remaining]).unwrap();
         let server = crate::remote::active::RecordServer::from_account(SCOPE, &preimage, None, &s.entries).unwrap();
         let descriptor = &server.descriptor;
         let records = crate::remote::active::Records::read(descriptor, &crate::sha256(descriptor), &SCOPE).unwrap();
         assert_eq!(*records.root(), s.root);
         assert!(records.matches_account(&tshake50(&[&preimage])));
+        assert_eq!(s.root.current_slot, 6);
+        for i in [281, 331, 381, 389] {
+            let mut altered = preimage;
+            altered[i] ^= 1;
+            assert!(!records.matches_account(&tshake50(&[&altered])));
+            let fake = VpirSnapshot::from_account(SCOPE, &altered, s.entries.clone()).unwrap();
+            assert!(VpirActiveClient::new(&fake, &s.root, &tshake50(&[&preimage])).is_err());
+        }
         let (mirror, mut client) = pair(&s);
         let commit = tshake50(&[&preimage]);
         let got = client

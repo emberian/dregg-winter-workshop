@@ -9,7 +9,7 @@ use crate::vpir::{
     VpirCompactMirror, VpirSnapshot, COMPACT_RECORD_ROW_BYTES, ROW_FLAG_LIVING_RECORD,
 };
 
-const MAGIC: &[u8; 8] = b"DRGACT03";
+const MAGIC: &[u8; 8] = b"DRGACT04";
 pub(super) const MAX_DESCRIPTOR: usize = 64 << 20;
 const BAD: NamingError = NamingError::PirConfig("invalid compact directory");
 
@@ -43,7 +43,7 @@ impl RecordServer {
     /// publishes the descriptor pin under the same authenticated account.
     pub fn from_account(
         scope: [u8; 32],
-        preimage: &[u8; 281],
+        preimage: &crate::vpir::DirectoryPreimage,
         params: Option<&ToprfPublicParams>,
         records: &[Vec<u8>],
     ) -> Result<Self, NamingError> {
@@ -60,10 +60,7 @@ impl RecordServer {
         }
         let mut out = MAGIC.to_vec();
         out.extend(snapshot.root.to_bytes());
-        out.extend(snapshot.dir_state_commit()?);
-        out.extend(snapshot.context.queue_head);
-        out.extend(snapshot.context.toprf_key_commit);
-        put(&mut out, snapshot.context.batch_seq);
+        out.extend(snapshot.account_preimage()?);
         let committee = params.map_or_else(Vec::new, ToprfPublicParams::to_bytes);
         if check_committee(&committee, &snapshot.context.toprf_key_commit).is_none() {
             return Err(BAD);
@@ -167,17 +164,13 @@ impl Records {
         if root.directory_scope != *scope {
             return None;
         }
-        let state = r.fixed()?;
+        let preimage: crate::vpir::DirectoryPreimage = r.fixed()?;
+        let state = tshake50(&[&preimage]);
         if trusted.is_some_and(|(t, s)| root != *t || state != *s) {
             return None;
         }
-        let context = EpochContext {
-            queue_head: r.fixed()?,
-            toprf_key_commit: r.fixed()?,
-            batch_seq: r.u64()?,
-        };
         let len = usize::try_from(r.u64()?).ok()?;
-        let committee = check_committee(r.take(len)?, &context.toprf_key_commit)?;
+        let params = r.take(len)?;
         let n = usize::try_from(r.u64()?).ok()?;
         if n > MOST_ROWS || n as u64 + 1 != root.next_free_idx || n > r.0.len() / COMPACT_RECORD_ROW_BYTES {
             return None;
@@ -192,10 +185,14 @@ impl Records {
             }
             entries.push(entry.to_vec());
         }
-        let snapshot = VpirSnapshot { root, context, entries };
-        if !r.0.is_empty() || snapshot.dir_state_commit().ok()? != state {
+        if !r.0.is_empty() {
             return None;
         }
+        let snapshot = VpirSnapshot::from_account(*scope, &preimage, entries).ok()?;
+        if snapshot.root != root {
+            return None;
+        }
+        let committee = check_committee(params, &snapshot.context.toprf_key_commit)?;
         Some(Self {
             epoch: root.epoch,
             committee,
