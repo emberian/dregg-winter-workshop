@@ -72,6 +72,20 @@ theorem said_of_mem {r : Record σ μ} (o : One r) {s : σ} {m : μ} (h : (s, m)
   | none => exact absurd h (said_none q m)
   | some m' => rw [o s m' m (said_some q) h]
 
+omit [DecidableEq σ] [DecidableEq μ] in
+/-- A signer starts with an empty record, which has one message a place. -/
+theorem one_nil : One ([] : Record σ μ) := fun _ _ _ h => absurd h List.not_mem_nil
+
+omit [DecidableEq μ] in
+/-- A message written at a place that had none keeps one message a place: the record a write extends (`write`). -/
+theorem one_cons {r : Record σ μ} (o : One r) {s : σ} (fresh : said r s = none) (m : μ) : One ((s, m) :: r) := by
+  intro t a b ha hb
+  rcases List.mem_cons.mp ha with ea | ha <;> rcases List.mem_cons.mp hb with eb | hb
+  · cases ea; cases eb; rfl
+  · cases ea; exact absurd hb (said_none fresh b)
+  · cases eb; exact absurd ha (said_none fresh a)
+  · exact o t a b ha hb
+
 /-- **Asked for a signature of `m`**, whose place is `place m`: the record afterwards, and whether the signer signs. -/
 def write (place : μ → σ) (r : Record σ μ) (m : μ) : Record σ μ × Bool :=
   if said r (place m) = none then ((place m, m) :: r, true) else (r, decide (said r (place m) = some m))
@@ -87,12 +101,7 @@ theorem write_one (place : μ → σ) {r : Record σ μ} (o : One r) (m : μ) : 
   unfold write
   split
   · rename_i h
-    intro t a b ha hb
-    rcases List.mem_cons.mp ha with ea | ha <;> rcases List.mem_cons.mp hb with eb | hb
-    · cases ea; cases eb; rfl
-    · cases ea; exact absurd hb (said_none h b)
-    · cases eb; exact absurd ha (said_none h a)
-    · exact o t a b ha hb
+    exact one_cons o h m
   · exact o
 
 /-- What it signs, it has written down. -/

@@ -34,7 +34,9 @@ premise never established	PanZk.Bushel.MultiCellMigInv	to prove: each cell's Mig
 premise never established	PanZk.Bushel.Pool5CellBridge.CellBalanceAccounting	to prove: per spec, from its step function and chosen balance map
 premise never established	PanZk.Bushel.Pool5CellBridge.EncodesPoolPortFlow	run: the delta vector equals the port's note sums per asset; decidable
 premise never established	PanZk.Bushel.Pool5CellBridge.Pool5CellValuePort.Valid	run: what the port's checks decide: conservation, roots, spends, fresh outputs, bus commit
+premise never established	PanZk.Bushel.PqSmartWallet.BatchProof.KnownAt	trust: knowledge soundness of the batch proof at the proof in hand
 premise never established	PanZk.Bushel.PqSmartWallet.BatchRelDecoded	run: ML-DSA-65 quorum verification of the decoded approvals
+premise never established	PanZk.Bushel.PqSmartWallet.DecodedBatchProof.KnownAt	trust: knowledge soundness of the decoded batch proof at the proof in hand
 premise never established	PanZk.Bushel.PqSmartWallet.KeysWF	run: keyset.wellFormed is checked when a keyset is installed or staged
 premise never established	PanZk.Bushel.PqSmartWallet.mldsa65Decoded	run: FIPS 204 Algorithm 8 on the decoded key and signature
 premise never established	PanZk.Bushel.PqSmartWallet.quorumDecoded	run: need distinct positions, each with an accepted decoded signature
@@ -260,6 +262,8 @@ premise never established	PanZk.Zkvm.HiddenHonestTable.HonestShape	run: the geom
 premise never established	PanZk.Zkvm.HiddenHonestTable.PtrsFit	size: every pointer of a real row below 2^w
 premise never established	PanZk.Zkvm.HiddenPlacement.PtrPlaced	run: each pointer word names the trace's pointer
 premise never established	PanZk.Zkvm.HiddenRows.WordRuns	run: one clear check per AND row
+premise never established	PanZk.Zkvm.InferenceGateComplete.FallbackProves	trust: completeness of the backend for the fallback circuit
+premise never established	PanZk.Zkvm.InferenceGateComplete.GateProofs	trust: soundness of the backend for the gate key's three circuits, at the proofs an action shows
 premise never established	PanZk.Zkvm.InferenceGateVault.Opens	run: what the leg's receiver opens: salt, exits and gate, all queried
 premise never established	PanZk.Zkvm.InferenceGateVault.Shown	trust: the model evaluated as the claim says, from the shown receipt
 premise never established	PanZk.Zkvm.InferenceGateVault.VaultMove	run: what an accepted leg is: commitments, moves and payments
@@ -339,6 +343,7 @@ premise never established	PanZk.Zkvm.SheetpanStepSound.StepLinkage	run: pinned k
 premise never established	PanZk.Zkvm.ShieldedPublicLiquidity.ClearHashed	run: the clearing's trace hashed its notes
 premise never established	PanZk.Zkvm.ShieldedPublicLiquidity.IsSwap	run: the act is the swap's leg: ins, outs, moved, even, bounded rest
 premise never established	PanZk.Zkvm.ShieldedPublicLiquidity.Shown	run
+premise never established	PanZk.Zkvm.SignsOnce.Kept	trust: the operator puts no older record back and runs no second machine with the key (tooth_a_record_put_back_signs_twice)
 premise never established	PanZk.Zkvm.SlotEncryption.Reads	to prove: decryption correctness of the cipher
 premise never established	PanZk.Zkvm.SlotEncryption.Recovers	to prove: a valid set of t keys recovers the tape, for the cipher
 premise never established	PanZk.Zkvm.SlotEncryption.ReleaseRule	trust: an honest member releases its key only for a locked batch's identity
@@ -386,8 +391,12 @@ premise never established	PanZk.Zkvm.SolanaSquared.Book.WriteOk	run: decidable s
 premise never established	PanZk.Zkvm.SolanaSquared.Book.movesL1	run: what L1 compares before it moves by one proof
 premise never established	PanZk.Zkvm.SolanaSquared.Closing.OrdersSay	to prove: from the orders book's own soundness
 premise never established	PanZk.Zkvm.SolanaSquared.Closing.PoolSays	to prove: from cpmmFissionBook_sound
+premise never established	PanZk.Zkvm.SolanaSquared.Closing.Proofs	trust: a tree of proofs whose batch leaves are IsRun, the soundness of their proofs
 premise never established	PanZk.Zkvm.SolanaSquared.Closing.ProvenBy	run
+premise never established	PanZk.Zkvm.SolanaSquared.Closing.ShownBy	trust: what a closing run shows of a claim, held by Runs over Proofs, whose leaves are IsRun
 premise never established	PanZk.Zkvm.SolanaSquared.Closing.Traded	run
+premise never established	PanZk.Zkvm.SolanaSquared.Fold.Folded	trust: a tree of fold runs whose leaves are IsRun, the soundness of their proofs
+premise never established	PanZk.Zkvm.SolanaSquared.Fold.IsRun	trust: a child proof states a run of the step book, which is the soundness of its proof under the book's keys (Book.Sound)
 premise never established	PanZk.Zkvm.SolanaSquared.Homed	run
 premise never established	PanZk.Zkvm.SolanaSquared.KernelStep	trust: one kernel step between headers, the statement of the shown leaf proof
 premise never established	PanZk.Zkvm.SolanaSquared.MarketRule.Rule.Proved	run
@@ -437,6 +446,7 @@ premise never established	Solana.Bank.Observed	run: the output opens the changed
 premise never established	Solana.BankComplete.Sorted	run: keys strictly increasing
 premise never established	Solana.Consensus.Finalized	run: evidence finalizes a bank hash the chain receipt reaches
 premise never established	Solana.Consensus.HonestSigners	trust: among the signed votes shown, an honest key names one hash per slot
+premise never established	Solana.Consensus.Regime.Agree	trust: the regime's safety; signed, tower and alpenglow give it from their honest-stake premises
 premise never established	Solana.Consensus.Succession	run: the schedule is Agave's rule over the tracked accounts
 premise never established	Solana.MarketAccount.Apart	run
 premise never established	Solana.MarketAccount.Evidence	run

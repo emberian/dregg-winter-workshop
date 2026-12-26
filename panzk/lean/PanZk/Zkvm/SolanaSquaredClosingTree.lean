@@ -178,17 +178,6 @@ theorem ShownBy.mono {Says : Dg → (Nat → Word) → Prop} {P P' : Dg → Dg �
     ShownBy H Q Says P' inst y :=
   s.imp id fun ⟨g, program, b, i, p⟩ => ⟨g, program, b, i, h _ _ _ _ p⟩
 
-/-- A statement stream `S` under program `name` directly shows its leg claim (`ShownBy`). -/
-theorem shownBy_of_stream (H : Comp) (P : Dg → Dg → Dg → List Word → Prop)
-    (inst tx key name : Dg) (a nonce slot : Word) (S : Nat → Word) :
-    ShownBy H (fun _ _ => True) (fun n s => n = name ∧ ∀ i, s i = S i) P inst
-      (chain H (legOf tx key (dgS S (nameWords + settledAt)) (S (nameWords + (outsAt + 1))) a
-        (S (nameWords + (outsAt + 2))) (dgS S (nameWords + preAt))
-        (provenKey H (chain H [name]) (dgS S (nameWords + instAt)) a) inst nonce slot)) :=
-  .inl ⟨tx, key, _, _, a, _, _, _, nonce, slot, rfl, chainIn_all H _ _,
-    .inl ⟨S, [name], _, name, rfl, chainIn_all H _ _, chainIn_all H _ _, List.mem_singleton_self _,
-      ⟨rfl, fun _ => rfl⟩, ⟨rfl, rfl, rfl, rfl, rfl⟩⟩⟩
-
 /-- **What a proof says**, by the words of its statement: the step book runs from `pre` to `post`, and each claim of the run is left, or shown by a proof of a program or of orders, or is the leg of a ledger inside, of
 whose statement the same holds. It is the least relation of which that is true. -/
 def Runs (H : Comp) (Q : Asked) (Says : Dg → (Nat → Word) → Prop) (inst pre post : Dg) (outs : List Word) : Prop :=
@@ -370,6 +359,6 @@ theorem root_settles_on_l1 {M : Type} {cfg : Config} (bc : BookCfg H Q cfg) (N :
   · obtain ⟨as, s', pass, all, _, e'⟩ := span_passes nb bc sigs l held g w ri (e.trans at_) (by rw [ed]; exact nd)
     exact ⟨as, s', pass, all, e'.trans last⟩
 
-#assert_std_axioms shownBy_of_stream run_closed kids_closed fold_closed marks_join closing_closed Runs.fold Runs.unfold tree_runs insideBackend_sigs ShownBy.held runs_settle inside_covered Held.more ShownBy.more TakesSigs.more root_settles_on_l1
+#assert_std_axioms run_closed kids_closed fold_closed marks_join closing_closed Runs.fold Runs.unfold tree_runs insideBackend_sigs ShownBy.held runs_settle inside_covered Held.more ShownBy.more TakesSigs.more root_settles_on_l1
 
 end PanZk.Zkvm.SolanaSquared.Closing
