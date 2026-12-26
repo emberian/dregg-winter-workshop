@@ -1063,6 +1063,7 @@ theorem darkLadderCircuit_sat_sound {pubIo : List (BitVec 64)} {w : Nat → BitV
     ∃ (bookCommit : List (BitVec 64)) (k xAfter yAfter bp lo hi p0 p1 p2 p3 : BitVec 64),
       let book : List Lot :=
         [⟨0, p0.toNat⟩, ⟨1, p1.toNat⟩, ⟨2, p2.toNat⟩, ⟨3, p3.toNat⟩]
+      [p0, p1, p2, p3] = [w 10, w 11, w 12, w 13] ∧
       pubIo = bookCommit ++ [k, xAfter, yAfter, bp, lo, hi] ∧
       bookCommit = turboShake1Block32 darkLadderCommitTag [p0, p1, p2, p3] ∧
       Ordered book ∧
@@ -1307,7 +1308,7 @@ theorem darkLadderCircuit_sat_sound {pubIo : List (BitVec 64)} {w : Nat → BitV
   exact ⟨(a.pub.vals w).take 4, (vecAt a.pub 4 (by decide)).val w, (vecAt a.pub 5 (by decide)).val w,
     (vecAt a.pub 6 (by decide)).val w, (vecAt a.pub 7 (by decide)).val w,
     (vecAt a.pub 8 (by decide)).val w, (vecAt a.pub 9 (by decide)).val w,
-    a.p0.val w, a.p1.val w, a.p2.val w, a.p3.val w, hpub.trans hSplit, hp⟩
+    a.p0.val w, a.p1.val w, a.p2.val w, a.p3.val w, rfl, hpub.trans hSplit, hp⟩
 
 /-- Canonical `SLBC` binary encoding of `darkLadderCircuit`. -/
 def darkLadderSlbcBytes : ByteArray :=
@@ -1348,6 +1349,10 @@ theorem darkLadder_demo_vectors :
     payment demo 2 3 = 3 ∧ payout 0 demo 3 = (3, 2) ∧ payout 1 demo 3 = (2, 4) ∧
     payment (remove 1 demo) 1 2 = 4 := by
   kernel_decide
+
+#assert_std_axioms exhausted others partition del_comm del_prefix move_move applyTradeSeq_eq_last innerProd_incidenceNet_eq
+  incidence_orders_weak_rat_le constW_pubIoRev constW_sound sar63_of_srl63_bv isGeConstMaskW_pubIoRev isGeConstMaskW_sound vecAt_val
+  contains_insAll_of_mem testBit_insBits checkBits_sound runOkFast_of_runOkBits
 
 end PanZk.Zkvm.DarkLadderVenue
 

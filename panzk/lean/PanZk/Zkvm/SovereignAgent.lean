@@ -1907,6 +1907,35 @@ theorem Run.assets {H : Host M} {T : Terms} {s t : Agent M} (run : Run H T s t) 
     have := res a ne
     omega
 
+/-- Every non-native purse reached from a fresh agent satisfies the snapshot
+and cap checks, including between a cut and its crank. -/
+theorem Run.assetSafe {H : Host M} {T : Terms} {mind : Mind M} {s : Agent M}
+    (r : Run H T { mind } s) {a : Asset} (ne : a ≠ native) : AssetSafe T s a :=
+  (r.assets (AssetsSafe.genesis T mind)).1 a ne
+
+/-- Each admitted payment has a new due to the specified recipient, for the
+total of every occurrence of that asset in the payment. Old dues cannot
+supply the witness. -/
+theorem finish_payVec {s : Agent M} {T : Terms} {c : Cut} {t : Thought}
+    {to : Key} {ds : List (Asset × Nat)} {a : Asset}
+    (paid : Act.payVec to ds ∈ (outcome T (s.asks c) t).acts) (named : a ∈ ds.map Prod.fst) :
+    ∃ d ∈ (s.finish T c (outcome T (s.asks c) t)).assetDues.drop s.assetDues.length,
+      d.to = to ∧ d.last = c.slot + T.lapse ∧ deltaSumAt d.deltas a = deltaSumAt ds a := by
+  have total : (a, deltaSumAt ds a) ∈ assetTotals ds :=
+    List.mem_map.mpr ⟨a, List.mem_eraseDups.mpr named, rfl⟩
+  simp only [Agent.finish, List.drop_left, assetDuesOf]
+  let last := c.slot + T.lapse
+  by_cases one : ∃ x, assetTotals ds = [x]
+  · obtain ⟨x, e⟩ := one
+    refine ⟨⟨to, ds, last⟩, List.mem_flatMap.mpr ⟨_, paid, ?_⟩, rfl, rfl, rfl⟩
+    simp [e, last]
+  · refine ⟨⟨to, [(a, deltaSumAt ds a)], last⟩, List.mem_flatMap.mpr ⟨_, paid, ?_⟩, rfl, rfl, by simp [deltaSumAt]⟩
+    simp only
+    split
+    · rename_i x e
+      exact absurd ⟨x, e⟩ one
+    · exact List.mem_map.mpr ⟨_, total, rfl⟩
+
 /-! ## In the ledger -/
 
 variable {P : Type}
@@ -2024,6 +2053,7 @@ theorem keyless {cfg : Config} {be : Backend P} {k : Key} {vk : Digest} (none_ :
       · exact e
     exact keyless none_ acts h gu same
 
+#assert_std_axioms Run.assetSafe finish_payVec
 #assert_std_axioms assocGet_set vaultGet_set vaultGet_fund vaultGet_debit vaultGet_reset vault_snapshot deltaSumAt_append assetOwedAt_append
   assetOwedAt_erase uniqueAssets assetTotals_owed assetDuesOf_paid trySpend_meter admitted_assets AssetsSafe.genesis step_asset Run.assets
   surplusAt_native step_heldAt
