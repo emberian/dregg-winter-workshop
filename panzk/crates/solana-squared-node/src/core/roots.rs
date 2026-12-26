@@ -453,6 +453,34 @@ impl Roots {
         seq
     }
 
+    /// Where the joined same-epoch span containing `seq` is permanently bounded (`e > seq`), or [`OPEN`] when later batches may still extend it.
+    fn ends(&self, mut seq: u64) -> u64 {
+        let epoch = self.batches.get(&seq).map(|b| b.epoch);
+        let tip = self.batches.last_key_value().map_or(seq, |(&k, _)| k);
+        while let Some(next) = seq.checked_add(1) {
+            let Some(b) = self.batches.get(&next) else {
+                return if next < tip { next } else { OPEN };
+            };
+            if self.is_under(next) || Some(b.epoch) != epoch || b.how == How::Alone {
+                return next;
+            }
+            if b.how == How::Open {
+                return OPEN;
+            }
+            seq = next;
+        }
+        OPEN
+    }
+
+    fn span_bounds(&self, a: u64, last: u64, start: u64) -> (u64, u64) {
+        let end = self.ends(last);
+        match self.goal {
+            Some(e) if a < e => (start, e.min(end)),
+            Some(e) => (start.max(e), end),
+            None => (start, end),
+        }
+    }
+
     /// The folds that can be made at once, the smallest first, and before the others those that a settlement with a goal is made of: those of the tree of what settles together, wherever that will end. No two of them have a batch in common, and none is ever in another's way, so it does not
     /// matter to what provers have in hand which of them others take.
     fn folds(&self) -> Vec<Task> {
@@ -465,11 +493,7 @@ impl Roots {
                 let (a, mid, b) = (p.first, q.first, q.last + 1);
                 let start = self.begins(a, prior);
                 prior = Some((a, start));
-                let (lo, hi) = match self.goal {
-                    Some(e) if a < e => (start, e),
-                    Some(e) => (start.max(e), OPEN),
-                    None => (start, OPEN),
-                };
+                let (lo, hi) = self.span_bounds(a, q.last, start);
                 is_node(lo, hi, a, b) && split(a, b) == mid && p.adjacent(q, self.most) && p.told.plan().then(&q.told).is_some()
             })
             .map(|(p, q)| Task::Fold { first: p.first, mid: q.first, last: q.last })
@@ -497,13 +521,19 @@ impl Roots {
     }
 
     pub fn halves(&self, t: &Task) -> Option<Halves<'_>> {
-        let of = |p: &'_ Part| -> (u64, u64) { (p.first, p.last) };
-        let [a, b] = match *t {
-            Task::Fold { first, mid, .. } => [self.parts.get(&first)?, self.parts.get(&mid)?],
-            _ => return None,
-        };
         let Task::Fold { first, mid, last } = *t else { return None };
-        ((of(a), of(b)) == ((first, mid - 1), (mid, last))).then_some(Halves([(&a.told, &a.child), (&b.told, &b.child)]))
+        if first >= mid || mid > last || last >= OPEN {
+            return None;
+        }
+        let [a, b] = [self.parts.get(&first)?, self.parts.get(&mid)?];
+        let of = |p: &'_ Part| -> (u64, u64) { (p.first, p.last) };
+        if (of(a), of(b)) != ((first, mid - 1), (mid, last)) {
+            return None;
+        }
+        let start = self.begins(first, None);
+        let (lo, hi) = self.span_bounds(first, last, start);
+        (is_node(lo, hi, first, last + 1) && split(first, last + 1) == mid)
+            .then_some(Halves([(&a.told, &a.child), (&b.told, &b.child)]))
     }
 
     /// What a prover of [`Task::Root`] is given: the proof under it and what that says.

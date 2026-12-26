@@ -377,3 +377,41 @@ fn what_is_folded_across_the_end_is_taken_apart() {
     r.take(&fold(3, 8, 10), child());
     assert_eq!(r.plan(2, l1, 1, 0, &[], |_| false, |_| 9)[0], Task::Root { first: 3, last: 10 });
 }
+
+/// Malformed (`mid == 0`, `first >= mid`, `last >= OPEN`) or non-canonical (`!is_node` / `split != mid`)
+/// fold tasks submitted by an untrusted prover never panic and never consume child parts (`#tooth`).
+#[test]
+fn non_canonical_and_underflowing_folds_are_refused() {
+    let mut r = Roots::new(MOST_AT_ONCE, LEASE);
+    (0..3).for_each(|n| r.add(n, 0, told(n, 0), false));
+    r.batches.values_mut().for_each(|b| b.how = How::Joined);
+    (0..3).for_each(|n| r.take(&Task::Child(n), child()));
+
+    // Underflow / overflow bounds: mid == 0 when both parts 0 and 1 exist must not underflow `mid - 1`.
+    for bad in [
+        Task::Fold { first: 1, mid: 0, last: 2 },
+        Task::Fold { first: 0, mid: 0, last: 0 },
+        Task::Fold { first: 2, mid: 1, last: 2 },
+        Task::Fold { first: 0, mid: 1, last: u64::MAX },
+        Task::Fold { first: 0, mid: 1, last: OPEN },
+    ] {
+        assert!(r.halves(&bad).is_none(), "{bad:?}");
+        assert!(r.says(&bad).is_none(), "{bad:?}");
+        r.take(&bad, child());
+    }
+
+    // Non-canonical dyadic pair `[1, 3)` when batch `0` is in the same joined epoch (`split(0, 3) == 2`):
+    // accepting `Fold(1, 2, 2)` would strand `Part(0..=0)` outside the dyadic tree.
+    let non_canonical = Task::Fold { first: 1, mid: 2, last: 2 };
+    assert!(r.halves(&non_canonical).is_none());
+    assert!(r.says(&non_canonical).is_none());
+    r.take(&non_canonical, child());
+    assert_eq!(r.parts.keys().copied().collect::<Vec<_>>(), [0, 1, 2]);
+
+    // Canonical fold `[0, 2)` remains available and succeeds.
+    let canonical = Task::Fold { first: 0, mid: 1, last: 1 };
+    assert_eq!(r.folds(), [canonical]);
+    assert!(r.says(&canonical).is_some());
+    r.take(&canonical, child());
+    assert_eq!(r.parts.keys().copied().collect::<Vec<_>>(), [0, 2]);
+}
