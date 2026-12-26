@@ -69,8 +69,9 @@ theorem Setup.withReceipts_of_log {s : Setup Ext ι M} (rows : List Acc)
         (∀ j : Nat, j < 448 →
           (memOf a.g).rd (adr (a.a + (aData + j))) ∧
           (memOf a.g).byte (adr (a.a + (aData + j))) = state (base + adr j)) ∧
-        (let tr := OracleView.transcript p (circuitName p (Cap.capBytes p s.room.circuit s.room.hashing)) I e.view.words
-         ∀ k, ∀ h : k < tr.length, e.view.bad k (tr.take k) (tr[k]'h).1 (tr[k]'h).2 = false)) :
+        ∃ noCollision : ¬ e.view.collision,
+          let tr := OracleView.transcript p (circuitName p (Cap.capBytes p s.room.circuit s.room.hashing)) I e.view.words
+          ∀ k, ∀ h : k < tr.length, e.view.bad noCollision k (tr.take k) (tr[k]'h).1 (tr[k]'h).2 = false) :
     s.WithReceipts ∧
     (∀ r ∈ s.runs, ∀ u v, s.Took r u v → Moved u.v v.v →
       ∃ i, position r = some i ∧ ∃ hi : i < s.checks.length,
@@ -82,7 +83,7 @@ theorem Setup.withReceipts_of_log {s : Setup Ext ι M} (rows : List Acc)
       ∀ j : Nat, 32 ≤ j → j < statementWords → a.w (saidAt + 8*j) = some 0 := by
   have atPosition : ∀ r ∈ s.runs, ∀ u v, s.Took r u v → Moved u.v v.v →
       ∃ i, position r = some i ∧ ∃ hi : i < s.checks.length,
-        MultiReceipt s.room s.checks[i] ∧
+        MultiReceipt s.room s.checks[i] ∧ s.checks[i].Taken s.room ∧
         Presented turbo s.asked s.cfg s.be s.instance_ s.room s.checks[i] u.v v.v := by
     intro r hr u v took moved
     have at_ := presented r hr u v took
@@ -93,15 +94,16 @@ theorem Setup.withReceipts_of_log {s : Setup Ext ι M} (rows : List Acc)
     | some i =>
       rw [h] at at_
       obtain ⟨hi, side⟩ := at_
-      obtain ⟨_, _, _, _, e, _, _, clear⟩ := verified i hi
-      exact ⟨i, rfl, hi, (e.receipted clear).1, side⟩
+      obtain ⟨_, _, _, _, e, _, _, noCollision, clear⟩ := verified i hi
+      have checked := e.receipted noCollision clear
+      exact ⟨i, rfl, hi, checked.1, checked.2.1, side⟩
   refine ⟨?_, ?_, ?_⟩
   · intro r hr u v took moved
-    obtain ⟨i, _, hi, receipt, side⟩ := atPosition r hr u v took moved
+    obtain ⟨i, _, hi, receipt, _, side⟩ := atPosition r hr u v took moved
     exact .inr ⟨s.checks[i], List.getElem_mem hi, receipt, side⟩
   · intro r hr u v took moved
-    obtain ⟨i, at_, hi, receipt, side⟩ := atPosition r hr u v took moved
-    exact ⟨i, at_, hi, receipt.shown side⟩
+    obtain ⟨i, at_, hi, _, taken, side⟩ := atPosition r hr u v took moved
+    exact ⟨i, at_, hi, side.shown taken⟩
   · intro i hi
     obtain ⟨_, _, _, _, e, flat, copied, _⟩ := verified i hi
     exact e.account_words (.of_bytes flat copied)

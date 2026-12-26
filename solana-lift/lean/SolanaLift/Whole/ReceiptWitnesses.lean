@@ -89,18 +89,21 @@ section
 variable {P : Type} {R : Room Ext} {c : Check Ext P} {p : Plan} {I state : Bytes} {base : UInt64}
 
 /-- A phase-by-phase check uses the actual transcript prefix and message
-at every draw. The statement, successful status and accepted table belong
-to the same evidence. -/
+at every draw, where the trees have no collision. The statement, successful
+status and accepted table belong to the same evidence. Without the two checks
+`MultiEvidence.result` has the opening's failure as its other outcome. -/
 theorem MultiEvidence.receipted (e : MultiEvidence R c p I state base)
+    (noCollision : ¬ e.view.collision)
     (clear :
       let tr := OracleView.transcript p (circuitName p (Cap.capBytes p R.circuit R.hashing)) I e.view.words
-      ∀ i, ∀ h : i < tr.length, e.view.bad i (tr.take i) (tr[i]'h).1 (tr[i]'h).2 = false) :
+      ∀ i, ∀ h : i < tr.length, e.view.bad noCollision i (tr.take i) (tr[i]'h).1 (tr[i]'h).2 = false) :
     MultiReceipt R c ∧ c.Taken R ∧ get64 state base = 2 ∧
       c.stmt = (stmtOf I).take 32 := by
-  have good : ¬ e.view.Hit := by
-    rintro ⟨i, hi, bad⟩
-    exact Bool.false_ne_true ((clear i hi).symm.trans bad)
-  exact ⟨⟨p, I, state, base, e, good⟩, e.result.resolve_right good,
+  have good : ¬ e.view.Broke := by
+    rintro (collided | ⟨_, i, hi, bad⟩)
+    · exact noCollision collided
+    · exact Bool.false_ne_true ((clear i hi).symm.trans bad)
+  exact ⟨⟨p, I, state, base, ⟨e⟩⟩, e.result.resolve_right good,
     e.receipt.checked.1, e.statement.trans (congrArg (List.take 32) e.receipt.statement)⟩
 
 /-- Read the digest from four consecutive little-endian receipt words. -/

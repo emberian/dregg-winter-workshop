@@ -62,11 +62,12 @@ private theorem reads_root {a : Acc} (same : ReceiptAt a state base) {start : Na
   rw [Nat.mul_add, ← Nat.add_assoc]
 
 /-- The proof and the vault refer to the same checked statement. No
-agreement of roots or port movement is a premise. -/
+agreement of roots or port movement is a premise, and none about the coins:
+the check was taken, or its opening failed (`View.Broke`). -/
 theorem MultiEvidence.clean_settlement (e : MultiEvidence R c p I state base)
-    (good : ¬ e.view.Hit) (same : ReceiptAt (r.before receipt) state base)
+    (same : ReceiptAt (r.before receipt) state base)
     (s : Settlement program r vault receipt) :
-    c.Taken R ∧ get64 state base = 2 ∧
+    (c.Taken R ∨ e.view.Broke) ∧ get64 state base = 2 ∧
     wordsAt (r.before vault) v3StateRoot = statementRoot c.stmt 4 ∧
     wordsAt (r.after vault) v3StateRoot = statementRoot c.stmt 8 ∧
     statementRoot c.stmt 4 ≠ statementRoot c.stmt 8 := by
@@ -76,19 +77,19 @@ theorem MultiEvidence.clean_settlement (e : MultiEvidence R c p I state base)
   have post : wordsAt (r.after vault) v3StateRoot = statementRoot c.stmt 8 := by
     rw [e.statement, s.post]
     exact reads_root same (start := 8) (by decide)
-  exact ⟨e.result.resolve_right good, e.receipt.checked.1, pre, post, by rw [← pre, ← post]; exact s.changed⟩
+  exact ⟨e.result, e.receipt.checked.1, pre, post, by rw [← pre, ← post]; exact s.changed⟩
 
 /-- Read the settlement directly from a deployed history, supplying only
 the input keys and instruction, and the serialized verifier account. -/
 theorem CleanAssumes.checked_settlement {ι M : Type} {d : Deployment Ext ι M}
     (a : CleanAssumes d) (hr : r ∈ d.setup.runs) (req : SettleInput r vault receipt)
     (e : MultiEvidence d.setup.room c p I state base)
-    (good : ¬ e.view.Hit) (same : ReceiptAt (r.before receipt) state base) :
-    c.Taken d.setup.room ∧ get64 state base = 2 ∧
+    (same : ReceiptAt (r.before receipt) state base) :
+    (c.Taken d.setup.room ∨ e.view.Broke) ∧ get64 state base = 2 ∧
     wordsAt (r.before vault) v3StateRoot = statementRoot c.stmt 4 ∧
     wordsAt (r.after vault) v3StateRoot = statementRoot c.stmt 8 ∧
     statementRoot c.stmt 4 ≠ statementRoot c.stmt 8 :=
-  e.clean_settlement good same (a.settled hr req)
+  e.clean_settlement same (a.settled hr req)
 
 end
 

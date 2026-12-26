@@ -9,7 +9,9 @@ The challenges, round polynomials, final table, and ordering of the queried
 rows are determined by the input. The oracle words are supplied separately.
 `View.agrees` states the remaining interpretation of successful opening code
 as an accepting oracle transcript. No probability estimate for the decoded
-transcript is asserted here.
+transcript is asserted here: that the trees had a collision, or that a coin
+was drawn in one of the bounded bad sets, is an outcome (`View.Broke`) and
+never a premise.
 -/
 
 namespace SolanaLift.LastProof
@@ -115,44 +117,61 @@ structure View (p : Plan) (cap : ByteArray) (I : Bytes) where
   words : Words
   collision : Prop
   sound : Opening.OpeningSound p alphabet roots ms collision
-  clear : ¬ collision
   agrees : (runV (envOf p cap false) I (mainSteps p cap false) (initV I)).facts →
     Opening.accepts p roots (words 0) (weight p (circuitName p cap) I)
       (value p (circuitName p cap) I) (transcript p (circuitName p cap) I words) = true
 
 variable {p : Plan} {cap : ByteArray} {I : Bytes}
 
-/-- Fix the bad sets supplied by soundness before choosing a transcript. -/
-noncomputable def View.bad (v : View p cap I) :=
-  Classical.choose (v.sound v.clear (v.words 0) (weight p (circuitName p cap) I) (value p (circuitName p cap) I))
+/-- Fix the bad sets supplied by soundness before choosing a transcript. Soundness
+supplies them where the trees have no collision. -/
+noncomputable def View.bad (v : View p cap I) (clear : ¬ v.collision) :=
+  Classical.choose (v.sound clear (v.words 0) (weight p (circuitName p cap) I) (value p (circuitName p cap) I))
 
+/-- A coin of this transcript was drawn in one of those sets. -/
 def View.Hit (v : View p cap I) : Prop :=
-  let tr := transcript p (circuitName p cap) I v.words
-  ∃ i, ∃ h : i < tr.length, v.bad i (tr.take i) (tr[i]'h).1 (tr[i]'h).2 = true
+  ∃ clear : ¬ v.collision,
+    let tr := transcript p (circuitName p cap) I v.words
+    ∃ i, ∃ h : i < tr.length, v.bad clear i (tr.take i) (tr[i]'h).1 (tr[i]'h).2 = true
 
-theorem View.bounded (v : View p cap I) (i : Nat) (pre : List Message) (m : Msg Ext)
+/-- **The opening failed**: the trees had a collision, or a coin was drawn in a bad set.
+Both are found in this transcript, and neither is asked of anybody. -/
+def View.Broke (v : View p cap I) : Prop := v.collision ∨ v.Hit
+
+theorem View.bounded (v : View p cap I) (clear : ¬ v.collision) (i : Nat) (pre : List Message) (m : Msg Ext)
     (hi : i < (Opening.phases p).length) :
-    Opening.PhaseBound p v.alphabet v.ms ((Opening.phases p)[i]!) (v.bad i pre m) :=
-  (Classical.choose_spec (v.sound v.clear (v.words 0) (weight p (circuitName p cap) I)
+    Opening.PhaseBound p v.alphabet v.ms ((Opening.phases p)[i]!) (v.bad clear i pre m) :=
+  (Classical.choose_spec (v.sound clear (v.words 0) (weight p (circuitName p cap) I)
     (value p (circuitName p cap) I))).2 i pre m hi
 
-/-- Soundness returns a close table, or precisely a draw in the selected sets. -/
+/-- Soundness returns a close table, or the opening failed: a collision, or precisely a
+draw in the selected sets. -/
 theorem View.opened (v : View p cap I) (hp : Front.Layout p)
     (hc : ∀ D R, p.cols = some (D, R) → D + 64 ≤ 2 ^ p.k ∧ R + 64 ≤ 2 ^ p.k)
     (hf : (runV (envOf p cap false) I (mainSteps p cap false) (initV I)).facts) :
-    (∃ T, Opening.Close p roots (v.ms 0) (v.words 0) T ∧ Front.Opened p (circuitName p cap) I T) ∨ v.Hit := by
+    (∃ T, Opening.Close p roots (v.ms 0) (v.words 0) T ∧ Front.Opened p (circuitName p cap) I T) ∨ v.Broke := by
+  by_cases clear : v.collision
+  · exact .inr (.inl clear)
   have accepted := v.agrees
   generalize mainSteps p cap false = steps at hf accepted
   specialize accepted hf
-  have h := (Classical.choose_spec (v.sound v.clear (v.words 0) (weight p (circuitName p cap) I)
+  have h := (Classical.choose_spec (v.sound clear (v.words 0) (weight p (circuitName p cap) I)
     (value p (circuitName p cap) I))).1 (transcript p (circuitName p cap) I v.words) accepted
   rcases h with ⟨T, close, eq⟩ | bad
   · refine .inl ⟨T, close, ?_⟩
     exact (opened_iff (pub := pubOf (stmtOf I)) (Front.sent p (circuitName p cap) I)
       (Front.fits p hp (circuitName p cap) I hc) T).mpr eq.symm
-  · exact .inr bad
+  · exact .inr (.inr ⟨clear, bad⟩)
+
+/-- A view whose trees collide has failed, whatever its coins. -/
+theorem View.Broke.of_collision {v : View p cap I} (h : v.collision) : v.Broke := .inl h
+
+/-- A coin in a bad set is found only where the trees do not collide: the two
+alternatives of `View.Broke` are apart. -/
+theorem View.Hit.clear {v : View p cap I} (h : v.Hit) : ¬ v.collision := h.1
 
 end OracleView
 end SolanaLift.LastProof
 
 #assert_std_axioms SolanaLift.LastProof.pubOf_batch SolanaLift.LastProof.OracleView.View.bounded SolanaLift.LastProof.OracleView.View.opened
+  SolanaLift.LastProof.OracleView.View.Broke.of_collision SolanaLift.LastProof.OracleView.View.Hit.clear

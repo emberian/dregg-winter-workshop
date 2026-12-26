@@ -4,6 +4,7 @@ import SolanaLift.LastProof.FrontPlans
 import SolanaLift.LastProof.Contracts
 import SolanaLift.LastProof.MultiCall
 import SolanaLift.LastProof.Cap
+import SolanaLift.LastProof.Machine
 import SolanaLift.Whole.Proof
 
 /-!
@@ -16,8 +17,10 @@ and the same cap as the emitter.
 The remaining opening boundary is explicit. The oracle interpretation of
 the verifier's opening must accept the transcript decoded in `LastProof.OracleView`. Its mapping
 from authenticated tree rows to oracle words, the WHIR hypothesis of
-`LastProof.Opening`, binding to the specified table, and exclusion of the
-selected bad coins and collisions are separate from the execution result.
+`LastProof.Opening` and binding to the specified table are separate from the
+execution result. That every opening of a receipt failed, by a collision in its
+trees or a coin in one of its bad sets, is an outcome (`OpeningBroke`): no receipt
+is asked to have avoided it.
 -/
 
 namespace SolanaLift.LastProof
@@ -61,8 +64,6 @@ structure MultiExecution (R : Room Ext) (c : Check Ext P) (p : Plan) (I state : 
   cols : p.cols = colsOf R.circuit
   bounds : ∀ D U, p.cols = some (D, U) → D + 64 ≤ 2 ^ p.k ∧ U + 64 ≤ 2 ^ p.k
   receipt : Receipt p (Cap.capBytes p R.circuit R.hashing) I state base
-  queries : QueryContracts (envOf p (Cap.capBytes p R.circuit R.hashing) false)
-      (verifier p (Cap.capBytes p R.circuit R.hashing)).functions
   known : KnownInputs p (Cap.capBytes p R.circuit R.hashing) I
   statement : c.stmt = (copiedStatement state base).take 32
   padding : ∀ j, 32 ≤ j → j < statementWords → SolanaLift.Asm.get64 state (base + adr (saidAt + 8 * j)) = 0
@@ -82,16 +83,17 @@ structure MultiEvidence (R : Room Ext) (c : Check Ext P) (p : Plan) (I state : B
 variable {R : Room Ext} {c : Check Ext P} {p : Plan} {I state : Bytes} {base : UInt64}
 
 /-- A completed receipt supplies every sum-check and the combined opening on
-some close table, or identifies a coin in a bounded exceptional set. -/
+some close table, or its opening failed: a collision, or a coin in a bounded
+exceptional set. -/
 theorem MultiExecution.accepted (e : MultiExecution R c p I state base) :
     (∃ T, Opening.Close p OracleView.roots (e.view.ms 0) (e.view.words 0) T ∧
-      AcceptsH p.k p.nch (pubOf c.stmt) p.cols T c.coins c.sent) ∨ e.view.Hit := by
+      AcceptsH p.k p.nch (pubOf c.stmt) p.cols T c.coins c.sent) ∨ e.view.Broke := by
   let cap := Cap.capBytes p R.circuit R.hashing
   have done : Completed p cap I := ⟨state, base, e.receipt⟩
   have hp : MultiPlan p := e.receipt.plan
   have lay := Front.dimensions p hp
   have fv := @Completed.facts p cap I done
-  have contracts := @verifier_contracts p cap e.queries
+  have contracts := verifier_contracts p cap (verifier_queries p cap)
   have ok := e.known
   unfold KnownInputs at ok
   have opened := e.view.opened lay e.bounds
@@ -107,7 +109,7 @@ theorem MultiExecution.accepted (e : MultiExecution R c p I state base) :
 
 /-- Identify the checked table and its fixed cells. -/
 theorem MultiEvidence.result (e : MultiEvidence R c p I state base) :
-    c.Taken R ∨ e.view.Hit := by
+    c.Taken R ∨ e.view.Broke := by
   rcases e.toMultiExecution.accepted with ⟨T, hT, a⟩ | bad
   · left
     have lay := Front.dimensions p e.receipt.plan
@@ -123,13 +125,32 @@ theorem MultiEvidence.result (e : MultiEvidence R c p I state base) :
     exact ⟨a.cells, a.rows, a.reads, a.wires, a.hash, a.opened.trans same⟩
   · exact .inr bad
 
-/-- A completed receipt whose opening avoided the bounded exceptional sets. -/
+/-- A completed receipt for `c`, with its evidence. Whether its opening failed is
+`OpeningBroke`, and no part of this. -/
 def MultiReceipt (R : Room Ext) (c : Check Ext P) : Prop :=
-  ∃ p I state base, ∃ e : MultiEvidence R c p I state base, ¬ e.view.Hit
+  ∃ p I state base, Nonempty (MultiEvidence R c p I state base)
 
-theorem MultiReceipt.taken (h : MultiReceipt R c) : c.Taken R := by
-  obtain ⟨_, _, _, _, e, good⟩ := h
-  exact e.result.resolve_right good
+/-- **Every opening of a completed receipt for `c` failed**: there is evidence for `c`, and
+in each such evidence the trees had a collision or a coin was drawn in a bad set. It is
+asked of every view, because a view is free to choose its alphabet and its distances:
+one chosen so that all coins are bad would otherwise make this hold of every receipt. -/
+def OpeningBroke (R : Room Ext) (c : Check Ext P) : Prop :=
+  MultiReceipt R c ∧ ∀ p I state base (e : MultiEvidence R c p I state base), e.view.Broke
+
+theorem MultiReceipt.taken (h : MultiReceipt R c) : c.Taken R ∨ OpeningBroke R c := by
+  by_cases all : ∀ p I state base (e : MultiEvidence R c p I state base), e.view.Broke
+  · exact .inr ⟨h, all⟩
+  · have ⟨p, rest⟩ := Classical.not_forall.mp all
+    have ⟨I, rest⟩ := Classical.not_forall.mp rest
+    have ⟨state, rest⟩ := Classical.not_forall.mp rest
+    have ⟨base, rest⟩ := Classical.not_forall.mp rest
+    have ⟨e, clean⟩ := Classical.not_forall.mp rest
+    exact .inl (e.result.resolve_right clean)
+
+/-- One evidence whose opening did not fail refutes it. -/
+theorem OpeningBroke.not_of_clean {p : Plan} {I state : Bytes} {base : UInt64}
+    (e : MultiEvidence R c p I state base) (clean : ¬ e.view.Broke) : ¬ OpeningBroke R c :=
+  fun h => clean (h.2 p I state base e)
 
 /-- What the vault and ledger still have to establish alongside a receipt.
 No verifier acceptance or table property is a field here. -/
@@ -154,18 +175,27 @@ structure Presented (H : Comp) (Q : Asked) (cfg : Config) (be : Backend P) (inst
 
 variable {H : Comp} {Q : Asked} {cfg : Config} {be : Backend P} {inst : Dg} {v v' : Vault} {π : Permutation}
 
-theorem MultiReceipt.shown (h : MultiReceipt R c) (s : Presented H Q cfg be inst R c v v') :
+/-- A check that was taken, and presented for a step, was shown for it. -/
+theorem Presented.shown (s : Presented H Q cfg be inst R c v v') (taken : c.Taken R) :
     Shown H Q cfg be inst R c v v' :=
-  ⟨h.taken, s.pre, s.post, s.instance_, s.claims, s.ins, s.outs, s.none_, s.good, s.hashed, s.chained,
-    s.insIn, s.outsIn, s.next, s.inbox, s.taken_, s.exits⟩
+  ⟨taken, s.pre, s.post, s.instance_, s.claims, s.ins, s.outs, s.none_, s.good,
+    s.hashed, s.chained, s.insIn, s.outsIn, s.next, s.inbox, s.taken_, s.exits⟩
 
+theorem MultiReceipt.shown (h : MultiReceipt R c) (s : Presented H Q cfg be inst R c v v') :
+    Shown H Q cfg be inst R c v v' ∨ OpeningBroke R c :=
+  h.taken.imp s.shown id
+
+/-- A step for which a receipt was presented was proved, or one of three things is found
+in that receipt: its opening failed, its coins fell in one of the fifteen counted cases,
+or its binary proof is of no run. -/
 theorem MultiReceipt.proved (h : MultiReceipt R c) (s : Presented H Q cfg be inst R c v v') :
-    c.Unlucky R ∨ c.Baseless H Q π R ∨ Proved H Q π cfg be inst v v' :=
-  shown_proved (h.shown s)
+    OpeningBroke R c ∨ c.Unlucky R ∨ c.Baseless H Q π R ∨ Proved H Q π cfg be inst v v' :=
+  (h.shown s).elim (fun shown => .inr (shown_proved shown)) .inl
 
 end SolanaLift.SolanaSquared.Whole
 
 #assert_std_axioms SolanaLift.LastProof.Receipt.statement SolanaLift.SolanaSquared.Whole.MultiExecution.accepted
   SolanaLift.SolanaSquared.Whole.MultiEvidence.result
-  SolanaLift.SolanaSquared.Whole.MultiReceipt.taken SolanaLift.SolanaSquared.Whole.MultiReceipt.shown
+  SolanaLift.SolanaSquared.Whole.MultiReceipt.taken SolanaLift.SolanaSquared.Whole.OpeningBroke.not_of_clean
+  SolanaLift.SolanaSquared.Whole.Presented.shown SolanaLift.SolanaSquared.Whole.MultiReceipt.shown
   SolanaLift.SolanaSquared.Whole.MultiReceipt.proved
