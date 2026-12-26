@@ -242,7 +242,7 @@ function SovereignMembraneDesk(p: { live: Agent | undefined }) {
   const treasury = () => (p.live ? BigInt(p.live.treasury) : 12_500_000_000n);
   const reserve = () => (p.live ? BigInt(p.live.reserve) : 10_000_000_000n);
   const epochCap = () => (p.live ? BigInt(p.live.epoch_cap) : 1_500_000_000n);
-  const spentSoFar = () => (p.live && p.live.spent_epoch === p.live.epoch ? BigInt(p.live.spent) : 250_000_000n);
+  const spentSoFar = () => !p.live ? 250_000_000n : p.live.spent_epoch === p.live.epoch ? BigInt(p.live.spent) : 0n;
 
   const verdict = createMemo(() => {
     const fieldAsk = units(askSol(), 9) ?? 0n;
@@ -315,7 +315,7 @@ function SovereignMembraneDesk(p: { live: Agent | undefined }) {
           sub={`Cap ${sol(epochCap())} · Max single act ${sol(verdict().maxPayable)}`}
         />
         <Plate
-          label="Membrane Verdict"
+          label="Simulated verdict"
           value={verdict().status === "admit" ? "ADMIT" : verdict().status === "idle" ? "NO ACT" : "KERNEL REFUSE"}
           sub={verdict().code}
           state={verdict().status === "admit" ? "ok" : verdict().status === "idle" ? "wait" : "down"}
@@ -375,7 +375,7 @@ function SovereignMembraneDesk(p: { live: Agent | undefined }) {
         <div class="stack">
           <Panel
             title="Hardware-Word Custody Meters"
-            side={<Badge kind={p.live ? "live" : "local"}>{p.live ? "Live Agent · Word64 Guarded" : "Local Membrane Simulator · Word64"}</Badge>}
+            side={<Badge kind="local">{p.live ? "Simulation with live balances" : "Simulation with sample balances"}</Badge>}
           >
             <div class="form">
               <Meter
@@ -393,8 +393,8 @@ function SovereignMembraneDesk(p: { live: Agent | undefined }) {
               <Facts
                 of={[
                   verdict().proposal.mindApproves
-                    ? ["Neural Mind Vote", verdict().proposal.mindVote]
-                    : ["Neural Mind Vote", verdict().proposal.mindVote, "quiet"],
+                    ? ["Simulated vote", verdict().proposal.mindVote]
+                    : ["Simulated vote", verdict().proposal.mindVote, "quiet"],
                   [
                     "Parsed DeltaVec",
                     verdict().proposal.mindApproves
@@ -414,7 +414,7 @@ function SovereignMembraneDesk(p: { live: Agent | undefined }) {
                     "Soonvar Binding",
                     verdict().proposal.port === "unauthorized_l1"
                       ? `Unpinned port 0xff rejected${verdict().proposal.fromPromptPort ? " [from prompt]" : ""}`
-                      : `SoonPortHeader(${verdict().proposal.port}) verified`,
+                      : `SoonPortHeader(${verdict().proposal.port}) allowed in simulation`,
                     verdict().proposal.port === "unauthorized_l1" ? "bad" : "good",
                   ],
                 ]}
