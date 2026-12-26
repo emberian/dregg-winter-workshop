@@ -195,38 +195,25 @@ fn a_contract_pays_strangers_for_a_cheaper_circuit() {
 #[test]
 fn hunt_bounties_discovers_a_kernel_and_pays_the_finder_on_l1() {
     use dsig_slab::slab_circuit::LoadedSlabCircuit;
-    use dsig_slab::word_ops::ShiftOp::{Id, Sll};
     use panzk_zkvm::solana_squared::bounty::{KernelContract, KernelTerms};
-    use panzk_zkvm::solana_squared::bounty_hunter::{Circuit, Def, Form, Kind, Mul, Order, Row, Weights};
+    use panzk_zkvm::solana_squared::bounty_hunter::{Circuit, Order, Weights};
     use solana_squared_node::wire::write_kernel_bounty_terms;
 
-    // Word 8 is b*p + p*a. Its carry (7) is private. The adder's operands
-    // are in the opposite order to the low words of the products.
-    let mut empty = b"SLBC".to_vec();
-    empty.extend([1u32, 9, 0, 0, 0, 0, 0].into_iter().flat_map(u32::to_le_bytes));
-    let mut c = Circuit::decode(&empty).unwrap();
-    let word = |i| Form { k: 0, terms: vec![(i, Id)] };
-    let with_carry = |i| Form { k: 0, terms: vec![(i, Id), (7, Sll(1))] };
-    c.public = vec![0, 1, 2, 8];
-    c.muls = vec![Mul([word(0), word(1), word(3), word(4)]), Mul([word(2), word(0), word(5), word(6)])];
-    c.rows = vec![
-        Row([with_carry(5), with_carry(3), with_carry(7)]),
-        Row([Form::default(), Form::default(), Form { k: 0, terms: vec![(8, Id), (5, Id), (3, Id), (7, Sll(1))] }]),
-    ];
-    let order = Order {
-        inputs: vec![(0, 0), (1, 1), (2, 2)],
-        defs: vec![Def::Mul { row: 0 }, Def::Mul { row: 1 },
-            Def::Word { kind: Kind::Carry, x: 7, row: 0 }, Def::Word { kind: Kind::Row, x: 8, row: 1 }],
-    };
-    let kernel = KernelContract::new(c.encode(), order.encode(&c));
+    // SlabSupercompilePolicy.lengthsAtPrice decodes two ULEB128 lengths
+    // in separate loops and prices both at the third input.
+    let slbc = include_bytes!("../../../../../dsig-v2/crates/dsig-slab/descriptors/structured_priced_lengths.slbc");
+    let slrn = include_bytes!("../../../../../dsig-v2/crates/dsig-slab/descriptors/structured_priced_lengths.slrn");
+    let (c, order) = (Circuit::decode(slbc).unwrap(), Order::decode(slrn).unwrap());
+    let kernel = KernelContract::new(slbc.to_vec(), slrn.to_vec());
     let sponsor = user(0x56);
     let finder = addr(&user(0x57));
     let terms = KernelTerms {
         owner: addr(&user(0x55)), sponsor: addr(&sponsor), number: 0, given: 3, reward: REWARD,
-        weights: Weights { and: 0, ..Weights::default() }, max_steps: 4, max_nodes: c.nodes(&order),
+        weights: Weights { mul: 16, and: 0, shifted: 0, shout: 0 },
+        max_steps: order.defs.len() as u64, max_nodes: c.nodes(&order),
     };
     kernel.direct(&terms).unwrap();
-    assert_eq!(kernel.weight(&terms).unwrap(), 36);
+    assert_eq!(kernel.weight(&terms).unwrap(), 32);
     let mut w = BinWriter::new();
     write_kernel_bounty_terms(&mut w, &terms);
     let create = MempoolAction::KernelBountyCreate {
@@ -264,18 +251,23 @@ fn hunt_bounties_discovers_a_kernel_and_pays_the_finder_on_l1() {
     let outcome = hunt();
     assert!(outcome.contains("Offered"), "{outcome}");
     n.still();
-    let prize = (36 - 23) * REWARD;
+    let prize = (32 - 16) * REWARD;
     n.paid_out(seq, &[(finder, prize)], &before);
     assert_eq!(n.balances(&[finder]), [before[0] + prize]);
     let state = ask("GET", &format!("{}/state", n.gateway), None).unwrap();
     let listing = state["contracts"].as_array().unwrap().iter().find(|v| v["address"] == hex_of(&key)).unwrap();
-    assert_eq!(["weight", "principal", "bounty"].map(|field| num(&listing[field])), [23, principal, bounty - prize]);
+    assert_eq!(["weight", "principal", "bounty"].map(|field| num(&listing[field])), [16, principal, bounty - prize]);
     let new = KernelContract { slbc: unhex(&listing["slbc"]), slrn: unhex(&listing["slrn"]), principal, bounty: bounty - prize };
     new.direct(&terms).unwrap();
     assert_eq!(step::narrow(&n.shown(&key).account.as_vk().unwrap().commitment), Some(step::short(&new.commitment(&terms).unwrap())));
-    let loaded = LoadedSlabCircuit::from_slbc_bytes(&new.slbc).unwrap();
-    let witness = loaded.run(&new.slrn, &[13, u64::MAX, 3]).unwrap();
-    loaded.check_witness(&[13, u64::MAX, 3, 26], &witness).unwrap();
+    for program in [&kernel, &new] {
+        let loaded = LoadedSlabCircuit::from_slbc_bytes(&program.slbc).unwrap();
+        for price in [13u64, u64::MAX] {
+            let public = [0xaa26_8ee5, 0x7f, price, price.wrapping_mul(624_485 + 127)];
+            let witness = loaded.run(&program.slrn, &public[..3]).unwrap();
+            loaded.check_witness(&public, &witness).unwrap();
+        }
+    }
     assert!(hunt().contains("Nothing"));
     assert_eq!(n.balances(&[finder]), [before[0] + prize]);
 }
