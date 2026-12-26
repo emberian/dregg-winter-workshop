@@ -162,6 +162,9 @@ pub struct Plan {
     /// Tickets of a slab, a power of two (default: as `keygen` has it). The members make the next slab when three quarters of one are given, which a rehearsal comes to with few.
     #[serde(default)]
     pub tickets: Option<u32>,
+    /// Megabytes that a node other than a prover may have for itself while the network is used. More is a failure (default: it is written down, and nothing is said of it).
+    #[serde(default)]
+    pub node_mb: Option<u64>,
     #[serde(default)]
     pub gather_ms: Option<u64>,
     /// How long a round of the members may take, at every node (default: as `keygen` has it).

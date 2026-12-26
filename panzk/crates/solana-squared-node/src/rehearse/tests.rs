@@ -134,6 +134,24 @@ fn a_request_to_a_solana_far_away_takes_longer() {
 mod on_linux {
     use super::*;
 
+    /// What a process and those that it started have is what this machine says of them, and one that is down has no line.
+    #[test]
+    fn the_memory_of_a_process_is_its_groups() {
+        let dir = tempfile::tempdir().unwrap();
+        let names = ["a".to_string(), "b".to_string()];
+        names.iter().for_each(|n| fs::create_dir(dir.path().join(n)).unwrap());
+        let mut c = Command::new("setsid").args(["bash", "-c", "x=$(head -c 60000000 /dev/zero | tr '\\0' x); echo there; sleep 60; echo gone"]).stdout(Stdio::piped()).spawn().unwrap();
+        use std::io::BufRead as _;
+        let mut line = String::new();
+        std::io::BufReader::new(c.stdout.take().unwrap()).read_line(&mut line).unwrap();
+        fs::write(dir.path().join("a/pid"), format!("{}\n", c.id())).unwrap();
+        let said = bash(&run::memory::asked(&dir.path().to_string_lossy(), &names.iter().collect::<Vec<_>>()));
+        assert!(Command::new("kill").args(["-KILL", "--", &format!("-{}", c.id())]).status().unwrap().success());
+        c.wait().unwrap();
+        let mb = run::memory::read(&said.1);
+        assert!(said.0 && mb.len() == 1 && (57..400).contains(&mb["a"]), "{said:?}");
+    }
+
     /// The node is killed that says it, by the line that says it, and one that said it before is not.
     #[test]
     fn who_is_in_the_middle_of_a_batch_is_killed() {
@@ -389,6 +407,18 @@ fn solana_goes_on_after_the_turn() {
             assert!(to > was && epoch == epoch_of(at) + 1 && slot == epoch * EPOCH_SLOTS + 3, "{genesis} {len} {at}");
         }
     }
+}
+
+/// A node that has too much is said once, when it comes to it, and what is kept of it is the most that it had and when.
+#[test]
+fn a_node_that_grows_is_said() {
+    use run::memory::{Held, Most, read};
+    let now = |said: &str| read(said);
+    assert_eq!(now("sequencer 1048576\ncommittee-0 0\nproducer-1 x\n"), BTreeMap::from([("sequencer".to_string(), 1_024)]));
+    let mut h = Held::default();
+    let mut looks = |mb: u64, batch: u64| h.look(&BTreeMap::from([("sequencer".to_string(), mb)]), Some(batch), Some(3_000)).len();
+    assert_eq!([looks(1_000, 3), looks(3_000, 40), looks(3_400, 60), looks(3_500, 64), looks(2_000, 70), looks(3_200, 80)], [0, 0, 1, 0, 0, 0]);
+    assert_eq!(h.said()["sequencer"], serde_json::json!(Most { most_mb: 3_500, at_batch: Some(64), last_mb: 3_200 }));
 }
 
 /// The front is told who asks by the door alone: what a visitor writes there itself is taken out.

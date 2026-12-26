@@ -18,6 +18,7 @@ use crate::core::KEPT;
 
 pub(super) mod door;
 mod end;
+pub(super) mod memory;
 pub(super) mod turn;
 
 #[derive(Clone, Copy, Debug, clap::Args)]
@@ -555,7 +556,8 @@ fn used(p: &Plan, a: &RunArgs, seed: u64, net: Net) -> Result<(), String> {
         r.tell("expect conviction")?;
     }
     let (first, done, been) = (r.settled()?, AtomicBool::new(false), Mutex::new(Been::default()));
-    let (mut happened, mut away) = (vec![], vec![]);
+    let (mut happened, mut away, mut held) = (vec![], vec![], memory::Held::default());
+    let steps_dir = steps.dir.clone();
     let went: Result<(), String> = steps.step(&format!("{} minutes of use, {} people at a time, seed {seed}", a.minutes, a.people), || {
         let all_gone = AtomicBool::new(false);
         std::thread::scope(|s| {
@@ -568,6 +570,7 @@ fn used(p: &Plan, a: &RunArgs, seed: u64, net: Net) -> Result<(), String> {
                 })
             }).collect();
             let machines = s.spawn(|| machines_away(&r, &all_gone));
+            let memory = s.spawn(|| memory::watch(&r, &steps_dir.join("memory.tsv"), &all_gone));
             let begun = Instant::now();
             let over = || begun.elapsed() > Duration::from_secs(60 * a.minutes);
             let mut next = plan.iter().peekable();
@@ -594,6 +597,7 @@ fn used(p: &Plan, a: &RunArgs, seed: u64, net: Net) -> Result<(), String> {
             lines.into_iter().for_each(|l| drop(l.join()));
             all_gone.store(true, Ordering::SeqCst);
             away = machines.join().unwrap_or_default();
+            held = memory.join().unwrap_or_default();
         });
         Ok(())
     });
@@ -615,7 +619,7 @@ fn used(p: &Plan, a: &RunArgs, seed: u64, net: Net) -> Result<(), String> {
         "people": { "good": b.good.len(), "failed": b.failed, "median_s": took.get(took.len() / 2).map(|t| t.round()), "longest_s": took.last().map(|t| t.round()), "each": b.each },
         "kind": p.kind, "settled_by": p.settled_by, "producers": p.producers, "private_orders": !a.no_private_orders,
         "liars": p.liars.as_ref().map(|l| &l.nodes), "liars_lost": liars,
-        "faults": happened, "machines_away": away, "end": end, "wrong": wrong,
+        "faults": happened, "machines_away": away, "memory": held.said(), "node_mb": p.node_mb, "end": end, "wrong": wrong,
     });
     fs::write(steps.dir.join("result.json"), serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())? + "\n").map_err(|e| e.to_string())?;
     println!("{batches:?} batches, {} people went their whole way and {} did not, {} faults", b.good.len(), b.failed, happened.len());

@@ -62,6 +62,7 @@ runs = ["committee-2..3", "prover-0", "watchtower", "follower-0", "outside-prove
 | `first_epoch`, `max_seqs` | 64, 1,024 | Batches until the committee hands over |
 | `slot_len` | 1 with many producers, else as `keygen` has it | Slots of Solana in one of the ledger's. One in forty of those has a block where producers are many: with 1 that is one every 16 seconds, with the 5 of a public network one every 80 |
 | `fault_bound` | the most that a third allows | Members that may be corrupt |
+| `node_mb` | none | Megabytes that a node may have for itself while the network is used, a prover apart. More is a failure, said with the batch at which it came to it. Every node is looked at twice a minute either way |
 | `tickets` | 256 | Tickets of a slab, a power of two. The members make the next slab when three quarters of one are given: 32 lets a rehearsal come to that |
 | `gather_ms`, `round_timeout_ms` | as `keygen` has them | Of the sequencer, and of every node |
 | `purse` | 50 batches, then one in four minutes | What the sequencer [settles for nothing](operating.md#settings-of-the-sequencer): `{ burst = 100000, every_ms = 1000, settle_lamports = 1750000 }` for a network that is to be used hard. With the default people soon wait for minutes, as on a public one |
@@ -182,4 +183,5 @@ nodes = { committee-4 = "silent", producer-4 = "two-statements" }
 | `result.json` | The build, the kind of network, who lied and what that cost them, the seed, batches, people and in which batch each step of each of them was, each fault and how long until the node was ready, when a whole machine did not answer, the end, and all that went wrong |
 | `steps.jsonl` | What the machines were like before, and how long each step took |
 | `faults.json`, `watch.json`, `watch.control` | What was to be broken, what the checker found, and what it was told |
+| `memory.tsv` | The memory of each node twice a minute, with the batches that L1 had settled then. `result.json` has the most of each and when |
 | `logs-<machine>.tar.gz`, `rollout-<machine>.log`, `people/` | The logs, at most 20 MB of each process |
