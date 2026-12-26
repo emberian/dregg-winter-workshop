@@ -274,12 +274,9 @@ impl L1Proof {
 
     /// The native verifier's check of the proof.
     pub fn verify(&self) -> Result<(), SemVmError> {
+        #[cfg(test)]
+        tests::VERIFICATIONS.set(tests::VERIFICATIONS.get() + 1);
         self.program.verify(&self.statement, &self.proof, &self.policy())
-    }
-
-    /// What the native verifier does to the transcript. It accepts the proof.
-    fn transcript(&self) -> Result<Vec<ChainEvent>, SemVmError> {
-        Ok(self.absorbed()?.0)
     }
 
     /// The transcript, and which of the words it absorbs L1 lays itself, the first of them and one past the last: those from where
@@ -303,14 +300,19 @@ impl L1Proof {
     /// The words L1 is given.
     pub fn words(&self) -> Result<Vec<u64>, SemVmError> {
         let (t, laid) = self.absorbed()?;
+        let mut words = Vec::new();
+        self.append_words(&t, laid, &mut words);
+        Ok(words)
+    }
+
+    fn append_words(&self, t: &[ChainEvent], laid: core::ops::Range<usize>, out: &mut Vec<u64>) {
         let all = t.iter().filter_map(|e| if let ChainEvent::Absorb(w) = e { Some(*w) } else { None });
-        let mut out: Vec<u64> = all.enumerate().filter(|(i, _)| !laid.contains(i)).map(|w| w.1).collect();
+        out.extend(all.enumerate().filter(|(i, _)| !laid.contains(i)).map(|w| w.1));
         for o in &self.proof.opening.pcs.openings {
             out.extend(o.base_fibers.iter().map(|x| x.0));
             out.extend(o.ext_fibers.iter().flat_map(|x: &BinExt192| x.words().iter().map(|l| l.0)));
             out.extend(o.siblings.iter().flat_map(|d| d[..32].chunks_exact(8)).map(|w| u64::from_le_bytes(w.try_into().expect("8 bytes"))));
         }
-        Ok(out)
     }
 
     /// The three streams of words that the programs of its room's verifier read (`dsig_solana_wire::semvm::key::streams`), which the last proof's rows are over.
@@ -320,21 +322,23 @@ impl L1Proof {
         use dsig_solana_wire::semvm::machine::{self, CHECK_MAGIC, PROGRAM, c, k};
         const UNITS: u64 = 1_300_000;
         let refused = |e: machine::Refused| SemVmError::Opening(format!("L1's check: {e:?}"));
-        let (key, words) = (self.key(programs)?, self.words()?);
+        let (t, laid) = self.absorbed()?;
+        let events = events(&t);
+        let key = self.key_from(programs, &t, &events)?;
         let state = machine::state_words(&key).ok_or_else(|| SemVmError::Opening("no key".into()))?;
-        let mut check = vec![0; state + words.len()];
-        (check[c::MAGIC], check[c::PHASE], check[c::PROOF]) = (CHECK_MAGIC, PROGRAM, words.len() as u64);
-        check[state..].copy_from_slice(&words);
+        let mut check = vec![0; state];
+        self.append_words(&t, laid, &mut check);
+        let words = (check.len() - state) as u64;
+        (check[c::MAGIC], check[c::PHASE], check[c::PROOF]) = (CHECK_MAGIC, PROGRAM, words);
         // What is drawn is kept until the runs are done.
         while check[c::PHASE] == PROGRAM {
-            machine::crank(&HostKeccak256, &key, &programs.book, &mut check, UNITS, words.len() as u64).map_err(refused)?;
+            machine::crank(&HostKeccak256, &key, &programs.book, &mut check, UNITS, words).map_err(refused)?;
         }
         let word = |i: usize| key[i] as usize;
         let drawn = &check[c::LEN..c::LEN + word(k::DRAWS)];
         // The streams are of the transcript, which absorbs what L1 lays where a proof has nothing.
-        let t = self.transcript()?;
         let absorbed: Vec<u64> = t.iter().filter_map(|e| if let ChainEvent::Absorb(w) = e { Some(*w) } else { None }).collect();
-        key::streams(&programs.programs, &programs.header, &events(&t), word(k::HEADER), &absorbed, drawn).map_err(SemVmError::Opening)
+        key::streams(&programs.programs, &programs.header, &events, word(k::HEADER), &absorbed, drawn).map_err(SemVmError::Opening)
     }
 
     /// Whether the opening is a row that Lean proves of its target (`Dsig.ConcreteSecurity.ShapedRows`), and not a shape that a survey sized.
@@ -344,10 +348,13 @@ impl L1Proof {
 
     /// The key of the proofs in this one's room, which `programs` is of.
     pub fn key(&self, programs: &Programs) -> Result<Vec<u64>, SemVmError> {
-        let t = self.transcript()?;
+        let (t, _) = self.absorbed()?;
+        self.key_from(programs, &t, &events(&t))
+    }
+
+    fn key_from(&self, programs: &Programs, t: &[ChainEvent], events: &[Event]) -> Result<Vec<u64>, SemVmError> {
         let (p, statement, root) = self.program.keccak_form(&self.statement, &self.policy(), &self.proof)?;
         let header: Vec<u64> = t.iter().map_while(|e| if let ChainEvent::Absorb(w) = e { Some(*w) } else { None }).take(root + 4).collect();
-        let events = events(&t);
         let steps = p.word_vars + 1;
         let subspaces = p.subspaces(steps);
         let opening = Opening {
@@ -359,7 +366,7 @@ impl L1Proof {
             grinding: p.pow_bits,
             steps: (0..steps).map(|s| [subspaces.twiddle(s, 0).0].into_iter().chain(subspaces.step_basis(s).iter().map(|x| x.0)).collect()).collect(),
         };
-        make(&Form { programs: &programs.programs, book: &programs.book, events: &events, header: &header, statement, root, opening }).map_err(SemVmError::Opening)
+        make(&Form { programs: &programs.programs, book: &programs.book, events, header: &header, statement, root, opening }).map_err(SemVmError::Opening)
     }
 }
 

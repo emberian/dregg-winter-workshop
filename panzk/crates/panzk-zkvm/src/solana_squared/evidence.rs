@@ -940,7 +940,7 @@ pub fn walk(
     // One conservation step. An account of a leg is not a Solana account: the step sees it with what it
     // pays, or with nothing.
     let mut step = |images: &mut Vec<AccountInfoSnapshot>, act: Act, amount: u64| -> Result<(), String> {
-        let seen: Vec<AccountInfoSnapshot> = images.clone();
+        let seen = images.as_slice();
         let known = Known::new(&held, seen.iter(), 1, 0);
         let [s, d] = act.accounts().unwrap_or([[0; 32]; 2]);
         let start = |k: &Address, pays: bool| -> Result<Running, String> {
@@ -952,7 +952,7 @@ pub fn walk(
                 r.lamports = if pays { amount } else { 0 };
                 return Ok(r);
             }
-            let i = place(&seen, k).ok_or("an account the action does not write")?;
+            let i = place(seen, k).ok_or("an account the action does not write")?;
             Ok(Running::of(Some(&seen[i])))
         };
         let mut all = if s == d { vec![start(&s, true)?] } else { vec![start(&s, true)?, start(&d, false)?] };
@@ -986,6 +986,7 @@ pub fn walk(
     let rent = per_byte([le_u64(&chain.programs.rent[..8]), le_u64(&chain.programs.rent[8..16])]).ok_or("a rent of a threshold that Solana never had")?;
     let mut was: Vec<_> = images.iter().map(|a| (content(&a.owner, &a.data), a.lamports)).collect();
     let stays = |a: &AccountInfoSnapshot, was: (Option<u64>, u64)| if kept(rent, &a.owner, &a.data, a.lamports, was) { Ok(()) } else { Err("an account left with less than its rent") };
+    let mut owners = Vec::new();
     let mut most: Vec<usize> = images.iter().map(|a| a.data.len()).collect();
     let see = |most: &mut Vec<usize>, images: &[AccountInfoSnapshot]| most.iter_mut().zip(images).for_each(|(m, a)| *m = a.data.len().max(*m));
     for (i, ix) in msg.instructions.iter().enumerate() {
@@ -1150,8 +1151,7 @@ pub fn walk(
             }
             continue;
         }
-        let known_images = images.clone();
-        let act = instruction_act(&msg, i, &Known::new(&held, known_images.iter(), 1, 0))?;
+        let act = instruction_act(&msg, i, &Known::new(&held, images.iter(), 1, 0))?;
         if let Some(both) = act.accounts() {
             if both.iter().any(|k| calls.contains_key(k)) {
                 return Err("a token instruction on an account that is a key's".into());
@@ -1161,8 +1161,11 @@ pub fn walk(
                 return Err("a token instruction on a read-only account".into());
             }
         }
+        // Settlement preserves image order. Only ownership is compared across this step.
+        owners.clear();
+        owners.extend(images.iter().map(|a| a.owner));
         step(&mut images, act, 0)?;
-        if known_images.iter().zip(&images).any(|(was, a)| marks.contains_key(&a.pubkey) && !stays_token(&was.owner, &a.owner)) {
+        if owners.iter().zip(&images).any(|(was, a)| marks.contains_key(&a.pubkey) && !stays_token(was, &a.owner)) {
             return Err("a token account that came down made another's".into());
         }
     }

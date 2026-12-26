@@ -4,6 +4,10 @@ use super::*;
 use dsig_solana_wire::keccak::HostKeccak256;
 use dsig_solana_wire::semvm::machine::{self, CHECK_MAGIC, PROGRAM, Refused, c, state_words};
 
+thread_local! {
+    pub(super) static VERIFICATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 const INST: Root = [11, 22, 33, 44];
 const A: Root = [1, 0, 0, 0];
 const B: Root = [2, 0, 0, 0];
@@ -140,6 +144,24 @@ fn a_batch_is_checked_a_piece_at_a_time() {
             let of_this = p.key(&programs).unwrap();
             assert!(key.replace(of_this.clone()).is_none_or(|k| k == of_this), "a room has one key");
             let words = p.words().unwrap();
+            if name == "small" && i == 0 {
+                // Reference export from the standalone key, words and complete transcript.
+                let state = state_words(&of_this).unwrap();
+                let mut check = vec![0; state];
+                check.extend_from_slice(&words);
+                (check[c::MAGIC], check[c::PHASE], check[c::PROOF]) = (CHECK_MAGIC, PROGRAM, words.len() as u64);
+                while check[c::PHASE] == PROGRAM {
+                    machine::crank(&HostKeccak256, &of_this, &programs.book, &mut check, 1_300_000, words.len() as u64).unwrap();
+                }
+                let drawn = &check[c::LEN..c::LEN + of_this[machine::k::DRAWS] as usize];
+                let (t, laid) = p.absorbed().unwrap();
+                let all: Vec<_> = t.iter().filter_map(|e| if let ChainEvent::Absorb(w) = e { Some(*w) } else { None }).collect();
+                assert!(!laid.is_empty());
+                let expected = key::streams(&programs.programs, &programs.header, &events(&t), of_this[machine::k::HEADER] as usize, &all, drawn).unwrap();
+                VERIFICATIONS.set(0);
+                assert_eq!(p.streams(&programs).unwrap(), expected);
+                assert_eq!(VERIFICATIONS.get(), 1);
+            }
             let all = check_in(&of_this, &programs.book, &words, 1_300_000, None).unwrap();
             // The proof written 450 words before each call: the check keeps up with it, and what the transcript took stays.
             let beside = check_in(&of_this, &programs.book, &words, 1_300_000, Some(450)).unwrap();
