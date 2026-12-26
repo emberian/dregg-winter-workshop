@@ -275,6 +275,67 @@ def pass (put : A → B) (get : B → A) : Skew (deliveries A) (deliveries B) wh
 
 end Delivery
 
+/-- Two histories of one length whose entries correspond pairwise. -/
+def Matched {A B : Type} (R : A → B → Prop) (xs : List A) (ys : List B) : Prop :=
+  xs.length = ys.length ∧ ∀ (i : Nat) (a : A) (b : B), xs[i]? = some a → ys[i]? = some b → R a b
+
+theorem Matched.maps {A B D : Type} {R : A → B → Prop} (f : D → A) (g : D → B) (h : ∀ d, R (f d) (g d))
+    (ds : List D) : Matched R (ds.map f) (ds.map g) := by
+  refine ⟨by simp, fun i a b ha hb => ?_⟩
+  rw [List.getElem?_map, Option.map_eq_some_iff] at ha hb
+  obtain ⟨d, hd, rfl⟩ := ha
+  obtain ⟨d', hd', rfl⟩ := hb
+  rw [hd] at hd'
+  cases hd'
+  exact h d
+
+/-- Histories matched on either side of a middle one, of which the second pass has seen a part. -/
+theorem Matched.chain {A B D : Type} {R : A → B → Prop} {S : B → D → Prop} {as : List A} {ms ds more : List B} {cs : List D}
+    (h : Matched R as ms) (h' : Matched S ds cs) (more_eq : ds ++ more = ms) :
+    cs.length ≤ as.length ∧ Matched (fun a c => ∃ b, R a b ∧ S b c) (as.take cs.length) cs := by
+  subst more_eq
+  have le : cs.length ≤ as.length := by rw [h.1, List.length_append, h'.1]; omega
+  refine ⟨le, by rw [List.length_take]; omega, fun i a c ha hc => ?_⟩
+  have hi : i < ds.length := h'.1 ▸ (List.getElem?_eq_some_iff.mp hc).1
+  rw [List.getElem?_take, ite_eq_left (h'.1 ▸ hi)] at ha
+  have hb := List.getElem?_eq_getElem hi
+  exact ⟨_, h.2 i a _ ha (by rw [List.getElem?_append_left hi, hb]), h'.2 i _ c hb hc⟩
+
+/-- The same where the second pass has run ahead of the first. -/
+theorem Matched.chain' {A B D : Type} {R : A → B → Prop} {S : B → D → Prop} {as : List A} {ms ds more : List B} {cs : List D}
+    (h : Matched R as ms) (h' : Matched S ds cs) (more_eq : ms ++ more = ds) :
+    as.length ≤ cs.length ∧ Matched (fun a c => ∃ b, R a b ∧ S b c) as (cs.take as.length) := by
+  subst more_eq
+  have le : as.length ≤ cs.length := by rw [← h'.1, List.length_append, h.1]; omega
+  refine ⟨le, by rw [List.length_take]; omega, fun i a c ha hc => ?_⟩
+  have hi' : i < as.length := (List.getElem?_eq_some_iff.mp ha).1
+  have hi : i < ms.length := h.1 ▸ hi'
+  rw [List.getElem?_take, ite_eq_left hi'] at hc
+  have hb := List.getElem?_eq_getElem hi
+  exact ⟨_, h.2 i a _ ha hb, h'.2 i _ c (by rw [List.getElem?_append_left hi, hb]) hc⟩
+
+namespace Delivery
+variable {A B : Type} {R : A → B → Prop} {put : A → B} {get : B → A}
+
+/-- At every state the two histories correspond, whichever side each entry was submitted on. -/
+theorem state_matched (hput : ∀ a, R a (put a)) (hget : ∀ b, R (get b) b) (s : State A B) :
+    Matched R (read get s) (write put s) :=
+  Matched.maps _ _ (fun | .inl a => hput a | .inr b => hget b) (history s)
+
+/-- Along every run they correspond batch by batch. -/
+theorem Transfer.matched (hput : ∀ a, R a (put a)) (hget : ∀ b, R (get b) b) {s t : State A B} (h : Transfer A B s t) :
+    Matched (Matched R) (source get h).val (target put h).val := by
+  cases h with
+  | observe e bs =>
+    have := Matched.maps (R := Matched R) (List.map get) (fun b => b)
+      (fun b => by simpa using Matched.maps get (fun b => b) hget b) bs
+    simpa [source, target] using this
+  | realize l bs =>
+    have := Matched.maps (R := Matched R) (fun b => b) (List.map put)
+      (fun b => by simpa using Matched.maps (fun a => a) put hput b) bs
+    simpa [source, target] using this
+end Delivery
+
 /-- Visit exactly the reached target state. The connecting run must be the identity. -/
 def ExactObservable {A C : Comp} (P : Skew A C) : Prop :=
   ∀ (e : P.Enter) {z : C.Ob} (f : C.Hom (P.conOb (P.enter e)) z),
@@ -377,28 +438,175 @@ composition still rejects merging two batches on just one side. -/
     congrArg Subtype.val ((companion_conjoint (U := U) (L := U) f d u l).mp h)
   contradiction
 
+/-! ### What a run of an eliminating pass carries
+
+Any two maps of witnesses would give a pass that can be left and entered. What elimination adds is the relation
+between the two histories: each source witness and the target witness delivered with it are one assignment, read at
+the words of the one circuit and of the other. -/
+
 section
 variable {keep keep' : List Nat} {c c' c'' : SlabCall.Circuit} {kept kept' : Array Nat}
 
+/-- `w` is a witness of `c` and `v` one of what elimination with compaction leaves of it, and they are the same
+assignment: an eliminated word of `w` is its form over the others, and every word that the eliminated circuit still
+reads and that has no form is in `v` at its rank. -/
+structure Eliminated (keep : List Nat) (c : SlabCall.Circuit) (kept : Array Nat) (w v : Nat → BitVec 64) : Prop where
+  solved : ∀ i e, (SlabLinElim.elimSubst keep c).get i = some e → w i = e.eval w
+  carried : ∀ c₁, SlabLinElim.elim keep c = some c₁ → ∀ i ∈ c₁.readWords, (SlabLinElim.elimSubst keep c).get i = none →
+    kept.getD (c₁.rank.getD i 0) 0 = i ∧ v (c₁.rank.getD i 0) = w i
+
+theorem elimCompact_parts (h : SlabLinElim.elimCompact keep c = some (c', kept)) :
+    ∃ c₁, SlabLinElim.elim keep c = some c₁ ∧ c₁.compact = some c' ∧ kept = c₁.keep := by
+  simp only [SlabLinElim.elimCompact, Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def, Option.some.injEq,
+    Prod.mk.injEq] at h
+  obtain ⟨c₁, h₁, c₂, h₂, rfl, rfl⟩ := h
+  exact ⟨c₁, h₁, h₂, rfl⟩
+
+private theorem kept_rank (h : SlabLinElim.elimCompact keep c = some (c', kept)) {c₁ : SlabCall.Circuit}
+    (h₁ : SlabLinElim.elim keep c = some c₁) {i : Nat} (hi : i ∈ c₁.readWords) : kept.getD (c₁.rank.getD i 0) 0 = i := by
+  obtain ⟨_, h₁', h₂, rfl⟩ := elimCompact_parts h
+  rw [h₁] at h₁'
+  cases h₁'
+  unfold SlabCall.Circuit.compact at h₂
+  by_cases ok : c₁.compactOk = true
+  · unfold SlabCall.Circuit.compactOk at ok
+    simp only [Bool.and_eq_true, List.all_eq_true, beq_iff_eq] at ok
+    exact ok.2 i hi
+  · simp [ok] at h₂
+
+/-- The witness put back from `v` corresponds to `v`. -/
+theorem eliminated_view (h : SlabLinElim.elimCompact keep c = some (c', kept)) {pub : List (BitVec 64)}
+    {v : Nat → BitVec 64} (hv : c'.Sat pub v) :
+    Eliminated keep c kept (SlabLinElim.elimCompactView keep c v) v := by
+  have sat := SlabLinElim.elimCompact_sound h pub v hv
+  refine ⟨fun i e he => (SlabLinElim.elimSubst_holds keep c pub _ sat i e he).symm, fun c₁ h₁ i hi hn => ⟨kept_rank h h₁ hi, ?_⟩⟩
+  unfold SlabLinElim.elimCompactView
+  rw [h₁]
+  exact (SlabLinElim.Subst.view_none hn fun i => v (c₁.rank.getD i 0)).symm
+
+/-- `w` corresponds to what is read of it at the kept words. -/
+theorem eliminated_kept (h : SlabLinElim.elimCompact keep c = some (c', kept)) {pub : List (BitVec 64)}
+    {w : Nat → BitVec 64} (hw : c.Sat pub w) : Eliminated keep c kept w fun k => w (kept.getD k 0) :=
+  ⟨fun i e he => (SlabLinElim.elimSubst_holds keep c pub w hw i e he).symm,
+    fun _ h₁ _ hi _ => ⟨kept_rank h h₁ hi, congrArg w (kept_rank h h₁ hi)⟩⟩
+
+/-- **Every call has the arguments and the results it had**: elimination gives no form to a word of a call port. -/
+theorem Eliminated.calls {w v : Nat → BitVec 64} (r : Eliminated keep c kept w v) {c₁ : SlabCall.Circuit}
+    (h₁ : SlabLinElim.elim keep c = some c₁) {b : SlabCall.CallBlock} (hb : b ∈ c.calls) {f : SlabCall.Family}
+    (hf : f ∈ b.families) {n : Nat} (hn : n < f.count) :
+    (f.inWords n).map w = ((f.inWords n).map (c₁.rank.getD · 0)).map v ∧
+      (f.outWords n).map w = ((f.outWords n).map (c₁.rank.getD · 0)).map v := by
+  have port : ∀ i ∈ f.inWords n ++ f.outWords n, w i = v (c₁.rank.getD i 0) := by
+    intro i hi
+    unfold SlabLinElim.elim SlabLinElim.elimWith at h₁
+    split at h₁
+    · rename_i ok
+      have read : i ∈ c₁.readWords := by
+        cases h₁
+        refine List.mem_append_left _ (List.mem_append_left _ (List.mem_append_right _ ?_))
+        exact List.mem_flatMap.2 ⟨b, hb, List.mem_flatMap.2 ⟨f, hf, List.mem_flatMap.2 ⟨n, List.mem_range.2 hn, hi⟩⟩⟩
+      refine (r.carried c₁ ?_ i read ((SlabLinElim.elimOk_facts ok).ports hb hf hn i hi)).2.symm
+      unfold SlabLinElim.elim SlabLinElim.elimWith
+      rw [ite_eq_left ok, h₁]
+    · cases h₁
+  simp only [List.map_map]
+  exact ⟨List.map_congr_left fun i hi => port i (List.mem_append_left _ hi),
+    List.map_congr_left fun i hi => port i (List.mem_append_right _ hi)⟩
+
+/-- The relation on delivered witnesses. -/
+abbrev elimRel (_h : SlabLinElim.elimCompact keep c = some (c', kept)) (pub : List (BitVec 64))
+    (w : {w // c.Sat pub w}) (v : {v // c'.Sat pub v}) : Prop := Eliminated keep c kept w.1 v.1
+
+theorem elim_state (h : SlabLinElim.elimCompact keep c = some (c', kept)) (pub : List (BitVec 64))
+    (s : ((elimSplit h).toSkew pub).Ob) :
+    Matched (elimRel h pub) (((elimSplit h).toSkew pub).absOb s) (((elimSplit h).toSkew pub).conOb s) :=
+  Delivery.state_matched (R := elimRel h pub) (fun w => eliminated_kept h w.2) (fun v => eliminated_view h v.2) s
+
+/-- Batch by batch, a run of the pass delivers on both sides the same assignments. -/
+theorem elim_run (h : SlabLinElim.elimCompact keep c = some (c', kept)) (pub : List (BitVec 64))
+    {s t : ((elimSplit h).toSkew pub).Ob} (g : ((elimSplit h).toSkew pub).Hom s t) :
+    Matched (Matched (elimRel h pub)) (((elimSplit h).toSkew pub).abs g).val (((elimSplit h).toSkew pub).con g).val :=
+  Delivery.Transfer.matched (R := elimRel h pub) (fun w => eliminated_kept h w.2) (fun v => eliminated_view h v.2) g
+
+/-- **Whatever is delivered to the eliminated circuit is a delivery to the circuit**, stopping where the target stopped,
+batch for batch, each source witness the assignment its target witness is. -/
 theorem observable_elim (h : SlabLinElim.elimCompact keep c = some (c', kept)) (pub : List (BitVec 64)) :
-    ExactObservable ((elimSplit h).toSkew pub) :=
-  observable_toSkew _ pub
+    ExactObservable ((elimSplit h).toSkew pub) ∧
+    ∀ l, Matched (elimRel h pub) (((elimSplit h).toSkew pub).absOb (((elimSplit h).toSkew pub).leave l))
+      (((elimSplit h).toSkew pub).conOb (((elimSplit h).toSkew pub).leave l)) :=
+  ⟨observable_toSkew _ pub, fun _ => elim_state h pub _⟩
 
 theorem realizable_elim (h : SlabLinElim.elimCompact keep c = some (c', kept)) (pub : List (BitVec 64)) :
-    ExactRealizable ((elimSplit h).toSkew pub) :=
-  realizable_toSkew _ pub
+    ExactRealizable ((elimSplit h).toSkew pub) ∧
+    ∀ e, Matched (elimRel h pub) (((elimSplit h).toSkew pub).absOb (((elimSplit h).toSkew pub).enter e))
+      (((elimSplit h).toSkew pub).conOb (((elimSplit h).toSkew pub).enter e)) :=
+  ⟨realizable_toSkew _ pub, fun _ => elim_state h pub _⟩
 
-/-- Two eliminations, the second on what the first left, composed as skew passes, can be left as one. -/
+/-- Through two eliminations there is one witness of the middle circuit that is both. -/
+abbrev elimRel₂ (h : SlabLinElim.elimCompact keep c = some (c', kept)) (h' : SlabLinElim.elimCompact keep' c' = some (c'', kept'))
+    (pub : List (BitVec 64)) (w : {w // c.Sat pub w}) (v : {v // c''.Sat pub v}) : Prop :=
+  ∃ m, elimRel h pub w m ∧ elimRel h' pub m v
+
+/-- A word that neither elimination solves and that both results read is in the last witness, at its rank there. -/
+theorem elimRel₂.carried {h : SlabLinElim.elimCompact keep c = some (c', kept)}
+    {h' : SlabLinElim.elimCompact keep' c' = some (c'', kept')} {pub : List (BitVec 64)}
+    {w : {w // c.Sat pub w}} {v : {v // c''.Sat pub v}} (r : elimRel₂ h h' pub w v) {c₁ c₂ : SlabCall.Circuit}
+    (h₁ : SlabLinElim.elim keep c = some c₁) (h₂ : SlabLinElim.elim keep' c' = some c₂) {i : Nat}
+    (hi : i ∈ c₁.readWords) (hn : (SlabLinElim.elimSubst keep c).get i = none)
+    (hi' : c₁.rank.getD i 0 ∈ c₂.readWords) (hn' : (SlabLinElim.elimSubst keep' c').get (c₁.rank.getD i 0) = none) :
+    v.1 (c₂.rank.getD (c₁.rank.getD i 0) 0) = w.1 i := by
+  obtain ⟨m, a, b⟩ := r
+  exact (b.carried c₂ h₂ _ hi' hn').2.trans (a.carried c₁ h₁ i hi hn).2
+
+/-- Two eliminations, the second on what the first left, composed as skew passes, can be left as one. At an exit the
+first may have been given more than the second has taken; what the second has taken is, in order, a witness of `c`
+and the same assignment in `c''`. -/
 theorem observable_elim_comp (h : SlabLinElim.elimCompact keep c = some (c', kept))
     (h' : SlabLinElim.elimCompact keep' c' = some (c'', kept')) (pub : List (BitVec 64)) :
-    ExactObservable (Skew.comp ((elimSplit h).toSkew pub) ((elimSplit h').toSkew pub)) :=
-  ExactObservable.comp (observable_toSkew _ pub) (observable_toSkew _ pub)
+    let P := Skew.comp ((elimSplit h).toSkew pub) ((elimSplit h').toSkew pub)
+    ExactObservable P ∧ ∀ l, (P.conOb (P.leave l)).length ≤ (P.absOb (P.leave l)).length ∧
+      Matched (elimRel₂ h h' pub) ((P.absOb (P.leave l)).take (P.conOb (P.leave l)).length) (P.conOb (P.leave l)) :=
+  ⟨ExactObservable.comp (observable_toSkew _ pub) (observable_toSkew _ pub),
+    fun ⟨_, _, d⟩ => (elim_state h pub _).chain (elim_state h' pub _) d.property⟩
 
+/-- At an entrance the second may be ahead; what the first was given is, in order, in both. -/
 theorem realizable_elim_comp (h : SlabLinElim.elimCompact keep c = some (c', kept))
     (h' : SlabLinElim.elimCompact keep' c' = some (c'', kept')) (pub : List (BitVec 64)) :
-    ExactRealizable (Skew.comp ((elimSplit h).toSkew pub) ((elimSplit h').toSkew pub)) :=
-  ExactRealizable.comp (realizable_toSkew _ pub) (realizable_toSkew _ pub)
+    let P := Skew.comp ((elimSplit h).toSkew pub) ((elimSplit h').toSkew pub)
+    ExactRealizable P ∧ ∀ e, (P.absOb (P.enter e)).length ≤ (P.conOb (P.enter e)).length ∧
+      Matched (elimRel₂ h h' pub) (P.absOb (P.enter e)) ((P.conOb (P.enter e)).take (P.absOb (P.enter e)).length) :=
+  ⟨ExactRealizable.comp (realizable_toSkew _ pub) (realizable_toSkew _ pub),
+    fun ⟨_, _, f⟩ => (elim_state h pub _).chain' (elim_state h' pub _) f.property⟩
 end
+
+namespace ElimExample
+open Dsig.Compiler.SlabCircuit
+
+/-- `w₁ = w₀ ⊕ 5`, `w₂ = w₀ >>> 1` and the published `w₃ = w₁ ∧ w₂`. -/
+def pair : SlabCall.Circuit :=
+  ⟨{ numWords := 4, pubIoWords := [3],
+     andRows := [.eqLin (.word 1) ((SlabLin.word 0).xor (.const 5)), .eqLin (.word 2) (.shift 0 (.srl 1)),
+       ⟨.word 1, .word 2, .word 3⟩] }, []⟩
+
+/-- With `w₂` kept the first elimination solves `w₁` alone; the second solves `w₂`, now word 1, and leaves the AND. -/
+#tooth eliminated_twice :
+    ((SlabLinElim.elimCompact [2] pair).map fun p => (p.2, p.1.base.numWords, p.1.base.andRows.length)) = some (#[0, 2, 3], 3, 2) ∧
+    (((SlabLinElim.elimCompact [2] pair).bind fun p => SlabLinElim.elimCompact [] p.1).map
+      fun p => (p.2, p.1.base.numWords, p.1.base.andRows.length)) = some (#[0, 2], 2, 1) := by
+  decide +kernel
+
+private theorem runs : (SlabLinElim.elim [2] pair).isSome = true := by decide +kernel
+private theorem solves : ((SlabLinElim.elimSubst [2] pair).get 1).isSome = true := by decide +kernel
+
+/-- A target witness with another `w₀` is not the source's, and neither is a source whose `w₁` is not `w₀ ⊕ 5`. A pass
+that put back the wrong word would relate such a pair. -/
+#tooth wrong_witness_unrelated :
+    ¬ Eliminated [2] pair #[0, 2, 3] (fun i => if i = 1 then 5 else 0) (fun k => if k = 0 then 1 else 0) ∧
+    ¬ Eliminated [2] pair #[0, 2, 3] (fun _ => 0) (fun _ => 0) :=
+  ⟨fun r => absurd (r.carried _ (Option.some_get runs).symm 0 (by decide +kernel) (by decide +kernel)).2 (by decide +kernel),
+    fun r => absurd (r.solved 1 _ (Option.some_get solves).symm) (by decide +kernel)⟩
+
+end ElimExample
 
 /-! ## Arms before their branch -/
 
@@ -479,6 +687,8 @@ end
 
 #assert_std_axioms companion_conjoint observable_comp realizable_comp Split.iff elimSplit observable_elim_comp realizable_elim_comp
   ExactObservable.observable ExactRealizable.realizable observable_toSkew realizable_toSkew observable_elim realizable_elim
+  Delivery.state_matched Delivery.Transfer.matched elimCompact_parts eliminated_view eliminated_kept Eliminated.calls elim_state elim_run
+  elimRel₂.carried ElimExample.eliminated_twice ElimExample.wrong_witness_unrelated
   delivery_batch_boundaries delivery_cannot_rewrite skew_rejects_rebatch spec_sound spec_isSome spec_eq
   trap_refuted load_before_store alias_refuted
 
