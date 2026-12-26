@@ -2,6 +2,7 @@
 """Spec-lock, Lean anti-cheat and protected-constructions gate.
 
     python3 scripts/check_lean_spec_lock.py --check              # the source gates; needs no build
+    python3 scripts/check_lean_spec_lock.py --known              # of those, only the files of known findings and their ceilings
     python3 scripts/check_lean_spec_lock.py --lock <relpath>...  # record/refresh a spec hash
     python3 scripts/check_lean_spec_lock.py --built <pkg>        # every gate below that names this package (built tree)
     python3 scripts/check_lean_spec_lock.py --axioms [<root>...] # #print-axioms gate (built trees)
@@ -52,8 +53,9 @@ State lives in scripts/lean_spec_locks.json:
   premise, allows "or some collision exists", assumes a predicate nothing establishes, and so on.
   A line of the file is the rule, the declaration, and why it is there, which begins with a word of ``WHYS``: whoever
   adds one has read the statement and says what it is. ``--check`` holds the lines to that, counts them by that word, and
-  allows no more of them ``unread``, those from before there was a third column, than the entry's ``unread`` says; ``--tighten``
-  lowers it. ``--statements --write-known`` rewrites the files and keeps the reasons; a new line is ``unread``, which is red until somebody read it.
+  holds three of the counts to the entry's numbers (``CEILINGS``): ``unread``, those from before there was a third column;
+  ``max_to_prove``, premises that a theorem of ours has to give; and ``max_vacuous``. More is red, and so is less until
+  ``--tighten``, which only lowers, has written the smaller number. ``--known`` asks this alone, in a moment. ``--statements --write-known`` rewrites the files and keeps the reasons; a new line is ``unread``, which is red until somebody read it.
 * ``kat_exes``: Lean executables that run the known-answer and falsifier checks compiled (they are
   not theorems; as ``#guard`` they cost the build minutes of interpreter time). ``--kats`` runs
   ``lake exe <exe>`` in each package and fails on a nonzero exit.
@@ -386,10 +388,12 @@ def do_tighten(state: dict) -> int:
         kept.append(e)
     state["anticheat"]["exceptions"] = kept
     for e in state["statement_roots"]:
-        unread = sum(line.endswith("\tunread") for line in (REPO / e["known"]).read_text(encoding="utf-8").splitlines())
-        if unread < e["unread"]:
-            print(f"lowered {e['known']} unread {e['unread']} -> {unread}")
-            e["unread"] = unread
+        lines = (REPO / e["known"]).read_text(encoding="utf-8").splitlines()
+        for key, (word, _) in CEILINGS.items():
+            have = sum(finding_word(line)[0] == word for line in lines)
+            if have < e[key]:
+                print(f"lowered {e['known']} {key} {e[key]} -> {have}")
+                e[key] = have
     save_state(state)
     return 0
 
@@ -760,21 +764,38 @@ WHYS = {
 }
 
 
+def finding_word(line: str) -> tuple[str, str]:
+    """The word that the third column of a known finding begins with, and what follows its colon."""
+    parts = line.split("\t")
+    word, _, what = (parts[2] if len(parts) == 3 else "").partition(":")
+    return word, what
+
+
+# How many lines of a file of known findings may begin with a word: the entry's key, the word, and what brings the number down.
+CEILINGS = {
+    "unread": ("unread", "read the statement and say why it may stand"),
+    "max_to_prove": ("to prove", "prove the premise from what is established, and take out its line"),
+    "max_vacuous": ("vacuous", "state the theorem anew, so that it says something"),
+}
+
+
 def check_known_findings(state: dict) -> tuple[list[str], list[str]]:
     errors, said = [], []
     for e in state["statement_roots"]:
         counts: Counter = Counter()
         for n, line in enumerate((REPO / e["known"]).read_text(encoding="utf-8").splitlines(), 1):
-            parts = line.split("\t")
-            word, colon, what = (parts[2] if len(parts) == 3 else "").partition(":")
+            word, what = finding_word(line)
             if word not in WHYS or word in ("cited", "trust") and not what.strip():
                 errors.append(f"known findings: {e['known']}:{n}: rule, declaration and why it is known, which is one of: {', '.join(WHYS)} "
                               "(`trust: <what>` and `cited: <paper>` name it)")
             counts[word] += 1
-        if counts["unread"] > e["unread"]:
-            errors.append(f"known findings: {e['known']}: {counts['unread']} are unread, and there were {e['unread']}: read the statement and say why it may stand")
-        elif counts["unread"] < e["unread"]:
-            said.append(f"known findings: {e['known']}: {counts['unread']} unread, and the manifest allows {e['unread']}: --tighten")
+        for key, (word, remedy) in CEILINGS.items():
+            if type(e.get(key)) is not int:
+                errors.append(f"known findings: {e['known']}: its entry in statement_roots has no number `{key}`")
+            elif counts[word] > e[key]:
+                errors.append(f"known findings: {e['known']}: {counts[word]} are `{word}`, and {key} allows {e[key]}: {remedy}")
+            elif counts[word] < e[key]:  # what is left open here is what the number could rise by again
+                errors.append(f"known findings: {e['known']}: {counts[word]} are `{word}`, and {key} still allows {e[key]}: run --tighten in the same commit")
         said.append(f"known findings: {e['known']}: " + ", ".join(f"{counts[w]} {w}" for w in WHYS if counts[w]))
     return errors, said
 
@@ -897,6 +918,7 @@ def check_artifact_theorems(state: dict, only: list[str] | None = None, read: bo
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--check", action="store_true", help="spec locks + anti-cheat scan + protected constructions + trust table")
+    ap.add_argument("--known", action="store_true", help="only the files of known findings, against the ceilings of statement_roots")
     ap.add_argument("--built", metavar="PKG", help="the axiom, artifact and statement gates of one built package")
     ap.add_argument("--lock", nargs="+", metavar="RELPATH", help="record the SHA-256 of these Lean spec files")
     ap.add_argument("--axioms", nargs="*", metavar="ROOT", help="run the axiom gate on built trees (all axiom_roots if none named)")
@@ -905,7 +927,7 @@ def main() -> int:
     ap.add_argument("--kats", nargs="*", metavar="EXE", help="run the compiled known-answer checks (all kat_exes if none named)")
     ap.add_argument("--statements", nargs="*", metavar="PKG", help="run olean-audit on built trees (all statement_roots if none named)")
     ap.add_argument("--write-known", action="store_true", help="with --statements: rewrite the files of known findings")
-    ap.add_argument("--tighten", action="store_true", help="lower anti-cheat baseline caps to what the tree now has")
+    ap.add_argument("--tighten", action="store_true", help="lower the anti-cheat caps and the ceilings of known findings to what the tree now has")
     ap.add_argument("--trust-table", action="store_true", help="print the table of what compiled Lean trusts of Rust")
     ap.add_argument("--write-trust-table", action="store_true", help=f"write that table to {rel(TRUST_TABLE)}")
     args = ap.parse_args()
@@ -924,6 +946,7 @@ def main() -> int:
         return 0
     if (
         not args.check
+        and not args.known
         and args.built is None
         and args.axioms is None
         and args.artifacts is None
@@ -936,6 +959,11 @@ def main() -> int:
     errors: list[str] = []
     if args.self_test:
         errors += run_artifact_self_test()
+    if args.check or args.known:
+        known_errors, known = check_known_findings(state)
+        errors += known_errors
+        for s in known:
+            print(s)
     if args.check:
         errors += check_spec_locks(state) + check_admit_forms()
         hits, sites = scan(state)
@@ -945,9 +973,7 @@ def main() -> int:
         errors += check_trust_table(state, sites)
         errors += check_constructions(state)
         errors += check_artifact_theorems(state)[0]
-        known_errors, known = check_known_findings(state)
-        errors += known_errors
-        for s in slack + known:
+        for s in slack:
             print(s)
         print(
             f"spec-lock: {len(state['spec_locks'])} specs, "

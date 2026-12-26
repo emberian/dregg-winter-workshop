@@ -216,6 +216,8 @@
       "package": "dsig-v2/lean",
       "known": "scripts/lean_known_findings/dsig.tsv",
       "unread": 0,
+      "max_to_prove": 4,
+      "max_vacuous": 0,
       "args": [
         "Dsig.+"
       ]
@@ -224,6 +226,8 @@
       "package": "panzk/lean",
       "known": "scripts/lean_known_findings/panzk.tsv",
       "unread": 0,
+      "max_to_prove": 3,
+      "max_vacuous": 0,
       "args": [
         "--scope",
         "PanZk",
@@ -243,6 +247,8 @@
       "package": "solana-lift/lean",
       "known": "scripts/lean_known_findings/solana-lift.tsv",
       "unread": 0,
+      "max_to_prove": 2,
+      "max_vacuous": 0,
       "args": [
         "--scope",
         "SolanaLift",
@@ -261,6 +267,8 @@
       "package": "dreggference/lean",
       "known": "scripts/lean_known_findings/dreggference.tsv",
       "unread": 0,
+      "max_to_prove": 4,
+      "max_vacuous": 0,
       "args": [
         "--scope",
         "Dreggference",
@@ -279,6 +287,8 @@
       "package": "rvlift/lean",
       "known": "scripts/lean_known_findings/rvlift.tsv",
       "unread": 0,
+      "max_to_prove": 0,
+      "max_vacuous": 0,
       "args": [
         "--scope",
         "RvLift",
