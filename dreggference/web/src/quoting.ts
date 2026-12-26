@@ -5,6 +5,7 @@
 // 3. `κG + κ'R` fee, which is zero on complete sets
 // 4. `DarkLadder` bins by run length: `prefix_optimal` (`p·k = cost + discount`) and `tap_out`
 // 5. Constant-product pool, concentrated pool, orderbook, and the basket hall cleared by minimum-cost flow (`PanZk.Bushel.UnimodularClearing`)
+import type { Markets } from "../wallet-ext/src/node";
 
 export const Q62 = 1n << 62n;
 export const Q62_MASK = Q62 - 1n;
@@ -1363,6 +1364,17 @@ export function quoteOrderbookLocal(params: {
   const paysAtoms = gross - (sellTokens ? poolFee(gross, feePartsBps) : 0n);
   if ((!params.allowPartial && remIn !== 0n) || paysAtoms <= 0n) return empty();
   return { paysAtoms, crosses, quoteMs: performance.now() - t0 };
+}
+
+/** MarketQuote::Hall puts unposted house offers before the batch's waiting orders.
+ * The snapshot omits ticket salts. Each of the house's fixed offers has distinct terms. */
+export function matchingHallOrders(hall: Pick<Markets["hall"], "batch" | "waiting" | "quotes">) {
+  const waiting = hall.waiting.filter(o => o.batch === hall.batch);
+  const posted = waiting.filter(o => o.house);
+  const pending = hall.quotes.filter(q => !posted.some(o =>
+    o.sell === q.sell && o.limit === q.limit && o.lots === q.lots &&
+    o.basket[0] === q.basket[0] && o.basket[1] === q.basket[1]));
+  return [...pending.map(q => ({ ...q, house: true })), ...waiting];
 }
 
 export type CombinatorialOrderInput = {

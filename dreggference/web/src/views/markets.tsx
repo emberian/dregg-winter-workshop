@@ -4,7 +4,7 @@ import { For, type JSX, Match, Show, Switch, createMemo, createResource, createS
 import { type Chain, checker } from "../chain";
 import { TOKEN, base58, count, decimal, dial, ms, said, short, sol, some, token, units } from "../format";
 import { recordQuoteMs } from "../lens";
-import { quoteClmmSwapLocal, quoteCombinatorialHallLocal, quoteOrderbookLocal } from "../quoting";
+import { matchingHallOrders, quoteClmmSwapLocal, quoteCombinatorialHallLocal, quoteOrderbookLocal } from "../quoting";
 import type { Session } from "../session";
 import { checkResult } from "../../wallet-ext/src/ledger";
 import type { HallOrder, HallResult, Markets as All } from "../../wallet-ext/src/node";
@@ -144,11 +144,7 @@ function HallView(p: { chain: Chain; session: Session; of: All; ready: boolean; 
   const [private_, setPrivate] = createSignal(false), [shut, setShut] = createSignal(canSeal());
   const closed = () => shut() && canSeal(), unavailable = () => shut() && !canSeal();
   const pays = () => private_() && !sell() && !shut();
-  /** What an order of this batch meets: those that wait for it, and the house's offers until the house has placed them. */
-  const matching = createMemo(() => {
-    const there = hall().waiting.filter(o => o.batch === hall().batch);
-    return there.some(o => o.house) ? there : [...there, ...hall().quotes.map(q => ({ ...q, house: true }))];
-  });
+  const matching = createMemo(() => matchingHallOrders(hall()));
   const localHallQuote = createMemo(() => {
     const n = many(), l = levels();
     if (!n || !l) return undefined;

@@ -62,8 +62,18 @@ test("A hall clears at the least prices, against orders of its own batch", () =>
   assert.deepEqual([one.candidateFilledLots, one.pricesLamports, one.optimal], [1n, [10n], true]);
   // Match solver.rs::facility_mints_and_merges_and_negative_supply_is_reported_infeasible.
   // At equal limits the first of two identical bids gets the single lot.
-  const tied = q.quoteCombinatorialHallLocal(1, [order(false, 0, 0, 10n, true), order(false, 0, 0, 10n), order(true, 0, 0, 10n)]);
+  const bid = { sell: false, basket: [0, 0], limit: "10", lots: "1" }, ask = { ...bid, sell: true };
+  const posted = { ...ask, house: true, batch: "4", deposit: "a" };
+  const hall = { batch: "4", quotes: [ask, bid], waiting: [posted, { ...bid, house: true, batch: "3" }] };
+  const resting = q.matchingHallOrders(hall);
+  assert.deepEqual(resting, [{ ...bid, house: true }, posted]);
+  const tied = q.quoteCombinatorialHallLocal(1, [order(false, 0, 0, 10n, true),
+    ...resting.map(o => ({ ...o, lots: BigInt(o.lots), limitLamports: BigInt(o.limit) }))]);
   assert.deepEqual([tied.fills, tied.pricesLamports, tied.candidateFilledLots], [[1n, 0n, 1n], [10n], 1n]);
+  // A customer's identical order cannot replace the house's offer.
+  const visitor = { ...posted, house: false };
+  assert.deepEqual(q.matchingHallOrders({ ...hall, waiting: [visitor] }),
+    [{ ...ask, house: true }, { ...bid, house: true }, visitor]);
   const venue = { setPriceLamports: 100n, maxSets: 1n << 20n, preSets: 1n << 20n };
   const atPar = q.quoteCombinatorialHallLocal(2, [order(true, 0, 0, 40n, true), order(true, 1, 1, 60n)], venue);
   assert.deepEqual([atPar.fills, atPar.venueSets, atPar.pricesLamports], [[1n, 1n], -1n, [40n, 60n]]);
