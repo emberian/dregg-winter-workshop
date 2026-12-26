@@ -193,7 +193,7 @@ theorem open_port (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g c A L D l) (W
   -- What was not written is zero.
   have zero : ∀ {q : Nat}, q ∈ unwritten → dw g' (A 1) q = some 0 := fun {q} hq => by
     have hv : q + 8 ≤ vaultLen := (by decide : ∀ q ∈ unwritten, q + 8 ≤ vaultLen) q hq
-    have z : wd m1 (A 1 + (aData + q)) = some 0 := Crossing.word_zero F1 (by omega) (there1 (by omega)) fun i hi => by
+    have z : wd m1 (A 1 + (aData + q)) = some 0 := Crossing.word_zero F1 (there1 (by omega)) fun i hi => by
       have := Z.zero (q + i) (by rw [lit_toNat (by omega)]; omega)
       rwa [show A 1 + aData + (q + i) = A 1 + (aData + q) + i by omega] at this
     refine (last (by omega) (un q hq)).trans (congrArg some ?_)

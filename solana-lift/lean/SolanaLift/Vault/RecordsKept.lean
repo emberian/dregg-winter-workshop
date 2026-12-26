@@ -49,7 +49,7 @@ theorem Rec.alien {k : Dg} {x y : Acc} (r : Rec S K Q I V P Bs k x) (no : ¬ x.o
   ⟨fun a => absurd (r.unsaid a no).1 some_, fun a => absurd (r.unsaid a no).1 some_⟩
 
 /-- A record of an entry that is closed: nothing is said there any more, but that the entry was taken or given back (`done`). -/
-theorem Rec.gone {k : Dg} {x y : Acc} (ad : Addresses S Q I V) (ne : I ≠ Dg.zero) (r : Rec S K Q I V P Bs k x) (o : x.own I) (n : x.w 0 = some (Kit.word "SSQDEPST")) (z : y.nobodys)
+theorem Rec.gone {k : Dg} {x y : Acc} (ne : I ≠ Dg.zero) (r : Rec S K Q I V P Bs k x) (o : x.own I) (n : x.w 0 = some (Kit.word "SSQDEPST")) (z : y.nobodys)
     (done : ∀ {m : Nat}, At S Q I V .entry m k → Unsaid Q P' Bs' .entry m) : Rec S K Q I V P' Bs' k y :=
   ⟨fun _ q => absurd q (z.not_own ne), fun {t m} a _ => ⟨z, by
     obtain rfl := tags_apart t .entry (Option.some.inj ((r.says a o).1.symm.trans n))
@@ -256,8 +256,16 @@ theorem still_ends {Ks : List Nat} {s : Stm} {H : Comp} {N : Native Unit} {vault
       exact ⟨_, [], .inl rfl, .inl rfl, h.1, h.2⟩)
     (fun _ _ _ _ _ _ _ _ _ _ s => by cases s)
 
-/-- Nothing is said of the accounts itself. -/
-def nothing (_ : Nat → Nat) (_ : Nat) (_ : Trail) : Bool := false
+/-- Only the vault is tracked. The sweep must account for every write without
+an exception for an auxiliary account. -/
+theorem quiet_vault (T : Tidy' S) (Y : SystemDoes S) {J : List Join} {s : Stm} {k : Nat} {H : Comp} {N : Native Unit} {vault : Dg}
+    (count : ∀ {g0 g g' : GuestMem} {c D l n : Nat} {A L : Nat → Nat}, Began g0 g c A L D l → s.eval S statements (n + 1) 1 g = .ok g' → 0 < c)
+    (e : sweepsOf [0] (fun _ => J) s k (fun who o => tidy (who 0 + 1) [0] who (fun _ _ => false) o && sits (who 0 + 1) o) = true)
+    (port : ∀ {g0 g g' : GuestMem} {c D l n : Nat} {A L : Nat → Nat}, Began g0 g c A L D l → s.eval S statements (n + 1) 1 g = .ok g' → ∀ {P : Port} {rent now : Nat}, Tells S now → Held P rent g (A 0) →
+      ∃ P' ps, (P' = P ∨ P' = ⟨{ P.v with frozen := true }, P.sent, P.window, P.gap⟩) ∧ (P' = P ∨ Acts H Q N vault now P ps P') ∧ Held P' rent g' (A 0) ∧ TagSame g g') : Sure H N vault S Tx K Q 0 s :=
+  quiet_kept T Y (Ks := [0]) (J := fun _ => J) (spec := fun _ _ _ => false) (by decide) (by decide)
+    (fun B r i hi => by cases List.mem_singleton.mp hi; exact count B r) e port
+    (fun _ _ _ _ _ _ _ _ _ _ h => by cases h)
 
 section
 open Settle
@@ -278,7 +286,7 @@ theorem check_own {Ks : List Nat} (k2 : 2 ∈ Ks) (lt : ∀ i ∈ Ks, i < c) (B 
   exact ⟨⟨_, by simp [otherNames], own, tag⟩, .kept _ own tag (.other (by simp [otherNames]) others_apart.1.symm) (fun _ t _ => tells t) (.inr ⟨own', tag', fun e => absurd e.symm others_apart.1, unkind (by simp [otherNames])⟩)⟩
 
 theorem hand_off_kept (T : Tidy' S) (Y : SystemDoes S) : Kept H N vault S Tx K Q 0 Life.handOff :=
-  Sure.kept <| quiet_kept T Y (Ks := [0]) (J := fun _ => handOffJ) (k := 2000) (spec := nothing) (own := fun _ _ _ _ _ _ _ _ _ _ s => by cases s) (by decide) (by decide) (fun B r => by rw [count_is (N := 2) (by decide +kernel) B r]; decide) (by decide +kernel) fun B r _ _ _ _ hV =>
+  Sure.kept <| quiet_vault T Y (J := handOffJ) (k := 2000) (fun B r => by rw [count_is (N := 2) (by decide +kernel) B r]; decide) (by decide +kernel) fun B r _ _ _ _ hV =>
     have h := hand_off_leaves T Y B r hV
     ⟨_, [], .inl rfl, .inl rfl, h.1, h.2⟩
 theorem check_settle_kept (T : Tidy' S) (Y : SystemDoes S)
@@ -294,7 +302,7 @@ theorem flows_kept (T : Tidy' S) (Y : SystemDoes S)
     have h := flows_leaves T Y B r hV
     ⟨_, [], .inl rfl, .inl rfl, h.1, h.2⟩
 theorem freeze_sure (T : Tidy' S) (Y : SystemDoes S) : Sure H N vault S Tx K Q 0 Life.freeze :=
-  quiet_kept T Y (Ks := [0]) (J := fun _ => []) (k := 2000) (spec := nothing) (own := fun _ _ _ _ _ _ _ _ _ _ s => by cases s) (by decide) (by decide) (fun B r => by rw [count_is (N := 1) (by decide +kernel) B r]; decide) (by decide +kernel) fun B r _ _ _ clk hV => by
+  quiet_vault T Y (J := []) (k := 2000) (fun B r => by rw [count_is (N := 1) (by decide +kernel) B r]; decide) (by decide +kernel) fun B r _ _ _ clk hV => by
     obtain ⟨-, t, told, acts, held, -, kept⟩ := Life.freeze_acts (H := H) (Q := Q) (N := N) (vault := vault) T B r hV
     obtain rfl := clk t told
     exact ⟨_, _, .inr rfl, .inr acts, held, kept⟩
@@ -343,12 +351,12 @@ theorem EntryRec.is_ {x : Acc} {i : Nat} (r : EntryRec P x i) : IsEntry P x.g x.
 def shutOne (who : Nat → Nat) (r : Nat) (o : Trail) : Bool := r == who 1 + 1 && shut r o
 def shutSays (Ks : List Nat) (who : Nat → Nat) (o : Trail) : Bool := tidy (who 0 + 1) Ks who (shutOne who) o && shut (who 1 + 1) o && entryAt (who 0 + 1) (who 1 + 1) o && sits (who 0 + 1) o
 /-- What a closed record leaves: nothing is said of its account. -/
-theorem shut_rec (W : Whole g D l) (B : Began g0 g c A L D l) {U : List Nat} {o : Trail} (H : Holds ε U o.at_.sym g') (e0 : ε.g0 = g) (eb : ε.base = baseOf A D l) (ad : Addresses S Q (progOf g D l) V) (nz : progOf g D l ≠ Dg.zero)
+theorem shut_rec (W : Whole g D l) (B : Began g0 g c A L D l) {U : List Nat} {o : Trail} (H : Holds ε U o.at_.sym g') (e0 : ε.g0 = g) (eb : ε.base = baseOf A D l) (nz : progOf g D l ≠ Dg.zero)
     {j : Nat} (hj : j < c) (hU : j + 1 ∈ U) (s : shut (j + 1) o = true) {k : Dg} (r : Rec S K Q (progOf g D l) V P Bs k ⟨g, A j⟩)
     (done : ∀ {m : Nat}, At S Q (progOf g D l) V .entry m k → Unsaid Q P' Bs' .entry m) : Rec S K Q (progOf g D l) V P' Bs' k ⟨g', A j⟩ := by
   simp only [shut, Bool.and_eq_true] at s
   obtain ⟨own, tag⟩ := named_ok W B H e0 eb hj s.1
-  exact Rec.gone ad nz r own tag (gone_ok W B H e0 eb hj hU s.2) done
+  exact Rec.gone nz r own tag (gone_ok W B H e0 eb hj hU s.2) done
 theorem shut_did (W : Whole g D l) (B : Began g0 g c A L D l) {U : List Nat} {o : Trail} (H : Holds ε U o.at_.sym g') (e0 : ε.g0 = g) (eb : ε.base = baseOf A D l) {j n : Nat} (hj : j < c) (hU : j + 1 ∈ U)
     (s : shut (j + 1) o = true) {k : Dg} (a : At S Q (progOf g D l) V .entry n k) : Did S Q Tx (progOf g D l) V k ⟨g, A j⟩ ⟨g', A j⟩ := by
   simp only [shut, Bool.and_eq_true] at s
@@ -397,7 +405,7 @@ theorem returned_kept (T : Tidy' S) (Y : SystemDoes S) {Ks : List Nat} (nd : Ks.
   · exact mine
   · refine Seat.stays (P := P) H' e0 p0.there p0.base si ?_ ?_ ?_ seat <;> rfl
   · obtain rfl := kv1 s
-    exact shut_rec st.whole B H' e0 eb st.addresses nz c1 u1 sh (right _ c1) fun a' _ => .inr (by obtain ⟨-, rfl⟩ := st.addresses.two a a'; exact List.mem_cons_self)
+    exact shut_rec st.whole B H' e0 eb nz c1 u1 sh (right _ c1) fun a' _ => .inr (by obtain ⟨-, rfl⟩ := st.addresses.two a a'; exact List.mem_cons_self)
   · obtain rfl := kv1 s
     exact shut_did st.whole B H' e0 eb c1 u1 sh a
 
@@ -428,7 +436,7 @@ theorem deposit_close_kept (T : Tidy' S) (Y : SystemDoes S) : Kept H N vault S T
   refine .inr ⟨P, Bs, [], .inl rfl, mine, held, Seat.stays (P := P) H' e0 p0.there p0.base si rfl rfl rfl seat, kept, right_after B st lt q H' e0 eb ex evs t right (fun j hj wj s => ?_) (fun _ _ _ _ r => r), fun _ _ _ r => r,
     foot_after B st.whole lt q H' e0 eb ex evs (by decide) t fun j hj wj s => ?_⟩
   · obtain rfl := kv1 s
-    refine shut_rec st.whole B H' e0 eb st.addresses nz c1 p1.there sh (right _ c1) fun a' _ => .inl ?_
+    refine shut_rec st.whole B H' e0 eb nz c1 p1.there sh (right _ c1) fun a' _ => .inl ?_
     -- The program asked that a batch took it.
     obtain ⟨-, rfl⟩ := st.addresses.two a a'
     obtain ⟨y, hy, ey⟩ := hV.inbox
@@ -443,7 +451,7 @@ theorem deposit_close_kept (T : Tidy' S) (Y : SystemDoes S) : Kept H N vault S T
 
 end
 
-#assert_std_axioms right_after quiet_kept hand_off_kept check_settle_kept flows_kept freeze_kept returned_kept crossing_reclaim_kept reclaim_kept deposit_close_kept
+#assert_std_axioms quiet_vault right_after quiet_kept hand_off_kept check_settle_kept flows_kept freeze_kept returned_kept crossing_reclaim_kept reclaim_kept deposit_close_kept
 end
 end
 end SolanaLift.Vault

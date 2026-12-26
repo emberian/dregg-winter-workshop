@@ -51,27 +51,11 @@ premise never established	SolanaLift.Surface.Facts.low	meant: the invariant of t
 premise never established	SolanaLift.Surface.Labels	meant: the invariant of T.alloc_run on the labels; Labels.cons keeps it from the empty lists
 premise never established	SolanaLift.Surface.MemRel	meant: the relation of the machine's memory to the program's; store_input keeps it, and without spilled variables it is equality
 premise never established	SolanaLift.Transfer.Input	run: the loader serializes state and instruction into the buffer
-premise never established	SolanaLift.Vault.Act.does	run: what an event of a handler's run did; next_ok and grow_ok give it inside Ev.holds
 premise never established	SolanaLift.Vault.Affords	run: the transaction has compute units enough for the run to end
-premise never established	SolanaLift.Vault.Apart	meant: two headers do not overlap; the sites compute it from the layout of the input (Lay.apart)
-premise never established	SolanaLift.Vault.BooksOf	meant: what is kept of a vault through a life; ran_feet and StandsWith.next give it under an existential
-premise never established	SolanaLift.Vault.Crossing.OwnedAt	run: the record is the program's already, one side of a case; HomeRecords proves the other for one that is new
-premise never established	SolanaLift.Vault.Crossing.Shown	meant: the half of Mine about accounts that hold for others; the handlers keep it from the port that shows nothing
-premise never established	SolanaLift.Vault.Due	run: whoever settles names a checked batch that goes on from the vault and leaves behind no entry past its time
 premise never established	SolanaLift.Vault.Enough	trust [COMPUTE-UNITS]: the machine has units enough for the four instructions, measured by the tests against Solana's 1,400,000
 premise never established	SolanaLift.Vault.Meter.Extra	to prove: of each handler of the vault, a number of units beyond its own slots that covers its calls, loops and callees; Meter.entry turns one into Enough's kind of bound
 premise never established	SolanaLift.Vault.Meter.Rates	trust [SOLANA-RUNTIME]: a system call costs no more than the price list says, and nothing is paid back
-premise never established	SolanaLift.Vault.Mine	meant: what every port has that the instructions lead to; it holds of the first port and the handlers keep it (Leaves_)
-premise never established	SolanaLift.Vault.Permuted	run: the permutation was applied; permute_ok gives it inside Act.does
-premise never established	SolanaLift.Vault.Queued	meant: the invariant of the loop of turns; entry_turned keeps it, resolve's own check starts it
-premise never established	SolanaLift.Vault.Right	run: the books are right of each account before the instruction; ran_feet reads it off BooksOf
-premise never established	SolanaLift.Vault.Settle.GoesOn	run: the header that is settled goes on from where the vault is
 premise never established	SolanaLift.Vault.Settle.HeaderSays	trust [HONEST-SIGNER]: who certified a header without a step ledger (seven accounts and a zero execution identity), that it is of some exits; headerSays_of_checked gives the other cases
-premise never established	SolanaLift.Vault.Settle.Others	run: whoever settles names different accounts
-premise never established	SolanaLift.Vault.Settle.ZeroBytes	run: the bytes of the header, or of the vault, that say nothing are zero (fields of GoesOn)
-premise never established	SolanaLift.Vault.Some_	meant: the half of Mine about entries, that each is of something; it holds of the first port and sent_port keeps it
-premise never established	SolanaLift.Vault.Tidy	run: the runtime writes only where it is told; run_tidy and runtime_tidy prove Tidy', of which it is a field
-premise never established	SolanaLift.Vault.Walks	run: the walk of the accounts that begins a run of the file; ran_feet gives it of each accepted run
 premise never established	SolanaLift.WalletSigns.Derives	run: a program of the record derives the key from seeds, one of the ways to have a signature (Keep.passed)
 premise never established	SolanaLift.WalletSigns.Held	meant: the invariant of an instruction on the wallet's account; Held.frame keeps it
 premise never established	SolanaLift.WalletSigns.Loader.KeepN	meant: Keep in the loader's state; the lemmas *_keeps carry it through each of the loader's instructions
@@ -99,17 +83,7 @@ proof[unused-hypothesis]	SolanaLift.Layout.wrote_store	excess: h
 proof[unused-hypothesis]	SolanaLift.Ran.Put.rd	excess: o
 proof[unused-hypothesis]	SolanaLift.Ran.Put.wr	excess: o
 proof[unused-hypothesis]	SolanaLift.Ran.does_create_free	excess: hn
-proof[unused-hypothesis]	SolanaLift.Shown.found_	excess: eb
 proof[unused-hypothesis]	SolanaLift.Surface.Quotient.part	excess: hD
 proof[unused-hypothesis]	SolanaLift.Surface.apart_of	excess: l
 proof[unused-hypothesis]	SolanaLift.Surface.fix_ok	excess: hHE
 proof[unused-hypothesis]	SolanaLift.Surface.slot_in	excess: F
-proof[unused-hypothesis]	SolanaLift.Vault.Crossing.draw_ok	excess: R
-proof[unused-hypothesis]	SolanaLift.Vault.Crossing.seeded_ok	excess: T
-proof[unused-hypothesis]	SolanaLift.Vault.Crossing.word_zero	excess: hp
-proof[unused-hypothesis]	SolanaLift.Vault.Rec.gone	excess: ad
-proof[unused-hypothesis]	SolanaLift.Vault.Rec.settled	excess: ex
-proof[unused-hypothesis]	SolanaLift.Vault.anyone_reclaims	excess: fresh
-proof[unused-hypothesis]	SolanaLift.Vault.round_ends	excess: hy
-proof[unused-hypothesis]	SolanaLift.Vault.wordIn_leB	excess: hk
-shape[constant-checker]	SolanaLift.Vault.nothing	meant: the empty spec of quiet_kept, for handlers that say nothing of the accounts themselves

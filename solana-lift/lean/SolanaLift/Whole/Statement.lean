@@ -517,7 +517,7 @@ theorem story_carried (a : Supposed s) (ok : ¬ Broke s) : Carries s.Story s.day
 /-- **An entry that waits has its record**: at its address is an account of the program. -/
 theorem an_entry_has_its_record {W : World} {P : Port} {Bs : List (List Exit)} {rent more i n : Nat} {to E' : Dg} (bk : s.Books W P Bs rent more) (at_ : At s.day s.asked s.program s.vault .entry i E') (un : P.v.inbox ≤ i)
     (is : P.v.deposits[i]? = some (to, n)) (fresh : i ∉ P.v.reclaimed) : (W E').own s.program :=
-  Classical.byContradiction fun no => ((bk.recs E').unsaid at_ no).2 (List.getElem?_eq_some_iff.1 is).1 |>.elim (fun lt => absurd un (Nat.not_le.2 lt)) fresh
+  bk.waiting_own at_ un is fresh
 
 /-- **And so has a batch of which something was not claimed.** -/
 theorem a_claim_has_its_record {W : World} {P : Port} {Bs : List (List Exit)} {rent more b j : Nat} {es : List Exit} {e : Exit} {R : Dg} (bk : s.Books W P Bs rent more) (at_ : At s.day s.asked s.program s.vault .batch b R)
@@ -564,9 +564,8 @@ theorem holds_of_life (a : Supposed s) : Broke s ∨ Holds s := by
     obtain ⟨W', P', Bs', rent', next, -, bk', e, -⟩ := anyone_freezes a.emitted (a.names ok) a.life st a.few small on host Sv iv (a.accounts _).1 le since early books live wind late heard En hm pays
     exact ⟨W', next, P', Bs', rent', bk', e⟩
   · intro froz i to n E by_ un is fresh at_E kind paid to_ from_ ns ⟨⟨vm, k, En, hm, pays⟩, heard⟩
-    have own : (s.world E).own s.program := an_entry_has_its_record books at_E un is fresh
     obtain ⟨yp, y1, y2⟩ := paid
-    obtain ⟨W', P', Bs', rent', y, y', next, bk', h1, h2, h3⟩ := anyone_reclaims a.emitted (a.names ok) a.life st a.few small on host Sv iv le since early books froz is un fresh at_E own kind ⟨y1, y2⟩ ⟨to_, from_⟩
+    obtain ⟨W', P', Bs', rent', y, y', next, bk', h1, h2, h3⟩ := anyone_reclaims a.emitted (a.names ok) a.life st a.few small on host Sv iv le since early books froz is un fresh at_E kind ⟨y1, y2⟩ ⟨to_, from_⟩
       (fun x _ => (a.accounts x).1) (fun x _ => (a.accounts x).2) heard En hm pays
     exact ⟨W', next, y, y', h1, h2, h3⟩
   · intro froz tail e he sol_ pos fresh R who at_R room to_ other nz purse ns data ⟨⟨vm, k, En, hm, pays⟩, heard⟩

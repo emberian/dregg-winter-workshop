@@ -316,7 +316,7 @@ theorem proved_says (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g c A L D l) 
   have p := placeIn (who := who) B e0 eb (lt _ f1) f1 f2
   obtain ⟨own, tg⟩ := named_ok W B H e0 eb p.lt s2
   have h0 : 0 ∈ regionsOf [0, 1] who := mem_regionsOf.2 (.inl rfl)
-  obtain ⟨K, P, ts, k⟩ := found_ B W H h0 e0 eb p s1
+  obtain ⟨K, P, ts, k⟩ := found_ B W H h0 e0 p s1
   rw [← f3] at own tg K P
   have wk := B.walked
   have few := wk.few

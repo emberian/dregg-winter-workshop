@@ -61,6 +61,14 @@ theorem key_words {g0 : GuestMem} {c D l i : Nat} {A L : Nat → Nat} (Wm : Whol
 def reclaimSlots (V E to who : Dg) : List Passed := [.new V false true, .new E false true, .new to false true, open Classical in if who = to then .again 2 else .new who false true]
 def reclaimData : List UInt8 := [.ofNat Life.opReclaim]
 
+/-- A waiting entry must still have its program-owned record. Otherwise
+the books put it before the inbox cursor or among the reclaimed entries. -/
+theorem BooksOf.waiting_own {V E to : Dg} {P : Port} {Bs : List (List Exit)} {rent more i n : Nat}
+    (bk : BooksOf S₀ K Q I W V P Bs rent more) (at_ : At S₀ Q I V .entry i E)
+    (waits : P.v.inbox ≤ i) (is : P.v.deposits[i]? = some (to, n)) (fresh : i ∉ P.v.reclaimed) : (W E).own I :=
+  Classical.byContradiction fun no => ((bk.recs E).unsaid at_ no).2 (List.getElem?_eq_some_iff.1 is).1
+    |>.elim (fun lt => absurd waits (Nat.not_le.2 lt)) fresh
+
 /-- **An entry of a frozen vault that no batch took goes back by one transaction of anybody's**, to whom it names: that is one more step of the program's life, the vault's books are those of a port again, and `to` has the
 entry's lamports more. Of the four accounts it is asked what the chain has: that they are accounts as Solana's are (`Full`), that nobody has more than 2^62 lamports, and that neither who is paid nor who paid for the record
 is a vault or a record. -/
@@ -68,13 +76,14 @@ theorem anyone_reclaims {out : Assembled} (b : build = .ok out) (names : Names S
     (st : Stands S₀ (WasTold K) K Q Nt I Vs rs.length clock W) (hn : rs.length < 2 ^ 36) (ht : now < 2 ^ 62) (on : clock ≤ now) (host : Host S₀ S K I h now) (Sv : Serves S) {V : Dg} (iv : IsVault (W V) I)
     {P : Port} {Bs : List (List Exit)} {rent more slot : Nat} (le : slot ≤ clock) (since : Since turbo Q Nt V slot (Settle.patient P more)) (early : Early rs.length clock P) (bk : BooksOf S₀ K Q I W V P Bs rent more)
     (froz : P.v.frozen = true) {i n : Nat} {to E who : Dg} (is : P.v.deposits[i]? = some (to, n)) (waits : P.v.inbox ≤ i) (fresh : i ∉ P.v.reclaimed)
-    (at_ : At S₀ Q I V .entry i E) (own : (W E).own I) (kind : (W E).w dKind ≠ some (.ofNat kAccount)) {yp : Nat → UInt64} (paid : (∀ j, j < 4 → (W E).w (dPayer + 8 * j) = some (yp j)) ∧ dg4 yp = who)
+    (at_ : At S₀ Q I V .entry i E) (kind : (W E).w dKind ≠ some (.ofNat kAccount)) {yp : Nat → UInt64} (paid : (∀ j, j < 4 → (W E).w (dPayer + 8 * j) = some (yp j)) ∧ dg4 yp = who)
     (apart : Nowhere S₀ Q I Vs to ∧ Nowhere S₀ Q I Vs who) (full : ∀ x, x = V ∨ x = E ∨ x = to ∨ x = who → Full (W x)) (few : ∀ x, x = V ∨ x = E ∨ x = to ∨ x = who → ∀ z, (W x).hw aLamports = some z → z.toNat < 2 ^ 62)
     (heard : Heard S Q (inputOf W I (reclaimSlots V E to who) reclaimData)) {vm : VmState} (En : Entry vm) (hm : vm.mem = inputOf W I (reclaimSlots V E to who) reclaimData) {k : Nat} (pays : Affords out.prog h k vm) :
     ∃ W' P' Bs' rent' y y', Life S₀ K Q I Vs out (⟨W, W', now, S, inputOf W I (reclaimSlots V E to who) reclaimData⟩ :: rs) now W' ∧ BooksOf S₀ K Q I W' V P' Bs' rent' more ∧
       (W to).hw aLamports = some y ∧ (W' to).hw aLamports = some y' ∧ y.toNat + n ≤ y'.toNat := by
   have T := host.tidy; have Y := host.system
   have hV := st.begun V iv
+  have own := bk.waiting_own at_ waits is fresh
   have VE : V ≠ E := fun e => by
     have h1 := ((bk.recs E).says at_ own).1
     rw [← e] at h1
@@ -185,5 +194,5 @@ theorem anyone_reclaims {out : Assembled} (b : build = .ok out) (names : Names S
   obtain rfl := t.one hu
   exact ⟨_, P', Bs', rent', y, y', next, bk', hy, by rw [after_at N s2]; exact hy', le_⟩
 end
-#assert_std_axioms anyone_reclaims
+#assert_std_axioms BooksOf.waiting_own anyone_reclaims
 end SolanaLift.Vault

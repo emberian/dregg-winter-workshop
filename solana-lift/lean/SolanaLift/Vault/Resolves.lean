@@ -538,6 +538,91 @@ theorem entry_turned (T : Tidy' S) (Y : SystemDoes S) (w : Walked g c A L D l) (
     · cases tn
 
 set_option maxRecDepth 8000 in
+/-- The handler prefix bounds the first queue turn by the unresolved count.
+In particular the unresolved suffix covers every account after the first two. -/
+theorem resolve_start (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g c A L D l)
+    (c3 : 3 ≤ c) {m1 : GuestMem} (r1 : Runs S statements resolvePre g m1) :
+    Turning S g m1 c A D l [] ∧ Says m1 .b8 rI (.ofNat 2) ∧ Queued g m1 A D l (c - 2) ∧ ∀ i, i < 4 → ∀ x, wd g (A 0 + (aOwner + 8 * i)) = some x → ∀ y, wd g (D + l + 8 * i) = some y → x = y := by
+  have w := B.walked
+  have F := B.flat
+  have few := w.few; have high := w.high; have low := w.low
+  have ci : input = 17179869184 := rfl
+  have ch : heap = 12884901888 := rfl
+  have ct : table = 12884901920 := rfl
+  have cn : countAt = 12884901888 := rfl
+  have cg : tagAt = 12884903064 := rfl
+  have cv : wVault = 12884904192 := rfl
+  have ad : aData = 88 := rfl
+  have c0 : 0 < c := by omega
+  have a0 : input ≤ A 0 ∧ A 0 + 10328 ≤ D := by have h1 := w.walk.low 0 c0; have h2 := w.walk.top 0 c0; simp only [span, growth] at h2; omega
+  -- Up to the loop.
+  have a0' : A 0 + 10328 + L 0 ≤ D := by have h2 := w.walk.top 0 c0; simp only [span, growth] at h2; omega
+  have ca : rAt = 12884904392 := rfl
+  have pr := pre_runs
+  split at pr
+  · rename_i outs hs
+    obtain ⟨o, ho, ε, eb, -, e0, K, -, -⟩ := sweepOf_ran T Y B (K := [0]) (who := id) (fun i hi => by cases List.mem_singleton.1 hi; exact c0)
+      ⟨fun i hi => ⟨hi, rfl, rfl⟩, fun i hi j hj _ _ ne => absurd ((List.mem_singleton.1 hi).trans (List.mem_singleton.1 hj).symm) ne⟩ hs r1
+    have ok := List.all_eq_true.mp pr o ho
+    simp only [preSays, oursAt, Bool.and_eq_true, List.all_eq_true, List.mem_range, vaultWord, progWord, decide_eq_true_eq] at ok
+    obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨ow, wt⟩, ct⟩, aw⟩, pw⟩, tw⟩, cells⟩, vw⟩, iw⟩, tg⟩ := ok
+    have b0 : ε.base 0 = heap := K.lay.heap
+    have b1 : ε.base 1 = A 0 := by rw [eb]; exact base_acct (i := 0) (by decide)
+    have m0 : 0 ∈ regionsOf [0] id := List.mem_cons_self
+    have say : ∀ {p : Nat} {v : V}, heap ≤ p → p + 8 ≤ heap + 32768 → Sym.look .b8 0 (p - heap) o.at_.sym.cells = some v → Says m1 .b8 p (v.val ε) := fun h h' hl => K.says m0 (by simp only [room, ite_true, size]; omega) hl (by rw [b0]; omega)
+    have K1 : Keeps ([(heap + 8, 8), (heap + 32, 8)] ++ turnsW A []) g m1 := by
+      have fr := K.frame
+      rw [e0] at fr
+      refine fr.widen fun x hx => ?_
+      obtain ⟨cl, hc, rfl⟩ := List.mem_map.1 hx
+      rcases free_range b0 (ε := ε) (cells cl hc) with ⟨y, hy, q⟩ | ⟨o', ho', q⟩
+      · exact ⟨y, by simp only [turnsW]; exact List.mem_append_right _ (List.mem_append_left _ (List.mem_append_right _ hy)), q⟩
+      · rw [q]
+        simp only [List.mem_cons, List.not_mem_nil, or_false] at ho'
+        rcases ho' with rfl | rfl | rfl
+        · exact ⟨(heap + 8, 8), by simp, Nat.le_refl _, Nat.le_refl _⟩
+        · exact ⟨(heap + 24, 8), by simp [turnsW], Nat.le_refl _, Nat.le_refl _⟩
+        · exact ⟨(heap + 32, 8), by simp, Nat.le_refl _, Nat.le_refl _⟩
+    have old : ∀ {r o a : Nat} {x : UInt64}, ε.base r = a → wd g (a + o) = some x → (V.old .b8 r o).val ε = x := fun hb e => by
+      show (ε.g0.load _ (.ofNat (ε.base _ + _))).getD 0 = _; rw [hb, e0, show g.load .b8 _ = _ from e]; rfl
+    refine ⟨⟨K1, ?_, ?_, ?_, ?_, fun _ h => by cases h⟩, say (by decide) (by decide) iw, fun ⟨R, _⟩ x y hx hy => ?_, fun i hi x hx y hy => ?_⟩
+    · have := say (p := idAt) (by decide) (by decide) pw
+      rwa [show (V.ptr rProg 0).val ε = .ofNat (D + l) by show UInt64.ofNat (ε.base rProg + 0) = _; rw [eb]; rfl] at this
+    · have := say (p := table) (by decide) (by decide) tw
+      rwa [show (V.ptr 1 0).val ε = .ofNat (A 0) by show UInt64.ofNat (ε.base 1 + 0) = _; rw [b1]; rfl] at this
+    · have := say (p := wVault) (by decide) (by decide) vw
+      rwa [show (V.ptr 1 0).val ε = .ofNat (A 0) by show UInt64.ofNat (ε.base 1 + 0) = _; rw [b1]; rfl] at this
+    · have f := K.fact (tg _ (List.mem_singleton_self _))
+      simp only [Fact.holds, evalJcc64, beq_iff_eq] at f
+      have f : (ε.g0.load .b8 (.ofNat (ε.base 1 + (aData + 0)))).getD 0 = Kit.word "SSQVAULT" := f
+      rw [e0, b1] at f
+      rw [show m1.load .b8 (.ofNat (A 0 + (aData + 0))) = g.load .b8 (.ofNat (A 0 + (aData + 0))) from K1.wd F (by omega) fun x hx => by
+        simp only [List.cons_append, List.nil_append, List.mem_cons] at hx
+        rcases hx with rfl | rfl | hx
+        · simp only; omega
+        · simp only; omega
+        · exact turns_off w (fun _ h => by cases h) (.inr (.inr (.inr (.inl ⟨0, c0, by omega, .inl (by have : dChain = 74 := rfl; omega)⟩)))) x hx]
+      exact f
+    · refine ⟨x, (K.heap_word m0 (by rw [e0]; exact R) (Nat.le_refl _) (p := rAt) (by decide) (by decide) aw).trans (congrArg some (old b1 hx)), ?_⟩
+      have le : x.toNat ≤ y.toNat := by
+        have f := K.fact ct
+        simp only [resolvedLeDeposits, Fact.holds, evalJcc64, decide_eq_true_eq, UInt64.le_iff_toNat_le] at f
+        rwa [old b1 hx, old b1 hy] at f
+      have f := K.fact wt
+      have := x.toNat_lt; have := y.toNat_lt
+      have cw : (V.old .b8 0 (countAt - heap)).val ε = .ofNat c := old b0 (by rw [show heap + (countAt - heap) = countAt from rfl]; exact w.count)
+      simp only [waiting, Fact.holds, evalJcc64, decide_eq_true_eq, UInt64.le_iff_toNat_le] at f
+      rw [show (V.bin .sub (.old .b8 0 (countAt - heap)) (.lit 2)).val ε = .ofNat c - 2 by show V.val ε _ - 2 = _; rw [cw],
+        show (V.bin .sub (.old .b8 1 (aData + vDeposits)) (.old .b8 1 (aData + vResolved))).val ε = y - x by show V.val ε _ - V.val ε _ = _; rw [old b1 hx, old b1 hy],
+        UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.mpr le), UInt64.toNat_sub_of_le _ _ (by rw [UInt64.le_iff_toNat_le, lit_toNat (n := c) (by omega)]; show 2 ≤ c; omega), lit_toNat (n := c) (by omega)] at f
+      have : (2 : UInt64).toNat = 2 := rfl
+      omega
+    · have f := K.fact (ow i hi)
+      simp only [Fact.holds, evalJcc64, beq_iff_eq] at f
+      rwa [old b1 hx, old (a := D + l) (by rw [eb]; rfl) hy] at f
+  · cases pr
+
+set_option maxRecDepth 8000 in
 /-- **All that the queue's turns write**, however many entries take theirs: the records of the accounts `t`, and the vault's number of resolved entries, which is at most that of its entries whatever it was before, and its chain. -/
 theorem resolve_turns (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g c A L D l) {n d : Nat} (r : resolve.eval S statements (n + 1) d g = .ok g') :
     ∃ t, (∀ j ∈ t, j < c ∧ Turned S g A D l j) ∧ Keeps ([(heap, 32768)] ++ recordsW A t ++ partsAt vaultParts (A 0)) g g' ∧
@@ -566,73 +651,9 @@ theorem resolve_turns (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g c A L D l
   rw [resolve_text] at r
   obtain ⟨m1, r1, r⟩ := Runs.cut r
   obtain ⟨n2, d2, m2, r2, r3⟩ := r
-  -- Up to the loop.
-  have a0' : A 0 + 10328 + L 0 ≤ D := by have h2 := w.walk.top 0 c0; simp only [span, growth] at h2; omega
+  have before := resolve_start T Y B c3 r1
   have ca : rAt = 12884904392 := rfl
-  have before : Turning S g m1 c A D l [] ∧ Says m1 .b8 rI (.ofNat 2) ∧ Queued g m1 A D l (c - 2) ∧ ∀ i, i < 4 → ∀ x, wd g (A 0 + (aOwner + 8 * i)) = some x → ∀ y, wd g (D + l + 8 * i) = some y → x = y := by
-    have pr := pre_runs
-    split at pr
-    · rename_i outs hs
-      obtain ⟨o, ho, ε, eb, -, e0, K, -, -⟩ := sweepOf_ran T Y B (K := [0]) (who := id) (fun i hi => by cases List.mem_singleton.1 hi; exact c0)
-        ⟨fun i hi => ⟨hi, rfl, rfl⟩, fun i hi j hj _ _ ne => absurd ((List.mem_singleton.1 hi).trans (List.mem_singleton.1 hj).symm) ne⟩ hs r1
-      have ok := List.all_eq_true.mp pr o ho
-      simp only [preSays, oursAt, Bool.and_eq_true, List.all_eq_true, List.mem_range, vaultWord, progWord, decide_eq_true_eq] at ok
-      obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨ow, wt⟩, ct⟩, aw⟩, pw⟩, tw⟩, cells⟩, vw⟩, iw⟩, tg⟩ := ok
-      have b0 : ε.base 0 = heap := K.lay.heap
-      have b1 : ε.base 1 = A 0 := by rw [eb]; exact base_acct (i := 0) (by decide)
-      have m0 : 0 ∈ regionsOf [0] id := List.mem_cons_self
-      have say : ∀ {p : Nat} {v : V}, heap ≤ p → p + 8 ≤ heap + 32768 → Sym.look .b8 0 (p - heap) o.at_.sym.cells = some v → Says m1 .b8 p (v.val ε) := fun h h' hl => K.says m0 (by simp only [room, ite_true, size]; omega) hl (by rw [b0]; omega)
-      have K1 : Keeps ([(heap + 8, 8), (heap + 32, 8)] ++ turnsW A []) g m1 := by
-        have fr := K.frame
-        rw [e0] at fr
-        refine fr.widen fun x hx => ?_
-        obtain ⟨cl, hc, rfl⟩ := List.mem_map.1 hx
-        rcases free_range b0 (ε := ε) (cells cl hc) with ⟨y, hy, q⟩ | ⟨o', ho', q⟩
-        · exact ⟨y, by simp only [turnsW]; exact List.mem_append_right _ (List.mem_append_left _ (List.mem_append_right _ hy)), q⟩
-        · rw [q]
-          simp only [List.mem_cons, List.not_mem_nil, or_false] at ho'
-          rcases ho' with rfl | rfl | rfl
-          · exact ⟨(heap + 8, 8), by simp, Nat.le_refl _, Nat.le_refl _⟩
-          · exact ⟨(heap + 24, 8), by simp [turnsW], Nat.le_refl _, Nat.le_refl _⟩
-          · exact ⟨(heap + 32, 8), by simp, Nat.le_refl _, Nat.le_refl _⟩
-      have old : ∀ {r o a : Nat} {x : UInt64}, ε.base r = a → wd g (a + o) = some x → (V.old .b8 r o).val ε = x := fun hb e => by
-        show (ε.g0.load _ (.ofNat (ε.base _ + _))).getD 0 = _; rw [hb, e0, show g.load .b8 _ = _ from e]; rfl
-      refine ⟨⟨K1, ?_, ?_, ?_, ?_, fun _ h => by cases h⟩, say (by decide) (by decide) iw, fun ⟨R, _⟩ x y hx hy => ?_, fun i hi x hx y hy => ?_⟩
-      · have := say (p := idAt) (by decide) (by decide) pw
-        rwa [show (V.ptr rProg 0).val ε = .ofNat (D + l) by show UInt64.ofNat (ε.base rProg + 0) = _; rw [eb]; rfl] at this
-      · have := say (p := table) (by decide) (by decide) tw
-        rwa [show (V.ptr 1 0).val ε = .ofNat (A 0) by show UInt64.ofNat (ε.base 1 + 0) = _; rw [b1]; rfl] at this
-      · have := say (p := wVault) (by decide) (by decide) vw
-        rwa [show (V.ptr 1 0).val ε = .ofNat (A 0) by show UInt64.ofNat (ε.base 1 + 0) = _; rw [b1]; rfl] at this
-      · have f := K.fact (tg _ (List.mem_singleton_self _))
-        simp only [Fact.holds, evalJcc64, beq_iff_eq] at f
-        have f : (ε.g0.load .b8 (.ofNat (ε.base 1 + (aData + 0)))).getD 0 = Kit.word "SSQVAULT" := f
-        rw [e0, b1] at f
-        rw [show m1.load .b8 (.ofNat (A 0 + (aData + 0))) = g.load .b8 (.ofNat (A 0 + (aData + 0))) from K1.wd F (by omega) fun x hx => by
-          simp only [List.cons_append, List.nil_append, List.mem_cons] at hx
-          rcases hx with rfl | rfl | hx
-          · simp only; omega
-          · simp only; omega
-          · exact turns_off w (fun _ h => by cases h) (.inr (.inr (.inr (.inl ⟨0, c0, by omega, .inl (by have : dChain = 74 := rfl; omega)⟩)))) x hx]
-        exact f
-      · refine ⟨x, (K.heap_word m0 (by rw [e0]; exact R) (Nat.le_refl _) (p := rAt) (by decide) (by decide) aw).trans (congrArg some (old b1 hx)), ?_⟩
-        have le : x.toNat ≤ y.toNat := by
-          have f := K.fact ct
-          simp only [resolvedLeDeposits, Fact.holds, evalJcc64, decide_eq_true_eq, UInt64.le_iff_toNat_le] at f
-          rwa [old b1 hx, old b1 hy] at f
-        have f := K.fact wt
-        have := x.toNat_lt; have := y.toNat_lt
-        have cw : (V.old .b8 0 (countAt - heap)).val ε = .ofNat c := old b0 (by rw [show heap + (countAt - heap) = countAt from rfl]; exact w.count)
-        simp only [waiting, Fact.holds, evalJcc64, decide_eq_true_eq, UInt64.le_iff_toNat_le] at f
-        rw [show (V.bin .sub (.old .b8 0 (countAt - heap)) (.lit 2)).val ε = .ofNat c - 2 by show V.val ε _ - 2 = _; rw [cw],
-          show (V.bin .sub (.old .b8 1 (aData + vDeposits)) (.old .b8 1 (aData + vResolved))).val ε = y - x by show V.val ε _ - V.val ε _ = _; rw [old b1 hx, old b1 hy],
-          UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.mpr le), UInt64.toNat_sub_of_le _ _ (by rw [UInt64.le_iff_toNat_le, lit_toNat (n := c) (by omega)]; show 2 ≤ c; omega), lit_toNat (n := c) (by omega)] at f
-        have : (2 : UInt64).toNat = 2 := rfl
-        omega
-      · have f := K.fact (ow i hi)
-        simp only [Fact.holds, evalJcc64, beq_iff_eq] at f
-        rwa [old b1 hx, old (a := D + l) (by rw [eb]; rfl) hy] at f
-    · cases pr
+  have a0' : A 0 + 10328 + L 0 ≤ D := by have h2 := w.walk.top 0 c0; simp only [span, growth] at h2; omega
   -- Its rounds.
   have vtag := before.1.tag
   obtain ⟨before, i2, cn2, ours⟩ := before
@@ -747,5 +768,5 @@ theorem resolve_leaves (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g c A L D 
   exact ⟨held hV, tag⟩
 end
 
-#assert_std_axioms resolve_turns resolve_leaves
+#assert_std_axioms resolve_start resolve_turns resolve_leaves
 end SolanaLift.Vault

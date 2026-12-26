@@ -50,7 +50,7 @@ theorem onlyAt_ok {s : Sym} (H : Holds ε U s m) {r a b : Nat} (hr : ε.base r =
       · refine ⟨(b + aLamports, 8), by simp [recW], ?_⟩; simp only [Cell.range, h1]; omega
 
 /-- The address of a name, the vault and the 32 bytes at `k2`. -/
-theorem seeded_ok (T : Tidy' S) {s : Sym} (H : Holds ε U s m) (h0 : 0 ∈ U) (R : Roomy 32768 ε.g0) (eb : ε.base = baseOf A D l) {name : String} {p : V} {k2 : Nat} (h : seeded s.cells name p = true) (hp : p.val ε = .ofNat k2) {u : GuestMem}
+theorem seeded_ok {s : Sym} (H : Holds ε U s m) (h0 : 0 ∈ U) (R : Roomy 32768 ε.g0) (eb : ε.base = baseOf A D l) {name : String} {p : V} {k2 : Nat} (h : seeded s.cells name p = true) (hp : p.val ε = .ofNat k2) {u : GuestMem}
     (call : S sysFindPda [.ofNat slices, .ofNat 3, .ofNat (D + l), .ofNat pdaAt, .ofNat bumpAt] m = some (0, u)) :
     Derived S (dgOf m (.ofNat (D + l))) [tagB name, dgB (dgOf m (.ofNat (A 1 + aKey))), dgB (dgOf m (.ofNat k2))] (dgOf u (.ofNat pdaAt)) := by
   have w := says_ok H h0 R h
@@ -110,7 +110,7 @@ theorem recorded_ok (T : Tidy' S) {o : Trail} {r k : Nat} (h0 : 0 ∈ U) (R : Ro
     rw [hk, bp] at did
     have Kc := Hc.only_heap a2
     obtain ⟨u, call, addr⟩ := did.address
-    have a := back Kc (seeded_ok T (s := ⟨e.cells, [], e.given⟩) Hc h0 R eb a3 hp call)
+    have a := back Kc (seeded_ok (s := ⟨e.cells, [], e.given⟩) Hc h0 R eb a3 hp call)
     rw [hs (s := ⟨e.cells, [], e.given⟩) Hc Kc a4] at a
     have Ku := T.tidy sysFindPda _ [(3, 32), (4, 1)] gc 0 u Hc.flat rfl call
     refine ⟨?_, .inr fun j hj => ?_⟩
@@ -131,7 +131,7 @@ theorem recorded_ok (T : Tidy' S) {o : Trail} {r k : Nat} (h0 : 0 ∈ U) (R : Ro
     have Kc := Hc.only_heap c3
     have call : S sysFindPda [.ofNat slices, .ofNat 3, .ofNat (D + l), .ofNat pdaAt, .ofNat bumpAt] gc = some (0, mc) := by
       rw [← call]; simp only [List.map_cons, List.map_nil, V.val, Env.at_, bp]; rfl
-    have a := back Kc (seeded_ok T (s := ⟨cl.cells, [], cl.given⟩) Hc h0 R eb c5 hp call)
+    have a := back Kc (seeded_ok (s := ⟨cl.cells, [], cl.given⟩) Hc h0 R eb c5 hp call)
     rw [hs (s := ⟨cl.cells, [], cl.given⟩) Hc Kc c6] at a
     have Km := T.tidy sysFindPda _ [(3, 32), (4, 1)] gc 0 mc Hc.flat rfl call
     have old : ∀ {o : Nat} {x : UInt64}, wd ε.g0 (A k + o) = some x → (V.old .b8 r o).val ε = x := fun h => by
@@ -292,7 +292,7 @@ theorem not_ne {a b : E} (h : (Kit.ne a b).val m = some false) : (Kit.eq a b).va
   obtain ⟨x, hx, y, hy, h⟩ := h
   exact ⟨x, hx, y, hy, by simpa [evalJcc64] using h⟩
 
-theorem word_zero (F : Flat m) {p : Nat} (hp : p < 2 ^ 63) (there : ∃ x, wd m p = some x) (z : ∀ i, i < 8 → (memOf m).byte (.ofNat (p + i)) = 0) : wd m p = some 0 := by
+theorem word_zero (F : Flat m) {p : Nat} (there : ∃ x, wd m p = some x) (z : ∀ i, i < 8 → (memOf m).byte (.ofNat (p + i)) = 0) : wd m p = some 0 := by
   obtain ⟨x, hx⟩ := there
   rw [hx]; refine congrArg some (UInt64.toNat_inj.mp ?_)
   rw [(load_some F hx).2, word_nat]
@@ -494,7 +494,7 @@ theorem port_after (T : Tidy' S) (Y : SystemDoes S) (F : Flat g) (W : Walked g c
   · have same : ∀ o, o + 8 ≤ 10328 → wd u (A 7 + o) = wd m (A 7 + o) := fun o h => K.wd Fm (by omega) (heap_far (by omega))
     obtain ⟨x, hx⟩ := rd (A 7 + wPaid) (by omega) (by omega)
     exact .inl ⟨own, ⟨x, hx, paid x ((same _ (by decide)).trans hx)⟩, fun o a b => (fin2 o a b).trans (same o (by omega))⟩
-  · have zero : ∀ o, 8 ≤ o → o + 8 ≤ 64 → wd u (A 7 + aData + o) = some 0 := fun o a b => word_zero Fu (by omega) (K.there Fm (w := .b8) (rd _ (by omega) (by omega))) fun i hi => by
+  · have zero : ∀ o, 8 ≤ o → o + 8 ≤ 64 → wd u (A 7 + aData + o) = some 0 := fun o a b => word_zero Fu (K.there Fm (w := .b8) (rd _ (by omega) (by omega))) fun i hi => by
       have := z (o + i) (by omega) (by omega)
       rwa [← Nat.add_assoc] at this
     refine .inr ⟨no, ?_, (fin2 wLegs (Nat.le_refl _) (by decide)).trans (zero 16 (by decide) (by decide))⟩

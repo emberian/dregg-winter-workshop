@@ -325,7 +325,7 @@ theorem Rec.claimed_ {s i m : Nat} {es : List Exit} (his : Bs[s]? = some es) (hi
     | places | went => exact h
 
 /-- **A batch settles**, while nothing has left the vault. -/
-theorem Rec.settled {inbox now : Nat} {es : List Exit} {root : Dg} (live : P.v.frozen = false) (kp : Kept' P.v) (went : P.v.went = []) (ex : P.v.exits.length = before Bs Bs.length) (on : P.v.inbox ≤ inbox)
+theorem Rec.settled {inbox now : Nat} {es : List Exit} {root : Dg} (live : P.v.frozen = false) (kp : Kept' P.v) (went : P.v.went = []) (on : P.v.inbox ≤ inbox)
     (made : ¬ At S Q I V .batch Bs.length k ∨ amt (Life.flows es) = 0) (r : Rec S K Q I V P Bs k x) : Rec S K Q I V (Settle.settledPort P inbox es root now) (Bs ++ [es]) k x := by
   have none_ := (kp.live live).2
   refine r.map (fun {t m} a h => ?_) fun {t m} a h => ?_

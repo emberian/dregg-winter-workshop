@@ -53,7 +53,7 @@ theorem leB_past {k i : Nat} {v : UInt64} (h : k ≤ i) : (leB k v).getD i 0 = 0
   rw [List.getD_eq_getElem?_getD, List.getElem?_eq_none (by rw [leB_length]; exact h)]; rfl
 
 /-- The word that `k` bytes of a small number begin with is the number. -/
-theorem wordIn_leB {k : Nat} {v : UInt64} (_hk : k ≤ 8) (h : v.toNat < 2 ^ (8 * k)) : wordIn (leB k v) .b8 0 = v := by
+theorem wordIn_leB {k : Nat} {v : UInt64} (h : v.toNat < 2 ^ (8 * k)) : wordIn (leB k v) .b8 0 = v := by
   refine leB_inj ?_
   rw [wordIn_low]
   refine List.map_congr_left fun i hi => ?_
@@ -242,7 +242,7 @@ theorem openTerms_name (r : Dg) : ((openTerms r).drop iNamespace).take 32 = List
 theorem openTerms_mint (r : Dg) : ∀ j, j < 4 → wordIn (openTerms r) .b8 (iMint + 8 * j) = 0 := fun j hj => by
   rcases (by omega : j = 0 ∨ j = 1 ∨ j = 2 ∨ j = 3) with rfl | rfl | rfl | rfl <;> kernel_same
 theorem openTerms_state (r : Dg) : (dg4 fun j => wordIn (openTerms r) .b8 (iState + 8 * j)) = r := by
-  have e : ∀ x : BitVec 64, (wordIn (leB 8 (.ofBitVec x)) .b8 0).toBitVec = x := fun x => by rw [wordIn_leB (k := 8) (by decide) (UInt64.toNat_lt _)]
+  have e : ∀ x : BitVec 64, (wordIn (leB 8 (.ofBitVec x)) .b8 0).toBitVec = x := fun x => by rw [wordIn_leB (k := 8) (UInt64.toNat_lt _)]
   obtain ⟨a, b, c, d⟩ := r
   have h0 : wordIn (openTerms ⟨a, b, c, d⟩) .b8 (iState + 8 * 0) = wordIn (leB 8 (.ofBitVec a)) .b8 0 := by kernel_same
   have h1 : wordIn (openTerms ⟨a, b, c, d⟩) .b8 (iState + 8 * 1) = wordIn (leB 8 (.ofBitVec b)) .b8 0 := by kernel_same
@@ -270,8 +270,8 @@ theorem leB_zeros {v : UInt64} (h : (leB 8 v).all (· == 0) = true) : v = 0 := b
 theorem at_is {K : List UInt8 → Nat → UInt64} {t : UInt64} {Q : Asked} {I V x : Dg} {k : Kind} {n : Nat} (a : At ((chainAt K t).run I) Q I V k n x) : x = ⟨(word k.tag).toBitVec, (UInt64.ofNat n).toBitVec, 7, 7⟩ ∧ n < 2 ^ 64 := by
   obtain ⟨has, d⟩ := a
   obtain ⟨h, z⟩ := addr_is d
-  rw [show wordIn (tagB k.tag) .b8 0 = word k.tag from wordIn_leB (k := 8) (by decide) (word k.tag).toNat_lt] at h
-  have eight : ∀ v : UInt64, wordIn (leB 8 v) .b8 0 = v := fun v => wordIn_leB (k := 8) (by decide) v.toNat_lt
+  rw [show wordIn (tagB k.tag) .b8 0 = word k.tag from wordIn_leB (k := 8) (word k.tag).toNat_lt] at h
+  have eight : ∀ v : UInt64, wordIn (leB 8 v) .b8 0 = v := fun v => wordIn_leB (k := 8) v.toNat_lt
   -- Of a whole address the words after the first are zero.
   have whole : n < 2 ^ 256 → ((dgB (Book.dgOf n)).drop 8).all (· == 0) = true → wordIn (dgB (Book.dgOf n)) .b8 0 = .ofNat n ∧ n < 2 ^ 64 := fun lt z => by
     obtain ⟨y, ey⟩ : ∃ y, y = Book.dgOf n := ⟨_, rfl⟩
@@ -301,7 +301,7 @@ theorem at_is {K : List UInt8 → Nat → UInt64} {t : UInt64} {Q : Asked} {I V 
 
 theorem vaultK_is : vaultK = ⟨(word "SSQVAULT").toBitVec, 0, 7, 7⟩ := by
   unfold vaultK
-  rw [show wordIn (tagB "SSQVAULT") .b8 0 = word "SSQVAULT" from wordIn_leB (k := 8) (by decide) (word "SSQVAULT").toNat_lt, show wordIn (List.replicate 32 0) .b8 0 = 0 by decide +kernel]; rfl
+  rw [show wordIn (tagB "SSQVAULT") .b8 0 = word "SSQVAULT" from wordIn_leB (k := 8) (word "SSQVAULT").toNat_lt, show wordIn (List.replicate 32 0) .b8 0 = 0 by decide +kernel]; rfl
 
 theorem names_hold (K : List UInt8 → Nat → UInt64) (t : UInt64) {Q : Asked} : Names ((chainAt K t).run progK) Q progK (· = vaultK) where
   prog := by decide
@@ -430,7 +430,7 @@ def entryK : Dg := ⟨(word "SSQDEPST").toBitVec, 0, 7, 7⟩
 theorem entryK_at (K : List UInt8 → Nat → UInt64) (t : UInt64) {Q : Asked} : At ((chainAt K t).run progK) Q progK vaultK .entry 0 entryK := by
   refine ⟨show 0 < 2 ^ 64 by decide, ?_⟩
   have h := there_is (K := K) (t := t) (I := progK) (P := progK) (a := tagB "SSQDEPST") (k := dgB vaultK) (c := leB 8 (.ofNat 0)) (by decide) (by rw [dgB_length]; decide) (by decide) (by decide)
-  rwa [show wordIn (tagB "SSQDEPST") .b8 0 = word "SSQDEPST" from wordIn_leB (k := 8) (by decide) (word "SSQDEPST").toNat_lt, wordIn_leB (k := 8) (by decide) (by decide)] at h
+  rwa [show wordIn (tagB "SSQDEPST") .b8 0 = word "SSQDEPST" from wordIn_leB (k := 8) (word "SSQDEPST").toNat_lt, wordIn_leB (k := 8) (by decide)] at h
 
 /-- The operational first day of the four-run example. OPEN has
 a derived vault address and an allowed account list. On this example chain a valid record has an available address exactly when
@@ -737,10 +737,10 @@ theorem Ended.reclaim_from_transaction {K Q Nt out r W1 W2 W3 P3 Bs3 rent3 more1
     ∃ W4, Refunded K Q out r W1 W2 W3 W4 more1 := by
   obtain ⟨u1, u2, u3⟩ := E.untaken
   obtain ⟨le3, since3, early3⟩ := E.since
-  obtain ⟨own, kind, yp, yp1, yp2⟩ := E.record
+  obtain ⟨-, kind, yp, yp1, yp2⟩ := E.record
   obtain ⟨vm4, k4, en4, hm4, pay4⟩ := reclaimRun
   obtain ⟨W4, P4, Bs4, rent4, y, y', life4, bk4, hy, hy', le4⟩ := anyone_reclaims b (names_hold K 1) E.life E.stands (by show 3 < _; decide) (by decide) (by decide) (host_at K cost 5) run_serves E.ended le3 since3 early3 E.books E.frozen.1 (i := 0) (n := 5)
-    (to := backK) (E := entryK) (who := senderK) u2 (by rw [u1]; exact Nat.le_refl _) (by rw [u3]; exact List.not_mem_nil) (entryK_at K 1) own (by rw [kind]; decide) ⟨yp1, yp2⟩ ⟨nowhere K 1 (by decide), nowhere K 1 (by decide)⟩
+    (to := backK) (E := entryK) (who := senderK) u2 (by rw [u1]; exact Nat.le_refl _) (by rw [u3]; exact List.not_mem_nil) (entryK_at K 1) (by rw [kind]; decide) ⟨yp1, yp2⟩ ⟨nowhere K 1 (by decide), nowhere K 1 (by decide)⟩
     (fun x _ => (E.all x).1) (fun x _ => (E.all x).2) heard en4 hm4 pay4
   exact ⟨W4, life4, ⟨P4, Bs4, rent4, bk4⟩, y, y', by rw [← E.back]; exact hy, hy, hy', le4⟩
 

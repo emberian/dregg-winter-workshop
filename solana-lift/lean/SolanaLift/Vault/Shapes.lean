@@ -303,6 +303,26 @@ theorem sweepsOf_ok (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g c A L D l) 
   obtain ⟨w, hw, q⟩ := shapedOf A nd
   exact sweptIn T Y B lt q hw e r
 
+/-- Read the events of a successful handler at the walked addresses, with
+the same environment for each event, the final state and the syscall log.
+A note uses zero if the load from the event's output memory is absent. -/
+theorem handler_events (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g c A L D l) {K : List Nat} (nd : K.Nodup) (lt : ∀ i ∈ K, i < c) {J : (Nat → Nat) → List Join} {h : Stm} {n k d : Nat} {ok : (Nat → Nat) → Trail → Bool}
+    (e : sweepsOf K J h n ok = true) (r : h.eval S statements (k + 1) d g = .ok g') :
+    ∃ who o, ∃ ε : Env,
+      (SameOf K A who ∧ ok who o = true ∧ ε.base = baseOf A D l ∧ ε.ext = extOf L ∧ ε.g0 = g ∧
+        Holds ε (regionsOf K who) o.at_.sym g' ∧ ∀ x ∈ o.at_.log, x.holds S ε (regionsOf K who)) ∧
+      ∀ event ∈ o.evs, ∃ before after,
+        Holds ε (regionsOf K who) ⟨event.cells, [], event.given⟩ before ∧
+        event.act.does S (baseOf A D l) before after ∧
+        ∀ j r off, event.notes[j]? = some (r, off) →
+          ε.gave (event.given + j) = (after.load .b8 (.ofNat (baseOf A D l r + off))).getD 0 := by
+  obtain ⟨who, o, ε, q, ho, eb, ex, e0, final, log, events⟩ := sweepsOf_ok T Y B nd lt e r
+  refine ⟨who, o, ε, ⟨q, ho, eb, ex, e0, final, log⟩, ?_⟩
+  intro event he
+  obtain ⟨before, after, holds, did, notes⟩ := events event he
+  rw [← eb]
+  exact ⟨before, after, holds, did, notes⟩
+
 /-! ## Of accounts of which some are never one
 
 A handler that asks first how many accounts it has and then `apart r ps` refuses to have two of a pair in `ps` be one account. So only the shapes that are left (`shapesBut`) have to be run through, and they are made without the others. -/
@@ -422,5 +442,5 @@ theorem endsAs_but (T : Tidy' S) (Y : SystemDoes S) {K : List Nat} (nd : K.Nodup
   fun B lt x => sweepsBut_ok T Y B nd lt mem first e x
 
 end
-#assert_std_axioms shaped sweeps_ok leaves_port sweepsOf_ok sweepsBut_ok endsAs_of endsAs_but
+#assert_std_axioms handler_events shaped sweeps_ok leaves_port sweepsOf_ok sweepsBut_ok endsAs_of endsAs_but
 end SolanaLift.Vault

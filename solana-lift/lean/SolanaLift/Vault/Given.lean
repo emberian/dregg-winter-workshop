@@ -178,7 +178,7 @@ structure Round (g0 g : GuestMem) (c k : Nat) (P A : Nat → Nat) : Prop where
   table : ∀ i, i < k → wd g (table + 8 * i) = some (.ofNat (A i))
 
 /-- The end of a round: the account is noted, and the next is looked at. -/
-theorem round_ends {y : Nat} (R0 : Roomy 32768 g0) (M : Round g0 g c k P A) (hk : k < 32) (hP : P k < 2 ^ 39) (hy : y ≤ step) (a : wd g walkA = some (.ofNat (A k))) (n : wd g walkN = some (.ofNat y)) (next : P (k + 1) = P k + y) :
+theorem round_ends {y : Nat} (R0 : Roomy 32768 g0) (M : Round g0 g c k P A) (hk : k < 32) (hP : P k < 2 ^ 39) (a : wd g walkA = some (.ofNat (A k))) (n : wd g walkN = some (.ofNat y)) (next : P (k + 1) = P k + y) :
     ∃ g', Thru S d (.seq (.st .b8 (lit table + .bin .lsh (at_ walkI) 3) 0 (at_ walkA)) (.seq (put walkP (at_ walkP + at_ walkN)) (put walkI (at_ walkI + 1)))) g g' ∧ Round g0 g' c (k + 1) P A := by
   have cA : walkA = 12884903048 := rfl
   have cN : walkN = 12884903056 := rfl
@@ -278,7 +278,7 @@ theorem round_goes (F0 : Flat g0) (R0 : Roomy 32768 g0) (La : Laid g0 c P A L D 
     have o4 : ∀ q, q + 8 ≤ walkN → wd m4 q = wd m3 q := fun q hq => K4.other K13.flat (by omega) (by omega)
     obtain ⟨g', r, M'⟩ := round_ends (S := S) (d := d) (y := stride (L k)) R0 (g := m4)
       ⟨K13.trans (K4.owned (by omega) (by omega)), (o4 _ (by omega)).trans M3.count, (o4 _ (by omega)).trans M3.here, (o4 _ (by omega)).trans M3.num, fun i hi => (o4 _ (by omega)).trans (M3.table i hi)⟩
-      (by omega) (by omega) (by simp only [stride]; omega) (by rw [o4 _ (by omega), h2]; exact a3) w4 h5
+      (by omega) (by omega) (by rw [o4 _ (by omega), h2]; exact a3) w4 h5
     exact ⟨g', begin ((Thru.held q1).seq ((Thru.other q2 ((Thru.held q3).seq (.now fun n => r4 n d))).seq r)), M'⟩
   · -- One given before.
     cases ht.symm.trans h1
@@ -301,7 +301,7 @@ theorem round_goes (F0 : Flat g0) (R0 : Roomy 32768 g0) (La : Laid g0 c P A L D 
     obtain ⟨g', r, M'⟩ := round_ends (S := S) (d := d) (y := 8) R0 (g := m4)
       ⟨K13.trans (K4.owned (by omega) (by omega)), (o4 _ (by omega) (by omega)).trans M3.count, (o4 _ (by omega) (by omega)).trans M3.here, (o4 _ (by omega) (by omega)).trans M3.num,
         fun i hi => (o4 _ (by omega) (by omega)).trans (M3.table i hi)⟩
-      (by omega) (by omega) (by omega) w4 ((o4 _ (by omega) (by omega)).trans w3) h5
+      (by omega) (by omega) w4 ((o4 _ (by omega) (by omega)).trans w3) h5
     exact ⟨g', begin ((Thru.other q1 ((Thru.held q3).seq (.now fun n => r4 n d))).seq ((Thru.held q2).seq r)), M'⟩
 
 /-- All rounds from the one after the first `k`. -/

@@ -25,7 +25,7 @@ variable {S : Runtime} {g m m' : GuestMem} {c D l : Nat} {A L : Nat → Nat} {wh
 def homePort (P : Port) (ds : List (Nat × Nat)) (sh : List (Nat × Dg)) (n : Nat) : Port := ⟨{ P.v with escaped := ds ++ P.v.escaped, shown := sh ++ P.v.shown, lamports := P.v.lamports - n }, P.sent, P.window, P.gap⟩
 
 /-- **The lamports**: what comes home is within what the batches took in and did not pay, after all that left, and it is out of the vault. -/
-theorem draw_ok (T : Tidy' S) (Y : SystemDoes S) (F : Flat g) (W : Walked g c A L D l) (c7 : 7 ≤ c) (Fm : Flat m) (R : Roomy 32768 m) (hw : who = id ∨ who = keyToo) (q : SameOf Ks4 A who)
+theorem draw_ok (T : Tidy' S) (Y : SystemDoes S) (F : Flat g) (W : Walked g c A L D l) (c7 : 7 ≤ c) (Fm : Flat m) (hw : who = id ∨ who = keyToo) (q : SameOf Ks4 A who)
     (len : ∀ i ∈ Ks4, aData + ((wd m (A i + aLen)).getD 0).toNat ≤ extOf L (i + 1)) (N : ∀ x ∈ noteWs who, wd m x.1 = some (x.2.val ⟨baseOf A D l, fun _ => 0, fun _ => 0, g⟩))
     {P : Port} {rent : Nat} (hV : Held P rent m (A 1)) (kp : Kept' P.v) {n : UInt64} (hn : wd m zLamports = some n) (r : Runs S statements drawS m m') :
     P.v.left + n.toNat ≤ P.v.taken - amt P.v.exits ∧ n.toNat ≤ P.v.lamports ∧ TagSame m m' ∧ ∀ (ds : List (Nat × Nat)) (sh : List (Nat × Dg)), (ds.map (·.2)).sum = n.toNat → Held (homePort P ds sh n.toNat) rent m' (A 1) := by
@@ -377,17 +377,17 @@ theorem home_acts {M : Type} {Q : Asked} {N : Native M} {vault : Dg} (T : Tidy' 
     have ai := acct_in W (i := i) (by omega)
     rw [len_step K4 K3.flat (by omega) (pairs i 2 (f5 this) (by omega) (f5 (by decide)) (by omega) (wi 2 (by decide) (by decide)) (w4 i hi 2 (by decide) (by decide) (by decide))), w3 (by omega) (by omega)]
   -- What is left to say: the lamports, once the instances' records are written.
-  have last : ∀ {ds : List (Nat × Nat × Nat)}, Flat m6 → Roomy 32768 m6 → (∀ x ∈ noteWs who, wd m6 x.1 = some (x.2.val ⟨baseOf A D l, fun _ => 0, fun _ => 0, g⟩)) → Held P rent m6 (A 1) → wd m6 zLamports = some x → (∀ i ∈ Ks4, wd m6 (A i + aLen) = wd g (A i + aLen)) →
+  have last : ∀ {ds : List (Nat × Nat × Nat)}, Flat m6 → (∀ x ∈ noteWs who, wd m6 x.1 = some (x.2.val ⟨baseOf A D l, fun _ => 0, fun _ => 0, g⟩)) → Held P rent m6 (A 1) → wd m6 zLamports = some x → (∀ i ∈ Ks4, wd m6 (A i + aLen) = wd g (A i + aLen)) →
       TagSame g m6 → Lies turbo Q (homeKey g A) P.v.went (dg4 xr) x.toNat ds → (∀ d ∈ ds, out P.v.escaped d.1 + d.2.1 ≤ d.2.2) → Runs S statements (portsT dp) m4 m6 →
       (∀ e ∈ ds, e.1 = slotOf (homeKey g A) ∨ KeyAt Q P.v.root e.1) →
       ((dp = 0 ∧ ∀ e ∈ ds, e.1 = slotOf (homeKey g A)) ∨ (1 ≤ dp ∧ ∃ i, i < 2 ^ 256 ∧ Q Dg.zero (Book.dgOf i) ∧ KeyAt Q P.v.root i ∧ Derived S (dgOf g (.ofNat (D + l))) [tagB "SSQWENT1", dgB (dgOf g (.ofNat (A 1 + aKey))), dgB (Book.dgOf i)] (dgOf g (.ofNat (A 7 + aKey))) ∧
         (∀ sh n, WentIs (homePort P (ds.map fun d => (d.1, d.2.1)) sh n) m6 (A 7) i) ∧ ∀ e ∈ ds, e.1 = slotOf (homeKey g A) ∨ e.1 = i)) →
       ∃ x ds sh, Acts turbo Q N vault now P [(homeKey g A, x)] (homePort P ds sh x) ∧ Held (homePort P ds sh x) rent g' (A 1) ∧ TagSame g g' ∧ Shown (homePort P ds sh x) ∧ Homed Q S P (homePort P ds sh x) g g' c A D l (slotOf (homeKey g A)) ds := by
-    intro ds F6 R6 n6 h6 z6 l6 t6 lies fits ports kinds_ way
+    intro ds F6 n6 h6 z6 l6 t6 lies fits ports kinds_ way
     have q4 : SameOf Ks4 A who := q.sub (fun i hi => f5 (four i hi).1) fun i hi => ⟨rfl, by
       have : ∀ i ∈ Ks4, id i ∈ Ks4 ∧ keyToo i ∈ Ks4 := by decide
       rcases hw with rfl | rfl; exact (this i hi).1; exact (this i hi).2⟩
-    obtain ⟨within, rich, t7, held⟩ := draw_ok T Y F W c7 F6 R6 hw q4 (fun i hi => fromLen (by have := (four i hi).1; omega) (l6 i hi)) n6 h6 kp z6 r5
+    obtain ⟨within, rich, t7, held⟩ := draw_ok T Y F W c7 F6 hw q4 (fun i hi => fromLen (by have := (four i hi).1; omega) (l6 i hi)) n6 h6 kp z6 r5
     have frozen : P.v.frozen = true := by
       have := froz _ hV.frozen
       cases y : P.v.frozen with
@@ -442,7 +442,7 @@ theorem home_acts {M : Type} {Q : Asked} {N : Native M} {vault : Dg} (T : Tidy' 
     rw [e] at e6
     rcases unless_ok e6 with ⟨-, e⟩ | ⟨t', -⟩
     · rcases fd with ⟨-, lies⟩ | ⟨d1', -⟩
-      · refine last (by rw [e]; exact K4.flat) (by rw [e]; exact R4) (by rw [e]; exact N4.notes) (by rw [e]; exact hV4) (by rw [e]; exact zl4) (by rw [e]; exact l4) (by rw [e]; exact t4) (lies _) (fun d hd => ?_) (by rw [d1]; exact e) (fun d hd => .inl (by cases List.mem_singleton.1 hd; rfl)) (.inl ⟨d1, fun d hd => by cases List.mem_singleton.1 hd; rfl⟩)
+      · refine last (by rw [e]; exact K4.flat) (by rw [e]; exact N4.notes) (by rw [e]; exact hV4) (by rw [e]; exact zl4) (by rw [e]; exact l4) (by rw [e]; exact t4) (lies _) (fun d hd => ?_) (by rw [d1]; exact e) (fun d hd => .inl (by cases List.mem_singleton.1 hd; rfl)) (.inl ⟨d1, fun d hd => by cases List.mem_singleton.1 hd; rfl⟩)
         cases List.mem_singleton.1 hd; simp only [o0]; omega
       · omega
     · have := of_decide_eq_false (test (k := 2) zd4 (by decide) t').symm; omega
@@ -565,7 +565,7 @@ theorem home_acts {M : Type} {Q : Asked} {N : Native M} {vault : Dg} (T : Tidy' 
   have R5 := R4.keeps K5
   rcases unless_ok e6 with ⟨t', e⟩ | ⟨t', e6⟩
   · have d1' : dp = 1 := by have := of_decide_eq_true (test (k := 2) zd5 (by decide) t').symm; omega
-    exact last (by rw [e]; exact K5.flat) (by rw [e]; exact R5) (by rw [e]; exact N5.notes) (by rw [e]; exact hV5) (by rw [e]; exact zl5) (by rw [e]; exact l5) (by rw [e]; exact t4.trans N5.tag) (lies _ st) fits (by rw [d1', e]; exact Runs.one e5) kinds3
+    exact last (by rw [e]; exact K5.flat) (by rw [e]; exact N5.notes) (by rw [e]; exact hV5) (by rw [e]; exact zl5) (by rw [e]; exact l5) (by rw [e]; exact t4.trans N5.tag) (lies _ st) fits (by rw [d1', e]; exact Runs.one e5) kinds3
       (.inr ⟨by omega, _, pl32, qy', keyed, der, by rw [e]; exact went5, kinds2⟩)
   -- What left the second is counted by its name, which is no account of the vault's ledger.
   have d2' := of_decide_eq_false (test (k := 2) zd5 (by decide) t').symm
@@ -590,7 +590,7 @@ theorem home_acts {M : Type} {Q : Asked} {N : Native M} {vault : Dg} (T : Tidy' 
     (by rw [show table + 56 + 8 * 1 = table + 64 from rfl, N5.words (table + 64) (by simp), N4.words (table + 64) (by simp [tableAt]), t3 (table + 64) (by simp [tableAt])]; exact W.walk.table 8 (by omega))
     (fun h => by cases h) (fun h => by cases h) (Runs.one e6)
   have K6 : Keeps (recW (A 8) (A 0)) m5 m6 := K6
-  refine last K6.flat (R5.keeps K6) N6.notes (hV5.kept K6 K5.flat (by omega) fun w hw' => ?_) ((N6.words zLamports (by simp [counted_])).trans zl5) (fun i hi => ?_) ((t4.trans N5.tag).trans N6.tag) (lies _ st) fits (by rw [show dp = 2 by omega]; exact Runs.join (a := [port 0]) (b := [port 1]) (Runs.one e5) (Runs.one e6))
+  refine last K6.flat N6.notes (hV5.kept K6 K5.flat (by omega) fun w hw' => ?_) ((N6.words zLamports (by simp [counted_])).trans zl5) (fun i hi => ?_) ((t4.trans N5.tag).trans N6.tag) (lies _ st) fits (by rw [show dp = 2 by omega]; exact Runs.join (a := [port 0]) (b := [port 1]) (Runs.one e5) (Runs.one e6))
     kinds3 (.inr ⟨by omega, _, pl32, qy', keyed, der, fun sh n => ?_, kinds2⟩)
   · simp only [recW, List.mem_cons, List.not_mem_nil, or_false] at hw'
     rcases hw' with rfl | rfl | rfl <;> simp only <;> omega

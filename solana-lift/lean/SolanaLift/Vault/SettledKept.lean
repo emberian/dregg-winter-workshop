@@ -962,7 +962,7 @@ theorem settled_kept (T : Tidy' S) (Y : SystemDoes S) {H : Comp} {N : Native Uni
       omega
   have acts : Acts H Q N vault now (patient P more) [] (patient (settledPort P ((hd hInbox).val ε).toNat es (dgOf g (.ofNat (D + hPost))) now) more) := .settle (patient P more) _ (Life.flows es) _ live on recorded cov timely
   have went : P.v.went = [] := by have := went_none (port_reached since) live; exact this
-  have F : ∀ {k x}, ¬ At S Q (progOf g D l) (keyOf_ g A 1) .batch Bs.length k ∨ amt (Life.flows es) = 0 → Rec S K Q (progOf g D l) (keyOf_ g A 1) P Bs k x → Rec S K Q (progOf g D l) (keyOf_ g A 1) (settledPort P ((hd hInbox).val ε).toNat es (dgOf g (.ofNat (D + hPost))) now) (Bs ++ [es]) k x := fun made r => r.settled live kp went seat.exits on made
+  have F : ∀ {k x}, ¬ At S Q (progOf g D l) (keyOf_ g A 1) .batch Bs.length k ∨ amt (Life.flows es) = 0 → Rec S K Q (progOf g D l) (keyOf_ g A 1) P Bs k x → Rec S K Q (progOf g D l) (keyOf_ g A 1) (settledPort P ((hd hInbox).val ε).toNat es (dgOf g (.ofNat (D + hPost))) now) (Bs ++ [es]) k x := fun made r => r.settled live kp went on made
   obtain ⟨sx, sx1, sx2⟩ := seat.seq
   have es_ : (was 2 vSeq).val ε = sx := old (by decide) sx1
   have here : (Bs ++ [es])[Bs.length]? = some es := by simp

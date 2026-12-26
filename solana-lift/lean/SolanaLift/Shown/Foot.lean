@@ -97,7 +97,7 @@ theorem heap_word (W : Whole g D l) (F : Flat g) {o : Trail} (H : Holds ε U o.a
   rwa [e] at this
 
 /-- **When an instruction has found the account**: it is where `gClaims` says, long enough for a head, and nothing but the heap was written. -/
-theorem found_ (B : Began g0 g c A L D l) (W : Whole g D l) {o : Trail} (H : Holds ε U o.at_.sym m) (h0 : 0 ∈ U) (e0 : ε.g0 = g) (eb : ε.base = baseOf A D l) {j : Nat} (p : Place ε U g A D l c j) (h : sets (j + 1) o = true) :
+theorem found_ (B : Began g0 g c A L D l) (W : Whole g D l) {o : Trail} (H : Holds ε U o.at_.sym m) (h0 : 0 ∈ U) (e0 : ε.g0 = g) {j : Nat} (p : Place ε U g A D l c j) (h : sets (j + 1) o = true) :
     Known_ known (A j) (L j) m ∧ Placed (A j) (L j) headLen ∧ TagSame g m ∧ Keeps [(heap, 32768)] g m := by
   have hh : heap = 12884901888 := rfl
   have i0 : input = 17179869184 := rfl
@@ -286,7 +286,7 @@ theorem body_foot (by_ : ByClaims g) (T : Tidy' S) (Y : SystemDoes S) (B : Began
   obtain ⟨f1, f2, f3⟩ := q.first 1 (by decide)
   have p := placeIn (who := who) B e0 eb (lt _ f1) f1 f2
   obtain ⟨own, tg⟩ := named_ok W B H e0 eb p.lt says.2
-  obtain ⟨K, P, ts, k⟩ := found_ B W H (mem_regionsOf.2 (.inl rfl)) e0 eb p says.1
+  obtain ⟨K, P, ts, k⟩ := found_ B W H (mem_regionsOf.2 (.inl rfl)) e0 p says.1
   obtain ⟨-, k'⟩ := safe_ok T parts_safe.1 P (calls_fine parts_safe.2 P) (n + 1) 1 b hb K r2
   have frame := wrote_in k k'
   refine ⟨⟨fun x hx => tag_owned P K k' (ts x hx), named_foot by_ B W p.lt own tg frame⟩,
@@ -378,7 +378,7 @@ theorem open_foot (by_ : ByClaims g) (T : Tidy' S) (Y : SystemDoes S) (B : Began
     have f := H.fact (of_decide_eq_true s3)
     simp only [Fact.holds, evalJcc64, beq_iff_eq] at f
     exact (p.old W B (o := aData + 0) (by decide)).trans (congrArg some f)
-  obtain ⟨K1, P, ts, k1⟩ := found_ B W H (mem_regionsOf.2 (.inl rfl)) e0 eb p s1
+  obtain ⟨K1, P, ts, k1⟩ := found_ B W H (mem_regionsOf.2 (.inl rfl)) e0 p s1
   obtain ⟨K2, k2⟩ := safe_ok T parts_safe.1 P (calls_fine parts_safe_new P) (n + 1) 1 openBody open_safe K1 r2
   -- The name.
   have hh : heap = 12884901888 := rfl

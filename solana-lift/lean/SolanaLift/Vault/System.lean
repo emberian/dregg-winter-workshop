@@ -59,6 +59,22 @@ def tokenTags : List UInt64 := [3, 6, 8, 18]
 /-- The headers have no byte in common. -/
 def Apart (a b : Nat) : Prop := a + aData ≤ b ∨ b + aData ≤ a
 
+/-- Distinct account regions have disjoint headers, even when the data is empty. -/
+theorem Lay.headers_apart {base ext : Nat → Nat} {U : List Nat} (L : Lay base ext U)
+    {p t : Nat} (hp : p ∈ U) (ht : t ∈ U) (p1 : 1 ≤ p ∧ p ≤ 32) (t1 : 1 ≤ t ∧ t ≤ 32)
+    (ne : p ≠ t) : Apart (base p) (base t) := by
+  have wide : ∀ i ∈ U, 1 ≤ i ∧ i ≤ 32 → aData ≤ ext i := by
+    intro i hi bounds
+    apply Nat.le_trans _ (L.wide i hi)
+    unfold room
+    rw [ite_eq_right (by omega), ite_eq_left bounds.2]
+    exact Nat.le_add_right _ _
+  have := wide p hp p1
+  have := wide t ht t1
+  have := L.apart p hp t ht ne p1.2
+  unfold Apart
+  omega
+
 /-- `n` lamports went from the account at `a` to that at `b`. -/
 def Moved (g g' : GuestMem) (a b : Nat) (n : UInt64) : Prop :=
   ∃ x y, wd g (a + aLamports) = some x ∧ wd g (b + aLamports) = some y ∧ n.toNat ≤ x.toNat ∧ y.toNat + n.toNat < 2 ^ 64 ∧
@@ -343,7 +359,6 @@ theorem create_ok (T : Tidy' S) (Y : SystemDoes S) (F : Flat g) {base ext : Nat 
   have r0 : room 0 = 32768 := rfl
   have sp := L.small p hp; have st := L.small t ht; have si := L.small rProg hi; have wp := L.wide p hp; have wt := L.wide t ht; have wi := L.wide rProg hi; have w00 := L.wide 0 h0; have s0 := L.small 0 h0
   have ai := L.apart 0 h0 rProg hi (by decide) (by decide)
-  have apt := L.apart p hp t ht ne p1.2
   have ci : input = 17179869184 := rfl
   have a1 : aKey = 8 := rfl
   have a2 : aOwner = 40 := rfl
@@ -576,7 +591,7 @@ theorem create_ok (T : Tidy' S) (Y : SystemDoes S) (F : Flat g) {base ext : Nat 
         rw [eg, eb, h]; rfl
       have enough : ∀ {a b : UInt64}, a ≠ 0 → a.toNat ≤ b.toNat → b ≠ 0 := fun ha le e => ha (UInt64.toNat_inj.mp (by rw [e] at le; have : (0 : UInt64).toNat = 0 := rfl; omega))
       rcases hn with rfl | rfl
-      · obtain ⟨mv, fr, K⟩ := Y.create Hu.flat (by omega) ins (nam 0 t (.inl ⟨rfl, rfl⟩)) (nam 1 p (.inr ⟨rfl, rfl⟩)) (by unfold Apart; omega) s13 sn ssp sow hs
+      · obtain ⟨mv, fr, K⟩ := Y.create Hu.flat (by omega) ins (nam 0 t (.inl ⟨rfl, rfl⟩)) (nam 1 p (.inr ⟨rfl, rfl⟩)) (L.headers_apart hp ht p1 t1 ne) s13 sn ssp sow hs
         obtain ⟨x, y, h1, h2, h3⟩ := mv
         refine ⟨⟨addr, nob, empty.2, fr, .inl ⟨_, x, y, by rw [← bef (by omega) (by omega)]; exact h1, by rw [← bef (by omega) (by omega)]; exact h2, h3⟩, bare, fun P => ?_⟩, wide K (by simp)⟩
         obtain ⟨cost, c0, k⟩ := costs P
@@ -587,7 +602,8 @@ theorem create_ok (T : Tidy' S) (Y : SystemDoes S) (F : Flat g) {base ext : Nat 
         · rw [k, UInt64.add_zero]; exact enough c0 le
       · obtain ⟨⟨y, h1, h2⟩, fr, K⟩ := Y.createFree Hu.flat (by omega) ins (nam 0 t (.inl ⟨rfl, rfl⟩)) s13 sn ssp sow hs
         refine ⟨⟨addr, nob, empty.2, fr, .inr ⟨?_, y, by rw [← bef (by omega) (by omega)]; exact h1, h2⟩, bare, fun P => ⟨y, h2, ?_⟩⟩, wide K (by simp)⟩
-        · rw [K.wd Hu.flat (by omega) fun w hw => ?_, bef (by omega) (by omega)]
+        · have apt := L.apart p hp t ht ne p1.2
+          rw [K.wd Hu.flat (by omega) fun w hw => ?_, bef (by omega) (by omega)]
           simp only [List.mem_cons, List.not_mem_nil, or_false] at hw
           rcases hw with rfl | rfl <;> simp only <;> omega
         · obtain ⟨cost, c0, k⟩ := costs P
@@ -634,7 +650,6 @@ theorem transfer_ok (Y : SystemDoes S) {o : After} (H : Holds ε U o.sym g) (r :
   have rm : ∀ {a}, 1 ≤ a ∧ a ≤ 32 → room a = 10328 := fun h => by unfold room; rw [ite_eq_right (by omega), ite_eq_left (by omega)]; rfl
   have sp := H.lay.small p hp; have st := H.lay.small t ht; have wp := H.lay.wide p hp; have wt := H.lay.wide t ht
   rw [rm p1] at wp; rw [rm t1] at wt
-  have apt := H.lay.apart p hp t ht ne p1.2
   have a5 : aData = 88 := rfl
   simp only [transfers, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at says
   obtain ⟨⟨⟨rest, words⟩, lp⟩, lt⟩ := says
@@ -674,7 +689,7 @@ theorem transfer_ok (Y : SystemDoes S) {o : After} (H : Holds ε U o.sym g) (r :
     · have := say (u := .low .b1 (.lit sg)) (go (List.mem_of_getElem? (i := 2) rfl)); rwa [show (V.low .b1 (.lit sg)).val ε = lowOf .b1 sg from rfl, sv] at this
   have s2 : Says g .b4 ixData 2 := by
     have := say (u := .low .b4 (.lit 2)) (List.mem_of_getElem? (i := 5) rfl); rwa [show (V.low .b4 (.lit 2)).val ε = lowOf .b4 2 from rfl, two4] at this
-  exact Y.transfer H.flat (by omega) ins (nam 0 p 1 (.inl ⟨rfl, rfl, rfl⟩)) (nam 1 t 0 (.inr ⟨rfl, rfl, rfl⟩)) (by unfold Apart; omega) s2 (say (List.mem_of_getElem? (i := 6) rfl)) hs
+  exact Y.transfer H.flat (by omega) ins (nam 0 p 1 (.inl ⟨rfl, rfl, rfl⟩)) (nam 1 t 0 (.inr ⟨rfl, rfl, rfl⟩)) (H.lay.headers_apart hp ht p1 t1 ne) s2 (say (List.mem_of_getElem? (i := 6) rfl)) hs
 
 /-- The words of an assignment of the account in place `a`, which signs. -/
 def assignWords (a : Nat) : List (MemWidth × Nat × V) :=
@@ -848,9 +863,6 @@ structure Ev where
   given : Nat
   notes : List (Nat × Nat)
   deriving DecidableEq, Repr, Inhabited
-
-/-- The lanes went through the permutation, Keccak-p[1600] at 12 rounds. -/
-def Permuted (g m : GuestMem) : Prop := ∀ i, i < 25 → lane m i = PanZk.Zkvm.SemVmRegionsEmit.keccakPRounds 12 12 (lane g) i
 
 /-- What it did. -/
 def Act.does (S : Runtime) (base : Nat → Nat) : Act → GuestMem → GuestMem → Prop
@@ -1116,5 +1128,5 @@ theorem goes_sound (T : Tidy' S) (Y : SystemDoes S) {n : Nat} : ∀ (m : Nat) {a
     · exact ⟨_, h1, ε, u, rfl, rfl, rfl, Hu, l, v, ru⟩
 end
 
-#assert_std_axioms asksFor_ok create_ok transfer_ok assign_ok count_ok next_ok goes_sound
+#assert_std_axioms Lay.headers_apart asksFor_ok create_ok transfer_ok assign_ok count_ok next_ok goes_sound
 end SolanaLift.Vault

@@ -375,9 +375,12 @@ theorem turns_ok {k : Nat} (hr : fs[k]? = some roundF) {s : Nat → BitVec 64} :
 
 theorem rounds12_are : ∀ i : Fin 12, rounds12[i.val]?.map UInt64.toBitVec = some (keccakPRc 12 i.val) := by decide +kernel
 
+/-- The lanes went through the permutation, Keccak-p[1600] at 12 rounds. -/
+def Permuted (g m : GuestMem) : Prop := ∀ i, i < 25 → lane m i = PanZk.Zkvm.SemVmRegionsEmit.keccakPRounds 12 12 (lane g) i
+
 /-- **The permutation.** -/
 theorem permute_ok {fRound : Nat} (hr : fs[fRound]? = some roundF) (F : Flat g) (h : (permuteF fRound).eval S fs n d g = .ok g') :
-    (∀ i, i < 25 → lane g' i = keccakPRounds 12 12 (lane g) i) ∧ Keeps [(lanes, 448)] g g' := by
+    Permuted g g' ∧ Keeps [(lanes, 448)] g g' := by
   cases n with
   | zero => cases h
   | succ n =>

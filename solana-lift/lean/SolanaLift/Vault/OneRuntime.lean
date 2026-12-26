@@ -363,59 +363,63 @@ theorem derived_finds {P x : Dg} {seeds : List (List UInt8)} (d : Derived (c.run
 
 /-! ## It writes where it is told -/
 
+/-- Each fixed-output syscall writes only the byte ranges named by its arguments. -/
+theorem run_fixed_writes : Tidy (c.run I) := by
+  intro name vs l g r g' F ho h
+  obtain ⟨-, -, h⟩ := run_some h
+  unfold outArgs at ho
+  split at ho <;> cases ho
+  · -- The hash.
+    match vs, h with
+    | [p, n, out], h =>
+      obtain ⟨l, -, h⟩ := Option.bind_eq_some_iff.1 ((does_keccak (c := c) (I := I) (g := g)).symm.trans h)
+      have := (write_ok F h).1
+      rwa [digestB_length] at this
+    | [], h | [_], h | [_, _], h | _ :: _ :: _ :: _ :: _, h => cases h
+  · -- An address found.
+    match vs, h with
+    | [p, n, q, out, bump], h =>
+      obtain ⟨l, -, h⟩ := Option.bind_eq_some_iff.1 ((does_find (c := c) (I := I) (g := g)).symm.trans h)
+      split at h
+      · obtain ⟨⟨x, b⟩, -, h⟩ := Option.bind_eq_some_iff.1 h
+        obtain ⟨m, h1, h2⟩ := Option.bind_eq_some_iff.1 h
+        have K1 := (write_ok F h1).1
+        have K2 := (write_ok K1.flat h2).1
+        rw [dgB_length] at K1
+        exact (K1.mono (by simp)).trans (K2.mono (by simp))
+      · cases h
+    | [], h | [_], h | [_, _], h | [_, _, _], h | [_, _, _, _], h | _ :: _ :: _ :: _ :: _ :: _ :: _, h => cases h
+  · -- One made of all its seeds.
+    match vs, h with
+    | [p, n, q, out], h =>
+      obtain ⟨l, -, h⟩ := Option.bind_eq_some_iff.1 h
+      split at h
+      · obtain ⟨x, -, h⟩ := Option.bind_eq_some_iff.1 h
+        have := (write_ok F h).1
+        rwa [dgB_length] at this
+      · cases h
+    | [], h | [_], h | [_, _], h | [_, _, _], h | _ :: _ :: _ :: _ :: _ :: _, h => cases h
+  · -- The clock.
+    match vs, h with
+    | [a], h =>
+      have := (write_ok F ((does_clock (c := c) (I := I) (g := g)).symm.trans h)).1
+      rwa [List.length_append, leB_length, c.stamped] at this
+    | [], h | _ :: _ :: _, h => cases h
+  · -- The rent.
+    match vs, h with
+    | [a], h =>
+      have := (write_ok F ((does_rent (c := c) (I := I) (g := g)).symm.trans h)).1
+      rwa [List.length_append, List.length_append, leB_length, leB_length, leB_length] at this
+    | [], h | _ :: _ :: _, h => cases h
+  -- What is told to who called, and a comparison: no such call is answered here.
+  all_goals
+    unfold Chain.does at h
+    iterate 8 rw [ite_eq_right (by decide)] at h
+    cases h
+
 theorem run_tidy : Tidy' (c.run I) := by
   constructor
-  · intro name vs l g r g' F ho h
-    obtain ⟨-, -, h⟩ := run_some h
-    unfold outArgs at ho
-    split at ho <;> cases ho
-    · -- The hash.
-      match vs, h with
-      | [p, n, out], h =>
-        obtain ⟨l, -, h⟩ := Option.bind_eq_some_iff.1 ((does_keccak (c := c) (I := I) (g := g)).symm.trans h)
-        have := (write_ok F h).1
-        rwa [digestB_length] at this
-      | [], h | [_], h | [_, _], h | _ :: _ :: _ :: _ :: _, h => cases h
-    · -- An address found.
-      match vs, h with
-      | [p, n, q, out, bump], h =>
-        obtain ⟨l, -, h⟩ := Option.bind_eq_some_iff.1 ((does_find (c := c) (I := I) (g := g)).symm.trans h)
-        split at h
-        · obtain ⟨⟨x, b⟩, -, h⟩ := Option.bind_eq_some_iff.1 h
-          obtain ⟨m, h1, h2⟩ := Option.bind_eq_some_iff.1 h
-          have K1 := (write_ok F h1).1
-          have K2 := (write_ok K1.flat h2).1
-          rw [dgB_length] at K1
-          exact (K1.mono (by simp)).trans (K2.mono (by simp))
-        · cases h
-      | [], h | [_], h | [_, _], h | [_, _, _], h | [_, _, _, _], h | _ :: _ :: _ :: _ :: _ :: _ :: _, h => cases h
-    · -- One made of all its seeds.
-      match vs, h with
-      | [p, n, q, out], h =>
-        obtain ⟨l, -, h⟩ := Option.bind_eq_some_iff.1 h
-        split at h
-        · obtain ⟨x, -, h⟩ := Option.bind_eq_some_iff.1 h
-          have := (write_ok F h).1
-          rwa [dgB_length] at this
-        · cases h
-      | [], h | [_], h | [_, _], h | [_, _, _], h | _ :: _ :: _ :: _ :: _ :: _, h => cases h
-    · -- The clock.
-      match vs, h with
-      | [a], h =>
-        have := (write_ok F ((does_clock (c := c) (I := I) (g := g)).symm.trans h)).1
-        rwa [List.length_append, leB_length, c.stamped] at this
-      | [], h | _ :: _ :: _, h => cases h
-    · -- The rent.
-      match vs, h with
-      | [a], h =>
-        have := (write_ok F ((does_rent (c := c) (I := I) (g := g)).symm.trans h)).1
-        rwa [List.length_append, List.length_append, leB_length, leB_length, leB_length] at this
-      | [], h | _ :: _ :: _, h => cases h
-    -- What is told to who called, and a comparison: no such call is answered here.
-    all_goals
-      unfold Chain.does at h
-      iterate 8 rw [ite_eq_right (by decide)] at h
-      cases h
+  · exact run_fixed_writes
   · intro name a b n g r g' hn F h
     obtain ⟨-, -, h⟩ := run_some h
     rcases hn with rfl | rfl
@@ -762,6 +766,6 @@ theorem one_runtime (c : Chain) (I : Dg) (cost : UInt32 → VmState → Int64) :
     Pays (c.run I) I ∧ Rents (c.run I) c.rate c.years ∧ Priced (c.run I) ∧ ∀ t, Clock (c.run I) t → t = c.slot.toNat :=
   ⟨answers_handlerOf _ _, run_tidy, run_system, run_hashes, run_serves, run_pays, run_rents, run_priced, fun _ h => run_tells h⟩
 
-#assert_std_axioms one_runtime
+#assert_std_axioms run_fixed_writes one_runtime
 
 end SolanaLift.Vault
