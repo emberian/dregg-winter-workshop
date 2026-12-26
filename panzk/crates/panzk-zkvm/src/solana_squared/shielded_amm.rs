@@ -2477,13 +2477,13 @@ mod tests {
     }
 
     impl Vaults {
-        fn new() -> Self {
+        fn new(lean: (&str, &str)) -> Self {
             let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
             let at = |name, or: &str| std::env::var_os(name).map_or_else(|| root.join(or), Into::into);
             let payer = Keypair::new_from_array([41; 32]);
             let svm = [
                 at("SOLANA_SQUARED_SBF_SO", "dsig-v2/crates/solana-squared-sbf/target/deploy/solana_squared_sbf.so"),
-                at("LEAN_NODE_VAULT_SO", "dsig-v2/crates/crossing-counter-sbf/artifacts/vault_node.so"),
+                at(lean.0, lean.1),
             ]
             .map(|so| {
                 let mut svm = LiteSVM::new().with_mainnet_features().with_builtins();
@@ -2576,7 +2576,8 @@ mod tests {
     /// which a bit was changed that the other refuses.
     #[test]
     fn both_vaults_follow_an_account_of_notes() {
-        let mut both = Vaults::new();
+        // CLAIMS_NOTES through CLAIMS_POOL (101–104) belong to Shown.handled in the full vault.
+        let mut both = Vaults::new(("LEAN_VAULT_SO", "dsig-v2/crates/crossing-counter-sbf/artifacts/vault_handlers.so"));
         let (mut kinds, mut refused, mut taken) = ([0; 4], 0, 0);
         legs(l1_key(4), 45, &mut XofRng::bound([4; 32], b"both-vaults", &[], &[]), |turn, kind, leg, st, asked, rng| {
             kinds[kind] += 1;
@@ -2624,7 +2625,7 @@ mod tests {
         use dsig_solana_wire::claim_run::Reader;
         use dsig_solana_wire::ledger_name::{Parts, namespace};
         use dsig_solana_wire::semvm::settle;
-        let mut both = Vaults::new();
+        let mut both = Vaults::new(("LEAN_NODE_VAULT_SO", "dsig-v2/crates/crossing-counter-sbf/artifacts/vault_node.so"));
         let mut rng = XofRng::bound([5; 32], b"note-out", &[], &[]);
         let long = |n: usize| [&(n as u32).to_le_bytes()[..], &vec![n as u8; n]].concat();
         let programs = [&[1][..], &long(70), &long(0), &long(150), &[0x3A; 32], &[0x3B; 17]].concat();
