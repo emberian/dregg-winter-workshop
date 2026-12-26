@@ -137,13 +137,13 @@ function SpendingTiers() {
       <Field name="Hot per window" numeric unit="SOL" value={hot()} set={setHot} />
       <Field name="Standard and Cold per window" numeric unit="SOL" value={windowCap()} set={setWindow} />
       <label class="field">Standard drawdown limit, {loss()}%
-        <input style={{ width: "100%" }} type="range" min="0" max="100" value={loss()} onInput={e => setLoss(+e.currentTarget.value)} />
+        <input type="range" min="0" max="100" value={loss()} onInput={e => setLoss(+e.currentTarget.value)} />
       </label>
       <Show when={rows()} fallback={<p class="fine">Enter a positive balance and payment. Set the three limits from smallest to largest.</p>}>
         {list => <div aria-live="polite"><For each={list()}>{r =>
-          <div style={{ "margin-bottom": "12px" }}>
+          <div>
             <strong>{r.name}</strong> {r.amount > r.cap ? "Over by " + sol(r.amount - r.cap) : sol(r.cap - r.amount) + " left"}
-            <div style={{ background: "var(--line)" }}>
+            <div class="budget-track">
               <Bar of={r.cap ? Number(r.amount) / Number(r.cap) : 1} tone={r.amount > r.cap ? "bad" : "good"} />
             </div>
             <small>{sol(r.amount)} of {sol(r.cap)}. {r.why}.</small>
@@ -199,7 +199,7 @@ function Friends(p: { session: Session }) {
       <Go of={add} name="Check and add friend" busy="Checking directory…" disabled={!query().trim()} quiet />
     </Show>
     <ul class="rows"><For each={friends()}>{f =>
-      <li><b style={{ "overflow-wrap": "anywhere" }}>@{f.name}</b>
+      <li><b>@{f.name}</b>
         <Show when={step() === 1}><button type="button" disabled={add.state().is === "busy"}
           onClick={() => { setFriends(list => list.filter(x => x !== f)); add.clear(); }}>Remove</button></Show>
       </li>

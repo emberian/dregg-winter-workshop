@@ -36,7 +36,7 @@ export function You(p: Personal & { at: string }) {
     });
   });
   return <>
-    <nav ref={tabs} class="tabs" aria-label="You" style={{ "flex-wrap": "wrap", "column-gap": "clamp(10px, 3vw, 18px)" }}>
+    <nav ref={tabs} class="tabs" aria-label="You">
       <For each={SECTIONS}>{([path, label]) =>
         <a href={path ? "#/you/" + path : "#/you"} aria-current={path === p.at ? "page" : undefined}>{label}</a>}
       </For>

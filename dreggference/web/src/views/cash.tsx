@@ -306,13 +306,20 @@ function Add(p: { session: Session }) {
     setCompleted(0);
     for (const n of notes) {
       if (!active || p.session.ledger() !== wallet) break;
+      let recorded = false;
       try {
-        const entry = await p.session.actEntry(x => x.shield(n), true);
-        if (entry.status !== "done") throw new Error(entry.detail || "Deposit unconfirmed.");
-        setCompleted(k => k + 1);
+        await p.session.actEntry(async x => {
+          const entry = await x.shield(n);
+          if (entry.status !== "done") throw new Error(entry.detail || "Deposit unconfirmed.");
+          recorded = true;
+          setCompleted(k => k + 1);
+          return entry;
+        }, true);
       } catch (error) {
         setAmount("");
-        throw new Error(completed() + " of " + notes.length + " confirmed. Check activity before trying again. " + said(error));
+        const known = completed() ? completed() + " of " + notes.length + " confirmed. " : "";
+        const reason = recorded ? "Balance refresh failed." : "Could not confirm the next deposit.";
+        throw new Error(known + reason + " Check activity before trying again. " + said(error));
       }
     }
     if (!active || p.session.ledger() !== wallet) return;
@@ -325,7 +332,7 @@ function Add(p: { session: Session }) {
   });
   const busy = () => go.state().is === "busy";
   return <div class="form" onInput={go.clear}>
-    <fieldset class="balance-lookup" style={{ "grid-template-columns": "minmax(0, 1fr)", width: "100%" }} disabled={busy()}>
+    <fieldset class="balance-lookup" disabled={busy()}>
       <Sum name="You add" label="Amount" of="SOL" value={amount()} set={v => { setAmount(v); setSplit(false); }} most={most()} has={most() === undefined ? undefined : dial(most()!, 9) + " SOL in your public account"} />
       <button type="button" aria-pressed={split()} disabled={!units(amount(), 9)} onClick={() => { setSplit(!split()); go.clear(); }}>
         {split() ? "Use one exact note" : "Split into standard notes"}
@@ -342,7 +349,7 @@ function Add(p: { session: Session }) {
     <p class="fine">Deposits and exit amounts are public. Round amounts can reduce exact matches. Timing can still link payments.</p>
     <Show when={p.session.me()} fallback={<Go of={open} name="Open a wallet to start" busy="Making your keys…" />}>
       <Show when={account()} fallback={<p class="empty">This comes out of your public account. <a href="#/you">Open it and add SOL</a>.</p>}>
-        <Go of={go} name={short() ? "Not enough SOL for fees" : split() ? "Add " + some(plan().length, "note") : "Add to your private balance"}
+        <Go of={go} name={short() ? "Not enough SOL for this deposit" : split() ? "Add " + some(plan().length, "note") : "Add to your private balance"}
           busy={"Confirmed " + completed() + " of " + plan().length + "…"} disabled={short() || !plan().length} />
       </Show>
     </Show>
