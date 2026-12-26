@@ -5534,8 +5534,9 @@ impl ZoleanCertDag {
         w.finish()
     }
 
-    /// Decode a sharded certificate DAG encoded by [`Self::to_bytes`].
-    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+    /// Validate the entire outer frame before checking any proofs. Keep only
+    /// slices into the wire so a receiver can drop each decoded shard in turn.
+    pub(crate) fn shard_bytes(bytes: &[u8]) -> Option<Vec<&[u8]>> {
         let mut r = Reader::new(bytes);
         r.tag(ZOLEAN_DAG_WIRE_MAGIC)?;
         let n = r.count_within(MAX_ZOLEAN_DAG_SHARDS, 8)?;
@@ -5545,10 +5546,15 @@ impl ZoleanCertDag {
         let mut shards = Vec::with_capacity(n);
         for _ in 0..n {
             let len = r.count_within(usize::MAX, 1)?;
-            let sb = r.part(len)?;
-            shards.push(ZoleanCert::from_bytes(sb)?);
+            shards.push(r.part(len)?);
         }
         r.finish()?;
+        Some(shards)
+    }
+
+    /// Decode a sharded certificate DAG encoded by [`Self::to_bytes`].
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let shards = Self::shard_bytes(bytes)?.into_iter().map(ZoleanCert::from_bytes).collect::<Option<_>>()?;
         Some(Self { shards })
     }
 
@@ -5563,31 +5569,6 @@ impl ZoleanCertDag {
         profile: BinZkProfile,
         transparent_target: Option<BinTarget>,
     ) -> Result<(), ZoleanError> {
-        self.verify_closed_with(
-            expected_env_root,
-            expected_goal_expr_hash,
-            padded,
-            profile,
-            transparent_target,
-            |cert, prof, target| cert.verify_with_open_imports(prof, target),
-        )
-    }
-
-    /// Verify every shard in topological order using a caller-supplied node verifier while
-    /// enforcing all [`crate::dag_pcd::TheoremDag`] topology, environment, policy, and padding
-    /// invariants.
-    pub(crate) fn verify_closed_with<F>(
-        &self,
-        expected_env_root: &BinDigest,
-        expected_goal_expr_hash: &BinDigest,
-        padded: bool,
-        profile: BinZkProfile,
-        transparent_target: Option<BinTarget>,
-        mut verify_node: F,
-    ) -> Result<(), ZoleanError>
-    where
-        F: FnMut(&ZoleanCert, BinZkProfile, BinTarget) -> Result<(), ZoleanError>,
-    {
         if self.shards.is_empty() {
             return Err(ZoleanError::InvalidWitness(
                 "certificate DAG contains no shards".into(),
@@ -5602,20 +5583,9 @@ impl ZoleanCertDag {
         }
         let last = self.shards.len() - 1;
         for (i, shard) in self.shards.iter().enumerate() {
-            if i < last {
-                if !shard
-                    .bus_port_commits
-                    .iter()
-                    .any(|p| p.direction == BusPortDir::Export)
-                {
-                    return Err(ZoleanError::LinkMismatch(
-                        "non-final certificate DAG shard has no export port",
-                    ));
-                }
-                dag.discharge_with(shard, &mut verify_node)?;
-            } else {
-                dag.verify_with(expected_goal_expr_hash, shard, &mut verify_node)?;
-            }
+            dag.verify_shard_with(shard, (i == last).then_some(expected_goal_expr_hash), |c, prof, target| {
+                c.verify_with_open_imports(prof, target)
+            })?;
         }
         Ok(())
     }

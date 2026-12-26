@@ -100,9 +100,8 @@ pub(crate) fn check_certificate(
     .map_err(VkAdmitError::Checked)
 }
 
-fn verify_shard_cached(cert: &ZoleanCert, profile: BinZkProfile, target: BinTarget) -> Result<(), ZoleanError> {
-    let bytes = cert.to_bytes();
-    let of = crate::checked::key("certificate_shard", &[&[profile.id(), target.transcript_tag()], &bytes]);
+fn verify_shard_cached(bytes: &[u8], cert: &ZoleanCert, profile: BinZkProfile, target: BinTarget) -> Result<(), ZoleanError> {
+    let of = crate::checked::key("certificate_shard", &[&[profile.id(), target.transcript_tag()], bytes]);
     let mut err: Option<ZoleanError> = None;
     let res = crate::checked::here(|| {
         crate::checked::once(
@@ -124,25 +123,7 @@ fn verify_shard_cached(cert: &ZoleanCert, profile: BinZkProfile, target: BinTarg
     }
 }
 
-fn check_certificate_here(env_root: &BinDigest, goal_hash: &BinDigest, cert: &[u8], padded: bool, profile: BinZkProfile) -> Result<(), VkAdmitError> {
-    if cert.starts_with(ZOLEAN_DAG_WIRE_MAGIC) {
-        let dag = ZoleanCertDag::from_bytes(cert).ok_or(VkAdmitError::Certificate("malformed"))?;
-        for shard in &dag.shards {
-            if shard.domain != ZoleanDomain::ZkLean || !matches!(shard.entry_mode, ZoleanEntryMode::Theorem) {
-                return Err(VkAdmitError::Certificate("not a ZkLean theorem"));
-            }
-            if !matches!(shard.proof, ZoleanProof::Zk(_)) {
-                return Err(VkAdmitError::Certificate("not a hiding proof"));
-            }
-            if padded && shard.smooth_bucket.is_none() {
-                return Err(VkAdmitError::Certificate("not a padded proof"));
-            }
-        }
-        return dag
-            .verify_closed_with(env_root, goal_hash, padded, profile, None, verify_shard_cached)
-            .map_err(VkAdmitError::Proof);
-    }
-    let cert = ZoleanCert::from_bytes(cert).ok_or(VkAdmitError::Certificate("malformed"))?;
+fn check_theorem_form(cert: &ZoleanCert, padded: bool) -> Result<(), VkAdmitError> {
     if cert.domain != ZoleanDomain::ZkLean || !matches!(cert.entry_mode, ZoleanEntryMode::Theorem) {
         return Err(VkAdmitError::Certificate("not a ZkLean theorem"));
     }
@@ -152,6 +133,36 @@ fn check_certificate_here(env_root: &BinDigest, goal_hash: &BinDigest, cert: &[u
     if padded && cert.smooth_bucket.is_none() {
         return Err(VkAdmitError::Certificate("not a padded proof"));
     }
+    Ok(())
+}
+
+fn check_certificate_here(env_root: &BinDigest, goal_hash: &BinDigest, cert: &[u8], padded: bool, profile: BinZkProfile) -> Result<(), VkAdmitError> {
+    let malformed = || VkAdmitError::Certificate("malformed");
+    if cert.starts_with(ZOLEAN_DAG_WIRE_MAGIC) {
+        let parts = ZoleanCertDag::shard_bytes(cert).ok_or_else(malformed)?;
+        let mut dag = crate::dag_pcd::TheoremDag::hiding(*env_root, profile);
+        if padded {
+            dag = dag.require_padded();
+        }
+        // Preserve the receiver's error order: decoding, then certificate form,
+        // then proof. After a proof fails only the cheaper checks need continue.
+        let mut form = Ok(());
+        let mut proof = Ok(());
+        let last = parts.len() - 1;
+        for (i, bytes) in parts.into_iter().enumerate() {
+            let shard = ZoleanCert::from_bytes(bytes).ok_or_else(malformed)?;
+            form = form.and_then(|()| check_theorem_form(&shard, padded));
+            if form.is_ok() && proof.is_ok() {
+                proof = dag.verify_shard_with(&shard, (i == last).then_some(goal_hash), |c, prof, target| {
+                    verify_shard_cached(bytes, c, prof, target)
+                });
+            }
+        }
+        form?;
+        return proof.map_err(VkAdmitError::Proof);
+    }
+    let cert = ZoleanCert::from_bytes(cert).ok_or_else(malformed)?;
+    check_theorem_form(&cert, padded)?;
     cert.verify_closed(env_root, goal_hash, profile, BinTarget::Qrom128).map_err(VkAdmitError::Proof)
 }
 

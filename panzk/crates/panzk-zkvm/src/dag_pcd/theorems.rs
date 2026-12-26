@@ -91,6 +91,23 @@ impl TheoremDag {
         })
     }
 
+    /// One shard of a closed certificate. Only the terminal shard is given
+    /// the requested goal. Every earlier shard must export a proposition.
+    pub(crate) fn verify_shard_with(
+        &mut self,
+        cert: &ZoleanCert,
+        terminal_goal: Option<&BinDigest>,
+        verify_node: impl FnOnce(&ZoleanCert, BinZkProfile, BinTarget) -> Result<(), ZoleanError>,
+    ) -> Result<(), ZoleanError> {
+        if let Some(goal) = terminal_goal {
+            return self.verify_with(goal, cert, verify_node);
+        }
+        if !cert.bus_port_commits.iter().any(|p| p.direction == BusPortDir::Export) {
+            return Err(ZoleanError::LinkMismatch("non-final certificate DAG shard has no export port"));
+        }
+        self.discharge_with(cert, verify_node)
+    }
+
     /// Verify a requested theorem using a caller-supplied node verifier (for example,
     /// a process-wide verified-shard cache that still delegates full DAG port & policy
     /// validation to [`TheoremDag`]).

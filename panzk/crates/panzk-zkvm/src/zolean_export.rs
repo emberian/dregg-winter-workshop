@@ -13382,10 +13382,24 @@ mod tests {
             true
         );
 
+        // The receiver can hash each original frame for its cache without
+        // encoding a second copy. Each slice must borrow the original wire.
+        let parts = ZoleanCertDag::shard_bytes(&wire).unwrap();
+        assert_eq!(parts.len(), dec.shards.len());
+        for (bytes, cert) in parts.iter().zip(&dec.shards) {
+            assert!(wire.as_ptr_range().contains(&bytes.as_ptr()));
+            assert_eq!(*bytes, cert.to_bytes().as_slice());
+        }
+        let receive = |bytes: &[u8], goal: &BinDigest| {
+            check_certificate(&env.holo.env_root, goal, bytes, true, BinZkProfile::Standard128)
+        };
+        assert!(receive(&wire, &s1.goal_expr_hash).unwrap_err().is_no_proof());
+
         // Trailing byte refused.
         let mut with_tail = wire.clone();
         with_tail.push(0x00);
         assert!(ZoleanCertDag::from_bytes(&with_tail).is_none());
+        assert!(receive(&with_tail, &sink.goal_expr_hash).unwrap_err().is_no_certificate());
 
         // Missing parent shard refused.
         let missing_parent = ZoleanCertDag { shards: vec![c1.clone(), csink.clone()] };
@@ -13407,6 +13421,11 @@ mod tests {
             dup.verify_closed(&env.holo.env_root, &sink.goal_expr_hash, true, BinZkProfile::Standard128, None),
             Err(ZoleanError::LinkMismatch(_))
         ));
+
+        // Cached shards are still checked in the context of this DAG.
+        for other in [&missing_parent, &swapped, &dup] {
+            assert!(receive(&other.to_bytes(), &sink.goal_expr_hash).unwrap_err().is_no_proof());
+        }
 
         // Wrong goal refused.
         assert!(matches!(
