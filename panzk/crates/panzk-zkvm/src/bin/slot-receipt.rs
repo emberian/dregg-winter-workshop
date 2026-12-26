@@ -10,7 +10,8 @@
 //!                      [--level everyday-80|standard-128] [--repeat N]
 //! slot-receipt stream  --root <capture-root> --start-slot 482658247 --slots 5 --bank-dir <dirs>
 //!                      [--sbnk-dir <sidecar-dir>] [--out-dir <dir>] [--gpu]
-//!                      [--export-account-proof <dir>] [--level everyday-80|standard-128]
+//!                      [--export-account-proof <dir>] [--account SLOT:HEX_PUBKEY]...
+//!                      [--level everyday-80|standard-128]
 //!                      [--deterministic-seed N]
 //! slot-receipt verify-account-proof --anchor <anchor.bin> --proof <proof.bin> [--repeat N]
 //! ```
@@ -40,6 +41,7 @@ struct Args {
     sbnk_dir: Option<PathBuf>,
     out_dir: Option<PathBuf>,
     export_account_proof: Option<PathBuf>,
+    accounts: Vec<(u64, [u8; 32])>,
     anchor_file: Option<PathBuf>,
     proof_file: Option<PathBuf>,
     gpu: bool,
@@ -64,6 +66,7 @@ fn args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
         sbnk_dir: None,
         out_dir: None,
         export_account_proof: None,
+        accounts: vec![],
         anchor_file: None,
         proof_file: None,
         gpu: false,
@@ -88,6 +91,21 @@ fn args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             "--sbnk-dir" => a.sbnk_dir = Some(PathBuf::from(val()?)),
             "--out-dir" => a.out_dir = Some(PathBuf::from(val()?)),
             "--export-account-proof" => a.export_account_proof = Some(PathBuf::from(val()?)),
+            "--account" => {
+                let input = val()?;
+                let (slot, name) = input.split_once(':').ok_or("expected SLOT:HEX_PUBKEY")?;
+                if name.len() != 64 || !name.bytes().all(|c| c.is_ascii_hexdigit()) {
+                    return Err("account key must be 32 hex-encoded bytes".into());
+                }
+                let mut key = [0; 32];
+                for (i, b) in key.iter_mut().enumerate() {
+                    *b = u8::from_str_radix(&name[2*i..2*i+2], 16).map_err(|e| e.to_string())?;
+                }
+                if a.accounts.iter().any(|(_, k)| *k == key) {
+                    return Err("choose a single slot for each account proof".into());
+                }
+                a.accounts.push((slot.parse().map_err(|_| "expected a slot number")?, key));
+            }
             "--anchor" => a.anchor_file = Some(PathBuf::from(val()?)),
             "--proof" => a.proof_file = Some(PathBuf::from(val()?)),
             "--gpu" => a.gpu = true,
@@ -222,6 +240,14 @@ fn stream<L: Level>(a: &Args) -> Result<(), String> {
         return Err("stream wants --slots >= 1".into());
     }
     let (mut rng, randomness) = make_rng(a.seed)?;
+    if !a.accounts.is_empty() {
+        if a.export_account_proof.is_none() || a.sbnk_dir.is_none() {
+            return Err("--account requires --export-account-proof and --sbnk-dir".into());
+        }
+        if a.accounts.iter().any(|(slot, _)| *slot < start_slot || *slot - start_slot >= a.slots as u64) {
+            return Err("account slot outside the stream".into());
+        }
+    }
     let first_cap = Capture {
         root: a.capture.root.clone(),
         slot: start_slot,
@@ -276,7 +302,12 @@ fn stream<L: Level>(a: &Args) -> Result<(), String> {
             .sbnk_dir
             .as_ref()
             .map(|d| d.join(format!("block-{slot}.bank")));
-        let retain_rpc = a.export_account_proof.is_some();
+        let targets = if a.accounts.is_empty() {
+            vec![None]
+        } else {
+            a.accounts.iter().filter(|(at, _)| *at == slot).map(|(_, key)| Some(*key)).collect()
+        };
+        let retain_rpc = a.export_account_proof.is_some() && !targets.is_empty();
 
         let proved =
             prover.prove_slot(&cap, sbnk_file.as_deref(), retain_rpc, &mut rng)?;
@@ -342,27 +373,30 @@ fn stream<L: Level>(a: &Args) -> Result<(), String> {
         if let (Some(ep_dir), Some(sp)) = (&a.export_account_proof, &sbnk_file) {
             let sbnk_bytes =
                 std::fs::read(sp).map_err(|e| format!("{}: {e}", sp.display()))?;
-            let (rpc_anchor, rpc_proof) =
-                build_rpc_account_proof_from_slot(&proved, &sbnk_bytes, None, &mut rng)?;
-            let anchor_bytes = rpc_anchor.to_bytes();
-            let proof_bytes = rpc_proof.to_bytes();
-            let tv0 = Instant::now();
-            rpc_proof.verify(&rpc_anchor)?;
-            let v_ms = tv0.elapsed().as_secs_f64() * 1e3;
-            std::fs::write(ep_dir.join(format!("slot-{slot}.anchor")), &anchor_bytes)
-                .map_err(|e| format!("write anchor: {e}"))?;
-            std::fs::write(ep_dir.join(format!("slot-{slot}.acctproof")), &proof_bytes)
-                .map_err(|e| format!("write acctproof: {e}"))?;
-            println!(
-                "  rpc-proof    : account={} after_idx={} lamports={} data={} B | anchor={} B, proof={} B | light-client verify={:.3} ms",
-                hex(&rpc_proof.account.pubkey),
-                rpc_proof.after_index,
-                rpc_proof.account.lamports,
-                rpc_proof.account.data.len(),
-                anchor_bytes.len(),
-                proof_bytes.len(),
-                v_ms
-            );
+            for target in targets {
+                let (rpc_anchor, rpc_proof) =
+                    build_rpc_account_proof_from_slot(&proved, &sbnk_bytes, target, &mut rng)?;
+                let anchor_bytes = rpc_anchor.to_bytes();
+                let proof_bytes = rpc_proof.to_bytes();
+                let tv0 = Instant::now();
+                rpc_proof.verify(&rpc_anchor)?;
+                let v_ms = tv0.elapsed().as_secs_f64() * 1e3;
+                std::fs::write(ep_dir.join(format!("slot-{slot}.anchor")), &anchor_bytes)
+                    .map_err(|e| format!("write anchor: {e}"))?;
+                let stem = target.map_or_else(|| format!("slot-{slot}"), |key| hex(&key));
+                std::fs::write(ep_dir.join(format!("{stem}.acctproof")), &proof_bytes)
+                    .map_err(|e| format!("write acctproof: {e}"))?;
+                println!(
+                    "  rpc-proof    : account={} after_idx={} lamports={} data={} B | anchor={} B, proof={} B | light-client verify={:.3} ms",
+                    hex(&rpc_proof.account.pubkey),
+                    rpc_proof.after_index,
+                    rpc_proof.account.lamports,
+                    rpc_proof.account.data.len(),
+                    anchor_bytes.len(),
+                    proof_bytes.len(),
+                    v_ms
+                );
+            }
         }
     }
 
