@@ -16,7 +16,8 @@
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use serde_json::{Value, json};
+use serde::Serialize;
+use serde_json::Value;
 
 use crate::config::NetworkManifest;
 use crate::faucet::Calls;
@@ -27,14 +28,50 @@ pub const RECORDS: u64 = 99;
 /// How long an answer is good for everybody.
 const FRESH: Duration = Duration::from_secs(2);
 
-type Look = Result<(u64, Value), String>;
+#[derive(Serialize)]
+struct Record {
+    data_hex: String,
+    seq: String,
+}
+
+/// The cached part of a snapshot. Only the last header is fetched per request.
+pub(crate) struct Snapshot {
+    pub(crate) settled: u64,
+    vault_hex: String,
+    records: Vec<Record>,
+}
+
+impl Snapshot {
+    pub(crate) fn new(settled: u64, vault: Vec<u8>, records: Vec<(u64, Vec<u8>)>) -> Self {
+        let records = records.into_iter().map(|(n, b)| Record { seq: n.to_string(), data_hex: hex::encode(b) }).collect();
+        Self { settled, vault_hex: hex::encode(vault), records }
+    }
+
+    pub(crate) fn with_header<'a>(&'a self, light_hex: &'a str) -> impl Serialize + 'a {
+        #[derive(Serialize)]
+        struct Answer<'a> {
+            from: String,
+            light_hex: &'a str,
+            records: &'a [Record],
+            settled: String,
+            vault_hex: &'a str,
+        }
+        Answer {
+            from: self.settled.saturating_sub(RECORDS).to_string(),
+            light_hex,
+            records: &self.records,
+            settled: self.settled.to_string(),
+            vault_hex: &self.vault_hex,
+        }
+    }
+}
 
 /// Solana as this node shows it to wallets.
 pub(crate) struct L1Desk {
     manifest: NetworkManifest,
     l1: OnceLock<SolanaRpcL1Client>,
     calls: Calls,
-    kept: Mutex<Option<(Instant, Arc<(u64, Value)>)>>,
+    kept: Mutex<Option<(Instant, Arc<Snapshot>)>>,
 }
 
 impl L1Desk {
@@ -49,21 +86,16 @@ impl L1Desk {
         Ok(self.l1.get().expect("set above"))
     }
 
-    fn read(&self) -> Look {
-        let (settled, vault, records) = self.l1()?.settled_whole(RECORDS)?;
-        let records: Vec<Value> = records.into_iter().map(|(n, b)| json!({ "seq": n.to_string(), "data_hex": hex::encode(b) })).collect();
-        Ok((settled, json!({ "settled": settled.to_string(), "from": settled.saturating_sub(RECORDS).to_string(), "vault_hex": hex::encode(vault), "records": records })))
-    }
-
     /// How many batches Solana has settled, and the answer but for the header of the last. Blocks; whoever comes meanwhile waits for the same look.
-    pub(crate) fn look(&self) -> Result<Arc<(u64, Value)>, String> {
+    pub(crate) fn look(&self) -> Result<Arc<Snapshot>, String> {
         let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((at, v)) = kept.as_ref()
             && at.elapsed() < FRESH
         {
             return Ok(v.clone());
         }
-        let v = Arc::new(self.read()?);
+        let (settled, vault, records) = self.l1()?.settled_whole(RECORDS)?;
+        let v = Arc::new(Snapshot::new(settled, vault, records));
         *kept = Some((Instant::now(), v.clone()));
         Ok(v)
     }

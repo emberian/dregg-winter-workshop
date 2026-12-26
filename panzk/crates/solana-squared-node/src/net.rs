@@ -506,9 +506,9 @@ enum PeerBody {
     Pair(PeerId, WireMsg),
 }
 
-#[derive(Deserialize)]
-struct PeerAnswer {
-    ok: Vec<WireMsg>,
+#[derive(Serialize, Deserialize)]
+struct Success<T> {
+    ok: T,
 }
 
 fn base_url(u: &str) -> String {
@@ -660,7 +660,7 @@ impl Outbox {
         if !status.is_success() {
             return Err(format!("{status}: {}", String::from_utf8_lossy(&bytes[..bytes.len().min(300)])));
         }
-        serde_json::from_slice::<PeerAnswer>(&bytes).map(|a| a.ok).map_err(|e| format!("its answer: {e}"))
+        serde_json::from_slice::<Success<Vec<WireMsg>>>(&bytes).map(|a| a.ok).map_err(|e| format!("its answer: {e}"))
     }
 }
 
@@ -998,9 +998,17 @@ async fn aside<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Res
     tokio::task::spawn_blocking(f).await.map_err(|_| refuse(StatusCode::INTERNAL_SERVER_ERROR, "it broke off"))
 }
 
+/// Serialize directly into the response buffer, including proof jobs and cached snapshots.
+fn success(ok: impl Serialize, any_origin: bool) -> Reply {
+    match serde_json::to_vec(&Success { ok }) {
+        Ok(b) => reply(StatusCode::OK, b, any_origin),
+        Err(e) => reply(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() }).to_string().into_bytes(), any_origin),
+    }
+}
+
 fn answer(r: RpcResponse) -> Reply {
     match r {
-        RpcResponse::Ok(v) => reply(StatusCode::OK, json!({ "ok": v }).to_string().into_bytes(), true),
+        RpcResponse::Ok(v) => success(v, true),
         RpcResponse::Err(e) => refuse(StatusCode::BAD_REQUEST, &e),
     }
 }
@@ -1174,10 +1182,7 @@ impl Server {
             return reply(StatusCode::SERVICE_UNAVAILABLE, json!({ "error": "the node is stopping" }).to_string().into_bytes(), false);
         }
         match got.await {
-            Ok(Ok(answers)) => match serde_json::to_vec(&json!({ "ok": answers })) {
-                Ok(b) => reply(StatusCode::OK, b, false),
-                Err(e) => reply(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() }).to_string().into_bytes(), false),
-            },
+            Ok(Ok(answers)) => success(answers, false),
             Ok(Err(why)) => reply(StatusCode::BAD_REQUEST, json!({ "error": why }).to_string().into_bytes(), false),
             Err(_) => reply(StatusCode::SERVICE_UNAVAILABLE, json!({ "error": "the node is stopping" }).to_string().into_bytes(), false),
         }
@@ -1215,13 +1220,7 @@ impl Server {
                 Err(r) => return r,
             };
             if job.is_some() || Instant::now() >= end {
-                #[derive(Serialize)]
-                struct Leased { ok: Lease }
-                let ok = Lease { prover_id: by.id, profile: self.profile.clone(), job };
-                return match serde_json::to_vec(&Leased { ok }) {
-                    Ok(b) => reply(StatusCode::OK, b, false),
-                    Err(e) => refuse(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
-                };
+                return success(Lease { prover_id: by.id, profile: self.profile.clone(), job }, false);
             }
             tokio::select! {
                 () = set(&mut stop) => return refuse(StatusCode::SERVICE_UNAVAILABLE, "the node is stopping"),
@@ -1493,7 +1492,7 @@ impl Server {
                         eprintln!("the archive of the studio's shown pieces is behind: {e}");
                         let p = self.proofs.clone();
                         match aside(move || p.studio_store().public_showcase()).await {
-                            Ok(list) => reply(StatusCode::OK, serde_json::json!({ "ok": list }).to_string().into_bytes(), false),
+                            Ok(list) => success(list, false),
                             Err(r) => r,
                         }
                     }
@@ -1768,20 +1767,19 @@ impl Server {
             Ok(Err(e)) => return refuse(StatusCode::BAD_GATEWAY, &format!("L1: {e}")),
             Err(r) => return r,
         };
-        let mut v = seen.1.clone();
-        v["light_hex"] = match seen.0.checked_sub(1) {
+        let light_hex = match seen.settled.checked_sub(1) {
             // It has settled nothing.
-            None => "".into(),
+            None => String::new(),
             Some(last) => match self.ask(RpcRequest::GetBatch { seq: last }).await.map(|r| match r {
                 RpcResponse::Ok(b) => crate::follow::package_of(&b),
                 RpcResponse::Err(e) => Err(e),
             }) {
-                Ok(Ok(b)) => hex::encode(b).into(),
+                Ok(Ok(b)) => hex::encode(b),
                 Ok(Err(e)) => return refuse(StatusCode::SERVICE_UNAVAILABLE, &e),
                 Err(r) => return r,
             },
         };
-        answer(RpcResponse::Ok(v))
+        success(seen.with_header(&light_hex), true)
     }
 
     /// The answer to a request that came through relays ([`crate::onion`]).
@@ -2314,7 +2312,7 @@ async fn start_daemon(
     };
     let proofs = Arc::new(Proofs::new(cfg.wal_dir.join("pieces")));
     let issuer = credentials.clone();
-    let shown = serde_json::to_vec(&json!({ "ok": manifest.for_strangers() })).map_err(|e| e.to_string())?;
+    let shown = serde_json::to_vec(&Success { ok: manifest.for_strangers() }).map_err(|e| e.to_string())?;
     let server = Arc::new(Server { heard, role, me, vault: manifest.vault_address()?, token: cfg.auth_token, outside: cfg.outside, known, provers, profile: manifest.profile.clone(), sequencers, manifest: shown, layers: manifest.layers_url.clone(), explorer: manifest.explorer_url.clone(), http, core: core_tx.clone(), ws, l1: l1_watch, alarms, stop: stopping.clone(), names: Arc::default(), local_names, private_from: cfg.private_names_from, proofs, studio, credentials, solana: Arc::new(L1Desk::new(manifest.clone())) });
     if let Some((listener, key)) = onion {
         tasks.spawn(crate::onion::serve(listener, key, server.clone(), stopping.clone()));
@@ -2398,6 +2396,34 @@ pub async fn run_daemon(role_cfg: RoleConfig, manifest: NetworkManifest) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn success_envelopes_preserve_the_wire_values() {
+        let read = async |r: Reply, public: bool| {
+            assert_eq!(r.status(), StatusCode::OK);
+            assert_eq!(r.headers().contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN), public);
+            let b = r.into_body().collect().await.unwrap().to_bytes();
+            serde_json::from_slice::<Value>(&b).unwrap()
+        };
+        let state = json!({ "batches": "41", "records": ["ab".repeat(1584)] });
+        let expected = json!({ "ok": state });
+        assert_eq!(read(answer(RpcResponse::Ok(state)), true).await, expected);
+        let job = ProverJob::Fold {
+            job_id: 7, first_seq: 0, mid_seq: 1, last_seq: 1,
+            halves: [(vec![1], vec![2; 330_000]), (vec![3], vec![4; 330_000])],
+        };
+        for msgs in [vec![], vec![WireMsg::ProverJobAssigned { job: Some(job) }]] {
+            let expected = json!({ "ok": msgs });
+            assert_eq!(read(success(msgs, false), false).await, expected);
+        }
+        let lease = Lease { prover_id: 8, profile: "test".into(), job: None };
+        assert_eq!(read(success(&lease, false), false).await, json!({ "ok": lease }));
+        let snapshot = crate::l1_snapshot::Snapshot::new(100, vec![0xab], vec![(99, vec![0xcd])]);
+        for header in ["11", "22"] {
+            let expected = json!({ "ok": { "from": "1", "settled": "100", "vault_hex": "ab", "records": [{"seq":"99","data_hex":"cd"}], "light_hex": header } });
+            assert_eq!(read(success(snapshot.with_header(header), true), true).await, expected);
+        }
+    }
 
     #[test]
     fn flow_admission_is_required_even_with_a_credential_and_a_keeper() {
