@@ -130,7 +130,7 @@ theorem accepted_suffix {D : Type} [DecidableEq D]
     (ok : ScopedSheetpan.Accepts pcs coin vk g (commit (xs.foldl advance f)) height root) :
     (Trace p n g (commit f) ∧ Path legal f.root xs (xs.foldl advance f).root) ∨
     Located reg f xs ∨ Nonempty (FramedXofCollision Xof (loggedInputs log)) ∨
-    ∃ j c r, j ≤ height ∧ ScopedSheetpan.Bad pcs log coin vk g j c r := by
+    ∃ j c r, j ≤ height ∧ ScopedSheetpan.Bad pcs (fun _ _ _ => False) log coin vk g j c r := by
   rcases knowledge_sound p Xof consistent lower pins ok with ⟨_,run⟩ | failure
   · exact (suffix reg f xs (asTrace run)).imp_right Or.inl
   · exact .inr (.inr failure)
