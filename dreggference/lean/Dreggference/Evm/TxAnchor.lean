@@ -67,7 +67,7 @@ theorem anchored {agg : Aggregate} {n : Network} {b : Beacon} (hon : Honest agg 
     {S : Seen} (hR : Meaning N gas S R)
     (res : Residual R (fun _ _ _ _ => False) L H G k play e)
     (ok : Decision k e a f κ count coins)
-    (clean : ¬ Failure A R (fun _ _ _ _ => False) L H G k play κ count coins)
+    (clean : ¬ Failure e R (fun _ _ _ _ => False) L H G k play κ count coins)
     {s0 : List PanZk.Zkvm.CycleCounter.Word} (start : ∀ s, e.start a s → s = s0)
     (link : root s0 = lt.stateRoot.toList) :
     Dreggference.Finality.Ssz.Clash (receiptSeen hon cp bs ps) ∨
@@ -101,7 +101,7 @@ theorem anchored_header {agg : Aggregate} {n : Network} {b : Beacon} (hon : Hone
     {S : Seen} (hR : Meaning N gas S R)
     (res : Residual R (fun _ _ _ _ => False) L H G k play e)
     (ok : Decision k e a f κ count coins)
-    (clean : ¬ Failure A R (fun _ _ _ _ => False) L H G k play κ count coins)
+    (clean : ¬ Failure e R (fun _ _ _ _ => False) L H G k play κ count coins)
     {s0 : List PanZk.Zkvm.CycleCounter.Word} (start : ∀ s, e.start a s → s = s0)
     (link : root s0 = lt.stateRoot.toList)
     (hd : Jaune.Header) (hend : root f.state = (List.range 32).reverse.map fun i => (hd.stateRoot.toNat / 256 ^ i).toUInt8) :

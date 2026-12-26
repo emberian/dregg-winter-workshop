@@ -264,7 +264,7 @@ theorem decided {agg : Aggregate} {n : Network} {dom : Word} {e0 : Nat}
         rolling H (L s) es = f.digest) ∧
       ∀ s es, es.length = want.length → rolling H (L s) es = f.digest →
         (s = s0 ∧ es = want) ∨ Clash H (L s) (L s0) es want ∨ (s ≠ s0 ∧ L s = L s0)) ∨
-      Failure A (Registered c Ps hf) (fun _ _ _ _ => False) L H G k play κ count coins) ∧
+      Failure e (Registered c Ps hf) (fun _ _ _ _ => False) L H G k play κ count coins) ∧
     (Executed (Registered c Ps hf) s0 want f.state → ∃ ps, ps.length = want.length ∧
       Receipt agg n (wordOf wb rootG) (bootstrapOf wb) ps (store f.state)) :=
   ⟨checked_request res ok s0 want len pinned,

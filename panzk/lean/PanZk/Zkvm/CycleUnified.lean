@@ -274,7 +274,7 @@ theorem chain_reaches {G : Combine} (perm : List UInt64 → List UInt64) (V : Pa
     (hreg : Registered k V) (ext : Extraction k V.verifier (chained perm V.verifier.alone k p St b sk V.records))
     {a : A} {f : Frame} {κ : Kind} {count : Counter} {coins : List E}
     (ok : Decision k (chained perm V.verifier.alone k p St b sk V.records) a f κ count coins)
-    (clean : ¬ Failure A (Hashed.Relation (portHash perm) sk.c sk.p sk.hs) (fun _ _ _ _ => False)
+    (clean : ¬ Failure (chained perm V.verifier.alone k p St b sk V.records) (Hashed.Relation (portHash perm) sk.c sk.p sk.hs) (fun _ _ _ _ => False)
       (leafDigest perm) (stepDigest perm) G k p κ count coins) :
     ∃ s es, St s ∧ es.length = value count ∧
       Executed (Hashed.Relation (portHash perm) sk.c sk.p sk.hs) s es f.state ∧

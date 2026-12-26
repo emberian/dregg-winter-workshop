@@ -1255,24 +1255,34 @@ def LineFailure (A : Type) (R : List Word → List Word → List Word → Prop)
     ¬ e.openBad ∧ k.Has κ ∧ e.shell coins.reverse (k.digest κ) a f count y ∧ y.Holds k.blended ∧
     ¬ History R J L H G k e a coins.reverse count f y
 
-/-- Opening-coin bad event for an accepted shell (e.g., an exceptional batching or index-round
-    coin in a shared-opening forest opening, or a child BinPcs opening soundness failure).
-    Bounded over the opening's coins rather than the line-fold coins. -/
-def OpenFailure (A : Type) (R : List Word → List Word → List Word → Prop)
-    (J : List Word → List Word → List Word → List Word → Prop)
-    (L : Leaf) (H : Compress) (G : Combine)
-    (k : KeyList ι) (p : Play ι deg) (κ : Kind) (count : Counter) (coins : List E) : Prop :=
-  ∃ (e : Experiment A ι) (a : A) (f : Frame) (y : Carry ι), Residual R J L H G k p e ∧
-    e.openBad ∧ k.Has κ ∧ e.shell coins.reverse (k.digest κ) a f count y ∧ y.Holds k.blended
+/-- Opening-coin bad event for an accepted shell on the fixed experiment `e` (e.g., an exceptional
+    batching or index-round coin in an accepted shared-opening forest opening, or a child BinPcs
+    opening soundness failure). Parameterized by `e` (never existentially quantified over arbitrary
+    experiments) so flipping `openBad` on an unrelated experiment cannot trigger `OpenFailure`. -/
+def OpenFailure {A : Type} (e : Experiment A ι)
+    (k : KeyList ι) (κ : Kind) (count : Counter) (coins : List E) : Prop :=
+  e.openBad ∧ ∃ (a : A) (f : Frame) (y : Carry ι),
+    k.Has κ ∧ e.shell coins.reverse (k.digest κ) a f count y ∧ y.Holds k.blended
 
-/-- Combined receipt failure event: either a line-fold failure (`LineFailure`, counted over the
-    line-fold coins by `adaptive`) or an opening-coin bad event (`OpenFailure`, bounded over the
-    opening's coins by `CyclePool.forest_pool_bad_count_le` and BinPcs opening soundness). -/
-def Failure (A : Type) (R : List Word → List Word → List Word → Prop)
+/-- Combined receipt failure event for experiment `e`: either a line-fold failure (`LineFailure`,
+    counted over the line-fold coins by `adaptive`) or `e`'s opening-coin bad event (`OpenFailure`,
+    empty whenever `¬ e.openBad`, and bounded over the opening's coins on `forestPool` by
+    `CyclePool.forest_pool_bad_count_le`). -/
+def Failure {A : Type} (e : Experiment A ι) (R : List Word → List Word → List Word → Prop)
     (J : List Word → List Word → List Word → List Word → Prop)
     (L : Leaf) (H : Compress) (G : Combine)
     (k : KeyList ι) (p : Play ι deg) (κ : Kind) (count : Counter) (coins : List E) : Prop :=
-  LineFailure A R J L H G k p κ count coins ∨ OpenFailure A R J L H G k p κ count coins
+  LineFailure A R J L H G k p κ count coins ∨ OpenFailure e k κ count coins
+
+theorem failure_iff_lineFailure {A : Type} {e : Experiment A ι}
+    {R : List Word → List Word → List Word → Prop}
+    {J : List Word → List Word → List Word → List Word → Prop}
+    {L : Leaf} {H : Compress} {G : Combine}
+    {k : KeyList ι} {p : Play ι deg} {κ : Kind} {count : Counter} {coins : List E}
+    (hNoOpen : ¬ e.openBad) :
+    Failure e R J L H G k p κ count coins ↔ LineFailure A R J L H G k p κ count coins := by
+  unfold Failure OpenFailure
+  exact ⟨fun h => h.elim id (fun ho => absurd ho.1 hNoOpen), Or.inl⟩
 
 private noncomputable def escaped (k : KeyList ι) (p : Play ι deg) (coins : List E) : Bool := by
   classical
@@ -1364,7 +1374,38 @@ theorem full_field (A : Type) (R : List Word → List Word → List Word → Pro
   rw [BinExt320.length_elems] at h
   exact h
 
-#assert_std_axioms adaptive full_field
+noncomputable def experimentFailures {A : Type} (e : Experiment A ι)
+    (R : List Word → List Word → List Word → Prop)
+    (J : List Word → List Word → List Word → List Word → Prop)
+    (L : Leaf) (H : Compress) (G : Combine) (k : KeyList ι) (p : Play ι deg)
+    (κ : Kind) (count : Counter) (rounds : Nat) (S : List E) : Nat := by
+  classical
+  exact ((Twist.tuples S rounds).filter fun xs =>
+    decide (Failure e R J L H G k p κ count xs)).length
+
+/-- Non-vacuity coin-count bound for `Failure e ...` on any experiment `e` with `¬ e.openBad`
+    (including every default `openBad := False` experiment). -/
+theorem adaptive_experiment {A : Type} (e : Experiment A ι) (hNoOpen : ¬ e.openBad)
+    (R : List Word → List Word → List Word → Prop)
+    (J : List Word → List Word → List Word → List Word → Prop)
+    (L : Leaf) (H : Compress) (G : Combine)
+    (k : KeyList ι) (p : Play ι deg) (κ : Kind) (count : Counter) (rounds : Nat)
+    (hw : Bounded (deg + 2) k.blended.weight) (hc : Bounded (deg + 1) k.blended.correction)
+    (S : List E) (nd : S.Nodup) :
+    experimentFailures e R J L H G k p κ count rounds S * S.length ≤
+      (deg + 2) * rounds * S.length^rounds := by
+  classical
+  have hEq : experimentFailures e R J L H G k p κ count rounds S =
+      failures A R J L H G k p κ count rounds S := by
+    unfold experimentFailures failures
+    congr 1
+    apply List.filter_congr
+    intro xs _
+    exact decide_eq_decide.mpr (failure_iff_lineFailure hNoOpen)
+  rw [hEq]
+  exact adaptive A R J L H G k p κ count rounds hw hc S nd
+
+#assert_std_axioms failure_iff_lineFailure adaptive full_field adaptive_experiment
 
 /-! ## What a receiver obtains -/
 
@@ -1385,11 +1426,11 @@ def Decision (k : KeyList ι) (e : Experiment A ι) (a : A) (f : Frame) (κ : Ki
     whose leaves' starts and published words have tree digest `f.digest`.
     Undischarged premise: `Residual`. -/
 theorem reaches (res : Residual R J L H G k p e) (ok : Decision k e a f κ count coins)
-    (clean : ¬ Failure A R J L H G k p κ count coins) :
+    (clean : ¬ Failure e R J L H G k p κ count coins) :
     ∃ log : Log, log.size = value count ∧
       Run R J (e.start a) log f.state ∧ log.digest L H G = f.digest := by
   obtain ⟨has, y, accepted, last⟩ := ok
-  have hOpen : ¬ e.openBad := fun ho => clean (Or.inr ⟨e, a, f, y, res, ho, has, accepted, last⟩)
+  have hOpen : ¬ e.openBad := fun ho => clean (Or.inr ⟨ho, a, f, y, has, accepted, last⟩)
   have tr : History R J L H G k e a coins.reverse count f y :=
     Classical.byContradiction fun h =>
       clean (Or.inl ⟨e, a, f, y, res, hOpen, has, accepted, last, h⟩)
@@ -1402,7 +1443,7 @@ theorem reaches (res : Residual R J L H G k p e) (ok : Decision k e a f κ count
     Undischarged premise: `Residual`. -/
 theorem reaches_chain (res : Residual R (fun _ _ _ _ => False) L H G k p e)
     (ok : Decision k e a f κ count coins)
-    (clean : ¬ Failure A R (fun _ _ _ _ => False) L H G k p κ count coins) :
+    (clean : ¬ Failure e R (fun _ _ _ _ => False) L H G k p κ count coins) :
     ∃ s es, e.start a s ∧ es.length = value count ∧
       Executed R s es f.state ∧ rolling H (L s) es = f.digest := by
   obtain ⟨log,n,run,d⟩ := reaches res ok clean
@@ -1418,8 +1459,8 @@ theorem checked_tree (res : Residual R J L H G k p e) (ok : Decision k e a f κ 
     Run R J (e.start a) want f.state ∨
     (∃ log : Log, log.size = value count ∧ Run R J (e.start a) log f.state ∧
       Dsig.CollisionIn (Node.eval L H G) (log.nodes L H G ++ want.nodes L H G)) ∨
-    Failure A R J L H G k p κ count coins := by
-  by_cases fail : Failure A R J L H G k p κ count coins
+    Failure e R J L H G k p κ count coins := by
+  by_cases fail : Failure e R J L H G k p κ count coins
   · exact .inr (.inr fail)
   obtain ⟨log, n, run, eq⟩ := reaches res ok fail
   rcases Log.inj L H G log want (eq.trans pinned.symm) with rfl | c
@@ -1438,8 +1479,8 @@ theorem checked_request (res : Residual R (fun _ _ _ _ => False) L H G k p e)
     ((∃ s es, e.start a s ∧ es.length = want.length ∧ Executed R s es f.state ∧ rolling H (L s) es = f.digest) ∧
       ∀ s es, es.length = want.length → rolling H (L s) es = f.digest →
         (s = s0 ∧ es = want) ∨ Clash H (L s) (L s0) es want ∨ (s ≠ s0 ∧ L s = L s0)) ∨
-    Failure A R (fun _ _ _ _ => False) L H G k p κ count coins := by
-  by_cases fail : Failure A R (fun _ _ _ _ => False) L H G k p κ count coins
+    Failure e R (fun _ _ _ _ => False) L H G k p κ count coins := by
+  by_cases fail : Failure e R (fun _ _ _ _ => False) L H G k p κ count coins
   · exact .inr fail
   obtain ⟨s,es,st,n,exec,eq⟩ := reaches_chain res ok fail
   refine .inl ⟨⟨s,es,st,n.trans len.symm,exec,eq⟩, fun s es n eq => ?_⟩

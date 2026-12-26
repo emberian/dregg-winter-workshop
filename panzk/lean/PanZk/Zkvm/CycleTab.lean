@@ -684,7 +684,7 @@ variable {A ι : Type} {L : Leaf} {H : Compress} {G : Combine} {k : KeyList ι} 
 theorem tabs
     (res : Residual (Relation circuit ports) (fun _ _ _ _ => False) L H G k p e)
     (ok : Decision k e a f κ count coins)
-    (clean : ¬ Failure A (Relation circuit ports) (fun _ _ _ _ => False) L H G k p κ
+    (clean : ¬ Failure e (Relation circuit ports) (fun _ _ _ _ => False) L H G k p κ
       count coins)
     (init : TabState) (start : ∀ s, e.start a s → s = tabCells init) :
     ∃ (es : List Entry) (final : TabState),
@@ -703,7 +703,7 @@ theorem tabs
 theorem tabs_conserved
     (res : Residual (Relation circuit ports) (fun _ _ _ _ => False) L H G k p e)
     (ok : Decision k e a f κ count coins)
-    (clean : ¬ Failure A (Relation circuit ports) (fun _ _ _ _ => False) L H G k p κ
+    (clean : ¬ Failure e (Relation circuit ports) (fun _ _ _ _ => False) L H G k p κ
       count coins)
     (init : TabState) (start : ∀ s, e.start a s → s = tabCells init)
     (within : init.settled.toNat ≤ init.budget.toNat) :

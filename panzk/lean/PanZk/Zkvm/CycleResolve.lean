@@ -194,7 +194,7 @@ theorem chain_reaches {G : Combine} (perm : List UInt64 → List UInt64) (V : Ch
     (split : Split k V) (ext : Extraction k V (chained perm V.alone k p St b sk R))
     {a : A} {f : Frame} {κ : Kind} {count : Counter} {coins : List E}
     (ok : Decision k (chained perm V.alone k p St b sk R) a f κ count coins)
-    (clean : ¬ Failure A (Hashed.Relation (portHash perm) sk.c sk.p sk.hs) (fun _ _ _ _ => False)
+    (clean : ¬ Failure (chained perm V.alone k p St b sk R) (Hashed.Relation (portHash perm) sk.c sk.p sk.hs) (fun _ _ _ _ => False)
       (leafDigest perm) (stepDigest perm) G k p κ count coins) :
     ∃ s es, St s ∧ es.length = value count ∧
       Executed (Hashed.Relation (portHash perm) sk.c sk.p sk.hs) s es f.state ∧

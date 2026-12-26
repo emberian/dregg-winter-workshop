@@ -187,7 +187,7 @@ variable {A ι : Type} {L : Leaf} {H : Compress} {G : Combine} {k : KeyList ι} 
 theorem merged_payments
     (res : Residual (Relation paymentStep ports) (JoinRelation mergeJoin mergePorts) L H G k p e)
     (ok : Decision k e a f κ count coins)
-    (clean : ¬ Failure A (Relation paymentStep ports) (JoinRelation mergeJoin mergePorts)
+    (clean : ¬ Failure e (Relation paymentStep ports) (JoinRelation mergeJoin mergePorts)
       L H G k p κ count coins)
     (init : State) (start : ∀ s, e.start a s → s = init.words) :
     ∃ (log : Log) (final : State) (calls : List Call),

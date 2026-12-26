@@ -369,7 +369,7 @@ theorem history (sg : ProgSig) (p : BushelProg) (ok : p.ok sg = true) (hdr k : N
     (ticks : ∀ env, 1 + (p.run sg env).2.2 ≤ fuel.toNat)
     (res : Residual (Relation (progCircuit sg p) (classPorts sg p hdr k fuel)) J L H G keys play e)
     (accepted : Decision keys e a f κ count coins)
-    (clean : ¬ Failure A (Relation (progCircuit sg p) (classPorts sg p hdr k fuel)) J L H G keys play κ
+    (clean : ¬ Failure e (Relation (progCircuit sg p) (classPorts sg p hdr k fuel)) J L H G keys play κ
       count coins) :
     ∃ log : Log, log.size = PanZk.Zkvm.CycleCounter.value count ∧
       Run (Turn sg p hdr k) J (e.start a) log f.state ∧ log.digest L H G = f.digest := by

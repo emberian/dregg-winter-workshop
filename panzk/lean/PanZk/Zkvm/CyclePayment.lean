@@ -282,7 +282,7 @@ variable {A ι : Type} {L : Leaf} {H : Compress} {G : Combine} {k : KeyList ι} 
 theorem payments
     (res : Residual (Relation paymentStep ports) (fun _ _ _ _ => False) L H G k p e)
     (ok : Decision k e a f κ count coins)
-    (clean : ¬ Failure A (Relation paymentStep ports) (fun _ _ _ _ => False) L H G k p κ
+    (clean : ¬ Failure e (Relation paymentStep ports) (fun _ _ _ _ => False) L H G k p κ
       count coins)
     (init : State) (start : ∀ s, e.start a s → s = init.words) :
     ∃ (final : State) (calls : List Call),

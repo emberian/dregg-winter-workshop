@@ -207,10 +207,10 @@ theorem paired_imp_mem {α β : Type} {R S : α → β → Prop} :
     proof whose held part is recorded. -/
 theorem pool_extraction (k : KeyList ι) (P : Pool A ι H O Pf) (e : Experiment A ι)
     (ext : Extraction k P.parts.verifier e) (closes : Closes P)
-    (hPoolBad : ∀ pf ms, P.poolBad pf ms → e.openBad) : PoolExtraction k P e := by
+    (hPoolBad : ∀ pf ms, P.pool pf ms → P.poolBad pf ms → e.openBad) : PoolExtraction k P e := by
   intro a ps ms pf hF hpool
   rcases closes pf _ hpool with hbad | hopen
-  · exact Or.inl (hPoolBad _ _ hbad)
+  · exact Or.inl (hPoolBad _ _ hpool hbad)
   · by_cases hob : e.openBad
     · exact Or.inl hob
     · refine Or.inr fun p hp => ?_
@@ -277,7 +277,7 @@ theorem tree_residual {Rel : List Word → List Word → List Word → Prop} (pe
     (ext : Extraction k P.parts.verifier
       (CycleJoin.treeExp perm (e.verifying P.parts.verifier) k play St sh ss t P.parts.records))
     (closes : Closes P)
-    (hPoolBad : ∀ pf ms, P.poolBad pf ms → e.openBad) :
+    (hPoolBad : ∀ pf ms, P.pool pf ms → P.poolBad pf ms → e.openBad) :
     Residual Rel (t.j2.J perm) (leafDigest perm) (stepDigest perm) (joinDigest perm) k play
       (CycleJoin.treeExp perm (e.verifying P.parts.verifier) k play St sh ss t P.parts.records) :=
   CycleUnified.tree_residual perm e P.parts k play St sh ss t hd hbase hstep pre hsel hp2 hp4
@@ -497,14 +497,14 @@ theorem forest_pool_extraction (A : Type) (k : Nat) (idx : List ι)
         ∃ π, P.parts.verifier.recorded tape d a f n y π ∧ P.parts.verifier.accepts d π
       pending := P.parts.verifier.pending
       pooled := P.pooled
-      openBad := ∃ pf ms, P.poolBad pf ms
+      openBad := ∃ pf ms, P.pool pf ms ∧ P.poolBad pf ms
     }
     PoolExtraction kl P e := by
   intro P e
   exact pool_extraction kl P e
     (fun κ _ tape a f n y π rec acc => Or.inr ⟨π, rec, acc⟩)
     (forest_pool_closes A k idx keyFn heldFn recFn consts node inv emb g)
-    (fun pf ms hbad => ⟨pf, ms, hbad⟩)
+    (fun pf ms hpool hbad => ⟨pf, ms, hpool, hbad⟩)
 
 #assert_std_axioms paired_mem paired_imp_mem pool_extraction resolve2_field tree_residual
   forest_pool_closes forest_pool_bad_count_le forest_pool_extraction

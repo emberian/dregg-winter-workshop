@@ -285,7 +285,7 @@ theorem receipt {N : Names} {gas : List Word → Nat} {S : Seen} {R : List Word 
     (hR : Meaning N gas S R)
     (res : Residual R (fun _ _ _ _ => False) L H G k play e)
     (ok : Decision k e a f κ count coins)
-    (clean : ¬ Failure A R (fun _ _ _ _ => False) L H G k play κ count coins) :
+    (clean : ¬ Failure e R (fun _ _ _ _ => False) L H G k play κ count coins) :
     (∃ s es, e.start a s ∧ es.length = value count ∧ Executed R s es f.state ∧
       rolling H (L s) es = f.digest) ∧ Folds N gas S R f.state (root f.state) :=
   ⟨reaches_chain res ok clean, folds hR f.state⟩
@@ -311,7 +311,7 @@ theorem receipt_words {N : Names} {gas : List Word → Nat} {S : Seen} {R : List
         rolling H (L s) es = f.digest) ∧
       ∀ s es, es.length = want.length → rolling H (L s) es = f.digest →
         (s = s0 ∧ es = want) ∨ Clash H (L s) (L s0) es want ∨ (s ≠ s0 ∧ L s = L s0)) ∨
-      Failure A R (fun _ _ _ _ => False) L H G k play κ count coins) ∧
+      Failure e R (fun _ _ _ _ => False) L H G k play κ count coins) ∧
     Folds N gas S R f.state (root f.state) :=
   ⟨checked_request res ok s0 want len pinned, folds hR f.state⟩
 
@@ -339,7 +339,7 @@ theorem receipt_one {N : Names} {gas : List Word → Nat} {S : Seen} {R : List W
     (hR : Meaning N gas S R)
     (res : Residual R (fun _ _ _ _ => False) L H G k play e)
     (ok : Decision k e a f κ count coins)
-    (clean : ¬ Failure A R (fun _ _ _ _ => False) L H G k play κ count coins)
+    (clean : ¬ Failure e R (fun _ _ _ _ => False) L H G k play κ count coins)
     (one : value count = 1) :
     ∃ s x, e.start a s ∧ Meant N gas S s x f.state ∧ H (L s) x f.state = f.digest := by
   obtain ⟨s, es, st, len, exec, roll⟩ := reaches_chain res ok clean

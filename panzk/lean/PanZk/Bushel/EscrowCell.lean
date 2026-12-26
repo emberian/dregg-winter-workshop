@@ -165,7 +165,7 @@ variable {A ι : Type} {L : Leaf} {H : Compress} {G : Combine} {keys : KeyList �
 theorem history {h : List W → List W}
     (res : Residual (Hashed.Relation h circuit ports hashPorts) J L H G keys play e)
     (accepted : Decision keys e a f κ count coins)
-    (clean : ¬ Failure A (Hashed.Relation h circuit ports hashPorts) J L H G keys play κ count
+    (clean : ¬ Failure e (Hashed.Relation h circuit ports hashPorts) J L H G keys play κ count
       coins) :
     ∃ log : Log, log.size = PanZk.Zkvm.CycleCounter.value count ∧
       Run (Step h) J (e.start a) log f.state ∧ log.digest L H G = f.digest := by
@@ -281,7 +281,7 @@ theorem receipt_conserves {h : List W → List W}
     (res : Residual (Hashed.Relation h circuit ports hashPorts) (fun _ _ _ _ => False) L H G keys
       play e)
     (accepted : Decision keys e a f κ count coins)
-    (clean : ¬ Failure A (Hashed.Relation h circuit ports hashPorts) (fun _ _ _ _ => False) L H G
+    (clean : ¬ Failure e (Hashed.Relation h circuit ports hashPorts) (fun _ _ _ _ => False) L H G
       keys play κ count coins)
     (vacant : ∀ s, e.start a s → ∃ st : St, s = st.cells ∧ st.seq = 0) :
     ∃ (log : Log) (st : St), log.size = PanZk.Zkvm.CycleCounter.value count ∧

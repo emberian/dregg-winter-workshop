@@ -253,7 +253,7 @@ theorem slot_residual (perm : List UInt64 → List UInt64) {A H O Pf : Type} (e 
       P.parts.verifier.accepts (k.digest κ) π →
       e.openBad ∨ (slotExp perm e P k play b rec.Rows bc t).shell tape (k.digest κ) a g n y)
     (closes : Closes P)
-    (hPoolBad : ∀ pf ms, P.poolBad pf ms → e.openBad) :
+    (hPoolBad : ∀ pf ms, P.pool pf ms → P.poolBad pf ms → e.openBad) :
     Residual (fun _ _ _ => False) (JoinRelation joinCircuit joinPorts) (leafDigest perm) (stepDigest perm)
       (joinDigest perm) k play (slotExp perm e P k play b rec.Rows bc t) := by
   have res := PanZk.Zkvm.CyclePool.tree_residual (Rel := fun _ _ _ => False) perm e P k play (SlotStart bc)

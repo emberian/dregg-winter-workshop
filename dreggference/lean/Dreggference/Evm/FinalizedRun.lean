@@ -81,14 +81,14 @@ theorem finalized_run {agg : Aggregate} {n : Network} {b : Beacon} (hon : Honest
     {S : Seen} (hR : Meaning N gas S R)
     (res : Residual R (fun _ _ _ _ => False) L H G k play e)
     (ok : Decision k e a f κ count coins)
-    (clean : ¬ Failure A R (fun _ _ _ _ => False) L H G k play κ count coins)
+    (clean : ¬ Failure e R (fun _ _ _ _ => False) L H G k play κ count coins)
     {s0 : List PanZk.Zkvm.CycleCounter.Word} (start : ∀ s, e.start a s → s = s0)
     (link : root s0 = (store f'.state).stateRoot.toList) :
     (((∃ s es, e'.start a' s ∧ es.length = want.length ∧ Executed (Registered c Ps hf) s es f'.state ∧
         rolling H' (L' s) es = f'.digest) ∧
       ∀ s es, es.length = want.length → rolling H' (L' s) es = f'.digest →
         (s = l0 ∧ es = want) ∨ Clash H' (L' s) (L' l0) es want ∨ (s ≠ l0 ∧ L' s = L' l0)) ∨
-      Failure A' (Registered c Ps hf) (fun _ _ _ _ => False) L' H' G' k' play' κ' count' coins') ∧
+      Failure e' (Registered c Ps hf) (fun _ _ _ _ => False) L' H' G' k' play' κ' count' coins') ∧
     (Executed (Registered c Ps hf) l0 want f'.state →
       ∃ ps : List (Dreggference.Finality.EthereumChain.Update × Dreggference.Finality.Ssz.Committee),
         ps.length = want.length ∧

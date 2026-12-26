@@ -478,7 +478,7 @@ theorem receipt_journal
     (res : Residual (Hashed.Relation h cls.circuit cls.ports cls.hashPorts) (fun _ _ _ _ => False)
       L H G keys play e)
     (accepted : Decision keys e a f κ count coins)
-    (clean : ¬ Failure A (Hashed.Relation h cls.circuit cls.ports cls.hashPorts)
+    (clean : ¬ Failure e (Hashed.Relation h cls.circuit cls.ports cls.hashPorts)
       (fun _ _ _ _ => False) L H G keys play κ count coins)
     (zeros : ∀ s, e.start a s → s = List.replicate 2 0#64) :
     ∃ (log : Log) (st : St), log.size = PanZk.Zkvm.CycleCounter.value count ∧

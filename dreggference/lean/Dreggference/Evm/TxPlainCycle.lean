@@ -246,7 +246,7 @@ theorem plain_transfers (shapes : List (PlainShape × Nat)) (hS : ∀ q ∈ shap
     (res : Residual (Listed (shapes.map fun q => plainStep q.1 q.2) plainPorts) (fun _ _ _ _ => False)
       L H G k play e)
     (ok : Decision k e a f κ count coins)
-    (clean : ¬ Failure A (Listed (shapes.map fun q => plainStep q.1 q.2) plainPorts) (fun _ _ _ _ => False)
+    (clean : ¬ Failure e (Listed (shapes.map fun q => plainStep q.1 q.2) plainPorts) (fun _ _ _ _ => False)
       L H G k play κ count coins) :
     (∃ s es, e.start a s ∧ es.length = value count ∧
         Executed (Listed (shapes.map fun q => plainStep q.1 q.2) plainPorts) s es f.state ∧

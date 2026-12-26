@@ -447,7 +447,7 @@ theorem slots_reached {c : BankCircuit} (ends : List Word → Ends)
     (hc : ∀ s, SlotStart c s → BankInvAt (dec s).h0 (dec s).h 1 (ends s))
     (res : Residual (fun _ _ _ => False) (JoinRelation joinCircuit joinPorts) L H G k p e)
     (ok : Decision k e a f κ count coins)
-    (clean : ¬ Failure A (fun _ _ _ => False) (JoinRelation joinCircuit joinPorts) L H G k p κ count coins)
+    (clean : ¬ Failure e (fun _ _ _ => False) (JoinRelation joinCircuit joinPorts) L H G k p κ count coins)
     (hst : ∀ s, e.start a s → SlotStart c s) :
     f.state.length = stateWords ∧ (dec f.state).banks = true ∧ (dec f.state).k = value count + 1 ∧
       ∃ log : Log, log.size = value count ∧
@@ -470,7 +470,7 @@ theorem open_slots_reached {c : BankCircuit} (ends : List Word → Ends)
     (hc : ∀ s, SlotStart c s → RootInv (dec s).h0 (dec s).h 1 (ends s))
     (res : Residual (fun _ _ _ => False) (JoinRelation joinCircuit joinPorts) L H G k p e)
     (ok : Decision k e a f κ count coins)
-    (clean : ¬ Failure A (fun _ _ _ => False) (JoinRelation joinCircuit joinPorts) L H G k p κ count coins)
+    (clean : ¬ Failure e (fun _ _ _ => False) (JoinRelation joinCircuit joinPorts) L H G k p κ count coins)
     (hst : ∀ s, e.start a s → SlotStart c s) :
     f.state.length = stateWords ∧ (dec f.state).banks = true ∧ (dec f.state).k = value count + 1 ∧
       ∃ log : Log, log.size = value count ∧

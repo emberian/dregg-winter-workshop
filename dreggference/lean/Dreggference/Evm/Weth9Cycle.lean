@@ -83,7 +83,7 @@ theorem transfers (UA UB : TrieKey.UpdateK) (AU : AcctUpdate)
     (hAk : AU.key.length = 64) (hAn : Nibs AU.key) (inputWords : Nat)
     (res : Residual (Relation (txStep UA UB AU inputWords) txPorts) (fun _ _ _ _ => False) L H G k p e)
     (ok : Decision k e a f κ count coins)
-    (clean : ¬ Failure A (Relation (txStep UA UB AU inputWords) txPorts) (fun _ _ _ _ => False) L H G k p κ
+    (clean : ¬ Failure e (Relation (txStep UA UB AU inputWords) txPorts) (fun _ _ _ _ => False) L H G k p κ
       count coins) :
     ∃ s es, e.start a s ∧ es.length = value count ∧
       Executed (fun s x t => TxRoot AU (s ++ t ++ x)) s es f.state ∧

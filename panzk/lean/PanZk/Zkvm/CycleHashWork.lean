@@ -132,7 +132,7 @@ theorem hash_work_tree (h : List Word → List Word)
     (res : Residual (Hashed.Relation h journalStep journalPorts [journalPort]) (JoinRel h)
       L H G k p e)
     (ok : Decision k e a f κ count coins)
-    (clean : ¬ Failure A (Hashed.Relation h journalStep journalPorts [journalPort]) (JoinRel h)
+    (clean : ¬ Failure e (Hashed.Relation h journalStep journalPorts [journalPort]) (JoinRel h)
       L H G k p κ count coins)
     (init : List Word) (len : init.length = 5) (zero : (init.getD 4 0).toNat = 0)
     (start : ∀ s, e.start a s → s = init) :
