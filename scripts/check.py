@@ -1614,7 +1614,7 @@ def can_move(req, host):
 
 def choose(req):
     """The machine for a question: hbox unless the other answers clearly sooner. A line it already has for the same topic decides first."""
-    can = [h for h in THERE if can_move(req, h)]
+    can = [h for h in THERE if can_move(req, h) and h != req.get("from")]
     if not can:
         return "hbox"
     q = base64.b64encode(json.dumps({k: req[k] for k in ("do", "kind", "crate", "target", "args", "filters", "files", "cmd", "limit", "lane", "after")}).encode()).decode()
@@ -2017,7 +2017,7 @@ def send(req, data):
         there = THERE[host]
         req |= {"limit": min(req["limit"], there.get("limit", 30)), "mem": min(req["mem"], there.get("mem", 14)), "jobs": max(req["jobs"], there.get("jobs", 0))}
         print(f"check: asked on {host}, where the line is shorter", flush=True)
-    req |= {"host": host, "marks": host == "hbox"}
+    req |= {"host": host, "marks": True}
     p = subprocess.Popen([*HOSTS[host][:-1], f"{HOSTS[host][-1]} _serve {req['repo']}"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     lost, bare, waits, moved, gone, ended = None, False, threading.Event(), [], threading.Event(), lane_ended(sys.argv[1:])
 
@@ -2030,16 +2030,16 @@ def send(req, data):
     threading.Thread(target=nobody_reads, daemon=True).start()
 
     def look_elsewhere():
-        """While it waits: when the other machine would take it at once, it goes there; its place here lapses by itself."""
+        """While it waits: when another machine would take it at once, it goes there; its place here lapses by itself."""
         while waits.wait() or True:
             time.sleep(random.uniform(35, 65))
             if p.poll() is not None:
                 return
-            if waits.is_set() and (to := choose(req | {"moving": True})) != "hbox" and waits.is_set():
+            if waits.is_set() and (to := choose(req | {"moving": True, "from": host})) != "hbox" and waits.is_set():
                 moved.append(to)
                 p.terminate()
                 return
-    if req["marks"] and any(can_move(req, h) for h in THERE):
+    if any(can_move(req, h) for h in THERE if h != host):
         threading.Thread(target=look_elsewhere, daemon=True).start()
     try:
         p.stdin.write(json.dumps(req | {"tar": len(data)}).encode() + b"\n" + data)
@@ -2159,11 +2159,11 @@ def start():
                 subprocess.run(["sudo", "-n", "chown", f"{os.getuid()}:{os.getgid()}", str(W / k)], check=True)
             (W / k / "src").mkdir(exist_ok=True)
     u = "dwwcheck-follower"
-    subprocess.run([*SYSTEMCTL, "stop", u], capture_output=True)
-    subprocess.run([*SYSTEMCTL, "reset-failed", u], capture_output=True)
+    subprocess.run(["systemctl", "--user", "stop", u], capture_output=True)
+    subprocess.run(["systemctl", "--user", "reset-failed", u], capture_output=True)
     subprocess.run(["systemd-run", "--user", "--quiet", "--collect", f"--unit={u}", *(["--slice=emberpool.slice"] if POOL else []), "python3", "-I", str(CODE / "check.py"), "_follow"], check=True)
     time.sleep(2)
-    print(subprocess.run([*SYSTEMCTL, "is-active", u], capture_output=True, text=True).stdout.strip())
+    print(subprocess.run(["systemctl", "--user", "is-active", u], capture_output=True, text=True).stdout.strip())
 
 
 def start_push(name):
