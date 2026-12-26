@@ -47,6 +47,12 @@ root = "Dreggference.ObliviousNamingEmitMain"
 name = "emit-naming-policies"
 root = "EmitNamingPolicies"
 
+# The request circuit of the directory function (Dreggference.ToprfRequest) and its run, for oblivious-naming:
+# `emit-toprf-request ../crates/oblivious-naming/artifacts`.
+[[lean_exe]]
+name = "emit-toprf-request"
+root = "EmitToprfRequest"
+
 [[lean_exe]]
 name = "emit-evm-weth9"
 root = "Dreggference.Evm.Weth9Emit"
