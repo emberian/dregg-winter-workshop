@@ -26,8 +26,9 @@ on `CountingGame`, `ProbabilisticRelationalHoare`, `SecGatedRelease`, and `RlweI
      statistical leakage of witness vector `y` prior to settlement.
    - `atomic_proof_exchange_fairness`: seller cannot obtain a valid buyer payment signature
      `verifyBool ... sig = true` (on matching commitment digest) without enabling buyer to extract
-     a short witness opening the committed `DRGLINK` payload — up to `Ring71` Module-SIS or
-     `TraceCollision` — AND buyer learns `0` bits of `y` from `presig` prior to settlement
+     a short witness opening the committed `DRGLINK` payload — or the extracted witness and the
+     seller's differ by a short `Ring71` kernel vector, or the signature's commitment and the
+     pre-signature's are two inputs of one `roCommit` digest — AND buyer learns `0` bits of `y` from `presig` prior to settlement
      (direct `pRHL` composition with `RlweIpfeAndPqAdaptor.pq_adaptor_presig_witness_independent`).
 3. **Pillar 3 — Blind Delegated `(t, N)` Operator-Diversity Privacy & Negative Sybil Tooth:**
    - `blind_delegation_diverse_quorum_privacy`: operator-diversity admission
@@ -365,17 +366,15 @@ at `t_0`, producing `W` duplicate executions and wasting `W - 1 ≥ 1` redundant
 
 /-! ## 3. Pillar 2 — `pq_adaptor_sig` Atomic Proof-for-Payment Fairness -/
 
-/-- Existence of a non-zero short `Ring71` Module-SIS kernel vector `δy` (`A · δy ≡ 0 mod q`,
-`‖δy‖_∞ ≤ sisBound`). -/
-def HasRing71SisKernel {k m : Nat} (q sisBound : Nat) (aMat : Fin k → Fin m → Int) : Prop :=
-  ∃ deltaY : Fin m → Int,
-    (∃ j : Fin m, deltaY j ≠ 0) ∧
+/-- `deltaY` is a non-zero short `Ring71` Module-SIS kernel vector of `aMat`: `A · δy ≡ 0 mod q`,
+`‖δy‖_∞ ≤ sisBound`. The vector is named, so a theorem that offers it as an alternative says which
+vector solves the instance; that some short kernel vector exists is true by counting for `m` large
+against `k` and says nothing. -/
+def Ring71SisKernelAt {k m : Nat} (q sisBound : Nat) (aMat : Fin k → Fin m → Int)
+    (deltaY : Fin m → Int) : Prop :=
+  (∃ j : Fin m, deltaY j ≠ 0) ∧
     (∀ r : Fin k, ModEqQ (q : Int) (qsumInt m (fun j => aMat r j * deltaY j)) 0) ∧
     (∀ j : Fin m, (deltaY j).natAbs ≤ sisBound)
-
-/-- Existence of a Fiat–Shamir commitment digest collision `roCommit w₁ = roCommit w₂` (`w₁ ≠ w₂`). -/
-def HasTraceCollision {k : Nat} {Digest : Type} (roCommit : (Fin k → Int) → Digest) : Prop :=
-  ∃ w₁ w₂ : Fin k → Int, w₁ ≠ w₂ ∧ roCommit w₁ = roCommit w₂
 
 /-- Composed buyer pre-settlement view `(aux, adaptorRejectionTrial Γ Γ' cs)` binding auxiliary
 workpool offer data `auxDist` with a tightened pre-signature rejection trial over `Fin (nAux * (2*Γ+1))`. -/
@@ -493,7 +492,7 @@ theorem atomic_proof_exchange_seller_completeness {k m : Nat}
 
 /-- **Pillar 2 Main Theorem (`atomic_proof_exchange_fairness`).**
 Proves two-sided atomic fair-exchange security for `AtomicProofExchange`:
-1. **Buyer Atomic Extraction Safety (up to `Ring71` Module-SIS or `TraceCollision`):**
+1. **Buyer Atomic Extraction Safety:**
    If the buyer pre-verified `ps` locked to `Y` (`preverifyBool ... ps = true`) for a committed
    `DRGLINK` payload `(yOrig, env, payload, committedDigest)`, then ANY settled payment signature
    `sig` accepted by `verifyBool ... sig = true` with matching Fiat–Shamir commitment digest
@@ -501,9 +500,11 @@ Proves two-sided atomic fair-exchange security for `AtomicProofExchange`:
    - opens the **exact committed `DRGLINK` payload** (`openDrgLink yExt env = some payload` and
      `drgLinkCommit yExt payload = committedDigest`) with `A · yExt ≡ Y (mod q)` and
      `‖yExt‖_∞ ≤ gammaSig + gammaPre`, OR
-   - yields a concrete non-zero short `Ring71` Module-SIS kernel vector
-     (`HasRing71SisKernel q (gammaSig + gammaPre + bY) aMat`), OR
-   - yields a concrete Fiat–Shamir commitment hash collision (`HasTraceCollision roCommit`)!
+   - differs from the seller's witness by a short kernel vector:
+     `Ring71SisKernelAt q (gammaSig + gammaPre + bY) aMat (yExt - yOrig)`, a solution of the
+     `Ring71` Module-SIS instance `aMat` computed from the transcript and `yOrig`, OR
+   - the signature's commitment `sig.wCommit` is not the pre-signature's `ps.wCommit` and has its
+     digest: a collision of `roCommit` at those two inputs.
 2. **Seller Zero-Leakage Witness Hiding Prior to Settlement (`pRHL` Composition):**
    Under the tightened rejection box `gammaPre + bSk + bY ≤ gamma1`, composing auxiliary offer
    coins `auxDist` with `RlweIpfeAndPqAdaptor.pq_adaptor_presig_witness_independent` via `prhl_bind`
@@ -530,7 +531,8 @@ theorem atomic_proof_exchange_fairness
     -- Pre-settlement auxiliary distribution:
     (auxDist : Dist nAux Aux) :
     -- (1) Atomic Fair-Exchange Extraction Safety (Seller cannot claim payment without opening DRGLINK,
-    --     unless solving Ring71 Module-SIS or finding a Fiat–Shamir TraceCollision):
+    --     unless the extracted witness differs from the seller's by a short kernel vector, or the
+    --     signature's commitment collides with the pre-signature's under `roCommit`):
     (∀ sig : AdaptorSig k m,
       verifyBool q gammaSig roChal aMat pk payMsg sig = true →
       roCommit sig.wCommit = roCommit ps.wCommit →
@@ -539,8 +541,8 @@ theorem atomic_proof_exchange_fairness
         drgLinkCommit yExt payload = committedDigest ∧
         (∀ r : Fin k, ModEqQ (q : Int) (qsumInt m (fun j => aMat r j * yExt j)) (yStmt r)) ∧
         (∀ j : Fin m, (yExt j).natAbs ≤ gammaSig + gammaPre)) ∨
-      HasRing71SisKernel q (gammaSig + gammaPre + bY) aMat ∨
-      HasTraceCollision roCommit) ∧
+      Ring71SisKernelAt q (gammaSig + gammaPre + bY) aMat (fun j => yExt j - yOrig j) ∨
+      (sig.wCommit ≠ ps.wCommit ∧ roCommit sig.wCommit = roCommit ps.wCommit)) ∧
     -- (2) Pre-Settlement Witness Privacy (`pRHL` zero-loss witness independence):
     (∀ (cs₁ cs₂ y₁ y₂ : Int),
       cs₁.natAbs ≤ bSk → cs₂.natAbs ≤ bSk →
@@ -572,8 +574,8 @@ theorem atomic_proof_exchange_fairness
         have hjNe : yExt jDiff ≠ yOrig jDiff := of_decide_eq_true (findFin?_some hSearch)
         have hSis := pq_adaptor_sis_witness_uniqueness q (gammaSig + gammaPre) bY aMat yStmt
           yExt yOrig hExt.1 hExt.2 hOrigRel hOrigNorm ⟨jDiff, hjNe⟩
-        exact Or.inr (Or.inl ⟨fun j => yExt j - yOrig j, hSis⟩)
-    · exact Or.inr (Or.inr ⟨sig.wCommit, ps.wCommit, hw, hComEq⟩)
+        exact Or.inr (Or.inl hSis)
+    · exact Or.inr (Or.inr ⟨hw, hComEq⟩)
   · intro cs₁ cs₂ y₁ y₂ hcs₁ hcs₂ hy₁ hy₂
     have hAux : PrhlTriple nAux auxDist auxDist Eq 0 :=
       prhl_bijection_zero_loss nAux auxDist auxDist Eq id (fun _ _ h => h) (fun _ => rfl)

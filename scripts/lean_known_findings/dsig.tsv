@@ -292,4 +292,3 @@ shape[restates-premise]	Dsig.Tactics.AxiomAudit.vacuous_conj_extract	meant
 shape[restates-premise]	Dsig.Tactics.AxiomAudit.vacuous_disguised_p_to_p	meant
 shape[restates-premise]	Dsig.Tactics.AxiomAudit.vacuous_p_to_p	meant
 shape[restates-premise]	Dsig.Verifier.UnifiedCDyn.At.eq	unread
-shape[unlocated-collision]	Dsig.Crypto.ProofWorkpool.atomic_proof_exchange_fairness	vacuous
