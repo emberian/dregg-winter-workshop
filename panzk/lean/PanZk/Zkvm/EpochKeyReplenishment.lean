@@ -1,0 +1,435 @@
+-- SPDX-License-Identifier: AGPL-3.0-or-later
+import PanZk.Zkvm.SlotEncryption
+import PanZk.Zkvm.CommitteeSeats
+
+/-!
+# The keys of sealed orders are made again, epoch after epoch
+
+A sealed order is under a ticket, and a ticket is used once (`SlotEncryption`, section 3). The tickets come in slabs: a
+slab is each member's keys of so many tickets, made of the secret that the member has for one epoch, and named by the
+root that the member signs (`Registration`). With the root of its ticket keys a member signs its share of the key that
+orders of the flow curve are encrypted to. A batch brings the registrations into the state, and a slab that every seat
+of its epoch has registered is whole: the sequencer gives tickets of whole slabs alone.
+
+Three things are stated, for a committee of any numbers.
+
+1. **There is always a ticket** (`zero_gap_ticket_replenishment`, `a_ticket_is_left`). The members register the first
+   slab of an epoch in the last quarter of the epoch before, and another slab when three quarters of the newest are
+   given. If a registration is whole `lag` batches after it is due, the sequencer gives `rate` tickets a batch at most,
+   and a quarter of a slab lasts `lag + 1` batches at that rate, then at every batch the sequencer has a ticket of a
+   whole slab of that batch's epoch that it has given to nobody. `toy_keeps` is a run that keeps the rules.
+2. **What an epoch left out stays sealed when the epoch is over** (`erased_keys_stay_unknown`,
+   `old_epoch_puncture_erasure`). A member that the adversary does not have by the end of the grace window has erased
+   the epoch's secret by then. Then the keys of a ticket that the locked batch left out are known of the seats that
+   were the adversary's by that time and of no other, whoever is taken later: the next committee may have other
+   members and other numbers, and all of its machines may be the adversary's.
+   `tooth_a_kept_secret_opens_an_old_envelope` is a member that keeps the secret.
+3. **A registration is its seat's** (`registered_by_its_seat`, `one_root_a_seat`, `a_whole_slab_is_its_members`). The
+   state takes a registration that the holder of the seat in that epoch signed, for the epoch of the batch or the next,
+   and one for a seat and slab. `unauthorized_staker_registration_rejected` is a staker without a seat, and what its
+   roots would open.
+
+Rust: `solana-squared-node`, `tickets` and `book::Seats`.
+-/
+
+namespace PanZk.Zkvm.EpochKeyReplenishment
+
+open PanZk.Zkvm.FractalSolanaSquared (cnt)
+open PanZk.Zkvm.BlindSequencing (Votes Locked Follows)
+open PanZk.Zkvm.SlotEncryption (TicketId SingleUseReleaseRule excluded_single_use_ticket_stays_sealed)
+open PanZk.Zkvm.CommitteeHandover (Shares)
+open PanZk.Zkvm.CommitteeSeats (Holder Rosters)
+
+set_option autoImplicit false
+
+/-! ## 1. There is always a ticket -/
+
+/-- The tickets as the batches have them. A batch's number is its time; `Shares` says which epoch it is of. -/
+structure Stock where
+  /-- `whole e s`: the slabs of the epoch `e` that every seat has registered when batch `s` is made. -/
+  whole : Nat → Nat → Nat
+  /-- `out e s`: the tickets of the epoch `e` that the sequencer has given by then. It gives them in their order, slab
+  after slab, so these are the first `out e s`. -/
+  out : Nat → Nat → Nat
+
+/-- What the members and the sequencer do. Every slab has `tickets` tickets. -/
+structure Keeps (sh : Shares) (tickets rate lag : Nat) (k : Stock) : Prop where
+  /-- The first slab is the manifest's. -/
+  first : 1 ≤ k.whole 0 0
+  /-- A registration stays. -/
+  stays : ∀ e s, k.whole e s ≤ k.whole e (s + 1)
+  /-- The members register the first slab of the next epoch when the last quarter of this one begins, and `lag`
+  batches later the state has it of every seat. -/
+  ahead : ∀ e, 1 ≤ k.whole (e + 1) (sh.start (e + 1) - (sh.start (e + 1) - sh.start e) / 4 + lag)
+  /-- When three quarters of the newest slab are given, they register another. -/
+  more : ∀ e s, sh.epochOf s = e → 3 * tickets ≤ 4 * (k.out e s - (k.whole e s - 1) * tickets) →
+    k.whole e s + 1 ≤ k.whole e (s + lag)
+  /-- No ticket of an epoch is given before the epoch begins, -/
+  after : ∀ e s, s ≤ sh.start e → k.out e s = 0
+  /-- and `rate` a batch at most. -/
+  slow : ∀ e s, k.out e (s + 1) ≤ k.out e s + rate
+
+section Zero
+
+variable {sh : Shares} {tickets rate lag : Nat} {k : Stock}
+
+theorem Keeps.whole_mono (keeps : Keeps sh tickets rate lag k) {e s s' : Nat} (h : s ≤ s') : k.whole e s ≤ k.whole e s' := by
+  induction h with
+  | refl => exact Nat.le_refl _
+  | step _ ih => exact Nat.le_trans ih (keeps.stays e _)
+
+theorem Keeps.out_le (keeps : Keeps sh tickets rate lag k) (e s : Nat) : ∀ d, k.out e (s + d) ≤ k.out e s + rate * d
+  | 0 => Nat.le_refl _
+  | d + 1 => by
+    have a := Keeps.out_le keeps e s d
+    have b := keeps.slow e (s + d)
+    show k.out e (s + d + 1) ≤ k.out e s + (rate * d + rate)
+    omega
+
+/-- An epoch begins with a whole slab, when the registration of the next epoch's first slab fits into a quarter. -/
+theorem Keeps.begins (keeps : Keeps sh tickets rate lag k) (quarter : 4 * lag ≤ sh.first ∧ 4 * lag ≤ sh.each) :
+    ∀ e, 1 ≤ k.whole e (sh.start e)
+  | 0 => keeps.first
+  | e + 1 => by
+    have len : 4 * lag ≤ sh.start (e + 1) - sh.start e := by
+      cases e with
+      | zero => simpa [Shares.start] using quarter.1
+      | succ d =>
+        have := quarter.2
+        simp only [Shares.start, Nat.succ_mul]
+        omega
+    have le : sh.start (e + 1) - (sh.start (e + 1) - sh.start e) / 4 + lag ≤ sh.start (e + 1) := by omega
+    exact Nat.le_trans (keeps.ahead e) (keeps.whole_mono le)
+
+/-- **There is always a ticket.** At every batch the sequencer has given fewer tickets of the batch's epoch than its
+whole slabs have. -/
+theorem zero_gap_ticket_replenishment (keeps : Keeps sh tickets rate lag k) (pos : 0 < tickets)
+    (room : 4 * (rate * (lag + 1)) ≤ tickets) (quarter : 4 * lag ≤ sh.first ∧ 4 * lag ≤ sh.each) (s : Nat) :
+    k.out (sh.epochOf s) s < k.whole (sh.epochOf s) s * tickets := by
+  suffices all : ∀ b s, s < b → k.out (sh.epochOf s) s < k.whole (sh.epochOf s) s * tickets from
+    all (s + 1) s (Nat.lt_succ_self s)
+  intro b
+  induction b with
+  | zero => intro s h; exact absurd h (Nat.not_lt_zero s)
+  | succ b ih =>
+    intro s hs
+    obtain ⟨lo, hi⟩ := (sh.epochOf_iff (n := s) (e := sh.epochOf s)).1 rfl
+    generalize sh.epochOf s = e at lo hi ⊢
+    have one : 1 ≤ k.whole e s := Nat.le_trans (keeps.begins quarter e) (keeps.whole_mono lo)
+    have full : 1 * tickets ≤ k.whole e s * tickets := Nat.mul_le_mul_right tickets one
+    rw [Nat.one_mul] at full
+    apply Nat.lt_of_not_le
+    intro fail
+    by_cases near : s < sh.start e + (lag + 1)
+    · -- The epoch is young: fewer tickets than a slab were given.
+      have went := keeps.out_le e (sh.start e) (s - sh.start e)
+      rw [Nat.add_sub_of_le lo, keeps.after e _ (Nat.le_refl _)] at went
+      have few : rate * (s - sh.start e) ≤ rate * (lag + 1) := Nat.mul_le_mul_left rate (by omega)
+      omega
+    · -- `lag + 1` batches ago three quarters of the newest slab were given.
+      have back : s - (lag + 1) + (lag + 1) = s := Nat.sub_add_cancel (by omega)
+      generalize s - (lag + 1) = t at back
+      subst back
+      have et : sh.epochOf t = e := sh.epochOf_iff.2 ⟨by omega, by omega⟩
+      have before := ih t (by omega)
+      rw [et] at before
+      have went := keeps.out_le e t (lag + 1)
+      have mono : k.whole e t ≤ k.whole e (t + (lag + 1)) := keeps.whole_mono (Nat.le_add_right _ _)
+      rcases Nat.lt_or_eq_of_le mono with lt | eq
+      · have slab := Nat.mul_le_mul_right tickets (show k.whole e t + 1 ≤ k.whole e (t + (lag + 1)) from lt)
+        rw [Nat.add_one_mul] at slab
+        omega
+      · rw [← eq] at fail one
+        have last : (k.whole e t - 1) * tickets + tickets = k.whole e t * tickets := by
+          rw [← Nat.add_one_mul, Nat.sub_add_cancel one]
+        have next := keeps.more e t et (by omega)
+        have up : k.whole e (t + lag) ≤ k.whole e (t + (lag + 1)) := keeps.whole_mono (by omega)
+        omega
+
+/-- **Which ticket.** The next one is the ticket `j` of the slab `slab`, a whole one, and nobody has it. -/
+theorem a_ticket_is_left (keeps : Keeps sh tickets rate lag k) (pos : 0 < tickets)
+    (room : 4 * (rate * (lag + 1)) ≤ tickets) (quarter : 4 * lag ≤ sh.first ∧ 4 * lag ≤ sh.each) (s : Nat) :
+    ∃ slab j, slab < k.whole (sh.epochOf s) s ∧ j < tickets ∧ k.out (sh.epochOf s) s = slab * tickets + j := by
+  have h := zero_gap_ticket_replenishment keeps pos room quarter s
+  refine ⟨k.out (sh.epochOf s) s / tickets, k.out (sh.epochOf s) s % tickets, (Nat.div_lt_iff_lt_mul pos).2 h,
+    Nat.mod_lt _ pos, ?_⟩
+  rw [Nat.mul_comm]
+  exact (Nat.div_add_mod _ _).symm
+
+end Zero
+
+/-- Epochs of eight batches. -/
+def toyShares : Shares := ⟨8, 8, by decide, by decide⟩
+
+/-- Slabs of eight tickets, a ticket a batch. The first slab of an epoch is whole two batches before the epoch, and
+its second in the epoch's last batch. -/
+def toy : Stock where
+  whole e s := (if 8 * e ≤ s + 2 then 1 else 0) + (if 8 * e + 7 ≤ s then 1 else 0)
+  out e s := min (s - 8 * e) 8
+
+theorem toyShares_start : ∀ e, toyShares.start e = 8 * e
+  | 0 => rfl
+  | e + 1 => by
+    show 8 + e * 8 = 8 * (e + 1)
+    omega
+
+/-- **The rules can be kept**: a run in which every slab but an epoch's last is used up. -/
+theorem toy_keeps : Keeps toyShares 8 1 1 toy where
+  first := by decide
+  stays e s := by
+    show (if 8 * e ≤ s + 2 then 1 else 0) + (if 8 * e + 7 ≤ s then 1 else 0) ≤
+      (if 8 * e ≤ s + 1 + 2 then 1 else 0) + (if 8 * e + 7 ≤ s + 1 then 1 else 0)
+    repeat' split
+    all_goals omega
+  ahead e := by
+    rw [toyShares_start, toyShares_start]
+    show 1 ≤ (if 8 * (e + 1) ≤ 8 * (e + 1) - (8 * (e + 1) - 8 * e) / 4 + 1 + 2 then 1 else 0) +
+      (if 8 * (e + 1) + 7 ≤ 8 * (e + 1) - (8 * (e + 1) - 8 * e) / 4 + 1 then 1 else 0)
+    repeat' split
+    all_goals omega
+  more e s own due := by
+    obtain ⟨lo, hi⟩ := toyShares.epochOf_iff.1 own
+    rw [toyShares_start] at lo hi
+    revert due
+    show 3 * 8 ≤ 4 * (min (s - 8 * e) 8 - ((if 8 * e ≤ s + 2 then 1 else 0) + (if 8 * e + 7 ≤ s then 1 else 0) - 1) * 8) →
+      (if 8 * e ≤ s + 2 then 1 else 0) + (if 8 * e + 7 ≤ s then 1 else 0) + 1 ≤
+        (if 8 * e ≤ s + 1 + 2 then 1 else 0) + (if 8 * e + 7 ≤ s + 1 then 1 else 0)
+    repeat' split
+    all_goals (intro due; omega)
+  after e s h := by
+    rw [toyShares_start] at h
+    show min (s - 8 * e) 8 = 0
+    omega
+  slow e s := by
+    show min (s + 1 - 8 * e) 8 ≤ min (s - 8 * e) 8 + 1
+    omega
+
+/-- So it has a ticket at every batch. -/
+theorem toy_has_a_ticket (s : Nat) : toy.out (toyShares.epochOf s) s < toy.whole (toyShares.epochOf s) s * 8 :=
+  zero_gap_ticket_replenishment toy_keeps (by decide) (by decide) ⟨by decide, by decide⟩ s
+
+/-! ## 2. What an epoch left out stays sealed when the epoch is over -/
+
+/-- The committee of one epoch, its seats the numbers below `n`, and what becomes of its keys of tickets. Time is in
+batches. -/
+structure Era where
+  epoch : Nat
+  n : Nat
+  q : Nat
+  f : Nat
+  /-- How many seats open an order. -/
+  t : Nat
+  votes : Votes
+  included : Nat → TicketId → Bool
+  /-- `gave tk i`: seat `i` gave out its key of the ticket `tk`. -/
+  gave : TicketId → Nat → Bool
+  /-- `taken τ i`: by the time `τ` the adversary has the machine of seat `i`, with all that is on it. -/
+  taken : Nat → Nat → Bool
+  /-- `kept τ i tk`: at the time `τ` that machine has what makes the seat's key of `tk`: the epoch's secret, or a part
+  of the tree of keys that covers the ticket. -/
+  kept : Nat → Nat → TicketId → Bool
+
+/-- The adversary knows seat `i`'s key of `tk`: the seat gave it out, or its machine was taken while the key could
+still be made on it. -/
+def Era.Known (E : Era) (tk : TicketId) (i : Nat) : Prop :=
+  E.gave tk i = true ∨ ∃ τ, E.taken τ i = true ∧ E.kept τ i tk = true
+
+/-- What the seats do that the adversary does not have by the time `dead`. -/
+structure Retires (E : Era) (dead : Nat) : Prop where
+  /-- A machine that is taken stays taken. -/
+  stays : ∀ i τ τ', τ ≤ τ' → E.taken τ i = true → E.taken τ' i = true
+  /-- Of the seats, no more than `f` are taken by then. Later any number may be. -/
+  few : cnt E.n (E.taken dead) ≤ E.f
+  follows : Follows E.n E.q (E.taken dead) E.votes
+  /-- They give out a key of a ticket that the locked batch has, and of no other. -/
+  gives : SingleUseReleaseRule E.n E.q (E.taken dead) E.votes E.included E.gave
+  /-- **They erase.** From `dead` on, such a seat's machine has nothing that makes a key of the epoch. -/
+  erased : ∀ i tk τ, E.taken dead i = false → dead ≤ τ → E.kept τ i tk = false
+
+/-- **Erased keys stay unknown.** Of a ticket that the locked batch left out, the adversary knows the keys of the seats
+it had by the time `dead`, and of no other: `f` at most, which open nothing. It may take every machine after that. -/
+theorem erased_keys_stay_unknown {E : Era} {dead : Nat} (R : Retires E dead) (hq : E.n + E.f + 1 ≤ 2 * E.q)
+    (hf : E.f < E.q) (hft : E.f < E.t) {r v : Nat} (lock : Locked E.n E.q E.votes r v) {tk : TicketId}
+    (skipped : E.included v tk = false) (S : Nat → Bool) (hS : ∀ i, i < E.n → S i = true → E.Known tk i) :
+    cnt E.n S ≤ E.f ∧ cnt E.n S < E.t := by
+  refine excluded_single_use_ticket_stays_sealed R.follows R.gives R.few hq hf hft lock skipped S fun i hi s => ?_
+  rcases hS i hi s with g | ⟨τ, tak, kept⟩
+  · exact .inr g
+  · cases c : E.taken dead i with
+    | true => exact .inl rfl
+    | false =>
+      rcases Nat.lt_or_ge τ dead with early | late
+      · rw [R.stays i τ dead (Nat.le_of_lt early) tak] at c
+        cases c
+      · rw [R.erased i tk τ c late] at kept
+        cases kept
+
+/-- The committee that takes over. Its numbers and its members are its own; `machine j` is the seat of the old committee
+whose machine has the seat `j` of this one, where a holder goes on. -/
+structure Successor where
+  n : Nat
+  q : Nat
+  f : Nat
+  t : Nat
+  machine : Nat → Option Nat
+  /-- `taken τ j`: by the time `τ` the adversary has the machine of its seat `j`. -/
+  taken : Nat → Nat → Bool
+
+/-- The adversary knows the old seat `i`'s key of `tk` across the hand-over: as before, or by taking the machine as a
+seat of the next committee while the old key can still be made on it. -/
+def Era.KnownAcross (E : Era) (N : Successor) (tk : TicketId) (i : Nat) : Prop :=
+  E.Known tk i ∨ ∃ j τ, j < N.n ∧ N.machine j = some i ∧ N.taken τ j = true ∧ E.kept τ i tk = true
+
+/-- **An epoch that is over keeps what it left out.** The epoch `E.epoch` ends at the first number of the next
+(`sh.start`), and its members erase its secret `grace` batches later. The committee that takes over may have any
+numbers `(N.t, N.n)` and any members, and the adversary may take any number of its machines at any time; one that also
+has a seat of the old committee counts as that seat's from the time it is taken. Then of a ticket that the old epoch's
+locked batch left out, `E.f` keys at most are ever known, fewer than open it. -/
+theorem old_epoch_puncture_erasure {E : Era} {N : Successor} {sh : Shares} {grace : Nat}
+    (R : Retires E (sh.start (E.epoch + 1) + grace)) (hq : E.n + E.f + 1 ≤ 2 * E.q) (hf : E.f < E.q) (hft : E.f < E.t)
+    (same : ∀ j i τ, N.machine j = some i → N.taken τ j = true → E.taken τ i = true)
+    {r v : Nat} (lock : Locked E.n E.q E.votes r v) {tk : TicketId} (skipped : E.included v tk = false)
+    (S : Nat → Bool) (hS : ∀ i, i < E.n → S i = true → E.KnownAcross N tk i) :
+    cnt E.n S ≤ E.f ∧ cnt E.n S < E.t := by
+  refine erased_keys_stay_unknown R hq hf hft lock skipped S fun i hi s => ?_
+  rcases hS i hi s with known | ⟨j, τ, _, runs, tak, kept⟩
+  · exact known
+  · exact .inr ⟨τ, same j i τ runs tak, kept⟩
+
+/-- **A secret that is kept opens an old envelope.** Four seats, three open, epochs of ten batches. The adversary has
+one machine in each epoch, as every committee allows: seat 3 in the first, seat 0 from the second on, seat 1 from the
+third. Where nobody erases, the machines still make the first epoch's keys, and after the third epoch three of the
+four keys of every ticket of the first are known. -/
+#tooth tooth_a_kept_secret_opens_an_old_envelope :
+    let taken : Nat → Nat → Bool := fun τ i => decide (i = 3 ∨ i = 0 ∧ 10 ≤ τ ∨ i = 1 ∧ 20 ≤ τ)
+    cnt 4 (taken 9) = 1 ∧ cnt 4 (fun i => taken 19 i && !taken 9 i) = 1 ∧
+      cnt 4 (fun i => taken 29 i && !taken 19 i) = 1 ∧ 3 ≤ cnt 4 (taken 29) := by
+  decide
+
+/-! ## 3. A registration is its seat's -/
+
+/-- A member's word of its keys of a slab: the root of its keys of the slab's tickets, and its share of the key that
+orders of the flow curve are encrypted to. -/
+structure Registration where
+  epoch : Nat
+  slab : Nat
+  seat : Nat
+  root : Nat
+  flow : Nat
+  deriving DecidableEq
+
+/-- `signed k r`: there is a good signature of `r` by the key `k`. -/
+abbrev Signed := Nat → Registration → Bool
+
+/-- The registrations that the state has. -/
+abbrev Book := List Registration
+
+/-- Whether `x` is of the seat and slab of `r`. -/
+def Registration.twin (r x : Registration) : Bool := x.epoch == r.epoch && x.slab == r.slab && x.seat == r.seat
+
+variable (signed : Signed) (h : Rosters)
+
+/-- Whether a batch of the epoch `now` takes the registration `r` (Rust `book::Seats::take_slabs`): the holder of the
+seat in that epoch signed it, the epoch is this one or the next, and the state has none of that seat and slab. -/
+def takes (now : Nat) (b : Book) (r : Registration) : Bool :=
+  match (h r.epoch)[r.seat]? with
+  | some p => signed p.key r && (decide (r.epoch = now) || decide (r.epoch = now + 1)) && !b.any r.twin
+  | none => false
+
+/-- The state after it. One that is not taken is passed over. -/
+def take (now : Nat) (b : Book) (r : Registration) : Book := if takes signed h now b r then r :: b else b
+
+/-- The states that batches lead to, each with the epoch of its last batch. The rosters of an epoch and of the next do
+not move while that epoch runs (`CommitteeSeats.the_next_roster_stands`), so `h` is as the state has them. -/
+inductive Reached : Nat → Book → Prop where
+  | opened : Reached 0 []
+  | later {n m : Nat} {b : Book} : Reached n b → n ≤ m → Reached m b
+  | brought {n : Nat} {b : Book} (r : Registration) : Reached n b → Reached n (take signed h n b r)
+
+variable {signed} {h}
+
+theorem of_takes {now : Nat} {b : Book} {r : Registration} (t : takes signed h now b r = true) :
+    (∃ p, (h r.epoch)[r.seat]? = some p ∧ signed p.key r = true) ∧ r.epoch ≤ now + 1 ∧ b.any r.twin = false := by
+  unfold takes at t
+  split at t
+  · rename_i p at_
+    simp only [Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, Bool.not_eq_true'] at t
+    exact ⟨⟨p, at_, t.1.1⟩, by rcases t.1.2 with e | e <;> omega, t.2⟩
+  · cases t
+
+/-- **A registration needs its seat's key.** What nobody who has the seat signed leaves the state as it was. -/
+theorem a_registration_needs_its_seats_key {now : Nat} {b : Book} {r : Registration}
+    (unsigned : ∀ p, (h r.epoch)[r.seat]? = some p → signed p.key r = false) : take signed h now b r = b := by
+  unfold take
+  split
+  · rename_i t
+    obtain ⟨⟨p, at_, s⟩, _⟩ := of_takes t
+    rw [unsigned p at_] at s
+    cases s
+  · rfl
+
+/-- **Every registration in the state was signed by the holder of its seat in its epoch**, and is of an epoch that
+has begun or is the next. -/
+theorem registered_by_its_seat {n : Nat} {b : Book} (R : Reached signed h n b) :
+    ∀ r ∈ b, (∃ p, (h r.epoch)[r.seat]? = some p ∧ signed p.key r = true) ∧ r.epoch ≤ n + 1 := by
+  induction R with
+  | opened => exact fun _ m => absurd m List.not_mem_nil
+  | later _ le ih => exact fun r m => ⟨(ih r m).1, Nat.le_trans (ih r m).2 (by omega)⟩
+  | @brought n b x _ ih =>
+    intro r m
+    unfold take at m
+    split at m
+    · rename_i t
+      rcases List.mem_cons.1 m with rfl | m
+      · exact ⟨(of_takes t).1, (of_takes t).2.1⟩
+      · exact ih r m
+    · exact ih r m
+
+/-- **A seat has one root of a slab.** So everybody who reads the state has the same keys for a ticket. -/
+theorem one_root_a_seat {n : Nat} {b : Book} (R : Reached signed h n b) : b.Pairwise fun x y => x.twin y = false := by
+  induction R with
+  | opened => exact .nil
+  | later _ _ ih => exact ih
+  | @brought n b x _ ih =>
+    unfold take
+    split
+    · rename_i t
+      refine List.pairwise_cons.2 ⟨fun y m => ?_, ih⟩
+      have no := List.any_eq_false.1 (of_takes t).2.2 y m
+      simpa using no
+    · exact ih
+
+/-- Whether the state has the slab `slab` of `epoch` of every seat. -/
+def isWhole (b : Book) (epoch slab : Nat) : Bool :=
+  (List.range (h epoch).length).all fun i => b.any fun x => x.epoch == epoch && x.slab == slab && x.seat == i
+
+/-- **A whole slab is its members'.** Each seat's root in it was signed by the holder of that seat in the slab's
+epoch. -/
+theorem a_whole_slab_is_its_members {n : Nat} {b : Book} (R : Reached signed h n b) {epoch slab : Nat}
+    (whole : isWhole (h := h) b epoch slab = true) {i : Nat} (seat : i < (h epoch).length) :
+    ∃ r p, r ∈ b ∧ r.epoch = epoch ∧ r.slab = slab ∧ r.seat = i ∧ (h epoch)[i]? = some p ∧ signed p.key r = true := by
+  have here := List.all_eq_true.1 whole i (List.mem_range.2 seat)
+  obtain ⟨r, m, eqs⟩ := List.any_eq_true.1 here
+  simp only [Bool.and_eq_true, beq_iff_eq] at eqs
+  obtain ⟨⟨p, at_, s⟩, _⟩ := registered_by_its_seat R r m
+  rw [eqs.1.1, eqs.2] at at_
+  exact ⟨r, p, m, eqs.1.1, eqs.1.2, eqs.2, at_, s⟩
+
+/-- **A staker without a seat registers nothing.** The seats are the keys 10 to 13, and the key 99 has stake and no
+seat. It signs roots for the seats 0 and 1 of the next slab, and the state takes neither. A state that asked for no
+signature would have them, and with seat 3, which is corrupt, the keys under three of the slab's four roots would be
+the adversary's: every order under a ticket of that slab would be open to it. -/
+#tooth unauthorized_staker_registration_rejected :
+    let roster : Rosters := fun _ => [⟨10, 0⟩, ⟨11, 0⟩, ⟨12, 0⟩, ⟨13, 0⟩]
+    let staker : Signed := fun k _ => decide (k = 99)
+    let forged : Nat → Registration := fun seat => ⟨1, 1, seat, 7, 7⟩
+    take staker roster 0 [] (forged 0) = [] ∧ take staker roster 0 [forged 0] (forged 1) = [forged 0] ∧
+      3 ≤ cnt 4 (fun i => decide (i = 3) || [forged 0, forged 1].any fun r => r.seat == i) := by
+  decide
+
+#assert_std_axioms Keeps.whole_mono Keeps.out_le Keeps.begins zero_gap_ticket_replenishment a_ticket_is_left
+  toyShares_start toy_keeps toy_has_a_ticket erased_keys_stay_unknown old_epoch_puncture_erasure
+  tooth_a_kept_secret_opens_an_old_envelope of_takes a_registration_needs_its_seats_key registered_by_its_seat
+  one_root_a_seat a_whole_slab_is_its_members unauthorized_staker_registration_rejected
+
+end PanZk.Zkvm.EpochKeyReplenishment
