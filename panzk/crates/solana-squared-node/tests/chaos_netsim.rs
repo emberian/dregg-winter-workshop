@@ -288,6 +288,8 @@ enum Moment {
     Release,
     Promise,
     Header,
+    /// A certified batch, which the sequencer settles in the same step.
+    Publish,
 }
 
 struct Crash {
@@ -297,6 +299,8 @@ struct Crash {
     silent: bool,
     torn: bool,
     down: u64,
+    /// Who goes down in the same instant.
+    with: Vec<PeerId>,
 }
 
 enum Event {
@@ -524,6 +528,7 @@ impl Sim {
         Some(match e {
             NodeEffect::Broadcast { msg: WireMsg::ProposeBlind { .. }, .. } => Moment::Propose,
             NodeEffect::Broadcast { msg: WireMsg::PreconfGossip { .. }, .. } => Moment::Promise,
+            NodeEffect::Broadcast { msg: WireMsg::PublishDaStrip { .. }, .. } => Moment::Publish,
             NodeEffect::Send { msg: WireMsg::TicketReleaseReply { .. }, .. } => Moment::Release,
             NodeEffect::Send { msg: WireMsg::HeaderSignatureReply { .. }, .. } => Moment::Header,
             NodeEffect::Send { msg: WireMsg::CastVote { vote_wire_hex }, .. } => match decode_vote(&hex::decode(vote_wire_hex).unwrap()).unwrap().ballot.phase {
@@ -607,6 +612,7 @@ impl Sim {
             self.down(p, c.torn);
             self.crashed.push((p, c.at, self.now));
             self.at(self.now + c.down, Event::Up(p));
+            c.with.into_iter().for_each(|q| self.falls(q, c.torn, c.down));
         }
     }
 
@@ -1034,7 +1040,7 @@ fn crashes(c: &Arc<Cluster>, seed: u64) -> (Vec<(PeerId, Moment)>, usize, usize,
         let who = if sequencer { SEQ } else { PeerId::Committee(s.rng.below(3) as u32) };
         let (silent, tears, down) = (s.rng.percent(50), s.rng.percent(50), 100 + s.rng.below(900));
         torn += usize::from(tears);
-        s.crashes.push(Crash { who, at, silent, torn: tears, down });
+        s.crashes.push(Crash { who, at, silent, torn: tears, down, with: vec![] });
     }
     let mut paid = Vec::new();
     for round in 0..3usize {

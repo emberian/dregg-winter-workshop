@@ -7,7 +7,7 @@ use std::sync::OnceLock;
 
 use solana_squared_node::book::PublicPart;
 
-use super::scenario::{self, Came, Family, Kind, MOST, Scenario, Sealed, Step, Told, UNIT, Way, World};
+use super::scenario::{self, Came, Family, Kind, MOST, Receipts, Scenario, Sealed, Step, Told, UNIT, Way, World};
 use super::*;
 
 // --- What becomes of messages, transactions and clocks ---
@@ -101,6 +101,9 @@ struct Storm {
     doing: Vec<(usize, Doing, Asked)>,
     given: BTreeMap<usize, u64>,
     told: Told,
+    receipts: Receipts,
+    /// Since when nothing is in anybody's way, and how many batches L1 had then.
+    calm: Option<(u64, u64)>,
     /// Rivals that wait for a member to come back, and when the network was last looked at.
     rivals: Vec<u64>,
     looked: u64,
@@ -284,6 +287,12 @@ impl Storm {
         true
     }
 
+    /// Requests that the sequencer still has.
+    fn waiting(&self) -> usize {
+        let asked = self.paid.iter().flat_map(|p| &p.asked).chain(self.blind.iter().map(|b| &b.asked)).chain(self.trades.iter().map(|t| &t.1));
+        asked.filter(|a| self.waits(a)).count()
+    }
+
     /// What is not done yet of what the network owes; `None` when it is all done.
     fn owes(&self) -> Option<String> {
         let (v, Some(q)) = (self.s.vault(), self.s.sequencer()) else { return Some("the sequencer is down".into()) };
@@ -294,8 +303,7 @@ impl Storm {
         if (made, next) != (v.seq, v.seq) {
             return Some(format!("batch {next} is open and L1 waits for {}", v.seq));
         }
-        let asked = self.paid.iter().flat_map(|p| &p.asked).chain(self.blind.iter().map(|b| &b.asked)).chain(self.trades.iter().map(|t| &t.1));
-        let waiting = asked.filter(|a| self.waits(a)).count();
+        let waiting = self.waiting();
         if waiting > 0 {
             return Some(format!("{waiting} requests have no answer"));
         }
@@ -314,6 +322,31 @@ impl Storm {
     fn lease(&self) -> u64 {
         let round = 1_500;
         3 * ((20 * round).max(30_000) + (u64::from(self.s.c.manifest.max_rounds) + 4) * round)
+    }
+
+    /// How long after the calm batch `seq` is on L1 and with everybody, `had` batches after it began. Once: a job that a prover has who went down is another's after 20 rounds, 30 seconds at the least, and a
+    /// settlement that was lost is sent again after four. For each batch: a round to lock it, one until the members are asked again for their signatures, one until whoever was away asks for what it lacks. For each
+    /// hand-over: the 20 rounds that the last batch of an epoch waits for a member's keys, and four for the entry on L1.
+    fn due(&self, had: u64, seq: u64) -> u64 {
+        let (round, shares) = (1_500, self.s.c.manifest.shares());
+        let hands = shares.epoch_of(seq + 1) - shares.epoch_of(had.min(seq));
+        (20 * round).max(30_000) + 4 * round + (seq + 1).saturating_sub(had) * 3 * round + hands * 24 * round
+    }
+
+    /// Hold every receipt to its time.
+    fn receive(&mut self) {
+        for a in self.paid.iter().flat_map(|p| &p.asked).chain(self.trades.iter().map(|t| &t.1)).chain(self.blind.iter().map(|b| &b.asked)) {
+            if let Some(answer) = self.s.replies.get(&a.id) {
+                self.receipts.note(a.id, answer, self.s.now);
+            }
+        }
+        let has = |p: &PeerId| self.s.nodes[p].as_ref().and_then(|n| n.view()).map_or(0, |v| v.header.seq + 1);
+        let shows = self.s.nodes.keys().filter(|p| matches!(p, PeerId::Committee(_) | PeerId::LightClient(_)) && self.s.is_up(**p));
+        let everywhere = shows.map(has).min().unwrap_or(0).min(self.s.vault().seq);
+        let (mut told, mut receipts) = (std::mem::take(&mut self.told), std::mem::take(&mut self.receipts));
+        let had = self.calm.map_or(0, |c| c.1);
+        receipts.hold(self.s.now, self.calm.map(|c| c.0), everywhere, SLOT, |seq| self.due(had, seq), &mut told);
+        (self.told, self.receipts) = (told, receipts);
     }
 
     /// Whether the vault is stopped for good by its window.
@@ -337,16 +370,20 @@ impl Storm {
         }
     }
 
-    /// Wait until nothing is owed, and is not for some ticks: a sequencer that has just started goes on with what its log has at its first. L1 has something new at least once a lease until then.
+    /// Wait until nothing is owed, and is not for some ticks: a sequencer that has just started goes on with what its log has at its first. L1 has something new at least once a lease until then, and
+    /// no more batches come than one for each thing that is owed, and three for whoever still has a ticket to get and to use: a request that no batch can take is told so.
     fn rests(&mut self, when: &str) {
         let (mut still, mut moved, mut at) = (0, self.s.now, (0, 0));
+        let (v, made) = (self.s.vault(), self.s.status("next_seq").unwrap_or(0) + 1);
+        let most = made.max(v.seq) + v.deposits_total_count - v.inbox + (self.waiting() + 3 * self.doing.len()) as u64 + 8;
         while still < 4 {
             let (what, v) = (self.owes(), self.s.vault());
             still = if what.is_none() { still + 1 } else { 0 };
             if at != (v.seq, v.inbox) {
                 (at, moved) = ((v.seq, v.inbox), self.s.now);
             }
-            assert!(what.is_none() || self.s.now - moved <= self.lease(), "{when} nothing came to L1 for a lease, and {}{}", what.unwrap(), self.report());
+            assert!(what.is_none() || self.s.now - moved <= self.lease(), "{when} nothing came to L1 for a lease, and {what:?}{}", self.report());
+            assert!(v.seq <= most, "{when} there are {} batches, of {most} at the most, and {what:?}{}", v.seq, self.report());
             self.s.run(TICK);
             self.watch();
         }
@@ -367,6 +404,9 @@ impl Storm {
             assert!(ran.iter().all(|n| mine.iter().any(|p| p.number == *n)), "user {user} never made payments {ran:?}");
             for p in &mine {
                 let (came, did) = (self.came(&p.asked), ran.contains(&p.number));
+                // Whoever sends the same again hears that it was used.
+                let yes = p.asked.iter().filter(|a| matches!(self.s.replies.get(&a.id), Some(Ok(_)))).count();
+                assert!(yes <= 1, "payment {} of user {user} was taken {yes} times: {:?}", p.number, p.asked.iter().map(|a| self.s.replies.get(&a.id)).collect::<Vec<_>>());
                 let ok = match came {
                     Came::Ran => did || p.sealed,
                     Came::Refused => !did,
@@ -432,7 +472,7 @@ impl World for Storm {
         let mut s = Sim::with_purse(&c, of.seed, of.corrupt, Some(worth(&c, 1_000 * SOL)), purse);
         s.weather.drift = Some(of.drift.iter().copied().collect());
         Storm {
-            s, of: of.clone(), life: 0, paid: vec![], blind: vec![], trades: vec![], doing: vec![], given: BTreeMap::new(), told: Told::new(), rivals: vec![], looked: 0, moved: 0, at: (0, 0),
+            s, of: of.clone(), life: 0, paid: vec![], blind: vec![], trades: vec![], doing: vec![], given: BTreeMap::new(), told: Told::new(), receipts: Receipts::default(), calm: None, rivals: vec![], looked: 0, moved: 0, at: (0, 0),
         }
     }
 
@@ -493,9 +533,9 @@ impl World for Storm {
                 self.count("deposits");
             }
             Step::Down { who, torn, after, ms } => self.go_down(who, *torn, *after, *ms),
-            Step::Dies { who, at, silent, torn, ms } => {
-                let at = [Moment::Propose, Moment::Prevote, Moment::Precommit, Moment::Release, Moment::Promise, Moment::Header][*at as usize];
-                self.s.crashes.push(Crash { who: *who, at, silent: *silent, torn: *torn, down: *ms });
+            Step::Dies { who, at, silent, torn, ms, with } => {
+                let at = [Moment::Propose, Moment::Prevote, Moment::Precommit, Moment::Release, Moment::Promise, Moment::Header, Moment::Publish][*at as usize];
+                self.s.crashes.push(Crash { who: *who, at, silent: *silent, torn: *torn, down: *ms, with: with.clone() });
             }
             Step::Rival(n) => {
                 self.rival(*n, |_| true);
@@ -528,6 +568,7 @@ impl World for Storm {
             }
         }
         self.looked = self.s.now;
+        self.receive();
         self.moves();
         // As long as the network could go on, it does, whatever else is wrong with it.
         let fair = self.s.could_go_on() && self.s.weather.is_fair_to_l1() && self.s.faults.drop <= 10 && self.s.faults.delay <= 200;
@@ -558,6 +599,7 @@ impl World for Storm {
             self.signed();
             return self.told;
         }
+        self.calm = Some((calm, self.s.vault().seq));
         self.rests("in the calm after the storm");
         *self.told.entry("ms to rest").or_default() += self.s.now - calm;
 
