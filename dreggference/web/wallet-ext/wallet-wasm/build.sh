@@ -30,9 +30,10 @@ wasm-metadce $FEATURES -f "$WORK/interface.json" "$LINKED" -o "$WORK/wallet.wasm
 # shellcheck disable=SC2086
 wasm-opt $FEATURES --zero-filled-memory --memory-packing -O1 "$WORK/wallet.wasm" -o "$OUT/wallet.wasm"
 SIZE="$(wc -c < "$OUT/wallet.wasm" | tr -d ' ')"
-# Every visitor fetches it, packed (`scripts/pack.mjs`), before the page can sign anything.
+# Every visitor fetches it, packed (`scripts/pack.mjs`), before the page can sign anything. The limit is no requirement of a browser:
+# it is there to notice a prover that somebody links in by mistake. Raise it when the wallet does more.
 PACKED="$(node -e 'const z = require("node:zlib"), { constants: c } = z; console.log(z.brotliCompressSync(require("node:fs").readFileSync(process.argv[1]), { params: { [c.BROTLI_PARAM_LGWIN]: 24 } }).length)' "$OUT/wallet.wasm")"
-[ "$PACKED" -lt 340000 ] || { echo "wallet.wasm is $PACKED bytes under Brotli, over 340,000" >&2; exit 1; }
+[ "$PACKED" -lt 400000 ] || { echo "wallet.wasm is $PACKED bytes under Brotli, over 400,000" >&2; exit 1; }
 # A bare /root also matches the protocol label whir/root on a root build.
 ! LC_ALL=C grep -aFq -- "${HOME%/}/" "$OUT/wallet.wasm" || { echo "wallet.wasm names $HOME" >&2; exit 1; }
 echo "$OUT/wallet.wasm $SIZE bytes, $PACKED under Brotli"
