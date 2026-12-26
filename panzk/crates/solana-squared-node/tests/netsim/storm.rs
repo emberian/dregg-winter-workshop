@@ -675,11 +675,14 @@ impl Storm {
         let v = self.s.vault();
         self.s.run(30_000);
         assert_eq!((self.s.vault().seq, v.frozen), (v.seq, false), "a batch without a quorum, or a vault that is frozen before its time");
-        let has = |n: &NodeCore| n.head().filter(|h| h.ledger.commitment()[..] == v.state[..]).map(|h| h.ledger.clone());
-        let last = self.s.nodes.values().flatten().find_map(has).expect("nobody has the last settled state, and nobody can leave without it");
         self.s.l1.warp_slots(m.lease_slots + m.wind_slots + 1).unwrap();
         self.s.run(5_000);
         assert!(self.s.vault().frozen, "the watchtower does not freeze a vault whose committee is gone: {:?}", self.s.acts.iter().rev().take(5).collect::<Vec<_>>());
+        // Whoever leaves asks a node for its account, and in a frozen vault each node shows the state that L1 ended in, where it has that. The sequencer may be ahead of it.
+        let has = |n: &NodeCore| n.view().map(|w| w.state.ledger.clone()).filter(|l| l.commitment()[..] == v.state[..]);
+        // Where L1 settled no batch that state is the genesis, which the network's manifest says.
+        let begun = || m.genesis_ledger().ok().filter(|l| v.seq == 0 && l.commitment()[..] == v.state[..]);
+        let last = self.s.nodes.values().flatten().find_map(has).or_else(begun).expect("nobody has the last settled state, and nobody can leave without it");
         let (l1, vault, mut out) = (&self.s.l1, m.vault_address().unwrap(), 0);
         for i in 0..USERS {
             let (u, home) = (super::user(i), [0xC0 + i as u8; 32]);
@@ -699,16 +702,24 @@ impl Storm {
             out += has;
             *self.told.entry("accounts that left a dead network").or_default() += 1;
         }
-        for (index, user, lamports) in self.queued.iter().copied().filter(|q| q.0 >= v.inbox) {
+        // All that the queue still has, what everybody began with too, goes back to the address that its record names, and each time the vault has that much less.
+        let left = l1.observe_vault().unwrap();
+        assert_eq!(left.pending_deposits.len() as u64, left.deposits_total_count - left.inbox, "a deposit in L1's queue without its record");
+        for d in &left.pending_deposits {
             // What takes less than an account's rent goes to one that is there.
-            let home = [0xE0 + user as u8; 32];
-            l1.airdrop(&home, 1_000_000).unwrap();
-            let had = l1.balance(&home).unwrap();
-            let r = l1.execute_action(&L1Action::ReclaimDeposit { index, recipient: home });
-            assert_eq!((r.as_ref().err(), l1.balance(&home).unwrap()), (None, had + lamports), "a deposit of user {user} that no batch took does not go back");
+            l1.airdrop(&d.back_pubkey, 1_000_000).unwrap();
+            let (had, held) = (l1.balance(&d.back_pubkey).unwrap(), l1.observe_vault().unwrap().vault_lamports);
+            l1.execute_action(&L1Action::ReclaimDeposit { index: d.index, recipient: d.back_pubkey }).unwrap_or_else(|e| panic!("deposit {} that no batch took does not go back: {e}", d.index));
+            assert_eq!(l1.observe_vault().unwrap().vault_lamports, held - d.amount, "deposit {} took something else out of the vault", d.index);
+            // Only the storm's own deposits name an address that pays for nothing else.
+            if let Some(q) = self.queued.iter().find(|q| q.0 == d.index) {
+                assert_eq!((d.amount, l1.balance(&d.back_pubkey).unwrap()), (q.2, had + q.2), "a deposit of user {} that no batch took does not go back", q.1);
+            }
             *self.told.entry("deposits that went back").or_default() += 1;
         }
         assert_eq!(l1.observe_vault().unwrap().escaped, out);
+        let done = |k: &str| self.told.get(k).copied().unwrap_or(0);
+        assert!(done("accounts that left a dead network") + done("deposits that went back") >= USERS as _, "not everybody got out what they brought: {:?}", self.told);
         self.signed();
         self.told
     }
