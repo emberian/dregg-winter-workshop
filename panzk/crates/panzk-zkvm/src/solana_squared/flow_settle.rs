@@ -20,7 +20,7 @@ use zeroize::Zeroizing;
 
 use super::flow_curve::{FLOW_ESCROW_APP_TAG_DOMAIN, FlowSide};
 use super::flow_keeper::{FlowClear, GRAINS, KeeperFillCap, KeeperMint, TERMS_TAG};
-use super::shielded_note::{FLOW_KEY_SBF, Hash, bytes, words};
+use super::shielded_note::{FLOW_KEY_SBF, Hash, bytes, seal_flow_amount, words};
 use super::shielded_spend::{Proven, tier};
 use super::tape::Tape;
 use crate::checked;
@@ -62,8 +62,106 @@ fn keys() -> &'static [Key; 2] {
     })
 }
 
+fn self_key() -> &'static Key {
+    static K: OnceLock<Key> = OnceLock::new();
+    K.get_or_init(|| {
+        let c = include_bytes!("../../artifacts/private_defi/flow_self_settle.slbc");
+        let kept = include_bytes!("../../artifacts/private_defi/flow_self_settle.kept");
+        Key {
+            circuit: LoadedSlabCircuit::from_slbc_bytes(c).expect("the self-settlement circuit loads"),
+            kept: kept.as_chunks::<4>().0.iter().map(|k| u32::from_le_bytes(*k) as usize).collect(),
+        }
+    })
+}
+
 /// The commitments of an order: its escrow note, its money note and its goods note.
 pub type Settled = [Hash; 3];
+
+/// What a keeperless owner self-settlement is of (Lean `PanZk.Pool.FlowSelfSettle.selfPublics`):
+/// the venue, the two assets, and what the batch cleared at — zero order grains in public IO.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SelfTerms {
+    pub venue: Hash,
+    pub money: Hash,
+    pub goods: Hash,
+    pub clear: FlowClear,
+}
+
+impl SelfTerms {
+    /// The 29 public words of Lean `FlowSelfSettle.selfPublics`:
+    /// `venue(4) + money(4) + goods(4) + [tick, price, size, kBuy, kSell] + escrow(4) + toMoney(4) + toGoods(4)`.
+    pub fn public_words(&self, settled: &Settled) -> Option<Vec<u64>> {
+        if !self.clear.well_formed() || self.money == self.goods || settled.iter().any(|h| *h == [0; 32]) {
+            return None;
+        }
+        let c = &self.clear;
+        let mut p: Vec<u64> = [&self.venue, &self.money, &self.goods].into_iter().flat_map(words).collect();
+        p.extend([c.tick.into(), c.price, c.size, c.k_buy, c.k_sell]);
+        p.extend(settled.iter().flat_map(words));
+        Some(p)
+    }
+
+    /// Check that `settled = [escrow_cm, money_cm, goods_cm]` settles that escrow at `self.clear`
+    /// under `PanZk.Pool.FlowSelfSettle.selfKey`.
+    pub fn check(&self, settled: &Settled, binding: &[u8], profile: BinZkProfile, proof: &SlabCircuitProof) -> Result<(), String> {
+        let public = self.public_words(settled).ok_or("no self-settlement")?;
+        checked::slab(&self_key().circuit, &public, binding, profile, proof).map_err(|e| format!("the self-settlement: {e}"))
+    }
+
+    /// Prove keeperless owner self-settlement for `cap`, returning `(settled, sealed_amounts, proof)`.
+    pub fn prove(
+        &self,
+        cap: &KeeperFillCap,
+        binding: &[u8],
+        profile: BinZkProfile,
+        seed: [u8; 32],
+    ) -> Result<(Settled, [[u8; 24]; 2], SlabCircuitProof), String> {
+        let paid = cap.mint(&self.clear, &self.money, &self.goods).ok_or("an escrow that does not cover its order")?;
+        let settled: Settled = [cap.escrow(&self.money, &self.goods).commitment(), paid.money.commitment(), paid.goods.commitment()];
+        let public = self.public_words(&settled).ok_or("no self-settlement")?;
+        let w = self.witness(cap, &paid, &public).ok_or("order that these clearing terms do not settle")?;
+        let key = self_key();
+        let w = Zeroizing::new(key.kept.iter().map(|k| w[*k]).collect::<Vec<_>>());
+        let mut rng = XofRng::bound(seed, b"solana-squared/flow-self-settle/v1", &[binding], &[&w]);
+        let proof = prove_slab_circuit(&key.circuit, &public, &w, binding, profile, Destination::Offchain, &mut rng)
+            .map_err(|e| format!("the self-settlement: {e:?}"))?;
+        let amounts = [seal_flow_amount(&paid.money)?, seal_flow_amount(&paid.goods)?];
+        Ok((settled, amounts, proof))
+    }
+
+    /// The words that Lean `FlowSelfSettle.selfM` allocates: 29 public words, then private `(into, out)`, then `bodyM`.
+    fn witness(&self, cap: &KeeperFillCap, paid: &KeeperMint, public: &[u64]) -> Option<Zeroizing<Vec<u64>>> {
+        let fill = cap.fill(&self.clear)?.0;
+        let (into, out) = if cap.spec.side == FlowSide::Sell { (0, fill) } else { (fill, 0) };
+        let mut t = Tape(public.to_vec());
+        // Private `(into, out)` allocated at the end of `allocSelf`.
+        t.words([into, out]);
+        body_witness(self.venue, self.money, self.goods, &self.clear, into, out, core::slice::from_ref(cap), core::slice::from_ref(paid), 1, &mut t)?;
+        Some(Zeroizing::new(t.0))
+    }
+}
+
+/// Convenience wrapper matching `SelfTerms::prove`.
+pub fn prove_self_settle(
+    terms: &SelfTerms,
+    cap: &KeeperFillCap,
+    binding: &[u8],
+    profile: BinZkProfile,
+    seed: [u8; 32],
+) -> Result<(Settled, [[u8; 24]; 2], SlabCircuitProof), String> {
+    terms.prove(cap, binding, profile, seed)
+}
+
+/// Convenience wrapper matching `SelfTerms::check`.
+pub fn check_self_settle(
+    terms: &SelfTerms,
+    settled: &Settled,
+    binding: &[u8],
+    profile: BinZkProfile,
+    proof: &SlabCircuitProof,
+) -> Result<(), String> {
+    terms.check(settled, binding, profile, proof)
+}
 
 /// What a settlement is of (Lean `Market`, `Clear`, `Border`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -156,65 +254,82 @@ impl Terms {
 
     /// The words that Lean `settleM` allocates.
     fn witness(&self, caps: &[KeeperFillCap], paid: &[KeeperMint], size: usize, public: &[u64]) -> Option<Zeroizing<Vec<u64>>> {
-        let mask = |b: bool| if b { u64::MAX } else { 0 };
-        let salt = |s: &[u8; 24]| -> [u64; 3] { std::array::from_fn(|i| u64::from_le_bytes(s[8 * i..8 * i + 8].try_into().expect("8 bytes"))) };
-        let c = &self.clear;
-        let (venue, money, goods) = (words(&self.venue), words(&self.money), words(&self.goods));
         let mut t = Tape(public.to_vec());
-        // `constsM`.
-        t.words([0, 1, GRAINS]);
-        let none = t.words([0; 4]);
-        let (mut bought, mut sold) = (0, 0);
-        for i in 0..size {
-            let cap = caps.get(i);
-            let live = cap.is_some();
-            let sell = cap.is_some_and(|k| k.spec.side == FlowSide::Sell);
-            let (qty, limit) = cap.map_or((0, 0), |k| (k.spec.lot_qty, u64::from(k.spec.limit_tick)));
-            // `asksM`.
-            let tick = u64::from(c.tick);
-            let (far, near) = if sell { (tick, limit) } else { (limit, tick) };
-            let (inside, margin) = (live && near < far, live && near == far);
-            t.words([mask(live), mask(sell), mask(inside), mask(margin), mask(live && !inside && !margin), qty, limit, far, near, far + 1, near + 1]);
-            t.at_most(near + 1, far);
-            t.at_most(near, far);
-            t.at_most(far, near);
-            t.at_most(far + 1, near);
-            let [ration] = t.select(sell, [c.k_sell], [c.k_buy]);
-            let [some] = t.select(margin, [ration], [0]);
-            let [share] = t.select(inside, [GRAINS], [some]);
-            let fill = t.word(qty.checked_mul(share)?);
-            // `slotM`.
-            let amount = cap.map_or(0, |k| k.amount);
-            let (gives, gets) = if sell { (c.size, c.price) } else { (c.price, c.size) };
-            let (spent, got) = (fill.checked_mul(gives)?, fill.checked_mul(gets)?);
-            let left = amount.checked_sub(spent)?;
-            let collateral = cap.map_or(0, |k| k.collateral_per_lot);
-            t.words([amount, collateral, left]);
-            let owner = t.words(cap.map_or([0; 4], |k| words(&k.owner)));
-            let salt_in = t.words(cap.map_or([0; 3], |k| salt(&k.salt)));
-            let to_money = t.words(cap.map_or([0; 4], |k| words(&k.to.money_owner)));
-            let to_goods = t.words(cap.map_or([0; 4], |k| words(&k.to.goods_owner)));
-            let salt_out = t.words(cap.map_or([0; 3], |k| salt(&k.to.salt)));
-            t.words([gives, gets, spent, got]);
-            let [m] = t.select(sell, [got], [left]);
-            let [g] = t.select(sell, [left], [got]);
-            if let Some(p) = paid.get(i) && (p.money.amount, p.goods.amount) != (m, g) {
-                return None;
-            }
-            let asset = t.select(sell, goods, money);
-            let terms = t.sponge(TERMS_TAG, &[&to_money[..], &to_goods, &salt_out, &[mask(sell), limit, qty]].concat());
-            let tag = t.sponge(FLOW_ESCROW_APP_TAG_DOMAIN, &[&venue[..], &terms, &[collateral]].concat());
-            t.sponge(NOTE_TAG, &[&asset[..], &[amount], &owner, &tag, &salt_in].concat());
-            t.sponge(NOTE_TAG, &[&money[..], &[m], &to_money, &none, &salt_out].concat());
-            t.sponge(NOTE_TAG, &[&goods[..], &[g], &to_goods, &none, &salt_out].concat());
-            let [b] = t.select(sell, [0], [fill]);
-            let [o] = t.select(sell, [fill], [0]);
-            bought = t.add(bought, b)?;
-            sold = t.add(sold, o)?;
-        }
-        let all = t.add(bought, self.out)?;
-        (sold.checked_add(self.into)? == all).then_some(Zeroizing::new(t.0))
+        body_witness(self.venue, self.money, self.goods, &self.clear, self.into, self.out, caps, paid, size, &mut t)?;
+        Some(Zeroizing::new(t.0))
     }
+}
+
+/// The words that Lean `FlowKeeperSettle.bodyM` allocates for `size` slots, appended to `t`.
+#[allow(clippy::too_many_arguments)]
+fn body_witness(
+    venue_h: Hash,
+    money_h: Hash,
+    goods_h: Hash,
+    c: &FlowClear,
+    into: u64,
+    out: u64,
+    caps: &[KeeperFillCap],
+    paid: &[KeeperMint],
+    size: usize,
+    t: &mut Tape,
+) -> Option<()> {
+    let mask = |b: bool| if b { u64::MAX } else { 0 };
+    let salt = |s: &[u8; 24]| -> [u64; 3] { std::array::from_fn(|i| u64::from_le_bytes(s[8 * i..8 * i + 8].try_into().expect("8 bytes"))) };
+    let (venue, money, goods) = (words(&venue_h), words(&money_h), words(&goods_h));
+    // `constsM`.
+    t.words([0, 1, GRAINS]);
+    let none = t.words([0; 4]);
+    let (mut bought, mut sold) = (0, 0);
+    for i in 0..size {
+        let cap = caps.get(i);
+        let live = cap.is_some();
+        let sell = cap.is_some_and(|k| k.spec.side == FlowSide::Sell);
+        let (qty, limit) = cap.map_or((0, 0), |k| (k.spec.lot_qty, u64::from(k.spec.limit_tick)));
+        // `asksM`.
+        let tick = u64::from(c.tick);
+        let (far, near) = if sell { (tick, limit) } else { (limit, tick) };
+        let (inside, margin) = (live && near < far, live && near == far);
+        t.words([mask(live), mask(sell), mask(inside), mask(margin), mask(live && !inside && !margin), qty, limit, far, near, far + 1, near + 1]);
+        t.at_most(near + 1, far);
+        t.at_most(near, far);
+        t.at_most(far, near);
+        t.at_most(far + 1, near);
+        let [ration] = t.select(sell, [c.k_sell], [c.k_buy]);
+        let [some] = t.select(margin, [ration], [0]);
+        let [share] = t.select(inside, [GRAINS], [some]);
+        let fill = t.word(qty.checked_mul(share)?);
+        // `slotM`.
+        let amount = cap.map_or(0, |k| k.amount);
+        let (gives, gets) = if sell { (c.size, c.price) } else { (c.price, c.size) };
+        let (spent, got) = (fill.checked_mul(gives)?, fill.checked_mul(gets)?);
+        let left = amount.checked_sub(spent)?;
+        let collateral = cap.map_or(0, |k| k.collateral_per_lot);
+        t.words([amount, collateral, left]);
+        let owner = t.words(cap.map_or([0; 4], |k| words(&k.owner)));
+        let salt_in = t.words(cap.map_or([0; 3], |k| salt(&k.salt)));
+        let to_money = t.words(cap.map_or([0; 4], |k| words(&k.to.money_owner)));
+        let to_goods = t.words(cap.map_or([0; 4], |k| words(&k.to.goods_owner)));
+        let salt_out = t.words(cap.map_or([0; 3], |k| salt(&k.to.salt)));
+        t.words([gives, gets, spent, got]);
+        let [m] = t.select(sell, [got], [left]);
+        let [g] = t.select(sell, [left], [got]);
+        if let Some(p) = paid.get(i) && (p.money.amount, p.goods.amount) != (m, g) {
+            return None;
+        }
+        let asset = t.select(sell, goods, money);
+        let terms = t.sponge(TERMS_TAG, &[&to_money[..], &to_goods, &salt_out, &[mask(sell), limit, qty]].concat());
+        let tag = t.sponge(FLOW_ESCROW_APP_TAG_DOMAIN, &[&venue[..], &terms, &[collateral]].concat());
+        t.sponge(NOTE_TAG, &[&asset[..], &[amount], &owner, &tag, &salt_in].concat());
+        t.sponge(NOTE_TAG, &[&money[..], &[m], &to_money, &none, &salt_out].concat());
+        t.sponge(NOTE_TAG, &[&goods[..], &[g], &to_goods, &none, &salt_out].concat());
+        let [b] = t.select(sell, [0], [fill]);
+        let [o] = t.select(sell, [fill], [0]);
+        bought = t.add(bought, b)?;
+        sold = t.add(sold, o)?;
+    }
+    let all = t.add(bought, out)?;
+    (sold.checked_add(into)? == all).then_some(())
 }
 
 #[cfg(test)]
@@ -309,5 +424,45 @@ mod tests {
         (swapped[0][1], swapped[1][1]) = (orders[1][1], orders[0][1]);
         assert!(terms.check_for(&swapped, b"leg", BinZkProfile::Everyday80, &proof, true).is_err());
         assert!(Terms { clear: FlowClear { price: terms.clear.price + 1, ..terms.clear }, ..terms }.check_for(&orders, b"leg", BinZkProfile::Everyday80, &proof, true).is_err());
+    }
+
+    #[test]
+    fn the_self_settle_witness_is_one_by_the_lean_check() {
+        let (terms, caps) = batch();
+        let st = SelfTerms { venue: terms.venue, money: terms.money, goods: terms.goods, clear: terms.clear };
+        let key = self_key();
+        for c in &caps {
+            let paid = c.mint(&st.clear, &st.money, &st.goods).unwrap();
+            let settled = [c.escrow(&st.money, &st.goods).commitment(), paid.money.commitment(), paid.goods.commitment()];
+            let public = st.public_words(&settled).unwrap();
+            assert_eq!(public.len(), 29);
+            let full = st.witness(c, &paid, &public).unwrap();
+            let w: Vec<u64> = key.kept.iter().map(|k| full[*k]).collect();
+            assert!(key.circuit.lean_check(&public, &w));
+            // Tampering with the money note commitment fails the Lean check.
+            let mut bad_pub = public.clone();
+            bad_pub[21] ^= 1;
+            let mut bad_w = w.clone();
+            bad_w[21] ^= 1;
+            assert!(!key.circuit.lean_check(&bad_pub, &bad_w));
+        }
+    }
+
+    #[test]
+    fn a_self_settlement_is_proved_and_matches_keeper_payout() {
+        let (terms, caps) = batch();
+        let st = SelfTerms { venue: terms.venue, money: terms.money, goods: terms.goods, clear: terms.clear };
+        let (keeper_orders, _) = terms.prove(&caps, b"leg", BinZkProfile::Everyday80, [7; 32]).unwrap();
+        for (i, c) in caps.iter().enumerate() {
+            let (settled, _amounts, proof) = prove_self_settle(&st, c, b"self-leg", BinZkProfile::Everyday80, [10 + i as u8; 32]).unwrap();
+            assert_eq!(settled, keeper_orders[i]);
+            check_self_settle(&st, &settled, b"self-leg", BinZkProfile::Everyday80, &proof).unwrap();
+            assert!(check_self_settle(&st, &settled, b"other-leg", BinZkProfile::Everyday80, &proof).is_err());
+            let mut swapped = settled;
+            swapped.swap(1, 2);
+            assert!(check_self_settle(&st, &swapped, b"self-leg", BinZkProfile::Everyday80, &proof).is_err());
+            let wrong_clear = SelfTerms { clear: FlowClear { price: st.clear.price + 1, ..st.clear }, ..st };
+            assert!(check_self_settle(&wrong_clear, &settled, b"self-leg", BinZkProfile::Everyday80, &proof).is_err());
+        }
     }
 }

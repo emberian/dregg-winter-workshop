@@ -312,6 +312,10 @@ impl KeeperFillCap {
 
 /// An approved private job for the local prover. This frame contains opening material and must stay on the device.
 pub const FLOW_SPEND_JOB: &[u8; 8] = b"SSQFLOW1";
+/// Flow spend + `FlowOrderAdmission` proof job (includes market assets and price ladder).
+pub const FLOW_ADMIT_SPEND_JOB: &[u8; 8] = b"SSQFLOW2";
+/// Keeperless owner `FlowSelfSettle` proof job for one cleared escrow note.
+pub const FLOW_SELF_SETTLE_JOB: &[u8; 8] = b"SSQSELF1";
 
 impl KeeperFillCap {
     pub fn spend_job(&self, until: u64, enc_seed: &[u8; 32], epoch_key: &[u8], inner: &[u8]) -> Option<zeroize::Zeroizing<Vec<u8>>> {
@@ -326,6 +330,55 @@ impl KeeperFillCap {
         out.extend(u32::try_from(inner.len()).ok()?.to_le_bytes());
         out.extend(inner);
         Some(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn admit_spend_job(
+        &self,
+        money: Hash,
+        goods: Hash,
+        ladder: FlowLadder,
+        most: u64,
+        until: u64,
+        enc_seed: &[u8; 32],
+        epoch_key: &[u8],
+        inner: &[u8],
+    ) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+        let mut out = zeroize::Zeroizing::new(Vec::new());
+        out.extend(FLOW_ADMIT_SPEND_JOB);
+        out.extend(money);
+        out.extend(goods);
+        [ladder.base, ladder.step, ladder.size, most, until].iter().for_each(|w| out.extend(w.to_le_bytes()));
+        out.extend(enc_seed);
+        let cap = zeroize::Zeroizing::new(self.to_bytes());
+        out.extend_from_slice(&cap);
+        out.extend(u32::try_from(epoch_key.len()).ok()?.to_le_bytes());
+        out.extend(epoch_key);
+        out.extend(u32::try_from(inner.len()).ok()?.to_le_bytes());
+        out.extend(inner);
+        Some(out)
+    }
+
+    pub fn self_settle_job(
+        &self,
+        profile_idx: u8,
+        seed: &[u8; 32],
+        scope: &Hash,
+        money: &Hash,
+        goods: &Hash,
+        clear: &FlowClear,
+    ) -> zeroize::Zeroizing<Vec<u8>> {
+        let mut out = zeroize::Zeroizing::new(Vec::with_capacity(8 + 1 + 32 * 4 + 33 + Self::WIRE_BYTES));
+        out.extend(FLOW_SELF_SETTLE_JOB);
+        out.push(profile_idx);
+        out.extend(seed);
+        out.extend(scope);
+        out.extend(money);
+        out.extend(goods);
+        out.extend(clear.to_bytes());
+        let cap = zeroize::Zeroizing::new(self.to_bytes());
+        out.extend_from_slice(&cap);
+        out
     }
 }
 

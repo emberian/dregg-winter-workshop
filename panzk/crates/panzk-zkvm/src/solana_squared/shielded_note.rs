@@ -252,6 +252,16 @@ pub fn flow_settle_binding(scope: &Hash) -> Hash {
     hash32(b"solana-squared.flow-settle/v1", &[scope])
 }
 
+/// What a keeperless owner self-settlement proof is bound to: this account (`PanZk.Pool.FlowSelfSettle`).
+pub fn flow_self_settle_binding(scope: &Hash) -> Hash {
+    hash32(b"solana-squared.flow-self-settle/v1", &[scope])
+}
+
+/// What a flow-order ciphertext admission proof is bound to (`PanZk.Pool.FlowOrderAdmission`).
+pub fn flow_admit_binding(venue_id: &Hash, escrow_cm: &Hash, digest: &Hash, ciphertext_digest: &Hash) -> Hash {
+    hash32(b"solana-squared.flow-admit/v1", &[venue_id, escrow_cm, digest, ciphertext_digest])
+}
+
 /// Extract and authenticate the 50-byte `RoutedVerifier` commitment from a shielded account's
 /// `shown` bytes (`notes_hex`) against its certified ledger `account` root (`ObliviousSync`).
 pub fn nullifiers_commitment_of_shown(shown: &[u8], account: &Root) -> Option<Digest> {

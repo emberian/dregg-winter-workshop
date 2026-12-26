@@ -97,6 +97,7 @@ pub mod fission;
 pub mod fission_child;
 pub mod fission_clmm;
 pub mod fission_lob;
+pub mod flow_admit;
 pub mod flow_curve;
 pub mod flow_handover;
 pub mod flow_keeper;

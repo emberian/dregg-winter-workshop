@@ -129,7 +129,7 @@ def cuts : List Cut := cutsFrom 0 4 16 6400 ++ cutsFrom 400 17 3 6400 ++ cutsFro
 /-- Blocks of the digest: 2,620 words that are cut, and twenty that blind them (`220 * 12 = 2,640`). -/
 def blocks : Nat := 220
 
-def cutsM (ws : List WWord) (zero : WWord) : List Cut → SlabM (List WWord)
+def cutsM (ws : Array WWord) (zero : WWord) : List Cut → SlabM (List WWord)
   | [] => pure []
   | c :: l => do
     let x ← allocPrivWord
@@ -137,7 +137,7 @@ def cutsM (ws : List WWord) (zero : WWord) : List Cut → SlabM (List WWord)
     let r ← cutsM ws zero l
     return x :: r
 
-theorem cutsM_pub (ws : List WWord) (zero : WWord) : ∀ (l : List Cut) (st : SlabSt), ((cutsM ws zero l).run st).2.pubIoRev = st.pubIoRev
+theorem cutsM_pub (ws : Array WWord) (zero : WWord) : ∀ (l : List Cut) (st : SlabSt), ((cutsM ws zero l).run st).2.pubIoRev = st.pubIoRev
   | [], _ => rfl
   | c :: l, st => by simp [cutsM, cutsM_pub ws zero l]
 
@@ -151,7 +151,7 @@ theorem getD_vals (w : Nat → Word) (zero : WWord) (hz : zero.val w = 0#64) : �
   | x :: l, i + 1 => by simpa [vals] using getD_vals w zero hz l i
 
 theorem cutsM_sound (w : Nat → Word) (ws : List WWord) (zero : WWord) (hz : zero.val w = 0#64) : ∀ l : List Cut,
-    SlabSound w (cutsM ws zero l) (fun r => vals w r = l.map (Cut.of (vals w ws)))
+    SlabSound w (cutsM ws.toArray zero l) (fun r => vals w r = l.map (Cut.of (vals w ws)))
   | [] => SlabSound.pure w _ rfl
   | c :: l => by
     unfold cutsM
@@ -159,7 +159,7 @@ theorem cutsM_sound (w : Nat → Word) (ws : List WWord) (zero : WWord) (hz : ze
     apply (emitRow_sound w _).step; intro _ h
     apply (cutsM_sound w ws zero hz l).step; intro r hr
     apply SlabSound.pure
-    rw [SlabAndRow.Sat, BitVec.xor_eq_zero_iff, WWord.eval_lin, WWord.eval_shift, eval_const, getD_vals w zero hz] at h
+    rw [SlabAndRow.Sat, BitVec.xor_eq_zero_iff, WWord.eval_lin, WWord.eval_shift, eval_const, Array.getD_eq_getD_getElem?, List.getElem?_toArray, ← List.getD_eq_getElem?_getD, getD_vals w zero hz] at h
     show x.val w :: vals w r = _
     rw [hr, ← h]; rfl
 
@@ -169,34 +169,99 @@ def dot : List Nat → List Nat → Nat
   | a :: l, b :: m => a * b + dot l m
   | _, _ => 0
 
-def dotM : List WWord → List WWord → WWord → SlabM WWord
-  | a :: l, b :: m, t => do
+/-- One wire per product, in coefficient order. -/
+def productsM : List WWord → List WWord → SlabM (List WWord)
+  | a :: l, b :: m => do
     let p ← mulW a b
-    let t' ← addNoOverflowW t p
-    dotM l m t'
-  | _, _, t => pure t
+    let ps ← productsM l m
+    return p :: ps
+  | _, _ => pure []
 
-theorem dotM_pub : ∀ (l m : List WWord) (t : WWord) (st : SlabSt), ((dotM l m t).run st).2.pubIoRev = st.pubIoRev
-  | a :: l, b :: m, t, st => by simp [dotM, dotM_pub l m]
-  | [], _, _, _ => by simp [dotM]
-  | _ :: _, [], _, _ => by simp [dotM]
+theorem productsM_pub : ∀ (l m : List WWord) (st : SlabSt), ((productsM l m).run st).2.pubIoRev = st.pubIoRev
+  | a :: l, b :: m, st => by simp [productsM, productsM_pub l m]
+  | [], _, _ => by simp [productsM]
+  | _ :: _, [], _ => by simp [productsM]
 
-theorem dotM_sound (w : Nat → Word) : ∀ (l m : List WWord) (t : WWord),
-    SlabSound w (dotM l m t) (fun r => (r.val w).toNat = (t.val w).toNat + dot (nats (vals w l)) (nats (vals w m)))
-  | a :: l, b :: m, t => by
-    unfold dotM
+theorem productsM_sound (w : Nat → Word) : ∀ (l m : List WWord),
+    SlabSound w (productsM l m) (fun ps => ps.length ≤ m.length ∧
+      (nats (vals w ps)).sum = dot (nats (vals w l)) (nats (vals w m)))
+  | a :: l, b :: m => by
+    unfold productsM
     apply (mulW_sound w a b).step; intro p hp
-    apply (addNoOverflowW_sound w t p).step; intro t' ht
-    refine (dotM_sound w l m t').weaken fun r hr => ?_
-    rw [hr, ← ht, hp]
-    simp only [vals, nats, List.map_cons, dot]
-    omega
-  | [], m, t => by
-    simp only [dotM]
-    exact SlabSound.pure w _ (by simp [vals, nats, dot])
-  | a :: l, [], t => by
-    simp only [dotM]
-    exact SlabSound.pure w _ (by simp [vals, nats, dot])
+    apply (productsM_sound w l m).step; intro ps h
+    apply SlabSound.pure
+    refine ⟨Nat.succ_le_succ h.1, ?_⟩
+    simp only [nats, vals, List.map_cons, List.sum_cons, dot, hp]
+    exact congrArg (_ + ·) h.2
+  | [], m => by simp only [productsM]; exact SlabSound.pure w _ (by simp [nats, vals, dot])
+  | _ :: _, [] => by simp only [productsM]; exact SlabSound.pure w _ (by simp [nats, vals, dot])
+
+/-- A level of the addition tree. An unpaired last word passes through unchanged. -/
+def pairAddM : List WWord → SlabM (List WWord)
+  | a :: b :: ps => do
+    let s ← addNoOverflowW a b
+    let ss ← pairAddM ps
+    return s :: ss
+  | ps => pure ps
+
+theorem pairAddM_pub : ∀ (ps : List WWord) (st : SlabSt), ((pairAddM ps).run st).2.pubIoRev = st.pubIoRev
+  | [], _ => rfl
+  | [_], _ => rfl
+  | a :: b :: ps, st => by simp [pairAddM, pairAddM_pub ps]
+
+theorem pairAddM_sound (w : Nat → Word) : ∀ ps, SlabSound w (pairAddM ps) (fun ss =>
+    2 * ss.length ≤ ps.length + 1 ∧ (nats (vals w ss)).sum = (nats (vals w ps)).sum)
+  | [] => SlabSound.pure w _ ⟨by decide, rfl⟩
+  | [_] => SlabSound.pure w _ ⟨by simp, rfl⟩
+  | a :: b :: ps => by
+    unfold pairAddM
+    apply (addNoOverflowW_sound w a b).step; intro s hs
+    apply (pairAddM_sound w ps).step; intro ss h
+    apply SlabSound.pure
+    constructor
+    · simp only [List.length_cons]; omega
+    · simp only [nats, vals, List.map_cons, List.sum_cons, ← hs, Nat.add_assoc]
+      exact congrArg (_ + ·) (congrArg (_ + ·) h.2)
+
+def treeSumM (zero : WWord) : Nat → List WWord → SlabM WWord
+  | _, [] => pure zero
+  | _, [r] => pure r
+  | 0, _ :: _ :: _ => pure zero -- unreachable under the size bound below
+  | d + 1, a :: b :: ps => do
+    let ss ← pairAddM (a :: b :: ps)
+    treeSumM zero d ss
+
+theorem treeSumM_pub (zero : WWord) : ∀ (d : Nat) (ps : List WWord) (st : SlabSt),
+    ((treeSumM zero d ps).run st).2.pubIoRev = st.pubIoRev
+  | _, [], _ => by simp [treeSumM]
+  | _, [_], _ => by simp [treeSumM]
+  | 0, _ :: _ :: _, _ => rfl
+  | d + 1, a :: b :: ps, st => by simp [treeSumM, treeSumM_pub zero d, pairAddM_pub]
+
+theorem treeSumM_sound (w : Nat → Word) (zero : WWord) (hz : zero.val w = 0#64) :
+    ∀ d ps, ps.length ≤ 2 ^ d → SlabSound w (treeSumM zero d ps) (fun r => (r.val w).toNat = (nats (vals w ps)).sum)
+  | _, [], _ => by simp only [treeSumM]; exact SlabSound.pure w _ (by simp [hz, nats, vals])
+  | _, [r], _ => by simp only [treeSumM]; exact SlabSound.pure w _ (by simp [nats, vals])
+  | 0, _ :: _ :: _, h => by simp at h
+  | d + 1, a :: b :: ps, h => by
+    unfold treeSumM
+    apply (pairAddM_sound w _).step; intro ss hs
+    rw [Nat.pow_succ] at h
+    exact (treeSumM_sound w zero hz d ss (by omega)).weaken fun _ hr => hr.trans hs.2
+
+/-- The two coefficient vectors of each equation have 13,056 entries, hence fourteen levels suffice. -/
+def dotM (l m : List WWord) (zero : WWord) : SlabM WWord := do
+  let ps ← productsM l m
+  treeSumM zero 14 ps
+
+theorem dotM_pub (l m : List WWord) (zero : WWord) (st : SlabSt) :
+    ((dotM l m zero).run st).2.pubIoRev = st.pubIoRev := by simp [dotM, treeSumM_pub, productsM_pub]
+
+theorem dotM_sound (w : Nat → Word) (l m : List WWord) (zero : WWord) (hz : zero.val w = 0#64) (hm : m.length ≤ 2 ^ 14) :
+    SlabSound w (dotM l m zero) (fun r => (r.val w).toNat = dot (nats (vals w l)) (nats (vals w m))) := by
+  unfold dotM
+  apply (productsM_sound w l m).step; intro ps h
+  exact (treeSumM_sound w zero hz 14 ps (Nat.le_trans h.1 hm)).weaken fun _ hr => hr.trans h.2
 
 /-! ## An entry of a table -/
 
@@ -394,10 +459,9 @@ def equationM (zero : WWord) (q : Nat) (e : EqWires) (xs bs : List WWord) (qty :
 theorem equationM_sound (w : Nat → Word) (zero : WWord) (hz : zero.val w = 0#64) {q : Nat} (hq : q < 2 ^ 64) (e : EqWires) (xs bs : List WWord)
     (qty : WWord) (gs : List Bool) (hb : vals w bs = gs.map maskOf) :
     SlabSound w (equationM zero q e xs bs qty) (fun _ => (e.read w).Holds q (nats (vals w xs)) (ofBits gs) (qty.val w).toNat) := by
-  have z : (0#64).toNat = 0 := rfl
   unfold equationM
-  apply (dotM_sound w xs _ zero).step; intro sLo h₁
-  apply (dotM_sound w xs _ zero).step; intro sHi h₂
+  apply (dotM_sound w xs e.lo.words zero hz (by rw [e.lo.len_eq]; decide)).step; intro sLo h₁
+  apply (dotM_sound w xs e.hi.words zero hz (by rw [e.hi.len_eq]; decide)).step; intro sHi h₂
   apply (pickM_sound w zero bs _ gs hb).step; intro gLo h₃
   apply (pickM_sound w zero bs _ gs hb).step; intro gHi h₄
   apply (mulW_sound w gLo qty).step; intro mLo h₅
@@ -422,7 +486,6 @@ theorem equationM_sound (w : Nat → Word) (zero : WWord) (hz : zero.val w = 0#6
   apply (addNoOverflowW_sound w lHi y).step; intro c h₂₁
   apply (addNoOverflowW_sound w rHi x).step; intro d h₂₂
   refine (assertEqW_sound w c d).weaken fun _ h₂₃ => ?_
-  rw [hz, z, Nat.zero_add] at h₁ h₂
   rw [h₂₀, ← h₁₉, h₁₆, h₁₇, h₁₅] at h₁₈
   rw [h₂₃, ← h₂₂] at h₂₁
   have j := equation_of_limbs h₁₈ h₂₁
@@ -663,7 +726,8 @@ def bodyOf (cs : List Cut) (n : Nat) (p : PubWires) (eqs : List (Nat × EqWires)
   let bs ← allocBlocks n
   let d ← chainM x.none4 bs
   assertEqVec p.digest d
-  let xs ← cutsM (bs.flatMap fun b => b.words) x.zero cs
+  let wsArr := (bs.flatMap fun b => b.words).toArray
+  let xs ← cutsM wsArr x.zero cs
   equationsM x.zero xs (x.sell :: x.ticks) x.qty eqs
 
 theorem bodyOf_pub (cs : List Cut) (n : Nat) (p : PubWires) (eqs : List (Nat × EqWires)) (st : SlabSt) :
@@ -867,6 +931,8 @@ theorem admitKey_admits {key : SlabCircuit} {kept : Array Nat} (h : admitKey = s
 end PanZk.Pool.FlowOrderAdmission
 
 #assert_std_axioms
+  PanZk.Pool.FlowOrderAdmission.cutsM_sound
+  PanZk.Pool.FlowOrderAdmission.dotM_sound
   PanZk.Pool.FlowOrderAdmission.chain_inj
   PanZk.Pool.FlowOrderAdmission.equation_of_limbs
   PanZk.Pool.FlowOrderAdmission.admitCircuit_sound
