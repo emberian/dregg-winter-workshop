@@ -67,11 +67,24 @@ theorem routingDfaModel_wf : routingDfaModel.WF := by
   | q + 2, _ => omega
   | _, a + 4 => omega
 
+-- Keep the indexed list definition used by the delta-table proofs in Relations.
+-- Compiled emitters build the array once so each lookup takes constant time.
+private def padDfaRows (rows : List (List Nat)) (n : Nat) (pad : List Nat) : List (List Nat) :=
+  (List.range n).map fun i => rows[i]?.getD pad
+
+private def padDfaRowsArray (rows : List (List Nat)) (n : Nat) (pad : List Nat) : List (List Nat) :=
+  let a := rows.toArray
+  (List.range n).map fun i => a[i]?.getD pad
+
+@[csimp] private theorem padDfaRows_eq_array : padDfaRows = padDfaRowsArray := by
+  funext rows n pad
+  simp only [padDfaRows, padDfaRowsArray, List.getElem?_toArray]
+
 def compileDfaRoutingDescriptor (A : FinDfa) (logTraceRows logDeltaRows : Nat) : CanonicalDescriptor :=
   let rawRows := dfaTransitionRows A
   let targetLen := 1 <<< logDeltaRows
   let padRow := [0, 0, A.step 0 0]
-  let padded := (List.range targetLen).map fun idx => rawRows[idx]?.getD padRow
+  let padded := padDfaRows rawRows targetLen padRow
   let stVals := padded.map (fun r => r[0]?.getD 0)
   let symVals := padded.map (fun r => r[1]?.getD 0)
   let nxtVals := padded.map (fun r => r[2]?.getD 0)
