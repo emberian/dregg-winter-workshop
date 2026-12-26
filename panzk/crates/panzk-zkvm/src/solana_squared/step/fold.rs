@@ -386,6 +386,11 @@ impl FoldBook {
         &self.program
     }
 
+    /// Registry digest pinned by the one-child root book.
+    pub(super) fn root_registry(&self) -> Option<Root> {
+        self.fixed
+    }
+
     /// The public arguments of a run for the instance `inst` under `keys`.
     fn args(&self, inst: &Root, keys: &Root) -> Vec<u64> {
         if self.fixed.is_some() { inst.to_vec() } else { [*inst, *keys].concat() }

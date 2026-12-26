@@ -11,6 +11,8 @@
 //! The batches keep their roots ([`Span::batches`]). Members and light clients take each batch when it is made; the settlement goes
 //! through the same roots (`span_settles_on_l1`).
 
+pub mod recursive;
+
 use dsig_solana_wire::ledger_run::Crossing;
 use dsig_solana_wire::bridge_vault::MAX_EXITS;
 
