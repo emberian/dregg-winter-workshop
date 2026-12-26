@@ -14,6 +14,17 @@ def atRow (d : Dag) (k : Nat) : Bool :=
 
 def checks (d : Dag) (indices : List Nat) : Bool := indices.all (atRow d)
 
+/-- Keep the index across groups to avoid rebuilding the arrays for each
+query. Out-of-range rows are rejected exactly as in the list checker. -/
+def checksIndexed (d : IndexedDag) (indices : List Nat) := indices.all d.atRow
+
+def checksFast (d : Dag) := checksIndexed (indexDag d)
+
+@[csimp] theorem checks_eq_fast : checks = checksFast := by
+  funext d indices
+  have h : (indexDag d).atRow = atRow d := funext (IndexedDag.atRow_eq d)
+  simp only [checksFast, checksIndexed, checks, h]
+
 /-- Groups can overlap and can arrive in any order. Missing rows invalidate
 the coverage premise, even if every submitted group checks. -/
 theorem assemble (d : Dag) (groups : List (List Nat))
@@ -51,6 +62,28 @@ private theorem stable (d : Dag) (more : List Step) (k : Nat) (hk : k < d.steps.
 /-- Only the new rule checks are required when reusing the earlier list. -/
 def delta (d : Dag) (more : List Step) : Bool :=
   checks (extend d more) ((List.range more.length).map (d.steps.length + ·))
+
+/-- Consume the previous index and return the extended one with the result
+of just the new rows. A caller retaining only this result can reuse the
+array storage, including across many small batches. -/
+def pushBatch (d : IndexedDag) (more : List Step) : IndexedDag × Bool :=
+  let start := d.steps.size
+  let rows := more.toArray
+  let next := { d with steps := d.steps ++ rows }
+  (next, checksIndexed next ((List.range rows.size).map (start + ·)))
+
+theorem pushBatch_eq (d : Dag) (more : List Step) :
+    pushBatch (indexDag d) more = (indexDag (extend d more), delta d more) := by
+  rw [delta, checks_eq_fast]
+  simp [pushBatch, checksFast, indexDag, extend]
+
+def deltaFast (d : Dag) (more : List Step) := (pushBatch (indexDag d) more).2
+
+@[csimp] theorem delta_eq_fast : delta = deltaFast := by
+  funext d more
+  simp only [deltaFast, pushBatch_eq]
+
+#assert_std_axioms checks_eq_fast pushBatch_eq delta_eq_fast
 
 theorem append_exact (d : Dag) (more : List Step) :
     checkDag (extend d more) = (checkDag d && delta d more) := by

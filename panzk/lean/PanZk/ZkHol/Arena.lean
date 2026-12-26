@@ -1,3 +1,5 @@
+import Dsig.Tactics.StdAxioms
+import Std.Data.HashSet.Lemmas
 import PanZk.HolMeta.Deriv
 
 /-!
@@ -70,7 +72,7 @@ inductive View where
   | hnil
   | hcons (hd tl : Nat)
   | bad
-  deriving DecidableEq, Repr
+  deriving DecidableEq, Repr, Hashable
 
 def Node.view (r : Node) : View :=
   match r.tag.toNat with
@@ -174,37 +176,72 @@ def decL (h : Nat) : List Term :=
   | _ => []
 termination_by h
 
+/-- Specialize one shared row predicate at elaboration time. Unfolding the
+list specification still exposes its original match to the soundness and
+VM proofs. The kernel checks both specializations and their equality. -/
+scoped elab "specializeRow% " t:term : term => do
+  let e ← Lean.Elab.Term.elabTerm t none
+  Lean.Meta.unfoldDefinition (← Lean.instantiateMVars e)
+
+def arrayView (ar : Array Node) (h : Nat) : View :=
+  match ar[h]? with
+  | some r => r.view
+  | none => .bad
+
+def arrayRng (ar : Array Node) (h : Nat) : Nat :=
+  match ar[h]? with
+  | some r => r.rng.toNat
+  | none => 0
+
+def arrayTy (ar : Array Node) (h : Nat) := (arrayView ar h).ty
+
+theorem arrayView_eq (xs : List Node) : arrayView xs.toArray = viewAt xs := by
+  funext h
+  simp [arrayView, viewAt]
+
+theorem arrayRng_eq (xs : List Node) : arrayRng xs.toArray = rngAt xs := by
+  funext h
+  simp [arrayRng, rngAt]
+
+theorem arrayTy_eq (xs : List Node) : arrayTy xs.toArray = tyAt xs := by
+  funext h
+  simp [arrayTy, tyAt, arrayView_eq]
+
+private def rowWith (view : Nat → View) (rng tyOf : Nat → Nat) (names strs : Nat)
+    (h : Nat) : Bool :=
+  match view h with
+  | .tyvar s => decide (s < strs)
+  | .tyop0 n => decide (n < names)
+  | .tyop1 n x => decide (n < names) && decide (x < h) && (view x).isTy
+  | .tyop2 n x y =>
+    decide (n < names) && decide (x < h) && decide (y < h) &&
+      (view x).isTy && (view y).isTy
+  | .const n ty =>
+    decide (n < names) && decide (ty < h) && (view ty).isTy && rng h == 0
+  | .fvar n ty =>
+    decide (n < names) && decide (ty < h) && (view ty).isTy && rng h == 0
+  | .bvar i ty => decide (ty < h) && (view ty).isTy && rng h == i + 1
+  | .app f x ty =>
+    decide (f < h) && decide (x < h) && decide (ty < h) && (view f).isTm &&
+      (view x).isTm && (view ty).isTy &&
+      view (tyOf f) == .tyop2 NAME_ARROW (tyOf x) ty &&
+      rng h == max (rng f) (rng x)
+  | .abs bty body ty =>
+    decide (bty < h) && decide (body < h) && decide (ty < h) && (view bty).isTy &&
+      (view body).isTm && (view ty).isTy &&
+      view ty == .tyop2 NAME_ARROW bty (tyOf body) &&
+      rng h == rng body - 1
+  | .hnil => true
+  | .hcons hd tl =>
+    decide (hd < h) && decide (tl < h) && (view hd).isTm && (view tl).isList &&
+      view (tyOf hd) == .tyop0 NAME_BOOL && rng hd == 0
+  | .bad => false
+
 /-- Local well-formedness of row `h`: children are older, kinds match, an application's
 function has an arrow type from the argument's type, an abstraction's type is the arrow from its
 binder type, a hypothesis is a closed boolean term, and `rng` is recomputed from the children. -/
 def rowOk (h : Nat) : Bool :=
-  match viewAt ar h with
-  | .tyvar s => decide (s < tb.strs.length)
-  | .tyop0 n => decide (n < tb.names.length)
-  | .tyop1 n x => decide (n < tb.names.length) && decide (x < h) && (viewAt ar x).isTy
-  | .tyop2 n x y =>
-    decide (n < tb.names.length) && decide (x < h) && decide (y < h) &&
-      (viewAt ar x).isTy && (viewAt ar y).isTy
-  | .const n ty =>
-    decide (n < tb.names.length) && decide (ty < h) && (viewAt ar ty).isTy && rngAt ar h == 0
-  | .fvar n ty =>
-    decide (n < tb.names.length) && decide (ty < h) && (viewAt ar ty).isTy && rngAt ar h == 0
-  | .bvar i ty => decide (ty < h) && (viewAt ar ty).isTy && rngAt ar h == i + 1
-  | .app f x ty =>
-    decide (f < h) && decide (x < h) && decide (ty < h) && (viewAt ar f).isTm &&
-      (viewAt ar x).isTm && (viewAt ar ty).isTy &&
-      viewAt ar (tyAt ar f) == .tyop2 NAME_ARROW (tyAt ar x) ty &&
-      rngAt ar h == max (rngAt ar f) (rngAt ar x)
-  | .abs bty body ty =>
-    decide (bty < h) && decide (body < h) && decide (ty < h) && (viewAt ar bty).isTy &&
-      (viewAt ar body).isTm && (viewAt ar ty).isTy &&
-      viewAt ar ty == .tyop2 NAME_ARROW bty (tyAt ar body) &&
-      rngAt ar h == rngAt ar body - 1
-  | .hnil => true
-  | .hcons hd tl =>
-    decide (hd < h) && decide (tl < h) && (viewAt ar hd).isTm && (viewAt ar tl).isList &&
-      viewAt ar (tyAt ar hd) == .tyop0 NAME_BOOL && rngAt ar hd == 0
-  | .bad => false
+  specializeRow% rowWith (viewAt ar) (rngAt ar) (tyAt ar) tb.names.length tb.strs.length h
 
 /-- Every row is locally well formed. -/
 def arenaOk : Bool := (List.range ar.length).all (rowOk ar tb)
@@ -216,6 +253,44 @@ def tablesOk : Bool :=
   decide (tb.names[NAME_EQ]? = some eqName) && decide (tb.names[NAME_ARROW]? = some arrowName) &&
     decide (tb.names[NAME_BOOL]? = some boolName) && decide tb.names.Nodup && decide tb.strs.Nodup &&
     decide (ar.map Node.view).Nodup
+
+/-- Build the view and count public names and strings once per batch. -/
+def arenaOkFast : Bool :=
+  let rows := ar.toArray
+  (List.range rows.size).all
+    (rowWith (arrayView rows) (arrayRng rows) (arrayTy rows) tb.names.length tb.strs.length)
+
+@[csimp] theorem arenaOk_eq_fast : arenaOk = arenaOkFast := by
+  funext ar tb
+  simp only [arenaOkFast, List.size_toArray, arrayView_eq, arrayRng_eq, arrayTy_eq]
+  rfl
+
+/-- Right fold with a set for the suffix, including on rejected inputs. -/
+private def distinctRows {α : Type} [BEq α] [Hashable α] (xs : List α) : Std.HashSet α × Bool :=
+  xs.foldr (fun x s => (s.1.insert x, !s.1.contains x && s.2)) (∅, true)
+
+private theorem distinctRows_eq {α : Type} [BEq α] [Hashable α] [LawfulBEq α] (xs : List α) :
+    (∀ x, (distinctRows xs).1.contains x = true ↔ x ∈ xs) ∧
+    ((distinctRows xs).2 = true ↔ xs.Nodup) := by
+  induction xs with
+  | nil => simp [distinctRows]
+  | cons x xs ih =>
+    rw [distinctRows, List.foldr_cons, ← distinctRows.eq_def xs]
+    simp only [Std.HashSet.contains_insert, Bool.or_eq_true, beq_iff_eq, ih.1, List.mem_cons,
+      Bool.and_eq_true, Bool.not_eq_true', ← Bool.not_eq_true, ih.2, List.nodup_cons]
+    simp [eq_comm]
+
+def tablesOkFast : Bool :=
+  decide (tb.names[NAME_EQ]? = some eqName) && decide (tb.names[NAME_ARROW]? = some arrowName) &&
+    decide (tb.names[NAME_BOOL]? = some boolName) && (distinctRows tb.names).2 &&
+    (distinctRows tb.strs).2 && (distinctRows (ar.map Node.view)).2
+
+@[csimp] theorem tablesOk_eq_fast : tablesOk = tablesOkFast := by
+  funext ar tb
+  rw [Bool.eq_iff_iff]
+  simp [tablesOk, tablesOkFast, (distinctRows_eq _).2]
+
+#assert_std_axioms arrayView_eq arrayRng_eq arrayTy_eq arenaOk_eq_fast tablesOk_eq_fast
 
 end
 
