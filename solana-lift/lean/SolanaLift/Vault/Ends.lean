@@ -363,31 +363,33 @@ theorem reclaim_acts {S : Runtime} (T : Tidy' S) {g0 g g' : GuestMem} {c D l n d
 
 /-- **A `WIND_OUT` that the deployed program takes is the model's freeze**, and the vault's account in the memory that the machine ends with is the frozen port. -/
 theorem vault_freezes {S : Runtime} (T : Tidy' S) {out : Assembled} (b : build = .ok out) {h : SyscallHandler} (hS : Answers h S) {vm v : VmState} (E : Entry vm) (F : Flat vm.mem) {k : Nat}
-    (e : Accepts out.prog h k vm v) : ∃ m c A L D l, Began vm.mem m c A L D l ∧ ((at_ tagAt).val m = some (.ofNat opFreeze) → ∀ {P : Port} {rent : Nat}, Held P rent m (A 0) →
+    (e : Accepts out.prog h k vm v) : ∃ m c A L D l, Began vm.mem m c A L D l ∧ InputOpcode S vm.mem m D l ∧
+      (vm.mem.load .b1 (.ofNat D) = some (.ofNat opFreeze) → ∀ {P : Port} {rent : Nat}, Held P rent m (A 0) →
       ∃ now, Clock S now ∧ Acts H Q N vault now P [] ⟨{ P.v with frozen := true }, P.sent, P.window, P.gap⟩ ∧ Held ⟨{ P.v with frozen := true }, P.sent, P.window, P.gap⟩ rent v.mem (A 0)) := by
-  obtain ⟨m, c, A, L, D, l, B, r⟩ := vault_ran b hS E F e
-  refine ⟨m, c, A, L, D, l, B, fun t P rent hV => ?_⟩
+  obtain ⟨m, c, A, L, D, l, B, opIn, r⟩ := vault_ran b hS E F e
+  refine ⟨m, c, A, L, D, l, B, opIn, fun t P rent hV => ?_⟩
   obtain ⟨n, m', r, fin⟩ := r _ freeze (by simp only [handlers, List.mem_cons, true_or, or_true]) t
   obtain ⟨-, now, clk, acts, held, -, kept⟩ := freeze_acts (H := H) (Q := Q) (N := N) (vault := vault) T B r hV
-  rw [at_val] at t
+  rw [← opIn.tag, at_val] at t
   rw [fin (by rw [at_val]; exact kept _ t)]
   exact ⟨now, clk, acts, held⟩
 
 /-- **A `RECLAIM` that the deployed program takes is the model's**, with the vault's account and the lamports that arrived in the memory that the machine ends with. The premises on the accounts are
 those of `reclaim_acts`. -/
 theorem vault_reclaims {S : Runtime} (T : Tidy' S) {out : Assembled} (b : build = .ok out) {h : SyscallHandler} (hS : Answers h S) {vm v : VmState} (E : Entry vm) (F : Flat vm.mem) {k : Nat}
-    (e : Accepts out.prog h k vm v) : ∃ m c A L D l, Began vm.mem m c A L D l ∧ ((at_ tagAt).val m = some (.ofNat opReclaim) → ∀ {who : Nat → Nat}, who = id ∨ who = payerToo → Same 4 A who →
+    (e : Accepts out.prog h k vm v) : ∃ m c A L D l, Began vm.mem m c A L D l ∧ InputOpcode S vm.mem m D l ∧
+      (vm.mem.load .b1 (.ofNat D) = some (.ofNat opReclaim) → ∀ {who : Nat → Nat}, who = id ∨ who = payerToo → Same 4 A who →
       ∀ {P : Port} {rent now : Nat}, Held P rent m (A 0) → Kept' P.v →
       ((∀ j, j < 4 → ∀ x, wd m (A 1 + (aOwner + 8 * j)) = some x → ∀ y, wd m (D + l + 8 * j) = some y → x = y) → ∀ i, dw m (A 1) dIndex = some i → IsEntry P m (A 1) i.toNat) →
       (∃ i, dw m (A 1) dIndex = some i) → (∃ x : Nat → UInt64, ∀ j, j < 4 → wd m (A 2 + (aKey + 8 * j)) = some (x j)) → (∃ y, wd m (A 2 + aLamports) = some y) →
       ∃ i to n, Acts H Q N vault now P [(to, n)] ⟨{ P.v with reclaimed := i :: P.v.reclaimed, lamports := P.v.lamports - n }, P.sent, P.window, P.gap⟩ ∧
         Held ⟨{ P.v with reclaimed := i :: P.v.reclaimed, lamports := P.v.lamports - n }, P.sent, P.window, P.gap⟩ rent v.mem (A 0) ∧
         ∃ y y', wd m (A 2 + aLamports) = some y ∧ wd v.mem (A 2 + aLamports) = some y' ∧ y.toNat + n ≤ y'.toNat) := by
-  obtain ⟨m, c, A, L, D, l, B, r⟩ := vault_ran b hS E F e
-  refine ⟨m, c, A, L, D, l, B, fun t who hw q P rent now hV k hrec there key pay => ?_⟩
+  obtain ⟨m, c, A, L, D, l, B, opIn, r⟩ := vault_ran b hS E F e
+  refine ⟨m, c, A, L, D, l, B, opIn, fun t who hw q P rent now hV k hrec there key pay => ?_⟩
   obtain ⟨n, m', r, fin⟩ := r _ reclaim (by simp only [handlers, List.mem_cons, true_or, or_true]) t
   obtain ⟨-, i, to, n, acts, held, -, y, y', h1, h2, h3, kept⟩ := reclaim_acts (H := H) (Q := Q) (N := N) (vault := vault) (now := now) T B r hw q hV k hrec there key pay
-  rw [at_val] at t
+  rw [← opIn.tag, at_val] at t
   rw [fin (by rw [at_val]; exact kept _ t)]
   exact ⟨i, to, n, acts, held, y, y', h1, h2, h3⟩
 

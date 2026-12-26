@@ -567,22 +567,12 @@ theorem has_statements : Has statements := ⟨rfl, rfl, rfl⟩
 
 /-- **A success of the emitted file that is a `CERTIFY` with a statement had a certificate**, whoever sent it with whatever accounts. -/
 theorem vault_certifies (T : Tidy' S) {out : Assembled} (b : build = .ok out) {h : SyscallHandler} (hS : Answers h S) {vm v : VmState} (E : Entry vm) (F : Flat vm.mem) {k : Nat} (e : Accepts out.prog h k vm v) :
-    ∃ g c A L D l, Began vm.mem g c A L D l ∧ ((at_ tagAt).val g = some (.ofNat opCertify) → l ≠ 1 → l = 2 + finalLen ∧ ∃ i w N e, Certificate S g c A D l i w N e) := by
-  obtain ⟨n, m, c, A, L, D, l, B, x, hx, t, m', r, -⟩ := vault_began b hS E F e
-  refine ⟨m, c, A, L, D, l, B, fun is data => ?_⟩
-  cases n with
-  | zero => cases r
-  | succ n =>
-    obtain rfl : x = (opCertify, certify) := by
-      have small : ∀ y ∈ handlers, y.1 < 256 := fun y hy => of_decide_eq_true (List.all_eq_true.mp (by decide : handlers.all (fun y => decide (y.1 < 256)) = true) y hy)
-      have e1 : x.1 = opCertify := by
-        have := congrArg UInt64.toNat (Option.some.inj (t.symm.trans is))
-        rwa [lit_toNat (by have := small x hx; omega), lit_toNat (by decide)] at this
-      have one : handlers.all (fun y => y.1 != opCertify || decide (y.2 = certify)) = true := by decide +kernel
-      have := List.all_eq_true.mp one x hx
-      simp only [e1, bne_self_eq_false, Bool.false_or, decide_eq_true_eq] at this
-      exact Prod.ext e1 this
-    exact certify_ok T.tidy has_statements B data r
+    ∃ g c A L D l, Began vm.mem g c A L D l ∧ InputOpcode S vm.mem g D l ∧
+      (vm.mem.load .b1 (.ofNat D) = some (.ofNat opCertify) → l ≠ 1 → l = 2 + finalLen ∧ ∃ i w N e, Certificate S g c A D l i w N e) := by
+  obtain ⟨g, c, A, L, D, l, B, opIn, ran⟩ := vault_ran b hS E F e
+  refine ⟨g, c, A, L, D, l, B, opIn, fun is data => ?_⟩
+  obtain ⟨n, m, r, -⟩ := ran opCertify certify (by simp only [handlers, List.mem_cons, true_or, or_true]) is
+  exact certify_ok T.tidy has_statements B data r
 
 #assert_std_axioms left_ok epochs_keeps signatures_ok certify_ok vault_certifies
 end

@@ -1491,7 +1491,8 @@ theorem escape_acts {M : Type} {Q : Asked} {N : Native M} {vault : Dg} {S : Runt
 /-- **An `ESCAPE` that the deployed program takes is the model's**, in the memory that the machine ends with. The premises on the accounts are those of `escape_acts`. -/
 theorem vault_escapes {M : Type} {Q : Asked} {N : Native M} {vault : Dg} {S : Runtime} (T : Tidy' S) (Y : SystemDoes S) {out : Assembled} (b : build = .ok out) {h : SyscallHandler} (hS : Answers h S) {vm v : VmState}
     (E : Entry vm) (F : Flat vm.mem) {k : Nat} (e : Accepts out.prog h k vm v) :
-    ∃ g c A L D l, Began vm.mem g c A L D l ∧ ((at_ tagAt).val g = some (.ofNat opEscape) → ∀ {who : Nat → Nat}, who = id ∨ who = selfToo → Same 5 A who →
+    ∃ g c A L D l, Began vm.mem g c A L D l ∧ InputOpcode S vm.mem g D l ∧
+      (vm.mem.load .b1 (.ofNat D) = some (.ofNat opEscape) → ∀ {who : Nat → Nat}, who = id ∨ who = selfToo → Same 5 A who →
       ∀ {P : Port} {rent now : Nat}, Held P rent g (A 1) → Kept' P.v → ∀ {i : Nat}, i = slotOf (dgAt4 g (.ofNat (D + 98))) → (∀ b ∈ openBlocks g (D + 2) i P.v.inbox, Q b.1 b.2) →
       (Derived S (dgOf g (.ofNat (D + l))) [tagB "SSQESCAP", dgB (dgOf g (.ofNat (A 1 + aKey))), leB 4 (.ofNat (i / 2048))] (dgOf g (.ofNat (A 2 + aKey))) →
         ((∀ j, j < 4 → ∀ x, wd g (A 2 + (aOwner + 8 * j)) = some x → ∀ y, wd g (D + l + 8 * j) = some y → x = y) → Places Q P g (A 2) (i / 2048)) ∧
@@ -1500,11 +1501,11 @@ theorem vault_escapes {M : Type} {Q : Asked} {N : Native M} {vault : Dg} {S : Ru
         Places Q (leftPort P i n) v.mem (A 2) (i / 2048) ∧
         ∃ y y' z z' : UInt64, wd g (A 3 + aLamports) = some y ∧ wd v.mem (A 3 + aLamports) = some y' ∧ wd g (A 2 + aLamports) = some z ∧ wd v.mem (A 2 + aLamports) = some z' ∧ z.toNat ≤ z'.toNat ∧
           y'.toNat + (if A 3 = A 0 then z'.toNat - z.toNat else 0) = y.toNat + n) := by
-  obtain ⟨g, c, A, L, D, l, B, r⟩ := vault_ran b hS E F e
-  refine ⟨g, c, A, L, D, l, B, fun t who hw q P rent now hV kp i hi hQ hrec nb => ?_⟩
+  obtain ⟨g, c, A, L, D, l, B, opIn, r⟩ := vault_ran b hS E F e
+  refine ⟨g, c, A, L, D, l, B, opIn, fun t who hw q P rent now hV kp i hi hQ hrec nb => ?_⟩
   obtain ⟨n, g', r, fin⟩ := r _ escape (by simp only [handlers, List.mem_cons, true_or, or_true]) t
   obtain ⟨c5, m, ⟨-, fresh, -⟩, acts, held, places, tag, rest⟩ := escape_acts (Q := Q) (N := N) (vault := vault) (now := now) T Y B r hw q hV kp hi hQ hrec nb
-  rw [at_val] at t
+  rw [← opIn.tag, at_val] at t
   rw [fin (by rw [at_val]; exact tag _ t)]
   exact ⟨c5, m, fresh, acts, held, places, rest⟩
 

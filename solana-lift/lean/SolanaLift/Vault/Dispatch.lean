@@ -2,6 +2,7 @@
 import SolanaLift.Vault.CrossingSound
 import SolanaLift.Vault.Walk
 import SolanaLift.Vault.Emitted
+import Dsig.Tooth
 
 /-!
 # From the deployed file to a handler
@@ -248,22 +249,77 @@ structure Began (g0 g : GuestMem) (c : Nat) (A L : Nat → Nat) (D l : Nat) : Pr
   walked : Walked g c A L D l
   kept : Keeps own_ g0 g
 
+/-- The data pointer and length are those of the actual account walk. Its first byte,
+read from the original input, selects a handler and is the word at dispatch. -/
+structure InputOpcode (S : Runtime) (g0 m : GuestMem) (D l : Nat) : Prop where
+  walk : ∃ n m0, accounts.eval S statements (n + 1) 0 g0 = .ok m0 ∧
+    wd m0 dataAt = some (.ofNat D) ∧ wd m0 lenAt = some (.ofNat l) ∧
+    (w1 ixd).val m0 = g0.load .b1 (.ofNat D) ∧ Keeps [(tagAt, 8)] m0 m
+  nonempty : 0 < l
+  tag : (at_ tagAt).val m = g0.load .b1 (.ofNat D)
+  listed : ∃ x ∈ handlers, g0.load .b1 (.ofNat D) = some (.ofNat x.1)
+
+/-- A FILL input cannot be paired with a heap that selects EXPIRE. -/
+#tooth tooth_fill_as_expire : ∀ {g0 m : GuestMem} {D l : Nat},
+    g0.load .b1 (.ofNat D) = some (.ofNat OrderFill.opFill) →
+    (at_ tagAt).val m = some (.ofNat OrderFill.opExpire) → ¬ InputOpcode S g0 m D l := by
+  intro g0 m D l fill expire op
+  exact absurd (expire.symm.trans (op.tag.trans fill)) (by decide)
+
+/-- The length check after the account walk rules out reading the first byte of
+the program address as an opcode for an empty instruction. -/
+theorem main_has_data {n c D l : Nat} {A L : Nat → Nat} {g g' m : GuestMem}
+    (h : main.eval S statements (n + 1) 0 g = .ok g')
+    (walk : accounts.eval S statements (n + 1) 0 g = .ok m) (w : Walked m c A L D l) : 0 < l := by
+  obtain ⟨m0, h0, rest⟩ := Res.bind_ok (show (accounts.eval S statements (n + 1) 0 g).bind
+    (fun u => (Stm.all _).eval S statements (n + 1) 0 u) = .ok g' from h)
+  rw [walk] at h0
+  cases h0
+  obtain ⟨_, test, -⟩ := Res.bind_ok (show ((must 7 (Kit.ne ixl 0)).eval S statements (n + 1) 0 m).bind
+    (fun u => (Stm.all _).eval S statements (n + 1) 0 u) = .ok g' from rest)
+  obtain ⟨x, y, hx, hy, ne⟩ := ne_held (must_held test)
+  rw [ixl, at_val, w.long] at hx
+  cases hx
+  cases hy
+  exact Nat.pos_of_ne_zero fun e => ne (by rw [e])
+
 /-- A success of the deployed program is a handler's, from the accounts that the runtime gave it. Nothing is asked of its input. -/
 theorem vault_began {out : Assembled} (b : build = .ok out) {h : SyscallHandler} (hS : Answers h S) {vm v : VmState} (V : Entry vm) (F : Flat vm.mem) {k : Nat}
-    (e : Accepts out.prog h k vm v) : ∃ n m c A L D l, Began vm.mem m c A L D l ∧ ∃ x ∈ handlers, (at_ tagAt).val m = some (.ofNat x.1) ∧ ∃ m', x.2.eval S statements n 1 m = .ok m' ∧ ((at_ tagAt).val m' = some (.ofNat x.1) → v.mem = m') := by
-  obtain ⟨n, m0, m1, tag, F1, h0, -, K1, t, x, hx, rfl, r⟩ := vault_runs b hS V F e
+    (e : Accepts out.prog h k vm v) : ∃ n m c A L D l, Began vm.mem m c A L D l ∧ InputOpcode S vm.mem m D l ∧
+      ∃ x ∈ handlers, vm.mem.load .b1 (.ofNat D) = some (.ofNat x.1) ∧ ∃ m', x.2.eval S statements n 1 m = .ok m' ∧ ((at_ tagAt).val m' = some (.ofNat x.1) → v.mem = m') := by
+  have run := vault_accepted b hS V e
+  obtain ⟨n, rfl⟩ : ∃ n, k = n + 1 := by cases k with
+    | zero => cases run
+    | succ n => exact ⟨n, rfl⟩
+  obtain ⟨m0, m1, tag, F1, h0, read, K1, t, x, hx, rfl, r⟩ := main_runs F run
   obtain ⟨c, A, L, D, l, K0, w⟩ := walked F h0
   have t0 : tagAt = heap + 1176 := rfl
-  refine ⟨n, m1, c, A, L, D, l, ⟨F1, w.keeps K0.flat K1 ?_, K0.trans (K1.widen ?_)⟩, x, hx, t, r⟩
+  have byte : (w1 ixd).val m0 = vm.mem.load .b1 (.ofNat D) := by
+    rw [w1, ixd, ld_at w.data, off_zero, UInt64.add_zero]
+    have := w.high
+    have := w.low
+    exact K0.load F (by
+      rw [lit_toNat (by omega)]
+      intro y hy
+      cases List.mem_singleton.1 hy
+      right
+      simp only [heap, input] at *
+      omega)
+  have first := byte.symm.trans read
+  have opIn : InputOpcode S vm.mem m1 D l :=
+    ⟨⟨n, m0, h0, w.data, w.long, byte, K1⟩, main_has_data run h0 w, t.trans first.symm, x, hx, first⟩
+  refine ⟨n, m1, c, A, L, D, l, ⟨F1, w.keeps K0.flat K1 ?_, K0.trans (K1.widen ?_)⟩, opIn, x, hx, first, r⟩
   · intro x hx; cases List.mem_singleton.1 hx; simp only [t0, heap, input]; omega
   · intro x hx; cases List.mem_singleton.1 hx; exact ⟨_, List.mem_singleton_self _, by simp only [t0]; omega⟩
 
-/-- The handler of `op` went through, when that is the instruction; and the memory it leaves is the one that the program ends with, if it left the word that says which instruction it is. -/
+/-- The handler selected by the original input byte went through, and its memory is
+the final memory whenever it leaves the opcode word unchanged. -/
 theorem vault_ran {out : Assembled} (b : build = .ok out) {h : SyscallHandler} (hS : Answers h S) {vm v : VmState} (V : Entry vm) (F : Flat vm.mem) {k : Nat}
-    (e : Accepts out.prog h k vm v) : ∃ m c A L D l, Began vm.mem m c A L D l ∧ ∀ op s, (op, s) ∈ handlers → (at_ tagAt).val m = some (.ofNat op) →
+    (e : Accepts out.prog h k vm v) : ∃ m c A L D l, Began vm.mem m c A L D l ∧ InputOpcode S vm.mem m D l ∧
+      ∀ op s, (op, s) ∈ handlers → vm.mem.load .b1 (.ofNat D) = some (.ofNat op) →
       ∃ n m', s.eval S statements (n + 1) 1 m = .ok m' ∧ ((at_ tagAt).val m' = some (.ofNat op) → v.mem = m') := by
-  obtain ⟨n, m, c, A, L, D, l, B, x, hx, t, m', r, fin⟩ := vault_began b hS V F e
-  refine ⟨m, c, A, L, D, l, B, fun op s hs t' => ?_⟩
+  obtain ⟨n, m, c, A, L, D, l, B, opIn, x, hx, t, m', r, fin⟩ := vault_began b hS V F e
+  refine ⟨m, c, A, L, D, l, B, opIn, fun op s hs t' => ?_⟩
   have : x = (op, s) := handler_is hx hs (Option.some.inj (t.symm.trans t'))
   subst this
   cases n with
@@ -286,10 +342,10 @@ theorem counted {fs : List Stm} {n d : Nat} (T : Tidy S) {s : Stm} (q : s.quiet 
 /-- **The deployed program fills only orders of its own vault, by the deposit they name, in time.** The instruction's data is at `D`, the vault the second account, and the program's address after the
 data. -/
 theorem vault_fills {K : List UInt8 → Nat → UInt64} (T : Tidy S) (H : Hashes S K) {out : Assembled} (b : build = .ok out) {h : SyscallHandler} (hS : Answers h S) {vm v : VmState}
-    (V : Entry vm) (F : Flat vm.mem) {k : Nat} (e : Accepts out.prog h k vm v) : ∃ m c A L D l, Began vm.mem m c A L D l ∧
-      ((at_ tagAt).val m = some (.ofNat OrderFill.opFill) → c = 5 ∧ OrderFill.Filled S K m (.ofNat D) (.ofNat (A 1)) (.ofNat (D + l))) := by
-  obtain ⟨m, c, A, L, D, l, B, r⟩ := vault_ran b hS V F e
-  refine ⟨m, c, A, L, D, l, B, fun t => ?_⟩
+    (V : Entry vm) (F : Flat vm.mem) {k : Nat} (e : Accepts out.prog h k vm v) : ∃ m c A L D l, Began vm.mem m c A L D l ∧ InputOpcode S vm.mem m D l ∧
+      (vm.mem.load .b1 (.ofNat D) = some (.ofNat OrderFill.opFill) → c = 5 ∧ OrderFill.Filled S K m (.ofNat D) (.ofNat (A 1)) (.ofNat (D + l))) := by
+  obtain ⟨m, c, A, L, D, l, B, opIn, r⟩ := vault_ran b hS V F e
+  refine ⟨m, c, A, L, D, l, B, opIn, fun t => ?_⟩
   obtain ⟨n, m', r, -⟩ := r _ OrderFill.fill (by simp only [handlers, List.mem_cons, true_or, or_true]) t
   obtain ⟨u, h1, -⟩ := Res.bind_ok (show (OrderFill.fillChecks.eval S statements (n + 1) 1 m).bind (fun g => (OrderFill.record ++ OrderFill.deposit).eval S statements (n + 1) 1 g) = .ok m' from r)
   have c5 := counted (r := 70) (N := 5) T OrderFill.fillChecks_quiet B h1 (by decide) (by decide +kernel)
@@ -297,16 +353,16 @@ theorem vault_fills {K : List UInt8 → Nat → UInt64} (T : Tidy S) (H : Hashes
 
 /-- **And has only such an order expire whose time is over.** -/
 theorem vault_expires {K : List UInt8 → Nat → UInt64} (T : Tidy S) (H : Hashes S K) {out : Assembled} (b : build = .ok out) {h : SyscallHandler} (hS : Answers h S) {vm v : VmState}
-    (V : Entry vm) (F : Flat vm.mem) {k : Nat} (e : Accepts out.prog h k vm v) : ∃ m c A L D l, Began vm.mem m c A L D l ∧
-      ((at_ tagAt).val m = some (.ofNat OrderFill.opExpire) → c = 4 ∧ OrderFill.Expired S K m (.ofNat D) (.ofNat (A 1)) (.ofNat (D + l))) := by
-  obtain ⟨m, c, A, L, D, l, B, r⟩ := vault_ran b hS V F e
-  refine ⟨m, c, A, L, D, l, B, fun t => ?_⟩
+    (V : Entry vm) (F : Flat vm.mem) {k : Nat} (e : Accepts out.prog h k vm v) : ∃ m c A L D l, Began vm.mem m c A L D l ∧ InputOpcode S vm.mem m D l ∧
+      (vm.mem.load .b1 (.ofNat D) = some (.ofNat OrderFill.opExpire) → c = 4 ∧ OrderFill.Expired S K m (.ofNat D) (.ofNat (A 1)) (.ofNat (D + l))) := by
+  obtain ⟨m, c, A, L, D, l, B, opIn, r⟩ := vault_ran b hS V F e
+  refine ⟨m, c, A, L, D, l, B, opIn, fun t => ?_⟩
   obtain ⟨n, m', r, -⟩ := r _ OrderFill.expire (by simp only [handlers, List.mem_cons, true_or, or_true]) t
   obtain ⟨u, h1, -⟩ := Res.bind_ok (show (OrderFill.expireChecks.eval S statements (n + 1) 1 m).bind (fun g => OrderFill.record.eval S statements (n + 1) 1 g) = .ok m' from r)
   have c4 := counted (r := 70) (N := 4) T OrderFill.expireChecks_quiet B h1 (by decide) (by decide +kernel)
   exact ⟨c4, OrderFill.expire_accepts T H B.flat B.walked.data_points (B.walked.acct_points (i := 1) (by omega)) B.walked.prog_points r⟩
 
-#assert_std_axioms table_runs main_runs vault_runs vault_began vault_fills vault_expires
+#assert_std_axioms table_runs main_runs vault_runs tooth_fill_as_expire main_has_data vault_began vault_ran vault_fills vault_expires
 
 end
 end SolanaLift.Vault

@@ -1165,22 +1165,23 @@ theorem fill_orders {S : Runtime} {K : List UInt8 → Nat → UInt64} (T : Tidy'
 /-- **A `DEPOSIT` that the deployed program takes is the model's**: `m` is the memory that the walk of the accounts leaves, in which they are as the runtime gave them (`Began`), and what is said of the
 memory afterwards is of the one that the machine ends with. The premises on the accounts and the port are those of `deposit_acts`. -/
 theorem vault_deposits {S : Runtime} (T : Tidy' S) (Y : SystemDoes S) {out : Assembled} (b : build = .ok out) {h : SyscallHandler} (hS : Answers h S) {vm v : VmState} (E : Entry vm) (F : Flat vm.mem) {k : Nat}
-    (e : Accepts out.prog h k vm v) : ∃ m c A L D l, Began vm.mem m c A L D l ∧ ((at_ tagAt).val m = some (.ofNat Life.opDeposit) → Whole m D l →
+    (e : Accepts out.prog h k vm v) : ∃ m c A L D l, Began vm.mem m c A L D l ∧ InputOpcode S vm.mem m D l ∧
+      (vm.mem.load .b1 (.ofNat D) = some (.ofNat Life.opDeposit) → Whole m D l →
       (∀ i j, i < 4 → j < 4 → i ≠ j → A i ≠ A j) → ∀ {P : Port} {rent : Nat}, Held P rent m (A 1) → Kept' P.v → (∀ e ∈ P.v.deposits, 0 < e.2) → Slots S P →
       c = 4 ∧ (l = 59 ∨ l = 91) ∧ ∃ back n now, Sent H Q N vault S m v.mem (A 0) (A 1) (A 2) D (D + l) 1 (if l = 91 then 59 else 9) 9 P rent back n now ∧
         (∃ x, wd m (D + 1) = some x ∧ x.toNat = n) ∧ (∃ x y, wd m (A 0 + aLamports) = some x ∧ wd v.mem (A 0 + aLamports) = some y ∧ y.toNat + n ≤ x.toNat) ∧ Untouched m v.mem A depositWrites) := by
-  obtain ⟨m, c, A, L, D, l, B, r⟩ := vault_ran b hS E F e
-  refine ⟨m, c, A, L, D, l, B, fun t W four P rent hV kp pos slots => ?_⟩
+  obtain ⟨m, c, A, L, D, l, B, opIn, r⟩ := vault_ran b hS E F e
+  refine ⟨m, c, A, L, D, l, B, opIn, fun t W four P rent hV kp pos slots => ?_⟩
   obtain ⟨n, m', r, fin⟩ := r _ Life.deposit (by simp only [handlers, List.mem_cons, true_or, or_true]) t
   obtain ⟨h1, h2, back, a, now, s, am, pay, un, kept⟩ := deposit_acts (H := H) (Q := Q) (N := N) (vault := vault) T Y B W r four hV kp pos slots
-  rw [at_val] at t
+  rw [← opIn.tag, at_val] at t
   rw [fin (by rw [at_val]; exact kept _ t)]
   exact ⟨h1, h2, back, a, now, s, am, pay, un⟩
 
 /-- **A `FILL` that the deployed program takes is the model's fill of that order**, with the deposit, the order's record and all else as `fill_orders` says of the memory that the machine ends with. -/
 theorem vault_fills_orders {S : Runtime} {K : List UInt8 → Nat → UInt64} (T : Tidy' S) (Y : SystemDoes S) (Hs : Hashes S K) {out : Assembled} (b : build = .ok out) {h : SyscallHandler} (hS : Answers h S)
-    {vm v : VmState} (E : Entry vm) (F : Flat vm.mem) {n : Nat} (e : Accepts out.prog h n vm v) : ∃ g c A L D l, Began vm.mem g c A L D l ∧
-      ((at_ tagAt).val g = some (.ofNat OrderFill.opFill) → Whole g D l → (∀ i j, i < 5 → j < 5 → i ≠ j → A i ≠ A j) → ∀ {P : Port} {rent : Nat}, Held P rent g (A 1) → Kept' P.v →
+    {vm v : VmState} (E : Entry vm) (F : Flat vm.mem) {n : Nat} (e : Accepts out.prog h n vm v) : ∃ g c A L D l, Began vm.mem g c A L D l ∧ InputOpcode S vm.mem g D l ∧
+      (vm.mem.load .b1 (.ofNat D) = some (.ofNat OrderFill.opFill) → Whole g D l → (∀ i j, i < 5 → j < 5 → i ≠ j → A i ≠ A j) → ∀ {P : Port} {rent : Nat}, Held P rent g (A 1) → Kept' P.v →
       (∀ e ∈ P.v.deposits, 0 < e.2) → Slots S P → c = 5 ∧ ∃ (back : Dg) (m now : Nat) (k : Nat → UInt64) (t : UInt64) (here : Dg),
         Sent H Q N vault S g v.mem (A 0) (A 1) (A 2) D (D + l) (tI + 40) (tI + 98) (tI + 48) P rent back m now ∧ (∃ x, wd g (D + (tI + 40)) = some x ∧ x.toNat = m) ∧
         Filled S K g (.ofNat D) (.ofNat (A 1)) (.ofNat (D + l)) ∧ IsScope K g D (A 1) (D + l) here ∧ IsId K g D k ∧ Unmarked S g (A 4) (D + l) k ∧ Marked g v.mem (A 4) (A 0) D (D + l) k t ∧ TimeTold S t ∧
@@ -1189,11 +1190,11 @@ theorem vault_fills_orders {S : Runtime} {K : List UInt8 → Nat → UInt64} (T 
           let i := invoiceOf (bytesAt g (.ofNat (D + tI)) invoiceLen)
           ChainIn H Q Dg.zero i.blocks → Orders H Q N vault here terms (byteRule K) t.toNat d
             ⟨(P.sends back m now).v, (dg4 k, .filled (payeeOf g D) t.toNat P.v.deposits.length) :: d.records, (P.v.deposits.length, i) :: d.made⟩) := by
-  obtain ⟨g, c, A, L, D, l, B, r⟩ := vault_ran b hS E F e
-  refine ⟨g, c, A, L, D, l, B, fun tg W five P rent hV kp pos slots => ?_⟩
+  obtain ⟨g, c, A, L, D, l, B, opIn, r⟩ := vault_ran b hS E F e
+  refine ⟨g, c, A, L, D, l, B, opIn, fun tg W five P rent hV kp pos slots => ?_⟩
   obtain ⟨n, m', r, fin⟩ := r _ OrderFill.fill (by simp only [handlers, List.mem_cons, true_or, or_true]) tg
   obtain ⟨h1, back, m, now, k, t, here, s, am, fl, sc, ident, un, mk, told, pay, ut, kept, step⟩ := fill_orders (H := H) (Q := Q) (N := N) (vault := vault) T Y Hs B W r five hV kp pos slots
-  rw [at_val] at tg
+  rw [← opIn.tag, at_val] at tg
   rw [fin (by rw [at_val]; exact kept _ tg)]
   exact ⟨h1, back, m, now, k, t, here, s, am, fl, sc, ident, un, mk, told, pay, ut, step⟩
 end
