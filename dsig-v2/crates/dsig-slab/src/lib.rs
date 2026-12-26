@@ -19,6 +19,8 @@
 //! * [`intmul`]: integer multiplication rows over committed words, in place, argued in the
 //!   exponent of `GF(2^320)^*` ([`IntMulCo`]).
 //! * [`channel`]: zero-extra-column char-2 UFD multiplicative multiset channels ([`ChannelCo`]).
+//! * [`hotwire_link`]: unordered rows reading a single chronological state table,
+//!   and contiguous memory ports addressed by one set of one-hot digits.
 //! * [`piop`]: a `dsig-piop` descriptor whose committed columns are bit columns of a segment,
 //!   its `Ext5` evaluation claims bridged by [`dsig_ring_switch::bitz_bridge`].
 //! * [`circuit`]: a boolean gate circuit, as the Lean-emitted table of `GF(2)` rows.
@@ -63,6 +65,7 @@ mod flat_lean;
 #[cfg(feature = "vulkan")]
 pub mod gpu;
 pub mod hidden;
+pub mod hotwire_link;
 pub mod intmul;
 mod intmul_lean;
 pub mod keccak;

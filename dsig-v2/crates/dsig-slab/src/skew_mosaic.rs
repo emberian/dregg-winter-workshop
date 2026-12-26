@@ -22,6 +22,9 @@ use dsig_binfield::mosaic_gbf2::MosaicSubcubeDesc;
 use dsig_binfield::wire::{Reader, Writer};
 use std::collections::BTreeMap;
 
+mod hotwire;
+pub use hotwire::{HotwireBook, HotwireClaims, HotwirePlan, HotwireProof};
+
 pub const KEY_MAGIC: &[u8; 8] = b"SKWMOSK1";
 pub const WITNESS_MAGIC: &[u8; 8] = b"SKWMOSW1";
 
@@ -819,14 +822,28 @@ impl Execution<'_> {
     }
 }
 
+struct CheckedTrace {
+    digest: [u8; 32],
+    memory: Vec<MemBatch>,
+    region_layouts: Vec<VirtualLayout>,
+    active: Vec<usize>,
+    logical: Vec<Vec<u64>>,
+}
+
 impl SkewMosaicBook {
-    /// Check a chronological private witness against independent boundary data.
-    /// No circuit, owner assignment, or external result comes from the witness.
-    pub fn prepare(&self, statement: &Statement, bytes: &[u8]) -> Result<PackedBook> {
+    // Both packers consume exactly the same checked lanes. Record the private
+    // ordering only when the destination uses cycle pointers.
+    fn check_trace(
+        &self,
+        statement: &Statement,
+        bytes: &[u8],
+        mut on_step: impl FnMut(usize, usize),
+    ) -> Result<CheckedTrace> {
         let one = self.validate()?;
         let mut r = Reader::new(bytes);
         r.tag(WITNESS_MAGIC).ok_or(Error::Witness)?;
-        if r.part(32) != Some(self.digest()?.as_slice()) {
+        let digest = self.digest()?;
+        if r.part(32) != Some(digest.as_slice()) {
             return Err(Error::Key);
         }
         if statement.entry.len() != self.continuation_arity || statement.exit.len() != self.continuation_arity {
@@ -895,6 +912,7 @@ impl SkewMosaicBook {
                 .check_witness(&[], &lane[..reg.circuit.num_words()])
                 .map_err(|_| Error::Circuit)?;
             logical[idx].extend(lane);
+            on_step(idx, j);
             active[idx] += 1;
         }
         r.finish().ok_or(Error::Witness)?;
@@ -913,10 +931,7 @@ impl SkewMosaicBook {
             return Err(Error::Memory);
         }
 
-        let mut slots = Vec::new();
-        let mut specs = Vec::new();
         let mut region_layouts = Vec::new();
-        let mut packed = Vec::new();
         let mut total = 0usize;
         for (idx, reg) in self.regions.iter().enumerate() {
             let l = reg.layout(self, active[idx].max(1).next_power_of_two())?;
@@ -932,12 +947,36 @@ impl SkewMosaicBook {
                     .map_err(|_| Error::Circuit)?;
             }
             logical[idx].resize(l.logical().words(), 0);
+            region_layouts.push(l);
+        }
+        Ok(CheckedTrace {
+            digest,
+            memory: exec.batches,
+            region_layouts,
+            active,
+            logical,
+        })
+    }
+
+    /// Check a chronological private witness against independent boundary data.
+    /// No circuit, owner assignment, or external result comes from the witness.
+    pub fn prepare(&self, statement: &Statement, bytes: &[u8]) -> Result<PackedBook> {
+        let CheckedTrace {
+            memory,
+            region_layouts,
+            active,
+            logical,
+            ..
+        } = self.check_trace(statement, bytes, |_, _| {})?;
+        let mut slots = Vec::new();
+        let mut specs = Vec::new();
+        let mut packed = Vec::new();
+        for (idx, l) in region_layouts.iter().enumerate() {
             packed.push(l.pack(&logical[idx]).map_err(|_| Error::Shape)?);
             for slot in &l.descriptor().slots {
                 specs.push((slots.len() as u32, slot.log_size));
                 slots.push((idx, slot.table_id as usize));
             }
-            region_layouts.push(l);
         }
         let mut descriptor = MosaicSubcubeDesc::pack_layout(&specs);
         descriptor.total_vars = descriptor.total_vars.max(crate::layout::MIN_TABLE_VARS as u32);
@@ -964,7 +1003,7 @@ impl SkewMosaicBook {
             region_layouts,
             active,
             logical,
-            memory: exec.batches,
+            memory,
         })
     }
 }
@@ -1238,6 +1277,134 @@ mod tests {
         );
         b.regions[0].ports.swap(1, 2);
         assert_eq!(b.key_bytes(), Err(Error::Shape));
+    }
+
+    #[test]
+    fn hotwire_routes_aliased_ports_and_preserves_external_owners() {
+        let (mut book, mut s, steps) = fixture();
+        // The same clock wire is also used by a second logical coordinate.
+        // The router output is the next value of the existing data coordinate.
+        book.continuation_arity += 1;
+        for region in &mut book.regions {
+            region.entry.push(3);
+            region.exit.push(6);
+            region.exit[2] = 15;
+        }
+        s.entry.push(0);
+        s.exit.push(3);
+        let bytes = book.witness_bytes(&steps).unwrap();
+        let hot = book.prepare_hotwire(&s, &bytes, 3).unwrap();
+        let plan = book.hotwire_plan(&s, 3, &[1, 1, 1]).unwrap();
+        assert!(book.hotwire_plan(&s, 4, &[1, 1, 1]).is_err());
+        let mut reader = BinTranscript::new(b"skew-queries");
+        let queries: Vec<_> = hot
+            .logical
+            .iter()
+            .enumerate()
+            .map(|(i, row)| {
+                let mut z = reader.challenge_exts(10);
+                z.resize(row.len().ilog2() as usize + 6, dsig_binfield::BinExt::ZERO);
+                let y = mle_eval_bits(row, &z);
+                (i, (z, y))
+            })
+            .collect();
+        let tx = || BinTranscript::new(b"skew-alias");
+        let (proof, claims) = hot.prove_links(&queries, &[], &mut tx()).unwrap();
+        assert_eq!(claims, plan.verify_links(&queries, &[], &proof, &mut tx()).unwrap());
+        for (z, y) in claims.table {
+            assert_eq!(mle_eval_bits(&hot.words, &z), y);
+        }
+        // Three owners per region, plus the aliased router output.
+        assert_eq!(claims.owners.len(), 12);
+        for (i, item) in claims.owners {
+            let col = match item.segment {
+                2 => 12..14,
+                3 => 14..15,
+                4 => 15..16,
+                _ => panic!("unexpected owner"),
+            };
+            assert_eq!(mle_eval_bits(&hot.logical[i][col], &item.claim.0), item.claim.1);
+        }
+        let mut bad = queries;
+        bad[1].1.1 += dsig_binfield::BinExt::ONE;
+        assert!(plan.verify_links(&bad, &[], &proof, &mut tx()).is_err());
+    }
+
+    #[test]
+    fn hotwire_opens_one_base_per_span_and_one_shared_continuation() {
+        use crate::hotwire_link::BlockRead;
+        use crate::{SlabProver, SlabVerifier};
+        use dsig_binfield::{BinExt, BinTarget, Destination};
+        let (mut book, mut s, _) = fixture();
+        book.regions.drain(..2);
+        let reg = &mut book.regions[0];
+        reg.segments = vec![Segment {
+            words: 16,
+            owner: Owner::Direct,
+        }];
+        reg.ports = vec![
+            Port::Span {
+                kind: SpanKind::Fill,
+                base: 8,
+                other: 10,
+                n: 2,
+                result: None,
+            },
+            Port::Span {
+                kind: SpanKind::Copy,
+                base: 9,
+                other: 8,
+                n: 2,
+                result: None,
+            },
+            Port::Span {
+                kind: SpanKind::Compare,
+                base: 8,
+                other: 9,
+                n: 2,
+                result: Some(11),
+            },
+        ];
+        let step = Step {
+            region: 0,
+            direct: vec![1, 0, 10, 0, 1, 13, 3, 0, 120, 256, 0xaa, 0, 0, 0, 0, 0],
+        };
+        s.tape.clear();
+        s.exit[2] = 0;
+        s.final_memory = [120, 128, 256, 264].map(|k| (k, 0xaaaaaaaaaaaaaaaa)).into();
+        let hot = book
+            .prepare_hotwire(&s, &book.witness_bytes(&[step]).unwrap(), 1)
+            .unwrap();
+        let plan = book.hotwire_plan(&s, 1, &[1]).unwrap();
+        // Five ranges, two words each. The first range crosses from digit 15 to 0.
+        assert_eq!(hot.memory.len(), 5);
+        assert_eq!(plan.layout.segment_data_bits(SegId(2)), 5 * 4 * 64);
+        let mut address = vec![BinExt::ZERO; 61];
+        address[4] = BinExt::ONE;
+        let shifted = [BlockRead::Shifted {
+            offset: 1,
+            address,
+            claim: (vec![BinExt::ZERO; 3], BinExt::ONE),
+        }];
+        let mut z = BinTranscript::new(b"skew-spans").challenge_exts(10);
+        z.resize(hot.logical[0].len().ilog2() as usize + 6, BinExt::ZERO);
+        let queries = [(0, (z.clone(), mle_eval_bits(&hot.logical[0], &z)))];
+        let (target, dest) = (BinTarget::Everyday80, Destination::Offchain);
+        let tx = || BinTranscript::new(b"skew-spans-opening");
+        let key = book.digest().unwrap();
+        let mut t = tx();
+        let mut sp =
+            SlabProver::commit(hot.plan.layout.clone(), hot.words.clone(), target, dest, &key, &mut t).unwrap();
+        let (proof, claims) = hot.prove_links(&queries, &shifted, &mut t).unwrap();
+        assert!(claims.owners.is_empty());
+        sp.push_claims(claims.table, &mut t).unwrap();
+        let opening = sp.open(&mut t).unwrap();
+        let mut t = tx();
+        let mut sv = SlabVerifier::new(plan.layout.clone(), &opening.commitment, target, dest, &key, &mut t).unwrap();
+        let claims = plan.verify_links(&queries, &shifted, &proof, &mut t).unwrap();
+        assert!(claims.owners.is_empty());
+        sv.push_claims(claims.table, &mut t).unwrap();
+        sv.finish(&opening, &mut t).unwrap();
     }
 
     #[test]
