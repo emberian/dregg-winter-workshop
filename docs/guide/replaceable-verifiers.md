@@ -137,7 +137,17 @@ solana-squared hunt-bounties --slbc "$base.slbc" --slrn "$base.slrn" --out cheap
 
 This program decodes two variable-length integers and multiplies both by a common unit price. The hunter can add the quantities before multiplying, saving one product modulo `2^64`. That factorization requires both high halves to be unused. File mode uses the default weights and sends nothing. When it finds a saving it writes `cheaper.slbc`, `cheaper.slrn`, and `cheaper.passes`.
 
-The hunter supplies a finder-bound `SLPASS01` replay certificate. The raw passes in file mode are one input to `Dsig.Compiler.SlabSupercompileCodec.checkUpgradeFrom`. Each pass preserves the public statement (`Dsig.Compiler.SlabSupercompile.replay_same`). A separate check requires the submitted order to compute every word from the given public prefix. A live replacement must fit `maxSteps` and `maxNodes` and use at most as many definitions as the previous order. For policies compiled with checked slotted rewrites and loop driving, `SlabSupercompilePolicy.upgrade_iff` connects the submitted schedule to the original source outputs.
+To replay those files in Lean, give the number of public input words from the original contract. This program takes three.
+
+```sh
+root="$PWD"
+(cd dsig-v2/lean && lake exe structured-emit check-upgrade 3 \
+  "$root/$base.slbc" "$root/cheaper.slbc" "$root/cheaper.slrn" "$root/cheaper.passes")
+```
+
+The command runs `Dsig.Compiler.SlabSupercompileCodec.checkUpgradeFrom` and prints the two cost vectors. For a live offer the hunter binds the passes, both programs and the finder in an `SLPASS01` certificate. The node applies the listing's weights and settlement rules.
+
+Each pass preserves the public statement (`Dsig.Compiler.SlabSupercompile.replay_same`). A separate check requires the submitted order to compute every word from the given public prefix. A live replacement must fit `maxSteps` and `maxNodes` and use at most as many definitions as the previous order. For policies compiled with checked slotted rewrites and loop driving, `SlabSupercompilePolicy.upgrade_iff` connects the submitted schedule to the original source outputs.
 
 ## Write a certificate
 
