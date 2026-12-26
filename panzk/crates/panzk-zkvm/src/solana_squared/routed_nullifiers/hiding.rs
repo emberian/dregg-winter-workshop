@@ -306,7 +306,16 @@ impl GapTree {
             return None;
         }
         let mut t = Self::bare(depth);
-        leaves.iter().enumerate().for_each(|(i, l)| t.put(i as u64, *l));
+        t.leaves = leaves.to_vec();
+        t.rows[0] = leaves.iter().enumerate().map(|(i, (lo, hi))| {
+            t.by_lo.insert(be(lo), i as u64);
+            gap_leaf(lo, hi)
+        }).collect();
+        for l in 0..depth {
+            t.rows[l + 1] = t.rows[l].chunks(2)
+                .map(|pair| gap_node(&pair[0], pair.get(1).unwrap_or(&t.empty[l])))
+                .collect();
+        }
         Some(t)
     }
 
@@ -635,7 +644,7 @@ impl Ladder {
     pub fn commit(&mut self, spend: &RoutedSpend, inserts: &[Vec<GapInsert>; 2]) -> Result<(), Refused> {
         self.unspent(spend)?;
         let vals = spend.mined(self.cur).ok_or(Refused::Horizon)?;
-        let (mut open, mut current) = (self.open.clone(), self.current.clone());
+        let mut open = self.open.clone();
         for (vals, ws) in vals.iter().zip(inserts) {
             if vals.len() != open.len() || ws.len() != open.len() {
                 return Err(Refused::Insert(0));
@@ -644,11 +653,15 @@ impl Ladder {
                 let (root, next) = open[l];
                 open[l] = verify_gap_insert(self.shape.gap_depth, &root, next, x, w).ok_or(Refused::Insert(l as u32))?;
             }
-            if !current.insert(be(&vals[0])) {
-                return Err(Refused::Spent(self.cur));
-            }
         }
-        (self.open, self.current) = (open, current);
+        // unspent checked both against the current set. At a previous horizon their
+        // mined values are the next epoch's, so also check the pair against each other.
+        let keys = vals.map(|v| be(&v[0]));
+        if keys[0] == keys[1] {
+            return Err(Refused::Spent(self.cur));
+        }
+        self.current.extend(keys);
+        self.open = open;
         Ok(())
     }
 
@@ -1203,6 +1216,24 @@ mod tests {
     }
 
     #[test]
+    fn bulk_gap_rows_match_incremental_paths() {
+        let mut t = GapTree::new(9);
+        for n in 1..=512 {
+            if matches!(n, 1 | 2 | 3 | 7 | 8 | 9 | 257 | 512) {
+                let bulk = GapTree::of(9, t.leaves()).unwrap();
+                assert_eq!(bulk.root(), t.root());
+                assert_eq!(bulk.by_lo, t.by_lo);
+                for i in 0..n {
+                    assert_eq!(bulk.path(i), t.path(i));
+                }
+            }
+            if n < 512 {
+                t.insert(&h(8, n)).unwrap();
+            }
+        }
+    }
+
+    #[test]
     fn a_gap_tree_takes_each_value_once_and_its_witnesses_are_the_validators() {
         let mut t = GapTree::new(4);
         let (mut root, mut next) = (t.root(), 1u64);
@@ -1262,6 +1293,12 @@ mod tests {
         // A second spend of the same note, checked now and held back: both are accepted while neither is recorded.
         let held_back = world.spending(&wallet, &[a.at], made(9, 3, [70, 0]), 0).prove(Circuit::test(), PROFILE, [6; 32]).unwrap();
         world.accept(&held_back).unwrap();
+        let mut incomplete = world.trees.clone().insert(&read).unwrap();
+        incomplete[1].pop();
+        let before = world.ladder.open.clone();
+        assert_eq!(world.ladder.commit(&read, &incomplete), Err(Refused::Insert(0)));
+        assert!(world.ladder.current.is_empty());
+        assert_eq!(world.ladder.open, before);
         world.take(&read).unwrap();
         // The values it published are the note's, of the epoch it was mined in, in each level's open block.
         assert_eq!(spend.values[0].now, (0..=2).map(|l| routed_value(&key, l, 3 >> l)).collect::<Vec<_>>());

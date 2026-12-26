@@ -34,10 +34,11 @@
 pub mod hiding;
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use dsig_field::keccak::{cmp_digest50, turboshake256};
 use dsig_sheetpan::sorted_gap_nft::{
-    BatchInsertStatement, BatchInsertWitness, Digest50, GapLeaf, GapRun, SlotUpdateWitness, SortedGapTree, merkle_root_from_path,
+    BatchInsertStatement, BatchInsertWitness, Digest50, GapLeaf, GapRun, KEY_MAX, KEY_MIN, SlotUpdateWitness, SortedGapTree, merkle_root_from_path,
 };
 
 use super::tree::{Trie, value_hash};
@@ -80,60 +81,36 @@ pub fn closing(levels: u32, from: u64, to: u64) -> Vec<Block> {
         .collect()
 }
 
-/// Lean `down`: tile `[q 2^i, q 2^i + r)`, `r < 2^i`, with levels `i - 1, ..., 0`.
-fn down(mut i: u32, mut q: u64, mut r: u64, out: &mut Vec<Block>) {
-    while i > 0 {
-        i -= 1;
-        if 1u64 << i <= r {
-            out.push(Block { level: i, run: 2 * q });
-            q = 2 * q + 1;
-            r -= 1u64 << i;
-        } else {
-            q *= 2;
+/// At each boundary take the largest aligned block that fits in the remaining interval.
+/// This walks the ascending and descending parts of Lean's cover without building a list.
+fn cover_blocks(levels: u32, mut at: u64, h: u64) -> impl Iterator<Item = Block> {
+    assert!(at <= h, "cover of a reversed interval");
+    std::iter::from_fn(move || {
+        if at == h {
+            return None;
         }
-    }
+        let level = levels.min(at.trailing_zeros()).min((h - at).ilog2());
+        let run = at >> level;
+        at += 1u64 << level;
+        Some(Block { level, run })
+    })
 }
 
 /// Lean `cover L born h`: the blocks whose openings show a note born at `born` unspent in
 /// `[born, h)`, left to right.
 pub fn cover(levels: u32, born: u64, h: u64) -> Vec<Block> {
-    assert!(born <= h, "cover of an empty or reversed interval");
-    let mut out = Vec::new();
-    let (mut n, mut l, mut q) = (levels, 0u32, born);
-    loop {
-        let start = q << l;
-        if n == 0 {
-            let m = (h - start) >> l;
-            for t in 0..m {
-                out.push(Block { level: l, run: q + t });
-            }
-            down(l, q + m, h - ((q + m) << l), &mut out);
-            return out;
-        }
-        if h < start + (1u64 << l) {
-            down(l, q, h - start, &mut out);
-            return out;
-        }
-        if q % 2 == 1 {
-            out.push(Block { level: l, run: q });
-            q = (q + 1) / 2;
-        } else {
-            q /= 2;
-        }
-        l += 1;
-        n -= 1;
-    }
+    cover_blocks(levels, born, h).collect()
 }
 
 /// The note's nullifier in block `(level, run)`:
 /// `TurboSHAKE256("DRG-RNF/v1" || nk || level || run, 0x1F)` as a 50-byte key, its top byte moved
 /// into `1..=254` so the value lies strictly inside `(KEY_MIN, KEY_MAX)`.
 pub fn routed_nullifier(nk: &[u8; 32], level: u32, run: u64) -> Digest50 {
-    let mut msg = Vec::with_capacity(10 + 32 + 12);
-    msg.extend_from_slice(b"DRG-RNF/v1");
-    msg.extend_from_slice(nk);
-    msg.extend_from_slice(&level.to_le_bytes());
-    msg.extend_from_slice(&run.to_le_bytes());
+    let mut msg = [0u8; 54];
+    msg[..10].copy_from_slice(b"DRG-RNF/v1");
+    msg[10..42].copy_from_slice(nk);
+    msg[42..46].copy_from_slice(&level.to_le_bytes());
+    msg[46..].copy_from_slice(&run.to_le_bytes());
     let mut out = [0u8; 50];
     turboshake256(&msg, 0x1F, &mut out);
     out[49] = 1 + out[49] % 254;
@@ -586,7 +563,8 @@ fn l1_beside(beside: &[[u8; 32]], out: &mut Vec<u8>) {
 pub struct RoutedArchive {
     params: RoutedParams,
     cur: u64,
-    trees: HashMap<Block, SortedGapTree>,
+    start: u64,
+    trees: HashMap<Block, Arc<SortedGapTree>>,
 }
 
 impl RoutedArchive {
@@ -596,12 +574,12 @@ impl RoutedArchive {
 
     pub fn starting(params: RoutedParams, epoch: u64) -> Self {
         assert!(params.levels < 62 && params.depth < 63, "a ladder whose blocks and trees fit in 64-bit indices");
-        Self { params, cur: epoch, trees: HashMap::new() }
+        Self { params, cur: epoch, start: epoch, trees: HashMap::new() }
     }
 
-    fn tree(&mut self, b: Block) -> &mut SortedGapTree {
+    fn tree(&mut self, b: Block) -> &mut Arc<SortedGapTree> {
         let depth = self.params.depth;
-        self.trees.entry(b).or_insert_with(|| SortedGapTree::new(depth).expect("tree depth"))
+        self.trees.entry(b).or_insert_with(|| Arc::new(SortedGapTree::new(depth).expect("tree depth")))
     }
 
     /// Insert a spend mined now into its open blocks; the witnesses of levels `0..=L`. Nothing changes
@@ -619,7 +597,7 @@ impl RoutedArchive {
         Ok(blocks
             .iter()
             .zip(&vals)
-            .map(|(b, v)| self.tree(*b).apply_batch(core::slice::from_ref(v)).expect("a fresh value in a block with room"))
+            .map(|(b, v)| Arc::make_mut(self.tree(*b)).apply_batch(core::slice::from_ref(v)).expect("a fresh value in a block with room"))
             .collect())
     }
 
@@ -648,7 +626,7 @@ impl RoutedArchive {
             return None;
         }
         let (mut openings, mut roots) = (Vec::new(), Vec::new());
-        for b in cover(self.params.levels, born, h) {
+        for b in cover_blocks(self.params.levels, born, h) {
             if b.stop() > self.cur {
                 return None;
             }
@@ -658,6 +636,29 @@ impl RoutedArchive {
             roots.push(tree.root());
         }
         Some(SpendTx { nk: *nk, born, horizon: h, openings, roots })
+    }
+
+    fn gaps_contain(&self, value: impl Fn(Block) -> Digest50) -> bool {
+        let active = Block { level: 0, run: self.cur };
+        cover_blocks(self.params.levels, self.start, self.cur).chain([active]).all(|b| {
+            let x = value(b);
+            match self.trees.get(&b) {
+                Some(t) => t.find_containing_gap(&x).is_some(),
+                // An unmaterialized block has just the genesis gap.
+                None => x != KEY_MIN && x != KEY_MAX,
+            }
+        })
+    }
+
+    /// Does the same raw digest lie in a gap of every covered block and the active block?
+    /// For a note, whose digest changes with the block, use [`Self::has_history_for_key`].
+    pub fn has_history(&self, nf: &Digest50) -> bool {
+        self.gaps_contain(|_| *nf)
+    }
+
+    /// Check a note from the archive's first epoch through the active epoch without opening paths.
+    pub fn has_history_for_key(&self, nk: &[u8; 32]) -> bool {
+        self.gaps_contain(|b| routed_nullifier(nk, b.level, b.run))
     }
 
     /// Bytes of the full trees (100 per live leaf).
@@ -713,19 +714,33 @@ impl ObliviousSync {
                 a.insert(&tx).and_then(|w| v.commit(&tx, &w)).map_err(|e| format!("a nullifier no validator recorded: {e:?}"))
             })
         };
-        let mut closed = self.closed.clone();
+        let mut now = self.closed.clone();
         for nfs in before {
-            put(&mut closed, nfs)?;
-            closed.0.end_epoch().map_err(|e| format!("an epoch's end: {e:?}"))?;
-            closed.1.end_epoch();
+            put(&mut now, nfs)?;
+            now.0.end_epoch().map_err(|e| format!("an epoch's end: {e:?}"))?;
+            now.1.end_epoch();
         }
-        let mut now = closed.clone();
+        // Only a rollover needs a new checkpoint. Publish neither snapshot until verified.
+        let closed = (!before.is_empty()).then(|| now.clone());
         put(&mut now, last)?;
         if now.0.commitment() != *commitment {
             return Err("not the nullifiers of the validator's state".into());
         }
-        (self.closed, self.now) = (closed, now);
+        if let Some(closed) = closed {
+            self.closed = closed;
+        }
+        self.now = now;
         Ok(())
+    }
+
+    /// Test one raw digest across the covered blocks and the active block.
+    pub fn has_history(&self, nf: &Digest50) -> bool {
+        self.now.1.has_history(nf)
+    }
+
+    /// Equivalent to `history(nk).is_some()` without allocating openings or sibling paths.
+    pub fn has_history_for_key(&self, nk: &[u8; 32]) -> bool {
+        self.now.1.has_history_for_key(nk)
     }
 
     /// What shows `nf` unspent in the state it has ([`RoutedVerifier::accept_opened`]): `None` when it was spent.
@@ -965,6 +980,44 @@ mod tests {
         fn end_epoch(&mut self) {
             self.v.end_epoch().unwrap();
             self.a.end_epoch();
+        }
+    }
+
+    #[test]
+    fn history_queries_and_shared_snapshots_follow_epoch_refreshes() {
+        let params = RoutedParams { levels: 4, depth: 7 };
+        let mut sync = ObliviousSync::starting(params, 3);
+        let mut ledger = Ledger { v: RoutedVerifier::starting(params, 3), a: RoutedArchive::starting(params, 3) };
+        assert!(!sync.has_history(&KEY_MIN) && !sync.has_history(&KEY_MAX));
+        assert!(sync.has_history_for_key(&nk(3)) && sync.now.1.trees.is_empty());
+        let first = Block { level: 0, run: 3 };
+        for epoch in 3..43 {
+            let mut bucket = vec![];
+            if epoch % 4 != 0 {
+                let tx = ledger.a.spend(&nk(epoch), 3, epoch).unwrap();
+                ledger.try_spend(&tx).unwrap();
+                bucket.push(nk(epoch));
+            }
+            let root = ledger.v.commitment();
+            sync.absorb(std::slice::from_ref(&bucket), &root).unwrap();
+            if epoch > 3 {
+                assert!(Arc::ptr_eq(&sync.closed.1.trees[&first], &sync.now.1.trees[&first]));
+                assert!(!sync.has_history(&routed_nullifier(&nk(3), 0, 3)));
+            }
+            for key in [nk(3), nk(epoch), nk(epoch + 1), nk(epoch / 2)] {
+                assert_eq!(sync.has_history_for_key(&key), sync.history(&key).is_some());
+            }
+            let snapshot = sync.now.1.trees[&first].clone();
+            let mut wrong = root;
+            wrong[0] ^= 1;
+            assert!(sync.absorb(&[bucket.clone(), vec![]], &wrong).is_err());
+            assert_eq!(sync.epoch(), epoch);
+            assert!(Arc::ptr_eq(&snapshot, &sync.now.1.trees[&first]));
+            ledger.end_epoch();
+            sync.absorb(&[bucket, vec![]], &ledger.v.commitment()).unwrap();
+            if epoch > 3 {
+                assert!(Arc::ptr_eq(&snapshot, &sync.now.1.trees[&first]));
+            }
         }
     }
 

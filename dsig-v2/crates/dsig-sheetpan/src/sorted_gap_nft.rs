@@ -35,7 +35,7 @@
 //!     them one run-grouped batch (see [`GapNftPlan`]).
 
 use core::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use dsig_binfield::{BinTarget, BinTranscript};
 use dsig_field::keccak::{
@@ -248,11 +248,29 @@ pub struct BatchInsertWitness {
     pub updates: Vec<SlotUpdateWitness>,
 }
 
+/// Array ordering starts at byte zero. Gap bounds are little-endian integers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LeDigest50(Digest50);
+
+impl Ord for LeDigest50 {
+    fn cmp(&self, other: &Self) -> Ordering {
+        cmp_digest50(&self.0, &other.0)
+    }
+}
+
+impl PartialOrd for LeDigest50 {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 /// Sparse `Digest50` `TurboShake12` Sorted-Gap Nullifier Tree of configurable depth `D`.
 #[derive(Clone, Debug)]
 pub struct SortedGapTree {
     depth: usize,
     leaves: Vec<GapLeaf>,
+    // Splitting a gap keeps the head's lower bound and appends each new bound in slot order.
+    by_lo: BTreeMap<LeDigest50, u64>,
     zero_hashes: Vec<Digest50>,
     nodes: HashMap<(usize, u64), Digest50>,
 }
@@ -273,6 +291,7 @@ impl SortedGapTree {
         let mut tree = Self {
             depth,
             leaves: vec![GapLeaf { lo: KEY_MIN, hi: KEY_MAX }],
+            by_lo: BTreeMap::from([(LeDigest50(KEY_MIN), 0)]),
             zero_hashes,
             nodes: HashMap::new(),
         };
@@ -352,7 +371,7 @@ impl SortedGapTree {
         if cmp_digest50(nf, &KEY_MIN) != Ordering::Greater || cmp_digest50(nf, &KEY_MAX) != Ordering::Less {
             return false;
         }
-        self.leaves.iter().any(|g| g.lo == *nf)
+        self.by_lo.contains_key(&LeDigest50(*nf))
     }
 
     /// Locate the unique pre-state live gap leaf `(lo, hi)` strictly containing `nf` (`lo < nf < hi`).
@@ -360,12 +379,10 @@ impl SortedGapTree {
         if cmp_digest50(nf, &KEY_MIN) != Ordering::Greater || cmp_digest50(nf, &KEY_MAX) != Ordering::Less {
             return None;
         }
-        for (slot, &g) in self.leaves.iter().enumerate() {
-            if cmp_digest50(&g.lo, nf) == Ordering::Less && cmp_digest50(nf, &g.hi) == Ordering::Less {
-                return Some((slot as u64, g));
-            }
-        }
-        None
+        let (_, &slot) = self.by_lo.range(..=LeDigest50(*nf)).next_back()?;
+        let g = self.leaves[slot as usize];
+        (cmp_digest50(&g.lo, nf) == Ordering::Less && cmp_digest50(nf, &g.hi) == Ordering::Less)
+            .then_some((slot, g))
     }
 
     /// Group a strictly sorted slice of fresh nullifiers into contiguous target-gap runs.
@@ -439,6 +456,7 @@ impl SortedGapTree {
                 let siblings = self.merkle_path(tail_idx);
                 let next_hi = if k + 1 < m { run.nullifiers[k + 1] } else { run.pre_leaf.hi };
                 let new_leaf = GapLeaf { lo: run.nullifiers[k], hi: next_hi };
+                self.by_lo.insert(LeDigest50(new_leaf.lo), tail_idx);
                 self.leaves.push(new_leaf);
                 self.write_node_path(tail_idx, new_leaf.hash());
                 let new_root = self.root();
@@ -1443,6 +1461,38 @@ pub fn verify_batch_nullifier_insert(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn indexed_gaps_match_slot_order_scans() {
+        let mut tree = SortedGapTree::new(11).unwrap();
+        // Bit reversal makes adjacent insertions alternate halves of the key space.
+        let key = |i: u64| {
+            let mut d = digest50_from_u64(i);
+            d[49] = (i as u8).reverse_bits();
+            d
+        };
+        for i in (1..=1024).step_by(4) {
+            let mut batch = [key(i), key(i + 1), key(i + 2), key(i + 3)];
+            batch.sort_by(cmp_digest50);
+            for x in batch.into_iter().chain([KEY_MIN, KEY_MAX, key(i - 1), key(i + 257)]) {
+                let leaves = tree.live_leaves();
+                let found = leaves.iter().enumerate().find(|(_, g)| {
+                    cmp_digest50(&g.lo, &x).is_lt() && cmp_digest50(&x, &g.hi).is_lt()
+                });
+                assert_eq!(tree.find_containing_gap(&x), found.map(|(j, &g)| (j as u64, g)));
+                assert_eq!(tree.contains_nullifier(&x), leaves[1..].iter().any(|g| g.lo == x));
+            }
+            let witness = tree.apply_batch(&batch).unwrap();
+            for u in witness.updates {
+                assert_eq!(merkle_root_from_path(u.old_leaf.hash(), u.idx, &u.siblings), u.old_root);
+                assert_eq!(merkle_root_from_path(u.new_leaf.hash(), u.idx, &u.siblings), u.new_root);
+            }
+            for x in batch {
+                assert!(tree.contains_nullifier(&x));
+                assert!(tree.find_containing_gap(&x).is_none());
+            }
+        }
+    }
 
     /// Every pinned descriptor is byte-identical to the Lean emission recorded in `SHA256SUMS`.
     #[test]
