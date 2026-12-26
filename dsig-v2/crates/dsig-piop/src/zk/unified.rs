@@ -1324,7 +1324,7 @@ pub(super) fn zk_finish_linked(
 
     let alpha = t.challenge_ext();
     let bpows = protocol::powers(t.challenge_ext(), protocol::max_arity(desc));
-    let (psi_stack, psi_ext_tables, psi_comm, psi_state) = commit_linked_psi(
+    let (psi_stack, mut psi_ext_tables, psi_comm, psi_state) = commit_linked_psi(
         desc, &plan, &groups, &psi_lay, &whir_plan, raw_cols, alpha, &bpows, rng, t,
     )?;
 
@@ -1391,9 +1391,10 @@ pub(super) fn zk_finish_linked(
             for _ in 0..row_copies {
                 eq_full.extend_from_slice(&eq_row);
             }
-            let psis = psi_ext_tables[gi]
-                .iter()
-                .map(|p| SumTable::plain(Cells::Owned(p.clone())))
+            // Each GKR belongs to one table. Only the packed stack is needed again.
+            let psis = core::mem::take(&mut psi_ext_tables[gi])
+                .into_iter()
+                .map(|p| SumTable::plain(Cells::Owned(p)))
                 .collect();
             (gi, g, ip.clone(), SumTable::plain(Cells::Owned(eq_full)), psis)
         });
