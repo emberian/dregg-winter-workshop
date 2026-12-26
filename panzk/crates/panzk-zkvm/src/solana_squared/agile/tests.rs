@@ -978,3 +978,190 @@ fn certified_defer_and_private_exit() {
     assert!(final_state.held.written.is_none() && final_state.state.is_none());
     assert_eq!(final_state.held.by, tree());
 }
+
+/// Linux reports KiB. Run the filter alone for a high-water mark of this process.
+fn peak_kib() -> String {
+    std::fs::read_to_string("/proc/self/status").ok().and_then(|s| {
+        s.lines().find_map(|l| l.strip_prefix("VmHWM:"))?.split_whitespace().next().map(str::to_owned)
+    }).unwrap_or_else(|| "unavailable".into())
+}
+
+/// A two-asset guarded escrow. The old commitment is H(a,H(b,H(key,0))),
+/// the new one H(H(a,b),key). The tree pairs the balances and moves the
+/// steward to slot zero. Both layouts have three words.
+fn packed_escrow(first: First, upgrade: Option<(&mut Statements, Move)>) {
+    use std::time::Instant;
+
+    let mut initial = first.held().unwrap();
+    let t = &first.terms;
+    let (fund, fs) = leg(t, &initial, None, Move::Fund { bounty: 1_000_000 }, 20);
+    check(&fund, &fs).unwrap();
+    initial = initial.after(t, None, &fund.action).unwrap().held;
+
+    let submit = |now: &Held, plan: PrivateStep, tx| {
+        let (mut l, st) = leg(t, now, None, plan.draft().clone(), tx);
+        let start = Instant::now();
+        let (next, m) = plan.prove(context(&st.digest()), &owner()).unwrap();
+        let prove_us = start.elapsed().as_micros();
+        l.action = m;
+        let wire = signed(&l, &st, &[(0, &owner())]).to_bytes();
+        let parsed = AgileLeg::from_bytes(&wire).unwrap();
+        let start = Instant::now();
+        check(&parsed, &st).unwrap();
+        let verify_us = start.elapsed().as_micros();
+        let Move::Step { proof, .. } = &parsed.action else { unreachable!() };
+        // hidden::pack stores the unpadded byte count before the proof rows.
+        let proof_bytes = proof[0][2].as_u64().unwrap();
+        let a = now.after(t, None, &parsed.action).unwrap();
+        assert!(a.state.is_none() && parsed.state.is_none());
+        assert_ne!(a.held.root, held(&next.wallet, a.held.by.clone()).0.root);
+        let nonce = next.nonce.unwrap().to_be_bytes();
+        assert!(!wire.windows(32).any(|w| w == nonce));
+        let metrics = format!("proof_bytes={proof_bytes} leg_bytes={} prove_us={prove_us} verify_us={verify_us}", wire.len());
+        (a, next, parsed, st, metrics)
+    };
+
+    let empty = PrivateWallet { wallet: Wallet { balances: [0; 2], key: rich().key }, nonce: None };
+    let plan = empty.prepare(&initial, [1_991, 77], [0; 2], [0; 2]).unwrap();
+    let (opened, private, _, _, _) = submit(&initial, plan, 21);
+    let before = opened.held;
+    let old = private.wallet.laid(&chain()).unwrap();
+    let moved = chain_to_tree().there.state(&Production, &old).unwrap();
+    assert_eq!(moved, [old[2], old[0], old[1]]);
+    assert_eq!(moved, private.wallet.laid(&tree()).unwrap());
+    assert_eq!(readings(t, &chain(), &old).unwrap(), readings(t, &tree(), &moved).unwrap());
+
+    let certified = upgrade.is_some();
+    let mut shards = 0;
+    let deferred = if let Some((s, offer)) = upgrade {
+        let (l, st) = leg(t, &before, None, offer, 22);
+        let wire = l.to_bytes();
+        let mut parsed = AgileLeg::from_bytes(&wire).unwrap();
+        let start = Instant::now();
+        parsed.check(Some(&mut *s), &|d| *d, &st, &st.digest()).unwrap();
+        let verify_us = start.elapsed().as_micros();
+        let a = before.after(t, None, &parsed.action).unwrap();
+        assert!(a.needs.is_empty() && a.state.is_none());
+        assert_eq!(a.held.bounty, before.bounty - before.prize(t, &tree()));
+        assert!(a.held.bounty < before.bounty);
+        let Move::Defer { admits, same, carries, .. } = &mut parsed.action else { unreachable!() };
+        let counts = [admits.as_slice(), same.as_slice(), carries.as_slice()].map(escrow_shards);
+        assert_eq!(counts, [2, 5, 1]);
+        shards = counts.iter().sum::<usize>();
+        let proof_bytes = admits.len() + same.len() + carries.len();
+        eprintln!("ESCROW_DEFER shards={shards} proof_bytes={proof_bytes} leg_bytes={} verify_us={verify_us}", wire.len());
+        // Admission and equivalence alone cannot authorize this deferral.
+        carries.clear();
+        assert!(parsed.check(Some(&mut *s), &|d| *d, &st, &st.digest()).unwrap_err().contains("Migrates"));
+        a.held
+    } else {
+        // The short test starts the migration at a pending root. It makes
+        // no claim about checking the offer that installed the tree.
+        Held { written: Some(Box::new(chain())), by: tree(), ..before.clone() }
+    };
+    assert_eq!(deferred.root, before.root);
+    assert_eq!(deferred.layout(), &chain());
+    assert_eq!(deferred.by, tree());
+
+    // A third party deposits while the steward is offline. The only
+    // subsequent steward move migrates, sweeps and withdraws both assets.
+    let (deposit, ds) = leg(t, &deferred, None, Move::Deposit { amounts: vec![7, 2] }, 23);
+    check(&deposit, &ds).unwrap();
+    let pending = deferred.after(t, None, &deposit.action).unwrap().held;
+    let plan = private.prepare(&pending, [7, 2], [1_998, 79], [7, 2]).unwrap();
+    let (paid, empty, mut l, st, metrics) = submit(&pending, plan, 24);
+    assert_eq!(paid.gains, [(NATIVE, -1_998), (9, -79)]);
+    assert_eq!(empty.wallet.balances, [0; 2]);
+    assert_eq!(paid.held.inbox, [0; 2]);
+    assert!(paid.held.written.is_none());
+    assert_eq!(paid.held.by, tree());
+    assert_eq!(paid.held.bounty, pending.bounty);
+    assert_ne!(paid.held.root, pending.root);
+    assert!(pending.takes(&l.action, paid.held.root, CTX).is_err());
+    let Move::Step { proof, .. } = &mut l.action else { unreachable!() };
+    assert_eq!(proof[0][1], Cell::ONE); // the prior opening was already blinded
+    proof[1][3].0[0] ^= 1;
+    assert!(pending.takes(&l.action, paid.held.root, context(&st.digest())).is_err());
+    assert!(check(&l, &st).is_err());
+    eprintln!("ESCROW_RESULT certified={certified} shards={shards} vmhwm_kib={} {metrics} old_steps={} new_steps={}",
+        peak_kib(), steps(&chain().code), steps(&tree().code));
+}
+
+fn escrow_shards(cert: &[u8]) -> usize {
+    use crate::zolean::{ZOLEAN_DAG_WIRE_MAGIC, ZoleanCert, ZoleanCertDag};
+    if cert.starts_with(ZOLEAN_DAG_WIRE_MAGIC) {
+        ZoleanCertDag::from_bytes(cert).unwrap().shards.len()
+    } else {
+        assert!(ZoleanCert::from_bytes(cert).is_some());
+        1
+    }
+}
+
+#[test]
+fn packed_escrow_one_hidden_move() {
+    let state = Wallet { key: rich().key, balances: [0; 2] }.laid(&chain()).unwrap();
+    packed_escrow(First { terms: terms_of(Store::Committed, REWARD), by: chain(), state, admits: vec![] }, None);
+}
+
+/// The certificate factory can be much larger than the receiver. Report both.
+/// The receiver starts in a fresh process so its checks cannot hit the
+/// process-local certificate cache. The pipe carries only the public bytes.
+#[test]
+#[ignore = "needs the Agile admission shards or their prover"]
+fn certified_packed_escrow_upgrade() {
+    use std::io::{Read, Write};
+    use std::process::{Command, Stdio};
+    use std::time::Instant;
+
+    const CHILD: &str = "SSQ_ESCROW_RECEIVER";
+    const DONE: &str = "ESCROW_RECEIVER_CHECKED";
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let dir = root.join("artifacts");
+    let mut s = Statements::read(&dir).unwrap();
+    if std::env::var_os(CHILD).is_some() {
+        let mut packet = Vec::new();
+        std::io::stdin().read_to_end(&mut packet).unwrap();
+        let mut r = packet.as_slice();
+        let first = First::from_bytes(&read_blob(&mut r).unwrap()).unwrap();
+        let offer = Move::from_bytes(r).unwrap();
+        drop(packet);
+        let start = Instant::now();
+        first.check(&mut s).unwrap();
+        let verify_us = start.elapsed().as_micros();
+        let shards = escrow_shards(&first.admits);
+        assert_eq!(shards, 2);
+        eprintln!("ESCROW_GENESIS shards={shards} proof_bytes={} verify_us={verify_us}", first.admits.len());
+        packed_escrow(first, Some((&mut s, offer)));
+        println!("{DONE}");
+        return;
+    }
+
+    // Skip unrelated fold, reverse and deliberately inadmissible offers.
+    let kept = std::env::var_os("SSQ_ADMISSIONS").map_or_else(|| root.join("../../../target/solana-squared-certs"), Into::into);
+    let mut made = Vec::new();
+    let start = Instant::now();
+    let (mut proofs, source) = super::offers::escrow_shards(&dir, &mut s, &kept, &mut made).unwrap();
+    let prepare_us = start.elapsed().as_micros();
+    let state = Wallet { key: rich().key, balances: [0; 2] }.laid(&chain()).unwrap();
+    let terms = Terms { statements: s.digest(), ..terms_of(Store::Committed, REWARD) };
+    let first = First { terms, by: chain(), state, admits: proofs.remove("direct").unwrap() };
+    let mut offer = defer(&chain(), &tree()).unwrap();
+    let Move::Defer { admits, same, carries, .. } = &mut offer else { unreachable!() };
+    *admits = proofs.remove("tree").unwrap();
+    *same = proofs.remove("pareto_a_b").unwrap();
+    *carries = proofs.remove("migrate_a_b").unwrap();
+    assert!(proofs.is_empty());
+    let mut packet = Vec::new();
+    write_blob(&mut packet, &first.to_bytes());
+    offer.write(&mut packet);
+    eprintln!("ESCROW_FACTORY source={source} constructed={} prepare_us={prepare_us} vmhwm_kib={}", made.len(), peak_kib());
+
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "solana_squared::agile::tests::certified_packed_escrow_upgrade", "--ignored", "--nocapture", "--test-threads=1"])
+        .env(CHILD, "1")
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    child.stdin.take().unwrap().write_all(&packet).unwrap();
+    let result = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    assert!(result.status.success() && stdout.contains(DONE), "{stdout}");
+}

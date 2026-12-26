@@ -128,11 +128,12 @@ impl ShardCompiler {
 // Reuse slices of finished offers, so the index owns neither proofs nor a second set of encoded
 // certificates. Each cone is unique by shard ID and is written in dependency order.
 fn certificates(
+    include: impl Fn(&str) -> bool,
     mut load: impl FnMut(&AgileShardSpec) -> Result<Vec<u8>, String>,
 ) -> Result<HashMap<&'static str, Vec<u8>>, String> {
     let mut complete: HashMap<&'static str, Vec<u8>> = HashMap::new();
     let mut locations: HashMap<&'static str, (&'static str, std::ops::Range<usize>)> = HashMap::new();
-    for target in AGILE_SHARDS.iter().filter(|s| !s.export) {
+    for target in AGILE_SHARDS.iter().filter(|s| !s.export && include(s.id)) {
         let cone = shard_cone(target.id)?;
         if cone.len() == 1 {
             // A standalone certificate has no DAG framing.
@@ -165,7 +166,7 @@ fn certificates(
 #[test]
 fn shared_shards_are_loaded_once_in_dependency_order() {
     let mut calls = HashSet::new();
-    let mut encoded = certificates(|spec| {
+    let mut encoded = certificates(|_| true, |spec| {
         assert!(calls.insert(spec.id), "loaded {} twice", spec.id);
         Ok(spec.id.as_bytes().to_vec())
     }).unwrap();
@@ -217,31 +218,79 @@ pub struct Offers {
     pub proving: Vec<(&'static str, Duration)>,
 }
 
+/// Prepare just the requested terminal certificates and their shared dependencies.
+fn prepare_shards(
+    dir: &Path, s: &Statements, kept: Option<&Path>, include: impl Fn(&str) -> bool,
+    proving: &mut Vec<(&'static str, Duration)>,
+) -> Result<HashMap<&'static str, Vec<u8>>, String> {
+    let compiler = ShardCompiler::read(dir, s)?;
+    certificates(include, |spec| {
+        let wit = compiler.witness(spec)?;
+        let seed = crate::fresh_zk_seed(b"solana-squared/agile-shard/v1", [0; 32]).map_err(|e| format!("{e}"))?;
+        let (bytes, took) = sharded_cert(
+            kept,
+            &format!("zklean_agile_shard_{}", spec.id),
+            &[&compiler.digest, spec.id.as_bytes(), spec.decl.as_bytes()],
+            wit,
+            s.env(),
+            FLOOR_PROFILE,
+            true,
+            seed,
+        )?;
+        proving.extend(took.map(|t| (spec.id, t)));
+        Ok(bytes)
+    })
+}
+
+/// A finder can send the four existing certificates without materializing a Lean
+/// witness. File names are hints only. Check the four closed statements, with the
+/// receiver's ordinary DAG, environment, padding and transcript checks. An absent,
+/// mixed-version or invalid set goes through the usual keyed prover cache.
+#[cfg(test)]
+pub(super) fn escrow_shards(
+    dir: &Path, s: &mut Statements, kept: &Path, made: &mut Vec<(&'static str, Duration)>,
+) -> Result<(HashMap<&'static str, Vec<u8>>, &'static str), String> {
+    let want = |id: &str| matches!(id, "direct" | "tree" | "pareto_a_b" | "migrate_a_b");
+    let mut cached = || -> Option<_> {
+        let certs = certificates(want, |spec| {
+            let prefix = format!("zklean_agile_shard_{}-", spec.id);
+            let paths = std::fs::read_dir(kept).map_err(|e| e.to_string())?;
+            let entry = paths.flatten().filter(|e| {
+                let name = e.file_name();
+                let n = name.to_string_lossy();
+                n.starts_with(&prefix) && n.ends_with(".zolean") && e.file_type().is_ok_and(|t| t.is_file())
+            }).max_by_key(|e| e.metadata().and_then(|m| m.modified()).ok()).ok_or("missing shard")?;
+            // This fast path reads only bounded candidate files. A bigger certificate
+            // can still be produced or checked normally by sharded_cert.
+            use std::io::Read;
+            const LIMIT: u64 = 16 * 1024 * 1024;
+            let file = std::fs::File::open(entry.path()).map_err(|e| e.to_string())?;
+            let mut bytes = Vec::new();
+            file.take(LIMIT + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+            if bytes.len() as u64 > LIMIT { return Err("large shard".into()); }
+            Ok(bytes)
+        }).ok()?;
+        crate::checked::here(|| {
+            s.admits(&wallet(), &chain(), certs.get("direct")?).ok()?;
+            s.admits(&wallet(), &tree(), certs.get("tree")?).ok()?;
+            s.equivalent(&wallet(), &chain(), &tree(), &chain_to_tree(), certs.get("pareto_a_b")?).ok()?;
+            s.carries(&super::to_tree(), &chain(), &tree(), certs.get("migrate_a_b")?).ok()?;
+            Some(certs)
+        })
+    };
+    if let Some(certs) = cached() {
+        return Ok((certs, "checked-files"));
+    }
+    Ok((prepare_shards(dir, s, Some(kept), want, made)?, "compiler"))
+}
+
 impl Offers {
     /// Read the statements in `dir` and prove those with no certificate in `kept`, sharing checked
     /// proof shards across all agile certificates via [`crate::zolean::ZoleanCertDag`].
     pub fn load(dir: &Path, kept: Option<&Path>) -> Result<Self, String> {
         let s = Statements::read(dir)?;
         let mut proving = Vec::new();
-        let mut certs = {
-            let compiler = ShardCompiler::read(dir, &s)?;
-            certificates(|spec| {
-                let wit = compiler.witness(spec)?;
-                let seed = crate::fresh_zk_seed(b"solana-squared/agile-shard/v1", [0; 32]).map_err(|e| format!("{e}"))?;
-                let (bytes, took) = sharded_cert(
-                    kept,
-                    &format!("zklean_agile_shard_{}", spec.id),
-                    &[&compiler.digest, spec.id.as_bytes(), spec.decl.as_bytes()],
-                    wit,
-                    s.env(),
-                    FLOOR_PROFILE,
-                    true,
-                    seed,
-                )?;
-                proving.extend(took.map(|t| (spec.id, t)));
-                Ok(bytes)
-            })?
-        };
+        let mut certs = prepare_shards(dir, &s, kept, |_| true, &mut proving)?;
         let mut cert_for = |id: &str| certs.remove(id).ok_or_else(|| format!("missing agile certificate {id}"));
         let good = vec![
             Offer { name: "chain", by: chain(), cert: cert_for("direct")? },

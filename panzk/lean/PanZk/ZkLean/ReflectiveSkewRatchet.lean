@@ -412,4 +412,34 @@ theorem wallet_defer {H : Sponge64} (bundle : WalletBundle H) (I : Interp) :
 
 #assert_std_axioms wallet_copies wallet_defer
 
+open PendingMigration in
+/-- The inbox and the full withdrawal can be in the same step. The three copy programs
+materialize the intermediate state, the empty final state and the actual message accepted
+by the tree. The holder provides two signature words, with no input from the finder. -/
+theorem sweep_exit (I : Interp) (blind : Nat → Nat → Nat)
+    (a b u v k ctx fresh : Nat) (prior : Option Nat) (r s : Nat) :
+    let mid := I.H (I.H a b) k
+    let post := I.H (I.H 0 0) k
+    let inn := pair u v
+    let out := pair (a + u) (b + v)
+    let d := dig I.H wallet.ports (I.H fresh ctx) mid post inn out
+    let w : Opening := ⟨a, b, 0, 0, prior, fresh⟩
+    let tp := seen (w.before k) 0 0 ctx inn out
+      (push 0 (push 0 (push 0 (push 0 (pair r s)))))
+      (push a (push b (push k (push 0 (push 0 (push k zeros))))))
+    I.sg k d r s = 1 →
+      Accepted I blind ⟨wrap blind prior (I.H a (I.H b (I.H k 0))), blind fresh post, k, ctx, inn, out, d⟩ ∧
+      copy tp stateCopies = push k (pair a b) ∧ copy tp nextCopies = w.after k ∧
+      Took I treeImpl.code treeImpl.vk 0 (head mid post (I.H fresh ctx)) inn out
+        (fun _ => copy tp witnessCopies) zeros ∧ walletSteps ≤ 14 := by
+  intro mid post inn out d w tp signed
+  have ha : VkRefinement.add a u = VkRefinement.add 0 (a + u) := by rw [add_eq, add_eq, Nat.zero_add]
+  have hb : VkRefinement.add b v = VkRefinement.add 0 (b + v) := by rw [add_eq, add_eq, Nat.zero_add]
+  refine ⟨⟨⟨w, rfl, rfl, rfl, ha, hb⟩, r, s, signed⟩, ?_, ?_, ?_, by decide⟩
+  · funext i; rcases i with _ | _ | _ | i <;> rfl
+  · funext i; rcases i with _ | _ | _ | i <;> rfl
+  · exact ⟨⟨rfl, rfl⟩, ⟨ha, hb⟩, fun _ _ yes => yes signed⟩
+
+#assert_std_axioms sweep_exit
+
 end PanZk.ZkLean.ReflectiveSkewRatchet
