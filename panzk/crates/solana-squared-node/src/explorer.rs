@@ -28,6 +28,7 @@ use serde_json::{Value, json};
 use crate::config::{L1ExecutionKind, NetworkManifest};
 use crate::l1::{HttpRpc, L1Adapter as _, L1VaultSnapshot, SolanaRpcL1Client, room_name, rpc_url};
 use crate::net::{Reply, refuse, reply};
+use crate::wire::{BinReader, read_op_cert};
 use items::{Item, Step};
 use solana::{Act, News, Reader, Row, Settlement, VaultTx};
 
@@ -476,14 +477,15 @@ impl Explorer {
         let (data, cert) = (bytes("data_hex")?, bytes("cert_hex")?);
         let header_hex = v["header_hex"].as_str().unwrap_or("").to_string();
         let header = solana::header_of(&header_hex).filter(|h| h.seq == seq).ok_or_else(|| format!("batch {seq}: not its header"))?;
-        let (members, signers) = signed_by(&cert).ok_or_else(|| format!("batch {seq}: not a certificate"))?;
+        let mut rest = BinReader::new(&cert);
+        let cert = read_op_cert(&mut rest).filter(|_| rest.is_empty()).ok_or_else(|| format!("batch {seq}: not a certificate"))?;
         Ok(Batch {
             seq,
             made_slot: genesis.and_then(|g| solana::made_in(&header, g, self.named.slot_len)),
             header_hex,
             bytes: data.len(),
-            members,
-            signers,
+            members: cert.members.iter().map(hex::encode).collect(),
+            signers: cert.signatures.iter().map(|s| s.0).collect(),
             steps: items::steps(&data).ok_or_else(|| format!("batch {seq}: an item of a kind that this process does not know"))?,
         })
     }
@@ -623,15 +625,6 @@ impl Explorer {
             Err(_) => refuse(StatusCode::INTERNAL_SERVER_ERROR, "it broke off"),
         }
     }
-}
-
-/// The members of a certificate and which of them signed (`cert_to_hex`).
-fn signed_by(cert: &[u8]) -> Option<(Vec<String>, Vec<u32>)> {
-    let (n, rest) = cert.split_first_chunk::<4>()?;
-    let (keys, rest) = rest.split_at_checked(32usize.checked_mul(u32::from_le_bytes(*n) as usize)?)?;
-    let (n, rest) = rest.split_first_chunk::<4>()?;
-    let signers = rest.as_chunks::<68>().0.iter().map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]])).collect::<Vec<_>>();
-    (signers.len() == u32::from_le_bytes(*n) as usize).then(|| (keys.as_chunks::<32>().0.iter().map(hex::encode).collect(), signers))
 }
 
 /// Whether `GET <path>` is a question that this process answers.
