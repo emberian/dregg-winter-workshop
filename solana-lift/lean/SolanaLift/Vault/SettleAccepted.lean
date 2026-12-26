@@ -643,6 +643,18 @@ def BatchWritten (xs : List Exit) (g' : GuestMem) (a : Nat) : Prop :=
   (∀ e ∈ xs, e.n = 0) ∨ ((∃ e ∈ xs, e.n ≠ 0) ∧ wd g' (a + aData) = some (Kit.word "SSQBATCH") ∧
     wd g' (a + aLen) = some (.ofNat batchLen))
 
+/-- Decode the two outcomes of the machine's total test. In the positive
+branch both fields must come from the same returned account. -/
+theorem BatchWritten.of_test {xs : List Exit} {m : GuestMem} {a : Nat} {total : UInt64}
+    (decoded : total.toNat = amt (Life.flows xs))
+    (result : total = 0 ∨ (total ≠ 0 ∧ wd m (a + aData) = some (Kit.word "SSQBATCH") ∧
+      wd m (a + aLen) = some (.ofNat batchLen))) : BatchWritten xs m a := by
+  rcases result with zero | ⟨pos, tag, len⟩
+  · have none0 : amt (Life.flows xs) = 0 := decoded.symm.trans (congrArg UInt64.toNat zero)
+    exact .inl fun e he => Classical.byContradiction fun hn => (exits_pay_iff xs).2 ⟨e, he, hn⟩ none0
+  · have some_ : amt (Life.flows xs) ≠ 0 := fun h => pos (UInt64.toNat_inj.mp (decoded.trans h))
+    exact .inr ⟨(exits_pay_iff xs).1 some_, tag, len⟩
+
 theorem BatchWritten.of_paying {xs : List Exit} {m : GuestMem} {a : Nat}
     (w : BatchWritten xs m a) (h : ∃ e ∈ xs, e.n ≠ 0) :
     wd m (a + aData) = some (Kit.word "SSQBATCH") ∧ wd m (a + aLen) = some (.ofNat batchLen) := by
@@ -901,7 +913,7 @@ theorem settle_accepted (Sv : Serves S) (Py : Pays S (progOf g D 443)) {rate yea
   · have z : xt = 0 := UInt64.toNat_inj.mp (by rw [xt2, none0]; rfl)
     obtain ⟨-, g', -, -, r9, -, ends⟩ := end_goes (A := A) T Y hw l2 st7 good7.1 good7.2.1 (by omega) header sq1
     exact ⟨g', all (Thru.held (t := totalT) (by rw [tt, z]; rfl)) r9, ends,
-      .inl fun e he => Classical.byContradiction fun hn => (exits_pay_iff es).2 ⟨e, he, hn⟩ none0⟩
+      BatchWritten.of_test xt2 (.inl z)⟩
   · -- The record is made.
     obtain ⟨at_, free, payer, x, hx, has⟩ := make none0
     have z : xt ≠ 0 := fun h => none0 (by rw [← xt2, h]; rfl)
@@ -959,8 +971,8 @@ theorem settle_accepted (Sv : Serves S) (Py : Pays S (progOf g D 443)) {rate yea
     obtain ⟨u, y1, y2⟩ := Thrus.cut (a := leavesT.take 1) (b := madeS.list.take 5) r8
     have md : Thru S 1 madeS u m9 := Thru.of_list (by rw [show madeS.list = madeS.list.take 5 ++ [.call 4] from rfl]; exact y2.append ⟨_, r9, rfl⟩)
     refine ⟨g', all (Thru.other (t := totalT) (by rw [tt, beq_eq_false_iff_ne.2 z]) (Thru.of_list (s := innerOf (text.getD 26 .skip)) (by
-      rw [show (innerOf (text.getD 26 .skip)).list = leavesT.take 1 ++ ([madeS] ++ leavesT.drop 2) from rfl]; exact y1.append (Thrus.append ⟨_, md, rfl⟩ r10)))) r11, ends, .inr ⟨(exits_pay_iff es).1 none0, name, long⟩⟩
+      rw [show (innerOf (text.getD 26 .skip)).list = leavesT.take 1 ++ ([madeS] ++ leavesT.drop 2) from rfl]; exact y1.append (Thrus.append ⟨_, md, rfl⟩ r10)))) r11, ends, BatchWritten.of_test xt2 (.inr ⟨z, name, long⟩)⟩
 end
-#assert_std_axioms exits_pay_iff BatchWritten.of_paying tooth_paying_batch_wrong_tag tooth_paying_batch_wrong_length settle_accepted
+#assert_std_axioms exits_pay_iff BatchWritten.of_test BatchWritten.of_paying tooth_paying_batch_wrong_tag tooth_paying_batch_wrong_length settle_accepted
 end Settle
 end SolanaLift.Vault
