@@ -8,10 +8,10 @@ use hfhss_wire::ed448_strict::{
     x448_public_key, Ed448SigningKey, IdError,
 };
 use hfhss_wire::erasure::{
-    erasure_receipt_bytes, erasure_sign, erasure_transcript_tag, ErasureReceipt, ErasureReject,
-    ErasureScope,
+    erasure_receipt_bytes, erasure_receipt_core_bytes, erasure_sign, erasure_transcript_tag,
+    ErasureReceipt, ErasureReject, ErasureScope,
 };
-use hfhss_wire::fp61::{ext5_from_raw_u64s, Ext5, Prime, H5, Q5};
+use hfhss_wire::fp61::{ext5_from_raw_u64s, Ext5, Prime, H5, P61, Q5};
 use hfhss_wire::pouw::{
     block_admissible_detailed, decode_ptq1_block_mod_p, TileDisputeBundle, TileOpeningKind,
 };
@@ -113,7 +113,7 @@ fn ext5(seed: u64) -> Ext5 {
         s ^= s << 13;
         s ^= s >> 7;
         s ^= s << 17;
-        s % ((1u64 << 61) - 1)
+        s % P61
     });
     ext5_from_raw_u64s(limbs).unwrap()
 }
@@ -121,10 +121,6 @@ fn ext5(seed: u64) -> Ext5 {
 /// Honest `n`-custodian receipt: additive shares of zero in pi columns 0, 1, 3, a non-zero
 /// opened fingerprint in column 2, distinct chained commits, Ed448 custodian signatures.
 fn honest_receipt(n: usize, scope: &ErasureScope) -> (ErasureReceipt, Vec<[u8; 57]>) {
-    let keys: Vec<Ed448SigningKey> = (0..n)
-        .map(|i| Ed448SigningKey::from_seed([0x40 + i as u8; 57]))
-        .collect();
-    let pks: Vec<[u8; 57]> = keys.iter().map(|k| k.verifying_key().0).collect();
     let mut pi: Vec<[Ext5; 4]> = (0..n)
         .map(|i| core::array::from_fn(|k| ext5((i * 4 + k + 1) as u64)))
         .collect();
@@ -132,6 +128,15 @@ fn honest_receipt(n: usize, scope: &ErasureScope) -> (ErasureReceipt, Vec<[u8; 5
         let rest = pi[..n - 1].iter().fold(Ext5::ZERO, |acc, row| acc + row[k]);
         pi[n - 1][k] = Ext5::ZERO - rest;
     }
+    signed_receipt(pi, scope)
+}
+
+fn signed_receipt(pi: Vec<[Ext5; 4]>, scope: &ErasureScope) -> (ErasureReceipt, Vec<[u8; 57]>) {
+    let n = pi.len();
+    let keys: Vec<Ed448SigningKey> = (0..n)
+        .map(|i| Ed448SigningKey::from_seed([0x40 + i as u8; 57]))
+        .collect();
+    let pks: Vec<[u8; 57]> = keys.iter().map(|k| k.verifying_key().0).collect();
     let prev_commits: Vec<[u8; 32]> = (0..n).map(|i| [0x10 + i as u8; 32]).collect();
     let commits: Vec<[u8; 32]> = (0..n).map(|i| [0x80 + i as u8; 32]).collect();
     let (realm, target) = (scope.job_id, scope.job_id);
@@ -156,7 +161,17 @@ fn honest_receipt(n: usize, scope: &ErasureScope) -> (ErasureReceipt, Vec<[u8; 5
 #[test]
 fn erasure_receipt_n_custodian_ed448_roundtrip_and_tamper_rejection() {
     let scope = ErasureScope { program: [0xAB; 32], job_id: 77 };
-    for n in [2usize, 3, 5] {
+    // The Lean Wire.sampleReceipt uses the same two keys and the same deterministic signatures.
+    let mut pi = vec![[Ext5::ZERO; 4]; 2];
+    pi[0][2] = Ext5::ONE;
+    let (sample, keys) = signed_receipt(pi, &scope);
+    assert_eq!(
+        sample.attestation_digest(&scope),
+        unhex::<32>("b92a49d145f3644b84897f91ec0fb27a5845c3d423d470431a30b30caa1ed140")
+    );
+    ErasureReceipt::verify_bytes(&sample.to_bytes(), &scope, &keys, &sample.prev_commits).unwrap();
+
+    for n in [2usize, 3, 5, 64] {
         let (r, pks) = honest_receipt(n, &scope);
         let bytes = r.to_bytes();
         assert_eq!(bytes.len(), erasure_receipt_bytes(n));
@@ -175,6 +190,18 @@ fn erasure_receipt_n_custodian_ed448_roundtrip_and_tamper_rejection() {
         // Scope binding.
         let other = ErasureScope { program: [0xAC; 32], ..scope };
         assert_eq!(r.verify(&other, &pks, &prev), Err(ErasureReject::InvalidSignature));
+        let other_job = ErasureScope { job_id: 78, ..scope };
+        assert_eq!(r.verify(&other_job, &pks, &prev), Err(ErasureReject::InvalidSignature));
+        if n == 2 {
+            // Valid signatures for a different job do not authorize settlement there.
+            let mut scoped = r.clone();
+            let digest = scoped.attestation_digest(&other_job);
+            for (i, sig) in scoped.signatures.iter_mut().enumerate() {
+                *sig = erasure_sign(&Ed448SigningKey::from_seed([0x40 + i as u8; 57]), &digest);
+            }
+            assert_eq!(scoped.verify(&other_job, &pks, &prev), Ok(()));
+            assert_eq!(scoped.verify_settlement(&other_job, &pks, &prev), Err(ErasureReject::TranscriptBinding));
+        }
         // Committee order, size and identity binding.
         let mut swapped = pks.clone();
         swapped.swap(0, n - 1);
@@ -196,6 +223,16 @@ fn erasure_receipt_n_custodian_ed448_roundtrip_and_tamper_rejection() {
         let mut wrong_n = bytes.clone();
         wrong_n[16] = (n + 1) as u8;
         assert_eq!(ErasureReceipt::from_bytes(&wrong_n), Err(ErasureReject::MalformedEncoding));
+    }
+    // Exact lengths, reduced limbs. The count alone must disqualify each encoding.
+    for n in [1usize, 65] {
+        let mut bytes = vec![0u8; erasure_receipt_bytes(n)];
+        bytes[16] = n as u8;
+        assert_eq!(ErasureReceipt::from_bytes(&bytes), Err(ErasureReject::MalformedEncoding));
+        assert_eq!(
+            ErasureReceipt::from_core_bytes(&bytes[..erasure_receipt_core_bytes(n)]),
+            Err(ErasureReject::MalformedEncoding)
+        );
     }
     // N = 1 is not a committee.
     let (mut r, _) = honest_receipt(2, &scope);

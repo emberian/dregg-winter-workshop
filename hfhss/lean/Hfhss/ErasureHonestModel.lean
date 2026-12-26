@@ -1,6 +1,8 @@
 import Hfhss.SilentPcgAndRevocation
 import Hfhss.WeightRandomizer
 import Dsig.Tactics.StdAxioms
+import Dsig.Emit.TurboShake
+import Dsig.Emit.MlDsa.Spec
 
 /-!
 # Honest Cryptographic Security Model of `N`-Custodian `ErasureReceipt` (`ErasureHonestModel.lean`)
@@ -406,6 +408,11 @@ private theorem pMulK_shift_right (G : Nat → K) :
 private def DegDivK (G : Nat → K) (dQ : Nat) (A : Nat → K) : Prop :=
   ∃ Q : Nat → K, DegLeK dQ Q ∧ A = pMulK G Q
 
+private theorem degDivK_self (B : Nat → K) (d : Nat) : DegDivK B d B :=
+  ⟨pOneK, fun k hk => by simp [pOneK]; omega, (pMulK_pOne B).symm⟩
+
+#assert_std_axioms degDivK_self
+
 private theorem degDivK_mono {G : Nat → K} {d1 d2 : Nat} {A : Nat → K} (hle : d1 ≤ d2)
     (h : DegDivK G d1 A) : DegDivK G d2 A := by
   rcases h with ⟨Q, hQ, hA⟩
@@ -694,7 +701,7 @@ private theorem pGcdK_spec [DecidableEq K] (finv : K → K) (hinv : ∀ x : K, x
     subst hd0
     have hR0 : R = pZeroK := funext (h0_rem rfl)
     have hdivR : DegDivK B (dA - 0) R := ⟨pZeroK, fun _ _ => rfl, by rw [hR0, pMulK_pZero]⟩
-    have hdivB : DegDivK B 0 B := ⟨pOneK, fun k hk => by simp [pOneK]; omega, (pMulK_pOne B).symm⟩
+    have hdivB := degDivK_self B 0
     exact ⟨Nat.le_refl 0, hB_nz, hB, hdiv_rem B 0 dA (Nat.le_refl 0) (Nat.le_refl dA) hdivB hdivR, hdivB⟩
   · simp only [hd0, ↓reduceDIte]
     have hpos : 0 < dB := by omega
@@ -705,7 +712,7 @@ private theorem pGcdK_spec [DecidableEq K] (finv : K → K) (hinv : ∀ x : K, x
       rw [hfd] at hfspec
       dsimp only
       have hdivR : DegDivK B (dA - dB) R := ⟨pZeroK, fun _ _ => rfl, by rw [hfspec, pMulK_pZero]⟩
-      have hdivB : DegDivK B (dB - dB) B := ⟨pOneK, by simp [DegLeK, pOneK]; omega, (pMulK_pOne B).symm⟩
+      have hdivB := degDivK_self B (dB - dB)
       exact ⟨Nat.le_refl dB, hB_nz, hB, hdiv_rem B dB dA (Nat.le_refl dB) (Nat.le_refl dA) hdivB hdivR, hdivB⟩
     | some dR =>
       rw [hfd] at hfspec
@@ -1338,7 +1345,7 @@ structure UnsignedErasureReceipt (n : Nat) (Commit Tag : Type) where
   pi : Fin n → Fin 4 → Fp61Ext5
   transcriptTags : Fin n → Tag
 
-/-- Exact predicate of standalone unsigned `ErasureReceipt::verify_algebraic_core_only`
+/-- Algebraic checks after canonical decoding of the unsigned `ErasureReceipt::verify_algebraic_core_only`
     (`hfhss-wire/src/erasure.rs`) for an `n`-custodian committee (`2 ≤ n`). -/
 def unsignedErasureVerify {n : Nat} {Commit Tag : Type}
     (zeroCommit : Commit)
@@ -2212,8 +2219,8 @@ section SignedChainedSoundness
 
 attribute [local instance] ext5CommRing
 
-/-- Canonical `v5` attestation message signed by all `n` custodians under RFC 8032 `Ed448`
-    context `b"DRGERAS1"` (`erasure_attestation_digest` in `hfhss-wire/src/erasure.rs`). -/
+/-- Unscoped inputs to the v5 attestation digest. `Wire.attest` also absorbs the program
+    and job ID, and `Wire.signed` verifies that digest under the Ed448 context `DRGERAS1`. -/
 structure ErasureAttestMsg (n : Nat) (Commit Digest : Type) where
   realm : Nat
   target : Nat
@@ -2244,8 +2251,8 @@ structure SignedChainedErasureReceipt (n : Nat) (Commit Tag PubKey Sig : Type) w
   custodianPks : Fin n → PubKey
   signatures : Fin n → Sig
 
-/-- Verifier for `SignedChainedErasureReceipt n` matching EVERY guard of `ErasureReceipt::verify`
-    (`hfhss-wire/src/erasure.rs`):
+/-- Model of chained receipt verification. `Wire.verify_iff` specializes these checks to the
+    bounded decoded format with strict key decoding, scoped hashes and signatures.
     1. Non-zero, pairwise-distinct `expectedCommittee` (`57 B` `Ed448` pubkeys) matching `r.custodianPks`;
     2. Non-zero, pairwise-distinct `expectedPrevCommits` matching `r.prevCommits`;
     3. Every custodian's state commitment transitions (`r.commits i ≠ r.prevCommits i`);
@@ -2691,6 +2698,388 @@ theorem signed_chained_erasure_blocks_lazy_and_stale :
       _ = 2 * N := (Nat.two_mul N).symm
 
 end SignedChainedSoundness
+
+/-! ## Decoded `hfhss-wire/src/erasure.rs` receipts
+
+This specialization starts at the canonical decoder's output. The six arrays have the same
+length by construction, and `Fp61Ext5` has five reduced limbs. The hash inputs, strict Ed448
+check and settlement check below are executable. The correspondence to the Rust implementation
+is checked on a shared vector. The Rust compiler and parser are outside the theorem. -/
+
+namespace Wire
+
+abbrev Bytes (k : Nat) := { bs : List UInt8 // bs.length = k }
+abbrev Commit := Bytes 32
+abbrev Key := Bytes 57
+abbrev Signature := Bytes 114
+abbrev Core (n : Nat) := UnsignedErasureReceipt n Commit Commit
+abbrev Message (n : Nat) := ErasureAttestMsg n Commit Commit
+abbrev Receipt (n : Nat) := SignedChainedErasureReceipt n Commit Commit Key Signature
+
+def filled (k : Nat) (b : UInt8) : Bytes k := ⟨List.replicate k b, by simp⟩
+
+structure Scope where
+  program : Commit
+  jobId : UInt64
+
+structure Decoded (n : Nat) where
+  lower : 2 ≤ n
+  upper : n ≤ 64
+  realm : UInt64
+  target : UInt64
+  prevCommits : Fin n → Commit
+  commits : Fin n → Commit
+  pi : Fin n → Fin 4 → Fp61Ext5
+  tags : Fin n → Commit
+  keys : Fin n → Key
+  signatures : Fin n → Signature
+
+variable {n : Nat}
+
+def Decoded.receipt (r : Decoded n) : Receipt n :=
+  ⟨r.realm.toNat, r.target.toNat, r.prevCommits, r.commits, r.pi, r.tags, r.keys, r.signatures⟩
+
+def Decoded.core (r : Decoded n) : Core n :=
+  ⟨r.realm.toNat, r.target.toNat, r.commits, r.pi, r.tags⟩
+
+def le64 (x : Nat) : List UInt8 := (List.range 8).map fun i => (x >>> (8 * i)).toUInt8
+
+def extBytes (x : Fp61Ext5) : List UInt8 :=
+  le64 x.c0.val ++ le64 x.c1.val ++ le64 x.c2.val ++ le64 x.c3.val ++ le64 x.c4.val
+
+def rows (f : Fin n → List UInt8) : List UInt8 := (List.finRange n).flatMap f
+
+def coreBytes (r : Core n) : List UInt8 :=
+  le64 r.realm ++ le64 r.target ++ [n.toUInt8] ++ rows fun i =>
+    (r.commits i).val ++ rows (fun j => extBytes (r.pi i j)) ++ (r.transcriptTags i).val
+
+def Decoded.bytes (r : Decoded n) : List UInt8 :=
+  coreBytes r.core ++ rows (fun i => (r.prevCommits i).val) ++
+    rows (fun i => (r.keys i).val) ++ rows (fun i => (r.signatures i).val)
+
+private theorem rows_length (f : Fin n → List UInt8) (k : Nat) (h : ∀ i, (f i).length = k) :
+    (rows f).length = k * n := by
+  have aux (is : List (Fin n)) : (is.flatMap f).length = k * is.length := by
+    induction is with
+    | nil => simp
+    | cons i is ih => simp only [List.flatMap_cons, List.length_append, h, ih, List.length_cons,
+        Nat.mul_succ, Nat.add_comm]
+  simpa only [rows, List.length_finRange] using aux (List.finRange n)
+
+theorem coreBytes_length (r : Core n) : (coreBytes r).length = erasureReceiptCoreBytes n := by
+  have ext (i : Fin n) : (rows fun j => extBytes (r.pi i j)).length = 40 * 4 :=
+    rows_length _ 40 fun _ => by simp [extBytes, le64]
+  have block (i : Fin n) :
+      ((r.commits i).val ++ rows (fun j => extBytes (r.pi i j)) ++ (r.transcriptTags i).val).length = 224 := by
+    rw [List.length_append, List.length_append, ext, (r.commits i).property, (r.transcriptTags i).property]
+  rw [coreBytes, List.length_append, rows_length _ 224 block]
+  simp [le64, erasureReceiptCoreBytes]
+
+theorem Decoded.bytes_length (r : Decoded n) :
+    r.bytes.length = erasureReceiptBytes n ∧ r.bytes[16]? = some n.toUInt8 ∧ n.toUInt8.toNat = n := by
+  refine ⟨?_, rfl, ?_⟩
+  · rw [Decoded.bytes, List.length_append, List.length_append, List.length_append, coreBytes_length,
+        rows_length _ 32 (fun i => (r.prevCommits i).property),
+        rows_length _ 57 (fun i => (r.keys i).property),
+        rows_length _ 114 (fun i => (r.signatures i).property)]
+    unfold erasureReceiptBytes
+    omega
+  · exact Nat.mod_eq_of_lt (Nat.lt_of_le_of_lt r.upper (by decide : 64 < 256))
+
+private theorem squeeze_length (len pos : Nat) (s : Dsig.Emit.KeccakState) :
+    (Dsig.Emit.squeezeByteList len pos s).length = len := by
+  induction len generalizing pos s with
+  | zero => rfl
+  | succ n ih =>
+    rw [Dsig.Emit.squeezeByteList]
+    dsimp only
+    split <;> simp only [List.length_cons, ih]
+
+def hash (bs : List UInt8) : Commit :=
+  ⟨Dsig.Emit.turboShake256List bs 0x23 32, by unfold Dsig.Emit.turboShake256List; exact squeeze_length _ _ _⟩
+
+def tag (prev : Fin n → Commit) (i : Fin n) (realm target : Nat)
+    (commits : Fin n → Commit) (pi : Fin n → Fin 4 → Fp61Ext5) : Commit :=
+  hash ("hfhss/plastic-memory/erasure-tag/v4".toUTF8.toList ++
+    le64 i.val ++ le64 n ++ le64 realm ++ le64 target ++
+    rows (fun j => (prev j).val) ++ rows (fun j => (commits j).val) ++
+    rows (fun j => rows (fun k => extBytes (pi j k))))
+
+def coreDigest (r : Core n) : Commit := hash (coreBytes r)
+
+def attest (scope : Scope) (msg : Message n) : Commit :=
+  hash ("dreggference/erasure-attest/v5".toUTF8.toList ++ scope.program.val ++
+    le64 scope.jobId.toNat ++ le64 msg.realm ++ le64 msg.target ++ le64 n ++
+    rows (fun i => (msg.prevCommits i).val) ++ rows (fun i => (msg.commits i).val) ++
+    msg.receiptDigest.val)
+
+/-! The strict signature predicate on bytes. As in `dregg-id/src/{ed448,curve}.rs`, decode
+canonical 57-byte points, apply the 4-isogeny ψ, reject its kernel and check
+S·ψ(B) = ψ(R) + k·ψ(A). This reference predicate uses ordinary double-and-add. -/
+namespace Ed448
+
+def p : Nat := 2 ^ 448 - 2 ^ 224 - 1
+def order : Nat := 2 ^ 446 - 13818066809895115352007386748515426880336692474882178609894547503885
+
+def le (bs : List UInt8) : Nat := bs.foldr (fun b v => b.toNat + 256 * v) 0
+
+structure Point where
+  x : Nat
+  y : Nat
+  z : Nat
+
+/-- `TwistedPoint::BASEPOINT`, the eight radix-2^56 limbs of each affine coordinate. -/
+def base : Point :=
+  ⟨0x7ffffffffffffffffffffffffffffffffffffffffffffffffffffffe80000000000000000000000000000000000000000000000000000000,
+   0x8508de14f04286d48d06c13078ca240805264370504c74c393d5242c5045271414181844d73f48e5199b0c1e3ab470a1c86079b4dfdd4a64,
+   1⟩
+
+def same (a b : Point) : Bool :=
+  a.z != 0 && b.z != 0 && (a.x * b.z) % p == (b.x * a.z) % p && (a.y * b.z) % p == (b.y * a.z) % p
+
+def add (a b : Point) : Point :=
+  let z := a.z * b.z % p
+  let xx := a.x * b.x % p
+  let yy := a.y * b.y % p
+  let t := 39082 * xx * yy % p
+  let f := (z * z + t) % p
+  let g := (z * z + p - t) % p
+  ⟨z * f * (a.x * b.y + a.y * b.x) % p, z * g * (yy + xx) % p, f * g % p⟩
+
+def mul (a : Point) (k : Nat) : Point :=
+  (List.range 446).reverse.foldl (fun acc i =>
+    let dbl := add acc acc
+    if k.testBit i then add dbl a else dbl) ⟨0, 1, 1⟩
+
+private def powMod (x k : Nat) : Nat :=
+  (List.range 448).reverse.foldl (fun acc i =>
+    let sq := acc * acc % p
+    if k.testBit i then sq * x % p else sq) 1
+
+def decode (bs : List UInt8) : Option Point := do
+  guard (bs.length == 57)
+  let y := le (bs.take 56)
+  let high := le (bs.drop 56)
+  guard (y < p && (high == 0 || high == 128))
+  let yy := y * y % p
+  let u := (1 + p - yy) % p
+  let v := (1 + 39081 * yy) % p
+  let root := powMod (u * powMod v (p - 2) % p) ((p + 1) / 4)
+  guard (v != 0 && root * root * v % p == u && !(root == 0 && high != 0))
+  let x := if root % 2 == high / 128 then root else p - root
+  let xx := x * x % p
+  let xd := (yy + p - xx) % p
+  let yd := (2 + 2 * p - xx - yy) % p
+  let q : Point := ⟨2 * x * y * yd % p, (yy + xx) * xd % p, xd * yd % p⟩
+  guard (q.z != 0 && !(same q ⟨0, 1, 1⟩))
+  return q
+
+def verify (pk : Key) (digest : Commit) (sig : Signature) : Bool :=
+  let r := sig.val.take 57
+  let s := le (sig.val.drop 57)
+  match decode pk.val, decode r with
+  | some a, some rp =>
+    let input := "SigEd448".toUTF8.toList ++ [0, 8] ++ "DRGERAS1".toUTF8.toList ++
+      r ++ pk.val ++ digest.val
+    let k := le (Dsig.Emit.MlDsa.shake256 input 114) % order
+    decide (s < order) && same (mul base s) (add rp (mul a k))
+  | _, _ => false
+
+end Ed448
+
+def signed (scope : Scope) (pk : Key) (msg : Message n) (sig : Signature) : Bool :=
+  Ed448.verify pk (attest scope msg) sig
+
+def Decoded.message (r : Decoded n) : Message n :=
+  ⟨r.realm.toNat, r.target.toNat, r.prevCommits, r.commits, coreDigest r.core⟩
+
+private def distinct {k : Nat} (v : Fin n → Bytes k) : Bool :=
+  (List.finRange n).all fun i => decide (v i ≠ filled k 0) &&
+    (List.finRange n).all fun j => decide (i ≠ j → v i ≠ v j)
+
+private theorem distinct_iff {k : Nat} (v : Fin n → Bytes k) :
+    distinct v = true ↔ (∀ i, v i ≠ filled k 0) ∧ PairwiseDistinct v := by
+  simp only [distinct, List.all_eq_true, List.mem_finRange, true_implies, Bool.and_eq_true,
+    decide_eq_true_eq, PairwiseDistinct, _root_.forall_and]
+
+/-- Independent boolean checks on the decoded receipt. The verifier receives arbitrary
+expected slices, so neither matching lengths nor order are hypotheses. -/
+def verify (scope : Scope) (committee : List Key) (prev : List Commit) (r : Decoded n) : Bool :=
+  let ids := List.finRange n
+  let col := fun k => ext5Sum n fun i => r.pi i k
+  let digest := attest scope r.message
+  (distinct r.commits &&
+    decide (col 2 ≠ zeroFp61Ext5) &&
+    ids.any (fun i => decide (r.pi i 2 ≠ zeroFp61Ext5)) &&
+    ids.all (fun i => decide (r.tags i = tag r.prevCommits i r.realm.toNat r.target.toNat r.commits r.pi)) &&
+    decide (col 0 = zeroFp61Ext5) && decide (col 1 = zeroFp61Ext5) && decide (col 3 = zeroFp61Ext5)) &&
+  (distinct r.prevCommits && decide (List.ofFn r.prevCommits = prev) &&
+    ids.all (fun i => decide (r.commits i ≠ r.prevCommits i))) &&
+  (distinct r.keys && decide (List.ofFn r.keys = committee) &&
+    ids.all (fun i => (Ed448.decode (r.keys i).val).isSome)) &&
+  ids.all (fun i => Ed448.verify (r.keys i) digest (r.signatures i))
+
+def verifySettlement (scope : Scope) (committee : List Key) (prev : List Commit) (r : Decoded n) : Bool :=
+  r.realm == scope.jobId && r.target == scope.jobId && verify scope committee prev r
+
+theorem verify_sound {scope : Scope} {committee : List Key} {prev : List Commit} {r : Decoded n}
+    (h : verify scope committee prev r = true) :
+    List.ofFn r.keys = committee ∧ List.ofFn r.prevCommits = prev ∧
+    (∀ i, (Ed448.decode (r.keys i).val).isSome = true) ∧
+    signedChainedErasureVerify (filled 32 0) (filled 57 0) tag coreDigest (signed scope)
+      r.keys r.prevCommits r.receipt := by
+  simp only [verify, Bool.and_eq_true, distinct_iff, decide_eq_true_eq, List.all_eq_true,
+    List.any_eq_true, List.mem_finRange, true_implies, true_and] at h
+  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨nz, dc⟩, sum⟩, someRow⟩, tags⟩, val⟩, mac⟩, state⟩,
+    ⟨⟨⟨pnz, dp⟩, hp⟩, moved⟩⟩, ⟨⟨⟨knz, dk⟩, hk⟩, valid⟩⟩, sigs⟩ := h
+  exact ⟨hk, hp, valid, knz, dk, fun _ => rfl, pnz, dp, fun _ => rfl, moved, sigs,
+    r.lower, nz, dc, ⟨sum, someRow⟩, tags, val, mac, state⟩
+
+private theorem ordered_injective {α : Type} {a b : Fin n → α}
+    (h : List.ofFn a = List.ofFn b) : a = b := by
+  funext i
+  have eq := congrArg (fun l => l[i.val]?) h
+  simpa [List.getElem?_ofFn, i.isLt] using eq
+
+/-- Pin the independent verifier inputs in the abstract predicate, including the ordering. -/
+theorem verify_iff (scope : Scope) (keys : Fin n → Key) (prev : Fin n → Commit) (r : Decoded n) :
+    verify scope (List.ofFn keys) (List.ofFn prev) r = true ↔
+    (∀ i, (Ed448.decode (keys i).val).isSome = true) ∧
+    signedChainedErasureVerify (filled 32 0) (filled 57 0) tag coreDigest (signed scope)
+      keys prev r.receipt := by
+  constructor
+  · intro h
+    obtain ⟨hk, hp, valid, sound⟩ := verify_sound h
+    rw [← ordered_injective hk, ← ordered_injective hp]
+    exact ⟨valid, sound⟩
+  · rintro ⟨valid, knz, dk, keysEq, pnz, dp, prevEq, moved, sigs,
+      _, nz, dc, ⟨sum, someRow⟩, tags, val, mac, state⟩
+    have hk : r.keys = keys := funext keysEq
+    have hp : r.prevCommits = prev := funext prevEq
+    subst keys prev
+    simp only [verify, Bool.and_eq_true, distinct_iff, decide_eq_true_eq, List.all_eq_true,
+      List.any_eq_true, List.mem_finRange, true_implies, true_and]
+    exact ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨nz, dc⟩, sum⟩, someRow⟩, tags⟩, val⟩, mac⟩, state⟩,
+      ⟨⟨⟨pnz, dp⟩, trivial⟩, moved⟩⟩, ⟨⟨⟨knz, dk⟩, trivial⟩, valid⟩⟩, sigs⟩
+
+/-- Settlement adds both job equalities to scoped signature, chain, and algebraic verification. -/
+theorem verifySettlement_iff (scope : Scope) (keys : Fin n → Key) (prev : Fin n → Commit) (r : Decoded n) :
+    verifySettlement scope (List.ofFn keys) (List.ofFn prev) r = true ↔
+    r.realm = scope.jobId ∧ r.target = scope.jobId ∧
+    (∀ i, (Ed448.decode (keys i).val).isSome = true) ∧
+    signedChainedErasureVerify (filled 32 0) (filled 57 0) tag coreDigest (signed scope)
+      keys prev r.receipt := by
+  simp only [verifySettlement, Bool.and_eq_true, beq_iff_eq, verify_iff, and_assoc]
+
+/-- With the existing live-state execution relation, the accepted rows force the actual
+hidden-key residual to vanish. -/
+theorem settlement_sound {scope : Scope} {keys : Fin n → Key} {prev : Fin n → Commit}
+    {r : Decoded n} (h : verifySettlement scope (List.ofFn keys) (List.ofFn prev) r = true)
+    (i : Fin n) (values macs alpha : Fin n → Fp61Ext5)
+    (exec : LiveStateMacExecution i values macs alpha r.pi) :
+    r.realm = scope.jobId ∧ r.target = scope.jobId ∧
+    r.prevCommits = prev ∧ r.commits i ≠ prev i ∧
+    Ed448.verify (keys i) (attest scope r.message) (r.signatures i) = true ∧
+    ext5StateMacResidual (corruptAlphaSum i alpha) (corruptValErr i values r.pi)
+      (corruptMacErr i macs alpha r.pi) (alpha i) = zeroFp61Ext5 := by
+  obtain ⟨realm, target, _, sound⟩ := (verifySettlement_iff scope keys prev r).mp h
+  have residual := signed_chained_erasure_blocks_lazy_and_stale.2.2.1
+    (filled 32 0) (filled 57 0) tag coreDigest (signed scope) keys prev i values macs alpha r.receipt exec sound
+  obtain ⟨_, _, _, _, _, eq, moved, sigs, _⟩ := sound
+  exact ⟨realm, target, funext eq, fun he => moved i (he.trans (eq i).symm), sigs i, residual⟩
+
+attribute [local instance] ext5CommRing
+
+/-- Parameterize an authentic sharing of the aggregate live MAC by the other parties' shares.
+This is the algebraic sharing invariant, independent of how the shares were distributed. -/
+def dealtMacs (i : Fin n) (values alpha others : Fin n → Fp61Ext5) : Fin n → Fp61Ext5 :=
+  sharingFromCorruptR i (mulFp61Ext5 (ext5Sum n alpha) (ext5Sum n values)) others
+
+/-- The honest custodian sends its own live share during the trip reveal and subtracts its
+MAC key share times the *reported* sum during the sigma reveal. Other messages are arbitrary. -/
+def liveRows (i : Fin n) (values alpha others : Fin n → Fp61Ext5)
+    (messages : Fin n → Fin 4 → Fp61Ext5) : Fin n → Fin 4 → Fp61Ext5 :=
+  let reported := fun j => if j = i then values i else messages j 2
+  let sigma := subFp61Ext5 (dealtMacs i values alpha others i) (mulFp61Ext5 (alpha i) (ext5Sum n reported))
+  fun j k => if k = 2 then reported j else if j = i ∧ k = 3 then sigma else messages j k
+
+theorem liveRows_execution (i : Fin n) (values alpha others : Fin n → Fp61Ext5)
+    (messages : Fin n → Fin 4 → Fp61Ext5) :
+    LiveStateMacExecution i values (dealtMacs i values alpha others) alpha
+      (liveRows i values alpha others messages) :=
+  ⟨reconN_dealt i _ _, by simp [liveRows], by simp [liveRows]⟩
+
+/-- No MAC execution premise is needed for receipts populated by those two reveals. -/
+theorem settlement_dealt {scope : Scope} {keys : Fin n → Key} {prev : Fin n → Commit}
+    {r : Decoded n} (h : verifySettlement scope (List.ofFn keys) (List.ofFn prev) r = true)
+    (i : Fin n) (values alpha others : Fin n → Fp61Ext5) (messages : Fin n → Fin 4 → Fp61Ext5)
+    (rowsEq : r.pi = liveRows i values alpha others messages) :
+    ext5StateMacResidual (corruptAlphaSum i alpha) (corruptValErr i values r.pi)
+      (corruptMacErr i (dealtMacs i values alpha others) alpha r.pi) (alpha i) = zeroFp61Ext5 := by
+  have exec := liveRows_execution i values alpha others messages
+  rw [← rowsEq] at exec
+  exact (settlement_sound h i values _ alpha exec).2.2.2.2.2
+
+theorem settlement_rejects_wrong_job (scope : Scope) (committee : List Key) (prev : List Commit)
+    (r : Decoded n) (bad : r.realm ≠ scope.jobId ∨ r.target ≠ scope.jobId) :
+    verifySettlement scope committee prev r = false := by
+  rcases bad with h | h <;> simp [verifySettlement, h]
+
+theorem no_65th_custodian : ¬ Nonempty (Decoded 65) := by
+  rintro ⟨r⟩
+  exact absurd r.upper (by decide)
+
+#assert_std_axioms coreBytes_length Decoded.bytes_length verify_sound verify_iff verifySettlement_iff settlement_sound
+  liveRows_execution settlement_dealt settlement_rejects_wrong_job no_65th_custodian
+
+/-- Two-custodian interoperability vector from `wire_parity.rs`. The opened fingerprint is one.
+All commitments and signatures are ordered. The signed program is 32 bytes of 0xAB. -/
+private def sampleReceipt : Decoded 2 :=
+  let prev := fun (i : Fin 2) => filled 32 (16 + i.val.toUInt8)
+  let next := fun (i : Fin 2) => filled 32 (128 + i.val.toUInt8)
+  let pi := fun (i : Fin 2) (j : Fin 4) =>
+    if i = 0 ∧ j = 2 then oneFp61Ext5 else zeroFp61Ext5
+  let keys : Fin 2 → Key := fun i => if i = 0 then
+      ⟨[0xe9, 0x04, 0xec, 0xf6, 0x43, 0x93, 0x97, 0x09, 0x4c, 0xd8, 0xf6, 0x89, 0x17, 0x58, 0xdb, 0x20,
+        0x04, 0xac, 0xeb, 0x79, 0xa0, 0xbb, 0x40, 0x19, 0xbd, 0x09, 0xa9, 0xe5, 0xd7, 0xc0, 0xb9, 0xc3,
+        0xfd, 0xfd, 0x05, 0xf8, 0xd8, 0x59, 0xb7, 0x9d, 0x31, 0xff, 0x5e, 0x59, 0xa0, 0x16, 0x34, 0x45,
+        0x23, 0x0d, 0x13, 0x04, 0x0a, 0xfb, 0x7f, 0xab, 0x80], by decide⟩
+    else
+      ⟨[0x23, 0xd8, 0xd4, 0x32, 0xf3, 0xfc, 0x89, 0xdb, 0x52, 0x04, 0x0d, 0x11, 0x41, 0x5e, 0xd6, 0x91,
+        0x4d, 0xa3, 0x8a, 0xe8, 0x5f, 0xec, 0xf1, 0x78, 0xd9, 0x54, 0x62, 0x51, 0xdb, 0x26, 0x6d, 0xd2,
+        0xb6, 0xdc, 0x08, 0x9a, 0x1c, 0xf0, 0x38, 0x51, 0x2b, 0xa1, 0x95, 0xc8, 0xd4, 0x01, 0x6a, 0xe3,
+        0x15, 0xa5, 0x31, 0x52, 0x26, 0xf2, 0x1f, 0x6c, 0x80], by decide⟩
+  let sigs : Fin 2 → Signature := fun i => if i = 0 then
+      ⟨[0x89, 0xbb, 0x5c, 0xf1, 0x32, 0xe2, 0x47, 0xfc, 0x79, 0x14, 0xa2, 0x7d, 0x29, 0x8a, 0x99, 0xff,
+        0x54, 0x01, 0x04, 0x45, 0x9c, 0xa2, 0x84, 0xe1, 0xbd, 0x82, 0xba, 0x26, 0x94, 0x7e, 0x71, 0x6d,
+        0x94, 0x08, 0xf2, 0x4b, 0x6a, 0x2c, 0xe1, 0x66, 0xba, 0xf4, 0xe7, 0x47, 0x3c, 0x11, 0x20, 0x59,
+        0x5b, 0x3e, 0x6d, 0xf2, 0xe1, 0xb5, 0x5e, 0x1e, 0x00, 0x62, 0xd7, 0x61, 0x0e, 0xbc, 0xa6, 0x21,
+        0xed, 0xdf, 0x3b, 0x01, 0xfd, 0x6f, 0x61, 0x0a, 0x30, 0x70, 0x3c, 0x4e, 0x42, 0x7c, 0xab, 0xec,
+        0xb5, 0x9a, 0x0e, 0xf1, 0xb9, 0xaa, 0x15, 0xb1, 0x06, 0x36, 0xfc, 0xdc, 0xda, 0x36, 0x78, 0x01,
+        0xe7, 0x7c, 0x48, 0x15, 0x2a, 0x6a, 0xfe, 0x0b, 0xe7, 0x4b, 0x2b, 0x02, 0x77, 0x9f, 0x6c, 0x90,
+        0x19, 0x00], by decide⟩
+    else
+      ⟨[0x98, 0x0b, 0x11, 0x17, 0xb6, 0xbd, 0xd3, 0x2a, 0x1c, 0xf3, 0x25, 0xaf, 0xea, 0x28, 0xd2, 0x22,
+        0x12, 0x22, 0xe0, 0xfe, 0x69, 0x2a, 0x31, 0x23, 0x49, 0xe8, 0x09, 0x7f, 0x72, 0x1b, 0xe9, 0x38,
+        0xc6, 0x63, 0xb1, 0xf4, 0x4a, 0xf6, 0x71, 0xc7, 0x95, 0x4d, 0x3e, 0x1f, 0x23, 0x03, 0x14, 0x74,
+        0x9a, 0x6d, 0xd4, 0x95, 0xa3, 0x83, 0x1c, 0x89, 0x80, 0x77, 0x7e, 0x79, 0x57, 0x6c, 0x89, 0xd9,
+        0x31, 0x63, 0xf3, 0xd9, 0x60, 0x30, 0xd0, 0xc6, 0x56, 0x8e, 0x6e, 0x4b, 0xbe, 0xed, 0x4a, 0xd9,
+        0x54, 0xa7, 0x4a, 0xe8, 0x7c, 0xc4, 0xaf, 0x45, 0x13, 0xd8, 0x66, 0x8d, 0x84, 0x47, 0x43, 0xc1,
+        0xdb, 0x06, 0xe6, 0x79, 0x68, 0xc0, 0x60, 0x6a, 0x3f, 0x59, 0x96, 0xae, 0x0c, 0x21, 0xfc, 0x04,
+        0x35, 0x00], by decide⟩
+  ⟨by decide, by decide, 77, 77, prev, next, pi, (fun i => tag prev i 77 77 next pi), keys, sigs⟩
+
+#guard (attest ⟨filled 32 0xAB, 77⟩ sampleReceipt.message).val ==
+  Dsig.Emit.MlDsa.hexBytes "b92a49d145f3644b84897f91ec0fb27a5845c3d423d470431a30b30caa1ed140"
+#guard verifySettlement ⟨filled 32 0xAB, 77⟩ (List.ofFn sampleReceipt.keys)
+  (List.ofFn sampleReceipt.prevCommits) sampleReceipt
+#guard !(verify ⟨filled 32 0xAC, 77⟩ (List.ofFn sampleReceipt.keys)
+  (List.ofFn sampleReceipt.prevCommits) sampleReceipt)
+#guard !(verify ⟨filled 32 0xAB, 78⟩ (List.ofFn sampleReceipt.keys)
+  (List.ofFn sampleReceipt.prevCommits) sampleReceipt)
+
+end Wire
+
 
 /-! ## 5. Kernel Axiom Audit -/
 
