@@ -476,6 +476,120 @@ theorem failed_canary_retires (r : Request) (k : Nat) (later : List Op) :
   rw [retired_absorbs _ h]
   exact ⟨h, rfl⟩
 
+/-! ### The verdict of `verifyBatch` in the count and in the retirement -/
+
+/-- `n` slots with one canary, at position `i`, built from `u` and opened with seed `s`. -/
+def oneCanary (n i u s : Nat) : List Slot :=
+  (List.range n).map fun j => if j = i then Slot.canary u (some s) else Slot.real
+
+/-- Both polynomials of a reply have `n` coefficients, all canonical. -/
+def Reply.WellFormed (n : Nat) (a : Reply) : Prop :=
+  a.c0.length = n ∧ a.c1.length = n ∧ ∀ v ∈ a.c0 ++ a.c1, v < qStream58
+
+private theorem verifyBatch_map (n : Nat) (encrypt : Nat → Nat → Reply) (slot : Nat → Slot)
+    (reply : Nat → Reply) : ∀ js : List Nat,
+      verifyBatch n encrypt (js.map slot) (js.map fun j => some (reply j)) =
+        js.all fun j => checkSlot n encrypt (slot j) (some (reply j))
+  | [] => rfl
+  | j :: js => by
+    show (checkSlot n encrypt (slot j) (some (reply j)) &&
+      verifyBatch n encrypt (js.map slot) (js.map fun j => some (reply j))) = _
+    rw [verifyBatch_map n encrypt slot reply js]
+    rfl
+
+/-- **One canary among well-formed replies: `verifyBatch` is `accepts`
+(`verifyBatch_oneCanary`)**: with the canary at position `i` and every reply of the batch present
+and well-formed, the batch verifier's verdict is the equality test of the reply at `i` against the
+encryption recomputed from the canary's seed. -/
+theorem verifyBatch_oneCanary (N : Nat) (encrypt : Nat → Nat → Reply) (n i u s : Nat) (hi : i < n)
+    (reply : Nat → Reply) (hwf : ∀ j, j < n → (reply j).WellFormed N) :
+    verifyBatch N encrypt (oneCanary n i u s) ((List.range n).map fun j => some (reply j)) =
+      accepts [i] (fun _ => encrypt u s) reply := by
+  unfold oneCanary
+  rw [verifyBatch_map]
+  have hreal : ∀ j, j < n → j ≠ i →
+      checkSlot N encrypt (if j = i then Slot.canary u (some s) else Slot.real) (some (reply j)) =
+        true := by
+    intro j hj hne
+    rw [ite_eq_right hne, checkSlot_iff]
+    exact ⟨reply j, rfl, (hwf j hj).1, (hwf j hj).2.1, (hwf j hj).2.2, fun _ _ h => nomatch h⟩
+  have hcan : checkSlot N encrypt (if i = i then Slot.canary u (some s) else Slot.real)
+      (some (reply i)) = decide (reply i = encrypt u s) := by
+    rw [ite_eq_left rfl, Bool.eq_iff_iff, checkSlot_iff, decide_eq_true_iff]
+    constructor
+    · rintro ⟨a, ha, -, -, -, hc⟩
+      obtain ⟨s', hs', he⟩ := hc u (some s) rfl
+      cases hs'
+      cases ha
+      exact he.symm
+    · intro he
+      exact ⟨reply i, rfl, (hwf i hi).1, (hwf i hi).2.1, (hwf i hi).2.2,
+        fun u' seed h => by cases h; exact ⟨s, rfl, he.symm⟩⟩
+  have hacc : accepts [i] (fun _ => encrypt u s) reply = decide (reply i = encrypt u s) := by
+    simp [accepts]
+  rw [hacc, ← hcan, Bool.eq_iff_iff, List.all_eq_true]
+  constructor
+  · exact fun h => h i (List.mem_range.mpr hi)
+  · intro h j hj
+    by_cases hji : j = i
+    · rw [hji]
+      exact h
+    · exact hreal j (List.mem_range.mp hj) hji
+
+/-- **The placement count, on the batch verifier (`single_canary_batch_accepting_positions`)**:
+`reply i j` is what comes back at position `j` when the canary stands at `i`. Among the `n`
+placements, the batch verifier accepts in `n` minus the number of placements whose canary was
+answered wrongly. -/
+theorem single_canary_batch_accepting_positions (N : Nat) (encrypt : Nat → Nat → Reply)
+    (n u s : Nat) (reply : Nat → Nat → Reply)
+    (hwf : ∀ i j, i < n → j < n → (reply i j).WellFormed N) :
+    rangeSum n (fun i =>
+      if verifyBatch N encrypt (oneCanary n i u s) ((List.range n).map fun j => some (reply i j))
+      then 1 else 0) =
+      (n : Int) - rangeSum n (fun i => if reply i i = encrypt u s then 0 else 1) := by
+  rw [← single_canary_accepting_positions n (fun _ => encrypt u s) (fun i => reply i i)]
+  apply rangeSum_congr
+  intro i hi
+  rw [verifyBatch_oneCanary N encrypt n i u s hi (reply i) (fun j hj => hwf i j hi hj)]
+  simp [accepts]
+
+/-- A lookup round as the request sees it: the batch's size and the verdict of `verifyBatch` on it. -/
+def batchOp (n : Nat) (encrypt : Nat → Nat → Reply) (slots : List Slot)
+    (answers : List (Option Reply)) : Op :=
+  .lookup slots.length (verifyBatch n encrypt slots answers)
+
+/-- **A wrong canary reply ends the request (`wrong_canary_reply_retires`)**: when the reply at the
+canary's position is not the recomputed encryption, the round erases the key, and nothing that
+follows restores it or sends another query. -/
+theorem wrong_canary_reply_retires (N : Nat) (encrypt : Nat → Nat → Reply) (n i u s : Nat)
+    (hi : i < n) (reply : Nat → Reply) (hwf : ∀ j, j < n → (reply j).WellFormed N)
+    (hbad : reply i ≠ encrypt u s) (r : Request) (later : List Op) :
+    let round := batchOp N encrypt (oneCanary n i u s) ((List.range n).map fun j => some (reply j))
+    (run (step r round) later).key = none ∧ (run (step r round) later).sent = (step r round).sent := by
+  intro round
+  have hv : verifyBatch N encrypt (oneCanary n i u s) ((List.range n).map fun j => some (reply j)) =
+      false := by
+    rw [verifyBatch_oneCanary N encrypt n i u s hi reply hwf]
+    simp [accepts, hbad]
+  have hr : round = .lookup (oneCanary n i u s).length false := by
+    show Op.lookup _ (verifyBatch N encrypt (oneCanary n i u s)
+      ((List.range n).map fun j => some (reply j))) = _
+    rw [hv]
+  rw [hr]
+  exact failed_canary_retires r _ later
+
+/-- With the canary at position 1 of three, the same replies pass when the canary's is the
+recomputation and retire the request when it is off by one coefficient. -/
+#tooth canary_round_retires :
+    let enc := fun u s => Reply.mk [u] [s]
+    let slots := oneCanary 3 1 7 5
+    let good := [some (enc 0 0), some (enc 7 5), some (enc 2 2)]
+    let bad := [some (enc 0 0), some (enc 7 6), some (enc 2 2)]
+    let r : Request := ⟨some 9, 0⟩
+    (step r (batchOp 1 enc slots good)).key = some 9 ∧
+    (step r (batchOp 1 enc slots bad)).key = none := by
+  decide +kernel
+
 /-! ## 7. Gated product through two lookups -/
 
 theorem quarter_square (a b : Int) : (a + b) * (a + b) / 4 - (a - b) * (a - b) / 4 = a * b := by
@@ -511,5 +625,7 @@ theorem quarter_square_mod (M a b : Int) :
 #audit_hfhss_theorem quarter_square_mod
 
 #assert_std_axioms digits_spec gadget_covers five_digits_overflow checkSlot_iff canary_accepts_iff canary_mutations
+#assert_std_axioms verifyBatch_oneCanary single_canary_batch_accepting_positions
+  wrong_canary_reply_retires canary_round_retires
 
 end Hfhss.HalfServerFhe
