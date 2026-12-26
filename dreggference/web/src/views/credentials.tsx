@@ -29,6 +29,9 @@ const NAMES = ["Age", "Region", "Person", "Accredited", "Day of issue", "Serial 
 const reads = (i: number, v: string) => i === 1 ? `${v} (ISO 3166-1)` : i === 2 || i === 3 ? (v === "1" ? "yes" : "no") : i === 4 ? new Date(Number(v) * 86_400_000).toLocaleDateString(undefined, { timeZone: "UTC" }) : v;
 const DOORS: Record<Door, string> = { faucet: "The faucet", poll: "The poll", pool: "The gated pool" };
 
+type Listed = Awaited<ReturnType<Session["credentials"]["list"]>>;
+type Whole = Awaited<ReturnType<Session["credentials"]["whole"]>>;
+
 export function Credentials(p: { chain: Chain; session: Session; at: string }) {
   const { chain, session } = p;
 
@@ -46,12 +49,12 @@ export function Credentials(p: { chain: Chain; session: Session; at: string }) {
   });
   /** The same, as the issuer's list stands: the wallet is asked again in a new era and when somebody enrols. */
   const identity = createMemo(() => { const w = whose(), d = now(); return w && d ? JSON.stringify([w, d.era, d.enrolled]) : undefined; });
-  const [held, { refetch: again }] = createResource(identity, async () => {
+  const [held, { refetch: again }] = createResource(identity, async (_, { value }: { value: { of: string | undefined; result: { all: Listed; whole: Whole } | { error: string } } | undefined }) => {
     const of = whose();
     try {
       const [all, whole] = await Promise.all([session.credentials.list(), session.credentials.whole()]);
       return { of, result: { all, whole } };
-    } catch (e) { return { of, result: { error: said(e) } }; }
+    } catch (e) { return value?.of === of && value && !("error" in value.result) ? value : { of, result: { error: said(e) } }; }
   });
   // What the wallet said last stands while it is asked again. The issuer's count moves whenever anybody enrols, and the wallet answers late while it proves:
   // a vote or a claim in progress keeps its form and what came of it.

@@ -224,6 +224,14 @@ row("credential: a test credential, a vote that is counted, and a claim that is 
     await mine.getByRole("button", { name: "The faucet", exact: true }).click();
     await v.said(panel("The faucet, once a day for each credential"), "Claim for my account", /^The faucet pays /);
   }
+  // The node may fail to say how the issuer stands, for as long as it takes in a batch. What came of the visitor's act stays on the page.
+  const last = page.locator("main .outcome[data-is=done]").last(), told = await last.innerText();
+  let failed = 0;
+  await page.route(NODE + "/credentials", r => { failed++; return r.fulfill({ status: 400, contentType: "application/json", headers: { "access-control-allow-origin": "*" }, body: '{"error":"it does not have the state of this ledger yet: ask again"}' }); });
+  await until("the page reads the issuer again", () => failed >= 10, 90_000);
+  await sleep(1_000);
+  assert.equal(await last.innerText({ timeout: 2_000 }).catch(() => "(gone)"), told, "a reading that failed took away what came of the act");
+  await page.unroute(NODE + "/credentials");
   await v.end();
 });
 

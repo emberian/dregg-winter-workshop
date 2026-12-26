@@ -225,7 +225,12 @@ function make(chain: Chain) {
   // The issuer can be unavailable while the account index is complete.
   const [desk, { refetch: refreshIssuer }] = createResource(
     () => chain.network() && chain.runs().credentials && chain.state() ? chain.url() + "/" + chain.state()!.batches : undefined,
-    async () => ({ network: chain.network(), result: await chain.node().credentials().catch(e => ({ error: said(e) })) }),
+    async (_, { value }: { value: { network: ReturnType<Chain["network"]>; result: NodeDesk | { error: string } } | undefined }) => {
+      const network = chain.network();
+      // One reading that fails leaves what was read last: a page that is emptied for it loses the visitor's form, and what came of a vote or a claim.
+      try { return { network, result: await chain.node().credentials() }; }
+      catch (e) { return value?.network === network && value && !("error" in value.result) ? value : { network, result: { error: said(e) } }; }
+    },
   );
   const issuerResult = () => desk.latest?.network === chain.network() ? desk.latest?.result : undefined;
   const issuer = () => { const d = issuerResult(); return d && !("error" in d) ? d : undefined; };
