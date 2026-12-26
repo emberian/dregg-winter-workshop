@@ -200,27 +200,30 @@ impl Graph {
         self.prod([a, b])
     }
 
-    fn args(&self, i: Id) -> Vec<Id> {
-        match self.get(i) {
-            Node::Sum(_, t) => t.iter().map(|t| t.0).collect(),
-            Node::Prod(f) => f.clone(),
-            Node::Loop(l) => l.args.clone(),
-            Node::Out(l, _) => vec![*l],
-            _ => Vec::new(),
-        }
+    /// Walk edges in either direction without copying a node's arguments.
+    fn args(&self, i: Id) -> impl DoubleEndedIterator<Item = Id> + '_ {
+        let (terms, ids): (&[(Id, E)], &[Id]) = match self.get(i) {
+            Node::Sum(_, t) => (t, &[]),
+            Node::Prod(f) => (&[], f),
+            Node::Loop(l) => (&[], &l.args),
+            Node::Out(l, _) => (&[], core::slice::from_ref(l)),
+            _ => (&[], &[]),
+        };
+        terms.iter().map(|t| t.0).chain(ids.iter().copied())
     }
 
     /// The values `roots` need, each after its arguments.
     pub fn order(&self, roots: &[Id]) -> Vec<Id> {
         let (mut seen, mut out) = (vec![false; self.nodes.len()], Vec::new());
+        let mut stack = Vec::new();
         for &r in roots {
-            let mut stack = vec![(r, false)];
+            stack.push((r, false));
             while let Some((x, done)) = stack.pop() {
                 if done {
                     out.push(x);
                 } else if !core::mem::replace(&mut seen[x as usize], true) {
                     stack.push((x, true));
-                    stack.extend(self.args(x).into_iter().rev().filter(|a| !seen[*a as usize]).map(|a| (a, false)));
+                    stack.extend(self.args(x).rev().filter(|a| !seen[*a as usize]).map(|a| (a, false)));
                 }
             }
         }
@@ -232,7 +235,7 @@ impl Graph {
         let mut n = vec![0; self.nodes.len()];
         roots.iter().for_each(|r| n[*r as usize] += 1);
         for x in self.order(roots) {
-            self.args(x).iter().for_each(|a| n[*a as usize] += 1);
+            self.args(x).for_each(|a| n[a as usize] += 1);
         }
         n
     }
@@ -519,4 +522,19 @@ pub fn shrink(mut g: Graph, mut roots: Vec<Id>) -> (Graph, Vec<Id>) {
         (g, roots) = f(&g, &roots);
     }
     (g, roots)
+}
+
+#[test]
+fn ordered_arguments_keep_repeated_edges_and_shared_roots() {
+    let mut g = Graph::default();
+    let a = g.put(Node::Arg(0));
+    let b = g.put(Node::Arg(1));
+    let sum = g.put(Node::Sum(ZERO, vec![(a, ONE), (b, ONE)]));
+    let product = g.put(Node::Prod(vec![a, a, sum]));
+    let call = g.put(Node::Loop(Box::new(Loop { kind: Kind::Dot, args: vec![product, b, sum, b], at: (0, 0) })));
+    let out = g.put(Node::Out(call, 0));
+    let roots = [out, product, out];
+    assert!(g.args(call).rev().eq([b, sum, b, product]));
+    assert_eq!(g.order(&roots), [a, b, sum, product, call, out]);
+    assert_eq!(g.uses(&roots), [3, 3, 2, 2, 1, 2]);
 }
