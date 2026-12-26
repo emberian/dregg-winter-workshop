@@ -2,6 +2,8 @@
 import SolanaLift.Crank.Upload
 import SolanaLift.Vault.Dispatch
 import SolanaLift.Vault.Trace
+import SolanaLift.Ran.Plain
+import Dsig.Tooth
 
 /-!
 # What a piece of a proof does to its check
@@ -275,12 +277,55 @@ theorem asks_ok (B : Began g0 g c A L D l) (h : writeAsks.eval S fs (n + 1) d g 
   · rw [show yI = V 1 2 from rfl, o9 2 (by decide) (by decide), un]; exact w5'
   · rw [← qv, un]; exact w9
 
-/-- **What a call of `write` does.** Its piece's mark was set, and no byte outside of the heap changes; or it was not, and the piece's bytes in the check and its mark's word are all that changes, and the mark
-is set. The piece lies in the account's data, after the check's first forty words. -/
-theorem write_wrote (T : Tidy' S) (B : Began g0 g c A L D l) (h : write.eval S fs (n + 1) d g = .ok g') : c = 2 ∧ ∃ W P f i m0, Piece g (A 1) D l W P f i ∧ wd g (markAt (A 1) i) = some m0 ∧
+/-- A successful copy reads the full source and replaces the destination
+with exactly those bytes. The frame alone would permit a no-op. -/
+def Copies (S : Runtime) : Prop :=
+  ∀ a b n g r g', Flat g → S Vault.sysMemcpy [a, b, n] g = some (r, g') →
+    Readable g b n.toNat ∧ Readable g' a n.toNat ∧
+    bytesAt g' a n.toNat = bytesAt g b n.toNat
+
+/-- The runtime used for sBPF runs meets the copy contract for every
+clock, rent schedule and invocation handler. -/
+theorem runtime_copies (clock : Svm.ClockSysvar) (rent : Svm.RentSysvar)
+    (inv : List UInt64 → GuestMem → Option (UInt64 × GuestMem)) :
+    Copies (Ran.runtimeOf clock rent inv) := by
+  intro a b n g r g' F h
+  replace h := (Ran.runtime_some (by decide) h).2
+  rw [Ran.plain_copy, Ran.doCopy] at h
+  split at h
+  · rename_i good
+    have w := (Ran.wrote h).2
+    obtain ⟨k, e⟩ := Vault.write_ok F w
+    obtain ⟨f, high⟩ := write_fill w
+    have rd := (fill_ok _ F high f).2.1
+    rw [UInt64.ofNat_toNat, bytesAt_length] at rd
+    rw [bytesAt_length] at e
+    exact ⟨good.1, by unfold Readable; rw [k.rd]; exact rd, e⟩
+  · cases h
+
+/-- The whole piece is readable at both ends, and each marked byte is
+the submitted byte, even after storing the mark. -/
+structure Uploaded (g g' : GuestMem) (src dst len : Nat) : Prop where
+  source : Readable g (.ofNat src) len
+  destination : Readable g' (.ofNat dst) len
+  byte : ∀ j, j < len → (memOf g').byte (.ofNat (dst + j)) = (memOf g).byte (.ofNat (src + j))
+
+#tooth tooth_changed_piece_byte : ∀ {g g' : GuestMem} {src dst len j : Nat},
+    j < len → (memOf g').byte (.ofNat (dst + j)) ≠ (memOf g).byte (.ofNat (src + j)) →
+    ¬ Uploaded g g' src dst len := fun hj ne u => ne (u.byte _ hj)
+
+/-- A repeated write preserves the mark word and every byte of the previous
+piece. A fresh write copies each payload byte into the check and sets its mark.
+The piece lies in the account data after the first forty words. -/
+theorem write_wrote (T : Tidy' S) (C : Copies S) (B : Began g0 g c A L D l) (h : write.eval S fs (n + 1) d g = .ok g') : c = 2 ∧ ∃ W P f i m0, Piece g (A 1) D l W P f i ∧ wd g (markAt (A 1) i) = some m0 ∧
     A 1 + aData + 8 * cLen ≤ pieceAt (A 1) W P f i ∧ pieceAt (A 1) W P f i + (l - 13) ≤ A 1 + aData + L 1 ∧
-    ((m0 >>> UInt64.ofNat (i % 64) &&& 1 = 1 ∧ Keeps upW g g') ∨
-     (m0 >>> UInt64.ofNat (i % 64) &&& 1 ≠ 1 ∧ Keeps (upW ++ [(pieceAt (A 1) W P f i, l - 13), (markAt (A 1) i, 8)]) g g' ∧ wd g' (markAt (A 1) i) = some (m0 ||| (1 : UInt64) <<< UInt64.ofNat (i % 64)))) := by
+    ((m0 >>> UInt64.ofNat (i % 64) &&& 1 = 1 ∧ Keeps upW g g' ∧
+      wd g' (markAt (A 1) i) = some m0 ∧
+      ∀ j, j < l - 13 → (memOf g').byte (.ofNat (pieceAt (A 1) W P f i + j)) =
+        (memOf g).byte (.ofNat (pieceAt (A 1) W P f i + j))) ∨
+     (m0 >>> UInt64.ofNat (i % 64) &&& 1 ≠ 1 ∧ Keeps (upW ++ [(pieceAt (A 1) W P f i, l - 13), (markAt (A 1) i, 8)]) g g' ∧
+      wd g' (markAt (A 1) i) = some (m0 ||| (1 : UInt64) <<< UInt64.ofNat (i % 64)) ∧
+      Uploaded g g' (D + 13) (pieceAt (A 1) W P f i) (l - 13))) := by
   obtain ⟨m, h1, h2⟩ := Res.bind_ok (show (writeAsks.eval S fs (n + 1) d g).bind (fun g => (Stm.unless _ _).eval S fs (n + 1) d g) = .ok g' from h)
   obtain ⟨rfl, W, P, f, i, p, K, e1, e2, e3, e4, e5⟩ := asks_ok B h1
   have h1c : (1 : Nat) < 2 := by decide
@@ -336,14 +381,23 @@ theorem write_wrote (T : Tidy' S) (B : Began g0 g c A L D l) (h : write.eval S f
   · obtain rfl := e.symm
     obtain ⟨x, ex, ey⟩ := eq_held u
     rw [show (band (shr (w8 (at_ yMark)) (band (at_ yI) 63)) 1).val m = _ from t] at ex
-    cases ey; exact .inl ⟨Option.some.inj ex, K⟩
+    cases ey
+    refine .inl ⟨Option.some.inj ex, K, same.trans hm, fun j hj => K.byte _ ?_⟩
+    rintro ⟨x, hx, _, h⟩
+    cases List.mem_singleton.1 hx
+    simp only [v0] at h
+    rw [lit_toNat (by omega)] at h
+    omega
   · obtain ⟨x, y, ex, ey, ne⟩ := eq_false u
     rw [show (band (shr (w8 (at_ yMark)) (band (at_ yI) 63)) 1).val m = _ from t] at ex
     cases ey; cases ex
     refine .inr ⟨ne, ?_⟩
     obtain ⟨m', h4, h5⟩ := Res.bind_ok (show ((copyN (acct 1 + lit aData + shl (at_ yFrom) 3 + at_ yAt) (ixd + 13) (at_ yN)).eval S fs (n + 1) d m).bind (fun g => (Stm.st .b8 (at_ yMark) 0 _).eval S fs (n + 1) d g) = .ok g' from h3)
     -- The piece.
-    have K1 : Keeps [(pieceAt (A 1) W P f i, l - 13)] m m' := by
+    obtain ⟨K1, src, dst, copied⟩ : Keeps [(pieceAt (A 1) W P f i, l - 13)] m m' ∧
+        Readable m (.ofNat (D + 13)) (l - 13) ∧
+        Readable m' (.ofNat (pieceAt (A 1) W P f i)) (l - 13) ∧
+        bytesAt m' (.ofNat (pieceAt (A 1) W P f i)) (l - 13) = bytesAt m (.ofNat (D + 13)) (l - 13) := by
       have h4 := Res.of_ok h4
       obtain ⟨vs, hv, ⟨r, q⟩, hs, h4⟩ : ∃ vs, vals m [acct 1 + lit aData + shl (at_ yFrom) 3 + at_ yAt, ixd + 13, at_ yN] = some vs ∧ ∃ x, S Vault.sysMemcpy vs m = some x ∧ (if x.1 = 0 then some x.2 else none) = some m' := by
         simpa only [Option.bind_eq_some_iff] using h4
@@ -362,9 +416,19 @@ theorem write_wrote (T : Tidy' S) (B : Began g0 g c A L D l) (h : write.eval S f
         have av : a.toNat = pieceAt (A 1) W P f i := by
           rw [ha, UInt64.toNat_add, UInt64.toNat_add, UInt64.toNat_add, shl3 (by rw [lit_toNat (by omega)]; omega), lit_toNat (by omega), lit_toNat (by omega), lit_toNat (by omega), lit_toNat (by simp only [pc]; omega), atv, ad, pc]
           omega
-        have := T.moves _ _ _ _ _ _ _ (.inr rfl) K.flat hs
-        rw [av, lit_toNat (by omega), show min (8 * (P - f) - i * piece) piece = l - 13 by rw [pc]; omega] at this
-        exact this
+        have bv : b = UInt64.ofNat (D + 13) := by
+          have q : (ixd + 13).val m = ((at_ dataAt).val m).map (· + 13) := by
+            show ((at_ dataAt).val m).bind (fun x => some (x + 13)) = _
+            cases (at_ dataAt).val m <;> rfl
+          rw [q, at_val, table_wd B K (p := dataAt) (by decide), B.walked.data] at hb
+          exact (Option.some.inj hb).symm.trans (ofNat_add D 13)
+        have moved := T.moves _ _ _ _ _ _ _ (.inr rfl) K.flat hs
+        have bytes := C _ _ _ _ _ _ K.flat hs
+        have len : (UInt64.ofNat (min (8 * (P - f) - i * piece) piece)).toNat = l - 13 := by
+          rw [lit_toNat (by omega), pc]; omega
+        rw [av, len] at moved
+        rw [len, bv, show a = .ofNat (pieceAt (A 1) W P f i) by rw [← av, UInt64.ofNat_toNat]] at bytes
+        exact ⟨moved, bytes⟩
       · cases h4
     -- The mark.
     have o1 : ∀ x ∈ [(pieceAt (A 1) W P f i, l - 13)], input ≤ x.1 := fun x hx => by cases List.mem_singleton.1 hx; simp only [atv]; omega
@@ -387,9 +451,27 @@ theorem write_wrote (T : Tidy' S) (B : Began g0 g c A L D l) (h : write.eval S f
     simp only [Option.bind_some, off_zero, UInt64.add_zero] at h5
     have ks := store_keeps K1.flat h5
     rw [lit_toNat (by omega)] at ks
-    refine ⟨((K.mono fun x hx => List.mem_append_left _ hx).trans (K1.mono fun x hx => ?_)).trans (ks.mono fun x hx => ?_), store_load K1.flat h5⟩
+    refine ⟨((K.mono fun x hx => List.mem_append_left _ hx).trans (K1.mono fun x hx => ?_)).trans (ks.mono fun x hx => ?_), store_load K1.flat h5, ?_⟩
     · cases List.mem_singleton.1 hx; simp
     · cases List.mem_singleton.1 hx; simp [size]
+    · refine ⟨by unfold Readable at src; rw [K.rd] at src; exact src,
+        by unfold Readable; rw [ks.rd]; exact dst, fun j hj => ?_⟩
+      have at_j := congrArg (fun xs : List UInt8 => xs[j]?) copied
+      simp only [Vault.bytesAt, List.getElem?_map, List.getElem?_range hj, Option.map_some,
+        Option.some.injEq, ofNat_add] at at_j
+      have s0 : ¬ In upW (UInt64.ofNat (D + 13 + j)).toNat := by
+        rintro ⟨x, hx, _, h⟩
+        cases List.mem_singleton.1 hx
+        simp only [v0] at h
+        rw [lit_toNat (by omega)] at h
+        omega
+      have d0 : ¬ In [(markAt (A 1) i, 8)] (UInt64.ofNat (pieceAt (A 1) W P f i + j)).toNat := by
+        rintro ⟨x, hx, _, h⟩
+        cases List.mem_singleton.1 hx
+        simp only [mav, atv] at h
+        rw [lit_toNat (by omega)] at h
+        omega
+      exact (ks.byte _ d0).trans (at_j.trans (K.byte _ s0))
 end
 
 /-! ## Opening -/
@@ -473,6 +555,6 @@ theorem open_wrote (T : Tidy S) (hf : fs[fSound]? = some soundF) (B : Began g0 g
     Keeps [pastTables, (A 2 + aData, 8 * cLen)] g g' := opens_ok T hf sound_quiet B h2 open_ d open_opens (.refl B.flat) h
 end
 
-#assert_std_axioms write_wrote open_wrote
+#assert_std_axioms runtime_copies tooth_changed_piece_byte write_wrote open_wrote
 
 end SolanaLift.Crank

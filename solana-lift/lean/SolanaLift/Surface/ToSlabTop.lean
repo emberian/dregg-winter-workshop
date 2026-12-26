@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import SolanaLift.Surface.ToSlabSound
+import Dsig.Tooth
 import Dsig.Compiler.SlabRunArray
 import Dsig.Verifier.SlbcLength
 
@@ -17,9 +18,10 @@ What `Program.compileSlab` gives for a program that it accepts, for every flat m
   computes each word once and keeps it in an array, gives the same words, for every circuit and every order.
 * `Program.compileSlab_check`: the compiled Lean check decides satisfaction on the circuit's bytes.
 * `Program.runs_what_settles`: where the circuit has a witness, the sBPF file that `Program.compile` writes from the same
-  source, on trjitt's machine, accepts and leaves `post`, or runs out of units before a stated bound.
-* `Program.settles_what_runs`: where the file accepts, the circuit has a witness for what it leaves, if `N` rounds were
-  enough for the program's loops. That they were is a property of the meaning (`S.eval_mono`): more rounds change nothing.
+  source, on trjitt's machine, accepts and leaves `post`, or runs out of units or steps. The numerical bound applies
+  when `f.tree.free = true`.
+* `Program.settles_what_runs`: for a program that passes the static `writesStateOnly` check, acceptance with enough loop
+  rounds gives the state vector, the exact output bytes and a circuit witness computed from the inputs.
 -/
 
 namespace SolanaLift.Surface
@@ -235,6 +237,85 @@ theorem Program.meaning_mono (p : Program) (R : Runtime) {N N' : Nat} (h : N ≤
   unfold Program.meaning S.meaning at d ⊢
   rw [p.body.eval_mono R h start m fun e => d (by rw [e]; rfl)]
 
+/-! ## Checking the write locations before a run -/
+
+open ToSlab (stepOf startSym cellsOf)
+open Dsig.Compiler.WRegion.Slab (ones)
+
+/-- Check the compiler's symbolic write list, including both words of
+an unaligned store. No arguments or state values enter this test. -/
+def Program.writesStateOnly (p : Program) (N : Nat) (L : Layout) : Bool :=
+  match stepOf _ N p.body 0 (SlabLin.const ones) (startSym p L) { next := L.args + L.states } with
+  | .ok (some (σ, _), _) => σ.mem.all fun e => decide (L[e.1]? = some .state)
+  | _ => false
+
+/-- Moving the boundary by one byte can touch a second word. -/
+#tooth tooth_store_crosses_into_argument :
+    let p : Program := ⟨1, .seq (.st .b2 vIn 7 (.lit 0x0102)) .accept⟩
+    p.writesStateOnly 1 [.state, .state] = true ∧
+    p.writesStateOnly 1 [.state, .arg] = false ∧
+    p.writesStateOnly 1 [.state, .fix 0] = false := by decide +kernel
+
+private theorem untouched_form {L : Layout} {i : Nat} (hi : L[i]? ≠ some .state) :
+    ∀ O : ToSlab.Over, (∀ e ∈ O, L[e.1]? = some .state) → O.find i = none
+  | [], _ => rfl
+  | (k, v) :: os, h => by
+    have ne : k ≠ i := by rintro rfl; exact hi (h _ List.mem_cons_self)
+    rw [ToSlab.Over.find, ite_eq_right ne]
+    exact untouched_form hi os (fun e he => h e (List.mem_cons_of_mem _ he))
+
+/-- Read out the state cells of a word image that agrees at fixed and
+argument positions. This also gives the state vector's exact length. -/
+private theorem state_of_words :
+    ∀ (L : Layout) (as pre ws : List (BitVec 64)), ws.length = L.length →
+    (∀ i, i < L.length → L[i]? ≠ some .state → ws[i]? = (L.words as pre)[i]?) →
+    ∃ post, post.length = L.states ∧ ws = L.words as post
+  | [], _, _, [], _, _ => ⟨[], rfl, rfl⟩
+  | [], _, _, _ :: _, h, _ => nomatch h
+  | _ :: _, _, _, [], h, _ => nomatch h
+  | c :: cs, as, pre, x :: xs, h, keep => by
+    have l := Nat.succ.inj h
+    have tail := fun (i : Nat) (hi : i < cs.length) (hc : cs[i]? ≠ some .state) =>
+      keep (i + 1) (Nat.succ_lt_succ hi) hc
+    cases c with
+    | fix v =>
+      have e : x = v.toBitVec := Option.some.inj (keep 0 (Nat.succ_pos _) (by simp))
+      obtain ⟨post, len, rest⟩ := state_of_words cs as pre xs l tail
+      exact ⟨post, len, by rw [e, rest]; rfl⟩
+    | arg =>
+      have e : x = as.headD 0#64 := Option.some.inj (keep 0 (Nat.succ_pos _) (by simp))
+      obtain ⟨post, len, rest⟩ := state_of_words cs as.tail pre xs l tail
+      exact ⟨post, len, by rw [e, rest]; rfl⟩
+    | state =>
+      obtain ⟨post, len, rest⟩ := state_of_words cs as pre.tail xs l tail
+      exact ⟨x :: post, congrArg Nat.succ len, congrArg (x :: ·) rest⟩
+
+/-- Accepted executions with the checked write locations leave a layout
+image, with the fixed words and the original arguments intact. -/
+theorem Program.state_of_writes {p : Program} {N : Nat} {L : Layout} {G M : GuestMem}
+    {as pre : List (BitVec 64)} (safe : p.writesStateOnly N L = true)
+    (F : Flat G) (hG : G.input.data.size = 8 * L.length) (ha : as.length = L.args)
+    (hp : pre.length = L.states) (e : p.meaning noCalls N (L.guest G as pre) = .ok M) :
+    ∃ post, post.length = L.states ∧ M = L.guest G as post := by
+  unfold writesStateOnly at safe
+  split at safe
+  · rename_i σ t s steps
+    obtain ⟨w, args, states, _, _, m⟩ :=
+      ToSlab.run_complete (o := (some (σ, t), s)) steps rfl F hG ha hp e
+    have before := ToSlab.cellsOf_eval w L 0 L.args
+    rw [args, states] at before
+    have size := ToSlab.cellsOf_length L 0 L.args
+    obtain ⟨post, len, image⟩ := state_of_words L as pre (σ.list.map fun x => x.eval w)
+      (by rw [List.length_map, ToSlab.Sym.list, ToSlab.list_length, size]) (by
+        intro i hi ne
+        have hi' : i < (cellsOf L 0 L.args).length := by rw [size]; exact hi
+        have free := untouched_form ne σ.mem (fun v hv => of_decide_eq_true (List.all_eq_true.mp safe v hv))
+        rw [← before, ToSlab.Sym.list, ToSlab.Over.list, List.getElem?_map, List.getElem?_map,
+          List.getElem?_range hi', List.getElem?_map, List.getElem?_eq_getElem hi']
+        simp [ToSlab.Over.at, free, List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hi'])
+    exact ⟨post, len, by rw [m.2, image]; rfl⟩
+  · cases safe
+
 /-! ## Both targets -/
 
 section
@@ -255,23 +336,28 @@ theorem Program.runs_what_settles (hf : p.compile ro = .ok f) (hc : p.compileSla
   · exact .inl ⟨v, e1, e2, e3⟩
   · exact .inr o
 
-/-- **What the file does, the circuit admits**: where the machine accepts and leaves `post` in the region, the circuit has
-a witness on `as ++ pre ++ post`, if `N` rounds were enough for the program's loops. -/
+/-- Where only state cells are written and the loop bound suffices, a successful
+machine run determines the state vector. The circuit's own order computes
+a witness for it, and a different vector has no witness. -/
 theorem Program.settles_what_runs (hf : p.compile ro = .ok f) (hc : p.compileSlab N L = .ok (c, ds)) (hA : Answers h noCalls) (F : Flat G)
-    (hG : G.input.data.size = 8 * L.length) (ha : as.length = L.args) (hp : pre.length = L.states) (hq : post.length = L.states)
+    (hG : G.input.data.size = 8 * L.length) (ha : as.length = L.args) (hp : pre.length = L.states) (safe : p.writesStateOnly N L = true)
     (b : Boot vm (L.guest G as pre)) (hN : p.meaning noCalls N (L.guest G as pre) ≠ .more) {k : Nat} {v : VmState}
-    (r : runFuel f.prog h k vm = .halt .ok v) (z : v.getReg 0 = 0) (hm : v.mem.input.data = (L.guest G as post).input.data) :
-    ∃ w, c.Sat (as ++ pre ++ post) w := by
+    (r : runFuel f.prog h k vm = .halt .ok v) (z : v.getReg 0 = 0) :
+    ∃ post, post.length = L.states ∧ Alike v.mem (L.guest G as post) ∧
+      v.mem.input.data = (L.guest G as post).input.data ∧
+      c.Sat (as ++ pre ++ post) (slabRun c ds (as ++ pre)) ∧
+      ∀ other, other.length = L.states → other ≠ post → ¬ ∃ w, c.Sat (as ++ pre ++ other) w := by
   obtain ⟨m', e, al, _⟩ := Program.compile_only hf no_calls.1 hA b r z
   have e : p.meaning noCalls k (L.guest G as pre) = .ok m' := e
   have eN : p.meaning noCalls N (L.guest G as pre) = .ok m' := by
     rw [← p.meaning_mono noCalls (Nat.le_max_left N k) hN, p.meaning_mono noCalls (Nat.le_max_right N k) (by rw [e]; exact fun x => nomatch x), e]
-  refine (compileSlab_iff_meaning hc F hG ha hp hq).mpr ?_
-  rw [eN, (compileSlab_ok hc).1.region F hG ha hp eN, ← al.input, hm]
-  exact congrArg Res.ok (congrArg (upI G) (dII _ _))
+  obtain ⟨post, hq, rfl⟩ := state_of_writes safe F hG ha hp eN
+  exact ⟨post, hq, al, congrArg (·.data) al.input, (compileSlab_witness hc F hG ha hp hq).mpr eN,
+    fun _ len ne => compileSlab_tampered hc F hG ha hp hq eN len ne⟩
 end
 
 #assert_std_axioms Program.compileSlab_iff_meaning Program.compileSlab_sound Program.compileSlab_refused Program.compileSlab_tampered
+#assert_std_axioms tooth_store_crosses_into_argument Program.state_of_writes
 #assert_std_axioms runWords_eq_slabRun Program.compileSlab_runWords Program.compileSlab_witness Program.compileSlab_check Program.runs_what_settles Program.settles_what_runs
 
 end SolanaLift.Surface

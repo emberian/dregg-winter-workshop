@@ -1,4 +1,5 @@
 import SolanaLift.Bytes
+import Dsig.Tooth
 
 /-!
 # SPL Token Transfer: the word rows run the mainnet bytecode
@@ -435,10 +436,10 @@ theorem relation_path {s x t : List Word} (rel : Relation transferStep ports s x
   rw [← e] at stores
   exact stores
 
-/-- What a step is, to someone who holds the program bytes: a successful
-    run of them on any serialized input holding the step's pre-state. -/
-def Ran (elf : ByteArray) (s x t : List Word) : Prop :=
-  ∀ (c : Certificate elf) (n : UInt64) (b : ByteArray), Input n b s x →
+/-- The registration supplies one certificate for the bytes. Every step
+    uses this same verified program on any matching serialized input. -/
+def Ran {elf : ByteArray} (c : Certificate elf) (s x t : List Word) : Prop :=
+  ∀ (n : UInt64) (b : ByteArray), Input n b s x →
     ∀ (sys : SyscallHandler) (cu : Int64) (fuel : Nat), 76 ≤ cu.toInt →
       ∃ out, runFuel c.prog sys (fuel + 76) (MainnetBench.scenarioVm c.image c.prog b cu) =
           .halt .ok out ∧
@@ -446,6 +447,14 @@ def Ran (elf : ByteArray) (s x t : List Word) : Prop :=
         out.mem.input.data = write64 (write64 b 160 (U (view t x 9))) 10664 (U (view t x 40)) ∧
         Input n out.mem.input.data t x ∧
         ∀ j, ¬within64 160 j → ¬within64 10664 j → out.mem.input.data.get! j = b.get! j
+
+/-- An empty file cannot stand in for the registered program even for a
+    step that has no serialized input. -/
+#tooth tooth_empty_elf : ∀ s x t, ¬ ∃ c : Certificate ByteArray.empty, Ran c s x t := by
+  rintro s x t ⟨c, _⟩
+  have invalid : (parseElf ByteArray.empty).toOption = none := rfl
+  rw [c.loaded] at invalid
+  cases invalid
 
 variable {A ι : Type} {L : Leaf} {H : Compress} {G : Combine} {k : PanZk.Zkvm.CycleKeyList.KeyList ι} {p : Play ι}
   {e : Experiment A ι} {a : A} {f : Frame} {κ : Kind}
@@ -458,23 +467,24 @@ variable {A ι : Type} {L : Leaf} {H : Compress} {G : Combine} {k : PanZk.Zkvm.C
     that start's leaf digest; each is a successful run of the program
     bytes on any serialized input holding its pre-state, and each is the
     account effect `effect` with well-formed changes.
-    Undischarged premise: `Residual` (see `CycleSound`). -/
-theorem transfers (elf : ByteArray)
+    The caller supplies the certificate of the registered ELF and
+    `Residual` (see `CycleSound`). -/
+theorem transfers {registered : ByteArray} (cert : Certificate registered)
     (res : Residual (Relation transferStep ports) (fun _ _ _ _ => False) L H G k p e)
     (ok : Decision k e a f κ count coins)
     (clean : ¬ Failure e (Relation transferStep ports) (fun _ _ _ _ => False) L H G k p κ
       count coins) :
     ∃ (s : List Word) (es : List Entry), e.start a s ∧
       es.length = PanZk.Zkvm.CycleCounter.value count ∧
-      Executed (Ran elf) s es f.state ∧
+      Executed (Ran cert) s es f.state ∧
       Executed (fun s _ t => ∀ c ∈ (effect s t).changes, c.WF) s es f.state ∧
       rolling H (L s) es = f.digest := by
   obtain ⟨s, es, st, len, exec, digest⟩ := reaches_chain res ok clean
   exact ⟨s, es, st, len,
-    exec.mono (fun _ _ _ rel c _ _ ser sys cu fuel budget =>
-      relation_executes rel c ser sys cu fuel budget),
+    exec.mono (fun _ _ _ rel _ _ ser sys cu fuel budget =>
+      relation_executes rel cert ser sys cu fuel budget),
     exec.mono (fun _ _ _ rel => (relation_effect rel).1), digest⟩
 
-#assert_std_axioms relation_executes relation_path transfers
+#assert_std_axioms relation_executes relation_path tooth_empty_elf transfers
 
 end SolanaLift.Transfer

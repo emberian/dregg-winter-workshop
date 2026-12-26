@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import SolanaLift.Surface.ToSlabWords
+import SolanaLift.Refine.Input
 import SolanaLift.Surface.Examples.Finance14
 import SolanaLift.Surface.Examples.Kernels
 
@@ -26,8 +27,14 @@ def account (n : Nat) : AccountCells := { writable := true, key := programId, ow
 /-- One such account, and `k` words of instruction data. -/
 def single (n k : Nat) : Layout := .called [account n] (List.replicate k .arg) programId
 
-/-- `k` accounts with a word each, and a word of instruction data for each. -/
-def several (k : Nat) : Layout := .called (List.replicate k (account 1)) (List.replicate k .arg) programId
+/-- The first 255 keys consist of 32 copies of bytes 1 through 255. -/
+def keyWord (i : Nat) : UInt64 := .ofNat ((i + 1) * 0x0101010101010101)
+
+/-- Each record has its own key and the runtime's all-ones rent epoch. -/
+def several (k : Nat) : Layout :=
+  let records := (List.range k).map fun i =>
+    { account 1 with key := List.replicate 4 (.fix (keyWord i)), rent := .fix 0xffffffffffffffff }
+  .called records (List.replicate k .arg) programId
 
 /-- A program, the rounds of its loops, its layout, and calls to try it on: arguments and state. -/
 structure Example where
@@ -69,6 +76,119 @@ def examples : List Example := [
       ([lamports, 13, 1, 2, 3, 4, 5, 600, 7000, 80000, 9], zeros 6),
       ([lamports, 14, 1000, 2000, 3000, 4000, 5000, 0, 0, 0, 0], zeros 6)] }]
 
+/-! ## The serialized three-account example -/
+
+open SolanaLift.Refine (serialize_legacy legacyRecords legacyRecord)
+open Svm.Bytes (u64le)
+
+/-- Concatenating aligned words concatenates the guest bytes. -/
+private theorem memOf_append (xs ys : List (BitVec 64)) :
+    ToSlab.memOf (xs ++ ys) = ToSlab.memOf xs ++ ToSlab.memOf ys := by
+  have size : (ToSlab.memOf (xs ++ ys)).size = (ToSlab.memOf xs ++ ToSlab.memOf ys).size := by
+    simp only [ToSlab.memOf, ByteArray.size_append, bytesOf_size, List.length_append, Nat.mul_add]
+  refine bytes_ext size (fun i => ?_)
+  by_cases h : i < (ToSlab.memOf (xs ++ ys)).size
+  · rw [ToSlab.memOf, bytesOf_size, List.length_append] at h
+    have hxy : i < 8 * (xs ++ ys).length := by rw [List.length_append]; exact h
+    rw [Refine.get!_append]
+    unfold ToSlab.memOf
+    rw [bytesOf_size, bytesOf_get _ hxy]
+    by_cases hx : i < 8 * xs.length
+    · rw [ite_eq_left hx, bytesOf_get _ hx,
+        byteOf, byteOf, List.getD_eq_getElem?_getD, List.getD_eq_getElem?_getD,
+        List.getElem?_append_left (show i / 8 < xs.length by omega)]
+    · rw [ite_eq_right hx, bytesOf_get _ (show i - 8 * xs.length < 8 * ys.length by omega),
+        byteOf, byteOf, List.getD_eq_getElem?_getD, List.getD_eq_getElem?_getD,
+        List.getElem?_append_right (show xs.length ≤ i / 8 by omega),
+        show (i - 8 * xs.length) / 8 = i / 8 - xs.length by omega,
+        show (i - 8 * xs.length) % 8 = i % 8 by omega]
+  · rw [Refine.get!_oob _ _ (Nat.le_of_not_lt h), Refine.get!_oob _ _ (by rw [← size]; omega)]
+
+private theorem memOf_padding (n : Nat) :
+    ToSlab.memOf (List.replicate n 0#64) = Svm.Bytes.zeros (8 * n) := by
+  unfold ToSlab.memOf
+  rw [List.length_replicate]
+  refine bytes_ext (by simp [bytesOf_size, Svm.Bytes.zeros, Svm.Bytes.size_mk]) (fun i => ?_)
+  rw [Refine.zeros_get]
+  by_cases h : i < 8 * n
+  · rw [bytesOf_get _ h, byteOf, List.getD_eq_getElem?_getD, List.getElem?_replicate,
+      ite_eq_left (show i / 8 < n by omega)]
+    apply UInt8.toBitVec_inj.mp
+    apply BitVec.eq_of_getLsbD_eq
+    intro k hk
+    simp [hk]
+  · rw [Refine.get!_oob _ _ (by rw [bytesOf_size]; omega)]
+
+def payId : Svm.Pubkey := ⟨⟨Array.replicate 32 42⟩, by simp [ByteArray.size]⟩
+def payKey (i : Nat) : Svm.Pubkey :=
+  ⟨⟨Array.replicate 32 (.ofNat (i + 1))⟩, by simp [ByteArray.size]⟩
+
+/-- The three eight-byte data balances, each in a writable account of
+the fourth key. All three accounts hold the same number of lamports. -/
+def payTable : Svm.TxnCtx :=
+  { keys := #[payKey 0, payKey 1, payKey 2, payId]
+    accounts := #[⟨lamports.toNat, u64le 100, payId, false⟩,
+      ⟨lamports.toNat, u64le 5, payId, false⟩, ⟨lamports.toNat, u64le 0, payId, false⟩,
+      ⟨1, .empty, Svm.Pubkey.bpfLoader, true⟩] }
+
+def payCall (x y : Nat) : Svm.InstrInfo :=
+  { programIdx := 3, accounts := #[⟨0, 0, true, false⟩, ⟨1, 1, true, false⟩, ⟨2, 2, true, false⟩]
+    data := u64le 0 ++ u64le x ++ u64le y }
+
+def PayInput (x y : Nat) (args : List (BitVec 64)) : Prop :=
+  ∃ sr, Svm.serializeParameters ⟨false, false, false⟩ payTable (payCall x y) false = .ok sr ∧
+    sr.inputRegions payTable (payCall x y) = #[Refine.wholeInput sr.buffer] ∧
+    sr.buffer = ToSlab.memOf ((several 3).words args [100, 5, 0])
+
+private def headerWords (i balance : Nat) : List (BitVec 64) :=
+  let k := (keyWord i).toBitVec
+  [0x100ff, k, k, k, k, 0x2a2a2a2a2a2a2a2a, 0x2a2a2a2a2a2a2a2a,
+   0x2a2a2a2a2a2a2a2a, 0x2a2a2a2a2a2a2a2a, lamports, 8, .ofNat 64 balance]
+
+private def recordWords (i balance : Nat) : List (BitVec 64) :=
+  headerWords i balance ++ List.replicate 1280 0#64 ++ [0xffffffffffffffff]
+
+private theorem payRecord {x y i balance : Nat}
+    (ix : (payCall x y).accounts.getD i default = ⟨i, i, true, false⟩)
+    (fresh : Svm.Serialize.duplicateOf (payCall x y).accounts i ⟨i, i, true, false⟩ = none)
+    (acc : payTable.accounts[i]? = some ⟨lamports.toNat, u64le balance, payId, false⟩)
+    (key : payTable.keys[i]? = some (payKey i))
+    (h : Svm.AlignedRecord.header false true false (payKey i) payId lamports.toNat 8 ++
+      u64le balance = ToSlab.memOf (headerWords i balance)) :
+    legacyRecord payTable (payCall x y) i = ToSlab.memOf (recordWords i balance) := by
+  have pad : Svm.maxPermittedDataIncrease + (Svm.Bytes.alignUp 8 Svm.bpfAlignOfU128 - 8) = 8 * 1280 := by decide
+  simp only [legacyRecord, ix, fresh, acc, key, Option.getD_some, Refine.u64le_size, pad]
+  rw [h, recordWords, memOf_append, memOf_append, memOf_padding,
+    show u64le (2^64 - 1) = ToSlab.memOf [0xffffffffffffffff] by decide +kernel]
+
+set_option maxHeartbeats 800000 in
+private theorem paySerialized (x y : Nat) (args : List (BitVec 64))
+    (layout : (several 3).words args [100, 5, 0] =
+      [3] ++ (recordWords 0 100 ++ recordWords 1 5 ++ recordWords 2 0) ++ [24] ++
+        [0, .ofNat 64 x, .ofNat 64 y] ++ List.replicate 4 0x2a2a2a2a2a2a2a2a)
+    (instruction : (payCall x y).data = ToSlab.memOf [0, .ofNat 64 x, .ofNat 64 y]) :
+    PayInput x y args := by
+  obtain ⟨sr, ok, regions, _, buf, _⟩ := serialize_legacy ⟨false, false, false⟩ rfl payTable (payCall x y)
+    payId (by change 3 ≤ Svm.maxInstrAccounts; decide) rfl (by
+      intro i hi _
+      have : i < 3 := hi
+      rcases (by omega : i = 0 ∨ i = 1 ∨ i = 2) with rfl | rfl | rfl <;> exact ⟨rfl, rfl⟩)
+  refine ⟨sr, ok, regions, ?_⟩
+  have records : legacyRecords payTable (payCall x y) 3 =
+      ToSlab.memOf (recordWords 0 100 ++ recordWords 1 5 ++ recordWords 2 0) := by
+    rw [legacyRecords, legacyRecords, legacyRecords, legacyRecords, ByteArray.empty_append,
+      memOf_append, memOf_append]
+    rw [payRecord (x := x) (y := y) (i := 0) (balance := 100) rfl rfl rfl rfl (by decide +kernel),
+        payRecord (x := x) (y := y) (i := 1) (balance := 5) rfl rfl rfl rfl (by decide +kernel),
+        payRecord (x := x) (y := y) (i := 2) (balance := 0) rfl rfl rfl rfl (by decide +kernel)]
+  have len : (payCall x y).data.size = 24 := by
+    simp [payCall, ByteArray.size_append, Refine.u64le_size]
+  rw [buf, layout, len, show (payCall x y).accounts.size = 3 from rfl,
+    show Refine.legacyTail false payTable (payCall x y) = ByteArray.empty from rfl]
+  rw [ByteArray.append_empty, memOf_append, memOf_append, memOf_append, memOf_append, records, instruction,
+    show u64le 3 = ToSlab.memOf [3] by decide +kernel, show u64le 24 = ToSlab.memOf [24] by decide +kernel,
+    show payId.bytes = ToSlab.memOf (List.replicate 4 0x2a2a2a2a2a2a2a2a) by decide +kernel]
+
 section
 variable {c : SlabCall.Circuit} {ds : List SlabCall.Def}
 
@@ -95,13 +215,31 @@ theorem round61_circuit (h : Kernels.round61.compileSlab 1 (single 1 6) = .ok (c
     ∀ post, post.length = 1 → ¬ ∃ w, c.Sat (round61Args.set 6 12 ++ zeros 1 ++ post) w :=
   pair h (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) rfl rfl (by decide +kernel) (by decide +kernel)
 
-/-- The first of three accounts pays 30 and 12 to the others; it cannot pay 90 and 20 out of 100. Two loops over the
-accounts, unrolled by the layout. -/
+/-- The location check covers both loops, independently of the amounts. -/
+theorem pay3_writes_state : Kernels.payAll.writesStateOnly 4 (several 3) = true := by decide +kernel
+
+/-- Changing the second payment in the public input cannot describe the same
+serialized instruction. -/
+#tooth tooth_changed_pay_amount : ¬ PayInput 30 12 (payArgs.set 5 13) := by
+  obtain ⟨sr, ok, _, good⟩ := paySerialized 30 12 payArgs (by decide +kernel) (by decide +kernel)
+  rintro ⟨s', other, _, bad⟩
+  have eq := Except.ok.inj (ok.symm.trans other)
+  subst s'
+  have words := ToSlab.memOf_inj (by rw [Layout.words_length, Layout.words_length]) (good.symm.trans bad)
+  exact absurd words (by decide +kernel)
+
+/-- Both input images are actual aligned serializations of three distinct
+accounts. The first data balance funds 30 and 12 but cannot fund 90 and 20.
+The lamport fields are unchanged arguments. -/
 theorem pay3_circuit (h : Kernels.payAll.compileSlab 4 (several 3) = .ok (c, ds)) :
+    payTable.keys.toList.Nodup ∧ PayInput 30 12 payArgs ∧
+    PayInput 90 20 [lamports, lamports, lamports, 0, 90, 20] ∧
     (c.Sat (payArgs ++ [100, 5, 0] ++ [58, 35, 12]) (slabRun c ds (payArgs ++ [100, 5, 0])) ∧
       ∀ post, post.length = 3 → post ≠ [58, 35, 12] → ¬ ∃ w, c.Sat (payArgs ++ [100, 5, 0] ++ post) w) ∧
     ∀ post, post.length = 3 → ¬ ∃ w, c.Sat ([lamports, lamports, lamports, 0, 90, 20] ++ [100, 5, 0] ++ post) w :=
-  pair h (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) rfl rfl (by decide +kernel) (by decide +kernel)
+  ⟨by decide +kernel, paySerialized _ _ _ (by decide +kernel) (by decide +kernel),
+    paySerialized _ _ _ (by decide +kernel) (by decide +kernel),
+    pair h (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) rfl rfl (by decide +kernel) (by decide +kernel)⟩
 
 /-- A claim of 30 of 100 on 5000 with 40 sold gives 1500 and a refund of 18; a claim of more than all is refused. One
 circuit has all fourteen calculations. -/
@@ -112,6 +250,7 @@ theorem finance14_circuit (h : Finance14.finance14Short.compileSlab 18 (single 6
   pair h (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) rfl rfl (by decide +kernel) (by decide +kernel)
 end
 
+#assert_std_axioms pay3_writes_state tooth_changed_pay_amount
 #assert_std_axioms mul6_circuit round61_circuit pay3_circuit finance14_circuit
 
 -- the compiler accepts each of them, so the theorems above are about something
