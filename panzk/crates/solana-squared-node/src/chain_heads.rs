@@ -138,9 +138,14 @@ impl Trust {
         self.forks.iter().rev().find(|f| f.slot < signature)
     }
 
-    /// The layout of an update signed at `signature`.
+    /// Layout of the fork used for the signing domain.
     pub fn layout(&self, signature: u64) -> Option<Layout> {
         self.fork(signature).map(|f| f.layout)
+    }
+
+    /// Each header opens fields of the fork at its own slot, even across an upgrade.
+    pub(crate) fn header_layout(&self, slot: u64) -> Option<Layout> {
+        self.forks.iter().rev().find(|f| f.slot <= slot).map(|f| f.layout)
     }
 }
 
@@ -180,7 +185,7 @@ impl Light {
 /// Why a step is not taken.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NoStep {
-    /// Signed before every fork that the configuration names.
+    /// The configuration lacks a fork for a header or the signing domain.
     Fork,
     /// Keys of another committee than the one that signs in that period.
     Committee,
@@ -206,7 +211,7 @@ impl NoStep {
 impl fmt::Display for NoStep {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            NoStep::Fork => write!(f, "it is signed before the forks that the configuration names"),
+            NoStep::Fork => write!(f, "a header or the signature predates the configured forks"),
             NoStep::Committee => write!(f, "its keys are not those of the committee that signs then"),
             NoStep::Period { signed, held } => write!(f, "it is signed in period {signed}, and this network knows who signs in {held}"),
             NoStep::Stale => write!(f, "this network has all that it says"),
@@ -331,9 +336,10 @@ impl Step {
                 return Err(NoStep::Stale);
             }
         }
-        let l = fork.layout;
+        let l = t.header_layout(self.attested.slot()).ok_or(NoStep::Fork)?;
+        let body = t.header_layout(slot).ok_or(NoStep::Fork)?;
         let state = self.attested.state();
-        let finalized = self.finalized.holds(l) && opens(&header_root(&self.finalized.header), &self.finality, l.finality(), &state);
+        let finalized = self.finalized.holds(body) && opens(&header_root(&self.finalized.header), &self.finality, l.finality(), &state);
         let shape = self.next.as_ref().is_none_or(|(root, path)| opens(root, path, l.next(), &state));
         let seen = Observation {
             previous,

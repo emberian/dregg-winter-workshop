@@ -652,14 +652,26 @@ fn the_next_committee_is_learned_after_a_later_block() {
     let trust = pins.light(1).unwrap();
     let keys = |i: usize| committee(&w.signers[i].json).unwrap();
     let first = trust.first();
-    let late = step(&update(&w.signers[0], 512, FIRST + 640, &[3; 32], None), keys(0), trust).unwrap();
+    let newer = child(&w.l1);
+    let late = step(&update(&w.signers[0], 512, FIRST + 640, &keccak(&newer), None), keys(0), trust).unwrap();
     let (held, block) = late.check(trust, first).unwrap();
-    assert_eq!((held.slot, held.next, block), (FIRST + 640, None, [3; 32]));
+    assert_eq!((held.slot, held.next, block), (FIRST + 640, None, keccak(&newer)));
     // Nobody can go on into the next period before it is known who signs there.
     let after = step(&update(&w.signers[1], 512, FIRST + PERIOD, &[4; 32], None), keys(1), trust).unwrap();
     assert_eq!(after.check(trust, &held), Err(NoStep::Period { signed: FROM + 1, held: FROM }));
-    let best = step(&update(&w.signers[0], 512, FIRST + 32, &[2; 32], Some(&w.signers[1])), keys(0), trust).unwrap();
-    let (held, _) = best.check(trust, &held).unwrap();
+    let best = step(&update(&w.signers[0], 512, FIRST + 32, &keccak(&w.l1), Some(&w.signers[1])), keys(0), trust).unwrap();
+    let (held, returned) = best.check(trust, &held).unwrap();
+    assert_eq!(returned, keccak(&w.l1));
+    assert_ne!(returned, block);
+    // The header walk begins at the update's hash even when the stored slot stays put.
+    let anchor = |s: &Step, headers_hex| Anchor::Beacon { chain_id: MAINNET, step_hex: hex::encode(s.to_bytes()), headers_hex };
+    let mut f = Followed::default();
+    f.take(&pins, &anchor(&late, vec![])).unwrap();
+    assert!(matches!(f.take(&pins, &anchor(&best, vec![hex::encode(&newer)])), Err(Refused::Headers(_))));
+    assert_eq!(f.light(&pins, MAINNET).unwrap().next, None);
+    f.take(&pins, &anchor(&best, vec![hex::encode(&w.l1)])).unwrap();
+    assert_eq!(f.light(&pins, MAINNET), Some(&held));
+    assert_eq!(f.ethereum[&MAINNET].blocks.block(L1).unwrap().hash, returned);
     assert_eq!((held.slot, held.next), (FIRST + 640, Some(w.signers[1].root())));
     assert_eq!((best.check(trust, &held), late.check(trust, &held)), (Err(NoStep::Stale), Err(NoStep::Stale)));
     // Another next committee, by the same signers, is not taken in its place.
@@ -705,6 +717,9 @@ fn the_steps_that_ethereums_committees_signed() {
     let next = committee(&v["update"]["data"]["next_sync_committee"]).unwrap();
     let two = step(&v["finality"], next, trust).unwrap();
     let headers = v["headers"].as_array().unwrap();
+    let (middle, _) = one.check(trust, trust.first()).unwrap();
+    let (_, returned) = two.check(trust, &middle).unwrap();
+    assert_eq!(returned, keccak(&hex::decode(headers[0].as_str().unwrap().trim_start_matches("0x")).unwrap()));
     // The second is of a committee that nobody has named yet.
     assert!(matches!(f.take(&pins, &anchor(1, &two, headers)), Err(Refused::Step(NoStep::Period { .. }))));
     f.take(&pins, &anchor(1, &one, &[])).unwrap();
@@ -724,10 +739,73 @@ fn the_steps_that_ethereums_committees_signed() {
 
     let v = recorded_step("sepolia-2026-12-17.json");
     let (pins, keys) = begin(&v, 11_155_111, "d8ea171f3c94aea21ebc42a1ed61052acf3f9209c00e4efbaaddac09ed9b8078", 353_024 * 32, "90000076", Layout::Gloas);
-    let s = step(&v["finality"], keys, pins.light(11_155_111).unwrap()).unwrap();
+    let trust = pins.light(11_155_111).unwrap();
+    let s = step(&v["finality"], keys, trust).unwrap();
+    let (_, returned) = s.check(trust, trust.first()).unwrap();
+    assert_eq!(hex0(&returned), v["finality"]["data"]["finalized_header"]["execution_block_hash"]);
     let mut f = Followed::default();
     f.take(&pins, &anchor(11_155_111, &s, &[])).unwrap();
     assert_eq!(f.light(&pins, 11_155_111).unwrap().slot, 11_813_600);
+}
+
+/// The finalized body is still Fulu when a Gloas state attests to it across the fork.
+#[test]
+fn each_header_opens_the_layout_at_its_own_slot() {
+    let signer = Committee::new(4);
+    let v = recorded_step("mainnet.json");
+    let fin = &v["finality"]["data"]["finalized_header"];
+    let slot = tens(&fin["beacon"]["slot"], "slot").unwrap();
+    let mut config = LightConfig {
+        slot: slot - 1,
+        committee_root_hex: hex::encode(signer.root()),
+        genesis_validators_root_hex: hex::encode(VALIDATORS),
+        window: 2 * PERIOD,
+        forks: vec![
+            ForkConfig { slot: 0, version_hex: "06000000".into(), layout: Layout::Fulu },
+            ForkConfig { slot: slot + 32, version_hex: hex::encode(VERSION), layout: Layout::Gloas },
+        ],
+    };
+    let trust = Trust::of(&config).unwrap();
+    let raw = beacon(fin, &trust).unwrap().header;
+    let root = tree(vec![leaf(&raw[..8]), leaf(&raw[8..16]), leaf(&raw[16..48]), leaf(&raw[48..80]), leaf(&raw[80..])]);
+    let state = [(735, root)];
+    let (att, signed) = beacon_header(slot + 32, &[0xaa; 32], &state);
+    let update = json!({"data": {
+        "attested_header": att, "finalized_header": fin, "finality_branch": way(&state, 735),
+        "signature_slot": (slot + 33).to_string(),
+        "sync_aggregate": signer.sign(&signing_root(&signed, &VERSION, &VALIDATORS), 342),
+    }});
+    let s = step(&update, committee(&signer.json).unwrap(), &trust).unwrap();
+    let (after, block) = s.check(&trust, trust.first()).unwrap();
+    assert_eq!(after.slot, slot);
+    assert_eq!(hex0(&block), fin["execution"]["block_hash"]);
+    // Moving the boundary to the finalized slot forces the wrong body index.
+    config.forks[1].slot = slot;
+    let wrong = Trust::of(&config).unwrap();
+    assert_eq!(s.check(&wrong, wrong.first()), Err(NoStep::FORGED));
+
+    // The recorded Fulu state opens both finality and the next committee. Re-sign
+    // that same header at the next epoch boundary and again one slot later.
+    let mut prior = v["update"].clone();
+    let data = &mut prior["data"];
+    let finalized = tens(&data["finalized_header"]["beacon"]["slot"], "slot").unwrap();
+    let attested = tens(&data["attested_header"]["beacon"]["slot"], "slot").unwrap();
+    let activation = (attested / 32 + 1) * 32;
+    config.slot = finalized - 1;
+    config.forks[1].slot = activation;
+    let transition = Trust::of(&config).unwrap();
+    let next = committee_root(&committee(&data["next_sync_committee"]).unwrap());
+    let header = beacon(&data["attested_header"], &transition).unwrap().header;
+    for (at, version, changed) in [(activation, [6, 0, 0, 0], activation + 1), (activation + 1, VERSION, activation)] {
+        prior["data"]["signature_slot"] = at.to_string().into();
+        prior["data"]["sync_aggregate"] = signer.sign(&signing_root(&header, &version, &VALIDATORS), 342);
+        let mut s = step(&prior, committee(&signer.json).unwrap(), &transition).unwrap();
+        let (after, block) = s.check(&transition, transition.first()).unwrap();
+        assert_eq!((after.slot, after.next), (finalized, Some(next)));
+        assert_eq!(hex0(&block), prior["data"]["finalized_header"]["execution"]["block_hash"]);
+        s.signed_at = changed;
+        assert_eq!(s.check(&transition, transition.first()), Err(NoStep::FORGED));
+    }
 }
 
 /// What an operator writes, and what is not taken of it.

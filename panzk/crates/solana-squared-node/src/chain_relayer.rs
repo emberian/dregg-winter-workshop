@@ -340,11 +340,13 @@ fn payload(e: &Value) -> Got<Vec<Word>> {
 }
 
 /// A header of a light client's update.
-fn beacon(h: &Value, l: Layout) -> Got<Beacon> {
+fn beacon(h: &Value, t: &Trust) -> Got<Beacon> {
     const WHAT: &str = "a beacon header";
     let b = &h["beacon"];
+    let slot = tens(&b["slot"], WHAT)?;
+    let l = t.header_layout(slot).ok_or(Unproved(Refused::Step(NoStep::Fork)))?;
     let head = [
-        &tens(&b["slot"], WHAT)?.to_le_bytes()[..],
+        &slot.to_le_bytes()[..],
         &tens(&b["proposer_index"], WHAT)?.to_le_bytes(),
         &bytes::<32>(&b["parent_root"], WHAT)?,
         &bytes::<32>(&b["state_root"], WHAT)?,
@@ -390,15 +392,15 @@ fn signed_at(update: &Value) -> Got<u64> {
 fn step(update: &Value, keys: Box<[u8; COMMITTEE]>, t: &Trust) -> Got<Step> {
     const WHAT: &str = "an update of a light client";
     let (d, at) = (&update["data"], signed_at(update)?);
-    let l = t.layout(at).ok_or(Unproved(Refused::Step(NoStep::Fork)))?;
+    t.layout(at).ok_or(Unproved(Refused::Step(NoStep::Fork)))?;
     let next = match &d["next_sync_committee"] {
         Value::Null => None,
         c => Some((committee_root(&*committee(c)?), path(&d["next_sync_committee_branch"])?)),
     };
     Ok(Step {
         keys,
-        attested: beacon(&d["attested_header"], l)?,
-        finalized: beacon(&d["finalized_header"], l)?,
+        attested: beacon(&d["attested_header"], t)?,
+        finalized: beacon(&d["finalized_header"], t)?,
         finality: path(&d["finality_branch"])?,
         next,
         bits: bytes(&d["sync_aggregate"]["sync_committee_bits"], WHAT)?,
