@@ -202,14 +202,14 @@ theorem plain_meaning (S : PlainShape) (hS : S.ok = true) (inputWords : Nat) :
       hN.fork htype hN.data hrec hfit ((e 0).trans hN.sender) ((e 1).trans hto)
       ((e 2).trans hN.coinbase) ((e 3).trans hN.value) (e 4) (e 5) ((e 6).trans hN.baseFee)
       ((e 7).trans hN.nonce) ((e 8).trans hN.gasLimit) T hT hroot' with
-      ⟨z, ok, hc | ⟨r, out, hrun, _, _, hblk, hcum, held⟩⟩
+      ⟨z, -, ok, hc | ⟨r, out, hrun, _, _, hblk, hcum, held⟩⟩
     · exact .inl ⟨_, ⟨_, z, snd, t', ok, (e 0).trans hN.sender, (e 1).trans hto, rfl⟩, hc⟩
     · exact .inr (conclude r out hrun hblk hcum held)
   · rcases plain_root_legacy S hS hsat (state := p.state) (bout := p.toBlockOutput) (index := index)
       hN.fork htype hcid hN.data hrec hfit ((e 0).trans hN.sender) ((e 1).trans hto)
       ((e 2).trans hN.coinbase) ((e 3).trans hN.value) (e 4) ((e 5).trans hpf)
       ((e 6).trans hN.baseFee) ((e 7).trans hN.nonce) ((e 8).trans hN.gasLimit) T hT hroot' with
-      ⟨z, ok, hc | ⟨r, out, hrun, _, _, hblk, hcum, held⟩⟩
+      ⟨z, -, ok, hc | ⟨r, out, hrun, _, _, hblk, hcum, held⟩⟩
     · exact .inl ⟨_, ⟨_, z, snd, t', ok, (e 0).trans hN.sender, (e 1).trans hto, rfl⟩, hc⟩
     · exact .inr (conclude r out hrun hblk hcum held)
 

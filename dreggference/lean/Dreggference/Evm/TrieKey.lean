@@ -878,6 +878,26 @@ def UpdateConclK (w : Nat → BitVec 64) (pub : List WWord) (kw : WVec 4) : Prop
     rootOf P' = wordBytes w (((pub.drop 4).take 4).map (·.idx)) ∧
     PanZk.Zkvm.Word256.linsVal w (Sym.chunk pub 2) ≠ 0 ∧ PanZk.Zkvm.Word256.linsVal w (Sym.chunk pub 3) ≠ 0
 
+/-- The opened path of a keyed storage update below the branches `shape`, at the key with bytes
+`key`, holding `v`: its stub digests are the words from `sb` on. -/
+def slotPathK (shape : List (List Bool)) (w : Nat → BitVec 64) (sb : Nat) (key : Raw) (v : Nat) : Node :=
+  build w sb 0 (levelsK key 0 shape) (leafNode ((keyNibs key).drop shape.length) v)
+
+/-- `UpdateConclK` with the paths named: before and after the write, the ones the witness spells
+over the stub words at `sb` (`slotPathK`). -/
+def UpdateConclKAt (w : Nat → BitVec 64) (shape : List (List Bool)) (pub : List WWord) (kw : WVec 4) (sb : Nat) :
+    Prop :=
+  ∃ P P' : Node,
+    P = slotPathK shape w sb (wordBytes w kw.indices) (PanZk.Zkvm.Word256.linsVal w (Sym.chunk pub 2)) ∧
+    P' = slotPathK shape w sb (wordBytes w kw.indices) (PanZk.Zkvm.Word256.linsVal w (Sym.chunk pub 3)) ∧
+    Wf true P ∧ P.isStub = false ∧
+    rootOf P = wordBytes w ((pub.take 4).map (·.idx)) ∧
+    P.get (keyNibs (wordBytes w kw.indices)) =
+      some (some (rlpBytes (beBytes (PanZk.Zkvm.Word256.linsVal w (Sym.chunk pub 2))))) ∧
+    P.storeAll [(keyNibs (wordBytes w kw.indices), PanZk.Zkvm.Word256.linsVal w (Sym.chunk pub 3))] = some P' ∧
+    rootOf P' = wordBytes w (((pub.drop 4).take 4).map (·.idx)) ∧
+    PanZk.Zkvm.Word256.linsVal w (Sym.chunk pub 2) ≠ 0 ∧ PanZk.Zkvm.Word256.linsVal w (Sym.chunk pub 3) ≠ 0
+
 theorem key_split (bs : Raw) (hb : bs.length = 32) (shape : List (List Bool)) (hD : shape.length ≤ 64) :
     keyOf (levelsK bs 0 shape) ++ (keyNibs bs).drop shape.length = keyNibs bs := by
   rw [keyOf_levelsK]
@@ -886,9 +906,10 @@ theorem key_split (bs : Raw) (hb : bs.length = 32) (shape : List (List Bool)) (h
     rw [Nat.min_eq_left (by omega)]
   rw [this, List.take_append_drop]
 
-theorem updateBodyK_sound (w : Nat → BitVec 64) (U : UpdateK) (hU : U.ok = true) (pub : WVec 16)
+theorem updateBodyK_soundAt (w : Nat → BitVec 64) (U : UpdateK) (hU : U.ok = true) (pub : WVec 16)
     (kw : WVec 4) (st : WVec (64 * U.shape.length)) :
-    SlabSound w (updateBodyK U pub kw st) (fun _ => UpdateConclK w pub.words kw) := by
+    SlabSound w (updateBodyK U pub kw st)
+      (fun _ => UpdateConclKAt w U.shape pub.words kw (st.words.headD default).idx) := by
   simp only [UpdateK.ok, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq, beq_iff_eq] at hU
   obtain ⟨⟨⟨⟨⟨hsh, hD⟩, hL⟩, hL'⟩, hc⟩, hc'⟩ := hU
   have hpl : pub.words.length = 16 := pub.len_eq
@@ -959,11 +980,12 @@ theorem updateBodyK_sound (w : Nat → BitVec 64) (U : UpdateK) (hU : U.ok = tru
     have := (hlenOk _ hL).1; omega
   have hlv := levelsK_ok (wordBytes w kw.indices) 0 U.shape (fun ks hks => hsh ks hks)
   have hkey := key_split (wordBytes w kw.indices) hKB U.shape (by omega)
-  generalize (st.words.headD default).idx = sb at hrp hrq
-  generalize (keyNibs (wordBytes w kw.indices)).drop U.shape.length = p at hrp hrq hwf hkey
+  unfold UpdateConclKAt slotPathK
+  generalize (st.words.headD default).idx = sb at hrp hrq ⊢
+  generalize (keyNibs (wordBytes w kw.indices)).drop U.shape.length = p at hrp hrq hwf hkey ⊢
   refine ⟨build w sb 0 (levelsK (wordBytes w kw.indices) 0 U.shape) (leafNode p x.toNat),
     build w sb 0 (levelsK (wordBytes w kw.indices) 0 U.shape) (leafNode p x'.toNat),
-    wf_build w sb _ hwf _ 0 hlv, build_not_stub w sb 0 _ _ rfl, ?_, ?_, ?_, ?_, hxv ▸ hne0, hxv' ▸ hne⟩
+    by rw [hxv], by rw [hxv'], wf_build w sb _ hwf _ 0 hlv, build_not_stub w sb 0 _ _ rfl, ?_, ?_, ?_, ?_, hxv ▸ hne0, hxv' ▸ hne⟩
   · unfold Digest at hrp; unfold rootOf
     rw [← hrp, wordBytes_vals, wordBytes_idx, WVec.vals, e1]
   · rw [hxv, ← hkey, get_build w _ _ _ _ 0 hlv]
@@ -976,6 +998,11 @@ theorem updateBodyK_sound (w : Nat → BitVec 64) (U : UpdateK) (hU : U.ok = tru
   · unfold Digest at hrq; unfold rootOf
     rw [← hrq, wordBytes_vals, wordBytes_idx, WVec.vals, e2]
 
-#assert_std_axioms updateBodyK_sound
+theorem updateBodyK_sound (w : Nat → BitVec 64) (U : UpdateK) (hU : U.ok = true) (pub : WVec 16)
+    (kw : WVec 4) (st : WVec (64 * U.shape.length)) :
+    SlabSound w (updateBodyK U pub kw st) (fun _ => UpdateConclK w pub.words kw) :=
+  (updateBodyK_soundAt w U hU pub kw st).weaken fun _ ⟨P, P', _, _, h⟩ => ⟨P, P', h⟩
+
+#assert_std_axioms updateBodyK_soundAt updateBodyK_sound
 
 end Dreggference.Evm.TrieKey

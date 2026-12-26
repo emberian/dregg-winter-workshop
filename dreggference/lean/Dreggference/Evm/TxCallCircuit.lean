@@ -542,15 +542,18 @@ theorem slotKeyW_sound (w : Nat → BitVec 64) (ws : List WWord) (hl : ws.length
   rfl
 
 /-- The slot updates: from the storage root words `r`, one update per slot, each at the trie key
-of its slot; returns the storage root words after the last. -/
-def slotsBody : List UpdateK → List (List WWord × List WWord × List WWord) → List WWord → SlabM (List WWord)
+of its slot; returns the storage root words after the last, and for each slot the words of its
+trie key and the first word of its path's child digests. -/
+def slotsBody : List UpdateK → List (List WWord × List WWord × List WWord) → List WWord →
+    SlabM (List WWord × List (List Nat × Nat))
   | U :: us, e :: es, r => do
     let r' ← allocPrivVec 4
     let st ← allocPrivVec (64 * U.shape.length)
     let kw ← slotKeyW e.1
     updateBodyK U (v16 r r'.words e.2.1 e.2.2) kw st
-    slotsBody us es r'.words
-  | _, _, r => pure r
+    let res ← slotsBody us es r'.words
+    return (res.1, (kw.indices, (st.words.headD default).idx) :: res.2)
+  | _, _, r => pure (r, [])
 
 theorem slotsBody_noPub : ∀ (us : List UpdateK) (es : List (List WWord × List WWord × List WWord))
     (r : List WWord), Sym.NoPub (slotsBody us es r)
@@ -560,7 +563,7 @@ theorem slotsBody_noPub : ∀ (us : List UpdateK) (es : List (List WWord × List
     refine Sym.NoPub.bind (Sym.NoPub.of (allocPrivVec_pubIoRev _)) fun _ => ?_
     refine Sym.NoPub.bind (slotKeyW_noPub _) fun _ => ?_
     refine Sym.NoPub.bind (updateBodyK_noPub _ _ _ _) fun _ => ?_
-    exact slotsBody_noPub us es _
+    exact Sym.NoPub.bind (slotsBody_noPub us es _) fun _ => Sym.NoPub.pure _
   | [], _, r => by unfold slotsBody; exact Sym.NoPub.pure _
   | _ :: _, [], r => by unfold slotsBody; exact Sym.NoPub.pure _
 
@@ -571,29 +574,43 @@ def accV (w : Nat → BitVec 64) (es : List (List WWord × List WWord × List WW
 def AccsOk (es : List (List WWord × List WWord × List WWord)) : Prop :=
   ∀ e ∈ es, e.1.length = 4 ∧ e.2.1.length = 4 ∧ e.2.2.length = 4
 
+/-- The storage paths a witness spells, before and after each slot's write: over the stub words
+from each slot's first word `k.2`, at the key in its words `k.1`, holding the slot's word before
+and after. -/
+def slotPaths (w : Nat → BitVec 64) : List UpdateK → List (List WWord × List WWord × List WWord) →
+    List (List Nat × Nat) → List (Node × Node)
+  | U :: us, e :: es, k :: ks =>
+    (slotPathK U.shape w k.2 (wordBytes w k.1) (lv w e.2.1), slotPathK U.shape w k.2 (wordBytes w k.1) (lv w e.2.2)) ::
+      slotPaths w us es ks
+  | _, _, _ => []
+
 theorem slotsBody_sound (w : Nat → BitVec 64) : ∀ (us : List UpdateK)
     (es : List (List WWord × List WWord × List WWord)) (r : List WWord), us.length = es.length →
     (∀ U ∈ us, U.ok = true) → AccsOk es → r.length = 4 →
-    SlabSound w (slotsBody us es r) (fun r' => r'.length = 4 ∧
-      ∃ ps, SlotsV (accV w es) ps (wordBytes w (r.map (·.idx))) (wordBytes w (r'.map (·.idx))))
-  | [], [], r, _, _, _, hr => by unfold slotsBody; exact SlabSound.pure w r ⟨hr, [], rfl⟩
+    SlabSound w (slotsBody us es r) (fun res => res.1.length = 4 ∧
+      SlotsV (accV w es) (slotPaths w us es res.2) (wordBytes w (r.map (·.idx))) (wordBytes w (res.1.map (·.idx))))
+  | [], [], r, _, _, _, hr => by unfold slotsBody; exact SlabSound.pure w (r, []) ⟨hr, rfl⟩
   | U :: us, e :: es, r, hl, hU, he, hr => by
     unfold slotsBody
     apply (allocPrivVec_sound w _).step; intro r' _
     apply (allocPrivVec_sound w _).step; intro st _
     obtain ⟨h1, h2, h3⟩ := he e List.mem_cons_self
     apply (slotKeyW_sound w e.1 h1).step; intro kw hkw
-    apply (updateBodyK_sound w U (hU U List.mem_cons_self) _ kw st).step; intro _ hu
-    refine (slotsBody_sound w us es r'.words (by simpa using hl) (fun U h => hU U (List.mem_cons_of_mem _ h))
-      (fun e h => he e (List.mem_cons_of_mem _ h)) r'.len_eq).weaken fun rEnd ⟨hle, ps, hrest⟩ => ⟨hle, ?_⟩
-    obtain ⟨P, P', hwf, hst, hrt, hg, hs, hrt', _, ha0⟩ := hu
+    apply (updateBodyK_soundAt w U (hU U List.mem_cons_self) _ kw st).step; intro _ hu
+    apply (slotsBody_sound w us es r'.words (by simpa using hl) (fun U h => hU U (List.mem_cons_of_mem _ h))
+      (fun e h => he e (List.mem_cons_of_mem _ h)) r'.len_eq).step; intro res ⟨hle, hrest⟩
+    refine SlabSound.pure w _ ⟨hle, ?_⟩
+    obtain ⟨P, P', hp, hp', hwf, hst, hrt, hg, hs, hrt', _, ha0⟩ := hu
     obtain ⟨p0, p1, p2, p3⟩ := v16_parts r r'.words e.2.1 e.2.2
     rw [p0, fit4_eq _ hr] at hrt
     rw [p1, fit4_eq _ r'.len_eq] at hrt'
-    rw [p2, fit4_eq _ h2] at hg
-    rw [p3, fit4_eq _ h3] at hs ha0
+    rw [p2, fit4_eq _ h2] at hg hp
+    rw [p3, fit4_eq _ h3] at hs ha0 hp'
     rw [hkw] at hg hs
-    refine ⟨(P, P') :: ps, hwf, hst, hrt, hg, hs, ha0, ?_⟩
+    have hq : P = slotPathK U.shape w (st.words.headD default).idx (wordBytes w kw.indices) (lv w e.2.1) := hp
+    have hq' : P' = slotPathK U.shape w (st.words.headD default).idx (wordBytes w kw.indices) (lv w e.2.2) := hp'
+    subst hq hq'
+    refine ⟨hwf, hst, hrt, hg, hs, ha0, ?_⟩
     rw [hrt']; exact hrest
   | [], _ :: _, _, hl, _, _, _ => by simp at hl
   | _ :: _, [], _, hl, _, _, _ => by simp at hl
@@ -1035,12 +1052,28 @@ theorem feeW_sound (w : Nat → BitVec 64) (P : List WWord) (hP : 48 ≤ P.lengt
 
 /-! ## The transaction circuit -/
 
+/-- Where a call circuit puts its prover's words: the roots between the pieces (`mid`), the
+sender's (`sA`), target's (`tA`) and coinbase's (`cA`) account words, the target's storage root
+after the slots (`sE`), the first word of each account path's child digests (`sbS`, `sbT`, `sbC`),
+the frame's words (`o`), and each slot's key words and first child-digest word (`ks`). -/
+structure CallVecs where
+  mid : List WWord
+  sA : List WWord
+  tA : List WWord
+  cA : List WWord
+  sE : List WWord
+  sbS : Nat
+  sbT : Nat
+  sbC : Nat
+  o : FrameW
+  ks : List (List Nat × Nat)
+
 /-- The rows after the public words: the prover's words (the roots between the account pieces,
 the sender's balance and storage root, the target's nonce, balance and storage root before, the
 coinbase's nonce, balance, storage root and code hash, the target's code hash, the child digests
 of the three paths), the frame, the call data's zero bytes, admission, gas, fees, the code hash,
 the slots and the three accounts. -/
-def callBody (F : FrameCircuit) (S : TxShape) (pub : WVec (48 + 4 * F.nargs)) : SlabM Unit := do
+def callBody (F : FrameCircuit) (S : TxShape) (pub : WVec (48 + 4 * F.nargs)) : SlabM CallVecs := do
   let mid ← allocPrivVec 8
   let sA ← allocPrivVec 8
   let tA ← allocPrivVec 12
@@ -1064,13 +1097,15 @@ def callBody (F : FrameCircuit) (S : TxShape) (pub : WVec (48 + 4 * F.nargs)) : 
   acctBodyK S.snd ⟨pub.words.take 4, mid.words.take 4, Sym.chunk pub.words 9, Sym.chunk sA.words 0, r.1, r.2.1,
     si sA.words 1, ec.indices, si sA.words 1, ec.indices⟩ ks stS
   acctBodyK S.tgt ⟨mid.words.take 4, (mid.words.drop 4).take 4, Sym.chunk tA.words 0, Sym.chunk tA.words 1,
-    Sym.chunk tA.words 0, r.2.2.2, si tA.words 2, ch.indices, sE.map (·.idx), ch.indices⟩ kt stT
+    Sym.chunk tA.words 0, r.2.2.2, si tA.words 2, ch.indices, sE.1.map (·.idx), ch.indices⟩ kt stT
   acctBodyK S.cb ⟨(mid.words.drop 4).take 4, (pub.words.drop 4).take 4, Sym.chunk cA.words 0, Sym.chunk cA.words 1,
     Sym.chunk cA.words 0, r.2.2.1, si cA.words 2, si cA.words 3, si cA.words 2, si cA.words 3⟩ kc stC
+  return ⟨mid.words, sA.words, tA.words, cA.words, sE.1, (stS.words.headD default).idx, (stT.words.headD default).idx,
+    (stC.words.headD default).idx, o, sE.2⟩
 
 def callM (F : FrameCircuit) (S : TxShape) : SlabM (WVec (48 + 4 * F.nargs)) := do
   let pub ← allocPubVec (48 + 4 * F.nargs)
-  callBody F S pub
+  let _ ← callBody F S pub
   return pub
 
 /-- The circuit of a call to `F`'s code with the shape `S`. -/
@@ -1101,7 +1136,7 @@ theorem callBody_noPub (F : FrameCircuit) (S : TxShape) (pub : WVec (48 + 4 * F.
   refine Sym.NoPub.bind (Sym.NoPub.of (keccakLayW_pubIoRev _ _)) fun _ => ?_
   refine Sym.NoPub.bind (acctBodyK_noPub _ _ _ _) fun _ => ?_
   refine Sym.NoPub.bind (acctBodyK_noPub _ _ _ _) fun _ => ?_
-  exact acctBodyK_noPub _ _ _ _
+  exact Sym.NoPub.bind (acctBodyK_noPub _ _ _ _) fun _ => Sym.NoPub.pure _
 
 
 /-! ## What an accepted circuit says, on numbers and bytes -/
@@ -1160,6 +1195,49 @@ structure CallOk (F : FrameCircuit) (S : TxShape) (pubIo : List (BitVec 64)) (z 
     FrameRuns t F.code (calldataOf F.sel (pa pubIo F.nargs)) caller (Nat.toU256 (Sym.pubNat pubIo 5))
       (readsV z.accs) ⟨writesV z.accs, z.g, z.rf, F.logs t caller (Sym.pubNat pubIo 5) (pa pubIo F.nargs)⟩
 
+/-- **The openings a witness spells.** The values and paths of `CallWit` that a witness `w` of a
+call circuit holds in the words `v` it allocates: the roots between the pieces, the account words
+and the frame's slots, gas and refund are those words; each account path is built over its stub
+words (`acctPathK`) at the key of the published address, with the leaf before and after the
+published call; each storage path over its slot's stub words (`slotPaths`). -/
+def callWitV (F : FrameCircuit) (S : TxShape) (w : Nat → BitVec 64) (pubIo : List (BitVec 64)) (v : CallVecs) :
+    CallWit where
+  R1 := wordBytes w ((v.mid.take 4).map (·.idx))
+  R2 := wordBytes w (((v.mid.drop 4).take 4).map (·.idx))
+  bs := linsVal w (Sym.chunk v.sA 0)
+  ss := pubBytes (v.sA.map (·.val w)) 1
+  nt := linsVal w (Sym.chunk v.tA 0)
+  bt := linsVal w (Sym.chunk v.tA 1)
+  s0 := wordBytes w ((wseg v.tA 2).map (·.idx))
+  sE := wordBytes w (v.sE.map (·.idx))
+  nc := linsVal w (Sym.chunk v.cA 0)
+  bc := linsVal w (Sym.chunk v.cA 1)
+  sc := pubBytes (v.cA.map (·.val w)) 2
+  cc := pubBytes (v.cA.map (·.val w)) 3
+  accs := accV w v.o.accs
+  g := linsVal w v.o.gas
+  rf := linsVal w v.o.refund
+  P1 := acctPathK S.snd.shape w v.sbS (keyBytes (Sym.pubNat pubIo 2))
+    (acctVal (Sym.pubNat pubIo 9) (linsVal w (Sym.chunk v.sA 0)) (pubBytes (v.sA.map (·.val w)) 1) (kec []))
+  P1' := acctPathK S.snd.shape w v.sbS (keyBytes (Sym.pubNat pubIo 2))
+    (acctVal (Sym.pubNat pubIo 9 + 1)
+      (linsVal w (Sym.chunk v.sA 0) - Sym.pubNat pubIo 11 * effPrice pubIo - Sym.pubNat pubIo 5)
+      (pubBytes (v.sA.map (·.val w)) 1) (kec []))
+  P2 := acctPathK S.tgt.shape w v.sbT (keyBytes (Sym.pubNat pubIo 3))
+    (acctVal (linsVal w (Sym.chunk v.tA 0)) (linsVal w (Sym.chunk v.tA 1)) (wordBytes w ((wseg v.tA 2).map (·.idx)))
+      (kec F.code.data.toList))
+  P2' := acctPathK S.tgt.shape w v.sbT (keyBytes (Sym.pubNat pubIo 3))
+    (acctVal (linsVal w (Sym.chunk v.tA 0)) (linsVal w (Sym.chunk v.tA 1) + Sym.pubNat pubIo 5)
+      (wordBytes w (v.sE.map (·.idx))) (kec F.code.data.toList))
+  P3 := acctPathK S.cb.shape w v.sbC (keyBytes (Sym.pubNat pubIo 4))
+    (acctVal (linsVal w (Sym.chunk v.cA 0)) (linsVal w (Sym.chunk v.cA 1)) (pubBytes (v.cA.map (·.val w)) 2)
+      (pubBytes (v.cA.map (·.val w)) 3))
+  P3' := acctPathK S.cb.shape w v.sbC (keyBytes (Sym.pubNat pubIo 4))
+    (acctVal (linsVal w (Sym.chunk v.cA 0))
+      (linsVal w (Sym.chunk v.cA 1) + Sym.pubNat pubIo 11 * (effPrice pubIo - Sym.pubNat pubIo 8))
+      (pubBytes (v.cA.map (·.val w)) 2) (pubBytes (v.cA.map (·.val w)) 3))
+  ps := slotPaths w S.slots v.o.accs v.ks
+
 theorem argWords_spec (P : List WWord) (n : Nat) (hP : P.length = 48 + 4 * n) :
     (argWords P n).length = n ∧ ∀ a ∈ argWords P n, a.length = 4 := by
   refine ⟨by simp [argWords], fun a ha => ?_⟩
@@ -1175,7 +1253,8 @@ theorem argWords_vals (w : Nat → BitVec 64) (P : List WWord) (n : Nat) :
 
 theorem callBody_sound (w : Nat → BitVec 64) (F : FrameCircuit) (S : TxShape) (hS : S.ok F = true)
     (pub : WVec (48 + 4 * F.nargs)) :
-    SlabSound w (callBody F S pub) (fun _ => ∃ z, CallOk F S (pub.words.map (·.val w)) z) := by
+    SlabSound w (callBody F S pub) (fun v => ∃ z, z = callWitV F S w (pub.words.map (·.val w)) v ∧
+      CallOk F S (pub.words.map (·.val w)) z) := by
   simp only [TxShape.ok, Bool.and_eq_true, List.all_eq_true, beq_iff_eq, decide_eq_true_eq] at hS
   obtain ⟨⟨⟨⟨⟨⟨⟨⟨hA1, hA2⟩, hA3⟩, hU⟩, hUl⟩, hZl⟩, hZ32⟩, hig⟩, hfl⟩ := hS
   have hPl : pub.words.length = 48 + 4 * F.nargs := pub.len_eq
@@ -1220,7 +1299,7 @@ theorem callBody_sound (w : Nat → BitVec 64) (F : FrameCircuit) (S : TxShape) 
   apply (distinctW_sound w _ (fun x hx => by
     obtain ⟨a, ha, rfl⟩ := List.mem_map.mp hx; simp [(hacc a ha).1])).step; intro _ hnd
   apply (slotsBody_sound w S.slots o.accs (wseg tA.words 2) (by rw [hUl, hoOk.len]) hU hacc
-    (wseg_length _ _ (by omega))).step; intro sE ⟨hsEl, ps, hslots⟩
+    (wseg_length _ _ (by omega))).step; intro sE ⟨hsEl, hslots⟩
   apply (addrKeyW_sound w _ (hc 2 (by decide))).step; intro ks hks
   apply (addrKeyW_sound w _ (hc 3 (by decide))).step; intro kt hkt
   apply (addrKeyW_sound w _ (hc 4 (by decide))).step; intro kc hkc
@@ -1236,9 +1315,10 @@ theorem callBody_sound (w : Nat → BitVec 64) (F : FrameCircuit) (S : TxShape) 
     si_len _ 8 1 hsl (by omega), hecl, si_len _ 8 1 hsl (by omega), hecl⟩ ks stS).step; intro _ h1
   apply (acctBodyK_sound w _ hA2 _ ⟨hmidA, hmidB, ht0, ht1, ht0, hr4,
     si_len _ 12 2 htl (by omega), hchl, by simp [hsEl], hchl⟩ kt stT).step; intro _ h2
-  refine (acctBodyK_sound w _ hA3 _ ⟨hmidB, hP1, hc0, hc1, hc0, hr3,
+  apply (acctBodyK_sound w _ hA3 _ ⟨hmidB, hP1, hc0, hc1, hc0, hr3,
     si_len _ 16 2 hcl (by omega), si_len _ 16 3 hcl (by omega), si_len _ 16 2 hcl (by omega),
-    si_len _ 16 3 hcl (by omega)⟩ kc stC).weaken fun _ h3 => ?_
+    si_len _ 16 3 hcl (by omega)⟩ kc stC).step; intro _ h3
+  refine SlabSound.pure w _ ?_
   -- the numbers
   rw [hv 10] at hUG
   rw [hv 11] at hGU
@@ -1247,9 +1327,17 @@ theorem callBody_sound (w : Nat → BitVec 64) (F : FrameCircuit) (S : TxShape) 
     rw [hGU, gasUsedOf]; have := hadm.flLe; omega
   have fee := hfee hG64 hU64
   -- the pieces
-  obtain ⟨P1, P1', w1, s1, s1', r1, r1', g1, u1⟩ := h1
-  obtain ⟨P2, P2', w2, s2, s2', r2, r2', g2, u2⟩ := h2
-  obtain ⟨P3, P3', w3, s3, s3', r3, r3', g3, u3⟩ := h3
+  obtain ⟨P1, P1', p1, p1', w1, s1, s1', r1, r1', g1, u1⟩ := h1
+  obtain ⟨P2, P2', p2, p2', w2, s2, s2', r2, r2', g2, u2⟩ := h2
+  obtain ⟨P3, P3', p3, p3', w3, s3, s3', r3, r3', g3, u3⟩ := h3
+  rw [keyBytes_of_word w _ (hc 2 (by decide)) ks hks] at p1 p1'
+  rw [keyBytes_of_word w _ (hc 3 (by decide)) kt hkt] at p2 p2'
+  rw [keyBytes_of_word w _ (hc 4 (by decide)) kc hkc] at p3 p3'
+  rw [fee.nonce', fee.bal'] at p1'
+  rw [fee.t'] at p2'
+  rw [fee.cb'] at p3'
+  simp only [hv, hec, si_bytes] at p1 p1' p3 p3'
+  simp only [hv, hchB] at p2 p2'
   rw [key_of_word w _ (hc 2 (by decide)) ks hks, hv] at g1 u1
   rw [key_of_word w _ (hc 3 (by decide)) kt hkt, hv] at g2 u2
   rw [key_of_word w _ (hc 4 (by decide)) kc hkc, hv] at g3 u3
@@ -1276,10 +1364,12 @@ theorem callBody_sound (w : Nat → BitVec 64) (F : FrameCircuit) (S : TxShape) 
   refine ⟨⟨wordBytes w ((mid.words.take 4).map (·.idx)), wordBytes w (((mid.words.drop 4).take 4).map (·.idx)),
     linsVal w (Sym.chunk sA.words 0), pubBytes (sA.words.map (·.val w)) 1,
     linsVal w (Sym.chunk tA.words 0), linsVal w (Sym.chunk tA.words 1),
-    wordBytes w ((wseg tA.words 2).map (·.idx)), wordBytes w (sE.map (·.idx)),
+    wordBytes w ((wseg tA.words 2).map (·.idx)), wordBytes w (sE.1.map (·.idx)),
     linsVal w (Sym.chunk cA.words 0), linsVal w (Sym.chunk cA.words 1), pubBytes (cA.words.map (·.val w)) 2,
     pubBytes (cA.words.map (·.val w)) 3, accV w o.accs, linsVal w o.gas, linsVal w o.refund,
-    P1, P1', P2, P2', P3, P3', ps⟩, ?_⟩
+    P1, P1', P2, P2', P3, P3', slotPaths w S.slots o.accs sE.2⟩, ?_, ?_⟩
+  · subst p1 p1' p2 p2' p3 p3'
+    rfl
   have hsnd : Step P1 P1' (pubBytes (pub.words.map (·.val w)) 0) _ _ _ _ := ⟨w1, s1, s1', r1, r1', g1, u1⟩
   have htgt : Step P2 P2' _ _ _ _ _ := ⟨w2, s2, s2', r2, r2', g2, u2⟩
   have hcbs : Step P3 P3' _ (pubBytes (pub.words.map (·.val w)) 1) _ _ _ := ⟨w3, s3, s3', r3, r3', g3, u3⟩
@@ -1313,15 +1403,30 @@ theorem callM_sound (w : Nat → BitVec 64) (F : FrameCircuit) (S : TxShape) (hS
     exact (Sym.NoPub.bind (callBody_noPub F S pub) fun _ => Sym.NoPub.pure _) s
   · simp only [SlabM.run_bind, SlabM.run_pure]
   · intro pub _
-    exact (callBody_sound w F S hS pub).step fun _ h =>
-      SlabSound.pure w pub (P := fun r : WVec (48 + 4 * F.nargs) => ∃ z, CallOk F S (r.words.map (·.val w)) z) h
+    exact (callBody_sound w F S hS pub).step fun _ ⟨z, _, h⟩ =>
+      SlabSound.pure w pub (P := fun r : WVec (48 + 4 * F.nargs) => ∃ z, CallOk F S (r.words.map (·.val w)) z) ⟨z, h⟩
 
-/-- **What an accepted call circuit says, on its public words.** Who discharges `hS`: `decide`
-on the concrete shape. -/
+/-- Where `callCircuit F S` puts its prover's words, as the circuit is built. -/
+def callVecs (F : FrameCircuit) (S : TxShape) : CallVecs :=
+  ((callBody F S ((allocPubVec (48 + 4 * F.nargs)).run SlabSt.empty).1).run
+    ((allocPubVec (48 + 4 * F.nargs)).run SlabSt.empty).2).1
+
+/-- The openings a witness `w` of `callCircuit F S` with public words `pubIo` spells: its paths
+built over the stub words of `callVecs F S`. -/
+def callWit (F : FrameCircuit) (S : TxShape) (w : Nat → BitVec 64) (pubIo : List (BitVec 64)) : CallWit :=
+  callWitV F S w pubIo (callVecs F S)
+
+/-- **What an accepted call circuit says, on its public words**: of the openings its witness
+spells (`callWit`). Who discharges `hS`: `decide` on the concrete shape. -/
 theorem call_proved (F : FrameCircuit) (S : TxShape) (hS : S.ok F = true) {pubIo : List (BitVec 64)}
-    {w : Nat → BitVec 64} (hsat : (callCircuit F S).Sat pubIo w) : ∃ z, CallOk F S pubIo z := by
-  obtain ⟨hpub, h⟩ := SlabM.run_sound (callM_sound w F S hS) hsat
-  rw [hpub]; exact h
+    {w : Nat → BitVec 64} (hsat : (callCircuit F S).Sat pubIo w) :
+    ∃ z, z = callWit F S w pubIo ∧ CallOk F S pubIo z := by
+  obtain ⟨hpub, -⟩ := SlabM.run_sound (callM_sound w F S hS) hsat
+  obtain ⟨-, hand, hmul, -⟩ := (sat_iff_pubIo (SlabM.build (callM F S)) pubIo w).1 hsat
+  have hrows : ((callM F S).run SlabSt.empty).2.RowsSat w := (toCircuit_rows_iff w _).1 ⟨hand, hmul⟩
+  simp only [callM, SlabM.run_bind, SlabM.run_pure] at hrows hpub
+  rw [hpub]
+  exact (callBody_sound w F S hS _).hold _ hrows
 
 #assert_std_axioms call_proved
 
@@ -1361,7 +1466,8 @@ def callSeen (z : CallWit) (T : Node) (state : State) (snd t cb : Address) (code
 `State` held by a trie `T` whose root is the published root before, and every EIP-1559
 transaction to `t` with no access list whose fields, sender, block base fee and coinbase are the
 published words, whose call data is `F`'s selector and the published argument words, and whose
-signature recovers to the published sender: the witness spells openings `z` (`CallOk`: the three
+signature recovers to the published sender: the witness spells openings `z` (`callWit`, built over the stub words the circuit allocates;
+`CallOk`: the three
 account paths, one storage path per slot the frame touches), and either two of the byte strings
 the statement hashes have one Keccak-256 digest (`callSeen`: the openings' nodes, `T`'s, the three
 addresses, the frame's code, the state's addresses and codes, the touched slots, the target's
@@ -1391,7 +1497,8 @@ theorem call_root (F : FrameCircuit) (S : TxShape) (hS : S.ok F = true) {pubIo :
     (hB : Sym.pubNat pubIo 8 = block.baseFeePerGas) (hN : Sym.pubNat pubIo 9 = tx.nonce.toNat)
     (hG : Sym.pubNat pubIo 10 = tx.gasLimit)
     (T : Node) (hT : Holds T state) (hroot : rootOf T = pubBytes pubIo 0) :
-    ∃ z, CallOk F S pubIo z ∧ (Clash (callSeen z T state snd t block.coinbase F.code) ∨
+    ∃ z, z = callWit F S w pubIo ∧ CallOk F S pubIo z ∧
+      (Clash (callSeen z T state snd t block.coinbase F.code) ∨
     ∃ r out', Transaction.run block state bout tx index = .ok (r, out') ∧
       r.gasSettlement.gasUsed = Sym.pubNat pubIo 11 ∧
       r.receipt = makeReceipt tx none (bout.cumulativeGasUsed + Sym.pubNat pubIo 11)
@@ -1399,8 +1506,8 @@ theorem call_root (F : FrameCircuit) (S : TxShape) (hS : S.ok F = true) {pubIo :
       out'.blockGasUsed = bout.blockGasUsed + Sym.pubNat pubIo 11 ∧
       out'.cumulativeGasUsed = bout.cumulativeGasUsed + Sym.pubNat pubIo 11 ∧
       ∃ U, Holds U r.state ∧ rootOf U = pubBytes pubIo 1) := by
-  obtain ⟨z, ok⟩ := call_proved F S hS hsat
-  refine ⟨z, ok, ?_⟩
+  obtain ⟨z, hz, ok⟩ := call_proved F S hS hsat
+  refine ⟨z, hz, ok, ?_⟩
   by_cases hcol : Clash (callSeen z T state snd t block.coinbase F.code)
   · exact .inl hcol
   right

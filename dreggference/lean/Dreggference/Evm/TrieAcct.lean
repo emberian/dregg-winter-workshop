@@ -18,7 +18,8 @@ circuit, like the depth and the pattern of children, and `fieldCheckW` checks th
 32 big-endian bytes have it (`ClsOk`). `fieldSegs_eval`: under that check the segments spell
 `rlpBytes (beBytes v)`.
 
-`acctBodyK_sound`: an accepted piece gives an opened path `P` (well formed, its root opened)
+`acctBodyK_sound`: an accepted piece gives an opened path `P` (well formed, its root opened; the
+one the witness spells over the piece's stub words, `acctPathK`)
 whose root is the root words before, which holds `acctVal n b s c` at the key, and on which
 putting `acctVal n' b' s' c'` at the key gives a path `P'` whose root is the root words after.
 `TrieCircuit.put_root` turns that into a statement about every state trie with the root before.
@@ -445,9 +446,22 @@ theorem acctBodyK_noPub (A : AcctK) (io : AcctIO) (kw : WVec 4) (st : WVec (64 *
   refine Sym.NoPub.bind (Sym.NoPub.of fun _ => rfl) fun _ => ?_
   exact Sym.NoPub.of fun _ => rfl
 
-/-- What an accepted account piece says. -/
-def AcctConclK (w : Nat → BitVec 64) (io : AcctIO) (kw : WVec 4) : Prop :=
-  ∃ P P' : Node, Wf true P ∧ P.isStub = false ∧ P'.isStub = false ∧
+/-- The opened path of an account piece below the branches `shape`, at the key with bytes `key`,
+holding `v`: its stub digests are the words from `sb` on. -/
+def acctPathK (shape : List (List Bool)) (w : Nat → BitVec 64) (sb : Nat) (key v : Raw) : Node :=
+  build w sb 0 (levelsK key 0 shape) (.leaf ((keyNibs key).drop shape.length) v)
+
+/-- What an accepted account piece says: the paths before and after are the ones the witness
+spells over the stub words at `sb` (`acctPathK`), and their roots, reads and write. -/
+def AcctConclK (w : Nat → BitVec 64) (shape : List (List Bool)) (io : AcctIO) (kw : WVec 4) (sb : Nat) : Prop :=
+  ∃ P P' : Node,
+    P = acctPathK shape w sb (wordBytes w kw.indices)
+      (acctVal (PanZk.Zkvm.Word256.linsVal w io.n) (PanZk.Zkvm.Word256.linsVal w io.b)
+        (wordBytes w io.s) (wordBytes w io.c)) ∧
+    P' = acctPathK shape w sb (wordBytes w kw.indices)
+      (acctVal (PanZk.Zkvm.Word256.linsVal w io.n') (PanZk.Zkvm.Word256.linsVal w io.b')
+        (wordBytes w io.s') (wordBytes w io.c')) ∧
+    Wf true P ∧ P.isStub = false ∧ P'.isStub = false ∧
     rootOf P = wordBytes w (io.root.map (·.idx)) ∧ rootOf P' = wordBytes w (io.root'.map (·.idx)) ∧
     P.get (keyNibs (wordBytes w kw.indices)) =
       some (some (acctVal (PanZk.Zkvm.Word256.linsVal w io.n) (PanZk.Zkvm.Word256.linsVal w io.b)
@@ -463,7 +477,7 @@ theorem eqRows_lin (w : Nat → BitVec 64) (xs : List WWord) (ys : List WWord) (
 
 theorem acctBodyK_sound (w : Nat → BitVec 64) (A : AcctK) (hA : A.ok = true) (io : AcctIO) (hio : io.ok)
     (kw : WVec 4) (st : WVec (64 * A.shape.length)) :
-    SlabSound w (acctBodyK A io kw st) (fun _ => AcctConclK w io kw) := by
+    SlabSound w (acctBodyK A io kw st) (fun _ => AcctConclK w A.shape io kw (st.words.headD default).idx) := by
   simp only [AcctK.ok, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq, beq_iff_eq] at hA
   obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨hsh, hD⟩, hcn⟩, hcb⟩, hcn'⟩, hcb'⟩, hpos⟩, hpos'⟩, hc⟩, hc'⟩ := hA
   obtain ⟨hr, hr', hn, hb, hn', hb', hs, hcc, hs', hcc'⟩ := hio
@@ -513,14 +527,14 @@ theorem acctBodyK_sound (w : Nat → BitVec 64) (A : AcctK) (hA : A.ok = true) (
       (by rw [wordBytes_length, hs]) (by rw [wordBytes_length, hcc]))
   have hlv := levelsK_ok (wordBytes w kw.indices) 0 A.shape (fun ks hks => hsh ks hks)
   have hkey := key_split (wordBytes w kw.indices) hKB A.shape (by omega)
-  generalize (st.words.headD default).idx = sb at hrp hrq
-  generalize (keyNibs (wordBytes w kw.indices)).drop A.shape.length = p at hrp hrq hwf hkey
-  unfold AcctConclK
+  unfold AcctConclK acctPathK
+  generalize (st.words.headD default).idx = sb at hrp hrq ⊢
+  generalize (keyNibs (wordBytes w kw.indices)).drop A.shape.length = p at hrp hrq hwf hkey ⊢
   refine ⟨build w sb 0 (levelsK (wordBytes w kw.indices) 0 A.shape) (.leaf p (acctVal
       (u256Of (io.n.map (·.eval w))).toNat (u256Of (io.b.map (·.eval w))).toNat (wordBytes w io.s) (wordBytes w io.c))),
     build w sb 0 (levelsK (wordBytes w kw.indices) 0 A.shape) (.leaf p (acctVal
       (u256Of (io.n'.map (·.eval w))).toNat (u256Of (io.b'.map (·.eval w))).toNat (wordBytes w io.s') (wordBytes w io.c'))),
-    ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+    by rw [hxn, hxb], by rw [hxn', hxb'], ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   · exact wf_build w sb _ hwf _ 0 hlv
   · exact build_not_stub w sb 0 _ _ rfl
   · exact build_not_stub w sb 0 _ _ rfl
@@ -711,11 +725,22 @@ theorem acctInsK_noPub (A : AcctInsK) (root root' : List WWord) (n' b' : List Sl
   refine Sym.NoPub.bind (Sym.NoPub.of fun _ => rfl) fun _ => ?_
   exact Sym.NoPub.of fun _ => rfl
 
-/-- What an accepted insert piece says: the key is absent from an opened path with the root
-before, and putting the new leaf there gives a path with the root after. -/
-def InsConcl (w : Nat → BitVec 64) (root root' : List WWord) (n' b' : List SlabLin) (s' c' : List Nat)
-    (kw : WVec 4) : Prop :=
-  ∃ P P' : Node, Wf true P ∧ P.isStub = false ∧ P'.isStub = false ∧
+/-- The opened path of an insert piece at the key with bytes `key`, the stub digests the words from
+`sb` on: the branches `upper`, then the insert branch with `bot` at the key's nibble there. -/
+def insPathK (A : AcctInsK) (w : Nat → BitVec 64) (sb : Nat) (key : Raw) (bot : Node) : Node :=
+  build w sb 0 (levelsK key 0 A.upper) (build w sb A.upper.length [.branch A.i A.ks] bot)
+
+/-- What an accepted insert piece says: the key is absent from the opened path the witness spells
+over the stub words at `sb` (`insPathK` with the child empty), whose root is the root before, and
+putting the new leaf there gives the path with that leaf as the child, whose root is the root after. -/
+def InsConcl (w : Nat → BitVec 64) (A : AcctInsK) (root root' : List WWord) (n' b' : List SlabLin)
+    (s' c' : List Nat) (kw : WVec 4) (sb : Nat) : Prop :=
+  ∃ P P' : Node, P = insPathK A w sb (wordBytes w kw.indices) .empty ∧
+    P' = insPathK A w sb (wordBytes w kw.indices)
+      (.leaf ((keyNibs (wordBytes w kw.indices)).drop (A.upper.length + 1))
+        (acctVal (PanZk.Zkvm.Word256.linsVal w n') (PanZk.Zkvm.Word256.linsVal w b') (wordBytes w s')
+          (wordBytes w c'))) ∧
+    Wf true P ∧ P.isStub = false ∧ P'.isStub = false ∧
     rootOf P = wordBytes w (root.map (·.idx)) ∧ rootOf P' = wordBytes w (root'.map (·.idx)) ∧
     P.get (keyNibs (wordBytes w kw.indices)) = some none ∧
     P.put (keyNibs (wordBytes w kw.indices))
@@ -726,7 +751,8 @@ theorem acctInsK_sound (w : Nat → BitVec 64) (A : AcctInsK) (hA : A.ok = true)
     (n' b' : List SlabLin) (s' c' : List Nat) (hr : root.length = 4) (hr' : root'.length = 4)
     (hn' : n'.length = 4) (hb' : b'.length = 4) (hs' : s'.length = 4) (hc' : c'.length = 4) (kw : WVec 4)
     (st : WVec (64 * (A.upper.length + 1))) :
-    SlabSound w (acctInsK A root root' n' b' s' c' kw st) (fun _ => InsConcl w root root' n' b' s' c' kw) := by
+    SlabSound w (acctInsK A root root' n' b' s' c' kw st)
+      (fun _ => InsConcl w A root root' n' b' s' c' kw (st.words.headD default).idx) := by
   simp only [AcctInsK.ok, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq, beq_iff_eq,
     Bool.not_eq_true'] at hA
   obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hsh, hks16⟩, hi⟩, hksi⟩, hD⟩, hcn⟩, hcb⟩, hpos⟩, h32⟩, hcA⟩, hcB⟩ := hA
@@ -768,14 +794,14 @@ theorem acctInsK_sound (w : Nat → BitVec 64) (A : AcctInsK) (hA : A.ok = true)
     rw [List.drop_eq_getElem_cons hlt, hg]
   have hlev : ∀ l ∈ [Level.branch A.i A.ks], l.ok = true := by
     intro l hl; simp at hl; subst hl; simp [Level.ok, hi, hks16]
-  generalize (st.words.headD default).idx = sb at hrp hrq
-  generalize (keyNibs (wordBytes w kw.indices)).drop (A.upper.length + 1) = p at hdrop hrq
+  unfold InsConcl insPathK
+  generalize (st.words.headD default).idx = sb at hrp hrq ⊢
+  generalize (keyNibs (wordBytes w kw.indices)).drop (A.upper.length + 1) = p at hdrop hrq ⊢
   rw [hdrop] at hkey
-  unfold InsConcl
   refine ⟨build w sb 0 (levelsK (wordBytes w kw.indices) 0 A.upper) (build w sb A.upper.length [.branch A.i A.ks] .empty),
     build w sb 0 (levelsK (wordBytes w kw.indices) 0 A.upper) (build w sb A.upper.length [.branch A.i A.ks]
       (.leaf p (acctVal (u256Of (n'.map (·.eval w))).toNat (u256Of (b'.map (·.eval w))).toNat (wordBytes w s') (wordBytes w c')))),
-    ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+    rfl, by rw [hxn', hxb'], ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   · exact wf_build w sb _ (wf_build w sb _ (.empty true) _ _ hlev) _ 0 hlv
   · exact build_not_stub w sb 0 _ _ rfl
   · exact build_not_stub w sb 0 _ _ rfl

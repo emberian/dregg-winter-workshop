@@ -555,7 +555,8 @@ theorem plain_root_signed (P : PlainShape) (hP : P.ok = true) {pubIo : List (Bit
     (hB : Sym.pubNat pubIo 8 = block.baseFeePerGas) (hN : Sym.pubNat pubIo 9 = tx.nonce.toNat)
     (hGl : Sym.pubNat pubIo 10 = tx.gasLimit)
     (T : Node) (hT : Holds T state) (hroot : rootOf T = pubBytes pubIo 0) :
-    ∃ z, PlainOk pubIo P.rcp.isNew z ∧ (Clash (plainSeen z T state snd t block.coinbase) ∨
+    ∃ z, z = plainWit P w pubIo ∧ PlainOk pubIo P.rcp.isNew z ∧
+      (Clash (plainSeen z T state snd t block.coinbase) ∨
     ∃ r out', Transaction.run block state bout tx index = .ok (r, out') ∧
       r.gasSettlement.gasUsed = Sym.pubNat pubIo 11 ∧
       r.receipt = makeReceipt tx none (bout.cumulativeGasUsed + Sym.pubNat pubIo 11) [] ∧

@@ -309,7 +309,7 @@ def frame : FrameCircuit where
 `TxCallCircuit.call_root` at `frame`: for every Jaune `State` held by a trie with the published
 root before and every EIP-1559 transaction to `t` with no access list whose call data is
 `a9059cbb ‖ to ‖ wad` (public words 12 and 13) and whose other fields and signature are the
-published words and sender, on Prague through BPO2: the witness spells openings `z` (`CallOk`),
+published words and sender, on Prague through BPO2: the witness spells openings `z` (`callWit`; `CallOk`),
 and either two of the byte strings `callSeen` lists (the openings' nodes, the state trie's, the
 three addresses, WETH9's code, the state's addresses and codes, the two balance slots, the token's
 storage trie and slots) have one Keccak-256 digest, or `Transaction.run` succeeds with the
@@ -335,7 +335,8 @@ theorem weth9_root (S : TxShape) (hS : S.ok frame = true) {pubIo : List (BitVec 
     (hB : pubNat pubIo 8 = block.baseFeePerGas) (hN : pubNat pubIo 9 = tx.nonce.toNat)
     (hG : pubNat pubIo 10 = tx.gasLimit)
     (T : Node) (hT : StateHolds.Holds T state) (hroot : rootOf T = pubBytes pubIo 0) :
-    ∃ z, CallOk frame S pubIo z ∧ (Clash (callSeen z T state snd t block.coinbase frame.code) ∨
+    ∃ z, z = callWit frame S w pubIo ∧ CallOk frame S pubIo z ∧
+      (Clash (callSeen z T state snd t block.coinbase frame.code) ∨
     ∃ r out', Transaction.run block state bout tx index = .ok (r, out') ∧
       r.gasSettlement.gasUsed = pubNat pubIo 11 ∧
       r.receipt = makeReceipt tx none (bout.cumulativeGasUsed + pubNat pubIo 11)
