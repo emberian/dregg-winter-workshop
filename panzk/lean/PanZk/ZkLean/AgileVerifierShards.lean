@@ -144,6 +144,63 @@ theorem agileShards_inhabited_sound {env : Env} {ss : List Shard} {done : List E
   rw [eq] at result
   exact agile_consistent_below_three [] result
 
+/-- `∀ P : Prop, P → P`. -/
+def idE : Expr := .forallE (.sort .zero) (.forallE (.bvar 0) (.bvar 1))
+
+/-- A family of two shards: the first proves `idE`, the second takes `idE` for proved and gives `idE → idE`. -/
+def idShards : List Shard := [⟨[], idE⟩, ⟨[idE], .forallE idE idE⟩]
+
+private theorem toProp {T : TCtx} {Γ : LCtx} {e : Expr} {u : Level} (h : LowTyped T Γ e (.sort u)) (z : Level.equiv u .zero = true)
+    (p : u.paramsIn T.lps = true) (low : LowSort u) : LowTyped T Γ e (.sort .zero) :=
+  EqIn.convType h (EqIn.sortEq z rfl (EqIn.sort low p))
+
+private theorem prop_low {T : TCtx} {Γ : LCtx} : LowTyped T Γ (.sort .zero) (.sort (.succ .zero)) := EqIn.sort (show (0 : Nat) < 3 by decide) rfl
+
+private theorem arrow_prop {T : TCtx} {Γ : LCtx} {x : Nat} {A b : Expr} (hx : Γ.fresh x = true) (hA : LowTyped T Γ A (.sort .zero))
+    (hb : LowTyped T (.cdecl x A :: Γ) b (.sort .zero)) : LowTyped T Γ (.forallE A (Expr.abstractAt x 0 b)) (.sort .zero) :=
+  toProp (EqIn.forallE hx hA hb) (by decide) rfl (show (0 : Nat) < 3 by decide)
+
+private theorem idE_prop {T : TCtx} {Γ : LCtx} {x : Nat} (hx : Γ.fresh x = true) (hy : LCtx.fresh (.cdecl x (.sort .zero) :: Γ) (x + 1) = true) :
+    LowTyped T Γ idE (.sort .zero) := by
+  have v : LowTyped T (.cdecl x (.sort .zero) :: Γ) (.fvar x) (.sort .zero) := EqIn.fvar (d := .cdecl x (.sort .zero)) (by simp [LCtx.find?, LDecl.id])
+  have v' : LowTyped T (.cdecl (x + 1) (.fvar x) :: .cdecl x (.sort .zero) :: Γ) (.fvar x) (.sort .zero) :=
+    EqIn.fvar (d := .cdecl x (.sort .zero)) (by simp [LCtx.find?, LDecl.id])
+  have h := EqIn.forallE (S := LowSort) hx prop_low (arrow_prop hy v v')
+  have e : Expr.forallE (.sort .zero) (Expr.abstractAt x 0 (.forallE (.fvar x) (Expr.abstractAt (x + 1) 0 (.fvar x)))) = idE := by
+    simp [Expr.abstractAt, idE]
+  rw [e] at h
+  exact toProp h (by decide) rfl (show (0 : Nat) < 3 by decide)
+
+/-- **The premises of `agileShards_inhabited_sound` are met** by a family whose second shard uses the first, in the environment of the verifier statements; and each goal is
+then proved below three. -/
+theorem idShards_proved : Linked [] idShards ∧
+    (∀ s ∈ idShards, LowTyped ⟨AgileVerifierEnv.env, []⟩ [] s.goal (.sort .zero) ∧ LowInhabitedProp AgileVerifierEnv.env s.stmt) ∧
+    ∀ s ∈ idShards, LowInhabitedProp AgileVerifierEnv.env s.goal := by
+  let T : TCtx := ⟨AgileVerifierEnv.env, []⟩
+  have closed : idE.bvarRange = 0 := by decide
+  have linked : Linked [] idShards := by
+    simp [idShards, Linked, closed, Expr.bvarRange]
+  have i0 : LowTyped T [] idE (.sort .zero) := idE_prop (x := 0) rfl rfl
+  have i1 : LowTyped T [.cdecl 0 idE] idE (.sort .zero) := idE_prop (x := 1) rfl rfl
+  have i2 : LowTyped T [.cdecl 1 idE, .cdecl 0 idE] idE (.sort .zero) := idE_prop (x := 2) rfl rfl
+  have ii0 : LowTyped T [] (.forallE idE idE) (.sort .zero) := arrow_prop (x := 0) rfl i0 i1
+  have ii1 : LowTyped T [.cdecl 0 idE] (.forallE idE idE) (.sort .zero) := arrow_prop (x := 1) rfl i1 i2
+  have iii : LowTyped T [] (.forallE idE (.forallE idE idE)) (.sort .zero) := arrow_prop (x := 0) rfl i0 ii1
+  have first : ∃ p, LowTyped T [] p idE := by
+    have h : LowTyped T [.cdecl 1 (.fvar 0), .cdecl 0 (.sort .zero)] (.fvar 1) (.fvar 0) := EqIn.fvar (d := .cdecl 1 (.fvar 0)) rfl
+    have v : LowTyped T [.cdecl 0 (.sort .zero)] (.fvar 0) (.sort .zero) := EqIn.fvar (d := .cdecl 0 (.sort .zero)) rfl
+    exact ⟨_, EqIn.lam (x := 0) rfl prop_low (EqIn.lam (x := 1) rfl v h)⟩
+  have second : ∃ p, LowTyped T [] p (.forallE idE (.forallE idE idE)) := by
+    have h : LowTyped T [.cdecl 1 idE, .cdecl 0 idE] (.fvar 0) idE := EqIn.fvar (d := .cdecl 0 idE) rfl
+    exact ⟨_, EqIn.lam (x := 0) rfl i0 (EqIn.lam (x := 1) rfl i1 h)⟩
+  have premises : ∀ s ∈ idShards, LowTyped T [] s.goal (.sort .zero) ∧ LowInhabitedProp AgileVerifierEnv.env s.stmt := by
+    intro s hs
+    simp only [idShards, List.mem_cons, List.not_mem_nil, or_false] at hs
+    rcases hs with rfl | rfl
+    · exact ⟨i0, i0, first.elim fun p h => ⟨⟨p, h⟩⟩⟩
+    · exact ⟨ii0, iii, second.elim fun p h => ⟨⟨p, h⟩⟩⟩
+  exact ⟨linked, premises, agileShards_inhabited_sound (by simp) linked premises⟩
+
 /-! ## 2. End-to-End Sharded Soundness for All Five `AgileVerifier` Statements -/
 
 /-- A sharded `LowTyped` DAG over `AgileVerifierEnv.env` concluding `goalE` implies Lean's
@@ -306,6 +363,7 @@ def reflectiveCutTable_of_tactic (env : TCtx)
 #assert_std_axioms
   agileShards_lowTyped_sound
   LowInhabitedProp.proved LowInhabitedProp.erase agileShards_inhabited_sound erased_shards_refuse_false
+  toProp prop_low arrow_prop idE_prop idShards_proved
   agileShards_admits_true
   agileShards_caged_true
   agileShards_refines_true
