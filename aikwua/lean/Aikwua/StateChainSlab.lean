@@ -1,5 +1,6 @@
 import Aikwua.StateChain
 import Dsig.Emit.GuardrailSlab
+import Dsig.Tactics.StdAxioms
 
 /-! # `Aikwua.StateChainSlab`: the state chain's circuit
 
@@ -11,6 +12,9 @@ one uniform block of rounds.
 
 `stateChain_sound`: a satisfying trace's own transition (`extract`) satisfies every clause of
 `StateChainSpec` for the public words (`publicOf`), with no hypothesis on either.
+
+`stateChain_genesis_to_tip` derives the running totals from a list of satisfying traces linked by
+their public commitments. The collision alternative names the two inputs at one actual handoff.
 -/
 
 namespace Aikwua.StateChainSlab
@@ -195,6 +199,10 @@ def Scan.Holds (st : Scan) (w : Nat → BitVec 64) (e0 h0 : Nat) (ss : List Samp
   (st.energy.val w).toNat = e0 + batchEnergy ss ∧ (st.high.val w).toNat = h0 + batchHighLinks ss ∧
     ∃ c, RunIs ss c ∧ st.run.val w = runWord c
 
+theorem Scan.initial (w : Nat → BitVec 64) (energy high zero : WWord) (hz : zero.val w = 0#64) :
+    Scan.Holds ⟨energy, high, zero⟩ w (energy.val w).toNat (high.val w).toNat [] :=
+  ⟨rfl, rfl, 0, RunIs.nil, hz⟩
+
 theorem sampleW_sound (w : Nat → BitVec 64) {cap cut : WWord} (hcap : cap.val w = 200#64) (hcut : cut.val w = 65#64)
     (v : WWord) {j : Nat} (hj : j < 4) {st : Scan} {e0 h0 : Nat} {ss : List Sample} (hst : st.Holds w e0 h0 ss) :
     SlabSound w (sampleW cap cut v j st) fun o => o.Holds w e0 h0 (ss ++ [sampleAt (v.val w) j]) := by
@@ -350,7 +358,7 @@ theorem body_sound (w : Nat → BitVec 64) (p : WVec pubWords)
   apply (foldRangeM_sound batchSamples _ _
     (fun n st => Scan.Holds st w (prevEnergy.val w).toNat (prevHigh.val w).toNat
       (samplesOf (fun k => (wordAt samples k).val w) n))
-    ⟨rfl, rfl, 0, RunIs.nil, hzero⟩
+    (Scan.initial w prevEnergy prevHigh zero hzero)
     fun n st _ hst => by
       rw [samplesOf_succ]
       exact sampleW_sound w hcap hcut _ (Nat.mod_lt _ (by decide)) hst).step
@@ -455,6 +463,153 @@ theorem stateChain_links {l l' : List (BitVec 64)} {w w' : Nat → BitVec 64} (h
   · exact ⟨BitVec.isLt _, BitVec.isLt _, BitVec.isLt _, BitVec.isLt _, by simp [extract, TransitionW.extract, ioWords]⟩
   · exact ⟨BitVec.isLt _, BitVec.isLt _, BitVec.isLt _, BitVec.isLt _, by simp [extract, TransitionW.extract, ioWords]⟩
   · rw [(stateChain_sound h).nextCommitEq, (stateChain_sound h').prevCommitEq]; exact hlink
+
+/-! ## From the verifier's public commitments to the private history
+
+The archive and the accounting theorem use chronological order. The induction uses newest first,
+as in `MultiEpochChain`, so each cons adds one epoch to a verified prefix. The ledger also checks
+host nonces, tiers and replay sets. Accounting needs only the predecessor check and circuit
+satisfaction. The opening of the enrolled genesis commitment is explicit. -/
+
+structure EpochTrace where
+  words : List (BitVec 64)
+  witness : Nat → BitVec 64
+
+def EpochTrace.read (e : EpochTrace) : StateChainPublic × ExtractedTransition :=
+  (publicOf e.words, extract e.words e.witness)
+
+def publicTip (initial : Digest) : List EpochTrace → Digest
+  | [] => initial
+  | e :: _ => e.read.1.nextStateCommit
+
+def extractedTip (initial : MeterState) : List EpochTrace → MeterState
+  | [] => initial
+  | e :: _ => e.read.2.nextState
+
+def LinkedTraces (initial : Digest) : List EpochTrace → Prop
+  | [] => True
+  | e :: es => LinkedTraces initial es ∧ stateChainCircuit.Sat e.words e.witness ∧
+      e.read.1.prevStateCommit = publicTip initial es
+
+/-- Replay the commitment checks from the public statements alone, returning the head. -/
+def replay (initial : Digest) : List StateChainPublic → Option Digest
+  | [] => some initial
+  | p :: ps =>
+    match replay initial ps with
+    | none => none
+    | some prev => if p.prevStateCommit = prev then some p.nextStateCommit else none
+
+/-- Commitment checks in the ticket order of `Archive::reopen`, starting with epoch one. -/
+def archiveReplay (initial : Digest) (ps : List StateChainPublic) : Option Digest :=
+  ps.foldlM (fun prev p =>
+    if p.prevStateCommit = prev then some p.nextStateCommit else none) initial
+
+theorem archiveReplay_reverse (initial : Digest) (ps : List StateChainPublic) :
+    archiveReplay initial ps.reverse = replay initial ps := by
+  unfold archiveReplay
+  induction ps with
+  | nil => rfl
+  | cons p ps ih =>
+    rw [List.reverse_cons, List.foldlM_append, ih, replay]
+    cases replay initial ps with
+    | none => rfl
+    | some prev => by_cases eq : p.prevStateCommit = prev <;> simp [eq]
+
+theorem replay_links {initial head : Digest} {es : List EpochTrace}
+    (sat : ∀ e ∈ es, stateChainCircuit.Sat e.words e.witness)
+    (h : replay initial (es.map fun e => publicOf e.words) = some head) :
+    LinkedTraces initial es ∧ publicTip initial es = head := by
+  induction es generalizing head with
+  | nil => exact ⟨trivial, Option.some.inj h⟩
+  | cons e es ih =>
+    rw [List.map_cons, replay] at h
+    cases hp : replay initial (es.map fun t => publicOf t.words) with
+    | none => simp [hp] at h
+    | some prev =>
+      obtain ⟨links, tip⟩ := ih (fun t ht => sat t (List.mem_cons_of_mem e ht)) hp
+      by_cases eq : (publicOf e.words).prevStateCommit = prev
+      · simp only [hp, eq, ↓reduceIte, Option.some.injEq] at h
+        exact ⟨⟨links, sat e (List.mem_cons_self ..), eq.trans tip.symm⟩, h⟩
+      · simp [hp, eq] at h
+
+/-- Only adjacent openings (including the first transition against genesis) can witness failure. -/
+def LinkCollision (initial : MeterState) : List EpochTrace → Prop
+  | [] => False
+  | e :: es => Dsig.CollisionIn tsHash
+      [stateInput e.read.2.prevState, stateInput (extractedTip initial es)] ∨ LinkCollision initial es
+
+/-- Changing the pinned commitment invalidates every nonempty history with the old anchor. -/
+theorem LinkedTraces.reject_other_anchor {a b : Digest} {es : List EpochTrace}
+    (h : LinkedTraces a es) (hne : es ≠ []) (hab : a ≠ b) : ¬ LinkedTraces b es := by
+  induction es with
+  | nil => exact absurd rfl hne
+  | cons e es ih =>
+    intro other
+    rw [LinkedTraces] at h other
+    cases es with
+    | nil => exact hab (h.2.2.symm.trans other.2.2)
+    | cons _ _ => exact ih h.1 (by simp) other.1
+
+/-- Derive the private-state equalities at all links, with no assumption about the extracted states. -/
+theorem LinkedTraces.to_chain {initial : MeterState} (hi : initial.Inv) {es : List EpochTrace}
+    (h : LinkedTraces (stateCommit initial) es) :
+    (MultiEpochChain initial (es.map EpochTrace.read) (extractedTip initial es) ∧
+      (extractedTip initial es).Inv ∧ stateCommit (extractedTip initial es) = publicTip (stateCommit initial) es) ∨
+    LinkCollision initial es := by
+  induction es with
+  | nil => exact .inl ⟨rfl, hi, rfl⟩
+  | cons e es ih =>
+    rw [LinkedTraces] at h
+    obtain ⟨ht, hs, hp⟩ := h
+    rw [LinkCollision]
+    rcases ih ht with ⟨chain, inv, tip⟩ | col
+    · have spec : StateChainSpec e.read.1 e.read.2 := stateChain_sound hs
+      have prev : e.read.2.prevState.Inv :=
+        ⟨BitVec.isLt _, BitVec.isLt _, BitVec.isLt _, BitVec.isLt _,
+          by simp [EpochTrace.read, extract, TransitionW.extract, ioWords]⟩
+      rcases stateCommit_binding prev inv (spec.prevCommitEq.trans (hp.trans tip.symm)) with link | col
+      · have next : e.read.2.nextState.Inv :=
+          ⟨BitVec.isLt _, BitVec.isLt _, BitVec.isLt _, BitVec.isLt _,
+            by simp [EpochTrace.read, extract, TransitionW.extract, ioWords]⟩
+        exact .inl ⟨⟨_, chain, link, spec, rfl⟩, next, spec.nextCommitEq⟩
+      · exact .inr (.inl col)
+    · exact .inr (.inr col)
+
+/-- Accounting for the state opening the public head, from a zeroed, four-word-salted genesis
+with a 32-bit meter ID. The traces and both sums are in chronological order. -/
+theorem stateChain_genesis_to_tip (meter : UInt32) (leaf salt : Vector (BitVec 64) 4)
+    (es : List EpochTrace) (head : Digest)
+    (sat : ∀ e ∈ es, stateChainCircuit.Sat e.words e.witness)
+    (h : archiveReplay (stateCommit (genesisState meter.toNat leaf.toList salt.toList))
+      (es.map fun e => publicOf e.words) = some head) :
+    let g := genesisState meter.toNat leaf.toList salt.toList
+    let tip := extractedTip g es.reverse
+    (stateCommit tip = head ∧ tip.meterId = meter.toNat ∧
+      tip.epoch = es.length ∧
+      tip.totalEnergy = (es.map fun e => batchEnergy e.read.2.samples).sum ∧
+      tip.totalHighLinks = (es.map fun e => batchHighLinks e.read.2.samples).sum ∧
+      ∀ e ∈ es, Within demoParams e.read.2.samples ∧
+        e.read.2.nextState.totalEnergy ≤ e.read.1.maxTotalEnergy ∧
+        e.read.2.nextState.totalHighLinks ≤ e.read.1.maxTotalHighLinks) ∨
+    LinkCollision g es.reverse := by
+  intro g tip
+  have hi : g.Inv :=
+    ⟨Nat.lt_trans meter.toBitVec.isLt (by decide : 2 ^ 32 < 2 ^ 64),
+      Nat.two_pow_pos 64, Nat.two_pow_pos 64, Nat.two_pow_pos 64, by simp [g, genesisState]⟩
+  have hr : replay (stateCommit g) (es.reverse.map fun e => publicOf e.words) = some head := by
+    rw [← archiveReplay_reverse, List.map_reverse, List.reverse_reverse]
+    exact h
+  obtain ⟨links, last⟩ := replay_links (es := es.reverse) (by simpa using sat) hr
+  rcases links.to_chain hi with ⟨chain, _, opened⟩ | col
+  · obtain ⟨mid, epoch, energy, high, budgets⟩ := stateChain_multi_epoch_sound _ _ _ _ _ chain
+    exact .inl ⟨opened.trans last, mid, by simpa using epoch,
+      by simpa [List.map_map, Function.comp_def, List.map_reverse, List.sum_reverse] using energy,
+      by simpa [List.map_map, Function.comp_def, List.map_reverse, List.sum_reverse] using high,
+      fun e he => budgets e.read (List.mem_map_of_mem (List.mem_reverse.mpr he))⟩
+  · exact .inr col
+
+#assert_std_axioms Scan.initial archiveReplay_reverse replay_links LinkedTraces.reject_other_anchor
+  LinkedTraces.to_chain stateChain_genesis_to_tip
 
 #guard inRange stateChainCircuit
 #guard stateChainCircuit.pubIoWords == List.range pubWords
