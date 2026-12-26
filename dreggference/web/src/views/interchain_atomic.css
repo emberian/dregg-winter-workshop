@@ -20,9 +20,6 @@
 .ia-flow td.n, .ia-flow th.n { white-space: nowrap; }
 .ia-flow tfoot td { border-top: 1px solid var(--control-border); font-weight: 600; }
 .ia-flow tr[data-refused] td { background: var(--bad-ground); }
-.ia-parts { display: flex; flex-wrap: wrap; align-items: end; gap: 8px 12px; }
-.ia-parts select { max-width: 100%; }
-.ia-field { display: grid; gap: 4px; min-width: 0; font-size: 14px; font-weight: 600; color: var(--muted); }
 .ia .field input[type=range] { width: 100%; }
 .ia-gap { margin-top: 12px; }
 .ia .shutter-pane { align-content: start; }

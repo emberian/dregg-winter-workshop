@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// `#/markets/interchain` in a browser, with no node behind it: both chains, local proof and API disclosures, both themes, a phone's width, and what is refused when a byte or a leg is changed.
+// `#/markets/interchain` in a browser, with no node behind it: both chains, local proof and API disclosures, both themes and a phone's width.
 //   npm run build && node scripts/interchain-page-check.mjs [<directory for pictures>]
 // Playwright is where $PLAYWRIGHT names it (its index.mjs), or installed. $DIST is another build than dist/.
 import { createServer } from "node:http";
@@ -21,7 +21,7 @@ const origin = `http://127.0.0.1:${server.address().port}`, browser = await chro
 let failed = 0, checks = 0;
 const check = (name, ok, detail = "") => { checks++; if (!ok) failed++; console.log(`${ok ? "ok  " : "FAIL"} ${name}${!ok && detail ? ": " + detail : ""}`); };
 
-async function chain(id, symbol) {
+async function chain(id) {
   const context = await browser.newContext({ viewport: { width: 1320, height: 900 }, colorScheme: "light" }), page = await context.newPage();
   page.on("console", m => { if (m.type() === "error") errors.push(`${id}: ${m.text()}`); });
   page.on("pageerror", e => errors.push(`${id}: ${e.message}`));
@@ -35,9 +35,8 @@ async function chain(id, symbol) {
     !(await page.locator('[data-testid="ia-flow"], [data-testid="evm-onboarding-card"]').count()));
   await page.getByRole("button", { name: "Run simulation" }).click();
   await page.waitForSelector('[data-testid="ia-flow"]');
-  const verdict = page.locator('[data-testid="ia-verdict"]:visible').first(), code = () => verdict.getAttribute("data-code"), state = () => page.locator('[data-testid="ia-state"]:visible').first().innerText();
+  const verdict = page.locator('[data-testid="ia-verdict"]:visible').first(), code = () => verdict.getAttribute("data-code");
   const disclose = name => page.locator("main summary", { hasText: name }).click();
-  const group = name => page.locator('[aria-label="What to change"] button', { hasText: name }).click();
   const sums = async () => page.locator('[data-testid="ia-flow"] tfoot td.n').allInnerTexts(), shot = n => SHOTS && page.screenshot({ path: `${SHOTS}${id}-${n}.png`, fullPage: true });
   const wide = () => page.evaluate(() => document.documentElement.scrollWidth - innerWidth);
 
@@ -68,39 +67,13 @@ async function chain(id, symbol) {
   const hook = page.locator("[data-intent]"), schema = JSON.parse(await hook.getAttribute("data-intent-schema"));
   check(`${id}: an intent with its schema`, schema.required.includes("chain") && schema.properties.chain.const === id);
 
-  await disclose("Test a changed transaction");
-  const before = (await page.locator('[data-testid="ia-verdict"] .mono').first().innerText());
-  for (const [where, part, byte, want] of [["L1", "beacon", 3, /^BeaconRootMismatch$/], ["L1", id === "base" ? "output" : "assertion.state", 40, id === "base" ? /^EvmOutputRootMismatch$/ : /^OrbitConfirmDataMismatch$/], ["L1", "l2.from[0]", 9, /^MptNodeHashMismatch$/], ["L1", "header[0]", 0, /^RlpNonCanonical$/],
-    ["zkSVM", "svm", 40, /^AtomicFlow|^SvmWrite/], ["zkEVM", "evm", 100, /^EvmStateRoot/], ["pool", "pool", 170, /^PoolCommitment/], ["Market", "venue", 137, /^Venue/], ["Intent", "signature", 5, /^IntentSignature/]]) {
-    await group(where); await page.locator('select[aria-label="Part"]').selectOption(part);
-    for (let k = 0; k < Math.floor(byte / 64); k++) await page.locator('[data-testid="ia-lab"]').getByRole("button", { name: "Bytes after" }).click();
-    await page.locator('[data-testid="ia-lab"] .byte-cell').nth(byte % 64).click();
-    const got = await code(), kept = await state();
-    check(`${id}: byte ${byte} of ${part} is refused by ${got}, and nothing is written`, want.test(got) && kept === before, `${got}, ${kept} for ${before}`);
-    if (part === "l2.from[0]") { check(`${id}: the step it is of says so`, (await page.locator('[data-testid="ia-hops"] > li[data-is=refused]').innerText()).includes(symbol)); await shot("refused"); }
-    await page.locator('[data-testid="ia-lab"]').getByRole("button", { name: "Reset" }).click();
-    if ((await code()) !== "ok") check(`${id}: reset`, false, await code());
-  }
-  for (const [where, fault, want] of [["zkSVM", "svm.credit", "AtomicFlowUnbalanced"], ["zkEVM", "evm.overdraw", "EvmStorageUnderflow"], ["zkEVM", "evm.root", "EvmStateRootMismatch"], ["pool", "pool.inflate", "AtomicFlowUnbalanced"], ["Market", "venue.underpay", "VenueQuoteMismatch"],
-    ...(id === "robinhood" ? [["pool", "vc.absent", "VcCompliancePortMissing"], ["pool", "vc.scope", "VcCompliancePortMissing"]] : [])]) {
-    await group(where); await page.locator(`[data-fault="${fault}"]`).click();
-    check(`${id}: ${fault} is refused by ${want}, and nothing is written`, (await code()) === want && (await state()) === before, `${await code()}`);
-    await page.locator('[data-testid="ia-lab"]').getByRole("button", { name: "Reset" }).click();
-  }
-  await group("L1");
-  let all = true; for (let k = 0; k < 12; k++) { await page.getByRole("button", { name: "Flip a random bit" }).click(); all &&= (await code()) !== "ok"; }
-  check(`${id}: twelve random bits, each refused`, all);
-  await page.locator('[data-testid="ia-lab"]').getByRole("button", { name: "Reset" }).click();
   if (id === "base") {
     const back = page.locator('section[aria-label="Settlement back on Base"]');
     check("base: the escrow would pay the solver", /pay [\d.]+ ETH/.test(await back.innerText()) && /not deployed/i.test(await back.innerText()));
-    await back.getByRole("button").last().click();
-    check("base: a changed path pays nobody", /refuse/.test(await back.innerText()));
   } else {
     const only = page.getByRole("checkbox", { name: "Require a confirmed assertion" });
     await only.check(); check(`robinhood: only a confirmed assertion, and this one is ${pending ? "pending" : "confirmed"}`, (await code()) === (pending ? "OrbitAssertionUnconfirmed" : "ok"), await code());
   }
-  await disclose("Test a changed transaction");
   await page.setViewportSize({ width: 390, height: 844 });
   check(`${id}: a phone's width`, (await wide()) <= 0, `${await wide()} px too wide`); await shot("phone");
   const readable = await page.locator('[data-testid="ia-flow"]').evaluate(table =>
@@ -112,7 +85,7 @@ async function chain(id, symbol) {
   await context.close();
 }
 try {
-  await Promise.all([chain("base", "WETH"), chain("robinhood", "NVDA")]);
+  await Promise.all([chain("base"), chain("robinhood")]);
   const page = await browser.newPage(); await page.route(u => u.origin !== origin, r => r.fulfill({ status: 200, contentType: "application/json", body: '{"error":"no node"}' }));
   const asked = [];
   await page.exposeFunction("asked", method => { asked.push(method); });

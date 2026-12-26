@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Base and Robinhood Chain, read from Ethereum, and one transaction with them that is taken whole or not at all (`interchain_atomic.ts`).
 // The chains' states are proofs taken from their public nodes. The ledger that the transaction runs on is this page's, in this browser.
-import { ErrorBoundary, For, Show, createEffect, createMemo, createSignal, on } from "solid-js";
+import { ErrorBoundary, For, Show, createMemo, createSignal } from "solid-js";
 import { hex } from "../../wallet-ext/src/wire";
 import type { Chain as LiveChain } from "../chain";
 import captured from "../interchain_capture.json";
 import {
-  ASSET, type Bytes, type Capture, type ChainName, type Followed, type Trust, EXPIRY, type Fault, LADDER, LADDER_CURSOR, LOT_LAMPORTS, type Parts, RECORD_LEVELS, Refusal, type RefusalCode, SOL, type Verdict, type Wish,
-  addressOf, assetName, assetPlaces, batchStatement, compose, fieldAt, fillRecord, flowRows, follow, keccak, net, partsOf, quoteCollar, recordLeaf, recordTree, settle, settleCollar, startState, stateDigest, trustOf, verify,
+  ASSET, type Bytes, type Capture, type ChainName, type Followed, type Trust, EXPIRY, LADDER, LADDER_CURSOR, LOT_LAMPORTS, type Parts, RECORD_LEVELS, Refusal, type RefusalCode, SOL, type Verdict, type Wish,
+  addressOf, assetName, assetPlaces, batchStatement, compose, fillRecord, flowRows, follow, keccak, net, partsOf, quoteCollar, recordLeaf, recordTree, settle, settleCollar, startState, stateDigest, trustOf, verify,
 } from "../interchain_atomic";
 import { count, decimal } from "../format";
 import type { Session } from "../session";
@@ -27,18 +27,6 @@ const THEOREM: Partial<Record<RefusalCode, readonly [string, string]>> = {
   EvmStateRootMismatch: ["batch_state", WETH9], EvmBatchMismatch: ["batch_state", WETH9], EvmStorageUnderflow: ["batch_state", WETH9],
   AtomicFlowUnbalanced: ["balanced_net", L2], PortInsolvent: ["net_nonneg_of_portSolvent", L2], NonceMismatch: ["leg_some", L2], AlreadyDone: ["exec_clears", L2], RecordPathMismatch: ["whirOrderGate_outcome", GATE],
 };
-
-type Group = { name: string; has: (part: string) => boolean; faults: readonly (readonly [Fault, string])[] };
-const GROUPS: readonly Group[] = [
-  { name: "L1 → L2 proof", has: n => /^(beacon|payload|branch|code|output|assertion|header|l1|l2)/.test(n), faults: [] },
-  { name: "zkSVM", has: n => n === "svm" || n === "fee", faults: [["svm.credit", "Credit one lamport from nowhere"]] },
-  { name: "zkEVM", has: n => n.startsWith("evm"), faults: [["evm.overdraw", "Move more than the sender has"], ["evm.root", "Claim another state root after"]] },
-  { name: "Shielded pool", has: n => n === "pool" || n === "vc", faults: [["pool.inflate", "Make the note one unit larger"]] },
-  { name: "Market", has: n => n === "venue", faults: [["venue.underpay", "Pay the market one unit less"]] },
-  { name: "Intent", has: n => n === "terms" || n === "signature", faults: [] },
-];
-const VC_FAULTS: Group["faults"] = [["vc.absent", "Leave out the credential's port"], ["vc.scope", "Ask for a tag that joins visits"]];
-const WINDOW = 64;
 
 function Verdicts(p: { of: Verdict; before: Bytes }) {
   return <Show when={p.of.ok ? p.of : undefined} fallback={<div class="bn-refusal" role="alert" data-testid="ia-verdict" data-code={p.of.ok ? "" : p.of.refusal.code}>
@@ -187,8 +175,6 @@ function Simulation(p: RecordView) {
   const SECRET = crypto.getRandomValues(new Uint8Array(32)), MAKER = addressOf(SECRET);
   const chain = () => p.trust.chain;
   const [lots, setLots] = createSignal(120), [units, setUnits] = createSignal(200), [floorAt, setFloor] = createSignal(90), [capAt, setCap] = createSignal(115), [confirmedOnly, setConfirmedOnly] = createSignal(false);
-  const [fault, setFault] = createSignal<Fault>(), [flips, setFlips] = createSignal<readonly { part: string; byte: number; bit: number }[]>([]);
-  const [group, setGroup] = createSignal(GROUPS[0]!), [part, setPart] = createSignal("beacon"), [offset, setOffset] = createSignal(0), [at, setAt] = createSignal(0);
 
   const base = () => chain() === "base";
   const trust = () => p.trust, asked = () => ({ ...trust(), confirmedOnly: confirmedOnly() && !base() });
@@ -197,76 +183,20 @@ function Simulation(p: RecordView) {
   const strike = (percent: number) => spot() * BigInt(percent) / 100n / 100n * 100n;
   const wish = createMemo((): Wish => base() ? { kind: "swap", lots: BigInt(lots()) } : { kind: "collar", units: BigInt(units()) * 10n ** 7n, floor: strike(floorAt()), cap: strike(capAt()) });
   const start = createMemo(() => startState(chain(), trust(), followed(), MAKER)), before = createMemo(() => stateDigest(start()));
-  const clean = createMemo(() => compose(start(), proof(), trust(), followed(), wish(), SECRET, fault()));
-  const parts = createMemo((): Parts => {
-    const original = clean(), edits = flips();
-    if (!edits.length) return original;
-    const result: Record<string, Bytes> = { ...original };
-    for (const { part, byte, bit } of edits) {
-      let bytes = result[part];
-      if (!bytes || !Number.isInteger(byte) || byte < 0 || byte >= bytes.length ||
-          !Number.isInteger(bit) || bit < 0 || bit > 7) continue;
-      // Copy each edited buffer once, on the first write to that part.
-      if (bytes === original[part]) result[part] = bytes = bytes.slice();
-      bytes[byte] = bytes[byte]! ^ (1 << bit);
-    }
-    return result;
-  });
+  const parts = createMemo(() => compose(start(), proof(), trust(), followed(), wish(), SECRET));
   const verdict = createMemo(() => verify(start(), parts(), asked()));
   const rows = createMemo(() => { try { return flowRows(start(), parts(), trust()); } catch { return []; } });
   const flow = () => rows().flatMap(r => r.deltas), assets = () => [...new Set(flow().map(e => e[0]))];
   const collar = createMemo(() => { const w = wish(); if (w.kind !== "collar") return undefined; const q = quoteCollar(w.units, w.floor, w.cap, followed().price.usdE8); return { ...q, ...w }; });
   const moved = (row: string, a: bigint) => net(rows().find(r => r.part === row)?.deltas ?? [], a);
 
-  // What was changed by hand is of the transaction that it was changed in.
-  createEffect(on(wish, () => setFlips([]), { defer: true }));
-  const inGroup = (g: Group) => Object.keys(clean()).filter(g.has), shown = () => parts()[part()] ?? new Uint8Array();
-  const choose = (g: Group, n = inGroup(g)[0]!) => { setGroup(g); setPart(n); setOffset(0); setAt(0); };
-  const turn = (name: string, byte: number, bit: number) => setFlips(l => { const had = l.findIndex(f => f.part === name && f.byte === byte && f.bit === bit); return had < 0 ? [...l, { part: name, byte, bit }] : l.filter((_, i) => i !== had); });
-  const anywhere = () => {
-    const names = inGroup(group()), sizes = names.map(n => clean()[n]!.length); let k = Math.floor(Math.random() * sizes.reduce((a, b) => a + b, 0)), i = 0;
-    while (k >= sizes[i]!) k -= sizes[i++]!;
-    setPart(names[i]!); setOffset(Math.floor(k / WINDOW) * WINDOW); setAt(k); setFlips([{ part: names[i]!, byte: k, bit: Math.floor(Math.random() * 8) }]);
-  };
-  const faults = () => group().name === "Shielded pool" && !base() ? [...group().faults, ...VC_FAULTS] : group().faults;
-  const reset = () => { setFault(undefined); setFlips([]); };
-
   // The way back: the fill's record under a root of 65,536, as the gate and the escrow read it.
-  const [torn, setTorn] = createSignal(false);
   const back = createMemo(() => {
-    const terms = clean().terms; if (!terms) return undefined;
+    const terms = parts().terms; if (!terms) return undefined;
     const order = keccak(new TextEncoder().encode("DRGXC/TERMS/v1"), terms), record = fillRecord(order, EXPIRY - 3600n, start().svm.account, MAKER), others = [1, 2, 3, 4].map(i => keccak(Uint8Array.of(i))), leaf = recordLeaf(order, record);
-    const tree = recordTree([others[0]!, others[1]!, leaf, others[2]!, others[3]!], 2), path = tree.path.slice();
-    if (torn()) path[200] = path[200]! ^ 1;
-    let paid: { to: Bytes; wei: bigint } | undefined, refused: Refusal | undefined;
-    try { paid = settle(order, terms, record, 2, path, tree.root); } catch (e) { if (!(e instanceof Refusal)) throw e; refused = e; }
-    return { order, leaf, root: tree.root, statement: batchStatement(1n, tree.root), paid, refused };
+    const tree = recordTree([others[0]!, others[1]!, leaf, others[2]!, others[3]!], 2);
+    return { leaf, root: tree.root, statement: batchStatement(1n, tree.root), paid: settle(order, terms, record, 2, tree.path, tree.root) };
   });
-
-  const Lab = () => <Panel title="Change the transaction" side={<Badge kind="browser">Checked here</Badge>}>
-    <div class="form" data-testid="ia-lab">
-      <div class="bn-seg" role="group" aria-label="What to change"><For each={GROUPS}>{g => <button type="button" aria-pressed={group() === g} onClick={() => choose(g)}>{g.name}</button>}</For></div>
-      <div class="ia-parts">
-        <label class="ia-field">Part<select aria-label="Part" onChange={e => choose(group(), e.currentTarget.value)}><For each={inGroup(group())}>{n => <option value={n} selected={part() === n}>{n} ({clean()[n]!.length} B)</option>}</For></select></label>
-        <div class="actions">
-          <button type="button" aria-label="Bytes before" disabled={offset() === 0} onClick={() => setOffset(offset() - WINDOW)}>←</button>
-          <span class="mono">{offset()}–{Math.min(offset() + WINDOW, shown().length) - 1}</span>
-          <button type="button" aria-label="Bytes after" disabled={offset() + WINDOW >= shown().length} onClick={() => setOffset(offset() + WINDOW)}>→</button>
-          <button type="button" class="primary" onClick={anywhere}>Flip a random bit</button>
-          <button type="button" disabled={!flips().length && !fault()} onClick={reset}>Reset</button>
-        </div>
-      </div>
-      <div class="byte-grid" role="group" aria-label={`Bytes of ${part()}`}>
-        <For each={Array.from({ length: Math.max(0, Math.min(WINDOW, shown().length - offset())) }, (_, i) => offset() + i)}>{i =>
-          <button type="button" class="byte-cell" title={`Byte ${i}${fieldAt(part(), i) ? ", " + fieldAt(part(), i) : ""}`} data-selected={at() === i || undefined} data-flipped={shown()[i] !== clean()[part()]?.[i] || undefined}
-            onClick={() => { setAt(i); turn(part(), i, 0); }}>{(shown()[i] ?? 0).toString(16).padStart(2, "0")}</button>}</For>
-      </div>
-      <div class="bit-toggles"><small class="mono">{part()}[{at()}]{fieldAt(part(), at()) ? `, ${fieldAt(part(), at())}` : ""}</small>
-        <For each={[7, 6, 5, 4, 3, 2, 1, 0]}>{bit => <button type="button" class="bit-btn" data-on={((shown()[at()] ?? 0) ^ (clean()[part()]?.[at()] ?? 0)) >> bit & 1 ? true : undefined} onClick={() => turn(part(), at(), bit)}>b{bit}:{(shown()[at()] ?? 0) >> bit & 1}</button>}</For></div>
-      <Show when={faults().length}><div class="actions" role="group" aria-label="Faults, signed by whoever makes them"><For each={faults()}>{([id, name]) => <button type="button" data-fault={id} aria-pressed={fault() === id} classList={{ primary: fault() === id }} onClick={() => { setFlips([]); setFault(fault() === id ? undefined : id); }}>{name}</button>}</For></div></Show>
-      <Verdicts of={verdict()} before={before()} />
-    </div>
-  </Panel>;
 
   const Chain = () => <>
     <Evidence block={p.block} trust={p.trust} verdict={verdict()} />
@@ -300,7 +230,7 @@ function Simulation(p: RecordView) {
         ["Per SOL", `${(Number(give()) / (lots() * Number(LOT_LAMPORTS))).toFixed(6)} WETH`],
       ]} />
       <details class="settings"><summary>Order details</summary>
-      <Facts of={[["Order", <Copy text={x(clean().terms ? keccak(new TextEncoder().encode("DRGXC/TERMS/v1"), clean().terms!) : new Uint8Array())} head={8} tail={5} what="the order's id" />], ["Signed by", <><Copy text={x(MAKER)} what="the maker's address" /> (local key)</>], ["The note", <Copy text={x(clean().pool!.subarray(136, 168))} head={8} tail={5} what="the note's commitment" />]]} />
+      <Facts of={[["Order", <Copy text={x(parts().terms ? keccak(new TextEncoder().encode("DRGXC/TERMS/v1"), parts().terms!) : new Uint8Array())} head={8} tail={5} what="the order's id" />], ["Signed by", <><Copy text={x(MAKER)} what="the maker's address" /> (local key)</>], ["The note", <Copy text={x(parts().pool!.subarray(136, 168))} head={8} tail={5} what="the note's commitment" />]]} />
       </details>
     </div></Panel>; };
 
@@ -331,18 +261,16 @@ function Simulation(p: RecordView) {
     <div class="columns">
       <Show when={base()} fallback={<Collar />}><Swap /></Show>
       <div class="stack"><Flow />
-        <Show when={!base()}><Panel title="Credential's port" side={<Badge kind={clean().vc ? "ok" : "bad"}>{clean().vc ? "Bound to the note" : "Missing"}</Badge>}>
-          <Facts of={[["Scope", "32 zero bytes: no tag that joins two visits"], ["Port", clean().vc ? <Copy text={x(clean().vc!.subarray(184))} head={8} tail={5} what="the port" /> : "none"], ["Credential", <a href="#/docs/credentials">Sample mobile document</a>]]} />
+        <Show when={!base()}><Panel title="Credential's port" side={<Badge kind={parts().vc ? "ok" : "bad"}>{parts().vc ? "Bound to the note" : "Missing"}</Badge>}>
+          <Facts of={[["Scope", "32 zero bytes: no tag that joins two visits"], ["Port", parts().vc ? <Copy text={x(parts().vc!.subarray(184))} head={8} tail={5} what="the port" /> : "none"], ["Credential", <a href="#/docs/credentials">Sample mobile document</a>]]} />
           <p class="fine">This simulation uses a sample credential.</p></Panel></Show>
       </div>
     </div>
     <Chain />
-    <details class="settings"><summary>Test a changed transaction</summary><Lab /></details>
     <Show when={back()}>{b => <Panel title="Settlement back on Base" side={<Badge kind="wait">Not deployed</Badge>}>
       <Facts of={[["Record", <Copy text={x(b().leaf)} head={8} tail={5} what="the record's leaf" />], ["Batch root", <><Copy text={x(b().root)} head={8} tail={5} what="the root" /> over {(1 << RECORD_LEVELS).toLocaleString("en-US")} places</>],
         ["Gate's statement", <Copy text={x(b().statement)} head={8} tail={5} what="the statement" />],
-        ["Escrow would", b().paid ? `pay ${decimal(b().paid!.wei / 10n ** 9n, 9)} ETH to the solver` : <span data-tone="bad">refuse: {b().refused!.message}</span>]]} />
-      <div class="actions ia-gap"><button type="button" aria-pressed={torn()} onClick={() => setTorn(!torn())}>{torn() ? "Mend the path" : "Flip a bit of the path"}</button></div>
+        ["Escrow would", `pay ${decimal(b().paid.wei / 10n ** 9n, 9)} ETH to the solver`]]} />
       <p class="fine">This example checks a sample record locally. The escrow and its gate are undeployed.</p></Panel>}</Show>
     <details class="settings">
       <summary>Proofs and limits of the simulation</summary>
@@ -357,7 +285,7 @@ function Simulation(p: RecordView) {
         <Facts of={[["Who signs", <span class="mono">{x(MAKER)}</span>], ["The note opens to", rows().find(r => r.part === "pool")?.deltas.map(([a, n]) => `${amount(a, n)} ${assetName(a)}`).join(", ") ?? ""]]} /></div>
         <div class="shutter-pane" data-side="wire"><div><strong>In the transaction</strong></div>
           <Facts of={[["Parts", `${Object.keys(parts()).length}, ${Object.values(parts()).reduce((n, b) => n + b.length, 0).toLocaleString("en-US")} bytes`], ["Who sees what", "What the four legs move is public. Who holds the note is not."]]} />
-          <pre>{hex(clean().pool!).slice(0, 256)}</pre></div></div>
+          <pre>{hex(parts().pool!).slice(0, 256)}</pre></div></div>
       <AgentIntentHook intent={base() ? "solana2.interchain.base_swap" : "solana2.interchain.robinhood_collar"}
         schema={{ type: "object", required: ["chain", ...(base() ? ["lots"] : ["units", "floor", "cap"])], properties: { chain: { type: "string", const: chain() }, ...(base() ? { lots: { type: "integer", minimum: 1, maximum: 440, default: lots() } }
           : { units: { type: "string", description: "NVDA, times 10^9", default: String(collar()!.units) }, floor: { type: "string", description: "cents", default: String(collar()!.floor) }, cap: { type: "string", description: "cents", default: String(collar()!.cap) } }) } }}

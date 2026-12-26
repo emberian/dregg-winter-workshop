@@ -1,15 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// What the pages are made of: panels, readouts, forms, the blocks that the Verify and Wire lenses add, and the specimen whose bytes can be flipped.
-import { type Accessor, For, type JSX, Show, createEffect, createMemo, createSignal, mergeProps, on } from "solid-js";
+// What the pages are made of: panels, readouts, forms, and the three lenses of a panel with the blocks that Verify and Wire add.
+import { type Accessor, For, type JSX, Show, createEffect, createMemo, createSignal, mergeProps } from "solid-js";
 import { encode } from "uqr";
 import { eitherWay } from "../wallet-ext/src/wire";
 import { said, short } from "./format";
-import {
-  type ProofSpecimenKind,
-  buildCanonicalSpecimen,
-  regionsOfSpecimen,
-  verifyAndRefuteBytes,
-} from "./quoting";
 
 export const good = <T,>(x: T | { error: string } | undefined): T | undefined =>
   x !== null && typeof x === "object" && "error" in x ? undefined : (x as T | undefined);
@@ -121,145 +115,16 @@ export function TheoremChip(p: { name: string; path: string; kind?: "Mechanized"
   );
 }
 
-/** A framed specimen (`quoting.ts`) whose bytes can be flipped, and what its verifier says of them. It is laid out as a proof's head is, and it is not a proof. */
-export function ByteFlipperVerifier(p: {
-  initialKind?: ProofSpecimenKind;
-  compact?: boolean;
-  liveHex?: string | undefined;
-}) {
-  const [kind, setKind] = createSignal<ProofSpecimenKind>(p.initialKind ?? "mosaic_gbf2");
-  const reference = createMemo(() => {
-    if (p.liveHex && p.liveHex.length >= 160 && kind() === "alpenglow_seal") {
-      const out = new Uint8Array(80);
-      for (let i = 0; i < 80; i++) out[i] = parseInt(p.liveHex.slice(2 * i, 2 * i + 2), 16) || 0;
-      return out;
-    }
-    return buildCanonicalSpecimen(kind(), 0);
-  });
-  const [mutated, setMutated] = createSignal<Uint8Array>(buildCanonicalSpecimen(p.initialKind ?? "mosaic_gbf2", 0));
-  const [selectedByte, setSelectedByte] = createSignal<number>(26);
-
-  createEffect(
-    on(reference, ref => {
-      setMutated(new Uint8Array(ref));
-    }),
-  );
-
-  const verdict = createMemo(() => verifyAndRefuteBytes(kind(), reference(), mutated()));
-  const shownBytes = () => (p.compact ? 32 : reference().length);
-
-  const flipBit = (byteIdx: number, bitIdx: number) => {
-    const next = new Uint8Array(mutated());
-    next[byteIdx] = (next[byteIdx] ?? 0) ^ (1 << bitIdx);
-    setSelectedByte(byteIdx);
-    setMutated(next);
-  };
-
-  const flipRandom = () => {
-    const limit = shownBytes();
-    const byteIdx = 8 + Math.floor(Math.random() * Math.max(1, limit - 8));
-    const bitIdx = Math.floor(Math.random() * 8);
-    flipBit(byteIdx, bitIdx);
-  };
-
-  const resetClean = () => setMutated(new Uint8Array(reference()));
-  const hex2 = (b: number) => b.toString(16).padStart(2, "0");
-
+const LENSES = [["use", "Use"], ["verify", "Verify / Math"], ["wire", "Wire / Agent"]] as const;
+/** One panel under three lenses. The form under Use stays mounted, with what was typed in it, while another lens is read. */
+export function Lenses(p: { children: JSX.Element; verify: JSX.Element; wire: JSX.Element }) {
+  const [lens, select] = createSignal<typeof LENSES[number][0]>("use");
   return (
-    <div class="viz-box" data-testid="byte-flipper">
-      <div class="lens-head">
-        <div class="bn-seg" role="group" aria-label="Proof specimen">
-          <button type="button" aria-pressed={kind() === "mosaic_gbf2"} onClick={() => setKind("mosaic_gbf2")}>
-            MosaicPCS frame
-          </button>
-          <button type="button" aria-pressed={kind() === "zolean_ratchet"} onClick={() => setKind("zolean_ratchet")}>
-            .zolean frame
-          </button>
-          <button type="button" aria-pressed={kind() === "alpenglow_seal"} onClick={() => setKind("alpenglow_seal")}>
-            Seal frame
-          </button>
-        </div>
-        <div class="actions">
-          <button type="button" onClick={flipRandom}>
-            Flip 1 Bit
-          </button>
-          <button type="button" onClick={resetClean} disabled={verdict().valid}>
-            Reset
-          </button>
-        </div>
-      </div>
-
-      <div class="byte-grid" role="group" aria-label="Proof bytes">
-        <For each={Array.from({ length: shownBytes() }, (_, i) => i)}>
-          {idx => {
-            const val = () => mutated()[idx] ?? 0;
-            const flipped = () => val() !== (reference()[idx] ?? 0);
-            return (
-              <button
-                type="button"
-                class="byte-cell"
-                data-selected={selectedByte() === idx || undefined}
-                data-flipped={flipped() || undefined}
-                title={`Byte ${idx}: press to flip its lowest bit`}
-                onClick={() => {
-                  if (selectedByte() === idx) flipBit(idx, 0);
-                  else {
-                    setSelectedByte(idx);
-                    flipBit(idx, 0);
-                  }
-                }}
-              >
-                {hex2(val())}
-              </button>
-            );
-          }}
-        </For>
-      </div>
-
-      <div class="bit-toggles">
-        <small class="mono">Byte [{selectedByte()}] bits:</small>
-        <For each={[7, 6, 5, 4, 3, 2, 1, 0]}>
-          {bit => {
-            const curBit = () => ((mutated()[selectedByte()] ?? 0) >> bit) & 1;
-            const refBit = () => ((reference()[selectedByte()] ?? 0) >> bit) & 1;
-            return (
-              <button
-                type="button"
-                class="bit-btn"
-                data-on={curBit() !== refBit() || undefined}
-                onClick={() => flipBit(selectedByte(), bit)}
-              >
-                b{bit}:{curBit()}
-              </button>
-            );
-          }}
-        </For>
-        <small class="mono">
-          ({regionsOfSpecimen(kind()).find(r => selectedByte() >= r.from && selectedByte() < r.to)?.phase})
-        </small>
-      </div>
-
-      <Show
-        when={verdict().valid}
-        fallback={
-          <div class="bn-refusal" role="alert">
-            <strong>
-              Refused in {verdict().verifyMs.toFixed(3)} ms at byte {verdict().firstFailure!.byteOffset} ({verdict().firstFailure!.region.phase}) by the check of the{" "}
-              {verdict().firstFailure!.check}
-            </strong>
-            <span class="mono">{verdict().firstFailure!.refutationEquation}</span>
-            <small>
-              {verdict().corruptedOffsets.length} byte{verdict().corruptedOffsets.length === 1 ? "" : "s"} changed. The frame is a specimen: its checks are of its length, magic, version, rounds and tag.
-            </small>
-          </div>
-        }
-      >
-        <div class="bn-accept" role="status">
-          <strong>
-            The frame verifies in {verdict().verifyMs.toFixed(3)} ms: length, magic, version, rounds and tag over {reference().length} bytes
-          </strong>
-          <small>Press a byte, or “Flip 1 Bit”, to change one bit and see which check refuses it, and where.</small>
-        </div>
+    <div class="lenses">
+      <Tabs name="Lens" of={LENSES} value={lens()} set={select} />
+      <div class="lens" hidden={lens() !== "use"}>{p.children}</div>
+      <Show when={lens() !== "use"}>
+        <div class="lens">{lens() === "verify" ? p.verify : p.wire}</div>
       </Show>
     </div>
   );

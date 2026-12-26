@@ -379,13 +379,6 @@ const size = (of: readonly Field[]) => of.reduce((n, f) => n + f[1], 0);
 function pack(name: LegName, v: Values): Bytes {
   return concat((LAYOUT[name] as readonly Field[]).map(([f, n]) => { const x = v[f]; if (typeof x === "bigint") return le(x, n); if (x?.length !== n) throw new Error(`${name}.${f} has ${x?.length} bytes and not ${n}.`); return x; }));
 }
-/** Which field of a leg a byte is of. */
-export function fieldAt(part: string, byte: number): string | undefined {
-  if (!(part in LAYOUT)) return undefined;
-  let at = 0;
-  for (const [f, n] of LAYOUT[part as LegName] as readonly Field[]) if (byte < (at += n)) return f;
-  return undefined;
-}
 export class Leg {
   readonly #v = new Map<string, Bytes>(); readonly name: LegName;
   constructor(name: LegName, b: Bytes) {

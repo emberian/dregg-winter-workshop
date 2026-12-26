@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { blake3 } from "@noble/hashes/blake3.js";
 import { turboshake256 } from "@noble/hashes/sha3-addons.js";
 import { activeKernel, buildSubmission, floorDigest, limbExample, measure, rewardPool } from "../src/lib/praod.ts";
-import { blindCheck, blindSpecimen, claimContext, example, flip, packets, pqtr16, shardHeader, slabSpecimen, zoleanHeaders } from "../src/lib/byte_flipper.ts";
+import { pqtr16 } from "../src/lib/pqtr16.ts";
 import { registrations } from "../src/lib/naming_status.ts";
 
 const le = n => { const b = Buffer.alloc(8); b.writeBigUInt64LE(BigInt(n)); return b; };
@@ -13,6 +13,7 @@ const join = (...parts) => Buffer.concat(parts.map(p => Buffer.from(p)));
 const hex = b => Buffer.from(b).toString("hex");
 const id = n => Buffer.alloc(32, n);
 const frame = p => join(u32(p.length), p);
+const words = join(Buffer.alloc(50, 0x19), Buffer.alloc(6), Buffer.alloc(50, 0x3c), Buffer.alloc(6), le(7));
 const framed = (...parts) => join(...parts.flatMap(p => [le(p.length), p]));
 
 // The empty substitution pass removes the duplicate row. A single definition
@@ -77,8 +78,9 @@ test("SLRN products derive their outputs from the row even when the hints differ
 test("division needs its product, all nine constraint rows and both inputs", () => {
   const f = (k, ...terms) => join(le(k), u32(terms.length), ...terms.map(([w, tag = 0, shift = 0]) => join(u32(w), [tag, shift])));
   const max = (1n << 64n) - 1n, zero = f(0);
+  const first = f(0, [7, 2, 63]);
   const rows = join(
-    f(0, [7, 2, 63]), f(max, [0, 3, 63]), zero,
+    f(max, [0, 3, 63]), zero,
     f(1, [3], [7, 1, 1]), f(max - 1n, [9], [7, 1, 1]), f(1, [7], [7, 1, 1]),
     zero, zero, f(0, [6, 2, 63]),
     zero, zero, f(0, [4], [3], [6, 1, 1], [1]),
@@ -89,94 +91,23 @@ test("division needs its product, all nine constraint rows and both inputs", () 
     f(max - 1n, [9], [0, 1, 1]), f(1, [0, 1, 1]), f(1, [0], [0, 1, 1]));
   const inputs = [0, 1, 4, 5, 6, 7, 8, 9];
   const head = join("SLBC", u32(1, 10, 8, 9, 1, 0, 0, ...inputs));
-  const c = join(head, rows, term(2), term(9), term(4), term(5));
+  const c = (row = first, quotient = term(2)) => join(head, row, rows, quotient, term(9), term(4), term(5));
   const o = join("SLRN", u32(1, 8, ...inputs.flatMap((w, i) => [w, i]), 1, 6, 2, 3, 8, 9));
-  assert.equal(measure(c, o, 8n).cost.mulRows, 1);
-  for (const at of [head.length, head.length + rows.length]) assert.throws(() => measure(flip(c, at, 1), o, 8n), /division/);
-});
-
-test("every displayed region refutes a one-bit change and resets deterministically", () => {
-  for (const kind of Object.keys(packets)) {
-    const s = example(kind);
-    assert.equal(s.check(s.bytes), undefined);
-    assert.equal(hex(s.bytes), hex(example(kind).bytes));
-    for (let i = 0; i < s.bytes.length; i += kind === "toprf" ? 509 : 1) {
-      const bit = i % 8, edited = flip(s.bytes, i, bit);
-      assert.ok(s.check(edited)?.reason, kind + " byte " + i);
-      assert.equal(s.check(flip(edited, i, bit)), undefined);
-    }
-    for (const field of s.spans) assert.ok(s.check(flip(s.bytes, field.end - 1, 7)));
-    assert.ok(s.check(s.bytes.slice(1)));
-    assert.throws(() => flip(s.bytes, s.bytes.length, 0));
-    assert.throws(() => flip(s.bytes, 0, 8));
-  }
-});
-
-test("DAG pin, export direction and terminal goal have distinct failure paths", () => {
-  const s = example("zolean"), h = s.bytes, pin = shardHeader(h).envRoot48;
-  assert.equal(s.check(flip(h, 72, 3)).reason, "envRoot48 mismatch");
-  assert.match(s.check(flip(h, 167, 7)).reason, /Goal/);
-  const first = join(h.slice(0, 168), le(1), Buffer.alloc(64));
-  const dag = (...parts) => join("ZOLDAG01", le(parts.length), framed(...parts));
-  assert.equal(zoleanHeaders(dag(first, h), pin).length, 2);
-  assert.throws(() => zoleanHeaders(dag(first, flip(h, 72, 0))), /envRoot48/);
-  assert.throws(() => zoleanHeaders(dag(h, h)), /export/);
-  assert.throws(() => zoleanHeaders(dag(h).subarray(0, -1)), /Truncated/);
-  assert.throws(() => zoleanHeaders(join(dag(h), [0])), /Trailing/);
+  assert.equal(measure(c(), o, 8n).cost.mulRows, 1);
+  // Another constant in the first constraint row, or in the product's quotient, is another gadget.
+  assert.throws(() => measure(c(f(2, [7, 2, 63])), o, 8n), /division/);
+  assert.throws(() => measure(c(first, f(2, [2])), o, 8n), /division/);
 });
 
 test("PQTR16 receives exactly two padded digests and the lane, without a guardian list", () => {
-  const s = example("pqtr16");
-  assert.deepEqual(pqtr16(s.bytes), { guardianPolicyRoot: "19".repeat(50), charterDigest: "3c".repeat(50), lane: 7n });
-  for (const bad of [s.bytes.slice(0, 112), join(s.bytes, le(1), id(7))])
+  assert.deepEqual(pqtr16(words), { guardianPolicyRoot: "19".repeat(50), charterDigest: "3c".repeat(50), lane: 7n });
+  for (const bad of [words.subarray(0, 112), join(words, le(1), id(7))])
     assert.throws(() => pqtr16(bad), /width != 15/);
-  for (const i of [50, 55, 106, 111]) assert.throws(() => pqtr16(flip(s.bytes, i, 1)), /padding/);
-});
-
-test("Mode E uses the Rust slot nullifier vector and binds the recipient separately", () => {
-  const s = example("claim"), b = s.bytes;
-  assert.equal(hex(b.slice(152, 184)), "8e88c78792a4e4caceb94aee0f26f10bef5046a6227f22916779aef10f8c1034");
-  assert.throws(() => claimContext(flip(b, 56, 1)), /nullifier/);
-  assert.match(s.check(flip(b, 88, 1)).reason, /authorization/);
-  assert.match(s.check(flip(b, 184, 0)).reason, /authorization/);
-});
-
-test("SLP1 framing bounds both proof readers before comparing inner proof bytes", () => {
-  const hidden = join(le(1), [7], Buffer.alloc(7), le(1), Buffer.alloc(120));
-  const proof = join("SLP1", u32(0), hidden, le(0), le(0), le(0), hidden, le(8), le(17));
-  const s = slabSpecimen(proof);
-  assert.equal(s.check(proof), undefined);
-  assert.match(s.check(flip(new Uint8Array(proof), 17, 0)).reason, /padding/);
-  assert.throws(() => slabSpecimen(proof.subarray(0, -1)), /length/);
-  assert.throws(() => slabSpecimen(join(proof, [1])), /Trailing/);
-});
-
-test("TOPRF checks the two signed response ranges and vPIR retires on each of three tables", () => {
-  const t = example("toprf"), x = t.bytes.slice(), at = 16 + 7 * 2048;
-  const v = new DataView(x.buffer);
-  for (const [i, limit] of [[at, (1n << 26n) - 23n], [at + 9 * 2048, (1n << 43n) - 23n * ((1n << 20n) - 1n)]]) {
-    for (const sign of [-1n, 1n]) {
-      v.setBigInt64(i, sign * limit, true);
-      assert.equal(blindCheck(x), undefined);
-      v.setBigInt64(i, sign * (limit + 1n), true);
-      assert.match(blindCheck(x).reason, /infinity-norm/);
-    }
-    v.setBigInt64(i, 0n, true);
+  for (const i of [50, 55, 106, 111]) {
+    const padded = Buffer.from(words);
+    padded[i] = 1;
+    assert.throws(() => pqtr16(padded), /padding at word (6|13)/);
   }
-  assert.match(blindCheck(flip(x, 16 + 6 * 2048, 0)).reason, /weight/);
-  assert.match(t.check(flip(t.bytes, 8, 1)).reason, /reference digest/);
-  const local = blindSpecimen(join(t.bytes, id(3)));
-  assert.equal(local.bytes.length, t.bytes.length);
-  assert.throws(() => blindSpecimen(t.bytes.subarray(1)), /length/);
-  assert.throws(() => blindSpecimen(flip(t.bytes, 0, 0)), /tag/);
-  const s = example("vpir");
-  const packed = Buffer.from(s.bytes);
-  assert.equal(s.check(packed), undefined);
-  flip(packed, 1, 7);
-  assert.equal(hex(packed), hex(s.bytes));
-  const bits = BigInt("0x" + hex(packed.subarray(0, 29).reverse()));
-  assert.deepEqual([0n, 58n, 116n, 174n].map(i => (bits >> i) & ((1n << 58n) - 1n)), [3n, 5n, 7n, 11n]);
-  for (const i of [0, 29, 58]) assert.match(s.check(flip(s.bytes, i, 0)).reason, /probe mismatch — session retired.*4\/4/);
 });
 
 function directoryBatch(outcome = 0, tail = []) {
@@ -235,19 +166,20 @@ async function components(ssr) {
   return { js, css: output.output.find(x => x.fileName.endsWith(".css"))?.source };
 }
 
-test("render the three account panels with Use selected and private controls closed", async () => {
+test("render the account panels under Use, with the other lenses and private controls closed", async () => {
   const { js } = await components(true);
   const html = (await import("data:text/javascript;base64," + Buffer.from(js).toString("base64"))).default;
   for (const name of ["Proof-Authenticated Optimizing DAO", "Fixed floorDigest", "Matches verified opening", "SlabRun", "Mode E", "PQTR16",
     "0 per-guardian nullifiers", "Rank-3 TOPRF", "registration status"]) assert.ok(html.includes(name), name);
   assert.equal(html.split("Verify / Math").length, 5);
   assert.equal(html.split("Wire / Agent").length, 5);
-  assert.ok(!html.includes("Flip byte"));
+  for (const closed of ["SkewRatchetBounty · limb example", "SSQPLD01 · variant 2", "DRGACT04", "Save private sealer input"])
+    assert.ok(!html.includes(closed), closed);
 });
 
 // As for keys-check.mjs, PLAYWRIGHT points to the installed index.mjs.
 // CHROMIUM optionally selects a local browser executable.
-if (process.env.PLAYWRIGHT) test("interact with all three lenses at phone and desktop widths", async t => {
+if (process.env.PLAYWRIGHT) test("each panel keeps its form while another lens is read, at phone and desktop widths", async t => {
   const { chromium } = await import(process.env.PLAYWRIGHT);
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM, args: ["--disable-gpu"] });
   t.after(() => browser.close());
@@ -274,53 +206,32 @@ if (process.env.PLAYWRIGHT) test("interact with all three lenses at phone and de
     await desk.getByText(/Save private sealer input/).waitFor();
     await fit();
     await button(desk, "Verify / Math").click();
-    await desk.getByRole("combobox", { name: "Inspect", exact: true }).selectOption("zolean");
-    await desk.getByLabel("Jump to field").selectOption("72");
-    await desk.getByRole("button", { name: /^Flip byte 72 / }).click();
-    await desk.getByText(/Refused · envRoot48 mismatch/).waitFor();
-    await button(desk, "Flip bit 0").click();
-    await desk.getByText("Local checks pass").waitFor();
+    await desk.getByText("SkewRatchetBounty · limb example").waitFor();
+    assert.ok(await desk.getByText(/Save private sealer input/).isHidden());
     await fit();
-    await desk.getByText("Compare with a trusted environment").click();
-    const pin = desk.getByLabel(/Independent envRoot48/);
-    await pin.fill("00".repeat(48));
-    await desk.getByText(/Refused · envRoot48 mismatch/).waitFor();
-    await pin.fill(shardHeader(example("zolean").bytes).envRoot48);
-    await desk.getByText("Environment pin matches").waitFor();
-    await desk.locator(".button.file input").setInputFiles({
-      name: "inspect.zolean", mimeType: "application/octet-stream", buffer: Buffer.from(example("zolean").bytes),
-    });
-    await desk.getByText(/Local file/).waitFor();
-    await desk.getByLabel("Jump to field").selectOption("72");
     await button(desk, "Wire / Agent").click();
-    await desk.getByText("72–119").waitFor();
+    await desk.getByText("SSQPLD01 · variant 2").waitFor();
+    await fit();
     await button(desk, "Use").click();
     await desk.getByText(/Save private sealer input/).waitFor();
     await names.getByText(/registration status/).click();
     await button(names, "Check batch").click();
     await names.getByText("Registered or updated").waitFor();
-    await button(names, "Verify / Math").click();
-    await names.locator(".byte-cell").first().click();
-    await names.getByText(/session retired/).waitFor();
-    assert.ok(await names.locator(".byte-cell").first().isDisabled());
-    await button(names, "New example session").click();
-    await names.getByText("Local checks pass").waitFor();
-    const inspect = names.getByRole("combobox", { name: "Inspect", exact: true });
-    await inspect.selectOption("claim");
-    await names.getByLabel("Jump to field").selectOption("56");
-    await names.getByRole("button", { name: /^Flip byte 56 / }).click();
-    await names.getByText(/claim nullifier mismatch/).waitFor();
-    await inspect.selectOption("toprf");
-    await names.getByLabel("Jump to field").selectOption(String(16 + 7 * 2048));
-    await button(names, "Flip bit 1").click();
-    await names.getByText(/infinity-norm bound exceeded/).waitFor();
+    await button(names, "Wire / Agent").click();
+    await names.getByText("DRGACT04").waitFor();
+    await button(names, "Use").click();
+    await names.getByText("Registered or updated").waitFor();
     await fit();
     await keys.getByText("Inspect an anonymous guardian request").click();
-    await keys.locator("textarea").fill(hex(example("pqtr16").bytes));
+    await keys.locator("textarea").fill(hex(words));
     await button(keys, "Read statement").click();
+    await keys.getByText("Lane", { exact: true }).waitFor();
+    await keys.getByText("7", { exact: true }).waitFor();
     await button(keys, "Verify / Math").click();
-    await keys.getByText(/Current input/).waitFor();
-    await button(keys, "Drop lane word").click();
+    await keys.getByText("Words 7–13").waitFor();
+    await button(keys, "Use").click();
+    await keys.locator("textarea").fill(hex(words.subarray(0, 112)));
+    await button(keys, "Read statement").click();
     await keys.getByText(/width != 15/).waitFor();
     await fit();
     assert.deepEqual(errors, []);

@@ -20,7 +20,6 @@ import {
   AgentIntentHook,
   Badge,
   Bar,
-  ByteFlipperVerifier,
   Choice,
   Facts,
   Field,
@@ -399,10 +398,6 @@ function FlowCurveInstrument(p: Desk & { pool: { lamports: bigint; tokens: bigin
           </Tool>
         </div>
       </div>
-
-      <Tool title="Inspect a sample proof">
-        <ByteFlipperVerifier initialKind="mosaic_gbf2" compact />
-      </Tool>
 
       <Tool title="Private order API">
         <PrivacyShutter

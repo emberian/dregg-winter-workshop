@@ -6,13 +6,12 @@ import type { Chain } from "../chain";
 import { base58, count, said, size } from "../format";
 import { directory, objectHref } from "../objects";
 import { registrations } from "../lib/naming_status";
-import { ProofLenses } from "./proof_inspector";
 import { ShadowError } from "../lib/naming_client";
 import type { Exchange, ExchangeResult, Start } from "../lib/naming_v2";
 import type { Lookup } from "../lib/naming_book";
 import { parseNameLocator } from "../lib/zooko_resolver";
 import type { Session } from "../session";
-import { Copy, type Doing, type Fact, Facts, Field, Go, Panel, Tabs, bad, doing, good } from "../ui";
+import { Copy, type Doing, type Fact, Facts, Field, Go, Lenses, Panel, Tabs, bad, doing, good } from "../ui";
 
 // Refresh the contact list when a name is saved, even if the wallet address is unchanged.
 const [contactRevision, bumpContacts] = createSignal(0);
@@ -387,7 +386,7 @@ export function DirectoryProofs(p: { chain: Chain }) {
   });
   const filtered = () => result()?.receipts.filter(r => !id().trim() || r.id === id().trim().toLowerCase());
   return <Panel title="Oblivious naming v2">
-    <ProofLenses packet="vpir" verify={<p class="fine">Each secret sketch checks four field projections before decryption. Any failure consumes all three sketches.</p>}
+    <Lenses verify={<p class="fine">Each secret sketch checks four field projections before decryption. Any failure consumes all three sketches.</p>}
       wire={<Facts of={[["Snapshot", "DRGACT04"], ["Blind request", "DRGBLD03 · ticket signature"], ["Reply order", "Gap → header → blob"]]} />}>
       <Facts of={[
         ["Committee", "Rank-3 TOPRF · bounded proof of knowledge"],
@@ -410,6 +409,6 @@ export function DirectoryProofs(p: { chain: Chain }) {
           </>}</Show>
         </div>
       </details>
-    </ProofLenses>
+    </Lenses>
   </Panel>;
 }

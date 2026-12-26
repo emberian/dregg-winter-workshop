@@ -4,11 +4,10 @@
 import { For, Show, createResource, createSignal } from "solid-js";
 import type { Chain } from "../chain";
 import { unhex } from "../../wallet-ext/src/wire";
-import { guardianSpecimen, pqtr16 } from "../lib/byte_flipper";
-import { ProofLenses } from "./proof_inspector";
+import { pqtr16 } from "../lib/pqtr16";
 import { sol, some } from "../format";
 import type { Session } from "../session";
-import { Copy, CopyButton, Sheet, Facts, Field, Go, Panel, doing } from "../ui";
+import { Copy, CopyButton, Sheet, Facts, Field, Go, Lenses, Panel, doing } from "../ui";
 
 /** The names of the networks on which this wallet's key is good. */
 const Networks = (p: { chain: Chain }) => <>{p.chain.networks().length > 1 ? p.chain.networks().map(n => n.name).join(" and ") : p.chain.network()?.name}</>;
@@ -108,15 +107,14 @@ export function Keys(p: { chain: Chain; session: Session }) {
 
 export function GuardianReview() {
   const [raw, setRaw] = createSignal("");
-  const [statement, show] = createSignal<{ fields: ReturnType<typeof pqtr16>; source: ReturnType<typeof guardianSpecimen> }>();
+  const [statement, show] = createSignal<ReturnType<typeof pqtr16>>();
   const inspect = doing(async () => {
     const value = raw().trim().toLowerCase();
     if (value.length !== 240) throw new Error("PQTR16 public word width != 15. Enter 120 bytes in hex.");
-    const bytes = unhex(value);
-    show({ fields: pqtr16(bytes), source: guardianSpecimen(bytes) });
+    show(pqtr16(unhex(value)));
   });
   return <Panel title="Anonymous guardian recovery" side={<code>PQTR16</code>}>
-    <ProofLenses packet="pqtr16" source={statement()?.source} verify={
+    <Lenses verify={
       <Facts of={[["Words 0–6", "Guardian policy root"], ["Words 7–13", "Charter digest"], ["Word 14", "Recovery lane"]]} />
     } wire={<Facts of={[
       ["Wire", "SLP1 proof only"], ["Guardian identities", "0"], ["Guardian nullifiers", "0"],
@@ -128,11 +126,11 @@ export function GuardianReview() {
         <Field name="15 public words (little-endian hex)" area value={raw()} set={v => { show(undefined); inspect.clear(); setRaw(v); }} />
         <Go of={inspect} name="Read statement" quiet disabled={!raw().trim()} />
         <Show when={statement()}>{s => <Facts of={[
-          ["Guardian policy", <Copy text={s().fields.guardianPolicyRoot} what="policy root" />],
-          ["Charter", <Copy text={s().fields.charterDigest} what="charter digest" />],
-          ["Lane", String(s().fields.lane)],
+          ["Guardian policy", <Copy text={s().guardianPolicyRoot} what="policy root" />],
+          ["Charter", <Copy text={s().charterDigest} what="charter digest" />],
+          ["Lane", String(s().lane)],
         ]} />}</Show>
       </details>
-    </ProofLenses>
+    </Lenses>
   </Panel>;
 }

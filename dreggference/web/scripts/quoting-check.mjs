@@ -249,46 +249,7 @@ section("5. basket hall clears every good", () => {
   }
 });
 
-// 6. The frame is verified before it is compared.
-section("6. frame verifier, exponent, range", () => {
-  const zero = q.verifyAndRefuteBytes("mosaic_gbf2", new Uint8Array(80), new Uint8Array(80));
-  check("two equal buffers of zeros", !zero.valid && zero.firstFailure.check === "magic" && zero.firstFailure.byteOffset === 0);
-  for (const kind of ["mosaic_gbf2", "zolean_ratchet", "alpenglow_seal"]) {
-    const ref = q.buildCanonicalSpecimen(kind, 0);
-    check(`${kind}: the specimen`, q.verifyAndRefuteBytes(kind, ref, new Uint8Array(ref)).valid && ref.length === q.SPECIMEN_BYTES);
-    const regions = q.regionsOfSpecimen(kind);
-    check(`${kind}: its regions cover it`, regions[0].from === 0 && regions.at(-1).to === 80 && regions.every((r, i) => i === 0 || r.from === regions[i - 1].to));
-    let caught = 0;
-    for (let at = 0; at < 80; at++) {
-      for (let bit = 0; bit < 8; bit++) {
-        const m = new Uint8Array(ref);
-        m[at] ^= 1 << bit;
-        const v = q.verifyAndRefuteBytes(kind, ref, m);
-        if (!v.valid && v.firstFailure.byteOffset === at && v.firstFailure.flippedBitsMask === 1 << bit && v.corruptedOffsets.length === 1 && v.firstFailure.check !== "reference") caught++;
-      }
-    }
-    check(`${kind}: every one of 640 flipped bits is caught where it is`, caught === 640, `${caught}`);
-    const short = q.verifyAndRefuteBytes(kind, ref, ref.slice(0, 79));
-    const long = q.verifyAndRefuteBytes(kind, ref, Uint8Array.from([...ref, 0]));
-    const none = q.verifyAndRefuteBytes(kind, ref, new Uint8Array(0));
-    check(`${kind}: a byte short, a byte long, none`, !short.valid && short.firstFailure.check === "length" && short.firstFailure.byteOffset === 79 && !long.valid && long.firstFailure.check === "length" && long.firstFailure.byteOffset === 80
-      && !none.valid && none.firstFailure.byteOffset === 0);
-    const other = q.buildCanonicalSpecimen(kind, 1);
-    const swapped = q.verifyAndRefuteBytes(kind, ref, other);
-    check(`${kind}: another well-formed specimen`, q.verifyAndRefuteBytes(kind, other, new Uint8Array(other)).valid && !swapped.valid && swapped.firstFailure.check === "reference");
-    check(`${kind}: of another kind`, !q.verifyAndRefuteBytes(kind === "mosaic_gbf2" ? "zolean_ratchet" : "mosaic_gbf2", ref, new Uint8Array(ref)).valid);
-    // A version this verifier does not read, under a tag that is right for it.
-    const next = new Uint8Array(ref);
-    next[8] = 2;
-    const retagged = q.buildCanonicalSpecimen(kind, 0);
-    retagged[8] = 2;
-    let tag = 0xCBF29CE484222325n;
-    for (let i = 0; i < 72; i++) tag = ((tag ^ BigInt(retagged[i])) * 0x100000001B3n) & ((1n << 64n) - 1n);
-    for (let j = 0; j < 8; j++) retagged[72 + j] = Number((tag >> BigInt(8 * j)) & 0xFFn);
-    const v2 = q.verifyAndRefuteBytes(kind, ref, retagged);
-    check(`${kind}: a version out of bounds`, !v2.valid && v2.firstFailure.check === "field" && v2.firstFailure.byteOffset === 8);
-  }
-
+section("6. exponent, range", () => {
   check("exp2Q62 at 0, 1, -1", q.exp2Q62(0n) === Q && q.exp2Q62(Q) === 2n * Q && q.exp2Q62(-Q) === Q / 2n);
   check("exp2Q62 of a large exponent is not clamped", q.exp2Q62(200n * Q) === Q << 200n && q.exp2Q62(61n * Q + Q / 2n) > q.exp2Q62(61n * Q) && q.exp2Q62(q.EXP2_MAX_WHOLE * Q) === Q << q.EXP2_MAX_WHOLE);
   let threw = false;
@@ -352,22 +313,18 @@ const dealer = d => {
 const ladder = [4, 6, 8, 10, 9, 7, 5, 4].map((lots, i) => ({ binIndex: i, owner: i % 3, ownerLabel: "LP", priceLamports: BigInt(4_800_000 + i * 200_000), lots }));
 const book = Array.from({ length: 16 }, (_, i) => ({ maker: 1 + (i % 4), ask: true, price: String(5_000_000 + i * 10_000), qty: String(40_000_000 + i), seq: String(i) }));
 const hall = [[true, 0, 0, 38, 12], [true, 1, 1, 21, 12], [true, 2, 2, 14, 12], [true, 3, 3, 9, 12], [true, 0, 2, 69, 8], [false, 0, 1, 56, 6], [false, 1, 3, 42, 6], [false, 0, 2, 74, 4]].map(([sell, a, b, l, n]) => ({ sell, basket: [a, b], limitLamports: BigInt(l) * 1_000_000n, lots: BigInt(n) }));
-const specimen = q.buildCanonicalSpecimen("mosaic_gbf2");
-const flipped = new Uint8Array(specimen);
-flipped[26] ^= 4;
 const timed = [
   ["constant-product swap", () => q.quoteConstantProductLocal(1_250_000_000_000n, 225_000_000_000n, false, 2_500_000_000n), 20000, true],
   ["orderbook, 16 slots", () => q.quoteOrderbookLocal({ slots: book, feePartsBps: 30n, sellTokens: false, giveAtoms: 900_000_000n }), 5000, true],
   ["ladder, 8 bins", i => q.quoteDarkLadderLocal(ladder, 18, (i % 30) - 10), 10000, true],
   ["range deposit", () => q.quoteClmmRangeLocal(4n << 64n, 3n << 64n, 5n << 64n, 10n ** 9n, 10n ** 9n), 20000, true],
-  ["frame verifier, one bit flipped", () => q.verifyAndRefuteBytes("mosaic_gbf2", specimen, flipped), 10000, true],
   ["dealer, degree 0 (5 states)", dealer(0), 3000, false],
   ["dealer, degree 1 (5 states)", dealer(1), 3000, false],
   ["dealer, degree 2 (161 states)", dealer(2), 1500, false],
   ["dealer, degree 3 (161 states)", dealer(3), 1500, false],
   ["basket hall, 4 goods and 8 orders", () => q.quoteCombinatorialHallLocal(4, hall), 3000, false],
 ];
-console.log(`\nmilliseconds a quote (${WITHIN} ms is asked of the first five; the dealer's are as measured):`);
+console.log(`\nmilliseconds a quote (${WITHIN} ms is asked of the first four; the dealer's are as measured):`);
 for (const [name, run, n, bounded] of timed) {
   const ms = time(run, n);
   console.log(`  ${name.padEnd(36)} ${ms.toFixed(4)}${bounded ? (ms < WITHIN ? "  within" : "  OVER") : ""}`);

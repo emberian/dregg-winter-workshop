@@ -6,11 +6,9 @@ import { hex, unhex } from "../../wallet-ext/src/wire";
 import type { Chain } from "../chain";
 import { base58, count, said, size, sol, units } from "../format";
 import type { Session } from "../session";
-import { AgentIntentHook, Badge, Copy, bad, Facts, Field, Go, Outcome, Panel, TheoremChip, doing, good } from "../ui";
+import { AgentIntentHook, Badge, Copy, bad, Facts, Field, Go, Lenses, Outcome, Panel, TheoremChip, doing, good } from "../ui";
 import type { KernelContract } from "../objects";
 import { activeKernel, buildSubmission, limbExample, measure, rewardPool } from "../lib/praod";
-import { scheduleSpecimen } from "../lib/byte_flipper";
-import { ProofLenses } from "./proof_inspector";
 import { Locked } from "./passkey";
 
 type Page = { chain: Chain; session: Session; floor?: string | null | undefined };
@@ -379,7 +377,7 @@ function ContractView(p: Page & { contract: Contract }) {
   const saved = () => /^\d{1,40}$/.test(input().trim()) ? BigInt(input()) : undefined;
   return <>
     <Panel title="PrAOD · Proof-Authenticated Optimizing DAO" side={<Badge kind="local">Circuit bounty</Badge>}>
-      <ProofLenses packet="zolean" verify={<KernelMath />} wire={<>
+      <Lenses verify={<KernelMath />} wire={<>
         <Facts of={[["Address", <Copy text={c().address} what="contract address" />],
           ["Check", "POST /improve/check · address, circuit, certificate"],
           ["Certificate", "Ratchets · no finder field"]]} />
@@ -397,7 +395,7 @@ function ContractView(p: Page & { contract: Contract }) {
           ]} />
         </div>
         <p class="fine">This account accepts ordinary .zolean offers. A <a href="#/apps/kernel">kernel bounty</a> supports sealed finder claims.</p>
-      </ProofLenses>
+      </Lenses>
     </Panel>
     <div class="columns">
       <div class="stack">
@@ -427,7 +425,6 @@ function ContractView(p: Page & { contract: Contract }) {
           <TheoremChip name="keeps_floor" path="panzk/lean/PanZk/ZkLean/ParetoBountyAccount.lean" />
           <TheoremChip name="surplus_stays" path="panzk/lean/PanZk/ZkLean/ParetoBountyAccount.lean" />
         </div>
-
       </div>
     </details>
     <details class="chapter">
@@ -445,7 +442,7 @@ function Verifiers(p: Page & { cell: Evolving }) {
   const [progs, { refetch }] = createResource(programs);
   return <>
     <Panel title="Verifier upgrades">
-      <ProofLenses packet="zolean" verify={<Deferral />} wire={<Facts of={[
+      <Lenses verify={<Deferral />} wire={<Facts of={[
         ["Address", <Copy text={p.cell.address} what="verifier account" />],
         ["Check", "POST /verifier/check"],
       ]} />}>
@@ -454,7 +451,7 @@ function Verifiers(p: Page & { cell: Evolving }) {
           ["State", p.cell.store], ["Pool remaining", sol(p.cell.bounty)],
         ]} />
         <Deferral />
-      </ProofLenses>
+      </Lenses>
     </Panel>
     <Show when={!p.cell.state}>
       <p class="note">This account has a committed state. The browser can check offers but needs an open state to install one. <a href="#/docs/replaceable-verifiers/who-may-replace-a-verifier">How to improve a committed account</a></p>
@@ -561,7 +558,7 @@ export function KernelPreview() {
     return rewardPool(BigInt(rate()), BigInt(pool()), cost(false), cost(true));
   });
   return <Panel title="PrAOD · Proof-Authenticated Optimizing DAO" side={<Badge kind="local">Example</Badge>}>
-    <ProofLenses packet="schedule" verify={<KernelMath />} wire={<Deferral />}>
+    <Lenses verify={<KernelMath />} wire={<Deferral />}>
       <p class="fine">Six input words · 6 → 3 AND rows · weight 4 per row. Try the capped reward in lamports.</p>
       <div class="pair">
         <Field name="Reward per unit saved" value={rate()} set={setRate} numeric />
@@ -570,7 +567,7 @@ export function KernelPreview() {
       <Show when={quote()} fallback={<p role="status">Enter up to 19 digits per amount.</p>}>
         {q => <p class="quote" role="status">{count(q().delta)} saved · {count(q().prize)} paid · {count(q().remaining)} left</p>}
       </Show>
-    </ProofLenses>
+    </Lenses>
   </Panel>;
 }
 
@@ -632,15 +629,12 @@ function Finder(p: { contract: KernelContract }) {
 // use CircuitDesc and .zolean instead, and cannot bind a finder.
 export function KernelDesk(p: { contract: KernelContract; floor?: string | null | undefined }) {
   const status = createMemo(() => {
-    try {
-      const m = activeKernel(p.contract);
-      return { ...m, source: scheduleSpecimen(unhex(p.contract.slbc), unhex(p.contract.slrn), BigInt(p.contract.given)) };
-    } catch (e) { return { error: said(e) }; }
+    try { return activeKernel(p.contract); } catch (e) { return { error: said(e) }; }
   });
   const active = () => good(status());
   const mismatch = () => p.floor !== undefined && p.floor !== active()?.floorDigest.slice(0, 64);
   return <Panel title="PrAOD · Proof-Authenticated Optimizing DAO" side={<Badge kind="local">Word64</Badge>}>
-    <ProofLenses packet="schedule" source={active()?.source} verify={<KernelMath />} wire={
+    <Lenses verify={<KernelMath />} wire={
       <Facts of={[
         ["Account", <Copy text={p.contract.address} what="kernel account" />],
         ["ZoleanSupercompilerBounty", "SSQPLD01 · variant 2"],
@@ -665,6 +659,6 @@ export function KernelDesk(p: { contract: KernelContract; floor?: string | null 
           <Show when={JSON.stringify(p.contract)} keyed>{_key => <Finder contract={p.contract} />}</Show>
         </Show>
       </>}</Show>
-    </ProofLenses>
+    </Lenses>
   </Panel>;
 }

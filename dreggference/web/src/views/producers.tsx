@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Who makes a network's batches, how a batch becomes final, and what becomes of sealed orders: what the node this page reads has found.
 // Where the node does not know something, this says so.
-import { For, type JSX, Show, createMemo, createSignal } from "solid-js";
+import { For, type JSX, Show, createMemo } from "solid-js";
 import type { Chain, Made, Orders, Producers, Round, Sealed } from "../chain";
 import { base58, count, decimal, lasts, size, sol, some } from "../format";
-import { ByteFlipperVerifier, Copy, type Fact, Facts, Panel, TheoremChip } from "../ui";
+import { Copy, type Fact, Facts, Panel, TheoremChip } from "../ui";
 import { type Home, type Settled, live } from "../explorer";
 import { proofJobs, recordLink } from "../objects";
 import { BookScope, RecordLink, Reference, Sent, When, seconds } from "./explorer/parts";
@@ -113,7 +113,6 @@ export function Provers(p: { chain: Chain; at: string }) {
   const shown = () => p.at ? jobs().filter(j => recordLink({ kind: "job", of: j }).href === "#/network/provers/" + p.at ||
     j.work?.provers.some(id => p.at === "peer/" + id)) : jobs();
   const settled = () => status()?.vault?.seq;
-  const [example, setExample] = createSignal(false);
   return <>
     <div class="columns">
       <Panel title="Proving jobs" class="wide" side={<a href="#/docs/provers">Run a prover</a>}>
@@ -162,11 +161,6 @@ export function Provers(p: { chain: Chain; at: string }) {
         </table>
       </Show>
     </Show>
-    <details class="settings" onToggle={e => setExample(e.currentTarget.open)}>
-      <summary>Inspect a sample proof header</summary>
-      <p class="fine">Change a bit in a sample header to see which check fails. Open a batch to inspect its own data.</p>
-      <Show when={example()}><ByteFlipperVerifier initialKind="mosaic_gbf2" /></Show>
-    </details>
     <Reference chain={chain} paths={["/status", "/explore"]}>
       <BookScope />
       <p>The job queue records requests and leases. Only the vault reports settlement.</p>

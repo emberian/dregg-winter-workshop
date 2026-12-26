@@ -208,6 +208,22 @@ button.text, .copy { padding: 0; border: 0; background: none; min-height: 0; col
 .bn-accept strong { color: var(--positive); }
 
 /* 3-Lens Panels: Verify / Math & Wire / Agent */
+.lenses, .lens, .proof-offer {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.lens[hidden] { display: none; }
+.lenses .field { min-width: 0; max-width: 100%; }
+.lenses .fine { margin: 0; }
+.lenses .switch { gap: 0 14px; }
+.lenses, .proof-offer { container-type: inline-size; }
+@container (width < 325px) {
+  .lenses .switch { gap: 0 9px; }
+  .lenses .switch button { font-size: 12px; }
+}
 .lens-ribbon {
   margin-top: 12px;
   padding: 12px 14px;
@@ -277,45 +293,6 @@ button.text, .copy { padding: 0; border: 0; background: none; min-height: 0; col
 .viz-payoff { fill: none; stroke: var(--positive); stroke-width: 2.1; }
 .viz-knot { fill: var(--wait); stroke: var(--panel); stroke-width: 1.6; cursor: ew-resize; }
 .viz-knot { touch-action: pan-y; }
-
-/* Interactive Byte-Flipper Proof Verifier */
-.byte-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(34px, 1fr));
-  gap: 3px;
-  padding: 8px;
-  border-radius: 7px;
-  background: var(--well);
-  border: 1px solid #2b4e63;
-}
-.byte-cell {
-  min-height: 26px;
-  padding: 2px 3px;
-  border-radius: 4px;
-  border: 1px solid #284b61;
-  background: #132f42;
-
-  color: #b9f5dc;
-  font: 600 11px/1.2 var(--mono);
-}
-.byte-cell:hover:not(:disabled) { border-color: #79d4ff; background: #1c445e; }
-.byte-cell[data-selected=true] { border-color: #ffcb5f; }
-.byte-cell[data-flipped=true] {
-  background: #5c1f1a;
-  border-color: #ff957a;
-  color: #ffd6cc;
-}
-.bit-toggles { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; }
-.bit-btn {
-  min-height: 28px;
-  padding: 3px 8px;
-  font: 600 11.5px var(--mono);
-}
-.bit-btn[data-on=true] {
-  background: light-dark(#fbeee8, #57201a);
-  border-color: var(--negative);
-  color: var(--negative);
-}
 
 /* Privacy Shutter ("Your View vs Public Wire View") */
 .shutter-grid {
