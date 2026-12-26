@@ -78,22 +78,50 @@ and all but its own ports before it listens, and answers 404 to whatever
 it was not told of. A fault in it shows an attacker what strangers may
 see anyway.
 
-Strangers can still spend an operator's money. A batch costs its settler
-the same whatever is in it, about 700,000 lamports on Devnet, and a
-deposit of one lamport asks for one. So the sequencer has a purse: $b$
-batches at once and one more every $e$ seconds. By time $t$ strangers have
-made it settle at most $b + t\/e$ (`SettlingPurse.spent_is_bounded`). What
-comes in when the purse is empty shares the next batch, and nobody waits
-longer than $e$ (`nobody_waits_longer`). Whoever will not wait pays for
-the batch.
+A deposit of one lamport can ask the operator to settle a whole batch.
+The public vault measurement of 23 December 2026 put the fee for a batch at
+about 700,000 lamports on Devnet. The sequencer can limit how many
+batches it funds. Its purse starts with $b$ allowances and earns one
+every $e$ seconds, up to $b$. By time $t$ at most $b + floor(t/e)$ batches
+can draw on that purse (`SettlingPurse.spent_is_bounded`). A restart
+begins a new run with a full purse.
 
-The purse gives way to one thing. The vault takes no batch that leaves an
-entry behind for longer than its window, and a queue that outgrows a batch
-by then stops it for good. So the sequencer makes a batch, whatever the
-purse has, when the oldest entry has waited for half of the window. The
-other half is how long it may be away (`Boundary.the_other_half_is_time`).
-Strangers can have one batch more for every four entries by it, and must
-keep the queue waiting that long first (`pressed_are_bounded`).
+=== How long the queue can take
+
+With $b > 0$, one refill suffices to fund a batch (`nobody_waits_longer`).
+Which requests fit? Suppose the purse is empty and the sequencer takes
+the first $m > 0$ requests at each refill, or all that remain if fewer.
+A request with $n$ ahead enters batch $floor(n/m) + 1$, at zero-based
+position $n mod m$ (`waits_for_those_ahead`). With four places and 400
+requests ahead, the first 100 batches clear those 400. Request 401
+enters batch 101. At 240 seconds per refill that takes 6 hours and
+44 minutes (`tooth_behind_four_hundred_deposits`).
+
+The running sequencer's `due` checks the draft, slot advance, unsettled
+backlog, committee epoch, successor keys and time to gather requests.
+A batch that pays enough to the settler or whose oldest waiting L1
+entry has reached half the window bypasses the purse. So does a batch
+needed to keep a quiet vault alive. These exceptions leave the other
+readiness checks in place. The FIFO example gives no deadline for
+certification or settlement.
+
+The window rule depends on the vault. In the `Boundary` model the first
+entry left behind must still be within its window at settlement. For
+a live vault with a valid inbox cursor that was below the pressure
+threshold, `the_other_half_is_time` permits a delay $d$ in slots when
+$"half" + d <= m dot "gap" + "window"$. If successive batch starts
+advance by at least $m$ entries each, the batch numbered $k$ from zero
+can be under pressure only at or after slot
+$k dot m dot "gap" + "half"$ (`pressed_are_bounded`).
+
+The seven-instruction Clean vault checks a reference slot instead.
+It must be at least the previous reference and at most the current
+slot. If entries remain, it must be *strictly before* the first
+remaining posting slot plus `lag_slots`. A batch that met these timing
+conditions when sealed still meets them after a proving delay with a
+growing inbox, given positive lag, new arrivals at or after sealing and
+no slot overflow (`l1_ref_slot_proving_delay_never_invalidates_valid_batch`).
+This preserves the timing check alone.
 
 === The keys run out
 
@@ -102,18 +130,20 @@ Devnet network the first epoch has 64 batches and each later one 16,384.
 The numbers are chosen when the vault is opened, and a short first epoch
 shows early that the change works.
 
-The nodes make the change by themselves. While an epoch runs, each member
-makes its keys of the next one from a new secret, and batches carry them
-to everybody. When Solana has settled the epoch's last batch, each member
-writes its old secret over and signs the next entry, and Solana checks a
-quorum's signatures (`HANDOFF`). Every batch settles under the committee
-that signed it, across any number of changes
-(`CommitteeHandover.settled_by_its_own_roster`, of the model).
+While an epoch runs, each member makes its opening keys for the next
+one from a new secret, and batches carry them to everybody. In the
+handover model a quorum signs the next roster. Given valid roster and
+epoch numbering, honest signing rules and distinct nonzero digests for
+different observed headers, each batch settles under its own roster
+(`CommitteeHandover.settled_by_its_own_roster`). On a vault with
+`HANDOFF` the operator needs a quorum for that instruction.
+In Clean, rotation is an option in `OP_SETTLE`. The verified receipt
+commits to the new committee root and epoch key hash, which the vault
+checks before updating both and advancing the epoch.
 
-What is left to the operator is to have a quorum up at that moment. Until
-it is, nothing more settles, and if it never comes back the vault's lease
-runs out and everybody leaves by the way of #link(<ch-dreggfi>)[Chapter 8].
-`epoch_ends` in a node's `/status` is the first number of the next epoch.
+The `epoch_ends` field in a node's `/status` gives the first batch number
+of the next epoch. If settlement stops, use the recovery rules for the
+selected vault in #link(<ch-dreggfi>)[Chapter 8].
 
 == From a running process to a usable service
 

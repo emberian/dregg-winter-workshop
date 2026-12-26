@@ -76,20 +76,39 @@ A key for the single entry alone gives a different registration.
 Each enable word must equal its one-bit rotation, so all its bits agree.
 Pairwise exclusion and odd parity select exactly one region. It must
 succeed with the prescribed fuel, read the sequential cells and return
-the prescribed allocation. Each region occupies three one-block hash
-ports, even when inactive. The three frontier links bring the total to
-nine per invocation and 36 per block.
+the prescribed allocation. The two payment regions share three one-block
+hash ports. Slot $j$ serves request $j$ of the selected region. The three
+frontier links bring the total to six per invocation, or 24 per four-call
+block. `CycleHashBank.payment_iff` proves equivalence to the padded
+relation under the selector and three-request conditions. The test
+`shared_payment_hashes` checks the capacity and perturbs the routing.
+The previous layout reserved 36 slots. The saving of one third is a
+count of hash slots, with no timing claim.
 
-The first block starts at genesis. Each successor checks the previous
-proof, key, genesis, height and endpoint inside the recursive relation.
-The issuer supplies the previous count, frontier and proof frame plus
-the new witnesses. The proof serves as witness data without a native
-predecessor verdict or archive of earlier Arenas. The rows of the relation
-that check it (transcript, leaf hashes, paths, folds) are written in Rust.
-The Lean induction (`CycleSound`) takes what they establish as the six
-fields of `Residual`, and nobody has shown them for this key: that a
-receipt implies its history is tested, and not proved. Programs that interleave
-subcalls and allocation still need a separate lowering.
+=== The SCYC receipt
+
+The verifier in Sheetpan's `transition/prefix/cycle.rs` reads a
+`SCYC` frame. A leaf represents the empty segment and has count zero.
+A Step adds one block to a segment. A Join connects two segments that
+meet and adds one to the sum of their counts. The tree registration has
+a Step key and two binary Join keys, one for separate openings and one
+for a shared opening, besides the leaf key.
+
+A fresh issuer extends a segment with its previous node count, ending
+frontier and receipt, plus the new witnesses. It can do this without a
+native verdict on the previous proof or an archive of earlier Arenas.
+The receiver supplies its own expected count. `Cycle::verify` checks
+the count, key selection, proof and terminal scalar.
+`EndpointIvc::verify` compares the resulting nine words to the
+nonempty mask and both expected frontier commitments.
+
+For eight straight appends, 32 calls mean eight Steps and a
+node count of eight. A tree that instead joins two four-block segments
+has count nine. The journal's `verify_extension` checks a 32-bit
+cumulative call count divisible by the lane count and asks for that
+quotient in nodes from genesis. Its separate `verify_joined_extension`
+checks two nonempty block-aligned pieces from the current checkpoint,
+counting the extra Join.
 
 == Eight issuers and one final verifier
 
@@ -113,33 +132,30 @@ The recipient gains 109 and the payer loses 114.
     [32], [999,003], [954], [43], [525,240], [7.19],
   ),
   kind: table,
-  caption: [Each row replaces the previous receipt. Balances and fees are
+  caption: [Historical SSP1 run at revision `5817ee797`. Each row replaces the previous receipt. Balances and fees are
     cumulative. Time covers one successful append in a fresh issuer process
     with two workers. SSP1 includes both Merkle canopies.],
 ) <tab-recursive-payment>
 
-Eleven paired calls among 32 invocations give 43 transfers. Eight blocks
-give height seven, counting from zero. The Sheetpan counter `total_txs`
-reads 512, charging 64 physical units per 4,096-word block. The four
-live lanes determine the application count.
+Eleven paired calls among 32 invocations give 43 transfers. The account
+arithmetic is the same in both experiments. The receipt sizes and times
+in the table come from the earlier SSP1 experiment at revision
+`5817ee797`. In that run eight blocks gave height seven, counting from
+zero. The Sheetpan counter `total_txs` read 512, charging 64 physical
+units per 4,096-word block. The eight append times summed to 62.39
+seconds. A fresh process checked the last proof in 20.0~ms after key
+construction. Given the book and genesis, it received the count,
+64-byte frontier and final frame. The receiver computed that frontier
+independently. Taking it from the sender would let the sender choose
+which history to prove.
 
-The eight append times sum to 62.39 seconds. A fresh process checked
-the last proof in 20.0~ms after key construction. Given the book and
-genesis, it received just the count, 64-byte frontier and final frame.
-The receiver computed that frontier independently. Taking it from the
-sender would let the sender choose which history to prove.
-
-For this key, `Transition::receipt_bound` budgets 116 queries, each with
-up to 64 base words, 16 extension symbols and sibling digests along paths
-of heights 19 and 15. Shared paths shorten the actual opening. An
-eight-byte length and canonical zero padding bring each frame to 616,960
-bytes. The length is readable. This is transparent evidence with
-`Classical128` commitment parameters. The security accounting still
-depends on history length, and the journal checks a 32-bit call count.
-
-The final verification process repeats its check three times, changing
-the history digest, adding four to the count and writing a nonzero byte
-at the end of the padding in turn. Each change causes refusal.
+For the SSP1 key, `Transition::receipt_bound` budgeted 116 queries, each
+with up to 64 base words, 16 extension symbols and sibling digests along
+paths of heights 19 and 15. Shared paths shortened the opening. An
+eight-byte length and canonical zero padding brought each frame to
+616,960 bytes. The length was readable. These figures apply to the
+transparent `Classical128` experiment, whose security accounting also
+depends on history length.
 
 == Checking a continuation and publishing it
 
@@ -154,7 +170,7 @@ Starting there, the receiver requests the pair 24 and 23, then 27, then
 19, then the pair 22 and 23. It folds these commands and the four proposed
 account roots into the frontier equations. The expected recipient gain
 is 138 and the expected fee increment is six. `verify_extension` checks
-one final frame against genesis, count 32 and this computed commitment,
+one SCYC frame against genesis, eight nodes and this computed commitment,
 returning a `CheckedSuffix`. Its work grows with the *new* calls.
 `EndpointIvc::verify` alone suffices for a verifier that already knows
 the expected frontier. Neither interface can recover a missing order
@@ -171,22 +187,39 @@ all three, asset redemption and external finality lie outside this test.
 The publication mechanism is described in #link(<ch-anchors>)[Chapter 5].
 
 #counterexample-box("Extend the false parent first")[
-  Starting from a genuine four-call proof, change the supplied preceding
-  history, corrupt one Merkle canopy digest, or increase the payer balance
-  by one in the second lane of the new block. For each fault, issue a
-  full eight-call frame, then append four continuous calls to it *before
-  verifying either frame*. Check each at its own claimed endpoint.
+  Start with four genuine calls. Alter the preceding history or increase
+  the payer balance by one in the second lane of the new block. In each
+  case produce an eight-call receipt and append four continuous calls to
+  it *before verifying either receipt*. The SCYC test requires a verifier
+  error at the claimed endpoint for each parent and each descendant.
+  A parser error or refusal by the prover would miss the question of
+  whether a later valid block could conceal a false ancestor.
 
-  The three parents failed the unified outer, canopy final and application
-  batch outer equations respectively. All three twelve-call descendants
-  failed the unified outer equation. Refusal by the prover, parser or
-  public header check would have missed the question of whether a later
-  valid block could conceal a false ancestor.
+  The historical SSP1 experiment also damaged a predecessor canopy,
+  giving three parent and three descendant refusals.
 ]
 
 == What follows from acceptance
 
-The inductive argument runs backwards. In `EndpointInduction.lean`,
+For the tree registration, `CycleStep.block_field` gives the whole
+block relation for any positive number of copies. `step_field` specializes
+it to one. Each lane advances the digest, including intermediate states
+within a block. `CycleResidualSound.residual` carries that digest in the
+induction state and assembles all six fields of `CycleSound.Residual`
+for repeated Steps and the two Join programs.
+
+`CycleResidualSound.endpoint` specializes this result to four copies,
+an empty nine-word start and two binary Joins. Given the registered
+keys, layout and geometry, child extraction (`CycleResolve.Extraction`),
+a verifier decision and exclusion of the stated failure events, it
+derives a segment in the registered lane relation and an execution tree
+with the stated node count and digest. A nonempty segment gives a path
+between the commitments. Applying this to payment bytes still requires
+relating Rust decoding and registration to that model, binding the
+opened tables to commitments and showing what each payment lane does.
+
+The earlier transition model asks whether the requested suffix is
+legal. Its induction runs backwards. In `EndpointInduction.lean`,
 `peel` compares the last output hash, then the command hash, then the
 incoming hash. Each comparison recovers the required inputs or identifies
 two distinct openings at that boundary. Iterating yields
@@ -199,7 +232,34 @@ collision or a bad opening in the extracted chain.
 payment slices. Connecting all reads, hash effects and status to those
 slices, proving the Rust lowering and byte verifier correspond to the
 model, and bounding the combined Fiat–Shamir error remain obligations.
-Six rejections provide no numerical bound on that error.
+Rejection tests provide no numerical bound on that error.
+
+=== Which program checks a child?
+
+The recursive payment journal above uses Sheetpan. Three other
+registrations matter when reading the SemVM experiments and the node.
+
+- The standard `fixed_point_semvm_verifier.sembook` has thirteen
+  regions. Its child row is `fpChildPlanRowWith none`. The
+  `DWW_FP_PCS_INLINE` override in `fixed_point_recursion.rs` is
+  compiled only for tests.
+- For the parallel q22 book, `FixedPointRegistration::from_parallel_book`
+  checks the receiver's digest for `fp_parallel_q22/fp_with_leaf.sembook`
+  and compares the source table with the selected leaf program.
+  `q22_native_two_leaf_consequence` assumes `RustLowering`,
+  `Q22BookExtraction`, opening soundness for each leaf and good
+  Fiat–Shamir challenges for each batch. The opening premises require
+  the terminal values to follow from accepted openings. Advice in the
+  present book leaves that obligation open.
+- The Solana² node loads `solana_squared_fold.semstate` and the
+  descriptors under `artifacts/sem_vm/verifier`. Its `foldBook` adds
+  two regions to the nine of `TransparentMachine`. Given the circuit
+  and field rows, links, sponges, entry and descriptor checks,
+  `machine_trace_sound` yields proof streams and the stated output
+  words or a different descriptor with the same name. With matching
+  lowering, closing batch, cursors and opening shape,
+  `accepted_opening` gives acceptance of the batch and binary opening
+  at the exported point and value.
 
 == Why a repeated width can mislead
 
@@ -239,7 +299,10 @@ allowed a mask adjustment concealing a change to one bit. No single
 adjustment worked for both. This control tests a proposed reuse of masks.
 It leaves joint hiding of the actual protocol open.
 
-== Joining histories and wrapping a join
+== Joining SSP1 histories and wrapping a join
+
+The following experiments use the earlier SSP1 format. Their terminal
+joins have a different role from an extendible SCYC Join.
 
 Let $A,B,C,D$ denote final commitments for four accounts.
 A *seal* checks an SSP1 history
@@ -384,31 +447,43 @@ its own goal in the catalog and satisfies neither request. Transport
 rounding can erase the byte advantage, and file size only ranks
 candidates. The receiver still runs the appropriate checker.
 
-For a continuing payment history, the last accepted SSP1 frame supplies
-the proof needed for the next append. A terminal join leaves its inputs
+For a continuing SCYC payment history, keep the registered key, node
+count, frontiers and last accepted SCYC frame for the next append. A terminal join leaves its inputs
 essential for relinking. A theorem can serve two readers. Every payment
 still needs its own place in the ordered history.
 
 == Reproducing the history
 
-From the workshop root with warm dependencies, the first test checks
-registration. The second runs the separate issuers, false parents and
-final verifier. Allow about 12 GiB for the original prover. The last
-command checks the conditional Lean results.
+For SCYC, use the current tree with its emitted artifacts and warm
+dependencies. From the workshop root on a build host, check the shared
+ports and registration, then run the issuers and the final verifier.
+The ignored test estimates about 12 GiB peak.
 
 ```sh
 export DSIG_THREADS=2 LEAN_NUM_THREADS=2
 scope=lair::tests::journal::induction
 cargo test --offline --locked -j2 -p panzk-zkvm --lib -- \
-  --exact "${scope}::registration" --test-threads=1
+  --exact word_ivc::sem::tests::shared_payment_hashes \
+  "${scope}::registration" --test-threads=1
 DWW_IVC_BLOCKS=8 cargo test --offline --locked -j2 -p panzk-zkvm --lib -- \
   --ignored --exact "${scope}::independent_processes" \
   --test-threads=1 --nocapture
-(cd docs && lake build WorkshopNotes)
+(cd panzk/lean && lake build PanZk.Zkvm.CycleResidualSound)
 ```
 
-Compare the final state and the six verifier refusals. Timings and raw
-openings can vary. The recorded payment run used revision `5817ee797`.
-See `endpoint-recursion.md` and `guest-capacity.md` in `docs/notes`
-for the registration details. The companion note `evidence-plans.md`
+Check for the final balances 999,003 and 954, fees 43, and the two
+parent and two descendant refusals. The fresh verifier also changes
+the history, adds one node and flips the last receipt byte in separate
+checks. Each must fail. Read the SCYC byte counts from this run.
+
+To repeat the SSP1 measurement, use a separate checkout of revision
+`5817ee797` with its matching artifacts. Run the same environment setup,
+the registration test alone and the eight-block command there. Expect
+the additional canopy case and its descendant, and a padding check.
+The current checkout carries the transition proof in the target
+`(cd docs && lake build WorkshopNotes)`.
+Timings and raw openings can vary.
+
+See `docs/notes/endpoint-recursion.md` for the historical SSP1 run and
+`docs/notes/guest-capacity.md` for the guest experiments. The companion note `evidence-plans.md`
 gives the delivery experiments.
