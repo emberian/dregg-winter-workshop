@@ -61,6 +61,10 @@ impl Route {
         H.keccak256_slices(&[b"DRGXC/ORIGIN/v1", &[0; 24], &self.src_chain_id.to_be_bytes(), &[0; 12], &self.gate])
     }
 
+    fn token_origin(&self, token: EvmAddress) -> Hash {
+        H.keccak256_slices(&[b"DRGXC/TOKEN/v1", &[0; 24], &self.src_chain_id.to_be_bytes(), &self.escrow, &self.gate, &token])
+    }
+
     fn scope(&self) -> Hash {
         vault_order::scope(&H, &self.program, &self.genesis, &self.vault)
     }
@@ -71,14 +75,14 @@ impl Route {
 }
 
 /// Payer-approved fields. The directory name, pin and sequence stay off chain.
-/// amount is in wei. lamports is the net note value, fee the additional landing fee.
+/// amount is in wei or token base units. lamports is the net note value, fee the additional landing fee.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Request {
     pub name_key: [u8; 50],
     pub principal_pin: PrincipalPin,
     pub min_record_seq: u64,
     pub route: Route,
-    /// OrderEscrow accepts native ETH only, encoded as the zero address.
+    /// Zero for OrderEscrow, the immutable asset address for TokenOrderEscrow.
     pub token: EvmAddress,
     pub amount: u128,
     pub maker: EvmAddress,
@@ -135,6 +139,18 @@ impl NamedCrosschainInvoice {
 
     /// Recipient side. Use its own payment address and fresh private coins for each bill.
     pub fn issue(request: Request, recipient: &PaymentAddress, seed: &Hash, coins: &Hash) -> Result<Self, Refused> {
+        if request.token != [0; 20] { return Err(Refused::Request); }
+        Self::sign(request, recipient, seed, coins)
+    }
+
+    /// Request an exact-transfer token on the companion escrow. Approve
+    /// this escrow for the requested base units and send fund with no ETH.
+    pub fn issue_token(request: Request, recipient: &PaymentAddress, seed: &Hash, coins: &Hash) -> Result<Self, Refused> {
+        if request.token == [0; 20] { return Err(Refused::Request); }
+        Self::sign(request, recipient, seed, coins)
+    }
+
+    fn sign(request: Request, recipient: &PaymentAddress, seed: &Hash, coins: &Hash) -> Result<Self, Refused> {
         let (pk, sk) = ml_dsa_keygen_from_seed(MlDsaLevel::MlDsa44, seed);
         if principal_pin(&pk) != request.principal_pin {
             return Err(Refused::Signature);
@@ -156,7 +172,7 @@ impl NamedCrosschainInvoice {
     fn signing_input(&self) -> Result<(CompiledInvoice, Hash), Refused> {
         let r = &self.request;
         let route = r.route;
-        if !matches!(route.src_chain_id, 1 | 8453) || r.token != [0; 20]
+        if !matches!(route.src_chain_id, 1 | 8453 | 4663)
             || route.escrow == [0; 20] || route.gate == [0; 20] || route.escrow == route.gate
             || route.program == [0; 32] || route.genesis == [0; 32] || route.vault == [0; 32]
             || route.notes == [0; 4] || r.name_key == [0; 50] || r.name_key == [0xff; 50]
@@ -169,7 +185,7 @@ impl NamedCrosschainInvoice {
         }
         let memo = memo_digest(&self.record.kem[..], &self.record.body);
         let plan = Plan {
-            origin: route.origin(), maker: r.maker, wei: r.amount, expiry: r.expiry, nullifier: r.nullifier,
+            origin: if r.token == [0; 20] { route.origin() } else { route.token_origin(r.token) }, maker: r.maker, wei: r.amount, expiry: r.expiry, nullifier: r.nullifier,
             invoice: Invoice { scope: route.scope(), amount: 0, to: [0; 50], back: r.back },
             note: self.note.commitment(), memo,
         };
@@ -305,8 +321,7 @@ impl SolverQuoteValidator {
         if token == [0; 20] {
             return Err(Refused::Funding);
         }
-        let r = &self.route;
-        let origin = H.keccak256_slices(&[b"DRGXC/TOKEN/v1", &[0; 24], &r.src_chain_id.to_be_bytes(), &r.escrow, &r.gate, &token]);
+        let origin = self.route.token_origin(token);
         self.validate_origin(origin, plan, note, record, funding, costs, now)
     }
 
@@ -658,6 +673,23 @@ mod tests {
         word[31] = 1;
         let funding = Funding { chain: c.route.src_chain_id, escrow: c.route.escrow, order_id: c.plan.id().unwrap(), word };
         (solver, funding, Costs { gas: 200_000, wei_per_gas: 2, extra_wei: 20, extra_lamports: 5_000 })
+    }
+
+    #[test]
+    fn named_token_order_binds_the_asset_and_escrow() {
+        for chain in [1, 8453, 4663] {
+            let mut req = request();
+            req.route.src_chain_id = chain;
+            req.token = [52; 20];
+            let bill = NamedCrosschainInvoice::issue_token(req, &recipient().1, &BILLING, &[14; 32]).unwrap();
+            let c = bill.compile(&req, NOW).unwrap();
+            let (s, f, costs) = quote(&c);
+            let verify = |token| s.validate_token(token, c.plan(), &bill.note, &bill.record, f, costs, NOW);
+            assert!(verify(req.token).is_ok());
+            assert_eq!(verify([53; 20]), Err(Refused::Funding));
+            assert_eq!(s.validate(c.plan(), &bill.note, &bill.record, f, costs, NOW), Err(Refused::Funding));
+            assert_ne!(c.plan.origin, Route { escrow: [55; 20], ..req.route }.token_origin(req.token));
+        }
     }
 
     #[test]

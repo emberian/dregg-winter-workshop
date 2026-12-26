@@ -52,6 +52,7 @@ naming	oblivious-naming	test:preonboarding_claim	-	preonboarding_claim_binds_the
 naming	dreggference-sdk	test:capability_directory	-	only_a_current_named_solver_can_endorse_an_order	light	-	-
 naming	dreggference-sdk	test:delegated_watch	-	delegated_watch_rechecks_authority_and_earnings_before_scheduling	light	-	-
 naming	dreggference-sdk	test:named_invoice	-	signed_delivery_is_bound_to_contact_lease_and_chain missing_or_stale_directory signed_eth_order signed_invoice_survives_alias_replacement	light	-	-
+naming	panzk-zkvm	lib	-	named_token_order_binds_the_asset_and_escrow	light	-	-
 naming	panzk-zkvm	lib	-	named_crosschain_invoice_refuses_replacement_or_replay	light	-	-
 naming	panzk-zkvm	lib	-	named_crosschain_invoice_org_pay_uses_both_directory_openings	light	-	-
 naming	panzk-zkvm	lib	-	named_crosschain_invoice_solver_rejects_excess_costs_and_wrong_funding	light	-	-
