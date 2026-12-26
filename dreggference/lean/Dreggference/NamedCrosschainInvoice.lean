@@ -435,7 +435,8 @@ theorem named_invoice_prevents_recipient_and_memo_substitution
   · exact .inl clash
   · exact .inr (.inl clash)
 
-/-- A completed settlement closes the order. The solver gets the signed amount
+/-- The escrow closes before paying. Tracking the recipient's calls proves
+final closure and excludes replay. The solver gets the signed amount
 only for a deposit to the signed box. In every good ledger with that balance
 the authenticated record lets the note land unspent. A refund to the maker
 excludes a fill in every continuation of the same vault. -/
@@ -449,7 +450,6 @@ theorem named_crosschain_fill_atomic_or_refund
     (review : Reviewed verify key pin floor id x) (plan : Compiled H pe ctx home x)
     (record : Matches x.state r)
     (o : OrderEscrow.Outcome pe ctx w w') (was : slot ctx w (orderId ctx) = 1)
-    (tracked : Callbacks pe ctx w w')
     (dep : Deployed pg ctx w pe.gate) (hG : c.recipient = (Nat.toU256 pe.gate).toAddress)
     (new : ∀ k, slot c w₀ k = 0) (hist : Calls pg c w₀ log w)
     (means : Means pg pe v.records bank log) (tm : Terms said v.records)
@@ -459,7 +459,7 @@ theorem named_crosschain_fill_atomic_or_refund
     (shaped : n.Shaped) (asked : Q note5Tag n.block) (native : n.asset = List.replicate 4 0#64)
     (named : cmBytes n = x.noteCm.toList) (worth : n.amount.toNat = x.lamports) :
     Broke pe bank said log ctx ∨ Book.Broken H q ∨
-    ∃ (w1 : World) (k : Book.Dg), slot ctx w1 (orderId ctx) = 2 ∧ PaidOnce pe ctx w w' ∧ Bytes.toNat (raw k) = orderId ctx ∧
+    ∃ (w1 : World) (k : Book.Dg), slot ctx w1 (orderId ctx) = 2 ∧ (Callbacks pe ctx w w' → PaidOnce pe ctx w w') ∧ Bytes.toNat (raw k) = orderId ctx ∧
       ((∃ p t j, Ran ctx false w1 w' (payee ctx) x.amount [] [] ∧
           payee ctx = Bytes.toNat ((raw p).take 20) ∧ (k, .filled p t j) ∈ v.records ∧
           (j, x.deposit home) ∈ v.made ∧ v.v.deposits[j]? = some (x.back, x.lamports + x.fee) ∧
@@ -483,7 +483,7 @@ theorem named_crosschain_fill_atomic_or_refund
     simp only [NamedInvoice.deposit, BitVec.toNat_ofNat, Nat.mod_eq_of_lt plan.fits]
   have land : LandNote x.state x.noteCm (some r) := record.land
   have h := keyless_box_onboarding (b := x.box home) (d := d) (scope := scope)
-    o was tracked dep hG new hist means tm op desk plan.invoice hashed plan.note rfl takes shaped asked native named worth
+    o was dep hG new hist means tm op desk plan.invoice hashed plan.note rfl takes shaped asked native named worth
     (sent := some r) (landNote_accepts land)
   rw [takes, plan.wei, plan.from_, ← plan.note] at h
   refine h.imp_right (Or.imp_right ?_)

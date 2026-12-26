@@ -27,7 +27,7 @@ other: the terms name one of them by its scope.
 What is proved here joins three things: the escrow's bytes, the gate's bytes with the calls it was sent, and the vault program's records.
 
 * `record_shown`: when the gate knows the record that a call shows, the vault keeps that very record of the order with that call's terms.
-* `zero_sol_shielded_onboarding_atomic_conservation`: a call of `settle` that finishes paid the order's ether once, and either to the payee of a
+* `zero_sol_shielded_onboarding_atomic_conservation`: a completed `settle` closes before paying the order amount, either to the payee of a
   fill, and then the deposit of the maker's own invoice is in the vault's queue; or to the maker, and then no such deposit was or will be made.
 * `never_double_settled`: the escrow pays at most once per order across a history, including callbacks.
 * `conflicting_gate_reads`: no order is shown filled to one call and expired to another. `settled_once`: a settled order settles no more.
@@ -527,28 +527,53 @@ theorem paid_once_of_plain {w' : World} (o : OrderEscrow.Outcome pe ctx w w')
     PaidOnce pe ctx w w' :=
   paid_once o was (Callbacks.of_plain d held empty)
 
+/-- A recipient contract may store a receipt and issue static callbacks.
+Check the code that the chain actually selects, including EIP-7702. -/
+theorem Callbacks.of_wallet {w' : World} (d : Deployed pg ctx w pe.gate)
+    (held : w.state.Protected ctx.recipient)
+    (wallet : ∀ to, OrderEscrow.Selected ctx to →
+      (Nat.toU256 to).toAddress ≠ ctx.recipient ∧
+      EscrowPayment.WalletCode (EscrowPayment.effective ctx.block.rules w (Nat.toU256 to).toAddress)) :
+    Callbacks pe ctx w w' := by
+  intro gate to read selected
+  dsimp only
+  intro paid
+  obtain ⟨apart, safe⟩ := wallet to selected
+  exact ⟨[], .frame (EscrowPayment.wallet_slots d held apart safe read paid)⟩
+
+theorem paid_once_of_wallet {w' : World} (o : OrderEscrow.Outcome pe ctx w w')
+    (was : slot ctx w (orderId ctx) = 1) (d : Deployed pg ctx w pe.gate)
+    (held : w.state.Protected ctx.recipient)
+    (wallet : ∀ to, OrderEscrow.Selected ctx to →
+      (Nat.toU256 to).toAddress ≠ ctx.recipient ∧
+      EscrowPayment.WalletCode (EscrowPayment.effective ctx.block.rules w (Nat.toU256 to).toAddress)) :
+    PaidOnce pe ctx w w' :=
+  paid_once o was (Callbacks.of_wallet d held wallet)
+
+#assert_std_axioms Callbacks.of_wallet paid_once_of_wallet
 #assert_std_axioms Callbacks.of_plain paid_once_of_plain
 
-/-- **The ether is paid once, and either for the maker's own deposit or back to the maker.** A call of `settle` finished for a funded order. The gate it
+/-- **The escrow closes the order before paying, either for the maker's own deposit or back to the maker.** A call of `settle` finished for a funded order. The gate it
 asked began empty and was sent `log`; the vault `d` came from an opened one by its program's instructions; `i` is the invoice that the maker hashed into the
-terms. Then the order is closed in the world from which the escrow pays, its amount went once, and
+terms. Then the order is closed in the world from which the escrow pays, the payment is for the order amount, and
 
 * to the payee of a fill: the vault keeps the record of it, and the deposit is `i`'s: its lamports, for its account, and should the vault freeze first,
   back to `i`'s holder. The payee had the ether for nothing less;
 * or to the maker, after an expiry: the vault keeps that record, and no instruction from here on makes a fill of this order.
 
+The payment and record conclusions hold for arbitrary recipients. Accounting for callbacks additionally gives final closure and exactly one payment over every continuation.
 Otherwise two strings in the two lists of `Broke` clash, or two blocks that the vault's program hashed do. -/
-theorem zero_sol_shielded_onboarding_atomic_conservation {w' : World} (o : OrderEscrow.Outcome pe ctx w w') (was : slot ctx w (orderId ctx) = 1) (tracked : Callbacks pe ctx w w')
+theorem zero_sol_shielded_onboarding_atomic_conservation {w' : World} (o : OrderEscrow.Outcome pe ctx w w') (was : slot ctx w (orderId ctx) = 1)
     (dep : Deployed pg ctx w pe.gate) (hG : c.recipient = (Nat.toU256 pe.gate).toAddress) (new : ∀ k, slot c w₀ k = 0) (hist : Calls pg c w₀ log w)
     (means : Means pg pe d.records bank log) (tm : Terms said d.records)
     (op : Book.Opened a) (desk : Book.Then H Q N vault here (fun k => asks (said k)) (Book.program H) a d) {i : Book.Invoice}
     (names : Book.Names H (asks (cdRange ctx 18 376)) i) (hashed : Book.ChainIn H Q Book.Dg.zero i.blocks) :
-    Broke pe bank said log ctx ∨ Book.Broken H Q ∨ ∃ (w1 : World) (k : Book.Dg), slot ctx w1 (orderId ctx) = 2 ∧ PaidOnce pe ctx w w' ∧ Bytes.toNat (raw k) = orderId ctx ∧
+    Broke pe bank said log ctx ∨ Book.Broken H Q ∨ ∃ (w1 : World) (k : Book.Dg), slot ctx w1 (orderId ctx) = 2 ∧ (Callbacks pe ctx w w' → PaidOnce pe ctx w w') ∧ Bytes.toNat (raw k) = orderId ctx ∧
       ((∃ p t j, Ran ctx false w1 w' (payee ctx) (amount ctx) [] [] ∧ payee ctx = Bytes.toNat ((raw p).take 20) ∧ (k, .filled p t j) ∈ d.records ∧
           (j, i) ∈ d.made ∧ d.v.deposits[j]? = some (i.back, i.amount.toNat)) ∨
         ∃ t, Ran ctx false w1 w' (maker ctx) (amount ctx) [] [] ∧ (k, .expired t) ∈ d.records ∧
           ∀ d', Book.Then H Q N vault here (fun k => asks (said k)) (Book.program H) d d' → ∀ p t' j, (k, .filled p t' j) ∉ d'.records) := by
-  have once := paid_once o was tracked
+  have once := paid_once o was
   cases o with
   | funded _ fresh => rw [fresh] at was; exact absurd was (by decide)
   | settled w0 w1 _ to _ known own who closed _ paid =>
@@ -866,29 +891,29 @@ def lamportsOf (ctx : CallContext) : Nat := Bytes.toNat (cdRange ctx 202 8)
 theorem terms_part {ctx : CallContext} {a b c : Nat} (h : a + (b + c) = 376) : ((cdRange ctx 18 376).drop a).take b = cdRange ctx (18 + a) b := by
   rw [cut (o := 18) h rfl (cdRange_split (18 + a) b c), List.drop_left' (cdRange_length _ _), List.take_left' (cdRange_length _ _)]
 
-/-- **The ether is paid once, and either for the maker's note, which is made, or back to the maker.** A call of `settle` finished for a funded order. The gate it asked
+/-- **The escrow closes the order before paying, either for the maker's note, which is made, or back to the maker.** A call of `settle` finished for a funded order. The gate it asked
 began empty and was sent `log`; the ledger's desk `D` came by its instructions from one with no records. Then the order is closed in the world from which the
-escrow pays, its amount went once, and
+escrow pays, the payment is for the order amount, and
 
 * to the payee of a fill: the note whose commitment is in the terms is in the tree of notes, at the place that the record has, for the lamports of the terms, under
   a root that the account keeps. Nobody has anything left to do for it;
 * or to the maker, after an expiry: that record is kept, and no instruction from here on makes a fill of this order.
 
-A closed order settles no more (`settled_once`). Otherwise two strings in the two lists of `Broke` clash. -/
+The note position and refund exclusion hold independently of callbacks. Accounting for callbacks also gives closure after resumption. Otherwise two strings in the two lists of `Broke` clash. -/
 theorem one_step_direct_note_onboarding_atomic {pg : WhirOrderGate.Params} {pe : OrderEscrow.Params} {ctx c : CallContext} {w₀ w w' : World} {log : List CallContext}
     {bank : Nat → Nat → Option Entry} {said : Book.Dg → Bytes} {Q : Asked} {d : Nat} {scope : List PanZk.Pool.NoteLedger.Word} {here : Book.Dg} {A D : NoteDesk}
-    (o : OrderEscrow.Outcome pe ctx w w') (was : slot ctx w (orderId ctx) = 1) (tracked : Callbacks pe ctx w w') (dep : Deployed pg ctx w pe.gate)
+    (o : OrderEscrow.Outcome pe ctx w w') (was : slot ctx w (orderId ctx) = 1) (dep : Deployed pg ctx w pe.gate)
     (hG : c.recipient = (Nat.toU256 pe.gate).toAddress) (new : ∀ k, slot c w₀ k = 0) (hist : Calls pg c w₀ log w) (means : Means pg pe D.records bank log)
     (tm : Terms said D.records) (start : A.records = []) (rooted : Retained d A.notes)
     (desk : NoteRuns Q d scope here said A D) :
-    Broke pe bank said log ctx ∨ ∃ (w1 : World) (k : Book.Dg), slot ctx w1 (orderId ctx) = 2 ∧ PaidOnce pe ctx w w' ∧ Bytes.toNat (raw k) = orderId ctx ∧
+    Broke pe bank said log ctx ∨ ∃ (w1 : World) (k : Book.Dg), slot ctx w1 (orderId ctx) = 2 ∧ (Callbacks pe ctx w w' → PaidOnce pe ctx w w') ∧ Bytes.toNat (raw k) = orderId ctx ∧
       ((∃ p t j n, Ran ctx false w1 w' (payee ctx) (amount ctx) [] [] ∧ payee ctx = Bytes.toNat ((raw p).take 20) ∧ (k, .filled p t j) ∈ D.records ∧
           D.notes.made[j]? = some n ∧ cmBytes n = noteOf ctx ∧ n.asset = List.replicate 4 0#64 ∧ n.amount.toNat = lamportsOf ctx ∧
           leavesOf D.notes.made j = some n.cm ∧ Retained d D.notes ∧
           QuadMemberAt d (pool5Root d (leavesOf D.notes.made)) n.cm j) ∨
         ∃ t, Ran ctx false w1 w' (maker ctx) (amount ctx) [] [] ∧ (k, .expired t) ∈ D.records ∧
           ∀ D', NoteRuns Q d scope here said D D' → ∀ p t' j, (k, .filled p t' j) ∉ D'.records) := by
-  have once := paid_once o was tracked
+  have once := paid_once o was
   cases o with
   | funded _ fresh => rw [fresh] at was; exact absurd was (by decide)
   | settled w0 w1 _ to _ known own who closed _ paid =>
@@ -1102,13 +1127,13 @@ theorem box_lands {S : Boxed} (g : PanZk.Pool.NoteLedger.Good Q d scope S.notes)
   ⟨L, .land S n L shaped hashed native named worth enough did sent publication, good, there, unspent, root, path⟩
 end
 
-/-- **The ether is paid once, and either for a deposit that can only become the maker's note, or back to the maker.** As
+/-- **The escrow closes the order before paying, either for a deposit that can only become the maker's note, or back to the maker.** As
 `zero_sol_shielded_onboarding_atomic_conservation`, when the maker's invoice `i` is of the lamports that the box of its note takes, and `n` is that note's opening. Where
 the escrow paid the payee of a fill, the deposit is in the vault's queue as the invoice says, to its account; and in every ledger whose box has got it the note of
 the terms can be landed. Neither needs the maker. -/
 theorem keyless_box_onboarding {pg : WhirOrderGate.Params} {pe : OrderEscrow.Params} {ctx c : CallContext} {w₀ w w' : World} {log : List CallContext} {v : Book.Desk'}
     {bank : Nat → Nat → Option Entry} {said : Book.Dg → Bytes} {H : Book.Comp} {q : Book.Asked} {M : Type} {N : Book.Native M} {vault here : Book.Dg} {a : Book.Desk'}
-    (o : OrderEscrow.Outcome pe ctx w w') (was : slot ctx w (orderId ctx) = 1) (tracked : Callbacks pe ctx w w')
+    (o : OrderEscrow.Outcome pe ctx w w') (was : slot ctx w (orderId ctx) = 1)
     (dep : Deployed pg ctx w pe.gate) (hG : c.recipient = (Nat.toU256 pe.gate).toAddress) (new : ∀ k, slot c w₀ k = 0) (hist : Calls pg c w₀ log w)
     (means : Means pg pe v.records bank log) (tm : Terms said v.records)
     (op : Book.Opened a) (desk : Book.Then H q N vault here (fun k => asks (said k)) (Book.program H) a v) {i : Book.Invoice}
@@ -1117,7 +1142,7 @@ theorem keyless_box_onboarding {pg : WhirOrderGate.Params} {pe : OrderEscrow.Par
     (destination : i.to = b.address) (takes : i.amount.toNat = b.lamports + b.fee)
     {n : Note} (shaped : n.Shaped) (asked : Q note5Tag n.block) (native : n.asset = List.replicate 4 0#64) (named : cmBytes n = b.note)
     (worth : n.amount.toNat = b.lamports) {sent : Option DiscoveryRecord} (publication : b.accepts sent) :
-    Broke pe bank said log ctx ∨ Book.Broken H q ∨ ∃ (w1 : World) (k : Book.Dg), slot ctx w1 (orderId ctx) = 2 ∧ PaidOnce pe ctx w w' ∧ Bytes.toNat (raw k) = orderId ctx ∧
+    Broke pe bank said log ctx ∨ Book.Broken H q ∨ ∃ (w1 : World) (k : Book.Dg), slot ctx w1 (orderId ctx) = 2 ∧ (Callbacks pe ctx w w' → PaidOnce pe ctx w w') ∧ Bytes.toNat (raw k) = orderId ctx ∧
       ((∃ p t j, Ran ctx false w1 w' (payee ctx) (amount ctx) [] [] ∧ payee ctx = Bytes.toNat ((raw p).take 20) ∧ (k, .filled p t j) ∈ v.records ∧
           (j, i) ∈ v.made ∧ v.v.deposits[j]? = some (i.back, i.amount.toNat) ∧
           i.to = b.address ∧
@@ -1133,7 +1158,7 @@ theorem keyless_box_onboarding {pg : WhirOrderGate.Params} {pe : OrderEscrow.Par
               QuadMemberAt d (pool5Root d (leavesOf L.made)) n.cm S.notes.made.length)) ∨
         ∃ t, Ran ctx false w1 w' (maker ctx) (amount ctx) [] [] ∧ (k, .expired t) ∈ v.records ∧
           ∀ v', Book.Then H q N vault here (fun k => asks (said k)) (Book.program H) v v' → ∀ p t' j, (k, .filled p t' j) ∉ v'.records) := by
-  refine (zero_sol_shielded_onboarding_atomic_conservation o was tracked dep hG new hist means tm op desk names hashed).imp_right (Or.imp_right ?_)
+  refine (zero_sol_shielded_onboarding_atomic_conservation o was dep hG new hist means tm op desk names hashed).imp_right (Or.imp_right ?_)
   rintro ⟨w1, k, closed, once, id, ⟨p, t, j, paid, py, mem, made, dp⟩ | back⟩
   · refine ⟨w1, k, closed, once, id, .inl ⟨p, t, j, paid, py, mem, made, dp, destination,
       fun z more taken S g room fresh => ?_⟩⟩
