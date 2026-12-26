@@ -499,6 +499,12 @@ fn an_account_is_made_where_another_shares_its_digit() {
     for (to, n) in [(second, 50), (first, 600), (second, 7)] {
         b.deposit(to, n).unwrap();
     }
+    // A private batch must fit the split and both nested paths in its fixed room.
+    for tier in crate::solana_squared::private_l3::tier::TIERS.iter() {
+        let mut child = b.clone();
+        child.pad(tier.actions).unwrap();
+        child.execute_in(&tier.batch).unwrap();
+    }
     let t = transfer(&mut b, r(1), &[(0, first, r(2), Moves::lamports(-400))], vec![out(r(900), 400)], 0);
     b.transaction(&t).unwrap();
     both(&from, &b).unwrap();
