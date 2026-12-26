@@ -17,13 +17,11 @@ use panzk_zkvm::solana_squared::Digest;
 use panzk_zkvm::solana_squared::blind_seq::{Phase, StandSnapshot};
 
 use crate::again::Whole;
+use crate::durable::{Damage, Frames, MAX_PAYLOAD};
 
-const FRAME_MAGIC: [u8; 4] = *b"SSQW";
+/// Each record is a frame of [`crate::durable`]: 4B magic + 4B payload len + 8B monotonic seq + 8B BLAKE3-64 checksum, then the payload of at most 64 MiB.
+const FRAMES: Frames = Frames { magic: *b"SSQW", domain: b"solana-squared.wal.frame/v1" };
 pub(crate) const WAL_FILENAME: &str = "node.wal";
-/// Frame header: 4B magic + 4B payload len + 8B monotonic seq + 8B BLAKE3-64 checksum = 24 bytes.
-const FRAME_HEADER_BYTES: usize = 24;
-/// Upper bound on one WAL frame payload (64 MiB).
-const MAX_FRAME_PAYLOAD: usize = 64 << 20;
 
 #[derive(Debug, thiserror::Error)]
 pub enum WalError {
@@ -508,14 +506,10 @@ impl WalRecord {
     }
 }
 
-fn frame_checksum(seq: u64, payload: &[u8]) -> [u8; 8] {
-    let mut h = blake3::Hasher::new();
-    h.update(b"solana-squared.wal.frame/v1");
-    h.update(&seq.to_le_bytes());
-    h.update(&(payload.len() as u32).to_le_bytes());
-    h.update(payload);
-    let digest = h.finalize();
-    digest.as_bytes()[..8].try_into().expect("8 bytes")
+impl From<Damage> for WalError {
+    fn from(d: Damage) -> Self {
+        WalError::Corrupt { offset: d.offset, reason: d.reason }
+    }
 }
 
 fn sync_dir(dir: &Path) -> Result<(), WalError> {
@@ -690,87 +684,9 @@ impl ReplayState {
     }
 }
 
-/// A complete later frame rules out discarding the suffix as a torn append, even
-/// if the damaged length reaches or passes EOF. An embedded frame in a torn
-/// payload can also trigger this conservative refusal (Lean's `Unforged`).
-fn goes_on(rem: &[u8], seq: u64) -> bool {
-    let whole = |b: &[u8]| {
-        let Some(h) = b.get(..FRAME_HEADER_BYTES) else { return false };
-        let (len, n) = (u32::from_le_bytes(h[4..8].try_into().expect("4 bytes")) as usize, u64::from_le_bytes(h[8..16].try_into().expect("8 bytes")));
-        n > seq && b.get(FRAME_HEADER_BYTES..FRAME_HEADER_BYTES + len).is_some_and(|p| frame_checksum(n, p) == h[16..24])
-    };
-    (1..rem.len()).any(|i| rem[i..].starts_with(&FRAME_MAGIC) && whole(&rem[i..]))
-}
-
-/// Whether the header `h` is one of which a part did not arrive: there are zeros at its beginning or in all of its checksum.
-fn holed(h: &[u8]) -> bool {
-    h[0] == 0 || h[16..FRAME_HEADER_BYTES] == [0; 8]
-}
-
 /// The records of a log, and where the last whole one ends.
 fn scan(raw: &[u8]) -> Result<(Vec<WalRecord>, usize), WalError> {
-    let mut records = Vec::new();
-    let mut offset = 0usize;
-    let mut expected_seq = 0u64;
-
-    while offset < raw.len() {
-        let rem = &raw[offset..];
-        if rem.len() < FRAME_HEADER_BYTES {
-            // Torn trailing frame header at EOF: truncate cleanly to `offset`.
-            break;
-        }
-        if rem[..4] != FRAME_MAGIC {
-            if holed(rem) && !goes_on(rem, expected_seq) {
-                break;
-            }
-            return Err(WalError::Corrupt {
-                offset: offset as u64,
-                reason: format!("bad frame magic {:02x?}", &rem[..4]),
-            });
-        }
-        let len = u32::from_le_bytes(rem[4..8].try_into().expect("4 bytes")) as usize;
-        if len > MAX_FRAME_PAYLOAD {
-            return Err(WalError::Corrupt {
-                offset: offset as u64,
-                reason: format!("frame payload length {len} exceeds max {MAX_FRAME_PAYLOAD}"),
-            });
-        }
-        let seq = u64::from_le_bytes(rem[8..16].try_into().expect("8 bytes"));
-        let tag: [u8; 8] = rem[16..24].try_into().expect("8 bytes");
-
-        if rem.len() < FRAME_HEADER_BYTES + len {
-            if goes_on(rem, expected_seq) {
-                return Err(WalError::Corrupt {
-                    offset: offset as u64,
-                    reason: "incomplete frame precedes intact records".into(),
-                });
-            }
-            break;
-        }
-        let payload = &rem[FRAME_HEADER_BYTES..FRAME_HEADER_BYTES + len];
-        if frame_checksum(seq, payload) != tag {
-            // If this is the very last frame in the file, treat a checksum mismatch at tail as a torn write
-            // during crash before `fsync` completed; mid-file corruption is a hard error.
-            if (FRAME_HEADER_BYTES + len == rem.len() || holed(rem)) && !goes_on(rem, expected_seq) {
-                break;
-            }
-            return Err(WalError::Corrupt {
-                offset: offset as u64,
-                reason: format!("frame {seq} checksum mismatch in middle of WAL"),
-            });
-        }
-        if seq != expected_seq {
-            return Err(WalError::Corrupt {
-                offset: offset as u64,
-                reason: format!("out-of-order frame seq {seq}, expected {expected_seq}"),
-            });
-        }
-        let rec = WalRecord::from_bytes(payload).ok_or(WalError::Foreign { seq })?;
-        records.push(rec);
-        offset += FRAME_HEADER_BYTES + len;
-        expected_seq += 1;
-    }
-    Ok((records, offset))
+    FRAMES.scan(raw, |seq, payload| WalRecord::from_bytes(payload).ok_or(WalError::Foreign { seq }))
 }
 
 /// Where a write can fail: what [`Wal::append`] and [`Wal::compact`] have done by then.
@@ -900,17 +816,11 @@ impl Wal {
             return Err(WalError::Unsure);
         }
         let payload = record.to_bytes();
-        if payload.len() > MAX_FRAME_PAYLOAD {
+        if payload.len() > MAX_PAYLOAD {
             return Err(WalError::TooLarge(payload.len()));
         }
         let seq = self.next_seq;
-        let checksum = frame_checksum(seq, &payload);
-        let mut frame = Vec::with_capacity(FRAME_HEADER_BYTES + payload.len());
-        frame.extend_from_slice(&FRAME_MAGIC);
-        frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-        frame.extend_from_slice(&seq.to_le_bytes());
-        frame.extend_from_slice(&checksum);
-        frame.extend_from_slice(&payload);
+        let frame = FRAMES.frame(seq, &payload);
 
         let start_pos = self.file.seek(SeekFrom::End(0)).map_err(|source| WalError::Io { path: self.path.clone(), source })?;
         if let Err(source) = self.file.write_all(&frame).and_then(|()| self.done(Point::Appended)).and_then(|()| self.file.sync_all()) {
@@ -937,16 +847,10 @@ impl Wal {
                 .map_err(|source| WalError::Io { path: tmp_path.clone(), source })?;
             for (idx, rec) in retained.iter().enumerate() {
                 let payload = rec.to_bytes();
-                if payload.len() > MAX_FRAME_PAYLOAD {
+                if payload.len() > MAX_PAYLOAD {
                     return Err(WalError::TooLarge(payload.len()));
                 }
-                let seq = idx as u64;
-                let checksum = frame_checksum(seq, &payload);
-                tmp.write_all(&FRAME_MAGIC).map_err(|source| WalError::Io { path: tmp_path.clone(), source })?;
-                tmp.write_all(&(payload.len() as u32).to_le_bytes()).map_err(|source| WalError::Io { path: tmp_path.clone(), source })?;
-                tmp.write_all(&seq.to_le_bytes()).map_err(|source| WalError::Io { path: tmp_path.clone(), source })?;
-                tmp.write_all(&checksum).map_err(|source| WalError::Io { path: tmp_path.clone(), source })?;
-                tmp.write_all(&payload).map_err(|source| WalError::Io { path: tmp_path.clone(), source })?;
+                tmp.write_all(&FRAMES.frame(idx as u64, &payload)).map_err(|source| WalError::Io { path: tmp_path.clone(), source })?;
             }
             tmp.sync_all().map_err(|source| WalError::Io { path: tmp_path.clone(), source })?;
         }
@@ -1099,6 +1003,7 @@ impl Wal {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::durable::FRAME_HEADER;
 
     fn sample_records() -> Vec<WalRecord> {
         let mut stand = StandSnapshot::default();
@@ -1163,7 +1068,7 @@ mod tests {
         assert!(matches!(Wal::open(dir.path()), Err(WalError::Held(_))));
         // Half of a record more, as a reader may find it.
         let path = wal.path().to_path_buf();
-        OpenOptions::new().append(true).open(&path).unwrap().write_all(&FRAME_MAGIC).unwrap();
+        OpenOptions::new().append(true).open(&path).unwrap().write_all(&FRAMES.magic).unwrap();
         let before = fs::read(&path).unwrap();
         assert_eq!(Wal::read(dir.path()).unwrap(), (all.clone(), 4));
         assert_eq!(fs::read(&path).unwrap(), before);
@@ -1254,7 +1159,7 @@ mod tests {
         }
         drop(wal);
         let mut bytes = fs::read(&path).unwrap();
-        let frame = FRAME_HEADER_BYTES + floor(0).to_bytes().len();
+        let frame = FRAME_HEADER + floor(0).to_bytes().len();
         // Every proper prefix of the last append leaves the first two records.
         for cut in 2 * frame..bytes.len() {
             let (records, end) = scan(&bytes[..cut]).unwrap();
@@ -1262,7 +1167,7 @@ mod tests {
             assert_eq!(records, [floor(0), floor(1)]);
         }
         // The middle frame claims all the remaining bytes, or extends past EOF.
-        for len in [(2 * frame - FRAME_HEADER_BYTES) as u32, 141] {
+        for len in [(2 * frame - FRAME_HEADER) as u32, 141] {
             bytes[frame + 4..frame + 8].copy_from_slice(&len.to_le_bytes());
             fs::write(&path, &bytes).unwrap();
             assert!(matches!(Wal::open(dir.path()), Err(WalError::Corrupt { offset, .. }) if offset == frame as u64));
@@ -1294,14 +1199,14 @@ mod tests {
 
         // 2. Torn partial payload -> truncated cleanly on open, and subsequent append succeeds cleanly.
         let mut torn_payload = clean_bytes.clone();
-        torn_payload.extend_from_slice(&FRAME_MAGIC);
+        torn_payload.extend_from_slice(&FRAMES.magic);
         torn_payload.extend_from_slice(&100u32.to_le_bytes());
         torn_payload.extend_from_slice(&(expected.len() as u64).to_le_bytes());
         torn_payload.extend_from_slice(&[0xAA; 8]);
         torn_payload.extend_from_slice(&[0xFF; 37]); // only 37 of 100 payload bytes written before crash
         fs::write(&wal_path, &torn_payload).unwrap();
         let (mut wal, rec2) = Wal::open(tmp.path()).unwrap();
-        assert_eq!(wal.truncated_torn_bytes(), (FRAME_HEADER_BYTES + 37) as u64);
+        assert_eq!(wal.truncated_torn_bytes(), (FRAME_HEADER + 37) as u64);
         assert_eq!(rec2, expected);
         let extra = WalRecord::SequencerSettled { seq: 1, post_state: [0x44; 50], released_var: 0 };
         assert_eq!(wal.append(&extra).unwrap(), expected.len() as u64);
@@ -1311,7 +1216,7 @@ mod tests {
 
         // 3. Mid-file bit flip -> detected and rejected rather than silently swallowed!
         let mut mid_corrupt = fs::read(&wal_path).unwrap();
-        mid_corrupt[FRAME_HEADER_BYTES + 2] ^= 0x01;
+        mid_corrupt[FRAME_HEADER + 2] ^= 0x01;
         fs::write(&wal_path, &mid_corrupt).unwrap();
         assert!(matches!(Wal::open(tmp.path()), Err(WalError::Corrupt { .. })));
     }
@@ -1370,7 +1275,7 @@ mod tests {
         drop(wal);
         let payload = [&sample_records()[1].to_bytes()[..], &[7; 32]].concat();
         let mut b = fs::read(&path).unwrap();
-        b.extend([&FRAME_MAGIC[..], &(payload.len() as u32).to_le_bytes(), &1u64.to_le_bytes(), &frame_checksum(1, &payload), &payload].concat());
+        b.extend([&FRAMES.magic[..], &(payload.len() as u32).to_le_bytes(), &1u64.to_le_bytes(), &FRAMES.sum(1, &payload), &payload].concat());
         fs::write(&path, &b).unwrap();
         assert!(matches!(Wal::open(dir.path()), Err(WalError::Foreign { seq: 1 })));
         assert_eq!(fs::read(&path).unwrap(), b);
@@ -1403,7 +1308,7 @@ mod tests {
             }
         }
         // Any blocks of a disk may be missing, wherever they begin, if none is shorter than a header (Lean `Left.of_blocks`).
-        for size in [FRAME_HEADER_BYTES, 32, 64] {
+        for size in [FRAME_HEADER, 32, 64] {
             for from in 0..size {
                 for there_too in 0u8..16 {
                     let mut b = whole.clone();
@@ -1415,7 +1320,7 @@ mod tests {
         }
         assert_eq!(opens(&[&whole[..], &[0; 4_096]].concat()).unwrap(), all);
         // Zeros in the middle are damage: what was said after them is there.
-        for lost in [0..4, 0..FRAME_HEADER_BYTES, 16..FRAME_HEADER_BYTES, 0..before] {
+        for lost in [0..4, 0..FRAME_HEADER, 16..FRAME_HEADER, 0..before] {
             let mut b = whole.clone();
             b[lost.clone()].fill(0);
             assert!(matches!(opens(&b), Err(WalError::Corrupt { .. })), "{lost:?}");
@@ -1487,10 +1392,10 @@ mod tests {
                 }
             }
             // Any blocks of the frame are missing.
-            for from in 0..FRAME_HEADER_BYTES {
+            for from in 0..FRAME_HEADER {
                 for there in 0u8..16 {
                     let mut b = whole.clone();
-                    b[start..].iter_mut().enumerate().filter(|(i, _)| (there >> ((from + i) / FRAME_HEADER_BYTES % 4)) & 1 == 0).for_each(|(_, x)| *x = 0);
+                    b[start..].iter_mut().enumerate().filter(|(i, _)| (there >> ((from + i) / FRAME_HEADER % 4)) & 1 == 0).for_each(|(_, x)| *x = 0);
                     left.push(b);
                 }
             }

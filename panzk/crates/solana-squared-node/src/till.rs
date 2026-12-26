@@ -8,6 +8,10 @@
 //! proves ([`crate::prover_market::pool`]), and is shared out to the last lamport among those who made its proofs, whoever they are and however many. Who made what is on the disk until then: neither a restart nor a settlement
 //! that lands while this process is away loses it.
 //!
+//! It is there as a log of what happened to the proofs, one frame for each thing ([`crate::durable::Log`]). A proof that is taken costs the disk its own frame of some
+//! seventy bytes, however many proofs wait, and it is durable before its prover is answered. When more than half of the log, and [`SPARE`] frames besides, is about
+//! proofs that are settled, the log is written anew with those that wait.
+//!
 //! What is owed is paid from [`LEAST`] on, which opens an address that has nothing yet. A payment is a transaction that is written down
 //! before it is sent, and that same transaction is sent again until a block has it or none can: so whatever stops this process, nobody is paid twice, and nobody's pay is forgotten.
 
@@ -21,7 +25,7 @@ use solana_transaction::versioned::VersionedTransaction;
 
 use panzk_zkvm::solana_squared::evidence::Address;
 
-use crate::durable::Records;
+use crate::durable::{Frames, Log, Records};
 use crate::l1::{Fate, L1Rpc, Unlanded, VaultClient, decode_transaction, encode_transaction, landed_before};
 use crate::prove::Asker;
 use crate::prover_market::{Attribution, Event};
@@ -34,8 +38,15 @@ const AT_ONCE: usize = 16;
 const EVERY: Duration = Duration::from_secs(30);
 /// The record of a payment that is on its way.
 const SENT: &str = "sent";
-/// The record of who made the proofs of batches that are not settled, and of what the last settlement made of the accounts.
+/// The log of who made the proofs of batches that are not settled, and of what each settlement made of the accounts. The record of this name says that there is such a
+/// log ([`LOGGED`]), or, on a disk from before there was one, is all of that at once.
 const MADE: &str = "made";
+/// The record [`MADE`] of a node that keeps the log. A program from before reads it as no snapshot and does not start, where going on without the log would forget who
+/// made the proofs that wait and which batches are settled.
+const LOGGED: &[u8] = &[0, 0, 0, 0, 6];
+const FRAMES: Frames = Frames { magic: *b"SSQM", domain: b"solana-squared.provers.made/v1" };
+/// The frames that the log may have beyond twice the proofs that wait, before it is written anew.
+const SPARE: u64 = 1024;
 
 /// What a prover has earned since the beginning, and how much of that it was paid.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -82,6 +93,7 @@ pub struct Till {
 /// hold this lock, so a slow submission cannot delay the next proof.
 struct Journal {
     records: Records,
+    log: Log,
     of: BTreeMap<Address, Account>,
     made: Attribution,
     failed: bool,
@@ -114,14 +126,26 @@ fn write_accounts(b: &mut Vec<u8>, accounts: &[(Address, u64)]) {
     }
 }
 
-/// [`MADE`], with what each has earned since the beginning whom the last settlement paid.
-fn made_bytes(made: &Attribution, earned: &[(Address, u64)]) -> Vec<u8> {
-    let mut b = Vec::with_capacity(4 + 40 * earned.len() + made.encoded_len());
-    write_accounts(&mut b, earned);
-    made.write_bytes(&mut b);
+/// A frame of the log: an event, and after a settlement what each has earned since the beginning whom it paid.
+fn frame(e: &Event<Option<Address>>, earned: &[(Address, u64)]) -> Vec<u8> {
+    let mut b = Vec::with_capacity(48 + 40 * earned.len());
+    e.write_bytes(&mut b);
+    if matches!(e, Event::Settled { .. }) {
+        write_accounts(&mut b, earned);
+    }
     b
 }
 
+fn read_frame(mut b: &[u8]) -> Option<(Event<Option<Address>>, Vec<(Address, u64)>)> {
+    let e = Event::take(&mut b)?;
+    if !matches!(e, Event::Settled { .. }) {
+        return b.is_empty().then_some((e, vec![]));
+    }
+    let (n, earned) = b.split_first_chunk::<4>()?;
+    (earned.len() as u64 == 40 * u64::from(u32::from_le_bytes(*n))).then(|| (e, accounts(earned)))
+}
+
+/// The record [`MADE`] from before there was a log: what each has earned since the beginning whom the last settlement paid, and all the proofs that wait.
 fn read_made(b: &[u8]) -> Option<(Attribution, Vec<(Address, u64)>)> {
     let (n, b) = b.split_first_chunk::<4>()?;
     let (earned, made) = b.split_at_checked(40 * u32::from_le_bytes(*n) as usize)?;
@@ -132,6 +156,8 @@ fn accounts(b: &[u8]) -> Vec<(Address, u64)> {
     b.as_chunks::<40>().0.iter().map(|x| (x[..32].try_into().expect("32 bytes"), u64::from_le_bytes(x[32..].try_into().expect("8 bytes")))).collect()
 }
 
+const UNREAD: &str = "what provers made, on this node's disk, does not read";
+
 fn disk(e: std::io::Error) -> String {
     format!("what provers have earned: {e}")
 }
@@ -140,7 +166,7 @@ impl Till {
     /// With what is on the disk in `dir`.
     pub fn open(dir: &Path) -> Result<Self, String> {
         let records = Records::open(dir).map_err(disk)?;
-        let (mut of, mut sent, mut made) = (BTreeMap::new(), None, None);
+        let (mut of, mut sent, mut made) = (BTreeMap::new(), None, None::<Vec<u8>>);
         for name in records.names().map_err(disk)? {
             let b = records.get(&name).map_err(disk)?.ok_or("a record that is gone")?;
             if name == SENT {
@@ -148,7 +174,7 @@ impl Till {
                 continue;
             }
             if name == MADE {
-                made = Some(read_made(&b).ok_or("what provers made, on this node's disk, does not read")?);
+                made = Some(b);
                 continue;
             }
             let read = || {
@@ -158,10 +184,30 @@ impl Till {
             let (who, a) = read().ok_or_else(|| format!("{name}: not what a prover has earned"))?;
             of.insert(who, a);
         }
-        let (made, earned) = made.unwrap_or_default();
-        let mut journal = Journal { records, of, made, failed: false };
-        // A stop may have come between that record and the accounts.
-        journal.credit(&earned)?;
+        let (log, frames) = records.log(MADE, &FRAMES).map_err(disk)?;
+        let mut journal = Journal { records, log, of, made: Attribution::default(), failed: false };
+        match made.as_deref() {
+            Some(before) if before != LOGGED => {
+                // This disk is from before there was a log. A stop may have come between that record and the accounts; one in here leaves the record, and this is done again.
+                let (made, earned) = read_made(before).ok_or(UNREAD)?;
+                journal.credit(&earned)?;
+                journal.made = made;
+                journal.anew()?;
+                journal.records.put(MADE, LOGGED).map_err(disk)?;
+            }
+            logged => {
+                for f in &frames {
+                    let (e, earned) = read_frame(f).ok_or(UNREAD)?;
+                    // Whatever was written was news when it was.
+                    journal.made.apply(e).ok_or(UNREAD)?;
+                    // A stop may have come between that frame and the accounts.
+                    journal.credit(&earned)?;
+                }
+                if logged.is_none() {
+                    journal.records.put(MADE, LOGGED).map_err(disk)?;
+                }
+            }
+        }
         Ok(Till { journal: Arc::new(Mutex::new(journal)), sent, looked: None })
     }
 
@@ -198,8 +244,8 @@ impl Journal {
             return Err("prover journal must be reopened after a failed write".into());
         }
         let Some(due) = self.made.apply(e) else { return Ok(()) };
-        // A failed publication can leave either snapshot on disk. Never
-        // acknowledge a retry from memory until recovery has resolved it.
+        // A write that fails can leave its frame on the disk or not. Never
+        // acknowledge a retry from memory until the log has been read again.
         self.failed = true;
         let mut earned = Vec::with_capacity(due.len());
         for (who, work) in due {
@@ -207,12 +253,20 @@ impl Journal {
                 .ok_or("prover earnings exceed the account limit")?;
             earned.push((who, amount));
         }
-        // Records::put writes the entire file, syncs it, renames it and syncs
-        // the directory. MADE includes the cumulative credits for recovery.
-        self.records.put(MADE, &made_bytes(&self.made, &earned)).map_err(disk)?;
+        // One frame at the end of the log, durable when this returns. That of a
+        // settlement has the cumulative credits, for whoever reads it after a stop.
+        self.log.append(&frame(&e, &earned)).map_err(disk)?;
         self.credit(&earned)?;
+        if self.log.frames() > SPARE + 2 * self.made.len() as u64 {
+            self.anew()?;
+        }
         self.failed = false;
         Ok(())
+    }
+
+    /// Write the log anew with the proofs that wait. The accounts have what the frames that go said was earned.
+    fn anew(&mut self) -> Result<(), String> {
+        self.log.rewrite(self.made.changes().map(|e| frame(&e, &[]))).map_err(disk)
     }
 }
 
@@ -344,36 +398,252 @@ mod tests {
         let (writer, _wake) = t.recorder(17);
         let task = Task::Alone(0);
         writer.record(Event::Proved { task, by: who.id }, Some(who)).unwrap();
-        // No worker is running. Read the published file through the framing
-        // check, independently of the in-memory attribution.
-        let bytes = t.journal.lock().unwrap().records.get(MADE).unwrap().unwrap();
-        let (mut made, earned) = read_made(&bytes).unwrap();
-        assert!(earned.is_empty());
-        assert_eq!(made.settled(1), [(who.key, 1)]);
+        // No worker is running. Read the file through the framing check,
+        // independently of the in-memory attribution.
+        assert_eq!(on_disk(dir.path()), [(Event::Proved { task, by: Some(who.key) }, vec![])]);
         writer.record(Event::Settled { next: 1 }, None).unwrap();
+        assert_eq!(on_disk(dir.path())[1], (Event::Settled { next: 1 }, vec![(who.key, 17)]));
         drop((writer, t));
         assert_eq!(Till::open(dir.path()).unwrap().owes(&who.key), 17);
     }
 
+    fn log_of(dir: &Path) -> std::path::PathBuf {
+        dir.join("made.log")
+    }
+
+    /// What the log in `dir` says, by its bytes alone. All of them are frames.
+    fn on_disk(dir: &Path) -> Vec<(Event<Option<Address>>, Vec<(Address, u64)>)> {
+        let bytes = std::fs::read(log_of(dir)).unwrap();
+        let (frames, end) = FRAMES.scan(&bytes, |_, p| Ok::<_, std::io::Error>(read_frame(p).unwrap())).unwrap();
+        assert_eq!(end, bytes.len());
+        frames
+    }
+
+    fn made(t: &Till) -> Attribution {
+        t.journal.lock().unwrap().made.clone()
+    }
+
+    /// The record [`MADE`] that a node wrote which kept no log.
+    fn snapshot(made: &Attribution, earned: &[(Address, u64)]) -> Vec<u8> {
+        let mut b = vec![];
+        write_accounts(&mut b, earned);
+        b.extend(made.to_bytes());
+        b
+    }
+
+    /// A thousand proofs that wait cost the disk a thousand frames, where a snapshot at each had cost it half a million entries. Whoever brings one of them again
+    /// costs it nothing and gets nothing.
+    #[test]
+    fn a_proof_costs_the_disk_one_frame_however_many_wait() {
+        const PROOFS: u64 = 1024;
+        let dir = tempfile::tempdir().unwrap();
+        let mut t = Till::open(dir.path()).unwrap();
+        let (first, late) = ([0xA7; 32], [0xB7; 32]);
+        for n in 0..PROOFS {
+            t.hears(Event::Proved { by: Some(first), task: Task::Alone(n) }, 3).unwrap();
+            assert_eq!(t.journal.lock().unwrap().log.written(), 67 * (n + 1), "each is 67 bytes: a frame's 24, and 43 of the proof");
+        }
+        for n in 0..PROOFS {
+            t.hears(Event::Proved { by: Some(late), task: Task::Alone(n) }, 3).unwrap();
+        }
+        let written = t.journal.lock().unwrap().log.written();
+        assert_eq!((written, std::fs::metadata(log_of(dir.path())).unwrap().len()), (67 * PROOFS, 67 * PROOFS));
+        // What the snapshots of that many insertions came to: 9 bytes and 59 for each proof that waits, at every one.
+        let snapshots: u64 = (1..=PROOFS).map(|m| 9 + 59 * m).sum();
+        assert!(written < 120_000 && snapshots > 30_000_000 && snapshots / written > 450, "{written} and not {snapshots}");
+        let all = made(&t);
+        drop(t);
+        let mut t = Till::open(dir.path()).unwrap();
+        assert_eq!((made(&t), all.len() as u64), (all, PROOFS));
+        t.hears(Event::Settled { next: PROOFS }, 3).unwrap();
+        assert_eq!((t.owes(&first), t.owes(&late)), (3 * PROOFS, 0));
+        // They are settled, and the log says so in one frame.
+        assert_eq!(on_disk(dir.path()), [(Event::Settled { next: PROOFS }, vec![])]);
+        drop(t);
+        assert_eq!(Till::open(dir.path()).unwrap().owes(&first), 3 * PROOFS);
+    }
+
+    /// Whatever a stop left of the last frame, with or without zeros where the rest was to be, the proofs before it are their first makers' and that one is whoever's brings
+    /// it then. Damage before the end is not cut off.
+    #[test]
+    fn a_torn_frame_is_cut_off_and_the_proofs_before_it_keep_their_makers() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ann, ben, cat) = ([0xA7; 32], [0xB7; 32], [0xC7; 32]);
+        let proved = |by, n| Event::Proved { by: Some(by), task: Task::Alone(n) };
+        let mut t = Till::open(dir.path()).unwrap();
+        t.hears(proved(ann, 0), 1).unwrap();
+        let before = made(&t);
+        let whole = std::fs::metadata(log_of(dir.path())).unwrap().len() as usize;
+        t.hears(proved(ben, 1), 1).unwrap();
+        t.hears(proved(ben, 0), 1).unwrap();
+        drop(t);
+        let full = std::fs::read(log_of(dir.path())).unwrap();
+        assert_eq!(full.len(), 2 * whole, "the second proof of batch 0 is not written");
+        for cut in whole..full.len() {
+            for zeros in [false, true] {
+                let mut left = full[..cut].to_vec();
+                left.resize(if zeros { full.len() } else { cut }, 0);
+                std::fs::write(log_of(dir.path()), &left).unwrap();
+                let t = Till::open(dir.path()).unwrap();
+                assert_eq!(made(&t), before, "cut at {cut}, zeros after it: {zeros}");
+                assert_eq!(std::fs::read(log_of(dir.path())).unwrap(), full[..whole]);
+            }
+        }
+        let mut t = Till::open(dir.path()).unwrap();
+        t.hears(proved(cat, 1), 1).unwrap();
+        t.hears(proved(ben, 0), 1).unwrap();
+        t.hears(Event::Settled { next: 2 }, 5).unwrap();
+        assert_eq!([ann, ben, cat].map(|k| t.owes(&k)), [5, 0, 5]);
+        drop(t);
+        // A frame that arrived whole and is not what was written, with others after it.
+        let full = std::fs::read(log_of(dir.path())).unwrap();
+        for at in [0, 5, 9, 17, 30, whole - 1, whole + 3] {
+            let mut damaged = full.clone();
+            damaged[at] ^= 1;
+            std::fs::write(log_of(dir.path()), &damaged).unwrap();
+            assert!(Till::open(dir.path()).is_err(), "damage at {at}");
+            assert_eq!(std::fs::read(log_of(dir.path())).unwrap(), damaged);
+        }
+        std::fs::write(log_of(dir.path()), &full).unwrap();
+        assert_eq!([ann, ben, cat].map(|k| Till::open(dir.path()).unwrap().owes(&k)), [5, 0, 5]);
+    }
+
     #[test]
     fn an_interrupted_write_never_acknowledges_a_retry_from_memory() {
-        for step in crate::durable::Step::ALL {
+        let who = Asker { id: crate::prove::OUTSIDE, key: [8; 32], body: [0; 32] };
+        let event = |n| Event::Proved { task: Task::Alone(n), by: who.id };
+        // The frame of a proof is in the file and the machine stops before it is durable: then it arrived, or a part of it, or nothing.
+        for left in [67, 66, 24, 1, 0] {
             let dir = tempfile::tempdir().unwrap();
             let t = Till::open(dir.path()).unwrap();
             let (writer, _wake) = t.recorder(1);
-            let who = Asker { id: crate::prove::OUTSIDE, key: [8; 32], body: [0; 32] };
-            let event = |n| Event::Proved { task: Task::Alone(n), by: who.id };
             writer.record(event(0), Some(who)).unwrap();
-            t.journal.lock().unwrap().records.stop_after(step);
-            assert!(writer.record(event(1), Some(who)).is_err(), "{step:?}");
-            assert!(writer.record(event(1), Some(who)).is_err(), "{step:?}");
+            t.journal.lock().unwrap().log.stop_after(crate::durable::LogStep::Appended);
+            assert!(writer.record(event(1), Some(who)).is_err());
+            assert!(writer.record(event(1), Some(who)).is_err());
+            assert!(writer.record(Event::Settled { next: 2 }, None).is_err());
             drop((writer, t));
+            std::fs::OpenOptions::new().write(true).open(log_of(dir.path())).unwrap().set_len(67 + left).unwrap();
             let t = Till::open(dir.path()).unwrap();
+            assert_eq!(made(&t).len(), 1 + usize::from(left == 67));
             let (writer, _wake) = t.recorder(1);
             writer.record(event(1), Some(who)).unwrap();
             writer.record(Event::Settled { next: 2 }, None).unwrap();
             assert_eq!(t.owes(&who.key), 2);
         }
+        // The settlement is in the log, and the machine stops while it writes what one of its provers has earned.
+        for step in crate::durable::Step::ALL {
+            let dir = tempfile::tempdir().unwrap();
+            let t = Till::open(dir.path()).unwrap();
+            let (writer, _wake) = t.recorder(1);
+            writer.record(event(0), Some(who)).unwrap();
+            t.journal.lock().unwrap().records.stop_after(step);
+            assert!(writer.record(Event::Settled { next: 1 }, None).is_err(), "{step:?}");
+            assert!(writer.record(Event::Settled { next: 1 }, None).is_err(), "{step:?}");
+            assert!(writer.record(event(1), Some(who)).is_err(), "{step:?}");
+            drop((writer, t));
+            let t = Till::open(dir.path()).unwrap();
+            assert_eq!(t.owes(&who.key), 1, "{step:?}");
+            let (writer, _wake) = t.recorder(1);
+            writer.record(Event::Settled { next: 1 }, None).unwrap();
+            writer.record(event(0), Some(who)).unwrap();
+            writer.record(event(1), Some(who)).unwrap();
+            writer.record(Event::Settled { next: 2 }, None).unwrap();
+            assert_eq!(t.owes(&who.key), 2, "{step:?}");
+        }
+    }
+
+    /// A log that is mostly about settled proofs is written anew with those that wait, and wherever that stops the node goes on from the old log or the new one.
+    #[test]
+    fn a_log_of_settled_proofs_is_written_anew_wherever_the_machine_stops() {
+        use crate::durable::LogStep;
+        let (who, far) = ([0xA7; 32], Task::Alone(1 << 40));
+        for stop in [None, Some(LogStep::Beside), Some(LogStep::Renamed)] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut t = Till::open(dir.path()).unwrap();
+            let frames = |t: &Till| t.journal.lock().unwrap().log.frames();
+            t.hears(Event::Proved { by: Some(who), task: far }, 7).unwrap();
+            // The network's own provers settle one batch after another, and each proof that is settled is still in the log.
+            let mut n = 0;
+            loop {
+                t.hears(Event::Proved { by: None, task: Task::Alone(n) }, 7).unwrap();
+                if frames(&t) == SPARE + 2 {
+                    break;
+                }
+                t.hears(Event::Settled { next: n + 1 }, 7).unwrap();
+                n += 1;
+            }
+            assert_eq!(std::fs::metadata(log_of(dir.path())).unwrap().len(), t.journal.lock().unwrap().log.written());
+            // With the next settlement the proofs that wait, one, are less than half of what is not [`SPARE`].
+            let settled = Event::Settled { next: n + 1 };
+            let kept = [(settled, vec![]), (Event::Proved { by: Some(who), task: far }, vec![])];
+            match stop {
+                None => {
+                    t.hears(settled, 7).unwrap();
+                    assert_eq!((frames(&t), on_disk(dir.path())), (2, kept.to_vec()));
+                }
+                Some(step) => {
+                    t.journal.lock().unwrap().log.stop_after(step);
+                    assert!(t.hears(settled, 7).is_err() && t.hears(settled, 7).is_err(), "{step:?}");
+                    assert_eq!(on_disk(dir.path()).len() as u64, if step == LogStep::Beside { SPARE + 3 } else { 2 });
+                }
+            }
+            let all = made(&t);
+            drop(t);
+            let mut t = Till::open(dir.path()).unwrap();
+            assert_eq!(made(&t), all, "{stop:?}");
+            assert!(!dir.path().join("made.log.new").exists(), "{stop:?}");
+            t.hears(settled, 7).unwrap();
+            t.hears(Event::Settled { next: (1 << 40) + 1 }, 7).unwrap();
+            assert_eq!(t.owes(&who), 7, "{stop:?}");
+            assert!(frames(&t) <= 3 && on_disk(dir.path()).last().map(|f| f.0) == Some(Event::Settled { next: (1 << 40) + 1 }), "{stop:?}");
+            drop(t);
+            assert_eq!(Till::open(dir.path()).unwrap().owes(&who), 7, "{stop:?}");
+        }
+    }
+
+    /// A disk from before there was a log is read, in both forms that the record had, and from then on the log is what the node goes by. A program from before does
+    /// not take the new record for one of its own.
+    #[test]
+    fn a_disk_from_before_the_log_is_read_once() {
+        let (ann, ben) = ([0xA7; 32], [0xB7; 32]);
+        let mut was = Attribution::default();
+        was.proved(Task::Alone(4), Some(ann));
+        assert_eq!(was.settled(4), []);
+        (4..=7).map(Task::Child).chain(prover_market::folds(4, 7)).chain([Task::Root { first: 4, last: 7 }]).for_each(|t| was.proved(t, Some(ben)));
+        was.proved(Task::Committee(9), None);
+        was.selected(Task::Root { first: 4, last: 7 });
+        let old = snapshot(&was, &[(ann, 50)]);
+        // The older form: an entry of 66 bytes for each proof, with the number of its arrival, and no frontier.
+        let mut oldest = vec![0; 4 + 66];
+        oldest[4] = 1;
+        oldest[4 + 25..4 + 33].copy_from_slice(&u64::MAX.to_le_bytes());
+        oldest[4 + 33] = 1;
+        oldest[4 + 34..].fill(0xA7);
+        let mut first = Attribution::default();
+        first.proved(Task::Alone(0), Some(ann));
+        for (record, want, credit) in [(old, was, 50), (oldest, first, 0)] {
+            let dir = tempfile::tempdir().unwrap();
+            let put = |b: &[u8]| Records::open(dir.path()).unwrap().put(MADE, b).unwrap();
+            put(&record);
+            let t = Till::open(dir.path()).unwrap();
+            assert_eq!((made(&t), t.owes(&ann)), (want.clone(), credit), "a stop came between the record and the account");
+            assert_eq!(t.journal.lock().unwrap().records.get(MADE).unwrap().unwrap(), LOGGED);
+            assert_eq!(on_disk(dir.path()).len(), want.changes().count());
+            drop(t);
+            // It stopped before the record said that there is a log.
+            put(&record);
+            let mut t = Till::open(dir.path()).unwrap();
+            assert_eq!((made(&t), t.owes(&ann)), (want.clone(), credit));
+            let next = want.changes().filter_map(|e| if let Event::Proved { task, .. } = e { Some(task.last() + 1) } else { None }).min().unwrap();
+            t.hears(Event::Proved { by: Some(ben), task: Task::Alone(next - 1) }, 2).unwrap();
+            t.hears(Event::Settled { next: 8 }, 2).unwrap();
+            drop(t);
+            let t = Till::open(dir.path()).unwrap();
+            let pool = 2 * prover_market::pool(4);
+            assert_eq!([ann, ben].map(|k| t.owes(&k)), if credit > 0 { [credit, pool] } else { [2, 0] });
+        }
+        assert!(read_made(LOGGED).is_none() && Attribution::from_bytes(&LOGGED[4..]).is_none());
     }
 
     #[test]

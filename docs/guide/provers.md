@@ -99,7 +99,7 @@ Both are signed by the prover's key for one vault, method, target, body and time
 
 The operator pays outside provers in SOL at the address of the key that signed the submission. In `sequencer.toml`, `prover_lamports` sets the price for a batch proved alone. `keygen` sets it to 10,000 lamports. A committee proof earns twice that price. The table above gives the rates for children, folds and roots.
 
-**The first good proof of a job keeps its share.** When payments are enabled, the sequencer records the prover on disk before it replies `accepted`. If the sequencer restarts and another prover reconstructs the same proof, the first prover keeps the credit.
+**The first good proof of a job keeps its share.** When payments are enabled, the sequencer records the prover on disk before it replies `accepted`. If the sequencer restarts and another prover reconstructs the same proof, the first prover keeps the credit. The record is one entry of about seventy bytes at the end of a log in the sequencer's `provers` directory, whatever the number of proofs that wait for a settlement; the log is written anew once most of it is about settled batches. A release from before this log does not start on that directory.
 
 The sequencer credits the work when Solana settles the batches. A batch earns either the standalone rate or its share of the root tree. For example, a two-batch root pays for two children, one fold and one root, even if a standalone proof arrived later. Committee proofs count separately. The operator keeps the share of its own provers.
 

@@ -110,6 +110,104 @@ impl<W> Event<W> {
     }
 }
 
+fn take_u64(b: &mut &[u8]) -> Option<u64> {
+    let (n, rest) = b.split_first_chunk::<8>()?;
+    *b = rest;
+    Some(u64::from_le_bytes(*n))
+}
+
+fn write_task(b: &mut Vec<u8>, t: Task) {
+    let mut put = |kind: u8, numbers: &[u64]| {
+        b.push(kind);
+        numbers.iter().for_each(|n| b.extend(n.to_le_bytes()));
+    };
+    match t {
+        Task::Committee(n) => put(0, &[n]),
+        Task::Alone(n) => put(1, &[n]),
+        Task::Child(n) => put(2, &[n]),
+        Task::Fold { first, mid, last } => put(3, &[first, mid, last]),
+        Task::Root { first, last } => put(4, &[first, last]),
+    }
+}
+
+fn take_task(b: &mut &[u8]) -> Option<Task> {
+    let (kind, rest) = b.split_first()?;
+    *b = rest;
+    Some(match kind {
+        0 => Task::Committee(take_u64(b)?),
+        1 => Task::Alone(take_u64(b)?),
+        2 => Task::Child(take_u64(b)?),
+        3 => {
+            let (first, mid, last) = (take_u64(b)?, take_u64(b)?, take_u64(b)?);
+            if !(first < mid && mid <= last) {
+                return None;
+            }
+            Task::Fold { first, mid, last }
+        }
+        4 => {
+            let (first, last) = (take_u64(b)?, take_u64(b)?);
+            if first > last {
+                return None;
+            }
+            Task::Root { first, last }
+        }
+        _ => return None,
+    })
+}
+
+/// One event as a journal keeps it: a byte for which, then what it names. A proof of one batch by an outside prover is 43 bytes.
+impl Event<Option<Address>> {
+    pub(crate) fn write_bytes(&self, b: &mut Vec<u8>) {
+        match *self {
+            Event::Proved { by, task } => {
+                b.push(0);
+                write_task(b, task);
+                b.push(u8::from(by.is_some()));
+                b.extend(by.iter().flatten());
+            }
+            Event::Selected { task } => {
+                b.push(1);
+                write_task(b, task);
+            }
+            Event::GivenUp { first, last } => {
+                b.push(2);
+                [first, last].iter().for_each(|n| b.extend(n.to_le_bytes()));
+            }
+            Event::Settled { next } => {
+                b.push(3);
+                b.extend(next.to_le_bytes());
+            }
+        }
+    }
+
+    /// The event at the beginning of `b`, which is left at what follows it.
+    pub(crate) fn take(b: &mut &[u8]) -> Option<Self> {
+        let (which, rest) = b.split_first()?;
+        *b = rest;
+        Some(match which {
+            0 => {
+                let task = take_task(b)?;
+                let (some, rest) = b.split_first()?;
+                *b = rest;
+                let by = match some {
+                    0 => None,
+                    1 => {
+                        let (who, rest) = b.split_first_chunk::<32>()?;
+                        *b = rest;
+                        Some(*who)
+                    }
+                    _ => return None,
+                };
+                Event::Proved { by, task }
+            }
+            1 => Event::Selected { task: take_task(b)? },
+            2 => Event::GivenUp { first: take_u64(b)?, last: take_u64(b)? },
+            3 => Event::Settled { next: take_u64(b)? },
+            _ => return None,
+        })
+    }
+}
+
 /// Who made the proofs of the batches that L1 has not settled. `None` is a prover of the network's own, whose share the operator keeps.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Attribution {
@@ -118,8 +216,9 @@ pub struct Attribution {
     selected: Option<Task>,
 }
 
-// Old snapshots start with a task kind (0..=4) and carry an arrival ordinal.
-// New ones start with this tag and the frontier, and record the chosen proof.
+// What a node kept before it kept a journal of events ([`Attribution::changes`]) was the whole of this at once, and such a
+// snapshot is still read. The oldest start with a task kind (0..=4) and carry an arrival ordinal. Later ones start with
+// this tag and the frontier, and record the chosen proof.
 const FRONTIER: u8 = 5;
 const ENTRY: usize = 1 + 3 * 8 + 1 + 1 + 32;
 const LEGACY_ENTRY: usize = ENTRY + 7;
@@ -222,17 +321,22 @@ impl Attribution {
         Some(vec![])
     }
 
-    pub(crate) fn encoded_len(&self) -> usize {
-        9 + self.of.len() * ENTRY
+    /// The proofs it knows the makers of.
+    pub(crate) fn len(&self) -> usize {
+        self.of.len()
     }
 
-    pub fn to_bytes(&self) -> Vec<u8> {
-        let mut b = Vec::with_capacity(self.encoded_len());
-        self.write_bytes(&mut b);
-        b
+    /// The events by which one that has heard nothing becomes this one: as many as it has proofs, and two more at most.
+    pub(crate) fn changes(&self) -> impl Iterator<Item = Event<Option<Address>>> + '_ {
+        let settled = (self.next > 0).then_some(Event::Settled { next: self.next });
+        let proved = self.of.iter().map(|(&task, &by)| Event::Proved { by, task });
+        settled.into_iter().chain(proved).chain(self.selected.map(|task| Event::Selected { task }))
     }
 
-    pub(crate) fn write_bytes(&self, b: &mut Vec<u8>) {
+    /// The snapshot that a node wrote which kept no journal.
+    #[cfg(test)]
+    pub(crate) fn to_bytes(&self) -> Vec<u8> {
+        let mut b = Vec::with_capacity(9 + self.of.len() * ENTRY);
         b.push(FRONTIER);
         b.extend(self.next.to_le_bytes());
         for (&t, by) in &self.of {
@@ -251,8 +355,10 @@ impl Attribution {
             b.push(u8::from(by.is_some()));
             b.extend(by.unwrap_or_default());
         }
+        b
     }
 
+    /// From such a snapshot.
     pub fn from_bytes(b: &[u8]) -> Option<Self> {
         let mut made = Self::default();
         let (size, entries) = if let Some(rest) = b.strip_prefix(&[FRONTIER]) {
@@ -453,6 +559,44 @@ mod tests {
         a.proved(Task::Alone(1), who(3));
         assert_eq!(a.settled(2), [(who(3).unwrap(), 1)]);
         assert!(a.of.is_empty());
+    }
+
+    /// What a journal has of an attribution, read again.
+    fn journaled(a: &Attribution) -> Attribution {
+        let mut read = Attribution::default();
+        for e in a.changes() {
+            let mut b = vec![];
+            e.write_bytes(&mut b);
+            let mut left = &b[..];
+            assert_eq!((Event::take(&mut left), left), (Some(e), &[][..]));
+            assert!((0..b.len()).all(|cut| Event::take(&mut &b[..cut]).is_none()), "a part of {e:?} reads as an event");
+            assert!(read.apply(e).is_some(), "{e:?} says nothing new");
+        }
+        read
+    }
+
+    /// Whatever it has heard, the events it gives say all of it, each is new to whoever hears them in that order, and they are no more than its proofs and two.
+    #[test]
+    fn its_events_say_what_it_is() {
+        let mut a = Attribution::default();
+        assert_eq!((a.changes().count(), journaled(&a)), (0, a.clone()));
+        prove(&mut a, 0, 5, who);
+        a.proved(Task::Alone(0), None);
+        a.proved(Task::Committee(3), who(9));
+        assert_eq!((a.changes().count(), journaled(&a)), (a.len(), a.clone()));
+        a.selected(Task::Root { first: 0, last: 5 });
+        assert_eq!((a.changes().count(), journaled(&a)), (a.len() + 1, a.clone()));
+        prove(&mut a, 6, 9, who);
+        a.proved(Task::Alone(6), who(7));
+        assert_eq!(a.settled(6).iter().map(|p| p.1).sum::<u64>(), pool(6) + worth(&Task::Committee(3)));
+        a.selected(Task::Alone(6));
+        assert_eq!((a.changes().count(), journaled(&a)), (a.len() + 2, a.clone()));
+        // A fold that is not one, a root that ends before it begins, and kinds that there are not.
+        let numbers = |kind: u8, ns: &[u64]| [&[0, kind][..], &ns.iter().flat_map(|n| n.to_le_bytes()).collect::<Vec<_>>(), &[0]].concat();
+        for b in [numbers(3, &[4, 4, 5]), numbers(3, &[4, 6, 5]), numbers(4, &[5, 4]), numbers(5, &[1]), vec![4, 0, 0, 0, 0, 0, 0, 0, 0]] {
+            assert_eq!(Event::take(&mut &b[..]), None, "{b:?}");
+        }
+        assert!(Event::take(&mut &numbers(3, &[4, 5, 5])[..]).is_some() && Event::take(&mut &numbers(4, &[5, 5])[..]).is_some());
     }
 
     #[test]
