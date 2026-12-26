@@ -1679,11 +1679,19 @@ impl Sequencer {
     /// Have the log keep the orders of a flow curve among `waiting` with what pays them, which no batch says: whoever starts again pays them by the log.
     fn keep_caps(&mut self, wal: &mut Wal, waiting: &[Waiting]) -> Result<(), String> {
         for a in waiting.iter().map(|w| &w.action).filter(|a| matches!(a, MempoolAction::FlowCurveOrder { keeper_cap_hex: Some(_), .. })) {
-            let of = intent_of(a).ok_or("not an order")?;
-            if !self.summed.contains(&of) && !self.taken.contains_key(&of) {
-                wal.append(&WalRecord::FlowOrderTaken { order: serde_json::to_vec(a).map_err(why)? }).map_err(|e| e.to_string())?;
-                self.taken.insert(of, a.clone());
+            if !self.summed.contains(&intent_of(a).ok_or("not an order")?) {
+                self.keep_order(wal, a)?;
             }
+        }
+        Ok(())
+    }
+
+    /// Have the log keep the order `a` with what pays it.
+    fn keep_order(&mut self, wal: &mut Wal, a: &MempoolAction) -> Result<(), String> {
+        let of = intent_of(a).ok_or("not an order")?;
+        if !self.taken.contains_key(&of) {
+            wal.append(&WalRecord::FlowOrderTaken { order: serde_json::to_vec(a).map_err(why)? }).map_err(|e| e.to_string())?;
+            self.taken.insert(of, a.clone());
         }
         Ok(())
     }
@@ -2590,8 +2598,13 @@ impl Sequencer {
         for (req_id, mut action) in all {
             let found = taken.get(&of(&action));
             if found.is_some() {
-                // The order may wait after this batch, and this node pay it in one of its own.
-                c.env.keep_cap(&mut action, self.head.ledger.slot + 1).unwrap_or_default();
+                // The order may wait after this batch, and this node pay it in one of its own, also after it started again: whoever made the batch may be away by then.
+                let order = matches!(action, MempoolAction::FlowCurveOrder { keeper_cap_hex: Some(_), .. }).then(|| action.clone());
+                if c.env.keep_cap(&mut action, self.head.ledger.slot + 1).is_ok()
+                    && let Some(order) = order
+                {
+                    self.keep_order(wal, &order)?;
+                }
             }
             let desk = desks(&action);
             let w = |item| Waiting { req_id, action: action.clone(), item, own: None, at_risk: 0, promised: false, desk };

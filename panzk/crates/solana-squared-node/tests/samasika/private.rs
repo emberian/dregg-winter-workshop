@@ -148,6 +148,55 @@ fn who_waits_for_a_batch_is_answered_when_l1_shows_it_first() {
     panic!("{ran} renewals ran");
 }
 
+/// An order waits in a batch for one that crosses it. Then every producer starts again, as they do when a network is moved, and the one that made that batch does not come back. The others have the
+/// order with what pays it in their logs too, so the next order that crosses it finds it, and both are paid.
+#[test]
+fn an_order_that_waits_outlives_a_restart_of_all_and_whoever_made_its_batch() {
+    let mut s = Sim::staked(&PUBLIC, 96, None, 16);
+    let p = PeerId::Producer;
+    s.until("a first batch", 200_000, |s| !s.blocks().is_empty() && s.agree());
+    let (mut buyer, mut seller) = (Trader::new(1), Trader::new(2));
+    let ids = [&mut buyer, &mut seller].map(|t| MempoolAction::ShieldedFaucet { payment_address_hex: hex::encode(t.address().0) }).map(|a| s.act(p(0), a));
+    ids.into_iter().for_each(|id| drop(s.told(id).unwrap()));
+    s.look_for(&mut [&mut buyer, &mut seller], [2, 2]);
+
+    // The first producer is asked for what the others have, so it stays: an order in a batch of its own is taken back, and offered anew.
+    let mut maker = 0;
+    for _ in 0..12 {
+        let (from, note, had) = (s.blocks().len() as u64, buyer.largest(NATIVE), buyer.notes.len());
+        let (buy, _, _) = buyer.offer_of(s.producer(0), FlowSide::Buy, &note, SOL, 80, 1_000);
+        let id = s.act(p(1), buy);
+        assert_eq!(s.told(id).unwrap()["waits"], true);
+        s.until("one state", 60_000, Sim::agree);
+        let has = |n: &u64| PublicPart::from_bytes(&s.body(*n).public).unwrap().items.iter().any(|i| matches!(i.action, MempoolAction::FlowCurveOrder { .. }));
+        maker = s.maker((from..s.blocks().len() as u64).find(has).expect("the batch that has the order"));
+        if maker != 0 {
+            break;
+        }
+        let back = buyer.renew(s.producer(0), &note);
+        let id = s.act(p(1), back);
+        s.told(id).unwrap();
+        s.look_for(&mut [&mut buyer, &mut seller], [had + 1, 2]);
+    }
+    assert_ne!(maker, 0, "twelve batches of one producer");
+    let waits = |s: &Sim| s.producer(0).head().unwrap().window.len();
+    assert_eq!(waits(&s), 1);
+
+    (0..5).for_each(|i| drop(s.nodes.insert(p(i), None)));
+    (0..5).filter(|i| *i != maker as u32).for_each(|i| s.up(p(i)));
+    s.until("the others are back", 120_000, Sim::agree);
+    assert_eq!(waits(&s), 1);
+
+    let had = [buyer.notes.len(), seller.notes.len()];
+    let note = seller.largest(usd(s.producer(0)));
+    let (sell, _, _) = seller.offer_of(s.producer(0), FlowSide::Sell, &note, 200_000_000, 50, 1_000);
+    let to = (1..5).find(|i| *i != maker as u32).unwrap();
+    s.act(p(to), sell);
+    s.until("both are paid", 240_000, |s| s.producer(0).head().unwrap().cleared.as_ref().is_some_and(|c| c.filled == 2));
+    s.look_for(&mut [&mut buyer, &mut seller], [had[0] + 2, had[1] + 2]);
+    assert_eq!(waits(&s), 0);
+}
+
 /// Five producers of unequal stake take turns, and the seat with the least stake is away. Whoever wins the slot, what is in envelopes is paid, two private orders cross, and each trader is paid two notes, which it spends after.
 /// A block has all of that shut. The seats give what opens it to whoever shows them its lock, sign one set of inputs a number when they do, and give nothing before. When a producer goes down after it
 /// showed the lock, the others open the batch, and what was sent is not lost.
@@ -283,4 +332,31 @@ fn whoever_wins_the_slot_its_lock_opens_what_its_batch_has_sealed() {
     check_chain(&s);
     assert!(s.acts.iter().all(|a| !a.1.starts_with("Slash")));
     step("done", &s);
+}
+
+/// Every seat hears each message half a round late, for good, so nothing takes two answers of theirs within a round. Two private orders of the demo network's sizes and limits (a visitor's SOL up to tick
+/// 62, the seeded maker's tokens down to tick 32) are paid all the same, and neither owner is told that its order was in a sum that was opened and is in no batch.
+#[test]
+fn two_private_orders_clear_when_the_seats_are_slow() {
+    let mut s = Sim::staked(&PUBLIC, 96, None, 16);
+    let p = PeerId::Producer;
+    s.until("a first batch", 200_000, |s| !s.blocks().is_empty() && s.agree());
+    let (mut buyer, mut seller) = (Trader::new(1), Trader::new(2));
+    let ids = [&mut buyer, &mut seller].map(|t| MempoolAction::ShieldedFaucet { payment_address_hex: hex::encode(t.address().0) }).map(|a| s.act(p(0), a));
+    ids.into_iter().for_each(|id| drop(s.told(id).unwrap()));
+    s.look_for(&mut [&mut buyer, &mut seller], [2, 2]);
+    s.weather.takes(&super::scenario::Step::Slow { who: (0..5).map(PeerId::Committee).collect(), by: 700, ms: super::scenario::ALWAYS });
+
+    let gives = buyer.largest(NATIVE);
+    let (buy, _, _) = buyer.offer_of(s.producer(0), FlowSide::Buy, &gives, SOL, 62, 1_000);
+    let first = s.act(p(1), buy);
+    assert_eq!(s.told(first).unwrap()["waits"], true);
+    s.until("one state", 60_000, Sim::agree);
+    let gives = seller.largest(usd(s.producer(0)));
+    let (sell, _, _) = seller.offer_of(s.producer(0), FlowSide::Sell, &gives, 100_000_000, 32, 1_000);
+    let second = s.act(p(3), sell);
+    // Where a block has only one of them, or no quorum answered in time, the answer is that the order waits.
+    let told = s.told(second);
+    assert!(told.is_ok(), "{told:?}");
+    s.until("both are paid", 240_000, |s| s.producer(0).head().unwrap().cleared.as_ref().is_some_and(|c| c.filled == 2));
 }
