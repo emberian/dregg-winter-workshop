@@ -1,0 +1,84 @@
+We compare one-rank checking with two other certificate formats and with direct evaluation as the number of atoms grows.
+
+\para{Setting.} All programs are compiled Lean~4 (version 4.37.1), run on one pinned core of a shared x86-64
+virtual machine with an AMD EPYC-Milan processor, under Linux. The machine was heavily loaded by other jobs during
+the run (load average 134 on 48 logical processors at its start), so the times compare the methods with each other
+and are not a statement about the hardware. Each entry of Table~\ref{tab:time} is the median of seven samples, a
+sample being the mean over a batch of invocations that lasts about 5\,ms, or one invocation if that is longer, and
+the methods are sampled in rotation. Inputs, ranks and the rule index of direct evaluation are built before the
+clock starts. Every method rejects a changed truth value of the first atom before it is timed.
+
+\para{Programs.} Three families are measured (Table~\ref{tab:time}). A \emph{chain} is the fact $a_0$ with
+$a_i \leftarrow \neg a_{i-1}$ for $0 < i < n$, whose atoms are alternately true and false and need $n$ different
+ranks and $n/2 + 1$ rounds of the alternating fixpoint. A \emph{cycle} is $a_i \leftarrow a_{(i+1) \bmod n}$, one
+unfounded set of $n$ atoms that are all false at rank $0$. A \emph{mixed} program consists of $n/4$ copies of a
+pattern with a chain, a false positive cycle, an undefined negative cycle and atoms that depend on all three, so
+that every test and every truth value occurs.
+
+\begin{table*}[t]
+\caption{Time of one check, in microseconds (median of seven samples), on $n$ atoms, $m$ rules and $L$ literal
+occurrences. \emph{One rank} is the verified checker of Result~\ref{res:checker}, with its proved number of loop
+iterations $2n + m + L$ and the time per iteration. \emph{Two levels} and \emph{three levels} are scans of the dual
+certificate and of the three-column certificate. \emph{Direct} computes the model by the alternating fixpoint, in
+the stated number of rounds, and compares it with the truth values. The last column is direct evaluation divided by
+the one-rank check.}\label{tab:time}
+\centering\footnotesize\setlength{\tabcolsep}{5.5pt}
+\begin{tabular}{@{}lrrrrrrrrrrr@{}}
+\toprule
+ & & & & & & \multicolumn{2}{c}{One rank} & Two levels & Three levels & Direct & \\
+\cmidrule(lr){7-8}
+Family & $n$ & $m$ & $L$ & Iterations & Rounds & \textmu s & ns per iteration & \textmu s & \textmu s & \textmu s & Direct / one \\
+\midrule
+\TabTimeRows
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\para{Time per visit.} The one-rank check costs between 17.3 and 20.8\,ns per loop iteration in every row of
+Table~\ref{tab:time}, from 255 iterations to 262,144. The count of iterations is the proved one, and the time
+follows it.
+
+\para{One rank against two and three.} The scan of a dual certificate reads two level arrays and keeps two marks
+per atom, and the scan of the three-column certificate compares true premises lexicographically in two columns. On
+the same inputs they take 2.5 to 18.9 percent and 9.2 to 20.3 percent longer than the one-rank check.
+The larger difference is in the certificate. One rank is a number below $n$ per atom, which 12 bits represent at
+$n = 4{,}096$, against two or three 64-bit words per atom in the two other formats.
+
+\para{Checking against recomputing.} Direct evaluation runs a queue-based least-model procedure twice per round.
+On a single unfounded cycle it needs one round and is faster than any check, by a factor of about two. The check
+costs roughly as much as four such least-model computations. The ordering reverses on the chains and mixed programs.
+On chains the implementation performs $\Theta(n^2)$ rule visits, and at $n = 4{,}096$ it is 486\,ms against 0.33\,ms for
+the check, a factor of 1,493. On mixed programs with 513 rounds the factor is 312, and the smallest measured factor above one is 6.9, at nine
+rounds. Between one round and nine nothing was measured. Appendix~\ref{app:measure} gives the mixed rules and the conversion measurements.
+
+\para{Generating the rank.} Conversion took longer than checking in every measured case. From level arrays
+that are already in memory, the verified compression takes 32.7\,ms on the chain of 4,096 atoms, 36.7\,ms on the
+cycle and 149\,ms on the mixed program (medians of seven runs in a second run on the same core). That is between 8
+and 36\,\textmu s per atom and between 100 and 307 times the check of the same program in
+Table~\ref{tab:time}. The cost falls on the solver's
+side once per model.
+
+\begin{table}[t]
+\caption{Circuit sizes in assignment words and AND constraints. Each system has $2n$ words of public input and $2n$ lookups.}\label{tab:size}
+\centering\footnotesize\setlength{\tabcolsep}{3.6pt}
+\begin{tabular}{@{}lrrrrrrr@{}}
+\toprule
+ & & \multicolumn{2}{c}{One rank} & \multicolumn{2}{c}{Two levels} & \multicolumn{2}{c}{Three levels} \\
+\cmidrule(lr){3-4}\cmidrule(lr){5-6}\cmidrule(lr){7-8}
+Program & $n$ & Words & AND & Words & AND & Words & AND \\
+\midrule
+\TabSizeRows
+\bottomrule
+\end{tabular}
+\end{table}
+
+\para{Circuit sizes.} Table~\ref{tab:size} gives the sizes of the emitted systems. The one-rank system has as many
+words as the two-level system and $2n$ more AND constraints, as Section~\ref{sec:circuit} explains. The
+three-column system, an earlier encoding in the same development with its own two-sided theorem, has between 1.33
+and 1.81 times as many words, and fewer AND constraints on chains and more on the other programs.
+
+\para{Exhaustive comparison on two atoms.} The measurement program also enumerates the 32 rules over two atoms and
+all 41,449 programs of at most four distinct rules. For each program and each of the nine vectors of truth values
+it compares the answer of direct evaluation with the existence of an accepted rank vector in $\{0, 1\}^2$. The
+373,041 decisions agree, and each program has exactly one accepted vector. This is a test of the unverified
+direct evaluation against the verified checker, and no result rests on it.

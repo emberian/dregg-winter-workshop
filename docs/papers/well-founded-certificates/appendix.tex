@@ -1,0 +1,46 @@
+\section{Machine-checked Lean 4 statements}\label{app:statements}
+
+This appendix reproduces the 37 Lean~4 statements behind Results~\ref{res:exact} to~\ref{res:example}, together
+with the characterization by two level mappings and the statements about borrow words on which they rest. They
+were not typed by hand. A Lean program imports the compiled modules, checks for each theorem that it is defined in
+the module named and that its axioms are among \texttt{propext}, \texttt{Classical.choice} and
+\texttt{Quot.sound}, and prints its signature with Lean's own printer. The text below is that output, grouped by
+module, with the axioms of each statement under it. Hypotheses are printed with their names, and proofs are
+omitted. The modules are compiled with Lean~4.37.1 and import no library beyond Lean's core.
+\input{provenance}
+
+\para{Names.} The Lean development uses its own names, which the body of the paper replaces by standard terms.
+\begin{itemize}
+\item \lean{GroundProgram} is a ground normal program with its number of atoms \lean{numAtoms} and its list
+  \lean{rules}. A \lean{GroundRule} has a \lean{head}, positive premises \lean{pos} and negated atoms \lean{neg}.
+  Atoms are the natural numbers below \lean{numAtoms}. \lean{P.WF} is well-formedness, and \lean{literalCount} is
+  $L$.
+\item \lean{AtomSet} is a Boolean function on the natural numbers. \lean{SameSet} and \lean{SubSet} are equality
+  and inclusion. \lean{gamma P J} is $\G(J)$ and \lean{complGamma P T} is $\At \setminus \G(T)$. \lean{wfsT P} and
+  \lean{wfsF P} are $\Ts$ and $\Fs$, defined by iterating $W_P$.
+\item \lean{WfsVal} has the three truth values. For an array \lean{s} of them, \lean{trueSet s} and
+  \lean{falseSet s} are the sets of indices that hold true and false.
+\item \lean{SingleRankCert P t f rank} is Definition~\ref{def:cert}. Its fields \lean{closed\_t} and \lean{t\_rank}
+  are test~(1), \lean{f\_unfounded} is test~(2), \lean{u\_rank} is test~(3), and \lean{bounded\_rank} is the range
+  of the rank. \lean{DecidedCert} is the same without test~(3). \lean{DualRankCert P t f sigma ellS} is the dual
+  certificate of Section~\ref{sec:wfs}, with levels that are 64-bit words.
+\item \lean{checkSingle} is the checker, \lean{checkSingleFast} the scan, and \lean{checkSingleProfile} the scan
+  with its number of iterations as a second component.
+\item \lean{compress} is the order-preserving compression and \lean{compressMeasured} returns the number of its
+  radix-tree steps as well. \lean{generate} and \lean{generateFromArrays} are rank generation from level mappings
+  given as functions and as arrays, and \lean{canonicalRanks} is rank generation from the level mappings of the
+  iteration.
+\item \lean{borrow64Eq a b c} states that \lean{c} is the borrow word of \lean{a} minus \lean{b}, and
+  \lean{computeBorrow64} computes it.
+\item \lean{SlabCircuit} is a constraint system over 64-bit words, and \lean{Sat pub w} states that the assignment
+  \lean{w} satisfies it with public input \lean{pub}. \lean{emitWfsSingleRankCircuit} and
+  \lean{emitWfsDualRankCircuit} are the two emitters. \lean{wfsPubIo P} is the list of status bits of the
+  well-founded model, \lean{statusWords s} the list of status bits of an array of truth values, and
+  \lean{atomSigma a} the index of the rank word of atom \lean{a}.
+\item \lean{selfLoop}, \lean{circularAdminProgram}, \lean{evenNegCycleProgram} and \lean{factChain n} are the four
+  programs of Result~\ref{res:strict}. \lean{Worked.program}, \lean{Worked.answer} and \lean{Worked.ranks} are
+  program~\eqref{eq:example}, its truth values and its ranks.
+\end{itemize}
+
+\bigskip
+\input{theorems}

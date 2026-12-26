@@ -1,0 +1,15 @@
+name = "wellFoundedCertificates"
+version = "1.0.0"
+defaultTargets = ["ExtractTheorems"]
+
+[[lean_lib]]
+name = "ExtractTheorems"
+
+[[lean_exe]]
+name = "wfs-bench"
+srcDir = "bench"
+root = "WfsBench"
+
+[[require]]
+name = "dsig"
+path = "../../../dsig-v2/lean"

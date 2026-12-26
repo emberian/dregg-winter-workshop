@@ -1,0 +1,91 @@
+# Single-rank certificates for well-founded semantics
+
+A solver reports one of three values for each atom of a finite ground normal
+logic program. A second party can check the entire answer with one integer
+per atom. The extra rule for undefined atoms distinguishes a positive loop
+from a loop through negation.
+
+## Reproduce the article
+
+Run from this directory with Python 3.9 or later, Lean 4.37.1 and Lake
+(the toolchain file pins the release), a C toolchain for Lean's native
+executable, and TeX Live with pdfLaTeX, BibTeX, newtx and TikZ.
+
+```sh
+python3 check.py
+python3 check.py --bundle well-founded-certificates.zip
+```
+
+The first command builds the proofs, runs the native example and finite
+census, recomputes the archived medians, extracts the appendix and typesets
+the paper. The second also creates a standalone archive. Both write build
+products below `.lake/`. The article is `.lake/paper/main.pdf`.
+The archive includes the article, the exact Lean sources of all dependencies
+outside the Lean distribution, TeX sources, benchmark data and scripts.
+It has no Git, network, Mathlib or workshop dependency once the above tools
+are installed. From an extracted archive, run the same first command to
+rebuild from source. To check file integrity before rebuilding, use
+`sha256sum -c SHA256SUMS` or `shasum -a 256 -c SHA256SUMS`.
+
+For a machine without TeX, run `python3 check.py --lean-only`. To typeset
+on a separate machine, copy the resulting `.lake/paper/theorems.json`
+and run `python3 check.py --typeset-from /path/to/theorems.json`.
+That option checks the source digest and reuses the supplied theorem
+inventory. It skips Lean and the executable tests, so use the default
+command to verify an untrusted archive.
+
+## Try the checker
+
+In the repository, Lean sources are in `../../../dsig-v2/lean/Dsig/`.
+In the deposit they are in `Dsig/`. From this directory run the following.
+
+```sh
+lake build wfs-bench
+.lake/build/bin/wfs-bench --example
+.lake/build/bin/wfs-bench --quick
+```
+
+The example gives two positive answers for different rankings and proves
+three wrong classifications impossible at every rank. The first command
+below a Lean import checks the proposed ranks. The second gives the Boolean
+result together with the visit count.
+
+```lean
+import Dsig.Logic.WfsWorked
+open Dsig.Logic.WfsSingleRank
+#eval checkSingle Worked.program Worked.answer Worked.ranks
+#eval checkSingleProfile Worked.program Worked.answer Worked.ranks
+```
+
+The example returns `true` and `(true, 33)`. The full measurements and
+machine details are in [bench](bench/README.md). The quick run still checks
+all 373,041 status decisions on the 41,449 two-atom programs with at most
+four distinct rules. The two baseline scans are implementations of the
+older predicates. The circuit sizes come from the three actual emitters.
+
+## Proof map
+
+All module names in this table have prefix `Dsig.Logic.`.
+
+| Module | What to inspect |
+| --- | --- |
+| WfsSingleSpec | `DecidedCert` holds the first two tests and the bounds. `SingleRankCert` adds undefined support. |
+| WfsSingleProof | `wfsSingleRank_iff` and `wfsSingleRank_gamma_iff` connect to the model and the least fixed point of the squared reduct operator. |
+| WfsCompress | `compress_getD`, `compress_spec` and `compress_cost` give the rank, its order and 130 radix decisions per atom. |
+| WfsSingleCheck | `checkSingle_iff_wf` rejects malformed inputs. `checkSingle_eq_fast` registers the compiled scan. `checkSingleProfile_eq` gives its answer and count. |
+| WfsDualRank, WfsComplete | The two-column semantics and emitter, decoding and a witness extension preserving both orders. The proof concerns existence of an assignment. |
+| WfsSingleCircuit | One rank input per atom. Its range check takes the former second word. |
+| WfsSingleRank | `checkSingle_exact`, `checkSingle_generateFromArrays`, `emitWfsSingleRankCircuit_sat_iff` and `emitWfsSingleRankCircuit_rank_iff`. The last theorem fixes the individual rank vector. |
+| WfsSingleExamples, WfsWorked | Three planted counterexamples, a tight chain bound and the paper's eight-atom program. |
+
+The native time argument assumes word-sized inputs and counters, constant-time
+array access and exclusive updates of the mark array. The checker charges
+one visit per initialized mark, rule, body occurrence and final atom.
+The rank generator converts two already available arrays of solver levels.
+Computing those levels can take much longer. The executable reference
+`canonicalRanks` is useful for small examples.
+
+`ExtractTheorems.lean` statically imports the development. For each theorem
+it checks the module of origin and the transitive axiom set, and prints
+the elaborated signature from the imported environment. The appendix and
+machine-readable inventory are regenerated from that output.

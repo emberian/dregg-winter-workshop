@@ -1,0 +1,9 @@
+name = "wfsbench"
+defaultTargets = ["wfs-bench"]
+
+[[lean_lib]]
+name = "Dsig"
+
+[[lean_exe]]
+name = "wfs-bench"
+root = "WfsBench"

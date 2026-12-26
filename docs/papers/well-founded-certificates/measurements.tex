@@ -1,0 +1,49 @@
+\section{Benchmark inputs and circuit counts}\label{app:measure}
+
+\para{Mixed programs.} The mixed instance on $n=4k$ atoms has four groups $c_i,d_i,w_i,u_i$ indexed by
+$0\le i<k$. Write $j=(i+1)\bmod k$. Take the fact $c_0$ and the $k-1$ rules
+$c_i \leftarrow \neg c_{i-1}$ for $i>0$. Add five rules for every $i$,
+\[
+  c_i \leftarrow d_i,w_i
+  \qquad d_i \leftarrow d_j
+  \qquad d_i \leftarrow \neg c_0
+  \qquad w_i \leftarrow \neg w_j
+  \qquad u_i \leftarrow w_i,c_0,\neg d_i .
+\]
+These give $6k$ rules and $9k-1$ literal occurrences. The measured instance gives $c_i$ rank $i$,
+every $d_i$ rank $1$, every $w_i$ rank $k+1$ and every $u_i$ rank $k+2$. The last group exercises
+strict positive descent for undefined atoms with both true and undefined premises.
+
+\para{Measured conversion cost.} For each prepared rank array $r$, the two-column scan uses
+$\sigma=r$ and $\ell=r+1$. The third column for the three-column scan is a lower derivation rank
+$r+2$. The conversion benchmark starts with the first two arrays materialized as 64-bit words.
+It builds a fresh radix tree and output array per invocation. The output length is checked inside
+the timed callback. A separate invocation checks the certificate before timing. Conversion and
+checking were measured in separate runs on a shared machine.
+
+\begin{center}
+\small
+\begin{tabular}{@{}rrrr@{}}
+\toprule
+Atoms & Chain (\textmu s) & Cycle (\textmu s) & Mixed (\textmu s) \\
+\midrule
+64 & 461.133 & 441.247 & 1,963.072 \\
+256 & 2,125.374 & 1,039.534 & 3,567.925 \\
+1,024 & 8,562.185 & 12,235.420 & 46,911.540 \\
+4,096 & 32,689.954 & 36,692.239 & 149,336.699 \\
+\bottomrule
+\end{tabular}
+\par\smallskip
+Median time to generate one rank array from two columns, over seven batches.
+\end{center}
+
+\para{Circuit size calculation.} Each positive occurrence needs three borrow words and
+a blocker bit, each negative occurrence one borrow word and a blocker bit. Three conjunctions
+each require another word per occurrence. These give seven and five words respectively.
+A positive occurrence contributes eight comparison and gating rows and a negative occurrence five,
+plus the three conjunction rows in either case. Each rule also needs two support bits and six rows
+for their bounds, packing and final conditions. Each padded entry contributes one zero constraint.
+The atom block contributes nine rows, and the range check contributes two more. These counts
+are obtained by inspecting the emitter definitions. They concern the size of the resulting
+constraint system. For example, repeatedly appending to a list during emission can take more
+than linear time even when the final list is linear in length.

@@ -1,0 +1,6 @@
+2026-12-26T17:53:59.131518+00:00
+Linux-6.12.122+deb13-cloud-amd64-x86_64-with-glibc2.41
+AMD EPYC-Milan Processor
+pinned CPU: 11
+Lean (version 4.37.1, x86_64-unknown-linux-gnu, commit 6be762c4573d467cf3159beda61a8e74cc269a36, Release)
+load averages before run: (134.0888671875, 88.03466796875, 64.61279296875)

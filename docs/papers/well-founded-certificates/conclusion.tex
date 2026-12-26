@@ -1,0 +1,14 @@
+One order suffices because the rules that justify true atoms already establish their
+positive support in the reduct. Only the undefined atoms still need an order of their own.
+Placing them after the decided atoms gives the bounded rank, and equal levels retain
+exactly the weak comparisons needed by an unfounded positive cycle.
+
+The measurements distinguish two uses of the result. A recipient of a rank vector can check
+a long chain in one scan. A solver that already has two level mappings can produce that
+vector, but the measured conversion costs much more than a single check. For the positive
+cycles studied here, a recipient can recover the model faster by direct evaluation.
+
+\para{Artifact and disclosure.} The accompanying archive contains the Lean modules,
+the extractor for Appendix~\ref{app:statements}, the raw measurements and the build script
+\texttt{check.py}. Anthropic Claude and OpenAI GPT models carried out the derivations,
+formalization, measurements and drafting. This preprint has not undergone external peer review.
