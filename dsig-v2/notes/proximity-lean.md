@@ -115,9 +115,8 @@ query argument behind clauses (a) and (c) uses the mutual form, so (2) stays ope
 
 ## 3. What was built
 
-`dsig-v2/lean-proximity` (Lean `v4.36.0`, Mathlib `fc4f59e5`, cslib-frontier `3edaa3eb`; manifest
-pinned). It does not require `../lean`: one Lake workspace has one toolchain, and the main tree is on
-`v4.37.1`. The definitions it needs from `Dsig.ConcreteSecurity.BinPcsAffine` (`johnsonList`,
+`dsig-v2/lean-proximity` (Lean `v4.37.1`, Mathlib `58f6e1ab`, cslib-frontier `f0eaf35e`, ArkLib `323d1d0e`;
+manifest pinned; until 2026-12-25 on `v4.36.0`). It does not require `../lean`, which takes no Mathlib. The definitions it needs from `Dsig.ConcreteSecurity.BinPcsAffine` (`johnsonList`,
 `ceilDiv`, `listBound?`, `levelBound` and its helpers, `level`) are copied with their bodies
 unchanged and named as such.
 
@@ -153,9 +152,8 @@ routes:
   instance (or a `RingEquiv` from `BinExt320` to a Mathlib field), (b) `UniPoly.evalCoeffs` equals
   `Polynomial.eval` of the coefficient list, and (c) the restatement of `CWYZ26_AffineBaseFoldSound`'s
   first clause and of the level MCA in Mathlib terms; then the Mathlib theorems discharge the main
-  tree's hypothesis without the main tree changing. Blocker: `lean-real` is on `v4.37.1` and
-  cslib-frontier on `v4.36.0`; it needs cslib-frontier's next release tag, or the 35 cslib-frontier and
-  cslib modules this package uses vendored into `lean-real` (Apache-2.0) and ported.
+  tree's hypothesis without the main tree changing. `lean-real` and this package are both on `v4.37.1`
+  since 2026-12-25, so `lean-real` can require it.
 * **An interface both sides instantiate.** Restate Theorem 4.10 in the main tree over its own
   lawful-field class and `UniPoly`, and prove the Mathlib side for every Mathlib field. Same
   translation work as above, plus a second statement to keep in sync.
@@ -222,10 +220,10 @@ The earlier version of this section said that `[CWYZ26]` Theorem 4.10 and foldin
 domains are formalized nowhere. That was wrong. ArkLib has both, in forms that are close to ours
 but not identical; the details follow.
 
-**ArkLib** (`https://github.com/Verified-zkEVM/ArkLib`, Apache-2.0, commit `3470fb83`, 2026-12-12).
-It uses Lean v4.36.0 and Mathlib v4.36.0 `fc4f59e5`, the same pins as `lean-proximity`, and also cslib
-`22b39634`, the same pin cslib-frontier uses. Its other requirements are VCVio `e67ca152`, CompPoly,
-PolyFun and QuantumFoundations. The `[CWYZ26]` material is in
+**ArkLib** (`https://github.com/Verified-zkEVM/ArkLib`, Apache-2.0, read at commit `3470fb83`, 2026-12-12).
+`lean-proximity` takes the head of its pull request 1850, `323d1d0e`, the port to Lean v4.37, which is not
+merged; when it is, the pin moves to the merge. Its other requirements are cslib, VCVio, CompPoly, PolyFun
+and QuantumFoundations, at the revisions of our manifest. The `[CWYZ26]` material is in
 `ArkLib/Data/CodingTheory/ReedSolomon/MutualCorrelatedAgreement/AffineCombiner/` (40 files, by Thomas
 Coratger, 2026-11). Its own correspondence page is `docs/kb/papers/CWYZ26.md`.
 
@@ -418,9 +416,8 @@ Build on bb2 (load average 1 to 4), through `swarm-build`:
    relative, and it is unique decoding.
 5. **The bridge into the main tree: blocked on ember's decision.**
    * Mathlib on one side and Dsig's own `Field` on the other, as before (section 4).
-   * `lean-real` is on v4.37.1, and ArkLib and cslib-frontier on v4.36.0. Vendoring the modules
-     into `lean-real` now means more of them if ArkLib is used (its closure is far larger than
-     cslib-frontier's 35 modules). Waiting for v4.37 releases is the other way.
+   * The toolchains no longer stand in the way: `lean-real`, `lean-proximity`, ArkLib's port and
+     cslib-frontier are on v4.37.
    * The choice is ember's and not yet made.
 
 Build numbers for the bridge routes stand as in section 4 (bb2, one run each):
