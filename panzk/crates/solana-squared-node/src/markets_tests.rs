@@ -466,6 +466,8 @@ fn the_guide_has_the_fields_of_every_act() {
     let ticked = |s: &str| s.split('`').skip(1).step_by(2).map(str::to_owned).collect::<Vec<_>>();
     // A value of a field's kind, by its name.
     let value = |act: &str, f: &str| match (act, f) {
+        ("root_book_order", "lots" | "good_amounts") => json!([1]),
+        ("root_book_order", "good_salts_hex") => json!(["00"]),
         (_, "salt") => json!([1, 2, 3, 4]),
         ("basket", "basket") => json!([0, 1]),
         ("order", "limit") | (_, "lower" | "upper") => json!("1"),
@@ -811,4 +813,54 @@ fn demo_cohort_cluster_seeds_live_markets_checkpoints_gifts_and_relayer() {
     let lc = RoleConfig::load(&made.light_client).unwrap();
     assert_eq!(lc.relayer, relayer);
     lc.relayer.as_ref().unwrap().check(&env.chains).unwrap();
+}
+
+#[test]
+fn root_book_quotes_checks_and_clears_opposing_orders() {
+    let mut n = Net::new();
+    let book = &n.e().root_book;
+    let count = book.channels().len() * book.tiers();
+    let lot = |at: usize| {
+        let mut lots = vec![0; count];
+        lots[at] = 2;
+        lots
+    };
+    let buy = lot(0);
+    let sell = lot(book.tiers());
+    let q = quote(&n.member, &n.state, &MarketQuote::RootBook { lots: buy.clone() }).unwrap();
+    assert_eq!(q["requiredCash"], "160");
+    let order = |lots: Vec<u64>, owner: u8| {
+        let t = book.escrow_terms(&lots).unwrap();
+        MarketAct::RootBookOrder {
+            owner_hex: hex::encode([owner; 32]), lots, cash_amount: t.cash, cash_salt_hex: hex::encode([owner; 24]),
+            good_amounts: t.goods, good_salts_hex: (0..book.goods()).map(|i| hex::encode([owner + i as u8 + 1; 24])).collect(),
+        }
+    };
+    let (bid, ask) = (order(buy, 1), order(sell, 10));
+    let mut short = bid.clone();
+    if let MarketAct::RootBookOrder { cash_amount, .. } = &mut short {
+        *cash_amount -= 1;
+    }
+    assert!(n.refused(short).contains("insufficient cash"));
+    n.act(vec![bid.clone(), ask]);
+    assert_eq!(n.m().root_orders.len(), 2);
+    assert!(n.refused(bid).contains("duplicate"));
+    let mut tampered = n.state.clone();
+    tampered.markets.as_mut().unwrap().root_orders[0].cash_amount = 0;
+    assert!(DeskState::from_bytes(&n.member, &tampered.to_bytes()).is_err());
+    let before = n.state.to_bytes();
+    let zero = MarketAct::RootBookClear { scale: Some(0), search_budget: None };
+    assert!(n.refused(zero).contains("price scale must be positive"));
+    assert!(n.state.to_bytes() == before);
+    let too_much = MarketAct::RootBookClear { scale: None, search_budget: Some(MAX_ROOT_SEARCH + 1) };
+    assert!(n.refused(too_much).contains("search budget"));
+    let clear = MarketAct::RootBookClear { scale: Some(100), search_budget: None };
+    let result = n.act(vec![clear.clone()]);
+    assert_eq!(result[0]["indicative"], true);
+    assert_eq!(result[0]["orders"], 2);
+    assert!(n.m().root_orders.is_empty());
+    let filled = &n.m().root_last.as_ref().unwrap().fills;
+    assert_eq!(filled[0], 2);
+    assert_eq!(filled[n.e().root_book.tiers()], 2);
+    assert!(n.refused(clear).contains("no root-book orders"));
 }
