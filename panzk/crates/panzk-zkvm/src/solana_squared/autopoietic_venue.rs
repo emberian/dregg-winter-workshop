@@ -26,6 +26,7 @@ use std::collections::BTreeSet;
 
 use super::bounty::{KernelContract, KernelMove, KernelPayout, KernelTerms, Paid, pays_finder};
 use super::bounty_hunter::Weights;
+use super::fission::Ask;
 use super::market_evidence::{Seen, Shown};
 use super::market_rule::{Bits, Block, Feed, Path, Read, Rule, Stat, Window};
 use super::scoring_dealer::{
@@ -677,6 +678,21 @@ pub enum AutopoieticMove {
     TickGauge,
 }
 
+/// How a venue fills a batch's residual ([`AutopoieticVenue::flow_fill`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FlowFill {
+    /// The way of the venue's that fills it: the move is [`AutopoieticMove::TradeWithFeeSplit`] by it.
+    pub route: Route,
+    /// What the orders' account gives the venue: the tokens of a sale, or of a purchase's lamports what the venue takes. Lots are whole, so that may be less than the order has.
+    pub gave: u64,
+    /// What it has for that, the fee taken off: lamports of a sale, tokens of a purchase.
+    pub paid: u64,
+    /// The fee, and what of it whoever brings the batch has back ([`AutopoieticVenue::split`]): the rest is the shares' and the two pots'.
+    pub fee: u64,
+    pub back: u64,
+    pub after: AutopoieticVenue,
+}
+
 /// The venue after a move, and what its account takes in by it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Stepped {
@@ -824,16 +840,8 @@ impl AutopoieticVenue {
                 shares(&mut moved, &out, *epoch, *n, -1);
             }
             AutopoieticMove::TradeWithFeeSplit { route } => {
-                if s.vault.depth() == 0 {
-                    return Err("a venue without shares".into());
-                }
-                let (fee, m) = match route {
-                    Route::Ladder { delta_lots } => s.sweep(key, *delta_lots)?,
-                    Route::Dealer { fill } => s.fill(key, fill)?,
-                };
+                let (m, ..) = s.trade(key, slot, route)?;
                 m.into_iter().for_each(|(a, n)| bump(&mut moved, a, n));
-                let back = s.split(key, slot, fee)?;
-                bump(&mut moved, key.quote, i128::from(fee) - i128::from(back));
             }
             AutopoieticMove::ClaimRelayerBounty { feed, block, shown } => {
                 let i = *feed as usize;
@@ -855,6 +863,104 @@ impl AutopoieticVenue {
             AutopoieticMove::TickGauge => {}
         }
         Ok(Stepped { after: s, moved, finder })
+    }
+
+    /// A trade by `route`, after [`Self::touch`]: what the venue's account takes in by it, its fee, and what whoever brings it has back of the fee. The fee is over and above what
+    /// the ladder or the dealer takes, and is split as [`Self::split`] says.
+    fn trade(&mut self, key: &VenueKey, slot: u64, route: &Route) -> Result<(Balances, u64, u64), String> {
+        if self.vault.depth() == 0 {
+            return Err("a venue without shares".into());
+        }
+        let (fee, m) = match route {
+            Route::Ladder { delta_lots } => self.sweep(key, *delta_lots)?,
+            Route::Dealer { fill } => self.fill(key, fill)?,
+        };
+        let mut moved = Balances::new();
+        m.into_iter().for_each(|(a, n)| bump(&mut moved, a, n));
+        let back = self.split(key, slot, fee)?;
+        bump(&mut moved, key.quote, i128::from(fee) - i128::from(back));
+        Ok((moved, fee, back))
+    }
+
+    /// **What the venue gives for a batch's residual** (Lean `PanZk.Zkvm.VenueFlowCrossing`): `ask` is the order that a batch of a flow curve's orders leaves, of `goods` against
+    /// lamports, for the grains that the orders do not have of each other ([`super::shielded_amm::FlowCrossing`]). The venue fills it out of its ladder, where `goods` is what the
+    /// ladder sells, or out of its dealer's book, where `goods` is one of the dealer's claims and the fill moves that claim alone; of the two, by the one that pays the orders more,
+    /// and by the ladder where they pay alike. A sale is filled whole. Of a purchase's lamports the venue takes what the most lots or claims cost that they pay for, and no more.
+    ///
+    /// The fill is one [`AutopoieticMove::TradeWithFeeSplit`], which the leg of the venue's account shows as any other ([`AutopoieticLeg`]). So its fee is `κG + κ'R` of what moved
+    /// and goes where every trade's goes: to the shares, to the pot for a lighter circuit, and to the pot for batches in time. `None`: the venue fills no such order, or pays less
+    /// than `ask.least`. Whoever makes a batch and whoever checks it find the same fill.
+    pub fn flow_fill(&self, key: &VenueKey, slot: u64, goods: Asset, ask: &Ask) -> Option<FlowFill> {
+        if !key.sound() || key.quote != NATIVE || goods == NATIVE || ask.amount == 0 {
+            return None;
+        }
+        let mut now = self.clone();
+        now.touch(key, slot).ok()?;
+        // The trade by `route`, as the order's side sees it: what it gives, and what it has for that.
+        let tried = |route: Route| -> Option<FlowFill> {
+            let mut after = now.clone();
+            let (moved, fee, back) = after.trade(key, slot, &route).ok()?;
+            if moved.iter().any(|(a, n)| *n != 0 && *a != NATIVE && *a != goods) {
+                return None;
+            }
+            let (cash, tokens) = (net(&moved, NATIVE), net(&moved, goods));
+            let (gave, paid) = if ask.sell { (tokens, -cash) } else { (cash, -tokens) };
+            Some(FlowFill { route, gave: u64::try_from(gave).ok()?, paid: u64::try_from(paid).ok()?, fee, back, after })
+        };
+        // The most of `1..=most` that a purchase's lamports pay for, by the route that `of` makes of a number. What the venue takes grows with the number.
+        let most_for = |most: u64, of: &dyn Fn(u64) -> Option<Route>| -> Option<FlowFill> {
+            let fits = |n: u64| of(n).and_then(&tried).filter(|f| f.gave <= ask.amount);
+            let (mut low, mut high, mut best) = (1, most, None);
+            while low <= high {
+                let mid = low + (high - low) / 2;
+                match fits(mid) {
+                    Some(f) => {
+                        best = Some(f);
+                        if mid == high {
+                            break;
+                        }
+                        low = mid + 1;
+                    }
+                    None => high = mid - 1,
+                }
+            }
+            best
+        };
+        let v = &now.vault;
+        let ladder = || -> Option<FlowFill> {
+            if key.base != goods {
+                return None;
+            }
+            if ask.sell {
+                let lots = i64::try_from(ask.amount / key.lot_size).ok().filter(|_| ask.amount % key.lot_size == 0)?;
+                return tried(Route::Ladder { delta_lots: -lots });
+            }
+            let (depth, bins) = (u128::from(v.depth()), key.prices.len() as u128);
+            let left = (depth * bins).checked_sub(depth * u128::from(v.cursor) + u128::from(v.sold))?;
+            let most = left.min(u128::from(ask.amount / key.prices[0])).min(i64::MAX as u128) as u64;
+            most_for(most, &|lots| Some(Route::Ladder { delta_lots: lots as i64 }))
+        };
+        let dealer = || -> Option<FlowFill> {
+            let at = key.dealer.as_ref()?.claims.iter().position(|a| *a == goods)?;
+            let state = v.dealer_state(key).filter(|s| s.b != 0)?;
+            let legs = state.inventory.len();
+            let one = |receive: u64, deliver: u64| {
+                let leg = |n: u64| (0..legs).map(|i| if i == at { n } else { 0 }).collect::<Vec<u64>>();
+                state.quote_fill(leg(receive), leg(deliver)).ok().map(|fill| Route::Dealer { fill })
+            };
+            if ask.sell {
+                return one(ask.amount, 0).and_then(&tried);
+            }
+            // What it delivers leaves its book with nothing of some claim. Where no other claim is at nothing, that is all it has of this one.
+            let has = state.inventory[at];
+            let free = state.inventory.iter().enumerate().any(|(i, n)| i != at && *n == 0);
+            if free { most_for(has, &|n| one(0, n)) } else { one(0, has).and_then(&tried).filter(|f| f.gave <= ask.amount) }
+        };
+        let good = |f: &FlowFill| f.paid >= ask.least && f.paid != 0 && (!ask.sell || f.gave == ask.amount);
+        match (ladder().filter(good), dealer().filter(good)) {
+            (Some(l), Some(d)) => Some(if d.paid > l.paid { d } else { l }),
+            (l, d) => l.or(d),
+        }
     }
 
     /// What the venue's account holds by its state. Of its own shares it holds less than nothing: those that are out (Lean `Venue.holds`).
@@ -944,6 +1050,18 @@ impl AutopoieticLeg {
     /// Whether the leg `st` of the ledger `here` is this move, for a receiver that has `seen` what it has of the chains.
     pub fn check(&self, name: &dyn Fn(&Digest) -> Digest, st: &LegStatement, here: &Root, seen: &Seen) -> Result<(), String> {
         self.check_at(self.key.home(), name, st, here, seen)
+    }
+
+    /// What the venue's account took in by a trade, where this leg is one that moves lamports and one token: the token, the lamports and the tokens. A batch of a flow curve's
+    /// orders may have crossed its residual with it ([`super::fission::Book::traded`]).
+    pub(super) fn trade_of(&self, st: &LegStatement) -> Option<(Asset, i128, i128)> {
+        if !matches!(self.action, AutopoieticMove::TradeWithFeeSplit { .. }) {
+            return None;
+        }
+        let moved: Balances = st.deltas.iter().map(|d| (d.asset, d.delta.into())).collect();
+        let mut tokens = moved.iter().map(|m| m.0).filter(|a| *a != NATIVE && net(&moved, *a) != 0).collect::<BTreeSet<Asset>>().into_iter();
+        let asset = tokens.next().filter(|_| tokens.next().is_none())?;
+        Some((asset, net(&moved, NATIVE), net(&moved, asset)))
     }
 
     pub(super) fn check_kernel(&self, st: &LegStatement, here: &Root, seen: &Seen) -> Result<(), String> {

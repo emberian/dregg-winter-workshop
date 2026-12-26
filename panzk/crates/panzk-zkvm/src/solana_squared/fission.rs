@@ -415,6 +415,10 @@ pub struct Book {
     /// The accounts whose legs' proofs sign their transactions, and those whose word a house's calls are ([`super::home`]).
     signed: RefCell<BTreeSet<(Digest, Key)>>,
     called: RefCell<BTreeSet<(Digest, Key)>>,
+    /// Where a batch of a flow curve's orders crossed what they do not have of each other ([`Self::crossing`]), and the trades of self-funding venues, by transaction and token:
+    /// what the venue's account took in of lamports and of the token ([`Self::traded`]).
+    crossings: RefCell<BTreeSet<Place>>,
+    traded: RefCell<BTreeMap<(Digest, Asset), Vec<(i128, i128)>>>,
 }
 
 impl Book {
@@ -459,6 +463,19 @@ impl Book {
     /// An order of a leg that shows by itself what it asks ([`super::shielded_amm`]), and what it was paid.
     pub(super) fn order(&self, tx: Digest, pool: Key, asset: Asset, ask: &Ask, paid: u64) {
         self.add((tx, pool, asset), vec![block(ask, paid)]);
+    }
+
+    /// The order that a batch of a flow curve's orders leaves for the grains that they do not have of each other, and what it was paid. The pool's proof shows it as any other
+    /// order ([`Self::order`]), or a self-funding venue's trade in the same transaction does ([`Self::traded`], [`Self::settle`]).
+    pub(super) fn crossing(&self, tx: Digest, pool: Key, asset: Asset, ask: &Ask, paid: u64) {
+        self.crossings.borrow_mut().insert((tx, pool, asset));
+        self.order(tx, pool, asset, ask, paid);
+    }
+
+    /// A self-funding venue traded in `tx`, as its own leg shows ([`super::autopoietic_venue::AutopoieticLeg`]): its account took in `lamports` and `tokens` of `asset`, one of
+    /// the two below nothing.
+    pub(super) fn traded(&self, tx: Digest, asset: Asset, lamports: i128, tokens: i128) {
+        self.traded.borrow_mut().entry((tx, asset)).or_default().push((lamports, tokens));
     }
 
     /// The proof of the leg of `key` in `tx` signs the transaction.
@@ -554,8 +571,22 @@ impl Book {
             return Err("a market's stores do not move what its deposits do".into());
         }
         let (filled, venues) = (self.filled.borrow(), self.venues.borrow());
+        // A batch's residual that no pool's proof is for crossed with a self-funding venue (Lean `VenueFlowCrossing`): a trade of the venue's in the transaction took the tokens
+        // of a sale and gave what the order was paid, or gave the tokens of a purchase for no more lamports than the order has. That the trade is one by the venue's rule, with
+        // its fee, is what the venue's own leg shows.
+        let (crossings, traded) = (self.crossings.borrow(), self.traded.borrow());
+        let gave = |sell: u64, amount: u64, paid: u64, (lamports, tokens): &(i128, i128)| match sell {
+            1 => *tokens == i128::from(amount) && *lamports == -i128::from(paid),
+            _ => *tokens == -i128::from(paid) && (0..=i128::from(amount)).contains(lamports),
+        };
+        let by_venue = |at: &Place, l: &Slips| {
+            let trades = traded.get(&(at.0, at.2));
+            crossings.contains(at) && !venues.contains_key(at) && l.orders == 1
+                && matches!(&l.blocks[..], [[sell, amount, _, paid]] if trades.is_some_and(|t| t.iter().any(|t| gave(*sell, *amount, *paid, t))))
+        };
+        let filled: Vec<(&Place, &Slips)> = filled.iter().filter(|(at, l)| !by_venue(at, l)).collect();
         let same = |((a, l), (b, p)): ((&Place, &Slips), (&Place, &Proved))| a == b && l.orders == p.orders && chain(&l.blocks) == p.fills;
-        if filled.len() != venues.len() || !filled.iter().zip(venues.iter()).all(same) {
+        if filled.len() != venues.len() || !filled.iter().copied().zip(venues.iter()).all(same) {
             return Err("the orders of a pool's proof are not the legs'".into());
         }
         let ringed = |(at, n, key): &(Place, u64, Key)| {

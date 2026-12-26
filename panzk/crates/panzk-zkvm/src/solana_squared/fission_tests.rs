@@ -185,3 +185,41 @@ fn invalid_terms_or_overlimit_pool_are_refused_without_panic() {
         assert!(run(&key(), &bad_pool, &asks).is_err());
     }
 }
+
+/// What a batch of a flow curve's orders does not have of each other crosses with the account's pool, whose proof shows the order, or with a self-funding venue, whose trade in the
+/// same transaction does (Lean `VenueFlowCrossing`): it took the tokens of a sale and gave what the order was paid, or gave the tokens of a purchase for no more lamports than the
+/// order has. Any other trade shows nothing, and an order that is no batch's residual is its pool's to show.
+#[test]
+fn a_batchs_residual_is_shown_by_its_pool_or_by_a_venues_trade() {
+    let (tx, pool, asset): (Digest, Key, Asset) = ([7; 50], [8; 50], 9);
+    let sale = Ask { sell: true, amount: 300, least: 100 };
+    let purchase = Ask { sell: false, amount: 1_000, least: 40 };
+    let shown = |crossing: bool, ask: &Ask, paid: u64, trades: &[(i128, i128)]| {
+        let b = Book::default();
+        if crossing { b.crossing(tx, pool, asset, ask, paid) } else { b.order(tx, pool, asset, ask, paid) }
+        trades.iter().for_each(|(lamports, tokens)| b.traded(tx, asset, *lamports, *tokens));
+        b.settle().is_ok()
+    };
+    // A sale of 300 tokens that was paid 120 lamports: the venue's account took the tokens and gave the lamports, to the unit.
+    assert!(shown(true, &sale, 120, &[(-120, 300)]) && shown(true, &sale, 120, &[(5, -9), (-120, 300)]));
+    assert!(!shown(true, &sale, 120, &[]));
+    for other in [(-119, 300), (-121, 300), (-120, 299), (-120, 301), (120, -300)] {
+        assert!(!shown(true, &sale, 120, &[other]), "{other:?}");
+    }
+    // A purchase that was paid 50 tokens for 1,000 lamports: the venue gave them and took no more than the order has. Its whole lots may take less.
+    assert!(shown(true, &purchase, 50, &[(1_000, -50)]) && shown(true, &purchase, 50, &[(990, -50)]) && shown(true, &purchase, 50, &[(0, -50)]));
+    for other in [(1_001, -50), (990, -49), (990, -51), (-1, -50), (990, 50)] {
+        assert!(!shown(true, &purchase, 50, &[other]), "{other:?}");
+    }
+    // An order of somebody's own is its pool's to show, whatever a venue traded beside it, and a trade in another transaction or of another token shows nothing here.
+    assert!(!shown(false, &sale, 120, &[(-120, 300)]));
+    let b = Book::default();
+    b.crossing(tx, pool, asset, &sale, 120);
+    b.traded([6; 50], asset, -120, 300);
+    b.traded(tx, asset + 1, -120, 300);
+    assert!(b.settle().is_err());
+    // Without any order the book is settled, with a venue's trade or without.
+    let b = Book::default();
+    b.traded(tx, asset, -120, 300);
+    assert!(b.settle().is_ok());
+}

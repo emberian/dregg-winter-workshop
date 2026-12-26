@@ -1582,7 +1582,12 @@ impl Op {
                 view.spend(&f.nullifiers(), routed)?;
                 view.add(f.made())?;
                 if let Some((ask, paid)) = ask.zip(f.paid.pool_paid) {
-                    book.order(st.tx, key.pool, key.asset, &ask, paid);
+                    // The account's pool shows the order, or a self-funding venue's trade in the transaction does. L1 follows the pool alone.
+                    if key.on_l1() {
+                        book.order(st.tx, key.pool, key.asset, &ask, paid);
+                    } else {
+                        book.crossing(st.tx, key.pool, key.asset, &ask, paid);
+                    }
                 }
                 m
             }

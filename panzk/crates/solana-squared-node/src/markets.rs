@@ -54,6 +54,7 @@ use panzk_zkvm::solana_squared::scoring_dealer::ScoringDealerLeg;
 use panzk_zkvm::solana_squared::shielded_amm::{Hash, Opening};
 use panzk_zkvm::solana_squared::shielded_note::note_asset;
 use panzk_zkvm::solana_squared::step::claims::{Claim, key_of, vk_of};
+use panzk_zkvm::solana_squared::autopoietic_venue::{AutopoieticLeg, FlowFill};
 use panzk_zkvm::solana_squared::step::{Auth, LIMIT, Ledger, Moves, Root, StepLeg, Transaction, home_of, narrow, short, tx_of, wide};
 use panzk_zkvm::solana_squared::{Account, NATIVE, VkAccount, net};
 use panzk_zkvm::sem_vm::SemVmZkProof;
@@ -2084,6 +2085,22 @@ pub(crate) fn clear_dark_ladder_for_flow_ask(
         }
         Some((after, paid_tokens, surplus_fee, dl_leg, res))
     }
+}
+
+/// The self-funding venue that pays most for `ask`, the order of `goods` against lamports that a batch of a flow curve's orders leaves, and how it fills it
+/// ([`panzk_zkvm::solana_squared::autopoietic_venue::AutopoieticVenue::flow_fill`]: out of its ladder, or out of its dealer's book). Only a venue whose account in `ledger` is
+/// as its public book here says is asked, so the leg that shows the fill is one that the ledger takes. Where two pay alike it is the one with the lesser address: whoever makes a
+/// batch and whoever checks it find the same. `None`: no venue fills it.
+pub(crate) fn venue_for_flow_ask(m: &Markets, ledger: &Ledger, slot: u64, goods: u64, ask: &Ask) -> Option<(Root, FlowFill)> {
+    let is_open = |home: &Root, open: &AutopoieticLeg| {
+        let (book, terms) = (wide(&short(&open.before.commitment())), wide(&short(&open.key.digest())));
+        ledger.get(home).and_then(Account::as_vk).is_some_and(|v| v.commitment == book && v.vk == terms)
+    };
+    let fills = m.venues.iter().filter(|(home, open)| is_open(home, open)).filter_map(|(home, open)| Some((*home, open.before.flow_fill(&open.key, slot, goods, ask)?)));
+    fills.fold(None, |best: Option<(Root, FlowFill)>, next| match best {
+        Some(b) if b.1.paid >= next.1.paid => Some(b),
+        _ => Some(next),
+    })
 }
 
 /// Aggregated `DarkLadder` depth view (preserving tap-out-only observation by never exposing owner paths).

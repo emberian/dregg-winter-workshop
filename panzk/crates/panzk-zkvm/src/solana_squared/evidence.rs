@@ -2049,7 +2049,12 @@ impl Backend<Proof> for Verifier<'_> {
             Proof::ScoringDealer(p) if self.name(&p.key.digest()) == *vk => p.check(&|d| self.name(d), st),
             Proof::DarkLadder(p) if self.name(&p.key.digest()) == *vk => p.check(&|d| self.name(d), st, &self.usage(vk, st)),
             Proof::AutopoieticVenue(p) if self.name(&p.key.digest()) == *vk => match self.form {
-                Form::Step(of) => p.check(&|d| self.name(d), st, &of.instance(), &self.world.seen),
+                // A trade of the venue's may be what a flow curve's batch crossed its residual with: a step ledger's receiver looks at a transaction's legs together.
+                Form::Step(of) => p.check(&|d| self.name(d), st, &of.instance(), &self.world.seen).map(|()| {
+                    if let Some((asset, lamports, tokens)) = p.trade_of(st) {
+                        self.orders.traded(st.tx, asset, lamports, tokens);
+                    }
+                }),
                 Form::Kernel(chain) => p.check_kernel(st, &step::short(&chain.digest()), &self.world.seen),
             },
             Proof::EvmAccount(p) if self.name(&p.terms.vk()) == *vk => {

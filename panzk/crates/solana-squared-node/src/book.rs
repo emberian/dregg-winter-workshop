@@ -84,6 +84,7 @@ use panzk_zkvm::solana_squared::step::claims::stripped;
 use panzk_zkvm::solana_squared::step::l1_claims;
 use panzk_zkvm::solana_squared::step::settle::header_of;
 use panzk_zkvm::solana_squared::step::stuck::{StuckProof, taken};
+use panzk_zkvm::solana_squared::autopoietic_venue::{AutopoieticLeg, AutopoieticMove};
 use panzk_zkvm::solana_squared::step::{Auth, Batch, LIMIT, Ledger, Moves, ProvingTape, Root, Signature, StepError, StepLeg, Transaction, home_of, narrow, short, sig_ok, tx_of, wide};
 use panzk_zkvm::solana_squared::vault::{self, FloorRegistry};
 use panzk_zkvm::solana_squared::{Account, Deposit, Digest, NATIVE, net, solana_key};
@@ -1143,6 +1144,14 @@ pub struct FlowFees {
     pub crossed: [u64; 2],
     /// Whether they crossed with resting dark-ladder liquidity, and not with the pool.
     pub ladder: bool,
+    /// The self-funding venue that they crossed with, by its address in hex, where it paid more than the pool and the dark ladder ([`markets::venue_for_flow_ask`]); the fee that
+    /// the venue took of the crossing, `κG + κ'R` of what moved; and what of that fee came back to the batch. The rest is the venue's shares' and its two pots'.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub venue: Option<String>,
+    #[serde(default)]
+    pub venue_fee: u64,
+    #[serde(default)]
+    pub venue_back: u64,
     /// What the account gave for them, and what it was paid: lamports for tokens where grains were bought, tokens for lamports where they were sold.
     pub gave: u64,
     pub paid: u64,
@@ -1169,6 +1178,7 @@ impl FlowClearedSummary {
             "venue": self.venue_id_hex, "seq": dec(self.log_seq), "orders": self.order_count, "tick": self.clearing_tick, "lots": dec(self.matched_lots), "fee": dec(self.fee),
             "crossedIn": dec(x.crossed[0]), "crossedOut": dec(x.crossed[1]), "ladder": x.ladder, "gave": dec(x.gave), "paid": dec(x.paid), "owed": dec(x.owed),
             "poolFee": dec(x.pool_fee), "withheld": dec(x.withheld), "settlerFee": dec(x.settler_fee),
+            "selfFundingVenue": x.venue, "venueFee": dec(x.venue_fee), "venueBack": dec(x.venue_back),
             "reserveGain": x.reserve_gain.map(|n| n.to_string()), "reserve": x.reserve.map(dec), "unclaimed": dec(x.unclaimed),
         })
     }
@@ -1909,6 +1919,16 @@ pub(crate) struct Work {
     book: names::Book,
     /// The first signature that was not of what it came with, for whoever is told that the ledger refuses it.
     unsigned: Option<String>,
+}
+
+/// With whom the grains cross that a batch's orders of the flow curve do not have of each other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FlowWay {
+    Pool,
+    /// Resting `DarkLadder` liquidity.
+    Ladder,
+    /// The self-funding venue at this address ([`markets::venue_for_flow_ask`]).
+    Venue(Root),
 }
 
 /// The envelope that an action brings.
@@ -3920,16 +3940,15 @@ impl Draft {
         let clears = FlowClear::candidates(&p.ladder, demand);
         let dl_ctx = env.markets.as_ref().zip(self.w.state.markets.as_ref()).filter(|(e, _)| e.dark_ladder_key.asset == p.shielded.asset);
         let reserve = notes.reserve();
-        // What the pool or resting `DarkLadder` pays for an order, the better of the two, and whether it is the ladder.
-        let venue = |ask: &Ask| -> Option<(u64, bool)> {
+        let slot = self.w.slot();
+        // What the pool, resting `DarkLadder` liquidity or a self-funding venue pays for an order, the best of the three, and which it is. Where they pay alike the venue comes
+        // before the ladder and the ladder before the pool.
+        let venue = |ask: &Ask| -> Option<(u64, FlowWay)> {
             let pool_paid = fission::run(&p.amm, &pool, &[*ask]).ok().and_then(|(o, _)| o.paid.first().copied()).filter(|paid| *paid >= ask.least);
             let ladder_paid = dl_ctx.and_then(|(e, m)| markets::clear_dark_ladder_for_flow_ask(e, &m.dark_ladder, *ask)).map(|(_, paid, ..)| paid);
-            match (ladder_paid, pool_paid) {
-                (Some(lp), Some(pp)) if lp >= pp => Some((lp, true)),
-                (Some(lp), None) => Some((lp, true)),
-                (_, Some(pp)) => Some((pp, false)),
-                (None, None) => None,
-            }
+            let venue_paid = self.w.state.markets.as_ref().and_then(|m| markets::venue_for_flow_ask(m, self.w.batch.ledger(), slot, p.shielded.asset, ask));
+            let ways = [pool_paid.map(|n| (n, FlowWay::Pool)), ladder_paid.map(|n| (n, FlowWay::Ladder)), venue_paid.map(|(home, fill)| (fill.paid, FlowWay::Venue(home)))];
+            ways.into_iter().flatten().max_by_key(|w| w.0)
         };
         // The clearing that is paid, and the grains that cross by it: nobody chooses ([`amm::flow_route`]).
         let route = amm::flow_route(&clears, demand, reserve, venue);
@@ -4010,15 +4029,16 @@ impl Draft {
             _ => match amm::FlowCrossing::new(&clear, clear.bought(demand), clear.sold(demand), reserve)? {
                 None => None,
                 Some(x) => {
-                    let (paid, ladder) = venue(&x.ask).ok_or("a pool that does not pay the batch's price")?;
+                    let (paid, way) = venue(&x.ask).ok_or("a pool that does not pay the batch's price")?;
                     if paid < x.owed {
                         return Err("the venue's reserve gives for a clearing where another takes less of it".into());
                     }
-                    Some((x, paid, ladder))
+                    Some((x, paid, way))
                 }
             },
         };
-        let (ask, pool_paid, use_ladder) = crossing.map_or((None, None, false), |(x, paid, ladder)| (Some(x.ask), Some(paid), ladder));
+        let (ask, pool_paid, way) = crossing.map_or((None, None, FlowWay::Pool), |(x, paid, way)| (Some(x.ask), Some(paid), way));
+        let use_ladder = way == FlowWay::Ladder;
         if paid.pool_paid != pool_paid {
             return Err("the pool pays something else".into());
         }
@@ -4047,7 +4067,20 @@ impl Draft {
         let mut proofs = vec![Proof::Shielded(Box::new(m.leg))];
         let mut tx_fee = 0u64;
         if let Some(ask) = ask {
-            if use_ladder {
+            if let FlowWay::Venue(home) = way {
+                // One trade of the venue's, shown by its account's leg as any other: its fee is the shares' and the two pots', and of a purchase's lamports what its whole
+                // lots do not take is the proposer's, as with the dark ladder.
+                let venues = &mut self.w.state.markets.as_mut().ok_or("no venue")?.venues;
+                let open = venues.get(&home).cloned().ok_or("no such venue")?;
+                let fill = open.before.flow_fill(&open.key, slot, asset, &ask).filter(|f| Some(f.paid) == pool_paid).ok_or("the venue does not fill the flow residual as the batch says")?;
+                let (lamports, tokens) = if ask.sell { (-signed(fill.paid)?, signed(fill.gave)?) } else { (signed(fill.gave)?, -signed(fill.paid)?) };
+                legs.push(leg(home, short(&fill.after.commitment()), lamports, (asset, tokens), Auth::Claimed));
+                let action = AutopoieticMove::TradeWithFeeSplit { route: fill.route.clone() };
+                proofs.push(Proof::AutopoieticVenue(Box::new(AutopoieticLeg { key: open.key.clone(), before: open.before.clone(), action })));
+                venues.insert(home, Arc::new(AutopoieticLeg { key: open.key.clone(), before: fill.after, action: AutopoieticMove::TickGauge }));
+                tx_fee = ask.amount - fill.gave;
+                (fees.venue, fees.venue_fee, fees.venue_back) = (Some(hex::encode(address_of(&home))), fill.fee, fill.back);
+            } else if use_ladder {
                 let (me, markets_state) = env.markets.as_ref().zip(self.w.state.markets.as_mut()).ok_or("no dark ladder venue")?;
                 let (after_dl, paid_dl, surplus_fee, dl_leg, dl_res) =
                     markets::clear_dark_ladder_for_flow_ask(me, &markets_state.dark_ladder, ask).ok_or("dark ladder did not clear flow residual")?;
@@ -4159,7 +4192,7 @@ impl Draft {
             if flow.matched_lots > 0 {
                 // Every order that the sums are of is paid, whether it was filled or not. So the block says nothing of who was.
                 clear = self.pay_flow(env, public, prove, &p, of, opened)?.map(|(c, fees)| {
-                    (c, FlowClearedSummary { fee: fees.pool_fee.saturating_add(fees.settler_fee), fees, ..flow })
+                    (c, FlowClearedSummary { fee: fees.pool_fee.saturating_add(fees.settler_fee).saturating_add(fees.venue_fee - fees.venue_back), fees, ..flow })
                 });
             }
             if let Some((c, flow)) = &clear {
@@ -5915,15 +5948,113 @@ mod tests {
         for i in 0..2 {
             assert_eq!(gave[i] + moved[i] + i128::from(reserves[0][i]), got[i] + i128::from(reserves[1][i]), "asset {i}");
             assert_eq!(i128::from(x.reserve_gain[i]), i128::from(reserves[1][i]) - i128::from(reserves[0][i]), "asset {i}");
-            assert_eq!(i128::from(pools[1].holds()[i]) - i128::from(pools[0].holds()[i]), if x.ladder { 0 } else { -moved[i] }, "asset {i}");
+            assert_eq!(i128::from(pools[1].holds()[i]) - i128::from(pools[0].holds()[i]), if x.ladder || x.venue.is_some() { 0 } else { -moved[i] }, "asset {i}");
         }
         assert_eq!((x.reserve, x.unclaimed), (reserves[1], 0));
         let taken = (pools[1].fees - pools[0].fees, pools[1].withheld - pools[0].withheld, after.ledger.fees - before.ledger.fees);
         assert_eq!((x.pool_fee, x.withheld, x.settler_fee), taken);
-        assert_eq!((fc.fee, cleared.fee), (x.pool_fee + x.settler_fee, x.pool_fee + x.settler_fee));
+        let fee = x.pool_fee + x.settler_fee + x.venue_fee - x.venue_back;
+        assert_eq!((fc.fee, cleared.fee), (fee, fee));
         // The record of what crossed is the one the web shows as traded with the pool.
         assert_eq!((cleared.sell, cleared.amount, cleared.paid), (x.crossed[1] != 0, x.gave, x.paid));
         x
+    }
+
+    /// A batch whose orders bought more than they sold crosses with a self-funding venue that sells the pool's asset out of its ladder, where that pays the orders more than
+    /// the pool (Lean `VenueFlowCrossing`). The fill is one trade of the venue's, in the batch's own transaction: the venue's account takes the lamports of whole lots and gives
+    /// the tokens, the orders' notes are the grains at the batch's price, the reserve keeps what the venue gave beyond that, the proposer has the lamports that no whole lot
+    /// took, and the fee is in the venue's books, for its shares and its two pots. A node that starts again and one that follows come to the same. A batch that says the venue
+    /// paid a token more is none.
+    #[test]
+    fn a_batchs_residual_crosses_with_a_self_funding_venue_and_its_fee_is_the_venues() {
+        use crate::demo_seed::market_seed::{House, venue};
+        use crate::markets::holding;
+        use panzk_zkvm::solana_squared::autopoietic_venue::{AutopoieticVenue, Route};
+        let dir = tempfile::tempdir().unwrap();
+        let made = generate_cluster_configs(&KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.path().join("net")) }).unwrap();
+        let m = &made.manifest;
+        let env = |n: u8| Env::new(m, None, &dir.path().join(n.to_string())).unwrap();
+        let (mut sequencer, member) = (env(1), env(2));
+        sequencer.faucet = Some(load_ed25519_signing_key(made.keys_dir.join("faucet.key")).unwrap());
+        let signer = load_ed25519_signing_key(made.keys_dir.join("house.key")).unwrap();
+        let state = DeskState::genesis(&member, m).unwrap();
+        let mut t = Two::new(sequencer, member, state);
+        let pool = t.member.pool.clone().unwrap();
+        let me = t.member.markets.clone().unwrap();
+        assert_eq!(me.asset, pool.shielded.asset, "the venue's ladder sells what the flow curve trades");
+        let first = m.genesis_markets.as_ref().unwrap().deposits().unwrap();
+        t.batch(&[&first[..], &[(pool.faucet, 1 << 44), (address_of(&pool.pool), m.genesis_pool.as_ref().unwrap().pool_lamports)]].concat(), vec![], &[]);
+        let mut who: Vec<Trader> = (0..2).map(Trader::new).collect();
+        let pays = who.iter_mut().map(|w| MempoolAction::ShieldedFaucet { payment_address_hex: hex::encode(w.payee().0) }).collect();
+        assert!(t.batch(&[], pays, &[]).results.iter().all(Result::is_ok));
+
+        // The house founds the venue: 64 shares of a ladder of three bins that begins in the second, and an endowment.
+        let start = venue(&me).unwrap();
+        let home = short(&start.key.home());
+        for _ in 0..2 {
+            let account = t.state.ledger.get(&holding(&me.house, 0)).unwrap().as_vk().unwrap().clone();
+            let h = House { inst: t.member.inst, signer: &signer, account: &account, slot: t.state.ledger.slot + 1 };
+            let opening = t.state.markets.as_ref().unwrap().venues.get(&home).map_or(&start, |l| &**l).clone();
+            let a = t.batch(&[], vec![MempoolAction::Market { act: h.liquidity(opening).unwrap().unwrap() }], &[]);
+            assert!(a.results.iter().all(Result::is_ok), "{:?}", a.results);
+        }
+        let open = |s: &DeskState| s.markets.as_ref().unwrap().venues[&home].before.clone();
+        let key = start.key.clone();
+        assert_eq!((open(&t.state).vault.depth(), open(&t.state).vault.fee_pot), (64, 0));
+        let port = |s: &DeskState, of: &Root| {
+            let v = s.ledger.get(of).unwrap().as_vk().unwrap().clone();
+            [net(&v.port, NATIVE), net(&v.port, pool.shielded.asset)]
+        };
+
+        // The batch of orders a quarter above the pool's price: 80 grains bought of whoever sells them cheapest. The pool would give 412,827 tokens for the 1,840,320
+        // lamports. The venue sells whole lots of 100,000 tokens at 120,000 lamports and its fee.
+        let until = t.state.tip.slot + 3;
+        let orders = [who[0].offer(&t, false, 3 * SOL, 80, until), who[1].offer(&t, true, 300_000_000, 50, until)];
+        let before = t.state.clone();
+        let slot = before.ledger.slot + 1;
+        let ask = Ask { sell: false, amount: 1_840_320, least: 327_680 };
+        let (at, fill) = markets::venue_for_flow_ask(before.markets.as_ref().unwrap(), &before.ledger, slot, pool.shielded.asset, &ask).unwrap();
+        assert_eq!((at, fill.route.clone(), fill.paid), (home, Route::Ladder { delta_lots: 15 }, 1_500_000));
+        // Fifteen lots cost 1,800,000 lamports, and the fee is two parts in a hundred of that and one lamport; of it as many lamports come back as slots went by, ten at the most.
+        assert!(fill.paid > 412_827 && fill.gave <= ask.amount && fill.fee == 36_001 && fill.back <= 10);
+        assert_eq!(fill.gave, 1_800_000 + fill.fee - fill.back);
+        let a = t.batch(&[], orders.iter().map(|o| o.0.clone()).collect(), &[]);
+        assert!(a.results.iter().all(|r| r.as_ref().is_ok_and(|r| r["money"].is_string())), "{:?}", a.results);
+        a.tape.run().unwrap();
+        let clear = FlowPaid::from_bytes(&hex::decode(PublicPart::from_bytes(&a.script.public).unwrap().flow_paid_hex.as_ref().unwrap()).unwrap()).unwrap().clear;
+        let x = flow_audit(&pool, &before, &t.state, &clear, &caps_of(&orders));
+        assert_eq!((x.crossed, x.ladder, x.gave, x.owed, x.paid), ([80, 0], false, ask.amount, ask.least, fill.paid));
+        assert_eq!((x.venue.as_deref(), x.venue_fee, x.venue_back, x.pool_fee), (Some(&hex::encode(address_of(&home))[..]), fill.fee, fill.back, 0));
+        // The venue's account took what its whole lots cost with the fee, and gave the tokens; what was left of the grains' price is the proposer's.
+        let moved = [0, 1].map(|i| port(&t.state, &home)[i] - port(&before, &home)[i]);
+        assert_eq!(moved, [i128::from(fill.gave), -i128::from(fill.paid)]);
+        assert_eq!(x.settler_fee, ask.amount - fill.gave);
+        // The reserve has what the venue gave beyond the batch's price, and the pool had no part in it.
+        assert_eq!((x.reserve_gain, t.state.pool), ([0, (fill.paid - ask.least) as i64], before.pool));
+        // The venue's books are those of the trade: the fee is its shares' and its two pots', less what came back.
+        let (was, is) = (open(&before), open(&t.state));
+        assert_eq!(is, fill.after);
+        let pots = |v: &AutopoieticVenue| v.vault.fee_pot + v.gauge.kernel.bounty + v.gauge.keeper_pot;
+        assert_eq!(pots(&is) - pots(&was) + fill.back, fill.fee);
+        assert!(is.vault.fee_pot > was.vault.fee_pot && is.vault.cum_fee > was.vault.cum_fee);
+        // And its account holds what its books say, in both assets.
+        let says = is.holds(&key);
+        assert_eq!(port(&t.state, &home), [net(&says, NATIVE), net(&says, pool.shielded.asset)]);
+
+        // A node that follows the batch from its public part comes to the same venue and the same record. `Two::batch` has had a member make the batch without proving it, a
+        // node make its state again from the script, and one start again from the state's bytes.
+        let public = PublicPart::from_bytes(&a.script.public).unwrap();
+        let mut another = env(3);
+        another.pool.as_mut().unwrap().flow_key = t.member.pool.as_ref().unwrap().flow_key.clone();
+        let followed = assemble(&mut another, &before, &public, &[], false).unwrap();
+        assert_eq!((open(&followed.after), &followed.after.cleared), (fill.after.clone(), &t.state.cleared));
+        // Whoever says that the venue gave a token more makes no batch.
+        let mut paid = FlowPaid::from_bytes(&hex::decode(public.flow_paid_hex.as_ref().unwrap()).unwrap()).unwrap();
+        assert_eq!(paid.pool_paid, Some(fill.paid));
+        paid.pool_paid = Some(fill.paid + 1);
+        let other = PublicPart { flow_paid_hex: Some(hex::encode(paid.to_bytes())), ..public.clone() };
+        let b = assemble(&mut another, &before, &other, &[], false).unwrap();
+        assert!(b.results.iter().all(Result::is_err), "{:?}", b.results);
     }
 
     /// The keepers' openings of orders made by [`Trader::offer`].

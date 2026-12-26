@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 use dsig_solana_wire::keccak::{HostKeccak256, Keccak256Oracle};
 
 use super::super::Delta;
+use super::super::fission::Ask;
 use super::super::bounty_hunter::supercompile_slbc_slrn;
 use super::super::dark_ladder::{DarkLadderVault, LadderLot};
 use super::super::market_evidence::{BlockAnchor, Blocks};
@@ -539,6 +540,108 @@ fn the_dealer_is_shared_in_kind() {
     assert_eq!(all, vec![300_000_000; 3]);
     // Somebody begins it again.
     w.run("bob", START + EPOCH + 1, open(50, 3)).unwrap();
+}
+
+/// What a batch of a flow curve's orders does not have of each other crosses with the venue (Lean `VenueFlowCrossing`). The ladder buys whole lots back and sells as many as a
+/// purchase's lamports pay for; the fill is a trade like any other, so the leg shows it, the books are kept, and its fee is the shares' and the two pots' to the unit.
+#[test]
+fn a_batchs_residual_crosses_with_the_ladder_and_its_fee_is_the_venues() {
+    let mut w = funded(key());
+    w.run("alice", START, open(2_000, 10)).unwrap();
+    let pots = |v: &AutopoieticVenue| u128::from(v.vault.fee_pot) + u128::from(v.gauge.kernel.bounty) + u128::from(v.gauge.keeper_pot);
+    // The fill of `ask` at `slot`, done by the orders' account: what it gave and has is what the venue's account took and gave.
+    let cross = |w: &mut World, slot: u64, ask: Ask| -> FlowFill {
+        let fill = w.venue.flow_fill(&w.key, slot, DREGG, &ask).unwrap();
+        let (cash, tokens, before) = (w.of("trader", NATIVE), w.of("trader", DREGG), pots(&w.venue));
+        let done = w.run("trader", slot, AutopoieticMove::TradeWithFeeSplit { route: fill.route.clone() }).unwrap();
+        assert_eq!(done.after, fill.after);
+        let (cash, tokens) = (w.of("trader", NATIVE) - cash, w.of("trader", DREGG) - tokens);
+        let (gave, paid) = if ask.sell { (-tokens, cash) } else { (-cash, tokens) };
+        assert_eq!((gave, paid), (fill.gave.into(), fill.paid.into()));
+        assert!(fill.paid >= ask.least && if ask.sell { fill.gave == ask.amount } else { fill.gave <= ask.amount });
+        // The fee is over and above the ladder's price, and all of it is somebody's: the shares', the pot for a lighter circuit, the pot for batches, and what comes back.
+        assert_eq!(pots(&w.venue) - before + u128::from(fill.back), fill.fee.into());
+        assert!(fill.fee > 0 && fill.back <= fill.fee * (w.key.compile_bps + w.key.keeper_bps) / FEE_BPS_DENOM);
+        fill
+    };
+
+    // The orders sold three lots more than they bought: the ladder takes them back at the price of the bin it stands in, and the fee comes off what it pays.
+    let sold = cross(&mut w, START + 1, Ask { sell: true, amount: 3 * LOT, least: 1 });
+    assert_eq!((sold.route.clone(), sold.gave), (Route::Ladder { delta_lots: -3 }, 3 * LOT));
+    let price = w.key.prices[9];
+    assert_eq!(u128::from(sold.paid) + u128::from(sold.fee) - u128::from(sold.back), 3 * u128::from(price));
+    // They bought more than they sold: as many lots as the lamports pay for with the fee, and one more would cost more than there is.
+    let before = w.venue.clone();
+    let bought = cross(&mut w, START + 2, Ask { sell: false, amount: 1_000_000, least: LOT });
+    let Route::Ladder { delta_lots } = bought.route else { panic!("{:?}", bought.route) };
+    assert!(delta_lots > 3 && bought.paid == delta_lots as u64 * LOT && bought.gave <= 1_000_000);
+    let more = before.step(&w.key, START + 2, &sweep(delta_lots + 1), &HERE, &Seen::default()).unwrap();
+    assert!(net(&more.moved, NATIVE) > 1_000_000);
+
+    // What it does not fill: tokens that are no whole lots, more lots than it has sold, a price that it does not pay, another asset, and a venue without shares.
+    let at = START + 3;
+    let none = |w: &World, goods: Asset, ask: Ask| assert_eq!(w.venue.flow_fill(&w.key, at, goods, &ask), None, "{ask:?}");
+    none(&w, DREGG, Ask { sell: true, amount: 3 * LOT + 1, least: 1 });
+    none(&w, DREGG, Ask { sell: true, amount: 40_000 * LOT, least: 1 });
+    none(&w, DREGG, Ask { sell: true, amount: LOT, least: 2 * price });
+    none(&w, DREGG, Ask { sell: false, amount: 1_000_000, least: 100 * LOT });
+    none(&w, DREGG, Ask { sell: false, amount: 1_000, least: 1 });
+    none(&w, 99, Ask { sell: true, amount: LOT, least: 1 });
+    none(&w, NATIVE, Ask { sell: true, amount: LOT, least: 1 });
+    assert_eq!(funded(key()).venue.flow_fill(&key(), at, DREGG, &Ask { sell: true, amount: LOT, least: 1 }), None);
+    // Whoever checks finds the same fill, and one slot later the same again but for the stream to the shares.
+    let ask = Ask { sell: true, amount: 2 * LOT, least: 1 };
+    let (a, b) = (w.venue.flow_fill(&w.key, at, DREGG, &ask).unwrap(), w.venue.flow_fill(&w.key, at, DREGG, &ask).unwrap());
+    assert_eq!(a, b);
+    assert_eq!(w.venue.flow_fill(&w.key, at + 1, DREGG, &ask).unwrap().paid, a.paid);
+}
+
+/// The dealer fills a residual of one of its claims out of its own book, where that moves this claim alone: what it delivers leaves it with nothing of some claim. A fill that would
+/// need whole sets of the other claims is none of a flow curve's, which trades one asset for lamports.
+#[test]
+fn a_batchs_residual_of_a_claim_crosses_with_the_dealers_book() {
+    let claims = vec![501, 502, 503];
+    let mut k = key();
+    k.dealer = Some(DealerSleeve { claims: claims.clone(), states: identity_states_q62(3), b_per_share: 1_000 });
+    let mut w = funded(k);
+    for who in ["alice", "trader"] {
+        claims.iter().for_each(|c| w.give(who, *c, 100_000_000));
+    }
+    w.run("alice", START, open(2_000, 10)).unwrap();
+    let d = w.venue.vault.dealer_state(&w.key).unwrap();
+    let seed = d.quote_fill(vec![700_000, 0, 300_000], vec![0, 0, 0]).unwrap();
+    w.run("alice", START + 1, AutopoieticMove::TradeWithFeeSplit { route: Route::Dealer { fill: seed } }).unwrap();
+    assert_eq!(w.venue.vault.dealer.as_ref().unwrap().inventory, vec![700_000, 0, 300_000]);
+
+    // Orders that sold more of the first claim than they bought: the dealer takes it, and pays what its potential says, less the fee.
+    let ask = Ask { sell: true, amount: 50_000, least: 1 };
+    let fill = w.venue.flow_fill(&w.key, START + 2, 501, &ask).unwrap();
+    let Route::Dealer { fill: f } = &fill.route else { panic!("{:?}", fill.route) };
+    assert_eq!((f.receive.clone(), f.deliver.clone(), fill.gave), (vec![50_000, 0, 0], vec![0; 3], 50_000));
+    assert_eq!(i128::from(fill.paid) + i128::from(fill.fee) - i128::from(fill.back), f.debit);
+    let cash = w.of("trader", NATIVE);
+    let done = w.run("trader", START + 2, AutopoieticMove::TradeWithFeeSplit { route: fill.route.clone() }).unwrap();
+    assert_eq!((done.after, w.of("trader", NATIVE) - cash, w.of(VENUE, 501)), (fill.after.clone(), fill.paid.into(), 750_000));
+
+    // Orders that bought more than they sold: as much of the claim as the lamports pay for, out of what the dealer has of it.
+    let ask = Ask { sell: false, amount: 20_000, least: 1 };
+    let fill = w.venue.flow_fill(&w.key, START + 3, 501, &ask).unwrap();
+    let Route::Dealer { fill: f } = &fill.route else { panic!("{:?}", fill.route) };
+    assert!(f.receive == vec![0; 3] && f.deliver[1..] == [0, 0] && f.deliver[0] == fill.paid && fill.gave <= 20_000 && fill.paid < 750_000);
+    let one_more = w.venue.vault.dealer_state(&w.key).unwrap().quote_fill(vec![0; 3], vec![fill.paid + 1, 0, 0]).unwrap();
+    assert!(-one_more.debit + i128::from(one_more.fee) > 20_000, "one more would cost more than there is");
+    let (cash, had) = (w.of("trader", NATIVE), w.of("trader", 501));
+    let done = w.run("trader", START + 3, AutopoieticMove::TradeWithFeeSplit { route: fill.route.clone() }).unwrap();
+    assert_eq!((done.after, cash - w.of("trader", NATIVE), w.of("trader", 501) - had), (fill.after.clone(), fill.gave.into(), fill.paid.into()));
+
+    // A sale of the claim that the dealer has nothing of would leave it with some of every claim: that takes whole sets, and is no fill. Nor is a claim that is none of its own,
+    // or the ladder's asset where the ladder does not pay the price.
+    assert_eq!(w.venue.flow_fill(&w.key, START + 4, 502, &Ask { sell: true, amount: 10, least: 1 }), None);
+    assert_eq!(w.venue.flow_fill(&w.key, START + 4, 504, &Ask { sell: true, amount: 10, least: 1 }), None);
+    assert_eq!(w.venue.flow_fill(&w.key, START + 4, 502, &Ask { sell: false, amount: 20_000, least: 1 }), None);
+    // With lamports enough the dealer sells all that it has of a claim, and no more.
+    let all = w.venue.flow_fill(&w.key, START + 4, 503, &Ask { sell: false, amount: 100_000_000, least: 1 });
+    assert!(all.as_ref().is_none_or(|f| f.paid == 300_000), "{all:?}");
 }
 
 /// Moves by a generator of numbers: whatever is taken keeps the books, which `World::run` checks after each.
