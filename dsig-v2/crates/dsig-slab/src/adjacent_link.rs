@@ -814,21 +814,26 @@ impl<E: ChallengeField> AdjacentLinkCo<E> {
     fn shift_final_eval<A: Algebra<E>>(&self, a: &mut A, g: &Group, coins: &Coins<E>, gi: usize, point: &[E], v: &[A::V]) -> A::V {
         let (pi, rho) = point.split_at(g.port_vars);
         let tau = &coins.tau[gi];
-        let (mut main, mut chain) = (A::V::from(E::ZERO), A::V::from(E::ZERO));
+        // Record products in wire order before gathering their weighted sums.
+        let mut main = Vec::with_capacity(g.hosts.len());
+        let mut chain = Vec::new();
         let delta0 = eq_at_index(pi, 0);
         let mut off = 0;
         for &k in &g.hosts {
             let h = &self.hosts[k];
             let v = &v[off..off + h.values()];
-            main = main + a.mul(v[0].clone(), v[1].clone() + v[2].clone()) * coins.mu[k];
-            if let Some(mc) = coins.mu_chain[k] {
-                chain = chain + a.mul(v[3].clone(), v[0].clone() + A::V::from(delta0)) * mc;
+            main.push(a.mul(v[0].clone(), v[1].clone() + v[2].clone()));
+            if coins.mu_chain[k].is_some() {
+                chain.push(a.mul(v[3].clone(), v[0].clone() + A::V::from(delta0)));
             }
             off += h.values();
         }
-        let has_chain = g.hosts.iter().any(|&k| self.hosts[k].chain);
-        let out = main * eq_eval(tau, point);
-        if has_chain { out + chain * eq_eval(&tau[g.port_vars..], rho) } else { out }
+        let out = A::V::weighted_sum(main.iter(), g.hosts.iter().map(|&k| coins.mu[k])) * eq_eval(tau, point);
+        if chain.is_empty() {
+            return out;
+        }
+        let chain = A::V::weighted_sum(chain.iter(), g.hosts.iter().filter_map(|&k| coins.mu_chain[k]));
+        out + chain * eq_eval(&tau[g.port_vars..], rho)
     }
 
     /// `[g_0, g_1, ..]` with `g_i = beta^i`.
@@ -1212,7 +1217,7 @@ impl<E: ChallengeField> AdjacentLinkCo<E> {
         }
         let claims = self.lane_claims(g, coins, pi);
         let pows = Self::powers(t.challenge_field(), claims.len());
-        let claimed = claims.iter().zip(&pows).fold(A::V::from(E::ZERO), |acc, ((i, _, _), &b)| acc + sv[*i].clone() * b);
+        let claimed = A::V::weighted_sum(claims.iter().map(|(i, _, _)| &sv[*i]), pows.iter().copied());
         let (rho2, reduced) = hidden::verify_rounds(a, t, LABEL_LANE, claimed, &gp.lane_rounds, g.lane_vars, 2)
             .ok_or(AdjacentLinkError::ProofShape)?;
         let claim = PointerLinkCo::<E>::verify_batch_in(a, layout, &Self::word_claims(g, &claims, &pows, rho, &rho2, reduced), &gp.batch, t)
