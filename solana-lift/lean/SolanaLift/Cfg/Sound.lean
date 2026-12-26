@@ -1,6 +1,12 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
-import SolanaLift.Cfg.Book
+import SolanaLift.Cfg.ReceiverCheck
 import SolanaLift.Path.Bridge
+
+/-!
+The general decoded-witness theorem is `sbpfCfg_receiver_refines_svm` below.
+It validates arbitrary registered regions against the loaded instructions.
+The shorter proof for the conditional return book derives the machine
+transition directly from its arithmetic gates. -/
 
 /-! Circuit refinement of the conditional return book. Its only lookup table
 is the relocated code. No RAM, span or syscall ports exist in these two
@@ -204,3 +210,60 @@ theorem sbpfCfg_circuit_sat_refines_svm
 
 #assert_std_axioms link_values outputs circuit_run sbpfCfg_circuit_sat_refines_svm
 end SolanaLift.Cfg.Branch
+
+namespace SolanaLift.Cfg
+open Receiver
+set_option autoImplicit false
+
+/-- A successful decoded receiver supplies its own table. The input is
+fixed by loading, serialization, features and the public statement. The
+conclusion includes exact tape consumption, unique order and post-state.
+It covers a normal exit with either a zero or nonzero return register. -/
+theorem sbpfCfg_receiver_refines_svm {j : Job} {elf : ByteArray} {k : Codec.Key}
+    {w : Codec.Witness} {t : Table}
+    (key : checkCfgKey k elf = true)
+    (mapped : Path.Mapped j.env.features)
+    (load : Svm.Elf.load (Svm.Elf.configFor j.env.features false) elf = .ok j.loaded)
+    (valid : j.loaded.valid j.env.features false = true)
+    (ser : Svm.serializeParameters (.ofFeatures j.env.features) j.txn j.ix false = .ok j.sr)
+    (accepted : receive j k w = some t) :
+    ∃ xs z, Execution j k w t xs z ∧
+      Svm.bpfExecute j.invoke j.env j.txn j.ix j.cu j.ready false =
+        Svm.bpfReturn (.ofFeatures j.env.features) j.sr z.ctx.txn j.ix false z.observe ∧
+      z.observe.getReg 0 = w.exitCode ∧ z.observe.cu + w.used.toNat = w.budget.toNat ∧
+      Image w true z.observe.mem := by
+  have same := (checkCfgKey_emitted key).2.1
+  have h := receive_accepted mapped (by rw [same]; exact load) valid ser accepted
+  obtain ⟨_,_,xs,z,e⟩ := receiver_sound key h
+  exact ⟨xs,z,e,e.result,e.ended.code,e.ended.units,e.ended.accounts⟩
+
+/-- No two successful openings for this invocation can differ at exit,
+including in saved frames, host context, account permissions or remaining CU. -/
+theorem Execution.deterministic {j : Job} {k k' : Codec.Key} {w w' : Codec.Witness}
+    {t t' : Table} {xs ys : List Visit} {z u : Cut}
+    (a : Execution j k w t xs z) (b : Execution j k' w' t' ys u) :
+    z.observe = u.observe ∧ z.ctx = u.ctx ∧ w.exitCode = w'.exitCode := by
+  have eq := a.run.symm.trans b.run
+  have vm := congrArg Svm.Outcome.vm eq
+  have ctx := congrArg Svm.Outcome.env eq
+  exact ⟨vm,ctx,a.ended.code.symm.trans ((congrArg (fun v : Svm.VmState => v.getReg 0) vm).trans b.ended.code)⟩
+
+/-- Two different groupings of one invocation yield the same observed
+terminal state at the computed table indices, even if the numbers of
+regions differ. -/
+theorem accepted_agree {j : Job} {k k' : Codec.Key} {w w' : Codec.Witness} {elf : ByteArray}
+    {t t' : Table} (key : checkCfgKey k elf = true) (key' : checkCfgKey k' elf = true)
+    (mapped : Path.Mapped j.env.features)
+    (load : Svm.Elf.load (Svm.Elf.configFor j.env.features false) elf = .ok j.loaded)
+    (valid : j.loaded.valid j.env.features false = true)
+    (ser : Svm.serializeParameters (.ofFeatures j.env.features) j.txn j.ix false = .ok j.sr)
+    (left : receive j k w = some t) (right : receive j k' w' = some t') :
+    let z := t (visits k w).length
+    let u := t' (visits k' w').length
+    z.observe = u.observe ∧ z.ctx = u.ctx ∧ w.exitCode = w'.exitCode := by
+  have a := receive_accepted mapped (by rw [(checkCfgKey_emitted key).2.1]; exact load) valid ser left
+  have b := receive_accepted mapped (by rw [(checkCfgKey_emitted key').2.1]; exact load) valid ser right
+  exact Execution.deterministic a.execution b.execution
+
+#assert_std_axioms sbpfCfg_receiver_refines_svm Execution.deterministic accepted_agree
+end SolanaLift.Cfg

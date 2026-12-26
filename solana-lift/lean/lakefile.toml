@@ -184,3 +184,8 @@ root = "SolanaCfgKeyMain"
 [[lean_exe]]
 name = "solana-cfg-wit"
 root = "SolanaCfgWitMain"
+
+# Replay the four mapped CFG paths on the runtime's serialized accounts.
+[[lean_exe]]
+name = "solana-cfg-mapped-test"
+root = "SolanaCfgMappedTest"
