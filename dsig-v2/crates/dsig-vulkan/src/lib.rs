@@ -358,7 +358,8 @@ const KERNELS: [(&[u8], usize, Option<u32>, bool, bool); 104] = [
     (spirv!("keccak_trace"), 3, None, false, false),
     (spirv!("merkle_leaf"), 2, None, false, false),
     (spirv!("merkle_node"), 1, None, false, false),
-    (spirv!("keccak_gkr_grid"), 4, Some(32), true, false),
+    // Both grid variants use 81 × 12 invocations and workgroup barriers, with no subgroup operations.
+    (spirv!("keccak_gkr_grid"), 4, None, false, false),
     (spirv!("ring_ntt"), 4, None, false, false),
     (spirv!("outerlab_decompose_ntt"), 4, None, false, false),
     (spirv!("outerlab_ajtai"), 3, None, false, false),
@@ -453,7 +454,7 @@ const KERNELS: [(&[u8], usize, Option<u32>, bool, bool); 104] = [
     (spirv!("bin_merkle_leaf_keccak"), 2, None, false, false),
     (spirv!("bin_merkle_node_keccak"), 2, None, false, false),
     (spirv!("keccak_gkr_scale_192"), 3, None, false, false),
-    (spirv!("keccak_gkr_grid_192"), 4, Some(32), true, false),
+    (spirv!("keccak_gkr_grid_192"), 4, None, false, false),
     (spirv!("keccak_gkr_lut_192"), 2, None, false, false),
     (spirv!("keccak_gkr_table_192"), 3, None, false, false),
     (spirv!("keccak_gkr_tail_192"), 4, Some(32), true, false),
