@@ -11,6 +11,9 @@ import SolanaLift.LastProof.Cap
   `circuitCap`); with `marks`, a program that logs the units left after each part. The circuit's size and, where it has the opening's lanes,
   the rows of their columns' check are `PanZk.Zkvm.LastProofSteps.colsOf` of the circuit: the lanes by columns in the 64 rows from the
   circuit's base on, by rows in those from the lanes' record on.
+* `solana-lift-last-proof network ROWS DIR`: what a network whose vault takes this circuit's receipts is made with, both of one commitment:
+  `DIR/last_proof.so`, the program, and `DIR/last_proof.name`, the 32 bytes in hex that it writes at byte 8 of a receipt (`circuitName`), which
+  `keygen` puts into the vault.
 * `solana-lift-last-proof cap ROWS OUT`: that commitment alone. -/
 
 open SolanaLift.Asm SolanaLift.LastProof
@@ -39,7 +42,14 @@ def capOf (p : Plan) (C : PanZk.Zkvm.LastProofSteps.Circuit) (H : PanZk.Zkvm.Las
   IO.println s!"the commitment to the circuit's words, {cap.size} bytes: {((← IO.monoMsNow) - start).toFloat / 1000} s"
   return cap
 
-def program (rowsFile out : String) (marks : Bool) : IO UInt32 := do
+/-- The bytes of a circuit's name, in hex. -/
+def nameHex (p : Plan) (cap : ByteArray) : String :=
+  let digit := fun (n : Nat) => "0123456789abcdef".toList.getD n '0'
+  String.ofList <| (circuitName p cap).flatMap fun w => (List.range 8).flatMap fun i =>
+    let b := (w.toNat >>> (8 * i)) % 256
+    [digit (b / 16), digit (b % 16)]
+
+def program (rowsFile out : String) (marks : Bool) (name : Option String := none) : IO UInt32 := do
   let some (p, C, H) ← planOf rowsFile | return 1
   let cap ← capOf p C H
   let made := verifier p cap marks
@@ -52,6 +62,7 @@ def program (rowsFile out : String) (marks : Bool) : IO UInt32 := do
   | .ok made =>
     IO.FS.writeBinFile out made.elf
     IO.println s!"{out}: {made.elf.size} bytes (main {8 * (fs[0]!).len}), heap {heap}"
+    if let some name := name then IO.FS.writeFile name (nameHex p cap ++ "\n")
     return 0
 
 def main (args : List String) : IO UInt32 := do
@@ -65,8 +76,9 @@ def main (args : List String) : IO UInt32 := do
     return 0
   | ["program", rows, out] => program rows out false
   | ["program", rows, out, "marks"] => program rows out true
+  | ["network", rows, dir] => program rows s!"{dir}/last_proof.so" false s!"{dir}/last_proof.name"
   | ["cap", rows, out] =>
     let some (p, C, H) ← planOf rows | return 1
     IO.FS.writeBinFile out (← capOf p C H)
     return 0
-  | _ => IO.eprintln "usage: solana-lift-last-proof plans OUT_DIR | program ROWS OUT.so [marks] | cap ROWS OUT"; return 2
+  | _ => IO.eprintln "usage: solana-lift-last-proof plans OUT_DIR | program ROWS OUT.so [marks] | network ROWS DIR | cap ROWS OUT"; return 2
