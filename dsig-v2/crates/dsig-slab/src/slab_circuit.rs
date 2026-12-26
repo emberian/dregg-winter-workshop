@@ -112,7 +112,8 @@
 //! `10 dst block instance row` (the same for a template row), `11 dst idx` (flat read `idx`, of a
 //! public table, gives `dst` the first word of the entry at its address; Lean `readStep`), `12 dst idx`
 //! and `13 dst block instance row` (a flat or template row with `dst` under `<< 1` on both sides, the one-row
-//! adder of `dst`; Lean `sumDefines` / `sum_unique`).
+//! adder of `dst`; Lean `sumDefines` / `sum_unique`), `14 q r hi lo d` (`q` and `r` are quotient and remainder of
+//! `2^64 hi + lo` by `d`, both `0` unless `hi < d`: the advice of Lean `Dsig.Compiler.SlabDivWide.rows`).
 //! Lean `Circuit.run_eq` says the result is the witness whenever the circuit has one with those
 //! input words; [`LoadedSlabCircuit::check_witness`] still decides whether it has.
 //!
@@ -1713,6 +1714,14 @@ impl LoadedSlabCircuit {
                     }
                     let (x, y) = (w[n], w[d]);
                     (w[q], w[rem]) = if y == 0 { (0, 0) } else { (x / y, x % y) };
+                }
+                14 => {
+                    let (q, rem, hi, lo, d) = (r.u32()?, r.u32()?, r.u32()?, r.u32()?, r.u32()?);
+                    if [q, rem, hi, lo, d].iter().any(|&k| k >= self.num_words) {
+                        return Err(SlabCircuitError::Malformed("run division out of range"));
+                    }
+                    let (n, y) = ((u128::from(w[hi]) << 64) | u128::from(w[lo]), u128::from(w[d]));
+                    (w[q], w[rem]) = if w[hi] < w[d] { ((n / y) as u64, (n % y) as u64) } else { (0, 0) };
                 }
                 11 => {
                     let (dst, idx) = (r.u32()?, r.u32()?);

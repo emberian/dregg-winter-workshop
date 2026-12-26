@@ -1,6 +1,7 @@
 import Dsig.Compiler.SlabCall
 import Dsig.Compiler.SlabDsl
 import Dsig.Compiler.SlabDiv
+import Dsig.Compiler.SlabDivWide
 import Std.Data.HashSet
 import Std.Data.HashMap
 
@@ -18,7 +19,8 @@ of its two operands: `carry_unique`); multiplication row `idx` determines its tw
 from its two operands (`mulDefines`, all four bare words: `mul_unique`); the quotient and
 remainder words of a one-word division (`Dsig.Compiler.SlabDiv.divW`) are determined by its rows
 from the dividend and divisor words (`divOk` re-emits the gadget's rows and finds each in the
-circuit; `divW_sound`);
+circuit; `divW_sound`), and those of a division of two words by one (`Dsig.Compiler.SlabDivWide`,
+`wdivOk`) in the same way;
 a carry row whose carry in is its own masked carries determines `dst` with its mask row
 (`mcarry_unique`); the one-row lane adder of `dst = a + b` in 16-bit lanes determines `dst`
 (`ladd_unique`; `LatticePack.laneRow`);
@@ -58,7 +60,8 @@ is the one-row lane adder of `dst`, `laddRow`: `dst` is `laddWord` of its operan
 `10 dst block instance row` (the same for a template row), `11 dst idx` (flat read `idx`, of a public
 table, gives `dst` the first word of the entry at its address), `12 dst idx` and
 `13 dst block instance row` (a flat or template row that is the one-row adder of `dst`: `sumWord` of its sides
-with `dst` read as zero).
+with `dst` read as zero), `14 q r hi lo d` (`q`, `r` are quotient and remainder of `2^64 hi + lo` by `d`, both `0` unless
+`hi < d`: the advice of `SlabDivWide.rows`).
 -/
 
 namespace Dsig.Compiler.SlabCall
@@ -1008,7 +1011,7 @@ def laddStep (dst : Nat) (r : SlabAndRow) : Step :=
 the carry row of `dst`, instance
 `inst` of family `fam` of call block `block` determines its output words, multiplication row
 `idx` determines its two result words, a one-word division of `n` by `d` determines its
-quotient `q` and remainder `r`, or row `idx` is the carry row of `dst` whose carry in is its
+quotient `q` and remainder `r` (`wdiv`: of the two words `hi`, `lo` by `d`), or row `idx` is the carry row of `dst` whose carry in is its
 masked carries `m`, row `midx` the mask row (`mcarry`; `bmcarry` for template rows `j`, `jm` of
 one instance of a uniform block), or row `idx` is the one-row lane adder of `dst`
 (`ladd`; `bladd` for template row `j` of one instance), or read `idx` of a public table gives `dst`
@@ -1022,6 +1025,7 @@ inductive Def where
   | bcarry (dst block inst j : Nat)
   | mul (idx : Nat)
   | div (q r n d : Nat)
+  | wdiv (q r hi lo d : Nat)
   | mcarry (dst m idx midx : Nat)
   | bmcarry (dst m block inst j jm : Nat)
   | ladd (dst idx : Nat)
@@ -1127,6 +1131,7 @@ def Circuit.step (c : Circuit) (fn : Fns) : Def → Option Step
     | some r => (mulOut r).map fun p => .mul p.1 p.2 r
     | none => none
   | .div q r n d => if divOk c.base q r n d then some (.call divRun [n, d] [q, r]) else none
+  | .wdiv q r hi lo d => if SlabDivWide.wdivOk c.base q r hi lo d then some (.call SlabDivWide.wdivRun [hi, lo, d] [q, r]) else none
   | .mcarry dst m idx midx =>
     match c.base.andRows[idx]?, c.base.andRows[midx]? with
     | some rc, some rm => some (mcarryStep dst m rc rm)
@@ -1194,6 +1199,13 @@ theorem Circuit.step_holds (c : Circuit) (fn : Fns) {canon : Nat → List (BitVe
     · rename_i hd
       cases h
       exact divOk_holds hd hs.1
+    · cases h
+  | wdiv q r hi lo d =>
+    simp only [Circuit.step] at h
+    split at h
+    · rename_i hd
+      cases h
+      exact SlabDivWide.wdivOk_holds hd hs.1
     · cases h
   | mcarry dst m idx midx =>
     simp only [Circuit.step] at h
@@ -1341,6 +1353,7 @@ def Circuit.Ix.step (x : Circuit.Ix) (fn : Fns) : Def → Option Step
     | some r => (mulOut r).map fun p => .mul p.1 p.2 r
     | none => none
   | .div q r n d => if divOk x.c.base q r n d then some (.call divRun [n, d] [q, r]) else none
+  | .wdiv q r hi lo d => if SlabDivWide.wdivOk x.c.base q r hi lo d then some (.call SlabDivWide.wdivRun [hi, lo, d] [q, r]) else none
   | .mcarry dst m idx midx =>
     match x.rows[idx]?, x.rows[midx]? with
     | some rc, some rm => some (mcarryStep dst m rc rm)
@@ -1369,6 +1382,7 @@ theorem Circuit.ix_step (c : Circuit) (fn : Fns) (d : Def) : c.ix.step fn d = c.
   | bladd => simp only [Circuit.Ix.step, Circuit.step, Circuit.ix_blockRow]
   | bsum => simp only [Circuit.Ix.step, Circuit.step, Circuit.ix_blockRow]
   | div => rfl
+  | wdiv => rfl
   | read => rfl
   | _ => simp [Circuit.Ix.step, Circuit.step, Circuit.ix, List.getElem?_toArray]
 
@@ -1494,12 +1508,14 @@ def Circuit.schedule (c : Circuit) (inputs : List Nat) : List Def := Id.run do
   let insts := c.instances
   let muls := c.base.mulRows.toArray
   let divs := c.divisions
+  let wides := SlabDivWide.divisions c.base
   let nR := rows.size
   let nI := insts.size
   let nM := muls.size
   let nD := divs.size
+  let nW := wides.size
   let looks := c.base.shoutReads.toArray
-  let total := nR + nI + nM + nD + looks.size
+  let total := nR + nI + nM + nD + nW + looks.size
   -- the mask rows `⟨d, M, m⟩`, by `(d, m)`
   let mut masks : Std.HashMap (Nat × Nat) Nat := {}
   for idx in [0:nR] do
@@ -1514,6 +1530,7 @@ def Circuit.schedule (c : Circuit) (inputs : List Nat) : List Def := Id.run do
   for (_, _, _, ins, _) in insts do waits := waits.push ins.eraseDups.toArray
   for m in muls do waits := waits.push (linWords m.lhs ++ linWords m.rhs).eraseDups.toArray
   for (_, _, nn, dd) in divs do waits := waits.push [nn, dd].eraseDups.toArray
+  for (_, _, hi, lo, dd) in wides do waits := waits.push [hi, lo, dd].eraseDups.toArray
   for rd in looks do waits := waits.push (linWords rd.addr).eraseDups.toArray
   -- who reads each word, as offsets into one array
   let mut off : Array Nat := Array.replicate (n + 1) 0
@@ -1621,8 +1638,14 @@ def Circuit.schedule (c : Circuit) (inputs : List Nat) : List Def := Id.run do
         defs := defs.push (.div q r nn dd)
         newly := [q, r]
       done := done.set! id true
+    else if id < nR + nI + nM + nD + nW then
+      let (q, r, hi, lo, dd) := wides[id - nR - nI - nM - nD]!
+      if !(known.getD q false && known.getD r false) then
+        defs := defs.push (.wdiv q r hi lo dd)
+        newly := [q, r]
+      done := done.set! id true
     else
-      let idx := id - nR - nI - nM - nD
+      let idx := id - nR - nI - nM - nD - nW
       match (looks[idx]!.vals.head?).bind bareWord? with
       | some dst =>
         if !known.getD dst false && (readStep c.base dst idx).isSome then
@@ -1667,6 +1690,18 @@ private def divDemoRun (n d : BitVec 64) : Nat → BitVec 64 :=
 #guard divDemoRun 47#64 0#64 4 == 0#64 && divDemoRun 47#64 0#64 5 == 0#64
 #guard divDemoRun (BitVec.allOnes 64) 3#64 4 == 0x5555555555555555#64
 
+/-- Words `hi`, `lo`, `d` and `SlabDivWide.rows 0 1 2 3`: the quotient is word 4, the remainder 5. -/
+private def wdivDemo : Circuit :=
+  ⟨{ numWords := 11, pubIoWords := [], andRows := SlabDivWide.rows 0 1 2 3, mulRows := [SlabDivWide.mulRow 2 3] }, []⟩
+
+private def wdivDemoRun (hi lo d : BitVec 64) : Nat → BitVec 64 :=
+  wdivDemo.run (fun _ => none) (wdivDemo.schedule [0, 1, 2]) fun i => [hi, lo, d].getD i 0#64
+
+#guard wdivDemo.runOkFast (fun _ => none) [0, 1, 2] (wdivDemo.schedule [0, 1, 2])
+-- `(2^64 * 6 + 5) / 7` and what is left; no quotient that is a word; a zero divisor
+#guard wdivDemoRun 6#64 5#64 7#64 4 == BitVec.ofNat 64 ((2 ^ 64 * 6 + 5) / 7) && wdivDemoRun 6#64 5#64 7#64 5 == BitVec.ofNat 64 ((2 ^ 64 * 6 + 5) % 7)
+#guard wdivDemoRun 7#64 5#64 7#64 4 == 0#64 && wdivDemoRun 0#64 5#64 0#64 5 == 0#64
+
 /-! ## `SLRN` encoding -/
 
 /-- The number of instance `r` of family `f` of block `k` among the block's instances. -/
@@ -1698,6 +1733,7 @@ def encodeRun (c : Circuit) (inputs : List (Nat × Nat)) (ds : List Def) : ByteA
         | some (lo, hi) => u a [5, lo, hi, idx]
         | none => u a [5, 0, 0, idx]
       | .div q r n d => u a [6, q, r, n, d]
+      | .wdiv q r hi lo d => u a [14, q, r, hi, lo, d]
       | .mcarry dst m idx midx => u a [7, dst, m, idx, midx]
       | .bmcarry dst m k i j jm => u a [8, dst, m, k, i, j, jm]
       | .ladd dst idx => u a [9, dst, idx]
