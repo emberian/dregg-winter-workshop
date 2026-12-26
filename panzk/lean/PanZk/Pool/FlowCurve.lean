@@ -1100,9 +1100,8 @@ structure FlowOrderNttSat
 theorem intNormLe_of_range {B : Nat} {e : Fin 256 → Int} (lo : ∀ i, -(B : Int) ≤ e i) (hi : ∀ i, e i ≤ B) : IntNormLe B e :=
   fun i => by have := lo i; have := hi i; omega
 
-/-- **Whoever has a funded note can make the order**: any short `r`, `ẽ₁`, `ẽ₂` and the ciphertext computed from them satisfy the relation, for
-the note that carries the schedule's tag and covers both sides of it. -/
-theorem flowOrderNttSat_complete (aHat : Fin flowRank → CrtVecFlow) (bAggHat : CrtVecFlow) (collateralPerLot : Nat)
+/-- The NTT formulas satisfy the relation given the funding and noise bounds. -/
+theorem flowOrderNttSat_of_formulas (aHat : Fin flowRank → CrtVecFlow) (bAggHat : CrtVecFlow) (collateralPerLot : Nat)
     (expectedAppTag : FlowStepSchedule → List (BitVec 64)) (rRaw e1Tilde : Fin flowRank → Fin 256 → Int) (e2Tilde : Fin 256 → Int)
     (sched : FlowStepSchedule) (asset owner salt : List (BitVec 64)) (amount : BitVec 64)
     (buy : sumTicks sched.buySteps * collateralPerLot ≤ amount.toNat) (sell : sumTicks sched.sellSteps * collateralPerLot ≤ amount.toNat)
@@ -1113,6 +1112,47 @@ theorem flowOrderNttSat_complete (aHat : Fin flowRank → CrtVecFlow) (bAggHat :
       (crtAdd (crtAdd (crtIntt256 (crtDot bAggHat rHat)) (encodeIntPoly e2Tilde)) (encodeScaledSchedule sched))
       rRaw e1Tilde e2Tilde sched ⟨asset, amount, owner, expectedAppTag sched, salt⟩ :=
   ⟨rfl, rfl, buy, sell, hr, h1, h2, fun _ => rfl, rfl⟩
+
+/-- Construct the public commitment and ciphertext in Lean, checking the opening,
+funding and coefficient bounds before returning them. -/
+def makeFlowOrderNtt (aHat : Fin flowRank → CrtVecFlow) (bAggHat : CrtVecFlow) (collateralPerLot : Nat)
+    (expectedAppTag : FlowStepSchedule → List (BitVec 64)) (rRaw e1Tilde : Fin flowRank → Fin 256 → Int)
+    (e2Tilde : Fin 256 → Int) (sched : FlowStepSchedule) (note : EscrowNoteOpening) :
+    Option (List (BitVec 64) × CrtVecFlow × CrtPoly) :=
+  if note.appTag = expectedAppTag sched ∧
+      sumTicks sched.buySteps * collateralPerLot ≤ note.amount.toNat ∧
+      sumTicks sched.sellSteps * collateralPerLot ≤ note.amount.toNat ∧
+      (∀ k i, (rRaw k i).natAbs ≤ 4) ∧ (∀ k i, (e1Tilde k i).natAbs ≤ 4 + 2 ^ 15) ∧
+      (∀ i, (e2Tilde i).natAbs ≤ 4 + 2 ^ 17) then
+    let rHat : CrtVecFlow := fun k => crtNtt256 (encodeIntPoly (rRaw k))
+    some (note5Commit note.asset note.amount note.owner note.appTag note.salt,
+      fun i => crtAdd (crtIntt256 (crtMatVec aHat rHat i)) (encodeIntPoly (e1Tilde i)),
+      crtAdd (crtAdd (crtIntt256 (crtDot bAggHat rHat)) (encodeIntPoly e2Tilde)) (encodeScaledSchedule sched))
+  else none
+
+/-- For fixed private inputs the Lean constructor returns precisely the satisfying
+public outputs. This statement concerns the Lean computation alone. -/
+theorem flowOrderNttSat_complete (aHat : Fin flowRank → CrtVecFlow) (bAggHat : CrtVecFlow) (collateralPerLot : Nat)
+    (expectedAppTag : FlowStepSchedule → List (BitVec 64)) (rRaw e1Tilde : Fin flowRank → Fin 256 → Int)
+    (e2Tilde : Fin 256 → Int) (sched : FlowStepSchedule) (note : EscrowNoteOpening)
+    (cm : List (BitVec 64)) (u : CrtVecFlow) (w : CrtPoly) :
+    makeFlowOrderNtt aHat bAggHat collateralPerLot expectedAppTag rRaw e1Tilde e2Tilde sched note = some (cm, u, w) ↔
+      FlowOrderNttSat aHat bAggHat collateralPerLot expectedAppTag cm u w rRaw e1Tilde e2Tilde sched note := by
+  unfold makeFlowOrderNtt
+  split
+  · next ok =>
+    obtain ⟨tag, buy, sell, hr, h1, h2⟩ := ok
+    simp only [Option.some.injEq, Prod.mk.injEq]
+    constructor
+    · rintro ⟨rfl, rfl, rfl⟩
+      exact ⟨rfl, tag, buy, sell, hr, h1, h2, fun _ => rfl, rfl⟩
+    · intro sat
+      exact ⟨sat.cm_eq, (funext sat.u_ntt_rel).symm, sat.w_ntt_rel.symm⟩
+  · next bad =>
+    constructor
+    · intro e; cases e
+    · intro sat
+      exact False.elim (bad ⟨sat.app_tag_eq, sat.buy_funded, sat.sell_funded, sat.r_short, sat.e1_short, sat.e2_short⟩)
 
 theorem crtDot_add_right {k : Nat} (u v1 v2 : CrtVec k) :
     crtDot u (fun i => crtAdd (v1 i) (v2 i)) = crtAdd (crtDot u v1) (crtDot u v2) := by
@@ -1770,7 +1810,7 @@ theorem batch_hint_pad_view_hiding_bijection (su0 su1 : CrtPoly) :
   crtDot_add_right
   crtDot_add_left
   crtDot_matVec_eq_transpose
-  flowOrderNttSat_complete
+  flowOrderNttSat_of_formulas flowOrderNttSat_complete
   flowOrderNttSat_sound
   encodeScaledSchedule_sum_linear
   roundDelta_exact_of_noise_lt_half
