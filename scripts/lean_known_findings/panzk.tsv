@@ -97,13 +97,11 @@ premise never established	PanZk.Solana.Poh.Agree	run: equal hash and mixin
 premise never established	PanZk.Solana.Poh.SameCounts	run: same shape and signature counts; decidable
 premise never established	PanZk.Solana.PohSlab.Joined	run: receipts hold and chain by their public words
 premise never established	PanZk.Solana.PohSlab.SlotReceipts	run: what the slot's receipts must be per entry, checked from public words
-premise never established	PanZk.ToolCall.Established	run: delegation, admission, shape and witnessed relation of a tool call
 premise never established	PanZk.ToolCall.JournalCell.Journals	run: the history's entries are the journal's records in order
 premise never established	PanZk.ToolCall.MeterChained	run: each record's spent is the running meter
 premise never established	PanZk.ToolCall.Opened	run: witnessed records open their contexts at their run positions
 premise never established	PanZk.ToolCall.Planned	run: the journal matches the planned calls one by one
 premise never established	PanZk.ToolCall.SealedEpisode	run: what a receiver checks of an episode's journal: planned calls and a sealed tool run
-premise never established	PanZk.ToolCall.SealedToolRun	run: what a receiver checks of a sealed journal: opened, sealed transcript, admitted grants
 premise never established	PanZk.WitnessedCall.Call.CallCheck.Ok	run: what the verifier checks of a call: shape, layout, parsed statement, record commitments
 premise never established	PanZk.WitnessedCall.Call.JsonRevealOk	run: what the verifier checks of a JSON reveal
 premise never established	PanZk.WitnessedCall.ChunkOk	run: the reader's chunk-size check
@@ -126,7 +124,6 @@ premise never established	PanZk.WitnessedCall.Run.CallsAt	run: each call advice 
 premise never established	PanZk.WitnessedCall.Run.CarryOk	run: a carry is written in the records: earlier committed reveal equals the later hole
 premise never established	PanZk.WitnessedCall.Run.ChainedFrom	run: records linked at consecutive positions of the run
 premise never established	PanZk.WitnessedCall.Run.FoldHashed	run: an input the fold of the roots hashes
-premise never established	PanZk.WitnessedCall.Run.Transcript.Sealed	trust: witnesses exist for the shown transcript, from the soundness of its proof
 premise never established	PanZk.WitnessedCall.Run.Transcript.SealedBy	run: given witnesses, chained calls each holding and carries written; decidable
 premise never established	PanZk.WitnessedCall.TList.NumsOk	run: RFC 8259 number check of template list items
 premise never established	PanZk.WitnessedCall.TObj.NumsOk	run: RFC 8259 number check of template object members
@@ -136,7 +133,6 @@ premise never established	PanZk.WitnessedCall.Text.SpongeStep	run: one sponge st
 premise never established	PanZk.WitnessedCall.Text.TableOk	run: the string-body automaton's table on the heap
 premise never established	PanZk.WitnessedCall.Text.Win	run: the word is a 64-bit window of the bit stream
 premise never established	PanZk.WitnessedCall.ViewOk	run: decided on the template: shown is UTF-8 bytes, committed is 32 bytes
-premise never established	PanZk.WitnessedCall.Witnessed	trust: a witness exists for the shown call instance, from the soundness of its proof
 premise never established	PanZk.ZkHol.HolBase.Extends	run
 premise never established	PanZk.ZkHol.HolBase.Over	run
 premise never established	PanZk.ZkLean.AgileVerifier.Distinct	run
@@ -148,7 +144,6 @@ premise never established	PanZk.ZkLean.ReflectiveTacticBooks.ReceiptFor	run: the
 premise never established	PanZk.ZkLean.ReflectiveTacticBooks.TacticProblem.WF	size: decidable bounds the encoding represents exactly
 premise never established	PanZk.ZkLean.ReflectiveTacticBooks.monLaneValid	size: each 16-bit exponent lane below 2^15
 premise never established	PanZk.ZkLean.SemVmBook.CollisionAmong	trust: located collision among the blocks the run queried
-premise never established	PanZk.ZkLean.SemVmBook.SpongeInjOn	trust: the sponge is injective on the run's finite query set
 premise never established	PanZk.ZkLean.SemVmBook.StrictlySorted128	run: strict 128-bit sortedness, checked by the book
 premise never established	PanZk.ZkLean.SemVmBookSound.CiteCommon	run: what the citation rows read through R_2/R_12 calls
 premise never established	PanZk.ZkLean.SemVmBookSound.ENode	run: the expression row's block is queried and hashes to h
@@ -160,7 +155,6 @@ premise never established	PanZk.ZkLean.SemVmBookSound.IsOp	run: decidable class,
 premise never established	PanZk.ZkLean.SemVmBookSound.LvlsHashed	run: the level list's hash, its blocks queried, levels bounded
 premise never established	PanZk.ZkLean.SemVmBookSound.MemoEntryCert	run: R_6's certification of memo entry j
 premise never established	PanZk.ZkLean.SemVmBookSound.MemoTablePinned	run: the cert arrays match the item certificates, as the book checks
-premise never established	PanZk.ZkLean.SemVmBookSound.NatOk	run: the bundle's Nat constant ids and ops are the environment's
 premise never established	PanZk.ZkLean.SemVmBookSound.NodeSemHashStep	run: R_4's per-node semantic hash with its blocks queried
 premise never established	PanZk.ZkLean.SemVmBookSound.OpenAt	run: R_12 returned the entry record
 premise never established	PanZk.ZkLean.SemVmBookSound.OpenLvlAt	run: R_12 returned the level record
@@ -198,7 +192,6 @@ premise never established	PanZk.ZkLean.SemVmBookSound.RowTyPi	run: the Pi-typing
 premise never established	PanZk.ZkLean.SemVmBookSound.RowTySort	run: the sort-typing row's checks
 premise never established	PanZk.ZkLean.SemVmBookSound.RowZetaFVar	run: the let-variable zeta row's checks
 premise never established	PanZk.ZkLean.SemVmBookSound.RowZetaLet	run: the let zeta row's checks
-premise never established	PanZk.ZkLean.SemVmBookSound.RunFacts	trust: sponge injective and no node/zero preimage among the run's queries; tables checked
 premise never established	PanZk.ZkLean.SemVmBookSound.StepEntryCert	run: R_7's certification of step entry k
 premise never established	PanZk.ZkLean.SemVmBookSound.TypesLeft	run: decidable relation of two fact records
 premise never established	PanZk.ZkLean.SubstRow.Denotes	run: the substitution row's three outputs decode and instantiate
@@ -297,7 +290,7 @@ premise never established	PanZk.Zkvm.SemVmTabBatch.KnownTag	run: decidable tag i
 premise never established	PanZk.Zkvm.ShaOrder.ListBelow	size: every word below the bound
 premise never established	PanZk.Zkvm.SheetpanStepSound.LogConsistentWithXof	run: each logged answer is the XOF of its framed query
 premise never established	PanZk.Zkvm.SheetpanStepSound.ReceiptClaimsSplit	run: how the Rust step verifier assembles its BinPcs claims; no Lean model
-premise never established	PanZk.Zkvm.SheetpanStepSound.SheetpanPcsBundle.WellFormed	trust: CWYZ26 fold soundness at the bundle up to the caller's Merkle event; sizes
+premise never established	PanZk.Zkvm.SheetpanStepSound.SheetpanPcsBundle.WellFormed	trust: CWYZ26 fold soundness at the bundle's query check (Dsig.Spine.CWYZ26_AffineBaseFoldSound, which nothing in the tree proves), up to the caller's Merkle event; wellFormed_of_member gives the member's honesty for the opened word and leaves the two sizes
 premise never established	PanZk.Zkvm.SheetpanStepSound.StepLinkage	run: pinned key, current state, genesis or accepted parent
 premise never established	PanZk.Zkvm.ShieldedPublicLiquidity.ClearHashed	run: the clearing's trace hashed its notes
 premise never established	PanZk.Zkvm.ShieldedPublicLiquidity.IsSwap	run: the act is the swap's leg: ins, outs, moved, even, bounded rest
@@ -308,7 +301,7 @@ premise never established	PanZk.Zkvm.SlotEncryption.Recovers	to prove: of the ci
 premise never established	PanZk.Zkvm.SolanaSquared.AllHomed	run
 premise never established	PanZk.Zkvm.SolanaSquared.Book.Agrees	run: L1's precompile accepted the holder's signature on the consent
 premise never established	PanZk.Zkvm.SolanaSquared.Book.BackFrom	run: decidable numbering of what goes back
-premise never established	PanZk.Zkvm.SolanaSquared.Book.BookLeaf	trust: the shown leaf proof's statement: a book step with held claims
+premise never established	PanZk.Zkvm.SolanaSquared.Book.BookLeaf	trust: of the leaves a recursion took in (book_claim_unrefuted), that each leaf proof has a run of the step book: the extraction; bookLeaf_of_ran gives the leaf of a run in hand with the receiver's discharges and entries
 premise never established	PanZk.Zkvm.SolanaSquared.Book.ClosedStep	run
 premise never established	PanZk.Zkvm.SolanaSquared.Book.Covers	run: the asked set holds the computed queries
 premise never established	PanZk.Zkvm.SolanaSquared.Book.DoneUnder	run: a done path and chain under the ledger root, blocks asked
@@ -338,21 +331,20 @@ premise never established	PanZk.Zkvm.SolanaSquared.Book.Rel	run: the counters st
 premise never established	PanZk.Zkvm.SolanaSquared.Book.Rest	run
 premise never established	PanZk.Zkvm.SolanaSquared.Book.RootIn	run: the blocks up to the state root were asked
 premise never established	PanZk.Zkvm.SolanaSquared.Book.RunsHere	run
-premise never established	PanZk.Zkvm.SolanaSquared.Book.Sound	trust: the proof system, for the step book's keys
+premise never established	PanZk.Zkvm.SolanaSquared.Book.Sound	trust: the proof system, for the step book's keys: that a check which finished has a run of the book; sound_of_runs gives Sound where the finished check is of a run (StepRan)
 premise never established	PanZk.Zkvm.SolanaSquared.Book.SpendSeen	trust: the proof system and the vault reading of the notes, for a note exit of an amount below 2^64; payment_of_trace gives the opening from a satisfying trace
 premise never established	PanZk.Zkvm.SolanaSquared.Book.StateIn	run: the state's tree blocks were asked and mints registered
 premise never established	PanZk.Zkvm.SolanaSquared.Book.Tree.Ok	run
 premise never established	PanZk.Zkvm.SolanaSquared.Book.TreeIn	run: the tree's blocks were asked
 premise never established	PanZk.Zkvm.SolanaSquared.Book.WriteOk	run: decidable shape of a written block
 premise never established	PanZk.Zkvm.SolanaSquared.Book.movesL1	run: what L1 compares before it moves by one proof
-premise never established	PanZk.Zkvm.SolanaSquared.Closing.Proofs	trust: a tree of proofs whose batch leaves are IsRun, the soundness of their proofs
+premise never established	PanZk.Zkvm.SolanaSquared.Closing.Proofs	trust: that the proofs under a root are a tree of runs of the emitted books: getting it from the root's proof is the extraction (StraightlineTreeReduction.NodeSound); its batches are runs of the step book, and tree_runs and Runs.shown say what it states
 premise never established	PanZk.Zkvm.SolanaSquared.Closing.ProvenBy	run
-premise never established	PanZk.Zkvm.SolanaSquared.Closing.ShownBy	trust: what a closing run shows of a claim, held by Runs over Proofs, whose leaves are IsRun
 premise never established	PanZk.Zkvm.SolanaSquared.Closing.Traded	run
-premise never established	PanZk.Zkvm.SolanaSquared.Fold.Folded	trust: a tree of fold runs whose leaves are IsRun, the soundness of their proofs
-premise never established	PanZk.Zkvm.SolanaSquared.Fold.IsRun	trust: a child proof states a run of the step book, which is the soundness of its proof under the book's keys (Book.Sound)
+premise never established	PanZk.Zkvm.SolanaSquared.Fold.Folded	trust: that the proofs under a fold are a tree of runs of the emitted books (the extraction, as Closing.Proofs); BookRuns.folded gives Folded of such a tree
+premise never established	PanZk.Zkvm.SolanaSquared.Fold.IsRun	trust: of a fold's children and a span's leaves (fold_is_run, RecursiveSpan's leafSound), that each child proof has a run of the step book: the extraction; isRun_of_semantics gives it of a run in hand
 premise never established	PanZk.Zkvm.SolanaSquared.Homed	run
-premise never established	PanZk.Zkvm.SolanaSquared.KernelStep	trust: one kernel step between headers, the statement of the shown leaf proof
+premise never established	PanZk.Zkvm.SolanaSquared.KernelStep	trust: of the leaves a recursion took in (proven_claim_unrefuted), the statement of each shown leaf proof; KernelStep.of_apply gives it of the kernel's own step and kernelStep_of_leaf of a BookLeaf of one action
 premise never established	PanZk.Zkvm.SolanaSquared.MarketRule.Rule.Proved	run
 premise never established	PanZk.Zkvm.SolanaSquared.Mempool.Vouched	run: count of holders that signed the word
 premise never established	PanZk.Zkvm.SolanaSquared.PartitionMarket.Batches.Roomy	run
@@ -404,10 +396,9 @@ premise never established	Solana.MarketAccount.Left	run
 premise never established	Solana.MarketAccount.Wrote	run
 premise never established	Solana.PohChain.OpensLast	run: the checkpoint's bank hash from parent, count and last blockhash
 premise never established	Solana.PohChain.Receipt	run: a chain receipt whose banks' entries are given
-premise never established	Solana.QAx.CallsEqsHold	trust: wiring sumcheck at the shown certificate's table
-premise never established	Solana.QAx.CallsHold	trust: outputs and free bytes under which every call holds, from the shown wiring
-premise never established	Solana.QAx.CertTableSound	trust: of the shown receipt r, its table's rows and equations
-premise never established	Solana.QAx.KeccakRows	trust: Keccak-GKR at the shown committed table
+premise never established	Solana.QAx.CallsEqsHold	trust: wiring sumcheck at the shown certificate's table; dsig_agg::wiring's sumcheck over blockInfo has no Lean model (Dsig.Spine.Wiring has copies and constants of one bit, a chained block's equations have three terms)
+premise never established	Solana.QAx.CertTableSound	trust: of the shown receipt r, its table's rows and equations; QAxGkr.keccakRows_or_gkr_bound bounds the rows by the Keccak-GKR's error, over coins and given the boundary claims
+premise never established	Solana.QAx.KeccakRows	trust: Keccak-GKR at the shown committed table: keccakRows_or_gkr_bound bounds by gkrErr/|S| the coins on which verifyGkr accepts a table that is not KeccakRows with both boundary claims true; the opening behind those claims and Fiat-Shamir are outside; keccakRows_of_states is the table of a prover that ran the permutation
 premise never established	Solana.SlotChain.RootInv	run: a chain of banks between the two hashes with boundary preimages
 premise never established	Solana.SlotChain.SlotStart	run: a leaf's start words are a proved bank-circuit statement
 premise never established	Solana.SlotReceipt.BatchReceived	trust: the shown Ed25519 batch proof's statement on these signatures
