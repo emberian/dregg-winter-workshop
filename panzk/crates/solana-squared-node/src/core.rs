@@ -89,6 +89,7 @@ use crate::seats::{Gift, Holder, Sitting};
 use crate::terms::{KeyJob, MadeKeys, Terms, read_steps};
 use crate::slots::{self, SlotKeys};
 use crate::tickets::{SlabKeys, Tickets};
+use panzk_zkvm::solana_squared::focil::FocilInclusionList;
 use crate::wal::{ReplayState, Wal, WalRecord};
 use crate::wire::{
     self, BatchNotes, BinReader, BinWriter, DoorsQuery, PeerId, ProverJob, ProverOutput, RpcRequest, RpcResponse, WireMsg, WsEvent, decode_availability, encode_availability,
@@ -506,6 +507,11 @@ fn keep<T>(m: &mut BTreeMap<u64, T>, seq: u64, v: T) {
     while m.len() > KEPT {
         m.pop_first();
     }
+}
+
+/// A list of what a batch is to have, for whoever checks it by.
+fn list_msg(list: &FocilInclusionList, actions: Vec<wire::MempoolAction>) -> WireMsg {
+    WireMsg::InclusionList { list_hex: hex::encode(list.to_bytes()), actions }
 }
 
 /// The published batch `seq`, or a sample of it, for whoever asks a node that keeps them.
@@ -1705,11 +1711,12 @@ impl Role {
 
 /// Whether two messages ask to have the same proofs checked.
 fn is_same(a: &NodeIn, b: &NodeIn) -> bool {
-    use WireMsg::{CertifySettledBatch as Certify, SubmitProverOutput as Submit};
+    use WireMsg::{CertifySettledBatch as Certify, ProposeAnchor as Inputs, SubmitProverOutput as Submit};
     use ProverOutput::OffchainStepBatch as Batch;
     match (a, b) {
         (NodeIn::Net { from, msg: Certify { settled_wire_hex: x, sequencing: s, .. } }, NodeIn::Net { from: g, msg: Certify { settled_wire_hex: y, sequencing: t, .. } }) => (from, x, s) == (g, y, t),
         (NodeIn::Net { from, msg: Submit { output: Batch { settled_wire_hex: x, .. } } }, NodeIn::Net { from: g, msg: Submit { output: Batch { settled_wire_hex: y, .. } } }) => (from, x) == (g, y),
+        (NodeIn::Net { from, msg: Inputs { inputs_hex: x, seq, won_hex: w } }, NodeIn::Net { from: g, msg: Inputs { inputs_hex: y, seq: n, won_hex: v } }) => (from, x, seq, w) == (g, y, n, v),
         _ => false,
     }
 }
@@ -1856,7 +1863,7 @@ impl NodeCore {
         };
         // What has a stranger's proofs in it, and is taken whole or not at all.
         let waits = match &input {
-            NodeIn::Net { msg: WireMsg::CertifySettledBatch { .. } | WireMsg::SubmitProverOutput { .. }, .. } | NodeIn::ProverCompleted(_) => true,
+            NodeIn::Net { msg: WireMsg::CertifySettledBatch { .. } | WireMsg::ProposeAnchor { .. } | WireMsg::SubmitProverOutput { .. }, .. } | NodeIn::ProverCompleted(_) => true,
             NodeIn::ClientRpc { req, .. } => matches!(req, RpcRequest::JudgeVerifier { .. } | RpcRequest::JudgeImprovement { .. }),
             _ => false,
         };
@@ -2128,6 +2135,10 @@ impl NodeCore {
                     return Ok(out);
                 }
                 _ => Err("the sequencer takes actions".into()),
+            },
+            RpcRequest::ListAction { action } => match &mut self.of {
+                Role::Committee(s) => s.list_action(c, action),
+                _ => Err("a member of the committee lists actions".into()),
             },
             RpcRequest::GetTicketKeys { seq, round, ticket } => match &mut self.of {
                 Role::Sequencer(s) => return Ok(s.ticket_keys(c, req_id, seq, round, ticket)),

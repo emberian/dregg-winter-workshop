@@ -2073,10 +2073,11 @@ impl Work {
             if self.book.is_empty() {
                 return env.has_room(&self.batch, vec![]);
             }
-            let mut w = self.clone();
-            let doors = w.state.doors_digest(env);
-            w.book.seal(&mut w.state.names, &w.state.studio, &doors, &mut w.batch, w.state.seq)?;
-            env.has_room(&w.batch, w.book.published())
+            let mut batch = self.batch.clone();
+            let mut names = Arc::clone(&self.state.names);
+            let doors = self.state.doors_digest(env);
+            self.book.seal(&mut names, &self.state.studio, &doors, &mut batch, self.state.seq)?;
+            env.has_room(&batch, self.book.published())
         })
     }
 
@@ -2189,10 +2190,8 @@ impl Work {
 
     /// Register a key that may be there already. An account under one that is not is refused when it is made.
     pub(crate) fn register(&mut self, vk: Root) {
-        let mut b = self.batch.clone();
-        if b.register(vk).is_ok() {
-            self.batch = b;
-        }
+        // Batch::register checks the entry and its place before writing either tree or tape.
+        let _ = self.batch.register(vk);
     }
 
     fn transfer(&mut self, action: &MempoolAction) -> Result<(), String> {
@@ -3295,7 +3294,10 @@ impl Draft {
 /// copy of `w`. So a batch has no action that its proof or a member of the committee would refuse.
 fn tried<R>(env: &mut Env, w: &Work, f: impl Fn(&Env, &mut Work) -> Result<R, String>) -> Result<(Work, R), String> {
     let alone = |env: &mut Env| {
-        let mut alone = Work { batch: Batch::new(env.inst, w.batch.ledger()), proofs: vec![], unsigned: None, ..w.clone() };
+        let mut alone = Work {
+        batch: Batch::new(env.inst, w.batch.ledger()), proofs: vec![], state: w.state.clone(),
+        gone: vec![], book: w.book.clone(), l1_sealed: vec![], unsigned: None,
+    };
         f(env, &mut alone)?;
         // The vault program pays no exit to the vault itself (`bridge::claim`), so whoever sent lamports there would have lost them, and the batch's settler the rent of its record. That is so whatever
         // kind of action it is that they leave by.
@@ -3496,9 +3498,10 @@ fn run(env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[Unsealed], 
         .collect();
 
     // (4) FlowCurve homomorphic `AggregateExcessDemand` reconstruction + venue clearing (`DarkLadder` / `ScoringDealer` / AMM)
-    let (w, trades_snapshot) = (d.w.clone(), d.results.clone());
+    let rollback = (!(d.swaps.is_empty() && d.trades.is_empty())).then(|| (d.w.clone(), d.results.clone()));
     if let Err(e) = d.net(env, public, prove) {
-        (d.w, d.results) = (w, trades_snapshot);
+        let Some((w, results)) = rollback else { return Err(e) };
+        (d.w, d.results) = (w, results);
         for idx in d.swaps.iter().filter_map(|s| s.item).chain(d.trades.iter().filter_map(|t| t.item)) {
             if let Some(slot) = d.results.get_mut(idx) {
                 *slot = Err(format!("the pool did not trade: {e}"));

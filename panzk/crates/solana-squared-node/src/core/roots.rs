@@ -439,12 +439,15 @@ impl Roots {
     }
 
     /// The first of the joined batches that lie before `seq` without a gap, in one epoch and under no root: where the settlement that has `seq` begins, as far as is known.
-    fn begins(&self, mut seq: u64) -> u64 {
+    fn begins(&self, mut seq: u64, prior: Option<(u64, u64)>) -> u64 {
         let epoch = self.batches.get(&seq).map(|b| b.epoch);
         while let Some(n) = seq.checked_sub(1)
             && self.batches.get(&n).is_some_and(|b| b.how == How::Joined && Some(b.epoch) == epoch)
             && !self.is_under(n)
         {
+            if let Some((at, start)) = prior && at == n {
+                return start;
+            }
             seq = n;
         }
         seq
@@ -453,16 +456,19 @@ impl Roots {
     /// The folds that can be made at once, the smallest first, and before the others those that a settlement with a goal is made of: those of the tree of what settles together, wherever that will end. No two of them have a batch in common, and none is ever in another's way, so it does not
     /// matter to what provers have in hand which of them others take.
     fn folds(&self) -> Vec<Task> {
+        let mut prior = None;
         let mut all: Vec<Task> = self
             .parts
             .values()
             .zip(self.parts.values().skip(1))
             .filter(|(p, q)| {
                 let (a, mid, b) = (p.first, q.first, q.last + 1);
+                let start = self.begins(a, prior);
+                prior = Some((a, start));
                 let (lo, hi) = match self.goal {
-                    Some(e) if a < e => (self.begins(a), e),
-                    Some(e) => (self.begins(a).max(e), OPEN),
-                    None => (self.begins(a), OPEN),
+                    Some(e) if a < e => (start, e),
+                    Some(e) => (start.max(e), OPEN),
+                    None => (start, OPEN),
                 };
                 is_node(lo, hi, a, b) && split(a, b) == mid && p.adjacent(q, self.most) && p.told.plan().then(&q.told).is_some()
             })

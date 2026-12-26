@@ -30,6 +30,7 @@ use panzk_zkvm::solana_squared::batch::Availability;
 use panzk_zkvm::solana_squared::blind_seq::{Lane, MOST_SLOT_ORDERS, Phase, Reservation, SealedOrder, Vote};
 use panzk_zkvm::solana_squared::economics::{Answer, Desk, Prices, Risk};
 use panzk_zkvm::solana_squared::operator::Bond;
+use panzk_zkvm::solana_squared::focil::FocilInclusionList;
 use panzk_zkvm::solana_squared::flow_curve::{FlowBatchShare, flow_share_signing_message, reconstruct_excess_demand};
 use dsig_solana_wire::finality::AnchorSeal;
 use panzk_zkvm::solana_squared::samasika::Win;
@@ -54,6 +55,7 @@ use crate::l1_shown::Shown;
 use crate::l1::RUN_SHOWN;
 use crate::slots::{self, slot_fees};
 use crate::anchor::{AnchorVote, MICRO_BATCH_VIEW_TIMEOUT_MS, SealWire, batch_seal};
+use crate::inclusion::{Heard, Lists, listed};
 use crate::inputs::{Inputs, Shows, won_for};
 use crate::l1_proof::{self, Claimed, Takes, Words};
 use crate::tickets::{self, Stock, Ticket, ticket_of};
@@ -583,6 +585,9 @@ pub(super) struct Sequencer {
     bare: Option<u64>,
     /// The next batch's inputs, while the members seal them and open what is to be opened of them.
     sealing: Option<Sealing>,
+    /// What the members want in the next batches, and what of it was offered to the draft of which number.
+    lists: Lists,
+    offered: (u64, BTreeSet<[u8; 32]>),
     /// The number of a batch whose inputs nobody sealed in time: it is made without opening anything.
     unsealed: Option<u64>,
     /// How many batches' inputs a quorum sealed since the start, and how long the last took.
@@ -823,6 +828,8 @@ impl Sequencer {
             moved_ms: 0,
             bare: None,
             sealing: None,
+            lists: Lists::default(),
+            offered: (0, BTreeSet::new()),
             unsealed: None,
             seals: (0, 0),
             seal_ms: c.round_ms,
@@ -1422,6 +1429,9 @@ impl Sequencer {
                 out.extend(self.launch(c, p, vec![])?);
             } else {
                 out.extend(self.take(c)?);
+                if self.sealing.is_none() && self.draft.is_some() {
+                    out.extend(self.take_listed(c)?);
+                }
                 out.extend(self.reserved(wal)?);
                 if self.sealing.is_some() {
                     out.extend(self.seal_on(c, wal)?);
@@ -1456,8 +1466,12 @@ impl Sequencer {
         if self.unsealed == Some(self.head.seq) {
             return self.seal_end(c, wal, None);
         }
-        let public = self.inputs(c, None)?;
-        self.seal(c, public, None)
+        let mut out = self.take_listed(c)?;
+        if !self.checking.values().filter_map(|w| listed(&w.action).ok()).any(|e| self.offered.1.contains(&e.digest)) {
+            let public = self.inputs(c, None)?;
+            out.extend(self.seal(c, public, None)?);
+        }
+        Ok(out)
     }
 
     /// Have `public` sealed. `won`: the slot that this producer won for it. The seats are asked once that is proved.
@@ -1511,6 +1525,35 @@ impl Sequencer {
             out.extend(self.block_of(c, win)?);
         }
         Ok(out)
+    }
+
+    /// Offer the draft all that the members listed for its number and that it has not, once.
+    fn take_listed(&mut self, c: &mut Common) -> Result<Effects, String> {
+        let seq = self.head.seq;
+        if self.offered.0 != seq {
+            self.offered = (seq, BTreeSet::new());
+        }
+        let missing = self.lists.missing(seq, self.draft.as_ref().ok_or("no draft")?.items());
+        let new: Vec<_> = missing.into_iter().filter(|m| self.offered.1.insert(m.0)).collect();
+        if new.is_empty() {
+            return Ok(vec![]);
+        }
+        self.queue.extend(new.into_iter().map(|m| Waits::new((None, m.1))));
+        self.take(c)
+    }
+
+    /// A member's list. What is in it waits as if it had been sent here.
+    fn hear_list(&mut self, c: &mut Common, list: &str, actions: Vec<MempoolAction>) -> Result<Effects, String> {
+        let list = FocilInclusionList::from_bytes(&unhex("a list", list)?).ok_or("not a list")?;
+        let seq = self.head.seq;
+        Ok(match self.lists.hear(c.env.instance, &c.roster, (seq, seq), list, actions)? {
+            Heard::New(actions) if self.queue.len() + self.checking.len() < MOST_WAITING => {
+                self.queue.extend(actions.into_iter().map(|a| Waits::new((None, a))));
+                self.take(c)?
+            }
+            Heard::Twice(two) => two.iter().map(|l| to_all(BroadcastTarget::AllCommittee, super::list_msg(l, vec![]))).collect(),
+            _ => vec![],
+        })
     }
 
     /// The time for what opens a seal.
@@ -2277,7 +2320,10 @@ impl Sequencer {
         let proof = match proof {
             Ok(p) => p,
             Err(e) => {
-                self.queue.extend(m.waiting.into_iter().map(|w| Waits::new((w.req_id, w.action))));
+                for w in m.waiting {
+                    self.unpromise(&w);
+                    self.queue.push_back(Waits::new((w.req_id, w.action)));
+                }
                 return Err(e);
             }
         };
@@ -3226,10 +3272,10 @@ impl Sequencer {
     /// A batch of this node's is certified, by its own gathering or another producer's.
     fn on_cert(&mut self, c: &mut Common, seq: u64, cert: Certificate, msg: WireMsg) -> Result<Effects, String> {
         let Some(q) = self.behind.get_mut(&seq).filter(|q| q.cert.is_none()) else { return Ok(vec![]) };
-        q.cert = Some(cert.clone());
         if let Some(n) = &mut c.notes {
             n.put(seq, &q.a.after.records)?;
         }
+        q.cert = Some(cert.clone());
         c.show(View { header: q.a.header, cert, availability: q.a.availability.clone(), state: q.a.after.clone() });
         let mut out = vec![];
         for w in std::mem::take(&mut q.waiting) {
@@ -3287,8 +3333,10 @@ impl Sequencer {
         }
         if let (Some(s), Some(r)) = (again.filter(|s| s.last > first && s.refused >= MOST_REFUSED), &mut self.roots) {
             r.give_up(first);
+            self.sent = None;
             out.push(NodeEffect::Proofs(prover_market::Event::GivenUp { first, last: s.last }));
             out.push(alert("root_refused", format!("L1 did not take the batches {first} to {} by one proof: they settle one by one", s.last)));
+            return Ok(out);
         }
         let Some((action, last)) = self.next_settlement(c, first)? else { return Ok(out) };
         let now = c.now_ms;
@@ -3503,6 +3551,7 @@ impl Sequencer {
                 self.take(c)
             }
             WireMsg::FetchOpened { seq } => Ok(self.opened.get(&seq).map(|m| send(from, m.clone())).into_iter().collect()),
+            WireMsg::InclusionList { list_hex, actions } if self.turn.is_none() => self.hear_list(c, &list_hex, actions),
             WireMsg::CastAnchorVote { seq, vote_wire_hex } => self.on_sealed(c, wal, from, seq, &unhex("a seal", &vote_wire_hex)?),
             WireMsg::AnchorSealed { seq, named_hex, seal } if matches!(from, PeerId::Producer(_)) => self.leave(c, seq, &named_hex, &seal),
             WireMsg::AnchorSpent { seq, member, orders_hex, tickets } => self.on_spent(c, wal, from, seq, member, &orders_hex, &tickets),

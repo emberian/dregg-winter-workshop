@@ -17,6 +17,7 @@ use ed25519_dalek::{Signer as _, SigningKey};
 use panzk_zkvm::checked;
 use panzk_zkvm::solana_squared::blind_seq::{Ballot, BlindBatch, Member, Phase, StandSnapshot};
 use panzk_zkvm::solana_squared::flow_curve::{FlowEpochKey, FlowSeatSecret};
+use panzk_zkvm::solana_squared::focil::FocilInclusionList;
 use panzk_zkvm::solana_squared::slot_encrypt::Secret;
 use panzk_zkvm::solana_squared::step::Root;
 
@@ -31,13 +32,14 @@ use crate::book::{PublicPart, assemble};
 use crate::config::{RoleConfig, load_secret_32};
 use crate::durable::forget;
 use crate::handover::{self, Above, Closed};
+use crate::inclusion::{Given, Heard, Lists};
 use crate::inputs::{Inputs, Shows, check_opened, won_for};
 use crate::l1_shown::Shown;
 use crate::terms::{KeyJob, MadeKeys, secret_file};
 use crate::slots;
 use crate::tickets::{self, Keys, SlabJob, SlabKeys, ticket_of};
 use crate::wire::{
-    Sequencing, decode_availability, decode_blind_batch, decode_blind_cert, decode_settled_step_batch, decode_ticket_key, decode_ticket_release, encode_blind_cert, encode_registration, encode_ticket_key,
+    MempoolAction, Sequencing, decode_availability, decode_blind_batch, decode_blind_cert, decode_settled_step_batch, decode_ticket_key, decode_ticket_release, encode_blind_cert, encode_registration, encode_ticket_key,
     encode_ticket_release, encode_vote,
 };
 
@@ -45,6 +47,8 @@ use crate::wire::{
 const BALLOTS: u32 = 512;
 /// Settled batches that are in the log before it is cut.
 const SETTLED: u64 = 32;
+/// How often a member sends one list.
+const LISTED: u32 = 5;
 
 pub(super) struct Seat {
     /// Its place in the roster, and its keys by epoch: of this one and the next, as far as they are made.
@@ -69,6 +73,14 @@ pub(super) struct Seat {
     tickets_unwritten: BTreeMap<u64, ([u8; 32], Vec<u8>)>,
     /// The inputs that it signed, of the last batches, and for whom: what it opens is of these, and nobody else says what it is or is told.
     sealed: BTreeMap<u64, (PeerId, Inputs)>,
+    /// What the members want in the next batches, what this one was given for that, and when it last sent it.
+    lists: Lists,
+    given: Given,
+    listed_ms: u64,
+    /// The batch of that list, and how often it was sent.
+    listed: (u64, u32),
+    /// The number after the last that it precommitted: its own state may be some batches behind that.
+    next: u64,
     locked: BTreeMap<u64, Locked>,
     /// What shows L1 the claims of the batches it signed and has not seen published. It checked them, so it takes nobody else's.
     shows: BTreeMap<u64, Shown>,
@@ -170,7 +182,7 @@ impl Seat {
         c.advance(&state)?;
         let closed = c.terms.is_some().then(|| Closed::open(&c.dir)).transpose()?;
         let mut seat = Seat {
-            index, members: BTreeMap::new(), first_secret, closed, over: false, making: None, told_ms: 0, slabs_ms: 0, making_slab: false, forgot: 0, key, said, unwritten: BTreeMap::new(), tickets_unwritten: BTreeMap::new(), sealed: BTreeMap::new(), locked: BTreeMap::new(),
+            index, members: BTreeMap::new(), first_secret, closed, over: false, making: None, told_ms: 0, slabs_ms: 0, making_slab: false, forgot: 0, key, said, unwritten: BTreeMap::new(), tickets_unwritten: BTreeMap::new(), sealed: BTreeMap::new(), lists: Lists::default(), given: Given::default(), listed_ms: 0, listed: (0, 0), next: 0, locked: BTreeMap::new(),
             shows: BTreeMap::new(), follows: Follower::default(), slots: vec![], tickets: None, flow: None, flow_file: None, qax: None, calls: vec![], voted: None, tip: None, asked_ms: 0, ballots: 0,
         };
         // The keys of the epoch it was in are made before it says anything. An epoch that it closed has no secret any more.
@@ -433,7 +445,56 @@ impl Seat {
         out.extend(self.keep_slabs(c).unwrap_or_else(|e| vec![super::alert("tickets", e)]));
         self.cut(c, wal)?;
         out.extend(self.decide(c, wal)?);
+        out.extend(self.send_list(c)?);
         Ok(out)
+    }
+
+    // --- What the sequencer is to take in ([`crate::inclusion`]) ---
+
+    /// Keep an action for this member's next list.
+    pub(super) fn list_action(&mut self, c: &Common, action: MempoolAction) -> Result<Value, String> {
+        if c.chain.is_some() || self.over || !self.sits(c, c.com.roster.epoch) {
+            return Err("this member seals no inputs now: where there are many producers, send it to another".into());
+        }
+        let (s, now) = (c.newest(), self.now(c));
+        let id = self.given.take(action, now)?;
+        self.listed_ms = 0;
+        // What is signed for one slot of the ledger has to be signed for this one: each batch is of the next.
+        Ok(json!({ "listed": hex::encode(id), "from_batch": (now + 1).to_string(), "from_slot": (s.ledger.slot + 2 + (now - s.seq)).to_string() }))
+    }
+
+    /// The number of the batch that is made now, as far as this member knows.
+    fn now(&self, c: &Common) -> u64 {
+        c.newest().seq.max(self.next)
+    }
+
+    /// Send this member's list for the batch after the next, and again while that is so.
+    fn send_list(&mut self, c: &Common) -> Result<Effects, String> {
+        if c.chain.is_some() || !self.sits(c, c.com.roster.epoch) || self.listed_ms != 0 && c.now_ms < self.listed_ms + c.retry_ms() {
+            return Ok(vec![]);
+        }
+        let now = self.now(c);
+        let Some((list, actions)) = self.given.list(&self.key, c.env.instance, self.index as u16, now).cloned() else { return Ok(vec![]) };
+        self.listed_ms = c.now_ms;
+        self.listed = (now + 1, if self.listed.0 == now + 1 { self.listed.1 + 1 } else { 1 });
+        // Where nobody makes a batch, nobody has to hear it for ever.
+        if self.listed.1 > LISTED {
+            return Ok(vec![]);
+        }
+        let m = super::list_msg(&list, actions.clone());
+        self.lists.hear(c.env.instance, &c.roster, (now, now + 1), list, actions)?;
+        Ok(vec![send(PeerId::Sequencer, m.clone()), super::to_all(super::BroadcastTarget::AllCommittee, m)])
+    }
+
+    /// A list of another member. The sequencer has it from here too: a member that sends different ones to the two is found out there.
+    fn hear_list(&mut self, c: &Common, from: PeerId, list: &str, actions: Vec<MempoolAction>) -> Result<Effects, String> {
+        let list = FocilInclusionList::from_bytes(&unhex("a list", list)?).ok_or("not a list")?;
+        let now = self.now(c);
+        Ok(match self.lists.hear(c.env.instance, &c.roster, (now, now + 1), list.clone(), actions)? {
+            Heard::New(actions) if from != PeerId::Sequencer => vec![send(PeerId::Sequencer, super::list_msg(&list, actions))],
+            Heard::Twice(two) if from != PeerId::Sequencer => two.iter().map(|l| send(PeerId::Sequencer, super::list_msg(l, vec![]))).collect(),
+            _ => vec![],
+        })
     }
 
     /// Vote for the last block it was asked for that is on the chain it holds, a moment after it came. A round has its time before the next: a member that prevotes the next precommits nothing in it any
@@ -551,7 +612,7 @@ impl Seat {
     pub(super) fn status(&self, c: &Common) -> Value {
         json!({
             "member": self.index, "has_its_seat": self.sits(c, c.com.roster.epoch), "keys_of_epochs": self.members.keys().collect::<Vec<_>>(), "votes": self.said.committee_votes.len(), "releases": self.said.committee_releases.len(),
-            "headers_signed": self.said.committee_header_sigs.len(), "state_seq": c.newest().seq,
+            "lists": self.lists.counts(), "headers_signed": self.said.committee_header_sigs.len(), "state_seq": c.newest().seq,
         })
     }
 
@@ -592,6 +653,9 @@ impl Seat {
     /// Log a ballot with the stand it leaves, then send it.
     fn cast(&mut self, wal: &mut Wal, to: &[PeerId], old: Option<StandSnapshot>, b: Ballot) -> Result<Effects, String> {
         let seq = b.lane.seq;
+        if b.phase == Phase::Precommit {
+            self.next = self.next.max(seq + 1);
+        }
         let phase_tag = match b.phase {
             Phase::Prevote => 0u64,
             Phase::Precommit => 1u64,
@@ -966,6 +1030,7 @@ impl Seat {
         }
         c.knows_newest();
         let mine = Inputs::read(&c.env, c.tickets.as_deref(), seq, &inputs)?;
+        let public = PublicPart::from_bytes(&inputs)?;
         // What it opened before is another batch's. It opens again only what its log has it gave for this seal.
         let sealed_before = self.said.witness_seals.get(&seq).is_some_and(|s| (s.0, s.1) == (mine.seal.inputs_root, mine.seal.zoda_da_root));
         if self.sealed.get(&seq).is_none_or(|s| (s.0, s.1.seal) != (from, mine.seal)) {
@@ -978,6 +1043,11 @@ impl Seat {
                 // Whoever asks may not have heard: it was for another producer's block, which nobody locked.
                 return Ok(vec![send(from, WireMsg::AnchorSpent { seq, member: self.index, orders_hex, tickets })]);
             }
+            if c.chain.is_none() {
+                c.know_draw(seq);
+                let pre = c.before.get(&seq).or(Some(&c.genesis).filter(|g| g.seq == seq));
+                self.lists.check(&mut c.env, pre, seq, &public)?;
+            }
         }
         let vote = if c.sealers(c.header_before(seq))?.uses_qax() {
             let qax = self.qax.as_ref().ok_or("roster with > 27 seats requires a QAx seat signer")?;
@@ -985,6 +1055,7 @@ impl Seat {
         } else {
             sign_anchor_ed25519_once(wal, &mut self.said, &self.key, self.index as u16, &mine.seal)?
         };
+        self.given.has(&public.items);
         keep(&mut self.sealed, seq, (from, mine));
         Ok(vec![send(from, WireMsg::CastAnchorVote { seq, vote_wire_hex: hex::encode(vote.to_bytes()) })])
     }
@@ -1079,6 +1150,7 @@ impl Seat {
                 Ok(vec![])
             }
             WireMsg::DaSampleReply { .. } => Ok(vec![]),
+            WireMsg::InclusionList { list_hex, actions } => self.hear_list(c, from, &list_hex, actions),
             WireMsg::ProposeAnchor { seq, inputs_hex, won_hex } => self.seal_inputs(c, wal, from, seq, unhex("a batch's inputs", &inputs_hex)?, won_hex.as_deref()),
             WireMsg::AnchorSealed { seq, seal, .. } => self.open_inputs(c, wal, from, seq, &seal),
             WireMsg::FetchTicketColumn { slab, ticket } => {

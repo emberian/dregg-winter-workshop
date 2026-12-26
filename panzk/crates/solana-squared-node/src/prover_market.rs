@@ -24,7 +24,10 @@ pub const OPEN: u64 = 1 << 63;
 
 /// Where the batches `[a, b)`, two or more, are folded: the number strictly between that the largest power of two divides. There is one.
 pub fn split(a: u64, b: u64) -> u64 {
-    let last = b - 1;
+    split_inclusive(a, b - 1)
+}
+
+fn split_inclusive(a: u64, last: u64) -> u64 {
     last & (u64::MAX << (63 - (a ^ last).leading_zeros()))
 }
 
@@ -48,12 +51,12 @@ pub fn is_node(mut lo: u64, mut hi: u64, a: u64, b: u64) -> bool {
 
 /// The folds of the tree of the batches `first` to `last`.
 pub fn folds(first: u64, last: u64) -> Vec<Task> {
-    let (mut all, mut left) = (vec![], vec![(first, last + 1)]);
-    while let Some((a, b)) = left.pop() {
-        if b - a > 1 {
-            let mid = split(a, b);
-            all.push(Task::Fold { first: a, mid, last: b - 1 });
-            left.extend([(a, mid), (mid, b)]);
+    let (mut all, mut left) = (vec![], vec![(first, last)]);
+    while let Some((a, z)) = left.pop() {
+        if a < z {
+            let mid = split_inclusive(a, z);
+            all.push(Task::Fold { first: a, mid, last: z });
+            left.extend([(a, mid - 1), (mid, z)]);
         }
     }
     all
@@ -210,6 +213,8 @@ mod tests {
                 assert!(folds(a, b - 1).iter().all(|f| is_node(a, b, f.first(), f.last() + 1)));
             }
         }
+        assert!(folds(u64::MAX, u64::MAX).is_empty());
+        assert_eq!(folds(u64::MAX - 1, u64::MAX), [Task::Fold { first: u64::MAX - 1, mid: u64::MAX, last: u64::MAX }]);
         assert_eq!([(0, 8), (3, 7), (5, 7), (7, 9), (1, 3)].map(|(a, b)| split(a, b)), [4, 4, 6, 8, 2]);
     }
 

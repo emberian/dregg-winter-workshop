@@ -2739,6 +2739,12 @@ pub enum WireMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         won_hex: Option<String>,
     },
+    /// What a member was given to have in a batch (`FocilInclusionList::to_bytes` in hex), with the actions; or a list that another member signed ([`crate::inclusion`]).
+    InclusionList {
+        list_hex: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        actions: Vec<MempoolAction>,
+    },
     /// A member's signature of them (`anchor::AnchorVote::to_bytes`), which its log has.
     CastAnchorVote {
         seq: u64,
@@ -2913,7 +2919,12 @@ mod packed_halves {
     struct Half(#[serde(with = "super::packed_bytes")] Vec<u8>, #[serde(with = "super::packed_bytes")] Vec<u8>);
 
     pub fn serialize<S: Serializer>(h: &[(Vec<u8>, Vec<u8>); 2], s: S) -> Result<S::Ok, S::Error> {
-        h.clone().map(|(a, b)| Half(a, b)).serialize(s)
+        #[derive(Serialize)]
+        struct BorrowedHalf<'a>(
+            #[serde(serialize_with = "super::packed_bytes::serialize")] &'a [u8],
+            #[serde(serialize_with = "super::packed_bytes::serialize")] &'a [u8],
+        );
+        h.each_ref().map(|(a, b)| BorrowedHalf(a, b)).serialize(s)
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<[(Vec<u8>, Vec<u8>); 2], D::Error> {
@@ -3012,6 +3023,8 @@ pub enum RpcRequest {
     QuoteMarket { of: crate::markets::MarketQuote },
     /// Submit any [`MempoolAction`] to the Sequencer / Gateway.
     SubmitAction { action: MempoolAction },
+    /// `POST /focil`: give an action to a member of the committee, which has the sequencer take it in ([`crate::inclusion`]).
+    ListAction { action: MempoolAction },
     /// Fetch published ticket keys for `(seq, round, ticket)` across all committee members so clients can `blind_seq::seal`.
     GetTicketKeys { seq: u64, round: u8, ticket: u32 },
     /// The members' keys of slot encryption for the next batch, each with its path to the member's root in the manifest.

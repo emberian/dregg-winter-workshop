@@ -14,7 +14,7 @@
 //!
 //! The numbers of a committee are those of the manifest in every epoch. A seat can go to somebody else ([`crate::seats`]): then the roster of each epoch is the state's, and it is known an epoch ahead. In a network of many producers the vault has no committee, and there is no hand-over.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write as _;
@@ -22,7 +22,7 @@ use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use dsig_solana_wire::bridge_vault::Handoff;
+use dsig_solana_wire::bridge_vault::{Handoff, members_root, two_thirds_rule};
 use dsig_solana_wire::keccak::HostKeccak256;
 use panzk_zkvm::solana_squared::blind_seq::Member;
 use panzk_zkvm::solana_squared::operator::{Certificate, Step, follow, signed_by};
@@ -65,6 +65,33 @@ impl Shares {
 /// The entry after `now` when `closing` is the last batch of its epoch and the next roster has the root `members_root` (Lean `nextEntry`).
 pub fn next_entry(now: &Handoff, closing: [u8; 32], members_root: [u8; 32]) -> Handoff {
     Handoff { epoch: now.epoch + 1, prev_entry: now.digest(&HostKeccak256), prev_closing_batch: closing, members_root, ..*now }
+}
+
+/// The entry after `now` for a committee of other members and other numbers: `members` in their order, of whom `fault_bound` may be corrupt, and the least quorum for that. L1 takes it as it
+/// takes any next entry, with a quorum's signatures of the roster that leaves (`Handoff::followed_by`; Lean `CommitteeHandover.a_quorum_hands_over`, whose numbers are any that are sound).
+/// More members than the corrupt ones open a sealed order, and a quorum has as many that are honest.
+///
+/// A node of this network does not go by such an entry yet ([`Terms::learn`]): its state has as many seats in every epoch as the manifest names.
+pub fn next_entry_of(now: &Handoff, closing: [u8; 32], members: &[[u8; 32]], fault_bound: u32) -> Result<Handoff, String> {
+    let n = u32::try_from(members.len()).map_err(|_| "more members than a roster has")?;
+    if members.iter().collect::<BTreeSet<_>>().len() != members.len() {
+        return Err("a key named twice".into());
+    }
+    let quorum = two_thirds_rule(n, fault_bound);
+    let next = Handoff { committee_size: n, fault_bound, quorum, ..next_entry(now, closing, members_root(&HostKeccak256, members.as_flattened())) };
+    if !next.numbers_sound() || quorum <= 2 * fault_bound {
+        return Err(format!("{n} members of whom {fault_bound} may be corrupt have no quorum that a quorum's honest members open orders for"));
+    }
+    Ok(next)
+}
+
+/// The step from `now` to `next`: the signatures of `next` by the members `leaving` of `now`, each with its signer's place. Those that are not such a member's are left out, and
+/// fewer than a quorum of `now` are no step.
+pub fn step_of(now: &Handoff, next: &Handoff, leaving: &[[u8; 32]], signed: impl IntoIterator<Item = (u32, [u8; 64])>) -> Result<Step, String> {
+    let bytes = next.to_bytes();
+    let good: BTreeMap<u32, [u8; 64]> = signed.into_iter().filter(|(i, s)| leaving.get(*i as usize).is_some_and(|k| signed_by(k, &bytes, s))).collect();
+    let step = Step { next: *next, closing: next.prev_closing_batch, cert: Certificate { members: leaving.to_vec(), signatures: good.into_iter().take(now.quorum as usize).collect() } };
+    follow(now, std::slice::from_ref(&step)).map(|_| step).ok_or_else(|| "not the entry after this one, or fewer than a quorum of the members that leave signed it".into())
 }
 
 /// The entries of the vault that this node knows, each with what shows it. They are on its disk.
@@ -328,5 +355,41 @@ mod tests {
         drop(late);
         let late = Terms::open(away.path(), anchor).unwrap();
         assert_eq!((late.last(), late.entry(2), late.entry(4)), (t.last(), t.entry(2), None));
+    }
+
+    /// Four members hand over to seven, and those to five: each entry has the numbers of its own roster, a quorum of the roster that leaves signs it, and whoever walks the entries from the
+    /// first, as L1 and a wallet do, comes to the last. The roster that comes signs nothing that counts.
+    #[test]
+    fn a_committee_hands_over_to_one_of_other_numbers() {
+        let roster = |from: u8, n: u8| -> Vec<SigningKey> { (from..from + n).map(|i| SigningKey::from_bytes(&[i; 32])).collect() };
+        let names = |keys: &[SigningKey]| -> Vec<[u8; 32]> { keys.iter().map(|k| k.verifying_key().to_bytes()).collect() };
+        let rosters = [(roster(1, 4), 1), (roster(11, 7), 2), (roster(21, 5), 1)];
+        let first = names(&rosters[0].0);
+        let anchor = Handoff { instance: [7; 32], epoch: 0, prev_entry: [0; 32], prev_closing_batch: [0; 32], members_root: members_root(&HostKeccak256, first.as_flattened()), committee_size: 4, fault_bound: 1, quorum: 3 };
+        let (mut now, mut steps) = (anchor, vec![]);
+        for (epoch, pair) in (1u8..).zip(rosters.windows(2)) {
+            let ((leaving, _), (coming, corrupt)) = (&pair[0], &pair[1]);
+            let next = next_entry_of(&now, [epoch; 32], &names(coming), *corrupt).unwrap();
+            assert!(now.followed_by(&HostKeccak256, &next, &[epoch; 32]) && next.committee_size as usize == coming.len());
+            let sign = |by: &[SigningKey], n: usize| -> Vec<(u32, [u8; 64])> { (0..).zip(by).take(n).map(|(i, k)| (i, k.sign(&next.to_bytes()).to_bytes())).collect() };
+            let quorum = now.quorum as usize;
+            assert!(step_of(&now, &next, &names(leaving), sign(leaving, quorum - 1)).is_err(), "one fewer than a quorum");
+            assert!(step_of(&now, &next, &names(leaving), sign(coming, coming.len())).is_err(), "the roster that comes");
+            assert!(step_of(&now, &next, &names(coming), sign(coming, coming.len())).is_err(), "under its own name");
+            // A signature of another entry beside a quorum's is left out.
+            let other = (quorum as u32, leaving[quorum % leaving.len()].sign(&now.to_bytes()).to_bytes());
+            let step = step_of(&now, &next, &names(leaving), sign(leaving, quorum).into_iter().chain([other])).unwrap();
+            assert_eq!(step.cert.signatures.len(), quorum);
+            (now, steps) = (next, [steps, vec![step]].concat());
+        }
+        assert_eq!([(now.committee_size, now.fault_bound, now.quorum), (steps[0].next.committee_size, steps[0].next.fault_bound, steps[0].next.quorum)], [(5, 1, 4), (7, 2, 5)]);
+        assert_eq!(follow(&anchor, &steps), Some(now));
+        assert!(follow(&anchor, &steps[1..]).is_none() && read_steps(&write_steps(&steps)).is_some_and(|s| follow(&anchor, &s) == Some(now)));
+        // Numbers that are not sound make no entry: a key twice, and more corrupt members than leave a quorum that opens orders.
+        assert!(next_entry_of(&anchor, [1; 32], &[first[0], first[0], first[1], first[2]], 1).is_err());
+        assert!(next_entry_of(&anchor, [1; 32], &first, 2).is_err() && next_entry_of(&anchor, [1; 32], &first, 1).is_ok());
+        // A node of this network does not go by a committee of other numbers yet.
+        let dir = tempfile::tempdir().unwrap();
+        assert!(Terms::open(dir.path(), anchor).unwrap().learn(&steps).is_err());
     }
 }

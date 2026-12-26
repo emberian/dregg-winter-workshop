@@ -1447,6 +1447,10 @@ impl Server {
             },
             "/market" => self.act(path, body, |b| admitted(b, |b| parse(b).map(|act| MempoolAction::Market { act }))).await,
             "/submit" | "/improve" => self.act(path, body, |b| parse(b)).await,
+            "/focil" => match parse(&body) {
+                Ok(action) => self.asked(RpcRequest::ListAction { action }).await,
+                Err(e) => bad(e),
+            },
             "/faucet" => self.act(path, body, |b| parse::<FaucetRequest>(b).map(|r| MempoolAction::ShieldedFaucet { payment_address_hex: r.address })).await,
             "/swap" => self.act(path, body, |b| admitted(b, |b| parse(b).map(swap_action))).await,
             "/exit" => self.act(path, body, |b| admitted(b, |b| parse(b).map(exit_action))).await,

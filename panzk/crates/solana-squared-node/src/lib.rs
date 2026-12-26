@@ -3,6 +3,7 @@
 //!
 //! * [`core`]: a node of any role as a state machine without I/O; [`book`]: what a locked batch does to the ledger; [`again`]: a batch made again, and a state in parts; [`wal`]: the log it goes by after a restart;
 //! * [`net`]: its HTTP and WebSocket; [`wire`]: the encodings; [`onion`]: wallets' requests through two relays; [`slots`]: orders sealed to a slot; [`health`]: readiness and metrics;
+//! * [`inclusion`]: what the members have the sequencer take in;
 //! * [`names`]: the directory of handles in the ledger; [`names_desk`]: looking one up without saying which;
 //! * [`terms`]: the committees of a vault one after another, [`handover`]: the end of a member's epoch, [`durable`]: records that no stop loses;
 //! * [`l1`]: the vault on Solana, over JSON-RPC or in this process; [`l1_proof`]: its check of a proof, here; [`prove`]: provers outside the network, and [`till`]: what they are paid;
@@ -48,6 +49,7 @@ pub mod handover;
 pub mod health;
 pub mod holder;
 pub mod honest_cores;
+pub mod inclusion;
 pub mod inputs;
 pub mod journey;
 pub mod keystore;
