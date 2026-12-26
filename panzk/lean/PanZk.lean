@@ -387,6 +387,7 @@ import PanZk.ZkLean.SemVmBookTraps
 import PanZk.ZkLean.SemVmBookLeafBounds
 import PanZk.ZkLean.SemVmBookSound
 import PanZk.ZkLean.HolographicEnv
+import PanZk.ZkLean.ZkLeanEntryBoundary
 import PanZk.ZkLean.HolographicVault
 import PanZk.ZkLean.EnvExport
 import PanZk.ZkLean.CertValidator
