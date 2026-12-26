@@ -22,6 +22,57 @@ set_option autoImplicit false
 set_option maxRecDepth 8192
 set_option maxHeartbeats 800000
 
+/-! ### R6 word reductions
+
+Equalities on the complete masks consumed by the region, for arbitrary headers,
+tags and lookup flags. No premise assumes the row was produced by the builder.
+The memory identity concerns the values used by the checker on the same heap.
+The shorter read deliberately uses one fewer arena port. -/
+
+theorem memo_use_bit_exact (shifted : BitVec 64) :
+    maskOf (shifted.getLsbD 0) = neZeroMask64 (shifted &&& 1#64) := by
+  rw [BitVec.and_one_eq_setWidth_ofBool_getLsbD]
+  cases shifted.getLsbD 0 <;> decide
+
+theorem memo_env_masks_exact (kind tag flag : BitVec 64) :
+    let k0 := isZeroMask64 kind
+    let k1 := isZeroMask64 (kind ^^^ 1#64)
+    let k2 := isZeroMask64 (kind ^^^ 2#64)
+    let ty := isZeroMask64 (kind ^^^ 4#64) &&& isZeroMask64 tag
+    let fv := isZeroMask64 (kind ^^^ 6#64) &&& isZeroMask64 (tag ^^^ 5#64)
+    let need := ty ^^^ fv
+    (k0 ^^^ k1 ^^^ k2) = (k0 ||| (k1 ||| k2)) ∧
+    need = (ty ||| fv) ∧
+    (need &&& ~~~(isZeroMask64 flag)) = ((ty ||| fv) &&& neZeroMask64 flag) := by
+  have inv : ~~~(isZeroMask64 flag) = neZeroMask64 flag := by
+    by_cases hz : flag = 0#64 <;> simp [isZeroMask64, neZeroMask64, maskOf, hz]
+  dsimp only
+  constructor
+  · by_cases h0 : kind = 0#64
+    · subst kind; decide
+    by_cases h1 : kind = 1#64
+    · subst kind; decide
+    simp [isZeroMask64, BitVec.xor_eq_zero_iff, maskOf, h0, h1]
+  · suffices h :
+        (isZeroMask64 (kind ^^^ 4#64) &&& isZeroMask64 tag) ^^^
+          (isZeroMask64 (kind ^^^ 6#64) &&& isZeroMask64 (tag ^^^ 5#64)) =
+        (isZeroMask64 (kind ^^^ 4#64) &&& isZeroMask64 tag) |||
+          (isZeroMask64 (kind ^^^ 6#64) &&& isZeroMask64 (tag ^^^ 5#64)) by
+      exact ⟨h, by rw [h, inv]⟩
+    by_cases h4 : kind = 4#64
+    · subst kind; simp [isZeroMask64, maskOf]
+    simp [isZeroMask64, BitVec.xor_eq_zero_iff, maskOf, h4]
+
+theorem memo_read_pair_exact (mem : Heap) (p : BitVec 64) (enabled : Bool) :
+    (if enabled then mem p else (0#64, 0#64)) =
+      (if enabled then ((readHash4 mem p).1, (readHash4 mem p).2.1) else (0#64, 0#64)) := by
+  cases enabled <;> rfl
+
+/-- Both an active citation with higher header bits set and an inactive one. -/
+theorem memo_use_bit_examples :
+    maskOf ((7#64).getLsbD 0) = BitVec.allOnes 64 ∧
+    maskOf ((6#64).getLsbD 0) = 0#64 ∧ neZeroMask64 6#64 ≠ 0#64 := by decide
+
 section MemoFoldElab
 open Lean Meta Elab Tactic
 
@@ -513,8 +564,8 @@ theorem zhMemoSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
         have hE1Bv : BitVec.ofNat 64 (eIdxBv.toNat + 1) = eIdxBv + 1#64 := by rw [← hE1Nat, bv64_ofNat_toNat]
         have hMiss := envTableSorted_lookTy_miss (tbExt := tbExt) hEnvSort
           (eIdx := eIdxBv.toNat) (by rwa [← hE1Nat])
-          (by rw [hEIdxBv, ← hQKeyEq]; simpa [hSTBv, hHit, isZeroMask64, neZeroMask64, maskOf_getLsbD_zero] using hLo)
-          (by rw [hE1Bv, ← hQKeyEq]; simpa [hSTBv, hHit, isZeroMask64, neZeroMask64, maskOf_getLsbD_zero] using hHi)
+          (by rw [hEIdxBv, ← hQKeyEq]; simpa [hSTBv, hHit, isZeroMask64, neZeroMask64, maskOf] using hLo)
+          (by rw [hE1Bv, ← hQKeyEq]; simpa [hSTBv, hHit, isZeroMask64, neZeroMask64, maskOf] using hHi)
         change (match lookTy W eid sA.toNat with | some p => dstBv.toNat == p.2 | none => dstBv.toNat == srcBv.toNat) = true
         rw [hMiss]; simp [congrArg BitVec.toNat ‹dstBv = srcBv›]
       · -- Hit:
@@ -526,12 +577,12 @@ theorem zhMemoSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
         have hELt : eIdxBv.toNat < ((mem (bundlePtr + 13#64)).1 >>> 40).toNat := ‹_›
         have hHitEq := envTableSorted_lookTy_hit (tbExt := tbExt) hEnvSort hEid30 hSA32 hELt
           (vLo := (mem (mem ((mem (bundlePtr + 3#64)).2 + eIdxBv)).2).2)
-          (by rw [hEIdxBv, ← hQKeyEq]; simpa [hSTBv, hHit, isZeroMask64, neZeroMask64, maskOf_getLsbD_zero] using hKeyF)
+          (by rw [hEIdxBv, ← hQKeyEq]; simpa [hSTBv, hHit, isZeroMask64, neZeroMask64, maskOf] using hKeyF)
           (by rw [hEIdxBv])
         change (match lookTy W eid sA.toNat with | some p => dstBv.toNat == p.2 | none => dstBv.toNat == srcBv.toNat) = true
         rw [hHitEq]; dsimp only
         have hDstV : dstBv = (mem (mem ((mem (bundlePtr + 3#64)).2 + eIdxBv)).2).2 := by
-          simpa [hSTBv, hHit, isZeroMask64, neZeroMask64, maskOf_getLsbD_zero] using hDstF
+          simpa [hSTBv, hHit, isZeroMask64, neZeroMask64, maskOf] using hDstF
         simp [congrArg BitVec.toNat hDstV]
     | 1 =>
       have hSTBv : sTag = 1#64 := BitVec.eq_of_toNat_eq hST
@@ -720,8 +771,8 @@ theorem zhMemoSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
         have hE1Bv : BitVec.ofNat 64 (eIdxBv.toNat + 1) = eIdxBv + 1#64 := by rw [← hE1Nat, bv64_ofNat_toNat]
         have hMiss := envTableSorted_lookFv_miss (tbExt := tbExt) hEnvSort hTablesOk hViewFv
           (eIdx := eIdxBv.toNat) (by rwa [← hE1Nat])
-          (by rw [hEIdxBv, ← hQKeyEq]; simpa [hSTBv, hHit, isZeroMask64, neZeroMask64, maskOf_getLsbD_zero] using hLo)
-          (by rw [hE1Bv, ← hQKeyEq]; simpa [hSTBv, hHit, isZeroMask64, neZeroMask64, maskOf_getLsbD_zero] using hHi)
+          (by rw [hEIdxBv, ← hQKeyEq]; simpa [hSTBv, hHit, isZeroMask64, neZeroMask64, maskOf] using hLo)
+          (by rw [hE1Bv, ← hQKeyEq]; simpa [hSTBv, hHit, isZeroMask64, neZeroMask64, maskOf] using hHi)
         change (match lookFv W eid sA.toNat sB.toNat with | some p => dstBv.toNat == p.2 | none => dstBv.toNat == srcBv.toNat) = true
         rw [hMiss]; simp [congrArg BitVec.toNat ‹dstBv = srcBv›]
       · have hHitNe : envLookWord >>> 32 ≠ 0#64 := hHit
@@ -732,12 +783,12 @@ theorem zhMemoSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
         have hELt : eIdxBv.toNat < ((mem (bundlePtr + 13#64)).1 >>> 40).toNat := ‹_›
         have hHitEq := envTableSorted_lookFv_hit (tbExt := tbExt) hEnvSort hTablesOk hEid30 hSrcAr hViewFv hELt
           (vLo := (mem (mem ((mem (bundlePtr + 3#64)).2 + eIdxBv)).2).2)
-          (by rw [hEIdxBv, ← hQKeyEq]; simpa [hSTBv, hHit, isZeroMask64, neZeroMask64, maskOf_getLsbD_zero] using hKeyF)
+          (by rw [hEIdxBv, ← hQKeyEq]; simpa [hSTBv, hHit, isZeroMask64, neZeroMask64, maskOf] using hKeyF)
           (by rw [hEIdxBv])
         change (match lookFv W eid sA.toNat sB.toNat with | some p => dstBv.toNat == p.2 | none => dstBv.toNat == srcBv.toNat) = true
         rw [hHitEq]; dsimp only
         have hDstV : dstBv = (mem (mem ((mem (bundlePtr + 3#64)).2 + eIdxBv)).2).2 := by
-          simpa [hSTBv, hHit, isZeroMask64, neZeroMask64, maskOf_getLsbD_zero] using hDstF
+          simpa [hSTBv, hHit, isZeroMask64, neZeroMask64, maskOf] using hDstF
         simp [congrArg BitVec.toNat hDstV]
     | 6 =>
       have hSTBv : sTag = 6#64 := BitVec.eq_of_toNat_eq hST
@@ -950,4 +1001,8 @@ theorem zhMemoSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
 end PanZk.ZkLean.SemVmBookSound
 
 #assert_std_axioms
+  PanZk.ZkLean.SemVmBookSound.memo_use_bit_exact
+  PanZk.ZkLean.SemVmBookSound.memo_env_masks_exact
+  PanZk.ZkLean.SemVmBookSound.memo_read_pair_exact
+  PanZk.ZkLean.SemVmBookSound.memo_use_bit_examples
   PanZk.ZkLean.SemVmBookSound.zhMemoSrc_satisfies

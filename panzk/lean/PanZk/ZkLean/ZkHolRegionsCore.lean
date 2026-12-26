@@ -161,7 +161,7 @@ elab "sop_toNat_eqs" : tactic => withMainContext do
   for nm in added do
     evalTactic (← `(tactic| try simp only [BitVec.toNat_ofNat] at $(mkIdent nm):ident))
 
-/-- Propagates the decided guard bits of a region: every hypothesis `decide p = true` (or
+/-- Propagates the decided guard bits of a region: every hypothesis `decide p = true`, `x.getLsbD i = true` (or
 `= false`) rewrites the other hypotheses, after `neZeroMask64` / `isZeroMask64` masks are read
 as `decide`, so reads muxed on such a bit become the read itself and guards on it fire or drop.
 The goal is left as it is. -/
@@ -181,7 +181,8 @@ elab "sop_mux_facts" : tactic => withMainContext do
     let ty ← instantiateMVars decl.type
     unless ← isProp ty do continue
     targets := targets.push decl.fvarId
-    if ty.isAppOfArity ``Eq 3 && (ty.getArg! 1).isAppOfArity ``decide 2 then
+    if ty.isAppOfArity ``Eq 3 && ((ty.getArg! 1).isAppOfArity ``decide 2 ||
+        (ty.getArg! 1).isAppOf ``BitVec.getLsbD) then
       let rhs := ty.getArg! 2
       if rhs.isConstOf ``Bool.true || rhs.isConstOf ``Bool.false then
         thms ← thms.add (.fvar decl.fvarId) #[] (mkFVar decl.fvarId)

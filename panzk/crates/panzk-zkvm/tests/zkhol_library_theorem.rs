@@ -478,5 +478,17 @@ fn wf_lex_runs_in_the_book() {
         "theorem pairTheory.WF_LEX: {} primitive steps, {} arena rows, {} memo rows, {} axiom slots, root {}",
         dag.steps.len(), dag.w.ar.len(), dag.w.memo.len(), dag.axs.len(), hex(&theory.theory_root)
     );
-    execute_hol_semvm(&dag, &theory, dag.steps.len() - 1).expect("the book accepts the derivation");
+    let book = zkhol_semvm_program();
+    let memo = &book.regions()[6];
+    assert_eq!(memo.name, "hol_memo");
+    let (exec, _) = execute_hol_semvm(&dag, &theory, dag.steps.len() - 1)
+        .expect("the book accepts the derivation");
+    assert_eq!(exec.activation_counts[6], dag.w.memo.len());
+    println!(
+        "WF_LEX hol_memo: {} activations, {} live words each, {} total live words",
+        exec.activation_counts[6],
+        memo.system.word_count,
+        exec.activation_counts[6] * memo.system.word_count,
+    );
+    assert!(memo.system.word_count <= 340, "hol_memo exceeded its word budget");
 }
