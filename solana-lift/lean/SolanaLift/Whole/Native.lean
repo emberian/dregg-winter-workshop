@@ -48,7 +48,7 @@ noncomputable def packet (b : SlotBank) (raw : ByteArray) : Option Txn :=
   | .error _ => none
 
 theorem packet_ok {b : SlotBank} {raw : ByteArray} {t : Txn} (h : packet b raw = some t) :
-    ∃ (v : Wire.VerifiedTxn raw) (a : Admitted), t = v.txn ∧ admitTxn b.toBank v.txn = .ok a ∧
+    ∃ (v : Wire.VerifiedTxn raw) (a : Admitted), t = v.txn ∧ Wire.verify raw = .ok v ∧ admitTxn b.toBank v.txn = .ok a ∧
       Pubkey.nativeLoader ∉ a.keys ∧ (b.get Pubkey.systemProgram).owner = Pubkey.nativeLoader := by
   unfold packet at h
   split at h <;> try contradiction
@@ -57,7 +57,7 @@ theorem packet_ok {b : SlotBank} {raw : ByteArray} {t : Txn} (h : packet b raw =
   rename_i a admitted
   split at h <;> try contradiction
   rename_i clean
-  exact ⟨v, a, (Option.some.inj h).symm, admitted, clean⟩
+  exact ⟨v, a, (Option.some.inj h).symm, verified, admitted, clean⟩
 
 variable (d : NativeSource M)
 
@@ -90,9 +90,9 @@ theorem carried (r : Reading) (N : Native M) :
     simp only [decode, src, Option.map_eq_some_iff] at dec
     obtain ⟨t', read, eq⟩ := dec
     cases eq
-    obtain ⟨v, a, same, admit, loader, system⟩ := packet_ok read
+    obtain ⟨v, a, same, _, admitted, loader, system⟩ := packet_ok read
     subst same
-    refine ⟨raw, v, d.bank m, next, a, .executed o none, ⟨admit, ran, rfl, committed, loader, system⟩, ?_⟩
+    refine ⟨raw, v, d.bank m, next, a, .executed o none, ⟨admitted, ran, rfl, committed, loader, system⟩, ?_⟩
     intro k old new mem
     obtain ⟨_, p, _, _, named, pre, post⟩ := each k old new mem
     refine ⟨p, named, ?_, post⟩
@@ -213,6 +213,76 @@ theorem Safe.native_step {E ι : Type} [LawfulIntegralDomain E] [DecidableEq E]
     d.Writes setup.reading setup.reads s e m := by
   obtain ⟨s', step⟩ := prefix_exec before safe.ideal prefix_
   exact d.writes setup.reading setup.reads selected clock nonempty step
+
+open SolanaLift.WalletSigns
+
+/-- An ordered instruction is never evidence of a carried packet on this
+interpreter, even if both inputs would execute the very same transaction. -/
+#tooth ordered_not_carried : ∀ {d : NativeSource M} {r : Reading} {N : Native M}
+    {s : L2State} {e : Exec (Evident M)} {m : M} {t : Txn},
+    d.Writes r N s e m → e.evidence = .bytecode (.inl (.tx m)) → d.input m ≠ .ordered t := by
+  rintro d r N s e m t ⟨_, _, _, _, _, _, _, use, _⟩ ev src
+  rcases use with ⟨_, carried⟩ | ⟨bad, _⟩
+  · simp [NativeSource.interpreter, src] at carried
+  · rw [ev] at bad
+    cases bad
+
+/-- For a concrete interpreter, a debit in the agreed history identifies
+the precise packet bytes and transaction digest selected by this message.
+The tested signature covers that packet. A seeded authorization remains
+possible in general and is excluded for a trace with no seed operations. -/
+theorem Safe.packet_debit {E ι : Type} [LawfulIntegralDomain E] [DecidableEq E]
+    {setup : Setup E ι M} {d : NativeSource M} {p : Port} {g l s : L2State}
+    {before after : List (Action (Evident M))} {e : Exec (Evident M)} {m : M}
+    (safe : Safe (d.install setup) p g l (before ++ .exec e :: after))
+    (prefix_ : applyAll (d.install setup).cfg (d.install setup).be g before = some s)
+    (ev : e.evidence = .bytecode (.inl (.tx m))) (clock : (d.bank m).slot = s.slot)
+    {k : Key} {n n' : Nat} {t t' : Option (PanZk.Zkvm.SolanaSquared.Asset × Nat)}
+    {x x' : PanZk.Zkvm.SolanaSquared.Digest}
+    (had : get k s.accounts = some (.svm n t x)) (wrote : (k, .svm n' t' x') ∈ e.writes)
+    (less : n' < n) :
+    ∃ (raw : ByteArray) (v : Wire.VerifiedTxn raw) (a : Admitted) (next : SlotBank) (o : ExecutedTxn)
+      (fee slot : Word) (items : List EvItem) (i : Nat) (key : Pubkey),
+      d.input m = .packet raw ∧ Wire.verify raw = .ok v ∧
+      d.decode m = some (d.digest v.txn, v.txn) ∧
+      (d.interpreter setup.reading setup.reads).carries m = some (d.digest v.txn, fee, items) ∧
+      statementOf s e = stOf (d.digest v.txn) slot fee items ∧
+      Transaction v (d.bank m) next a (.executed o none) ∧
+      o.admitted.keys[i]? = some key ∧ o.admitted.writable[i]? = some true ∧ d.name key = k ∧
+      ((d.bank m).get key).lamports = n ∧ (next.get key).lamports = n' ∧
+      (Wallet ((d.bank m).get key) → Crypto.Ed25519.isOnCurve key.bytes = true →
+        let log := record (d.bank m) v.txn a (.executed o none)
+        let signed := ∃ (j : Nat) (sig : ByteArray), v.signatures[j]? = some sig ∧
+          v.txn.staticKeys[j]? = some key ∧ Wire.verifySignature v.message sig key.bytes = true
+        (signed ∨ BaseSigned v.txn a.keys log key) ∧ (NoSeeds a.keys log → signed)) := by
+  have writes := safe.native_step prefix_ (.inl ev) clock (by intro empty; rw [empty] at wrote; cases wrote)
+  cases src : d.input m with
+  | ordered tx => exact absurd src (ordered_not_carried writes ev)
+  | packet raw =>
+    obtain ⟨tx, fee, slot, items, txn, next, o, use, st, dec, _, ran, committed, _, each⟩ := writes
+    have carried := use.resolve_right (by rintro ⟨bad, _⟩; rw [ev] at bad; cases bad)
+    have bound := dec
+    simp only [NativeSource.decode, src, Option.map_eq_some_iff] at dec
+    obtain ⟨_, read, eq⟩ := dec
+    cases eq
+    obtain ⟨v, a, same, verified, admitted, loader, system⟩ := NativeSource.packet_ok read
+    subst same
+    obtain ⟨i, key, here, writable, named, old, new⟩ := each _ _ wrote
+    have pre : PanZk.Zkvm.SolanaSquared.Account.svm n t x = setup.reading.account ((d.bank m).get key) := by
+      rw [had] at old
+      cases h : (d.bank m).account key with
+      | none => rw [h] at old; cases old
+      | some y => rw [h] at old; simpa [SlotBank.get, h] using old
+    have n0 := account_lamports pre
+    have n1 := account_lamports new
+    have debit : (next.get key).lamports < ((d.bank m).get key).lamports := by omega
+    refine ⟨raw, v, a, next, o, fee, slot, items, i, key, rfl, verified, bound, carried.2, st,
+      ⟨admitted, ran, rfl, committed, loader, system⟩, here, writable, named, n0.symm, n1.symm, ?_⟩
+    intro wallet point
+    exact ⟨debit_verified v admitted ran committed loader system wallet point debit,
+      fun plain => debit_verified_plain v admitted ran committed loader system wallet point plain debit⟩
+
+#assert_std_axioms Safe.packet_debit ordered_not_carried
 
 /-- From the actual life of a vault, recover one agreed history that
 accounts for every nonempty native write. Each use of a message is
