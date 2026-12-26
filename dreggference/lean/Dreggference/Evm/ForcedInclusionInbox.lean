@@ -40,7 +40,7 @@ open Dreggference.Evm.OrderEscrow (at_)
 open Dreggference.Evm.WhirOrderGate (at_lt wp_ite_set slot_congr climbs)
 open Dreggference.Evm.P3WideTimes (word word_length toNat_word)
 open PanZk.Zkvm.SolanaSquared.Book (Comp Asked Dg Broken Native Port Vault Acts Since Moves Takes Under DoneUnder port_reached no_permanent_lock_under_dead_committee)
-open Solana.MarketAccount (Followed Evidence EvmApart evmKeccak evmWord_unique)
+open Solana.MarketAccount (Followed Evidence evmKeccak)
 set_option autoImplicit false
 
 /-! ## 1. The contract -/
@@ -1135,44 +1135,111 @@ theorem Bad.grows {q q' : CrossPort} {new : List (Entry × Done)} (h : Bad T q) 
     rw [did, List.map_append]
     simpa using this
 
-/-- **What a batch reads is what the contract has**, or two nodes have one hash. -/
+open Dreggference.Finality.MarketBridge (marketEvidence_evm_iff)
+
+/-- Check one pair of link inputs against the two exhibited lists. -/
+def checkLinkPair (l m : List Entry) (x y : Bytes) : Bool :=
+  x != y && (linksOf l).contains x && (linksOf m).contains y && keccakNat x == keccakNat y
+
+theorem linkClash_of_check {l m : List Entry} {x y : Bytes}
+    (ok : checkLinkPair l m x y = true) : LinkClash l m := by
+  simp only [checkLinkPair, Bool.and_eq_true, bne_iff_ne, List.contains_iff_mem, beq_iff_eq] at ok
+  exact ⟨x, ok.1.1.2, y, ok.1.2, ok.1.1.1, ok.2⟩
+
+/-- Only the entries before the cursor in this settlement are needed to
+exhibit a link conflict. A node conflict names two actual nodes shown. -/
+inductive BadAt (T : Tie p c) (q : CrossPort) (b : Nat) : Prop where
+  | nodes (x y : Bytes) (hx : T.N x) (hy : T.N y)
+      (failed : MarketEvidence.checkApart [x, y] = false)
+  | links (x y : Bytes)
+      (checked : checkLinkPair q.took ((T.remote.es b).take q.took.length) x y = true)
+
+theorem BadAt.bad {q : CrossPort} {b : Nat} (h : BadAt T q b) : Bad T q := by
+  cases h with
+  | nodes x y hx hy failed =>
+    have sep : ¬ MarketEvidence.Apart (· ∈ [x, y]) := fun a =>
+      Bool.false_ne_true (failed.symm.trans ((MarketEvidence.checkApart_iff _).mpr a))
+    simp only [MarketEvidence.Apart, Classical.not_forall] at sep
+    obtain ⟨a, d, ha, hd, eq, ne⟩ := sep
+    have seen : ∀ n ∈ [x, y], T.N n := by simp [hx, hy]
+    exact .inl ⟨a, d, seen _ ha, seen _ hd, ne, eq⟩
+  | links x y checked =>
+    refine .inr ⟨b, ?_⟩
+    have clash := (linkClash_of_check checked).mono [] ((T.remote.es b).drop q.took.length)
+    rwa [List.append_nil, List.take_append_drop] at clash
+
+theorem BadAt.of_nodes {q : CrossPort} {b : Nat}
+    (h : ∃ x y, T.N x ∧ T.N y ∧ x ≠ y ∧ evmKeccak x = evmKeccak y) : BadAt T q b := by
+  obtain ⟨x, y, hx, hy, ne, eq⟩ := h
+  refine .nodes x y hx hy (Bool.eq_false_iff.mpr fun ok => ?_)
+  exact ne ((MarketEvidence.checkApart_iff _).mp ok x y (by simp) (by simp) eq)
+
+/-- Even a genuine link repeated on both sides is not a conflict. An
+empty prefix cannot supply the other link. -/
+theorem same_link_ok (e : Entry) :
+    let x := link 0 0 e
+    x ∈ linksOf [e] ∧ checkLinkPair [e] [e] x x = false ∧
+      ∀ y, checkLinkPair [e] [] x y = false := by
+  intro x
+  refine ⟨List.mem_cons_self, ?_, fun y => ?_⟩
+  · simp [checkLinkPair]
+  · simp [checkLinkPair, linksOf, linksFrom]
+
+/-- Compare the two actual trie openings through the EVM market bridge.
+Only their nodes enter the digest comparison. -/
 theorem evidence_is_storage {b k x : Nat} (hk : k < 2 ^ 256) (h : Evidence T.I T.N T.F (.evm T.chain T.address k) b x) :
     (∃ a b, T.N a ∧ T.N b ∧ a ≠ b ∧ evmKeccak a = evmKeccak b) ∨ x = slot c (T.remote.world b) k := by
-  by_cases apart : EvmApart T.N
-  · obtain ⟨root, ap, sp, hr, ha, hs, hw⟩ := h
-    obtain ⟨root', ap', sp', hr', ha', hs', hw'⟩ := T.shows b (by rw [hr]; exact Option.some_ne_none _) k hk
-    obtain rfl := Option.some.inj (hr.symm.trans hr')
-    exact .inr (evmWord_unique apart ha hs ha' hs' hw hw')
-  · simp only [EvmApart, Classical.not_forall] at apart
-    obtain ⟨a, b, ha, hb, e, ne⟩ := apart
-    exact .inl ⟨a, b, ha, hb, ne, e⟩
+  obtain ⟨root, ap, sp, hr, ha, hs, hw⟩ := marketEvidence_evm_iff.mpr h
+  obtain ⟨root', ap', sp', hr', ha', hs', hw'⟩ := marketEvidence_evm_iff.mpr
+    (T.shows b (by rw [hr]; exact Option.some_ne_none _) k hk)
+  obtain rfl := Option.some.inj (hr.symm.trans hr')
+  let nodes := ap ++ sp ++ ap' ++ sp'
+  by_cases ok : MarketEvidence.checkApart nodes = true
+  · exact .inr (MarketEvidence.word_unique ((MarketEvidence.checkApart_iff _).mp ok)
+      (by intro n hn; simp [nodes, hn]) (by intro n hn; simp [nodes, hn])
+      (by intro n hn; simp [nodes, hn]) (by intro n hn; simp [nodes, hn]) hw hw')
+  · rw [MarketEvidence.checkApart_iff] at ok
+    simp only [MarketEvidence.Apart, Classical.not_forall] at ok
+    obtain ⟨a, d, h₁, h₂, eq, ne⟩ := ok
+    have seen : ∀ n ∈ nodes, T.N n := by
+      intro n hn
+      simp only [nodes, List.mem_append] at hn
+      rcases hn with ((h | h) | h) | h
+      · exact ha _ h
+      · exact hs _ h
+      · exact ha' _ h
+      · exact hs' _ h
+    exact .inl ⟨a, d, seen _ h₁, seen _ h₂, ne, eq⟩
 
 /-- **What a batch has taken is the beginning of the contract's list.** -/
-theorem Settles.took_is {now : Nat} {q q' : CrossPort} {b L : Nat} {new : List (Entry × Done)} (s : Settles H Q N vault T now q q' b new L) :
-    Bad T q' ∨ (L = (T.remote.es b).length ∧ q'.took = (T.remote.es b).take q'.took.length) := by
+theorem Settles.took_at {now : Nat} {q q' : CrossPort} {b L : Nat} {new : List (Entry × Done)} (s : Settles H Q N vault T now q q' b new L) :
+    BadAt T q' b ∨ (L = (T.remote.es b).length ∧ q'.took = (T.remote.es b).take q'.took.length) := by
   have holds := T.remote.holds b
   have room := holds.room
   rcases evidence_is_storage (by decide) s.len with bad | len
-  · exact .inl (.inl bad)
+  · exact .inl (.of_nodes bad)
   rw [holds.len] at len
   have within := s.within
   rcases evidence_is_storage (by omega) s.chain with bad | chain
-  · exact .inl (.inl bad)
+  · exact .inl (.of_nodes bad)
   rw [holds.chain _ (by omega)] at chain
   rcases chain_binds _ _ _ rfl (by rw [List.length_take]; omega) s.fits
       (fun e he => by
         obtain ⟨i, hi⟩ := List.getElem?_of_mem (List.mem_of_mem_take he)
         exact (holds.rows i e hi).1) (by omega) chain with same | clash
   · exact .inr ⟨len, same⟩
-  · refine .inl (.inr ⟨b, ?_⟩)
-    have := clash.mono [] ((T.remote.es b).drop q'.took.length)
-    rwa [List.append_nil, List.take_append_drop] at this
+  · obtain ⟨x, hx, y, hy, ne, eq⟩ := clash
+    exact .inl (.links x y (by simp [checkLinkPair, hx, hy, ne, eq]))
+
+theorem Settles.took_is {now : Nat} {q q' : CrossPort} {b L : Nat} {new : List (Entry × Done)} (s : Settles H Q N vault T now q q' b new L) :
+    Bad T q' ∨ (L = (T.remote.es b).length ∧ q'.took = (T.remote.es b).take q'.took.length) :=
+  s.took_at.imp BadAt.bad id
 
 /-- **No batch leaves an entry behind that is over its time.** The entry `i` was there after block `b₀`, whose time is no later than the entry's. A batch that settles when `lag` and `window` are both over,
 counted from the entry's time, has taken it. -/
-theorem no_batch_leaves_it_behind {now : Nat} {q q' : CrossPort} {b L : Nat} {new : List (Entry × Done)} (s : Settles H Q N vault T now q q' b new L) {b₀ i : Nat} {e : Entry}
-    (at_ : (T.remote.es b₀)[i]? = some e) (early : T.remote.stamp b₀ ≤ e.time) (late : e.time + max T.lag T.window < T.time now) : Bad T q' ∨ q'.took[i]? = some e := by
-  rcases s.took_is with bad | ⟨len, took⟩
+theorem no_batch_leaves_it_behind_at {now : Nat} {q q' : CrossPort} {b L : Nat} {new : List (Entry × Done)} (s : Settles H Q N vault T now q q' b new L) {b₀ i : Nat} {e : Entry}
+    (at_ : (T.remote.es b₀)[i]? = some e) (early : T.remote.stamp b₀ ≤ e.time) (late : e.time + max T.lag T.window < T.time now) : BadAt T q' b ∨ q'.took[i]? = some e := by
+  rcases s.took_at with bad | ⟨len, took⟩
   · exact .inl bad
   have fresh := s.fresh.2
   -- The block is not before the entry's.
@@ -1192,11 +1259,15 @@ theorem no_batch_leaves_it_behind {now : Nat} {q q' : CrossPort} {b L : Nat} {ne
   have holds := T.remote.holds b
   have room := holds.room
   rcases evidence_is_storage (by omega) ht with bad | is
-  · exact .inl (.inl bad)
+  · exact .inl (.of_nodes bad)
   have first := List.getElem?_eq_getElem (show q'.took.length < (T.remote.es b).length by omega)
   rw [(holds.rows _ _ first).2.1] at is
   have := holds.mono (i - q'.took.length) _ _ e first (by rw [show q'.took.length + (i - q'.took.length) = i by omega]; exact here)
   omega
+
+theorem no_batch_leaves_it_behind {now : Nat} {q q' : CrossPort} {b L : Nat} {new : List (Entry × Done)} (s : Settles H Q N vault T now q q' b new L) {b₀ i : Nat} {e : Entry}
+    (at_ : (T.remote.es b₀)[i]? = some e) (early : T.remote.stamp b₀ ≤ e.time) (late : e.time + max T.lag T.window < T.time now) : Bad T q' ∨ q'.took[i]? = some e :=
+  (no_batch_leaves_it_behind_at s at_ early late).imp BadAt.bad id
 
 theorem cross_port {start clock : Nat} {q : CrossPort} (h : CrossSince H Q N vault T start clock q) : Since H Q N vault clock q.p := by
   induction h with
@@ -1618,6 +1689,7 @@ theorem relayer_cannot_divert_or_tamper {verify : Nat → Nat → S → Bool} {v
   tooth_malformed_needs_other_bytes tooth_replay_has_a_back_answer Answers.ran_in_ledger done_after_exec process_trade trade_answer_total
   EvidenceTest.tooth_cannot_supply_a_missing_proof Batch.acts Batch.certified Batch.runs tick_batch
   tooth_send_is_no_batch tooth_no_substitute_records_root Settles.acts tooth_no_future_inbox AnsweredAt.opened AnsweredAt.in_ledger
+  linkClash_of_check BadAt.bad BadAt.of_nodes same_link_ok Settles.took_at no_batch_leaves_it_behind_at
   Bad.grows evidence_is_storage CrossActs.cases_ Settles.took_is no_batch_leaves_it_behind cross_port cross_answered last_batch_in_time any_l1_forces_inclusion_or_crosschain_exit whoever_takes_all_settles
   tooth_a_silent_chain_stops_the_vault be_length toNat_be field_at escrow_record_pays exit_pays_the_recipient tooth_a_forwarder_with_a_signers_word_sends_what_it_likes orderBytes_inj
   caller_agnostic_forwarder_relay_sound relayer_cannot_divert_or_tamper
