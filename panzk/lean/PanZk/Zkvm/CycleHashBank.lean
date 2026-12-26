@@ -158,19 +158,42 @@ def Packed (hash : Message → Reply) (width : Nat) (x : Lane) (bank : Nat → R
 def fill (hash : Message → Reply) (x : Lane) (a : Nat) (j : Nat) : Request :=
   if j < x.count a then x.req a j else ⟨fun _ => 0, hash (fun _ => 0)⟩
 
-/-- Project to the same region wires. Recomputing the raw digests serves
-only to reconstruct a witness in the old layout. -/
-theorem unpack (hash : Message → Reply) {width : Nat} {x : Lane} (h : Selectors x)
+/-- **Sharing the ports is sound without the exclusion of the arms.** When
+every enable is fixed by the one-bit rotation, each request of each arm
+has the digest of its own message, masked by its enable: the disjointness
+and parity tests are not used. Recomputing the raw digests serves only to
+reconstruct a witness in the old layout. -/
+theorem unpack_of_masks (hash : Message → Reply) {width : Nat} {x : Lane}
+    (rotate : ∀ i < x.arms, x.en i = (x.en i).rotateRight 1)
     (fits : ∀ i < x.arms, x.count i ≤ width) {bank : Nat → Request} (ok : Packed hash width x bank) :
     Padded hash x (fun i j => hash (x.req i j).msg) := by
   intro i hi j hj
   refine ⟨rfl, ?_⟩
   have row := ok.2 i hi j hj
-  rcases mask_of_rotate _ (h.rotate i hi) with off | on
+  rcases mask_of_rotate _ (rotate i hi) with off | on
   · rw [off, route_off] at row
     simp [row, off]
   · rw [on, route_on] at row
     simp only [on, onMask, BitVec.allOnes_and, row.1, row.2, ok.1 j (Nat.lt_of_lt_of_le hj (fits i hi))]
+
+/-- Project to the same region wires. -/
+theorem unpack (hash : Message → Reply) {width : Nat} {x : Lane} (h : Selectors x)
+    (fits : ∀ i < x.arms, x.count i ≤ width) {bank : Nat → Request} (ok : Packed hash width x bank) :
+    Padded hash x (fun i j => hash (x.req i j).msg) :=
+  unpack_of_masks hash h.rotate fits ok
+
+/-- Two enabled arms that use one slot carry the same request there, so
+neither reads the digest of the other's message. The selector tests exclude
+two enabled arms; the routing rows already force this without them. -/
+theorem enabled_agree {hash : Message → Reply} {width : Nat} {x : Lane} {bank : Nat → Request}
+    (ok : Packed hash width x bank) {a b j : Nat} (ha : a < x.arms) (hb : b < x.arms)
+    (ja : j < x.count a) (jb : j < x.count b) (ona : x.en a = onMask) (onb : x.en b = onMask) :
+    (x.req a j).msg = (x.req b j).msg ∧ (x.req a j).reply = (x.req b j).reply := by
+  have ra := ok.2 a ha j ja
+  have rb := ok.2 b hb j jb
+  rw [ona, route_on] at ra
+  rw [onb, route_on] at rb
+  exact ⟨ra.1.trans rb.1.symm, ra.2.trans rb.2.symm⟩
 
 /-- A witness lifts by copying the active arm's messages and replies.
 The zero input in the unused suffix has its actual digest. -/
@@ -223,6 +246,6 @@ theorem payment_iff (x : Lane) (h : Selectors x) (lengths : ∀ i < x.arms, x.co
     (∃ bank, Packed turbo 3 x bank) ↔ ∃ raw, Padded turbo x raw :=
   bank_iff turbo 3 x h fun i hi => Nat.le_of_eq (lengths i hi)
 
-#assert_std_axioms mask_of_rotate selected unpack pack bank_iff active_calls payment_iff
+#assert_std_axioms mask_of_rotate selected unpack_of_masks unpack enabled_agree pack bank_iff active_calls payment_iff
 
 end PanZk.Zkvm.CycleHashBank
