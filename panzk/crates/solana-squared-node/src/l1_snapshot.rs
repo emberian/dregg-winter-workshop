@@ -1,21 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! What a wallet needs of Solana, asked of a node of the network and not of Solana's RPC, whose operator would see the wallet's address on the network beside its
-//! address on Solana.
-//!
-//! * **`GET /v1/oblivious/l1-snapshot`** is the same for everybody, and takes no question: the vault's account, whole, and the records of what its last [`RECORDS`] batches pay.
-//!   A wallet looks in it for itself, so neither its address nor the batch that pays it is named. The node is not believed: the vault says which state it settled last and the
-//!   trail of all batches up to there, and with it comes the header of that batch, which a quorum of the committee signed and which has both (`light::settled` in the wallet's module). So a node
-//!   cannot show a settlement of anything that the committee did not certify. It can show an old one, or show a certified batch as settled before it is: then Solana refuses the
-//!   transaction that the wallet makes by it, and nothing is lost.
-//! * **`POST /solana`**, for requests that came through the relays ([`crate::onion`]), makes one of the calls of Solana's RPC that wallets have ([`crate::faucet`]): the lamports at the wallet's own address, a
-//!   blockhash, a transaction to send. These do name an address, and the node and the RPC see it. What they do not see is whose it is on the network.
-//!
-//! The nullifiers of private notes have such an answer already, `GET /pool/buckets`, which the certified state of the shielded account checks
-//! ([`panzk_zkvm::solana_squared::routed_nullifiers::ObliviousSync`]).
+//! A fixed read for all wallets. Each witness independently reads the finalized
+//! vault and the same accounts in one bank. It never signs caller-supplied data.
+//! The pinned read quorum vouches for these account bytes, including the holes.
+//! Its trust includes the members' L1 providers. This is separate from the
+//! certificate on the last legacy batch and its data availability sample.
 
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use ed25519_dalek::{Signer as _, SigningKey};
+use futures_util::{stream::FuturesUnordered, StreamExt as _};
+use panzk_zkvm::solana_squared::operator::{Certificate, certified, signed_by};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -23,10 +18,14 @@ use crate::config::NetworkManifest;
 use crate::faucet::Calls;
 use crate::l1::SolanaRpcL1Client;
 
-/// Batches whose records are shown, with the vault as many accounts as one call of Solana's RPC names.
-pub const RECORDS: u64 = 99;
-/// How long an answer is good for everybody.
+#[path = "l1_snapshot_proof.rs"]
+pub(crate) mod proof;
+pub(crate) const WITNESS: &str = "/v1/oblivious/l1-witness";
 const FRESH: Duration = Duration::from_secs(2);
+
+pub(crate) fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
+}
 
 #[derive(Serialize)]
 struct Record {
@@ -34,49 +33,117 @@ struct Record {
     seq: String,
 }
 
-/// The cached part of a snapshot. Only the last header is fetched per request.
 pub(crate) struct Snapshot {
-    pub(crate) settled: u64,
+    pub(crate) head: proof::Window,
     vault_hex: String,
     records: Vec<Record>,
+    inbox: Vec<Record>,
+    minute: u64,
+    message: [u8; 40],
+    witnesses: tokio::sync::OnceCell<Result<String, String>>,
 }
 
 impl Snapshot {
-    pub(crate) fn new(settled: u64, vault: Vec<u8>, records: Vec<(u64, Vec<u8>)>) -> Self {
-        let records = records.into_iter().map(|(n, b)| Record { seq: n.to_string(), data_hex: hex::encode(b) }).collect();
-        Self { settled, vault_hex: hex::encode(vault), records }
+    #[cfg(test)]
+    pub(crate) fn fixture() -> Self {
+        Self {
+            head: proof::Window { clean: false, settled: 100, deposits: 0, first: 1, inbox_from: 0 },
+            vault_hex: "ab".into(), records: vec![Record { seq: "99".into(), data_hex: "cd".into() }],
+            inbox: vec![], minute: 0, message: [0; 40], witnesses: Default::default(),
+        }
     }
 
-    pub(crate) fn with_header<'a>(&'a self, light_hex: &'a str) -> impl Serialize + 'a {
+    fn new(m: &NetworkManifest, vault: Vec<u8>, inbox: proof::Records, records: proof::Records) -> Result<Self, String> {
+        let anchor = m.handoff()?;
+        if anchor.instance != m.vault_address()? {
+            return Err("read committee is pinned to another vault".into());
+        }
+        let head = proof::window(&vault)?;
+        let minute = now() / 60;
+        let message = proof::message(&anchor, minute, &vault, &inbox, &records)?;
+        let rows = |rs: proof::Records| rs.into_iter().map(|(n, b)| Record { seq: n.to_string(), data_hex: hex::encode(b) }).collect();
+        Ok(Self { head, vault_hex: hex::encode(vault), records: rows(records), inbox: rows(inbox), minute, message, witnesses: Default::default() })
+    }
+
+    pub(crate) fn with_header<'a>(&'a self, light_hex: &'a str, witness_hex: &'a str) -> impl Serialize + 'a {
         #[derive(Serialize)]
         struct Answer<'a> {
             from: String,
             light_hex: &'a str,
+            witness_hex: &'a str,
             records: &'a [Record],
+            inbox: &'a [Record],
             settled: String,
             vault_hex: &'a str,
         }
         Answer {
-            from: self.settled.saturating_sub(RECORDS).to_string(),
+            from: self.head.first.to_string(),
             light_hex,
+            witness_hex,
             records: &self.records,
-            settled: self.settled.to_string(),
+            inbox: &self.inbox,
+            settled: self.head.settled.to_string(),
             vault_hex: &self.vault_hex,
         }
     }
+
+    /// One fan-out per cached window, including on failure. A member returns
+    /// exactly one signature. Its address, key and index come from the manifest.
+    async fn collect(&self, m: &NetworkManifest) -> Result<String, String> {
+        let anchor = m.handoff()?;
+        let members = m.member_pubkeys()?;
+        if members.len() != anchor.committee_size as usize || members.len() > dsig_solana_wire::bridge_vault::MAX_MEMBERS {
+            return Err("wrong size of the L1 read committee".into());
+        }
+        let client = reqwest::Client::builder().timeout(Duration::from_secs(8)).redirect(reqwest::redirect::Policy::none()).build().map_err(|e| e.to_string())?;
+        let mut pending = FuturesUnordered::new();
+        for (i, member) in m.members.iter().enumerate() {
+            let url = format!("{}{WITNESS}", crate::net::base_url(&member.endpoint));
+            let request = client.get(url);
+            pending.push(async move {
+                let r = request.send().await.ok()?.error_for_status().ok()?;
+                if r.content_length() != Some(64) { return None }
+                let sig: [u8; 64] = r.bytes().await.ok()?.as_ref().try_into().ok()?;
+                Some((i, sig))
+            });
+        }
+        let mut cert = Certificate { members, signatures: vec![] };
+        let mut counted = std::collections::BTreeSet::new();
+        while let Some(answer) = pending.next().await {
+            let Some((i, sig)) = answer else { continue };
+            let key = cert.members[i];
+            if signed_by(&key, &self.message, &sig) && counted.insert(key) {
+                cert.signatures.push((i as u32, sig));
+                if counted.len() >= anchor.quorum as usize { break }
+            }
+        }
+        cert.signatures.sort_by_key(|s| s.0);
+        if !certified(&anchor, &self.message, &cert) {
+            return Err("no quorum observed this finalized L1 window yet".into());
+        }
+        let mut bytes = self.minute.to_le_bytes().to_vec();
+        bytes.extend([cert.members.len() as u8, cert.signatures.len() as u8]);
+        bytes.extend(cert.members.as_flattened());
+        for (i, sig) in cert.signatures {
+            bytes.push(i as u8);
+            bytes.extend(sig);
+        }
+        Ok(hex::encode(bytes))
+    }
 }
 
-/// Solana as this node shows it to wallets.
+/// The local read is shared between all callers, whether signing or gathering.
 pub(crate) struct L1Desk {
     manifest: NetworkManifest,
+    signer: Option<Arc<SigningKey>>,
     l1: OnceLock<SolanaRpcL1Client>,
     calls: Calls,
-    kept: Mutex<Option<(Instant, Arc<Snapshot>)>>,
+    kept: Mutex<Option<(Instant, Result<Arc<Snapshot>, String>)>>,
 }
 
 impl L1Desk {
-    pub(crate) fn new(manifest: NetworkManifest) -> Self {
-        L1Desk { manifest, l1: OnceLock::new(), calls: Calls::default(), kept: Mutex::default() }
+    pub(crate) fn new(manifest: NetworkManifest, signer: Option<Arc<SigningKey>>) -> Self {
+        Self { manifest, signer, l1: OnceLock::new(), calls: Calls::default(), kept: Mutex::default() }
     }
 
     fn l1(&self) -> Result<&SolanaRpcL1Client, String> {
@@ -86,21 +153,25 @@ impl L1Desk {
         Ok(self.l1.get().expect("set above"))
     }
 
-    /// How many batches Solana has settled, and the answer but for the header of the last. Blocks; whoever comes meanwhile waits for the same look.
     pub(crate) fn look(&self) -> Result<Arc<Snapshot>, String> {
         let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((at, v)) = kept.as_ref()
-            && at.elapsed() < FRESH
-        {
-            return Ok(v.clone());
+        if let Some((at, v)) = kept.as_ref() && at.elapsed() < FRESH {
+            return v.clone();
         }
-        let (settled, vault, records) = self.l1()?.settled_whole(RECORDS)?;
-        let v = Arc::new(Snapshot::new(settled, vault, records));
+        let v = self.l1().and_then(|l| l.settled_whole()).and_then(|(data, inbox, records)| Snapshot::new(&self.manifest, data, inbox, records)).map(Arc::new);
         *kept = Some((Instant::now(), v.clone()));
-        Ok(v)
+        v
     }
 
-    /// Make a wallet's call. Blocks.
+    pub(crate) fn sign(&self) -> Result<Vec<u8>, String> {
+        let key = self.signer.as_ref().ok_or("not a member")?;
+        Ok(key.sign(&self.look()?.message).to_bytes().to_vec())
+    }
+
+    pub(crate) async fn witnesses<'a>(&self, s: &'a Snapshot) -> Result<&'a str, &'a str> {
+        s.witnesses.get_or_init(|| s.collect(&self.manifest)).await.as_deref().map_err(String::as_str)
+    }
+
     pub(crate) fn call(&self, body: &[u8]) -> Result<Value, String> {
         Ok(self.calls.make(&self.l1()?.rpc, body)?)
     }

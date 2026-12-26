@@ -1301,21 +1301,44 @@ impl<R: L1Rpc> VaultClient<R> {
         Ok(a.data)
     }
 
-    /// The vault's bytes, and the records that there are of what its last batches pay, each with the number of the batch that it is at: of the `most` last that settled, all in one slot.
-    pub(crate) fn settled_whole(&self, most: u64) -> Result<(u64, Vec<u8>, Vec<(u64, Vec<u8>)>), String> {
-        let mut settled = u64_at(&self.vault_data()?, vault::V_SEQ)?;
+    /// Derive a fixed window from a finalized vault, then read it together
+    /// with the vault again in one bank. A concurrent change of window retries.
+    pub(crate) fn settled_whole(&self) -> Result<(Vec<u8>, crate::l1_snapshot::proof::Records, crate::l1_snapshot::proof::Records), String> {
+        use crate::l1_snapshot::proof::window;
+        let mut head = window(&self.of_vault(self.rpc.finalized_accounts(&[self.vault()])?.pop().flatten())?)?;
         for _ in 0..5 {
-            let of = settled.saturating_sub(most.min(MOST_ACCOUNTS as u64 - 1))..settled;
-            let keys: Vec<Pubkey> = std::iter::once(self.vault()).chain(of.clone().map(|n| self.record(vault::BATCH_SEED, n))).collect();
-            let mut read = self.rpc.accounts(&keys)?.into_iter();
-            let v = self.of_vault(read.next().flatten())?;
-            let now = u64_at(&v, vault::V_SEQ)?;
-            if now == settled {
-                return Ok((settled, v, of.zip(read).filter_map(|(n, a)| Some((n, a.filter(|a| a.owner == self.program_id)?.data))).collect()));
+            let inbox = head.inbox_from..head.deposits;
+            let payouts = head.first..head.settled;
+            let out = if head.clean { vault::OUTBOX_V3_SEED } else { vault::BATCH_SEED };
+            let keys: Vec<_> = std::iter::once(self.vault())
+                .chain(inbox.clone().map(|i| self.record(vault::INBOX_V3_SEED, i)))
+                .chain(payouts.clone().map(|i| self.record(out, i))).collect();
+            let accounts = self.rpc.finalized_accounts(&keys)?;
+            if accounts.len() != keys.len() {
+                return Err("incomplete L1 snapshot".into());
             }
-            settled = now;
+            let mut read = accounts.into_iter();
+            let data = self.of_vault(read.next().flatten())?;
+            let now = window(&data)?;
+            if now != head {
+                head = now;
+                continue;
+            }
+            let mut records = |range: std::ops::Range<u64>| {
+                let mut rows = Vec::new();
+                for i in range {
+                    if let Some(a) = read.next().flatten() {
+                        if a.owner != self.program_id || a.executable {
+                            return Err("wrong program for a snapshot record");
+                        }
+                        rows.push((i, a.data));
+                    }
+                }
+                Ok(rows)
+            };
+            return Ok((data, records(inbox)?, records(payouts)?));
         }
-        Err("the vault settles faster than it is read".into())
+        Err("the vault moves faster than it is read".into())
     }
 
     /// Accounts of entries that wait in the queue of the vault `v`, in a slot in which the same ones wait. `None`: in the slot of the answer they do not. A batch took some in, a frozen

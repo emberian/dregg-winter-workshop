@@ -462,15 +462,28 @@ fn verify_oblivious_l1_snapshot_payload(handoff: &Handoff, v: &Value, min_settle
     if settled <= min_settled_gt {
         return Err(format!("l1-snapshot settled={settled} is not past batch {min_settled_gt}"));
     }
-    let vault = unhex(&v["vault_hex"])?;
-    if vault.len() < V_SEQ + 8 {
-        return Err(format!("l1-snapshot vault_hex too short ({} bytes)", vault.len()));
-    }
-    let vault_seq = u64::from_le_bytes(vault[V_SEQ..V_SEQ + 8].try_into().expect("8 bytes"));
-    if vault_seq != settled {
-        return Err(format!("l1-snapshot settled={settled} disagrees with vault V_SEQ={vault_seq}"));
+    verify_snapshot(handoff, v)
+}
+
+/// Check the exact record window before any consumer interprets an absent
+/// record as a completed claim. The caller supplies an independently pinned roster.
+pub fn verify_snapshot(handoff: &Handoff, v: &Value) -> Result<(u64, usize, usize), String> {
+    use crate::l1_snapshot::{now, proof};
+    let rows = |name: &str| -> Result<proof::Records, String> {
+        let records = v[name].as_array().filter(|rs| rs.len() <= 99).ok_or("invalid snapshot window")?;
+        records.iter().map(|r| Ok((num(&r["seq"])?, unhex(&r["data_hex"])?))).collect()
+    };
+    let (vault, inbox, records) = (unhex(&v["vault_hex"])?, rows("inbox")?, rows("records")?);
+    let head = proof::verify(handoff, now(), &vault, &inbox, &records, &unhex(&v["witness_hex"])?)?;
+    let settled = head.settled;
+    if num(&v["settled"])? != settled || num(&v["from"])? != head.first {
+        return Err("wrong snapshot range".into());
     }
     let package = unhex(&v["light_hex"])?;
+    if head.clean || settled == 0 {
+        if !package.is_empty() { return Err("unexpected batch evidence".into()) }
+        return Ok((settled, vault.len(), records.len()));
+    }
     let header = verify_light_package(handoff, &package)?;
     if header.seq.checked_add(1) != Some(settled) {
         return Err(format!("l1-snapshot light header seq={} does not match settled={settled}", header.seq));
@@ -481,8 +494,10 @@ fn verify_oblivious_l1_snapshot_payload(handoff: &Handoff, v: &Value, min_settle
     if header.leaves(&HostKeccak256) != vault[V_LAST_BATCH..V_SEQ] {
         return Err("l1-snapshot vault V_LAST_BATCH does not match certified header trail".into());
     }
-    let records = v["records"].as_array().ok_or("l1-snapshot missing records array")?.len();
-    Ok((settled, vault.len(), records))
+    if !proof::matches_header(&vault, &header) {
+        return Err("the certified inbox differs from the vault".into());
+    }
+    Ok((settled, vault.len(), records.len()))
 }
 
 impl Journey {
@@ -937,7 +952,7 @@ pub fn seed_agent(dir: &Path, payer_key: &Path, lamports: u64, patience: Duratio
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dsig_solana_wire::bridge_vault::{VAULT_LEN, members_root};
+    use dsig_solana_wire::bridge_vault::{BATCH_LEN, BATCH_SEED, VAULT_SEED, VAULT_SPACE, members_root};
     use dsig_solana_wire::samasika::{TIP_BYTES, Tip};
     use panzk_zkvm::solana_squared::batch::publish;
     use panzk_zkvm::solana_squared::step::Ledger;
@@ -991,21 +1006,39 @@ mod tests {
         package.extend(availability.published);
         package.extend(availability.sample.to_bytes());
 
-        let mut vault = vec![0u8; VAULT_LEN];
+        let mut vault = vec![0u8; VAULT_SPACE];
+        vault[..8].copy_from_slice(VAULT_SEED);
         vault[V_SEQ..V_SEQ + 8].copy_from_slice(&3u64.to_le_bytes());
         vault[V_STATE..V_LAST_BATCH].copy_from_slice(&header.post_state);
         vault[V_LAST_BATCH..V_SEQ].copy_from_slice(&header.leaves(&HostKeccak256));
 
+        let mut record = vec![0u8; BATCH_LEN];
+        record[..8].copy_from_slice(BATCH_SEED);
+        let minute = crate::l1_snapshot::now() / 60;
+        let msg = crate::l1_snapshot::proof::message(&handoff, minute, &vault, &vec![], &vec![(2, record.clone())]).unwrap();
+        let mut witness = minute.to_le_bytes().to_vec();
+        witness.extend([4, 3]);
+        witness.extend(pubkeys.as_flattened());
+        for (i, key) in keys.iter().take(3).enumerate() {
+            witness.push(i as u8);
+            witness.extend(key.sign(&msg).to_bytes());
+        }
         let payload = json!({
+            "inbox": [], "witness_hex": hex::encode(&witness),
             "settled": "3",
             "from": "0",
             "vault_hex": hex::encode(&vault),
-            "records": [{ "seq": "2", "data_hex": "" }],
+            "records": [{ "seq": "2", "data_hex": hex::encode(&record) }],
             "light_hex": hex::encode(&package),
         });
         assert_eq!(verify_oblivious_l1_snapshot_payload(&handoff, &payload, 2).unwrap(), (3, vault.len(), 1));
         assert!(verify_oblivious_l1_snapshot_payload(&handoff, &payload, 3).is_err());
 
+        for (key, value) in [("records", json!([])), ("from", json!("1")), ("light_hex", json!("")), ("witness_hex", json!(""))] {
+            let mut bad = payload.clone();
+            bad[key] = value;
+            assert!(verify_snapshot(&handoff, &bad).is_err(), "{key}");
+        }
         for offset in [V_SEQ, V_STATE, V_LAST_BATCH] {
             let mut bad_vault = vault.clone();
             bad_vault[offset] ^= 1;

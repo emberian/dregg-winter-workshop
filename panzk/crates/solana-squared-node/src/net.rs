@@ -556,7 +556,7 @@ struct Success<T> {
     ok: T,
 }
 
-fn base_url(u: &str) -> String {
+pub(crate) fn base_url(u: &str) -> String {
     let u = u.trim().trim_end_matches('/');
     if u.contains("://") { u.to_string() } else { format!("http://{u}") }
 }
@@ -1720,6 +1720,14 @@ impl Server {
                     Err(e) => bad(e),
                 },
                 "/v1/oblivious/l1-snapshot" => self.l1_snapshot().await,
+                crate::l1_snapshot::WITNESS if self.role == RoleKind::Committee && q.is_none() && body.is_empty() => {
+                    let desk = self.solana.clone();
+                    match aside(move || desk.sign()).await {
+                        Ok(Ok(b)) => octets(b),
+                        Ok(Err(e)) => refuse(StatusCode::BAD_GATEWAY, &e),
+                        Err(r) => r,
+                    }
+                }
                 "/markets" => self.asked(RpcRequest::GetMarkets).await,
                 "/claims" => self.asked(RpcRequest::GetClaims).await,
                 "/evm" => self.asked(RpcRequest::GetEvmAccounts).await,
@@ -1816,7 +1824,11 @@ impl Server {
             Ok(Err(e)) => return refuse(StatusCode::BAD_GATEWAY, &format!("L1: {e}")),
             Err(r) => return r,
         };
-        let light_hex = match seen.settled.checked_sub(1) {
+        let witnesses = match self.solana.witnesses(&seen).await {
+            Ok(w) => w,
+            Err(e) => return refuse(StatusCode::SERVICE_UNAVAILABLE, e),
+        };
+        let light_hex = match seen.head.settled.checked_sub(1).filter(|_| !seen.head.clean) {
             // It has settled nothing.
             None => String::new(),
             Some(last) => match self.ask(RpcRequest::GetBatch { seq: last }).await.map(|r| match r {
@@ -1828,7 +1840,7 @@ impl Server {
                 Err(r) => return r,
             },
         };
-        success(seen.with_header(&light_hex), true)
+        success(seen.with_header(&light_hex, witnesses), true)
     }
 
     /// The answer to a request that came through relays ([`crate::onion`]).
@@ -1865,7 +1877,7 @@ impl Server {
             return refuse(StatusCode::NOT_FOUND, "no such endpoint");
         }
         // Its address is everybody's, and it serves no wallets.
-        if self.outside && path != "/peer" && !matches!(path.as_str(), "/health" | "/ready" | "/status") {
+        if self.outside && path != "/peer" && !matches!(path.as_str(), "/health" | "/ready" | "/status" | crate::l1_snapshot::WITNESS) {
             return refuse(StatusCode::NOT_FOUND, "this is the node of a member of the committee: the network's front serves wallets");
         }
         if path == "/ws" && req.method() == Method::GET {
@@ -2297,6 +2309,7 @@ async fn start_daemon(
         let tx = opens.outbox(&tokio::runtime::Handle::current(), to, way);
         queues.lock().expect("no holder panics").insert(to, tx);
     }
+    let witness = opens.key.clone().filter(|_| role == RoleKind::Committee);
     let _ = go_tx.send(opens);
 
     // L1. The client may block, and is made, used and dropped on its own thread.
@@ -2431,7 +2444,7 @@ async fn start_daemon(
     let proofs = Arc::new(Proofs::new(cfg.wal_dir.join("pieces")));
     let issuer = credentials.clone();
     let shown = serde_json::to_vec(&Success { ok: manifest.for_strangers() }).map_err(|e| e.to_string())?;
-    let server = Arc::new(Server { heard, door: MemberDoor::default(), role, me, vault: manifest.vault_address()?, token: cfg.auth_token, outside: cfg.outside, known, provers, profile: manifest.profile.clone(), sequencers, manifest: shown, layers: manifest.layers_url.clone(), explorer: manifest.explorer_url.clone(), http, core: core_tx.clone(), ws, l1: l1_watch, alarms, stop: stopping.clone(), names: Arc::default(), local_names, private_from: cfg.private_names_from, proofs, studio, credentials, relay: Default::default(), solana: Arc::new(L1Desk::new(manifest.clone())) });
+    let server = Arc::new(Server { heard, door: MemberDoor::default(), role, me, vault: manifest.vault_address()?, token: cfg.auth_token, outside: cfg.outside, known, provers, profile: manifest.profile.clone(), sequencers, manifest: shown, layers: manifest.layers_url.clone(), explorer: manifest.explorer_url.clone(), http, core: core_tx.clone(), ws, l1: l1_watch, alarms, stop: stopping.clone(), names: Arc::default(), local_names, private_from: cfg.private_names_from, proofs, studio, credentials, relay: Default::default(), solana: Arc::new(L1Desk::new(manifest.clone(), witness)) });
     if let Some((listener, key)) = onion {
         tasks.spawn(crate::onion::serve(listener, key, server.clone(), stopping.clone()));
     }
@@ -2536,10 +2549,10 @@ mod tests {
         }
         let lease = Lease { prover_id: 8, profile: "test".into(), job: None };
         assert_eq!(read(success(&lease, false), false).await, json!({ "ok": lease }));
-        let snapshot = crate::l1_snapshot::Snapshot::new(100, vec![0xab], vec![(99, vec![0xcd])]);
+        let snapshot = crate::l1_snapshot::Snapshot::fixture();
         for header in ["11", "22"] {
-            let expected = json!({ "ok": { "from": "1", "settled": "100", "vault_hex": "ab", "records": [{"seq":"99","data_hex":"cd"}], "light_hex": header } });
-            assert_eq!(read(success(snapshot.with_header(header), true), true).await, expected);
+            let expected = json!({ "ok": { "from": "1", "settled": "100", "vault_hex": "ab", "inbox": [], "witness_hex": "33", "records": [{"seq":"99","data_hex":"cd"}], "light_hex": header } });
+            assert_eq!(read(success(snapshot.with_header(header, "33"), true), true).await, expected);
         }
     }
 

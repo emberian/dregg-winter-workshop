@@ -222,16 +222,159 @@ async fn a_gateway_listens_on_its_own_machine_only() {
         ingress_addr: "a:1".into(),
         ingress_key_hex: key.clone(),
         egress_addr: "b:1".into(),
-        egress_key_hex: key.clone(),
+        egress_key_hex: public_hex(&WorkerKeypair::from_seed(&[2; 32]).public),
         node_addr: "c:1".into(),
-        node_key_hex: key,
+        node_key_hex: public_hex(&WorkerKeypair::from_seed(&[3; 32]).public),
     };
     let relay = |next: Vec<String>, ingress: &[String]| {
         spawn_relay(WorkerKeypair::from_seed(&[4; 32]), TcpListener::bind("127.0.0.1:0").unwrap(), next, ingress).map(drop)
     };
     assert!(relay(vec![], &[]).is_err() && relay(vec!["b:1".into()], &["00".into()]).is_err());
+    let same = OnionRoute { node_key_hex: key, ..route.clone() };
+    assert!(OnionClient::new(same).is_err());
     let everywhere = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
     assert!(run_gateway(everywhere, OnionClient::new(route).unwrap()).await.is_err());
+}
+
+/// Use the browser module's parser and verifier on the very same response.
+#[macro_use]
+#[allow(dead_code, unused_macros)]
+#[path = "../../../../dreggference/web/wallet-ext/wallet-wasm/src/json.rs"]
+mod json;
+#[allow(dead_code)]
+#[path = "../../../../dreggference/web/wallet-ext/wallet-wasm/src/light.rs"]
+mod light;
+mod engine {
+    pub use panzk_zkvm::solana_squared::operator;
+}
+
+fn browser(anchor: &dsig_solana_wire::bridge_vault::Handoff, s: &Value) -> Result<u64, String> {
+    use json::Json as _;
+    let rows = |v: &Value| v.as_array().unwrap().iter().map(|r| json!({ "seq": r["seq"], "dataHex": r["data_hex"] })).collect::<Vec<_>>();
+    let encoded = json!({
+        "settled": s["settled"], "from": s["from"], "vaultHex": s["vault_hex"], "lightHex": s["light_hex"],
+        "witnessHex": s["witness_hex"], "records": rows(&s["records"]), "inbox": rows(&s["inbox"]),
+    });
+    let value = json::Value::parse(encoded.to_string().as_bytes()).ok_or("invalid snapshot JSON")?;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    Ok(light::snapshot(&anchor.to_bytes(), &anchor.instance, now, light::Snapshot::read(&value)?)?.settled.0)
+}
+
+/// A local JSON-RPC fixture with a fixed finalized bank. Every address asked
+/// in one finalized read is recorded, including missing positions.
+fn bank(manifest: &solana_squared_node::config::NetworkManifest) -> (String, Arc<Mutex<Vec<Value>>>) {
+    use base64::Engine as _;
+    use dsig_solana_wire::{bridge_vault as v, keccak::HostKeccak256};
+    use std::io::{BufRead as _, BufReader};
+    use solana_address::Address;
+    let mut vault = vec![0; v::VAULT_V3_LEN];
+    vault[..8].copy_from_slice(v::VAULT_SEED);
+    vault[v::V3_BATCH_SEQ] = 1;
+    vault[v::V3_INBOX_SEQ] = 1;
+    let mut input = vec![0; v::INBOX_V3_HEADER_LEN];
+    input[..8].copy_from_slice(v::INBOX_V3_SEED);
+    input[v::INBOX_V3_PAYLOAD_HASH..v::INBOX_V3_CHAIN].copy_from_slice(&v::inbox_payload_hash_v3(&HostKeccak256, &[]));
+    let mut output = vec![0; v::OUTBOX_V3_LEN];
+    output[..8].copy_from_slice(v::OUTBOX_V3_SEED);
+    output[v::OUTBOX_V3_EXITS_COUNT] = 1;
+    let owner = Address::new_from_array(manifest.program_id().unwrap());
+    let address = manifest.vault_address().unwrap();
+    let record = |seed: &[u8]| Address::find_program_address(&[seed, &address, &0u64.to_le_bytes()], &owner).0.to_string();
+    let rows = [(Address::new_from_array(address).to_string(), vault), (record(v::INBOX_V3_SEED), input), (record(v::OUTBOX_V3_SEED), output)];
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let seen = calls.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut r = BufReader::new(stream);
+            let mut size = 0usize;
+            loop {
+                let mut line = String::new();
+                if r.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" { break }
+                if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") { size = n.trim().parse().unwrap() }
+            }
+            let mut b = vec![0; size];
+            if size == 0 || r.read_exact(&mut b).is_err() { continue }
+            let req: Value = serde_json::from_slice(&b).unwrap();
+            let result = if req["method"] == "getMultipleAccounts" && req["params"][1]["commitment"] == "finalized" {
+                seen.lock().unwrap().push(req.clone());
+                let values: Vec<_> = req["params"][0].as_array().unwrap().iter().map(|key| {
+                    rows.iter().find(|(k, _)| key.as_str() == Some(k.as_str())).map(|(_, data)| {
+                        json!({ "owner": owner.to_string(), "lamports": 1, "executable": false, "data": [base64::engine::general_purpose::STANDARD.encode(data), "base64"] })
+                    })
+                }).collect();
+                json!({ "context": { "slot": 101 }, "value": values })
+            } else { Value::Null };
+            let reply = json!({ "jsonrpc": "2.0", "id": req["id"], "result": result }).to_string();
+            let _ = write!(r.get_mut(), "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len());
+        }
+    });
+    (url, calls)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pinned_wallet_checks_the_whole_finalized_window_through_two_seats() {
+    use solana_squared_node::config::L1ExecutionKind;
+    use solana_squared_node::journey::verify_snapshot;
+    let dir = tempfile::tempdir().unwrap();
+    let made = generate_cluster_configs(&KeygenOptions {
+        pool: false, custody: true, execution: L1ExecutionKind::in_room("open"), max_seqs: 2, max_rounds: 1, ticket_bits: 1,
+        ..KeygenOptions::new(dir.path().join("net"))
+    }).unwrap();
+    let mut m = made.manifest;
+    let (url, calls) = bank(&m);
+    m.l1_rpc_url = url;
+    let mut members = vec![];
+    for (i, file) in made.committee.iter().enumerate() {
+        let cfg = RoleConfig { bind_addr: "127.0.0.1:0".into(), ..RoleConfig::load(file).unwrap() };
+        let node = spawn_daemon_with_shutdown(cfg, m.clone()).await.unwrap();
+        m.members[i].endpoint = format!("http://{}", node.addr);
+        members.push(node);
+    }
+    let cfg = RoleConfig { bind_addr: "127.0.0.1:0".into(), onion_bind_addr: Some("127.0.0.1:0".into()), ..RoleConfig::load(&made.light_client).unwrap() };
+    let node = spawn_daemon_with_shutdown(cfg, m.clone()).await.unwrap();
+    let tap = tap(node.onion_addr.unwrap());
+    let bind = || TcpListener::bind("127.0.0.1:0").unwrap();
+    let p = m.relays.as_mut().unwrap();
+    let key = |name: &str| load_key(&made.keys_dir.join(name)).unwrap();
+    let second = spawn_relay(key("relay-second.key"), bind(), vec![tap.addr.to_string()], std::slice::from_ref(&p.first.key_hex)).unwrap();
+    let first = spawn_relay(key("relay-first.key"), bind(), vec![second.local_addr().to_string()], &[]).unwrap();
+    p.first.addr = first.local_addr().to_string();
+    p.second.addr = second.local_addr().to_string();
+    p.door.addr = tap.addr.to_string();
+    tokio::task::spawn_blocking(move || {
+        let client = OnionClient::for_network(&m).unwrap();
+        let (status, mut reply) = through(&client, "/v1/oblivious/l1-snapshot", None).unwrap();
+        assert_eq!(status, 200, "{reply}");
+        let window = reply["ok"].take();
+        let anchor = m.handoff().unwrap();
+        assert_eq!(verify_snapshot(&anchor, &window).unwrap(), (1, 416, 1));
+        assert_eq!(browser(&anchor, &window).unwrap(), 1);
+        for field in ["vault_hex", "inbox", "records", "witness_hex"] {
+            let mut bad = window.clone();
+            let data = if field.ends_with("_hex") { &mut bad[field] } else { &mut bad[field][0]["data_hex"] };
+            let mut bytes = hex::decode(data.as_str().unwrap()).unwrap();
+            *bytes.last_mut().unwrap() ^= 1;
+            *data = json!(hex::encode(bytes));
+            assert!(verify_snapshot(&anchor, &bad).is_err(), "{field}");
+            assert!(browser(&anchor, &bad).is_err(), "{field}");
+        }
+        let mut missing = window.clone();
+        missing["records"] = json!([]);
+        assert!(verify_snapshot(&anchor, &missing).is_err());
+        assert!(browser(&anchor, &missing).is_err());
+        let mut other = anchor;
+        other.instance[0] ^= 1;
+        assert!(verify_snapshot(&other, &window).is_err());
+        let calls = calls.lock().unwrap();
+        let windows: Vec<_> = calls.iter().filter(|r| r["params"][0].as_array().unwrap().len() == 3).collect();
+        assert!(windows.len() >= 4);
+        assert!(windows.iter().all(|r| r["params"] == windows[0]["params"]));
+    }).await.unwrap();
+    assert_eq!(tap.sent.lock().unwrap().len(), 1);
+    node.shutdown().await;
+    for member in members { member.shutdown().await }
 }
 
 /// An outside member has no public front. A verified sender may use the peer

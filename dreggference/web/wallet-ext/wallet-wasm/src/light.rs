@@ -13,7 +13,45 @@ use dsig_field::keccak::digest50_framed;
 use dsig_solana_wire::keccak::HostKeccak256;
 
 use crate::engine::operator::{Certificate, Step, certified, follow};
-use crate::json::{Hex, Num};
+use crate::json::{Bytes, Hex, Num};
+
+#[path = "../../../../../panzk/crates/solana-squared-node/src/l1_snapshot_proof.rs"]
+mod proof;
+
+record! {
+    pub struct Row {
+        pub seq: Num,
+        pub data_hex: Bytes,
+    }
+}
+
+record! {
+    pub struct Snapshot {
+        pub settled: Num,
+        pub from: Num,
+        pub vault_hex: Bytes,
+        pub records: Vec<Row>,
+        pub inbox: Vec<Row>,
+        pub witness_hex: Bytes,
+        pub light_hex: Bytes,
+    }
+}
+
+pub fn snapshot(anchor: &[u8; ANCHOR_BYTES], vault: &[u8; 32], now: u64, s: Snapshot) -> Result<Settled, String> {
+    let roster = entry(anchor)?;
+    if &roster.instance != vault { return Err("The committee is for a different vault.".into()) }
+    let rows = |list: Vec<Row>| list.into_iter().map(|r| (r.seq.0, r.data_hex.0)).collect();
+    let data = &s.vault_hex.0;
+    let head = proof::verify(&roster, now, data, &rows(s.inbox), &rows(s.records), &s.witness_hex.0)?;
+    if head.settled != s.settled.0 || head.first != s.from.0 {
+        return Err("Wrong snapshot range.".into());
+    }
+    if head.clean || head.settled == 0 {
+        if !s.light_hex.0.is_empty() { return Err("Unexpected batch evidence.".into()) }
+        return Ok(Settled { settled: Num(head.settled), deposits: Num(head.deposits) });
+    }
+    settled(anchor, &s.light_hex.0, data)
+}
 
 /// A hand-off entry, whole ([`Handoff::to_bytes`]): what a wallet pins.
 pub const ANCHOR_BYTES: usize = HANDOFF_BYTES;
@@ -226,7 +264,7 @@ pub fn settled(anchor: &[u8; ANCHOR_BYTES], package: &[u8], data: &[u8]) -> Resu
     if seq != 0 {
         let p = Package::from_bytes(package).ok_or("Not a header with its evidence.")?;
         let h = check(anchor, &p)?;
-        if h.seq.0.checked_add(1) != Some(seq) || h.post_state.0[..] != data[V_STATE..V_LAST_BATCH] || p.header.leaves(&HostKeccak256)[..] != data[V_LAST_BATCH..V_SEQ] {
+        if !proof::matches_header(data, &p.header) || h.seq.0.checked_add(1) != Some(seq) || h.post_state.0[..] != data[V_STATE..V_LAST_BATCH] || p.header.leaves(&HostKeccak256)[..] != data[V_LAST_BATCH..V_SEQ] {
             return Err("The node shows a settlement on Solana that the committee did not certify.".into());
         }
     }

@@ -11,7 +11,7 @@ const LOOK = 20_000, ACT = 300_000;
 /** A page's or a person's base URL: https, or this machine. */
 export function baseUrl(text: unknown, what: string): string {
   const u = typeof text === "string" && URL.canParse(text.trim()) ? new URL(text.trim()) : undefined;
-  if (!u || u.username || u.password || !(u.protocol === "https:" || (u.protocol === "http:" && ["localhost", "127.0.0.1"].includes(u.hostname)))) throw new Error("The " + what + " is not an https URL.");
+  if (!u || u.username || u.password || !(u.protocol === "https:" || (u.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(u.hostname)))) throw new Error("The " + what + " is not an https URL.");
   return u.href.replace(/\/+$/, "");
 }
 
@@ -66,16 +66,22 @@ async function asked(url: string, what: string, body: string | undefined, wait: 
 export class U64 { readonly n: bigint; constructor(n: bigint | string) { this.n = BigInt(n); } }
 /** Solana as a node shows it, the same to everybody (`solana-squared-node/src/l1_snapshot.rs`): the vault's account, the records of what its last batches pay from number `from` on, and the
  *  certified header of the last settled one, which is empty where none is. */
-export type L1Snapshot = { settled: string; from: string; vault_hex: string; records: { seq: string; data_hex: string }[]; light_hex: string };
+type SnapshotRow = { seq: string; data_hex: string };
+export type L1Snapshot = { settled: string; from: string; vault_hex: string; records: SnapshotRow[]; inbox: SnapshotRow[]; witness_hex: string; light_hex: string };
 
 const gateways = new Map<string, Promise<boolean>>();
 /** Whether what answers at a node's address is the gateway of two relays (`solana-squared onion-gateway`), which is on this machine or nowhere. Then nobody but the node is asked for anything: whoever
  *  else is would see this machine's address beside what the wallet asks about. An address of this machine that does not answer is no "no". */
 export function behindRelays(node: string): Promise<boolean> {
-  if (!["localhost", "127.0.0.1"].includes(new URL(node).hostname)) return Promise.resolve(false);
+  if (!["localhost", "127.0.0.1", "[::1]"].includes(new URL(node).hostname)) return Promise.resolve(false);
   let is = gateways.get(node);
   if (!is) {
-    is = asked(node + "/relays", "The node", undefined, LOOK).then(v => (v.ok as { relays?: unknown } | undefined)?.relays === 2);
+    is = asked(node + "/relays", "The node", undefined, LOOK).then(v => {
+      if ((v.ok as { relays?: unknown } | undefined)?.relays === 2) return true;
+      // A plain local node returns its normal missing-path response.
+      if (v.error === "no such thing here") return false;
+      throw new Unanswered("Cannot determine whether this node is a relay gateway.");
+    });
     gateways.set(node, is);
     is.catch(() => gateways.delete(node));
   }
@@ -444,7 +450,7 @@ const known = new Map<string, "solana:devnet" | "solana:localnet">();
 export async function clusterOf({ rpc, sequencer }: { rpc: string; sequencer: string }): Promise<"solana:devnet" | "solana:localnet"> {
   const at = known.get(rpc);
   if (at) return at;
-  const genesis = await new Solana(rpc, sequencer).genesis(rpc === sequencer + "/solana" || ["localhost", "127.0.0.1"].includes(new URL(rpc).hostname)), is = genesis === undefined ? undefined : CLUSTERS[genesis];
+  const genesis = await new Solana(rpc, sequencer).genesis(rpc === sequencer + "/solana" || ["localhost", "127.0.0.1", "[::1]"].includes(new URL(rpc).hostname)), is = genesis === undefined ? undefined : CLUSTERS[genesis];
   if (is !== undefined && is !== "solana:devnet") throw new Error(`This network is on ${is}, and this wallet signs for Solana test networks only.`);
   known.set(rpc, is ?? "solana:localnet");
   return is ?? "solana:localnet";

@@ -162,6 +162,7 @@ choice! {
         /// The unsigned wire of a typed custody request.
         VaultTransaction { pins: intent::Pins, custody: Box<custody::Custody>, me: Option<Hex<32>> },
         /// The same of an account that a node shows. The blob is the [`light::Package`] of the last batch that it has settled, of `light` bytes, and then its data.
+        Snapshot { anchor: Hex<{ light::ANCHOR_BYTES }>, vault: Hex<32>, now: json::Num, window: light::Snapshot },
         SettledVault { anchor: Hex<{ light::ANCHOR_BYTES }>, light: usize },
         /// What the shell of `account` says. The blob is its data.
         Shell { pins: intent::Pins, account: Hex<32> },
@@ -282,6 +283,7 @@ pub fn call(request: &[u8], blob: &[u8]) -> Result<Value, String> {
         Call::VaultV3 { pins, seq } => out(custody::head(&pins, blob, seq)?),
         Call::SealL1 { pins, key, plaintext, random } => out(custody::seal(&pins, blob, &key.0, &plaintext.0, &random.0)?),
         Call::VaultTransaction { pins, custody, me } => out(custody.build(&pins, asker(me)?)?.wire),
+        Call::Snapshot { anchor, vault, now, window } => out(light::snapshot(&anchor.0, &vault.0, now.0, window)?),
         Call::SettledVault { anchor, light } => {
             let (package, data) = blob.split_at_checked(light).ok_or("Not a vault with its evidence.")?;
             out(light::settled(&anchor.0, package, data)?)

@@ -4,7 +4,7 @@
 import { keccak_256 } from "@noble/hashes/sha3.js";
 import type { Party, Payer } from "./ledger.ts";
 import type { Network } from "./wallet.ts";
-import { type NodeBatch, Node, Solana, Unanswered, actionJson, type Receipt } from "./node.ts";
+import { type L1Snapshot, behindRelays, type NodeBatch, Node, Solana, Unanswered, actionJson, type Receipt } from "./node.ts";
 import { address32, base58, concat, encode, hex, unhex } from "./wire.ts";
 
 export type VaultHead = {
@@ -18,7 +18,17 @@ export type ExitProof = {
   siblings: readonly string[];
 };
 type Reader = Pick<Party, "account" | "network" | "core" | "approve">;
-type Snapshot = { data: Uint8Array; head: VaultHead };
+type Snapshot = { data: Uint8Array; head: VaultHead; window: L1Snapshot | undefined };
+
+/** Verify the exact window before reading any amount, bitmap or absence from it. */
+export async function verifiedWindow(wallet: Pick<Reader, "core">, n: Network, node: Node): Promise<L1Snapshot> {
+  const s = await node.l1();
+  const rows = (rs: L1Snapshot["records"]) => rs.map(r => ({ seq: r.seq, dataHex: r.data_hex }));
+  const window = { settled: s.settled, from: s.from, vaultHex: s.vault_hex, lightHex: s.light_hex, witnessHex: s.witness_hex,
+    inbox: rows(s.inbox), records: rows(s.records) };
+  wallet.core.call({ snapshot: { anchor: n.anchor, vault: n.vault, now: String(Math.floor(Date.now() / 1000)), window } });
+  return s;
+}
 const SOL = "00".repeat(32);
 const TOKEN = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
 const TOKEN_2022 = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
@@ -75,7 +85,7 @@ export class CleanVault {
     this.#network = network;
     // Do not ask the refusing sequencer to supply the vault's encryption key
     // or forward the transaction. Preserve the wallet's local relay policy.
-    const local = ["localhost", "127.0.0.1"].includes(new URL(network.sequencer).hostname);
+    const local = ["localhost", "127.0.0.1", "[::1]"].includes(new URL(network.sequencer).hostname);
     this.#rpc = new Solana(network.rpc, local ? network.sequencer : undefined);
     this.#pins = { bridge: network.bridge, vault: network.vault };
   }
@@ -87,9 +97,25 @@ export class CleanVault {
   }
 
   async #read(seq?: bigint): Promise<Snapshot> {
-    const data = await this.#account(this.#pins.vault, this.#pins.bridge);
+    const n = this.#network;
+    const window = await behindRelays(n.sequencer) ? await verifiedWindow(this.#wallet, n, new Node(n.sequencer)) : undefined;
+    const data = window ? unhex(window.vault_hex) : await this.#account(this.#pins.vault, this.#pins.bridge);
     const head = this.#wallet.core.call<VaultHead>({ vaultV3: { pins: this.#pins, seq } }, data);
-    return { data, head };
+    return { data, head, window };
+  }
+
+  async #record(s: Snapshot, seq: bigint, kind: "inbox" | "outbox", optional = false): Promise<Uint8Array | undefined> {
+    if (!s.window) {
+      const a = await this.#rpc.account(base58(s.head[kind]));
+      if (a && address32(a.owner) !== this.#pins.bridge) throw new Error("Wrong owner for the " + kind + ".");
+      if (!a && !optional) throw new Error("Missing " + kind + " record.");
+      return a?.data;
+    }
+    const input = kind === "inbox", end = BigInt(input ? s.head.inboxSeq : s.head.batchSeq);
+    if (seq < 0n || seq >= end || seq < (input ? end - 35n : BigInt(s.window.from))) throw new Error("Record outside the verified L1 window.");
+    const r = (input ? s.window.inbox : s.window.records).find(r => BigInt(r.seq) === seq);
+    if (!r && !optional) throw new Error("Missing " + kind + " record.");
+    return r && unhex(r.data_hex);
   }
 
   /** Return the next inbox PDA or look up both record addresses at a specific sequence. */
@@ -153,12 +179,11 @@ export class CleanVault {
 
   /** The program closes the outbox when the last exit is paid. */
   async claimed(batch: bigint, index: number): Promise<boolean> {
-    const h = await this.head(batch);
-    if (BigInt(h.batchSeq) <= batch) return false;
-    const a = await this.#rpc.account(base58(h.outbox));
-    if (!a) return true;
-    const d = a.data;
-    if (address32(a.owner) !== this.#pins.bridge || d.length !== 344 || hex(d.subarray(0, 8)) !== hex(tag("SSQOUTBX")) ||
+    const s = await this.#read(batch);
+    if (BigInt(s.head.batchSeq) <= batch) return false;
+    const d = await this.#record(s, batch, "outbox", true);
+    if (!d) return true;
+    if (d.length !== 344 || hex(d.subarray(0, 8)) !== hex(tag("SSQOUTBX")) ||
         !Number.isInteger(index) || index < 0 || index >= 2048 || BigInt(index) >= new DataView(d.buffer, d.byteOffset).getBigUint64(72, true)) {
       throw new Error("Invalid exit or outbox.");
     }
@@ -167,13 +192,13 @@ export class CleanVault {
 
   async claimExit(proof: ExitProof, destination?: string, by?: Payer): Promise<string> {
     const s = await this.#read(proof.batch), mint = proof.mint ?? SOL;
-    const outbox = await this.#account(s.head.outbox, this.#pins.bridge);
+    const outbox = (await this.#record(s, proof.batch, "outbox"))!;
     const { decimals, token2022 } = await this.#asset(mint);
     return this.#send(s, { claim: { ...proof, mint, decimals, outbox } }, token2022, destination, by);
   }
 
   async closeConsumedInbox(seq: bigint): Promise<string> {
-    const s = await this.#read(seq), record = await this.#account(s.head.inbox, this.#pins.bridge);
+    const s = await this.#read(seq), record = (await this.#record(s, seq, "inbox"))!;
     return this.#send(s, { close: { seq, record } });
   }
 
@@ -182,7 +207,7 @@ export class CleanVault {
   }
 
   async reclaimUnconsumedInbox(seq: bigint, destination?: string): Promise<string> {
-    const s = await this.#read(seq), record = await this.#account(s.head.inbox, this.#pins.bridge);
+    const s = await this.#read(seq), record = (await this.#record(s, seq, "inbox"))!;
     if (record.length < 200) throw new Error("Short inbox record.");
     const { token2022, decimals } = await this.#asset(hex(record.subarray(24, 56)));
     if (record[132] !== decimals) throw new Error("Wrong inbox mint decimals.");

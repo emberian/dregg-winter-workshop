@@ -4,8 +4,8 @@
 //
 // The node is not believed: a state counts when the pinned committee signed its header, and an account when it opens under that header.
 // The list of notes is the node's word. One that is made up cannot be spent, and one kept back is missing here.
-import { type ClaimsEnded, type Contract, type HallResult, type L1Snapshot, type Markets, type Agent, Node, type NodeAccount, type NodeBatch, type NodeState, Solana, U64, Unanswered, type VenueProof, behindRelays, words } from "./node.ts";
-import { CleanVault, type Enqueued, nativeExitProof, submitOrEnqueue } from "./custody.ts";
+import { type ClaimsEnded, type Contract, type HallResult, type Markets, type Agent, Node, type NodeAccount, type NodeBatch, type NodeState, Solana, U64, Unanswered, type VenueProof, behindRelays, words } from "./node.ts";
+import { CleanVault, verifiedWindow, type Enqueued, nativeExitProof, submitOrEnqueue } from "./custody.ts";
 import type { Core } from "./core.ts";
 import { type Policy, policyOf } from "./credentials.ts";
 import type { Book, Found, Names, Pin } from "./names.ts";
@@ -247,7 +247,10 @@ export class Ledger {
   }
 
   async #settled(n: Network, solana: Solana): Promise<{ settled: string; data: Uint8Array }> {
-    if (!n.l1EpochKey && await behindRelays(n.sequencer)) return this.#shownVault(n, await new Node(n.sequencer).l1());
+    if (await behindRelays(n.sequencer)) {
+      const s = await verifiedWindow(this.wallet, n, new Node(n.sequencer));
+      return { settled: s.settled, data: unhex(s.vault_hex) };
+    }
     const { vault } = this.wallet.core.call<{ vault: string }>({ places: { pins: await this.wallet.pins() } }), a = await solana.account(vault);
     if (!a || address32(a.owner) !== n.bridge) throw new Error("The pinned vault is not on this Solana.");
     if (a.data.length === 416) {
@@ -255,12 +258,6 @@ export class Ledger {
       return { settled: batchSeq, data: a.data };
     }
     return { settled: this.wallet.core.call<{ settled: string }>("vault", a.data).settled, data: a.data };
-  }
-
-  /** The vault as the node shows it, if the committee certified the state that it says Solana settled last. */
-  #shownVault(n: Network, s: L1Snapshot): { settled: string; data: Uint8Array } {
-    const data = unhex(s.vault_hex), light = unhex(s.light_hex);
-    return { settled: this.wallet.core.call<{ settled: string }>({ settledVault: { anchor: n.anchor, light: light.length } }, concat([light, data])).settled, data };
   }
 
   async overview(): Promise<Overview> {
@@ -1503,12 +1500,12 @@ export class Ledger {
   #exits(b: NodeBatch) { return { header: b.header_hex, exits: b.exits.map(x => ({ to: x.recipient_hex, lamports: x.tokens ?? x.lamports, kind: String(x.kind), data: x.what_hex })) }; }
 
   /** The records at batch `seq` and at those before it, `count` in all and the nearest first, of the node's answer that names no batch. `undefined` where the wallet asks Solana itself, or the batch is
-   *  older than that answer goes: then Solana is asked for those, by the relays if there are any. */
+   *  no relays are configured. Older positions need another authenticated window. */
   async #records(n: Network, node: Node, seq: bigint, count: number): Promise<(Uint8Array | undefined)[] | undefined> {
     if (!await behindRelays(n.sequencer)) return undefined;
-    const s = await node.l1(), first = seq >= BigInt(count) ? seq - BigInt(count) + 1n : 0n;
-    if (first < BigInt(s.from) || seq >= BigInt(s.settled)) return undefined;
-    const at = new Map(s.records.map(r => [r.seq, unhex(r.data_hex)]));
+    const s = await verifiedWindow(this.wallet, n, node), first = seq >= BigInt(count) ? seq - BigInt(count) + 1n : 0n;
+    if (first < BigInt(s.from) || seq >= BigInt(s.settled)) throw new Error("Batch outside the verified L1 window.");
+    const at = new Map(s.records.map(r => [String(BigInt(r.seq)), unhex(r.data_hex)]));
     return Array.from({ length: Number(seq - first) + 1 }, (_, i) => at.get(String(seq - BigInt(i))));
   }
 

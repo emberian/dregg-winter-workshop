@@ -818,12 +818,11 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
             }
         }
         Commands::OnionGateway { network, route, bind_addr } => {
-            let route = match (route, network) {
-                (Some(r), _) => crate::onion::OnionRoute::load(&r)?,
-                (None, Some(n)) => crate::onion::OnionRoute::of(&NetworkManifest::load(&n)?)?,
+            let client = match (route, network) {
+                (Some(r), _) => crate::onion::OnionClient::new(crate::onion::OnionRoute::load(&r)?)?,
+                (None, Some(n)) => crate::onion::OnionClient::for_network(&NetworkManifest::load(&n)?)?,
                 (None, None) => return Err("--network or --route".into()),
             };
-            let client = crate::onion::OnionClient::new(route)?;
             runtime()?.block_on(async {
                 let listener = tokio::net::TcpListener::bind(&bind_addr).await.map_err(|e| format!("{bind_addr}: {e}"))?;
                 eprintln!("serving http://{bind_addr} through the relays");

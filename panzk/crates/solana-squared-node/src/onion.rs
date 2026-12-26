@@ -318,6 +318,7 @@ impl OnionRoute {
 /// Asks a node through its relays, a new stream for each request.
 pub struct OnionClient {
     route: OnionRoute,
+    anchor: Option<dsig_solana_wire::bridge_vault::Handoff>,
     ingress: WorkerPublicKey,
     egress: WorkerPublicKey,
     node: WorkerPublicKey,
@@ -328,7 +329,20 @@ impl OnionClient {
         let ingress = public_key("ingress_key_hex", &route.ingress_key_hex)?;
         let egress = public_key("egress_key_hex", &route.egress_key_hex)?;
         let node = public_key("node_key_hex", &route.node_key_hex)?;
-        Ok(OnionClient { ingress, egress, node, route })
+        let keys = [&ingress, &egress, &node].map(encode_public_key);
+        if keys[0] == keys[1] || keys[0] == keys[2] || keys[1] == keys[2] {
+            return Err("the relays and node need three different keys".into());
+        }
+        Ok(OnionClient { ingress, egress, node, route, anchor: None })
+    }
+
+    /// With a network file, the CLI gateway checks the read quorum locally too.
+    pub fn for_network(m: &NetworkManifest) -> Result<Self, String> {
+        let mut client = Self::new(OnionRoute::of(m)?)?;
+        let anchor = m.handoff()?;
+        if anchor.instance != m.vault_address()? { return Err("committee for another vault".into()) }
+        client.anchor = Some(anchor);
+        Ok(client)
     }
 
     /// Ask, and wait for the status and body of the answer. After an error the request may still have been carried out. Blocks.
@@ -365,7 +379,14 @@ impl OnionClient {
         let plain = open_worker_payload(&key, ANSWERED, 0, &sealed).map_err(|_| "an answer that is not the node's".to_string())?;
         let mut r = Fields(&plain);
         let read = r.array().map(u16::from_le_bytes).zip(r.body());
-        read.map(|(status, body)| (status, body.to_vec())).ok_or_else(|| "an answer that cannot be read".into())
+        let (status, body) = read.ok_or("an answer that cannot be read")?;
+        if status == 200 && !req.post && req.target.split('?').next() == Some("/v1/oblivious/l1-snapshot")
+            && let Some(anchor) = &self.anchor
+        {
+            let v: serde_json::Value = serde_json::from_slice(body).map_err(|e| e.to_string())?;
+            crate::journey::verify_snapshot(anchor, &v["ok"])?;
+        }
+        Ok((status, body.to_vec()))
     }
 }
 
