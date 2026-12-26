@@ -102,3 +102,9 @@ pub const BUILD: &str = match (option_env!("SSQ_COMMIT"), cfg!(feature = "liars"
 };
 /// What a build says of itself whose node can lie. No commit is beside it, so nobody takes it for that commit's.
 pub(crate) const LIAR: &str = "a build with the feature `liars`, for rehearsals alone";
+
+#[cfg(test)]
+#[path = "../../seeded.rs"]
+mod seeded;
+#[cfg(test)]
+mod durable_properties;
