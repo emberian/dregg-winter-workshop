@@ -29,7 +29,7 @@ use dsig_binfield::{BinZkProfile, Destination};
 use dsig_field::rng::XofRng;
 use dsig_realcrypto::mlkem_diversified::Address as Payee;
 use dsig_sheetpan::sorted_gap_nft::{
-    BatchInsertStatement, BatchInsertWitness, GapLeaf, GapRun, SlotUpdateWitness, SortedGapTree, hash_merkle_node, merkle_root_from_path, nft_state_digest,
+    BatchInsertStatement, BatchInsertWitness, GapLeaf, GapRun, SlotUpdateWitness, merkle_root_from_path, nft_state_digest,
 };
 use dsig_sheetpan::stateless_gap::verify_batch_witness_stateless;
 use dsig_slab::slab_circuit::{LoadedSlabCircuit, SlabCircuitProof, prove_slab_circuit, verify_slab_circuit};
@@ -39,6 +39,10 @@ use crate::bushel_host::digest50;
 
 #[path = "collection/held.rs"]
 mod held;
+#[path = "collection/store.rs"]
+mod store;
+pub use store::{Column, Pieces};
+use store::{Processes, Tree};
 pub use held::art::{CANVAS_WORDS, Secret};
 pub use held::KINDS;
 pub use held::{ENVELOPE_BYTES, Envelope, Held, MOVE_JOB, MoveJob, RECORD_BYTES, Record, art, bytes4, digest, pixels, uncovered, words4};
@@ -264,6 +268,14 @@ fn replaced(root: &Digest, number: u64, path: &[Digest], old: Digest, new: Diges
     Ok(merkle_root_from_path(new, number, path))
 }
 
+fn canvas_matches(record: &Record, canvas: &[u64; CANVAS_WORDS]) -> bool {
+    if record.shown {
+        digest(&art::art_commit(canvas)) == record.art
+    } else {
+        digest(&art::cipher_commit(canvas)) == record.cipher
+    }
+}
+
 impl NewPiece {
     /// The digest of the seed and settings, which a collection takes once.
     pub fn process(&self) -> Digest {
@@ -302,8 +314,7 @@ impl NewPiece {
     pub fn check(&self, key: &CollectionKey, account: &Key, profile: BinZkProfile) -> Result<(Record, Digest), String> {
         let program = key.draws(self.kind)?;
         let (record, process) = minted(self.kind, &self.written, self.shown, self.holder);
-        let of_canvas = if self.shown { digest(&art::art_commit(&self.canvas)) } else { digest(&art::cipher_commit(&self.canvas)) };
-        if of_canvas != if self.shown { record.art } else { record.cipher } {
+        if !canvas_matches(&record, &self.canvas) {
             return Err("not the canvas the piece's program made".into());
         }
         program.check(&self.written[..], &mint_binding(key, account, &record, &self.envelope), profile, &self.proof)?;
@@ -588,21 +599,24 @@ impl CollectionLeg {
 #[derive(Clone, Debug)]
 pub struct Book {
     pub key: CollectionKey,
-    /// The pieces' processes in the order they were minted, and the tree of them.
-    order: Vec<Digest>,
-    processes: SortedGapTree,
-    pub records: Vec<Record>,
-    pub canvases: Vec<Box<[u64; CANVAS_WORDS]>>,
-    /// The envelope of each piece's present holder.
-    pub envelopes: Vec<Envelope>,
-    empty: Vec<Digest>,
+    contents: Pieces,
+    processes: Processes,
+    pieces: Tree,
+}
+
+// Keep the read-only indexing API of the node and wallet. No mutable access to
+// the columns can bypass the update of a cached root.
+impl std::ops::Deref for Book {
+    type Target = Pieces;
+
+    fn deref(&self) -> &Pieces {
+        &self.contents
+    }
 }
 
 impl Book {
     pub fn new(key: CollectionKey) -> Self {
-        let empty = (0..DEPTH).scan(NO_PIECE, |h, _| Some(std::mem::replace(h, hash_merkle_node(h, h)))).collect();
-        let processes = SortedGapTree::new(DEPTH).expect("a depth the tree has");
-        Book { key, order: Vec::new(), processes, records: Vec::new(), canvases: Vec::new(), envelopes: Vec::new(), empty }
+        Book { key, contents: Pieces::default(), processes: Processes::new(), pieces: Tree::pieces() }
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -620,37 +634,40 @@ impl Book {
         b
     }
 
-    /// Read [`Self::to_bytes`]; whether it is the ledger's collection is for [`Self::state`] to say.
+    /// Reconstruct the two roots and check each canvas against its record.
+    /// The caller must compare [`Self::state`] with the ledger. Envelopes are
+    /// outside that commitment and are checked by their holders in [`Envelope::open`].
     pub fn from_bytes(b: &[u8]) -> Option<Self> {
         let mut r = Reader(b);
         let key = r.key()?;
         let mut book = Book::new(key);
         for _ in 0..r.u64().filter(|n| n >> DEPTH == 0)? {
-            let process = r.take()?;
-            book.processes.apply_batch(&[process]).ok()?;
-            book.order.push(process);
-            book.records.push(r.record()?);
-            book.canvases.push(r.canvas()?);
-            book.envelopes.push(r.envelope()?);
+            let (process, record, canvas) = (r.take()?, r.record()?, r.canvas()?);
+            if !canvas_matches(&record, &canvas) {
+                return None;
+            }
+            book.append(process, record, canvas, r.envelope()?).ok()?;
         }
         r.0.is_empty().then_some(book)
     }
 
-    /// The siblings of `number`, and the root.
-    fn path(&self, number: u64) -> (Vec<Digest>, Digest) {
-        let mut row: Vec<Digest> = self.records.iter().map(Record::leaf).collect();
-        let (mut at, mut path) = (number as usize, Vec::with_capacity(DEPTH));
-        for e in &self.empty {
-            path.push(row.get(at ^ 1).copied().unwrap_or(*e));
-            row = row.chunks(2).map(|p| hash_merkle_node(&p[0], p.get(1).unwrap_or(e))).collect();
-            at /= 2;
-        }
-        let top = self.empty.last().map(|e| hash_merkle_node(e, e)).expect("a level");
-        (path, row.first().copied().unwrap_or(top))
+    fn append(&mut self, process: Digest, record: Record, canvas: Box<[u64; CANVAS_WORDS]>, envelope: Envelope) -> Result<(), String> {
+        let at = self.records.len();
+        self.processes.insert(process, at as u64 + 1).map_err(|e| format!("{e:?}"))?;
+        self.contents.order.set(at, process);
+        self.contents.canvases.set(at, canvas);
+        self.set_holder(at, record, envelope);
+        Ok(())
+    }
+
+    fn set_holder(&mut self, at: usize, record: Record, envelope: Envelope) {
+        self.pieces.set(at as u64, record.leaf());
+        self.contents.records.set(at, record);
+        self.contents.envelopes.set(at, envelope);
     }
 
     pub fn state(&self) -> State {
-        State { processes: self.processes.root(), pieces: self.path(0).1, count: self.records.len() as u64 }
+        State { processes: self.processes.tree.root, pieces: self.pieces.root, count: self.records.len() as u64 }
     }
 
     /// Take a leg in, which must be of this state and check.
@@ -658,23 +675,29 @@ impl Book {
         if leg.key != self.key || leg.before != self.state() {
             return Err("a leg of another collection or state".into());
         }
-        leg.check(account, tx, profile)?;
+        let after = leg.check(account, tx, profile)?;
+        let mut draft = self.clone();
         match &leg.action {
             CollectionMove::Mint(m) => {
                 let (record, process) = minted(m.piece.kind, &m.piece.written, m.piece.shown, m.piece.holder);
-                self.processes.apply_batch(&[process]).map_err(|e| format!("{e:?}"))?;
-                self.order.push(process);
-                self.records.push(record);
-                self.canvases.push(m.piece.canvas.clone());
-                self.envelopes.push(m.piece.envelope.clone());
+                draft.append(process, record, m.piece.canvas.clone(), m.piece.envelope.clone())?;
             }
             CollectionMove::Transfer(t) => {
                 let t = &t.piece;
-                let r = &mut self.records[t.number as usize];
-                (r.holder, r.moves) = (t.holder, r.moves + 1);
-                self.envelopes[t.number as usize] = t.envelope.clone();
+                if self.records.get(t.number as usize) != Some(&t.before) {
+                    return Err("the piece has moved since".into());
+                }
+                draft.set_holder(t.number as usize, moved(&t.before, t.holder)?, t.envelope.clone());
             }
         }
+        self.publish(draft, after)
+    }
+
+    fn publish(&mut self, draft: Self, after: State) -> Result<(), String> {
+        if draft.state() != after {
+            return Err("the collection's state after".into());
+        }
+        *self = draft;
         Ok(())
     }
 
@@ -685,25 +708,26 @@ impl Book {
 
     /// Whether a piece of that process is here.
     pub fn has(&self, process: &Digest) -> bool {
-        self.order.contains(process)
+        self.processes.has(process)
     }
 
     /// `given` as a leg of this state.
     pub fn place(&self, given: Given) -> Result<CollectionLeg, String> {
+        let before = self.state();
         let action = match given {
             Given::New(piece) => {
                 let (_, process) = minted(piece.kind, &piece.written, piece.shown, piece.holder);
-                let process = self.processes.clone().apply_batch(&[process]).map_err(|e| format!("the process has a piece: {e:?}"))?;
-                CollectionMove::Mint(Box::new(Mint { piece: *piece, process, path: self.path(self.records.len() as u64).0 }))
+                let process = self.processes.witness(&before, process).map_err(|e| format!("the process has a piece: {e:?}"))?;
+                CollectionMove::Mint(Box::new(Mint { piece: *piece, process, path: self.pieces.path(before.count) }))
             }
             Given::On(piece) => {
                 if self.records.get(piece.number as usize) != Some(&piece.before) {
                     return Err("the piece has moved since".into());
                 }
-                CollectionMove::Transfer(Box::new(Transfer { path: self.path(piece.number).0, piece: *piece }))
+                CollectionMove::Transfer(Box::new(Transfer { path: self.pieces.path(piece.number), piece: *piece }))
             }
         };
-        Ok(CollectionLeg { key: self.key.clone(), before: self.state(), action })
+        Ok(CollectionLeg { key: self.key.clone(), before, action })
     }
 
     /// Mint the piece of `secret` ([`NewPiece::make`]).
