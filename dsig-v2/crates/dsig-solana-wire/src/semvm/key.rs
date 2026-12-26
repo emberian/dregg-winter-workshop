@@ -2243,7 +2243,8 @@ pub fn make(form: &Form<'_>) -> Made<Vec<u64>> {
             Some(*s)
         })
         .collect();
-    let turn = |(taken, drawn): (u32, u32)| ends.iter().position(|e| e.0 >= taken && e.1 >= drawn).unwrap_or(ends.len());
+    // Both counts are cumulative. The turns still missing either input form a prefix.
+    let turn = |(taken, drawn): (u32, u32)| ends.partition_point(|e| e.0 < taken || e.1 < drawn);
     let mut shared = Shared::default();
     // The bodies first: those that call them have to know what they check, and in what order.
     for (b, at) in parts.bodies.iter().zip(first_call) {
