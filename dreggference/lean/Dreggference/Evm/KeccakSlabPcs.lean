@@ -21,7 +21,7 @@ parameter words must agree with them.
 
 Everything is computed in the polynomial basis of `KeccakSlabField`. Two kernels join `fExtMul`:
 `Ext3 × GF(2^64)` (two class-split slot products, no `Y` fold) and squaring (bit spreading,
-then the `X` fold). The tower constants the Rust multiplies by (`X_0 .. X_5`, the coset basis
+then the `X` fold), both on the stack as `fExtMul` is. The tower constants the Rust multiplies by (`X_0 .. X_5`, the coset basis
 `GF2_64::new(1 << i)`, `Y^limb`) enter through `phi`, evaluated in Lean.
 
 * **Ring switch.** `LHS = Σ_u β_u φ_α(s_u) = Σ_i α^i P_i^(2^i)` with
@@ -140,6 +140,7 @@ def spreadModel (x : Nat) : Nat :=
 -- Spreading then the `X` fold is the polynomial-basis square.
 #guard Kat.gf64A.all fun a => red128 (spreadModel a) == pmul a a
 #guard Kat.gf64A.all fun a => spreadModel (a ||| (a <<< 128)) == spreadModel a ||| (spreadModel a <<< 128)
+#guard spreadMask 64 == lanesM64
 -- The coset rows in the polynomial basis are `phi` of the Rust's tower rows.
 #guard domTower.map (fun (g, ws) => (phi g, ws.map phi)) == domPoly
 #guard domW.length == 190
@@ -286,60 +287,53 @@ def blob (addr : Nat) (ws : List Nat) : EvmStmt :=
 
 /-! ## 5. Field kernels -/
 
-def fnSlot : Nat := kernelCount + 0
-def fnSqr : Nat := kernelCount + 1
-def fnScal : Nat := kernelCount + 2
-def fnToWire : Nat := kernelCount + 3
-def fnInitPI : Nat := kernelCount + 4
-def fnTw : Nat := kernelCount + 5
-def fnBuildNib : Nat := kernelCount + 6
-def fnShifts : Nat := kernelCount + 7
-def fnFold : Nat := kernelCount + 8
-def fnDbg : Nat := kernelCount + 9
-def fnClimb : Nat := kernelCount + 10
-def fnInsQ : Nat := kernelCount + 11
-def fnFold6 : Nat := kernelCount + 12
-def fnRing : Nat := kernelCount + 13
-def fnSum : Nat := kernelCount + 14
-def fnW : Nat := kernelCount + 15
-def fnWFin : Nat := kernelCount + 16
-def fnPowQ : Nat := kernelCount + 17
-def fnTree0 : Nat := kernelCount + 18
-def fnInner : Nat := kernelCount + 19
-def fnFinal : Nat := kernelCount + 20
-def fnPcs : Nat := kernelCount + 21
+def fnSqr : Nat := kernelCount + 0
+def fnScal : Nat := kernelCount + 1
+def fnToWire : Nat := kernelCount + 2
+def fnInitPI : Nat := kernelCount + 3
+def fnTw : Nat := kernelCount + 4
+def fnBuildNib : Nat := kernelCount + 5
+def fnShifts : Nat := kernelCount + 6
+def fnFold : Nat := kernelCount + 7
+def fnDbg : Nat := kernelCount + 8
+def fnClimb : Nat := kernelCount + 9
+def fnInsQ : Nat := kernelCount + 10
+def fnFold6 : Nat := kernelCount + 11
+def fnRing : Nat := kernelCount + 12
+def fnSum : Nat := kernelCount + 13
+def fnW : Nat := kernelCount + 14
+def fnWFin : Nat := kernelCount + 15
+def fnPowQ : Nat := kernelCount + 16
+def fnTree0 : Nat := kernelCount + 17
+def fnInner : Nat := kernelCount + 18
+def fnFinal : Nat := kernelCount + 19
+def fnPcs : Nat := kernelCount + 20
 
 def sqrTo (dst : Nat) (a : EvmStmt) : EvmStmt := seqList [sw rEA a, .callFn fnSqr, sw dst (ld rER)]
 def scalTo (dst : Nat) (a s : EvmStmt) : EvmStmt :=
   seqList [sw rEA a, sw rEB s, .callFn fnScal, sw dst (ld rER)]
 
-/-- `mem[rS3] := slotProduct(mem[rX], mem[rY])`. -/
-def fSlot : EvmFn := { name := "_slot_product", body := slotProductCode rS3 }
+/-- Spread the low half of each lane of the word on top of the stack over the lane, from the step that moves by `first`:
+`64` takes the low 128 bits `(x0, x1)` to the squares' lanes, `32` a word that already has one limb per lane. -/
+def spreadCode (first : Nat) : List EvmStmt :=
+  ([64, 32, 16, 8, 4, 2, 1].filter (· ≤ first)).flatMap fun k => [dupN 1, pn k, opShl, opOr, pn (spreadMask k), opAnd]
 
-/-- Spread both 128-bit lanes of the word on top of the stack. -/
-def spreadCode : EvmStmt :=
-  seqList ([32, 16, 8, 4, 2, 1].flatMap fun k => [dupN 1, pn k, opShl, opOr, pn (spreadMask k), opAnd])
-
-/-- `rER := rEA^2` (`Ext3`, polynomial basis): `[a0^2, a2^2, a1^2 + a2^2]`. -/
+/-- `rER := rEA^2` (`Ext3`, polynomial basis): `[a0^2, a2^2, a1^2 + a2^2]`, as `Y^4 = Y^2 + Y`. -/
 def fSqr : EvmFn := {
   name := "_ext_sqr"
-  body := seqList [
-    slot1 (ld rEA), spreadCode, pn rT, opMstore, red2Body, sw rS1 (ld rT),
-    eShr (ld rEA) (pn 128), spreadCode, pn rT, opMstore, red2Body,
-    sw rER (xorList [eAnd (ld rS1) (pn m64), eShl (ld rT) (pn 64),
-      eShl (eXor (eShr (ld rS1) (pn 128)) (ld rT)) (pn 128)])]
+  body := seqList ([ld rEA, dupN 1, pn m128, opAnd] ++ spreadCode 64 ++ red2Code ++
+    [swapN 1, pn 128, opShr] ++ spreadCode 32 ++ red2Code ++
+    -- [a2^2, (a0^2, a1^2)]
+    [dupN 1, pn 64, opShl, swapN 1, pn 128, opShl, opXor, opXor, pn rER, opMstore])
 }
 
-/-- `rER := rEA · s` for the `GF(2^64)` scalar `s = rEB mod 2^64` (limb-wise products). -/
+/-- `rER := rEA · s` for the `GF(2^64)` scalar `s = rEB mod 2^64`: the sets `(a0, a2) (s, 0)` and `(a1, 0) (s, 0)`. -/
 def fScal : EvmFn := {
   name := "_ext_scal"
-  body := seqList [
-    sw rX (slot1 (ld rEA)), sw rY (eAnd (ld rEB) (pn m64)), .callFn fnSlot,
-    sw rT (ld rS3), red2Body, sw rS1 (ld rT),
-    -- `red2Body` uses `rX`, `rY` as scratch
-    sw rX (eShr (ld rEA) (pn 128)), sw rY (eAnd (ld rEB) (pn m64)), .callFn fnSlot,
-    sw rT (ld rS3), red2Body,
-    sw rER (xorList [eAnd (ld rS1) (pn m64), eShl (eShr (ld rS1) (pn 128)) (pn 64), eShl (ld rT) (pn 128)])]
+  body := seqList ([eAnd (ld rEB) (pn m64), ld rEA, dupN 2, dupN 2] ++ setCode ++
+    -- [(a0 s, a2 s), a, s]
+    [swapN 2, swapN 1, pn 64, opShr] ++ setCode ++ red2Code ++
+    [pn 64, opShl, swapN 1] ++ red2Code ++ [opOr, pn rER, opMstore])
 }
 
 /-- `rW := ext3Word(phi^-1(rW), 0)`: the 24 wire bytes of the tower value of a polynomial-basis
@@ -439,37 +433,45 @@ def fFold : EvmFn := {
     sw rFout (eXor (ld rFout) (ld rLo))]
 }
 
+/-- The four low bytes of the number on top of the stack (`< 2^32`), reversed. -/
+def bswap32Code : List EvmStmt :=
+  [dupN 1, pn 0x00ff00ff, opAnd, pn 8, opShl, swapN 1, pn 8, opShr, pn 0x00ff00ff, opAnd, opOr,
+   dupN 1, pn 0xffff, opAnd, pn 16, opShl, swapN 1, pn 16, opShr, opOr]
+
 /-- Octopus Merkle climb (`climb_octopus_merkle_in_scratch`): `rMC` leaves `(mMI, mMH)`, height
-`rHt`, root `rRoot`; siblings from the proof at the cursor. -/
+`rHt`, root `rRoot`; siblings from the proof at the cursor, which may not pass the proof's end.
+`rV` and `rOut` are byte offsets into the two lists. -/
 def fClimb : EvmFn := {
   name := "_merkle_climb"
   body := seqList [
     need (ld rMC) errMerkle,
     sw rLvl (pn 0),
     whileDo (eLt (ld rLvl) (ld rHt)) (seqList [
-      sw rOut (pn 0), sw rV (pn 0),
-      whileDo (eLt (ld rV) (ld rMC)) (seqList [
-        sw rIdx (ldI mMI (ld rV)),
-        mstore (pn mHB) (xorList [pn (2 <<< 248), eShl (ld rLvl) (pn 240),
-          eShl (le32Word (eShr (ld rIdx) (pn 1))) (pn 208)]),
-        ifThenElse (eAnd (eAnd (isZ (eAnd (ld rIdx) (pn 1))) (eLt (eAdd (ld rV) (pn 1)) (ld rMC)))
-            (eEq (ldI mMI (eAdd (ld rV) (pn 1))) (eAdd (ld rIdx) (pn 1))))
+      sw rOut (pn 0), sw rV (pn 0), sw rT2 (eShl (ld rMC) (pn 5)),
+      sw rT3 (eOr (pn (2 <<< 248)) (eShl (ld rLvl) (pn 240))),
+      whileDo (eLt (ld rV) (ld rT2)) (seqList [
+        -- the parent's index goes to the next level and, after the tag and the level, into the frame
+        seqList ([eMload (eAdd (pn mMI) (ld rV)), dupN 1, pn 1, opShr,
+          dupN 1, eAdd (pn mMI) (ld rOut), opMstore] ++ bswap32Code ++
+          [pn 208, opShl, ld rT3, opOr, pn mHB, opMstore, pn rIdx, opMstore]),
+        ifThenElse (eAnd (eAnd (isZ (eAnd (ld rIdx) (pn 1))) (eLt (eAdd (ld rV) (pn 32)) (ld rT2)))
+            (eEq (eMload (eAdd (pn (mMI + 32)) (ld rV))) (eAdd (ld rIdx) (pn 1))))
           (seqList [
-            mstore (pn (mHB + 6)) (ldI mMH (ld rV)),
-            mstore (pn (mHB + 38)) (ldI mMH (eAdd (ld rV) (pn 1))),
-            sw rV (eAdd (ld rV) (pn 2))])
+            mstore (pn (mHB + 6)) (eMload (eAdd (pn mMH) (ld rV))),
+            mstore (pn (mHB + 38)) (eMload (eAdd (pn (mMH + 32)) (ld rV))),
+            sw rV (eAdd (ld rV) (pn 64))])
           (seqList [
-            need (eLe (eAdd (ld rCUR) (pn 32)) (ld rPLEN)) errMerkle,
-            ifThenElse (eAnd (ld rIdx) (pn 1))
-              (seqList [mstore (pn (mHB + 6)) (cd (pAt (ld rCUR))), mstore (pn (mHB + 38)) (ldI mMH (ld rV))])
-              (seqList [mstore (pn (mHB + 6)) (ldI mMH (ld rV)), mstore (pn (mHB + 38)) (cd (pAt (ld rCUR)))]),
+            -- the node's hash on its side, the proof's sibling on the other
+            sw xLo (eShl (eAnd (ld rIdx) (pn 1)) (pn 5)),
+            mstore (eAdd (pn (mHB + 6)) (ld xLo)) (eMload (eAdd (pn mMH) (ld rV))),
+            mstore (eSub (pn (mHB + 38)) (ld xLo)) (cd (pAt (ld rCUR))),
             sw rCUR (eAdd (ld rCUR) (pn 32)),
-            inc rV]),
-        swI mMI (ld rOut) (eShr (ld rIdx) (pn 1)),
-        swI mMH (ld rOut) (eKeccakMem (pn mHB) (pn 70)),
-        inc rOut]),
-      sw rMC (ld rOut),
+            sw rV (eAdd (ld rV) (pn 32))]),
+        mstore (eAdd (pn mMH) (ld rOut)) (eKeccakMem (pn mHB) (pn 70)),
+        sw rOut (eAdd (ld rOut) (pn 32))]),
+      sw rMC (eShr (ld rOut) (pn 5)),
       inc rLvl]),
+    need (eLe (ld rCUR) (ld rPLEN)) errMerkle,
     need (eAnd (eAnd (eEq (ld rMC) (pn 1)) (isZ (ld mMI))) (eEq (ld mMH) (ld rRoot))) errMerkle]
 }
 
@@ -971,7 +973,7 @@ def fPcs : EvmFn := {
 }
 
 def pcsFns : Array EvmFn :=
-  #[fSlot, fSqr, fScal, fToWire, fInitPI, fTw, fBuildNib, fShifts, fFold, fDbg, fClimb, fInsQ,
+  #[fSqr, fScal, fToWire, fInitPI, fTw, fBuildNib, fShifts, fFold, fDbg, fClimb, fInsQ,
     fFold6, fRing, fSum, fW, fWFin, fPowQ, fTree0, fInner, fFinal, fPcs]
 
 /-- The subroutines a statement calls. -/
@@ -1009,7 +1011,7 @@ def keccakSlabPcsProg : EvmProg := pruneUnreached {
 
 /-- The new field kernels on their own, for known-answer runs. -/
 def pcsKernelProg : EvmProg := {
-  fns := kernelFns ++ #[fSlot, fSqr, fScal, fToWire, fInitPI]
+  fns := kernelFns ++ #[fSqr, fScal, fToWire, fInitPI]
   main := selectorDispatch [
     ("sqr(uint256)", seqList [sw rEA (cd (pn 4)), .callFn fnSqr, returnWords [ld rER]]),
     ("scal(uint256,uint256)", seqList [sw rEA (cd (pn 4)), sw rEB (cd (pn 36)), .callFn fnScal,

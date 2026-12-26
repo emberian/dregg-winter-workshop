@@ -49,8 +49,16 @@ def parts : Nat → Raw → Option (List Raw)
 def items (limit : Nat) (raw : Raw) : Option (List Raw) := do
   parts limit (← Osaka.listBody raw)
 
+/-- Proof nodes are byte strings. Consume each wrapper once and keep just its body. -/
 def nodes (limit : Nat) (raw : Raw) : Option (List Raw) := do
-  (← items limit raw).mapM blob
+  let rec read : Nat → Raw → Option (List Raw)
+    | 0, xs => if xs.isEmpty then some [] else none
+    | n + 1, xs => do
+      if xs.isEmpty then return []
+      let item ← Osaka.take xs
+      guard (!item.list)
+      return item.body :: (← read n item.rest)
+  read limit (← Osaka.listBody raw)
 
 def nibbles (key : Raw) : Raw :=
   key.flatMap fun (b : UInt8) => [b >>> 4, b &&& 15]

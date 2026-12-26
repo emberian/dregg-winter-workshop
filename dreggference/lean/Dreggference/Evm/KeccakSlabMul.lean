@@ -11,8 +11,13 @@ each (`rep`), and multiplies with the integer `MUL`. Bits of a factor are split 
 5 in a 128-bit slot. In a product of two classes at most 13 bit pairs meet at a position, 26 where a high slot adds two
 products, so base 32 digits hold the counts without carry and their parities are the carry-less product's bits
 (`Digits`, `class_product`). `slot_product`: the grouped form that the bytecode computes is the carry-less product of the
-slots. `lanes`: its two-lane fold is `reduce128` on each lane. `mulWord_rep`: on two elements' words the whole computation
-gives the word of their product.
+slots.
+
+A product takes three sets of slots. A set reads only the low 64 bits of each slot (`slotWord_lanes`), so its operands are the
+two words themselves for `(a0, a2) (b0, b2)`, and each word turned by a limb, one way or the other (`turn`), for
+`(a1, a0) (b1, b0)` and `(a2, a1) (b2, b1)`. The six slots are the coefficients of `a(Y) b(Y)`, the one of `Y^2` in two parts;
+`low01` and `low2` fold them by `Y^3 = Y + 1`, two coefficients to a word. `lanes`: the two-lane fold is `reduce128` on each
+lane. `mulWord_rep`: on two elements' words the whole computation gives the word of their product.
 -/
 
 namespace Dreggference.Evm.KeccakSlab.Mul
@@ -247,12 +252,27 @@ theorem classes_bit {a b : Nat} (ha : a < 2 ^ 64) (hb : b < 2 ^ 64) (p : Nat) :
   simp only [clmul_xor_left, Nat.testBit_xor] at e
   rw [e, row 0 (by decide), row 1 (by decide), row 2 (by decide), row 3 (by decide), row 4 (by decide)]
 
-/-- One output class before its mask, as the bytecode folds it. -/
-def group (x y e : Nat) : Nat :=
-  (List.range 5).foldl (fun g c => ((y &&& maskW ((e + 5 - c) % 5)) * (x &&& maskW c)) % 2 ^ 256 ^^^ g) 0
+/-- The product of class `c` of `x` and the class of `y` that meets it in output class `e`. -/
+def part (x y e c : Nat) : Nat := ((maskW ((e + 5 - c) % 5) &&& y) * (maskW c &&& x)) % 2 ^ 256
 
-/-- **What `slotProductCode` stores**, for the words at `rX` and `rY`. -/
-def slotWord (x y : Nat) : Nat := (List.range 5).foldl (fun acc e => (prodW e &&& group x y e) ^^^ acc) 0
+/-- One output class before its mask. -/
+def group (x y e : Nat) : Nat := part x y e 4 ^^^ (part x y e 3 ^^^ (part x y e 2 ^^^ (part x y e 1 ^^^ part x y e 0)))
+
+/-- **What `setCode` leaves** for the words `x` and `y`. -/
+def slotWord (x y : Nat) : Nat :=
+  (prodW 4 &&& group x y 4) ^^^ ((prodW 3 &&& group x y 3) ^^^ ((prodW 2 &&& group x y 2) ^^^ ((prodW 1 &&& group x y 1) ^^^ (prodW 0 &&& group x y 0))))
+
+theorem mask_lanes {c : Nat} (hc : c < 5) (v : Nat) : maskW c &&& (lanesM64 &&& v) = maskW c &&& v := by
+  have m : ∀ c : Fin 5, maskW c.val &&& lanesM64 = maskW c.val := by decide +kernel
+  rw [← Nat.and_assoc, m ⟨c, hc⟩]
+
+theorem part_lanes {c : Nat} (hc : c < 5) (x y e : Nat) : part (lanesM64 &&& x) (lanesM64 &&& y) e c = part x y e c := by
+  unfold part; rw [mask_lanes (Nat.mod_lt _ (by decide)), mask_lanes hc]
+
+/-- A set reads the low halves of the slots. -/
+theorem slotWord_lanes (x y : Nat) : slotWord (lanesM64 &&& x) (lanesM64 &&& y) = slotWord x y := by
+  simp only [slotWord, group, part_lanes (show 0 < 5 by decide), part_lanes (show 1 < 5 by decide), part_lanes (show 2 < 5 by decide),
+    part_lanes (show 3 < 5 by decide), part_lanes (show 4 < 5 by decide)]
 
 /-- Two 64-bit numbers in the low halves of the word's slots. -/
 def two (a b : Nat) : Nat := a + 2 ^ 128 * b
@@ -273,12 +293,13 @@ theorem two_mask {a b c : Nat} (hc : c < 5) (ha : a < 2 ^ 64) : two a b &&& mask
 /-- Bits of one of the five products of a group, in the group's class. -/
 theorem product_bit {a0 a1 b0 b1 c e p : Nat} (hc : c < 5) (he : e < 5) (h0 : a0 < 2 ^ 64) (g0 : b0 < 2 ^ 64) (hp : p < 256)
     (hpe : (if p < 128 then p else p - 128) % 5 = e) :
-    ((two b0 b1 &&& maskW ((e + 5 - c) % 5)) * (two a0 a1 &&& maskW c) % 2 ^ 256).testBit p =
+    (part (two a0 a1) (two b0 b1) e c).testBit p =
       if p < 128 then (cl (a0 &&& cls c) (b0 &&& cls (mate e c))).testBit p
       else (cl (a0 &&& cls c) (b1 &&& cls (mate e c))).testBit (p - 128) ^^ (cl (a1 &&& cls c) (b0 &&& cls (mate e c))).testBit (p - 128) := by
   have hd : (e + 5 - c) % 5 < 5 := Nat.mod_lt _ (by decide)
   have hcd : (c + (e + 5 - c) % 5) % 5 = e := by omega
-  rw [two_mask hd g0, two_mask hc h0]
+  unfold part
+  rw [Nat.and_comm (maskW ((e + 5 - c) % 5)), Nat.and_comm (maskW c), two_mask hd g0, two_mask hc h0]
   show _ = if p < 128 then (cl (a0 &&& cls c) (b0 &&& cls ((e + 5 - c) % 5))).testBit p else _
   unfold mate
   generalize (e + 5 - c) % 5 = d at *
@@ -318,9 +339,9 @@ theorem prodW_bit : ∀ e : Fin 5, ∀ p : Fin 256, (prodW e.val).testBit p.val 
   decide +kernel
 theorem prodW_lt : ∀ e : Fin 5, prodW e.val < 2 ^ 256 := by decide +kernel
 
-theorem bool5 (a b c d e : Bool) : (e ^^ (d ^^ (c ^^ (b ^^ (a ^^ false))))) = (a ^^ b ^^ c ^^ d ^^ e) := by
+theorem bool5 (a b c d e : Bool) : (e ^^ (d ^^ (c ^^ (b ^^ a)))) = (a ^^ b ^^ c ^^ d ^^ e) := by
   revert a b c d e; decide
-theorem bool10 (a b c d e f g h i j : Bool) : ((e ^^ j) ^^ ((d ^^ i) ^^ ((c ^^ h) ^^ ((b ^^ g) ^^ ((a ^^ f) ^^ false))))) =
+theorem bool10 (a b c d e f g h i j : Bool) : ((e ^^ j) ^^ ((d ^^ i) ^^ ((c ^^ h) ^^ ((b ^^ g) ^^ (a ^^ f))))) =
     ((a ^^ b ^^ c ^^ d ^^ e) ^^ (f ^^ g ^^ h ^^ i ^^ j)) := by
   revert a b c d e f g h i j; decide +kernel
 theorem nat4 (a b c d : Nat) : (a ^^^ b) ^^^ (c ^^^ d) = (a ^^^ c) ^^^ (b ^^^ d) := by ac_rfl
@@ -328,7 +349,7 @@ theorem nat4 (a b c d : Nat) : (a ^^^ b) ^^^ (c ^^^ d) = (a ^^^ c) ^^^ (b ^^^ d)
 theorem group_bit {a0 a1 b0 b1 e p : Nat} (he : e < 5) (h0 : a0 < 2 ^ 64) (h1 : a1 < 2 ^ 64) (g0 : b0 < 2 ^ 64) (g1 : b1 < 2 ^ 64) (hp : p < 256)
     (hpe : (if p < 128 then p else p - 128) % 5 = e) : (group (two a0 a1) (two b0 b1) e).testBit p = (two (cl a0 b0) (cl a0 b1 ^^^ cl a1 b0)).testBit p := by
   have t := fun c (hc : c < 5) => product_bit (a1 := a1) (b1 := b1) hc he h0 g0 hp hpe
-  simp only [group, show List.range 5 = [0, 1, 2, 3, 4] from rfl, List.foldl_cons, List.foldl_nil, Nat.testBit_xor, Nat.zero_testBit,
+  simp only [group, Nat.testBit_xor,
     t 0 (by decide), t 1 (by decide), t 2 (by decide), t 3 (by decide), t 4 (by decide), testBit_two (Nat.lt_trans (clmul_lt h0) (show 2 ^ 127 < 2 ^ 128 by decide))]
   by_cases h : p < 128
   · simp only [h, ite_true] at hpe ⊢
@@ -340,9 +361,8 @@ theorem group_bit {a0 a1 b0 b1 e p : Nat} (he : e < 5) (h0 : a0 < 2 ^ 64) (h1 : 
 
 theorem slotWord_lt (x y : Nat) : slotWord x y < 2 ^ 256 := by
   have m := fun e (he : e < 5) g => Nat.lt_of_le_of_lt (Nat.and_le_left (n := prodW e) (m := g)) (prodW_lt ⟨e, he⟩)
-  simp only [slotWord, show List.range 5 = [0, 1, 2, 3, 4] from rfl, List.foldl_cons, List.foldl_nil]
   exact Nat.xor_lt_two_pow (m 4 (by decide) _) (Nat.xor_lt_two_pow (m 3 (by decide) _) (Nat.xor_lt_two_pow (m 2 (by decide) _) (Nat.xor_lt_two_pow (m 1 (by decide) _)
-    (Nat.xor_lt_two_pow (m 0 (by decide) _) (by decide)))))
+    (m 0 (by decide) _))))
 
 theorem two_lt {a b : Nat} (ha : a < 2 ^ 128) (hb : b < 2 ^ 128) : two a b < 2 ^ 256 := by unfold two; omega
 
@@ -356,7 +376,7 @@ theorem slot_product {a0 a1 b0 b1 : Nat} (h0 : a0 < 2 ^ 64) (h1 : a1 < 2 ^ 64) (
     have g := group_bit hc h0 h1 g0 g1 hp rfl
     have m := fun e (he : e < 5) => prodW_bit ⟨e, he⟩ ⟨p, hp⟩
     simp only at m
-    simp only [slotWord, show List.range 5 = [0, 1, 2, 3, 4] from rfl, List.foldl_cons, List.foldl_nil, Nat.testBit_xor, Nat.testBit_and, Nat.zero_testBit,
+    simp only [slotWord, Nat.testBit_xor, Nat.testBit_and,
       m 0 (by decide), m 1 (by decide), m 2 (by decide), m 3 (by decide), m 4 (by decide)]
     rw [← g]
     have r : ∀ q, q < 5 → q = 0 ∨ q = 1 ∨ q = 2 ∨ q = 3 ∨ q = 4 := fun q hq => by omega
@@ -367,12 +387,20 @@ theorem slot_product {a0 a1 b0 b1 : Nat} (h0 : a0 < 2 ^ 64) (h1 : a1 < 2 ^ 64) (
 
 /-! ## The fold -/
 
-/-- What `red2Body` leaves in `rT`. -/
+/-- `x (X^4 + X^3 + X + 1)` in each lane. -/
+def spread (x : Nat) : Nat := ((x <<< 1) % 2 ^ 256 ^^^ ((x <<< 3) % 2 ^ 256 ^^^ (x <<< 4) % 2 ^ 256)) ^^^ x
+
+/-- **What `red2Code` leaves** for the word `t`. -/
 def redLanes (t : Nat) : Nat :=
-  let x := (t >>> 64) &&& lanesM64
-  let y := x ^^^ ((x <<< 1) % 2 ^ 256 ^^^ ((x <<< 3) % 2 ^ 256 ^^^ (x <<< 4) % 2 ^ 256))
-  let z := (y >>> 64) &&& lanesM4
-  (t &&& lanesM64) ^^^ ((y &&& lanesM64) ^^^ (z ^^^ ((z <<< 1) % 2 ^ 256 ^^^ ((z <<< 3) % 2 ^ 256 ^^^ (z <<< 4) % 2 ^ 256))))
+  let y := spread (lanesM64 &&& (t >>> 64))
+  (lanesM64 &&& t) ^^^ ((lanesM64 &&& y) ^^^ spread (lanesM4 &&& (y >>> 64)))
+
+theorem spread_lt {x : Nat} (h : x < 2 ^ 256) : spread x < 2 ^ 256 :=
+  Nat.xor_lt_two_pow (Nat.xor_lt_two_pow (Nat.mod_lt _ (by decide)) (Nat.xor_lt_two_pow (Nat.mod_lt _ (by decide)) (Nat.mod_lt _ (by decide)))) h
+
+theorem redLanes_lt (t : Nat) : redLanes t < 2 ^ 256 := by
+  have m : ∀ v, lanesM64 &&& v < 2 ^ 256 := fun v => Nat.lt_of_le_of_lt Nat.and_le_left (by decide +kernel)
+  exact Nat.xor_lt_two_pow (m _) (Nat.xor_lt_two_pow (m _) (spread_lt (Nat.lt_of_le_of_lt Nat.and_le_left (by decide +kernel))))
 
 /-- Two `xor`-linear maps that agree on the powers of two below `2^N` agree below `2^N`. -/
 theorem lin_ext {f g : Nat → Nat} (hf : ∀ x y, f (x ^^^ y) = f x ^^^ f y) (hg : ∀ x y, g (x ^^^ y) = g x ^^^ g y) :
@@ -390,7 +418,7 @@ theorem lin_ext {f g : Nat → Nat} (hf : ∀ x y, f (x ^^^ y) = f x ^^^ f y) (h
       rw [z f hf, z g hg]
 
 theorem redLanes_xor (a b : Nat) : redLanes (a ^^^ b) = redLanes a ^^^ redLanes b := by
-  simp only [redLanes, Nat.shiftRight_xor_distrib, Nat.and_xor_distrib_right, Nat.shiftLeft_xor_distrib, Nat.xor_mod_two_pow]
+  simp only [redLanes, spread, Nat.shiftRight_xor_distrib, Nat.and_xor_distrib_left, Nat.shiftLeft_xor_distrib, Nat.xor_mod_two_pow]
   ac_rfl
 
 /-- **The fold reduces both lanes.** -/
@@ -435,105 +463,131 @@ theorem three_lt {a b c : Nat} (ha : a < 2 ^ 64) (hb : b < 2 ^ 64) (hc : c < 2 ^
 
 theorem high {x n p : Nat} (h : x < 2 ^ n) (hp : n ≤ p) : x.testBit p = false := Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le h (Nat.pow_le_pow_right (by decide) hp))
 
-def pair1 (v : Nat) : Nat := (v &&& m64) ||| ((v <<< 64) % 2 ^ 256 &&& (m64 <<< 128))
-def pair2 (v : Nat) : Nat := ((v >>> 64) &&& m64) ||| (v &&& (m64 <<< 128))
-def pair3 (v : Nat) : Nat := (v >>> 128) ||| ((v &&& m64) <<< 128) % 2 ^ 256
-
 theorem m64_bit (p : Nat) : m64.testBit p = decide (p < 64) := Nat.testBit_two_pow_sub_one ..
+theorem m128_bit (p : Nat) : m128.testBit p = decide (p < 128) := Nat.testBit_two_pow_sub_one ..
+
+/-- What `turnCode` pushes for the word `v`. -/
+def turn (v down up : Nat) : Nat := (v <<< up) % 2 ^ 256 ||| v >>> down
 
 section
 variable {a b c : Nat} (ha : a < 2 ^ 64) (hb : b < 2 ^ 64) (hc : c < 2 ^ 64)
 include ha hb hc
 
-omit hc in
-theorem pair1_three : pair1 (three a b c) = two a b := by
+theorem lanes_three : lanesM64 &&& three a b c = two a c := by
   apply Nat.eq_of_testBit_eq; intro p
   rw [testBit_two (Nat.lt_trans ha (by decide))]
-  simp only [pair1, Nat.testBit_or, Nat.testBit_and, Nat.testBit_mod_two_pow, Nat.testBit_shiftLeft, m64_bit, testBit_three ha hb]
+  simp only [lanesM64, Nat.testBit_or, Nat.testBit_and, Nat.testBit_shiftLeft, m64_bit, testBit_three ha hb]
   by_cases h1 : p < 64
-  · simp [h1, show p < 128 by omega, show ¬ 128 ≤ p by omega]
+  · simp [h1, show p < 128 by omega]
   · by_cases h2 : p < 128
     · simp [h1, h2, show ¬ 128 ≤ p by omega, high ha (show 64 ≤ p by omega)]
     · by_cases h3 : p < 192
-      · simp [h1, h2, show 128 ≤ p by omega, show p - 128 < 64 by omega, show p < 256 by omega, show 64 ≤ p by omega, show ¬ p - 64 < 64 by omega, show p - 64 < 128 by omega,
-          show p - 64 - 64 = p - 128 by omega]
-      · simp [h1, h2, show ¬ p - 128 < 64 by omega, high hb (show 64 ≤ p - 128 by omega)]
+      · simp [h1, h2, show 128 ≤ p by omega, show p - 128 < 64 by omega]
+      · simp [h1, h2, show ¬ p - 128 < 64 by omega, high hc (show 64 ≤ p - 128 by omega)]
 
-theorem pair2_three : pair2 (three a b c) = two b c := by
+theorem lanes_turn_down : lanesM64 &&& turn (three a b c) 64 128 = two b a := by
   apply Nat.eq_of_testBit_eq; intro p
   rw [testBit_two (Nat.lt_trans hb (by decide))]
-  simp only [pair2, Nat.testBit_or, Nat.testBit_and, Nat.testBit_shiftRight, Nat.testBit_shiftLeft, m64_bit, testBit_three ha hb]
+  simp only [turn, lanesM64, Nat.testBit_or, Nat.testBit_and, Nat.testBit_mod_two_pow, Nat.testBit_shiftRight, Nat.testBit_shiftLeft, m64_bit, testBit_three ha hb]
   by_cases h1 : p < 64
   · simp [h1, show p < 128 by omega, show ¬ 128 ≤ p by omega, show ¬ 64 + p < 64 by omega, show 64 + p < 128 by omega]
   · by_cases h2 : p < 128
     · simp [h1, h2, show ¬ 128 ≤ p by omega, high hb (show 64 ≤ p by omega)]
     · by_cases h3 : p < 192
-      · simp [h1, h2, show 128 ≤ p by omega, show p - 128 < 64 by omega]
-      · simp [h1, h2, show ¬ p - 128 < 64 by omega, high hc (show 64 ≤ p - 128 by omega)]
+      · simp [h1, h2, show 128 ≤ p by omega, show p - 128 < 64 by omega, show p < 256 by omega, show ¬ 64 + p < 64 by omega, show ¬ 64 + p < 128 by omega,
+          high hc (show 64 ≤ 64 + p - 128 by omega)]
+      · simp [h1, h2, show ¬ p - 128 < 64 by omega, high ha (show 64 ≤ p - 128 by omega)]
 
-theorem pair3_three : pair3 (three a b c) = two c a := by
+theorem lanes_turn_up : lanesM64 &&& turn (three a b c) 128 64 = two c b := by
   apply Nat.eq_of_testBit_eq; intro p
   rw [testBit_two (Nat.lt_trans hc (by decide))]
-  simp only [pair3, Nat.testBit_or, Nat.testBit_and, Nat.testBit_mod_two_pow, Nat.testBit_shiftRight, Nat.testBit_shiftLeft, m64_bit, testBit_three ha hb]
-  by_cases h2 : p < 128
-  · simp [h2, show ¬ 128 ≤ p by omega, show ¬ 128 + p < 64 by omega, show ¬ 128 + p < 128 by omega]
-  · by_cases h3 : p < 192
-    · simp [h2, show 128 ≤ p by omega, show p - 128 < 64 by omega, show p < 256 by omega, show ¬ 128 + p < 64 by omega, show ¬ 128 + p < 128 by omega, high hc (show 64 ≤ p by omega)]
-    · simp [h2, show ¬ p - 128 < 64 by omega, show ¬ 128 + p < 64 by omega, show ¬ 128 + p < 128 by omega, high hc (show 64 ≤ p by omega), high ha (show 64 ≤ p - 128 by omega)]
+  simp only [turn, lanesM64, Nat.testBit_or, Nat.testBit_and, Nat.testBit_mod_two_pow, Nat.testBit_shiftRight, Nat.testBit_shiftLeft, m64_bit, testBit_three ha hb]
+  by_cases h1 : p < 64
+  · simp [h1, show p < 128 by omega, show ¬ 64 ≤ p by omega, show ¬ 128 + p < 64 by omega, show ¬ 128 + p < 128 by omega]
+  · by_cases h2 : p < 128
+    · simp [h1, h2, show ¬ 128 ≤ p by omega, high hc (show 64 ≤ p by omega)]
+    · by_cases h3 : p < 192
+      · simp [h1, h2, show 128 ≤ p by omega, show 64 ≤ p by omega, show p - 128 < 64 by omega, show p < 256 by omega, show ¬ p - 64 < 64 by omega, show p - 64 < 128 by omega,
+          show p - 64 - 64 = p - 128 by omega, show ¬ 128 + p < 64 by omega, show ¬ 128 + p < 128 by omega, high hc (show 64 ≤ p by omega)]
+      · simp [h1, h2, show ¬ p - 128 < 64 by omega, high hb (show 64 ≤ p - 128 by omega)]
 
 end
 
+/-- The coefficients of `1` and `Y`, before the fold in `X`, from the sets `(a0, a2) (b0, b2)`, `(a1, a0) (b1, b0)` and `(a2, a1) (b2, b1)`. -/
+def low01 (sc sa sb : Nat) : Nat := (m128 &&& sc) ^^^ ((sb >>> 128) ^^^ ((m128 <<< 128) &&& (sa ^^^ (sb ^^^ (sb <<< 128) % 2 ^ 256))))
+/-- The coefficient of `Y^2`, before the fold in `X`. -/
+def low2 (sc sa sb : Nat) : Nat := (m128 &&& (sa ^^^ sb)) ^^^ (sc >>> 128)
+/-- The packed word from the lanes `(r0, r1)` and `(r2, 0)`. -/
+def pack (r q : Nat) : Nat := (q <<< 128) % 2 ^ 256 ||| ((m64 &&& r) ||| r >>> 64)
+
+/-- What `mulCode` makes of its three sets. -/
+def join (sc sa sb : Nat) : Nat := pack (redLanes (low01 sc sa sb)) (redLanes (low2 sc sa sb))
+
 /-- **What `fExtMul` stores at `rER`**, for the words at `rEA` and `rEB`. -/
-def mulWord (a b : Nat) : Nat :=
-  let s1 := slotWord (pair1 a) (pair1 b)
-  let s2 := slotWord (pair2 a) (pair2 b)
-  let s3 := slotWord (pair3 a) (pair3 b)
-  let c3 := s2 >>> 128
-  let c4 := s3 &&& m128
-  let r := redLanes (s1 ^^^ (c3 ^^^ ((c3 ^^^ c4) <<< 128) % 2 ^ 256))
-  let q := redLanes ((s2 &&& m128) ^^^ ((s3 >>> 128) ^^^ c4))
-  ((r &&& m64) ||| (r >>> 64)) ||| (q <<< 128) % 2 ^ 256
+def mulWord (a b : Nat) : Nat := join (slotWord a b) (slotWord (turn a 64 128) (turn b 64 128)) (slotWord (turn a 128 64) (turn b 128 64))
+
+theorem mulWord_lt (a b : Nat) : mulWord a b < 2 ^ 256 :=
+  Nat.or_lt_two_pow (Nat.mod_lt _ (by decide)) (Nat.or_lt_two_pow (Nat.lt_of_le_of_lt Nat.and_le_left (by decide))
+    (Nat.lt_of_le_of_lt (Nat.shiftRight_le _ _) (redLanes_lt _)))
 
 theorem two_xor {a b c d : Nat} (ha : a < 2 ^ 128) (hc : c < 2 ^ 128) : two a b ^^^ two c d = two (a ^^^ c) (b ^^^ d) := by
   apply Nat.eq_of_testBit_eq; intro p
   rw [Nat.testBit_xor, testBit_two ha, testBit_two hc, testBit_two (Nat.xor_lt_two_pow ha hc)]
   split <;> rw [Nat.testBit_xor]
 
-theorem two_low {a b : Nat} (ha : a < 2 ^ 128) : two a b &&& m128 = a := by
-  rw [show m128 = 2 ^ 128 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod]; unfold two; omega
-theorem two_high {a b : Nat} (ha : a < 2 ^ 128) : two a b >>> 128 = b := by rw [Nat.shiftRight_eq_div_pow]; unfold two; omega
-theorem shl_two {b : Nat} (hb : b < 2 ^ 128) : (b <<< 128) % 2 ^ 256 = two 0 b := by rw [Nat.shiftLeft_eq]; unfold two; omega
+theorem two_zero (a : Nat) : two a 0 = a := by unfold two; omega
+theorem xor_two {a c : Nat} (d : Nat) (ha : a < 2 ^ 128) (hc : c < 2 ^ 128) : a ^^^ two c d = two (a ^^^ c) d := by
+  have := two_xor (b := 0) (d := d) ha hc
+  rwa [two_zero, Nat.zero_xor] at this
 
-theorem mulWord_three {a0 a1 a2 b0 b1 b2 : Nat} (h0 : a0 < 2 ^ 64) (h1 : a1 < 2 ^ 64) (h2 : a2 < 2 ^ 64) (g0 : b0 < 2 ^ 64) (g1 : b1 < 2 ^ 64) (g2 : b2 < 2 ^ 64) :
-    mulWord (three a0 a1 a2) (three b0 b1 b2) = three (reduce128 (cl a0 b0 ^^^ (cl a1 b2 ^^^ cl a2 b1)))
-      (reduce128 ((cl a0 b1 ^^^ cl a1 b0) ^^^ ((cl a1 b2 ^^^ cl a2 b1) ^^^ cl a2 b2))) (reduce128 (cl a1 b1 ^^^ ((cl a2 b0 ^^^ cl a0 b2) ^^^ cl a2 b2))) := by
-  have w : ∀ {a b : Nat}, a < 2 ^ 64 → cl a b < 2 ^ 128 := fun h => Nat.lt_trans (clmul_lt h) (by decide)
+theorem two_low {a b : Nat} (ha : a < 2 ^ 128) : m128 &&& two a b = a := by
+  rw [Nat.and_comm, show m128 = 2 ^ 128 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod]; unfold two; omega
+theorem two_high {a b : Nat} (ha : a < 2 ^ 128) : two a b >>> 128 = b := by rw [Nat.shiftRight_eq_div_pow]; unfold two; omega
+theorem two_shl {a : Nat} (b : Nat) (ha : a < 2 ^ 128) : (two a b <<< 128) % 2 ^ 256 = two 0 a := by rw [Nat.shiftLeft_eq]; unfold two; omega
+theorem two_up {a b : Nat} (ha : a < 2 ^ 128) (hb : b < 2 ^ 128) : (m128 <<< 128) &&& two a b = two 0 b := by
+  apply Nat.eq_of_testBit_eq; intro p
+  rw [Nat.testBit_and, Nat.testBit_shiftLeft, m128_bit, testBit_two ha, testBit_two (by decide)]
+  by_cases h1 : p < 128
+  · simp [h1, show ¬ 128 ≤ p by omega]
+  · by_cases h2 : p - 128 < 128
+    · simp [h1, h2, show 128 ≤ p by omega]
+    · simp [h1, h2, high hb (show 128 ≤ p - 128 by omega)]
+
+theorem pack_two {r0 r1 r2 : Nat} (k0 : r0 < 2 ^ 64) (k1 : r1 < 2 ^ 64) (k2 : r2 < 2 ^ 64) : pack (two r0 r1) (two r2 0) = three r0 r1 r2 := by
+  have kk : r0 < 2 ^ 128 := Nat.lt_trans k0 (by decide)
+  apply Nat.eq_of_testBit_eq; intro p
+  rw [pack, two_shl 0 (Nat.lt_trans k2 (by decide))]
+  simp only [Nat.testBit_or, Nat.testBit_and, Nat.testBit_shiftRight, testBit_two kk, testBit_two (show 0 < 2 ^ 128 by decide), testBit_three k0 k1, m64_bit, Nat.zero_testBit]
+  by_cases h1 : p < 64
+  · simp [h1, show p < 128 by omega, show 64 + p < 128 by omega, high k0 (show 64 ≤ 64 + p by omega)]
+  · by_cases h2 : p < 128
+    · simp [h1, h2, show ¬ 64 + p < 128 by omega, show 64 + p - 128 = p - 64 by omega]
+    · simp [h1, h2, show ¬ 64 + p < 128 by omega, high k1 (show 64 ≤ 64 + p - 128 by omega)]
+
+/-- **The three sets give the product**, folded by `Y^3 = Y + 1` and then in `X`. -/
+theorem join_two {p q r s u v : Nat} (hp : p < 2 ^ 128) (hq : q < 2 ^ 128) (hr : r < 2 ^ 128) (hs : s < 2 ^ 128) (hu : u < 2 ^ 128) (hv : v < 2 ^ 128) :
+    join (two p q) (two r s) (two u v) = three (reduce128 (p ^^^ v)) (reduce128 (s ^^^ (v ^^^ u))) (reduce128 ((r ^^^ u) ^^^ q)) := by
   have x : ∀ {a b : Nat}, a < 2 ^ 128 → b < 2 ^ 128 → a ^^^ b < 2 ^ 128 := fun h g => Nat.xor_lt_two_pow h g
   have rl := Dsig.BinField.GF64.reduce128_lt
-  have c3 := x (w (b := b2) h1) (w (b := b1) h2)
-  have c4 := w (b := b2) h2
-  simp only [mulWord, pair1_three h0 h1, pair1_three g0 g1, pair2_three h0 h1 h2, pair2_three g0 g1 g2, pair3_three h0 h1 h2, pair3_three g0 g1 g2,
-    slot_product h0 h1 g0 g1, slot_product h1 h2 g1 g2, slot_product h2 h0 g2 g0, two_low (w (b := b1) h1), two_low (w (b := b2) h2), two_high (w (b := b1) h1), two_high (w (b := b2) h2)]
-  rw [shl_two (x c3 c4), show ∀ q r : Nat, q ^^^ two 0 r = two q 0 ^^^ two 0 r from fun q r => by rw [show two q 0 = q by unfold two; omega],
-    two_xor c3 (by decide), two_xor (w h0) (by simpa using c3), Nat.xor_zero, Nat.zero_xor, lanes (x (w h0) c3) (x (x (w h0) (w h1)) (x c3 c4)),
-    show ∀ q : Nat, redLanes q = redLanes (two q 0) from fun q => by rw [show two q 0 = q by unfold two; omega],
-    lanes (x (w h1) (x (x (w h2) (w h0)) c4)) (by decide), show reduce128 0 = 0 by decide]
-  have fin : ∀ {r0 r1 r2 : Nat}, r0 < 2 ^ 64 → r1 < 2 ^ 64 → r2 < 2 ^ 64 →
-      ((two r0 r1 &&& m64) ||| (two r0 r1 >>> 64)) ||| (two r2 0 <<< 128) % 2 ^ 256 = three r0 r1 r2 := by
-    intro r0 r1 r2 k0 k1 k2
-    apply Nat.eq_of_testBit_eq; intro p
-    have kk : r0 < 2 ^ 128 := Nat.lt_trans k0 (by decide)
-    have kk2 : r2 < 2 ^ 128 := Nat.lt_trans k2 (by decide)
-    simp only [Nat.testBit_or, Nat.testBit_and, Nat.testBit_shiftRight, Nat.testBit_mod_two_pow, Nat.testBit_shiftLeft, testBit_two kk, testBit_two kk2, testBit_three k0 k1,
-      show m64.testBit p = decide (p < 64) from Nat.testBit_two_pow_sub_one .., Nat.zero_testBit]
-    by_cases h1 : p < 64
-    · simp [h1, show p < 128 by omega, show ¬ 128 ≤ p by omega, show 64 + p < 128 by omega, high k0 (show 64 ≤ 64 + p by omega)]
-    · by_cases h2 : p < 128
-      · simp [h1, h2, show ¬ 128 ≤ p by omega, show ¬ 64 + p < 128 by omega, show 64 + p - 128 = p - 64 by omega]
-      · by_cases h3 : p < 256
-        · simp [h1, h2, h3, show 128 ≤ p by omega, show ¬ 64 + p < 128 by omega, show p - 128 < 128 by omega, high k1 (show 64 ≤ 64 + p - 128 by omega)]
-        · simp [h1, h2, h3, show ¬ 64 + p < 128 by omega, high k1 (show 64 ≤ 64 + p - 128 by omega), high k2 (show 64 ≤ p - 128 by omega)]
-  exact fin (rl _) (rl _) (rl _)
+  have z : 0 < 2 ^ 128 := by decide
+  have t1 : low01 (two p q) (two r s) (two u v) = two (p ^^^ v) (s ^^^ (v ^^^ u)) := by
+    rw [low01, two_low hp, two_high hu, two_shl v hu, two_xor hu z, two_xor hr (x hu z), two_up (x hr (x hu z)) (x hs (x hv hu)), xor_two _ hv z, xor_two _ hp (x hv z), Nat.xor_zero]
+  have t2 : low2 (two p q) (two r s) (two u v) = two ((r ^^^ u) ^^^ q) 0 := by
+    rw [low2, two_xor hr hu, two_low (x hr hu), two_high hp, two_zero]
+  rw [join, t1, t2, lanes (x hp hv) (x hs (x hv hu)), lanes (x (x hr hu) hq) z, show reduce128 0 = 0 by decide, pack_two (rl _) (rl _) (rl _)]
+
+theorem mulWord_three {a0 a1 a2 b0 b1 b2 : Nat} (h0 : a0 < 2 ^ 64) (h1 : a1 < 2 ^ 64) (h2 : a2 < 2 ^ 64) (g0 : b0 < 2 ^ 64) (g1 : b1 < 2 ^ 64) (g2 : b2 < 2 ^ 64) :
+    mulWord (three a0 a1 a2) (three b0 b1 b2) = three (reduce128 (cl a0 b0 ^^^ (cl a2 b1 ^^^ cl a1 b2)))
+      (reduce128 ((cl a1 b0 ^^^ cl a0 b1) ^^^ ((cl a2 b1 ^^^ cl a1 b2) ^^^ cl a2 b2))) (reduce128 ((cl a1 b1 ^^^ cl a2 b2) ^^^ (cl a0 b2 ^^^ cl a2 b0))) := by
+  have w : ∀ {a b : Nat}, a < 2 ^ 64 → cl a b < 2 ^ 128 := fun h => Nat.lt_trans (clmul_lt h) (by decide)
+  have x : ∀ {a b : Nat}, a < 2 ^ 128 → b < 2 ^ 128 → a ^^^ b < 2 ^ 128 := fun h g => Nat.xor_lt_two_pow h g
+  have sc : slotWord (three a0 a1 a2) (three b0 b1 b2) = two (cl a0 b0) (cl a0 b2 ^^^ cl a2 b0) := by
+    rw [← slotWord_lanes, lanes_three h0 h1 h2, lanes_three g0 g1 g2, slot_product h0 h2 g0 g2]
+  have sa : slotWord (turn (three a0 a1 a2) 64 128) (turn (three b0 b1 b2) 64 128) = two (cl a1 b1) (cl a1 b0 ^^^ cl a0 b1) := by
+    rw [← slotWord_lanes, lanes_turn_down h0 h1 h2, lanes_turn_down g0 g1 g2, slot_product h1 h0 g1 g0]
+  have sb : slotWord (turn (three a0 a1 a2) 128 64) (turn (three b0 b1 b2) 128 64) = two (cl a2 b2) (cl a2 b1 ^^^ cl a1 b2) := by
+    rw [← slotWord_lanes, lanes_turn_up h0 h1 h2, lanes_turn_up g0 g1 g2, slot_product h2 h1 g2 g1]
+  rw [mulWord, sc, sa, sb, join_two (w h0) (x (w h0) (w h2)) (w h1) (x (w h1) (w h0)) (w h2) (x (w h2) (w h1))]
 
 /-! ## The field -/
 
@@ -580,6 +634,6 @@ theorem rep_inj {x y : F} (h : rep x = rep y) : x = y := by
   unfold three at h
   rw [GF2_64.ext (show a0.val = b0.val by omega), GF2_64.ext (show a1.val = b1.val by omega), GF2_64.ext (show a2.val = b2.val by omega)]
 
-#assert_std_axioms slot_product lanes mulWord_rep rep_add rep_inj
+#assert_std_axioms slotWord_lanes slot_product lanes join_two mulWord_lt mulWord_rep rep_add rep_inj
 
 end Dreggference.Evm.KeccakSlab.Mul

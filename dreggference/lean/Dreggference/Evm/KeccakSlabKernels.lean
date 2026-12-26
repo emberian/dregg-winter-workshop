@@ -386,6 +386,8 @@ def fillChallenges (dst : Nat) (n : EvmStmt) : EvmStmt := seqList [
 /-- `GF(2)`-basis constants of the tower embedded through `phi`. -/
 def pX0 : Nat := phi 2
 def pX0p1 : Nat := phi 3
+/-- `X0 (X0 + 1)`. -/
+def pX0X0p1 : Nat := pmul pX0 pX0p1
 
 /-- `keccak256("DSIG.SOLANA.KECCAK.SLAB.v2" ‖ label)`: the transcript's initial state. -/
 def trInitState (label : String) : Nat :=

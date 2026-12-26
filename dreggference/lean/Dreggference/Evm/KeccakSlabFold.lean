@@ -6,15 +6,17 @@ import Dreggference.Evm.KeccakSlabBits
 # `fFold` and `fConst`
 
 `fold_wp`: `fFold` takes the buckets to `scale · ∏_j (1 + r_i[j'] + ρ_w[j'']) · ∑_op (A_op + γ B_op + γ² C_op) · bil op`, the
-product over the copies' index bits. `const_wp`: `fConst` fills the table `eq(r_i, ·)` of one copy's rows and adds to the
-running target the rows' constants, `scale · ∑_i eq(r_i, i) (c_A + γ c_B + γ² c_C)`, each side's constant read as the sum of
-`eq(r_j, ·)` over its bits.
+product over the copies' index bits. `const_wp`: `fConst` fills the tables of `eq(r_i, ·)` over the high and the low variables of
+one copy's rows, whose product is a row's weight (`eqN_split`), and adds to the running target the rows' constants,
+`scale · ∑_i eq(r_i, i) (c_A + γ c_B + γ² c_C)`, each side's constant read as the sum of `eq(r_j, ·)` over its bits. A row whose
+24 bytes of constants are zero is passed over: its constants are zero (`constAt_zero`).
 -/
 
 namespace Dreggference.Evm.KeccakSlab.Run
 open Jaune Dreggference.Evm Dreggference.Evm.KeccakSlab
 open Dreggference.Evm.KeccakSlab.Mul (rep rep_lt rep_add rep_one rep_zero rep_inj)
-open Dreggference.Evm.KeccakSlab.Binding (wordAt' wordAt_lt)
+open Dreggference.Evm.KeccakSlab.Binding (range range_length wordAt' wordAt_lt)
+open Dreggference.Evm.P3OrdinaryRun (toNat_append)
 open Dreggference.Evm.P3GateField (F)
 open Dsig.Piop Dsig.Piop.Twist CommRingOps LawfulCommRing
 set_option autoImplicit false
@@ -23,6 +25,9 @@ section
 variable {data : Bytes} {Γ : Nat → Option Spec} {rank : Nat}
 
 /-! ## The fold -/
+
+theorem or_ne {a b : Nat} : a ||| b ≠ 0 ↔ a ≠ 0 ∨ b ≠ 0 := by
+  rw [Ne, Nat.or_eq_zero_iff]; omega
 
 /-- A bucket's op and the sides' sums for it. -/
 def comb (γ γ2 : F) (B : Nat → F) (op : Nat) : F := add (B op) (add (mul γ (B (op + 512))) (mul γ2 (B (op + 1024))))
@@ -224,38 +229,120 @@ theorem leVal8_lt (w : Nat) : leVal w 8 < 2 ^ 64 := by
 /-- The `eq`-weighted sum of a side's constants over the rows. -/
 def constSum (data : Bytes) (C : Nat) (eI r : Nat → F) (σ n : Nat) : F := sumTo (fun i => mul (eI i) (bitSum (eqN r 6) (constAt data C i σ) 64)) n
 
-structure ConstArgs (eB rv k N C : Nat) (γ γ2 scale t0 : F) (r rI : Nat → F) (μ : Mem) : Prop where
+/-! ### A row of zeros -/
+
+theorem takeD_split : ∀ (m n : Nat) (l : List UInt8), List.takeD (m + n) l 0 = List.takeD m l 0 ++ List.takeD n (l.drop m) 0
+  | 0, n, l => by simp [List.takeD]
+  | m + 1, n, l => by
+    rw [show m + 1 + n = (m + n) + 1 by omega]
+    show l.headD 0 :: List.takeD (m + n) l.tail 0 = l.headD 0 :: (List.takeD m l.tail 0 ++ List.takeD n (l.drop (m + 1)) 0)
+    rw [takeD_split m n l.tail]
+    cases l <;> simp
+
+theorem range_split (cd : Bytes) (o m n : Nat) : range cd o (m + n) = range cd o m ++ range cd (o + m) n := by
+  show List.takeD (m + n) (cd.drop o) 0 = List.takeD m (cd.drop o) 0 ++ List.takeD n (cd.drop (o + m)) 0
+  rw [takeD_split, List.drop_drop]
+
+/-- When the first 24 bytes at `p` are zero, so are the first eight at `p + j`. -/
+theorem word_zero {cd : Bytes} {p j : Nat} (h : wordAt' cd p >>> 64 = 0) (hj : j ≤ 16) : wordAt' cd (p + j) < 2 ^ 192 := by
+  have e1 : range cd p 32 = range cd p j ++ (range cd (p + j) 8 ++ range cd (p + j + 8) (24 - j)) := by
+    rw [← range_split, ← range_split]; congr 1; omega
+  have e2 : range cd (p + j) 32 = range cd (p + j) 8 ++ range cd (p + j + 8) 24 := by rw [← range_split]
+  have lt := Bytes.toNat_lt (range cd (p + j + 8) 24)
+  rw [range_length] at lt
+  unfold wordAt' at *
+  rw [e1, toNat_append, toNat_append, range_length, Nat.shiftRight_eq_div_pow] at h
+  rw [e2, toNat_append, range_length]
+  generalize Bytes.toNat (range cd (p + j) 8) = a at *
+  have big : (2 : Nat) ^ 64 ≤ 256 ^ (24 - j) := Nat.le_trans (by decide) (Nat.pow_le_pow_right (show 0 < 256 by decide) (show 8 ≤ 24 - j by omega))
+  have lt64 := (Nat.div_eq_zero_iff.1 h).resolve_left (by decide)
+  have a0 : a = 0 := by
+    by_cases q : a = 0
+    · exact q
+    · have := Nat.mul_le_mul_right (256 ^ (24 - j)) (show 1 ≤ a by omega)
+      omega
+  rw [a0, Nat.zero_mul, Nat.zero_add]
+  exact Nat.lt_of_lt_of_le lt (by decide)
+
+theorem leVal8_zero {w : Nat} (h : w < 2 ^ 192) : leVal w 8 = 0 := by
+  have z : ∀ k, k < 8 → (((w >>> ((248 - 8 * k) % 2 ^ 256)) &&& 0xff) <<< ((8 * k) % 2 ^ 256)) % 2 ^ 256 = 0 := fun k hk => by
+    rw [Nat.shiftRight_eq_div_pow, Nat.div_eq_of_lt (Nat.lt_of_lt_of_le h (Nat.pow_le_pow_right (by decide) (by omega))), Nat.zero_and, Nat.zero_shiftLeft, Nat.zero_mod]
+  simp only [leVal, show List.range 8 = [0, 1, 2, 3, 4, 5, 6, 7] from rfl, List.foldl_cons, List.foldl_nil, z 0 (by decide), z 1 (by decide), z 2 (by decide), z 3 (by decide),
+    z 4 (by decide), z 5 (by decide), z 6 (by decide), z 7 (by decide), Nat.or_self]
+
+/-- **A row whose 24 bytes are zero has three zero constants.** -/
+theorem constAt_zero {data : Bytes} {C i σ : Nat} (h : wordAt' data (C + 24 * i) >>> 64 = 0) (hσ : σ < 3) : constAt data C i σ = 0 := by
+  unfold constAt
+  rw [← Nat.add_assoc]; exact leVal8_zero (word_zero h (by omega))
+
+theorem bitSum_zero (t : Nat → F) : ∀ n, bitSum t 0 n = zero
+  | 0 => rfl
+  | n + 1 => by simp only [bitSum, bitSum_zero t n, Nat.zero_testBit, Bool.false_eq_true, ite_false, LawfulCommRing.add_zero]
+
+/-! ### The two tables -/
+
+/-- The words that filling a table of `m` variables at word `d` changes. -/
+def tableD (d m i : Nat) : Prop := (147 ≤ i ∧ i ≤ 149) ∨ i = 152 ∨ fillD d m i
+
+/-- The table `eq(z, ·)` at word `d`, of the `m` coordinates at word `s`. -/
+theorem eqFill_call {dst x n : X} {Q : Mem → Prop} {μ : Mem} {d s m : Nat} {z : Nat → F} (hf : Γ fnEqFill = some eqFillSpec)
+    (hd : ∀ v, dst.ok data (put μ (R 24) v) ∧ dst.ev data (put μ (R 24) v) = 32 * d)
+    (hx : ∀ v u, x.ok data (put (put μ (R 24) v) (R 19) u) ∧ x.ev data (put (put μ (R 24) v) (R 19) u) = 32 * s)
+    (hn : ∀ v u t, n.ok data (put (put (put μ (R 24) v) (R 19) u) (R 20) t) ∧ n.ev data (put (put (put μ (R 24) v) (R 19) u) (R 20) t) = m)
+    (arr : Arr μ s m z) (big : 192 ≤ d ∧ 192 ≤ s ∧ s + m < 2 ^ 58 ∧ d + 2 ^ m < 2 ^ 58) (apart : s + m ≤ d ∨ d + 2 ^ m ≤ s)
+    (h : ∀ ν, (∀ i, i < 2 ^ m → ν (d + i) = rep (eqN z m i)) → Same (tableD d m) μ ν → Q ν) : (S.eqFillTo dst x n).wp data Γ rank Q μ := by
+  refine ⟨by decide, trivial, by decide, (hd _).1, ?_⟩
+  rw [(hd _).2]
+  refine ⟨by decide, (hx _ _).1, ?_⟩
+  rw [(hx _ _).2]
+  refine ⟨by decide, (hn _ _ _).1, ?_⟩
+  rw [(hn _ _ _).2]
+  let ξ := put (put (put (put μ 152 (1 % 2 ^ 256)) 147 (32 * d)) 148 (32 * s)) 149 m
+  have k : ∀ j, ¬ (147 ≤ j ∧ j ≤ 149) → j ≠ 152 → ξ j = μ j := fun j a b => (put_ne _ _ (by omega)).trans ((put_ne _ _ (by omega)).trans ((put_ne _ _ (by omega)).trans (put_ne _ _ b)))
+  have args : FillArgs ξ m s d z one := by
+    refine ⟨put_same _ _ _, ?_, ?_, ?_, fun i hi => (k _ (by omega) (by omega)).trans (arr i hi), big, apart⟩
+    · exact (put_ne _ _ (by decide)).trans ((put_ne _ _ (by decide)).trans (put_same _ _ _))
+    · exact (put_ne _ _ (by decide)).trans (put_same _ _ _)
+    · exact (put_ne _ _ (by decide)).trans ((put_ne _ _ (by decide)).trans ((put_ne _ _ (by decide)).trans ((put_same _ _ _).trans rep_one.symm)))
+  refine ⟨eqFillSpec, hf, ⟨_, _, _, _, _, args⟩, fun ν _ hν => ?_⟩
+  obtain ⟨tab, g⟩ := hν _ _ _ _ _ args
+  refine h ν (fun i hi => (tab i hi).trans (by rw [LawfulCommRing.one_mul])) fun j hj => ?_
+  have hj' : ¬ ((147 ≤ j ∧ j ≤ 149) ∨ j = 152 ∨ fillD d m j) := hj
+  exact (g j fun e => hj' (.inr (.inr e))).trans (k j (fun e => hj' (.inl e)) fun e => hj' (.inr (.inl e)))
+
+/-- What `fConst` finds: one copy has `N` rows in `n` variables, the low `a` of them for the table at word `lB` and the others for
+the one at word `eB`. -/
+structure ConstArgs (eB lB n a k N C : Nat) (γ γ2 scale t0 : F) (r rI : Nat → F) (μ : Mem) : Prop where
   gamma : μ 389 = rep γ
   gamma2 : μ 657 = rep γ2
   sc : μ 176 = rep scale
   target : μ 177 = rep t0
   rows : μ 184 = N
   consts : μ 186 = C
-  base : μ 189 = 32 * eB
-  vars : μ 391 = rv
+  high : μ 189 = 32 * eB
+  low : μ 727 = 32 * lB
+  lowVars : μ 725 = a
+  vars : μ 391 = n + k
   copies : μ 720 = k
   tr : Arr μ 512 64 (eqN r 6)
-  ptI : Arr μ 606 rv rI
-  small : k ≤ rv ∧ rv ≤ 14 ∧ N ≤ 2 ^ (rv - k) ∧ 4096 ≤ eB ∧ eB < 2 ^ 40 ∧ C < 2 ^ 63
+  ptI : Arr μ 606 (n + k) rI
+  small : n + k ≤ 14 ∧ a ≤ n ∧ N ≤ 2 ^ n ∧ 4096 ≤ eB ∧ eB + 2 ^ (n - a) ≤ lB ∧ lB < 2 ^ 40 ∧ C < 2 ^ 63
 
-def constD (eB n : Nat) (i : Nat) : Prop := (128 ≤ i ∧ i ≤ 137) ∨ (147 ≤ i ∧ i ≤ 159) ∨ i = 177 ∨ i = 181 ∨ i = 658 ∨ (660 ≤ i ∧ i ≤ 662) ∨ i = 668 ∨ (705 ≤ i ∧ i ≤ 706) ∨ (768 ≤ i ∧ i < 1024) ∨ (eB ≤ i ∧ i < eB + 2 ^ n)
+/-- The words that `fConst` changes: its registers, the nibble tables, and the tables of `b` and of `a` variables. -/
+def constD (eB lB b a : Nat) (i : Nat) : Prop := (128 ≤ i ∧ i ≤ 137) ∨ (147 ≤ i ∧ i ≤ 159) ∨ i = 177 ∨ i = 181 ∨ i = 658 ∨ (660 ≤ i ∧ i ≤ 662) ∨ i = 668 ∨ (705 ≤ i ∧ i ≤ 706) ∨
+  (768 ≤ i ∧ i < 1024) ∨ (eB ≤ i ∧ i < eB + 2 ^ b) ∨ (lB ≤ i ∧ i < lB + 2 ^ a)
 
-def constSpec (data : Bytes) (eB rv k N C : Nat) (γ γ2 scale t0 : F) (r rI : Nat → F) : Spec where
-  pre μ := ConstArgs eB rv k N C γ γ2 scale t0 r rI μ
-  post μ ν := (∀ x, x < 2 ^ (rv - k) → ν (eB + x) = rep (eqN rI (rv - k) x)) ∧
-    ν 177 = rep (add t0 (mul scale (add (constSum data C (eqN rI (rv - k)) r 0 N) (add (mul γ (constSum data C (eqN rI (rv - k)) r 1 N)) (mul γ2 (constSum data C (eqN rI (rv - k)) r 2 N)))))) ∧
-    Same (constD eB (rv - k)) μ ν
+def constSpec (data : Bytes) (eB lB n a k N C : Nat) (γ γ2 scale t0 : F) (r rI : Nat → F) : Spec where
+  pre μ := ConstArgs eB lB n a k N C γ γ2 scale t0 r rI μ
+  post μ ν := (∀ x, x < 2 ^ (n - a) → ν (eB + x) = rep (eqN (fun j => rI (a + j)) (n - a) x)) ∧ (∀ x, x < 2 ^ a → ν (lB + x) = rep (eqN rI a x)) ∧
+    ν 177 = rep (add t0 (mul scale (add (constSum data C (eqN rI n) r 0 N) (add (mul γ (constSum data C (eqN rI n) r 1 N)) (mul γ2 (constSum data C (eqN rI n) r 2 N)))))) ∧
+    Same (constD eB lB (n - a) a) μ ν
 
 /-- One side's constant, added to its sum. -/
 theorem constSide_wp {ν : Mem} {Q : Mem → Prop} {C i σ : Nat} {e a : F} {t : Nat → F} (h1 : Γ 1 = some mulSpec) (hm : Γ fnMleU64 = some mleSpec) (hσ : σ < 3) (hi : i < 2 ^ 14) (hC : C < 2 ^ 63) (c58 : ν 186 = C)
     (i53 : ν 181 = i) (e2 : ν 658 = rep e) (acc : ν (660 + σ) = rep a) (nb : Nibbles ν t)
     (h : ∀ ξ, ξ (660 + σ) = rep (add a (mul e (bitSum t (constAt data C i σ) 64))) → Same (fun j => (128 ≤ j ∧ j ≤ 137) ∨ (153 ≤ j ∧ j ≤ 155) ∨ j = 660 + σ ∨ j = 668 ∨ j = 705) ν ξ → Q ξ) :
-    (S.block [
-      .set (Fr 12) (leX 8 (.cd (.add (.r (R 58)) (.add (.mul (.r (R 53)) (.k 24)) (.k (8 * σ)))))),
-      S.when' (.r (Fr 12)) (.block [
-        .set (R 25) (.r (Fr 12)), .call fnMleU64,
-        S.mulTo (Fr 49) (.r (Fr 2)) (.r (R 27)),
-        .set (660 + σ) (.xor (.r (660 + σ)) (.r (Fr 49)))])]).wp data Γ rank Q ν := by
+    (constSideS σ).wp data Γ rank Q ν := by
   have o : ∀ i, i < 1000 → i < 2 ^ 64 := fun i h => Nat.lt_trans h (by decide)
   let c := constAt data C i σ
   have hc : c < 2 ^ 64 := leVal8_lt _
@@ -284,42 +371,42 @@ theorem constSide_wp {ν : Mem} {Q : Mem → Prop} {C i σ : Nat} {e a : F} {t :
     · have hj' : ¬ ((128 ≤ j ∧ j ≤ 137) ∨ (153 ≤ j ∧ j ≤ 155) ∨ j = 660 + σ ∨ j = 668 ∨ j = 705) := hj
       rw [put_ne _ _ (by omega), g4 j (by simp only [Fr]; omega)]; exact k3 j (by omega) (by omega) (by omega)
   · have c0 : c = 0 := g12.symm.trans hz
-    have z : ∀ n, bitSum t 0 n = zero := fun n => by
-      induction n with
-      | zero => rfl
-      | succ n ih => simp only [bitSum, ih, Nat.zero_testBit, Bool.false_eq_true, ite_false, LawfulCommRing.add_zero]
     refine h ν1 ?_ fun j hj => put_ne _ _ fun e => hj (.inr (.inr (.inr (.inl e))))
-    rw [show ν1 (660 + σ) = ν (660 + σ) from put_ne _ _ (by omega), acc, show constAt data C i σ = 0 from c0, z, LawfulCommRing.mul_zero, LawfulCommRing.add_zero]
+    rw [show ν1 (660 + σ) = ν (660 + σ) from put_ne _ _ (by omega), acc, show constAt data C i σ = 0 from c0, bitSum_zero, LawfulCommRing.mul_zero, LawfulCommRing.add_zero]
 
-theorem const_wp {eB rv k N C : Nat} {γ γ2 scale t0 : F} {r rI : Nat → F} {μ : Mem} (h1 : Γ 1 = some mulSpec) (hf : Γ fnEqFill = some eqFillSpec) (hn : Γ fnNibbles = some nibblesSpec)
-    (hm : Γ fnMleU64 = some mleSpec) (h : (constSpec data eB rv k N C γ γ2 scale t0 r rI).pre μ) : constS.wp data Γ rank ((constSpec data eB rv k N C γ γ2 scale t0 r rI).post μ) μ := by
+theorem const_wp {eB lB n a k N C : Nat} {γ γ2 scale t0 : F} {r rI : Nat → F} {μ : Mem} (h1 : Γ 1 = some mulSpec) (hf : Γ fnEqFill = some eqFillSpec) (hn : Γ fnNibbles = some nibblesSpec)
+    (hm : Γ fnMleU64 = some mleSpec) (h : (constSpec data eB lB n a k N C γ γ2 scale t0 r rI).pre μ) : constS.wp data Γ rank ((constSpec data eB lB n a k N C γ γ2 scale t0 r rI).post μ) μ := by
   have o : ∀ i, i < 1000 → i < 2 ^ 64 := fun i h => Nat.lt_trans h (by decide)
-  have h : ConstArgs eB rv k N C γ γ2 scale t0 r rI μ := h
-  obtain ⟨s1, s2, s3, s4, s5, s6⟩ := h.small
-  let n := rv - k
-  have s3' : N ≤ 2 ^ n := s3
-  have pn : 2 ^ n ≤ 2 ^ 14 := Nat.pow_le_pow_right (by decide) (by omega)
-  let D : Nat → Prop := fun j => constD eB n j ∧ j ≠ 177
-  -- the row table
-  refine ⟨by decide, trivial, by decide, o 189 (by decide), by decide, trivial, by decide, ⟨o 391 (by decide), o 720 (by decide)⟩, eqFillSpec, hf, ?_, fun ν1 _ hν1 => ?_⟩
-  all_goals
-    have args : FillArgs (put (put (put (put μ (R 24) ((X.k 1).ev data μ)) (R 19) ((X.r (R 61)).ev data (put μ (R 24) ((X.k 1).ev data μ)))) (R 20)
-        ((X.k (mROut + 6 * 32)).ev data (put (put μ (R 24) ((X.k 1).ev data μ)) (R 19) ((X.r (R 61)).ev data (put μ (R 24) ((X.k 1).ev data μ)))))) (R 21)
-        ((X.sub (.r 391) (.r (Fr 64))).ev data (put (put (put μ (R 24) ((X.k 1).ev data μ)) (R 19) ((X.r (R 61)).ev data (put μ (R 24) ((X.k 1).ev data μ)))) (R 20)
-          ((X.k (mROut + 6 * 32)).ev data (put (put μ (R 24) ((X.k 1).ev data μ)) (R 19) ((X.r (R 61)).ev data (put μ (R 24) ((X.k 1).ev data μ)))))))) n 606 eB rI one := by
-      refine ⟨?_, ?_, ?_, ?_, fun i hi => ?_, ⟨by omega, by decide, by omega, by omega⟩, .inl (by omega)⟩
-      · rw [put_same]
-        show (2 ^ 256 + put (put (put μ 152 _) 147 _) 148 _ 391 - put (put (put μ 152 _) 147 _) 148 _ 720) % 2 ^ 256 = _
-        rw [put_ne _ _ (by decide), put_ne _ _ (by decide), put_ne _ _ (by decide), put_ne _ _ (by decide), put_ne _ _ (by decide), put_ne _ _ (by decide), h.vars, h.copies]; omega
-      · rw [put_ne _ _ (by decide), put_ne _ _ (by decide), put_same]; show put μ 152 _ 189 = _; rw [put_ne _ _ (by decide)]; exact h.base
-      · rw [put_ne _ _ (by decide), put_same]; rfl
-      · rw [put_ne _ _ (by decide), put_ne _ _ (by decide), put_ne _ _ (by decide), put_same]; exact rep_one.symm
-      · rw [put_ne _ _ (by simp only [R]; omega), put_ne _ _ (by simp only [R]; omega), put_ne _ _ (by simp only [R]; omega), put_ne _ _ (by simp only [R]; omega)]; exact h.ptI i (by omega)
-  · exact ⟨_, _, _, _, _, args⟩
-  obtain ⟨tab, g1⟩ := hν1 _ _ _ _ _ args
+  have h : ConstArgs eB lB n a k N C γ γ2 scale t0 r rI μ := h
+  obtain ⟨s2, sa, s3, s4, se, s5, s6⟩ := h.small
+  obtain ⟨b, rfl⟩ : ∃ b, n = a + b := ⟨n - a, by omega⟩
+  have eb : a + b - a = b := by omega
+  show S.wp data Γ rank constS (fun ν => (∀ x, x < 2 ^ (a + b - a) → ν (eB + x) = rep (eqN (fun j => rI (a + j)) (a + b - a) x)) ∧ (∀ x, x < 2 ^ a → ν (lB + x) = rep (eqN rI a x)) ∧
+    ν 177 = rep (add t0 (mul scale (add (constSum data C (eqN rI (a + b)) r 0 N) (add (mul γ (constSum data C (eqN rI (a + b)) r 1 N)) (mul γ2 (constSum data C (eqN rI (a + b)) r 2 N)))))) ∧
+    Same (constD eB lB (a + b - a) a) μ ν) μ
+  rw [eb] at se ⊢
+  have pa : 2 ^ a ≤ 2 ^ 14 := Nat.pow_le_pow_right (by decide) (by omega)
+  have pb : 2 ^ b ≤ 2 ^ 14 := Nat.pow_le_pow_right (by decide) (by omega)
+  have pn : 2 ^ (a + b) ≤ 2 ^ 14 := Nat.pow_le_pow_right (by decide) (by omega)
+  have sl : 4096 ≤ lB := by have := Nat.two_pow_pos b; omega
+  let D : Nat → Prop := fun j => constD eB lB b a j ∧ j ≠ 177
+  -- the table over the high variables, then the one over the low
+  show S.wp data Γ rank (S.eqFillTo _ _ _) (S.wp data Γ rank _ _) μ
+  refine eqFill_call (d := eB) (s := 606 + a) (m := b) (z := fun j => rI (a + j)) hf (fun v => ⟨o 189 (by decide), (put_ne _ _ (by decide)).trans h.high⟩)
+    (fun v u => ⟨⟨trivial, o 725 (by decide), trivial⟩, adr_ev (p := 606) (k := a) rfl ((put_ne _ _ (by decide)).trans ((put_ne _ _ (by decide)).trans h.lowVars)) (by omega)⟩)
+    (fun v u t => ⟨⟨⟨o 391 (by decide), o 720 (by decide)⟩, o 725 (by decide)⟩, ?_⟩) (fun i hi => by rw [Nat.add_assoc]; exact h.ptI _ (by omega)) ⟨by omega, by omega, by omega, by omega⟩ (.inl (by omega)) fun ν0 tH g0 => ?_
+  · have q : ∀ j, j ≠ 148 → j ≠ 147 → j ≠ 152 → put (put (put μ (R 24) v) (R 19) u) (R 20) t j = μ j := fun j a b c => (put_ne _ _ a).trans ((put_ne _ _ b).trans (put_ne _ _ c))
+    show (2 ^ 256 + (2 ^ 256 + put (put (put μ (R 24) v) (R 19) u) (R 20) t 391 - put (put (put μ (R 24) v) (R 19) u) (R 20) t 720) % 2 ^ 256 - put (put (put μ (R 24) v) (R 19) u) (R 20) t 725) % 2 ^ 256 = _
+    rw [q 391 (by decide) (by decide) (by decide), q 720 (by decide) (by decide) (by decide), q 725 (by decide) (by decide) (by decide), h.vars, h.copies, h.lowVars]; omega
+  have k0 : ∀ j, j < 4096 → ¬ ((128 ≤ j ∧ j ≤ 137) ∨ (147 ≤ j ∧ j ≤ 149) ∨ j = 152 ∨ (156 ≤ j ∧ j ≤ 158)) → ν0 j = μ j := fun j a b => g0 j (by simp only [tableD, fillD]; omega)
+  show S.wp data Γ rank (S.eqFillTo _ _ _) (S.wp data Γ rank _ _) ν0
+  refine eqFill_call (d := lB) (s := 606) (m := a) (z := rI) hf (fun v => ⟨o 727 (by decide), (put_ne _ _ (by decide)).trans ((k0 727 (by decide) (by decide)).trans h.low)⟩)
+    (fun v u => ⟨trivial, rfl⟩) (fun v u t => ⟨o 725 (by decide), (put_ne _ _ (by decide)).trans ((put_ne _ _ (by decide)).trans ((put_ne _ _ (by decide)).trans ((k0 725 (by decide) (by decide)).trans h.lowVars)))⟩)
+    (fun i hi => (k0 _ (by omega) (by omega)).trans (h.ptI i (by omega))) ⟨by omega, by decide, by omega, by omega⟩ (.inl (by omega)) fun ν1 tL g1 => ?_
   have k1 : ∀ j, ¬ D j → ν1 j = μ j := fun j hj => by
     have hj' := hj; simp only [D, constD] at hj'
-    rw [g1 j (by simp only [fillD]; omega), put_ne _ _ (by simp only [R]; omega), put_ne _ _ (by simp only [R]; omega), put_ne _ _ (by simp only [R]; omega), put_ne _ _ (by simp only [R]; omega)]
+    exact (g1 j (by simp only [tableD, fillD]; omega)).trans (g0 j (by simp only [tableD, fillD]; omega))
+  have tH1 : ∀ x, x < 2 ^ b → ν1 (eB + x) = rep (eqN (fun j => rI (a + j)) b x) := fun x hx => (g1 _ (by simp only [tableD, fillD]; omega)).trans (tH x hx)
   -- the nibble tables
   let ν2 := put ν1 154 (32 * 512)
   have a26 : ν2 154 = 32 * 512 := put_same _ _ _
@@ -332,12 +419,10 @@ theorem const_wp {eB rv k N C : Nat} {γ γ2 scale t0 : F} {r rI : Nat → F} {�
     have hj' := hj; simp only [D, constD] at hj'
     rw [k4 j (by omega) (by omega)]
     exact (g3 j (by omega)).trans ((put_ne _ _ (by simp only [R]; omega)).trans (k1 j hj))
-  have tab4 : ∀ x, x < 2 ^ n → ν4 (eB + x) = rep (eqN rI n x) := fun x hx => by
-    rw [k4 _ (by omega) (by omega)]
-    exact (g3 _ (by omega)).trans ((put_ne _ _ (by simp only [R]; omega)).trans ((tab x hx).trans (by rw [LawfulCommRing.one_mul])))
+  have up4 : ∀ j, 4096 ≤ j → ν4 j = ν1 j := fun j hj => (k4 _ (by omega) (by omega)).trans ((g3 _ (by omega)).trans (put_ne _ _ (by simp only [R]; omega)))
   refine ⟨by decide, trivial, by decide, trivial, by decide, trivial, by decide, trivial, ?_⟩
   show S.wp data Γ rank _ _ ν4
-  let eI := eqN rI n
+  let eI := eqN rI (a + b)
   let E : Nat → Prop := fun j => (128 ≤ j ∧ j ≤ 137) ∨ (153 ≤ j ∧ j ≤ 155) ∨ j = 181 ∨ j = 658 ∨ (660 ≤ j ∧ j ≤ 662) ∨ j = 668 ∨ j = 705
   refine wp_for N (fun i ν => i ≤ N ∧ ν 181 = i ∧ (∀ σ, σ < 3 → ν (660 + σ) = rep (constSum data C eI r σ i)) ∧ Same E ν4 ν) ?_ ?_ ?_ ?_
   · refine ⟨Nat.zero_le _, put_same _ _ _, fun σ hσ => ?_, Same.refl _ _⟩
@@ -351,38 +436,73 @@ theorem const_wp {eB rv k N C : Nat} {γ γ2 scale t0 : F} {r rI : Nat → F} {�
   · intro i ν ⟨a, b, _, e⟩
     refine ⟨a, ⟨o 181 (by decide), o 184 (by decide)⟩, ?_⟩
     rw [lt_ev (show (X.r (R 53)).ev data ν = i from b) (show (X.r (R 56)).ev data ν = N from (e 184 (by simp only [E]; omega)).trans ((k3 184 (by simp only [D, constD]; omega)).trans h.rows)), ite01]
-  · intro i ν _ hi ⟨_, b, acc, e⟩
-    have hi2 : i < 2 ^ n := Nat.lt_of_lt_of_le hi s3
-    have b61 : ν 189 = 32 * eB := (e 189 (by simp only [E]; omega)).trans ((k3 189 (by simp only [D, constD]; omega)).trans h.base)
-    refine ⟨by decide, idx_ok (data := data) (μ := ν) (b := .r (R 61)) (i := .r (R 53)) (p := eB) (k := i) (o 189 (by decide)) (o 181 (by decide)) b61 b (by omega), ?_⟩
-    rw [idx_ev (data := data) (μ := ν) (b := .r (R 61)) (i := .r (R 53)) (p := eB) (k := i) b61 b (by omega), e _ (by simp only [E]; omega), tab4 i hi2]
-    let ξ0 := put ν 658 (rep (eI i))
-    have e0 : Same E ν4 ξ0 := e.put (.inr (.inr (.inr (.inl rfl))) : E 658)
+  · intro i ν _ hi ⟨_, i53, acc, e⟩
+    have hi2 : i < 2 ^ (a + b) := Nat.lt_of_lt_of_le hi s3
+    have f : ∀ j, j = 184 ∨ j = 186 ∨ j = 189 ∨ j = 725 ∨ j = 727 → ν j = μ j := fun j hj => (e j (by simp only [E]; omega)).trans (k3 j (by simp only [D, constD]; omega))
+    have fin : ∀ ξ, Same E ν4 ξ → ξ 181 = i → (∀ σ, σ < 3 → ξ (660 + σ) = rep (constSum data C eI r σ (i + 1))) →
+        (S.up (R 53)).wp data Γ rank (fun ν => i + 1 ≤ N ∧ ν 181 = i + 1 ∧ (∀ σ, σ < 3 → ν (660 + σ) = rep (constSum data C eI r σ (i + 1))) ∧ Same E ν4 ν) ξ := fun ξ s q c =>
+      ⟨by decide, ⟨o 181 (by decide), trivial⟩, hi, by rw [put_same]; show (ξ 181 + 1 % 2 ^ 256) % 2 ^ 256 = _; rw [q]; omega,
+        fun σ hσ => (put_ne _ _ (by simp only [R]; omega)).trans (c σ hσ), s.put (.inr (.inr (.inl rfl)) : E 181)⟩
+    refine ⟨⟨⟨o 186 (by decide), o 181 (by decide), trivial⟩, trivial⟩, fun _ => ?_, fun hz => ?_⟩
+    rotate_left
+    · -- a row without constants
+      have hz : wordAt' data ((ν 186 + (ν 181 * (24 % 2 ^ 256)) % 2 ^ 256) % 2 ^ 256) >>> (64 % 2 ^ 256) = 0 := hz
+      rw [f 186 (by simp), h.consts, i53, show (C + (i * (24 % 2 ^ 256)) % 2 ^ 256) % 2 ^ 256 = C + 24 * i by omega] at hz
+      refine fin ν e i53 fun σ hσ => (acc σ hσ).trans ?_
+      show _ = rep (add (constSum data C eI r σ i) (mul (eI i) (bitSum (eqN r 6) (constAt data C i σ) 64)))
+      rw [constAt_zero hz hσ, bitSum_zero, LawfulCommRing.mul_zero, LawfulCommRing.add_zero]
+    -- the row's weight
+    have il : i % 2 ^ a < 2 ^ a := Nat.mod_lt _ (Nat.two_pow_pos a)
+    have ih : i / 2 ^ a < 2 ^ b := Nat.div_lt_of_lt_mul (by rw [← Nat.pow_add]; exact hi2)
+    have la : ν 725 = a := (f 725 (by simp)).trans h.lowVars
+    have bH : ν 189 = 32 * eB := (f 189 (by simp)).trans h.high
+    have bL : ν 727 = 32 * lB := (f 727 (by simp)).trans h.low
+    have vH : (X.shr (.r (R 53)) (.r (Fr 69))).ev data ν = i / 2 ^ a := by show ν 181 >>> ν 725 = _; rw [i53, la, Nat.shiftRight_eq_div_pow]
+    have vL : ∀ v, (X.and (.r (R 53)) (.sub (.shl (.k 1) (.r (Fr 69))) (.k 1))).ev data (put ν 128 v) = i % 2 ^ a := fun v => by
+      show put ν 128 v 181 &&& ((2 ^ 256 + ((1 % 2 ^ 256) <<< put ν 128 v 725) % 2 ^ 256 - 1 % 2 ^ 256) % 2 ^ 256) = _
+      rw [put_ne _ _ (by decide), put_ne _ _ (by decide), i53, la, show (2 ^ 256 + ((1 % 2 ^ 256) <<< a) % 2 ^ 256 - 1 % 2 ^ 256) % 2 ^ 256 = 2 ^ a - 1 by
+        rw [Nat.shiftLeft_eq]; omega, Nat.and_two_pow_sub_one_eq_mod]
+    show S.wp data Γ rank (S.mulTo (Fr 2) _ _) (S.wp data Γ rank _ _) ν
+    refine wp_mul (x := eqN (fun j => rI (a + j)) b (i / 2 ^ a)) (y := eqN rI a (i % 2 ^ a)) h1 (by decide)
+      (idx_ok (p := eB) (k := i / 2 ^ a) (o 189 (by decide)) ⟨o 181 (by decide), o 725 (by decide)⟩ bH vH (by omega))
+      ((idx_ev (data := data) (μ := ν) (b := .r (R 61)) (i := .shr (.r (R 53)) (.r (Fr 69))) (p := eB) (k := i / 2 ^ a) bH vH (by omega)).trans ((e _ (by simp only [E]; omega)).trans ((up4 _ (by omega)).trans (tH1 _ ih))))
+      (fun v => ⟨idx_ok (p := lB) (k := i % 2 ^ a) (o 727 (by decide)) ⟨o 181 (by decide), ⟨trivial, o 725 (by decide)⟩, trivial⟩ ((put_ne _ _ (by decide)).trans bL) (vL v) (by omega),
+        (idx_ev (data := data) (μ := put ν 128 v) (b := .r (Fr 71)) (i := .and (.r (R 53)) (.sub (.shl (.k 1) (.r (Fr 69))) (.k 1))) (p := lB) (k := i % 2 ^ a) ((put_ne _ _ (by decide)).trans bL) (vL v) (by omega)).trans
+          ((put_ne _ _ (by omega)).trans ((e _ (by simp only [E]; omega)).trans ((up4 _ (by omega)).trans (tL _ il))))⟩) fun ξ0 g0 r0 => ?_
+    have wt : ξ0 658 = rep (eI i) := r0.trans (by
+      have sp := eqN_split rI a il (i / 2 ^ a) b
+      rw [Nat.div_add_mod] at sp
+      show _ = rep (eqN rI (a + b) i)
+      rw [sp, LawfulCommRing.mul_comm])
+    have e0 : Same E ν4 ξ0 := e.step g0 fun j hj => by simp only [E, Fr] at *; omega
     have nb' : ∀ ξ, Same E ν4 ξ → Nibbles ξ (eqN r 6) := fun ξ s n hn x hx => by rw [s _ (by simp only [E]; omega), k4 _ (by omega) (by omega)]; exact nb n hn x hx
     have c' : ∀ ξ, Same E ν4 ξ → ξ 186 = C := fun ξ s => (s 186 (by simp only [E]; omega)).trans ((k3 186 (by simp only [D, constD]; omega)).trans h.consts)
     have sub : ∀ {σ : Nat} {j : Nat}, σ < 3 → (128 ≤ j ∧ j ≤ 137) ∨ (153 ≤ j ∧ j ≤ 155) ∨ j = 660 + σ ∨ j = 668 ∨ j = 705 → E j := fun hσ h => by simp only [E]; omega
     have hi14 : i < 2 ^ 14 := by omega
-    refine constSide_wp (σ := 0) (e := eI i) h1 hm (by decide) hi14 s6 (c' ξ0 e0) ((put_ne _ _ (by decide)).trans b) (put_same _ _ _) ((put_ne _ _ (by decide)).trans (acc 0 (by decide))) (nb' ξ0 e0) fun ξ1 r1 g1 => ?_
+    have q0 : ∀ j, j = 181 ∨ (660 ≤ j ∧ j ≤ 662) → ξ0 j = ν j := fun j hj => g0 j (by simp only [Fr]; omega)
+    show S.wp data Γ rank (constSideS 0) (S.wp data Γ rank _ _) ξ0
+    refine constSide_wp (σ := 0) (e := eI i) h1 hm (by decide) hi14 s6 (c' ξ0 e0) ((q0 181 (by omega)).trans i53) wt ((q0 660 (by omega)).trans (acc 0 (by decide))) (nb' ξ0 e0) fun ξ1 r1 g1 => ?_
     have e1 := e0.step g1 fun j => sub (by decide)
-    refine constSide_wp (σ := 1) (e := eI i) h1 hm (by decide) hi14 s6 (c' ξ1 e1) ((g1 181 (by omega)).trans ((put_ne _ _ (by decide)).trans b)) ((g1 658 (by omega)).trans (put_same _ _ _))
-      ((g1 661 (by omega)).trans ((put_ne _ _ (by decide)).trans (acc 1 (by decide)))) (nb' ξ1 e1) fun ξ2 r2 g2 => ?_
+    have q1 : ∀ j, j = 181 ∨ j = 658 ∨ j = 661 ∨ j = 662 → ξ1 j = ξ0 j := fun j hj => g1 j (by omega)
+    show S.wp data Γ rank (constSideS 1) (S.wp data Γ rank _ _) ξ1
+    refine constSide_wp (σ := 1) (e := eI i) h1 hm (by decide) hi14 s6 (c' ξ1 e1) ((q1 181 (by omega)).trans ((q0 181 (by omega)).trans i53)) ((q1 658 (by omega)).trans wt)
+      ((q1 661 (by omega)).trans ((q0 661 (by omega)).trans (acc 1 (by decide)))) (nb' ξ1 e1) fun ξ2 r2 g2 => ?_
     have e2 := e1.step g2 fun j => sub (by decide)
-    refine constSide_wp (σ := 2) (e := eI i) h1 hm (by decide) hi14 s6 (c' ξ2 e2) ((g2 181 (by omega)).trans ((g1 181 (by omega)).trans ((put_ne _ _ (by decide)).trans b)))
-      ((g2 658 (by omega)).trans ((g1 658 (by omega)).trans (put_same _ _ _))) ((g2 662 (by omega)).trans ((g1 662 (by omega)).trans ((put_ne _ _ (by decide)).trans (acc 2 (by decide))))) (nb' ξ2 e2) fun ξ3 r3 g3' => ?_
-    have e3 := e2.step g3' fun j => sub (by decide)
-    have i3 : ξ3 181 = i := (g3' 181 (by omega)).trans ((g2 181 (by omega)).trans ((g1 181 (by omega)).trans ((put_ne _ _ (by decide)).trans b)))
-    refine ⟨by decide, ⟨o 181 (by decide), trivial⟩, hi, ?_, fun σ hσ => ?_, e3.put (.inr (.inr (.inl rfl)) : E 181)⟩
-    · rw [put_same]; show (ξ3 181 + 1 % 2 ^ 256) % 2 ^ 256 = _; rw [i3]; omega
-    · rw [put_ne _ _ (show 660 + σ ≠ 181 by omega)]
-      rcases (by omega : σ = 0 ∨ σ = 1 ∨ σ = 2) with rfl | rfl | rfl
-      · rw [g3' _ (by omega), g2 _ (by omega), r1]; rfl
-      · rw [g3' _ (by omega), r2]; rfl
-      · rw [r3]; rfl
+    have q2 : ∀ j, j = 181 ∨ j = 658 ∨ j = 660 ∨ j = 662 → ξ2 j = ξ1 j := fun j hj => g2 j (by omega)
+    show S.wp data Γ rank (constSideS 2) (S.wp data Γ rank _ _) ξ2
+    refine constSide_wp (σ := 2) (e := eI i) h1 hm (by decide) hi14 s6 (c' ξ2 e2) ((q2 181 (by omega)).trans ((q1 181 (by omega)).trans ((q0 181 (by omega)).trans i53)))
+      ((q2 658 (by omega)).trans ((q1 658 (by omega)).trans wt)) ((q2 662 (by omega)).trans ((q1 662 (by omega)).trans ((q0 662 (by omega)).trans (acc 2 (by decide))))) (nb' ξ2 e2) fun ξ3 r3 g3' => ?_
+    have q3 : ∀ j, j = 181 ∨ j = 660 ∨ j = 661 → ξ3 j = ξ2 j := fun j hj => g3' j (by omega)
+    refine fin ξ3 (e2.step g3' fun j => sub (by decide)) ((q3 181 (by omega)).trans ((q2 181 (by omega)).trans ((q1 181 (by omega)).trans ((q0 181 (by omega)).trans i53)))) fun σ hσ => ?_
+    rcases (by omega : σ = 0 ∨ σ = 1 ∨ σ = 2) with rfl | rfl | rfl
+    · exact (q3 660 (by omega)).trans ((q2 660 (by omega)).trans r1)
+    · exact (q3 661 (by omega)).trans r2
+    · exact r3
   · intro ν ⟨_, _, acc, e⟩
     have kν : ∀ j, ¬ D j → ν j = μ j := fun j hj => by
       have hj' := hj; simp only [D, constD] at hj'
       rw [e j (by simp only [E]; omega)]; exact k3 j hj
-    have tabν : ∀ x, x < 2 ^ n → ν (eB + x) = rep (eqN rI n x) := fun x hx => by rw [e _ (by simp only [E]; omega)]; exact tab4 x hx
+    have upν : ∀ j, 4096 ≤ j → ν j = ν1 j := fun j hj => (e _ (by simp only [E]; omega)).trans (up4 j hj)
     refine wp_mul h1 (by decide) (o 389 (by decide)) ((kν 389 (by simp only [D, constD]; omega)).trans h.gamma) (fun v => ⟨o 661 (by decide), (put_ne _ _ (by decide)).trans (acc 1 (by decide))⟩) fun ν5 g5 r5 => ?_
     refine wp_mul h1 (by decide) (o 657 (by decide)) ((g5 657 (by decide)).trans ((kν 657 (by simp only [D, constD]; omega)).trans h.gamma2))
       (fun v => ⟨o 662 (by decide), (put_ne _ _ (by decide)).trans ((g5 662 (by decide)).trans (acc 2 (by decide)))⟩) fun ν6 g6 r6 => ?_
@@ -393,15 +513,15 @@ theorem const_wp {eB rv k N C : Nat} {γ γ2 scale t0 : F} {r rI : Nat → F} {�
       rw [put_ne _ _ (by decide), put_ne _ _ (by decide), put_ne _ _ (by decide), g6 660 (by decide), g5 660 (by decide), acc 0 (by decide), g6 705 (by decide), r5, r6, ← rep_add, ← rep_add]
     refine wp_mul h1 (by decide) (o 176 (by decide)) ((g6 176 (by decide)).trans ((g5 176 (by decide)).trans ((kν 176 (by simp only [D, constD]; omega)).trans h.sc))) q fun ν7 g7 r7 => ?_
     have t7 : ν7 177 = rep t0 := (g7 177 (by decide)).trans ((g6 177 (by decide)).trans ((g5 177 (by decide)).trans ((kν 177 (by simp only [D, constD]; omega)).trans h.target)))
-    refine ⟨by decide, ⟨o 177 (by decide), o 705 (by decide)⟩, fun x hx => ?_, ?_, fun j hj => ?_⟩
-    · have hx : x < 2 ^ n := hx
-      rw [put_ne _ _ (by simp only [R]; omega), g7 _ (by simp only [Fr]; omega), g6 _ (by simp only [Fr]; omega), g5 _ (by simp only [Fr]; omega)]; exact tabν x hx
+    have up7 : ∀ j v, 4096 ≤ j → put ν7 (R 49) v j = ν1 j := fun j v hj => by
+      rw [put_ne _ _ (by simp only [R]; omega), g7 _ (by simp only [Fr]; omega), g6 _ (by simp only [Fr]; omega), g5 _ (by simp only [Fr]; omega)]; exact upν j hj
+    refine ⟨by decide, ⟨o 177 (by decide), o 705 (by decide)⟩, fun x hx => (up7 _ _ (by omega)).trans (tH1 x hx), fun x hx => (up7 _ _ (by omega)).trans (tL x hx), ?_, fun j hj => ?_⟩
     · rw [put_same]; show ν7 177 ^^^ ν7 705 = _
       rw [t7, r7, ← rep_add]
     · have hj' := hj; simp only [constD] at hj'
       rw [put_ne _ _ (by simp only [R]; omega), g7 _ (by simp only [Fr]; omega), g6 _ (by simp only [Fr]; omega), g5 _ (by simp only [Fr]; omega)]; exact kν j fun h => hj h.1
 end
 
-#assert_std_axioms fold_wp const_wp
+#assert_std_axioms fold_wp constAt_zero eqFill_call const_wp
 
 end Dreggference.Evm.KeccakSlab.Run

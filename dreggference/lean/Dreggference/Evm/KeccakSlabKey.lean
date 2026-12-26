@@ -182,6 +182,48 @@ structure Challenges where
 /-- `eq(ρ_w, ·)` over one copy's words; the `m` variables above every copy's are bound to zero. -/
 def wordTab (K : Sections) (P : Challenges) (m : Nat) (x : Nat) : F := mul (eqN (fun j => P.ρW (K.cv + K.k + j)) m 0) (eqN P.ρW K.cv x)
 
+/-! ### The tables of `fWeights` -/
+
+theorem eqN_congr {z z' : Nat → F} (x : Nat) : ∀ n, (∀ j, j < n → z j = z' j) → eqN z n x = eqN z' n x
+  | 0, _ => rfl
+  | n + 1, h => by simp only [eqN]; rw [eqN_congr x n fun j hj => h j (by omega), h n (by omega)]
+
+/-- The coordinates `u 0 .. u (b - 1)`, then those of `v`. -/
+def joinPt (b : Nat) (u v : Nat → F) (j : Nat) : F := if j < b then u j else v (j - b)
+
+/-- **The tables that the row weights are read from.** With `a` low row variables and `b` low word variables of a copy (`lowR`, `lowW`): `eq` over
+the high row variables, `eq` over the high word variables with the variables above every copy's bound to zero, and the
+joint table over the low ones, the word's below the row's. -/
+def tabs (K : Sections) (P : Challenges) (m : Nat) : Tab where
+  a := lowR K.n
+  b := lowW K.cv
+  EH := eqN (fun j => P.rI (lowR K.n + j)) (K.n - lowR K.n)
+  FH := fun x => mul (eqN (fun j => P.ρW (K.cv + K.k + j)) m 0) (eqN (fun j => P.ρW (lowW K.cv + j)) (K.cv - lowW K.cv) x)
+  G := eqN (joinPt (lowW K.cv) P.ρW P.rI) (lowW K.cv + lowR K.n)
+
+theorem lowR_le (n : Nat) : lowR n ≤ n := by unfold lowR; omega
+theorem lowW_le (cv : Nat) : lowW cv ≤ cv := by unfold lowW; split <;> omega
+
+/-- `eq` over `n` variables, at the low `a` and the others. -/
+theorem eqN_parts (z : Nat → F) {a n : Nat} (h : a ≤ n) (x : Nat) : eqN z n x = mul (eqN z a (x % 2 ^ a)) (eqN (fun j => z (a + j)) (n - a) (x / 2 ^ a)) := by
+  have s := eqN_split z a (Nat.mod_lt x (Nat.two_pow_pos a)) (x / 2 ^ a) (n - a)
+  rwa [Nat.div_add_mod, Nat.add_sub_cancel' h] at s
+
+/-- **A term's weight from the tables** is `eq(r_i, row) · eq(ρ_w, word)`. -/
+theorem tabs_wt (K : Sections) (P : Challenges) (m : Nat) (e : Ent) : (tabs K P m).wt e = mul (eqN P.rI K.n e.row) (wordTab K P m e.word) := by
+  have g : (tabs K P m).g e = mul (eqN P.ρW (lowW K.cv) (e.word % 2 ^ lowW K.cv)) (eqN P.rI (lowR K.n) (e.row % 2 ^ lowR K.n)) := by
+    show eqN (joinPt (lowW K.cv) P.ρW P.rI) (lowW K.cv + lowR K.n) (2 ^ lowW K.cv * (e.row % 2 ^ lowR K.n) + e.word % 2 ^ lowW K.cv) = _
+    rw [eqN_split _ _ (Nat.mod_lt _ (Nat.two_pow_pos _))]
+    exact congr (congrArg mul (eqN_congr _ _ fun j hj => ite_eq_left hj))
+      (eqN_congr _ _ fun j _ => (ite_eq_right (by omega)).trans (congrArg P.rI (Nat.add_sub_cancel_left ..)))
+  unfold Tab.wt wordTab
+  rw [g, eqN_parts P.rI (lowR_le K.n), eqN_parts P.ρW (lowW_le K.cv)]
+  show mul (mul _ _) (mul (eqN _ _ _) (mul _ (eqN _ _ _))) = _
+  haveI : Std.Associative (mul : F → F → F) := ⟨LawfulCommRing.mul_assoc⟩
+  haveI : Std.Commutative (mul : F → F → F) := ⟨LawfulCommRing.mul_comm⟩
+  simp only [tabs]
+  ac_rfl
+
 /-- The outer point, and the inner one. -/
 def outerPt (K : Sections) (P : Challenges) : List F := pt P.r P.rI (K.n + K.k)
 def innerPt (K : Sections) (P : Challenges) (m : Nat) : List F := pt P.ρ P.ρW (K.cv + K.k + m)
@@ -212,6 +254,6 @@ theorem weight_mle {P : Challenges} {m : Nat} (h : K.Ok) (he : ∀ e ∈ K.ents 
 
 end
 
-#assert_std_axioms keySys_entries keySys_constSum weight_mle
+#assert_std_axioms tabs_wt keySys_entries keySys_constSum weight_mle
 
 end Dreggference.Evm.KeccakSlab.Run

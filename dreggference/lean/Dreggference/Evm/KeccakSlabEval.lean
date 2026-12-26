@@ -78,8 +78,9 @@ theorem comb_add (γ γ2 : F) (A B : Nat → F) (op : Nat) : comb γ γ2 (fun s 
     rw [x, x, x, x, ← x d e f, y d e, x e d f, ← x b c, y b c, x c b, ← x b e, y b e, x e b]
   exact e _ _ _ _ _ _
 
-theorem fold_one {γ γ2 : F} {eI eW r ρ : Nat → F} {e : Ent} {W : Nat} (ok : e.Ok W) (hs : e.side < 3) (ha : e.arg < 256) :
-    sumTo (opTerm γ γ2 (fun s => if e.slot = some s then mul (eI e.row) (eW e.word) else zero) r ρ) 512 = entW γ γ2 eI eW r ρ e := by
+theorem fold_one {γ γ2 : F} {T : Tab} {eI eW r ρ : Nat → F} {e : Ent} {W : Nat} (hT : T.wt e = mul (eI e.row) (eW e.word)) (ok : e.Ok W) (hs : e.side < 3) (ha : e.arg < 256) :
+    sumTo (opTerm γ γ2 (fun s => if e.slot = some s then T.wt e else zero) r ρ) 512 = entW γ γ2 eI eW r ρ e := by
+  rw [hT]
   have zm := LawfulCommRing.zero_mul (R := F)
   have mz := LawfulCommRing.mul_zero (R := F)
   have za := LawfulCommRing.zero_add (R := F)
@@ -107,17 +108,17 @@ theorem fold_one {γ γ2 : F} {eI eW r ρ : Nat → F} {e : Ent} {W : Nat} (ok :
     · simp only [opTerm, comb, he, Option.some.injEq]
       rw [ite_eq_right (by omega), ite_eq_right (by omega), ite_eq_right (by omega), mz, mz, az, az, zm]
 
-/-- **The fold over the ops is the sum over the terms.** -/
-theorem fold_sum {γ γ2 : F} {eI eW r ρ : Nat → F} {W : Nat} : ∀ {es : List Ent}, (∀ e ∈ es, e.Ok W ∧ e.side < 3 ∧ e.arg < 256) →
-    sumTo (opTerm γ γ2 (bsum eI eW es) r ρ) 512 = sumList (es.map (entW γ γ2 eI eW r ρ))
+/-- **The fold over the ops is the sum over the terms**, for tables whose weight of a term is `eI` at its row times `eW` at its word. -/
+theorem fold_sum {γ γ2 : F} {T : Tab} {eI eW r ρ : Nat → F} {W : Nat} (hT : ∀ e, T.wt e = mul (eI e.row) (eW e.word)) : ∀ {es : List Ent}, (∀ e ∈ es, e.Ok W ∧ e.side < 3 ∧ e.arg < 256) →
+    sumTo (opTerm γ γ2 (bsum T es) r ρ) 512 = sumList (es.map (entW γ γ2 eI eW r ρ))
   | [], _ => sumTo_eq_zero 512 fun op _ => by
       show mul (add zero (add (mul γ zero) (mul γ2 zero))) _ = zero
       rw [LawfulCommRing.mul_zero, LawfulCommRing.mul_zero, LawfulCommRing.add_zero, LawfulCommRing.add_zero, LawfulCommRing.zero_mul]
   | e :: es, h => by
     obtain ⟨h1, h2, h3⟩ := h e List.mem_cons_self
-    have ih := fold_sum (γ := γ) (γ2 := γ2) (eI := eI) (eW := eW) (r := r) (ρ := ρ) fun x hx => h x (List.mem_cons_of_mem _ hx)
+    have ih := fold_sum (γ := γ) (γ2 := γ2) (r := r) (ρ := ρ) hT fun x hx => h x (List.mem_cons_of_mem _ hx)
     show _ = add (entW γ γ2 eI eW r ρ e) (sumList (es.map (entW γ γ2 eI eW r ρ)))
-    rw [← ih, ← fold_one h1 h2 h3, ← sumTo_add_fn]
+    rw [← ih, ← fold_one (hT e) h1 h2 h3, ← sumTo_add_fn]
     refine sumTo_congr 512 fun op _ => ?_
     simp only [opTerm]
     rw [← LawfulCommRing.right_distrib, ← comb_add]; rfl
@@ -130,7 +131,7 @@ theorem ent_arg_lt {data : Bytes} {O T N : Nat} {e : Ent} (h : e ∈ keyEnts dat
   exact Nat.lt_of_le_of_lt Nat.and_le_right (by decide)
 
 /-- A bucket that is not zero belongs to a term. -/
-theorem bsum_canon {eI eW : Nat → F} {W : Nat} : ∀ {es : List Ent}, (∀ e ∈ es, e.Ok W ∧ e.side < 3) → ∀ s, bsum eI eW es s ≠ zero → Canon (s % 512 / 64) (s % 64)
+theorem bsum_canon {T : Tab} {W : Nat} : ∀ {es : List Ent}, (∀ e ∈ es, e.Ok W ∧ e.side < 3) → ∀ s, bsum T es s ≠ zero → Canon (s % 512 / 64) (s % 64)
   | [], _, _, h => absurd rfl h
   | e :: es, hk, s, h => by
     by_cases q : e.slot = some s
@@ -139,22 +140,11 @@ theorem bsum_canon {eI eW : Nat → F} {W : Nat} : ∀ {es : List Ent}, (∀ e �
       have cn := live_canon ok.tag hl
       have := cn.1; have := cn.2.1
       rw [show (512 * e.side + 64 * e.tag + b) % 512 / 64 = e.tag by omega, show (512 * e.side + 64 * e.tag + b) % 64 = b by omega]; exact cn
-    · refine bsum_canon (eI := eI) (eW := eW) (es := es) (fun x hx => hk x (List.mem_cons_of_mem _ hx)) s fun z => h ?_
-      show add (if e.slot = some s then _ else zero) (bsum eI eW es s) = zero
+    · refine bsum_canon (T := T) (es := es) (fun x hx => hk x (List.mem_cons_of_mem _ hx)) s fun z => h ?_
+      show add (if e.slot = some s then _ else zero) (bsum T es s) = zero
       rw [ite_eq_right q, z, LawfulCommRing.add_zero]
 
 /-! ## Copies -/
-
-theorem eqN_split (z : Nat → F) (a : Nat) {x : Nat} (hx : x < 2 ^ a) (c : Nat) : ∀ b, eqN z (a + b) (2 ^ a * c + x) = mul (eqN z a x) (eqN (fun j => z (a + j)) b c)
-  | 0 => by
-    show eqN z a _ = mul _ one
-    rw [LawfulCommRing.mul_one]; exact eqN_mod z a _ _ (by rw [Nat.mul_add_mod])
-  | b + 1 => by
-    show mul (eqN z (a + b) _) _ = mul (eqN z a x) (mul (eqN (fun j => z (a + j)) b c) _)
-    rw [eqN_split z a hx c b, LawfulCommRing.mul_assoc]
-    congr 2
-    show (if (2 ^ a * c + x).testBit (a + b) then z (a + b) else add one (z (a + b))) = _
-    rw [show (2 ^ a * c + x).testBit (a + b) = c.testBit b by rw [Nat.testBit_two_pow_mul_add _ hx, ite_eq_right (by omega), show a + b - a = b by omega]]
 
 /-- `∑_c eq(a, c) eq(b, c) = ∏ (1 + a_j + b_j)`. -/
 theorem sum_eqq (a b : Nat → F) : ∀ k, sumTo (fun c => mul (eqN a k c) (eqN b k c)) (2 ^ k) = eqq a b k
@@ -170,10 +160,10 @@ theorem sum_eqq (a b : Nat → F) : ∀ k, sumTo (fun c => mul (eqN a k c) (eqN 
     rw [show add (mul (add one (a k)) (add one (b k))) (mul (a k) (b k)) = add one (add (a k) (b k)) from h]
 
 /-- `∑_c eq(a, c) = 1`. -/
-theorem sum_one (a : Nat → F) : ∀ k, sumTo (eqN a k) (2 ^ k) = one
+theorem eqN_sum (a : Nat → F) : ∀ k, sumTo (eqN a k) (2 ^ k) = one
   | 0 => LawfulCommRing.zero_add _
   | k + 1 => by
-    rw [Nat.pow_succ, show 2 ^ k * 2 = 2 ^ k + 2 ^ k by omega, sumTo_cat, ← sumTo_add_fn, ← sum_one a k]
+    rw [Nat.pow_succ, show 2 ^ k * 2 = 2 ^ k + 2 ^ k by omega, sumTo_cat, ← sumTo_add_fn, ← eqN_sum a k]
     refine sumTo_congr _ fun c hc => ?_
     have b0 : c.testBit k = false := Nat.testBit_lt_two_pow hc
     have b1 : (2 ^ k + c).testBit k = true := by rw [Nat.testBit_two_pow_add_eq, b0]; rfl
@@ -284,7 +274,7 @@ theorem copies_const {data : Bytes} {γ γ2 : F} {r rI : Nat → F} {C n k N : N
     rw [side 0, side 1, side 2, ← LawfulCommRing.left_distrib, ← LawfulCommRing.left_distrib]
     show mul _ (add (mul one _) _) = _
     rw [LawfulCommRing.one_mul]; rfl
-  rw [sumTo_congr _ fun c _ => one' c, sumTo_mul_fn, sum_one, LawfulCommRing.one_mul]
+  rw [sumTo_congr _ fun c _ => one' c, sumTo_mul_fn, eqN_sum, LawfulCommRing.one_mul]
 
 #assert_std_axioms fold_sum bsum_canon copies_weight copies_const
 

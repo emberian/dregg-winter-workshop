@@ -134,7 +134,9 @@ private def splitPage : Nat → Raw → Option Page
     if xs.isEmpty then return []
     let item ← take xs
     guard item.list
-    let header := xs.take (xs.length - item.rest.length)
+    -- Short list tags end at 247. Higher tags count the extra length bytes.
+    let tag := (xs.headD 0).toNat
+    let header := xs.take (1 + (tag - 247) + item.body.length)
     guard (header.length ≤ 4096)
     return header :: (← splitPage fuel item.rest)
 

@@ -74,10 +74,16 @@ root = "Dreggference.Evm.Erc8551Run"
 name = "evm-order-escrow"
 root = "Dreggference.Evm.OrderEscrowRun"
 
-# The same escrow asking the gate of proved roots, pinned to the compiled WHIR opening verifier, on real openings (WhirOrderGateRun.lean).
+# The same escrow asking the gate of proved roots, pinned to KeccakSlabVerifierJ128 and a circuit that opens a batch pinned in its key (WhirOrderGateRun.lean).
 [[lean_exe]]
 name = "evm-order-gate"
 root = "Dreggference.Evm.WhirOrderGateRun"
+
+# The escrow, its gate and verifier and the forced-inclusion inbox as one CREATE2 deployment, for dreggference/scripts/deploy-crosschain-escrow.mjs:
+# `evm-crosschain-deploy emit DIR` writes DIR/bundle.json, `run DIR` takes an order each way through those bytes under Jaune (CrosschainDeploy.lean).
+[[lean_exe]]
+name = "evm-crosschain-deploy"
+root = "EvmCrosschainDeployEmit"
 
 # Research and gate modules outside Dreggference/, under their own module names.
 # scripts/bank_gate: the bank footer, account XOF and code-path projection, and their axiom check.

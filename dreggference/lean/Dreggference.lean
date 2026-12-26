@@ -34,6 +34,8 @@ import Dreggference.Evm.RowSlots
 import Dreggference.Evm.RowShort
 import Dreggference.Evm.KeccakSlabConstraints
 import Dreggference.Evm.Erc8551Envelope
+import Dreggference.Evm.KeccakSlabSound
+import Dreggference.Evm.ShieldedIntentOnboarding
 
 /-!
 # Formal invariants for `dreggference`
@@ -97,6 +99,10 @@ theorem inputs) covering the deployed zero-alloc SBF programs:
   function table, evaluate the word system that the key's bytes describe (`WordRowsSpec`), or revert.
 - `Dreggference.Evm.Erc8551Envelope`: a payment by the compiled ERC-8551 gate rests on an envelope that carries the pinned
   key and the claim's public words, a class stored on such an envelope, or a bond whose window is over.
+- `Dreggference.Evm.KeccakSlabSound`: what a proof that `KeccakSlabVerifierJ128` and its commitment's contract took says of an order that
+  `WhirOrderGate` let settle: its record is under a root pinned in the key, or one of the calls has a hash broken in it or a proof with no trace.
+- `Dreggference.Evm.ShieldedIntentOnboarding`: from ether to a private note, by an order that a solver fills with a deposit, or in one step with the
+  note itself where the ledger keeps the records.
 - `Dreggference.MerkleOpening`: a path to the root of a binary tree starts from the tree's own leaf, or two of the pairs
   hashed along the two paths collide.
 - `Dreggference.ObliviousNaming`: the name directory. The registration circuit (`obliviousNameCircuit_sound`), one entry a

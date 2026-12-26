@@ -31,15 +31,16 @@ one `XOR`, a load or store is one `MLOAD` / `MSTORE`.
 
 ## Multiplication (`fExtMul`)
 
-Write `S = 2^128`. With the three slot pairings `(a0 + a1 S)(b0 + b1 S)`, `(a1 + a2 S)(b1 + b2 S)`,
-`(a2 + a0 S)(b2 + b0 S)` taken modulo `2^256`, the low and high slots of the three carry-less
-products hold `a0 b0`, `a0 b1 + a1 b0`, `a1 b1`, `a1 b2 + a2 b1`, `a2 b2` and `a2 b0 + a0 b2`: the five
-coefficients of `a(Y) b(Y)`. Each carry-less product is computed with integer `MUL`s on the five
+Write `S = 2^128`. With the three slot pairings `(a0 + a2 S)(b0 + b2 S)`, `(a1 + a0 S)(b1 + b0 S)`,
+`(a2 + a1 S)(b2 + b1 S)` taken modulo `2^256`, the low and high slots of the three carry-less
+products hold `a0 b0`, `a0 b2 + a2 b0`, `a1 b1`, `a0 b1 + a1 b0`, `a2 b2` and `a1 b2 + a2 b1`: the five
+coefficients of `a(Y) b(Y)`. The first pairing is the packed word as it is, the others are two shifts of it: a product
+reads only the low 64 bits of each slot. Each carry-less product is computed with integer `MUL`s on the five
 residue classes of bit positions mod 5 (`clmulClasses`): a class pair meets at most 13 times at a
 position in one product, 26 times in a high slot that adds two, and `26 < 32`, so carries never
 reach the next position of the class and one `AND` with the class mask removes them. That is 75
-`MUL`s per `Ext3` product. The `Y^3 = Y + 1` fold is three `XOR`s, and the two-step `X` fold runs
-on two 128-bit lanes of one word at once.
+`MUL`s per `Ext3` product, and the whole product runs on the stack. The `Y^3 = Y + 1` fold is a few `XOR`s, and the
+two-step `X` fold runs on two 128-bit lanes of one word at once.
 -/
 
 namespace Dreggference.Evm.KeccakSlab
@@ -241,43 +242,6 @@ def lanesM64 : Nat := m64 ||| (m64 <<< 128)
 /-- The low 4 bits of both 128-bit lanes. -/
 def lanesM4 : Nat := 0xf ||| (0xf <<< 128)
 
-/-- `rT := red128` of each 128-bit lane of `rT` (lane results at bits 0 and 128). Clobbers `rX` and
-`rY`. -/
-def red2Body : EvmStmt := seqList [
-  -- hi
-  sw rX (eAnd (eShr (ld rT) (pushNat 64)) (pushNat lanesM64)),
-  -- t
-  sw rY (xorList [ld rX, eShl (ld rX) (pushNat 1), eShl (ld rX) (pushNat 3), eShl (ld rX) (pushNat 4)]),
-  -- th
-  sw rX (eAnd (eShr (ld rY) (pushNat 64)) (pushNat lanesM4)),
-  sw rT (xorList [eAnd (ld rT) (pushNat lanesM64), eAnd (ld rY) (pushNat lanesM64), ld rX,
-    eShl (ld rX) (pushNat 1), eShl (ld rX) (pushNat 3), eShl (ld rX) (pushNat 4)])]
-
-/-- One slot pairing: `dst := slotProduct(mem[rX], mem[rY])`. Stack-resident class splits:
-`y_0..y_4` then `x_0..x_4` then the accumulator. -/
-def slotProductCode (dst : Nat) : EvmStmt :=
-  seqList (
-    ((List.range 5).map fun d => eAnd (ld rY) (pushNat (maskW d))) ++
-    ((List.range 5).map fun c => eAnd (ld rX) (pushNat (maskW c))) ++
-    [pushNat 0] ++
-    -- Per output class `e`, XOR the five products `(c, e - c)` unmasked, then mask once: a
-    -- product's carries only land on positions of other classes, and `XOR` carries nothing
-    -- between products, so the class-`e` positions of the XOR are exact.
-    ((List.range 5).flatMap fun e =>
-      [pushNat 0] ++
-      ((List.range 5).flatMap fun c =>
-        let d := (e + 5 - c) % 5
-        -- group at 1, acc at 2, x_c at 7 - c, y_d at 12 - d; after `DUP x_c`, y_d is at 13 - d
-        [dupN (7 - c), dupN (13 - d), opMul, opXor]) ++
-      [pushNat (prodW e), opAnd, opXor]) ++
-    [pushNat dst, opMstore] ++
-    List.replicate 10 popS)
-
-/-- Slot pairings of a packed `Ext3` `v`. -/
-def slot1 (v : EvmStmt) : EvmStmt := eOr (eAnd v (pushNat m64)) (eAnd (eShl v (pushNat 64)) (pushNat (m64 <<< 128)))
-def slot2 (v : EvmStmt) : EvmStmt := eOr (eAnd (eShr v (pushNat 64)) (pushNat m64)) (eAnd v (pushNat (m64 <<< 128)))
-def slot3 (v : EvmStmt) : EvmStmt := eOr (eShr v (pushNat 128)) (eShl (eAnd v (pushNat m64)) (pushNat 128))
-
 /-- Function indices. -/
 def fnInitPhi : Nat := 0
 def fnExtMul : Nat := 1
@@ -313,24 +277,70 @@ def fInitPhi : EvmFn := {
       sw rT (eAdd (ld rT) (pushNat 0x2000))])])
 }
 
+/-! ### The product, on the stack
+
+A set of 25 products takes two words `X`, `Y` from the stack and leaves `slotProduct` of them: only the positions of the
+class masks are read, the low 64 bits of each 128-bit lane, so a word may carry anything else. The three sets of a product
+are `(a0, a2) (b0, b2)`, `(a1, a0) (b1, b0)` and `(a2, a1) (b2, b1)`: the first is the two packed words as they are,
+the others are a shift each way. -/
+
+/-- Stack positions (from 1 at the top) of the class words `x_c` and `y_d` that `splitCode` leaves. -/
+def posX : List Nat := [8, 7, 6, 9, 5]
+def posY : List Nat := [4, 3, 2, 10, 1]
+
+/-- `[X, Y, ..] → [y_4, y_2, y_1, y_0, x_4, x_2, x_1, x_0, x_3, y_3, ..]`: the five classes of both words. The last class of a
+word takes the word's own place. -/
+def splitCode : List EvmStmt :=
+  [dupN 1, pushNat (maskW 0), opAnd, dupN 2, pushNat (maskW 1), opAnd, dupN 3, pushNat (maskW 2), opAnd,
+   dupN 4, pushNat (maskW 3), opAnd, swapN 4, pushNat (maskW 4), opAnd,
+   dupN 6, pushNat (maskW 0), opAnd, dupN 7, pushNat (maskW 1), opAnd, dupN 8, pushNat (maskW 2), opAnd,
+   dupN 9, pushNat (maskW 3), opAnd, swapN 9, pushNat (maskW 4), opAnd]
+
+/-- Above the ten class words: per output class `e`, the XOR of the five products `(c, e - c)` unmasked, masked once
+and added to the sum. A product's carries only land on positions of other classes, and `XOR` carries nothing between
+products, so the class-`e` positions of the XOR are exact. -/
+def classSumCode : List EvmStmt :=
+  (List.range 5).flatMap fun e =>
+    ((List.range 5).flatMap fun c =>
+      let d := (e + 5 - c) % 5
+      -- words above the ten classes: the sum so far (`e > 0`) and this class's products so far (`c > 0`)
+      let k := (if e = 0 then 0 else 1) + (if c = 0 then 0 else 1)
+      [dupN (posX.getD c 0 + k), dupN (posY.getD d 0 + k + 1), opMul] ++ (if c = 0 then [] else [opXor])) ++
+    [pushNat (prodW e), opAnd] ++ (if e = 0 then [] else [opXor])
+
+/-- `[X, Y, ..] → [slotProduct(X, Y), ..]`. -/
+def setCode : List EvmStmt := splitCode ++ classSumCode ++ [swapN 10] ++ List.replicate 10 popS
+
+/-- Push `(v >> down) | (v << up)` for the word `v` at stack position `k`. -/
+def turnCode (k down up : Nat) : List EvmStmt :=
+  [dupN k, pushNat down, opShr, dupN (k + 1), pushNat up, opShl, opOr]
+
+/-- `red128` of each 128-bit lane of the word on top of the stack, in its place. -/
+def red2Code : List EvmStmt :=
+  let fold : List EvmStmt :=
+    [dupN 1, pushNat 4, opShl, dupN 2, pushNat 3, opShl, opXor, dupN 2, pushNat 1, opShl, opXor, opXor]
+  [dupN 1, pushNat 64, opShr, pushNat lanesM64, opAnd] ++ fold ++
+  [dupN 1, pushNat 64, opShr, pushNat lanesM4, opAnd] ++ fold ++
+  [swapN 1, pushNat lanesM64, opAnd, opXor, swapN 1, pushNat lanesM64, opAnd, opXor]
+
+/-- `[a, b, ..] → [a b, a, b, ..]` for two packed `Ext3`. The sets leave `S_C = (a0 b0, a0 b2 + a2 b0)`,
+`S_A = (a1 b1, a0 b1 + a1 b0)` and `S_B = (a2 b2, a1 b2 + a2 b1)`; with `Y^3 = Y + 1` the product's coefficients are
+`lo S_C + hi S_B`, `hi S_A + hi S_B + lo S_B` and `hi S_C + lo S_A + lo S_B`, folded two lanes at a time. -/
+def mulCode : List EvmStmt :=
+  [dupN 2, dupN 2] ++ setCode ++
+  turnCode 3 64 128 ++ turnCode 3 64 128 ++ setCode ++
+  turnCode 4 128 64 ++ turnCode 4 128 64 ++ setCode ++
+  -- [S_B, S_A, S_C]: the lanes (r0, r1), then r2
+  [dupN 1, pushNat 128, opShl, dupN 2, opXor, dupN 3, opXor, pushNat (m128 <<< 128), opAnd,
+   dupN 2, pushNat 128, opShr, opXor, dupN 4, pushNat m128, opAnd, opXor,
+   swapN 3, pushNat 128, opShr, swapN 2, opXor, pushNat m128, opAnd, opXor] ++
+  red2Code ++ [swapN 1] ++ red2Code ++
+  [dupN 1, pushNat 64, opShr, swapN 1, pushNat m64, opAnd, opOr, swapN 1, pushNat 128, opShl, opOr]
+
 /-- `fn 1`: `mem[rER] := mem[rEA] * mem[rEB]` in `Ext3` (polynomial basis, packed). -/
 def fExtMul : EvmFn := {
   name := "_ext_mul"
-  body := seqList [
-    sw rX (slot1 (ld rEA)), sw rY (slot1 (ld rEB)), slotProductCode rS1,
-    sw rX (slot2 (ld rEA)), sw rY (slot2 (ld rEB)), slotProductCode rS2,
-    sw rX (slot3 (ld rEA)), sw rY (slot3 (ld rEB)), slotProductCode rS3,
-    -- c3 = S2 >> 128 (rW), c4 = S3 & m128 (rER as scratch)
-    sw rW (eShr (ld rS2) (pushNat 128)),
-    sw rER (eAnd (ld rS3) (pushNat m128)),
-    -- lanes [r0 | r1] = S1 ^ c3 ^ ((c3 ^ c4) << 128)
-    sw rT (xorList [ld rS1, ld rW, eShl (eXor (ld rW) (ld rER)) (pushNat 128)]),
-    red2Body,
-    sw rS1 (eOr (eAnd (ld rT) (pushNat m64)) (eShr (ld rT) (pushNat 64))),
-    -- r2 = (S2 & m128) ^ (S3 >> 128) ^ c4
-    sw rT (xorList [eAnd (ld rS2) (pushNat m128), eShr (ld rS3) (pushNat 128), ld rER]),
-    red2Body,
-    sw rER (eOr (ld rS1) (eShl (ld rT) (pushNat 128)))]
+  body := seqList ([ld rEB, ld rEA] ++ mulCode ++ [pushNat rER, opMstore, popS, popS])
 }
 
 /-- `phi3` of the wire `Ext3` in the top 24 bytes of the word on top of the stack, replacing it.

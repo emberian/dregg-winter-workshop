@@ -64,6 +64,18 @@ theorem eqN_mod (z : Nat → F) : ∀ (n x y : Nat), x % 2 ^ n = y % 2 ^ n → e
     simp only [eqN]
     rw [eqN_mod z n x y l, b]
 
+/-- The table over `a + b` variables is the product of the tables over the low `a` and the high `b`. -/
+theorem eqN_split (z : Nat → F) (a : Nat) {x : Nat} (hx : x < 2 ^ a) (c : Nat) : ∀ b, eqN z (a + b) (2 ^ a * c + x) = mul (eqN z a x) (eqN (fun j => z (a + j)) b c)
+  | 0 => by
+    show eqN z a _ = mul _ one
+    rw [LawfulCommRing.mul_one]; exact eqN_mod z a _ _ (by rw [Nat.mul_add_mod])
+  | b + 1 => by
+    show mul (eqN z (a + b) _) _ = mul (eqN z a x) (mul (eqN (fun j => z (a + j)) b c) _)
+    rw [eqN_split z a hx c b, LawfulCommRing.mul_assoc]
+    congr 2
+    show (if (2 ^ a * c + x).testBit (a + b) then z (a + b) else add one (z (a + b))) = _
+    rw [show (2 ^ a * c + x).testBit (a + b) = c.testBit b by rw [Nat.testBit_two_pow_mul_add _ hx, ite_eq_right (by omega), show a + b - a = b by omega]]
+
 /-- The part of the sum with carry `c` out of the bits below `k`. -/
 def part (A B : Nat → F) (s k c : Nat) : F :=
   sumTo (fun x => if (x + s % 2 ^ k) / 2 ^ k = c then mul (eqN B k x) (eqN A k (x + s)) else zero) (2 ^ k)

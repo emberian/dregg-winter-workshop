@@ -68,10 +68,9 @@ def fAcc : Nat := fr 3
 def fS0 : Nat := fr 4
 def fS1 : Nat := fr 5
 def fS2 : Nat := fr 6
-def fRT : Nat := fr 7          -- memory address of the per-row slot accumulators
-def fSeen : Nat := fr 8        -- memory address of the per-row slot marks
-def fTouched : Nat := fr 9     -- memory address of the per-row touched-slot list
-def fNT : Nat := fr 10         -- touched count
+def fRT : Nat := fr 7          -- memory address of the block's sums: per slot that has terms, 64 sums and 64 list entries
+def fSeen : Nat := fr 8        -- memory address of the slots' entries: where a slot's sums are, zero before its first term
+def fNT : Nat := fr 10         -- sums the block has touched
 def fPrev : Nat := fr 11       -- previous CSR offset
 def fW : Nat := fr 12
 def fTag : Nat := fr 13
@@ -114,6 +113,23 @@ def fCv : Nat := fr 65         -- variables of one copy's word index
 def fRowsAll : Nat := fr 66    -- rows of the whole circuit
 def fN0 : Nat := fr 67         -- public words of one copy
 def fEtaN : Nat := fr 68       -- eta_pub ^ fN0
+def fLa : Nat := fr 69         -- low row variables in the joint table
+def fLb : Nat := fr 70         -- low word variables in the joint table
+def fElo : Nat := fr 71        -- memory address of eq over the low row variables
+def fFlo : Nat := fr 72        -- memory address of eq over the low word variables
+def fG : Nat := fr 73          -- memory address of the joint table
+def fHv : Nat := fr 74         -- memory address of the block's products of the two high tables
+def fNId : Nat := fr 75        -- slots that have sums
+def fStamp : Nat := fr 76      -- the block's number plus one
+def fGRow : Nat := fr 77       -- memory address of the row's line of the joint table
+def fRowEnd : Nat := fr 78     -- first row after the block
+def fKey : Nat := fr 79        -- memory address of a term's sum
+def fWd : Nat := fr 80
+def fLive : Nat := fr 82       -- the term's op does not map every word to zero
+def fOkT : Nat := fr 83        -- the term is well formed
+def fKo : Nat := fr 84         -- byte offset of the term's word block among its slot's sums
+def fGo : Nat := fr 85         -- byte offset of the term's low word part in a line of the joint table
+def fBm : Nat := fr 86         -- 2^fLb - 1
 
 /-- Word arrays. -/
 def mTauJ : Nat := 0x4800
@@ -168,17 +184,15 @@ def readExt (dst : Nat) : EvmStmt := seqList [.callFn fnPExt, sw dst (ld rCh)]
 def fDeg3 : EvmFn := {
   name := "_deg3_next"
   body := seqList [
-    -- p01 = r (r + 1) -> fT0 ; p23 = (r + X0)(r + X0 + 1) -> fT1
+    -- p01 = r (r + 1) -> fT0 ; p23 = (r + X0)(r + X0 + 1) = p01 + X0 (X0 + 1) -> fT1
     emul fT0 (ld rR) (eXor (ld rR) (pushNat 1)),
-    emul fT1 (eXor (ld rR) (pushNat pX0)) (eXor (ld rR) (pushNat pX0p1)),
-    -- a = g0 (r + 1) + (claim + g0) r -> fT2
-    emul fT2 (ld rG0) (eXor (ld rR) (pushNat 1)),
-    emul fAcc (eXor (ld rClaim) (ld rG0)) (ld rR),
-    sw fT2 (eXor (ld fT2) (ld fAcc)),
-    -- b = g2 (r + X0 + 1) + g3 (r + X0) -> fAcc
-    emul fAcc (ld rG2) (eXor (ld rR) (pushNat pX0p1)),
-    emul rClaim (ld rG3) (eXor (ld rR) (pushNat pX0)),
-    sw fAcc (eXor (ld fAcc) (ld rClaim)),
+    sw fT1 (eXor (ld fT0) (pushNat pX0X0p1)),
+    -- a = g0 (r + 1) + (claim + g0) r = g0 + claim r -> fT2
+    emul fT2 (ld rClaim) (ld rR),
+    sw fT2 (eXor (ld fT2) (ld rG0)),
+    -- b = g2 (r + X0 + 1) + g3 (r + X0) = (g2 + g3) (r + X0) + g2 -> fAcc
+    emul fAcc (eXor (ld rG2) (ld rG3)) (eXor (ld rR) (pushNat pX0)),
+    sw fAcc (eXor (ld fAcc) (ld rG2)),
     -- a p23 + b p01
     emul fT2 (ld fT2) (ld fT1),
     emul fAcc (ld fAcc) (ld fT0),
@@ -478,34 +492,50 @@ def fOuter : EvmFn := {
     emul fT0 (ld hoGamma) (ld rVb),
     emul fT1 (ld fGamma2) (ld rVc),
     sw rWordT (xorList [ld rVa, ld fT0, ld fT1]),
-    -- big-table layout: eq(r_i) | eq(rho_w) of one copy | buckets | row slots | marks | touched
+    -- the joint table takes the low `fLa` row variables and the low `fLb` word variables of one copy: at most 5 and 4, and
+    -- at most 6 word variables are left above it
+    sw fLa (eSub (ld hoRv) (ld fRep)),
+    whenDo (eGt (ld fLa) (pushNat 5)) (sw fLa (pushNat 5)),
+    sw fLb (ld fCv),
+    whenDo (eGt (ld fLb) (pushNat 4)) (sw fLb (pushNat 4)),
+    whenDo (eGt (ld fCv) (pushNat 10)) (sw fLb (eSub (ld fCv) (pushNat 6))),
+    sw fBm (eSub (eShl (pushNat 1) (ld fLb)) (pushNat 1)),
+    -- big-table layout: eq(r_i) high | low | eq(rho_w) high | low | block products | joint | buckets | slot numbers | sums
     sw rEqRI (pushNat mFrontBig),
-    sw rEqRW (eAdd (ld rEqRI) (eShl (pushNat 32) (eSub (ld hoRv) (ld fRep)))),
-    sw rBK (eAdd (ld rEqRW) (eShl (pushNat 32) (ld fCv))),
-    sw fRT (eAdd (ld rBK) (pushNat (1536 * 32))),
-    sw fSeen (eAdd (ld fRT) (pushNat (1536 * 32))),
-    sw fTouched (eAdd (ld fSeen) (pushNat (1536 * 32)))]
+    sw fElo (eAdd (ld rEqRI) (eShl (pushNat 32) (eSub (eSub (ld hoRv) (ld fRep)) (ld fLa)))),
+    sw rEqRW (eAdd (ld fElo) (eShl (pushNat 32) (ld fLa))),
+    sw fFlo (eAdd (ld rEqRW) (pushNat (64 * 32))),
+    sw fHv (eAdd (ld fFlo) (eShl (pushNat 32) (ld fLb))),
+    sw fG (eAdd (ld fHv) (pushNat (64 * 32))),
+    sw rBK (eAdd (ld fG) (eShl (pushNat 32) (eAdd (ld fLa) (ld fLb)))),
+    sw fSeen (eAdd (ld rBK) (pushNat (1536 * 32))),
+    sw fRT (eAdd (ld fSeen) (pushNat (1536 * 32)))]
 }
 
 /-- `STEP_OUTER_EQ` + `STEP_OUTER_CONST`: `word_target += scale_data * sum_i eq(r_i, i) *
 (mle(A_i) + gamma mle(B_i) + gamma^2 mle(C_i))` over the row constants. Copies have the same constants, and their `eq`
-sums to one. -/
+sums to one. `eq(r_i, i)` is the product of the tables over the high and the low row variables, taken for the rows that have
+a constant. -/
 def fConst : EvmFn := {
   name := "_outer_const"
   body := seqList ([
-    eqFill (ld rEqRI) (pushNat (mROut + 6 * 32)) (eSub (ld hoRv) (ld fRep)),
+    eqFill (ld rEqRI) (wordAt (mROut + 6 * 32) (ld fLa)) (eSub (eSub (ld hoRv) (ld fRep)) (ld fLa)),
+    eqFill (ld fElo) (pushNat (mROut + 6 * 32)) (ld fLa),
     sw rMleTbl (pushNat mEqRJ), .callFn fnNibbles,
     sw fS0 (pushNat 0), sw fS1 (pushNat 0), sw fS2 (pushNat 0),
     sw rI (pushNat 0),
-    whileDo (eLt (ld rI) (ld rRows)) (seqList ([
-      sw fEi (eMload (eAdd (ld rEqRI) (eShl (ld rI) (pushNat 5))))] ++
-      ([fS0, fS1, fS2].zipIdx.map fun (acc, side) => seqList [
-        sw fW (leOfTop 8 (cd (eAdd (ld rConsts) (eAdd (eMul (ld rI) (pushNat 24)) (pushNat (8 * side)))))),
-        whenDo (ld fW) (seqList [
-          sw rMleW (ld fW), .callFn fnMleU64,
-          emul fT0 (ld fEi) (ld rMle),
-          sw acc (eXor (ld acc) (ld fT0))])]) ++
-      [inc rI])),
+    whileDo (eLt (ld rI) (ld rRows)) (seqList [
+      -- the row's three constants are the first 24 bytes
+      whenDo (eShr (cd (eAdd (ld rConsts) (eMul (ld rI) (pushNat 24)))) (pushNat 64)) (seqList ([
+        emul fEi (eMload (eAdd (ld rEqRI) (eShl (eShr (ld rI) (ld fLa)) (pushNat 5))))
+          (eMload (eAdd (ld fElo) (eShl (eAnd (ld rI) (eSub (eShl (pushNat 1) (ld fLa)) (pushNat 1))) (pushNat 5))))] ++
+        ([fS0, fS1, fS2].zipIdx.map fun (acc, side) => seqList [
+          sw fW (leOfTop 8 (cd (eAdd (ld rConsts) (eAdd (eMul (ld rI) (pushNat 24)) (pushNat (8 * side)))))),
+          whenDo (ld fW) (seqList [
+            sw rMleW (ld fW), .callFn fnMleU64,
+            emul fT0 (ld fEi) (ld rMle),
+            sw acc (eXor (ld acc) (ld fT0))])]))),
+      inc rI]),
     emul fT0 (ld hoGamma) (ld fS1),
     emul fT1 (ld fGamma2) (ld fS2),
     emul fT0 (ld rScale) (xorList [ld fS0, ld fT0, ld fT1]),
@@ -560,9 +590,15 @@ def fPubInner : EvmFn := {
     mcopy (pushNat hoRhoJ) (pushNat mRho) (pushNat (6 * 32)),
     mcopy (pushNat hoRhoW) (pushNat (mRho + 6 * 32)) (eShl (ld hoWv) (pushNat 5)),
     eqFill (pushNat mEqRhoJ) (pushNat mRho) (pushNat 6),
-    -- one copy's words; the variables above every copy's are bound to zero in the first entry
+    -- one copy's words, as the tables over their high and their low variables; the variables above every copy's are bound
+    -- to zero in the first entry of the high one
     prodOneMinus rA2 (mRho + 6 * 32) (eAdd (ld fCv) (ld fRep)) (ld hoWv),
-    eqFill (ld rEqRW) (pushNat (mRho + 6 * 32)) (ld fCv) (ld rA2)]
+    eqFill (ld rEqRW) (wordAt (mRho + 6 * 32) (ld fLb)) (eSub (ld fCv) (ld fLb)) (ld rA2),
+    eqFill (ld fFlo) (pushNat (mRho + 6 * 32)) (ld fLb),
+    -- the joint table eq(rho_w low, .) eq(r_i low, .), the word's bits below the row's
+    mcopy (pushNat mTauI) (pushNat (mRho + 6 * 32)) (eShl (ld fLb) (pushNat 5)),
+    mcopy (wordAt mTauI (ld fLb)) (pushNat (mROut + 6 * 32)) (eShl (ld fLa) (pushNat 5)),
+    eqFill (ld fG) (pushNat mTauI) (eAdd (ld fLa) (ld fLb))]
 }
 
 /-- Clear `n` words at the address held in register `base`. -/
@@ -572,73 +608,120 @@ def zeroWords (base : Nat) (n : Nat) : EvmStmt :=
 /-- CSR offset `lin` (absolute calldata of the VK). -/
 def csrAt (lin : EvmStmt) : EvmStmt := leOfTop 4 (cd (eAdd (ld rOffs) (eShl lin (pushNat 2))))
 
-/-- `STEP_WPRG_WEIGHTS`: `bucket[side, op] += eq(r_i, i) * sum_{terms (w, op) of row i, side}
-eq(rho_w, w)`, one product per distinct `(side, op)` of a row; every CSR offset and term is
-range-checked (`WprgView::offsets_valid`, `terms_valid`). -/
+def opLt : EvmStmt := rawOp 0x10
+def opGt : EvmStmt := rawOp 0x11
+def opIsZero : EvmStmt := rawOp 0x15
+def opSub : EvmStmt := rawOp 0x03
+
+/-- Per tag, 24 bits: the mask of the amount, the largest amount whose op is not the zero map, and the cap of the amount
+(`bucket_amount`: left and right shifts die above 63, an arithmetic shift stops at 63, a 32-bit rotation takes the amount
+mod 32, a 64-bit one mod 64, the 32-bit shifts die above 31). -/
+def opParams : Nat :=
+  [(0xff, 0xff, 0xff), (0xff, 63, 0xff), (0xff, 63, 0xff), (0xff, 0xff, 63), (31, 0xff, 0xff), (63, 0xff, 0xff),
+   (0xff, 31, 0xff), (0xff, 31, 0xff)].zipIdx.foldl
+    (fun acc ((m, l, c), t) => acc ||| ((m ||| (l <<< 8) ||| (c <<< 16)) <<< (24 * t))) 0
+
+/-- One term, the six bytes at the top of `fSlot`: `fKo` and `fGo` the byte offsets of its word's block and low part,
+`fArg` its slot `side | tag << 6 | amount` with the canonical amount, `fLive` whether its op is not the zero map, and `fOkT`
+whether it is well formed: the word below `fNumWords`, and the four bytes after its low two (the word's upper two, the tag
+and the amount) either zero, the identity, or from `0x100` to below `0x800`, a tag from 1 to 7. -/
+def decodeCode : List EvmStmt :=
+  [ld fSlot,
+   dupN 1, pushNat 232, opShr, pushNat 0xff00, opAnd, dupN 2, pushNat 248, opShr, opOr,
+   dupN 1, ld fLb, opShr, pushNat 5, opShl, pushNat fKo, opMstore,
+   dupN 1, ld fBm, opAnd, pushNat 5, opShl, pushNat fGo, opMstore,
+   ld fNumWords, swapN 1, opLt,
+   -- [v, word below fNumWords]
+   swapN 1, pushNat 208, opShr, pushNat 0xffffffff, opAnd,
+   dupN 1, opIsZero, pushNat 0x700, pushNat 0x100, dupN 4, opSub, opLt, opOr,
+   dupN 3, opAnd, pushNat fOkT, opMstore,
+   -- [amount, tag, _] then [params, amount, tag, _]
+   dupN 1, pushNat 8, opShr, swapN 1, pushNat 0xff, opAnd,
+   pushNat opParams, dupN 3, pushNat 24, opMul, opShr,
+   dupN 1, pushNat 8, opShr, pushNat 0xff, opAnd, dupN 3, opGt, opIsZero, pushNat fLive, opMstore,
+   swapN 1, dupN 2, pushNat 0xff, opAnd, opAnd,
+   swapN 1, pushNat 16, opShr, pushNat 0xff, opAnd,
+   -- [cap, masked amount, tag, _]: the smaller of the two
+   dupN 1, dupN 3, opLt, swapN 2, dupN 2, opXor, swapN 1, swapN 2, opMul, opXor,
+   swapN 1, pushNat 6, opShl, opXor, ld fSrc, opXor, pushNat fArg, opMstore, popS]
+
+/-- Memory address of entry `t` of the block's list: 64 entries after the 64 sums of each numbered slot. -/
+def listAt (t : EvmStmt) : EvmStmt :=
+  eAdd (eAdd (ld fRT) (pushNat 2048)) (eAdd (eShl t (pushNat 5)) (eShl (eShr t (pushNat 6)) (pushNat 11)))
+
+/-- `STEP_WPRG_WEIGHTS`: `bucket[side, op] += sum_{terms (w, op) of row i, side} eq(r_i, i) eq(rho_w, w)`; every CSR offset
+and term is range-checked (`WprgView::offsets_valid`, `terms_valid`).
+
+A row is `i = (block, low)` and a word `w = (word block, low)`, and `eq(r_i, i) eq(rho_w, w)` is the joint table at the
+two low parts times the two high tables at the two blocks. Over the rows of a block a term adds its entry of the joint
+table to the sum of its slot and word block; at the block's end each sum is multiplied once, by the product of the high
+tables, which is made once for a word block. A slot gets its 64 sums at its first term, after those of the slots before
+it; a sum's upper 64 bits hold the number of the block that last wrote it, so nothing is cleared between blocks. A list
+entry is the sum's address, the slot from bit 32 and the word block from bit 48. -/
 def fWeights : EvmFn := {
   name := "_wprg_weights"
   body := seqList [
-    zeroWords rBK 1536, zeroWords fRT 1536, zeroWords fSeen 1536,
+    zeroWords rBK 1536, zeroWords fSeen 1536, zeroWords fHv 64,
     needF (isZ (csrAt (pushNat 0))) errVk,
     sw fPrev (pushNat 0),
     sw rS (pushNat 0),                 -- linear form index 3 i + side
+    sw fNId (pushNat 0), sw fStamp (pushNat 0),
     sw rI (pushNat 0),
     whileDo (eLt (ld rI) (ld rRows)) (seqList [
-      sw fEi (eMload (eAdd (ld rEqRI) (eShl (ld rI) (pushNat 5)))),
+      inc fStamp,
       sw fNT (pushNat 0),
-      sw fT2 (pushNat 0),              -- side
-      whileDo (eLt (ld fT2) (pushNat 3)) (seqList [
-        sw fLo (ld fPrev),
-        sw fHi (csrAt (eAdd (ld rS) (pushNat 1))),
-        needF (eLe (ld fLo) (ld fHi)) errVk,
-        needF (eLe (ld fHi) (ld rTerms)) errVk,
-        sw rTi (eAdd (ld rTermsB) (eMul (ld fLo) (pushNat 6))),
-        sw fDst (eAdd (ld rTermsB) (eMul (ld fHi) (pushNat 6))),
-        sw fSrc (eMul (ld fT2) (pushNat 512)),
-        whileDo (eLt (ld rTi) (ld fDst)) (seqList [
-          sw fSlot (cd (ld rTi)),
-          -- the word index is below `2^14`, so its two upper bytes are zero
-          needF (isZ (eAnd (eShr (ld fSlot) (pushNat 224)) (pushNat 0xffff))) errVk,
-          sw fW (eOr (eShr (ld fSlot) (pushNat 248)) (eAnd (eShr (ld fSlot) (pushNat 232)) (pushNat 0xff00))),
-          needF (eLt (ld fW) (ld fNumWords)) errVk,
-          -- `tag << 8 | arg`; `fOk = 0` when the op maps every word to zero
-          sw fArg (eAnd (eShr (ld fSlot) (pushNat 208)) (pushNat 0xffff)),
-          sw fTag (eShr (ld fArg) (pushNat 8)),
-          sw fArg (eAnd (ld fArg) (pushNat 0xff)),
-          needF (eLe (ld fTag) (pushNat 7)) errVk,
-          sw fOk (pushNat 1),
-          -- canonical amount (`bucket_amount`): nothing to do for tags 1, 2, 3 and 5 with an amount below 64
-          unlessDo (eAnd (eLt (ld fArg) (pushNat 64)) (eAnd (eShr (pushNat 0b101110) (ld fTag)) (pushNat 1))) (seqList [
-            needF (eOr (ld fTag) (isZ (ld fArg))) errVk,
-            whenDo (eOr (eEq (ld fTag) (pushNat 1)) (eEq (ld fTag) (pushNat 2)))
-              (whenDo (eGt (ld fArg) (pushNat 63)) (sw fOk (pushNat 0))),
-            whenDo (eEq (ld fTag) (pushNat 3)) (whenDo (eGt (ld fArg) (pushNat 63)) (sw fArg (pushNat 63))),
-            whenDo (eEq (ld fTag) (pushNat 4)) (sw fArg (eAnd (ld fArg) (pushNat 31))),
-            whenDo (eEq (ld fTag) (pushNat 5)) (sw fArg (eAnd (ld fArg) (pushNat 63))),
-            whenDo (eGt (ld fTag) (pushNat 5)) (whenDo (eGt (ld fArg) (pushNat 31)) (sw fOk (pushNat 0)))]),
-          whenDo (ld fOk) (seqList [
-            sw fSlot (xorList [ld fSrc, eShl (ld fTag) (pushNat 6), ld fArg]),
-            sw fT0 (eAdd (ld fRT) (eShl (ld fSlot) (pushNat 5))),
-            mstore (ld fT0) (eXor (eMload (ld fT0)) (eMload (eAdd (ld rEqRW) (eShl (ld fW) (pushNat 5))))),
-            sw fT1 (eAdd (ld fSeen) (eShl (ld fSlot) (pushNat 5))),
-            whenDo (eNe (eMload (ld fT1)) (eAdd (ld rI) (pushNat 1))) (seqList [
-              mstore (ld fT1) (eAdd (ld rI) (pushNat 1)),
-              mstore (eAdd (ld fTouched) (eShl (ld fNT) (pushNat 5))) (ld fSlot),
-              inc fNT])]),
-          sw rTi (eAdd (ld rTi) (pushNat 6))]),
-        sw fPrev (ld fHi),
-        inc rS, inc fT2]),
-      -- bucket[slot] += eq(r_i, i) * row[slot]
+      sw fRowEnd (eAdd (ld rI) (eShl (pushNat 1) (ld fLa))),
+      whenDo (eGt (ld fRowEnd) (ld rRows)) (sw fRowEnd (ld rRows)),
+      whileDo (eLt (ld rI) (ld fRowEnd)) (seqList [
+        sw fGRow (eAdd (ld fG)
+          (eShl (eAnd (ld rI) (eSub (eShl (pushNat 1) (ld fLa)) (pushNat 1))) (eAdd (ld fLb) (pushNat 5)))),
+        sw fT2 (pushNat 0),              -- side
+        whileDo (eLt (ld fT2) (pushNat 3)) (seqList [
+          sw fLo (ld fPrev),
+          sw fHi (csrAt (eAdd (ld rS) (pushNat 1))),
+          needF (eLe (ld fLo) (ld fHi)) errVk,
+          needF (eLe (ld fHi) (ld rTerms)) errVk,
+          sw rTi (eAdd (ld rTermsB) (eMul (ld fLo) (pushNat 6))),
+          sw fDst (eAdd (ld rTermsB) (eMul (ld fHi) (pushNat 6))),
+          sw fSrc (eMul (ld fT2) (pushNat 512)),
+          whileDo (eLt (ld rTi) (ld fDst)) (seqList [
+            sw fSlot (cd (ld rTi)),
+            seqList decodeCode,
+            needF (ld fOkT) errVk,
+            whenDo (ld fLive) (seqList [
+              -- the slot's sums, placed and cleared at its first term
+              sw fT0 (eAdd (ld fSeen) (eShl (ld fArg) (pushNat 5))),
+              sw fKey (eMload (ld fT0)),
+              whenDo (isZ (ld fKey)) (seqList [
+                sw fKey (eAdd (ld fRT) (eShl (ld fNId) (pushNat 12))),
+                inc fNId, mstore (ld fT0) (ld fKey), zeroWords fKey 64]),
+              -- the sum of the slot and the word's block, listed at its first term of the block
+              sw fKey (eAdd (ld fKey) (ld fKo)),
+              sw fWd (eMload (ld fKey)),
+              whenDo (eNe (eShr (ld fWd) (pushNat 192)) (ld fStamp)) (seqList [
+                sw fWd (eShl (ld fStamp) (pushNat 192)),
+                mstore (listAt (ld fNT)) (xorList [ld fKey, eShl (ld fArg) (pushNat 32), eShl (ld fKo) (pushNat 43)]),
+                inc fNT]),
+              mstore (ld fKey) (eXor (ld fWd) (eMload (eAdd (ld fGRow) (ld fGo))))]),
+            sw rTi (eAdd (ld rTi) (pushNat 6))]),
+          sw fPrev (ld fHi),
+          inc rS, inc fT2]),
+        inc rI]),
+      -- bucket[slot] += eq(r_i, block) eq(rho_w, word block) * sum
+      sw fEi (eMload (eAdd (ld rEqRI) (eShl (eSub (ld fStamp) (pushNat 1)) (pushNat 5)))),
       sw rTi (pushNat 0),
       whileDo (eLt (ld rTi) (ld fNT)) (seqList [
-        sw fSlot (eMload (eAdd (ld fTouched) (eShl (ld rTi) (pushNat 5)))),
-        sw fT0 (eAdd (ld fRT) (eShl (ld fSlot) (pushNat 5))),
-        emul fT1 (ld fEi) (eMload (ld fT0)),
-        mstore (ld fT0) (pushNat 0),
-        sw fT0 (eAdd (ld rBK) (eShl (ld fSlot) (pushNat 5))),
-        mstore (ld fT0) (eXor (eMload (ld fT0)) (ld fT1)),
-        inc rTi]),
-      inc rI]),
+        sw fSlot (eMload (listAt (ld rTi))),
+        sw fT1 (eShl (eShr (ld fSlot) (pushNat 48)) (pushNat 5)),
+        sw fWd (eMload (eAdd (ld fHv) (ld fT1))),
+        whenDo (eNe (eShr (ld fWd) (pushNat 192)) (ld fStamp)) (seqList [
+          emul fWd (ld fEi) (eMload (eAdd (ld rEqRW) (ld fT1))),
+          sw fWd (eOr (ld fWd) (eShl (ld fStamp) (pushNat 192))),
+          mstore (eAdd (ld fHv) (ld fT1)) (ld fWd)]),
+        emul fT0 (eAnd (eMload (eAnd (ld fSlot) (pushNat 0xffffffff))) (pushNat m192)) (eAnd (ld fWd) (pushNat m192)),
+        sw fT1 (eAdd (ld rBK) (eShl (eAnd (eShr (ld fSlot) (pushNat 32)) (pushNat 0xffff)) (pushNat 5))),
+        mstore (ld fT1) (eXor (eMload (ld fT1)) (ld fT0)),
+        inc rTi])]),
     needF (eEq (ld fPrev) (ld rTerms)) errVk]
 }
 
@@ -702,7 +785,10 @@ def fInnerFinal : EvmFn := {
     whileDo (ld rI) (seqList [
       sw rI (eSub (ld rI) (pushNat 1)),
       emul rA3 (ld rA3) (ld fEtaPub),
-      sw rA3 (eXor (ld rA3) (eMload (eAdd (ld rEqRW) (eShl (pLe 2 (eAdd (pushNat 46) (eMul (pushNat 10) (ld rI)))) (pushNat 5))))),
+      sw fW (pLe 2 (eAdd (pushNat 46) (eMul (pushNat 10) (ld rI)))),
+      emul fT0 (eMload (eAdd (ld rEqRW) (eShl (eShr (ld fW) (ld fLb)) (pushNat 5))))
+        (eMload (eAdd (ld fFlo) (eShl (eAnd (ld fW) (eSub (eShl (pushNat 1) (ld fLb)) (pushNat 1))) (pushNat 5)))),
+      sw rA3 (eXor (ld rA3) (ld fT0)),
       whenDo (ld fRep) (emul fEtaN (ld fEtaN) (ld fEtaPub))]),
     -- and over the copies: prod_j ((1 + rho_w[w + j]) + rho_w[w + j] eta_pub^(n 2^j))
     whileDo (eLt (ld rI) (ld fRep)) (seqList [

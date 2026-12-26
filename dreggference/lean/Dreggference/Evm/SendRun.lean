@@ -24,8 +24,8 @@ structure Sent where
   tx : Nat
   logs : List Log
 
-/-- One transaction's top-level call, from a fresh access list. A failed call leaves the state. -/
-def send (w : Jaune.State) (time src dst value : Nat) (data : List UInt8) : Sent :=
+/-- One transaction's top-level call, from a fresh access list. A failed call leaves the state. `limit` is the transaction's gas: a chain takes `2 ^ 24` at most (EIP-7825). -/
+def send (w : Jaune.State) (time src dst value : Nat) (data : List UInt8) (limit : Nat := 2 ^ 24) : Sent :=
   let code := (w.get (adr dst)).code
   let w1 := ((w.subtractBalance (adr src) (Nat.toU256 value)).getD w).addBalance (adr dst) (Nat.toU256 value)
   let ctx0 := GasRun.callCtx (adr dst) code ⟨data.toArray⟩
@@ -35,7 +35,7 @@ def send (w : Jaune.State) (time src dst value : Nat) (data : List UInt8) : Sent
     tx := { ctx0.tx with origin := adr src, originalState := w } }
   let nz := (data.filter (· ≠ 0)).length
   let z := data.length - nz
-  let gas := 2 ^ 24 - 21000 - (4 * z + 16 * nz)
+  let gas := limit - 21000 - (4 * z + 16 * nz)
   let (out, _) := GasRun.runFrame false 0 ⟨0, ctx, GasRun.frameState w1 (adr dst) gas⟩ #[]
   let total (used : Nat) := 21000 + max (4 * z + 16 * nz + used) (10 * (z + 4 * nz))
   match out with

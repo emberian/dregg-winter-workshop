@@ -7,13 +7,12 @@ import Dsig.Verifier.WordRowsSpec
 # What the kernels of the constraint evaluation compute
 
 Specifications over the memory of words (`KeccakSlabRun`) of the subroutines that the row weights use, and their proofs:
-`mul_spec` (the product of `GF(2^192)`), `eqEval_spec` (`∏ (1 + a_k + b_k)`), `eqFill_spec` (the table `c · eq(z, ·)`),
-`nibbles_spec` and `mle_spec` (the sum of a table's entries over the bits of a word).
+`mul_wp` (the product of `GF(2^192)`), `eqEval_wp` (`∏ (1 + a_k + b_k)`) and `eqFill_wp` (the table `c · eq(z, ·)`).
 -/
 
 namespace Dreggference.Evm.KeccakSlab.Run
 open Jaune Dreggference.Evm Dreggference.Evm.EvmDsl Dreggference.Evm.KeccakSlab Dreggference.Evm.Straight Dreggference.Evm.P3OrdinaryRun
-open Dreggference.Evm.KeccakSlab.Mul (rep rep_lt rep_add rep_one rep_zero mulWord mulWord_rep slotWord)
+open Dreggference.Evm.KeccakSlab.Mul (rep rep_lt rep_add rep_one rep_zero mulWord mulWord_lt mulWord_rep slotWord turn redLanes low01 low2 join)
 open Dreggference.Evm.P3GateField (F)
 open Dreggference.Evm.P3WideTimes (word word_length)
 open Dsig.Piop Dsig.Piop.Twist CommRingOps LawfulCommRing
@@ -75,33 +74,62 @@ end
 section
 variable {fns : Array EvmFn} {ctx : Jaune.CallContext} {w : Jaune.World} {C : Prop}
 
-set_option maxRecDepth 100000 in
-theorem slot_run5 (cd : Bytes) (F : Nat → UInt8) : prun cd (slotProductCode (32 * 133)) (F, []) =
-    some (ViewCall.upd F (32 * 133) (word (slotWord (val F (32 * 131)) (val F (32 * 132)))), []) := by rfl
-set_option maxRecDepth 100000 in
-theorem slot_run6 (cd : Bytes) (F : Nat → UInt8) : prun cd (slotProductCode (32 * 134)) (F, []) =
-    some (ViewCall.upd F (32 * 134) (word (slotWord (val F (32 * 131)) (val F (32 * 132)))), []) := by rfl
-set_option maxRecDepth 100000 in
-theorem slot_run7 (cd : Bytes) (F : Nat → UInt8) : prun cd (slotProductCode (32 * 135)) (F, []) =
-    some (ViewCall.upd F (32 * 135) (word (slotWord (val F (32 * 131)) (val F (32 * 132)))), []) := by rfl
+/-- Straight-line code runs a list in parts. -/
+theorem prun_cat {cd : Bytes} {r : List EvmStmt} {τ : PS} : ∀ (l : List EvmStmt) {σ : PS}, prun cd (seqList l) σ = some τ → prun cd (seqList (l ++ r)) σ = prun cd (seqList r) τ
+  | [], _, h => by cases h; rfl
+  | [s], σ, h => by
+    have h : prun cd s σ = some τ := h
+    cases r with
+    | nil => exact h
+    | cons x r => show (prun cd s σ).bind _ = _; rw [h]; rfl
+  | s :: t :: l, σ, h => by
+    have h : (prun cd s σ).bind (prun cd (seqList (t :: l))) = some τ := h
+    show (prun cd s σ).bind (prun cd (seqList ((t :: l) ++ r))) = _
+    cases e : prun cd s σ with
+    | none => rw [e] at h; cases h
+    | some σ' => rw [e] at h; exact prun_cat (t :: l) h
 
-theorem slot_raw {cd : Bytes} {dst : Nat} (h : ∀ F, prun cd (slotProductCode (32 * dst)) (F, []) =
-      some (ViewCall.upd F (32 * dst) (word (slotWord (val F (32 * 131)) (val F (32 * 132)))), [])) :
-    ∀ F : Nat → UInt8, ∃ G, prun cd (slotProductCode (32 * dst)) (F, []) = some (G, []) ∧ view G = put (view F) dst (slotWord (view F (R 3)) (view F (R 4))) :=
-  fun F => ⟨_, h F, view_put _ _ (Mul.slotWord_lt _ _)⟩
+section
+variable (cd : Bytes) (F : Nat → UInt8) (st : List Nat)
 
-theorem mul_wp (data : Bytes) (Γ : Nat → Option Spec) (rank : Nat) (μ : Mem) : (mulS slotWord).wp data Γ rank (mulSpec.post μ) μ := by
-  have r5 := slot_raw (slot_run5 data)
-  have r6 := slot_raw (slot_run6 data)
-  have r7 := slot_raw (slot_run7 data)
-  simp only [mulS, foldS, slotS, pairX1, pairX2, pairX3]
-  unwp
-  simp only [R, Nat.reduceAdd] at r5 r6 r7 ⊢
-  simp only [r5, r6, r7, Nat.reduceLT, Nat.reducePow, implies_true, true_and, and_true]
-  refine ⟨?_, fun i hi => ?_⟩
-  · rfl
-  · have n : ∀ k, (130 ≤ k ∧ k ≤ 137) → i ≠ k := fun k hk e => hi (e ▸ hk)
-    simp only [put, n 130 (by decide), n 131 (by decide), n 132 (by decide), n 133 (by decide), n 134 (by decide), n 135 (by decide), n 136 (by decide), n 137 (by decide), ite_false]
+set_option maxRecDepth 100000 in
+theorem set_run (x y : Nat) : prun cd (seqList setCode) (F, x :: y :: st) = some (F, slotWord x y :: st) := by rfl
+
+theorem turn_run3 (u v w : Nat) : prun cd (seqList (turnCode 3 64 128)) (F, u :: v :: w :: st) = some (F, turn w 64 128 :: u :: v :: w :: st) := by rfl
+theorem turn_run4 (u v w x : Nat) : prun cd (seqList (turnCode 4 128 64)) (F, u :: v :: w :: x :: st) = some (F, turn x 128 64 :: u :: v :: w :: x :: st) := by rfl
+
+set_option maxRecDepth 100000 in
+theorem red_run (t : Nat) : prun cd (seqList red2Code) (F, t :: st) = some (F, redLanes t :: st) := by rfl
+end
+
+set_option maxRecDepth 100000 in
+/-- **`fExtMul` writes the product of the words at `rEA` and `rEB` at `rER`.** -/
+theorem mul_run (cd : Bytes) (F : Nat → UInt8) : prun cd fExtMul.body (F, []) =
+    some (ViewCall.upd F (32 * 130) (word (mulWord (val F (32 * 128)) (val F (32 * 129)))), []) := by
+  unfold mulWord
+  generalize ha : val F (32 * 128) = a
+  generalize hb : val F (32 * 129) = b
+  simp only [fExtMul, mulCode, List.append_assoc]
+  refine (prun_cat _ (τ := (F, [a, b])) (by subst ha hb; rfl)).trans ?_
+  refine (prun_cat _ (τ := (F, [a, b, a, b])) rfl).trans ?_
+  refine (prun_cat _ (set_run ..)).trans ?_
+  refine (prun_cat _ (turn_run3 ..)).trans ?_
+  refine (prun_cat _ (turn_run3 ..)).trans ?_
+  refine (prun_cat _ (set_run ..)).trans ?_
+  refine (prun_cat _ (turn_run4 ..)).trans ?_
+  refine (prun_cat _ (turn_run4 ..)).trans ?_
+  refine (prun_cat _ (set_run ..)).trans ?_
+  generalize slotWord a b = sc
+  generalize slotWord (turn a 64 128) (turn b 64 128) = sa
+  generalize slotWord (turn a 128 64) (turn b 128 64) = sb
+  refine (prun_cat _ (τ := (F, [low2 sc sa sb, low01 sc sa sb, a, b])) rfl).trans ?_
+  refine (prun_cat _ (red_run ..)).trans ?_
+  refine (prun_cat _ (τ := (F, [low01 sc sa sb, redLanes (low2 sc sa sb), a, b])) rfl).trans ?_
+  refine (prun_cat _ (red_run ..)).trans ?_
+  exact (prun_cat _ (τ := (F, [join sc sa sb, a, b])) rfl).trans rfl
+
+theorem mul_wp (data : Bytes) (Γ : Nat → Option Spec) (rank : Nat) (μ : Mem) : mulS.wp data Γ rank (mulSpec.post μ) μ :=
+  ⟨fun F => ⟨_, mul_run data F, view_put _ _ (mulWord_lt _ _)⟩, put_same _ _ _, fun i hi => put_ne _ _ fun e => hi (by simp only [R] at e; omega)⟩
 end
 
 /-! ## Arrays and expressions over them -/
@@ -387,6 +415,6 @@ theorem eqFill_wp (hΓ : Γ 1 = some mulSpec) {μ : Mem} (h : eqFillSpec.pre μ)
     exact ext n' (Nat.le_refl _)
 end
 
-#assert_std_axioms mul_wp eqEval_wp eqFill_wp eqN_eqVec
+#assert_std_axioms mul_run mul_wp eqEval_wp eqFill_wp eqN_eqVec
 
 end Dreggference.Evm.KeccakSlab.Run
