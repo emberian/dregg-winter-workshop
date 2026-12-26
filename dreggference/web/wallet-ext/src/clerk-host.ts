@@ -104,9 +104,6 @@ export function serveClerk(start: StartClerk, warm?: Prove, passkeyUrl = "panzk_
         dcapiSessions.delete(req.id);
         if (!entry) throw new Error("This credential session expired.");
         try {
-          if (req.kind === "trade" && (!req.wanted.mdoc || req.wanted.sdJwt)) {
-            throw new Error("A private trade asks for an mdoc.");
-          }
           const expected = sessionChallenge(req.asked.profile, req.asked.request);
           if (expected.length !== entry.session.nonce.length || !expected.every((b, i) => b === entry.session.nonce[i])) {
             throw new Error("This credential session is for another request.");
@@ -117,8 +114,9 @@ export function serveClerk(start: StartClerk, warm?: Prove, passkeyUrl = "panzk_
             const signed = await job.signHolder(entry.session.nonce);
             const seed = crypto.getRandomValues(new Uint8Array(32));
             const tag = new TextEncoder().encode(req.kind === "trade" ? "SSQVCJ01" : "SSQVCJ02");
-            try { return await prove(concat([tag, Uint8Array.of(1), seed, job.body, signed])); }
-            finally { seed.fill(0); job.body.fill(0); signed.fill(0); }
+            const input = concat([tag, Uint8Array.of(1), seed, job.body, signed]);
+            try { return await prove(input); }
+            finally { if (input.byteLength) input.fill(0); seed.fill(0); job.body.fill(0); signed.fill(0); }
           } finally { wipePresented(presented); }
         } finally { wipeDcApiSession(entry.session); }
       }

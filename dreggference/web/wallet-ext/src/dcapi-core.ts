@@ -2,7 +2,7 @@
 // Pure Digital Credentials API cryptography, CBOR, HPKE decryption, and job encoding shared by
 // the dedicated wallet worker (`clerk-host.ts`) and the page (`dreggference/web/src/dcapi.ts`).
 // Holding `Session.reader.secret` and running `hpkeOpen` / `open` strictly inside the worker keeps
-// raw ISO 18013-5 mDL MSO + PII disclosures out of the main Window's V8 heap.
+// decrypted mdoc and SD-JWT disclosures out of the main Window's V8 heap.
 import { p256 } from "@noble/curves/nist.js";
 import { expand, extract } from "@noble/hashes/hkdf.js";
 import { sha256 } from "@noble/hashes/sha2.js";
@@ -151,6 +151,13 @@ export const deviceSigned = (transcript: Uint8Array, docType: string): Uint8Arra
   return cbor(["Signature1", Uint8Array.of(0xa1, 0x01, 0x26), new Uint8Array(0), cbor(new Tagged(24, authentication))]);
 };
 
+// RFC 7638 canonical member order. ISO supplies the HPKE recipient key in
+// encryptionInfo. OpenID4VP uses the same ephemeral public point as a JWK.
+const readerJwk = (s: PublicSession) => ({
+  crv: "P-256", kty: "EC", x: base64url(s.reader.x), y: base64url(s.reader.y),
+});
+const thumbprint = (s: PublicSession) => sha256(text(JSON.stringify(readerJwk(s))));
+
 /** The requests for `navigator.credentials.get`, one by each protocol that can ask for it. */
 export function requests(s: PublicSession, w: Wanted, protocols: readonly Protocol[]): Requests {
   need(w.mdoc || w.sdJwt, "Nothing is asked for.");
@@ -163,15 +170,17 @@ export function requests(s: PublicSession, w: Wanted, protocols: readonly Protoc
   if (protocols.includes("openid4vp-v1-unsigned")) {
     const credentials: Record<string, unknown>[] = [], es256 = { "sd-jwt_alg_values": ["ES256"], "kb-jwt_alg_values": ["ES256"] };
     if (w.mdoc) credentials.push({ id: "mdoc", format: "mso_mdoc", meta: { doctype_value: w.mdoc.docType }, claims: w.mdoc.elements.map(e => ({ path: [w.mdoc!.namespace, e] })) });
-    if (w.sdJwt) credentials.push({ id: "sdjwt", format: "dc+sd-jwt", meta: { vct_values: [w.sdJwt.vct] }, claims: w.sdJwt.claims.map(c => ({ path: [c] })) });
+    if (w.sdJwt) credentials.push({ id: "sdjwt", format: "dc+sd-jwt", require_cryptographic_holder_binding: true, meta: { vct_values: [w.sdJwt.vct] }, claims: w.sdJwt.claims.map(c => ({ path: [c] })) });
     out.push({
       protocol: "openid4vp-v1-unsigned",
       data: {
         response_type: "vp_token",
-        response_mode: "dc_api",
+        response_mode: "dc_api.jwt",
         nonce: base64url(s.nonce),
         dcql_query: { credentials, ...(credentials.length > 1 ? { credential_sets: [{ options: credentials.map(c => [c.id]) }] } : {}) },
-        client_metadata: { vp_formats_supported: { mso_mdoc: { issuerauth_alg_values: [-7], deviceauth_alg_values: [-7] }, "dc+sd-jwt": es256 } },
+        client_metadata: {
+          jwks: { keys: [{ ...readerJwk(s), kid: base64url(thumbprint(s)), use: "enc", alg: "ECDH-ES" }] },
+          vp_formats_supported: { mso_mdoc: { issuerauth_alg_values: [-7], deviceauth_alg_values: [-7] }, "dc+sd-jwt": es256 } },
       },
     });
   }
@@ -258,15 +267,17 @@ const json = (part: string): Record<string, unknown> => {
 };
 
 /** Read an SD-JWT with its key binding, and check that the binding is this session's.
- *  **It names its credential**: the binding has a digest of the credential in it, which a venue sees. So it is for a door that knows its visitors again, and never for a trade. */
-export function openSdJwt(presentation: string, s: PublicSession): Presented {
+ *  In a trade the prover consumes the signed JWT locally and proves the binding with its sd_hash hidden. */
+export function openSdJwt(presentation: string, s: PublicSession, vct?: string): Presented {
   const parts = presentation.split("~"), binding = parts.pop()!, [jwt, ...given] = parts, issued = (jwt ?? "").split("."), bound = binding.split(".");
   need(issued.length === 3 && bound.length === 3, "The wallet gave no SD-JWT with a key binding.");
   const header = json(bound[0]!), told = json(bound[1]!), doc = unbase64url(issued[1]!), claims = json(issued[1]!), jwk = (claims.cnf as { jwk?: Record<string, string> } | undefined)?.jwk;
   need(header.alg === "ES256" && header.typ === "kb+jwt" && json(issued[0]!).alg === "ES256", "The credential is signed by another algorithm than ES256.");
+  need((vct === undefined || claims.vct === vct) && (claims._sd_alg === undefined || claims._sd_alg === "sha-256"), "Another credential type or disclosure algorithm.");
+  need(Number.isSafeInteger(told.iat), "The device gave no issue time.");
   need(told.nonce === base64url(s.nonce) && (told.aud === "origin:" + s.origin || told.aud === `origin:${s.origin}/`), "The device signed for another page or another question.");
   need(told.sd_hash === base64url(sha256(text(presentation.slice(0, presentation.length - binding.length)))), "The device signed for other claims.");
-  need(jwk?.crv === "P-256" && jwk.x && jwk.y, "The credential's key is of another kind than P-256.");
+  need(jwk?.kty === "EC" && jwk.crv === "P-256" && jwk.x && jwk.y, "The credential's key is of another kind than P-256.");
   const signed = `${bound[0]}.${bound[1]}`, deviceSignature = unbase64url(bound[2]!), issuerSignature = unbase64url(issued[2]!);
   need(deviceSignature.length === 64 && issuerSignature.length === 64, "A signature has another length than ES256's.");
   need(signedBy(unbase64url(jwk.x), unbase64url(jwk.y), deviceSignature, text(signed)), "The device's signature does not verify.");
@@ -306,9 +317,42 @@ export async function hpkeOpen(secret: Uint8Array, enc: Uint8Array, info: Uint8A
   }
 }
 
+// OpenID4VP §8.3, RFC 7518 §4.6.2. Direct ECDH-ES with the default
+// A128GCM. Only the worker has the ephemeral reader scalar.
+async function openJwe(response: string, s: Session): Promise<Uint8Array<ArrayBuffer>> {
+  const bad = "The wallet did not encrypt its OpenID response to this reader.";
+  const parts = response.split("."), [head, encryptedKey, iv, ciphertext, tag] = parts;
+  need(parts.length === 5 && head && encryptedKey === "" && iv && ciphertext && tag, bad);
+  const h = json(head), epk = h.epk as JsonWebKey | undefined;
+  need(h.alg === "ECDH-ES" && h.enc === "A128GCM" && h.kid === base64url(thumbprint(s))
+    && h.crit === undefined && h.zip === undefined && epk?.kty === "EC" && epk.crv === "P-256"
+    && typeof epk.x === "string" && typeof epk.y === "string" && epk.d === undefined, bad);
+  const x = unbase64url(epk.x), y = unbase64url(epk.y), nonce = unbase64url(iv), mac = unbase64url(tag);
+  need(x.length === 32 && y.length === 32 && nonce.length === 12 && mac.length === 16, bad);
+  const be = (n: number) => { const b = new Uint8Array(4); new DataView(b.buffer).setUint32(0, n); return b; };
+  const party = (v: unknown) => {
+    need(v === undefined || typeof v === "string", bad);
+    const b = unbase64url(v ?? "");
+    return concat([be(b.length), b]);
+  };
+  const other = concat([be(7), text("A128GCM"), party(h.apu), party(h.apv), be(128)]);
+  const shared = p256.getSharedSecret(s.reader.secret, concat([u8(4), x, y]), true);
+  const input = concat([be(1), shared.subarray(1), other]), keyBytes = new Uint8Array(32);
+  try {
+    sha256.create().update(input).digestInto(keyBytes);
+    const key = await crypto.subtle.importKey("raw", keyBytes.subarray(0, 16), "AES-GCM", false, ["decrypt"]);
+    return new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv: nonce, additionalData: text(head) },
+      key, concat([unbase64url(ciphertext), mac])));
+  } catch {
+    throw new Error(bad);
+  } finally {
+    shared.fill(0); input.fill(0); keyBytes.fill(0);
+  }
+}
+
 /** Open what `ask` gave, whichever protocol the wallet took. Immediately zeroizes the decrypted `DeviceResponse` buffer after extraction. */
 export async function open(a: Answer, s: Session, w: Wanted): Promise<Presented> {
-  const data = a.data as { response?: unknown; vp_token?: Record<string, unknown>; error?: unknown } | null;
+  const data = (typeof a.data === "string" ? JSON.parse(a.data) : a.data) as { response?: unknown; vp_token?: unknown; error?: unknown } | null;
   need(data && typeof data === "object", "The wallet's answer has another layout than the standard's.");
   if (a.protocol === "org-iso-mdoc") {
     need(typeof data.response === "string" && w.mdoc, "The wallet's answer has another layout than the standard's.");
@@ -319,16 +363,27 @@ export async function open(a: Answer, s: Session, w: Wanted): Promise<Presented>
     finally { plain.fill(0); }
   }
   need(a.protocol === "openid4vp-v1-unsigned", "The wallet answered by another protocol than it was asked by.");
-  need(data.error === undefined, `The wallet refused: ${String(data.error)}.`);
+  need(data.error === undefined, "The wallet refused the OpenID request.");
+  need(typeof data.response === "string" && data.vp_token === undefined, "An encrypted OpenID response is required.");
+  const plain = await openJwe(data.response, s);
+  try {
+    return openVp(JSON.parse(said(plain)), s, w);
+  } catch {
+    // Parser diagnostics can quote the decrypted text. Never return those to Window.
+    throw new Error("The credential or its device binding did not match this request.");
+  } finally { plain.fill(0); }
+}
+
+function openVp(data: { vp_token?: Record<string, unknown> }, s: Session, w: Wanted): Presented {
   const given = Object.entries(data.vp_token ?? {}), [id, list] = given[0] ?? [];
   need(given.length === 1 && Array.isArray(list) && list.length === 1 && typeof list[0] === "string", "The wallet gave more than one credential, or none.");
   if (id === "mdoc" && w.mdoc) {
     const raw = unbase64url(list[0]);
-    try { return openMdoc(raw, s, { by: "openid4vp", thumbprint: null }, w.mdoc.docType); }
+    try { return openMdoc(raw, s, { by: "openid4vp", thumbprint: thumbprint(s) }, w.mdoc.docType); }
     finally { raw.fill(0); }
   }
   need(id === "sdjwt" && w.sdJwt, "The wallet gave another credential than was asked for.");
-  return openSdJwt(list[0], s);
+  return openSdJwt(list[0], s, w.sdJwt.vct);
 }
 
 // --- To the prover ---
@@ -349,7 +404,8 @@ export function scopedJob(p: Presented, a: Asked): Job {
 
 /** For a private trade, in the scope of zeros (`presentTrade`). */
 export function tradeJob(p: Presented, a: Asked): Job {
-  need(p.format === "mdl", "The key binding of an SD-JWT names its credential, so no private trade takes one.");
+  need(p.holder[0] === (p.format === "sd-jwt" ? 4 : 3), "The credential requires device binding.");
+  if (p.format === "sd-jwt") need(p.disclosures.size === new Set(a.claims).size, "A trade opens only the requested claims.");
   return scopedJob(p, a);
 }
 

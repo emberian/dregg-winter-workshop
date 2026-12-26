@@ -2,6 +2,7 @@
 // What `src/dcapi.ts` promises, checked: `node scripts/dcapi-check.mjs` (Node 23.6 or later reads the TypeScript as it is).
 // `node scripts/dcapi-check.mjs --write` writes the bytes that the Rust test `dc_api_vectors` is held to.
 import { readFileSync, writeFileSync } from "node:fs";
+import { createCipheriv, createECDH } from "node:crypto";
 import assert from "node:assert/strict";
 import { p256 } from "@noble/curves/nist.js";
 import { expand, extract } from "@noble/hashes/hkdf.js";
@@ -44,15 +45,39 @@ const answer = (h, { over = s, status = 0, auth, more = new Map(), type = MDL } 
 const wanted = { mdoc: { docType: MDL, namespace: NS, elements: ["birth_date", "family_name"] } }, vp = { by: "openid4vp", thumbprint: null }, iso = { by: "iso" };
 const given = b => ({ protocol: "openid4vp-v1-unsigned", data: { vp_token: { mdoc: [d.base64url(b)] } } });
 
-const got = await d.open(given(answer(vp)), s, wanted);
+// A wallet encrypts its OpenID response using the advertised JWK alone.
+// Use Node's ECDH and GCM here, independently of the reader's implementation.
+async function encrypted(to, tokens) {
+  const req = d.requests(d.publicSession(to), wanted, ["openid4vp-v1-unsigned"])[0].data;
+  assert.equal(req.response_mode, "dc_api.jwt");
+  const [{ x, y, kid, alg, ...rest }] = req.client_metadata.jwks.keys;
+  assert.equal(alg, "ECDH-ES");
+  assert.deepEqual(rest, { crv: "P-256", kty: "EC", use: "enc" });
+  const fp = sha256(text(JSON.stringify({ crv: "P-256", kty: "EC", x, y })));
+  assert.equal(kid, d.base64url(fp));
+  const e = createECDH("prime256v1"), pub = e.generateKeys();
+  const z = e.computeSecret(concat([Uint8Array.of(4), d.unbase64url(x), d.unbase64url(y)]));
+  const epk = { kty: "EC", crv: "P-256", x: d.base64url(pub.slice(1, 33)), y: d.base64url(pub.slice(33)) };
+  const head = d.base64url(text(JSON.stringify({ epk, kid, alg, enc: "A128GCM", apu: "AQI" })));
+  const key = sha256(concat([unhex("00000001"), z, unhex("00000007"), text("A128GCM"), unhex("0000000201020000000000000080")])).slice(0, 16);
+  const iv = of(12, 42), cipher = createCipheriv("aes-128-gcm", key, iv);
+  cipher.setAAD(text(head));
+  const data = concat([cipher.update(text(JSON.stringify({ vp_token: tokens(fp) }))), cipher.final()]);
+  const response = [head, "", d.base64url(iv), d.base64url(data), d.base64url(cipher.getAuthTag())].join(".");
+  return { protocol: "openid4vp-v1-unsigned", data: { response } };
+}
+
+const got = await d.open(await encrypted(s, fp => ({ mdoc: [d.base64url(answer({ by: "openid4vp", thumbprint: fp }))] })), s, wanted);
+await assert.rejects(d.open(given(answer(vp)), s, wanted), /encrypted/);
+await assert.rejects(d.open(await encrypted(s, () => ({ mdoc: [d.base64url(answer(vp))] })), s, wanted), /binding/);
 assert.deepEqual([hex(got.doc), [...got.disclosures.keys()]], [hex(cbor(mso)), ["birth_date", "family_name"]]);
 assert.equal(hex(got.disclosures.get("family_name")), hex(cbor(item(1, "family_name", "Ng"))));
 for (const [why, bad] of Object.entries({
   "another page": answer(vp, { over: { ...s, origin: "https://other.example" } }), "another question": answer(vp, { over: { ...s, nonce: of(32, 8) } }), "another protocol": answer(iso),
   "a status": answer(vp, { status: 10 }), "a MAC": answer(vp, { auth: map({ deviceMac: [ES, new Map(), null, of(32, 1)] }) }), "elements of the device's": answer(vp, { more: map({ x: 1 }) }), "another kind": answer(vp, { type: "org.example" }),
   "more after it": concat([answer(vp), of(1, 0)]),
-})) await assert.rejects(d.open(given(bad), s, wanted), undefined, why);
-await assert.rejects(d.open({ protocol: "openid4vp-v1-unsigned", data: { error: "invalid_request" } }, s, wanted), /invalid_request/);
+})) assert.throws(() => d.openMdoc(bad, s, vp, MDL), undefined, why);
+await assert.rejects(d.open({ protocol: "openid4vp-v1-unsigned", data: { error: "invalid_request" } }, s, wanted), /refused/);
 
 // By ISO's protocol the answer is encrypted to the question's key.
 const seal = async (plain, to = s) => {
@@ -76,17 +101,31 @@ assert.equal("client_id" in asked[1].data, false);
 assert(d.inspect(d.unbase64url(asked[0].data.deviceRequest)).some(l => l.says === "birth_date: false"));
 
 // An SD-JWT, whose key binding is for this page, this question and these claims.
-const part = o => d.base64url(text(JSON.stringify(o))), disclosure = part(["salt", "birthdate", "1990-05-17"]), jwt = `${part({ alg: "ES256" })}.${part({ cnf: { jwk: { kty: "EC", crv: "P-256", x: d.base64url(pub.slice(1, 33)), y: d.base64url(pub.slice(33)) } } })}.${d.base64url(of(64, 1))}`;
+const part = o => d.base64url(text(JSON.stringify(o))), disclosure = part(["salt", "birthdate", "1990-05-17"]), jwt = `${part({ alg: "ES256" })}.${part({ vct: "urn:eudi:pid:1", cnf: { jwk: { kty: "EC", crv: "P-256", x: d.base64url(pub.slice(1, 33)), y: d.base64url(pub.slice(33)) } } })}.${d.base64url(of(64, 1))}`;
 const bound = (o = {}) => { const shown = `${jwt}~${disclosure}~`, m = `${part({ alg: "ES256", typ: "kb+jwt" })}.${part({ iat: 1, aud: "origin:" + PAGE, nonce: d.base64url(s.nonce), sd_hash: d.base64url(sha256(text(shown))), ...o })}`; return `${shown}${m}.${d.base64url(sign(device, text(m)))}`; };
 const claims = d.openSdJwt(bound(), s);
 assert.deepEqual([...claims.disclosures.keys()], ["birthdate"]);
 for (const o of [{ aud: PAGE }, { aud: "origin:https://other.example" }, { nonce: "x" }, { sd_hash: "x" }]) assert.throws(() => d.openSdJwt(bound(o), s), undefined, JSON.stringify(o));
 
-// The prover's job: the device signed before, and its signature is what answers the challenge. No SD-JWT goes into a private trade.
+// The prover's job: the device signed before, and its signature is what answers the challenge. Only the worker gives an SD-JWT to the prover.
 const venue = { profile: of(5, 1), request: of(6, 2), tier: 1, claims: ["birth_date", "family_name"] }, job = d.tradeJob(got, venue);
 assert.equal(hex(await job.signHolder(of(32, 0))), hex(concat([got.holder, got.deviceSignature])));
 assert.equal(hex(job.body.subarray(0, 12)), hex(concat([venue.profile, venue.request, Uint8Array.of(1)])));
-assert.throws(() => d.tradeJob(claims, venue), /names its credential/);
+const sdVenue = { ...venue, claims: ["birthdate", "birthdate"] };
+const sdWant = { sdJwt: { vct: "urn:eudi:pid:1", claims: ["birthdate"] } };
+assert.equal(asked[1].data.dcql_query.credentials[1].require_cryptographic_holder_binding, true);
+const compact = await encrypted(s, () => ({ sdjwt: [bound()] }));
+const sd = await d.open(compact, s, sdWant);
+assert.equal(hex((await d.tradeJob(sd, sdVenue).signHolder(s.nonce))), hex(concat([claims.holder, claims.deviceSignature])));
+assert.throws(() => d.tradeJob({ ...sd, holder: got.holder }, sdVenue), /binding/);
+await assert.rejects(d.open(compact, d.session(s.nonce, PAGE), sdWant), /reader/);
+await assert.rejects(d.open(compact, s, { sdJwt: { ...sdWant.sdJwt, vct: "other" } }), /binding/);
+await assert.rejects(d.open(await encrypted(s, () => ({ sdjwt: [bound({ nonce: "wrong" })] })), s, sdWant), /binding/);
+const altered = compact.data.response.split(".");
+altered[3] = (altered[3][0] === "a" ? "b" : "a") + altered[3].slice(1);
+await assert.rejects(d.open({ ...compact, data: { response: altered.join(".") } }, s, sdWant), /reader/);
+d.wipePresented(sd);
+assert(sd.doc.every(b => !b) && sd.holder.every(b => !b) && !sd.disclosures.size);
 assert.equal((await d.scopedJob(claims, { ...venue, claims: ["birthdate", "birthdate"] }).signHolder(of(32, 0)))[0], 4);
 assert.throws(() => d.tradeJob(got, { ...venue, claims: ["birth_date", "portrait"] }), /portrait/);
 
@@ -165,6 +204,20 @@ assert.equal(copy.disclosures.size, 0);
     const out = await d.present("trade", venueReal, wanted, fakeProvers);
     assert.equal(hex(out), "5351414432");
     assert(provedJob && provedJob.signed[0] === 3);
+    assert.equal(workerSessions.size, 0);
+    globalThis.DigitalCredential = { userAgentAllowsProtocol: p => p === "openid4vp-v1-unsigned" };
+    navigator.credentials.get = async ({ digital: { requests: [req] } }) => {
+      assert.equal(req.protocol, "openid4vp-v1-unsigned");
+      const ws = workerSessions.get("s1");
+      assert.equal(req.data.nonce, d.base64url(ws.nonce));
+      const sealed = await encrypted(ws, () => ({ sdjwt: [bound({ nonce: req.data.nonce })] }));
+      return { ...sealed, data: JSON.stringify(sealed.data) };
+    };
+    assert.equal(hex(await d.present("trade", sdVenue, sdWant, fakeProvers)), "5351414432");
+    assert.equal(provedJob.signed[0], 4);
+    assert.equal(workerSessions.size, 0);
+    navigator.credentials.get = async () => null;
+    await assert.rejects(d.present("trade", sdVenue, sdWant, fakeProvers), /nothing/);
     assert.equal(workerSessions.size, 0);
   } finally {
     Object.assign(globalThis, saved);
