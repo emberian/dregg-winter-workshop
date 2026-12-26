@@ -2400,7 +2400,7 @@ def testing():
 
 
 RUNNING = set()              # directories of HEAVY_BINS in use
-BEGUN = []                   # when a slow gate began, and the GB it is known to need
+BEGUN = []                   # when a slow gate began, the GB it is known to need, and its directory in RUNNING until it has ended
 
 
 def queue(g, c, bid, seq, behind=None, view=None):
@@ -2674,7 +2674,7 @@ def slow_loop(who, heavy):
             # for that, and beside another gate the room of an emission too while one runs. What the gates begun in the last minutes will
             # take is not taken yet.
             beside, avail = len(RUNNING - AWAY_OWN.keys()), 999 if FORGE else available_gb()
-            spare = 12 + (EMIT_GB if beside and EMITTING.is_set() else 0) + (EMIT_GB if BUILDING.is_set() else 0) + sum(gb for at, gb in BEGUN if time.time() - at < 300)
+            spare = 12 + (EMIT_GB if beside and EMITTING.is_set() else 0) + (EMIT_GB if BUILDING.is_set() else 0) + sum(gb for at, gb, one in BEGUN if time.time() - at < 300 and one in RUNNING)
 
             def own(k):
                 return (max(S["gates"].get(k, {}).get("peak", 0), S["need"].get(k, 0)) or says(S["gates"].get(k, {}).get("line", ""), HEAVY_GUESS)) // 1024 + 1
@@ -2694,7 +2694,7 @@ def slow_loop(who, heavy):
                 if not j or j["own"] in RUNNING or not FORGE and len(RUNNING - AWAY_OWN.keys()) != beside:         # another worker took one meanwhile
                     continue
                 RUNNING.add(j["own"])
-                BEGUN[:] = BEGUN[-20:] + [(time.time(), own_gb)]
+                BEGUN[:] = BEGUN[-20:] + [(time.time(), own_gb, j["own"])]
                 if WANT["gid"] == gid and time.time() < WANT["until"]:
                     WANT["until"] = time.time()
                     (LOOP / "wants.json").unlink(missing_ok=True)
