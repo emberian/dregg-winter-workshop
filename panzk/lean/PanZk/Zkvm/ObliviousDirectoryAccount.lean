@@ -1570,17 +1570,61 @@ private theorem directoryStep_preserves_forceWindow {st st' : DirState} {act : D
   | sealBatch _ =>
     dsimp only [directoryStep] at hStep; split at hStep <;> cases hStep; rfl
 
+private theorem directoryStep_clock_mono {st st' : DirState} {act : DirectoryAction}
+    (h : directoryStep v st act = some st') : st.currentSlot.toNat ≤ st'.currentSlot.toNat := by
+  cases act with
+  | advanceClockWheel n | sealBatch n =>
+    dsimp only [directoryStep] at h
+    split at h
+    · rename_i ok
+      cases h
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at ok
+      simp only [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (show n < 2^64 by omega)]
+      omega
+    · cases h
+  | _ =>
+    dsimp only [directoryStep] at h
+    repeat' first | split at h | (cases h <;> exact Nat.le_refl _)
+
+private theorem clock_before_seal (acts : List DirectoryAction) {s t : DirState} {n : Nat}
+    (run : directorySteps v s (acts ++ [.sealBatch n]) = some t) :
+    s.currentSlot.toNat ≤ n := by
+  induction acts generalizing s with
+  | nil =>
+    simp only [List.nil_append, directorySteps] at run
+    cases step : directoryStep v s (.sealBatch n) with
+    | none => rw [step] at run; cases run
+    | some u =>
+      dsimp only [directoryStep] at step
+      split at step
+      · rename_i ok
+        simp only [Bool.and_eq_true, decide_eq_true_eq] at ok
+        exact ok.1.1
+      · cases step
+  | cons a rest ih =>
+    simp only [List.cons_append, directorySteps] at run
+    cases step : directoryStep v s a with
+    | none => rw [step] at run; cases run
+    | some u =>
+      rw [step] at run
+      exact Nat.le_trans (directoryStep_clock_mono step) (ih run)
+
+/-- The exact change made by a drain, even when identical requests or receipts already exist. -/
+def ForcedDisposition (v : Verifier) (item : ForcedRegItem) (s t : DirState) : Prop :=
+  (∃ tail, s.forcedQueue = item :: tail ∧ t.forcedQueue = tail) ∧
+  (t.entries = ⟨item.nameKey, item.mode, 1, item.ownerPin, item.aeadCtDigest,
+      item.blobDigest, item.leaseExpiry⟩ :: s.entries ∧
+    t.spentNullifiers = item.feeNullifier :: s.spentNullifiers ∨
+   ∃ reason, classifyRegistrationRefusal s (certified v (item.statement s) item.payloadDigest)
+      item.nameKey item.mode item.leaseExpiry item.feeNullifier = some reason ∧
+    t.refusalReceipts = ⟨item.enqueuedSlot, s.currentSlot.toNat, item.nameKey,
+      item.feeNullifier, reason⟩ :: s.refusalReceipts)
+
 private theorem directoryStep_settled_or_still_queued {st st' : DirState} {act : DirectoryAction}
     {item : ForcedRegItem}
     (hStep : directoryStep v st act = some st')
     (hIn : item ∈ st.forcedQueue) :
-    item ∈ st'.forcedQueue ∨
-    (act = .drainForced ∧
-      ∃ e ∈ st'.entries, e.nameKey = item.nameKey ∧ e.recordSeq = 1 ∧ e.ownerPin = item.ownerPin) ∨
-    (∃ r ∈ st'.refusalReceipts,
-      r.enqueuedSlot = item.enqueuedSlot ∧
-      r.nameKey = item.nameKey ∧
-      r.feeNullifier = item.feeNullifier) := by
+    item ∈ st'.forcedQueue ∨ (act = .drainForced ∧ ForcedDisposition v item st st') := by
   cases act with
   | register _ _ _ _ _ _ _ _ =>
     dsimp only [directoryStep] at hStep
@@ -1609,13 +1653,13 @@ private theorem directoryStep_settled_or_still_queued {st st' : DirState} {act :
         rw [hCl] at hStep
         cases hStep
         rcases List.mem_cons.mp hIn with rfl | hTail
-        · exact .inr (.inl ⟨rfl, _, List.mem_cons_self, rfl, rfl, rfl⟩)
+        · exact .inr ⟨rfl, ⟨rest, hQ, rfl⟩, .inl ⟨rfl, rfl⟩⟩
         · exact .inl hTail
       | some reason =>
         rw [hCl] at hStep
         cases hStep
         rcases List.mem_cons.mp hIn with rfl | hTail
-        · exact .inr (.inr ⟨_, List.mem_cons_self, rfl, rfl, rfl⟩)
+        · exact .inr ⟨rfl, ⟨rest, hQ, rfl⟩, .inr ⟨reason, hCl, rfl⟩⟩
         · exact .inl hTail
   | advanceClockWheel _ =>
     dsimp only [directoryStep] at hStep
@@ -1656,47 +1700,42 @@ theorem sealBatch_refused_while_due (st : DirState) (item : ForcedRegItem) (batc
 /-- Where a batch is sealed at a slot by which `item` of the first state's queue is due, one of the steps before took
 `item` from the queue. Either that step left a first record at the item's key with the item's owner, or the last state
 has a receipt for the item. -/
-theorem forced_registration_uncensorable_within_window :
-    ∀ (acts : List DirectoryAction) (st₀ stₙ : DirState) (item : ForcedRegItem) (batchSlot : Nat),
-      item ∈ st₀.forcedQueue →
-      item.enqueuedSlot + st₀.forceWindow.toNat ≤ batchSlot →
-      directorySteps v st₀ (acts ++ [.sealBatch batchSlot]) = some stₙ →
-      (∃ (before after : List DirectoryAction) (st : DirState),
-        acts = before ++ .drainForced :: after ∧
-        directorySteps v st₀ (before ++ [.drainForced]) = some st ∧
-        ∃ e ∈ st.entries, e.nameKey = item.nameKey ∧ e.recordSeq = 1 ∧ e.ownerPin = item.ownerPin) ∨
-      (∃ r ∈ stₙ.refusalReceipts,
-        r.enqueuedSlot = item.enqueuedSlot ∧
-        r.nameKey = item.nameKey ∧
-        r.feeNullifier = item.feeNullifier) := by
-  intro acts
-  induction acts with
+theorem forced_registration_uncensorable_within_window
+    (acts : List DirectoryAction) (st₀ stₙ : DirState) (item : ForcedRegItem) (batchSlot : Nat)
+    (queued : item ∈ st₀.forcedQueue) (submitted : item.enqueuedSlot ≤ st₀.currentSlot.toNat)
+    (scheduled : batchSlot = item.enqueuedSlot + st₀.forceWindow.toNat)
+    (run : directorySteps v st₀ (acts ++ [.sealBatch batchSlot]) = some stₙ) :
+    ∃ (before after : List DirectoryAction) (s t : DirState),
+      acts = before ++ .drainForced :: after ∧
+      directorySteps v st₀ before = some s ∧ directoryStep v s .drainForced = some t ∧
+      directorySteps v t (after ++ [.sealBatch batchSlot]) = some stₙ ∧
+      item.enqueuedSlot ≤ s.currentSlot.toNat ∧
+      s.currentSlot.toNat ≤ item.enqueuedSlot + st₀.forceWindow.toNat ∧
+      ForcedDisposition v item s t ∧
+      ∀ r ∈ t.refusalReceipts, r ∈ stₙ.refusalReceipts := by
+  induction acts generalizing st₀ with
   | nil =>
-    intro st₀ stₙ item batchSlot hMem hDue hSteps
-    simp only [List.nil_append, directorySteps] at hSteps
-    rw [sealBatch_refused_while_due (v := v) st₀ item batchSlot hMem hDue] at hSteps
-    cases hSteps
+    simp only [List.nil_append, directorySteps] at run
+    rw [sealBatch_refused_while_due (v := v) st₀ item batchSlot queued (Nat.le_of_eq scheduled.symm)] at run
+    cases run
   | cons a rest ih =>
-    intro st₀ stₙ item batchSlot hMem hDue hSteps
-    simp only [List.cons_append, directorySteps] at hSteps
-    cases hOne : directoryStep v st₀ a with
-    | none => rw [hOne] at hSteps; cases hSteps
+    have upper := clock_before_seal _ run
+    simp only [List.cons_append, directorySteps] at run
+    cases step : directoryStep v st₀ a with
+    | none => rw [step] at run; cases run
     | some st₁ =>
-      rw [hOne] at hSteps
-      have hDue₁ : item.enqueuedSlot + st₁.forceWindow.toNat ≤ batchSlot := by
-        rw [directoryStep_preserves_forceWindow hOne]; exact hDue
-      rcases directoryStep_settled_or_still_queued hOne hMem with
-        hStill | ⟨ha, hLanded⟩ | ⟨r, hr, h1, h2, h3⟩
-      · rcases ih st₁ stₙ item batchSlot hStill hDue₁ hSteps with
-          ⟨before, after, st, hActs, hRun, hEntry⟩ | hReceipt
-        · refine .inl ⟨a :: before, after, st, by rw [hActs]; rfl, ?_, hEntry⟩
-          simp only [List.cons_append, directorySteps, hOne]
-          exact hRun
-        · exact .inr hReceipt
-      · subst ha
-        refine .inl ⟨[], rest, st₁, rfl, ?_, hLanded⟩
-        simp only [List.nil_append, directorySteps, hOne]
-      · exact .inr ⟨r, directorySteps_preserve_refusalReceipts _ hSteps r hr, h1, h2, h3⟩
+      rw [step] at run
+      rcases directoryStep_settled_or_still_queued step queued with still | ⟨rfl, disposed⟩
+      · have window := directoryStep_preserves_forceWindow step
+        obtain ⟨before, after, s, t, eq, pre, drain, post, lo, hi, disp, keep⟩ :=
+          ih st₁ still (Nat.le_trans submitted (directoryStep_clock_mono step))
+            (by rw [window, scheduled]) run
+        rw [window] at hi
+        refine ⟨a :: before, after, s, t, by rw [eq]; rfl, ?_, drain, post, lo, hi, disp, keep⟩
+        simp only [directorySteps, step]
+        exact pre
+      · exact ⟨[], rest, st₀, st₁, rfl, rfl, step, run, submitted, scheduled ▸ upper, disposed,
+          directorySteps_preserve_refusalReceipts _ run⟩
 
 /-- The premises of `forced_registration_uncensorable_within_window` are met together. With one item queued at
 genesis, where the window is 16 slots, the batch at slot 16 is refused, and taking the item first and then sealing
@@ -1708,13 +1747,14 @@ theorem forced_registration_trace_witness (v : Verifier) :
         payloadDigest := 5#256 }
     let st₀ : DirState := { DirState.genesis Digest50.zero with forcedQueue := [item] }
     item ∈ st₀.forcedQueue ∧
-    item.enqueuedSlot + st₀.forceWindow.toNat ≤ 16 ∧
+    item.enqueuedSlot ≤ st₀.currentSlot.toNat ∧
+    16 = item.enqueuedSlot + st₀.forceWindow.toNat ∧
     directoryStep v st₀ (.sealBatch 16) = none ∧
     (directorySteps v st₀ ([DirectoryAction.drainForced] ++ [.sealBatch 16])).isSome = true := by
   intro item st₀
   have mem : item ∈ st₀.forcedQueue := List.mem_cons_self
   have due : item.enqueuedSlot + st₀.forceWindow.toNat ≤ 16 := by unfold st₀ item; decide
-  refine ⟨mem, due, sealBatch_refused_while_due _ _ _ mem due, ?_⟩
+  refine ⟨mem, by unfold st₀ item; decide, by unfold st₀ item; decide, sealBatch_refused_while_due _ _ _ mem due, ?_⟩
   have q : st₀.forcedQueue = [item] := rfl
   simp only [List.cons_append, List.nil_append, directorySteps, directoryStep, q]
   cases classifyRegistrationRefusal st₀ (certified v (item.statement st₀) item.payloadDigest)
@@ -1751,6 +1791,7 @@ theorem forced_registration_trace_witness (v : Verifier) :
 #assert_std_axioms unauthorized_updateOrRotate_refused
 #assert_std_axioms directoryStep_preserves_refusalReceipts
 #assert_std_axioms directoryStep_preserves_forceWindow
+#assert_std_axioms directoryStep_clock_mono clock_before_seal
 #assert_std_axioms directoryStep_settled_or_still_queued
 #assert_std_axioms directorySteps_preserve_refusalReceipts
 #assert_std_axioms directoryStep_preserves_inv
