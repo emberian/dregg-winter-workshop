@@ -54,12 +54,21 @@ impl Voter {
 
     /// Sign `named`. `None` where the key signed another of its number, or one of a later number. On an error it has signed nothing and may be asked again.
     pub fn sign(&mut self, named: Named) -> Result<Option<Signed>, String> {
-        let n = named.statement.number;
-        match &self.last {
-            Some(l) if l.statement.number > n || (l.statement.number == n && *l != named) => return Ok(None),
-            Some(l) if *l == named => {}
-            _ => {
-                self.records.put(&self.name, &named.to_bytes()).map_err(|e| format!("a statement is not signed before the disk has it: {e}"))?;
+        let cand_bytes = named.to_bytes();
+        let cand_dg = crate::honest_cores::digest_words4("solana-squared.voter-named/v1", &cand_bytes);
+        let last_dg = self
+            .last
+            .as_ref()
+            .map(|l| (l.statement.number, crate::honest_cores::digest_words4("solana-squared.voter-named/v1", &l.to_bytes())));
+        match crate::honest_cores::voter_decide(last_dg.as_ref().map(|(n, d)| (*n, d)), named.statement.number, &cand_dg) {
+            crate::honest_cores::HonestDecision::Refuse => return Ok(None),
+            crate::honest_cores::HonestDecision::Replay => {
+                if self.last.as_ref() != Some(&named) {
+                    return Ok(None);
+                }
+            }
+            crate::honest_cores::HonestDecision::WriteThenSign => {
+                self.records.put(&self.name, &cand_bytes).map_err(|e| format!("a statement is not signed before the disk has it: {e}"))?;
                 self.last = Some(named);
             }
         }

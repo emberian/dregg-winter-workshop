@@ -8406,6 +8406,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "lean-c-link",
  "libc",
  "litesvm",
  "oblivious-naming",

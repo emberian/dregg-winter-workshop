@@ -5,7 +5,7 @@
 //! which it has now, and when three quarters of that one's are used sends the change to the next with what it signs, in one action ([`MempoolAction::ChangeKey`]). So nobody has to
 //! think of it, and no account comes to its last one-time key.
 //!
-//! A one-time key signs one message ([`plan`]). In each network the secret makes other keys, and what they signed for is kept: beside the secret's file, in `<file>.signed`, a line for each nonce with the
+//! A one-time key signs one message ([`crate::honest_cores::holder_plan`]). In each network the secret makes other keys, and what they signed for is kept: beside the secret's file, in `<file>.signed`, a line for each nonce with the
 //! network before it, written before the signature is given to anybody. Whoever makes the account in a network notes that there ([`Holder::opened`]): before that nothing was signed. Where neither is in
 //! the file, or the account has gone past it, the secret was somewhere else too, and the account changes its key before anything else.
 
@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 
 use dsig_field::keccak::digest50_framed;
 use panzk_zkvm::solana_squared::VkAccount;
-use panzk_zkvm::solana_squared::step::{CHOICES, Keys, Root, home_of, narrow, plan, wide};
+use panzk_zkvm::solana_squared::step::{CHOICES, Keys, Root, home_of, narrow, wide};
 
 use crate::book::PLAIN;
 use crate::cli::fresh_secret;
@@ -136,7 +136,15 @@ impl Holder {
 
     /// Whether the account as it is goes over to its next key before it signs anything: when most of this one's are used, and when somebody else may have signed with it.
     pub fn due(&self, v: &VkAccount) -> Result<bool, String> {
-        self.signed.next(&self.inst, |had| Ok((vec![], plan(v.nonce, had, 0, 0).ok_or("the account has no one-time key left that signs this")?.change.is_some())))
+        self.signed.next(&self.inst, |had| {
+            Ok((
+                vec![],
+                crate::honest_cores::holder_plan(v.nonce, had, 0, 0)
+                    .ok_or("the account has no one-time key left that signs this")?
+                    .change
+                    .is_some(),
+            ))
+        })
     }
 
     /// What signs one message next for the account as it is, where a key is due the `choice`th there is. Its nonces are used by this, signed or not.
@@ -144,7 +152,8 @@ impl Holder {
         let (now, account) = (self.keys(v)?, self.account);
         let draw = u64::from_le_bytes(fresh_secret()?[..8].try_into().expect("8 bytes"));
         self.signed.next(&self.inst, |had| {
-            let p = plan(v.nonce, had, choice, draw).ok_or("the account has no one-time key left that signs this")?;
+            let p = crate::honest_cores::holder_plan(v.nonce, had, choice, draw)
+                .ok_or("the account has no one-time key left that signs this")?;
             let Some(at) = p.change else {
                 return Ok((vec![p.leg], Turn { keys: now, nonce: p.leg, account, change: None }));
             };
