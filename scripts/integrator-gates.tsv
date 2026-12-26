@@ -1121,11 +1121,8 @@ venue-flow-crossing	panzk-zkvm	lib	-	autopoietic_venue::tests::a_batchs_residual
 venue-flow-crossing-node	solana-squared-node	lib	-	a_batchs_residual_crosses_with_a_self_funding_venue	heavy	-	-
 bounty-contract	solana-squared-node	test:multi_node_e2e	-	bounty::hunt_bounties_discovers_a_kernel_and_pays_the_finder_on_l1	heavy	-	--nocapture --test-threads=1
 closed-by-proofs	solana-squared-node	lib	-	book::tests::proved_tests::	light	-	--nocapture
-<<<<<<< /Users/ember/claude-tmp/opus-frozen-vault-ordinary-balances/ov/scripts/integrator-gates.tsv
 ssq-escape-accounts	path:dsig-v2/crates/crossing-counter-sbf	test:escape_accounts	-	-	light	-	--nocapture
-=======
 ssq-prop-ledger	solana-squared-node	lib	-	ledger_properties::	light	-	-
 ssq-prop-fission	panzk-zkvm	lib	-	fission_properties::	light	-	-
 ssq-prop-forks	solana-squared-node	lib	-	samasika_properties::	light	-	-
 ssq-prop-log	solana-squared-node	lib	-	durable_properties::	light	-	-
->>>>>>> /Users/ember/claude-tmp/opus-frozen-vault-ordinary-balances/tmp/theirs
