@@ -4266,6 +4266,25 @@ private theorem emptyThree {H : Comp} {Q : Asked} (h : LevelThreeIn H Q 7 0 (set
     PanZk.Zkvm.SolanaSquared.Book.SetIn H Q [] :=
   ⟨⟨fun _ hi => absurd rfl hi, h.1, h.2⟩, by simp⟩
 
+/-- Stop at the map's own final table. All tree and cell queries needed
+by the ledger are already there, for every input table and coin tape. -/
+private theorem roMapThree_queries (a b c : Nat) (f : Nat → Dg) (hf : AtThree a b c f)
+    (k : Nat) (tab : RoTable (Dg × Dg) R256) (ω : Fin (powCoins R256 k)) :
+    LevelThreeIn (compOfRoTable (lazyRoRun r256_pos k (roMapThree a b c f) tab ω).1)
+      (askedOfRoTable (lazyRoRun r256_pos k (roMapThree a b c f) tab ω).1) 7 0 f :=
+  (roMapThree_sound a b c f hf k tab ω _ (fun _ _ found => found)).2
+
+/-- The empty set used for the initial done and registration maps
+requires no prior query or extension of the table. -/
+private theorem emptyThree_from_run (k : Nat) (tab : RoTable (Dg × Dg) R256)
+    (ω : Fin (powCoins R256 k)) :
+    let out := lazyRoRun r256_pos k (roMapThree 0 0 0 (evalSparse Dg.zero [])) tab ω
+    PanZk.Zkvm.SolanaSquared.Book.SetIn (compOfRoTable out.1) (askedOfRoTable out.1) [] := by
+  exact emptyThree (roMapThree_queries 0 0 0 (evalSparse Dg.zero [])
+    (fun _ h => absurd rfl h) k tab ω)
+
+#assert_std_axioms roMapThree_queries emptyThree_from_run
+
 /-- Result bundle returned by executing `buildCapstoneRoWorld` inside `lazyRoRun` at `R256 = 2^256`. -/
 structure CapstoneWorldHashes where
   cmWallet      : Dg
