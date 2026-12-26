@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dsig.Verifier.WorkedForms
 import Dsig.Verifier.HidEnd
+import Dsig.Tooth
 
 /-! # The hash prover's clauses are met by an evaluation
 
@@ -403,14 +404,33 @@ theorem worked_holds : worked.data.arena.Holds bank := holds_of (by kernel_rfl)
 /-- The transparent evaluation: the same statement and challenges, the messages in the clear. -/
 def workedClear : Packed := packed (base.clear bank)
 
-set_option maxRecDepth 100000 in
-/-- **Some operations meet the hash prover's clauses in the transparent mode**: no message has a slot, no
-query is left, and the evaluation did not fail. -/
-theorem worked_transparent : workedClear.qs = [] ∧ (workedClear.data.arena.at bank).ok = true ∧
-    ArxCEnd.OpsSound (ops workedClear) (axClear (env workedClear.data) workedClear.base.Ph bank)
-      (workedClear.data.arena.at bank) :=
-  ⟨by kernel_rfl, rfl, sound (holds_of (by kernel_rfl)) (by kernel_rfl)⟩
+/-- Replay the checked receiver on the supplied record at this bank. -/
+noncomputable def checkClear (D : Packed) (hb : D.data.arena.Holds bank) : RTb D bank hb :=
+  ArxC.receive (H := RHb D bank hb) (T := RTb D bank hb) (rstart hb)
 
-#assert_std_axioms refHom sound worked_hiding worked_holds worked_transparent
+set_option maxRecDepth 100000 in
+theorem workedClear_holds : workedClear.data.arena.Holds bank := holds_of (by kernel_rfl)
+
+set_option maxRecDepth 100000 in
+/-- The checked receiver validates every call and consumes exactly the recorded scratch
+length. These are the two checks used to establish the operations' contract. -/
+theorem worked_transparent :
+    let t := checkClear workedClear workedClear_holds
+    workedClear.qs = [] ∧ t.ok = true ∧ workedClear.n = t.p.t.toNat ∧
+    ArxCEnd.OpsSound (ops workedClear) (axClear (env workedClear.data) workedClear.base.Ph bank)
+      (workedClear.data.arena.at bank) := by
+  intro t
+  have h : (t.ok && decide (workedClear.n = t.p.t.toNat)) = true := by kernel_rfl
+  have hs := sound workedClear_holds h
+  rw [Bool.and_eq_true] at h
+  exact ⟨by kernel_rfl, h.1, of_decide_eq_true h.2, hs⟩
+
+set_option maxRecDepth 100000 in
+/-- Erasing scratch preserves the arena flag and empty query list but fails replay. -/
+#tooth tooth_empty_scratch :
+    (checkClear { workedClear with n := 0, N := 0 } (holds_of (by kernel_rfl))).ok = false := by
+  kernel_rfl
+
+#assert_std_axioms refHom sound worked_hiding worked_holds workedClear_holds worked_transparent tooth_empty_scratch
 
 end Dsig.Verifier.WorkedArx
