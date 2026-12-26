@@ -9,9 +9,10 @@ whatever the transaction is. With the soundness of `InferenceGateCircuit` and a 
 for the three circuits (`GateProofs`, of the proofs an action shows), the kernel theorems of `InferenceActionGate` hold of this gate with no
 hypothesis about a circuit:
 
-* `gate_release`: lamports leave a gate only for the recipient of its withdrawal, in a transaction that pays them there,
-  on the network's clean verdict in time or after a review;
-* `gate_fallback`: past the deadline, anyone's fallback is accepted by the kernel.
+* `gate_release` identifies the accepted debit and payment message. When its transfer runs,
+  the recipient gains the full amount on a timely clean verdict or after review.
+* `gate_fallback` constructs a fresh transaction for a late cell when a reserved name is
+  available and the slot fits the circuit.
 
 The trace is built gadget by gadget (`Can`): each row defines its word from words before it, so a trace of what was built
 so far extends to the next.
@@ -657,44 +658,210 @@ theorem gate_key {P : Type} {be : Backend P} {S : Setup} {vk : SolanaSquared.Dig
   · exact fallback_sound S shape hw
   · exact release_sound S shape hw
 
-/-- **Lamports leave a gate only to its withdrawal's recipient.** `gearA_release` for this gate: if a kernel action lowers the gate's
-lamports, it did so by a leg that paid a withdrawal's amount, in a transaction that transfers that amount from this account
-to that withdrawal's recipient; and if the withdrawal was pending, in time and on the clean verdict of the gate's network. -/
+open PanZk.Zkvm.SolanaSquared (Key Digest Ledger Balances native writeAll write_held putAll get_putAll
+  clear_some exec_clears legAllCfg_other creditTo creditTo_holds)
+
+/-- The ledger key encoded in the four recipient words of a transfer. -/
+def recipientKey (r : List (BitVec 64)) : Key := BitVec.ofNat 400 (number r)
+
+/-- What the transfer interpreter must establish about the **writes** of this execution.
+The instruction's credit is a write to a distinct ordinary account, with no competing write
+or key leg. The post-state of the kernel is not a premise. -/
+def TransferWrites {P : Type} (s : L2State) (e : Exec P) (k : Key) (msg : List UInt8) : Prop :=
+  ∃ (payer r life : List (BitVec 64)) (amount : BitVec 64) (old new : Account),
+    payer.length = 4 ∧ r.length = 4 ∧ life.length = 4 ∧
+    msg = payMessage payer (addressWords k) r life amount.toNat ∧ e.tx = txDigest msg ∧
+    recipientKey (addressWords k) = k ∧ recipientKey r ≠ k ∧ get (recipientKey r) s.accounts = some old ∧
+    creditTo native amount.toNat old = some new ∧ (recipientKey r, new) ∈ e.writes ∧
+    (e.writes.map (·.1)).Nodup ∧ recipientKey r ∉ e.legs.map (·.key)
+
+private theorem written_ledger {cfg : Config} :
+    ∀ (ws : List (Key × Account)) {l l' : Ledger} {b : Balances},
+    writeAll cfg l ws = some (l', b) → l' = putAll l ws
+  | [], l, _, _, h => by
+    simp only [writeAll, Option.some.injEq, Prod.mk.injEq] at h
+    exact h.1.symm
+  | (k, a) :: ws, l, _, _, h => by
+    simp only [writeAll] at h
+    split at h
+    · cases h
+    rename_i l₁ y one
+    split at h
+    · cases h
+    rename_i l₂ z more
+    obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Option.some.inj h)
+    rw [written_ledger ws more, (write_held one native).2]
+    rfl
+
+/-- Identify the payee and amount from the bytes, then follow the write through the
+kernel's two phases. Distinct writes and the absence of a leg at the payee prevent overwrite. -/
+theorem transfer_credit {P : Type} {be : Backend P} {cfg : Config} {s s' : L2State} {e : Exec P}
+    (h : apply cfg be s (.exec e) = some s') {k : Key} {p r life : List (BitVec 64)} {amount : Nat}
+    (hp : p.length = 4) (hr : r.length = 4) (hl : life.length = 4) (bound : amount < 2 ^ 48)
+    (run : TransferWrites s e k (payMessage p (addressWords k) r life amount)) :
+    ∃ old new, get (recipientKey r) s.accounts = some old ∧ get (recipientKey r) s'.accounts = some new ∧
+      net new.holds native = net old.holds native + (amount : Int) := by
+  obtain ⟨p', r', life', n, old, new, hp', hr', hl', eq, -, -, -, before, credit, mem, distinct, away⟩ := run
+  obtain ⟨rfl, hn⟩ := payMessage_inj hp hp' (addressWords_length _) (addressWords_length _) hr hr' hl hl' eq
+  have amount_eq : amount = n.toNat := by
+    have := congrArg BitVec.toNat hn
+    simp only [BitVec.toNat_ofNat] at this
+    omega
+  obtain ⟨-, -, l, written, l', ew, el, -, -, rfl⟩ := clear_some (exec_clears h).2
+  refine ⟨old, new, before, ?_, ?_⟩
+  · change get _ l' = _
+    rw [legAllCfg_other _ el away, written_ledger _ ew]
+    exact get_putAll _ _ distinct mem
+  · rw [creditTo_holds credit, if_pos rfl, amount_eq]
+
+/-- Compare any executed message with the withdrawal's payment. If the balance fails
+to rise, there are two different messages with this very transaction digest. -/
+theorem transfer_credit_or_collision {P : Type} {be : Backend P} {cfg : Config} {s s' : L2State} {e : Exec P}
+    (h : apply cfg be s (.exec e) = some s') {k : Key} {recipient amount : Nat}
+    (payment : Pays k e.tx recipient amount) (bound : amount < 2 ^ 48)
+    {actual : List UInt8} (run : TransferWrites s e k actual) :
+    let r := limbs 4 recipient
+    (∃ old new, get (recipientKey r) s.accounts = some old ∧ get (recipientKey r) s'.accounts = some new ∧
+      net new.holds native = net old.holds native + (amount : Int)) ∨
+    (∃ payer life : List (BitVec 64), payer.length = 4 ∧ life.length = 4 ∧
+      let msg := payMessage payer (addressWords k) r life amount
+      actual ≠ msg ∧ e.tx = txDigest actual ∧ e.tx = txDigest msg) := by
+  obtain ⟨payer, life, hp, hl, tx⟩ := payment
+  by_cases same : actual = payMessage payer (addressWords k) (limbs 4 recipient) life amount
+  · subst actual
+    exact .inl (transfer_credit h hp rfl hl bound run)
+  · obtain ⟨_, _, _, _, _, _, _, _, _, _, digest, _⟩ := run
+    exact .inr ⟨payer, life, hp, hl, same, digest, tx⟩
+
+/-- Keeping the message and all its digests but dropping the writes cannot certify a transfer. -/
+#tooth tooth_transfer_without_writes :
+    ∀ (P : Type) (s : L2State) (e : Exec P) (k : Key) (msg : List UInt8),
+    ¬ TransferWrites s { e with writes := [] } k msg := by
+  rintro P s e k msg ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, m, _⟩
+  exact List.not_mem_nil m
+
+open PanZk.Zkvm.SolanaSquared.Example in
+/-- The transfer premise is inhabited on an executed debit. The pool pays twenty to
+the wallet and the payer separately pays the fee. Erasing the writes keeps the digest. -/
+#tooth tooth_transfer_executes :
+    let msg := payMessage (addressWords payer) (addressWords pool) (addressWords wallet) (limbs 4 0) 20
+    let e : Exec Unit := ⟨txDigest msg, [(payer, .svm 995 none 0#400), (wallet, .svm 70 (some (usd, 0)) 0#400)],
+      .builtin (), [⟨pool, 1#400, [⟨native, -20#64⟩], (), 0⟩], [], 5⟩
+    let c := { cfg with names := fun _ => some [payer, pool, wallet] }
+    TransferWrites start e pool msg ∧ ¬ TransferWrites start { e with writes := [] } pool msg ∧
+      (apply c be start (.exec e)).map (fun s =>
+        ((get pool s.accounts).map fun a => net a.holds native,
+         (get wallet s.accounts).map fun a => net a.holds native)) = some (some 280, some 70) := by
+  refine ⟨?_, tooth_transfer_without_writes _ _ _ _ _, rfl⟩
+  exact ⟨addressWords payer, addressWords wallet, limbs 4 0, 20#64,
+    .svm 50 (some (usd, 0)) 0#400, .svm 70 (some (usd, 0)) 0#400,
+    rfl, rfl, rfl, rfl, rfl, rfl, by decide, rfl, rfl, List.mem_cons_of_mem _ List.mem_cons_self,
+    by decide, by decide⟩
+
+/-- **A gate debit identifies its accepted leg and the exact transfer message.**
+For a pending withdrawal the verdict was clean and in time. For every transfer execution
+at this digest, the recipient gains the full debit if the digest binds its actual bytes
+against payment openings of this withdrawal (`transfer_credit_or_collision`). -/
 theorem gate_release {P : Type} {be : Backend P} {S : Setup} {cfg : Config} {s s' : L2State} {act : Action P} (h : apply cfg be s act = some s')
-    {k : SolanaSquared.Key} {v w : VkAccount} (g : get k s.accounts = some (.vk v)) (g' : get k s'.accounts = some (.vk w)) (hb : GateProofs (be.shown cfg s act) S v.vk)
-    (less : net w.port SolanaSquared.native < net v.port SolanaSquared.native) :
-    ∃ e, act = .exec e ∧ ∃ (st : LegStatement) (gs : InferenceGate.View) (id : Nat), (cellGate S).commit gs = st.before ∧
-      PanZk.Bushel.DeltaVec.net st.deltas SolanaSquared.native = -((gs.action id).amount : Int) ∧ (gs.action id).released = 0 ∧
+    {k : Key} {v w : VkAccount} (g : get k s.accounts = some (.vk v)) (g' : get k s'.accounts = some (.vk w)) (hb : GateProofs (be.shown cfg s act) S v.vk)
+    (less : net w.port native < net v.port native) :
+    ∃ e, act = .exec e ∧ ∃ (sts : List LegStatement) (st : LegStatement) (gs gt : InferenceGate.View) (id : Nat),
+      InferenceActionGate.ExecutedDebit (be.shown cfg s act) e s.slot k v w native
+        (InferenceActionGate.GateMove (cellGate S)) sts st ∧
+      (cellGate S).commit gs = st.before ∧ (cellGate S).commit gt = st.after ∧
+      (∃ bal, InferenceGate.Step S.timing s.slot bal gs gt (gs.action id).amount ∧
+        InferenceActionGate.SettledByClaim (cellGate S) k s.slot gs gt) ∧
+      PanZk.Bushel.DeltaVec.net st.deltas native = -((gs.action id).amount : Int) ∧
+      (gs.action id).released = 0 ∧ (gt.action id).released = 1 ∧
+      Shape st (gs.action id).amount ∧ Satisfied S st (gs.action id).amount ∧
       Pays k e.tx (gs.action id).recipient (gs.action id).amount ∧
+      (∀ actual, TransferWrites s e k actual →
+        let r := limbs 4 (gs.action id).recipient
+        (∀ payer life : List (BitVec 64), payer.length = 4 → life.length = 4 →
+          let msg := payMessage payer (addressWords k) r life (gs.action id).amount
+          e.tx = txDigest msg → actual = msg) →
+        ∃ old new, get (recipientKey r) s.accounts = some old ∧ get (recipientKey r) s'.accounts = some new ∧
+          net new.holds native = net old.holds native + ((gs.action id).amount : Int)) ∧
       ((gs.action id).status = 1 → s.slot ≤ (gs.action id).deadline ∧ ∃ x : Withdrawal, (gs.action id).input = inputOf x ∧ verdict S.model x = 1) ∧
       ((gs.action id).status ≠ 1 → (gs.action id).unlockAt ≠ 0 ∧ (gs.action id).unlockAt ≤ s.slot) := by
-  obtain ⟨e, he, sts, st, gs, gt, id, -, -, c0, -, hd, r0, -, pays, pend, rest⟩ := gearA_release h g g' (gate_key hb) less
-  refine ⟨e, he, st, gs, id, c0, hd, r0, pays, fun hp => ?_, rest⟩
-  obtain ⟨cls, ground, -, -, intime⟩ := pend hp
-  refine ⟨intime, ?_⟩
-  cases ground with
-  | proof ev => obtain ⟨-, -, x, hx, -, -, hv⟩ := ev; exact ⟨x, hx, hv.symm⟩
-  | bond m _ => exact False.elim m
+  obtain ⟨e, he, sts, st, gs, gt, id, debit, c0, c1, step, hd, r0, r1, pays, pend, rest⟩ :=
+    gearA_release h g g' (gate_key hb) less
+  obtain ⟨x, -, -, -, -, -, ok⟩ := (debit.each st debit.member).1.checked
+  obtain ⟨paid, shape, sat⟩ := hb _ x.proof ok
+  have hd : PanZk.Bushel.DeltaVec.net st.deltas native = -((gs.action id).amount : Int) := hd
+  have same : paid = (gs.action id).amount := by have := (deltas_net shape).1; omega
+  subst paid
+  refine ⟨e, he, sts, st, gs, gt, id, debit, c0, c1, step, hd, r0, r1, shape, sat, pays, ?_, fun hp => ?_, rest⟩
+  · intro actual run r binds
+    have exec : apply cfg be s (.exec e) = some s' := by rw [← he]; exact h
+    rcases transfer_credit_or_collision exec pays shape.paid_lt run with credit | ⟨payer, life, hp, hl, ne, -, tx⟩
+    · exact credit
+    · exact (ne (binds payer life hp hl tx)).elim
+  · obtain ⟨cls, ground, -, -, intime⟩ := pend hp
+    refine ⟨intime, ?_⟩
+    cases ground with
+    | proof ev => obtain ⟨-, -, x, hx, -, -, hv⟩ := ev; exact ⟨x, hx, hv.symm⟩
+    | bond m _ => exact False.elim m
 
-/-- **Past the deadline there is always a way out**, with no hypothesis about a circuit: for a gate account that opens to a waiting
-withdrawal, the kernel accepts a fallback that anyone can submit, and the withdrawal is under review after it. -/
-theorem gate_fallback {P : Type} {be : Backend P} {S : Setup} {cfg : Config} {s : L2State} {k : SolanaSquared.Key} {v : VkAccount} (g : get k s.accounts = some (.vk v))
+/-- A configuration reserves distinct transaction names for this account alone. -/
+structure FallbackNames (cfg : Config) (k : Key) (pool : List Digest) : Prop where
+  unique : pool.Nodup
+  names : ∀ tx ∈ pool, cfg.names tx = some [k]
+
+/-- Counting just the used names in the pool suffices, even when other accounts
+have already executed many more transactions than there are fallback names. -/
+theorem FallbackNames.fresh {cfg : Config} {k : Key} {pool : List Digest} (names : FallbackNames cfg k pool)
+    {done : List Digest} (room : (done.filter fun tx => pool.contains tx).length < pool.length) :
+    ∃ tx ∈ pool, tx ∉ done ∧ cfg.names tx = some [k] := by
+  apply Classical.byContradiction
+  intro none
+  have sub : pool ⊆ done.filter (fun tx => pool.contains tx) := by
+    intro tx m
+    refine List.mem_filter.mpr ⟨?_, List.contains_iff_mem.mpr m⟩
+    exact Classical.byContradiction fun fresh => none ⟨tx, m, fresh, names.names tx m⟩
+  exact Nat.not_le_of_lt room (names.unique.length_le_of_subset sub)
+
+/-- Duplicating a spent name would pass the capacity test using a single use, but
+cannot give a fresh transaction. -/
+#tooth tooth_duplicate_fallback_name :
+    ∀ (cfg : Config) (k : Key) (tx : Digest),
+    let pool := [tx, tx]
+    ([tx].filter fun t => pool.contains t).length < pool.length ∧
+      ¬ FallbackNames cfg k pool ∧ ¬ ∃ t ∈ pool, t ∉ [tx] := by
+  intro cfg k tx
+  refine ⟨by simp, fun n => ?_, by simp⟩
+  have := n.unique
+  simp at this
+
+/-- **A waiting withdrawal past its deadline can enter review.** Within the circuit's
+slot range and with room in the account's reserved names, there is a fresh transaction
+and a proof. Its only leg advances the nonce, leaving balances unchanged. -/
+theorem gate_fallback {P : Type} {be : Backend P} {S : Setup} {cfg : Config} {s : L2State} {k : Key} {v : VkAccount} (g : get k s.accounts = some (.vk v))
     (hb : FallbackProves be S v.vk) (funds : solvent v.port = true) (vault : solvent s.vault = true) {b : Cell} (open_ : v.commitment = b.digest) (wait : Waiting b)
-    (late : b.deadline.toNat < s.slot) (hs : s.slot < 2 ^ 62) {tx : SolanaSquared.Digest} (fresh : tx ∉ s.done) {ks : List SolanaSquared.Key} (names : cfg.names tx = some ks)
-    (mine : ∀ j ∈ ks, j = k) (ev : Evidence P) :
+    (late : b.deadline.toNat < s.slot) (hs : s.slot < 2 ^ 62) {pool : List Digest} (names : FallbackNames cfg k pool)
+    (room : (s.done.filter fun tx => pool.contains tx).length < pool.length) (ev : Evidence P) :
+    ∃ tx ∈ pool, tx ∉ s.done ∧ cfg.names tx = some [k] ∧
     ∃ p s', apply cfg be s (.exec ⟨tx, [], ev, [⟨k, (fallenCell S s.slot b).digest, [], p, 0⟩], [], 0⟩) = some s' ∧
-      get k s'.accounts = some (.vk { v with commitment := (fallenCell S s.slot b).digest, nonce := v.nonce + 1 }) := by
+      get k s'.accounts = some (.vk { v with commitment := (fallenCell S s.slot b).digest, nonce := v.nonce + 1 }) ∧
+      InferenceGate.Step S.timing s.slot 0 (view S b) (view S (fallenCell S s.slot b)) 0 ∧
+      (fallenCell S s.slot b).status = 3#64 ∧ s.slot + S.review ≤ (fallenCell S s.slot b).unlockAt.toNat := by
+  obtain ⟨tx, m, fresh, only⟩ := names.fresh (done := s.done) room
   have fall := view_fallen S wait.queued hs wait.status wait.released
   have after : (cellGate S).commit (InferenceGate.fallen (cellGate S).timing s.slot (view S b) 1) = (fallenCell S s.slot b).digest := by
     show (cellGate S).commit (InferenceGate.fallen S.timing s.slot (view S b) 1) = _
     rw [← fall]; exact commit_view S _
   have proof : ∃ p, be.leg v.vk (fallbackLeg (cellGate S) tx k v s.slot (view S b) 1) p = true :=
     hb _ ⟨rfl, by decide, hs⟩ (fallback_complete S (b := b) wait hs late open_ after)
-  obtain ⟨p, s', -, -, -, h1, h2⟩ := fallback_accepted g funds vault (gs := view S b) (id := 1) (by show b.status.toNat = 1; rw [wait.status]; rfl)
-    (show b.deadline.toNat < s.slot from late) proof fresh names mine ev
+  obtain ⟨p, s', step, -, unlock, h1, h2⟩ := fallback_accepted g funds vault (gs := view S b) (id := 1) (by show b.status.toNat = 1; rw [wait.status]; rfl)
+    (show b.deadline.toNat < s.slot from late) proof fresh only (fun _ m => List.mem_singleton.mp m) ev
   rw [after] at h1 h2
-  exact ⟨p, s', h1, h2⟩
+  refine ⟨tx, m, fresh, only, p, s', h1, h2, by rw [fall]; exact step, rfl, ?_⟩
+  change s.slot + S.review ≤ ((view S (fallenCell S s.slot b)).action 1).unlockAt
+  rw [fall]
+  exact unlock
 
-#assert_std_axioms fallback_complete substituted_payee gate_key gate_release gate_fallback
+#assert_std_axioms fallback_complete substituted_payee gate_key written_ledger transfer_credit transfer_credit_or_collision
+#assert_std_axioms tooth_transfer_without_writes
+#assert_std_axioms tooth_transfer_executes gate_release FallbackNames.fresh tooth_duplicate_fallback_name gate_fallback
 
 end PanZk.Zkvm.InferenceGateComplete

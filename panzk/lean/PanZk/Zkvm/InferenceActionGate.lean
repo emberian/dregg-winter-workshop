@@ -140,6 +140,107 @@ theorem exists_neg : ∀ (l : List Int), l.sum < 0 → ∃ x ∈ l, x < 0
     · obtain ⟨y, hy, hn⟩ := exists_neg l (by simp only [List.sum_cons] at h; omega)
       exact ⟨y, List.mem_cons_of_mem _ hy, hn⟩
 
+/-- Replay just this account in execution order. Every later nonce and pre-commitment is
+computed from the legs before it, including their skips. -/
+def accountStatements (tx : Digest) (slot : Nat) (k : Key) : VkAccount → List (Leg P) → List LegStatement
+  | _, [] => []
+  | v, x :: xs =>
+    if x.key = k then v.states tx slot x :: accountStatements tx slot k (v.after x) xs
+    else accountStatements tx slot k v xs
+
+/-- What the verifier was shown for an actual leg, including the proof carried by that leg. -/
+structure AcceptedLeg (be : Backend P) (tx : Digest) (slot : Nat) (k : Key) (vk : Digest)
+    (legs : List (Leg P)) (st : LegStatement) : Prop where
+  transaction : st.tx = tx
+  time : st.slot = slot
+  account : st.key = k
+  checked : ∃ x ∈ legs, ∃ u : VkAccount, x.key = k ∧ u.vk = vk ∧ st = u.states tx slot x ∧ be.leg vk st x.proof = true
+
+private theorem AcceptedLeg.cons {be : Backend P} {tx : Digest} {slot : Nat} {k : Key} {vk : Digest}
+    {xs : List (Leg P)} {st : LegStatement} (h : AcceptedLeg be tx slot k vk xs st) (y : Leg P) :
+    AcceptedLeg be tx slot k vk (y :: xs) st := by
+  obtain ⟨x, m, rest⟩ := h.checked
+  exact ⟨h.transaction, h.time, h.account, x, List.mem_cons_of_mem _ m, rest⟩
+
+/-- The per-account replay agrees with the kernel even with interleaved updates of other keys. -/
+theorem statements_of_legs {cfg : Config} {be : Backend P} {tx : Digest} {slot : Nat} {k : Key} :
+    ∀ (xs : List (Leg P)) {l l' : Ledger} {v w : VkAccount},
+    legAllCfg cfg be tx slot l xs = some l' → get k l = some (.vk v) → get k l' = some (.vk w) →
+    let sts := accountStatements tx slot k v xs
+    Linked v.commitment sts w.commitment ∧ (∀ st ∈ sts, AcceptedLeg be tx slot k v.vk xs st) ∧
+      ∀ a, net w.port a = net v.port a + (sts.map fun st => DeltaVec.net st.deltas a).sum
+  | [], l, l', v, w, h, g, g' => by
+    simp only [legAllCfg, Option.some.injEq] at h
+    subst h
+    obtain rfl := Account.vk.inj (Option.some.inj (g.symm.trans g'))
+    exact ⟨rfl, fun _ m => (List.not_mem_nil m).elim, fun _ => by simp [accountStatements]⟩
+  | x :: xs, l, l', v, w, h, g, g' => by
+    simp only [legAllCfg] at h
+    split at h
+    · cases h
+    rename_i l₁ one
+    obtain ⟨u, gu, ok, _, rfl⟩ := legCfg_some one
+    by_cases key : x.key = k
+    · subst key
+      obtain rfl := Account.vk.inj (Option.some.inj (gu.symm.trans g))
+      obtain ⟨linked, each, balance⟩ := statements_of_legs xs h (by rw [get_put, ite_eq_left rfl]) g'
+      simp only [accountStatements, ite_true]
+      refine ⟨⟨rfl, linked⟩, fun st m => ?_, fun a => ?_⟩
+      · rcases List.mem_cons.mp m with rfl | m
+        · exact ⟨rfl, rfl, rfl, x, List.mem_cons_self, u, rfl, rfl, rfl, ok⟩
+        · exact (each st m).cons x
+      · rw [balance a]
+        simp only [VkAccount.after, net_adjust, net_ofDeltas, List.map_cons, List.sum_cons, VkAccount.states]
+        omega
+    · obtain ⟨linked, each, balance⟩ := statements_of_legs xs h (by rw [get_put, ite_eq_right key]; exact g) g'
+      simp only [accountStatements, ite_eq_right key]
+      exact ⟨linked, fun st m => (each st m).cons x, balance⟩
+
+/-- The full, accepted sequence at this key, with one strictly negative member selected. -/
+structure ExecutedDebit (be : Backend P) (e : Exec P) (slot : Nat) (k : Key) (v w : VkAccount)
+    (asset : Asset) (move : LegStatement → Prop) (sts : List LegStatement) (st : LegStatement) : Prop where
+  replay : sts = accountStatements e.tx slot k v e.legs
+  linked : Linked v.commitment sts w.commitment
+  each : ∀ q ∈ sts, AcceptedLeg be e.tx slot k v.vk e.legs q ∧ move q
+  balance : ∀ a, net w.port a = net v.port a + (sts.map fun q => DeltaVec.net q.deltas a).sum
+  member : st ∈ sts
+  negative : DeltaVec.net st.deltas asset < 0
+
+theorem executed_debit {cfg : Config} {be : Backend P} {s s' : L2State} {act : Action P}
+    (h : apply cfg be s act = some s') {k : Key} {v w : VkAccount} (g : get k s.accounts = some (.vk v))
+    (g' : get k s'.accounts = some (.vk w)) {move : LegStatement → Prop}
+    (hk : ∀ st p, be.leg v.vk st p = true → move st) {asset : Asset} (less : net w.port asset < net v.port asset) :
+    ∃ e, act = .exec e ∧ ∃ sts st, ExecutedDebit be e s.slot k v w asset move sts st := by
+  obtain ⟨w', gw, -, how⟩ := vkAccount_needs_its_key h g
+  obtain rfl := Account.vk.inj (Option.some.inj (gw.symm.trans g'))
+  rcases how with rfl | ⟨e, rfl, -⟩ | ⟨vk, _, auth, p, rfl, up⟩ | ⟨d, -, -, rfl⟩
+  · exact absurd less (Int.lt_irrefl _)
+  · obtain ⟨_, _, l, written, l', ew, el, _, _, rfl⟩ := clear_some (exec_clears h).2
+    obtain ⟨linked, each, balance⟩ := statements_of_legs _ el (writeAll_vk _ ew g) g'
+    let sts := accountStatements e.tx s.slot k v e.legs
+    obtain ⟨x, hx, hn⟩ := exists_neg _ (show (sts.map fun st => DeltaVec.net st.deltas asset).sum < 0 by
+      have := balance asset; unfold sts; omega)
+    obtain ⟨st, hst, rfl⟩ := List.mem_map.mp hx
+    refine ⟨e, rfl, sts, st, rfl, linked, fun q m => ?_, balance, hst, hn⟩
+    obtain ⟨y, _, _, _, _, _, ok⟩ := (each q m).checked
+    exact ⟨each q m, hk _ y.proof ok⟩
+  · rw [up.after] at less; exact absurd less (Int.lt_irrefl _)
+  · simp only [net_bump] at less; split at less <;> omega
+
+/-- Linking alone misses a substituted delta. Even an always-accepting verifier cannot supply
+the altered statement from the original execution's single leg. -/
+#tooth tooth_linked_delta_substitution :
+    ∀ (be : Backend P) (v : VkAccount) (x : Leg P) (tx : Digest) (slot : Nat) (ds : DeltaVec),
+    ds ≠ x.deltas →
+    let altered := { v.states tx slot x with deltas := ds }
+    Linked v.commitment [altered] (v.after x).commitment ∧
+      ¬ AcceptedLeg be tx slot x.key v.vk [x] altered := by
+  intro be v x tx slot ds changed
+  refine ⟨⟨rfl, rfl⟩, fun accepted => ?_⟩
+  obtain ⟨y, mem, u, _, _, eq, _⟩ := accepted.checked
+  obtain rfl := List.mem_singleton.mp mem
+  exact changed (congrArg LegStatement.deltas eq)
+
 /-- **A release has a claim behind it, in the action that makes it.** If any kernel action lowers the gate account's
 balance, it was an execution, and among the updates that led from the account's commitment before to the one after
 (`Linked`), one, between the gate states `gs` and `gt`, closed an unpaid action `id`: the balance fell by its amount in
@@ -151,62 +252,56 @@ theorem gearA_release {cfg : Config} {be : Backend P} {G : Gate} {s s' : L2State
     (h : apply cfg be s act = some s') {k : Key} {v w : VkAccount} (g : get k s.accounts = some (.vk v))
     (g' : get k s'.accounts = some (.vk w)) (hk : GateKey (be.shown cfg s act) G v.vk) (less : net w.port G.asset < net v.port G.asset) :
     ∃ e, act = .exec e ∧ ∃ (sts : List LegStatement) (st : LegStatement) (gs gt : InferenceGate.View) (id : Nat),
-      Linked v.commitment sts w.commitment ∧ st ∈ sts ∧ G.commit gs = st.before ∧ G.commit gt = st.after ∧
+      ExecutedDebit (be.shown cfg s act) e s.slot k v w G.asset (GateMove G) sts st ∧
+      G.commit gs = st.before ∧ G.commit gt = st.after ∧
+      (∃ bal, InferenceGate.Step G.timing s.slot bal gs gt (gs.action id).amount ∧ SettledByClaim G k s.slot gs gt) ∧
       DeltaVec.net st.deltas G.asset = -((gs.action id).amount : Int) ∧ (gs.action id).released = 0 ∧ (gt.action id).released = 1 ∧
       G.pays k e.tx (gs.action id).recipient (gs.action id).amount ∧
       ((gs.action id).status = 1 → ∃ cls, Ground G s.slot (gs.action id).amount (gs.config (gs.action id).epoch).cap
         (claimOf G k gs id G.clean) cls ∧ cls ≠ 0 ∧ (gs.config (gs.action id).epoch).mask / 2 ^ cls % 2 = 1 ∧
         s.slot ≤ (gs.action id).deadline) ∧
       ((gs.action id).status ≠ 1 → (gs.action id).unlockAt ≠ 0 ∧ (gs.action id).unlockAt ≤ s.slot) := by
-  obtain ⟨w', gw, -, how⟩ := vkAccount_needs_its_key (apply_shown.trans h) g
-  obtain rfl := Account.vk.inj (Option.some.inj (gw.symm.trans g'))
-  rcases how with rfl | ⟨e, rfl, up⟩ | ⟨vk, _, auth, p, rfl, up⟩ | ⟨d, -, -, rfl⟩
-  · exact absurd less (Int.lt_irrefl _)
-  · refine ⟨e, rfl, ?_⟩
-    obtain ⟨sts, h0, h1, h2⟩ := moves_of_updated up hk
-    obtain ⟨x, hx, hn⟩ := exists_neg _ (show (sts.map fun st => DeltaVec.net st.deltas G.asset).sum < 0 by
-      have := h2 G.asset; omega)
-    obtain ⟨st, hst, rfl⟩ := List.mem_map.mp hx
-    obtain ⟨⟨gs, gt, bal, paid, c0, c1, inv, step, byClaim, hd, -, pay⟩, htx, hslot, hkey⟩ := h1 st hst
-    have ne : paid ≠ 0 := by omega
-    obtain ⟨id, r0, r1, amount, pays⟩ := pay ne
-    rw [htx, hkey, amount] at pays
-    have hd : DeltaVec.net st.deltas G.asset = -((gs.action id).amount : Int) := by rw [hd, amount]
-    clear pay
-    rw [hslot] at step byClaim
-    rw [hkey] at byClaim
-    refine ⟨sts, st, gs, gt, id, h0, hst, c0, c1, hd, r0, r1, pays, ?_⟩
-    have other : ∀ (j : Nat) (x : InferenceGate.Action), InferenceGate.set gs.action j x id = gt.action id →
-        gt.action = InferenceGate.set gs.action j x → id = j := by
-      intro j x _ e
-      apply Classical.byContradiction; intro ne
-      rw [e, InferenceGate.set_ne _ _ ne, r0] at r1; cases r1
-    refine ⟨fun hp => ?_, fun hp => ?_⟩
-    · -- a pending action that is released in one step was settled clean
-      have q : (gt.action id).status = 2 ∧ s.slot ≤ (gs.action id).deadline := by
-        cases step with
-        | settlePaid j _ hi => obtain rfl := other j _ rfl rfl; exact ⟨by simp, hi⟩
-        | release j hl _ _ _ _ => obtain rfl := other j _ rfl rfl; exact absurd (inv.pending _ hp).1 hl
-        | queue _ _ _ _ _ _ => exact absurd rfl ne
-        | settleLocked _ _ _ => exact absurd rfl ne
-        | fallback _ _ _ => exact absurd rfl ne
-        | cancel _ _ _ _ _ => exact absurd rfl ne
-        | propose _ _ _ _ _ => exact absurd rfl ne
-        | apply _ _ _ => exact absurd rfl ne
-      obtain ⟨output, cls, ground, z0, mask, cl⟩ := byClaim id hp q.1
-      obtain rfl := cl r1
-      exact ⟨cls, ground, z0, mask, q.2⟩
-    · cases step with
-      | settlePaid j hj _ => obtain rfl := other j _ rfl rfl; exact absurd hj hp
-      | release j hl ho _ _ _ => obtain rfl := other j _ rfl rfl; exact ⟨hl, ho⟩
+  obtain ⟨e, he, sts, st, debit⟩ := executed_debit (apply_shown.trans h) g g' (move := GateMove G) hk less
+  obtain ⟨accepted, gs, gt, bal, paid, c0, c1, inv, step, byClaim, hd, -, pay⟩ := debit.each st debit.member
+  have hn := debit.negative
+  have ne : paid ≠ 0 := by omega
+  obtain ⟨id, r0, r1, amount, pays⟩ := pay ne
+  rw [accepted.transaction, accepted.account, amount] at pays
+  have hd : DeltaVec.net st.deltas G.asset = -((gs.action id).amount : Int) := by rw [hd, amount]
+  clear pay
+  rw [accepted.time] at step byClaim
+  rw [accepted.account] at byClaim
+  refine ⟨e, he, sts, st, gs, gt, id, debit, c0, c1, ⟨bal, by rw [← amount]; exact step, byClaim⟩,
+    hd, r0, r1, pays, ?_⟩
+  have other : ∀ (j : Nat) (x : InferenceGate.Action), InferenceGate.set gs.action j x id = gt.action id →
+      gt.action = InferenceGate.set gs.action j x → id = j := by
+    intro j x _ e
+    apply Classical.byContradiction; intro ne
+    rw [e, InferenceGate.set_ne _ _ ne, r0] at r1; cases r1
+  refine ⟨fun hp => ?_, fun hp => ?_⟩
+  · -- a pending action that is released in one step was settled clean
+    have q : (gt.action id).status = 2 ∧ s.slot ≤ (gs.action id).deadline := by
+      cases step with
+      | settlePaid j _ hi => obtain rfl := other j _ rfl rfl; exact ⟨by simp, hi⟩
+      | release j hl _ _ _ _ => obtain rfl := other j _ rfl rfl; exact absurd (inv.pending _ hp).1 hl
       | queue _ _ _ _ _ _ => exact absurd rfl ne
       | settleLocked _ _ _ => exact absurd rfl ne
       | fallback _ _ _ => exact absurd rfl ne
       | cancel _ _ _ _ _ => exact absurd rfl ne
       | propose _ _ _ _ _ => exact absurd rfl ne
       | apply _ _ _ => exact absurd rfl ne
-  · rw [up.after] at less; exact absurd less (Int.lt_irrefl _)
-  · simp only [net_bump] at less; split at less <;> omega
+    obtain ⟨output, cls, ground, z0, mask, cl⟩ := byClaim id hp q.1
+    obtain rfl := cl r1
+    exact ⟨cls, ground, z0, mask, q.2⟩
+  · cases step with
+    | settlePaid j hj _ => obtain rfl := other j _ rfl rfl; exact absurd hj hp
+    | release j hl ho _ _ _ => obtain rfl := other j _ rfl rfl; exact ⟨hl, ho⟩
+    | queue _ _ _ _ _ _ => exact absurd rfl ne
+    | settleLocked _ _ _ => exact absurd rfl ne
+    | fallback _ _ _ => exact absurd rfl ne
+    | cancel _ _ _ _ _ => exact absurd rfl ne
+    | propose _ _ _ _ _ => exact absurd rfl ne
+    | apply _ _ _ => exact absurd rfl ne
 
 theorem legAllCfg_congr {cfg : Config} {be be' : Backend P} (hl : be'.leg = be.leg) (tx : Digest) (slot : Nat) :
     ∀ (gs : List (Leg P)) (l : Ledger), legAllCfg cfg be' tx slot l gs = legAllCfg cfg be tx slot l gs
@@ -406,6 +501,7 @@ not bind the transaction to the recipient (`Gate.pays`), the assembler of the ac
 
 end Payee
 
+#assert_std_axioms AcceptedLeg.cons statements_of_legs executed_debit tooth_linked_delta_substitution
 #assert_std_axioms gearA_release legs_run_no_program fallback_accepted gate_survives_upgrades first_false_layer one_step_convicts
   honest_never_convicted matured_claim_true cap_deters tooth_bond_reused_per_claim tooth_slash_does_not_refill_the_vault
   tooth_leg_names_no_payee

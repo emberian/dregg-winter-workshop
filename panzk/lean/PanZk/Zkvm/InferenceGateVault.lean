@@ -28,7 +28,7 @@ namespace PanZk.Zkvm.InferenceGateVault
 open PanZk.Bushel (DeltaVec)
 open PanZk.Zkvm.SolanaSquared
 open PanZk.Zkvm.InferenceGate (View Timing Step Inv set set_self set_ne fallen epoch_isolation_step solvent_step)
-open PanZk.Zkvm.InferenceActionGate (InferenceClaim valueAtRisk cap_deters Linked exists_neg)
+open PanZk.Zkvm.InferenceActionGate (InferenceClaim valueAtRisk cap_deters Linked ExecutedDebit executed_debit)
 open PanZk.Zkvm.FractalSolanaSquared (Bond burnOf bountyOf netLoss)
 set_option autoImplicit false
 
@@ -432,24 +432,19 @@ theorem vault_release {cfg : SolanaSquared.Config} {s s' : L2State} {act : Solan
     (g : get k s.accounts = some (.vk v)) (g' : get k s'.accounts = some (.vk w)) (hk : ∀ st p, (be.shown cfg s act).leg v.vk st p = true → VaultMove R commit pays st)
     (less : net w.port native < net v.port native) :
     ∃ e, act = .exec e ∧ ∃ (sts : List LegStatement) (st : LegStatement) (a b : Vault) (paid : List (Nat × Nat)),
-      Linked v.commitment sts w.commitment ∧ st ∈ sts ∧ commit a = st.before ∧ commit b = st.after ∧ a.Good s.slot ∧ paid ≠ [] ∧ pays k e.tx paid ∧
-        (∃ taken, Moves R k s.slot a b paid taken) ∧ ∀ e ∈ paid, Accounted R k s.slot e := by
-  obtain ⟨w', gw, -, how⟩ := vkAccount_needs_its_key (apply_shown.trans h) g
-  obtain rfl := Account.vk.inj (Option.some.inj (gw.symm.trans g'))
-  rcases how with rfl | ⟨e, rfl, up⟩ | ⟨vk, _, auth, p, rfl, up⟩ | ⟨d, -, -, rfl⟩
-  · exact absurd less (Int.lt_irrefl _)
-  · obtain ⟨sts, h0, h1, h2⟩ := moves_of_updated up hk
-    obtain ⟨x, hx, hn⟩ := exists_neg _ (show (sts.map fun st => DeltaVec.net st.deltas native).sum < 0 by have := h2 native; omega)
-    obtain ⟨st, hst, rfl⟩ := List.mem_map.mp hx
-    obtain ⟨⟨a, b, paid, taken, c0, c1, good, move, hd, -, pay⟩, htx, hslot, hkey⟩ := h1 st hst
-    have ne : paid ≠ [] := fun q => by subst q; simp only [total, List.map_nil, List.sum_nil] at hd; omega
-    rw [hslot] at good move
-    rw [hkey] at move
-    have p := pay ne
-    rw [htx, hkey] at p
-    exact ⟨e, rfl, sts, st, a, b, paid, h0, hst, c0, c1, good, ne, p, ⟨taken, move⟩, move.paid_for good⟩
-  · rw [up.after] at less; exact absurd less (Int.lt_irrefl _)
-  · simp only [net_bump] at less; split at less <;> omega
+      ExecutedDebit (be.shown cfg s act) e s.slot k v w native (VaultMove R commit pays) sts st ∧
+      commit a = st.before ∧ commit b = st.after ∧ a.Good s.slot ∧ paid ≠ [] ∧ pays k e.tx paid ∧
+      (∃ taken, Moves R k s.slot a b paid taken ∧ DeltaVec.net st.deltas native = (taken : Int) - total paid ∧
+        taken < total paid) ∧ ∀ payment ∈ paid, Accounted R k s.slot payment := by
+  obtain ⟨e, he, sts, st, debit⟩ := executed_debit (apply_shown.trans h) g g' hk less
+  obtain ⟨accepted, a, b, paid, taken, c0, c1, good, move, hd, -, pay⟩ := debit.each st debit.member
+  have hn := debit.negative
+  have ne : paid ≠ [] := fun q => by subst q; simp only [total, List.map_nil, List.sum_nil] at hd; omega
+  rw [accepted.time] at good move
+  rw [accepted.account] at move
+  have p := pay ne
+  rw [accepted.transaction, accepted.account] at p
+  exact ⟨e, he, sts, st, a, b, paid, debit, c0, c1, good, ne, p, ⟨taken, move, hd, by omega⟩, move.paid_for good⟩
 
 end Kernel
 
