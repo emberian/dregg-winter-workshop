@@ -115,7 +115,7 @@ unsafe impl GlobalAlloc for HugeAlloc {
             None => unsafe { System.alloc(l) },
             Some(cap) => {
                 seen();
-                crate::arena::take_block(cap).map_or(core::ptr::null_mut(), |(b, _)| b.as_ptr())
+                crate::arena::take_block(cap).map_or(core::ptr::null_mut(), core::ptr::NonNull::as_ptr)
             }
         }
     }
@@ -129,7 +129,7 @@ unsafe impl GlobalAlloc for HugeAlloc {
             return unsafe { System.alloc_zeroed(l) };
         };
         seen();
-        let Some((block, fresh)) = crate::arena::take_block(cap) else { return core::ptr::null_mut() };
+        let Some((block, fresh)) = crate::arena::take_zeroed_block(cap) else { return core::ptr::null_mut() };
         if !fresh {
             // SAFETY: the block holds `l.size()` bytes and is this call's alone.
             unsafe { core::ptr::write_bytes(block.as_ptr(), 0, l.size()) };

@@ -121,6 +121,23 @@ In the eight-thread run a four-way node took 3.36 s in the mean against 5.36 s
 on the isolated core, and a Join 6.8 s against 4.8 s. The top receipt is 352,328
 bytes in all three runs.
 
+Added 2026-12-25: what the extra CPU time is, from `fold129 5 512` on the same machine
+under a load of 50 to 60. The threads do no extra work: 190.7 x 10^9 user
+instructions with one and 195.9 x 10^9 with eight. The time in the kernel is page
+faults, 1.40 and 1.63 million, wherever the kernel had no huge pages to give. Many
+came again with every Step, which mapped 512 MiB and unmapped 480: the pool's free
+range had lost 32 MiB to a smaller table. The pool now moves its resident pages
+under the longer block. Same receipts, same peak:
+
+| Threads | Faults | System time, s |
+|---:|---:|---:|
+| 1 | 1.40 -> 0.58 million | 15.4 -> 6.5 |
+| 8 | 1.63 -> 1.07 million | 37.7 -> 22.5 |
+
+An hour later the kernel gave huge pages, and `fold129 9 512` with eight threads took
+some 135,000 faults either way, 3.0 s of system time before and 2.0 s now (two
+runs each), with no difference in elapsed time beyond the runs' own.
+
 ## Two hash families
 
 `Dsig.Crypto.DualHashCombiner` proves what a two-family hash keeps. Under the

@@ -5,8 +5,9 @@
 //! A buffer of `2 MiB` or more takes a block of whole `2 MiB` pages, aligned to one. The pool holds
 //! what was given back as ranges of addresses, neighbours joined, and a block is cut from the
 //! shortest range that holds it, so tables of one phase use the pages of another phase's tables of
-//! other sizes, their pages resident and never zeroed again. Only when no range is long enough is
-//! memory mapped; on Linux it is advised `MADV_HUGEPAGE`, so where transparent huge pages are in
+//! other sizes, their pages resident and never zeroed again. When no range is long enough, a new block is mapped, and
+//! on Linux the pool's pages are moved under it (`mremap`), so that a pool in pieces serves a long table with
+//! the pages it has and only what it lacks is faulted. New memory on Linux is advised `MADV_HUGEPAGE`, so where transparent huge pages are in
 //! `madvise` mode its first touch maps `2 MiB` pages: one fault and one zeroing per `2 MiB` instead
 //! of 512 of each, when the host has such pages to give (one with fragmented memory has few, and
 //! then each fault may also stall in compaction: the reason not to fault a page twice).
@@ -102,6 +103,13 @@ impl Pool {
         }
         out
     }
+
+    /// Count a new block of `cap` bytes, written while `leaving` bytes of blocks in use are given back; what the pool must let go for it.
+    fn grow(&mut self, cap: usize, leaving: usize) -> Vec<(usize, usize)> {
+        self.live += cap;
+        self.peak = self.peak.max(self.live.saturating_sub(leaving));
+        self.shed(self.peak.saturating_sub(self.live))
+    }
 }
 
 static POOL: Mutex<Pool> = Mutex::new(Pool { free: Vec::new(), retained: 0, live: 0, peak: 0 });
@@ -166,11 +174,75 @@ fn unmap_pages(at: usize, len: usize) {
     unsafe { libc::munmap(at as *mut libc::c_void, len) };
 }
 
+/// Move the pages of `parts`, ranges of whole huge pages that nothing uses, to the start of the `cap` bytes at `block`, a new
+/// mapping: resident pages keep what they hold and are not faulted again. `parts` together are no longer than the block.
+///
+/// `false`: a move failed, and both are given back. The kernel may have unmapped the huge page it was moving to before it failed, and
+/// another thread may have it by now, so that one is not touched again.
+#[cfg(target_os = "linux")]
+fn move_pages(parts: &[(usize, usize)], block: usize, cap: usize) -> bool {
+    debug_assert!(parts.iter().map(|p| p.1).sum::<usize>() <= cap);
+    // One huge page at a time: a call moves pages of one mapping only, and where the kernel's mappings meet, inside a range that was
+    // joined from several, is at a multiple of `HUGE`. A whole page table goes with one entry.
+    let mut pages = parts.iter().flat_map(|&(at, len)| (at..at + len).step_by(HUGE)).enumerate();
+    while let Some((i, from)) = pages.next() {
+        let to = block + i * HUGE;
+        // SAFETY: `from` is a huge page of a free range that is out of the pool, `to` one of the block, which is this call's alone.
+        let moved = unsafe {
+            libc::mremap(from as *mut libc::c_void, HUGE, HUGE, libc::MREMAP_MAYMOVE | libc::MREMAP_FIXED, to as *mut libc::c_void)
+        };
+        if moved == libc::MAP_FAILED {
+            unmap_pages(from, HUGE);
+            pages.for_each(|(_, from)| unmap_pages(from, HUGE));
+            for (at, len) in [(block, i * HUGE), (to + HUGE, cap - (i + 1) * HUGE)] {
+                if len > 0 {
+                    unmap_pages(at, len);
+                }
+            }
+            return false;
+        }
+    }
+    true
+}
+
+/// A block of `cap` bytes ([`capacity`], at least [`HUGE`]), holding anything. `None` when the system gives none.
+#[cfg(target_os = "linux")]
+pub(crate) fn take_block(cap: usize) -> Option<NonNull<u8>> {
+    let mut pool = pool();
+    if let Some(at) = pool.cut(cap) {
+        return NonNull::new(at as *mut u8);
+    }
+    let keep = pool.retained.saturating_sub(cap);
+    let parts = pool.shed(keep);
+    let old = pool.grow(cap, 0);
+    drop(pool);
+    old.into_iter().for_each(|(at, len)| unmap_pages(at, len));
+    let block = map_pages(cap);
+    let block = match block {
+        Some(at) if move_pages(&parts, at, cap) => Some(at),
+        Some(_) => map_pages(cap),
+        None => {
+            parts.into_iter().for_each(|(at, len)| unmap_pages(at, len));
+            None
+        }
+    };
+    if block.is_none() {
+        self::pool().live -= cap;
+    }
+    NonNull::new(block? as *mut u8)
+}
+
+/// Elsewhere no call moves pages, and the block is as [`take_zeroed_block`] makes it.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn take_block(cap: usize) -> Option<NonNull<u8>> {
+    take_zeroed_block(cap).map(|(block, _)| block)
+}
+
 /// A block of `cap` bytes ([`capacity`], at least [`HUGE`]) and whether it is fresh: `true` for a new
-/// mapping, all zero; `false` for one cut from the pool, whose pages hold what their last user left.
-/// `None` when the system gives none.
+/// mapping, all zero, whose pages the threads that write it will fault; `false` for one cut from the pool, whose pages hold what
+/// their last user left. `None` when the system gives none.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) fn take_block(cap: usize) -> Option<(NonNull<u8>, bool)> {
+pub(crate) fn take_zeroed_block(cap: usize) -> Option<(NonNull<u8>, bool)> {
     let block = pool().cut(cap);
     match block {
         Some(at) => Some((NonNull::new(at as *mut u8)?, false)),
@@ -182,12 +254,7 @@ pub(crate) fn take_block(cap: usize) -> Option<(NonNull<u8>, bool)> {
 /// ([`zero_and_release`]): the most in use at once is counted without them.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn map_block(cap: usize, leaving: usize) -> Option<(NonNull<u8>, bool)> {
-    let mut pool = pool();
-    pool.live += cap;
-    pool.peak = pool.peak.max(pool.live.saturating_sub(leaving));
-    let keep = pool.peak.saturating_sub(pool.live);
-    let old = pool.shed(keep);
-    drop(pool);
+    let old = pool().grow(cap, leaving);
     old.into_iter().for_each(|(at, len)| unmap_pages(at, len));
     let block = map_pages(cap);
     if block.is_none() {
@@ -196,7 +263,7 @@ fn map_block(cap: usize, leaving: usize) -> Option<(NonNull<u8>, bool)> {
     Some((NonNull::new(block? as *mut u8)?, true))
 }
 
-/// Give a block of [`take_block`] back.
+/// Give a block of [`take_block`] or [`take_zeroed_block`] back.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn give_block(ptr: NonNull<u8>, cap: usize) {
     let limit = retain_limit();
@@ -210,26 +277,26 @@ pub(crate) fn give_block(ptr: NonNull<u8>, cap: usize) {
 
 /// Elsewhere (no `mmap`) a block is the system allocator's and goes back to it: nothing is pooled.
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub(crate) fn take_block(cap: usize) -> Option<(NonNull<u8>, bool)> {
+pub(crate) fn take_zeroed_block(cap: usize) -> Option<(NonNull<u8>, bool)> {
     // SAFETY: the layout has a nonzero size.
     NonNull::new(unsafe { std::alloc::GlobalAlloc::alloc_zeroed(&std::alloc::System, layout(cap)) }).map(|b| (b, true))
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn map_block(cap: usize, _leaving: usize) -> Option<(NonNull<u8>, bool)> {
-    take_block(cap)
+    take_zeroed_block(cap)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(crate) fn give_block(ptr: NonNull<u8>, cap: usize) {
-    // SAFETY: `ptr` came from `take_block(cap)`.
+    // SAFETY: `ptr` came from `take_zeroed_block(cap)`.
     unsafe { std::alloc::GlobalAlloc::dealloc(&std::alloc::System, ptr.as_ptr(), layout(cap)) }
 }
 
 /// A block of `cap` bytes ([`capacity`]).
 fn take(cap: usize) -> NonNull<u8> {
     let block = if cap >= HUGE {
-        take_block(cap).map(|(b, _)| b)
+        take_block(cap)
     } else {
         // SAFETY: the layout has a nonzero size.
         NonNull::new(unsafe { alloc(layout(cap)) })
@@ -527,6 +594,44 @@ mod tests {
             assert!(p.free.windows(2).all(|w| w[0].0 + w[0].1 < w[1].0), "step {step}: in order, neighbours joined");
             assert!(p.free.iter().all(|&(a, n)| held.iter().all(|&(b, m)| a + n <= b || b + m <= a)), "free or held");
         }
+    }
+
+    /// The pages of free ranges, one of them two mappings side by side, come to the start of a new block with what they hold, and the
+    /// block's own pages follow.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_block_is_made_of_the_pages_there_are() {
+        let page = |at: usize, i: usize| (at + i * HUGE + 4096 * (i + 1)) as *mut u64;
+        let (a, b, block) = (map_pages(4 * HUGE).unwrap(), map_pages(3 * HUGE).unwrap(), map_pages(7 * HUGE).unwrap());
+        // SAFETY: the mappings are this test's, and each page is read and written inside one of them.
+        unsafe {
+            // Pages 1 and 2 of `a` differ in their advice, which makes them two mappings.
+            libc::madvise((a + 2 * HUGE) as *mut libc::c_void, HUGE, libc::MADV_NOHUGEPAGE);
+            (0..4).for_each(|i| *page(a, i) = 10 + i as u64);
+            (0..3).for_each(|i| *page(b, i) = 20 + i as u64);
+            assert!(move_pages(&[(a + HUGE, 2 * HUGE), (b, 3 * HUGE)], block, 7 * HUGE));
+            let held = |i: usize, was: usize| *((block + i * HUGE + 4096 * (was + 1)) as *const u64);
+            assert_eq!([held(0, 1), held(1, 2), held(2, 0), held(3, 1), held(4, 2), held(5, 0), held(6, 0)], [11, 12, 20, 21, 22, 0, 0]);
+            assert_eq!([*page(a, 0), *page(a, 3)], [10, 13], "the pages beside them stay");
+            core::ptr::write_bytes(block as *mut u8, 0x5A, 7 * HUGE);
+        }
+        unmap_pages(a, HUGE);
+        unmap_pages(a + 3 * HUGE, HUGE);
+        unmap_pages(block, 7 * HUGE);
+    }
+
+    /// Tables longer than any free range, taken over and over, keep their values and the count of what is in use.
+    #[test]
+    fn long_blocks_from_a_pool_in_pieces() {
+        let words = HUGE / 8;
+        for round in 0..6u64 {
+            let pieces: Vec<Buf<u64>> = (0..6).map(|i| fill(words * (1 + i % 3), round * 10 + i as u64, 1 << 12, |_, _| {})).collect();
+            let kept: Vec<Buf<u64>> = pieces.into_iter().enumerate().filter(|(i, _)| i % 2 == 0).map(|(_, b)| b).collect();
+            let long = map(words * 7, 1 << 12, |i| i as u64 ^ round);
+            assert!(long.iter().enumerate().all(|(i, &v)| v == i as u64 ^ round));
+            assert!(kept.iter().enumerate().all(|(k, b)| b.iter().all(|&v| v == round * 10 + 2 * k as u64)));
+        }
+        assert!(retained_bytes() <= retain_limit());
     }
 
     /// A table's words are zero wherever its released range starts and ends, the rest are as they were, and
