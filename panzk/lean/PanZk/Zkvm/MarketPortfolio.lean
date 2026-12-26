@@ -135,9 +135,23 @@ def Together (R : Seen) (Ms : Nat → Market Ω) (now N : Nat) (s t : Nat → St
 /-- What the hoards of the first `N` markets have more. -/
 def gain (N : Nat) (s t : Nat → State Ω) : Int := sumGoods N fun m => (t m).hoard - (s m).hoard
 
+/-- Redeem exactly these notes, in order, with one common slot. -/
+inductive Redeems (R : Seen) (M : Market Ω) (now : Nat) : List Note → State Ω → State Ω → Prop
+  | refl (s) : Redeems R M now [] s s
+  | head (s : State Ω) (n : Note) (rest : List Note) (ω : Outcome Ω)
+      (there : s.notes = n :: rest) (known : s.outcome = some ω) {ns : List Note} {t : State Ω}
+      (tail : Redeems R M now ns ⟨rest, s.sets, s.hoard - n.amount * M.pays.pay ω n.leg, s.outcome⟩ t) :
+      Redeems R M now (n :: ns) s t
+
+theorem Redeems.runs {M : Market Ω} {now : Nat} {l : List Note} {s t : State Ω}
+    (h : Redeems R M now l s t) : Runs R M s t := by
+  induction h with
+  | refl => exact .refl _
+  | head s n rest ω there known _ ih => exact .step now (.redeem s [] rest n ω there known) ih
+
 /-- Notes redeemed one after another at one slot. -/
-theorem redeem_all {M : Market Ω} (now : Nat) {ω : Outcome Ω} : ∀ (l : List Note) (s : State Ω) (rest : List Note), s.notes = l ++ rest → s.outcome = some ω →
-    Runs R M s ⟨rest, s.sets, s.hoard - claims M ω l, s.outcome⟩
+theorem redeem_at {M : Market Ω} (now : Nat) {ω : Outcome Ω} : ∀ (l : List Note) (s : State Ω) (rest : List Note), s.notes = l ++ rest → s.outcome = some ω →
+    Redeems R M now l s ⟨rest, s.sets, s.hoard - claims M ω l, s.outcome⟩
   | [], s, rest, there, _ => by
     obtain ⟨notes, sets, hoard, outcome⟩ := s
     simp only [List.nil_append] at there
@@ -145,10 +159,15 @@ theorem redeem_all {M : Market Ω} (now : Nat) {ω : Outcome Ω} : ∀ (l : List
     simp only [claims, Int.natCast_zero, Int.sub_zero]
     exact .refl _
   | n :: l, s, rest, there, known => by
-    refine .step now (.redeem s [] (l ++ rest) n ω there known) ?_
-    have r := redeem_all (M := M) now l ⟨l ++ rest, s.sets, s.hoard - n.amount * M.pays.pay ω n.leg, s.outcome⟩ rest rfl known
+    refine .head s n (l ++ rest) ω there known ?_
+    have r := redeem_at (M := M) now l ⟨l ++ rest, s.sets, s.hoard - n.amount * M.pays.pay ω n.leg, s.outcome⟩ rest rfl known
     have e : s.hoard - n.amount * M.pays.pay ω n.leg - claims M ω l = s.hoard - claims M ω (n :: l) := by simp only [claims]; omega
     rw [e] at r; exact r
+
+theorem redeem_all {M : Market Ω} (now : Nat) {ω : Outcome Ω} (l : List Note) (s : State Ω) (rest : List Note)
+    (there : s.notes = l ++ rest) (known : s.outcome = some ω) :
+    Runs R M s ⟨rest, s.sets, s.hoard - claims M ω l, s.outcome⟩ :=
+  (redeem_at (R := R) (M := M) now l s rest there known).runs
 
 /-- The notes of market `m` that a program is held as. -/
 def notesOf (K : Nat → Nat) (p : Prog) (m : Nat) : List Note := (List.range (K m)).map fun i => ⟨i, held K p m i⟩
@@ -165,10 +184,10 @@ it; and each market still has just what everybody else's notes are paid. -/
 theorem portfolio_settles (now N : Nat) {s : Nat → State Ω} (runs : ∀ m < N, Runs R (Ms m) .empty (s m)) {ω : Nat → Outcome Ω}
     (known : ∀ m < N, (s m).outcome = some (ω m)) {p : Prog} (h : p.In N fun m => (Ms m).K) {rest : Nat → List Note}
     (there : ∀ m < N, (s m).notes = notesOf (fun m => (Ms m).K) p m ++ rest m) :
-    ∃ t : Nat → State Ω, (∀ m < N, Runs R (Ms m) (s m) (t m) ∧ (t m).notes = rest m ∧ (t m).hoard = claims (Ms m) (ω m) (rest m)) ∧
+    ∃ t : Nat → State Ω, (∀ m < N, Redeems R (Ms m) now (notesOf (fun k => (Ms k).K) p m) (s m) (t m) ∧ (t m).notes = rest m ∧ (t m).hoard = claims (Ms m) (ω m) (rest m)) ∧
       -gain N s t = p.worth (fun m => (Ms m).pays.pay (ω m)) + sumGoods N fun m => cover (fun m => (Ms m).K) p m * (Ms m).Q := by
   let t : Nat → State Ω := fun m => ⟨rest m, (s m).sets, (s m).hoard - claims (Ms m) (ω m) (notesOf (fun m => (Ms m).K) p m), (s m).outcome⟩
-  refine ⟨t, fun m hm => ⟨redeem_all now _ _ _ (there m hm) (known m hm), rfl, ?_⟩, ?_⟩
+  refine ⟨t, fun m hm => ⟨redeem_at now _ _ _ (there m hm) (known m hm), rfl, ?_⟩, ?_⟩
   · have := hoard_is_claims (runs m hm) (ω m) (.inr (known m hm))
     rw [there m hm, claims_append] at this
     show (s m).hoard - _ = _
@@ -285,6 +304,7 @@ theorem spread_pays : [((0, 10), (0, 10)), ((0, 10), (10, 0)), ((10, 0), (10, 0)
     let pay := fun m i => ([o.1, o.2].map fun l => [l.1, l.2]).getD m [] |>.getD i 0
     (spread.worth pay, sumAll 2 (fun _ => 2) fun m i => held (fun _ => 2) spread m i * pay m i)) = [(20, 40), (0, 20), (-20, 0)] := by decide
 
+#assert_std_axioms sumGoods_sub sumGoods_one sumGoods_none short_covers held_eq Redeems.runs redeem_at redeem_all claims_of_legs
 #assert_std_axioms worth_by_leg held_worth never_below portfolio_settles opened_at_cost hoards_meet_batches joint_agrees_with_parts conditional_leg_pays row_of_joint
   spread_table spread_pays
 

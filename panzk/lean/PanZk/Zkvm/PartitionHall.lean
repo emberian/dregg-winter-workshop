@@ -296,17 +296,21 @@ theorem port_is_everybodys {s : State Ω} (h : Runs B R .empty s) (ω : Outcome 
 has of the legs is then in notes, and its money is there. -/
 theorem every_deposit_leaves {now : Nat} {s : State Ω} (h : Runs B R .empty s) {e : BasketMarket.Entry} (he : e ∈ s.hall.entries)
     (late : ∀ d, e = .waiting d → B.book.deadline d.batch ≤ now) :
-    ∃ t, Step B R now s t ∧ t.port B = s.port B - e.claim B.book B.book.money ∧ 0 ≤ t.hoard ∧ 0 ≤ t.hall.port B.book.money := by
+    ∃ t l r, Step B R now s t ∧ s.hall.entries = l ++ e :: r ∧ t.hall.entries = l ++ r ∧
+      (∀ i < M.K, (supply t.notes i : Int) = supply s.notes i + e.claim B.book (B.book.goods i)) ∧
+      (∀ a, t.hall.port a = s.hall.port a - e.claim B.book a) ∧
+      t.port B = s.port B - e.claim B.book B.book.money ∧ 0 ≤ t.hoard ∧ 0 ≤ t.hall.port B.book.money := by
   have g := h.sound empty_sound
   obtain ⟨l, r, there, may⟩ := BasketMarket.every_deposit_has_an_exit he late
   let has : Nat → Nat := fun i => (e.claim B.book (B.book.goods i)).toNat
   have mine : ∀ n ∈ s.notes, n.leg < M.K := fun n hn => g.market.legs n (List.mem_append_left _ hn)
-  have step : Step B R now s _ := .leave s l r e (s.notes ++ units M.K has) there may (legs_append mine units_legs) fun i hi => by
+  have made : ∀ i < M.K, (supply (s.notes ++ units M.K has) i : Int) = supply s.notes i + e.claim B.book (B.book.goods i) := fun i hi => by
     have := BasketMarket.claim_nonneg (g.hall.good e he) (B.book.goods i)
     rw [supply_append, supply_units, ite_eq_left hi]
     simp only [has]; omega
+  have step : Step B R now s _ := .leave s l r e (s.notes ++ units M.K has) there may (legs_append mine units_legs) made
   have g' := step.sound g
-  refine ⟨_, step, by simp only [State.port]; omega, ?_, hall_nonneg g'.hall _⟩
+  refine ⟨_, l, r, step, there, rfl, made, fun _ => rfl, by simp only [State.port]; omega, ?_, hall_nonneg g'.hall _⟩
   have some_ : ∃ ω, s.outcome = none ∨ s.outcome = some ω := by
     cases e : s.outcome with
     | none => exact ⟨.failure, .inl rfl⟩
@@ -353,6 +357,8 @@ theorem no_founder_sweep_option {now : Nat} {s t : State Ω} (st : Step B R now 
 
 end
 
+#assert_std_axioms State.port_eq_live_add_burned supply_units units_legs claims_units legs_append regroup beside hall_nonneg empty_sound
+  cross_leg cross_money Runs.sound
 #assert_std_axioms prices_add_up Step.sound port_is_everybodys every_deposit_leaves stranded_residual_burned no_founder_sweep_option
 
 end PanZk.Zkvm.SolanaSquared.PartitionHall

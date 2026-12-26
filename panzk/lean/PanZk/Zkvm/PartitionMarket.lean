@@ -880,12 +880,27 @@ def loanSeen : View := fun f t => if f = MarketRule.poolFeed then [(10, 90000), 
 
 /-- **A market from its first set to its last note.** Two sets are made, one leaves again, somebody shows the pool's price, and at it the lender and then the borrower
 are paid all there is. Nobody signed the price. -/
-theorem loan_run : ∃ s, Runs ⟨loanSeen⟩ { loan with rule := .path { MarketRule.overPool .last with read := .whole ⟨32, 64⟩ } } .empty s ∧
-    s.hoard = 0 ∧ s.notes = [] ∧ s.outcome = some (.valid 200) := by
-  refine ⟨_, .step 1 (.split .empty 2 rfl) <| .step 2 (.merge _ 1 (oneOfEach 2 1) (by decide) (by decide)) <|
-    .step 1500 (.resolve _ 200 rfl (by decide) (by decide) (show MarketRule.Path.eval _ _ = _ by decide +kernel)) <|
-    .step 9000 (.redeem _ [] [⟨1, 1⟩] ⟨0, 1⟩ _ rfl rfl) <| .step 9001 (.redeem _ [] [] ⟨1, 1⟩ _ rfl rfl) <| .refl _, by decide, rfl, rfl⟩
+theorem loan_run :
+    let M := { loan with rule := .path { MarketRule.overPool .last with read := .whole ⟨32, 64⟩ } }
+    let act := Step ⟨loanSeen⟩ M
+    ∃ a b c d s, act 1 .empty a ∧ a = ⟨oneOfEach 2 2, 2, 200, none⟩ ∧
+      act 2 a b ∧ b = ⟨oneOfEach 2 1, 1, 100, none⟩ ∧
+      act 1500 b c ∧ c = ⟨b.notes, 1, 100, some (.valid 200)⟩ ∧
+      act 9000 c d ∧ d = ⟨[⟨1, 1⟩], 1, c.hoard - 75, c.outcome⟩ ∧
+      act 9001 d s ∧ s = ⟨[], 1, d.hoard - 25, d.outcome⟩ ∧
+      Runs ⟨loanSeen⟩ M .empty s ∧ s.hoard = 0 ∧ s.notes = [] ∧ s.outcome = some (.valid 200) := by
+  intro M act
+  have a : Step ⟨loanSeen⟩ M 1 .empty _ := .split .empty 2 rfl
+  have b : Step ⟨loanSeen⟩ M 2 _ _ := Step.merge (R := ⟨loanSeen⟩) (M := M) ⟨oneOfEach 2 2, 2, 200, none⟩ 1 (oneOfEach 2 1) (by unfold M; decide) (by unfold M; decide)
+  have c : Step ⟨loanSeen⟩ M 1500 _ _ := .resolve ⟨oneOfEach 2 1, 1, 100, none⟩ 200 rfl (by unfold M; decide) (by unfold M; decide) (by unfold M; exact (show MarketRule.Path.eval _ _ = _ by decide +kernel))
+  have d : Step ⟨loanSeen⟩ M 9000 _ _ := .redeem ⟨oneOfEach 2 1, 1, 100, some (.valid 200)⟩ [] [⟨1, 1⟩] ⟨0, 1⟩ _ rfl rfl
+  have e : Step ⟨loanSeen⟩ M 9001 _ _ := .redeem ⟨[⟨1, 1⟩], 1, 25, some (.valid 200)⟩ [] [] ⟨1, 1⟩ _ rfl rfl
+  exact ⟨_, _, _, _, _, a, rfl, b, rfl, c, rfl, d, rfl, e, rfl,
+    .step 1 a (.step 2 b (.step 1500 c (.step 9000 d (.step 9001 e (.refl _))))), rfl, rfl, rfl⟩
 
+#assert_std_axioms total_congr total_add total_mul total_zero total_one total_first total_split total_single total_mono total_cast total_steps
+  Basis.pay_le ofWeights_none tranche_pays atoms_mono mass_pos Market.has_a_leg supply_append claims_append supply_oneOfEach claims_by_leg
+  sets_are_worth claims_congr empty_sound Runs.sound Step.by_state Runs.by_state aggAlloc_nonneg payout_total
 #assert_std_axioms every_basis_is_cumulative ofWeights_near loan_comes_to bumps_total spline_local settlement payout_is_of_state anyone_settles pro_rata_failure_funded Step.sound hoard_is_claims
   hoard_solvent_all_outcomes note_is_redeemed every_note_has_an_exit set_leaves_any_time outcome_unique evidence_or_failure markets_apart leg_asset_names_leg
   prices_are_a_distribution batch_settles_against_hoard batch_is_surplus_optimal fair_prices_add_up categorical_prices_are_fair
