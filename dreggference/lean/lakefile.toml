@@ -276,3 +276,8 @@ root = "Dreggference.Evm.PlanCensus"
 [[lean_exe]]
 name = "opening-gas"
 root = "Dreggference.Evm.Cost.GasMain"
+
+# Dispute58 selections and terminal verdicts replayed against the Rust account transitions.
+[[lean_exe]]
+name = "dispute58-rounds"
+root = "Dispute58Rounds"
