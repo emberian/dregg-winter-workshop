@@ -2,7 +2,7 @@
 // The user's wallet, through its Wallet Standard features: the extension where it is installed, and otherwise the same wallet in this page, which
 // `keeper` makes, restores and removes. `Ledger` is the wallet's own way of working the network. Here it asks the wallet for signatures and proofs, and the
 // module without keys (`chain.ts`) for everything that needs none, so this page never holds a key.
-import { createSignal } from "solid-js";
+import { batch, createComputed, createSignal, on } from "solid-js";
 import walletStyle from "../wallet-ext/style.css?raw";
 import type { Core, Review } from "../wallet-ext/src/core";
 import { type Act, type Credential, type CredentialSummary, Doors, type Policy, type Presented, type Standing } from "../wallet-ext/src/credentials";
@@ -83,15 +83,16 @@ function listsAt(at: string, key: CryptoKey, still: () => boolean): Store {
   return sealedIn({ get: async k => JSON.parse(localStorage.getItem(at + k) ?? "null") ?? undefined, set: async (k, v) => { if (still()) localStorage.setItem(at + k, JSON.stringify(v)); } }, Promise.resolve(key));
 }
 
-function party(wallet: SolanaSquaredWallet, core: Core, network: Network, me: Me, shows: () => boolean, ours: boolean, handed: (admission: string) => void, lists: Store): Party {
+function party(wallet: SolanaSquaredWallet, core: Core, network: Network, me: Me, shows: () => boolean, ours: boolean, handed: (admission: string) => void, lists: Store, still: () => boolean): Party {
   let key: Promise<string> | undefined;
   return {
     core, account: me, lists: () => lists,
     network: async () => network,
     pins: async () => pinsOf(network),
     approve: async request => {
+      if (!still()) throw new Error("Wallet or network changed. Review the order again.");
       const answer = await approved(wallet, request);
-      if (typeof answer.admission === "string") handed(answer.admission);
+      if (still() && typeof answer.admission === "string") handed(answer.admission);
       return answer;
     },
     // A site sees no notes until the user says so in the wallet.
@@ -140,92 +141,137 @@ export function createSession(chain: Chain) {
     }
     return wallet;
   }
-  function left() { ledger = undefined; listsOf = undefined; setMe(undefined); setView(undefined); setSince(undefined); setShowing(false); setTrouble(undefined); }
+  let generation = 0, retry: ReturnType<typeof setTimeout> | undefined;
+  function left() {
+    ++generation;
+    clearTimeout(retry); clearTimeout(looks);
+    retry = looks = undefined;
+    reading = ledger = listsOf = undefined;
+    seen = ""; paying = false; payable.clear();
+    batch(() => {
+      setMe(undefined); setView(undefined); setSince(undefined); setShowing(false); setTrouble(undefined);
+      setElsewhere(undefined); setHanded(undefined); setWaits(false); setPasskeyed(false); setOpening(false);
+    });
+  }
+  // follow() clears the network before the next pin, even for another URL of the same vault.
+  // main resumes silently once that pin is available. Keep the wallet and its saved keys.
+  createComputed(on(chain.network, network => {
+    if (!network) { left(); setOpening(true); }
+  }, { defer: true }));
 
   /** Use the wallet that there is: the extension, which asks the user, or this browser's. Whether there was one. */
   async function connect(silent = false): Promise<boolean> {
     const network = chain.network();
     if (!network) throw new Error("There is no network to connect to yet.");
-    const w = installed(), account = (await w.features["standard:connect"].connect({ silent })).accounts[0];
+    const current = generation, w = installed(), account = (await w.features["standard:connect"].connect({ silent })).accounts[0];
+    if (current !== generation) return false;
     const passkey = await keeper?.ofPasskey();
+    if (current !== generation) return false;
     setWaits(passkey === "locked"); setPasskeyed(passkey !== undefined);
     if (!account) return false;
     setTrouble(undefined);
     const pinned = w.features["solanasquared:verifyZodaLight"].network(), of = { address: account.address, publicKey: hex(new Uint8Array(account.publicKey)) };
-    setElsewhere(pinned?.vault === network.vault ? undefined : pinned?.name ?? "no network");
+    const other = pinned?.vault === network.vault ? undefined : pinned?.name ?? "no network";
     // The wallet in this page has a key for them. An extension keeps its own list of what it did, and this page's are apart from it, under a key of this browser.
-    const local = keeper, key = local ? undefined : await browserKey(), still = () => me()?.address === of.address;
+    const local = keeper, key = local ? undefined : await browserKey(), core = other ? undefined : await checker();
+    if (current !== generation) return false;
+    const still = () => current === generation && me()?.address === of.address;
     const lists = listsOf = (vault: string) => local ? local.pageLists(placeOf(vault, of.address), still) : listsAt(placeOf(vault, of.address) + "beside/", key!, still);
-    ledger = elsewhere() ? undefined : new Ledger(party(w, await checker(), network, of, showing, keeper !== undefined, setHanded, lists(network.vault)), names);
-    setMe(of);
+    ledger = core ? new Ledger(party(w, core, network, of, showing, keeper !== undefined, setHanded, lists(network.vault), still), names) : undefined;
+    batch(() => { setElsewhere(other); setMe(of); });
     // Whoever is here on a network with private notes may soon wait for a proof about one.
     if (keeper && network.notes) ahead(keeper.warmSpend);
     // Reading them seals what an older page left in the clear, on every network of this site.
     if (local) for (const k of Object.keys(localStorage)) {
+      if (!still()) return false;
       const m = LISTS.exec(k);
       if (m?.[2] !== of.address) continue;
       const name = k.slice(m[0].length);
       if (["activity", "letters", "link", "names", "people", "way-out"].includes(name)) await local.pageLists(m[0], still).get(name);
     }
     // The names that this user saved are read before anybody is looked up.
-    if (ledger && network.oneTime) void ledger.people().catch(e => setTrouble(said(e)));
+    if (!still()) return false;
+    if (ledger && network.oneTime) void ledger.people().catch(e => { if (still()) setTrouble(said(e)); });
     await refresh();
-    return true;
+    return still();
   }
   /** On a visit: whoever has been here is let in without a question. */
   async function resume(): Promise<void> {
     // The Solana wallet signs again for a new network. Going on with the old keys would open an account here that it finds in no other browser.
     // On another network of this site the same key is good as it is.
-    const made = signedFor();
+    const current = generation, made = signedFor();
     if (made && made.at === chain.url() && made.vault !== chain.network()?.vault) { setOpening(false); return; }
     // Lists without their wallet are of somebody who signed out, or whose key the browser dropped: nobody here can go on with them, and the next one is not to read them.
-    try { if (!me() && !await connect(true) && keeper && !await keeper.exists()) forget(); } catch (e) { setTrouble(await keeper?.exists().catch(() => true) ? KEPT + said(e) : said(e)); } finally { setOpening(false); }
+    try {
+      if (!me() && !await connect(true) && keeper && !await keeper.exists() && current === generation && !me()) forget();
+    } catch (e) {
+      const kept = await keeper?.exists().catch(() => true);
+      if (current === generation) setTrouble(kept ? KEPT + said(e) : said(e));
+    } finally { if (current === generation) setOpening(false); }
   }
   /** Open a wallet in this page: a new one, that of a recovery code, the one that goes with the connected Solana wallet, or that of a passkey: the one that opened
    *  this browser's wallet last and otherwise a new one, or one that the user has. */
   async function start(from: "new" | "solana" | "passkey" | "my passkey" | { code: string }): Promise<void> {
+    const current = generation, network = chain.network();
+    if (!network) throw new Error("There is no network to connect to yet.");
+    const check = () => { if (current !== generation) throw new Error("Wallet or network changed. Open the wallet again."); };
     installed();
     if (!keeper) { if (!await connect()) throw new Error("The wallet gave no account."); return; }
     // A key that is here is never replaced by a new one: whatever kept it from opening, it may hold something, and is tried again.
     // One that waits for its passkey is made again by that passkey.
     if (typeof from === "string" && !waits() && await keeper.exists() && (from === "new" || trouble())) {
+      check();
       try { if (await connect()) return; } catch (e) { throw new Error(KEPT + said(e)); }
     }
-    if (from === "solana") await keeper.fromSolana(await solana.openingSignature(chain.network()!.vault));
-    else if (from === "passkey") await keeper.passkey(await keeper.ofPasskey() ? "here" : "new");
-    else if (from === "my passkey") await keeper.passkey("mine");
+    check();
+    if (from === "solana") {
+      const signature = await solana.openingSignature(network.vault);
+      check(); await keeper.fromSolana(signature);
+    } else if (from === "passkey") {
+      const mode = await keeper.ofPasskey() ? "here" : "new";
+      check(); await keeper.passkey(mode);
+    } else if (from === "my passkey") await keeper.passkey("mine");
     else if (from === "new") await keeper.keep();
     else await keeper.restore(from.code);
+    check();
     // A browser that is short of room, or Safari after a week without a visit, drops what a site stored, and the key with it. Some browsers grant this unasked.
     void navigator.storage?.persist?.().catch(() => false);
-    if (from === "solana") localStorage.setItem(SIGNED_FOR, JSON.stringify({ at: chain.url(), vault: chain.network()!.vault })); else localStorage.removeItem(SIGNED_FOR);
+    if (from === "solana") localStorage.setItem(SIGNED_FOR, JSON.stringify({ at: chain.url(), vault: network.vault })); else localStorage.removeItem(SIGNED_FOR);
     await connect();
+    check();
     const mine = me()?.address;
     if (typeof from === "object" && mine) { localStorage.setItem(SAVED, mine); setSaved(mine); }
   }
 
   /** Read once more what is there now. A reading that is under way may have begun before what was just done was noted, and would leave it "under way" until the next batch. */
-  async function again(): Promise<void> { await reading; await refresh(); }
+  async function again(): Promise<void> { const l = ledger; await reading; if (l && l === ledger) await refresh(); }
   function refresh(): Promise<void> {
-    return reading ??= (async () => {
-      if (!ledger || !wallet) return;
-      // Nor does a page ask for a passkey unasked: it says that the wallet is locked, and shows what it had.
-      setWaits(await keeper?.ofPasskey() === "locked");
-      if (waits() || !ledger) return;
-      // A locked wallet would ask for its passphrase; one that is asked for ever would never lock.
-      if (showing() && !keeper && !(await wallet.features["standard:connect"].connect({ silent: true })).accounts.length) return;
-      if (!ledger) return;
-      // One look that fails takes nothing from the page: it shows what it had, and says that it is not of now.
+    if (reading) return reading;
+    const l = ledger, w = wallet, current = generation;
+    if (!l || !w) return Promise.resolve();
+    const active = () => current === generation && l === ledger;
+    clearTimeout(retry); retry = undefined;
+    const pending: Promise<void> = (async () => {
       try {
-        const now = await ledger.overview(), had = view(), kept = <K extends "account" | "solana">(k: K) => bad(now[k]) !== undefined && had && bad(had[k]) === undefined ? had[k] : now[k];
+        const locked = await keeper?.ofPasskey() === "locked";
+        if (!active()) return;
+        setWaits(locked);
+        if (locked) return;
+        // A locked wallet would ask for its passphrase; one that is asked for ever would never lock.
+        if (showing() && !keeper && !(await w.features["standard:connect"].connect({ silent: true })).accounts.length) return;
+        if (!active()) return;
+        const now = await l.overview();
+        if (!active()) return;
+        // Keep the last good reading only within this session.
+        const had = view(), kept = <K extends "account" | "solana">(k: K) => bad(now[k]) !== undefined && had && bad(had[k]) === undefined ? had[k] : now[k];
         const there = good(now.account);
         if (there && since() === undefined) setSince(Number(there.seq));
         setView({ ...now, account: kept("account"), solana: kept("solana") }); setTrouble(had && bad(now.account));
-        // Solana was slow to answer: ask it again soon, and not only when a batch comes.
-        if (bad(now.solana)) setTimeout(() => void refresh(), 5_000);
-      } catch (e) { setTrouble(said(e)); }
-      void collect();
-    })().finally(() => { reading = undefined; });
+        if (bad(now.solana)) retry = setTimeout(() => { if (active()) void refresh(); }, 5_000);
+        void collect();
+      } catch (e) { if (active()) setTrouble(said(e)); }
+    })().finally(() => { if (reading === pending) reading = undefined; });
+    return reading = pending;
   }
 
   /** Have Solana pay what is due, where nobody else has. A network's faucet pays out what settles (`Faucet::pays_out`); when that has not for a while, the wallet
@@ -237,7 +283,10 @@ export function createSession(chain: Chain) {
     if (payable.get(due.id) === undefined) payable.set(due.id, Date.now());
     if (Date.now() - payable.get(due.id)! < 12_000 || BigInt(there.balance) < 10_000n) { clearTimeout(looks); looks = setTimeout(() => void refresh(), 3_000); return; }
     paying = true;
-    try { await ledger.claim(due.id); setView(await ledger.overview()); } catch { /* It has a button too, which says why not. */ } finally { paying = false; }
+    const l = ledger;
+    try { await l.claim(due.id); if (ledger === l) await again(); }
+    catch { /* It has a button too, which says why not. */ }
+    finally { if (ledger === l) paying = false; }
   }
 
   /** Read again what changed: called whenever the node's state or the vault moved. */
@@ -249,11 +298,22 @@ export function createSession(chain: Chain) {
   }
 
   const asset = () => chain.state()?.of?.asset ?? null;
-  /** Do it, and say what became of it. */
-  async function act(run: (l: Ledger) => Promise<Entry>): Promise<string> {
+  /** The journal entry is available before the next balance refresh. */
+  async function actEntry(run: (l: Ledger) => Promise<Entry>, waitForView = false): Promise<Entry> {
     // The list says what is under way as soon as it is.
-    const l = mine(), going = run(l), early = setTimeout(() => void refresh(), 150);
-    try { return plainly((await going).detail, asset()); } finally { clearTimeout(early); await again(); }
+    const l = mine(), early = setTimeout(() => { if (l === ledger) void refresh(); }, 150);
+    try { return await run(l); }
+    finally {
+      clearTimeout(early);
+      if (l === ledger) {
+        const next = again();
+        if (waitForView) await next;
+      }
+    }
+  }
+  async function act(run: (l: Ledger) => Promise<Entry>): Promise<string> {
+    const of = asset();
+    return plainly((await actEntry(run, true)).detail, of);
   }
 
   /** Where a Solana account is. It takes no wallet. */
@@ -330,7 +390,8 @@ export function createSession(chain: Chain) {
     preview: async (request: { policy: Policy; act: Act }): Promise<Review | undefined> => { feature(); return keeper?.preview(request); },
     handed,
     doors: () => new Doors(chain.node(), { present: async ({ policy, act }): Promise<Presented> => {
-      const { account, f } = feature(), { admission, ...rest } = await f.present({ account, policy, act }), made = { ...rest, admission: hex(admission) };
+      const current = generation, { account, f } = feature(), { admission, ...rest } = await f.present({ account, policy, act }), made = { ...rest, admission: hex(admission) };
+      if (current !== generation) throw new Error("Wallet changed. Check the credential again.");
       setHanded(made.admission);
       return made;
     } }),
@@ -341,7 +402,7 @@ export function createSession(chain: Chain) {
   return {
     find, looked, pieces, mint, handOn, people: () => mine().people(), save: (petname: string, again = false) => mine().save(petname, again), forget: (petname: string) => mine().forget(petname),
     passkeys, waits, ofPasskey: async () => await keeper?.ofPasskey() !== undefined,
-    credentials, asset, crossing, payment, payIn, me, view, trouble, elsewhere, showing, opening, connect, resume, start, solana, refresh, moved, act, ledger: mine,
+    credentials, asset, crossing, payment, payIn, me, view, trouble, elsewhere, showing, opening, connect, resume, start, solana, refresh, moved, act, actEntry, ledger: mine,
     /** Whether an exit that Solana can pay has waited longer than the network takes to pay it out. */
     overdue: (id: string) => { view(); return Date.now() - (payable.get(id) ?? Infinity) > 10_000; },
     /** Whether the account's address may be given out, and about how many seconds are left if not. */
@@ -357,7 +418,11 @@ export function createSession(chain: Chain) {
     hasExtension: () => extension() !== undefined && !keeper,
     holds,
     backup: () => { if (!keeper) throw new Error("The extension keeps the recovery code."); return keeper.backup(); },
-    async show() { setShowing(true); try { await wallet!.features["solanasquared:shielded"].notes(chain.state()!.of!); await again(); } catch (e) { setShowing(false); throw e; } },
+    async show() {
+      const l = mine(); setShowing(true);
+      try { await wallet!.features["solanasquared:shielded"].notes(chain.state()!.of!); if (l === ledger) await again(); }
+      catch (e) { if (l === ledger) setShowing(false); throw e; }
+    },
     /** Links and payments to names that nobody has taken, on the other networks of this site: signing out takes the only way to get them back. A payment whose letter did not go out is
      *  one too, though the list has it as failed: the node there says what is in each. */
     async openElsewhere(): Promise<{ name: string; count: number; lamports: bigint }[]> {

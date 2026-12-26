@@ -7,8 +7,9 @@ export type Reply = { ok: boolean; ms: number; lines: Record<string, string>; fa
 export function gateChecks() {
   const worker = new Worker(new URL("./gate.worker.ts", import.meta.url), { type: "module", name: "action-gate" });
   const waiting = new Map<number, (r: Reply) => void>();
-  let next = 0;
+  let next = 0, failure: string | undefined;
   const fail = (message: string) => {
+    failure = message;
     for (const done of waiting.values()) done({ ok: false, ms: 0, lines: {}, failed: message });
     waiting.clear();
   };
@@ -16,9 +17,10 @@ export function gateChecks() {
     waiting.get(data.id)?.(data.reply);
     waiting.delete(data.id);
   };
-  worker.onerror = () => fail("The verifier could not start.");
+  worker.onerror = worker.onmessageerror = () => fail("The verifier could not start.");
   return {
     run: (name: CheckName, ...parts: Uint8Array[]) => new Promise<Reply>(done => {
+      if (failure) return done({ ok: false, ms: 0, lines: {}, failed: failure });
       waiting.set(++next, done);
       worker.postMessage({ id: next, name, parts });
     }),

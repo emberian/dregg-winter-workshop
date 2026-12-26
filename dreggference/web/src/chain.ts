@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // The node this page reads, and what the page itself finds out about what it says. The wallet's WebAssembly module runs here without
 // any keys: it checks each header against the committee's entry that was pinned when the node was first seen.
-import { createSignal } from "solid-js";
+import { batch as update, createSignal } from "solid-js";
 import { Core } from "../wallet-ext/src/core";
 import { Node, type NodeState, baseUrl, behindRelays } from "../wallet-ext/src/node";
 import { fetched } from "../wallet-ext/src/prover";
@@ -156,7 +156,14 @@ export function createChain() {
   async function follow(at: string) {
     const mine = ++run;
     let node: Node, n: Network | undefined, socket: WebSocket | undefined, wake: (() => void) | undefined;
-    setLink({ is: "connecting" }); setRestarted(false); setStranger(undefined); setNetwork(undefined); setStatus(undefined); setState(undefined); setLight(undefined); setRound(undefined);
+    // Never publish a new URL alongside the previous node's network or settlement evidence.
+    lastSettled = undefined;
+    read.clear();
+    update(() => {
+      setUrl(at); setLink({ is: "connecting" }); setRestarted(false); setStranger(undefined);
+      setNetwork(undefined); setRuns(runsOf({})); setStatus(undefined); setState(undefined);
+      setLight(undefined); setRound(undefined); setSeen([]); setPace(SETTLES);
+    });
     try { node = new Node(at); } catch (e) { setLink({ is: "down", why: said(e) }); return; }
     let first: First | undefined = { status: asked<Status>(node, "/status"), state: node.state() };
     // The module is needed for all that follows. What fails here is asked again below, and said there.
@@ -168,6 +175,7 @@ export function createChain() {
     const listen = () => {
       const ws = socket = new WebSocket(node.url.replace(/^http/, "ws") + "/ws");
       ws.onmessage = ({ data }) => {
+        if (mine !== run) return;
         const e = JSON.parse(String(data)) as { event: string; seq?: number; kind?: string; detail?: string };
         if (e.event === "batch_certified") note(`The ${status()?.producers ? "producers" : "committee"} certified batch ${e.seq}`, e.seq);
         else if (e.event === "watchtower_alert") note(`Watchtower: ${e.detail}`);
@@ -194,7 +202,8 @@ export function createChain() {
         await look(node, mine, n, begins);
         if (mine === run) setLink({ is: "up" });
       } catch (e) { if (mine === run) setLink({ is: "down", why: said(e) }); }
-      if (mine === run && (link().is === "down" || light()?.hasOwnProperty("error")) && await replaced()) { location.reload(); return; }
+      if (mine === run && (link().is === "down" || light()?.hasOwnProperty("error")) && await replaced() && mine === run) { location.reload(); return; }
+      if (mine !== run) break;
       // By relays each look sends and brings half a megabyte, whatever it is.
       const hidden = await behindRelays(node.url).catch(() => true);
       await new Promise<void>(r => { const t = setTimeout(r, document.visibilityState === "visible" ? hidden ? 6_000 : 1_500 : 10_000); wake = () => { clearTimeout(t); r(); }; });
@@ -226,7 +235,7 @@ export function createChain() {
     arrived() { localStorage.removeItem(RESTARTED + network()?.vault); setRestarted(false); },
     node: () => new Node(url()),
     /** Read another node from now on. */
-    use(text: string) { const at = baseUrl(text, "node's address"); localStorage.setItem(NODE, at); setUrl(at); void follow(at); },
+    use(text: string) { const at = baseUrl(text, "node's address"); localStorage.setItem(NODE, at); void follow(at); },
     /** Pin the network that is at this address now. */
     accept() { const all = pins(); delete all[new Node(url()).url]; localStorage.setItem(PINS, JSON.stringify(all)); void follow(url()); },
     retry() { void follow(url()); },
