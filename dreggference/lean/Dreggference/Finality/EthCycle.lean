@@ -263,9 +263,11 @@ theorem decided {agg : Aggregate} {n : Network} {dom : Word} {e0 : Nat}
     (∃ s es, e.start a s ∧ Executed (Registered c Ps hf) s es f.state ∧
       (Clash H (L s) (L s0) es want ∨ (s ≠ s0 ∧ L s = L s0))) ∨
     Failure A (Registered c Ps hf) (fun _ _ _ _ => False) L H G k play κ count coins := by
-  rcases checked_request res ok s0 want len pinned with ⟨st, exec⟩ | other | fail
-  · exact .inl ⟨st, receipt_of_executed hdom he0 h hPs br bi hs0 exec claims⟩
-  · exact .inr (.inl other)
+  rcases checked_request res ok s0 want len pinned with ⟨⟨s, es, st, n, exec, roll⟩, only⟩ | fail
+  · rcases only s es n roll with ⟨rfl, rfl⟩ | clash | other
+    · exact .inl ⟨st, receipt_of_executed hdom he0 h hPs br bi hs0 exec claims⟩
+    · exact .inr (.inl ⟨s, es, st, exec, .inl clash⟩)
+    · exact .inr (.inl ⟨s, es, st, exec, .inr other⟩)
   · exact .inr (.inr fail)
 
 #assert_std_axioms stateOf_window stepBlocked_shape registered_step chain_of_executed

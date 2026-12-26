@@ -27,19 +27,19 @@ section Moves
 variable {P : Type} {cfg : Config} {be : Backend P} {H : Book.Comp} {Q : Book.Asked}
 
 /-- Of legs of different accounts each is accepted on its account as that was, and leaves it as it says. -/
-theorem legs_apart {tx : Digest} {slot : Nat} : ∀ {gs : List (Zkvm.SolanaSquared.Leg P)} {l l' : Ledger}, legAll be tx slot l gs = some l' → (gs.map (·.key)).Nodup →
+theorem legs_apart {tx : Digest} {slot : Nat} : ∀ {gs : List (Zkvm.SolanaSquared.Leg P)} {l l' : Ledger}, legAllCfg cfg be tx slot l gs = some l' → (gs.map (·.key)).Nodup →
     ∀ g ∈ gs, ∀ v, get g.key l = some (.vk v) → be.leg v.vk (v.states tx slot g) g.proof = true ∧ get g.key l' = some (.vk (v.after g))
   | [], _, _, _, _, g, m, _, _ => by cases m
   | x :: gs, l, l', h, nd, g, m, v, at_ => by
     simp only [List.map_cons, List.nodup_cons] at nd
-    simp only [legAll] at h
+    simp only [legAllCfg] at h
     split at h
     · cases h
     rename_i l₁ e
-    obtain ⟨u, gu, ok, _, rfl⟩ := leg_some e
+    obtain ⟨u, gu, ok, _, rfl⟩ := legCfg_some e
     rcases List.mem_cons.1 m with rfl | m
     · obtain rfl := Account.vk.inj (Option.some.inj (gu.symm.trans at_))
-      exact ⟨ok, by rw [legAll_other gs h nd.1, get_put, ite_eq_left rfl]⟩
+      exact ⟨ok, by rw [legAllCfg_other gs h nd.1, get_put, ite_eq_left rfl]⟩
     · have ne : x.key ≠ g.key := fun q => nd.1 (q ▸ List.mem_map_of_mem m)
       exact legs_apart h nd.2 g m v (by rw [get_put, ite_eq_right ne]; exact at_)
 

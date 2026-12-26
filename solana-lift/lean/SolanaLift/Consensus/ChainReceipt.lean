@@ -248,8 +248,8 @@ theorem slot_chain_is_execution {sched : List (Nat × Svm.Block)} {b : Svm.SlotB
     (hreg : Registered k P.parts) (hp : ex.pooled = P.pooled) (hnostep : P.key (k.digest .step) = none)
     (ext : ∀ κ, κ ≠ .step → k.Has κ → ∀ tape a g n y π, P.parts.verifier.recorded tape (k.digest κ) a g n y π →
       P.parts.verifier.accepts (k.digest κ) π →
-      (slotExp perm ex P k play bk rec.Rows bc tr).shell tape (k.digest κ) a g n y)
-    (closes : Closes P)
+      ex.openBad ∨ (slotExp perm ex P k play bk rec.Rows bc tr).shell tape (k.digest κ) a g n y)
+    (closes : Closes P) (hPoolBad : ∀ pf ms, P.poolBad pf ms → ex.openBad)
     (ok : Decision k (slotExp perm ex P k play bk rec.Rows bc tr) a fr κ count coins)
     (clean : ¬ Failure A (fun _ _ _ => False) (JoinRelation joinCircuit joinPorts) (leafDigest perm)
       (stepDigest perm) (joinDigest perm) k play κ count coins)
@@ -272,7 +272,7 @@ theorem slot_chain_is_execution {sched : List (Nat × Svm.Block)} {b : Svm.SlotB
   chain_received_roots_are_execution run finished noFork₀ sig₀ size₀ within trusted canonical noCollision
     hw received fin discipline leafEnds hbc
     (slot_residual perm ex P k play bk rec hmap good hs tr hjc hjp hjh hd z hsel hp2 hp4 hk2 hk4 h2 h4 hg hgj
-      hreg hp hnostep ext closes)
+      hreg hp hnostep ext closes hPoolBad)
     ok clean (fun _ h => h) hcp ends len
 
 end SlotRegistration
