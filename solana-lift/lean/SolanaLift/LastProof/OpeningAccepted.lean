@@ -173,7 +173,7 @@ private theorem prior (p : Plan) (i : Nat) (hi : i < p.rounds.length) :
     getElem!_pos p.rounds i hi, Option.toList_some, List.map_append, List.sum_append,
     List.map_cons, List.map_nil, List.sum_cons, List.sum_nil, Nat.add_zero]
 
-private theorem through_eq (p : Plan) (L : Lay) (claim i : Nat) (E : Env) (I : Bytes)
+theorem through_eq (p : Plan) (L : Lay) (claim i : Nat) (E : Env) (I : Bytes)
     (σ : VSt) (sep : claim + 24 ≤ L.x) (b : Nat) (hb : b < 2 ^ (p.rounds[i]!).k) :
     (runV E I (throughFolds p L claim i) σ).elts (L.table + 24 * b) =
       some (eqTab (alphas p i I σ.dig (p.rounds[i]!).k) b) := by
@@ -379,7 +379,7 @@ private theorem read_ood (p : Plan) (i : Nat) (I : Bytes) (W : Words) (d : Block
   · rw [ite_eq_right h]
     exact ⟨rfl, rfl, rfl, fun k => absurd k h⟩
 
-private theorem previous_ok {p : Plan} {L : Lay} {claim : Nat} {E : Env} {I : Bytes} {σ : VSt}
+theorem previous_ok {p : Plan} {L : Lay} {claim : Nat} {E : Env} {I : Bytes} {σ : VSt}
     (env : E.p = p) (ok : (runV E I (openL p proofAt proofAt rootTable.size claim L) σ).ok)
     (hf : (runV E I (openL p proofAt proofAt rootTable.size claim L) σ).facts)
     (sep : claim + 24 ≤ L.x) (roots : LoadedRoots I) (hc : ¬ Clash p L claim E I σ)
@@ -460,7 +460,8 @@ theorem checked_phases {p : Plan} {L : Lay} {claim : Nat} {E : Env} {I : Bytes} 
 end SolanaLift.LastProof.OpeningRun
 
 #assert_std_axioms SolanaLift.LastProof.OpeningRun.emitted_queries SolanaLift.LastProof.OpeningRun.tooth_wrong_draw
-  SolanaLift.LastProof.OpeningRun.folded
+  SolanaLift.LastProof.OpeningRun.folded SolanaLift.LastProof.OpeningRun.through_eq
+  SolanaLift.LastProof.OpeningRun.previous_ok
   SolanaLift.LastProof.OpeningRun.first_caps
   SolanaLift.LastProof.OpeningRun.last_values
   SolanaLift.LastProof.OpeningRun.checked_phases
