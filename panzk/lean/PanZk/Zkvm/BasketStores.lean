@@ -643,6 +643,8 @@ theorem tooth_store_alone {M : Market} {accts : List Nat} {now : Nat} {s t : Sta
   have := x.settled a
   simp only [moved, ite_true] at this; omega
 
+#assert_std_axioms total_add total_one total_zero total_moved total_congr Spread.runs FillsAll.fills FillsAll.isOpen FillsAll.fewer FillsAll.give
+  restOf_append restOf_nonneg PartStep.sound
 #assert_std_axioms stores_are_the_port stores_hold_the_claims OpenStep.step passed_over_for_more_alone never_more_than_most room_for_more resolved_waits_for_nobody two_stores_run
   replacement_steps Entry.Open.cons tooth_unrecorded_replacement tooth_replacement_refund FillsAll.no_waiting tooth_a_step_that_resolves_nobody tooth_store_alone a_cleared_batch_resolves open_resolve_is_still parts_are_backed bundle_enters_in_parts tooth_part_twice
 

@@ -643,6 +643,7 @@ theorem stands (cfg : Config) (k : Key) (vk : Digest) (floor : Option Digest) (s
 
 end Example
 
+#assert_std_axioms net_absent net_of_mem keys_bump tidy_bump tidy_adjust touched_solvent legFlow_le Example.clockCom_toNat
 #assert_std_axioms portSolvent_of Stands.after leg_stands step_is_taken tick_is_taken claim_is_taken leg_is_met
   other_accounts_cover handed_in_was_held sole_payer_covers_receipt tooth_balanced_overdraft_refused
   named_requires_consent tooth_destination_cannot_change claim_is_delivered
