@@ -10,10 +10,13 @@ whatever the transaction is. With the soundness of `InferenceGateCircuit` and a 
 for the three circuits (`GateProofs`, of the proofs an action shows), the kernel theorems of `InferenceActionGate` hold of this gate with no
 hypothesis about a circuit:
 
-* `gate_release` identifies the accepted debit and payment message. When its transfer runs,
-  the recipient gains the full amount on a timely clean verdict or after review.
+* `gate_release` identifies the accepted debit and payment message. Recipient credit uses
+  transfer execution and binding of this transaction's message. `transferBackend` supplies
+  the execution premise for the checked Lean adapter. Equivalence to the Rust verifier's
+  conservation check is separate.
 * `gate_fallback` constructs a fresh transaction for a late cell when a reserved name is
-  available and the slot fits the circuit.
+  available and the slot fits the circuit. `kernel_fallback` obtains one from gate-only
+  legacy messages with distinct 64-bit nonces, or exhibits a collision in that list.
 
 The trace is built gadget by gadget (`Can`): each row defines its word from words before it, so a trace of what was built
 so far extends to the next.
@@ -787,6 +790,42 @@ theorem transfer_credit {P : Type} {be : Backend P} {cfg : Config} {s s' : L2Sta
     exact get_putAll _ _ distinct mem
   · rw [creditTo_holds credit, ite_eq_left rfl, amount_eq]
 
+/-- A checked instruction supplies the payment opening used by the gate.
+The recipient is a canonical ledger address and the amount is in circuit range. -/
+theorem GateTransfer.pays {t : GateTransfer} {st : SolanaSquared.SvmStatement}
+    (ok : t.check st = true) :
+    Pays t.gate st.tx t.payee.toNat t.amount.toNat ∧
+      recipientKey (addressWords t.payee) = t.payee ∧ t.amount.toNat < 2 ^ 48 := by
+  simp only [GateTransfer.check, Bool.and_eq_true, decide_eq_true_eq] at ok
+  obtain ⟨tx, checked⟩ := ok
+  split at checked
+  · obtain ⟨_, _, _, _, _, _, _, addr, _, _, bound, _⟩ := of_decide_eq_true checked
+    exact ⟨⟨addressWords t.payer, limbs 4 t.lifetime.toNat, rfl, rfl, tx⟩, addr, bound⟩
+  · cases checked
+
+/-- A successful builtin transfer in the restricted backend supplies both
+the exact payment opening and the increase at the address it names. -/
+theorem paid_and_credited {P : Type} {be : Backend P} {read : P → GateTransfer}
+    {cfg : Config} {s s' : L2State} {e : Exec P} {p : P}
+    (h : apply cfg (transferBackend be read) s (.exec e) = some s')
+    (builtin : e.evidence = .builtin p) (writes : e.writes ≠ []) :
+    let t := read p
+    Pays t.gate e.tx t.payee.toNat t.amount.toNat ∧
+      ∃ old new, get t.payee s.accounts = some old ∧ get t.payee s'.accounts = some new ∧
+        net new.holds native = net old.holds native + (t.amount.toNat : Int) := by
+  intro t
+  have accepted := (clear_some (exec_clears h).2).2.1.resolve_left writes
+  rw [builtin] at accepted
+  change (be.builtin (SolanaSquared.statementOf s e) p && t.check (SolanaSquared.statementOf s e)) = true at accepted
+  simp only [Bool.and_eq_true] at accepted
+  have checked : t.check (SolanaSquared.statementOf s e) = true := accepted.2
+  obtain ⟨payment, address, bound⟩ := GateTransfer.pays checked
+  have credit := transfer_credit h (p := addressWords t.payer) (r := addressWords t.payee)
+    (life := limbs 4 t.lifetime.toNat) (k := t.gate) rfl rfl rfl bound
+    (TransferWrites.of_execution h builtin writes)
+  rw [address] at credit
+  exact ⟨payment, credit⟩
+
 /-- Compare any executed message with the withdrawal's payment. If the balance fails
 to rise, there are two different messages with this very transaction digest. -/
 theorem transfer_credit_or_collision {P : Type} {be : Backend P} {cfg : Config} {s s' : L2State} {e : Exec P}
@@ -890,8 +929,9 @@ structure FallbackNames (cfg : Config) (k : Key) (pool : List Digest) : Prop whe
   names : ∀ tx ∈ pool, cfg.names tx = some [k]
 
 open PanZk.Zkvm.SolanaSquared.Book in
-/-- **The book's reading of digests reserves names for every account**: one for each salt, of the transaction that names that account
-alone. Distinct salts give distinct names, or the hash is broken. -/
+/-- A naming fact for the step book alone. Distinct salts whose blocks were
+asked give distinct names under its binding hypothesis. This does not establish
+acceptance of gate proofs in step form. Kernel messages use `of_kernel` below. -/
 theorem FallbackNames.of_book {H : Comp} {Q : Asked} {cfg : Config} (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {k : Dg} {salts : List Dg}
     (distinct : salts.Nodup) (asked : ∀ x ∈ salts, ChainIn H Q Dg.zero [x, k]) :
     FallbackNames cfg (wide k) (salts.map fun x => wide (chain H [x, k])) where
@@ -904,6 +944,122 @@ theorem FallbackNames.of_book {H : Comp} {Q : Asked} {cfg : Config} (nb : ¬ Bro
     intro tx m
     obtain ⟨x, hx, rfl⟩ := List.mem_map.1 m
     exact bc.names x [k] (asked x hx)
+
+/-! ### Kernel messages
+
+`evidence::message(chain, nonce, &gate, &[])` names one writable signer and
+no instructions. Its lifetime is the low 24 bytes of the instance digest and
+a little-endian nonce. Only the gate leg is run, so no ordinary write, fee
+or signature evidence is needed. -/
+
+/-- The 69-byte legacy message, with the gate itself in the payer position. -/
+def gateMessage (chainId : Digest) (k : Key) (nonce : BitVec 64) : List UInt8 :=
+  [1, 0, 0, 1] ++ (addressWords k).flatMap le8 ++ (limbs 3 chainId.toNat).flatMap le8 ++ le8 nonce ++ [0]
+
+/-- System, the bridge (`SolanaSquared bridge program v1.`), and deployed programs
+are omitted by `ledger_accounts` even with an empty list of called accounts. -/
+def programKeys (deployed : List Key) : List Key :=
+  0#400 :: 0x2e3176206d6172676f7270206567646972622064657261757153616e616c6f53#400 :: deployed
+
+private def readLE (bs : List UInt8) : BitVec 64 := limbOfBytes (byteAt bs) 0
+
+private theorem readLE_word (x : BitVec 64) : readLE (le8 x) = x := by
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  rw [readLE, limbOfBytes_bit _ _ i hi, blockBit, Nat.mul_zero, Nat.zero_add,
+    byteAt_le8 x _ (by omega), byteOf_bit _ _ _ (by omega), show 8 * (i / 8) + i % 8 = i by omega]
+
+private def readGateKey (msg : List UInt8) : Key :=
+  recipientKey [readLE ((msg.drop 4).take 8), readLE ((msg.drop 12).take 8),
+    readLE ((msg.drop 20).take 8), readLE ((msg.drop 28).take 8)]
+
+private def readNonce (msg : List UInt8) : BitVec 64 := readLE ((msg.drop 60).take 8)
+
+/-- The decoder checks the entire encoding, including the instance and the empty
+instruction list, then applies the ledger's program exclusion to the decoded key. -/
+def gateAccounts (chainId : Digest) (deployed : List Key) (msg : List UInt8) : Option (List Key) :=
+  let k := readGateKey msg
+  if gateMessage chainId k (readNonce msg) = msg then
+    some (if k ∈ programKeys deployed then [] else [k])
+  else none
+
+private theorem readNonce_message (chainId : Digest) (k : Key) (n : BitVec 64) :
+    readNonce (gateMessage chainId k n) = n := readLE_word n
+
+private theorem readKey_message (chainId : Digest) {k : Key} (n : BitVec 64)
+    (address : recipientKey (addressWords k) = k) : readGateKey (gateMessage chainId k n) = k := by
+  let a := addressWords k
+  change recipientKey [readLE (le8 a[0]!), readLE (le8 a[1]!), readLE (le8 a[2]!), readLE (le8 a[3]!)] = k
+  rw [readLE_word, readLE_word, readLE_word, readLE_word]
+  exact address
+
+theorem gateAccounts_message {chainId : Digest} {deployed : List Key} {k : Key}
+    (address : recipientKey (addressWords k) = k) (n : BitVec 64) :
+    gateAccounts chainId deployed (gateMessage chainId k n) =
+      some (if k ∈ programKeys deployed then [] else [k]) := by
+  simp only [gateAccounts, readKey_message _ _ address, readNonce_message, ite_true]
+
+/-- The digest-indexed names table for a list of gate-only kernel messages.
+As in the batch's map, the last occurrence of the digest supplies the message. -/
+def gateTable (chainId : Digest) (deployed : List Key) (msgs : List (List UInt8)) (tx : Digest) : Option (List Key) :=
+  (msgs.reverse.find? fun m => txDigest m == tx).bind (gateAccounts chainId deployed)
+
+private theorem gateTable_names {chainId : Digest} {deployed : List Key} {k : Key}
+    {msgs : List (List UInt8)} (all : ∀ m ∈ msgs, gateAccounts chainId deployed m = some [k])
+    {m : List UInt8} (mem : m ∈ msgs) : gateTable chainId deployed msgs (txDigest m) = some [k] := by
+  unfold gateTable
+  cases found : msgs.reverse.find? (fun x => txDigest x == txDigest m) with
+  | none => exact absurd (List.find?_eq_none.mp found m (List.mem_reverse.mpr mem)) (by simp)
+  | some x => exact all x (List.mem_reverse.mp (List.mem_of_find?_eq_some found))
+
+/-- The only collision alternative concerns two distinct messages actually listed. -/
+def MessageCollision (msgs : List (List UInt8)) : Prop :=
+  ∃ a ∈ msgs, ∃ b ∈ msgs, a ≠ b ∧ txDigest a = txDigest b
+
+/-- **Distinct lifetimes reserve distinct gate transactions** in the kernel's names table,
+or two different listed legacy messages have the same digest. No global binding premise. -/
+theorem FallbackNames.of_kernel {chainId : Digest} {deployed : List Key} {k : Key}
+    (address : recipientKey (addressWords k) = k) (ordinary : k ∉ programKeys deployed)
+    {nonces : List (BitVec 64)} (distinct : nonces.Nodup) (cfg : Config) :
+    let msgs := nonces.map (gateMessage chainId k)
+    FallbackNames { cfg with names := gateTable chainId deployed msgs } k (msgs.map txDigest) ∨
+      MessageCollision msgs := by
+  intro msgs
+  by_cases collision : MessageCollision msgs
+  · exact .inr collision
+  refine .inl ⟨?_, ?_⟩
+  · unfold List.Nodup at distinct ⊢
+    unfold msgs
+    rw [List.pairwise_map, List.pairwise_map]
+    refine List.Pairwise.imp_of_mem (fun {a b} ha hb ne eq => collision ?_) distinct
+    refine ⟨_, List.mem_map_of_mem ha, _, List.mem_map_of_mem hb, fun same => ne ?_, eq⟩
+    simpa only [readNonce_message] using congrArg readNonce same
+  · intro tx ht
+    obtain ⟨m, hm, rfl⟩ := List.mem_map.mp ht
+    refine gateTable_names (fun x hx => ?_) hm
+    obtain ⟨n, -, rfl⟩ := List.mem_map.mp hx
+    rw [gateAccounts_message address, ite_eq_right ordinary]
+
+set_option exponentiation.threshold 512 in
+/-- Deploying the same address as a program removes it from the names table,
+even though the gate-only message still decodes and has the same bytes. -/
+#tooth tooth_fallback_program_key :
+    ∀ (chainId : Digest) (n : BitVec 64),
+    let msg := gateMessage chainId 1#400 n
+    msg.length = 69 ∧ gateAccounts chainId [] msg = some [1#400] ∧
+      gateAccounts chainId [1#400] msg = some [] := by
+  intro chainId n msg
+  have addr : recipientKey (addressWords 1#400) = 1#400 := by kernel_decide
+  refine ⟨rfl, ?_, ?_⟩
+  · unfold msg; rw [gateAccounts_message addr, ite_eq_right (by decide)]
+  · unfold msg; rw [gateAccounts_message addr, ite_eq_left (by decide)]
+
+/-- A message for the wrong instance fails the lifetime check, even when
+the key and the final eight bytes of the lifetime are unchanged. -/
+#tooth tooth_fallback_wrong_instance :
+    let msg := gateMessage 1#400 1#400 0#64
+    gateAccounts 1#400 [] msg = some [1#400] ∧ gateAccounts 0#400 [] msg = none := by
+  kernel_decide
 
 /-- Counting just the used names in the pool suffices, even when other accounts
 have already executed many more transactions than there are fallback names. -/
@@ -957,8 +1113,56 @@ theorem gate_fallback {P : Type} {be : Backend P} {S : Setup} {cfg : Config} {s 
   rw [fall]
   exact unlock
 
+set_option exponentiation.threshold 512 in
+/-- **A gate can construct its own fallback in the kernel.** Try distinct
+lifetimes, more than the number of transactions already consumed. On success,
+supply only the chosen fresh message in the transaction's names table. -/
+theorem kernel_fallback {P : Type} {be : Backend P} {S : Setup} (cfg : Config)
+    {s : L2State} {k : Key} {v : VkAccount} (g : get k s.accounts = some (.vk v))
+    (hb : FallbackProves be S v.vk) (funds : solvent v.port = true) (vault : solvent s.vault = true)
+    {b : Cell} (open_ : v.commitment = b.digest) (wait : Waiting b)
+    (late : b.deadline.toNat < s.slot) (hs : s.slot < 2 ^ 62)
+    (chainId : Digest) {deployed : List Key} (address : recipientKey (addressWords k) = k)
+    (ordinary : k ∉ programKeys deployed) {nonces : List (BitVec 64)}
+    (distinct : nonces.Nodup) (room : s.done.length < nonces.length) (ev : Evidence P) :
+    let msgs := nonces.map (gateMessage chainId k)
+    (∃ m ∈ msgs, txDigest m ∉ s.done ∧ ∃ p s',
+      apply { cfg with names := gateTable chainId deployed [m] } be s
+        (.exec ⟨txDigest m, [], ev, [⟨k, (fallenCell S s.slot b).digest, [], p, 0⟩], [], 0⟩) = some s' ∧
+      get k s'.accounts = some (.vk { v with commitment := (fallenCell S s.slot b).digest, nonce := v.nonce + 1 }) ∧
+      InferenceGate.Step S.timing s.slot 0 (view S b) (view S (fallenCell S s.slot b)) 0 ∧
+      (fallenCell S s.slot b).status = 3#64 ∧ s.slot + S.review ≤ (fallenCell S s.slot b).unlockAt.toNat) ∨
+    MessageCollision msgs := by
+  intro msgs
+  rcases FallbackNames.of_kernel (chainId := chainId) address ordinary distinct cfg with names | collision
+  · have capacity : (s.done.filter fun tx => (msgs.map txDigest).contains tx).length < (msgs.map txDigest).length := by
+      apply Nat.lt_of_le_of_lt (List.length_filter_le _ _)
+      simpa only [msgs, List.length_map] using room
+    obtain ⟨tx, mem, fresh, -⟩ := names.fresh (done := s.done) capacity
+    obtain ⟨m, hm, rfl⟩ := List.mem_map.mp mem
+    have one : FallbackNames { cfg with names := gateTable chainId deployed [m] } k [txDigest m] := by
+      refine ⟨by simp, fun t mt => ?_⟩
+      obtain rfl := List.mem_singleton.mp mt
+      refine gateTable_names (fun x hx => ?_) List.mem_cons_self
+      obtain rfl := List.mem_singleton.mp hx
+      obtain ⟨n, -, rfl⟩ := List.mem_map.mp hm
+      rw [gateAccounts_message address, ite_eq_right ordinary]
+    have empty : s.done.filter (fun t => [txDigest m].contains t) = [] := by
+      apply List.eq_nil_iff_forall_not_mem.mpr
+      intro t mt
+      obtain ⟨mem, yes⟩ := List.mem_filter.mp mt
+      obtain rfl := List.mem_singleton.mp (List.contains_iff_mem.mp yes)
+      exact fresh mem
+    obtain ⟨t, mt, -, -, run⟩ := gate_fallback g hb funds vault open_ wait late hs one (by rw [empty]; exact Nat.zero_lt_succ 0) ev
+    obtain rfl := List.mem_singleton.mp mt
+    exact .inl ⟨m, hm, fresh, run⟩
+  · exact .inr collision
+
+#assert_std_axioms readLE_word readNonce_message readKey_message gateAccounts_message gateTable_names
+  FallbackNames.of_kernel tooth_fallback_program_key tooth_fallback_wrong_instance kernel_fallback
+
 #assert_std_axioms fallback_complete substituted_payee gate_key written_ledger transfer_credit transfer_credit_or_collision
-#assert_std_axioms TransferWrites.of_builtin TransferWrites.of_execution tooth_transfer_without_writes FallbackNames.of_book
+#assert_std_axioms GateTransfer.pays paid_and_credited TransferWrites.of_builtin TransferWrites.of_execution tooth_transfer_without_writes FallbackNames.of_book
 #assert_std_axioms tooth_transfer_executes gate_release FallbackNames.fresh tooth_duplicate_fallback_name gate_fallback
 
 end PanZk.Zkvm.InferenceGateComplete
