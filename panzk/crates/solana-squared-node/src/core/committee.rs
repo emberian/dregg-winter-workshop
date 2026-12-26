@@ -77,7 +77,7 @@ pub(super) struct Seat {
     slots: Vec<Vec<Secret>>,
     /// Its keys of the tickets that are used once, and its share of the key that orders of the flow curve are encrypted to.
     tickets: Option<Keys>,
-    flow: Option<FlowSeatSecret>,
+    flow: Option<Box<FlowSeatSecret>>,
     /// Optional epoch `QAx` one-time hash signer used automatically whenever the active roster exceeds 27 seats.
     qax: Option<SeatQAxSigner>,
     /// Votes it was asked for where there are many producers: another block may still come that everybody takes.
@@ -139,6 +139,17 @@ fn own(members: &mut BTreeMap<u64, Member>, epoch: u64) -> Result<&mut Member, S
     members.get_mut(&epoch).ok_or_else(|| format!("this member has no keys of epoch {epoch}"))
 }
 
+/// The member's share of the flow key from its file. A share is some hundred kilobytes, and reading it makes copies of it on the stack: that is done on one of its own, since a node is also opened on threads
+/// whose stack has two megabytes in all.
+fn flow_share(f: &std::path::Path) -> Result<Box<FlowSeatSecret>, String> {
+    let mut b = std::fs::read(f).map_err(|e| format!("{}: {e}", f.display()))?;
+    let read = || FlowSeatSecret::from_bytes(&b).map(Box::new);
+    let of = std::thread::scope(|t| std::thread::Builder::new().stack_size(16 << 20).spawn_scoped(t, read).map(|t| t.join()));
+    b.fill(0);
+    let of = of.map_err(|e| format!("a thread: {e}"))?.map_err(|_| format!("{}: reading it failed", f.display()))?;
+    of.map_err(|e| format!("{}: {e:?}", f.display()))
+}
+
 impl Seat {
     pub(super) fn open(c: &mut Common, cfg: &RoleConfig, index: u32, key: SigningKey, said: ReplayState) -> Result<Self, String> {
         // Who was given its seat later may not have the state yet that says so. It is the state's to say in which epochs it is a member, and it says nothing in the others.
@@ -180,10 +191,7 @@ impl Seat {
             }
             // It is for the first epoch, as they are, and beside that epoch's secret.
             if let (Some(f), Some(key)) = (&cfg.flow_secret_file, c.env.pool.as_ref().and_then(|p| p.flow_key.as_ref())) {
-                let mut b = std::fs::read(f).map_err(|e| format!("{}: {e}", f.display()))?;
-                let of = FlowSeatSecret::from_bytes(&b);
-                b.fill(0);
-                let of = of.map_err(|e| format!("{}: {e:?}", f.display()))?;
+                let of = flow_share(f)?;
                 if u32::from(of.seat) != index || !of.is_of(key) {
                     return Err(format!("{}: not this member's share of the network's flow key", f.display()));
                 }
