@@ -1216,14 +1216,21 @@ fn a_state_longer_than_any_message_is_followed_and_joined() {
         n += 1;
     }
 
+    let at = |s: &Sim, p: PeerId| s.nodes[&p].as_ref().and_then(|n| n.view().map(|v| (v.state.seq, v.state.ledger.commitment())));
     let came = |s: &Sim, p: PeerId| s.parts.get(&p).map_or(0, Vec::len);
     s.up(light);
     s.up(member);
     s.until("some parts of the state", 60_000, |s| came(s, member) >= parts / 3);
+    // Until it has the ledger it does not answer out of the one of the genesis, by which nobody has an account or a note.
+    assert!(at(&s, light).is_none());
+    let account_key = panzk_zkvm::solana_squared::step::claims::key_of(&recipient(0));
+    for of in [RpcRequest::GetDeskState, RpcRequest::GetAccountLightProof { account_key }, RpcRequest::GetNoteHistory { had: [0; 3] }] {
+        let id = s.ask(light, of);
+        assert!(matches!(&s.replies[&id], Err(e) if e.starts_with("it does not have the state of this ledger yet")));
+    }
     s.down(member, false);
     s.run(1_000);
     s.up(member);
-    let at = |s: &Sim, p: PeerId| s.nodes[&p].as_ref().and_then(|n| n.view().map(|v| (v.state.seq, v.state.ledger.commitment())));
     let there = |s: &Sim| s.sequencer().and_then(NodeCore::view).map(|v| (v.state.seq, v.state.ledger.commitment()));
     for p in [light, member] {
         s.until("the state", 120_000, |s| at(s, p).is_some() && at(s, p) == there(s));

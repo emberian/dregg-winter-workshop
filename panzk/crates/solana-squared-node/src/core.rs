@@ -1433,6 +1433,17 @@ impl Common {
 
     // --- Answers to wallets ---
 
+    /// Why this node cannot say what the ledger holds. One that begins with an empty disk has the genesis ledger until it is told of a later one, and by that an account that somebody has is not there. It is
+    /// the ledger only where L1 says that no batch is settled.
+    fn lacks_state(&self) -> Option<String> {
+        match (&self.l1, self.view()) {
+            (Some(l), None) if l.frozen => Some("this node does not have the state the vault was frozen in".into()),
+            (Some(l), None) if l.seq == 0 => None,
+            (_, None) => Some(format!("{} the state of this ledger yet: ask again", crate::health::LACKS)),
+            _ => None,
+        }
+    }
+
     /// A child of this ledger, as the last certified batch left it.
     fn child(&self, n: u32) -> Result<Value, String> {
         let (c, s) = (self.env.child(n)?, self.state());
@@ -1550,9 +1561,8 @@ impl Common {
 
     /// An account with what shows it, which has passed the light client's own check here.
     fn account_proof(&self, key: &Root) -> Result<Value, String> {
-        let frozen = self.l1.as_ref().is_some_and(|l| l.frozen);
-        if frozen && self.view().is_none() {
-            return Err("this node does not have the state the vault was frozen in".into());
+        if let Some(why) = self.lacks_state() {
+            return Err(why);
         }
         let Some(v) = self.view() else { return Ok(Value::Null) };
         let held = wide(key)[..32].try_into().ok().and_then(|k: [u8; 32]| v.state.svm.get(&k));
@@ -2034,6 +2044,13 @@ impl NodeCore {
 
     fn rpc(&mut self, req_id: u64, req: RpcRequest) -> Result<Effects, String> {
         let c = &mut self.common;
+        let of_state = matches!(req, RpcRequest::GetDeskState | RpcRequest::GetDeskStateSince { .. } | RpcRequest::GetNoteHistory { .. } | RpcRequest::QuoteAmm { .. } | RpcRequest::GetMarkets
+            | RpcRequest::QuoteMarket { .. } | RpcRequest::GetAccountLightProof { .. } | RpcRequest::GetChild { .. } | RpcRequest::GetLedger { .. } | RpcRequest::GetNames { .. }
+            | RpcRequest::GetLetters { .. } | RpcRequest::GetStudio { .. } | RpcRequest::GetDoors { .. } | RpcRequest::GetPoolBuckets { .. } | RpcRequest::JudgeVerifier { .. }
+            | RpcRequest::JudgeImprovement { .. });
+        if let Some(why) = c.lacks_state().filter(|_| of_state) {
+            return Ok(vec![NodeEffect::RpcReply { req_id, resp: RpcResponse::Err(why) }]);
+        }
         let answer = match req {
             RpcRequest::Health => Ok(json!({ "status": "ready", "role": self.role.as_str() })),
             RpcRequest::Status => Ok(self.status()),
