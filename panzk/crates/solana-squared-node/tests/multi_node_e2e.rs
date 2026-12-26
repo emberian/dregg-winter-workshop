@@ -796,6 +796,18 @@ fn members_sign_only_what_they_locked(n: &Net, events: &Events, t: &Treasury, c:
     // The same lock with the batch it is of has all four signatures, so it was the upgrade that had none.
     let good = settled(honest.batch.clone(), honest.proofs.clone(), &honest.place).0;
     assert_eq!(good.header, honest.header);
+    // But not under a header that commits to other data. The opening is good for that header, and each member publishes what the batch has for itself.
+    let mut other = good.clone();
+    other.data[0] ^= 1;
+    let (zoda, coded) = panzk_zkvm::solana_squared::batch::publish(&other.data).unwrap();
+    other.header.zoda = zoda;
+    other.availability = panzk_zkvm::solana_squared::batch::Availability::open(&other.header, &other.data, &coded).unwrap();
+    assert!(other.availability.binds(&other.header, &other.data));
+    let msg = ask(&other, &honest.after);
+    for i in 0..4 {
+        let why = to_member(i, &msg).unwrap_err();
+        assert!(why.contains("not of the batch that was locked"), "member {i}: {why}");
+    }
     let msg = ask(&good, &honest.after);
     for i in 0..4 {
         let [WireMsg::HeaderSignatureReply { member, header_bytes_hex, signature_hex, .. }] = &to_member(i, &msg).unwrap()[..] else { panic!("member {i} does not sign") };
