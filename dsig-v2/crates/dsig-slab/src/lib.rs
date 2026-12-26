@@ -72,6 +72,7 @@ mod lean_arena;
 mod native;
 mod seal_lean;
 pub mod micro_voleith;
+pub mod mosaic_vk;
 pub mod piop;
 pub mod quad;
 pub mod pointer_link;

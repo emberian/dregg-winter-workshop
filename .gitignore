@@ -1079,6 +1079,11 @@ dreggference/web/public/*.wasm
 /dsig-v2/crates/dsig-slab/descriptors/surface_round61.calls
 /dsig-v2/crates/dsig-slab/descriptors/surface_round61.slbc
 /dsig-v2/crates/dsig-slab/descriptors/surface_round61.slrn
+/dsig-v2/crates/dsig-slab/descriptors/surface_books.mosvk
+/dsig-v2/crates/dsig-slab/descriptors/surface_finance14.mosvk
+/dsig-v2/crates/dsig-slab/descriptors/surface_mul6.mosvk
+/dsig-v2/crates/dsig-slab/descriptors/surface_pay3.mosvk
+/dsig-v2/crates/dsig-slab/descriptors/surface_round61.mosvk
 /panzk/crates/panzk-xorand/artifacts/sha256.xorand
 /panzk/crates/panzk-passkey/artifacts/cdj_dfa.dsig.cbor
 /panzk/crates/panzk-passkey/artifacts/cdj_132.xorand.gz

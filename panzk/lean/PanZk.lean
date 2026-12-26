@@ -510,3 +510,4 @@ import PanZk.Zkvm.DispatchShares
 import PanZk.Zkvm.DispatchCircuit
 import PanZk.Zkvm.ShieldedDispatch
 import PanZk.Zkvm.BasketStores
+import PanZk.Zkvm.MosaicVkRegistry

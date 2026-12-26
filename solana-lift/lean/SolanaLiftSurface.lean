@@ -4,6 +4,7 @@ import SolanaLift.Surface.Examples.Finance14
 import SolanaLift.Surface.Examples.Kernels
 import SolanaLift.Surface.Examples.Circuits
 import Dsig.Verifier.SlbcCheckC
+import Dsig.Compiler.MosaicVk
 
 /-!
 # Programs of `SolanaLift.Surface` as files
@@ -109,10 +110,16 @@ def emitSlab (out : String) (e : Circuits.Example) : IO Bool := do
           if slbcCheck bytes w bad || slbcCheck bytes w' bad then IO.eprintln s!"{e.name}: the check admits another state"; return false
           refused := refused + 2
       lines := lines.push (" ".intercalate ((words post).toList.map toString))
+    let mosArt := Dsig.Compiler.MosaicVk.MosaicVkArtifact.ofCircuit c
+    unless Dsig.Compiler.MosaicVk.admitsMosaicRegistration c (fun _ => none)
+        (List.range (e.layout.args + e.layout.states)) ds mosArt.desc mosArt.gbfStructureRoot do
+      IO.eprintln s!"{e.name}: Mosaic VK registration check failed"; return false
+    let mosBytes := ByteArray.mk (Dsig.Compiler.MosaicVk.encodeMosVkArtifact mosArt).toArray
     IO.FS.writeBinFile s!"{out}/{e.name}.slbc" bytes
     IO.FS.writeBinFile s!"{out}/{e.name}.slrn" (Dsig.Compiler.SlabCall.encodeRun c ins ds)
+    IO.FS.writeBinFile s!"{out}/{e.name}.mosvk" mosBytes
     IO.FS.writeFile s!"{out}/{e.name}.calls" ("\n".intercalate lines.toList ++ "\n")
-    IO.println s!"{e.name}: {c.base.numWords} words, {c.base.andRows.length} AND rows, {c.base.mulRows.length} products, {bytes.size} bytes; {e.calls.length} calls pass, {refused} changed ones are refused"
+    IO.println s!"{e.name}: {c.base.numWords} words, {c.base.andRows.length} AND rows, {c.base.mulRows.length} products, {bytes.size} bytes, mosvk {mosBytes.size} bytes; {e.calls.length} calls pass, {refused} changed ones are refused"
     return true
 
 def main (args : List String) : IO UInt32 := do

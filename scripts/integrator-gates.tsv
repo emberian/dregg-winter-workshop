@@ -955,3 +955,5 @@ sealed-inputs	solana-squared-node	test:chaos_netsim	-	sealed::	light	-	--nocaptu
 sealed-inputs	panzk-zkvm	lib	-	a_seats_secret_reads_back	light	-	-
 mosaic-gbf2	dsig-binfield	lib	-	mosaic_gbf2::tests::	light	-	-
 demo-seeder	solana-squared-node	lib	-	demo_seed::tests::	light	-	--nocapture
+mosaic-vk	dsig-slab	lib	-	mosaic_vk::tests::	light	-	-
+mosaic-vk	dsig-slab	test:surface_programs	-	surface_programs_register_ssqmosvk1	light	-	-

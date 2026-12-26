@@ -1988,6 +1988,19 @@ impl LoadedSlabCircuit {
         self.num_words
     }
 
+    /// Exact Lean `SlabCall.Circuit.cost` counts `(words, andRows, mulRows, reads, callInstances)`
+    /// used by `Dsig.Compiler.MosaicVk.deriveCircuitMosaicDesc`.
+    pub fn mosaic_cost_counts(&self) -> (usize, usize, usize, usize, usize) {
+        let arx_insts: usize = self.arx_instances().into_iter().sum();
+        (
+            self.num_words,
+            self.and_rows,
+            self.mul_slots.len(),
+            self.reads.len(),
+            self.call_instances() + arx_insts,
+        )
+    }
+
     /// `pubIoWords.length`.
     pub fn pub_io_len(&self) -> usize {
         self.pub_io_words.len()

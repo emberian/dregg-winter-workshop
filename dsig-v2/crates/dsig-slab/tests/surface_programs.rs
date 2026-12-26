@@ -6,9 +6,11 @@
 use dsig_binfield::accounting::BinZkProfile;
 use dsig_binfield::pcs_plan::Destination;
 use dsig_field::rng::XofRng;
+use dsig_slab::mosaic_vk::MosaicVkArtifact;
 use dsig_slab::{LoadedSlabCircuit, prove_slab_circuit, verify_slab_circuit};
 
 struct Surface {
+    name: &'static str,
     circuit: LoadedSlabCircuit,
     order: &'static [u8],
     calls: Vec<Vec<u64>>,
@@ -17,6 +19,7 @@ struct Surface {
 macro_rules! surface {
     ($name:literal) => {
         Surface {
+            name: $name,
             circuit: LoadedSlabCircuit::from_slbc_bytes(include_bytes!(concat!("../descriptors/", $name, ".slbc"))).unwrap(),
             order: include_bytes!(concat!("../descriptors/", $name, ".slrn")),
             calls: include_str!(concat!("../descriptors/", $name, ".calls"))
@@ -79,4 +82,30 @@ fn surface_programs_prove() {
     proves(&surface!("surface_mul6"), 6);
     proves(&surface!("surface_pay3"), 3);
     proves(&surface!("surface_finance14"), 6);
+}
+
+#[test]
+fn surface_programs_register_ssqmosvk1() {
+    let all = [
+        surface!("surface_mul6"),
+        surface!("surface_round61"),
+        surface!("surface_books"),
+        surface!("surface_pay3"),
+        surface!("surface_finance14"),
+    ];
+    let mut vks = Vec::with_capacity(all.len());
+    for s in &all {
+        let art = MosaicVkArtifact::from_circuit(&s.circuit);
+        assert!(art.desc.valid(), "{}: invalid MosaicSubcubeDesc", s.name);
+        assert!(art.desc.all_in_deployable_range(), "{}: subcube outside 2^8..2^22", s.name);
+        let bytes = art.to_mosvk_bytes();
+        assert_eq!(&bytes[..9], b"SSQMOSVK1");
+        assert_eq!(MosaicVkArtifact::from_mosvk_bytes(&bytes).as_ref(), Some(&art));
+        let path = format!("{}/descriptors/{}.mosvk", env!("CARGO_MANIFEST_DIR"), s.name);
+        if let Ok(emitted) = std::fs::read(&path) {
+            assert_eq!(emitted, bytes, "{}: Lean-emitted .mosvk differs from Rust derivation", s.name);
+        }
+        assert!(!vks.contains(&art.vk), "{}: duplicate SSQMOSVK1 digest", s.name);
+        vks.push(art.vk);
+    }
 }
