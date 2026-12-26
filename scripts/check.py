@@ -82,12 +82,15 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import integrator as I
 
-# Two machines serve. hbox has root, snapshots, both trees. The second is somebody's desktop: everything stays in one
-# directory of a user without root, there is a Rust tree alone, and it is fed from the Mac, so that no key of ours is there.
-# Whose it is and how to reach it is in SECOND_AT, which is not in this repository, and no question goes there without that.
+# Two machines serve. hbox has root, snapshots, both trees. The second is one of two kinds, and no key of ours is on either:
+# * somebody's desktop (POOL): everything stays in one directory of a user without root, there is a Rust tree alone, and it is fed from the Mac.
+# * a server of our own, laid out as hbox is, at the same paths, with both trees. HERE, the file here.json that `deploy second` writes there, says so,
+#   and how much of it the desk may use; hbox feeds it (push).
+# Which it is, how to reach it and its sizes are in SECOND_AT, which is not in this repository, and no question goes there without that.
 POOL = next((p for p in Path(__file__).resolve().parents if p.name == "ember-pool"), None)
-SECOND = POOL is not None
-BASE = POOL / "check" if SECOND else Path("/home/hbox/lanes/dww-check")
+BASE = POOL / "check" if POOL else Path("/home/hbox/lanes/dww-check")
+HERE = json.loads((BASE / "here.json").read_text()) if not POOL and (BASE / "here.json").exists() else {}
+SECOND = bool(POOL or HERE)
 if SECOND:
     I.ROOT, I.LOOP, I.ARTS, I.SBF = BASE, BASE / "loop", BASE / "artifacts", BASE / "sbf"
 CODE = BASE / "code"
@@ -106,7 +109,7 @@ def serve_repo(name):
 
 
 serve_repo("")
-SLICE, SLICE_GB, FLOOR_GB = "dwwcheck.slice", 80, 25
+SLICE, SLICE_GB, FLOOR_GB = "dwwcheck.slice", HERE.get("slice_gb", 80), 25
 CARGO = "nightly-2026-09-17-x86_64-unknown-linux-gnu"     # cargo alone; rustc is the pinned one
 
 
@@ -118,16 +121,16 @@ def code():
     return Path(__file__).resolve().parent
 
 
-SYSTEMCTL = ["systemctl", "--user"] if SECOND else ["sudo", "-n", "systemctl"]
+SYSTEMCTL = ["systemctl", "--user"] if POOL else ["sudo", "-n", "systemctl"]
 
 
 def wipe(d):
     """The command that removes a directory a view wrote in."""
-    return ["bash", "-c", 'chmod -R u+rwX "$1" 2>/dev/null; rm -rf --one-file-system "$1"', "_", str(d)] if SECOND else ["sudo", "-n", "rm", "-rf", "--one-file-system", str(d)]
+    return ["bash", "-c", 'chmod -R u+rwX "$1" 2>/dev/null; rm -rf --one-file-system "$1"', "_", str(d)] if POOL else ["sudo", "-n", "rm", "-rf", "--one-file-system", str(d)]
 
 
 def tool_env():
-    if SECOND:
+    if POOL:
         return {"HOME": str(POOL.parent), "USER": POOL.parent.name, "LANG": "C.UTF-8", "TERM": "dumb", "RUSTUP_HOME": str(POOL / "rustup"), "CARGO_HOME": str(POOL / "cargo"), "ELAN_HOME": str(POOL / "elan"),
                 "PATH": f"{BASE}/bin:{POOL}/elan/bin:{POOL}/cargo/bin:/usr/local/bin:/usr/bin:/bin", "XDG_RUNTIME_DIR": f"/run/user/{os.getuid()}"} \
             | I.BUILD_ENV | {"CARGO_INCREMENTAL": "1", "CARGO_TARGET_DIR": str(W / "rust/target")} | I.sbf_env(BASE / "sbf/current")
@@ -148,16 +151,16 @@ def threads(n):
 
 def scope(name, mem, limit_s, weight, argv):
     """argv in a scope of the system manager, in the service's own slice. sudo keeps no environment."""
-    return [*(["systemd-run", "--user"] if SECOND else ["sudo", "-n", "systemd-run"]), "--scope", "--quiet", "--collect", f"--unit={name}", f"--slice={'emberpool.slice' if SECOND else SLICE}",
+    return [*(["systemd-run", "--user"] if POOL else ["sudo", "-n", "systemd-run"]), "--scope", "--quiet", "--collect", f"--unit={name}", f"--slice={'emberpool.slice' if POOL else SLICE}",
             "-p", f"MemoryMax={mem}G", "-p", "MemorySwapMax=0", "-p", f"CPUWeight={weight}", "-p", f"RuntimeMaxSec={limit_s}",
             "-p", "OOMPolicy=continue", "--", *argv]
 
 
-NEW_MOUNTS = ["unshare", "-Urm"] if SECOND else ["unshare", "-m", "--propagation", "private"]
+NEW_MOUNTS = ["unshare", "-Urm"] if POOL else ["unshare", "-m", "--propagation", "private"]
 
 
 def as_user(argv):
-    if SECOND:                                                # root of its own namespace only; outside it is the user
+    if POOL:                                                # root of its own namespace only; outside it is the user
         return argv
     return ["setpriv", f"--reuid={os.getuid()}", f"--regid={os.getgid()}", "--init-groups", *argv]
 
@@ -241,14 +244,16 @@ def size(req):
 
 def places(kind, short_waits=False):
     """How many run at once that have not outgrown their size; one that has holds no place."""
-    if SECOND:
+    if POOL:
         return {"short": 2, "medium": 1 if short_waits else 2, "long": 0}[kind]
+    if HERE:
+        return HERE["places"][kind]
     return {"short": 4, "medium": 3 if short_waits else 4, "long": 3}[kind]
 
 
 # All that may run at once, those that outgrew their size among them, before one more of this size begins. Nothing bounded that until 2026-12-24:
 # 26 ran on fourteen cores, a third of the time some of them stood still for memory, and nine of forty were stopped at their time limit, their work lost.
-MOST = {"short": 16, "medium": 13, "long": 12, "critical": 18}
+MOST = HERE.get("most") or {"short": 16, "medium": 13, "long": 12, "critical": 18}
 KEEP_S = 900                                                  # a question whose caller went away keeps its place this long
 WEIGHTS = {}                                                  # as the follower last set them
 WEIGHT = {"short": 600, "medium": 100, "long": 20}            # the follower's builds, which all share, have 300
@@ -623,7 +628,7 @@ def wait_turn(v, req, lock):
                 avail -= sum({"short": 1, "medium": 3, "long": 5}[size(r | {"began": None})] for _, r in every.values() if r.get("began") and time.time() - r["began"] < 180)
                 # As earlyoom counts it: under 12 GB, with swap full, it ends compilers. What ZFS holds is not free to it.
                 # And a view may write 7 GB: on 2026-12-24 those of twenty checks took 47, and / fell from 60 GB free to 41 in half an hour.
-                room = free_gb("/") >= FLOOR_GB + 7 and avail > max(0, req["mem"] - 14) + ({"short": 6, "medium": 7, "long": 8} if SECOND else {"short": 15, "medium": 19, "long": 24})[kind] + (0 if req["critical"] else claimed()) or bool(os.environ.get("CHECK_TRIAL"))
+                room = free_gb("/") >= FLOOR_GB + 7 and avail > max(0, req["mem"] - 14) + ({"short": 6, "medium": 7, "long": 8} if POOL else {"short": 15, "medium": 19, "long": 24})[kind] + (0 if req["critical"] else claimed()) or bool(os.environ.get("CHECK_TRIAL"))
                 full = sum(1 for _, r in every.values() if r.get("began")) >= (MOST["critical"] if req["critical"] else MOST[kind])
                 why = "soon" if o == "soon" else "line" if pos or sum(1 for r in busy if r["critical"] == req["critical"]) >= (2 if req["critical"] else here) or full else "" if room else "memory"
                 if os.environ.get("CHECK_TRIAL") and time.time() - req["born"] < 8:
@@ -709,7 +714,7 @@ def run_it(v, req):
         (W / "extra").touch()
     put(v, req)
     # Root mounts the overlay in a mount namespace of the scope's own, then becomes this user again.
-    inner = f'set -e; mount -t overlay overlay -o "volatile,{"userxattr," * SECOND}lowerdir=$1,upperdir=$2/upper,workdir=$2/work" "$3"; '
+    inner = f'set -e; mount -t overlay overlay -o "volatile,{"userxattr," * bool(POOL)}lowerdir=$1,upperdir=$2/upper,workdir=$2/work" "$3"; '
     if req["do"] == "run" and req["kind"] == "rust" and any(GENS.glob("lean-*.json")):
         # A command may build a Lean program and then test it: the Lean tree's builds appear in the Rust one.
         lean, known, keep_lean = newest("lean")
@@ -721,7 +726,7 @@ def run_it(v, req):
                       + shlex.quote(f"volatile,lowerdir={lean}/src/{d}/.lake,upperdir={v}/lake{i}u,workdir={v}/lake{i}w") + f' {at}; ')
     inner += 'shift 3; exec "$@"'
     argv = scope(v.name, req["mem"], req["limit"] * 60 + 60, WEIGHT[size(req | {"began": None})],
-                 [*NEW_MOUNTS, "bash", "-c", inner, "_", ":".join(info["layers"]) if SECOND else str(gen), str(v), str(W / req["kind"]),
+                 [*NEW_MOUNTS, "bash", "-c", inner, "_", ":".join(info["layers"]) if POOL else str(gen), str(v), str(W / req["kind"]),
                   *as_user(["python3", "-I", str(code() / "check.py"), "_work", REPO, str(v)])])
     with open(BASE / f"answers/{req['id']}.log", "ab") as out:
         p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, cwd="/", start_new_session=True)
@@ -964,7 +969,7 @@ def work(v):
                 if killed < 2 and req["do"] != "run":
                     killed += 1
                     print("check: the machine was out of memory and ended the compiler; this is no verdict. Again when there is room", flush=True)
-                    while int(re.search(r"MemAvailable: +(\d+)", Path("/proc/meminfo").read_text())[1]) / 2**20 < (8 if SECOND else 22) and time.time() - t0 < req["limit"] * 60 - 120:
+                    while int(re.search(r"MemAvailable: +(\d+)", Path("/proc/meminfo").read_text())[1]) / 2**20 < (8 if POOL else 22) and time.time() - t0 < req["limit"] * 60 - 120:
                         time.sleep(5)
                     restore(v, req, src, at)
                     continue
@@ -1125,7 +1130,7 @@ def step(name, cmd, cwd, mem, limit_s, weight=300, env=None, share=None):
     two minutes meanwhile, to snapshot what is built so far: cargo and Lake take a tree caught in the middle of a
     build as they take one after a crash, and build again what was not finished."""
     lg = LOGS / f"{name}.log"
-    e = tool_env() | threads(5 if emitting() else 8) | (env or {})
+    e = tool_env() | threads(5 if emitting() else HERE.get("threads", 8)) | (env or {})
     t0 = time.time()
     while min(free_gb("/"), free_gb(W)) < FLOOR_GB:
         log(f"{name}: waiting, {free_gb('/')} GB free on /, {free_gb(W)} in the image")
@@ -1334,6 +1339,9 @@ def one_project_loop(targets):
             time.sleep(30)
 
 
+LEAN_GB = HERE.get("lean_gb", 48)                            # of one project's build
+
+
 def lean_loop():
     """One Lean project after another, the one longest without a build first, each at the tip of main."""
     src = W / "lean/src"
@@ -1377,8 +1385,8 @@ def lean_loop():
                 snapshot("lean", c, {"red": [n for n, x in STATE["lean"].items() if x["status"] != "green"], "projects": I.lean_projects(src), "lean": STATE["lean"]})
             # The project's own step of the whole-tree verdict: every library and program it declares.
             for again in range(3):
-                rc, s, lg = step("lean", f"bash {d}/driver.sh --on-hbox {d} lean:{p}", src, 48, 3 * 3600,
-                                 env={"HBV_ROOT": str(W / "lean"), "HBV_EMITTED": "1", "HBV_LEAN_THREADS": "8", "SWARM_BUILD_INNER": "1"}, share=share)
+                rc, s, lg = step("lean", f"bash {d}/driver.sh --on-hbox {d} lean:{p}", src, LEAN_GB, 3 * 3600,
+                                 env={"HBV_ROOT": str(W / "lean"), "HBV_EMITTED": "1", "HBV_LEAN_THREADS": str(HERE.get("threads", 8)), "HBV_LEAN_MEM": f"{LEAN_GB}G", "SWARM_BUILD_INNER": "1"}, share=share)
                 said = "".join(f.read_text(errors="replace") for f in d.glob("lean_*.log"))
                 ended = re.search(r"exited with code (143|137)", said) and not re.search(r"^error: \S+\.lean:\d+", said, re.M)
                 collided = "error: failed to cache artifact" in said and not re.search(r"^error: \S+\.lean:\d+", said, re.M)
@@ -1409,7 +1417,7 @@ def follow():
     if (W / "state.json").exists():
         STATE.update(json.loads((W / "state.json").read_text()))
     os.environ.update({k: x for k, x in tool_env().items() if k in ("PATH", "HOME", "RUSTC")})
-    subprocess.run([*SYSTEMCTL, "set-property", "--runtime", *(["emberpool.slice", "MemoryMax=20G", "CPUQuota=1000%", "CPUWeight=20"] if SECOND else [SLICE, f"MemoryMax={SLICE_GB}G", "MemorySwapMax=0"])], check=True)
+    subprocess.run([*SYSTEMCTL, "set-property", "--runtime", *(["emberpool.slice", "MemoryMax=20G", "CPUQuota=1000%", "CPUWeight=20"] if POOL else [SLICE, f"MemoryMax={SLICE_GB}G", "MemorySwapMax=0"])], check=True)
 
     def leave(*_):
         LEAVING.append(True)
@@ -1418,10 +1426,10 @@ def follow():
         os._exit(0)
     signal.signal(signal.SIGTERM, leave)
     for d in GENS.iterdir():                                  # a snapshot the last follower did not live to name
-        if d.suffix != ".json" and not SECOND and not d.with_name(d.name + ".json").exists():
+        if d.suffix != ".json" and not POOL and not d.with_name(d.name + ".json").exists():
             subprocess.run(["sudo", "-n", "btrfs", "-q", "subvolume", "delete", str(d)], stdout=subprocess.DEVNULL)
     log("the follower starts")
-    for f, a in [(layer_loop, ())] if SECOND else [(one_project_loop, (OTHERS[REPO][2],))] if REPO else [(rust_loop, ()), (lean_loop, ())]:
+    for f, a in [(layer_loop, ())] if POOL else [(one_project_loop, (OTHERS[REPO][2],))] if REPO else [(rust_loop, ()), (lean_loop, ())]:
         threading.Thread(target=f, args=a, daemon=True).start()
     last, swept = None, 0
     while True:
@@ -1445,7 +1453,7 @@ def follow():
         for d in (BASE / "answers").glob("*"):
             if time.time() - d.stat().st_mtime > 3 * 86400:
                 d.unlink(missing_ok=True)
-        if not REPO and not SECOND:                           # the Lean cache, a second copy of what the trees hold: the newest 6 GB
+        if not REPO and not POOL:                             # the Lean cache, a second copy of what the trees hold: the newest 6 GB
             size_ = 0
             for st, f in sorted(((f.stat(), f) for f in (BASE / "lakecache").rglob("*") if f.is_file()), key=lambda x: -x[0].st_mtime):
                 size_ += st.st_size
@@ -1473,6 +1481,9 @@ def status():
 
 
 def show(tid):
+    if not (BASE / f"answers/{tid}.log").exists():
+        print(f"check: no log of {tid} here", file=sys.stderr)
+        return 4
     sys.stdout.write((BASE / f"answers/{tid}.log").read_text(errors="replace"))
 
 
@@ -1507,7 +1518,10 @@ BUS = Path.home() / ".dww-xbus"
 
 HOSTS = {"hbox": [*SSH, f"python3 -I {BASE}/code/check.py"]}
 # {"ssh": the login there, "in": what enters the system with the trees, "at": their directory}. Without the file hbox is alone.
-SECOND_AT = Path.home() / "swarm/check-second.json"
+# Of a server of our own also "here": its sizes (HERE), "mem", "limit", "jobs": the most a question may ask there, and the build jobs it has; and
+# "from_hbox": {"ssh": the login as hbox reaches it, "key": the file on hbox that opens it}, for hbox to feed it.
+SECOND_AT = Path(os.environ.get("CHECK_SECOND") or Path.home() / "swarm/check-second.json")
+THERE = {}
 if sys.platform == "darwin" and SECOND_AT.exists():     # who asks is on the Mac
     THERE = json.loads(SECOND_AT.read_text())
     HOSTS["second"] = ["ssh", "-o", "ConnectTimeout=6", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4", "-o", "LogLevel=ERROR", THERE["ssh"], f"{THERE['in']} python3 -I {THERE['at']}/code/check.py"]
@@ -1527,7 +1541,7 @@ def quote(line):
     req["est"] = estimate(req, history())
     kind, rs = size(req), [r for w in VIEWS.parent.iterdir() for _, r in running(w) if "born" in r]
     same = sum(1 for r in rs if size(r) == kind)
-    js = sorted(GENS.glob("rust-*.json"))
+    js = sorted(GENS.glob(f"{req.get('kind', 'rust')}-*.json"))
     age = I.git("rev-list", "--count", f"{json.loads(js[-1].read_text())['commit']}..refs/heads/main").strip() if js else ""
     ahead = sum(min(r["est"], 1800) for r in rs if size(r) == kind and not r.get("began")) + sum(max(30, r["est"] - time.time() + r["began"]) for r in rs if size(r) == kind and r.get("began"))
     n = places(kind)
@@ -1539,15 +1553,24 @@ def quote(line):
 
 
 def can_move(req):
-    """A question of cargo's with a modest cap. (A limit given out of caution is cut to half an hour there.)"""
-    return not req["repo"] and req["do"] in ("cargo", "test") and req["mem"] <= 16 and not req["at"]
+    """What the second machine can answer. A desktop: a question of cargo's with a modest cap (a limit given out of caution is cut to half an hour
+    there). A server of our own: every question on this repository but one for a GPU, and of the scripts those that only call cargo and Lake,
+    because another may read what is on hbox alone."""
+    if req["repo"] or req["at"] or req["mem"] > THERE.get("mem", 16):
+        return False
+    if "here" not in THERE:
+        return req["do"] in ("cargo", "test")
+    if "vulkan" in " ".join([*req["args"], *req["crate"], req["cmd"]]).lower():
+        return False
+    return req["do"] != "run" or not re.search(r"/tank|/home/|/srv/|~|\$[({H]|`|\b(sudo|ssh|git|curl)\b", req["cmd"]) \
+        and all(re.match(r"(cd|cargo|lake|echo|set|grep|tail|head)\b", x.strip()) for x in re.split(r"&&|\|\||[;|\n]", req["cmd"]) if x.strip())
 
 
 def choose(req):
     """The machine for a question: hbox unless the other answers clearly sooner. A line it already has for the same topic decides first."""
     if not can_move(req):
         return "hbox"
-    q = base64.b64encode(json.dumps({k: req[k] for k in ("do", "crate", "target", "args", "filters", "files", "cmd", "limit", "lane", "after")}).encode()).decode()
+    q = base64.b64encode(json.dumps({k: req[k] for k in ("do", "kind", "crate", "target", "args", "filters", "files", "cmd", "limit", "lane", "after")}).encode()).decode()
     with cf.ThreadPoolExecutor(2) as ex:
         def one(h):
             if h not in HOSTS:
@@ -1561,7 +1584,49 @@ def choose(req):
         return "second" if b and b["wait"] == 0 else "hbox"
     if not b or b["wait"] > 1e8 or a and a["mine"]:
         return "hbox"
+    if "here" in THERE:                                       # it has the cores to itself: first there, until its line is the longer
+        return "second" if not a or b["mine"] or b["wait"] <= a["wait"] + 60 else "hbox"
     return "second" if not a or b["mine"] or a["wait"] > b["wait"] + 45 else "hbox"
+
+
+def push():
+    """hbox's part of a second machine that is a server of ours (feeds.json says where): main as soon as it has moved, the artifacts of each
+    emission, the Solana programs; and back from there each answer with its log, and what its follower built, so that nothing is there alone."""
+    to = json.loads((BASE / "feeds.json").read_text())
+    far, sh, sent, emitted = f"{to['ssh']}:{to['at']}", f"ssh -i {to['key']} -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=4", None, None
+    lock = open(BASE / "push.lock", "w")
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def copy(*a):
+        r = subprocess.run(["rsync", "-a", "--timeout=120", "-e", sh, *map(str, a)], capture_output=True, text=True, timeout=1800)
+        if r.returncode not in (0, 23, 24):                   # a file that went away meanwhile
+            raise RuntimeError(f"rsync {a[-1]}: {r.stderr.strip()[-300:]}")
+    while True:
+        try:
+            tip = fetch()
+            if tip != sent:
+                r = subprocess.run(["git", "push", "-q", f"{far}/repo.git", "+refs/heads/main:refs/heads/main"], env=dict(os.environ, GIT_DIR=str(W / "repo.git"), GIT_SSH_COMMAND=sh),
+                                   capture_output=True, text=True, timeout=1200)
+                if r.returncode:
+                    raise RuntimeError("git push: " + r.stderr.strip()[-300:])
+                sent = tip
+            copy("--delete", f"{BASE}/sbf/current/", f"{far}/sbf/current/")
+            now = (I.LOOP / "emitted.json").read_text()
+            if now != emitted:
+                with I.stored(read=True):
+                    now = (I.LOOP / "emitted.json").read_text()
+                    copy("--delete", f"--rsync-path=flock {to['at']}/store.lock rsync", f"{I.ARTS}/", f"{far}/artifacts/")
+                    copy(I.LOOP / "outputs", f"{far}/loop/")
+                    copy(I.LOOP / "emitted.json", f"{far}/loop/")
+                emitted = now
+                print(time.strftime("%m-%d %H:%M:%S"), f"fed {tip[:9]}, artifacts of {json.loads(now).get('commit', '')[:9]}", flush=True)
+            copy("--include=L*", "--exclude=*", f"{far}/answers/", f"{BASE}/answers/")
+            copy(f"{far}/state.json", f"{BASE}/second-state.json")
+            copy("--exclude=follow.*", f"{far}/logs/", f"{BASE}/logs/second/")
+        except Exception as e:
+            print(time.strftime("%m-%d %H:%M:%S"), repr(e)[:400], flush=True)
+            time.sleep(30)
+        time.sleep(10)
 
 
 FED = BUS / "checks/fed"                                      # what the second machine has been given
@@ -1896,7 +1961,7 @@ def send(req, data):
     """One check: its exit code, or the artifacts the tree lacks. stdin stays open: the check ends when this command does."""
     host = req.get("host") or choose(req)
     if host != "hbox":
-        req |= {"limit": min(req["limit"], 30), "mem": min(req["mem"], 14)}
+        req |= {"limit": min(req["limit"], THERE.get("limit", 30)), "mem": min(req["mem"], THERE.get("mem", 14)), "jobs": max(req["jobs"], THERE.get("jobs", 0))}
         print(f"check: asked on {host}, where the line is shorter", flush=True)
     req |= {"host": host, "marks": host == "hbox"}
     p = subprocess.Popen([*HOSTS[host][:-1], f"{HOSTS[host][-1]} _serve {req['repo']}"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
@@ -1945,7 +2010,7 @@ def send(req, data):
         if p.returncode == 255 and req.get("tries", 0) < 20:    # the connection, not the check
             print("check: the connection dropped; asking again, which takes up the same place or its answer", flush=True)
             time.sleep(20)
-            return send(req | {"tries": req.get("tries", 0) + 1}, data)
+            return send(req | {"tries": req.get("tries", 0) + 1, "host": None}, data)      # the machine may be gone: chosen again
         return lost or p.returncode
     except (KeyboardInterrupt, BrokenPipeError):
         p.stdin.close()
@@ -2022,15 +2087,39 @@ def trial():
 
 def start():
     """On the second machine: what the trees need, then the follower as a unit of the user's own manager."""
-    for d in ("bin", ".cargo", "gens", "extra", "answers", "logs/lean", "rust", "loop", "in"):
+    for d in ("bin", ".cargo", "gens", "extra", "answers", "logs/lean", *(["rust"] if POOL else []), "loop", "in"):
         (W / d).mkdir(parents=True, exist_ok=True)
     setup()
+    if HERE:
+        for k in ("rust", "lean"):
+            if not (W / k).exists():
+                subprocess.run(["sudo", "-n", "btrfs", "-q", "subvolume", "create", str(W / k)], check=True)
+                subprocess.run(["sudo", "-n", "chown", f"{os.getuid()}:{os.getgid()}", str(W / k)], check=True)
+            (W / k / "src").mkdir(exist_ok=True)
     u = "dwwcheck-follower"
     subprocess.run([*SYSTEMCTL, "stop", u], capture_output=True)
     subprocess.run([*SYSTEMCTL, "reset-failed", u], capture_output=True)
-    subprocess.run(["systemd-run", "--user", "--quiet", "--collect", f"--unit={u}", "--slice=emberpool.slice", "python3", "-I", str(CODE / "check.py"), "_follow"], check=True)
+    subprocess.run(["systemd-run", "--user", "--quiet", "--collect", f"--unit={u}", *(["--slice=emberpool.slice"] if POOL else []), "python3", "-I", str(CODE / "check.py"), "_follow"], check=True)
     time.sleep(2)
     print(subprocess.run([*SYSTEMCTL, "is-active", u], capture_output=True, text=True).stdout.strip())
+
+
+def start_push():
+    """(Re)start on hbox what feeds a second machine of our own; it returns when main is there."""
+    subprocess.run([*SSH, f"cat > {BASE}/feeds.json"], input=json.dumps(THERE["from_hbox"] | {"at": THERE["at"]}).encode(), check=True)
+    stop_push()
+    subprocess.run([*SSH, f"cd {BASE} && {{ nohup setsid timeout 72h python3 -I {CODE}/check.py _push > {BASE}/logs/push.log 2>&1 < /dev/null & echo $! > push.pid; }}"], check=True)
+    for _ in range(120):
+        if on("second", "_head", capture_output=True, text=True).stdout.strip() not in ("", "none") \
+                and not subprocess.run([*HOSTS["second"][:-1], f"test -s {THERE['at']}/loop/emitted.json"]).returncode:
+            return
+        time.sleep(5)
+    sys.exit(f"check: nothing has come there: hbox:{BASE}/logs/push.log")
+
+
+def stop_push():
+    r = subprocess.run([*SSH, f"p=$(cat {BASE}/push.pid 2>/dev/null) && ps -o args= -p $p | grep -q 'check.py _push' && kill -- -$p && echo stopped $p; true"], capture_output=True, text=True)
+    print(r.stdout + r.stderr, end="")
 
 
 def deploy(repo=""):
@@ -2043,7 +2132,11 @@ def deploy(repo=""):
         cmd = HOSTS["second"][:-1]
         subprocess.run([*cmd, f"{THERE['in']} mkdir -p {THERE['at']}/code"], check=True)
         subprocess.run([*cmd, f"{THERE['in']} tar -xmf - -C {THERE['at']}/code"], input=tar, check=True)
-        print(feed_once() or "it has the newest")
+        if "here" in THERE:
+            subprocess.run([*cmd, f"cat > {THERE['at']}/here.json; test -d {THERE['at']}/repo.git || git init -q --bare {THERE['at']}/repo.git"], input=json.dumps(THERE["here"]).encode(), check=True)
+            start_push()
+        else:
+            print(feed_once() or "it has the newest")
         on("second", "_start", check=True)
         return
     subprocess.run([*SSH, f"mkdir -p {CODE} {BASE}/code.next {BASE}/bin {BASE}/.cargo {w}/logs/lean {w}/cache {w}/extra {w}/gens"], check=True)
@@ -2063,9 +2156,9 @@ def setup():
         subprocess.run(["git", "--git-dir", str(W / "repo.git"), "config", "remote.origin.fetch", "+refs/heads/main:refs/heads/main"], check=True)
     if REPO:
         return
-    tc = POOL / "rustup/toolchains" if SECOND else Path("/home/hbox/.rustup/toolchains")
+    tc = POOL / "rustup/toolchains" if POOL else Path("/home/hbox/.rustup/toolchains")
     (W / "bin/cargo").write_text(f'#!/bin/sh\n# `cargo +toolchain` is rustup\'s; any other call is the cargo that has -Zfeature-unification.\n'
-                                 f'case "$1" in +*) exec {POOL / "cargo/bin/cargo" if SECOND else "/home/hbox/.cargo/bin/cargo"} "$@" ;; esac\nexec {tc}/{CARGO}/bin/cargo "$@"\n')
+                                 f'case "$1" in +*) exec {POOL / "cargo/bin/cargo" if POOL else "/home/hbox/.cargo/bin/cargo"} "$@" ;; esac\nexec {tc}/{CARGO}/bin/cargo "$@"\n')
     (W / "bin/cargo").chmod(0o755)
     pin = re.search(r'channel = "([^"]+)"', I.git("show", "main:rust-toolchain.toml"))[1]
     rustc = tc / f"{pin}-x86_64-unknown-linux-gnu/bin/rustc"
@@ -2073,13 +2166,19 @@ def setup():
     # `-p <crate>` finds what the follower built; the large crates at the top are compiled with little optimisation.
     (W / ".cargo/config.toml").write_text(f'[build]\nrustc = "{rustc}"\n[unstable]\nfeature-unification = true\n[resolver]\nfeature-unification = "workspace"\n'
                                           + "".join(f"[profile.test.package.{c}]\nopt-level = 1\n" for c in I.QUICK)
-                                          + (f'[env]\nGLSLANG = "{W}/tools/g14/glslang:{W}/tools/g16/glslang"\nGLSLC = "{W}/tools/bin/glslc"\n' if SECOND else ""))
+                                          + (f'[env]\nGLSLANG = "{W}/tools/g14/glslang:{W}/tools/g16/glslang"\nGLSLC = "{W}/tools/bin/glslc"\n' if POOL else ""))
 
 
 if __name__ == "__main__":
     cmd, more = sys.argv[1] if len(sys.argv) > 1 else "--help", sys.argv[2:]
     if cmd in ("show", "log", "critical"):
-        sys.exit(on("second" if cmd == "show" and more and more[0].startswith("L") else "hbox", f"_{cmd}", *more).returncode)
+        rc = on("hbox", f"_{cmd}", *more).returncode if cmd != "show" or not more or not more[0].startswith("L") or "second" not in HOSTS else on("second", "_show", *more, stderr=subprocess.DEVNULL).returncode and on("hbox", "_show", *more).returncode
+        if cmd == "log" and "here" in THERE:
+            print("== second", flush=True)
+            on("second", "_log", *more)
+        if cmd == "critical" and "here" in THERE and more:
+            on("second", "_critical", *more, stdout=subprocess.DEVNULL)
+        sys.exit(rc)
     if "--later" in more:
         later([cmd, *(x for x in more if x != "--later")])
         sys.exit(0)
@@ -2088,7 +2187,7 @@ if __name__ == "__main__":
             print(f"== {h} {r}", flush=True)
             on(h, "_status", r)
         sys.exit(0)
-    f = {"_serve": serve, "_resume": resume, "_work": work, "_follow": follow, "_status": status, "_setup": setup, "_show": show, "_log": dispatch_log, "_critical": critical, "_trial": trial, "_pass": one_pass, "_quote": quote, "_feed": take_feed, "_head": head_of_feed, "_start": start, "feed": feed, "rules": rules, "deploy": deploy, "stop": stop}.get(cmd)
+    f = {"_serve": serve, "_resume": resume, "_work": work, "_follow": follow, "_status": status, "_setup": setup, "_show": show, "_log": dispatch_log, "_critical": critical, "_trial": trial, "_pass": one_pass, "_quote": quote, "_feed": take_feed, "_head": head_of_feed, "_start": start, "_push": push, "feed": feed, "rules": rules, "deploy": deploy, "stop": stop}.get(cmd)
     if f:
         if cmd.startswith("_"):
             serve_repo(more.pop(0) if more and more[0] in ("", *OTHERS) else "")
