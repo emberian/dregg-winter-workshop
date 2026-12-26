@@ -1350,6 +1350,324 @@ theorem discharge_is_stack_eval {E : Type} [CommRingOps E] [DecidableEq E] (p : 
   exact ⟨h.2.2.1, h.2.2.2⟩
 
 
+/-! ### 4.2 What a run opens
+
+`AccOp.fold` and `AccOp.discharge` are handed their values. Here every value comes from one place,
+a `FoldSource` (the tables behind the commitments), and a run returns each reading of it: which
+table, at which point. A direct fold reads the two tables of its claim at the claim's own points. A
+verified batch fold reads nothing: its claims enter with their targets and the reduced claim of its
+sumchecks is owed. The discharge reads every table of the batch once, at the reduced point. -/
+
+/-- One reading of the source: a witness word by its root (`word = true`) or a structure table by
+its key, at a point. -/
+structure SourceRead (E : Type) where
+  word  : Bool
+  key   : List UInt8
+  point : List E
+
+def FoldSource.read {E : Type} (src : FoldSource E) (q : SourceRead E) : E :=
+  match q.word with
+  | true => src.witness q.key q.point
+  | false => src.matrix q.key q.point
+
+/-- The readings of the witness words of a batch at the reduced point of `p`. -/
+def evalReads {E : Type} (p : Gbf2Reduced E) (cs : List (OuterAccClaim E)) : List (SourceRead E) :=
+  cs.map fun c => ⟨true, c.wordRoot, p.rEvalX⟩
+
+/-- The readings of the structure tables of a batch at the reduced point of `p`. -/
+def structReads {E : Type} (p : Gbf2Reduced E) (cs : List (OuterAccClaim E)) : List (SourceRead E) :=
+  cs.map fun c => ⟨false, c.vkDigest, p.rStructX⟩
+
+/-- The readings of a direct fold of a batch: each claim's two tables at the claim's own points. -/
+def directReads {E : Type} : List (E × OuterAccClaim E) → List (SourceRead E)
+  | [] => []
+  | p :: rest =>
+    ⟨true, p.2.wordRoot, p.2.evalPoint⟩ :: ⟨false, p.2.vkDigest, p.2.structPoint⟩ :: directReads rest
+
+/-- What the verifier does, with the source outside it.
+- `direct`: read the claim's two tables at its own points and fold the answers;
+- `verified`: the sumchecks of a batch fold have closed at `p` (Rust `verify_gbf2_batch_fold`);
+- `discharge`: read the tables of the oldest batch still owed at its reduced points, and hand the
+  answers to `AccOp.discharge` (Rust `discharge_next_reduced_fold`);
+- `decideRoot`. -/
+inductive AccAct (E : Type) where
+  | direct (γ : E) (c : OuterAccClaim E)
+  | verified (batch : List (E × OuterAccClaim E)) (p : Gbf2Reduced E)
+  | discharge
+  | decideRoot
+
+/-- The accumulator and, for each reduced claim it still owes, the claims of that batch. -/
+structure OpenedState (E : Type) where
+  acc  : DeferredAccState E
+  owed : List (List (OuterAccClaim E))
+
+/-- The discharge of the oldest owed batch against the source. With nothing owed it does nothing. -/
+def dischargeFromSource {E : Type} [CommRingOps E] [DecidableEq E] (src : FoldSource E)
+    (s : DeferredAccState E) :
+    List (Gbf2Reduced E) → List (List (OuterAccClaim E)) → OpenedState E × List (SourceRead E)
+  | p :: _, cs :: rest =>
+    (⟨stepAccOp s (.discharge ((evalReads p cs).map src.read) ((structReads p cs).map src.read)),
+        if p.dischargedBy ((evalReads p cs).map src.read) ((structReads p cs).map src.read)
+        then rest else cs :: rest⟩,
+      evalReads p cs ++ structReads p cs)
+  | _, owed => (⟨s, owed⟩, [])
+
+/-- One act: the next state and the readings it made. -/
+def stepAccAct {E : Type} [CommRingOps E] [DecidableEq E] (src : FoldSource E)
+    (σ : OpenedState E) : AccAct E → OpenedState E × List (SourceRead E)
+  | .direct γ c =>
+    (⟨stepAccOp σ.acc (.fold γ c (src.read ⟨true, c.wordRoot, c.evalPoint⟩)
+        (src.read ⟨false, c.vkDigest, c.structPoint⟩)), σ.owed⟩,
+      [⟨true, c.wordRoot, c.evalPoint⟩, ⟨false, c.vkDigest, c.structPoint⟩])
+  | .verified batch p =>
+    (⟨runAccOps σ.acc (buildVerifiedFoldOps batch p), σ.owed ++ [batch.map Prod.snd]⟩, [])
+  | .discharge => dischargeFromSource src σ.acc σ.acc.pendingReduced σ.owed
+  | .decideRoot => (⟨stepAccOp σ.acc .decideRoot, []⟩, [])
+
+/-- A run of acts: the last state and every reading, in order. -/
+def runAccActs {E : Type} [CommRingOps E] [DecidableEq E] (src : FoldSource E) :
+    OpenedState E → List (AccAct E) → OpenedState E × List (SourceRead E)
+  | σ, [] => (σ, [])
+  | σ, a :: rest =>
+    ((runAccActs src (stepAccAct src σ a).1 rest).1,
+      (stepAccAct src σ a).2 ++ (runAccActs src (stepAccAct src σ a).1 rest).2)
+
+/-- **The direct fold is `buildBatchFoldOps`, and it reads two tables per claim
+(`directActs_run`)**: the accumulator after the acts is the one `buildBatchFoldOps src batch`
+leaves, and the readings are each claim's witness word at its evaluation point and its structure
+table at its structure point. -/
+theorem directActs_run {E : Type} [CommRingOps E] [DecidableEq E] (src : FoldSource E)
+    (batch : List (E × OuterAccClaim E)) (σ : OpenedState E) :
+    runAccActs src σ (batch.map fun p => AccAct.direct p.1 p.2) =
+      (⟨runAccOps σ.acc (buildBatchFoldOps src batch), σ.owed⟩, directReads batch) := by
+  induction batch generalizing σ with
+  | nil => rfl
+  | cons p tl ih =>
+    simp only [List.map_cons, runAccActs]
+    rw [ih]
+    rfl
+
+theorem directReads_length {E : Type} (batch : List (E × OuterAccClaim E)) :
+    (directReads batch).length = 2 * batch.length := by
+  induction batch with
+  | nil => rfl
+  | cons p tl ih => simp only [directReads, List.length_cons, ih]; omega
+
+private theorem provisionalFolds_state {E : Type} [CommRingOps E] [DecidableEq E]
+    (batch : List (E × OuterAccClaim E)) (s : DeferredAccState E) :
+    (runAccOps s (provisionalFolds batch)).claimsRoot = s.claimsRoot ++ batch ∧
+    (s.foldedWitEval = s.foldedEvalTarget →
+      (runAccOps s (provisionalFolds batch)).foldedWitEval =
+        (runAccOps s (provisionalFolds batch)).foldedEvalTarget) ∧
+    (s.foldedWitStruct = s.foldedStructTarget →
+      (runAccOps s (provisionalFolds batch)).foldedWitStruct =
+        (runAccOps s (provisionalFolds batch)).foldedStructTarget) := by
+  induction batch generalizing s with
+  | nil => exact ⟨(List.append_nil _).symm, id, id⟩
+  | cons hd tl ih =>
+    obtain ⟨γ, cl⟩ := hd
+    obtain ⟨a, b, c⟩ := ih (stepAccOp s (.fold γ cl cl.evalTarget cl.gbfStructTarget))
+    refine ⟨a.trans (List.append_assoc s.claimsRoot [(γ, cl)] tl), fun h => b ?_, fun h => c ?_⟩
+    · simp only [stepAccOp, h]
+    · simp only [stepAccOp, h]
+
+/-- The state a verified batch fold leaves: its claims are queued, the folded equations stand as
+they stood, and `p` is owed after what was owed. -/
+theorem verifiedFoldOps_queue {E : Type} [CommRingOps E] [DecidableEq E]
+    (batch : List (E × OuterAccClaim E)) (p : Gbf2Reduced E) (s : DeferredAccState E) :
+    (runAccOps s (buildVerifiedFoldOps batch p)).claimsRoot = s.claimsRoot ++ batch ∧
+    (s.foldedWitEval = s.foldedEvalTarget →
+      (runAccOps s (buildVerifiedFoldOps batch p)).foldedWitEval =
+        (runAccOps s (buildVerifiedFoldOps batch p)).foldedEvalTarget) ∧
+    (s.foldedWitStruct = s.foldedStructTarget →
+      (runAccOps s (buildVerifiedFoldOps batch p)).foldedWitStruct =
+        (runAccOps s (buildVerifiedFoldOps batch p)).foldedStructTarget) := by
+  unfold buildVerifiedFoldOps
+  rw [runAccOps_append]
+  exact provisionalFolds_state batch s
+
+/-- **A verified batch is decided by what the source holds at the reduced point
+(`verified_batch_decision`)**: from a state that owes nothing and whose folded equations stand, a
+verified fold of `batch` reads nothing; its discharge reads the witness word and the structure
+table of every claim once, at `p.rEvalX` and `p.rStructX`; and the root decision that follows
+promotes the batch exactly when those answers combine to the reduced values of `p`. Otherwise it
+rejects and promotes nothing. -/
+theorem verified_batch_decision {E : Type} [CommRingOps E] [DecidableEq E] (src : FoldSource E)
+    (batch : List (E × OuterAccClaim E)) (p : Gbf2Reduced E) (s : DeferredAccState E)
+    (hPend : s.pendingReduced = [])
+    (hE : s.foldedWitEval = s.foldedEvalTarget) (hS : s.foldedWitStruct = s.foldedStructTarget) :
+    let cs := batch.map Prod.snd
+    let ok := p.dischargedBy ((evalReads p cs).map src.read) ((structReads p cs).map src.read)
+    let out := runAccActs src ⟨s, []⟩ [.verified batch p, .discharge, .decideRoot]
+    (stepAccAct src ⟨s, []⟩ (.verified batch p)).2 = [] ∧
+    out.2 = evalReads p cs ++ structReads p cs ∧
+    out.1.acc.lastDeciderVerdict = some ok ∧
+    out.1.acc.decided =
+      (if ok then s.decided ++ (s.claimsRoot.map Prod.snd ++ cs) else s.decided) := by
+  intro cs ok out
+  have st := verifiedFoldOps_state batch p s
+  have qu := verifiedFoldOps_queue batch p s
+  rw [hPend] at st
+  have hOut : out =
+      (⟨stepAccOp (stepAccOp (runAccOps s (buildVerifiedFoldOps batch p))
+          (.discharge ((evalReads p cs).map src.read) ((structReads p cs).map src.read)))
+          .decideRoot, []⟩,
+        evalReads p cs ++ structReads p cs) := by
+    show runAccActs src ⟨s, []⟩ [.verified batch p, .discharge, .decideRoot] = _
+    simp only [runAccActs, stepAccAct, st.2, List.nil_append, dischargeFromSource,
+      List.append_nil]
+    rfl
+  have hPass : deciderChecksPass (stepAccOp (runAccOps s (buildVerifiedFoldOps batch p))
+      (.discharge ((evalReads p cs).map src.read) ((structReads p cs).map src.read))) = ok := by
+    by_cases hok : ok = true
+    · rw [hok]
+      apply decide_eq_true
+      refine ⟨qu.2.1 hE, qu.2.2 hS, ?_⟩
+      show gbf2DischargeHead _ _ (runAccOps s (buildVerifiedFoldOps batch p)).pendingReduced = []
+      rw [st.2]
+      show (if ok = true then [] else [p]) = []
+      rw [hok]
+      rfl
+    · have hok' : ok = false := Bool.eq_false_iff.mpr hok
+      rw [hok']
+      apply deciderChecksPass_false_of_pending
+      show gbf2DischargeHead _ _ (runAccOps s (buildVerifiedFoldOps batch p)).pendingReduced ≠ []
+      rw [st.2]
+      show (if ok = true then [] else [p]) ≠ []
+      rw [hok']
+      exact fun h => nomatch h
+  obtain ⟨-, -, hV, hD, -⟩ := decideRoot_flushes_claims_root
+    (stepAccOp (runAccOps s (buildVerifiedFoldOps batch p))
+      (.discharge ((evalReads p cs).map src.read) ((structReads p cs).map src.read)))
+  rw [hPass] at hV hD
+  refine ⟨rfl, by rw [hOut], by rw [hOut]; exact hV, ?_⟩
+  rw [hOut]
+  refine hD.trans ?_
+  show (if ok = true then (runAccOps s (buildVerifiedFoldOps batch p)).decided ++
+      (runAccOps s (buildVerifiedFoldOps batch p)).claimsRoot.map Prod.snd
+    else (runAccOps s (buildVerifiedFoldOps batch p)).decided) =
+    (if ok = true then s.decided ++ (s.claimsRoot.map Prod.snd ++ batch.map Prod.snd)
+      else s.decided)
+  rw [st.1, qu.1, List.map_append]
+
+private theorem pairsOfList_replicate {α : Type} (a : α) :
+    ∀ m, pairsOfList (List.replicate (2 * m) a) = List.replicate m (a, a)
+  | 0 => rfl
+  | m + 1 => by
+    have h : List.replicate (2 * (m + 1)) a = a :: a :: List.replicate (2 * m) a := rfl
+    rw [h]
+    show (a, a) :: pairsOfList (List.replicate (2 * m) a) = (a, a) :: List.replicate m (a, a)
+    rw [pairsOfList_replicate a m]
+
+/-- A table of zeros has value zero at every point. -/
+theorem mleEvalPoly_zeros {E : Type} [LawfulCommRing E] :
+    ∀ r : List E, mleEvalPoly (List.replicate (2 ^ r.length) (zero : E)) r = zero
+  | [] => rfl
+  | x :: rs => by
+    have h : mleFold1 (List.replicate (2 ^ (x :: rs).length) (zero : E)) x =
+        List.replicate (2 ^ rs.length) zero := by
+      rw [show 2 ^ (x :: rs).length = 2 * 2 ^ rs.length by
+        rw [List.length_cons, Nat.pow_succ, Nat.mul_comm]]
+      unfold mleFold1
+      rw [pairsOfList_replicate, List.map_replicate]
+      exact congrArg (List.replicate _)
+        (show add (zero : E) (mul x (sub zero zero)) = zero by rw [sub_self, mul_zero, add_zero])
+    show mleEvalPoly (mleFold1 (List.replicate (2 ^ (x :: rs).length) (zero : E)) x) rs = zero
+    rw [h]
+    exact mleEvalPoly_zeros rs
+
+/-- The tables of a batch stacked with the child index in the high variables, absent children
+zero: `2 ^ kVars` blocks of `2 ^ xVars` entries. -/
+def stackTables {E : Type} [CommRingOps E] (xVars kVars : Nat) (tables : List (List E)) :
+    List (List E) :=
+  tables ++ List.replicate (2 ^ kVars - tables.length) (List.replicate (2 ^ xVars) zero)
+
+/-- **A discharge from the source proves the reduced claim of the tables it reads
+(`sourceDischarge_is_stack_eval`)**: when the source answers with the values of the tables behind
+the roots and keys, the openings that discharge `p` for the batch `cs` are read from those tables,
+and the reduced values are the stacked tables' evaluations at the full reduced points. The
+hypotheses `hOE`, `hOS` of `discharge_is_stack_eval` hold by construction. -/
+theorem sourceDischarge_is_stack_eval {E : Type} [LawfulCommRing E] [DecidableEq E]
+    (src : FoldSource E) (words structs : List UInt8 → List E)
+    (hw : ∀ k x, src.witness k x = mleEvalPoly (words k) x)
+    (hm : ∀ k x, src.matrix k x = mleEvalPoly (structs k) x)
+    (p : Gbf2Reduced E) (cs : List (OuterAccClaim E))
+    (hwSz : ∀ c ∈ cs, (words c.wordRoot).length = 2 ^ p.rEvalX.length)
+    (hmSz : ∀ c ∈ cs, (structs c.vkDigest).length = 2 ^ p.rStructX.length)
+    (hD : p.dischargedBy ((evalReads p cs).map src.read) ((structReads p cs).map src.read) = true) :
+    mleEvalPoly (stackTables p.rEvalX.length p.rEvalK.length
+        (cs.map fun c => words c.wordRoot)).flatten (p.rEvalX ++ p.rEvalK) = p.claimedEvalVal ∧
+    mleEvalPoly (stackTables p.rStructX.length p.rStructK.length
+        (cs.map fun c => structs c.vkDigest)).flatten (p.rStructX ++ p.rStructK) =
+      p.claimedStructVal := by
+  refine discharge_is_stack_eval p _ _ _ _ hD ?_ ?_ ?_ ?_
+  · intro t ht
+    rcases List.mem_append.mp (show t ∈ _ ++ _ from ht) with h | h
+    · obtain ⟨c, hc, rfl⟩ := List.mem_map.mp h
+      exact hwSz c hc
+    · rw [(List.mem_replicate.mp h).2, List.length_replicate]
+  · intro t ht
+    rcases List.mem_append.mp (show t ∈ _ ++ _ from ht) with h | h
+    · obtain ⟨c, hc, rfl⟩ := List.mem_map.mp h
+      exact hmSz c hc
+    · rw [(List.mem_replicate.mp h).2, List.length_replicate]
+  · simp only [stackTables, gbf2PadZero, evalReads, List.map_append, List.map_map, List.length_map,
+      List.map_replicate, mleEvalPoly_zeros]
+    congr 1
+    apply List.map_congr_left
+    intro c _
+    exact (hw c.wordRoot p.rEvalX).symm
+  · simp only [stackTables, gbf2PadZero, structReads, List.map_append, List.map_map,
+      List.length_map, List.map_replicate, mleEvalPoly_zeros]
+    congr 1
+    apply List.map_congr_left
+    intro c _
+    exact (hm c.vkDigest p.rStructX).symm
+
+/-- **`#tooth` — two claims through the verified path, and one false reduced value
+(`verified_batch_reads_and_false_claim_rejected`)**: a two-claim batch whose reduced claim is the
+combination of what the source holds at the reduced points is promoted, after four readings there
+and none before. The same batch with the reduced witness value moved by one is rejected and
+promotes nothing, on the same four readings. -/
+#tooth verified_batch_reads_and_false_claim_rejected :
+    ∀ {E : Type} [LawfulIntegralDomain E] [DecidableEq E] (src : FoldSource E)
+      (γ₁ γ₂ r t : E) (c₁ c₂ : OuterAccClaim E) (rX rS : List E),
+      let batch := [(γ₁, c₁), (γ₂, c₂)]
+      let a₁ := src.witness c₁.wordRoot rX
+      let a₂ := src.witness c₂.wordRoot rX
+      let b₁ := src.matrix c₁.vkDigest rS
+      let b₂ := src.matrix c₂.vkDigest rS
+      let p : Gbf2Reduced E :=
+        ⟨2, rX, [r], add a₁ (mul r (sub a₂ a₁)), rS, [t], add b₁ (mul t (sub b₂ b₁))⟩
+      let bad : Gbf2Reduced E := { p with claimedEvalVal := add p.claimedEvalVal one }
+      let s₀ : OpenedState E := ⟨emptyDeferredAccState E, []⟩
+      let good := runAccActs src s₀ [.verified batch p, .discharge, .decideRoot]
+      let wrong := runAccActs src s₀ [.verified batch bad, .discharge, .decideRoot]
+      let reads : List (SourceRead E) :=
+        [⟨true, c₁.wordRoot, rX⟩, ⟨true, c₂.wordRoot, rX⟩,
+         ⟨false, c₁.vkDigest, rS⟩, ⟨false, c₂.vkDigest, rS⟩]
+      (stepAccAct src s₀ (.verified batch p)).2 = [] ∧
+      good.2 = reads ∧ good.1.acc.lastDeciderVerdict = some true ∧ good.1.acc.decided = [c₁, c₂] ∧
+      wrong.2 = reads ∧ wrong.1.acc.lastDeciderVerdict = some false ∧ wrong.1.acc.decided = [] := by
+  intro E _ _ src γ₁ γ₂ r t c₁ c₂ rX rS batch a₁ a₂ b₁ b₂ p bad s₀ good wrong reads
+  have hGood : p.dischargedBy ((evalReads p (batch.map Prod.snd)).map src.read)
+      ((structReads p (batch.map Prod.snd)).map src.read) = true :=
+    decide_eq_true ⟨rfl, rfl, rfl, rfl⟩
+  have hBad : bad.dischargedBy ((evalReads bad (batch.map Prod.snd)).map src.read)
+      ((structReads bad (batch.map Prod.snd)).map src.read) = false := by
+    apply decide_eq_false
+    rintro ⟨-, -, h, -⟩
+    have h' : add a₁ (mul r (sub a₂ a₁)) = add (add a₁ (mul r (sub a₂ a₁))) one := h
+    exact LawfulIntegralDomain.zero_ne_one
+      (add_left_cancel ((add_zero _).trans h'))
+  obtain ⟨g0, g1, g2, g3⟩ := verified_batch_decision src batch p (emptyDeferredAccState E) rfl rfl rfl
+  obtain ⟨-, w1, w2, w3⟩ :=
+    verified_batch_decision src batch bad (emptyDeferredAccState E) rfl rfl rfl
+  rw [hGood] at g2 g3
+  rw [hBad] at w2 w3
+  exact ⟨g0, g1, g2, g3, w1, w2, w3⟩
+
+
 /-! ## 5. Explicit Round-by-Round (`≤ deg · K / |E|`) Soundness Bounds Over `K192` & `BinExt320` -/
 
 /-- Power-of-$\gamma$ batching defect polynomial $\Delta(\gamma) = \sum_{k=0}^{K-1} (w_k - t_k) \gamma^k$
@@ -1576,6 +1894,13 @@ theorem mosaicGbf2Acc_k192_end_to_end_witness :
   discharge_then_decide
   stackedTables_eval_eq
   discharge_is_stack_eval
+  directActs_run
+  directReads_length
+  verifiedFoldOps_queue
+  verified_batch_decision
+  mleEvalPoly_zeros
+  sourceDischarge_is_stack_eval
+  verified_batch_reads_and_false_claim_rejected
   gbf2ClaimBatch_badChallenges_le
   gbf2IndependentBatch_badChallenges_le
   gbf2FoldRounds_rbr_bad_le_deg_mul_K
