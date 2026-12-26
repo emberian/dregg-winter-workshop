@@ -1850,10 +1850,38 @@ impl PublicPart {
 
     /// All that the batch takes in, without what was opened of it and what follows from that: the bytes that a quorum seals first ([`crate::inputs`]).
     pub fn inputs(&self) -> Vec<u8> {
-        if !self.opens() && self.flow_paid_hex.is_none() {
-            return self.to_bytes();
+        // Keep the wire order and omissions of PublicPart. Match every field
+        // so a new one requires an explicit decision about what gets sealed.
+        #[derive(Serialize)]
+        struct Sealed<'a> {
+            slot: u64,
+            inbox: u64,
+            deposits: &'a [String],
+            items: &'a [PublicItem],
+            prices: [u64; 3],
+            #[serde(skip_serializing_if = "Option::is_none")]
+            rotation: Option<crate::l1::clean::Rotation>,
+            #[serde(skip_serializing_if = "Vec::is_empty")]
+            keys: &'a Vec<String>,
+            #[serde(skip_serializing_if = "Vec::is_empty")]
+            seats: &'a Vec<String>,
+            #[serde(skip_serializing_if = "Vec::is_empty")]
+            slabs: &'a Vec<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            tickets_given: Option<(u32, u32)>,
+            #[serde(skip_serializing_if = "Vec::is_empty")]
+            tables: &'a Vec<(u64, String)>,
+            #[serde(skip_serializing_if = "Vec::is_empty")]
+            flow_items: &'a Vec<u32>,
+            #[serde(skip_serializing_if = "Vec::is_empty")]
+            open_tickets: &'a Vec<u64>,
         }
-        PublicPart { flow_shares_hex: vec![], flow_paid_hex: None, opened_ggm_hex: vec![], ..self.clone() }.to_bytes()
+        let &Self {
+            slot, inbox, ref deposits, ref items, prices, rotation, ref keys, ref seats, ref slabs, tickets_given, ref tables, ref flow_items, ref open_tickets,
+            flow_shares_hex: _, flow_paid_hex: _, opened_ggm_hex: _,
+        } = self;
+        serde_json::to_vec(&Sealed { slot, inbox, deposits, items, prices, rotation, keys, seats, slabs, tickets_given, tables, flow_items, open_tickets })
+            .expect("a batch's inputs are JSON")
     }
 
     /// Only off-chain items can spend the roster's single-use tickets.
@@ -5386,6 +5414,22 @@ mod tests {
         }
         for item in &items {
             assert_eq!(item_size(item).unwrap(), serde_json::to_vec(item).unwrap().len());
+        }
+        let all = PublicPart {
+            slot: 1, inbox: 2, deposits: vec!["ab".into()], items, prices: [3, 4, 5],
+            rotation: Some(crate::l1::clean::Rotation { committee: [6; 32], epoch_key_hash: [7; 32] }),
+            keys: vec!["cd".into()], seats: vec!["ef".into()], slabs: vec!["01".into()], tickets_given: Some((8, 9)),
+            tables: vec![(10, "23".into())], flow_items: vec![1, 2], open_tickets: vec![4, 5],
+            ..PublicPart::default()
+        };
+        for mut p in [PublicPart::default(), all] {
+            let sealed = p.to_bytes();
+            assert_eq!(p.inputs(), sealed);
+            p.flow_paid_hex = Some("45".into());
+            assert_eq!(p.inputs(), sealed);
+            p.flow_shares_hex.push("67".into());
+            p.opened_ggm_hex.push("89".into());
+            assert_eq!(p.inputs(), sealed);
         }
     }
 
