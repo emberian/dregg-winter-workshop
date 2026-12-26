@@ -27,6 +27,26 @@ use crate::sbpf_zk_exec::cpi::{derive_address, on_curve};
 use crate::solana_slot::account_proof::AccountInfoSnapshot;
 use crate::vk_refine::{CanonProg, CircuitDesc, VkError, Witness};
 
+/// Close a batch containing venue legs directly. Every proof is checked against the
+/// corresponding leg before the book rechecks its witness. This path needs no
+/// external claim script. The receiver must pin the Mosaic book key.
+pub fn prove_mosaic(
+    batch: super::Batch,
+    names: super::closed::Opening,
+    shown: &[super::closed::Shown],
+    opening: super::l1::Opening1,
+    entropy: [u8; 32],
+) -> Result<(super::l1::L1Proof, Ledger), String> {
+    let closed = super::closed::Closed::of(batch, names, shown)?;
+    if !std::ptr::eq(closed.program(), super::closed::mosaic::book()) {
+        return Err("no Mosaic leg".into());
+    }
+    let exec = closed.run().map_err(|e| format!("venue execution: {e:?}"))?;
+    let room = crate::sem_vm::SemTileCounts::of(&exec);
+    let proof = super::l1::L1Proof::of(closed.program(), exec, opening, &room, entropy).map_err(|e| format!("venue L1 proof: {e:?}"))?;
+    Ok((proof, closed.ledger().clone()))
+}
+
 /// An Ed25519 signature: whose, and of what.
 pub type Signed = (Address, [u8; 64], Vec<u8>);
 

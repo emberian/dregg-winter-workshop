@@ -168,7 +168,7 @@ fn the_program_checks_token_accounts() {
         let (own, other) = (words_of(&accounts[0].data), words_of(&accounts[1].data));
         let amounts = [amount, 10_000, 1_000, 7, 5, 7, 0, 0];
         let tape = [&[PAID, 0, 0, 0][..], &ALICE, &src, &dst, &t.life, &amounts, &own[..4], &own[9..], &other[4..8], &other[9..], &[END, 0, 0, 0]].concat();
-        assert_eq!(Closed { batch: b, names: NAMES, tape, far: vec![], refs: vec![], cells: vec![], to_cells: vec![], from_cells: vec![] }.run().is_ok(), what == "as it was", "{what}");
+        assert_eq!(Closed { mosaic: false, batch: b, names: NAMES, tape, far: vec![], refs: vec![], cells: vec![], to_cells: vec![], from_cells: vec![] }.run().is_ok(), what == "as it was", "{what}");
     }
 }
 
@@ -194,7 +194,7 @@ fn a_message_is_for_one_instance() {
     order(&mut other, &t, 10_000).unwrap();
     assert!(Closed::new(other.clone(), NAMES, &[Order { message: t.message(), accounts: vec![] }]).is_err());
     let tape = [&[SENT, 0, 0, 0][..], &t.src, &t.dst, &t.life, &[5, 1_010_000, 0, 0, 0, 0, 0, 0], &[END, 0, 0, 0]].concat();
-    assert!(Closed { batch: other, names: NAMES, tape, far: vec![], refs: vec![], cells: vec![], to_cells: vec![], from_cells: vec![] }.run().is_err());
+    assert!(Closed { mosaic: false, batch: other, names: NAMES, tape, far: vec![], refs: vec![], cells: vec![], to_cells: vec![], from_cells: vec![] }.run().is_err());
 }
 
 /// A step whose writes are not what the message does is one of the step book, and has no run here.
@@ -211,7 +211,7 @@ fn a_transfer_that_makes_lamports_is_refused() {
         assert!(Closed::new(b.clone(), NAMES, &[Order { message: t.message(), accounts: vec![] }]).is_err() || (left, more, fee) == (994_900, 100, FEE));
         // Its maker's own checks skipped.
         let tape = [&[SENT, 0, 0, 0][..], &t.src, &t.dst, &t.life, &[t.lamports, 1_000_000, 0, 0, 0, 0, 0, 0], &[END, 0, 0, 0]].concat();
-        Closed { batch: b, names: NAMES, tape, far: vec![], refs: vec![], cells: vec![], to_cells: vec![], from_cells: vec![] }.run().is_ok()
+        Closed { mosaic: false, batch: b, names: NAMES, tape, far: vec![], refs: vec![], cells: vec![], to_cells: vec![], from_cells: vec![] }.run().is_ok()
     };
     assert!(theft(994_900, 100, FEE));
     // Bob takes all of it; the operator takes a larger fee.
