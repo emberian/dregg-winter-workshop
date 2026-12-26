@@ -29,7 +29,7 @@ use crate::sem_vm::{
     SemBinPcsPolicy, SemExecution, SemField, SemHidingPolicy, SemOutcome, SemProveOptions, SemTileCounts, SemVmBinPcsProof, SemVmError, SemVmProgram, SemVmStatement, SemVmZkProof,
     StateAbi, TableOpening,
 };
-use crate::transparent_child::TransparentChild;
+use crate::transparent_child::{TransparentChild, TransparentChildTrace};
 use crate::verifier_machine::{DIGEST_WORDS, Descriptor};
 
 /// The statement's first word past its length and the program's name in a child's header (Lean `shape`).
@@ -156,21 +156,59 @@ pub struct Told {
 /// Blocks of claims, deposits, exits and keys that a fold has lanes for ([`fold_room`]).
 const LISTED: usize = 1_024;
 
+/// The part of a prefix needed to decide whether a further batch fits.
+/// The keys occupy one fixed set of blocks for the whole fold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FoldPlan {
+    inst: Root,
+    post: Root,
+    acts: u64,
+    blocks: usize,
+    exits: usize,
+}
+
+impl FoldPlan {
+    /// Extend the plan without copying any claims or crossings.
+    pub fn then(&self, next: &Told) -> Option<Self> {
+        if self.inst != next.inst || self.post != next.pre {
+            return None;
+        }
+        let n = next.plan();
+        let both = Self {
+            inst: self.inst,
+            post: n.post,
+            acts: self.acts.checked_add(n.acts)?,
+            blocks: self.blocks.checked_add(n.blocks)?,
+            exits: self.exits.checked_add(n.exits)?,
+        };
+        (both.blocks <= LISTED - FIRST_ROOM - ROOMS.len() && both.exits <= dsig_solana_wire::bridge_vault::MAX_EXITS).then_some(both)
+    }
+}
+
 impl Told {
+    /// Start a plan with this batch. Each crossing contributes three blocks ([`Crossing::blocks`]).
+    pub fn plan(&self) -> FoldPlan {
+        FoldPlan {
+            inst: self.inst,
+            post: self.post,
+            acts: self.acts,
+            blocks: self.claims.len() + 3 * (self.deposits.len() + self.exits.len()),
+            exits: self.exits.len(),
+        }
+    }
+
     /// What these batches and those of `next`, which go on from them, did; `None` where they do not go on, or one fold or one settlement cannot hold what both leave.
     pub fn then(&self, next: &Told) -> Option<Told> {
-        let both = |of: fn(&Told) -> &Vec<Crossing>| [&of(self)[..], of(next)].concat();
-        let t = Told {
-            inst: self.inst,
+        let plan = self.plan().then(next)?;
+        Some(Told {
+            inst: plan.inst,
             pre: self.pre,
-            post: next.post,
-            acts: self.acts.checked_add(next.acts)?,
+            post: plan.post,
+            acts: plan.acts,
             claims: [&self.claims[..], &next.claims].concat(),
-            deposits: both(|t| &t.deposits),
-            exits: both(|t| &t.exits),
-        };
-        let listed = t.claims.len() + blocks(1, &t.deposits).len() + blocks(2, &t.exits).len() + FIRST_ROOM + ROOMS.len();
-        (self.inst == next.inst && self.post == next.pre && listed <= LISTED && t.exits.len() <= dsig_solana_wire::bridge_vault::MAX_EXITS).then_some(t)
+            deposits: [&self.deposits[..], &next.deposits].concat(),
+            exits: [&self.exits[..], &next.exits].concat(),
+        })
     }
 }
 
@@ -231,12 +269,16 @@ impl Child {
 /// `(name, text)`. The transcript's positions, and so the files, are of that field.
 pub fn shape_files_of<E: SemField>(c: &TransparentChild<'_, E>) -> Result<Vec<(&'static str, String)>, SemVmError> {
     let trace = c.record()?;
+    let mut files = c.fixture_files(&trace)?;
+    files.push(runs_file(&trace));
+    Ok(files)
+}
+
+pub(super) fn runs_file<E: SemField>(trace: &TransparentChildTrace<E>) -> (&'static str, String) {
     let line = |of: String, words: &[u64]| [of].into_iter().chain(words.iter().map(u64::to_string)).collect::<Vec<_>>().join(" ") + "\n";
     let mut runs: String = trace.run_shapes.iter().map(|(run, family, words)| line(format!("{run} {family}"), words)).collect();
     runs += &line("end closing".into(), &trace.closing_parameters());
-    let mut files = c.fixture_files(&trace)?;
-    files.push(("runs.txt", runs));
-    Ok(files)
+    ("runs.txt", runs)
 }
 
 /// The descriptors of a tree of proofs, as Lean emits them: of folds, of closings, of the proofs of orders, and one a room of [`ROOMS`].
@@ -302,11 +344,6 @@ pub struct FoldZk {
     pub proof: SemVmZkProof,
 }
 
-/// The blocks of `l` in the digest of a batch's entries (`kind` 1) or exits (2).
-fn blocks(kind: u64, l: &[Crossing]) -> Vec<Root> {
-    l.iter().flat_map(|x| x.blocks(kind)).collect()
-}
-
 /// A small batch that leaves no claim, and its instance: any does for a shape.
 pub(super) fn any_batch() -> Result<(Root, Child), StepError> {
     let batch = room(ROOMS[0]).ok_or(StepError::Shape("no room of a fold"))?.full()?;
@@ -357,23 +394,32 @@ impl FoldBook {
     /// The run's heap (Lean `kidCells`): four cells a child, its base and the number of its key and then, of its claims, deposits and
     /// exits, where their blocks are and how many; the same of the keys; each child's part; the blocks.
     fn arena(&self, keys: &Keys, children: &[&Child]) -> Result<Vec<u64>, SemVmError> {
-        let mut heap = vec![0u64; (8 * children.len() + 2).next_multiple_of(4)];
+        let header = (8 * children.len() + 2).next_multiple_of(4);
+        let descriptor = |c: &Child| keys.0.get(c.key).ok_or_else(|| SemVmError::Execution("a child of no key".into()));
+        let mut words = header + 4 * keys.0.len();
+        for c in children {
+            words += descriptor(c)?.block_words().next_multiple_of(4) + 4 * c.claims.len() + 12 * (c.deposits.len() + c.exits.len());
+        }
+        let mut heap = Vec::with_capacity(words);
+        heap.resize(header, 0);
         for (i, child) in children.iter().enumerate() {
-            let descriptor = keys.0.get(child.key).ok_or_else(|| SemVmError::Execution("a child of no key".into()))?;
-            let part = descriptor.main_block(&child.proof.streams()?)?;
-            let base = heap.len() as u64 / 2;
+            let base = descriptor(child)?.append_main_block(&mut heap, &child.proof.streams()?)?;
             heap[8 * i..8 * i + 2].copy_from_slice(&[base, child.key as u64]);
-            heap.extend(part);
-            // A part starts at an even cell: digests are pairs of cells.
-            heap.resize(heap.len().next_multiple_of(4), 0);
         }
-        let of = |c: &Child| [c.claims.clone(), blocks(1, &c.deposits), blocks(2, &c.exits)];
-        let lists = children.iter().enumerate().flat_map(|(i, c)| of(c).into_iter().enumerate().map(move |(j, l)| (8 * i + 2 + 2 * j, l)));
-        for (at, list) in lists.chain([(8 * children.len(), keys.names())]).collect::<Vec<_>>() {
-            let first = heap.len() as u64 / 2;
-            heap[at..at + 2].copy_from_slice(&[first, list.len() as u64]);
-            heap.extend(list.iter().flatten());
+        heap.resize(heap.len().next_multiple_of(4), 0);
+        fn list(heap: &mut Vec<u64>, at: usize, blocks: impl IntoIterator<Item = Root>) {
+            let first = heap.len();
+            heap.extend(blocks.into_iter().flatten());
+            let count = (heap.len() - first) / 4;
+            heap[at..at + 2].copy_from_slice(&[first as u64 / 2, count as u64]);
         }
+        for (i, child) in children.iter().enumerate() {
+            list(&mut heap, 8 * i + 2, child.claims.iter().copied());
+            list(&mut heap, 8 * i + 4, child.deposits.iter().flat_map(|x| x.blocks(1)));
+            list(&mut heap, 8 * i + 6, child.exits.iter().flat_map(|x| x.blocks(2)));
+        }
+        list(&mut heap, 8 * children.len(), keys.0.iter().map(Descriptor::digest));
+        debug_assert_eq!(heap.len(), words);
         Ok(heap)
     }
 
@@ -731,6 +777,24 @@ mod tests {
         assert!(next.told().unwrap().then(&both.told().unwrap()).is_none(), "the other way round they do not go on");
         both.push(next).unwrap();
         assert_eq!(both.told().unwrap(), told);
+        // Fill the room exactly with one deposit plus claims, then exceed each independent bound.
+        let batch = Told { inst: INST, pre: A, post: A, acts: 1, claims: vec![B], deposits: vec![], exits: vec![] };
+        let mut prefix = Told { claims: vec![], deposits: vec![Crossing::value(L1, 1)], ..batch.clone() };
+        let mut plan = prefix.plan();
+        for _ in 0..LISTED - FIRST_ROOM - ROOMS.len() - 3 {
+            plan = plan.then(&batch).unwrap();
+        }
+        prefix.claims.resize(LISTED - FIRST_ROOM - ROOMS.len() - 4, B);
+        prefix.acts += prefix.claims.len() as u64;
+        assert_eq!(plan, prefix.then(&batch).unwrap().plan());
+        assert!(plan.then(&batch).is_none());
+        let mut exits = Told { exits: vec![Crossing::value(L1, 1); dsig_solana_wire::bridge_vault::MAX_EXITS], ..batch.clone() };
+        let full = exits.plan();
+        assert!(full.then(&batch).is_some());
+        exits.exits.truncate(1);
+        assert!(full.then(&exits).is_none());
+        assert!(batch.plan().then(&Told { acts: u64::MAX, ..batch.clone() }).is_none());
+        assert!(batch.plan().then(&Told { inst: B, ..batch.clone() }).is_none());
         let made = both.prove_child("open", [9; 32]).unwrap();
         let bytes = made.to_bytes();
         let read = Child::read(&bytes, &keys, &told).unwrap();
