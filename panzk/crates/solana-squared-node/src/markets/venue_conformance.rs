@@ -189,10 +189,12 @@ fn funded_root_batch_settles_two_tiers_and_two_goods_or_nothing() {
     let batch = n.batch(&[], vec![MempoolAction::Market { act: act.clone() }]);
     let r = batch.results[0].as_ref().unwrap();
     assert_eq!((r["settled"].clone(), r["indicative"].clone()), (json!(true), json!(false)));
+    assert_eq!(r["proofMode"], "committee_checked");
     assert_eq!(q["legs"], r["legs"]);
     let rec = n.m().root_last.as_ref().unwrap();
     assert!(rec.funded);
     assert_eq!(view(&n.member, &n.state)["rootBook"]["lastClear"]["indicative"], false);
+    assert_eq!(view(&n.member, &n.state)["rootBook"]["lastClear"]["proofMode"], "committee_checked");
     assert_eq!(rec.fills, bid.iter().zip(&offer).map(|(x,y)| x+y).collect::<Vec<_>>());
     let total = 3 * rec.prices_num[0] + 5 * rec.prices_num[1];
     assert_eq!(total % rec.prices_denom, 0);

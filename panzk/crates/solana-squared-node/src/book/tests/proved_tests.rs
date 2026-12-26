@@ -110,6 +110,8 @@ fn a_spend_of_notes_and_public_orders_settle_in_one_batch_of_proofs() {
     assert_eq!(s.has(1), [had[1][0] - fee, had[1][1]], "what is not filled costs its fee");
     assert_eq!(s.t.state.proved_pool.unwrap().tokens, reserves.tokens - paid);
     assert_eq!((a.exits.len(), a.exits[0].recipient), (1, [0x5A; 32]));
+    let modes = crate::core::venue_modes::venue_proofs(&s.t.member, &s.t.state);
+    assert!(modes.iter().any(|v| v["venue"] == "provedPool" && v["address"] == hex::encode(address_of(&s.pool().at)) && v["proofMode"] == "l1_proof"), "{modes:?}");
 
     // What the batch's proof takes in is one trade, and L1 is shown the rest.
     let (env, claims) = (&mut s.t.member, a.batch.claims());

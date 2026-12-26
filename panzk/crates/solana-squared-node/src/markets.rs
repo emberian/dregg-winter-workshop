@@ -24,6 +24,7 @@ pub(crate) mod cohort;
 pub mod gauge;
 pub mod funded;
 pub mod ranges;
+use crate::core::venue_modes::{self, ProofMode};
 #[cfg(test)]
 mod gauge_tests;
 
@@ -1650,7 +1651,7 @@ impl Work {
                 let (cash_escrow_cm, good_escrow_cms) = (order.cash_escrow_cm, order.good_escrow_cms.clone());
                 m.root_orders.push(order);
                 json!({
-                    "indicative": true,
+                    "indicative": true, "proofMode": ProofMode::IndicativeOnly,
                     "queued": m.root_orders.len(),
                     "appTag": hex::encode(terms.app_tag),
                     "requiredCash": dec(terms.cash),
@@ -2104,6 +2105,7 @@ pub fn dark_ladder_view(e: &MarketsEnv, v: &DarkLadderVault, last: Option<&(u64,
         })
     });
     json!({
+        "proofMode": ProofMode::LADDER,
         "address": hex::encode(address_of(&e.dark_ladder)),
         "asset": dec(e.dark_ladder_key.asset),
         "lotSize": dec(e.dark_ladder_key.lot_size),
@@ -2128,7 +2130,7 @@ pub fn view(env: &Env, state: &crate::book::DeskState) -> Value {
         .iter()
         .map(|(k, b)| {
             let slots = b.book.slots.iter().map(|s| json!({ "maker": s.maker, "ask": s.ask, "price": dec(s.price), "qty": dec(s.qty), "owed": dec(s.owed), "seq": dec(s.seq) }));
-            json!({ "address": at(k), "house": *k == e.book, "makers": b.key.makers.iter().map(|x| hex::encode(&x[..32])).collect::<Vec<_>>(), "slots": slots.collect::<Vec<_>>() })
+            json!({ "proofMode": ProofMode::CircuitChecked, "address": at(k), "house": *k == e.book, "makers": b.key.makers.iter().map(|x| hex::encode(&x[..32])).collect::<Vec<_>>(), "slots": slots.collect::<Vec<_>>() })
         })
         .collect();
     let (next, gives) = (state.ledger.slot + 1, e.gives(&state.ledger).unwrap_or_default());
@@ -2142,15 +2144,18 @@ pub fn view(env: &Env, state: &crate::book::DeskState) -> Value {
         json!({ "deposit": hex::encode(n), "batch": dec(x.deposit.batch), "owner": hex::encode(x.deposit.owner), "takes": takes.iter().map(|(a, n)| json!({ "asset": dec(*a), "amount": dec(*n) })).collect::<Vec<_>>() })
     });
     json!({
+        "venueProofs": venue_modes::venue_proofs(env, state),
         "slot": dec(state.ledger.slot), "asset": dec(e.asset), "house": hex::encode(e.house), "feeParts": dec(e.terms.fee.parts),
         "gives": { "lamports": dec(gives[0]), "tokens": dec(gives[1]), "to": m.funded.iter().map(|k| at(k)).collect::<Vec<_>>() },
         "clmm": {
+            "proofMode": ProofMode::CircuitChecked,
             "address": at(&e.clmm), "reserves": pool(&m.clmm.pool.reserves), "sqrtPrice": m.clmm.pool.sqrt_price.to_string(), "liquidity": dec(m.clmm.pool.liquidity), "tick": m.clmm.pool.tick,
             "ticks": m.clmm.pool.ticks.iter().map(|t| json!({ "sqrtPrice": t.sqrt_price.to_string(), "net": t.net.to_string() })).collect::<Vec<_>>(),
             "ranges": ranges::view(e, &m.clmm),
         },
         "books": books,
         "hall": {
+            "proofMode": ProofMode::CommitteeChecked,
             "address": at(&e.hall), "stores": e.stores.iter().map(at).collect::<Vec<_>>(),
             "market": { "goods": e.goods.iter().map(|g| json!({ "asset": dec(g.asset), "name": g.name })).collect::<Vec<_>>(), "level": dec(market.table[1]), "levels": market.table.len(),
                 "most": dec(market.shape.max_quantity()), "start": dec(market.start), "open": dec(market.open), "clear": dec(market.clear) },
@@ -2164,7 +2169,8 @@ pub fn view(env: &Env, state: &crate::book::DeskState) -> Value {
         "darkLadder": dark_ladder_view(e, &m.dark_ladder, m.dark_ladder_last.as_ref()),
         // The flow curve of the public pool: its last clearing with what that took, what its venue's reserve holds, and the pool's own fees so far.
         "flowCurve": {
-            "cleared": state.cleared.as_ref().and_then(|c| c.flow_curve.as_ref()).map(crate::book::FlowClearedSummary::view),
+            "proofMode": ProofMode::pool(env),
+            "cleared": state.cleared.as_ref().and_then(|c| c.flow_curve.as_ref()).map(|f| venue_modes::flow_view(env, f)),
             "reserve": state.notes.as_ref().map(|n| n.reserve().map(dec)),
             "poolFees": state.pool.map(|p| dec(p.fees)), "poolWithheld": state.pool.map(|p| dec(p.withheld)),
         },
@@ -2172,6 +2178,8 @@ pub fn view(env: &Env, state: &crate::book::DeskState) -> Value {
         "rootBook": {
             "indicative": m.root_last.as_ref().is_none_or(|r| !r.funded),
             "queueIndicative": true,
+            // The committee checks a batch that its owners signed. The queue beside it moves nothing.
+            "proofMode": ProofMode::root_clear(true), "queueProofMode": ProofMode::root_clear(false),
             "venue": hex::encode(e.root_book.venue()),
             "cash": hex::encode(e.root_book.cash()),
             "assets": e.root_book.assets().iter().map(hex::encode).collect::<Vec<_>>(),
@@ -2183,7 +2191,7 @@ pub fn view(env: &Env, state: &crate::book::DeskState) -> Value {
             "tiers": e.root_book.tiers(),
             "queuedOrders": m.root_orders.len(),
             "lastClear": m.root_last.as_ref().map(|r| json!({
-                "indicative": !r.funded,
+                "indicative": !r.funded, "proofMode": ProofMode::root_clear(r.funded),
                 "seq": dec(r.seq),
                 "orders": r.orders,
                 "pricesNum": r.prices_num.iter().map(|n| dec(*n)).collect::<Vec<_>>(),
@@ -2319,7 +2327,7 @@ pub fn quote(env: &Env, state: &crate::book::DeskState, q: &MarketQuote) -> Resu
             let terms = e.root_book.escrow_terms(lots).map_err(|err| format!("root book quote: {err:?}"))?;
             Ok(json!({
                 "venue": hex::encode(e.root_book.venue()),
-                "indicative": true,
+                "indicative": true, "proofMode": ProofMode::IndicativeOnly,
                 "appTag": hex::encode(terms.app_tag),
                 "requiredCash": dec(terms.cash),
                 "requiredGoods": terms.goods.iter().map(|n| dec(*n)).collect::<Vec<_>>(),

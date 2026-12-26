@@ -858,6 +858,7 @@ fn root_book_quotes_checks_and_clears_opposing_orders() {
     let clear = MarketAct::RootBookClear { scale: Some(100), search_budget: None };
     let result = n.act(vec![clear.clone()]);
     assert_eq!(result[0]["indicative"], true);
+    assert_eq!(result[0]["proofMode"], "indicative_only");
     assert_eq!(result[0]["orders"], 2);
     assert!(n.m().root_orders.is_empty());
     let filled = &n.m().root_last.as_ref().unwrap().fills;

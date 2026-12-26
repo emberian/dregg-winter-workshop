@@ -82,7 +82,7 @@ pub(super) fn solve(
 
 pub(super) fn summary(rec: &RootBookClearingRecord, notes: usize) -> Value {
     json!({
-        "indicative": !rec.funded, "seq": dec(rec.seq), "orders": rec.orders,
+        "indicative": !rec.funded, "proofMode": ProofMode::root_clear(rec.funded), "seq": dec(rec.seq), "orders": rec.orders,
         "pricesNum": rec.prices_num.iter().map(|n| dec(*n)).collect::<Vec<_>>(),
         "pricesDenom": dec(rec.prices_denom),
         "fills": rec.fills.iter().map(|n| dec(*n)).collect::<Vec<_>>(),

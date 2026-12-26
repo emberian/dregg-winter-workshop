@@ -6,7 +6,7 @@ import { hex } from "../../wallet-ext/src/wire";
 import { amount, bytes, positive, vector } from "./kernel_evm";
 
 export type RootBook = VenueStatus & {
-  indicative: boolean; queueIndicative?: boolean; venue: string; cash: string; assets: string[]; channels: number; tiers: number; queuedOrders: number;
+  indicative: boolean; queueIndicative?: boolean; queueProofMode?: VenueStatus["proofMode"]; venue: string; cash: string; assets: string[]; channels: number; tiers: number; queuedOrders: number;
   lastClear: (VenueStatus & { indicative?: boolean; seq: string; orders: number; pricesNum: string[]; pricesDenom: string; fills: string[] }) | null;
 };
 

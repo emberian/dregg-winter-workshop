@@ -55,6 +55,7 @@ use crate::chains::{self, Anchor, Followed, Pins, Refused};
 use crate::cohort_feeds;
 use crate::config::decode_hex_exact;
 use crate::outcomes::{self, Asks, Given, Reads, Watch};
+use crate::core::venue_modes::ProofMode;
 use crate::markets::{Markets, MarketsEnv, NotePays, not_in, would_fill};
 use crate::wire::{BatchNotes, BinReader, BinWriter, ShieldedRecordWire};
 
@@ -435,6 +436,7 @@ impl ScoringDealerVault {
             };
         json!({
             "address": hex::encode(address_of(&self.address)),
+            "proofMode": ProofMode::dealer(self),
             "keyless": true,
             "b": dec(self.state.b),
             "cash": self.state.cash.to_string(),
@@ -648,6 +650,7 @@ impl PolytopeCoverRecord {
         let c = &self.cover;
         json!({
             "owner": hex::encode(address_of(&c.owner)),
+            "proofMode": ProofMode::margin(self),
             "escrow": hex::encode(address_of(&self.escrow().address())),
             "markets": c.markets.iter().map(|m| hex::encode(address_of(m))).collect::<Vec<_>>(),
             "posted": dec(c.posted),
@@ -2085,6 +2088,7 @@ pub fn view(env: &Env, m: &Markets, slot: u64) -> Value {
             Shape::Curve { degree, knots, step } => json!({ "curve": { "degree": degree, "knots": numbers(knots), "step": dec(*step) } }),
         };
         json!({
+            "proofMode": ProofMode::CommitteeChecked,
             "name": h.of.name, "reads": if h.of.rule_hex.is_some() { json!("rule") } else { json!(h.of.reads) }, "sets": dec(h.market.state.sets),
             "now": if h.of.rule_hex.is_some() { Value::Null } else { dec(h.of.reads.of(&m.clmm)) },
             "watch": outcomes::view(&h.of.watch, h.of.given.as_ref(), slot),

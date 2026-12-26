@@ -40,6 +40,7 @@ mod settlement_tests;
 mod shelf;
 mod standing;
 mod states;
+pub(crate) mod venue_modes;
 mod voter;
 
 pub use roots::Task;
@@ -82,6 +83,7 @@ use panzk_zkvm::solana_squared::atomic::wire::Wire as _;
 
 use crate::again::{After, Parts, Script, records_digest};
 use crate::anchor::Sealers;
+use venue_modes::ProofMode;
 use crate::book::{CLEARING_FEE, DeskState, Env, PublicPart, Seats, accounts_of, flows_of, unhex};
 use panzk_zkvm::ratchet_floor::Measure;
 use panzk_zkvm::solana_squared::{agile, bounty};
@@ -155,6 +157,7 @@ fn contract(k: &Root, t: &bounty::Terms, c: &bounty::Contract) -> Value {
     let dec = crate::book::dec;
     let m = Measure::of(&c.circuit);
     json!({
+        "proofMode": ProofMode::CommitteeChecked, "improvementCheck": "zolean",
         "address": hex::encode(crate::book::address_of(k)), "owner": hex::encode(t.owner), "unit": dec(t.floor.unit), "count": dec(t.floor.count),
         "reward": dec(t.reward), "genesis": hex::encode(t.genesis), "circuit": hex::encode(c.circuit.code()), "rows": dec(c.circuit.rows),
         "cost": m.cost.to_string(), "steps": m.steps.to_string(), "reads": m.reads.to_string(),
@@ -167,7 +170,7 @@ fn kernel_contract(k: &Root, t: &bounty::KernelTerms, c: &bounty::KernelContract
     let dec = crate::book::dec;
     let weight = c.weight(t).ok().map(|w| w.to_string());
     json!({
-        "kind": "kernel",
+        "kind": "kernel", "proofMode": ProofMode::CommitteeChecked, "improvementCheck": "slbc_slrn",
         "address": hex::encode(crate::book::address_of(k)),
         "owner": hex::encode(t.owner),
         "sponsor": hex::encode(t.sponsor),
@@ -1696,6 +1699,7 @@ impl Common {
                 })
                 .collect();
             json!({
+                "proofMode": ProofMode::pool(&self.env),
                 "account": hex::encode(p.notes_address), "asset": dec(k.asset), "pool": hex::encode(k.pool), "slack": k.slack.map(dec), "floor": dec(k.floor),
                 "epochSlots": dec(k.epoch_slots), "profile": self.manifest.profile.to_ascii_lowercase(),
                 "exit": k.out.map(|o| json!({ "verifier": hex::encode(o.verifier), "key": hex::encode(o.key), "tier": dec(o.tier.into()), "legs": o.legs })),
@@ -1711,8 +1715,9 @@ impl Common {
         }).collect();
         let cleared = s.cleared.as_ref().map(|c| {
             // What a flow curve's clearing took, and where the ledger has each part ([`crate::book::FlowFees`]).
-            let flow = c.flow_curve.as_ref().map(crate::book::FlowClearedSummary::view);
+            let flow = c.flow_curve.as_ref().map(|f| venue_modes::flow_view(&self.env, f));
             json!({
+                "proofMode": ProofMode::clearing(&self.env, c.flow_curve.as_ref()),
                 "seq": dec(c.seq), "sell": c.sell, "amount": dec(c.amount), "paid": dec(c.paid), "fee": dec(c.fee), "rate": c.rate.map(dec), "filled": c.filled,
                 "passed": hashes(&mut c.passed.iter()), "leftOut": hashes(&mut c.left_out.iter()), "flow": flow,
             })
@@ -1738,6 +1743,7 @@ impl Common {
             .unwrap_or_default();
         let flow_pending_base = s.notes.as_ref().map(|n| hex::encode(n.flow_pending_base()));
         json!({
+            "venueProofs": venue_modes::venue_proofs(&self.env, s),
             "window": window, "cleared": cleared, "pendingFlowSettles": pending_flow_settles, "flowPendingBase": flow_pending_base,
             // What the flow venue's reserve holds (crossings fill it and draw on it), and the lamports of fees that the ledger has collected, which no action pays out yet.
             "flowReserve": s.notes.as_ref().map(|n| n.reserve().map(dec)), "ledgerFees": dec(s.ledger.fees),
@@ -1745,10 +1751,10 @@ impl Common {
             "light": self.view().and_then(|v| v.package(self.walk(v.header.epoch)).ok()).map_or(String::new(), hex::encode), "of": of,
             "brains": s.agents.iter().filter_map(|(k, a)| crate::agent::brain_offered(k, a, &s.brains, s.ledger.slot + 1)).collect::<Vec<_>>(),
             "agents": s.agents.iter().map(|(k, a)| crate::agent::shown(k, a, s.ledger.slot + 1)).collect::<Vec<_>>(),
-            "pool": self.env.pool.as_ref().zip(s.pool).map(|(k, p)| json!({ "lamports": dec(p.lamports), "tokens": dec(p.tokens), "fees": dec(p.fees), "withheld": dec(p.withheld), "feeParts": dec(k.amm.terms.fee.parts) })),
+            "pool": self.env.pool.as_ref().zip(s.pool).map(|(k, p)| json!({ "proofMode": ProofMode::pool(&self.env), "lamports": dec(p.lamports), "tokens": dec(p.tokens), "fees": dec(p.fees), "withheld": dec(p.withheld), "feeParts": dec(k.amm.terms.fee.parts) })),
             // The pool that takes orders signed with one-time keys: its account, which an order names, and its reserves.
             "provedPool": self.env.pool.as_ref().and_then(|p| p.proved.as_ref()).zip(s.proved_pool).map(|(e, p)| {
-                json!({ "account": hex::encode(crate::book::address_of(&e.at)), "asset": dec(e.key.asset), "feeParts": dec(e.key.terms.fee.parts), "lamports": dec(p.lamports), "tokens": dec(p.tokens) })
+                json!({ "proofMode": ProofMode::proved_pool(&self.env), "account": hex::encode(crate::book::address_of(&e.at)), "asset": dec(e.key.asset), "feeParts": dec(e.key.terms.fee.parts), "lamports": dec(p.lamports), "tokens": dec(p.tokens) })
             }),
             "contracts": s.contracts.iter().map(|(k, (t, c))| contract(k, t, c))
                 .chain(s.kernel_contracts.iter().map(|(k, (t, c))| kernel_contract(k, t, c)))

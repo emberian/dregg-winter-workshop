@@ -67,7 +67,7 @@ function Book(p: { chain: Chain; book: RootBook; goods: string[] }) {
       </Panel>
       <div class="stack">
         <Panel title="RootBook queue">
-          <p class="fine">{settlementLabel(b().proofMode)}</p>
+          <p class="fine">{settlementLabel(b().queueProofMode ?? b().proofMode)}</p>
           <Facts of={[["Venue ID", <Copy text={b().venue} what="venue ID" />], ["Cash asset", <Copy text={b().cash} what="cash asset" />],
             ["Channels", b().channels], ["Tiers per channel", b().tiers], ["Queued orders", b().queuedOrders]]} />
           <details><summary>Asset order</summary>

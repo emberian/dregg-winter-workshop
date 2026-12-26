@@ -10,7 +10,7 @@ use crate::claims::{Act, DealerConfig, Payer, Shape, endpoint_view, key_dealer_s
 use crate::outcomes::{Asks, Reads, Watch};
 use crate::wire::MempoolAction;
 use ed25519_dalek::{Signer, SigningKey};
-use panzk_zkvm::solana_squared::scoring_dealer::{DealerKey, dealer_commitment};
+use panzk_zkvm::solana_squared::scoring_dealer::{DealerKey, ScoringDealerState, dealer_commitment};
 
 const SOL: u64 = 1_000_000_000;
 const FEE: u64 = 500;
@@ -255,6 +255,7 @@ fn dark_ladder_post_sweep_tap_out_and_flow_curve_residual_clearing() {
     }]);
     assert_eq!(swept[0]["cursorAfter"], json!(2));
     assert_eq!(swept[0]["certValid"], json!(true));
+    assert_eq!(view(&n.member, &n.state)["darkLadder"]["proofMode"], "circuit_checked");
     assert_eq!(n.m().dark_ladder.cursor, 2);
     assert_eq!(n.m().dark_ladder.quote_y, quote_cost);
     assert!(n.m().dark_ladder.is_backed());
@@ -504,6 +505,10 @@ fn polytope_margin_cert_and_bands4_accepted_and_tampering_refused() {
     let cview = endpoint_view(&n.member, n.m(), n.slot());
     assert_eq!(cview["polytopeCovers"].as_array().unwrap().len(), 1);
     assert_eq!(cview["polytopeCovers"][0]["bands4Proven"], json!(true));
+    assert_eq!(cview["polytopeCovers"][0]["proofMode"], "circuit_checked");
+    let mut native = n.m().polytope_covers[0].clone();
+    native.cover.bands_sets = None;
+    assert_eq!(native.view()["proofMode"], "committee_checked");
     let mview = view(&n.member, &n.state);
     assert_eq!(mview["polytopeCovers"], cview["polytopeCovers"]);
     // Even a fresh signature cannot post the same cover twice.
@@ -930,4 +935,77 @@ fn cell_registration_and_insufficient_funds_roll_back_atomically() {
     refuse(genesis(&[]), &overdraft, &rights);
     overdraft.legs[1].moves = Moves::lamports(-1);
     refuse(genesis(&[]), &overdraft, &rights);
+}
+
+#[test]
+fn settlement_modes_follow_claims_not_the_network_label() {
+    let mut n = Net::new();
+    let markets = view(&n.member, &n.state);
+    assert_eq!(markets["rootBook"]["proofMode"], "committee_checked");
+    assert_eq!(markets["rootBook"]["queueProofMode"], "indicative_only");
+    assert_eq!(markets["hall"]["proofMode"], "committee_checked");
+    assert_eq!(markets["clmm"]["proofMode"], "circuit_checked");
+    assert_eq!(markets["books"][0]["proofMode"], "circuit_checked");
+    assert_eq!(markets["flowCurve"]["proofMode"], "circuit_checked");
+    assert_eq!(markets["darkLadder"]["proofMode"], "circuit_checked");
+    let index = markets["venueProofs"].as_array().unwrap();
+    let dealer = markets["claims"].as_array().unwrap().iter().find_map(|v| v["dealer"].as_object()).unwrap();
+    assert_eq!(dealer["proofMode"], "committee_checked");
+    assert!(index.iter().any(|row| row["venue"] == "scoringDealer" && row["address"] == dealer["address"] && row["proofMode"] == dealer["proofMode"]));
+    assert!(index.iter().all(|row| row["proofMode"] != "l1_proof"));
+    // Only a proof vault that actually shows its note legs can use the L1 label.
+    n.member.claimless = true;
+    n.member.proved = true;
+    n.member.pool.as_mut().unwrap().shielded.out.as_mut().unwrap().legs = false;
+    assert_eq!(ProofMode::pool(&n.member), ProofMode::CircuitChecked);
+    n.member.pool.as_mut().unwrap().shielded.out.as_mut().unwrap().legs = true;
+    let mixed = view(&n.member, &n.state);
+    assert_eq!(mixed["flowCurve"]["proofMode"], "l1_proof");
+    assert_eq!(mixed["hall"]["proofMode"], "committee_checked");
+    assert_eq!(mixed["rootBook"]["queueProofMode"], "indicative_only");
+    assert_eq!(mixed["books"][0]["proofMode"], "circuit_checked");
+}
+
+#[test]
+fn settlement_modes_three_leg_dealer_trades_in_a_verified_batch() {
+    let mut n = Net::new();
+    let trader = setup_user(&mut n, 0x32, 10 * SOL, 0);
+    // A market of three ranges that somebody opens, and a dealer that its trader seeds.
+    let mut of = n.m().claims.values().find(|h| h.of.name == "Where the price ends").unwrap().of.clone();
+    let Shape::Ranges { cuts } = &mut of.shape else { unreachable!() };
+    cuts.truncate(2);
+    of.legs = ["Low", "Middle", "High"].map(String::from).to_vec();
+    of.dealer = None;
+    let opened = n.act(vec![MarketAct::Claims { of: Act::Open { of } }]);
+    let market = key_of(&decode_hex_exact("market", opened[0]["address_hex"].as_str().unwrap()).unwrap());
+    let key = n.m().claims[&market].market.key.clone();
+    let config = DealerConfig::for_basis(&key.basis, 100_000_000).unwrap();
+    let (states, _, _) = key_dealer_states(&key).unwrap();
+    let empty = ScoringDealerState {
+        b: config.b, cash: 0, inventory: vec![0; 3], states, kappa_bps: config.kappa_bps, kappa_prime_bps: config.kappa_prime_bps,
+    };
+    let home = home_of(&vk_of(&VkDesc::ScoringDealer(DealerKey::of(market, &empty, 0))), None, &short(&dealer_commitment(&empty)), 0);
+    let salt = [0x53, 0, 0, 0];
+    let tx = tx_of(&salt, &[], [trader.at(0), home].into_iter());
+    let pays = Moves::lamports(-((config.subsidy + FEE) as i64));
+    let signature_hex = trader.sign(&leg_message(&n.member.inst, &n.next(), tx, trader.at(0), &trader.pk(), pays).unwrap());
+    let payer = Payer::Account { signer_pubkey_hex: trader.hex(), signature_hex };
+    let seeded = n.act(vec![MarketAct::Claims { of: Act::SeedDealer { market, config, salt, payer, fee: FEE } }]);
+    assert_eq!(seeded[0]["proofMode"], "circuit_checked");
+    assert_eq!(n.m().claims[&market].dealer.as_ref().unwrap().address, home);
+    let mut amounts = vec![1_000_000, 0, 0];
+    let mut zero = vec![0; 3];
+    for i in 1..=2 {
+        let trade = authorize(&n, &trader, Act::DealerTrade {
+            market, receive: zero.clone(), deliver: amounts.clone(), max_cost: None, min_payout: None,
+            salt: [0x53, i, 0, 0], payer: account_payer(&trader), fee: FEE,
+        });
+        let out = n.act(vec![trade]);
+        assert_eq!(out[0]["view"]["proofMode"], "circuit_checked");
+        assert_eq!(balance(&n.state.ledger, home, 0, trader.at(0)), if i == 1 { 1_000_000 } else { 0 });
+        std::mem::swap(&mut amounts, &mut zero);
+    }
+    let views = view(&n.member, &n.state);
+    let at = hex::encode(address_of(&home));
+    assert!(views["venueProofs"].as_array().unwrap().iter().any(|v| v["address"] == at && v["proofMode"] == "circuit_checked"));
 }
