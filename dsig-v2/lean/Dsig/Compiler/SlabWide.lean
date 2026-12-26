@@ -162,15 +162,15 @@ theorem wdiv_bounded {hi lo d b : Nat} (h1 : hi < b) (h2 : lo < b) (h3 : d < b) 
 
 /-- The rows of `SlabDivWide`, and the word before the quotient. -/
 def wdivAt (hi lo d : Nat) (s : St) : Nat × St :=
-  (s.next, { s with next := s.next + 8, rows := SlabDivWide.rows hi lo d s.next ++ s.rows, muls := SlabDivWide.mulRow d s.next :: s.muls })
+  (s.next, { s with next := s.next + 8, rows := (SlabDivWide.rows hi lo d s.next).reverse ++ s.rows, muls := SlabDivWide.mulRow d s.next :: s.muls })
 
 theorem wdivAt_ext (hD : Pub D) (hi : s.Inv D) {h l d : Nat} (h1 : h < s.next) (h2 : l < s.next) (h3 : d < s.next) :
     Ext D s (wdivAt h l d s).2 (fun _ => True) fun w =>
       w (s.next + 1) = (SlabDivWide.wdivVal (w h) (w l) (w d)).1 ∧ w (s.next + 2) = (SlabDivWide.wdivVal (w h) (w l) (w d)).2 ∧
         (w s.next).getLsbD 63 = decide ((w d).toNat ≤ (w h).toNat) := by
   obtain ⟨b1, b2⟩ := wdiv_bounded h1 h2 h3
-  have i1 := hi.mono (n := s.next + 8) (rows := SlabDivWide.rows h l d s.next ++ s.rows) (by omega) (fun _ h => List.mem_append_right _ h)
-    fun r hr => (List.mem_append.mp hr).elim (b1 r) fun h => andRow_bounded_mono (hi.rows r h) (by omega)
+  have i1 := hi.mono (n := s.next + 8) (rows := (SlabDivWide.rows h l d s.next).reverse ++ s.rows) (by omega) (fun _ h => List.mem_append_right _ h)
+    fun r hr => (List.mem_append.mp hr).elim (fun h => b1 r (List.mem_reverse.mp h)) fun h => andRow_bounded_mono (hi.rows r h) (by omega)
   exact {
     le := by simp only [wdivAt]; omega
     rows := fun r hr => List.mem_append_right _ hr
@@ -184,11 +184,11 @@ theorem wdivAt_ext (hD : Pub D) (hi : s.Inv D) {h l d : Nat} (h1 : h < s.next) (
       divs := fun a b q hq => by
         obtain ⟨k1, k2, k3, k4⟩ := i1.divs a b q hq
         exact ⟨k1, k2, k3, fun r hr => List.mem_cons_of_mem _ (k4 r hr)⟩ }
-    sound := fun w hw => SlabDivWide.rows_sound (fun r hr => hw.rows r (List.mem_append_left _ hr)) (hw.muls _ List.mem_cons_self)
+    sound := fun w hw => SlabDivWide.rows_sound (fun r hr => hw.rows r (List.mem_append_left _ (List.mem_reverse.mpr hr))) (hw.muls _ List.mem_cons_self)
     complete := fun w hw _ => by
       obtain ⟨w', ha, k1, k2⟩ := wdiv_complete h l d s.next h1 h2 h3 w
       have hs := hw.congr hD hi ha
-      exact ⟨w', ha, ⟨fun r hr => (List.mem_append.mp hr).elim (k1 r) (hs.rows r), List.forall_mem_cons.mpr ⟨k2, hs.muls⟩, hs.reads⟩⟩ }
+      exact ⟨w', ha, ⟨fun r hr => (List.mem_append.mp hr).elim (fun h => k1 r (List.mem_reverse.mp h)) (hs.rows r), List.forall_mem_cons.mpr ⟨k2, hs.muls⟩, hs.reads⟩⟩ }
 
 /-- The carries of `A + 0` and the top bit of word `z`. -/
 theorem carries_of_top {a : SlabLin} {z c : Nat} {w : Wit} (h : (carryRow a SlabLin.zero (sr63 z) c).Sat w) :

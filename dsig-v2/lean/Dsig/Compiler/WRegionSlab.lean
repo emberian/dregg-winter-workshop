@@ -3,7 +3,7 @@ import Dsig.Compiler.WRegionOpt
 import Dsig.Compiler.SlabLinElim
 import Dsig.Compiler.SlabMask
 import Dsig.Compiler.SlabRun
-import Std.Data.HashMap
+import Dsig.Compiler.Memo
 
 /-! # `Dsig.Compiler.WRegionSlab`: `WRegion` to slab circuits
 
@@ -97,11 +97,66 @@ theorem bounded_norm {n : Nat} {l : SlabLin} (h : l.Bounded n) : (SlabLinElim.no
   · exact h t ht
   · cases ht
 
+/-- `f op`, with `op` read off its number, so that the kernel meets the same analysis of the same operation as one term. -/
+def onOp {α : Type} (op : SlabShiftOp) (f : SlabShiftOp → α) : α := onNat op.pack fun n => f ((SlabShiftOp.unpack? n).getD .id)
+
+@[simp] theorem onOp_eq {α : Type} (op : SlabShiftOp) (f : SlabShiftOp → α) : onOp op f = f op := by
+  rw [onOp, onNat_eq, SlabShiftOp.unpack?_pack]; rfl
+
+/-- The bits below 64 that a selection does not zero, as a number. -/
+def maskN (f : Nat → Option Nat) : Nat := (List.range 64).foldr (fun i n => 2 * n + (f i).isSome.toNat) 0
+
+theorem maskN_testBit (f : Nat → Option Nat) (i : Nat) (hi : i < 64) : (maskN f).testBit i = (f i).isSome := by
+  have key : ∀ (n s j : Nat), j < n → ((List.range' s n).foldr (fun i n => 2 * n + (f i).isSome.toNat) 0).testBit j = (f (s + j)).isSome := fun n => by
+    induction n with
+    | zero => intro s j h; omega
+    | succ n ih =>
+      intro s j h
+      rw [List.range'_succ, List.foldr_cons]
+      cases j with
+      | zero => cases h : (f s).isSome <;> simp [Nat.testBit_zero]
+      | succ j =>
+        rw [Nat.testBit_succ, show ∀ m, (2 * m + (f s).isSome.toNat) / 2 = m from fun m => by cases (f s).isSome <;> simp <;> omega, ih (s + 1) j (by omega),
+          show s + 1 + j = s + (j + 1) by omega]
+  rw [maskN, List.range_eq_range', key 64 0 i hi, Nat.zero_add]
+
+/-- `SlabShiftOp.fit?` for the kernel: a run code that is not the mask is left at its first wrong bit. -/
+def fits? (f : Nat → Option Nat) : Option SlabShiftOp :=
+  onNat (maskN f) fun v =>
+  match (List.finRange 7).findSome? (fun k =>
+      let p := 2 ^ k.val
+      let len := ((List.range p).filter v.testBit).length
+      if len = 0 then none else
+      let st := ((List.range p).find? fun t => v.testBit t && !v.testBit ((t + p - 1) % p)).getD 0
+      let c : MaskCode := ⟨k, ⟨st % 64, Nat.mod_lt _ (by omega)⟩, ⟨(len - 1) % 64, Nat.mod_lt _ (by omega)⟩⟩
+      if (List.range 64).all (fun i => c.bit i == v.testBit i) ∧ c.WF then some c else none), (List.range 64).find? v.testBit with
+  | some m, some i0 =>
+    match f i0 with
+    | some s0 =>
+      (List.finRange 64).findSome? fun a =>
+        let op := SlabShiftOp.rsm ⟨(s0 + 64 - min (i0 + a.val) 63) % 64, Nat.mod_lt _ (by omega)⟩ a m
+        if op.agrees f then some op else none
+    | none => none
+  | _, _ => none
+
+theorem fits?_src {f : Nat → Option Nat} {op : SlabShiftOp} (h : fits? f = some op) (i : Nat) (hi : i < 64) : op.src i = f i := by
+  unfold fits? at h
+  rw [onNat_eq] at h
+  split at h
+  · split at h
+    · obtain ⟨a, -, ha⟩ := List.exists_of_findSome?_eq_some h
+      simp only at ha
+      split at ha
+      · cases ha; exact SlabShiftOp.agrees_src (by assumption) i hi
+      · cases ha
+    · cases h
+  · cases h
+
 /-- One operation that selects what `a` and `b` do, when they select no bit of the result both: the two halves
 of a rotation are one term. -/
 def fuseOp? (a b : SlabShiftOp) : Option SlabShiftOp :=
   if (List.range 64).all fun i => (a.src i).isNone || (b.src i).isNone then
-    SlabShiftOp.fit? fun i => (a.src i).or (b.src i)
+    fits? fun i => (a.src i).or (b.src i)
   else none
 
 theorem fuseOp?_eval {a b o : SlabShiftOp} (h : fuseOp? a b = some o) (x : BitVec 64) :
@@ -111,14 +166,14 @@ theorem fuseOp?_eval {a b o : SlabShiftOp} (h : fuseOp? a b = some o) (x : BitVe
   apply BitVec.eq_of_getLsbD_eq
   intro i hi
   have hd := h.1 i (List.mem_range.mpr hi)
-  rw [SlabShiftOp.eval_of_src (SlabShiftOp.fit?_src h.2) x i hi, BitVec.getLsbD_xor, a.getLsbD_eval x i hi, b.getLsbD_eval x i hi]
+  rw [SlabShiftOp.eval_of_src (fits?_src h.2) x i hi, BitVec.getLsbD_xor, a.getLsbD_eval x i hi, b.getLsbD_eval x i hi]
   cases ha : a.src i <;> cases hb : b.src i <;> simp [ha, hb] at hd ⊢
 
 /-- Add a term, fused with one of the same word when they fit one operation. -/
 def fuseIn (t : Nat × SlabShiftOp) : List (Nat × SlabShiftOp) → List (Nat × SlabShiftOp)
   | [] => [t]
   | u :: us =>
-    match (if u.1 = t.1 then fuseOp? u.2 t.2 else none) with
+    match (if u.1 = t.1 then onOp u.2 fun a => onOp t.2 fun b => fuseOp? a b else none) with
     | some o => (u.1, o) :: us
     | none => u :: fuseIn t us
 
@@ -131,7 +186,7 @@ theorem fuseIn_spec (t : Nat × SlabShiftOp) : ∀ us : List (Nat × SlabShiftOp
     unfold fuseIn
     split
     · rename_i o ho
-      rw [Option.ite_none_right_eq_some] at ho
+      rw [Option.ite_none_right_eq_some, onOp_eq, onOp_eq] at ho
       refine ⟨fun w => ?_, fun v hv => ?_⟩
       · rw [termsXor_cons, termsXor_cons w u.1 u.2, fuseOp?_eval ho.2, ho.1, BitVec.xor_comm (u.2.eval _), BitVec.xor_assoc]
       · rcases List.mem_cons.mp hv with rfl | hv
@@ -175,14 +230,23 @@ theorem bounded_xorF {n : Nat} {x y : SlabLin} (hx : x.Bounded n) (hy : y.Bounde
 
 /-- `op` after `inner`, `op` itself when `inner` is the identity. -/
 def comp? (op inner : SlabShiftOp) : Option SlabShiftOp :=
-  if inner = .id then some op else op.after? inner
+  if inner = .id then some op else onOp op fun a => onOp inner fun b => fits? (a.afterSrc b)
 
 theorem comp?_eval {op inner o : SlabShiftOp} (h : comp? op inner = some o) (x : BitVec 64) :
     o.eval x = op.eval (inner.eval x) := by
   unfold comp? at h
   split at h
   · rename_i hi; cases h; rw [hi]; rfl
-  · exact SlabShiftOp.after?_eval h x
+  · rw [onOp_eq, onOp_eq] at h
+    apply BitVec.eq_of_getLsbD_eq
+    intro i hi
+    rw [SlabShiftOp.eval_of_src (fits?_src h) x i hi, op.getLsbD_eval _ i hi]
+    unfold SlabShiftOp.afterSrc
+    cases hs : op.src i with
+    | none => rfl
+    | some j =>
+      show (inner.src j).elim false x.getLsbD = (inner.eval x).getLsbD j
+      rw [inner.getLsbD_eval x j (op.src_lt i hi j hs)]
 
 def shiftTs (op : SlabShiftOp) : List (Nat × SlabShiftOp) → Option (List (Nat × SlabShiftOp))
   | [] => some []
@@ -205,10 +269,17 @@ theorem shiftTs_spec {op : SlabShiftOp} : ∀ {ts ts' : List (Nat × SlabShiftOp
         exact ⟨v, List.mem_cons_of_mem _ hv, e⟩
 
 /-- The bits a form can set. -/
-def support (l : SlabLin) : BitVec 64 := l.terms.foldl (fun m t => m ||| selMask t.2.src) l.constWord
+def support (l : SlabLin) : BitVec 64 := l.terms.foldl (fun m t => m ||| onOp t.2 fun o => BitVec.ofNat 64 (maskN o.src)) l.constWord
 
 theorem selMask_bit (f : Nat → Option Nat) (i : Nat) (hi : i < 64) : (selMask f).getLsbD i = (f i).isSome := by
   simp [selMask, BitVec.getLsbD_ofBoolListLE, List.getElem?_range hi, List.getD_eq_getElem?_getD]
+
+theorem support_def (l : SlabLin) : support l = l.terms.foldl (fun m t => m ||| selMask t.2.src) l.constWord := by
+  have : ∀ f : Nat → Option Nat, BitVec.ofNat 64 (maskN f) = selMask f := fun f => by
+    apply BitVec.eq_of_getLsbD_eq
+    intro i hi
+    rw [BitVec.getLsbD_ofNat, maskN_testBit f i hi, selMask_bit f i hi, decide_eq_true hi, Bool.true_and]
+  simp only [support, onOp_eq, this]
 
 theorem support_bit (w : Wit) (i : Nat) (hi : i < 64) : ∀ (ts : List (Nat × SlabShiftOp)) (m v : BitVec 64),
     (m.getLsbD i = false → v.getLsbD i = false) →
@@ -225,6 +296,7 @@ theorem support_bit (w : Wit) (i : Nat) (hi : i < 64) : ∀ (ts : List (Nat × S
 
 theorem support_eval (l : SlabLin) (w : Wit) (i : Nat) (hi : i < 64) (h : (support l).getLsbD i = false) :
     (l.eval w).getLsbD i = false := by
+  rw [support_def] at h
   rw [eval_eq]
   exact support_bit w i hi l.terms _ _ id h
 
@@ -250,6 +322,14 @@ theorem apart_add {x y : SlabLin} (h : apart x y = true) (w : Wit) : x.eval w ^^
 
 /-! ## The builder -/
 
+/-- The code of a form: its terms' words and operations, mixed below `2 ^ 32`. -/
+def codeOf (l : SlabLin) : Nat := l.terms.foldl (fun h t => (h * 131 + t.1 * 521 + t.2.pack) % 4294967291) (l.constWord.toNat % 4294967291)
+
+instance : Coded SlabLin := ⟨codeOf⟩
+instance : Coded (SlabLin × SlabLin) := ⟨fun k => (codeOf k.1 * 8191 + codeOf k.2) % 4294967291⟩
+instance : Coded (SlabLin × SlabLin × SlabLin) := ⟨fun k => (codeOf k.1 * 8191 + codeOf k.2.1 * 127 + codeOf k.2.2) % 4294967291⟩
+instance : Coded (Nat × Nat) := ⟨fun k => k.1 * 61 + k.2⟩
+
 /-- Rows are newest first. `carries`, `ands`, `divs` and `words` name the word of a carry, product, quotient or
 form already made. -/
 structure St where
@@ -257,10 +337,10 @@ structure St where
   rows : List SlabAndRow := []
   muls : List SlabMul64Row := []
   reads : List ShoutReadRow := []
-  carries : Std.HashMap (SlabLin × SlabLin × SlabLin) Nat := {}
-  ands : Std.HashMap (SlabLin × SlabLin) Nat := {}
-  divs : Std.HashMap (Nat × Nat) Nat := {}
-  words : Std.HashMap SlabLin Nat := {}
+  carries : Memo (SlabLin × SlabLin × SlabLin) Nat := {}
+  ands : Memo (SlabLin × SlabLin) Nat := {}
+  divs : Memo (Nat × Nat) Nat := {}
+  words : Memo SlabLin Nat := {}
 
 structure St.Sat (D : List ShoutTableDecl) (s : St) (w : Wit) : Prop where
   rows : ∀ r ∈ s.rows, r.Sat w
@@ -271,15 +351,6 @@ structure St.Sat (D : List ShoutTableDecl) (s : St) (w : Wit) : Prop where
 def divRows (n d base : Nat) : List SlabAndRow × List SlabMul64Row :=
   let r := ((SlabDiv.divW n d).run { nextWord := base }).2
   (r.rowsRev, r.mulRowsRev)
-
-theorem getElem?_insert_or {α β : Type} [BEq α] [LawfulBEq α] [Hashable α] {m : Std.HashMap α β}
-    {k k' : α} {v c : β} (h : (m.insert k v)[k']? = some c) : (k' = k ∧ c = v) ∨ m[k']? = some c := by
-  rw [Std.HashMap.getElem?_insert] at h
-  by_cases he : (k == k') = true
-  · rw [ite_eq_left he] at h
-    exact .inl ⟨(eq_of_beq he).symm, (Option.some.inj h).symm⟩
-  · rw [ite_eq_right he] at h
-    exact .inr h
 
 structure St.Inv (D : List ShoutTableDecl) (s : St) : Prop where
   rows : ∀ r ∈ s.rows, r.Bounded s.next
@@ -476,7 +547,7 @@ theorem commit_ext (hD : Pub D) (hi : s.Inv D) {e : SlabLin} (he : e.Bounded s.n
         le := h.le, rows := h.rows, muls := h.muls, reads := h.reads
         inv := { h.inv with
           words := fun e' i hc => by
-            rcases getElem?_insert_or hc with ⟨rfl, rfl⟩ | hc
+            rcases Memo.getElem?_insert hc with ⟨rfl, rfl⟩ | hc
             · exact ⟨hself, List.mem_cons_self⟩
             · exact h.inv.words e' i hc }
         sound := fun w hw => by
@@ -605,7 +676,7 @@ theorem carry_ext (hD : Pub D) (hi : s.Inv D) {a b : SlabLin} (ha : a.Bounded s.
       le := h.le, rows := h.rows, muls := h.muls, reads := h.reads
       inv := { h.inv with
         carries := fun a' b' k' c hc => by
-          rcases getElem?_insert_or hc with ⟨e, rfl⟩ | hc
+          rcases Memo.getElem?_insert hc with ⟨e, rfl⟩ | hc
           · cases e
             exact ⟨hself, List.mem_cons_self⟩
           · exact h.inv.carries a' b' k' c hc }
@@ -690,7 +761,7 @@ theorem andF_yields (hD : Pub D) (hi : s.Inv D) {x y : SlabLin} (hx : x.Bounded 
       le := h.le, rows := h.rows, muls := h.muls, reads := h.reads
       inv := { h.inv with
         ands := fun a' b' c hc => by
-          rcases getElem?_insert_or hc with ⟨e, rfl⟩ | hc
+          rcases Memo.getElem?_insert hc with ⟨e, rfl⟩ | hc
           · cases e
             exact ⟨hself, List.mem_cons_self⟩
           · exact h.inv.ands a' b' c hc }
@@ -1062,7 +1133,7 @@ theorem divWords_ext (hD : Pub D) (hi : s.Inv D) {n d : Nat} (hn : n < s.next) (
           List.mem_append_right _ (hi.carries a b k c h).2⟩
         ands := fun a b z h => ⟨by have := (hi.ands a b z h).1; simp only; omega, List.mem_append_right _ (hi.ands a b z h).2⟩
         divs := fun a b q h => by
-          rcases getElem?_insert_or h with ⟨e, rfl⟩ | h
+          rcases Memo.getElem?_insert h with ⟨e, rfl⟩ | h
           · cases e
             exact ⟨by omega, by simp only; omega, fun r hr => List.mem_append_left _ hr, fun r hr => List.mem_append_left _ hr⟩
           · obtain ⟨h1, h2, h3, h4⟩ := hi.divs a b q h
