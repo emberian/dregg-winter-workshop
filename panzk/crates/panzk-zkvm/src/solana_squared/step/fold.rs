@@ -156,21 +156,59 @@ pub struct Told {
 /// Blocks of claims, deposits, exits and keys that a fold has lanes for ([`fold_room`]).
 const LISTED: usize = 1_024;
 
+/// The part of a prefix needed to decide whether a further batch fits.
+/// The keys occupy one fixed set of blocks for the whole fold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FoldPlan {
+    inst: Root,
+    post: Root,
+    acts: u64,
+    blocks: usize,
+    exits: usize,
+}
+
+impl FoldPlan {
+    /// Extend the plan without copying any claims or crossings.
+    pub fn then(&self, next: &Told) -> Option<Self> {
+        if self.inst != next.inst || self.post != next.pre {
+            return None;
+        }
+        let n = next.plan();
+        let both = Self {
+            inst: self.inst,
+            post: n.post,
+            acts: self.acts.checked_add(n.acts)?,
+            blocks: self.blocks.checked_add(n.blocks)?,
+            exits: self.exits.checked_add(n.exits)?,
+        };
+        (both.blocks <= LISTED - FIRST_ROOM - ROOMS.len() && both.exits <= dsig_solana_wire::bridge_vault::MAX_EXITS).then_some(both)
+    }
+}
+
 impl Told {
+    /// Start a plan with this batch. Each crossing contributes three blocks ([`Crossing::blocks`]).
+    pub fn plan(&self) -> FoldPlan {
+        FoldPlan {
+            inst: self.inst,
+            post: self.post,
+            acts: self.acts,
+            blocks: self.claims.len() + 3 * (self.deposits.len() + self.exits.len()),
+            exits: self.exits.len(),
+        }
+    }
+
     /// What these batches and those of `next`, which go on from them, did; `None` where they do not go on, or one fold or one settlement cannot hold what both leave.
     pub fn then(&self, next: &Told) -> Option<Told> {
-        let both = |of: fn(&Told) -> &Vec<Crossing>| [&of(self)[..], of(next)].concat();
-        let t = Told {
-            inst: self.inst,
+        let plan = self.plan().then(next)?;
+        Some(Told {
+            inst: plan.inst,
             pre: self.pre,
-            post: next.post,
-            acts: self.acts.checked_add(next.acts)?,
+            post: plan.post,
+            acts: plan.acts,
             claims: [&self.claims[..], &next.claims].concat(),
-            deposits: both(|t| &t.deposits),
-            exits: both(|t| &t.exits),
-        };
-        let listed = t.claims.len() + blocks(1, &t.deposits).len() + blocks(2, &t.exits).len() + FIRST_ROOM + ROOMS.len();
-        (self.inst == next.inst && self.post == next.pre && listed <= LISTED && t.exits.len() <= dsig_solana_wire::bridge_vault::MAX_EXITS).then_some(t)
+            deposits: [&self.deposits[..], &next.deposits].concat(),
+            exits: [&self.exits[..], &next.exits].concat(),
+        })
     }
 }
 
@@ -304,11 +342,6 @@ pub struct FoldZk {
     pub ret0: u64,
     pub fuel_out: u64,
     pub proof: SemVmZkProof,
-}
-
-/// The blocks of `l` in the digest of a batch's entries (`kind` 1) or exits (2).
-fn blocks(kind: u64, l: &[Crossing]) -> Vec<Root> {
-    l.iter().flat_map(|x| x.blocks(kind)).collect()
 }
 
 /// A small batch that leaves no claim, and its instance: any does for a shape.
@@ -744,6 +777,24 @@ mod tests {
         assert!(next.told().unwrap().then(&both.told().unwrap()).is_none(), "the other way round they do not go on");
         both.push(next).unwrap();
         assert_eq!(both.told().unwrap(), told);
+        // Fill the room exactly with one deposit plus claims, then exceed each independent bound.
+        let batch = Told { inst: INST, pre: A, post: A, acts: 1, claims: vec![B], deposits: vec![], exits: vec![] };
+        let mut prefix = Told { claims: vec![], deposits: vec![Crossing::value(L1, 1)], ..batch.clone() };
+        let mut plan = prefix.plan();
+        for _ in 0..LISTED - FIRST_ROOM - ROOMS.len() - 3 {
+            plan = plan.then(&batch).unwrap();
+        }
+        prefix.claims.resize(LISTED - FIRST_ROOM - ROOMS.len() - 4, B);
+        prefix.acts += prefix.claims.len() as u64;
+        assert_eq!(plan, prefix.then(&batch).unwrap().plan());
+        assert!(plan.then(&batch).is_none());
+        let mut exits = Told { exits: vec![Crossing::value(L1, 1); dsig_solana_wire::bridge_vault::MAX_EXITS], ..batch.clone() };
+        let full = exits.plan();
+        assert!(full.then(&batch).is_some());
+        exits.exits.truncate(1);
+        assert!(full.then(&exits).is_none());
+        assert!(batch.plan().then(&Told { acts: u64::MAX, ..batch.clone() }).is_none());
+        assert!(batch.plan().then(&Told { inst: B, ..batch.clone() }).is_none());
         let made = both.prove_child("open", [9; 32]).unwrap();
         let bytes = made.to_bytes();
         let read = Child::read(&bytes, &keys, &told).unwrap();

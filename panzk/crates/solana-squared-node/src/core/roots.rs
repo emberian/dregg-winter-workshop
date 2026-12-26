@@ -171,12 +171,8 @@ impl Part {
         self.last - self.first + 1
     }
 
-    /// What it and `next` did, if one proof and one settlement of `most` batches can have both.
-    fn with(&self, next: &Part, most: u64) -> Option<Told> {
-        if self.last + 1 != next.first || self.epoch != next.epoch || self.batches() + next.batches() > most {
-            return None;
-        }
-        self.told.then(&next.told)
+    fn adjacent(&self, next: &Part, most: u64) -> bool {
+        self.last + 1 == next.first && self.epoch == next.epoch && self.batches() + next.batches() <= most
     }
 }
 
@@ -392,7 +388,7 @@ impl Roots {
     fn end(&self, next: u64, far: u64, joined: u64) -> Option<u64> {
         let wanted = self.part_with(joined).map_or(joined, |p| p.last) + 1;
         let first = self.batches.get(&next)?;
-        let (mut told, mut e) = (first.told.clone(), next + 1);
+        let (mut told, mut e) = (first.told.plan(), next + 1);
         while e < wanted.min(next + self.most)
             && let Some(b) = self.batches.get(&e).filter(|b| b.epoch == first.epoch)
             && let Some(both) = told.then(&b.told)
@@ -468,7 +464,7 @@ impl Roots {
                     Some(e) => (self.begins(a).max(e), OPEN),
                     None => (self.begins(a), OPEN),
                 };
-                is_node(lo, hi, a, b) && split(a, b) == mid && p.with(q, self.most).is_some()
+                is_node(lo, hi, a, b) && split(a, b) == mid && p.adjacent(q, self.most) && p.told.plan().then(&q.told).is_some()
             })
             .map(|(p, q)| Task::Fold { first: p.first, mid: q.first, last: q.last })
             .collect();
@@ -481,7 +477,14 @@ impl Roots {
     pub fn says(&self, t: &Task) -> Option<Told> {
         match *t {
             Task::Child(n) => self.batches.get(&n).filter(|b| b.how == How::Joined && self.part_with(n).is_none() && !self.is_under(n)).map(|b| b.told.clone()),
-            Task::Fold { first, mid, .. } => self.halves(t).and_then(|_| self.parts[&first].with(&self.parts[&mid], self.most)),
+            Task::Fold { first, mid, .. } => {
+                self.halves(t)?;
+                let (a, b) = (&self.parts[&first], &self.parts[&mid]);
+                if !a.adjacent(b, self.most) {
+                    return None;
+                }
+                a.told.then(&b.told)
+            }
             Task::Root { .. } => self.whole(t).map(|(told, _)| told.clone()),
             Task::Committee(_) | Task::Alone(_) => None,
         }
