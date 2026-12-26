@@ -9,6 +9,9 @@ use dsig_field::rng::XofRng;
 use dsig_slab::mosaic_vk::MosaicVkArtifact;
 use dsig_slab::{LoadedSlabCircuit, prove_slab_circuit, verify_slab_circuit};
 
+#[path = "surface_programs/skew_tick.rs"]
+mod skew_tick;
+
 struct Surface {
     name: &'static str,
     circuit: LoadedSlabCircuit,

@@ -3,6 +3,7 @@ import SolanaLift.Surface.Artifact
 import SolanaLift.Surface.Examples.Finance14
 import SolanaLift.Surface.Examples.Kernels
 import SolanaLift.Surface.Examples.Circuits
+import SolanaLift.Surface.SkewTick
 import Dsig.Verifier.SlbcCheckC
 import Dsig.Compiler.MosaicVk
 
@@ -20,11 +21,12 @@ writes, it runs each circuit's calls: the words of the order (`runWords`, which
 are those of `slabRun`: `runWords_eq_slabRun`) have to pass the compiled check on the circuit's bytes
 (`SlbcCheckC`), with the state after the call that the meaning gives, and the check has to refuse them with any bit of that
 state changed. It also writes `NAME.calls`, the public words of each call, for the Rust tests.
+`tick.skw` contains one three-region key and the runs for 3, 250 and 0 ticks.
 -/
 
 open SolanaLift.Surface Trjitt Trjitt.Sbpf
 
-def programs : List (String × Program) := [("finance14", Finance14.finance14), ("finance14-short", Finance14.finance14Short), ("round61", Kernels.round61), ("mul6", Kernels.mul6), ("books", Kernels.books), ("pay-all", Kernels.payAll)]
+def programs : List (String × Program) := [("finance14", Finance14.finance14), ("finance14-short", Finance14.finance14Short), ("round61", Kernels.round61), ("mul6", Kernels.mul6), ("books", Kernels.books), ("pay-all", Kernels.payAll), ("tick", SkewTick.walk)]
 
 def hex (s : String) : ByteArray := Id.run do
   let d (c : Char) : UInt8 := if c.isDigit then (c.toNat - 48).toUInt8 else (c.toNat - 87).toUInt8
@@ -128,6 +130,12 @@ def main (args : List String) : IO UInt32 := do
     for e in Circuits.examples do
       if !names.isEmpty && !names.contains e.name then continue
       unless ← emitSlab out e do return 1
+    if names.isEmpty || names.contains "tick" then
+      match SkewTick.fixture with
+      | .error e => IO.eprintln s!"tick: {e}"; return 1
+      | .ok bytes =>
+        IO.FS.writeBinFile s!"{out}/tick.skw" bytes
+        IO.println s!"tick: one key, three witnesses, {bytes.size} bytes"
     return 0
   | ["check", name, file, every] =>
     let some (_, p) := programs.find? (·.1 == name) | IO.eprintln s!"no program {name}"; return 1

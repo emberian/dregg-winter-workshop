@@ -1112,6 +1112,7 @@ dreggference/web/public/*.wasm
 /dsig-v2/crates/dsig-slab/descriptors/surface_mul6.mosvk
 /dsig-v2/crates/dsig-slab/descriptors/surface_pay3.mosvk
 /dsig-v2/crates/dsig-slab/descriptors/surface_round61.mosvk
+/dsig-v2/crates/dsig-slab/descriptors/tick.skw
 /panzk/crates/panzk-xorand/artifacts/sha256.xorand
 /panzk/crates/panzk-passkey/artifacts/cdj_dfa.dsig.cbor
 /panzk/crates/panzk-passkey/artifacts/cdj_132.xorand.gz
