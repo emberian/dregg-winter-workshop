@@ -550,9 +550,49 @@
         "certified": "trust [HONEST-SIGNER]: a header certified for a vault without a step ledger is of some exits",
         "begun": "run: the set of vaults has each one there is"
       }
+    },
+    {
+      "name": "SolanaLift.SolanaSquared.Whole.MultiExecution",
+      "file": "solana-lift/lean/SolanaLift/Whole/MultiProof.lean",
+      "fields": {
+        "size": "run: a computation on the plan and the circuit",
+        "cols": "run: a computation on the plan and the circuit",
+        "bounds": "run: a computation on the plan and the circuit",
+        "receipt": "trust [SOLANA-RUNTIME, DEPLOYMENT]: the calls that left the account ran the emitted verifier, and Solana kept the account's bytes from each to the next",
+        "known": "to prove: that an accepted run of the last proof's verifier reads only words that it has",
+        "statement": "run: names what was read",
+        "padding": "run: the seven words after the statement are zero, which the vault checks (308)",
+        "challenges": "run: names what was read",
+        "messages": "run: names what was read",
+        "view": "run: see OracleView.View"
+      }
+    },
+    {
+      "name": "SolanaLift.SolanaSquared.Whole.MultiEvidence",
+      "file": "solana-lift/lean/SolanaLift/Whole/MultiProof.lean",
+      "fields": {
+        "binding": "trust [PROOF-EXTRACTION]: the table close to the words that were committed is the one the statement is about",
+        "cells": "trust [PROOF-EXTRACTION]: the fixed cells of that table are the circuit's, to which the verifier has the commitment"
+      }
+    },
+    {
+      "name": "SolanaLift.LastProof.OracleView.View",
+      "file": "solana-lift/lean/SolanaLift/LastProof/OracleView.lean",
+      "fields": {
+        "alphabet": "run: data",
+        "ms": "run: data",
+        "words": "run: data",
+        "collision": "run: names the event that the trees collided",
+        "sound": "cited [PROXIMITY-BOUNDS]: WHIR round by round (ePrint 2024/1586) with the Johnson-regime bounds of 2026/2056 Thm 5.12",
+        "agrees": "to prove: that what the opening's emitted checks found is what the oracle protocol's verifier asks"
+      }
     }
   ],
   "unreported_premises": {
+    "SolanaLift.Vault.AccountScan.Calls": {
+      "file": "solana-lift/lean/SolanaLift/Vault/AccountScanSound.lean",
+      "why": "trust [SOLANA-RUNTIME]: a token program's TransferChecked and GetAccountDataSize, and return data, write only where they are told; the audit counts it as concluded, by run_calls, which is about a model of a runtime"
+    },
     "Dsig.Crypto.PqMultiKeyFmd.DecisionRingLwe": {
       "file": "dsig-v2/lean/Dsig/Crypto/PqMultiKeyFmd.lean",
       "why": "trust [LATTICE-HIDING]: decision Ring-LWE for the row of one mirror, a bound for the given tapes and test (coalition_key_isolation asks it at two keys); the audit counts it as concluded, by decisionRingLwe_of_draws, whose coupling holds of the real experiment only at a loss that says nothing"
@@ -586,6 +626,16 @@
     {
       "package": "solana-lift/lean",
       "module": "SolanaLift.+"
+    },
+    {
+      "package": "solana-lift/lean",
+      "module": "SolanaLift.SolanaSquared.MainnetEvalSettledLedger",
+      "prefixes": [
+        "SolanaLift",
+        "PanZk",
+        "Dsig",
+        "Solana"
+      ]
     },
     {
       "package": "rvlift/lean",

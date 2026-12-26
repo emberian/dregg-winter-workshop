@@ -1,0 +1,46 @@
+% One page: tectonic settled-batch.tex. The same statements as settled-batch.md, which has the links.
+\documentclass[9pt]{extarticle}
+\usepackage[a4paper,margin=15mm]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern,microtype,booktabs,tabularx,enumitem}
+\setlength{\parindent}{0pt}\setlength{\parskip}{3pt}\pagestyle{empty}
+\setlist[itemize]{nosep,leftmargin=1.2em}
+\newcommand{\lean}[1]{{\small\texttt{#1}}}
+\newcommand{\head}[1]{\vspace{4pt}\textbf{#1}\par}
+\renewcommand{\arraystretch}{1.15}
+\begin{document}
+{\large\textbf{What is proved about a settled batch}}\par
+One page for whoever decides about mainnet. \textbf{Proved} names a Lean theorem; \lean{scripts/check\_\allowbreak{}lean\_\allowbreak{}spec\_\allowbreak{}lock.\allowbreak{}py -{}-axioms} holds each to Lean's three standard axioms (\lean{propext}, \lean{Classical.\allowbreak{}choice}, \lean{Quot.\allowbreak{}sound}). Everything else is named as tested, assumed or open.\par
+\textbf{The programs.} \lean{vault\_\allowbreak{}node.\allowbreak{}so}, seven instructions, written by Lean (\lean{SolanaLift.\allowbreak{}Vault.\allowbreak{}Clean}), and \lean{last\_\allowbreak{}proof.\allowbreak{}so}, written by Lean (\lean{SolanaLift.\allowbreak{}LastProof}), which checks the batch's proof in three calls. Neither holds value: the public Devnet runs the Rust vault \lean{solana\_\allowbreak{}squared\_\allowbreak{}sbf.\allowbreak{}so}, and nothing on this page is about that program.\par
+\head{Proved of an accepted \lean{OP\_\allowbreak{}SETTLE} of \lean{vault\_\allowbreak{}node.\allowbreak{}so}}
+The subject is any history of transactions that \lean{Svm}, the specification of Solana's runtime, ran of the file that Lean emits.\par
+\begin{tabularx}{\linewidth}{@{}Xp{45mm}@{}}\toprule
+\textbf{What} & \textbf{Theorem}\\\midrule
+The vault's root was the receipt's root before, is its root after, and the two differ. The next settlement cannot use the same receipt & \lean{settle\_\allowbreak{}once}, \lean{CleanAssumes.\allowbreak{}no\_\allowbreak{}replay}\\
+The receipt's account is owned by the verifier the vault names, and the vault's pin is the hash of that program, the circuit and the vault & \lean{SettleOnce.\allowbreak{}pin}\\
+The receipt names the vault's committee, or none. Only one that names it hands over, to the keys that the instruction shows; the epoch is the next & \lean{SettleOnce.\allowbreak{}committee}\\
+The inbox chain in the receipt is the one the vault holds, or the one in the record of the last entry consumed; or nothing was consumed and it is zero & \lean{SettleOnce.\allowbreak{}inbox}\\
+What the receipt sets aside for exits leaves the lamport reserve and stays in the vault; the batch number and the cursor go forward & \lean{SettleOnce.\allowbreak{}lamports}\\
+Under the receipt is an accepted binary proof of a run of the named book between the vault's two roots; or that proof's coins fell in a counted case, or its opening failed & \lean{settled\_\allowbreak{}batch}\\
+Of the custody book's proof: the batch is a list of the kernel's actions between ledgers under the two roots. What accounts hold of each asset changes by what crossed and nothing else; no transaction is done twice; an account under a key changes by that key, a consented upgrade or an entry. The exits paid are those of the 11-level tree, their number and their lamports. Or one of five events, each found in this batch: the two above, an accepted proof of no run, a collision in the ledger's hash, a collision of two inbox links & \lean{settled\_\allowbreak{}ledger}\\
+\bottomrule\end{tabularx}
+\lean{MainnetEvalSettledBatch.\allowbreak{}lean} in \lean{solana-lift/lean/SolanaLift/SolanaSquared/} has them; \lean{CleanAssumes.\allowbreak{}no\_\allowbreak{}replay} is in \lean{Whole/Clean.\allowbreak{}lean}.\par
+\head{Proved of the other instructions, each by itself}
+A claim marks a clear bit before it pays (\lean{claim\_\allowbreak{}mark}) and never pays lamports out of the reserve or the rent (\lean{clean\_\allowbreak{}vault\_\allowbreak{}sol\_\allowbreak{}reserve\_\allowbreak{}accounting\_\allowbreak{}sound}). Reclaim and escape need a vault that is frozen or past its wind-out window, and freeze it (\lean{Dispatched.\allowbreak{}custody}). A root changes by a settlement only (\lean{clean\_\allowbreak{}vault\_\allowbreak{}state\_\allowbreak{}root\_\allowbreak{}changes\_\allowbreak{}only\_\allowbreak{}on\_\allowbreak{}settle}).\par
+\head{Assumed}
+The list is What Solana\textsuperscript{2} assumes. Of it, a settled batch rests on:\par
+\begin{itemize}
+\item \lean{SOLANA-RUNTIME}, \lean{DEPLOYMENT}: \lean{Svm} is Solana's runtime as it runs, and the deployed file is the emitted one. \lean{AccountScan.\allowbreak{}Calls}, what a token program and return data do to memory, is a premise of every line here about lamports, the batch number and the cursor, and of the last theorem in the section before, and is not derived from \lean{Svm}.
+\item \lean{PROOF-EXTRACTION}, \lean{PROXIMITY-BOUNDS}: the receipt is the account that \lean{last\_\allowbreak{}proof.\allowbreak{}so} left (\lean{ReceiptAt}), and the table it is about is the one committed (\lean{MultiEvidence}). WHIR's round-by-round soundness is cited (ePrint 2024/1586, 2026/2056).
+\item \lean{HASH-COLLISION}, \lean{FIAT-SHAMIR}: the outcomes above are named, not excluded. No probability is stated here.
+\end{itemize}
+\head{Open}
+\begin{itemize}
+\item \textbf{The ledger is joined to the vault by premises.} \lean{settled\_\allowbreak{}ledger} takes that the records the vault's inbox chain is over are the ones the ledger's queue has, and that the verifier is the one for the custody book (\lean{CustodyRoom}), which the emitter tests. That \lean{OP\_\allowbreak{}ENQUEUE} keeps that chain, and that the root after a batch has the entry count it says, are in no theorem. The book's Keccak over words and Solana's over bytes agree in tests.
+\item \textbf{Owed by the history.} Every theorem above takes of each run that the vault writes over no address in its input and hands no program to be written (\lean{Fair.\allowbreak{}careful}). And \lean{settled\_\allowbreak{}batch} takes that the opening's emitted checks are the ones of the oracle protocol (\lean{View.\allowbreak{}agrees}), and that an accepted run reads only words it has. All three are about our own programs and not proved; the list has them.
+\item \textbf{Exits.} That a claim's 11-level path is checked against the settled tree, and what a claim or an escape pays in tokens, is in the program and tested in LiteSVM, not proved. No circuit in this repository writes the receipt that \lean{OP\_\allowbreak{}ESCAPE\_\allowbreak{}FROZEN} reads.
+\item \textbf{Forced inclusion.} The program asks that the force window is over and that the batch consumes an entry. The book asks a batch without a committee for as many actions as entries. That such a batch is exactly the entries, replayed, is not proved. The book runs no forced call: such an entry comes in as value.
+\item \textbf{Another program's theorem.} \lean{solana\_\allowbreak{}squared\_\allowbreak{}holds} is about the 38-instruction vault. Nothing of it carries over to \lean{vault\_\allowbreak{}node.\allowbreak{}so}.
+\item \textbf{Not run.} One settlement by a real last proof went through \lean{vault\_\allowbreak{}node.\allowbreak{}so} in LiteSVM, of an earlier version of the book and past the force window. The book on \lean{main} has no last proof yet, and its committee signs eight blocks where the node's \lean{settlement\_\allowbreak{}word} has seven, so it would refuse every quorum.
+\end{itemize}
+\end{document}

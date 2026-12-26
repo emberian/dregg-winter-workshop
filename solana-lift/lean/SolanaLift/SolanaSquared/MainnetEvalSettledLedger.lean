@@ -1,0 +1,96 @@
+-- SPDX-License-Identifier: AGPL-3.0-or-later
+import SolanaLift.Whole.CustodySettles
+import SolanaLift.SolanaSquared.MainnetEvalSettledBatch
+
+/-!
+# What a settled batch did to the ledger
+
+`settled_ledger`: a settlement of `vault_node.so` in a history of Solana's, by a receipt of the custody book's last proof, is a list of the
+kernel's actions from the ledger under the vault's root before to one under its root after. So it has the kernel's laws, action by action
+(`Lawful`): what an asset's accounts hold changes by what crossed and by nothing else, a transaction that was done is not done again, and an
+account under a key changes by that key's leg, a consented upgrade or an entry of the queue.
+
+Its other outcomes are found in that settlement: coins in a counted case, an opening that failed, an accepted binary proof of no run, blocks of
+the ledger's hash that collide, or two links of the inbox's chain that do.
+-/
+
+namespace SolanaLift.SolanaSquared.Whole
+open SolanaLift.Asm SolanaLift.Vault SolanaLift.LastProof Dsig.LastProof.Ext Dsig.Piop
+open SolanaLift.Vault.Clean (SettleInput wordsAt v3StateRoot)
+open PanZk.Zkvm.SolanaSquared (Action Backend Config L2State applyAll)
+open PanZk.Zkvm PanZk.Zkvm.SolanaSquared.Book
+
+set_option autoImplicit false
+
+/-- The kernel's laws of the actions `acts`, that took `st` to `st'`. -/
+structure Lawful {S : Type} (cfg : Config) (be : Backend S) (st : L2State) (acts : List (Action S)) (st' : L2State) : Prop where
+  /-- What the accounts hold of an asset, with the fees, changes by what crossed between the ledger and the vault. -/
+  conserved : ∀ a, SolanaSquared.supply st' a - SolanaSquared.supply st a = SolanaSquared.net st'.vault a - SolanaSquared.net st.vault a
+  each : ∀ front act back, acts = front ++ act :: back → ∃ s s', applyAll cfg be st front = some s ∧ SolanaSquared.apply cfg be s act = some s' ∧
+    (∀ e, act = .exec e → e.tx ∉ s.done) ∧
+    ∀ (k : SolanaSquared.Key) (v : SolanaSquared.VkAccount), SolanaSquared.get k s.accounts = some (.vk v) →
+      ∃ w, SolanaSquared.get k s'.accounts = some (.vk w) ∧ w.floor = v.floor ∧
+        (w = v ∨ (∃ e, act = .exec e ∧ SolanaSquared.Updated be e.tx s.slot k v w) ∨
+          (∃ vk skip auth p, act = .upgrade k vk skip auth p ∧ SolanaSquared.Upgraded cfg be s k v w vk skip auth p) ∨
+          ∃ d, cfg.deposits[s.inbox]? = some d ∧ d.to = k ∧ w = { v with port := SolanaSquared.bump d.asset d.amount v.port })
+
+theorem Lawful.of_run {S : Type} {cfg : Config} {be : Backend S} {st st' : L2State} {acts : List (Action S)}
+    (h : applyAll cfg be st acts = some st') : Lawful cfg be st acts st' := by
+  refine ⟨fun a => SolanaSquared.solanaSquared_zero_inflation a acts h, fun front act back e => ?_⟩
+  subst e
+  obtain ⟨s, s', before, one⟩ := cut front h
+  refine ⟨s, s', before, one, fun e q again => ?_, fun k v g => SolanaSquared.vkAccount_needs_its_key one g⟩
+  subst q
+  rw [SolanaSquared.no_replay again] at one
+  cases one
+where
+  cut {act : Action S} {back : List (Action S)} : ∀ (front : List (Action S)) {st : L2State},
+      applyAll cfg be st (front ++ act :: back) = some st' →
+      ∃ s s', applyAll cfg be st front = some s ∧ SolanaSquared.apply cfg be s act = some s'
+    | [], st, h => by
+      simp only [List.nil_append, applyAll] at h
+      split at h
+      · cases h
+      · rename_i s' e; exact ⟨st, s', rfl, e⟩
+    | x :: front, st, h => by
+      simp only [List.cons_append, applyAll] at h ⊢
+      split at h
+      · cases h
+      · exact cut front h
+
+section
+variable {ι M P : Type} {d : Deployment Ext ι M} {r : Past_} {vault receipt : Dg}
+  {R : Room Ext} {c : Check Ext P} {p : Plan} {I state : Bytes} {base : UInt64} {H : Comp} {Q : Asked} {π : Permutation} {cfg : Config}
+
+/-- **A settled batch, from the transaction on Solana to the ledger's own laws.** `own` are the records that the chain in the receipt is over
+and that the ledger's queue has; `st` is a ledger under the vault's root before the settlement. -/
+theorem settled_ledger (a : CleanAssumes d) (hr : r ∈ d.setup.runs) (req : SettleInput r vault receipt)
+    (e : MultiEvidence R c p I state base) (room : CustodyRoom R custodyBookWords) (same : ReceiptAt (r.before receipt) state base)
+    (bc : BookCfg H Q cfg) {st : L2State} (g : Good st) (w : StateIn H Q st) (ri : RootIn H Q st)
+    (under : rootIs (rootOf H st) (wordsAt (r.before vault) v3StateRoot))
+    (own : List Record) (before : Dg) (few : own.length < 2 ^ 64)
+    (chained : (frameOf c.stmt).inbox = if own = [] then Dg.zero else linked keccakF24 before own)
+    (consumed : (frameOf c.stmt).consumedTo = w64 st.inbox + w64 own.length)
+    (queue : ∀ j (hj : j < own.length), cfg.deposits[st.inbox + j]? = some (depositOf own[j])) :
+    c.Unlucky R ∨ e.view.Broke ∨ c.Groundless H Q π R ∨ Broken H Q ∨
+      (∃ (prev : Dg) (rs : List Record), LinksCollide keccakF24 prev rs before own) ∨
+      ∃ (inst : Dg) (here : Word × Word × Word) (ds es : List Crossing) (acts : List (Action Seal)) (st' : L2State),
+        InstOf π (dgIn c.stmt 0) inst here ∧ Taken H (frameOf c.stmt).ref (w64 st.inbox) own ds ∧
+        (frameOf c.stmt).exits = exitRoot keccakF24 (dgIn c.stmt 0) (es.map exitLeaf) ∧ (frameOf c.stmt).count = w64 es.length ∧
+        (frameOf c.stmt).total.toNat = solTotal (es.map exitLeaf) ∧ acts.flatMap exitsOf = es.map (fun x => x.pays) ∧
+        applyAll cfg (closedBackend H Q π inst) st acts = some st' ∧ rootIs (rootOf H st') (wordsAt (r.after vault) v3StateRoot) ∧
+        Lawful cfg (closedBackend H Q π inst) st acts st' := by
+  rcases e.settles_ledger (π := π) room same (a.settled hr req) bc g w ri under own before few chained consumed queue with
+    h | h | h | h | h | ⟨inst, here, ds, es, acts, st', io, taken, exits, count, total, run, root, paid⟩
+  · exact .inl h
+  · exact .inr (.inl h)
+  · exact .inr (.inr (.inl h))
+  · exact .inr (.inr (.inr (.inl h)))
+  · exact .inr (.inr (.inr (.inr (.inl h))))
+  · exact .inr (.inr (.inr (.inr (.inr ⟨inst, here, ds, es, acts, st', io, taken, exits, count, total, paid, run, root, .of_run run⟩))))
+
+end
+
+#assert_std_axioms Lawful.of_run settled_ledger
+
+end SolanaLift.SolanaSquared.Whole

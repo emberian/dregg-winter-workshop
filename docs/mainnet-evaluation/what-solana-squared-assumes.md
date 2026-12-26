@@ -103,6 +103,8 @@ What is proved of Solana² is proved under premises. This page has those that ar
 | `Solana.QAx.KeccakRows` | Keccak-GKR at the shown committed table: keccakRows_or_gkr_bound bounds by gkrErr/\|S\| the coins on which verifyGkr accepts a table that is not KeccakRows with both boundary claims true; the opening behind those claims and Fiat-Shamir are outside; keccakRows_of_states is the table of a prover that ran the permutation |
 | `Solana.SlotReceipt.BatchReceived` | the shown Ed25519 batch proof's statement on these signatures |
 | `SolanaLift.SolanaSquared.Whole.Broke` | four located events: a hash collision, a record-address collision, unlucky coins, a taken proof of no run |
+| `SolanaLift.SolanaSquared.Whole.MultiEvidence.binding` | the table close to the words that were committed is the one the statement is about |
+| `SolanaLift.SolanaSquared.Whole.MultiEvidence.cells` | the fixed cells of that table are the circuit's, to which the verifier has the commitment |
 
 ### RECURSION-EXTRACTION
 
@@ -172,6 +174,7 @@ What is proved of Solana² is proved under premises. This page has those that ar
 | `PanZk.Passkey.JointWhirP256.StaggeredTripleProofOfWork_RbrTerms` | WHIR round-by-round error bound with grinding, imported from the paper |
 | `PanZk.Zkvm.SheetpanStepSound.SheetpanPcsBundle.WellFormed` | CWYZ26 fold soundness at the bundle's query check (Dsig.Spine.CWYZ26_AffineBaseFoldSound, which nothing in the tree proves), up to the caller's Merkle event; wellFormed_of_member gives the member's honesty for the opened word and leaves the two sizes |
 | `SolanaLift.LastProof.Opening.OpeningSound` | WHIR round-by-round soundness (ePrint 2024/1586) with the Johnson-regime bounds of 2026/2056 Thm 5.12 |
+| `SolanaLift.LastProof.OracleView.View.sound` | WHIR round by round (ePrint 2024/1586) with the Johnson-regime bounds of 2026/2056 Thm 5.12 |
 
 ## People and their keys
 
@@ -256,6 +259,8 @@ What is proved of Solana² is proved under premises. This page has those that ar
 | `SolanaLift.SolanaSquared.Whole.Grants.one` | one address is derived for one record |
 | `SolanaLift.SolanaSquared.Whole.Grants.soon` | the slot is below 2^62 |
 | `SolanaLift.SolanaSquared.Whole.Grants.up` | Solana goes on, and its system calls do what they are for |
+| `SolanaLift.SolanaSquared.Whole.MultiExecution.receipt` | the calls that left the account ran the emitted verifier, and Solana kept the account's bytes from each to the next |
+| `SolanaLift.Vault.AccountScan.Calls` | a token program's TransferChecked and GetAccountDataSize, and return data, write only where they are told; the audit counts it as concluded, by run_calls, which is about a model of a runtime |
 | `SolanaLift.Vault.Meter.Rates` | a system call costs no more than the price list says, and nothing is paid back |
 
 ### FOREIGN-CONSENSUS
@@ -290,6 +295,7 @@ What is proved of Solana² is proved under premises. This page has those that ar
 | `SolanaLift.SolanaSquared.Whole.Grants.emitted` | the deployed program is the one that Lean writes, with all handlers |
 | `SolanaLift.SolanaSquared.Whole.Grants.genesis` | the vault was opened over the root of a ledger in which nobody has anything |
 | `SolanaLift.SolanaSquared.Whole.Grants.program_` | the program has an address of its own |
+| `SolanaLift.SolanaSquared.Whole.MultiExecution.receipt` | the calls that left the account ran the emitted verifier, and Solana kept the account's bytes from each to the next |
 
 ### COMPUTE-UNITS
 
@@ -359,17 +365,19 @@ These are no assumptions that are meant to stay. Until a theorem gives them, who
 | `PanZk.Zkvm.BlindSequencing.Recombines` | of the envelope that runs (blind_seq, ML-KEM wraps); Packed.envelope_recombines gives it for Shamir shares in the clear |
 | `PanZk.Zkvm.SlotEncryption.Reads` | of the cipher that runs (slot_encrypt); Packed.cipher_reads gives it for a body masked by a field element |
 | `PanZk.Zkvm.SlotEncryption.Recovers` | of the cipher that runs (slot_encrypt, module-LWE wraps of a Shamir sharing of the tape, correct within its noise bounds); Packed.cipher_recovers gives it for shares masked by exact field keys |
+| `SolanaLift.LastProof.OracleView.View.agrees` | that what the opening's emitted checks found is what the oracle protocol's verifier asks |
 | `SolanaLift.Ran.Course.Careful` | of the vault program, from its code: that every invocation it comes to is laid out as careful_of_headers asks (LaidCall) and gives no executable account to be written |
 | `SolanaLift.Ran.Distinct` | from the vault code, that the key pointers of every invocation are header keys of its input; distinct_of_headers gives Distinct from that |
 | `SolanaLift.Ran.Fair.careful` | of the vault program, that it writes over no address in its input and gives no program to be written in an invocation |
 | `SolanaLift.SolanaSquared.Whole.Grants.certified` | that the vault settles only the state of a certified block |
 | `SolanaLift.SolanaSquared.Whole.Grants.indexed` | that the digest of deposits in a settled proof was computed from the queue's accounts |
 | `SolanaLift.SolanaSquared.Whole.Grants.shown` | that the vault changes the root, the inbox or the exits only when it was shown a proof of just that |
+| `SolanaLift.SolanaSquared.Whole.MultiExecution.known` | that an accepted run of the last proof's verifier reads only words that it has |
 | `SolanaLift.Vault.Meter.Extra` | of each handler of the vault, a number of units beyond its own slots that covers its calls, loops and callees; Meter.entry turns one into Enough's kind of bound |
 
 ## What this list does not see
 
-Three things fill it. The statement audit (`olean-audit`) reports each predicate of ours that some theorem has as a premise and that no theorem concludes, in the Lean projects `dsig-v2/lean`, `panzk/lean`, `solana-lift/lean`, `dreggference/lean`, `rvlift/lean`; a person has read each and written the reason. The gate reads the fields of `SolanaLift.SolanaSquared.Whole.Grants`, `SolanaLift.SolanaSquared.Whole.Assumes`, `SolanaLift.SolanaSquared.Whole.CleanAssumes`, `SolanaLift.SolanaSquared.Whole.Producers`, `SolanaLift.SolanaSquared.Whole.Setup.Fits`, `SolanaLift.Ran.Fair`, `SolanaLift.Ran.Words` from the source, so that a new field fails until it is here. The third is `unreported_premises`: predicates that the audit does not report, each found by a reader. It follows that:
+Three things fill it. The statement audit (`olean-audit`) reports each predicate of ours that some theorem has as a premise and that no theorem concludes, in the Lean projects `dsig-v2/lean`, `panzk/lean`, `solana-lift/lean`, `dreggference/lean`, `rvlift/lean`; a person has read each and written the reason. The gate reads the fields of `SolanaLift.SolanaSquared.Whole.Grants`, `SolanaLift.SolanaSquared.Whole.Assumes`, `SolanaLift.SolanaSquared.Whole.CleanAssumes`, `SolanaLift.SolanaSquared.Whole.Producers`, `SolanaLift.SolanaSquared.Whole.Setup.Fits`, `SolanaLift.Ran.Fair`, `SolanaLift.Ran.Words`, `SolanaLift.SolanaSquared.Whole.MultiExecution`, `SolanaLift.SolanaSquared.Whole.MultiEvidence`, `SolanaLift.LastProof.OracleView.View` from the source, so that a new field fails until it is here. The third is `unreported_premises`: predicates that the audit does not report, each found by a reader. It follows that:
 
 * a premise that is written out in a theorem (`c.Sat pub w`, an inequality, a bound on an abstract function) and is no predicate of ours is not reported. Read the statement;
 * the audit takes a premise for met once any theorem concludes it, whatever that theorem assumes. Lines are therefore taken out by hand, and only where nothing outside is left; and an assumption that a general lemma concludes is here only if somebody found it;
