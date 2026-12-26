@@ -1,4 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
+import Dsig.Tooth
 import SolanaLift.Vault.CleanKept
 import SolanaLift.Vault.AccountScanRuntime
 
@@ -20,7 +21,7 @@ def reserveOf (g : GuestMem) (a : Nat) : Nat := num g (a + (aData + v3SolReserve
 def lamportsOf (g : GuestMem) (a : Nat) : Nat := num g (a + aLamports)
 
 /-- The 32 bytes at `p` are zero, as the mint of lamports is, or the call of an exit that calls nobody. -/
-def Zero32 (g : GuestMem) (p : Nat) : Prop := ∀ j, j < 4 → wd g (p + 8 * j) = some 0
+def Zero32At (g : GuestMem) (p : Nat) : Prop := ∀ j, j < 4 → wd g (p + 8 * j) = some 0
 
 /-- Neither has changed. -/
 def Untouched (g m : GuestMem) (a : Nat) : Prop := reserveOf m a = reserveOf g a ∧ lamportsOf m a = lamportsOf g a
@@ -32,14 +33,14 @@ def payees (op : Nat) : List Nat := if op = opClaimExit then [2, 3] else if op =
 def vaultPlace (op : Nat) : Nat := if op = opClaimExit ∨ op = opCloseConsumedInbox ∨ op = opReclaimUnconsumedInbox then 0 else 1
 
 /-- The exit is paid in lamports: it calls a program, or its mint is none. `D` is where the instruction's data are. -/
-def PaysLamports (g : GuestMem) (D : Nat) : Prop := ¬ Zero32 g (D + cxCallHash) ∨ Zero32 g (D + cxMint)
+def PaysLamports (g : GuestMem) (D : Nat) : Prop := ¬ Zero32At g (D + cxCallHash) ∨ Zero32At g (D + cxMint)
 
 /-- What became of the reserve and the lamports of the vault at `A i`. -/
 structure Accounted (S : Runtime) (g m : GuestMem) (A : Nat → Nat) (D op i : Nat) : Prop where
   init : op = opInitVault → Untouched g m (A i)
   /-- A deposit of lamports adds its amount to both, one of tokens to neither. -/
   enqueue : op = opEnqueue → A i = A 1 →
-    (Zero32 g (D + 1) → reserveOf m (A i) = reserveOf g (A i) + num g (D + 33) ∧ lamportsOf m (A i) = lamportsOf g (A i) + num g (D + 33)) ∧ (¬ Zero32 g (D + 1) → Untouched g m (A i))
+    (Zero32At g (D + 1) → reserveOf m (A i) = reserveOf g (A i) + num g (D + 33) ∧ lamportsOf m (A i) = lamportsOf g (A i) + num g (D + 33)) ∧ (¬ Zero32At g (D + 1) → Untouched g m (A i))
   /-- What the receipt sets aside for exits leaves the reserve and stays in the vault. -/
   settle : op = opSettle → A i = A 1 → num g (A 2 + (aData + 304)) ≤ reserveOf g (A i) ∧ reserveOf m (A i) = reserveOf g (A i) - num g (A 2 + (aData + 304)) ∧ lamportsOf m (A i) = lamportsOf g (A i)
   /-- An exit in lamports takes its amount, and leaves the rent of the vault, as this run was told it, and the reserve. Where the amount is zero nothing is asked of the lamports. -/
@@ -50,13 +51,13 @@ structure Accounted (S : Runtime) (g m : GuestMem) (A : Nat → Nat) (D op i : N
   close : op = opCloseConsumedInbox → A i = A 0 → Untouched g m (A i)
   /-- A refund of lamports takes its amount from both. -/
   reclaim : op = opReclaimUnconsumedInbox → A i = A 0 →
-    (Zero32 g (A 1 + (aData + inMint)) → num g (A 1 + (aData + inAmount)) ≤ reserveOf g (A i) ∧ num g (A 1 + (aData + inAmount)) ≤ lamportsOf g (A i) ∧
+    (Zero32At g (A 1 + (aData + inMint)) → num g (A 1 + (aData + inAmount)) ≤ reserveOf g (A i) ∧ num g (A 1 + (aData + inAmount)) ≤ lamportsOf g (A i) ∧
       reserveOf m (A i) = reserveOf g (A i) - num g (A 1 + (aData + inAmount)) ∧ lamportsOf m (A i) = lamportsOf g (A i) - num g (A 1 + (aData + inAmount))) ∧
-    (¬ Zero32 g (A 1 + (aData + inMint)) → Untouched g m (A i))
+    (¬ Zero32At g (A 1 + (aData + inMint)) → Untouched g m (A i))
   escape : op = opEscapeFrozen → A i = A 1 →
-    (Zero32 g (A 2 + (aData + 232)) → num g (A 2 + (aData + 304)) ≤ reserveOf g (A i) ∧ num g (A 2 + (aData + 304)) ≤ lamportsOf g (A i) ∧
+    (Zero32At g (A 2 + (aData + 232)) → num g (A 2 + (aData + 304)) ≤ reserveOf g (A i) ∧ num g (A 2 + (aData + 304)) ≤ lamportsOf g (A i) ∧
       reserveOf m (A i) = reserveOf g (A i) - num g (A 2 + (aData + 304)) ∧ lamportsOf m (A i) = lamportsOf g (A i) - num g (A 2 + (aData + 304))) ∧
-    (¬ Zero32 g (A 2 + (aData + 232)) → Untouched g m (A i))
+    (¬ Zero32At g (A 2 + (aData + 232)) → Untouched g m (A i))
   /-- A vault that the instruction is not for has the reserve that it had, and the lamports too, unless it is one of those that are paid. -/
   other : A i ≠ A (vaultPlace op) → reserveOf m (A i) = reserveOf g (A i) ∧ (lamportsOf m (A i) = lamportsOf g (A i) ∨ (∃ k ∈ payees op, A i = A k) ∧ lamportsOf g (A i) ≤ lamportsOf m (A i))
 
@@ -101,7 +102,7 @@ theorem or_zero {a b c e : UInt64} : a ||| b ||| c ||| e = 0 ↔ a = 0 ∧ b = 0
 
 /-- Whether 32 bytes are zero, as the text asks it. -/
 theorem zero_test {g : GuestMem} {e : E} {a o : Nat} (he : e.val g = some (.ofNat a)) (ho : o < 32000) (there : ∀ j, j < 4 → ∃ x, wd g (a + o + 8 * j) = some x) (b : Bool) :
-    (b = true ↔ Zero32 g (a + o)) → (eq (any32 e o) 0).val g = some b ∧ (ne (any32 e o) 0).val g = some (!b) := by
+    (b = true ↔ Zero32At g (a + o)) → (eq (any32 e o) 0).val g = some b ∧ (ne (any32 e o) 0).val g = some (!b) := by
   intro hb
   obtain ⟨x0, h0⟩ := there 0 (by decide)
   obtain ⟨x1, h1⟩ := there 1 (by decide)
@@ -114,7 +115,7 @@ theorem zero_test {g : GuestMem} {e : E} {a o : Nat} (he : e.val g = some (.ofNa
     unfold any32
     simp only [E.val, ld (k := o) (by omega) (by simpa using h0), ld (k := o + 8) (by omega) (by rw [← Nat.add_assoc]; simpa using h1), ld (k := o + 16) (by omega) (by rw [← Nat.add_assoc]; simpa using h2),
       ld (k := o + 24) (by omega) (by rw [← Nat.add_assoc]; simpa using h3), Option.bind_some, Option.map_some, Bop.val]
-  have iff_ : (x0 ||| x1 ||| x2 ||| x3 = 0) ↔ Zero32 g (a + o) := by
+  have iff_ : (x0 ||| x1 ||| x2 ||| x3 = 0) ↔ Zero32At g (a + o) := by
     rw [or_zero]
     refine ⟨fun ⟨a0, a1, a2, a3⟩ j hj => ?_, fun z => ?_⟩
     · rcases quarter hj with rfl | rfl | rfl | rfl
@@ -135,12 +136,33 @@ theorem zero_test {g : GuestMem} {e : E} {a o : Nat} (he : e.val g = some (.ofNa
 
 end Watch
 
-theorem rel_same {n a b : Nat} (h : Q.same.rel n a b) : b = a := h
 theorem rel_minus {n a b : Nat} (h : Q.minus.rel n a b) : n ≤ a ∧ b = a - n := by
   have h : b + n = a := h
   omega
 
 theorem isQ_ok {r l : Q} {s : AccountScan.St} (h : isQ r l s = true) : s.res = r ∧ s.lam = l := of_decide_eq_true h
+
+/-- The scan must classify both fields as unchanged. Its two numeric
+relations then recover the actual reserve and lamports at the same vault. -/
+theorem rel_same {s : AccountScan.St} {g m : GuestMem} {a n : Nat}
+    (ok : isQ .same .same s = true)
+    (r : s.res.rel n (reserveOf g a) (reserveOf m a))
+    (l : s.lam.rel n (lamportsOf g a) (lamportsOf m a)) : Untouched g m a := by
+  obtain ⟨hr, hl⟩ := isQ_ok ok
+  rw [hr] at r
+  rw [hl] at l
+  exact ⟨r, l⟩
+
+/-- Changing either stored quantity defeats every unchanged scan, even
+if the amount or the rest of the scan state can be chosen afresh. -/
+#tooth changed_vault_refutes_same : ∀ (g m : GuestMem) (a : Nat),
+    (reserveOf m a ≠ reserveOf g a ∨ lamportsOf m a ≠ lamportsOf g a) →
+    ¬ ∃ (s : AccountScan.St) (n : Nat), isQ .same .same s = true ∧
+      s.res.rel n (reserveOf g a) (reserveOf m a) ∧
+      s.lam.rel n (lamportsOf g a) (lamportsOf m a) := by
+  rintro g m a changed ⟨s, n, ok, r, l⟩
+  have h := rel_same ok r l
+  exact changed.elim (fun ne => ne h.1) (fun ne => ne h.2)
 
 section
 variable {S : Runtime} {g₀ g m : GuestMem} {op c D l i : Nat} {A L : Nat → Nat}
@@ -161,9 +183,7 @@ theorem clean_vault_sol_reserve_accounting_sound (H : AccountScan.Calls S) (B : 
       ends (pay c self no amt held fresh) statements body (isQ .same .same) = true → (∀ k, self = some k → k < c ∧ A k = A i) → (∀ j ∈ no, j < c → A j ≠ A i) → (∀ x ∈ held, x.1.val g = some x.2) →
       (∀ x, amt.ok (ctx S g c A L D l i N) g x → x = N) → Untouched g m (A i) := fun r _ _ _ _ _ _ h hs hn hh ha => by
     obtain ⟨s, k, h1, h2, -⟩ := go r h hs hn hh ha
-    obtain ⟨e1, e2⟩ := isQ_ok k
-    rw [e1] at h1; rw [e2] at h2
-    exact ⟨h1, h2⟩
+    exact rel_same k h1 h2
   have taken : ∀ {body : Stm} {n : Nat}, body.eval S statements (n + 1) 1 g = .ok m → ∀ {self : Option Nat} {no : List Nat} {amt : HV} {held : List (Test × Bool)} {fresh : List (Nat × Nat)} {N : UInt64},
       ends (pay c self no amt held fresh) statements body (isQ .minus .minus) = true → (∀ k, self = some k → k < c ∧ A k = A i) → (∀ j ∈ no, j < c → A j ≠ A i) → (∀ x ∈ held, x.1.val g = some x.2) →
       (∀ x, amt.ok (ctx S g c A L D l i N) g x → x = N) → N.toNat ≤ reserveOf g (A i) ∧ N.toNat ≤ lamportsOf g (A i) ∧ reserveOf m (A i) = reserveOf g (A i) - N.toNat ∧ lamportsOf m (A i) = lamportsOf g (A i) - N.toNat :=
@@ -259,11 +279,11 @@ theorem clean_vault_sol_reserve_accounting_sound (H : AccountScan.Calls S) (B : 
       have e := congrArg UInt64.toNat (Option.some.inj (((at_val ..).trans w.long).symm.trans hx))
       rwa [lit_toNat (n := l) (by omega), show (UInt64.ofNat claimExitIxLen).toNat = 481 from rfl] at e
     refine ⟨fun e => (by cases e), fun e => (by cases e), fun e => (by cases e), fun _ e => ?_, fun e => (by cases e), fun e => (by cases e), fun e => (by cases e), fun ne => aside r ne (List.all_eq_true.mp claim_others c hc)⟩
-    have call : ∀ b : Bool, (b = true ↔ Zero32 g (D + cxCallHash)) → isCall.val g = some (!b) := fun b hb => (zero_test vd (by decide) (fun j hj => data (by have : cxCallHash = 97 := rfl; omega)) b hb).2
-    have mint : ∀ b : Bool, (b = true ↔ Zero32 g (D + cxMint)) → exitSol.val g = some b := fun b hb => (zero_test vd (by decide) (fun j hj => data (by have : cxMint = 17 := rfl; omega)) b hb).1
-    by_cases z : Zero32 g (D + cxCallHash)
+    have call : ∀ b : Bool, (b = true ↔ Zero32At g (D + cxCallHash)) → isCall.val g = some (!b) := fun b hb => (zero_test vd (by decide) (fun j hj => data (by have : cxCallHash = 97 := rfl; omega)) b hb).2
+    have mint : ∀ b : Bool, (b = true ↔ Zero32At g (D + cxMint)) → exitSol.val g = some b := fun b hb => (zero_test vd (by decide) (fun j hj => data (by have : cxMint = 17 := rfl; omega)) b hb).1
+    by_cases z : Zero32At g (D + cxCallHash)
     · have h1 := call true (by simp [z])
-      by_cases y : Zero32 g (D + cxMint)
+      by_cases y : Zero32At g (D + cxMint)
       · have h2 := mint true (by simp [y])
         refine ⟨fun _ => paid_ r bk.2.1 (selfs c0 e) nobody (fun x hx => ?_) ix_amt, fun no => absurd (.inr y) no⟩
         simp only [List.mem_cons, List.not_mem_nil, or_false] at hx
@@ -299,7 +319,7 @@ theorem clean_vault_sol_reserve_accounting_sound (H : AccountScan.Calls S) (B : 
     have bk := List.all_eq_true.mp reclaim_books c hc
     simp only [Bool.and_eq_true] at bk
     refine ⟨fun e => (by cases e), fun e => (by cases e), fun e => (by cases e), fun e => (by cases e), fun e => (by cases e), fun _ e => ?_, fun e => (by cases e), fun ne => aside r ne (List.all_eq_true.mp reclaim_others c hc)⟩
-    have mint : ∀ b : Bool, (b = true ↔ Zero32 g (A 1 + (aData + inMint))) → recordSol.val g = some b := fun b hb => (zero_test (va c1) (by decide) (fun j hj => acc c1 (by have : inMint = 24 := rfl; omega)) b hb).1
+    have mint : ∀ b : Bool, (b = true ↔ Zero32At g (A 1 + (aData + inMint))) → recordSol.val g = some b := fun b hb => (zero_test (va c1) (by decide) (fun j hj => acc c1 (by have : inMint = 24 := rfl; omega)) b hb).1
     refine ⟨fun z => taken r bk.1 (selfs (by omega) e) nobody (fun x hx => by cases List.mem_singleton.1 hx; exact mint true (by simp [z])) old_amt,
       fun z => still r bk.2 (selfs (by omega) e) nobody (fun x hx => by cases List.mem_singleton.1 hx; exact mint false (by simp [z])) old_amt⟩
   | escapeFrozen r =>
@@ -307,7 +327,7 @@ theorem clean_vault_sol_reserve_accounting_sound (H : AccountScan.Calls S) (B : 
     have bk := List.all_eq_true.mp escape_books c hc
     simp only [Bool.and_eq_true] at bk
     refine ⟨fun e => (by cases e), fun e => (by cases e), fun e => (by cases e), fun e => (by cases e), fun e => (by cases e), fun e => (by cases e), fun _ e => ?_, fun ne => aside r ne (List.all_eq_true.mp escape_others c hc)⟩
-    have mint : ∀ b : Bool, (b = true ↔ Zero32 g (A 2 + (aData + 232))) → escapeSol.val g = some b := fun b hb => (zero_test (va c2) (by decide) (fun j hj => acc c2 (by omega)) b hb).1
+    have mint : ∀ b : Bool, (b = true ↔ Zero32At g (A 2 + (aData + 232))) → escapeSol.val g = some b := fun b hb => (zero_test (va c2) (by decide) (fun j hj => acc c2 (by omega)) b hb).1
     refine ⟨fun z => taken r bk.1 (selfs (by omega) e) nobody (fun x hx => by cases List.mem_singleton.1 hx; exact mint true (by simp [z])) old_amt,
       fun z => still r bk.2 (selfs (by omega) e) nobody (fun x hx => by cases List.mem_singleton.1 hx; exact mint false (by simp [z])) old_amt⟩
 
@@ -332,7 +352,7 @@ theorem clean_vault_surplus (H : AccountScan.Calls S) (B : Began g₀ g c A L D 
     | enqueue =>
       obtain ⟨a, b⟩ := K.enqueue rfl e
       rw [ite_eq_right (fun h => absurd h.1 (by decide)), ite_eq_right (fun h => absurd h.1 (by decide))]
-      by_cases z : Zero32 g (D + 1)
+      by_cases z : Zero32At g (D + 1)
       · obtain ⟨x, y⟩ := a z; rw [x, y]; omega
       · have := flat (b z); omega
     | claimExit =>
@@ -347,13 +367,13 @@ theorem clean_vault_surplus (H : AccountScan.Calls S) (B : Began g₀ g c A L D 
     | reclaimUnconsumedInbox =>
       obtain ⟨a, b⟩ := K.reclaim rfl e
       rw [ite_eq_right (fun h => absurd h.1 (by decide)), ite_eq_right (fun h => absurd h.1 (by decide))]
-      by_cases z : Zero32 g (A 1 + (aData + inMint))
+      by_cases z : Zero32At g (A 1 + (aData + inMint))
       · obtain ⟨x, y, t, u⟩ := a z; rw [t, u]; omega
       · have := flat (b z); omega
     | escapeFrozen =>
       obtain ⟨a, b⟩ := K.escape rfl e
       rw [ite_eq_right (fun h => absurd h.1 (by decide)), ite_eq_right (fun h => absurd h.1 (by decide))]
-      by_cases z : Zero32 g (A 2 + (aData + 232))
+      by_cases z : Zero32At g (A 2 + (aData + 232))
       · obtain ⟨x, y, t, u⟩ := a z; rw [t, u]; omega
       · have := flat (b z); omega
   · obtain ⟨a, b⟩ := K.other e
@@ -369,6 +389,7 @@ theorem clean_vault_accounting_on_a_chain (ch : Chain) (I : PanZk.Zkvm.SolanaSqu
     Accounted (ch.run I) g m A D op i := clean_vault_sol_reserve_accounting_sound (run_calls ch I) B r hi v
 end
 
+#assert_std_axioms rel_same changed_vault_refutes_same
 #assert_std_axioms clean_vault_sol_reserve_accounting_sound clean_vault_surplus clean_vault_accounting_on_a_chain
 
 end SolanaLift.Vault.Clean
