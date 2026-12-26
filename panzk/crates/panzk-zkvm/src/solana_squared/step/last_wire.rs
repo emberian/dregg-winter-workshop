@@ -257,19 +257,16 @@ impl LastWireProof {
         self.opening.policy().params(&layout).map_err(SemVmError::Opening)
     }
 
-    fn shape(&self) -> Result<(BinPcsParams, HeaderParts), SemVmError> {
-        let layout = self.program.build_plain_layout(&self.proof.trace_shape)?;
-        let p = self.opening.policy().params(&layout).map_err(SemVmError::Opening)?;
-        let bytes = self.program.statement_bytes(&self.statement, &self.proof.trace_shape);
-        let parts = Form::parts(&p, &layout, bytes.len());
-        Ok((p, parts))
+    fn recorded(&self) -> Result<(TransparentChildTrace<E>, dsig_binfield::pcs::BoundStatement, HeaderParts), SemVmError> {
+        self.program.record_binpcs_header(&self.statement, &self.opening.policy(), &self.proof, |p, layout, bytes| {
+            Form::parts(p, layout, bytes.len())
+        })
     }
 
     /// What the proof's verifier hashes.
     pub fn schedule(&self) -> Result<Schedule, SemVmError> {
-        let t = self.transcript()?;
-        let (p, parts) = self.shape()?;
-        self.schedule_of(&t, &p, &parts)
+        let (t, bound, parts) = self.recorded()?;
+        self.schedule_of(&t, bound.params(), &parts)
     }
 
     fn schedule_of(&self, t: &TransparentChildTrace<E>, p: &BinPcsParams, parts: &HeaderParts) -> Result<Schedule, SemVmError> {
@@ -408,10 +405,10 @@ impl LastWireProof {
     /// third has the claims of the runs and of their batch ([`TransparentChildTrace::exports`]), the bits of each word of the statement
     /// that varies, a value each, and from the next row of the table on the values the opening's program is given, eight a row of 25 words.
     pub fn streams(&self) -> Result<[Vec<u64>; 4], SemVmError> {
-        let t = self.transcript()?;
-        let (p, parts) = self.shape()?;
-        let s = self.schedule_of(&t, &p, &parts)?;
-        let trees = self.opened(&t, &s, &p)?;
+        let (t, bound, parts) = self.recorded()?;
+        let p = bound.params();
+        let s = self.schedule_of(&t, p, &parts)?;
+        let trees = self.opened(&t, &s, p)?;
         let mut exports = t.exports().0;
         let at = parts[..4].iter().map(|p| p.1).sum::<usize>() + STATEMENT_AT;
         // The words of every statement, and the step book's arguments and outputs.
@@ -435,9 +432,11 @@ impl LastWireProof {
     /// `opening_log_inv_rate`, `opening_grinding_bits`, `opening_queries`, `opening_canopy_depth` (one for all trees), `opening_folds`,
     /// `opening_final_vars` and `opening_digest_words`.
     pub fn files(&self) -> Result<Vec<(&'static str, String)>, SemVmError> {
-        let t = self.transcript()?;
-        let form = Form::of(self.program, &self.opening.policy(), &self.statement, &self.proof.trace_shape)?;
-        let p = &form.params;
+        let policy = self.opening.policy();
+        let (t, bound, form) = self.program.record_binpcs_header(&self.statement, &policy, &self.proof, |p, layout, bytes| {
+            Form::render(self.program, &policy, &self.statement, &self.proof.trace_shape, p, layout, bytes)
+        })?;
+        let p = bound.params();
         let s = self.schedule_of(&t, p, &form.header_parts)?;
         let mut files = form.fixture_files(&t, self.proof.to_bytes().len())?;
         files.push(runs_file(&t));
@@ -454,13 +453,14 @@ impl LastWireProof {
 
     /// The permutations of the proof's verifier.
     pub fn permutations(&self) -> Result<Permutations, SemVmError> {
-        let (t, p) = (self.transcript()?, self.params()?);
-        let opened = (self.opening.encoding == OpeningEncoding::Merged).then(|| OpenedCounts::of(&p, &self.proof.opening.pcs));
+        let (t, bound, ()) = self.program.record_binpcs_header(&self.statement, &self.opening.policy(), &self.proof, |_, _, _| ())?;
+        let p = bound.params();
+        let opened = (self.opening.encoding == OpeningEncoding::Merged).then(|| OpenedCounts::of(p, &self.proof.opening.pcs));
         // The words pending at a cursor are of a call that is not made yet.
         let calls = |c: &RunCursor| c.calls + usize::from(c.pending > 0);
         let runs = calls(t.runs.first().unwrap_or(&t.end));
         let (end, opening) = (calls(&t.end), calls(&t.opening_start));
-        Ok(Permutations { header: runs, runs: end - runs, claim_batch: opening - end, opening: t.calls.len() - opening, ..Permutations::of_trees(&p, opened.as_deref()) })
+        Ok(Permutations { header: runs, runs: end - runs, claim_batch: opening - end, opening: t.calls.len() - opening, ..Permutations::of_trees(p, opened.as_deref()) })
     }
 }
 

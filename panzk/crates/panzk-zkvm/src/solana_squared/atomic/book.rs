@@ -193,14 +193,19 @@ fn atomic_trie_matches_partitioned_book() {
     let check = |book: &Book| {
         assert_eq!(book.root(), book.oracle_root());
         for k in keys.iter().chain(&[[2, 0, 0, 0], [1, 1, 0, 0], [0, 0, 1, 0], [1, 0, 0, 1]]) {
-            assert_eq!(book.path(k), book.oracle_path(k), "key {k:?}");
+            let path = book.path(k);
+            assert_eq!(path, book.oracle_path(k), "key {k:?}");
+            assert_eq!(path.root(k, book.get(k)), Some(book.root()));
         }
     };
     let mut book = Book::default();
     check(&book);
     for (i, &key) in keys.iter().enumerate() {
         let before = book.clone();
-        assert!(book.write(key, vec![i as u8; i]));
+        let value = vec![i as u8; i];
+        let expected = before.path(&key).write(&before.root(), &key, &value);
+        assert!(book.write(key, value));
+        assert_eq!(Some(book.root()), expected);
         assert!(!book.write(key, vec![99]));
         assert_eq!(book.get(&key).unwrap(), vec![i as u8; i]);
         assert_eq!(before.get(&key), None);
@@ -220,6 +225,17 @@ fn atomic_trie_matches_partitioned_book() {
     }
     assert!(book.root.is_none());
     check(&full);
+
+    // Make the compressed bitmap straddle every word boundary.
+    assert!(book.write(ZERO, vec![]));
+    for d in [63, 64, 127, 128, 191, 192] {
+        let mut k = ZERO;
+        k[d / 64] = 1 << (d % 64);
+        assert!(book.write(k, vec![d as u8]));
+        assert_eq!(book.path(&k), book.oracle_path(&k));
+    }
+    assert_eq!(book.path(&ZERO).beside.len(), 6);
+    check(&book);
 }
 
 // --- What is in it ---

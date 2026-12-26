@@ -102,7 +102,20 @@ fn the_streams_are_what_a_verifier_hashes() {
         }
 
         // The third stream: the runs' claims, the statement's bits, and from a row of their own the values given.
+        crate::sem_vm::PLAIN_LAYOUTS.set(0);
         let [absorbed, exposed, exports, words] = p.streams().unwrap();
+        assert_eq!(crate::sem_vm::PLAIN_LAYOUTS.get(), 1);
+        let files = p.files().unwrap();
+        let form = Form::of(p.program, &p.opening.policy(), &p.statement, &p.proof.trace_shape).unwrap();
+        let expected = form.fixture_files(&t, p.proof.to_bytes().len()).unwrap();
+        for (name, content) in expected {
+            let actual = &files.iter().find(|f| f.0 == name).unwrap().1;
+            if name == "shape.txt" {
+                assert!(actual.starts_with(&content));
+            } else {
+                assert_eq!(actual, &content);
+            }
+        }
         assert_eq!((&absorbed, &exposed[..], &words), (&t.absorbed, t.squeezed.as_flattened(), &trees));
         let claims = t.exports().0;
         assert_eq!(exports[..claims.len()], claims);
@@ -121,7 +134,7 @@ fn the_streams_are_what_a_verifier_hashes() {
         // A changed word of a tree's opening is under no root, and the verifier refuses the proof.
         let mut other = p.clone();
         other.proof.opening.pcs.openings[1].siblings[3][9] ^= 4;
-        assert!(other.verify().is_err() && other.opened(&t, &s, &params).is_err());
+        assert!(other.verify().is_err() && other.streams().is_err() && other.opened(&t, &s, &params).is_err());
         // A receiver of another opening refuses it.
         other = p.clone();
         other.opening.shape.grinding += 1;

@@ -4418,6 +4418,8 @@ impl SemVmProgram {
     /// would have made it. The ports of a pointer segment, the limbs of a slot and the 25 words
     /// of a sponge state are not cut: the positions past them are read as zero.
     pub(crate) fn build_plain_layout(&self, shape: &SemTraceShape) -> Result<Layout, SemVmError> {
+        #[cfg(test)]
+        PLAIN_LAYOUTS.set(PLAIN_LAYOUTS.get() + 1);
         let cuts = self.plain_cuts(shape)?;
         cuts.layout(&cuts.settle())
     }
@@ -5720,21 +5722,23 @@ impl SemVmProgram {
         policy: &SemBinPcsPolicy<E>,
         proof: &SemVmBinPcsProof<E>,
     ) -> Result<(), SemVmError> {
-        self.verify_binpcs_transcript(stmt, policy, proof).map(|_| ())
+        self.verify_binpcs_transcript(stmt, policy, proof, |_, _, _| ()).map(|_| ())
     }
 
     /// [`Self::verify`] under a [`SemBinPcsPolicy`], returning the transcript as the opening's
-    /// verifier left it.
-    pub(crate) fn verify_binpcs_transcript<E: SemField>(
+    /// verifier left it. A recorder can retain a description of the header
+    /// without rebuilding the layout or deriving the opening parameters again.
+    pub(crate) fn verify_binpcs_transcript<E: SemField, H>(
         &self,
         stmt: &SemVmStatement,
         policy: &SemBinPcsPolicy<E>,
         proof: &SemVmBinPcsProof<E>,
-    ) -> Result<BinTranscript, SemVmError> {
-        let (bound, claims, mut t) = self.before_opening(stmt, policy, proof)?;
+        describe: impl FnOnce(&BinPcsParams, &Layout, &[u8]) -> H,
+    ) -> Result<(BinTranscript, dsig_binfield::pcs::BoundStatement, H), SemVmError> {
+        let (bound, claims, mut t, header) = self.before_opening(stmt, policy, proof, describe)?;
         verify_traced("opening", || dsig_binfield::pcs::verify_bound(&bound, &proof.opening.commitment, &claims, &proof.opening.pcs, &mut t))
             .map_err(|e| SemVmError::Opening(format!("{:?}", dsig_slab::OpeningError::from(e))))?;
-        Ok(t)
+        Ok((t, bound, header))
     }
 
     /// Everything [`Self::verify`] checks under a [`SemBinPcsPolicy`] before the table's one
@@ -5749,17 +5753,18 @@ impl SemVmProgram {
         if matches!(policy.shape, Shape::Keccak(_)) {
             return Err(SemVmError::Opening("a Keccak transcript has no duplex state".into()));
         }
-        let (bound, claims, t) = self.before_opening(stmt, policy, proof)?;
+        let (bound, claims, t, ()) = self.before_opening(stmt, policy, proof, |_, _, _| ())?;
         Ok((bound, claims, *t.state()))
     }
 
     #[allow(clippy::type_complexity)]
-    fn before_opening<E: SemField>(
+    fn before_opening<E: SemField, H>(
         &self,
         stmt: &SemVmStatement,
         policy: &SemBinPcsPolicy<E>,
         proof: &SemVmBinPcsProof<E>,
-    ) -> Result<(dsig_binfield::pcs::BoundStatement, Vec<(Vec<E>, E)>, BinTranscript), SemVmError> {
+        describe: impl FnOnce(&BinPcsParams, &Layout, &[u8]) -> H,
+    ) -> Result<(dsig_binfield::pcs::BoundStatement, Vec<(Vec<E>, E)>, BinTranscript, H), SemVmError> {
         let shape = &proof.trace_shape;
         self.validate_shape(shape, false)?;
         let layout = self.build_plain_layout(shape)?;
@@ -5774,7 +5779,9 @@ impl SemVmProgram {
         let claims = verify_traced("claim_batch", || sv.opening_claims(&proof.opening, &mut t)).map_err(|e| SemVmError::Opening(format!("{e:?}")))?;
         assert!(t.is_aligned(), "opening_claims leaves the transcript aligned");
         crate::transparent_child::opening_starts(&t, &claims);
-        Ok((sv.bound_statement().clone(), claims, t))
+        let bound = sv.bound_statement();
+        let header = describe(bound.params(), &layout, &stmt_bytes);
+        Ok((bound.clone(), claims, t, header))
     }
 
     /// Of a proof under [`SemBinPcsPolicy::keccak`], for an L1 program: its opening's parameters, and where in its transcript the
@@ -8183,6 +8190,11 @@ impl<E: MulField> SemTransparentInner<E> {
             rem,
         ))
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static PLAIN_LAYOUTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Transparent `BinPcs` (`SPO1` [`SlabOpening`]) proof of a [`SemVmProgram`] execution.

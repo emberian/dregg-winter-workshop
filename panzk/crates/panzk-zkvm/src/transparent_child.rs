@@ -231,6 +231,18 @@ impl SemVmProgram {
         policy: &SemBinPcsPolicy<E>,
         proof: &SemVmBinPcsProof<E>,
     ) -> Result<TransparentChildTrace<E>, SemVmError> {
+        self.record_binpcs_header(stmt, policy, proof, |_, _, _| ()).map(|(t, _, ())| t)
+    }
+
+    /// Keep the bound parameters and the requested header details with the
+    /// recorded trace. All three are returned only after the opening verifies.
+    pub(crate) fn record_binpcs_header<E: SemField, H>(
+        &self,
+        stmt: &SemVmStatement,
+        policy: &SemBinPcsPolicy<E>,
+        proof: &SemVmBinPcsProof<E>,
+        describe: impl FnOnce(&BinPcsParams, &dsig_slab::Layout, &[u8]) -> H,
+    ) -> Result<(TransparentChildTrace<E>, dsig_binfield::pcs::BoundStatement, H), SemVmError> {
         // The child verifier book has no family for a Twist run: a recording with one would be
         // a transcript the book does not replay.
         self.refuse_twist(&proof.trace_shape, "the transparent child recorder")?;
@@ -238,10 +250,13 @@ impl SemVmProgram {
             with_run_log(|| {
                 // The tap holds permuted blocks only: closing the transcript permutes whatever
                 // the opening's verifier left pending, so `absorbed` is every absorbed word.
-                self.verify_binpcs_transcript(stmt, policy, proof).map(|mut t| t.align())
+                self.verify_binpcs_transcript(stmt, policy, proof, describe).map(|(mut t, bound, header)| {
+                    t.align();
+                    (bound, header)
+                })
             })
         });
-        verified?;
+        let (bound, header) = verified?;
         assert!(
             tap.calls.iter().enumerate().all(|(i, c)| c.reset == (i == 0)),
             "a transparent verification is one duplex run from the zero state"
@@ -252,7 +267,7 @@ impl SemVmProgram {
             log.runs.len() == log.claims.len() && log.runs.iter().enumerate().all(|(i, r)| tap.absorbed.get(r.absorbed) == Some(&(i as u64))),
             "every coprocessor run of the verification has a cursor"
         );
-        Ok(TransparentChildTrace {
+        let trace = TransparentChildTrace {
             absorbed: tap.absorbed,
             squeezed: tap.squeezed,
             calls: tap.calls.iter().map(|c| (c.blk_len, c.is_squeeze)).collect(),
@@ -263,7 +278,8 @@ impl SemVmProgram {
             run_shapes: log.run_shapes,
             tiling: log.tiling.expect("an accepted verification passed the end of its runs"),
             opening_claims: of_words(log.opening_claims),
-        })
+        };
+        Ok((trace, bound, header))
     }
 }
 
@@ -444,8 +460,6 @@ pub(crate) type HeaderParts = [(&'static str, usize); 6];
 pub(crate) struct Form {
     /// [`TransparentChild::header_parts`].
     pub(crate) header_parts: HeaderParts,
-    #[cfg(feature = "full")]
-    pub(crate) params: BinPcsParams,
     /// The words of the header's descriptors and statement, as they are absorbed, and the place of the first.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) header: (usize, Vec<u64>),
@@ -475,7 +489,19 @@ impl Form {
         let layout = program.build_plain_layout(trace_shape)?;
         let params = policy.params(&layout).map_err(SemVmError::Opening)?;
         let bytes = program.statement_bytes(statement, trace_shape);
-        let header_parts = Self::parts(&params, &layout, bytes.len());
+        Ok(Self::render(program, policy, statement, trace_shape, &params, &layout, &bytes))
+    }
+
+    pub(crate) fn render<E: SemField>(
+        program: &SemVmProgram,
+        policy: &SemBinPcsPolicy<E>,
+        statement: &SemVmStatement,
+        trace_shape: &SemTraceShape,
+        params: &BinPcsParams,
+        layout: &dsig_slab::Layout,
+        bytes: &[u8],
+    ) -> Self {
+        let header_parts = Self::parts(params, layout, bytes.len());
         let mut header = [params.descriptor_words(), layout.descriptor_words(), vec![bytes.len() as u64]].concat();
         header.extend(bytes.chunks(8).map(|c| c.iter().rev().fold(0, |w, b| w << 8 | u64::from(*b))));
 
@@ -499,13 +525,7 @@ impl Form {
         }
         writeln!(shape[2], "trace_shape {trace_shape:?}").unwrap();
         writeln!(shape[2], "statement_words {} {}", 15 + statement.args.len() + statement.outs.len(), statement.args.len()).unwrap();
-        Ok(Self {
-            #[cfg(feature = "full")]
-            params,
-            header_parts,
-            header: (header_parts[0].1 + header_parts[1].1, header),
-            shape,
-        })
+        Self { header_parts, header: (header_parts[0].1 + header_parts[1].1, header), shape }
     }
 }
 
