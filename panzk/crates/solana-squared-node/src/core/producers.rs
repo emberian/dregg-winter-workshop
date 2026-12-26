@@ -1090,15 +1090,17 @@ impl Chain {
         self.proved = self.proved.min(self.next_seq());
     }
 
-    /// Let go of the blocks beside the chain that do not go on from its last locked or certified block.
+    /// Let go of the blocks beside the chain that do not go on from its last locked or certified block, and of those of a number whose certified block is another one, with
+    /// what goes on from them: the certified block itself may not be here yet, and until it is this node holds none in its place.
     fn prune(&mut self) {
         let floor = self.floor();
         let mut order: Vec<(u64, Root)> = self.side.iter().map(|(r, b)| (b.seq, *r)).collect();
         order.sort_unstable();
         self.branches = Branches::default();
         for (seq, root) in order {
-            let parent = self.side[&root].parent;
-            let goes_on = seq >= floor && (self.side.contains_key(&parent) || self.at.get(&parent).is_some_and(|s| *s + 1 >= floor) || floor == 0 && parent == self.origin);
+            let b = &self.side[&root];
+            let parent = b.parent;
+            let goes_on = seq >= floor && !self.against(b) && (self.side.contains_key(&parent) || self.at.get(&parent).is_some_and(|s| *s + 1 >= floor) || floor == 0 && parent == self.origin);
             if goes_on {
                 self.index_side(root);
             } else {
@@ -1461,11 +1463,13 @@ impl Chain {
         self.cert_from_records(fork, right).is_ok_and(|c| better_with(&SSQ, now, &theirs, &ours, &c.swap()))
     }
 
-    /// Hold the chain that ends with the block `root` beside the one this node holds. What it held from the fork on is beside it then.
+    /// Hold the chain that ends with the block `root` beside the one this node holds. What it held from the fork on is beside it then, but where that chain has a block
+    /// that this node had the certificate of before the block: then nothing is kept that does not go on from it.
     fn hold(&mut self, root: &Root) -> Result<(), String> {
         if self.at.contains_key(root) {
             return Ok(());
         }
+        let floor = self.floor();
         let (fork, path) = self.branch(root).ok_or("a block apart")?;
         for b in &self.blocks[(fork - self.first) as usize..] {
             self.moved(self.file(b.seq), self.side_file(&b.header.root()))?;
@@ -1493,6 +1497,9 @@ impl Chain {
             }
         } else {
             self.reindex_side();
+        }
+        if self.floor() > floor {
+            self.prune();
         }
         Ok(())
     }
@@ -1869,6 +1876,58 @@ mod tests {
         assert_eq!(late.told(&a.blocks()[20], 50_000), Ok(Verdict::Taken));
         let rival: Vec<Verdict> = b.blocks()[20..].iter().map(|x| late.told(x, 50_000).unwrap()).collect();
         assert_eq!((rival[1], late.tip().root()), (Verdict::Taken, b.tip().root()));
+    }
+
+
+    /// The stake certifies a block of a number at which this node has two others, one on its chain and one beside it, and the certified one has not reached it. It gives up
+    /// its own, and holds neither the other nor what goes on from either in its place, however good that chain is; the certified block is held when it comes (Lean
+    /// `certified_stays`).
+    #[test]
+    fn no_block_beside_the_chain_is_held_in_the_place_of_a_certified_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let all = [(1, 1, 40), (2, 2, 30), (3, 3, 30)];
+        let open = |name: &str| chain(&dir.path().join(name), &all);
+        let (mut node, mut a, mut b, mut x) = (open("node"), open("a"), open("b"), open("x"));
+        let now = 50_000;
+        grow(&mut a, 1, [2_000]);
+        let zero = a.blocks()[0].clone();
+        for c in [&mut node, &mut b, &mut x] {
+            assert_eq!(c.told(&zero, now), Ok(Verdict::Taken));
+        }
+        // Three blocks of number 1, of three producers, and one more after each of the first two.
+        grow(&mut a, 1, [4_000, 6_000]);
+        grow(&mut b, 2, [4_010, 6_010]);
+        grow(&mut x, 3, [4_020]);
+        let certified = x.blocks()[1].clone();
+        for other in [&a, &b] {
+            assert!(matches!(node.told(&other.blocks()[1], now), Ok(Verdict::Taken | Verdict::Worse)));
+        }
+        assert_eq!((node.next_seq(), node.side.len()), (2, 1));
+        node.certify(1, node.signed_digest(&certified)).unwrap();
+        node.choose(now).unwrap();
+        assert_eq!((node.next_seq(), node.side.len()), (1, 0), "no block of number 1 is held or kept but the certified one");
+        for other in [&a, &b] {
+            assert!(node.told(&other.blocks()[1], now).is_err());
+            assert_eq!(node.told(&other.blocks()[2], now), Ok(Verdict::Apart));
+        }
+        assert_eq!(node.next_seq(), 1);
+        assert_eq!(node.told(&certified, now), Ok(Verdict::Taken));
+        assert!(node.is_certified(node.block(1).unwrap()) && node.floor() == 2);
+        check_branches(&node);
+
+        // The certificate of the block after the certified one comes before either block, to a node that holds another branch. When the blocks come it holds them, and
+        // what it held does not stay beside the chain: nothing goes on from there any more.
+        grow(&mut x, 3, [6_020]);
+        let mut node = open("another");
+        for held in [&zero, &a.blocks()[1]] {
+            assert_eq!(node.told(held, now), Ok(Verdict::Taken));
+        }
+        node.certify(2, node.signed_digest(&x.blocks()[2])).unwrap();
+        assert!(matches!(node.told(&x.blocks()[1], now), Ok(Verdict::Taken | Verdict::Worse)));
+        assert_eq!(node.side.len(), 1);
+        assert_eq!(node.told(&x.blocks()[2], now), Ok(Verdict::Taken));
+        assert_eq!((node.tip().root(), node.floor(), node.side.len()), (x.tip().root(), 3, 0));
+        check_branches(&node);
     }
 
     /// The tables of the epochs come back from the disk as they were, and so do the names that blocks have them by.
