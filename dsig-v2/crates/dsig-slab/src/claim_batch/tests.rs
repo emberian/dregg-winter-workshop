@@ -6,16 +6,16 @@ use crate::layout::{Axis, Layout, SegId};
 
 /// `gamma` as a standalone batch draws it: the claims bound on entry
 /// ([`BoundClaims::bind_external`]), then their count and values.
-fn bind_claims(t: &mut BinTranscript, _n: usize, claims: &[BinClaim]) -> BinExt {
+fn bind_claims<E: ChallengeField>(t: &mut BinTranscript, _n: usize, claims: &[BinClaim<E>]) -> E {
     let mut bound = BoundClaims::empty();
     bound.bind_external(claims, t);
     bind_claims_bound(&bound, t, claims)
 }
 
 /// One round as the receiver takes it: absorb `[c0, c2]`, draw the challenge.
-fn send(t: &mut BinTranscript, msg: [BinExt; 2]) -> BinExt {
+fn send<E: ChallengeField>(t: &mut BinTranscript, msg: [E; 2]) -> E {
     t.absorb_ext(LABEL_ROUND, &msg);
-    t.challenge_ext()
+    t.challenge_field()
 }
 
 /// `g(r)` for the round polynomial with `g(0) = c0`, leading coefficient `c2` and
@@ -64,11 +64,11 @@ fn lifted_claims_on(words: &[u64], n: usize, subs: &[(usize, usize)]) -> Vec<Bin
 
 /// The protocol written out over the dense `2^n` tables of the committed table: the streamed
 /// prover must send the same messages.
-fn dense_reference<V: ClaimView>(view: &V, words: &[u64], claims: &[BinClaim], t: &mut BinTranscript) -> (ClaimBatchProof, Vec<BinExt>) {
+fn dense_reference<V: ClaimView, E: ChallengeField>(view: &V, words: &[u64], claims: &[BinClaim<E>], t: &mut BinTranscript) -> (ClaimBatchProof<E>, Vec<E>) {
     let n = claims[0].0.len();
     let nc = view.committed_vars();
     let gammas = powers(bind_claims(t, n, claims), claims.len());
-    let mut w = vec![BinExt::ZERO; 1 << nc];
+    let mut w = vec![E::ZERO; 1 << nc];
     for ((z, _), g) in claims.iter().zip(&gammas) {
         for term in view.terms(z) {
             let lane = lane_table(&term.lane);
@@ -77,7 +77,7 @@ fn dense_reference<V: ClaimView>(view: &V, words: &[u64], claims: &[BinClaim], t
             }
         }
     }
-    let mut m: Vec<BinExt> = (0..1usize << nc).map(|i| BinExt::from_bit((words[i >> 6] >> (i & 63)) & 1 == 1)).collect();
+    let mut m: Vec<E> = (0..1usize << nc).map(|i| if (words[i >> 6] >> (i & 63)) & 1 == 1 { E::ONE } else { E::ZERO }).collect();
     let (mut rounds, mut point) = (Vec::new(), Vec::new());
     for _ in 0..nc {
         let msg = pair_products_c02(&w, &m);
@@ -97,6 +97,123 @@ fn check(claims: &[BinClaim], proof: &ClaimBatchProof) -> Result<BinClaim, Claim
 
 fn rand_ext(t: &mut BinTranscript) -> BinExt {
     t.challenge_ext()
+}
+
+#[test]
+fn ten_thousand_small_terms_share_one_block_independent_of_support_metadata() {
+    let words = table(LANE_VARS + STAGE_VARS, 0xfeed);
+    let selectors: Vec<Vec<_>> = (0..words.len())
+        .map(|i| (0..STAGE_VARS).map(|b| BinExt::from_bit((i >> b) & 1 != 0)).collect())
+        .collect();
+    let points: Vec<_> = selectors.iter().cycle().take(10_000).map(Vec::as_slice).collect();
+    let (supports, banks) = term_banks(&words, &points, STAGE_VARS);
+    assert_eq!(Arc::strong_count(&banks[0]), points.len());
+    assert_eq!(core::mem::size_of_val(banks[0].as_slice()), 20_480);
+    let weak = Arc::downgrade(&banks[0]);
+    drop(banks);
+    assert!(weak.upgrade().is_none());
+    assert_eq!(supports.len(), points.len());
+    assert!(supports.iter().all(|s| s.h0 == 0 && s.blocks == 1 && s.hi.is_none()));
+}
+
+#[test]
+fn shared_block_banks_preserve_proof_bytes_and_order() {
+    fn check_field<E: ChallengeField>() {
+        let n = 12;
+        let words = table(n, 0xbadc0de);
+        let mut rng = BinTranscript::new(b"claim-batch-test/bank-points");
+        // Interleave sub-blocks, equal supports with different high weights, an exact block,
+        // and a wider support with the same base.
+        let claims: Vec<BinClaim<E>> = [(0, 9), (4, 0), (0, 16), (2, 3), (3, 0), (4, 0), (5, 0), (0, 15)]
+            .into_iter()
+            .map(|(width, sel)| {
+                let mut z = rng.challenge_fields::<E>(LANE_VARS + width);
+                z.extend((0..n - LANE_VARS - width).map(|i| if (sel >> i) & 1 == 1 { E::ONE } else { E::ZERO }));
+                let v = mle_eval_bits(&words, &z);
+                (z, v)
+            })
+            .collect();
+        let points: Vec<_> = claims.iter().map(|(z, _)| &z[LANE_VARS..]).collect();
+        let (supports, banks) = term_banks(&words, &points, STAGE_VARS);
+        assert!(Arc::ptr_eq(&banks[0], &banks[3]) && Arc::ptr_eq(&banks[0], &banks[7]));
+        assert!(!Arc::ptr_eq(&banks[0], &banks[2]));
+        assert_eq!(
+            supports.iter().map(|s| (s.h0, s.blocks)).collect::<Vec<_>>(),
+            [(1, 1), (0, 2), (2, 1), (1, 1), (0, 1), (0, 2), (0, 4), (1, 1)]
+        );
+        let mut tp = BinTranscript::new(b"claim-batch-test/banks");
+        let mut tr = BinTranscript::new(b"claim-batch-test/banks");
+        let (proof, point) = prove_claim_batch(&words, &claims, &mut tp).unwrap();
+        let (reference, expected) = dense_reference(&Identity(n), &words, &claims, &mut tr);
+        assert_eq!(proof.to_bytes(), reference.to_bytes());
+        assert_eq!(point, expected);
+        assert_eq!(tp.challenge_field::<E>(), tr.challenge_field::<E>());
+    }
+    check_field::<BinExt>();
+    check_field::<dsig_binfield::BinExt192>();
+}
+
+#[test]
+fn compact_folds_keep_allocations_and_match_disjoint_tables() {
+    fn check_field<E: ChallengeField>() {
+        let mut rng = BinTranscript::new(b"claim-batch-test/compact");
+        let mut scratch = ([E::ZERO; 32], [E::ZERO; 32]);
+        for len in [4 * PAR_ENTRIES, 4 * PAR_ENTRIES + 12, 2 * (3 * PAR_ENTRIES + 1), 130] {
+            let mut k = rng.challenge_fields::<E>(len);
+            let mut m = rng.challenge_fields::<E>(len);
+            let buffers = (k.as_ptr(), m.as_ptr(), k.capacity(), m.capacity());
+            while k.len().is_multiple_of(2) {
+                let r = rng.challenge_field::<E>();
+                let (dk, dm) = (fold(&k, r), fold(&m, r));
+                let next = dk.len().is_multiple_of(2);
+                let expected = if next { pair_products_c02(&dk, &dm) } else { [E::ZERO; 2] };
+                assert_eq!(fold_in_place(&mut k, &mut m, r, &mut scratch, next), expected);
+                assert_eq!((&k, &m), (&dk, &dm));
+                assert_eq!((k.as_ptr(), m.as_ptr(), k.capacity(), m.capacity()), buffers);
+            }
+        }
+    }
+    check_field::<BinExt>();
+    check_field::<dsig_binfield::BinExt192>();
+}
+
+/// The bound family leaves three blocks. Its last value is still needed for K_k, but
+/// `pair_products_c02` may only run on the complete word tables from here on.
+#[test]
+fn three_terminal_family_blocks_match_the_same_single_bit_claim() {
+    const WORD: usize = 3 * (1 << STAGE_VARS) - 1;
+    const BIT: usize = 37;
+    const INDEX: usize = 64 * WORD + BIT;
+    struct SingleBit(Vec<BinExt>);
+    impl LinearFamily for SingleBit {
+        fn lanes(&self) -> &[BinExt] {
+            &self.0
+        }
+        fn bind(&self, e: &[BinExt; 64]) -> Vec<(usize, Vec<BinExt>)> {
+            let mut w = vec![BinExt::ZERO; WORD + 1];
+            w[WORD] = e[BIT];
+            vec![(0, w)]
+        }
+    }
+    let n = LANE_VARS + STAGE_VARS + 2;
+    let mut words = table(n, 0x4545);
+    words[WORD] |= 1 << BIT;
+    let mut family = SingleBit(vec![BinExt::ZERO; 64 * 64]);
+    for u in 0..64 {
+        family.0[64 * BIT + u] = BinExt::from_bit((words[WORD] >> u) & 1 != 0);
+    }
+    let weight = |r: &[BinExt]| Some(eq_at_index(r, INDEX));
+    let z = (0..n).map(|i| BinExt::from_bit((INDEX >> i) & 1 != 0)).collect();
+    let claims = [(z, BinExt::ONE)];
+    let mut t = BinTranscript::new(b"three-terminal-blocks");
+    let mut bound = BoundClaims::empty();
+    bound.bind_external(&claims, &mut t);
+    let (expected, expected_point) = prove_claim_batch_bound(&bound, &words, &claims, &mut t.clone()).unwrap();
+    let (proof, point, weights) = prove_claim_batch_linear(&bound, &words, &[], &[(&family, &weight, BinExt::ONE)], &mut t.clone()).unwrap();
+    assert_eq!(proof.to_bytes(), expected.to_bytes());
+    assert_eq!(point, expected_point);
+    let reduced = verify_claim_batch_linear(&bound, n, &[], &[(&weight, BinExt::ONE)], &proof, &weights, &mut t).unwrap();
+    assert_eq!(reduced, (point, proof.value));
 }
 
 #[test]
@@ -428,4 +545,20 @@ fn claim_batch_on_the_gpu_has_the_cpu_proof() {
         assert!(stats.dense_sessions_started > 0, "the word rounds ran on the device");
         assert_eq!(gpu, cpu);
     }
+
+    // Lane folding requires both a resident table and a segment of at least 2^23 bits.
+    // Mix two such terms with sub-blocks that still share their banks on the host.
+    let n = 23;
+    let words = table(n, 0x5eed_c1a2);
+    let mut claims = claims_on(&words, n, 2);
+    claims.extend(lifted_claims_on(&words, n, &[(6, 3), (8, 1), (17, 2)]));
+    let mut t = BinTranscript::new(b"claim-batch-test/resident");
+    let cpu = prove_claim_batch(&words, &claims, &mut t.clone()).unwrap();
+    let (gpu, stats) = crate::gpu::try_with_gpu(&client, || {
+        let _resident = crate::gpu::maybe_resident_table(&words, &[]).expect("resident claim table");
+        prove_claim_batch(&words, &claims, &mut t).unwrap()
+    }).unwrap();
+    assert_eq!(stats.lane_folds, 2);
+    assert!(stats.dense_sessions_started > 0);
+    assert_eq!(gpu, cpu);
 }

@@ -48,6 +48,9 @@
 //! Every claim is absorbed before `gamma`: values chosen after it can cancel (`v_0 + gamma d`,
 //! `v_1 + d`).
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use dsig_binfield::ext::{dot, fold_slice, mul_add_slice, pair_products_c02};
 use dsig_binfield::pcs::{lane_evals, lane_evals_multi};
 use dsig_binfield::poly::StreamingEq;
@@ -310,11 +313,12 @@ fn shape<E: ChallengeField>(claims: &[BinClaim<E>]) -> Result<usize, ClaimBatchE
 /// Entries per parallel job of a word round; below `PAR_ENTRIES` a round runs on the caller.
 const ROUND_JOB: usize = 1 << 11;
 const PAR_ENTRIES: usize = 1 << 13;
+type FoldScratch<E> = ([E; 1 << (LANE_VARS - 1)], [E; 1 << (LANE_VARS - 1)]);
 
-/// Fold `(sk, sm)` at `r` into `(dk, dm)` and return the next round's message on them (zero
-/// once a single entry is left), in one pass.
-fn fold_round<E: ChallengeField>(sk: &[E], sm: &[E], r: E, dk: &mut [E], dm: &mut [E]) -> [E; 2] {
-    let msg_of = |k: &[E], m: &[E]| if k.len() >= 2 { pair_products_c02(k, m) } else { [E::ZERO; 2] };
+/// Fold `(sk, sm)` at `r` into `(dk, dm)` and return their contribution to the next message
+/// (zero if there is no next round on these tables).
+fn fold_round<E: ChallengeField>(sk: &[E], sm: &[E], r: E, dk: &mut [E], dm: &mut [E], next: bool) -> [E; 2] {
+    let msg_of = |k: &[E], m: &[E]| if next { pair_products_c02(k, m) } else { [E::ZERO; 2] };
     dsig_field::traffic::pass::<E>(dk.len(), 4, 2);
     if dk.len() < PAR_ENTRIES {
         fold_slice(sk, r, dk);
@@ -332,6 +336,33 @@ fn fold_round<E: ChallengeField>(sk: &[E], sm: &[E], r: E, dk: &mut [E], dm: &mu
         }
     });
     jobs.iter().fold([E::ZERO; 2], |[x0, x2], (_, _, [y0, y2])| [x0 ^ *y0, x2 ^ *y2])
+}
+
+/// Compact the folded tables in place. Only the first chunk needs scratch (reuse the lane
+/// buffers). After `p` outputs, inputs below `2p` are dead, so the next `p` outputs can be
+/// written directly, in parallel, without aliasing any unread input or moving them again.
+/// Every boundary between chunks is even, keeping the next message's pairs intact.
+fn fold_in_place<E: ChallengeField>(k: &mut Vec<E>, m: &mut Vec<E>, r: E, scratch: &mut FoldScratch<E>, next: bool) -> [E; 2] {
+    let half = k.len() / 2;
+    debug_assert_eq!(k.len(), m.len());
+    debug_assert!(k.len().is_multiple_of(2) && (!next || half.is_multiple_of(2)));
+    let mut p = half.min(scratch.0.len());
+    let (dk, dm) = (&mut scratch.0[..p], &mut scratch.1[..p]);
+    let mut msg = fold_round(&k[..2 * p], &m[..2 * p], r, dk, dm, next);
+    k[..p].copy_from_slice(dk);
+    m[..p].copy_from_slice(dm);
+    while p < half {
+        let end = (2 * p).min(half);
+        let (dk, sk) = k[..2 * end].split_at_mut(2 * p);
+        let (dm, sm) = m[..2 * end].split_at_mut(2 * p);
+        let [c0, c2] = fold_round(sk, sm, r, &mut dk[p..end], &mut dm[p..end], next);
+        msg[0] ^= c0;
+        msg[1] ^= c2;
+        p = end;
+    }
+    k.truncate(half);
+    m.truncate(half);
+    msg
 }
 
 /// The streams of `K'` for the GPU ([`crate::quad::SparseWeights`]): each term's low table and
@@ -353,31 +384,41 @@ const STAGE_VARS: usize = 3;
 /// [`STAGE_VARS`] at most.
 const DENSE_WORD_VARS: usize = if cfg!(test) { 8 } else { 24 };
 
-/// A term's banks over blocks of `2^k` words: block `h0 + i` (`i < blocks`) has the row weight
-/// `hi[i]` (`eq(point[k..kt], i)`, or `1` for a support inside one block), and
-/// `banks[b][u] = sum_i hi[i] bit_u(word((h0 + i) 2^k + b))` for every position `b` of a block.
-struct TermBanks<E: ChallengeField = BinExt> {
+/// The support needed by `stage_k` after Gamma has consumed the banks.
+struct TermSupport<E: ChallengeField> {
     h0: usize,
     blocks: usize,
     /// `eq(point[k..kt], .)` streamed, when the support spans `blocks > 1` blocks.
     hi: Option<StreamingEq<E>>,
-    banks: Vec<[E; 64]>,
 }
+
+/// `banks[b][u] = sum_i hi[i] bit_u(word((h0 + i) 2^k + b))` for every position `b` of a block.
+/// For a support inside a block, its sole weight is one and the whole block is shared.
+type Banks<E> = Arc<Vec<[E; 64]>>;
 
 /// The banks of every term (points without their bit-in-word coordinates) on `words`, `2^k` words
 /// a block: terms on one support share one pass over it ([`lane_evals_multi`]: each group of rows
 /// is read and transposed once for all of them), and a term whose support is smaller than a block
 /// reads its block's words as bits (the block's other words enter the batch's message through `M`).
-fn term_banks<E: ChallengeField>(words: &[u64], points: &[&[E]], k: usize) -> Vec<TermBanks<E>> {
+fn term_banks<E: ChallengeField>(words: &[u64], points: &[&[E]], k: usize) -> (Vec<TermSupport<E>>, Vec<Banks<E>>) {
     let mut by_support: Vec<((usize, usize), Vec<usize>)> = Vec::new();
+    let mut small = HashMap::new();
+    let mut full = HashMap::new();
     for (i, p) in points.iter().enumerate() {
         let key = support(p);
-        match by_support.iter_mut().find(|(s, _)| *s == key && key.0 >= k) {
-            Some((_, ids)) => ids.push(i),
-            None => by_support.push((key, vec![i])),
+        // Only the vector determines evaluation order. Small terms need exactly their block's
+        // raw bits, even when they select different sub-cubes of it.
+        let g = if key.0 < k {
+            *small.entry(key.1 >> k).or_insert(by_support.len())
+        } else {
+            *full.entry(key).or_insert(by_support.len())
+        };
+        if g == by_support.len() {
+            by_support.push((key, Vec::new()));
         }
+        by_support[g].1.push(i);
     }
-    let mut out: Vec<Option<TermBanks<E>>> = (0..points.len()).map(|_| None).collect();
+    let mut out: Vec<Option<(TermSupport<E>, Banks<E>)>> = (0..points.len()).map(|_| None).collect();
     // Large supports of a table on the device are folded there, `2^slot` words a block, and the
     // block's variables above `k` here.
     #[cfg(feature = "vulkan")]
@@ -400,11 +441,12 @@ fn term_banks<E: ChallengeField>(words: &[u64], points: &[&[E]], k: usize) -> Ve
                 }
                 bank
             });
-            out[i] = Some(TermBanks { h0: base >> k, blocks: 1 << (kt - k), hi: (kt > k).then(|| StreamingEq::new(&points[i][k..kt])), banks });
+            let support = TermSupport { h0: base >> k, blocks: 1 << (kt - k), hi: (kt > k).then(|| StreamingEq::new(&points[i][k..kt])) };
+            out[i] = Some((support, Arc::new(banks)));
         }
         false
     });
-    let groups: Vec<Vec<(usize, TermBanks<E>)>> = par::map_range(by_support.len(), 1, |g| {
+    let groups = par::map_range(by_support.len(), 1, |g| {
         let ((kt, base), ids) = &by_support[g];
         let (kt, base) = (*kt, *base);
         if kt >= k {
@@ -414,8 +456,11 @@ fn term_banks<E: ChallengeField>(words: &[u64], points: &[&[E]], k: usize) -> Ve
             ids.iter()
                 .zip(banks)
                 .zip(eqs)
-                .map(|((&i, banks), eq)| (i, TermBanks { h0: base >> k, blocks: 1 << (kt - k), hi: (kt > k).then_some(eq), banks }))
-                .collect()
+                .map(|((&i, banks), eq)| {
+                    let support = TermSupport { h0: base >> k, blocks: 1 << (kt - k), hi: (kt > k).then_some(eq) };
+                    (i, (support, Arc::new(banks)))
+                })
+                .collect::<Vec<_>>()
         } else {
             let h0 = base >> k;
             let banks = (0..1usize << k)
@@ -424,13 +469,14 @@ fn term_banks<E: ChallengeField>(words: &[u64], points: &[&[E]], k: usize) -> Ve
                     core::array::from_fn(|u| if (w >> u) & 1 == 1 { E::ONE } else { E::ZERO })
                 })
                 .collect();
-            vec![(ids[0], TermBanks { h0, blocks: 1, hi: None, banks })]
+            let banks = Arc::new(banks);
+            ids.iter().map(|&i| (i, (TermSupport { h0, blocks: 1, hi: None }, Arc::clone(&banks)))).collect()
         }
     });
     for (i, tb) in groups.into_iter().flatten() {
         out[i] = Some(tb);
     }
-    out.into_iter().map(|tb| tb.expect("every term has its banks")).collect()
+    out.into_iter().map(|tb| tb.expect("every term has its banks")).unzip()
 }
 
 /// The message `[c0, c2]` of a round on the bilinear table `gm[x][y] = sum_h K(h, x) M(h, y)`
@@ -502,7 +548,7 @@ fn stage_m<E: ChallengeField>(words: &[u64], eq6: &[E; 1 << LANE_VARS], ek: &[E]
 
 /// `K_k(h) = sum_t c_t eq(point_t[k..], h)` over the blocks `h` of `2^k` words, `c_t` the term's
 /// scale times `eq(point_t[..k], r_k)`: each term adds its blocks.
-fn stage_k<E: ChallengeField>(nh: usize, terms: &[(TermBanks<E>, E)]) -> Vec<E> {
+fn stage_k<E: ChallengeField>(nh: usize, terms: &[(TermSupport<E>, E)]) -> Vec<E> {
     // Chunks start at multiples of `STREAM_ALIGN`, which every `StreamingEq` low table divides; a
     // support of fewer blocks lies inside one chunk (it is aligned to its own power-of-two size).
     const STREAM_ALIGN: usize = 1 << 10;
@@ -836,12 +882,13 @@ fn prove_claim_batch_core<'a, V: ClaimView + ?Sized, E: ChallengeField>(
         }
     };
     let points: Vec<&[E]> = terms.iter().map(|t| t.point.as_slice()).collect();
-    let banks: Vec<TermBanks<E>> = term_banks(words, &points, k);
+    let (supports, banks) = term_banks(words, &points, k);
+    drop(points);
     lap("claim batch: term banks");
     let lanes: Vec<[E; 64]> = par::map_range(terms.len(), 16, |t| {
         let lo = dsig_binfield::poly::eq_table(&terms[t].point[..k]);
         let mut s = [E::ZERO; 64];
-        for (e, bank) in lo.iter().zip(&banks[t].banks) {
+        for (e, bank) in lo.iter().zip(banks[t].iter()) {
             if *e != E::ZERO {
                 mul_add_slice(*e, bank, &mut s);
             }
@@ -860,6 +907,7 @@ fn prove_claim_batch_core<'a, V: ClaimView + ?Sized, E: ChallengeField>(
         }
         group_of.push(g);
     }
+    drop(lanes);
     let mut tables: Vec<(Vec<E>, Vec<E>)> = groups.into_iter().map(|(lane, s)| (lane_table(&lane), s)).collect();
     // The families' groups: bit position `u'` of a word weighs `delta_u'`, and its lanes are row
     // `u'` of the families' matrices, each scaled by its claim's coefficient.
@@ -880,7 +928,7 @@ fn prove_claim_batch_core<'a, V: ClaimView + ?Sized, E: ChallengeField>(
             }
         }
     }
-    let mut scratch = (vec![E::ZERO; 1 << (LANE_VARS - 1)], vec![E::ZERO; 1 << (LANE_VARS - 1)]);
+    let mut scratch = ([E::ZERO; 1 << (LANE_VARS - 1)], [E::ZERO; 1 << (LANE_VARS - 1)]);
     for _ in 0..LANE_VARS {
         let msg = tables.iter().fold([E::ZERO; 2], |[x0, x2], (w, s)| {
             let [p0, p2] = pair_products_c02(w, s);
@@ -909,6 +957,8 @@ fn prove_claim_batch_core<'a, V: ClaimView + ?Sized, E: ChallengeField>(
     lap("claim batch: in-word rounds");
     let eq6: [E; 1 << LANE_VARS] = dsig_binfield::poly::eq_table(&point).try_into().expect("six bound variables");
     let scales: Vec<E> = (0..terms.len()).map(|i| tables[group_of[i]].0[0] * terms[i].coef).collect();
+    drop(tables);
+    drop(group_of);
     let n = words.len();
     // On the GPU the device builds `K'` from the terms' streams and `M` from the words, and runs
     // every word round.
@@ -943,7 +993,7 @@ fn prove_claim_batch_core<'a, V: ClaimView + ?Sized, E: ChallengeField>(
                 return gm;
             }
             let lo = dsig_binfield::poly::eq_table(&terms[t].point[..k]);
-            let beta: Vec<E> = banks[t].banks.iter().map(|bank| dot(bank, &eq6)).collect();
+            let beta: Vec<E> = banks[t].iter().map(|bank| dot(bank, &eq6)).collect();
             for (&l, row) in lo.iter().zip(gm.chunks_exact_mut(d)) {
                 let sl = scales[t] * l;
                 if sl != E::ZERO {
@@ -957,6 +1007,7 @@ fn prove_claim_batch_core<'a, V: ClaimView + ?Sized, E: ChallengeField>(
             a
         },
     );
+    drop(banks);
     lap("claim batch: Gamma");
     // The families' word weights at `rho`, each block widened to whole groups of `2^k` words: the
     // first `k` rounds run on them densely (`M` on the block's words through the byte table of
@@ -1007,45 +1058,41 @@ fn prove_claim_batch_core<'a, V: ClaimView + ?Sized, E: ChallengeField>(
         dd /= 2;
         region_msg = [E::ZERO; 2];
         for (_, kv, mv) in &mut regions {
-            let half = kv.len() / 2;
-            let (mut dk, mut dm) = (par::fill_vec(half, E::ZERO, ROUND_JOB, |_, _| {}), par::fill_vec(half, E::ZERO, ROUND_JOB, |_, _| {}));
-            let [y0, y2] = fold_round(kv, mv, r, &mut dk, &mut dm);
+            // The last fold can leave an odd number of blocks. The next round runs on K_k/M_k.
+            let [y0, y2] = fold_in_place(kv, mv, r, &mut scratch, dd > 1);
             region_msg = [region_msg[0] ^ y0, region_msg[1] ^ y2];
-            *kv = dk;
-            *mv = dm;
         }
     }
     lap("claim batch: first word rounds");
     let rk = &point[LANE_VARS..LANE_VARS + k];
     let ek = dsig_binfield::poly::eq_table(rk);
-    let mut m_tab = stage_m(words, &eq6, &ek, k);
-    let staged: Vec<(TermBanks<E>, E)> = terms
-        .iter()
-        .zip(banks)
-        .zip(&scales)
-        .map(|((term, tb), &s)| {
+    let staged: Vec<(TermSupport<E>, E)> = terms
+        .into_iter()
+        .zip(supports)
+        .zip(scales)
+        .map(|((term, tb), s)| {
             let c = if s == E::ZERO { s } else { s * dsig_binfield::poly::eq_eval(&term.point[..k], rk) };
             (tb, c)
         })
         .collect();
+    // Release the regions' M buffers, then consume their remaining weights before allocating M_k.
+    let weights: Vec<_> = regions.into_iter().map(|(lo, kv, _)| (lo, kv)).collect();
     let mut k_tab = stage_k(n >> k, &staged);
     drop(staged);
-    for (lo, kv, _) in regions {
+    for (lo, kv) in weights {
         for (a, x) in k_tab[lo >> k..].iter_mut().zip(kv) {
             *a ^= x;
         }
     }
+    let mut m_tab = stage_m(words, &eq6, &ek, k);
     lap("claim batch: M_k and K_k");
     let mut msg = if k_tab.len() >= 2 { pair_products_c02(&k_tab, &m_tab) } else { [E::ZERO; 2] };
     for _ in k..nc - LANE_VARS {
         let (sent, r) = ch.step(msg);
         rounds.push(sent);
         point.push(r);
-        let half = k_tab.len() / 2;
-        let (mut dk, mut dm) = (par::fill_vec(half, E::ZERO, ROUND_JOB, |_, _| {}), par::fill_vec(half, E::ZERO, ROUND_JOB, |_, _| {}));
-        msg = fold_round(&k_tab, &m_tab, r, &mut dk, &mut dm);
-        k_tab = dk;
-        m_tab = dm;
+        let next = k_tab.len() > 2;
+        msg = fold_in_place(&mut k_tab, &mut m_tab, r, &mut scratch, next);
     }
     lap("claim batch: dense rounds");
     let (value, weight) = (m_tab[0], k_tab[0]);
