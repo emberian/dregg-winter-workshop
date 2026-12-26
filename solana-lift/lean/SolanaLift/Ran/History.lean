@@ -130,8 +130,10 @@ inductive History : List Event → Nat → (Svm.Pubkey → Svm.Account) → Prop
   /-- The day it was deployed: it owned no account, and nobody had one at an address of its vaults' records. -/
   | deployed {B : Svm.Pubkey → Svm.Account} (now : Nat) (fit : Fit B) (none_ : ∀ k, (B k).owner ≠ I)
       (free : ∀ V, Vs V → ∀ (t : Kind) (n : Nat) k, At anyDay (dgK I) V t n (dgK k) → (B k).owner = Svm.Pubkey.systemProgram) : History [] now B
-  /-- **A transaction went through**: the specification ran its instructions, from a table with the accounts that it names, and `l` are the program's runs in it. -/
-  | transaction {xs : List Event} {clock : Nat} {B : Svm.Pubkey → Svm.Account} (was : History xs clock B) {env : Svm.ExecEnv} {tx : Svm.Txn} {writable : Array Bool} {t : Svm.TxnCtx} {cu fuel now : Nat} {l : List Course}
+  /-- The entire transaction went through. The instruction budget covers the
+  whole message, including instructions that do not run the vault. -/
+  | transaction {xs : List Event} {clock : Nat} {B : Svm.Pubkey → Svm.Account} (was : History xs clock B) {env : Svm.ExecEnv} {tx : Svm.Txn} {writable : Array Bool} {t : Svm.TxnCtx}
+      {cu : Nat} {fuel : {n : Nat // tx.instrs.size ≤ n}} {now : Nat} {l : List Course}
       (on : clock ≤ now) (slot : ∀ c ∈ l, c.clock.slot = now)
       (listed : ∀ (i : Nat) (k : Svm.Pubkey), t.keys[i]? = some k → t.accounts[i]? = some (B k)) (native : Svm.SystemNative t) (loader : Svm.Pubkey.nativeLoader ∉ t.keys)
       (went : (Svm.runInstructions env tx writable t cu 0 fuel).status = .ok ()) (log : LogAll I (Ours I Vs) env tx writable t cu 0 fuel l) (fair : ∀ c ∈ l, Fair out Q I Vs ⟨B, c⟩)
@@ -141,4 +143,6 @@ inductive History : List Event → Nat → (Svm.Pubkey → Svm.Account) → Prop
   | between {xs : List Event} {clock now : Nat} {B B' : Svm.Pubkey → Svm.Account} (was : History xs clock B) (on : clock ≤ now) (fit : Fit B') (aside : ∀ k, Aside I (Ours I Vs) k (B k) (B' k))
       (told : (B' Svm.Pubkey.sysvarInstructions).owner ≠ I) : History xs now B'
 end
+
+#assert_std_axioms History.transaction
 end SolanaLift.Ran

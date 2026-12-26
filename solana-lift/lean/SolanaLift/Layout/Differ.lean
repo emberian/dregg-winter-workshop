@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import SolanaLift.Layout.Transaction
+import Dsig.Tooth
 
 /-!
 # A program that the two layouts do not run the same
@@ -39,6 +40,19 @@ theorem layouts : Layouts (layoutsOf false) (layoutsOf true) := ⟨rfl, rfl, rfl
   have b : (x == Feature.account_data_direct_mapping) = false := by simpa using h'
   simp only [layoutsOf, a, b, Bool.or_self, Bool.and_false]⟩
 
+/-- A successful serialization followed by the last valid byte and the
+specific fault the VM reported for `peek`'s first instruction. -/
+def peekBoundary : Option (U64 × U64 × Nat × Bool) := do
+  let sr ← (serializeParameters (.ofFeatures (layoutsOf true)) two one false).toOption
+  let p := peek.toProgram (layoutsOf true)
+  let t := startVm (envOf true) two one 100 ⟨peek, p⟩ sr
+  let last ← t.mem.translate p.memCfg (t.getReg 1 + 98) 1 false
+  match step p t with
+  | .fault (.accessViolation va len store) _ => some (t.mem.load last 1, va, len, store)
+  | _ => none
+
+#tooth tooth_peek_boundary : peekBoundary = some (9, 0x400000063, 1, false) := by decide +kernel
+
 /-- Today the instruction fails. -/
 theorem today_fails : (outcome true).result = .fail .invalidRealloc := by decide +kernel
 
@@ -49,7 +63,8 @@ theorem res0 : Resolves two one := fun i hi _ => by
 
 /-- **In the older layout the same program ends well**, with zero. -/
 theorem older_runs : ∃ sr v c, serializeParameters (.ofFeatures (layoutsOf false)) two one false = .ok sr ∧
-    run (peek.toProgram (layoutsOf false)) (syscallHandler (layoutsOf false) (peek.toProgram (layoutsOf false)).memCfg nobody) (startVm (envOf false) two one 100 ⟨peek, peek.toProgram (layoutsOf false)⟩ sr) (startCtx (envOf false) two one sr) = ⟨.ok (), v, c⟩ ∧ v.getReg 0 = 0 := by
+    run (peek.toProgram (layoutsOf false)) (syscallHandler (layoutsOf false) (peek.toProgram (layoutsOf false)).memCfg nobody) (startVm (envOf false) two one 100 ⟨peek, peek.toProgram (layoutsOf false)⟩ sr) (startCtx (envOf false) two one sr) = ⟨.ok (), v, c⟩ ∧
+    v.getReg 0 = 0 ∧ v.mem.input = #[wholeInput sr.buffer] ∧ v.mem.resizeDelta = two.resizeDelta ∧ c.txn = two := by
   obtain ⟨sr, ok, inp, regs, buf, addr, -, -⟩ := serialize_legacy (.ofFeatures (layoutsOf false)) rfl two one (keyOf 2) (by decide) rfl res0
   -- What the buffer has at the place that is read.
   have n0 : near two one 0 = 8 := by unfold near; rw [legacyPre_size]; rfl
@@ -88,7 +103,7 @@ theorem older_runs : ∃ sr v c, serializeParameters (.ofFeatures (layoutsOf fal
     rw [bytes_input (r := wholeInput sr.buffer) (by rw [mem]; rfl)]
     show UInt64.ofNat (loadLE sr.buffer 99 1) = 0
     simp only [loadLE, zero]; rfl
-  obtain ⟨s1, e1, p1, f1, c1, g1⟩ : ∃ s1, step (peek.toProgram (layoutsOf false)) s = .next s1 ∧ s1.pc = 1 ∧ s1.frames = [] ∧ s1.cu = 99 ∧ s1.getReg 0 = 0 := by
+  obtain ⟨s1, e1, p1, f1, c1, g1, m1⟩ : ∃ s1, step (peek.toProgram (layoutsOf false)) s = .next s1 ∧ s1.pc = 1 ∧ s1.frames = [] ∧ s1.cu = 99 ∧ s1.getReg 0 = 0 ∧ s1.mem = s.mem := by
     unfold step
     rw [cu]
     dsimp only
@@ -101,10 +116,10 @@ theorem older_runs : ∃ sr v c, serializeParameters (.ofFeatures (layoutsOf fal
       rw [show s.mem.translate (peek.toProgram (layoutsOf false)).memCfg (s.toMachine.getReg 1 + sx16 99) MemSz.b.bytes false = some ⟨.input 0, 99⟩ from tr]
       rfl
     rw [this, byte]
-    refine ⟨_, rfl, ?_, fr, rfl, ?_⟩
+    refine ⟨_, rfl, ?_, fr, rfl, ?_, rfl⟩
     · show s.pc + 1 = 1; rw [pc]
     · show (s.reg.set 0 0)[0] = 0; simp
-  obtain ⟨s2, e2, g2⟩ : ∃ s2, step (peek.toProgram (layoutsOf false)) s1 = .exit s2 ∧ s2.getReg 0 = 0 := by
+  obtain ⟨s2, e2, g2, m2⟩ : ∃ s2, step (peek.toProgram (layoutsOf false)) s1 = .exit s2 ∧ s2.getReg 0 = 0 ∧ s2.mem = s1.mem := by
     unfold step
     rw [c1]
     dsimp only
@@ -114,8 +129,8 @@ theorem older_runs : ∃ sr v c, serializeParameters (.ofFeatures (layoutsOf fal
     dsimp only
     have : exec (peek.toProgram (layoutsOf false)) s1.toMachine .exit = .exit s1.toMachine := by simp only [exec, f1]
     rw [this]
-    exact ⟨_, rfl, g1⟩
-  refine ⟨sr, s2, startCtx (envOf false) two one sr, ok, ?_, g2⟩
+    exact ⟨_, rfl, g1, rfl⟩
+  refine ⟨sr, s2, startCtx (envOf false) two one sr, ok, ?_, g2, by rw [m2, m1, mem], by rw [m2, m1, ← hs]; rfl, rfl⟩
   rw [hs]
   unfold run
   rw [cu]
@@ -125,11 +140,59 @@ theorem older_runs : ∃ sr v c, serializeParameters (.ofFeatures (layoutsOf fal
   unfold runFuel
   rw [e2]
 
-/-- **The converse is false**: a run that ends well over the one buffer, of an instruction that fails today. -/
-theorem the_layouts_differ : Layouts (envOf false).features (envOf true).features ∧ (outcome true).result = .fail .invalidRealloc ∧
+/-- The loader also accepts the account writeback after the two instructions. -/
+theorem older_succeeds : (outcome false).result = .ok () := by
+  obtain ⟨sr, v, c, hs, run_, zero, inp, delta, ctx⟩ := older_runs
+  obtain ⟨sr', hs', -, regions, buf, -, -, lens⟩ :=
+    serialize_legacy (.ofFeatures (layoutsOf false)) rfl two one (keyOf 2) (by decide) rfl res0
+  rw [hs] at hs'
+  cases hs'
+  have pull : pullAccounts sr.regions one c.txn v.mem = two := by
+    unfold pullAccounts
+    rw [regions, inp, ctx, delta, ← Array.foldl_toList,
+      show (#[wholeRegion sr.buffer.size].zip #[wholeInput sr.buffer]).toList =
+        [(wholeRegion sr.buffer.size, wholeInput sr.buffer)] by simp]
+    rfl
+  have after : sr.bufferAfter v.mem.input = sr.buffer := by
+    rw [inp]
+    exact after_whole regions rfl _ rfl
+  let a : Nat → Account := fun _ => ⟨5, ⟨#[7, 8, 9]⟩, keyOf 2, false⟩
+  have only : ∀ i, i < one.accounts.size → i = 0 := fun i hi => by
+    have : i < 1 := hi
+    omega
+  have fresh : ∀ i, i < one.accounts.size → Fresh one i := fun i hi => by rw [only i hi]; exact fresh0
+  have acct : ∀ i, i < one.accounts.size → two.accounts[idxOf one i]? = some (a i) :=
+    fun i hi => by rw [only i hi]; rfl
+  have keys : ∀ i, i < one.accounts.size → two.keys[idxOf one i]? = some (keyOf 1) :=
+    fun i hi => by rw [only i hi]; rfl
+  have seg : Seg sr.buffer 0 (Bytes.u64le one.accounts.size ++ legacyRecords two one one.accounts.size) := by
+    have h := Seg.refl sr.buffer
+    rw [buf] at h ⊢
+    exact h.inl.inl.inl.inl
+  have back := deserialize_frame (.ofFeatures (envOf false).features) rfl two one sr.preLens sr.buffer sr.buffer a
+    (pk := keyOf 2) rfl (by decide) fresh acct
+    (fun i hi => by rw [lens i hi, only i hi]; rfl)
+    (fun i hi => ⟨_, _, records_at (k := fun _ => keyOf 1) fresh acct keys seg i hi⟩)
+    (fun _ _ => by change 5 < 2^64; decide) (fun _ _ => by change 3 ≤ maxPermittedDataLength; decide) rfl (fun _ _ => rfl)
+    (fun i hi => Or.inl (by rw [only i hi]; exact ⟨rfl, rfl⟩))
+  unfold outcome
+  rw [execute_eq nobody (envOf false) two one 100 _ hs]
+  have cost : heapCost (envOf false).heapSize = 0 := by decide
+  have fits : ¬ (envOf false).heapSize > heapMax := by decide
+  rw [cost, Nat.sub_zero, ite_eq_right (show ¬ (0 : Nat) > 100 by decide), ite_eq_right fits]
+  change (concluded (envOf false) two one sr (run (peek.toProgram (layoutsOf false)) (syscallHandler (layoutsOf false) (peek.toProgram (layoutsOf false)).memCfg nobody) (startVm (envOf false) two one 100 ⟨peek, peek.toProgram (layoutsOf false)⟩ sr) (startCtx (envOf false) two one sr))).result = .ok ()
+  rw [run_]
+  simp only [concluded, bpfReturn, Id.run, zero, pull, after, back]
+  rfl
+
+/-- The same instruction succeeds with one buffer and fails with direct mapping. -/
+#tooth the_layouts_differ : Layouts (envOf false).features (envOf true).features ∧
+    (outcome false).result = .ok () ∧ (outcome true).result = .fail .invalidRealloc ∧
     ∃ sr v c, serializeParameters (.ofFeatures (layoutsOf false)) two one false = .ok sr ∧
       run (peek.toProgram (layoutsOf false)) (syscallHandler (layoutsOf false) (peek.toProgram (layoutsOf false)).memCfg nobody) (startVm (envOf false) two one 100 ⟨peek, peek.toProgram (layoutsOf false)⟩ sr) (startCtx (envOf false) two one sr) = ⟨.ok (), v, c⟩ ∧ v.getReg 0 = 0 :=
-  ⟨layouts, today_fails, older_runs⟩
+  by
+    obtain ⟨sr, v, c, ok, ran, zero, -⟩ := older_runs
+    exact ⟨layouts, older_succeeds, today_fails, sr, v, c, ok, ran, zero⟩
 
-#assert_std_axioms the_layouts_differ
+#assert_std_axioms tooth_peek_boundary older_succeeds the_layouts_differ
 end SolanaLift.Layout

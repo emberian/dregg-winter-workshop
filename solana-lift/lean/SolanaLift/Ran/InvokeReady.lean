@@ -44,7 +44,10 @@ structure Ready (c : Course) (g g' : Sbpf.GuestMem) (ix infos n : Nat) (a : Nat 
   out : ∃ u, V = (executeInstrN c.n c.env U callee u).txn ∧ (executeInstrN c.n c.env U callee u).result = .ok () ∧ ∃ s e, c.Comes sysInvoke s e ∧ c.Asks s e callee U u
   is : U.keys = c.table.keys ∧ Is callee c.table c.instr n a w I m
   headers : ∀ i, i < n → (∃ j, j < n ∧ w j = true ∧ a j = a i) →
-    ∃ j, idxOf c.instr j = I i ∧ hd c.table c.instr j = a i
+    ∃ x k, callee.accounts[i]? = some x ∧ x.indexInCaller < c.instr.accounts.size ∧
+      Layout.Fresh c.instr x.indexInCaller ∧ idxOf c.instr x.indexInCaller = I i ∧
+      hd c.table c.instr x.indexInCaller = a i ∧ c.table.keys[I i]? = some k ∧
+      Has m (a i + 8) k.bytes
   /-- An account that is given to be written, before. -/
   given_ : ∀ i, i < n → (∃ j, j < n ∧ w j = true ∧ a j = a i) → 0x400000000 ≤ a i ∧ U.keys[I i]? ≠ some Pubkey.sysvarInstructions ∧ (∀ k, k < 88 → (memOf g).rd (.ofNat (a i + k))) ∧ ∃ y, U.accounts[I i]? = some y ∧ Agrees m (a i) y.data.size y ∧
     ∃ j, j < n ∧ a j = a i ∧ wd g (infos + 56 * j + 16) = some (.ofNat y.data.size)
@@ -116,8 +119,19 @@ theorem ready (o : c.Older) (l : c.Clean) (f : c.Careful) {ix infos metas n : Na
     rw [← A.kept.1.keys]
     exact Q.caller
   refine ⟨ci, callee, U, after c U callee u, I, s.mem, m', A.one, rfl, B.mem, K.prepared.data, ⟨⟨p, p3, ld (o := 0) p2⟩, ⟨d, d3, ld d2⟩, ld K.asks.len.1, K.asks.len.2, pos⟩, progs, B.native, ⟨u, rfl, B.ok, s, e, cm, B.asks⟩, ⟨B.keys, names⟩, fun i hi wi => ?_, fun i hi wi => ?_, fun W al => ?_⟩
-  · obtain ⟨ca, -, -, index, header, -⟩ := wrote i hi wi
-    exact ⟨ca.indexInCaller, index, header⟩
+  · obtain ⟨x, key, hx, bound, fresh, index, found, bytes⟩ := names.caller i hi
+    refine ⟨x, key, hx, bound, fresh, index, ?_, found, bytes⟩
+    rcases K.taken.all i x (by rw [Q.size]; exact hi) hx with ⟨z, z1, z2⟩ | ⟨ca, mem, ic⟩
+    · obtain ⟨y, hy, -, writable⟩ := Q.acct i hi
+      rw [hx] at hy
+      cases hy
+      have := f.programs s e s' e' callee U u cm went B.asks x (Array.mem_of_getElem? hx)
+        (writable.2 wi) z z1
+      rw [z2] at this
+      cases this
+    · obtain ⟨j, _, hj, -, -, e2, e3, -⟩ := copies ca mem
+      rw [ic] at e2 e3
+      exact e3.trans ((Q.same j i hj hi).1 (e2.symm.trans index))
   · obtain ⟨ca, mem, c1, c2, c3, c4, c5⟩ := wrote i hi wi
     obtain ⟨y, y1, y2⟩ := B.given_ ca mem
     have e1 : claimed s.mem ca = y.data.size := y2.data.2.symm
@@ -151,5 +165,16 @@ theorem ready (o : c.Older) (l : c.Clean) (f : c.Careful) {ix infos metas n : Na
   rw [missing] at key
   cases key
 
-#assert_std_axioms ready tooth_missing_caller_key
+/-- Replacing a writable header by the address of a different slot fails
+even if a duplicate caller entry uses the same transaction index. -/
+#tooth tooth_wrong_caller_header : ∀ {g g' ix infos n a w ci} {callee : InstrInfo} {U V I m m' i} {x : InstrAccount},
+    i < n → w i = true → callee.accounts[i]? = some x →
+    hd c.table c.instr x.indexInCaller ≠ a i → ¬ Ready c g g' ix infos n a w ci callee U V I m m' := by
+  intro g g' ix infos n a w ci callee U V I m m' i x hi wi hx wrong R
+  obtain ⟨y, _, hy, -, -, -, header, -⟩ := R.headers i hi ⟨i, hi, wi, rfl⟩
+  rw [hx] at hy
+  cases hy
+  exact wrong header
+
+#assert_std_axioms ready tooth_missing_caller_key tooth_wrong_caller_header
 end SolanaLift.Ran
