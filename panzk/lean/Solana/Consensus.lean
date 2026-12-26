@@ -376,7 +376,24 @@ theorem finalized_binds_of_stake {r : Regime} {held : r.Held} {e e' : r.Evidence
       ∃ k : Nat, ∃ b b' : Block, bs[k]? = some b ∧ bs'[k]? = some b' ∧ Relation b.changes b'.changes :=
   finalized_binds stake.agree left right len
 
-#assert_std_axioms StakeEvidence.agree finalized_binds_of_stake
+/-- A disagreement at one bank of two Tower receipts locates a break
+on those receipts. The stake assumption ranges over just their votes. -/
+theorem tower_disagreement {key : Voter → Bytes} {votesFor : Bytes → Nat → Bytes → Prop}
+    {s : Schedule} {e e' : Votes} (bad : Voter → Bool)
+    (faults : 3 * weight ((ranks s).filter bad) < weight (ranks s))
+    (honest : HonestSigners ed25519 key votesFor s bad (e.signed ++ e'.signed))
+    {cp : Checkpoint} {inner inner' : Bytes} {s0 s0' : State} {bs bs' : List Block} {slot : Nat}
+    (left : Finalized (tower key votesFor) s cp inner s0 bs e slot)
+    (right : Finalized (tower key votesFor) s cp inner' s0' bs' e' slot)
+    (len : bs.length = bs'.length) {i : Nat} {a a' : Block}
+    (ha : bs[i]? = some a) (ha' : bs'[i]? = some a')
+    (diff : delta a.changes ≠ delta a'.changes) :
+    Dsig.CollisionIn sha256 (receiptInputs inner s0 bs ++ receiptInputs inner' s0' bs') ∨
+      ∃ k : Nat, ∃ b b' : Block, bs[k]? = some b ∧ bs'[k]? = some b' ∧ Relation b.changes b'.changes :=
+  (finalized_binds_of_stake (StakeEvidence.towerVotes (e := e) (e' := e') bad faults honest)
+    left right len).resolve_left fun same => diff (same i a a' ha ha')
+
+#assert_std_axioms StakeEvidence.agree finalized_binds_of_stake tower_disagreement
 
 /-! ## What a receiver of the BLS proofs pins
 
