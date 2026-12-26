@@ -1789,6 +1789,7 @@ impl Trade {
         if net(&v.port, NATIVE) < i128::from(lamports) || net(&v.port, e.asset) < i128::from(tokens) {
             return Err("more than the account has".into());
         }
+        crate::book::has_room_for(v, e.asset)?;
         // Whether a lane takes it. What it is paid is known when the others are there.
         let alone = match (&t.what, quoted.as_ref().or_else(|| m.books.get(venue))) {
             (What::Take(o, p), None) => m.clmm.replay(&e.clmm_key, &[ClmmOrder { ask: o.ask, limit: *p }]).is_some(),

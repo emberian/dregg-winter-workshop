@@ -299,6 +299,34 @@ fn a_locked_gift_that_nobody_can_show_does_nothing() {
     assert_eq!(made.provable(&mut n.sequencer, &public).unwrap_err(), "claim 1: the key's signature");
 }
 
+/// An account keeps one asset beside lamports. One that has another cannot be paid in the pool's, and its order stops nobody else's: the trades of a batch with the pool are one transaction.
+#[test]
+fn an_order_that_cannot_be_paid_stops_no_other() {
+    let (mut n, a, b) = two();
+    let (e, pool) = (n.e().clone(), n.member.pool.clone().unwrap());
+    let buys = n.basket(&a, false, [0, 2], 75, 2);
+    let mine = name(&n.act(vec![buys])[0]);
+    while n.m().waits(&e, n.slot()) {
+        n.batch(&[], vec![]);
+    }
+    let takes = n.collect(&a, &[mine]);
+    n.act(vec![takes]);
+    let (good, has) = (e.goods[0].asset, a.at(e.goods[0].asset));
+    n.batch(&[(address_of(&has), 3 * SOL), (address_of(&pool.pool), n.state.pool.unwrap().lamports)], vec![]);
+    assert_eq!(n.has(&has, good), [i128::from(3 * SOL), 2]);
+    let until = n.slot();
+    let order = |u: &User, owner_key: Root| {
+        let o = Order { pool: wide(&pool.pool), asset: pool.amm.asset, ask: Ask { sell: false, amount: SOL, least: 1 }, fee: 500, until };
+        let signature_hex = u.sign(&o.signed_digest(&n.member.inst, &owner_key, n.nonce(&owner_key)));
+        PublicItem::from(MempoolAction::FissionOrder { owner_key, signer_pubkey_hex: u.hex(), sell: false, amount: SOL, least: 1, fee: 500, until, signature_hex })
+    };
+    let public = PublicPart { slot: n.state.tip.slot + 1, inbox: n.state.ledger.inbox, items: vec![order(&a, has), order(&b, b.at(0))], prices: [1, 1, 1_000], ..PublicPart::default() };
+    let made = assemble(&mut n.sequencer, &n.state, &public, &[], true).unwrap();
+    assert_eq!(made.results.iter().map(Result::is_ok).collect::<Vec<_>>(), [false, true], "{:?}", made.results);
+    assert_eq!(assemble(&mut n.member, &n.state, &public, &[], false).unwrap().header, made.header);
+    made.provable(&mut n.member, &public).unwrap();
+}
+
 /// A shielded note pays for an order: the ledger shows the order, the owner and the amount, and not the note. The spend is good for that order alone.
 #[test]
 fn a_shielded_note_pays_for_an_order_of_the_hall() {

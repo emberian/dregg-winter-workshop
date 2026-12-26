@@ -4419,6 +4419,7 @@ impl Draft {
         if net(&v.port, NATIVE) < i128::from(needs[0]) || net(&v.port, p.amm.asset) < i128::from(needs[1]) {
             return Err("more than the account has".into());
         }
+        has_room_for(v, p.amm.asset)?;
         Ok(Trade { item: item_idx, owner: *owner_key, signer, order, signature })
     }
 

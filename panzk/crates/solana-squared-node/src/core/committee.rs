@@ -1575,6 +1575,39 @@ mod tests {
         assert!(matches!(&out[..], [NodeEffect::Send { to: PeerId::Sequencer, msg: WireMsg::CastVote { .. } }]), "{out:?}");
     }
 
+    /// A producer that won its slot puts a successor of the committee into a batch that ends no epoch. No node can make that batch, so nobody votes for it: locked, it would be the last.
+    #[test]
+    fn nobody_votes_for_a_batch_that_hands_over_too_early() {
+        use crate::book::assemble;
+        use crate::core::producers::made_by;
+        let built = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../dsig-v2/crates/solana-squared-sbf/target/deploy/solana_squared_sbf.so");
+        let so = std::fs::read(std::env::var_os("SOLANA_SQUARED_SBF_SO").unwrap_or_else(|| built.into())).expect("solana_squared_sbf.so");
+        let dir = tempfile::tempdir().unwrap();
+        let options = KeygenOptions { max_seqs: 8, producers: vec![400, 250, 200, 100, 50], seats: 5, slot_len: 1, wind_slots: 0, ..KeygenOptions::new(dir.path().join("net")) };
+        let made = generate_cluster_configs(&options).unwrap();
+        let l1 = bootstrap_l1(&made.manifest, &so, &made.keys_dir).unwrap();
+        let cfg = RoleConfig { wal_dir: dir.path().join("wal"), ..RoleConfig::load(&made.committee[0]).unwrap() };
+        let mut node = NodeCore::open(&cfg, &made.manifest).unwrap();
+        node.handle(NodeIn::L1Observed(l1.observe_vault().unwrap())).unwrap();
+        let key = crate::config::load_ed25519_signing_key(made.keys_dir.join("producer-1.key")).unwrap();
+        let slot = 3;
+        let ask = |node: &NodeCore, public: &PublicPart| {
+            let (c, public) = (&node.common, public.to_bytes());
+            let (k, digest) = (c.chain.as_ref().unwrap(), PublicPart::digest(&public));
+            let (prev, pair) = k.before(0).unwrap();
+            let (blind, availability) = BlindBatch::new(c.com.lane(0, 0), prev, pair, vec![], vec![], made_by(&digest, &key.verifying_key().to_bytes(), slot)).unwrap();
+            let block = k.unproved(&key, slot, [slot, 1, 2, 3], Some((blind.root(), blind.next_pair()))).unwrap();
+            c.may_vote(&crate::core::Block { public: digest, ..block }, &crate::core::Body { blind, availability, public, shows: Shows::default() })
+        };
+        let good = PublicPart { slot, ..PublicPart::default() };
+        let early = PublicPart { rotation: Some(crate::l1::clean::Rotation { committee: [1; 32], epoch_key_hash: [2; 32] }), ..good.clone() };
+        let state = node.common.genesis.clone();
+        assert!(assemble(&mut node.common.env, &state, &good, &[], false).is_ok());
+        assert!(assemble(&mut node.common.env, &state, &early, &[], false).err().unwrap().contains("epoch-closing"));
+        ask(&node, &good).unwrap();
+        assert!(ask(&node, &early).is_err_and(|e| e.contains("epoch-closing")), "a vote for a batch that nobody can make");
+    }
+
     /// A member signs for no entry that it does not see in L1's queue itself: not one made up, not one changed, and none before it has seen L1.
     #[test]
     fn a_member_looks_the_queue_up_on_l1() {
