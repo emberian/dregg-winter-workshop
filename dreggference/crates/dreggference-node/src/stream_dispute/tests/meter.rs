@@ -5,7 +5,7 @@ use aikwua_telemetry::{
     batch::Sample,
     defense::{Archive, Enrollment, Error, Job},
     pq_meter::{EnrolledStaticPk, HostBoundaryDiode},
-    state_chain::{prove_epoch, MeterState, TransitionWitness},
+    state_chain::{prove_epoch, verify_epoch, MeterState, StateChainError, TransitionWitness},
     SecurityTier,
 };
 use dreggference_wire::{
@@ -61,6 +61,7 @@ fn check_meter_retention(gap: u64, history: Option<[u64; 2]>) {
     let worker_pk = worker.verifying_key().to_bytes();
     const CONTEXT: &[u8] = b"DRGCHN/AKWDEF/v2";
     const FIRST: u64 = 10_002;
+    let (mut energy, mut high_links) = (0, 0);
     for seq in 1..=2u64 {
         let slot = FIRST + (seq - 1) * gap;
         let seed = seq.to_le_bytes();
@@ -116,20 +117,59 @@ fn check_meter_retention(gap: u64, history: Option<[u64; 2]>) {
         };
         let mut archive = Archive::reopen(meter_dir.path(), enrollment, &tickets).unwrap();
         assert_eq!(archive.head(), (seq - 1, private.commit()));
-        let (public, next, proof, timings) = prove_epoch(
-            &TransitionWitness {
-                samples: vec![Sample { power: 33, link: 5 }; 128],
-                prev_state: private,
-                next_salt: [11 + seq, 22 + seq, 0, 0],
-                meter_key: key.clone(),
-                host_nonce_commit: job.challenge(),
-                max_total_energy: enrollment.max_energy,
-                max_total_high_links: enrollment.max_high_links,
-            },
-            enrollment.tier,
-            [seq as u8; 32],
-        )
-        .unwrap();
+        let power = 30 + seq as u8;
+        let mut samples = vec![Sample { power, link: 64 }; 128];
+        for sample in &mut samples[..seq as usize] {
+            sample.link = 65;
+        }
+        energy += u64::from(power) * 128;
+        high_links += seq;
+        let mut witness = TransitionWitness {
+            samples,
+            prev_state: private,
+            next_salt: [11 + seq, 22 + seq, 0, 0],
+            meter_key: key.clone(),
+            host_nonce_commit: job.challenge(),
+            max_total_energy: enrollment.max_energy,
+            max_total_high_links: enrollment.max_high_links,
+        };
+        let (public, next, proof, timings) =
+            prove_epoch(&witness, enrollment.tier, [seq as u8; 32]).unwrap();
+        assert_eq!(public.prev_state_commit, archive.head().1);
+        assert_eq!(public.next_state_commit, next.commit());
+        assert_eq!(next.epoch, seq);
+        assert_eq!((next.total_energy, next.total_high_links), (energy, high_links));
+        if seq == 2 {
+            // A different predecessor opening gives a valid proof with the very same
+            // final commitment. Only the link to the recovered head distinguishes it.
+            witness.prev_state.salt[0] ^= 1;
+            let (fork, _, fork_proof, _) = prove_epoch(&witness, enrollment.tier, [43; 32]).unwrap();
+            verify_epoch(&fork, &fork_proof, enrollment.tier).unwrap();
+            assert_eq!(fork.next_state_commit, public.next_state_commit);
+            assert_ne!(fork.prev_state_commit, public.prev_state_commit);
+            assert!(matches!(
+                archive.admit(job, &fork, &fork_proof),
+                Err(Error::Chain(StateChainError::ChainMismatch(
+                    "prev_state_commit does not match ledger head"
+                )))
+            ));
+            assert_eq!(archive.head(), (seq - 1, public.prev_state_commit));
+            // Replay the same bad handoff with matching proof bytes and ticket.
+            // Reopening must reconstruct the predecessor from epoch 1.
+            let branch = tempfile::tempdir().unwrap();
+            std::fs::copy(
+                meter_dir.path().join("1.epoch"),
+                branch.path().join("1.epoch"),
+            )
+            .unwrap();
+            let (ticket, bytes) =
+                aikwua_telemetry::defense::prepare(job, &fork, &fork_proof).unwrap();
+            std::fs::write(branch.path().join("2.epoch"), bytes).unwrap();
+            assert!(matches!(
+                Archive::reopen(branch.path(), enrollment, &[tickets[0], ticket]),
+                Err(Error::Chain(StateChainError::Verify(_)))
+            ));
+        }
         assert!(matches!(
             archive.admit(
                 Job {
@@ -234,9 +274,24 @@ fn check_meter_retention(gap: u64, history: Option<[u64; 2]>) {
         Archive::reopen(meter_dir.path(), enrollment, &tickets[..1]),
         Err(Error::StaleTickets)
     ));
+    let mut wrong_genesis = enrollment;
+    wrong_genesis.genesis = MeterState::genesis(7, enrollment.enrolled_pk_leaf, [1, 2, 3, 5]).commit();
+    assert!(matches!(
+        Archive::reopen(meter_dir.path(), wrong_genesis, &tickets),
+        Err(Error::Chain(StateChainError::Verify(_)))
+    ));
     let start = Instant::now();
     let archive = Archive::reopen(meter_dir.path(), enrollment, &tickets).unwrap();
-    assert_eq!(archive.head(), (2, private.commit()));
+    let expected_tip = MeterState {
+        meter_id: 7,
+        epoch: 2,
+        total_energy: 8_064,
+        total_high_links: 3,
+        enrolled_pk_leaf: enrollment.enrolled_pk_leaf,
+        salt: [13, 24, 0, 0],
+    };
+    assert_eq!(private, expected_tip);
+    assert_eq!(archive.head(), (2, expected_tip.commit()));
     eprintln!(
         "meter two-epoch replay={:?}, retained after court expiry",
         start.elapsed()
