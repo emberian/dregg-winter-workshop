@@ -6,6 +6,7 @@
 //   NODE_PATH=~/tools/playwright/node_modules node scripts/credentials-check.mjs --node http://127.0.0.1:18902 [--dist DIR] [--shots DIR] [--bad COMMAND]
 // --bad is a command that marks the note at the place in $PLACE bad, as `solana-squared credentials mark-bad` does.
 import assert from "node:assert/strict";
+import { doneAgain, optionalLine, refusals } from "./demo-checks.mjs";
 import { execSync } from "node:child_process";
 import { mkdir } from "node:fs/promises";
 import { createRequire } from "node:module";
@@ -29,6 +30,9 @@ try {
   context.setDefaultTimeout(120_000);
   await context.addInitScript(n => localStorage.setItem("solana2/node", n), NODE);
   page.on("pageerror", e => errors.push(String(e)));
+  // What a server refused is judged by what it said, at the end.
+  page.on("console", m => { if (m.type() === "error" && !optionalLine(m) && !/status of 4\d\d/.test(m.text())) errors.push(m.text() + " " + m.location().url); });
+  const denied = refusals(page);
   page.on("request", r => { if (r.method() === "POST") sent.push({ path: new URL(r.url()).pathname, body: r.postData() ?? "" }); });
   const press = (name, at = page) => at.getByRole("button", { name, exact: true }).click(), panel = name => page.getByRole("region", { name });
   const shot = async name => { if (shots) await page.screenshot({ path: join(shots, name + ".png"), fullPage: true }); };
@@ -98,7 +102,7 @@ try {
   assert.deepEqual(Object.keys(ballot).sort(), ["admission", "choice", "poll"]);
   clean(JSON.stringify(ballot));
   const left = panel("What left this device");
-  await left.getByText("not there. It is proved to be from 18 to 150").waitFor();
+  await left.getByText("Hidden, proved within 18 to 150").waitFor();
   await left.locator("summary").click();
   await left.getByText(`The parts add up to ${(ballot.admission.length / 2).toLocaleString("en-US")} bytes`).waitFor();
   await shot("4-voted");
@@ -150,6 +154,7 @@ try {
       step("with every note marked bad the wallet proves nothing: " + none.text);
     } else step("NOT CHECKED: a bad note (--bad)");
   } else step("NOT CHECKED: this network has no gated pool");
+  assert.deepEqual(denied.filter(r => !doneAgain(r) && !(/\/credentials\/(vote|claim) /.test(r) && r.includes(ACTED))), [], "refused for another reason than a second use");
   assert.deepEqual(errors, []);
   console.log("ok");
 } finally { await browser.close(); await new Promise(r => server.httpServer.close(r)); }

@@ -16,7 +16,7 @@
 //     --localnet --bin target/release/solana-squared [--profile samasika] [--execution committee-fast-path] \
 //     [--gated-pool] [--program VAULT_SO] [--dist DIR] [--shots DIR]
 import assert from "node:assert/strict";
-import { checkClearing, clickOutcome as runAction, fundedAccount, localProxy, getJson as fetchJson, observeSwap, readyNode } from "./demo-checks.mjs";
+import { checkClearing, clickOutcome as runAction, fundedAccount, localProxy, getJson as fetchJson, observeSwap, openDialogs, optionalLine, optionalLook, readyNode } from "./demo-checks.mjs";
 import { base58 } from "../wallet-ext/src/wire.ts";
 import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
@@ -179,23 +179,16 @@ try {
   }, nodeUrl);
   await context.addInitScript(() => {
     if (navigator.clipboard) navigator.clipboard.writeText = async t => { window.__copied = t; };
-    // The wallet in the page asks in a dialog under a closed shadow root. This script has to read and answer it as the stranger does.
-    const attach = Element.prototype.attachShadow;
-    Element.prototype.attachShadow = function (o) { return attach.call(this, { ...o, mode: "open" }); };
   });
+  await context.addInitScript(openDialogs);
 
   const page = await context.newPage();
   const consoleErrors = [];
   const pageErrors = [];
   const httpErrors = [];
 
-  // A page asks its server for the site's networks, and a node at an address of this machine whether it is a relay gateway.
-  // A node or a front that is neither says 404, and Chromium writes each such answer to the console as well.
-  const probe = url => { try { const path = new URL(url).pathname; return path === "/networks" || path.endsWith("/relays"); } catch { return false; } };
   page.on("console", m => {
-    if (m.type() !== "error") return;
-    // Any other status of these two is still in httpErrors below.
-    if (/^Failed to load resource/.test(m.text()) && probe(m.location().url)) return;
+    if (m.type() !== "error" || optionalLine(m)) return;
     consoleErrors.push(m.text());
   });
   page.on("pageerror", err => pageErrors.push(String(err)));
@@ -204,7 +197,7 @@ try {
     const url = r.url();
     if (status >= 400) {
       const path = new URL(url).pathname;
-      if (status === 404 && probe(url)) return;
+      if (status === 404 && optionalLook(url)) return;
       const body = await r.text().catch(() => "");
       httpErrors.push(`${r.request().method()} ${path} -> ${status} ${body.slice(0, 160)}`);
     }
@@ -218,16 +211,16 @@ try {
 
   // --- 1. Cold arrival at #/ in a blank incognito browser ---
   await page.goto(`${siteUrl}/#/`);
-  await page.getByRole("heading", { level: 1, name: net.name, exact: true }).waitFor();
+  await page.getByRole("heading", { level: 1, name: "Network overview", exact: true }).waitFor();
   await page.getByRole("search").getByRole("textbox").waitFor();
-  await page.locator(".network[data-link='up']").waitFor();
+  await page.locator("header.top .network[data-link='up']", { hasText: net.name }).waitFor();
   const navLinks = await page.locator("header.top nav[aria-label='Main'] a").allInnerTexts();
   assert.deepEqual(navLinks, ["Overview", "You", "Markets", "Apps", "Network", "Docs"]);
   await shot("01-cold-home");
   step("cold incognito browser connected to the selected network");
 
   // --- 2. Create an embedded wallet through Overview, which also requests test funds ---
-  await page.getByRole("link", { name: "Open an account", exact: true }).click();
+  await page.getByRole("navigation", { name: "Quick actions" }).getByRole("link", { name: /^Open (passkey )?wallet$/ }).click();
   await page.getByRole("button", { name: "Open an account here", exact: true }).click();
   await page.getByRole("link", { name: "Your wallet", exact: true }).waitFor();
   await fundedAccount(page, net, net.oneTime ? 0.005005 : 0, TIMEOUT_MS);
@@ -283,25 +276,28 @@ try {
 
     // Vote in the live poll with browser-proved ZK admission
     await credPanel.getByRole("button", { name: "The poll", exact: true }).click();
+    const deskBefore = await fetchJson(`${nodeUrl}/credentials`);
     const pollPanel = page.getByRole("region", { name: "A poll, one vote for each credential" });
     const voteRes = await clickOutcome(pollPanel.locator("li").first(), "Vote for this");
     assert.equal(voteRes.is, "done", `poll vote failed: ${voteRes.text}`);
-    assert.match(voteRes.text, /Counted, under the tag/);
+    assert.match(voteRes.text, /^Counted\./);
+    const credDesk = await fetchJson(`${nodeUrl}/credentials`);
+    assert.ok(credDesk.poll.acted > deskBefore.poll.acted && credDesk.poll.tally[0] > deskBefore.poll.tally[0], "the node did not count the vote");
 
     // Verify "What left this device" inspection panel confirms age was proved without disclosure
     const leftPanel = panel("What left this device");
-    await leftPanel.getByText("not there. It is proved to be from 18 to 150").waitFor();
+    await leftPanel.getByText("Hidden, proved within 18 to 150").waitFor();
     await shot("04-credential-voted");
     step(`proved ZK credential admission & voted in live poll (${voteRes.text})`);
 
     // Claim daily credential faucet when configured
-    const credDesk = await fetchJson(`${nodeUrl}/credentials`);
     if (credDesk.faucet?.lamports !== null && credDesk.faucet?.lamports !== undefined) {
       await credPanel.getByRole("button", { name: "The faucet", exact: true }).click();
       const faucetPanel = page.getByRole("region", { name: "The faucet, once a day for each credential" });
       const claimRes = await clickOutcome(faucetPanel, "Claim for my account");
       assert.equal(claimRes.is, "done", `credential faucet claim failed: ${claimRes.text}`);
-      assert.match(claimRes.text, /The faucet pays .* under the tag/);
+      assert.match(claimRes.text, /^The faucet pays .* using today’s tag\.$/);
+      assert.ok((await fetchJson(`${nodeUrl}/credentials`)).faucet.acted > credDesk.faucet.acted, "the node did not count the claim");
       step(`claimed credential-gated faucet (${claimRes.text})`);
     }
   } else {
