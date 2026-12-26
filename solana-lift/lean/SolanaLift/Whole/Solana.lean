@@ -110,16 +110,20 @@ structure Assumes (d : Deployment E ι M) : Prop extends Grants d.setup where
 theorem Assumes.supposed (a : Assumes d) : Supposed d.setup :=
   { a.toGrants with life := (Ran.life_of_history a.emitted (fun e => a.program_ ((congrArg Ran.dgK e).trans Ran.dgK_zero)) (fun h => h a.instructions) a.happened.history).1 }
 
-/-- For every specific model extension in `Out`, use its exact instruction
-and before/after accounts. The packet starts at this deployment's bank.
-Admission, fee, call, rent and slot-capacity checks are explicit because
-the machine budget in `Setup.Fits` does not establish them. -/
+/-- For each extension of the model, identify its actual accepted machine
+run. A signed submission can be checked against the entry of this run and
+its individual system calls. It need not supply any successful VM result.
+The other input route is an independently replayed VM trace. -/
 def Deployment.Delivers (d : Deployment E ι M) : Prop :=
   ∀ t ns data (post : World → Prop), d.setup.Does t ns data post →
-    ∃ W, Life d.setup.day d.setup.keccak d.setup.asked d.setup.program d.setup.vaults d.setup.file
-      (⟨d.setup.world, W, t, d.setup.later t, inputOf d.setup.world d.setup.program ns data⟩ :: d.setup.runs) t W ∧
-      post W ∧ ∀ (bank : Svm.SlotBank) (raw : ByteArray), bank.get = d.bank → bank.slot = t →
-        Packet.Available bank raw d.setup.program ns data d.setup.world W →
+    ∃ W h j v,
+      let r : Past_ := ⟨d.setup.world, W, t, d.setup.later t, inputOf d.setup.world d.setup.program ns data⟩
+      Life d.setup.day d.setup.keccak d.setup.asked d.setup.program d.setup.vaults d.setup.file
+        (r :: d.setup.runs) t W ∧ post W ∧
+      Packet.Machine d.setup.day d.setup.keccak d.setup.asked d.setup.program d.setup.vaults d.setup.file r h j v ∧
+      ∀ (bank : Svm.SlotBank) (raw : ByteArray), bank.get = d.bank → bank.slot = t →
+        (Packet.Supplied bank raw d.setup.file h j d.setup.program ns data d.setup.world ∨
+         Packet.Available bank raw d.setup.program ns data d.setup.world W) →
         ∃ p next, Packet.prepare bank raw = some p ∧ p.bank = bank ∧ p.raw = raw ∧
           p.Names d.setup.program ns data ∧ p.Committed next d.setup.world W ns ∧
           ∀ to n cost sign write, Passed.new to sign write ∈ ns → d.setup.Gets to n cost W →
@@ -127,7 +131,9 @@ def Deployment.Delivers (d : Deployment E ι M) : Prop :=
 
 theorem Deployment.delivers (d : Deployment E ι M) (a : Assumes d) : d.Delivers := by
   rintro t ns data post ⟨W, life, after⟩
-  refine ⟨W, life, after, fun bank raw same _ available => ?_⟩
+  obtain ⟨h, j, v, machine⟩ := Packet.machine_of_member life List.mem_cons_self
+  refine ⟨W, h, j, v, life, after, machine, fun bank raw same _ request => ?_⟩
+  have available := request.elim (Packet.available machine) id
   have fit := (Ran.life_of_history a.emitted (fun e => a.program_ ((congrArg Ran.dgK e).trans Ran.dgK_zero)) (fun h => h a.instructions) a.happened.history).2.1
   have before : Ran.ShowsW d.setup.world bank.get := by rw [same]; exact Ran.worldOf_shows fit
   obtain ⟨p, next, packet, here, bytes, names, c⟩ := Packet.submitted before available

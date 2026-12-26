@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import SolanaLift.Whole.Witness
-import SolanaLift.Whole.Payment
+import SolanaLift.Whole.Submission
 
 /-!
 # An entry comes back by two transactions, at a slot that its sender knew
@@ -135,6 +135,58 @@ theorem two_packets {t u n : Nat} {W W' : World} {record to payer : Dg}
   rw [same] at paid
   exact ⟨next, included, paid⟩
 
+
+/-- Freeze and reclaim from signed bytes. The two machine traces belong
+to the two distinct model transitions. No successful VM exit or payment
+is supplied by the sender. The second pre-state must read the accounts
+of the bank left by the first transaction. -/
+def BothSubmitted (s : Setup E ι M) (t u : Nat) (W W' : World) (record to payer : Dg) (n : Nat) : Prop :=
+  let f := freezeSlots s.vault
+  let r := reclaimSlots s.vault record to payer
+  ∃ h j v h' j' v',
+    Packet.Machine s.day s.keccak s.asked s.program s.vaults s.file
+      ⟨s.world, W, t, s.later t, inputOf s.world s.program f freezeData⟩ h j v ∧
+    Packet.Machine s.day s.keccak s.asked s.program s.vaults s.file
+      ⟨W, W', u, s.later u, inputOf W s.program r reclaimData⟩ h' j' v' ∧
+    ∀ (bank : Svm.SlotBank) raw, bank.slot = t → Ran.ShowsW s.world bank.get →
+      Packet.Supplied bank raw s.file h j s.program f freezeData s.world →
+      ∃ p mid, Packet.prepare bank raw = some p ∧ p.bank = bank ∧ p.raw = raw ∧
+        p.Names s.program f freezeData ∧ p.Committed mid s.world W f ∧
+        ∀ (bank' : Svm.SlotBank) raw', bank'.slot = u → FollowsBank mid bank' →
+          (∀ k sign write, Passed.new k sign write ∈ r → Ran.ShowsA (W k) (bank'.get (Ran.keyOfDg k))) →
+          Packet.Supplied bank' raw' s.file h' j' s.program r reclaimData W →
+          ∃ q next, Packet.prepare bank' raw' = some q ∧ q.bank = bank' ∧ q.raw = raw' ∧
+            q.Names s.program r reclaimData ∧ q.Committed next W W' r ∧
+            (mid.get (Ran.keyOfDg to)).lamports + n ≤ (next.get (Ran.keyOfDg to)).lamports
+
+theorem both_submitted {t u n : Nat} {W W' : World} {record to payer : Dg}
+    (first : Supposed (s.next t (freezeSlots s.vault) freezeData W))
+    (second : Life s.day s.keccak s.asked s.program s.vaults s.file
+      (⟨W, W', u, s.later u, inputOf W s.program (reclaimSlots s.vault record to payer) reclaimData⟩ ::
+        (s.next t (freezeSlots s.vault) freezeData W).runs) u W')
+    (gets : (s.next t (freezeSlots s.vault) freezeData W).Gets to n 0 W') :
+    BothSubmitted s t u W W' record to payer n := by
+  obtain ⟨h, j, v, before⟩ := Packet.machine_of_member first.life (List.mem_cons_self (a :=
+    (⟨s.world, W, t, s.later t, inputOf s.world s.program (freezeSlots s.vault) freezeData⟩ : Past_)) (l := s.runs))
+  obtain ⟨h', j', v', after⟩ := Packet.machine_of_member second List.mem_cons_self
+  refine ⟨h, j, v, h', j', v', before, after, fun bank raw slot prior offer => ?_⟩
+  obtain ⟨p, made, names, replay⟩ := exists_replay (Packet.available before offer)
+  obtain ⟨b, bytes, ok⟩ := p.prepared made
+  rw [slot] at ok
+  obtain ⟨mid, done, rest⟩ := two_packets (record := record) (payer := payer) (u := u) gets p
+    (b.symm ▸ prior) names ok replay
+  refine ⟨p, mid, made, b, bytes, names, done, fun bank' raw' slot' follows shows offered => ?_⟩
+  obtain ⟨q, made', names', replay'⟩ := exists_replay (Packet.available after offered)
+  obtain ⟨b', bytes', ok'⟩ := q.prepared made'
+  rw [slot'] at ok'
+  obtain ⟨next, included, paid⟩ := rest q (b'.symm ▸ follows) names' (by unfold Packet.OnKeys; rw [b']; exact shows) ok' replay'
+  exact ⟨q, next, made', b', bytes', names', included, paid⟩
+where
+  exists_replay {bank raw program ns data W W'} (h : Packet.Available bank raw program ns data W W') :
+      ∃ p, Packet.prepare bank raw = some p ∧ p.Names program ns data ∧ p.Replay program ns data W W' := by
+    obtain ⟨p, eq⟩ := Option.isSome_iff_exists.mp h.1
+    exact ⟨p, eq, h.2 p eq⟩
+
 /-- **An entry that no batch took comes back by two transactions that nobody else has to agree to**, from a vault that was opened to end some day. `sent` is the slot that the entry counts from; its sender knew it when it sent, and the
 window, the lease, the slots after it, the key holders' slots `more` and the vault's `first` slot stand in the vault. At any slot `t` past them all, `freezeSlots` ends the vault; at any slot `u` from then on, `reclaimSlots` gives
 the entry's lamports to whom it names. `E` is the address of the entry's record, which is there while no batch took the entry (`an_entry_has_its_record`), and `by_` is who paid for it. Or one of the four things happened that `Broke` says. -/
@@ -145,7 +197,7 @@ theorem an_entry_comes_back (a : Supposed s) (one : s.runs.length + 1 < 2 ^ 36) 
       ∃ W, let s' := s.next t (freezeSlots s.vault) freezeData W; Supposed s' ∧ ∀ u, t ≤ u → u < 2 ^ 62 → s'.Fits u (reclaimSlots s.vault E to by_) reclaimData →
         Broke s' ∨ ∃ W', Life s'.day s'.keccak s'.asked s'.program s'.vaults s'.file
           (⟨W, W', u, s'.later u, inputOf W s'.program (reclaimSlots s.vault E to by_) reclaimData⟩ :: s'.runs) u W' ∧
-          s'.Gets to n 0 W' ∧ RoundTrip s t u W W' E to by_ n := by
+          s'.Gets to n 0 W' ∧ RoundTrip s t u W W' E to by_ n ∧ BothSubmitted s t u W W' E to by_ n := by
   by_cases ok : Broke s
   · exact .inl ok
   obtain ⟨P, Bs, rent, more, first, bk, opened, waits, nobody_, ends⟩ := a.ended ok one iv
@@ -181,10 +233,10 @@ theorem an_entry_comes_back (a : Supposed s) (one : s.runs.length + 1 < 2 ^ 36) 
   have b2 : BooksOf s.day s.keccak s.asked s.program W s.vault P2 B2 r2 m2 := b2
   obtain ⟨W', life, paid'⟩ := o.entry ((held_frozen b2.held bk'.held).trans (by rw [e])) i to n E by_ (by rw [word_one b2.held.inbox bk'.held.inbox, e]; exact un) here (EntryRec.fresh r3) at_E (by show (W E).w dKind ≠ _; rw [wE]; exact kind)
     (by obtain ⟨y, h1, h2⟩ := paid; exact ⟨y, fun j hj => by show (W E).w _ = _; rw [wE]; exact h1 j hj, h2⟩) to_ from_ fits'
-  exact ⟨W', life, paid', two_packets paid'⟩
+  exact ⟨W', life, paid', two_packets paid', both_submitted a' life paid'⟩
 end
 
-#assert_std_axioms Packet.Committed.pays two_packets
+#assert_std_axioms Packet.Committed.pays two_packets both_submitted
 end SolanaLift.SolanaSquared.Whole
 
 #assert_std_axioms SolanaLift.SolanaSquared.Whole.Supposed.ended SolanaLift.SolanaSquared.Whole.an_entry_comes_back

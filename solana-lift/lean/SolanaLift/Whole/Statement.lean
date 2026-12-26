@@ -374,7 +374,11 @@ structure Out (P : Port) (Bs : List (List Exit)) (more first : Nat) (l : L2State
     ∀ e ∈ l.accounts, Solanas e.2 → 0 < PanZk.Zkvm.SolanaSquared.Book.lam e.2 → slot e.1 ∉ placed P.v → ∀ (R who : Dg), At s.day s.program s.vault .places (slot e.1 / 2048) R →
     (s.world R).own s.program ∨ (s.world R).hw aLen = some 0 → s.Apart (nar e.1) → ¬ (s.world (nar e.1)).own s.program → nar e.1 ≠ Dg.zero → s.Purse who →
     let ns := escapeSlots who s.vault R (nar e.1); let data := escapeData (openingOf l e.1 e.2)
-    s.Fits t ns data → s.Does t ns data (s.Gets (nar e.1) (PanZk.Zkvm.SolanaSquared.Book.lam e.2) (open Classical in if nar e.1 = who then s.placesCost else 0))
+    s.Fits t ns data → s.Does t ns data fun W' => ∃ (z n : UInt64),
+      (s.world R).hw aLamports = some z ∧ n.toNat = PanZk.Zkvm.SolanaSquared.Book.lam e.2 ∧
+      EscapePaid s.program R (nar e.1) who s.world W' (392 * perByte s.rate s.years) n ∧
+      s.Gets (nar e.1) (PanZk.Zkvm.SolanaSquared.Book.lam e.2)
+        (open Classical in if nar e.1 = who ∧ ¬ (s.world R).own s.program then s.placesCost - z.toNat else 0) W'
 
 /-- **What a user has**: the vault's account has the books of a port that is safe, final, and lets everybody out. -/
 def Holds : Prop :=
@@ -509,11 +513,14 @@ theorem holds_of_life (a : Supposed s) : Broke s ∨ Holds s := by
   · intro froz tail e he sol_ pos fresh R who at_R room to_ other nz purse ns data ⟨⟨vm, k, En, hm, pays⟩, heard⟩
     obtain ⟨x, kd, n, p, q, rec, k0, k3, worth, most⟩ := solanas_record (k := e.1) (u.good.ledger.accounts e he) sol_
     have opens := opening_opens u.good he
-    obtain ⟨g', m, B, next, -, -, -, y, y', h1, h2, h3⟩ := anyone_escapes a.emitted (a.names ok) a.life st a.few small on host Sv Py Rn nb iv le since early books froz tail (O := openingOf l e.1 e.2) (key := nar e.1) rec
+    obtain ⟨g', m, B, next, -, -, ⟨_, _, _, _, paid, _⟩, _⟩ := anyone_escapes a.emitted (a.names ok) a.life st a.few small on host Sv Py Rn nb iv le since early books froz tail (O := openingOf l e.1 e.2) (key := nar e.1) rec
       (treeSibs_length ..) (by refine Eq.trans u.root (Eq.trans opens.symm ?_); rw [i]; rfl) ⟨k0, k3⟩ (fun z => by rw [z] at worth; have : (0 : UInt64).toNat = 0 := rfl; omega) most (by rw [worth]; exact left_fits nb reached u he (out_none fresh))
       (fun p => fresh p.1) at_R other ⟨(to_ _ hV).1, fun e' => (to_ _ hV).2 _ _ (e' ▸ at_R), nz, purse.some_⟩ (fun _ => to_) purse.apart a.system
       (fun no => ⟨room.resolve_left no, purse.plain, purse.empty, purse.has⟩) (fun x _ => (a.accounts x).1) (fun x _ => (a.accounts x).2) heard En hm pays
-    exact ⟨_, next, y, y', h1, h2, by rw [← worth]; exact h3⟩
+    obtain ⟨z, y, y', hz, h1, h2, eq⟩ := paid
+    refine ⟨_, next, z, n, hz, worth, ⟨z, y, y', hz, h1, h2, eq⟩, y, y', h1, h2, ?_⟩
+    rw [← worth]
+    exact Nat.le_of_eq eq
 
 end
 
