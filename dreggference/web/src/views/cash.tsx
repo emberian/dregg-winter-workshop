@@ -4,7 +4,7 @@ import { For, type JSX, Match, Show, Switch, createEffect, createMemo, createSig
 import type { Chain } from "../chain";
 import { TOKEN, ago, base58, decimal, dial, money, plainly, size, sol, some, token, units } from "../format";
 import type { Session } from "../session";
-import type { Cleared, NodeState } from "../../wallet-ext/src/node";
+import type { Cleared, ClearedFlow, NodeState } from "../../wallet-ext/src/node";
 import { InvoiceDrawer } from "./named_invoice";
 import { Unsaved } from "./keys";
 import { To, addressed } from "./names";
@@ -164,13 +164,22 @@ function Outside(p: { chain: Chain; session: Session }) {
     <p class="fine">Everybody has {some(of().records.length, "payment")}, with the amount and the owner sealed, and {some(of().spent.length, "mark")} of spent notes. A mark does not say which payment it is of, so nobody can tell from it that one of yours is spent. What the faucet pays in is different: that it paid, and how much, is public.</p></>;
 }
 
+/** What a clearing took, in words: the pool's fee of what crossed with it, the proposer's, and what the venue's reserve gained or gave. */
+function fees(f: ClearedFlow): string {
+  const abs = (n: bigint) => n < 0n ? -n : n;
+  const said = (n: bigint, of: (n: bigint) => string) => n === 0n ? [] : [`the venue's reserve ${n > 0n ? "gained" : "gave"} ${of(abs(n))}`];
+  const taken = [...(f.poolFee !== "0" ? [`${sol(f.poolFee)} to the pool`] : []), ...(f.settlerFee !== "0" ? [`${sol(f.settlerFee)} to the proposer`] : [])];
+  return [...(taken.length ? taken : ["none: the offers trade with each other for nothing"]), ...said(BigInt(f.reserveGain[0]), sol), ...said(BigInt(f.reserveGain[1]), token)].join("; ");
+}
+
 /** The last batch of private swaps, in what everybody can see of it. */
 function LastClearing(p: { of: Cleared }) {
   const c = () => p.of, price = () => Number(c().rate[1]) / 1e6 / (Number(c().rate[0]) / 1e9), back = () => Number(c().rate[3]) / 1e6 / (Number(c().rate[2]) / 1e9);
   const facts = (): Fact[] => [
     ["Offers filled", String(c().filled)],
     ["Price for all", price().toFixed(3) === back().toFixed(3) ? `${price().toFixed(3)} ${TOKEN} for one SOL` : `${price().toFixed(3)} ${TOKEN} to who gave SOL, ${back().toFixed(3)} from who bought it`],
-    ["Traded with the pool", c().sell ? `${token(BigInt(c().amount))} for ${sol(BigInt(c().paid))}` : `${sol(BigInt(c().amount))} for ${token(BigInt(c().paid))}`],
+    ["Traded with the pool", c().amount === "0" ? "nothing: the offers had all of each other" : c().sell ? `${token(BigInt(c().amount))} for ${sol(BigInt(c().paid))}` : `${sol(BigInt(c().amount))} for ${token(BigInt(c().paid))}`],
+    ...(c().flow ? [["Fees", fees(c().flow!)] as Fact] : []),
     ["Not filled", c().passed.length ? `${c().passed.length}: the proof shows that the price was not past their limits` : "none"],
     ...(c().leftOut.length ? [["Left out", `${some(c().leftOut.length, "offer")} waited, and the batch does not say why`, "bad"] as Fact] : []),
   ];
