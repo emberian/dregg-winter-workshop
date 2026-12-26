@@ -68,6 +68,15 @@ function State(p: { chain: Chain; of: Thing }) {
           rows={m.of.legs.map((leg, i) => [<a href={objectHref(t) + "/leg/" + i}>{leg}</a>, ...(out ? [out.pays[i] === undefined ? "–" : sol(out.pays[i]!)] : []), ...(m.hall?.last ? [m.hall.last.prices[i] === undefined ? "–" : sol(m.hall.last.prices[i]!)] : [])])} />
         <Show when={m.hall?.last}>{l => <p class="fine">Its claims last traded in batch <Batch seq={l().seq} />, {some(l().orders, "order")}.</p>}</Show></>;
     }
+    case "dark-ladder": return <Facts of={[["Asset", t.of.asset], ["Units per lot", t.of.lotSize], ["Quote in vault", sol(t.of.quoteLamports)],
+      ["Open lots", t.of.baseLots], ["Cursor", count(t.of.cursor)], ["Backed", t.of.backed ? "Yes" : "No"]]} />;
+    case "scoring-dealer": return <Facts of={[["Market", <Who of={t.market} />], ["Cash", sol(t.of.cash)], ["Subsidy", sol(t.of.subsidy)],
+      ["Liquidity parameter", t.of.b], ["Trades", t.of.trades], ["Fees collected", sol(t.of.feesCollected)]]} />;
+    case "polytope-margin": return <Facts of={[["Owner", <Who of={t.of.owner} />], ["Position", t.of.positionHex ? <Key of={t.of.positionHex} /> : "Unavailable"],
+      ["Cover certificate", <Key of={t.of.certDigest} />], ["Bands proof", t.of.bands4Proven ? "Present" : "Absent"]]} />;
+    case "evm": return <Facts of={[["Chain ID", t.of.chain], ["Token contract", <Key of={t.of.token} />], ["Reserve", <Key of={t.of.reserve} />],
+      ["Asset", t.of.asset], ["Token units per asset unit", t.of.unit], ["Verifier", <Key of={t.of.vk} />],
+      ["Local vault", t.of.hasLocalVault ? "Yes" : "No"], ["Terms", t.of.verifiedWeth9 ? "WETH9" : "Custom token"]]} />;
     case "kernel": return <Facts of={[["Owner", <Who of={t.of.owner} />], ["Sponsor", <Who of={t.of.sponsor} />],
       ["Bounty left", sol(t.of.bounty)], ["Reward per unit", sol(t.of.reward)], ["Principal", sol(t.of.principal)],
       ["Current weight", t.of.weight ?? "Unavailable"], ["Step limit", t.of.maxSteps], ["Node limit", t.of.maxNodes]]} />;
@@ -90,6 +99,11 @@ function State(p: { chain: Chain; of: Thing }) {
     }
     case "directory": return <Facts of={[...(t.names ? [["Names taken", count(t.names.names)], ["Sealed payment links", count(BigInt(t.names.letters))]] as Fact[] : []),
       ...(t.studio ? [["Pieces minted", t.studio.room === undefined ? count(t.studio.pieces) : `${count(t.studio.pieces)} of ${count(t.studio.room)}`]] as Fact[] : [])]} />;
+    case "treasury": return <Facts of={[
+      ["Owner and signer", <Who of={t.of.owner} />], ["Signatures required", "1 of 1 (Ed25519)"],
+      ["Minimum policy", <Copy text={t.of.floor} what="floor digest" />], ["Admitted circuit", <Copy text={t.of.circuit} what="circuit digest" />],
+      ["Vault descriptor", <Copy text={t.of.descriptor} what="vault descriptor" />],
+    ]} />;
     case "child": return <Facts of={[["Batches", count(BigInt(t.of.batches))], ["Accounts", count(t.of.accounts)], ["Holds", sol(t.of.lamports)], ["Incoming accounts", count(t.of.waiting)], ["Parent account", <Who of={t.holder} />]]} />;
   }
 }
@@ -150,6 +164,7 @@ function price(t: Thing) {
     return reserves ? token(reserves.tokens * 1_000_000_000n / reserves.lamports) + " / SOL" : "No active pool";
   }
   if (t.kind === "clmm") return sol(priceOf(t.of.sqrtPrice)) + " / " + TOKEN;
+  if (t.kind === "dark-ladder" && t.of.backed && t.of.totalLots) return sol(t.of.boundaryPrice) + " / lot at boundary";
   if (t.kind === "claims") return sol(t.of.of.q) + " / set";
   if (t.kind === "book") {
     const asks = t.of.slots.filter(s => s.ask && s.maker && BigInt(s.qty)).map(s => BigInt(s.price));

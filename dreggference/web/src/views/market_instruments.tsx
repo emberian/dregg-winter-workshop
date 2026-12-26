@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+import "./clearing.css";
 import { ErrorBoundary, For, Show, createMemo, createResource, createSignal, onCleanup } from "solid-js";
 import type { ClaimMarket, Markets, PolytopeCover } from "../../wallet-ext/src/node";
 import { hex } from "../../wallet-ext/src/wire";
@@ -52,6 +53,7 @@ function Sign(p: { desk: Desk; order: MarketOrder }) {
   const request = createMemo(() => key() && (!ladder() || owner()) ? attempt(() => signingRequest(p.order, account())) : undefined);
   const [reviewed, review] = createSignal("");
   const context = () => JSON.stringify([p.desk.chain.url(), p.desk.chain.state()?.batches, good(request())]);
+  const online = () => p.desk.chain.link().is === "up" && !p.desk.chain.status()?.vault?.frozen;
   const send = doing(async () => {
     const order = p.order, from = account(), client = new MarketClient(p.desk.chain.node());
     const id = reviewed(), approval = { account: sig().trim(), ...(tap() && { lp: lp().trim() }) };
@@ -60,7 +62,12 @@ function Sign(p: { desk: Desk; order: MarketOrder }) {
       const q = await client.dealer(order.market, order.fill);
       if (BigInt(q.netLamportsIntoDealer) !== order.net) throw new Error("The node’s price changed. Review a new quote.");
     }
-    if (!active || id !== context() || reviewed() !== id || client.node.url !== p.desk.chain.node().url ||
+    if (order.kind === "dark_ladder_sweep") {
+      const q = await client.ladder(order.delta);
+      if (!q.certValid || !q.current.backed || q.current.address !== p.desk.all.darkLadder?.address ||
+          BigInt(q.netQuoteIntoVault) !== order.net) throw new Error("The ladder changed. Request a new quote.");
+    }
+    if (!active || !online() || id !== context() || reviewed() !== id || client.node.url !== p.desk.chain.node().url ||
         approval.account !== sig().trim() || (tap() && approval.lp !== lp().trim()))
       throw new Error("The account, batch or order changed.");
     await client.submit(order, from, approval);
@@ -83,12 +90,12 @@ function Sign(p: { desk: Desk; order: MarketOrder }) {
         <Field name="Account signature (hex)" value={sig()} set={setSig} />
         <Show when={tap()}><Field name="Liquidity owner’s signature (hex)" value={lp()} set={setLp} /></Show>
       </Show>
-      <Go of={send} name="Submit signed action" disabled={reviewed() !== context() || !sig() || (tap() && !lp())} />
+      <Go of={send} name="Submit signed action" disabled={!online() || reviewed() !== context() || !sig() || (tap() && !lp())} />
     </>}</Show>
   </details>;
 }
 
-function Dealer(p: { desk: Desk; market: ClaimMarket }) {
+export function Dealer(p: { desk: Desk; market: ClaimMarket }) {
   const [leg, select] = createSignal(0), [buy, setBuy] = createSignal(false);
   const [qty, setQty] = createSignal(""), [depth, setDepth] = createSignal("");
   const m = () => p.market, d = () => m().dealer;
@@ -179,13 +186,42 @@ function Curve(p: { grid: ReturnType<typeof dealerGrid>; prices: string[]; leg: 
       <circle cx={x(at())} cy={y(point().density, Q62)} r="4" fill="var(--blue)" />
     </svg>
     <input type="range" min="0" max={last()} value={at()} aria-label="Settlement value" aria-valuetext={String(point().x)}
-      style={{ width: "100%" }} onInput={e => move(e.currentTarget.valueAsNumber)} />
-    <p class="fine">At {count(point().x)} · <span style={{ color: "var(--blue)" }}>Density {percent(point().density)}</span> ·{" "}
-      <span style={{ color: "var(--good)" }}>Payout {sol(point().payout)}</span>. Failure pays {sol(p.grid.failure[p.leg]!)}.</p>
+      class="dealer-position" onInput={e => move(e.currentTarget.valueAsNumber)} />
+    <p class="fine">At {count(point().x)} · <span class="dealer-density">Density {percent(point().density)}</span> ·{" "}
+      <span class="dealer-payout">Payout {sol(point().payout)}</span>. Failure pays {sol(p.grid.failure[p.leg]!)}.</p>
   </div>;
 }
 
-function Ladder(p: { desk: Desk }) {
+export function Sweep(p: { desk: Desk }) {
+  const [lots, setLots] = createSignal(""), [buy, setBuy] = createSignal(true);
+  const [quote, setQuote] = createSignal<{ id: string; delta: bigint; net: bigint; after: number }>();
+  const id = () => JSON.stringify([p.desk.chain.url(), p.desk.all.slot, p.desk.all.darkLadder?.address, buy(), lots()]);
+  const ask = doing(async () => {
+    setQuote(undefined);
+    const key = id(), d = p.desk.all.darkLadder, n = uint(lots(), 4096n);
+    if (!d?.backed || !n || n > BigInt(buy() ? d.totalLots - d.cursor : d.cursor))
+      throw new Error("Choose a quantity within the available depth.");
+    const delta = buy() ? n : -n;
+    const q = await new MarketClient(p.desk.chain.node()).ladder(delta);
+    const net = BigInt(q.netQuoteIntoVault);
+    if (id() !== key || !q.certValid || !q.current.backed || q.current.address !== d.address ||
+        q.cursorBefore !== d.cursor || q.cursorAfter !== d.cursor + Number(delta) || net * delta <= 0n)
+      throw new Error("No matching quote for this ladder. Refresh the depth.");
+    setQuote({ id: key, delta, net, after: q.cursorAfter });
+  });
+  return <Panel title="Sweep lots">
+    <Choice name="Sweep direction" of={[["buy", "Buy base"], ["sell", "Sell base"]]} value={buy() ? "buy" : "sell"}
+      set={v => { setBuy(v === "buy"); ask.clear(); setQuote(undefined); }} />
+    <Field name="Lots to sweep" value={lots()} set={v => { setLots(v); ask.clear(); setQuote(undefined); }} numeric />
+    <Go of={ask} name="Quote sweep" disabled={!lots() || p.desk.chain.link().is !== "up"} />
+    <Show when={quote()?.id === id() && quote()}>{q => <>
+      <Facts of={[[buy() ? "Maximum cost" : "Minimum payout", sol(buy() ? q().net : -q().net)], ["Cursor after", q().after]]} />
+      <Sign desk={p.desk} order={{ kind: "dark_ladder_sweep", delta: q().delta, net: q().net }} />
+    </>}</Show>
+  </Panel>;
+}
+
+export function Ladder(p: { desk: Desk }) {
   const [mode, setMode] = createSignal<"post" | "one" | "all">("post");
   const [price, setPrice] = createSignal(""), [lots, setLots] = createSignal("");
   const ladder = () => p.desk.all.darkLadder;
@@ -211,7 +247,7 @@ function Ladder(p: { desk: Desk }) {
         ["Cursor", d().cursor + " of " + d().totalLots], ["Base / quote", d().baseLots + " lots / " + sol(d().quoteLamports)],
         ["Lot size", d().lotSize + " units of asset " + d().asset], ["Boundary", sol(d().boundaryPrice)]]} />
       <Show when={d().bins.length} fallback={<p class="empty">No resting lots. Deposit the first bin below.</p>}>
-        <div class="scroll" style={{ "max-height": "22rem" }}><table class="orders">
+        <div class="scroll ladder-depth"><table class="orders">
           <thead><tr><th>Per lot</th><th class="n">Filled</th><th class="n">Open</th><th>Depth</th></tr></thead>
           <tbody><Rows each={d().bins} by={b => b.price}>{b => <tr>
             <td><button type="button" aria-pressed={price() === b.price} onClick={() => setPrice(b.price)}>{sol(b.price)}</button></td>
@@ -235,7 +271,7 @@ function Ladder(p: { desk: Desk }) {
   </Panel>;
 }
 
-function Cover(p: { desk: Desk; cover: PolytopeCover }) {
+export function Cover(p: { desk: Desk; cover: PolytopeCover; expanded?: boolean }) {
   const v = () => p.cover;
   const [plan, setPlan] = createSignal<{ key: string; data: SettlementQuote }>();
   const key = () => JSON.stringify([p.desk.chain.url(), v().escrow, p.desk.all.slot]);
@@ -246,7 +282,7 @@ function Cover(p: { desk: Desk; cover: PolytopeCover }) {
     if (id !== key() || data.escrow !== v().escrow) throw new Error("The escrow or batch changed.");
     setPlan({ key: id, data });
   });
-  return <details>
+  return <details open={p.expanded}>
     <summary>{v().settled ? "Settled" : sol(v().lockedLamports ?? v().posted) + " locked"} across {v().markets.length} markets</summary>
     <Facts of={[["Escrow", <a href={"#/network/account/" + base58(v().escrow)}>{short(base58(v().escrow))}</a>],
       ["Owner", <Copy text={base58(v().owner)} what="cover owner" />], ["Originally posted", sol(v().posted)],

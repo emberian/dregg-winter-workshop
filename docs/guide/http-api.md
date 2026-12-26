@@ -32,6 +32,7 @@ What a node answers. A wallet asks a light client, which answers reads itself an
 | `GET /state?leaves=<n>&spent=<n>&records=<n>` | yes | The same without so many of the first commitments, nullifiers and payments of the shielded account. The three lists only grow: a wallet that has read them asks for the rest |
 | `GET /pool/buckets?from=<epoch>&to=<epoch>` | yes | The shielded account's nullifiers, a list for each of these epochs, with the account's proof and its notes' state. `to` past the account's epoch means up to it. The request is of two epochs and says nothing of the asker's notes ([privacy](privacy.md#nullifiers-that-a-light-wallet-can-keep-up-with)) |
 | `GET /v1/oblivious/l1-snapshot` | yes | The vault on Solana for a wallet that does not ask Solana itself, the same for everybody: `vault_hex`, `settled`, the `records` of what the batches from `from` on pay, and `light_hex`, the certified header of the last settled batch, by which the vault is [checked](privacy.md#solana-asked-by-the-node) |
+| `GET /evm` | yes | [EVM accounts](#evm-accounts), state roots and admitted circuit digests |
 | `GET /markets` | yes | The concentrated pool, the order books and the hall of baskets, with the certificates of its last batches. `null` without markets |
 | `GET /agents`, `/light/agent/<64 hex>` | yes | The agents without keys, and one with the proof of its account |
 | `GET /names`, `/names/whole`, `/names/tables` | yes | The directory of handles: its root, with the account whose state has it; all of it; the tables for private look-ups. `private` in the first says which of the two a reader should use, by the directory's size alone |
@@ -110,6 +111,7 @@ One JSON object a message, by its `event`:
 | `POST /improve` | yes | Submit a contract improvement or an Agile verifier change with its certificates |
 | `POST /improve/check` | yes | What a contract would say to `{address, circuit, certificate}`, with nothing changed |
 | `POST /verifier/check` | yes | What an identity would say to `{address, verifier, certificate}`, with nothing changed |
+| `POST /evm/create`, `/evm/step` | yes | Create or advance an [EVM account](#evm-accounts) |
 | `POST /market`, `/markets/quote` | yes | [An act on the markets](trading.md), and what an order would come to now |
 | `POST /credentials/enroll` | yes | `{attrs, hold}`: the test issuer enrolls whoever asks. `hold` is a hash of the holder's blinding factor (`uniform_blind_vc::vc_hold`). Answers `{slot, era}` when the ledger has them |
 | `POST /credentials/claim`, `/credentials/vote` | yes | A credential's presentation at the faucet, once a day each, and at the poll, once. Each is an action of the ledger, answered when its batch is certified. A claim whose payment failed is sent again for the same address |
@@ -143,6 +145,7 @@ The body of `/submit` is JSON with a `kind`. The type is `MempoolAction` in `pan
 | `name`, `name_letter` | yes | `tx_hex`: a handle registered or changed, with its proof; `envelope_hex`: a sealed payment link |
 | `piece` | yes | `given_hex`: a generative piece minted, or handed on, with its proof (`collection::Given::to_bytes`) |
 | `agile_create`, `agile_move` | at `/improve`; `agile_move` also here | See [Who may replace a verifier](replaceable-verifiers.md) |
+| `kernel_bounty_create`, `kernel_bounty_fund`, `kernel_bounty_pay`, `kernel_bounty_refund`, `kernel_bounty_improve` | no | [Kernel bounties](#kernel-bounties) |
 | `bounty_create`, `bounty_pay` | no | |
 | `treasury_create`, `treasury_pay`, `treasury_upgrade` | no | A treasury under a floor. No command sends these: they are for a client that you write |
 | `submit_blind_order` | yes | `lane_hex`, `order_wire_hex`: a sealed order, made with what `/slot-keys` says. It holds a `transfer_or_exit`, or an order of the hall |
@@ -161,6 +164,26 @@ From a shell:
 ```sh
 solana-squared submit --manifest network.toml --action action.json
 ```
+
+### Clearing venues
+
+On a network with markets, `GET /markets` reports aggregate DarkLadder bins and clears, scoring dealers under their claim markets, and polytope margin covers by escrow address. Use `POST /market` with `act` set to `dark_ladder_post`, `dark_ladder_tap_out` or `dark_ladder_sweep`. A positive sweep buys base lots. A negative sweep sells them. A tap-out needs both the liquidity provider and account signatures.
+
+The RootBook is an indicative queue. The node receives the owner, lots, cash and good amounts and salts in the clear. Use fresh example salts. No funds move. Quote the lots at `POST /markets/quote` with `venue` set to `root_book`, then use `root_book_order` or `root_book_clear` at `POST /market`. Under the model's clearing check, each good balances and the allocation maximizes surplus among feasible allocations (`root_clearing_conserves_and_maximizes` in `panzk/lean/PanZk/Zkvm/BlindCombinatorialClearing.lean`).
+
+### Kernel bounties
+
+A kernel contract in `GET /state` has a circuit (SLBC), execution order (SLRN), and reward per unit of weight saved. In the model a run of moves preserves the public statement and number of given words (`same_statement` in `panzk/lean/PanZk/ZkLean/SkewRatchetBounty.lean`). The owner controls principal and the sponsor may reclaim bounty beyond the remaining weight times the reward.
+
+Use a direct node for all five actions. The public front refuses them. A direct improvement discloses the certificate and finder to the node. For a sealed offer use `hunt-bounties`. A submission receipt names a batch. Check inclusion and settlement separately.
+
+### EVM accounts
+
+The front accepts creation and steps on their dedicated paths. Omit the action tag. Creation takes canonical terms, a number, an optional initial supply or state root, and an optional pinned circuit. A step takes the account and salt as roots, fee, signed movement, resulting state root and proof. Include any signed payer and shielded spend in that same request.
+
+The account sequence counts steps. The submission receipt's sequence identifies a ledger batch. Read the resulting state root from `GET /evm`. An Ethereum account proof against that root opens the token's storage root and code hash. The node does not publish transaction gas here.
+
+For an accepted WETH9 plan with a satisfying witness and matching starting state without empty accounts, the batch gives the final state root subject to the hash assumption (`batch_state` in `dreggference/lean/Dreggference/Evm/Weth9BlockCircuit.lean`). This statement covers the token transfers. It leaves transaction signatures and fees to the caller.
 
 ### Agents
 

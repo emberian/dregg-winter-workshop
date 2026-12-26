@@ -15,28 +15,34 @@ import { Held, Incomplete, References, What } from "./things";
 
 type Shown = { seq: string; lamports: string; asset: string; tokens: string; nonce: string | null; commitment: string | null; held: { owner: string; data: string; number: string } | null };
 
+export async function verifiedAccount(chain: Chain, key: string, anchor: string) {
+  const a = await chain.node().account(key);
+  if (a === null) return { key, account: null };
+  const e = a.escape, opening = e.self ?? e.signer ?? e.one_time ?? e.owner ?? e.runs ?? e.treasury;
+  if (!opening) throw new Error("The node does not open the account.");
+  const shown = (await checker()).call<Shown>({ verifyAccount: { anchor, account: { address: key, opening, held: a.owner_hex === null ? null : { owner: a.owner_hex, data: a.data_hex, number: a.number } } } }, unhex(a.package_hex));
+  return { key, account: { shown, rule: rule(opening) } };
+}
+
 /** The page owns identity, evidence, related accounts and history. Only the action form depends on the family. */
-export function ObjectPage(p: { chain: Chain; session: Session; address: string; actions: (t: Thing) => JSX.Element }) {
+export function ObjectPage(p: { chain: Chain; session: Session; address: string; actions: (t: Thing, available?: () => string | undefined) => JSX.Element }) {
   const { chain } = p, key = () => { try { return address32(p.address); } catch { return undefined; } };
-  const [got, { refetch }] = createResource(() => chain.network() && key() ? { key: key()!, batches: chain.state()?.batches, anchor: chain.network()!.anchor } : undefined, async ({ key, anchor }) => {
-    const a = await chain.node().account(key);
-    if (a === null) return { key, account: null };
-    const e = a.escape, opening = e.self ?? e.signer ?? e.one_time ?? e.owner ?? e.runs ?? e.treasury;
-    if (!opening) throw new Error("The node does not open the account.");
-    const shown = (await checker()).call<Shown>({ verifyAccount: { anchor, account: { address: key, opening, held: a.owner_hex === null ? null : { owner: a.owner_hex, data: a.data_hex, number: a.number } } } }, unhex(a.package_hex));
-    return { key, account: { shown, rule: rule(opening) } };
+  const [got, { refetch }] = createResource(() => chain.network() && key() ? { key: key()!, batches: chain.state()?.batches, anchor: chain.network()!.anchor } : undefined, async ({ key, anchor, batches }) => {
+    return { ...await verifiedAccount(chain, key, anchor), anchor, batches };
   });
-  const [side, { refetch: retrySide }] = createResource(() => chain.network() && key() ? { at: p.address, vault: chain.network()!.vault } : undefined, ({ at }) => p.session.crossing(at));
+  const [crossing, { refetch: retrySide }] = createResource(() => chain.network() && key() ? { at: p.address, vault: chain.network()!.vault } : undefined, async ({ at, vault }) => ({ at, vault, value: await p.session.crossing(at) }));
+  const side = () => !crossing.error && crossing.latest?.at === p.address && crossing.latest.vault === chain.network()?.vault ? crossing.latest.value : undefined;
   const at = live<AccountAt>(chain, () => key() && "/account/" + key()), pool = () => chain.state()?.of?.asset ?? null;
   const history = () => (at.value()?.history ?? []).map(h => ({ ...h, ...seenBy(revive(h.step), key()!) }));
   const things = directory(chain);
   const item = () => key() ? things.at(key()!) : undefined;
-  const latest = () => got.error || got.latest?.key !== key() ? undefined : got.latest, a = () => latest()?.account ?? undefined;
+  const latest = () => got.error || got.latest?.anchor !== chain.network()?.anchor || got.latest?.key !== key() ? undefined : got.latest, a = () => latest()?.account ?? undefined;
   /** Who can move it, by what its last update shows. */
   const kind = (): string => {
     const r = a()?.rule, legs = (at.value()?.history ?? []).flatMap(h => h.step.items).filter(i => i.is === "leg").filter(i => i.account === key());
     if (a()?.shown.held) return "Its program, as on Solana";
     if (!r) return "Whoever holds the key of this address on Solana";
+    if (item()?.kind === "treasury") return "The owner signs each payment under the admitted circuit. Replacing it requires the owner’s consent and the same minimum policy";
     if (r.floor) return "A key that can only be replaced by one that a proof shows to keep the account's minimum rule";
     return legs[0] ? legs[0].signed ? "A tree of one-time signing keys" : "A key whose signatures the network's members check" : "No signature appears in the available history";
   };
@@ -56,7 +62,17 @@ export function ObjectPage(p: { chain: Chain; session: Session; address: string;
         <What chain={chain} of={t()} />
       </>}</Show>
       {/* Replacing a snapshot of the same object must not discard an order being typed. */}
-      <Show when={item()?.address} keyed>{_address => <div class="object-actions">{p.actions(item()!)}</div>}</Show>
+      <Show when={item()?.address} keyed>{_address => {
+        const t = item()!;
+        if (t.kind !== "treasury") return <div class="object-actions">{p.actions(t)}</div>;
+        return <div class="object-actions"><Show when={a()}>{verified =>
+          <Show when={verified().rule?.key === t.of.key && verified().rule?.floor === t.of.floor.slice(0, 64)}
+            fallback={<p class="banner" role="alert">The active key has changed. <a href="#/apps/treasury/open">Open the current descriptor</a>.</p>}>
+            {p.actions(t, () => got.loading || latest()?.batches !== chain.state()?.batches ? undefined : verified().shown.lamports)}
+          </Show>
+        }</Show></div>;
+      }}</Show>
+      <Show when={!item() && a()?.rule?.floor}><a href={"#/apps/treasury/" + p.address}>Check a treasury descriptor for this account</a></Show>
       <div class="columns"><div class="stack wide">
         <Show when={item()}>{t => <References of={t()} />}</Show>
         <Held chain={chain} address={key()!} />
@@ -85,12 +101,12 @@ export function ObjectPage(p: { chain: Chain; session: Session; address: string;
           ...(a().shown.held ? [["Program", <Above chain={chain} of={base58(a().shown.held!.owner)} />], ["Data", size(a().shown.held!.data.length / 2)]] : [])] as Fact[]} />
           <p class="fine"><a href="#/network/vault">What its holder can do if the network stops</a></p></Panel>}</Show>
         <Panel title="Where it lives"><Switch fallback={<p class="empty">Asking Solana…</p>}>
-          <Match when={side.error}><p class="outcome" data-is="failed" role="alert">Solana did not answer. {said(side.error)}{" "}
+          <Match when={crossing.error}><p class="outcome" data-is="failed" role="alert">Solana did not answer. {said(crossing.error)}{" "}
             <button type="button" class="text" onClick={() => void retrySide()}>Retry</button></p></Match>
           <Match when={side()}>{s => <Facts of={[["On Solana²", a() ? sol(a()!.shown.lamports) : got.error ? "Unverified" : latest() ? "No account reported" : "Checking…", a() ? undefined : "quiet"],
             ["On Solana", <Seen chain={chain} of={p.address} is="address">{s().solana ? sol(s().solana!.lamports) + (s().solana!.bytes ? ", " + size(s().solana!.bytes) + " of data" : "") : "Nothing at this address"}</Seen>],
             ...(s().shell ? [["Crossing", `Departure ${s().shell!.number}: ${s().shell!.phase === "away" ? "it left Solana and has not come back" : "it is back on Solana"}`]] : [])] as Fact[]} />}</Match></Switch>
-          <Show when={!side.error && side()?.solana && a() && !side()?.shell}><p class="fine">The two are separate accounts that share an address. SOL moves between them only by a deposit or a withdrawal.</p></Show></Panel>
+          <Show when={!crossing.error && side()?.solana && a() && !side()?.shell}><p class="fine">The two are separate accounts that share an address. SOL moves between them only by a deposit or a withdrawal.</p></Show></Panel>
       </div></div>
       <AccountReference item={item()} privateOnly={chain.network()?.oneTime} address={key()!} />
     </Show>
@@ -108,6 +124,10 @@ const RESULTS: Partial<Record<Thing["kind"] | "account", Result>> = {
     "honest_never_voided", "Zkvm/SlotEncryption", "architecture"],
   claims: ["For a proved rule, two settled runs using compatible parts of the same history agree on each leg’s payout.",
     "payout_is_of_state", "Zkvm/PartitionMarket", "markets/nobody-says-the-number"],
+  kernel: ["A run of kernel bounty moves preserves the circuit’s public statement and the number of given words.",
+    "same_statement", "ZkLean/SkewRatchetBounty", "http-api/kernel-bounties"],
+  evm: ["For an accepted WETH9 circuit plan and satisfying witness, the transfer batch gives the stated final root for a matching state without empty accounts, subject to the hash assumption. Signatures and transaction fees are separate.",
+    "batch_state", "Evm/Weth9BlockCircuit", "http-api/evm-accounts"],
   contract: ["A sequence of accepted circuit improvements preserves the original floor.",
     "keeps_floor", "ZkLean/ParetoBountyAccount", "replaceable-verifiers/paid-improvement"],
   identity: ["Successive replacements preserve a history under the floor, unless the run exposes a bad challenge or a hash collision.",
@@ -132,8 +152,13 @@ const REQUESTS: Record<Thing["kind"], Request> = {
   hall: ["/market", "For a public order use act = basket with signer_pubkey_hex, batch, limit, lots, sell, basket, salt_hex, fee and signatures. Slot sealing uses POST /submit with kind = submit_blind_order, lane_hex and order_wire_hex.", "trading/the-acts", "basket"],
   claims: ["/market", "Use act = claims. For a bid, of contains do = bid, market, batch, limit, lots, basket, salt_hex, owner_hex, payer and fee. An account payer wraps signer_pubkey_hex and signature_hex under account.", "markets/from-a-program", "claim-bid"],
   directory: ["/submit", "For registration submit kind = name with tx_hex. For a mint or transfer use kind = piece with given_hex.", "http-api/actions", "registration"],
+  treasury: ["/submit", "Send treasury_pay with payouts, vault_proof_wire_hex and wires to a direct node. An upgrade requires consent under the current key.", "http-api/actions", "treasury_pay"],
   contract: ["/improve", "Check address, circuit and certificate at POST /improve/check first. Submit kind = bounty_improve with address_hex, salt, next_circuit_code_hex, zolean_cert_hex, to, to_new_commitment, auth_hex and the signer_pubkey_hex if applicable.", "replaceable-verifiers/paid-improvement", "improvement"],
-  kernel: ["/submit", "Use kind = kernel_bounty_improve with address_hex, salt, slbc_hex, slrn_hex, certificate_hex and finder_hex. For a local payout supply to, to_new_commitment, auth_hex and any signer_pubkey_hex.", "http-api/actions", "kernel-improvement"],
+  "dark-ladder": ["/market", "Use dark_ladder_post, dark_ladder_tap_out or dark_ladder_sweep. A tap-out needs both signatures.", "http-api/clearing-venues", "ladder"],
+  "scoring-dealer": ["/markets/quote", "Use venue = scoring_dealer with the claim market address, receive and deliver.", "http-api/clearing-venues", "dealer-quote"],
+  "polytope-margin": ["/markets", "Read polytopeCovers by escrow address. The margin quote uses venue = portfolio_margin.", "http-api/clearing-venues"],
+  evm: ["/evm/step", "Supply account, salt, fee, moved, after_root_hex and evm_proof_hex. Include payer or pool_spend for the other legs.", "http-api/evm-accounts", "evm-step"],
+  kernel: ["/submit", "On a direct node use kind = kernel_bounty_improve with address_hex, salt, slbc_hex, slrn_hex, certificate_hex and finder_hex. For a local payout supply to, to_new_commitment, auth_hex and any signer_pubkey_hex.", "http-api/kernel-bounties", "kernel-improvement"],
   identity: ["/verifier/check", "Check verifier and certificate with this account’s address. Include programs and same to check the proposed translation. This only checks the proposal.", "replaceable-verifiers/who-may-replace-a-verifier", "verifier"],
   agent: ["/submit", "For a letter use kind = agent_move with address_hex, number, what and with. Set what.move to mail with words and fee. Supply account, new_commitment, auth_hex and any signer_pubkey_hex under with.", "http-api/agents", "letter"],
   store: ["/markets", "Read the bundle hall’s stores and goods in their listed order.", "trading/the-acts"],
@@ -166,7 +191,7 @@ function AccountReference(p: { item: Thing | undefined; privateOnly: boolean | u
       <summary>What is proved</summary>
       <Show when={proof()} fallback={<BookScope />}>{r => <>
       <p>{r()[0]}</p>
-      <p><a href={`https://github.com/emberian/dregg-winter-workshop/blob/main/panzk/lean/PanZk/${r()[2]}.lean`}>
+      <p><a href={`https://github.com/emberian/dregg-winter-workshop/blob/main/${p.item?.kind === "evm" ? "dreggference/lean/Dreggference" : "panzk/lean/PanZk"}/${r()[2]}.lean`}>
         <code>{r()[1]}</code> in {r()[2]}.lean</a></p>
       <a href={"#/docs/" + r()[3]}>Assumptions and scope</a>
       </>}</Show>

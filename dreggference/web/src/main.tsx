@@ -43,6 +43,12 @@ const Optimize = part(() => import("./views/optimize").then(m => ({ default: m.O
 const Studio = part(() => import("./views/studio").then(m => ({ default: m.Studio })));
 const You = part(() => import("./views/wallet").then(m => ({ default: m.You })));
 const TradeCash = part(() => import("./views/trade_cash").then(m => ({ default: m.TradeCash })));
+const Clearing = part(() => import("./views/clearing").then(m => ({ default: m.Clearing })));
+const KernelEvm = part(() => import("./views/kernel_evm").then(m => ({ default: m.KernelEvm })));
+const NewApp = part(() => import("./views/protocol_actions").then(m => ({ default: m.NewApp })));
+const ObjectActions = part(() => import("./views/protocol_actions").then(m => ({ default: m.ObjectActions })));
+const LedgerState = part(() => import("./views/ledger_state").then(m => ({ default: m.LedgerState })));
+const OpenTreasury = part(() => import("./views/ledger_state").then(m => ({ default: m.OpenTreasury })));
 const Interchain = part(() => import("./views/interchain_atomic").then(m => ({ default: m.InterchainAtomic })));
 
 // The server can provide a direct URL for a minted piece.
@@ -140,15 +146,25 @@ function AppLinks(p: { chain: Chain }) {
   </>;
 }
 
-function Actions(p: Context & { item: Thing; at: string }) {
+function Actions(p: Context & { item: Thing; at: string; available?: (() => string | undefined) | undefined }) {
   const { chain, session, item } = p;
   switch (item.kind) {
-    case "kernel": return <p class="note">Use the node API to submit a kernel improvement. This wallet supports circuit bounties only.</p>;
-    case "agent": return <Agents chain={chain} session={session} at={item.address} embedded />;
-    case "contract": case "identity": return <Optimize chain={chain} session={session} at={item.address} embedded />;
+    case "kernel": case "evm": return <KernelEvm chain={chain} kind={item.kind} address={item.address} />;
+    case "dark-ladder": case "scoring-dealer": case "polytope-margin":
+      return <Clearing chain={chain} kind={item.kind} address={item.address} />;
+    case "treasury": return <ObjectActions chain={chain} kind={item.kind} target={{ address: item.address, descriptor: item.of.descriptor, get available() { return p.available?.(); } }} />;
+    case "agent": case "contract": case "identity": {
+      const current = () => directory(chain).at(item.address);
+      const principal = () => { const now = current(); return now?.kind === "contract" ? now.of.principal : "0"; };
+      return <>
+        <nav class="actions"><a href={"#/apps/" + item.kind + "/new"}>{item.kind === "agent" ? "Create an agent" : item.kind === "identity" ? "Create a replaceable verifier" : "Create a circuit bounty"}</a></nav>
+        <Show when={item.kind === "contract"}><ObjectActions chain={chain} kind="contract" target={{ address: item.address, available: principal() }} /></Show>
+        {item.kind === "agent" ? <Agents chain={chain} session={session} at={item.address} embedded /> : <Optimize chain={chain} session={session} at={item.address} embedded />}
+      </>;
+    }
     case "directory": return <nav class="actions"><Show when={chain.runs().names}><a href="#/apps/names">Look up or take a name</a></Show><Show when={chain.runs().studio}><a href="#/apps/studio">Browse or mint pieces</a></Show></nav>;
     case "store": return <a href={"#/markets/hall/" + base58(item.hall)}>View orders in the bundle hall</a>;
-    case "child": return <Layers chain={chain} />;
+    case "child": return <><LedgerState chain={chain} child={item.of} /><Layers chain={chain} /></>;
     default: return <TradeCash chain={chain} session={session} kind={item.kind} address={item.address} at={p.at} />;
   }
 }
@@ -252,6 +268,9 @@ function App() {
         <Match when={place() === "markets" && ["pool", "proved", "notes"].includes(kind()) && chain.link().is === "down"}>
           <h1>Pool offline</h1><p role="status">Connect to a node to see current reserves and prices. <a href="#/network/node">Check connection</a></p>
         </Match>
+        <Match when={place() === "apps" && (at() === "new" || ["agent", "identity", "contract", "treasury", "across"].includes(kind()) && address() === "new")}>
+          <NewApp chain={chain} kind={kind()} />
+        </Match>
         <Match when={!chain.state()}><Offline chain={chain} /></Match>
         <Match when={place() === ""}><Overview chain={chain} session={session} /></Match>
         <Match when={place() === "you"}><You chain={chain} session={session} at={at()} /></Match>
@@ -267,6 +286,20 @@ function App() {
         <Match when={place() === "markets" && ["pool", "proved", "notes"].includes(kind()) && dir.read() && !dir.all().some(t => t.kind === kind())}>
           <h1>No active pool on this network</h1><a href="#/markets">View markets</a>
         </Match>
+        <Match when={place() === "markets" && !address() && (["root-book", "blind-combinatorial"].includes(kind()) ||
+          ["dark-ladder", "scoring-dealer", "polytope-margin"].includes(kind()) && dir.read() && !dir.all().some(t => t.kind === kind()))}>
+          <Clearing chain={chain} kind={kind()} />
+        </Match>
+        <Match when={place() === "apps" && ["evm", "kernel"].includes(kind()) && (address() === "new" ||
+          !address() && dir.read() && !dir.all().some(t => t.kind === kind()))}>
+          <KernelEvm chain={chain} kind={kind()} />
+        </Match>
+        <Match when={place() === "apps" && (at() === "ledgers" || at() === "child" && dir.read() && !dir.all().some(t => t.kind === "child"))}>
+          <h1>Child ledgers</h1><LedgerState chain={chain} />
+        </Match>
+        <Match when={place() === "apps" && kind() === "treasury" && (address() === "open" || address() && !lookup() || !address() && dir.read() && !dir.all().some(t => t.kind === "treasury"))}>
+          <h1>Treasuries</h1><OpenTreasury chain={chain} at={address() && address() !== "open" ? address() : undefined} />
+        </Match>
         <Match when={object()}>{id =>
           <Show when={account() || lookup()?.kind === registered()} fallback={
             <><h1>Object lookup</h1><Incomplete chain={chain} />
@@ -275,7 +308,7 @@ function App() {
                 <a href={"#/network/account/" + id()}>Look up the account</a>
               </Show></>
           }>
-            <ObjectPage chain={chain} session={session} address={id()} actions={t => <Actions chain={chain} session={session} item={t} at={route().child} />} />
+            <ObjectPage chain={chain} session={session} address={id()} actions={(t, available) => <Actions available={available} chain={chain} session={session} item={t} at={route().child} />} />
           </Show>
         }</Match>
         <Match when={catalog() && (!at() || registered() && !address())}>
@@ -284,9 +317,22 @@ function App() {
               <Show when={chain.runs().markets}><a href="#/markets/new">Open a claim market</a></Show>
               <a href="#/network/chains">Followed chains</a>
               <a href="#/network/sealed">Sealed orders</a>
+              <a href="#/markets/root-book">RootBook</a>
               <a href="#/markets/interchain">Interchain</a>
             </nav></Show>
           </div>
+          <Show when={place() === "markets" && !kind() && dir.read() && !dir.silent().includes("the markets")}>
+            <ul class="app-links">
+              <For each={(["dark-ladder", "scoring-dealer", "polytope-margin"] as const).filter(k => !dir.all().some(t => t.kind === k))}>
+                {k => <li><a href={"#/markets/" + k}>{KINDS[k].many}</a><span>Inactive on this network</span></li>}
+              </For>
+            </ul>
+          </Show>
+          <Show when={place() === "apps"}><nav class="actions">
+            <a href="#/apps/new">Create an app account</a><a href="#/apps/treasury/open">Open treasury</a>
+            <a href="#/apps/ledgers">Child ledgers</a><a href="#/apps/across/new">Transfer across instances</a>
+            <a href="#/apps/kernel/new">Create kernel bounty</a><a href="#/apps/evm/new">Create EVM account</a>
+          </nav></Show>
           <Show when={place() === "apps"}><ul class="app-links"><AppLinks chain={chain} /></ul></Show>
           <Show when={place()} keyed>{family => <Things chain={chain} kind={kind()} place={family as "apps" | "markets"} />}</Show>
         </Match>
