@@ -90,7 +90,8 @@ impl std::ops::Sub for E {
 }
 impl std::ops::Mul for E {
     type Output = E;
-    #[inline(always)]
+    // Some two hundred instructions, none of them on vectors: a call is little beside them.
+    #[inline(never)]
     fn mul(self, o: E) -> E {
         // A product of residues is below 2^61.82: four fit a word, and a fifth and sixth beside one residue.
         let [a0, a1, a2, a3, a4, a5] = self.0.map(u64::from);

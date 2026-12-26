@@ -26,3 +26,5 @@ solana-transaction = "4.3"
 
 [profile.dev]
 opt-level = 3
+# Backtraces have their lines. The variables of kernels that are all inlined are long to follow and nobody reads them.
+debug = "line-tables-only"

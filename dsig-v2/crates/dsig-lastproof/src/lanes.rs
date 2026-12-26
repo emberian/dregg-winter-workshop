@@ -41,6 +41,11 @@ pub(crate) trait Eight: Copy {
     unsafe fn store(x: [Self; 6], p: *mut E);
     /// The eight residues, to `p`.
     unsafe fn put(self, p: *mut u32);
+    /// `f` as a function of its own, compiled for these vectors: what `f` calls must be `#[inline(always)]`, as must `f`. A kernel that is
+    /// called from many places is compiled once so, and not again at each of them.
+    fn apart<R>(f: impl FnOnce() -> R) -> R;
+    /// `f`, a product of elements or as much: `apart` where the eight are an array, whose loops are long code, and in its place for vectors.
+    fn product<R>(f: impl FnOnce() -> R) -> R;
 }
 
 /// Without vectors of the processor's, or with those the compiler finds.
@@ -138,6 +143,14 @@ impl Eight for Plain {
     #[inline(always)]
     unsafe fn put(self, p: *mut u32) {
         unsafe { *p.cast::<[u32; 8]>() = self.0 };
+    }
+    #[inline(never)]
+    fn apart<R>(f: impl FnOnce() -> R) -> R {
+        f()
+    }
+    #[inline(always)]
+    fn product<R>(f: impl FnOnce() -> R) -> R {
+        Self::apart(f)
     }
 }
 
@@ -300,6 +313,20 @@ pub(crate) mod avx2 {
         unsafe fn put(self, p: *mut u32) {
             unsafe { _mm256_storeu_si256(p.cast(), self.0) };
         }
+        #[inline(always)]
+        fn apart<R>(f: impl FnOnce() -> R) -> R {
+            #[inline(never)]
+            #[target_feature(enable = "avx2")]
+            unsafe fn on<R>(f: impl FnOnce() -> R) -> R {
+                f()
+            }
+            // SAFETY: this type is named only where the processor has these vectors.
+            unsafe { on(f) }
+        }
+        #[inline(always)]
+        fn product<R>(f: impl FnOnce() -> R) -> R {
+            f()
+        }
     }
 }
 
@@ -414,6 +441,20 @@ pub(crate) mod avx512 {
         unsafe fn put(self, p: *mut u32) {
             unsafe { _mm256_storeu_si256(p.cast(), _mm512_cvtepi64_epi32(self.0)) };
         }
+        #[inline(always)]
+        fn apart<R>(f: impl FnOnce() -> R) -> R {
+            #[inline(never)]
+            #[target_feature(enable = "avx512f,avx512vl,avx512bw,avx512dq,avx2")]
+            unsafe fn on<R>(f: impl FnOnce() -> R) -> R {
+                f()
+            }
+            // SAFETY: this type is named only where the processor has these vectors.
+            unsafe { on(f) }
+        }
+        #[inline(always)]
+        fn product<R>(f: impl FnOnce() -> R) -> R {
+            f()
+        }
     }
 }
 
@@ -465,38 +506,53 @@ pub(crate) struct By<V: Eight>([V::Split; 11]);
 
 #[inline(always)]
 pub(crate) fn by<V: Eight>(b: Es<V>) -> By<V> {
-    let c = V::all(mul(31, R)).split();
-    let b = split(b);
-    let mut out = [b[0]; 11];
-    for j in 1..6 {
-        out[j - 1] = V::dot([(b[j], c)]).split();
-        out[5 + j] = b[j];
-    }
-    By(out)
+    V::product(
+        #[inline(always)]
+        || {
+            let c = V::all(mul(31, R)).split();
+            let b = split(b);
+            let mut out = [b[0]; 11];
+            for j in 1..6 {
+                out[j - 1] = V::dot([(b[j], c)]).split();
+                out[5 + j] = b[j];
+            }
+            By(out)
+        },
+    )
 }
 #[inline(always)]
 pub(crate) fn times<V: Eight>(a: Es<V>, b: &By<V>) -> Es<V> {
-    let (mut out, a, b) = (a, split(a), &b.0);
-    for k in 0..6 {
-        out[k] = V::dot([(a[0], b[5 + k]), (a[1], b[4 + k]), (a[2], b[3 + k]), (a[3], b[2 + k]), (a[4], b[1 + k]), (a[5], b[k])]);
-    }
-    out
+    V::product(
+        #[inline(always)]
+        || {
+            let (mut out, a, b) = (a, split(a), &b.0);
+            for k in 0..6 {
+                out[k] = V::dot([(a[0], b[5 + k]), (a[1], b[4 + k]), (a[2], b[3 + k]), (a[3], b[2 + k]), (a[4], b[1 + k]), (a[5], b[k])]);
+            }
+            out
+        },
+    )
 }
 #[inline(always)]
 fn square<V: Eight>(a: Es<V>) -> Es<V> {
-    let c = V::all(mul(31, R)).split();
-    let two = split(add(a, a));
-    let a = split(a);
-    // Those of 3, 4 and 5 times 31.
-    let (h3, h4, h5) = (V::dot([(a[3], c)]).split(), V::dot([(a[4], c)]).split(), V::dot([(a[5], c)]).split());
-    [
-        V::dot([(a[0], a[0]), (two[1], h5), (two[2], h4), (a[3], h3)]),
-        V::dot([(two[0], a[1]), (two[2], h5), (two[3], h4)]),
-        V::dot([(two[0], a[2]), (a[1], a[1]), (two[3], h5), (a[4], h4)]),
-        V::dot([(two[0], a[3]), (two[1], a[2]), (two[4], h5)]),
-        V::dot([(two[0], a[4]), (two[1], a[3]), (a[2], a[2]), (a[5], h5)]),
-        V::dot([(two[0], a[5]), (two[1], a[4]), (two[2], a[3])]),
-    ]
+    V::product(
+        #[inline(always)]
+        || {
+            let c = V::all(mul(31, R)).split();
+            let two = split(add(a, a));
+            let a = split(a);
+            // Those of 3, 4 and 5 times 31.
+            let (h3, h4, h5) = (V::dot([(a[3], c)]).split(), V::dot([(a[4], c)]).split(), V::dot([(a[5], c)]).split());
+            [
+                V::dot([(a[0], a[0]), (two[1], h5), (two[2], h4), (a[3], h3)]),
+                V::dot([(two[0], a[1]), (two[2], h5), (two[3], h4)]),
+                V::dot([(two[0], a[2]), (a[1], a[1]), (two[3], h5), (a[4], h4)]),
+                V::dot([(two[0], a[3]), (two[1], a[2]), (two[4], h5)]),
+                V::dot([(two[0], a[4]), (two[1], a[3]), (a[2], a[2]), (a[5], h5)]),
+                V::dot([(two[0], a[5]), (two[1], a[4]), (two[2], a[3])]),
+            ]
+        },
+    )
 }
 
 /// `f` with the vectors the processor has.
@@ -509,6 +565,22 @@ macro_rules! best {
         $f::<Plain $(, $g)*>($($x),*)
     }};
 }
+
+/// `f` with the widest vectors the processor has.
+macro_rules! widest {
+    ($f:ident :: <_> ($($x:expr),*)) => {{
+        #[cfg(target_arch = "x86_64")]
+        if $crate::field::has_512() {
+            return $crate::field::wide(#[inline(always)] || $f::<$crate::lanes::avx512::Avx512>($($x),*));
+        }
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx2") {
+            return $crate::field::wide(#[inline(always)] || $f::<$crate::lanes::avx2::Avx2>($($x),*));
+        }
+        $f::<$crate::lanes::Plain>($($x),*)
+    }};
+}
+pub(crate) use widest;
 
 /// `out[i] = f(i-th eight of each of `x`)`, a short last eight made up with zeros. `x[j]` has `each[j]` elements for one of `out`.
 #[inline(always)]
@@ -829,27 +901,32 @@ impl<V: Eight> Lines<V> {
     /// `u` and `v` are factors, `e` is not.
     #[inline(always)]
     fn add(&mut self, u: Es<V>, v: Es<V>, e: Es<V>) {
-        let d = by(sub(v, u));
-        let y = plus(u, V::all(mul(P - 2, R)));
-        let y2 = square(y);
-        let y4 = square(y2);
-        let twice = add(y2, y2);
-        // `5 y^4 - 15 y^2 + 4 = 5 (y^4 - 3 y^2) + 4`
-        let a = sub(y4, add(twice, y2));
-        let a4 = add(a, a);
-        let a = plus(add(add(a4, a4), a), V::all(mul(4, R)));
-        let y = by(y);
-        let e1 = times(e, &d);
-        let e2 = times(e1, &d);
-        let e3 = times(e2, &d);
-        let e4 = times(e3, &d);
-        let e5 = times(e4, &d);
-        let s = &mut self.0;
-        s[0] = add(s[0], times(e1, &by(a)));
-        s[1] = add(s[1], times(times(e2, &y), &by(plus(twice, V::all(mul(P - 3, R))))));
-        s[2] = add(s[2], times(e3, &by(plus(twice, V::all(mul(P - 1, R))))));
-        s[3] = add(s[3], times(e4, &y));
-        s[4] = add(s[4], e5);
+        V::apart(
+            #[inline(always)]
+            || {
+                let d = by(sub(v, u));
+                let y = plus(u, V::all(mul(P - 2, R)));
+                let y2 = square(y);
+                let y4 = square(y2);
+                let twice = add(y2, y2);
+                // `5 y^4 - 15 y^2 + 4 = 5 (y^4 - 3 y^2) + 4`
+                let a = sub(y4, add(twice, y2));
+                let a4 = add(a, a);
+                let a = plus(add(add(a4, a4), a), V::all(mul(4, R)));
+                let y = by(y);
+                let e1 = times(e, &d);
+                let e2 = times(e1, &d);
+                let e3 = times(e2, &d);
+                let e4 = times(e3, &d);
+                let e5 = times(e4, &d);
+                let s = &mut self.0;
+                s[0] = add(s[0], times(e1, &by(a)));
+                s[1] = add(s[1], times(times(e2, &y), &by(plus(twice, V::all(mul(P - 3, R))))));
+                s[2] = add(s[2], times(e3, &by(plus(twice, V::all(mul(P - 1, R))))));
+                s[3] = add(s[3], times(e4, &y));
+                s[4] = add(s[4], e5);
+            },
+        )
     }
     #[inline(always)]
     fn done(self) -> [E; 5] {

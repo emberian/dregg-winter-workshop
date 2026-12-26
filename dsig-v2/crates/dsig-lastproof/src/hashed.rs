@@ -17,7 +17,7 @@ mod second;
 use crate::circuit::ROW;
 use crate::field::{E, P, wide};
 use crate::hashing::RATE;
-use crate::lanes::{self, By, Eight, Es, Plain, factor, plain};
+use crate::lanes::{self, By, Eight, Es, factor, plain, widest};
 use crate::prover::{Wire, eq_table, fold};
 use crate::wired::{EqRounds, interpolate};
 use dsig_field::keccak::{PI_SRC, RHO};
@@ -237,21 +237,7 @@ fn fold_words(this: &mut [u32], with: &[u32], x: E) {
             }
         }
     }
-    #[cfg(target_arch = "x86_64")]
-    if crate::field::has_512() {
-        return wide(
-            #[inline(always)]
-            || go::<lanes::avx512::Avx512>(this, with, x),
-        );
-    }
-    #[cfg(target_arch = "x86_64")]
-    if is_x86_feature_detected!("avx2") {
-        return wide(
-            #[inline(always)]
-            || go::<lanes::avx2::Avx2>(this, with, x),
-        );
-    }
-    go::<Plain>(this, with, x)
+    widest!(go::<_>(this, with, x))
 }
 
 #[inline(always)]
@@ -268,70 +254,116 @@ fn st<V: Eight>(x: Es<V>, a: &mut Lane, j: usize) {
         unsafe { x[c].put(a[c].as_mut_ptr().add(8 * j)) };
     }
 }
+// Kernels on a lane, each compiled once for a kind of vectors. [`pair`] calls them at some hundred places.
 #[inline(always)]
 fn add_to<V: Eight>(acc: &mut Lane, a: &Lane) {
-    for j in 0..8 {
-        st(lanes::add(ld::<V>(acc, j), ld::<V>(a, j)), acc, j);
-    }
+    V::apart(
+        #[inline(always)]
+        || {
+            for j in 0..8 {
+                st(lanes::add(ld::<V>(acc, j), ld::<V>(a, j)), acc, j);
+            }
+        },
+    )
 }
 #[inline(always)]
 fn sub_to<V: Eight>(acc: &mut Lane, a: &Lane) {
-    for j in 0..8 {
-        st(lanes::sub(ld::<V>(acc, j), ld::<V>(a, j)), acc, j);
-    }
+    V::apart(
+        #[inline(always)]
+        || {
+            for j in 0..8 {
+                st(lanes::sub(ld::<V>(acc, j), ld::<V>(a, j)), acc, j);
+            }
+        },
+    )
 }
 /// `out = a b`.
 #[inline(always)]
 fn mul<V: Eight>(a: &Lane, b: &Lane, out: &mut Lane) {
-    for j in 0..8 {
-        st(lanes::times(ld::<V>(a, j), &lanes::by(ld::<V>(b, j))), out, j);
-    }
+    V::apart(
+        #[inline(always)]
+        || {
+            for j in 0..8 {
+                st(lanes::times(ld::<V>(a, j), &lanes::by(ld::<V>(b, j))), out, j);
+            }
+        },
+    )
 }
 /// `acc += s a`.
 #[inline(always)]
 fn more<V: Eight>(acc: &mut Lane, s: &By<V>, a: &Lane) {
-    for j in 0..8 {
-        st(lanes::add(ld::<V>(acc, j), lanes::times(ld::<V>(a, j), s)), acc, j);
-    }
+    V::apart(
+        #[inline(always)]
+        || {
+            for j in 0..8 {
+                st(lanes::add(ld::<V>(acc, j), lanes::times(ld::<V>(a, j), s)), acc, j);
+            }
+        },
+    )
 }
 /// `acc -= s a`.
 #[inline(always)]
 fn less<V: Eight>(acc: &mut Lane, s: &By<V>, a: &Lane) {
-    for j in 0..8 {
-        st(lanes::sub(ld::<V>(acc, j), lanes::times(ld::<V>(a, j), s)), acc, j);
-    }
+    V::apart(
+        #[inline(always)]
+        || {
+            for j in 0..8 {
+                st(lanes::sub(ld::<V>(acc, j), lanes::times(ld::<V>(a, j), s)), acc, j);
+            }
+        },
+    )
 }
 /// `out = 1 - 2 a`.
 #[inline(always)]
 fn sign<V: Eight>(a: &Lane, out: &mut Lane) {
-    let (zero, one) = (V::all(0), V::all(lanes::R));
-    for j in 0..8 {
-        let a = ld::<V>(a, j);
-        let mut x = lanes::sub([zero; 6], lanes::add(a, a));
-        x[0] = x[0].add(one);
-        st(x, out, j);
-    }
+    V::apart(
+        #[inline(always)]
+        || {
+            let (zero, one) = (V::all(0), V::all(lanes::R));
+            for j in 0..8 {
+                let a = ld::<V>(a, j);
+                let mut x = lanes::sub([zero; 6], lanes::add(a, a));
+                x[0] = x[0].add(one);
+                st(x, out, j);
+            }
+        },
+    )
 }
 /// A line at `i`.
 #[inline(always)]
 fn at<V: Eight>(l: &Line, i: usize, out: &mut Lane) {
-    *out = l.lo;
-    for _ in 0..i {
-        add_to::<V>(out, &l.d);
-    }
+    V::apart(
+        #[inline(always)]
+        || {
+            *out = l.lo;
+            for _ in 0..i {
+                add_to::<V>(out, &l.d);
+            }
+        },
+    )
 }
 /// `Σ_u a[u] e[u]` as it is, for `e` as it is.
 #[inline(always)]
 fn dot<V: Eight>(a: &Lane, e: &[By<V>; 8]) -> E {
-    let mut s = lanes::all::<V>(E::ZERO);
-    for j in 0..8 {
-        s = lanes::add(s, lanes::times(ld::<V>(a, j), &e[j]));
-    }
-    lanes::total(s)
+    V::apart(
+        #[inline(always)]
+        || {
+            let mut s = lanes::all::<V>(E::ZERO);
+            for j in 0..8 {
+                s = lanes::add(s, lanes::times(ld::<V>(a, j), &e[j]));
+            }
+            lanes::total(s)
+        },
+    )
 }
 #[inline(always)]
 fn scalar<V: Eight>(s: E) -> By<V> {
-    lanes::by(lanes::all::<V>(factor(s)))
+    V::apart(
+        #[inline(always)]
+        || {
+            lanes::by(lanes::all::<V>(factor(s)))
+        },
+    )
 }
 /// `out[u] = a[u - by]`, around the word.
 fn turned(a: &Lane, by: usize, out: &mut Lane) {
@@ -420,65 +452,76 @@ struct Weights<V: Eight> {
 }
 
 #[inline(always)]
-fn line<V: Eight, T: Rows>(rows: &T, half: usize, row: isize, b: usize, out: &mut Line) {
+fn line<V: Eight>(rows: &dyn Rows, half: usize, row: isize, b: usize, out: &mut Line) {
     rows.word(row, b, &mut out.lo);
     rows.word(row + half as isize, b, &mut out.d);
     sub_to::<V>(&mut out.d, &out.lo);
 }
 
+/// Chi of the rows `of` and `of + half` into `k.chi[which]`.
+#[inline(always)]
+fn make_chi<V: Eight>(rows: &dyn Rows, half: usize, of: isize, k: &mut Chis, which: usize) {
+    V::apart(
+        #[inline(always)]
+        || {
+            let mut word = NONE;
+            for (l, line) in k.state.iter_mut().enumerate() {
+                let s = PI_SRC[l];
+                rows.word(of, s, &mut word);
+                turned(&word, RHO[s] as usize, &mut line.lo);
+                rows.word(of + half as isize, s, &mut word);
+                turned(&word, RHO[s] as usize, &mut line.d);
+                sub_to::<V>(&mut line.d, &line.lo);
+                k.now[l] = line.lo;
+            }
+            let chi = &mut k.chi[which];
+            (chi.of, chi.weighted) = (of, false);
+            let (mut n, mut t, mut prod) = (NONE, NONE, NONE);
+            for i in 0..4 {
+                for l in 0..25 {
+                    let (l1, l2) = ((l + 1) % 5 + 5 * (l / 5), (l + 2) % 5 + 5 * (l / 5));
+                    // `B0 + N (1 - 2 B0)`, `N = B2 (1 - B1)`
+                    sign::<V>(&k.now[l1], &mut t);
+                    add_to::<V>(&mut t, &k.now[l1]);
+                    mul::<V>(&k.now[l2], &t, &mut n);
+                    sign::<V>(&k.now[l], &mut t);
+                    mul::<V>(&n, &t, &mut prod);
+                    add_to::<V>(&mut prod, &k.now[l]);
+                    chi.lanes[l][i] = prod;
+                }
+                for l in 0..25 {
+                    add_to::<V>(&mut k.now[l], &k.state[l].d);
+                }
+            }
+            // Of degree three: its fifth value from the four.
+            for c in chi.lanes.iter_mut() {
+                // `4 (c3 + c1) - 6 c2 - c0`
+                let [c0, c1, c2, c3, c4] = c;
+                *c4 = *c3;
+                add_to::<V>(c4, c1);
+                for _ in 0..2 {
+                    let twice = *c4;
+                    add_to::<V>(c4, &twice);
+                }
+                for _ in 0..6 {
+                    sub_to::<V>(c4, c2);
+                }
+                sub_to::<V>(c4, c0);
+            }
+        },
+    )
+}
+
 /// Chi of the rows `of` and `of + half`, in one of the two that are kept: the one that has it, or the one of the row further up.
 #[inline(always)]
-fn chi_of<'a, V: Eight, T: Rows>(rows: &T, half: usize, of: isize, k: &'a mut Chis) -> &'a mut Chi {
+fn chi_of<'a, V: Eight>(rows: &dyn Rows, half: usize, of: isize, k: &'a mut Chis) -> &'a mut Chi {
     let which = if k.chi[0].of == of {
         0
     } else if k.chi[1].of == of {
         1
     } else {
         let which = if k.chi[0].of <= k.chi[1].of { 0 } else { 1 };
-        let mut word = NONE;
-        for (l, line) in k.state.iter_mut().enumerate() {
-            let s = PI_SRC[l];
-            rows.word(of, s, &mut word);
-            turned(&word, RHO[s] as usize, &mut line.lo);
-            rows.word(of + half as isize, s, &mut word);
-            turned(&word, RHO[s] as usize, &mut line.d);
-            sub_to::<V>(&mut line.d, &line.lo);
-            k.now[l] = line.lo;
-        }
-        let chi = &mut k.chi[which];
-        (chi.of, chi.weighted) = (of, false);
-        let (mut n, mut t, mut prod) = (NONE, NONE, NONE);
-        for i in 0..4 {
-            for l in 0..25 {
-                let (l1, l2) = ((l + 1) % 5 + 5 * (l / 5), (l + 2) % 5 + 5 * (l / 5));
-                // `B0 + N (1 - 2 B0)`, `N = B2 (1 - B1)`
-                sign::<V>(&k.now[l1], &mut t);
-                add_to::<V>(&mut t, &k.now[l1]);
-                mul::<V>(&k.now[l2], &t, &mut n);
-                sign::<V>(&k.now[l], &mut t);
-                mul::<V>(&n, &t, &mut prod);
-                add_to::<V>(&mut prod, &k.now[l]);
-                chi.lanes[l][i] = prod;
-            }
-            for l in 0..25 {
-                add_to::<V>(&mut k.now[l], &k.state[l].d);
-            }
-        }
-        // Of degree three: its fifth value from the four.
-        for c in chi.lanes.iter_mut() {
-            // `4 (c3 + c1) - 6 c2 - c0`
-            let [c0, c1, c2, c3, c4] = c;
-            *c4 = *c3;
-            add_to::<V>(c4, c1);
-            for _ in 0..2 {
-                let twice = *c4;
-                add_to::<V>(c4, &twice);
-            }
-            for _ in 0..6 {
-                sub_to::<V>(c4, c2);
-            }
-            sub_to::<V>(c4, c0);
-        }
+        make_chi::<V>(rows, half, of, k, which);
         which
     };
     &mut k.chi[which]
@@ -490,22 +533,27 @@ fn weigh<V: Eight>(chi: &mut Chi, by: &Weights<V>) {
     if chi.weighted {
         return;
     }
-    chi.weighted = true;
-    for x in 0..5 {
-        for i in 0..5 {
-            let mut s = NONE;
-            for l in (x..25).step_by(5).filter(|l| *l > 0) {
-                more::<V>(&mut s, &by.w[l], &chi.lanes[l][i]);
+    V::apart(
+        #[inline(always)]
+        || {
+            chi.weighted = true;
+            for x in 0..5 {
+                for i in 0..5 {
+                    let mut s = NONE;
+                    for l in (x..25).step_by(5).filter(|l| *l > 0) {
+                        more::<V>(&mut s, &by.w[l], &chi.lanes[l][i]);
+                    }
+                    chi.columns[x][i] = s;
+                }
             }
-            chi.columns[x][i] = s;
-        }
-    }
+        },
+    )
 }
 
 /// What the pair of rows `t` and `t + half` adds to the round's polynomial, less `eq` of its rows: its values at 0 to 5. None where neither
 /// row has a kind.
 #[inline(always)]
-fn pair<V: Eight, T: Rows>(rows: &T, r: &Round, by: &Weights<V>, t: usize, kept: &mut Kept) -> Option<[E; 6]> {
+fn pair<V: Eight>(rows: &dyn Rows, r: &Round, by: &Weights<V>, t: usize, kept: &mut Kept) -> Option<[E; 6]> {
     let Kept { lines: k, chis } = kept;
     let (half, row) = (r.half, t as isize);
     let flag = |u: usize| {
@@ -520,18 +568,18 @@ fn pair<V: Eight, T: Rows>(rows: &T, r: &Round, by: &Weights<V>, t: usize, kept:
     let [first_round, first_state, absorb, first, later, state, out] = on;
     let value = |f: &[E; 2], i: usize| f[0] + f[1].scale(i as u32);
     for b in (0..26).chain([27]) {
-        line::<V, T>(rows, half, row, b, &mut k.own[b]);
+        line::<V>(rows, half, row, b, &mut k.own[b]);
     }
     if first_round || first_state || absorb || first {
-        (0..25).for_each(|b| line::<V, T>(rows, half, row - 1, b, &mut k.up1[b]));
+        (0..25).for_each(|b| line::<V>(rows, half, row - 1, b, &mut k.up1[b]));
     } else if state {
-        (5..10).for_each(|b| line::<V, T>(rows, half, row - 1, b, &mut k.up1[b]));
+        (5..10).for_each(|b| line::<V>(rows, half, row - 1, b, &mut k.up1[b]));
     }
     if state {
-        line::<V, T>(rows, half, row - 1, 25, &mut k.up1[25]);
+        line::<V>(rows, half, row - 1, 25, &mut k.up1[25]);
     }
     if first_state || absorb {
-        (0..25).for_each(|b| line::<V, T>(rows, half, row - 2, b, &mut k.up2[b]));
+        (0..25).for_each(|b| line::<V>(rows, half, row - 2, b, &mut k.up2[b]));
     }
     let mut g = [[E::ZERO; 6]; 7];
     let (mut offsets, mut parities, mut states) = ([E::ZERO; 6], [E::ZERO; 6], [E::ZERO; 6]);
@@ -595,7 +643,7 @@ fn pair<V: Eight, T: Rows>(rows: &T, r: &Round, by: &Weights<V>, t: usize, kept:
         (0..6).for_each(|i| g[0][i] = g[0][i] + offsets[i]);
     }
     if later {
-        let chi = chi_of::<V, T>(rows, half, row - 1, chis);
+        let chi = chi_of::<V>(rows, half, row - 1, chis);
         for i in 0..5 {
             acc = NONE;
             for x in 0..5 {
@@ -712,7 +760,7 @@ fn pair<V: Eight, T: Rows>(rows: &T, r: &Round, by: &Weights<V>, t: usize, kept:
         }
         let own = Line { lo, d };
         if state {
-            let chi = chi_of::<V, T>(rows, half, row - 2, chis);
+            let chi = chi_of::<V>(rows, half, row - 2, chis);
             weigh(chi, by);
             for i in 0..5 {
                 at::<V>(&own, i, &mut acc);
@@ -734,7 +782,7 @@ fn pair<V: Eight, T: Rows>(rows: &T, r: &Round, by: &Weights<V>, t: usize, kept:
             extend(&mut g[5], 5);
         }
         if out {
-            let chi = chi_of::<V, T>(rows, half, row - 1, chis);
+            let chi = chi_of::<V>(rows, half, row - 1, chis);
             weigh(chi, by);
             for i in 0..5 {
                 at::<V>(&own, i, &mut acc);
@@ -759,9 +807,9 @@ fn pair<V: Eight, T: Rows>(rows: &T, r: &Round, by: &Weights<V>, t: usize, kept:
 }
 
 /// The pairs from `from` up to `to`, each times `eq` of its rows.
-fn pairs<T: Rows>(rows: &T, r: &Round, from: usize, to: usize, k: &mut Kept) -> [E; 6] {
+fn pairs(rows: &dyn Rows, r: &Round, from: usize, to: usize, k: &mut Kept) -> [E; 6] {
     #[inline(always)]
-    fn go<V: Eight, T: Rows>(rows: &T, r: &Round, from: usize, to: usize, k: &mut Kept) -> [E; 6] {
+    fn go<V: Eight>(rows: &dyn Rows, r: &Round, from: usize, to: usize, k: &mut Kept) -> [E; 6] {
         let w = |b: usize| scalar::<V>(r.eqw[b]);
         let mut by = Weights { w: [w(0); 26], column: [w(0); 5], places: [w(0); 8] };
         for b in 0..26 {
@@ -780,31 +828,17 @@ fn pairs<T: Rows>(rows: &T, r: &Round, from: usize, to: usize, k: &mut Kept) -> 
         k.chis.chi.iter_mut().for_each(|c| c.of = isize::MIN);
         let mut sum = [E::ZERO; 6];
         for t in from..to {
-            if let Some(p) = pair::<V, T>(rows, r, &by, t, k) {
+            if let Some(p) = pair::<V>(rows, r, &by, t, k) {
                 (0..6).for_each(|i| sum[i] = sum[i] + r.eqr[t] * p[i]);
             }
         }
         sum
     }
-    #[cfg(target_arch = "x86_64")]
-    if crate::field::has_512() {
-        return wide(
-            #[inline(always)]
-            || go::<lanes::avx512::Avx512, T>(rows, r, from, to, k),
-        );
-    }
-    #[cfg(target_arch = "x86_64")]
-    if is_x86_feature_detected!("avx2") {
-        return wide(
-            #[inline(always)]
-            || go::<lanes::avx2::Avx2, T>(rows, r, from, to, k),
-        );
-    }
-    go::<Plain, T>(rows, r, from, to, k)
+    widest!(go::<_>(rows, r, from, to, k))
 }
 
 /// A round over the rows: the values at 0 to 5 of its polynomial, less `eq` of the round's variable.
-fn round<T: Rows>(rows: &T, r: &Round) -> [E; 6] {
+fn round(rows: &dyn Rows, r: &Round) -> [E; 6] {
     const SOME: usize = 1 << 5;
     (0..r.half.div_ceil(SOME))
         .into_par_iter()

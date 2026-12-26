@@ -8,8 +8,9 @@
 
 use super::{ByCell, Digits, FIN, Ints, KINDS, PAD, Round, Summed, TAKEN};
 use crate::circuit::ROW;
-use crate::field::{E, P, wide};
+use crate::field::{E, P};
 use crate::hashing::RATE;
+use crate::lanes::{Eight, widest};
 use dsig_field::keccak::{PI_SRC, RHO};
 use rayon::prelude::*;
 
@@ -21,64 +22,93 @@ const MOST: usize = 5;
 
 /// `x y`.
 #[inline(always)]
-fn mul<const A: usize, const B: usize, const C: usize>(x: &Poly<A>, y: &Poly<B>) -> Poly<C> {
+fn mul<V: Eight, const A: usize, const B: usize, const C: usize>(x: &Poly<A>, y: &Poly<B>) -> Poly<C> {
     const { assert!(C + 1 == A + B) };
-    let mut out = [[0i32; 64]; C];
-    for i in 0..A {
-        for j in 0..B {
-            for u in 0..64 {
-                out[i + j][u] += x[i][u] * y[j][u];
+    V::apart(
+        #[inline(always)]
+        || {
+            let mut out = [[0i32; 64]; C];
+            for i in 0..A {
+                for j in 0..B {
+                    for u in 0..64 {
+                        out[i + j][u] += x[i][u] * y[j][u];
+                    }
+                }
             }
-        }
-    }
-    out
+            out
+        },
+    )
 }
 
 /// `out += by x`.
 #[inline(always)]
-fn more<const A: usize, const C: usize>(out: &mut Poly<C>, x: &Poly<A>, by: i32) {
+fn more<V: Eight, const A: usize, const C: usize>(out: &mut Poly<C>, x: &Poly<A>, by: i32) {
     const { assert!(A <= C) };
-    for i in 0..A {
-        for u in 0..64 {
-            out[i][u] += by * x[i][u];
-        }
-    }
+    V::apart(
+        #[inline(always)]
+        || {
+            for i in 0..A {
+                for u in 0..64 {
+                    out[i][u] += by * x[i][u];
+                }
+            }
+        },
+    )
+}
+
+/// `x = -x`.
+#[inline(always)]
+fn negate<V: Eight, const A: usize>(x: &mut Poly<A>) {
+    V::apart(
+        #[inline(always)]
+        || x.iter_mut().flatten().for_each(|c| *c = -*c),
+    )
 }
 
 /// `x` in more coefficients.
 #[inline(always)]
-fn wider<const A: usize, const C: usize>(x: &Poly<A>) -> Poly<C> {
+fn wider<V: Eight, const A: usize, const C: usize>(x: &Poly<A>) -> Poly<C> {
     let mut out = [[0i32; 64]; C];
-    more(&mut out, x, 1);
+    more::<V, _, _>(&mut out, x, 1);
     out
 }
 
 /// `x + y - 2 x y`: on bits, their sum modulo two.
 #[inline(always)]
-fn xor<const A: usize, const B: usize, const C: usize>(x: &Poly<A>, y: &Poly<B>) -> Poly<C> {
-    let mut out: Poly<C> = mul(x, y);
-    out.iter_mut().flatten().for_each(|c| *c *= -2);
-    more(&mut out, x, 1);
-    more(&mut out, y, 1);
-    out
+fn xor<V: Eight, const A: usize, const B: usize, const C: usize>(x: &Poly<A>, y: &Poly<B>) -> Poly<C> {
+    V::apart(
+        #[inline(always)]
+        || {
+            let mut out: Poly<C> = mul::<V, _, _, _>(x, y);
+            out.iter_mut().flatten().for_each(|c| *c *= -2);
+            more::<V, _, _>(&mut out, x, 1);
+            more::<V, _, _>(&mut out, y, 1);
+            out
+        },
+    )
 }
 
 /// `s x` for a number `s` that is a polynomial too.
 #[inline(always)]
-fn scaled<const A: usize, const C: usize>(s: [i32; 2], x: &Poly<A>) -> Poly<C> {
+fn scaled<V: Eight, const A: usize, const C: usize>(s: [i32; 2], x: &Poly<A>) -> Poly<C> {
     const { assert!(C == A + 1) };
-    let mut out = [[0i32; 64]; C];
-    for i in 0..A {
-        for u in 0..64 {
-            out[i][u] += s[0] * x[i][u];
-            out[i + 1][u] += s[1] * x[i][u];
-        }
-    }
-    out
+    V::apart(
+        #[inline(always)]
+        || {
+            let mut out = [[0i32; 64]; C];
+            for i in 0..A {
+                for u in 0..64 {
+                    out[i][u] += s[0] * x[i][u];
+                    out[i + 1][u] += s[1] * x[i][u];
+                }
+            }
+            out
+        },
+    )
 }
 
 /// `out[u] = a[u - by]`, around the word.
-#[inline(always)]
+#[inline(never)]
 fn turned<const A: usize>(a: &Poly<A>, by: usize) -> Poly<A> {
     let mut out = [[0i32; 64]; A];
     for (o, a) in out.iter_mut().zip(a) {
@@ -90,17 +120,17 @@ fn turned<const A: usize>(a: &Poly<A>, by: usize) -> Poly<A> {
 
 /// Chi of the state after theta whose 25 words are `words`, lane by lane: of degree three.
 #[inline(always)]
-fn chi(words: &[Poly<2>], state: &mut [Poly<2>; 25], out: &mut [Poly<4>; 25]) {
+fn chi<V: Eight>(words: &[Poly<2>], state: &mut [Poly<2>; 25], out: &mut [Poly<4>; 25]) {
     for (l, lane) in state.iter_mut().enumerate() {
         *lane = turned(&words[PI_SRC[l]], RHO[PI_SRC[l]] as usize);
     }
     for l in 0..25 {
         let (l1, l2) = ((l + 1) % 5 + 5 * (l / 5), (l + 2) % 5 + 5 * (l / 5));
         // `N = B2 - B1 B2`, and `B0 + N - 2 B0 N`.
-        let mut n: Poly<3> = mul(&state[l1], &state[l2]);
-        n.iter_mut().flatten().for_each(|c| *c = -*c);
-        more(&mut n, &state[l2], 1);
-        out[l] = xor(&state[l], &n);
+        let mut n: Poly<3> = mul::<V, _, _, _>(&state[l1], &state[l2]);
+        negate::<V, _>(&mut n);
+        more::<V, _, _>(&mut n, &state[l2], 1);
+        out[l] = xor::<V, _, _, _>(&state[l], &n);
     }
 }
 
@@ -108,11 +138,16 @@ fn chi(words: &[Poly<2>], state: &mut [Poly<2>; 25], out: &mut [Poly<4>; 25]) {
 type Sums = [Summed; MOST];
 
 #[inline(always)]
-fn sum<const A: usize>(sums: &mut Sums, p: &Poly<A>, by: &ByCell, word: usize) {
+fn sum<V: Eight, const A: usize>(sums: &mut Sums, p: &Poly<A>, by: &ByCell, word: usize) {
     const { assert!(A <= MOST) };
-    for (s, c) in sums.iter_mut().zip(p) {
-        s.add(c, by, word);
-    }
+    V::apart(
+        #[inline(always)]
+        || {
+            for (s, c) in sums.iter_mut().zip(p) {
+                s.add(c, by, word);
+            }
+        },
+    )
 }
 
 fn element(x: i32) -> E {
@@ -155,7 +190,7 @@ struct Kept {
 /// The pairs from `from` up to `to` of the second round, as `super::pairs` has those of a round: `x` is the first round's challenge.
 fn pairs(table: &[u8], r: &Round, x: E, by: &ByCell, from: usize, to: usize, k: &mut Kept) -> [E; 6] {
     #[inline(always)]
-    fn go(table: &[u8], r: &Round, x: E, by: &ByCell, from: usize, to: usize, k: &mut Kept) -> [E; 6] {
+    fn go<V: Eight>(table: &[u8], r: &Round, x: E, by: &ByCell, from: usize, to: usize, k: &mut Kept) -> [E; 6] {
         let (q, h) = (r.half, 2 * r.half);
         let powers: [E; MOST] = std::array::from_fn(|j| (0..j).fold(E::ONE, |p, _| p * x));
         let mut total = [E::ZERO; 6];
@@ -190,10 +225,10 @@ fn pairs(table: &[u8], r: &Round, x: E, by: &ByCell, from: usize, to: usize, k: 
                     (0..25).for_each(|b| line(rows[2], b, &mut up2[b]));
                 }
                 if later || out {
-                    chi(&up1[..25], state, chi1);
+                    chi::<V>(&up1[..25], state, chi1);
                 }
                 if later_state {
-                    chi(&up2[..25], state, chi2);
+                    chi::<V>(&up2[..25], state, chi2);
                 }
                 // The equations by the number that multiplies them: the first round's columns; both rounds' offsets; a later round's
                 // columns and lane 0; the first state after theta; a state after another call; a chain's first; a later state after
@@ -205,69 +240,69 @@ fn pairs(table: &[u8], r: &Round, x: E, by: &ByCell, from: usize, to: usize, k: 
                 if first_round || later {
                     for c in 0..5 {
                         let after = turned(&own[(c + 1) % 5], 1);
-                        let mut g: Poly<3> = xor(&own[(c + 4) % 5], &after);
-                        g.iter_mut().flatten().for_each(|x| *x = -*x);
-                        more(&mut g, &own[5 + c], 1);
-                        sum(&mut sums[1], &g, by, 5 + c);
-                        let mut bit: Poly<3> = mul(&own[c], &own[c]);
-                        more(&mut bit, &own[c], -1);
-                        sum(&mut sums[8], &bit, by, c);
+                        let mut g: Poly<3> = xor::<V, _, _, _>(&own[(c + 4) % 5], &after);
+                        negate::<V, _>(&mut g);
+                        more::<V, _, _>(&mut g, &own[5 + c], 1);
+                        sum::<V, _>(&mut sums[1], &g, by, 5 + c);
+                        let mut bit: Poly<3> = mul::<V, _, _, _>(&own[c], &own[c]);
+                        more::<V, _, _>(&mut bit, &own[c], -1);
+                        sum::<V, _>(&mut sums[8], &bit, by, c);
                     }
                 }
                 for c in 0..5 {
                     // A parity and twice its carry.
                     let mut two = own[c];
-                    more(&mut two, &own[10 + c], 2);
+                    more::<V, _, _>(&mut two, &own[10 + c], 2);
                     if first_round {
                         let mut g = two;
-                        (c..25).step_by(5).for_each(|l| more(&mut g, &up1[l], -1));
-                        sum(&mut sums[0], &g, by, c);
+                        (c..25).step_by(5).for_each(|l| more::<V, _, _>(&mut g, &up1[l], -1));
+                        sum::<V, _>(&mut sums[0], &g, by, c);
                     }
                     if later {
-                        let mut g: Poly<4> = wider(&two);
+                        let mut g: Poly<4> = wider::<V, _, _>(&two);
                         for l in (c..25).step_by(5) {
-                            if l == 0 { more(&mut g, &own[25], -1) } else { more(&mut g, &chi1[l], -1) }
+                            if l == 0 { more::<V, _, _>(&mut g, &own[25], -1) } else { more::<V, _, _>(&mut g, &chi1[l], -1) }
                         }
-                        sum(&mut sums[2], &g, by, c);
+                        sum::<V, _>(&mut sums[2], &g, by, c);
                     }
                 }
                 if later || out {
                     // Lane 0 of a round's input, and of the last state: chi with the constant in it.
-                    let mut g: Poly<5> = xor(&chi1[0], &own[27]);
-                    g.iter_mut().flatten().for_each(|x| *x = -*x);
+                    let mut g: Poly<5> = xor::<V, _, _, _>(&chi1[0], &own[27]);
+                    negate::<V, _>(&mut g);
                     if later {
                         let mut g = g;
-                        more(&mut g, &own[25], 1);
-                        sum(&mut sums[2], &g, by, 25);
+                        more::<V, _, _>(&mut g, &own[25], 1);
+                        sum::<V, _>(&mut sums[2], &g, by, 25);
                     }
                     if out {
-                        more(&mut g, &own[0], 1);
-                        sum(&mut sums[7], &g, by, 0);
+                        more::<V, _, _>(&mut g, &own[0], 1);
+                        sum::<V, _>(&mut sums[7], &g, by, 0);
                         for b in 1..25 {
-                            let mut g: Poly<4> = wider(&own[b]);
-                            more(&mut g, &chi1[b], -1);
-                            sum(&mut sums[7], &g, by, b);
+                            let mut g: Poly<4> = wider::<V, _, _>(&own[b]);
+                            more::<V, _, _>(&mut g, &chi1[b], -1);
+                            sum::<V, _>(&mut sums[7], &g, by, b);
                         }
                     }
                 }
                 if first_state {
                     for b in 0..25 {
-                        let mut g: Poly<3> = xor(&up2[b], &up1[5 + b % 5]);
-                        g.iter_mut().flatten().for_each(|x| *x = -*x);
-                        more(&mut g, &own[b], 1);
-                        sum(&mut sums[3], &g, by, b);
+                        let mut g: Poly<3> = xor::<V, _, _, _>(&up2[b], &up1[5 + b % 5]);
+                        negate::<V, _>(&mut g);
+                        more::<V, _, _>(&mut g, &own[b], 1);
+                        sum::<V, _>(&mut sums[3], &g, by, b);
                     }
                 }
                 if later_state {
-                    let mut g: Poly<3> = xor(&up1[25], &up1[5]);
-                    g.iter_mut().flatten().for_each(|x| *x = -*x);
-                    more(&mut g, &own[0], 1);
-                    sum(&mut sums[6], &g, by, 0);
+                    let mut g: Poly<3> = xor::<V, _, _, _>(&up1[25], &up1[5]);
+                    negate::<V, _>(&mut g);
+                    more::<V, _, _>(&mut g, &own[0], 1);
+                    sum::<V, _>(&mut sums[6], &g, by, 0);
                     for b in 1..25 {
-                        let mut g: Poly<5> = xor(&chi2[b], &up1[5 + b % 5]);
-                        g.iter_mut().flatten().for_each(|x| *x = -*x);
-                        more(&mut g, &own[b], 1);
-                        sum(&mut sums[6], &g, by, b);
+                        let mut g: Poly<5> = xor::<V, _, _, _>(&chi2[b], &up1[5 + b % 5]);
+                        negate::<V, _>(&mut g);
+                        more::<V, _, _>(&mut g, &own[b], 1);
+                        sum::<V, _>(&mut sums[6], &g, by, b);
                     }
                 }
                 if absorb || start {
@@ -278,41 +313,41 @@ fn pairs(table: &[u8], r: &Round, x: E, by: &ByCell, from: usize, to: usize, k: 
                     for b in 0..25 {
                         if b < RATE {
                             let (taken, ends) = (flag(TAKEN + b), flag(PAD + b));
-                            let mut pad: Poly<3> = scaled(ends, &byte);
+                            let mut pad: Poly<3> = scaled::<V, _, _>(ends, &byte);
                             if b == RATE - 1 {
                                 pad[0][63] += fin[0];
                                 pad[1][63] += fin[1];
                             }
                             if absorb {
-                                let mut block: Poly<3> = scaled(taken, &up1[b]);
-                                more(&mut block, &pad, 1);
-                                let mut g: Poly<4> = xor(&up2[b], &block);
-                                g.iter_mut().flatten().for_each(|x| *x = -*x);
-                                more(&mut g, &own[b], 1);
-                                sum(&mut sums[4], &g, by, b);
+                                let mut block: Poly<3> = scaled::<V, _, _>(taken, &up1[b]);
+                                more::<V, _, _>(&mut block, &pad, 1);
+                                let mut g: Poly<4> = xor::<V, _, _, _>(&up2[b], &block);
+                                negate::<V, _>(&mut g);
+                                more::<V, _, _>(&mut g, &own[b], 1);
+                                sum::<V, _>(&mut sums[4], &g, by, b);
                             }
                             if start {
                                 // `(1 - taken) (own - pad)`
-                                let mut d: Poly<3> = wider(&own[b]);
-                                more(&mut d, &pad, -1);
-                                let mut g: Poly<4> = scaled(taken, &d);
-                                g.iter_mut().flatten().for_each(|x| *x = -*x);
-                                more(&mut g, &d, 1);
-                                sum(&mut sums[5], &g, by, b);
+                                let mut d: Poly<3> = wider::<V, _, _>(&own[b]);
+                                more::<V, _, _>(&mut d, &pad, -1);
+                                let mut g: Poly<4> = scaled::<V, _, _>(taken, &d);
+                                negate::<V, _>(&mut g);
+                                more::<V, _, _>(&mut g, &d, 1);
+                                sum::<V, _>(&mut sums[5], &g, by, b);
                             }
                         } else {
                             if absorb {
                                 let mut g = own[b];
-                                more(&mut g, &up2[b], -1);
-                                sum(&mut sums[4], &g, by, b);
+                                more::<V, _, _>(&mut g, &up2[b], -1);
+                                sum::<V, _>(&mut sums[4], &g, by, b);
                             }
                             if start {
-                                sum(&mut sums[5], &own[b], by, b);
+                                sum::<V, _>(&mut sums[5], &own[b], by, b);
                             }
                         }
-                        let mut bit: Poly<3> = mul(&own[b], &own[b]);
-                        more(&mut bit, &own[b], -1);
-                        sum(&mut sums[9], &bit, by, b);
+                        let mut bit: Poly<3> = mul::<V, _, _, _>(&own[b], &own[b]);
+                        more::<V, _, _>(&mut bit, &own[b], -1);
+                        sum::<V, _>(&mut sums[9], &bit, by, b);
                     }
                 }
                 // Each group at the challenge, by its number there.
@@ -327,10 +362,7 @@ fn pairs(table: &[u8], r: &Round, x: E, by: &ByCell, from: usize, to: usize, k: 
         }
         total
     }
-    wide(
-        #[inline(always)]
-        || go(table, r, x, by, from, to, k),
-    )
+    widest!(go::<_>(table, r, x, by, from, to, k))
 }
 
 /// The second round on a table of digits: the values at 0 to 5 of its polynomial, less `eq` of the round's variable.
