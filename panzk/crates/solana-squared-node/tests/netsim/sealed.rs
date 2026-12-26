@@ -299,3 +299,34 @@ fn an_envelope_waits_for_the_key_that_opens_it() {
     assert!(told.is_ok() || !told.as_ref().unwrap_err().contains("ticket"), "ticket {ticket}: {told:?}");
     assert!(s.audit.tickets.len() >= 3);
 }
+
+/// Two orders and an envelope are sealed together, and the keys of the envelope never come. The orders are paid all the same, and whoever sent the envelope is told.
+#[test]
+fn an_envelope_that_stays_shut_holds_up_no_orders() {
+    let c = cluster((4, 1), |_| ());
+    let mut s = Sim::new(&c, 37, 0, None);
+    let [mut buyer, mut seller] = two_traders(&mut s);
+    let gives = buyer.largest(NATIVE);
+    let (buy, _, _) = buyer.offer_of(s.sequencer().unwrap(), FlowSide::Buy, &gives, SOL, 80, 1_000);
+    let id = s.submit(buy);
+    assert_eq!(s.told(id).unwrap()["waits"], true);
+    let pay = serde_json::to_vec(&s.pay(&user(0), recipient(0xA1), SOL, 0)).unwrap();
+    let (_, sealed) = s.envelope(&pay);
+    let kept = std::rc::Rc::new(std::cell::RefCell::new(vec![]));
+    let keeps = kept.clone();
+    s.cuts.push(Box::new(move |from, _, m| {
+        let WireMsg::AnchorOpened { seq, member, flow_share_hex, .. } = m else { return false };
+        keeps.borrow_mut().push((from, WireMsg::AnchorOpened { seq: *seq, member: *member, flow_share_hex: flow_share_hex.clone(), tickets_hex: None }));
+        true
+    }));
+    let from = seller.largest(usd(s.sequencer().unwrap()));
+    let (sell, _, _) = seller.offer_of(s.sequencer().unwrap(), FlowSide::Sell, &from, 200_000_000, 50, 1_000);
+    let ids = [s.submit(sell), s.submit(sealed)];
+    s.until("three members have opened the sum", 20_000, |_| kept.borrow().len() >= 3);
+    for (from, msg) in kept.take() {
+        s.feed(SEQ, NodeIn::Net { from, msg });
+    }
+    let [sold, lost] = ids.map(|id| s.told(id));
+    assert!(sold.as_ref().is_ok_and(|v| v["money"].is_string()), "{sold:?}");
+    assert!(lost.as_ref().is_err_and(|e| e.contains("another ticket")), "{lost:?}");
+}

@@ -33,7 +33,7 @@ use panzk_zkvm::solana_squared::operator::Bond;
 use panzk_zkvm::solana_squared::flow_curve::{FlowBatchShare, flow_share_signing_message, reconstruct_excess_demand};
 use dsig_solana_wire::finality::AnchorSeal;
 use panzk_zkvm::solana_squared::samasika::Win;
-use panzk_zkvm::solana_squared::slot_encrypt::{Release, SingleUseTicketColumn};
+use panzk_zkvm::solana_squared::slot_encrypt::{Release, SingleUseTicketColumn, SingleUseTicketEnvelope};
 use pqtr_sched::{PublishedTicketKey, TicketRelease};
 use serde_json::to_value;
 
@@ -83,6 +83,13 @@ const MOST_GATHERED_MS: u64 = 30_000;
 const MOST_WAITING: usize = 4_096;
 /// What the answer to a request begins with that this node cannot say came to nothing.
 pub const MAY_HAVE_RUN: &str = "it may have run";
+/// What the owner of an order is told whose sum was sealed and is in no batch, or that is in another.
+const SHUT: &str = "this order was in a sum that was opened, and no order is in two: if its note is not spent, offer it anew";
+
+fn lost_ticket(j: u32) -> String {
+    format!("the members gave their keys of ticket {j}, and too few of them came in time to open it in a batch. Nothing in it ran, and no batch opens it: seal it to another ticket")
+}
+
 /// How long somebody waits for the members' keys of a ticket, which they send at once when they are up.
 const MOST_ASKED_MS: u64 = 60_000;
 /// Rounds that the last batch of an epoch waits for the members of whom a quorum need not wait.
@@ -520,6 +527,9 @@ pub(super) struct Sequencer {
     tried: Option<[u64; 2]>,
     thoughts: crate::agent::Thoughts,
     reservations: Vec<Reservation>,
+    /// Who was given one and is not told yet, for the log has it first; and those that the log had when this started, until the batch that is to name them is the next.
+    granted: Vec<(u64, Value)>,
+    logged: Option<(u64, Vec<Reservation>)>,
     blind: BTreeMap<u32, SealedOrder>,
     queue: VecDeque<Waits>,
     /// Actions whose proofs are being checked beside this node, by the number of the checks.
@@ -778,6 +788,8 @@ impl Sequencer {
             tried: None,
             thoughts: crate::agent::Thoughts::default(),
             reservations: vec![],
+            granted: vec![],
+            logged: replay.reserved.map(|(seq, by)| (seq, by.into_iter().map(|(payer, signature)| Reservation { payer, signature }).collect())),
             blind: BTreeMap::new(),
             queue: VecDeque::new(),
             checking: BTreeMap::new(),
@@ -1002,6 +1014,10 @@ impl Sequencer {
         if self.flight.is_some() || self.sealing.is_some() || self.turn.as_ref().is_some_and(|t| t.making.is_some()) || self.resume.contains_key(&self.head.seq) || !self.level(c) {
             return Ok(out);
         }
+        // A sequencer that starts again keeps its word. The batch that names them may be made already.
+        if let Some((_, l)) = self.logged.take_if(|r| r.0 <= self.head.seq).filter(|r| r.0 == self.head.seq && self.reservations.is_empty()) {
+            self.reservations = l;
+        }
         self.begin(c)?;
         self.full = false;
         let mut held = VecDeque::new();
@@ -1046,7 +1062,7 @@ impl Sequencer {
             };
             match r {
                 Ok(None) => drop(req_id.map(|id| self.unsure.remove(&id))),
-                Ok(Some(v)) => out.extend(tell(req_id, Ok(v))),
+                Ok(Some(v)) => self.granted.extend(req_id.map(|id| (id, v))),
                 // It is in the next batch, and this one is closed. What has no room in a batch of its own has none in any.
                 Err(e) if e.starts_with(NO_ROOM) && self.draft.as_ref().is_some_and(|d| !d.is_empty()) => {
                     self.full = true;
@@ -1157,6 +1173,19 @@ impl Sequencer {
         Ok(json!({ "seq": seq, "ticket": self.reservations.len() - 1 }))
     }
 
+    /// Tell those who were given tickets of the batch after the next, now that the log has who has which.
+    pub(super) fn reserved(&mut self, wal: &mut Wal) -> Result<Effects, String> {
+        if self.granted.is_empty() {
+            return Ok(vec![]);
+        }
+        wal.append(&self.reserves()).map_err(|e| e.to_string())?;
+        Ok(std::mem::take(&mut self.granted).into_iter().map(|(id, v)| reply(id, Ok(v))).collect())
+    }
+
+    fn reserves(&self) -> WalRecord {
+        WalRecord::TicketsReserved { seq: self.head.seq, by: self.reservations.iter().map(|r| (r.payer, r.signature)).collect() }
+    }
+
     fn sealed(&mut self, c: &mut Common, req_id: Option<u64>, action: MempoolAction) -> Result<(), String> {
         let MempoolAction::SubmitBlindOrder { lane_hex: lane, order_wire_hex: order } = &action else { return Err("not a sealed order".into()) };
         // The payer's signature is one of the claims, and a vault that L1 runs the batches of is shown none.
@@ -1229,7 +1258,7 @@ impl Sequencer {
             return Err("an order without its keeper's capability: nobody here could pay it when it clears".into());
         }
         if intent_of(&action).is_some_and(|n| self.summed.contains(&n)) {
-            return Err("this order was in a sum that was opened, and no order is in two: if its note is not spent, offer it anew".into());
+            return Err(SHUT.into());
         }
         if matches!(action, MempoolAction::SealedGgEnvelope { .. }) {
             let (t, e) = c.tickets.as_ref().zip(envelope_of(&action)).ok_or("not an envelope, or this network takes none under tickets that are used once")?;
@@ -1388,6 +1417,7 @@ impl Sequencer {
                 out.extend(self.launch(c, p, vec![])?);
             } else {
                 out.extend(self.take(c)?);
+                out.extend(self.reserved(wal)?);
                 if self.sealing.is_some() {
                     out.extend(self.seal_on(c, wal)?);
                 } else if self.due(c) {
@@ -1466,7 +1496,7 @@ impl Sequencer {
         for (req_id, action) in self.unmade(&mut out) {
             // Its keys are given, so nothing opens it again.
             if s.seal.is_some() && let Some(e) = envelope_of(&action) && s.of.envelopes.iter().any(|x| x.ticket_j == e.ticket_j) {
-                out.extend(tell(req_id, Err(format!("the members gave their keys of ticket {}, and too few of them came in time to open it in a batch. Nothing in it ran, and no batch opens it: seal it to another ticket", e.ticket_j))));
+                out.extend(tell(req_id, Err(lost_ticket(e.ticket_j))));
                 continue;
             }
             self.queue.push_back(Waits::new((req_id, action)));
@@ -1506,13 +1536,15 @@ impl Sequencer {
                 let (orders, envelopes) = (s.of.orders.len(), s.of.envelopes.len());
                 out.push(match &s.seal {
                     None => alert("inputs_not_sealed", format!("no quorum sealed the inputs of batch {seq} in {took} ms: its {orders} private orders and {envelopes} envelopes wait for the next")),
-                    Some(_) => alert("inputs_not_opened", format!("a quorum sealed the inputs of batch {seq}, and too few members opened them in {took} ms: its {orders} private orders and {envelopes} envelopes are in no batch, and their owners send them anew")),
+                    Some(_) => alert("inputs_not_opened", format!("a quorum sealed the inputs of batch {seq}, and too few members opened them in {took} ms: of its {orders} private orders and {envelopes} envelopes those that did not open are in no batch, and their owners send them anew")),
                 });
                 if s.seal.is_none() && s.won.is_none() {
                     keep(&mut self.unanswered, seq, s.since_ms);
                 }
             }
-            if opens || won {
+            if s.seal.is_some() && !won && let Some(made) = self.seal_part(c, wal)? {
+                out.extend(made);
+            } else if opens || won {
                 // The draft is made again without the envelopes.
                 out.extend(self.seal_fails(c)?);
             } else {
@@ -1681,26 +1713,70 @@ impl Sequencer {
     /// Make the batch, if all that is to be opened can be.
     fn seal_try(&mut self, c: &mut Common, wal: &mut Wal) -> Result<Effects, String> {
         let Some(s) = self.sealing.as_ref().filter(|s| s.seal.is_some()) else { return Ok(vec![]) };
-        let (mut public, mut shows) = (s.public.clone(), Shows { seal: s.seal.clone(), tickets_hex: vec![] });
-        if let Some(sum) = &s.of.sum {
-            let key = c.env.pool.as_ref().and_then(|p| p.flow_key.as_ref()).ok_or("no flow key")?;
-            // One member may have signed a share that is none. The others' open the sum without it.
-            let all: Vec<FlowBatchShare> = s.shares.values().cloned().collect();
-            let but = |i: usize| all.iter().enumerate().filter(|(j, _)| *j != i).map(|x| x.1.clone()).collect::<Vec<_>>();
-            let good = |l: &Vec<FlowBatchShare>| reconstruct_excess_demand(key, sum, self.head.seq, l).is_ok();
-            let Some(shares) = std::iter::once(all.clone()).chain((0..all.len()).map(but)).find(good) else { return Ok(vec![]) };
-            public.flow_shares_hex = shares.iter().map(|x| hex::encode(x.to_bytes())).collect();
+        let (sum, envelopes) = (self.opens_sum(c, s)?, self.opens_envelopes(c, s));
+        if s.of.sum.is_some() && sum.is_none() || !s.of.envelopes.is_empty() && envelopes.is_none() {
+            return Ok(vec![]);
         }
-        if let (false, Some(t)) = (s.of.envelopes.is_empty(), &c.tickets) {
-            for (i, e) in s.of.envelopes.iter().enumerate() {
-                let Some(columns) = self.columns.get(&e.ticket_j).filter(|k| k.len() == t.slab.roots.len()) else { return Ok(vec![]) };
-                let by = tickets::Opening { columns: columns.values().cloned().collect(), releases: s.given.values().map(|r| r[i].clone()).collect() };
-                let Ok(holds) = t.open(e, &by) else { return Ok(vec![]) };
-                public.opened_ggm_hex.push(hex::encode(holds.unwrap_or_default()));
-                shows.tickets_hex.push(hex::encode(by.to_bytes()));
+        let with = Self::opened_with(s, sum, envelopes);
+        self.seal_end(c, wal, Some(with))
+    }
+
+    /// The time is over. Orders whose sum opens are in the batch though an envelope beside them does not, and the other way round. `None`: neither does. Whoever sent what stays shut is told.
+    fn seal_part(&mut self, c: &mut Common, wal: &mut Wal) -> Result<Option<Effects>, String> {
+        let Some(s) = self.sealing.as_ref().filter(|s| s.seal.is_some()) else { return Ok(None) };
+        let (sum, envelopes) = (self.opens_sum(c, s)?, self.opens_envelopes(c, s));
+        if sum.is_none() && envelopes.is_none() {
+            return Ok(None);
+        }
+        let (orders, tickets): (Vec<_>, Vec<_>) = (s.of.orders.clone(), s.of.envelopes.iter().map(|e| e.ticket_j).collect());
+        let (no_sum, no_envelopes) = (sum.is_none(), envelopes.is_none());
+        let with = Self::opened_with(s, sum, envelopes);
+        let mut out = vec![];
+        for w in std::mem::take(&mut self.waiting) {
+            let shut = match (intent_of(&w.action), envelope_of(&w.action)) {
+                (Some(n), _) if no_sum && orders.contains(&n) => Some(SHUT.to_string()),
+                (_, Some(e)) if no_envelopes && tickets.contains(&e.ticket_j) => Some(lost_ticket(e.ticket_j)),
+                _ => None,
+            };
+            match shut {
+                Some(why) => {
+                    self.unpromise(&w);
+                    out.extend(tell(w.req_id, Err(why)));
+                }
+                None => self.waiting.push(w),
             }
         }
-        self.seal_end(c, wal, Some((public, shows)))
+        out.extend(self.seal_end(c, wal, Some(with))?);
+        Ok(Some(out))
+    }
+
+    fn opened_with(s: &Sealing, sum: Option<Vec<String>>, envelopes: Option<Vec<(String, String)>>) -> (PublicPart, Shows) {
+        let (opened_ggm_hex, tickets_hex) = envelopes.unwrap_or_default().into_iter().unzip();
+        (PublicPart { flow_shares_hex: sum.unwrap_or_default(), opened_ggm_hex, ..s.public.clone() }, Shows { seal: s.seal.clone(), tickets_hex })
+    }
+
+    /// The members' shares that open the sum of the orders, if enough are here.
+    fn opens_sum(&self, c: &Common, s: &Sealing) -> Result<Option<Vec<String>>, String> {
+        let Some(sum) = &s.of.sum else { return Ok(None) };
+        let key = c.env.pool.as_ref().and_then(|p| p.flow_key.as_ref()).ok_or("no flow key")?;
+        // One member may have signed a share that is none. The others' open the sum without it.
+        let all: Vec<FlowBatchShare> = s.shares.values().cloned().collect();
+        let but = |i: usize| all.iter().enumerate().filter(|(j, _)| *j != i).map(|x| x.1.clone()).collect::<Vec<_>>();
+        let good = |l: &Vec<FlowBatchShare>| reconstruct_excess_demand(key, sum, self.head.seq, l).is_ok();
+        let shares = std::iter::once(all.clone()).chain((0..all.len()).map(but)).find(good);
+        Ok(shares.map(|l| l.iter().map(|x| hex::encode(x.to_bytes())).collect()))
+    }
+
+    /// What each envelope holds, and what shows that, if all of them open.
+    fn opens_envelopes(&self, c: &Common, s: &Sealing) -> Option<Vec<(String, String)>> {
+        let t = c.tickets.as_ref().filter(|_| !s.of.envelopes.is_empty())?;
+        let one = |(i, e): (usize, &SingleUseTicketEnvelope)| {
+            let columns = self.columns.get(&e.ticket_j).filter(|k| k.len() == t.slab.roots.len())?;
+            let by = tickets::Opening { columns: columns.values().cloned().collect(), releases: s.given.values().map(|r| r[i].clone()).collect() };
+            let holds = t.open(e, &by).ok()?;
+            Some((hex::encode(holds.unwrap_or_default()), hex::encode(by.to_bytes())))
+        };
+        s.of.envelopes.iter().enumerate().map(one).collect()
     }
 
     /// Propose the draft, with what was opened of it.
@@ -3306,6 +3382,11 @@ impl Sequencer {
         kept.extend(c.tickets.as_ref().map(|t| self.stock.taken(t)).filter(|r| !r.is_empty()).map(|runs| WalRecord::GgmTicketsUsed { runs }));
         kept.extend((!self.opened_tickets.is_empty()).then(|| Self::opened_record(0, &self.opened_tickets)));
         kept.extend((!self.summed.is_empty()).then(|| WalRecord::FlowOrdersOpened { orders: self.summed.iter().copied().collect() }));
+        if !self.reservations.is_empty() {
+            kept.push(self.reserves());
+        } else if let Some((seq, l)) = &self.logged {
+            kept.push(WalRecord::TicketsReserved { seq: *seq, by: l.iter().map(|r| (r.payer, r.signature)).collect() });
+        }
         for a in self.taken.values() {
             kept.push(WalRecord::FlowOrderTaken { order: serde_json::to_vec(a).map_err(why)? });
         }

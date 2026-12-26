@@ -2061,7 +2061,11 @@ impl NodeCore {
             }
             RpcRequest::JudgeImprovement { address_hex, next_circuit_code_hex, zolean_cert_hex } => c.judge(&address_hex, &next_circuit_code_hex, &zolean_cert_hex),
             RpcRequest::SubmitAction { action } => match &mut self.of {
-                Role::Sequencer(s) => return s.submit(c, req_id, action),
+                Role::Sequencer(s) => {
+                    let mut out = s.submit(c, req_id, action)?;
+                    out.extend(s.reserved(&mut self.wal)?);
+                    return Ok(out);
+                }
                 _ => Err("the sequencer takes actions".into()),
             },
             RpcRequest::GetTicketKeys { seq, round, ticket } => match &mut self.of {

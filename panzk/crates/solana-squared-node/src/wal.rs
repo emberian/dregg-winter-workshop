@@ -158,6 +158,11 @@ pub enum WalRecord {
     FlowOrdersOpened {
         orders: Vec<[u8; 32]>,
     },
+    /// A sequencer's: who has which ticket of batch `seq + 1`, in the tickets' order, each by its key and its signature. Batch `seq` says so when it is made; until then the last of these does.
+    TicketsReserved {
+        seq: u64,
+        by: Vec<([u8; 32], [u8; 64])>,
+    },
     /// A sequencer's: an order of a flow curve that it proposes a batch with, as JSON, with what pays it, which no batch has.
     FlowOrderTaken {
         order: Vec<u8>,
@@ -370,6 +375,11 @@ impl WalRecord {
                 out.push(15);
                 put_bytes(&mut out, orders.as_flattened());
             }
+            WalRecord::TicketsReserved { seq, by } => {
+                out.push(17);
+                put_u64(&mut out, *seq);
+                put_bytes(&mut out, &by.iter().flat_map(|(k, s)| k.iter().chain(s)).copied().collect::<Vec<u8>>());
+            }
             WalRecord::FlowOrderTaken { order } => {
                 out.push(16);
                 put_bytes(&mut out, order);
@@ -483,6 +493,14 @@ impl WalRecord {
                 WalRecord::GgmTicketsUsed { runs: all.iter().map(|r| (word(r, 0), word(r, 4), word(r, 8))).collect() }
             }
             15 => WalRecord::FlowOrdersOpened { orders: take_hashes(&mut b)? },
+            17 => {
+                let (seq, v) = (take_u64(&mut b)?, take_vec(&mut b)?);
+                let (all, rest) = v.as_chunks::<96>();
+                if !rest.is_empty() {
+                    return None;
+                }
+                WalRecord::TicketsReserved { seq, by: all.iter().map(|x| (x[..32].try_into().expect("32 bytes"), x[32..].try_into().expect("64 bytes"))).collect() }
+            }
             16 => WalRecord::FlowOrderTaken { order: take_vec(&mut b)? },
             _ => return None,
         };
@@ -564,6 +582,8 @@ pub struct ReplayState {
     pub flow_opened: BTreeSet<[u8; 32]>,
     /// The orders of a flow curve that a sequencer proposed batches with.
     pub flow_taken: Vec<Vec<u8>>,
+    /// The tickets that a sequencer gave last, and the batch that is to say so.
+    pub reserved: Option<(u64, Vec<([u8; 32], [u8; 64])>)>,
     /// Where a sequencer's ledger is: the state that is in a file, with what is beside it, and the steps since by their batches.
     pub base: Option<(u64, Whole, Vec<u8>)>,
     pub steps: BTreeMap<u64, Step>,
@@ -664,6 +684,7 @@ impl ReplayState {
             }
             WalRecord::GgmTicketsUsed { runs } => self.ggm_used.extend(runs.iter().flat_map(|&(slab, first, last)| (first..=last).map(move |j| (slab, j)))),
             WalRecord::FlowOrdersOpened { orders } => self.flow_opened.extend(orders),
+            WalRecord::TicketsReserved { seq, by } => self.reserved = Some((*seq, by.clone())),
             WalRecord::FlowOrderTaken { order } => self.flow_taken.push(order.clone()),
         }
     }
@@ -1123,6 +1144,7 @@ mod tests {
             WalRecord::FlowShareRelease { log_seq: 65, venue_id: [0x41; 32], batch_digest: [0x42; 32], orders: vec![[0x44; 32], [0x45; 32]], share_wire: vec![0x43; 128] },
             WalRecord::FlowOrdersOpened { orders: vec![[0x46; 32]] },
             WalRecord::FlowOrderTaken { order: vec![0x47; 77] },
+            WalRecord::TicketsReserved { seq: 65, by: vec![([0x48; 32], [0x49; 64]), ([0x4a; 32], [0x4b; 64])] },
             WalRecord::GgmTicketRelease { log_seq: 65, batch_digest: [0x51; 32], tickets: vec![(0, 7), (3, u32::MAX)], tickets_wire: vec![0x52; 96] },
             WalRecord::GgmTicketsUsed { runs: vec![(0, 7, 7), (3, 9, 12)] },
         ]

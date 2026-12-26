@@ -650,6 +650,7 @@ fn wal_lines(all: &[WalRecord], each: bool) -> Vec<String> {
             format!("log {log_seq}: {}", hex::encode(batch_digest)),
         ),
         WalRecord::FlowOrdersOpened { orders } => ("flow-opened", format!("{} orders", orders.len())),
+        WalRecord::TicketsReserved { seq, by } => ("reserved", format!("{} tickets of batch {}", by.len(), seq + 1)),
         WalRecord::FlowOrderTaken { order } => ("flow-taken", format!("{} bytes", order.len())),
         WalRecord::GgmTicketsUsed { runs } => ("ggm-used", format!("{} tickets", runs.iter().map(|r| u64::from(r.2.saturating_sub(r.1)) + 1).sum::<u64>())),
     };

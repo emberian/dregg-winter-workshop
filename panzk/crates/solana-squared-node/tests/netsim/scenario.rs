@@ -131,6 +131,8 @@ pub enum Step {
     Deposit { user: u64, lamports: u64 },
     /// All of these at once, `after` milliseconds from now, for `ms`.
     Down { who: Vec<PeerId>, torn: bool, after: u64, ms: u64 },
+    /// It stops for good, and nobody starts it again, also when the storm is over.
+    Gone(PeerId),
     /// One, the next time that it is about to send what the moment `at` is named for. `silent`: it signed that and it is lost.
     /// `with`: who goes down in the same instant, before anything of that has arrived anywhere.
     Dies { who: PeerId, at: u64, silent: bool, torn: bool, ms: u64, with: Vec<PeerId> },
@@ -293,6 +295,10 @@ impl Scenario {
             }
         }
         if family == Family::Committee {
+            let r = &mut of("a prover that is gone");
+            if r.percent(20) {
+                steps.push((r.below(storm), Step::Gone(PeerId::Prover(r.below(2) as u32))));
+            }
             let r = &mut of("rivals");
             for at in often(r, 40) {
                 steps.push((at, Step::Rival(r.next() >> 32)));
@@ -712,7 +718,7 @@ fn every_kind_of_step_is_drawn() {
             let names: BTreeSet<String> = s.steps.iter().map(|t| format!("{:?}", t.1).split(['(', ' ']).next().unwrap().to_string()).collect();
             names.into_iter().for_each(|n| *kinds.entry(n).or_default() += 1);
         }
-        let want = if family == Family::Committee { 16 } else { 13 };
+        let want = if family == Family::Committee { 17 } else { 13 };
         assert!(kinds.len() == want && kinds.values().all(|n| *n >= 200), "{kinds:?}");
         let has = |of: &dyn Fn(&Scenario) -> bool| all.iter().filter(|s| of(s)).count();
         let downs = |s: &Scenario, of: &dyn Fn(usize, u64) -> bool| s.steps.iter().any(|t| matches!(&t.1, Step::Down { who, ms, .. } if of(who.len(), *ms)));

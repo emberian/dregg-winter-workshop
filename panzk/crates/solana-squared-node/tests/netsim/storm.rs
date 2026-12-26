@@ -137,8 +137,17 @@ struct Storm {
     offers: Vec<Offer>,
     /// The records of notes that everybody has read, in the life of the sequencer that they are of.
     read: (u64, usize),
-    /// The slowest that somebody was.
+    /// The most batches that a state had which they read. A sequencer that starts again shows an older one until the members are there with whom it makes the batches since again: it says nothing of an order.
+    newest: u64,
+    /// The slowest that somebody was, and what bad weather adds to every bound: transactions that L1 never has and messages that are lost are sent again after some rounds.
     slowest: u64,
+    rough: u64,
+    /// When something was last in the way of the members' opening what they sealed.
+    trouble: u64,
+    /// Who stopped for good, the provers that were up, and what each node last said of L1, in which life.
+    gone: BTreeSet<PeerId>,
+    provers: BTreeSet<PeerId>,
+    views: BTreeMap<PeerId, (u64, u64, u64)>,
     given: BTreeMap<usize, u64>,
     told: Told,
     receipts: Receipts,
@@ -258,17 +267,15 @@ impl Storm {
             Doing::Reserves => {
                 let (seq, ticket) = (got["seq"].as_u64().unwrap(), got["ticket"].as_u64().unwrap() as u32);
                 if open.is_none_or(|o| o < seq) {
-                    // The batch of the ticket is not open yet. A sequencer that goes down before that has forgotten who has which ticket of it, though it said yes.
-                    if asked.life == self.life {
-                        self.doing.push((user, Doing::Reserves, asked));
-                    } else {
-                        self.count("tickets forgotten");
-                    }
+                    // The batch of the ticket is not open yet.
+                    self.doing.push((user, Doing::Reserves, asked));
                     return;
                 }
                 let mine = hex::encode(address(&super::user(user)));
                 let holds = self.s.sequencer().unwrap().status()["tickets"].as_array().is_some_and(|l| l.get(ticket as usize).is_some_and(|x| x.as_str() == Some(&mine)));
-                if open == Some(seq) && holds {
+                // Also when the sequencer went down since it said yes.
+                assert!(open != Some(seq) || holds, "user {user} was given ticket {ticket} of batch {seq}, and it is not the user's");
+                if open == Some(seq) {
                     let a = self.ask(RpcRequest::GetTicketKeys { seq, round: 0, ticket });
                     self.doing.push((user, Doing::Keys { seq, ticket }, a));
                 }
@@ -348,6 +355,11 @@ impl Storm {
         self.read.1 += records.len();
         let q = self.s.nodes[&SEQ].as_ref().unwrap();
         self.people.iter_mut().for_each(|p| p.of.look(q, &records));
+        let batches: u64 = text(&v["batches"]).parse().unwrap();
+        if batches < self.newest {
+            return;
+        }
+        self.newest = batches;
         let spent: BTreeSet<String> = list(&v["of"]["spent"]).iter().map(text).collect();
         let window: BTreeMap<String, bool> = list(&v["window"]).iter().map(|w| (text(&w["intent"]), w["shut"].is_string())).collect();
         self.follow(&spent, &window);
@@ -398,6 +410,9 @@ impl Storm {
                 Some(name) => {
                     let o = &mut self.offers[i];
                     o.over = true;
+                    // Nobody is told so of whose order a quorum could have opened: that takes 30 seconds at the most, and the batch some more.
+                    let peace = self.s.now - self.trouble;
+                    assert!(!name.contains("shut") || peace < 40_000 + 10 * self.slowest, "an order was sealed and never opened, and nothing was in the way of it for {peace} ms");
                     if name == "private orders paid" {
                         let used = o.note.note.commitment();
                         self.people[o.who].of.notes.retain(|n| n.note.commitment() != used);
@@ -411,7 +426,7 @@ impl Storm {
         if waits.len() < 2 || !self.fair() {
             return;
         }
-        let most = 60_000 + 30 * self.slowest;
+        let most = 60_000 + 30 * self.slowest + self.rough;
         for i in waits {
             self.offers[i].waited += LOOKS;
             assert!(self.offers[i].waited <= most, "an order waits beside another for {most} ms in which nothing was in the way of a batch, and nobody told its owner why{}", self.report());
@@ -453,10 +468,19 @@ impl Storm {
         }
     }
 
-    /// Whether nothing is in the way of a batch, and of its way to L1. That somebody is slow is no excuse.
+    /// Whether a quorum, the sequencer and a prover are up and reach each other. That somebody is slow, that messages and transactions are lost, or that a prover is gone is no excuse: it takes longer.
     fn fair(&self) -> bool {
-        let provers = self.s.nodes.keys().filter(|p| matches!(p, PeerId::Prover(_))).all(|p| self.s.is_up(*p));
-        provers && self.s.could_go_on() && self.s.weather.is_fair_to_l1() && self.s.faults.drop <= 10 && self.s.faults.delay <= 200 && !self.is_over()
+        self.s.could_go_on() && !self.is_over()
+    }
+
+    /// No node goes back behind what it saw of L1.
+    fn sees(&mut self) {
+        for (p, n) in self.s.nodes.iter().filter_map(|(p, n)| Some((*p, n.as_ref()?))) {
+            let (v, born) = (n.status(), self.s.weather.born[&p]);
+            let now = (born, v["l1_slot"].as_u64().unwrap_or(0), v["l1_seq"].as_u64().unwrap_or(0));
+            let was = self.views.insert(p, now).filter(|w| w.0 == born).unwrap_or(now);
+            assert!(now.1 >= was.1 && now.2 >= was.2, "{p:?} saw L1 at slot {} with {} batches, and then at slot {} with {}", was.1, was.2, now.1, now.2);
+        }
     }
 
     /// Requests that the sequencer still has.
@@ -497,7 +521,7 @@ impl Storm {
     /// that it does not lock at once; and the settlement is sent again after four. Three times each, for a batch that waits for the one before it and for a hand-over between the two.
     fn lease(&self) -> u64 {
         let round = 1_500;
-        3 * ((20 * round).max(30_000) + (u64::from(self.s.c.manifest.max_rounds) + 4) * round) + 30 * self.slowest
+        3 * ((20 * round).max(30_000) + (u64::from(self.s.c.manifest.max_rounds) + 4) * round) + 30 * self.slowest + self.rough
     }
 
     /// How long after the calm batch `seq` is on L1 and with everybody, `had` batches after it began. Once: a job that a prover has who went down is another's after 20 rounds, 30 seconds at the least, and a
@@ -652,7 +676,7 @@ impl World for Storm {
         let mut s = Sim::with_purse(&c, of.seed, of.corrupt, Some(worth(&c, 1_000 * SOL)), purse);
         s.weather.drift = Some(of.drift.iter().copied().collect());
         Storm {
-            s, of: of.clone(), life: 0, paid: vec![], blind: vec![], trades: vec![], doing: vec![], people: (0..PEOPLE).map(|i| Person { of: Trader::new(i as u8), funded: None }).collect(), wants: vec![], offers: vec![], read: (0, 0), slowest: 0, given: BTreeMap::new(), told: Told::new(), receipts: Receipts::default(), calm: None, rivals: vec![], looked: 0, moved: 0, at: (0, 0),
+            s, of: of.clone(), life: 0, paid: vec![], blind: vec![], trades: vec![], doing: vec![], people: (0..PEOPLE).map(|i| Person { of: Trader::new(i as u8), funded: None }).collect(), wants: vec![], offers: vec![], read: (0, 0), newest: 0, slowest: 0, rough: 0, trouble: 0, gone: BTreeSet::new(), provers: BTreeSet::new(), views: BTreeMap::new(), given: BTreeMap::new(), told: Told::new(), receipts: Receipts::default(), calm: None, rivals: vec![], looked: 0, moved: 0, at: (0, 0),
         }
     }
 
@@ -714,6 +738,12 @@ impl World for Storm {
                 self.count("deposits");
             }
             Step::Down { who, torn, after, ms } => self.go_down(who, *torn, *after, *ms),
+            Step::Gone(p) => {
+                self.s.falls(*p, false, scenario::ALWAYS);
+                self.s.queue.retain(|_, e| !matches!(e, Event::Up(q) if q == p));
+                self.gone.insert(*p);
+                self.count("a prover gone for good");
+            }
             Step::Dies { who, at, silent, torn, ms, with } => {
                 let at = [Moment::Propose, Moment::Prevote, Moment::Precommit, Moment::Release, Moment::Promise, Moment::Header, Moment::Publish][*at as usize];
                 self.s.crashes.push(Crash { who: *who, at, silent: *silent, torn: *torn, down: *ms, with: with.clone() });
@@ -754,15 +784,25 @@ impl World for Storm {
         }
         self.looked = self.s.now;
         self.slowest = self.slowest.max(self.s.weather.slowest());
+        if !self.s.weather.is_fair_to_l1() || self.s.faults.drop > 10 || self.s.faults.delay > 200 {
+            self.rough = 90_000;
+        }
+        if !self.fair() || self.s.faults.drop > 10 || self.s.weather.born[&SEQ] + TICK >= self.s.now {
+            self.trouble = self.s.now;
+        }
         if self.s.now % LOOKS == 0 {
+            self.sees();
             self.looks();
         }
         self.receive();
         self.moves();
         let v = self.s.vault();
         let owed = v.inbox < v.deposits_total_count || self.s.sequencer().and_then(|q| q.head()).is_some_and(|h| h.seq > v.seq);
-        // As long as the network could go on, it does, whatever else is wrong with it. What a prover was at when it went down is another's when its lease is over, which is most of the vault's.
-        if !owed || !self.fair() {
+        // As long as the network could go on, it does, whatever else is wrong with it. What a prover was at when it went down is another's when its lease is over: that time begins when it goes down.
+        let up: BTreeSet<PeerId> = self.s.nodes.keys().copied().filter(|p| matches!(p, PeerId::Prover(_)) && self.s.is_up(*p)).collect();
+        let fell = !self.provers.is_subset(&up);
+        self.provers = up;
+        if !owed || fell || !self.fair() {
             self.moved = self.s.now;
         }
         assert!(self.s.now - self.moved <= self.lease(), "with a quorum, a prover and the sequencer up nothing came to L1 for a lease{}", self.report());
@@ -772,7 +812,7 @@ impl World for Storm {
         self.s.faults = CALM;
         self.s.crashes.clear();
         self.s.weather.clears();
-        let down: Vec<PeerId> = self.s.nodes.iter().filter(|n| n.1.is_none()).map(|n| *n.0).collect();
+        let down: Vec<PeerId> = self.s.nodes.iter().filter(|n| n.1.is_none() && !self.gone.contains(n.0)).map(|n| *n.0).collect();
         down.into_iter().for_each(|p| self.s.up(p));
         self.s.queue.retain(|_, e| !matches!(e, Event::Down(..)));
         self.watch();
