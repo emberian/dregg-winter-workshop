@@ -223,18 +223,27 @@ pub struct View {
     pub nullifiers: RoutedVerifier,
     /// Escrows of cleared keeperless flow orders awaiting owner self-settlement (`PanZk.Pool.FlowSelfSettle.Pending`).
     pub pending: BTreeMap<Hash, FlowClear>,
+    /// The venue's reserve (Lean `PanZk.Pool.FlowReserve`): lamports and tokens that the account's port holds beyond its notes, because the
+    /// crossings of its flow curve were paid above the batches' prices. A crossing that is paid a little under the batch's price takes the
+    /// difference from here ([`FlowCrossing`]). An account whose legs L1 follows keeps none.
+    pub reserve: [u64; 2],
 }
 
 impl View {
     /// The state of an account with no notes, whose first nullifier epoch is `born`.
     pub fn new(born: u64) -> Self {
-        View { notes: Frontier::default(), anchors: Vec::new(), nullifiers: RoutedVerifier::starting(LADDER, born), pending: BTreeMap::new() }
+        View { notes: Frontier::default(), anchors: Vec::new(), nullifiers: RoutedVerifier::starting(LADDER, born), pending: BTreeMap::new(), reserve: [0; 2] }
     }
 
-    /// Bare 50-byte notes-frontier digest before folding any pending keeperless flow escrows.
+    /// The 50-byte digest that the pending keeperless flow escrows are folded over: the notes' frontier, and the reserve where there is one.
+    /// A wallet takes it as it is given ([`Self::growing`] of it and the pending escrows is what the account's commitment opens to).
     pub fn flow_pending_base(&self) -> Digest {
         let (next, left) = self.notes.shape();
-        digest50(b"solana-squared.shielded-notes/v1", &[&next.to_le_bytes(), &left])
+        let tree = digest50(b"solana-squared.shielded-notes/v1", &[&next.to_le_bytes(), &left]);
+        if self.reserve == [0; 2] {
+            return tree;
+        }
+        digest50(b"solana-squared.flow-reserve/v1", &[&tree, self.reserve.map(u64::to_le_bytes).as_flattened()])
     }
 
     /// The digest of the notes' tree as it grows: how many notes, and the full nodes left of the next one.
@@ -266,8 +275,12 @@ impl View {
     pub fn to_bytes(&self) -> Vec<u8> {
         let (next, left) = self.notes.shape();
         let has_pending = !self.pending.is_empty();
-        let n_tag = (self.anchors.len() as u16) | if has_pending { 0x8000 } else { 0 };
+        let has_reserve = self.reserve != [0; 2];
+        let n_tag = (self.anchors.len() as u16) | if has_pending { 0x8000 } else { 0 } | if has_reserve { 0x4000 } else { 0 };
         let mut out = [&next.to_le_bytes()[..], &left, &n_tag.to_le_bytes(), self.anchors.as_flattened()].concat();
+        if has_reserve {
+            out.extend(self.reserve.map(u64::to_le_bytes).as_flattened());
+        }
         if has_pending {
             out.extend((self.pending.len() as u32).to_le_bytes());
             for (cm, clear) in &self.pending {
@@ -295,11 +308,22 @@ impl View {
         let (n_raw, mut b) = b.split_first_chunk::<2>()?;
         let n_raw = u16::from_le_bytes(*n_raw);
         let has_pending = (n_raw & 0x8000) != 0;
-        let n = usize::from(n_raw & 0x7FFF);
+        let has_reserve = (n_raw & 0x4000) != 0;
+        let n = usize::from(n_raw & 0x3FFF);
         if n > ANCHORS {
             return None;
         }
         let anchors = (0..n).map(|_| hash(&mut b)).collect::<Option<Vec<_>>>()?;
+        let mut reserve = [0u64; 2];
+        if has_reserve {
+            let (r, rest) = b.split_first_chunk::<16>()?;
+            b = rest;
+            reserve = [u64::from_le_bytes(r[..8].try_into().expect("8 bytes")), u64::from_le_bytes(r[8..].try_into().expect("8 bytes"))];
+            // One state has one encoding.
+            if reserve == [0; 2] {
+                return None;
+            }
+        }
         let mut pending = BTreeMap::new();
         if has_pending {
             let (p_len, rest) = b.split_first_chunk::<4>()?;
@@ -318,7 +342,7 @@ impl View {
                 }
             }
         }
-        Some(View { notes, anchors, nullifiers: RoutedVerifier::from_bytes(b)?, pending })
+        Some(View { notes, anchors, nullifiers: RoutedVerifier::from_bytes(b)?, pending, reserve })
     }
 
     /// Record a cleared keeperless escrow awaiting owner self-settlement (Lean `Pending`, preserving `Nodup`).
@@ -966,7 +990,7 @@ pub fn flow_venue(key: &ShieldedKey) -> Hash {
 }
 
 /// The order that gets the grains a batch lacks from the pool, or sells it those that are too many, at the batch's price or better. What the pool pays beyond that
-/// stays in the account's port and is nobody's, so whoever makes a batch gains nothing by its choice.
+/// stays in the account's port and is its reserve's ([`FlowCrossing`]), so whoever makes a batch gains nothing by its choice.
 pub fn flow_ask(clear: &FlowClear, into: u128, out: u128) -> Result<Option<Ask>, String> {
     let n = u64::try_from(into.abs_diff(out)).map_err(|_| "an amount")?;
     let of = |unit: u64| n.checked_mul(unit).filter(|x| *x < LIMIT).ok_or("an amount");
@@ -976,6 +1000,86 @@ pub fn flow_ask(clear: &FlowClear, into: u128, out: u128) -> Result<Option<Ask>,
         core::cmp::Ordering::Greater => Some(Ask { sell: false, amount: money, least: goods }),
         core::cmp::Ordering::Less => Some(Ask { sell: true, amount: goods, least: money }),
     })
+}
+
+/// Of [`fission::PARTS`] parts of what a crossing owes the orders, those that the venue's reserve adds at most (Lean `FlowReserve.reserveParts`).
+pub const FLOW_RESERVE_PARTS: u64 = 100;
+
+/// What a reserve that has `has` adds at most to a crossing that owes the orders `owed` (Lean `FlowReserve.cover`): a hundredth of it, rounded up, no
+/// more than it has, and not all of it, so that the venue is asked for something.
+pub fn flow_cover(owed: u64, has: u64) -> u64 {
+    let part = (u128::from(owed) * u128::from(FLOW_RESERVE_PARTS)).div_ceil(u128::from(fission::PARTS)) as u64;
+    part.min(has).min(owed.saturating_sub(1))
+}
+
+/// The grains that a batch's orders do not have of each other, as the order to the venue that has them (Lean `FlowReserve.Crossing`).
+///
+/// The orders' notes take `owed` of what the venue pays, which is the grains at the batch's price, whatever the venue paid. What it paid beyond that is
+/// the reserve's from then on ([`View::reserve`]), and what it paid less the reserve gives, up to [`flow_cover`]. So a batch whose price is within the
+/// pool's fee of the pool's own is paid as well, where a pool that takes a fee pays nobody the price it stands at; and no note is ever made of money
+/// that is not there (Lean `Crossing.settle_conserves`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FlowCrossing {
+    /// The order as the venue is given it: its `least` is `owed` less what the reserve adds.
+    pub ask: Ask,
+    pub owed: u64,
+}
+
+impl FlowCrossing {
+    /// [`flow_ask`] of an account whose reserve is `reserve`.
+    pub fn new(clear: &FlowClear, into: u128, out: u128, reserve: [u64; 2]) -> Result<Option<Self>, String> {
+        Ok(flow_ask(clear, into, out)?.map(|ask| {
+            let owed = ask.least;
+            FlowCrossing { ask: Ask { least: owed - flow_cover(owed, reserve[Self::paid_in(&ask)]), ..ask }, owed }
+        }))
+    }
+
+    /// Which of the reserve's two the venue pays in: lamports for tokens, tokens for lamports.
+    pub fn paid_in(ask: &Ask) -> usize {
+        usize::from(!ask.sell)
+    }
+
+    /// What the reserve gives at most.
+    pub fn cover(&self) -> u64 {
+        self.owed - self.ask.least
+    }
+
+    /// The reserve after the venue paid `paid` (Lean `Crossing.settle`): with what was paid beyond `owed`, or without what was missing. `None` when the
+    /// venue paid less than it was asked, or `reserve` is not the one the order was made for.
+    pub fn settle(&self, reserve: [u64; 2], paid: u64) -> Option<[u64; 2]> {
+        if paid < self.ask.least {
+            return None;
+        }
+        let at = Self::paid_in(&self.ask);
+        let mut after = reserve;
+        after[at] = reserve[at].checked_add(paid)?.checked_sub(self.owed)?;
+        Some(after)
+    }
+}
+
+/// A clearing, and the crossing it takes with what the venue pays for it and by which of its ways. No crossing: the orders have all grains of each other.
+pub type FlowRoute<R> = (FlowClear, Option<(FlowCrossing, u64, R)>);
+
+/// **Which clearing is paid** (Lean `FlowReserve.Tried.best`), of those the sums make ([`FlowClear::candidates`], in their order): the first for which `venue` pays the
+/// batch's price or better, and where it pays none of them that, the one of which the reserve gives least, by the batch's price, among those it pays with
+/// what the reserve adds. `None`: the venue pays none, and the orders stay as they are. `venue` says what it pays for an order, and by which of its ways;
+/// `None` for one it does not fill. Whoever makes a batch and whoever checks it find the same one.
+pub fn flow_route<R>(
+    clears: &[FlowClear], demand: &super::flow_curve::AggregateExcessDemand, reserve: [u64; 2], venue: impl Fn(&Ask) -> Option<(u64, R)>,
+) -> Option<FlowRoute<R>> {
+    let tried = clears.iter().filter_map(|c| match FlowCrossing::new(c, c.bought(demand), c.sold(demand), reserve).ok()? {
+        None => Some((*c, None)),
+        Some(x) => {
+            let (paid, way) = venue(&x.ask)?;
+            x.settle(reserve, paid)?;
+            Some((*c, Some((x, paid, way))))
+        }
+    });
+    // What the reserve gives is tokens when grains were bought and lamports when they were sold: lamports times the grain's size on both sides.
+    let given = |t: &FlowRoute<R>| {
+        t.1.as_ref().map_or(0, |(x, paid, _)| u128::from(x.owed.saturating_sub(*paid)) * u128::from(if x.ask.sell { t.0.size } else { t.0.price }))
+    };
+    tried.min_by_key(given)
 }
 
 impl FlowPaid {
@@ -1101,15 +1205,17 @@ impl FlowPaid {
         [kept[0] + u128::from(self.waiting_crossed[0]), kept[1] + u128::from(self.waiting_crossed[1])]
     }
 
-    /// The order to the pool, and what the account moves by it.
-    pub fn moves(&self, key: &ShieldedKey) -> Result<(Option<Ask>, [i64; 2]), String> {
+    /// The order to the pool, what the account moves by it, and the account's reserve after, where `reserve` is the one before. An account whose legs L1
+    /// follows keeps none: it is paid the batch's price or not at all, as the program there has it.
+    pub fn moves(&self, key: &ShieldedKey, reserve: [u64; 2]) -> Result<(Option<Ask>, [i64; 2], [u64; 2]), String> {
         let [into, out] = self.crossed();
-        let ask = flow_ask(&self.clear, into, out)?;
-        match (ask, self.pool_paid) {
-            (None, None) => Ok((None, [0, 0])),
-            (Some(a), Some(paid)) if paid >= a.least => {
-                let m = Order { pool: key.pool, asset: key.asset, ask: a, fee: 0, until: 0 }.moves(paid).ok_or("an amount")?;
-                Ok((ask, m))
+        let has = if key.on_l1() { [0; 2] } else { reserve };
+        match (FlowCrossing::new(&self.clear, into, out, has)?, self.pool_paid) {
+            (None, None) => Ok((None, [0, 0], reserve)),
+            (Some(x), Some(paid)) => {
+                let after = x.settle(has, paid).ok_or("a pool that does not pay the batch's price")?;
+                let m = Order { pool: key.pool, asset: key.asset, ask: x.ask, fee: 0, until: 0 }.moves(paid).ok_or("an amount")?;
+                Ok((Some(x.ask), m, if key.on_l1() { reserve } else { after }))
             }
             _ => Err("a pool that does not pay the batch's price".into()),
         }
@@ -1353,12 +1459,14 @@ impl Op {
         }
     }
 
-    fn apply_pending(&self, view: &mut View) -> Result<(), String> {
+    /// What a leg leaves in the state beside notes and nullifiers: pending escrows, and the reserve.
+    fn apply_pending(&self, key: &ShieldedKey, view: &mut View) -> Result<(), String> {
         match self {
             Op::Flow(f) => {
                 for w in &f.waiting {
                     view.add_pending(w.spend.made[0], f.paid.clear)?;
                 }
+                view.reserve = f.paid.moves(key, view.reserve)?.2;
             }
             Op::FlowSelfSettle(s) => {
                 view.take_pending(&s.escrow_cm)?;
@@ -1461,12 +1569,13 @@ impl Op {
                 if f.orders.iter().chain(&f.waiting).any(|o| !view.anchors.contains(&o.spend.anchor)) {
                     return Err("a spend under a root the account does not keep".into());
                 }
-                let (ask, m) = f.paid.moves(key)?;
+                let (ask, m, reserve) = f.paid.moves(key, view.reserve)?;
                 let opened = book.flow.borrow_mut().take();
                 f.check(key, scope, profile, opened.as_deref())?;
                 for w in &f.waiting {
                     view.add_pending(w.spend.made[0], f.paid.clear)?;
                 }
+                view.reserve = reserve;
                 view.spend(&f.nullifiers(), routed)?;
                 view.add(f.made())?;
                 if let Some((ask, paid)) = ask.zip(f.paid.pool_paid) {
@@ -1904,6 +2013,16 @@ impl Shielded {
         Arc::make_mut(&mut self.view).pending = pending;
     }
 
+    /// What the account's port holds beyond its notes by its flow curve's crossings ([`View::reserve`]): lamports and tokens.
+    pub fn reserve(&self) -> [u64; 2] {
+        self.view.reserve
+    }
+
+    /// Restore the reserve after [`Self::restore`].
+    pub fn restore_reserve(&mut self, reserve: [u64; 2]) {
+        Arc::make_mut(&mut self.view).reserve = reserve;
+    }
+
     /// Every nullifier block's full tree.
     pub fn archive(&self) -> &RoutedArchive {
         &self.archive
@@ -1973,6 +2092,7 @@ impl Shielded {
             anchors: self.view.anchors.clone(),
             nullifiers: self.view.nullifiers.prune(blocks),
             pending: self.view.pending.clone(),
+            reserve: self.view.reserve,
         }
     }
 
@@ -2022,7 +2142,7 @@ impl Shielded {
             next.archive.insert(&r.tx).map_err(|e| format!("a nullifier's insertion: {e:?}"))?;
         }
         let mut after = next.finish(&cms)?;
-        op.apply_pending(Arc::make_mut(&mut after.view))?;
+        op.apply_pending(&self.key, Arc::make_mut(&mut after.view))?;
         Ok(after)
     }
 
@@ -2036,7 +2156,7 @@ impl Shielded {
         let (nfs, cms) = op.changes();
         let (next, routed, blocks) = self.stage(&nfs, slot)?;
         let mut after = next.finish(&cms)?;
-        op.apply_pending(Arc::make_mut(&mut after.view))?;
+        op.apply_pending(&self.key, Arc::make_mut(&mut after.view))?;
         Ok(Made { after, leg: ShieldedLeg { key: self.key, before: self.part(&blocks), op, routed }, moved })
     }
 
@@ -2085,7 +2205,7 @@ impl Shielded {
         if self.key.out.is_some() && !f.waiting.is_empty() {
             return Err("a frozen vault cannot unwind a pending flow escrow".into());
         }
-        let m = f.paid.moves(&self.key)?.1;
+        let m = f.paid.moves(&self.key, self.view.reserve)?.1;
         self.made(Op::Flow(Box::new(f)), m, slot)
     }
 
@@ -2419,6 +2539,170 @@ mod tests {
         assert_eq!(replay.tree.root(), made.after.tree.root());
         assert_eq!(replay.notes(), made.after.notes());
         assert_eq!(replay.first, made.after.first);
+    }
+
+    /// The numbers of Lean `FlowReserve`'s examples: what a reserve adds, and what a crossing leaves of it.
+    #[test]
+    fn the_reserve_adds_a_hundredth_and_never_more_than_it_has() {
+        assert_eq!([flow_cover(4096, 1000), flow_cover(4096, 7), flow_cover(1, 1000), flow_cover(0, 1000)], [41, 7, 0, 0]);
+        // One grain bought: 1000 lamports for 4096 tokens at the batch's price.
+        let clear = FlowClear { tick: 63, price: 1000, size: 4096, k_buy: 256, k_sell: 256 };
+        let of = |tokens: u64| FlowCrossing::new(&clear, 1, 0, [0, tokens]).unwrap().unwrap();
+        let x = of(1000);
+        assert_eq!((x.ask, x.owed, x.cover()), (Ask { sell: false, amount: 1000, least: 4055 }, 4096, 41));
+        assert_eq!(x.settle([9, 1000], 4084), Some([9, 988]));
+        assert_eq!(x.settle([9, 1000], 4054), None, "more than a hundredth is missing");
+        assert_eq!(of(0).settle([9, 0], 4084), None, "an empty reserve gives nothing");
+        assert_eq!(of(0).settle([9, 0], 4200), Some([9, 104]), "what is paid beyond the batch's price is the reserve's");
+        assert_eq!(x.settle([9, 40], 4055), None, "a reserve that is not the one the order was made for");
+        // One grain sold: 4096 tokens for 1000 lamports, and the reserve of lamports answers.
+        let y = FlowCrossing::new(&clear, 0, 1, [500, 0]).unwrap().unwrap();
+        assert_eq!((y.ask, y.owed), (Ask { sell: true, amount: 4096, least: 990 }, 1000));
+        assert_eq!(y.settle([500, 3], 993), Some([493, 3]));
+        assert_eq!(FlowCrossing::new(&clear, 5, 5, [500, 3]).unwrap(), None);
+        // An account whose legs L1 follows keeps no reserve: the batch's price or nothing, and nothing is counted.
+        let paid = |pool_paid| FlowPaid { amounts: vec![], clear, notes: vec![], runs: vec![], pool_paid: Some(pool_paid), waiting_crossed: [1, 0], waiting_escrows: vec![] };
+        let own = account().key;
+        let l1 = ShieldedKey { out: Some(WayOut { legs: true, ..WAY }), ..own };
+        assert_eq!(paid(4084).moves(&own, [0, 1000]).unwrap(), (Some(x.ask), [-1000, 4084], [0, 988]));
+        assert_eq!(paid(4200).moves(&own, [0, 0]).unwrap().2, [0, 104]);
+        assert!(paid(4084).moves(&l1, [0, 0]).is_err());
+        assert_eq!(paid(4200).moves(&l1, [0, 0]).unwrap(), (Some(of(0).ask), [-1000, 4200], [0, 0]));
+    }
+
+    /// A reserve is in the account's commitment and in its bytes; an account without one has the commitment and the bytes it had before there was such a thing.
+    #[test]
+    fn a_reserve_is_in_the_accounts_commitment_and_none_changes_nothing() {
+        let mut v = (*account().view).clone();
+        v.add([[7; 32], [8; 32]]).unwrap();
+        v.close();
+        let (bare, bytes) = (v.commitment(), v.to_bytes());
+        let (next, left) = v.notes.shape();
+        assert_eq!(v.flow_pending_base(), digest50(b"solana-squared.shielded-notes/v1", &[&next.to_le_bytes(), &left]));
+        assert_eq!(View::from_bytes(&bytes).unwrap().reserve, [0; 2]);
+        let mut seen = vec![bare];
+        for reserve in [[5, 0], [0, 5], [5, 5], [u64::MAX, 1]] {
+            v.reserve = reserve;
+            let b = v.to_bytes();
+            assert_eq!(b.len(), bytes.len() + 16);
+            let back = View::from_bytes(&b).unwrap();
+            assert_eq!((back.reserve, back.commitment(), back.to_bytes()), (reserve, v.commitment(), b.clone()));
+            assert!(!seen.contains(&v.commitment()));
+            seen.push(v.commitment());
+            // What a frozen vault and a wallet read begins with the digest that the pending escrows are folded over.
+            assert_eq!(&v.shown()[..50], &v.flow_pending_base()[..]);
+            // One state has one encoding: a reserve of nothing is not written.
+            let at = 4 + left.len() + 2 + 32 * v.anchors.len();
+            let mut none = b.clone();
+            none[at..at + 16].fill(0);
+            assert!(View::from_bytes(&none).is_none());
+        }
+        // Pending escrows are folded over it, as a wallet folds them.
+        let clear = FlowClear { tick: 63, price: 1000, size: 4096, k_buy: 256, k_sell: 256 };
+        v.add_pending([3; 32], clear).unwrap();
+        let entry = [&[3u8; 32][..], &clear.to_bytes()[..]].concat();
+        assert_eq!(&v.shown()[..50], &digest50(b"solana-squared.flow-pending/v1", &[&v.flow_pending_base(), &entry])[..]);
+        let back = View::from_bytes(&v.to_bytes()).unwrap();
+        assert_eq!((back.reserve, back.pending.len(), back.commitment()), (v.reserve, 1, v.commitment()));
+    }
+
+    /// Batches drawn at random against a pool that takes a fee, one after another. Whichever clearing is paid, the orders' notes, what the pool was given
+    /// and the reserve after are the escrows, the reserve before and what the pool paid, to the unit and in both assets (Lean
+    /// `FlowReserve.bought_crossing_conserves`); the pool's account gains what the notes' account loses, with its fee; the reserve gives no more than its
+    /// bound; with no reserve the clearing is the one it was before there was one; and batches at the pool's own price, which nobody paid then, are paid.
+    #[test]
+    fn a_crossing_is_paid_to_the_unit_and_the_reserve_carries_the_pools_fee() {
+        use super::super::fission::{Rate, Terms};
+        use super::super::flow_curve::{AggregateExcessDemand, FLOW_TICKS, FlowOrderSpec};
+        use super::super::flow_keeper::{FlowLadder, FlowPayee};
+
+        let (money, goods) = (note_asset(NATIVE), note_asset(7));
+        let amm = PoolKey { terms: Terms { fee: Rate { parts: 30, cap: LIMIT }, transfer: Rate { parts: 0, cap: 0 } }, asset: 7 };
+        let mut pool = Pool { lamports: 40_000_000_000, tokens: 9_000_000_000, fees: 0, withheld: 0 };
+        // Its tick 63 is the pool's own price to a sixth of a hundredth, well inside the pool's fee.
+        let ladder = FlowLadder::around(pool.lamports, pool.tokens);
+        assert_eq!(ladder, FlowLadder { base: 284, step: 284, size: 4096 });
+        let mut x = 11u64;
+        let mut draw = |n: u64| {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (x >> 33) % n
+        };
+        let mut reserve = [0u64; 2];
+        let (mut full, mut helped, mut exact) = (0, 0, 0);
+        for round in 0..600 {
+            let caps: Vec<KeeperFillCap> = (0..2 + draw(6))
+                .map(|i| {
+                    let (side, lot_qty, limit_tick, over) = (if draw(2) == 1 { FlowSide::Sell } else { FlowSide::Buy }, 1 + draw(40), 60 + draw(8) as u8, draw(3));
+                    let collateral_per_lot = ladder.collateral(side, limit_tick).unwrap();
+                    let n = i as u8;
+                    KeeperFillCap {
+                        venue_id: [9; 32],
+                        spec: FlowOrderSpec { side, lot_qty, limit_tick },
+                        collateral_per_lot,
+                        amount: lot_qty * collateral_per_lot + over,
+                        owner: [n; 32],
+                        salt: [n; 24],
+                        to: FlowPayee { money_owner: [n ^ 0x40; 32], goods_owner: [n ^ 0x41; 32], salt: [n ^ 0x42; 24] },
+                    }
+                })
+                .collect();
+            let sum = |side, meets: fn(u8, usize) -> bool| -> [u64; FLOW_TICKS] {
+                std::array::from_fn(|t| caps.iter().filter(|c| c.spec.side == side && meets(c.spec.limit_tick, t)).map(|c| c.spec.lot_qty).sum())
+            };
+            let agg = AggregateExcessDemand {
+                venue_id: [9; 32],
+                log_seq: round,
+                buy_demand_by_tick: sum(FlowSide::Buy, |l, t| t <= l.into()),
+                sell_supply_by_tick: sum(FlowSide::Sell, |l, t| usize::from(l) <= t),
+            };
+            let clears = FlowClear::candidates(&ladder, &agg);
+            let venue = |ask: &Ask| fission::replay(&amm, &pool, &[*ask]).and_then(|(after, paid)| (paid[0] != 0).then_some((paid[0], after)));
+            // Before there was a reserve: the first clearing that the pool pays the batch's price for.
+            let old = clears.iter().copied().find(|c| flow_ask(c, c.bought(&agg), c.sold(&agg)).unwrap().is_none_or(|a| venue(&a).is_some()));
+            assert_eq!(flow_route(&clears, &agg, [0; 2], venue).map(|r| r.0), old, "round {round}");
+            let Some((c, crossing)) = flow_route(&clears, &agg, reserve, venue) else {
+                assert!(clears.is_empty(), "round {round}: with what the reserve has by then, a clearing of these is paid");
+                continue;
+            };
+            assert!(old.is_none_or(|o| o == c), "round {round}");
+            let (mut got, mut gave) = ([0i128; 2], [0i128; 2]);
+            for k in &caps {
+                let m = k.mint(&c, &money, &goods).unwrap();
+                got[0] += i128::from(m.money.amount);
+                got[1] += i128::from(m.goods.amount);
+                gave[usize::from(k.spec.side == FlowSide::Sell)] += i128::from(k.amount);
+            }
+            let (moved, after, pool_after) = match crossing {
+                None => {
+                    exact += 1;
+                    ([0i64; 2], reserve, pool)
+                }
+                Some((x, paid, pool_after)) => {
+                    let m = Order { pool: [0; 50], asset: 7, ask: x.ask, fee: 0, until: 0 }.moves(paid).unwrap();
+                    let after = x.settle(reserve, paid).unwrap();
+                    let at = FlowCrossing::paid_in(&x.ask);
+                    assert!(reserve[at].saturating_sub(after[at]) <= flow_cover(x.owed, reserve[at]) && after[1 - at] == reserve[1 - at]);
+                    if paid >= x.owed {
+                        full += 1;
+                        assert_eq!(after[at], reserve[at] + (paid - x.owed));
+                    } else {
+                        helped += 1;
+                        assert!(old.is_none(), "round {round}: the reserve gives where the pool pays no clearing the batch's price");
+                    }
+                    for i in 0..2 {
+                        assert_eq!(i128::from(pool_after.holds()[i]) - i128::from(pool.holds()[i]), -i128::from(m[i]), "round {round}");
+                    }
+                    assert!(pool_after.fees > pool.fees, "a pool that trades takes its fee");
+                    (m, after, pool_after)
+                }
+            };
+            for i in 0..2 {
+                assert_eq!(gave[i] + i128::from(moved[i]) + i128::from(reserve[i]), got[i] + i128::from(after[i]), "asset {i} in round {round}");
+            }
+            (reserve, pool) = (after, pool_after);
+        }
+        assert!(full > 200 && helped > 30 && exact > 30, "{full} {helped} {exact}");
+        assert!(reserve.iter().all(|r| *r != 0), "{reserve:?}");
     }
 
     #[test]

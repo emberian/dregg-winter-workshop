@@ -2172,6 +2172,12 @@ pub fn view(env: &Env, state: &crate::book::DeskState) -> Value {
         "claims": claims::view(env, m, next),
         "autopoieticVenues": m.venues.iter().map(|entry| gauge::summary(env, &state.ledger, entry)).collect::<Vec<_>>(),
         "darkLadder": dark_ladder_view(e, &m.dark_ladder, m.dark_ladder_last.as_ref()),
+        // The flow curve of the public pool: its last clearing with what that took, what its venue's reserve holds, and the pool's own fees so far.
+        "flowCurve": {
+            "cleared": state.cleared.as_ref().and_then(|c| c.flow_curve.as_ref()).map(crate::book::FlowClearedSummary::view),
+            "reserve": state.notes.as_ref().map(|n| n.reserve().map(dec)),
+            "poolFees": state.pool.map(|p| dec(p.fees)), "poolWithheld": state.pool.map(|p| dec(p.withheld)),
+        },
         "polytopeCovers": m.polytope_covers.iter().map(claims::PolytopeCoverRecord::view).collect::<Vec<_>>(),
         "rootBook": {
             "indicative": true,

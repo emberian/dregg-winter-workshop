@@ -1600,9 +1600,11 @@ impl Common {
             w
         }).collect();
         let cleared = s.cleared.as_ref().map(|c| {
+            // What a flow curve's clearing took, and where the ledger has each part ([`crate::book::FlowFees`]).
+            let flow = c.flow_curve.as_ref().map(crate::book::FlowClearedSummary::view);
             json!({
                 "seq": dec(c.seq), "sell": c.sell, "amount": dec(c.amount), "paid": dec(c.paid), "fee": dec(c.fee), "rate": c.rate.map(dec), "filled": c.filled,
-                "passed": hashes(&mut c.passed.iter()), "leftOut": hashes(&mut c.left_out.iter()),
+                "passed": hashes(&mut c.passed.iter()), "leftOut": hashes(&mut c.left_out.iter()), "flow": flow,
             })
         });
         let pending_flow_settles: Vec<Value> = s
@@ -1627,10 +1629,12 @@ impl Common {
         let flow_pending_base = s.notes.as_ref().map(|n| hex::encode(n.flow_pending_base()));
         json!({
             "window": window, "cleared": cleared, "pendingFlowSettles": pending_flow_settles, "flowPendingBase": flow_pending_base,
+            // What the venue's reserve holds, and the lamports of fees that the ledger has collected: no action pays these out yet.
+            "flowReserve": s.notes.as_ref().map(|n| n.reserve().map(dec)), "ledgerFees": dec(s.ledger.fees),
             "batches": dec(s.seq), "slot": dec(s.ledger.slot), "commitment": hex::encode(s.ledger.commitment()),
             "light": self.view().and_then(|v| v.package(self.walk(v.header.epoch)).ok()).map_or(String::new(), hex::encode), "of": of,
             "agents": s.agents.iter().map(|(k, a)| crate::agent::shown(k, a, s.ledger.slot + 1)).collect::<Vec<_>>(),
-            "pool": self.env.pool.as_ref().zip(s.pool).map(|(k, p)| json!({ "lamports": dec(p.lamports), "tokens": dec(p.tokens), "feeParts": dec(k.amm.terms.fee.parts) })),
+            "pool": self.env.pool.as_ref().zip(s.pool).map(|(k, p)| json!({ "lamports": dec(p.lamports), "tokens": dec(p.tokens), "fees": dec(p.fees), "withheld": dec(p.withheld), "feeParts": dec(k.amm.terms.fee.parts) })),
             "contracts": s.contracts.iter().map(|(k, (t, c))| contract(k, t, c))
                 .chain(s.kernel_contracts.iter().map(|(k, (t, c))| kernel_contract(k, t, c)))
                 .collect::<Vec<_>>(),

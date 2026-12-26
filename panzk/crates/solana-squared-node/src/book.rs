@@ -1069,9 +1069,55 @@ pub struct FlowClearedSummary {
     pub net_excess_demand: i128,
     pub buy_demand_by_tick: Vec<u64>,
     pub sell_supply_by_tick: Vec<u64>,
+    /// Lamports that the clearing left to those who are paid for it: the pool's fee and the proposer's ([`FlowFees::pool_fee`] and [`FlowFees::settler_fee`]).
+    #[serde(default)]
+    pub fee: u64,
+    #[serde(default)]
+    pub fees: FlowFees,
+}
+
+/// What a flow curve's clearing moved beside the orders' own trades, each where the ledger has it. The orders trade with each other at one price and pay
+/// nothing for that. The grains they do not have of each other cross with the pool or with resting dark-ladder liquidity, and that crossing is where
+/// anything is taken: to the unit,
+///
+/// * the escrows and `paid` are the orders' notes, what was given (`gave`) and what the reserve gained (`reserve_gain`), in each of the two assets, and
+/// * `gave` is what the venue's reserves gained, its fee (`pool_fee`), what its mint withheld (`withheld`) and the proposer's fee (`settler_fee`), with `paid`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlowFees {
+    /// Grains that the orders bought beyond what they sold each other, and sold beyond what they bought. One of the two is `0`.
+    pub crossed: [u64; 2],
+    /// Whether they crossed with resting dark-ladder liquidity, and not with the pool.
+    pub ladder: bool,
+    /// What the account gave for them, and what it was paid: lamports for tokens where grains were bought, tokens for lamports where they were sold.
+    pub gave: u64,
+    pub paid: u64,
+    /// Of `paid`, what the orders' notes hold: the grains at the batch's price.
+    pub owed: u64,
+    /// Lamports that the pool's fee took (`Pool::fees`), and tokens that its mint withheld (`Pool::withheld`).
+    pub pool_fee: u64,
+    pub withheld: u64,
+    /// Lamports of whoever proposed the batch (`Ledger::fees`).
+    pub settler_fee: u64,
+    /// What the venue's reserve gained in lamports and in tokens (`paid - owed` in the one that was paid; below zero where it gave), and what it holds after.
+    pub reserve_gain: [i64; 2],
+    pub reserve: [u64; 2],
+    /// Of `paid`, what is neither the notes' nor the reserve's: `0`, but in an account whose legs L1 follows, which keeps no reserve. There what the venue
+    /// paid beyond the batch's price stays in the account and is nobody's.
+    pub unclaimed: u64,
 }
 
 impl FlowClearedSummary {
+    /// The clearing as a page is shown it: what it took, and where the ledger has each part ([`FlowFees`]).
+    pub fn view(&self) -> Value {
+        let x = &self.fees;
+        json!({
+            "venue": self.venue_id_hex, "seq": dec(self.log_seq), "orders": self.order_count, "tick": self.clearing_tick, "lots": dec(self.matched_lots), "fee": dec(self.fee),
+            "crossedIn": dec(x.crossed[0]), "crossedOut": dec(x.crossed[1]), "ladder": x.ladder, "gave": dec(x.gave), "paid": dec(x.paid), "owed": dec(x.owed),
+            "poolFee": dec(x.pool_fee), "withheld": dec(x.withheld), "settlerFee": dec(x.settler_fee),
+            "reserveGain": x.reserve_gain.map(|n| n.to_string()), "reserve": x.reserve.map(dec), "unclaimed": dec(x.unclaimed),
+        })
+    }
+
     pub fn from_excess_demand(curve: &AggregateExcessDemand, order_count: u32) -> Self {
         let tick = clearing_tick(curve);
         let at = usize::from(tick);
@@ -1084,6 +1130,8 @@ impl FlowClearedSummary {
             net_excess_demand: curve.excess_demand_at(at),
             buy_demand_by_tick: curve.buy_demand_by_tick.to_vec(),
             sell_supply_by_tick: curve.sell_supply_by_tick.to_vec(),
+            fee: 0,
+            fees: FlowFees::default(),
         }
     }
 }
@@ -1284,6 +1332,7 @@ impl DeskState {
                 w.fixed(&clear.to_bytes());
                 w.u8(u8::from(*self.pending_flow_clean.get(cm).unwrap_or(&true)));
             }
+            n.reserve().into_iter().for_each(|v| w.u64(v));
         });
         w.bytes(&serde_json::to_vec(&self.records).expect("records are JSON"));
         w.u32(self.admitted.len() as u32);
@@ -1402,7 +1451,8 @@ impl DeskState {
                         Some((cm, clear, clean))
                     })
                     .collect::<Option<Vec<_>>>()?;
-                Some((epoch, anchors, leaves, spent, pending))
+                let reserve = [r.u64()?, r.u64()?];
+                Some((epoch, anchors, leaves, spent, pending, reserve))
             })?;
             let records = serde_json::from_slice(r.slice(MOST)?).ok()?;
             let admitted = (0..r.u32()?).map(|_| Some((r.fixed()?, r.fixed()?))).collect::<Option<_>>()?;
@@ -1459,7 +1509,7 @@ impl DeskState {
         };
         let (seq, inbox_chain, tip, trail, made, ledger, pool, parts, records, admitted, agents, brains, svm, children, below, contracts, kernel_contracts, evm_accounts, evm_circuits, cells, (window, cleared), seats, names, studio, doors, markets) = read().ok_or("not a state")?;
         let mut s = DeskState { seq, inbox_chain, tip, trail, made, ledger, pool, notes: None, leaves: Arc::default(), spent: Arc::default(), records, admitted, agents, brains, svm, children, below, contracts, kernel_contracts, evm_accounts, evm_circuits, cells, window, pending_flow_clean: BTreeMap::new(), cleared, seats, names, studio, doors, markets };
-        if let (Some((epoch, anchors, leaves, spent, pending)), Some(p)) = (parts, &env.pool) {
+        if let (Some((epoch, anchors, leaves, spent, pending, reserve)), Some(p)) = (parts, &env.pool) {
             let mut sh = Shielded::restore(p.shielded, env.inst, p.notes, 0, &leaves, anchors, &spent, epoch)?;
             let mut p_map = BTreeMap::new();
             for (cm, clear, clean) in pending {
@@ -1469,6 +1519,7 @@ impl DeskState {
                 s.pending_flow_clean.insert(cm, clean);
             }
             sh.restore_pending(p_map);
+            sh.restore_reserve(reserve);
             s.notes = Some(Arc::new(sh));
             (s.leaves, s.spent) = (Arc::new(leaves.into()), Arc::new(spent.into()));
         }
@@ -3780,23 +3831,25 @@ impl Draft {
     }
 
     /// Pay the orders `of` a flow curve that opened to `opened`, all of them, in one transaction with the pool (or resting `DarkLadder` liquidity), settling kept orders in-block and recording keeperless orders in `View::pending`.
-    fn pay_flow(&mut self, env: &Env, public: &PublicPart, prove: bool, p: &PoolEnv, of: &[usize], opened: &OpenedFlow) -> Result<Option<FlowClear>, String> {
+    fn pay_flow(&mut self, env: &Env, public: &PublicPart, prove: bool, p: &PoolEnv, of: &[usize], opened: &OpenedFlow) -> Result<Option<(FlowClear, FlowFees)>, String> {
         let demand = opened.demand();
         let (notes, pool) = self.w.state.notes.as_deref().zip(self.w.state.pool).ok_or("no shielded account")?;
         let clears = FlowClear::candidates(&p.ladder, demand);
         let dl_ctx = env.markets.as_ref().zip(self.w.state.markets.as_ref()).filter(|(e, _)| e.dark_ladder_key.asset == p.shielded.asset);
-        // What the pool or resting `DarkLadder` pays for the grains that cross at `c`, where it pays the batch's price.
-        let pays = |c: &FlowClear| -> Option<(Option<Ask>, Option<u64>, bool)> {
-            let Some(ask) = amm::flow_ask(c, c.bought(demand), c.sold(demand)).ok()? else { return Some((None, None, false)) };
-            let pool_paid = fission::run(&p.amm, &pool, &[ask]).ok().and_then(|(o, _)| o.paid.first().copied()).filter(|paid| *paid >= ask.least);
-            let ladder_paid = dl_ctx.and_then(|(e, m)| markets::clear_dark_ladder_for_flow_ask(e, &m.dark_ladder, ask)).map(|(_, paid, ..)| paid);
+        let reserve = notes.reserve();
+        // What the pool or resting `DarkLadder` pays for an order, the better of the two, and whether it is the ladder.
+        let venue = |ask: &Ask| -> Option<(u64, bool)> {
+            let pool_paid = fission::run(&p.amm, &pool, &[*ask]).ok().and_then(|(o, _)| o.paid.first().copied()).filter(|paid| *paid >= ask.least);
+            let ladder_paid = dl_ctx.and_then(|(e, m)| markets::clear_dark_ladder_for_flow_ask(e, &m.dark_ladder, *ask)).map(|(_, paid, ..)| paid);
             match (ladder_paid, pool_paid) {
-                (Some(lp), Some(pp)) if lp >= pp => Some((Some(ask), Some(lp), true)),
-                (Some(lp), None) => Some((Some(ask), Some(lp), true)),
-                (_, Some(pp)) => Some((Some(ask), Some(pp), false)),
+                (Some(lp), Some(pp)) if lp >= pp => Some((lp, true)),
+                (Some(lp), None) => Some((lp, true)),
+                (_, Some(pp)) => Some((pp, false)),
                 (None, None) => None,
             }
         };
+        // The clearing that is paid, and the grains that cross by it: nobody chooses ([`amm::flow_route`]).
+        let route = amm::flow_route(&clears, demand, reserve, venue);
         let paid = match &public.flow_paid_hex {
             Some(h) => FlowPaid::from_bytes(&unhex("flow_paid_hex", h)?).ok_or("not how orders are paid")?,
             None if prove => {
@@ -3812,7 +3865,8 @@ impl Draft {
                         return Ok(None);
                     }
                 }
-                let Some((clear, (_, pool_paid, _))) = clears.iter().find_map(|c| Some((*c, pays(c)?))) else { return Ok(None) };
+                let Some((clear, crossing)) = route else { return Ok(None) };
+                let pool_paid = crossing.map(|(_, paid, _)| paid);
                 let seed = env.seed(b"flow", &[&self.w.state.ledger.commitment(), &self.w.state.seq.to_le_bytes()]);
                 let mut paid = FlowPaid::prove_hybrid(
                     &p.shielded,
@@ -3867,10 +3921,32 @@ impl Draft {
         if !clears.contains(&clear) || into + clear.sold(demand) != out + clear.bought(demand) {
             return Err("orders that are not paid as their sums say".into());
         }
-        let (ask, pool_paid, use_ladder) = pays(&clear).ok_or("a pool that does not pay the batch's price")?;
+        let crossing = match route {
+            Some((c, crossing)) if c == clear => crossing,
+            // Another of the sums' clearings is taken where the venue pays it the batch's price by itself. The reserve gives for one alone, the one that takes least of it.
+            _ => match amm::FlowCrossing::new(&clear, clear.bought(demand), clear.sold(demand), reserve)? {
+                None => None,
+                Some(x) => {
+                    let (paid, ladder) = venue(&x.ask).ok_or("a pool that does not pay the batch's price")?;
+                    if paid < x.owed {
+                        return Err("the venue's reserve gives for a clearing where another takes less of it".into());
+                    }
+                    Some((x, paid, ladder))
+                }
+            },
+        };
+        let (ask, pool_paid, use_ladder) = crossing.map_or((None, None, false), |(x, paid, ladder)| (Some(x.ask), Some(paid), ladder));
         if paid.pool_paid != pool_paid {
             return Err("the pool pays something else".into());
         }
+        let mut fees = FlowFees {
+            crossed: [into, out].map(|n| u64::try_from(n.saturating_sub(into.min(out))).unwrap_or(u64::MAX)),
+            ladder: use_ladder,
+            gave: ask.map_or(0, |a| a.amount),
+            paid: pool_paid.unwrap_or(0),
+            owed: crossing.map_or(0, |(x, ..)| x.owed),
+            ..FlowFees::default()
+        };
         let made_here = public.flow_paid_hex.is_none().then(|| paid.to_bytes());
         let to_spend = |i: &usize| {
             let s = &self.swaps[*i];
@@ -3912,9 +3988,14 @@ impl Draft {
                     fission::run(&p.amm, &pool, &[ask]).map_err(why)?.0
                 };
                 legs.push(leg(p.pool, o.after.commitment(), o.gained[0], (asset, o.gained[1]), Auth::Claimed));
+                (fees.pool_fee, fees.withheld) = (o.after.fees - pool.fees, o.after.withheld - pool.withheld);
                 self.w.state.pool = Some(o.after);
             }
         }
+        fees.settler_fee = tx_fee;
+        fees.reserve = m.after.reserve();
+        fees.reserve_gain = [0, 1].map(|i| fees.reserve[i] as i64 - reserve[i] as i64);
+        fees.unclaimed = fees.paid.saturating_sub(fees.owed).saturating_sub(fees.reserve_gain.iter().map(|g| (*g).max(0) as u64).sum());
         // An owner finds both of its notes by one record: they have one salt.
         let (mut records, mut clean) = (Vec::new(), true);
         for (order, (i, pair)) in kept_of.iter().zip(&pairs).enumerate() {
@@ -3943,7 +4024,7 @@ impl Draft {
         self.w.spent(&p.shielded, nfs);
         self.w.run(&Transaction { salt, legs, fee: tx_fee, ..Transaction::default() }, proofs)?;
         self.flow_paid = made_here;
-        Ok(Some(clear))
+        Ok(Some((clear, fees)))
     }
 
     /// The orders that the batch names as summed, by their places here, and the authenticated opening of their sum. `None`: nothing is opened, or one of them is not good any more.
@@ -3994,16 +4075,19 @@ impl Draft {
             let flow = FlowClearedSummary::from_excess_demand(opened.demand(), of.len() as u32);
             if flow.matched_lots > 0 {
                 // Every order that the sums are of is paid, whether it was filled or not. So the block says nothing of who was.
-                clear = self.pay_flow(env, public, prove, &p, of, opened)?.map(|c| (c, flow));
+                clear = self.pay_flow(env, public, prove, &p, of, opened)?.map(|(c, fees)| {
+                    (c, FlowClearedSummary { fee: fees.pool_fee.saturating_add(fees.settler_fee), fees, ..flow })
+                });
             }
             if let Some((c, flow)) = &clear {
                 let left_out = std::mem::take(&mut self.w.state.window).into_iter().map(|r| r.intent).collect();
+                // What the account traded with the venue: the grains that crossed, in units of what it gave and of what it was paid.
                 self.w.state.cleared = Some(Cleared {
                     seq: self.w.state.seq,
-                    sell: flow.net_excess_demand < 0,
-                    amount: flow.matched_lots,
-                    paid: flow.matched_lots,
-                    fee: 0,
+                    sell: flow.fees.crossed[1] != 0,
+                    amount: flow.fees.gave,
+                    paid: flow.fees.paid,
+                    fee: flow.fee,
                     rate: [c.price, c.size, c.price, c.size],
                     filled: of.len(),
                     passed: vec![],
@@ -5688,6 +5772,141 @@ mod tests {
         ShieldedRecordWire { commitment_hex: hex::encode(r.cm), leaf_index: 0, ciphertext_hex: hex::encode(&r.kem[..]), body_hex: hex::encode(r.body), sealed_hex: None }
     }
 
+    /// Every unit of a flow curve's clearing, from the record that everybody is shown ([`FlowFees`]). The escrows of `caps`, what the venue paid and the
+    /// reserve before are the notes that the rule makes of them at `clear`, what the venue was given and the reserve after, in both assets (Lean
+    /// `FlowReserve.bought_crossing_conserves`). The pool's account has what the notes' account gave, and gave what that was paid. The fee is what the
+    /// pool keeps beside its reserves and what the ledger collected, and nothing else was taken. Returns the record.
+    fn flow_audit(pool: &PoolEnv, before: &DeskState, after: &DeskState, clear: &FlowClear, caps: &[KeeperFillCap]) -> FlowFees {
+        use panzk_zkvm::solana_squared::flow_curve::FlowSide;
+        let held = |s: &DeskState| {
+            let v = s.ledger.get(&pool.notes).unwrap().as_vk().unwrap().clone();
+            [net(&v.port, NATIVE), net(&v.port, pool.shielded.asset)]
+        };
+        let cleared = after.cleared.clone().unwrap();
+        let fc = cleared.flow_curve.clone().expect("a flow curve's clearing");
+        let x = fc.fees.clone();
+        let (money, goods) = (amm::note_asset(NATIVE), amm::note_asset(pool.shielded.asset));
+        let (mut got, mut gave) = ([0i128; 2], [0i128; 2]);
+        for c in caps {
+            let m = c.mint(clear, &money, &goods).unwrap();
+            got[0] += i128::from(m.money.amount);
+            got[1] += i128::from(m.goods.amount);
+            gave[usize::from(c.spec.side == FlowSide::Sell)] += i128::from(c.amount);
+        }
+        let moved = [0, 1].map(|i| held(after)[i] - held(before)[i]);
+        let crossed = match x.crossed {
+            [0, 0] => [0, 0],
+            [_, 0] => [-i128::from(x.gave), i128::from(x.paid)],
+            _ => [i128::from(x.paid), -i128::from(x.gave)],
+        };
+        assert_eq!(moved, crossed, "the notes' account moves what crossed, and nothing else");
+        let (pools, reserves) = ([before, after].map(|s| s.pool.unwrap()), [before, after].map(|s| s.notes.as_ref().unwrap().reserve()));
+        for i in 0..2 {
+            assert_eq!(gave[i] + moved[i] + i128::from(reserves[0][i]), got[i] + i128::from(reserves[1][i]), "asset {i}");
+            assert_eq!(i128::from(x.reserve_gain[i]), i128::from(reserves[1][i]) - i128::from(reserves[0][i]), "asset {i}");
+            assert_eq!(i128::from(pools[1].holds()[i]) - i128::from(pools[0].holds()[i]), if x.ladder { 0 } else { -moved[i] }, "asset {i}");
+        }
+        assert_eq!((x.reserve, x.unclaimed), (reserves[1], 0));
+        let taken = (pools[1].fees - pools[0].fees, pools[1].withheld - pools[0].withheld, after.ledger.fees - before.ledger.fees);
+        assert_eq!((x.pool_fee, x.withheld, x.settler_fee), taken);
+        assert_eq!((fc.fee, cleared.fee), (x.pool_fee + x.settler_fee, x.pool_fee + x.settler_fee));
+        // The record of what crossed is the one the web shows as traded with the pool.
+        assert_eq!((cleared.sell, cleared.amount, cleared.paid), (x.crossed[1] != 0, x.gave, x.paid));
+        x
+    }
+
+    /// The keepers' openings of orders made by [`Trader::offer`].
+    fn caps_of(orders: &[(MempoolAction, Spend)]) -> Vec<KeeperFillCap> {
+        let cap = |a: &MempoolAction| {
+            let MempoolAction::FlowCurveOrder { keeper_cap_hex: Some(c), .. } = a else { unreachable!() };
+            KeeperFillCap::from_bytes(&hex::decode(c).unwrap()).unwrap()
+        };
+        orders.iter().map(|o| cap(&o.0)).collect()
+    }
+
+    /// A batch at the pool's own price, whose odd grain the pool pays a little under that price because it takes a fee. Nobody is paid while the venue's
+    /// reserve is empty, as it was before there was one. Once a crossing away from the pool's price has left the reserve something, a batch of the same
+    /// orders is paid: the reserve gives the nineteen tokens that are missing, the pool has its fee of 55 lamports, and every unit is where the record says.
+    #[test]
+    fn a_batch_at_the_pools_own_price_is_paid_from_the_venues_reserve() {
+        use panzk_zkvm::solana_squared::flow_curve::FlowSide;
+        let dir = tempfile::tempdir().unwrap();
+        let made = generate_cluster_configs(&KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.path().join("net")) }).unwrap();
+        let m = &made.manifest;
+        let env = |n: u8| Env::new(m, None, &dir.path().join(n.to_string())).unwrap();
+        let (mut sequencer, member) = (env(1), env(2));
+        sequencer.faucet = Some(load_ed25519_signing_key(made.keys_dir.join("faucet.key")).unwrap());
+        let state = DeskState::genesis(&member, m).unwrap();
+        let mut t = Two::new(sequencer, member, state);
+        let pool = t.member.pool.clone().unwrap();
+        let venue_id = address_of(&pool.pool);
+        t.batch(&[(pool.faucet, 1 << 44), (venue_id, m.genesis_pool.as_ref().unwrap().pool_lamports)], vec![], &[]);
+        let mut who: Vec<Trader> = (0..6).map(Trader::new).collect();
+        let pays = who.iter_mut().map(|w| MempoolAction::ShieldedFaucet { payment_address_hex: hex::encode(w.payee().0) }).collect();
+        assert!(t.batch(&[], pays, &[]).results.iter().all(Result::is_ok));
+
+        // Tick 63 of the pool's ladder is the pool's own price to a sixth of a hundredth, and the pool's fee is three tenths of one.
+        let (lot_money, lot_goods) = (pool.ladder.collateral(FlowSide::Buy, 63).unwrap(), pool.ladder.collateral(FlowSide::Sell, 63).unwrap());
+        assert_eq!((pool.ladder.price(63), pool.amm.terms.fee.parts, lot_money, lot_goods), (Some(18_176), 30, 4_653_056, 1_048_576));
+        let clear_of = |a: &Assembled| {
+            let public = PublicPart::from_bytes(&a.script.public).unwrap();
+            FlowPaid::from_bytes(&hex::decode(public.flow_paid_hex.as_ref().unwrap()).unwrap()).unwrap().clear
+        };
+        let paid_all = |a: &Assembled| a.results.iter().all(|r| r.as_ref().is_ok_and(|r| r["money"].is_string()));
+        let held = |s: &DeskState| s.ledger.get(&pool.notes).unwrap().as_vk().unwrap().port.clone();
+
+        // 1. Three lots bought and two sold at the tick: 510 or 513 grains for 512, so two grains are sold to the pool or one is bought of it. The pool pays
+        // 36,298 lamports where 36,352 are owed, or 4,077 tokens where 4,096 are. Nobody is paid, and nothing has moved.
+        let until = t.state.tip.slot + 3;
+        let orders = [who[0].offer(&t, false, 3 * lot_money, 63, until), who[1].offer(&t, true, 2 * lot_goods, 63, until)];
+        let before = t.state.clone();
+        let a = t.batch(&[], orders.iter().map(|o| o.0.clone()).collect(), &[]);
+        assert!(a.results.iter().all(|r| r.as_ref().is_ok_and(|r| r["met"] == json!(false) && r["waits"] == json!(false))), "{:?}", a.results);
+        assert!(t.state.cleared.is_none() && t.state.pool == before.pool && held(&t.state) == held(&before));
+        assert_eq!(t.state.notes.as_ref().unwrap().reserve(), [0, 0]);
+
+        // 2. A batch a quarter above the pool's price buys 80 grains of the pool, which pays 412,827 tokens where the orders are owed 327,680.
+        let until = t.state.tip.slot + 3;
+        let orders = [who[2].offer(&t, false, 3 * SOL, 80, until), who[3].offer(&t, true, 300_000_000, 50, until)];
+        let before = t.state.clone();
+        let a = t.batch(&[], orders.iter().map(|o| o.0.clone()).collect(), &[]);
+        assert!(paid_all(&a), "{:?}", a.results);
+        let x = flow_audit(&pool, &before, &t.state, &clear_of(&a), &caps_of(&orders));
+        assert_eq!((x.crossed, x.ladder, x.gave, x.owed, x.paid, x.pool_fee), ([80, 0], false, 1_840_320, 327_680, 412_827, 5_521));
+        assert_eq!((x.reserve_gain, x.reserve), ([0, 85_147], [0, 85_147]));
+
+        // 3. The batch of 1 with other owners' orders. Of the two clearings the reserve can help the one that buys a grain: it has tokens and no lamports.
+        let until = t.state.tip.slot + 3;
+        let orders = [who[4].offer(&t, false, 3 * lot_money, 63, until), who[5].offer(&t, true, 2 * lot_goods, 63, until)];
+        let before = t.state.clone();
+        let a = t.batch(&[], orders.iter().map(|o| o.0.clone()).collect(), &[]);
+        assert!(paid_all(&a), "{:?}", a.results);
+        let clear = clear_of(&a);
+        assert_eq!((clear.tick, clear.k_buy, clear.k_sell), (63, 171, 256));
+        let x = flow_audit(&pool, &before, &t.state, &clear, &caps_of(&orders));
+        assert_eq!((x.crossed, x.ladder, x.gave, x.owed, x.paid, x.pool_fee), ([1, 0], false, 18_176, 4_096, 4_077, 55));
+        assert_eq!((x.reserve_gain, x.reserve), ([0, -19], [0, 85_128]));
+        assert!(t.state.cleared.as_ref().unwrap().fee == 55 && t.state.cleared.as_ref().unwrap().flow_curve.as_ref().unwrap().fee == 55);
+
+        // The reserve is in the account's state: a node that restarts has it, and one that follows the batch from its public part comes to the same account
+        // and the same record.
+        let again = DeskState::from_bytes(&t.member, &t.state.to_bytes()).unwrap();
+        assert_eq!((again.notes.as_ref().unwrap().reserve(), again.notes.as_ref().unwrap().commitment()), ([0, 85_128], t.state.notes.as_ref().unwrap().commitment()));
+        let public = PublicPart::from_bytes(&a.script.public).unwrap();
+        let mut another = env(3);
+        another.pool.as_mut().unwrap().flow_key = t.member.pool.as_ref().unwrap().flow_key.clone();
+        let followed = assemble(&mut another, &before, &public, &[], false).unwrap();
+        assert_eq!(followed.after.notes.as_ref().unwrap().commitment(), t.state.notes.as_ref().unwrap().commitment());
+        assert_eq!(followed.after.cleared, t.state.cleared);
+        // Whoever says that the pool paid the batch's price, and so that the reserve gave nothing, makes no batch.
+        let mut paid = FlowPaid::from_bytes(&hex::decode(public.flow_paid_hex.as_ref().unwrap()).unwrap()).unwrap();
+        assert_eq!(paid.pool_paid, Some(4_077));
+        paid.pool_paid = Some(4_096);
+        let other = PublicPart { flow_paid_hex: Some(hex::encode(paid.to_bytes())), ..public.clone() };
+        let b = assemble(&mut another, &before, &other, &[], false).unwrap();
+        assert!(b.results.iter().all(Result::is_err), "{:?}", b.results);
+    }
+
     /// Confidential Hint-MLWE `FlowCurveOrder`s sum homomorphically across buyers and sellers,
     /// opening ONLY to [`AggregateExcessDemand`] via `> 2/3` `4 kB` [`FlowBatchShare`]s (`0` individual
     /// orders ever decrypted and `0` plaintext `(sell, amount, least)` on the wire!), while unsealed
@@ -5759,6 +5978,15 @@ mod tests {
         let gave = [i128::from(8 * SOL), 500_000_000];
         for i in 0..2 {
             assert!(after[i] - before[i] >= got[i] - gave[i], "asset {i}: {after:?} {before:?} {got:?}");
+        }
+        // And to the unit: what the pool paid beyond the batch's price is the venue's reserve, the pool has its fee of the lamports that crossed, and the
+        // clearing's fee is that fee.
+        let x = flow_audit(&pool, &pre_flow, &t.state, &paid.clear, &caps);
+        assert_eq!((x.crossed, x.ladder, x.gave, x.owed, x.paid), ([304, 0], false, 6_993_216, 1_245_184, 1_568_725));
+        assert_eq!((x.pool_fee, x.settler_fee, x.reserve_gain, x.reserve), (20_980, 0, [0, 323_541], [0, 323_541]));
+        assert_eq!((fc.fee, x.pool_fee), (20_980, (x.gave * pool.amm.terms.fee.parts).div_ceil(fission::PARTS)));
+        for i in 0..2 {
+            assert_eq!(after[i] - before[i], got[i] - gave[i] + i128::from(x.reserve_gain[i]), "asset {i}");
         }
         // An owner spends what it was paid, as any note.
         let usd = pool.shielded.asset;
@@ -6051,6 +6279,7 @@ mod tests {
 
         // 3. Hybrid batch clears all 3 orders: 2 keeperless orders go to `Pending`, 1 keeper order settles in-block.
         let pre_hybrid = t.state.clone();
+        let buy_keeper_order = buy_keeper.clone();
         let cleared = t.batch(&[], vec![buy_kl, sell_kl, buy_keeper], &[]);
         assert!(cleared.results.iter().all(Result::is_ok), "{:?}", cleared.results);
         assert_eq!(cleared.results[0].as_ref().unwrap()["pendingSelfSettle"], json!(true));
@@ -6068,6 +6297,14 @@ mod tests {
         let clear = *notes_after_clear.pending().get(&buy_escrow).expect("buy escrow pending");
         assert_eq!(notes_after_clear.pending().get(&sell_escrow), Some(&clear));
         assert!(!notes_after_clear.pending().contains_key(&keeper_escrow));
+
+        // Every unit, with two of the three orders not settled yet: what their owners will be paid by the rule is in the account beside the kept order's
+        // notes and the reserve. Eighty grains were bought of the pool, which has its fee.
+        let MempoolAction::FlowCurveOrder { keeper_cap_hex: Some(kept), .. } = &buy_keeper_order else { unreachable!() };
+        let all_caps = [buy_cap.clone(), sell_cap.clone(), KeeperFillCap::from_bytes(&hex::decode(kept).unwrap()).unwrap()];
+        let x = flow_audit(&pool, &pre_hybrid, &t.state, &clear, &all_caps);
+        assert_eq!((x.crossed, x.ladder, x.gave, x.owed, x.paid, x.pool_fee), ([80, 0], false, 1_840_320, 327_680, 412_827, 5_521));
+        assert_eq!((x.reserve, t.state.cleared.as_ref().unwrap().fee), ([0, 85_147], 5_521));
 
         // Verify `flow_pending_base` authenticates `View::shown()[..50]`.
         let mut pending_buf = Vec::new();
