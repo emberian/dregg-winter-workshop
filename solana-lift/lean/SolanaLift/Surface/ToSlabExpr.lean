@@ -308,29 +308,31 @@ theorem jccF_holds (hi : s.Inv []) (op : JmpCond) {x y : SlabLin} (hx : x.Bounde
 
 /-! ## Contexts -/
 
+variable {B : List SlabLin}
+
 /-- The forms are what the variables and the memory hold. -/
-def Sees (G : GuestMem) (σ : Sym) (w : Wit) (e : Env) (M : GuestMem) : Prop :=
-  (∀ x v, σ.env.getD x none = some v → e x = rdW (v.eval w)) ∧ MemIs G σ.mem w M
+def Sees (G : GuestMem) (σ : Sym B) (w : Wit) (e : Env) (M : GuestMem) : Prop :=
+  (∀ x v, σ.env.getD x none = some v → e x = rdW (v.eval w)) ∧ MemIs G σ.list w M
 
-structure Sym.Bounded (n : Nat) (σ : Sym) : Prop where
+structure Sym.Bounded (n : Nat) (σ : Sym B) : Prop where
   env : ∀ x v, σ.env.getD x none = some v → v.Bounded n
-  mem : AllB n σ.mem
+  mem : OverB B n σ.mem
 
-theorem Sym.Bounded.mono {m n : Nat} {σ : Sym} (h : σ.Bounded m) (hn : m ≤ n) : σ.Bounded n :=
+theorem Sym.Bounded.mono {m n : Nat} {σ : Sym B} (h : σ.Bounded m) (hn : m ≤ n) : σ.Bounded n :=
   ⟨fun x v e => lin_bounded_mono (h.env x v e) hn, h.mem.mono hn⟩
 
-theorem Sees.stable {G : GuestMem} {n : Nat} {σ : Sym} (h : σ.Bounded n) (e : Env) (M : GuestMem) : Stable n fun w => Sees G σ w e M :=
-  fun _ _ a k => ⟨fun x v hv => by rw [k.1 x v hv, lin_congr (h.env x v hv) a], k.2.congr h.mem a⟩
+theorem Sees.stable {G : GuestMem} {n : Nat} {σ : Sym B} (h : σ.Bounded n) (e : Env) (M : GuestMem) : Stable n fun w => Sees G σ w e M :=
+  fun _ _ a k => ⟨fun x v hv => by rw [k.1 x v hv, lin_congr (h.env x v hv) a], k.2.congr h.mem.all a⟩
 
-theorem get_ok {σ : Sym} {x : Var} {v : SlabLin} (h : σ.get x = .ok v) : σ.env.getD x none = some v := by
+theorem get_ok {σ : Sym B} {x : Var} {v : SlabLin} (h : σ.get x = .ok v) : σ.env.getD x none = some v := by
   unfold Sym.get at h
   split at h
   · rename_i e; cases h; exact e
   · cases h
 
 /-- The place of an address, in every state that the compiler's knowledge fits. -/
-theorem place_ok {σ : Sym} {w : MemWidth} {b : Var} {o i : Nat} (h : σ.place w b o = .ok i) :
-    i + len w ≤ 8 * σ.mem.length ∧ ∀ (G : GuestMem) (z : Wit) (e : Env) (M : GuestMem), Sees G σ z e M →
+theorem place_ok {σ : Sym B} {w : MemWidth} {b : Var} {o i : Nat} (h : σ.place w b o = .ok i) :
+    i + len w ≤ 8 * B.length ∧ ∀ (G : GuestMem) (z : Wit) (e : Env) (M : GuestMem), Sees G σ z e M →
       0x400000000 ≤ (addr e b o).toNat ∧ (addr e b o).toNat - 0x400000000 = i := by
   unfold Sym.place at h
   obtain ⟨v, hv, h⟩ := bind_ok.mp h
@@ -350,7 +352,7 @@ theorem place_ok {σ : Sym} {w : MemWidth} {b : Var} {o i : Nat} (h : σ.place w
 
 /-! ## Expressions -/
 
-theorem exprF_holds {G : GuestMem} (F : Flat G) {σ : Sym} (e : Env) (M : GuestMem) : ∀ (a : E) {m : SlabLin} {s : St} {r : SlabLin × St} {K : Wit → Prop},
+theorem exprF_holds {G : GuestMem} (F : Flat G) {σ : Sym B} (e : Env) (M : GuestMem) : ∀ (a : E) {m : SlabLin} {s : St} {r : SlabLin × St} {K : Wit → Prop},
     exprF σ m a s = .ok r → s.Inv [] → m.Bounded s.next → σ.Bounded s.next → Stable s.next K → (∀ w, K w → Sees G σ w e M) →
     Holds rdW K m s r (a.eval e M)
   | .lit c, m, s, r, K, h, hi, _, _, _, _ => by
@@ -365,7 +367,7 @@ theorem exprF_holds {G : GuestMem} (F : Flat G) {σ : Sym} (e : Env) (M : GuestM
     refine .of_yields (loadF_yields hi hσ.mem w h1) fun z k => ?_
     obtain ⟨a1, a2⟩ := h2 G z e M (hk z k)
     show M.load w (addr e b o) = _
-    rw [load_is F (hk z k).2 w a1 (by rw [a2]; exact h1), a2]
+    rw [load_is F (hk z k).2 w a1 (by rw [a2, Sym.list, list_length]; exact h1), a2, Sym.list]
   | .bin op a b, m, s, r, K, h, hi, hm, hσ, hK, hk => by
     obtain ⟨x, hx, h⟩ := bind_ok.mp h
     obtain ⟨y, hy, rfl⟩ := map_ok.mp h
@@ -462,7 +464,7 @@ theorem armF_ext (hi : s.Inv []) (hm : m.Bounded s.next) {t : SlabLin} (ht : t.B
   · show m.eval w ^^^ (m.eval w &&& ones) = m.eval w &&& 0#64
     rw [show m.eval w &&& ones = m.eval w from BitVec.and_allOnes, BitVec.xor_self, BitVec.and_zero]
 
-theorem condF_holds {G : GuestMem} (F : Flat G) {σ : Sym} (e : Env) (M : GuestMem) : ∀ (c : C) {m : SlabLin} {s : St} {r : SlabLin × St} {K : Wit → Prop},
+theorem condF_holds {G : GuestMem} (F : Flat G) {σ : Sym B} (e : Env) (M : GuestMem) : ∀ (c : C) {m : SlabLin} {s : St} {r : SlabLin × St} {K : Wit → Prop},
     condF σ c m s = .ok r → s.Inv [] → m.Bounded s.next → σ.Bounded s.next → Stable s.next K → (∀ w, K w → Sees G σ w e M) →
     Holds Slab.top K m s r (c.eval e M)
   | .cmp op a b, m, s, r, K, h, hi, hm, hσ, hK, hk => by

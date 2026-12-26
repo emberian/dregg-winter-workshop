@@ -14,7 +14,7 @@ open SolanaLift.Asm (Flat)
 
 set_option autoImplicit false
 
-variable {G : GuestMem} {K : Wit → Prop} {m : SlabLin} {s : St}
+variable {B : List SlabLin} {G : GuestMem} {K : Wit → Prop} {m : SlabLin} {s : St}
 
 theorem good_seq {f g : Env → GuestMem → End} {e : Env} {M : GuestMem} (h : Good (seqE f g e M)) : Good (f e M) := by
   cases c : f e M with
@@ -31,11 +31,11 @@ theorem MemIs.of_eq {cs cs' : List SlabLin} {w : Wit} {M : GuestMem} (h : MemIs 
   exact ⟨by rw [l]; exact h.1, by rw [e]; exact h.2⟩
 
 /-- What is known of a witness after both parts of a sequence of which the first may have ended the program. -/
-def SeqAt (G : GuestMem) (g t : SlabLin) (σ1 : Sym) (o : Option (Sym × SlabLin)) (r : End) (w : Wit) : Prop :=
+def SeqAt (G : GuestMem) (g t : SlabLin) (σ1 : Sym B) (o : Option (Sym B × SlabLin)) (r : End) (w : Wit) : Prop :=
   g.eval w = maskOf (Slab.top (t.eval w)) ∧
-    ((Slab.top (t.eval w) = true ∧ ∃ M, r = .done (.ok M) ∧ MemIs G σ1.mem w M) ∨ (Slab.top (t.eval w) = false ∧ Post G o r w))
+    ((Slab.top (t.eval w) = true ∧ ∃ M, r = .done (.ok M) ∧ MemIs G σ1.list w M) ∨ (Slab.top (t.eval w) = false ∧ Post G o r w))
 
-theorem seqX_execs {A B : Step} {f g : Env → GuestMem → End} (hA : Execs G A f) (hB : Execs G B g) : Execs G (seqX A B) (seqE f g) := by
+theorem seqX_execs {X Y : Step B} {f g : Env → GuestMem → End} (hA : Execs G X f) (hB : Execs G Y g) : Execs G (seqX X Y) (seqE f g) := by
   intro m σ s o h hi hm hσ
   obtain ⟨p, hp, h⟩ := bind_ok.mp h
   obtain ⟨ba, ra⟩ := hA hp hi hm hσ
@@ -77,14 +77,14 @@ theorem seqX_execs {A B : Step} {f g : Env → GuestMem → End} (hA : Execs G A
     have both : ∀ (e : Env) (M : GuestMem) (K : Wit → Prop), Stable s.next K → (∀ w, K w → Sees G σ w e M) →
         Runs K m s q.2 (Good (seqE f g e M)) (SeqAt G (armF m t p.2).1 t σ1 q.1 (seqE f g e M)) := fun e M K hK hk => by
       let K2 : Option (Env × GuestMem) → Wit → Prop := fun i w => match i with
-        | none => K w ∧ Slab.top (t.eval w) = true ∧ ∃ M1, f e M = .done (.ok M1) ∧ MemIs G σ1.mem w M1
+        | none => K w ∧ Slab.top (t.eval w) = true ∧ ∃ M1, f e M = .done (.ok M1) ∧ MemIs G σ1.list w M1
         | some i => K w ∧ Slab.top (t.eval w) = false ∧ f e M = .next i.1 i.2 ∧ Sees G σ1 w i.1 i.2
       have st : ∀ i, Stable p.2.next (K2 i) := fun i w w' a k => by
         have ht := lin_congr bt a
         cases i with
         | none =>
           obtain ⟨k0, k1, M1, k2, k3⟩ := k
-          exact ⟨hK.mono xa.le _ _ a k0, by rw [ht]; exact k1, M1, k2, k3.congr bσ.mem a⟩
+          exact ⟨hK.mono xa.le _ _ a k0, by rw [ht]; exact k1, M1, k2, k3.congr bσ.mem.all a⟩
         | some i => exact ⟨hK.mono xa.le _ _ a k.1, by rw [ht]; exact k.2.1, k.2.2.1, Sees.stable bσ _ _ _ _ a k.2.2.2⟩
       have h0 : Ext [] p.2 (armF m t p.2).2.2 (fun _ => True) fun w => (xorF m (armF m t p.2).2.1).eval w = m.eval w &&& maskOf (!Slab.top (t.eval w)) ∧
           (armF m t p.2).1.eval w = maskOf (Slab.top (t.eval w)) := a1.weaken (fun _ _ h => h) fun w _ q => ⟨q.2.2, q.1⟩
@@ -121,35 +121,32 @@ theorem seqX_execs {A B : Step} {f g : Env → GuestMem → End} (hA : Execs G A
     · rename_i σ2 u e1
       rw [e1] at bb
       obtain ⟨bσ2, bu⟩ := bb
-      split at h
-      · rename_i hl
-        cases h
-        obtain ⟨m1, m2⟩ := muxMem_ext xb.inv (lin_bounded_mono a2 xb.le) (bσ.mem.mono l3) bσ2.mem hl
-        obtain ⟨m3, m4⟩ := orF_yields noTables m1.inv (lin_bounded_mono bt (Nat.le_trans l3 m1.le)) (lin_bounded_mono bu m1.le)
-        refine ⟨⟨⟨fun x v hv => lin_bounded_mono (bσ2.env x v hv) (Nat.le_trans m1.le m3.le), m2.mono m3.le⟩, m4⟩, fun e M K hK hk =>
-          (both e M K hK hk).post (m1.andThen m3 fun w a b => And.intro a b) fun w _ q z => ?_⟩
-        obtain ⟨z1, z2⟩ := z
-        have z1 := z1 _ q.1
-        dsimp only at z2
-        show Post G (some (_, _)) _ w
-        rw [Post, z2, show Slab.top (t.eval w ||| u.eval w) = (Slab.top (t.eval w) || Slab.top (u.eval w)) from BitVec.getLsbD_or]
-        rcases q.2 with ⟨k1, M1, k2, k3⟩ | ⟨k1, k⟩
-        · rw [k1] at z1 ⊢
+      cases h
+      obtain ⟨m1, m2⟩ := muxMem_ext xb.inv (lin_bounded_mono a2 xb.le) (bσ.mem.mono l3) bσ2.mem
+      obtain ⟨m3, m4⟩ := orF_yields noTables m1.inv (lin_bounded_mono bt (Nat.le_trans l3 m1.le)) (lin_bounded_mono bu m1.le)
+      refine ⟨⟨⟨fun x v hv => lin_bounded_mono (bσ2.env x v hv) (Nat.le_trans m1.le m3.le), m2.mono m3.le⟩, m4⟩, fun e M K hK hk =>
+        (both e M K hK hk).post (m1.andThen m3 fun w a b => And.intro a b) fun w _ q z => ?_⟩
+      obtain ⟨z1, z2⟩ := z
+      have z1 := z1 _ q.1
+      dsimp only at z2
+      show Post G (some (_, _)) _ w
+      rw [Post, z2, show Slab.top (t.eval w ||| u.eval w) = (Slab.top (t.eval w) || Slab.top (u.eval w)) from BitVec.getLsbD_or]
+      rcases q.2 with ⟨k1, M1, k2, k3⟩ | ⟨k1, k⟩
+      · rw [k1] at z1 ⊢
+        exact ⟨M1, k2, k3.of_eq z1⟩
+      · rw [k1] at z1 ⊢
+        rw [e1, Post] at k
+        rw [Bool.false_or]
+        by_cases c : Slab.top (u.eval w) = true
+        · rw [ite_eq_left c] at k ⊢
+          obtain ⟨M1, k2, k3⟩ := k
           exact ⟨M1, k2, k3.of_eq z1⟩
-        · rw [k1] at z1 ⊢
-          rw [e1, Post] at k
-          rw [Bool.false_or]
-          by_cases c : Slab.top (u.eval w) = true
-          · rw [ite_eq_left c] at k ⊢
-            obtain ⟨M1, k2, k3⟩ := k
-            exact ⟨M1, k2, k3.of_eq z1⟩
-          · rw [ite_eq_right c] at k ⊢
-            obtain ⟨e2, M1, k2, k3⟩ := k
-            exact ⟨e2, M1, k2, k3.1, k3.2.of_eq z1⟩
-      · cases h
+        · rw [ite_eq_right c] at k ⊢
+          obtain ⟨e2, M1, k2, k3⟩ := k
+          exact ⟨e2, M1, k2, k3.1, k3.2.of_eq z1⟩
 
-theorem iteX_execs (F : Flat G) (L : Var → Bool) (c : C) {A B : Step} {f g : Env → GuestMem → End} (hA : Execs G A f) (hB : Execs G B g) :
-    Execs G (iteX L c A B) (iteE c f g) := by
+theorem iteX_execs (F : Flat G) (L : Var → Bool) (c : C) {X Y : Step B} {f g : Env → GuestMem → End} (hA : Execs G X f) (hB : Execs G Y g) :
+    Execs G (iteX L c X Y) (iteE c f g) := by
   intro m σ s o h hi hm hσ
   obtain ⟨t, ht, h⟩ := bind_ok.mp h
   have hc := fun e M K hK hk => condF_holds F (K := K) e M c ht hi hm hσ hK hk
@@ -223,61 +220,58 @@ theorem iteX_execs (F : Flat G) (L : Var → Bool) (c : C) {A B : Step} {f g : E
       rw [e2] at bb
       obtain ⟨bσ1, bt1⟩ := ba
       obtain ⟨bσ2, bt2⟩ := bb
-      split at h
-      · rename_i hl
-        cases h
-        have bg := lin_bounded_mono a2 (Nat.le_trans xa.le xb.le)
-        obtain ⟨m1, m2⟩ := muxMem_ext xb.inv bg (bσ1.mem.mono xb.le) bσ2.mem hl
-        obtain ⟨m3, m4⟩ := joinEnv_ext L m1.inv (t1 := t1) (t2 := t2) (lin_bounded_mono bg m1.le) (EnvB.mono bσ1.env (Nat.le_trans xb.le m1.le)) (EnvB.mono bσ2.env m1.le)
-        have bt1' := lin_bounded_mono bt1 (Nat.le_trans xb.le (Nat.le_trans m1.le m3.le))
-        have bt2' := lin_bounded_mono bt2 (Nat.le_trans m1.le m3.le)
-        obtain ⟨m5, m6⟩ := andF_yields noTables m3.inv (lin_bounded_mono bg (Nat.le_trans m1.le m3.le)) (bounded_xorF bt1' bt2')
-        refine ⟨⟨⟨EnvB.mono m4 m5.le, m2.mono (Nat.le_trans m3.le m5.le)⟩, bounded_xorF (lin_bounded_mono bt2' m5.le) m6⟩, fun e M K hK hs =>
-          (both e M K hK hs).post ((m1.andThen m3 fun w a b => And.intro a b).andThen m5 fun w a b => And.intro a b) fun w _ z y => ?_⟩
-        obtain ⟨⟨y1, y2⟩, y3⟩ := y
-        obtain ⟨z1, z2⟩ := z
-        have y1 := y1 _ z1
-        have y2 := y2 _ z1
-        dsimp only at y3
-        have key : (xorF t2 (andF (armF m t.1 t.2).1 (xorF t1 t2) (joinEnv L (armF m t.1 t.2).1 t1 t2 σ1.env σ2.env (muxMem (armF m t.1 t.2).1 σ1.mem σ2.mem q.2).2).2).1).eval w =
-            if Slab.top (t.1.eval w) then t1.eval w else t2.eval w := by rw [xorF_eval, y3, z1, xorF_eval, mux_word]
-        show Post G (some (_, _)) _ w
-        rw [Post, key]
-        by_cases c : Slab.top (t.1.eval w) = true
-        · rw [ite_eq_left c, e1, Post] at z2
-          rw [ite_eq_left c]
-          rw [c] at y1 y2
-          by_cases d : Slab.top (t1.eval w) = true
-          · rw [ite_eq_left d] at z2 ⊢
-            obtain ⟨M1, k2, k3⟩ := z2
-            exact ⟨M1, k2, k3.of_eq y1⟩
-          · rw [ite_eq_right d] at z2 ⊢
-            obtain ⟨e', M1, k2, k3⟩ := z2
-            refine ⟨e', M1, k2, fun x v hv => ?_, k3.2.of_eq y1⟩
-            obtain ⟨u, u1, u2⟩ := y2 (by simpa using d) x v hv
-            rw [u2]; exact k3.1 x u u1
-        · rw [ite_eq_right c, e2, Post] at z2
-          rw [ite_eq_right c]
-          have c' : Slab.top (t.1.eval w) = false := by simpa using c
-          rw [c'] at y1 y2
-          by_cases d : Slab.top (t2.eval w) = true
-          · rw [ite_eq_left d] at z2 ⊢
-            obtain ⟨M1, k2, k3⟩ := z2
-            exact ⟨M1, k2, k3.of_eq y1⟩
-          · rw [ite_eq_right d] at z2 ⊢
-            obtain ⟨e', M1, k2, k3⟩ := z2
-            refine ⟨e', M1, k2, fun x v hv => ?_, k3.2.of_eq y1⟩
-            obtain ⟨u, u1, u2⟩ := y2 (by simpa using d) x v hv
-            rw [u2]; exact k3.1 x u u1
-      · cases h
+      cases h
+      have bg := lin_bounded_mono a2 (Nat.le_trans xa.le xb.le)
+      obtain ⟨m1, m2⟩ := muxMem_ext xb.inv bg (bσ1.mem.mono xb.le) bσ2.mem
+      obtain ⟨m3, m4⟩ := joinEnv_ext L m1.inv (t1 := t1) (t2 := t2) (lin_bounded_mono bg m1.le) (EnvB.mono bσ1.env (Nat.le_trans xb.le m1.le)) (EnvB.mono bσ2.env m1.le)
+      have bt1' := lin_bounded_mono bt1 (Nat.le_trans xb.le (Nat.le_trans m1.le m3.le))
+      have bt2' := lin_bounded_mono bt2 (Nat.le_trans m1.le m3.le)
+      obtain ⟨m5, m6⟩ := andF_yields noTables m3.inv (lin_bounded_mono bg (Nat.le_trans m1.le m3.le)) (bounded_xorF bt1' bt2')
+      refine ⟨⟨⟨EnvB.mono m4 m5.le, m2.mono (Nat.le_trans m3.le m5.le)⟩, bounded_xorF (lin_bounded_mono bt2' m5.le) m6⟩, fun e M K hK hs =>
+        (both e M K hK hs).post ((m1.andThen m3 fun w a b => And.intro a b).andThen m5 fun w a b => And.intro a b) fun w _ z y => ?_⟩
+      obtain ⟨⟨y1, y2⟩, y3⟩ := y
+      obtain ⟨z1, z2⟩ := z
+      have y1 := y1 _ z1
+      have y2 := y2 _ z1
+      dsimp only at y3
+      have key : (xorF t2 (andF (armF m t.1 t.2).1 (xorF t1 t2) (joinEnv L (armF m t.1 t.2).1 t1 t2 σ1.env σ2.env (muxMem B (armF m t.1 t.2).1 σ1.mem σ2.mem q.2).2).2).1).eval w =
+          if Slab.top (t.1.eval w) then t1.eval w else t2.eval w := by rw [xorF_eval, y3, z1, xorF_eval, mux_word]
+      show Post G (some (_, _)) _ w
+      rw [Post, key]
+      by_cases c : Slab.top (t.1.eval w) = true
+      · rw [ite_eq_left c, e1, Post] at z2
+        rw [ite_eq_left c]
+        rw [c] at y1 y2
+        by_cases d : Slab.top (t1.eval w) = true
+        · rw [ite_eq_left d] at z2 ⊢
+          obtain ⟨M1, k2, k3⟩ := z2
+          exact ⟨M1, k2, k3.of_eq y1⟩
+        · rw [ite_eq_right d] at z2 ⊢
+          obtain ⟨e', M1, k2, k3⟩ := z2
+          refine ⟨e', M1, k2, fun x v hv => ?_, k3.2.of_eq y1⟩
+          obtain ⟨u, u1, u2⟩ := y2 (by simpa using d) x v hv
+          rw [u2]; exact k3.1 x u u1
+      · rw [ite_eq_right c, e2, Post] at z2
+        rw [ite_eq_right c]
+        have c' : Slab.top (t.1.eval w) = false := by simpa using c
+        rw [c'] at y1 y2
+        by_cases d : Slab.top (t2.eval w) = true
+        · rw [ite_eq_left d] at z2 ⊢
+          obtain ⟨M1, k2, k3⟩ := z2
+          exact ⟨M1, k2, k3.of_eq y1⟩
+        · rw [ite_eq_right d] at z2 ⊢
+          obtain ⟨e', M1, k2, k3⟩ := z2
+          refine ⟨e', M1, k2, fun x v hv => ?_, k3.2.of_eq y1⟩
+          obtain ⟨u, u1, u2⟩ := y2 (by simpa using d) x v hv
+          rw [u2]; exact k3.1 x u u1
 
-theorem whileX_execs (F : Flat G) (L : Var → Bool) (c : C) {B : Step} {f : Env → GuestMem → End} (hB : Execs G B f) :
-    ∀ n, Execs G (whileX L c B n) (turns (fun again => iteE c (seqE f again) .next) n)
+theorem whileX_execs (F : Flat G) (L : Var → Bool) (c : C) {X : Step B} {f : Env → GuestMem → End} (hB : Execs G X f) :
+    ∀ n, Execs G (whileX L c X n) (turns (fun again => iteE c (seqE f again) .next) n)
   | 0 => refuseX_execs fun _ _ => not_good_more
   | n + 1 => iteX_execs F L c (seqX_execs hB (whileX_execs F L c hB n)) skipX_execs
 
-theorem repeatX_execs (F : Flat G) (L : Var → Bool) (c : C) {B : Step} {f : Env → GuestMem → End} (hB : Execs G B f) :
-    ∀ n, Execs G (repeatX L B c n) (turns (fun again => seqE f (iteE c again .next)) n)
+theorem repeatX_execs (F : Flat G) (L : Var → Bool) (c : C) {X : Step B} {f : Env → GuestMem → End} (hB : Execs G X f) :
+    ∀ n, Execs G (repeatX L X c n) (turns (fun again => seqE f (iteE c again .next)) n)
   | 0 => refuseX_execs fun _ _ => not_good_more
   | n + 1 => seqX_execs hB (iteX_execs F L c (repeatX_execs F L c hB n) skipX_execs)
 
@@ -285,7 +279,7 @@ theorem repeatX_execs (F : Flat G) (L : Var → Bool) (c : C) {B : Step} {f : En
 def noCalls : Runtime := fun _ _ _ => none
 
 /-- **Every statement.** -/
-theorem stepOf_execs (F : Flat G) (N : Nat) : ∀ (s : S) (out : Nat), Execs G (stepOf N s out) (s.eval noCalls N)
+theorem stepOf_execs (F : Flat G) (N : Nat) : ∀ (s : S) (out : Nat), Execs G (stepOf B N s out) (s.eval noCalls N)
   | .skip, _ => skipX_execs.congr fun _ _ => rfl
   | .set x a, _ => setX_execs F noCalls N x a
   | .st w b o a, _ => storeX_execs F noCalls N w b o a

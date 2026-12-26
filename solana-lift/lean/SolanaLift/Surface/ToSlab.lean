@@ -2,7 +2,7 @@
 import SolanaLift.Surface.Artifact
 import SolanaLift.Surface.Cells
 import Dsig.Compiler.SlabWide
-import Dsig.Compiler.SlabRun
+import Dsig.Compiler.SlabSlim
 
 /-!
 # Programs of the surface language as slab circuits
@@ -19,7 +19,7 @@ count is fixed is unrolled as often as it runs. Any other loop is unrolled `N` t
 statement's meaning, and what would need more has no witness.
 
 Both arms of a condition that is no constant are compiled, each under a mask form that is all ones where the arm runs.
-A test in an arm is one row, `¬test ∧ mask = 0`. Afterwards the words and variables on which the arms differ take a row
+A test in an arm is one row, `¬test ∧ mask = 0`, and `SlabSlim.slim` puts sixty-four of them into one. Afterwards the words and variables on which the arms differ take a row
 each; of the variables only those that are read later (`S.live`), and one that `S.live` leaves out by mistake makes
 the compiler refuse, not the circuit wrong.
 
@@ -83,21 +83,44 @@ def Layout.called (accounts : List AccountCells) (data program : List Cell) : La
 namespace ToSlab
 open Dsig.Compiler.WRegion Dsig.Compiler.WRegion.Slab
 
-/-! ## Memory -/
+/-! ## Memory
+
+The region's words are a list `B` that never changes and the places written since: a program writes few words of the
+thousands that an account has. -/
+
+/-- The words written, by place, in order. -/
+abbrev Over := List (Nat × SlabLin)
+
+def Over.find : Over → Nat → Option SlabLin
+  | [], _ => none
+  | (j, c) :: l, i => if j = i then some c else find l i
+
+/-- The word at place `i`. -/
+def Over.at (B : List SlabLin) (O : Over) (i : Nat) : SlabLin :=
+  match O.find i with
+  | some c => c
+  | none => B.getD i SlabLin.zero
+
+def Over.put : Over → Nat → SlabLin → Over
+  | [], i, c => [(i, c)]
+  | (j, d) :: l, i, c => if i < j then (i, c) :: (j, d) :: l else if j = i then (i, c) :: l else (j, d) :: put l i c
+
+/-- All the words. -/
+def Over.list (B : List SlabLin) (O : Over) : List SlabLin := (List.range B.length).map (O.at B)
 
 /-- Bits `start .. start + n - 1` of the result, cyclically, are the bits `rot` further on; the others are 0. -/
 def pick (rot start n : Nat) : SlabShiftOp :=
   .rsm ⟨rot % 64, Nat.mod_lt _ (by decide)⟩ 0 ⟨6, ⟨start % 64, Nat.mod_lt _ (by decide)⟩, ⟨(n - 1) % 64, Nat.mod_lt _ (by decide)⟩⟩
 
-/-- The `w` bytes at offset `o` of the words `cs`. -/
-def loadF (cs : List SlabLin) (w : MemWidth) (o : Nat) (s : St) : SlabLin × St :=
+/-- The `w` bytes at offset `o` of the words. -/
+def loadF (B : List SlabLin) (O : Over) (w : MemWidth) (o : Nat) (s : St) : SlabLin × St :=
   let c := o / 8
   let r := 8 * (o % 8)
   let n := 8 * len w
-  if r = 0 ∧ n = 64 then (cs.getD c SlabLin.zero, s) else
-  let a := shiftF (pick r 0 (min n (64 - r))) (cs.getD c SlabLin.zero) s
+  if r = 0 ∧ n = 64 then (O.at B c, s) else
+  let a := shiftF (pick r 0 (min n (64 - r))) (O.at B c) s
   if r + n ≤ 64 then a else
-  let b := shiftF (pick r (64 - r) (r + n - 64)) (cs.getD (c + 1) SlabLin.zero) a.2
+  let b := shiftF (pick r (64 - r) (r + n - 64)) (O.at B (c + 1)) a.2
   tidy (xorF a.1 b.1) b.2
 
 /-- `c` with bits `start .. start + n - 1` those of `v` from `rot` further on. -/
@@ -108,35 +131,40 @@ def putF (c v : SlabLin) (rot start n : Nat) (s : St) : SlabLin × St :=
   tidy (xorF a.1 b.1) b.2
 
 /-- The words after a store of `w` bytes of `v` at offset `o`. -/
-def storeF (cs : List SlabLin) (w : MemWidth) (o : Nat) (v : SlabLin) (s : St) : List SlabLin × St :=
+def storeF (B : List SlabLin) (O : Over) (w : MemWidth) (o : Nat) (v : SlabLin) (s : St) : Over × St :=
   let c := o / 8
   let r := 8 * (o % 8)
   let n := 8 * len w
-  let a := putF (cs.getD c SlabLin.zero) v ((64 - r) % 64) r (min n (64 - r)) s
-  let cs := cs.set c a.1
-  if r + n ≤ 64 then (cs, a.2) else
-  let b := putF (cs.getD (c + 1) SlabLin.zero) v (64 - r) 0 (r + n - 64) a.2
-  (cs.set (c + 1) b.1, b.2)
+  let a := putF (O.at B c) v ((64 - r) % 64) r (min n (64 - r)) s
+  let O := O.put c a.1
+  if r + n ≤ 64 then (O, a.2) else
+  let b := putF (O.at B (c + 1)) v (64 - r) 0 (r + n - 64) a.2
+  (O.put (c + 1) b.1, b.2)
 
 /-! ## Expressions -/
 
-/-- What the compiler knows where it stands: the forms of the variables that are needed, and of the region's words. -/
-structure Sym where
+/-- What the compiler knows where it stands: the forms of the variables that are needed, and of the region's words, of
+which `B` are the first. -/
+structure Sym (B : List SlabLin) where
   env : List (Option SlabLin)
-  mem : List SlabLin
+  mem : Over
 
-def Sym.get (σ : Sym) (x : Var) : Except String SlabLin :=
+variable {B : List SlabLin}
+
+def Sym.list (σ : Sym B) : List SlabLin := σ.mem.list B
+
+def Sym.get (σ : Sym B) (x : Var) : Except String SlabLin :=
   match σ.env.getD x none with
   | some v => .ok v
   | none => .error s!"variable {x} is not known"
 
 /-- The offset in the region of `w` bytes at `b + o`. -/
-def Sym.place (σ : Sym) (w : MemWidth) (b : Var) (o : Nat) : Except String Nat :=
+def Sym.place (σ : Sym B) (w : MemWidth) (b : Var) (o : Nat) : Except String Nat :=
   (σ.get b).bind fun v => match const? v with
   | none => .error s!"the address in variable {b} is not fixed by the layout"
   | some a =>
     let x := (UInt64.ofBitVec a + UInt64.ofNat o).toNat
-    if 0x400000000 ≤ x ∧ x - 0x400000000 + len w ≤ 8 * σ.mem.length then .ok (x - 0x400000000)
+    if 0x400000000 ≤ x ∧ x - 0x400000000 + len w ≤ 8 * B.length then .ok (x - 0x400000000)
     else .error s!"address {x} is not in the region"
 
 /-- The result of an operation that has to be defined where the mask `m` is all ones. -/
@@ -162,10 +190,10 @@ def binF (m : SlabLin) (op : Bin) (x y : SlabLin) (s : St) : SlabLin × St :=
   | .sar => shiftC .asr x y s
 
 /-- The form of an expression, whose tests have to hold where `m` is all ones. -/
-def exprF (σ : Sym) (m : SlabLin) : E → St → Except String (SlabLin × St)
+def exprF (σ : Sym B) (m : SlabLin) : E → St → Except String (SlabLin × St)
   | .lit c, s => .ok (SlabLin.const c.toBitVec, s)
   | .var x, s => (σ.get x).map fun v => (v, s)
-  | .ld w b o, s => (σ.place w b o).map fun i => loadF σ.mem w i s
+  | .ld w b o, s => (σ.place w b o).map fun i => loadF B σ.mem w i s
   | .bin op a b, s => (exprF σ m a s).bind fun x => (exprF σ m b x.2).map fun y => binF m op x.1 y.1 y.2
   | .md r a b d, s => (exprF σ m a s).bind fun x => (exprF σ m b x.2).bind fun y => (exprF σ m d y.2).map fun z =>
       tryF m (mulDivC (decide (r = .up)) x.1 y.1 z.1 z.2)
@@ -191,7 +219,7 @@ def armF (m t : SlabLin) (s : St) : SlabLin × SlabLin × St :=
   (g.1, a.1, a.2)
 
 /-- A form whose top bit is the condition. -/
-def condF (σ : Sym) : C → SlabLin → St → Except String (SlabLin × St)
+def condF (σ : Sym B) : C → SlabLin → St → Except String (SlabLin × St)
   | .cmp op a b, m, s => (exprF σ m a s).bind fun x => (exprF σ m b x.2).map fun y => jccF op x.1 y.1 y.2
   | .and a b, m, s => (condF σ a m s).bind fun t => match const? t.1 with
     | some c => if Slab.top c then condF σ b m t.2 else .ok (SlabLin.const 0#64, t.2)
@@ -208,37 +236,48 @@ def condF (σ : Sym) : C → SlabLin → St → Except String (SlabLin × St)
 
 /-- What a piece of code leaves: where it goes on, or ends the program by accepting (the top bit of the second form).
 Nothing, when it does neither for any input. -/
-abbrev Out := Option (Sym × SlabLin) × St
+abbrev Out (B : List SlabLin) := Option (Sym B × SlabLin) × St
 
 /-- A piece of code that runs where the mask is all ones. -/
-abbrev Step := SlabLin → Sym → St → Except String Out
+abbrev Step (B : List SlabLin) := SlabLin → Sym B → St → Except String (Out B)
 
-def skipX : Step := fun _ σ s => .ok (some (σ, SlabLin.const 0#64), s)
-def acceptX : Step := fun _ σ s => .ok (some (σ, SlabLin.const ones), s)
+def skipX : Step B := fun _ σ s => .ok (some (σ, SlabLin.const 0#64), s)
+def acceptX : Step B := fun _ σ s => .ok (some (σ, SlabLin.const ones), s)
 /-- The mask is 0. -/
-def refuseX : Step := fun m _ s => .ok (none, disjoint m (SlabLin.const ones) s)
+def refuseX : Step B := fun m _ s => .ok (none, disjoint m (SlabLin.const ones) s)
 
-def setX (x : Var) (a : E) : Step := fun m σ s =>
+def setX (x : Var) (a : E) : Step B := fun m σ s =>
   (exprF σ m a s).bind fun v =>
     if x < σ.env.length then .ok (some ({ σ with env := σ.env.set x (some v.1) }, SlabLin.const 0#64), v.2)
     else .error s!"variable {x} is not below the program's bound"
 
-def storeX (w : MemWidth) (b : Var) (o : Nat) (a : E) : Step := fun m σ s =>
+def storeX (w : MemWidth) (b : Var) (o : Nat) (a : E) : Step B := fun m σ s =>
   (exprF σ m a s).bind fun v => (σ.place w b o).map fun i =>
-    let r := storeF σ.mem w i v.1 v.2
+    let r := storeF B σ.mem w i v.1 v.2
     (some ({ σ with mem := r.1 }, SlabLin.const 0#64), r.2)
 
-def requireX (c : C) : Step := fun m σ s =>
+def requireX (c : C) : Step B := fun m σ s =>
   (condF σ c m s).bind fun t => match const? t.1 with
   | some k => if Slab.top k then skipX m σ t.2 else refuseX m σ t.2
   | none =>
     let b := shiftF (.srl 63) t.1.not t.2
     skipX m σ (disjoint b.1 m b.2)
 
-/-- The words `xs` where the mask `g` is all ones, else `ys`. -/
-def muxMem (g : SlabLin) (xs ys : List SlabLin) (s : St) : List SlabLin × St :=
-  let r := muxAll g (xs.map Val.of) (ys.map Val.of) s
-  (r.1.map Val.form, r.2)
+/-- The word at each of the places `is`: that of `P` where the mask `g` is all ones, else that of `Q`. -/
+def muxAt (B : List SlabLin) (g : SlabLin) (P Q : Over) : List Nat → St → Over × St
+  | [], s => ([], s)
+  | i :: is, s =>
+    let r := valF (mux g (Val.of (P.at B i)) (Val.of (Q.at B i)) s)
+    let q := muxAt B g P Q is r.2
+    ((i, r.1) :: q.1, q.2)
+
+def insertPlace : Nat → List Nat → List Nat
+  | i, [] => [i]
+  | i, j :: l => if i < j then i :: j :: l else if i = j then j :: l else j :: insertPlace i l
+
+/-- The words of `P` where the mask `g` is all ones, else those of `Q`: they differ at most where one was written. -/
+def muxMem (B : List SlabLin) (g : SlabLin) (P Q : Over) (s : St) : Over × St :=
+  muxAt B g P Q (Q.foldl (fun is c => insertPlace c.1 is) (P.map (·.1))) s
 
 /-- The same for one variable, if it is needed or both arms agree. -/
 def muxOne (need : Bool) (g : SlabLin) (x y : Option SlabLin) (s : St) : Option SlabLin × St :=
@@ -255,50 +294,46 @@ def muxEnv (L : Var → Bool) (g : SlabLin) : Var → List (Option SlabLin) → 
     (r.1 :: q.1, q.2)
   | _, _, _, s => ([], s)
 
-def seqX (A B : Step) : Step := fun m σ s =>
-  (A m σ s).bind fun p => match p.1 with
+def seqX (X Y : Step B) : Step B := fun m σ s =>
+  (X m σ s).bind fun p => match p.1 with
   | none => .ok p
   | some (σ1, t) => match const? t with
-    | some c => if Slab.top c then .ok p else B m σ1 p.2
+    | some c => if Slab.top c then .ok p else Y m σ1 p.2
     | none =>
-      -- `B` runs where `A` has not accepted
+      -- `Y` runs where `X` has not accepted
       let g := armF m t p.2
-      (B (xorF m g.2.1) σ1 g.2.2).bind fun q => match q.1 with
+      (Y (xorF m g.2.1) σ1 g.2.2).bind fun q => match q.1 with
       | none => .ok (some (σ1, SlabLin.const ones), q.2)
       | some (σ2, u) =>
-        if σ1.mem.length = σ2.mem.length then
-          let mm := muxMem g.1 σ1.mem σ2.mem q.2
-          let r := orF t u mm.2
-          .ok (some (⟨σ2.env, mm.1⟩, r.1), r.2)
-        else .error "two memories of different size"
+        let mm := muxMem B g.1 σ1.mem σ2.mem q.2
+        let r := orF t u mm.2
+        .ok (some (⟨σ2.env, mm.1⟩, r.1), r.2)
 
 /-- The variables after a condition: an arm that has ended the program has none that are read. -/
 def joinEnv (L : Var → Bool) (g t1 t2 : SlabLin) (e1 e2 : List (Option SlabLin)) (s : St) : List (Option SlabLin) × St :=
   if const? t1 = some ones then (e2, s) else if const? t2 = some ones then (e1, s) else muxEnv L g 0 e1 e2 s
 
-def iteX (L : Var → Bool) (c : C) (A B : Step) : Step := fun m σ s =>
+def iteX (L : Var → Bool) (c : C) (X Y : Step B) : Step B := fun m σ s =>
   (condF σ c m s).bind fun t => match const? t.1 with
-  | some k => if Slab.top k then A m σ t.2 else B m σ t.2
+  | some k => if Slab.top k then X m σ t.2 else Y m σ t.2
   | none =>
     let g := armF m t.1 t.2
-    (A g.2.1 σ g.2.2).bind fun p => (B (xorF m g.2.1) σ p.2).bind fun q => match p.1, q.1 with
+    (X g.2.1 σ g.2.2).bind fun p => (Y (xorF m g.2.1) σ p.2).bind fun q => match p.1, q.1 with
     | none, y => .ok (y, q.2)
     | some x, none => .ok (some x, q.2)
     | some (σ1, t1), some (σ2, t2) =>
-      if σ1.mem.length = σ2.mem.length then
-        let mm := muxMem g.1 σ1.mem σ2.mem q.2
-        let ee := joinEnv L g.1 t1 t2 σ1.env σ2.env mm.2
-        let tt := andF g.1 (xorF t1 t2) ee.2
-        .ok (some (⟨ee.1, mm.1⟩, xorF t2 tt.1), tt.2)
-      else .error "two memories of different size"
+      let mm := muxMem B g.1 σ1.mem σ2.mem q.2
+      let ee := joinEnv L g.1 t1 t2 σ1.env σ2.env mm.2
+      let tt := andF g.1 (xorF t1 t2) ee.2
+      .ok (some (⟨ee.1, mm.1⟩, xorF t2 tt.1), tt.2)
 
-def whileX (L : Var → Bool) (c : C) (B : Step) : Nat → Step
+def whileX (L : Var → Bool) (c : C) (X : Step B) : Nat → Step B
   | 0 => refuseX
-  | n + 1 => iteX L c (seqX B (whileX L c B n)) skipX
+  | n + 1 => iteX L c (seqX X (whileX L c X n)) skipX
 
-def repeatX (L : Var → Bool) (B : Step) (c : C) : Nat → Step
+def repeatX (L : Var → Bool) (X : Step B) (c : C) : Nat → Step B
   | 0 => refuseX
-  | n + 1 => seqX B (iteX L c (repeatX L B c n) skipX)
+  | n + 1 => seqX X (iteX L c (repeatX L X c n) skipX)
 
 end ToSlab
 
@@ -338,15 +373,15 @@ namespace ToSlab
 open Dsig.Compiler.WRegion Dsig.Compiler.WRegion.Slab
 
 /-- The code of a statement whose loops run `N` rounds at most, when what follows it reads `out`. -/
-def stepOf (N : Nat) : S → Nat → Step
+def stepOf (B : List SlabLin) (N : Nat) : S → Nat → Step B
   | .skip, _ => skipX
   | .set x a, _ => setX x a
   | .st w b o a, _ => storeX w b o a
   | .req c _, _ => requireX c
-  | .seq a b, out => seqX (stepOf N a (b.live out)) (stepOf N b out)
-  | .ite c t e, out => iteX out.testBit c (stepOf N t out) (stepOf N e out)
-  | .while c b, out => whileX out.testBit c (stepOf N b ((S.while c b).live out)) N
-  | .repeat b c, out => repeatX out.testBit (stepOf N b (out ||| c.reads ||| (S.repeat b c).live out)) c N
+  | .seq a b, out => seqX (stepOf B N a (b.live out)) (stepOf B N b out)
+  | .ite c t e, out => iteX out.testBit c (stepOf B N t out) (stepOf B N e out)
+  | .while c b, out => whileX out.testBit c (stepOf B N b ((S.while c b).live out)) N
+  | .repeat b c, out => repeatX out.testBit (stepOf B N b (out ||| c.reads ||| (S.repeat b c).live out)) c N
   | .sys _ f _, _ => fun _ _ _ => .error s!"function {f} of the runtime"
   | .accept, _ => acceptX
   | .reject _, _ => refuseX
@@ -363,40 +398,52 @@ def cellsOf : Layout → Nat → Nat → List SlabLin
 /-- The two forms are equal. -/
 def sameF (x y : SlabLin) (s : St) : St := if x = y then s else s.require (SlabAndRow.eqLin x y)
 
-/-- The words of the state afterwards; what is fixed and the arguments, from word `i` on, are as they were. -/
-def closeF : Layout → Nat → List SlabLin → St → List Nat × St
-  | .fix c :: l, i, v :: vs, s => closeF l i vs (sameF v (SlabLin.const c.toBitVec) s)
-  | .arg :: l, i, v :: vs, s => closeF l (i + 1) vs (sameF v (SlabLin.word i) s)
-  | .state :: l, i, v :: vs, s =>
-    let a := commit v s
-    let b := closeF l i vs a.2
+/-- Place `k` holds `x`, as it did when nothing wrote to it. -/
+def Over.same (O : Over) (k : Nat) (x : SlabLin) (s : St) : St :=
+  match O.find k with
+  | some v => sameF v x s
+  | none => s
+
+/-- The word that holds place `k`, which was word `j`. -/
+def Over.word (O : Over) (k j : Nat) (s : St) : Nat × St :=
+  match O.find k with
+  | some v => commit v s
+  | none => (j, s)
+
+/-- The words of the state afterwards, for the layout from place `k` on, its arguments from word `i` on and its state from
+word `j` on: what is fixed and the arguments are as they were. A place that nothing wrote asks nothing. -/
+def closeF (O : Over) : Layout → Nat → Nat → Nat → St → List Nat × St
+  | [], _, _, _, s => ([], s)
+  | .fix c :: l, k, i, j, s => closeF O l (k + 1) i j (O.same k (SlabLin.const c.toBitVec) s)
+  | .arg :: l, k, i, j, s => closeF O l (k + 1) (i + 1) j (O.same k (SlabLin.word i) s)
+  | .state :: l, k, i, j, s =>
+    let a := O.word k j s
+    let b := closeF O l (k + 1) i (j + 1) a.2
     (a.1 :: b.1, b.2)
-  | _, _, _, s => ([], s)
 
 /-- Public words: the arguments, the state before, the state after. -/
 def circuitOf (N : Nat) (L : Layout) (p : Program) : Except String SlabCircuit :=
   let n := L.args + L.states
-  let σ : Sym := ⟨(List.range p.vars).map fun x => some (SlabLin.const (start x).toBitVec), cellsOf L 0 L.args⟩
-  (stepOf N p.body 0 (SlabLin.const ones) σ { next := n }).bind fun o => match o.1 with
+  let σ : Sym (cellsOf L 0 L.args) := ⟨(List.range p.vars).map fun x => some (SlabLin.const (start x).toBitVec), []⟩
+  (stepOf _ N p.body 0 (SlabLin.const ones) σ { next := n }).bind fun o => match o.1 with
   | none => .error "the program refuses every input of this layout"
   | some (σ1, t) =>
-    if σ1.mem.length = L.length then
-      -- a program that comes to its end without accepting refuses
-      let b := shiftF (.srl 63) t.not o.2
-      let r := closeF L 0 σ1.mem (disjoint b.1 (SlabLin.const ones) b.2)
-      .ok (r.2.circuit [] (List.range n ++ r.1))
-    else .error "a memory of another size"
+    -- a program that comes to its end without accepting refuses
+    let b := shiftF (.srl 63) t.not o.2
+    let r := closeF σ1.mem L 0 0 L.args (disjoint b.1 (SlabLin.const ones) b.2)
+    .ok (r.2.circuit [] (List.range n ++ r.1))
 
 end ToSlab
 
 open Dsig.Compiler in
 /-- **The compiler**: the circuit of the program on inputs of the layout, its loops at most `N` rounds, and the order in
-which `SlabCall.Circuit.run` computes its words from the first public ones. The order is searched and checked here. -/
+which `SlabCall.Circuit.run` computes its words from the first public ones. The rows are those of `circuitOf` without what
+nothing needs, with tests in shared rows; the order is searched and checked here. -/
 def Program.compileSlab (p : Program) (N : Nat) (L : Layout) : Except String (SlabCall.Circuit × List SlabCall.Def) :=
   (ToSlab.circuitOf N L p).bind fun c =>
-    let c : SlabCall.Circuit := ⟨c, []⟩
-    let ins := List.range (L.args + L.states)
-    let ds := c.schedule ins
-    if c.runOkFast (fun _ => none) ins ds then .ok (c, ds) else .error "a word of the circuit has no definition"
+    let n := L.args + L.states
+    let r := SlabSlim.slim ⟨c.numWords, c.pubIoWords, c.andRows, c.mulRows⟩
+    let ds := r.order n
+    if r.pub.take n = List.range n ∧ r.ordered ds n = true then .ok (r.circuit, ds.map (·.1)) else .error "a word of the circuit has no definition"
 
 end SolanaLift.Surface

@@ -16,7 +16,8 @@ the lines on which each is wrong.
 
 `solana-lift-surface emit-slab OUT_DIR [NAME...]` writes the same programs as circuits (`SolanaLift.Surface.Circuits.examples`):
 `NAME.slbc`, and `NAME.slrn`, the order in which a prover computes the words from the first public ones. Before it
-writes, it runs each circuit's calls: the words of the order have to pass the compiled check on the circuit's bytes
+writes, it runs each circuit's calls: the words of the order (`runWords`, which
+are those of `slabRun`: `runWords_eq_slabRun`) have to pass the compiled check on the circuit's bytes
 (`SlbcCheckC`), with the state after the call that the meaning gives, and the check has to refuse them with any bit of that
 state changed. It also writes `NAME.calls`, the public words of each call, for the Rust tests.
 -/
@@ -75,16 +76,6 @@ def slbcCheck (bytes : ByteArray) (w pub : Array UInt64) : Bool :=
   let _ : Dsig.Verifier.SlbcCheckC.Src Unit :=
     ⟨fun p => if h : p.toNat < bytes.size then bytes[p.toNat].toUInt64 else 0, fun i => w.getD i.toNat 0, fun k => pub.getD k.toNat 0⟩
   Dsig.Verifier.SlbcCheckC.check Unit (.ofNat bytes.size) (.ofNat pub.size)
-
-/-- The words of `slabRun`, each computed once and kept: as a function, `slabRun` computes a word again for each that reads
-it. The check decides whether they satisfy the circuit. -/
-def runWords (c : Dsig.Compiler.SlabCall.Circuit) (ds : List Dsig.Compiler.SlabCall.Def) (inputs : List (BitVec 64)) : Array (BitVec 64) :=
-  let start := (inputs ++ List.replicate (c.base.numWords - inputs.length) 0#64).toArray
-  match c.steps (fun _ => none) ds with
-  | none => start
-  | some ss => ss.foldl (fun a s =>
-      let new := s.dsts.map fun i => (i, s.exec (fun j => a.getD j 0#64) i)
-      new.foldl (fun a (i, v) => a.setIfInBounds i v) a) start
 
 /-- A program as a circuit, or what is wrong with it. -/
 def emitSlab (out : String) (e : Circuits.Example) : IO Bool := do

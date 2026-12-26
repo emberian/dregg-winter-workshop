@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import SolanaLift.Surface.ToSlabSound
+import Dsig.Compiler.SlabRunArray
 import Dsig.Verifier.SlbcLength
 
 /-!
@@ -12,7 +13,8 @@ What `Program.compileSlab` gives for a program that it accepts, for every flat m
   program accepts `as` and `pre` and leaves `post`. `Program.compileSlab_refused`, `Program.compileSlab_tampered`: a
   call that the program refuses has no witness for any state after it, and one that it accepts none for another state.
 * `Program.compileSlab_witness`: where there is a witness, it is the one that the compiler's order of definitions
-  computes from `as ++ pre`; so a prover runs the list and searches nothing.
+  computes from `as ++ pre`; so a prover runs the list and searches nothing. `runWords_eq_slabRun`: `runWords`, which
+  computes each word once and keeps it in an array, gives the same words, for every circuit and every order.
 * `Program.compileSlab_check`: the compiled Lean check decides satisfaction on the circuit's bytes.
 * `Program.runs_what_settles`: where the circuit has a witness, the sBPF file that `Program.compile` writes from the same
   source, on trjitt's machine, accepts and leaves `post`, or runs out of units before a stated bound.
@@ -33,14 +35,14 @@ section
 variable {p : Program} {N : Nat} {L : Layout} {c : SlabCall.Circuit} {ds : List SlabCall.Def}
 
 theorem Program.compileSlab_ok (h : p.compileSlab N L = .ok (c, ds)) :
-    Compiles N L p c.base ∧ c.calls = [] ∧ c.runOkFast (fun _ => none) (List.range (L.args + L.states)) ds = true := by
+    Compiles N L p c.base ∧ c.calls = [] ∧ c.runOk (fun _ => none) (List.range (L.args + L.states)) ds = true := by
   unfold Program.compileSlab at h
   obtain ⟨b, hb, h⟩ := bind_ok.mp h
   dsimp only at h
   split at h
   · rename_i r
     cases h
-    exact ⟨ToSlab.circuitOf_compiles hb, rfl, r⟩
+    exact ⟨(ToSlab.circuitOf_compiles hb).slim rfl r.1, rfl, SlabSlim.runOk_of_ordered r.2⟩
   · cases h
 
 theorem Program.compileSlab_base (h : p.compileSlab N L = .ok (c, ds)) (v : List (BitVec 64)) (w : Nat → BitVec 64) : c.Sat v w ↔ c.base.Sat v w := by
@@ -120,6 +122,13 @@ theorem sat_agree {c : SlabCircuit} (hw : c.WF) (ht : c.shoutTables = []) {v : L
 def slabRun (c : SlabCall.Circuit) (ds : List SlabCall.Def) (inputs : List (BitVec 64)) : Nat → BitVec 64 :=
   c.run (fun _ => none) ds fun i => inputs.getD i 0#64
 
+/-- The same words, each computed once and kept. -/
+def runWords (c : SlabCall.Circuit) (ds : List SlabCall.Def) (inputs : List (BitVec 64)) : Array (BitVec 64) := c.runArray (fun _ => none) ds inputs
+
+/-- **The array has the words of `slabRun`**, whatever the circuit, the order and the inputs are. -/
+theorem runWords_eq_slabRun (c : SlabCall.Circuit) (ds : List SlabCall.Def) (inputs : List (BitVec 64)) :
+    (fun i => (runWords c ds inputs).getD i 0#64) = slabRun c ds inputs := c.runArray_eq _ ds inputs
+
 /-- **The run is the witness**: it satisfies the circuit exactly when the program accepts and leaves `post`. -/
 theorem Program.compileSlab_witness (h : p.compileSlab N L = .ok (c, ds)) (F : Flat G) (hG : G.input.data.size = 8 * L.length)
     (ha : as.length = L.args) (hp : pre.length = L.states) (hq : post.length = L.states) :
@@ -131,7 +140,7 @@ theorem Program.compileSlab_witness (h : p.compileSlab N L = .ok (c, ds)) (F : F
   have ins : ∀ i ∈ List.range (L.args + L.states), (as ++ pre).getD i 0#64 = w i := fun i hi => by
     rw [← e1, ← e2, ← ToSlab.range_wordsAt]
     simp [List.mem_range.mp hi]
-  have r := c.run_eq _ fn _ ds (SlabCall.Circuit.runOk_of_fast kr) _ w (fun i => (as ++ pre).getD i 0#64) ((compileSlab_base h _ _).mpr hs) ins
+  have r := c.run_eq _ fn _ ds kr _ w (fun i => (as ++ pre).getD i 0#64) ((compileSlab_base h _ _).mpr hs) ins
   exact (compileSlab_base h _ _).mpr (sat_agree k.wf k.noTables (fun i hi => r i hi) hs)
 
 /-- **The compiled check on the circuit's bytes** decides satisfaction, for circuits within the format. -/
@@ -141,6 +150,16 @@ theorem Program.compileSlab_check (h : p.compileSlab N L = .ok (c, ds)) (hf : c.
         (UInt64.ofNat (Slbc.toL (encodeSlabCircuitSlbc c.base)).length) (UInt64.ofNat v.length) = true ↔ c.Sat v w := by
   rw [compileSlab_base h]
   exact Dsig.Verifier.SlbcLength.check_encode_iff_sat_of_size c.base v w hf (fun t ht => by rw [(compileSlab_ok h).1.noTables] at ht; cases ht) hz hv
+
+/-- **What a prover computes passes the check exactly when the program accepts**: the array's words, the circuit's bytes and
+the compiled check, on the public words of a call. -/
+theorem Program.compileSlab_runWords (h : p.compileSlab N L = .ok (c, ds)) (F : Flat G) (hG : G.input.data.size = 8 * L.length) (ha : as.length = L.args)
+    (hp : pre.length = L.states) (hq : post.length = L.states) (hf : c.base.FitsU32) (hz : Dsig.Verifier.SlbcLength.slbcSize c.base < 2 ^ 64 - 1)
+    (hv : (as ++ pre ++ post).length < 2 ^ 32) :
+    Dsig.Verifier.SlbcCheckC.check (Dsig.Verifier.SlbcCheckCSound.M ⟨Slbc.toL (encodeSlabCircuitSlbc c.base), fun i => (runWords c ds (as ++ pre)).getD i 0#64, as ++ pre ++ post⟩)
+        (UInt64.ofNat (Slbc.toL (encodeSlabCircuitSlbc c.base)).length) (UInt64.ofNat (as ++ pre ++ post).length) = true ↔
+      p.meaning noCalls N (L.guest G as pre) = .ok (L.guest G as post) := by
+  rw [compileSlab_check h hf hz hv, runWords_eq_slabRun, compileSlab_witness h F hG ha hp hq]
 end
 
 /-! ## More rounds -/
@@ -253,6 +272,6 @@ theorem Program.settles_what_runs (hf : p.compile ro = .ok f) (hc : p.compileSla
 end
 
 #assert_std_axioms Program.compileSlab_iff_meaning Program.compileSlab_sound Program.compileSlab_refused Program.compileSlab_tampered
-#assert_std_axioms Program.compileSlab_witness Program.compileSlab_check Program.runs_what_settles Program.settles_what_runs
+#assert_std_axioms runWords_eq_slabRun Program.compileSlab_runWords Program.compileSlab_witness Program.compileSlab_check Program.runs_what_settles Program.settles_what_runs
 
 end SolanaLift.Surface

@@ -107,44 +107,75 @@ theorem sameF_ext (hi : s.Inv []) {x y : SlabLin} (hx : x.Bounded s.next) (hy : 
 theorem wordsAt_congr {i n k : Nat} (h : i + n ≤ k) {w w' : Wit} (a : Slab.Agree k w w') : wordsAt i n w' = wordsAt i n w :=
   List.map_congr_left fun j hj => a j (by have := List.mem_range'_1.mp hj; omega)
 
-theorem closeF_ext : ∀ (L : Layout) (i : Nat) (vs : List SlabLin) {s : St}, s.Inv [] → vs.length = L.length → AllB s.next vs → i + L.args ≤ s.next →
-    Ext [] s (closeF L i vs s).2 (fun w => ∃ ss, (vs.map fun c => c.eval w) = L.words (wordsAt i L.args w) ss)
-        (fun w => (vs.map fun c => c.eval w) = L.words (wordsAt i L.args w) ((closeF L i vs s).1.map w)) ∧
-      (closeF L i vs s).1.length = L.states ∧ ∀ k ∈ (closeF L i vs s).1, k < (closeF L i vs s).2.next
-  | [], _, [], s, hi, _, _, _ => ⟨Ext.refl hi fun _ _ => rfl, rfl, fun _ h => nomatch h⟩
-  | [], _, _ :: _, _, _, h, _, _ => nomatch h
-  | _ :: _, _, [], _, _, h, _, _ => nomatch h
-  | .fix c :: l, i, v :: vs, s, hi, hl, hb, hn => by
-    obtain ⟨b1, b2⟩ := List.forall_mem_cons.mp hb
-    have h1 := sameF_ext hi b1 (bounded_const _ c.toBitVec)
-    obtain ⟨h2, h3, h4⟩ := closeF_ext l i vs h1.inv (Nat.succ.inj hl) (AllB.mono b2 h1.le) (Nat.le_trans hn h1.le)
-    refine ⟨h1.seq h2 (fun w _ p => ?_) (fun w w1 a p _ _ => ?_) fun w _ q q2 => ?_, h3, h4⟩
-    · obtain ⟨ss, e⟩ := p; exact (List.cons.inj e).1
-    · obtain ⟨ss, e⟩ := p
-      exact ⟨ss, by rw [AllB.eval b2 a, wordsAt_congr (n := Layout.args l) hn a]; exact (List.cons.inj e).2⟩
-    · rw [List.map_cons, q, q2]; rfl
-  | .arg :: l, i, v :: vs, s, hi, hl, hb, hn => by
-    obtain ⟨b1, b2⟩ := List.forall_mem_cons.mp hb
-    simp only [Layout.args] at hn
-    have h1 := sameF_ext hi b1 (bounded_word (i := i) (by omega))
-    obtain ⟨h2, h3, h4⟩ := closeF_ext l (i + 1) vs h1.inv (Nat.succ.inj hl) (AllB.mono b2 h1.le) (Nat.le_trans (by omega) h1.le)
-    refine ⟨h1.seq h2 (fun w _ p => ?_) (fun w w1 a p _ _ => ?_) fun w _ q q2 => ?_, h3, h4⟩
-    · obtain ⟨ss, e⟩ := p
-      rw [Layout.args, wordsAt_succ] at e
-      rw [eval_word]; exact (List.cons.inj e).1
-    · obtain ⟨ss, e⟩ := p
-      rw [Layout.args, wordsAt_succ] at e
-      exact ⟨ss, by rw [AllB.eval b2 a, wordsAt_congr (k := s.next) (by omega) a]; exact (List.cons.inj e).2⟩
-    · rw [List.map_cons, q, q2, eval_word, Layout.args, wordsAt_succ]; rfl
-  | .state :: l, i, v :: vs, s, hi, hl, hb, hn => by
-    obtain ⟨b1, b2⟩ := List.forall_mem_cons.mp hb
-    obtain ⟨h1, h0⟩ := commit_ext noTables hi b1
-    obtain ⟨h2, h3, h4⟩ := closeF_ext l i vs h1.inv (Nat.succ.inj hl) (AllB.mono b2 h1.le) (Nat.le_trans hn h1.le)
-    refine ⟨h1.seq h2 (fun _ _ _ => trivial) (fun w w1 a p _ _ => ?_) fun w _ q q2 => ?_, congrArg (· + 1) h3,
-      List.forall_mem_cons.mpr ⟨Nat.lt_of_lt_of_le h0 h2.le, h4⟩⟩
-    · obtain ⟨ss, e⟩ := p
-      exact ⟨ss.tail, by rw [AllB.eval b2 a, wordsAt_congr (n := Layout.args l) (k := s.next) hn a]; exact (List.cons.inj e).2⟩
-    · rw [List.map_cons, q2, ← q]; rfl
+/-- A place that nothing wrote holds what it held, so asking for that asks nothing. -/
+theorem same_at {B : List SlabLin} {O : Over} {k : Nat} {x : SlabLin} (h : B.getD k SlabLin.zero = x) (s : St) :
+    O.same k x s = sameF (O.at B k) x s := by
+  unfold Over.at Over.same
+  cases O.find k with
+  | some v => rfl
+  | none => rw [h]; exact (ite_eq_left rfl).symm
+
+theorem commit_at {B : List SlabLin} {O : Over} {k j : Nat} (h : B.getD k SlabLin.zero = SlabLin.word j) (s : St) :
+    O.word k j s = commit (O.at B k) s := by
+  unfold Over.at Over.word
+  cases O.find k with
+  | some v => rfl
+  | none => rw [h]; exact (show commit (SlabLin.word j) s = (j, s) by simp [commit, Dsig.Compiler.SlabCall.bareWord?, SlabLin.word]).symm
+
+/-- The forms of the places from `k` on. -/
+abbrev formsAt (B : List SlabLin) (O : Over) (k n : Nat) : List SlabLin := (List.range' k n).map (O.at B)
+
+theorem formsAt_succ (B : List SlabLin) (O : Over) (k n : Nat) : formsAt B O k (n + 1) = O.at B k :: formsAt B O (k + 1) n := by
+  simp [formsAt, List.range'_succ]
+
+theorem closeF_ext {B : List SlabLin} {O : Over} : ∀ (L : Layout) (k i j : Nat) {s : St}, s.Inv [] → OverB B s.next O → i + L.args ≤ s.next →
+    (∀ m, m < L.length → B.getD (k + m) SlabLin.zero = (cellsOf L i j).getD m SlabLin.zero) →
+    Ext [] s (closeF O L k i j s).2 (fun w => ∃ ss, ((formsAt B O k L.length).map fun c => c.eval w) = L.words (wordsAt i L.args w) ss)
+        (fun w => ((formsAt B O k L.length).map fun c => c.eval w) = L.words (wordsAt i L.args w) ((closeF O L k i j s).1.map w)) ∧
+      (closeF O L k i j s).1.length = L.states ∧ ∀ x ∈ (closeF O L k i j s).1, x < (closeF O L k i j s).2.next
+  | [], _, _, _, s, hi, _, _, _ => ⟨Ext.refl hi fun _ _ => rfl, rfl, fun _ h => (nomatch h)⟩
+  | c :: l, k, i, j, s, hi, hb, hn, hB => by
+    have h0 := hB 0 (Nat.succ_pos _)
+    have next : ∀ (i' j' : Nat), (∀ m, (cellsOf (c :: l) i j).getD (m + 1) SlabLin.zero = (cellsOf l i' j').getD m SlabLin.zero) →
+        ∀ m, m < l.length → B.getD (k + 1 + m) SlabLin.zero = (cellsOf l i' j').getD m SlabLin.zero := fun i' j' e m h => by
+      rw [← e m, ← hB (m + 1) (Nat.succ_lt_succ h)]; congr 1; omega
+    have vb : AllB s.next (formsAt B O (k + 1) l.length) := fun x hx => by obtain ⟨y, _, rfl⟩ := List.mem_map.mp hx; exact hb y
+    rw [List.length_cons, formsAt_succ]
+    cases c with
+    | fix c =>
+      unfold closeF
+      rw [same_at (B := B) (k := k) (x := SlabLin.const c.toBitVec) h0]
+      have h1 := sameF_ext hi (hb k) (bounded_const _ c.toBitVec)
+      obtain ⟨h2, h3, h4⟩ := closeF_ext l (k + 1) i j h1.inv (hb.mono h1.le) (Nat.le_trans hn h1.le) (next i j fun _ => rfl)
+      refine ⟨h1.seq h2 (fun w _ p => ?_) (fun w w1 a p _ _ => ?_) fun w _ q q2 => ?_, h3, h4⟩
+      · obtain ⟨ss, e⟩ := p; exact (List.cons.inj e).1
+      · obtain ⟨ss, e⟩ := p
+        exact ⟨ss, by rw [AllB.eval vb a, wordsAt_congr (n := Layout.args l) hn a]; exact (List.cons.inj e).2⟩
+      · rw [List.map_cons, q, q2]; rfl
+    | arg =>
+      unfold closeF
+      rw [same_at (B := B) (k := k) (x := SlabLin.word i) h0]
+      simp only [Layout.args] at hn
+      have h1 := sameF_ext hi (hb k) (bounded_word (i := i) (by omega))
+      obtain ⟨h2, h3, h4⟩ := closeF_ext l (k + 1) (i + 1) j h1.inv (hb.mono h1.le) (Nat.le_trans (by omega) h1.le) (next (i + 1) j fun _ => rfl)
+      refine ⟨h1.seq h2 (fun w _ p => ?_) (fun w w1 a p _ _ => ?_) fun w _ q q2 => ?_, h3, h4⟩
+      · obtain ⟨ss, e⟩ := p
+        rw [Layout.args, wordsAt_succ] at e
+        rw [eval_word]; exact (List.cons.inj e).1
+      · obtain ⟨ss, e⟩ := p
+        rw [Layout.args, wordsAt_succ] at e
+        exact ⟨ss, by rw [AllB.eval vb a, wordsAt_congr (k := s.next) (by omega) a]; exact (List.cons.inj e).2⟩
+      · rw [List.map_cons, q, q2, eval_word, Layout.args, wordsAt_succ]; rfl
+    | state =>
+      unfold closeF
+      rw [commit_at (B := B) (k := k) (j := j) h0]
+      obtain ⟨h1, h0⟩ := commit_ext noTables hi (hb k)
+      obtain ⟨h2, h3, h4⟩ := closeF_ext l (k + 1) i (j + 1) h1.inv (hb.mono h1.le) (Nat.le_trans hn h1.le) (next i (j + 1) fun _ => rfl)
+      refine ⟨h1.seq h2 (fun _ _ _ => trivial) (fun w w1 a p _ _ => ?_) fun w _ q q2 => ?_, congrArg (· + 1) h3,
+        List.forall_mem_cons.mpr ⟨Nat.lt_of_lt_of_le h0 h2.le, h4⟩⟩
+      · obtain ⟨ss, e⟩ := p
+        exact ⟨ss.tail, by rw [AllB.eval vb a, wordsAt_congr (n := Layout.args l) (k := s.next) hn a]; exact (List.cons.inj e).2⟩
+      · rw [List.map_cons, q2, ← q]; rfl
 
 /-! ## The whole circuit -/
 
@@ -188,9 +219,10 @@ structure Compiles (N : Nat) (L : Layout) (p : Program) (c : SlabCircuit) : Prop
   wf : c.WF
   words : L.args + L.states ≤ c.numWords
   noTables : c.shoutTables = []
+  noBlocks : c.blocks = []
 
 /-- What the compiler knows at the start. -/
-def startSym (p : Program) (L : Layout) : Sym := ⟨(List.range p.vars).map fun x => some (SlabLin.const (start x).toBitVec), cellsOf L 0 L.args⟩
+def startSym (p : Program) (L : Layout) : Sym (cellsOf L 0 L.args) := ⟨(List.range p.vars).map fun x => some (SlabLin.const (start x).toBitVec), []⟩
 
 theorem startSym_env {p : Program} {L : Layout} {x : Var} {v : SlabLin} (h : (startSym p L).env.getD x none = some v) : v = SlabLin.const (start x).toBitVec := by
   rw [startSym, List.getD_eq_getElem?_getD, List.getElem?_map] at h
@@ -204,24 +236,24 @@ theorem startSym_env {p : Program} {L : Layout} {x : Var} {v : SlabLin} (h : (st
     exact (Option.some.inj h).symm
 
 theorem startSym_bounded (p : Program) (L : Layout) : (startSym p L).Bounded (L.args + L.states) :=
-  ⟨fun x v h => by rw [startSym_env h]; exact bounded_const _ _, cellsOf_bounded L 0 L.args (by omega) (by omega)⟩
+  ⟨fun x v h => by rw [startSym_env h]; exact bounded_const _ _, fun i => (cellsOf_bounded L 0 L.args (by omega) (by omega)).getD i⟩
 
 theorem startSym_sees {p : Program} {L : Layout} {G : GuestMem} (hG : G.input.data.size = 8 * L.length) (w : Wit) :
     Sees G (startSym p L) w start (L.guest G (wordsAt 0 L.args w) (wordsAt L.args L.states w)) := by
   refine ⟨fun x v h => by rw [startSym_env h, eval_const], ?_, ?_⟩
-  · rw [startSym, cellsOf_length]; exact hG
-  · rw [startSym, cellsOf_eval]; rfl
+  · rw [Sym.list, startSym, list_nil, cellsOf_length]; exact hG
+  · rw [Sym.list, startSym, list_nil, cellsOf_eval]; rfl
 
 section
-variable {N : Nat} {L : Layout} {p : Program} {o : Out} {σ1 : Sym} {t : SlabLin} {G : GuestMem}
+variable {N : Nat} {L : Layout} {p : Program} {o : Out (cellsOf L 0 L.args)} {σ1 : Sym (cellsOf L 0 L.args)} {t : SlabLin} {G : GuestMem}
 
 theorem low_words {w w' : Wit} (a : Slab.Agree (L.args + L.states) w w') : wordsAt 0 L.args w' = wordsAt 0 L.args w ∧ wordsAt L.args L.states w' = wordsAt L.args L.states w :=
   ⟨wordsAt_congr (by omega) a, wordsAt_congr (by omega) a⟩
 
 /-- A witness of the program's rows in which it accepts is a run. -/
-theorem run_sound (ho : stepOf N p.body 0 (SlabLin.const ones) (startSym p L) { next := L.args + L.states } = .ok o) (e0 : o.1 = some (σ1, t))
+theorem run_sound (ho : stepOf _ N p.body 0 (SlabLin.const ones) (startSym p L) { next := L.args + L.states } = .ok o) (e0 : o.1 = some (σ1, t))
     (F : Flat G) (hG : G.input.data.size = 8 * L.length) {w : Wit} (hw : o.2.Sat [] w) (tt : Slab.top (t.eval w) = true) :
-    ∃ M, p.meaning noCalls N (L.guest G (wordsAt 0 L.args w) (wordsAt L.args L.states w)) = .ok M ∧ MemIs G σ1.mem w M := by
+    ∃ M, p.meaning noCalls N (L.guest G (wordsAt 0 L.args w) (wordsAt L.args L.states w)) = .ok M ∧ MemIs G σ1.list w M := by
   have k := ((stepOf_execs F N p.body 0 ho (start_inv _) (bounded_const _ _) (startSym_bounded p L)).2 start
     (L.guest G (wordsAt 0 L.args w) (wordsAt L.args L.states w)) _ (Sees.stable (startSym_bounded p L) _ _) fun _ k => k).sound w hw (eval_const _ _) (startSym_sees hG w)
   rw [e0, Post, ite_eq_left tt] at k
@@ -229,10 +261,10 @@ theorem run_sound (ho : stepOf N p.body 0 (SlabLin.const ones) (startSym p L) { 
   exact ⟨M, meaning_ok.mpr k1, k2⟩
 
 /-- A run has a witness of the program's rows, in which it accepts. -/
-theorem run_complete (ho : stepOf N p.body 0 (SlabLin.const ones) (startSym p L) { next := L.args + L.states } = .ok o) (e0 : o.1 = some (σ1, t))
+theorem run_complete (ho : stepOf _ N p.body 0 (SlabLin.const ones) (startSym p L) { next := L.args + L.states } = .ok o) (e0 : o.1 = some (σ1, t))
     (F : Flat G) (hG : G.input.data.size = 8 * L.length) {as pre : List (BitVec 64)} {M : GuestMem} (ha : as.length = L.args) (hp : pre.length = L.states)
     (hm : p.meaning noCalls N (L.guest G as pre) = .ok M) :
-    ∃ w, wordsAt 0 L.args w = as ∧ wordsAt L.args L.states w = pre ∧ o.2.Sat [] w ∧ Slab.top (t.eval w) = true ∧ MemIs G σ1.mem w M := by
+    ∃ w, wordsAt 0 L.args w = as ∧ wordsAt L.args L.states w = pre ∧ o.2.Sat [] w ∧ Slab.top (t.eval w) = true ∧ MemIs G σ1.list w M := by
   let w0 : Wit := fun i => (as ++ pre).getD i 0#64
   have e : (List.range (L.args + L.states)).map w0 = as ++ pre := by
     apply List.ext_getElem (by simp [ha, hp])
@@ -279,31 +311,32 @@ theorem accept_ext {s : St} (hi : s.Inv []) (bt : t.Bounded s.next) :
     · rfl
 
 /-- The rows of the program, the row that asks for acceptance and those of the region after, together. -/
-theorem compiles_of {s3 s4 : St} {out : List Nat} (ho : stepOf N p.body 0 (SlabLin.const ones) (startSym p L) { next := L.args + L.states } = .ok o)
-    (e0 : o.1 = some (σ1, t)) (hl : σ1.mem.length = L.length) (l0 : L.args + L.states ≤ o.2.next) (bσ : σ1.Bounded o.2.next)
+theorem compiles_of {s3 s4 : St} {out : List Nat} (ho : stepOf _ N p.body 0 (SlabLin.const ones) (startSym p L) { next := L.args + L.states } = .ok o)
+    (e0 : o.1 = some (σ1, t)) (l0 : L.args + L.states ≤ o.2.next) (bσ : σ1.Bounded o.2.next)
     (h3 : Ext [] o.2 s3 (fun w => Slab.top (t.eval w) = true) (fun w => Slab.top (t.eval w) = true))
-    (h4 : Ext [] s3 s4 (fun w => ∃ ss, (σ1.mem.map fun c => c.eval w) = L.words (wordsAt 0 L.args w) ss)
-      (fun w => (σ1.mem.map fun c => c.eval w) = L.words (wordsAt 0 L.args w) (out.map w)))
+    (h4 : Ext [] s3 s4 (fun w => ∃ ss, (σ1.list.map fun c => c.eval w) = L.words (wordsAt 0 L.args w) ss)
+      (fun w => (σ1.list.map fun c => c.eval w) = L.words (wordsAt 0 L.args w) (out.map w)))
     (h5 : out.length = L.states) (h6 : ∀ k ∈ out, k < s4.next) : Compiles N L p (s4.circuit [] (List.range (L.args + L.states) ++ out)) := by
   have l4 : L.args + L.states ≤ s4.next := Nat.le_trans l0 (Nat.le_trans h3.le h4.le)
+  have hl : σ1.list.length = L.length := list_length.trans (cellsOf_length L 0 L.args)
   have len : ∀ w : Wit, (out.map w).length = L.states := fun w => by rw [List.length_map]; exact h5
-  refine ⟨fun {G} F hG {v w} hs => ?_, fun {G} F hG {as pre post} ha hp hq hm => ?_, fun {G} F hG {as pre M} ha hp hm => ?_, ?_, l4, no_tables _ _⟩
+  refine ⟨fun {G} F hG {v w} hs => ?_, fun {G} F hG {as pre post} ha hp hq hm => ?_, fun {G} F hG {as pre M} ha hp hm => ?_, ?_, l4, no_tables _ _, rfl⟩
   · obtain ⟨rfl, hw⟩ := (circuit_sat (T := []) v w).mp hs
     have w3 := h4.back hw
     obtain ⟨M, k1, k2⟩ := run_sound ho e0 F hG (h3.back w3) (h3.sound w w3)
     refine ⟨_, len w, by rw [List.map_append, range_wordsAt], ?_⟩
     rw [k1, k2.2, h4.sound w hw, Layout.guest]
   · obtain ⟨w1, r1, r2, k1, tt, q⟩ := run_complete ho e0 F hG ha hp hm
-    have cells : (σ1.mem.map fun c => c.eval w1) = L.words as post :=
+    have cells : (σ1.list.map fun c => c.eval w1) = L.words as post :=
       (memOf_inj (by rw [List.length_map, Layout.words_length, hl]) (upI_inj q.2)).symm
     obtain ⟨w3, a3, k3⟩ := h3.complete w1 k1 tt
     have lo3 := low_words (L := L) fun i hi => a3 i (Nat.lt_of_lt_of_le hi l0)
-    obtain ⟨w4, a4, k4⟩ := h4.complete w3 k3 ⟨post, by rw [AllB.eval bσ.mem a3, cells, lo3.1, r1]⟩
+    obtain ⟨w4, a4, k4⟩ := h4.complete w3 k3 ⟨post, by rw [AllB.eval (cs := σ1.list) bσ.mem.all a3, cells, lo3.1, r1]⟩
     have a14 : Slab.Agree o.2.next w1 w4 := a3.trans h3.le a4
     have lo := low_words (L := L) fun i hi => a14 i (Nat.lt_of_lt_of_le hi l0)
     refine ⟨w4, by rw [lo.1, r1], by rw [lo.2, r2], (circuit_sat (T := []) _ w4).mpr ⟨?_, k4⟩⟩
     have q4 := h4.sound w4 k4
-    rw [AllB.eval bσ.mem a14, cells, lo.1, r1] at q4
+    rw [AllB.eval (cs := σ1.list) bσ.mem.all a14, cells, lo.1, r1] at q4
     rw [List.map_append, range_wordsAt, lo.1, lo.2, r1, r2, ← Layout.words_state L hq (len w4) q4]
   · obtain ⟨w1, _, _, _, _, q⟩ := run_complete ho e0 F hG ha hp hm
     rw [q.2, dII]
@@ -326,7 +359,7 @@ theorem circuitOf_compiles {N : Nat} {L : Layout} {p : Program} {c : SlabCircuit
   unfold circuitOf at h
   dsimp only at h
   obtain ⟨o, ho, h⟩ := bind_ok.mp h
-  have ho : stepOf N p.body 0 (SlabLin.const ones) (startSym p L) { next := L.args + L.states } = .ok o := ho
+  have ho : stepOf _ N p.body 0 (SlabLin.const ones) (startSym p L) { next := L.args + L.states } = .ok o := ho
   obtain ⟨G0, F0⟩ := some_flat
   have x0 := Execs.ext (stepOf_execs F0 N p.body 0) ho (start_inv _) (bounded_const _ _) (startSym_bounded p L)
   have bo := (stepOf_execs F0 N p.body 0 ho (start_inv _) (bounded_const _ _) (startSym_bounded p L)).1
@@ -336,13 +369,70 @@ theorem circuitOf_compiles {N : Nat} {L : Layout} {p : Program} {c : SlabCircuit
   rw [e0] at bo
   obtain ⟨bσ, bt⟩ := bo
   have l0 : L.args + L.states ≤ o.2.next := x0.le
-  split at h
-  · rename_i hl
-    have h3 := accept_ext x0.inv bt
-    obtain ⟨h4, h5, h6⟩ := closeF_ext L 0 σ1.mem h3.inv hl (bσ.mem.mono h3.le) (Nat.le_trans (by omega) (Nat.le_trans l0 h3.le))
-    rw [← Except.ok.inj h]
-    exact compiles_of ho e0 hl l0 bσ h3 h4 h5 h6
-  · cases h
+  have h3 := accept_ext x0.inv bt
+  obtain ⟨h4, h5, h6⟩ := closeF_ext (B := cellsOf L 0 L.args) (O := σ1.mem) L 0 0 L.args h3.inv (bσ.mem.mono h3.le) (Nat.le_trans (by omega) (Nat.le_trans l0 h3.le))
+    fun m _ => by rw [Nat.zero_add]
+  have forms : formsAt (cellsOf L 0 L.args) σ1.mem 0 L.length = σ1.list := by rw [formsAt, Sym.list, Over.list, cellsOf_length, List.range_eq_range']
+  rw [forms] at h4
+  rw [← Except.ok.inj h]
+  exact compiles_of ho e0 l0 bσ h3 h4 h5 h6
+
+/-- **The slimmer circuit is the program's too**: it has a witness on the same public words, and its first words are the
+arguments and the state. -/
+theorem Compiles.slim {N : Nat} {L : Layout} {p : Program} {c : SlabCircuit} (h : Compiles N L p c) {r : Dsig.Compiler.SlabSlim.Rows}
+    (hr : r = Dsig.Compiler.SlabSlim.slim ⟨c.numWords, c.pubIoWords, c.andRows, c.mulRows⟩) (hp : r.pub.take (L.args + L.states) = List.range (L.args + L.states)) :
+    Compiles N L p r.circuit.base := by
+  open Dsig.Compiler.SlabSlim in
+  have reads : c.shoutReads = [] := by
+    refine List.eq_nil_iff_forall_not_mem.mpr fun rd hrd => ?_
+    have := (h.wf.2.2.2.2 rd (List.mem_append.mpr (.inr hrd))).1
+    rw [h.noTables] at this
+    exact absurd this (Nat.not_lt_zero _)
+  -- the two ways to say satisfaction, before and after
+  have before : ∀ v w, c.Sat v w ↔ (⟨c.numWords, c.pubIoWords, c.andRows, c.mulRows⟩ : Rows).Sat v w := fun v w => by
+    rw [sat_iff_pubIo]
+    simp [Rows.Sat, SlabCircuit.allAndRows, SlabCircuit.allShoutReads, h.noBlocks, reads]
+  have after : ∀ v w, r.circuit.base.Sat v w ↔ r.Sat v w := fun v w => by
+    rw [← Dsig.Compiler.SlabSlim.circuit_sat, Rows.circuit, Dsig.Compiler.SlabCall.Circuit.sat_base]
+  have wf0 : (⟨c.numWords, c.pubIoWords, c.andRows, c.mulRows⟩ : Rows).WF := by
+    have lin : ∀ {l : SlabLin}, l.Bounded c.numWords → ∀ i ∈ Dsig.Compiler.SlabCall.linWords l, i < c.numWords := fun h i hi => by
+      obtain ⟨t, ht, rfl⟩ := List.mem_map.mp hi; exact h t ht
+    refine ⟨h.wf.1, fun x hx i hi => ?_, fun m hm i hi => ?_⟩
+    · obtain ⟨b1, b2, b3⟩ := h.wf.2.1 x (List.mem_append.mpr (.inr hx))
+      rcases List.mem_append.mp hi with hi | hi
+      · exact (List.mem_append.mp hi).elim (lin b1 i) (lin b2 i)
+      · exact lin b3 i hi
+    · obtain ⟨b1, b2, b3, b4⟩ := h.wf.2.2.1 m hm
+      rcases List.mem_append.mp hi with hi | hi
+      · rcases List.mem_append.mp hi with hi | hi
+        · exact (List.mem_append.mp hi).elim (lin b1 i) (lin b2 i)
+        · exact lin b3 i hi
+      · exact lin b4 i hi
+  have same : ∀ v, (∃ w, c.Sat v w) ↔ ∃ w, r.circuit.base.Sat v w := fun v => by
+    rw [hr] at after ⊢
+    exact (exists_congr (before v)).trans ((slim_same wf0 v).trans (exists_congr (after v)).symm)
+  have wf : r.WF := by rw [hr]; exact slim_wf wf0
+  -- the first words are public, in order
+  have first : ∀ {as pre post : List (BitVec 64)} {w : Wit}, as.length = L.args → pre.length = L.states → r.circuit.base.Sat (as ++ pre ++ post) w →
+      wordsAt 0 L.args w = as ∧ wordsAt L.args L.states w = pre := fun {as pre post w} ha hb s => by
+    have e := congrArg (List.take (L.args + L.states)) ((after _ _).mp s).1
+    rw [← List.map_take, hp, range_wordsAt, List.take_append_of_le_length (by simp [ha, hb]), List.take_of_length_le (by simp [ha, hb])] at e
+    exact List.append_inj e.symm (by simp [ha])
+  refine ⟨fun {G} F hG {v w} hs => ?_, fun {G} F hG {as pre post} ha hb hq hm => ?_, h.region, wf.circuit, ?_, rfl, rfl⟩
+  · obtain ⟨w0, h0⟩ := (same v).mpr ⟨w, hs⟩
+    obtain ⟨post, l, rfl, m⟩ := h.sound F hG h0
+    obtain ⟨e1, e2⟩ := first (by simp) (by simp) hs
+    exact ⟨post, l, by rw [e1, e2], by rw [e1, e2]; exact m⟩
+  · obtain ⟨w0, _, _, h0⟩ := h.complete F hG ha hb hq hm
+    obtain ⟨w, hw⟩ := (same _).mp ⟨w0, h0⟩
+    obtain ⟨e1, e2⟩ := first ha hb hw
+    exact ⟨w, e1, e2, hw⟩
+  · rcases Nat.eq_zero_or_pos (L.args + L.states) with z | z
+    · rw [z]; exact Nat.zero_le _
+    · have : L.args + L.states - 1 ∈ r.pub := List.mem_of_mem_take (i := L.args + L.states) (by rw [hp]; exact List.mem_range.mpr (by omega))
+      have := wf.pub _ this
+      show _ ≤ r.words
+      omega
 
 end ToSlab
 end SolanaLift.Surface
