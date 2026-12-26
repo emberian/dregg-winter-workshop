@@ -1,6 +1,7 @@
 import Std.Data.HashMap.Lemmas
 import Std.Data.HashSet.Lemmas
 import PanZk.Compile.PanCorrect
+import PanZk.Compile.ProcCheck
 import Dsig.Tooth
 
 /-! # Verified bounded inlining of acyclic internal function calls
@@ -20,7 +21,9 @@ Key theorems:
   genuine `Crep.evaluate p` run against `code` (including all internal `.Call` steps, clock ticks,
   argument evaluation, and local restoration).
 * `pan_inline_sound`: end-to-end soundness from multi-function `Pan.evaluate` to `panDescriptor`.
-* `multiFn_example`: concrete 3-function Pancake program (`main` → `twice` → `add`) compiled and
+* `CallInline.pan_sound_strong`: every successful source call within the clock bound
+  yields an accepted run with the same return, memory, remaining clock and event trace.
+* `multiFn_example` and `multiFn_strong_example`: concrete 3-function Pancake program (`main` → `twice` → `add`) compiled and
   evaluated end-to-end.
 * `tooth_inline_needs_rf_guard`: dropping the `rf == 0` guard after a non-tail callee falsely
   accepts a callee that falls off its body without returning. -/
@@ -778,7 +781,8 @@ theorem bindDecs_inLayout (L : Layout) : ∀ (bs : List (Nat × FExp)) (body : S
   | _ :: rest, body, h => bindDecs_inLayout L rest body h.2.2
 
 /-- General `bindDecs` step: binds `ts` to `es`, where every `e ∈ es` agrees between `s` and `sOrig`,
-and no `t ∈ ts` is used by any `e ∈ es`. -/
+and no `t ∈ ts` is used by any `e ∈ es`. We can enter from either direction: the block
+was accepted, or the input is live and the original argument list evaluated. -/
 private theorem bindDecs_args_aux (L : Layout) (scope : List Nat) (sOrig : St) (cs : CrepState)
     (hrelOrig : Rel L scope sOrig cs) :
     ∀ (ts : List Nat) (es : List FExp) (body : Stmt) (s : St),
@@ -788,7 +792,8 @@ private theorem bindDecs_args_aux (L : Layout) (scope : List Nat) (sOrig : St) (
       (∀ e ∈ es, expWF L scope e) →
       (∀ e ∈ es, e.eval L s.m = e.eval L sOrig.m) →
       s.m.Shaped L → s.run = true →
-      (exec L (bindDecs (ts.zip es) body) true s).m.ok = true →
+      ((exec L (bindDecs (ts.zip es) body) true s).m.ok = true ∨
+        s.m.ok = true ∧ (Crep.evalList cs (es.map FExp.toCrep)).isSome = true) →
       ∃ (vs : List Word) (sMid : St),
         vs.length = ts.length ∧
         Crep.evalList cs (es.map FExp.toCrep) = some (vs.map WordLab.Word) ∧
@@ -813,7 +818,7 @@ private theorem bindDecs_args_aux (L : Layout) (scope : List Nat) (sOrig : St) (
     | cons _ _ => simp at hlen
     | nil =>
       refine ⟨[], s, rfl, by simp [Crep.evalList], hs, hrun,
-        exec_ok_mono L body true s hok, rfl, rfl,
+        hok.elim (exec_ok_mono L body true s) And.left, rfl, rfl,
         fun k hk => by simp at hk, fun _ _ => rfl,
         rfl, rfl, rfl, rfl, rfl, rfl, rfl, fun i => by simp [bindDecs]⟩
   | cons t ts ih =>
@@ -824,10 +829,17 @@ private theorem bindDecs_args_aux (L : Layout) (scope : List Nat) (sOrig : St) (
       rw [List.nodup_cons] at hnd
       simp only [List.zip_cons_cons, bindDecs] at hok ⊢
       rw [exec_dec_run L t e _ s hrun] at hok ⊢
-      have hok1 : (s.m.ok && (e.eval L s.m).2) = true :=
-        exec_ok_mono L (bindDecs (ts.zip es) body) true _ hok
-      simp only [Bool.and_eq_true] at hok1
       have he0 : e.eval L s.m = e.eval L sOrig.m := heq e List.mem_cons_self
+      have hok1 : s.m.ok = true ∧ (e.eval L s.m).2 = true := by
+        rcases hok with hb | ⟨hsok, heval⟩
+        · exact Bool.and_eq_true _ _ |>.mp
+            (exec_ok_mono L (bindDecs (ts.zip es) body) true (decIn L t e s) hb)
+        · refine ⟨hsok, ?_⟩
+          rw [he0]
+          apply Classical.byContradiction
+          intro hn
+          simp [Crep.evalList, eval_undefined hrelOrig e (hwf e List.mem_cons_self)
+            (by simpa using hn)] at heval
       have hed : (e.eval L sOrig.m).2 = true := he0 ▸ hok1.2
       have heval_e : Crep.eval cs e.toCrep = some (.Word (e.eval L s.m).1) := by
         rw [he0]; exact eval_defined hrelOrig e (hwf e List.mem_cons_self) hed
@@ -849,7 +861,12 @@ private theorem bindDecs_args_aux (L : Layout) (scope : List Nat) (sOrig : St) (
           (fun x hx => hlt x (List.mem_cons_of_mem _ hx))
           (fun x hx e' he' => hdisj x (List.mem_cons_of_mem _ hx) e' (List.mem_cons_of_mem _ he'))
           (fun e' he' => hwf e' (List.mem_cons_of_mem _ he'))
-          heq1 hs1 hrun hok
+          heq1 hs1 hrun (by
+            rcases hok with hb | ⟨_, heval⟩
+            · exact .inl hb
+            · refine .inr ⟨by simp [s1, hok1], ?_⟩
+              cases htail : Crep.evalList cs (es.map FExp.toCrep) <;>
+                simp [Crep.evalList, heval_e, htail] at heval ⊢)
       refine ⟨(e.eval L s.m).1 :: vs, sMid, by simp [hvlen], ?_,
         hsMid, hMidRun, hMidOk, hMidMem, hMidClk, ?_, ?_,
         hMem, hClk, hOk, hRet, hRv, hBrk, hCnt, ?_⟩
@@ -1763,7 +1780,7 @@ theorem inlineCalls_sound (L : Layout) (code : List (Name × Crep.Function)) (bo
                   obtain ⟨vs, sMid, hvlen, hevalArgs, hsMid, hMidRun, _, hMidMem, hMidClk,
                     hMidTs, _, hMem, hClk, hOk, hRet, hRv, hBrk, hCnt, _⟩ :=
                     bindDecs_args_aux L scope s cs hrel temps args' _ s htlen htnd htlt
-                      (fun t ht e he => hargdisj t ht e he) hargwf (fun _ _ => rfl) hs hrun hok
+                      (fun t ht e he => hargdisj t ht e he) hargwf (fun _ _ => rfl) hs hrun (.inl hok)
                   rw [hOk] at hok
                   rw [exec] at hok
                   have hok_tick := exec_ok_mono L _ true (exec L .tick true sMid) hok
@@ -1925,7 +1942,7 @@ theorem inlineCalls_sound (L : Layout) (code : List (Name × Crep.Function)) (bo
                       obtain ⟨vs, sMid, hvlen, hevalArgs, hsMid, hMidRun, _, hMidMem, hMidClk,
                         hMidTs, hMidOut, hMemA, hClkA, hOkA, hRetA, hRvA, hBrkA, hCntA, hVarsA⟩ :=
                         bindDecs_args_aux L scope s cs hrel temps args' _ s_rv htlen htnd htlt
-                          (fun t ht e he => hargdisj t ht e he) hargwf hargEq hs_rv hrun hokCore
+                          (fun t ht e he => hargdisj t ht e he) hargwf hargEq hs_rv hrun (.inl hokCore)
                       rw [hOkA] at hokCore
                       rw [exec] at hokCore
                       have hok_tick := exec_ok_mono L _ true (exec L .tick true sMid) hokCore
@@ -2198,6 +2215,538 @@ decreasing_by
     | exact Prod.Lex.left _ _ (by omega)
     | (apply Prod.Lex.right; simp_wf; omega)
 
+/-! ## From a successful source execution to an accepted inlined execution
+
+The inliner's zero-bound loops are deliberate failure guards. `Stmt.Fits` on the output
+would therefore rule out real calls. Bound the source clock at each genuine loop instead.
+After establishing `ok` for a prefix we can use `inlineCalls_sound` and determinism to
+recover its *whole* postcondition, including the caller's locals. -/
+
+private def finishes : Crep.EvalResult → Prop
+  | .error _ => False
+  | .ok (r, _) => r ≠ some .Error ∧ r ≠ some .TimeOut
+
+private theorem finishes_atom (L : Layout) (sc : List Nat) (p : Stmt) (s : St) (cs : CrepState)
+    (hw : p.WF L sc) (hs : s.m.Shaped L) (hr : s.run = true) (ho : s.m.ok = true)
+    (hl : Rel L sc s cs) (hf : p.Fits s.m.clock.toNat) (h : finishes (Crep.evaluate p.toCrep cs)) :
+    (exec L p true s).m.ok = true := by
+  cases he : Crep.evaluate p.toCrep cs with
+  | error _ => rw [he] at h; exact False.elim h
+  | ok q =>
+    obtain ⟨r, t⟩ := q
+    rw [he] at h
+    rcases exec_classify L sc p s cs t r hw hs hr ho hl hf he with h' | he' | ht
+    · exact h'.1
+    · exact absurd he' h.1
+    · exact absurd ht h.2
+
+private theorem finishes_loop (L : Layout) (code : List (Name × Crep.Function))
+    (fuel fresh bound : Nat) (sc : List Nat) (c : FExp) (p : Crep.Prog) (b : Stmt)
+    (hc : expWF L sc c) (hi : inlineCalls code fuel fresh bound p = some b) (hw : b.WF L sc)
+    (ihb : ∀ (s : St) (cs : CrepState), s.m.Shaped L → s.run = true → s.m.ok = true → Rel L sc s cs →
+      cs.code = code → s.m.clock.toNat ≤ bound → finishes (Crep.evaluate p cs) →
+      (exec L b true s).m.ok = true) :
+    ∀ (n : Nat) (s : St) (cs : CrepState), s.m.Shaped L → s.run = true → s.m.ok = true → Rel L sc s cs →
+      cs.code = code → s.m.clock.toNat ≤ n → n ≤ bound →
+      finishes (Crep.evaluate (.While c.toCrep p) cs) →
+      (loop L c (exec L b) n true s).m.ok = true := by
+  intro n
+  induction n with
+  | zero =>
+    intro s cs _ hr ho hl _ hn _ h
+    rw [evaluate_while, eval_rel L sc s cs hl c hc] at h
+    rw [loop_zero L c _ s hr]
+    have hz : cs.clock = 0 := by rw [hl.2.2.2]; omega
+    cases hd : (c.eval L s.m).2 <;> by_cases he : (c.eval L s.m).1 = 0#64 <;>
+      simp [hd, he, hz, ho, finishes] at h ⊢
+  | succ n ih =>
+    intro s cs hs hr ho hl hcode hn hbound h
+    rw [evaluate_while] at h
+    by_cases hd : (c.eval L s.m).2 = true
+    · simp only [eval_defined hl c hc hd] at h
+      by_cases hz : (c.eval L s.m).1 = 0
+      · rw [loop_succ_exit L c _ (exec_disabled L b) n s hr hz]
+        simp [guardSt, ho, hd]
+      have hnz : ((c.eval L s.m).1 == 0) = false := by simpa using hz
+      have hck : s.m.clock ≠ 0 := by
+        intro hzero
+        simp only [hnz, hl.2.2.2, hzero, BitVec.toNat_zero, beq_self_eq_true, Bool.false_eq_true, ↓reduceIte] at h
+        simp [finishes] at h
+      have hcn : (cs.clock == 0) = false := by
+        have hne : s.m.clock.toNat ≠ 0 := fun e => hck (BitVec.eq_of_toNat_eq e)
+        simpa [hl.2.2.2] using hne
+      simp only [hnz, hcn, Bool.false_eq_true, ↓reduceIte] at h
+      have hb : finishes (Crep.evaluate p (Crep.decClock cs)) := by
+        cases he : Crep.evaluate p (Crep.decClock cs) with
+        | error _ => rw [he] at h; exact h
+        | ok q =>
+          obtain ⟨r, t⟩ := q
+          rw [he] at h
+          constructor <;> rintro rfl <;> simp [finishes] at h
+      let i := loopIn L c s
+      have hiClk : i.m.clock.toNat = s.m.clock.toNat - 1 := toNat_sub_one _ hck
+      have hiRel : Rel L sc i (Crep.decClock cs) :=
+        ⟨hl.1, hl.2.1, hl.2.2.1, by rw [hiClk, ← hl.2.2.2]; rfl⟩
+      have hiOk : i.m.ok = true := by simp only [i, loopIn, ho, hd, Bool.and_true, Bool.true_and]; exact bne_iff_ne.mpr hck
+      have okb := ihb i _ hs hr hiOk hiRel hcode (by omega) hb
+      obtain ⟨t, he, post⟩ := inlineCalls_sound L code bound fuel fresh p b sc i _
+        hi hw hs hr hiRel hcode okb
+      have hle := exec_clock_le L b true i okb
+      have hct : t.clock ≤ (Crep.decClock cs).clock := by rw [post.clock, hiRel.2.2.2]; exact hle
+      rw [loop_succ_live L c _ n s hr hz]
+      by_cases hstop : (exec L b true i).ret = true ∨ (exec L b true i).brk = true
+      · rw [loop_inert L c _ (exec_disabled L b) n _ _ (by
+          rcases hstop with hret | hbrk
+          · simp [St.run, loopOut, ← show i = loopIn L c s from rfl, hret]
+          · simp [← show i = loopIn L c s from rfl, hbrk])]
+        exact okb
+      simp only [not_or, Bool.not_eq_true] at hstop
+      obtain ⟨hrt, hbr⟩ := hstop
+      rw [he] at h
+      change (loop L c _ n (!(exec L b true i).brk) (loopOut (exec L b true i))).m.ok = true
+      rw [hbr, Bool.not_false]
+      refine ih _ t (exec_shaped L b true i hs) (by simp [St.run, loopOut, hrt]) okb
+        (post.rel hrt).1 (post.1.2.2.2.2.2.1.trans hcode) ?_ (by omega) ?_
+      · show (exec L b true i).m.clock.toNat ≤ n
+        omega
+      · cases hc' : (exec L b true i).cnt <;>
+          simpa [St.result, hrt, hbr, hc', fixClock_of_le hct] using h
+    · simp [eval_undefined hl c hc (by simpa using hd), finishes] at h
+
+/-- Run the same non-tail call with an empty continuation to recover its restored state. -/
+private theorem after_call (rt : Option Nat) (k : Crep.Prog) (f : Name) (args : List Crep.Exp)
+    (cs mid : CrepState)
+    (h : Crep.evaluate (.Call (some (rt, .Skip, none)) f args) cs = .ok (none, mid)) :
+    Crep.evaluate (.Call (some (rt, k, none)) f args) cs = Crep.evaluate k mid := by
+  rw [evaluate_call] at h ⊢
+  cases ha : Crep.evalList cs args with
+  | none => rw [ha] at h; cases h
+  | some vs =>
+    rw [ha] at h
+    cases hl : Crep.lookupCode cs.code f vs with
+    | none => simp [hl] at h
+    | some q =>
+      obtain ⟨b, ls⟩ := q
+      simp only [hl] at h ⊢
+      split at h
+      · cases h
+      · rename_i hn
+        rw [if_neg hn]
+        cases he : Crep.evaluate b { Crep.decClock cs with locals := ls } with
+        | error _ => rw [he] at h; cases h
+        | ok q =>
+          obtain ⟨r, t⟩ := q
+          rw [he] at h
+          cases r with
+          | none => cases h
+          | some r =>
+            cases r <;> try cases h
+            cases rt with
+            | none =>
+              simp only [crepCallRet, evaluate_skip, Except.ok.injEq, Prod.mk.injEq, true_and] at h
+              subst mid; rfl
+            | some v =>
+              cases hv : lookup v cs.locals <;> simp [crepCallRet, hv, evaluate_skip] at h ⊢
+              subst mid; rfl
+
+/-- A successful call has evaluated all its arguments and has fuel for the call tick. -/
+private theorem call_ready {rp : Option Crep.ReturnPart} {f : Name} {args : List Crep.Exp}
+    {cs : CrepState} (h : finishes (Crep.evaluate (.Call rp f args) cs)) :
+    (Crep.evalList cs args).isSome = true ∧ cs.clock ≠ 0 := by
+  rw [evaluate_call] at h
+  cases he : Crep.evalList cs args with
+  | none => simp [he, finishes] at h
+  | some vs =>
+    refine ⟨rfl, ?_⟩
+    intro hz
+    cases hl : Crep.lookupCode cs.code f vs with
+    | none => simp [he, hl, finishes] at h
+    | some pr => obtain ⟨b, ls⟩ := pr; simp [he, hl, hz, finishes] at h
+
+/-- The same argument/parameter frame serves a tail call and a returning call. Only the
+wrapper around the callee differs. The wrapper may rely on untouched slots (the return
+flag starts at zero). -/
+private theorem call_frame_ok (L : Layout) (code : List (Name × Crep.Function))
+    (bound fuel fresh : Nat) (f : Name) (fn : Crep.Function) (cb inner : Stmt) (tail : Bool)
+    (rp : Option Crep.ReturnPart) (args : List FExp) (temps sc : List Nat)
+    (s frame : St) (cs : CrepState)
+    (hfn : lookup f code = some fn) (hi : inlineCalls code fuel fresh bound fn.body = some cb)
+    (hpnd : fn.params.Nodup) (hplen : fn.params.length = args.length)
+    (hpt : ∀ p ∈ fn.params, p ∉ temps)
+    (htlen : temps.length = args.length) (htnd : temps.Nodup) (htlt : ∀ t ∈ temps, t < L.nvars)
+    (hdis : ∀ t ∈ temps, ∀ e ∈ args, e.usesVar t = false)
+    (haw : ∀ e ∈ args, expWF L sc e) (ha : ∀ e ∈ args, e.eval L frame.m = e.eval L s.m)
+    (hplt : ∀ p ∈ fn.params, p < L.nvars) (hw : cb.WF L fn.params)
+    (hs : frame.m.Shaped L) (hr : frame.run = true) (ho : frame.m.ok = true)
+    (hm : frame.m.mem = s.m.mem) (hclk : frame.m.clock = s.m.clock)
+    (hl : Rel L sc s cs) (hcode : cs.code = code) (hb : s.m.clock.toNat ≤ bound)
+    (h : finishes (Crep.evaluate (.Call rp f (args.map FExp.toCrep)) cs))
+    (ih : ∀ (i : St) (t : CrepState), i.m.Shaped L → i.run = true → i.m.ok = true →
+      Rel L fn.params i t → t.code = code → i.m.clock.toNat ≤ bound → finishes (Crep.evaluate fn.body t) →
+      (exec L cb true i).m.ok = true)
+    (wrap : ∀ i : St, i.m.Shaped L → i.run = true →
+      (∀ x, x ∉ fn.params → x ∉ temps → i.m.vars.getD x 0 = frame.m.vars.getD x 0) →
+      (exec L cb true i).m.ok = true → (exec L cb true i).ret = true →
+      (exec L inner true i).m.ok = true ∧ (tail = false → (exec L inner true i).run = true)) :
+    let out : St := exec L (bindDecs (temps.zip args)
+      (.seq .tick (bindDecs (fn.params.zip (temps.map .var)) inner))) true frame
+    out.m.ok = true ∧ (tail = false → out.run = true) := by
+  dsimp only
+  obtain ⟨hargs, hclock⟩ := call_ready h
+  obtain ⟨vs, mid, hvlen, heval, hsm, hrm, hom, hmm, hcm, hts, hout, _, _, hea, hra, _, hba, hca, _⟩ :=
+    bindDecs_args_aux L sc s cs hl temps args
+      (.seq .tick (bindDecs (fn.params.zip (temps.map .var)) inner)) frame
+      htlen htnd htlt hdis haw ha hs hr (.inr ⟨ho, hargs⟩)
+  have hnz : mid.m.clock ≠ 0 := by
+    intro hz; apply hclock; rw [hl.2.2.2, ← hclk, ← hcm, hz]; rfl
+  let tick := entryIn mid
+  have ht : tick.m.ok = true := by simp only [tick, entryIn, hom, Bool.true_and]; exact bne_iff_ne.mpr hnz
+  obtain ⟨i, hsi, hri, hoi, hmi, hci, hps, hrest, _, _, hep, hrp, _, hbp, hcp, _⟩ :=
+    bindDecs_params_aux L fn.params temps vs inner tick (hplen.trans htlen.symm)
+      hvlen hpnd hplt hpt hts hsm hrm
+  let t := { Crep.decClock cs with locals := fn.params.zip (vs.map WordLab.Word) }
+  have hli : Rel L fn.params i t :=
+    ⟨lookup_zip_params_in hpnd (by rw [hplen, hvlen, htlen]) hps,
+      by rw [hmi]; change cs.memaddrs = addrsFrom _ mid.m.mem.length; rw [hmm, hm]; exact hl.2.1,
+      by rw [hmi]; change cs.memory = memFrom _ mid.m.mem; rw [hmm, hm]; exact hl.2.2.1,
+      by rw [hci]; show cs.clock - 1 = (mid.m.clock - 1).toNat
+         rw [toNat_sub_one _ hnz, hcm, hclk, hl.2.2.2]⟩
+  have hbi : i.m.clock.toNat ≤ bound := by
+    rw [← hli.2.2.2]; show cs.clock - 1 ≤ bound; rw [hl.2.2.2]; omega
+  have hlook : Crep.lookupCode cs.code f (vs.map WordLab.Word) =
+      some (fn.body, fn.params.zip (vs.map WordLab.Word)) := by
+    simp [Crep.lookupCode, hcode, hfn, (allDistinct_iff_nodup _).mpr hpnd, hplen, hvlen, htlen]
+  have hcn : (cs.clock == 0) = false := by simpa using hclock
+  rw [evaluate_call] at h
+  simp only [heval, hlook, hcn, Bool.false_eq_true, ↓reduceIte] at h
+  have hbody : finishes (Crep.evaluate fn.body t) := by
+    unfold t
+    cases he : Crep.evaluate fn.body { Crep.decClock cs with locals := fn.params.zip (vs.map WordLab.Word) } with
+    | error _ => rw [he] at h; exact h
+    | ok q =>
+      obtain ⟨r, u⟩ := q
+      rw [he] at h
+      constructor <;> rintro rfl <;> simp [crepCallRet, finishes] at h
+  have ok := ih i t hsi hri (hoi.trans ht) hli hcode hbi hbody
+  obtain ⟨u, he, _⟩ := inlineCalls_sound L code bound fuel fresh fn.body cb fn.params i t
+    hi hw hsi hri hli hcode ok
+  have ret : (exec L cb true i).ret = true := by
+    unfold t at he
+    rw [he] at h
+    cases hr' : (exec L cb true i).ret with
+    | true => rfl
+    | false =>
+      cases hb' : (exec L cb true i).brk <;> cases hc' : (exec L cb true i).cnt <;>
+        simp [St.result, hr', hb', hc', crepCallRet, finishes] at h
+  obtain ⟨hok, hrun⟩ := wrap i hsi hri (fun x hx hy => (hrest x hx).trans (hout x hy)) ok ret
+  constructor
+  · rw [hea, exec, exec_tick_run L mid hrm]
+    exact hep.trans hok
+  · intro ht'
+    unfold St.run
+    rw [hra, hba, hca, exec, exec_tick_run L mid hrm]
+    unfold tick at hrp hbp hcp
+    simp only [entryIn] at hrp hbp hcp
+    rw [hrp, hbp, hcp]
+    exact hrun ht'
+
+set_option maxHeartbeats 2000000 in
+private theorem inline_ok (L : Layout) (code : List (Name × Crep.Function)) (bound : Nat) :
+    ∀ (fuel fresh : Nat) (p : Crep.Prog) (stmt : Stmt) (scope : List Nat),
+      inlineCalls code fuel fresh bound p = some stmt → stmt.WF L scope →
+      ∀ (s : St) (cs : CrepState), s.m.Shaped L → s.run = true → s.m.ok = true →
+        Rel L scope s cs → cs.code = code → s.m.clock.toNat ≤ bound →
+        finishes (Crep.evaluate p cs) → (exec L stmt true s).m.ok = true := by
+  intro fuel fresh p stmt scope hin hwf s cs hs hrun hok hrel hcode hbound h
+  cases hp : p with
+  | Skip | Break | Continue | Tick =>
+    rw [hp] at hin h
+    simp only [inlineCalls, inlineWith, Option.some.injEq] at hin
+    subst hin
+    exact finishes_atom L scope _ s cs hwf hs hrun hok hrel trivial h
+  | Assign i e | Return e =>
+    rw [hp] at hin h
+    simp only [inlineCalls, inlineWith, Option.map_eq_some_iff] at hin
+    obtain ⟨e', he', rfl⟩ := hin
+    rw [← FExp.toCrep_ofCrep e e' he'] at h
+    exact finishes_atom L scope _ s cs hwf hs hrun hok hrel trivial h
+  | Store a v =>
+    rw [hp] at hin h
+    simp only [inlineCalls, inlineWith] at hin
+    cases ha : FExp.ofCrep a <;> cases hv : FExp.ofCrep v <;> simp [ha, hv] at hin
+    subst hin
+    rw [← FExp.toCrep_ofCrep a _ ha, ← FExp.toCrep_ofCrep v _ hv] at h
+    exact finishes_atom L scope _ s cs hwf hs hrun hok hrel trivial h
+  | Seq a b =>
+    rw [hp] at hin h
+    simp only [inlineCalls, inlineWith] at hin
+    cases ha : inlineWith (fun f => lookup f code) fuel fresh bound a <;>
+      cases hb : inlineWith (fun f => lookup f code) fuel fresh bound b <;> simp [ha, hb] at hin
+    rename_i a' b'
+    subst hin
+    rw [evaluate_seq] at h
+    have hfa : finishes (Crep.evaluate a cs) := by
+      cases he : Crep.evaluate a cs with
+      | error _ => rw [he] at h; exact h
+      | ok q =>
+        obtain ⟨r, t⟩ := q
+        rw [he] at h
+        constructor <;> rintro rfl <;> simp [finishes] at h
+    have oka := inline_ok L code bound fuel fresh a a' scope ha hwf.1 s cs hs hrun hok
+      hrel hcode hbound hfa
+    rw [exec]
+    by_cases hr : (exec L a' true s).run = true
+    · obtain ⟨t, he, post⟩ := inlineCalls_sound L code bound fuel fresh a a' scope s cs
+        ha hwf.1 hs hrun hrel hcode oka
+      have hle := exec_clock_le L a' true s oka
+      have hct : t.clock ≤ cs.clock := by rw [post.clock, hrel.2.2.2]; exact hle
+      rw [he, result_of_run hr] at h
+      simp only [fixClock_of_le hct] at h
+      exact inline_ok L code bound fuel fresh b b' scope hb hwf.2 _ t (exec_shaped L a' true s hs)
+        hr oka (post.rel (flags_of_run hr).1).1 (post.1.2.2.2.2.2.1.trans hcode) (Nat.le_trans hle hbound) h
+    · rw [exec_inert L _ _ _ (by simpa using hr)]
+      exact oka
+  | If c t e =>
+    rw [hp] at hin h
+    simp only [inlineCalls, inlineWith] at hin
+    cases hc : FExp.ofCrep c <;>
+      cases ht : inlineWith (fun f => lookup f code) fuel fresh bound t <;>
+      cases he : inlineWith (fun f => lookup f code) fuel fresh bound e <;> simp [hc, ht, he] at hin
+    rename_i c' t' e'
+    subst hin
+    rw [← FExp.toCrep_ofCrep c c' hc, evaluate_if] at h
+    cases hd : (c'.eval L s.m).2 with
+    | false => simp [eval_undefined hrel c' hwf.1 hd, finishes] at h
+    | true =>
+      have hok0 : (guardSt L c' s).m.ok = true := by simp [guardSt, hok, hd]
+      by_cases hz : (c'.eval L s.m).1 = 0
+      · simp [eval_defined hrel c' hwf.1 hd, hz] at h
+        rw [exec_ite_zero L c' t' e' s hrun hz]
+        exact inline_ok L code bound fuel fresh e e' scope he hwf.2.2 _ cs hs hrun hok0 hrel hcode hbound h
+      · have hnz : ((c'.eval L s.m).1 != 0) = true := bne_iff_ne.mpr hz
+        simp only [eval_defined hrel c' hwf.1 hd, hnz, ↓reduceIte] at h
+        rw [exec_ite_nonzero L c' t' e' s hrun hz]
+        exact inline_ok L code bound fuel fresh t t' scope ht hwf.2.1 _ cs hs hrun hok0 hrel hcode hbound h
+  | While c b =>
+    rw [hp] at hin h
+    simp only [inlineCalls, inlineWith] at hin
+    cases hc : FExp.ofCrep c <;>
+      cases hb : inlineWith (fun f => lookup f code) fuel fresh bound b <;> simp [hc, hb] at hin
+    rename_i c' b'
+    subst hin
+    rw [← FExp.toCrep_ofCrep c c' hc] at h
+    exact finishes_loop L code fuel fresh bound scope c' b b' hwf.1 hb hwf.2
+      (inline_ok L code bound fuel fresh b b' scope hb hwf.2)
+      bound s cs hs hrun hok hrel hcode hbound (Nat.le_refl _) h
+  | Dec v e b =>
+    rw [hp] at hin h
+    simp only [inlineCalls, inlineWith] at hin
+    cases he : FExp.ofCrep e <;>
+      cases hb : inlineWith (fun f => lookup f code) fuel fresh bound b <;> simp [he, hb] at hin
+    rename_i e' b'
+    subst hin
+    rw [← FExp.toCrep_ofCrep e e' he, evaluate_dec] at h
+    cases hd : (e'.eval L s.m).2 with
+    | false => simp [eval_undefined hrel e' hwf.2.1 hd, finishes] at h
+    | true =>
+      simp only [eval_defined hrel e' hwf.2.1 hd] at h
+      rw [exec_dec_run L v e' b' s hrun]
+      refine inline_ok L code bound fuel fresh b b' (v :: scope) hb hwf.2.2 (decIn L v e' s)
+        _ ⟨by simp [decIn, hs.1], hs.2⟩ hrun (by simp [decIn, hok, hd])
+        (rel_decIn v e' hrel (hs.1 ▸ hwf.1)) hcode hbound ?_
+      cases heval : Crep.evaluate b { cs with locals := Pancake.insert v (.Word (e'.eval L s.m).1) cs.locals } with
+      | error _ => rw [heval] at h; exact h
+      | ok q => obtain ⟨r, t⟩ := q; rw [heval] at h; exact h
+  | Call rp f args =>
+    rw [hp] at hin h
+    cases hfl : fuel with
+    | zero => rw [hfl] at hin; simp [inlineCalls, inlineWith] at hin
+    | succ fuel' =>
+      rw [hfl] at hin
+      cases rp with
+      | none =>
+        simp only [inlineCalls, inlineWith] at hin
+        cases hargs : ofCrepExps args with
+        | none => simp [hargs] at hin
+        | some args' =>
+          cases hfn : lookup f code with
+          | none => simp [hargs, hfn] at hin
+          | some fn =>
+            simp only [hargs, hfn] at hin
+            split at hin
+            · rename_i hcond
+              cases hcb : inlineWith (fun f => lookup f code) fuel' (fresh + args'.length) bound fn.body with
+              | none => simp [hcb] at hin
+              | some cb =>
+                simp only [hcb] at hin
+                split at hin
+                · rename_i hcbOk
+                  simp only [Option.some.injEq] at hin; subst hin
+                  simp only [uniqueParams, freshArgs, freshParams, Bool.and_eq_true, beq_iff_eq, List.all_eq_true, Bool.not_eq_true'] at hcond hcbOk
+                  obtain ⟨⟨⟨hdist, hplen⟩, hpdisj⟩, hargdisj⟩ := hcond
+                  obtain ⟨hbrks, hcbScope⟩ := hcbOk
+                  have hpnd : fn.params.Nodup := (allDistinct_iff_nodup _).mp hdist
+                  let temps := genList fresh args'.length
+                  have htlen : temps.length = args'.length := length_genList fresh args'.length
+                  have htnd : temps.Nodup := nodup_genList fresh args'.length
+                  obtain ⟨htlt, hargwf, hinInner⟩ := bindDecs_wf_args L temps args' _ scope htlen
+                    (fun t ht e he => hargdisj t ht e he) hwf
+
+                  obtain ⟨hplt, hinner⟩ := bindDecs_inLayout_params L fn.params (temps.map .var) _
+                    (by simp [hplen, htlen]) hinInner.2
+                  have hw := stmtWF_of_inLayout_inScope L cb fn.params hinner.1 hcbScope
+                  rw [← toCrep_ofCrepExps args args' hargs] at h
+                  refine (call_frame_ok L code bound fuel' (fresh + args'.length) f fn cb
+                    (.seq cb (.while 0 (.const 1) .skip)) true none args' temps scope s s cs hfn hcb
+                    hpnd hplen (fun p hp => by simpa using hpdisj p hp) htlen htnd htlt hargdisj
+                    hargwf (fun _ _ => rfl) hplt hw hs hrun hok rfl rfl hrel hcode hbound h
+                    (inline_ok L code bound fuel' (fresh + args'.length) fn.body cb fn.params hcb hw) ?_).1
+                  intro i _ _ _ ok ret
+                  rw [exec, exec_inert L _ _ _ (by simp [St.run, ret])]
+                  exact ⟨ok, by simp⟩
+                · cases hin
+            · cases hin
+      | some rp =>
+        obtain ⟨rt, cont, hdl⟩ := rp
+        cases hdl with
+        | some _ => simp [inlineCalls, inlineWith] at hin
+        | none =>
+          unfold inlineCalls inlineWith at hin
+          cases hargs : ofCrepExps args with
+          | none => simp [hargs] at hin
+          | some args' =>
+            cases hfn : lookup f code with
+            | none => simp [hargs, hfn] at hin
+            | some fn =>
+              simp only [hargs, hfn] at hin
+              split at hin
+              · rename_i hcond
+                cases hcb : inlineWith (fun f => lookup f code) fuel' (fresh + 2 + args'.length) bound fn.body with
+                | none => simp [hcb] at hin
+                | some cb =>
+                  cases hcont : inlineWith (fun f => lookup f code) (fuel' + 1) fresh bound cont with
+                  | none => simp [hcb, hcont] at hin
+                  | some cont' =>
+                    simp only [hcb, hcont] at hin
+                    split at hin
+                    · rename_i hcbOk
+                      simp only [Option.some.injEq] at hin; subst hin
+                      have hcond' := hcond
+                      have hcbOk' := hcbOk
+                      simp only [uniqueParams, freshArgs, freshParams, Bool.and_eq_true, beq_iff_eq, List.all_eq_true, Bool.not_eq_true'] at hcond hcbOk
+                      obtain ⟨⟨⟨⟨⟨⟨⟨hdist, hplen⟩, htok⟩, hrf_np⟩, hrv_np⟩, hpdisj⟩, harg_rfrv⟩, hargdisj⟩ := hcond
+                      obtain ⟨⟨⟨hbrks, hcb_rf⟩, hcb_rv⟩, hcbScope⟩ := hcbOk
+                      have hpnd : fn.params.Nodup := (allDistinct_iff_nodup _).mp hdist
+                      let rf := fresh
+                      let rv := fresh + 1
+                      let temps := genList (fresh + 2) args'.length
+                      have htlen : temps.length = args'.length := length_genList _ _
+                      have htnd : temps.Nodup := nodup_genList _ _
+                      have hrf_lt : rf < L.nvars := hwf.1.1
+                      have hrv_lt : rv < L.nvars := hwf.1.2.2.1
+                      have hrfrv_ne : rf ≠ rv := by simp [rf, rv]
+                      have hrf_nt : rf ∉ temps := by
+                        simp only [temps, mem_genList, rf]; omega
+                      let s_rf : St := { s with m := { s.m with vars := s.m.vars.set rf 0#64 } }
+                      have hs_rf : s_rf.m.Shaped L := ⟨by simp [s_rf, hs.1], hs.2⟩
+                      have hdec1 : decIn L rf (.const 0) s = s_rf := by
+                        rcases s with ⟨⟨vs_, mm_, ck_, ok_⟩, rt_, rv_, bk_, ct_⟩
+                        simp [decIn, s_rf, FExp.eval]
+                      let s_rv : St := { s_rf with m := { s_rf.m with vars := s_rf.m.vars.set rv 0#64 } }
+                      have hs_rv : s_rv.m.Shaped L := ⟨by simp [s_rv, hs_rf.1], hs_rf.2⟩
+                      have hdec2 : decIn L rv (.const 0) s_rf = s_rv := by
+                        rcases s_rf with ⟨⟨vs_, mm_, ck_, ok_⟩, rt_, rv_, bk_, ct_⟩
+                        simp [decIn, s_rv, FExp.eval]
+                      have hwfCore := hwf.1.2.2.2.2.1
+                      obtain ⟨htlt, hargwf2, hinInner⟩ := bindDecs_wf_args L temps args' _
+                        (rv :: rf :: scope) htlen (fun t ht e he => hargdisj t ht e he) hwfCore
+                      have hargwf : ∀ e ∈ args', expWF L scope e := fun e he =>
+                        expWF_drop L rf scope e
+                          (expWF_drop L rv (rf :: scope) e (hargwf2 e he) (harg_rfrv e he).2)
+                          (harg_rfrv e he).1
+                      have hargEq : ∀ e ∈ args', e.eval L s_rv.m = e.eval L s.m := fun e he =>
+                        FExp.eval_congr_vars L s_rv.m s.m rfl e fun i hi => by
+                          have h1 : i ≠ rv := by rintro rfl; rw [(harg_rfrv e he).2] at hi; cases hi
+                          have h2 : i ≠ rf := by rintro rfl; rw [(harg_rfrv e he).1] at hi; cases hi
+                          simp only [s_rv, s_rf]
+                          rw [getD_set_ne _ rv i _ h1, getD_set_ne _ rf i _ h2]
+                      obtain ⟨hplt, hinCapSeq⟩ := bindDecs_inLayout_params L fn.params (temps.map .var) _
+                        (by simp [hplen, htlen]) hinInner.2
+                      let innerBody : Stmt := .seq (captureRet rf rv cb)
+                        (.ite (.cmp .Equal (.var rf) (.const 0)) (.while 0 (.const 1) .skip) .skip)
+                      let callCore : Stmt :=
+                        bindDecs (temps.zip args')
+                          (.seq .tick (bindDecs (fn.params.zip (temps.map .var)) innerBody))
+                      let assignRet : Stmt := match (generalizing := false) rt with
+                        | none => .skip
+                        | some target => .assign target (.var rv)
+                      let callBlock : Stmt := .dec rf (.const 0) (.dec rv (.const 0) (.seq callCore assignRet))
+                      let sCore : St := exec L callCore true s_rv
+
+                      have hw := stmtWF_of_inLayout_inScope L cb fn.params
+                        (inLayout_of_captureRet L rf rv cb hinCapSeq.1) hcbScope
+                      have hskip : inlineCalls code (fuel' + 1) fresh bound
+                          (.Call (some (rt, .Skip, none)) f args) = some (.seq callBlock .skip) := by
+                        unfold inlineCalls inlineWith
+                        simp only [hargs, hfn, hcond', ↓reduceIte, hcb, inlineWith, hcbOk']
+                        rfl
+                      have hcore : sCore.m.ok = true ∧ (false = false → sCore.run = true) := by
+                        rw [← toCrep_ofCrepExps args args' hargs] at h
+                        refine call_frame_ok L code bound fuel' (fresh + 2 + args'.length) f fn cb
+                          innerBody false (some (rt, cont, none)) args' temps scope s s_rv cs hfn hcb
+                          hpnd hplen (fun p hp => by simpa using hpdisj p hp) htlen htnd htlt hargdisj
+                          hargwf hargEq hplt hw hs_rv hrun hok rfl rfl hrel hcode hbound h
+                          (inline_ok L code bound fuel' (fresh + 2 + args'.length) fn.body cb fn.params hcb hw) ?_
+                        intro i hi hri hvars ok ret
+                        have hz : i.m.vars.getD rf 0 = 0 := by
+                          rw [hvars rf (by simpa [rf] using hrf_np) hrf_nt]
+                          simp only [s_rv, s_rf]
+                          rw [getD_set_ne _ rv rf _ hrfrv_ne]
+                          exact getD_set_self _ _ _ (hs.1 ▸ hrf_lt)
+                        have cap := captureRet_exec L rf rv hrfrv_ne hrf_lt hrv_lt cb true i i
+                          hcb_rf hcb_rv (flags_of_run hri).1 (capRel_refl hi (flags_of_run hri).1 hz)
+                        obtain ⟨hflag, _, hbr, hcnt⟩ := cap.ret_true ret
+                        have hr : (exec L (captureRet rf rv cb) true i).run = true := by
+                          simp [St.run, cap.tret, hbr, hcnt]
+                        have hc : (FExp.cmp .Equal (.var rf) (.const 0)).eval L
+                            (exec L (captureRet rf rv cb) true i).m = (0#64, true) := by
+                          simp only [FExp.eval, hflag, wordCmp, boolWord]; decide
+                        unfold innerBody
+                        rw [exec, exec_ite_zero L _ _ _ _ hr (by rw [hc]; rfl)]
+                        exact ⟨by simp only [exec, guardSt, hc, cap.ok, ok, Bool.and_true], fun _ => hr⟩
+                      have hafter : (exec L callBlock true s).m.ok = true ∧
+                          (exec L callBlock true s).run = true := by
+                        unfold callBlock
+                        rw [exec_dec_run L rf (.const 0) _ s hrun, hdec1,
+                          exec_dec_run L rv (.const 0) _ s_rf hrun, hdec2]
+                        change (exec L assignRet true sCore).m.ok = true ∧ (exec L assignRet true sCore).run = true
+                        cases rt with
+                        | none => exact ⟨hcore.1, hcore.2 rfl⟩
+                        | some target =>
+                          simp only [assignRet, exec_assign_run L target (.var rv) sCore (hcore.2 rfl), FExp.eval]
+                          exact ⟨by simp [hcore.1], hcore.2 rfl⟩
+                      obtain ⟨mid, he, post⟩ := inlineCalls_sound L code bound (fuel' + 1) fresh _ _ scope
+                        s cs hskip ⟨hwf.1, trivial⟩ hs hrun hrel hcode hafter.1
+                      change Crep.evaluate _ cs = .ok ((exec L callBlock true s).result, mid) at he
+                      rw [result_of_run hafter.2] at he
+                      rw [after_call rt cont f args cs mid he] at h
+                      exact inline_ok L code bound (fuel' + 1) fresh cont cont' scope hcont hwf.2
+                        (exec L callBlock true s) mid (exec_shaped L _ _ _ hs) hafter.2 hafter.1
+                        (post.rel (flags_of_run hafter.2).1).1 (post.1.2.2.2.2.2.1.trans hcode)
+                        (Nat.le_trans (exec_clock_le L callBlock true s hafter.1) hbound) h
+                    · cases hin
+              · cases hin
+  | Store32 _ _ | StoreByte _ _ | StoreGlob _ _ | ExtCall _ _ _ _ _ | Raise _ | ShMem _ _ _ =>
+    rw [hp] at hin; cases fuel <;> simp [inlineCalls, inlineWith] at hin
+termination_by fuel fresh p _ _ _ _ _ _ _ _ _ _ _ _ _ => (fuel, sizeOf p)
+decreasing_by
+  all_goals
+    try subst hfl
+    try subst hp
+    first
+    | exact Prod.Lex.left _ _ (by omega)
+    | (apply Prod.Lex.right; simp_wf; omega)
+
 /-! ## Multi-function panLang entry compilation and end-to-end soundness -/
 
 /-- Compile a multi-function panLang program to crepLang and inline all acyclic internal calls in
@@ -2208,6 +2757,21 @@ def panEntryInline (code : List (Name × Pan.Function)) (start : Name)
   match lookup start crepCode with
   | some fn => (inlineCalls crepCode fuel fresh bound fn.body).map fun body => (fn.params, body)
   | none => none
+
+private theorem compiled_params_nodup (code : List (Name × Pan.Function)) (start : Name)
+    (fn : Crep.Function) (hfn : lookup start (compileToCrep code) = some fn) : fn.params.Nodup := by
+  have key : ∀ (funcs : List (Name × List Pan.Param)) (eids : List (Name × Word))
+      (c : List (Name × Pan.Function)),
+      lookup start (c.map (compileFunction funcs eids)) = some fn → fn.params.Nodup := by
+    intro funcs eids c
+    induction c with
+    | nil => intro hl; simp [lookup] at hl
+    | cons hd tl ih =>
+      intro hl; simp only [List.map_cons, compileFunction, lookup] at hl
+      split at hl
+      · simp only [Option.some.injEq] at hl; subst hl; exact nodup_genList _ _
+      · exact ih hl
+  exact key _ _ code hfn
 
 /-- **End-to-end soundness for multi-function Pancake programs with internal calls.** -/
 theorem pan_inline_sound (code : List (Name × Pan.Function)) (start : Name)
@@ -2235,18 +2799,7 @@ theorem pan_inline_sound (code : List (Name × Pan.Function)) (start : Name)
     obtain ⟨b, hbInl, hp, rfl⟩ := hentry
     have hnd : params.Nodup := by
       rw [← hp]
-      have key : ∀ (funcs : List (Name × List Pan.Param)) (eids : List (Name × Word))
-          (c : List (Name × Pan.Function)),
-          lookup start (c.map (compileFunction funcs eids)) = some fn → fn.params.Nodup := by
-        intro funcs eids c
-        induction c with
-        | nil => intro hl; simp [lookup] at hl
-        | cons hd tl ih =>
-          intro hl; simp only [List.map_cons, compileFunction, lookup] at hl
-          split at hl
-          · simp only [Option.some.injEq] at hl; subst hl; exact nodup_genList _ _
-          · exact ih hl
-      exact key _ _ code hfn
+      exact compiled_params_nodup code start fn hfn
     have hbw : b.BoundsWord := inlineCalls_boundsWord (compileToCrep code) bound hbound fuel fresh fn.body b hbInl
     have hreg := compileRegion_sound (entryRegion L b)
       (entryRegion_isWord_scope L params b hwf hbw) hcost
@@ -2292,6 +2845,135 @@ theorem pan_inline_sound (code : List (Name × Pan.Function)) (start : Name)
     have hret := (pcb.retrel hr2).1.2.2
     exact ⟨v, hv, hw, m2.trans hret.1, m1.trans hret.2.1, m4.trans hret.2.2⟩
 
+private theorem finishes_of_res_rel {ctxt : Context} {t t1 : CrepState} {s1 : PanState}
+    {r : Option PanResult} {r' : Option CrepResult}
+    (hr : res_rel ctxt t s1 t1 r r') (ht : r ≠ some .TimeOut) :
+    r' ≠ some .Error ∧ r' ≠ some .TimeOut := by
+  cases r with
+  | none => rw [hr.1]; simp
+  | some r =>
+    cases r with
+    | Error => exact False.elim hr
+    | TimeOut => exact absurd rfl ht
+    | Break | Continue => rw [hr.1]; simp
+    | Return _ => exact res_rel_return_not hr
+    | FinalFFI ev => rw [show r' = some (.FinalFFI ev) from hr]; simp
+    | Exception e v =>
+      simp only [res_rel] at hr
+      split at hr
+      · contradiction
+      · rw [hr.1]; simp
+
+/-- No multiword result is lost. Such a return would have to populate globals,
+which the accepted fragment leaves empty. Zero-width values have the ABI word 0. -/
+private theorem inline_return_exact {ctxt : Context} {t t1 : CrepState} {s1 : PanState}
+    {r : Option PanResult} {w : Word} (hg : t1.globals = [])
+    (hr : res_rel ctxt t s1 t1 r (some (.Return (.Word w)))) :
+    ∃ v, r = some (.Return v) ∧
+      (Pan.flatten v = [.Word w] ∨ (Pan.flatten v = [] ∧ w = 0)) := by
+  obtain ⟨v, rfl, _⟩ := res_rel_return hr
+  refine ⟨v, rfl, ?_⟩
+  have hlen := Pan.length_flatten v
+  cases he : Pan.flatten v with
+  | nil =>
+    rw [he] at hlen
+    have hz := hr.1 hlen.symm
+    simp at hz
+    exact .inr ⟨rfl, hz⟩
+  | cons a rest =>
+    rw [he] at hlen
+    cases rest with
+    | nil =>
+      have ho := hr.2.1 hlen.symm
+      simp [he] at ho
+      exact .inl (by rw [ho])
+    | cons b bs =>
+      have hm := (hr.2.2 (by simp at hlen; omega)).2.1
+      have hex : some a ∈ globals_lookup t1 v := by rw [hm, he]; simp
+      simp [globals_lookup, hg, lookup] at hex
+
+/-- **Forward soundness for acyclic internal calls.** The depth check is the successful
+`panEntryInline`. Only the clock after the entry tick needs to fit the loop bound.
+No target acceptance, supplied witness or translation success is assumed. The observable
+return is the complete flattened panLang value. The inlined machine has no FFI operations. -/
+theorem CallInline.pan_sound_strong (code : List (Name × Pan.Function)) (start : Name)
+    (fuel fresh bound : Nat) (params : List Nat) (body : Stmt)
+    (hentry : panEntryInline code start fuel fresh bound = some (params, body))
+    (L : Layout) (hwf : body.WF L params) (args : List Word) (sIn : St)
+    (hin : sIn.m.Shaped L) (hrun : sIn.run = true) (hok : sIn.m.ok = true)
+    (hbound : sIn.m.clock.toNat - 1 ≤ bound)
+    (s : PanState) (hready : PanReady code s) (hholds : HoldsParams L params args sIn s)
+    (res : Option PanResult) (s1 : PanState)
+    (hev : Pan.evaluate (.Call none start (args.map .Const)) s = .ok (res, s1))
+    (hres : res ≠ some .Error) (ht : res ≠ some .TimeOut) :
+    let out := execEntry L body sIn
+    out.m.ok = true ∧ out.ret = true ∧
+    (∃ v, res = some (.Return v) ∧
+      (Pan.flatten v = [.Word out.rv] ∨ (Pan.flatten v = [] ∧ out.rv = 0))) ∧
+    s1.memaddrs = addrsFrom L.base out.m.mem.length ∧ s1.memory = memFrom L.base out.m.mem ∧
+    s1.clock = out.m.clock.toNat ∧ s1.ffi = s.ffi ∧ s1.io_events = s.io_events := by
+  obtain ⟨res1, t1, he, hr, hrr⟩ := compile_prog_correct_params code start args s
+    (crepOf s code) res s1 (crepOf_state_rel s code) hready.hcode rfl hready.hlocals
+    hready.localised hready.events hready.eshapes hev hres
+  have hf : finishes (Crep.evaluate (.Call none start (args.map .Const)) (crepOf s code)) := by
+    rw [he]; exact finishes_of_res_rel hrr ht
+  have hck : sIn.m.clock ≠ 0 := by
+    intro hz; apply (call_ready hf).2; simp [crepOf, hholds.1.2.2, hz]
+  unfold panEntryInline at hentry
+  cases hfn : lookup start (compileToCrep code) with
+  | none => simp [hfn] at hentry
+  | some fn =>
+    simp only [hfn, Option.map_eq_some_iff, Prod.mk.injEq] at hentry
+    obtain ⟨b, hi, hp, rfl⟩ := hentry
+    have hnd : params.Nodup := by
+      rw [← hp]
+      exact compiled_params_nodup code start fn hfn
+    have hcn : ((crepOf s code).clock == 0) = false := by
+      have hn : sIn.m.clock.toNat ≠ 0 := fun e => hck (BitVec.eq_of_toNat_eq e)
+      simpa [crepOf, hholds.1.2.2] using hn
+    have hlc : Crep.lookupCode (crepOf s code).code start (args.map WordLab.Word) =
+        some (fn.body, params.zip (args.map WordLab.Word)) := by
+      simp [crepOf, Crep.lookupCode, hfn, hp, (allDistinct_iff_nodup _).mpr hnd, hholds.2.1]
+    let t := { Crep.decClock (crepOf s code) with locals := params.zip (args.map WordLab.Word) }
+    have hl : Rel L params (entryIn sIn) t :=
+      ⟨lookup_zip_params_in hnd hholds.2.1 hholds.2.2, hholds.1.1, hholds.1.2.1, by
+        show (crepOf s code).clock - 1 = (sIn.m.clock - 1).toNat
+        rw [toNat_sub_one _ hck]; exact congrArg (· - 1) hholds.1.2.2⟩
+    rw [evaluate_call, evalList_consts] at hf he
+    simp only [hlc, hcn, Bool.false_eq_true, ↓reduceIte] at hf he
+    have hb : finishes (Crep.evaluate fn.body t) := by
+      unfold t
+      cases hbody : Crep.evaluate fn.body { Crep.decClock (crepOf s code) with
+          locals := params.zip (args.map WordLab.Word) } with
+      | error _ => rw [hbody] at hf; exact hf
+      | ok q =>
+        obtain ⟨r, u⟩ := q
+        rw [hbody] at hf
+        constructor <;> rintro rfl <;> simp [finishes, crepCallRet] at hf
+    have ok := inline_ok L (compileToCrep code) bound fuel fresh fn.body b params hi hwf
+      (entryIn sIn) t hin hrun (by simp only [entryIn, hok, Bool.true_and]; exact bne_iff_ne.mpr hck) hl rfl
+      (by show (sIn.m.clock - 1).toNat ≤ bound; rwa [toNat_sub_one _ hck]) hb
+    obtain ⟨u, eb, post⟩ := inlineCalls_sound L (compileToCrep code) bound fuel fresh fn.body b
+      params (entryIn sIn) t hi hwf hin hrun hl rfl ok
+    have hle : u.clock ≤ t.clock := by rw [post.clock, hl.2.2.2]; exact exec_clock_le L b true _ ok
+    unfold t at eb hle
+    rw [eb] at hf he
+    have ret : (exec L b true (entryIn sIn)).ret = true := by
+      cases hrt : (exec L b true (entryIn sIn)).ret with
+      | true => rfl
+      | false =>
+        cases hbr : (exec L b true (entryIn sIn)).brk <;>
+          cases hct : (exec L b true (entryIn sIn)).cnt <;>
+          simp [St.result, hrt, hbr, hct, finishes, crepCallRet] at hf
+    simp only [St.result, ret, ↓reduceIte, crepCallRet, fixClock_of_le hle, Except.ok.injEq,
+      Prod.mk.injEq] at he
+    obtain ⟨rfl, rfl⟩ := he
+    have mem := (post.retrel ret).1.2.2
+    obtain ⟨hm, ha, _, hc, _, hffi, hevts, _⟩ := hr
+    obtain ⟨hg, _, _, _, _, _, hffi', hevts'⟩ := post.1
+    exact ⟨(Bool.and_eq_true _ _).mpr ⟨ok, ret⟩, ret, inline_return_exact (t1 := Crep.emptyLocals u) hg hrr,
+      ha.trans mem.1, hm.trans mem.2.1, hc.trans mem.2.2, hffi.trans hffi', hevts.trans hevts'⟩
+
 /-! ## Concrete 3-function example & `#tooth` -/
 
 /-- Three-function Pancake program:
@@ -2308,10 +2990,9 @@ def multiFnCode : List (Name × Pan.Function) :=
         (.Call none "add" [.Var .Local "t", .Var .Local "y"])⟩)
   ]
 
-/-- End-to-end concrete verification: `main(10, 7) = 2 * 10 + 7 = 27` through `panEntryInline`
-and `execEntry`. -/
-theorem multiFn_example :
-    ∃ body, panEntryInline multiFnCode "main" 3 4 0 = some ([0, 1], body) ∧
+private theorem multiFn_inline (bound : Nat) :
+    ∃ body, panEntryInline multiFnCode "main" 3 4 bound = some ([0, 1], body) ∧
+      body.WF ⟨12, 1, 0⟩ [0, 1] ∧
       (execEntry ⟨12, 0, 0⟩ body
         ⟨⟨[10#64, 7#64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [], 20#64, true⟩,
           false, 0, false, false⟩).m.ok = true ∧
@@ -2327,7 +3008,7 @@ theorem multiFn_example :
     simp [multiFnCode, compileToCrep, compileFunction, makeVarMap, withShape,
       genList, List.range_succ, Pan.sizeOfShape, compile, compileExp, cexpHeads, wrapRt, retVar,
       lookup, Pancake.insert, expIds, nub]
-  have hcode : panEntryInline multiFnCode "main" 3 4 0 =
+  have hcode : panEntryInline multiFnCode "main" 3 4 bound =
       some ([0, 1],
         .dec 2 (.const 0)
           (.seq
@@ -2354,7 +3035,78 @@ theorem multiFn_example :
     rw [panEntryInline, hcrepCode]
     simp [lookup, inlineCalls, inlineWith, uniqueParams, freshParams, freshArgs, ofCrepExps, FExp.ofCrep, genList, List.range_succ, allDistinct,
       Stmt.brks, Stmt.usesVar, FExp.usesVar, stmtInScope, expInScope, bindDecs, captureRet]
-  refine ⟨_, hcode, by decide, by decide⟩
+  exact ⟨_, hcode, (Stmt.wfB_iff _ _ _).mp (by decide), by decide, by decide⟩
+
+/-- End-to-end concrete verification: `main(10, 7) = 2 * 10 + 7 = 27` through `panEntryInline`
+and `execEntry`. -/
+theorem multiFn_example :
+    ∃ body, panEntryInline multiFnCode "main" 3 4 0 = some ([0, 1], body) ∧
+      (execEntry ⟨12, 0, 0⟩ body
+        ⟨⟨[10#64, 7#64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [], 20#64, true⟩,
+          false, 0, false, false⟩).m.ok = true ∧
+      (execEntry ⟨12, 0, 0⟩ body
+        ⟨⟨[10#64, 7#64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [], 20#64, true⟩,
+          false, 0, false, false⟩).rv = 27#64 := by
+  obtain ⟨b, hb, _, h⟩ := multiFn_inline 0
+  exact ⟨b, hb, h⟩
+
+private def multiFnStart : PanState :=
+  { locals := [], globals := [], eshapes := [], memaddrs := [0], memory := [(0, .Word 99)],
+    sh_memaddrs := [], clock := 4, be := false, base_addr := 0, top_addr := 0,
+    code := multiFnCode, ffi := 1, io_events := [⟨.ExtCall "before", [], []⟩] }
+
+private def multiFnInput : St :=
+  ⟨⟨[10, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [99], 4, true⟩, false, 0, false, false⟩
+
+/-- A tail call inside a non-tail call followed by a second tail call. Exactly four
+ticks are available including entry. The source and target return 27, keep the cell
+and the prior event, and finish at clock zero. -/
+theorem multiFn_strong_example :
+    ∃ body, panEntryInline multiFnCode "main" 3 4 3 = some ([0, 1], body) ∧
+      body.WF ⟨12, 1, 0⟩ [0, 1] ∧
+      Pan.evaluate (.Call none "main" [.Const 10, .Const 7]) multiFnStart =
+        .ok (some (.Return (Pan.valWord 27)), { multiFnStart with clock := 0 }) ∧
+      let out := execEntry ⟨12, 1, 0⟩ body multiFnInput
+      out.m.ok = true ∧ out.ret = true ∧ out.rv = 27 ∧ out.m.clock.toNat = 0 ∧
+      memFrom 0 out.m.mem = multiFnStart.memory := by
+  have hev : Pan.evaluate (.Call none "main" [.Const 10, .Const 7]) multiFnStart =
+      .ok (some (.Return (Pan.valWord 27)), { multiFnStart with clock := 0 }) := by
+    have retEq (e : Pan.Exp) (s : PanState) :
+        Pan.evaluate (.Return e) s =
+          match Pan.eval s e with
+          | some v => if Pan.sizeOfShape (Pan.shapeOf v) ≤ 32 then
+              .ok (some (.Return v), Pan.emptyLocals s) else .ok (some .Error, s)
+          | none => .ok (some .Error, s) := by
+      rw [Pan.evaluate]
+      cases Pan.eval s e <;> rfl
+    have pair (x y : Word) :
+        [Pan.Value.Val (.Word x), .Val (.Word y)].mapM Pan.asWord = some [x, y] := rfl
+    simp [retEq, pair, Pancake.wordOp, Pan.sizeOfShape,
+      pan_evaluate_call, pan_evaluate_decCall, panCallRet, panDecCallRet,
+      multiFnStart, multiFnCode, Pan.evalList, Pan.eval, Pan.valWord, Pan.lookupKVar,
+      Pan.lookupCode, lookup, allDistinct, Pan.shapeOf, Pan.shapeEq, Pan.decClock,
+      Pan.emptyLocals, Pan.fixClock, Pan.restoreLocal, Pan.setKVar, Pancake.insert]
+    all_goals rfl
+  have ready : PanReady multiFnCode multiFnStart := by
+    refine ⟨rfl, rfl, ?_, by decide, ?_⟩
+    · intro item hm
+      simp only [multiFnCode, List.mem_cons, List.not_mem_nil, or_false] at hm
+      rcases hm with rfl | rfl | rfl <;> rfl
+    · intro e; simp [multiFnStart, multiFnCode, lookup, progEids, progEvents, expIds, nub]
+  have holds : HoldsParams ⟨12, 1, 0⟩ [0, 1] [10, 7] multiFnInput multiFnStart := by
+    refine ⟨⟨rfl, rfl, rfl⟩, rfl, ?_⟩
+    intro k hk
+    match k with
+    | 0 | 1 => rfl
+    | _ + 2 => simp at hk; omega
+  obtain ⟨b, hb, hw, _⟩ := multiFn_inline 3
+  refine ⟨b, hb, hw, hev, ?_⟩
+  obtain ⟨ok, ret, ⟨v, hv, hw'⟩, _, hm, hc, _, _⟩ :=
+    CallInline.pan_sound_strong multiFnCode "main" 3 4 3 [0, 1] b hb ⟨12, 1, 0⟩ hw [10, 7] multiFnInput
+      ⟨rfl, rfl⟩ rfl rfl (by decide) multiFnStart ready holds _ _ hev (by simp) (by simp)
+  cases hv
+  refine ⟨ok, ret, ?_, hc.symm, hm.symm⟩
+  simpa [Pan.valWord, Pan.flatten, eq_comm] using hw'
 
 /-- Tooth: Dropping the `rf == 0` guard after a non-tail callee allows a callee that falls off
 its body without returning (which `Crep.evaluate` rejects with `Error`) to be accepted as
@@ -2381,5 +3133,7 @@ returning `0`. -/
   refine ⟨by decide, by decide, ?_⟩
   simp [evaluate_call, Crep.evalList, Crep.lookupCode, Pancake.lookup, allDistinct,
     Crep.decClock, evaluate_skip, Crep.fixClock, crepCallRet]
+
+#assert_std_axioms CallInline.pan_sound_strong multiFn_strong_example
 
 end PanZk.Compile.Proc
