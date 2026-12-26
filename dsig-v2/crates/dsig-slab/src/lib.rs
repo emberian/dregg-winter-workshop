@@ -80,6 +80,7 @@ pub mod pointer_link;
 pub mod rv_cfg;
 pub mod sbpf_cfg;
 pub mod skip;
+pub mod skew_mosaic;
 pub mod slab;
 pub mod slab_circuit;
 pub mod streaming_vole;

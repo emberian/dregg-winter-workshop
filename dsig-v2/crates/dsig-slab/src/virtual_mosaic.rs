@@ -508,6 +508,22 @@ mod tests {
                 Ok(Vec::new())
             })
             .unwrap();
+        // Keep the same row and owner transcripts, but drop the last
+        // routed input before opening G. The full proof must no longer verify.
+        let mut omit = SlabVerifier::new(
+            l.packed().clone(),
+            &opening.commitment,
+            target,
+            dest,
+            &l.statement(),
+            &mut tx(),
+        )
+        .unwrap();
+        let mut shortened = t.clone();
+        assert!(claims.len() > 1);
+        omit.push_claims(claims[..claims.len() - 1].iter().cloned(), &mut shortened)
+            .unwrap();
+        assert!(omit.finish(&opening, &mut shortened).is_err());
         sv.push_claims(claims, &mut t).unwrap();
         sv.finish(&opening, &mut t).unwrap();
     }
