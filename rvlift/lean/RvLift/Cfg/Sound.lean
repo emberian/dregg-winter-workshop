@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import RvLift.Cfg.CircuitSound
+import RvLift.Cfg.Schedule
 import RvLift.Arx.PlanSound
 import RvLift.Isa.StepLemmas
 
@@ -9,7 +10,10 @@ import RvLift.Isa.StepLemmas
 The prover checks its visit list with `accepts` before writing the witness.
 `cfgBook_halts_sound` proves that this schedule runs to exit zero with the
 specified output. The coverage theorems construct a schedule from a run
-whose fetched instructions belong to the executable image.
+whose fetched instructions belong to the executable image. `cfgBook_complete`
+uses fast regions wherever a matching optimized block exists and transfers
+the schedule check to the actual `runBook` trace under `LaneBudget`.
+`cfgKey_path_independent` parses the 32 key bytes out of both witnesses.
 
 `cfgCircuit_halts_sound` derives the same conclusion independently of the
 visit list. Its premises are the enabled SLBC frames of a partitioned image,
@@ -240,36 +244,56 @@ theorem TextRun.covered {e : Elf} {s : State} {n : Nat} (h : TextRun e n s) :
     intro hs
     exact ⟨fetch_complete (h hs).1, ih (h hs).2⟩
 
+/-- ISA trace, indexed by the registered fetch table. No visits, branch
+advice or lane assignments are needed to compute this list. -/
+def instructionPath (book : CfgBook) : Nat → State → List TextRow
+  | 0, _ => []
+  | n+1, s =>
+    if s.status = .running then
+      match book.fetch[s.pc]? with
+      | none => []
+      | some r => r :: instructionPath book n (step s)
+    else []
+
 /-- A universal fallback visit always suffices. In particular it can enter
 anywhere in the middle of an optimized block, even mid-diamond. -/
 theorem expand_complete (book : CfgBook) (n : Nat) (s : IState)
     (h : Covered book n s.abs) :
     ∃ vs rows t, expand book vs = some rows ∧ replay rows s = some t ∧
-      t.abs = (run n s.abs).2 ∧ rows.length = (run n s.abs).1 := by
+      t.abs = (run n s.abs).2 ∧ rows.length = (run n s.abs).1 ∧ Indexed book rows ∧
+      rows = instructionPath book n s.abs := by
   suffices ∀ k, ∃ vs rows t, expand book vs = some rows ∧ replay rows s = some t ∧
-      t.abs = (runFrom n k s.abs).2 ∧ k + rows.length = (runFrom n k s.abs).1 by
+      t.abs = (runFrom n k s.abs).2 ∧ k + rows.length = (runFrom n k s.abs).1 ∧ Indexed book rows ∧
+      rows = instructionPath book n s.abs by
     simpa only [run, Nat.zero_add] using this 0
   intro k
   induction n generalizing s k with
-  | zero => exact ⟨[],[],s,rfl,rfl,rfl,rfl⟩
+  | zero => exact ⟨[],[],s,rfl,rfl,rfl,rfl,by simp [Indexed],rfl⟩
   | succ n ih =>
     cases hs : s.abs.status with
-    | halted c => exact ⟨[],[],s,rfl,rfl,by simp [runFrom, hs],by simp [runFrom, hs]⟩
-    | fault f => exact ⟨[],[],s,rfl,rfl,by simp [runFrom, hs],by simp [runFrom, hs]⟩
+    | halted c => exact ⟨[],[],s,rfl,rfl,by simp [runFrom, hs],by simp [runFrom, hs],
+      by simp [Indexed], by simp [instructionPath, hs]⟩
+    | fault f => exact ⟨[],[],s,rfl,rfl,by simp [runFrom, hs],by simp [runFrom, hs],
+      by simp [Indexed], by simp [instructionPath, hs]⟩
     | running =>
       obtain ⟨⟨r,hm,hpc,ha,hd⟩,tail⟩ := h hs
       have hf : FetchedLen s.abs r.ins r.len := ⟨hs,ha,hd⟩
       have ok := (checksFetch_iff r s).mpr ⟨hpc,hf⟩
       let u := execI ⟨r.len⟩ r.ins s
       have he : u.abs = step s.abs := (abs_execI _ _ _).trans (step_of_fetchedLen hf).symm
-      obtain ⟨vs,rs,t,hex,hr,ht,hn⟩ := ih u (he.symm ▸ tail) (k+1)
-      refine ⟨.one s.abs.pc :: vs, r :: rs,t,?_,?_,?_,?_⟩
+      obtain ⟨vs,rs,t,hex,hr,ht,hn,hidx,hpath⟩ := ih u (he.symm ▸ tail) (k+1)
+      refine ⟨.one s.abs.pc :: vs, r :: rs,t,?_,?_,?_,?_,?_,?_⟩
       · simp [expand_cons, Visit.rows, hm, hex]
       · simpa only [replay, ok, ite_true] using hr
       · simpa only [runFrom, hs, he] using ht
       · simp only [runFrom, hs, List.length_cons]
         rw [he] at hn
         omega
+      · intro x hx
+        rcases List.mem_cons.mp hx with rfl | hx
+        · rwa [hpc]
+        · exact hidx _ hx
+      · rw [instructionPath, ite_eq_left hs, hm, hpath, he]
 
 theorem complete_of_covered {book : CfgBook} {input output : List UInt8} {n : Nat} {t : State}
     (hc : Covered book n (book.elf.initState (input.map UInt8.toBitVec)))
@@ -287,14 +311,94 @@ theorem complete_of_covered {book : CfgBook} {input output : List UInt8} {n : Na
   change u.status = .halted 0 at hh
   exact ⟨vs, by simp [accepts, he, hu, hh, out]⟩
 
-/-- Every successful ISA execution within the immutable executable image
-has an accepted schedule in the static book, regardless of its path. -/
-theorem cfgBook_complete {e : Elf} {input output : List UInt8} {n : Nat} {t : State}
-    (hc : TextRun e n (e.initState (input.map UInt8.toBitVec)))
-    (hr : (run n (e.initState (input.map UInt8.toBitVec))).2 = t)
+private theorem arm_indexed {e : Elf} {start stop : Word} {rs : List TextRow}
+    (h : ArmChain e start rs stop) : ∀ r ∈ rs, r ∈ textOf e := by
+  induction rs generalizing start with
+  | nil => simp
+  | cons x xs ih =>
+    intro r hr
+    rcases List.mem_cons.mp hr with rfl | hr
+    · exact h.1
+    · exact ih h.2.2.2 r hr
+
+/-- Every row of either arm occurs in the actual fetch index. -/
+theorem partition_blocks_indexed (e : Elf) : BlocksIndexed (partitionElf e) := by
+  intro i b hg taken
+  have hm : b ∈ (blocksOf e.entry.toBitVec (textOf e)).toList := by
+    change b ∈ (partitionElf e).blocks.toList
+    rw [Array.mem_toList_iff]
+    exact Array.mem_of_getElem? hg
+  obtain ⟨pre, last, body, chain, finalRow, _, forks⟩ := blocksOf_mem_spec e _ b hm
+  have arm : ∀ r ∈ b.path taken, r ∈ textOf e := by
+    have head : ∀ r ∈ b.body, r ∈ textOf e := by
+      intro r hr
+      rw [body] at hr
+      rcases List.mem_append.mp hr with hr | hr
+      · exact arm_indexed chain r hr
+      · obtain rfl := List.mem_singleton.mp hr
+        exact finalRow
+    cases hf : b.fork with
+    | none => simpa only [Superblock.path, hf] using head
+    | some d =>
+      intro r hr
+      simp only [Superblock.path, hf, List.mem_append] at hr
+      rcases hr with hr | hr
+      · exact head r hr
+      rcases (forks d hf).2 with ⟨p, j, _, left, hj, _, _, hl, hright⟩ | ⟨empty, _, hl⟩
+      · split at hr
+        · exact arm_indexed hright r hr
+        · rw [left] at hr
+          rcases List.mem_append.mp hr with hr | hr
+          · exact arm_indexed hl r hr
+          · obtain rfl := List.mem_singleton.mp hr
+            exact hj
+      · split at hr
+        · rw [empty] at hr
+          cases hr
+        · exact arm_indexed hl r hr
+  refine ⟨?_, fun r hr => ?_⟩
+  · unfold Superblock.path
+    split <;> simp [body]
+  · change (textIndex (textOf e))[r.pc]? = some r
+    exact lookup_row e r (textOf_decoded (arm r hr)) _ _ (fun _ h => h) (.inl (arm r hr))
+
+/-- Every covered ISA run has a schedule using a superblock at every matching
+hot entry. This same guarantee holds for the visits actually emitted by
+`runBook` whenever the lane budget and per-frame checks hold on the fetched
+address path. The two schedules may choose different arms of identical shape. -/
+theorem cfgBook_complete {e : Elf} {input : ByteArray} {output : List UInt8} {n : Nat} {t : State}
+    (hc : TextRun e n (e.initState (input.data.toList.map UInt8.toBitVec)))
+    (hr : (run n (e.initState (input.data.toList.map UInt8.toBitVec))).2 = t)
     (hh : t.status = .halted 0) (ho : t.output = output.map UInt8.toBitVec) :
-    ∃ vs, accepts (partitionElf e) input output vs = true :=
-  complete_of_covered hc.covered hr hh ho
+    let book := partitionElf e
+    let rows := instructionPath book n (e.initState (input.data.toList.map UInt8.toBitVec))
+    ∃ vs, Indexed book rows ∧ rows.length = (run n (e.initState (input.data.toList.map UInt8.toBitVec))).1 ∧
+      Scheduled book rows vs ∧ accepts book input.data.toList output vs = true ∧
+      ∀ fuel, LaneBudget book output fuel (firstFrame book input) rows →
+        ∃ trace, runBook book input fuel = .ok trace ∧ trace.output.data.toList = output ∧
+          Scheduled book rows trace.visits ∧ accepts book input.data.toList output trace.visits = true := by
+  intro book path
+  obtain ⟨_, rows, u, _, hu, ht, hn, indexed, hpath⟩ := expand_complete book n (e.initI input.data.toList)
+    (by rw [Elf.abs_initI]; exact hc.covered)
+  rw [Elf.abs_initI, hr] at ht
+  rw [← ht] at hh ho
+  have out : u.output.toList = output := by
+    change u.output.toList.map UInt8.toBitVec = _ at ho
+    have h := congrArg (List.map UInt8.ofBitVec) ho
+    simpa [List.map_map, Function.comp_def] using h
+  change u.status = .halted 0 at hh
+  have ok : ∀ vs, Scheduled book rows vs → accepts book input.data.toList output vs = true := by
+    intro vs hs
+    have replayed : replay rows (book.elf.initI input.data.toList) = some u := hu
+    simp [accepts, hs.expand_eq, replayed, hh, out]
+  obtain ⟨vs, hs⟩ := schedule_exists book rows indexed
+  rw [Elf.abs_initI] at hn
+  rw [Elf.abs_initI] at hpath
+  change rows = path at hpath
+  rw [← hpath]
+  refine ⟨vs, indexed, hn, hs, ok _ hs, fun fuel budget => ?_⟩
+  obtain ⟨trace, hrun, hout, hv⟩ := budget.runBook_scheduled (partition_blocks_indexed e) indexed
+  exact ⟨trace, hrun, hout, hv, ok _ hv⟩
 
 /-- The theorem used at export, including all checks made by runBook.
 The bytes claimed as public output come from the executed lane actions. -/
@@ -367,15 +471,71 @@ theorem issued_of_register_runBook {file input : ByteArray} {r : Registration} {
   simp only [proveInput, hrun, bind, Except.bind, certify, if_pos hacc]
   rfl
 
-/-- Equality includes all circuit rows, indices and bytes, even for
-unrelated inputs, different schedules, lane counts, and public outputs. -/
+/-- With the command's lane limit, the scheduler produces the exact
+witness written to disk. No premise mentions an accepted visit list. -/
+theorem issued_of_textRun {e : Elf} {file input : ByteArray} {output : List UInt8}
+    {r : Registration} {n : Nat} {t : State} (hreg : register file = .ok r)
+    (hbook : r.book = partitionElf e)
+    (hc : TextRun e n (e.initState (input.data.toList.map UInt8.toBitVec)))
+    (hr : (run n (e.initState (input.data.toList.map UInt8.toBitVec))).2 = t)
+    (hh : t.status = .halted 0) (ho : t.output = output.map UInt8.toBitVec)
+    (hb : LaneBudget r.book output (2^24) (firstFrame r.book input)
+      (instructionPath r.book n (e.initState (input.data.toList.map UInt8.toBitVec)))) :
+    ∃ tr, runBook r.book input = .ok tr ∧ tr.output.data.toList = output ∧
+      Issued file input r (witnessBytes r input tr) tr.output := by
+  rw [hbook] at hb
+  obtain ⟨_, _, _, _, _, generate⟩ := cfgBook_complete hc hr hh ho
+  obtain ⟨tr, hrun, hout, _, ha⟩ := generate _ hb
+  rw [← hbook] at hrun ha
+  rw [← hout] at ha
+  exact ⟨tr, hrun, hout, issued_of_register_runBook hreg hrun ha⟩
+
+/-- Structural registration is a function of the ELF. -/
+theorem register_deterministic {file : ByteArray} {ra rb : Registration}
+    (ha : register file = .ok ra) (hb : register file = .ok rb) : ra = rb :=
+  Except.ok.inj (ha.symm.trans hb)
+
+/-- Read the key back from the witness that actually passed certification. -/
+theorem Issued.readKey {file input wit out : ByteArray} {r : Registration}
+    (h : Issued file input r wit out) :
+    witnessKey? wit = some r.vk.data.toList := by
+  obtain ⟨hreg, hp⟩ := h
+  cases hr : runBook r.book input with
+  | error err => simp [proveInput, hr, bind, Except.bind] at hp
+  | ok t =>
+    cases ha : accepts r.book input.data.toList t.output.data.toList t.visits with
+    | false => simp [proveInput, hr, certify, ha, bind, Except.bind] at hp
+    | true =>
+      have he : Except.ok (α := ByteArray × ByteArray) (ε := String)
+          (witnessBytes r input t, t.output) = .ok (wit,out) := by
+        simp only [proveInput, hr, certify, ha, bind, Except.bind, ite_true] at hp
+        exact hp
+      rw [← (Prod.mk.inj (Except.ok.inj he)).1]
+      exact witnessKey?_run hreg hr
+
+/-- A changed verification key in the second witness prevents issuance,
+even with a different input, output or schedule. -/
+#tooth changed_witness_key_refused :
+    ∀ {file a b wa wb oa ob : ByteArray} {ra rb : Registration},
+      Issued file a ra wa oa → witnessKey? wa ≠ witnessKey? wb → ¬ Issued file b rb wb ob := by
+  intro file a b wa wb oa ob ra rb ha ne hb
+  have he := register_deterministic ha.1 hb.1
+  subst rb
+  exact ne (ha.readKey.trans hb.readKey.symm)
+
+/-- The keys independently parsed from two issued witness headers are
+both present and equal to the registered 32 bytes, across all input paths.
+Registration equality and both executions' halting are retained. -/
 theorem cfgKey_path_independent {file a b wa wb oa ob : ByteArray} {ra rb : Registration}
     (ha : Issued file a ra wa oa) (hb : Issued file b rb wb ob) :
     ra.book = rb.book ∧ ra.key = rb.key ∧ ra.mosvk = rb.mosvk ∧ ra.vk = rb.vk ∧
+    ra.vk.size = 32 ∧ witnessKey? wa = some ra.vk.data.toList ∧
+    witnessKey? wb = some ra.vk.data.toList ∧ witnessKey? wa = witnessKey? wb ∧
     Halts ra.book.elf a.data.toList oa.data.toList ∧ Halts ra.book.elf b.data.toList ob.data.toList := by
-  have he := Except.ok.inj (ha.1.symm.trans hb.1)
+  have he := register_deterministic ha.1 hb.1
   subst rb
-  exact ⟨rfl,rfl,rfl,rfl,proveInput_halts ha.2,proveInput_halts hb.2⟩
+  exact ⟨rfl, rfl, rfl, rfl, register_vk_size ha.1, ha.readKey, hb.readKey,
+    ha.readKey.trans hb.readKey.symm, proveInput_halts ha.2, proveInput_halts hb.2⟩
 
 private def sample : State :=
   ⟨0x1000, fun r => if r = 1 then 0x1234 else 0, fun _ => 0, [], [], .running⟩
@@ -395,6 +555,7 @@ private def sample : State :=
     (ecallExec s).reg 10 ≠ s.reg 12 := by decide
 
 #assert_std_axioms imageFetch_of_portValid fetch_complete textOf_decoded Net.valid_sat replay_sound expand_complete cfgBook_halts_sound cfgBook_complete
+  partition_blocks_indexed issued_of_textRun register_deterministic Issued.readKey changed_witness_key_refused
   proveInput_halts cfgKey_path_independent jalr_mask_order compressed_link short_read_count
 
 /-! A single executable segment containing two compressed instructions, a
@@ -434,7 +595,11 @@ private def exitExample : Bool := Id.run do
   unless checksText r.book.elf 5 (r.book.elf.initState [7#8]) &&
     t.steps ≥ 2 && t.output.isEmpty && accepts r.book [7] [] t.visits do return false
   let .ok (wit, out) := proveInput r input | return false
-  return wit == witnessBytes r input t && out == t.output
+  unless checkLaneBudget r.book [] t.steps (firstFrame r.book input)
+      (instructionPath r.book 5 (r.book.elf.initState [7#8])) do return false
+  let .fast _ _ :: _ := t.visits | return false
+  return wit == witnessBytes r input t && out == t.output &&
+    witnessKey? wit == some r.vk.data.toList
 
 #guard exitExample
 

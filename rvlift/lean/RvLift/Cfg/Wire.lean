@@ -11,7 +11,7 @@ namespace RvLift.Cfg
 open RvLift.Isa Dsig.Compiler.SlabCircuit
 
 private def part (b x : ByteArray) : ByteArray := pushU32LE b x.size ++ x
-private def count64 (b : ByteArray) (n : Nat) := pushU64LE b (BitVec.ofNat 64 n)
+def count64 (b : ByteArray) (n : Nat) := pushU64LE b (BitVec.ofNat 64 n)
 
 def keyBytes (file : ByteArray) (book : CfgBook) : ByteArray := Id.run do
   let mut b := "RVCFGK01".toUTF8 ++ Sha256.hash file
@@ -58,18 +58,24 @@ structure Trace where
   output : ByteArray
   visits : List Visit
 
-def witnessBytes (r : Registration) (input : ByteArray) (t : Trace) : ByteArray := Id.run do
-  let mut b := count64 (count64 ("RVCFGW01".toUTF8 ++ r.vk) t.steps) t.memory.size
-  b := count64 b input.size ++ input
-  b := count64 b t.output.size ++ t.output
-  b := count64 b t.memory.size
-  for o in t.memory do b := pushU64LE (pushU64LE (pushU64LE b o.key) o.rd) o.wr
-  b := pushU32LE b t.lanes.size
-  for i in [:t.lanes.size] do
-    let some g := r.book.nets[i]? | return .empty
-    let (n,bs) := t.lanes[i]!
-    b := pushU32LE (pushU32LE (pushU32LE b i) g.size) n ++ bs
-  return b
+/-- Remaining lanes, written in increasing index order. Refuse a lane
+without a corresponding network, as in the key writer. -/
+def writeLanes (r : Registration) (t : Trace) : Nat → Nat → ByteArray → ByteArray
+  | 0, _, b => b
+  | n+1, i, b =>
+    match r.book.nets[i]? with
+    | none => .empty
+    | some g =>
+      let (count,bs) := t.lanes[i]!
+      writeLanes r t n (i+1) (pushU32LE (pushU32LE (pushU32LE b i) g.size) count ++ bs)
+
+def witnessBytes (r : Registration) (input : ByteArray) (t : Trace) : ByteArray :=
+  let b := count64 (count64 ("RVCFGW01".toUTF8 ++ r.vk) t.steps) t.memory.size
+  let b := count64 b input.size ++ input
+  let b := count64 b t.output.size ++ t.output
+  let b := t.memory.foldl (fun b o => pushU64LE (pushU64LE (pushU64LE b o.key) o.rd) o.wr)
+    (count64 b t.memory.size)
+  writeLanes r t t.lanes.size 0 (pushU32LE b t.lanes.size)
 
 /-- Check internal witnesses before exporting a lane. Link targets are
 external to SLBC. Their memory/stream checks run in the Rust receiver. -/
@@ -84,28 +90,51 @@ def initial (e : Elf) (n : Nat) : Array Word :=
   let a := Array.replicate 81 (0#64)
   (((a.set! 0 1).set! 1 e.entry.toBitVec).set! 3 ABI.initialSp).set! 38 (BitVec.ofNat 64 n)
 
-def runBook (book : CfgBook) (input : ByteArray) (limit := 2^24) : Except String Trace := do
-  let mut f : Frame := ⟨book.elf,input,#[],initial book.elf input.size,∅,#[],.empty,false,false⟩
-  let mut visits := []
-  let mut lanes : Array (Nat × ByteArray) := Array.replicate book.nets.size (0,.empty)
-  for j in [:limit] do
+def firstFrame (book : CfgBook) (input : ByteArray) : Frame :=
+  ⟨book.elf,input,#[],initial book.elf input.size,∅,#[],.empty,false,false⟩
+
+def Frame.advance (f : Frame) : Frame :=
+  {f with words := f.words.extract 39 78 ++ Array.replicate 42 0}
+
+def regionAt (book : CfgBook) (pc : Word) : Nat :=
+  book.hot[pc]?.getD book.blocks.size
+
+/-- The fallback may need several lanes for one read or write. The
+architectural visit is recorded when the syscall count returns to zero. -/
+def recordVisit (book : CfgBook) (i : Nat) (pc : Word) (q : Frame) (vs : List Visit) : List Visit :=
+  if i < book.blocks.size then .fast i q.taken :: vs
+  else if q.atW 76 == 0 then .one pc :: vs else vs
+
+abbrev LaneBytes := Array (Nat × ByteArray)
+
+def putLane (lanes : LaneBytes) (i : Nat) (q : Frame) : LaneBytes :=
+  lanes.modify i (fun (n,bs) => (n+1, q.words.foldl pushU64LE bs))
+
+/-- Tail recursion exposes the exact fuel consumed by each lane. -/
+def runLanes (book : CfgBook) : Nat → Nat → Frame → LaneBytes → List Visit → Except String Trace
+  | 0, _, _, _, _ => .error "lane budget exhausted"
+  | fuel+1, j, f, lanes, visits =>
     let pc := f.atW 1
-    let some t := book.fetch[pc]? | throw s!"outside registered text at {pc}"
-    let i := book.hot[pc]?.getD book.blocks.size
-    let some g := book.nets[i]? | throw "unknown region"
-    f := g.execute {f with text := t.words, taken := false}
-    if f.bad then throw s!"store to read-only cell in region {i} at {pc}"
-    unless g.valid f.words do throw s!"invalid lane {j} in region {i} at {pc}"
-    lanes := lanes.modify i (fun (n,bs) => (n+1, f.words.foldl pushU64LE bs))
-    if i < book.blocks.size then
-      visits := Visit.fast i f.taken :: visits
-    else if f.atW 76 == 0 then
-      visits := Visit.one pc :: visits
-    if f.atW 80 == 1 then
-      if f.atW 79 != 0 then throw s!"exit {f.atW 79}"
-      return ⟨j+1,lanes,f.trace,f.output,visits.reverse⟩
-    f := {f with words := f.words.extract 39 78 ++ Array.replicate 42 0}
-  throw "lane budget exhausted"
+    match book.fetch[pc]? with
+    | none => .error s!"outside registered text at {pc}"
+    | some t =>
+      let i := regionAt book pc
+      match book.nets[i]? with
+      | none => .error "unknown region"
+      | some g =>
+        let q := g.execute {f with text := t.words, taken := false}
+        if q.bad then .error s!"store to read-only cell in region {i} at {pc}"
+        else if g.valid q.words then
+          let lanes := putLane lanes i q
+          let visits := recordVisit book i pc q visits
+          if q.atW 80 == 1 then
+            if q.atW 79 != 0 then .error s!"exit {q.atW 79}"
+            else .ok ⟨j+1,lanes,q.trace,q.output,visits.reverse⟩
+          else runLanes book fuel (j+1) q.advance lanes visits
+        else .error s!"invalid lane {j} in region {i} at {pc}"
+
+def runBook (book : CfgBook) (input : ByteArray) (limit := 2^24) : Except String Trace :=
+  runLanes book limit 0 (firstFrame book input) (Array.replicate book.nets.size (0,.empty)) []
 
 def certify (r : Registration) (input : ByteArray) (t : Trace) : Except String ByteArray :=
   if accepts r.book input.data.toList t.output.data.toList t.visits then
