@@ -188,6 +188,50 @@ pub enum ErasureReject {
     InvalidSignature,
 }
 
+/// A canonical wire receipt with its original core and its digest under one
+/// verifier-supplied scope. Decoding alone does not authenticate the receipt.
+/// Keep the parts private so verification can only use their joint digest.
+pub struct DecodedAttestation<'a> {
+    receipt: ErasureReceipt,
+    core: &'a [u8],
+    digest: [u8; 32],
+}
+
+impl<'a> DecodedAttestation<'a> {
+    pub fn decode(bytes: &'a [u8], scope: &ErasureScope) -> Result<Self, ErasureReject> {
+        // The parser checks the exact length and canonical representation of
+        // every field element. The prefix is therefore the unique core encoding.
+        let receipt = ErasureReceipt::from_bytes(bytes)?;
+        let core = &bytes[..erasure_receipt_core_bytes(receipt.custodians())];
+        let digest = erasure_attestation_digest(
+            scope,
+            receipt.realm,
+            receipt.target,
+            &receipt.prev_commits,
+            &receipt.commits,
+            core,
+        );
+        Ok(Self { receipt, core, digest })
+    }
+
+    pub fn core_bytes(&self) -> &'a [u8] {
+        self.core
+    }
+
+    pub fn digest(&self) -> [u8; 32] {
+        self.digest
+    }
+
+    /// [`ErasureReceipt::verify`] under the scope supplied to [`Self::decode`].
+    pub fn verify(
+        &self,
+        expected_custodians: &[[u8; PUBLIC_KEY_LEN]],
+        expected_prev_commits: &[[u8; 32]],
+    ) -> Result<(), ErasureReject> {
+        self.receipt.verify_with_digest(expected_custodians, expected_prev_commits, || self.digest)
+    }
+}
+
 impl ErasureReceipt {
     /// Number of custodians `N` (the length of `commits`).
     #[inline]
@@ -278,6 +322,16 @@ impl ErasureReceipt {
         expected_custodians: &[[u8; PUBLIC_KEY_LEN]],
         expected_prev_commits: &[[u8; 32]],
     ) -> Result<(), ErasureReject> {
+        self.verify_with_digest(expected_custodians, expected_prev_commits, || self.attestation_digest(scope))
+    }
+
+    // Delay encoding a directly constructed receipt until its shape is checked.
+    fn verify_with_digest(
+        &self,
+        expected_custodians: &[[u8; PUBLIC_KEY_LEN]],
+        expected_prev_commits: &[[u8; 32]],
+        digest: impl FnOnce() -> [u8; 32],
+    ) -> Result<(), ErasureReject> {
         self.verify_chained(expected_prev_commits)?;
         if !distinct_nonzero(expected_custodians)
             || self.custodian_pks != expected_custodians
@@ -287,7 +341,7 @@ impl ErasureReceipt {
         {
             return Err(ErasureReject::CustodianMismatch);
         }
-        let msg = self.attestation_digest(scope);
+        let msg = digest();
         for (pk, sig) in expected_custodians.iter().zip(&self.signatures) {
             if !erasure_verify(pk, &msg, sig) {
                 return Err(ErasureReject::InvalidSignature);
@@ -303,10 +357,15 @@ impl ErasureReceipt {
         expected_custodians: &[[u8; PUBLIC_KEY_LEN]],
         expected_prev_commits: &[[u8; 32]],
     ) -> Result<(), ErasureReject> {
+        self.check_job(scope)?;
+        self.verify(scope, expected_custodians, expected_prev_commits)
+    }
+
+    fn check_job(&self, scope: &ErasureScope) -> Result<(), ErasureReject> {
         if self.realm != scope.job_id || self.target != scope.job_id {
             return Err(ErasureReject::TranscriptBinding);
         }
-        self.verify(scope, expected_custodians, expected_prev_commits)
+        Ok(())
     }
 
     pub fn opened_state_fingerprint(&self) -> Ext5 {
@@ -458,8 +517,9 @@ impl ErasureReceipt {
         expected_custodians: &[[u8; PUBLIC_KEY_LEN]],
         expected_prev_commits: &[[u8; 32]],
     ) -> Result<Self, ErasureReject> {
-        let r = Self::from_bytes(b)?;
-        r.verify_settlement(scope, expected_custodians, expected_prev_commits)?;
-        Ok(r)
+        let decoded = DecodedAttestation::decode(b, scope)?;
+        decoded.receipt.check_job(scope)?;
+        decoded.verify(expected_custodians, expected_prev_commits)?;
+        Ok(decoded.receipt)
     }
 }

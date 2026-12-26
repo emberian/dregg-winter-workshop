@@ -59,6 +59,8 @@ use dark_pcg_custody::erasure_attestation::{
     erasure_receipt_bytes, erasure_receipt_core_bytes, CustodianPk, ErasureReceipt, ErasureReject, ErasureScope,
 };
 
+use hfhss_wire::erasure::{erasure_attestation_digest, DecodedAttestation};
+
 pub use hfhss_wire::col_dispute::sha256_matrix::{
     build_col_dispute_matrix_tree, col_dispute_matrix_node, col_dispute_matrix_root,
     col_dispute_output_leaf, col_dispute_row_leaf, encode_bc_row_i40,
@@ -187,7 +189,7 @@ pub fn winning_tile_bundle_digest(dpwt_bytes: &[u8]) -> Digest {
 
 /// Deterministic digest of an attested [`ErasureReceipt`]: the attestation digest the custodians
 /// signed (binds the settlement `scope`, realm, target, `prev_commits`, `commits`, and the full
-/// `688 B` algebraic core).
+/// `17 + 224 N` byte algebraic core).
 pub fn erasure_receipt_digest(rc: &ErasureReceipt, scope: &ErasureScope) -> Digest {
     rc.attestation_digest(scope)
 }
@@ -936,9 +938,9 @@ impl BonsaiAuditReceipt {
         let opening = tree.open(winning_tile);
         let tile_dispute_bundle_bytes =
             encode_tile_dispute_bundle_ptq1(header, dims, num_primes, digest_mode, target, winning_tile, &opening)?;
-        let erasure_core_bytes = erasure_receipt.to_core_bytes();
         let erasure_attested_bytes = erasure_receipt.to_bytes();
-        debug_assert_eq!(erasure_core_bytes.len(), erasure_receipt_core_bytes(erasure_receipt.custodians()));
+        let core_len = erasure_receipt_core_bytes(erasure_receipt.custodians());
+        let erasure_core_bytes = erasure_attested_bytes[..core_len].to_vec();
         debug_assert_eq!(erasure_attested_bytes.len(), erasure_receipt_bytes(erasure_receipt.custodians()));
         let y5_mod_q5: Vec<u64> = settled.value().iter().map(|&v| v.rem_euclid(Q5 as i64) as u64).collect();
         let single_column_proof =
@@ -952,7 +954,14 @@ impl BonsaiAuditReceipt {
             winning_tile_digest: winning_tile_bundle_digest(&tile_dispute_bundle_bytes),
             settled_digest: settled_statement_digest(&st),
             mac2_root,
-            erasure_receipt_digest: erasure_receipt_digest(erasure_receipt, erasure_scope),
+            erasure_receipt_digest: erasure_attestation_digest(
+                erasure_scope,
+                erasure_receipt.realm,
+                erasure_receipt.target,
+                &erasure_receipt.prev_commits,
+                &erasure_receipt.commits,
+                &erasure_core_bytes,
+            ),
             col_dispute_job_digest: single_column_proof.job_statement_digest(
                 &claimant,
                 &source_job,
@@ -1057,16 +1066,16 @@ impl BonsaiAuditReceipt {
         }
 
         // 4. Attested ErasureReceipt + algebraic core parity.
-        let rc = ErasureReceipt::try_from_bytes(&self.erasure_attested_bytes)
+        let rc = DecodedAttestation::decode(&self.erasure_attested_bytes, &exp.erasure_scope)
             .map_err(|_| AuditReceiptError::MalformedWire("invalid attested ErasureReceipt"))?;
-        if self.erasure_core_bytes != rc.to_core_bytes() {
+        if self.erasure_core_bytes.as_slice() != rc.core_bytes() {
             return Err(AuditReceiptError::MalformedWire("erasure core mismatch"));
         }
-        let erasure_digest = erasure_receipt_digest(&rc, &exp.erasure_scope);
+        let erasure_digest = rc.digest();
         if erasure_digest != self.statement.erasure_receipt_digest {
             return Err(AuditReceiptError::ErasureDigestMismatch);
         }
-        rc.verify(&exp.erasure_scope, &exp.expected_custodians, &exp.expected_prev_commits)
+        rc.verify(&exp.expected_custodians, &exp.expected_prev_commits)
             .map_err(AuditReceiptError::ErasureRejected)?;
 
         // 5. PTJ1 / PTC1 single-column opening: coordinate, job digest, then tiles + paths + exact dot.
@@ -1336,6 +1345,9 @@ mod tests {
         )
         .expect("build BonsaiAuditReceipt");
 
+        assert_eq!(receipt.erasure_core_bytes, erasure_receipt.to_core_bytes());
+        assert_eq!(receipt.erasure_attested_bytes, erasure_receipt.to_bytes());
+        assert_eq!(receipt.statement.erasure_receipt_digest, erasure_receipt_digest(&erasure_receipt, &erasure_scope));
         let y5_cell = y5_mod_q5[dispute_row_t as usize * n + dispute_col_j];
         assert_eq!(receipt.single_column_proof.claimed_dot_mod_q5, y5_cell);
 
@@ -1697,6 +1709,31 @@ mod tests {
             );
             assert_eq!(job, resolved_snapshot);
         }
+    }
+
+    #[test]
+    fn attestation_checks_core_digest_and_signature_in_order() {
+        let s = build_real_k5120_session();
+        let mut receipt = s.receipt.clone();
+        *receipt.erasure_attested_bytes.last_mut().unwrap() ^= 1;
+        receipt.statement.erasure_receipt_digest[0] ^= 1;
+        receipt.erasure_core_bytes[0] ^= 1;
+        let check = |r: &BonsaiAuditReceipt| r.verify(&s.expectation, &s.bc_row);
+        assert_eq!(check(&receipt), Err(AuditReceiptError::MalformedWire("erasure core mismatch")));
+        receipt.erasure_core_bytes[0] ^= 1;
+        assert_eq!(check(&receipt), Err(AuditReceiptError::ErasureDigestMismatch));
+        receipt.statement.erasure_receipt_digest[0] ^= 1;
+        assert_eq!(check(&receipt), Err(AuditReceiptError::ErasureRejected(ErasureReject::InvalidSignature)));
+        receipt.erasure_attested_bytes.pop();
+        assert_eq!(check(&receipt), Err(AuditReceiptError::MalformedWire("invalid attested ErasureReceipt")));
+
+        // A matching statement digest for another scope still needs custodian signatures for that scope.
+        let mut changed = s.expectation.clone();
+        changed.erasure_scope.job_id += 1;
+        let mut receipt = s.receipt;
+        let rc = ErasureReceipt::try_from_bytes(&receipt.erasure_attested_bytes).unwrap();
+        receipt.statement.erasure_receipt_digest = erasure_receipt_digest(&rc, &changed.erasure_scope);
+        assert_eq!(receipt.verify(&changed, &s.bc_row), Err(AuditReceiptError::ErasureRejected(ErasureReject::InvalidSignature)));
     }
 
     #[test]
