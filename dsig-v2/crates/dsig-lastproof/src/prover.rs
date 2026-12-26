@@ -139,17 +139,68 @@ pub(crate) fn eq_table(point: &[E]) -> Vec<E> {
     t
 }
 
-/// `eq` of the powers `y, y^2, y^4, …` of a word, over `vars` variables.
-fn eq_powers(y: u32, vars: usize) -> Vec<u32> {
-    let mut t = vec![1u32];
-    let mut y = y;
-    for _ in 0..vars {
-        let high: Vec<u32> = t.iter().map(|v| mul(*v, y)).collect();
-        t.iter_mut().zip(&high).for_each(|(v, h)| *v = sub(*v, *h));
-        t.extend(high);
+/// Write `eq` of the powers `y, y^2, y^4, …`, then return the next power
+/// so the high half continues where the low half stopped.
+fn eq_powers(mut y: u32, table: &mut [u32]) -> u32 {
+    debug_assert!(table.len().is_power_of_two());
+    table[0] = 1;
+    let mut half = 1;
+    while half < table.len() {
+        let (lo, hi) = table[..2 * half].split_at_mut(half);
+        for (v, h) in lo.iter_mut().zip(hi) {
+            *h = mul(*v, y);
+            *v = sub(*v, *h);
+        }
         y = mul(y, y);
+        half *= 2;
     }
-    t
+    y
+}
+
+/// Add the opening weights in the order of the rows sent, including repeated positions.
+fn add_opening_weights(weight: &mut [E], at_zeta: &[E], g: E, read: &[usize], d: usize) {
+    let width = 1 << (weight.len().ilog2() / 2);
+    let height = weight.len() / width;
+    let mut low = vec![0; width * read.len()];
+    let mut high = vec![0; height * read.len()];
+    let mut factors = Vec::with_capacity(read.len());
+    let generator = root(d);
+    let mut by = g;
+    for ((&index, lo), hi) in read.iter().zip(low.chunks_exact_mut(width)).zip(high.chunks_exact_mut(height)) {
+        by = by * g;
+        factors.push(lanes::factor(by));
+        let next = eq_powers(pow(generator, index as u64), lo);
+        eq_powers(next, hi);
+    }
+    weight.par_chunks_exact_mut(width).zip(at_zeta.par_chunks_exact(width)).enumerate().for_each_init(
+        || Vec::with_capacity(read.len()),
+        |by, (x, (w, e))| {
+            by.clear();
+            by.extend(factors.iter().zip(high.chunks_exact(height)).map(|(f, h)| f.scale(h[x])));
+            lanes::weighted(w, e, g, by, &low);
+        },
+    );
+}
+
+#[test]
+fn opening_weights_match_unsplit_equality() {
+    let g = E([2, 3, 5, 7, 11, 13]);
+    let read = [0, 3, 3, 57, 255];
+    for vars in [0, 1, 5, 6, 9, 12, 13] {
+        let at_zeta = eq_table(&powers(E([1, 4, 1, 4, 2, 1]), vars));
+        let mut got = vec![E::ONE; 1 << vars];
+        add_opening_weights(&mut got, &at_zeta, g, &read, 8);
+        let mut expected: Vec<_> = at_zeta.iter().map(|&e| E::ONE + g * e).collect();
+        let mut by = g;
+        for index in read {
+            by = by * g;
+            let y = E::base(pow(root(8), index as u64));
+            for (dst, eq) in expected.iter_mut().zip(eq_table(&powers(y, vars))) {
+                *dst = *dst + by * eq;
+            }
+        }
+        assert_eq!(got, expected);
+    }
 }
 
 pub(crate) fn powers(z: E, n: usize) -> Vec<E> {
@@ -598,19 +649,7 @@ pub(crate) fn opening(
             let g = wire.draw();
             // γ at the random point, γ^(q + 2) at row `q`: `eq` of the powers of the row's point, which is a word.
             let at_zeta = eq_table(&powers(zeta, vars));
-            let l = vars / 2;
-            let mut by = g;
-            let (mut low, mut rows) = (vec![], vec![]);
-            for index in &read {
-                by = by * g;
-                let y = pow(root(rd.d), *index as u64);
-                low.extend(eq_powers(y, l));
-                rows.push((lanes::factor(by), eq_powers(pow(y, 1 << l), vars - l)));
-            }
-            weight.par_chunks_exact_mut(1 << l).zip(at_zeta.par_chunks_exact(1 << l)).enumerate().for_each(|(x, (w, e))| {
-                let by: Vec<E> = rows.iter().map(|(by, high)| by.scale(high[x])).collect();
-                lanes::weighted(w, e, g, &by, &low);
-            });
+            add_opening_weights(&mut weight, &at_zeta, g, &read, rd.d);
             tree = c;
         } else {
             wire.next();
