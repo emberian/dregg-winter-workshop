@@ -39,12 +39,9 @@ pub struct RunArgs {
     /// Then the operator is gone for good: the slots pass, a stranger freezes the vault, and everybody leaves with what `follower-0` kept.
     #[arg(long)]
     to_the_end: bool,
-<<<<<<< /Users/ember/claude-tmp/opus-qual-gate/w/panzk/crates/solana-squared-node/src/rehearse/run.rs
     /// Beside the faults of the seed, one node each is killed in the middle of a batch: whoever settles, when all but the settlement itself is with Solana; a member that has voted; a prover that has proved.
     #[arg(long)]
     amid: bool,
-=======
->>>>>>> /Users/ember/claude-tmp/opus-qual-gate/m.new
     /// People bring no private orders. What such a run says is of everything else, and its result names what they left out.
     #[arg(long)]
     no_private_orders: bool,
