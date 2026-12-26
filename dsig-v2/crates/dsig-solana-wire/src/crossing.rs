@@ -54,6 +54,79 @@ pub const MOVER: u8 = 76;
 pub const SEND_TOKEN: u8 = 77;
 pub const FETCH_TOKEN: u8 = 78;
 
+/// # Beside a proof vault
+///
+/// A proof vault has seven instructions and none for an account, so the instructions above are those of a program of their own
+/// (Lean `SolanaLift.Vault.CleanCrossing`, `crossing.so`), which asks the vault for an entry of its queue and for the ways out of it.
+///
+/// An entry of that queue does not say who made it: whoever enqueues chooses whom it names and what it brings. What nobody chooses
+/// is its mint, for the vault checks that the tokens came into its reserve. So the program has one mint for each vault, at
+/// `[TICKET_SEED, vault]`, whose authority is the mint's own address, and a departure is two entries: the account's lamports, and
+/// then one ticket with [`departure`]. The ledger reads an entry of the ticket's mint as the account that leaves Solana, with the
+/// lamports of the entry before it, under the ticket's number; an entry of another mint with the same bytes is a deposit.
+///
+/// [`OPEN`] makes the mint. [`TAKE`] and [`SEAL`] are the program's as before and leave the account [`SEALED_UP`]; [`SEND`], by
+/// whoever paid for the shell, makes the two entries. Home, the ledger's exit is a call of [`LAND`] by its bridge ([`land_call`]),
+/// which the trampoline makes after the vault paid the account, and [`FILL`] gives the bytes of the digest that landed.
+pub const OPEN: u8 = 79;
+pub const SEND: u8 = 80;
+pub const FILL: u8 = 81;
+/// What the program beside a proof vault has. Token accounts are not among them yet.
+pub const BESIDE: [u8; 10] = [TAKE, SEAL, LAND, BACK, ESCAPE, RECLAIM, MOVER, OPEN, SEND, FILL];
+
+pub const TICKET_SEED: &[u8; 8] = b"SSQXTIKT";
+/// The program has the account and no entry is made.
+pub const SEALED_UP: u8 = 5;
+/// The digest of what comes home is in the shell (at [`S_LANDER`]), and its bytes are not.
+pub const LANDED: u8 = 6;
+
+/// What the ticket's entry brings: a tag, whose the account is, and its digest under the entry's number ([`marked`]).
+pub const DEPARTURE_TAG: &[u8; 8] = b"SSQXACC1";
+pub const DEPARTURE_LEN: usize = 72;
+
+pub fn departure(owner: &Key, digest: &Key) -> [u8; DEPARTURE_LEN] {
+    let mut b = [0; DEPARTURE_LEN];
+    b[..8].copy_from_slice(DEPARTURE_TAG);
+    b[8..40].copy_from_slice(owner);
+    b[40..].copy_from_slice(digest);
+    b
+}
+
+/// The owner and the digest of a departure.
+pub fn read_departure(payload: &[u8]) -> Option<(&Key, &Key)> {
+    let rest = payload.strip_prefix(DEPARTURE_TAG)?;
+    (rest.len() == 64).then(|| (rest[..32].try_into().expect("32 bytes"), rest[32..].try_into().expect("32 bytes")))
+}
+
+/// The data of [`LAND`]: the digest of what the account is now, or none where its departure is given back.
+pub const LAND_LEN: usize = 34;
+pub fn land_data(now: Option<&Key>) -> [u8; LAND_LEN] {
+    let mut d = [0; LAND_LEN];
+    d[0] = LAND;
+    if let Some(x) = now {
+        d[1] = 1;
+        d[2..].copy_from_slice(x);
+    }
+    d
+}
+
+/// The call that the exit of an account names, as [`crate::bridge_vault::Call`] reads it and from [`BRIDGE`]: of the program `crossing`,
+/// with the address `caller` by which the vault's trampoline signs for the bridge (`[CALLER_SEED, vault, BRIDGE]`), the vault, the account,
+/// its shell, the entry of its lamports and the vault's program. The exit pays the account.
+#[cfg(feature = "std")]
+pub fn land_call(crossing: &Key, caller: &Key, vault: &Key, key: &Key, shell: &Key, entry: &Key, vault_program: &Key, now: Option<&Key>) -> alloc::vec::Vec<u8> {
+    let accounts: [(&Key, u8); 6] = [(caller, 0), (vault, 0), (key, 1), (shell, 1), (entry, 1), (vault_program, 0)];
+    let mut c = alloc::vec::Vec::with_capacity(34 + 33 * accounts.len() + LAND_LEN);
+    c.extend_from_slice(crossing);
+    c.extend_from_slice(&[0, accounts.len() as u8]);
+    for (k, written) in accounts {
+        c.extend_from_slice(k);
+        c.push(written);
+    }
+    c.extend_from_slice(&land_data(now));
+    c
+}
+
 /// The shell of an account, at `[SHELL_SEED, account]`.
 pub const SHELL_SEED: &[u8; 8] = b"SSQSHELL";
 /// That a program's accounts cross to a vault, at `[MOVER_SEED, vault, program]`. The record has no data but its name.

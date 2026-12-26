@@ -142,6 +142,12 @@ root = "SolanaLiftStake"
 name = "solana-lift-vault-trampoline"
 root = "SolanaLiftVaultTrampoline"
 
+# The program that has the accounts of Solana's programs while they are in a proof vault's ledger
+# (SolanaLift.Vault.CleanCrossing), and its opcodes: `solana-lift-crossing OUT.so OUT.opcodes`.
+[[lean_exe]]
+name = "solana-lift-crossing"
+root = "SolanaLiftCrossing"
+
 # Compiles the programs written in the surface language (SolanaLift.Surface.Program.compile, sound for every
 # program by SolanaLift.Surface.Program.compile_sound), and evaluates each pass on recorded calls:
 # `solana-lift-surface emit OUT_DIR [NAME...]`, `solana-lift-surface check NAME CASES EVERY`.
