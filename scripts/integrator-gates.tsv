@@ -46,6 +46,7 @@ mesh-market	dreggference-wire	lib	-	pool5_association init_rejects_zero_or_equal
 mesh-market	dreggference-node	lib	-	pool5_events	light	-	-
 mesh-market	dreggference-wire	lib	-	pool5_memo	light	-	-
 naming	oblivious-naming	lib	-	tests::principals tests::naming_scoped_reader_sidecar_authentication tests::four_pki_modes_and_unified_address_resolver tests::a_name_is_looked_up_over_bytes_alone tests::one_step_zero_reveal mail::tests persistence::tests	light	-	--nocapture
+naming	oblivious-naming	test:preonboarding_claim	-	preonboarding_claim_binds_the_billing_principal_and_reply_key	light	-	--exact
 naming	dreggference-sdk	test:capability_directory	-	only_a_current_named_solver_can_endorse_an_order	light	-	-
 naming	dreggference-sdk	test:delegated_watch	-	delegated_watch_rechecks_authority_and_earnings_before_scheduling	light	-	-
 naming	dreggference-sdk	test:named_invoice	-	signed_delivery_is_bound_to_contact_lease_and_chain missing_or_stale_directory signed_eth_order signed_invoice_survives_alias_replacement	light	-	-
@@ -53,6 +54,7 @@ naming	panzk-zkvm	lib	-	named_crosschain_invoice_refuses_replacement_or_replay	l
 naming	panzk-zkvm	lib	-	named_crosschain_invoice_org_pay_uses_both_directory_openings	light	-	-
 naming	panzk-zkvm	lib	-	named_crosschain_invoice_solver_rejects_excess_costs_and_wrong_funding	light	-	-
 naming	panzk-zkvm	lib	-	named_crosschain_invoice_from_signature_to_fill_gate_and_recipient	light	-	-
+naming	panzk-zkvm	test:named_invoice_lifecycle	-	named_eth_and_base_invoices_open_only_the_recipients_notes	light	-	--exact
 naming	panzk-zkvm	lib	-	a_note_box_requires_its_committed_record	light	-	-
 naming	solana-squared-node	lib	-	land_note_preserves_recipient_discovery	light	-	-
 onion-authmesh	dregg-onion	lib	-	hornet::	light	-	--test-threads=1
@@ -536,6 +538,7 @@ last-proof-rows	path:dsig-v2/crates/dsig-lastproof	test:hashing_check	-	the_form
 last-proof	solana-squared-node	lib	last-proof	l1::tests::by_last_proof::a_batch_settles l1::tests::by_last_proof::no_other_vault	light	-	--nocapture
 wallet-authority	wallet-authority	test:decode	-	-	light	-	-
 wallet-authority	wallet-authority	test:e2e_custody	-	-	light	-	--nocapture
+wallet-authority	wallet-authority	test:anonymous_recovery_boundary	-	anonymous_recovery_requires_fresh_releases_and_the_full_timelock	light	-	--exact
 wallet-authority	wallet-authority	test:e2e_pq_threshold_and_prestaged	-	-	light	-	--nocapture
 wallet-authority	wallet-authority	lib	-	-	light	-	-
 ssq-mempool	panzk-zkvm	test:solana_squared_e2e	-	mempool::	light	-	--nocapture
