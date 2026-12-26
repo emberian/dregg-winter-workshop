@@ -1,5 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dsig.Tactics.StdAxioms
+import Dsig.Tooth
+import Dsig.Prelude.ProbabilisticRelationalHoare
 import Dsig.Compiler.SlabKeccak
 import PanZk.Keccak.Keccak256Slab
 import PanZk.Pool.Pool5ConsolidateSlabEmit
@@ -362,22 +364,12 @@ structure AnonCharter where
 def AnonCharter.statement (P : AnonCharter) (lane : Nat) : Statement :=
   ⟨P.guardianPolicyRoot, P.charterId, BitVec.ofNat 64 lane⟩
 
-/-- Soundness of proof verification is the only extraction assumption. The
-receiver does not obtain the witness. -/
+/-- Extraction is fixed by the statement and proof, before considering any
+candidate enrollment or collision. Only verification runs at the receiver. -/
 structure ProofSystem (C : Ctx) (Pf : Type) where
   verify : Statement → Pf → Bool
-  sound : ∀ s π, verify s π = true → ∃ w, Valid s w
-
-theorem anon_recovery_quorum_sound {C : Ctx} {Pf : Type}
-    (ps : ProofSystem C Pf) (P : AnonCharter) (p : Policy)
-    (hs : p.salt.length = 4) (hp : P.guardianPolicyRoot = p.digest)
-    (lane : Nat) (π : Pf) (h : ps.verify (P.statement lane) π = true) :
-    ∃ w, Valid (P.statement lane) w ∧
-      (PolicyCollision w.toPolicy p ∨ evalGateMask p.gate w.mask = true) := by
-  obtain ⟨w, hv⟩ := ps.sound _ _ h
-  exact ⟨w, hv, quorum_of_valid hv p hs hp⟩
-
-#assert_std_axioms anon_recovery_quorum_sound
+  extract : Statement → Pf → Witness
+  sound : ∀ s π, verify s π = true → Valid s (extract s π)
 
 /-- For vault safety we can forget the opening condition entirely, allowing
 anyone to start a timelock. Authorization is proved separately above. -/
@@ -476,19 +468,14 @@ theorem accepted_open {C : Ctx} {Pf : Type} {PS : ProofSystem C Pf} {P : AnonCha
     · cases h
   · cases h
 
-theorem accepted_open_enrolled {C : Ctx} {Pf : Type} {PS : ProofSystem C Pf} {P : AnonCharter}
-    {s t : AnonSt} {i : Nat} {π : Pf}
-    (h : anonStep PS P s (.openAnonClaim i π) = some t)
-    (p : Policy) (hs : p.salt.length = 4) (hl : ∀ j < 8, (p.leafSalt j).length = 4)
-    (hp : P.guardianPolicyRoot = p.digest) :
-    ∃ n c w, s.inner.seats[i]? = some ⟨n, some c⟩ ∧ Valid (P.statement c.lane) w ∧
-      (PolicyCollision w.toPolicy p ∨ TreeCollision w.toPolicy.leafBytes p.leafBytes 3 0 ∨
-        (evalGateMask p.gate w.mask = true ∧ ∀ j < 8, w.toPolicy.commitment j = p.commitment j)) := by
-  obtain ⟨n, c, hseat, _, _, hverify, _⟩ := accepted_open h
-  obtain ⟨w, hv⟩ := PS.sound _ _ hverify
-  exact ⟨n, c, w, hseat, hv, enrolled_quorum hv p hs hl hp⟩
+/-- Read the verifier input directly from the pending seat. The fallback
+is unreachable on a successful opening, as shown by the seat equation. -/
+def pendingLane (s : AnonSt) (i : Nat) : Nat :=
+  ((claimAt s.inner.seats i).map (·.lane)).getD 0
 
-#assert_std_axioms accepted_open_enrolled
+theorem pendingLane_eq {s : AnonSt} {i n : Nat} {c : WalletAuthority.Claim}
+    (he : s.inner.seats[i]? = some ⟨n, some c⟩) : pendingLane s i = c.lane := by
+  simp [pendingLane, claimAt, he]
 
 inductive AnonRuns {C : Ctx} {Pf : Type}
     (PS : ProofSystem C Pf) (P : AnonCharter)
@@ -523,7 +510,7 @@ def toBaseCall {Pf : Type} : AnonCall Pf → Option Call
 
 /-- Vault invariants and the timelock survive even the relaxation that
 permits any pending claim to start its timelock. -/
-theorem anonRuns_simulates_walletAuthority
+private theorem anonRuns_relaxes_openings
     {C : Ctx} {Pf : Type} {PS : ProofSystem C Pf} {P : AnonCharter}
     {A : AnonCall Pf → Prop} {B : Call → Prop}
     (hAB : ∀ ac bc, A ac → toBaseCall ac = some bc → B bc)
@@ -549,6 +536,697 @@ theorem anonRuns_simulates_walletAuthority
         cases hStep
         exact .call _ (hAB _ _ hA rfl) hBase ih
 
+/-! ### Privacy of the two public requests
+
+The only coins in this experiment are the charter salt and eight leaf salts.
+The circuit's actual policy digest appears at the front of each statement.
+Its hiding bound therefore suffices for the pair of statements and is also
+necessary. The private responses do not affect the statement at all.
+The experiment does not include the prover's transcript. -/
+
+open Dsig.Prelude.CountingGame Dsig.Prelude.ProbabilisticRelationalHoare
+
+section Privacy
+
+/-- Nine disjoint 256-bit strings. Slot zero is the charter salt. -/
+def saltSpace : Nat := (2 ^ 256) ^ 9
+
+def drawnSalt (coins : Fin saltSpace) (slot : Nat) : Words :=
+  (List.range 4).map fun j => BitVec.ofNat 64 (coins.val >>> (256 * slot + 64 * j))
+
+def Policy.draw (p : Policy) (coins : Fin saltSpace) : Policy :=
+  { p with salt := drawnSalt coins 0, leafSalt := fun i => drawnSalt coins (i + 1) }
+
+def realGuardianPolicyRootDist (p : Policy) : Dist saltSpace Words :=
+  fun coins => (p.draw coins).digest
+
+def Policy.request (p : Policy) (address : Words) (lane : Word) : Statement :=
+  ⟨p.digest, charterDigest p.home address p.digest, lane⟩
+
+/-- Both queries share one enrollment, including the same charter and
+the same eight leaf salts. -/
+def publicRequests (p : Policy) (address : Words) (l r : Word) : Dist saltSpace (Words × Words) :=
+  fun coins =>
+    let q := p.draw coins
+    ((q.request address l).words, (q.request address r).words)
+
+theorem publicRequests_digest (p : Policy) (address : Words) (l r : Word) (coins : Fin saltSpace) :
+    (publicRequests p address l r coins).1.take 7 = realGuardianPolicyRootDist p coins := by
+  have h : (p.draw coins).digest.length = 7 := rfl
+  change (((p.draw coins).digest ++ _) ++ [l]).take 7 = (p.draw coins).digest
+  rw [List.append_assoc, List.take_left' h]
+
+theorem publicRequests_bound_iff (a b : Policy) (h : a.home = b.home)
+    (address : Words) (l r : Word) (ε : Nat) :
+    PrhlTriple saltSpace (publicRequests a address l r) (publicRequests b address l r) Eq ε ↔
+      PrhlTriple saltSpace (realGuardianPolicyRootDist a) (realGuardianPolicyRootDist b) Eq ε := by
+  constructor
+  · rintro ⟨f, g, bad, hf, hg, eq, bound⟩
+    refine ⟨f, g, bad, hf, hg, fun i hi => ?_, bound⟩
+    rw [← publicRequests_digest a address l r, ← publicRequests_digest b address l r, eq i hi]
+  · rintro ⟨f, g, bad, hf, hg, eq, bound⟩
+    refine ⟨f, g, bad, hf, hg, fun i hi => ?_, bound⟩
+    have hd : (a.draw (f i)).digest = (b.draw (g i)).digest := eq i hi
+    have hh : (a.draw (f i)).home = (b.draw (g i)).home := h
+    simp only [publicRequests, Policy.request, hd, hh]
+
+/-- All valid response sets at the given enrollment have exactly the
+same public words, independent of the digest-hiding assumption. -/
+theorem request_of_valid {s : Statement} {w : Witness} (hv : Valid s w) :
+    s = w.toPolicy.request w.address s.lane := by
+  cases s with
+  | mk policy charter lane =>
+    have hp : policy = w.toPolicy.digest := hv.policy
+    have hc : charter = charterDigest w.home w.address policy := hv.charter
+    rw [hc, hp]
+    rfl
+
+/-- At distinct lanes the two real statements are distinguishable by
+lane, but disclose no more about the circle than the salted policy digest.
+The last conjunct holds pointwise for every valid responder set. -/
+theorem anon_guardian_social_graph_hidden_pRHL (a b : Policy) (home : a.home = b.home)
+    (address : Words) (l r : Word) (different : l ≠ r) {ε : Nat}
+    (digestBound : PrhlTriple saltSpace (realGuardianPolicyRootDist a)
+      (realGuardianPolicyRootDist b) Eq ε) :
+    PrhlTriple saltSpace (publicRequests a address l r) (publicRequests b address l r) Eq ε ∧
+    (∀ D, natAbsDiff ((publicRequests a address l r).mass D)
+      ((publicRequests b address l r).mass D) ≤ ε) ∧
+    ∀ (p : Policy) (coins : Fin saltSpace),
+      let q := p.draw coins
+      let pair := publicRequests p address l r coins
+      q.salt.length = 4 ∧ (∀ i < 8, (q.leafSalt i).length = 4) ∧
+      (digestBytes q.digest).length = 50 ∧ pair.1.length = 15 ∧ pair.2.length = 15 ∧
+      pair.1 ≠ pair.2 ∧
+      ∀ s t w v, Valid s w → Valid t v → w.toPolicy = q → v.toPolicy = q →
+        w.address = address → v.address = address → s.lane = l → t.lane = r →
+        (s.words, t.words) = pair := by
+  have bound := (publicRequests_bound_iff a b home address l r ε).mpr digestBound
+  refine ⟨bound, fun D => prhl_triple_distinguisher_bound bound D D
+    (fun _ _ e => congrArg D e), ?_⟩
+  intro p coins q pair
+  have hd : q.digest.length = 7 := rfl
+  have hc : (charterDigest q.home address q.digest).length = 7 := rfl
+  have hw : ∀ lane, (q.request address lane).words.length = 15 := by
+    intro lane
+    simp only [Policy.request, Statement.words, List.length_append, hd, hc]
+    rfl
+  refine ⟨rfl, fun _ _ => rfl, digestBytes_length hd, hw l, hw r, ?_, ?_⟩
+  · intro same
+    have eq : q.request address l = q.request address r :=
+      statement_inj (by rfl) (by rfl) same
+    exact different (congrArg Statement.lane eq)
+  · intro s t w v hs ht hw hv aw av sl tr
+    have es := request_of_valid hs
+    have et := request_of_valid ht
+    rw [hw, aw, sl] at es
+    rw [hv, av, tr] at et
+    rw [es, et]
+    rfl
+
+/-- If the private gate is appended to either request, a different gate
+is visible on every salt draw. -/
+#tooth tooth_publishing_gate_breaks_privacy :
+    ∀ a b : Policy, a.gate ≠ b.gate → ∀ address l r ε, ε < saltSpace →
+      ¬ PrhlTriple saltSpace
+        ((publicRequests a address l r).map (fun pair => (a.gate, pair)))
+        ((publicRequests b address l r).map (fun pair => (b.gate, pair))) Eq ε := by
+  rintro a b hgate address l r ε he ⟨_, _, bad, _, _, eq, hbad⟩
+  have hall : bad = fun _ => true := by
+    funext i
+    cases h : bad i with
+    | true => rfl
+    | false => exact False.elim (hgate (congrArg Prod.fst (eq i h)))
+  simp only [hall, countBadFin, countBad, ↓reduceIte, qsum_const, Nat.mul_one] at hbad
+  exact Nat.not_le_of_lt he hbad
+
+#assert_std_axioms publicRequests_digest publicRequests_bound_iff request_of_valid
+  anon_guardian_social_graph_hidden_pRHL tooth_publishing_gate_breaks_privacy
+
+end Privacy
+
+/-! ### Refinement against the enrolled policy
+
+The public-view relaxation suffices for unconditional vault accounting. To
+obtain authorization as well, translate the enrolled eight-slot policy to
+WalletAuthority, and use only active releases from an extracted witness. -/
+
+def decodeLE (bs : Bytes) : Nat := bs.foldr (fun b n => b.toNat + 256 * n) 0
+
+def guardianOf (bs : Bytes) : GuardianRec :=
+  ⟨decodeLE (bs.take 4), decodeLE ((bs.drop 4).take 8), decodeLE ((bs.drop 12).take 8),
+   decodeLE ((bs.drop 20).take 4), decodeLE (bs.drop 24)⟩
+
+def Response.release (r : Response) : Release :=
+  ⟨r.member.toNat, r.seed.flatMap le8, decodeLE (r.keyHash.flatMap le8), r.index.toNat,
+   (List.range 4).map fun j => decodeLE ((r.siblings j).flatMap le8)⟩
+
+def selected (mask : Word) : List Nat := (List.range 8).filter (activeBit mask)
+
+def Witness.releases (w : Witness) : List (Nat × Release) :=
+  (selected w.mask).map fun i => (i, (w.responses i).release)
+
+def Policy.guardians (p : Policy) : List GuardianRec :=
+  (List.range 8).map fun i => guardianOf (p.commitment i)
+
+/-- Disjunction over precisely the allowed eight-bit sets. Each clause
+requires all guardian positions of that set. -/
+def gateClause (mask : Word) : Formula :=
+  .thr (selected mask).length ((selected mask).map Formula.guardian)
+
+def gateFormula (gate : Word) : Formula :=
+  .thr 1 ((((List.range 256).map (BitVec.ofNat 64)).filter (evalGateMask gate)).map gateClause)
+
+private theorem count_all (g : Nat → Bool) (elapsed : Nat) (xs : List Nat)
+    (h : ∀ i ∈ xs, g i = true) :
+    Formula.countTrue g elapsed (xs.map Formula.guardian) = xs.length := by
+  induction xs with
+  | nil => rfl
+  | cons i xs ih =>
+    simp only [List.map_cons, Formula.countTrue, Formula.eval, h i List.mem_cons_self, ↓reduceIte,
+      ih (fun j hj => h j (List.mem_cons_of_mem i hj)), List.length_cons, Nat.add_comm]
+
+private theorem count_one (g : Nat → Bool) (elapsed : Nat) {f : Formula} {xs : List Formula}
+    (hm : f ∈ xs) (hf : Formula.eval g elapsed f = true) :
+    1 ≤ Formula.countTrue g elapsed xs := by
+  induction xs with
+  | nil => cases hm
+  | cons x xs ih =>
+    simp only [Formula.countTrue]
+    rcases List.mem_cons.mp hm with h | h
+    · subst x
+      rw [ite_eq_left hf]
+      omega
+    · exact Nat.le_trans (ih h) (Nat.le_add_left _ _)
+
+theorem gateFormula_of_mask {mask gate : Word} (hm : mask.toNat < 256)
+    (hk : evalGateMask gate mask = true) {g : Nat → Bool} (hs : ∀ i ∈ selected mask, g i = true)
+    (elapsed : Nat) : Formula.eval g elapsed (gateFormula gate) = true := by
+  have hmem : mask ∈ ((List.range 256).map (BitVec.ofNat 64)).filter (evalGateMask gate) :=
+    List.mem_filter.mpr ⟨List.mem_map.mpr ⟨mask.toNat, List.mem_range.mpr hm,
+      by rw [BitVec.ofNat_toNat, BitVec.setWidth_eq]⟩, hk⟩
+  have hc : Formula.eval g elapsed (gateClause mask) = true := by
+    rw [gateClause, Formula.eval, count_all g elapsed _ hs, decide_eq_true_eq]
+    exact Nat.le_refl _
+  rw [gateFormula, Formula.eval, decide_eq_true_eq]
+  exact count_one g elapsed (List.mem_map.mpr ⟨mask, hmem, rfl⟩) hc
+
+/-- The release relation used by the ghost wallet. It checks the concrete
+PQTR16 root on the enrollment's scope and the pending lane. -/
+def IsRelease (scope : Words) (g : GuardianRec) (lane : Nat) (rel : Release) : Prop :=
+  lane < 2^64 ∧ ∃ r : Response,
+    r.member.toNat < 2^32 ∧ r.seed.length = 8 ∧ r.keyHash.length = 4 ∧
+    r.index.toNat < 16 ∧ (∀ j < 4, (r.siblings j).length = 4) ∧ rel = r.release ∧
+    g = guardianOf (header r.member (scope.getD 0 0#64) (scope.getD 1 0#64) ++
+      (r.root scope (BitVec.ofNat 64 lane)).flatMap le8)
+
+open Classical in
+noncomputable def enrolledCtx (C : Ctx) (p : Policy) : Ctx :=
+  { C with relOk := fun g lane rel => decide (IsRelease p.scope g lane rel) }
+
+def enrolledCharter (P : AnonCharter) (p : Policy) : WalletAuthority.Charter :=
+  P.toGhostCharter p.guardians (gateFormula p.gate)
+
+structure Enrolled (P : AnonCharter) (p : Policy) (address : Words) : Prop where
+  salt : p.salt.length = 4
+  leaves : ∀ j < 8, (p.leafSalt j).length = 4
+  home : p.home.length = 7
+  root : P.guardianPolicyRoot = p.digest
+  charter : P.charterId = charterDigest p.home address p.digest
+
+def charterBytes (p : Policy) (addr : Words) :=
+  charterTag ++ (digestBytes p.home ++
+    digestBytes (hash50 (addressTag ++ (addr.flatMap le8 ++ digestBytes p.digest))))
+
+def CollisionAt (w : Witness) (p : Policy) (addr : Words) : Prop :=
+  PolicyCollision w.toPolicy p ∨ TreeCollision w.toPolicy.leafBytes p.leafBytes 3 0 ∨
+  (charterBytes w.toPolicy w.address ≠ charterBytes p addr ∧
+    hash50 (charterBytes w.toPolicy w.address) = hash50 (charterBytes p addr))
+
+structure Opens (p : Policy) (w : Witness) : Prop where
+  gate : evalGateMask p.gate w.mask = true
+  slots : ∀ j < 8, w.toPolicy.commitment j = p.commitment j
+  domain : w.toPolicy.scope = p.scope
+
+theorem opens_or_collision {P : AnonCharter} {p : Policy} {addr : Words} {lane : Nat} {w : Witness}
+    (he : Enrolled P p addr) (hv : Valid (P.statement lane) w) :
+    Opens p w ∨ CollisionAt w p addr := by
+  rcases enrolled_quorum hv p he.salt he.leaves he.root with hc | hc | ⟨hg, hs⟩
+  · exact .inr (.inl hc)
+  · exact .inr (.inr (.inl hc))
+  by_cases hc : charterBytes w.toPolicy w.address = charterBytes p addr
+  · by_cases hp : policyBytes w.salt 8 w.gate w.toPolicy.tree = policyBytes p.salt 8 p.gate p.tree
+    · have gate := policy_gate_inj (a := w.toPolicy) hv.salt he.salt hp
+      unfold charterBytes at hc
+      rw [List.append_cancel_left_eq] at hc
+      have hh := List.append_inj_left hc ((digestBytes_length hv.home).trans (digestBytes_length he.home).symm)
+      unfold policyBytes at hp
+      rw [List.append_cancel_left_eq, List.flatMap_append, List.flatMap_append,
+        List.append_assoc, List.append_assoc] at hp
+      have salt := List.append_inj_left hp (by rw [flatMap_le8_length, flatMap_le8_length, hv.salt, he.salt])
+      refine .inl ⟨hg, hs, ?_⟩
+      simp only [Policy.scope, scheduleScope, List.flatMap_append, hh, salt, gate]
+    · exact .inr (.inl ⟨hp, hv.policy.symm.trans he.root⟩)
+  · refine .inr (.inr (.inr ⟨hc, ?_⟩))
+    have h := hv.charter
+    rw [hv.policy] at h
+    exact h.symm.trans he.charter
+
+/-- Every responding slot opens its enrolled commitment at the pending
+lane under the full schedule scope, including the lane mask. -/
+theorem isRelease_of_selected {P : AnonCharter} {p : Policy} {lane : Nat} {w : Witness}
+    (hl : lane < 2^64) (hv : Valid (P.statement lane) w) (ho : Opens p w)
+    (i : Nat) (hi : i ∈ selected w.mask) :
+    IsRelease p.scope (guardianOf (p.commitment i)) lane (w.responses i).release := by
+  obtain ⟨hi', ha⟩ := List.mem_filter.mp hi
+  have hb := List.mem_range.mp hi'
+  obtain ⟨-, -, hm, hmem, hs, hk, hx, hpath, hroot⟩ := hv.slots i hb
+  refine ⟨hl, w.responses i, ?_, hs, hk, hx, hpath, rfl, ?_⟩
+  · rw [hmem]; exact hm
+  · rw [← ho.slots i hb, ← ho.domain, hmem, Policy.commitment, hroot ha]
+    rfl
+
+theorem anon_recovery_quorum_sound {C : Ctx} {Pf : Type}
+    (ps : ProofSystem C Pf) (P : AnonCharter) (p : Policy) {addr : Words}
+    (enrolled : Enrolled P p addr) (lane : Nat) (hl : lane < 2^64)
+    (π : Pf) (h : ps.verify (P.statement lane) π = true) :
+    let w := ps.extract (P.statement lane) π
+    Valid (P.statement lane) w ∧
+      ((Opens p w ∧ ∀ j ∈ selected w.mask,
+        IsRelease p.scope (guardianOf (p.commitment j)) lane (w.responses j).release) ∨
+       CollisionAt w p addr) := by
+  have hv := ps.sound _ _ h
+  refine ⟨hv, ?_⟩
+  rcases opens_or_collision enrolled hv with ho | hc
+  · exact .inl ⟨ho, isRelease_of_selected hl hv ho⟩
+  · exact .inr hc
+
+theorem accepted_open_enrolled {C : Ctx} {Pf : Type} {PS : ProofSystem C Pf} {P : AnonCharter}
+    {s t : AnonSt} {i : Nat} {π : Pf}
+    (h : anonStep PS P s (.openAnonClaim i π) = some t)
+    {p : Policy} {addr : Words} (enrolled : Enrolled P p addr) :
+    let w := PS.extract (P.statement (pendingLane s i)) π
+    ∃ n c, s.inner.seats[i]? = some ⟨n, some c⟩ ∧ Valid (P.statement c.lane) w ∧
+      ((Opens p w ∧ ∀ j ∈ selected w.mask,
+        IsRelease p.scope (guardianOf (p.commitment j)) c.lane (w.responses j).release) ∨
+       CollisionAt w p addr) := by
+  obtain ⟨n, c, hseat, _, hl, hverify, _⟩ := accepted_open h
+  rw [pendingLane_eq hseat]
+  exact ⟨n, c, hseat, anon_recovery_quorum_sound PS P p enrolled c.lane hl π hverify⟩
+
+#assert_std_axioms pendingLane_eq isRelease_of_selected anon_recovery_quorum_sound accepted_open_enrolled
+
+open Classical in
+theorem released_of_selected {P : AnonCharter} {p : Policy} {lane : Nat} {w : Witness}
+    (C : Ctx) (hl : lane < 2^64) (hv : Valid (P.statement lane) w) (ho : Opens p w)
+    (i : Nat) (hi : i ∈ selected w.mask) :
+    WalletAuthority.releasedBy (enrolledCtx C p).relOk p.guardians lane w.releases i = true := by
+  have hb := List.mem_range.mp (List.mem_filter.mp hi).1
+  have hrel := isRelease_of_selected hl hv ho i hi
+  have hok : (enrolledCtx C p).relOk (guardianOf (p.commitment i)) lane (w.responses i).release = true :=
+    by unfold enrolledCtx; exact decide_eq_true hrel
+  simp only [WalletAuthority.releasedBy, Policy.guardians, List.getElem?_map, List.getElem?_range hb,
+    Option.map_some]
+  exact List.any_eq_true.mpr ⟨(i, (w.responses i).release),
+    List.mem_map.mpr ⟨i, hi, rfl⟩, by simp only [beq_self_eq_true, hok, Bool.and_self]⟩
+
+private theorem applyEffect_publicView_eq_ghost (P : AnonCharter) (gs : List GuardianRec) (recF : Formula)
+    (hot : Bool) (s : St) (e : Effect) :
+    WalletAuthority.applyEffect P.publicView hot s e =
+      WalletAuthority.applyEffect (P.toGhostCharter gs recF) hot s e := by
+  cases e <;> rfl
+
+private theorem applyEffects_publicView_eq_ghost (P : AnonCharter) (gs : List GuardianRec) (recF : Formula)
+    (hot : Bool) :
+    ∀ (effs : List Effect) (s : St),
+      WalletAuthority.applyEffects P.publicView hot s effs =
+        WalletAuthority.applyEffects (P.toGhostCharter gs recF) hot s effs
+  | [], _ => rfl
+  | e :: es, s => by
+    simp only [WalletAuthority.applyEffects, applyEffect_publicView_eq_ghost P gs recF hot s e]
+    cases WalletAuthority.applyEffect (P.toGhostCharter gs recF) hot s e with
+    | none => rfl
+    | some t => exact applyEffects_publicView_eq_ghost P gs recF hot es t
+
+private theorem applyCold_publicView_eq_ghost (P : AnonCharter) (gs : List GuardianRec) (recF : Formula)
+    (s : St) (act : Cold) :
+    WalletAuthority.applyCold P.publicView s act =
+      WalletAuthority.applyCold (P.toGhostCharter gs recF) s act := by
+  cases act <;> rfl
+
+/-- Outside `.openClaim`, `WalletAuthority.step` is completely independent of `(guardians, recovery)`. -/
+theorem step_publicView_eq_ghost (C : Ctx) (p : Policy) (P : AnonCharter) (gs : List GuardianRec) (recF : Formula)
+    (s : St) (c : Call) (hNotOpen : ∀ i rels, c ≠ .openClaim i rels) :
+    step C P.publicView s c = step (enrolledCtx C p) (P.toGhostCharter gs recF) s c := by
+  cases c with
+  | openClaim i rels => exact absurd rfl (hNotOpen i rels)
+  | spend hot effs ap =>
+    change (if s.frozenUntil ≤ s.clock ∧
+        WalletAuthority.gateOk C s.keys.devices (s.keys.spendGate hot)
+          (WalletAuthority.spendMsg C (P.toGhostCharter gs recF) s hot effs) ap then
+      (WalletAuthority.applyEffects P.publicView hot s effs).map fun t => { t with nonce := s.nonce + 1 }
+    else none) = _
+    rw [applyEffects_publicView_eq_ghost P gs recF hot effs s]
+    rfl
+  | cold act ap wap =>
+    change (if WalletAuthority.gateOk C s.keys.devices s.keys.cold
+          (WalletAuthority.coldMsg C (P.toGhostCharter gs recF) s act) ap ∧
+        WalletAuthority.witnessed C (P.toGhostCharter gs recF)
+          (WalletAuthority.coldMsg C (P.toGhostCharter gs recF) s act) wap then
+      WalletAuthority.applyCold P.publicView s act
+    else none) = _
+    rw [applyCold_publicView_eq_ghost P gs recF s act]
+    rfl
+  | rotate _ _ _ | freeze _ _ | queueExit _ | vetoExit _ _ | runExit
+  | post _ _ _ | vetoClaim _ _ _ | finish _ _ | tick _ _ | pull _ _ _ | deposit _ _ => rfl
+
+/-- Each opening simulation uses the exact lane and elapsed time read from
+the pending seat and produces exactly the observed successor. -/
+theorem open_simulates_enrolled {C : Ctx} {Pf : Type} {PS : ProofSystem C Pf}
+    {P : AnonCharter} {p : Policy} {addr : Words} {s t : AnonSt} {i : Nat} {π : Pf}
+    (enrolled : Enrolled P p addr) (h : anonStep PS P s (.openAnonClaim i π) = some t) :
+    let w := PS.extract (P.statement (pendingLane s i)) π
+    ∃ n c, s.inner.seats[i]? = some ⟨n, some c⟩ ∧ c.lane < 2^64 ∧
+      PS.verify (P.statement c.lane) π = true ∧ Valid (P.statement c.lane) w ∧
+      ((Opens p w ∧ step (enrolledCtx C p) (enrolledCharter P p) s.inner
+        (.openClaim i w.releases) = some t.inner) ∨ CollisionAt w p addr) := by
+  obtain ⟨n, c, he, hr, hl, hpf, ht⟩ := accepted_open h
+  have hv := PS.sound _ _ hpf
+  rw [pendingLane_eq he]
+  refine ⟨n, c, he, hl, hpf, hv, ?_⟩
+  rcases opens_or_collision enrolled hv with ho | hc
+  · have hform := gateFormula_of_mask hv.mask ho.gate
+      (released_of_selected C hl hv ho) (s.inner.clock - c.postedAt)
+    refine .inl ⟨ho, ?_⟩
+    rw [ht]
+    simp only [step, he, hr, enrolledCharter, AnonCharter.toGhostCharter,
+      hform, and_self, ↓reduceIte]
+  · exact .inr hc
+
+/-- Admissible base calls are the images of allowed anonymous calls. In
+particular an opening must supply an accepted proof with a valid opening
+of this enrollment and the releases derived from its selected bits. -/
+inductive Projected {C : Ctx} {Pf : Type} (PS : ProofSystem C Pf)
+    (P : AnonCharter) (p : Policy) (A : AnonCall Pf → Prop) : Call → Prop where
+  | ordinary {ac bc} : A ac → toBaseCall ac = some bc → Projected PS P p A bc
+  | recovered {i π lane} : A (.openAnonClaim i π) → lane < 2^64 →
+      PS.verify (P.statement lane) π = true →
+      Opens p (PS.extract (P.statement lane) π) →
+      Projected PS P p A (.openClaim i (PS.extract (P.statement lane) π).releases)
+
+/-- The collision alternative identifies a successful opening, the source
+state reached before it, and the suffix from its actual successor. -/
+def CollisionOnRun {C : Ctx} {Pf : Type} (PS : ProofSystem C Pf)
+    (P : AnonCharter) (p : Policy) (addr : Words) (A : AnonCall Pf → Prop) (s u : AnonSt) : Prop :=
+  ∃ x y i π n c, AnonRuns PS P A s x ∧ A (.openAnonClaim i π) ∧
+    anonStep PS P x (.openAnonClaim i π) = some y ∧ AnonRuns PS P A y u ∧
+    x.inner.seats[i]? = some ⟨n, some c⟩ ∧ PS.verify (P.statement c.lane) π = true ∧
+    CollisionAt (PS.extract (P.statement c.lane) π) p addr
+
+/-- Every raw accepted trace either runs on the committed guardians and
+gate, with the selected concrete releases, or contains an opening with
+two distinct inputs to the same policy, tree or charter hash. -/
+theorem anonRuns_simulates_walletAuthority
+    {C : Ctx} {Pf : Type} {PS : ProofSystem C Pf} {P : AnonCharter}
+    {A : AnonCall Pf → Prop} {s u : AnonSt} {p : Policy} {addr : Words}
+    (enrolled : Enrolled P p addr) (r : AnonRuns PS P A s u) :
+    RunsIn (enrolledCtx C p) (enrolledCharter P p) (Projected PS P p A) s.inner u.inner ∨
+      CollisionOnRun PS P p addr A s u := by
+  induction r with
+  | refl s => exact .inl (.refl s.inner)
+  | @call s t u ac hA hStep hRun ih =>
+    rcases ih with ih | ⟨x, y, i, π, n, c, pre, rest⟩
+    · cases ac with
+      | openAnonClaim i π =>
+        obtain ⟨n, c, he, hl, hpf, -, hopen⟩ := open_simulates_enrolled enrolled hStep
+        rw [pendingLane_eq he] at hopen
+        rcases hopen with ⟨ho, hb⟩ | hc
+        · exact .inl (.call _ (.recovered hA hl hpf ho) hb ih)
+        · exact .inr ⟨s, t, i, π, n, c, .refl s, hA, hStep, hRun, he, hpf, hc⟩
+      | spend hot effs ap | cold act ap wap | rotate ks ap wap | freeze j sig | queueExit ap
+      | vetoExit j sig | runExit | post i ks sig | vetoClaim i j sig | finish i wap
+      | tick tm rels | pull a sp x | deposit a x =>
+        simp only [anonStep] at hStep
+        cases hBase : step C P.publicView s.inner _ with
+        | none => rw [hBase] at hStep; cases hStep
+        | some nextInner =>
+          rw [hBase] at hStep
+          cases hStep
+          rw [step_publicView_eq_ghost C p P p.guardians (gateFormula p.gate)] at hBase
+          · exact .inl (.call _ (.ordinary hA rfl) hBase ih)
+          · intro _ _ h; cases h
+    · exact .inr ⟨x, y, i, π, n, c, .call ac hA hStep pre, rest⟩
+
+#assert_std_axioms count_all count_one gateFormula_of_mask opens_or_collision
+  released_of_selected open_simulates_enrolled applyEffect_publicView_eq_ghost applyEffects_publicView_eq_ghost
+  applyCold_publicView_eq_ghost step_publicView_eq_ghost anonRuns_simulates_walletAuthority
+
+/-- An unrestricted recovery formula accepts an empty set. Even two
+positions fail the enrolled policy if they miss both required pairs. -/
+#tooth tooth_recovery_needs_the_enrolled_gate :
+    Formula.eval (fun _ => false) 0 (.thr 0 []) = true ∧
+    evalGateMask 0x0c0300 0 = false ∧ evalGateMask 0x0c0300 5 = false ∧
+    evalGateMask 0x0c0300 3 = true := by decide
+
+#assert_std_axioms tooth_recovery_needs_the_enrolled_gate
+
+/-! ### Persistent replay protection
+
+A spent lane can never be allocated by a future post, and any remaining
+claim on it must already have started its timelock. This is a property of
+the existing counters and claims. It needs no public guardian tags. -/
+
+open WalletAuthority (Seat Claim of_guard clearSeats)
+
+def SeatsHold (R : Nat → Nat → Seat → Prop) (xs : List Seat) : Prop :=
+  ∀ i x, xs[i]? = some x → R xs.length i x
+
+def Posted : List Seat → Prop := SeatsHold fun n i x =>
+  ∀ c, x.claim = some c → ∃ k, x.count = k + 1 ∧ c.lane = laneOf n i k
+
+def Spent (lane : Nat) : List Seat → Prop := SeatsHold fun n i x =>
+  (∀ k, x.count ≤ k → laneOf n i k ≠ lane) ∧
+  (∀ c, x.claim = some c → c.lane = lane → c.ready ≠ none)
+
+private theorem seatsHold_set {R : Nat → Nat → Seat → Prop} {xs : List Seat}
+    (h : SeatsHold R xs) {i : Nat} {y : Seat} (hy : R xs.length i y) :
+    SeatsHold R (xs.set i y) := by
+  intro j x hj
+  rw [List.length_set]
+  by_cases hi : i < xs.length
+  · by_cases he : i = j
+    · subst j
+      rw [List.getElem?_set_self hi] at hj
+      cases hj
+      exact hy
+    · rw [List.getElem?_set_ne he] at hj
+      exact h j x hj
+  · rw [List.set_eq_of_length_le (by omega)] at hj
+    exact h j x hj
+
+/-- The four changes to seats are clearing all claims, clearing one, posting
+on the next counter, and setting a ready time. All other calls preserve seats. -/
+private theorem seatsHold_runs {C : Ctx} {P : WalletAuthority.Charter} {s t : St}
+    {R : Nat → Nat → Seat → Prop}
+    (clear : ∀ n i x, R n i x → R n i { x with claim := none })
+    (post : ∀ n i x ks tm, R n i x →
+      R n i ⟨x.count + 1, some ⟨laneOf n i x.count, ks, tm, none⟩⟩)
+    (ready : ∀ n i k c tm, R n i ⟨k, some c⟩ → R n i ⟨k, some { c with ready := some tm }⟩)
+    (r : Runs C P s t) (h : SeatsHold R s.seats) : SeatsHold R t.seats := by
+  refine r.keeps (I := fun u => SeatsHold R u.seats) ?_ h
+  intro u v a _ e hu
+  have hc : SeatsHold R (clearSeats u.seats) := by
+    intro i x hx
+    simp only [clearSeats, List.getElem?_map] at hx
+    simp only [clearSeats, List.length_map]
+    cases hy : u.seats[i]? with
+    | none => rw [hy] at hx; cases hx
+    | some y =>
+      rw [hy] at hx
+      cases hx
+      exact clear _ _ _ (hu i y hy)
+  cases a with
+  | spend hot effs ap =>
+    obtain ⟨-, -, w, -, hw, rfl⟩ := WalletAuthority.spend_parts e
+    change SeatsHold R w.seats
+    rw [hw.2.2.2.2.2.1]
+    exact hu
+  | pull a sp x =>
+    rw [(WalletAuthority.untouched_pull e).2.2.2.2.2.1]
+    exact hu
+  | cold act ap wap =>
+    simp only [step] at e
+    split at e
+    · cases act with
+      | pay _ _ _ | limits _ => obtain ⟨-, rfl⟩ := of_guard e; exact hu
+      | exit | unfreeze => cases e; exact hu
+    · cases e
+  | rotate _ _ _ => obtain ⟨-, rfl⟩ := of_guard e; exact hc
+  | finish _ _ =>
+    simp only [step] at e
+    split at e
+    · obtain ⟨-, rfl⟩ := of_guard e; exact hc
+    · cases e
+  | freeze _ _ | tick _ _ | queueExit _ => obtain ⟨-, rfl⟩ := of_guard e; exact hu
+  | deposit _ _ => cases e; exact hu
+  | vetoExit _ _ | runExit =>
+    simp only [step] at e
+    split at e
+    · obtain ⟨-, rfl⟩ := of_guard e; exact hu
+    · cases e
+  | post i ks sig =>
+    simp only [step] at e
+    split at e
+    · rename_i x hx
+      obtain ⟨-, rfl⟩ := of_guard e
+      exact seatsHold_set hu (post _ _ _ _ _ (hu i x hx))
+    · cases e
+  | openClaim i rels =>
+    simp only [step] at e
+    split at e
+    · rename_i k c hx
+      obtain ⟨-, rfl⟩ := of_guard e
+      exact seatsHold_set hu (ready _ _ _ _ _ (hu i _ hx))
+    · cases e
+  | vetoClaim i j sig =>
+    simp only [step] at e
+    split at e
+    · rename_i _ _ _ _ _ hx
+      obtain ⟨-, rfl⟩ := of_guard e
+      exact seatsHold_set hu (clear _ _ _ (hu i _ hx))
+    · cases e
+
+section Replay
+variable {C : Ctx} {Pf : Type} {PS : ProofSystem C Pf} {P : AnonCharter}
+    {s t u : AnonSt} {i n : Nat} {c : Claim} {π : Pf}
+
+theorem posted_from_genesis {ks : Keys} {l : Limits} {bal : Nat → Nat} {tm : Nat}
+    (r : AnonRuns PS P (fun _ => True) ⟨WalletAuthority.genesis P.publicView ks l bal tm⟩ s) :
+    Posted s.inner.seats := by
+  have hr : Runs C P.publicView _ s.inner :=
+    anonRuns_relaxes_openings (fun _ _ _ _ => trivial) (fun _ _ => trivial) r
+  apply seatsHold_runs (R := fun n i x =>
+    ∀ c, x.claim = some c → ∃ k, x.count = k + 1 ∧ c.lane = laneOf n i k) _ _ _ hr
+  · intro j x hx
+    simp only [WalletAuthority.genesis, List.getElem?_map] at hx
+    cases h : P.publicView.posters[j]? <;> rw [h] at hx <;> cases hx
+    intro _ he
+    cases he
+  · intro _ _ _ _ _ he
+    cases he
+  · intro _ _ x _ _ _ _ he
+    cases he
+    exact ⟨x.count, rfl, rfl⟩
+  · intro _ _ _ c _ h _ he
+    cases he
+    exact h c rfl
+
+theorem spent_persists {lane : Nat} (hs : Spent lane s.inner.seats)
+    (r : AnonRuns PS P (fun _ => True) s u) : Spent lane u.inner.seats := by
+  have hr : Runs C P.publicView s.inner u.inner :=
+    anonRuns_relaxes_openings (fun _ _ _ _ => trivial) (fun _ _ => trivial) r
+  exact seatsHold_runs (R := fun n i x =>
+      (∀ k, x.count ≤ k → laneOf n i k ≠ lane) ∧
+      (∀ c, x.claim = some c → c.lane = lane → c.ready ≠ none))
+    (fun _ _ _ hx => ⟨hx.1, by intro _ he; cases he⟩)
+    (fun _ _ x _ _ hx => ⟨fun k hk => hx.1 k (Nat.le_of_succ_le hk), by
+      intro _ he hl; cases he; exact absurd hl (hx.1 x.count (Nat.le_refl _))⟩)
+    (fun _ _ _ _ _ hx => ⟨hx.1, by intro _ he; cases he; simp⟩) hr hs
+
+theorem spent_refused (he : s.inner.seats[i]? = some ⟨n, some c⟩)
+    (hs : Spent c.lane s.inner.seats) : anonStep PS P s (.openAnonClaim i π) = none := by
+  have hr := (hs i _ he).2 c rfl rfl
+  simp [anonStep, he, hr]
+
+theorem opening_spends_lane (hpos : Posted s.inner.seats)
+    (he : s.inner.seats[i]? = some ⟨n, some c⟩)
+    (h : anonStep PS P s (.openAnonClaim i π) = some t) : Spent c.lane t.inner.seats := by
+  obtain ⟨m, d, hd, -, -, -, ht⟩ := accepted_open h
+  rw [he] at hd
+  cases hd
+  obtain ⟨k, hk, hl⟩ := hpos i _ he c rfl
+  have hi := (List.getElem?_eq_some_iff.mp he).1
+  rw [ht]
+  change Spent c.lane (s.inner.seats.set i _)
+  intro j x hx
+  have hj := (List.getElem?_eq_some_iff.mp hx).1
+  rw [List.length_set] at hj ⊢
+  by_cases hij : i = j
+  · subst j
+    rw [List.getElem?_set_self hi] at hx
+    cases hx
+    refine ⟨fun t hlt heq => ?_, ?_⟩
+    · have htk := (laneOf_inj hi hi (heq.trans hl)).2
+      change n = k + 1 at hk
+      change n ≤ t at hlt
+      omega
+    · intro d he'
+      cases he'
+      simp
+  · rw [List.getElem?_set_ne hij] at hx
+    refine ⟨fun t _ ht => hij (laneOf_inj hi hj (hl.symm.trans ht.symm)).1, ?_⟩
+    intro d hd hdl
+    obtain ⟨j', -, hj'⟩ := hpos j x hx d hd
+    exact absurd (laneOf_inj hi hj (hl.symm.trans (hdl.symm.trans hj'))).1 hij
+
+/-- Extract the quorum from an actual opening. Every subsequent run, including
+veto, repost and key rotation, refuses reuse of its lane at any seat. -/
+theorem anon_recovery_quorum_sound_and_unreplayable (hp : Posted s.inner.seats)
+    (h : anonStep PS P s (.openAnonClaim i π) = some t)
+    {p : Policy} {addr : Words} (enrolled : Enrolled P p addr) :
+    let w := PS.extract (P.statement (pendingLane s i)) π
+    ∃ n c, s.inner.seats[i]? = some ⟨n, some c⟩ ∧ Valid (P.statement c.lane) w ∧
+      ((Opens p w ∧ ∀ j ∈ selected w.mask,
+        IsRelease p.scope (guardianOf (p.commitment j)) c.lane (w.responses j).release) ∨
+       CollisionAt w p addr) ∧
+      ∀ u, AnonRuns PS P (fun _ => True) t u → Spent c.lane u.inner.seats ∧
+        ∀ j m d π', u.inner.seats[j]? = some ⟨m, some d⟩ → d.lane = c.lane →
+          anonStep PS P u (.openAnonClaim j π') = none := by
+  obtain ⟨n, c, hseat, hv, hq⟩ := accepted_open_enrolled h enrolled
+  refine ⟨n, c, hseat, hv, hq, fun u hr => ?_⟩
+  have spent := spent_persists (opening_spends_lane hp hseat h) hr
+  exact ⟨spent, fun j m d π' hd hd' => spent_refused hd (hd'.symm ▸ spent)⟩
+
+/-- Dropping the ready guard would let the identical proof pass again.
+The actual successor refuses every proof at that seat, even if other seats
+in the initial state had malformed counters. -/
+#tooth tooth_reopen_needs_ready_guard :
+    anonStep PS P s (.openAnonClaim i π) = some t →
+    (∀ π', anonStep PS P t (.openAnonClaim i π') = none) ∧
+    ∃ n c, t.inner.seats[i]? = some ⟨n, some c⟩ ∧
+      c.lane < 2^64 ∧ PS.verify (P.statement c.lane) π = true := by
+  intro h
+  obtain ⟨n, c, he, -, hl, hv, ht⟩ := accepted_open h
+  have he' : t.inner.seats[i]? = some ⟨n, some { c with ready := some (s.inner.clock + P.timelock) }⟩ := by
+    rw [ht]
+    exact List.getElem?_set_self (List.getElem?_eq_some_iff.mp he).1
+  exact ⟨fun π' => by simp [anonStep, he'], n, _, he', hl, hv⟩
+
+end Replay
+
+#assert_std_axioms seatsHold_set seatsHold_runs posted_from_genesis spent_persists
+  spent_refused opening_spends_lane anon_recovery_quorum_sound_and_unreplayable
+  tooth_reopen_needs_ready_guard
+
+/-- With cold devices and witnesses, the anonymous wallet can exit without
+advancing the clock, including during a freeze. The same signers can also
+rotate directly. These paths do not need any anonymous opening. -/
+theorem anon_cold_exit_and_rotate_now {C : Ctx} {Pf : Type}
+    (PS : ProofSystem C Pf) (P : AnonCharter) (s : AnonSt)
+    (hs : Small C P.publicView s.inner) {l : List Nat} (hl : WalletAuthority.ColdDevices C s.inner l)
+    {bw bc : List Nat} {u : Nat} (hw : Standing C P.publicView bw bc u) :
+    (∃ ap wap t, anonStep PS P s (.cold .exit ap wap) = some t ∧ t.inner.clock = s.inner.clock ∧
+      ∀ a, t.inner.bal a = 0 ∧ t.inner.haven a = s.inner.haven a + s.inner.bal a) ∧
+    (∀ ks : Keys, ks.ok = true →
+      ∃ ap wap t, anonStep PS P s (.rotate ks ap wap) = some t ∧ t.inner.clock = s.inner.clock ∧
+        t.inner.keys = ks ∧ t.inner.frozenUntil ≤ t.inner.clock) := by
+  obtain ⟨ap, wap, t, he, ht, ha⟩ := WalletAuthority.cold_exit_now hs hl hw
+  refine ⟨⟨ap, wap, ⟨t⟩, by simp only [anonStep, he, Option.map_some], ht, ha⟩, ?_⟩
+  intro ks hk
+  obtain ⟨ap', wap', t', he', ht', hk', hf'⟩ := WalletAuthority.cold_rotate_now hs hl hw hk
+  exact ⟨ap', wap', ⟨t'⟩, by simp only [anonStep, he', Option.map_some], ht', hk', hf'⟩
+
+#assert_std_axioms anon_cold_exit_and_rotate_now
+
 structure AnonGuardians {C : Ctx} {Pf : Type}
     (PS : ProofSystem C Pf) (P : AnonCharter) (s : AnonSt) (i : Nat) : Prop where
   poster : ∃ pk, P.posters[i]? = some pk ∧ WalletAuthority.Signs C pk
@@ -556,6 +1234,10 @@ structure AnonGuardians {C : Ctx} {Pf : Type}
     let lane := laneOf s.inner.seats.length i x.count
     lane < 2^64 ∧ ∃ π, PS.verify (P.statement lane) π = true
 
+/-- Unconditional accounting, veto and timelock bounds on raw runs. A
+previously opened lane stays consumed across all interleavings. Lost-device
+recovery uses a poster, valid next-lane proof, clock quorum and witnesses.
+For the separate immediate cold path see `anon_cold_exit_and_rotate_now`. -/
 theorem anon_recovery_preserves_veto_bound_and_vault_safety
     {C : Ctx} {Pf : Type}
     (PS : ProofSystem C Pf) (P : AnonCharter)
@@ -580,6 +1262,14 @@ theorem anon_recovery_preserves_veto_bound_and_vault_safety
     (∀ i n c rdy π,
       t.inner.seats[i]? = some ⟨n, some c⟩ → c.ready = some rdy →
       anonStep PS P t (.openAnonClaim i π) = none) ∧
+    (∀ i n c π, t.inner.seats[i]? = some ⟨n, some c⟩ →
+      Spent c.lane t.inner.seats → anonStep PS P t (.openAnonClaim i π) = none) ∧
+    (∀ (x y : AnonSt) i n c π, Posted x.inner.seats →
+      x.inner.seats[i]? = some ⟨n, some c⟩ →
+      anonStep PS P x (.openAnonClaim i π) = some y →
+      AnonRuns PS P (fun _ => True) y t →
+      Spent c.lane t.inner.seats ∧ ∀ j m d π', t.inner.seats[j]? = some ⟨m, some d⟩ →
+        d.lane = c.lane → anonStep PS P t (.openAnonClaim j π') = none) ∧
     -- (2c) `open_claim_matures` through arbitrary non-veto interleavings once `tClock` advances `clock ≥ rdy`
     (∀ {u : AnonSt} (i : Nat) (c : WalletAuthority.Claim) (rdy : Nat),
       claimAt t.inner.seats i = some c → c.ready = some rdy →
@@ -602,10 +1292,10 @@ theorem anon_recovery_preserves_veto_bound_and_vault_safety
           u.inner.bal = t.inner.bal) := by
   intro P_ghost
   have hSim : Runs C P_ghost s.inner t.inner :=
-    anonRuns_simulates_walletAuthority (fun _ _ _ _ => trivial) (fun _ _ => trivial) hRun
+    anonRuns_relaxes_openings (fun _ _ _ _ => trivial) (fun _ _ => trivial) hRun
   have hSafe := wallet_vault_safe hInv hSim
   have hInvT := runs_inv hSim hInv
-  refine ⟨⟨hSafe.1, hSafe.2.1, hSafe.2.2.1, ?_⟩, hInvT.vetoed, ?_, ?_, ?_, ?_⟩
+  refine ⟨⟨hSafe.1, hSafe.2.1, hSafe.2.2.1, ?_⟩, hInvT.vetoed, ?_, ?_, ?_, ?_, ?_, ?_⟩
   · intro hot effs ap d hd
     simp only [anonStep]
     rw [hSafe.2.2.2 hot effs ap d hd]
@@ -617,9 +1307,14 @@ theorem anon_recovery_preserves_veto_bound_and_vault_safety
     simp [anonStep, step, hClaim, Nat.not_le.mpr hLt]
   · intro i n c rdy π hSeat hRdy
     simp [anonStep, hSeat, hRdy]
+  · intro i n c π he hs
+    exact spent_refused he hs
+  · intro x y i n c π hpos hx ho hr
+    have spent := spent_persists (opening_spends_lane hpos hx ho) hr
+    exact ⟨spent, fun j m d π' hd hd' => spent_refused hd (hd'.symm ▸ spent)⟩
   · intro u i c rdy hClaim hRdy hRunSpares
     have hSimSpares : RunsIn C P_ghost (Spares i) t.inner u.inner :=
-      anonRuns_simulates_walletAuthority
+      anonRuns_relaxes_openings
         (fun ac bc hSp hMap => by
           cases ac <;> simp [toBaseCall] at hMap <;> subst bc <;>
             simp [Spares, AnonSpares] at hSp ⊢ <;> assumption)
@@ -684,7 +1379,7 @@ theorem anon_recovery_preserves_veto_bound_and_vault_safety
             (.call (.finish i wap) trivial e4 (.refl s4)))),
       rfl, rfl, Nat.zero_le _, rfl⟩
 
-#assert_std_axioms accepted_open anonRuns_simulates_walletAuthority
+#assert_std_axioms accepted_open anonRuns_relaxes_openings
   anon_recovery_preserves_veto_bound_and_vault_safety
 
 end PanZk.Bushel.AnonymousGuardianRecovery
