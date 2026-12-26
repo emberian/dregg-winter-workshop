@@ -469,7 +469,7 @@ mod tests {
         state: [u8; 50],
         home: Dg,
         vk: [Dg; 2],
-        /// The openings of: the cover, its two debts, the account, its cell, the pool, its two cells.
+        /// The openings of: the cover, its two debts, the account, its cell, the pool, its two cells, and an account that somebody made with a balance in it.
         open: Vec<Vec<u8>>,
         /// The way of each key in the registry.
         registry: Vec<Vec<u8>>,
@@ -481,6 +481,7 @@ mod tests {
     const HERS: usize = 4;
     const THE_POOL: usize = 5;
     const POOLS: usize = 6;
+    const MADE: usize = 8;
 
     fn settled(debt: i64, hers: i64, release: u64) -> Settled {
         let key = short(&hash(b"solana-squared.vk.bearer-cover/v1", &[]));
@@ -496,6 +497,8 @@ mod tests {
             [POOL, [9; 4], [5, 0, 0, 0], ZERO, ZERO, ZERO],
             cell(&vk[0], &POOL, 6),
             cell(&vk[1], &POOL, 6),
+            // Anybody may make an account under a cell's key, with any commitment to begin with. Its address is of that commitment, and a cell's is of the word 0.
+            [home_of(&vk[0], None, &[4, ALICE[1], ALICE[2], ALICE[3]], ALICE[0]), vk[0], [5, 0, 0, 0], ZERO, [4, ALICE[1], ALICE[2], ALICE[3]], ZERO],
         ];
         let at = |k: &Dg| k[0] as u32 as u64;
         let (accounts, paths) = tree(&records.map(|r| (at(&r[0]), chain_from(ZERO, &r))));
@@ -537,6 +540,8 @@ mod tests {
             assert_eq!(s.holder(&s.quote(if other == POOLS { 6 } else { 4 }), [HER, other], Authority::Signer(&PK)), Err(Refused::Account));
         }
         assert_eq!(settled(-10, 0, 1).holder(&s.quote(4), hers, Authority::Signer(&PK)), Err(Refused::Account));
+        // Nor is an account that she made with four units in it from the first.
+        assert_eq!(s.holder(&s.quote(4), [HER, MADE], Authority::Signer(&PK)), Err(Refused::Account));
         // A quote of another right, or of another issuer's right of the same kind.
         assert_eq!(s.holder(&Quote { vk: s.vk[1], ..s.quote(4) }, hers, Authority::Signer(&PK)), Err(Refused::Account));
         assert_eq!(s.holder(&Quote { home: POOL, vk: cell_vk(&POOL, 0), ..s.quote(4) }, hers, Authority::Signer(&PK)), Err(Refused::Account));
@@ -591,6 +596,9 @@ mod tests {
         assert_eq!(s.cover(0, 1, [VENUE_AT, HERS], way, POSTED), Err(Refused::Account));
         assert_eq!(s.cover(0, 1, [HER, DEBT], way, POSTED), Err(Refused::Account));
         assert_eq!(s.cover(0, 1, [HER, HERS], way, POSTED), Err(Refused::Account));
+        // Who has units of its own right owes nothing by them.
+        let has = settled(1, 1, 1);
+        assert_eq!(has.cover(0, 1, [VENUE_AT, DEBT], &has.registry[0], POSTED), Err(Refused::Account));
         // Not in the registry by this path.
         let mut bent = way.to_vec();
         bent[40] ^= 1;
