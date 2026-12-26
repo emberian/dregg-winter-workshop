@@ -201,7 +201,7 @@ fn under<'a>(at: &str, path: &'a str) -> Option<&'a str> {
 fn looks(path: &str) -> bool {
     let tail = |head: &str| path.strip_prefix(head);
     let named = |s: &str| matches!(s.len(), 1..=16) && s.bytes().all(|c| c.is_ascii_hexdigit());
-    matches!(path, "/layers" | "/network" | "/manifest" | "/light/notes" | "/state" | "/pool/buckets" | "/markets" | "/agents" | "/status" | "/next" | "/slot-keys" | "/health" | "/faucet" | "/names" | "/names/whole" | "/names/tables" | "/studio" | "/studio/whole" | "/credentials" | "/credentials/tree" | "/credentials/sets")
+    matches!(path, "/layers" | "/network" | "/manifest" | "/light/notes" | "/state" | "/pool/buckets" | "/v1/oblivious/l1-snapshot" | "/markets" | "/agents" | "/status" | "/next" | "/slot-keys" | "/health" | "/faucet" | "/names" | "/names/whole" | "/names/tables" | "/studio" | "/studio/whole" | "/credentials" | "/credentials/tree" | "/credentials/sets")
         || crate::faucet::asked_for(path).is_some()
         || crate::explorer::asked(path)
         || tail("/studio/proof/").is_some_and(crate::studio_desk::is_process)

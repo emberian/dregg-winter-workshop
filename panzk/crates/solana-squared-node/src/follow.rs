@@ -115,6 +115,12 @@ impl Batch {
     }
 }
 
+/// What a wallet checks a batch's header by, in the form of its light client: of what `GET /light/batch/<n>` answered.
+pub(crate) fn package_of(v: &Value) -> Result<Vec<u8>, String> {
+    let (b, walk) = Batch::of_json(v)?;
+    Headed { walk: &walk, header: &b.header, cert: &b.cert, availability: &b.availability }.package()
+}
+
 /// The ledger before batch `next`.
 #[derive(Clone)]
 struct At {

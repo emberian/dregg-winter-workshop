@@ -8,6 +8,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand, ValueEnum};
+use dregg_onion::hornet::WorkerKeypair;
 use dsig_solana_wire::bridge_vault::{Handoff, MAX_MEMBERS, members_root, two_thirds_rule};
 use dsig_solana_wire::keccak::HostKeccak256;
 use ed25519_dalek::{Signer as _, SigningKey};
@@ -21,12 +22,13 @@ use panzk_zkvm::solana_squared::{Account, NATIVE, VkAccount, solana_key};
 use serde::{Deserialize, Serialize};
 use solana_address::Address as Pubkey;
 
+use crate::onion::{Door, Place, Relay, RelayPath, public_hex, vouch};
 use crate::slots::Seating;
 use crate::markets::MarketsConfig;
 use crate::config::{
     ledger_code,
     load_secret_32,
-    ClusterManifest, ClusterNodeSpec, GenesisPoolConfig, L1ExecutionKind, MemberManifestEntry, NetworkManifest, ProgramEntry, RoleConfig, RoleKind, write_secret_0600,
+    ClusterManifest, ClusterNodeSpec, GenesisPoolConfig, L1ExecutionKind, MemberManifestEntry, NetworkManifest, ProgramEntry, RelayHost, RelayHosts, RoleConfig, RoleKind, write_secret_0600,
 };
 use crate::core::{ProducerEntry, ProducersConfig, vrf_pubkey_hex, vrf_secret};
 use crate::deploy::role_config;
@@ -201,9 +203,12 @@ pub enum Commands {
     /// Serve a node's HTTP on this machine and ask the node through two relays (`onion-relay`): the node does not learn who asks, nor the
     /// relays what.
     OnionGateway {
-        /// The relays and the node with their keys: [`crate::onion::OnionRoute`] in TOML.
-        #[arg(long)]
-        route: PathBuf,
+        /// The network's manifest, which names its relays and who vouches for each: a file, or the network's address. Whoever asks that address shows it theirs this once.
+        #[arg(long, required_unless_present = "route")]
+        network: Option<PathBuf>,
+        /// Other relays than the network's: [`crate::onion::OnionRoute`] in TOML.
+        #[arg(long, conflicts_with = "network")]
+        route: Option<PathBuf>,
         #[arg(long, default_value = "127.0.0.1:18990")]
         bind_addr: String,
     },
@@ -630,8 +635,13 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
                 std::thread::park();
             }
         }
-        Commands::OnionGateway { route, bind_addr } => {
-            let client = crate::onion::OnionClient::new(crate::onion::OnionRoute::load(&route)?)?;
+        Commands::OnionGateway { network, route, bind_addr } => {
+            let route = match (route, network) {
+                (Some(r), _) => crate::onion::OnionRoute::load(&r)?,
+                (None, Some(n)) => crate::onion::OnionRoute::of(&NetworkManifest::load(&n)?)?,
+                (None, None) => return Err("--network or --route".into()),
+            };
+            let client = crate::onion::OnionClient::new(route)?;
             runtime()?.block_on(async {
                 let listener = tokio::net::TcpListener::bind(&bind_addr).await.map_err(|e| format!("{bind_addr}: {e}"))?;
                 eprintln!("serving http://{bind_addr} through the relays");
@@ -892,8 +902,8 @@ pub struct Ports(u16);
 
 impl Ports {
     fn new(base: u16, committee: u32, provers: u32) -> Result<Self, String> {
-        // The members' ports begin after ten, the provers' after the most members there may be, and one follows them.
-        let last = u32::from(base) + 11 + MAX_MEMBERS as u32 + provers;
+        // The members' ports begin after ten, the provers' after the most members there may be, and the faucet's and the relays' follow them.
+        let last = u32::from(base) + 10 + MAX_MEMBERS as u32 + provers + 3;
         if base == 0 || committee > MAX_MEMBERS as u32 || last > u32::from(u16::MAX) {
             return Err(format!("no ports for {committee} members and {provers} provers from {base} on"));
         }
@@ -917,6 +927,11 @@ impl Ports {
     /// The faucet that pays claims with a credential, beside so many provers.
     pub fn faucet(&self, provers: u32) -> u16 {
         self.of(RoleKind::Prover, provers)
+    }
+
+    /// The two relays, and where the light client takes what they bring.
+    pub fn relays(&self, provers: u32) -> [u16; 3] {
+        [1, 2, 3].map(|i| self.faucet(provers) + i)
     }
 
     pub fn of(&self, role: RoleKind, index: u32) -> u16 {
@@ -1174,6 +1189,7 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
         public_url: o.public_url.clone(),
         layers_url: o.layers.then(|| url(ports.layers())),
         explorer_url: o.explorer.then(|| url(ports.explorer())),
+        relays: None,
         watchtower_urls: vec![url(ports.of(RoleKind::Watchtower, 0))],
         members: (0..n)
             .map(|i| MemberManifestEntry {
@@ -1224,6 +1240,24 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
         manifest.execution = L1ExecutionKind::L1ZkProof { room: named, root, tree };
     }
 
+    // The seat after the first is behind one relay and the next behind the other: the first is the operator's own where producers are many. Two seats beside the operator there have to be.
+    let relay_ports = ports.relays(o.provers).map(|p| format!("127.0.0.1:{p}"));
+    if n >= 3 {
+        let [first, second, door] = &relay_ports;
+        let key = |name: &str| Ok::<_, String>(WorkerKeypair::from_seed(&secret(name)?).public.clone());
+        let relay = |seat: u32, place: Place, name: &str, addr: &String| {
+            let key = key(name)?;
+            Ok::<_, String>(Relay { seat, addr: addr.clone(), key_hex: public_hex(&key), signature_hex: vouch(&members[seat as usize].0, &vault, place, &key) })
+        };
+        let (operator, at_door) = (SigningKey::from_bytes(&load_secret_32(keys_dir.join("operator.key"))?), key(DOOR_KEY)?);
+        manifest.relays = Some(RelayPath {
+            first: relay(1, Place::First, FIRST_RELAY, first)?,
+            second: relay(2, Place::Second, SECOND_RELAY, second)?,
+            door: Door { addr: door.clone(), key_hex: public_hex(&at_door), signature_hex: vouch(&operator, &vault, Place::Door, &at_door) },
+        });
+        crate::onion::OnionRoute::of(&manifest)?;
+    }
+
     let me = std::env::var("USER").unwrap_or_else(|_| "solana-squared".into());
     let mut specs = Vec::new();
     let mut configs = BTreeMap::new();
@@ -1241,6 +1275,9 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
             });
         }
         config.auth_token = Some(token.clone());
+        if role == RoleKind::LightClient && manifest.relays.is_some() {
+            (config.onion_bind_addr, config.onion_key_file) = (Some(relay_ports[2].clone()), Some(keys_dir.join(DOOR_KEY)));
+        }
         config.save(&path)?;
         specs.push(ClusterNodeSpec {
             unit_name: name.clone(),
@@ -1264,6 +1301,17 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
         binary_path: "target/release/solana-squared".into(),
         network_manifest: network.clone(),
         fault_bound: f,
+        relays: manifest.relays.as_ref().map(|p| {
+            let on = |unit_name: &str, addr: &String| RelayHost {
+                unit_name: unit_name.into(),
+                ssh_host: "127.0.0.1".into(),
+                ssh_user: me.clone(),
+                remote_dir: format!("/home/{me}/solana-squared/{unit_name}"),
+                bind_addr: addr.clone(),
+                addr: addr.clone(),
+            };
+            RelayHosts { first: on("relay-first", &p.first.addr), second: on("relay-second", &p.second.addr), door_bind_addr: p.door.addr.clone(), door_addr: p.door.addr.clone() }
+        }),
         nodes: specs,
     }
     .save(&cluster)?;
@@ -1394,6 +1442,12 @@ const L1_SERVER: &str = "l1-server";
 const LAYERS: &str = "layers";
 const EXPLORER: &str = "explorer";
 const FAUCET: &str = "credential-faucet";
+/// The files of the relays' keys and of the light client's key for what they bring.
+pub(crate) const FIRST_RELAY: &str = "relay-first.key";
+pub(crate) const SECOND_RELAY: &str = "relay-second.key";
+const DOOR_KEY: &str = "onion.key";
+/// How the address of a process begins that speaks no HTTP.
+const TCP: &str = "tcp://";
 /// Lamports that the faucet of a localnet has, and what it pays a claim and in a day.
 const FAUCET_HAS: u64 = 1_000_000_000_000;
 const CLAIM_PAYS: u64 = 1_000_000_000;
@@ -1528,7 +1582,7 @@ fn ending(args: &str) -> bool {
 
 /// Whether the process with this command line is one that a localnet in `dir` started. A number in an old file may be anybody's by now.
 fn ours(args: &str, dir: &Path) -> bool {
-    [" l1-server ", " node ", " layers ", " explorer ", " faucet "].iter().any(|w| args.contains(w)) && args.contains(&format!("{}/", dir.display()))
+    [" l1-server ", " node ", " layers ", " explorer ", " faucet ", " onion-relay "].iter().any(|w| args.contains(w)) && args.contains(&format!("{}/", dir.display()))
 }
 
 fn canonical(dir: &Path) -> Result<PathBuf, String> {
@@ -1546,7 +1600,10 @@ fn agent() -> ureq::Agent {
 }
 
 fn healthy(agent: &ureq::Agent, url: &str) -> bool {
-    agent.get(&format!("{url}/health")).call().is_ok()
+    match url.strip_prefix(TCP) {
+        Some(at) => at.parse().is_ok_and(|at| std::net::TcpStream::connect_timeout(&at, Duration::from_secs(2)).is_ok()),
+        None => agent.get(&format!("{url}/health")).call().is_ok(),
+    }
 }
 
 /// Whether what answers at `url` can do its work, and if not why. What is no node only says that it runs.
@@ -1759,6 +1816,16 @@ pub fn localnet_up(o: &LocalnetOptions) -> Result<LocalnetHandle, String> {
         faucet = faucet.or(config.credentials.and_then(|c| c.faucet));
         processes.push(process(name, format!("http://{}", config.bind_addr), vec!["node".into(), "--config".into(), word(&path)]));
     }
+    // All on this machine, so they hide nothing here: they show the way that a deployment has over three.
+    if let Some(p) = manifest.relays.as_ref().filter(|_| dir.join("keys").join(FIRST_RELAY).exists()) {
+        let relay = |name: &str, key: &str, at: &str, next: &str, from: &[&str]| {
+            let key = word(&dir.join("keys").join(key));
+            let args = ["onion-relay", "--key-file", &key, "--bind-addr", at, "--next", next].into_iter().chain(from.iter().copied());
+            process(name.into(), format!("{TCP}{at}"), args.map(String::from).collect())
+        };
+        processes.push(relay("relay-second", SECOND_RELAY, &p.second.addr, &p.door.addr, &["--ingress-key", &p.first.key_hex]));
+        processes.push(relay("relay-first", FIRST_RELAY, &p.first.addr, &p.second.addr, &[]));
+    }
     if let Some(url) = &manifest.layers_url {
         let key = dir.join("keys").join("layers.key");
         if !key.exists() {
@@ -1792,7 +1859,7 @@ pub fn localnet_up(o: &LocalnetOptions) -> Result<LocalnetHandle, String> {
     let run_already: Vec<String> = processes.iter().filter(|p| runs(p)).map(|p| p.name.clone()).collect();
     // A port that is taken would answer for the process that wanted it.
     for p in processes.iter().filter(|p| !run_already.contains(&p.name)) {
-        let addr = p.url.trim_start_matches("http://");
+        let addr = p.url.trim_start_matches("http://").trim_start_matches(TCP);
         std::net::TcpListener::bind(addr).map_err(|e| format!("{} cannot listen at {addr}: {e}", p.name))?;
     }
     for sub in ["pids", "logs"] {

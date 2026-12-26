@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use panzk_zkvm::solana_squared::step::{fold, l1::Programs};
 use serde_json::json;
 
-use crate::config::{ClusterManifest, ClusterNodeSpec, L1ExecutionKind, NetworkManifest, RoleConfig, RoleKind, for_the_owner};
+use crate::config::{ClusterManifest, ClusterNodeSpec, L1ExecutionKind, NetworkManifest, RelayHost, RelayHosts, RoleConfig, RoleKind, for_the_owner};
 
 /// What a new network pays a prover outside it for the proof by which a batch settles alone: a hundredth and a half of what the settlement costs.
 const PROVER_LAMPORTS: u64 = 10_000;
@@ -236,6 +236,30 @@ fn validate(m: &ClusterManifest, network: &NetworkManifest) -> Result<(), String
     if producers.is_empty() { Err("no host runs the sequencer".into()) } else { Ok(()) }
 }
 
+/// The machines of the two relays, of which none is the other's or has a node: whoever has both ends sees who asks and what node is asked.
+fn validate_relays(m: &ClusterManifest, r: &RelayHosts) -> Result<(), String> {
+    for (h, other) in [(&r.first, &r.second), (&r.second, &r.first)] {
+        let of = |what: &str| format!("relay {}: {what}", h.unit_name);
+        plain("a relay's unit_name", &h.unit_name, "._-")?;
+        plain(&of("ssh_host"), &h.ssh_host, "._-:")?;
+        plain(&of("ssh_user"), &h.ssh_user, "._-")?;
+        plain(&of("remote_dir"), &h.remote_dir, "/._-")?;
+        plain(&of("addr"), &h.addr, "._-:[]")?;
+        let _: SocketAddr = h.bind_addr.parse().map_err(|_| of("bind_addr is not `<ip>:<port>`"))?;
+        if !h.remote_dir.starts_with('/') || h.remote_dir.trim_end_matches('/').is_empty() || h.remote_dir.split('/').any(|p| p == "..") {
+            return Err(of("remote_dir must be an absolute directory"));
+        }
+        if m.nodes.iter().any(|n| n.unit_name == h.unit_name) || other.unit_name == h.unit_name {
+            return Err(of("the name is used twice"));
+        }
+        if other.ssh_host == h.ssh_host || m.nodes.iter().any(|n| matches!(n.role, RoleKind::LightClient | RoleKind::Sequencer) && n.ssh_host == h.ssh_host) {
+            return Err(of(&format!("{} has the other relay too, or the node: whoever runs it sees who asks what. Give each relay a machine of another operator, or take `relays` out of the cluster's file", h.ssh_host)));
+        }
+    }
+    let _: SocketAddr = r.door_bind_addr.parse().map_err(|_| "relays: door_bind_addr is not `<ip>:<port>`")?;
+    plain("relays: door_addr", &r.door_addr, "._-:[]")
+}
+
 fn url_ok(url: &str) -> bool {
     let rest = url.strip_prefix("http://").or_else(|| url.strip_prefix("https://"));
     rest.is_some_and(|r| !r.is_empty() && r.chars().all(|c| c.is_ascii_alphanumeric() || "._-:/[]".contains(c)))
@@ -278,6 +302,37 @@ WantedBy=default.target
         role = n.role.as_str(),
         cluster = m.cluster_name,
         name = n.unit_name,
+    )
+}
+
+/// A relay has its key, passes streams on to `next` alone, and writes nothing.
+fn relay_unit(m: &ClusterManifest, h: &RelayHost, key: &str, binary: &str, next: &str, from: Option<&str>) -> String {
+    let (dir, from) = (h.remote_dir.trim_end_matches('/'), from.map(|k| format!(" --ingress-key {k}")).unwrap_or_default());
+    format!(
+        "[Unit]
+Description=SolanaSquared relay ({cluster}/{name})
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+ExecStart={dir}/bin/{binary} onion-relay --key-file {dir}/{READ}/{key} --bind-addr {bind} --next {next}{from}
+WorkingDirectory={dir}
+Restart=always
+RestartSec=2
+LimitNOFILE=65536
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+
+[Install]
+WantedBy=default.target
+",
+        cluster = m.cluster_name,
+        name = h.unit_name,
+        bind = h.bind_addr,
     )
 }
 
@@ -416,6 +471,23 @@ deploy() {
   fi
 }
 
+# deploy_relay <unit> <target> <remote dir> <its key>
+deploy_relay() {
+  local name="$1" target="$2" dir="$3" key="$4" unit="solana-squared-$1.service"
+  wanted "$name" || return 0
+  echo "== $name on $target"
+  ssh "${SSH_OPTS[@]}" "$target" "umask 077 && mkdir -p '$dir/bin' '$dir/@READ@' ~/.config/systemd/user"
+  rsync -e "$RSH" --checksum "$BINARY" "$target:$dir/bin/@BINARY_NAME@"
+  send_key "$target" "$dir" "$key"
+  has "$target" "$dir" "$name" "$key" || return 1
+  rsync -e "$RSH" --checksum "$here/units/$unit" "$target:.config/systemd/user/"
+  ssh "${SSH_OPTS[@]}" "$target" "chmod 755 '$dir/bin/@BINARY_NAME@' && chmod 600 '$dir/$key'"
+  ssh "${SSH_OPTS[@]}" "$target" "loginctl enable-linger && systemctl --user daemon-reload && systemctl --user enable '$unit' && systemctl --user restart '$unit'"
+  ssh "${SSH_OPTS[@]}" "$target" "sleep 2; systemctl --user is-active --quiet '$unit' || { journalctl --user -u '$unit' -n 40 --no-pager; exit 1; }" \
+    || { echo "$name does not run" >&2; return 1; }
+  echo "   $name runs"
+}
+
 "#;
 
 fn write(path: PathBuf, text: &str, written: &mut Vec<PathBuf>) -> Result<(), String> {
@@ -466,7 +538,28 @@ pub fn emit_systemd_deployment(manifest: &ClusterManifest, out_dir: &Path) -> Re
         }
     }
 
+    // Their keys are vouched for by seats, and where they are is this file's to say.
+    match (&mut network.relays, &manifest.relays) {
+        (Some(p), Some(hosts)) => {
+            if !takes_subcommand {
+                return Err("the relays are run by the whole `solana-squared`: name it as binary_path".into());
+            }
+            validate_relays(manifest, hosts)?;
+            (p.first.addr, p.second.addr, p.door.addr) = (hosts.first.addr.clone(), hosts.second.addr.clone(), hosts.door_addr.clone());
+            crate::onion::OnionRoute::of(&network)?;
+        }
+        (None, Some(_)) => return Err("the cluster has relays that no seat of the network vouches for".into()),
+        _ => network.relays = None,
+    }
+
     let mut nodes = manifest.nodes.iter().map(|n| Remote::of(n, settings(n)?, &network)).collect::<Result<Vec<_>, _>>()?;
+    for r in nodes.iter_mut().filter(|r| r.config.role == RoleKind::LightClient) {
+        match &manifest.relays {
+            Some(h) if r.config.onion_key_file.is_some() => r.config.onion_bind_addr = Some(h.door_bind_addr.clone()),
+            Some(_) => return Err("the light client has no onion_key_file, and nobody could open what the relays bring".into()),
+            None => {}
+        }
+    }
     one_token(manifest, &mut nodes)?;
 
     let mut written = Vec::new();
@@ -506,6 +599,13 @@ pub fn emit_systemd_deployment(manifest: &ClusterManifest, out_dir: &Path) -> Re
             "unit": unit_file, "name": n.unit_name, "role": n.role.as_str(), "member_index": n.member_index, "prover_id": n.prover_id, "gpu": n.gpu,
             "ssh": format!("{}@{}", n.ssh_user, n.ssh_host), "remote_dir": n.remote_dir, "bind_addr": n.bind_addr, "public_url": n.public_url, "ready": format!("{local}/ready"), "metrics": format!("{local}/metrics"),
         }));
+    }
+    if let (Some(h), Some(p)) = (&manifest.relays, &network.relays) {
+        for (host, key, next, from) in [(&h.second, crate::cli::SECOND_RELAY, &h.door_addr, Some(p.first.key_hex.as_str())), (&h.first, crate::cli::FIRST_RELAY, &h.second.addr, None)] {
+            write(out_dir.join(format!("units/solana-squared-{}.service", host.unit_name)), &relay_unit(manifest, host, key, binary, next, from), &mut written)?;
+            let args = [host.unit_name.clone(), format!("{}@{}", host.ssh_user, host.ssh_host), host.remote_dir.trim_end_matches('/').into(), format!("{READ}/{key}")];
+            writeln!(rollout, "deploy_relay {}", args.map(|a| quoted(&a)).join(" ")).expect("a string takes text");
+        }
     }
     let summary = json!({
         "cluster": manifest.cluster_name,
@@ -550,6 +650,11 @@ mod tests {
             n.bind_addr = "0.0.0.0:7000".into();
         }
         m.nodes.iter_mut().find(|n| n.prover_id == Some(1)).unwrap().gpu = true;
+        let r = m.relays.as_mut().unwrap();
+        for (h, name) in [(&mut r.first, "one"), (&mut r.second, "two")] {
+            (h.ssh_host, h.addr, h.bind_addr) = (format!("{name}.example"), format!("{name}.example:7101"), "0.0.0.0:7101".into());
+        }
+        (r.door_bind_addr, r.door_addr) = ("0.0.0.0:7103".into(), "node.example:7103".into());
         m
     }
 
@@ -558,7 +663,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (m, out) = (cluster(dir.path()), dir.path().join("out"));
         let written = emit_systemd_deployment(&m, &out).unwrap();
-        assert_eq!(written.len(), 2 * m.nodes.len() + 3 + crate::book::STATEMENTS.len());
+        assert_eq!(written.len(), 2 * m.nodes.len() + 2 + 3 + crate::book::STATEMENTS.len());
+        // Strangers learn of the two relays, and each knows where to send what it gets and no more.
+        let route = crate::onion::OnionRoute::of(&NetworkManifest::load(out.join("network.toml")).unwrap().for_strangers()).unwrap();
+        assert_eq!((&*route.ingress_addr, &*route.egress_addr, &*route.node_addr), ("one.example:7101", "two.example:7101", "node.example:7103"));
+        let of = |name: &str| fs::read_to_string(out.join(format!("units/solana-squared-{name}.service"))).unwrap();
+        assert!(of("relay-first").contains("relay-first.key --bind-addr 0.0.0.0:7101 --next two.example:7101\n"));
+        assert!(of("relay-second").contains(&format!("--next node.example:7103 --ingress-key {}\n", route.ingress_key_hex)));
+        assert_eq!(RoleConfig::load(out.join("configs/light-client.toml")).unwrap().onion_bind_addr.unwrap(), "0.0.0.0:7103");
         // The statements a node checks certificates against read from what is sent.
         let sent = out.join("artifacts");
         panzk_zkvm::solana_squared::self_upgrade::interface(&sent).unwrap();
@@ -635,6 +747,9 @@ mod tests {
             for n in &mut m.nodes {
                 n.remote_dir = dir.path().join("hosts").join(&n.unit_name).to_str().unwrap().into();
             }
+            for r in m.relays.iter_mut().flat_map(|r| [&mut r.first, &mut r.second]) {
+                r.remote_dir = dir.path().join("hosts").join(&r.unit_name).to_str().unwrap().into();
+            }
             let h = Hosts { dir, m };
             emit_systemd_deployment(&h.m, &h.path("out")).unwrap();
             fs::create_dir_all(h.path("bin")).unwrap();
@@ -702,6 +817,10 @@ mod tests {
             c.can_write(&NetworkManifest::load(&c.network_manifest).unwrap()).unwrap();
         }
         assert_eq!(fs::read_to_string(h.at("sequencer").join("etc/node.env")).unwrap(), "SOLANA_SQUARED_L1_RPC_URL=\"https://rpc.example/x\"\n");
+        // A relay is sent its own key, and nothing of the network's nodes.
+        let (ok, calls) = h.rollout(true, "relay-second");
+        assert!(ok && calls.contains("systemctl --user restart solana-squared-relay-second.service") && !calls.contains("relay-first") && !calls.contains("network.toml"), "{calls}");
+        assert!(h.at("relay-second").join("etc/keys/relay-second.key").exists());
     }
 
     /// A member erases its seed when its first epoch ends. No later rollout puts it back, whoever still has a copy, and none asks for it.
@@ -788,6 +907,10 @@ mod tests {
         refused(&|m| m.nodes[0].remote_dir = "/srv/x; true".into(), "remote_dir");
         refused(&|m| m.nodes[0].ssh_host = "-oProxyCommand=x".into(), "ssh_host");
         refused(&|m| m.fault_bound = 0, "corrupt members");
+        // One machine has both relays, or a relay and the node.
+        refused(&|m| { let r = m.relays.as_mut().unwrap(); r.second.ssh_host = r.first.ssh_host.clone() }, "whoever runs it sees who asks what");
+        refused(&|m| { let i = at(m, RoleKind::LightClient); m.relays.as_mut().unwrap().first.ssh_host = m.nodes[i].ssh_host.clone() }, "whoever runs it sees who asks what");
+        refused(&|m| { let r = m.relays.as_mut().unwrap(); r.first.addr = "two.example:9".into() }, "on one machine");
         assert!(!out.exists(), "nothing is written of a cluster that is refused");
         // Four members of whom two may be corrupt: a quorum of all four leaves no threshold above the corrupt ones.
         let mut network = NetworkManifest::load(&good.network_manifest).unwrap();

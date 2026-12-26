@@ -53,6 +53,7 @@ use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 use crate::config::{NetworkManifest, RoleConfig, RoleKind};
 use crate::core::{BroadcastTarget, Checks, Making, NodeCore, NodeEffect, NodeIn, execute_prover_job};
 use crate::health::{Alarms, L1Watch, metrics, unready};
+use crate::l1_snapshot::L1Desk;
 use crate::l1::{L1Action, L1Adapter as _, SolanaRpcL1Client};
 use crate::names_desk::{Desk, No, private};
 use crate::studio_desk::{Proofs, is_process};
@@ -778,6 +779,7 @@ pub(crate) struct Server {
     private_from: Option<usize>,
     proofs: Arc<Proofs>,
     credentials: Option<Arc<crate::credentials::Desk>>,
+    solana: Arc<L1Desk>,
 }
 
 pub(crate) fn reply(status: StatusCode, body: Vec<u8>, any_origin: bool) -> Reply {
@@ -1362,6 +1364,7 @@ impl Server {
                     Ok((from, to)) => self.asked(RpcRequest::GetPoolBuckets { from, to }).await,
                     Err(e) => bad(e),
                 },
+                "/v1/oblivious/l1-snapshot" => self.l1_snapshot().await,
                 "/markets" => self.asked(RpcRequest::GetMarkets).await,
                 "/agents" => self.agents().await.map_or_else(|r| r, |v| answer(RpcResponse::Ok(v.into()))),
                 // As the members' tickets' keys, these are checked by whoever seals to them.
@@ -1426,12 +1429,45 @@ impl Server {
         }
     }
 
+    /// The vault on L1 with what its last batches pay, and the certified header of the last ([`crate::l1_snapshot`]).
+    async fn l1_snapshot(&self) -> Reply {
+        let desk = self.solana.clone();
+        let seen = match aside(move || desk.look()).await {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => return refuse(StatusCode::BAD_GATEWAY, &format!("L1: {e}")),
+            Err(r) => return r,
+        };
+        let mut v = seen.1.clone();
+        v["light_hex"] = match seen.0.checked_sub(1) {
+            // It has settled nothing.
+            None => "".into(),
+            Some(last) => match self.ask(RpcRequest::GetBatch { seq: last }).await.map(|r| match r {
+                RpcResponse::Ok(b) => crate::follow::package_of(&b),
+                RpcResponse::Err(e) => Err(e),
+            }) {
+                Ok(Ok(b)) => hex::encode(b).into(),
+                Ok(Err(e)) => return refuse(StatusCode::SERVICE_UNAVAILABLE, &e),
+                Err(r) => return r,
+            },
+        };
+        answer(RpcResponse::Ok(v))
+    }
+
     /// The answer to a request that came through relays ([`crate::onion`]).
     pub(crate) async fn answer_onion(&self, r: crate::onion::OnionRequest) -> Reply {
         let method = if r.post { Method::POST } else { Method::GET };
         let (path, q) = r.target.split_once('?').map_or((r.target.as_str(), None), |(p, q)| (p, Some(q)));
         if path == "/peer" {
             return refuse(StatusCode::NOT_FOUND, "peers have an address");
+        }
+        // Others ask Solana themselves, or the faucet by the front, which counts by address.
+        if r.post && path == "/solana" {
+            let (desk, body) = (self.solana.clone(), r.body);
+            return match aside(move || desk.call(&body)).await {
+                Ok(Ok(v)) => reply(StatusCode::OK, v.to_string().into_bytes(), true),
+                Ok(Err(e)) => refuse(StatusCode::BAD_REQUEST, &e),
+                Err(r) => r,
+            };
         }
         self.route(&method, path, q, r.body).await
     }
@@ -1877,7 +1913,7 @@ pub async fn spawn_daemon_with_shutdown(cfg: RoleConfig, manifest: NetworkManife
     let proofs = Arc::new(Proofs::new(cfg.wal_dir.join("pieces")));
     let issuer = credentials.clone();
     let shown = serde_json::to_vec(&json!({ "ok": manifest.for_strangers() })).map_err(|e| e.to_string())?;
-    let server = Arc::new(Server { heard, role, me, vault: manifest.vault_address()?, token: cfg.auth_token, outside: cfg.outside, known, provers, profile: manifest.profile.clone(), sequencers, manifest: shown, layers: manifest.layers_url.clone(), explorer: manifest.explorer_url.clone(), http, core: core_tx.clone(), ws, l1: l1_watch, alarms, stop: stopping.clone(), names: Arc::default(), private_from: cfg.private_names_from, proofs, credentials });
+    let server = Arc::new(Server { heard, role, me, vault: manifest.vault_address()?, token: cfg.auth_token, outside: cfg.outside, known, provers, profile: manifest.profile.clone(), sequencers, manifest: shown, layers: manifest.layers_url.clone(), explorer: manifest.explorer_url.clone(), http, core: core_tx.clone(), ws, l1: l1_watch, alarms, stop: stopping.clone(), names: Arc::default(), private_from: cfg.private_names_from, proofs, credentials, solana: Arc::new(L1Desk::new(manifest.clone())) });
     if let Some((listener, key)) = onion {
         tasks.spawn(crate::onion::serve(listener, key, server.clone(), stopping.clone()));
     }

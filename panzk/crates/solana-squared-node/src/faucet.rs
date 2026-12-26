@@ -95,6 +95,36 @@ fn wallet_call(body: &[u8]) -> Result<(String, Value, u32), &'static str> {
     Ok((c.method, c.params.into(), named as u32))
 }
 
+/// The day, and the calls made for wallets in it.
+#[derive(Default)]
+pub(crate) struct Calls(Mutex<(u64, u32)>);
+
+impl Calls {
+    /// Make the call that a wallet asks for, and answer as Solana does. An error: it is none of [`CALLS`]. Blocks.
+    pub(crate) fn make(&self, rpc: &crate::l1::HttpRpc, body: &[u8]) -> Result<Value, &'static str> {
+        let (method, params, counts) = wallet_call(body)?;
+        {
+            let mut c = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            let day = now() / DAY;
+            if c.0 != day {
+                *c = (day, 0);
+            }
+            if c.1 >= CALLS_A_DAY {
+                return Ok(json!({ "error": { "code": 429, "message": "this network has asked Solana all it may today" } }));
+            }
+            let before = c.1;
+            c.1 += counts;
+            if before < CALLS_A_DAY / 2 && c.1 >= CALLS_A_DAY / 2 {
+                eprintln!("wallets have asked for half of the {CALLS_A_DAY} calls of Solana that a day has");
+            }
+        }
+        Ok(match rpc.call(&method, params) {
+            Ok(v) => json!({ "jsonrpc": "2.0", "id": 1, "result": v }),
+            Err(e) => json!({ "jsonrpc": "2.0", "id": 1, "error": { "code": -32000, "message": e } }),
+        })
+    }
+}
+
 /// The account and the lamports of `/pay/<account>/<lamports>`, the account as Solana writes an address.
 pub(crate) fn asked_for(path: &str) -> Option<([u8; 32], u64)> {
     let (to, lamports) = path.strip_prefix("/pay/")?.split_once('/')?;
@@ -237,8 +267,7 @@ struct Faucet {
     stakes: Mutex<Paid>,
     /// One payment at a time.
     pays: Mutex<()>,
-    /// The day, and the calls made for wallets in it.
-    calls: Mutex<(u64, u32)>,
+    calls: Calls,
 }
 
 fn now() -> u64 {
@@ -437,29 +466,6 @@ impl Faucet {
         }
     }
 
-    /// Make a wallet's call, and answer as Solana does.
-    fn call(&self, method: &str, params: Value, counts: u32) -> Value {
-        {
-            let mut c = self.calls.lock().unwrap_or_else(|e| e.into_inner());
-            let day = now() / DAY;
-            if c.0 != day {
-                *c = (day, 0);
-            }
-            if c.1 >= CALLS_A_DAY {
-                return json!({ "error": { "code": 429, "message": "this network has asked Solana all it may today" } });
-            }
-            let before = c.1;
-            c.1 += counts;
-            if before < CALLS_A_DAY / 2 && c.1 >= CALLS_A_DAY / 2 {
-                eprintln!("wallets have asked for half of the {CALLS_A_DAY} calls of Solana that a day has");
-            }
-        }
-        match self.l1.rpc.call(method, params) {
-            Ok(v) => json!({ "jsonrpc": "2.0", "id": 1, "result": v }),
-            Err(e) => json!({ "jsonrpc": "2.0", "id": 1, "error": { "code": -32000, "message": e } }),
-        }
-    }
-
     async fn serve(self: Arc<Self>, req: Request<Incoming>) -> Reply {
         #[derive(Deserialize)]
         struct Asked {
@@ -513,12 +519,10 @@ impl Faucet {
                 let Ok(Ok(body)) = tokio::time::timeout(Duration::from_secs(10), Limited::new(req.into_body(), CALL_BYTES).collect()).await else {
                     return refuse(StatusCode::BAD_REQUEST, "a body that is no request");
                 };
-                match wallet_call(&body.to_bytes()) {
-                    Ok((method, params, counts)) => match tokio::task::spawn_blocking(move || self.call(&method, params, counts)).await {
-                        Ok(v) => reply(StatusCode::OK, v.to_string().into_bytes(), true),
-                        Err(e) => refuse(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
-                    },
-                    Err(why) => refuse(StatusCode::BAD_REQUEST, why),
+                match tokio::task::spawn_blocking(move || self.calls.make(&self.l1.rpc, &body.to_bytes())).await {
+                    Ok(Ok(v)) => reply(StatusCode::OK, v.to_string().into_bytes(), true),
+                    Ok(Err(why)) => refuse(StatusCode::BAD_REQUEST, why),
+                    Err(e) => refuse(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
                 }
             }
             (Method::POST, "/credentials/claim") => {
@@ -555,7 +559,7 @@ pub async fn run(o: FaucetOptions) -> Result<(), String> {
     let l1 = tokio::task::spawn_blocking(open).await.map_err(|e| e.to_string())??;
     let listener = tokio::net::TcpListener::bind(&o.bind_addr).await.map_err(|e| format!("{}: {e}", o.bind_addr))?;
     eprintln!("{} pays at http://{}/faucet", solana_address::Address::new_from_array(me), o.bind_addr);
-    let f = Arc::new(Faucet { l1, node, me, votes, icon, o, paid: Mutex::new(paid), stakes: Mutex::new(stakes), pays: Mutex::new(()), calls: Mutex::default() });
+    let f = Arc::new(Faucet { l1, node, me, votes, icon, o, paid: Mutex::new(paid), stakes: Mutex::new(stakes), pays: Mutex::new(()), calls: Calls::default() });
     let pays = f.clone();
     std::thread::Builder::new().name("pays-out".into()).spawn(move || pays.pays_out()).map_err(|e| e.to_string())?;
     let settles = f.clone();

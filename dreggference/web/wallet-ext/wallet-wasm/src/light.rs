@@ -6,7 +6,9 @@
 use dsig_binfield::zoda::verify_zoda_mle;
 use dsig_binfield::poly::mle_eval_gf64;
 use dsig_binfield::{BinExt, BinTranscript, GF2_64, TensorZodaPlan, ZodaCommitment, ZodaSampleProof, ZodaSecurityTarget};
-use dsig_solana_wire::bridge_vault::{HANDOFF_BODY, HANDOFF_BYTES, HANDOFF_TAG, HEADER_BYTES, Handoff, Header, MAX_MEMBERS, cert_message};
+use dsig_solana_wire::bridge_vault::{
+    HANDOFF_BODY, HANDOFF_BYTES, HANDOFF_TAG, HEADER_BYTES, Handoff, Header, MAX_MEMBERS, V_DEPOSITS, V_LAST_BATCH, V_SEQ, V_STATE, VAULT_SEED, VAULT_SPACE, cert_message,
+};
 use dsig_field::keccak::digest50_framed;
 use dsig_solana_wire::keccak::HostKeccak256;
 
@@ -191,6 +193,35 @@ pub fn verify_published(anchor: &[u8; ANCHOR_BYTES], package: &[u8], data: &[u8]
     let p = Package::from_bytes(package).ok_or("Not a header with its evidence.")?;
     let checked = check(anchor, &p)?;
     if p.binds(data) { Ok(checked) } else { Err("The published data is not what the header commits to.".into()) }
+}
+
+record! {
+    /// The vault's account on L1, as somebody showed it who is not L1.
+    #[derive(Debug)]
+    pub struct Settled {
+        /// Batches settled, and entries of its queue.
+        pub settled: Num,
+        pub deposits: Num,
+    }
+}
+
+/// The vault's account `data`, which came from a node and not from L1, by the header of the last batch that it says it settled, in `package`: a quorum of the pinned committee signed that header, the
+/// vault has the state after it, and the trail of all batches up to it. That L1 has settled that batch by now is the node's word, and so is what waits in the queue. A vault that has settled nothing
+/// comes with no header.
+pub fn settled(anchor: &[u8; ANCHOR_BYTES], package: &[u8], data: &[u8]) -> Result<Settled, String> {
+    let word = |at: usize| u64::from_le_bytes(data[at..at + 8].try_into().expect("8 bytes"));
+    if data.len() != VAULT_SPACE || !data.starts_with(VAULT_SEED) {
+        return Err("Not a vault of this version.".into());
+    }
+    let seq = word(V_SEQ);
+    if seq != 0 {
+        let p = Package::from_bytes(package).ok_or("Not a header with its evidence.")?;
+        let h = check(anchor, &p)?;
+        if h.seq.0.checked_add(1) != Some(seq) || h.post_state.0[..] != data[V_STATE..V_LAST_BATCH] || p.header.leaves(&HostKeccak256)[..] != data[V_LAST_BATCH..V_SEQ] {
+            return Err("The node shows a settlement on Solana that the committee did not certify.".into());
+        }
+    }
+    Ok(Settled { settled: Num(seq), deposits: Num(word(V_DEPOSITS)) })
 }
 
 fn check(anchor: &[u8; ANCHOR_BYTES], p: &Package) -> Result<Checked, String> {

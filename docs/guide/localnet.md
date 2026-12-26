@@ -45,7 +45,7 @@ target/release/solana-squared localnet up --dir net \
 `$SOLANA_SQUARED_SBF_SO` can name the program instead of `--program`. When neither does, the vault runs on the program that Lean writes, if it has every instruction that the network asks for; else the
 command says which are missing and starts nothing. The directory must not hold a network already: keys are never written over.
 
-That starts eleven processes:
+That starts thirteen processes:
 
 | Process | Port, from `--base-port 18900` |
 |---|---|
@@ -56,6 +56,7 @@ That starts eleven processes:
 | `explorer` | 18908 |
 | `committee-0` … `committee-3` | 18910 … 18913 |
 | `prover-0`, `prover-1` | 18974, 18975 |
+| `relay-first`, `relay-second`, [between wallets and the light client](operating.md#hide-who-asks), which takes what they bring at 18979 | 18977, 18978 |
 
 | Flag of `localnet up` | Default | |
 |---|---|---|

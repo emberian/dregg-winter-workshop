@@ -228,6 +228,9 @@ pub struct NetworkManifest {
     /// Where the process with the index of an explorer listens ([`crate::explorer`]), if there is one. The light client passes `/explore` on to it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub explorer_url: Option<String>,
+    /// The two relays by which wallets reach the light client without showing it their address, and who vouches for each ([`crate::onion::OnionRoute::of`]). `None`: the network has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relays: Option<crate::onion::RelayPath>,
     /// Where watchtowers take gossiped promises. They need no address here to watch L1.
     #[serde(default)]
     pub watchtower_urls: Vec<String>,
@@ -866,6 +869,28 @@ pub struct ClusterNodeSpec {
     pub gpu: bool,
 }
 
+/// A machine that one of the two relays is put on, which is somebody else's than the machine of the node and of the other relay.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayHost {
+    pub unit_name: String,
+    pub ssh_host: String,
+    pub ssh_user: String,
+    pub remote_dir: String,
+    pub bind_addr: String,
+    /// `<host>:<port>` as the hop before reaches it: a wallet the first, the first the second.
+    pub addr: String,
+}
+
+/// Where the way through the relays is ([`crate::onion::RelayPath`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayHosts {
+    pub first: RelayHost,
+    pub second: RelayHost,
+    /// The light client's `onion_bind_addr`, and its `<host>:<port>` as the second relay reaches it.
+    pub door_bind_addr: String,
+    pub door_addr: String,
+}
+
 /// Bare-metal multi-host cluster deployment manifest (`cluster.toml`) — zero Kubernetes, zero Docker.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClusterManifest {
@@ -875,6 +900,9 @@ pub struct ClusterManifest {
     pub network_manifest: PathBuf,
     pub fault_bound: u32,
     pub nodes: Vec<ClusterNodeSpec>,
+    /// Without it the deployed network names no relays.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relays: Option<RelayHosts>,
 }
 
 impl ClusterManifest {

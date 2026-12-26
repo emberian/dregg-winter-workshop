@@ -133,6 +133,14 @@ async fn a_wallet_asks_a_sequencer_through_two_relays() {
             assert_eq!(through(&wallet, target, body).unwrap(), want, "{target}");
             assert_eq!(http(&local, target, body), want, "{target} by the gateway");
         }
+        // What only the gateway says, and only the node behind relays does: there is no Solana here, and the node asked for it.
+        assert_eq!((http(&local, "/relays", None), http(&direct, "/relays", None).0), ((200, json!({ "ok": { "relays": 2 } })), 404));
+        let balance = json!({ "method": "getBalance", "params": ["11111111111111111111111111111111"] });
+        assert_eq!(http(&direct, "/solana", Some(&balance)).0, 404);
+        let (status, said) = http(&local, "/solana", Some(&balance));
+        assert!(status == 200 && said["error"]["code"] == -32000, "{status} {said}");
+        assert_eq!(http(&local, "/solana", Some(&json!({ "method": "getProgramAccounts", "params": ["a"] }))).0, 400);
+        assert_eq!(http(&local, "/v1/oblivious/l1-snapshot", None).0, 502, "no vault to show");
         assert_eq!(http(&direct, "/health", None).0, 200);
         assert_eq!(http(&direct, "/quote", Some(&quote)).0, 200);
         let (status, refused) = http(&direct, "/swap", Some(&swap));
@@ -142,10 +150,10 @@ async fn a_wallet_asks_a_sequencer_through_two_relays() {
 
         // The egress relay sees one length for all of these, and none of their words.
         let seen = std::mem::take(&mut *sent.lock().unwrap());
-        assert_eq!(seen.len(), 13);
+        assert_eq!(seen.len(), 16);
         for wire in &seen {
             assert_eq!(wire.len(), seen[0].len());
-            for word in [&b"swap"[..], b"quote", b"health", &[b'7'; 16]] {
+            for word in [&b"swap"[..], b"quote", b"health", b"getBalance", &[b'7'; 16]] {
                 assert!(!wire.windows(word.len()).any(|w| w == word));
             }
         }
@@ -161,7 +169,7 @@ async fn a_wallet_asks_a_sequencer_through_two_relays() {
             conn.read_to_end(&mut b).unwrap();
             b.len()
         };
-        assert_eq!(answer_len(network), 4 + 4096 + 28);
+        assert_eq!(answer_len(network), 4 + (512 << 10) + 28);
 
         // A node with another key does not get the request opened.
         let stranger = WorkerKeypair::from_seed(&[9; 32]);

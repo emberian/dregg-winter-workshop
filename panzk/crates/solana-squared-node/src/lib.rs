@@ -46,6 +46,7 @@ pub mod holder;
 pub mod journey;
 pub mod keystore;
 pub mod l1;
+mod l1_snapshot;
 pub mod l1_proof;
 pub mod l1_shown;
 pub mod names;

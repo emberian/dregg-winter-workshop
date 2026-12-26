@@ -539,6 +539,40 @@ impl Events {
     }
 }
 
+// --- Behind relays ---
+
+/// By the relays that the network's manifest names, a wallet has the vault as Solana has it, in an answer that is everybody's, and what it is checked by; and it asks Solana for the rest.
+fn solana_is_seen_by_the_relays(n: &Net, alice: &SigningKey) {
+    use solana_squared_node::onion::{OnionClient, OnionRequest, OnionRoute};
+    let of = NetworkManifest::load(&n.gateway).unwrap();
+    let wallet = OnionClient::new(OnionRoute::of(&of).unwrap()).unwrap();
+    let through = |post: bool, target: &str, body: Value| -> Value {
+        let (status, b) = wallet.call(&OnionRequest { post, target: target.into(), body: if post { body.to_string().into_bytes() } else { vec![] } }).unwrap();
+        let v = serde_json::from_slice(&b).unwrap();
+        assert_eq!(status, 200, "{target}: {v}");
+        v
+    };
+    let next = n.still().0;
+    assert!(next > 0);
+    let v = until("the answer to be of the last batch", || Some(through(false, "/v1/oblivious/l1-snapshot", Value::Null)["ok"].take()).filter(|v| num(&v["settled"]) == next));
+    let (vault, package) = (unhex(&v["vault_hex"]), unhex(&v["light_hex"]));
+    assert_eq!(vault, n.l1.rpc.accounts(&[Pubkey::new_from_array(n.vault())]).unwrap()[0].as_ref().unwrap().data);
+    let anchor = of.handoff().unwrap().to_bytes();
+    let seen = light::settled(&anchor, &package, &vault).unwrap();
+    assert_eq!((seen.settled.0, seen.deposits.0), (next, n.see().deposits_total_count));
+    // One batch more, or another state, is not what the committee certified.
+    for at in [bridge::V_SEQ, bridge::V_STATE] {
+        let mut other = vault.clone();
+        other[at] ^= 1;
+        assert!(light::settled(&anchor, &package, &other).is_err());
+    }
+    // It is the same for whoever asks, with relays or without.
+    assert_eq!(ask("GET", &format!("{}/v1/oblivious/l1-snapshot", n.gateway), None).unwrap(), v);
+    let me = Pubkey::new_from_array(addr(alice));
+    let has = through(true, "/solana", json!({ "method": "getBalance", "params": [me.to_string(), { "commitment": "confirmed" }] }));
+    assert_eq!(has["result"]["value"].as_u64().unwrap(), n.l1.balance(&addr(alice)).unwrap());
+}
+
 // --- What the server refuses ---
 
 fn the_transport_keeps_its_limits(n: &Net) {
@@ -1194,9 +1228,9 @@ fn an_explorer_finds_all_of_it(n: &Net, who: &SigningKey) {
 fn nine_processes_run_the_whole_ledger() {
     let t = Instant::now();
     let n = Net::up(L1ExecutionKind::CommitteeFastPath);
-    println!("eleven processes answer after {:.2?}", t.elapsed());
+    println!("thirteen processes answer after {:.2?}", t.elapsed());
     let pids: std::collections::BTreeSet<i32> = n.of.processes.iter().map(|p| n.of.pid(&p.name).unwrap()).collect();
-    assert_eq!((n.of.processes.len(), pids.len()), (11, 11));
+    assert_eq!((n.of.processes.len(), pids.len()), (13, 13));
     // Each member has its own key and log.
     let logs: std::collections::BTreeSet<PathBuf> = (0..4).map(|i| RoleConfig::load(n.of.dir.join(format!("committee-{i}.toml"))).unwrap().wal_dir).collect();
     let secrets: std::collections::BTreeSet<_> = (0..4).map(|i| load_secret_32(n.of.dir.join(format!("keys/committee-{i}.master.key"))).unwrap()).collect();
@@ -1205,6 +1239,7 @@ fn nine_processes_run_the_whole_ledger() {
     let events = Events::of(&n.sequencer);
     let (alice, bob) = (user(60), user(61));
     timed("deposits, transfers and a sealed order", || a_sealed_order_is_opened_and_paid(&n, &events, &alice, &bob));
+    timed("a wallet behind two relays", || solana_is_seen_by_the_relays(&n, &alice));
     timed("trades in the open", || trades_in_the_open(&n, &alice));
     timed("trades of notes", || notes_trade_and_leave(&n));
     timed("a private child", || a_private_child_settles(&n, &alice));

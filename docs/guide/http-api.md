@@ -31,6 +31,7 @@ What a node answers. A wallet asks a light client, which answers reads itself an
 | `GET /light/certified/<number>/<64 hex>` | no | An account under the state that the stakers' statement of that number certified, in a network of many producers |
 | `GET /state?leaves=<n>&spent=<n>&records=<n>` | yes | The same without so many of the first commitments, nullifiers and payments of the shielded account. The three lists only grow: a wallet that has read them asks for the rest |
 | `GET /pool/buckets?from=<epoch>&to=<epoch>` | yes | The shielded account's nullifiers, a list for each of these epochs, with the account's proof and its notes' state. `to` past the account's epoch means up to it. The request is of two epochs and says nothing of the asker's notes ([privacy](privacy.md#nullifiers-that-a-light-wallet-can-keep-up-with)) |
+| `GET /v1/oblivious/l1-snapshot` | yes | The vault on Solana for a wallet that does not ask Solana itself, the same for everybody: `vault_hex`, `settled`, the `records` of what the batches from `from` on pay, and `light_hex`, the certified header of the last settled batch, by which the vault is [checked](privacy.md#solana-asked-by-the-node) |
 | `GET /markets` | yes | The concentrated pool, the order books and the hall of baskets, with the certificates of its last batches. `null` without markets |
 | `GET /agents`, `/light/agent/<64 hex>` | yes | The agents without keys, and one with the proof of its account |
 | `GET /names`, `/names/whole`, `/names/tables` | yes | The directory of handles: its root, with the account whose state has it; all of it; the tables for private look-ups. `private` in the first says which of the two a reader should use, by the directory's size alone |
@@ -114,7 +115,7 @@ One JSON object a message, by its `event`:
 | `POST /layers/trips`, `/layers/orders`, `/layers/swaps` | yes | Begin one of what `/layers` shows. Answers with its `<id>` |
 | `POST /layers/trips/<id>/<step>` | yes | `down`, `count`, `touch`, `vanish` or `home` |
 | `POST /layers/orders/<id>/<step>`, `/layers/swaps/<id>/next` | yes | `fill` or `expire`; and the swap's next step |
-| `POST /solana` | yes | A wallet's call of Solana's RPC, made by the operator: nine methods, for when the public server refuses them |
+| `POST /solana` | yes | A wallet's call of Solana's RPC, made by the operator: twelve methods, for when the public server refuses them. A light client answers it for requests that come [through relays](operating.md#hide-who-asks), which are never for the public server |
 | `POST /watchtower/preconf` | no | At a watchtower: hand in a promise that you hold |
 
 A receipt has `seq`, `promised`, `value_at_risk`, `desk_load_bps`, `preconf_digest_hex` and `operator_signature_hex`. With `promised` true the operator's bond stands behind the header it names. On a network that `bootstrap` made, that bond is of a test token whose whole supply the operator has, so losing it costs nothing. With `promised` false your action is in the batch and nothing stands behind that yet.

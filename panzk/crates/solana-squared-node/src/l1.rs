@@ -1137,6 +1137,23 @@ impl<R: L1Rpc> VaultClient<R> {
         Ok(a.data)
     }
 
+    /// The vault's bytes, and the records that there are of what its last batches pay, each with the number of the batch that it is at: of the `most` last that settled, all in one slot.
+    pub(crate) fn settled_whole(&self, most: u64) -> Result<(u64, Vec<u8>, Vec<(u64, Vec<u8>)>), String> {
+        let mut settled = u64_at(&self.vault_data()?, vault::V_SEQ)?;
+        for _ in 0..5 {
+            let of = settled.saturating_sub(most.min(MOST_ACCOUNTS as u64 - 1))..settled;
+            let keys: Vec<Pubkey> = std::iter::once(self.vault()).chain(of.clone().map(|n| self.record(vault::BATCH_SEED, n))).collect();
+            let mut read = self.rpc.accounts(&keys)?.into_iter();
+            let v = self.of_vault(read.next().flatten())?;
+            let now = u64_at(&v, vault::V_SEQ)?;
+            if now == settled {
+                return Ok((settled, v, of.zip(read).filter_map(|(n, a)| Some((n, a.filter(|a| a.owner == self.program_id)?.data))).collect()));
+            }
+            settled = now;
+        }
+        Err("the vault settles faster than it is read".into())
+    }
+
     /// Accounts of entries that wait in the queue of the vault `v`, in a slot in which the same ones wait. `None`: in the slot of the answer they do not. A batch took some in, a frozen
     /// vault gave one back, or the node that answered is behind the one that had `v`. Entries that came after those of `v` change nothing about them.
     fn beside(&self, v: &[u8], keys: &[Pubkey]) -> Result<Option<Vec<Option<L1Account>>>, String> {

@@ -7,9 +7,16 @@
 //! ```
 //!
 //! The path is a [`dregg_onion::blind_stream`], one stream a request. Inside it a request is sealed to the node's own key, and the
-//! answer under a key of that request, so the egress relay carries both without reading or changing them. Lengths are rounded up to a
-//! power of two. What is left to see is that a wallet talks to an ingress relay, when, and roughly how much; who watches both relays
-//! can match streams by their times.
+//! answer under a key of that request, so the egress relay carries both without reading or changing them. Lengths are filled up to one of
+//! a few sizes ([`filled`]), of which the least holds a trade of notes, a sealed envelope and any look: a relay does not tell one from another by how
+//! long it is. What is left to see is that a wallet talks to an ingress relay, when, and how long the node takes: a trade is answered when its batch is certified, and a
+//! look at once. Who watches both relays can match streams by their times.
+//!
+//! **Whose relays.** A network says in its manifest which two there are ([`RelayPath`]), and each is vouched for by the key of another seat of the committee, neither of them the
+//! operator's ([`OnionRoute::of`]). So one seat alone has both ends only if it holds another's key. That two seats are two people is as true as it is of the committee.
+//!
+//! **Solana.** The gateway takes the wallet's calls of Solana's RPC too (`POST /solana`), and the node makes them ([`crate::l1_snapshot`]): so the RPC's operator sees the node and
+//! not the wallet. The gateway says that it is one at `GET /relays`, by which a wallet knows to ask nobody else.
 //!
 //! A request is `MAGIC || capsule || length (u32) || sealed`, its answer `length (u32) || sealed`. The node takes a request once: it
 //! carries the wallet's clock, and the node remembers the capsules of the time it accepts. Its key is long-term: who gets it later
@@ -35,6 +42,9 @@ use dregg_onion::hornet::{
     encapsulate_worker_session_key, open_worker_payload, seal_worker_payload,
 };
 use http_body_util::{BodyExt as _, Limited};
+use dsig_solana_wire::bridge_vault::members_root;
+use dsig_solana_wire::keccak::HostKeccak256;
+use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
 use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper::{Method, Request, StatusCode};
@@ -44,14 +54,19 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, watch};
 
+use crate::config::NetworkManifest;
 use crate::net::{ANSWER_TIMEOUT, MAX_BODY, Server, refuse, reply, set};
 
 const MAGIC: &[u8; 8] = b"SSQONIO1";
 /// Which side a sealed text is of, in the place of [`seal_worker_payload`]'s tick.
 const ASKED: u64 = 0;
 const ANSWERED: u64 = 1;
-/// The least a sealed text is padded to.
-const LEAST: usize = 4 << 10;
+/// The least that a text is filled up to. It holds what a trade of notes sends, which is 250 KB: the proof of its spend and its curve, in hex.
+pub(crate) const LEAST: usize = 512 << 10;
+/// Each size has this many times the one before.
+const STEP: usize = 4;
+/// What a text has beside its body: a path of at most 64 KiB, and lengths.
+const BESIDE: usize = 128 << 10;
 /// The largest answer: the ledger's state and proofs of it, in hex.
 const MAX_ANSWER: usize = 64 << 20;
 /// How far a wallet's clock may be from the node's.
@@ -67,9 +82,14 @@ fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
-/// `head || length (u32) || body`, padded with zeros to a power of two.
-fn padded(mut head: Vec<u8>, body: &[u8]) -> Vec<u8> {
-    let len = (head.len() + 4 + body.len()).max(LEAST).next_power_of_two();
+/// The size that a text of `len` bytes is filled up to: [`LEAST`], [`STEP`] times that, and so on, and `most` at last.
+fn filled(len: usize, most: usize) -> usize {
+    std::iter::successors(Some(LEAST), |s| s.checked_mul(STEP)).find(|s| *s >= len).map_or(most, |s| s.min(most)).max(len)
+}
+
+/// `head || length (u32) || body`, and zeros up to the size for bodies of at most `most` bytes.
+fn padded(mut head: Vec<u8>, body: &[u8], most: usize) -> Vec<u8> {
+    let len = filled(head.len() + 4 + body.len(), most + BESIDE);
     head.reserve_exact(len - head.len());
     head.extend_from_slice(&(body.len() as u32).to_le_bytes());
     head.extend_from_slice(body);
@@ -79,7 +99,7 @@ fn padded(mut head: Vec<u8>, body: &[u8]) -> Vec<u8> {
 
 /// The largest sealed text with a body of `most` bytes.
 fn most_sealed(most: usize) -> usize {
-    (most + (128 << 10)).next_power_of_two() + WORKER_E2E_OVERHEAD
+    most + BESIDE + WORKER_E2E_OVERHEAD
 }
 
 /// Reads what [`padded`] wrote.
@@ -121,7 +141,7 @@ impl OnionRequest {
         head.push(u8::from(self.post));
         head.extend_from_slice(&len.to_le_bytes());
         head.extend_from_slice(self.target.as_bytes());
-        Ok(padded(head, &self.body))
+        Ok(padded(head, &self.body, MAX_BODY))
     }
 
     fn decode(plain: &[u8]) -> Option<(u64, Self)> {
@@ -153,6 +173,69 @@ pub fn public_hex(k: &WorkerPublicKey) -> String {
 fn public_key(name: &str, s: &str) -> Result<WorkerPublicKey, String> {
     let bytes = hex::decode(s.trim()).map_err(|e| format!("{name}: {e}"))?;
     decode_public_key(&bytes).map_err(|e| format!("{name}: {e}"))
+}
+
+// --- Whose they are ---
+
+/// One of the two relays that a network names, and which seat of its committee vouches for it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Relay {
+    /// Of [`crate::config::NetworkManifest::members`].
+    pub seat: u32,
+    /// `<host>:<port>` as the hop before resolves it. Nobody signs it: at a wrong address there is nobody with the key, and then nothing arrives.
+    pub addr: String,
+    pub key_hex: String,
+    /// The seat's Ed25519 key over [`statement`].
+    pub signature_hex: String,
+}
+
+/// Where the node takes what the second relay brings. The operator vouches for its key.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Door {
+    pub addr: String,
+    pub key_hex: String,
+    pub signature_hex: String,
+}
+
+/// The way by which wallets reach a network's node without showing it their address.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RelayPath {
+    pub first: Relay,
+    pub second: Relay,
+    pub door: Door,
+}
+
+/// A key's place on the way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    First = 0,
+    Second = 1,
+    Door = 2,
+}
+
+/// What is signed for the key at `place` of the way into the ledger of `vault`.
+fn statement(vault: &[u8; 32], place: Place, key: &WorkerPublicKey) -> Vec<u8> {
+    [b"SSQRELY1".as_slice(), vault, &[place as u8], &encode_public_key(key)].concat()
+}
+
+/// The signature of `by`, in hex, for the key at `place`.
+pub fn vouch(by: &SigningKey, vault: &[u8; 32], place: Place, key: &WorkerPublicKey) -> String {
+    hex::encode(by.sign(&statement(vault, place, key)).to_bytes())
+}
+
+fn vouched(name: &str, by: &[u8; 32], vault: &[u8; 32], place: Place, key_hex: &str, signature_hex: &str) -> Result<(), String> {
+    let (key, signature) = (public_key(name, key_hex)?, crate::config::decode_hex_exact::<64>(name, signature_hex)?);
+    let by = VerifyingKey::from_bytes(by).map_err(|_| format!("{name}: the key that vouches for it is none"))?;
+    by.verify_strict(&statement(vault, place, &key), &Signature::from_bytes(&signature)).map_err(|_| format!("{name}: it is not vouched for by whom the manifest says"))
+}
+
+/// The host of `<host>:<port>`, and whether it is this machine.
+fn host(addr: &str) -> (&str, bool) {
+    let h = addr.rsplit_once(':').map_or(addr, |(h, _)| h).trim_matches(['[', ']']);
+    (h, h == "localhost" || h.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback()))
 }
 
 // --- A relay ---
@@ -192,6 +275,36 @@ impl OnionRoute {
     pub fn load(path: &Path) -> Result<Self, String> {
         let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
         toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    /// The way that the manifest `m` names, if nobody has both ends of it: its relays are vouched for by two seats, neither of them the operator, who has the node; and they are on two
+    /// machines, unless all of it is on this one.
+    pub fn of(m: &NetworkManifest) -> Result<Self, String> {
+        let p = m.relays.as_ref().ok_or("this network names no relays")?;
+        let (vault, seats, operator) = (m.vault_address()?, m.member_pubkeys()?, m.operator_pubkey()?);
+        if members_root(&HostKeccak256, seats.as_flattened()) != m.handoff()?.members_root {
+            return Err("the manifest's members are not the committee that its entry names".into());
+        }
+        let seat = |r: &Relay| seats.get(r.seat as usize).ok_or_else(|| format!("no seat {}", r.seat));
+        let (first, second) = (seat(&p.first)?, seat(&p.second)?);
+        if first == second || *first == operator || *second == operator {
+            return Err("one key vouches for both ends of the way through the relays: whoever has it sees who asks and what node is asked".into());
+        }
+        vouched("the first relay", first, &vault, Place::First, &p.first.key_hex, &p.first.signature_hex)?;
+        vouched("the second relay", second, &vault, Place::Second, &p.second.key_hex, &p.second.signature_hex)?;
+        vouched("the node", &operator, &vault, Place::Door, &p.door.key_hex, &p.door.signature_hex)?;
+        let hosts = [host(&p.first.addr), host(&p.second.addr), host(&p.door.addr)];
+        if !hosts.iter().all(|h| h.1) && (hosts[0].0 == hosts[1].0 || hosts[1].0 == hosts[2].0 || hosts[0].0 == hosts[2].0) {
+            return Err("two of the relays and the node are on one machine, which sees who asks and what node is asked".into());
+        }
+        Ok(OnionRoute {
+            ingress_addr: p.first.addr.clone(),
+            ingress_key_hex: p.first.key_hex.clone(),
+            egress_addr: p.second.addr.clone(),
+            egress_key_hex: p.second.key_hex.clone(),
+            node_addr: p.door.addr.clone(),
+            node_key_hex: p.door.key_hex.clone(),
+        })
     }
 }
 
@@ -311,7 +424,8 @@ impl Listener {
         };
         let status = answer.status().as_u16();
         let body = answer.into_body().collect().await.ok()?.to_bytes();
-        let sealed = seal_worker_payload(&key, ANSWERED, 0, &padded(status.to_le_bytes().to_vec(), &body)).ok()?;
+        let (status, body) = if body.len() > MAX_ANSWER { (StatusCode::BAD_GATEWAY.as_u16(), Bytes::from_static(b"{\"error\":\"an answer that is too large for the relays\"}")) } else { (status, body) };
+        let sealed = seal_worker_payload(&key, ANSWERED, 0, &padded(status.to_le_bytes().to_vec(), &body, MAX_ANSWER)).ok()?;
         let write = async {
             conn.write_all(&(sealed.len() as u32).to_le_bytes()).await?;
             conn.write_all(&sealed).await?;
@@ -383,6 +497,10 @@ async fn pass_on(client: Arc<OnionClient>, req: Request<Incoming>) -> hyper::Res
         _ => return refuse(StatusCode::METHOD_NOT_ALLOWED, "GET or POST"),
     };
     let target = req.uri().path_and_query().map_or("/", |t| t.as_str()).to_string();
+    // What this is, which the node cannot say.
+    if target == "/relays" {
+        return reply(StatusCode::OK, br#"{"ok":{"relays":2}}"#.to_vec(), true);
+    }
     let body = match Limited::new(req.into_body(), MAX_BODY).collect().await {
         Ok(b) => b.to_bytes().to_vec(),
         Err(e) => return refuse(StatusCode::BAD_REQUEST, &format!("the body: {e}")),
@@ -401,7 +519,8 @@ mod tests {
     #[test]
     fn a_request_reads_back_and_its_length_says_little() {
         let mut lens = std::collections::BTreeSet::new();
-        for n in [0, 1, 100, 3_000] {
+        // A look, a sealed envelope with what its account signs, and a trade of notes: its spend, and its curve of 17 KB, in hex.
+        for n in [0, 1, 2 * 2_432 + 70_000, 210_000 + 2 * 16_968] {
             let r = OnionRequest { post: n > 0, target: "/swap?x=1".into(), body: vec![7; n] };
             let plain = r.encode(9).unwrap();
             assert_eq!(OnionRequest::decode(&plain), Some((9, r)));
@@ -412,6 +531,62 @@ mod tests {
         assert!(OnionRequest { post: true, target: "/submit".into(), body: vec![0; MAX_BODY + 1] }.encode(0).is_err());
         let most = OnionRequest { post: true, target: "x".repeat(u16::MAX as usize), body: vec![0; MAX_BODY] }.encode(0).unwrap();
         assert!(most.len() + WORKER_E2E_OVERHEAD <= most_sealed(MAX_BODY));
+        // Of all lengths there are a few, and none is longer than what the other side reads.
+        let sizes: std::collections::BTreeSet<_> = (0..=MAX_ANSWER + BESIDE).step_by(99_991).map(|n| filled(n, MAX_ANSWER + BESIDE)).collect();
+        assert_eq!(sizes.into_iter().collect::<Vec<_>>(), [LEAST, LEAST << 2, LEAST << 4, LEAST << 6, MAX_ANSWER + BESIDE]);
+    }
+
+    /// A wallet goes by the network's relays only where two seats vouch for them, neither of them the operator's.
+    #[test]
+    fn relays_are_of_two_seats() {
+        use crate::cli::{KeygenOptions, generate_cluster_configs};
+        let dir = tempfile::tempdir().unwrap();
+        let of = |name: &str, n: u32, f: u32, producers: Vec<u64>| {
+            let o = KeygenOptions { committee_size: n, fault_bound: f, producers, seats: 5, max_seqs: 1, max_rounds: 1, ticket_bits: 1, ..KeygenOptions::new(dir.path().join(name)) };
+            generate_cluster_configs(&o).unwrap()
+        };
+        assert!(of("alone", 1, 0, vec![]).manifest.relays.is_none());
+        for (name, producers) in [("one", vec![]), ("many", vec![30, 25, 25, 20])] {
+            let made = of(name, 4, 1, producers);
+            let shown = made.manifest.for_strangers();
+            let route = OnionRoute::of(&shown).unwrap();
+            OnionClient::new(route.clone()).unwrap();
+            let c = crate::config::RoleConfig::load(&made.light_client).unwrap();
+            assert_eq!(public_hex(&load_key(&c.onion_key_file.unwrap()).unwrap().public), route.node_key_hex);
+            assert_eq!(c.onion_bind_addr.unwrap(), route.node_addr);
+
+            let seat = |i: u32| crate::config::load_ed25519_signing_key(made.keys_dir.join(format!("committee-{i}.ed25519.key"))).unwrap();
+            let operator = crate::config::load_ed25519_signing_key(made.keys_dir.join("operator.key")).unwrap();
+            let vault = shown.vault_address().unwrap();
+            let no = |change: &dyn Fn(&mut NetworkManifest), why: &str| {
+                let mut m = shown.clone();
+                change(&mut m);
+                let e = OnionRoute::of(&m).unwrap_err();
+                assert!(e.contains(why), "{e}");
+            };
+            let resigned = |r: &mut Relay, by: &SigningKey, place: Place| r.signature_hex = vouch(by, &vault, place, &public_key("", &r.key_hex).unwrap());
+            // One seat vouches for both, and does it well.
+            no(&|m| { let r = &mut m.relays.as_mut().unwrap().second; r.seat = 1; resigned(r, &seat(1), Place::Second) }, "one key vouches for both");
+            // The operator, who has the node, is a relay.
+            no(&|m| {
+                m.operator_pubkey_hex = m.members[1].ed25519_pubkey_hex.clone();
+                let d = &mut m.relays.as_mut().unwrap().door;
+                d.signature_hex = vouch(&seat(1), &vault, Place::Door, &public_key("", &d.key_hex).unwrap());
+            }, "one key vouches for both");
+            // Another's signature, a key in another's place, one from another network, and a committee that is not the network's.
+            no(&|m| resigned(&mut m.relays.as_mut().unwrap().first, &seat(3), Place::First), "the first relay: it is not vouched for");
+            no(&|m| resigned(&mut m.relays.as_mut().unwrap().first, &seat(1), Place::Second), "the first relay: it is not vouched for");
+            no(&|m| { let d = &mut m.relays.as_mut().unwrap().door; d.signature_hex = vouch(&operator, &[7; 32], Place::Door, &public_key("", &d.key_hex).unwrap()) }, "the node: it is not vouched for");
+            no(&|m| m.members[1].ed25519_pubkey_hex = hex::encode([5; 32]), "not the committee");
+            no(&|m| { let p = m.relays.as_mut().unwrap(); (p.first.addr, p.second.addr) = ("a.example:1".into(), "a.example:2".into()) }, "on one machine");
+            no(&|m| m.relays = None, "names no relays");
+        }
+    }
+
+    #[test]
+    fn hosts_are_told_apart() {
+        assert_eq!((host("127.0.0.1:1"), host("[::1]:2"), host("localhost:3")), (("127.0.0.1", true), ("::1", true), ("localhost", true)));
+        assert_eq!((host("relay.example:7101"), host("192.0.2.1:9")), (("relay.example", false), ("192.0.2.1", false)));
     }
 
     #[test]

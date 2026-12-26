@@ -214,23 +214,27 @@ It keeps the index that the Explorer page shows: every batch with its transactio
 
 ## Hide who asks
 
-A wallet can reach a node through two relays, so that the node does not learn who asks nor the relays what. Nobody runs public relays, and the Devnet network publishes no key for them: this is for a network whose operator arranges both.
+A wallet can reach a node through two relays, so that the node does not learn who asks nor the relays what. `keygen` prepares them for a network with three members or more: it makes a key for each and one for the light client, has the second and the third member vouch for the relays and the operator for the light client, and writes all three into the manifest under `relays`. `localnet up` runs the two beside the nodes. There they hide nothing, since one machine has all of them.
 
 ```sh
-# At the node. It prints the node's public key.
-solana-squared onion-key --key-file <dir>/keys/onion.key
-
-# The two relays, each on a machine of somebody else's. `onion-key` makes a relay's key too, and prints its public half.
-# The second takes streams only from first relays whose keys it is given.
-solana-squared onion-key --key-file relay.key
-solana-squared onion-relay --bind-addr 0.0.0.0:7101 --key-file relay.key --next <second relay>:7102
-solana-squared onion-relay --bind-addr 0.0.0.0:7102 --key-file relay.key --next <node>:7103 --ingress-key <first relay's key>
-
-# At the wallet.
-solana-squared onion-gateway --route route.toml --bind-addr 127.0.0.1:18990
+# At the wallet. The relays and who vouches for them are in the manifest.
+solana-squared onion-gateway --network network.toml --bind-addr 127.0.0.1:18990
 ```
 
-Set `onion_bind_addr` and `onion_key_file` in the node's file; it needs both or neither. The wallet's file names each hop and its key:
+`--network` takes the network's address too. Asking there shows it yours that once, so take the file from somewhere else if that matters. Point the wallet at `http://127.0.0.1:18990`. It asks Solana by the gateway as well ([Privacy](privacy.md#what-the-network-layer-shows)). Every request sends and brings half a megabyte at least, so a page behind a gateway looks every six seconds and not every one and a half.
+
+**On machines of their own.** Under `[relays]` in `cluster.toml` fill in `first`, `second` and `door_addr`, which is where the second relay reaches the light client. `deploy-systemd` refuses a relay on the machine of the other one, of the light client or of a sequencer. For a network without relays delete `[relays]`, and the manifest it writes names none. The machines have to be other people's to be worth anything: the members who vouch for them, or whom those trust. `rollout.sh relay-first` sends the binary and that relay's key and nothing else.
+
+**By hand**, for relays that no manifest names:
+
+```sh
+solana-squared onion-key --key-file relay.key        # makes a key, and prints its public half
+solana-squared onion-relay --bind-addr 0.0.0.0:7101 --key-file relay.key --next <second relay>:7102
+solana-squared onion-relay --bind-addr 0.0.0.0:7102 --key-file relay.key --next <node>:7103 --ingress-key <first relay's key>
+solana-squared onion-gateway --route route.toml
+```
+
+The second takes streams only from first relays whose keys it is given. The node takes them where `onion_bind_addr` in its file says, with the key in `onion_key_file`; it needs both or neither. The wallet's file names each hop and its key, and nobody checks for you whose they are:
 
 ```toml
 # route.toml
@@ -242,7 +246,7 @@ node_addr = "<node>:7103"
 node_key_hex = "<the key that onion-key printed>"
 ```
 
-Each address has to be written as the hop before it has it in `--next`. Point the wallet at the gateway's address. It still asks Solana's RPC itself, which sees its IP address and its Solana address ([Privacy](privacy.md#what-the-network-layer-shows)). The node remembers the requests of the last minutes, so that none is played again, and at most 65,536: whoever sends that many shuts this door for the others until those are old. Nothing limits a sender, because nobody knows who sends.
+Each address has to be written as the hop before it has it in `--next`. The node remembers the requests of the last minutes, so that none is played again, and at most 65,536: whoever sends that many shuts this door for the others until those are old. Nothing limits a sender, because nobody knows who sends. The calls of Solana that wallets make this way are limited together, to 100,000 a day.
 
 ## Upgrade
 
