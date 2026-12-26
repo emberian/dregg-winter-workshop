@@ -14,7 +14,9 @@ address is `Error`. So the two semantics agree up to crepLang reporting `Error`:
 * `simM_forward_precise`: and `Error` happens only when the run leaves the declared memory
   (`SafeRun` fails);
 * `simM_forward_safe`: a run that stays in the declared memory is a normal crepLang evaluation;
-* `simM_backward`: a normal crepLang evaluation is a `PanCatenaWeld` run.
+* `simM_backward`: a normal crepLang evaluation is a `PanCatenaWeld` run;
+* `embedStmt_run`, `embedStmt_sound`: the last two from any crepLang state that has the variables and a cell at
+  every declared address, with the `PanCatenaWeld` state read off it.
 
 The examples at the end show that the `Error` alternative, the memory half of the state relation
 and the operand order of `Store` are each needed. -/
@@ -105,6 +107,35 @@ def MemRel (s : State) (cs : CrepState) : Prop :=
 /-- `Rel` on the variables and `MemRel` on the memory. -/
 def RelM (nv : Nat) (s : State) (cs : CrepState) : Prop :=
   Rel nv s cs ∧ MemRel s cs
+
+/-- The number in a crepLang cell, and 0 where there is none. -/
+def labNat : Option WordLab → Nat
+  | some (.Word w) => w.toNat
+  | none => 0
+
+/-- The `PanCatenaWeld` state that a crepLang state is: its variables and its memory, read as numbers. -/
+def ofCrep (cs : CrepState) : State where
+  vars x := labNat (lookup x cs.locals)
+  mem n := labNat (lookup (BitVec.ofNat 64 n) cs.memory)
+
+theorem labNat_spec : ∀ {o : Option WordLab}, o.isSome = true →
+    labNat o < W64 ∧ o = some (.Word (BitVec.ofNat 64 (labNat o)))
+  | some (.Word w), _ => ⟨by rw [W64_eq]; exact w.isLt, by simp [labNat]⟩
+
+/-- **A crepLang memory with a cell at every declared address is the memory of `ofCrep`.** This is all a
+caller owes of the memory it hands to a compiled statement. -/
+theorem memRel_ofCrep {cs : CrepState} (h : ∀ w, w ∈ cs.memaddrs → (lookup w cs.memory).isSome = true) :
+    MemRel (ofCrep cs) cs := by
+  intro w hw
+  have hc : (ofCrep cs).mem w.toNat = labNat (lookup w cs.memory) := by simp [ofCrep]
+  rw [hc]
+  exact labNat_spec (h w hw)
+
+/-- **At entry the states are related** when the caller has set the first `nv` variables and the declared
+memory. -/
+theorem relM_ofCrep {nv : Nat} {cs : CrepState} (hv : ∀ x, x < nv → (lookup x cs.locals).isSome = true)
+    (hm : ∀ w, w ∈ cs.memaddrs → (lookup w cs.memory).isSome = true) : RelM nv (ofCrep cs) cs :=
+  ⟨fun x hx => labNat_spec (hv x hx), memRel_ofCrep hm⟩
 
 /-- Every address the expression loads from, in state `s`, is among the addresses `M`. -/
 def SafeE (M : List Word) (s : State) : PExp → Prop
@@ -557,6 +588,31 @@ theorem simM_backward (nv : Nat) (st : PStmt) (s : State) (cs cs' : CrepState)
   · exact ⟨s', run, rel⟩
   · cases hr
   · cases hr
+
+/-! ## From the caller's state
+
+The caller hands over a crepLang state whose first `nv` variables are set and whose declared addresses
+hold cells. Nothing else is asked, and the `PanCatenaWeld` state is read off it. -/
+
+/-- **A safe run is the crepLang evaluation from the caller's state**, for every clock from some bound. The clock
+is not part of `ofCrep`, so the bound is one for all of them. -/
+theorem embedStmt_run (nv f : Nat) (st : PStmt) (cs : CrepState) (s' : State) (hp : MemS nv st)
+    (hv : ∀ x, x < nv → (lookup x cs.locals).isSome = true)
+    (hm : ∀ w, w ∈ cs.memaddrs → (lookup w cs.memory).isSome = true)
+    (h : evalPan f st (ofCrep cs) = some s') (hsafe : SafeRun cs.memaddrs f st (ofCrep cs)) :
+    ∃ k, ∀ clock, k ≤ clock → ∃ cs', Crep.evaluate (embedStmt st) { cs with clock := clock } = .ok (none, cs') ∧
+      RelM nv s' cs' ∧ cs'.clock + k = clock ∧ cs'.memaddrs = cs.memaddrs := by
+  obtain ⟨k, hk⟩ := simM_forward_safe nv f st (ofCrep cs) s' hp h
+  exact ⟨k, fun clock hc => hk { cs with clock := clock } (relM_ofCrep (cs := { cs with clock := clock }) hv hm)
+    hsafe hc⟩
+
+/-- **A normal crepLang evaluation from the caller's state is a run** from the state read off it. -/
+theorem embedStmt_sound (nv : Nat) (st : PStmt) (cs cs' : CrepState) (hp : MemS nv st)
+    (hv : ∀ x, x < nv → (lookup x cs.locals).isSome = true)
+    (hm : ∀ w, w ∈ cs.memaddrs → (lookup w cs.memory).isSome = true)
+    (h : Crep.evaluate (embedStmt st) cs = .ok (none, cs')) :
+    ∃ s', Runs st (ofCrep cs) s' ∧ RelM nv s' cs' :=
+  simM_backward nv st (ofCrep cs) cs cs' hp (relM_ofCrep hv hm) h
 
 /-! ## Teeth
 

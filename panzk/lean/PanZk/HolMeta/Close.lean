@@ -302,6 +302,9 @@ def GoInv (s : Store) (seen : Std.HashSet Nat) (acc : Std.HashSet TmVarKey)
     (pend : List Term) : Prop :=
   ∀ u, tmImage s u → seen.contains u.id = true → u ∈ pend ∨ FvIn acc u
 
+/-- Before the traversal no identifier is visited. -/
+theorem goInv_empty (s : Store) : GoInv s ∅ ∅ [] := fun _ _ h => by simp at h
+
 theorem collectFree_go {s : Store} (hs : StoreOk s) : ∀ (n : Nat) (t : Term), sizeOf t ≤ n →
     ∀ (seen : Std.HashSet Nat) (acc : Std.HashSet TmVarKey) (pend : List Term),
     tmImage s t → (∀ p, p ∈ pend → sizeOf t < sizeOf p) → GoInv s seen acc pend →
@@ -434,11 +437,16 @@ theorem collectFree_go {s : Store} (hs : StoreOk s) : ∀ (n : Nat) (t : Term), 
           | tail _ h => exact Or.inl h
         | inr h => exact Or.inr h
 
+/-- `collectFree` returns every free variable of an interned term, and of every interned term whose
+identifier its traversal visited. -/
+theorem collectFree_visited {s : Store} (hs : StoreOk s) {t : Term} (ht : tmImage s t) :
+    GoInv s (collectFree.go t ∅ ∅).1 (collectFree t) [] ∧ FvIn (collectFree t) t :=
+  have h := collectFree_go hs (sizeOf t) t (Nat.le_refl _) ∅ ∅ [] ht (fun _ h => by cases h) (goInv_empty s)
+  ⟨h.1, h.2.1⟩
+
 /-- `collectFree` returns every free variable of an interned term. -/
 theorem collectFree_complete {s : Store} (hs : StoreOk s) {t : Term} (ht : tmImage s t) :
-    FvIn (collectFree t) t :=
-  (collectFree_go hs (sizeOf t) t (Nat.le_refl _) ∅ ∅ [] ht (fun _ h => by cases h)
-    (fun _ _ h => by simp at h)).2.1
+    FvIn (collectFree t) t := (collectFree_visited hs ht).2
 
 /-- A variable that `collectFree` does not report is not free in the erased
 term. -/

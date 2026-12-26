@@ -101,7 +101,7 @@ theorem locals_rel_dec_entry {ctxt : Context} {sl : List (Name × Pan.Value)}
       exact Or.inl ⟨rfl, h.2.symm⟩
     · rw [lookup_insert_ne hx] at h
       exact Or.inr ⟨hx, h⟩
-  refine ⟨⟨?_, ?_⟩, ?_, keysDistinct_insert v value hkd, ?_⟩
+  refine ⟨⟨?_, ?_⟩, ctxt_max_insert hmx (Nat.le_add_right _ _) v _ hmax, keysDistinct_insert v value hkd, ?_⟩
   · intro x a xs h
     rcases hlk x a xs h with ⟨_, rfl⟩ | ⟨_, h'⟩
     · exact hnodup
@@ -114,10 +114,6 @@ theorem locals_rel_dec_entry {ctxt : Context} {sl : List (Name × Pan.Value)}
     · rcases hlk y b ys hy with ⟨rfl, rfl⟩ | ⟨_, hy'⟩
       · exact absurd (hmx x a xs hx' n hnx) (Nat.not_le.mpr (hfresh n hny))
       · exact hno2 x y a b xs ys hx' hy' ⟨n, hnx, hny⟩
-  · intro x a xs h n hn
-    rcases hlk x a xs h with ⟨_, rfl⟩ | ⟨_, h'⟩
-    · exact hmax n hn
-    · exact Nat.le_trans (hmx x a xs h' n hn) (Nat.le_add_right _ _)
   · intro vname val h
     by_cases hx : vname = v
     · subst hx

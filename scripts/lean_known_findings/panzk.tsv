@@ -68,19 +68,15 @@ premise never established	PanZk.Compile.FStmt.WordOps	run: syntactic check that 
 premise never established	PanZk.Compile.FitsLoop	size: each dynamic loop run takes at most its bound n
 premise never established	PanZk.Compile.Proc.Stmt.NoShadow	run: syntactic check that no dec redeclares a slot in scope
 premise never established	PanZk.Compile.Proc.Stmt.WordOps	run: syntactic check that the body is in the word fragment
-premise never established	PanZk.Compile.Sim.MemRel	to prove: at entry from how the caller lays crepLang memory; the simulation keeps it
 premise never established	PanZk.Compile.Sim.opOk	run: syntactic check of shift amounts and no div/rem
 premise never established	PanZk.Compile.Subword.SExp.WF	run: decidable well-formedness of the expression over the layout
 premise never established	PanZk.Compile.Subword.SStmt.BoundsWord	size: loop trip counts below 2^64
 premise never established	PanZk.Compile.Subword.SStmt.WF	run: decidable well-formedness of the statement over the layout
-premise never established	PanZk.HolMeta.AccOk	to prove: invariant of the fast checker's accumulator, kept by each step
 premise never established	PanZk.HolMeta.DefsAgree	run: the link checker finds each recorded definition in the environment
 premise never established	PanZk.HolMeta.EnvL	meant: logical relation of two environments, an induction invariant
 premise never established	PanZk.HolMeta.Frame.Comp	meant: comprehension closure of a Henkin frame, part of what a model is
-premise never established	PanZk.HolMeta.GoInv	to prove: loop invariant of the free-variable traversal
 premise never established	PanZk.HolMeta.InstSig	run: decidable: the constant occurs at an instance of its generic type
 premise never established	PanZk.HolMeta.OccTy	run: decidable occurrence of a type variable
-premise never established	PanZk.HolMeta.TvInv	to prove: loop invariant of the type-variable traversal
 premise never established	PanZk.HolMeta.noExtCall	run: syntactic check that the program has no ExtCall
 premise never established	PanZk.HolMeta.noExtCallCode	run: syntactic check over every function body
 premise never established	PanZk.HolMeta.tyVarsIn	run: decidable: every type variable of the term is in vs
@@ -94,7 +90,6 @@ premise never established	PanZk.Layerless.Spine.BatchTurnEcon.Conserves	run: per
 premise never established	PanZk.Layerless.Spine.NullifierClass.inU64	size: a mortal epoch below 2^64
 premise never established	PanZk.Native.Projection.Closed	run: decidable closure of the live set under step sources
 premise never established	PanZk.Native.Projection.ordered	run: decidable ordering of the steps
-premise never established	PanZk.Pancake.Compile.ctxt_max	to prove: the compiler context's slots are at most n; from how compile allocates them
 premise never established	PanZk.Passkey.JointWhirP256.StaggeredTripleProofOfWork_RbrTerms	trust: WHIR round-by-round error bound with grinding, imported from the paper
 premise never established	PanZk.Passkey.JointWhirP256.StaggeredTripleQromEnvelope	trust: the [CDHZ25] QROM envelope from RBR error, imported from the paper
 premise never established	PanZk.Pool.NoteLedger.Act.Even	run: per-asset conservation of the act, checked
@@ -153,7 +148,6 @@ premise never established	PanZk.WitnessedCall.ViewOk	run: decided on the templat
 premise never established	PanZk.WitnessedCall.Witnessed	trust: a witness exists for the shown call instance, from the soundness of its proof
 premise never established	PanZk.ZkHol.HolBase.Extends	run
 premise never established	PanZk.ZkHol.HolBase.Over	run
-premise never established	PanZk.ZkHol.HolToLean.Inh	to prove: inhabitation of translated HOL types, kept by each rule (HolToLean.lean:952)
 premise never established	PanZk.ZkLean.AgileVerifier.Distinct	run
 premise never established	PanZk.ZkLean.AgileVerifier.Signed	run
 premise never established	PanZk.ZkLean.KernelModel.CtxOk	run: decidable: each declaration fresh and closed over earlier ones

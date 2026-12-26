@@ -121,10 +121,9 @@ theorem excp_rel_progEids (code : List (Name × Pan.Function)) (seids : List (Na
 /-- Upstream `mk_ctxt_imp_locals_rel`. -/
 theorem locals_rel_progCtxt (code : List (Name × Pan.Function)) (tl : List (Nat × WordLab)) :
     locals_rel (progCtxt code) [] tl := by
-  refine ⟨⟨?_, ?_⟩, ?_, keysDistinct_nil, ?_⟩
+  refine ⟨⟨?_, ?_⟩, ctxt_max_nil _, keysDistinct_nil, ?_⟩
   · intro x a xs h; simp [progCtxt, lookup] at h
   · intro x y a b xs ys h; simp [progCtxt, lookup] at h
-  · intro x a xs h; simp [progCtxt, lookup] at h
   · intro vname v h; simp [lookup] at h
 
 end PanZk.Pancake.Compile

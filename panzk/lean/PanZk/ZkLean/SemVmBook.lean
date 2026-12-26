@@ -437,62 +437,33 @@ theorem merkleClimb_mask_high (H : Sponge64) :
 
 /-! ## 5. Strict Rank Well-Foundedness (Fable `T1` & `T2`), Salted Bus-Port `ModusPonens`, and `ReflectsCode` -/
 
-/-- A ranked derivation step in `ZkLeanSemVm`: each step `s` carries an explicit natural rank
-`s.rank`, asserts a valid kernel judgement once all its premises hold, and enforces strict
-`p.rank < s.rank` on every premise `p` (`R_13: get_premise`). -/
-structure RankedStep (Judgement : Type) where
-  rank : Nat
-  claim : Judgement
-  premises : List Nat
-  deriving Repr
+/-- Steps `ι`, each with a rank, the steps it cites and what it claims: a step cites only steps of strictly smaller
+rank, and its claim is valid when the claims of all the steps it cites are. `SemVmBookSound.facts_ranked` proves this
+of the fact records of a run, where `R_13` compares the ranks and the rule regions give the validity. -/
+def RankedTableOk {ι : Type} (rank : ι → Nat) (cites : ι → ι → Prop) (Valid : ι → Prop) : Prop :=
+  ∀ i, (∀ p, cites i p → rank p < rank i) ∧ ((∀ p, cites i p → Valid p) → Valid i)
 
-/-- Local validity of a table `steps` of `RankedStep`s:
-1. **Strict `< me` rank (`Fable T1`):** Every premise index `p ∈ s.premises` points to a real
-   step in `steps` (never unconstrained `initial_arena`, **`Fable T2`**) with `steps[p].rank < s.rank`.
-2. **Local rule soundness:** Whenever every premise `p ∈ s.premises` satisfies `Valid`, `s.claim`
-   satisfies `Valid`. -/
-def RankedTableOk {J : Type} (Valid : J → Prop) (steps : Array (RankedStep J)) : Prop :=
-  ∀ i (hi : i < steps.size),
-    (∀ p ∈ steps[i].premises, ∃ hp : p < steps.size, steps[p].rank < steps[i].rank) ∧
-    ((∀ p ∈ steps[i].premises, ∀ hp : p < steps.size, Valid steps[p].claim) → Valid steps[i].claim)
+/-- **Ranked derivations are sound**: every step's claim is valid, whatever the order the steps are written in and
+however often one is cited. -/
+theorem rankedTable_sound {ι : Type} {rank : ι → Nat} {cites : ι → ι → Prop} {Valid : ι → Prop}
+    (hok : RankedTableOk rank cites Valid) (i : ι) : Valid i := by
+  generalize hr : rank i = r
+  induction r using Nat.strongRecOn generalizing i with
+  | ind r ih => exact (hok i).2 fun p hp => ih _ (hr ▸ (hok i).1 p hp) p rfl
 
-/-- **Fable `T1`/`T2` Well-Founded Derivation Soundness (`rankedTable_sound`):**
-Strict `< me` rank on rule-owned step rows implies every step's judgement holds, regardless of
-physical array order or DAG sharing. -/
-theorem rankedTable_sound {J : Type} {Valid : J → Prop} {steps : Array (RankedStep J)}
-    (hok : RankedTableOk Valid steps) :
-    ∀ i (hi : i < steps.size), Valid steps[i].claim := by
-  suffices H : ∀ r i (hi : i < steps.size), steps[i].rank = r → Valid steps[i].claim from
-    fun i hi => H steps[i].rank i hi rfl
-  intro r
-  induction r using Nat.strongRecOn with
-  | ind r ih =>
-    intro i hi hr
-    obtain ⟨hlt, hrule⟩ := hok i hi
-    apply hrule
-    intro p hp hpBounds
-    obtain ⟨_, hpr⟩ := hlt p hp
-    rw [hr] at hpr
-    exact ih steps[p].rank hpr p hpBounds rfl
-
-/-- **Adversarial Negative Theorem (`tooth_cyclic_derivation_unsat`, Fable `T1`):**
-A 2-cycle derivation `A :- B, B :- A` (step `i` citing premise `j` and step `j` citing premise `i`)
-can NEVER satisfy `RankedTableOk`, even if `A → B` and `B → A` hold locally (e.g. `False :- False`). -/
-theorem tooth_cyclic_derivation_unsat {J : Type} (Valid : J → Prop) (steps : Array (RankedStep J))
-    (i j : Nat) (hi : i < steps.size) (hj : j < steps.size)
-    (hij : j ∈ steps[i].premises) (hji : i ∈ steps[j].premises) :
-    ¬ RankedTableOk Valid steps := by
+/-- Two steps that cite each other are in no ranked table, even where each claim follows from the other
+(`False :- False`). -/
+theorem tooth_cyclic_derivation_unsat {ι : Type} (rank : ι → Nat) (cites : ι → ι → Prop) (Valid : ι → Prop)
+    {i j : ι} (hij : cites i j) (hji : cites j i) : ¬ RankedTableOk rank cites Valid := by
   intro hok
-  obtain ⟨_, hlt1⟩ := (hok i hi).1 j hij
-  obtain ⟨_, hlt2⟩ := (hok j hj).1 i hji
+  have h1 := (hok i).1 j hij
+  have h2 := (hok j).1 i hji
   omega
 
-/-- **Adversarial Negative Theorem 2 (`tooth_self_loop_unsat`, Fable `T1`):**
-A self-referential step `A :- A` (`i ∈ steps[i].premises`) is unconditionally rejected. -/
-theorem tooth_self_loop_unsat {J : Type} (Valid : J → Prop) (steps : Array (RankedStep J))
-    (i : Nat) (hi : i < steps.size) (hii : i ∈ steps[i].premises) :
-    ¬ RankedTableOk Valid steps :=
-  tooth_cyclic_derivation_unsat Valid steps i i hi hi hii hii
+/-- A step that cites itself is in no ranked table. -/
+theorem tooth_self_loop_unsat {ι : Type} (rank : ι → Nat) (cites : ι → ι → Prop) (Valid : ι → Prop)
+    {i : ι} (hii : cites i i) : ¬ RankedTableOk rank cites Valid :=
+  tooth_cyclic_derivation_unsat rank cites Valid hii hii
 
 /-- Salted 256-bit `DRGLINK/BUS/v1` commitment (`R_3: bus_port_chain` prefix):
 `sh = H("DRGLINK/", "BUS/v1\0\0", schema, salt0, salt1, salt2, salt3, 4)`

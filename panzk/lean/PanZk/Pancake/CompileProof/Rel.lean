@@ -76,6 +76,21 @@ def no_overlap (fm : List (Name × (Pan.Shape × List Nat))) : Prop :=
 def ctxt_max (n : Nat) (fm : List (Name × (Pan.Shape × List Nat))) : Prop :=
   ∀ v a xs, lookup v fm = some (a, xs) → ∀ x ∈ xs, x ≤ n
 
+theorem ctxt_max_nil (n : Nat) : ctxt_max n [] := fun _ _ _ h => by simp [lookup] at h
+
+/-- A declaration over variables at most `m` raises the bound to `m`. -/
+theorem ctxt_max_insert {n m : Nat} {fm : List (Name × (Pan.Shape × List Nat))} (h : ctxt_max n fm) (hnm : n ≤ m)
+    (v : Name) (sh : Pan.Shape) {names : List Nat} (hnames : ∀ x ∈ names, x ≤ m) :
+    ctxt_max m (insert v (sh, names) fm) := by
+  intro x a xs hx y hy
+  by_cases hxv : x = v
+  · subst hxv
+    rw [lookup_insert_self] at hx
+    simp only [Option.some.injEq, Prod.mk.injEq] at hx
+    exact hnames y (hx.2 ▸ hy)
+  · rw [lookup_insert_ne hxv] at hx
+    exact Nat.le_trans (h x a xs hx y hy) hnm
+
 def locals_rel (ctxt : Context) (s_locals : List (Name × Pan.Value))
     (t_locals : List (Nat × WordLab)) : Prop :=
   no_overlap ctxt.vars ∧ ctxt_max ctxt.vmax ctxt.vars ∧ KeysDistinct s_locals ∧

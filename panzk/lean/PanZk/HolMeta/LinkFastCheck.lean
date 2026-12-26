@@ -458,7 +458,17 @@ theorem lookup_mem {v : String} : {acc : List (String × HolType)} → {t : HolT
       rw [hb] at h
       exact List.mem_cons_of_mem _ (lookup_mem h)
 
+/-- Every type a match has bound is interned. -/
 def AccOk (g : Store) (acc : List (String × HolType)) : Prop := ∀ p, p ∈ acc → tyImage g p.2
+
+/-- A match starts with nothing bound. -/
+theorem AccOk.nil (g : Store) : AccOk g [] := fun _ h => absurd h List.not_mem_nil
+
+/-- A match binds a variable to a type of the target, which is interned. -/
+theorem AccOk.cons {g : Store} {acc : List (String × HolType)} {v : String} {t : HolType}
+    (ht : tyImage g t) (h : AccOk g acc) : AccOk g ((v, t) :: acc)
+  | _, .head _ => ht
+  | _, .tail _ hp => h _ hp
 
 mutual
 theorem tyMatchG_eq {g : Store} (hg : StoreOk g) : (P T : HolType) → (acc : List (String × HolType)) →
@@ -472,10 +482,7 @@ theorem tyMatchG_eq {g : Store} (hg : StoreOk g) : (P T : HolType) → (acc : Li
       refine ⟨by simp [eraseAcc], fun r hr => ?_⟩
       simp only [Option.some.injEq] at hr
       subst hr
-      intro p hp
-      rcases List.mem_cons.mp hp with rfl | hp
-      · exact hT
-      · exact hacc p hp
+      exact hacc.cons hT
     | some t =>
       have ht := hacc _ (lookup_mem hl)
       simp only [Option.map_some]
@@ -529,7 +536,7 @@ end
 theorem tyMatchG_isSome {g : Store} (hg : StoreOk g) {P T : HolType} (hP : tyImage g P)
     (hT : tyImage g T) :
     (tyMatchG P T []).isSome = (tyMatchE (eraseTy P) (eraseTy T) []).isSome := by
-  have := (tyMatchG_eq hg P T [] hP hT (fun _ h => absurd h List.not_mem_nil)).1
+  have := (tyMatchG_eq hg P T [] hP hT (AccOk.nil g)).1
   simp only [eraseAcc, List.map_nil] at this
   rw [← this]
   cases tyMatchG P T [] <;> rfl

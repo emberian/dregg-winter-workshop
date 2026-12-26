@@ -241,6 +241,16 @@ theorem varMap_slices (names : List Name) :
           · exact (nodup_take_drop_disjoint hnd _ n hny ((ih1 x a xs hx').subset hnx)).elim
           · exact ih2 x y a b xs ys hx' hy' ⟨n, hnx, hny⟩
 
+/-- **The parameters of a compiled function are at most its `vmax`**: `compileFunction` maps them to the
+variables `0, 1, …` below their total size. -/
+theorem ctxt_max_makeVarMap (params : List Pan.Param) :
+    ctxt_max (Pan.sizeOfShape (.Comb (params.map Pan.Param.shape)) - 1) (makeVarMap params) := by
+  intro x a xs h n hn
+  have := ((varMap_slices (params.map Pan.Param.name) (params.map Pan.Param.shape) _
+    (nodup_genList 0 (Pan.sizeOfShape (.Comb (params.map Pan.Param.shape))))).1 x a xs h).subset hn
+  rw [mem_genList] at this
+  omega
+
 /-- A parameter bound to a value is mapped by `makeVarMap` to variables holding its words. -/
 theorem varMap_lookup (names : List Name) :
     ∀ (vs : List Pan.Value) (ns : List Nat) (tl : List (Nat × WordLab)),
@@ -291,15 +301,10 @@ theorem callee_locals_rel (params : List Pan.Param) (vs : List Pan.Value)
     rw [length_genList, Pan.length_flatten, Pan.shapeOf_struct, hsh]
   obtain ⟨sl1, sl2⟩ := varMap_slices (params.map Pan.Param.name) (params.map Pan.Param.shape)
     _ (nodup_genList 0 (Pan.sizeOfShape (.Comb (params.map Pan.Param.shape))))
-  refine ⟨⟨?_, ?_⟩, ?_, keysDistinct_zip _ _ hd, ?_⟩
+  refine ⟨⟨?_, ?_⟩, ctxt_max_makeVarMap params, keysDistinct_zip _ _ hd, ?_⟩
   · intro x a xs h
     exact List.Nodup.sublist (sl1 x a xs h) (nodup_genList _ _)
   · exact sl2
-  · intro x a xs h n hn
-    have := (sl1 x a xs h).subset hn
-    rw [mem_genList] at this
-    show n ≤ Pan.sizeOfShape (.Comb (params.map Pan.Param.shape)) - 1
-    omega
   · intro vname v h
     have := varMap_lookup (params.map Pan.Param.name) vs _ _ (by simpa using hlen)
       (lookup_zip_of_nodup _ _ hN (nodup_genList _ _)) vname v h

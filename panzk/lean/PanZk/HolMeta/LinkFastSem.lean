@@ -1644,7 +1644,7 @@ theorem coversSemF_sound {sy sa g : Store} (hg : StoreOk g) {y : XFThm} {a : XFA
           _ = forgetAll (eraseTm a.c) := by rw [ha.2.1]
           _ = forgetAll a.c := forgetAll_eraseTm _
       obtain ⟨_, hAcc1, hSubC⟩ := tmTyMatchG_sound hg y.c a.c hy.1 ha.1 hfP hfT [] acc
-        (fun _ hm => absurd hm List.not_mem_nil) hcm
+        (AccOk.nil g) hcm
       have hyhsOk : ∀ h', h' ∈ y.hs → tmImage g h' ∧ eraseTm h' = forgetAll h' := by
         intro h' hh'
         obtain ⟨k, hk, rfl⟩ := List.mem_iff_getElem.mp hh'

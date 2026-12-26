@@ -947,6 +947,11 @@ def Inh (K : Kit) (T : TCtx) (V : Val) (Γ : LCtx) (t : Term) : Prop :=
 theorem Inh.mono {K : Kit} {T : TCtx} {V : Val} {Γ Γ' : LCtx} {t : Term} (h : Inh K T V Γ t) (hΓ : Ext Γ Γ') :
     Inh K T V Γ' t := fun Γ₂ h₂ => h Γ₂ (hΓ.trans h₂)
 
+/-- A hypothesis is inhabited where a variable of its type is declared. -/
+theorem Inh.hyp {K : Kit} {T : TCtx} {V : Val} (Γ : LCtx) (x : Nat) (t : Term) :
+    Inh K T V (.cdecl x (trTm K V [] 0 t) :: Γ) t :=
+  fun _ h => ⟨_, HasType.fvar (h x _ (find_push Γ x _))⟩
+
 /-- A sequent under a valuation: inhabited hypotheses give an inhabited conclusion. -/
 def SeqInh (K : Kit) (T : TCtx) (V : Val) (Γ : LCtx) (hs : List Term) (c : Term) : Prop :=
   (∀ h ∈ hs, Inh K T V Γ h) → Inh K T V Γ c
@@ -1091,20 +1096,17 @@ theorem deriv_to_lean (C : VClass K T) {axs : List (List Term × Term)}
     have hu := bool_hasType hK hV' wu
     have ct := clean_closed hK hV' t
     have cu := clean_closed hK hV' u
-    -- a hypothesis named by the new variable
-    have var : ∀ (s : Term) (x : Nat), Inh K T V (.cdecl x (trTm K V [] 0 s) :: Γ') s := fun s x Γ₂ h₂ =>
-      ⟨_, HasType.fvar (h₂ x _ (find_push Γ' x _))⟩
     obtain ⟨p, hp⟩ := lam_inh (P := trTm K V [] 0 t) cu ht fun x hx hf => by
       have hE := Ext.push hf (trTm K V [] 0 t)
       refine ih₂ V b _ (C.mono hM (Nat.le_refl b) hE) (fun h hm => ?_) _ (Ext.rfl' _)
       by_cases he : h = t
-      · subst he; exact var h x
+      · subst he; exact Inh.hyp Γ' x h
       · exact (hh h (List.mem_append_right _ (List.mem_filter.mpr ⟨hm, by simpa using he⟩))).mono (hΓ.trans hE)
     obtain ⟨q, hq⟩ := lam_inh (P := trTm K V [] 0 u) ct hu fun x hx hf => by
       have hE := Ext.push hf (trTm K V [] 0 u)
       refine ih₁ V b _ (C.mono hM (Nat.le_refl b) hE) (fun h hm => ?_) _ (Ext.rfl' _)
       by_cases he : h = u
-      · subst he; exact var h x
+      · subst he; exact Inh.hyp Γ' x h
       · exact (hh h (List.mem_append_left _ (List.mem_filter.mpr ⟨hm, by simpa using he⟩))).mono (hΓ.trans hE)
     rw [trTm_semEq, trTy_bool]
     exact pext_proof hK ct cu ht hu hp hq
@@ -1138,6 +1140,12 @@ theorem deriv_to_lean (C : VClass K T) {axs : List (List Term × Term)}
     rwa [trTm_sub] at h
   | weaken hs hs' c _ hsub _ ih => exact fun V b Γ hV hh => ih V b Γ hV fun h hm => hh h (hsub h hm)
 
+/-- **The conclusion of a derivation without hypotheses is inhabited** under every valuation of the class. -/
+theorem Inh.of_deriv (C : VClass K T) {axs : List (List Term × Term)}
+    (hax : ∀ V b Γ, C.mem V b Γ → ∀ hs c, (hs, c) ∈ axs → SeqInh K T V Γ hs c)
+    {c : Term} (d : Deriv axs [] c) {V : Val} {b : Nat} {Γ : LCtx} (hV : C.mem V b Γ) : Inh K T V Γ c :=
+  deriv_to_lean hK C hax d V b Γ hV fun _ h => absurd h List.not_mem_nil
+
 end
 
 /-! ## Sequents as closed propositions -/
@@ -1167,7 +1175,7 @@ theorem trSeq_inh {V : Val} {b : Nat} {c : Term} : (hs : List Term) → (∀ h �
       trSeq_inh hs (fun y hy => hb y (List.mem_cons_of_mem _ hy)) (hV.mono (Nat.le_refl b) hE)
         fun Γ' hΓ hh => h Γ' (hE.trans hΓ) fun y hy => by
           rcases List.mem_cons.mp hy with rfl | hy
-          · exact fun Γ₂ h₂ => ⟨_, HasType.fvar (h₂ x _ (hΓ x _ (find_push Γ x _)))⟩
+          · exact (Inh.hyp Γ x y).mono hΓ
           · exact hh y hy
 
 /-- **A derivable sequent, as one Lean proposition, has a proof term.** -/
@@ -1498,6 +1506,7 @@ end PanZk.ZkHol.HolToLean
 #assert_std_axioms
   PanZk.ZkHol.HolToLean.trTm_hasType
   PanZk.ZkHol.HolToLean.deriv_to_lean
+  PanZk.ZkHol.HolToLean.Inh.of_deriv
   PanZk.ZkHol.HolToLean.deriv_to_lean_seq
   PanZk.ZkHol.HolToLean.Carriers.val_ok
   PanZk.ZkHol.HolToLean.pure_hol_in_lean

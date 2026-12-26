@@ -147,25 +147,9 @@ theorem goal_of_root {hdr mode ret : BitVec 64} (F : RunFacts H Q env entries me
     (hNat : NatOk env mem (hdrBundle mem hdr)) (hR : RootSpec H Q (Ran H Q mem) mem hdr mode ret) :
     ∃ pf goal, HashOf H Q goal (readHash4 mem (hdr + 4#64)) ∧ LowTyped ⟨env, []⟩ [] pf goal := by
   have hcuts := cuts_derived hR.cuts
-  have hsound := facts_sound F hR.small hNat hcuts
   obtain ⟨p, e, hp, hcls, hg, he, hh⟩ := hR.goal
-  have hblt : (hdrBundle mem hdr).toNat < 2 ^ 32 := by
-    have := congrArg BitVec.toNat hR.small
-    change ((hdrBundle mem hdr) >>> 32).toNat = 0 at this
-    rw [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow] at this
-    omega
-  have hprem := ran_premise hp
-  have u1 : lo32 (packW (hdrBundle mem hdr) emptyCtxSentinel) = hdrBundle mem hdr :=
-    (pack32_unpack _ _).1.trans (lo32_of_lt hblt)
-  unfold PremiseSpec at hprem
-  rw [u1] at hprem
-  have hinv : FactInv env entries mem (hdrBundle mem hdr) (readHash4 mem p) := by
-    rcases hprem.2 with ⟨hreg, hcall, _⟩ | ⟨hi, hret, _⟩
-    · exact hsound _ _ rfl ⟨_, _, _, hreg, hcall, rfl⟩
-    · refine hsound _ _ rfl ?_
-      have := hcuts _ hi
-      rwa [← hret] at this
-  have hden := hinv.other (by rw [hcls]; decide) (by rw [hcls]; decide)
+  obtain ⟨_, hd, h2, h6⟩ := premise_derived hR.small hcuts (by decide) hp
+  have hden := denotes_of_premise (facts_sound F hR.small hNat hcuts _ hd) h2 h6
   have ht := hden.typing hcls
   have hctx : ctxAt (exprOf entries mem (hdrBundle mem hdr)) mem (hdrBundle mem hdr) (factG (readHash4 mem p)).toNat = [] := by
     rw [hg]; exact ctxAt_empty _

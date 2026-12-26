@@ -108,6 +108,9 @@ def TvInv (s : Store) (seen : HashSet Nat) (acc : HashSet String) (pend : List T
   ∀ u, tmImage s u → seen.contains u.id = true →
     u ∈ pend ∨ TyIn (fun n => acc.contains n = true) u
 
+/-- Before the traversal no identifier is visited. -/
+theorem tvInv_empty (s : Store) : TvInv s ∅ ∅ [] := fun _ _ h => by simp at h
+
 theorem collectTyVarsTm_go {s : Store} (hs : StoreOk s) : ∀ (N : Nat) (t : Term), sizeOf t ≤ N →
     ∀ (seen : HashSet Nat) (acc : HashSet String) (pend : List Term),
     tmImage s t → (∀ p, p ∈ pend → sizeOf t < sizeOf p) → TvInv s seen acc pend →
@@ -225,12 +228,18 @@ theorem collectTyVarsTm_go {s : Store} (hs : StoreOk s) : ∀ (N : Nat) (t : Ter
           | tail _ h => exact Or.inl h
         | inr h => exact Or.inr h
 
+/-- `collectTyVarsTm` returns the type variables of an interned term, and of every interned term
+whose identifier its traversal visited. -/
+theorem collectTyVarsTm_visited {s : Store} (hs : StoreOk s) {t : Term} (ht : tmImage s t) :
+    TvInv s (collectTyVarsTm.go t ∅ ∅).1 (collectTyVarsTm t) [] ∧
+      TyIn (fun n => (collectTyVarsTm t).contains n = true) t :=
+  have h := collectTyVarsTm_go hs (sizeOf t) t (Nat.le_refl _) ∅ ∅ [] ht (fun _ h => by cases h) (tvInv_empty s)
+  ⟨h.1, h.2.1⟩
+
 /-- `collectTyVarsTm` returns every type variable of the types of an interned
 term's constants, free variables and binders. -/
 theorem collectTyVarsTm_complete {s : Store} (hs : StoreOk s) {t : Term} (ht : tmImage s t) :
-    TyIn (fun n => (collectTyVarsTm t).contains n = true) t :=
-  (collectTyVarsTm_go hs (sizeOf t) t (Nat.le_refl _) ∅ ∅ [] ht (fun _ h => by cases h)
-    (fun _ _ h => by simp at h)).2.1
+    TyIn (fun n => (collectTyVarsTm t).contains n = true) t := (collectTyVarsTm_visited hs ht).2
 
 /-!
 ## Erasure keeps variables

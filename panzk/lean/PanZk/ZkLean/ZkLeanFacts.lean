@@ -7,9 +7,9 @@ import PanZk.ZkLean.ZkLeanKernelRefine
 
 `CalleesOk` is what a rule row assumes of the calls it made. Over a run with certified tables its
 fields about entries and universe lists hold outright (`entries_ok`). Its field about premises is the
-induction: `R_13` only returns a derived record of strictly smaller rank, so `facts_sound` goes by
-strong induction on the rank of a derived record, whichever region derived it and whether it was cited
-from the cut table or proved in place.
+induction: `R_13` only returns a derived record of strictly smaller rank, so the
+derived records are a ranked table (`facts_ranked`), whichever region derived a record and whether it was
+cited from the cut table or proved in place, and `facts_sound` is `rankedTable_sound` of that table.
 
 Two classes carry more than their denotation while they travel: a context record is a context of the
 table only at its own handle, and a schema is named by its handle. `FactInv` keeps what is true of the
@@ -417,44 +417,62 @@ theorem natRow_ok (F : RunFacts H Q env entries mem b) (hNat : NatOk env mem b) 
     rw [show (entD1 (readHash4 mem eR)).toNat = _ from hv]
     exact hmul _ _ _ _ ht
 
-/-- **Every derived fact record of a run is what `FactInv` says.** By strong induction on its rank. -/
-theorem facts_sound (F : RunFacts H Q env entries mem b) (hb : hi32 b = 0#64) (hNat : NatOk env mem b)
-    (hCuts : ∀ i : BitVec 64, i.toNat < nCut mem b → Derived H Q mem b (cutRec mem b i)) :
-    ∀ (n : Nat) (r : Hash256), (factRank r).toNat = n → Derived H Q mem b r → FactInv env entries mem b r := by
-  intro n
-  induction n using Nat.strongRecOn with
-  | ind n ih =>
-  intro r hn hr
+/-- A row of the rank of `r` may cite `p`: `R_13` returned `p` to a caller of that rank. -/
+def Cites (H : Sponge64) (Q : Block64 → Prop) (mem : Heap) (b : BitVec 64) (r p : Hash256) : Prop :=
+  ∃ spec ret, Called (Ran H Q mem) 13#64 spec (packW b (factRank r)) ret ∧ readHash4 mem ret = p
+
+/-- **What `R_13` returns to a caller of rank `rk`**: a derived record of smaller rank, and a context or a schema only
+from the slot its handle names. -/
+theorem premise_derived (hb : hi32 b = 0#64)
+    (hCuts : ∀ i : BitVec 64, i.toNat < nCut mem b → Derived H Q mem b (cutRec mem b i))
+    {spec p rk : BitVec 64} (hlt : rk.toNat < 2 ^ 32) (hc : Called (Ran H Q mem) 13#64 spec (packW b rk) p) :
+    (factRank (readHash4 mem p)).toNat < rk.toNat ∧ Derived H Q mem b (readHash4 mem p) ∧
+      (factCls (readHash4 mem p) = 2#64 → (factC (readHash4 mem p)).toNat < nCut mem b ∧
+        cutRec mem b (factC (readHash4 mem p)) = readHash4 mem p) ∧
+      (factCls (readHash4 mem p) = 6#64 → cutRec mem b (factG (readHash4 mem p)) = readHash4 mem p) := by
   have hblt : b.toNat < 2 ^ 32 := by
     have := congrArg BitVec.toNat hb
     change (b >>> 32).toNat = 0 at this
     rw [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow] at this
     omega
-  -- a premise of a row of this rank: its record, its class facts and its denotation
-  have prem : ∀ {spec p rk : BitVec 64}, rk.toNat = n → rk.toNat < 2 ^ 32 → Called (Ran H Q mem) 13#64 spec (packW b rk) p →
-      (factRank (readHash4 mem p)).toNat < n ∧ FactInv env entries mem b (readHash4 mem p) ∧
+  have h := ran_premise hc
+  have u1 : lo32 (packW b rk) = b := (pack32_unpack _ _).1.trans (lo32_of_lt hblt)
+  have u2 : hi32 (packW b rk) = rk := (pack32_unpack _ _).2.trans (lo32_of_lt hlt)
+  unfold PremiseSpec at h
+  rw [u1, u2] at h
+  obtain ⟨hrank, h⟩ := h
+  rcases h with ⟨hreg, hcall, h2, h6⟩ | ⟨hi, hret, _, h2, h6⟩
+  · exact ⟨hrank, ⟨_, _, _, hreg, hcall, rfl⟩, fun h => absurd h h2, fun h => absurd h h6⟩
+  · have hslot : cutRec mem b ((mem spec).1 >>> 8) = readHash4 mem p := by rw [hret]
+    refine ⟨hrank, hslot ▸ hCuts _ hi, fun h => ?_, fun h => ?_⟩
+    · rw [h2 h]; exact ⟨hi, hslot⟩
+    · rw [h6 h]; exact hslot
+
+/-- **The fact records of a run are a ranked table**: `R_13` returns only smaller ranks, and a derived record is what
+`FactInv` says when the records its row may cite are, whichever region derived it. -/
+theorem facts_ranked (F : RunFacts H Q env entries mem b) (hb : hi32 b = 0#64) (hNat : NatOk env mem b)
+    (hCuts : ∀ i : BitVec 64, i.toNat < nCut mem b → Derived H Q mem b (cutRec mem b i)) :
+    RankedTableOk (fun r => (factRank r).toNat) (Cites H Q mem b)
+      (fun r => Derived H Q mem b r → FactInv env entries mem b r) := by
+  intro r
+  refine ⟨?_, fun ih hr => ?_⟩
+  · rintro _ ⟨spec, ret, hc, rfl⟩
+    exact (premise_derived hb hCuts (hi32_bound _) hc).1
+  -- a premise of a row of this rank: its rank, its class facts and what `FactInv` says of it
+  have prem : ∀ {spec p rk : BitVec 64}, rk = factRank r → Called (Ran H Q mem) 13#64 spec (packW b rk) p →
+      (factRank (readHash4 mem p)).toNat < (factRank r).toNat ∧ FactInv env entries mem b (readHash4 mem p) ∧
       (factCls (readHash4 mem p) = 2#64 → (factC (readHash4 mem p)).toNat < nCut mem b ∧
         cutRec mem b (factC (readHash4 mem p)) = readHash4 mem p) ∧
       (factCls (readHash4 mem p) = 6#64 → cutRec mem b (factG (readHash4 mem p)) = readHash4 mem p) := by
-    intro spec p rk hrk hlt hc
-    have h := ran_premise hc
-    have u1 : lo32 (packW b rk) = b := (pack32_unpack _ _).1.trans (lo32_of_lt hblt)
-    have u2 : hi32 (packW b rk) = rk := (pack32_unpack _ _).2.trans (lo32_of_lt hlt)
-    unfold PremiseSpec at h
-    rw [u1, u2, hrk] at h
-    obtain ⟨hrank, h⟩ := h
-    rcases h with ⟨hreg, hcall, h2, h6⟩ | ⟨hi, hret, _, h2, h6⟩
-    · exact ⟨hrank, ih _ hrank _ rfl ⟨_, _, _, hreg, hcall, rfl⟩, fun h => absurd h h2, fun h => absurd h h6⟩
-    · have hslot : cutRec mem b ((mem spec).1 >>> 8) = readHash4 mem p := by rw [hret]
-      refine ⟨hrank, ih _ hrank _ rfl (hslot ▸ hCuts _ hi), fun h => ?_, fun h => ?_⟩
-      · rw [h2 h]; exact ⟨hi, hslot⟩
-      · rw [h6 h]; exact hslot
+    rintro spec p _ rfl hc
+    obtain ⟨hlt, hd, hcls⟩ := premise_derived hb hCuts (hi32_bound _) hc
+    exact ⟨hlt, ih _ ⟨_, _, hc, rfl⟩ hd, hcls⟩
   obtain ⟨reg, adv, ret, hreg, hcall, rfl⟩ := hr
   rcases hreg with rfl | hreg
   · -- `R_8`
     obtain ⟨hrow, hc⟩ := ran_cite hcall
-    have hrk : (hi32 (mem adv).2).toNat = n := by rw [← hn, hrow]
-    have hP : ∀ {spec p}, PremAt mem (Ran H Q mem) adv b spec p → _ := fun h => prem hrk (hi32_bound _) h
+    have hrk : hi32 (mem adv).2 = factRank (readHash4 mem ret) := (congrArg factRank hrow).symm
+    have hP : ∀ {spec p}, PremAt mem (Ran H Q mem) adv b spec p → _ := fun h => prem hrk h
     have hInst : ∀ p, PremAt mem (Ran H Q mem) adv b (mem (adv + 2#64)).2 p → IsOp (readHash4 mem p) 3#64 0#64 →
         InstPremise entries mem b (readHash4 mem p) := by
       intro p hp hop
@@ -503,7 +521,6 @@ theorem facts_sound (F : RunFacts H Q env entries mem b) (hb : hi32 b = 0#64) (h
       obtain ⟨_, hI, hc2, hc6⟩ := hP pr2
       exact memRow cls (memThere_ok (ctxPrem pr pcls) g pn3 x ((denotes_of_premise hI hc2 hc6).mem qcls) qg ab xk)
   · -- `R_9`, `R_10`, `R_11`, `R_14`
-    have hrklt : (factRank (readHash4 mem ret)).toNat < 2 ^ 32 := hi32_bound _
     have hcal : CalleesOk H Q ⟨env, []⟩ (entryAt mem b) (ctxAt (exprOf entries mem b) mem b) (exprOf entries mem b)
         (cutAt mem b) mem (Ran H Q mem) b (factRank (readHash4 mem ret)) := by
       constructor
@@ -520,7 +537,7 @@ theorem facts_sound (F : RunFacts H Q env entries mem b) (hb : hi32 b = 0#64) (h
       · intro c h1 h2 h3 h4
         have hc := ran_called h4 h2
         rw [h1, h3] at hc
-        obtain ⟨_, hI, hc2, hc6⟩ := prem hn hrklt hc
+        obtain ⟨_, hI, hc2, hc6⟩ := prem rfl hc
         exact denotes_of_premise hI hc2 hc6
       · intro c h1 h2 h3 h4 us vs hu hv
         have hc := ran_called h4 h2
@@ -543,6 +560,12 @@ theorem facts_sound (F : RunFacts H Q env entries mem b) (hb : hi32 b = 0#64) (h
         exact ⟨by rw [h0]; decide, by rw [h0]; decide, hd⟩
     exact ⟨fun h => absurd h hrow.1, fun h => absurd h hrow.2.1, fun _ _ => hrow.2.2⟩
 
+/-- **Every derived fact record of a run is what `FactInv` says**, by induction on its rank. -/
+theorem facts_sound (F : RunFacts H Q env entries mem b) (hb : hi32 b = 0#64) (hNat : NatOk env mem b)
+    (hCuts : ∀ i : BitVec 64, i.toNat < nCut mem b → Derived H Q mem b (cutRec mem b i))
+    (r : Hash256) (hr : Derived H Q mem b r) : FactInv env entries mem b r :=
+  rankedTable_sound (facts_ranked F hb hNat hCuts) r hr
+
 end Facts
 
 end PanZk.ZkLean.SemVmBookSound
@@ -550,4 +573,5 @@ end PanZk.ZkLean.SemVmBookSound
 #assert_std_axioms
   PanZk.ZkLean.SemVmBookSound.lvlEntry_ok
   PanZk.ZkLean.SemVmBookSound.exprEntry_ok
+  PanZk.ZkLean.SemVmBookSound.facts_ranked
   PanZk.ZkLean.SemVmBookSound.facts_sound
