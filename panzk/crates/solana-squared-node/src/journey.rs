@@ -170,13 +170,32 @@ impl Journey {
         })
     }
 
-    /// Submit what `make` makes for the slot of the next batch, again if the batch went without it: the number of its batch.
-    fn act(&self, make: impl Fn(u64) -> Result<MempoolAction, String>) -> Result<u64, String> {
+    /// Submit what `make` makes for the slot of the next batch, again if the batch went without it: the number of its batch. It takes `spends` lamports from `who`, and nothing else does meanwhile.
+    ///
+    /// An answer can be lost though the network took the action, and whoever sends it again then pays twice or is refused. So what `who` has is looked at first, and `is_in` says of a batch whether
+    /// it has the action.
+    fn act(&self, who: &User, spends: u64, is_in: impl Fn(u64) -> Result<bool, String>, make: impl Fn(u64) -> Result<MempoolAction, String>) -> Result<u64, String> {
+        let ((first, _), had, mut asked) = (self.certified()?, self.holds(who)?, false);
         self.until("the action to be taken", || {
-            let (_, slot) = self.certified()?;
+            let (next, slot) = self.certified()?;
+            if asked && self.holds(who)? + spends == had {
+                for n in (first..next).rev() {
+                    if is_in(n)? {
+                        return Ok(Some(n));
+                    }
+                }
+                return Err("the account has paid, and no batch says for what".into());
+            }
             let body = serde_json::to_value(make(slot)?).map_err(|e| e.to_string())?;
+            asked = true;
             Ok(Some(num(&self.ask("/submit", Some(&body))?["seq"])?))
         })
+    }
+
+    /// The header of batch `n`, and what it pays on L1.
+    fn paid(&self, n: u64) -> Result<(Header, Vec<Exit>), String> {
+        let (header, _, data) = self.served(n)?;
+        Ok((header, flows_of(&data).ok_or("published data that is no batch's")?.1))
     }
 
     /// A batch as it is served to everybody.
@@ -457,7 +476,7 @@ impl Journey {
         let (note, rec) = amm::pay_to(&payee, NATIVE, amount, &seed).map_err(|e| format!("shield note: {e:?}"))?;
         let inst = self.m.step_chain()?.instance();
         let before_bal = self.holds(from)?;
-        let seq = self.act(|slot| {
+        let seq = self.act(from, needed, |_| Ok(true), |slot| {
             let (account, _) = self.shown(from)?.ok_or("no account")?;
             let a = account.as_vk().ok_or("not an account of a key")?;
             let before = narrow(&a.commitment).ok_or("a commitment")?;
@@ -516,8 +535,13 @@ impl Journey {
             self.pay_in(alice, GGM_PAY)?;
         }
         let bob_before = self.holds(bob)?;
+        let mut asked: Option<(u32, Value)> = None;
         let (ticket, envelope_body) = self.until("single-use GGM envelope to open and execute", || {
             let (_, slot) = self.certified()?;
+            // The answer to the last one was lost, and it was opened.
+            if asked.is_some() && self.holds(bob)? == bob_before + GGM_PAY {
+                return Ok(asked.take());
+            }
             let v = self.ask("/ggm/ticket", None)?;
             let s = &v["slab"];
             let at = |x: &Value| num(x).map(|n| n as u32);
@@ -570,6 +594,7 @@ impl Journey {
                 fee_signature_hex: None,
             };
             let body = serde_json::to_value(&action).map_err(|e| e.to_string())?;
+            asked = Some((ticket, body.clone()));
             let resp = self.ask("/submit", Some(&body))?;
             if resp["opened"] != Value::Bool(true) || num(&resp["ticket_j"])? != u64::from(ticket) {
                 return Err(format!("unexpected GGM envelope response: {resp}"));
@@ -671,36 +696,42 @@ impl Journey {
         self.ask("/faucet", Some(&json!({ "address": hex::encode(seller_payee.0) })))?;
         self.certified()?;
 
-        let state = self.ask("/state", None)?;
-        let slot = num(&state["slot"])?;
-        let (buyer_notes, tree) = buyer.scan(&state, pool_env.amm.asset)?;
-        let buy_owned = *buyer_notes
-            .iter()
-            .find(|(_, o)| o.note.commitment() == buyer_note_cm)
-            .ok_or("shielded buyer note not found in /state")?;
-        let (seller_notes, _) = seller.scan(&state, pool_env.amm.asset)?;
-        let sell_owned = *seller_notes
-            .iter()
-            .rfind(|(_, o)| o.note.asset_id == amm::note_asset(pool_env.amm.asset) && o.note.amount >= sell_collateral)
-            .ok_or("seller USD note from /faucet not found or too small for 1 lot")?;
-
-        let (buy_body, buy_change_cm, buy_nf) = self.build_flow_order(pool_env, &flow_key, &ladder, buyer, &buy_owned, &tree, FlowSide::Buy, buy_collateral, 80, slot)?;
-        let (sell_body, _, sell_nf) = self.build_flow_order(pool_env, &flow_key, &ladder, &mut seller, &sell_owned, &tree, FlowSide::Sell, sell_collateral, 50, slot)?;
-
-        let (mut sync_before, _, _) = self.verify_pool_buckets()?;
-        if sync_before.history(&buy_nf).is_none() || sync_before.history(&sell_nf).is_none() {
-            return Err("fresh input notes already appear spent in /pool/buckets".into());
-        }
-
-        // First order alone must wait (quorum never opens a sum of 1 order).
-        let first = self.ask("/swap", Some(&buy_body))?;
-        if first["waits"] != Value::Bool(true) {
-            return Err(format!("single FlowCurveOrder did not wait as required: {first}"));
-        }
-        // Second crossing order clears both in the same block via `Op::Flow`!
-        let sold = self.ask("/swap", Some(&sell_body))?;
-        let seller_money_cm = sold["money"].as_str().ok_or_else(|| format!("clearing response missing money note: {sold}"))?;
-        let _seller_goods_cm = sold["goods"].as_str().ok_or_else(|| format!("clearing response missing goods note: {sold}"))?;
+        // Others trade here too, and the sum of a batch's orders is opened and never one of them. So an order may wait for another, be summed with some that it meets no price with, or be met by a
+        // stranger's. Whichever is not met is offered anew: its note is not spent, and no order is in two sums.
+        let (mut bought, mut sold) = (None, None);
+        self.until("both flow orders to be met", || {
+            self.certified()?;
+            let state = self.ask("/state", None)?;
+            let slot = num(&state["slot"])?;
+            let (buyer_notes, tree) = buyer.scan(&state, pool_env.amm.asset)?;
+            let (seller_notes, _) = seller.scan(&state, pool_env.amm.asset)?;
+            let buy_owned = *buyer_notes.iter().find(|(_, o)| o.note.commitment() == buyer_note_cm).ok_or("shielded buyer note not found in /state")?;
+            let sell_owned = *seller_notes
+                .iter()
+                .rfind(|(_, o)| o.note.asset_id == amm::note_asset(pool_env.amm.asset) && o.note.amount >= sell_collateral)
+                .ok_or("seller USD note from /faucet not found or too small for 1 lot")?;
+            let buy = bought.is_none().then(|| self.build_flow_order(pool_env, &flow_key, &ladder, buyer, &buy_owned, &tree, FlowSide::Buy, buy_collateral, 80, slot)).transpose()?;
+            let sell = sold.is_none().then(|| self.build_flow_order(pool_env, &flow_key, &ladder, &mut seller, &sell_owned, &tree, FlowSide::Sell, sell_collateral, 50, slot)).transpose()?;
+            // Together, so that one batch may have both.
+            let [b, a] = std::thread::scope(|s| {
+                [&buy, &sell].map(|o| o.as_ref().map(|(body, ..)| s.spawn(move || self.ask("/swap", Some(body))))).map(|t| t.map(|t| t.join().unwrap_or_else(|_| Err("a thread that offered an order panicked".into()))))
+            });
+            let met = |v: &Value| v["money"].is_string() && v["goods"].is_string();
+            let mut wrong = None;
+            for (order, answer, done) in [(buy, b, &mut bought), (sell, a, &mut sold)] {
+                match (order, answer) {
+                    (Some((_, change, nf)), Some(Ok(v))) if met(&v) => *done = Some((v, change, nf)),
+                    (_, Some(Err(e))) => wrong = Some(e),
+                    _ => {}
+                }
+            }
+            match wrong {
+                Some(e) => Err(e),
+                None => Ok((bought.is_some() && sold.is_some()).then_some(())),
+            }
+        })?;
+        let ((_, buy_change_cm, buy_nf), (sold, _, sell_nf)) = bought.zip(sold).ok_or("orders that were met and are gone")?;
+        let seller_money_cm = sold["money"].as_str().ok_or("no money note")?;
         let clearing_tick = num(&sold["clearing_tick"])?;
         self.certified()?;
 
@@ -759,7 +790,7 @@ pub fn journey(manifest: &Path, dir: &Path, payer_key: &Path, patience: Duration
     j.say(format_args!("{IN} lamports are paid into the vault for alice, for {units} units, and she has them"));
 
     let s = salt(1)?;
-    let seq = j.act(|slot| j.pays(s, &alice, Some(&bob), ON, slot))?;
+    let seq = j.act(&alice, ON, |_| Ok(true), |slot| j.pays(s, &alice, Some(&bob), ON, slot))?;
     j.certified()?;
     is("alice", j.holds(&alice)?, a + IN - ON)?;
     is("bob", j.holds(&bob)?, b + ON)?;
@@ -768,24 +799,20 @@ pub fn journey(manifest: &Path, dir: &Path, payer_key: &Path, patience: Duration
     let to = bob.address;
     let was = j.l1.balance(&to)?;
     let s = salt(2)?;
-    let last = j.act(|slot| j.pays(s, &bob, None, OUT, slot))?;
+    let is_his = |e: &Exit| e.recipient == to && e.amount == OUT;
+    let last = j.act(&bob, OUT, |n| Ok(j.paid(n)?.1.iter().any(is_his)), |slot| j.pays(s, &bob, None, OUT, slot))?;
     j.certified()?;
     is("bob", j.holds(&bob)?, b + ON - OUT)?;
     j.say(format_args!("bob takes {OUT} out to L1, in batch {last}"));
 
     j.until("L1 to settle the batch", || Ok((j.l1.observe_vault()?.seq > last).then_some(())))?;
-    let paid = |n: u64| -> Result<_, String> {
-        let (header, _, data) = j.served(n)?;
-        Ok((header, flows_of(&data).ok_or("published data that is no batch's")?.1))
-    };
-    let is_his = |e: &Exit| e.recipient == to && e.amount == OUT;
-    if !paid(last)?.1.iter().any(is_his) {
+    if !j.paid(last)?.1.iter().any(is_his) {
         return Err("the batch pays bob nothing".into());
     }
     j.say(format_args!("L1 settled batch {last}"));
     // Anybody may have L1 pay an exit, and on many networks the faucet does it for everybody.
     j.until("L1 to pay bob", || {
-        let Some(all) = j.l1.settled_with(last, paid)? else { return Ok(Some(())) };
+        let Some(all) = j.l1.settled_with(last, |n| j.paid(n))? else { return Ok(Some(())) };
         let index = all.own.clone().find(|i| is_his(&all.exits[*i])).ok_or("the settlement pays bob nothing")?;
         if !j.l1.unclaimed(all.first, all.exits.len())?.contains(&index) {
             return Ok(Some(()));

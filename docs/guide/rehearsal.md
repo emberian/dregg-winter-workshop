@@ -11,6 +11,7 @@ It makes the network by the steps of a public one: the vault's programs are depl
 * The machines share a private network, such as a tailnet. Everything listens on it: the nodes' common token goes over it as it is.
 * Their clocks agree to two seconds. A node refuses what a peer signed a minute away from its own clock.
 * One of them has the Solana tools 4.5.0.
+* Both of Solana's programs are built from the commit of `solana-squared` itself (`cargo build-sbf --arch v3`). Those of another commit may take everything but the one kind of batch that has changed since, and then the network stands at the first of those.
 
 ## The plan
 
@@ -50,7 +51,7 @@ runs = ["committee-2..3", "prover-0", "watchtower", "follower-0", "outside-prove
 | `lease_slots`, `wind_slots` | 9,000 | As `keygen` has them. 9,000 is the least that it takes where Solana is not on the node's own machine |
 | `first_epoch`, `max_seqs` | 64, 1,024 | Batches until the committee hands over |
 | `fault_bound` | the most that a third allows | Members that may be corrupt |
-| `gather_ms` | as `keygen` has it | Of the sequencer |
+| `gather_ms`, `round_timeout_ms` | as `keygen` has them | Of the sequencer, and of every node |
 | `purse` | 50 batches, then one in four minutes | What the sequencer [settles for nothing](operating.md#settings-of-the-sequencer): `{ burst = 100000, every_ms = 1000, settle_lamports = 1750000 }` for a network that is to be used hard. With the default people soon wait for minutes, as on a public one |
 | `page` | none | The built web app, for the front |
 | `out` | beside the plan, by its name | Where the keys are while the network is there, and the results stay |
@@ -92,7 +93,7 @@ This makes the network, has it used, breaks it and takes it down, whatever happe
 
 | File | |
 |---|---|
-| `result.json` | The build, the seed, batches, people, each fault and how long until the node was ready, the end, and all that went wrong |
+| `result.json` | The build, the seed, batches, people, each fault and how long until the node was ready, when a whole machine did not answer, the end, and all that went wrong |
 | `steps.jsonl` | What the machines were like before, and how long each step took |
 | `faults.json`, `watch.json`, `watch.control` | What was to be broken, what the checker found, and what it was told |
 | `logs-<machine>.tar.gz`, `rollout-<machine>.log`, `people/` | The logs, at most 20 MB of each process |

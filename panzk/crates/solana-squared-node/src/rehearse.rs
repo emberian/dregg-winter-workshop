@@ -131,6 +131,9 @@ pub struct Plan {
     pub max_seqs: u64,
     #[serde(default)]
     pub gather_ms: Option<u64>,
+    /// How long a round of the members may take, at every node (default: as `keygen` has it).
+    #[serde(default)]
+    pub round_timeout_ms: Option<u64>,
     /// What the sequencer settles for nothing (default: as on a public network, 50 batches and then one in four minutes, and whoever comes then waits).
     #[serde(default)]
     pub purse: Option<crate::purse::PurseToml>,
@@ -736,6 +739,7 @@ fn cluster(p: &Plan, made: &Path) -> Result<ClusterManifest, String> {
         let mut config = RoleConfig::load(&path)?;
         config.threads = m.threads.or(config.threads);
         config.gather_ms = p.gather_ms.unwrap_or(config.gather_ms);
+        config.round_timeout_ms = p.round_timeout_ms.unwrap_or(config.round_timeout_ms);
         config.purse = config.purse.map(|own| p.purse.unwrap_or(own));
         config.save(&path)?;
     }

@@ -233,6 +233,30 @@ fn get(url: &str) -> Result<Value, String> {
     }
 }
 
+/// How long a machine may leave a connection to its `ssh` open before it counts as away, in seconds.
+const MACHINE_ANSWERS: u64 = 3;
+
+/// When a machine did not answer at all, until `done`: a node on it that is silent then is not the one to ask why.
+fn machines_away(p: &Plan, done: &AtomicBool) -> Vec<Value> {
+    let (mut away, mut since) = (vec![], BTreeMap::new());
+    while !done.load(Ordering::SeqCst) {
+        for m in &p.machines {
+            let there = std::net::TcpStream::connect_timeout(&SocketAddr::new(m.addr, 22), Duration::from_secs(MACHINE_ANSWERS)).is_ok();
+            match (there, since.contains_key(&m.name)) {
+                (false, false) => drop(since.insert(&m.name, now().as_secs() - MACHINE_ANSWERS)),
+                (true, true) => {
+                    let from = since.remove(&m.name).unwrap_or_default();
+                    away.push(json!({ "machine": m.name, "from": from, "seconds": now().as_secs() - from }));
+                }
+                _ => {}
+            }
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    away.extend(since.into_iter().map(|(m, from)| json!({ "machine": m, "from": from, "seconds": now().as_secs() - from })));
+    away
+}
+
 // --- People ---
 
 /// Lamports that each line of people pays its deposits and fees with.
@@ -375,7 +399,7 @@ fn used(p: &Plan, a: &RunArgs, seed: u64, net: Net) -> Result<(), String> {
         }).collect::<Result<Vec<_>, String>>()
     })?;
     let (first, done, been) = (r.settled()?, AtomicBool::new(false), Mutex::new(Been::default()));
-    let mut happened = vec![];
+    let (mut happened, mut away) = (vec![], vec![]);
     let went: Result<(), String> = steps.step(&format!("{} minutes of use, {} people at a time, seed {seed}", a.minutes, a.people), || {
         std::thread::scope(|s| {
             for (n, payer) in purses.iter().enumerate() {
@@ -386,6 +410,7 @@ fn used(p: &Plan, a: &RunArgs, seed: u64, net: Net) -> Result<(), String> {
                     }
                 });
             }
+            let machines = s.spawn(|| machines_away(p, &done));
             let begun = Instant::now();
             let over = || begun.elapsed() > Duration::from_secs(60 * a.minutes);
             let mut next = plan.iter();
@@ -408,6 +433,7 @@ fn used(p: &Plan, a: &RunArgs, seed: u64, net: Net) -> Result<(), String> {
                 }
             }
             done.store(true, Ordering::SeqCst);
+            away = machines.join().unwrap_or_default();
         });
         Ok(())
     });
@@ -426,10 +452,11 @@ fn used(p: &Plan, a: &RunArgs, seed: u64, net: Net) -> Result<(), String> {
     let summary = json!({
         "build": crate::BUILD, "plan": p.name, "seed": seed, "minutes": a.minutes, "batches": batches,
         "people": { "good": b.good.len(), "failed": b.failed, "median_s": took.get(took.len() / 2).map(|t| t.round()), "longest_s": took.last().map(|t| t.round()) },
-        "faults": happened, "end": end, "wrong": wrong,
+        "faults": happened, "machines_away": away, "end": end, "wrong": wrong,
     });
     fs::write(steps.dir.join("result.json"), serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())? + "\n").map_err(|e| e.to_string())?;
     println!("{batches:?} batches, {} people went their whole way and {} did not, {} faults", b.good.len(), b.failed, happened.len());
+    away.iter().for_each(|a| println!("a machine did not answer, which is no node's doing: {a}"));
     println!("result    {}", steps.dir.join("result.json").display());
     if wrong.is_empty() { Ok(()) } else { Err(format!("{} things went wrong:\n{}", wrong.len(), wrong.join("\n"))) }
 }
