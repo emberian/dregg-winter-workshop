@@ -1,15 +1,22 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
-import RvLift.Cfg.Wire
+import RvLift.Cfg.CircuitSound
 import RvLift.Arx.PlanSound
 import RvLift.Isa.StepLemmas
 
 /-!
-A semantic certificate is a list of region visits, checked by accepts.
-The prover runs this check before writing the witness. Both halves of the
-refinement below concern this executable checker. The separate Rust proof
-receiver sees the registered SLBC constraints and link arguments, not the
-visit list. Deriving semantic acceptance from those arguments would also
-require a refinement of the bit-level circuit compiler.
+# RV64IMC schedule and circuit soundness
+
+The prover checks its visit list with `accepts` before writing the witness.
+`cfgBook_halts_sound` proves that this schedule runs to exit zero with the
+specified output. The coverage theorems construct a schedule from a run
+whose fetched instructions belong to the executable image.
+
+`cfgCircuit_halts_sound` derives the same conclusion independently of the
+visit list. Its premises are the enabled SLBC frames of a partitioned image,
+their state links, table lookups and shared memory history. The simulation
+in `RvLift.Cfg.CircuitSound` covers superblocks and the universal region.
+`cfgProofValid_of_checksCfgFrames` connects the executable checks to these
+obligations given a valid memory history.
 -/
 namespace RvLift.Cfg
 open RvLift.Isa RvLift.Run
@@ -434,4 +441,152 @@ private def exitExample : Bool := Id.run do
 #assert_std_axioms textRun_of_checksText covered_of_checksText issued_of_register_runBook
   exitImage_covered exitImage_accepted
 
+/-! ## Executable checks on an ordered trace
+
+Each enabled frame contributes one SLBC row assignment and up to five
+groups of table reads. The memory argument separately establishes
+`Arx.PortValid` on the list indexed by the memory ports. -/
+
+private def checkTextPort (book : CfgBook) (v : Nat → Word) : List Wire → Bool
+  | [en, tag, pc, op, rd, rs1, rs2, imm, len] =>
+    v en == 0 || book.text.any fun t =>
+      v tag == 1 && #[v pc, v op, v rd, v rs1, v rs2, v imm, v len] == t.words
+  | _ => false
+
+private def checkRomPort (e : Elf) (v : Nat → Word) : List Wire → Bool
+  | [en, tag, addr, rd] =>
+    v en == 0 || (elfRomTable e).any fun r =>
+      v tag == 1 && (v addr == r.base && v rd == r.word)
+  | _ => false
+
+private def checkMemPort (ops : List Arx.PW) (v : Nat → Word) : List Wire → Bool
+  | [en, clk, addr, rd, wr] =>
+    v en == 0 || decide (ops[(v clk).toNat]? = some ⟨v addr, v rd, v wr⟩)
+  | _ => false
+
+private def checkBytePort (bytes : List UInt8) (v : Nat → Word) : List Wire → Bool
+  | [en, pos, val] =>
+    v en == 0 || bytes[(v pos).toNat]?.map (fun b => b.toBitVec.setWidth 64) == some (v val)
+  | _ => false
+
+private theorem bytePorts_of_check {bytes : List UInt8} {v : Nat → Word}
+    {lines : List (List Wire)} (h : ∀ p ∈ lines, checkBytePort bytes v p = true) :
+    InPortsOk bytes v lines := by
+  intro q hq
+  specialize h q hq
+  unfold checkBytePort at h
+  split at h <;> simp only [Bool.or_eq_true, beq_iff_eq, Option.map_eq_some_iff,
+    Bool.false_eq_true] at h
+  intro he
+  obtain ⟨b, hb, hvb⟩ := h.resolve_left he
+  exact ⟨b, hb, hvb.symm⟩
+
+private def checkLane (book : CfgBook) (input output : List UInt8)
+    (ops : List Arx.PW) (p : Nat × Array Word) : Bool :=
+  if hi : p.1 < book.nets.size then
+    let g := book.nets[p.1]'hi
+    let v := fun i => p.2[i]!
+    decide (81 ≤ p.2.size) && g.valid p.2 && v 0 == 1 &&
+      g.text.toList.all (checkTextPort book v) &&
+      g.rom.toList.all (checkRomPort book.elf v) &&
+      g.mem.toList.all (checkMemPort ops v) &&
+      g.ins.toList.all (checkBytePort input v) &&
+      g.outs.toList.all (checkBytePort output v) &&
+      (g.mem.toList ++ g.outs.toList).all (fun
+        | en :: _ => v en == 0#64 || v en == 1#64
+        | [] => false)
+  else false
+
+/-- Check the region assignment, lookup values and state links in order.
+The final step index counts enabled frames, including partial syscalls. -/
+def checksCfgFrames (book : CfgBook) (input output : List UInt8)
+    (ops : List Arx.PW) (frames : List (Nat × Array Word))
+    (padding : List UInt8 := []) : Bool :=
+  if h : frames ≠ [] then
+    let root := initial book.elf input.length
+    let last := (frames.getLast h).2
+    frames.all (checkLane book (input ++ padding) output ops) &&
+    decide (input.length < 2^64) &&
+    (List.range 39).all (fun j => (frames.head h).2[j]! == root[j]!) &&
+    (frames.zip frames.tail).all (fun (x,y) =>
+      x.2[39]! == 1#64 && (List.range 39).all (fun j => y.2[j]! == x.2[39+j]!)) &&
+    last[80]! == 1 && last[75]!.toNat == output.length && last[79]! == 0 &&
+    last[33]!.toNat == frames.length - 1
+  else false
+
+/-- Row evaluation and finite link checks produce the declarative obligations
+once the shared memory history is valid for the registered image. -/
+theorem cfgProofValid_of_checksCfgFrames {book : CfgBook} {input output : List UInt8}
+    {frames : List (Nat × Array Word)} {ops : List Arx.PW} {padding : List UInt8}
+    (hm : Arx.PortValid book.elf ops) (hc : checksCfgFrames book input output ops frames padding = true) :
+    CfgProofValid book input output frames := by
+  unfold checksCfgFrames at hc
+  split at hc
+  · rename_i h
+    simp only [Bool.and_eq_true, List.all_eq_true, List.mem_range, beq_iff_eq,
+      decide_eq_true_eq] at hc
+    obtain ⟨⟨⟨⟨⟨⟨⟨hlanes, hfit⟩, hroot⟩, hlinks⟩, hhalt⟩, hout⟩, hexit⟩, hlast⟩ := hc
+    refine ⟨h, ops, padding, hm, hfit, hroot, ?_, hhalt, hout, hexit, hlast, ?_⟩
+    · intro k hk
+      have hi : k < (frames.zip frames.tail).length := by simp; omega
+      have hl := hlinks _ (List.getElem_mem hi)
+      simpa only [List.getElem_zip, List.getElem_tail] using hl
+    · intro p hp
+      have hl := hlanes p hp
+      unfold checkLane at hl
+      split at hl
+      · rename_i hi
+        simp only [Bool.and_eq_true, List.all_eq_true, beq_iff_eq] at hl
+        obtain ⟨⟨⟨⟨⟨⟨⟨⟨_, hv⟩, hen⟩, ht⟩, hr⟩, hmem⟩, hi'⟩, ho⟩, htags⟩ := hl
+        have hsize := hv
+        simp only [Net.valid, Bool.and_eq_true, beq_iff_eq] at hsize
+        refine ⟨hi, hsize.1.1, hen, Net.valid_sat hv, ?_, ?_, ?_, ?_, ?_, ?_⟩
+        · intro q hq
+          specialize ht q hq
+          unfold checkTextPort at ht
+          split at ht <;> simp only [Bool.or_eq_true, beq_iff_eq, List.any_eq_true,
+            Bool.and_eq_true, Bool.false_eq_true] at ht
+          · exact fun he => ht.resolve_left he
+        · intro q hq
+          specialize hr q hq
+          unfold checkRomPort at hr
+          split at hr <;> simp only [Bool.or_eq_true, beq_iff_eq, List.any_eq_true,
+            Bool.and_eq_true, Bool.false_eq_true] at hr
+          · exact fun he => hr.resolve_left he
+        · intro q hq
+          specialize hmem q hq
+          unfold checkMemPort at hmem
+          split at hmem <;> simp only [Bool.or_eq_true, beq_iff_eq, decide_eq_true_eq,
+            Bool.false_eq_true] at hmem
+          · exact fun he => hmem.resolve_left he
+        · exact bytePorts_of_check hi'
+        · exact bytePorts_of_check ho
+        · intro en tail he
+          simpa only [Bool.or_eq_true, beq_iff_eq] using htags (en :: tail) he
+      · contradiction
+  · contradiction
+
+/-- An enabled trace satisfying the algebraic rows, port histories and
+state links of the partition runs to a zero exit with the stated output. -/
+theorem cfgCircuit_halts_sound {e : Elf} {book : CfgBook} {input output : List UInt8}
+    {frames : List (Nat × Array Word)}
+    (hOk : book = partitionElf e ∧ e.imageOk = true)
+    (hSat : CfgProofValid book input output frames) :
+    Halts book.elf input output := by
+  obtain ⟨n, t, hrun, hh, hout⟩ := runFrom_of_cfgProofValid hOk hSat
+  exact ⟨n, t, by simpa only [run, Nat.zero_add] using hrun 0, hh, hout⟩
+
+/-- A changed x10 value across any first link contradicts the register
+constraint, independently of the remaining rows and the ELF. -/
+#tooth cfgProof_wrong_reg_rejected :
+    ∀ (book : CfgBook) (input output : List UInt8)
+      (x y : Nat × Array Word) (rest : List (Nat × Array Word)),
+      y.2[11]! ≠ x.2[50]! → ¬ CfgProofValid book input output (x :: y :: rest) := by
+  rintro book input output x y rest hbad ⟨_, _, _, _, _, _, links, _⟩
+  exact hbad ((links 0 (by simp)).2 11 (by decide))
+
+#assert_std_axioms
+  cfgProofValid_of_checksCfgFrames
+  cfgCircuit_halts_sound
+  cfgProof_wrong_reg_rejected
 end RvLift.Cfg

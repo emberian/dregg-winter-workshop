@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
-import RvLift.Cfg.Wire
+import RvLift.Cfg.Sound
 import RvLift.Run.Examples
 
 /-! Differential checks on the actual lanes. These execute when this module
@@ -19,13 +19,42 @@ private def diamond : Elf := guest ([
     .itype .addi 6 0 9, .store .sb 11 6 0,
     .itype .addi 17 0 64, .itype .addi 10 0 1, .ecall] ++ Run.Examples.exit0)
 
+/-- Read the little-endian lane words produced by `runBook` and order the
+active frames by their step index. No visits enter the frame checks. -/
+private def checkTrace (b : CfgBook) (input : List UInt8) (t : Trace) : Bool := Id.run do
+  let mut frames : List (Nat × Array Word) := []
+  for i in [:t.lanes.size] do
+    let some g := b.nets[i]? | return false
+    let (count, bytes) := t.lanes[i]!
+    unless bytes.size == 8 * count * g.size do return false
+    for k in [:count] do
+      let ws := (Array.range g.size).map fun j =>
+        (Elf.le bytes (8 * (k * g.size + j)) 8).toBitVec
+      frames := (i, ws) :: frames
+  let fs := frames.mergeSort fun x y => x.2[33]! ≤ y.2[33]!
+  let mem := t.memory.toList
+  let out := t.output.data.toList
+  unless fs.length == t.steps && checksCfgFrames b input out mem fs do return false
+  unless checksCfgFrames b input out mem fs [0xff] do return false
+  let x :: (i,y) :: rest := fs | return false
+  let wrongReg := x :: (i, y.set! 11 (y[11]! ^^^ 1)) :: rest
+  return !checksCfgFrames b input out mem wrongReg &&
+    !checksCfgFrames b input [0] mem fs &&
+    !(input.head?.any fun byte => checksCfgFrames b [byte ^^^ 1] out mem fs) &&
+    !checksCfgFrames b input out [] fs
+
 private def bothArms : Bool := Id.run do
   let b := partitionElf diamond
   let some i := b.blocks.findIdx? (·.fork.isSome) | return false
   let some g := b.nets[i]? | return false
+  -- The guest requests a byte even at EOF. A nonzero padding byte must
+  -- leave the architectural result and the selected branch unchanged.
+  let .ok eof := runBook b .empty 40 | return false
+  unless eof.output.data == #[9] && checkTrace b [] eof do return false
   for byte in [0,1] do
     let bs : ByteArray := ⟨#[byte]⟩
     let .ok t := runBook b bs 40 | return false
+    unless checkTrace b [byte] t do return false
     unless t.output.data == #[if byte == 0 then 9 else 7] &&
         accepts b [byte] t.output.data.toList t.visits do return false
     unless t.visits.any (fun v => match v with
