@@ -10,6 +10,7 @@ import { alone, compiled, run, timed } from "../../webgpu-prover/run";
 import { provers } from "../provers";
 import walletModule from "../wasm/wallet.wasm?url";
 import { LivingReader } from "./naming_v2";
+import { contactRoots, type ContactRoots } from "./naming_storage";
 import { NamingBook, type Request } from "./naming_book";
 import type { Registration, StartNaming } from "./naming_client";
 
@@ -24,18 +25,27 @@ async function register(job: Uint8Array, stopped: string): Promise<Registration>
   finally { job.fill(0); }
 }
 
+const externalRoots: ContactRoots = {
+  read: scope => contactRoots.read("beside/" + scope),
+  commit: (scope, prior, next) => contactRoots.commit("beside/" + scope, prior, next),
+};
+
 async function directory({ network, custody }: Extract<StartNaming, { network: unknown }>) {
   const node = new Node(network.sequencer);
   let desk: Promise<Desk> | undefined;
   const load = () => desk ??= compiled(provers.names).then(alone).then(Desk.of).catch(e => { desk = undefined; throw e; });
   const names = new Names(load);
   let core: Promise<Core> | undefined;
+  // A browser list beside an external wallet and an embedded wallet can
+  // share an address. Keep their root slots distinct, including on migration.
+  const external = custody && !("key" in custody);
   return new NamingBook(names, async name => {
     // Names verifies the account against the pinned header and checks the root.
     // Both PIR rounds, reader keys, whole-directory fallback and retries stay here.
     core ??= fetched(walletModule).then(Core.load).catch(error => { core = undefined; throw error; });
     return names.find(name, await core, node, network);
-  }, custody && ("key" in custody ? custody : { scope: custody.scope, key: await browserKey() }), new LivingReader(load, network.instance));
+  }, custody && ("key" in custody ? custody : { scope: custody.scope, key: await browserKey() }), new LivingReader(load, network.instance),
+    external ? externalRoots : contactRoots);
 }
 
 self.onmessage = ({ data }: MessageEvent<StartNaming>) => {

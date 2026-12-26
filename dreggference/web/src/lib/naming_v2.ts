@@ -3,7 +3,7 @@
 // blinded request, a PIR query, a sealed record, or the selected public fields.
 import type { NamesDesk, Pin } from "../../wallet-ext/src/names.ts";
 import { hex } from "../../wallet-ext/src/wire.ts";
-import { asciiSkeleton, parseNameLocator, shadow } from "./zooko_resolver.ts";
+import { parseNameLocator, shadow } from "./zooko_resolver.ts";
 
 export type Start = {
   action: "begin"; text: string; goal: "snapshot" | "open" | "seal";
@@ -90,9 +90,7 @@ export class LivingReader {
       if (data.step === "opened" && turn.handle) {
         // Handles and private labels can both appear in the contact list.
         // A lookalike can veto an endpoint but can never select one.
-        const skeleton = asciiSkeleton(turn.handle);
-        if (shadow(pins, "DirectoryName", turn.handle, data.principal) ||
-            pins.some(p => p.owner !== data.principal && p.name && asciiSkeleton(p.name) === skeleton)) throw new Error();
+        if (shadow(pins, "DirectoryName", turn.handle, data.principal)) throw new Error();
       }
       if (data.step === "ready" || data.step === "blind" || data.step === "query")
         this.turn = { ...turn, step: data.step };

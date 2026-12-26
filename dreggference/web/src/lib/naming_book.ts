@@ -5,6 +5,7 @@ import type { Book, Found, Look, Names, Pin } from "../../wallet-ext/src/names.t
 import { openText, sealText } from "../../wallet-ext/src/vault.ts";
 import { checkPetname, resolveZooko, shadow, type EdgeName, type PhishingShadowRefusal, type Route } from "./zooko_resolver.ts";
 
+import { contactRoots, type ContactRoots } from "./naming_storage.ts";
 import type { Exchange, ExchangeResult, LivingReader } from "./naming_v2.ts";
 
 type Saved = { book: Book; edges: EdgeName[] };
@@ -26,16 +27,48 @@ export type Operation =
   | { kind: "lookup"; text: string }
   | { kind: "seal"; payment: string; seed: string };
 export type Request = { op: Operation; storage?: StorageInput };
-export type Response = { result: Lookup | ExchangeResult | { kind: "contacts"; contacts: Contact[] } | { kind: "sealed"; envelope: string }; write?: string };
+export type Response = { result: Lookup | ExchangeResult | { kind: "contacts"; contacts: Contact[] } | { kind: "sealed"; envelope: string }; migrated?: boolean };
 export type Custody = { key: CryptoKey; scope: string };
 
 const damaged = "Saved contacts could not be opened. Check the wallet and network before looking anyone up.";
 
-export async function encryptBook({ key, scope }: Custody, saved: Saved): Promise<string> {
-  return JSON.stringify(await sealText(key, "names/v2/" + scope, JSON.stringify(saved)));
+type Anchor = { book_epoch: number; book_digest: string };
+type Root = Anchor & { saved: Saved; sources: string[] };
+const rollback = "ContactsRolledBack: the wallet's saved contacts changed or are missing. Reopen the current contact store.";
+
+async function digest(value: unknown) {
+  const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(value)));
+  return Array.from(new Uint8Array(bytes), b => b.toString(16).padStart(2, "0")).join("");
 }
 
-export async function decryptBook({ key, scope }: Custody, value: string): Promise<Saved> {
+// The epoch is authenticated both in the envelope's associated data and
+// inside the worker's root. Keep the book, edge cache and anchor atomic.
+// A restore of the entire browser profile across restarts needs an external
+// checkpoint to detect. The page's localStorage alone is never that checkpoint.
+async function sealRoot({ key, scope }: Custody, root: Root) {
+  const { saved, ...anchor } = root;
+  if (!Number.isSafeInteger(anchor.book_epoch) || anchor.book_epoch < 1) throw new Error(damaged);
+  const head = await sealText(key, "names/anchor/v3/" + scope, JSON.stringify(anchor));
+  const body = await sealText(key, "names/book/v3/" + scope + "/" + anchor.book_epoch, JSON.stringify(saved));
+  return JSON.stringify([head, body]);
+}
+
+async function openRoot({ key, scope }: Custody, value: string): Promise<Root> {
+  const [head, body] = JSON.parse(value);
+  const anchor: Omit<Root, "saved"> = JSON.parse(await openText(key, "names/anchor/v3/" + scope, head));
+  const epoch = anchor.book_epoch;
+  if (!Number.isSafeInteger(epoch) || epoch < 1 || !Array.isArray(anchor.sources)) throw new Error(damaged);
+  const saved: Saved = JSON.parse(await openText(key, "names/book/v3/" + scope + "/" + epoch, body));
+  if (!saved.book?.snapshot || !Array.isArray(saved.edges) || anchor.book_digest !== await digest(saved)) throw new Error(damaged);
+  return { ...anchor, saved };
+}
+
+async function sources(input: StorageInput) {
+  const values = [input.sealed, input.previous, input.legacy];
+  return Promise.all(values.flatMap((value, i) => value === null ? [] : [digest([i, value])]));
+}
+
+async function decryptBook({ key, scope }: Custody, value: string): Promise<Saved> {
   try {
     const saved: Saved = JSON.parse(await openText(key, "names/v2/" + scope, JSON.parse(value)));
     if (!saved.book?.digest || !saved.book.snapshot || !Array.isArray(saved.edges)) throw new Error();
@@ -50,7 +83,8 @@ async function restore(custody: Custody, input: StorageInput): Promise<Saved | u
   for (const raw of [input.previous, input.legacy]) {
     if (raw === null) continue;
     const parsed = JSON.parse(raw);
-    const old = parsed?.ciphertext ? JSON.parse(await openText(custody.key, "people", parsed)) : parsed;
+    if (typeof parsed?.ciphertext !== "string" || typeof parsed.iv !== "string") throw new Error(damaged);
+    const old = JSON.parse(await openText(custody.key, "people", parsed));
     const book: Book = old?.book ?? old;
     if (typeof book?.snapshot !== "string" || !book.snapshot || typeof book.digest !== "string" || !/^[a-f0-9]{64}$/.test(book.digest))
       throw new Error(damaged);
@@ -73,9 +107,12 @@ export class NamingBook {
   private readonly read: Read;
   private readonly custody: Custody | undefined;
 
+  private anchor: Anchor | undefined;
+  private readonly roots: ContactRoots;
   private readonly living: LivingReader | undefined;
 
-  constructor(desk: Desk, read: Read, custody?: Custody, living?: LivingReader) {
+  constructor(desk: Desk, read: Read, custody?: Custody, living?: LivingReader, roots: ContactRoots = contactRoots) {
+    this.roots = roots;
     this.living = living;
     this.desk = desk;
     this.read = read;
@@ -89,25 +126,60 @@ export class NamingBook {
       catch { throw new Error("Could not seal the payment."); }
     }
     if (Boolean(custody) !== Boolean(storage) || (!custody && op.kind !== "lookup" && op.kind !== "v2")) throw new Error("Open your wallet first.");
-    let saved: Saved | undefined, pins: Pin[];
+    let saved: Saved | undefined, pins: Pin[], prior: string | undefined, root: Root | undefined;
+    let imports: string[] = [];
     try {
-      if (custody && storage) saved = await restore(custody, storage);
-      pins = saved ? (await desk.open(saved.book)).pins : [];
-    } catch { throw new Error(damaged); }
+      if (custody && storage) {
+        prior = await this.roots.read(custody.scope);
+        if (prior !== undefined) root = await openRoot(custody, prior);
+        const seen = this.anchor;
+        if (seen && (!root || root.book_epoch < seen.book_epoch ||
+            (root.book_epoch === seen.book_epoch && root.book_digest !== seen.book_digest))) throw new Error(rollback);
+        if (root) {
+          if (seen?.book_epoch !== root.book_epoch) this.last = undefined;
+          this.anchor = { book_epoch: root.book_epoch, book_digest: root.book_digest };
+        }
+        imports = await sources(storage);
+        // A crash during cleanup can leave some of the exact original inputs.
+        // Never reopen them or replace an initialized root.
+        if (root && imports.some(source => !root!.sources.includes(source))) throw new Error(rollback);
+        saved = root ? root.saved : await restore(custody, storage);
+      }
+      pins = custody ? (await desk.open(saved?.book)).pins : [];
+      for (const p of pins) checkPetname(p.petname);
+      for (const e of saved?.edges ?? []) checkPetname(e.label);
+    } catch (error) {
+      this.last = undefined;
+      throw new Error(error instanceof Error && error.message === rollback ? rollback : damaged);
+    }
+    const edges = saved?.edges ?? [];
+    let dirty = !root;
+    const finish = async (result: Response["result"]): Promise<Response> => {
+      if (!custody) return { result };
+      try {
+        let next = prior, anchor = root;
+        if (dirty) {
+          const { book } = await desk.pins();
+          const saved = { book, edges };
+          anchor = { book_epoch: (root?.book_epoch ?? 0) + 1, book_digest: await digest(saved), saved,
+            sources: root?.sources ?? imports };
+          next = await sealRoot(custody, anchor);
+        }
+        if (!anchor || next === undefined) throw new Error(damaged);
+        // Recheck even on a read-only turn, before returning any endpoint.
+        await this.roots.commit(custody.scope, prior, next);
+        this.anchor = { book_epoch: anchor.book_epoch, book_digest: anchor.book_digest };
+        return { result, migrated: imports.length > 0 };
+      } catch {
+        this.last = undefined;
+        throw new Error("Could not commit the contact list. Reload contacts.");
+      }
+    };
     if (op.kind === "v2") {
       this.last = undefined;
       if (!this.living) throw new Error("No v2 reader is available.");
-      return { result: await this.living.exchange(op.input, pins) };
+      return finish(await this.living.exchange(op.input, pins));
     }
-    const edges = saved?.edges ?? [];
-    let dirty = !!storage && (storage.previous !== null || storage.legacy !== null);
-    const finish = async (result: Response["result"]): Promise<Response> => {
-      if (!custody || !dirty) return { result };
-      try {
-        const { book } = await desk.pins();
-        return { result, write: await encryptBook(custody, { book, edges }) };
-      } catch { throw new Error("Could not seal the contact list."); }
-    };
     if (op.kind === "lookup") {
       this.last = undefined;
       const route = resolveZooko(op.text, pins, edges);
@@ -122,7 +194,7 @@ export class NamingBook {
       const name = route.kind === "ScopedPublic" ? route.owner : route.name;
       let found: Awaited<ReturnType<Read>>;
       try {
-        if (!saved) await desk.open(undefined);
+        if (!custody) await desk.open(undefined);
         found = await this.read(name);
       }
       catch { throw new Error("The directory lookup failed or disagrees with a saved contact. Check the network and contact."); }
@@ -136,6 +208,10 @@ export class NamingBook {
       if (found.name !== name || found.warning || pins.some(p => p.name === name && p.owner !== owner)) return finish(refused("DirectoryName"));
       if ((route.kind === "EdgeName" || route.kind === "LocalPetname") && route.owner !== owner)
         return finish(refused(route.kind === "EdgeName" ? "EdgeName" : "DirectoryName"));
+      if (edge_label != null) {
+        try { if (checkPetname(edge_label) !== edge_label) return finish(refused("EdgeName")); }
+        catch { return finish(refused("EdgeName")); }
+      }
       const conflict = shadow(pins, "DirectoryName", name, owner) || (edge_label && shadow(pins, "EdgeName", edge_label, owner));
       if (conflict) return finish(conflict);
       // Only a verified record can populate the cache. A v1 record carries no edge.
@@ -146,7 +222,7 @@ export class NamingBook {
       if (route.kind === "EdgeName" && edge_label?.toLowerCase() !== old?.label.toLowerCase()) return finish(refused("EdgeName"));
       if (old && !edge_label) { edges.splice(index, 1); dirty = true; }
       if (edge_label && (!old || old.changes !== changes)) {
-        edges.splice(index < 0 ? edges.length : index, old ? 1 : 0, { label: checkPetname(edge_label), name, principal_pin: owner, changes });
+        edges.splice(index < 0 ? edges.length : index, old ? 1 : 0, { label: edge_label, name, principal_pin: owner, changes });
         dirty = true;
       }
       const pinned = found.petname !== null;
@@ -165,7 +241,6 @@ export class NamingBook {
       const label = checkPetname(op.label);
       if (shadow(pins, "DirectoryName", label, reviewed.owner)) throw new Error("That looks like another saved contact.");
       try {
-        if (!saved) await desk.open(undefined);
         pins = (await desk.pin(label)).pins;
       }
       catch { throw new Error("This contact or a similar name is already saved."); }

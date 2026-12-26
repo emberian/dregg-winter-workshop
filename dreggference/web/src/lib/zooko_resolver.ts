@@ -17,10 +17,20 @@ const global = /^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/i;
 const root = /^[a-f0-9]{64}$/i;
 const unsafe = /[\p{Cc}\p{Cf}\p{Cs}\p{Default_Ignorable_Code_Point}]/u;
 
+function directAddress(s: string): Extract<NameLocator, { kind: "Direct" }> | undefined {
+  if (/^(?:0x)?[0-9a-f]{64}$/i.test(s) || /^0x[0-9a-f]{40}$/i.test(s))
+    return { kind: "Direct", hex: s.replace(/^0x/i, "").toLowerCase() };
+  if (/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(s)) {
+    try { return { kind: "Direct", hex: address32(s) }; } catch { /* may still be a local label */ }
+  }
+}
+
 export function checkPetname(text: string): string {
   if (!text.trim() || unsafe.test(text) || new TextEncoder().encode(text).length > 256)
     throw new Error("Use a visible contact name of up to 256 bytes.");
-  return text.trim();
+  const value = text.trim();
+  if (/[~@:/]/.test(value) || directAddress(value)) throw new Error("Use a contact label without an address or locator.");
+  return value;
 }
 
 function pathOf(path: string[]) {
@@ -66,11 +76,8 @@ export function parseNameLocator(input: string): NameLocator {
     if (!owner || segments.length || !global.test(owner)) throw new Error("Use 3 to 63 letters, digits or hyphens. Start and end with a letter or digit.");
     return { kind: "GlobalHandle", handle: owner.toLowerCase() };
   }
-  if (/^(?:0x)?[0-9a-f]{64}$/i.test(s) || /^0x[0-9a-f]{40}$/i.test(s))
-    return { kind: "Direct", hex: s.replace(/^0x/i, "").toLowerCase() };
-  if (/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(s)) {
-    try { return { kind: "Direct", hex: address32(s) }; } catch { /* may still be a local label */ }
-  }
+  const address = directAddress(s);
+  if (address) return address;
   if (/[:/@]/.test(s)) throw new Error("Unknown locator. Prefix a local name with ~.");
   return { kind: "LocalPetname", label: checkPetname(s), explicit: false };
 }
@@ -105,8 +112,11 @@ export function shadow(pins: readonly Pin[], source: PhishingShadowRefusal["sour
   const skeleton = asciiSkeleton(label);
   for (const pin of pins) {
     if (pin.owner === owner) continue;
-    if (equal(pin.petname, label)) return { kind: "PhishingShadowRefusal", source, match: "exact" };
-    if (skeleton && asciiSkeleton(pin.petname) === skeleton) return { kind: "PhishingShadowRefusal", source, match: "confusable" };
+    for (const saved of [pin.petname, pin.name]) {
+      if (saved === null) continue;
+      if (equal(saved, label)) return { kind: "PhishingShadowRefusal", source, match: "exact" };
+      if (skeleton && asciiSkeleton(saved) === skeleton) return { kind: "PhishingShadowRefusal", source, match: "confusable" };
+    }
   }
 }
 
@@ -119,8 +129,8 @@ export type Route =
 
 export function resolveZooko(text: string, pins: readonly Pin[], edges: readonly EdgeName[]): Route {
   const loc = parseNameLocator(text);
-  if (loc.kind !== "LocalPetname" && loc.kind !== "GlobalHandle" && loc.kind !== "Direct") return loc;
-  const query = loc.kind === "LocalPetname" ? loc.label : loc.kind === "GlobalHandle" ? loc.handle : text.trim();
+  if (loc.kind !== "LocalPetname" && loc.kind !== "GlobalHandle") return loc;
+  const query = loc.kind === "LocalPetname" ? loc.label : loc.handle;
   const local = pins.find(p => equal(p.petname, query));
   const matches = edges.filter(e => equal(e.label, query));
   const explicit = loc.kind === "LocalPetname" && loc.explicit;
@@ -141,7 +151,6 @@ export function resolveZooko(text: string, pins: readonly Pin[], edges: readonly
     if (matches.some(e => e.principal_pin !== edge.principal_pin)) throw new Error("Several people use that label. Enter a verified handle.");
     return { kind: "EdgeName", name: edge.name, owner: edge.principal_pin };
   }
-  if (loc.kind === "Direct") return loc;
   if (!global.test(query)) throw new Error("No saved contact has that name.");
   return { kind: "DirectoryName", name: query.toLowerCase() };
 }

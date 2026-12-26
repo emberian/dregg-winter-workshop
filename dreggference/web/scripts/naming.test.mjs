@@ -6,11 +6,11 @@ import { createHash } from "node:crypto";
 import { MessageChannel, Worker } from "node:worker_threads";
 import { once } from "node:events";
 import { base58 } from "../wallet-ext/src/wire.ts";
-import { sealText, storeKey } from "../wallet-ext/src/vault.ts";
+import { openText, sealText, storeKey } from "../wallet-ext/src/vault.ts";
 import { Names } from "../wallet-ext/src/names.ts";
-import { asciiSkeleton, uts39AsciiSkeleton, parseNameLocator as parse, resolveZooko, shadow } from "../src/lib/zooko_resolver.ts";
-import { NamingBook, decryptBook, encryptBook } from "../src/lib/naming_book.ts";
-import { legacyKey, storedTurn } from "../src/lib/naming_storage.ts";
+import { checkPetname, asciiSkeleton, uts39AsciiSkeleton, parseNameLocator as parse, resolveZooko, shadow } from "../src/lib/zooko_resolver.ts";
+import { NamingBook } from "../src/lib/naming_book.ts";
+import { contactRoots, legacyKey, storedTurn } from "../src/lib/naming_storage.ts";
 
 const alice = "aa".repeat(32), bob = "bb".repeat(32);
 const pin = { petname: "Molly", name: "alice", owner: alice };
@@ -43,7 +43,7 @@ test("ASCII UTS #39 lookalikes and the wallet's stricter folds only block, never
   for (const [a, b] of [["molly", "rn0l1y"], ["Alice", "Ａ｜ісе"], ["Alice", "аlісе"], ["Alice", "a-Iice"], ["www", "vvvvvv"]])
     assert.equal(asciiSkeleton(a), asciiSkeleton(b));
   for (const source of ["DirectoryName", "EdgeName"]) {
-    for (const [label, match] of [["molly", "exact"], ["rn0l1y", "confusable"]]) {
+    for (const [label, match] of [["molly", "exact"], ["rn0l1y", "confusable"], ["alice", "exact"], ["a1ice", "confusable"]]) {
       assert.deepEqual(shadow([pin], source, label, bob), { kind: "PhishingShadowRefusal", source, match });
       assert.equal(shadow([pin], source, label, alice), undefined);
     }
@@ -58,28 +58,57 @@ test("Local pins, edges, directory and addresses resolve in priority order", () 
   assert.equal(resolveZooko("Friend", [pin], [edge]).kind, "EdgeName");
   assert.equal(resolveZooko("bob", [pin], [edge]).kind, "DirectoryName");
   assert.equal(resolveZooko(alice, [], []).kind, "Direct");
-  assert.equal(resolveZooko(alice, [{ ...pin, petname: alice }], []).kind, "LocalPetname");
-  assert.equal(resolveZooko(alice, [], [{ ...edge, label: alice }]).kind, "EdgeName");
+  for (const address of [alice, "0x" + alice, "0x" + alice.slice(0, 40), base58(alice), "1".repeat(32)]) {
+    assert.throws(() => checkPetname(" " + address + " "));
+    assert.throws(() => parse("~" + address));
+    assert.equal(resolveZooko(address, [{ ...pin, petname: address }], [{ ...edge, label: address }]).kind, "Direct");
+  }
   assert.equal(resolveZooko("molly", [pin], [{ ...edge, label: "Molly" }]).kind, "PhishingShadowRefusal");
   assert.equal(resolveZooko("@molly", [pin], [{ ...edge, label: "Molly" }]).kind, "DirectoryName");
   assert.equal(resolveZooko("rn0l1y", [pin], [{ ...edge, label: "rn0l1y" }]).kind, "PhishingShadowRefusal");
   assert.throws(() => resolveZooko("~unknown", [pin], []));
 });
 
-test("AES-256-GCM authenticates the book, edge cache, wallet and network", async () => {
+async function encryptBook(c, saved) {
+  return JSON.stringify(await sealText(c.key, "names/v2/" + c.scope, JSON.stringify(saved)));
+}
+
+function roots() {
+  return {
+    value: undefined,
+    async read() { return this.value; },
+    async commit(_, expected, next) {
+      if (this.value !== expected) throw new Error("changed");
+      this.value = next;
+    },
+  };
+}
+
+async function opened(c, value) {
+  const [head, body] = JSON.parse(value);
+  const anchor = JSON.parse(await openText(c.key, "names/anchor/v3/" + c.scope, head));
+  const saved = JSON.parse(await openText(c.key, "names/book/v3/" + c.scope + "/" + anchor.book_epoch, body));
+  return { ...anchor, saved };
+}
+
+test("The root authenticates the book, edge cache, epoch, wallet and network", async () => {
   const c = await custody(), saved = { book, edges: [edge] };
-  assert.equal(c.key.algorithm.length, 256);
-  assert.equal(c.key.extractable, false);
-  const sealed = await encryptBook(c, saved);
+  const r = reader(c);
+  await r.lookup("@alice", await encryptBook(c, saved));
+  const sealed = r.roots.value;
   for (const secret of [book.snapshot, book.digest, edge.label, edge.name, edge.principal_pin]) assert.ok(!sealed.includes(secret));
-  assert.deepEqual(await decryptBook(c, sealed), saved);
-  const value = JSON.parse(sealed);
-  assert.equal(atob(value.iv).length, 12);
-  assert.notEqual(JSON.parse(await encryptBook(c, saved)).iv, value.iv);
-  await assert.rejects(decryptBook(await custody(2), sealed));
-  await assert.rejects(decryptBook({ ...c, scope: "elsewhere/address" }, sealed));
-  value.ciphertext = (value.ciphertext.startsWith("A") ? "B" : "A") + value.ciphertext.slice(1);
-  await assert.rejects(decryptBook(c, JSON.stringify(value)));
+  const root = await opened(c, sealed);
+  assert.deepEqual(root.saved, saved);
+  assert.equal(root.book_epoch, 1);
+  assert.equal(root.book_digest, createHash("sha256").update(JSON.stringify(saved)).digest("hex"));
+  for (const other of [await custody(2), { ...c, scope: "different/address" }])
+    await assert.rejects(reader(other, {}, r.roots).lookup("@alice", null), /could not be opened/);
+  const [head, body] = JSON.parse(sealed);
+  const damage = x => ({ ...x, ciphertext: x.ciphertext.slice(2) });
+  for (const changed of [[damage(head), body], [head, damage(body)], [body, head]]) {
+    r.roots.value = JSON.stringify(changed);
+    await assert.rejects(r.lookup("@alice", null), /could not be opened/);
+  }
 });
 
 function storage() {
@@ -87,7 +116,7 @@ function storage() {
   return { getItem: k => entries.get(k) ?? null, setItem: (k, v) => entries.set(k, v), removeItem: k => entries.delete(k) };
 }
 
-function reader(c, found = {}) {
+function reader(c, found = {}, state = roots()) {
   const reads = [];
   const desk = {
     looks: [], names: 1, open: async b => {
@@ -100,34 +129,164 @@ function reader(c, found = {}) {
   const worker = new NamingBook(desk, async name => {
     reads.push(name);
     return { name, owner: bob, changes: "7", account: alice, payment: "pay", solana: bob, warning: null, petname: null, ...found };
-  }, c);
-  return { reads, worker, lookup: (text, sealed) => worker.handle({ op: { kind: "lookup", text }, storage: { ...empty, sealed } }) };
+  }, c, undefined, state);
+  return { roots: state, reads, worker, lookup: (text, sealed = null) => worker.handle({ op: { kind: "lookup", text }, storage: { ...empty, sealed } }) };
 }
 
-test("Global plaintext and scoped wallet history migrate once, only after durable write", async () => {
+// Node workers lack IndexedDB. Keep the request order and transactional
+// commit boundary, including an aborted compare-and-swap.
+function memoryDatabase(rows) {
+  return { open() {
+    const request = { result: { close() {}, transaction() {
+      let aborted = false, pending = 0;
+      const writes = new Map();
+      const tx = { abort() { aborted = true; tx.onabort(); }, objectStore() { return {
+        get(k) {
+          pending++;
+          const row = { result: rows.get(k) };
+          queueMicrotask(() => {
+            row.onsuccess?.();
+            if (!--pending && !aborted) {
+              for (const [key, value] of writes) rows.set(key, value);
+              tx.oncomplete();
+            }
+          });
+          return row;
+        },
+        put(v, k) { writes.set(k, v); }
+      }; } };
+      return tx;
+    } } };
+    queueMicrotask(() => request.onsuccess());
+    return request;
+  } };
+}
+
+function installDatabase(t, value) {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "indexedDB");
+  t.after(() => {
+    if (previous) Object.defineProperty(globalThis, "indexedDB", previous);
+    else delete globalThis.indexedDB;
+  });
+  Object.defineProperty(globalThis, "indexedDB", { configurable: true, value });
+}
+
+test("A wallet checkpoint refuses a missing, stale or substituted book across restarts", async t => {
+  const rows = new Map();
+  installDatabase(t, memoryDatabase(rows));
+  const c = await custody(), found = { owner: alice, petname: pin.petname };
+  const fresh = () => reader(c, found, contactRoots);
+  const key = "names/book/v3/" + c.scope, anchor = "names/anchor/v3/" + c.scope;
+  const old = await encryptBook(c, { book, edges: [] });
+  await fresh().lookup("@alice", old);
+  const first = rows.get(key), token = await contactRoots.read(c.scope);
+  await fresh().lookup("@alice");
+  const current = rows.get(key), checkpoint = rows.get(anchor);
+  await assert.rejects(contactRoots.commit(c.scope, token, token), /changed/);
+  rows.delete(key);
+  await assert.rejects(fresh().lookup("@alice", old), /could not be opened/);
+  rows.set(key, first);
+  await assert.rejects(fresh().lookup("@alice"), /could not be opened/);
+  const other = reader(c, found);
+  await other.lookup("@alice", await encryptBook(c, { book, edges: [edge] }));
+  await other.lookup("@alice");
+  rows.set(key, JSON.parse(other.roots.value)[1]); // same epoch and key, different digest
+  await assert.rejects(fresh().lookup("@alice"), /could not be opened/);
+  assert.deepEqual(rows.get(anchor), checkpoint);
+  rows.set(key, current);
+  rows.delete(anchor);
+  await assert.rejects(fresh().lookup("@alice"), /could not be opened/);
+  rows.set(anchor, checkpoint);
+  assert.equal((await fresh().lookup("@alice")).result.of.saved, true);
+});
+
+test("A blocked request cannot commit after reporting failure", async t => {
+  const events = [];
+  const request = { result: { close() { events.push("closed"); }, transaction() { events.push("opened"); } } };
+  installDatabase(t, { open: () => request });
+  const attempt = contactRoots.commit("scope", undefined, "new");
+  request.onblocked();
+  await assert.rejects(attempt, /contact store/);
+  request.onsuccess();
+  assert.deepEqual(events, ["closed"]);
+});
+
+test("Only authenticated books migrate, and only after a durable worker commit", async () => {
   const c = await custody();
-  for (const [key, old] of [[legacyKey, book], ["p/people", book], ["p/people", await sealText(c.key, "people", JSON.stringify(book))]]) {
-    const store = storage(), { worker } = reader(c);
-    store.setItem(key, JSON.stringify(old));
+  for (const key of [legacyKey, "p/people", "p/naming.v2"]) {
+    const store = storage(), { worker, roots } = reader(c);
     const turn = () => storedTurn(store, "p/", () => true, storage => worker.handle({ op: { kind: "contacts" }, storage }));
-    const set = store.setItem;
-    store.setItem = () => { throw new Error("quota"); };
-    await assert.rejects(turn(), /quota/);
-    assert.equal(store.getItem(key), JSON.stringify(old));
-    store.setItem = set;
-    const first = await turn(), sealed = store.getItem("p/naming.v2");
+    store.setItem(key, JSON.stringify(book));
+    await assert.rejects(turn(), /could not be opened/);
+    assert.equal(roots.value, undefined);
+    const old = key.endsWith("v2") ? await encryptBook(c, { book, edges: [] }) : JSON.stringify(await sealText(c.key, "people", JSON.stringify(book)));
+    store.setItem(key, old);
+    const save = roots.commit;
+    roots.commit = async () => { throw new Error("quota"); };
+    await assert.rejects(turn(), /commit/);
+    assert.equal(store.getItem(key), old);
+    roots.commit = save;
+    const first = await turn();
     assert.equal(store.getItem(key), null);
-    assert.equal((await decryptBook(c, sealed)).book.digest, book.digest);
     assert.deepEqual(first.contacts, [{ name: "alice", owner: alice }]);
+    assert.equal((await opened(c, roots.value)).saved.book.digest, book.digest);
+    const committed = roots.value;
+    store.setItem(key, old); // crash after the transactional commit but before cleanup
     assert.deepEqual(await turn(), first);
-    assert.equal(store.getItem("p/naming.v2"), sealed);
+    assert.equal(store.getItem(key), null);
+    assert.equal(roots.value, committed);
   }
-  const store = storage(), { worker } = reader(c);
-  store.setItem(legacyKey, JSON.stringify({ ...book, digest: bob }));
-  await assert.rejects(storedTurn(store, "p/", () => true, storage => worker.handle({ op: { kind: "contacts" }, storage })),
-    e => !e.message.includes(pin.petname));
-  assert.ok(store.getItem(legacyKey));
-  assert.equal(store.getItem("p/naming.v2"), null);
+});
+
+test("Page deletion, replacement and replay cannot reset pins, even across worker restart", async () => {
+  const c = await custody(), r = reader(c, { edge_label: "Friend" });
+  const old = await encryptBook(c, { book, edges: [] });
+  await r.lookup("@robert", old);
+  const committed = r.roots.value;
+  const restarted = reader(c, { edge_label: "Friend" }, r.roots);
+  for (const sealed of [null, old]) {
+    assert.equal((await restarted.lookup("@alice", sealed)).result.kind, "PhishingShadowRefusal");
+    assert.equal((await restarted.lookup("Friend", sealed)).result.of.via, "EdgeName");
+  }
+  for (const change of [{ sealed: await encryptBook(c, { book, edges: [] }) },
+    { previous: JSON.stringify(book) }, { legacy: JSON.stringify(book) }]) {
+    const reads = restarted.reads.length;
+    await assert.rejects(restarted.worker.handle({ op: { kind: "lookup", text: "@alice" }, storage: { ...empty, ...change } }), /ContactsRolledBack/);
+    assert.equal(restarted.reads.length, reads);
+  }
+  assert.equal(r.roots.value, committed);
+});
+
+test("A live worker refuses lost, older and conflicting roots, and stale concurrent turns", async () => {
+  const c = await custody(), r = reader(c, { owner: alice, petname: pin.petname });
+  await r.lookup("@alice", await encryptBook(c, { book, edges: [] }));
+  const first = r.roots.value;
+  await r.lookup("@alice");
+  const second = r.roots.value;
+  assert.equal((await opened(c, second)).book_epoch, 2);
+  const other = reader(c, { owner: alice, petname: pin.petname });
+  await other.lookup("@alice", await encryptBook(c, { book, edges: [edge] }));
+  await other.lookup("@alice");
+  for (const stale of [first, undefined, other.roots.value]) {
+    r.roots.value = stale;
+    await assert.rejects(r.lookup("@alice"), /ContactsRolledBack/);
+  }
+  r.roots.value = second;
+  const oldCommit = r.roots.commit;
+  r.roots.commit = async function (...args) { this.value = other.roots.value; return oldCommit.apply(this, args); };
+  await assert.rejects(r.lookup("@alice"), /commit/);
+  assert.equal(r.roots.value, other.roots.value);
+});
+
+test("Address labels and a lookalike of a saved handle cannot populate the edge cache", async () => {
+  const c = await custody(), sealed = await encryptBook(c, { book, edges: [] });
+  for (const edge_label of [alice, "0x" + alice, base58(alice), "a1ice"]) {
+    const r = reader(c, { edge_label });
+    const hit = await r.lookup("@robert", sealed);
+    assert.equal(hit.result.kind, "PhishingShadowRefusal");
+    assert.deepEqual((await opened(c, r.roots.value)).saved.edges, []);
+  }
+  assert.equal((await reader(c).lookup("@a1ice", sealed)).result.kind, "PhishingShadowRefusal");
 });
 
 test("Worker refuses before exposing endpoints, hides labels and revalidates cached edge owners", async () => {
@@ -145,12 +304,12 @@ test("Worker refuses before exposing endpoints, hides labels and revalidates cac
   assert.ok(!JSON.stringify(local).includes(pin.petname));
   assert.equal((await same.lookup("Friend", sealed)).result.kind, "PhishingShadowRefusal");
   const live = reader(c, { edge_label: "Friend" });
-  const cached = await live.lookup("@robert", await encryptBook(c, { book, edges: [] }));
-  assert.deepEqual((await decryptBook(c, cached.write)).edges, [edge]);
-  assert.equal((await live.lookup("Friend", cached.write)).result.of.via, "EdgeName");
+  await live.lookup("@robert", await encryptBook(c, { book, edges: [] }));
+  assert.deepEqual((await opened(c, live.roots.value)).saved.edges, [edge]);
+  assert.equal((await live.lookup("Friend")).result.of.via, "EdgeName");
   assert.equal((await reader(c, { edge_label: "rn0l1y" }).lookup("@robert", sealed)).result.kind, "PhishingShadowRefusal");
   await assert.rejects(live.worker.handle({ op: { kind: "save", label: "X", reviewed: { name: "robert", owner: alice, changes: "7" } },
-    storage: { ...empty, sealed } }), /again/);
+    storage: empty }), /again/);
 });
 
 test("Preview never queries the owner for unknown slots or sends the rendezvous secret", async () => {
@@ -184,8 +343,9 @@ test("The private lookup keeps both binary PIR rounds in Names and checks the pi
 test("Failed or superseded turns cannot export labels, replay a save or overwrite another tab", async () => {
   const c = await custody(), bad = async () => { throw new Error(pin.petname); };
   const safe = e => !e.message.includes(pin.petname);
-  const worker = new NamingBook({ open: async () => ({ pins: [] }), seal: bad, pins: bad, pin: async () => ({ pins: [pin] }) },
-    async () => ({ name: "alice", owner: alice, changes: "1", warning: null, petname: null }), c);
+  let first = true;
+  const worker = new NamingBook({ open: async () => ({ pins: [] }), seal: bad, pins: async () => { if (!first) return bad(); first = false; return { book }; }, pin: async () => ({ pins: [pin] }) },
+    async () => ({ name: "alice", owner: alice, changes: "1", warning: null, petname: null }), c, undefined, roots());
   await assert.rejects(worker.handle({ op: { kind: "seal", payment: "", seed: "" } }), safe);
   const reviewed = (await worker.handle({ op: { kind: "lookup", text: "@alice" }, storage: empty })).result.of;
   const save = () => worker.handle({ op: { kind: "save", reviewed, label: pin.petname }, storage: empty });
@@ -194,7 +354,7 @@ test("Failed or superseded turns cannot export labels, replay a save or overwrit
   const store = storage();
   await assert.rejects(storedTurn(store, "p/", () => true, async () => {
     store.setItem("p/naming.v2", "other");
-    return { write: "stale" };
+    return { migrated: true };
   }), /changed/);
   assert.equal(store.getItem("p/naming.v2"), "other");
 });
@@ -216,6 +376,7 @@ async function namingWorker(t, options) {
     import { parentPort } from "node:worker_threads";
     import { readFile } from "node:fs/promises";
     globalThis.self = globalThis;
+    globalThis.indexedDB = (${memoryDatabase.toString()})(new Map());
     globalThis.fetch = async url => {
       if (!url.endsWith("/names.wasm?url")) throw new Error("Unexpected network request.");
       return new Response(await readFile(new URL(${JSON.stringify(wasm.href)})), { headers: { "Content-Type": "application/wasm" } });
@@ -244,12 +405,15 @@ if (existsSync(wasm)) test("The naming worker migrates and removes a real names.
   // One DRGPNB01 record, layout defined in oblivious-naming/src/persistence.rs.
   const data = Buffer.concat([Buffer.from("DRGPNB01"), Buffer.from([1, 0, 0, 0, 5, 0, 5, 0]),
     Buffer.from(alice, "hex"), Buffer.alloc(50, 7), Buffer.alloc(16), Buffer.from("Mollyalice")]);
-  const legacy = JSON.stringify({ digest: createHash("sha256").update(data).digest("hex"), snapshot: data.toString("hex") });
-  const { write, result } = await call({ kind: "contacts" }, { ...empty, legacy });
+  const legacy = JSON.stringify(await sealText(key.key, "people", JSON.stringify({
+    digest: createHash("sha256").update(data).digest("hex"), snapshot: data.toString("hex")
+  })));
+  const { migrated, result } = await call({ kind: "contacts" }, { ...empty, legacy });
   assert.deepEqual(result.contacts, [{ name: "alice", owner: alice }]);
-  assert.equal((await decryptBook(key, write)).book.snapshot, data.toString("hex"));
-  const removed = await call({ kind: "remove", owner: alice }, { ...empty, sealed: write });
-  assert.deepEqual((await call({ kind: "contacts" }, { ...empty, sealed: removed.write })).result.contacts, []);
+  assert.equal(migrated, true);
+  assert.deepEqual((await call({ kind: "contacts" }, empty)).result.contacts, result.contacts);
+  await call({ kind: "remove", owner: alice }, empty);
+  assert.deepEqual((await call({ kind: "contacts" }, { ...empty, legacy })).result.contacts, []);
 });
 
 if (existsSync(wasm)) test("A transferred registration job produces a checked zero-reveal transaction", { timeout: 90_000 }, async t => {

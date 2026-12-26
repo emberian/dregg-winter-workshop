@@ -90,7 +90,8 @@ export class NamingClient {
   }
 
   async migrate() {
-    if (this.session && (localStorage.getItem(legacyKey) !== null || localStorage.getItem(this.session.prefix + "people") !== null))
+    if (this.session && (localStorage.getItem(legacyKey) !== null || localStorage.getItem(this.session.prefix + "people") !== null ||
+        localStorage.getItem(this.session.prefix + "naming.v2") !== null))
       await this.contacts({ kind: "contacts" });
   }
 
