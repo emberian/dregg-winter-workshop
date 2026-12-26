@@ -262,6 +262,10 @@ impl<R: L1Rpc> PreparedPayout<'_, R> {
         &self.all
     }
 
+    pub(crate) fn lands_accounts(&self) -> bool {
+        matches!(self.tree, PayoutTree::Legacy(_))
+    }
+
     pub(crate) fn pay(&self, index: usize, landing: Option<(&Address, &[u8])>) -> Result<u64, String> {
         match &self.tree {
             PayoutTree::Clean(_) if landing.is_some() => Err("this action requires the legacy vault".into()),

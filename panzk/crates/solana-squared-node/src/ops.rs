@@ -754,6 +754,27 @@ pub(crate) fn pay_out(l1: &SolanaRpcL1Client, node: &str, seq: u64, lamports_onl
     Ok(Some(all.payout().last))
 }
 
+/// Custody leaves pay account exits and returned deposits as native lamports.
+/// Only the legacy vault can install account bytes or restore a shell.
+#[derive(Debug, PartialEq, Eq)]
+enum NativePayout<'a> {
+    Lamports,
+    Land(&'a Held),
+    RestoreShell,
+}
+
+fn native_payout<'a>(lands_accounts: bool, exit: &Exit, accounts: &'a BTreeMap<[u8; 32], Held>, shell: bool) -> NativePayout<'a> {
+    if lands_accounts {
+        if let Some(a) = accounts.get(&exit.recipient).filter(|_| exit.kind == ACCOUNT) {
+            return NativePayout::Land(a);
+        }
+        if shell {
+            return NativePayout::RestoreShell;
+        }
+    }
+    NativePayout::Lamports
+}
+
 /// Have L1 pay the exits of `batch`, which it settled at once, with the `accounts` that come out in them. Whoever does this pays the fees and adds nothing to what anybody is paid: Solana opens
 /// an address with the rent of an account or more, so an exit of less to an address with nothing at it waits there, for whoever has the address to put something at it. That is no failure.
 /// With `lamports_only` accounts and calls stay where they are too: landing an account costs who does it the account's rent.
@@ -784,17 +805,17 @@ pub(crate) fn pay_exits<R: L1Rpc>(batch: &PreparedPayout<'_, R>, accounts: &BTre
                 .map_err(|err| format!("exit {index}, {} units of the token {mint}: {err}. {to} has them at its associated token account, which has to be open", e.amount))?;
             return Ok(format!("exit {index}: {} units of the token {mint}, to the token account of {to} ({units} units)", e.amount));
         }
-        let (has, shell) = there[&to];
-        let (payment, what) = if let Some(a) = accounts.get(&e.recipient).filter(|_| e.kind == ACCOUNT) {
-            (batch.pay(index, Some((&a.owner, &a.data))), "the account")
-        } else if e.kind == CALL {
+        if e.kind == CALL {
             return Err(format!("exit {index} is a call for the program {to}: whoever has its accounts makes it"));
-        } else if shell {
-            (batch.pay(index, Some((&[0; 32], &[]))), "back, the account in")
-        } else if e.recipient != SETTLER && has.saturating_add(e.amount) < least {
-            return Ok(format!("exit {index}: {} lamports wait for {to}, which has {has}: Solana opens an address with {least} or more", e.amount));
-        } else {
-            (batch.pay(index, None), "to")
+        }
+        let (has, shell) = there[&to];
+        let (payment, what) = match native_payout(batch.lands_accounts(), e, accounts, shell) {
+            NativePayout::Land(a) => (batch.pay(index, Some((&a.owner, &a.data))), "the account"),
+            NativePayout::RestoreShell => (batch.pay(index, Some((&[0; 32], &[]))), "back, the account in"),
+            NativePayout::Lamports if e.recipient != SETTLER && has.saturating_add(e.amount) < least => {
+                return Ok(format!("exit {index}: {} lamports wait for {to}, which has {has}: Solana opens an address with {least} or more", e.amount));
+            }
+            NativePayout::Lamports => (batch.pay(index, None), "to"),
         };
         let units = payment.map_err(|err| format!("exit {index}, {} lamports, {what} {to}: {err}", e.amount))?;
         there.insert(to, (has.saturating_add(e.amount), shell));
@@ -1163,6 +1184,25 @@ fn escape_below(
 mod tests {
     use super::*;
     use crate::cli::{KeygenOptions, generate_cluster_configs};
+
+    #[test]
+    fn custody_pays_native_exits_even_with_account_data_or_a_shell() {
+        let to = [7; 32];
+        let accounts = BTreeMap::from([(to, Held { owner: [8; 32], data: vec![1, 2, 3], mark: 1 })]);
+        let account = Exit { kind: ACCOUNT, data: [1, 2, 3, 4], ..Exit::pay(to, 600) };
+        let back = Exit { kind: BACK, ..Exit::pay(to, 700) };
+        let value = Exit::pay(to, 800);
+        for shell in [false, true] {
+            for e in [&account, &back, &value] {
+                assert_eq!(native_payout(false, e, &accounts, shell), NativePayout::Lamports);
+            }
+            assert_eq!(native_payout(true, &account, &accounts, shell), NativePayout::Land(&accounts[&to]));
+            for e in [&back, &value] {
+                let expected = if shell { NativePayout::RestoreShell } else { NativePayout::Lamports };
+                assert_eq!(native_payout(true, e, &accounts, shell), expected);
+            }
+        }
+    }
 
     fn bad(l: &[(Found, String)]) -> Vec<&str> {
         l.iter().filter(|f| f.0 == Found::Bad).map(|f| f.1.as_str()).collect()
