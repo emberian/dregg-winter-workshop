@@ -60,6 +60,8 @@ mod cipher;
 pub mod dirfree;
 #[path = "slot_encrypt/field.rs"]
 mod field;
+#[path = "slot_encrypt/ggm_envelope.rs"]
+pub mod ggm_envelope;
 #[path = "slot_encrypt/index.rs"]
 mod index;
 #[path = "slot_encrypt/proof.rs"]
@@ -81,6 +83,20 @@ pub use block::{Entry, Invalid, KeyPart, Opened, Settled, release_len, settle};
 pub use dirfree::{
     AuthenticatedRelease, BatchTracker, DirFreeError, DirectoryFreeWitness, EpochTree, FullRelease,
     SilentColumn, SlotSpec, build_directory_free_witness,
+};
+#[cfg(feature = "full")]
+pub use ggm_envelope::{
+    AttestedSeatRegistration, chaumian_voprf, verify_seat_hardware_attestation,
+};
+pub use ggm_envelope::{
+    BlindTicketToken, CombinatorialLeg, DomainCapError, DomainCapPolicy, DomainCapSummary,
+    GGM_AEAD_TAG_BYTES, GGM_COMPACT_WRAP_BYTES, GGM_SHARED_C1_BYTES, GGM_SMALL_WRAP_BYTES,
+    GGM_TAPE_BYTES, GgmEnvelopeError, GgmTicketMaster, GgmWrapProfile, PreFetchedTicket,
+    SealedPayload, SeatFailureDomain, SeatTeeVendor, SingleUseTicketColumn,
+    SingleUseTicketEnvelope, SpentTicketSerialSet, TicketSlabTree, canonical_ggm_tape,
+    open_single_use_ticket, reopen_single_use_ticket, seal_single_use_ticket,
+    seat_attestation_report_data, single_use_ticket_id, verify_all_ticket_columns,
+    verify_single_use_column,
 };
 pub use index::ChallengeCode;
 use ring::{D, Poly, Ring};
@@ -202,6 +218,8 @@ pub struct Epoch {
 pub const EPOCH_SLOTS: usize = 256;
 /// Module rank of the specified parameter set.
 pub const RANK: usize = 5;
+/// Module rank of single-use GGM common-matrix envelopes (`4 * 256 * 14 / 8 = 1,792 B` `c_1`).
+pub const GGM_RANK: usize = 4;
 
 /// What a member posts for an epoch: one pair per slot, in slot order, and
 /// one proof that every slot's a-column is a sum of 3 ternary MLWE samples
@@ -237,6 +255,12 @@ impl Setup {
     /// 2048). The seed is public and independent of the members' keys.
     pub fn new(seed: Hash, n: usize) -> Result<Self, Error> {
         Self::with_rank(seed, n, RANK)
+    }
+
+    /// Rank-4 common-matrix setup for single-use GGM ticket envelopes (`1,792 B` `c_1`,
+    /// `2,062 B` header at `N = 27`, `2,432 B` header at `N = 64`, `N_lat = 1,024`).
+    pub fn new_single_use(seed: Hash, n: usize) -> Result<Self, Error> {
+        Self::with_rank(seed, n, GGM_RANK)
     }
 
     fn with_rank(seed: Hash, n: usize, k: usize) -> Result<Self, Error> {

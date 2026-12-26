@@ -88,6 +88,8 @@ pqtr-sched = { git = "https://github.com/emberian/pqtr", rev = "756c413fcb9c4c6e
 pqtr-core = { git = "https://github.com/emberian/pqtr", rev = "756c413fcb9c4c6eb1c6316c92536dfdeed498f9", optional = true }
 # The envelopes of a queue's hidden entries (`solana_squared::sealed_queue`), with the version `pqtr` has.
 libcrux-ml-kem = { version = "0.0.13", default-features = false, features = ["mlkem768"], optional = true }
+# The attestations of a seat's enclave (`solana_squared::slot_encrypt::ggm_envelope`).
+tee-verify-core = { workspace = true, optional = true }
 # L1 in this process (`solana_squared::devnet`), and a post-quantum wallet's device keys for its demonstration.
 litesvm = { version = "0.18.3", optional = true }
 ml-dsa = { version = "0.1.1", default-features = false, features = ["alloc"], optional = true }
@@ -169,6 +171,7 @@ full = [
     "dep:pqtr-sched",
     "dep:pqtr-core",
     "dep:libcrux-ml-kem",
+    "dep:tee-verify-core",
 ]
 # The `solana_squared` program: the L1 vault in LiteSVM beside the engine.
 devnet = [
