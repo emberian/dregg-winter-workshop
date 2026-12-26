@@ -2,7 +2,7 @@
 // What the wallet can still name after an answer was lost or a page was closed. A node and Solana are played. `node --test wallet-ext/tests/`
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { Ledger, kept, stillIn, inItsBatch } from "../src/ledger.ts";
+import { Ledger, kept, stillIn, inItsBatch, atItsNonce } from "../src/ledger.ts";
 import { Names } from "../src/names.ts";
 import { Node } from "../src/node.ts";
 
@@ -380,6 +380,30 @@ test("what is signed for a batch is made again while others close batches first,
   await assert.rejects(inItsBatch(async () => "5", none, wrong, none), /more than the account has/); assert.equal(made, 1);
   made = 0; const forged = async () => { made++; throw new Error("The node: claim 0: the key's signature"); };
   await assert.rejects(inItsBatch(async () => "5", none, forged, none), /the key's signature/); assert.equal(made, 4);
+});
+
+test("what another producer may have is signed again at the nonce that it was signed with first, and at no other", async () => {
+  const { Unanswered } = await import("../src/node.ts"), none = async () => {};
+  const may = why => new Unanswered("The node: it may have run: the other producers have it as well. Look at the account before it is signed again. Here it is refused: " + why);
+  // The ledger runs a signature whose nonce is the account's. `on(n, act)` is what becomes of each that is sent.
+  const run = async (on, n = { slot: 5, nonce: 7, ran: [], signed: [] }) => {
+    const got = await atItsNonce(async () => String(n.slot), async () => { n.slot++; }, async () => String(n.nonce), async () => { n.signed.push(n.nonce); return { nonce: n.nonce }; }, async act => on(n, act), none).catch(e => e);
+    return { n, got };
+  };
+  const take = (n, act) => { assert.equal(act.nonce, n.nonce); n.ran.push(act.nonce); n.nonce++; return "done"; };
+  // It ran nowhere: another batch closed first, and the next try is taken.
+  const missed = await run((n, act) => { if (n.signed.length < 3) { n.slot++; throw may("claim 1: the key's signature"); } return take(n, act); });
+  assert.equal(missed.got, "done"); assert.deepEqual(missed.n.signed, [7, 7, 7]); assert.deepEqual(missed.n.ran, [7]);
+  // Another producer ran the first: nothing is sent at the nonce after it.
+  const ran = await run((n, act) => { take(n, act); n.slot++; throw may("claim 1: the key's signature"); });
+  assert.ok(ran.got instanceof Unanswered); assert.deepEqual(ran.n.ran, [7]);
+  // The same, while the second is on its way.
+  const race = await run((n, act) => { if (n.signed.length === 2) take(n, { nonce: 7 }); n.slot++; throw may("claim 1: the key's signature"); });
+  assert.ok(race.got instanceof Unanswered); assert.deepEqual(race.n.ran, [7]); assert.equal(race.n.signed.filter(x => x === 7).length, 2);
+  // Never taken and never ruled out: it does not say that nothing was done. What did not answer at all, or was refused for something else, is not signed again.
+  const never = await run(n => { n.slot++; throw may("claim 1: the key's signature"); });
+  assert.ok(never.got instanceof Unanswered); assert.deepEqual(never.n.ran, []);
+  for (const e of [new Unanswered("The node does not answer."), may("more than the account has")]) { const { n, got } = await run(() => { throw e; }); assert.equal(got, e); assert.equal(n.signed.length, 1); }
 });
 
 test("a cleared escrow outlives expiry and both spent inputs, and can be collected from sealed activity", async () => {
