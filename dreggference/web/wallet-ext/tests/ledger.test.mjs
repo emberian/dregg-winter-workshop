@@ -32,9 +32,11 @@ function played(net, list = []) {
     }
     if (net.down) throw new TypeError("fetch failed");
     if (pathname === "/state") return say({ batches: String(net.batches), slot: "9", commitment: "s", light: "00", of: null, pool: null, window: [], ...net.state });
+    if (pathname === "/next") return say({ seq: String(net.batches), slot: String(net.batches + 6) });
     if (pathname === "/flow-settle") return say(net.settle(JSON.parse(init.body)));
     if (pathname.startsWith("/light/account/")) return say({ package_hex: "00", owner_hex: null, data_hex: null, number: "0", escape: { signer: "00" } });
     if (pathname.startsWith("/light/batch/")) return say({ header_hex: "00", exits: net.exits[Number(pathname.split("/").pop())] ?? [] });
+    if (net.refuses?.length && init?.body) { net.batches++; return new Response(JSON.stringify({ error: net.refuses.shift() }), { status: 400 }); }
     if (init?.method === "POST" || init?.body) { net.taken = JSON.parse(init.body); net.onTaken?.(); return say({ seq: String(net.batches - 1) }); }
     return new Response(JSON.stringify({ error: "no such thing here" }), { status: 404 });
   };
@@ -139,6 +141,17 @@ test("a withdrawal whose answer was lost is found, and its payout can be claimed
   assert.deepEqual(exits.map(e => [e.seq, e.to, e.lamports, e.claimed]), [["4", PAID, "1000000", false]]);
   const [found] = store.get("activity");
   assert.deepEqual([found.status, found.exit.index, "leaving" in found && found.leaving !== undefined], ["done", 1, false]);
+});
+
+test("a withdrawal is signed again when another batch closed first, as one transaction, and is paid once", async () => {
+  const net = { batches: 4, exits: {}, refuses: ["claim 0: the key's signature", "it may have run: the other producers have it as well. Look at the account before it is signed again. Here it is refused: claim 0: the key's signature"] };
+  net.onTaken = () => { net.batches++; net.exits[net.batches - 1] = [pays(1_000_000)]; };
+  const { ledger, wallet, store } = played(net), asked = [];
+  wallet.approve = async r => { asked.push(r.leg); return { signature: "aa" }; };
+  assert.equal((await ledger.withdraw(1_000_000n, base58)).exit.lamports, "1000000");
+  assert.deepEqual(asked.map(l => [l.slot, l.nonce]), [["10", "1"], ["11", "1"], ["12", "1"]]);
+  assert.equal(new Set(asked.map(l => l.tx.step.salt)).size, 1);
+  assert.equal(store.get("activity").length, 1);
 });
 
 test("one that the node never took is let go after the batches that could have it", async () => {

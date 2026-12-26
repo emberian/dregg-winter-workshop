@@ -1418,13 +1418,17 @@ export class Ledger {
           return BigInt(seq);
         });
       }
-      const a = await this.#mine(), salt = [...crypto.getRandomValues(new Uint8Array(32))].map(x => x.toString(16).padStart(2, "0")).join("");
       this.#checked(n, s);
-      const signed = await this.wallet.approve({ leg: { ledger: "step", scheme: "ed25519", under: { signer: { key: me } }, key: here + "00".repeat(18), nonce: a.nonce, slot: BigInt(s.slot) + 1n, state: { same: a.commitment },
-        deltas: [{ asset: "0", delta: -(lamports + FEE) }], tx: { step: { salt, exits: [{ to, lamports }], keys: [here] } } } });
+      // One salt for all the tries: they are one transaction, which the ledger does once.
+      const salt = [...crypto.getRandomValues(new Uint8Array(32))].map(x => x.toString(16).padStart(2, "0")).join("");
       return this.#leaves(id, node, n, to, lamports, async () => {
-        const { seq } = await node.submit({ kind: "transfer_or_exit", salt: words(salt), from: words(here), from_new_commitment: words(a.commitment.slice(0, 64)), to: null, to_new_commitment: null, exit_recipient_hex: to,
-          lamports: new U64(lamports), asset: new U64(0n), token_amount: new U64(0n), fee: new U64(FEE), auth_hex: signed.signature, signer_pubkey_hex: me });
+        const { seq } = await atItsNonce(() => this.#due(node), slot => this.#after(node, slot), async () => (await this.#mine()).nonce, async () => {
+          const a = await this.#mine(), { slot } = await node.next();
+          const signed = await this.wallet.approve({ leg: { ledger: "step", scheme: "ed25519", under: { signer: { key: me } }, key: here + "00".repeat(18), nonce: a.nonce, slot, state: { same: a.commitment },
+            deltas: [{ asset: "0", delta: -(lamports + FEE) }], tx: { step: { salt, exits: [{ to, lamports }], keys: [here] } } } });
+          return { kind: "transfer_or_exit", salt: words(salt), from: words(here), from_new_commitment: words(a.commitment.slice(0, 64)), to: null, to_new_commitment: null, exit_recipient_hex: to,
+            lamports: new U64(lamports), asset: new U64(0n), token_amount: new U64(0n), fee: new U64(FEE), auth_hex: signed.signature, signer_pubkey_hex: me };
+        }, act => node.submit(act));
         await this.#until(node, n, BigInt(seq));
         return BigInt(seq);
       });
