@@ -21,16 +21,24 @@ const MAY_HAVE_RUN = "it may have run";
 /** Something that says nothing of the request itself: it was let through by nobody, or nobody knows what became of it. */
 export class Unanswered extends Error {}
 
+/** What a node says of the ledger while it has not yet taken in the batch that L1 has just settled (`core.rs`, `lacks_state`). A moment later it answers. */
+const NOT_YET = /the state of this ledger yet: ask again$/;
+
 async function asked(url: string, what: string, body: string | undefined, wait: number): Promise<Record<string, unknown>> {
-  let r: Response;
-  try {
-    r = await fetch(url, { cache: "no-store", credentials: "omit", referrerPolicy: "no-referrer", redirect: "error", signal: AbortSignal.timeout(wait),
-      ...(body === undefined ? {} : { method: "POST", headers: { "content-type": "application/json" }, body }) });
-  } catch (e) { throw new Unanswered(what + (e instanceof DOMException && e.name === "TimeoutError" ? " did not answer in time." : " does not answer.")); }
-  const v: unknown = await r.json().catch(() => undefined);
-  if (!v || typeof v !== "object") throw new Unanswered(`${what} answered ${r.status} and nothing that can be read.`);
-  if (typeof (v as { error?: unknown }).error === "string" && (r.status === 429 || r.status >= 500 || (v as { error: string }).error.startsWith(MAY_HAVE_RUN))) throw new Unanswered(what + ": " + (v as { error: string }).error);
-  return v as Record<string, unknown>;
+  for (let asks = 1; ; asks++) {
+    let r: Response;
+    try {
+      r = await fetch(url, { cache: "no-store", credentials: "omit", referrerPolicy: "no-referrer", redirect: "error", signal: AbortSignal.timeout(wait),
+        ...(body === undefined ? {} : { method: "POST", headers: { "content-type": "application/json" }, body }) });
+    } catch (e) { throw new Unanswered(what + (e instanceof DOMException && e.name === "TimeoutError" ? " did not answer in time." : " does not answer.")); }
+    const v: unknown = await r.json().catch(() => undefined);
+    if (!v || typeof v !== "object") throw new Unanswered(`${what} answered ${r.status} and nothing that can be read.`);
+    const error = (v as { error?: unknown }).error;
+    // The node asks to be asked again, so a reading is: a page that showed this as an error would drop what it shows, and a form with it. What is sent is not sent twice.
+    if (body === undefined && asks < 8 && typeof error === "string" && NOT_YET.test(error)) { await new Promise(done => setTimeout(done, 250)); continue; }
+    if (typeof error === "string" && (r.status === 429 || r.status >= 500 || error.startsWith(MAY_HAVE_RUN))) throw new Unanswered(what + ": " + error);
+    return v as Record<string, unknown>;
+  }
 }
 
 /** A 64-bit number that goes into a node's JSON as a number: JavaScript's lose the low digits. */

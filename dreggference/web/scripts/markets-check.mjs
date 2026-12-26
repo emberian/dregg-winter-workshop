@@ -22,7 +22,8 @@ const NODE = arg("--node"), shots = arg("--shots"), dist = arg("--dist") ?? join
 if (!NODE) throw new Error("Name the network's light client with --node.");
 if (shots) await mkdir(shots, { recursive: true });
 const began = Date.now(), say = s => console.log(((Date.now() - began) / 1000).toFixed(1).padStart(6) + " s  " + s);
-const ask = async path => { const v = await (await fetch(NODE + path)).json(); if (v.error) throw new Error(v.error); return v.ok; };
+// The light client says "ask again" of an account in a batch that it has not followed yet.
+const ask = async path => { for (let tries = 1; ; tries++) { const v = await (await fetch(NODE + path)).json(); if (!v.error) return v.ok; if (tries === 20 || !/ask again/.test(v.error)) throw new Error(v.error); await new Promise(r => setTimeout(r, 500)); } };
 // Long, for a machine that is busy with other work.
 const until = async (what, f, within = 300_000) => { for (const end = Date.now() + within; Date.now() < end; await new Promise(r => setTimeout(r, 200))) { const x = await f(); if (x) return x; } throw new Error(what + ": not in time"); };
 
@@ -39,18 +40,24 @@ async function visitor(who, does) {
   await context.addInitScript(node => { localStorage.setItem("solana2/node", node); }, NODE);
   const page = await context.newPage(), errors = [];
   // The wallet signs an order again that came a batch too late, and the browser notes the first answer. For a picture Playwright gives WebKit a style that the page does not allow.
-  page.on("console", m => { if (m.type() === "error" && !/status of 4(00|29)/.test(m.text()) && !(shots && /^Refused to apply a stylesheet/.test(m.text()))) errors.push(m.text()); });
+  // A node that stands alone has no list of relays, and the page asks every node for one.
+  const alone = url => new URL(url).pathname.endsWith("/relays");
+  page.on("console", m => { if (m.type() === "error" && !/status of 4(00|29)/.test(m.text()) && !(/status of 404/.test(m.text()) && alone(m.location().url)) && !(shots && /^Refused to apply a stylesheet/.test(m.text()))) errors.push(m.text()); });
   page.on("pageerror", e => errors.push(String(e)));
   /** What the node refused, and why: the console has only that it did. */
   const refused = [];
-  page.on("response", async r => { if (r.status() >= 400) refused.push(`${new URL(r.url()).pathname} ${r.status()}: ${await r.text().catch(() => "")} <- ${(r.request().postData() ?? "").slice(0, 40)}`); });
+  page.on("response", async r => { if (r.status() >= 400 && !(r.status() === 404 && alone(r.url()))) refused.push(`${new URL(r.url()).pathname} ${r.status()}: ${await r.text().catch(() => "")} <- ${(r.request().postData() ?? "").slice(0, 40)}`); });
   const panel = name => page.getByRole("region", { name, exact: true });
   const said = async (at, button, says) => {
-    await at.getByRole("button", { name: button, exact: true }).click();
     const out = at.locator(".go", { has: page.getByRole("button", { name: button, exact: true }) }).locator(".outcome");
-    const text = await until(who + ": " + button, async () => ["done", "failed"].includes(await out.getAttribute("data-is").catch(() => "")) && out.innerText(), 300_000);
-    assert.match(text, says);
-    return text;
+    for (let presses = 1; ; presses++) {
+      await at.getByRole("button", { name: button, exact: true }).click();
+      const text = await until(who + ": " + button, async () => ["done", "failed"].includes(await out.getAttribute("data-is").catch(() => "")) && out.innerText(), 300_000);
+      // A sealed order whose round closed without it is not sealed again by the wallet: the visitor is told, and presses again.
+      if (presses < 4 && /was not admitted for that round and was not re-sealed automatically/.test(text)) { step("a sealed order missed its round, and is placed again"); continue; }
+      assert.match(text, says);
+      return text;
+    }
   };
 
   /** Press, and wait until it is so at the node. What the page says of a failure ends the wait. */
@@ -86,8 +93,9 @@ async function visitor(who, does) {
     }
   }
   // A signature is for one batch and one state of the account. Where others closed that batch first the node refuses it and the wallet signs again: that, and nothing
-  // else, may be refused, beside what one address asks at once: all visitors of a run share one.
-  const again = refused.filter(r => /\/market 400: .*(signature|closed|a nullifier's insertion)|\/submit 400: .*not the lane of batch| 429: .*sending too much at once/.test(r)), others = refused.filter(r => !again.includes(r));
+  // else, may be refused, beside what one address asks at once (all visitors of a run share one) and an account that the light client does not have yet in the batch
+  // that was just made, which it says to ask for again.
+  const again = refused.filter(r => /\/market 400: .*(signature|closed|a nullifier's insertion)|\/submit 400: .*(not the lane of batch|locked without it: seal it for the next)| 429: .*sending too much at once| 400: .*does not have the state of this ledger yet: ask again/.test(r)), others = refused.filter(r => !again.includes(r));
   if (refused.length) say(who + ": refused:\n" + refused.join("\n"));
   assert.deepEqual(others, []);
   assert.deepEqual(errors.filter(e => !/status of 4(00|29)/.test(e)), []);

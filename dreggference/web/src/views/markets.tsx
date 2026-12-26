@@ -454,12 +454,15 @@ function Order(p: { chain: Chain; session: Session; ready: boolean; all: All; bo
     const l = least();
     if (!l) throw new Error("No whole fill at this amount and limit.");
     // The snapshot omits the venue's accumulated fee balances. Check that it can still take this order.
-    const ledger = p.session.ledger(), book = p.book, sale = sell(), quoted = q(), batches = p.chain.state()?.batches;
+    const ledger = p.session.ledger(), book = p.book, sale = sell(), quoted = q();
     const bound = at === undefined ? undefined : venueLimit(at);
     const venue = book === null ? { venue: "clmm" } : { venue: "book", address: book };
     const answer = await p.chain.node().marketQuote<{ pays: string }>({ ...venue, sell: sale, amount: String(n) });
-    if (!mounted || ledger !== p.session.ledger() || batches !== p.chain.state()?.batches || quoted !== q() || l !== least() ||
-        !quoted || BigInt(answer.pays) !== quoted.pays) throw new Error("The order or quote changed. Review it again.");
+    // What is sent is what was shown: the same quote on the page now, and the same from the node. A batch that came meanwhile and left both as they were changes nothing:
+    // on a busy network one comes every few seconds, and the quote is a new object with each.
+    const now = q();
+    if (!mounted || ledger !== p.session.ledger() || l !== least() || !quoted || now?.pays !== quoted.pays || now.crosses !== quoted.crosses ||
+        BigInt(answer.pays) !== quoted.pays) throw new Error("The order or quote changed. Review it again.");
     return p.session.act(x => x.trade(book, sale, n, l, bound));
   });
   const gives = () => sell() ? TOKEN : "SOL", gets = () => sell() ? "SOL" : TOKEN;
