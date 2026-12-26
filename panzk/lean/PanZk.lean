@@ -315,6 +315,7 @@ import PanZk.ZkLean.KernelPreludeLogic
 import PanZk.ZkLean.KernelPreludeModel
 import PanZk.ZkLean.KernelPreludeConsistency
 import PanZk.ZkLean.KernelGrammar
+import PanZk.ZkLean.ZkLeanTraceReceiver
 import PanZk.ZkLean.KernelDen
 import PanZk.ZkLean.VaultFloorEnv
 import PanZk.ZkLean.VaultFloorValues
