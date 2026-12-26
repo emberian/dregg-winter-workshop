@@ -1,9 +1,10 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import SolanaLift.Cfg.Gates
+import SolanaLift.Cfg.Interest
 import SolanaLift.Cfg.Codec
 import SolanaLift.Path.RunDump
 
-/-! Registration and witness export for the conditional return regions.
+/-! Registration and witness export for the conditional return and accrual regions.
 The registration is a function of the ELF alone. Unsupported programs
 are refused before a witness can be exported. -/
 namespace SolanaLift.Cfg
@@ -78,15 +79,27 @@ def witness (k : Codec.Key) (d : Run) : Except String Codec.Witness := do
 
 end Branch
 
+/-- Resolve the program at registration, before opening the mapped input.
+Keep the witness generator paired with exactly the registration it uses. -/
+def registration (elf : ByteArray) (im : LoadedElf) (p : VerifiedProgram) :
+    Except String (Codec.Key × (Run → Except String Codec.Witness)) := do
+  match Branch.key elf im p with
+  | .ok k => return (k, Branch.witness k)
+  | .error _ =>
+    match Interest.key elf im p with
+    | .ok k => return (k, Interest.witness k)
+    | .error _ => throw "unsupported sBPF CFG program"
+
 def buildKey (elf : ByteArray) : Except String ByteArray := do
   let .ok im := parseElf elf | throw "cannot relocate sBPF ELF"
   let .ok p := verifyProgramWithConfig im.version im.text im.entryPc (AgaveConfig.forElf im true)
     | throw "program verification failed"
-  return (← Branch.key elf im p).encode
+  return (← registration elf im p).1.encode
 
 def buildWitness (d : Run) : Except String ByteArray := do
   let (im,p) ← program d
-  let k ← Branch.key d.elf im p
-  return (← Branch.witness k d).encode
+  unless d.vasAdjust do throw "expected mapped VAS"
+  let (_,produce) ← registration d.elf im p
+  return (← produce d).encode
 
 end SolanaLift.Cfg
