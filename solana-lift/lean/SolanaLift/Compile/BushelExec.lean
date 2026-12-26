@@ -225,9 +225,11 @@ set_option maxRecDepth 8000 in
     * if a check fails, it fails with the program error `code` that `callFail` gives, and the
       accounts are as before.
 
-    Hypotheses, and who discharges them: `h` and `hB`, the emitter `solana-lift-cell` (it
-    evaluates both equations when it writes the ELF and its bound); `rc`, `certifyRuntime` on
-    the ELF's bytes; `hfit`, `h8`, `hstack`, `hsh`, `hfuel`, arithmetic on the class (the
+    Hypotheses, and who discharges them: `h`, `hB` and `hframe`, the emitter
+    `solana-lift-cell` (it evaluates the equations when it writes the ELF and its bound; `hframe` says
+    that the compiler keeps no variable in the stack frame, where the program's scratch slots are); `rc`, `certifyRuntime` on
+    the ELF's bytes; `hfit`, `h8`, `hstack`, `hsh`,
+    `hfuel`, arithmetic on the class (the
     argument words end within 64 KiB of the input, a call has the eight context words, the
     scratch slots fit the 4 KiB stack, the sequence word and the seven name words are cells,
     the source fuel times the largest program is below `2 ^ 63`): each class discharges them by
@@ -244,10 +246,11 @@ theorem cell_bpfExecute {C S R Y : Type} (cl : Kit.Class C S R Y) (reg : Addr) (
     (hvas : (Svm.SerializeCfg.ofFeatures env.features).vasAdjust = false)
     (h : compileToElf (cellProgram reg sh cl.K.sg cl.k cl.prog) = .ok out) {B : Nat}
     (hB : stepBound out.prog = some B)
+    (hframe : frameWords (cellProgram reg sh cl.K.sg cl.k cl.prog) = 0)
     (hfit : argsOff cl.K.sg + 8 * cl.K.sg.nargs ≤ 65536) (h8 : 8 ≤ cl.K.sg.nargs)
     (hstack : 8 * cl.prog.need ≤ 4096)
     (hsh : sh.seqAt < cl.K.sg.ncells ∧ sh.nameAt + 7 ≤ cl.K.sg.ncells)
-    (hfuel : cellFuel cl.K.sg (cellPre reg cl.K.sg) (cellPost sh) cl.k cl.prog * 32767 < 2 ^ 63)
+    (hfuel : (cellFuel cl.K.sg (cellPre reg cl.K.sg) (cellPost sh) cl.k cl.prog + 1) * 32767 < 2 ^ 63)
     {t : Svm.TxnCtx} {instr : Svm.InstrInfo} {pk ka kp kc kk : Svm.Pubkey}
     {aa pa ac ck : Svm.Account}
     (prog : t.programKey? instr = some pk) (call : CellCall cl.K.sg t instr ka kp kc kk aa pa ac ck)
@@ -361,15 +364,18 @@ theorem cell_bpfExecute {C S R Y : Type} (cl : Kit.Class C S R Y) (reg : Addr) (
     rw [Int64.toInt_ofInt, Int.bmod_eq_of_le (by simp [Int64.size]) (by simp [Int64.size]; omega)]
   have hcu0 : st0.cu = Int64.ofInt ((cu - Svm.heapCost env.heapSize : Nat) : Int) := by
     rw [hst0]; rfl
-  have hcap : cellFuel cl.K.sg (cellPre reg cl.K.sg) (cellPost sh) cl.k cl.prog *
+  have hcap : (cellFuel cl.K.sg (cellPre reg cl.K.sg) (cellPost sh) cl.k cl.prog + 1) *
       out.prog.numSlots < 2 ^ 63 :=
     Nat.lt_of_le_of_lt (Nat.mul_le_mul_left _ (compileToElf_numSlots h)) hfuel
+  have hav : ∀ k, AccessOk k res := fun k e => by
+    rcases hvm with e' | e' <;> rw [e'] at e <;> cases e
   obtain ⟨o', hrun, hmatch, hlo⟩ := compileToElf_start_stepBound _ out h B hB _ hcap st0.mem
-    (fun _ => some .erased) res hres hno hnt st0 (by rw [hp, hst0]; rfl) (by rw [hst0]; rfl)
-    (by rw [hst0]; simp [MainnetBench.scenarioVm]) (by rw [hst0]; rfl) rfl
+    (fun _ => some .erased) res hres hno hnt (hav _) st0 (by rw [hp, hst0]; rfl) (by rw [hst0]; rfl)
+    (by rw [hst0]; simp [MainnetBench.scenarioVm]) (by rw [hst0]; rfl)
+    (by rw [hframe]; exact frameReady_zero st0) (by rw [hframe]; rfl)
     (by rw [hcu0, hc]; omega) B (Nat.le_refl _)
   rw [hexit, hp] at hrun
-  rw [hexit] at hmatch
+  rw [hexit, hframe] at hmatch
   have hle := Weth.runFuel_cu_le rc.prog B st0
   rw [hrun] at hle
   simp only [StepOutcome.cu] at hle
@@ -504,6 +510,7 @@ theorem cell_bpfExecute {C S R Y : Type} (cl : Kit.Class C S R Y) (reg : Addr) (
       rw [ite_eq_left hn] at e
       rw [e] at hmatch
       obtain ⟨-, r0, hmo⟩ := hmatch
+      rw [frameMask_zero] at hmo
       rw [← hmo] at hm' hcellw sz keyw
       have fitsB := cb.r₂.fits
       have win : recordData o'.mem.input.data cellRecOff ac.data.size =
@@ -614,6 +621,7 @@ theorem cell_bpfExecute {C S R Y : Type} (cl : Kit.Class C S R Y) (reg : Addr) (
       rw [ite_eq_right hn] at e
       rw [e] at hmatch
       obtain ⟨-, r0, hmo⟩ := hmatch
+      rw [frameMask_zero] at hmo
       rw [exec 18 t r0 (by rw [hmo]; exact sz) (fun e => absurd e (by decide)),
         ite_eq_right (by decide)]
       rfl
@@ -623,6 +631,7 @@ theorem cell_bpfExecute {C S R Y : Type} (cl : Kit.Class C S R Y) (reg : Addr) (
     obtain ⟨m', hm', e⟩ := hstep
     rw [e] at hmatch
     obtain ⟨-, r0, hmo⟩ := hmatch
+    rw [frameMask_zero] at hmo
     rw [← hmo] at hm'
     rw [exec rejectCode t r0 hm'.inSize (fun e => absurd e (by decide)), ite_eq_right (by decide)]
   · -- A check fails.
@@ -630,6 +639,7 @@ theorem cell_bpfExecute {C S R Y : Type} (cl : Kit.Class C S R Y) (reg : Addr) (
     simp only at hstep
     rw [hstep] at hmatch
     obtain ⟨-, r0, hmo⟩ := hmatch
+    rw [frameMask_zero] at hmo
     rw [exec code t r0 (by rw [hmo, hin]) (fun e => absurd e (callFail_ne_zero hcode)),
       ite_eq_right (callFail_ne_zero hcode)]
 
@@ -697,8 +707,8 @@ theorem voice_named (kc : Svm.Pubkey) (st : Voice.St) (why : Word) :
       hold (`callFail`: `3`, `7`, `8`, `13`, `15`, `16`, `17` in that order), and the accounts are
       as before.
 
-    Hypotheses, and who discharges them: `h` and `hB`, the emitter `solana-lift-cell voice`
-    (it evaluates both equations when it writes the ELF and its bound); `rc`, `certifyRuntime`
+    Hypotheses, and who discharges them: `h`, `hB` and `hframe`, the emitter
+    `solana-lift-cell voice` (it evaluates the equations when it writes the ELF and its bound); `rc`, `certifyRuntime`
     on the ELF's bytes; `prog`, `call`, `hpk`, `hpd`, `hdata`, `hix`, `hck`, the transaction
     (program id, accounts, keys, data) and transaction loading; `rules`, the transaction's
     writable flag, the deployment (the program owns the cell), the runtime's growth accounting
@@ -715,6 +725,7 @@ theorem voice_bpfExecute (reg : Addr) (invoke : Svm.Invoker) (env : Svm.ExecEnv)
     {out : CompiledElf} (rc : RuntimeCertificate env.features out.elf)
     (hvas : (Svm.SerializeCfg.ofFeatures env.features).vasAdjust = false)
     (h : compileToElf (voiceCell reg) = .ok out) {B : Nat} (hB : stepBound out.prog = some B)
+    (hframe : frameWords (voiceCell reg) = 0)
     {t : Svm.TxnCtx} {instr : Svm.InstrInfo} {pk ka kp kc kk : Svm.Pubkey}
     {aa pa ac ck : Svm.Account}
     (prog : t.programKey? instr = some pk) (call : CellCall Voice.sg t instr ka kp kc kk aa pa ac ck)
@@ -747,6 +758,7 @@ theorem voice_bpfExecute (reg : Addr) (invoke : Svm.Invoker) (env : Svm.ExecEnv)
         Svm.bpfExecute invoke env t instr cu ⟨rc.loaded, rc.loaded.toProgram env.features⟩ false =
           ⟨t, cu - Svm.heapCost env.heapSize - N, .fail (Svm.programError code.toNat)⟩) := by
   obtain ⟨N, hN, hacc, hrej, hfail⟩ := cell_bpfExecute Voice.cls reg voiceShape invoke env rc hvas h hB
+    hframe
     (by unfold argsOff ixLenOff clockRecOff cellDataOff cellRecOff prRecOff cellDataLen; decide)
     (by decide) (by decide +kernel) (by decide)
     (by
