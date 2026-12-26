@@ -6,10 +6,10 @@ import ClosedWorld.AdversarialVault
 * `answers`: what the program says to each thing that mallory could send in five states, as it is; `answers:N`, what it says without its check `N`.
 * `sweep`: each of those with each change to its accounts and its words; `far` puts every account that there is in the place of each, and not mallory's alone. `sweep:N` is on the program without its check `N`.
 * `faults`: the sweep on each program of `planted`, in all of which something has to be found; and on a vault that was opened without an end.
-* `census:N,N,...`: the same for these checks, one line each.
+* `census:N,N,...`: one row per check. A build failure prints the error and the census continues.
 * `PROGRAM.so LIVES TRIES SEED`, where the program may be `lean` or `without:N`: so many lives at random. The same arguments give the same lives.
 
-It ends with 1 where something is wrong; `faults` where nothing is. -/
+A build failure in `sweep:N` or `census` exits with 2. It ends with 1 where something is wrong; `faults` where nothing is. -/
 
 open ClosedWorld ClosedWorld.Ends ClosedWorld.Ends.Hostile SolanaLift.Vault
 
@@ -78,9 +78,8 @@ def planted : List (Nat × String) := [
   (341, "the account is in the settled state"), (352, "a place is paid once"), (553, "the entry is this vault's"), (592, "what a batch took does not go back"), (14, "a vault that lives gives nothing back"), (276, "who paid for a record has it back"), (476, "the proof is of the state after"), (478, "the proof is of the total"), (479, "the proof is of the exits"), (728, "a stake is its owner's to change"), (743, "a stake is its owner's to take out"), (754, "a stake goes where its owner said"), (758, "a stake waits"), (583, "the lease is over")]
 
 /-- The program with one check less, and what is found in it. -/
-def swept (n : Nat) (token : ByteArray) : Nat × List String := match buildWithout n with
-  | .ok elf => sweep elf token terms false
-  | .error _ => (0, [])
+def swept (n : Nat) (token : ByteArray) : Except String (Nat × List String) :=
+  (buildWithout n).map fun elf => sweep elf token terms false
 
 def main (args : List String) : IO UInt32 := do
   let token :: what :: more := args | IO.eprintln "TOKEN.so answers[:N]|sweep[:N]|far|faults|census:N,N,..., or TOKEN.so PROGRAM.so|lean|without:N LIVES TRIES SEED"; return 2
@@ -95,26 +94,40 @@ def main (args : List String) : IO UInt32 := do
     return 0
   if what == "sweep" then return ← say (sweep (← real) token terms false)
   if what == "far" then return ← say (sweep (← real) token terms true)
-  if what.startsWith "sweep:" then return ← say (swept (what.drop 6).toString.toNat! token)
+  if what.startsWith "sweep:" then
+    let n := (what.drop 6).toString.toNat!
+    match swept n token with
+    | .ok r => return ← say r
+    | .error e => IO.eprintln s!"without {n}: {e}"; return 2
   if what == "faults" then
     let mut bad := 0
     -- The last is a vault that was opened with no end, by a program that lets it.
-    let endless : Nat × List String := match (buildWithout 508).bind fun elf => begin_ elf token { terms with wind := 0 } with
-      | .ok w => (1, (endsWell ⟨w, false⟩ (hadBy w)).toList)
-      | .error _ => (0, [])
+    let endless : Except String (Nat × List String) := do
+      let elf ← buildWithout 508
+      let w ← begin_ elf token { terms with wind := 0 }
+      return (1, (endsWell ⟨w, false⟩ (hadBy w)).toList)
     let all := planted.map (fun (n, says) => (s!"without {n} ({says})", Task.spawn (prio := .dedicated) fun _ => swept n token)) ++ [("a vault without an end", Task.spawn (prio := .dedicated) fun _ => endless)]
     for (says, x) in all do
-      match x.get.2 with
-      | e :: _ => IO.println s!"{says}: {(e.take 260).toString}"
-      | [] => bad := bad + 1; IO.println s!"{says}: NOTHING FOUND"
+      match x.get with
+      | .error e => bad := bad + 1; IO.eprintln s!"{says}: {e}"
+      | .ok (_, e :: _) => IO.println s!"{says}: {(e.take 260).toString}"
+      | .ok (_, []) => bad := bad + 1; IO.println s!"{says}: NOTHING FOUND"
     return if bad = 0 then 0 else 1
   if what.startsWith "census:" then
+    let mut failed := false
     for n in ((what.drop 7).toString.splitOn ",").filterMap (·.toNat?) do
       let from_ ← IO.monoMsNow
       let r := swept n token
-      IO.println s!"{n}\t{if r.2.isEmpty then "-" else "found"}\t{(← IO.monoMsNow) - from_}\t{((r.2.headD "").take 260).toString}"
+      let ms := (← IO.monoMsNow) - from_
+      match r with
+      | .error e =>
+        failed := true
+        let detail := ((e.replace "\t" " ").replace "\n" " ").replace "\r" " "
+        IO.println s!"{n}\terror\t{ms}\t{detail}"
+      | .ok (_, found) =>
+        IO.println s!"{n}\t{if found.isEmpty then "-" else "found"}\t{ms}\t{((found.headD "").take 260).toString}"
       (← IO.getStdout).flush
-    return 0
+    return if failed then 2 else 0
   let [lives, tries, seed] := more | return 2
   let (lives, tries, seed) := (lives.toNat!, tries.toNat!, seed.toNat!)
   let elf ← if what == "lean" then real else if what.startsWith "without:" then IO.ofExcept ((buildWithout ((what.drop "without:".length).toString.toNat!)).mapError IO.userError) else IO.FS.readBinFile what
