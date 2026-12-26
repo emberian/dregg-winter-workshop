@@ -1248,27 +1248,46 @@ def sweep (B : Behaviors) : Nat → IdealVatWorld → Option IdealVatWorld
     | none => some w
     | some c => (slashStep B w c).bind (sweep B n)
 
-theorem sweep_sound {B : Behaviors} {w u : IdealVatWorld} {n : Nat}
+/-- A sweep is a replayable sequence of ordinary slash actions, at most one per unit of fuel. -/
+theorem sweep_actions {B : Behaviors} {w u : IdealVatWorld} {n : Nat}
     (h : sweep B n w = some u) :
-    IdealSteps B w u ∧ ∀ c ∈ u.pending, B.holds c.stmt = true := by
+    ∃ cs : List PendingClaim, cs.length ≤ n ∧ runActions B (cs.map Action.slash) w = some u ∧
+      ∀ c ∈ u.pending, B.holds c.stmt = true := by
   induction n generalizing w with
   | zero =>
     unfold sweep at h
     split at h
     · rename_i all
       cases h
-      exact ⟨.refl _, List.all_eq_true.mp all⟩
+      exact ⟨[], Nat.le_refl _, rfl, List.all_eq_true.mp all⟩
     · cases h
   | succ n ih =>
     rw [sweep] at h
     split at h
     · rename_i none
       cases h
-      exact ⟨.refl _, fun c hc => by simpa using List.find?_eq_none.mp none c hc⟩
+      exact ⟨[], Nat.zero_le _, rfl, fun c hc => by simpa using List.find?_eq_none.mp none c hc⟩
     · rename_i c _
       obtain ⟨v, step, rest⟩ := Option.bind_eq_some_iff.mp h
-      obtain ⟨steps, all⟩ := ih rest
-      exact ⟨IdealSteps.trans (.tail (.refl _) (.step_optimistic_slash c step)) steps, all⟩
+      obtain ⟨cs, bound, run, all⟩ := ih rest
+      refine ⟨c :: cs, Nat.succ_le_succ bound, ?_, all⟩
+      simpa only [List.map_cons, runActions, applyAction, step] using run
+
+theorem sweep_sound {B : Behaviors} {w u : IdealVatWorld} {n : Nat}
+    (h : sweep B n w = some u) :
+    IdealSteps B w u ∧ ∀ c ∈ u.pending, B.holds c.stmt = true := by
+  obtain ⟨_, _, run, all⟩ := sweep_actions h
+  exact ⟨runActions_sound B _ w u run, all⟩
+
+/-- Any ideal history that resolves its false claims certifies the window condition
+at its start, regardless of the order in which the claims were resolved. -/
+theorem watcher_of_resolved {B : Behaviors} {w u : IdealVatWorld} (run : IdealSteps B w u)
+    (all : ∀ c ∈ u.pending, B.holds c.stmt = true) : HonestWatcherWithin B w := by
+  intro c hc hf
+  apply Nat.lt_of_not_ge
+  intro late
+  have stays := false_claim_past_window_stays_steps run hc late hf
+  exact absurd hf (by simp [all c stays.1])
 
 /-- A completed sweep certifies the window condition even at the start of any ideal
 prefix leading to the sweep. The next tick, too, leaves no late false claim. -/
@@ -1276,12 +1295,7 @@ theorem watcher_of_sweep {B : Behaviors} {start w u : IdealVatWorld} {n : Nat}
     (before : IdealSteps B start w) (h : sweep B n w = some u) :
     HonestWatcherWithin B start ∧ HonestWatcherWithin B (tick u) := by
   obtain ⟨steps, all⟩ := sweep_sound h
-  refine ⟨?_, fun c hc hf => by simp [all c hc] at hf⟩
-  intro c hc hf
-  apply Nat.lt_of_not_ge
-  intro late
-  have stays := false_claim_past_window_stays_steps (before.trans steps) hc late hf
-  exact absurd hf (by simp [all c stays.1])
+  exact ⟨watcher_of_resolved (before.trans steps) all, fun c hc hf => by simp [all c hc] at hf⟩
 
 /-- Finishing the sweep rules out the extra transition of the unwatched world
 at every earlier state of the ideal run. -/
@@ -1341,6 +1355,23 @@ theorem watcher_iff_sweep {B : Behaviors} {w : IdealVatWorld}
     HonestWatcherWithin B w ↔ ∃ u, sweep B w.pending.length w = some u :=
   ⟨fun hw => sweep_complete (Nat.le_refl _) hw vats,
     fun ⟨_, h⟩ => (watcher_of_sweep (.refl _) h).1⟩
+
+/-- An ideal state is within its windows exactly when ordinary actions can clear
+all false claims in at most the length of its pending list. Only the forward
+direction needs both vats to exist. This says nothing about scheduling the actions. -/
+theorem watcher_iff_actions {B : Behaviors} {w : IdealVatWorld}
+    (vats : ∀ c ∈ w.pending, B.holds c.stmt = false →
+      c.finder < w.vats.length ∧ c.worker < w.vats.length) :
+    HonestWatcherWithin B w ↔ ∃ (as : List Action) (u : IdealVatWorld),
+      as.length ≤ w.pending.length ∧ runActions B as w = some u ∧
+      u.pending.all (fun c => B.holds c.stmt) = true := by
+  constructor
+  · intro hw
+    obtain ⟨_, h⟩ := (watcher_iff_sweep vats).mp hw
+    obtain ⟨cs, bound, run, all⟩ := sweep_actions h
+    exact ⟨cs.map Action.slash, _, by simpa only [List.length_map] using bound, run, List.all_eq_true.mpr all⟩
+  · rintro ⟨as, u, _, run, all⟩
+    exact watcher_of_resolved (runActions_sound B as w u run) (List.all_eq_true.mp all)
 
 /-! ### Occurrences of a run, read from its head -/
 
@@ -1440,13 +1471,16 @@ def truthfulB : Behaviors := { lyingB with holds := fun _ => true }
 sweep can clear even one copy. The court checks a challenge only before settlement. -/
 #tooth tooth_sweep_and_docket :
     let twice := { courtOpen.world with pending := [lateClaim, lateClaim] }
+    runActions lyingB [.slash lateClaim, .tick] courtOpen.world = some courtRuled.world ∧
+    runActions lyingB [.tick, .slash lateClaim] courtOpen.world = none ∧
     sweep lyingB 2 twice = some ⟨4, [underVat 2, underVat 8], [], [], 18⟩ ∧
     sweep lyingB 1 twice = none ∧ sweep lyingB 1 courtDue.world = none ∧
     docketCovers lyingB [] [.challenge lateClaim, .act .tick, .settle lateClaim] = true ∧
     docketCovers lyingB [] [.settle lateClaim, .challenge lateClaim] = false ∧
     docketCovers truthfulB [] [.settle lateClaim] = true := by decide
 
-#assert_std_axioms sweep_sound watcher_of_sweep ideal_step_of_sweep sweep_complete watcher_iff_sweep
+#assert_std_axioms sweep_actions sweep_sound watcher_of_resolved watcher_iff_actions
+  watcher_of_sweep ideal_step_of_sweep sweep_complete watcher_iff_sweep
   court_watched_of_docket court_conserves_or_forfeits tooth_sweep_and_docket
 
 theorem court_watched_run :
