@@ -24,6 +24,7 @@ use dsig_slab::binext_mul::{SLOT_BIT_VARS, SLOT_WORD_STRIDE, apply_frob, tilde_b
 use dsig_binfield::wire::{Reader, Writer};
 use dsig_slab::word_ops::ShiftOp;
 use dsig_slab::{Bits, Claim, CoProver, CoVerifier, Layout, SegId};
+use std::collections::HashMap;
 
 const BIT_VARS: usize = 6;
 const BINEXT_BITS: usize = 320;
@@ -275,30 +276,25 @@ impl<'a> EqReads<'a> {
 pub(crate) struct LaneWeights<'a> {
     r_lane: &'a [BinExt],
     rho_lane: &'a [BinExt],
-    seen: Vec<((LaneRef, usize, usize), BinExt)>,
-    last: usize,
+    seen: HashMap<(LaneRef, usize, usize), BinExt>,
+    last: Option<((LaneRef, usize, usize), BinExt)>,
 }
 
 impl<'a> LaneWeights<'a> {
     pub(crate) fn new(r_lane: &'a [BinExt], rho_lane: &'a [BinExt]) -> Self {
-        Self { r_lane, rho_lane, seen: Vec::new(), last: 0 }
+        Self { r_lane, rho_lane, seen: HashMap::new(), last: None }
     }
 
     /// [`LaneRef::eval_weight`] of `lane_ref` over `start..start + count`.
     pub(crate) fn get(&mut self, lane_ref: LaneRef, start: usize, count: usize) -> BinExt {
         let key = (lane_ref, start, count);
-        if let Some(&(k, v)) = self.seen.get(self.last) {
+        if let Some((k, v)) = self.last {
             if k == key {
                 return v;
             }
         }
-        if let Some(i) = self.seen.iter().position(|&(k, _)| k == key) {
-            self.last = i;
-            return self.seen[i].1;
-        }
-        let v = lane_ref.eval_weight(self.r_lane, self.rho_lane, start, count);
-        self.last = self.seen.len();
-        self.seen.push((key, v));
+        let v = *self.seen.entry(key).or_insert_with(|| lane_ref.eval_weight(self.r_lane, self.rho_lane, start, count));
+        self.last = Some((key, v));
         v
     }
 }
@@ -306,29 +302,24 @@ impl<'a> LaneWeights<'a> {
 /// [`eq_range_sum`] of one point over the ranges of a region's rows, each range evaluated once.
 pub(crate) struct RangeSums<'a> {
     r_lane: &'a [BinExt],
-    seen: Vec<((usize, usize), BinExt)>,
-    last: usize,
+    seen: HashMap<(usize, usize), BinExt>,
+    last: Option<((usize, usize), BinExt)>,
 }
 
 impl<'a> RangeSums<'a> {
     pub(crate) fn new(r_lane: &'a [BinExt]) -> Self {
-        Self { r_lane, seen: Vec::new(), last: 0 }
+        Self { r_lane, seen: HashMap::new(), last: None }
     }
 
     pub(crate) fn get(&mut self, start: usize, count: usize) -> BinExt {
         let key = (start, count);
-        if let Some(&(k, v)) = self.seen.get(self.last) {
+        if let Some((k, v)) = self.last {
             if k == key {
                 return v;
             }
         }
-        if let Some(i) = self.seen.iter().position(|&(k, _)| k == key) {
-            self.last = i;
-            return self.seen[i].1;
-        }
-        let v = eq_range_sum(self.r_lane, start, count);
-        self.last = self.seen.len();
-        self.seen.push((key, v));
+        let v = *self.seen.entry(key).or_insert_with(|| eq_range_sum(self.r_lane, start, count));
+        self.last = Some((key, v));
         v
     }
 }
