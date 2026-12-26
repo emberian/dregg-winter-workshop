@@ -25,7 +25,9 @@ use dsig_binfield::{BinZkProfile, Destination};
 
 use super::claims::Claim;
 use dsig_solana_wire::claim_run::child::lands;
-use dsig_solana_wire::ledger_run::{Crossing, owe};
+#[cfg(test)]
+use dsig_solana_wire::ledger_run::Crossing;
+use dsig_solana_wire::ledger_run::owe;
 
 use super::child::Settles;
 use super::fold::{CLOSING_KEY, Child, FOLD_OPENING, Flows, Keys, ORDERS_KEY, ROOMS, any_batch, fold_room};
@@ -164,8 +166,7 @@ fn put(heap: &mut Vec<u64>, words: impl IntoIterator<Item = u64>) -> u64 {
 
 /// A proof's part of the heap, and the record that a lane takes it in by (Lean `takenM`): where the part is, the number of its shape's name among `names`, and where those are.
 fn taken(heap: &mut Vec<u64>, shape: &Descriptor, proof: &LastWireProof, names: &[Root]) -> Result<[u64; 4], StepError> {
-    let part = shape.main_block(&proof.streams()?)?;
-    let base = put(heap, part);
+    let base = shape.append_main_block(heap, &proof.streams()?)?;
     let at = put(heap, names.iter().flatten().copied());
     let name = shape.digest();
     let place = names.iter().position(|n| *n == name).unwrap_or(names.len());
@@ -178,25 +179,23 @@ fn below(heap: &mut Vec<u64>, keys: &Keys, names: [u64; 2], claim: &Claim, by: &
         return Err(StepError::Shape("a claim that is no ledger's"));
     };
     let descriptor = keys.get(by.span.key).ok_or(StepError::Shape("a proof of no key"))?;
-    let part = descriptor.main_block(&by.span.proof.streams()?)?;
-    let base = put(heap, part);
+    let base = descriptor.append_main_block(heap, &by.span.proof.streams()?)?;
     let s = &by.settles;
     let place = |k: &Root| s.touched.iter().position(|t| t == k).ok_or(StepError::Shape("an account that the transaction does not touch"));
     let home = s.exits.iter().find(|x| lands(x)).map_or(Ok(0), |x| place(&x.to))?;
     let touched = put(heap, s.touched.iter().flatten().copied());
-    let blocks = |kind, x: &Crossing| x.blocks(kind).concat();
-    let deposits = put(heap, s.deposits.iter().flat_map(|x| blocks(1, x)));
-    // Each exit with what is owed after it, of those that go on up.
+    let deposits = put(heap, s.deposits.iter().flat_map(|x| x.blocks(1)).flatten());
+    // Write in reverse so each exit carries the suffix owed after it, in original exit order.
     let mut owed = ZERO;
-    let mut exits: Vec<Vec<u64>> = s.exits.iter().rev().map(|x| {
-        let r = [&blocks(2, x)[..], &owed].concat();
+    let exits = put(heap, std::iter::repeat_n(0, 16 * s.exits.len()));
+    let start = 2 * exits as usize;
+    for (x, row) in s.exits.iter().zip(heap[start..].chunks_exact_mut(16)).rev() {
+        row[..12].copy_from_slice(x.blocks(2).as_flattened());
+        row[12..].copy_from_slice(&owed);
         if !lands(x) {
             owed = owe(x, &owed);
         }
-        r
-    }).collect();
-    exits.reverse();
-    let exits = put(heap, exits.concat());
+    }
     let len = |n: usize| n as u64;
     Ok([
         &[base, by.span.key as u64, names[0], names[1]][..],
@@ -233,8 +232,7 @@ impl ClosingBook {
         let names = [first, all.len() as u64];
         heap[8..10].copy_from_slice(&names);
         let descriptor = keys.get(batch.key).ok_or(StepError::Shape("a batch of no key"))?;
-        let part = descriptor.main_block(&batch.proof.streams()?)?;
-        let base = put(&mut heap, part);
+        let base = descriptor.append_main_block(&mut heap, &batch.proof.streams()?)?;
         heap[..2].copy_from_slice(&[base, batch.key as u64]);
         let (mut records, mut claims) = (Vec::new(), &batch.claims[..]);
         let mut next = |n: u64| -> Result<Root, StepError> {
@@ -254,8 +252,8 @@ impl ClosingBook {
                     next(orders.proof.statement.outs[0])?;
                     next(1)?;
                     records.extend([TRADED, 0, 0, 0]);
-                    let part = orders.shape.main_block(&orders.proof.streams()?)?;
-                    records.extend([put(&mut heap, part), ORDERS_KEY as u64, names[0], names[1]]);
+                    let base = orders.shape.append_main_block(&mut heap, &orders.proof.streams()?)?;
+                    records.extend([base, ORDERS_KEY as u64, names[0], names[1]]);
                     records.extend(leg(&mut heap, claim, by)?);
                 }
                 Shown::Below(claim, by) => {

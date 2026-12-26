@@ -29,7 +29,7 @@ use crate::sem_vm::{
     SemBinPcsPolicy, SemExecution, SemField, SemHidingPolicy, SemOutcome, SemProveOptions, SemTileCounts, SemVmBinPcsProof, SemVmError, SemVmProgram, SemVmStatement, SemVmZkProof,
     StateAbi, TableOpening,
 };
-use crate::transparent_child::TransparentChild;
+use crate::transparent_child::{TransparentChild, TransparentChildTrace};
 use crate::verifier_machine::{DIGEST_WORDS, Descriptor};
 
 /// The statement's first word past its length and the program's name in a child's header (Lean `shape`).
@@ -231,12 +231,16 @@ impl Child {
 /// `(name, text)`. The transcript's positions, and so the files, are of that field.
 pub fn shape_files_of<E: SemField>(c: &TransparentChild<'_, E>) -> Result<Vec<(&'static str, String)>, SemVmError> {
     let trace = c.record()?;
+    let mut files = c.fixture_files(&trace)?;
+    files.push(runs_file(&trace));
+    Ok(files)
+}
+
+pub(super) fn runs_file<E: SemField>(trace: &TransparentChildTrace<E>) -> (&'static str, String) {
     let line = |of: String, words: &[u64]| [of].into_iter().chain(words.iter().map(u64::to_string)).collect::<Vec<_>>().join(" ") + "\n";
     let mut runs: String = trace.run_shapes.iter().map(|(run, family, words)| line(format!("{run} {family}"), words)).collect();
     runs += &line("end closing".into(), &trace.closing_parameters());
-    let mut files = c.fixture_files(&trace)?;
-    files.push(("runs.txt", runs));
-    Ok(files)
+    ("runs.txt", runs)
 }
 
 /// The descriptors of a tree of proofs, as Lean emits them: of folds, of closings, of the proofs of orders, and one a room of [`ROOMS`].
@@ -357,23 +361,32 @@ impl FoldBook {
     /// The run's heap (Lean `kidCells`): four cells a child, its base and the number of its key and then, of its claims, deposits and
     /// exits, where their blocks are and how many; the same of the keys; each child's part; the blocks.
     fn arena(&self, keys: &Keys, children: &[&Child]) -> Result<Vec<u64>, SemVmError> {
-        let mut heap = vec![0u64; (8 * children.len() + 2).next_multiple_of(4)];
+        let header = (8 * children.len() + 2).next_multiple_of(4);
+        let descriptor = |c: &Child| keys.0.get(c.key).ok_or_else(|| SemVmError::Execution("a child of no key".into()));
+        let mut words = header + 4 * keys.0.len();
+        for c in children {
+            words += descriptor(c)?.block_words().next_multiple_of(4) + 4 * c.claims.len() + 12 * (c.deposits.len() + c.exits.len());
+        }
+        let mut heap = Vec::with_capacity(words);
+        heap.resize(header, 0);
         for (i, child) in children.iter().enumerate() {
-            let descriptor = keys.0.get(child.key).ok_or_else(|| SemVmError::Execution("a child of no key".into()))?;
-            let part = descriptor.main_block(&child.proof.streams()?)?;
-            let base = heap.len() as u64 / 2;
+            let base = descriptor(child)?.append_main_block(&mut heap, &child.proof.streams()?)?;
             heap[8 * i..8 * i + 2].copy_from_slice(&[base, child.key as u64]);
-            heap.extend(part);
-            // A part starts at an even cell: digests are pairs of cells.
-            heap.resize(heap.len().next_multiple_of(4), 0);
         }
-        let of = |c: &Child| [c.claims.clone(), blocks(1, &c.deposits), blocks(2, &c.exits)];
-        let lists = children.iter().enumerate().flat_map(|(i, c)| of(c).into_iter().enumerate().map(move |(j, l)| (8 * i + 2 + 2 * j, l)));
-        for (at, list) in lists.chain([(8 * children.len(), keys.names())]).collect::<Vec<_>>() {
-            let first = heap.len() as u64 / 2;
-            heap[at..at + 2].copy_from_slice(&[first, list.len() as u64]);
-            heap.extend(list.iter().flatten());
+        heap.resize(heap.len().next_multiple_of(4), 0);
+        fn list(heap: &mut Vec<u64>, at: usize, blocks: impl IntoIterator<Item = Root>) {
+            let first = heap.len();
+            heap.extend(blocks.into_iter().flatten());
+            let count = (heap.len() - first) / 4;
+            heap[at..at + 2].copy_from_slice(&[first as u64 / 2, count as u64]);
         }
+        for (i, child) in children.iter().enumerate() {
+            list(&mut heap, 8 * i + 2, child.claims.iter().copied());
+            list(&mut heap, 8 * i + 4, child.deposits.iter().flat_map(|x| x.blocks(1)));
+            list(&mut heap, 8 * i + 6, child.exits.iter().flat_map(|x| x.blocks(2)));
+        }
+        list(&mut heap, 8 * children.len(), keys.0.iter().map(Descriptor::digest));
+        debug_assert_eq!(heap.len(), words);
         Ok(heap)
     }
 

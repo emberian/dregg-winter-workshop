@@ -20,11 +20,11 @@ use dsig_field::duplex::DUPLEX_RATE;
 use dsig_field::keccak::{DOMAIN_LEAF, DOMAIN_NODE, turboshake256};
 use dsig_solana_wire::semvm::machine::varies;
 
-use super::fold::{STATEMENT_AT, shape_files_of};
+use super::fold::{STATEMENT_AT, runs_file};
 use super::l1::Room;
 use super::{Batch, Ledger, StepError, step_book};
 use crate::sem_vm::{SemBinPcsPolicy, SemExecution, SemProveInput, SemProveOptions, SemTileCounts, SemVmBinPcsProof, SemVmError, SemVmProgram, SemVmStatement, TableOpening};
-use crate::transparent_child::{RunCursor, export_words, TransparentChild, TransparentChildTrace};
+use crate::transparent_child::{Form, HeaderParts, RunCursor, TransparentChildTrace, export_words};
 
 type E = BinExt192;
 
@@ -245,36 +245,41 @@ impl LastWireProof {
         self.program.verify(&self.statement, &self.proof, &self.opening.policy())
     }
 
-    fn child(&self) -> TransparentChild<'static, E> {
-        TransparentChild { program: self.program, statement: self.statement.clone(), policy: self.opening.policy(), proof: self.proof.clone() }
-    }
-
     /// What the native verifier does to the transcript: every word it absorbs, every block it is given to draw from, and its calls. It
     /// accepts the proof.
     pub fn transcript(&self) -> Result<TransparentChildTrace<E>, SemVmError> {
-        self.child().record()
+        self.program.record_binpcs_child(&self.statement, &self.opening.policy(), &self.proof)
     }
 
     /// The opening's parameters.
     pub fn params(&self) -> Result<BinPcsParams, SemVmError> {
-        let child = self.child();
-        child.pcs_params(&child.layout()?)
+        let layout = self.program.build_plain_layout(&self.proof.trace_shape)?;
+        self.opening.policy().params(&layout).map_err(SemVmError::Opening)
+    }
+
+    fn shape(&self) -> Result<(BinPcsParams, HeaderParts), SemVmError> {
+        let layout = self.program.build_plain_layout(&self.proof.trace_shape)?;
+        let p = self.opening.policy().params(&layout).map_err(SemVmError::Opening)?;
+        let bytes = self.program.statement_bytes(&self.statement, &self.proof.trace_shape);
+        let parts = Form::parts(&p, &layout, bytes.len());
+        Ok((p, parts))
     }
 
     /// What the proof's verifier hashes.
     pub fn schedule(&self) -> Result<Schedule, SemVmError> {
-        self.schedule_of(&self.transcript()?)
+        let t = self.transcript()?;
+        let (p, parts) = self.shape()?;
+        self.schedule_of(&t, &p, &parts)
     }
 
-    fn schedule_of(&self, t: &TransparentChildTrace<E>) -> Result<Schedule, SemVmError> {
+    fn schedule_of(&self, t: &TransparentChildTrace<E>, p: &BinPcsParams, parts: &HeaderParts) -> Result<Schedule, SemVmError> {
         let bad = |what: &str| SemVmError::Opening(what.into());
         if self.opening.encoding != OpeningEncoding::CanopyPaths {
             return Err(bad("what a merged opening hashes is of the places drawn, not of its shape"));
         }
-        let child = self.child();
-        let (p, dw) = (self.params()?, self.params()?.digest_width().words());
+        let dw = p.digest_width().words();
         // The first root ends the header. Another follows the rounds of its stage: four values each, after the lanes'.
-        let header: usize = child.header_parts()?.iter().map(|part| part.1).sum();
+        let header: usize = parts.iter().map(|part| part.1).sum();
         let mut at = t.opening_start.absorbed + 64 * E::WORDS;
         let mut roots = vec![header - dw];
         for k in &p.fold_schedule[..p.fold_schedule.len() - 1] {
@@ -291,19 +296,19 @@ impl LastWireProof {
         if t.squeezed.len() != drawn + (1 + p.queries).div_ceil(DUPLEX_RATE) {
             return Err(bad("the transcript draws the places elsewhere"));
         }
-        let (trees, calls) = tree_calls(&p, &roots);
+        let (trees, calls) = tree_calls(p, &roots);
         Ok(Schedule { duplex: t.calls.clone(), digest: dw, places: (DUPLEX_RATE * drawn + 1, trees[0].height), queries: p.queries, trees, calls })
     }
 
     /// The fourth stream under `s`, from the proof and what its transcript draws. Every
     /// path ends in the canopy and every canopy in its root.
-    fn opened(&self, t: &TransparentChildTrace<E>, s: &Schedule) -> Result<Vec<u64>, SemVmError> {
+    fn opened(&self, t: &TransparentChildTrace<E>, s: &Schedule, p: &BinPcsParams) -> Result<Vec<u64>, SemVmError> {
         let refused = |what: String| SemVmError::Opening(what);
-        let (p, pcs, dw) = (self.params()?, &self.proof.opening.pcs, s.digest);
+        let (pcs, dw) = (&self.proof.opening.pcs, s.digest);
         let hash = BinMerkleHash::turboshake(p.digest_width());
         let coin = |block: usize, at: usize| E::from_words(&t.squeezed[block][at..at + E::WORDS].iter().map(|w| GF2_64(*w)).collect::<Vec<_>>());
         let folds: Vec<(E, E)> = (0..p.total_folds()).map(|i| t.opening_start.squeeze_blocks + 1 + i).map(|b| (coin(b, 0), coin(b, E::WORDS))).collect();
-        let drawn: Vec<u64> = t.squeezed.iter().flatten().copied().collect();
+        let drawn = t.squeezed.as_flattened();
         let places: Vec<usize> = drawn[s.places.0..][..s.queries].iter().map(|w| (w & ((1 << s.places.1) - 1)) as usize).collect();
         // Each query's fibers, the folded symbols in their places.
         let subspaces = p.subspaces(p.word_vars + 1);
@@ -319,7 +324,7 @@ impl LastWireProof {
                         TreeOpening { base_fibers: o.base_fibers[q * base..][..base].to_vec(), ext_fibers: o.ext_fibers[q * ext..][..ext].to_vec(), siblings: Vec::new() }
                     })
                     .collect();
-                OpenedFibers::rebuild_openings(&p, &one, vec![*place], &folds, &subspaces).map_err(|e| refused(format!("query {q}: {e:?}")))
+                OpenedFibers::rebuild_openings(p, &one, vec![*place], &folds, &subspaces).map_err(|e| refused(format!("query {q}: {e:?}")))
             })
             .collect::<Result<Vec<_>, _>>()?;
 
@@ -404,10 +409,11 @@ impl LastWireProof {
     /// that varies, a value each, and from the next row of the table on the values the opening's program is given, eight a row of 25 words.
     pub fn streams(&self) -> Result<[Vec<u64>; 4], SemVmError> {
         let t = self.transcript()?;
-        let s = self.schedule_of(&t)?;
-        let trees = self.opened(&t, &s)?;
+        let (p, parts) = self.shape()?;
+        let s = self.schedule_of(&t, &p, &parts)?;
+        let trees = self.opened(&t, &s, &p)?;
         let mut exports = t.exports().0;
-        let at = self.child().header_parts()?[..4].iter().map(|p| p.1).sum::<usize>() + STATEMENT_AT;
+        let at = parts[..4].iter().map(|p| p.1).sum::<usize>() + STATEMENT_AT;
         // The words of every statement, and the step book's arguments and outputs.
         let words = 15 + self.statement.args.len() + self.statement.outs.len();
         for (_, w) in t.absorbed[at..].iter().enumerate().filter(|(i, _)| varies(*i, words)) {
@@ -422,16 +428,19 @@ impl LastWireProof {
             exports.resize(exports.len().next_multiple_of(STREAM_ROW), 0);
             exports.extend(row.as_flattened());
         }
-        let drawn = t.squeezed.iter().flatten().copied().collect();
-        Ok([t.absorbed, drawn, exports, trees])
+        Ok([t.absorbed, t.squeezed.into_flattened(), exports, trees])
     }
 
     /// The files of [`Room::last_wire_files`], of this proof. After the lines every shape has, `shape.txt` has a line each of
     /// `opening_log_inv_rate`, `opening_grinding_bits`, `opening_queries`, `opening_canopy_depth` (one for all trees), `opening_folds`,
     /// `opening_final_vars` and `opening_digest_words`.
     pub fn files(&self) -> Result<Vec<(&'static str, String)>, SemVmError> {
-        let mut files = shape_files_of(&self.child())?;
-        let (p, s) = (self.params()?, self.schedule()?);
+        let t = self.transcript()?;
+        let form = Form::of(self.program, &self.opening.policy(), &self.statement, &self.proof.trace_shape)?;
+        let p = &form.params;
+        let s = self.schedule_of(&t, p, &form.header_parts)?;
+        let mut files = form.fixture_files(&t, self.proof.to_bytes().len())?;
+        files.push(runs_file(&t));
         let canopy = s.trees[0].canopy;
         if s.trees.iter().any(|t| t.canopy != canopy) {
             return Err(SemVmError::Opening("a tree lower than its canopy is deep".into()));

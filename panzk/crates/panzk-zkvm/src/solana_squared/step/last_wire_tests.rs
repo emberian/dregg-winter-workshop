@@ -49,7 +49,8 @@ fn the_streams_are_what_a_verifier_hashes() {
         let (p, _) = batch(n).prove_last_wire(LastOpening::ROOM, &room(name).counts().unwrap(), [7; 32]).unwrap();
         p.verify().unwrap();
         let (t, s) = (p.transcript().unwrap(), p.schedule().unwrap());
-        let trees = p.opened(&t, &s).unwrap();
+        let params = p.params().unwrap();
+        let trees = p.opened(&t, &s, &params).unwrap();
 
         // The transcript is one duplex from the zero state.
         assert_eq!(s.duplex.iter().map(|c| c.0).sum::<usize>(), t.absorbed.len());
@@ -120,7 +121,7 @@ fn the_streams_are_what_a_verifier_hashes() {
         // A changed word of a tree's opening is under no root, and the verifier refuses the proof.
         let mut other = p.clone();
         other.proof.opening.pcs.openings[1].siblings[3][9] ^= 4;
-        assert!(other.verify().is_err() && other.opened(&t, &s).is_err());
+        assert!(other.verify().is_err() && other.opened(&t, &s, &params).is_err());
         // A receiver of another opening refuses it.
         other = p.clone();
         other.opening.shape.grinding += 1;
@@ -236,7 +237,15 @@ pub(crate) fn descriptor(name: &str) -> Descriptor {
 pub(crate) fn one_verifier_takes(name: &str, p: &LastWireProof) {
     let book = SemVmProgram::from_lean_book_bytes(&verifier("verifier.sembook")).unwrap();
     let descriptor = descriptor(name);
-    let block = descriptor.main_block(&p.streams().unwrap()).unwrap();
+    let streams = p.streams().unwrap();
+    let block = descriptor.main_block(&streams).unwrap();
+    // A preceding odd cell needs padding. All addresses in the descriptor stay block-relative.
+    let mut heap = vec![7, 9];
+    assert_eq!(descriptor.append_main_block(&mut heap, &streams).unwrap(), 2);
+    assert_eq!(&heap[..4], &[7, 9, 0, 0]);
+    assert_eq!(&heap[4..], block.as_slice());
+    drop(heap);
+    drop(streams);
     let run = |heap: Vec<u64>| book.execute(0, 0, 0, 1 << 40, [0; 4], heap);
     let exec = run(block.clone()).unwrap();
     for (r, lanes) in book.regions().iter().zip(&exec.activation_counts) {

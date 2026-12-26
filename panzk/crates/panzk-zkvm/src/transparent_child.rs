@@ -437,11 +437,14 @@ pub struct TransparentChild<'a, E: ChallengeField = BinExt> {
     pub proof: SemVmBinPcsProof<E>,
 }
 
+pub(crate) type HeaderParts = [(&'static str, usize); 6];
+
 /// What a transparent proof is before there is one: a function of its program, its receiver's policy, its statement and its table's
 /// shape. The rest of [`TransparentChild::fixture_files`] is where the verifier of a proof of this form reads and draws.
 pub(crate) struct Form {
     /// [`TransparentChild::header_parts`].
-    header_parts: [(&'static str, usize); 6],
+    pub(crate) header_parts: HeaderParts,
+    pub(crate) params: BinPcsParams,
     /// The words of the header's descriptors and statement, as they are absorbed, and the place of the first.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) header: (usize, Vec<u64>),
@@ -450,6 +453,18 @@ pub(crate) struct Form {
 }
 
 impl Form {
+    /// The verifier needs the offsets without rendering the human-readable fixture.
+    pub(crate) fn parts(params: &BinPcsParams, layout: &dsig_slab::Layout, statement_bytes: usize) -> HeaderParts {
+        [
+            ("format", 1),
+            ("context", 1 + PROTOCOL_BINPCS.len().div_ceil(8)),
+            ("opening_descriptor", params.descriptor_words().len()),
+            ("layout_descriptor", layout.descriptor_words().len()),
+            ("statement", 1 + statement_bytes.div_ceil(8)),
+            ("root", params.digest_width().words()),
+        ]
+    }
+
     pub(crate) fn of<E: SemField>(
         program: &SemVmProgram,
         policy: &SemBinPcsPolicy<E>,
@@ -459,14 +474,7 @@ impl Form {
         let layout = program.build_plain_layout(trace_shape)?;
         let params = policy.params(&layout).map_err(SemVmError::Opening)?;
         let bytes = program.statement_bytes(statement, trace_shape);
-        let header_parts = [
-            ("format", 1),
-            ("context", 1 + PROTOCOL_BINPCS.len().div_ceil(8)),
-            ("opening_descriptor", params.descriptor_words().len()),
-            ("layout_descriptor", layout.descriptor_words().len()),
-            ("statement", 1 + bytes.len().div_ceil(8)),
-            ("root", params.digest_width().words()),
-        ];
+        let header_parts = Self::parts(&params, &layout, bytes.len());
         let mut header = [params.descriptor_words(), layout.descriptor_words(), vec![bytes.len() as u64]].concat();
         header.extend(bytes.chunks(8).map(|c| c.iter().rev().fold(0, |w, b| w << 8 | u64::from(*b))));
 
@@ -490,7 +498,7 @@ impl Form {
         }
         writeln!(shape[2], "trace_shape {trace_shape:?}").unwrap();
         writeln!(shape[2], "statement_words {} {}", 15 + statement.args.len() + statement.outs.len(), statement.args.len()).unwrap();
-        Ok(Self { header_parts, header: (header_parts[0].1 + header_parts[1].1, header), shape })
+        Ok(Self { params, header_parts, header: (header_parts[0].1 + header_parts[1].1, header), shape })
     }
 }
 
@@ -561,7 +569,12 @@ impl<E: SemField> TransparentChild<'_, E> {
     /// The fixture files of `trace` (a recording of this child) as `(file name, text)`. Each is
     /// whitespace-separated tokens under a first comment line; a number is decimal or `0x` hex.
     pub fn fixture_files(&self, trace: &TransparentChildTrace<E>) -> Result<Vec<(&'static str, String)>, SemVmError> {
-        let form = self.form()?;
+        self.form()?.fixture_files(trace, self.proof.to_bytes().len())
+    }
+}
+
+impl Form {
+    pub(crate) fn fixture_files<E: SemField>(&self, trace: &TransparentChildTrace<E>, proof_bytes: usize) -> Result<Vec<(&'static str, String)>, SemVmError> {
         let header_words = trace.runs.first().map_or(trace.end.absorbed, |r| r.absorbed);
         let (exports, export_starts) = trace.exports();
 
@@ -602,15 +615,15 @@ impl<E: SemField> TransparentChild<'_, E> {
         }
 
         let mut shape = String::from("# key values: the child's shape\n");
-        shape += &form.shape[0];
-        writeln!(shape, "proof_bytes {}", self.proof.to_bytes().len()).unwrap();
+        shape += &self.shape[0];
+        writeln!(shape, "proof_bytes {proof_bytes}").unwrap();
         writeln!(shape, "absorbed_words {}", trace.absorbed.len()).unwrap();
         writeln!(shape, "squeeze_blocks {}", trace.squeezed.len()).unwrap();
         writeln!(shape, "calls {}", trace.calls.len()).unwrap();
         writeln!(shape, "export_words {}", exports.len()).unwrap();
         let closing: Vec<String> = trace.closing_parameters().iter().map(u64::to_string).collect();
         writeln!(shape, "closing {}", closing.join(" ")).unwrap();
-        shape += &form.shape[1];
+        shape += &self.shape[1];
         // Per run: the words it absorbs, the blocks its draws expose, its calls and its claims.
         let ends = trace.runs.iter().skip(1).chain([&trace.end]);
         for (i, ((run, next), claims)) in trace.runs.iter().zip(ends).zip(&trace.claims).enumerate() {
@@ -629,7 +642,7 @@ impl<E: SemField> TransparentChild<'_, E> {
             let words: Vec<String> = words.iter().map(u64::to_string).collect();
             writeln!(shape, "{family} {run} {}", words.join(" ")).unwrap();
         }
-        shape += &form.shape[2];
+        shape += &self.shape[2];
 
         Ok(vec![("header.txt", header), ("cursors.txt", cursors), ("calls.txt", calls), ("shape.txt", shape)])
     }

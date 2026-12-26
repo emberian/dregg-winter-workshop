@@ -103,7 +103,17 @@ impl Descriptor {
     /// trees' sponges ([`crate::solana_squared::step::last_wire::LastWireProof::streams`]). The out record is the descriptor's
     /// name and the statement. What a row says of words that do not hold is left to the book.
     pub fn main_block(&self, streams: &[Vec<u64>; 4]) -> Result<Vec<u64>, SemVmError> {
-        self.lay_out(streams, |_, _| ())
+        let mut block = Vec::new();
+        self.append_main_block(&mut block, streams)?;
+        Ok(block)
+    }
+
+    /// Append a block at an even cell. All its word addresses are relative to that cell.
+    pub(crate) fn append_main_block(&self, heap: &mut Vec<u64>, streams: &[Vec<u64>; 4]) -> Result<u64, SemVmError> {
+        let start = heap.len().next_multiple_of(4);
+        heap.resize(start + self.block_words(), 0);
+        self.lay_out(&mut heap[start..], streams, |_, _| ())?;
+        Ok(start as u64 / 2)
     }
 
     /// The value of every check on these streams, zero where it holds, for each of the child's programs in their order: the header's, the
@@ -112,14 +122,13 @@ impl Descriptor {
     pub(crate) fn checks(&self, streams: &[Vec<u64>; 4]) -> Result<Vec<Vec<BinExt192>>, SemVmError> {
         // The first record is of the ties, which are no program.
         let mut out = vec![Vec::new(); (self.head(head::SEGS + 1) - self.head(head::SEGS)) / RECORD - 1];
-        self.lay_out(streams, |record, x| out[record - 1].push(x))?;
+        self.lay_out(&mut vec![0; self.block_words()], streams, |record, x| out[record - 1].push(x))?;
         Ok(out)
     }
 
     /// [`Self::main_block`], telling `check` each check's value and the number of its segment's record.
-    fn lay_out(&self, streams: &[Vec<u64>; 4], check: impl FnMut(usize, BinExt192)) -> Result<Vec<u64>, SemVmError> {
-        let mut m = self.words.clone();
-        m.resize(self.block_words(), 0);
+    fn lay_out(&self, m: &mut [u64], streams: &[Vec<u64>; 4], check: impl FnMut(usize, BinExt192)) -> Result<(), SemVmError> {
+        m.get_mut(..self.words.len()).ok_or_else(|| bad("is longer than its block"))?.copy_from_slice(&self.words);
         for (i, stream) in [head::ABSORBED, head::DRAWN, head::EXPORTS, head::TREES].into_iter().zip(streams) {
             let from = self.head(i);
             m.get_mut(from..from + stream.len()).ok_or_else(|| bad("has a stream out of its block"))?.copy_from_slice(stream);
@@ -128,7 +137,7 @@ impl Descriptor {
         let (lanes, columns) = (self.head(head::LANES), self.head(head::COLUMNS));
         for u in 0..64 {
             for l in 0..3 {
-                let w = at(&m, lanes + 3 * u + l)?;
+                let w = at(m, lanes + 3 * u + l)?;
                 for b in 0..64 {
                     m[columns + 64 * l + b] |= (w >> b & 1) << u;
                 }
@@ -136,8 +145,7 @@ impl Descriptor {
         }
         let out = 2 * self.head(head::OUT);
         m[out..out + DIGEST_WORDS].copy_from_slice(&self.digest());
-        self.fill(&mut m, check)?;
-        Ok(m)
+        self.fill(m, check)
     }
 
     /// Run the descriptor's segments: each one's loads, then its gates. The first segment's word checks give the packed values
