@@ -127,6 +127,9 @@ pub(crate) struct Arena<'a> {
     vals: Vec<BinExt>,
     scratch: Vec<u64>,
     scratch_w: Vec<u64>,
+    // Temporary kernel inputs, separate from the compiled program's handle stacks.
+    ext_buf: Vec<BinExt>,
+    base_buf: Vec<GF2_64>,
     words: &'a [u64],
     claims: &'a [(Vec<BinExt>, BinExt)],
     /// The proof, by its bytes; `None` when they are not an opening's, which fails the evaluation.
@@ -166,6 +169,8 @@ impl<'a> Arena<'a> {
             vals: vec![BinExt::ZERO, BinExt::ONE],
             scratch: Vec::new(),
             scratch_w: Vec::new(),
+            ext_buf: Vec::new(),
+            base_buf: Vec::new(),
             words,
             claims,
             proof,
@@ -390,18 +395,23 @@ impl<'a> Arena<'a> {
     }
 
     fn dot(&mut self, t: u64, p: u64, w: u64, n: u64, acc: u64) -> u64 {
-        let mut es = Vec::with_capacity(n.min(1 << 16) as usize);
-        let mut ws = Vec::with_capacity(n.min(1 << 16) as usize);
+        self.ext_buf.clear();
+        self.base_buf.clear();
+        let cap = n.min(1 << 16) as usize;
+        self.ext_buf.reserve(cap);
+        self.base_buf.reserve(cap);
         for u in 0..n {
-            es.push(self.entry(t, p.wrapping_add(u)));
-            ws.push(GF2_64(self.get_w(t, w.wrapping_add(u))));
+            let e = self.entry(t, p.wrapping_add(u));
+            let word = self.get_w(t, w.wrapping_add(u));
+            self.ext_buf.push(e);
+            self.base_buf.push(GF2_64(word));
             if self.failed {
                 return ZERO_H;
             }
         }
         #[cfg(test)]
         { self.products[1] += n; }
-        let v = self.value(acc) + crate::ext::dot_gf64(&es, &ws);
+        let v = self.value(acc) + crate::ext::dot_gf64(&self.ext_buf, &self.base_buf);
         self.make(v)
     }
 
@@ -587,11 +597,17 @@ impl<'a> Arena<'a> {
         let len = (t & LOW) as usize;
         let lo = at(b).min(len);
         let hi = lo.saturating_add(at(n)).min(len);
-        let hs: Vec<u64> = self.scratch.get(lo..hi).map_or_else(Vec::new, <[u64]>::to_vec);
-        let vals: Vec<BinExt> = hs.into_iter().map(|h| self.value(h)).collect();
+        self.ext_buf.clear();
+        if self.scratch.get(lo..hi).is_some() {
+            self.ext_buf.reserve(hi - lo);
+            for i in lo..hi {
+                let v = self.value(self.scratch[i]);
+                self.ext_buf.push(v);
+            }
+        }
         #[cfg(test)]
         { self.hashes += 1; }
-        let d = hash_field_leaf(self.suite(), tree, idx, &vals);
+        let d = hash_field_leaf(self.suite(), tree, idx, &self.ext_buf);
         self.push_dig(t, Some(d))
     }
 
