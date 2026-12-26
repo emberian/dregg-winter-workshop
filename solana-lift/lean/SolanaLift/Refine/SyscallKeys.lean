@@ -30,17 +30,21 @@ open Trjitt Trjitt.Sbpf Trjitt.SvmSyscalls
 
 set_option autoImplicit false
 
+-- Quantify the four switches together so the kernel can share the symbol
+-- hashes across all sixteen registries in one decision per key.
+local macro "decide_syscall_key " f:ident : tactic =>
+  `(tactic| (
+    unfold Svm.syscallByKey Svm.registeredSyscalls
+    generalize ($f).active .enable_sha512_syscall = sha, ($f).active .get_sysvar_syscall_enabled = sysvar,
+      ($f).active .enable_get_epoch_stake_syscall = stake, ($f).active .enable_big_mod_exp_syscall = big
+    revert sha sysvar stake big
+    decide +kernel))
+
 theorem key_memcpy (f : Svm.FeatureSet) : Svm.syscallByKey f false SYS_SOL_MEMCPY = some "sol_memcpy_" := by
-  unfold Svm.syscallByKey Svm.registeredSyscalls
-  cases f.active .enable_sha512_syscall <;> cases f.active .get_sysvar_syscall_enabled <;>
-    cases f.active .enable_get_epoch_stake_syscall <;>
-    cases f.active .enable_big_mod_exp_syscall <;> decide +kernel
+  decide_syscall_key f
 
 theorem key_log (f : Svm.FeatureSet) : Svm.syscallByKey f false SYS_SOL_LOG = some "sol_log_" := by
-  unfold Svm.syscallByKey Svm.registeredSyscalls
-  cases f.active .enable_sha512_syscall <;> cases f.active .get_sysvar_syscall_enabled <;>
-    cases f.active .enable_get_epoch_stake_syscall <;>
-    cases f.active .enable_big_mod_exp_syscall <;> decide +kernel
+  decide_syscall_key f
 
 /-! ### `sol_memcpy_` -/
 
@@ -173,10 +177,7 @@ theorem memcpy_keyRel {p : Svm.Program} {c : SyscallCfg} (hcr : CfgRel c.vm p) (
 
 theorem key_memmove (f : Svm.FeatureSet) :
     Svm.syscallByKey f false SYS_SOL_MEMMOVE = some "sol_memmove_" := by
-  unfold Svm.syscallByKey Svm.registeredSyscalls
-  cases f.active .enable_sha512_syscall <;> cases f.active .get_sysvar_syscall_enabled <;>
-    cases f.active .enable_get_epoch_stake_syscall <;>
-    cases f.active .enable_big_mod_exp_syscall <;> decide +kernel
+  decide_syscall_key f
 
 theorem memmove_eq (c : SyscallCfg) (j : VmState) : solanaBuiltinSyscallHandler c SYS_SOL_MEMMOVE j =
     match consumeCu j (memOpCuCost (j.getReg 3)) with
@@ -313,24 +314,15 @@ theorem log_keyRel {p : Svm.Program} {c : SyscallCfg} (hcr : CfgRel c.vm p) (f :
 /-! ### `sol_log_64_`, `sol_log_compute_units_`, `sol_log_pubkey` -/
 
 theorem key_log64 (f : Svm.FeatureSet) : Svm.syscallByKey f false SYS_SOL_LOG_64 = some "sol_log_64_" := by
-  unfold Svm.syscallByKey Svm.registeredSyscalls
-  cases f.active .enable_sha512_syscall <;> cases f.active .get_sysvar_syscall_enabled <;>
-    cases f.active .enable_get_epoch_stake_syscall <;>
-    cases f.active .enable_big_mod_exp_syscall <;> decide +kernel
+  decide_syscall_key f
 
 theorem key_logComputeUnits (f : Svm.FeatureSet) :
     Svm.syscallByKey f false SYS_SOL_LOG_COMPUTE_UNITS = some "sol_log_compute_units_" := by
-  unfold Svm.syscallByKey Svm.registeredSyscalls
-  cases f.active .enable_sha512_syscall <;> cases f.active .get_sysvar_syscall_enabled <;>
-    cases f.active .enable_get_epoch_stake_syscall <;>
-    cases f.active .enable_big_mod_exp_syscall <;> decide +kernel
+  decide_syscall_key f
 
 theorem key_logPubkey (f : Svm.FeatureSet) :
     Svm.syscallByKey f false SYS_SOL_LOG_PUBKEY = some "sol_log_pubkey" := by
-  unfold Svm.syscallByKey Svm.registeredSyscalls
-  cases f.active .enable_sha512_syscall <;> cases f.active .get_sysvar_syscall_enabled <;>
-    cases f.active .enable_get_epoch_stake_syscall <;>
-    cases f.active .enable_big_mod_exp_syscall <;> decide +kernel
+  decide_syscall_key f
 
 /-- A syscall that charges 100 units and returns 0. -/
 def Charges100 (k : UInt32) : Prop :=
@@ -423,10 +415,7 @@ theorem logPubkey_keyRel {p : Svm.Program} {c : SyscallCfg} (hcr : CfgRel c.vm p
 /-! ### `sol_memset_` -/
 
 theorem key_memset (f : Svm.FeatureSet) : Svm.syscallByKey f false SYS_SOL_MEMSET = some "sol_memset_" := by
-  unfold Svm.syscallByKey Svm.registeredSyscalls
-  cases f.active .enable_sha512_syscall <;> cases f.active .get_sysvar_syscall_enabled <;>
-    cases f.active .enable_get_epoch_stake_syscall <;>
-    cases f.active .enable_big_mod_exp_syscall <;> decide +kernel
+  decide_syscall_key f
 
 theorem memset_eq (c : SyscallCfg) (j : VmState) : solanaBuiltinSyscallHandler c SYS_SOL_MEMSET j =
     match consumeCu j (memOpCuCost (j.getReg 3)) with
@@ -534,10 +523,7 @@ theorem memset_keyRel {p : Svm.Program} {c : SyscallCfg} (hcr : CfgRel c.vm p) (
 
 theorem key_setReturnData (f : Svm.FeatureSet) :
     Svm.syscallByKey f false SYS_SOL_SET_RETURN_DATA = some "sol_set_return_data" := by
-  unfold Svm.syscallByKey Svm.registeredSyscalls
-  cases f.active .enable_sha512_syscall <;> cases f.active .get_sysvar_syscall_enabled <;>
-    cases f.active .enable_get_epoch_stake_syscall <;>
-    cases f.active .enable_big_mod_exp_syscall <;> decide +kernel
+  decide_syscall_key f
 
 theorem setReturnData_eq (c : SyscallCfg) (j : VmState) : solanaBuiltinSyscallHandler c SYS_SOL_SET_RETURN_DATA j =
     match consumeCu j (j.getReg 2 / 250 + 100) with
@@ -647,10 +633,7 @@ theorem setReturnData_keyRel {p : Svm.Program} {c : SyscallCfg} (hcr : CfgRel c.
 /-! ### `sol_memcmp_` -/
 
 theorem key_memcmp (f : Svm.FeatureSet) : Svm.syscallByKey f false SYS_SOL_MEMCMP = some "sol_memcmp_" := by
-  unfold Svm.syscallByKey Svm.registeredSyscalls
-  cases f.active .enable_sha512_syscall <;> cases f.active .get_sysvar_syscall_enabled <;>
-    cases f.active .enable_get_epoch_stake_syscall <;>
-    cases f.active .enable_big_mod_exp_syscall <;> decide +kernel
+  decide_syscall_key f
 
 /-- Whether `sol_memcmp_`'s result slot (register 4) lies on the stack or the heap. -/
 def cmpSlot (cfg : AgaveConfig) (t : VmState) : Bool :=

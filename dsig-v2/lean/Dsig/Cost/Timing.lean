@@ -220,14 +220,17 @@ def fitted (s : Sample) : Bool := 24 ≤ s.n
 #guard (runHead.filter fitted).all fun s => within 41 (openCycles s.n s.r (tries s.pow s.nonce)) s.openCycles
 
 -- Each sample's row is the sizer's row for its shape, and its proof's bytes are within 2% of the
--- row's expected bytes.
-#guard (run20261217 ++ runHead).all fun s =>
-  match sizeRow s.n .classical128 s.r s.folds s.final s.pow with
-  | none => false
-  | some row =>
-    row.queries == s.q &&
-      let e := ((⟨row, .merged, .full⟩ : Opening).expectedBytes 1).total
-      (e - s.bytes.toFloat).abs ≤ 0.02 * s.bytes.toFloat
+-- row's expected bytes. Both runs exercise the same plans. Deduplicate only
+-- identical inputs to this check, including the observed query and byte counts.
+#guard
+  let samples := (run20261217 ++ runHead).map fun s => (s.n, s.r, s.folds, s.final, s.pow, s.q, s.bytes)
+  samples.eraseDups.all fun (n, r, folds, final, pow, q, bytes) =>
+    match sizeRow n .classical128 r folds final pow with
+    | none => false
+    | some row =>
+      row.queries == q &&
+        let e := ((⟨row, .merged, .full⟩ : Opening).expectedBytes 1).total
+        (e - bytes.toFloat).abs ≤ 0.02 * bytes.toFloat
 
 /-! ## Prover time in picoseconds
 
