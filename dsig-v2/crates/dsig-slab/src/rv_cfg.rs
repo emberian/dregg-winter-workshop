@@ -58,7 +58,6 @@ struct Region {
 pub struct RvCfgVerifyingKey {
     digest: [u8; 32],
     mosaic: [u8; 32],
-    elf: [u8; 32],
     entry: u64,
     sp: u64,
     text: Vec<u64>,
@@ -166,7 +165,9 @@ impl RvCfgVerifyingKey {
         if c.take(8)? != b"RVCFGK01" {
             return None;
         }
-        let elf = c.take(32)?.try_into().ok()?;
+        // The emitter's SHA-256 of the ELF it compiled. The receiver cannot
+        // relate it to the regions: a key is identified by its digest alone.
+        c.take(32)?;
         let (entry, sp) = (c.u64()?, c.u64()?);
         let (n, fallback) = (c.u32()?, c.u32()?);
         if n == 0 || fallback != n - 1 || sp != 0x7ff00000 || entry & 1 != 0 {
@@ -237,7 +238,6 @@ impl RvCfgVerifyingKey {
         Some(Self {
             digest,
             mosaic: artifact.vk,
-            elf,
             entry,
             sp,
             text,
@@ -249,9 +249,6 @@ impl RvCfgVerifyingKey {
 
     pub fn vk_digest(&self) -> [u8; 32] {
         self.digest
-    }
-    pub fn elf_sha256(&self) -> [u8; 32] {
-        self.elf
     }
     pub fn region_count(&self) -> usize {
         self.regions.len()

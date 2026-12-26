@@ -207,9 +207,6 @@ impl SbpfCfgVerifyingKey {
     pub fn vk_digest(&self) -> [u8; 32] {
         self.artifact.vk
     }
-    pub fn elf_digest(&self) -> [u8; 32] {
-        self.elf
-    }
     /// Restrict the immutable tables without changing the key. Both peers
     /// must agree on the cover. Choose it before proving private executions.
     pub fn restrict_reads(&mut self, reads: SbpfReadCover) -> Result<()> {
