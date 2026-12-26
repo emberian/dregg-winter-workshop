@@ -2142,7 +2142,7 @@ theorem emitWfsDualRankCircuit_wf {P : GroundProgram} (hWf : P.WF) (hRLt : P.rul
       simp only [UniformRowBlock.instRead, List.map_cons, List.map_nil, List.mem_singleton] at hv
       subst hv; exact hRef 9 (by decide)
 
-/-! ### Exact Soundness & Completeness of `emitWfsDualRankCircuit` (`emitWfsDualRankCircuit_sat_iff`) -/
+/-! ### Soundness of `emitWfsDualRankCircuit`. The converse is in `WfsComplete`. -/
 
 private theorem atomUniformBlock_view {P : GroundProgram} (r : Nat) (w : Nat → BitVec 64) :
     (∀ j < ATOM_STRIDE, (atomUniformBlock P).view r w j = w (ATOM_STRIDE * r + j)) ∧
@@ -2156,11 +2156,13 @@ private theorem atomUniformBlock_view {P : GroundProgram} (r : Nat) (w : Nat →
     rw [List.getElem?_append_right (by simp), List.length_map, List.length_range, Nat.sub_self]
     simp [BlockRef.value]
 
-/-- Soundness of `emitWfsDualRankCircuit`: any satisfying witness `w` forces `pubIo = wfsPubIo P`! -/
-theorem emitWfsDualRankCircuit_sound {P : GroundProgram} (hWf : P.WF) (hRLt : P.rules.length < 2 ^ 32)
+/-- Keep the ranks read from the satisfying assignment. This lets downstream
+circuits identify the two columns without losing the witness-level guarantee. -/
+theorem emitWfsDualRankCircuit_decode {P : GroundProgram} (hWf : P.WF) (hRLt : P.rules.length < 2 ^ 32)
     {pubIo : List (BitVec 64)} {w : Nat → BitVec 64}
     (hSat : (emitWfsDualRankCircuit P).Sat pubIo w) :
-    pubIo = wfsPubIo P := by
+    pubIo = wfsPubIo P ∧
+      DualRankCert P (wfsT P) (wfsF P) (fun a => w (atomSigma a)) (fun a => w (atomEllS a)) := by
   rw [sat_iff_blocks] at hSat
   obtain ⟨hPubEq, hBlks, hFlat, _, _⟩ := hSat
   have hAtomBlk : (atomUniformBlock P).Sat (emitWfsDualRankCircuit P).shoutTables w :=
@@ -2801,6 +2803,10 @@ theorem emitWfsDualRankCircuit_sound {P : GroundProgram} (hWf : P.WF) (hRLt : P.
       exact ⟨P.rules[idx]'hIdxR, List.getElem_mem hIdxR, hHeadEq, (hVsSpec hvsTrue).1,
         hHeadEq ▸ (hVsSpec hvsTrue).2⟩
   obtain ⟨hEqT, hEqF⟩ := dualRank_sound hWf hCert
+  constructor
+  case right =>
+    rw [← funext hEqT, ← funext hEqF]
+    exact hCert
   rw [hPubEq]
   simp only [emitWfsDualRankCircuit, wfsPubIoWords, wfsPubIo, List.map_flatMap]
   have hFlatMapCongr : ∀ (l : List Nat) (g₁ g₂ : Nat → List (BitVec 64)),
@@ -2826,6 +2832,13 @@ theorem emitWfsDualRankCircuit_sound {P : GroundProgram} (hWf : P.WF) (hRLt : P.
     · simp [f, haLt, h0] at h1; simp [h0, ← h1]
     · simp [f, haLt, h1w] at h1; simp [h1w, ← h1]
   rw [hTa, hFa]
+
+/-- Soundness of `emitWfsDualRankCircuit`: any satisfying witness `w` forces `pubIo = wfsPubIo P`! -/
+theorem emitWfsDualRankCircuit_sound {P : GroundProgram} (hWf : P.WF) (hRLt : P.rules.length < 2 ^ 32)
+    {pubIo : List (BitVec 64)} {w : Nat → BitVec 64}
+    (hSat : (emitWfsDualRankCircuit P).Sat pubIo w) :
+    pubIo = wfsPubIo P :=
+  (emitWfsDualRankCircuit_decode hWf hRLt hSat).1
 
 /-! ### Computable Witness Generator (`buildWfsDualRankWitness`) & Demo `Reasons` Program -/
 
