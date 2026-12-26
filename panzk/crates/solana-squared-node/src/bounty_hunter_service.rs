@@ -12,7 +12,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use panzk_zkvm::solana_squared::bounty_hunter::{Circuit, Cost, HuntError, Order, Ticket, Upgrade, Weights, check, encode_passes, seal, supercompile_slbc_slrn};
+use panzk_zkvm::solana_squared::bounty_hunter::{Circuit, Cost, HuntError, Order, Ticket, Upgrade, Weights, check, encode_passes, seal, supercompile_for_bounty, supercompile_slbc_slrn};
 use panzk_zkvm::solana_squared::slot_encrypt::{Setup, SingleUseTicketColumn, SingleUseTicketEnvelope, TicketSlab, Vector, verify_all_ticket_columns};
 use serde_json::{Value, json};
 
@@ -30,6 +30,9 @@ pub struct Listing {
     /// The public words that are the prompt's: an order may take no other as given.
     pub given: usize,
     pub weights: Weights,
+    /// Limits on the submitted order and the circuit together with that order.
+    pub max_steps: u64,
+    pub max_nodes: u64,
     /// Lamports for each unit of weight saved, and what is there to pay them.
     pub reward: u64,
     pub bounty: u64,
@@ -46,12 +49,19 @@ impl Listing {
             return Ok(None);
         }
         let w = &v["weights"];
+        // Kernel contracts always publish both limits. Other issuers can
+        // list a program without imposing an additional size limit.
+        let limit = |key: &str| {
+            if v["kind"] != "kernel" && v.get(key).is_none() { Ok(u64::MAX) } else { num(v, key) }
+        };
         Ok(Some(Listing {
             address: decode_hex_exact("a contract's address", text(v, "address")?)?,
             slbc: unhex("a circuit", text(v, "slbc")?)?,
             slrn: unhex("an order", text(v, "slrn")?)?,
             given: usize::try_from(num(v, "given")?).map_err(|e| e.to_string())?,
             weights: Weights { mul: num(w, "mul")?, and: num(w, "and")?, shifted: num(w, "shifted")?, shout: num(w, "shout")? },
+            max_steps: limit("maxSteps")?,
+            max_nodes: limit("maxNodes")?,
             reward: num(v, "reward")?,
             bounty: num(v, "bounty")?,
         }))
@@ -108,15 +118,19 @@ impl<B: Board> BountyHunterService<B> {
         let mut out = Vec::new();
         let mut live = BTreeSet::new();
         for l in self.board.listings()? {
-            if l.bounty == 0 {
+            if l.bounty == 0 || l.reward == 0 {
                 continue;
             }
             let mut h = blake3::Hasher::new();
             h.update(&(l.slbc.len() as u64).to_le_bytes());
             h.update(&l.slbc);
             h.update(&l.slrn);
-            h.update(&l.bounty.min(self.least).to_le_bytes());
-            h.update(&self.least.to_le_bytes());
+            let w = l.weights;
+            for n in [l.given as u64, w.mul, w.and, w.shifted, w.shout, l.max_steps, l.max_nodes,
+                l.reward, l.bounty.min(self.least), self.least] {
+                h.update(&n.to_le_bytes());
+            }
+            h.update(&self.finder);
             let mark = (l.address, *h.finalize().as_bytes());
             live.insert(mark);
             if !self.seen.contains(&mark) {
@@ -136,7 +150,7 @@ impl<B: Board> BountyHunterService<B> {
 
     fn look(&self, l: &Listing) -> Result<Found, String> {
         let address = l.address;
-        let up = match supercompile_slbc_slrn(&l.slbc, &l.slrn, &l.weights) {
+        let up = match supercompile_for_bounty(&l.slbc, &l.slrn, &l.weights, l.given, l.max_steps, l.max_nodes) {
             Ok(Some(up)) => up,
             Ok(None) => return Ok(Found::Nothing { address }),
             Err(why) => return Ok(Found::Passed { address, why }),
@@ -229,10 +243,30 @@ fn place_from_slab(slab: TicketSlab, told: &Value) -> Result<Place, String> {
 /// A node of a network.
 struct Node(Desk, NetworkManifest);
 
+fn listings(state: &Value) -> Result<Vec<Listing>, String> {
+    let mut out = Vec::new();
+    for (i, contract) in state["contracts"].as_array().ok_or("no contracts array in /state")?.iter().enumerate() {
+        match Listing::read(contract) {
+            Ok(Some(l)) => out.push(l),
+            Ok(None) => (),
+            Err(e) => eprintln!("skipping /state contract {i}: {e}"),
+        }
+    }
+    Ok(out)
+}
+
+// A queued envelope has no result yet. A failed or missing opening must
+// leave the listing eligible for a fresh ticket on a subsequent tick.
+fn opened(receipt: &Value, ticket: u32) -> Result<(), String> {
+    if receipt["opened"] != true || num(receipt, "ticket_j")? != u64::from(ticket) {
+        return Err(format!("no confirmed opening for ticket {ticket}"));
+    }
+    Ok(())
+}
+
 impl Board for Node {
     fn listings(&self) -> Result<Vec<Listing>, String> {
-        let s = self.0.ask("/state", None)?;
-        s["contracts"].as_array().into_iter().flatten().filter_map(|c| Listing::read(c).transpose()).collect()
+        listings(&self.0.ask("/state", None)?)
     }
 
     fn place(&self) -> Result<Place, String> {
@@ -252,7 +286,8 @@ impl Board for Node {
     }
 
     fn hand_in(&self, envelope: &SingleUseTicketEnvelope) -> Result<(), String> {
-        self.0.ask("/submit", Some(&json!({ "kind": "sealed_gg_envelope", "envelope_wire_hex": hex::encode(envelope.to_bytes()) }))).map(drop)
+        let body = json!({ "kind": "sealed_gg_envelope", "envelope_wire_hex": hex::encode(envelope.to_bytes()) });
+        opened(&self.0.ask("/submit", Some(&body))?, envelope.ticket_j)
     }
 }
 
@@ -355,7 +390,7 @@ mod tests {
     impl Hall {
         fn new(open: bool) -> Self {
             let [slbc, slrn] = two_products();
-            let listing = Listing { address: [9; 32], slbc, slrn, given: 3, weights: Weights::default(), reward: 10, bounty: 100 };
+            let listing = Listing { address: [9; 32], slbc, slrn, given: 3, weights: Weights::default(), max_steps: 3, max_nodes: 64, reward: 10, bounty: 100 };
             let masters = (0..SEATS).map(|i| GgmTicketMaster::from_seed(i, 1, [i as u8 + 1; 32])).collect();
             Hall { listing: listing.into(), masters: RefCell::new(masters), next: Cell::new(0), open, paid: RefCell::default() }
         }
@@ -386,12 +421,27 @@ mod tests {
             let keys = self.keys(j);
             let releases: Vec<Release> = self.masters.borrow_mut().iter_mut().take(3).map(|m| m.release_and_puncture(&s, 0, j).unwrap().into_release()).collect();
             let (_, open) = open_single_use_ticket(&s, 3, &keys, e, &releases).map_err(|e| format!("{e:?}"))?;
-            let SealedPayload::ZoleanSupercompilerBounty { submitter_owner, slbc_bytes, slrn_bytes, ratchet_cert_bytes, .. } = SealedPayload::from_bytes(&open).unwrap() else { return Err("another payload".into()) };
+            use panzk_zkvm::solana_squared::bounty::{KernelContract, KernelMove, KernelTerms, Paid};
+            let SealedPayload::ZoleanSupercompilerBounty {
+                bounty_account, submitter_owner, claimed_wcet_cycles, slbc_bytes, slrn_bytes, ratchet_cert_bytes,
+            } = SealedPayload::from_bytes(&open).unwrap() else { return Err("another payload".into()) };
             let mut l = self.listing.borrow_mut();
-            let w = check((&l.slbc, &l.slrn), (&slbc_bytes, &slrn_bytes), &ratchet_cert_bytes, &submitter_owner, &l.weights, l.given).map_err(|e| format!("{e:?}"))?;
-            let prize = l.prize(w[0], w[1]);
-            (l.slbc, l.slrn, l.bounty) = (slbc_bytes, slrn_bytes, l.bounty - prize);
-            self.paid.borrow_mut().push((submitter_owner, prize));
+            assert_eq!(l.address, bounty_account);
+            let terms = KernelTerms {
+                owner: [1; 32], sponsor: [2; 32], number: 0, given: l.given as u64, weights: l.weights,
+                reward: l.reward, max_steps: l.max_steps, max_nodes: l.max_nodes,
+            };
+            let old = KernelContract { slbc: l.slbc.clone(), slrn: l.slrn.clone(), principal: 500, bounty: l.bounty };
+            old.direct(&terms)?;
+            let action = KernelMove::Improve {
+                slbc: slbc_bytes, slrn: slrn_bytes, certificate: ratchet_cert_bytes, finder: submitter_owner,
+            };
+            let (new, gain, Paid::Finder(who, prize)) = old.after(&terms, &action)? else { panic!("no finder") };
+            new.direct(&terms)?;
+            assert_eq!((new.principal, gain), (old.principal, -i128::from(prize)));
+            assert_eq!(new.weight(&terms)?, u128::from(claimed_wcet_cycles));
+            (l.slbc, l.slrn, l.bounty) = (new.slbc, new.slrn, new.bounty);
+            self.paid.borrow_mut().push((who, prize));
             self.next.set(j + 1);
             Ok(())
         }
@@ -419,6 +469,47 @@ mod tests {
         let hall = Hall::new(false);
         assert!(matches!(&BountyHunterService::new(&hall, [7; 32], 1).tick().unwrap()[..], [Found::Failed { .. }]) && hall.paid.borrow().is_empty());
         assert_eq!(BountyHunterService::new(&hall, [7; 32], 101).tick().unwrap(), [Found::TooLittle { address: [9; 32], prize: 100 }]);
+    }
+
+    #[test]
+    fn hunter_uses_listing_prices_and_limits_before_taking_a_ticket() {
+        let hall = Hall::new(true);
+        let [slbc, slrn] = two_products();
+        let kernel = json!({
+            "kind": "kernel", "address": hex::encode([9; 32]), "slbc": hex::encode(&slbc), "slrn": hex::encode(&slrn),
+            "given": "3", "weights": { "mul": "16", "and": "4", "shifted": "1", "shout": "8" },
+            "reward": "10", "bounty": "1000", "maxNodes": "64", "maxSteps": "3"
+        });
+        let mut invalid = kernel.clone();
+        invalid["maxSteps"] = json!("unknown");
+        let state = json!({ "contracts": [{"circuit": "00"}, invalid, kernel] });
+        let mut found = listings(&state).unwrap();
+        assert_eq!(found.len(), 1);
+        let live = found.pop().unwrap();
+        let mut service = BountyHunterService::new(&hall, [7; 32], 100);
+        for change in [
+            Listing { max_steps: 1, ..live.clone() },
+            Listing { max_nodes: 1, ..live.clone() },
+            Listing { weights: Weights { mul: 0, ..live.weights }, ..live.clone() },
+        ] {
+            hall.listing.replace(change);
+            assert_eq!(service.tick().unwrap(), [Found::Nothing { address: live.address }]);
+        }
+        hall.listing.replace(Listing { reward: 1, ..live.clone() });
+        assert_eq!(service.tick().unwrap(), [Found::TooLittle { address: live.address, prize: 16 }]);
+        assert_eq!(hall.next.get(), 0);
+        hall.listing.replace(live);
+        assert!(matches!(&service.tick().unwrap()[..], [Found::Offered { prize: 160, .. }]));
+        assert_eq!(hall.listing.borrow().bounty, 840);
+        assert_eq!(*hall.paid.borrow(), [([7; 32], 160)]);
+    }
+
+    #[test]
+    fn hunter_requires_the_opening_of_its_own_ticket() {
+        assert!(opened(&json!({"opened": true, "ticket_j": 13}), 13).is_ok());
+        assert!(opened(&json!({"opened": false, "ticket_j": 13}), 13).is_err());
+        assert!(opened(&json!({"opened": true, "ticket_j": 12}), 13).is_err());
+        assert!(opened(&json!({"seq": 13}), 13).is_err());
     }
 
     /// Two contracts, and the board takes no offer for the first.
