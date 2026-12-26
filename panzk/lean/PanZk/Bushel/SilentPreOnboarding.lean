@@ -5,6 +5,7 @@ import Dsig.Prelude.ProbabilisticRelationalHoare
 import Dsig.Emit.TurboShake
 import PanZk.Bushel.PqSmartWallet
 import PanZk.Bushel.GuardedWallet
+import PanZk.Zkvm.SolanaSquaredPayWord
 
 /-!
 # Silent `pqtr-sched` Pre-Onboarding (`Mode E`) and Atomic Self-Custody Graduation
@@ -354,6 +355,8 @@ theorem silent_preonboard_zero_send_leak_pRHL {n : Nat} (s : SendSchedule (n + 1
       PrhlTriple (2 ^ 256 * (n + 1)) (sendNoteSeed s a) (sendNoteSeed s b) Eq (ε * (n + 1)) ∧
       ∀ D, natAbsDiff ((sendNoteSeed s a).mass D) ((sendNoteSeed s b).mass D) ≤ ε * (n + 1)) ∧
     (∀ t salt i, (SendTarget.policy t salt).length = 50 ∧
+      sendNoteSeed s t (finProdJoin salt i) =
+        sealNoteSeed s (claimPolicyCommit50 t.origin t.nameLen t.canonHandle64 (le 32 salt.val)) i ∧
       sendCommitteeSignaturesRequired (sendNoteSeed s t (finProdJoin salt i)) = 0 ∧
       sealNoteSeed s (freshPolicy t salt 0) i = sendNoteSeed s t (finProdJoin salt i)) ∧
     PrhlTriple (2 ^ 256 * 2 ^ 400 * (n + 1))
@@ -369,7 +372,7 @@ theorem silent_preonboard_zero_send_leak_pRHL {n : Nat} (s : SendSchedule (n + 1
     exact ⟨hc, fun D => prhl_triple_distinguisher_bound hc D D (fun _ _ e => congrArg D e)⟩
   intro t salt i
   rw [sendNoteSeed, Dist.bind_apply_join, freshPolicy_zero]
-  exact ⟨claimPolicyCommit50_length _ _ _ _, rfl, rfl⟩
+  exact ⟨claimPolicyCommit50_length _ _ _ _, rfl, rfl, rfl⟩
 
 theorem no_coupling_of_distinct_handles {m : Nat} (hm : 0 < m)
     (x y : Dist m (List SendEvent)) (a b : Bytes) (hne : a ≠ b) :
@@ -1206,6 +1209,19 @@ theorem graduationNameKey_width (name : Bytes) :
   simp only [paddedGraduationName, List.length_append, List.length_take, List.length_replicate]
   omega
 
+theorem canonicalGraduationName_length {name : Bytes} (valid : canonicalGraduationName name = true) :
+    3 ≤ name.length ∧ name.length ≤ 63 := by
+  simp only [canonicalGraduationName, Bool.and_eq_true, decide_eq_true_eq] at valid
+  exact valid.1.1.1
+
+/-- A payee resolving the original name computes exactly the key used by graduation. -/
+theorem graduationNameKey_eq {name : Bytes} (valid : canonicalGraduationName name = true) :
+    graduationNameKey name = PanZk.Zkvm.SolanaSquaredPayWord.nameKey name := by
+  have len := canonicalGraduationName_length valid
+  unfold graduationNameKey paddedGraduationName
+  rw [List.take_of_length_le (show name.length ≤ 64 by omega)]
+  rfl
+
 /-- The policy, directory entry and authenticated destination must describe
 one canonical name, one escrow note and fixed-width recipient fields. -/
 def GraduationOpening (e : LockedPreOnboardEscrow) (len : Nat)
@@ -1214,7 +1230,8 @@ def GraduationOpening (e : LockedPreOnboardEscrow) (len : Nat)
   (handle.take len).length = len ∧
   paddedGraduationName (handle.take len) = handle ∧
   graduationNameKey (handle.take len) = nameKey ∧
-  salt.length = 32 ∧ ek.length = 32 ∧ pin.length = 32 ∧ note = e.noteCm
+  salt.length = 32 ∧ ek.length = 32 ∧ pin.length = 32 ∧ note = e.noteCm ∧
+  nameKey ≠ List.replicate 50 0 ∧ nameKey ≠ List.replicate 50 255
 
 instance (e : LockedPreOnboardEscrow) (len : Nat) (h s ek nk p cm : Bytes) :
     Decidable (GraduationOpening e len h s ek nk p cm) := by
@@ -1391,6 +1408,7 @@ theorem graduation_conserves_value_and_pins_self_custody
     st.verifyGraduation evidence = some ⟨nameKey, claimantPin,
       claimFact32 origin nameLen canon64 ss e.nullifier claimantPin ekDig⟩ ∧
     GraduationOpening e nameLen canon64 ss ekDig nameKey claimantPin noteCm ∧
+    nameKey = PanZk.Zkvm.SolanaSquaredPayWord.nameKey (canon64.take nameLen) ∧
     claimPolicyCommit50 origin nameLen canon64 ss = e.claimPolicyCommit ∧
     slotTag = e.slotTau ∧
     1 ≤ st.threshold ∧ st.threshold ≤ countValidSeatReleases mc st.seats slotTag rels ∧
@@ -1399,6 +1417,7 @@ theorem graduation_conserves_value_and_pins_self_custody
         ekDig nameKey other noteCm evidence = none) ∧
     unsweptEscrowSum st'.escrows + pool5NoteSum st'.pool5Notes =
       unsweptEscrowSum st.escrows + pool5NoteSum st.pool5Notes ∧
+    st'.pool5Notes = ⟨noteCm, e.value, claimantPin⟩ :: st.pool5Notes ∧
     ⟨noteCm, e.value, claimantPin⟩ ∈ st'.pool5Notes ∧
     st'.directory.find? (fun d => d.nameKey == nameKey) =
       some ⟨nameKey, 1, claimantPin, origin, true⟩ ∧
@@ -1417,7 +1436,8 @@ theorem graduation_conserves_value_and_pins_self_custody
       beq_iff_eq, decide_eq_true_eq] at hCond
     obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨hUnswept, hFact⟩, hSlot⟩, hPolicy⟩, hPos⟩, hQuorum⟩, _⟩, _⟩, _⟩, hOpening⟩ := hCond
     have hSum := unsweptEscrowSum_markSwept st.escrows escrowId e hNd hFind hUnswept
-    refine ⟨hFact, hOpening, hPolicy, hSlot, hPos, hQuorum, ?_, ?_, List.mem_cons_self, ?_, ?_, ?_⟩
+    refine ⟨hFact, hOpening, hOpening.2.2.2.1.symm.trans (graduationNameKey_eq hOpening.1),
+      hPolicy, hSlot, hPos, hQuorum, ?_, ?_, rfl, List.mem_cons_self, ?_, ?_, ?_⟩
     · intro other hne
       simp [atomicClaimAndGraduate, hFind, GraduationAttestation.accepts, hFact, Ne.symm hne]
     · simp only [pool5NoteSum]
@@ -1441,6 +1461,73 @@ theorem graduation_conserves_value_and_pins_self_custody
         simp [hSwept2]
   · cases hStep
 
+def SendTarget.forName (origin : WebOrigin) (name : Bytes) : SendTarget :=
+  ⟨origin, name.length, paddedGraduationName name⟩
+
+def PolicyConflict (x y : Bytes) : Prop :=
+  x ≠ y ∧ Dsig.Emit.turboShake256List x 0x1f 50 = Dsig.Emit.turboShake256List y 0x1f 50
+
+def OriginConflict (x y : WebOrigin) : Prop :=
+  x.encode ≠ y.encode ∧ originHostDigest x = originHostDigest y
+
+/-- Graduation registers the canonical name from the send and issues the original
+note to the attested pin. A different opening of the same anchor
+identifies distinct inputs to either the policy hash or the origin hash. -/
+theorem graduation_of_send {n : Nat} (schedule : SendSchedule n)
+    (source : WebOrigin) (name : Bytes) (salt : Fin (2 ^ 256)) (i : Fin n) (ct : Bytes)
+    (canonical : canonicalGraduationName name = true)
+    (mc : ModeECrypto) {st st' : PreOnboardGraduationLedger}
+    {escrowId : Nat} {slotTag : Tag} {rels : List (Nat × Release)}
+    {origin : WebOrigin} {nameLen : Nat} {canon64 ss ekDig nameKey claimantPin noteCm evidence : Bytes}
+    {e : LockedPreOnboardEscrow}
+    (sent : sendNoteSeed schedule (SendTarget.forName source name) (finProdJoin salt i) =
+      [.publishDA ct, .post ⟨e.slotTau, e.claimPolicyCommit, e.ctDaDigest, e.noteCm, e.value⟩])
+    (hNd : (st.escrows.map (·.escrowId)).Nodup)
+    (hFind : findEscrow st.escrows escrowId = some e)
+    (hStep : atomicClaimAndGraduate mc st escrowId slotTag rels origin nameLen canon64 ss
+      ekDig nameKey claimantPin noteCm evidence = some st') :
+    PolicyConflict (claimPolicyPreimage source name.length (paddedGraduationName name) (le 32 salt.val))
+      (claimPolicyPreimage origin nameLen canon64 ss) ∨ OriginConflict source origin ∨
+    (source = origin ∧ nameLen = name.length ∧ canon64 = paddedGraduationName name ∧ ss = le 32 salt.val ∧
+      nameKey = PanZk.Zkvm.SolanaSquaredPayWord.nameKey name ∧
+      st'.directory.find? (fun d => d.nameKey == PanZk.Zkvm.SolanaSquaredPayWord.nameKey name) =
+        some ⟨nameKey, 1, claimantPin, source, true⟩ ∧
+      st'.pool5Notes = ⟨e.noteCm, schedule.value, claimantPin⟩ :: st.pool5Notes ∧
+      st.verifyGraduation evidence = some ⟨nameKey, claimantPin,
+        claimFact32 source name.length (paddedGraduationName name) (le 32 salt.val)
+          e.nullifier claimantPin ekDig⟩) := by
+  obtain ⟨fact, opening, _, policy, _, _, _, _, _, paid, _, entry, _⟩ :=
+    graduation_conserves_value_and_pins_self_custody mc hNd hFind hStep
+  rw [sendNoteSeed, Dist.bind_apply_join] at sent
+  simp only [sealNoteSeed, List.cons.injEq, SendEvent.publishDA.injEq, SendEvent.post.injEq,
+    PreOnboardOnChainAnchor.mk.injEq, and_true] at sent
+  obtain ⟨_, _, same, _, _, value⟩ := sent
+  have equal : claimPolicyCommit50 source name.length (paddedGraduationName name) (le 32 salt.val) =
+      claimPolicyCommit50 origin nameLen canon64 ss := same.trans policy.symm
+  by_cases h : claimPolicyPreimage source name.length (paddedGraduationName name) (le 32 salt.val) =
+      claimPolicyPreimage origin nameLen canon64 ss
+  · right
+    obtain ⟨valid, len, pad, key, saltWidth, _, _, note, _⟩ := opening
+    have limit := canonicalGraduationName_length canonical
+    have actual := canonicalGraduationName_length valid
+    obtain ⟨orig, size, handle, saltEq⟩ := claimPolicyPreimage_inj (by omega) (by omega)
+      (graduationNameKey_width _).1 (by rw [← pad]; exact (graduationNameKey_width _).1)
+      (le_length _ _) saltWidth h
+    by_cases eq : source = origin
+    · right
+      have recovered : canon64.take nameLen = name := by
+        rw [← size, ← handle, paddedGraduationName, List.take_of_length_le (show name.length ≤ 64 by omega)]
+        exact List.take_left
+      rw [recovered] at key
+      have keyEq := key.symm.trans (graduationNameKey_eq canonical)
+      refine ⟨eq, size.symm, handle.symm, saltEq.symm, keyEq, ?_, ?_, ?_⟩
+      · rw [← keyEq, eq]; exact entry
+      · rw [← note, value]; exact paid
+      · rw [eq, size, handle, saltEq]; exact fact
+    · exact .inl ⟨fun e => eq (WebOrigin.encode_inj e), orig⟩
+  · exact .inl ⟨h, equal⟩
+
+#assert_std_axioms canonicalGraduationName_length graduationNameKey_eq graduation_of_send
 #assert_std_axioms
   ScheduleCommit56.ofWire_fits
   ScheduleCommit56.encode_length
