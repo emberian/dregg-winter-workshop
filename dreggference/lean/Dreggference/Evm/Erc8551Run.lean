@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
-import Dreggference.Evm.Erc8551RefuteSound
+import Dsig.Tooth
+import Dreggference.Evm.Erc8551Meaning
 import Dreggference.Evm.SendRun
 import Dreggference.Evm.KeccakSlabVerifier
 import Dreggference.Evm.KeccakSlabPcs
@@ -82,6 +83,34 @@ def verifierP : Verifier.Params := {
   proofVerifier_lt := by decide, token_lt := by decide, keys_lt := ⟨Verifier.keccak_lt _, Verifier.keccak_lt _, Verifier.keccak_lt _, Verifier.keccak_lt _, Verifier.keccak_lt _⟩
   words_lt := by decide
   bond_lt := by decide, period_lt := by decide, period_pos := by decide }
+
+/-- The contract used by the runner satisfies the settlement theorems' policy pins. -/
+theorem verifierP_policy : Verifier.PolicyDeployment verifierP :=
+  ⟨⟨rfl, rfl, fun _ => rfl, rfl⟩, rfl, rfl, rfl, rfl⟩
+
+/-- Moving the verdict one word keeps all public values in both modes. The last
+index changes in both, which is why settlement checks the whole indexed layout. -/
+#tooth wrong_verdict_word : ∀ (d : Nat) (o : Verifier.Opening) (os : Nat → Verifier.Opening),
+    let q := { verifierP with verdictWord := 60, words_lt := by decide }
+    (Verifier.publicPairs q d o).map Prod.snd = (Verifier.publicPairs verifierP d o).map Prod.snd ∧
+    (Verifier.batchPairs q os).map Prod.snd = (Verifier.batchPairs verifierP os).map Prod.snd ∧
+    (Verifier.publicPairs q d o).map Prod.fst ≠ (Verifier.publicPairs verifierP d o).map Prod.fst ∧
+    (Verifier.batchPairs q os).map Prod.fst ≠ (Verifier.batchPairs verifierP os).map Prod.fst ∧
+    ¬ Verifier.PolicyDeployment q := by
+  intro d o os q
+  refine ⟨rfl, rfl, ?_, ?_, ?_⟩
+  · intro e
+    have bad := congrArg List.getLast? e
+    change (some 60 : Option Nat) = some 59 at bad
+    contradiction
+  · intro e
+    have bad := congrArg List.getLast? e
+    change (some 508 : Option Nat) = some 507 at bad
+    contradiction
+  · intro h
+    exact absurd h.verdictWord (show (60 : Nat) ≠ 59 by decide)
+
+#assert_std_axioms verifierP_policy wrong_verdict_word
 
 -- An error of the compiler (EIP-170's limit) is an empty code.
 #guard (codeOf (Gate.gate gateP)).size > 0 && (codeOf (Verifier.verifier verifierP)).size > 0 && slabCode.size > 0 && pcsCode.size > 0

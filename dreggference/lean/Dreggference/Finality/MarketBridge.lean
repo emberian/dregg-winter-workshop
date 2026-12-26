@@ -1,4 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
+import Dsig.Tooth
 import Dreggference.Finality.EthereumChain
 import Dreggference.Finality.EthereumCheck
 import Dreggference.Finality.EthStep
@@ -22,8 +23,8 @@ predicate `Solana.MarketAccount.Evidence (.evm chain account slot)`:
    `val` establishes `Solana.MarketAccount.Evidence` for `.evm chainId account slot`.
 3. `beacon_finalized_markets_agree`: under `EthereumChain.Beacon` + `Honest` from a finalized
    weak-subjectivity checkpoint, two receivers evaluating any multi-chain `MarketRule.Rule` across
-   `.evm`, `.solana`, and `.ledger` feeds settle on one 256-bit number, or an explicit SHA-256,
-   BLAKE3, Keccak-256, or Sponge64 collision is exhibited.
+   `.evm`, `.solana`, and `.ledger` feeds agree when the first result fits a 256-bit word,
+   or exhibit a collision or a ledger query with the reserved zero digest.
 -/
 
 namespace Dreggference.Finality.MarketBridge
@@ -320,11 +321,24 @@ theorem ethStep_to_market_evidence {agg : EthereumChain.Aggregate} {net : Ethere
   have r := EthStep.receipt_of_traces hdom he0 br bi tr
   exact ⟨r, receipt_to_market_evidence r I N F chainId blockNum account slot val hap hsp hword⟩
 
+open PanZk.Zkvm.SolanaSquared.Book in
+/-- One zero reply breaks the commitment even without two different requests. -/
+#tooth single_zero_is_not_a_clash :
+    let ask : Asked := fun a b => a = Dg.zero ∧ b = Dg.zero
+    let compress : Comp := fun a _ => a
+    Broken compress ask ∧ ¬ Clash compress ask := by
+  intro ask compress
+  refine ⟨Or.inr ⟨Dg.zero, Dg.zero, ⟨rfl, rfl⟩, rfl⟩, ?_⟩
+  rintro ⟨a, b, c, d, ⟨ha, hb⟩, ⟨hc, hd⟩, ne, _⟩
+  exact ne (Prod.ext (ha.trans hc.symm) (hb.trans hd.symm))
+
+#assert_std_axioms single_zero_is_not_a_clash
+
 /-- The first receiver checks the result fits a settlement word. Agreement transfers that
-bound to the other receiver. The reserved zero digest is excluded separately. -/
+bound to the other receiver. A query returning the reserved zero digest is a separate outcome. -/
 theorem accounts_agree_word {I N : Raw → Prop} {F : Solana.MarketAccount.Followed}
     (sh : ∀ c, ∀ e ∈ F.solana c, Solana.Root.Shape e.2.delta)
-    (nz : ¬ ZeroBlock F.comp F.asked) {l l' : Shown}
+    {l l' : Shown}
     (ok : ∀ e ∈ l, Solana.MarketAccount.Evidence I N F e.1.1 e.1.2 e.2)
     (ok' : ∀ e ∈ l', Solana.MarketAccount.Evidence I N F e.1.1 e.1.2 e.2)
     {rule : Rule} {v v' : Nat} (hv : rule.eval l.view = some v) (hv' : rule.eval l'.view = some v')
@@ -332,17 +346,18 @@ theorem accounts_agree_word {I N : Raw → Prop} {F : Solana.MarketAccount.Follo
     (∃ i j, I i ∧ I j ∧ Solana.MarketAccount.Collides i j) ∨
     (∃ c d, N c ∧ N d ∧ c ≠ d ∧ Osaka.keccak c = Osaka.keccak d) ∨
     PanZk.Zkvm.SolanaSquared.Book.Clash F.comp F.asked ∨
+    ZeroBlock F.comp F.asked ∨
     v = v' ∧ v < 2 ^ 256 ∧ v' < 2 ^ 256 := by
   rcases Solana.MarketAccount.accounts_agree sh ok ok' hv hv' with a | b | (c | z) | e
   · exact .inl a
   · exact .inr (.inl b)
   · exact .inr (.inr (.inl c))
-  · exact (nz z).elim
-  · exact .inr (.inr (.inr ⟨e, fits, e ▸ fits⟩))
+  · exact .inr (.inr (.inr (.inl z)))
+  · exact .inr (.inr (.inr (.inr ⟨e, fits, e ▸ fits⟩)))
 
 /-- **Two receivers anchoring Ethereum state roots via any finalized Beacon light-client receipts settle
-multi-chain market rules (`.evm`, `.solana`, `.ledger`) at one number**, or an explicit SHA-256, BLAKE3,
-Keccak-256, or Sponge64 collision is exhibited. -/
+multi-chain market rules (`.evm`, `.solana`, `.ledger`) at one number** if the first result fits a word,
+unless there is a collision or a ledger query returns the reserved zero digest. -/
 theorem beacon_finalized_markets_agree
     {agg : EthereumChain.Aggregate} {net : EthereumChain.Network} {b : EthereumChain.Beacon}
     (hon : EthereumChain.Honest agg net b) {f : Ssz.Header} {trustedRoot : Ssz.Word}
@@ -355,7 +370,7 @@ theorem beacon_finalized_markets_agree
     (sameSlot : store₁.slot = store₂.slot)
     {I N : Raw → Prop} {F : Solana.MarketAccount.Followed} {chainId blockNum : Nat}
     (sh : ∀ c, ∀ e ∈ F.solana c, Solana.Root.Shape e.2.delta)
-    (nz : ¬ ZeroBlock F.comp F.asked) {l₁ l₂ : Shown}
+    {l₁ l₂ : Shown}
     (ok₁ : ∀ e ∈ l₁, Solana.MarketAccount.Evidence I N (followedWithBeacon F chainId blockNum store₁) e.1.1 e.1.2 e.2)
     (ok₂ : ∀ e ∈ l₂, Solana.MarketAccount.Evidence I N (followedWithBeacon F chainId blockNum store₂) e.1.1 e.1.2 e.2)
     {rule : Rule} {x₁ x₂ : Nat}
@@ -365,13 +380,14 @@ theorem beacon_finalized_markets_agree
     (∃ i j, I i ∧ I j ∧ Solana.MarketAccount.Collides i j) ∨
     (∃ a c, N a ∧ N c ∧ a ≠ c ∧ Osaka.keccak a = Osaka.keccak c) ∨
     PanZk.Zkvm.SolanaSquared.Book.Clash F.comp F.asked ∨
+    ZeroBlock F.comp F.asked ∨
     x₁ = x₂ ∧ x₁ < 2 ^ 256 ∧ x₂ < 2 ^ 256 := by
   rcases EthereumChain.finalized_binds hon trusted anchor r₁ r₂ sameSlot with ⟨_, srEq⟩ | shaCol
   · have hF : followedWithBeacon F chainId blockNum store₂ = followedWithBeacon F chainId blockNum store₁ := by
       simp [followedWithBeacon, srEq]
     rw [hF] at ok₂
     have sh' : ∀ c, ∀ e ∈ (followedWithBeacon F chainId blockNum store₁).solana c, Solana.Root.Shape e.2.delta := sh
-    exact .inr (accounts_agree_word sh' nz ok₁ ok₂ eval₁ eval₂ fits)
+    exact .inr (accounts_agree_word sh' ok₁ ok₂ eval₁ eval₂ fits)
   · exact .inl shaCol
 
 #assert_std_axioms map_opt_bind opt_bind_map some_bind map_ite

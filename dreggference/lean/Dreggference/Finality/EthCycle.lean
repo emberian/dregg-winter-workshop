@@ -1,4 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
+import Dsig.Tooth
 import Dreggference.Finality.EthStep
 import Jaune.Basic
 import PanZk.Zkvm.CycleBlocks
@@ -61,6 +62,30 @@ def Claimed (agg : Aggregate) (x : List (BitVec 64)) : Prop :=
 /-- All three published fields of this entry describe this particular signed update. -/
 def Publishes (n : Network) (p : Update × Committee) (q : Entry) : Prop :=
   p.2.root sha = signerOf q.pub ∧ p.1.bits = bitsOfPub q.pub ∧ p.1.signingRoot n = msgOf q.pub
+
+/-- Reconstruct the ordered list of public claims from the updates in the receipt. -/
+theorem claimed_fields {n : Network} {ps : List (Update × Committee)} {es : List Entry}
+    (h : Jaune.List.Forall₂ (Publishes n) ps es) :
+    ps.map (fun p => (p.2.root sha, p.1.bits, p.1.signingRoot n)) =
+      es.map (fun e => (signerOf e.pub, bitsOfPub e.pub, msgOf e.pub)) := by
+  induction h with
+  | nil => rfl
+  | cons head _ ih =>
+    simp only [List.map_cons, ih, head.1, head.2.1, head.2.2]
+
+/-- Changing even one claim is incompatible with the same ordered receipt. -/
+#tooth receipt_rejects_claim_substitution :
+    ∀ {n : Network} {ps : List (Update × Committee)} {es es' : List Entry},
+    Jaune.List.Forall₂ (Publishes n) ps es.reverse →
+    es.map (fun e => (signerOf e.pub, bitsOfPub e.pub, msgOf e.pub)) ≠
+      es'.map (fun e => (signerOf e.pub, bitsOfPub e.pub, msgOf e.pub)) →
+    ¬ Jaune.List.Forall₂ (Publishes n) ps es'.reverse := by
+  intro n ps es es' h changed other
+  have eq := (claimed_fields h).symm.trans (claimed_fields other)
+  apply changed
+  simpa only [List.map_reverse, List.reverse_reverse] using congrArg List.reverse eq
+
+#assert_std_axioms claimed_fields receipt_rejects_claim_substitution
 
 private theorem publishes_snoc {n : Network} {ps : List (Update × Committee)} {es : List Entry}
     {p : Update × Committee} {q : Entry}
@@ -147,7 +172,7 @@ theorem registered_step (agg : Aggregate) (n : Network) (dom : Word) (e0 : Nat)
       (slbcPorts c.base 34 34) [] s x t)
     (claim : Claimed agg x) :
     ∃ u cm, Step agg n (store s) u cm (store t) ∧
-      cm.root sha = signerOf x ∧ u.bits = bitsOfPub x ∧ u.signingRoot n = msgOf x := by
+      Publishes n (u, cm) ⟨x, t⟩ := by
   obtain ⟨hmul, hrd, hcalls, hblk, hpub⟩ := stepBlocked_shape h
   have hports : slbcPorts c.base 34 34 =
       ⟨List.range 34, (List.range 34).map (58 + ·), (List.range 24).map (34 + ·), []⟩ := by

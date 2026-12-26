@@ -597,9 +597,10 @@ theorem base_and_robinhood_market_evidence {I N : Raw → Prop} {F : Solana.Mark
   ⟨fun ha => rollup_market_evidence (r := base) final ha hd hN hap hsp opened,
     fun ha => rollup_market_evidence (r := robinhood) final ha hd hN hap hsp opened⟩
 
-/-- **Two receivers settle a rule on a rollup's block at one number**, whichever proofs each was shown, or a collision is at hand. -/
+/-- **Two receivers settle a rule on a rollup's block at one number** if the first result
+fits a word, unless there is a collision or a ledger query returns the reserved zero digest. -/
 theorem rollup_markets_agree {I N : Raw → Prop} {F : Solana.MarketAccount.Followed} (sh : ∀ c, ∀ e ∈ F.solana c, Solana.Root.Shape e.2.delta)
-    (nz : ¬ ZeroBlock F.comp F.asked) {r : Rollup} {root : Nat} {a a' : Anchor} {hs hs' : List Raw} {x y : L2}
+    {r : Rollup} {root : Nat} {a a' : Anchor} {hs hs' : List Raw} {x y : L2}
     (h : r.follow root a hs = some x) (h' : r.follow root a' hs' = some y) (same : x.height = y.height) {l l' : Shown}
     (ok : ∀ e ∈ l, Solana.MarketAccount.Evidence I N (withBlock F r.chain x) e.1.1 e.1.2 e.2)
     (ok' : ∀ e ∈ l', Solana.MarketAccount.Evidence I N (withBlock F r.chain y) e.1.1 e.1.2 e.2)
@@ -608,9 +609,10 @@ theorem rollup_markets_agree {I N : Raw → Prop} {F : Solana.MarketAccount.Foll
     (∃ i j, I i ∧ I j ∧ Solana.MarketAccount.Collides i j) ∨
     (∃ c d, N c ∧ N d ∧ c ≠ d ∧ Osaka.keccak c = Osaka.keccak d) ∨
     PanZk.Zkvm.SolanaSquared.Book.Clash F.comp F.asked ∨
+    ZeroBlock F.comp F.asked ∨
     v = v' ∧ v < 2 ^ 256 ∧ v' < 2 ^ 256 := by
   rcases rollup_unique h h' same with rfl | c
-  · exact .inr (MarketBridge.accounts_agree_word (F := withBlock F r.chain x) sh nz ok ok' hv hv' fits)
+  · exact .inr (MarketBridge.accounts_agree_word (F := withBlock F r.chain x) sh ok ok' hv hv' fits)
   · exact .inl c
 
 /-! ## Fills
@@ -1071,5 +1073,9 @@ end Example
   rollup_beacon_unique rollup_market_evidence base_and_robinhood_market_evidence rollup_markets_agree
   events_placed logs_unique placed_unique publish_unique openVault_spec verifyFill_spec verifyFill_terms fill_unique
   authenticate_8453_and_4663_crosschain_fill Example.orbit_opens word_length hash_length readL2_raw
+
+#assert_std_axioms foldl_bound low_digits tail_nodes tail_blob tail_seen quads_seen Example.k_address Example.k_slot
+  Example.k_header Example.k_state Example.k_assertion Example.k_storage Example.k_root Example.one_leaf Example.opens_account
+  Example.opens_slot Example.not_empty Example.opens_assertion Example.reads_header
 
 end Dreggference.Finality.RollupL2Bridge
