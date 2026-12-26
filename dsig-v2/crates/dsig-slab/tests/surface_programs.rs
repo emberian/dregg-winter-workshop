@@ -101,10 +101,9 @@ fn surface_programs_register_ssqmosvk1() {
         let bytes = art.to_mosvk_bytes();
         assert_eq!(&bytes[..9], b"SSQMOSVK1");
         assert_eq!(MosaicVkArtifact::from_mosvk_bytes(&bytes).as_ref(), Some(&art));
-        let path = format!("{}/descriptors/{}.mosvk", env!("CARGO_MANIFEST_DIR"), s.name);
-        if let Ok(emitted) = std::fs::read(&path) {
-            assert_eq!(emitted, bytes, "{}: Lean-emitted .mosvk differs from Rust derivation", s.name);
-        }
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("descriptors/{}.mosvk", s.name));
+        let emitted = std::fs::read(&path).unwrap_or_else(|e| panic!("missing {}: {e}", path.display()));
+        assert_eq!(emitted, bytes, "{}: Lean-emitted .mosvk differs from Rust derivation", s.name);
         assert!(!vks.contains(&art.vk), "{}: duplicate SSQMOSVK1 digest", s.name);
         vks.push(art.vk);
     }
