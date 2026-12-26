@@ -548,9 +548,9 @@ impl Tape {
         let mut place = vec![(false, 0u32); ins.len()];
         let (mut free, mut singles, mut tables) = (vec![], 0u32, 0u32);
         for (j, i) in ins.iter().enumerate() {
-            let mut ops = operands(i).into_iter().flatten().filter_map(own).collect::<Vec<_>>();
-            ops.dedup();
-            for o in ops {
+            // A repeated operand releases its register just once.
+            let [a, b] = operands(i).map(|h| h.and_then(own));
+            for o in a.into_iter().chain(b.filter(|&o| Some(o) != a)) {
                 if last[o] == j && !place[o].0 {
                     free.push(place[o].1);
                 }
@@ -618,6 +618,15 @@ impl Tape {
         }
         self.out.map(|r| regs[r as usize])
     }
+}
+
+#[test]
+fn repeated_operand_releases_one_register() {
+    // The square reuses the sum's register. The next addition must leave it live.
+    let ins = vec![Ins::Add(0, 1), Ins::Mul(4, 4), Ins::Add(0, 0)];
+    let tape = Tape::new(ins, Vec::new(), 2, [5, 6]).unwrap();
+    assert_eq!(tape.regs, 6);
+    assert_eq!(tape.replay(&mut Vec::new(), &[E::ONE, E::ZERO]), [E::ONE, E::ZERO]);
 }
 
 /// Why `sp_refusal` refused a key (its code, `Dsig.Sheetpan.KeyWeightC.refusal`).
