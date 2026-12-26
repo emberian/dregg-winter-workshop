@@ -266,6 +266,7 @@ import Dsig.Sheetpan.BlocksSound
 import Dsig.Sheetpan.Carry
 import Dsig.Sheetpan.CarrySound
 import Dsig.Spine.Wiring
+import Dsig.Spine.LinearWiring
 import Dsig.Spine.WiringBlocks
 import Dsig.Spine.Circuit
 import Dsig.Spine.BinPcsBridge
