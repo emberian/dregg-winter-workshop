@@ -31,45 +31,26 @@ pub(crate) struct AgileShardSpec {
 }
 
 /// Topologically ordered shard plan covering all agile verifier statements and their shared
-/// checked lemmas (`PanZk.ZkLean.AgileVerifierShards`).
+/// checked lemmas (`PanZk.ZkLean.AgileVerifierShards`). Keep private lemmas inside their
+/// consumer where the book has room. Each separate proof also costs space in the hex
+/// action that carries both the admission and its migration or equivalence certificate.
 pub(crate) const AGILE_SHARDS: &[AgileShardSpec] = &[
-    AgileShardSpec { id: "dec_eq", decl: "PanZk.ZkLean.AgileVerifier.Proofs.dec_eq", imports: &[], export: true },
-    AgileShardSpec { id: "node", decl: "PanZk.ZkLean.AgileVerifier.Proofs.node", imports: &["dec_eq"], export: true },
-    AgileShardSpec { id: "wallet_leaves", decl: "PanZk.ZkLean.AgileVerifier.Proofs.wallet_leaves", imports: &[], export: true },
-    AgileShardSpec { id: "wallet_floor", decl: "PanZk.ZkLean.AgileVerifier.Proofs.wallet_floor", imports: &[], export: true },
-    AgileShardSpec { id: "guard_floor", decl: "PanZk.ZkLean.AgileVerifier.Proofs.guard_floor", imports: &[], export: true },
-    AgileShardSpec { id: "direct_cage", decl: "PanZk.ZkLean.AgileVerifier.Proofs.direct_cage", imports: &["node", "wallet_floor", "guard_floor"], export: true },
-    AgileShardSpec { id: "direct_exit", decl: "PanZk.ZkLean.AgileVerifier.Proofs.direct_exit", imports: &["wallet_leaves"], export: true },
-    AgileShardSpec { id: "direct_admitted", decl: "PanZk.ZkLean.AgileVerifier.Proofs.direct_admitted", imports: &["direct_cage", "direct_exit"], export: true },
+    AgileShardSpec { id: "direct_admitted", decl: "PanZk.ZkLean.AgileVerifier.Proofs.direct_admitted", imports: &[], export: true },
     AgileShardSpec { id: "direct", decl: "PanZk.ZkLean.AgileVerifier.Export.direct", imports: &["direct_admitted"], export: false },
-    AgileShardSpec { id: "tree_cage", decl: "PanZk.ZkLean.AgileVerifier.Proofs.tree_cage", imports: &["node", "wallet_floor", "guard_floor"], export: true },
-    AgileShardSpec { id: "tree_exit", decl: "PanZk.ZkLean.AgileVerifier.Proofs.tree_exit", imports: &["wallet_leaves"], export: true },
-    AgileShardSpec { id: "tree_admitted", decl: "PanZk.ZkLean.AgileVerifier.Proofs.tree_admitted", imports: &["tree_cage", "tree_exit"], export: true },
+    AgileShardSpec { id: "tree_admitted", decl: "PanZk.ZkLean.AgileVerifier.Proofs.tree_admitted", imports: &[], export: true },
     AgileShardSpec { id: "tree", decl: "PanZk.ZkLean.AgileVerifier.Export.tree", imports: &["tree_admitted"], export: false },
-    AgileShardSpec { id: "mul_cancel", decl: "PanZk.ZkLean.AgileVerifier.Proofs.mul_cancel", imports: &[], export: true },
-    AgileShardSpec { id: "combine", decl: "PanZk.ZkLean.AgileVerifier.Proofs.combine", imports: &["mul_cancel"], export: true },
-    AgileShardSpec { id: "pick", decl: "PanZk.ZkLean.AgileVerifier.Proofs.pick", imports: &[], export: true },
-    AgileShardSpec { id: "fold_eq", decl: "PanZk.ZkLean.AgileVerifier.Proofs.fold_eq", imports: &[], export: true },
-    AgileShardSpec { id: "fold_tree", decl: "PanZk.ZkLean.AgileVerifier.Proofs.fold_tree", imports: &[], export: true },
-    AgileShardSpec { id: "fold_round_a", decl: "PanZk.ZkLean.AgileVerifier.Proofs.fold_round_a", imports: &["dec_eq", "pick", "mul_cancel", "fold_eq", "fold_tree"], export: true },
-    AgileShardSpec { id: "fold_round_b", decl: "PanZk.ZkLean.AgileVerifier.Proofs.fold_round_b", imports: &["dec_eq", "mul_cancel", "combine", "fold_eq"], export: true },
-    AgileShardSpec { id: "fold_sound", decl: "PanZk.ZkLean.AgileVerifier.Proofs.fold_sound", imports: &["dec_eq", "pick", "fold_round_a", "fold_round_b"], export: true },
+    AgileShardSpec { id: "fold_sound", decl: "PanZk.ZkLean.AgileVerifier.Proofs.fold_sound", imports: &[], export: true },
     AgileShardSpec { id: "fold_complete", decl: "PanZk.ZkLean.AgileVerifier.Proofs.fold_complete", imports: &[], export: true },
-    AgileShardSpec { id: "fold_refines", decl: "PanZk.ZkLean.AgileVerifier.Proofs.fold_refines", imports: &["fold_sound", "fold_complete"], export: true },
-    AgileShardSpec { id: "sound_mono", decl: "PanZk.ZkLean.AgileVerifier.Proofs.sound_mono", imports: &[], export: true },
-    AgileShardSpec { id: "admits_of_refines", decl: "PanZk.ZkLean.AgileVerifier.Proofs.admits_of_refines", imports: &["sound_mono"], export: true },
-    AgileShardSpec { id: "fold_admitted", decl: "PanZk.ZkLean.AgileVerifier.Proofs.fold_admitted", imports: &["admits_of_refines", "fold_refines", "tree_admitted"], export: true },
-    AgileShardSpec { id: "fold", decl: "PanZk.ZkLean.AgileVerifier.Export.fold", imports: &["fold_admitted"], export: false },
+    AgileShardSpec { id: "fold", decl: "PanZk.ZkLean.AgileVerifier.Export.fold", imports: &["tree_admitted", "fold_sound", "fold_complete"], export: false },
     AgileShardSpec { id: "dead_caged", decl: "PanZk.ZkLean.AgileVerifier.Export.dead_caged", imports: &[], export: false },
-    AgileShardSpec { id: "attested_admits", decl: "PanZk.ZkLean.AgileVerifier.Proofs.attested_admits", imports: &[], export: true },
-    AgileShardSpec { id: "attested", decl: "PanZk.ZkLean.AgileVerifier.Proofs.attested_admitted", imports: &["attested_admits", "direct_admitted"], export: false },
-    AgileShardSpec { id: "migrate_a_b", decl: "PanZk.ZkLean.AgileVerifier.Proofs.migrate_a_b", imports: &["node"], export: false },
-    AgileShardSpec { id: "migrate_b_a", decl: "PanZk.ZkLean.AgileVerifier.Proofs.migrate_b_a", imports: &["node"], export: false },
+    AgileShardSpec { id: "attested", decl: "PanZk.ZkLean.AgileVerifier.Proofs.attested_admitted", imports: &["direct_admitted"], export: false },
+    AgileShardSpec { id: "migrate_a_b", decl: "PanZk.ZkLean.AgileVerifier.Proofs.migrate_a_b", imports: &[], export: false },
+    AgileShardSpec { id: "migrate_b_a", decl: "PanZk.ZkLean.AgileVerifier.Proofs.migrate_b_a", imports: &[], export: false },
     AgileShardSpec { id: "migrate_same", decl: "PanZk.ZkLean.AgileVerifier.Export.migrate_same", imports: &[], export: false },
-    AgileShardSpec { id: "binding_a_b", decl: "PanZk.ZkLean.AgileVerifier.Proofs.binding_a_b", imports: &["node"], export: true },
-    AgileShardSpec { id: "follows_a_b", decl: "PanZk.ZkLean.AgileVerifier.Proofs.follows_a_b", imports: &["node", "binding_a_b"], export: true },
-    AgileShardSpec { id: "binding_b_a", decl: "PanZk.ZkLean.AgileVerifier.Proofs.binding_b_a", imports: &["node"], export: true },
-    AgileShardSpec { id: "follows_b_a", decl: "PanZk.ZkLean.AgileVerifier.Proofs.follows_b_a", imports: &["node", "binding_b_a"], export: true },
+    AgileShardSpec { id: "binding_a_b", decl: "PanZk.ZkLean.AgileVerifier.Proofs.binding_a_b", imports: &[], export: true },
+    AgileShardSpec { id: "follows_a_b", decl: "PanZk.ZkLean.AgileVerifier.Proofs.follows_a_b", imports: &["binding_a_b"], export: true },
+    AgileShardSpec { id: "binding_b_a", decl: "PanZk.ZkLean.AgileVerifier.Proofs.binding_b_a", imports: &[], export: true },
+    AgileShardSpec { id: "follows_b_a", decl: "PanZk.ZkLean.AgileVerifier.Proofs.follows_b_a", imports: &["binding_b_a"], export: true },
     AgileShardSpec { id: "pareto_a_b", decl: "PanZk.ZkLean.AgileVerifier.Proofs.pareto_a_b", imports: &["follows_a_b", "follows_b_a"], export: false },
     AgileShardSpec { id: "pareto_b_a", decl: "PanZk.ZkLean.AgileVerifier.Proofs.pareto_b_a", imports: &["follows_b_a", "follows_a_b"], export: false },
 ];
@@ -206,7 +187,7 @@ fn shared_shards_are_loaded_once_in_dependency_order() {
         }
         assert_eq!(encoded.remove(spec.id).unwrap(), w.finish());
     }
-    assert_eq!((calls.len(), appearances), (39, 72));
+    assert_eq!((calls.len(), appearances), (18, 24));
     assert!(encoded.is_empty());
 }
 

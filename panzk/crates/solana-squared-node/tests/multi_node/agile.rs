@@ -11,6 +11,16 @@ use super::*;
 /// Lamports for a step fewer.
 const REWARD: u64 = 1_000_000;
 
+// Check the same hex JSON the gateway and draft receive. Even a negative case
+// must fit so that verifier admission gets to check it.
+fn fits_submission(action: MempoolAction) -> MempoolAction {
+    use solana_squared_node::{book::{MOST_ITEMS, PublicItem}, net::MAX_BODY};
+    let item = PublicItem::from(action);
+    let bytes = serde_json::to_vec(&item).unwrap().len();
+    assert!(bytes <= MOST_ITEMS && bytes <= MAX_BODY, "Agile public item takes {bytes} bytes");
+    item.action
+}
+
 /// The account as its users know it.
 struct Known {
     first: First,
@@ -73,7 +83,7 @@ impl Known {
             let d = n.leg(&tx, &a, &s, &vk_of(&VkDesc::Signer(addr(o))), &COMMITMENT, Moves::lamports(theirs), s.nonce, slot);
             hex::encode(o.sign(&wide(&d)).to_bytes())
         });
-        MempoolAction::AgileMove {
+        fits_submission(MempoolAction::AgileMove {
             address_hex: self.address_hex.clone(),
             salt,
             move_hex: hex::encode(m.to_bytes()),
@@ -88,7 +98,7 @@ impl Known {
             other_new_commitment: COMMITMENT,
             auth_hex,
             signer_pubkey_hex: other.map(|o| hex::encode(addr(o))),
-        }
+        })
     }
 
     /// The ledger's account and what the gateway tells wallets are of the account as it should be.
@@ -128,7 +138,7 @@ fn an_account_outlives_its_verifiers() {
     };
     let (mut c, mut own) = (known(Store::Opened), known(Store::Committed));
     let n = Net::with(|o| o.pool = false);
-    let make = |f: &First| MempoolAction::AgileCreate { first_hex: hex::encode(f.to_bytes()) };
+    let make = |f: &First| fits_submission(MempoolAction::AgileCreate { first_hex: hex::encode(f.to_bytes()) });
 
     // It begins under an admitted verifier and no other, whatever its terms say.
     for b in &o.bad {
