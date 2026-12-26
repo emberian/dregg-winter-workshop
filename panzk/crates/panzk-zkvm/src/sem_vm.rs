@@ -781,18 +781,6 @@ impl SemEffect {
 
 }
 
-/// The outputs of an aligned hash on its inputs: the one-block sponge (8 words in, 4 out) or the
-/// `Keccak-p` permutation of the book's hash kind (25 in, 25 out).
-fn aligned_hash(kind: HashSpongeKind, ins: &[u64]) -> Vec<u64> {
-    if ins.len() == 8 {
-        kind.hash64(core::array::from_fn(|i| ins[i])).to_vec()
-    } else {
-        let mut st: KeccakState = core::array::from_fn(|i| ins[i]);
-        keccak_p(&mut st, kind.rounds());
-        st.to_vec()
-    }
-}
-
 /// A region's field system (Lean `CompiledSemRegion.bx`, `BXPR`): its `2^slot_vars` slots are the
 /// lane words `slot_base + 8 s ..` (five limbs, three zero words), an aligned block of the lane.
 ///
@@ -1299,15 +1287,25 @@ impl SemRegion {
                 self.jit.eval_stage(*stage, words);
             }
             let Some(eff) = self.effects.get(*stage) else { return Ok(None) };
-            let vals = if let SemEffect::Field { row, .. } = eff {
-                self.field_value(*row, words)?
+            if let SemEffect::Field { row, .. } = eff {
+                let limbs = self.field_value(*row, words)?;
+                self.lane_resume(words, stage, &limbs);
             } else if let SemEffect::HashAl { in_words, .. } = eff {
-                aligned_hash(self.hash_kind, &in_words.iter().map(|&w| words[w]).collect::<Vec<_>>())
+                // Gather all inputs before writing any outputs, including for an in-place permutation.
+                if in_words.len() == 8 {
+                    let digest = self.hash_kind.hash64(core::array::from_fn(|i| words[in_words[i]]));
+                    self.lane_resume(words, stage, &digest);
+                } else {
+                    let mut state: KeccakState = core::array::from_fn(|i| words[in_words[i]]);
+                    keccak_p(&mut state, self.hash_kind.rounds());
+                    self.lane_resume(words, stage, &state);
+                }
             } else if eff.en_word().is_none_or(|en| words[en] & 1 == 1) {
                 if matches!(eff, SemEffect::Call(_)) {
                     return Ok(Some(*stage));
                 }
-                perform(eff, words)?
+                let vals = perform(eff, words)?;
+                self.lane_resume(words, stage, &vals);
             } else {
                 // The lane starts zeroed. compile_staged guarantees that each
                 // oracle is a fresh input. Only a disabled call forwards fuel.
@@ -1315,9 +1313,7 @@ impl SemRegion {
                     words[p.fuel_out_word] = words[p.fuel_in_word];
                 }
                 *stage += 1;
-                continue;
-            };
-            self.lane_resume(words, stage, &vals);
+            }
         }
     }
 
@@ -1332,11 +1328,11 @@ impl SemRegion {
     }
 
     /// The limbs of field row `row` at a lane whose output slot is still zero: `A * B + C`.
-    fn field_value(&self, row: usize, words: &[u64]) -> Result<Vec<u64>, SemVmError> {
+    fn field_value(&self, row: usize, words: &[u64]) -> Result<[u64; SLOT_LIMBS], SemVmError> {
         let fb = self.field.as_ref().ok_or(SemVmError::Codec)?;
         let blk = &words[fb.slot_base..fb.slot_base + fb.block_words()];
         let [a, b, c] = fb.system.eval_row_with(row, |s| BinExtSystem::read_slot::<BinExt>(blk, s));
-        Ok(((a * b) ^ c).0.iter().map(|l| l.0).collect())
+        Ok(((a * b) ^ c).0.map(|l| l.0))
     }
 
     /// A lane's inputs to `jit.eval_batch`.
@@ -3891,8 +3887,9 @@ impl SemVmProgram {
             Ok(Frame { region_id: region_id as usize, region, words: region.lane_start(inputs), stage: 0, adj, adj_child: None, row, read: false })
         };
         let head_row = |st: &ExecState, region_id: u64| st.region_lane_inputs.get(region_id as usize).map_or(0, Vec::len);
-        let root_inputs: Vec<u64> = [u64::MAX, arg0, arg1, fuel_in].into_iter().chain(carry.iter().copied()).collect();
-        let mut stack = vec![open(region_id, &root_inputs, false, head_row(st, region_id))?];
+        // lane_start copies the arguments into the frame, so all calls can reuse this buffer.
+        let mut inputs: Vec<u64> = [u64::MAX, arg0, arg1, fuel_in].into_iter().chain(carry.iter().copied()).collect();
+        let mut stack = vec![open(region_id, &inputs, false, head_row(st, region_id))?];
         loop {
             let top = stack.last_mut().expect("an activation is running");
             let (region, mut stage, row, reader) = (top.region, top.stage, top.row, top.region_id);
@@ -3906,10 +3903,9 @@ impl SemVmProgram {
             if let Some(call) = due {
                 let SemEffect::Call(p) = &region.effects[call] else { unreachable!("only a call is left due") };
                 let w = &top.words;
-                let inputs: Vec<u64> = [u64::MAX, w[p.arg0_word], w[p.arg1_word], w[p.fuel_in_word]]
-                    .into_iter()
-                    .chain(p.carry_words.iter().map(|&c| w[c]))
-                    .collect();
+                inputs.clear();
+                inputs.extend([u64::MAX, w[p.arg0_word], w[p.arg1_word], w[p.fuel_in_word]]);
+                inputs.extend(p.carry_words.iter().map(|&c| w[c]));
                 let callee = w[p.callee_word];
                 if p.adj && callee != top.region_id as u64 {
                     return Err(SemVmError::Execution("an adjacent call to another region".into()));
