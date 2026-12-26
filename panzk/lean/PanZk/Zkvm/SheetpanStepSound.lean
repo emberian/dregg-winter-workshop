@@ -1,4 +1,5 @@
 import Dsig.Spine.SheetpanIvcBridge
+import Dsig.Spine.OpeningHonest
 import Dsig.Spine.SheetpanReceiptSlabEmit
 import Dsig.Compiler.SlabPiopSound
 import Dsig.Compiler.DeployedSlabSound
@@ -211,6 +212,46 @@ theorem sheetpan_pow_binPcs_opening_sound
     exact Nat.mul_pos (Nat.mul_pos hN (Nat.two_pow_pos _)) (Nat.mul_pos (Nat.mul_pos hQpos hQpos)
       (Nat.mul_pos (Nat.pow_pos (Nat.mul_pos hQpos hQpos)) hfib))
   exact frac_ofDiv_le_twoNeg_mul _ _ 184 hTotPos h
+
+/-- **The member of the opened word is honest, so `WellFormed` asks only for sizes and the proximity statement.** When the
+bundle's member is the opening of a word `w` as `pcs::open` computes it (`Dsig.Spine.OpeningHonest.deployedMember`) and its
+evaluators are the verifier's own (`finalEvalOf`, `wEvalOf`), `b.member.Honest` is `honestMembers_deployed` at the step's row.
+What is left of `WellFormed` is the two size checks, which the verifier makes, and `hbf`, the affine-combiner proximity
+statement `Dsig.Spine.CWYZ26_AffineBaseFoldSound` at the bundle's query check, which nothing here proves. -/
+theorem SheetpanPcsBundle.wellFormed_of_member (b : SheetpanPcsBundle) (merkleCollision : Prop)
+    (hK : b.claims.length ≤ 1024) (hcl : ∀ cl ∈ b.claims, cl.1.length = 6 + sheetpanShape.wordVars)
+    (w : Nat → GF2_64) (hm : b.member = Dsig.Spine.OpeningHonest.deployedMember sheetpanRow w b.claims)
+    (hfe : b.finalEval = Dsig.Spine.BinPcsVerify.finalEvalOf sheetpanRow.finalVars)
+    (hwe : b.wEval = Dsig.Spine.BinPcsVerify.wEvalOf b.claims)
+    (hbf : ∀ η α, CWYZ26_AffineBaseFoldSound bin320 sheetpanShape (b.baseFoldAccepts η α)
+      [b.member.trueFinal] merkleCollision) :
+    b.WellFormed merkleCollision := by
+  refine ⟨hK, hcl, ?_, hbf⟩
+  rw [hm, hfe, hwe]
+  exact (Dsig.Spine.OpeningHonest.honestMembers_deployed sheetpanRow (by decide) w b.claims hcl).1
+
+/-- **`dsig-sheetpan` PoW + `binPcsVerifyAt` soundness for the opened word**: `sheetpan_pow_binPcs_opening_sound` with the
+member's honesty proved (`wellFormed_of_member`). If some claim is false on the committed bits of `w` and
+`¬ merkleCollision`, the step verifier accepts on at most a `2^-184` fraction of its coins. Its hypotheses are the verifier's
+size checks, that the member and the evaluators are the word's and the verifier's, and `hbf`. -/
+theorem sheetpan_pow_binPcs_opening_sound_of_member
+    (N : Nat) (hN : 0 < N) (b : SheetpanPcsBundle) (merkleCollision : Prop)
+    (hK : b.claims.length ≤ 1024) (hcl : ∀ cl ∈ b.claims, cl.1.length = 6 + sheetpanShape.wordVars)
+    (w : Nat → GF2_64) (hm : b.member = Dsig.Spine.OpeningHonest.deployedMember sheetpanRow w b.claims)
+    (hfe : b.finalEval = Dsig.Spine.BinPcsVerify.finalEvalOf sheetpanRow.finalVars)
+    (hwe : b.wEval = Dsig.Spine.BinPcsVerify.wEvalOf b.claims)
+    (hbf : ∀ η α, CWYZ26_AffineBaseFoldSound bin320 sheetpanShape (b.baseFoldAccepts η α)
+      [b.member.trueFinal] merkleCollision)
+    (hfalse : ∃ cl ∈ b.claims, ¬ cl.Holds (committedBitTable w))
+    (hnocoll : ¬ merkleCollision) :
+    ((sheetpanStepCoins N).filter (sheetpanVerifyWithPow b)).length * 2 ^ 184 ≤
+      (sheetpanStepCoins N).length := by
+  have hw : b.wTable = w := by
+    unfold SheetpanPcsBundle.wTable
+    rw [hm]
+    exact (Dsig.Spine.OpeningHonest.honestMembers_deployed sheetpanRow (by decide) w b.claims hcl).2.1
+  exact sheetpan_pow_binPcs_opening_sound N hN b merkleCollision
+    (SheetpanPcsBundle.wellFormed_of_member b merkleCollision hK hcl w hm hfe hwe hbf) (hw ▸ hfalse) hnocoll
 
 end Parameters
 
