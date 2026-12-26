@@ -142,7 +142,7 @@ fn orders_clear_by_their_sum_and_a_ticket_opens_once_across_a_restart() {
     assert!(s.told(id).unwrap_err().contains("was used"));
     let ahead = s.sequencer().unwrap().head().unwrap().seq + 3;
     for i in members.clone() {
-        let again = PublicPart { slot: 1, items: vec![sealed.clone().into()], open_tickets: vec![ticket], ..PublicPart::default() };
+        let again = PublicPart { slot: 1, items: vec![sealed.clone().into()], open_tickets: vec![ticket.into()], ..PublicPart::default() };
         assert!(!s.seals(i, ahead, &again), "a ticket whose keys member {i} gave before");
         assert!(!s.seals(i, ahead, &of(vec![bare(&other), bare(&buy)], vec![0, 1])), "an order of a sum before the restart");
     }
@@ -329,4 +329,110 @@ fn an_envelope_that_stays_shut_holds_up_no_orders() {
     let [sold, lost] = ids.map(|id| s.told(id));
     assert!(sold.as_ref().is_ok_and(|v| v["money"].is_string()), "{sold:?}");
     assert!(lost.as_ref().is_err_and(|e| e.contains("another ticket")), "{lost:?}");
+}
+
+/// What the state says of the slabs of tickets after the manifest's: each with its epoch, and whether every member has registered it.
+fn slabs(s: &Sim) -> Vec<(u64, bool)> {
+    let v = s.sequencer().unwrap().status();
+    let one = |x: &Value| (x["epoch"].as_str().unwrap().parse().unwrap(), x["registered"] == 4);
+    v["ticket_slabs"]["slabs"].as_array().unwrap().iter().map(one).collect()
+}
+
+/// An envelope that pays from `u`, sealed and sent. The ticket, and the request.
+fn sends_sealed(s: &mut Sim, u: usize) -> (Value, u64) {
+    let id = s.ask(SEQ, RpcRequest::GetTicket);
+    let v = s.told(id).unwrap();
+    let pay = serde_json::to_vec(&s.pay(&user(u), recipient(0xB0 + u as u8), SOL, 0)).unwrap();
+    let (_, sealed) = s.enclose(&v, &pay);
+    let id = s.submit(sealed);
+    (v, id)
+}
+
+/// Pay until the epoch `epoch` runs, and its committee has the vault.
+fn comes_to(s: &mut Sim, c: &Cluster, epoch: u64) {
+    while s.sequencer().and_then(|q| q.head()).is_none_or(|h| c.manifest.shares().epoch_of(h.seq) < epoch) {
+        s.until("the draft of a batch", 120_000, |s| s.open().is_some());
+        let id = s.submit(s.pay(&user(10), recipient(0xC0), SOL, 0));
+        s.told(id).unwrap();
+    }
+    // The members erase the secret of the epoch before when L1 has settled its last batch.
+    s.until("the hand-over on L1", 120_000, |s| s.open().is_some() && s.vault().roster.to_handoff().unwrap().epoch == epoch);
+}
+
+/// An envelope that a quorum sealed is opened while a quorum is up, in every epoch, whoever was started again in between. Two committees hand over; after each, members start again from their logs and
+/// what is on their disks, and then another one is away.
+#[test]
+fn envelopes_open_in_every_epoch_whoever_starts_again() {
+    let c = cluster_with((4, 1), |o| (o.first_epoch, o.max_seqs) = (Some(3), 6), |_| ());
+    let mut s = Sim::new(&c, 41, 0, None);
+    s.until("a first batch", 30_000, |s| s.open().is_some());
+    // A ticket of the first epoch that nobody uses in it.
+    let id = s.ask(SEQ, RpcRequest::GetTicket);
+    let unused = s.told(id).unwrap();
+    for epoch in 1..=2u64 {
+        comes_to(&mut s, &c, epoch);
+        assert!(slabs(&s).contains(&(epoch, true)), "{:?}", slabs(&s));
+        for i in 0..2 {
+            s.down(PeerId::Committee(i), i == 0);
+        }
+        s.run(1_000);
+        (0..2).for_each(|i| s.up(PeerId::Committee(i)));
+        if epoch == 2 {
+            // The sequencer has none of the members' keys any more.
+            s.down(SEQ, false);
+            s.up(SEQ);
+            s.until("the sequencer is back", 60_000, |s| s.open().is_some());
+        }
+        s.run(5_000);
+        s.down(PeerId::Committee(2), false);
+        let before = s.audit.tickets.len();
+        let (v, id) = sends_sealed(&mut s, epoch as usize);
+        assert_eq!((&v["slab"]["epoch"], v["slab"]["slab"].as_u64()), (&json!(epoch.to_string()), Some(epoch)));
+        assert_eq!(s.told(id).unwrap(), json!({ "opened": true, "ticket_j": v["ticket"] }));
+        let gave: BTreeSet<u32> = s.audit.tickets[before..].iter().map(|x| x.0).collect();
+        assert_eq!(gave, BTreeSet::from([0, 1, 3]));
+        assert_eq!(s.account(&user(epoch as usize)).nonce, 1);
+        s.up(PeerId::Committee(2));
+    }
+    // The epoch of a ticket is over: its owner is told, and no member gives a key of it.
+    let given = s.audit.tickets.len();
+    let pay = serde_json::to_vec(&s.pay(&user(5), recipient(0xB5), SOL, 0)).unwrap();
+    let (ticket, late) = s.enclose(&unused, &pay);
+    let id = s.submit(late.clone());
+    assert!(s.told(id).unwrap_err().contains("which is over"));
+    let ahead = s.sequencer().unwrap().head().unwrap().seq + 1;
+    let of = PublicPart { slot: 1, items: vec![late.into()], open_tickets: vec![ticket.into()], ..PublicPart::default() };
+    assert!((0..4).all(|i| !s.seals(i, ahead, &of)) && s.audit.tickets.len() == given);
+    let last = s.sequencer().unwrap().head().unwrap().seq;
+    s.until("L1 has settled all of it", 240_000, |s| s.vault().seq >= last);
+}
+
+/// Three quarters of a slab are given and nobody has sealed anything: the next batch says so, the members register another, and there are tickets as long as anybody asks. A restart gives none twice.
+#[test]
+fn tickets_do_not_run_out_within_an_epoch() {
+    let c = cluster_with((4, 1), |o| (o.tickets, o.max_seqs) = (32, 192), |_| ());
+    let mut s = Sim::new(&c, 43, 0, None);
+    s.until("a first batch", 30_000, |s| s.open().is_some());
+    let (mut had, mut refused) = (BTreeSet::new(), 0);
+    while had.len() < 40 {
+        assert!(refused < 200, "{} tickets, and then none: {}", had.len(), s.sequencer().unwrap().status()["ticket_slabs"]);
+        let id = s.ask(SEQ, RpcRequest::GetTicket);
+        match s.told(id) {
+            Ok(v) => assert!(had.insert((v["slab"]["slab"].as_u64().unwrap(), v["ticket"].as_u64().unwrap()))),
+            Err(e) => {
+                assert!(e.contains("until the members") || e.contains("until they have") || e.contains("just registered"), "{e}");
+                refused += 1;
+                s.run(1_000);
+            }
+        }
+        if had.len() == 20 && refused == 0 {
+            s.down(SEQ, false);
+            s.up(SEQ);
+            s.until("the sequencer is back", 60_000, |s| s.open().is_some());
+        }
+    }
+    assert!(had.iter().any(|t| t.0 == 1));
+    let (v, id) = sends_sealed(&mut s, 3);
+    assert_eq!(s.told(id).unwrap()["opened"], true);
+    println!("{} tickets of {} slabs, {refused} times none, the last {}", had.len(), slabs(&s).len() + 1, v["ticket"]);
 }

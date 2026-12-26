@@ -153,14 +153,14 @@ target/release/solana-squared journey --dir net --payer-key net/keys/payer.key
 - **Your deposit and your exit are public.** A trade between them that nobody saw is still guessed if the two amounts match. Use other amounts and other times.
 - **One order has one limit.** The ciphertext has room for a curve of many steps, and the capability that settles an order has not: it holds one side, one size, one limit. For several prices send several orders, each from its own note.
 - **Cover traffic is a construction and no service.** Random orders of liquidity providers can hide a lone trade up to a bound (`PanZk.Pool.AmbientFlowPrivacy`). No node makes them.
-- **The keys end.** The keys for private orders and for tickets are made once, with the network, for its first epoch: 256 batches unless its operator chose otherwise. How a network goes on with new ones is not built. A committee of more than ten members has no key for private orders.
+- **The key for private orders does not change.** It is made once, with the network, and is the same in every epoch. How the members deal a new one is not built. (Tickets are new in every epoch.) A committee of more than ten members has no key for private orders.
 
 ## D. Seal an action until its place is fixed
 
 For what somebody could copy or get ahead of: a name that is free, the certificate for a bounty, a payment that others wait for. On a network with `tickets`:
 
 1. Ask `GET /ggm/ticket`. The answer has a ticket that nobody else is given, and each member's public key for it.
-2. Check the keys against the digest that `/network` has as `tickets`, and that you know from elsewhere. Then a node that shows other keys gets nothing that it could read.
+2. Check the keys against the digest that `/network` has as `tickets`, and that you know from elsewhere; keys of a later epoch against the signatures of its committee, which the vault's hand-overs lead to. Then a node that shows other keys gets nothing that it could read.
 3. Seal the action, and post it to `/submit` as `sealed_gg_envelope`. Beside its contents the envelope has 1,888 bytes for a committee of 4, 2,062 for 27 and 2,432 for 64. It names no sender.
 4. More than two thirds of the committee sign the batch's inputs. Then members release their keys of the tickets in it, once, and delete them. The contents run in that same batch.
 
@@ -174,7 +174,7 @@ For what somebody could copy or get ahead of: a name that is free, the certifica
 | An order on several markets at once | Refused: no market here clears one |
 | A private order | Refused: it is encrypted as it is. Send it to `/swap` |
 
-A slab has 4,096 tickets, and no other slab follows. `solana-squared journey` seals a payment this way, and `exercise_ggm_envelope` in `panzk/crates/solana-squared-node/src/journey.rs` is the code to copy. That each seat runs in hardware of another maker, or belongs to another operator, is checked by a library (`DomainCapPolicy`) that no node calls. So ask who the members are.
+A slab has 4,096 tickets, and the members make the next one before it is used up. A ticket is good until its epoch ends. `solana-squared journey` seals a payment this way, and `exercise_ggm_envelope` in `panzk/crates/solana-squared-node/src/journey.rs` is the code to copy. That each seat runs in hardware of another maker, or belongs to another operator, is checked by a library (`DomainCapPolicy`) that no node calls. So ask who the members are.
 
 **Straight to Solana.** The vault has an instruction, `SEAL`, that puts an envelope in the vault's log, so that no node could keep it out. For a ticket that does not come from the sequencer the committee would have to commit keys on the vault; they do not, and no command sends the instruction. What you *can* put past the sequencer today is a deposit, and on a network that runs Solana programs a message by [`POST`](solana-programs.md#force-an-action-in).
 

@@ -35,7 +35,7 @@ use crate::inputs::{Inputs, Shows, check_opened, won_for};
 use crate::l1_shown::Shown;
 use crate::terms::{KeyJob, MadeKeys, secret_file};
 use crate::slots;
-use crate::tickets::{self, Keys};
+use crate::tickets::{self, Keys, SlabJob, SlabKeys, ticket_of};
 use crate::wire::{
     Sequencing, decode_availability, decode_blind_batch, decode_blind_cert, decode_settled_step_batch, decode_ticket_key, decode_ticket_release, encode_blind_cert, encode_registration, encode_ticket_key,
     encode_ticket_release, encode_vote,
@@ -55,6 +55,9 @@ pub(super) struct Seat {
     closed: Option<Closed>,
     making: Option<u64>,
     told_ms: u64,
+    /// The same of its keys of the slabs of tickets, and whether some of those are being made beside this.
+    slabs_ms: u64,
+    making_slab: bool,
     /// The first epoch whose secret may still be on its disk.
     forgot: u64,
     key: SigningKey,
@@ -167,7 +170,7 @@ impl Seat {
         c.advance(&state)?;
         let closed = c.terms.is_some().then(|| Closed::open(&c.dir)).transpose()?;
         let mut seat = Seat {
-            index, members: BTreeMap::new(), first_secret, closed, over: false, making: None, told_ms: 0, forgot: 0, key, said, unwritten: BTreeMap::new(), tickets_unwritten: BTreeMap::new(), sealed: BTreeMap::new(), locked: BTreeMap::new(),
+            index, members: BTreeMap::new(), first_secret, closed, over: false, making: None, told_ms: 0, slabs_ms: 0, making_slab: false, forgot: 0, key, said, unwritten: BTreeMap::new(), tickets_unwritten: BTreeMap::new(), sealed: BTreeMap::new(), locked: BTreeMap::new(),
             shows: BTreeMap::new(), follows: Follower::default(), slots: vec![], tickets: None, flow: None, flow_file: None, qax: None, calls: vec![], voted: None, tip: None, asked_ms: 0, ballots: 0,
         };
         // The keys of the epoch it was in are made before it says anything. An epoch that it closed has no secret any more.
@@ -186,10 +189,15 @@ impl Seat {
             let master_seed = load_secret_32(&seat.first_secret)?;
             seat.slots = s.secrets(index, &master_seed)?;
         }
-        if seat.first_secret.exists() && first {
-            if let Some(t) = &c.tickets {
-                seat.tickets = Some(Keys::open(t, &c.env.roster, index, &load_secret_32(&seat.first_secret)?, &seat.said.ggm_used)?);
+        // Its keys of the tickets are of the epochs whose secrets it has: whoever starts again in a later one has that one's.
+        if c.tickets.is_some() {
+            seat.tickets = Some(Keys::new(index, &seat.said.ggm_used));
+            // The manifest's are its own, or it does not start. Those of later slabs are made when it runs.
+            if let Some(t) = c.tickets.as_ref().filter(|_| seat.first_secret.exists() && first) {
+                seat.tickets = Some(Keys::open(&t.first(), &c.env.roster, index, &load_secret_32(&seat.first_secret)?, &seat.said.ggm_used)?);
             }
+        }
+        if seat.first_secret.exists() && first {
             if let Some(q) = &c.qax {
                 let candidate = SeatQAxSigner::from_seed(q.params, q.kinds, index, &load_secret_32(&seat.first_secret)?);
                 if q.pubkeys.get(index as usize) == Some(&candidate.pubkey) {
@@ -224,7 +232,7 @@ impl Seat {
     fn job(&self, c: &Common, epoch: u64) -> KeyJob {
         let numbers = if c.terms.is_none() { 0..c.manifest.max_seqs_per_epoch } else { c.env.shares.numbers(epoch) };
         let roster = c.seats.1.roster(&c.env, epoch);
-        KeyJob { roster, index: self.index, secret: self.secret_of(c, epoch), numbers, rounds: c.manifest.max_rounds, bits: c.manifest.ticket_bits }
+        KeyJob { roster, index: self.index, secret: self.secret_of(c, epoch), numbers, rounds: c.manifest.max_rounds, bits: c.manifest.ticket_bits, slab: None }
     }
 
     /// Whether it has its seat in `epoch`, as far as it knows who has them.
@@ -249,6 +257,12 @@ impl Seat {
     }
 
     pub(super) fn on_keys(&mut self, c: &Common, keys: &MadeKeys) -> Result<(), String> {
+        if keys.is_slab() {
+            // They are said at once.
+            (self.making_slab, self.slabs_ms) = (false, 0);
+            self.tickets.iter_mut().zip(&keys.slab).for_each(|(k, t)| k.put((**t).clone()));
+            return Ok(());
+        }
         self.making = self.making.filter(|e| *e != keys.epoch);
         keys.take().map_or(Ok(()), |m| self.enter(c, m))
     }
@@ -266,6 +280,10 @@ impl Seat {
         while self.forgot < now.epoch {
             forget(&self.secret_of(c, self.forgot)).map_err(|e| format!("the secret of epoch {}: {e}", self.forgot))?;
             self.forgot += 1;
+        }
+        // Nor does anything stay that makes a key of a ticket of those epochs (Lean `EpochKeyReplenishment.Retires.erased`).
+        if let Some(k) = &mut self.tickets {
+            k.forget(now.epoch);
         }
         if self.making.is_none() {
             // Of an epoch that began without it, it makes the keys late; but not of the first, whose keys the manifest has.
@@ -304,6 +322,50 @@ impl Seat {
         Ok(out)
     }
 
+    /// Have the secrets that its keys of tickets are made of: this epoch's, and the next one's once that is made.
+    fn has_secrets(&mut self, c: &mut Common) -> Result<(), String> {
+        c.knows_newest();
+        let now = c.com.roster.epoch;
+        let first = c.env.members.get(self.index as usize) == Some(&self.key.verifying_key().to_bytes());
+        for epoch in now..=now + 1 {
+            let secret = self.secret_of(c, epoch);
+            if self.tickets.as_ref().is_some_and(|k| !k.has(epoch)) && self.sits(c, epoch) && (epoch > 0 || first) && secret.exists() {
+                let (roster, secret) = (c.seats.1.roster(&c.env, epoch), load_secret_32(&secret)?);
+                self.tickets.iter_mut().for_each(|k| k.enter(&roster, &secret));
+            }
+        }
+        Ok(())
+    }
+
+    /// Have this member's keys of every slab of tickets that it knows, and say which it has of those that are to be next, until a batch has brought that.
+    fn keep_slabs(&mut self, c: &mut Common) -> Result<Effects, String> {
+        if c.tickets.is_none() || c.now_ms < self.slabs_ms + 2 * c.retry_ms() {
+            return Ok(vec![]);
+        }
+        self.slabs_ms = c.now_ms;
+        self.has_secrets(c)?;
+        let (Some(t), Some(keys)) = (&c.tickets, &self.tickets) else { return Ok(vec![]) };
+        let (mut out, mut lacks) = (vec![], keys.lacks(t));
+        for (epoch, slab) in c.newest().seats.wanted(&c.env, c.newest().seq) {
+            if !keys.has(epoch) || c.newest().seats.has_slab(slab, self.index) {
+                continue;
+            }
+            let Some(root) = keys.root(epoch, slab) else {
+                lacks = lacks.or(Some((epoch, slab)));
+                continue;
+            };
+            let k = SlabKeys::sign(&self.key, &c.seats.1.roster(&c.env, epoch), slab, self.index, t.slab.tickets, root);
+            let m = WireMsg::SlabKeys { registration_hex: hex::encode(k.to_bytes()) };
+            out.push(if c.chain.is_some() { super::to_all(super::BroadcastTarget::AllProducers, m) } else { send(PeerId::Sequencer, m) });
+        }
+        out.extend(keys.differs(t).map(|e| super::alert("tickets", e)));
+        if let Some((epoch, slab)) = lacks.filter(|_| !self.making_slab) {
+            out.push(NodeEffect::MakeKeys(Box::new(KeyJob { slab: Some(SlabJob::new(t, slab)), ..self.job(c, epoch) })));
+            self.making_slab = true;
+        }
+        Ok(out)
+    }
+
     /// Its signature of the next entry, when L1 has settled the epoch's last batch, and that is the one that this member signed or knows by its certificate. Until it does, [`Follower`] asks for it.
     fn close(&mut self, c: &mut Common) -> Result<Option<WireMsg>, String> {
         let Some(next) = c.next_entry().filter(|n| self.sits(c, n.epoch - 1)) else { return Ok(None) };
@@ -322,6 +384,9 @@ impl Seat {
         // Nothing of the epoch is to be said any more.
         if let Some(mut m) = self.members.remove(&now.epoch) {
             m.close();
+        }
+        if let Some(k) = &mut self.tickets {
+            k.forget(now.epoch + 1);
         }
         if let Some(t) = &mut c.terms {
             t.hear(next.epoch, self.index, signature);
@@ -364,6 +429,8 @@ impl Seat {
             return Ok(out);
         }
         out.extend(self.keep_terms(c)?);
+        // What is wrong with its tickets keeps it from no vote.
+        out.extend(self.keep_slabs(c).unwrap_or_else(|e| vec![super::alert("tickets", e)]));
         self.cut(c, wal)?;
         out.extend(self.decide(c, wal)?);
         Ok(out)
@@ -767,6 +834,7 @@ impl Seat {
         }
         let public = PublicPart::from_bytes(&public)?;
         if public.opens() {
+            c.knows_newest();
             let shows = Shows { seal: how.seal.clone(), tickets_hex: how.tickets_hex.clone() };
             check_opened(&c.env, c.tickets.as_deref(), &c.sealers(c.header_before(seq))?, seq, &public, &shows)?;
         }
@@ -887,7 +955,7 @@ impl Seat {
     ///
     /// Where there are many producers it signs for one that shows it won a slot for the next block, while this member votes on that number and holds no block for it: what is opened for a block that comes too
     /// late is opened for nothing.
-    fn seal_inputs(&mut self, c: &Common, wal: &mut Wal, from: PeerId, seq: u64, inputs: Vec<u8>, won: Option<&str>) -> Result<Effects, String> {
+    fn seal_inputs(&mut self, c: &mut Common, wal: &mut Wal, from: PeerId, seq: u64, inputs: Vec<u8>, won: Option<&str>) -> Result<Effects, String> {
         if !c.numbered(seq) || self.is_over(seq) || !self.sits(c, c.com.roster.epoch) {
             return Err(format!("batch {seq} is not this member's to seal"));
         }
@@ -896,6 +964,7 @@ impl Seat {
             let ask = if v.is_some_and(|v| v > seq) { None } else { c.ask_chain(None) };
             return Ok(ask.map(|m| send(from, m)).into_iter().collect());
         }
+        c.knows_newest();
         let mine = Inputs::read(&c.env, c.tickets.as_deref(), seq, &inputs)?;
         // What it opened before is another batch's. It opens again only what its log has it gave for this seal.
         let sealed_before = self.said.witness_seals.get(&seq).is_some_and(|s| (s.0, s.1) == (mine.seal.inputs_root, mine.seal.zoda_da_root));
@@ -904,7 +973,7 @@ impl Seat {
         }
         if !sealed_before {
             let orders_hex: Vec<String> = mine.orders.iter().filter(|o| self.said.flow_opened.contains(*o)).map(hex::encode).collect();
-            let tickets: Vec<u32> = mine.envelopes.iter().filter(|e| self.said.ggm_used.contains(&(e.slab_id, e.ticket_j))).map(|e| e.ticket_j).collect();
+            let tickets: Vec<u64> = mine.envelopes.iter().map(ticket_of).filter(|at| self.said.ggm_used.contains(at)).map(tickets::number).collect();
             if !(orders_hex.is_empty() && tickets.is_empty()) {
                 // Whoever asks may not have heard: it was for another producer's block, which nobody locked.
                 return Ok(vec![send(from, WireMsg::AnchorSpent { seq, member: self.index, orders_hex, tickets })]);
@@ -950,11 +1019,11 @@ impl Seat {
         };
         let given = match (&mut self.tickets, c.tickets.as_deref()) {
             (Some(keys), Some(t)) if !of.envelopes.is_empty() => {
-                let (all, unwritten) = (of.envelopes.iter().map(|e| (e.slab_id, e.ticket_j)).collect::<Vec<_>>(), &mut self.tickets_unwritten);
+                let (all, unwritten) = (of.envelopes.iter().map(ticket_of).collect::<Vec<_>>(), &mut self.tickets_unwritten);
                 let wire = wal.record_ggm_release_once(&mut self.said, seq, digest, &all, || {
                     // Keys that the log did not take are still the keys of that seal: they cannot be made again.
                     if !unwritten.contains_key(&seq) {
-                        let keys = keys.give(t, &all.iter().map(|x| x.1).collect::<Vec<_>>())?;
+                        let keys = keys.give(t, &all)?;
                         unwritten.insert(seq, (digest, tickets::encode_releases(&keys)));
                     }
                     let (was, wire) = &unwritten[&seq];
@@ -1012,8 +1081,8 @@ impl Seat {
             WireMsg::DaSampleReply { .. } => Ok(vec![]),
             WireMsg::ProposeAnchor { seq, inputs_hex, won_hex } => self.seal_inputs(c, wal, from, seq, unhex("a batch's inputs", &inputs_hex)?, won_hex.as_deref()),
             WireMsg::AnchorSealed { seq, seal, .. } => self.open_inputs(c, wal, from, seq, &seal),
-            WireMsg::FetchTicketColumn { ticket } => {
-                Ok(vec![send(from, tickets::column_msg(&self.tickets.as_ref().ok_or("this member has no tickets")?.column(ticket)?))])
+            WireMsg::FetchTicketColumn { slab, ticket } => {
+                Ok(vec![send(from, tickets::column_msg(&self.tickets.as_ref().ok_or("this member has no tickets")?.column((slab, ticket))?))])
             }
             _ => Err("not a message for a member of the committee".into()),
         }

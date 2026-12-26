@@ -26,10 +26,12 @@ use dsig_solana_wire::bridge_vault::Handoff;
 use dsig_solana_wire::keccak::HostKeccak256;
 use panzk_zkvm::solana_squared::blind_seq::Member;
 use panzk_zkvm::solana_squared::operator::{Certificate, Step, follow, signed_by};
+use panzk_zkvm::solana_squared::slot_encrypt::TicketSlabTree;
 
 use crate::config::load_secret_32;
 use crate::durable::Records;
 use crate::l1::L1VaultSnapshot;
+use crate::tickets::SlabJob;
 use crate::wire::{BinReader, BinWriter, read_handoff_step, write_handoff_step};
 
 /// Steps in one message, at most.
@@ -206,6 +208,8 @@ pub struct KeyJob {
     pub numbers: std::ops::Range<u64>,
     pub rounds: u8,
     pub bits: u8,
+    /// Its keys of this slab of tickets instead, from the secret that is there: seconds of work.
+    pub slab: Option<SlabJob>,
 }
 
 /// The keys that a [`KeyJob`] made. Whoever takes them first has them.
@@ -213,15 +217,22 @@ pub struct KeyJob {
 pub struct MadeKeys {
     pub epoch: u64,
     member: Arc<Mutex<Option<Member>>>,
+    /// Whether the job was a slab of tickets, and the keys of that.
+    of_slab: bool,
+    pub slab: Option<Arc<TicketSlabTree>>,
 }
 
 impl fmt::Debug for MadeKeys {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "MadeKeys({})", self.epoch)
+        write!(f, "MadeKeys({}{})", self.epoch, if self.of_slab { ", a slab" } else { "" })
     }
 }
 
 impl MadeKeys {
+    pub fn is_slab(&self) -> bool {
+        self.of_slab
+    }
+
     pub fn take(&self) -> Option<Member> {
         self.member.lock().ok()?.take()
     }
@@ -230,12 +241,17 @@ impl MadeKeys {
 impl KeyJob {
     /// The secret is there first, and durable: after a stop the same keys are made again.
     pub fn run(&self) -> Result<MadeKeys, String> {
+        if let Some(s) = &self.slab {
+            // An epoch that was over before this began has no secret, and nobody waits for its keys.
+            let tree = if self.secret.exists() { Some(Arc::new(s.run(&self.roster, self.index, &load_secret_32(&self.secret)?)?)) } else { None };
+            return Ok(MadeKeys { epoch: self.roster.epoch, member: Arc::default(), of_slab: true, slab: tree });
+        }
         if !self.secret.exists() {
             keep_secret(&self.secret, &crate::cli::fresh_secret()?).map_err(|e| format!("{}: {e}", self.secret.display()))?;
         }
         let secret = load_secret_32(&self.secret)?;
         let m = Member::new(&self.roster, self.index, &secret, self.numbers.clone(), self.rounds, self.bits).map_err(|e| format!("the keys of epoch {}: {e:?}", self.roster.epoch))?;
-        Ok(MadeKeys { epoch: self.roster.epoch, member: Arc::new(Mutex::new(Some(m))) })
+        Ok(MadeKeys { epoch: self.roster.epoch, member: Arc::new(Mutex::new(Some(m))), of_slab: false, slab: None })
     }
 }
 

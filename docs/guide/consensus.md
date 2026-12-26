@@ -105,13 +105,13 @@ A block with something to open comes later than others by one proof of a slot an
 
 * **What is opened for a block that nobody locks is lost.** Its orders and tickets are not opened again. Whoever sent one is told, and sends another; the note of an order is not spent.
 * **It takes more members than a lock does.** A lock needs more than two thirds of the stake. A sum needs the shares of more than two thirds of the members by their number, and an envelope the keys of all but a third. Of five members four have to answer, whatever their stakes. With fewer the chain goes on, and orders and envelopes wait.
-* **A ticket needs every member's public key of it.** Each producer has those of its next 32 tickets ahead of time, so a member may be away.
+* **A ticket needs every member's public key of it.** Each producer has those of its next 32 tickets ahead of time, so a member may be away. A new slab of tickets needs the word of every member too: while one is away nobody has tickets of the next slab, and what is left of this one is given slowly.
 
 ## Keys that forget
 
 Two kinds of secret should be gone once their time is over, so that whoever takes a machine later cannot rewrite what it did.
 
-**A committee member's seed.** The key of its votes, its tickets and its slot encryption come from one seed in one file. `hand-over` writes the seed over before the member signs the next committee in, so no member of a committee that handed over can still vote or open an order of the old epoch.
+**A committee member's seed.** The key of its votes, its tickets and its slot encryption come from one seed in one file. `hand-over` writes the seed over before the member signs the next committee in, so no member of a committee that handed over can still vote or open an order of the old epoch. The keys of an epoch's tickets are made of that epoch's seed, so they are gone with it, and a member that starts again has those of the epoch that runs.
 
 **A producer's slot key.** Every slot's secret comes from a tree of seeds, and after a slot only the seeds of later ones are kept. Whoever learns the memory later cannot make a block for an earlier slot (`Samasika/KeySchedule`, `Samasika/ForwardSecure`). The key store is `solana-squared-node/src/keystore.rs`. **The node does not use it yet**: its producers draw with a key made of the producer's Ed25519 key, which does not change from slot to slot. So a key that is stolen once counts as dishonest from the first slot on: the honest two thirds are stake whose machines are never broken into, for as long as the chain lives. What protects a reader who comes late is the stakers' certificate and what Solana settled.
 

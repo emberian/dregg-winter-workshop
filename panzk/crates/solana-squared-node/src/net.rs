@@ -121,7 +121,8 @@ struct Effects {
     l1: std_mpsc::Sender<L1Action>,
     prover: std_mpsc::Sender<ProverJob>,
     slots: std_mpsc::Sender<Box<Making>>,
-    keys: std_mpsc::Sender<Box<KeyJob>>,
+    /// A member's keys of an epoch, and those of a slab of tickets.
+    keys: [std_mpsc::Sender<Box<KeyJob>>; 2],
     checks: std_mpsc::Sender<(u64, Checks)>,
     /// The provers outside, what one is paid for the smallest proof, and where that is kept until it is paid.
     outsiders: prove::Outsiders,
@@ -228,7 +229,7 @@ impl Effects {
                     let _ = self.slots.send(making);
                 }
                 NodeEffect::MakeKeys(job) => {
-                    let _ = self.keys.send(job);
+                    let _ = self.keys[usize::from(job.slab.is_some())].send(job);
                 }
                 NodeEffect::Sitting(s) => self.sit(s),
                 NodeEffect::Check { id, jobs } => {
@@ -1755,6 +1756,7 @@ pub async fn spawn_daemon_with_shutdown(cfg: RoleConfig, manifest: NetworkManife
     let (prover_tx, prover_rx) = std_mpsc::channel::<ProverJob>();
     let (slots_tx, slots_rx) = std_mpsc::channel::<Box<Making>>();
     let (keys_tx, keys_rx) = std_mpsc::channel::<Box<KeyJob>>();
+    let (slabs_tx, slabs_rx) = std_mpsc::channel::<Box<KeyJob>>();
     let (checks_tx, checks_rx) = std_mpsc::channel::<(u64, Checks)>();
     let (till_tx, till_rx) = std_mpsc::channel();
     let (outsiders, pays) = (provers.clone(), cfg.prover_lamports);
@@ -1811,7 +1813,7 @@ pub async fn spawn_daemon_with_shutdown(cfg: RoleConfig, manifest: NetworkManife
             producers: core_manifest.producers.as_ref().map_or(0, |p| p.list.len() as u32),
             prover: prover_tx,
             slots: slots_tx,
-            keys: keys_tx,
+            keys: [keys_tx, slabs_tx],
             checks: checks_tx,
             outsiders,
             till: till_tx,
@@ -1892,26 +1894,28 @@ pub async fn spawn_daemon_with_shutdown(cfg: RoleConfig, manifest: NetworkManife
         drop(till_rx);
     }
 
-    // A member's keys of the epoch that comes.
-    let keys_core = core_tx.clone();
-    thread("ssq-keys", &ended_tx, move || {
-        while let Ok(job) = keys_rx.recv() {
-            // It asks once, so an error, of the disk that has the secret, is tried again.
-            let keys = loop {
-                match job.run() {
-                    Ok(keys) => break keys,
-                    Err(e) => eprintln!("[{}] {e}", role.as_str()),
-                }
-                std::thread::sleep(Duration::from_secs(10));
-                if keys_core.is_closed() {
+    // A member's keys of the epoch that comes, and its keys of tickets, which wait for no epoch's: a member that has just started again opens nothing without them.
+    for (name, jobs) in [("ssq-keys", keys_rx), ("ssq-tickets", slabs_rx)] {
+        let keys_core = core_tx.clone();
+        thread(name, &ended_tx, move || {
+            while let Ok(job) = jobs.recv() {
+                // It asks once, so an error, of the disk that has the secret, is tried again.
+                let keys = loop {
+                    match job.run() {
+                        Ok(keys) => break keys,
+                        Err(e) => eprintln!("[{}] {e}", role.as_str()),
+                    }
+                    std::thread::sleep(Duration::from_secs(10));
+                    if keys_core.is_closed() {
+                        return;
+                    }
+                };
+                if keys_core.blocking_send(CoreCmd::Event(NodeIn::KeysMade(keys))).is_err() {
                     return;
                 }
-            };
-            if keys_core.blocking_send(CoreCmd::Event(NodeIn::KeysMade(keys))).is_err() {
-                return;
             }
-        }
-    })?;
+        })?;
+    }
 
     // The proofs of the slots a producer wins, which nobody else may make.
     let slot_core = core_tx.clone();

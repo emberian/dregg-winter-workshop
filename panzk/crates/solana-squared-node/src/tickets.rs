@@ -4,12 +4,23 @@
 //! The manifest names one slab of tickets ([`SlabConfig`]): for each member the root of its public keys, one key a ticket. Whoever seals an envelope asks the sequencer for a ticket
 //! ([`Tickets::told`]), and checks each member's key against the root that it pinned. So a sequencer that answers with other keys gets nothing sealed to them.
 //!
+//! That slab is of the first epoch. Every later one is the members' own: each makes its keys of the slab from the secret that it has for the slab's epoch and signs their root ([`SlabKeys`]), and a
+//! batch brings that into the state ([`crate::book::Seats`]), which says which slabs are to be made: another of this epoch when three quarters of its newest are given, and the first of the next epoch
+//! in the last quarter of this one. So the tickets do not run out, within an epoch or at its end (Lean `EpochKeyReplenishment.zero_gap_ticket_replenishment`), and a member that starts again has its keys
+//! from the secret of the epoch that runs. Whoever seals to a ticket of a later slab checks the members' signatures of its roots ([`told_slab`]). A ticket is of its slab's epoch: a batch of another one
+//! opens nothing under it. When an epoch is over a member has none of its keys any more ([`Keys::forget`]; Lean `old_epoch_puncture_erasure`).
+//!
 //! A member gives out its key of a ticket for an envelope in the inputs that a quorum sealed ([`crate::anchor`]), and then has it no more. The log has which tickets those are, so a member that
 //! starts again takes them out of its keys first ([`Keys::open`]). The keys of a ticket whose envelope is in no sealed inputs are never given.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
-use dsig_solana_wire::bridge_vault::Handoff;
+use dsig_field::keccak::digest50_framed;
+use dsig_solana_wire::bridge_vault::{Handoff, members_root};
+use dsig_solana_wire::keccak::HostKeccak256;
+use ed25519_dalek::{Signer as _, SigningKey};
+use panzk_zkvm::solana_squared::operator::{Step, follow, signed_by};
 use panzk_zkvm::solana_squared::slot_encrypt::{
     GgmEnvelopeError, GgmTicketMaster, Hash, Release, Setup, SingleUseTicketColumn, SingleUseTicketEnvelope, TicketSlab, TicketSlabTree, open_single_use_ticket, verify_all_ticket_columns,
     verify_single_use_column,
@@ -18,12 +29,42 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::config::{NetworkManifest, decode_hex_exact};
+use crate::core::{packed_walk, unpacked_walk};
 use crate::wire::{BinReader, BinWriter, WireMsg};
 
-/// The slab of the first epoch. A network has no other yet.
-const SLAB: u32 = 0;
-/// Tickets that a maker of batches takes from the slab at a time, at the most. The log has them before anybody gets one, so none is given to two after a restart.
+/// The slab that the manifest names, of the first epoch.
+pub const SLAB: u32 = 0;
+/// Tickets that a maker of batches takes from a slab at a time, at the most. The log has them before anybody gets one, so none is given to two after a restart.
 pub(crate) const TAKES: u32 = 32;
+
+/// How many of the last tickets of a slab of `each` a maker of batches gives while one batch is made, at the most, of `makers`. The last quarter lasts eight batches at that, in which the members register
+/// the next slab (Lean `room`).
+pub fn rate(each: u32, makers: u32) -> u32 {
+    (each / 32 / makers.max(1)).max(1)
+}
+
+/// Whether a slab of `each` tickets of which `given` are given is to have another after it: three quarters are.
+pub fn is_due(given: u32, each: u32) -> bool {
+    4 * u64::from(given) >= 3 * u64::from(each)
+}
+
+/// A ticket: its slab, and its place there.
+pub type Ticket = (u32, u32);
+
+/// A ticket as one number, as a batch names those that it opens. Those of the manifest's slab are their places.
+pub fn number(t: Ticket) -> u64 {
+    u64::from(t.0) << 32 | u64::from(t.1)
+}
+
+/// The ticket of the number `n`.
+pub fn place(n: u64) -> Ticket {
+    ((n >> 32) as u32, n as u32)
+}
+
+/// The ticket that `e` is sealed to.
+pub fn ticket_of(e: &SingleUseTicketEnvelope) -> Ticket {
+    (e.slab_id, e.ticket_j)
+}
 
 /// Whom envelopes are sealed to, as the manifest has it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,50 +112,161 @@ pub fn keygen(r: &Handoff, secrets: &[[u8; 32]], seed: Hash, tickets: u32) -> Re
     Ok(SlabConfig { seed_hex: hex::encode(seed), epoch: r.epoch, tickets, threshold: r.committee_size - r.fault_bound, roots_hex: roots.iter().map(hex::encode).collect() })
 }
 
+/// A member's word of its keys of a slab after the manifest's (Lean `EpochKeyReplenishment.Registration`): their root, for the roster of the slab's epoch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SlabKeys {
+    pub epoch: u64,
+    pub slab: u32,
+    pub member: u32,
+    pub tickets: u32,
+    pub root: Hash,
+    pub signature: [u8; 64],
+}
+
+impl SlabKeys {
+    /// The roster is named by its instance, epoch, members and numbers, as where a member registers its vote key: what closed the epoch before is not known when the keys are made.
+    fn message(roster: &Handoff, slab: u32, member: u32, tickets: u32, root: &Hash) -> [u8; 50] {
+        let named = Handoff { prev_entry: [0; 32], prev_closing_batch: [0; 32], ..*roster };
+        let numbers = [slab.to_le_bytes(), member.to_le_bytes(), tickets.to_le_bytes()].concat();
+        digest50_framed(b"solana-squared.ticket-slab/v1", &[&named.digest(&HostKeccak256), &numbers, root])
+    }
+
+    pub fn sign(key: &SigningKey, roster: &Handoff, slab: u32, member: u32, tickets: u32, root: Hash) -> Self {
+        let signature = key.sign(&Self::message(roster, slab, member, tickets, &root)).to_bytes();
+        SlabKeys { epoch: roster.epoch, slab, member, tickets, root, signature }
+    }
+
+    /// Whether `holder`, who has the seat in `roster`, signed it for that roster. A staker without the seat signs nothing that counts (Lean `unauthorized_staker_registration_rejected`), and nobody's
+    /// word makes the manifest's slab.
+    pub fn is_of(&self, roster: &Handoff, holder: &[u8; 32]) -> bool {
+        let named = self.epoch == roster.epoch && self.member < roster.committee_size && self.slab != SLAB;
+        named && signed_by(holder, &Self::message(roster, self.slab, self.member, self.tickets, &self.root), &self.signature)
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut w = BinWriter::new();
+        w.u64(self.epoch);
+        w.u32(self.slab);
+        w.u32(self.member);
+        w.u32(self.tickets);
+        w.fixed(&self.root);
+        w.fixed(&self.signature);
+        w.finish()
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Option<Self> {
+        let mut r = BinReader::new(b);
+        let k = SlabKeys { epoch: r.u64()?, slab: r.u32()?, member: r.u32()?, tickets: r.u32()?, root: r.fixed()?, signature: r.fixed()? };
+        r.is_empty().then_some(k)
+    }
+}
+
+/// The slab `slab` of the roster `roster` with the members' roots `roots`, in a network whose first slab is `first`: as many tickets, and as many members open an envelope as the roster's numbers say.
+pub fn slab_after(first: &TicketSlab, roster: &Handoff, slab: u32, roots: Vec<Hash>) -> TicketSlab {
+    TicketSlab { seed: first.seed, epoch: roster.epoch, slab_id: slab, tickets: first.tickets, threshold: roster.committee_size - roster.fault_bound, roots }
+}
+
+/// A slab after the manifest's, with what shows whose it is: the members of its epoch, and their words.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Later {
+    pub slab: TicketSlab,
+    pub members: Vec<[u8; 32]>,
+    pub words: Vec<Vec<u8>>,
+}
+
 /// What everybody knows of the network's tickets.
 pub struct Tickets {
-    setup: Setup,
+    setup: Arc<Setup>,
     pub slab: TicketSlab,
+    /// The slabs after the manifest's that the state has of every member. Tickets are given from them in their order.
+    later: BTreeMap<u32, Later>,
 }
 
 impl Tickets {
     pub fn of(m: &NetworkManifest) -> Result<Option<Self>, String> {
         let Some(c) = &m.ticket_slab else { return Ok(None) };
-        let (slab, r) = (c.slab()?, m.handoff()?);
-        if slab.roots.len() != r.committee_size as usize || slab.epoch != r.epoch || !takes(&r) || !slab.tickets.is_power_of_two() || !(2..=r.committee_size).contains(&slab.threshold) {
-            return Err("ticket_slab: not of this committee".into());
-        }
-        Ok(Some(Tickets { setup: Setup::new_single_use(slab.seed, slab.roots.len()).map_err(|e| format!("tickets: {e:?}"))?, slab }))
+        Self::new(c, &m.handoff()?).map(Some)
     }
 
-    /// Whether `e` is sealed under a ticket of this slab.
-    pub fn names(&self, e: &SingleUseTicketEnvelope) -> bool {
-        (e.epoch, e.slab_id) == (self.slab.epoch, self.slab.slab_id) && e.ticket_j < self.slab.tickets
+    /// The tickets of the committee `r`, as `c` names them.
+    pub fn new(c: &SlabConfig, r: &Handoff) -> Result<Self, String> {
+        let slab = c.slab()?;
+        if slab.roots.len() != r.committee_size as usize || slab.epoch != r.epoch || !takes(r) || !slab.tickets.is_power_of_two() || !(2..=r.committee_size).contains(&slab.threshold) {
+            return Err("ticket_slab: not of this committee".into());
+        }
+        Ok(Tickets { setup: Arc::new(Setup::new_single_use(slab.seed, slab.roots.len()).map_err(|e| format!("tickets: {e:?}"))?), slab, later: BTreeMap::new() })
+    }
+
+    /// The same with the manifest's slab alone.
+    pub fn first(&self) -> Self {
+        Tickets { setup: self.setup.clone(), slab: self.slab.clone(), later: BTreeMap::new() }
+    }
+
+    /// The same with the slabs `later` beside the manifest's. `None`: they are the ones here.
+    pub fn with(&self, later: Vec<Later>) -> Result<Option<Self>, String> {
+        if later.len() == self.later.len() && later.iter().all(|l| self.later.get(&l.slab.slab_id) == Some(l)) {
+            return Ok(None);
+        }
+        let fits = |s: &TicketSlab| s.slab_id != SLAB && (s.seed, s.tickets, s.roots.len()) == (self.slab.seed, self.slab.tickets, self.slab.roots.len());
+        if let Some(l) = later.iter().find(|l| !fits(&l.slab)) {
+            return Err(format!("slab {} is not of this network's tickets", l.slab.slab_id));
+        }
+        Ok(Some(Tickets { setup: self.setup.clone(), slab: self.slab.clone(), later: later.into_iter().map(|l| (l.slab.slab_id, l)).collect() }))
+    }
+
+    /// The slab of this network with the number `slab`.
+    pub fn slab_of(&self, slab: u32) -> Option<&TicketSlab> {
+        if slab == SLAB { Some(&self.slab) } else { self.later.get(&slab).map(|l| &l.slab) }
+    }
+
+    fn slabs(&self) -> impl Iterator<Item = &TicketSlab> + '_ {
+        std::iter::once(&self.slab).chain(self.later.values().map(|l| &l.slab))
+    }
+
+    /// The slabs of `epoch`, in their order.
+    pub fn given(&self, epoch: u64) -> impl Iterator<Item = &TicketSlab> + '_ {
+        self.slabs().filter(move |s| s.epoch == epoch)
+    }
+
+    /// Of the slabs of `epoch` and those after it the least number: no batch from `epoch` on uses one before that. `None` where `epoch` has none here.
+    pub fn first_from(&self, epoch: u64) -> Option<u32> {
+        self.given(epoch).next()?;
+        self.slabs().filter(|s| s.epoch >= epoch).map(|s| s.slab_id).min()
+    }
+
+    /// Whether `e` is sealed under a ticket that a batch of `epoch` opens. One of a slab of another epoch is none: the members that open it have this epoch's keys.
+    pub fn names(&self, e: &SingleUseTicketEnvelope, epoch: u64) -> bool {
+        e.epoch == epoch && self.slab_of(e.slab_id).is_some_and(|s| s.epoch == epoch && e.ticket_j < s.tickets)
     }
 
     /// Whether this is the key of `ticket` that the member's root has.
-    pub fn is_key(&self, ticket: u32, c: &SingleUseTicketColumn) -> bool {
-        let s = &self.slab;
-        s.roots.get(c.member).is_some_and(|root| verify_single_use_column(&self.setup, s.epoch, s.slab_id, ticket, s.tickets, root, c).is_ok())
+    pub fn is_key(&self, ticket: Ticket, c: &SingleUseTicketColumn) -> bool {
+        let Some(s) = self.slab_of(ticket.0) else { return false };
+        s.roots.get(c.member).is_some_and(|root| verify_single_use_column(&self.setup, s.epoch, s.slab_id, ticket.1, s.tickets, root, c).is_ok())
     }
 
-    /// What the sequencer answers to whoever asks for a ticket.
-    pub fn told(&self, ticket: u32, columns: &[SingleUseTicketColumn]) -> Value {
-        let s = &self.slab;
-        json!({
-            "slab": { "seed": hex::encode(s.seed), "epoch": s.epoch.to_string(), "slab": s.slab_id, "tickets": s.tickets, "threshold": s.threshold, "roots": s.roots.iter().map(hex::encode).collect::<Vec<_>>() },
-            "ticket": ticket,
+    /// What is answered to whoever asks for a ticket. With a later slab comes what shows it to somebody who has the manifest alone ([`told_slab`]): `walk` leads to the entry of its epoch.
+    pub fn told(&self, ticket: Ticket, columns: &[SingleUseTicketColumn], walk: &[Step]) -> Result<Value, String> {
+        let hexes = |l: &[Hash]| l.iter().map(hex::encode).collect::<Vec<_>>();
+        let shown = |s: &TicketSlab| json!({ "seed": hex::encode(s.seed), "epoch": s.epoch.to_string(), "slab": s.slab_id, "tickets": s.tickets, "threshold": s.threshold, "roots": hexes(&s.roots) });
+        let mut v = json!({
+            "slab": shown(self.slab_of(ticket.0).ok_or("no such slab of tickets in this network")?),
+            "ticket": ticket.1,
             "columns": columns.iter().map(|c| json!({ "member": c.member, "key": hex::encode(&c.u_bytes), "path": hex::encode(c.path.as_flattened()) })).collect::<Vec<_>>(),
-        })
+        });
+        if let Some(l) = self.later.get(&ticket.0) {
+            v["by"] = json!({
+                "first": shown(&self.slab), "handoffs": hex::encode(packed_walk(walk)?), "members": hexes(&l.members),
+                "signatures": l.words.iter().filter_map(|w| SlabKeys::from_bytes(w)).map(|k| hex::encode(k.signature)).collect::<Vec<_>>(),
+            });
+        }
+        Ok(v)
     }
 
     /// Open `e` with the members' keys and what they gave out for its ticket. What is not such a member's is left out. `Err`: too few are left. `Ok(None)`: enough are, and the
     /// envelope holds nothing, which whoever has the same finds as well.
     pub fn open(&self, e: &SingleUseTicketEnvelope, by: &Opening) -> Result<Option<Vec<u8>>, String> {
-        let s = &self.slab;
-        if !self.names(e) {
-            return Err("an envelope under no ticket of this network".into());
-        }
+        let s = self.slab_of(e.slab_id).filter(|s| e.epoch == s.epoch && e.ticket_j < s.tickets).ok_or("an envelope under no ticket of this network")?;
         let keys = verify_all_ticket_columns(&self.setup, s.epoch, s.slab_id, e.ticket_j, s.tickets, &s.roots, &by.columns).map_err(bad)?;
         let mut given = by.releases.clone();
         loop {
@@ -129,6 +281,38 @@ impl Tickets {
             }
         }
     }
+}
+
+/// The slab that an answer of [`Tickets::told`] names, for whoever has the manifest: its slab `first` and its committee's entry `anchor`. A later slab is of the committee that the entries lead to, each with a
+/// quorum of the one before, and every member of that one signed its root.
+pub fn told_slab(first: &TicketSlab, anchor: &Handoff, told: &Value) -> Result<TicketSlab, String> {
+    let s = &told["slab"];
+    let word = |k: &str| s[k].as_str().ok_or_else(|| format!("a ticket's slab without its {k}"));
+    let count = |k: &str| s[k].as_u64().and_then(|n| u32::try_from(n).ok()).ok_or_else(|| format!("a ticket's slab without its {k}"));
+    let hashes = |v: &Value, what: &str| v.as_array().ok_or_else(|| format!("a ticket's slab without its {what}"))?.iter().map(|r| decode_hex_exact(what, r.as_str().unwrap_or_default())).collect::<Result<Vec<Hash>, String>>();
+    let epoch = word("epoch")?.parse::<u64>().map_err(|e| format!("a slab's epoch: {e}"))?;
+    let slab = TicketSlab { seed: decode_hex_exact("a slab's seed", word("seed")?)?, epoch, slab_id: count("slab")?, tickets: count("tickets")?, threshold: count("threshold")?, roots: hashes(&s["roots"], "roots")? };
+    if slab.slab_id == SLAB {
+        return if slab == *first { Ok(slab) } else { Err("the sequencer names another first slab than the manifest".into()) };
+    }
+    let by = &told["by"];
+    let steps = by["handoffs"].as_str().and_then(|w| unpacked_walk(&hex::decode(w).ok()?)).ok_or("a later slab without the entries that lead to its committee")?;
+    let entry = follow(anchor, &steps).filter(|e| e.epoch == epoch).ok_or("entries that do not lead from this network's committee to the slab's")?;
+    let members = hashes(&by["members"], "members")?;
+    if members.len() != entry.committee_size as usize || members_root(&HostKeccak256, members.as_flattened()) != entry.members_root {
+        return Err("a later slab of others than the committee of its epoch".into());
+    }
+    if slab.roots.len() != members.len() || slab != slab_after(first, &entry, slab.slab_id, slab.roots.clone()) {
+        return Err("a slab of other tickets than this network gives".into());
+    }
+    let signatures = by["signatures"].as_array().filter(|l| l.len() == members.len()).ok_or("a later slab without its members' signatures")?;
+    for (((member, root), key), signature) in (0..).zip(&slab.roots).zip(&members).zip(signatures) {
+        let signature = decode_hex_exact("a signature", signature.as_str().unwrap_or_default())?;
+        if !(SlabKeys { epoch, slab: slab.slab_id, member, tickets: slab.tickets, root: *root, signature }).is_of(&entry, key) {
+            return Err(format!("member {member} did not sign the keys that the sequencer names as its own"));
+        }
+    }
+    Ok(slab)
 }
 
 /// What opens the envelope of one ticket: every member's key of it, and what enough of them gave out.
@@ -150,7 +334,7 @@ pub fn write_column(w: &mut BinWriter, c: &SingleUseTicketColumn) {
 pub fn column_msg(c: &SingleUseTicketColumn) -> WireMsg {
     let mut w = BinWriter::new();
     write_column(&mut w, c);
-    WireMsg::TicketColumn { ticket: c.ticket_j, column_hex: hex::encode(w.finish()) }
+    WireMsg::TicketColumn { slab: c.slab_id, ticket: c.ticket_j, column_hex: hex::encode(w.finish()) }
 }
 
 pub fn read_column(r: &mut BinReader<'_>) -> Option<SingleUseTicketColumn> {
@@ -195,144 +379,293 @@ pub fn decode_releases(b: &[u8]) -> Option<Vec<Release>> {
     r.is_empty().then_some(all)
 }
 
-/// A member's keys of the slab.
+/// The making of a member's keys of a slab, beside its state machine ([`crate::terms::KeyJob`]).
+#[derive(Clone)]
+pub struct SlabJob {
+    setup: Arc<Setup>,
+    pub slab: u32,
+    tickets: u32,
+}
+
+impl std::fmt::Debug for SlabJob {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SlabJob({}, {} tickets)", self.slab, self.tickets)
+    }
+}
+
+impl SlabJob {
+    pub fn new(t: &Tickets, slab: u32) -> Self {
+        SlabJob { setup: t.setup.clone(), slab, tickets: t.slab.tickets }
+    }
+
+    pub fn run(&self, r: &Handoff, member: u32, secret: &[u8; 32]) -> Result<TicketSlabTree, String> {
+        master(r, member, secret).build_slab_tree(&self.setup, self.slab, self.tickets).map_err(bad)
+    }
+}
+
+/// A member's keys of the network's slabs, of the epochs whose secrets it has.
 pub struct Keys {
-    master: GgmTicketMaster,
-    /// What it shows of them, of all: it is made before any is taken out.
-    tree: TicketSlabTree,
+    member: u32,
+    masters: BTreeMap<u64, GgmTicketMaster>,
+    /// What it shows of a slab's keys, of all: it is made before any is taken out.
+    trees: BTreeMap<u32, TicketSlabTree>,
     /// Those that it can give out no more.
-    used: BTreeSet<(u32, u32)>,
+    used: BTreeSet<Ticket>,
+    /// The epochs before this one are over: it makes none of their keys again.
+    over: u64,
 }
 
 impl Keys {
-    /// The keys of `member`, without those that the log says it gave out.
-    pub fn open(t: &Tickets, r: &Handoff, member: u32, secret: &[u8; 32], used: &BTreeSet<(u32, u32)>) -> Result<Self, String> {
-        let mut master = master(r, member, secret);
-        let tree = master.build_slab_tree(&t.setup, t.slab.slab_id, t.slab.tickets).map_err(bad)?;
-        if t.slab.roots.get(member as usize) != Some(&tree.root()) {
-            return Err("the manifest names other keys of tickets than this member's".into());
-        }
-        for &(slab, j) in used {
-            master.puncture_excluded(slab, j);
-        }
-        Ok(Keys { master, tree, used: used.clone() })
+    /// No keys yet, of a member whose log says that it gave out `used`.
+    pub fn new(member: u32, used: &BTreeSet<Ticket>) -> Self {
+        Keys { member, masters: BTreeMap::new(), trees: BTreeMap::new(), used: used.clone(), over: 0 }
     }
 
-    pub fn column(&self, ticket: u32) -> Result<SingleUseTicketColumn, String> {
-        self.tree.open_column(ticket).map_err(bad)
+    /// The keys of `member` of the slabs of the epoch of `r`, without those that the log says it gave out. They are made here and now.
+    pub fn open(t: &Tickets, r: &Handoff, member: u32, secret: &[u8; 32], used: &BTreeSet<Ticket>) -> Result<Self, String> {
+        let mut keys = Keys::new(member, used);
+        keys.enter(r, secret);
+        for s in t.given(r.epoch) {
+            keys.put(SlabJob::new(t, s.slab_id).run(r, member, secret)?);
+        }
+        keys.differs(t).map_or(Ok(keys), Err)
     }
 
-    pub fn is_used(&self, ticket: u32) -> bool {
-        self.used.contains(&(SLAB, ticket))
+    /// Have the secret of the epoch of `r`.
+    pub fn enter(&mut self, r: &Handoff, secret: &[u8; 32]) {
+        if r.epoch >= self.over {
+            let member = self.member;
+            self.masters.entry(r.epoch).or_insert_with(|| master(r, member, secret));
+        }
+    }
+
+    pub fn has(&self, epoch: u64) -> bool {
+        self.masters.contains_key(&epoch)
+    }
+
+    /// Have its keys of a slab, which [`SlabJob`] made. What the log says is used is taken out of the secret then.
+    pub fn put(&mut self, tree: TicketSlabTree) {
+        let slab = tree.slab_id();
+        if let Some(m) = self.masters.get_mut(&tree.epoch()) {
+            for &(slab, j) in self.used.range((slab, 0)..=(slab, u32::MAX)) {
+                m.puncture_excluded(slab, j);
+            }
+            self.trees.insert(slab, tree);
+        }
+    }
+
+    /// The root of its keys of the slab `slab` of `epoch`: what it registers. `None`: they are not made. A number that no batch made a slab of may become another epoch's.
+    pub fn root(&self, epoch: u64, slab: u32) -> Option<Hash> {
+        self.trees.get(&slab).filter(|t| t.epoch() == epoch).map(TicketSlabTree::root)
+    }
+
+    /// The first slab in `t` whose epoch's secret is here and whose keys are not, with its epoch.
+    pub fn lacks(&self, t: &Tickets) -> Option<(u64, u32)> {
+        t.slabs().map(|s| (s.epoch, s.slab_id)).find(|s| self.has(s.0) && self.root(s.0, s.1).is_none())
+    }
+
+    /// Whether a slab in `t` names other keys as this member's than it has: none of its keys opens anything there.
+    pub fn differs(&self, t: &Tickets) -> Option<String> {
+        let s = t.slabs().find(|s| self.root(s.epoch, s.slab_id).is_some_and(|r| s.roots.get(self.member as usize) != Some(&r)))?;
+        Some(if s.slab_id == SLAB { "the manifest names other keys of tickets than this member's".into() } else { format!("slab {} names other keys of tickets than this member's", s.slab_id) })
+    }
+
+    fn tree_of(&self, slab: u32) -> Result<&TicketSlabTree, String> {
+        self.trees.get(&slab).ok_or_else(|| format!("this member has no keys of slab {slab}: its epoch is over, or they are not made yet"))
+    }
+
+    pub fn column(&self, ticket: Ticket) -> Result<SingleUseTicketColumn, String> {
+        self.tree_of(ticket.0)?.open_column(ticket.1).map_err(bad)
     }
 
     /// Give out the keys of these tickets, in their order. After this the member has them no more: the log is to have what this returns before anybody else.
-    pub fn give(&mut self, t: &Tickets, tickets: &[u32]) -> Result<Vec<Release>, String> {
-        if let Some(j) = tickets.iter().find(|j| self.is_used(**j)) {
-            return Err(format!("the keys of ticket {j} were given out before"));
+    pub fn give(&mut self, t: &Tickets, tickets: &[Ticket]) -> Result<Vec<Release>, String> {
+        // All of them or none: what is given out cannot be made again.
+        let mut seen = BTreeSet::new();
+        for at in tickets {
+            if self.tree_of(at.0)?.tickets_per_slab() <= at.1 {
+                return Err(format!("slab {} has no ticket {}", at.0, at.1));
+            }
+            if self.used.contains(at) || !seen.insert(*at) {
+                return Err(format!("the keys of ticket {} of slab {} were given out before", at.1, at.0));
+            }
         }
-        tickets
-            .iter()
-            .map(|&j| {
-                self.used.insert((SLAB, j));
-                self.master.release_and_puncture(&t.setup, SLAB, j).map(|r| r.into_release()).map_err(bad)
-            })
-            .collect()
+        let mut one = |&(slab, j): &Ticket| {
+            let epoch = self.tree_of(slab)?.epoch();
+            self.used.insert((slab, j));
+            let m = self.masters.get_mut(&epoch).ok_or("a slab whose epoch is over")?;
+            m.release_and_puncture(&t.setup, slab, j).map(|r| r.into_release()).map_err(bad)
+        };
+        tickets.iter().map(&mut one).collect()
+    }
+
+    /// The epochs before `epoch` are over: nothing that makes a key of theirs stays here (Lean `EpochKeyReplenishment.Retires.erased`).
+    pub fn forget(&mut self, epoch: u64) {
+        self.over = self.over.max(epoch);
+        self.masters.retain(|e, _| *e >= epoch);
+        self.trees.retain(|_, t| t.epoch() >= epoch);
     }
 }
 
-/// The tickets that a maker of batches has to give. Where there are many producers the slab is shared out among them by runs, one after another, so no two of them give one ticket and none asks another.
+/// The tickets that a maker of batches has to give. Where there are many producers each slab is shared out among them by runs, one after another, so no two of them give one ticket and none asks another.
 pub struct Stock {
     /// Which of how many producers it is, and how many tickets a run has.
     of: (u32, u32),
     run: u32,
-    /// How many of its runs the log has as taken, the next ticket of the last one, and where that ends.
-    runs: u32,
-    next: u32,
-    end: u32,
+    /// How many of its runs of each slab the log has as taken.
+    runs: BTreeMap<u32, u32>,
+    /// The last run that it took: its slab, the next ticket of it, and where it ends.
+    at: Option<(u32, u32, u32)>,
+    /// The batch that was being made when it last gave one of a slab's last tickets, and how many it gave while that was.
+    during: (u64, u32),
 }
 
 impl Stock {
     /// After a restart it goes on behind all of its own that the log says were taken.
-    pub fn after(t: Option<&Tickets>, of: (u32, u32), taken: &BTreeSet<(u32, u32)>) -> Self {
+    pub fn after(t: Option<&Tickets>, of: (u32, u32), taken: &BTreeSet<Ticket>) -> Self {
         let tickets = t.map_or(0, |t| t.slab.tickets);
         // Everybody has some of a small slab.
         let run = if of.1 > 1 { TAKES.min(tickets / (4 * of.1)).max(1) } else { TAKES };
-        let own = |j: u32| (j / run % of.1 == of.0).then_some(j / run / of.1 + 1);
-        let runs = taken.iter().filter(|t| t.0 == SLAB).filter_map(|t| own(t.1)).max().unwrap_or(0);
-        Stock { of, run, runs, next: 0, end: 0 }
+        let mut runs = BTreeMap::new();
+        for &(slab, j) in taken.iter().filter(|t| t.1 / run % of.1 == of.0) {
+            let n: &mut u32 = runs.entry(slab).or_default();
+            *n = (*n).max(j / run / of.1 + 1);
+        }
+        Stock { of, run, runs, at: None, during: (0, 0) }
     }
 
-    fn first(&self, run: u32) -> u32 {
-        run.saturating_mul(self.of.1).saturating_add(self.of.0).saturating_mul(self.run)
+    /// Its run `n` of a slab of `each`: from which ticket to which.
+    fn run(&self, n: u32, each: u32) -> Option<(u32, u32)> {
+        let first = n.saturating_mul(self.of.1).saturating_add(self.of.0).saturating_mul(self.run);
+        (first < each).then(|| (first, (first + self.run).min(each) - 1))
     }
 
-    /// Its run `n`, as the log has it.
-    fn at(&self, t: &Tickets, n: u32) -> Option<(u32, u32, u32)> {
-        let first = Some(self.first(n)).filter(|f| *f < t.slab.tickets)?;
-        Some((SLAB, first, (first + self.run).min(t.slab.tickets) - 1))
+    fn taken_of(&self, slab: u32) -> u32 {
+        self.runs.get(&slab).copied().unwrap_or(0)
     }
 
-    /// What is to be in the log before [`Self::take`] gives another ticket: from which to which. `None`: it has some.
-    pub fn wants(&self, t: &Tickets) -> Result<Option<(u32, u32, u32)>, String> {
-        if self.next < self.end {
+    /// What is to be in the log before [`Self::take`] gives another ticket for a batch of `epoch`: of which slab, from which to which. `None`: it has some. When a slab is used up it goes on with the next
+    /// one of the epoch (Lean `a_ticket_is_left`).
+    pub fn wants(&self, t: &Tickets, epoch: u64) -> Result<Option<(u32, u32, u32)>, String> {
+        if self.at.is_some_and(|a| a.1 < a.2 && t.slab_of(a.0).is_some_and(|s| s.epoch == epoch)) {
             return Ok(None);
         }
-        self.at(t, self.runs).map(Some).ok_or_else(|| "every ticket that this node has of the network's slab is given out: no envelope can be sealed with one of its own any more".into())
+        let next = t.given(epoch).find_map(|s| self.run(self.taken_of(s.slab_id), s.tickets).map(|r| (s.slab_id, r.0, r.1)));
+        next.map(Some).ok_or_else(|| "no ticket of this epoch is left that this node could give, and the members have not all registered their keys of the next ones: no envelope can be sealed until they have".into())
     }
 
     /// The log has the run that [`Self::wants`] named.
     pub fn has(&mut self, run: (u32, u32, u32)) {
-        (self.next, self.end) = (run.1, run.2 + 1);
-        self.runs += 1;
+        self.at = Some((run.0, run.1, run.2 + 1));
+        *self.runs.entry(run.0).or_default() += 1;
     }
 
-    pub fn take(&mut self) -> Option<u32> {
-        let j = Some(self.next).filter(|j| *j < self.end)?;
-        self.next += 1;
-        Some(j)
+    /// A ticket for the batch `seq` of `epoch`. The last ones of the newest slab go slowly, so that the members have the time to register another.
+    pub fn take(&mut self, t: &Tickets, epoch: u64, seq: u64) -> Result<Option<Ticket>, String> {
+        let Some((slab, next, end)) = self.at.filter(|a| a.1 < a.2) else { return Ok(None) };
+        if self.is_low(t, epoch) {
+            if self.during.0 != seq {
+                self.during = (seq, 0);
+            }
+            if self.during.1 >= rate(t.slab.tickets, self.of.1) {
+                return Err("few tickets are left until the members have registered more, and those for this batch are given: ask again when the next is made".into());
+            }
+            self.during.1 += 1;
+        }
+        self.at = Some((slab, next + 1, end));
+        Ok(Some((slab, next)))
     }
 
-    /// The next `n` tickets that it will give: the members' keys of them can be here before somebody asks, when a member may be away.
-    pub fn ahead(&self, t: &Tickets, n: usize) -> Vec<u32> {
-        (self.next..self.end).chain((self.runs..).map_while(|r| self.at(t, r)).flat_map(|r| r.1..=r.2)).take(n).collect()
+    /// The slab of `epoch` that it gives of, and how many of its tickets are given: what a batch says, so that the members make the next one in time. After a restart those that the log has as taken are.
+    pub fn given(&self, t: &Tickets, epoch: u64) -> Option<Ticket> {
+        let s = t.given(epoch).filter(|s| self.taken_of(s.slab_id) > 0).last()?;
+        let here = self.at.filter(|a| a.0 == s.slab_id).map(|a| a.1);
+        here.or_else(|| self.run(self.taken_of(s.slab_id) - 1, s.tickets).map(|r| r.1 + 1)).map(|n| (s.slab_id, n))
+    }
+
+    /// Whether `epoch` has no whole slab, or three quarters of its newest are given.
+    pub fn is_low(&self, t: &Tickets, epoch: u64) -> bool {
+        let newest = t.given(epoch).last();
+        newest.is_none_or(|s| self.given(t, epoch).is_some_and(|g| g.0 == s.slab_id && is_due(g.1, s.tickets)))
+    }
+
+    /// The next `n` tickets that it will give in `epoch`, and the first `n` of the next epoch where its slab is whole: the members' keys of them can be here before somebody asks, when a member may be away.
+    pub fn ahead(&self, t: &Tickets, epoch: u64, n: usize) -> Vec<Ticket> {
+        let here = self.at.filter(|a| t.slab_of(a.0).is_some_and(|s| s.epoch == epoch)).into_iter().flat_map(|a| (a.1..a.2).map(move |j| (a.0, j)));
+        let of = |epoch| {
+            let runs = |s: &TicketSlab| {
+                let (id, each) = (s.slab_id, s.tickets);
+                (self.taken_of(id)..).map_while(move |r| self.run(r, each)).flat_map(move |r| (r.0..=r.1).map(move |j| (id, j)))
+            };
+            t.given(epoch).flat_map(runs)
+        };
+        here.chain(of(epoch)).take(n).chain(of(epoch + 1).take(n)).collect()
     }
 
     /// All that were taken, for a log that is written anew.
     pub fn taken(&self, t: &Tickets) -> Vec<(u32, u32, u32)> {
-        (0..self.runs).filter_map(|r| self.at(t, r)).collect()
+        self.runs.iter().flat_map(|(slab, n)| (0..*n).filter_map(|r| self.run(r, t.slab.tickets)).map(|r| (*slab, r.0, r.1))).collect()
+    }
+
+    /// The slabs before `first` are of epochs that no batch from here on is of.
+    pub fn forget(&mut self, first: u32) {
+        self.runs.retain(|slab, _| *slab >= first);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use panzk_zkvm::solana_squared::operator::Certificate;
     use panzk_zkvm::solana_squared::slot_encrypt::seal_single_use_ticket;
 
-    fn roster() -> Handoff {
-        Handoff { instance: [7; 32], epoch: 0, prev_entry: [0; 32], prev_closing_batch: [0; 32], members_root: [0; 32], committee_size: 4, fault_bound: 1, quorum: 3 }
+    const SECRETS: [[u8; 32]; 4] = [[1; 32], [2; 32], [3; 32], [4; 32]];
+
+    fn seats(from: u8) -> Vec<SigningKey> {
+        (from..from + 4).map(|i| SigningKey::from_bytes(&[i; 32])).collect()
+    }
+
+    fn names(seats: &[SigningKey]) -> Vec<[u8; 32]> {
+        seats.iter().map(|k| k.verifying_key().to_bytes()).collect()
+    }
+
+    fn entry(epoch: u64, seats: &[SigningKey]) -> Handoff {
+        Handoff { instance: [7; 32], epoch, prev_entry: [0; 32], prev_closing_batch: [0; 32], members_root: members_root(&HostKeccak256, names(seats).as_flattened()), committee_size: 4, fault_bound: 1, quorum: 3 }
+    }
+
+    /// Four members' slab of `tickets`, three of whom open.
+    fn four(tickets: u32) -> (Handoff, Tickets) {
+        let r = entry(0, &seats(1));
+        (r, Tickets::new(&keygen(&r, &SECRETS, [9; 32], tickets).unwrap(), &r).unwrap())
+    }
+
+    fn keys_of(t: &Tickets, r: &Handoff, secrets: &[[u8; 32]], used: &BTreeSet<Ticket>) -> Vec<Keys> {
+        (0..).zip(secrets).map(|(i, s)| Keys::open(t, r, i, s, used).unwrap()).collect()
+    }
+
+    fn columns(keys: &[Keys], at: Ticket) -> Vec<SingleUseTicketColumn> {
+        keys.iter().map(|k| k.column(at).unwrap()).collect()
+    }
+
+    fn sealed(t: &Tickets, keys: &[Keys], at: Ticket, what: &[u8]) -> SingleUseTicketEnvelope {
+        let (s, columns) = (t.slab_of(at.0).unwrap(), columns(keys, at));
+        assert!(columns.iter().all(|c| t.is_key(at, c)));
+        let u = verify_all_ticket_columns(&t.setup, s.epoch, at.0, at.1, s.tickets, &s.roots, &columns).unwrap();
+        seal_single_use_ticket(&t.setup, s.epoch, at.0, at.1, s.threshold as usize, &u, None, what, &[at.1 as u8 + 1; 32]).unwrap().0
+    }
+
+    fn opening(t: &Tickets, keys: &mut [Keys], by: std::ops::Range<usize>, at: Ticket) -> Opening {
+        Opening { columns: columns(keys, at), releases: keys[by].iter_mut().flat_map(|k| k.give(t, &[at]).unwrap()).collect() }
     }
 
     /// A ticket's keys are given out once, also by a member that has forgotten all but its log, and those of another ticket open nothing.
     #[test]
     fn a_ticket_is_used_once_and_opens_its_own_envelope() {
-        let (r, secrets) = (roster(), [[1; 32], [2; 32], [3; 32], [4; 32]]);
-        let c = keygen(&r, &secrets, [9; 32], 8).unwrap();
-        let slab = c.slab().unwrap();
-        let t = Tickets { setup: Setup::new_single_use(slab.seed, 4).unwrap(), slab };
-        let open = |used: &BTreeSet<_>| -> Vec<Keys> { (0..).zip(&secrets).map(|(i, s)| Keys::open(&t, &r, i, s, used).unwrap()).collect() };
-        let mut keys = open(&BTreeSet::new());
-        let columns = |keys: &[Keys], j: u32| keys.iter().map(|k| k.column(j).unwrap()).collect::<Vec<_>>();
-        let sealed = |j: u32, what: &[u8]| {
-            let u = verify_all_ticket_columns(&t.setup, 0, SLAB, j, 8, &t.slab.roots, &columns(&keys, j)).unwrap();
-            seal_single_use_ticket(&t.setup, 0, SLAB, j, 3, &u, None, what, &[j as u8 + 1; 32]).unwrap().0
-        };
-        let (one, two) = (sealed(3, b"one"), sealed(5, b"two"));
-        let mut by = Opening { columns: columns(&keys, 3), releases: vec![] };
-        for k in &mut keys[..3] {
-            by.releases.extend(k.give(&t, &[3]).unwrap());
-            assert!(k.give(&t, &[3]).is_err());
-        }
+        let (r, t) = four(8);
+        let mut keys = keys_of(&t, &r, &SECRETS, &BTreeSet::new());
+        let (one, two) = (sealed(&t, &keys, (SLAB, 3), b"one"), sealed(&t, &keys, (SLAB, 5), b"two"));
+        let by = opening(&t, &mut keys, 0..3, (SLAB, 3));
+        assert!(keys[..3].iter_mut().all(|k| k.give(&t, &[(SLAB, 3)]).is_err()));
         assert_eq!(Opening::from_bytes(&by.to_bytes()).unwrap(), by);
         assert_eq!(t.open(&one, &by).unwrap().unwrap(), b"one");
         // Two members are too few, and one that gives something else counts for nothing.
@@ -341,38 +674,38 @@ mod tests {
         assert!(t.open(&one, &few).is_err());
         // The envelope of another ticket stays shut, whichever columns come with it.
         assert!(t.open(&two, &by).is_err());
-        assert!(t.open(&two, &Opening { columns: columns(&keys, 5), releases: by.releases.clone() }).is_err());
+        assert!(t.open(&two, &Opening { columns: columns(&keys, (SLAB, 5)), releases: by.releases.clone() }).is_err());
         // One that was bent holds nothing, and says so to everybody.
         let mut bent = one.clone();
         *bent.ciphertext.last_mut().unwrap() ^= 1;
         assert_eq!(t.open(&bent, &by), Ok(None));
+        // Of tickets one of which was given before none is given: the others are still there.
+        assert!(keys[0].give(&t, &[(SLAB, 6), (SLAB, 3)]).is_err() && keys[0].give(&t, &[(SLAB, 6), (SLAB, 6)]).is_err() && keys[0].give(&t, &[(SLAB, 6)]).is_ok());
         // After a restart by the log.
-        let mut again = open(&BTreeSet::from([(SLAB, 3)]));
-        assert!(again[0].give(&t, &[3]).is_err() && again[0].give(&t, &[5]).is_ok());
-        assert_eq!(again[1].column(3).unwrap(), by.columns[1]);
+        let mut again = keys_of(&t, &r, &SECRETS, &BTreeSet::from([(SLAB, 3)]));
+        assert!(again[0].give(&t, &[(SLAB, 3)]).is_err() && again[0].give(&t, &[(SLAB, 5)]).is_ok());
+        assert_eq!(again[1].column((SLAB, 3)).unwrap(), by.columns[1]);
     }
 
-    /// No ticket is given to two, whenever the sequencer goes down.
+    /// No ticket is given to two, whenever the sequencer goes down, and the last ones of a slab go slowly while no other is there.
     #[test]
     fn the_sequencer_gives_each_ticket_to_one() {
-        let c = keygen(&roster(), &[[1; 32], [2; 32], [3; 32], [4; 32]], [9; 32], 64).unwrap();
-        let slab = c.slab().unwrap();
-        let t = Tickets { setup: Setup::new_single_use(slab.seed, 4).unwrap(), slab };
+        let (_, t) = four(64);
         for makers in [1, 3] {
             let (mut logs, mut given) = (vec![BTreeSet::new(); makers as usize], BTreeSet::new());
             for life in 0..2 {
                 for i in 0..makers {
                     let log = &mut logs[i as usize];
                     let mut s = Stock::after(Some(&t), (i, makers), log);
-                    for _ in 0..3 {
-                        let ahead = s.ahead(&t, 1);
-                        if let Some(run) = s.wants(&t).unwrap() {
+                    for n in 0..3 {
+                        let ahead = s.ahead(&t, 0, 1);
+                        if let Some(run) = s.wants(&t, 0).unwrap() {
                             log.extend((run.1..=run.2).map(|j| (run.0, j)));
                             s.has(run);
                         }
-                        let j = s.take().unwrap();
+                        let j = s.take(&t, 0, n).unwrap().unwrap();
                         assert!(given.insert(j), "maker {i} of {makers}, life {life}");
-                        assert_eq!(ahead, [j]);
+                        assert_eq!((ahead, s.given(&t, 0)), (vec![j], Some((SLAB, j.1 + 1))));
                     }
                     // A log that is written anew has the same of it, and what others gave does not count as its own.
                     let own = s.taken(&t).iter().flat_map(|r| (r.1..=r.2).map(|j| (r.0, j))).collect::<BTreeSet<_>>();
@@ -381,10 +714,141 @@ mod tests {
             }
             let all = logs.iter().flatten().copied().collect();
             for (i, log) in (0..makers).zip(&logs) {
-                let [mine, with] = [log, &all].map(|l| Stock::after(Some(&t), (i, makers), l).ahead(&t, 64));
+                let [mine, with] = [log, &all].map(|l| Stock::after(Some(&t), (i, makers), l).ahead(&t, 0, 64));
                 assert_eq!(mine, with);
                 assert_eq!(mine.is_empty(), makers == 1);
             }
         }
+        let mut s = Stock::after(Some(&t), (0, 1), &BTreeSet::new());
+        let mut batch = 0;
+        for n in 0..64 {
+            if let Some(run) = s.wants(&t, 0).unwrap() {
+                s.has(run);
+            }
+            assert_eq!(s.is_low(&t, 0), n >= 48, "{n}");
+            if n >= 48 && n % 2 == 0 {
+                // Two of the last ones for a batch.
+                assert!(n == 48 || s.take(&t, 0, batch).is_err());
+                batch += 1;
+            }
+            assert_eq!(s.take(&t, 0, batch).unwrap(), Some((SLAB, n)));
+        }
+        assert!(s.wants(&t, 0).is_err() && s.wants(&t, 1).is_err());
+    }
+
+    /// The members' words of the slab `slab` of the roster `r`, whose keys are here.
+    fn later(t: &Tickets, r: &Handoff, seats: &[SigningKey], secrets: &[[u8; 32]], slab: u32, keys: &mut [Keys]) -> Later {
+        let word = |((i, k), s): ((u32, &mut Keys), &[u8; 32])| {
+            assert_eq!(k.root(r.epoch, slab), None);
+            k.put(SlabJob::new(t, slab).run(r, i, s).unwrap());
+            SlabKeys::sign(&seats[i as usize], r, slab, i, t.slab.tickets, k.root(r.epoch, slab).unwrap())
+        };
+        let words: Vec<_> = (0..).zip(keys).zip(secrets).map(word).collect();
+        Later { slab: slab_after(&t.slab, r, slab, words.iter().map(|w| w.root).collect()), members: names(seats), words: words.iter().map(SlabKeys::to_bytes).collect() }
+    }
+
+    /// What a member signs of its keys, as a wallet checks it (`wallet-wasm/tests/wallet.rs`, `a_later_slab_is_its_committees_by_their_signatures`).
+    #[test]
+    fn a_word_is_what_the_wallet_reads() {
+        let of = Handoff { epoch: 5, prev_entry: [2; 32], prev_closing_batch: [3; 32], members_root: [1; 32], ..entry(5, &seats(1)) };
+        assert_eq!(hex::encode(SlabKeys::message(&of, 6, 2, 8, &[9; 32])), "99c26d8aedbae5fdf13513dc3835a29d951a2bdde8f71233d5de6d2c0d03adce35bd5f7bedd66a1ed5a7b49595cfe00c6fbd");
+    }
+
+    /// Lean `EpochKeyReplenishment`. Two epochs, and a seat that goes to somebody else between them. There is a ticket at every step, each later slab is its members' by their signatures, whoever has only a
+    /// staker's key registers nothing, a member that starts again has the keys of the epoch that runs, and when an epoch is over its members cannot make its keys again.
+    #[test]
+    fn slabs_roll_within_an_epoch_and_over_a_hand_over() {
+        let (r0, t0) = four(8);
+        let (seats0, staker) = (seats(1), SigningKey::from_bytes(&[99; 32]));
+        let mut keys = keys_of(&t0, &r0, &SECRETS, &BTreeSet::new());
+
+        // The second slab of the first epoch, of the same secrets. Nobody else's word counts: a key without the seat, the seat's for another seat, slab or roster, or for the manifest's slab.
+        let second = later(&t0, &r0, &seats0, &SECRETS, 1, &mut keys);
+        let word = SlabKeys::from_bytes(&second.words[2]).unwrap();
+        let [one, two] = [1, 2].map(|i| seats0[i].verifying_key().to_bytes());
+        assert!(word.is_of(&r0, &two) && !word.is_of(&r0, &one));
+        assert!(!SlabKeys::sign(&staker, &r0, 1, 2, 8, [5; 32]).is_of(&r0, &two) && !SlabKeys::sign(&seats0[2], &r0, SLAB, 2, 8, [5; 32]).is_of(&r0, &two));
+        for bent in [SlabKeys { member: 1, ..word.clone() }, SlabKeys { slab: 2, ..word.clone() }, SlabKeys { tickets: 16, ..word.clone() }, SlabKeys { root: [5; 32], ..word.clone() }] {
+            assert!(!bent.is_of(&r0, &two));
+        }
+        let others = [&seats0[..3], &[staker.clone()]].concat();
+        assert!(!word.is_of(&entry(1, &seats0), &two) && !word.is_of(&entry(0, &others), &two));
+
+        // The first slab of the second epoch, of new secrets, while the first runs. The first member's seat is another's then.
+        let seats1 = [&[SigningKey::from_bytes(&[21; 32])], &seats0[1..]].concat();
+        let secrets1 = [[11; 32], [12; 32], [13; 32], [14; 32]];
+        let mut r1 = Handoff { prev_entry: r0.digest(&HostKeccak256), prev_closing_batch: [3; 32], ..entry(1, &seats1) };
+        keys.iter_mut().zip(&secrets1).for_each(|(k, s)| k.enter(&r1, s));
+        let third = later(&t0, &r1, &seats1, &secrets1, 2, &mut keys);
+        let t = t0.with(vec![second.clone(), third.clone()]).unwrap().unwrap();
+        assert!(t.with(vec![second.clone(), third.clone()]).unwrap().is_none() && t0.with(vec![]).unwrap().is_none());
+        assert!(t0.with(vec![Later { slab: TicketSlab { tickets: 16, ..second.slab.clone() }, ..second.clone() }]).is_err());
+        assert!(keys.iter().all(|k| k.lacks(&t).is_none() && k.differs(&t).is_none()));
+        // Whoever starts again lacks the later slab's until they are made, and a slab that names another root for a member is found.
+        let mut first = keys_of(&t0, &r0, &SECRETS, &BTreeSet::new()).remove(0);
+        assert_eq!((first.lacks(&t), first.differs(&t)), (Some((0, 1)), None));
+        first.put(SlabJob::new(&t, 1).run(&r0, 0, &SECRETS[0]).unwrap());
+        let mut bent = second.clone();
+        bent.slab.roots[0] = [6; 32];
+        assert!(first.lacks(&t).is_none() && first.differs(&t0.with(vec![bent]).unwrap().unwrap()).is_some());
+
+        // A ticket at every step: the manifest's slab, then the second, and in the next epoch its own.
+        let mut stock = Stock::after(Some(&t), (0, 1), &BTreeSet::new());
+        let mut next = |stock: &mut Stock, epoch: u64, seq: u64| {
+            if let Some(run) = stock.wants(&t, epoch).unwrap() {
+                stock.has(run);
+            }
+            stock.take(&t, epoch, seq).unwrap().unwrap()
+        };
+        let given: Vec<_> = (0..12).map(|i| next(&mut stock, 0, i)).collect();
+        assert_eq!((given[0], given[7], given[8], given[11], stock.given(&t, 0)), ((SLAB, 0), (SLAB, 7), (1, 0), (1, 3), Some((1, 4))));
+        // Those of the next epoch are asked for before it begins.
+        assert_eq!(stock.ahead(&t, 0, 6), [(1, 4), (1, 5), (1, 6), (1, 7), (2, 0), (2, 1), (2, 2), (2, 3), (2, 4), (2, 5)]);
+        assert_eq!((next(&mut stock, 1, 12), stock.given(&t, 1)), ((2, 0), Some((2, 1))));
+        // After a restart it gives nothing that the log has as taken, of any slab.
+        let log: BTreeSet<Ticket> = stock.taken(&t).into_iter().flat_map(|(slab, a, b)| (a..=b).map(move |j| (slab, j))).collect();
+        let again = Stock::after(Some(&t), (0, 1), &log);
+        assert!((0..3).all(|e| again.wants(&t, e).is_err()) && again.given(&t, 1) == Some((2, 8)) && again.is_low(&t, 1));
+
+        // Whoever seals has the manifest, and goes by the entries to the committee that signed the slab.
+        let cert = Certificate { members: names(&seats0), signatures: (0..3).map(|i| (i, seats0[i as usize].sign(&r1.to_bytes()).to_bytes())).collect() };
+        let walk = [Step { next: r1, closing: [3; 32], cert }];
+        let told = t.told((2, 1), &columns(&keys, (2, 1)), &walk).unwrap();
+        assert_eq!(told_slab(&t.slab, &r0, &told).as_ref(), Ok(&third.slab));
+        assert_eq!(told_slab(&t.slab, &r0, &t.told((1, 1), &columns(&keys, (1, 1)), &[]).unwrap()).as_ref(), Ok(&second.slab));
+        assert_eq!(told_slab(&t.slab, &r0, &t.told((SLAB, 1), &columns(&keys, (SLAB, 1)), &[]).unwrap()).as_ref(), Ok(&t.slab));
+        for (at, x) in [
+            ("/slab/roots/1", json!(hex::encode([6; 32]))), ("/slab/epoch", json!("0")), ("/slab/threshold", json!(2)), ("/slab/tickets", json!(4)), ("/slab/slab", json!(3)), ("/slab/slab", json!(0)),
+            ("/by/handoffs", json!(hex::encode(packed_walk(&[]).unwrap()))), ("/by/members/0", json!(hex::encode(names(&seats0)[0]))), ("/by/signatures/3", json!(hex::encode([1; 64]))), ("/by/signatures", json!([])),
+        ] {
+            let mut bent = told.clone();
+            *bent.pointer_mut(at).unwrap() = x;
+            assert!(told_slab(&t.slab, &r0, &bent).is_err(), "{at}");
+        }
+        r1.members_root = [1; 32];
+        assert!(told_slab(&t.slab, &r0, &t.told((2, 1), &[], &[Step { next: r1, ..walk[0].clone() }]).unwrap()).is_err());
+
+        // An envelope opens with its own epoch's keys, in a batch of its epoch.
+        let (one, kept) = (sealed(&t, &keys, (1, 2), b"second slab"), sealed(&t, &keys, (1, 5), b"left out"));
+        assert!(t.names(&one, 0) && !t.names(&one, 1));
+        let by = opening(&t, &mut keys, 1..4, (1, 2));
+        assert_eq!(t.open(&one, &by).unwrap().unwrap(), b"second slab");
+
+        // The first epoch is over: its members have nothing of its keys, also while the state still names its slabs and whatever secret they are given, and what it left out stays shut.
+        keys.iter_mut().for_each(|k| k.forget(1));
+        for (k, s) in keys.iter_mut().zip(&SECRETS) {
+            k.enter(&r0, s);
+            k.put(SlabJob::new(&t, 1).run(&r0, 0, s).unwrap());
+            assert!(k.lacks(&t).is_none() && !k.has(0) && k.has(1) && k.give(&t, &[(1, 5)]).is_err() && k.column((SLAB, 0)).is_err());
+        }
+        assert!(t.open(&kept, &Opening { columns: vec![], releases: by.releases }).is_err());
+        // The second goes on, with two members that start again after the hand-over and one that is away.
+        let mut again = keys_of(&t, &r1, &secrets1, &BTreeSet::from([(1, 2), (2, 3)]));
+        assert!(again[0].give(&t, &[(2, 3)]).is_err());
+        keys.splice(0..2, again.drain(0..2));
+        let two = sealed(&t, &keys, (2, 0), b"next epoch");
+        assert!(t.names(&two, 1) && !t.names(&two, 0));
+        let by = opening(&t, &mut keys, 0..3, (2, 0));
+        assert_eq!(t.open(&two, &by).unwrap().unwrap(), b"next epoch");
     }
 }

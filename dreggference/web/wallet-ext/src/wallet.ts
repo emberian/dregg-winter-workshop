@@ -634,7 +634,7 @@ export class Wallet {
 
   async pins(): Promise<Record<string, unknown>> {
     const n = await this.network();
-    return n ? { bridge: n.bridge, vault: n.vault, chain: n.chain, instance: n.instance, solana: n.solana, programs: n.programs, sealers: n.sealers, tickets: n.tickets ?? null, ...(n.flow ? { flow: n.flow } : {}) } : { programs: [] };
+    return n ? { bridge: n.bridge, vault: n.vault, chain: n.chain, instance: n.instance, solana: n.solana, programs: n.programs, sealers: n.sealers, tickets: n.tickets ?? null, anchor: n.anchor, ...(n.flow ? { flow: n.flow } : {}) } : { programs: [] };
   }
 
   async #disclose(origin: string, about: DisclosureRequest): Promise<Disclosure> {

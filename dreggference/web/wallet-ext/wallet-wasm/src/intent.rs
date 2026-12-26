@@ -179,6 +179,8 @@ record! {
         pub sealers: Option<H32>,
         /// Whom envelopes are sealed to under tickets that are used once, by the digest of the slab ([`crate::sealed::Slab`]).
         pub tickets: Option<H32>,
+        /// The committee's entry, from which hand-overs lead to the later ones ([`crate::light`]).
+        pub anchor: Option<Hex<{ crate::light::ANCHOR_BYTES }>>,
     }
 }
 

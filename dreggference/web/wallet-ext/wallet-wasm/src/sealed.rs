@@ -9,8 +9,11 @@
 //! It is good in the last slot of its batch's window alone. In an earlier one the ledger would open it and not run it.
 
 use dsig_field::keccak::digest50_framed as digest50;
+use dsig_solana_wire::bridge_vault::{Handoff, members_root};
+use dsig_solana_wire::keccak::HostKeccak256;
 use panzk_unimodular_clearing::ticket;
 
+use crate::engine::operator::signed_by;
 use crate::engine::price::{Prices, sealed_fees};
 use crate::engine::sealed_order::{Lane, Payload, SealedOrder, slot_ticket};
 use crate::engine::slot_encrypt::dirfree::SilentColumn;
@@ -23,6 +26,7 @@ use crate::engine::{Digest, NATIVE, solana_key};
 use crate::intent::{Effect, Level, Pins, danger, effect, info, pinned, warn};
 use crate::json::{Bytes, Hex, Int, Json, Num, Value};
 use crate::keys::Account;
+use crate::light::{ANCHOR_BYTES, leads_to};
 use crate::market::{Basket, holding, leg};
 use crate::solana::{account, sol};
 
@@ -217,6 +221,17 @@ record! {
 }
 
 record! {
+    /// Whose a slab after the pinned one is: the pinned one, the hand-overs to the committee of its epoch, that committee's members, and the signature of each on its root.
+    #[derive(Clone, Debug)]
+    pub struct By {
+        pub first: Slab,
+        pub handoffs: Bytes,
+        pub members: Vec<H32>,
+        pub signatures: Vec<Hex<64>>,
+    }
+}
+
+record! {
     /// An order for some lots of one outcome, which holds with the others of its intent or not at all.
     #[derive(Clone, Debug)]
     pub struct Lots {
@@ -248,6 +263,8 @@ record! {
     pub struct Envelope {
         pub holds: Holds,
         pub slab: Slab,
+        /// Nothing for the slab whose digest is pinned.
+        pub by: Option<By>,
         pub ticket: u32,
         /// Each seat's key for the ticket, and its path to the seat's root.
         pub columns: Vec<Column>,
@@ -341,11 +358,41 @@ impl Holds {
     }
 }
 
+/// What a member signs of its keys of a slab after the first, for the roster of the slab's epoch (`solana-squared-node`, `tickets::SlabKeys`). What closed the epoch before is not known when the keys are made.
+pub fn slab_word(roster: &Handoff, slab: u32, member: u32, tickets: u32, root: &[u8; 32]) -> Digest {
+    let named = Handoff { prev_entry: [0; 32], prev_closing_batch: [0; 32], ..*roster };
+    digest50(b"solana-squared.ticket-slab/v1", &[&named.digest(&HostKeccak256), [slab, member, tickets].map(u32::to_le_bytes).as_flattened(), root])
+}
+
+impl Slab {
+    fn of(&self) -> TicketSlab {
+        TicketSlab { seed: self.seed.0, epoch: self.epoch.0, slab_id: self.slab, tickets: self.tickets, threshold: self.threshold, roots: self.roots.iter().map(|r| r.0).collect() }
+    }
+}
+
+impl By {
+    /// Whether `slab` is one that the network gives after the first, and every member of its epoch's committee signed its root.
+    fn shows(&self, slab: &TicketSlab, anchor: &[u8; ANCHOR_BYTES]) -> bool {
+        let Ok(roster) = leads_to(anchor, &self.handoffs.0) else { return false };
+        let (first, members) = (self.first.of(), self.members.iter().map(|m| m.0).collect::<Vec<_>>());
+        let (n, opens) = (roster.committee_size as usize, roster.committee_size - roster.fault_bound);
+        slab.slab_id != first.slab_id
+            && (slab.seed, slab.tickets, slab.epoch, slab.threshold) == (first.seed, first.tickets, roster.epoch, opens)
+            && [slab.roots.len(), members.len(), self.signatures.len()] == [n; 3]
+            && members_root(&HostKeccak256, members.as_flattened()) == roster.members_root
+            && (0..).zip(&members).zip(&slab.roots).zip(&self.signatures).all(|(((i, m), root), s)| signed_by(m, &slab_word(&roster, slab.slab_id, i, slab.tickets, root), &s.0))
+    }
+}
+
 impl Envelope {
     fn slab(&self, pins: &Pins) -> Result<TicketSlab, String> {
-        let s = &self.slab;
-        let slab = TicketSlab { seed: s.seed.0, epoch: s.epoch.0, slab_id: s.slab, tickets: s.tickets, threshold: s.threshold, roots: s.roots.iter().map(|r| r.0).collect() };
-        if slab.digest() != pinned(pins.tickets, "committee to seal envelopes to")?.0 {
+        let (s, slab) = (&self.slab, self.slab.of());
+        let first = self.by.as_ref().map_or_else(|| slab.digest(), |b| b.first.of().digest());
+        let shown = match &self.by {
+            None => true,
+            Some(b) => b.shows(&slab, &pinned(pins.anchor, "committee's entry")?.0),
+        };
+        if first != pinned(pins.tickets, "committee to seal envelopes to")?.0 || !shown {
             return Err("the node names others than those whom this network's envelopes are sealed to: they could read it now".into());
         }
         if self.ticket >= s.tickets {

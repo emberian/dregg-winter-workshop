@@ -57,7 +57,7 @@ use panzk_zkvm::solana_squared::routed_nullifiers::Bucket;
 use panzk_zkvm::solana_squared::self_upgrade;
 use panzk_zkvm::solana_squared::shielded_amm::{self as amm, Buy, Consolidation, FlowBatch, FlowPaid, FlowSpend, Hash, Opening, Shielded, ShieldedKey, Spend};
 use panzk_zkvm::solana_squared::shielded_note::{consolidate_binding, exit_binding, flow_ciphertext_digest, flow_order_binding, renew_binding};
-use panzk_zkvm::solana_squared::slot_encrypt::{SealedPayload, SingleUseTicketEnvelope};
+use panzk_zkvm::solana_squared::slot_encrypt::{SealedPayload, SingleUseTicketEnvelope, TicketSlab};
 use panzk_zkvm::solana_squared::step::child::Code;
 use panzk_zkvm::solana_squared::step::claims::{Claim, key_of, solana_run, stripped, vk_of};
 use panzk_zkvm::solana_squared::step::l1_claims;
@@ -80,6 +80,7 @@ use crate::names::{self, Names, is_names};
 use panzk_zkvm::solana_squared::collection::Book as Studio;
 use crate::markets::{self, MarketAct, Markets, MarketsEnv};
 use crate::seats::{Gift, Holder, MOST_ENDPOINT};
+use crate::tickets::{self, Later, SlabKeys};
 use crate::slots::slot_fees;
 use crate::below;
 use crate::child::{self, Brought, Kept};
@@ -178,6 +179,8 @@ pub struct Env {
     pub roster: Handoff,
     pub members: Vec<[u8; 32]>,
     pub ticket_bits: u8,
+    /// How many tickets that are used once a slab has ([`crate::tickets`]): zero where the network has none.
+    pub slab_tickets: u32,
     pub shares: Shares,
     /// Whether the members vote for stake.
     stakers: bool,
@@ -257,6 +260,7 @@ impl Env {
             roster: m.handoff()?,
             members: m.member_pubkeys()?,
             ticket_bits: m.ticket_bits,
+            slab_tickets: m.ticket_slab.as_ref().map_or(0, |s| s.tickets),
             shares: m.shares(),
             stakers: m.producers.is_some(),
             world,
@@ -706,7 +710,16 @@ pub struct Seats {
     keys: BTreeMap<(u64, u32), (Vec<u8>, bool)>,
     /// Who has the seats from an epoch on, for each epoch in which some went to others (Lean `CommitteeSeats.Rosters`). Before the first of them they are the manifest's members'.
     held: BTreeMap<u64, Vec<Holder>>,
+    /// The slabs of tickets after the manifest's, as the members register them (Lean `EpochKeyReplenishment.Book`): by slab, its epoch and each member's word of its keys ([`SlabKeys`]) by its place.
+    slabs: BTreeMap<u32, (u64, BTreeMap<u32, Vec<u8>>)>,
+    /// How many slabs there have been, the manifest's among them: the number of the next. Zero while no batch has brought one.
+    made: u32,
+    /// The slabs that makers of batches said they give tickets of, each with how far they had come when they last said so.
+    given: BTreeMap<u32, u32>,
 }
+
+/// The members register the first slab of the next epoch so many batches before it begins, where a quarter of the epoch is less.
+const LEAD: u64 = 8;
 
 impl Seats {
     pub fn has(&self, epoch: u64, member: u32) -> bool {
@@ -770,6 +783,100 @@ impl Seats {
         self.keys.retain(|k, _| k.0 >= kept);
         let from = self.held.range(..=kept).next_back().map(|h| *h.0);
         self.held.retain(|e, _| from.is_none_or(|f| *e >= f));
+    }
+
+    // --- The slabs of tickets that are used once ---
+
+    pub fn has_slab(&self, slab: u32, member: u32) -> bool {
+        self.slabs.get(&slab).is_some_and(|s| s.1.contains_key(&member))
+    }
+
+    /// Whether `member` has registered a slab of `epoch`.
+    pub fn has_slab_of(&self, epoch: u64, member: u32) -> bool {
+        self.slabs.values().any(|s| s.0 == epoch && s.1.contains_key(&member))
+    }
+
+    pub fn is_whole(&self, env: &Env, slab: u32) -> bool {
+        slab == tickets::SLAB || self.slabs.get(&slab).is_some_and(|s| s.1.len() == env.members.len())
+    }
+
+    /// The slabs after the manifest's that every member of their epoch has registered. `first`: the manifest's.
+    pub fn later(&self, env: &Env, first: &TicketSlab) -> Vec<Later> {
+        let whole = |(id, (epoch, words)): (&u32, &(u64, BTreeMap<u32, Vec<u8>>))| {
+            let roots: Vec<[u8; 32]> = words.values().filter_map(|b| SlabKeys::from_bytes(b)).map(|k| k.root).collect();
+            let slab = tickets::slab_after(first, &self.roster(env, *epoch), *id, roots);
+            Later { slab, members: self.members(env, *epoch), words: words.values().cloned().collect() }
+        };
+        self.slabs.iter().filter(|s| self.is_whole(env, *s.0)).map(whole).collect()
+    }
+
+    /// The slabs that the members are to register for the batch `seq`, each with its epoch: another of this epoch when three quarters of every one that it has are given (Lean `Keeps.more`), and the first
+    /// of the next epoch in the last quarter of this one (`Keeps.ahead`). One that is begun keeps its number, and one waits for no other: a member that is away for the rest of an epoch keeps nobody
+    /// from the next.
+    pub fn wanted(&self, env: &Env, seq: u64) -> Vec<(u64, u32)> {
+        let (each, now) = (env.slab_tickets, env.shares.epoch_of(seq));
+        if each == 0 {
+            return vec![];
+        }
+        let begun = |epoch: u64| self.slabs.iter().find(|(id, s)| s.0 == epoch && !self.is_whole(env, **id)).map(|(id, _)| (epoch, *id));
+        let of = |epoch: u64| (env.roster.epoch == epoch).then_some(tickets::SLAB).into_iter().chain(self.slabs.iter().filter(move |s| s.1.0 == epoch).map(|s| *s.0));
+        let mut next = self.made.max(1);
+        let mut new = |epoch: u64| {
+            next += 1;
+            (epoch, next - 1)
+        };
+        let more = of(now).all(|id| tickets::is_due(self.given.get(&id).copied().unwrap_or(0), each));
+        let mut all: Vec<_> = begun(now).or_else(|| more.then(|| new(now))).into_iter().collect();
+        let (begins, ends) = (env.shares.start(now), env.shares.start(now + 1));
+        if seq >= ends.saturating_sub(((ends - begins) / 4).max(LEAD)) {
+            all.extend(begun(now + 1).or_else(|| of(now + 1).next().is_none().then(|| new(now + 1))));
+        }
+        all
+    }
+
+    /// Whether the batch `seq` takes the word `k` (Lean `takes`): it is of a slab that is to be made, by the holder of its seat in that slab's epoch, and the state has none of that seat.
+    pub fn takes_slab(&self, env: &Env, seq: u64, k: &SlabKeys) -> bool {
+        if k.tickets != env.slab_tickets || self.has_slab(k.slab, k.member) || !self.wanted(env, seq).contains(&(k.epoch, k.slab)) {
+            return false;
+        }
+        let roster = self.roster(env, k.epoch);
+        tickets::takes(&roster) && self.members(env, k.epoch).get(k.member as usize).is_some_and(|holder| k.is_of(&roster, holder))
+    }
+
+    /// Take what batch `seq` brings of the slabs: the members' words, and what its maker says it has given. A word that does not hold is passed over.
+    pub(crate) fn take_slabs(&mut self, env: &Env, seq: u64, words: &[String], given: Option<(u32, u32)>) {
+        for w in words.iter().take(2 * env.members.len()) {
+            let Some((b, k)) = hex::decode(w).ok().and_then(|b| SlabKeys::from_bytes(&b).map(|k| (b, k))) else { continue };
+            if self.takes_slab(env, seq, &k) {
+                self.slabs.entry(k.slab).or_insert_with(|| (k.epoch, BTreeMap::new())).1.insert(k.member, b);
+                self.made = self.made.max(k.slab + 1);
+            }
+        }
+        // Its word of a slab that is there, and no less than was said before.
+        if let Some((slab, n)) = given.filter(|g| env.slab_tickets != 0 && self.is_whole(env, g.0)) {
+            let had = self.given.entry(slab).or_default();
+            *had = (*had).max(n.min(env.slab_tickets));
+        }
+        // Those of the epoch before stay, as the members' keys do.
+        let kept = env.shares.epoch_of(seq + 1).saturating_sub(1);
+        self.slabs.retain(|_, s| s.0 >= kept);
+        self.given.retain(|id, _| if *id == tickets::SLAB { env.roster.epoch >= kept } else { self.slabs.contains_key(id) });
+    }
+
+    /// How far the makers of batches said they had come in `slab`.
+    pub fn given_of(&self, slab: u32) -> u32 {
+        self.given.get(&slab).copied().unwrap_or(0)
+    }
+
+    /// The slabs for a status: each with its epoch, how many members have registered, and how many of its tickets are given.
+    pub fn slabs_json(&self, env: &Env, seq: u64) -> Value {
+        let one = |(id, (epoch, words)): (&u32, &(u64, BTreeMap<u32, Vec<u8>>))| json!({ "slab": id, "epoch": epoch.to_string(), "registered": words.len(), "given": self.given_of(*id) });
+        json!({
+            "tickets": env.slab_tickets,
+            "first_given": self.given_of(tickets::SLAB),
+            "slabs": self.slabs.iter().map(one).collect::<Vec<_>>(),
+            "wanted": self.wanted(env, seq).iter().map(|(epoch, slab)| json!({ "epoch": epoch.to_string(), "slab": slab })).collect::<Vec<_>>(),
+        })
     }
 }
 
@@ -1033,6 +1140,19 @@ impl DeskState {
                 w.bytes(h.endpoint.as_bytes());
             }
         }
+        w.u32(self.seats.made);
+        w.u32(self.seats.slabs.len() as u32);
+        for (slab, (epoch, words)) in &self.seats.slabs {
+            w.u32(*slab);
+            w.u64(*epoch);
+            w.u32(words.len() as u32);
+            words.values().for_each(|b| w.bytes(b));
+        }
+        w.u32(self.seats.given.len() as u32);
+        for (slab, n) in &self.seats.given {
+            w.u32(*slab);
+            w.u32(*n);
+        }
         w.bytes(&self.names.to_bytes());
         w.bytes(&self.studio.to_bytes());
         w.opt(self.doors.as_ref(), |w, d| w.bytes(&d.to_bytes()));
@@ -1083,7 +1203,15 @@ impl DeskState {
             let keys = (0..r.u32()?).map(|_| seat(&mut r)).collect::<Option<_>>()?;
             let holder = |r: &mut BinReader<'_>| Some(Holder { key: r.fixed()?, endpoint: String::from_utf8(r.vec(MOST_ENDPOINT)?).ok()? });
             let held = (0..r.u32()?).map(|_| Some((r.u64()?, env.members.iter().map(|_| holder(&mut r)).collect::<Option<_>>()?))).collect::<Option<_>>()?;
-            let seats = Seats { keys, held };
+            let made_slabs = r.u32()?;
+            let slab = |r: &mut BinReader<'_>| {
+                let (id, epoch) = (r.u32()?, r.u64()?);
+                let word = |r: &mut BinReader<'_>| r.vec(256).and_then(|b| Some((SlabKeys::from_bytes(&b)?.member, b)));
+                Some((id, (epoch, (0..r.u32()?).map(|_| word(r)).collect::<Option<_>>()?)))
+            };
+            let slabs = (0..r.u32()?).map(|_| slab(&mut r)).collect::<Option<_>>()?;
+            let given = (0..r.u32()?).map(|_| Some((r.u32()?, r.u32()?))).collect::<Option<_>>()?;
+            let seats = Seats { keys, held, slabs, made: made_slabs, given };
             let names = Arc::new(Names::from_bytes(&env.inst, r.slice(MOST)?)?);
             let studio = Arc::new(Studio::from_bytes(r.slice(MOST)?)?);
             let leaves = notes.as_ref().map_or(&[][..], |n| &n.2);
@@ -1191,6 +1319,12 @@ pub struct PublicPart {
     /// Seats that go to somebody else: [`Gift`] in hex.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub seats: Vec<String>,
+    /// Members' words of their keys of the slabs of tickets that are to be next ([`SlabKeys`] in hex).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub slabs: Vec<String>,
+    /// The slab that the maker of this batch gives tickets of, and how far it has come in it: by this the members make the next one in time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tickets_given: Option<(u32, u32)>,
     /// The tables of stakes that its actions write in the instance's book, each with its epoch (`Weights` in hex). Who votes for the batch compares them with L1 first: once
     /// it is locked everybody takes them from here, or two nodes that see L1 at two moments would make two batches of it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1198,9 +1332,9 @@ pub struct PublicPart {
     /// The items that are orders of the flow curve and are summed, ascending: two or more, or none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub flow_items: Vec<u32>,
-    /// The tickets whose envelopes, among the items and L1's entries, are opened.
+    /// The tickets whose envelopes, among the items and L1's entries, are opened, each as one number ([`tickets::number`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub open_tickets: Vec<u32>,
+    pub open_tickets: Vec<u64>,
     /// The members' shares of the sum of those orders (`FlowBatchShare::to_bytes` in hex), given once a quorum had sealed all that is above ([`Self::inputs`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub flow_shares_hex: Vec<String>,
@@ -3275,6 +3409,7 @@ fn after(env: &Env, pre: &DeskState, public: &PublicPart, mut state: DeskState, 
     (state.seq, state.inbox_chain, state.tip, state.trail) = (pre.seq + 1, h.inbox_chain, h.tip, h.leaves(&HostKeccak256));
     state.seats.give(env, pre.seq, &public.seats);
     state.seats.take(env, pre.seq, &public.keys);
+    state.seats.take_slabs(env, pre.seq, &public.slabs, public.tickets_given);
     state.made = script.follows(&pre.made, h);
     state
 }
@@ -3329,9 +3464,9 @@ fn run(env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[Unsealed], 
             b => d.run_opened_ggm_bytes(env, &b, None),
         };
         // Whoever sent it is told, where it came with the batch's items.
-        let at = public.items.iter().position(|i| envelope_of(&i.action).is_some_and(|e| e.ticket_j == *j)).filter(|i| placed[*i]);
+        let at = public.items.iter().position(|i| envelope_of(&i.action).is_some_and(|e| tickets::number(tickets::ticket_of(&e)) == *j)).filter(|i| placed[*i]);
         if let Some(told) = at.and_then(|i| d.results.get_mut(placed[..i].iter().filter(|p| **p).count())) {
-            *told = r.map(|()| json!({ "opened": true, "ticket_j": j }));
+            *told = r.map(|()| json!({ "opened": true, "ticket_j": tickets::place(*j).1 }));
         }
     }
     let prices = public.prices();

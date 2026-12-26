@@ -109,6 +109,20 @@ impl<'a> Reader<'a> {
         let signatures = (0..k).map(|_| Some((self.u8()? as u32, *self.take::<64>()?))).collect::<Option<_>>()?;
         Some(Certificate { members, signatures })
     }
+
+    fn walk(&mut self) -> Option<Vec<Step>> {
+        (0..self.u8()?)
+            .map(|_| {
+                let next = entry(self.take::<{ 40 + HANDOFF_BODY }>()?).ok()?;
+                Some(Step { next, closing: *self.take()?, cert: self.cert()? })
+            })
+            .collect()
+    }
+}
+
+/// The committee's entry that `handoffs` lead to from the pinned one: `count ‖ (next entry ‖ closing batch ‖ certificate)*`, as in [`Package::to_bytes`].
+pub fn leads_to(anchor: &[u8; ANCHOR_BYTES], handoffs: &[u8]) -> Result<Handoff, String> {
+    Reader(handoffs).walk().and_then(|walk| follow(&entry(anchor).ok()?, &walk)).ok_or("The hand-offs do not lead from the pinned committee.".into())
 }
 
 fn write_cert(out: &mut Vec<u8>, c: &Certificate) {
@@ -144,12 +158,7 @@ impl Package {
 
     pub fn from_bytes(b: &[u8]) -> Option<Self> {
         let mut r = Reader(b);
-        let walk = (0..r.u8()?)
-            .map(|_| {
-                let next = entry(r.take::<{ 40 + HANDOFF_BODY }>()?).ok()?;
-                Some(Step { next, closing: *r.take()?, cert: r.cert()? })
-            })
-            .collect::<Option<_>>()?;
+        let walk = r.walk()?;
         let (header, cert) = (Header::from_bytes(r.take::<HEADER_BYTES>()?), r.cert()?);
         let (word_vars, published) = (r.u8()?, *r.take()?);
         let plan = plan_of(word_vars)?;

@@ -2469,6 +2469,10 @@ pub enum WireMsg {
     MemberKeys {
         registration_hex: String,
     },
+    /// A member's word of its keys of a slab of tickets: [`crate::tickets::SlabKeys`].
+    SlabKeys {
+        registration_hex: String,
+    },
     /// Who has a seat gives it to somebody: [`crate::seats::Gift`].
     SeatGiven {
         gift_hex: String,
@@ -2751,13 +2755,18 @@ pub enum WireMsg {
         seq: u64,
         member: u32,
         orders_hex: Vec<String>,
-        tickets: Vec<u32>,
+        /// Each as one number ([`crate::tickets::number`]).
+        tickets: Vec<u64>,
     },
-    /// A member's key of a ticket that is used once ([`crate::tickets`]), with its path to the root in the manifest. Whoever has it may show it: the root says whose it is.
+    /// A member's key of a ticket that is used once ([`crate::tickets`]), with its path to the root of its slab. Whoever has it may show it: the root says whose it is.
     FetchTicketColumn {
+        #[serde(default)]
+        slab: u32,
         ticket: u32,
     },
     TicketColumn {
+        #[serde(default)]
+        slab: u32,
         ticket: u32,
         column_hex: String,
     },

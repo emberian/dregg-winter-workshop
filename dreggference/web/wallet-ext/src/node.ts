@@ -141,7 +141,9 @@ export type AgentPromise = { id: string; mode: "arg" | "callee"; key: string; na
 export type AgentAct = { is: "pay" | "send" | "write" | "ask" | "wake" | "become" | "promise" | "pay assets"; to: string | null; lamports: string; promise?: AgentPromise; deltas?: AgentAmount[] };
 export type Receipt = { seq: number; promised: boolean };
 /** A ticket that nobody else gets, and the seats' keys for it: what one envelope is sealed with (`wallet-wasm/src/sealed.rs` `Envelope`). */
-export type Ticket = { slab: { seed: string; epoch: string; slab: number; tickets: number; threshold: number; roots: string[] }; ticket: number; columns: { member: number; key: string; path: string }[] };
+export type Ticket = { slab: { seed: string; epoch: string; slab: number; tickets: number; threshold: number; roots: string[] }; ticket: number; columns: { member: number; key: string; path: string }[];
+  /** What shows whose a slab after the network's first is (`sealed::By`). */
+  by?: Record<string, unknown> };
 export type NodeBatch = Published & { seq: string; settled: boolean; exits: { recipient_hex: string; lamports: string; kind: number; what_hex: string }[] };
 export type NodeAccount = { seq?: string; lamports?: string; nonce?: string | null; account_hex?: string; opening_hex?: string; package_hex: string; owner_hex: string | null; data_hex: string | null; number: string | null; escape: Record<string, string | null> };
 

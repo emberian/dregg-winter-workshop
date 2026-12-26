@@ -288,9 +288,8 @@ impl Storm {
             }
             Doing::Ticket => {
                 let Some(number) = self.number(user) else { return };
-                // The wallet here has the first slab from the manifest, and follows no later one.
-                if got["slab"]["slab"].as_u64() != Some(u64::from(self.s.c.manifest.ticket_slab.as_ref().unwrap().slab().unwrap().slab_id)) {
-                    return self.count("tickets of a later slab");
+                if got["slab"]["slab"] != 0 {
+                    self.count("tickets of a later slab");
                 }
                 let pay = self.s.pay(&super::user(user), recipient(0x20 + user as u8), UNIT << number, 0);
                 let (_, action) = self.s.enclose(&got, &serde_json::to_vec(&pay).unwrap());

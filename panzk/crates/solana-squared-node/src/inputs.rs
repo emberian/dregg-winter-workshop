@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::anchor::{SealWire, Sealers, batch_seal};
 use crate::book::{Env, PublicPart, intent_of};
-use crate::tickets::{Opening, Tickets};
+use crate::tickets::{Opening, Tickets, number, ticket_of};
 use crate::wire::MempoolAction;
 
 /// Orders of the flow curve that are opened together, at the least.
@@ -75,10 +75,10 @@ impl Inputs {
             return Err("not a batch's inputs, or something of them is opened already".into());
         }
         let (sum, orders) = sum_of(env, &p)?.map_or((None, vec![]), |(s, o)| (Some(Box::new(s)), o));
-        let mut under: BTreeMap<u32, SingleUseTicketEnvelope> = BTreeMap::new();
+        let (epoch, mut under) = (env.shares.epoch_of(seq), BTreeMap::<u64, SingleUseTicketEnvelope>::new());
         if let Some(t) = tickets {
             // Of two under one ticket the first counts. The other is never opened, though the keys that open the first open it as well: who sends it has a ticket that is another's.
-            p.envelopes()?.into_iter().filter(|e| t.names(e)).for_each(|e| drop(under.entry(e.ticket_j).or_insert(e)));
+            p.envelopes()?.into_iter().filter(|e| t.names(e, epoch)).for_each(|e| drop(under.entry(number(ticket_of(&e))).or_insert(e)));
         }
         let envelopes = p.open_tickets.iter().map(|j| under.remove(j).ok_or_else(|| format!("no envelope under ticket {j}, or one that is opened twice"))).collect::<Result<_, _>>()?;
         Ok(Inputs { seal: batch_seal(&env.instance, seq, bytes)?, sum, orders, envelopes })

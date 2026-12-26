@@ -161,7 +161,7 @@ fn whoever_wins_the_slot_has_the_stake_seal_what_it_opens() {
         s.until("one state", 60_000, Sim::agree);
         assert_eq!(s.account(&alice).nonce, nonce + 1);
         let by = s.openings(from);
-        assert!(by.iter().any(|b| b.1.open_tickets.contains(&ticket)));
+        assert!(by.iter().any(|b| b.1.open_tickets.contains(&u64::from(ticket))));
         makers.extend(by.iter().map(|b| s.maker(b.0)));
         // Every producer knows that it is used, whoever made the block.
         let id = s.act(p((i + 3) % 5), sealed);

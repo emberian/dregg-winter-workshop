@@ -88,7 +88,7 @@ use crate::prover_market::Event;
 use crate::seats::{Gift, Holder, Sitting};
 use crate::terms::{KeyJob, MadeKeys, Terms, read_steps};
 use crate::slots::{self, SlotKeys};
-use crate::tickets::Tickets;
+use crate::tickets::{SlabKeys, Tickets};
 use crate::wal::{ReplayState, Wal, WalRecord};
 use crate::wire::{
     self, BatchNotes, BinReader, BinWriter, DoorsQuery, PeerId, ProverJob, ProverOutput, RpcRequest, RpcResponse, WireMsg, WsEvent, decode_availability, encode_availability,
@@ -388,7 +388,7 @@ fn packed(out: &mut Vec<u8>, c: &Certificate) {
 }
 
 /// The hand-offs as the wallet's light client reads them, at the beginning of its package.
-fn packed_walk(walk: &[Step]) -> Result<Vec<u8>, String> {
+pub(crate) fn packed_walk(walk: &[Step]) -> Result<Vec<u8>, String> {
     let mut out = vec![u8::try_from(walk.len()).map_err(|_| "more hand-overs since the manifest than a wallet reads: it needs a newer entry to pin")?];
     for s in walk {
         out.extend(s.next.to_bytes());
@@ -536,6 +536,8 @@ struct Common {
     /// The committee's seats by the last state that this node goes by, and that state's number; the gifts of seats that no batch has brought yet; and what was last said of who sits.
     seats: (u64, Seats),
     gifts: BTreeMap<(u64, u32), Gift>,
+    /// Members' words of their keys of the next slabs of tickets, by slab and place, as far as a batch may bring them.
+    told_slabs: BTreeMap<(u32, u32), SlabKeys>,
     sitting: Sitting,
     /// The committee's keys of slot encryption, in a network that has them.
     slots: Option<Arc<SlotKeys>>,
@@ -744,7 +746,40 @@ impl Common {
     fn knows_seats(&mut self, state: &DeskState) {
         if state.seq > self.seats.0 {
             self.seats = (state.seq, state.seats.clone());
+            self.knows_slabs();
         }
+    }
+
+    /// The same by the last state that this node has.
+    fn knows_newest(&mut self) {
+        if self.newest().seq > self.seats.0 {
+            self.seats = (self.newest().seq, self.newest().seats.clone());
+            self.knows_slabs();
+        }
+    }
+
+    /// Go by the slabs of tickets that the state has of every member, beside the manifest's.
+    fn knows_slabs(&mut self) {
+        let Some(t) = &self.tickets else { return };
+        // The state takes no slab of other tickets than the network's, so nobody's word makes this fail.
+        if let Ok(Some(t)) = t.with(self.seats.1.later(&self.env, &t.slab)) {
+            self.tickets = Some(Arc::new(t));
+        }
+        self.told_slabs.retain(|_, k| self.seats.1.takes_slab(&self.env, self.seats.0, k));
+    }
+
+    /// Hear a member's word of its keys of a slab. One that the next batch would not take is dropped: its member says it again.
+    fn hear_slab(&mut self, word: &str) -> Result<(), String> {
+        let k = SlabKeys::from_bytes(&unhex("a slab's keys", word)?).ok_or("not a slab's keys")?;
+        if self.told_slabs.get(&(k.slab, k.member)) != Some(&k) && self.seats.1.takes_slab(&self.env, self.seats.0, &k) {
+            self.told_slabs.insert((k.slab, k.member), k);
+        }
+        Ok(())
+    }
+
+    /// The words that the batch after `state` can bring.
+    fn slabs_for<'a>(&'a self, state: &'a DeskState) -> impl Iterator<Item = &'a SlabKeys> + 'a {
+        self.told_slabs.values().filter(|k| state.seats.takes_slab(&self.env, state.seq, k))
     }
 
     /// The roster of `epoch` as its members register under it, and its keys: `None` while this node does not know the batches that could still change it.
@@ -840,6 +875,11 @@ impl Common {
 
     fn walk(&self, epoch: u64) -> &[Step] {
         self.terms.as_ref().map_or(&[], |t| t.walk(epoch))
+    }
+
+    /// Whether this node can show that the vault went to the committee of `epoch`.
+    fn leads_to(&self, epoch: u64) -> bool {
+        self.terms.as_ref().is_none_or(|t| t.entry(epoch).is_some())
     }
 
     // --- What the stake certifies ---
@@ -1725,6 +1765,7 @@ impl NodeCore {
             shut: BTreeSet::new(),
             seats: (0, Seats::default()),
             gifts: BTreeMap::new(),
+            told_slabs: BTreeMap::new(),
             sitting: Sitting { at: vec![], keys: { let mut k: Vec<_> = (0..).zip(roster.iter().copied()).collect(); k.sort_unstable(); k } },
             dir: cfg.wal_dir.clone(),
             manifest: manifest.clone(),
@@ -1919,6 +1960,7 @@ impl NodeCore {
                 _ => Ok(vec![]),
             },
             NodeIn::Net { msg: WireMsg::MemberKeys { registration_hex }, .. } => c.hear_keys(&registration_hex).map(|()| vec![]),
+            NodeIn::Net { msg: WireMsg::SlabKeys { registration_hex }, .. } => c.hear_slab(&registration_hex).map(|()| vec![]),
             NodeIn::Net { msg: WireMsg::SeatGiven { gift_hex }, .. } => c.hear_gift(&gift_hex).map(|()| vec![]),
             NodeIn::Net { msg: WireMsg::HandoffSignature { epoch, member, signature_hex }, .. } => {
                 let signature = decode_hex_exact("signature_hex", &signature_hex)?;
@@ -2133,6 +2175,9 @@ impl NodeCore {
         v["profile"] = json!(c.manifest.profile);
         if c.terms.is_some() {
             v["seats"] = crate::seats::to_json(c.terms_of_seats());
+        }
+        if c.tickets.is_some() {
+            v["ticket_slabs"] = c.seats.1.slabs_json(&c.env, c.seats.0);
         }
         if let L1ExecutionKind::L1ZkProof { room, .. } = &c.manifest.execution {
             let name = crate::l1::room_name(room);

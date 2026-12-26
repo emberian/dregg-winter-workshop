@@ -23,7 +23,7 @@ use panzk_zkvm::solana_squared::operator::{Certificate, Step, certified, follow}
 use panzk_zkvm::solana_squared::routed_nullifiers::ObliviousSync;
 use panzk_zkvm::solana_squared::shielded_amm::{self as amm, NoteRecord, Owned, Spending};
 use panzk_zkvm::solana_squared::shielded_note::flow_order_binding;
-use panzk_zkvm::solana_squared::slot_encrypt::{Setup, SingleUseTicketColumn, TicketSlab, seal_single_use_ticket, verify_all_ticket_columns};
+use panzk_zkvm::solana_squared::slot_encrypt::{Setup, SingleUseTicketColumn, seal_single_use_ticket, verify_all_ticket_columns};
 use panzk_zkvm::solana_squared::step::claims::{Claim, key_of};
 use panzk_zkvm::solana_squared::step::settle::{LightProof, Opening, light_verify};
 use panzk_zkvm::solana_squared::step::{Moves, Root, narrow, tx_of, wide};
@@ -37,6 +37,7 @@ use crate::config::{NetworkManifest, decode_hex_exact, load_secret_32, write_sec
 use crate::holder::Holder;
 use crate::l1::{L1Action, L1Adapter as _, SolanaRpcL1Client};
 use crate::note_history::{History, Told};
+use crate::tickets::told_slab;
 use crate::wire::{BinReader, MempoolAction, decode_availability, read_op_cert};
 
 /// Lamports paid in, paid on, and taken out.
@@ -533,7 +534,7 @@ impl Journey {
         Ok((seq, note.commitment()))
     }
 
-    /// Acquire a single-use GGM ticket via `GET /ggm/ticket`, verify every member's Merkle column against the pinned slab,
+    /// Acquire a single-use GGM ticket via `GET /ggm/ticket`, verify every member's Merkle column against the slab of its epoch,
     /// seal a genuine `TransferOrExit` inside `SealedGgEnvelope`, verify it opens & executes, and verify ticket reuse is refused.
     fn exercise_ggm_envelope(&self, alice: &User, bob: &User, network: &Value) -> Result<u32, String> {
         let pinned_slab = self.m.ticket_slab.as_ref().ok_or("manifest has no ticket_slab")?.slab()?;
@@ -553,25 +554,9 @@ impl Journey {
                 return Ok(asked.take());
             }
             let v = self.ask("/ggm/ticket", None)?;
-            let s = &v["slab"];
             let at = |x: &Value| num(x).map(|n| n as u32);
-            let roots: Vec<[u8; 32]> = s["roots"]
-                .as_array()
-                .ok_or("ggm/ticket slab.roots missing")?
-                .iter()
-                .map(|r| unhex(r)?.try_into().map_err(|_| "slab root is not 32 bytes".to_string()))
-                .collect::<Result<_, _>>()?;
-            let slab = TicketSlab {
-                seed: unhex(&s["seed"])?.try_into().map_err(|_| "slab seed is not 32 bytes".to_string())?,
-                epoch: num(&s["epoch"])?,
-                slab_id: at(&s["slab"])?,
-                tickets: at(&s["tickets"])?,
-                threshold: at(&s["threshold"])?,
-                roots,
-            };
-            if slab.digest() != pinned_slab.digest() {
-                return Err("ggm/ticket returned a slab that does not match the pinned manifest".into());
-            }
+            // The manifest pins its slab. A later one is that of the committee which the hand-overs lead to, by its members' signatures.
+            let slab = told_slab(&pinned_slab, &self.m.handoff()?, &v)?;
             let ticket = at(&v["ticket"])?;
             let setup = Setup::new_single_use(slab.seed, slab.roots.len()).map_err(|e| format!("ggm setup: {e:?}"))?;
             let cols_raw = v["columns"].as_array().ok_or("ggm/ticket missing columns")?;
@@ -616,7 +601,7 @@ impl Journey {
         // Verify single-use GGM puncture: re-submitting the exact same ticket envelope must be refused.
         match self.ask("/submit", Some(&envelope_body)) {
             Ok(v) => return Err(format!("used GGM ticket {ticket} was accepted a second time: {v}")),
-            Err(e) if e.contains("was used") => {}
+            Err(e) if e.contains("was used") || e.contains("which is over") => {}
             Err(e) => return Err(format!("unexpected error on reused GGM ticket {ticket}: {e}")),
         }
         Ok(ticket)

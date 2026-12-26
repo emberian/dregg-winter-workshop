@@ -56,7 +56,7 @@ use crate::slots::{self, slot_fees};
 use crate::anchor::{AnchorVote, MICRO_BATCH_VIEW_TIMEOUT_MS, SealWire, batch_seal};
 use crate::inputs::{Inputs, Shows, won_for};
 use crate::l1_proof::{self, Claimed, Takes, Words};
-use crate::tickets::{self, Stock};
+use crate::tickets::{self, Stock, Ticket, ticket_of};
 use crate::wal::RecordedPreconf;
 use crate::prove::is_stranger;
 use crate::prover_market;
@@ -86,7 +86,7 @@ pub const MAY_HAVE_RUN: &str = "it may have run";
 /// What the owner of an order is told whose sum was sealed and is in no batch, or that is in another.
 const SHUT: &str = "this order was in a sum that was opened, and no order is in two: if its note is not spent, offer it anew";
 
-fn lost_ticket(j: u32) -> String {
+fn lost_ticket((_, j): Ticket) -> String {
     format!("the members gave their keys of ticket {j}, and too few of them came in time to open it in a batch. Nothing in it ran, and no batch opens it: seal it to another ticket")
 }
 
@@ -591,18 +591,18 @@ pub(super) struct Sequencer {
     seal_ms: u64,
     unanswered: BTreeMap<u64, u64>,
     /// The envelopes that wait for a member's key without which nothing opens them, by their tickets: since when, and when it was last asked for.
-    lacks: BTreeMap<u32, (u64, u64)>,
+    lacks: BTreeMap<Ticket, (u64, u64)>,
     /// The orders of the flow curve that wait, with what pays them, as the log has them.
     taken: BTreeMap<[u8; 32], MempoolAction>,
     /// The orders whose sum was opened, by their escrow notes, and the tickets that were: none of them is opened again. The log has both.
     summed: BTreeSet<[u8; 32]>,
-    opened_tickets: BTreeSet<u32>,
+    opened_tickets: BTreeSet<Ticket>,
     /// The same as members say it that signed nothing because of it: who says so of which.
     spent: BTreeMap<Opens, BTreeSet<u32>>,
     /// The tickets that it gives, the members' keys of those asked for, and who asked when.
     stock: Stock,
-    columns: BTreeMap<u32, BTreeMap<usize, SingleUseTicketColumn>>,
-    ticket_asks: Vec<(u64, u32, u64)>,
+    columns: BTreeMap<Ticket, BTreeMap<usize, SingleUseTicketColumn>>,
+    ticket_asks: Vec<(u64, Ticket, u64)>,
     /// Requests that may have run where this node does not see it, and why it does not. One that it takes into a draft has not, by the state that the draft is of.
     unsure: BTreeMap<u64, String>,
 }
@@ -611,7 +611,7 @@ pub(super) struct Sequencer {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Opens {
     Order([u8; 32]),
-    Ticket(u32),
+    Ticket(Ticket),
 }
 
 /// The inputs of the batch that is made next. The members sign them ([`crate::anchor`]), and once a quorum has, they give what opens the orders' sum and the envelopes ([`crate::inputs`]).
@@ -830,7 +830,7 @@ impl Sequencer {
             lacks: BTreeMap::new(),
             taken,
             stock: Stock::after(c.tickets.as_deref(), place, &replay.ggm_used),
-            opened_tickets: replay.ggm_ticket_releases.values().flat_map(|r| r.1.iter().map(|t| t.1)).collect(),
+            opened_tickets: replay.ggm_ticket_releases.values().flat_map(|r| r.1.iter().copied()).collect(),
             summed: replay.flow_opened,
             spent: BTreeMap::new(),
             columns: BTreeMap::new(),
@@ -1262,7 +1262,11 @@ impl Sequencer {
         }
         if matches!(action, MempoolAction::SealedGgEnvelope { .. }) {
             let (t, e) = c.tickets.as_ref().zip(envelope_of(&action)).ok_or("not an envelope, or this network takes none under tickets that are used once")?;
-            if !t.names(&e) || self.opened_tickets.contains(&e.ticket_j) || self.waiting.iter().filter_map(|w| envelope_of(&w.action)).any(|x| x.ticket_j == e.ticket_j) {
+            let (epoch, at) = (c.env.shares.epoch_of(self.head.seq), ticket_of(&e));
+            if e.epoch < epoch && t.slab_of(e.slab_id).is_none_or(|s| s.epoch == e.epoch) {
+                return Err(format!("ticket {} is of epoch {}, which is over: no batch opens it any more. If none did before, seal it to another ticket", e.ticket_j, e.epoch));
+            }
+            if !t.names(&e, epoch) || self.opened_tickets.contains(&at) || self.waiting.iter().filter_map(|w| envelope_of(&w.action)).any(|x| ticket_of(&x) == at) {
                 return Err("an envelope under a ticket that is not of this network, or that was used".into());
             }
         }
@@ -1383,12 +1387,13 @@ impl Sequencer {
             let (late, asks): (Vec<_>, Vec<_>) = std::mem::take(&mut self.ticket_asks).into_iter().partition(|a| c.now_ms.saturating_sub(a.2) >= MOST_ASKED_MS);
             self.ticket_asks = asks;
             out.extend(late.into_iter().map(|a| reply(a.0, Err("a member did not send its key of this ticket: try again".into()))));
-            for a in &self.ticket_asks {
-                out.extend(self.ask_columns(c, a.1));
+            for at in self.ticket_asks.iter().map(|a| a.1).collect::<Vec<_>>() {
+                out.extend(self.ask_columns(c, at));
+                out.extend(self.answer_tickets(c, at));
             }
             // Those that it gives next, so that nobody waits for a member that is away.
-            for j in c.tickets.as_ref().map_or(vec![], |t| self.stock.ahead(t, AHEAD)) {
-                out.extend(self.ask_columns(c, j));
+            for at in self.ahead(c) {
+                out.extend(self.ask_columns(c, at));
             }
         }
         if c.l1.as_ref().is_some_and(|l| l.frozen) {
@@ -1439,7 +1444,8 @@ impl Sequencer {
         let mut public = self.public(c, by, d.items().len(), d.deposits())?;
         public.flow_items = d.flow_items(&c.env, &self.summed);
         if let Some(t) = &c.tickets {
-            let all: BTreeSet<u32> = public.envelopes()?.iter().filter(|e| t.names(e) && !self.opened_tickets.contains(&e.ticket_j)).map(|e| e.ticket_j).collect();
+            let epoch = c.env.shares.epoch_of(self.head.seq);
+            let all: BTreeSet<u64> = public.envelopes()?.iter().filter(|e| t.names(e, epoch)).map(ticket_of).filter(|at| !self.opened_tickets.contains(at)).map(tickets::number).collect();
             public.open_tickets = all.into_iter().collect();
         }
         Ok(public)
@@ -1458,7 +1464,7 @@ impl Sequencer {
     fn seal(&mut self, c: &Common, public: PublicPart, won: Option<Win>) -> Result<Effects, String> {
         let inputs = public.inputs();
         let of = Inputs::read(&c.env, c.tickets.as_deref(), self.head.seq, &inputs)?;
-        let mut out: Effects = of.envelopes.iter().flat_map(|e| self.ask_opening(c, e.ticket_j)).collect();
+        let mut out: Effects = of.envelopes.iter().flat_map(|e| self.ask_opening(c, ticket_of(e))).collect();
         let won = won.map(|win| {
             let making = c.chain.as_ref().ok_or("no chain")?.make(win.clone(), (won_for(&inputs), [0; 50], 0), &self.me())?;
             out.push(NodeEffect::ProveSlot(Box::new(making.clone())));
@@ -1495,8 +1501,8 @@ impl Sequencer {
         self.unsealed = Some(self.head.seq);
         for (req_id, action) in self.unmade(&mut out) {
             // Its keys are given, so nothing opens it again.
-            if s.seal.is_some() && let Some(e) = envelope_of(&action) && s.of.envelopes.iter().any(|x| x.ticket_j == e.ticket_j) {
-                out.extend(tell(req_id, Err(lost_ticket(e.ticket_j))));
+            if s.seal.is_some() && let Some(e) = envelope_of(&action) && s.of.envelopes.iter().any(|x| ticket_of(x) == ticket_of(&e)) {
+                out.extend(tell(req_id, Err(lost_ticket(ticket_of(&e)))));
                 continue;
             }
             self.queue.push_back(Waits::new((req_id, action)));
@@ -1557,7 +1563,7 @@ impl Sequencer {
         if c.now_ms.saturating_sub(s.sent_ms) < (c.retry_ms() << s.sent.min(8)).min((4 * c.round_ms).max(c.retry_ms())) {
             return Ok(vec![]);
         }
-        let mut out: Effects = s.of.envelopes.iter().flat_map(|e| self.ask_opening(c, e.ticket_j)).collect();
+        let mut out: Effects = s.of.envelopes.iter().flat_map(|e| self.ask_opening(c, ticket_of(e))).collect();
         // A member that has started again since has the inputs no more, and signs them again.
         let (sealed, orders, envelopes) = (s.sealed(), s.of.sum.is_some(), !s.of.envelopes.is_empty());
         for i in 0..c.roster.len() as u32 {
@@ -1596,7 +1602,7 @@ impl Sequencer {
         self.seals = (self.seals.0 + 1, c.now_ms.saturating_sub(s.since_ms));
         self.seal_ms = self.seal_ms.min(4 * self.seals.1).max(c.round_ms);
         // From here on any member may open them. They are in no other sum, and under no other seal, also after a restart.
-        let (orders, tickets) = (s.of.orders.clone(), s.of.envelopes.iter().map(|e| e.ticket_j).collect());
+        let (orders, tickets) = (s.of.orders.clone(), s.of.envelopes.iter().map(ticket_of).collect());
         s.seal = Some(seal);
         let (sealed, opens) = (s.sealed(), s.opens());
         self.are_spent(wal, seq, orders, tickets)?;
@@ -1632,7 +1638,7 @@ impl Sequencer {
     }
 
     /// These are opened, or may be: nothing opens them again. The log has it first.
-    fn are_spent(&mut self, wal: &mut Wal, seq: u64, mut orders: Vec<[u8; 32]>, mut tickets: BTreeSet<u32>) -> Result<(), String> {
+    fn are_spent(&mut self, wal: &mut Wal, seq: u64, mut orders: Vec<[u8; 32]>, mut tickets: BTreeSet<Ticket>) -> Result<(), String> {
         orders.retain(|o| !self.summed.contains(o));
         tickets.retain(|j| !self.opened_tickets.contains(j));
         if !orders.is_empty() {
@@ -1648,7 +1654,7 @@ impl Sequencer {
     }
 
     /// A member signs no inputs with these: it opened them before, for a block that this node may never have seen. When so many say it that the others are no quorum, no inputs with them are ever sealed.
-    fn on_spent(&mut self, c: &mut Common, wal: &mut Wal, from: PeerId, seq: u64, member: u32, orders: &[String], tickets: &[u32]) -> Result<Effects, String> {
+    fn on_spent(&mut self, c: &mut Common, wal: &mut Wal, from: PeerId, seq: u64, member: u32, orders: &[String], tickets: &[u64]) -> Result<Effects, String> {
         let Some(s) = self.sealing.as_ref().filter(|s| seq == self.head.seq && s.seal.is_none()) else { return Ok(vec![]) };
         if from != PeerId::Committee(member) {
             return Err("what another member opened".into());
@@ -1657,9 +1663,9 @@ impl Sequencer {
         // Of what this one asked for alone.
         let of = |x: &Opens| match x {
             Opens::Order(o) => s.of.orders.contains(o),
-            Opens::Ticket(j) => s.of.envelopes.iter().any(|e| e.ticket_j == *j),
+            Opens::Ticket(at) => s.of.envelopes.iter().any(|e| ticket_of(e) == *at),
         };
-        let all: Vec<Opens> = orders.into_iter().map(Opens::Order).chain(tickets.iter().map(|j| Opens::Ticket(*j))).filter(of).collect();
+        let all: Vec<Opens> = orders.into_iter().map(Opens::Order).chain(tickets.iter().map(|n| Opens::Ticket(tickets::place(*n)))).filter(of).collect();
         let by = c.sealers(c.header_before(seq))?;
         let (mut gone, mut used) = (vec![], BTreeSet::new());
         for x in all {
@@ -1681,8 +1687,8 @@ impl Sequencer {
         self.seal_fails(c)
     }
 
-    fn opened_record(seq: u64, tickets: &BTreeSet<u32>) -> WalRecord {
-        WalRecord::GgmTicketRelease { log_seq: seq, batch_digest: [0; 32], tickets: tickets.iter().map(|j| (0, *j)).collect(), tickets_wire: vec![] }
+    fn opened_record(seq: u64, tickets: &BTreeSet<Ticket>) -> WalRecord {
+        WalRecord::GgmTicketRelease { log_seq: seq, batch_digest: [0; 32], tickets: tickets.iter().copied().collect(), tickets_wire: vec![] }
     }
 
     /// What a member opened. Whoever sends something else than its own counts for nothing.
@@ -1728,14 +1734,14 @@ impl Sequencer {
         if sum.is_none() && envelopes.is_none() {
             return Ok(None);
         }
-        let (orders, tickets): (Vec<_>, Vec<_>) = (s.of.orders.clone(), s.of.envelopes.iter().map(|e| e.ticket_j).collect());
+        let (orders, tickets): (Vec<_>, Vec<_>) = (s.of.orders.clone(), s.of.envelopes.iter().map(ticket_of).collect());
         let (no_sum, no_envelopes) = (sum.is_none(), envelopes.is_none());
         let with = Self::opened_with(s, sum, envelopes);
         let mut out = vec![];
         for w in std::mem::take(&mut self.waiting) {
             let shut = match (intent_of(&w.action), envelope_of(&w.action)) {
                 (Some(n), _) if no_sum && orders.contains(&n) => Some(SHUT.to_string()),
-                (_, Some(e)) if no_envelopes && tickets.contains(&e.ticket_j) => Some(lost_ticket(e.ticket_j)),
+                (_, Some(e)) if no_envelopes && tickets.contains(&ticket_of(&e)) => Some(lost_ticket(ticket_of(&e))),
                 _ => None,
             };
             match shut {
@@ -1771,7 +1777,7 @@ impl Sequencer {
     fn opens_envelopes(&self, c: &Common, s: &Sealing) -> Option<Vec<(String, String)>> {
         let t = c.tickets.as_ref().filter(|_| !s.of.envelopes.is_empty())?;
         let one = |(i, e): (usize, &SingleUseTicketEnvelope)| {
-            let columns = self.columns.get(&e.ticket_j).filter(|k| k.len() == t.slab.roots.len())?;
+            let columns = self.columns.get(&ticket_of(e)).filter(|k| k.len() == t.slab.roots.len())?;
             let by = tickets::Opening { columns: columns.values().cloned().collect(), releases: s.given.values().map(|r| r[i].clone()).collect() };
             let holds = t.open(e, &by).ok()?;
             Some((hex::encode(holds.unwrap_or_default()), hex::encode(by.to_bytes())))
@@ -1817,36 +1823,55 @@ impl Sequencer {
             if self.ticket_asks.len() >= MOST_WAITING {
                 return Err("too many ask for tickets: try again".to_string());
             }
+            // It is of the batch that takes what comes now.
+            let (seq, epoch) = (self.next_seq(), c.env.shares.epoch_of(self.next_seq()));
             // The log has them as given before anybody gets one.
-            if let Some(run) = self.stock.wants(t)? {
+            if let Some(run) = self.stock.wants(t, epoch)? {
+                // Before a quorum has signed the state that has the slab, the members may not know it, and would seal nothing under it.
+                if !c.newest().seats.is_whole(&c.env, run.0) {
+                    return Err("the members have just registered their keys of the next tickets: try again".into());
+                }
                 wal.append(&WalRecord::GgmTicketsUsed { runs: vec![run] }).map_err(|e| e.to_string())?;
                 self.stock.has(run);
             }
-            self.stock.take().ok_or_else(|| "no ticket".to_string())
+            self.stock.take(t, epoch, seq)?.ok_or_else(|| "no ticket".to_string())
         })();
         Ok(match r {
-            Ok(j) => {
-                self.ticket_asks.push((req_id, j, c.now_ms));
-                let mut out = self.ask_columns(c, j);
-                out.extend(self.answer_tickets(c, j));
+            Ok(at) => {
+                self.ticket_asks.push((req_id, at, c.now_ms));
+                let mut out = self.ask_columns(c, at);
+                out.extend(self.answer_tickets(c, at));
                 out
             }
             Err(e) => vec![reply(req_id, Err(e))],
         })
     }
 
-    /// Ask the members for their keys of `ticket` that are not here.
-    fn ask_columns(&self, c: &Common, ticket: u32) -> Effects {
-        let have = self.columns.get(&ticket);
+    /// The tickets that it gives next.
+    fn ahead(&self, c: &Common) -> Vec<Ticket> {
+        c.tickets.as_ref().map_or(vec![], |t| self.stock.ahead(t, c.env.shares.epoch_of(self.head.seq), AHEAD))
+    }
+
+    /// Whether the epoch has few tickets left, or none, and a batch would bring more: a member's keys of the next slab, or the word that those are to be made.
+    fn restocks(&self, c: &Common) -> bool {
+        let (Some(t), epoch) = (&c.tickets, c.env.shares.epoch_of(self.head.seq)) else { return false };
+        let is_due = |n| tickets::is_due(n, t.slab.tickets);
+        self.stock.is_low(t, epoch)
+            && (c.slabs_for(&self.head).any(|k| k.epoch == epoch) || self.stock.given(t, epoch).is_some_and(|g| is_due(g.1) && !is_due(self.head.seats.given_of(g.0))))
+    }
+
+    /// Ask the members for their keys of `at` that are not here.
+    fn ask_columns(&self, c: &Common, at: Ticket) -> Effects {
+        let have = self.columns.get(&at);
         let n = c.tickets.as_ref().map_or(0, |t| t.slab.roots.len());
-        (0..n).filter(|m| have.is_none_or(|h| !h.contains_key(m))).map(|m| send(PeerId::Committee(m as u32), WireMsg::FetchTicketColumn { ticket })).collect()
+        (0..n).filter(|m| have.is_none_or(|h| !h.contains_key(m))).map(|m| send(PeerId::Committee(m as u32), WireMsg::FetchTicketColumn { slab: at.0, ticket: at.1 })).collect()
     }
 
     /// The same for an envelope that is to be opened. Another producer may have given its ticket, and have what a member that is away cannot send.
-    fn ask_opening(&self, c: &Common, ticket: u32) -> Effects {
-        let mut out = self.ask_columns(c, ticket);
+    fn ask_opening(&self, c: &Common, at: Ticket) -> Effects {
+        let mut out = self.ask_columns(c, at);
         if self.turn.is_some() && !out.is_empty() {
-            out.push(to_all(BroadcastTarget::AllProducers, WireMsg::FetchTicketColumn { ticket }));
+            out.push(to_all(BroadcastTarget::AllProducers, WireMsg::FetchTicketColumn { slab: at.0, ticket: at.1 }));
         }
         out
     }
@@ -1855,55 +1880,57 @@ impl Sequencer {
     /// others. What asks for the key, or what its sender is told when it does not come.
     fn lacks_keys(&mut self, c: &Common, a: &MempoolAction) -> Option<Result<Effects, String>> {
         let (t, e) = c.tickets.as_ref().zip(envelope_of(a))?;
-        let j = e.ticket_j;
-        if !t.names(&e) || self.opened_tickets.contains(&j) || self.columns.get(&j).is_some_and(|k| k.len() == t.slab.roots.len()) {
-            self.lacks.remove(&j);
+        let of = ticket_of(&e);
+        if !t.names(&e, c.env.shares.epoch_of(self.head.seq)) || self.opened_tickets.contains(&of) || self.columns.get(&of).is_some_and(|k| k.len() == t.slab.roots.len()) {
+            self.lacks.remove(&of);
             return None;
         }
-        let at = self.lacks.entry(j).or_insert((c.now_ms, 0));
+        let at = self.lacks.entry(of).or_insert((c.now_ms, 0));
         if c.now_ms.saturating_sub(at.0) >= MOST_ASKED_MS {
-            self.lacks.remove(&j);
-            return Some(Err(format!("a member did not send its key of ticket {j}, without which nothing opens it. It is in no batch: send it again")));
+            self.lacks.remove(&of);
+            return Some(Err(format!("a member did not send its key of ticket {}, without which nothing opens it. It is in no batch: send it again", of.1)));
         }
         if at.1 != 0 && c.now_ms.saturating_sub(at.1) < c.retry_ms() {
             return Some(Ok(vec![]));
         }
         at.1 = c.now_ms.max(1);
-        Some(Ok(self.ask_opening(c, j)))
+        Some(Ok(self.ask_opening(c, of)))
     }
 
-    fn on_column(&mut self, c: &mut Common, wal: &mut Wal, from: PeerId, ticket: u32, column: &[u8]) -> Result<Effects, String> {
+    fn on_column(&mut self, c: &mut Common, wal: &mut Wal, from: PeerId, at: Ticket, column: &[u8]) -> Result<Effects, String> {
         let (t, mut r) = (c.tickets.as_ref().ok_or("no tickets here")?.clone(), BinReader::new(column));
         let k = tickets::read_column(&mut r).filter(|_| r.is_empty()).ok_or("not a ticket's key")?;
-        let asked_for = matches!(from, PeerId::Producer(_)) || self.lacks.contains_key(&ticket) || self.stock.ahead(&t, AHEAD).contains(&ticket) || self.ticket_asks.iter().any(|a| a.1 == ticket) || self.sealing.as_ref().is_some_and(|s| s.of.envelopes.iter().any(|e| e.ticket_j == ticket));
+        let asked_for = matches!(from, PeerId::Producer(_)) || self.lacks.contains_key(&at) || self.ahead(c).contains(&at) || self.ticket_asks.iter().any(|a| a.1 == at) || self.sealing.as_ref().is_some_and(|s| s.of.envelopes.iter().any(|e| ticket_of(e) == at));
         if !asked_for {
             return Ok(vec![]);
         }
-        if !t.is_key(ticket, &k) {
+        if !t.is_key(at, &k) {
             return Err("not a member's key of the ticket".into());
         }
-        while self.columns.len() >= MOST_COLUMNS && !self.columns.contains_key(&ticket) {
+        while self.columns.len() >= MOST_COLUMNS && !self.columns.contains_key(&at) {
             self.columns.pop_first();
         }
-        self.columns.entry(ticket).or_default().insert(k.member, k);
-        let mut out = self.answer_tickets(c, ticket);
+        self.columns.entry(at).or_default().insert(k.member, k);
+        let mut out = self.answer_tickets(c, at);
         out.extend(self.seal_try(c, wal)?);
         Ok(out)
     }
 
-    /// Tell whoever asked for `ticket`, when every member's key of it is here.
-    fn answer_tickets(&mut self, c: &Common, ticket: u32) -> Effects {
+    /// Tell whoever asked for `at`, when every member's key of it is here.
+    fn answer_tickets(&mut self, c: &Common, at: Ticket) -> Effects {
         let Some(t) = &c.tickets else { return vec![] };
         let mut out = vec![];
-        if let Some(all) = self.columns.get(&ticket).filter(|k| k.len() == t.slab.roots.len()) {
+        // Until L1 has the entry of a slab's committee nobody could see whose the slab is, and no batch of that epoch is made.
+        let Some(epoch) = t.slab_of(at.0).map(|s| s.epoch).filter(|e| c.leads_to(*e)) else { return vec![] };
+        if let Some(all) = self.columns.get(&at).filter(|k| k.len() == t.slab.roots.len()) {
             let all: Vec<_> = all.values().cloned().collect();
-            let (now, wait): (Vec<_>, Vec<_>) = std::mem::take(&mut self.ticket_asks).into_iter().partition(|a| a.1 == ticket);
+            let (now, wait): (Vec<_>, Vec<_>) = std::mem::take(&mut self.ticket_asks).into_iter().partition(|a| a.1 == at);
             self.ticket_asks = wait;
             if self.turn.is_some() && !now.is_empty() {
                 // Any of the others may be the one that opens what is sealed with it.
                 out.extend(all.iter().map(|k| to_all(BroadcastTarget::AllProducers, tickets::column_msg(k))));
             }
-            out.extend(now.into_iter().map(|a| reply(a.0, Ok(t.told(ticket, &all)))));
+            out.extend(now.into_iter().map(|a| reply(a.0, t.told(at, &all, c.walk(epoch)))));
         }
         out
     }
@@ -1914,7 +1941,7 @@ impl Sequencer {
     fn due(&mut self, c: &Common) -> bool {
         let Some(d) = &self.draft else { return false };
         let held = self.unsealed == Some(self.head.seq) && self.queue.iter().any(|w| matches!(w.action, MempoolAction::SealedGgEnvelope { .. }));
-        let some = held || !d.is_empty() || !self.reservations.is_empty() || !self.blind.is_empty() || c.gifts_for(&self.head).next().is_some();
+        let some = held || !d.is_empty() || !self.reservations.is_empty() || !self.blind.is_empty() || c.gifts_for(&self.head).next().is_some() || self.restocks(c);
         let quiet = c.l1.as_ref().is_some_and(|l| {
             let half = l.lease_slots.saturating_add(l.wind_slots) / 2;
             l.wind_slots != 0 && self.behind.is_empty() && l.seq == self.head.seq && c.l1_slot >= l.last_settled_slot.saturating_add(half)
@@ -1948,7 +1975,9 @@ impl Sequencer {
         }
         let since = *self.heirs_ms.get_or_insert(c.now_ms);
         let there = (0..c.roster.len() as u32).filter(|i| self.head.seats.has(next, *i) || c.told.contains_key(&(next, *i))).count();
-        there < c.com.roster.quorum as usize || (there < c.roster.len() && c.now_ms < since + HEIRS_ROUNDS * c.round_ms)
+        // The first tickets of that epoch are theirs too, and there are none without each of them.
+        let slabs = c.tickets.is_none() || (0..c.roster.len() as u32).all(|i| self.head.seats.has_slab_of(next, i) || c.told_slabs.values().any(|k| (k.epoch, k.member) == (next, i)));
+        there < c.com.roster.quorum as usize || ((there < c.roster.len() || !slabs) && c.now_ms < since + HEIRS_ROUNDS * c.round_ms)
     }
 
     /// The ledger's slot, by L1's clock.
@@ -1981,6 +2010,8 @@ impl Sequencer {
             prices: [self.prices.byte, self.prices.bit, self.prices.margin],
             keys: c.told.iter().filter(|(k, _)| !self.head.seats.has(k.0, k.1)).map(|(_, r)| hex::encode(wire::encode_registration(r))).collect(),
             seats: c.gifts_for(&self.head).map(|g| hex::encode(g.to_bytes())).collect(),
+            slabs: c.slabs_for(&self.head).map(|k| hex::encode(k.to_bytes())).collect(),
+            tickets_given: c.tickets.as_ref().and_then(|t| self.stock.given(t, c.env.shares.epoch_of(self.head.seq))).filter(|g| g.1 > self.head.seats.given_of(g.0)),
             ..PublicPart::default()
         })
     }
@@ -2177,7 +2208,7 @@ impl Sequencer {
             }
             // [`Self::follow`] has said what is wrong with a draft that cannot be made.
             out.extend(self.take(c).unwrap_or_default());
-            if self.has_some() && self.unsealed != Some(self.head.seq) {
+            if self.has_some(c) && self.unsealed != Some(self.head.seq) {
                 let public = self.inputs(c, Some(win.slot));
                 let opens = public.as_ref().is_ok_and(|p| p.flow_items.is_empty() && p.open_tickets.is_empty());
                 match public.and_then(|p| if opens { Ok(None) } else { self.seal(c, p, Some(win.clone())).map(Some) }) {
@@ -2196,7 +2227,7 @@ impl Sequencer {
                     }
                 }
             }
-            if self.has_some() {
+            if self.has_some(c) {
                 p = self.close(c, Some(win.slot), None, &mut out)?;
             }
         }
@@ -2205,8 +2236,8 @@ impl Sequencer {
     }
 
     /// Whether a block that is made now would have something in it.
-    fn has_some(&self) -> bool {
-        self.draft.as_ref().is_some_and(|d| !d.is_empty() || d.deposits() > 0) || !self.blind.is_empty()
+    fn has_some(&self, c: &Common) -> bool {
+        self.restocks(c) || self.draft.as_ref().is_some_and(|d| !d.is_empty() || d.deposits() > 0) || !self.blind.is_empty()
     }
 
     /// Begin the block of the slot `win`, with the batch `p` or with nothing in it.
@@ -2441,7 +2472,7 @@ impl Sequencer {
         let (seq, root, public) = (blind.lane.seq, blind.root(), PublicPart::from_bytes(public)?);
         // What this batch opened, whoever made it, no other opens.
         let orders = if public.flow_shares_hex.is_empty() { vec![] } else { public.flow_items.iter().filter_map(|i| intent_of(&public.items.get(*i as usize)?.action)).collect() };
-        let tickets = public.open_tickets.iter().copied().take(public.opened_ggm_hex.len()).collect();
+        let tickets = public.open_tickets.iter().map(|n| tickets::place(*n)).take(public.opened_ggm_hex.len()).collect();
         self.are_spent(wal, seq, orders, tickets)?;
         if let Some((_, _, w)) = self.turn.as_mut().and_then(|t| t.mine.take_if(|m| (m.0, m.1) == (seq, root))) {
             return Ok(w);
@@ -3382,6 +3413,11 @@ impl Sequencer {
         // Until the log has begun again it goes on from the one before, which stays as long.
         let whole = Parts::of(&bytes).whole();
         let mut kept = vec![WalRecord::LedgerBase { seq: from, whole, beside }];
+        // What is of an epoch that no batch after `state` is of nobody asks for again.
+        if let Some(first) = c.tickets.as_ref().and_then(|t| t.first_from(c.env.shares.epoch_of(from))) {
+            self.stock.forget(first);
+            self.opened_tickets.retain(|at| at.0 >= first);
+        }
         kept.extend(c.tickets.as_ref().map(|t| self.stock.taken(t)).filter(|r| !r.is_empty()).map(|runs| WalRecord::GgmTicketsUsed { runs }));
         kept.extend((!self.opened_tickets.is_empty()).then(|| Self::opened_record(0, &self.opened_tickets)));
         kept.extend((!self.summed.is_empty()).then(|| WalRecord::FlowOrdersOpened { orders: self.summed.iter().copied().collect() }));
@@ -3470,9 +3506,9 @@ impl Sequencer {
             WireMsg::CastAnchorVote { seq, vote_wire_hex } => self.on_sealed(c, wal, from, seq, &unhex("a seal", &vote_wire_hex)?),
             WireMsg::AnchorSealed { seq, named_hex, seal } if matches!(from, PeerId::Producer(_)) => self.leave(c, seq, &named_hex, &seal),
             WireMsg::AnchorSpent { seq, member, orders_hex, tickets } => self.on_spent(c, wal, from, seq, member, &orders_hex, &tickets),
-            WireMsg::FetchTicketColumn { ticket } => Ok(self.columns.get(&ticket).into_iter().flat_map(|k| k.values()).map(|k| send(from, tickets::column_msg(k))).collect()),
+            WireMsg::FetchTicketColumn { slab, ticket } => Ok(self.columns.get(&(slab, ticket)).into_iter().flat_map(|k| k.values()).map(|k| send(from, tickets::column_msg(k))).collect()),
             WireMsg::AnchorOpened { seq, member, flow_share_hex, tickets_hex } => self.on_opened(c, wal, from, seq, member, flow_share_hex.as_deref(), tickets_hex.as_deref()),
-            WireMsg::TicketColumn { ticket, column_hex } => self.on_column(c, wal, from, ticket, &unhex("a ticket's key", &column_hex)?),
+            WireMsg::TicketColumn { slab, ticket, column_hex } => self.on_column(c, wal, from, (slab, ticket), &unhex("a ticket's key", &column_hex)?),
             WireMsg::PublishDaStrip { .. } if self.turn.is_some() => {
                 let s = Strip::read(&msg)?;
                 let seq = s.header.seq;

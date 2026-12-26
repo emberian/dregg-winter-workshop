@@ -368,7 +368,10 @@ impl Sim {
         match e {
             NodeEffect::Check { jobs, .. } => panic!("these nodes check by themselves: {jobs:?}"),
             NodeEffect::Sitting(s) => panic!("a vault of stakers has no seats that change hands: {s:?}"),
-            NodeEffect::MakeKeys(job) => panic!("a vault of stakers has no committee that hands over: {job:?}"),
+            NodeEffect::MakeKeys(job) => {
+                assert!(job.slab.is_some(), "a vault of stakers has no committee that hands over: {job:?}");
+                self.at(self.now + 500, Event::Give(p, NodeIn::KeysMade(job.run().unwrap())));
+            }
             NodeEffect::Send { to, msg } => {
                 self.see(&msg);
                 self.seals.sent(p, to, &msg);

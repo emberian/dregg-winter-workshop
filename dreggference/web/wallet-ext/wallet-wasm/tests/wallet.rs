@@ -12,6 +12,7 @@ use solana2_wallet::engine::operator::{Certificate, Step};
 use solana2_wallet::json::hex;
 use solana2_wallet::light::{Package, verify};
 use solana2_wallet::engine::shielded_note::{CIRCUITS, Job, Offer, back_salt, note_asset, renew_binding, scope, seal_paid, swap_binding, told_paid};
+use solana2_wallet::sealed::slab_word;
 use solana2_wallet::engine::sealed_order::{Lane, Payload, slot_ticket};
 use solana2_wallet::engine::slot_encrypt::seal::{Sealers, batch_id};
 use solana2_wallet::engine::slot_encrypt::{
@@ -1455,6 +1456,44 @@ fn an_envelope_under_a_ticket_is_opened_by_the_seats_alone() {
     // What was shown is what is sealed.
     let other = sealed(json!({ "letter": { "agent": hex(&[8; 32]), "number": "7", "words": ["1"] } }), None);
     assert!(ask1("authorize", json!({ "request": other, "pins": pins, "shown": look(&first)["shown"], "random": hex(&[3; 32]) })).unwrap_err().contains("not the one that was shown"));
+}
+
+/// A slab after the one that is pinned: a wallet seals to it when the committee that the hand-overs lead to signed it, every member its own root, and to nothing else.
+#[test]
+fn a_later_slab_is_its_committees_by_their_signatures() {
+    me();
+    let (_, first, _, told, mut pins) = slab(5);
+    let (anchor, p) = package(8);
+    pins["anchor"] = json!(hex(&anchor.to_bytes()));
+    let seats = committee(30);
+    let now = p.walk[1].next;
+    let handoffs = { let mut b = p.to_bytes(); let end = b.len() - Package { walk: vec![], ..p.clone() }.to_bytes().len() + 1; b.truncate(end); b };
+    let setup = Setup::new_single_use(first.seed, 4).unwrap();
+    let trees: Vec<_> = (0..4).map(|i| GgmTicketMaster::from_seed(i, 2, [i as u8 + 40; 32]).build_slab_tree(&setup, 12, 8).unwrap()).collect();
+    let signatures: Vec<_> = (0..4).map(|i| hex(&seats[i].sign(&slab_word(&now, 12, i as u32, 8, &trees[i].root())).to_bytes())).collect();
+    let mut v = json!({ "ticket": 3, "token": null, "holds": { "name": { "transaction": hex(&[0xaa; 70]) } } });
+    v["columns"] = trees.iter().map(|t| t.open_column(3).unwrap()).map(|c| json!({ "member": c.member, "key": hex(&c.u_bytes), "path": hex(c.path.as_flattened()) })).collect();
+    v["slab"] = json!({ "seed": hex(&first.seed), "epoch": "2", "slab": 12, "tickets": 8, "threshold": 3, "roots": trees.iter().map(|t| hex(&t.root())).collect::<Vec<_>>() });
+    v["by"] = json!({ "first": told["slab"], "handoffs": hex(&handoffs), "members": seats.iter().map(|k| hex(k.verifying_key().as_bytes())).collect::<Vec<_>>(), "signatures": signatures });
+    let look = |v: &Value| ask1("review", json!({ "request": { "submitSealedEnvelope": v }, "pins": pins })).unwrap();
+    let r = look(&v);
+    assert_eq!(r["refused"], Value::Null, "{r}");
+    let made = ask1("authorize", json!({ "request": { "submitSealedEnvelope": v }, "pins": pins, "shown": r["shown"], "random": hex(&[3; 32]) })).unwrap();
+    let e = SingleUseTicketEnvelope::from_bytes(&un(&made["envelope"])).unwrap();
+    assert_eq!((e.epoch, e.slab_id, e.ticket_j), (2, 12, 3));
+
+    let others: Vec<_> = committee(20).iter().map(|k| hex(k.verifying_key().as_bytes())).collect();
+    for (at, x) in [
+        ("slab/roots/1", json!(hex(&[6; 32]))), ("slab/epoch", json!("1")), ("slab/threshold", json!(2)), ("slab/tickets", json!(4)), ("slab/slab", json!(13)), ("slab/seed", json!(hex(&[4; 32]))),
+        ("by", Value::Null), ("by/first/threshold", json!(2)), ("by/handoffs", json!("00")), ("by/members", json!(others)), ("by/signatures/3", v["by"]["signatures"][0].clone()), ("by/signatures", json!([])),
+    ] {
+        let mut bent = v.clone();
+        *bent.pointer_mut(&format!("/{at}")).unwrap() = x;
+        assert!(look(&bent)["refused"].as_str().is_some_and(|w| w.contains("could read it now")), "{at}");
+    }
+    // What a member signs is what the node has it sign (`tickets::tests::a_word_is_what_the_wallet_reads`).
+    let of = Handoff { instance: [7; 32], epoch: 5, prev_entry: [2; 32], prev_closing_batch: [3; 32], members_root: [1; 32], committee_size: 4, fault_bound: 1, quorum: 3 };
+    assert_eq!(hex(&slab_word(&of, 6, 2, 8, &[9; 32])), "99c26d8aedbae5fdf13513dc3835a29d951a2bdde8f71233d5de6d2c0d03adce35bd5f7bedd66a1ed5a7b49595cfe00c6fbd");
 }
 
 /// The least prices at which one bundle of two goods meets a seller of each, checked as a page checks it.

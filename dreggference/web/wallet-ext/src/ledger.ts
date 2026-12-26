@@ -1289,11 +1289,11 @@ export class Ledger {
 
   async #remember(name: string): Promise<void> { await this.#lists.set("names", [...new Set([...(await this.#lists.get("names") ?? []) as string[], name])]); }
 
-  /** `holds` in an envelope that the seats open once its place in the ledger is fixed. The wallet checks their keys against the slab that it has pinned. Letters to agents and
+  /** `holds` in an envelope that the seats open once its place in the ledger is fixed. The wallet checks their keys against the slab that it has pinned, or a later one that its committee signed. Letters to agents and
    *  improvements of contracts are not sent so: they need a signature of whoever sends them, which such an envelope has no room for. */
   async #sealed(node: Node, holds: Record<string, unknown>): Promise<Record<string, unknown>> {
-    const { slab, ticket, columns } = await node.ticket();
-    const { envelope } = await this.wallet.approve({ submitSealedEnvelope: { holds, slab, ticket, columns, token: null } });
+    const { slab, ticket, columns, by } = await node.ticket();
+    const { envelope } = await this.wallet.approve({ submitSealedEnvelope: { holds, slab, by: by ?? null, ticket, columns, token: null } });
     return { kind: "sealed_gg_envelope", envelope_wire_hex: envelope };
   }
 

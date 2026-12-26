@@ -12,6 +12,7 @@ use panzk_zkvm::solana_squared::slot_encrypt::{Setup, SingleUseTicketColumn, sea
 use serde_json::Value;
 use solana_squared_node::config::{NetworkManifest, decode_hex_exact};
 use solana_squared_node::core::NodeCore;
+use solana_squared_node::tickets::told_slab;
 use solana_squared_node::wire::{MempoolAction, ShieldedRecordWire};
 
 /// The asset that the pool trades for lamports.
@@ -23,9 +24,9 @@ fn slot(n: &NodeCore) -> u64 {
     n.head().unwrap().ledger.slot + 1
 }
 
-/// Seal `plain` under the ticket that a node answered with, as a wallet does that pinned the slab of the manifest and trusts the node for nothing.
+/// Seal `plain` under the ticket that a node answered with, as a wallet does that has the manifest and trusts the node for nothing: a slab after the manifest's is its members' by their signatures.
 pub fn envelope(m: &NetworkManifest, told: &Value, plain: &[u8]) -> (u32, MempoolAction) {
-    let slab = m.ticket_slab.as_ref().unwrap().slab().unwrap();
+    let slab = told_slab(&m.ticket_slab.as_ref().unwrap().slab().unwrap(), &m.handoff().unwrap(), told).unwrap();
     let setup = Setup::new_single_use(slab.seed, slab.roots.len()).unwrap();
     let ticket = told["ticket"].as_u64().unwrap() as u32;
     let raw = |x: &Value| hex::decode(x.as_str().unwrap()).unwrap();
