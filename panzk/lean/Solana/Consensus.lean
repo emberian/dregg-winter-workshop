@@ -321,6 +321,63 @@ theorem alpenglowCircuit_safe (hE : Dsig.Bls12381.EndoG1) {opens : Votor.Target 
   alpenglow_safe canonical binding discipline slot x y
     (alpenglowCircuit_finalizes hE fx) (alpenglowCircuit_finalizes hE fy)
 
+/-! ## From stake to receipt binding
+
+The indices pin the fault bound and voting discipline to the schedules and *both*
+pieces of evidence being compared. There is no constructor for an arbitrary
+`Finalizes` relation. In particular the BLS circuit case uses the discipline
+of the executable BLS check. -/
+
+inductive StakeEvidence : (r : Regime) → r.Held → r.Evidence → r.Evidence → Prop where
+  | individual {scheme : Scheme} {key : Voter → Bytes} {votesFor : Bytes → Nat → Bytes → Prop}
+      {num den : Nat} {s : Schedule} {e e' : Votes} (bad : Voter → Bool)
+      (faults : den * weight ((ranks s).filter bad) + den * weight (ranks s) < 2 * num * weight (ranks s))
+      (honest : HonestSigners scheme key votesFor s bad (e.signed ++ e'.signed)) :
+      StakeEvidence (signed scheme key votesFor num den) s e e'
+  | towerVotes {key : Voter → Bytes} {votesFor : Bytes → Nat → Bytes → Prop}
+      {s : Schedule} {e e' : Votes} (bad : Voter → Bool)
+      (faults : 3 * weight ((ranks s).filter bad) < weight (ranks s))
+      (honest : HonestSigners ed25519 key votesFor s bad (e.signed ++ e'.signed)) :
+      StakeEvidence (tower key votesFor) s e e'
+  | aggregate {opens : Votor.Target → Prop} {transition : Schedule → Schedule → Prop}
+      {held : Schedule × List Schedule} {e e' : Votor.Certificate × Votor.Footer}
+      (canonical : Votor.Canonical (checks opens transition))
+      (binding : Votor.Binding (checks opens transition))
+      (discipline : ∀ b, Votor.Chain (checks opens transition) held.1 held.2 b →
+        ∃ bad : Voter → Bool, 5 * weight ((ranks b).filter bad) < weight (ranks b) ∧
+          Votor.HonestVotes (checks opens transition) b bad (e.1.signatures ++ e'.1.signatures)) :
+      StakeEvidence (alpenglow opens transition) held e e'
+  | sidecar {opens : Votor.Target → Prop} {transition : Schedule → Schedule → Prop}
+      {held : Schedule × List Schedule} {e e' : Votor.Certificate × Votor.Footer}
+      (endo : Dsig.Bls12381.EndoG1)
+      (votes : StakeEvidence (alpenglow opens transition) held e e') :
+      StakeEvidence (alpenglowCircuit opens transition) held e e'
+
+theorem StakeEvidence.agree {r : Regime} {held : r.Held} {e e' : r.Evidence}
+    (stake : StakeEvidence r held e e') : r.Agree held e e' := by
+  induction stake with
+  | individual bad faults honest => exact signed_safe bad faults honest
+  | towerVotes bad faults honest => exact tower_safe bad faults honest
+  | aggregate canonical binding discipline => exact alpenglow_safe canonical binding discipline
+  | sidecar endo _ ih =>
+    exact fun slot x y fx fy => ih slot x y
+      (alpenglowCircuit_finalizes endo fx) (alpenglowCircuit_finalizes endo fy)
+
+/-- The concrete light-client entry point. The two receipts share a checkpoint,
+a slot and the electorate used to test the evidence. -/
+theorem finalized_binds_of_stake {r : Regime} {held : r.Held} {e e' : r.Evidence} (stake : StakeEvidence r held e e')
+    {cp : Checkpoint} {inner inner' : Bytes} {s0 s0' : State} {bs bs' : List Block} {slot : Nat}
+    (left : Finalized r held cp inner s0 bs e slot)
+    (right : Finalized r held cp inner' s0' bs' e' slot)
+    (len : bs.length = bs'.length) :
+    (∀ (k : Nat) (b b' : Block), bs[k]? = some b → bs'[k]? = some b' →
+        delta b.changes = delta b'.changes) ∨
+      Dsig.CollisionIn sha256 (receiptInputs inner s0 bs ++ receiptInputs inner' s0' bs') ∨
+      ∃ k : Nat, ∃ b b' : Block, bs[k]? = some b ∧ bs'[k]? = some b' ∧ Relation b.changes b'.changes :=
+  finalized_binds stake.agree left right len
+
+#assert_std_axioms StakeEvidence.agree finalized_binds_of_stake
+
 /-! ## What a receiver of the BLS proofs pins
 
 A receiver of an epoch's key proof (`dsig-sidecar` `bls12381::BlsEpoch::verify`, once per epoch on
