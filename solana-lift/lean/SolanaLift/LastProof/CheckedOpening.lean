@@ -137,8 +137,54 @@ theorem checked_recorded {p : Plan} (hp : p ∈ plans) {cap : ByteArray} {a : Ma
   exact ⟨loaded, (runs.installed load).2, runs.count, runs.checked.1, runs.checked.2,
     checked_result hp H loaded ok hf check⟩
 
+/-- Without query collisions, the recorded machine calls and independent
+weight check suffice for acceptance of the input transcript. This step
+does not use the oracle soundness hypothesis. -/
+theorem decoded_of_recorded {p : Plan} (hp : p ∈ plans) {cap : ByteArray} {a : MachineCalls.Image p cap}
+    {calls : List (MachineCalls.Call a.out)} {I state : Bytes} {base : UInt64}
+    (runs : MachineCalls.Recorded a calls I state base)
+    (load : ∀ x ∈ calls, x.vm.mem.rodata.data = a.out.image.rodata)
+    (ok : (runV (envOf p cap false) I (mainSteps p cap false) (initV I)).ok)
+    (check : checkClose p cap I (beforeClose p cap I) = true)
+    (clear : ¬ collisionAt p cap I) : decoded p cap I := by
+  obtain ⟨loaded, hf⟩ := runs.accepts_installed load ok
+  exact ((decoded_iff_check hp loaded ok hf).resolve_left clear).mpr check
+
+/-- Supply the receipt interface with the words read at the emitted layout.
+Here the agreement field follows from the operand check. -/
+noncomputable def checkedView {p : Plan} {cap : ByteArray} {I : Bytes} (hp : p ∈ plans)
+    (H : Opening.OpeningSound p Opening.alphabet Opening.generators (Opening.msOf p) False)
+    (loaded : Installed cap I)
+    (ok : (runV (envOf p cap false) I (mainSteps p cap false) (initV I)).ok)
+    (check : checkClose p cap I (beforeClose p cap I) = true)
+    (clear : ¬ collisionAt p cap I) : OracleView.View p cap I where
+  alphabet := Opening.alphabet
+  ms := Opening.msOf p
+  words := oracle p I
+  collision := False
+  sound := H
+  agrees hf := ((decoded_iff_check hp loaded ok hf).resolve_left clear).mpr check
+
+/-- If every close table fails the public checks, a collision-free view
+of a successful verifier must contain a bad draw in the actual transcript.
+In particular this applies to the view constructed by `checkedView`. -/
+theorem hit_of_no_table {p : Plan} {cap : ByteArray} {I : Bytes} (v : OracleView.View p cap I)
+    (hp : Front.Layout p)
+    (hc : ∀ D R, p.cols = some (D, R) → D + 64 ≤ 2 ^ p.k ∧ R + 64 ≤ 2 ^ p.k)
+    (hf : (runV (envOf p cap false) I (mainSteps p cap false) (initV I)).facts)
+    (clear : ¬ v.collision)
+    (reject : ∀ T, Opening.Close p OracleView.roots (v.ms 0) (v.words 0) T →
+      ¬ Dsig.LastProof.AcceptsH p.k p.nch (PanZk.Zkvm.LastProofSteps.pubOf (stmtOf I)) p.cols T
+        (Front.coins p (circuitName p cap) I) (Front.sent p (circuitName p cap) I)) :
+    v.Hit := by
+  rcases v.opened hp hc hf with ⟨T, close, opened⟩ | broken
+  · exact (reject T close (Sections.accepts p hp cap I T opened hf)).elim
+  · exact Or.resolve_left broken clear
+
 end SolanaLift.LastProof.OpeningRun
 
 #assert_std_axioms SolanaLift.LastProof.OpeningRun.decoded_iff_check
   SolanaLift.LastProof.OpeningRun.wrong_nonzero_weight SolanaLift.LastProof.OpeningRun.checked_result
   SolanaLift.LastProof.OpeningRun.checked_one_call SolanaLift.LastProof.OpeningRun.checked_recorded
+  SolanaLift.LastProof.OpeningRun.decoded_of_recorded SolanaLift.LastProof.OpeningRun.checkedView
+  SolanaLift.LastProof.OpeningRun.hit_of_no_table
