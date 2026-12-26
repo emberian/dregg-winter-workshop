@@ -15,19 +15,27 @@ import { Connected, DevnetFirst, PickWallet, onPhone, payable, rentAt, solanaBal
 export function Take(p: { chain: Chain; session: Session; seed: string }) {
   const { chain, session } = p, ok = () => /^[0-9a-f]{64}$/.test(p.seed);
   const [holds, { refetch }] = createResource(() => ok() && chain.state() ? { seed: p.seed, batches: chain.state()!.batches } : undefined, ({ seed }) => session.payment(seed).then(n => ({ n }), e => ({ error: said(e) })));
-  const there = () => { const h = holds.latest; return h && "n" in h && h.n !== null && h.n !== "0" ? h.n : undefined; };
+  /** What is being taken. Its batch empties the link before the wallet has seen that it was its own, and the page would call it empty meanwhile. */
+  const [taking, setTaking] = createSignal<string>();
+  const there = () => { const h = holds.latest; return taking() ?? (h && "n" in h && h.n !== null && h.n !== "0" ? h.n : undefined); };
   /** A link from before links named their network may be of another one of this site. */
   const elsewhere = () => chain.networks().find(n => n.url !== chain.url());
   const [taken, setTaken] = createSignal<string>();
   const take = async (from: "new" | "solana" | "passkey" | "my passkey") => {
     const seed = p.seed, network = chain.network();
     if (!there() || !enabled()) throw new Error("Check the payment and the connection before claiming it.");
-    if (!session.me()) await session.start(from);
-    if (seed !== p.seed || network !== chain.network() || !enabled()) throw new Error("Review the payment again on this network.");
-    const entry = await session.actEntry(x => x.take(seed), true);
-    if (seed !== p.seed || network !== chain.network()) return;
-    if (entry.status === "done" && entry.moved) setTaken(entry.moved);
-    void refetch();
+    setTaking(there());
+    try {
+      if (!session.me()) await session.start(from);
+      if (seed !== p.seed || network !== chain.network() || !enabled()) throw new Error("Review the payment again on this network.");
+      const entry = await session.actEntry(x => x.take(seed), true);
+      if (seed !== p.seed || network !== chain.network()) return;
+      if (entry.status === "done" && entry.moved) setTaken(entry.moved);
+    } finally {
+      // Where it did not go through, what the link holds now says whether it can be tried again.
+      await refetch();
+      setTaking(undefined);
+    }
   };
   const enabled = () => chain.link().is === "up" && !chain.status()?.vault?.frozen && !session.elsewhere();
   const go = doing(() => take("new"));
@@ -39,7 +47,7 @@ export function Take(p: { chain: Chain; session: Session; seed: string }) {
       <Match when={!ok()}><h1>This link is incomplete</h1><p class="lead">Ask the sender for the complete link.</p></Match>
       <Match when={taken()}>{n => <><h1>You received {sol(n())}</h1><p class="lead">{chain.network()?.oneTime ? "You can send it on or withdraw it to Solana." : "It is in your wallet’s second account, for payments and apps. Open your accounts to check the balance or withdraw it to Solana."}</p><p><a class="button primary" href="#/you">Open your account</a></p>
         <Show when={!session.hasExtension() && ofPasskey() !== undefined}><p class="fine">{ofPasskey() ? "Use the same passkey to reopen your account." : "Save the recovery code in Keys and recovery before clearing this browser’s data."}</p></Show></>}</Match>
-      <Match when={there() && !enabled()}><h1>A payment for you</h1><p role="status">Connect an account on this network while the vault is open to claim it.</p></Match>
+      <Match when={there() && !taking() && !enabled()}><h1>A payment for you</h1><p role="status">Connect an account on this network while the vault is open to claim it.</p></Match>
       <Match when={there()}>{n => <><h1>Somebody sent you {sol(n())}</h1>
         <p class="lead">{session.me() || session.waits() ? `Claim this payment on ${chain.network()?.name}.` : "You can claim this payment without a wallet. Choose how to open your account."}</p>
         <Show when={first()}><ByPasskey session={session} name={`Take ${sol(n())} with ${session.waits() ? "your" : "a"} passkey`} busy="Claiming payment…" then={take} />

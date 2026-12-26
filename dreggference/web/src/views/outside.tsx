@@ -55,7 +55,7 @@ export const payable = (has: bigint, r: Rent) => { const n = has - FEE - r.recor
 /** An amount to pay in that the address has. */
 export function toPayIn(n: bigint | undefined, has: bigint, r: Rent): bigint {
   if (!n) throw new Error("Enter an amount of SOL above zero.");
-  if (n > payable(has, r)) throw new Error(`The address has ${sol(has)} on Devnet and can pay in up to ${sol(payable(has, r))}. The rest covers Solana's fee and deposit record.`);
+  if (n > payable(has, r)) throw new Error(`The address has ${sol(has)} on Solana and can pay in up to ${sol(payable(has, r))}. The rest covers Solana's fee and deposit record.`);
   return n;
 }
 

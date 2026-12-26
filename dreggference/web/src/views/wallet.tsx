@@ -440,13 +440,23 @@ function Begin(p: { chain: Chain; session: Session; then: () => Promise<void> })
     <p class="fine">This browser stores your key. Save your recovery code to use the wallet elsewhere.</p></div>;
   const key = () => <Show when={passkeys()}><div class="option"><ByPasskey session={session} name={session.waits() ? "Open my account" : "Open an account with a passkey"} busy="Waiting for your passkey…" quiet={first() !== "passkey"} then={byPasskey} />
     <p class="fine">{session.waits() ? "Use the passkey that you opened this account with." : "Most passkeys make the account’s keys. There is then no recovery code, and losing the passkey means losing the account."}</p></div></Show>;
+  /** Whether the passkey that this browser waits for makes the keys, or only signs for a wallet that is stored here. */
+  const [makes] = createResource(session.waits, () => session.ofPasskey());
+  const byCode = () => <div class="option"><Show when={restoring()} fallback={<button type="button" class="text" onClick={() => setRestoring(true)}>I have a recovery code</button>}>
+    <form class="form" onInput={again.clear} onSubmit={e => { e.preventDefault(); void again.start(); }}><Field name="Recovery code" value={code()} set={setCode} area /><Go of={again} name="Open it" busy="Making your keys…" quiet /></form></Show></div>;
   return <>
-    <p class="fine">A new account on {p.chain.network()?.name} requests {p.chain.network()?.oneTime ? "test SOL" : "private test notes"} from the faucet. Availability depends on its limits.</p>
+    <Show when={!session.waits()} fallback={<p class="fine">Your account and its balance are where you left them. Your passkey opens them again.</p>}>
+      <p class="fine">A new account on {p.chain.network()?.name} requests {p.chain.network()?.oneTime ? "test SOL" : "private test notes"} from the faucet. Availability depends on its limits.</p>
+    </Show>
     <Show when={session.trouble()}><p class="banner" role="alert">{session.trouble()}</p></Show>
     <Show when={!session.hasExtension()} fallback={<><p class="fine">The Solana² Cipherclerk is installed in this browser. It shows you each request before it signs.</p><Go of={fresh} name="Connect the extension" busy="Waiting for the extension…" /></>}>
-      <Switch fallback={<>{here()}{key()}{bySolana()}</>}><Match when={first() === "passkey"}>{key()}{here()}{bySolana()}</Match><Match when={first() === "solana"}>{bySolana()}{key()}{here()}</Match></Switch>
-      <div class="option"><Show when={restoring()} fallback={<button type="button" class="text" onClick={() => setRestoring(true)}>I have a recovery code</button>}>
-        <form class="form" onInput={again.clear} onSubmit={e => { e.preventDefault(); void again.start(); }}><Field name="Recovery code" value={code()} set={setCode} area /><Go of={again} name="Open it" busy="Making your keys…" quiet /></form></Show></div>
+      <Show when={!session.waits()} fallback={<>{key()}
+        <details class="option"><summary>Open a different account</summary>
+          <p class="fine">{makes() === false ? "This browser then removes the wallet that this passkey opens. Only its recovery code brings it back." : "This browser then forgets which passkey opens the account above. The passkey itself still opens it, with “Use another passkey”."}</p>
+          {here()}{bySolana()}{byCode()}</details></>}>
+        <Switch fallback={<>{here()}{key()}{bySolana()}</>}><Match when={first() === "passkey"}>{key()}{here()}{bySolana()}</Match><Match when={first() === "solana"}>{bySolana()}{key()}{here()}</Match></Switch>
+        {byCode()}
+      </Show>
     </Show>
   </>;
 }
