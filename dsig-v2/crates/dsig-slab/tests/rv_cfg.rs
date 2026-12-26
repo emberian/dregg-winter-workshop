@@ -261,3 +261,174 @@ fn rv_cfg_rejects_bad_files_and_lanes() {
     w.push(0);
     assert!(vk.prove(&w, &shape, mode, &mut rng).is_err());
 }
+
+// Locate actual control transfers instead of treating the witness as an
+// opaque blob. Offsets are from RVCFGW01. The test vectors have one trip
+// through the dispatch site and one dynamic activation per loop iteration.
+fn check_path(w: &mut [u8], i: usize, vk: &RvCfgVerifyingKey, policy: &RvCfgShape) {
+    let field = |n| u64::from_le_bytes(w[n..n + 8].try_into().unwrap()) as usize;
+    let count = |n| u32::from_le_bytes(w[n..n + 4].try_into().unwrap()) as usize;
+    let out = 64 + field(56);
+    let memory = out + 8 + field(out) + 8;
+    let mut at = memory + 24 * field(48);
+    let regions = count(at);
+    at += 4;
+    let mut dispatch = None;
+    let mut exit = None;
+    let mut changes = Vec::new();
+    for r in 0..regions {
+        assert_eq!(count(at), r);
+        let stride = 8 * count(at + 4);
+        let n = count(at + 8);
+        at += 12;
+        if r == 16 {
+            assert_eq!(n, [7, 53, 19][i]);
+            // Redirect the first back edge and make a disconnected clock.
+            assert_eq!(field(at + 8), field(at + 40 * 8));
+            changes.extend([at + 40 * 8, at + 72 * 8]);
+        }
+        for _ in 0..n {
+            if field(at + 8) == 2099402 {
+                assert!(dispatch.replace(field(at + 40 * 8)).is_none());
+                changes.push(at + 40 * 8);
+            }
+            if field(at + 80 * 8) == 1 {
+                assert!(exit.replace(at + 79 * 8).is_none());
+            }
+            at += stride;
+        }
+    }
+    assert_eq!(at, w.len());
+    assert_eq!(dispatch, Some([2099680, 2099782, 2099796][i]));
+    changes.push(exit.unwrap());
+    let mut rng = XofRng::from_os().unwrap();
+    let mode = RvCfgMode::Hiding(BinZkProfile::Everyday80);
+    if i == 1 {
+        // At offset 1 the SD, SW, SH and SB in the first scatter must
+        // all preserve byte zero of the low cell. Also repeat a stale read.
+        for cycle in [90, 92, 94, 96] {
+            let op = memory + cycle * 24;
+            assert_eq!(w[op + 8], w[op + 16]);
+            changes.push(op + 16);
+        }
+        let before = memory + 90 * 24;
+        let after = memory + 92 * 24;
+        assert_eq!(field(before), field(after));
+        assert_ne!(field(before + 8), field(after + 8));
+        let saved = field(after + 8) as u64;
+        w.copy_within(before + 8..before + 16, after + 8);
+        assert!(vk.prove(w, policy, mode, &mut rng).is_err());
+        w[after + 8..after + 16].copy_from_slice(&saved.to_le_bytes());
+    }
+    for pos in changes {
+        w[pos] ^= 1;
+        assert!(
+            vk.prove(w, policy, mode, &mut rng).is_err(),
+            "input {i}, byte {pos}"
+        );
+        w[pos] ^= 1;
+    }
+}
+
+/// Public bounds for the pinned RV64IMC guest. The loop can use 64 lanes,
+/// the crossing-store and recursion blocks 8, and the fallback 128. None
+/// of the capacities is chosen by a prover or read out of a witness.
+#[test]
+fn cfg_torture_one_elf() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/rvlift/cfg");
+    let read = |p: &str| {
+        std::fs::read(dir.join(p)).unwrap_or_else(|e| {
+            panic!("{p}: {e} (scripts/emit-all rvlift/cfg-wit0 rvlift/cfg-wit1 rvlift/cfg-wit2)")
+        })
+    };
+    let key = read("key/cfg.key");
+    let mos = read("key/cfg.mosvk");
+    let vk = RvCfgVerifyingKey::from_bytes(&key, &mos).unwrap();
+    let id = vk.vk_digest();
+    let mut lanes = vec![1; 42];
+    lanes[16] = 64;
+    lanes[24..29].fill(8);
+    lanes[30..37].fill(8);
+    lanes[41] = 128;
+    let policy = RvCfgShape {
+        lanes,
+        input: 32,
+        memory: 512,
+        pages: vk.pages((SP - 4096..SP).step_by(8)).unwrap(),
+    };
+    // Values from the native guest. Also compare with the reference machine
+    // output outside witness.bin, independently of the committed IO words.
+    let expected: [&[u8]; 3] = [
+        &[159, 135, 20, 4, 14, 4, 26, 113, 239],
+        &[143, 6, 98, 200, 78, 105, 18, 196, 151, 50],
+        &[48, 64, 80, 96, 248, 205, 17, 19, 242, 241, 109],
+    ];
+    let mut steps = [0u64; 3];
+    let witnesses = [0, 1, 2].map(|i| {
+        let mut w = read(&format!("wit{i}/witness.bin"));
+        assert_eq!(read(&format!("wit{i}/output.bin")), expected[i]);
+        let input = std::fs::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join(format!("../../../rvlift/guests/inputs/cfg_torture_{i}.bin")),
+        )
+        .unwrap();
+        let field = |n| u64::from_le_bytes(w[n..n + 8].try_into().unwrap());
+        steps[i] = field(40);
+        assert_eq!(field(56) as usize, input.len());
+        assert_eq!(&w[64..64 + input.len()], input);
+        assert_eq!(field(48), [250, 332, 310][i]);
+        check_path(&mut w, i, &vk, &policy);
+        w
+    });
+    assert_eq!(steps, [113, 147, 143]);
+    println!(
+        "{} regions, steps {steps:?}, {} RAM slots",
+        vk.region_count(),
+        policy.memory
+    );
+    let mode = RvCfgMode::Hiding(BinZkProfile::Everyday80);
+    let mut rng = XofRng::from_os().unwrap();
+    // The receiver gets one independently loaded program and the common
+    // public limits. None of its inputs is a lane count from a single run.
+    let receiver = RvCfgVerifyingKey::from_bytes(&key, &mos).unwrap();
+    let transparent = RvCfgMode::Transparent(BinTarget::Everyday80);
+    let compact = vk.transparent_shape(&witnesses[1]).unwrap();
+    assert!(compact.lanes.contains(&0));
+    let (out, proof) = vk
+        .prove(&witnesses[1], &compact, transparent, &mut rng)
+        .unwrap();
+    receiver
+        .verify(&out, &compact, transparent, &proof)
+        .unwrap();
+    let strong = RvCfgMode::Hiding(BinZkProfile::Standard128);
+    for (i, w) in witnesses.iter().enumerate() {
+        let (out, proof) = vk.prove(w, &policy, strong, &mut rng).unwrap();
+        assert_eq!(out, expected[i]);
+        receiver.verify(&out, &policy, strong, &proof).unwrap();
+        assert!(receiver.verify(&out, &policy, mode, &proof).is_err());
+    }
+    let proofs = witnesses.map(|w| {
+        let (out, proof) = vk.prove(&w, &policy, mode, &mut rng).unwrap();
+        (vk.vk_digest(), out, proof)
+    });
+    assert_eq!(proofs.each_ref().map(|p| p.0), [id; 3]);
+    assert!(receiver == vk);
+    for (i, (_, out, mut proof)) in proofs.into_iter().enumerate() {
+        assert_eq!(out, expected[i]);
+        receiver.verify(&out, &policy, mode, &proof).unwrap();
+        for (j, &other) in expected.iter().enumerate() {
+            if j != i {
+                assert!(receiver.verify(other, &policy, mode, &proof).is_err());
+            }
+        }
+        let mut same_len = out.clone();
+        same_len[i] ^= 1;
+        assert!(receiver.verify(&same_len, &policy, mode, &proof).is_err());
+        corruptions(&receiver, &out, &policy, mode, &mut proof);
+        println!(
+            "input {i}: {} public bytes, {} proof bytes",
+            out.len(),
+            proof.len()
+        );
+    }
+}

@@ -166,6 +166,7 @@ dreggference/web/public/*.wasm
 /rvlift/guests/elf/rv32/keccakchain
 /rvlift/guests/elf/rv32/ed25519
 /rvlift/guests/elf/rv32/ecdsa
+/dsig-v2/crates/dsig-slab/tests/data/rvlift/cfg/
 /dsig-v2/crates/dsig-slab/tests/data/rvlift/fib/
 /dsig-v2/crates/dsig-slab/tests/data/rvlift/ship/
 /dsig-v2/crates/dsig-slab/tests/data/rvlift/show/
