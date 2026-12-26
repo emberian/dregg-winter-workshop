@@ -35,6 +35,13 @@ use solana_squared_node::wire::{BinWriter, MempoolAction, PeerId, ProverOutput, 
 mod agent;
 #[path = "samasika/standing.rs"]
 mod standing;
+#[allow(dead_code)]
+#[path = "netsim/scenario.rs"]
+mod scenario;
+#[path = "samasika/storm.rs"]
+mod storm;
+
+use scenario::Weather;
 
 const TICK: u64 = 50;
 /// Milliseconds of one of L1's slots, and L1's slots in one of the producers'. One in forty is won, so there is a batch every four seconds.
@@ -61,6 +68,11 @@ fn locked(n: &NodeCore) -> &[Block] {
     &k.blocks()[..k.locked().saturating_sub(k.first()) as usize]
 }
 
+/// Producers with these stakes, in a directory of `dir`.
+fn options(stakes: &[u64], max_seqs: u64, seats: u32, dir: &std::path::Path) -> KeygenOptions {
+    KeygenOptions { max_seqs, provers: 1, producers: stakes.to_vec(), seats, slot_len: SLOT, wind_slots: 0, ..KeygenOptions::new(dir.join("net")) }
+}
+
 /// A prevote of a member that knew no quorum's prevotes for its number: the block, and the blocks that had reached the member by then.
 struct Pick {
     number: u64,
@@ -72,6 +84,11 @@ struct Pick {
 enum Event {
     Packet { from: PeerId, to: PeerId, msg: WireMsg },
     Give(PeerId, NodeIn),
+    /// A node goes down, with or without a torn log, for so long, and starts again.
+    Down(PeerId, bool, u64),
+    Up(PeerId),
+    /// A node's transaction gets to L1, and whether the node hears what came of it.
+    Lands(PeerId, L1Action, bool),
 }
 
 struct Sim {
@@ -128,6 +145,9 @@ struct Sim {
     refused: Vec<(PeerId, String)>,
     /// So many of the next evidences for L1 are lost on their way.
     evidence_lost: u32,
+    /// The longest delay of a message, if a scenario says it, and what else that does to the network.
+    delay: Option<u64>,
+    weather: Weather,
 }
 
 impl Sim {
@@ -152,11 +172,9 @@ impl Sim {
     fn staked(stakes: &[u64], max_seqs: u64, behind: Option<(u64, usize)>, seats: u32) -> Self {
         let so = std::env::var_os("SOLANA_SQUARED_SBF_SO").expect("SOLANA_SQUARED_SBF_SO names solana_squared_sbf.so");
         let dir = tempfile::tempdir().unwrap();
-        let o = KeygenOptions {
-            max_seqs, provers: 1, producers: stakes.to_vec(), seats, slot_len: SLOT, wind_slots: 0, ..KeygenOptions::new(dir.path().join("net"))
-        };
+        let o = options(stakes, max_seqs, seats, dir.path());
         let t = Instant::now();
-        let made = generate_cluster_configs(&o).unwrap();
+        let made = storm::made(&o);
         println!("keys and configurations: {:.2?}", t.elapsed());
         let mut manifest = made.manifest.clone();
         let mut accounts: Vec<(Root, Account)> = manifest.genesis_ledger().unwrap().accounts().map(|(k, a)| (*k, a.clone())).collect();
@@ -181,6 +199,7 @@ impl Sim {
             made, manifest, dir, l1, nodes: BTreeMap::new(), apart: BTreeSet::new(), queue: BTreeMap::new(), count: 0, now: 0, replies: BTreeMap::new(), asked: 0,
             alerts: vec![], acts: vec![], proposed: BTreeMap::new(), rng: 1, lost: 0, twice: 0, jumps: None, doubles: None, sign_twice: None, split: BTreeSet::new(), locked: BTreeMap::new(), locks: BTreeMap::new(), cast: BTreeMap::new(), slot_proofs: vec![], hold: false, held: vec![], together: BTreeSet::new(),
             keep: false, silent: BTreeSet::new(), letters: vec![], heard: BTreeMap::new(), picks: vec![], frames: None, refused: vec![], evidence_lost: 0,
+            delay: None, weather: Weather::default(),
         };
         let t = Instant::now();
         let n = stakes.len() as u32;
@@ -202,7 +221,8 @@ impl Sim {
         let node = NodeCore::open(&cfg, &self.manifest).unwrap_or_else(|e| panic!("{p:?} does not come up: {e}"));
         assert_eq!(node.peer_id, p);
         self.nodes.insert(p, Some(node));
-        let l1 = self.l1.observe_vault().unwrap();
+        self.weather.born.insert(p, self.now);
+        let l1 = self.seen(p);
         self.feed(p, NodeIn::L1Observed(l1));
     }
 
@@ -300,7 +320,7 @@ impl Sim {
     }
 
     fn send(&mut self, from: PeerId, to: PeerId, msg: WireMsg) {
-        if self.apart.contains(&from) || self.apart.contains(&to) || self.split.contains(&from) != self.split.contains(&to) {
+        if self.apart.contains(&from) || self.apart.contains(&to) || self.split.contains(&from) != self.split.contains(&to) || self.weather.parts(from, to) {
             return;
         }
         if self.silent.contains(&from) {
@@ -313,7 +333,7 @@ impl Sim {
             return;
         }
         for _ in 0..1 + u64::from(self.below(100) < self.twice) {
-            let when = self.now + 1 + self.below(20 + 4 * self.lost);
+            let when = self.now + 1 + self.below(self.delay.unwrap_or(20 + 4 * self.lost));
             self.at(when, Event::Packet { from, to, msg: msg.clone() });
         }
     }
@@ -408,17 +428,24 @@ impl Sim {
                     self.evidence_lost -= 1;
                     return;
                 }
-                let r = self.l1.execute_action(&a);
-                let name = format!("{a:?}").split([' ', '{', '(']).next().unwrap().to_string();
-                if std::env::var_os("CHAOS_LOG").is_some() {
-                    println!("{:>7} {p:?} {name}: {r:?}", self.now);
-                }
-                if !matches!(a, L1Action::Tidy) {
-                    self.acts.push((p, name, r));
-                }
-                let seen = self.l1.observe_vault().unwrap();
-                self.feed(p, NodeIn::L1Observed(seen));
+                self.submits(p, a);
             }
+        }
+    }
+
+    /// L1 carries out `a` of node `p`.
+    fn lands(&mut self, p: PeerId, a: &L1Action, answered: bool) {
+        let r = self.l1.execute_action(a);
+        let name = format!("{a:?}").split([' ', '{', '(']).next().unwrap().to_string();
+        if std::env::var_os("CHAOS_LOG").is_some() {
+            println!("{:>7} {p:?} {name}: {r:?}", self.now);
+        }
+        if !matches!(a, L1Action::Tidy) {
+            self.acts.push((p, name, r));
+        }
+        if answered {
+            let seen = self.seen(p);
+            self.feed(p, NodeIn::L1Observed(seen));
         }
     }
 
@@ -449,18 +476,24 @@ impl Sim {
                         self.feed(to, NodeIn::Net { from, msg });
                     }
                     Event::Give(p, input) => self.feed(p, input),
+                    Event::Down(p, torn, ms) => self.falls(p, torn, ms),
+                    Event::Up(p) if self.nodes[&p].is_none() => self.up(p),
+                    Event::Up(_) => {}
+                    Event::Lands(p, a, answered) => self.lands(p, &a, answered),
                 }
             }
             self.now = tick;
             if self.now % L1_SLOT == 0 {
                 self.l1.warp_slots(1).unwrap();
             }
-            let l1 = self.l1.observe_vault().unwrap();
+            self.weather.look(self.l1.observe_vault().unwrap());
             for p in self.nodes.keys().copied().collect::<Vec<_>>() {
+                let l1 = self.seen(p);
+                let l1_slot = l1.slot;
                 if self.now % L1_SLOT == 0 {
-                    self.feed(p, NodeIn::L1Observed(l1.clone()));
+                    self.feed(p, NodeIn::L1Observed(l1));
                 }
-                self.feed(p, NodeIn::Tick { now_ms: self.now, l1_slot: l1.slot });
+                self.feed(p, NodeIn::Tick { now_ms: self.weather.clock(p, self.now), l1_slot });
             }
         }
     }
@@ -533,7 +566,14 @@ impl Sim {
 
     /// `u` sends `lamports` to `to` on L1, `later` updates of its account from now.
     fn pay(&self, u: &SigningKey, to: [u8; 32], lamports: u64, later: u64) -> MempoolAction {
-        let (key, salt, n) = (key_of(&address(u)), [self.now, lamports, u64::from(address(u)[0]), 9], self.producer(0));
+        let n = self.producer(0);
+        self.pay_by(n, n.head().unwrap().ledger.slot + 1, u, to, lamports, later)
+    }
+
+    /// The same by the ledger that `n` has, signed for its slot `slot`.
+    fn pay_by(&self, n: &NodeCore, slot: u64, u: &SigningKey, to: [u8; 32], lamports: u64, later: u64) -> MempoolAction {
+        let (key, salt) = (key_of(&address(u)), [self.now, lamports, u64::from(address(u)[0]), 9]);
+        let account = n.head().unwrap().ledger.get(&key).unwrap().as_vk().unwrap();
         let exits = vec![Crossing::value(key_of(&to), lamports)];
         let claim = Claim::Leg {
             tx: tx_of(&salt, &exits, std::iter::once(key)),
@@ -542,8 +582,8 @@ impl Sim {
             moves: Moves::lamports(-(lamports as i64)),
             before: PLAIN,
             vk: vk_of(&VkDesc::Signer(address(u))),
-            nonce: self.account(u).nonce + later,
-            slot: n.head().unwrap().ledger.slot + 1,
+            nonce: account.nonce + later,
+            slot,
         };
         MempoolAction::TransferOrExit {
             salt,

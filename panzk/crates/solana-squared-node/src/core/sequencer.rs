@@ -32,6 +32,7 @@ use pqtr_sched::{PublishedTicketKey, TicketRelease};
 use serde_json::to_value;
 
 use super::producers::{Draws, Making, made_by};
+use super::shelf::Shelf;
 use super::roots::{self, Halves, Roots, Task};
 use super::{
     Body, Digest, opening_of,     BlindBatch, BlindCert, Block, BroadcastTarget, Certificate, Common, DeskState, Effects, KEPT, L1Action, NodeEffect, PeerId, ProverJob, ProverOutput, ReplayState,
@@ -74,6 +75,8 @@ const LEAST_L1_SLOT_MS: u64 = 200;
 const MOST_GATHERED_MS: u64 = 30_000;
 /// Requests that wait for the next draft, at most.
 const MOST_WAITING: usize = 4_096;
+/// What the answer to a request begins with that this node cannot say came to nothing.
+pub const MAY_HAVE_RUN: &str = "it may have run";
 /// How long somebody waits for the members' keys of a ticket, which they send at once when they are up.
 const MOST_ASKED_MS: u64 = 60_000;
 /// Rounds that the last batch of an epoch waits for the members of whom a quorum need not wait.
@@ -533,6 +536,8 @@ pub(super) struct Sequencer {
     key_asks: Vec<(u64, u64, u8, u32, u64)>,
     keys_ms: u64,
     strips: BTreeMap<u64, WireMsg>,
+    /// The same on the disk, each from before L1 has it. The members need a batch to go on from, and if they all went down before it reached one of them nobody else would have it.
+    published: Shelf,
     /// The last locked batches with what opened their orders under slot encryption, for light clients.
     opened: BTreeMap<u64, WireMsg>,
     /// Where there are many producers.
@@ -572,6 +577,8 @@ pub(super) struct Sequencer {
     stock: Stock,
     columns: BTreeMap<u32, BTreeMap<usize, SingleUseTicketColumn>>,
     ticket_asks: Vec<(u64, u32, u64)>,
+    /// Requests that may have run where this node does not see it, and why it does not. One that it takes into a draft has not, by the state that the draft is of.
+    unsure: BTreeMap<u64, String>,
 }
 
 /// The inputs of the batch that is made next. The members sign them ([`crate::anchor`]), and once a quorum has, they give what opens the orders' sum and the envelopes ([`crate::inputs`]).
@@ -733,6 +740,7 @@ impl Sequencer {
             key_asks: vec![],
             keys_ms: 0,
             strips: BTreeMap::new(),
+            published: Shelf::open(cfg.wal_dir.join("published"))?,
             opened: BTreeMap::new(),
             turn,
             begun: Some(begun),
@@ -755,6 +763,7 @@ impl Sequencer {
             opened_tickets: replay.ggm_ticket_releases.values().flat_map(|r| r.1.iter().map(|t| t.1)).collect(),
             summed: replay.flow_opened,
             columns: BTreeMap::new(),
+            unsure: BTreeMap::new(),
             ticket_asks: vec![],
         })
     }
@@ -906,11 +915,17 @@ impl Sequencer {
         let mut out = vec![];
         // What the faucet and the house pay is made by whoever has their keys. All else goes to every producer.
         let paid = matches!(a, MempoolAction::ShieldedFaucet { .. } | MempoolAction::Market { act: MarketAct::Fund { .. } });
-        if self.turn.is_some() && !paid && !matches!(a, MempoolAction::ReserveBlindTicket { .. }) {
-            out.push(to_all(BroadcastTarget::AllProducers, WireMsg::GossipAction { action: a.clone() }));
-        }
+        let others = (self.turn.is_some() && !paid && !matches!(a, MempoolAction::ReserveBlindTicket { .. })).then(|| a.clone());
         self.queue.push_back(Waits::new((Some(req_id), a)));
         out.extend(self.take(c)?);
+        // What is refused here at once goes to nobody: it would run with another, and its sender was told that it does not.
+        let refused = out.iter().any(|e| matches!(e, NodeEffect::RpcReply { req_id: id, resp: RpcResponse::Err(_) } if *id == req_id));
+        if let Some(action) = others.filter(|_| !refused) {
+            if self.queue.iter().chain(self.checking.values()).any(|w| w.req_id == Some(req_id)) {
+                self.unsure.insert(req_id, "the other producers have it as well".into());
+            }
+            out.push(to_all(BroadcastTarget::AllProducers, WireMsg::GossipAction { action }));
+        }
         Ok(out)
     }
 
@@ -961,7 +976,7 @@ impl Sequencer {
                 _ => self.act(c, req_id, a.clone()).map(|()| None),
             };
             match r {
-                Ok(None) => {}
+                Ok(None) => drop(req_id.map(|id| self.unsure.remove(&id))),
                 Ok(Some(v)) => out.extend(tell(req_id, Ok(v))),
                 // It is in the next batch, and this one is closed. What has no room in a batch of its own has none in any.
                 Err(e) if e.starts_with(NO_ROOM) && self.draft.as_ref().is_some_and(|d| !d.is_empty()) => {
@@ -969,7 +984,11 @@ impl Sequencer {
                     moved.extend(own);
                     held.push_back(Waits { req_id, action: a, rounds });
                 }
-                Err(e) => out.extend(tell(req_id, Err(e))),
+                Err(e) => {
+                    // Whoever hears that it was refused signs another in its place.
+                    let why = req_id.and_then(|id| self.unsure.remove(&id));
+                    out.extend(tell(req_id, Err(why.map_or(e.clone(), |w| format!("{MAY_HAVE_RUN}: {w}. Look at the account before it is signed again. Here it is refused: {e}")))));
+                }
             }
         }
         self.queue = held;
@@ -2086,6 +2105,9 @@ impl Sequencer {
         let waiting = self.unmade(&mut out);
         self.queue.extend(waiting.into_iter().map(Waits::new));
         let seq = state.seq;
+        let why = format!("this node went on from the state before batch {seq}, and has not seen what is in the batches from {} on", self.head.seq);
+        let ids = self.queue.iter().chain(self.checking.values()).filter_map(|w| w.req_id);
+        ids.for_each(|id| drop(self.unsure.insert(id, why.clone())));
         // What this node made and promised before is settled, or the batches after it would not be there.
         self.behind.clear();
         match by.and_then(|s| Some((s, s.script.clone()?))) {
@@ -2710,6 +2732,7 @@ impl Sequencer {
             script: Some(q.a.script.to_bytes()),
             shown: c.shown(&q.a.tape.claims, &q.a.proofs)?,
         };
+        self.published.put(&strip, true)?;
         let msg = strip.to_msg();
         let mut out: Effects = [BroadcastTarget::AllProducers, BroadcastTarget::AllCommittee, BroadcastTarget::AllLightClients, BroadcastTarget::AllWatchtowers, BroadcastTarget::AllProvers]
             .into_iter()
@@ -2744,13 +2767,18 @@ impl Sequencer {
         Ok(out)
     }
 
+    /// Batch `seq` as this node published it, also before it last started.
+    fn strip(&self, seq: u64) -> Option<WireMsg> {
+        self.strips.get(&seq).cloned().or_else(|| Some(self.published.get(seq)?.to_msg()))
+    }
+
     /// Ask again for signatures that did not come, and submit the batch that L1 waits for.
     fn push(&mut self, c: &mut Common) -> Result<Effects, String> {
         let mut out = vec![];
         let late = self.behind.iter().find(|(_, q)| q.cert.is_none()).filter(|(_, q)| q.settled.is_some() && c.now_ms.saturating_sub(q.sent_ms) >= c.retry_ms());
         if let Some((seq, q)) = late.map(|(s, q)| (*s, q.release.clone())) {
             // What a member that was away lacks: the batch before, and this one's lock. It asks for those before by itself.
-            let before = seq.checked_sub(1).and_then(|s| self.strips.get(&s)).cloned();
+            let before = seq.checked_sub(1).and_then(|s| self.strip(s));
             let missing: Vec<u32> = (0..c.roster.len() as u32).filter(|i| !self.behind[&seq].signatures.contains_key(i)).collect();
             for i in missing {
                 out.extend(before.iter().cloned().chain([q.clone()]).map(|m| send(PeerId::Committee(i), m)));
@@ -2884,6 +2912,7 @@ impl Sequencer {
             wal.append(&step).map_err(|e| e.to_string())?;
             let whole = q.after.whole.map(|_| after.clone());
             self.behind.pop_first();
+            self.published.drop_batches((seq + 1).saturating_sub(KEPT as u64));
             self.moved_ms = c.now_ms;
             self.open = self.open.saturating_sub(u128::from(var));
             if let Some(d) = &mut self.desk {
@@ -2967,7 +2996,7 @@ impl Sequencer {
                 PeerId::Prover(by) => self.on_output(c, by, output),
                 _ => Err("proofs come from provers".into()),
             },
-            WireMsg::SampleDa { seq, .. } => Ok(self.strips.get(&seq).map(|m| send(from, m.clone())).into_iter().collect()),
+            WireMsg::SampleDa { seq, .. } => Ok(self.strip(seq).map(|m| send(from, m)).into_iter().collect()),
             WireMsg::FetchAdmission { floor_hex, circuit_hex } => c.admission(from, &floor_hex, &circuit_hex),
             WireMsg::PolkaReached { polka_cert_hex } if self.turn.is_some() => {
                 let mut out = self.hear_polka(c, from, &wire::decode_blind_cert(&unhex("a certificate", &polka_cert_hex)?).ok_or("not a certificate")?)?;

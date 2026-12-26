@@ -136,6 +136,11 @@ impl Sim {
     fn envelope(&mut self, plain: &[u8]) -> (u32, MempoolAction) {
         let id = self.ask(SEQ, RpcRequest::GetTicket);
         let v = self.told(id).unwrap();
+        self.enclose(&v, plain)
+    }
+
+    /// The same under the ticket that the sequencer gave in its answer `v`.
+    pub(super) fn enclose(&self, v: &Value, plain: &[u8]) -> (u32, MempoolAction) {
         let slab = self.c.manifest.ticket_slab.as_ref().unwrap().slab().unwrap();
         let setup = Setup::new_single_use(slab.seed, slab.roots.len()).unwrap();
         let ticket = v["ticket"].as_u64().unwrap() as u32;

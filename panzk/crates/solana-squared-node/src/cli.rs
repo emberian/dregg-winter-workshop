@@ -904,6 +904,8 @@ pub struct KeygenOptions {
     pub gated_pool: bool,
     /// Tickets that are used once ([`crate::tickets`]), a power of two; zero for a network without them. Every member makes its keys of all of them when it starts.
     pub tickets: u32,
+    /// What every key is drawn from, for a simulation that has to come out the same again: whoever knows it has all of them. `None`, as it is anywhere else: the system's randomness.
+    pub drawn: Option<[u8; 32]>,
     /// Seat-vouched `dregg-onion` relays: `None` defaults to `2` when `n >= 3`, `Some(0)` disables relays, `Some(2)` requires `n >= 3`.
     pub relays: Option<u8>,
 }
@@ -947,6 +949,7 @@ impl KeygenOptions {
             gated_pool: false,
             tickets: 256,
             relays: None,
+            drawn: None,
         }
     }
 }
@@ -1053,14 +1056,14 @@ pub(crate) fn fresh_secret() -> Result<[u8; 32], String> {
 /// Members whose shares of a sum need nothing dealt for each batch (`FlowKeyDeal::deal_seeded`), at the most.
 const MOST_FLOW: u32 = 10;
 
-/// Deal the key that orders of the flow curve are encrypted to among `n` members: each one's share is a file of its own among the keys, and all of it is drawn here from the system's randomness.
+/// Deal the key that orders of the flow curve are encrypted to among `n` members: each one's share is a file of its own among the keys, and all of it is drawn from `seed`.
 /// Whoever runs this has all the shares until the hosts have theirs, as it has the members' other keys. `None`: too many members.
-fn flow_key(n: u32, keys: &Path) -> Result<Option<String>, String> {
+fn flow_key(seed: [u8; 32], n: u32, keys: &Path) -> Result<Option<String>, String> {
     if n > MOST_FLOW {
         return Ok(None);
     }
     let n = n as usize;
-    let deal = FlowKeyDeal::deal_seeded(fresh_secret()?, n, FlowKeyDeal::default_supermajority_threshold(n), 0, 0).map_err(|e| format!("the flow key: {e:?}"))?;
+    let deal = FlowKeyDeal::deal_seeded(seed, n, FlowKeyDeal::default_supermajority_threshold(n), 0, 0).map_err(|e| format!("the flow key: {e:?}"))?;
     for s in &deal.seat_secrets {
         crate::config::write_private(&keys.join(format!("committee-{}.flow.key", s.seat)), &s.to_bytes().ok_or("a share that is good for one batch")?)?;
     }
@@ -1139,8 +1142,12 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
         return Err(format!("{} has a network already, and its keys are not written over", dir.display()));
     }
 
+    if o.drawn.is_some() && o.l1_rpc_url.is_some() {
+        return Err("keys that are drawn from what somebody knows are for a simulation, which has its L1 inside".into());
+    }
+    let fresh = |what: &str| o.drawn.map_or_else(fresh_secret, |d| Ok(*blake3::keyed_hash(&d, what.as_bytes()).as_bytes()));
     let secret = |name: &str| -> Result<[u8; 32], String> {
-        let s = fresh_secret()?;
+        let s = fresh(name)?;
         write_secret_0600(keys_dir.join(name), &s)?;
         Ok(s)
     };
@@ -1168,7 +1175,7 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
     };
     let members = (0..n).map(member).collect::<Result<Vec<_>, String>>()?;
 
-    let salt = fresh_secret()?[..8].try_into().expect("8 bytes");
+    let salt = fresh("salt")?[..8].try_into().expect("8 bytes");
     let namespace = dsig_solana_wire::ledger_name::namespace(salt, &ledger_code(&o.execution, PROFILE, &o.programs)?);
     let vault = vault_address(&program_id, &authority, &namespace);
     let addresses: Vec<[u8; 32]> = members.iter().map(|(k, _)| k.verifying_key().to_bytes()).collect();
@@ -1209,8 +1216,8 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
         })?,
     };
     // Quorum input sealing (`AnchorSeal`) binds batch inputs under > 2/3 stake before any GGM ticket or FlowCurve batch share opens, on both single-sequencer and multi-seat networks.
-    let ticket_slab = (o.tickets != 0 && crate::tickets::takes(&roster)).then(|| crate::tickets::keygen(&roster, &secrets, fresh_secret()?, o.tickets)).transpose()?;
-    let slot_keys = takes.then(|| crate::slots::keygen(&roster, &seating, &secrets, fresh_secret()?, &dir.join("slot-keys"))).transpose()?;
+    let ticket_slab = (o.tickets != 0 && crate::tickets::takes(&roster)).then(|| crate::tickets::keygen(&roster, &secrets, fresh("tickets")?, o.tickets)).transpose()?;
+    let slot_keys = takes.then(|| crate::slots::keygen(&roster, &seating, &secrets, fresh("slot keys")?, &dir.join("slot-keys"))).transpose()?;
 
     let url = |port: u16| format!("http://127.0.0.1:{port}");
     let entry = |(i, stake): (u32, &u64)| {
@@ -1223,11 +1230,11 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
         })
     };
     let list = (0..).zip(&o.producers).map(entry).collect::<Result<Vec<_>, _>>()?;
-    let producers = (!list.is_empty()).then_some(ProducersConfig { seed_hex: hex::encode(fresh_secret()?), list });
+    let producers = (!list.is_empty()).then_some(ProducersConfig { seed_hex: hex::encode(fresh("the first epoch's seed")?), list });
     let proved = matches!(o.execution, L1ExecutionKind::L1ZkProof { .. });
     let has_pool = o.pool && o.execution != L1ExecutionKind::StepLedgerRun;
     let pool = GenesisPoolConfig {
-        flow_epoch_key_hex: has_pool.then(|| flow_key(n, &keys_dir)).transpose()?.flatten(),
+        flow_epoch_key_hex: has_pool.then(|| flow_key(fresh("flow key")?, n, &keys_dir)).transpose()?.flatten(),
         pool_address_hex: hex::encode(POOL),
         notes_address_hex: hex::encode(NOTES),
         faucet_pubkey_hex: hex::encode(faucet),

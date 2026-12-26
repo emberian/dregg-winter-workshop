@@ -1,0 +1,397 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Scenarios ([`super::scenario`]) of five producers with unequal stakes.
+//!
+//!     SOLANA_SQUARED_SBF_SO=solana_squared_sbf.so CHAOS_SEEDS=0..200 cargo test -p solana-squared-node --test samasika_consensus storm::sweep -- --ignored --nocapture
+
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+use super::scenario::{self, Came, Family, Kind, MOST, Scenario, Sealed, Step, Told, UNIT, Way, World};
+use super::*;
+
+/// The slots of the producers that go by without a winner less than once in 2^40 times, when all the stake is there: one is won with a chance of 1 in 40, and (39/40)^1096 is less than that.
+const DRY: u64 = 1_096;
+
+const PAYERS: std::ops::Range<usize> = 0..4;
+const SEALER: usize = 4;
+const AFTER: usize = 5;
+
+impl Sim {
+    /// L1 as node `p` sees it.
+    pub(super) fn seen(&self, p: PeerId) -> L1VaultSnapshot {
+        self.weather.seen(p).unwrap_or_else(|| self.l1.observe_vault().unwrap())
+    }
+
+    /// Node `p` sends L1 a transaction.
+    pub(super) fn submits(&mut self, p: PeerId, a: L1Action) {
+        // The weather draws from the simulation's own numbers.
+        let w = std::mem::take(&mut self.weather);
+        let way = w.way(|n| self.below(n));
+        self.weather = w;
+        match way {
+            Way::Lost => self.acts.push((p, "lost".into(), Err("lost".into()))),
+            Way::Lands { late: 0, answered } => self.lands(p, &a, answered),
+            Way::Lands { late, answered } => self.at(self.now + L1_SLOT * late, Event::Lands(p, a, answered)),
+        }
+    }
+
+    /// Node `p` goes down for `ms`, if it is up. What its own threads were at is lost with it.
+    pub(super) fn falls(&mut self, p: PeerId, torn: bool, ms: u64) {
+        if self.nodes.insert(p, None).flatten().is_none() {
+            return;
+        }
+        self.queue.retain(|_, e| !matches!(e, Event::Give(q, _) if *q == p));
+        if torn {
+            let dir = self.dir.path().join(format!("{p:?}"));
+            scenario::tear(dir, |n| self.below(n));
+        }
+        self.at(self.now + ms, Event::Up(p));
+    }
+}
+
+/// A request, whom it was sent to, and since when that one was up.
+#[derive(Clone, Copy)]
+struct Asked {
+    id: u64,
+    to: PeerId,
+    born: u64,
+}
+
+struct Payment {
+    user: usize,
+    number: usize,
+    action: MempoolAction,
+    asked: Vec<Asked>,
+    stale: bool,
+}
+
+struct Blind {
+    number: usize,
+    fees: [u64; 2],
+    asked: Asked,
+}
+
+/// Networks whose keys are drawn from a number, so that the same producers win the same slots whenever a seed is run again. A scenario has a copy of the one of its seed: beside a key is what it signed.
+#[derive(Default)]
+struct Made([OnceLock<(GeneratedCluster, tempfile::TempDir)>; 4]);
+
+thread_local! {
+    /// The network that the next [`Sim`] here has a copy of, if it is not to have new keys.
+    static NEXT: RefCell<Option<GeneratedCluster>> = const { RefCell::new(None) };
+}
+
+/// The keys and configurations by `o`, or those that a scenario has for its simulation.
+pub(super) fn made(o: &KeygenOptions) -> GeneratedCluster {
+    let Some(of) = NEXT.take() else { return generate_cluster_configs(o).unwrap() };
+    let (from, to) = (of.network.parent().unwrap(), o.out_dir.clone());
+    std::fs::create_dir_all(&to).unwrap();
+    copied(from, &to.canonicalize().unwrap(), from, &to.canonicalize().unwrap());
+    let there = |p: &PathBuf| to.canonicalize().unwrap().join(p.strip_prefix(from).unwrap());
+    let all = |l: &[PathBuf]| l.iter().map(there).collect();
+    GeneratedCluster {
+        manifest: of.manifest.clone(), keys_dir: there(&of.keys_dir), network: there(&of.network), sequencer: there(&of.sequencer), producers: all(&of.producers), committee: all(&of.committee),
+        provers: all(&of.provers), watchtower: there(&of.watchtower), light_client: there(&of.light_client), cluster: there(&of.cluster),
+    }
+}
+
+/// Copy the files of `dir` to `to`. A configuration that names a file below `was` names the one below `is`.
+fn copied(dir: &Path, to: &Path, was: &Path, is: &Path) {
+    for e in std::fs::read_dir(dir).unwrap().map(Result::unwrap) {
+        let (from, to) = (e.path(), to.join(e.file_name()));
+        if from.is_dir() {
+            std::fs::create_dir_all(&to).unwrap();
+            copied(&from, &to, was, is);
+        } else if from.extension().is_some_and(|x| x == "toml") {
+            std::fs::write(&to, std::fs::read_to_string(&from).unwrap().replace(was.to_str().unwrap(), is.to_str().unwrap())).unwrap();
+        } else {
+            std::fs::copy(&from, &to).unwrap();
+        }
+    }
+}
+
+impl Made {
+    fn of(&self, seed: u64) -> GeneratedCluster {
+        let n = seed as usize % self.0.len();
+        let make = || {
+            let dir = tempfile::tempdir().unwrap();
+            let o = options(&STAKES, 96, 5, dir.path());
+            (generate_cluster_configs(&KeygenOptions { drawn: Some([n as u8 + 1; 32]), lease_slots: Kind::Producers.lease(), ..o }).unwrap(), dir)
+        };
+        self.0[n].get_or_init(make).0.clone()
+    }
+}
+
+struct Storm {
+    s: Sim,
+    sender: SlotSender,
+    paid: Vec<Payment>,
+    blind: Vec<Blind>,
+    given: BTreeMap<usize, u64>,
+    told: Told,
+    /// What L1 has staked and waits for it to be given back.
+    bonds: u64,
+}
+
+impl Storm {
+    fn count(&mut self, what: &'static str) {
+        *self.told.entry(what).or_default() += 1;
+    }
+
+    /// The producer that is up and has the most batches.
+    fn best(&self) -> Option<PeerId> {
+        self.s.nodes.iter().filter(|(p, _)| matches!(p, PeerId::Producer(_))).filter_map(|(p, n)| Some((n.as_ref()?.head()?.seq, *p))).max().map(|b| b.1)
+    }
+
+    fn node(&self, p: PeerId) -> &NodeCore {
+        self.s.nodes[&p].as_ref().unwrap()
+    }
+
+    fn ask(&mut self, to: PeerId, req: RpcRequest) -> Asked {
+        Asked { born: self.s.weather.born[&to], to, id: self.s.ask(to, req) }
+    }
+
+    fn waits(&self, a: &Asked) -> bool {
+        !self.s.replies.contains_key(&a.id) && self.s.weather.born[&a.to] == a.born
+    }
+
+    fn came(&self, asked: &[Asked]) -> Came {
+        Came::of(&asked.iter().map(|a| self.s.replies.get(&a.id)).collect::<Vec<_>>())
+    }
+
+    fn number(&self, user: usize) -> Option<usize> {
+        let n = if user == SEALER { self.blind.len() } else { self.paid.iter().filter(|p| p.user == user).count() };
+        (n < MOST).then_some(n)
+    }
+
+    /// Somebody who makes batches and is up.
+    fn someone(&mut self) -> Option<PeerId> {
+        let up: Vec<_> = (0..STAKES.len() as u32).map(PeerId::Producer).filter(|p| self.s.nodes[p].is_some()).collect();
+        (!up.is_empty()).then(|| up[self.s.below(up.len() as u64) as usize])
+    }
+
+    fn pay(&mut self, user: usize, stale: bool) {
+        let (Some(number), Some(best), Some(to)) = (self.number(user), self.best(), self.someone()) else { return self.count("nobody to ask") };
+        let later = self.paid.iter().filter(|p| p.user == user && p.asked.iter().any(|a| self.waits(a))).count() as u64;
+        let slot = self.node(best).head().unwrap().ledger.slot + 1;
+        let slot = if stale { slot.saturating_sub(1 + self.s.below(3)) } else { slot };
+        let action = self.s.pay_by(self.node(best), slot, &super::user(user), [0x20 + user as u8; 32], UNIT << number, later);
+        let asked = vec![self.ask(to, RpcRequest::SubmitAction { action: action.clone() })];
+        self.paid.push(Payment { user, number, action, asked, stale });
+        self.count(if stale { "stale" } else { "payments" });
+    }
+
+    /// Seal an order to the round that is open, with nothing asked for before but the columns.
+    fn seal(&mut self) {
+        let (Some(number), Some(to)) = (self.number(SEALER).filter(|n| *n < 6), self.best()) else { return };
+        if self.blind.iter().any(|b| self.waits(&b.asked)) {
+            return;
+        }
+        let a = self.ask(to, RpcRequest::GetSlotColumns);
+        let status = self.node(to).status();
+        let Some(Ok(columns)) = self.s.replies.get(&a.id).cloned() else { return self.count("rounds that were not open") };
+        if status["slot_orders"].is_null() {
+            return self.count("rounds that were not open");
+        }
+        let (u, n) = (super::user(SEALER), self.node(to));
+        let p = |k: &str| status["prices"][k].as_u64().unwrap();
+        let asks = Asks { bits: transfer_bits(1, 1), tip: 10, prices: Prices { byte: p("byte"), bit: p("bit"), margin: p("margin") } };
+        let (head, inst) = (n.head().unwrap(), n.env().inst);
+        let (slot, nonce) = (head.ledger.slot + 1, head.ledger.get(&key_of(&address(&u))).unwrap().as_vk().unwrap().nonce);
+        let hidden = self.s.pay_by(n, slot, &u, [0x20 + SEALER as u8; 32], UNIT << number, 1);
+        let by = Payer { key: &u, account: key_of(&address(&u)), commitment: PLAIN, nonce, slot };
+        let (lane, ticket, ct) = self.sender.seal(&columns, &address(&u), &blind_payload(&hidden)).unwrap();
+        let bytes = ct.len();
+        let o = self.sender.order(&inst, &by, &asks, (lane, ticket, ct)).unwrap();
+        let fees = slot_fees(&asks.prices, status["slot_orders"]["key_set_bytes"].as_u64().unwrap(), bytes, asks.bits, asks.tip).unwrap();
+        let mut w = BinWriter::new();
+        write_sealed_order(&mut w, &o);
+        let action = MempoolAction::SubmitBlindOrder { lane_hex: hex::encode(lane.bytes()), order_wire_hex: hex::encode(w.finish()) };
+        let asked = self.ask(to, RpcRequest::SubmitAction { action });
+        self.blind.push(Blind { number, fees, asked });
+        self.count("sealed orders");
+    }
+
+    /// Whether the vault is stopped for good by its window.
+    fn is_over(&self) -> bool {
+        let v = self.s.l1.observe_vault().unwrap();
+        let block = self.best().and_then(|p| locked(self.node(p)).iter().find(|b| b.seq == v.seq).cloned());
+        let body = block.and_then(|b| self.s.live().find_map(|(_, n)| n.body(&b.batch).map(|b| solana_squared_node::book::PublicPart::from_bytes(&b.public).unwrap())));
+        scenario::is_over(&v, body.map(|p| p.inbox + p.deposits.len() as u64))
+    }
+
+    /// What is not done yet: L1 has to have the first `n` batches, and everybody one chain.
+    fn owes(&self, n: u64) -> Option<String> {
+        let v = self.s.l1.observe_vault().unwrap();
+        if v.inbox < v.deposits_total_count {
+            return Some(format!("{} entries of L1's queue wait", v.deposits_total_count - v.inbox));
+        }
+        if v.seq < n {
+            return Some(format!("L1 has {} batches of {n}", v.seq));
+        }
+        let waiting = self.paid.iter().flat_map(|p| &p.asked).chain(self.blind.iter().map(|b| &b.asked)).filter(|a| self.waits(a)).count();
+        if waiting > 0 {
+            return Some(format!("{waiting} requests have no answer"));
+        }
+        (!self.s.agree()).then(|| "there is no one chain and state".into())
+    }
+
+    /// Wait until L1 has all that is made now, and nobody waits for anything. A slot is won in [`DRY`] of them, and L1 has another batch at the latest a lease after it is made.
+    fn rests(&mut self, when: &str) {
+        let made = self.s.live().filter_map(|n| n.1.chain()).map(|k| k.locked()).max().unwrap();
+        let most = (DRY * SLOT + self.s.manifest.lease_slots) * L1_SLOT;
+        let (mut at, mut moved) = (self.s.settled(), self.s.now);
+        let begun = self.s.now;
+        while let Some(what) = self.owes(made) {
+            if self.s.settled() != at {
+                (at, moved) = (self.s.settled(), self.s.now);
+            }
+            // The chain goes on by itself, so one who waits for something else waits no longer than for a few batches.
+            if self.s.now - moved > most || self.s.now - begun > 4 * most {
+                let all: String = self.s.live().map(|(p, n)| format!("\n{p:?}: {}", n.status())).collect();
+                panic!("{when} L1 has had batch {at} for {} ms, after {} ms, and {what}{all}", self.s.now - moved, self.s.now - begun);
+            }
+            self.s.run(TICK);
+            self.s.weather.now = self.s.now;
+        }
+    }
+
+    fn spent(&self, user: usize) -> (u64, u64) {
+        let had = 100 * SOL + self.given.get(&user).copied().unwrap_or(0);
+        let (a, has) = (self.s.account(&super::user(user)), self.s.lamports(&super::user(user)));
+        (a.nonce, had.checked_sub(has).unwrap_or_else(|| panic!("user {user} has {has} lamports and was given {had}")))
+    }
+
+    fn accounts(&mut self) {
+        for user in PAYERS.chain([AFTER]) {
+            let (nonce, spent) = self.spent(user);
+            let ran = scenario::ran(user, nonce, spent);
+            let mine: Vec<_> = self.paid.iter().filter(|p| p.user == user).collect();
+            assert!(ran.iter().all(|n| mine.iter().any(|p| p.number == *n)), "user {user} never made payments {ran:?}");
+            for p in mine {
+                let (came, did) = (self.came(&p.asked), ran.contains(&p.number));
+                let ok = came == Came::Open || (came == Came::Ran) == did;
+                assert!(ok && !(p.stale && did), "payment {} of user {user} {}: {came:?}, stale {}, {:?}", p.number, if did { "ran" } else { "did not run" }, p.stale, p.asked.iter().map(|a| self.s.replies.get(&a.id)).collect::<Vec<_>>());
+            }
+            *self.told.entry("payments that ran").or_default() += ran.len() as u64;
+        }
+        let (nonce, spent) = self.spent(SEALER);
+        let all: Vec<Sealed> = self.blind.iter().map(|b| Sealed { came: self.came(&[b.asked]), number: b.number, fees: b.fees.to_vec() }).collect();
+        *self.told.entry("orders that ran").or_default() += scenario::orders(SEALER, nonce, spent, &all);
+    }
+}
+
+impl World for Storm {
+    type Made = Made;
+
+    fn begin(of: &Scenario, made: &Made) -> Self {
+        NEXT.set(Some(made.of(of.seed)));
+        let mut s = Sim::new();
+        s.rng = of.seed.wrapping_mul(7_919).wrapping_add(3);
+        s.weather.drift = Some(of.drift.iter().copied().collect());
+        let v = s.l1.observe_vault().unwrap();
+        Storm { sender: SlotSender::new(&s.manifest).unwrap(), bonds: v.staked + v.unbonding, s, paid: vec![], blind: vec![], given: BTreeMap::new(), told: Told::new() }
+    }
+
+    fn now(&self) -> u64 {
+        self.s.now
+    }
+
+    fn pass(&mut self, ms: u64) {
+        self.s.run(ms);
+    }
+
+    fn does(&mut self, step: &Step) {
+        let payer = |n: u64| PAYERS.start + n as usize % PAYERS.len();
+        match step {
+            Step::Pay(u) => self.pay(payer(*u), false),
+            Step::Stale(u) => self.pay(payer(*u), true),
+            Step::Again(n) => {
+                if let (false, Some(to)) = (self.paid.is_empty(), self.someone()) {
+                    let n = *n as usize % self.paid.len();
+                    let a = self.ask(to, RpcRequest::SubmitAction { action: self.paid[n].action.clone() });
+                    self.paid[n].asked.push(a);
+                    self.count("sent again");
+                }
+            }
+            Step::Blind(_) => self.seal(),
+            Step::Deposit { user, lamports } => {
+                let user = payer(*user);
+                self.s.l1.deposit(*lamports, &solana_key(&address(&super::user(user))), None).unwrap();
+                *self.given.entry(user).or_default() += lamports;
+                self.count("deposits");
+            }
+            Step::Down { who, torn, after, ms } => {
+                for p in who {
+                    self.s.at(self.s.now + after, Event::Down(*p, *torn, *ms));
+                }
+                self.count(if who.len() == self.s.nodes.len() { "everybody down" } else if who.len() > 1 { "several down" } else { "one down" });
+            }
+            Step::Net { delay, drop, double } => (self.s.delay, self.s.lost, self.s.twice) = (Some(*delay), *drop, *double),
+            // The tests of these are the other network's: here nobody gives a ticket, and one round is one producer's try.
+            Step::Trade { .. } | Step::Envelope(_) | Step::Dies { .. } | Step::Rival(_) => {}
+            Step::Wall { .. } | Step::L1 { .. } | Step::Behind { .. } => {
+                self.s.weather.takes(step);
+                self.count("walls and L1");
+            }
+        }
+    }
+
+    fn watch(&mut self) {
+        self.s.weather.now = self.s.now;
+    }
+
+    fn judge(mut self) -> Told {
+        (self.s.delay, self.s.lost, self.s.twice) = (None, 0, 0);
+        self.s.weather.clears();
+        self.s.queue.retain(|_, e| !matches!(e, Event::Down(..)));
+        let down: Vec<PeerId> = self.s.nodes.iter().filter(|n| n.1.is_none()).map(|n| *n.0).collect();
+        down.into_iter().for_each(|p| self.s.up(p));
+        let calm = self.s.now;
+        if self.is_over() {
+            self.count("stopped by the window");
+            check_chain(&self.s);
+            return self.told;
+        }
+        self.rests("in the calm after the storm");
+        *self.told.entry("ms to rest").or_default() += self.s.now - calm;
+
+        // It goes on.
+        let mut ran = false;
+        for _ in 0..5 {
+            self.pay(AFTER, false);
+            self.rests("after all was settled");
+            ran = self.came(&self.paid.last().unwrap().asked) == Came::Ran;
+            if ran {
+                break;
+            }
+        }
+        // One that is signed for a slot that another block took is refused, so there may be more than one try.
+        assert!(ran, "no payment runs after all was settled: {:?}", self.s.replies.get(&self.paid.last().unwrap().asked[0].id));
+        check_chain(&self.s);
+        self.accounts();
+        assert!(self.s.acts.iter().all(|a| !a.1.starts_with("Slash")), "{:?}", self.s.acts);
+        let v = self.s.l1.observe_vault().unwrap();
+        assert_eq!((v.staked + v.unbonding, v.frozen), (self.bonds, false), "somebody lost a stake");
+        *self.told.entry("batches").or_default() += v.seq;
+        self.told
+    }
+}
+
+/// What failed once.
+#[test]
+fn what_failed_before() {
+    scenario::drive::<Storm>(Family::Producers, scenario::kept(Family::Producers));
+}
+
+/// Scenarios that nobody has seen: others for every change of the code. One that fails goes into `../netsim/kept.tsv` with what mends it.
+#[test]
+fn some_that_nobody_has_seen() {
+    scenario::drive::<Storm>(Family::Producers, scenario::fresh(Family::Producers, 6));
+}
+
+#[test]
+#[ignore = "a sweep: CHAOS_SEEDS=<first>..<past the last>"]
+fn sweep() {
+    scenario::drive::<Storm>(Family::Producers, scenario::asked(Family::Producers));
+}

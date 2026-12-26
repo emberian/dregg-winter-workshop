@@ -114,6 +114,14 @@ impl Shelf {
         let _ = fs::remove_file(self.path(seq, "script"));
     }
 
+    /// Remove all of the batches before `from`.
+    pub(super) fn drop_batches(&self, from: u64) {
+        for seq in self.numbers().into_iter().filter(|n| *n < from) {
+            self.drop_script(seq);
+            let _ = fs::remove_file(self.path(seq, "batch"));
+        }
+    }
+
     /// Remove the scripts of the batches before `from`. One that stays costs room and nothing else.
     pub(super) fn drop_scripts(&self, from: u64) {
         (self.scripts.get()..from).for_each(|seq| self.drop_script(seq));
@@ -149,6 +157,9 @@ mod tests {
         assert!(shelf.has_script(12));
         shelf.drop_scripts(13);
         assert_eq!(shelf.get(12).unwrap().script, None);
+        shelf.put(&Strip { header: Header { seq: 11, ..header }, ..s.clone() }, true).unwrap();
+        shelf.drop_batches(12);
+        assert!(shelf.numbers() == [12] && !shelf.has_script(11));
         // One that is cut short is as one that is missing.
         let path = shelf.path(12, "batch");
         let whole = fs::read(&path).unwrap();

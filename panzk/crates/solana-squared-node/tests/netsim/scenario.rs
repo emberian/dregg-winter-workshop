@@ -1,0 +1,621 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! What happens to a network that nobody wrote a script for: a list of timed steps, drawn from a seed. Users pay, trade and seal orders while nodes go down, are cut off, have clocks of their own and see
+//! L1 late. Then the network is left alone, and has to have done what it owes.
+//!
+//! A [`Scenario`] is a value: it is printed when it fails, its seed makes it again for as long as this file draws what it draws today, and [`shrink`] leaves the steps out that a failure does not need.
+//! What failed once is kept as it was, whole, in `kept.tsv`. What a step does to a network, and what is asked of the
+//! network in the end, is of each kind of network ([`World`]): `storm.rs` beside this file for the sequencer and its committee, `../samasika/storm.rs` for the producers.
+//!
+//!     CHAOS_SEED=17                  that scenario alone, with what it is
+//!     CHAOS_SEED=17 CHAOS_SHRINK=1   and the fewest of its steps that still fail
+//!     CHAOS_SCENARIO=a.json          the scenario in that file, as a failure prints it
+//!     CHAOS_SEEDS=1000..3000         a sweep (the test `sweep`, which is ignored); CHAOS_THREADS says how many at once
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fmt;
+use std::io::Write as _;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::time::Instant;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use solana_squared_node::core::MAY_HAVE_RUN;
+use solana_squared_node::l1::L1VaultSnapshot;
+use solana_squared_node::wal::Wal;
+use solana_squared_node::wire::PeerId;
+
+/// Milliseconds between two looks at the network.
+const TICK: u64 = 50;
+
+pub struct Rng(pub u64);
+
+impl Rng {
+    pub fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+    pub fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+    pub fn percent(&mut self, p: u64) -> bool {
+        self.below(100) < p
+    }
+    fn between(&mut self, from: u64, to: u64) -> u64 {
+        from + self.below(to - from)
+    }
+    fn one<T: Copy>(&mut self, of: &[T]) -> T {
+        of[self.below(of.len() as u64) as usize]
+    }
+}
+
+// --- What there is to draw ---
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Kind {
+    /// A sequencer with four members, of whom one may cheat.
+    Four,
+    /// With seven, of whom two may.
+    Seven,
+    /// With four, who hand over after three batches and then after every four.
+    HandsOver,
+    /// With four, and an operator who settles little for nothing.
+    Purse,
+    /// Five producers with unequal stakes.
+    Producers,
+}
+
+impl Kind {
+    pub fn members(self) -> u32 {
+        match self {
+            Kind::Four | Kind::HandsOver | Kind::Purse => 4,
+            Kind::Seven => 7,
+            Kind::Producers => 5,
+        }
+    }
+
+    /// Slots of the vault's lease, which is its window too. Of two kinds it is shorter than some are away, so that a prover settles what a sequencer does not; of the others longer.
+    pub fn lease(self) -> u64 {
+        if matches!(self, Kind::HandsOver | Kind::Purse) { 100 } else { 1_000 }
+    }
+
+    pub fn nodes(self) -> Vec<PeerId> {
+        let members = (0..self.members()).map(PeerId::Committee);
+        let (makers, provers): (Vec<_>, _) = if self == Kind::Producers { ((0..5).map(PeerId::Producer).collect(), 1) } else { (vec![PeerId::Sequencer], 2) };
+        members.chain(makers).chain((0..provers).map(PeerId::Prover)).chain([PeerId::Watchtower(0), PeerId::LightClient(0)]).collect()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Family {
+    Committee,
+    Producers,
+}
+
+/// Users go by a number, of which each world makes one of those it has for that.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Step {
+    /// Lamports out to L1.
+    Pay(u64),
+    /// The same, signed for a slot of the ledger that is over.
+    Stale(u64),
+    /// Something that was sent before, once more.
+    Again(u64),
+    Trade { user: u64, sell: bool },
+    /// Reserve a ticket, get its keys, and seal an order to it: as far as the network lets one.
+    Blind(u64),
+    /// A payment in an envelope under a ticket that opens once.
+    Envelope(u64),
+    Deposit { user: u64, lamports: u64 },
+    /// All of these at once, `after` milliseconds from now, for `ms`.
+    Down { who: Vec<PeerId>, torn: bool, after: u64, ms: u64 },
+    /// One, the next time that it is about to send what the moment `at` is named for. `silent`: it signed that and it is lost.
+    Dies { who: PeerId, at: u64, silent: bool, torn: bool, ms: u64 },
+    /// Somebody who has the sequencer's key asks a member that has voted in this round to vote in it for another batch: one now, and one more as soon as it is back from its log.
+    Rival(u64),
+    /// Nothing gets from the one side to the other.
+    Wall { from: Vec<PeerId>, to: Vec<PeerId>, both: bool, ms: u64 },
+    /// From now on: the longest delay of a message, and how many in a hundred are lost and come twice.
+    Net { delay: u64, drop: u64, double: u64 },
+    /// From now on, of a hundred transactions of nodes: how many L1 never has, how many land and are not answered, and how many land up to so many slots late.
+    L1 { lost: u64, unanswered: u64, late: u64, slots: u64 },
+    /// A node sees L1 as it was so many slots ago.
+    Behind { who: PeerId, slots: u64 },
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct Scenario {
+    pub seed: u64,
+    pub kind: Kind,
+    /// How many members cheat.
+    pub corrupt: u32,
+    /// By how many thousandths each node's clock is fast.
+    pub drift: Vec<(PeerId, i64)>,
+    /// How long it goes on, before the network is left alone.
+    pub storm: u64,
+    pub steps: Vec<(u64, Step)>,
+}
+
+impl fmt::Display for Scenario {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        writeln!(f, "seed {}: {:?}, {} cheat, {} ms, {} steps", self.seed, self.kind, self.corrupt, self.storm, self.steps.len())?;
+        let fast: Vec<_> = self.drift.iter().filter(|d| d.1 != 0).map(|(p, d)| format!("{p:?} {d:+}")).collect();
+        if !fast.is_empty() {
+            writeln!(f, "  clocks, in thousandths: {}", fast.join(", "))?;
+        }
+        self.steps.iter().try_for_each(|(at, s)| writeln!(f, "  {at:>7} {s:?}"))
+    }
+}
+
+/// Milliseconds that a node is away: less than a round, some rounds, or longer than the lease of 100 slots.
+fn away(r: &mut Rng) -> u64 {
+    match r.below(10) {
+        0..4 => r.between(50, 1_400),
+        4..9 => r.between(1_500, 9_000),
+        _ => r.between(40_000, 60_000),
+    }
+}
+
+fn some_of(r: &mut Rng, all: &[PeerId], percent: u64) -> Vec<PeerId> {
+    let first = r.one(all);
+    all.iter().copied().filter(|p| *p == first || r.percent(percent)).collect()
+}
+
+impl Scenario {
+    pub fn draw(seed: u64, family: Family) -> Self {
+        // Each kind of step is drawn by itself, so that a new kind leaves the others as they are.
+        let of = |what: &str| Rng(u64::from_le_bytes(blake3::hash(format!("{seed} {what}").as_bytes()).as_bytes()[..8].try_into().unwrap()));
+        let r = &mut of("network");
+        let kind = match (family, r.below(20)) {
+            (Family::Producers, _) => Kind::Producers,
+            (_, 0..9) => Kind::Four,
+            (_, 9..11) => Kind::Seven,
+            (_, 11..16) => Kind::HandsOver,
+            _ => Kind::Purse,
+        };
+        let all = kind.nodes();
+        let corrupt = match kind {
+            Kind::Four | Kind::Purse => u32::from(r.percent(35)),
+            Kind::Seven => r.below(3) as u32,
+            _ => 0,
+        };
+        let most = r.one(&[0, 1, 20, 200]);
+        let drift = all.iter().map(|p| (*p, r.below(2 * most + 1) as i64 - most as i64)).collect();
+        // Now and then somebody is away for more batches than anybody keeps with their proofs.
+        let far = matches!(kind, Kind::Four | Kind::Producers) && r.below(24) == 0;
+        let storm = if far { 200_000 } else if r.below(10) == 0 { r.between(60_000, 110_000) } else { r.between(12_000, 40_000) };
+        // How many of something there are, of `most` a minute. Each kind of thing has its own rate, so that some storms are of one kind and some networks are left in peace.
+        let often = |r: &mut Rng, most: u64| {
+            let rate = r.one(&[0, most, 3 * most, 8 * most]);
+            (0..(rate * storm).div_ceil(480_000)).map(|_| r.below(storm)).collect::<Vec<_>>()
+        };
+        let mut steps: Vec<(u64, Step)> = vec![];
+        for _ in 0..3 {
+            steps.push((r.below(storm), Step::Pay(r.next() >> 32)));
+        }
+        if far {
+            steps.extend((0..storm / 1_500).map(|n| (n * 1_500, Step::Pay(n))));
+            steps.push((3_000, Step::Down { who: some_of(r, &[all[0], PeerId::LightClient(0), PeerId::Prover(0)], 40), torn: r.percent(50), after: 0, ms: storm - 6_000 }));
+        }
+        let user = |r: &mut Rng| r.next() >> 32;
+        let r = &mut of("payments");
+        for at in often(r, 60) {
+            steps.push((at, Step::Pay(user(r))));
+        }
+        let r = &mut of("stale");
+        for at in often(r, 10) {
+            steps.push((at, Step::Stale(user(r))));
+        }
+        let r = &mut of("again");
+        for at in often(r, 12) {
+            steps.push((at, Step::Again(user(r))));
+        }
+        let r = &mut of("trades");
+        for at in often(r, 12) {
+            steps.push((at, Step::Trade { user: user(r), sell: r.percent(50) }));
+        }
+        let r = &mut of("sealed orders");
+        for at in often(r, 15) {
+            steps.push((at, Step::Blind(user(r))));
+        }
+        let r = &mut of("envelopes");
+        for at in often(r, 12) {
+            steps.push((at, Step::Envelope(user(r))));
+        }
+        let r = &mut of("deposits");
+        for at in often(r, 12) {
+            steps.push((at, Step::Deposit { user: user(r), lamports: r.one(&[1, 1_000, 1_000_000_000]) }));
+        }
+        let r = &mut of("a lamport at a time");
+        if r.percent(20) {
+            let (u, from, every) = (user(r), r.below(storm / 2), r.between(100, 600));
+            steps.extend((0..100).map(|n| (from + n * every, Step::Deposit { user: u, lamports: 1 })).filter(|s| s.0 < storm));
+        }
+        let r = &mut of("crashes");
+        for at in often(r, 12) {
+            let who = match r.below(20) {
+                0..13 => vec![r.one(&all)],
+                13..18 => some_of(r, &all, 30),
+                _ => all.clone(),
+            };
+            steps.push((at, Step::Down { who, torn: r.percent(50), after: r.below(TICK), ms: away(r) }));
+        }
+        if family == Family::Committee {
+            let r = &mut of("crashes in a message");
+            for at in often(r, 10) {
+                let at_moment = r.below(6);
+                let who = if matches!(at_moment, 0 | 4) { PeerId::Sequencer } else { PeerId::Committee(r.below(u64::from(kind.members())) as u32) };
+                steps.push((at, Step::Dies { who, at: at_moment, silent: r.percent(50), torn: r.percent(50), ms: away(r) }));
+            }
+        }
+        if family == Family::Committee {
+            let r = &mut of("rivals");
+            for at in often(r, 40) {
+                steps.push((at, Step::Rival(r.next() >> 32)));
+            }
+        }
+        let r = &mut of("walls");
+        for at in often(r, 6) {
+            let from = some_of(r, &all, 35);
+            // Most often the others: a network in two parts.
+            let to = if r.percent(70) { all.iter().copied().filter(|p| !from.contains(p)).collect() } else { some_of(r, &all, 35) };
+            steps.push((at, Step::Wall { from, to, both: r.percent(70), ms: away(r) }));
+        }
+        let r = &mut of("levels");
+        for at in often(r, 6) {
+            let level = [(20, 0, 0), (150, 8, 15), (400, 20, 20), (1_500, 5, 5), (100, 45, 0)];
+            let (delay, drop, double) = r.one(&level);
+            steps.push((at, Step::Net { delay, drop, double }));
+        }
+        let r = &mut of("L1");
+        for at in often(r, 5) {
+            let (lost, unanswered, late, slots) = r.one(&[(0, 0, 0, 1), (30, 0, 0, 1), (0, 50, 0, 1), (10, 20, 50, 30), (60, 0, 20, 8)]);
+            steps.push((at, Step::L1 { lost, unanswered, late, slots }));
+        }
+        let r = &mut of("views of L1");
+        for at in often(r, 8) {
+            steps.push((at, Step::Behind { who: r.one(&all), slots: r.one(&[0, 1, 3, 10, 40]) }));
+        }
+        steps.sort_by_key(|s| s.0);
+        Scenario { seed, kind, corrupt, drift, storm, steps }
+    }
+}
+
+// --- What becomes of messages, transactions and clocks ---
+
+struct Wall {
+    from: BTreeSet<PeerId>,
+    to: BTreeSet<PeerId>,
+    both: bool,
+    until: u64,
+}
+
+/// What a scenario does to a network. As it is made nothing is lost, and every node has the simulation's own clock.
+#[derive(Default)]
+pub struct Weather {
+    walls: Vec<Wall>,
+    pub now: u64,
+    /// Of a hundred transactions: those that L1 never has, those that nobody is told of, and those that land up to `slots` late.
+    lost: u64,
+    unanswered: u64,
+    late: u64,
+    slots: u64,
+    /// How many slots ago a node sees L1, and L1 as it was in the last slots.
+    behind: BTreeMap<PeerId, usize>,
+    views: VecDeque<L1VaultSnapshot>,
+    /// By how many thousandths each clock is fast. A daemon's begins when it starts.
+    pub drift: Option<BTreeMap<PeerId, i64>>,
+    /// When each node last started.
+    pub born: BTreeMap<PeerId, u64>,
+}
+
+/// What becomes of one transaction.
+pub enum Way {
+    Lost,
+    /// It lands so many slots from now, and whoever sent it hears of it or not.
+    Lands { late: u64, answered: bool },
+}
+
+impl Weather {
+    const VIEWS: usize = 64;
+
+    /// `false`: the step is not of the weather.
+    pub fn takes(&mut self, step: &Step) -> bool {
+        match step {
+            Step::Wall { from, to, both, ms } => self.walls.push(Wall { from: from.iter().copied().collect(), to: to.iter().copied().collect(), both: *both, until: self.now + ms }),
+            Step::L1 { lost, unanswered, late, slots } => (self.lost, self.unanswered, self.late, self.slots) = (*lost, *unanswered, *late, *slots),
+            Step::Behind { who, slots } => drop(self.behind.insert(*who, *slots as usize)),
+            _ => return false,
+        }
+        true
+    }
+
+    /// Nothing is in anybody's way from now on. The clocks stay as they are.
+    pub fn clears(&mut self) {
+        self.walls.clear();
+        self.behind.clear();
+        (self.lost, self.unanswered, self.late) = (0, 0, 0);
+    }
+
+    pub fn parts(&self, from: PeerId, to: PeerId) -> bool {
+        self.walls.iter().any(|w| w.until > self.now && (w.from.contains(&from) && w.to.contains(&to) || w.both && w.from.contains(&to) && w.to.contains(&from)))
+    }
+
+    /// L1 as it is now. The views before it are one a slot.
+    pub fn look(&mut self, l1: L1VaultSnapshot) {
+        if self.views.back().is_some_and(|v| v.slot == l1.slot) {
+            self.views.pop_back();
+        }
+        self.views.push_back(l1);
+        if self.views.len() > Self::VIEWS {
+            self.views.pop_front();
+        }
+    }
+
+    /// L1 as `p` sees it. `None`: as it is.
+    pub fn seen(&self, p: PeerId) -> Option<L1VaultSnapshot> {
+        let back = self.behind.get(&p).copied().filter(|b| *b > 0 && !self.views.is_empty())?;
+        Some(self.views[self.views.len().saturating_sub(1 + back)].clone())
+    }
+
+    pub fn clock(&self, p: PeerId, now: u64) -> u64 {
+        let Some(d) = &self.drift else { return now };
+        let up = now - self.born[&p];
+        up.saturating_add_signed(up as i64 * d[&p] / 1_000)
+    }
+
+    /// Nothing is drawn for what cannot be, so that the tests without a scenario have the networks that they had.
+    pub fn way(&self, mut below: impl FnMut(u64) -> u64) -> Way {
+        let mut of = |percent: u64| percent > 0 && below(100) < percent;
+        let (lost, late, answered) = (of(self.lost), of(self.late), !of(self.unanswered));
+        if lost { Way::Lost } else { Way::Lands { late: if late { 1 + below(self.slots) } else { 0 }, answered } }
+    }
+
+    pub fn is_fair_to_l1(&self) -> bool {
+        self.lost + self.unanswered + self.late == 0 && self.behind.values().all(|b| *b == 0)
+    }
+}
+
+/// A frame whose write a crash cut short, at the end of the log in `dir`: its header, and some of the bytes it promises.
+pub fn tear(dir: PathBuf, mut below: impl FnMut(u64) -> u64) {
+    let (wal, _) = Wal::open(dir).unwrap();
+    let (path, next) = (wal.path().to_path_buf(), wal.next_seq());
+    drop(wal);
+    let mut frame = [&b"SSQW"[..], &900u32.to_le_bytes(), &next.to_le_bytes()].concat();
+    frame.extend((0..8 + below(800)).map(|i| (i * 7) as u8));
+    let cut = 1 + below(frame.len() as u64 - 1) as usize;
+    if cut % 2 == 0 {
+        // The file has its new length, and zeros for what did not arrive.
+        frame[cut..].fill(0);
+    } else {
+        frame.truncate(cut);
+    }
+    std::fs::OpenOptions::new().append(true).open(path).unwrap().write_all(&frame).unwrap();
+}
+
+/// Whether the vault takes no batch any more, for good: `inbox` entries are taken in after the first batch that it has not settled, and one behind them has waited for longer than its window. That batch is
+/// locked, so nobody can make another in its place, and no storm in which L1 is out of reach for a window has another end (`docs/guide/operating.md`).
+pub fn is_over(l1: &L1VaultSnapshot, inbox: Option<u64>) -> bool {
+    inbox.is_some_and(|n| l1.asks(l1.slot) > n)
+}
+
+// --- What users did ---
+
+/// Lamports of the smallest payment. A user's payment number `n` is of this times 2^n, so what an account has spent and its nonce say which of them ran, and that each did once.
+pub const UNIT: u64 = 1_000;
+/// How many payments a user makes at the most.
+pub const MOST: usize = 24;
+
+/// What a user knows of something it sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Came {
+    /// There is a receipt.
+    Ran,
+    /// Every time that it was sent the answer was no.
+    Refused,
+    /// A node went down with it, or says that it does not know.
+    Open,
+}
+
+impl Came {
+    pub fn of(answers: &[Option<&Result<Value, String>>]) -> Came {
+        if answers.iter().any(|r| matches!(r, Some(Ok(_)))) {
+            Came::Ran
+        } else if answers.iter().all(|r| matches!(r, Some(Err(e)) if !e.starts_with(MAY_HAVE_RUN))) {
+            Came::Refused
+        } else {
+            Came::Open
+        }
+    }
+}
+
+/// The numbers of the payments of `user` that ran, by what its account says: `spent` lamports in `nonce` updates.
+pub fn ran(user: usize, nonce: u64, spent: u64) -> BTreeSet<usize> {
+    assert!(spent % UNIT == 0 && u64::from((spent / UNIT).count_ones()) == nonce, "user {user} has spent {spent} lamports in {nonce} updates: something ran twice, or in part");
+    (0..64).filter(|n| (spent / UNIT) >> n & 1 == 1).collect()
+}
+
+/// A sealed order that somebody sent: what came of it, its number among the payments, and what it costs its payer when it runs or does nothing.
+pub struct Sealed {
+    pub came: Came,
+    pub number: usize,
+    pub fees: Vec<u64>,
+}
+
+/// How many of a user's sealed orders ran. Each is in no batch, or pays a fee, or pays the first and runs, and the account says no other.
+pub fn orders(user: usize, nonce: u64, spent: u64, all: &[Sealed]) -> u64 {
+    let mut could = BTreeSet::from([(0u64, 0u64, 0u64)]);
+    for o in all {
+        let (idle, runs) = (o.came != Came::Ran, o.came != Came::Refused);
+        let mut ways = vec![];
+        ways.extend(idle.then_some((0, 0, 0)));
+        ways.extend(o.fees.iter().filter(|_| idle).map(|f| (1, *f, 0)));
+        ways.extend(runs.then_some((2, o.fees[0] + (UNIT << o.number), 1)));
+        could = could.iter().flat_map(|c| ways.iter().map(|w| (c.0 + w.0, c.1 + w.1, c.2 + w.2)).collect::<Vec<_>>()).collect();
+    }
+    could.iter().find(|c| (c.0, c.1) == (nonce, spent)).unwrap_or_else(|| panic!("user {user} has spent {spent} lamports in {nonce} updates, and its orders make {could:?}")).2
+}
+
+// --- Running them ---
+
+/// What was done, by its name and how often.
+pub type Told = BTreeMap<&'static str, u64>;
+
+/// A network that a scenario happens to. Whatever is wrong with it is a panic that says what.
+pub trait World: Sized {
+    /// Keys and configurations, which take longer to make than most scenarios: those of one run share them, and they go with it.
+    type Made: Default + Sync;
+    fn begin(s: &Scenario, made: &Self::Made) -> Self;
+    fn now(&self) -> u64;
+    fn pass(&mut self, ms: u64);
+    fn does(&mut self, step: &Step);
+    /// After every tick: its users go on with what takes several steps, and what holds at any time is looked at.
+    fn watch(&mut self);
+    /// Leave the network in peace, wait until it has done what it owes, and see what became of everything.
+    fn judge(self) -> Told;
+}
+
+fn run<W: World>(s: &Scenario, made: &W::Made) -> Told {
+    let mut w = W::begin(s, made);
+    let on = |w: &mut W, to: u64| {
+        while w.now() < to {
+            w.pass(TICK);
+            w.watch();
+        }
+    };
+    for (at, step) in &s.steps {
+        on(&mut w, *at);
+        w.does(step);
+    }
+    on(&mut w, s.storm);
+    w.judge()
+}
+
+fn tried<W: World>(s: &Scenario, made: &W::Made) -> Result<Told, String> {
+    catch_unwind(AssertUnwindSafe(|| run::<W>(s, made))).map_err(|e| e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default())
+}
+
+/// What a failure is about, without its numbers: a scenario with fewer steps has to fail for the same.
+fn about(why: &str) -> String {
+    why.lines().next().unwrap_or_default().chars().filter(|c| !c.is_ascii_digit()).take(60).collect()
+}
+
+/// The fewest steps found with which `s` fails as it did for `why`: leave out halves, then quarters, down to single ones, as long as that changes something.
+fn shrink<W: World>(s: &Scenario, made: &W::Made, why: &str) -> Scenario {
+    let (mut best, what) = (s.clone(), about(why));
+    let mut len = best.steps.len().div_ceil(2);
+    while len > 0 {
+        let (mut from, mut less) = (0, false);
+        while from < best.steps.len() {
+            let mut t = best.clone();
+            t.steps.drain(from..(from + len).min(t.steps.len()));
+            if tried::<W>(&t, made).is_err_and(|e| about(&e) == what) {
+                (best, less) = (t, true);
+                println!("fails with {} steps", best.steps.len());
+            } else {
+                from += len;
+            }
+        }
+        len = if len == 1 && less { 1 } else { len / 2 };
+    }
+    best
+}
+
+/// Run `all`, so many at once as `CHAOS_THREADS` says, and panic with those that failed. `CHAOS_SEED` and `CHAOS_SCENARIO` have another run in their place.
+pub fn drive<W: World>(family: Family, all: Vec<Scenario>) -> Told {
+    let number = |name: &str| std::env::var(name).ok().map(|s| s.parse::<u64>().unwrap_or_else(|e| panic!("{name}={s}: {e}")));
+    let made = W::Made::default();
+    let file = std::env::var("CHAOS_SCENARIO").ok().map(|f| serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap_or_else(|e| panic!("{f}: {e}")));
+    if let Some(s) = file.or_else(|| number("CHAOS_SEED").map(|seed| Scenario::draw(seed, family))) {
+        println!("{s}");
+        let Err(why) = tried::<W>(&s, &made).map(|told| println!("{told:?}")) else { return Told::new() };
+        let (what, s) = if number("CHAOS_SHRINK").is_some() { ("with the fewest steps found: ", shrink::<W>(&s, &made, &why)) } else { ("", s) };
+        panic!("{why}\n{what}{s}{}", serde_json::to_string(&s).unwrap());
+    }
+    let (next, begun) = (AtomicUsize::new(0), Instant::now());
+    let (failed, sum) = (Mutex::new(vec![]), Mutex::new(Told::new()));
+    std::thread::scope(|sc| {
+        for _ in 0..(number("CHAOS_THREADS").unwrap_or(4) as usize).min(all.len()) {
+            sc.spawn(|| {
+                while let Some(s) = all.get(next.fetch_add(1, Relaxed)) {
+                    let t = Instant::now();
+                    match tried::<W>(s, &made) {
+                        Ok(told) => {
+                            println!("seed {}: {:?}, {} steps, {:.0?}: {told:?}", s.seed, s.kind, s.steps.len(), t.elapsed());
+                            let mut sum = sum.lock().unwrap();
+                            told.into_iter().for_each(|(k, n)| *sum.entry(k).or_default() += n);
+                        }
+                        Err(why) => {
+                            println!("FAILED {why}\n{s}{}", serde_json::to_string(s).unwrap());
+                            failed.lock().unwrap().push((s.seed, why));
+                        }
+                    }
+                }
+            });
+        }
+    });
+    let (failed, sum, took) = (failed.into_inner().unwrap(), sum.into_inner().unwrap(), begun.elapsed().as_secs_f64());
+    println!("{} scenarios in {took:.0} s, {:.0} an hour, {} failed; {sum:?}", all.len(), all.len() as f64 * 3_600.0 / took, failed.len());
+    let list: Vec<String> = failed.iter().map(|(s, why)| format!("  {s}: {}", why.lines().next().unwrap_or_default())).collect();
+    assert!(failed.is_empty(), "{} of {} scenarios failed ({family:?}):\n{}", failed.len(), all.len(), list.join("\n"));
+    sum
+}
+
+/// What failed once, as it was or with the steps that it did not need left out: `kept.tsv` has for each the commit that it failed at, why, and the scenario.
+pub fn kept(family: Family) -> Vec<Scenario> {
+    let of = |l: &str| {
+        let f: Vec<&str> = l.split('\t').collect();
+        assert_eq!(f.len(), 3, "a commit, why, and a scenario: {l}");
+        serde_json::from_str::<Scenario>(f[2]).unwrap()
+    };
+    let all = include_str!("kept.tsv").lines().filter(|l| !l.is_empty() && !l.starts_with('#')).map(of);
+    all.filter(|s| (s.kind == Kind::Producers) == (family == Family::Producers)).collect()
+}
+
+/// `n` scenarios that are other ones whenever the code is another: their seeds are drawn from the bytes of this very program.
+pub fn fresh(family: Family, n: u64) -> Vec<Scenario> {
+    let me = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+    // Above those of any sweep that somebody types.
+    let from = (1 << 40) + (u64::from_le_bytes(blake3::hash(&me).as_bytes()[..8].try_into().unwrap()) >> 24);
+    (from..from + n).map(|seed| Scenario::draw(seed, family)).collect()
+}
+
+/// `CHAOS_SEEDS=1000..3000`.
+pub fn asked(family: Family) -> Vec<Scenario> {
+    if ["CHAOS_SEED", "CHAOS_SCENARIO"].iter().any(|v| std::env::var_os(v).is_some()) {
+        return vec![];
+    }
+    let s = std::env::var("CHAOS_SEEDS").expect("CHAOS_SEEDS=<first>..<past the last>");
+    let (a, b) = s.split_once("..").expect("CHAOS_SEEDS=<first>..<past the last>");
+    (a.parse().unwrap()..b.parse().unwrap()).map(|seed| Scenario::draw(seed, family)).collect()
+}
+
+/// A seed gives the same scenario every time, and a night of them has everything there is to draw, some storms with hardly anything in them and some where everybody goes down at once.
+#[test]
+fn every_kind_of_step_is_drawn() {
+    for family in [Family::Committee, Family::Producers] {
+        let all: Vec<Scenario> = (0..2_000).map(|n| Scenario::draw(n, family)).collect();
+        assert!(all[7] == Scenario::draw(7, family) && all[7] == serde_json::from_str(&serde_json::to_string(&all[7]).unwrap()).unwrap());
+        assert!(all.iter().all(|s| s.steps.is_sorted_by_key(|s| s.0) && s.steps.iter().all(|t| t.0 < s.storm)));
+        let mut kinds = BTreeMap::<String, usize>::new();
+        for s in &all {
+            let names: BTreeSet<String> = s.steps.iter().map(|t| format!("{:?}", t.1).split(['(', ' ']).next().unwrap().to_string()).collect();
+            names.into_iter().for_each(|n| *kinds.entry(n).or_default() += 1);
+        }
+        let want = if family == Family::Committee { 14 } else { 12 };
+        assert!(kinds.len() == want && kinds.values().all(|n| *n >= 200), "{kinds:?}");
+        let has = |of: &dyn Fn(&Scenario) -> bool| all.iter().filter(|s| of(s)).count();
+        let downs = |s: &Scenario, of: &dyn Fn(usize, u64) -> bool| s.steps.iter().any(|t| matches!(&t.1, Step::Down { who, ms, .. } if of(who.len(), *ms)));
+        let everybody = has(&|s| downs(s, &|n, _| n == s.kind.nodes().len()));
+        // The vault's lease is 40 seconds here, and the last batches that anybody has with their proofs are 64.
+        let (long, far) = (has(&|s| downs(s, &|_, ms| ms > 40_000)), has(&|s| downs(s, &|_, ms| ms > 150_000)));
+        let quiet = has(&|s| s.steps.iter().all(|t| !matches!(t.1, Step::Down { .. } | Step::Wall { .. } | Step::Dies { .. } | Step::L1 { .. })));
+        assert!(everybody >= 200 && long >= 200 && far >= 20 && quiet >= 5, "everybody down in {everybody}, longer than a lease in {long}, for good in {far}, and {quiet} quiet ones");
+        println!("{family:?}: {kinds:?}; everybody down in {everybody}, longer than a lease in {long}, for good in {far}, {quiet} quiet");
+    }
+}

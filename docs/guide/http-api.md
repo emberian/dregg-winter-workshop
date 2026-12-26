@@ -121,6 +121,8 @@ One JSON object a message, by its `event`:
 
 A receipt has `seq`, `promised`, `value_at_risk`, `desk_load_bps`, `preconf_digest_hex` and `operator_signature_hex`. With `promised` true the operator's bond stands behind the header it names. On a network that `bootstrap` made, that bond is of a test token whose whole supply the operator has, so losing it costs nothing. With `promised` false your action is in the batch and nothing stands behind that yet.
 
+An error says that the action is in no batch, unless it begins with `it may have run`: on a network of many producers this one may have gone past a batch that has it, or passed it on. Look at the account's nonce before you sign another in its place.
+
 A request may wait 300 seconds for its batch. If it runs out, the action can still happen: look at the account before you send again.
 
 ### Actions

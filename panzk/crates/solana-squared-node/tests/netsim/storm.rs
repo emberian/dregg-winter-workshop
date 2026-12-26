@@ -1,0 +1,604 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Scenarios ([`super::scenario`]) of one sequencer with its committee.
+//!
+//!     SOLANA_SQUARED_SBF_SO=solana_squared_sbf.so CHAOS_SEEDS=0..200 cargo test -p solana-squared-node --test chaos_netsim storm::sweep -- --ignored --nocapture
+
+use std::sync::OnceLock;
+
+use solana_squared_node::book::PublicPart;
+
+use super::scenario::{self, Came, Family, Kind, MOST, Scenario, Sealed, Step, Told, UNIT, Way, World};
+use super::*;
+
+// --- What becomes of messages, transactions and clocks ---
+
+impl Sim {
+    /// L1 as node `p` sees it.
+    pub(super) fn seen(&self, p: PeerId) -> L1VaultSnapshot {
+        self.weather.seen(p).unwrap_or_else(|| self.vault())
+    }
+
+    /// Node `p` sends L1 a transaction.
+    pub(super) fn submits(&mut self, p: PeerId, a: L1Action) {
+        match self.weather.way(|n| self.rng.below(n)) {
+            Way::Lost => self.acts.push((p, name(p, &a), Err("lost".into()))),
+            Way::Lands { late: 0, answered } => self.lands(p, &a, answered),
+            Way::Lands { late, answered } => self.at(self.now + SLOT * late, Event::Lands(p, a, answered)),
+        }
+    }
+
+    /// Node `p` goes down for `ms`, if it is up.
+    pub(super) fn falls(&mut self, p: PeerId, torn: bool, ms: u64) {
+        if self.nodes[&p].is_some() {
+            self.down(p, torn);
+            self.at(self.now + ms, Event::Up(p));
+        }
+    }
+
+    fn is_up(&self, p: PeerId) -> bool {
+        self.nodes.get(&p).is_some_and(Option::is_some)
+    }
+
+    /// Whether those are up, and reach each other, without whom no batch is made and settled: the sequencer, a quorum and a prover.
+    pub(super) fn could_go_on(&self) -> bool {
+        let meets = |p: &PeerId| self.is_up(*p) && !self.weather.parts(*p, SEQ) && !self.weather.parts(SEQ, *p);
+        let there = |of: fn(&PeerId) -> bool| self.nodes.keys().filter(|p| of(p) && meets(p)).count();
+        // Who was away when one committee handed over to the next may have no vote in it for a while.
+        let need = if self.c.manifest.first_epoch_seqs.is_some() { self.c.manifest.members.len() } else { self.com.roster.quorum as usize };
+        self.is_up(SEQ) && there(|p| matches!(p, PeerId::Committee(_))) >= need && there(|p| matches!(p, PeerId::Prover(_))) >= 1
+    }
+}
+
+// --- What users did ---
+
+/// Which users do what. The last ones have their turn when the storm is over.
+const PAYERS: std::ops::Range<usize> = 0..12;
+const TRADERS: std::ops::Range<usize> = 12..14;
+const SEALERS: std::ops::Range<usize> = 14..18;
+const ENVELOPES: std::ops::Range<usize> = 18..22;
+const AFTER: std::ops::Range<usize> = 22..24;
+
+/// A request, and the life of the sequencer that it was sent in.
+#[derive(Clone, Copy)]
+struct Asked {
+    id: u64,
+    life: u64,
+}
+
+struct Payment {
+    user: usize,
+    number: usize,
+    action: MempoolAction,
+    asked: Vec<Asked>,
+    /// It names a slot that was over.
+    stale: bool,
+    sealed: bool,
+}
+
+/// An order that is sealed to a ticket.
+struct Blind {
+    user: usize,
+    number: usize,
+    fee: u64,
+    asked: Asked,
+}
+
+/// What a user is at that takes several steps.
+enum Doing {
+    Reserves,
+    Keys { seq: u64, ticket: u32 },
+    Ticket,
+}
+
+struct Storm {
+    s: Sim,
+    of: Scenario,
+    /// When the sequencer last started.
+    life: u64,
+    paid: Vec<Payment>,
+    blind: Vec<Blind>,
+    trades: Vec<(usize, Asked)>,
+    doing: Vec<(usize, Doing, Asked)>,
+    given: BTreeMap<usize, u64>,
+    told: Told,
+    /// Rivals that wait for a member to come back, and when the network was last looked at.
+    rivals: Vec<u64>,
+    looked: u64,
+    /// Since when L1 has the number and the entries that it has, or the network could not go on.
+    moved: u64,
+    at: (u64, u64),
+}
+
+/// A cluster of each kind.
+#[derive(Default)]
+struct Made([OnceLock<Arc<Cluster>>; 4]);
+
+impl Made {
+    fn of(&self, kind: Kind) -> Arc<Cluster> {
+        let (n, of, first, most) = match kind {
+            Kind::Seven => (1, (7, 2), None, 96),
+            Kind::HandsOver => (2, (4, 1), Some(3), 4),
+            Kind::Purse => (3, (4, 1), None, 192),
+            _ => (0, (4, 1), None, 192),
+        };
+        self.0[n].get_or_init(|| cluster_with(of, |o| (o.first_epoch, o.max_seqs, o.lease_slots) = (first, most, kind.lease()), |_| ())).clone()
+    }
+}
+
+impl Storm {
+    fn count(&mut self, what: &'static str) {
+        *self.told.entry(what).or_default() += 1;
+    }
+
+    /// The numbers of a user's payments and orders go on from one to the next. `None`: it has made as many as can be told apart.
+    fn number(&self, user: usize) -> Option<usize> {
+        let n = self.paid.iter().filter(|p| p.user == user).count() + self.blind.iter().filter(|b| b.user == user).count();
+        (n < MOST).then_some(n)
+    }
+
+    fn ask(&mut self, req: RpcRequest) -> Asked {
+        Asked { life: self.life, id: self.s.ask(SEQ, req) }
+    }
+
+    fn submit(&mut self, action: MempoolAction) -> Asked {
+        self.ask(RpcRequest::SubmitAction { action })
+    }
+
+    /// The answer; `None` as long as there may be one.
+    fn answer(&self, a: Asked) -> Option<Result<Value, String>> {
+        self.s.replies.get(&a.id).cloned().or_else(|| (a.life != self.life).then(|| Err("the sequencer went down".into())))
+    }
+
+    fn waits(&self, a: &Asked) -> bool {
+        self.answer(*a).is_none()
+    }
+
+    fn came(&self, asked: &[Asked]) -> Came {
+        Came::of(&asked.iter().map(|a| self.s.replies.get(&a.id)).collect::<Vec<_>>())
+    }
+
+    /// Payments of `user` that the sequencer still has: the next one is signed for the nonce after them.
+    fn ahead(&self, user: usize) -> u64 {
+        self.paid.iter().filter(|p| p.user == user && p.asked.iter().any(|a| self.waits(a))).count() as u64
+    }
+
+    fn pay(&mut self, user: usize, stale: bool) {
+        let Some(number) = self.number(user) else { return };
+        let (slot, later) = (self.s.slot(), self.ahead(user));
+        let slot = if stale { slot.saturating_sub(1 + self.s.rng.below(3)) } else { slot };
+        let action = self.s.pay_in(slot, &super::user(user), recipient(0x20 + user as u8), UNIT << number, later);
+        let asked = vec![self.submit(action.clone())];
+        self.paid.push(Payment { user, number, action, asked, stale, sealed: false });
+        self.count(if stale { "stale" } else { "payments" });
+    }
+
+    fn idle(&self, user: usize) -> bool {
+        self.doing.iter().all(|d| d.0 != user) && self.blind.iter().filter(|b| b.user == user).all(|b| !self.waits(&b.asked)) && self.ahead(user) == 0
+    }
+
+    /// The committee of the epoch that is open, as somebody makes it who has the state.
+    fn committee(&self) -> Committee {
+        let (c, head) = (&self.s.c, self.s.sequencer().unwrap().head().unwrap());
+        let held = self.s.vault().roster.to_handoff().unwrap();
+        let mut com = Committee::without_keys(held, &c.manifest.member_pubkeys().unwrap(), c.manifest.ticket_bits).unwrap();
+        head.seats.of(held.epoch).for_each(|(i, r, in_time)| com.register(i, &r, in_time).unwrap());
+        com
+    }
+
+    fn seal(&mut self, user: usize, seq: u64, ticket: u32, keys: &Value) {
+        let (Some(number), u) = (self.number(user), super::user(user)) else { return };
+        // The committee that has the number may not be on L1 yet; whoever wants to seal to it waits.
+        if self.s.vault().roster.to_handoff().unwrap().epoch != self.s.c.manifest.shares().epoch_of(seq) {
+            return self.count("orders too early for their epoch");
+        }
+        // Whoever has a vote in a later epoch is in the state.
+        let later = (self.s.c.manifest.shares().epoch_of(seq) > 0).then(|| self.committee());
+        let first = later.map(|com| std::mem::replace(&mut self.s.com, com));
+        let lane = self.s.com.lane(seq, 0);
+        let pay = self.s.pay(&u, recipient(0x20 + user as u8), UNIT << number, 1);
+        let o = self.s.seal(&u, lane, ticket, keys, &blind_payload(&pay));
+        if let Some(com) = first {
+            self.s.com = com;
+        }
+        let prices = &self.s.sequencer().unwrap().status()["prices"];
+        let p = |k: &str| prices[k].as_u64().unwrap();
+        let fee = blind_fee(&Prices { byte: p("byte"), bit: p("bit"), margin: p("margin") }, o.ciphertext.len(), o.bits, o.tip).unwrap();
+        let asked = self.submit(Sim::order_action(&lane, &o));
+        self.blind.push(Blind { user, number, fee, asked });
+        self.count("sealed orders");
+    }
+
+    /// Go on with what `user` is at, now that the answer is there.
+    fn go_on(&mut self, user: usize, doing: Doing, asked: Asked, got: Value) {
+        let open = self.s.open();
+        match doing {
+            Doing::Reserves => {
+                let (seq, ticket) = (got["seq"].as_u64().unwrap(), got["ticket"].as_u64().unwrap() as u32);
+                if open.is_none_or(|o| o < seq) {
+                    // The batch of the ticket is not open yet. A sequencer that goes down before that has forgotten who has which ticket of it, though it said yes.
+                    if asked.life == self.life {
+                        self.doing.push((user, Doing::Reserves, asked));
+                    } else {
+                        self.count("tickets forgotten");
+                    }
+                    return;
+                }
+                let mine = hex::encode(address(&super::user(user)));
+                let holds = self.s.sequencer().unwrap().status()["tickets"].as_array().is_some_and(|l| l.get(ticket as usize).is_some_and(|x| x.as_str() == Some(&mine)));
+                if open == Some(seq) && holds {
+                    let a = self.ask(RpcRequest::GetTicketKeys { seq, round: 0, ticket });
+                    self.doing.push((user, Doing::Keys { seq, ticket }, a));
+                }
+            }
+            Doing::Keys { seq, ticket } => {
+                if open == Some(seq) {
+                    self.seal(user, seq, ticket, &got);
+                }
+            }
+            Doing::Ticket => {
+                let Some(number) = self.number(user) else { return };
+                // The wallet here has the first slab from the manifest, and follows no later one.
+                if got["slab"]["slab"].as_u64() != Some(u64::from(self.s.c.manifest.ticket_slab.as_ref().unwrap().slab().unwrap().slab_id)) {
+                    return self.count("tickets of a later slab");
+                }
+                let pay = self.s.pay(&super::user(user), recipient(0x20 + user as u8), UNIT << number, 0);
+                let (_, action) = self.s.enclose(&got, &serde_json::to_vec(&pay).unwrap());
+                let asked = vec![self.submit(action.clone())];
+                self.paid.push(Payment { user, number, action, asked, stale: false, sealed: true });
+                self.count("envelopes");
+            }
+        }
+    }
+
+    fn go_down(&mut self, who: &[PeerId], torn: bool, after: u64, ms: u64) {
+        for p in who {
+            self.s.at(self.s.now + after, Event::Down(*p, torn, ms));
+        }
+        self.count(if who.len() == self.s.nodes.len() { "everybody down" } else if who.len() > 1 { "several down" } else { "one down" });
+    }
+
+    /// Show one of the members `of` another batch for a round that it has voted in. One that has not may vote for it, and the round would be lost: whoever has the sequencer's key can stop its network, and no more.
+    fn rival(&mut self, n: u64, of: impl Fn(u32) -> bool) -> bool {
+        let Some((&(seq, round), first)) = self.s.audit.proposals.last_key_value() else { return false };
+        let lane = Lane { round, ..first.lane };
+        let voted: BTreeSet<u32> = self.s.audit.votes.iter().filter(|v| v.ballot.lane == lane.into() && v.ballot.phase == Phase::Prevote).map(|v| v.signed.member).collect();
+        let honest: Vec<u32> = voted.into_iter().filter(|m| of(*m) && *m < self.s.com.roster.committee_size - self.of.corrupt && self.s.is_up(PeerId::Committee(*m))).collect();
+        if honest.is_empty() || self.s.vault().seq > seq {
+            return false;
+        }
+        let (b, open) = BlindBatch::new(lane, first.prev, first.pair, vec![], vec![], [9; 50]).unwrap();
+        let msg = WireMsg::ProposeBlind {
+            lane_hex: hex::encode(b.lane.bytes()),
+            batch_wire_hex: hex::encode(encode_blind_batch(&b)),
+            availability_wire_hex: hex::encode(solana_squared_node::wire::encode_availability(&open)),
+            valid_polka_hex: None,
+        };
+        let to = PeerId::Committee(honest[n as usize % honest.len()]);
+        // It checks a batch by the one before, whose lock everybody has.
+        if let Some((b, l)) = self.s.audit.locks.iter().find(|l| l.0.lane.seq + 1 == seq) {
+            let before = WireMsg::RequestTicketRelease { batch_wire_hex: hex::encode(encode_blind_batch(b)), lock_cert_hex: hex::encode(encode_blind_cert(l).unwrap()) };
+            self.s.feed(to, NodeIn::Net { from: SEQ, msg: before });
+        }
+        self.s.feed(to, NodeIn::Net { from: SEQ, msg });
+        self.count("rival batches");
+        true
+    }
+
+    /// What is not done yet of what the network owes; `None` when it is all done.
+    fn owes(&self) -> Option<String> {
+        let (v, Some(q)) = (self.s.vault(), self.s.sequencer()) else { return Some("the sequencer is down".into()) };
+        if v.inbox < v.deposits_total_count {
+            return Some(format!("{} entries of L1's queue wait", v.deposits_total_count - v.inbox));
+        }
+        let (made, next) = (q.head().unwrap().seq, self.s.status("next_seq").unwrap());
+        if (made, next) != (v.seq, v.seq) {
+            return Some(format!("batch {next} is open and L1 waits for {}", v.seq));
+        }
+        let asked = self.paid.iter().flat_map(|p| &p.asked).chain(self.blind.iter().map(|b| &b.asked)).chain(self.trades.iter().map(|t| &t.1));
+        let waiting = asked.filter(|a| self.waits(a)).count();
+        if waiting > 0 {
+            return Some(format!("{waiting} requests have no answer"));
+        }
+        // A ticket that is reserved has a batch made for it, which nobody's answer waits for.
+        if !self.doing.is_empty() {
+            return Some(format!("{} users are at something", self.doing.len()));
+        }
+        // Members too: whoever comes back has to have what was certified while it was away.
+        let sees = self.s.nodes.keys().filter(|p| matches!(p, PeerId::Committee(_) | PeerId::LightClient(_)));
+        let late: Vec<_> = sees.filter(|p| self.s.nodes[p].as_ref().and_then(|n| n.view()).is_none_or(|w| w.header.seq + 1 != v.seq)).collect();
+        (!late.is_empty() && v.seq > 0).then(|| format!("{late:?} have not the batch before {}", v.seq))
+    }
+
+    /// The longest that nothing comes to L1 while something is owed that could: a prover that is gone has its job for a lease of 20 rounds, 30 seconds at the least; the committee takes `max_rounds` rounds for a batch
+    /// that it does not lock at once; and the settlement is sent again after four. Three times each, for a batch that waits for the one before it and for a hand-over between the two.
+    fn lease(&self) -> u64 {
+        let round = 1_500;
+        3 * ((20 * round).max(30_000) + (u64::from(self.s.c.manifest.max_rounds) + 4) * round)
+    }
+
+    /// Whether the vault is stopped for good by its window.
+    fn is_over(&self) -> bool {
+        let v = self.s.vault();
+        // What the first batch that L1 has not settled leaves behind, by the state after it: the sequencer has that of the last one.
+        let made = self.s.sequencer().and_then(|q| q.head()).filter(|h| h.seq > v.seq).map(|_| v.seq);
+        let inbox = made.and_then(|seq| self.s.audit.publics.get(&seq)).map(|p| PublicPart::from_bytes(&hex::decode(p).unwrap()).unwrap()).map(|p| p.inbox + p.deposits.len() as u64);
+        scenario::is_over(&v, inbox)
+    }
+
+    fn report(&self) -> String {
+        let of = |p: &PeerId| self.s.nodes[p].as_ref().map_or("down".into(), |n| n.status().to_string());
+        self.s.nodes.keys().map(|p| format!("\n{p:?}: {}", of(p))).collect()
+    }
+
+    fn moves(&mut self) {
+        let v = self.s.vault();
+        if self.at != (v.seq, v.inbox) {
+            (self.at, self.moved) = ((v.seq, v.inbox), self.s.now);
+        }
+    }
+
+    /// Wait until nothing is owed, and is not for some ticks: a sequencer that has just started goes on with what its log has at its first. L1 has something new at least once a lease until then.
+    fn rests(&mut self, when: &str) {
+        let (mut still, mut moved, mut at) = (0, self.s.now, (0, 0));
+        while still < 4 {
+            let (what, v) = (self.owes(), self.s.vault());
+            still = if what.is_none() { still + 1 } else { 0 };
+            if at != (v.seq, v.inbox) {
+                (at, moved) = ((v.seq, v.inbox), self.s.now);
+            }
+            assert!(what.is_none() || self.s.now - moved <= self.lease(), "{when} nothing came to L1 for a lease, and {}{}", what.unwrap(), self.report());
+            self.s.run(TICK);
+            self.watch();
+        }
+    }
+
+    fn spent(&self, user: usize) -> (u64, u64) {
+        let a = self.s.account(&super::user(user));
+        let had = 100 * SOL + self.given.get(&user).copied().unwrap_or(0);
+        let has = u64::try_from(net(&a.port, 0)).unwrap();
+        (a.nonce, had.checked_sub(has).unwrap_or_else(|| panic!("user {user} has {has} lamports and was given {had}")))
+    }
+
+    fn accounts(&mut self) {
+        for user in PAYERS.chain(ENVELOPES).chain(AFTER) {
+            let (nonce, spent) = self.spent(user);
+            let ran = scenario::ran(user, nonce, spent);
+            let mine: Vec<_> = self.paid.iter().filter(|p| p.user == user).collect();
+            assert!(ran.iter().all(|n| mine.iter().any(|p| p.number == *n)), "user {user} never made payments {ran:?}");
+            for p in &mine {
+                let (came, did) = (self.came(&p.asked), ran.contains(&p.number));
+                let ok = match came {
+                    Came::Ran => did || p.sealed,
+                    Came::Refused => !did,
+                    Came::Open => true,
+                };
+                assert!(ok && !(p.stale && did), "payment {} of user {user} {}: {came:?}, stale {}, {:?}", p.number, if did { "ran" } else { "did not run" }, p.stale, p.asked.iter().map(|a| self.s.replies.get(&a.id)).collect::<Vec<_>>());
+            }
+            let of = |sealed: bool| mine.iter().filter(|p| p.sealed == sealed && ran.contains(&p.number)).count() as u64;
+            let (open, sealed) = (of(false), of(true));
+            *self.told.entry("payments that ran").or_default() += open;
+            *self.told.entry("envelopes that ran").or_default() += sealed;
+        }
+        for user in SEALERS {
+            let (nonce, spent) = self.spent(user);
+            let all: Vec<Sealed> = self.blind.iter().filter(|b| b.user == user).map(|b| Sealed { came: self.came(&[b.asked]), number: b.number, fees: vec![b.fee] }).collect();
+            *self.told.entry("orders that ran").or_default() += scenario::orders(user, nonce, spent, &all);
+        }
+        for user in TRADERS {
+            let nonce = self.s.account(&super::user(user)).nonce;
+            let of = |c: Came| self.trades.iter().filter(|t| t.0 == user && self.came(&[t.1]) == c).count() as u64;
+            let (ran, open) = (of(Came::Ran), of(Came::Open));
+            assert!((ran..=ran + open).contains(&nonce), "user {user} has receipts of {ran} trades and {open} are open, and its account moved {nonce} times");
+            *self.told.entry("trades that ran").or_default() += nonce;
+        }
+    }
+
+    /// What every honest node signed, whichever epoch it was of. The auditor has the keys of the first alone, but it knows who sent what.
+    fn signed(&self) {
+        let (a, shares) = (&self.s.audit, self.s.c.manifest.shares());
+        let honest = self.s.com.roster.committee_size - self.of.corrupt;
+        a.honest_are_clean(&self.s.com, self.of.corrupt, self.s.c.manifest.ticket_bits);
+        let mut votes = BTreeMap::new();
+        for v in a.votes.iter().filter(|v| v.signed.member < honest) {
+            let was = votes.insert((v.ballot.lane, v.ballot.phase, v.signed.member), v.ballot.batch);
+            assert!(was.is_none_or(|b| b == v.ballot.batch), "member {} voted for two batches at {}", v.signed.member, v.ballot.lane.seq);
+        }
+        for ((m, seq), h) in a.headers.iter().filter(|h| h.0.0 < honest) {
+            let h = Header::from_bytes(h.first().unwrap()[..].try_into().unwrap());
+            assert_eq!((h.seq, h.epoch), (*seq, shares.epoch_of(*seq)), "what member {m} signed");
+        }
+        for (m, seq, r) in a.releases.iter().filter(|r| r.0 < honest) {
+            let Some((b, _)) = a.locks.iter().find(|l| l.0.lane.seq == *seq) else { continue };
+            for t in (0..1 << self.s.com.bits).filter(|t| r.covers(*t)) {
+                assert!(b.tickets().contains(&t), "member {m} gave its keys of ticket {t} of batch {seq}, which has no order under it");
+            }
+        }
+        // A ticket that is used once is.
+        let mut opened = BTreeMap::new();
+        for (seq, public) in &a.publics {
+            for t in PublicPart::from_bytes(&hex::decode(public).unwrap()).unwrap().open_tickets {
+                assert_eq!(opened.insert(t, *seq), None, "ticket {t} is opened in batch {seq} again");
+            }
+        }
+    }
+}
+
+impl World for Storm {
+    type Made = Made;
+
+    fn begin(of: &Scenario, made: &Made) -> Self {
+        let c = made.of(of.kind);
+        let purse = (of.kind == Kind::Purse).then_some(PurseToml { burst: 2, every_ms: 6_000, settle_lamports: 1_000_000 });
+        let mut s = Sim::with_purse(&c, of.seed, of.corrupt, Some(worth(&c, 1_000 * SOL)), purse);
+        s.weather.drift = Some(of.drift.iter().copied().collect());
+        Storm {
+            s, of: of.clone(), life: 0, paid: vec![], blind: vec![], trades: vec![], doing: vec![], given: BTreeMap::new(), told: Told::new(), rivals: vec![], looked: 0, moved: 0, at: (0, 0),
+        }
+    }
+
+    fn now(&self) -> u64 {
+        self.s.now
+    }
+
+    fn pass(&mut self, ms: u64) {
+        self.s.run(ms);
+        self.s.weather.now = self.s.now;
+    }
+
+    fn does(&mut self, step: &Step) {
+        let one = |of: std::ops::Range<usize>, n: u64| of.start + n as usize % of.len();
+        // Users see the ledger at the sequencer, and wait while there is none.
+        let ledger = self.s.sequencer().is_some_and(|q| q.head().is_some_and(|h| h.ledger.get(&key_of(&address(&super::user(0)))).is_some()));
+        match step {
+            Step::Pay(_) | Step::Stale(_) | Step::Again(_) | Step::Trade { .. } | Step::Blind(_) | Step::Envelope(_) if !ledger => self.count("nobody to ask"),
+            Step::Pay(u) => self.pay(one(PAYERS, *u), false),
+            Step::Stale(u) => self.pay(one(PAYERS, *u), true),
+            Step::Again(n) => {
+                if !self.paid.is_empty() {
+                    let n = *n as usize % self.paid.len();
+                    let a = self.submit(self.paid[n].action.clone());
+                    self.paid[n].asked.push(a);
+                    self.count("sent again");
+                }
+            }
+            Step::Trade { user, sell } => {
+                let user = one(TRADERS, *user);
+                if self.trades.iter().all(|t| t.0 != user || !self.waits(&t.1)) {
+                    let a = self.submit(self.s.trade(&super::user(user), *sell, SOL / 10));
+                    self.trades.push((user, a));
+                    self.count("trades");
+                }
+            }
+            Step::Blind(u) => {
+                let user = one(SEALERS, *u);
+                if self.idle(user) && self.number(user).is_some_and(|n| n < 6) {
+                    let id = self.s.reserve(&super::user(user));
+                    self.doing.push((user, Doing::Reserves, Asked { id, life: self.life }));
+                }
+            }
+            Step::Envelope(u) => {
+                let user = one(ENVELOPES, *u);
+                if self.idle(user) {
+                    let a = self.ask(RpcRequest::GetTicket);
+                    self.doing.push((user, Doing::Ticket, a));
+                }
+            }
+            Step::Deposit { user, lamports } => {
+                let user = one(PAYERS, *user);
+                self.s.l1.deposit(*lamports, &solana_key(&address(&super::user(user))), None).unwrap();
+                *self.given.entry(user).or_default() += lamports;
+                self.count("deposits");
+            }
+            Step::Down { who, torn, after, ms } => self.go_down(who, *torn, *after, *ms),
+            Step::Dies { who, at, silent, torn, ms } => {
+                let at = [Moment::Propose, Moment::Prevote, Moment::Precommit, Moment::Release, Moment::Promise, Moment::Header][*at as usize];
+                self.s.crashes.push(Crash { who: *who, at, silent: *silent, torn: *torn, down: *ms });
+            }
+            Step::Rival(n) => {
+                self.rival(*n, |_| true);
+                self.rivals.push(*n);
+            }
+            Step::Net { delay, drop, double } => self.s.faults = Faults { delay: *delay, drop: *drop, double: *double },
+            Step::Wall { .. } | Step::L1 { .. } | Step::Behind { .. } => {
+                self.s.weather.takes(step);
+                self.count("walls and L1");
+            }
+        }
+    }
+
+    fn watch(&mut self) {
+        self.s.weather.now = self.s.now;
+        self.life = self.s.weather.born[&SEQ];
+        if self.s.is_up(SEQ) {
+            for (user, doing, a) in std::mem::take(&mut self.doing) {
+                match self.answer(a) {
+                    None => self.doing.push((user, doing, a)),
+                    Some(Ok(v)) => self.go_on(user, doing, a, v),
+                    Some(Err(_)) => {}
+                }
+            }
+        }
+        if let Some(n) = self.rivals.pop() {
+            let back: BTreeSet<u32> = self.s.weather.born.iter().filter(|b| *b.1 > self.looked).filter_map(|b| if let PeerId::Committee(m) = b.0 { Some(*m) } else { None }).collect();
+            if !self.rival(n, |m| back.contains(&m)) {
+                self.rivals.push(n);
+            }
+        }
+        self.looked = self.s.now;
+        self.moves();
+        // As long as the network could go on, it does, whatever else is wrong with it.
+        let fair = self.s.could_go_on() && self.s.weather.is_fair_to_l1() && self.s.faults.drop <= 10 && self.s.faults.delay <= 200;
+        let v = self.s.vault();
+        let owed = v.inbox < v.deposits_total_count || self.s.sequencer().and_then(|q| q.head()).is_some_and(|h| h.seq > v.seq);
+        // What a prover was at when it went down is another's when its lease is over, which is most of the vault's.
+        let provers = self.s.nodes.keys().filter(|p| matches!(p, PeerId::Prover(_))).all(|p| self.s.is_up(*p));
+        if !fair || !owed || !provers {
+            self.moved = self.s.now;
+        }
+        if self.is_over() {
+            self.moved = self.s.now;
+        }
+        assert!(self.s.now - self.moved <= self.lease(), "with a quorum, a prover and the sequencer up nothing came to L1 for a lease{}", self.report());
+    }
+
+    fn judge(mut self) -> Told {
+        self.s.faults = CALM;
+        self.s.crashes.clear();
+        self.s.weather.clears();
+        let down: Vec<PeerId> = self.s.nodes.iter().filter(|n| n.1.is_none()).map(|n| *n.0).collect();
+        down.into_iter().for_each(|p| self.s.up(p));
+        self.s.queue.retain(|_, e| !matches!(e, Event::Down(..)));
+        self.watch();
+        let calm = self.s.now;
+        if self.is_over() {
+            self.count("stopped by the window");
+            self.signed();
+            return self.told;
+        }
+        self.rests("in the calm after the storm");
+        *self.told.entry("ms to rest").or_default() += self.s.now - calm;
+
+        // It goes on.
+        for user in AFTER {
+            let seq = self.s.vault().seq;
+            self.pay(user, false);
+            self.rests("after all was settled");
+            let p = self.paid.last().unwrap();
+            assert_eq!((self.came(&p.asked), self.s.vault().seq > seq), (Came::Ran, true), "a payment after all was settled: {:?}", self.s.replies.get(&p.asked[0].id));
+        }
+        let v = self.s.vault();
+        assert_eq!(self.s.sequencer().unwrap().head().unwrap().ledger.commitment()[..], v.state[..], "the sequencer has another state than L1");
+        assert_eq!(self.s.wallet_check() + 1, v.seq, "what the light client has for wallets");
+        self.accounts();
+        self.signed();
+
+        assert!(self.s.acts.iter().all(|a| !a.1.starts_with("slash") && a.1 != "wind out"), "{:?}", self.s.acts);
+        assert!(!v.convicted && !v.frozen && v.bonded == self.s.c.manifest.min_bond, "the bond is {}, convicted {}, frozen {}", v.bonded, v.convicted, v.frozen);
+        let cheats: BTreeSet<u32> = (self.s.com.roster.committee_size - self.of.corrupt..self.s.com.roster.committee_size).collect();
+        assert!(self.s.audit.double_voters(&self.s.com).is_subset(&cheats));
+        let epoch = v.roster.to_handoff().unwrap().epoch;
+        *self.told.entry("batches").or_default() += v.seq;
+        *self.told.entry("hand-overs").or_default() += epoch;
+        *self.told.entry("crashes in a message").or_default() += self.s.crashed.len() as u64;
+        *self.told.entry("rescues").or_default() += self.s.acts.iter().filter(|a| a.1 == "rescue" && a.2.is_ok()).count() as u64;
+        self.told
+    }
+}
+
+/// What failed once.
+#[test]
+fn what_failed_before() {
+    scenario::drive::<Storm>(Family::Committee, scenario::kept(Family::Committee));
+}
+
+/// Scenarios that nobody has seen: others for every change of the code. One that fails goes into `kept.tsv` with what mends it.
+#[test]
+fn some_that_nobody_has_seen() {
+    scenario::drive::<Storm>(Family::Committee, scenario::fresh(Family::Committee, 16));
+}
+
+#[test]
+#[ignore = "a sweep: CHAOS_SEEDS=<first>..<past the last>"]
+fn sweep() {
+    scenario::drive::<Storm>(Family::Committee, scenario::asked(Family::Committee));
+}

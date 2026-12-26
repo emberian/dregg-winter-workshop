@@ -97,6 +97,7 @@ use bodies::Bodies;
 use committee::Seat;
 use finals::News;
 use observer::{Follower, Tower, Worker};
+pub use sequencer::MAY_HAVE_RUN;
 use sequencer::Sequencer;
 use shelf::Shelf;
 use standing::Course;

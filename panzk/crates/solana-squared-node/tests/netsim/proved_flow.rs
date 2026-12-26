@@ -111,7 +111,6 @@ impl ProofTrader {
             payout: wired(&payout),
             change: Some(wired(&kept)),
             keeper_cap_hex: Some(hex::encode(cap.to_bytes())),
-            flow_admit_hex: None,
             admission_hex: None,
         };
         (action, cap)

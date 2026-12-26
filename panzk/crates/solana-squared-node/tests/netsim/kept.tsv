@@ -1,0 +1,2 @@
+# Scenarios that failed once. They run in every batch of the integrator, also when what they found is mended.
+# commit	why	scenario

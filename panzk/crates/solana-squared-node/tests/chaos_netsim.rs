@@ -11,7 +11,6 @@
 
 use dsig_solana_wire::ledger_run::Crossing;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -40,7 +39,6 @@ use solana_squared_node::l1::{Evidence, InMemoryLiteSvmL1, L1Action, L1Adapter, 
 use solana_squared_node::net::{MAX_PEER_BODY, PeerEnvelope};
 use solana_squared_node::purse::PurseToml;
 use solana_squared_node::terms::{MadeKeys, secret_file};
-use solana_squared_node::wal::Wal;
 use solana_squared_node::wire::{
     MempoolAction, PeerId, PreconfReceipt, ProverJob, ProverOutput, RpcRequest, RpcResponse, WireMsg, WsEvent, decode_blind_batch, decode_ticket_key,
     decode_ticket_release, decode_vote, encode_blind_batch, encode_blind_cert, encode_vote,
@@ -59,8 +57,15 @@ mod json;
 mod light;
 #[path = "netsim/sealed.rs"]
 mod sealed;
+#[allow(dead_code)]
+#[path = "netsim/scenario.rs"]
+mod scenario;
+#[path = "netsim/storm.rs"]
+mod storm;
 #[path = "netsim/proved_flow.rs"]
 mod proved_flow;
+
+use scenario::{Rng, Weather};
 
 const TICK: u64 = 50;
 /// Milliseconds of a slot, and between two observations of L1.
@@ -72,24 +77,6 @@ const SOL: u64 = 1_000_000_000;
 /// What every user's account commits to.
 const PLAIN: Root = [7, 0, 0, 0];
 const USERS: usize = 24;
-
-struct Rng(u64);
-
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    }
-    fn below(&mut self, n: u64) -> u64 {
-        self.next() % n
-    }
-    fn percent(&mut self, p: u64) -> bool {
-        self.below(100) < p
-    }
-}
 
 fn user(n: usize) -> SigningKey {
     SigningKey::from_bytes(&[n as u8 + 0x40; 32])
@@ -180,6 +167,8 @@ struct Audit {
     tickets: Vec<(u32, u64)>,
     /// The inputs that the sequencer showed.
     words: Vec<String>,
+    /// The public parts of the batches that the members were asked to sign.
+    publics: BTreeMap<u64, String>,
 }
 
 impl Audit {
@@ -211,6 +200,10 @@ impl Audit {
             }
             WireMsg::HeaderSignatureReply { member, seq, header_bytes_hex, .. } => {
                 self.headers.entry((*member, *seq)).or_default().insert(raw(header_bytes_hex));
+            }
+            WireMsg::CertifySettledBatch { at_seq, sequencing, .. } => {
+                let was = self.publics.insert(*at_seq, sequencing.public_hex.clone());
+                assert!(was.is_none_or(|w| w == sequencing.public_hex), "two batches {at_seq}");
             }
             WireMsg::ProposeAnchor { inputs_hex, .. } => self.words.push(String::from_utf8(raw(inputs_hex)).unwrap()),
             WireMsg::CastAnchorVote { seq, .. } => {
@@ -313,6 +306,10 @@ enum Event {
     Keys(PeerId, MadeKeys),
     /// Checks of proofs that a node asked for, which others get to before.
     Checked(PeerId, u64, Checks),
+    /// A node goes down, with or without a torn log, for so long.
+    Down(PeerId, bool, u64),
+    /// A node's transaction gets to L1, and whether the node hears what came of it.
+    Lands(PeerId, L1Action, bool),
 }
 
 type Cut = Box<dyn Fn(PeerId, PeerId, &WireMsg) -> bool>;
@@ -357,6 +354,8 @@ struct Sim {
     limit: Option<usize>,
     /// The parts of states that were sent, by whom they are for.
     parts: BTreeMap<PeerId, Vec<u64>>,
+    /// What a scenario does to the network.
+    weather: Weather,
 }
 
 fn name(by: PeerId, a: &L1Action) -> &'static str {
@@ -424,6 +423,7 @@ impl Sim {
             genesis,
             limit: None,
             parts: BTreeMap::new(),
+            weather: Weather::default(),
         };
         let all = (0..n).map(PeerId::Committee).chain([SEQ, PeerId::Prover(0), PeerId::Prover(1), PeerId::Watchtower(0), PeerId::LightClient(0)]);
         all.for_each(|p| s.up(p));
@@ -446,29 +446,19 @@ impl Sim {
         assert_eq!(node.peer_id, p);
         node.check_beside();
         self.nodes.insert(p, Some(node));
+        self.weather.born.insert(p, self.now);
         // A daemon looks at L1 when it starts.
-        let l1 = self.l1.observe_vault().unwrap();
+        let l1 = self.seen(p);
         self.feed(p, NodeIn::L1Observed(l1));
     }
 
     /// Take a node down, as a lost process: with nothing but its log.
     fn down(&mut self, p: PeerId, torn: bool) {
         self.nodes.insert(p, None);
+        // What its own threads were at is lost with it.
+        self.queue.retain(|_, e| !matches!(e, Event::Proved { by: q, .. } | Event::Keys(q, _) | Event::Checked(q, ..) if *q == p));
         if torn {
-            // A frame whose write the crash cut short: its header, and some of the bytes it promises.
-            let (wal, _) = Wal::open(self.wal(p)).unwrap();
-            let (path, next) = (wal.path().to_path_buf(), wal.next_seq());
-            drop(wal);
-            let mut frame = [&b"SSQW"[..], &900u32.to_le_bytes(), &next.to_le_bytes()].concat();
-            frame.extend((0..8 + self.rng.below(800)).map(|i| (i * 7) as u8));
-            let cut = 1 + self.rng.below(frame.len() as u64 - 1) as usize;
-            if cut % 2 == 0 {
-                // The file has its new length, and zeros for what did not arrive.
-                frame[cut..].fill(0);
-            } else {
-                frame.truncate(cut);
-            }
-            std::fs::OpenOptions::new().append(true).open(path).unwrap().write_all(&frame).unwrap();
+            scenario::tear(self.wal(p), |n| self.rng.below(n));
         }
     }
 
@@ -489,7 +479,7 @@ impl Sim {
             self.parts.entry(to).or_default().push(*part);
         }
         self.audit.see(&self.com, from, &msg);
-        if self.cuts.iter().any(|c| c(from, to, &msg)) || self.rng.percent(self.faults.drop) {
+        if self.cuts.iter().any(|c| c(from, to, &msg)) || self.weather.parts(from, to) || self.rng.percent(self.faults.drop) {
             return;
         }
         for _ in 0..1 + u64::from(self.rng.percent(self.faults.double)) {
@@ -499,8 +489,9 @@ impl Sim {
     }
 
     fn feed(&mut self, p: PeerId, input: NodeIn) {
-        let Some(node) = self.nodes.get_mut(&p).and_then(Option::as_mut) else { return };
         let tick = matches!(input, NodeIn::Tick { .. });
+        let could = tick && self.could_go_on();
+        let Some(node) = self.nodes.get_mut(&p).and_then(Option::as_mut) else { return };
         // A node that refuses a message says why, and goes on.
         let handled = node.handle(input);
         if tick {
@@ -509,7 +500,8 @@ impl Sim {
                 Ok(_) => drop(self.failing.remove(&p)),
                 Err(e) => {
                     let (since, was) = self.failing.entry(p).or_insert_with(|| (self.now, e.clone()));
-                    if *was != *e {
+                    // Nobody stands for whom there is nobody to go on with.
+                    if *was != *e || !could {
                         (*since, *was) = (self.now, e.clone());
                     }
                     assert!(self.now - *since < STANDS, "{p:?} has done nothing for {STANDS} ms: {e}");
@@ -608,16 +600,7 @@ impl Sim {
                         return;
                     }
                 }
-                NodeEffect::SubmitL1(a) => {
-                    let by = if p == SEQ || matches!(p, PeerId::Prover(_)) { &self.l1 } else { &self.finder };
-                    let r = by.execute_action(&a);
-                    if std::env::var_os("CHAOS_LOG").is_some() {
-                        println!("{:>7} {p:?} {}: {r:?}", self.now, name(p, &a));
-                    }
-                    self.acts.push((p, name(p, &a), r));
-                    let seen = self.l1.observe_vault().unwrap();
-                    self.feed(p, NodeIn::L1Observed(seen));
-                }
+                NodeEffect::SubmitL1(a) => self.submits(p, a),
             }
         }
         if let Some(c) = crash {
@@ -627,11 +610,29 @@ impl Sim {
         }
     }
 
+    /// L1 carries out `a` of node `p`.
+    fn lands(&mut self, p: PeerId, a: &L1Action, answered: bool) {
+        let by = if p == SEQ || matches!(p, PeerId::Prover(_)) { &self.l1 } else { &self.finder };
+        let r = by.execute_action(a);
+        if std::env::var_os("CHAOS_LOG").is_some() {
+            println!("{:>7} {p:?} {}: {r:?}", self.now, name(p, a));
+        }
+        self.acts.push((p, name(p, a), r));
+        if answered {
+            let seen = self.seen(p);
+            self.feed(p, NodeIn::L1Observed(seen));
+        }
+    }
+
     /// A corrupt member that gets a proposal votes for it as its node does, and for a batch of its own, and gives away the seeds of every
     /// ticket of the round.
     fn cheat(&mut self, i: u32, msg: &WireMsg) {
         let WireMsg::ProposeBlind { lane_hex, batch_wire_hex, .. } = msg else { return };
         let b = decode_blind_batch(&hex::decode(batch_wire_hex).unwrap()).unwrap();
+        // What the cheaters have of it is the first epoch's.
+        if b.lane.epoch != self.com.roster.epoch {
+            return;
+        }
         let round = hex::decode(lane_hex).unwrap()[48];
         let lane = Lane { round, ..b.lane };
         let m = &self.corrupt[&i];
@@ -664,7 +665,10 @@ impl Sim {
                         self.feed(to, NodeIn::Net { from, msg });
                     }
                     Event::Proved { by, output } => self.feed(by, NodeIn::ProverCompleted(output)),
-                    Event::Up(p) => self.up(p),
+                    Event::Up(p) if self.nodes[&p].is_none() => self.up(p),
+                    Event::Up(_) => {}
+                    Event::Down(p, torn, ms) => self.falls(p, torn, ms),
+                    Event::Lands(p, a, answered) => self.lands(p, &a, answered),
                     Event::Keys(p, keys) => self.feed(p, NodeIn::KeysMade(keys)),
                     Event::Checked(p, id, jobs) => {
                         jobs.run();
@@ -676,12 +680,14 @@ impl Sim {
             if self.now % SLOT == 0 {
                 self.l1.warp_slots(1).unwrap();
             }
-            let l1 = self.l1.observe_vault().unwrap();
+            self.weather.look(self.l1.observe_vault().unwrap());
             for p in self.nodes.keys().copied().collect::<Vec<_>>() {
+                let l1 = self.seen(p);
+                let l1_slot = l1.slot;
                 if self.now % SLOT == 0 {
-                    self.feed(p, NodeIn::L1Observed(l1.clone()));
+                    self.feed(p, NodeIn::L1Observed(l1));
                 }
-                self.feed(p, NodeIn::Tick { now_ms: self.now, l1_slot: l1.slot });
+                self.feed(p, NodeIn::Tick { now_ms: self.weather.clock(p, self.now), l1_slot });
             }
         }
     }
@@ -744,6 +750,11 @@ impl Sim {
 
     /// `u` sends `lamports` to `to` on L1, signed for the open batch and its account `later` updates from now.
     fn pay(&self, u: &SigningKey, to: [u8; 32], lamports: u64, later: u64) -> MempoolAction {
+        self.pay_in(self.slot(), u, to, lamports, later)
+    }
+
+    /// The same, signed for the ledger's slot `slot`.
+    fn pay_in(&self, slot: u64, u: &SigningKey, to: [u8; 32], lamports: u64, later: u64) -> MempoolAction {
         let (key, salt) = (key_of(&address(u)), [self.now, lamports, u64::from(address(u)[0]), 9]);
         let exits = vec![Crossing::value(key_of(&to), lamports)];
         let claim = Claim::Leg {
@@ -754,7 +765,7 @@ impl Sim {
             before: PLAIN,
             vk: vk_of(&VkDesc::Signer(address(u))),
             nonce: self.account(u).nonce + later,
-            slot: self.slot(),
+            slot,
         };
         MempoolAction::TransferOrExit {
             salt,
