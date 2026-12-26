@@ -48,4 +48,4 @@ module() { # NAME TARGET FEATURES LINK CARGO_FEATURES EXPORTS
 module "$STEM.wasm" wasm32-unknown-unknown "--zero-filled-memory --memory-packing" "" "$BASE_FEATURES" ""
 # `webgpu-prover/threads.ts` makes the memory, of these sizes.
 [ -z "$THREADS" ] || module "$STEM.threads.wasm" wasm32-wasip1-threads "--enable-threads" \
-  "-C link-arg=--initial-memory=33554432 -C link-arg=--max-memory=1073741824" "$BASE_FEATURES --features threads" "_initialize wasi_thread_start"
+  "-C link-arg=--initial-memory=33554432 -C link-arg=--max-memory=2147483648" "$BASE_FEATURES --features threads" "_initialize wasi_thread_start"

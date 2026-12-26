@@ -15,12 +15,13 @@ const IDLE = 0, CLAIMED = 1, START = 2;
 const state = (slot: number) => SLOTS + 2 * slot;
 
 /** Pages of the module's memory at the start and at most, as `wallet-ext/module.sh` links it. */
-const INITIAL = 512, MOST = 16_384;
+// A flow admission can exceed 1 GiB during the prover FFT. Only 32 MiB is committed at startup.
+const INITIAL = 512, MOST = 32_768;
 
 /** The memory, of less than the module allows where the browser gives no more. */
 function sharedMemory(): WebAssembly.Memory {
   for (let maximum = MOST; ; maximum /= 2)
-    try { return new WebAssembly.Memory({ initial: INITIAL, maximum, shared: true }); } catch (e) { if (maximum <= MOST / 8) throw e; }
+    try { return new WebAssembly.Memory({ initial: INITIAL, maximum, shared: true }); } catch (e) { if (maximum <= 2_048) throw e; }
 }
 
 function spawn(control: Int32Array, arg: number): number {

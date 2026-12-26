@@ -504,27 +504,27 @@ impl<B: PrimeField, S: Scalar<Base = B>> InputMap<S> for SidecarInput<'_, B> {
 
 /// The prover's and the verifier's phase times, printed to stderr when `SIDECAR_TRACE` is set.
 pub(crate) struct Phases {
-    on: bool,
-    last: std::time::Instant,
+    last: Option<std::time::Instant>,
     times: Vec<(&'static str, f64)>,
 }
 
 impl Phases {
     pub(crate) fn new() -> Self {
-        Self { on: std::env::var_os("SIDECAR_TRACE").is_some(), last: std::time::Instant::now(), times: Vec::new() }
+        let trace = !cfg!(all(target_arch = "wasm32", target_os = "unknown")) && std::env::var_os("SIDECAR_TRACE").is_some();
+        Self { last: trace.then(std::time::Instant::now), times: Vec::new() }
     }
     pub(crate) fn mark(&mut self, name: &'static str) {
-        if self.on {
+        if let Some(last) = self.last.as_mut() {
             let now = std::time::Instant::now();
-            self.times.push((name, (now - self.last).as_secs_f64() * 1e3));
-            self.last = now;
+            self.times.push((name, (now - *last).as_secs_f64() * 1e3));
+            *last = now;
         }
     }
     fn print(&self, n: usize, log_deg: usize) {
         self.print_as(|| format!("sidecar prove n={n} log_deg={log_deg}"));
     }
     pub(crate) fn print_as(&self, head: impl FnOnce() -> String) {
-        if self.on {
+        if self.last.is_some() {
             let parts: Vec<String> = self.times.iter().map(|(k, v)| format!("{k} {v:.1} ms")).collect();
             eprintln!("{}: {}", head(), parts.join(" | "));
         }

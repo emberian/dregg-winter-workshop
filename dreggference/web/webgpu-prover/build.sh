@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/wasm"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
-RUSTFLAGS="-C target-feature=+simd128,+bulk-memory -C link-arg=--initial-memory=33554432 -C link-arg=--max-memory=1073741824" \
+RUSTFLAGS="-C target-feature=+simd128,+bulk-memory -C link-arg=--initial-memory=33554432 -C link-arg=--max-memory=2147483648" \
   cargo build --release --locked --target wasm32-wasip1-threads
 mkdir -p ../dist
 cp "$CARGO_TARGET_DIR/wasm32-wasip1-threads/release/dregg_webgpu_prover.wasm" ../dist/prover.wasm
