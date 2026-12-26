@@ -98,6 +98,20 @@ Each way that works was run to its payment on the vault program that Lean writes
 
 Solana opens an address with the rent of an account or more. To take out less than that, send the address the rest first: the command says how much. The fees that the ledger collected are nobody's, and stay in a frozen vault.
 
+**A vault that settles by proofs** ([how one is made](localnet.md), seven instructions) keeps no count of what an account was paid. It pays an *item* once, on a receipt of the program that it pinned, `escape_item.so`, and the same command writes that receipt and has it paid. An account of the ledger is one item, whole; an account of private notes is not, and each of its notes and cleared orders is one:
+
+| You have | You get it out by |
+|---|---|
+| Lamports at a Solana address | the address's own signature, to wherever it says: `--signer-key <its key>`, with `--to` if not to itself. Without that signature nothing leaves, so nobody can send what waits for another key to an address where nobody signs |
+| An account under an Ed25519 or one-time key, made or not | the same options as above |
+| An account of a program without a floor, or with one that its state meets | its owner's signature, in the program; no command yet |
+| A treasury, or an account under a `WalletBook` key | steps, each an update that the owner signs or a last proof under the account's own key. The holder says which step is the last, and one receipt pays for all of them. What the last step leaves in the account stays in the vault, for the account leaves once. In the program; no command yet |
+| A program's account that came down | the same command without a key: it lands at its old address, by `crossing.so` |
+| A private note, or the lamports that a cleared order is owed | a proof by the spend key, in the program; no command yet |
+| A program's account that was made in the ledger, a token account's lamports, a pool, a market, a child ledger, an agent | no way out of a frozen vault: take it back into an account of a key while batches settle |
+
+What all of them can take together is at most what the vault holds beside its queue and its exits (`FrozenVaultItems.frozen_vault_covers_every_item`), and whoever was not paid yet can be (`whoever_was_not_paid_can_be`).
+
 **From the web wallet** an account leaves by `solana-squared escape --recovery-code` ([Following a network](following.md)). The wallet has no page that does it, and for a wallet that a passkey opens there is no command yet. An account does not run out of one-time keys: the wallet changes its key long before, and the last of each key is kept for the exit.
 
 What you need for an exit is your account's record and its path under the last settled root. The light client has both at `GET /light/account/<hex>`, and any member or light client that kept the batches can give them. Solana does not have them: it has the root alone, and every batch changes the path. If nobody but the operator kept the data, nobody leaves without the operator. Run a [light client](operating.md) if that matters to you.

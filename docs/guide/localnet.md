@@ -121,9 +121,9 @@ The modules took half an hour to build on the same machine, the first time.
 
 ## A network that stays
 
-A local Solana validator keeps its ledger on disk across restarts. A proof network has one of two vaults. Where `keygen` finds both circuit names in its environment, the vault is `vault_node.so` beside a verifier, a stake program and a trampoline, and the rest of this section is about that one. Where it finds neither, the vault is `solana_squared_sbf.so`, which checks each proof itself: name it with `--program` or `SOLANA_SQUARED_SBF_SO`, as for a network that a committee settles. One name without the other is refused.
+A local Solana validator keeps its ledger on disk across restarts. A proof network has one of two vaults. Where `keygen` finds the name of the batches' circuit in its environment, the vault is `vault_node.so` beside a verifier, a stake program and a trampoline, and the rest of this section is about that one. Where it finds none, the vault is `solana_squared_sbf.so`, which checks each proof itself: name it with `--program` or `SOLANA_SQUARED_SBF_SO`, as for a network that a committee settles. The escape circuit's name alone is refused.
 
-For a vault beside a verifier, first obtain the verifier for your batch and escape circuits. Set `SOLANA_SQUARED_LAST_PROOF_SO` to the circuit-bound program. Export the two distinct 32-byte circuit names in hex as `SOLANA_SQUARED_BATCH_CIRCUIT` and `SOLANA_SQUARED_ESCAPE_CIRCUIT`. The name is the value the verifier writes at receipt offset 8. The sample circuits in `solift/last-proof` check arithmetic and cannot establish the validity of a ledger batch.
+For a vault beside a verifier, first obtain the verifier for your batch circuit. Set `SOLANA_SQUARED_LAST_PROOF_SO` to the circuit-bound program. Export its 32-byte name in hex as `SOLANA_SQUARED_BATCH_CIRCUIT`. The name is the value the verifier writes at receipt offset 8. For the way out of a frozen vault `keygen` pins `escape_item.so` (`scripts/emit-all solift/escape-item`), under a name made of your network's ledger, and `solana-squared escape` uses it. Set `SOLANA_SQUARED_ESCAPE_CIRCUIT` only if your verifier writes those receipts too, under another circuit. The sample circuits in `solift/last-proof` check arithmetic and cannot establish the validity of a ledger batch.
 
 ### Testing SSQBDEC1 in LiteSVM
 

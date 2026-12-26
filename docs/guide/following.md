@@ -98,7 +98,7 @@ solana-squared escape   --manifest devnet.toml --payer-key solana.json \
 
 A network keeps the keys it began with, so leave with a build of a version that makes them. For the Devnet vault `BKQRJwBL5KrqEnMewaoLBNQGa1XfFgzNcQiFPTfRycPK` that is the commit `6cb26ac6a`; later ones make other one-time keys of a recovery code, and say that the address is not the wallet's.
 
-`--payer-key` is any Solana key with some SOL for fees. `--recovery-code` is a file with the recovery code of your web wallet; for another account name its key with `--signer-key` or `--one-time-key`. A Solana account of the ledger needs no key: it goes to its own address.
+`--payer-key` is any Solana key with some SOL for fees. `--recovery-code` is a file with the recovery code of your web wallet; for another account name its key with `--signer-key` or `--one-time-key`. A Solana account of the ledger needs no key: it goes to its own address. In a vault that settles by proofs it needs its own, with `--signer-key`.
 
 Private notes leave by the recovery code alone, all of them that hold lamports:
 

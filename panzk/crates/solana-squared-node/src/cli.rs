@@ -721,13 +721,13 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
             let relayer = demo_cohort
                 .then(|| crate::cohort_feeds::demo_relayer_config(None, eth_rpc_url, eth_beacon_url, base_rpc_url, robinhood_rpc_url, solana_anchors_url))
                 .flatten();
-            // A vault beside a verifier is opened for two circuits and keeps them, so it is made where both are named. A network that names none has the vault that checks
-            // each proof itself.
+            // A vault beside a verifier is opened for two circuits and keeps them, so it is made where that of its batches is named. The other is of `escape_item.so` where none is named.
+            // A network that names none has the vault that checks each proof itself.
             let named = |var: &str| std::env::var(var).is_ok_and(|s| !s.is_empty());
             let custody = match ["SOLANA_SQUARED_BATCH_CIRCUIT", "SOLANA_SQUARED_ESCAPE_CIRCUIT"].map(named) {
-                [true, true] => matches!(execution, L1ExecutionKind::L1ZkProof { .. }),
+                [true, _] => matches!(execution, L1ExecutionKind::L1ZkProof { .. }),
                 [false, false] => false,
-                _ => return Err("SOLANA_SQUARED_BATCH_CIRCUIT and SOLANA_SQUARED_ESCAPE_CIRCUIT name the two circuits of a vault that takes a verifier's receipts: set both, or neither for a vault that checks proofs itself".into()),
+                _ => return Err("SOLANA_SQUARED_ESCAPE_CIRCUIT names the way out of a vault that takes a verifier's receipts: set SOLANA_SQUARED_BATCH_CIRCUIT too, or neither for a vault that checks proofs itself".into()),
             };
             let made = generate_with_flow(&KeygenOptions {
                 custody,
@@ -1053,8 +1053,8 @@ pub struct KeygenOptions {
     pub l1_rpc_url: Option<String>,
     pub gpu: bool,
     pub execution: L1ExecutionKind,
-    /// Where proofs settle the batches: whether the vault is the one beside a verifier, which takes that program's receipts for the two circuits that the network names
-    /// (`$SOLANA_SQUARED_BATCH_CIRCUIT`, `$SOLANA_SQUARED_ESCAPE_CIRCUIT`), with stake and calls out in programs of their own. Without it the vault checks each proof itself.
+    /// Where proofs settle the batches: whether the vault is the one beside a verifier, which takes that program's receipts for the circuit that the network names
+    /// (`$SOLANA_SQUARED_BATCH_CIRCUIT`) and pays a frozen vault's items on those of `escape_item.so`, or of the same program where `$SOLANA_SQUARED_ESCAPE_CIRCUIT` names one of its circuits, with stake and calls out in programs of their own. Without it the vault checks each proof itself.
     pub custody: bool,
     /// Sequence numbers and rounds of each that the members commit to keys for, an epoch. A member makes them all when it starts.
     pub max_seqs: u64,
@@ -1625,16 +1625,17 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
                 Err(e) => Err(format!("{var}: {e}")),
             }
         };
+        let batch_circuit = pin("SOLANA_SQUARED_BATCH_CIRCUIT")?;
+        let (escape_circuit, escape_verifier) = crate::l1::way_out::pinned(&manifest, batch_circuit, pin("SOLANA_SQUARED_ESCAPE_CIRCUIT")?, || program("SOLANA_SQUARED_ESCAPE_PROGRAM_ID", "escape.key"))?;
         let programs = crate::l1::clean::Programs {
             stake: program("SOLANA_SQUARED_STAKE_PROGRAM_ID", "stake.key")?,
             decider: program("SOLANA_SQUARED_DECIDER_PROGRAM_ID", "decider.key")?,
-            batch_circuit: pin("SOLANA_SQUARED_BATCH_CIRCUIT")?,
-            escape_circuit: pin("SOLANA_SQUARED_ESCAPE_CIRCUIT")?,
+            batch_circuit,
+            escape_circuit,
             epoch_key_hash: pin("SOLANA_SQUARED_EPOCH_KEY_HASH")?,
             force_window: manifest.lease_slots.min(manifest.wind_slots / 2).max(1),
             crossing: if manifest.programs.is_empty() { None } else { Some(program("SOLANA_SQUARED_CROSSING_PROGRAM_ID", "crossing.key")?) },
-            // One program writes both kinds of receipts until the way out of a frozen vault has its own.
-            escape_verifier: None,
+            escape_verifier,
         };
         manifest.bond_account_hex = hex::encode(programs.bonds(&vault, &mint).to_bytes());
         manifest.custody = Some(programs);

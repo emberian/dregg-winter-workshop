@@ -105,11 +105,11 @@ With `settled_by = "committee"` the report says `proof_settled: false`. The proo
 
 For a proof network with an external verifier set `custody = true` in `[solana]`. Omit `vault` to use the embedded `vault_node.so`, or give the identical file. Keep `verifier` for the separate private-note verifier. On the machine running `up`, set the following before starting the network.
 
-* `SOLANA_SQUARED_BATCH_CIRCUIT` and `SOLANA_SQUARED_ESCAPE_CIRCUIT` are distinct nonzero 32-byte names in hex, as the verifier writes them into receipts.
-* `SOLANA_SQUARED_LAST_PROOF_SO` names the program verifying those circuits. The manifest calls its address `decider`. The four-row `decider.so` is refused. A sample arithmetic circuit cannot certify a ledger transition.
+* `SOLANA_SQUARED_BATCH_CIRCUIT` is a nonzero 32-byte name in hex, as the verifier writes it into receipts. Without a `SOLANA_SQUARED_ESCAPE_CIRCUIT` of the verifier's own, the vault takes the receipts of `escape_item.so` for accounts that leave it frozen.
+* `SOLANA_SQUARED_LAST_PROOF_SO` names the program that verifies it. The manifest calls its address `decider`. The four-row `decider.so` is refused. A sample arithmetic circuit cannot certify a ledger transition.
 * The stake program and trampoline come from `solift/stake` and `solift/vault-trampoline`. To supply their paths set `SOLANA_SQUARED_STAKE_SO` and `SOLANA_SQUARED_TRAMPOLINE_SO`. Leave program ID overrides unset so the rehearsal can deploy at fresh addresses.
 
-The validator deploys all five programs. LiteSVM loads the same files. The nodes wait for a receipt for each batch. You need a prover that writes receipts for the vault's V3 settlement statement. This checkout does not emit that network circuit. Booting the processes alone tells you nothing about settlement. For the self-contained proof path use the plan above.
+The validator deploys all of these programs. LiteSVM loads the same files. The nodes wait for a receipt for each batch. You need a prover that writes receipts for the vault's V3 settlement statement. This checkout does not emit that network circuit. Booting the processes alone tells you nothing about settlement. For the self-contained proof path use the plan above.
 
 ## Up and down
 

@@ -226,11 +226,12 @@ Take money out of pools, books, halls, markets, contracts and agents back into y
 
 ### When no batch comes any more
 
-For the seven-instruction vault, the first successful reclaim or escape after `last_settle_slot + wind_slots` freezes settlement permanently. An old network's `wind-out`, `reclaim` or `escape --notes` command is no evidence that its recovery procedure works on this program.
+For the seven-instruction vault, the first successful reclaim or escape after `last_settle_slot + wind_slots` freezes settlement permanently. An old network's `wind-out` or `escape --notes` command is no evidence that its recovery procedure works on this program.
 
 | You have | What you need |
 |---|---|
-| A public account or a private note | A supported escape circuit, authorization and evidence under the frozen state. `ESCAPE_FROZEN` checks a verifier receipt and records a one-use nullifier |
+| Lamports of a Solana key, or an account under an Ed25519 or one-time key | `solana-squared escape --address <it> --to <address>` with `--signer-key`, `--one-time-key` or `--recovery-code`. The account leaves whole, once. Lamports that came before the account was made leave the same way |
+| A private note | A proof by its spend key and evidence under the frozen state. `ESCAPE_FROZEN` checks a verifier receipt and records a one-use nullifier |
 | A deposit the vault never consumed | Its inbox record and the recorded refund destination for `RECLAIM_UNCONSUMED_INBOX` |
 | A network-only test token | No corresponding Solana reserve to claim |
 | A passkey or a quorum wallet | Confirm the prover supports that authorization before funding it |

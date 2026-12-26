@@ -168,7 +168,7 @@ pub fn circuits_named(m: &NetworkManifest) -> Result<(), String> {
         return Ok(());
     }
     Err("network.toml names no circuit for the vault's batches or for the way out of a frozen vault, or one for both, and such a vault is not opened: make the network's keys with \
-         SOLANA_SQUARED_BATCH_CIRCUIT and SOLANA_SQUARED_ESCAPE_CIRCUIT set to the two names, 32 bytes in hex each, that its verifier writes into a receipt"
+         SOLANA_SQUARED_BATCH_CIRCUIT set to the name, 32 bytes in hex, that its verifier writes into a batch's receipt, and SOLANA_SQUARED_ESCAPE_CIRCUIT to another where the same program writes those of the way out"
         .into())
 }
 

@@ -2328,6 +2328,8 @@ mod slab;
 #[path = "l1_notes.rs"]
 mod notes;
 pub use notes::NoteOut;
+#[path = "l1_way_out.rs"]
+pub mod way_out;
 
 #[cfg(feature = "last-proof")]
 #[path = "l1_last_proof.rs"]

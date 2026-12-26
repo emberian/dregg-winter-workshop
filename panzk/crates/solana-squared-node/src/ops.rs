@@ -31,6 +31,7 @@ use crate::book::{Held, PLAIN, PoolEnv, accounts_of, flows_of};
 use crate::note_history::{self, History, Told};
 use crate::holder::Holder;
 use crate::config::{NetworkManifest, RoleConfig, RoleKind, decode_hex_exact, load_ed25519_signing_key, load_secret_32, load_solana_keypair};
+use crate::l1::way_out::{Holder as WayOutBy, WayOut};
 use crate::l1::{L1Action, L1Adapter as _, L1Rpc, L1VaultSnapshot, MOST_ACCOUNTS, NoteOut, PreparedPayout, SolanaRpcL1Client, VaultClient, execution_name, is_opened_for};
 use crate::wal::{Wal, WalRecord};
 
@@ -156,7 +157,7 @@ pub enum Ops {
         /// one hour, everybody sees.
         #[arg(long, requires_all = ["to", "recovery_code"], conflicts_with_all = ["address", "below", "kept"])]
         notes: bool,
-        /// Where its lamports go (default: the same address on L1, which needs nobody's word).
+        /// Where its lamports go (default: the same address on L1). A vault that settles by proofs asks the address to sign for that too, with `--signer-key`.
         #[arg(long, value_parser = address)]
         to: Option<Pubkey>,
         /// The Ed25519 key of an account that a key signs for.
@@ -1041,6 +1042,71 @@ impl HolderKey {
             HolderKey::OneTime(seed) => Keys::new(*seed).vk(),
         }
     }
+
+    /// What the address is made of, where it is the one of this key's account `number`, which nobody made.
+    fn unmade(&self, address: &Pubkey, number: u64) -> Result<wind_out::Unmade, String> {
+        let of = wind_out::Unmade { vk: self.vk(), floor: None, commitment: PLAIN, number };
+        if of.address() != key_of(&address.to_bytes()) {
+            return Err(format!("nobody made an account at {address}, and it is not the address of this key's account number {number}"));
+        }
+        Ok(of)
+    }
+}
+
+/// The key that the options name.
+fn holder_of(m: &NetworkManifest, key: &Root, signer_key: Option<&Path>, one_time_key: Option<&Path>, recovery_code: Option<&Path>) -> Result<Option<HolderKey>, String> {
+    Ok(match (signer_key, one_time_key, recovery_code) {
+        (Some(f), ..) => Some(HolderKey::Signer(load_ed25519_signing_key(f)?)),
+        (_, Some(f), _) => Some(HolderKey::OneTime(crate::holder::seed_of(&load_secret_32(f)?, &m.step_chain()?.instance()))),
+        (.., Some(f)) => Some(HolderKey::of_code(&std::fs::read_to_string(f).map_err(|e| format!("{}: {e}", f.display()))?, &m.vault_address()?, key)?),
+        _ => None,
+    })
+}
+
+/// The one-time keys that the account `v` is under now, or its first where nobody made it.
+fn keys_now(seed: [u8; 32], unmade: bool, v: &Value) -> Result<Keys, String> {
+    if unmade {
+        return Ok(Keys::new(seed));
+    }
+    let raw = hex::decode(v["account_hex"].as_str().ok_or("no account there")?).map_err(|e| e.to_string())?;
+    let a = Account::read(&mut &raw[..]);
+    let a = a.as_ref().and_then(Account::as_vk).ok_or("not an account of a key")?;
+    narrow(&a.vk).and_then(|vk| Keys::held(seed, &vk, a.nonce)).ok_or_else(|| "the account is not under a key of this secret".into())
+}
+
+/// The account `v` leaves a vault that settled by proofs, which pays on a receipt (`l1::way_out`). There a Solana address signs for what is its own: so nothing that waits for another key can be sent to an address where nobody signs.
+fn escape_by_receipt<R: L1Rpc>(m: &NetworkManifest, l1: &VaultClient<R>, address: Pubkey, to: Option<Pubkey>, holder: Option<HolderKey>, number: u64, v: &Value) -> Result<(), String> {
+    let (at, key) = (address.to_bytes(), key_of(&address.to_bytes()));
+    let opening = hex::decode(v["escape"]["self"].as_str().or(v["escape"]["one_time"].as_str()).ok_or("the settled ledger has no such account")?).map_err(|e| e.to_string())?.split_off(1);
+    let lamports: u64 = v["lamports"].as_str().and_then(|n| n.parse().ok()).ok_or("the light client says of no lamports there")?;
+    if let Some(owner) = v["owner_hex"].as_str() {
+        let (owner, data) = (decode_hex_exact("owner_hex", owner)?, hex::decode(v["data_hex"].as_str().unwrap_or("")).map_err(|e| e.to_string())?);
+        let number = v["number"].as_str().and_then(|n| n.parse().ok()).ok_or("the light client does not say under which number the account left L1")?;
+        let units = l1.way_out(m, &WayOut { key, to: at, opening: &opening, unmade: None, holder: WayOutBy::Guest { number, owner, data: &data } })?;
+        println!("the account {address} is on L1 again, for its program to fetch ({units} units)");
+        return Ok(());
+    }
+    let holder = holder.ok_or("the account's holder signs: name --recovery-code, --signer-key or --one-time-key. For a Solana address --signer-key is that address's own key")?;
+    // A Solana key's own address, which is of nothing else.
+    let own = match &holder {
+        HolderKey::Signer(k) if k.verifying_key().to_bytes() == at => Some(solana_keypair::Keypair::new_from_array(k.to_bytes())),
+        _ => None,
+    };
+    let recipient = to.or(own.is_some().then_some(address)).filter(|t| own.is_some() || *t != address).ok_or("name --to: the address of an account of a key is one where nobody signs on L1")?.to_bytes();
+    has_room(l1, &recipient, lamports)?;
+    let unmade = if own.is_none() && v["nonce"].is_null() { Some(holder.unmade(&address, number)?) } else { None };
+    let keys;
+    let by = match (&own, holder) {
+        (Some(k), _) => WayOutBy::Itself(k),
+        (None, HolderKey::Signer(k)) => WayOutBy::Signer(k.sign(&escape_message(&m.vault_address()?, &key, &recipient)).to_bytes(), k.verifying_key().to_bytes()),
+        (None, HolderKey::OneTime(seed)) => {
+            keys = keys_now(seed, unmade.is_some(), v)?;
+            WayOutBy::OneTime(&keys)
+        }
+    };
+    let units = l1.way_out(m, &WayOut { key, to: recipient, opening: &opening, unmade: unmade.as_ref(), holder: by })?;
+    println!("{lamports} lamports of {address} went to {} ({units} units)", Pubkey::new_from_array(recipient));
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1052,10 +1118,20 @@ fn escape(
     let (m, l1) = by.open()?;
     let m = asked_at(m, from);
     let vault = l1.observe_vault()?;
+    let (at, key) = (address.to_bytes(), key_of(&address.to_bytes()));
+    if m.custody.is_some() {
+        if !way.is_empty() {
+            return Err("a vault that settles by proofs pays accounts of its own ledger: bring this one up while batches settle".into());
+        }
+        let v = match kept {
+            Some(f) => account_kept(f, &at, &vault.state)?,
+            None => account(&m, &at)?,
+        };
+        return escape_by_receipt(&m, &l1, address, to, holder_of(&m, &key, signer_key, one_time_key, recovery_code)?, number, &v);
+    }
     if !vault.frozen {
         return Err("the vault is not frozen: leave by an exit".into());
     }
-    let (at, key) = (address.to_bytes(), key_of(&address.to_bytes()));
     if !way.is_empty() {
         return escape_below(&m, &l1, address, to, signer_key, one_time_key, way, state);
     }
@@ -1071,12 +1147,7 @@ fn escape(
         return Ok(());
     }
     let recipient = to.unwrap_or(address).to_bytes();
-    let holder = match (signer_key, one_time_key, recovery_code) {
-        (Some(f), ..) => Some(HolderKey::Signer(load_ed25519_signing_key(f)?)),
-        (_, Some(f), _) => Some(HolderKey::OneTime(crate::holder::seed_of(&load_secret_32(f)?, &m.step_chain()?.instance()))),
-        (.., Some(f)) => Some(HolderKey::of_code(&std::fs::read_to_string(f).map_err(|e| format!("{}: {e}", f.display()))?, &m.vault_address()?, &key)?),
-        _ => None,
-    };
+    let holder = holder_of(&m, &key, signer_key, one_time_key, recovery_code)?;
     if holder.is_some() && recipient == at {
         return Err("name --to: the address of an account of a key is one where nobody signs on L1".into());
     }
@@ -1089,15 +1160,7 @@ fn escape(
     let lamports: u64 = v["lamports"].as_str().and_then(|n| n.parse().ok()).ok_or("the light client says of no lamports there")?;
     has_room(&l1, &recipient, lamports)?;
     // Only an account of a key has a nonce. Where there is none, the lamports wait for the account that the key would have made here.
-    let unmade = if let Some(h) = holder.as_ref().filter(|_| v["nonce"].is_null()) {
-        let of = wind_out::Unmade { vk: h.vk(), floor: None, commitment: PLAIN, number };
-        if of.address() != key {
-            return Err(format!("nobody made an account at {address}, and it is not the address of this key's account number {number}"));
-        }
-        Some(of)
-    } else {
-        None
-    };
+    let unmade = holder.as_ref().filter(|_| v["nonce"].is_null()).map(|h| h.unmade(&address, number)).transpose()?;
     let (mut escape_data, ed25519_consent, onetime_consent_run) = match holder {
         Some(HolderKey::Signer(k)) => {
             let message = escape_message(&m.vault_address()?, &key, &recipient).to_vec();
@@ -1106,14 +1169,7 @@ fn escape(
         }
         Some(HolderKey::OneTime(seed)) => {
             // The last one-time key of the key that the account has signs, or of its first where nobody made it. Its place tells the account's run from the payer's others.
-            let keys = if unmade.is_some() {
-                Keys::new(seed)
-            } else {
-                let raw = hex::decode(v["account_hex"].as_str().ok_or("no account there")?).map_err(|e| e.to_string())?;
-                let a = Account::read(&mut &raw[..]);
-                let a = a.as_ref().and_then(Account::as_vk).ok_or("not an account of a key")?;
-                narrow(&a.vk).and_then(|vk| Keys::held(seed, &vk, a.nonce)).ok_or("the account is not under a key of this secret")?
-            };
+            let keys = keys_now(seed, unmade.is_some(), &v)?;
             let run = l1.record_onetime_escape_consent(key[0] & 0xffff_ffff, &key, &keys, recipient, &[])?;
             (opening("one_time")?, None, Some(run))
         }

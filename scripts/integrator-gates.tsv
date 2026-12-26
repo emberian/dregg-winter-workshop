@@ -1132,3 +1132,4 @@ ssq-prop-ledger	solana-squared-node	lib	-	ledger_properties::	light	-	-
 ssq-prop-fission	panzk-zkvm	lib	-	fission_properties::	light	-	-
 ssq-prop-forks	solana-squared-node	lib	-	samasika_properties::	light	-	-
 ssq-prop-log	solana-squared-node	lib	-	durable_properties::	light	-	-
+ssq-way-out	solana-squared-node	lib	-	l1::way_out::tests::each_owner_has_theirs_out_of_a_frozen_proof_vault	light	-	--nocapture
