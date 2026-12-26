@@ -295,6 +295,7 @@ unsafe fn clmul_arm(a: u64, b: u64) -> u128 {
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 pub(crate) mod wasm_clmul {
     use core::arch::wasm32::*;
+    use crate::gf64::GF2_64;
 
     const NIB_MASK: u64 = 0x0F0F_0F0F_0F0F_0F0F;
     const T8_C0: v128 = u8x16(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1);
@@ -359,6 +360,23 @@ pub(crate) mod wasm_clmul {
     }
 
     impl PreparedGf64Wasm {
+        const ZERO: Self = Self { lut: [u64x2(0, 0); 9] };
+
+        // Keep the planes separate until the entire dot product has been accumulated.
+        // Fixed indices also keep this unrolled in the wallet's opt-level=z build.
+        #[inline(always)]
+        fn accumulate(&self, r: &mut [v128; 9], b: v128) {
+            r[0] = v128_xor(r[0], i8x16_swizzle(self.lut[0], b));
+            r[1] = v128_xor(r[1], i8x16_swizzle(self.lut[1], b));
+            r[2] = v128_xor(r[2], i8x16_swizzle(self.lut[2], b));
+            r[3] = v128_xor(r[3], i8x16_swizzle(self.lut[3], b));
+            r[4] = v128_xor(r[4], i8x16_swizzle(self.lut[4], b));
+            r[5] = v128_xor(r[5], i8x16_swizzle(self.lut[5], b));
+            r[6] = v128_xor(r[6], i8x16_swizzle(self.lut[6], b));
+            r[7] = v128_xor(r[7], i8x16_swizzle(self.lut[7], b));
+            r[8] = v128_xor(r[8], i8x16_swizzle(self.lut[8], b));
+        }
+
         #[inline]
         pub(crate) fn new(a: u64) -> Self {
             // 16-entry nibble multiples in low 64 bits (bytes 0..8); byte 8 depends only on `a >> 61`.
@@ -596,6 +614,79 @@ pub(crate) mod wasm_clmul {
         let hi = u64x2_extract_lane::<1>(lh);
         let mid = super::clmul32_imul((a0 ^ a1) as u64, (b0 ^ b1) as u64) ^ lo ^ hi;
         u64x2(lo ^ (mid << 32), hi ^ (mid >> 32))
+    }
+
+    /// Reduce the unreduced dot products two at a time, including an odd final column or limb.
+    #[inline(always)]
+    fn add_dots(dst: &mut [GF2_64], dot: impl Fn(usize) -> v128) {
+        let mut j = 0;
+        while j + 1 < dst.len() {
+            let pair = reduce_pair_v128(dot(j), dot(j + 1));
+            dst[j].0 ^= u64x2_extract_lane::<0>(pair);
+            dst[j + 1].0 ^= u64x2_extract_lane::<1>(pair);
+            j += 2;
+        }
+        if j < dst.len() {
+            dst[j].0 ^= u64x2_extract_lane::<0>(reduce_pair_v128(dot(j), u64x2_splat(0)));
+        }
+    }
+
+    /// Add a linear combination of rows. The caller supplies either a strided word's nibbles
+    /// or a column-major panel already split into nibbles for reuse across trailing rows.
+    pub(crate) fn mul_add_rows(dst: &mut [GF2_64], scalars: &[GF2_64], nibbles: impl Fn(usize, usize) -> v128) {
+        const BLOCK: usize = 32;
+        let mut prepared = [PreparedGf64Wasm::ZERO; BLOCK];
+        let mut indices = [0; BLOCK];
+        for (block, chunk) in scalars.chunks(BLOCK).enumerate() {
+            let mut used = 0;
+            for (k, &c) in chunk.iter().enumerate() {
+                if c != GF2_64::ZERO {
+                    prepared[used] = PreparedGf64Wasm::new(c.0);
+                    indices[used] = block * BLOCK + k;
+                    used += 1;
+                }
+            }
+            if used == 0 {
+                continue;
+            }
+            let products = (dst.len() * used) as u64;
+            dsig_field::opcount::count(dsig_field::opcount::Op::BaseMul, products);
+            dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, products);
+            add_dots(dst, |j| {
+                let mut acc = [u64x2_splat(0); 9];
+                for t in 0..used {
+                    prepared[t].accumulate(&mut acc, nibbles(indices[t], j));
+                }
+                PreparedGf64Wasm::fold_raw9_to_v128(acc)
+            });
+        }
+    }
+
+    /// Dot each public round functional with the same prepared column weights, one
+    /// base-field limb at a time. Transposed round vectors contain many zero limbs.
+    pub(crate) fn dot_rounds<E: crate::ext::ChallengeField>(
+        rounds: &[Vec<E>],
+        offset: usize,
+        weights: &[PreparedGf64Wasm],
+        dst: &mut [GF2_64],
+    ) {
+        assert_eq!(dst.len(), rounds.len() * E::WORDS);
+        let products = rounds.len() * weights.len() * E::WORDS;
+        dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, products as u64);
+        dst.fill(GF2_64::ZERO);
+        for (row, words) in rounds.iter().zip(dst.chunks_exact_mut(E::WORDS)) {
+            let row = &row[offset..offset + weights.len()];
+            add_dots(words, |limb| {
+                let mut acc = [u64x2_splat(0); 9];
+                for (x, p) in row.iter().zip(weights) {
+                    let w = x.words()[limb].0;
+                    if w != 0 {
+                        p.accumulate(&mut acc, nibbles_v128(w));
+                    }
+                }
+                PreparedGf64Wasm::fold_raw9_to_v128(acc)
+            });
+        }
     }
 }
 
@@ -1807,6 +1898,11 @@ pub fn gf64_mul_add_rows(dst: &mut [crate::gf64::GF2_64], src: &[crate::gf64::GF
         dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, (n * k) as u64);
         // SAFETY: `aes` + `pmull` verified by `simd_level`, the lengths above.
         return unsafe { gf64_mul_add_rows_arm(dst, src, stride, scalars) };
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        wasm_clmul::mul_add_rows(dst, scalars, |k, j| wasm_clmul::nibbles_v128(src[k * stride + j].0));
+        return;
     }
     #[allow(unreachable_code)]
     for (row, &c) in src.chunks(stride).zip(scalars) {

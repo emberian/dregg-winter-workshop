@@ -223,6 +223,7 @@ mesh-market	dreggference-sdk	lib	-	fiat_escrow::tests	light	-	-
 mesh-market	dreggference-sdk	test:pool5_payword102_and_relayer_litesvm	-	litesvm_opcode124_fiat_escrow_released_by_its_committee	light	-	--nocapture
 provercore	dsig-binfield	lib	-	ext::tests::every_backend_kernel_matches_schoolbook pcs::tests::fiber_folds_are_the_stepwise_folds	light	-	-
 provercore	dsig-binfield	lib	-	ext::tests::every_backend_kernel_matches_schoolbook pcs::tests::fiber_folds_are_the_stepwise_folds verify_kat	light	DSIG_CLMUL=portable	-
+provercore	dsig-binfield	example:uniform_kat	-	uniform_openings_match_known_answers	light	DSIG_THREADS=1	--exact
 provercore	dsig-binfield	test:kernel_bench	-	-	light	DSIG_THREADS=1	--ignored --nocapture
 solcons-join	panzk-zkvm	test:solana_fold_join	-	join_closes_a_captured_bank_at_agaves_frozen_bank_hash	light	-	--nocapture
 solcons-fold	panzk-zkvm	test:solana_fold	-	light_fold_of_two_captured_changes	light	-	--nocapture

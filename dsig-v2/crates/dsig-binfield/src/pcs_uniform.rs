@@ -63,6 +63,8 @@
 //! of `320 K + 20 f0 - 5` vectors of that length.
 
 use super::*;
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+use crate::clmul::wasm_clmul;
 
 /// Minimum wholly uniform rows (`J = 16`) required for 128-bit hiding plans ([`UniformPlan::new`],
 /// [`UniformPlan::default_128`]). At `J = 8..10` the first-rank failure probability exceeds
@@ -203,6 +205,8 @@ impl FlatMatrix {
         let mut r = 0usize;
         let mut c0 = 0usize;
         let mut panel_cols = [0usize; BLOCK];
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        let mut panel_nibs = Vec::new();
 
         while c0 < n && r < rows {
             let c_end = (c0 + BLOCK).min(n);
@@ -223,13 +227,9 @@ impl FlatMatrix {
                 if cnt > 0 && c_end < cols {
                     let (prev_pivs, cur_and_rest) = self.data.split_at_mut(r * cols);
                     let cur_row = &mut cur_and_rest[..cols];
-                    for (k, &pc) in panel_cols[..cnt].iter().enumerate() {
-                        let f = cur_row[pc];
-                        if f != GF2_64::ZERO {
-                            let piv = &prev_pivs[(r0 + k) * cols + c_end..(r0 + k + 1) * cols];
-                            crate::clmul::gf64_mul_add_slice(&mut cur_row[c_end..cols], piv, f);
-                        }
-                    }
+                    let mut fs = [GF2_64::ZERO; BLOCK];
+                    fs.iter_mut().zip(&panel_cols[..cnt]).for_each(|(f, &pc)| *f = cur_row[pc]);
+                    crate::clmul::gf64_mul_add_rows(&mut cur_row[c_end..cols], &prev_pivs[r0 * cols + c_end..], cols, &fs[..cnt]);
                 }
 
                 let inv = self.data[r * cols + c].inverse();
@@ -258,10 +258,22 @@ impl FlatMatrix {
                 let (piv_block_all, trailing) = self.data.split_at_mut(r * cols);
                 let piv_block = &piv_block_all[r0 * cols..r * cols];
                 let pcs = &panel_cols[..cnt];
+                #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+                {
+                    // Split each pivot word once. Adjacent entries in a column are consumed
+                    // together for each trailing row, including panels with missing pivots.
+                    panel_nibs.clear();
+                    for j in c_end..cols {
+                        panel_nibs.extend((0..cnt).map(|k| wasm_clmul::nibbles_v128(piv_block[k * cols + j].0)));
+                    }
+                }
                 let update_band = |band: &mut [GF2_64]| {
                     let mut fs = [GF2_64::ZERO; BLOCK];
                     for row in band.chunks_exact_mut(cols) {
                         fs.iter_mut().zip(pcs).for_each(|(f, &pc)| *f = row[pc]);
+                        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+                        wasm_clmul::mul_add_rows(&mut row[c_end..], &fs[..cnt], |k, j| panel_nibs[j * cnt + k]);
+                        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
                         crate::clmul::gf64_mul_add_rows(&mut row[c_end..cols], &piv_block[c_end..], cols, &fs[..cnt]);
                     }
                 };
@@ -1204,31 +1216,22 @@ impl UniformPlan {
                 .collect();
             // Row `v |vw| + i` of the views: vw[i]'s lanes times row v's monomial, the rows in parallel.
             par::for_each_aligned_chunk_mut(&mut unit, unit_stride, 8, |off, part| {
+                let mut scaled = [E::ZERO; 64];
                 for (k, row) in part.chunks_exact_mut(unit_stride).enumerate() {
                     let at = off / unit_stride + k;
                     let (v, i) = (at / vw.len(), at % vw.len());
-                    let scaled = lanes[i].map(|x| x * row_monos[v]);
+                    E::scale_into(row_monos[v], &lanes[i], &mut scaled);
                     pack_lanes_into(&scaled, &mut row[lane_off..lane_off + E::BITS]);
                 }
             });
         }
         // Its rounds: the stage's transpose on the uniform rows, against `vw[i]`, whose
         // coefficients end at its degree.
-        let (weight, _) = first_round(&vec![GF2_64::ZERO; cols << f0], &monos_of(col_bits), &phi, &subs.times_y_scales(1, f0 + col_bits - 1), dual.as_ref());
+        let (weight, _) = first_round_blocks(cols << f0, &monos_of(col_bits), &phi, dual.as_ref(), None);
         let on_rows = stage_rounds_transpose(weight, folds, &subs, j * cols, |i| ((i % cols) << f0) | (rows - j + i / cols));
         let rounds_off = E::BITS * claims.len();
         let vw_len = vw.len();
         let q_len = coins.queries.len();
-        let fill_round = |at: usize, dst_row: &mut [GF2_64]| {
-            let (v, i) = (at / vw_len, at % vw_len);
-            let len = (q_len + i + 1).min(cols);
-            let mut pos = rounds_off;
-            for b in &on_rows {
-                let d = dot_gf64(&b[v * cols..v * cols + len], &vw[i][..len]);
-                dst_row[pos..pos + E::WORDS].copy_from_slice(d.words());
-                pos += E::WORDS;
-            }
-        };
         if let Some(device) = code_device::device_for_products(unit_rows * on_rows.len() * cols * E::WORDS) {
             // The entries `fill_round` makes, at once: `on_rows[b][v]` against every `vw[i]`, whose tails past `len` are zero.
             let products = code_device::certified_product(device.as_ref(), &on_rows, cols, &vw);
@@ -1238,17 +1241,39 @@ impl UniformPlan {
                     dst.copy_from_slice(products[(b * j + v) * vw_len + i].words());
                 }
             }
-        } else if unit_rows * on_rows.len() * cols < (1 << 17) {
-            for (at, row) in unit.chunks_exact_mut(unit_stride).enumerate() {
-                fill_round(at, row);
-            }
         } else {
-            par::for_each_aligned_chunk_mut(&mut unit, unit_stride, 8, |off, part| {
-                let base = off / unit_stride;
-                for (k, row) in part.chunks_exact_mut(unit_stride).enumerate() {
-                    fill_round(base + k, row);
-                }
+            // Each weight is shared across all uniform rows, round vectors and field limbs.
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            let prepared = par::map_range(vw_len, 1, |i| {
+                let len = (q_len + i + 1).min(cols);
+                vw[i][..len].iter().map(|x| wasm_clmul::PreparedGf64Wasm::new(x.0)).collect::<Vec<_>>()
             });
+            let fill_round = |at: usize, dst_row: &mut [GF2_64]| {
+                let (v, i) = (at / vw_len, at % vw_len);
+                let dst = &mut dst_row[rounds_off..];
+                #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+                wasm_clmul::dot_rounds(&on_rows, v * cols, &prepared[i], dst);
+                #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+                {
+                    let len = (q_len + i + 1).min(cols);
+                    for (b, words) in on_rows.iter().zip(dst.chunks_exact_mut(E::WORDS)) {
+                        let d = dot_gf64(&b[v * cols..v * cols + len], &vw[i][..len]);
+                        words.copy_from_slice(d.words());
+                    }
+                }
+            };
+            if unit_rows * on_rows.len() * cols < (1 << 17) {
+                for (at, row) in unit.chunks_exact_mut(unit_stride).enumerate() {
+                    fill_round(at, row);
+                }
+            } else {
+                par::for_each_aligned_chunk_mut(&mut unit, unit_stride, 8, |off, part| {
+                    let base = off / unit_stride;
+                    for (k, row) in part.chunks_exact_mut(unit_stride).enumerate() {
+                        fill_round(base + k, row);
+                    }
+                });
+            }
         }
         Some(Family { weights, generators, vw, members, unit, unit_stride })
     }
@@ -1264,13 +1289,40 @@ impl UniformPlan {
         // The sum-check ties the lanes and rounds to the stage's polynomial by one relation: its
         // claim after the stage is a function of that polynomial, and it is a combination of the
         // lanes and rounds in which the last round's `c0` has coefficient one, so the relation is
-        // five independent words. On tables that leave the polynomial and the word claim alone
-        // the lanes and rounds span `need - 5` words at most, and the family has to span all of that.
+        // E::WORDS independent words. On tables that leave the polynomial and the word claim
+        // alone the lanes and rounds span at most `need - E::WORDS` words, all of which we need.
         let need = E::BITS * claims.len() + 4 * E::WORDS * self.f0();
         let target_rank = need - E::WORDS;
         let total = family.members.len();
         if total < target_rank {
             return false;
+        }
+        // An invertible minor of this size witnesses the required lower bound. The upper
+        // bound above uses that the word claim leaves the uniform rows alone. Check this
+        // here as well, since callers can pass committed indices directly to this method.
+        // A singular minor tells us nothing about the remaining rows: use the full test.
+        let data_rows = self.rows() - self.uniform_rows;
+        if words.is_none_or(|w| w.terms.iter().all(|&(i, _)| (i & (self.rows() - 1)) < data_rows)) {
+            let mut square = FlatMatrix::zeros(target_rank, target_rank);
+            let c0 = need - 4 * E::WORDS;
+            let fill = |off: usize, part: &mut [GF2_64]| {
+                let mut full = vec![GF2_64::ZERO; need];
+                for (k, dst) in part.chunks_exact_mut(target_rank).enumerate() {
+                    family.view_into(off / target_rank + k, &mut full);
+                    dst[..c0].copy_from_slice(&full[..c0]);
+                    dst[c0..].copy_from_slice(&full[c0 + E::WORDS..]);
+                }
+            };
+            if target_rank * target_rank < (1 << 16) {
+                fill(0, &mut square.data);
+            } else {
+                par::for_each_aligned_chunk_mut(&mut square.data, target_rank, 8, fill);
+            }
+            trace.lap(format_args!("general position: {target_rank} x {target_rank} views"));
+            if square.forward_rank(target_rank) == target_rank {
+                trace.lap(format_args!("general position: rank {target_rank} of {target_rank}"));
+                return true;
+            }
         }
         let mut mat = FlatMatrix::zeros(total, need);
         if total * need < (1 << 16) {
@@ -1926,6 +1978,38 @@ mod tests {
         E::from_words(&w)
     }
 
+    fn check_rank_fallback<E: ChallengeField>(
+        plan: &UniformPlan,
+        code_claims: &[(Vec<E>, E)],
+        code_words: &WordClaim<E>,
+        coins: &OpeningCoins<E>,
+    ) {
+        // Decline the minor as a witness even for these good coins. The full matrix must
+        // still decide the opening, at both field widths, using the real CPU elimination.
+        #[derive(Default)]
+        struct RequireFull(std::cell::RefCell<Vec<bool>>);
+        impl BinPcsAccelerator for RequireFull {
+            fn commit(&self, _: &BinPcsParams, _: &[u64]) -> (BinCommitment, Box<dyn AcceleratedBinProverState>) {
+                unreachable!("general_position does not commit")
+            }
+
+            fn forward_rank_gf64(&self, _: &[GF2_64], rows: usize, cols: usize, _: usize) -> Option<usize> {
+                self.0.borrow_mut().push(rows == cols);
+                (rows == cols).then_some(0)
+            }
+        }
+        let probe = std::rc::Rc::new(RequireFull::default());
+        with_binpcs_accelerator(probe.clone(), || {
+            assert!(plan.general_position(code_claims, Some(code_words), coins));
+            assert_eq!(probe.0.take(), [true, false]);
+            // A direct caller that names a uniform row must go straight to the full check.
+            let mut touches_uniform = code_words.clone();
+            touches_uniform.terms[0].0 = plan.rows() - 1;
+            let _ = plan.general_position(code_claims, Some(&touches_uniform), coins);
+            assert_eq!(probe.0.take(), [false]);
+        });
+    }
+
     /// The bound opening of `plan` at `E` with a word claim, its verification, a false word claim
     /// refused, and the shift solver's exact view equality for a second table under the same
     /// claims (the hiding argument's three steps at the opening's coins): the commitment, its
@@ -1997,6 +2081,7 @@ mod tests {
         }
         let code_claims = plan.code_claims(&claims);
         let code_words = plan.code_words(&words);
+        check_rank_fallback(plan, &code_claims, &code_words, &coins);
         let phi = PhiLut::new(&powers_alpha(coins.ring_alpha));
         let monos = vec![(StreamingEq::new_monomial(&code_claims[0].0[6..]), E::ONE)];
         let dual = code_words.dual(coins.eta);
@@ -2116,6 +2201,25 @@ mod tests {
             pivots.push(c);
         }
         pivots
+    }
+
+    #[test]
+    fn partial_pivot_panels_match_scalar_rank() {
+        // The missing pivots change the panel stride. The odd tail crosses two panels.
+        let mut rng = SplitMix64::new(0x5041_4e45_4c);
+        let (m, n) = (79, 73);
+        let mut matrix = FlatMatrix::zeros(m, n);
+        for row in matrix.data.chunks_exact_mut(n) {
+            for (j, x) in row.iter_mut().enumerate() {
+                if !matches!(j, 2 | 31 | 32 | 53) {
+                    *x = GF2_64(rng.next_u64());
+                }
+            }
+        }
+        let mut rows: Vec<_> = matrix.data.chunks_exact(n).map(<[_]>::to_vec).collect();
+        let expected = eliminate_scalar_ref(&mut rows, n).len();
+        assert_eq!(expected, n - 4);
+        assert_eq!(matrix.forward_rank(n), expected);
     }
 
     #[test]
