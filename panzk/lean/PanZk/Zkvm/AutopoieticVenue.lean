@@ -4,6 +4,7 @@ import Dsig.Tactics.KernelDecide
 import Dsig.Tooth
 import PanZk.Zkvm.SolanaSquaredL2
 import PanZk.Zkvm.DarkLadderVenue
+import PanZk.Zkvm.ScoringDealer
 import PanZk.ZkLean.AutonomousBountyLoop
 
 /-!
@@ -496,11 +497,6 @@ theorem ladder_forgets_the_way {a b b' c : Ladder} {x y x₁ y₁ x₂ y₂ x' y
   obtain ⟨_, _, d1, d2⟩ := g₂
   constructor <;> omega
 
-/-- A dealer's fee goes to the shares and not into its cash, and the dealer stays covered without it. `v` and `v'` are the potential of its claims before and after a fill, as
-`ScoringDealer.Potential` has it: the fill pays out no more than the potential grows, and after it no complete set is held, so the potential is not above zero. -/
-theorem dealer_floor_survives_fee_split {cash debit v v' : Int} (floor : 0 ≤ cash + v) (covered : debit ≤ v' - v) (normalized : v' ≤ 0) :
-    0 ≤ cash - debit + v' ∧ debit ≤ cash := by omega
-
 /-! ## What is missing, and what it is worth -/
 
 /-- Nothing up to `grace`, then `perSlot` for each slot, and `cap` at most. -/
@@ -937,6 +933,87 @@ theorem parts_sum (T : Terms P E) (fee : Nat) : lpPart T fee + compilePart T fee
   have := parts_le T fee
   unfold lpPart; omega
 
+/-- The first reserve is cash, separate from all three fee pots. The remaining
+reserves hold the dealer's inventory in leg order. -/
+def dealerReserves (a : ScoringDealer.DealerState) : List Nat :=
+  a.cash.toNat :: a.inventory
+
+private theorem net_column_other (a : Asset) :
+    ∀ (as : List Asset) (xs : List Nat), a ∉ as → net (column as xs) a = 0
+  | [], _, _ => rfl
+  | _ :: _, [], _ => rfl
+  | b :: as, x :: xs, hn => by
+    simp only [List.mem_cons, not_or] at hn
+    have h := net_column_other a as xs hn.2
+    simp only [column, List.zipWith_cons_cons, net] at h ⊢
+    rw [h, ite_eq_right (Ne.symm hn.1)]; rfl
+
+private theorem dealer_quote (q : Asset) (legs : List Asset) (apart : q ∉ legs)
+    (a : ScoringDealer.DealerState) (pos : 0 ≤ a.cash) :
+    net (column (q :: legs) (dealerReserves a)) q = a.cash := by
+  change (if q = q then (a.cash.toNat : Int) else 0) + net (column legs a.inventory) q = _
+  rw [if_pos rfl, net_column_other _ _ _ apart]
+  omega
+
+/-- Execute the venue trade for an admitted scoring fill. Use the gross debit
+to set the cash reserve. The fee belongs to the LP, compiler and keeper pots,
+with the rebate paid out of the latter. The price test protects the dealer
+even after removing the entire fee from its effective fill. -/
+theorem dealer_floor_survives_fee_split [DecidableEq Key] {T : Terms P E} {s : Venue}
+    {slot : Nat} (time : s.lastSlot ≤ slot) (depth : 0 < s.vault.depth)
+    (price : ScoringDealer.Potential) (κ κ' den : Nat) (a : ScoringDealer.DealerState)
+    (f : ScoringDealer.FillWithFee) (stock : s.vault.reserves = dealerReserves a)
+    (cash : 0 ≤ a.cash) (floor : 0 ≤ a.potential price)
+    (admitFill : f.admissible price κ κ' den a)
+    (swap : T.swap s.vault.reserves (dealerReserves (f.fill.next a)) f.fee = true) :
+    let b := f.fill.next a
+    let back := s.rebate T slot f.fee
+    0 ≤ b.potential price ∧ f.fill.debit ≤ a.cash ∧
+    ∃ t d, s.step T slot (.trade (dealerReserves b) f.fee) = some (t, d) ∧
+      t.vault.reserves = dealerReserves b ∧
+      (t.vault.reserves.headD 0 : Int) = (s.vault.reserves.headD 0 : Int) - f.fill.debit ∧
+      t.vault.feePot = s.vault.feePot + lpPart T f.fee ∧
+      t.vault.cumFee = s.vault.cumFee + perShare (lpPart T f.fee) s.vault.depth ∧
+      t.compilePot = s.compilePot + compilePart T f.fee ∧
+      t.keeperPot + back = s.keeperPot + keeperPart T f.fee ∧
+      t.vault.feePot + t.compilePot + t.keeperPot + back =
+        s.vault.feePot + s.compilePot + s.keeperPot + f.fee ∧
+      d = column T.assets t.vault.reserves ++ neg (column T.assets s.vault.reserves) ++
+        [(T.quote, (f.fee : Int) - back)] ∧
+      ∀ legs, T.assets = T.quote :: legs → T.quote ∉ legs →
+        net d T.quote = -f.fill.debit + f.fee - back := by
+  intro b back
+  have debit := ScoringDealer.solvent price a f.fill admitFill.2 floor
+  have size : (dealerReserves b).length = s.vault.reserves.length := by
+    rw [stock]
+    simp [b, dealerReserves, ScoringDealer.Fill.next, ScoringDealer.Fill.nextInventory,
+      admitFill.2.1, admitFill.2.2.1]
+  have enough : back ≤ s.keeperPot + keeperPart T f.fee :=
+    Nat.le_trans (Nat.min_le_left _ _) (Nat.min_le_right _ _)
+  have keep : s.keeperPot + keeperPart T f.fee - back + back =
+      s.keeperPot + keeperPart T f.fee := Nat.sub_add_cancel enough
+  have sum := parts_sum T f.fee
+  refine ⟨Int.le_trans floor (ScoringDealer.potential_step _ _ _ admitFill.2), debit, ?_⟩
+  unfold Venue.step
+  rw [if_pos time, Venue.act, if_pos (show 0 < (s.touch T slot).vault.depth ∧
+    (dealerReserves b).length = (s.touch T slot).vault.reserves.length ∧
+    T.swap (s.touch T slot).vault.reserves (dealerReserves b) f.fee = true from ⟨depth, size, swap⟩)]
+  refine ⟨_, _, rfl, rfl, ?_, rfl, rfl, rfl, keep, ?_, rfl, ?_⟩
+  · change ((dealerReserves b).headD 0 : Int) = _
+    rw [stock]
+    change ((a.cash - f.fill.debit).toNat : Int) = (a.cash.toNat : Int) - f.fill.debit
+    omega
+  · change s.vault.feePot + lpPart T f.fee + (s.compilePot + compilePart T f.fee) +
+      (s.keeperPot + keeperPart T f.fee - back) + back = _
+    omega
+  · intro legs assets apart
+    change net (column T.assets (dealerReserves b) ++ neg (column T.assets s.vault.reserves) ++
+      [(T.quote, (f.fee : Int) - back)]) T.quote = _
+    have pos : 0 ≤ b.cash := Int.sub_nonneg.mpr debit
+    rw [stock, assets, net_append, net_append, net_neg, dealer_quote _ _ apart b pos, dealer_quote _ _ apart a cash]
+    simp only [net, ite_true, b, ScoringDealer.Fill.next]
+    omega
+
 /-- **Trading with oneself earns nothing**, for one who has all the shares too: what comes back to the shares and as the rebate is at most the fee. -/
 theorem own_trade_never_profits (T : Terms P E) (s : Venue) (slot fee : Nat) : s.rebate T slot fee + lpPart T fee ≤ fee := by
   have := parts_sum T fee
@@ -1114,25 +1191,27 @@ def Move.leavesShares : Move P E → Bool
   | .lock .. | .burn .. => false
   | _ => true
 
-/-- **A batch says nothing about a holder.** A move that is not a holder's own leaves the cohorts as they are and moves none of the shares' assets, so there is no
-note of shares that it spends or makes. What a note has after it follows from its amount, its epoch and the public state. -/
-theorem shielded_lp_tap_out_only_privacy [DecidableEq Key] {T : Terms P E} {s t : Venue} {slot : Nat} {m : Move P E} {d : Balances} (h : s.step T slot m = some (t, d))
+/-- Inspect each port entry separately, before opposite transfers could cancel. -/
+theorem no_share_entries [DecidableEq Key] {T : Terms P E} {s t : Venue} {slot : Nat} {m : Move P E} {d : Balances} (h : s.step T slot m = some (t, d))
     (other : m.leavesShares = true) {e : Nat} (mine : T.share e ≠ T.quote ∧ T.share e ≠ T.reward ∧ T.share e ∉ T.assets) :
-    t.vault.cohorts = s.vault.cohorts ∧ t.vault.depth = s.vault.depth ∧ net d (T.share e) = 0 := by
+    t.vault.cohorts = s.vault.cohorts ∧ t.vault.depth = s.vault.depth ∧
+    (d.filter fun x => x.1 == T.share e) = [] ∧ net d (T.share e) = 0 := by
   obtain ⟨nq, nr, na⟩ := mine
-  have col : ∀ (as : List Asset) (xs : List Nat), T.share e ∉ as → net (column as xs) (T.share e) = 0 := by
+  have skip : ∀ (as : List Asset) (xs : List Nat), T.share e ∉ as →
+      ((column as xs).filter fun x => x.1 == T.share e) = [] ∧
+      ((neg (column as xs)).filter fun x => x.1 == T.share e) = [] := by
     intro as
     induction as with
-    | nil => intro xs _; rfl
+    | nil => exact fun _ _ => ⟨rfl, rfl⟩
     | cons b as ih =>
       intro xs hn
       cases xs with
-      | nil => rfl
+      | nil => exact ⟨rfl, rfl⟩
       | cons x xs =>
         simp only [List.mem_cons, not_or] at hn
-        have := ih xs hn.2
-        simp only [column, List.zipWith_cons_cons, net] at this ⊢
-        rw [this, ite_eq_right (Ne.symm hn.1)]; rfl
+        obtain ⟨a, c⟩ := ih xs hn.2
+        simp [neg, column, Ne.symm hn.1] at a c ⊢
+        exact ⟨a, c⟩
   unfold Venue.step at h
   split at h
   · cases m with
@@ -1141,13 +1220,13 @@ theorem shielded_lp_tap_out_only_privacy [DecidableEq Key] {T : Terms P E} {s t 
     | fund n =>
       simp only [Venue.act, Option.some.injEq, Prod.mk.injEq] at h
       obtain ⟨rfl, rfl⟩ := h
-      exact ⟨rfl, rfl, by simp only [net, ite_eq_right (Ne.symm nr)]; rfl⟩
+      exact ⟨rfl, rfl, by simp [Ne.symm nr], by simp only [net, ite_eq_right (Ne.symm nr)]; rfl⟩
     | trade next fee =>
       simp only [Venue.act] at h
       split at h
       · simp only [Option.some.injEq, Prod.mk.injEq] at h
         obtain ⟨rfl, rfl⟩ := h
-        exact ⟨rfl, rfl, by simp only [net_append, net_neg, net, col _ _ na, ite_eq_right (Ne.symm nq)]; rfl⟩
+        exact ⟨rfl, rfl, by simp [List.filter_append, (skip _ _ na).1, (skip _ _ na).2, Ne.symm nq], by simp only [net_append, net_neg, net, net_column_other _ _ _ na, ite_eq_right (Ne.symm nq)]; rfl⟩
       · cases h
     | relay i block ev =>
       simp only [Venue.act] at h
@@ -1155,7 +1234,7 @@ theorem shielded_lp_tap_out_only_privacy [DecidableEq Key] {T : Terms P E} {s t 
       · split at h
         · simp only [Option.some.injEq, Prod.mk.injEq] at h
           obtain ⟨rfl, rfl⟩ := h
-          exact ⟨rfl, rfl, by simp only [net, ite_eq_right (Ne.symm nr)]; rfl⟩
+          exact ⟨rfl, rfl, by simp [Ne.symm nr], by simp only [net, ite_eq_right (Ne.symm nr)]; rfl⟩
         · cases h
       · cases h
     | compile x =>
@@ -1163,13 +1242,78 @@ theorem shielded_lp_tap_out_only_privacy [DecidableEq Key] {T : Terms P E} {s t 
       split at h
       · simp only [Option.some.injEq, Prod.mk.injEq] at h
         obtain ⟨rfl, rfl⟩ := h
-        exact ⟨rfl, rfl, by simp only [net, ite_eq_right (Ne.symm nq)]; rfl⟩
+        exact ⟨rfl, rfl, by simp [Ne.symm nq], by simp only [net, ite_eq_right (Ne.symm nq)]; rfl⟩
       · cases h
     | tick =>
       simp only [Venue.act, Option.some.injEq, Prod.mk.injEq] at h
       obtain ⟨rfl, rfl⟩ := h
-      exact ⟨rfl, rfl, rfl⟩
+      exact ⟨rfl, rfl, rfl, rfl⟩
   · cases h
+
+/-- A venue observer receives every public post-state and port vector. At the
+share port it can even link each individual entry to the holder and note ID
+supplied for that move. Two cancelling entries are still two disclosures. -/
+def shareEvents (a : Asset) (d : Balances) (note : Key × Digest) : List ((Key × Digest) × Int) :=
+  (d.filter fun x => x.1 == a).map fun x => (note, x.2)
+
+abbrev VenueView := Venue × Balances × List ((Key × Digest) × Int)
+
+/-- The observer follows the actual transitions and sees a failure as well.
+A private history selects a holder and note ID at each successive step. -/
+def observeShares [DecidableEq Key] (T : Terms P E) (e : Nat) :
+    Venue → List (Nat × Move P E) → (Nat → Key × Digest) → Option (List VenueView)
+  | _, [], _ => some []
+  | s, (slot, m) :: rest, notes => do
+    let (t, d) ← s.step T slot m
+    let later ← observeShares T e t rest (fun i => notes (i + 1))
+    return (t, d, shareEvents (T.share e) d (notes 0)) :: later
+
+/-- **Two holder histories have identical venue observations up to a tap-in
+or tap-out.** This covers the full ordered trace of successful moves as well
+as rejection. It concerns the venue observer, not the external note system. -/
+theorem shielded_lp_tap_out_only_privacy [DecidableEq Key] {T : Terms P E} {e : Nat}
+    (mine : T.share e ≠ T.quote ∧ T.share e ≠ T.reward ∧ T.share e ∉ T.assets)
+    (s : Venue) (ms : List (Nat × Move P E))
+    (other : ∀ x ∈ ms, x.2.leavesShares = true) (left right : Nat → Key × Digest) :
+    observeShares T e s ms left = observeShares T e s ms right ∧
+      ∀ trace, observeShares T e s ms left = some trace →
+        ∀ v ∈ trace, v.1.vault.cohorts = s.vault.cohorts ∧ v.1.vault.depth = s.vault.depth ∧
+          v.2.2 = [] ∧ net v.2.1 (T.share e) = 0 := by
+  induction ms generalizing s left right with
+  | nil => simp [observeShares]
+  | cons x rest ih =>
+    obtain ⟨slot, m⟩ := x
+    cases h : s.step T slot m with
+    | none => simp [observeShares, h]
+    | some r =>
+      obtain ⟨t, d⟩ := r
+      obtain ⟨coh, dep, absent, zero⟩ := no_share_entries h (other _ List.mem_cons_self) mine
+      obtain ⟨eq, clean⟩ := ih t (fun x hx => other x (List.mem_cons_of_mem _ hx))
+        (fun i => left (i + 1)) (fun i => right (i + 1))
+      have empty : ∀ note, shareEvents (T.share e) d note = [] := by
+        intro note
+        simp [shareEvents, absent]
+      constructor
+      · simp [observeShares, h, eq, empty]
+      · intro trace ok
+        cases tail : observeShares T e t rest (fun i => left (i + 1)) with
+        | none => simp [observeShares, h, tail] at ok
+        | some vs =>
+          simp [observeShares, h, tail, empty] at ok
+          subst trace
+          intro v hv
+          rcases List.mem_cons.1 hv with rfl | mem
+          · exact ⟨coh, dep, rfl, zero⟩
+          · obtain ⟨c, d', rest'⟩ := clean vs tail _ mem
+            exact ⟨c.trans coh, d'.trans dep, rest'⟩
+
+/-- Zero net issuance alone does reveal two note events when the entries
+cancel. The observer distinguishes their two possible holders. -/
+#tooth tooth_cancelling_shares_reveal_holder :
+    let a := 1#64
+    let d : Balances := [(a, 2), (a, -2)]
+    net d a = 0 ∧ shareEvents a d (0#400, 2#400) ≠ shareEvents a d (1#400, 2#400) := by
+  decide
 
 /-- The reward of a lighter circuit before the pot bounds it. -/
 def compileQuote (T : Terms P E) (saved : Nat) : Nat := T.asks.reward * saved
@@ -1237,6 +1381,23 @@ def play (T : Terms ReplayProof Bool) (s : Venue) (ms : List (Nat × Move Replay
 
 def demoStart : Venue := { vault := { reserves := [0, 0] }, brain := twoProducts, heads := [⟨0, 0⟩] }
 
+/-- The trade routes exactly forty of a hundred fee units to LPs. At slot
+zero the keeper receives no rebate. A lock in the same venue, in contrast,
+really does reveal a share movement to the observer. -/
+#tooth tooth_split_and_lock :
+    let s := { demoStart with vault := { reserves := [30, 0], cohorts := [⟨0, 0, 0, 10⟩] } }
+    let balance := (s.step demo 0 (.trade [30, 0] 100)).map fun (t, d) =>
+      (t.vault.feePot, t.compilePot, t.keeperPot, net d demo.quote)
+    let locks := (demoStart.step demo 0 (.lock 10 [10, 0])).map fun (_, d) =>
+      shareEvents (demo.share 0) d (11#400, 12#400)
+    balance = some (40, 50, 10, 100) ∧ balance ≠ some (39, 51, 10, 100) ∧
+      locks = some [((11#400, 12#400), -10)] := by
+  intro s balance locks
+  refine ⟨rfl, ?_, rfl⟩
+  have ok : balance = some (40, 50, 10, 100) := rfl
+  rw [ok]
+  decide
+
 /-- Someone endows it; 20 shares are locked at slot 1 and 10 more at slot 3; a trade at a fee of 100; news; a lighter circuit; and all shares are redeemed in the next epoch. -/
 def demoMoves : List (Nat × Move ReplayProof Bool) :=
   [(0, .fund 1000), (1, .lock 20 [20, 0]), (3, .lock 10 []), (3, .trade [25, 15] 100), (6, .relay 0 6 true),
@@ -1258,10 +1419,10 @@ def demoMoves : List (Nat × Move ReplayProof Bool) :=
   Funded.earnFee Funded.earnInc total_issue total_retire feeStart_is incStart_is owed_issue owed_retire Funded.joinWith pot_after Funded.exit earned_in_pot
   atLeast_map zipWith_map_self join_scale exit_scale join_depth exit_depth shielded_lp_no_dilution_on_join_or_exit round_trip_never_profits
   tooth_unindexed_join_steals_prior_fees rescale_holds ladder_survives_join ladder_survives_exit pool_is_vaults Ladder.swap.holds
-  ladder_forgets_the_way dealer_floor_survives_fee_split Curve.mono Curve.strict Curve.healthy DepthCurve.mono DepthCurve.strict DepthCurve.healthy
+  ladder_forgets_the_way net_column_other dealer_quote dealer_floor_survives_fee_split tooth_split_and_lock Curve.mono Curve.strict Curve.healthy DepthCurve.mono DepthCurve.strict DepthCurve.healthy
   relay_in_parts relay_whole relay_step_tip relay_after_tip relay_no_drip lpKind_inj lpSubAsset_msg_inj lpSubAsset_ne_native Good.genesis net_column_add net_column_split net_issue net_retire
   Kept.refl Kept.trans stream_le touch_kept parts_le parts_sum own_trade_never_profits act_kept step_kept Run.kept
   autopoietic_endowment_conservation_and_reserve_floor shielded_lp_vault_always_solvent net_issuedOf lp_holders_have_the_shares
-  shielded_lp_tap_out_only_privacy autopoietic_deficit_monotone_incentive zero_waste_at_healthy_steady_state
+  no_share_entries shielded_lp_tap_out_only_privacy tooth_cancelling_shares_reveal_holder autopoietic_deficit_monotone_incentive zero_waste_at_healthy_steady_state
 
 end PanZk.Zkvm.AutopoieticVenue
