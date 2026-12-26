@@ -12,8 +12,9 @@ the disk whole, and of that one any blocks may be missing, in the middle too: th
 `scan` is that file's `scan`. `reads_after_a_power_cut`: whatever was left of the last append (`Left`), the log reads, and it has every record before it.
 
 What it takes of the disk is that it writes in blocks no shorter than a header, 24 bytes, each of which arrives or does not (`Left.of_blocks`; a sector has 512). With single bytes missing it is false:
-`tooth_single_bytes`. The other thing that it takes is `Unforged`: that no damaged frame passes for a whole one, at its beginning or, with a later number, inside. That is what the checksum is for. It has no key, so a stranger
-whose bytes are in a frame can make the second half false; the reader may then call the log damaged. Wherever a whole later frame begins,
+`tooth_single_bytes`. The other thing that it takes is `Unforged`: that no damaged frame passes for a whole one, at its beginning or, with a later number, inside. That is what the checksum is for. It is under a key
+that the file begins with and that no record has (`durable.rs`, `HEAD`; here the key is in `C`), so a stranger whose bytes are in a frame makes neither half false but by guessing 64 bits.
+A log from before the key had none: there a stranger could make the second half false, and the reader then calls the log damaged. Wherever a whole later frame begins,
 also behind a damaged length that reaches or passes the end of the file, the reader does not end the log before it (`a_later_frame_is_not_cut_off`).
 What a payload says is not modelled: here every payload is a record.
 -/

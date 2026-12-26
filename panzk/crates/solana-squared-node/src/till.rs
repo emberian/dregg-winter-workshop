@@ -393,6 +393,7 @@ mod tests {
     use super::*;
     use crate::l1::L1Adapter as _;
     use crate::core::Task;
+    use crate::durable::HEAD;
     use crate::l1::tests::{net, opened};
     use crate::prover_market;
 
@@ -453,13 +454,13 @@ mod tests {
         let (first, late) = ([0xA7; 32], [0xB7; 32]);
         for n in 0..PROOFS {
             t.hears(Event::Proved { by: Some(first), task: Task::Alone(n) }, 3).unwrap();
-            assert_eq!(t.journal.lock().unwrap().log.written(), 67 * (n + 1), "each is 67 bytes: a frame's 24, and 43 of the proof");
+            assert_eq!(t.journal.lock().unwrap().log.written(), HEAD as u64 + 67 * (n + 1), "each is 67 bytes: a frame's 24, and 43 of the proof; and the file's key once");
         }
         for n in 0..PROOFS {
             t.hears(Event::Proved { by: Some(late), task: Task::Alone(n) }, 3).unwrap();
         }
         let written = t.journal.lock().unwrap().log.written();
-        assert_eq!((written, std::fs::metadata(log_of(dir.path())).unwrap().len()), (67 * PROOFS, 67 * PROOFS));
+        assert_eq!((written, std::fs::metadata(log_of(dir.path())).unwrap().len()), (HEAD as u64 + 67 * PROOFS, HEAD as u64 + 67 * PROOFS));
         // What the snapshots of that many insertions came to: 9 bytes and 59 for each proof that waits, at every one.
         let snapshots: u64 = (1..=PROOFS).map(|m| 9 + 59 * m).sum();
         assert!(written < 120_000 && snapshots > 30_000_000 && snapshots / written > 450, "{written} and not {snapshots}");
@@ -490,7 +491,7 @@ mod tests {
         t.hears(proved(ben, 0), 1).unwrap();
         drop(t);
         let full = std::fs::read(log_of(dir.path())).unwrap();
-        assert_eq!(full.len(), 2 * whole, "the second proof of batch 0 is not written");
+        assert_eq!(full.len(), 2 * whole - HEAD, "the second proof of batch 0 is not written");
         for cut in whole..full.len() {
             for zeros in [false, true] {
                 let mut left = full[..cut].to_vec();
@@ -509,7 +510,7 @@ mod tests {
         drop(t);
         // A frame that arrived whole and is not what was written, with others after it.
         let full = std::fs::read(log_of(dir.path())).unwrap();
-        for at in [0, 5, 9, 17, 30, whole - 1, whole + 3] {
+        for at in [0, 5, 9, 17, 30, HEAD, HEAD + 5, HEAD + 9, HEAD + 17, HEAD + 30, whole - 1, whole + 3] {
             let mut damaged = full.clone();
             damaged[at] ^= 1;
             std::fs::write(log_of(dir.path()), &damaged).unwrap();
@@ -535,7 +536,7 @@ mod tests {
             assert!(writer.record(event(1), Some(who)).is_err());
             assert!(writer.record(Event::Settled { next: 2 }, None).is_err());
             drop((writer, t));
-            std::fs::OpenOptions::new().write(true).open(log_of(dir.path())).unwrap().set_len(67 + left).unwrap();
+            std::fs::OpenOptions::new().write(true).open(log_of(dir.path())).unwrap().set_len(HEAD as u64 + 67 + left).unwrap();
             let t = Till::open(dir.path()).unwrap();
             assert_eq!(made(&t).len(), 1 + usize::from(left == 67));
             let (writer, _wake) = t.recorder(1);
