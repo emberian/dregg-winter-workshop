@@ -23,6 +23,7 @@ use alloc::vec::Vec;
 pub const CLOSE: u8 = 2;
 pub const ACCOUNT: u8 = 13;
 pub const STEP: u8 = 14;
+pub const BELOW: u8 = 15;
 /// A run that reads the signature of a one-time key ([`crate::ledger_run`]'s items), its items, and its end.
 pub const CONSENT: u8 = 63;
 pub const CONSENT_ITEMS: u8 = 43;
@@ -33,6 +34,11 @@ pub const GUEST: u8 = 7;
 
 /// An account's run or receipt is at `[ACCOUNT_SEED, payer, salt]`, and a signature's run at `[ledger_run::RUN_SEED, vault, payer, salt]`.
 pub const ACCOUNT_SEED: &[u8; 8] = b"SSQESACT";
+/// The record of a share that left a holding account, at `[SHARE_SEED, vault, root, id]`, and the count of all that did, at `[COUNT_SEED, vault, root, the holding ledger's name]`.
+pub const SHARE_SEED: &[u8; 8] = b"SSQETAKN";
+pub const COUNT_SEED: &[u8; 8] = b"SSQECNT0";
+/// Ledgers inside one another that an account may lie in.
+pub const MOST_BELOW: usize = 3;
 /// Bytes of what a vault pins, as the program is shown them.
 pub const PINS: usize = 136;
 
@@ -73,6 +79,40 @@ impl Account<'_> {
             made_of.as_ref().map_or(&[][..], |b| &b[..]), shows,
         ]
         .concat()
+    }
+}
+
+/// The id of the account at `key` of the ledger named `name` ([`crate::crossing::name_along`]), which is below the vault's.
+pub fn below_id(h: &impl Keccak256Oracle, name: &[u8; 32], key: &Dg) -> Digest {
+    h.keccak256_slices(&[b"SSQEBELO", name, bytes(key)])
+}
+
+/// A ledger on the way down: what opens its record in the one above, what its key is of ([`crate::claim_run::child::vk`]), and how many entries it had taken in.
+#[derive(Clone, Copy, Debug)]
+pub struct Down<'a> {
+    pub opening: &'a [u8],
+    pub program: Dg,
+    pub tree: Dg,
+    pub inbox: u64,
+}
+
+#[cfg(feature = "std")]
+impl Account<'_> {
+    /// What [`BELOW`] reads for an account that `way` leads to: `self.opening` and `self.unmade` are of the ledger it is in, and what its holder signs names that one.
+    pub fn below(&self, way: &[Down<'_>], shows: &[u8]) -> Vec<u8> {
+        let made_of = self.unmade.map(Unmade::bytes);
+        let mut all: Vec<u8> = way.iter().flat_map(|d| [d.opening, bytes(&d.program), bytes(&d.tree), &d.inbox.to_le_bytes()].concat()).collect();
+        all.extend([&[made_of.is_some() as u8][..], self.opening, made_of.as_ref().map_or(&[][..], |b| &b[..]), shows].concat());
+        all
+    }
+
+    /// The data of [`BELOW`], `deep` ledgers down: with `all` in it, or where that begins in the fourth account and how long it is.
+    pub fn below_data(&self, salt: u64, deep: u8, all: Result<&[u8], (u32, u32)>) -> Vec<u8> {
+        let there = match all {
+            Ok(b) => [&[0][..], b].concat(),
+            Err((at, n)) => [&[1][..], &at.to_le_bytes(), &n.to_le_bytes()].concat(),
+        };
+        [&[BELOW][..], &salt.to_le_bytes(), &[self.by], self.vault, self.root, &self.inbox.to_le_bytes(), self.pins, self.to, &[deep], &there].concat()
     }
 }
 

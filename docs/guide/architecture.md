@@ -108,7 +108,10 @@ Solana opens an address with the rent of an account or more. To take out less th
 | A treasury, or an account under a `WalletBook` key | steps, each an update that the owner signs or a last proof under the account's own key. The holder says which step is the last, and one receipt pays for all of them. What the last step leaves in the account stays in the vault, for the account leaves once. In the program; no command yet |
 | A program's account that came down | the same command without a key: it lands at its old address, by `crossing.so` |
 | A private note, or the lamports that a cleared order is owed | a proof by the spend key, in the program; no command yet |
-| A program's account that was made in the ledger, a token account's lamports, a pool, a market, a child ledger, an agent | no way out of a frozen vault: take it back into an account of a key while batches settle |
+| An account in a ledger inside the network, up to three ledgers deep | the same signatures, for the ledger that it is in; in the program, no command yet. `escape_item.so` counts what it writes receipts for out of each ledger, so a ledger whose accounts claim more than is held for it pays that much and no more, first come first served |
+| A claim in a market, a share or a right of a venue, an order in a book, a range in a concentrated pool, a deposit in a basket market, an escrow, a channel, a payment that an agent owes | no way out of a frozen vault yet: take it back into an account of a key while batches settle |
+| What is in an account that a program made in the ledger | none is possible in general: only the program's code says who has what in it, and no program runs in a frozen vault |
+| The reserves of a public constant-product pool | none is possible: no record says whose they are |
 
 What all of them can take together is at most what the vault holds beside its queue and its exits (`FrozenVaultItems.frozen_vault_covers_every_item`), and whoever was not paid yet can be (`whoever_was_not_paid_can_be`).
 

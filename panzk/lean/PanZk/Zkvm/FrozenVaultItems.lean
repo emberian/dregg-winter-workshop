@@ -13,6 +13,8 @@ An account of the settled ledger is **one item, or a pot of items**, and its rec
 * the lamports at an address without data leave whole when the address signs (`Shows.itself`), or, where the address is of an account that nobody made, as that account would (`Shows.unmade`); under one id, for it is one account;
 * an account of a key leaves whole by its holder's signature (`Shows.whole`), or by a chain of updates of its circuit or of proofs under its key, of which the holder says which is the last (`Updates`, `Legs`);
 * the account of a program that came down goes to its own address (`Pays.guest`);
+* an account that holds for others under a key that nobody opens as its own, as that of a ledger inside this one, pays shares: an account of the ledger below leaves by what its own kind asks there (`Pays.share`). The vault does not compare
+  the shares of one account with its lamports; the program that writes the receipts counts them (`EscapeItem.counted`), and `Left.cons`'s `room` is that count: the receipts written are at least those paid;
 * an account of private notes is a pot: a note and the money of a cleared order leave each under its own id (`Pays.pot`), and the account itself never does (`a_pot_is_no_item`).
 
 **What the vault holds covers all of them together** (`frozen_vault_covers_every_item`): after any payments, what every account still has and every entry that no batch took are at most the reserve, from which the lamports of settled
@@ -21,6 +23,9 @@ exits were set aside. **Whoever has not been paid can be** (`whoever_was_not_pai
 
 **A part, and the rest.** An id is used once, so what the last step leaves in an account stays in the vault. It is the holder that says so: `a_step_is_not_the_last` has that the word signed for a step on the way is not that of a last one, so
 nobody can end the account of another with less than its holder asked for. Each step is an update that the treasury's circuit admits, or a leg that the account's floor allows (`every_leg_keeps_the_floor`).
+
+**Not everybody is paid.** There is no receipt out of a market, a venue, a dealer, a cover, an order book, a pool, an agent, a contract, a token account or a program's account that was made in the ledger. Their lamports are among what every
+account "still has" in the theorem, and stay in the vault. A share needs `room`: whoever is in a ledger whose accounts have more than is held for it may come too late.
 
 What an accepted run of the program says is taken here as `Pays`; that the emitted program asks for all of it is read off its text and not proved.
 -/
@@ -98,13 +103,18 @@ inductive Item where
   | pot (k : Dg) (i : Within)
   | account (k : Dg)
   | guest (x : Dg)
+  | share (name k : Dg)
+
+def Item.shared : Item → Prop
+  | .share _ _ => True
+  | _ => False
 
 /-- The item that an account is, by its record. -/
 def itemOf : List Dg → Item
   | [k, x, m, _, _, _] => if m.a = 1#64 ∧ x ≠ emptyData then .guest x else .account k
   | _ => .account Dg.zero
 
-variable {signed : Dg → Prop} {onTime : Word → Prop}
+variable {signed : Dg → Prop} {onTime : Word → Prop} {holds : Dg → Prop}
 
 /-- Whatever is shown of an account is of the item that its record says it is. -/
 theorem Shows.item {R : List Dg} {to : Dg} {n : Nat} (h : Shows H Q N vault signed onTime R to n) : ∃ k x m a b c, R = [k, x, m, a, b, c] ∧ itemOf R = .account k := by
@@ -116,6 +126,29 @@ theorem Shows.item {R : List Dg} {to : Dg} {n : Nat} (h : Shows H Q N vault sign
   | treasury _ _ _ _ _ _ _ _ _ _ tag => exact ⟨_, _, _, _, _, _, rfl, ite_eq_right (keyed tag)⟩
   | proved _ _ _ _ _ _ _ _ tag => exact ⟨_, _, _, _, _, _, rfl, ite_eq_right (keyed tag)⟩
   | unmade => exact ⟨_, _, _, _, _, _, rfl, ite_eq_right fun h => h.2 rfl⟩
+
+/-- Nobody opens the key `x` as one that an account leaves by: it is none that L1 makes, no tree of one-time keys, and no proof is under it. For the key of a ledger inside another this is `ledgerKey_is_not_one` and its label. -/
+def Unread (H : Comp) (Q : Asked) (N : Native M) (x : Dg) : Prop :=
+  (∀ q, N.made q = true → x ≠ N.vk q) ∧ (∀ i m ps path, ¬ SigOk H Q x i m ps path) ∧ ∀ m, N.proves x m = false
+
+theorem Unread.shows {x : Dg} (u : Unread H Q N x) {k m fl cm pt to : Dg} {n : Nat} (keyed : Keyed m) : ¬ Shows H Q N vault signed onTime [k, x, m, fl, cm, pt] to n := by
+  obtain ⟨none_, tree, unproved⟩ := u
+  intro t
+  cases t with
+  | itself => exact not_keyed _ keyed
+  | whole _ _ _ _ _ _ _ p _ _ once takes =>
+    cases takes with
+    | oneTime _ _ _ _ _ _ _ _ ps path _ sig => obtain ⟨_, _, sig⟩ := sig; exact tree _ _ _ _ sig
+    | signer _ _ _ _ _ _ _ pk _ made => exact none_ _ made rfl
+    | owner _ _ _ _ _ _ _ prog c o _ _ _ made => exact none_ _ made rfl
+    | runs _ _ _ _ _ _ prog c o _ _ _ made => exact none_ _ made rfl
+    | treasury => exact once
+    | unmade => exact not_keyed _ keyed
+  | treasury _ _ _ _ _ _ _ _ _ _ _ made => exact none_ _ made rfl
+  | proved _ _ _ _ _ _ _ _ _ legs => cases legs with
+    | last _ _ _ _ _ _ _ _ shown => rw [unproved] at shown; cases shown
+    | more _ _ _ _ _ _ _ _ _ shown => rw [unproved] at shown; cases shown
+  | unmade => exact not_keyed _ keyed
 
 /-- An account that holds notes, and what is in it: the settled notes and the cleared orders that wait. Nobody has all of it: this is what stands behind the state. -/
 structure Pot where
@@ -131,8 +164,8 @@ abbrev NotesAsked := PanZk.Pool.NoteLedger.Asked
 
 /-- **A pot of the ledger `s`**: an account of a key whose lamports cover its notes and its cleared orders, and whose key is of none of the kinds that an account leaves by. The key of such an account is a digest under a label of its own, so a
 key of another kind, a one-time key or a proof under it would be a second opening of that digest. -/
-structure Pot.In (H : Comp) (Q : Asked) (N : Native M) (Q' : NotesAsked) (d : Nat) (s : L2State) (P : Pot) : Prop where
-  there : ∃ e ∈ s.accounts, nar e.1 = P.key ∧ ∃ w, e.2 = .vk w ∧ lam e.2 = P.port ∧ (∀ q, N.made q = true → nar w.vk ≠ N.vk q) ∧ (∀ i m ps path, ¬ SigOk H Q (nar w.vk) i m ps path) ∧ ∀ m, N.proves (nar w.vk) m = false
+structure Pot.In (H : Comp) (Q : Asked) (N : Native M) (holds : Dg → Prop) (Q' : NotesAsked) (d : Nat) (s : L2State) (P : Pot) : Prop where
+  there : ∃ e ∈ s.accounts, nar e.1 = P.key ∧ ∃ w, e.2 = .vk w ∧ lam e.2 = P.port ∧ Unread H Q N (nar w.vk) ∧ ¬ holds (nar w.vk)
   good : Good Q' d P.scope P.notes
   covered : P.notes.live lamports + (P.waits.map Waits.money).sum ≤ P.port
   market : P.market.Shaped
@@ -152,12 +185,15 @@ def Pot.Broken (Q' : NotesAsked) (d : Nat) (P : Pot) : Prop :=
       ∃ z : PanZk.Pool.FlowKeeperSettle.Opened, TraceCollision [z.query, (legNote P.market x.clear x.order false).query]
 
 /-- **What there is a receipt for** under the settled root: an item, the place of the account that its lamports are of, who is paid, and how many. -/
-inductive Pays (H : Comp) (Q : Asked) (N : Native M) (vault : Dg) (signed : Dg → Prop) (onTime : Word → Prop) (Q' : NotesAsked) (d : Nat) (pots : List Pot) (root : Dg) : Item → Nat → Dg → Nat → Prop where
+inductive Pays (H : Comp) (Q : Asked) (N : Native M) (vault : Dg) (signed : Dg → Prop) (onTime : Word → Prop) (holds : Dg → Prop) (Q' : NotesAsked) (d : Nat) (pots : List Pot) (root : Dg) : Item → Nat → Dg → Nat → Prop where
   | account (k x m a b c to : Dg) (n : Nat) (opens : Opens H Q root (slotOf k) [k, x, m, a, b, c]) (shows_ : Shows H Q N vault signed onTime [k, x, m, a, b, c] to n) (some_ : 0 < n) (fits : n ≤ lamportsOf [k, x, m, a, b, c]) :
-      Pays H Q N vault signed onTime Q' d pots root (.account k) (slotOf k) to n
+      Pays H Q N vault signed onTime holds Q' d pots root (.account k) (slotOf k) to n
   | guest (k x to : Dg) (l : Word) (home : to = k) (opens : Opens H Q root (slotOf k) [k, x, ⟨1#64, l, 0#64, 0#64⟩, Dg.zero, Dg.zero, Dg.zero]) (down : x ≠ emptyData) (some_ : 0 < l.toNat) :
-      Pays H Q N vault signed onTime Q' d pots root (.guest x) (slotOf k) to l.toNat
-  | pot (P : Pot) (mem : P ∈ pots) (i : Within) (place : Nat) (here : place = slotOf P.key) (to : Dg) (n : Nat) (pays : P.Pays Q' d i n) (some_ : 0 < n) : Pays H Q N vault signed onTime Q' d pots root (.pot P.key i) place to n
+      Pays H Q N vault signed onTime holds Q' d pots root (.guest x) (slotOf k) to l.toNat
+  | share (i x m fl cm pt nm st k to : Dg) (us : List (List Dg × Nat)) (q R : List Dg) (place : Nat) (here : place = slotOf i) (n : Nat) (inst : Opens H Q root (slotOf i) [i, x, m, fl, cm, pt]) (keyed : Keyed m) (holder : holds x)
+      (nested : Nested H Q [i] (nameBelow H vault i) cm us q nm st) (opens : Opens H Q st (slotOf k) R) (shows_ : Shows H Q N nm signed onTime R to n) (some_ : 0 < n) (fits : n ≤ lamportsOf R) :
+      Pays H Q N vault signed onTime holds Q' d pots root (.share nm k) place to n
+  | pot (P : Pot) (mem : P ∈ pots) (i : Within) (place : Nat) (here : place = slotOf P.key) (to : Dg) (n : Nat) (pays : P.Pays Q' d i n) (some_ : 0 < n) : Pays H Q N vault signed onTime holds Q' d pots root (.pot P.key i) place to n
 
 /-- One payment of the vault's. -/
 structure Paid where
@@ -171,11 +207,23 @@ def paidOut (l : List Paid) : Nat := (l.map (·.n)).sum
 
 variable {Q' : NotesAsked} {d : Nat} {pots : List Pot} {root : Dg} {I : Type} {ident : Item → I}
 
+/-- The account that `p` is a share of has the lamports of it beside those of the shares before: the program's count. -/
+def Room (H : Comp) (Q : Asked) (root : Dg) (l : List Paid) (p : Paid) : Prop := ∀ R, Opens H Q root p.place R → out (places l) p.place + p.n ≤ lamportsOf R
+
+/-- **The program's check is enough**: it compares its count with the lamports of the one record that it was shown, and there is no other at that place. -/
+theorem room_of_count (nb : ¬ Broken H Q) {l : List Paid} {p : Paid} {R : List Dg} (shown : Opens H Q root p.place R) (count : out (places l) p.place + p.n ≤ lamportsOf R) : Room H Q root l p :=
+  fun _ o => opened_unique nb o shown ▸ count
+
 /-- **Payments that the vault takes one after another**, the last one first: each on a receipt, under an id that none before it had. -/
-inductive Left (H : Comp) (Q : Asked) (N : Native M) (vault : Dg) (signed : Dg → Prop) (onTime : Word → Prop) (Q' : NotesAsked) (d : Nat) (pots : List Pot) (ident : Item → I) (root : Dg) : List Paid → Prop where
-  | nil : Left H Q N vault signed onTime Q' d pots ident root []
-  | cons (p : Paid) (l : List Paid) (before : Left H Q N vault signed onTime Q' d pots ident root l) (new : ident p.item ∉ l.map fun q => ident q.item)
-      (pays : Pays H Q N vault signed onTime Q' d pots root p.item p.place p.to p.n) : Left H Q N vault signed onTime Q' d pots ident root (p :: l)
+inductive Left (H : Comp) (Q : Asked) (N : Native M) (vault : Dg) (signed : Dg → Prop) (onTime : Word → Prop) (holds : Dg → Prop) (Q' : NotesAsked) (d : Nat) (pots : List Pot) (ident : Item → I) (root : Dg) : List Paid → Prop where
+  | nil : Left H Q N vault signed onTime holds Q' d pots ident root []
+  | cons (p : Paid) (l : List Paid) (before : Left H Q N vault signed onTime holds Q' d pots ident root l) (new : ident p.item ∉ l.map fun q => ident q.item)
+      (pays : Pays H Q N vault signed onTime holds Q' d pots root p.item p.place p.to p.n) (room : p.item.shared → Room H Q root l p) : Left H Q N vault signed onTime holds Q' d pots ident root (p :: l)
+
+/-- A share for which the count has room leaves, whoever was paid before. -/
+theorem a_share_leaves (nb : ¬ Broken H Q) {l : List Paid} {p : Paid} {R : List Dg} (before : Left H Q N vault signed onTime holds Q' d pots ident root l) (new : ident p.item ∉ l.map fun q => ident q.item)
+    (pays : Pays H Q N vault signed onTime holds Q' d pots root p.item p.place p.to p.n) (shown : Opens H Q root p.place R) (count : out (places l) p.place + p.n ≤ lamportsOf R) :
+    Left H Q N vault signed onTime holds Q' d pots ident root (p :: l) := .cons p l before new pays fun _ => room_of_count nb shown count
 
 /-! ## Nobody is paid out of what is another's -/
 
@@ -187,55 +235,40 @@ def inPot (k : Dg) (p : Paid) : Option Within :=
 def gone (k : Dg) (l : List Paid) : Gone := ⟨l.filterMap (inPot k), out (places l) (slotOf k)⟩
 
 /-- **The account of private notes is no item**: whatever is shown, its record gives no receipt for the account itself. -/
-theorem a_pot_is_no_item {s : L2State} {P : Pot} (h : P.In H Q N Q' d s) {e : Key × Account} (here : e ∈ s.accounts) (key : nar e.1 = P.key) (slots : s.accounts.Pairwise fun a b => slot a.1 ≠ slot b.1) {to : Dg} {n : Nat} :
+theorem a_pot_is_no_item {s : L2State} {P : Pot} (h : P.In H Q N holds Q' d s) {e : Key × Account} (here : e ∈ s.accounts) (key : nar e.1 = P.key) (slots : s.accounts.Pairwise fun a b => slot a.1 ≠ slot b.1) {to : Dg} {n : Nat} :
     ¬ Shows H Q N vault signed onTime (enc e.1 e.2) to n := by
-  obtain ⟨f, hf, kf, w, ew, -, none_, tree, unproved⟩ := h.there
+  obtain ⟨f, hf, kf, w, ew, -, unread, -⟩ := h.there
   obtain rfl := one_at_place slots hf here (by simp only [slot, kf, key])
-  intro t
   obtain ⟨m, fl, pt, r, keyed, -⟩ := keyed_vk f.1 w
-  rw [ew, r] at t
-  generalize nar w.vk = x at t none_ tree unproved
-  generalize nar w.commitment = cm at t
-  cases t with
-  | itself => exact not_keyed _ keyed
-  | whole _ _ _ _ _ _ _ p _ _ once takes =>
-    cases takes with
-    | oneTime _ _ _ _ _ _ _ _ ps path _ sig => obtain ⟨_, _, sig⟩ := sig; exact tree _ _ _ _ sig
-    | signer _ _ _ _ _ _ _ pk _ made => exact none_ _ made rfl
-    | owner _ _ _ _ _ _ _ prog c o _ _ _ made => exact none_ _ made rfl
-    | runs _ _ _ _ _ _ prog c o _ _ _ made => exact none_ _ made rfl
-    | treasury => exact once
-    | unmade => exact not_keyed _ keyed
-  | treasury _ _ _ _ _ _ _ _ _ _ _ made => exact none_ _ made rfl
-  | proved _ _ _ _ _ _ _ _ _ legs => cases legs with
-    | last _ _ _ _ _ _ _ _ shown => rw [unproved] at shown; cases shown
-    | more _ _ _ _ _ _ _ _ _ shown => rw [unproved] at shown; cases shown
-  | unmade => exact not_keyed _ keyed
+  rw [ew, r]
+  exact unread.shows keyed
 
 /-- What holds of the ledger behind the vault after some payments. -/
-structure Fine (Q' : NotesAsked) (d : Nat) (pots : List Pot) (s : L2State) (l : List Paid) : Prop where
+structure Fine (holds : Dg → Prop) (Q' : NotesAsked) (d : Nat) (pots : List Pot) (s : L2State) (l : List Paid) : Prop where
   cover : ∀ P ∈ pots, ∃ L, Stands Q' d P.scope P.market P.notes P.waits P.port (gone P.key l) L
-  others : ∀ e ∈ s.accounts, (∀ P ∈ pots, P.key ≠ nar e.1) → out (places l) (slot e.1) = 0 ∨ (itemOf (enc e.1 e.2) ∈ l.map (·.item) ∧ out (places l) (slot e.1) ≤ lam e.2)
+  others : ∀ e ∈ s.accounts, (∀ P ∈ pots, P.key ≠ nar e.1) → out (places l) (slot e.1) = 0 ∨ (itemOf (enc e.1 e.2) ∈ l.map (·.item) ∧ out (places l) (slot e.1) ≤ lam e.2) ∨
+    ((∃ w, e.2 = .vk w ∧ holds (nar w.vk)) ∧ out (places l) (slot e.1) ≤ lam e.2)
   there : ∀ p ∈ l, ∃ e ∈ s.accounts, slot e.1 = p.place
 
 theorem gone_elsewhere {k : Dg} {p : Paid} {l : List Paid} (other : p.place ≠ slotOf k) (no : inPot k p = none) : gone k (p :: l) = gone k l := by
   simp only [gone, List.filterMap_cons, no, places, List.map_cons, out, other, ite_false, Nat.zero_add]
 
 /-- A payment out of an account that is one item. -/
-theorem Fine.item {s : L2State} (good : GoodLedger s.accounts) {l : List Paid} (h : Fine Q' d pots s l) {p : Paid} {e : Key × Account} (here : e ∈ s.accounts)
-    (place : slot e.1 = p.place) (item : p.item = itemOf (enc e.1 e.2)) (own : ∀ k, inPot k p = none) (apart : ∀ P ∈ pots, P.key ≠ nar e.1) (new : p.item ∉ l.map (·.item)) (fits : p.n ≤ lam e.2) : Fine Q' d pots s (p :: l) := by
+theorem Fine.item {s : L2State} (good : GoodLedger s.accounts) {l : List Paid} (h : Fine holds Q' d pots s l) {p : Paid} {e : Key × Account} (here : e ∈ s.accounts)
+    (place : slot e.1 = p.place) (item : p.item = itemOf (enc e.1 e.2)) (own : ∀ k, inPot k p = none) (apart : ∀ P ∈ pots, P.key ≠ nar e.1) (new : p.item ∉ l.map (·.item)) (one : ∀ w, e.2 = .vk w → ¬ holds (nar w.vk)) (fits : p.n ≤ lam e.2) : Fine holds Q' d pots s (p :: l) := by
   refine ⟨fun P m => ?_, fun f hf no => ?_, fun q m => ?_⟩
   · rw [gone_elsewhere (fun e' => apart P m (slotOf_inj (e'.symm.trans place.symm))) (own _)]; exact h.cover P m
   · by_cases q : slot e.1 = slot f.1
     · obtain rfl := one_at_place good.slots here hf q
-      right
-      rcases h.others e here apart with z | z
+      right; left
+      rcases h.others e here apart with z | z | ⟨⟨w, ew, hw⟩, -⟩
       · refine ⟨by rw [← item]; exact List.mem_cons_self, ?_⟩
         simp only [places, List.map_cons, out, ← place, ite_true] at z ⊢; omega
       · exact absurd (item ▸ z.1) new
+      · exact absurd hw (one w ew)
     · have o : out (places (p :: l)) (slot f.1) = out (places l) (slot f.1) := by simp only [places, List.map_cons, out, ← place, q, ite_false, Nat.zero_add]
       rw [o]
-      exact (h.others f hf no).imp id fun z => ⟨List.mem_cons_of_mem _ z.1, z.2⟩
+      exact (h.others f hf no).imp id (Or.imp (fun z => ⟨List.mem_cons_of_mem _ z.1, z.2⟩) id)
   · rcases List.mem_cons.1 m with rfl | m
     · exact ⟨e, here, place⟩
     · exact h.there q m
@@ -250,11 +283,11 @@ theorem one_pot : ∀ {pots : List Pot}, (pots.map (·.key)).Nodup → ∀ {P R 
     · exact one_pot k.2 p q e
 
 /-- **Every payment is out of its own account's lamports**: the pots cover what is in them yet, and an account that is one item was paid once and no more than it has. -/
-theorem left_is_fine (nb : ¬ Broken H Q) {s : L2State} (good : GoodLedger s.accounts) (within : LedgerIn H Q s.accounts) (asked : RootIn H Q s) (r : root = rootOf H s) (hp : ∀ P ∈ pots, P.In H Q N Q' d s)
-    (keys : (pots.map (·.key)).Nodup) {l : List Paid} (h : Left H Q N vault signed onTime Q' d pots ident root l) : Fine Q' d pots s l ∨ ∃ P ∈ pots, P.Broken Q' d := by
+theorem left_is_fine (nb : ¬ Broken H Q) {s : L2State} (good : GoodLedger s.accounts) (within : LedgerIn H Q s.accounts) (asked : RootIn H Q s) (r : root = rootOf H s) (hp : ∀ P ∈ pots, P.In H Q N holds Q' d s)
+    (keys : (pots.map (·.key)).Nodup) (apart : ∀ x, holds x → Unread H Q N x) {l : List Paid} (h : Left H Q N vault signed onTime holds Q' d pots ident root l) : Fine holds Q' d pots s l ∨ ∃ P ∈ pots, P.Broken Q' d := by
   induction h with
   | nil => exact .inl ⟨fun P m => ⟨_, stands_at_the_freeze (hp P m).good (hp P m).covered⟩, fun e _ _ => .inl rfl, fun p m => by cases m⟩
-  | cons p l _ new pays ih =>
+  | cons p l _ new pays room ih =>
     rcases ih with f | br
     rotate_left; · exact .inr br
     have new : p.item ∉ l.map (·.item) := fun m => new (by obtain ⟨q, hq, e⟩ := List.mem_map.1 m; exact List.mem_map.2 ⟨q, hq, by rw [e]⟩)
@@ -263,14 +296,16 @@ theorem left_is_fine (nb : ¬ Broken H Q) {s : L2State} (good : GoodLedger s.acc
     | account k x m a b c _ _ opens shows_ some_ fits =>
       obtain ⟨e, he, ps, q⟩ := opens_state nb good within asked (r ▸ opens)
       have ke : nar e.1 = k := slotOf_inj ps
-      refine .inl (f.item good he ps ?_ (fun _ => rfl) (fun P mP eq => ?_) new ?_)
+      refine .inl (f.item good he ps ?_ (fun _ => rfl) (fun P mP eq => ?_) new (fun w ew hw => ?_) ?_)
       · obtain ⟨_, _, _, _, _, _, e', i⟩ := shows_.item
         rw [q, i]; cases e'; rfl
       · exact a_pot_is_no_item (hp P mP) he eq.symm good.slots (q ▸ shows_)
+      · obtain ⟨m', fl, pt, r', keyed, -⟩ := keyed_vk e.1 w
+        exact (apart _ hw).shows keyed (by rw [← r', ← ew, q]; exact shows_)
       · rw [← q, lamportsOf_enc (good.accounts e he)] at fits; exact fits
     | guest k x _ l' _ opens down some_ =>
       obtain ⟨e, he, ps, q⟩ := opens_state nb good within asked (r ▸ opens)
-      refine .inl (f.item good he ps ?_ (fun _ => rfl) (fun P mP eq => ?_) new ?_)
+      refine .inl (f.item good he ps ?_ (fun _ => rfl) (fun P mP eq => ?_) new (fun w ew hw => ?_) ?_)
       · rw [q]; exact (ite_eq_left ⟨rfl, down⟩).symm
       · obtain ⟨g, hg, kg, w, ew, -⟩ := (hp P mP).there
         obtain rfl := one_at_place good.slots hg he (by simp only [slot, kg, eq])
@@ -278,8 +313,45 @@ theorem left_is_fine (nb : ¬ Broken H Q) {s : L2State} (good : GoodLedger s.acc
         rw [ew, r'] at q
         simp only [List.cons.injEq] at q
         rw [q.2.2.1] at keyed; exact not_keyed _ keyed
+      · obtain ⟨m, fl, pt, r', keyed, -⟩ := keyed_vk e.1 w
+        rw [ew, r'] at q
+        simp only [List.cons.injEq] at q
+        rw [q.2.2.1] at keyed; exact not_keyed _ keyed
       · have t := lamportsOf_enc (k := e.1) (good.accounts e he)
         rw [q] at t; simp only [lamportsOf, true_or, ite_true] at t; show l'.toNat ≤ _; omega
+    | share i x m fl cm pt nm st k _ us q R _ here _ inst keyed holder nested opens shows_ some_ fits =>
+      replace here : place = slotOf i := here
+      obtain ⟨e, he, ps, eq⟩ := opens_state nb good within asked (r ▸ inst)
+      have at_ : slot e.1 = place := ps.trans here.symm
+      obtain ⟨w, ew, hw⟩ : ∃ w, e.2 = .vk w ∧ nar w.vk = x := by
+        rcases e with ⟨j, a⟩
+        have tagged {y : Dg} (t : y.a = 1#64 ∨ y.a = 2#64 ∨ y.a = 3#64) : ¬ Keyed y := by rintro (u | u) <;> rw [u] at t <;> exact absurd t (by decide)
+        cases a with
+        | svm l t y => cases t with
+          | none => simp only [enc, List.cons.injEq] at eq; rw [← eq.2.2.1] at keyed; exact absurd keyed (tagged (.inl rfl))
+          | some t => obtain ⟨_, _⟩ := t; simp only [enc, List.cons.injEq] at eq; rw [← eq.2.2.1] at keyed; exact absurd keyed (tagged (.inr (.inl rfl)))
+        | mint l a n y => simp only [enc, List.cons.injEq] at eq; rw [← eq.2.2.1] at keyed; exact absurd keyed (tagged (.inr (.inr rfl)))
+        | vk w => simp only [enc, List.cons.injEq] at eq; exact ⟨w, rfl, eq.2.1⟩
+      have fit : out (places l) place + n ≤ lam e.2 := by
+        have t := room trivial _ (by show Opens H Q root place _; rw [here]; exact inst)
+        rw [← eq, lamportsOf_enc (good.accounts e he)] at t; exact t
+      refine .inl ⟨fun P m => ?_, fun g hg no => ?_, fun q m => ?_⟩
+      · rw [gone_elsewhere (fun e' => ?_) rfl]
+        · exact f.cover P m
+        · obtain ⟨g, hg, kg, w', ew', -, -, no⟩ := (hp P m).there
+          obtain rfl := one_at_place good.slots hg he (by rw [at_]; exact (by simp only [slot, kg] : slot g.1 = slotOf P.key).trans e'.symm)
+          rw [ew] at ew'; cases ew'
+          exact no (hw ▸ holder)
+      · by_cases same : slot e.1 = slot g.1
+        · obtain rfl := one_at_place good.slots he hg same
+          refine .inr (.inr ⟨⟨w, ew, hw ▸ holder⟩, ?_⟩)
+          simp only [places, List.map_cons, out, at_, ite_true] at fit ⊢; omega
+        · have o : out (places (⟨.share nm k, place, to, n⟩ :: l)) (slot g.1) = out (places l) (slot g.1) := by simp only [places, List.map_cons, out, ← at_, same, ite_false, Nat.zero_add]
+          rw [o]
+          exact (f.others g hg no).imp id (Or.imp (fun z => ⟨List.mem_cons_of_mem _ z.1, z.2⟩) id)
+      · rcases List.mem_cons.1 m with rfl | m
+        · exact ⟨e, he, at_⟩
+        · exact f.there q m
     | pot P mP i _ here _ _ pays some_ =>
       replace here : place = slotOf P.key := here
       obtain ⟨L, st⟩ := f.cover P mP
@@ -322,17 +394,18 @@ theorem left_is_fine (nb : ¬ Broken H Q) {s : L2State} (good : GoodLedger s.acc
       · have o : place ≠ slot g.1 := fun e' => no P mP (slotOf_inj (here.symm.trans e'))
         have o : out (places (⟨.pot P.key i, place, to, n⟩ :: l)) (slot g.1) = out (places l) (slot g.1) := by simp only [places, List.map_cons, out, o, ite_false, Nat.zero_add]
         rw [o]
-        exact (f.others g hg no).imp id fun z => ⟨List.mem_cons_of_mem _ z.1, z.2⟩
+        exact (f.others g hg no).imp id (Or.imp (fun z => ⟨List.mem_cons_of_mem _ z.1, z.2⟩) id)
       · rcases List.mem_cons.1 m with rfl | m
         · exact ⟨e, he, by show slot e.1 = place; rw [here, slot, ke]⟩
         · exact f.there q m
 
 /-- No account was paid more than it has. -/
-theorem Fine.low {s : L2State} (slots : s.accounts.Pairwise fun a b => slot a.1 ≠ slot b.1) (hp : ∀ P ∈ pots, P.In H Q N Q' d s) {l : List Paid} (h : Fine Q' d pots s l) : ∀ e ∈ s.accounts, out (places l) (slot e.1) ≤ lam e.2 := by
+theorem Fine.low {s : L2State} (slots : s.accounts.Pairwise fun a b => slot a.1 ≠ slot b.1) (hp : ∀ P ∈ pots, P.In H Q N holds Q' d s) {l : List Paid} (h : Fine holds Q' d pots s l) : ∀ e ∈ s.accounts, out (places l) (slot e.1) ≤ lam e.2 := by
   intro e he
   by_cases c : ∀ P ∈ pots, P.key ≠ nar e.1
-  · rcases h.others e he c with z | z
+  · rcases h.others e he c with z | z | z
     · omega
+    · exact z.2
     · exact z.2
   · simp only [Classical.not_forall, Classical.not_not] at c
     obtain ⟨P, m, k⟩ := c
@@ -373,29 +446,29 @@ structure Vault7 where
 def Vault7.book (v : Vault7) : Vault := ⟨v.deposits, v.inbox, v.exits, v.root, 0, 0, 0, v.frozen, v.claimed, v.reclaimed, [], [], 0, []⟩
 
 /-- One instruction, with whom it pays. When a vault may be frozen, and what a settlement asks beside, are not said here. -/
-inductive Moves7 (H : Comp) (Q : Asked) (N : Native M) (vault : Dg) (signed : Dg → Prop) (onTime : Word → Prop) (Q' : NotesAsked) (d : Nat) (pots : List Pot) (ident : Item → I) : Vault7 → List (Dg × Nat) → Vault7 → Prop where
-  | enqueue (v : Vault7) (back : Dg) (n : Nat) (live : v.frozen = false) : Moves7 H Q N vault signed onTime Q' d pots ident v [] { v with deposits := v.deposits ++ [(back, n)], reserve := v.reserve + n }
+inductive Moves7 (H : Comp) (Q : Asked) (N : Native M) (vault : Dg) (signed : Dg → Prop) (onTime : Word → Prop) (holds : Dg → Prop) (Q' : NotesAsked) (d : Nat) (pots : List Pot) (ident : Item → I) : Vault7 → List (Dg × Nat) → Vault7 → Prop where
+  | enqueue (v : Vault7) (back : Dg) (n : Nat) (live : v.frozen = false) : Moves7 H Q N vault signed onTime holds Q' d pots ident v [] { v with deposits := v.deposits ++ [(back, n)], reserve := v.reserve + n }
   | settle (v : Vault7) (inbox' : Nat) (es : List (Dg × Nat)) (root' : Dg) (live : v.frozen = false) (on : v.inbox ≤ inbox') (recorded : inbox' ≤ v.deposits.length) (rich : amt es ≤ v.reserve) :
-      Moves7 H Q N vault signed onTime Q' d pots ident v [] { v with inbox := inbox', exits := v.exits ++ es, root := root', reserve := v.reserve - amt es }
-  | claim (v : Vault7) (i : Nat) (to : Dg) (n : Nat) (is : v.exits[i]? = some (to, n)) (fresh : i ∉ v.claimed) : Moves7 H Q N vault signed onTime Q' d pots ident v [(to, n)] { v with claimed := i :: v.claimed }
-  | freeze (v : Vault7) (live : v.frozen = false) : Moves7 H Q N vault signed onTime Q' d pots ident v [] { v with frozen := true }
+      Moves7 H Q N vault signed onTime holds Q' d pots ident v [] { v with inbox := inbox', exits := v.exits ++ es, root := root', reserve := v.reserve - amt es }
+  | claim (v : Vault7) (i : Nat) (to : Dg) (n : Nat) (is : v.exits[i]? = some (to, n)) (fresh : i ∉ v.claimed) : Moves7 H Q N vault signed onTime holds Q' d pots ident v [(to, n)] { v with claimed := i :: v.claimed }
+  | freeze (v : Vault7) (live : v.frozen = false) : Moves7 H Q N vault signed onTime holds Q' d pots ident v [] { v with frozen := true }
   | reclaim (v : Vault7) (i : Nat) (to : Dg) (n : Nat) (frozen : v.frozen = true) (untaken : v.inbox ≤ i) (is : v.deposits[i]? = some (to, n)) (fresh : i ∉ v.reclaimed) (rich : n ≤ v.reserve) :
-      Moves7 H Q N vault signed onTime Q' d pots ident v [(to, n)] { v with reclaimed := i :: v.reclaimed, reserve := v.reserve - n }
-  | escape (v : Vault7) (p : Paid) (frozen : v.frozen = true) (new : ident p.item ∉ v.paid.map fun q => ident q.item) (pays : Pays H Q N vault signed onTime Q' d pots v.root p.item p.place p.to p.n) (rich : p.n ≤ v.reserve) :
-      Moves7 H Q N vault signed onTime Q' d pots ident v [(p.to, p.n)] { v with paid := p :: v.paid, reserve := v.reserve - p.n }
+      Moves7 H Q N vault signed onTime holds Q' d pots ident v [(to, n)] { v with reclaimed := i :: v.reclaimed, reserve := v.reserve - n }
+  | escape (v : Vault7) (p : Paid) (frozen : v.frozen = true) (new : ident p.item ∉ v.paid.map fun q => ident q.item) (pays : Pays H Q N vault signed onTime holds Q' d pots v.root p.item p.place p.to p.n) (room : p.item.shared → Room H Q v.root v.paid p) (rich : p.n ≤ v.reserve) :
+      Moves7 H Q N vault signed onTime holds Q' d pots ident v [(p.to, p.n)] { v with paid := p :: v.paid, reserve := v.reserve - p.n }
 
-inductive Reached7 (H : Comp) (Q : Asked) (N : Native M) (vault : Dg) (signed : Dg → Prop) (onTime : Word → Prop) (Q' : NotesAsked) (d : Nat) (pots : List Pot) (ident : Item → I) : Vault7 → Prop where
-  | opened (root : Dg) : Reached7 H Q N vault signed onTime Q' d pots ident ⟨[], 0, [], root, 0, false, [], [], []⟩
-  | then_ {v v' : Vault7} {ps : List (Dg × Nat)} (h : Reached7 H Q N vault signed onTime Q' d pots ident v) (m : Moves7 H Q N vault signed onTime Q' d pots ident v ps v') : Reached7 H Q N vault signed onTime Q' d pots ident v'
+inductive Reached7 (H : Comp) (Q : Asked) (N : Native M) (vault : Dg) (signed : Dg → Prop) (onTime : Word → Prop) (holds : Dg → Prop) (Q' : NotesAsked) (d : Nat) (pots : List Pot) (ident : Item → I) : Vault7 → Prop where
+  | opened (root : Dg) : Reached7 H Q N vault signed onTime holds Q' d pots ident ⟨[], 0, [], root, 0, false, [], [], []⟩
+  | then_ {v v' : Vault7} {ps : List (Dg × Nat)} (h : Reached7 H Q N vault signed onTime holds Q' d pots ident v) (m : Moves7 H Q N vault signed onTime holds Q' d pots ident v ps v') : Reached7 H Q N vault signed onTime holds Q' d pots ident v'
 
 /-- What every instruction keeps. -/
-structure Kept7 (H : Comp) (Q : Asked) (N : Native M) (vault : Dg) (signed : Dg → Prop) (onTime : Word → Prop) (Q' : NotesAsked) (d : Nat) (pots : List Pot) (ident : Item → I) (v : Vault7) : Prop where
+structure Kept7 (H : Comp) (Q : Asked) (N : Native M) (vault : Dg) (signed : Dg → Prop) (onTime : Word → Prop) (holds : Dg → Prop) (Q' : NotesAsked) (d : Nat) (pots : List Pot) (ident : Item → I) (v : Vault7) : Prop where
   sum : v.reserve + amt v.exits + Book.gone (v.deposits.drop v.inbox) v.inbox v.reclaimed + paidOut v.paid = amt v.deposits
   inbox : v.inbox ≤ v.deposits.length
   live : v.frozen = false → v.reclaimed = [] ∧ v.paid = []
-  left : Left H Q N vault signed onTime Q' d pots ident v.root v.paid
+  left : Left H Q N vault signed onTime holds Q' d pots ident v.root v.paid
 
-theorem reached_kept7 {v : Vault7} (h : Reached7 H Q N vault signed onTime Q' d pots ident v) : Kept7 H Q N vault signed onTime Q' d pots ident v := by
+theorem reached_kept7 {v : Vault7} (h : Reached7 H Q N vault signed onTime holds Q' d pots ident v) : Kept7 H Q N vault signed onTime holds Q' d pots ident v := by
   induction h with
   | opened root => exact ⟨rfl, Nat.le_refl _, fun _ => ⟨rfl, rfl⟩, .nil⟩
   | then_ _ m k =>
@@ -419,9 +492,9 @@ theorem reached_kept7 {v : Vault7} (h : Reached7 H Q N vault signed onTime Q' d 
       have g := gone_cons fresh (_ : List (Dg × Nat)) _ untaken (by rw [List.getElem?_drop, Nat.add_sub_cancel' untaken]; exact is)
       refine ⟨?_, k.inbox, fun q => absurd (frozen.symm.trans q) (by decide), k.left⟩
       simp only at s ⊢; omega
-    | escape p frozen new pays rich =>
+    | escape p frozen new pays room rich =>
       have s := k.sum
-      refine ⟨?_, k.inbox, fun q => absurd (frozen.symm.trans q) (by decide), .cons p _ k.left new pays⟩
+      refine ⟨?_, k.inbox, fun q => absurd (frozen.symm.trans q) (by decide), .cons p _ k.left new pays room⟩
       simp only [paidOut, List.map_cons, List.sum_cons] at s ⊢; omega
 
 /-- What `Under` says of the ledger's lamports. -/
@@ -436,11 +509,11 @@ theorem all_lamports {v : Vault7} {s : L2State} (u : Under H Q v.book s) :
 
 /-- **A frozen vault covers every item.** Whatever it paid, on receipts of every kind, for entries given back and for exits claimed: no account was paid more than it has, and the reserve, which the lamports of settled exits are not in, is
 at least the entries that no batch took and nobody took back, and what every account still has, together. So all that the kinds can take is at most what the vault holds beside its queue and its exits. -/
-theorem frozen_vault_covers_every_item (nb : ¬ Broken H Q) {v : Vault7} (h : Reached7 H Q N vault signed onTime Q' d pots ident v) {s : L2State} (u : Under H Q v.book s) (hp : ∀ P ∈ pots, P.In H Q N Q' d s)
-    (keys : (pots.map (·.key)).Nodup) :
+theorem frozen_vault_covers_every_item (nb : ¬ Broken H Q) {v : Vault7} (h : Reached7 H Q N vault signed onTime holds Q' d pots ident v) {s : L2State} (u : Under H Q v.book s) (hp : ∀ P ∈ pots, P.In H Q N holds Q' d s)
+    (keys : (pots.map (·.key)).Nodup) (apart : ∀ x, holds x → Unread H Q N x) :
     ((∀ e ∈ s.accounts, out (places v.paid) (slot e.1) ≤ lam e.2) ∧ still (v.deposits.drop v.inbox) v.inbox v.reclaimed + stays s.accounts (places v.paid) ≤ v.reserve) ∨ ∃ P ∈ pots, P.Broken Q' d := by
   have k := reached_kept7 h
-  rcases left_is_fine nb u.good.ledger u.within.ledger u.asked u.root hp keys k.left with f | br
+  rcases left_is_fine nb u.good.ledger u.within.ledger u.asked u.root hp keys apart k.left with f | br
   rotate_left; · exact .inr br
   have low := f.low u.good.ledger.slots hp
   refine .inl ⟨low, ?_⟩
@@ -452,16 +525,17 @@ theorem frozen_vault_covers_every_item (nb : ¬ Broken H Q) {v : Vault7} (h : Re
   have sm := k.sum
   omega
 
-/-- **Whoever was not paid can be**, whoever was before: an item for which there is a receipt, that was not paid, is paid all of it, unless another item that was paid has its id. Nobody is asked but its holder. -/
-theorem whoever_was_not_paid_can_be (nb : ¬ Broken H Q) {v : Vault7} (h : Reached7 H Q N vault signed onTime Q' d pots ident v) (f : v.frozen = true) {s : L2State} (u : Under H Q v.book s)
-    (hp : ∀ P ∈ pots, P.In H Q N Q' d s) (keys : (pots.map (·.key)).Nodup) {i : Item} {place : Nat} {to : Dg} {n : Nat} (pays : Pays H Q N vault signed onTime Q' d pots v.root i place to n) (new : i ∉ v.paid.map (·.item)) :
-    (∃ v', Moves7 H Q N vault signed onTime Q' d pots ident v [(to, n)] v' ∧ v'.frozen = true ∧ v'.root = v.root ∧ i ∈ v'.paid.map (·.item)) ∨
+/-- **Whoever was not paid can be**, whoever was before: an item for which there is a receipt, that was not paid, is paid all of it, unless another item that was paid has its id. A share asks beside that its holding account has room for it. Nobody is asked but its holder. -/
+theorem whoever_was_not_paid_can_be (nb : ¬ Broken H Q) {v : Vault7} (h : Reached7 H Q N vault signed onTime holds Q' d pots ident v) (f : v.frozen = true) {s : L2State} (u : Under H Q v.book s)
+    (hp : ∀ P ∈ pots, P.In H Q N holds Q' d s) (keys : (pots.map (·.key)).Nodup) (apart : ∀ x, holds x → Unread H Q N x) {i : Item} {place : Nat} {to : Dg} {n : Nat} (pays : Pays H Q N vault signed onTime holds Q' d pots v.root i place to n) (new : i ∉ v.paid.map (·.item))
+    (room : i.shared → Room H Q v.root v.paid ⟨i, place, to, n⟩) :
+    (∃ v', Moves7 H Q N vault signed onTime holds Q' d pots ident v [(to, n)] v' ∧ v'.frozen = true ∧ v'.root = v.root ∧ i ∈ v'.paid.map (·.item)) ∨
       (∃ q ∈ v.paid, q.item ≠ i ∧ ident q.item = ident i) ∨ ∃ P ∈ pots, P.Broken Q' d := by
   by_cases c : ident i ∈ v.paid.map fun q => ident q.item
   · obtain ⟨q, hq, e⟩ := List.mem_map.1 c
     exact .inr (.inl ⟨q, hq, fun e' => new (List.mem_map.2 ⟨q, hq, e'⟩), e⟩)
   have k := reached_kept7 h
-  rcases left_is_fine nb u.good.ledger u.within.ledger u.asked u.root hp keys (.cons ⟨i, place, to, n⟩ _ k.left c pays) with fine | br
+  rcases left_is_fine nb u.good.ledger u.within.ledger u.asked u.root hp keys apart (.cons ⟨i, place, to, n⟩ _ k.left c pays room) with fine | br
   rotate_left; · exact .inr (.inr br)
   have low := fine.low u.good.ledger.slots hp
   have a := outOf_stays u.good.ledger.accounts low
@@ -471,15 +545,15 @@ theorem whoever_was_not_paid_can_be (nb : ¬ Broken H Q) {v : Vault7} (h : Reach
   have t := amt_take_drop v.deposits v.inbox
   have sm := k.sum
   have e : paidOut (⟨i, place, to, n⟩ :: v.paid) = n + paidOut v.paid := by simp [paidOut]
-  exact .inl ⟨_, .escape v ⟨i, place, to, n⟩ f c pays (by show n ≤ v.reserve; omega), f, rfl, List.mem_cons_self⟩
+  exact .inl ⟨_, .escape v ⟨i, place, to, n⟩ f c pays room (by show n ≤ v.reserve; omega), f, rfl, List.mem_cons_self⟩
 
 /-- **An item is paid once**, whoever is named and however much, and whatever the vault did between. -/
-theorem no_item_is_paid_twice {v : Vault7} (h : Reached7 H Q N vault signed onTime Q' d pots ident v) : (v.paid.map (·.item)).Nodup := by
+theorem no_item_is_paid_twice {v : Vault7} (h : Reached7 H Q N vault signed onTime holds Q' d pots ident v) : (v.paid.map (·.item)).Nodup := by
   have l := (reached_kept7 h).left
   generalize v.paid = l' at l
   induction l with
   | nil => exact List.nodup_nil
-  | cons p l _ new _ ih =>
+  | cons p l _ new _ _ ih =>
     refine List.nodup_cons.2 ⟨fun m => new ?_, ih⟩
     obtain ⟨q, hq, e⟩ := List.mem_map.1 m
     exact List.mem_map.2 ⟨q, hq, by rw [e]⟩
@@ -492,7 +566,7 @@ theorem opens_here (nb : ¬ Broken H Q) {v : Vault7} {s : L2State} (u : Under H 
 
 /-- **A Solana key has its lamports, wherever it says.** -/
 theorem a_solana_key_leaves (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {v : Vault7} {s : L2State} (u : Under H Q v.book s) {k : Key} {l : Nat} (here : (k, .svm l none cfg.empty) ∈ s.accounts) (some_ : 0 < l) (sig : signed (nar k)) (to : Dg) :
-    Pays H Q N vault signed onTime Q' d pots v.root (.account (nar k)) (slotOf (nar k)) to l := by
+    Pays H Q N vault signed onTime holds Q' d pots v.root (.account (nar k)) (slotOf (nar k)) to l := by
   have small : l < lim := by have g := u.good.ledger.accounts _ here; cases g; assumption
   have o := opens_here nb u here
   have r : enc k (.svm l none cfg.empty) = [nar k, emptyData, ⟨1#64, w64 l, 0#64, 0#64⟩, Dg.zero, Dg.zero, Dg.zero] := by simp only [enc, bc.empty, nar_wide]
@@ -504,7 +578,7 @@ theorem a_solana_key_leaves (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {v : Vau
 
 /-- **An account of a key leaves whole by what its key signs**: the Ed25519 key, or the last of its one-time keys. -/
 theorem a_key_leaves (nb : ¬ Broken H Q) {v : Vault7} {s : L2State} (u : Under H Q v.book s) {k : Key} {w : VkAccount} (here : (k, .vk w) ∈ s.accounts) (some_ : 0 < lam (.vk w)) {to : Dg}
-    (signs : KeySigns H Q N (nar w.vk) (consentFor H vault (nar k) to)) : Pays H Q N vault signed onTime Q' d pots v.root (.account (nar k)) (slotOf (nar k)) to (lam (.vk w)) := by
+    (signs : KeySigns H Q N (nar w.vk) (consentFor H vault (nar k) to)) : Pays H Q N vault signed onTime holds Q' d pots v.root (.account (nar k)) (slotOf (nar k)) to (lam (.vk w)) := by
   have o := opens_here nb u here
   have all := lamportsOf_enc (k := k) (u.good.ledger.accounts _ here)
   obtain ⟨m, fl, pt, r, keyed, -⟩ := keyed_vk k w
@@ -519,7 +593,7 @@ theorem a_key_leaves (nb : ¬ Broken H Q) {v : Vault7} {s : L2State} (u : Under 
 
 /-- **An account under a proof key leaves by its proofs**, with as much as they release: all that it has, where its floor lets it. -/
 theorem an_account_leaves_by_its_proofs (nb : ¬ Broken H Q) {v : Vault7} {s : L2State} (u : Under H Q v.book s) {k : Key} {w : VkAccount} (here : (k, .vk w) ∈ s.accounts) {to : Dg} {n : Nat} (some_ : 0 < n) (fits : n ≤ lam (.vk w))
-    (legs : Legs H N vault (nar k) (nar w.vk) to onTime (nar w.commitment) (w64 w.nonce) n) : Pays H Q N vault signed onTime Q' d pots v.root (.account (nar k)) (slotOf (nar k)) to n := by
+    (legs : Legs H N vault (nar k) (nar w.vk) to onTime (nar w.commitment) (w64 w.nonce) n) : Pays H Q N vault signed onTime holds Q' d pots v.root (.account (nar k)) (slotOf (nar k)) to n := by
   have o := opens_here nb u here
   have all := lamportsOf_enc (k := k) (u.good.ledger.accounts _ here)
   obtain ⟨m, fl, pt, r, keyed, -⟩ := keyed_vk k w
@@ -531,7 +605,7 @@ theorem an_account_leaves_by_its_proofs (nb : ¬ Broken H Q) {v : Vault7} {s : L
 theorem what_waits_leaves (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {v : Vault7} {s : L2State} (u : Under H Q v.book s) {floored : Bool} {x fl cm : Dg} {number : Word} (plain : floored = false → fl = Dg.zero)
     (hashed : ChainIn H Q Dg.zero (homeOf floored x fl cm number)) {l n : Nat} (waits : (homeAt cfg floored x fl cm number, .svm l none cfg.empty) ∈ s.accounts) {to : Dg} (some_ : 0 < n) (fits : n ≤ l)
     (made : Shows H Q N vault signed onTime (enc (homeAt cfg floored x fl cm number) (.vk (asMade floored x fl cm l))) to n) :
-    Pays H Q N vault signed onTime Q' d pots v.root (.account (nar (homeAt cfg floored x fl cm number))) (slotOf (nar (homeAt cfg floored x fl cm number))) to n := by
+    Pays H Q N vault signed onTime holds Q' d pots v.root (.account (nar (homeAt cfg floored x fl cm number))) (slotOf (nar (homeAt cfg floored x fl cm number))) to n := by
   have small : l < lim := by have g := u.good.ledger.accounts _ waits; cases g; assumption
   have o := opens_here nb u waits
   have r : enc (homeAt cfg floored x fl cm number) (.svm l none cfg.empty) =
@@ -544,7 +618,7 @@ theorem what_waits_leaves (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {v : Vault
 theorem all_that_waits_leaves (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {v : Vault7} {s : L2State} (u : Under H Q v.book s) {floored : Bool} {x fl cm : Dg} {number : Word} (plain : floored = false → fl = Dg.zero)
     (hashed : ChainIn H Q Dg.zero (homeOf floored x fl cm number)) {l : Nat} (waits : (homeAt cfg floored x fl cm number, .svm l none cfg.empty) ∈ s.accounts) {to : Dg} (some_ : 0 < l)
     (signs : KeySigns H Q N x (consentFor H vault (nar (homeAt cfg floored x fl cm number)) to)) :
-    Pays H Q N vault signed onTime Q' d pots v.root (.account (nar (homeAt cfg floored x fl cm number))) (slotOf (nar (homeAt cfg floored x fl cm number))) to l := by
+    Pays H Q N vault signed onTime holds Q' d pots v.root (.account (nar (homeAt cfg floored x fl cm number))) (slotOf (nar (homeAt cfg floored x fl cm number))) to l := by
   have small : l < lim := by have g := u.good.ledger.accounts _ waits; cases g; assumption
   refine what_waits_leaves nb bc u plain hashed waits some_ (Nat.le_refl _) ?_
   have all := lamportsOf_enc (k := homeAt cfg floored x fl cm number) (.vk _ (asMade_good floored x fl cm small))
@@ -582,7 +656,7 @@ theorem every_leg_keeps_the_floor {allows : Floors} {f : Digest} {x : Dg} (holds
   simp only [l1Backend, decide_eq_true_eq]
   exact ⟨_, _, _, _, _, _, _, _, _, _, rfl, rfl, h⟩
 
-#assert_std_axioms Shows.item a_pot_is_no_item left_is_fine Fine.low paid_is_out reached_kept7 frozen_vault_covers_every_item whoever_was_not_paid_can_be no_item_is_paid_twice a_solana_key_leaves a_key_leaves an_account_leaves_by_its_proofs
+#assert_std_axioms room_of_count a_share_leaves Shows.item Unread.shows a_pot_is_no_item left_is_fine Fine.low paid_is_out reached_kept7 frozen_vault_covers_every_item whoever_was_not_paid_can_be no_item_is_paid_twice a_solana_key_leaves a_key_leaves an_account_leaves_by_its_proofs
   what_waits_leaves all_that_waits_leaves a_step_is_not_the_last every_leg_keeps_the_floor
 
 end PanZk.Zkvm.FrozenVaultItems

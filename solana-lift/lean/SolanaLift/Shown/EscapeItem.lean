@@ -26,6 +26,9 @@ Any other account is one item, all of it, and the account of notes is none of th
   the account and keeps no count, so the run is the count, and the holder says which step is the last: without that whoever copies the first step could use the id up for a part.
 * **The account of a Solana program that came down** goes to its own address, whoever asks. Its id is the digest that the ledger has of it, which is the one that `crossing.so` asks for (`SolanaLift.Vault.CleanCrossing.escape`).
 
+**An account of a ledger below** leaves too (`below`), by what its kind asks above, for the ledger that it is in. Its lamports are of one account of the vault's ledger, whose key is shown to be of a ledger inside it, so that account is no
+item itself. The vault does not count what it pays out of one account. This program is the one that writes its receipts, so it counts them (`counted`): what there are receipts for of a holding account is never more than it has.
+
 What else has a record is refused: a program's account that was made in the ledger, whose address says nothing of whose it is; a token account; and an account under any other key, which holds for others.
 
 The proof of what is private is a slab proof that the verifier's program checks, as it does every spend. What is public is opened here: the state root to the account's record, its key, the notes' state, and then
@@ -49,6 +52,7 @@ def opItems := 11
 def opCertify := 12
 def opAccount := 13
 def opStep := 14
+def opBelow := 15
 
 /-! ## The run
 
@@ -222,15 +226,15 @@ def bare : Stm := .all [SealedQueue.isKey 1274 Crossing.rec_ 32 Out.emptyData, m
 def lamports : Stm := .all [
   put Out.oLam (w8 Crossing.rec_ 72), must 1275 (ne (at_ Out.oLam) 0), must 1275 (lt (at_ Out.oLam) limit), copy 32 (lit Out.oKey) Crossing.rec_, put xAmount (at_ Out.oLam)]
 
-/-- A Solana account without data, whose key signs here. -/
-def itself : Stm := .all [
-  must 1273 (eq (w1 (dat dUnmade)) 0), must 1273 (eq (at_ xLeft) 0), bare, lamports, signer 1276 (acct 3), same 1276 32 Crossing.rec_ (acct 3) 0 aKey]
+/-- A Solana account without data, whose key signs here: `key` is that account. `made` is 1 where the account of a key was not made. -/
+def itself (made key : E) : Stm := .all [
+  must 1273 (eq made 0), must 1273 (eq (at_ xLeft) 0), bare, lamports, signer 1276 key, same 1276 32 Crossing.rec_ key 0 aKey]
 
 /-- The account that would have been made of the lamports at an address (`Out.unmade`). -/
-def unmade : Stm :=
+def unmade (made : E) : Stm :=
   let u := at_ Out.oUnmade
   .all [
-    must 1273 (eq (w1 (dat dUnmade)) 1), Crossing.next 1273 Out.oUnmade Out.unmadeLen, bare,
+    must 1273 (eq made 1), Crossing.next 1273 Out.oUnmade Out.unmadeLen, bare,
     must 1277 (le (w1 u) 1), .unless (ne (w1 u) 0) <| allZero 1277 32 u 33,
     Out.keyed (w1 u + 5) 1 (w8 Crossing.rec_ 72), copy 32 (lit Out.oKey) Crossing.rec_, copy 32 (lit Out.oVk) u 0 1, copy 32 (lit Out.oCm) u 0 65, put Out.oNonce 0,
     zero 32 (lit Out.oZero), zero 32 (lit Out.oLast), put Out.oLast (w1 u + 5), put (Out.oLast + 8) (w8 u 97),
@@ -247,6 +251,14 @@ def guest : Stm := .all [
   put (bNone + aLen) 0, put xFrom (lit bNone), .unless (eq (at_ countAt) 3) <| put xFrom (acct 3), brought,
   Crossing.marked (w8 (at_ Out.oFrom)) (at_ Crossing.xOwner) (at_ xBytes) (at_ xLen), same 1282 32 (lit lanes) Crossing.rec_ 0 32]
 
+/-- The run of an account that leaves with `xAmount`, as far as it is known, under the id at `bItem`. -/
+def begun : Stm := .all [
+    pins, need 1218 [eq (w8 (dat dPins) 128) 1, eq (w8 (dat dPins) 128) 2],
+    put bRun (acct 1), putName 0 aTag, create (acct 0) nrun [(lit (nameAt 0), 8), (acct 0 + lit aKey, 32), (ixd + 1, 8)] (lit nLen),
+    .st .b8 nrun aData (.lit (word aTag)), copy 32 nrun (acct 0) (nk 0) aKey, copy 32 nrun (dat dVault) (nk 1), copy 32 nrun (lit Out.oKey) (nk 2), copy 32 nrun (dat dTo) (nk 3), copy 32 nrun (lit Out.oVk) (nk 4),
+    copy 32 nrun (lit Out.oCm) (nk 5), copy 32 nrun (lit bName) (nk 8), copy 32 nrun (dat dRoot) nRoot, copy 32 nrun (lit bItem) nItem,
+    .st .b8 nrun (nw 0) (at_ Out.oLam), .st .b8 nrun (nw 1) (at_ xAmount)]
+
 /-- An account leaves, or begins to leave by steps. Accounts: payer (signer), the run, System program; and the key (signer), the instructions sysvar, the run that read a one-time signature or the account with the bytes, as its kind asks. -/
 def account_ : Stm :=
   let by_ := at_ Out.oKind
@@ -258,17 +270,72 @@ def account_ : Stm :=
     copy 32 (lit zState) (dat dRoot) 0, put zInbox (w8 (dat dInbox)), put xAt (dat dOpening), put xLeft (ixl - lit dOpening), .call Crossing.fAccount,
     put Out.oSlot (w8 (at_ Crossing.zOpening) 80), put Out.oPaid 0, copy 32 (lit Out.oName) (dat dVault), put xVault (dat dVault - lit aKey), put xKey (dat dTo - lit aKey), put xAmount 0, zero 64 (lit Out.oVk),
     .unless (eq (at_ countAt) 3) <| put Out.oSys (acct 3),
-    .ite (eq by_ (lit Out.kSelf)) itself <| .ite (eq by_ (lit kGuest)) guest <| .all [
-      .ite (eq (w1 (dat dUnmade)) 0) (.all [Out.account, put Out.oNonce (w8 Crossing.rec_ 72)]) unmade,
+    .ite (eq by_ (lit Out.kSelf)) (itself (w1 (dat dUnmade)) (acct 3)) <| .ite (eq by_ (lit kGuest)) guest <| .all [
+      .ite (eq (w1 (dat dUnmade)) 0) (.all [Out.account, put Out.oNonce (w8 Crossing.rec_ 72)]) (unmade (w1 (dat dUnmade))),
       .ite (lt by_ (lit Out.kTreasury)) (.call Out.fTakes) (must 1273 (eq (at_ xLeft) 0))],
     -- What `fTakes` runs has its stacks where the words of a run are: they are written from here on.
     .ite (eq by_ (lit kGuest)) (copy 32 (lit bItem) Crossing.rec_ 0 32) (.all [putName 1 "SSQEACCT", hash (lit bItem) [(lit (nameAt 1), 8), (lit Out.oKey, 32)]]),
-    pins, need 1218 [eq (w8 (dat dPins) 128) 1, eq (w8 (dat dPins) 128) 2],
-    put bRun (acct 1), putName 0 aTag, create (acct 0) nrun [(lit (nameAt 0), 8), (acct 0 + lit aKey, 32), (ixd + 1, 8)] (lit nLen),
-    .st .b8 nrun aData (.lit (word aTag)), copy 32 nrun (acct 0) (nk 0) aKey, copy 32 nrun (dat dVault) (nk 1), copy 32 nrun (lit Out.oKey) (nk 2), copy 32 nrun (dat dTo) (nk 3), copy 32 nrun (lit Out.oVk) (nk 4),
-    copy 32 nrun (lit Out.oCm) (nk 5), copy 32 nrun (lit bName) (nk 8), copy 32 nrun (dat dRoot) nRoot, copy 32 nrun (lit bItem) nItem,
-    .st .b8 nrun (nw 0) (at_ Out.oLam), .st .b8 nrun (nw 1) (at_ xAmount),
+    begun,
     .ite (eq by_ (lit Out.kTreasury)) steps <| .ite (eq by_ (lit Out.kProved)) (.all [steps, .st .b8 nrun (nw 2) (at_ Out.oNonce), .st .b8 nrun (nw 4) (at_ Out.oSlot)]) (become .skip)]
+
+/-! ## Out of a ledger below -/
+
+/-- The data of `below` after who is paid: how many ledgers down the account is; then, in itself after a 0 or in the fourth account after a 1, for each ledger the opening of its record, the two digests that its key is of and how many entries it had
+taken in; whether the account was not made; the opening of its record; and what `account_` reads after that. -/
+def dDeep := dTo + 32
+def mostBelow := 3
+def bSeen := b0 + 744
+def nameAt_ (i : Nat) : E := lit (Out.dNames + 32 * i)
+def mostAt (i : Nat) : Nat := Out.dMost + 8 * i
+
+/-- Into the ledger that an account of the open one is. Its key is `ledgerKey` of what is shown (`PanZk.Zkvm.SolanaSquaredClosing`), which nobody signs for and which is no account's that leaves whole. -/
+def into (i : Nat) : Stm :=
+  let k := at_ Out.oSaid
+  let up (b : E) (ob : Nat := 0) : Stm := compress fPermute (lit Out.oLeg) (lit Out.oLeg) b 0 0 ob
+  .all <| [
+    .call Crossing.fAccount, need 1320 [eq (w8 Crossing.rec_ 64) 5, eq (w8 Crossing.rec_ 64) 6], Crossing.next 1321 Out.oSaid 72,
+    zero 32 (lit Out.oLeg), put Out.oLeg 20, up k, up k 32, zero 32 (lit Out.oLast), put Out.oLast 19] ++ List.replicate 10 (up (lit Out.oLast)) ++ [
+    same 1322 32 (lit Out.oLeg) Crossing.rec_ 0 32,
+    -- Its name, which whoever is in it signs for (`crossing::name_below`), and what is held for it.
+    zero 32 (lit Out.oZero), compress fPermute (lit Out.oName) (lit Out.oZero) (lit Out.oName), compress fPermute (lit Out.oName) (lit Out.oName) Crossing.rec_, copy 32 (nameAt_ i) (lit Out.oName),
+    put (mostAt i) 0, .unless (eq (w8 Crossing.rec_ 160) 0) <| put (mostAt i) (w8 Crossing.rec_ 168), must 1323 (lt (at_ (mostAt i)) limit),
+    copy 32 (lit zState) Crossing.rec_ 0 128, put zInbox (w8 k 64)]
+
+/-- `xAmount` more is written out of the holding account number `i` on the way, whose record of that is `c`. -/
+def counted (i : Nat) (c : E) : Stm :=
+  let seeds : List (E × E) := [(lit (nameAt 0), 8), (dat dVault, 32), (dat dRoot, 32), (nameAt_ i, 32)]
+  let left : E := w8 c (aData + 8)
+  .all [
+    putName 0 "SSQECNT0",
+    Crossing.ifOwned c (.all [findPda seeds, isPda 1330 c, must 1330 (eq (w8 c aLen) 16), must 1330 (eq (w8 c aData) (.lit (word "SSQECNT0")))]) (.all [create (acct 0) c seeds 16, .st .b8 c aData (.lit (word "SSQECNT0"))]),
+    must 1331 (le left (at_ (mostAt i))), must 1331 (le (at_ xAmount) (at_ (mostAt i) - left)), .st .b8 c (aData + 8) (left + at_ xAmount)]
+
+/-- The share's own record says who is paid and how much: a receipt for it can be had again, and it is counted once. -/
+def shared_ (p : E) : Stm :=
+  let seeds : List (E × E) := [(lit (nameAt 0), 8), (dat dVault, 32), (dat dRoot, 32), (lit bItem, 32)]
+  .all [
+    putName 0 "SSQETAKN", put bSeen 0,
+    Crossing.ifOwned p
+      (.all [findPda seeds, isPda 1332 p, must 1332 (eq (w8 p aLen) 48), must 1332 (eq (w8 p aData) (.lit (word "SSQETAKN"))), same 1333 32 p (dat dTo) (aData + 8), must 1333 (eq (w8 p (aData + 40)) (at_ xAmount)), put bSeen 1])
+      (.all [create (acct 0) p seeds 48, .st .b8 p aData (.lit (word "SSQETAKN")), copy 32 p (dat dTo) (aData + 8), .st .b8 p (aData + 40) (at_ xAmount)])]
+
+/-- An account of a ledger below, whole. Accounts: payer (signer), the receipt, System program, the account that has what is not in the instruction, the key (signer), the instructions sysvar or the run that read a one-time signature, the
+share's record, and the count of each ledger on the way, the vault's first. -/
+def below : Stm :=
+  let by_ := at_ Out.oKind
+  let deep : E := w1 (dat dDeep)
+  let to (i : Nat) (s : Stm) : Stm := .unless (le deep (lit i)) s
+  .all <| [
+    must 1270 (le (lit (dDeep + 2)) ixl), must 1340 (ne deep 0), must 1340 (le deep (lit mostBelow)), must 1270 (eq (at_ countAt) (deep + 6)), isSystem 1271 (acct 2), put Out.oKind (w1 (dat dBy)), must 1272 (le by_ (lit Out.kRuns)), nonzero 1272 32 (dat dTo),
+    put xFrom (acct 3), put xAt (dat (dDeep + 1)), put xLeft (ixl - lit (dDeep + 1)), brought, put xAt (at_ xBytes), put xLeft (at_ xLen),
+    copy 32 (lit zState) (dat dRoot) 0, put zInbox (w8 (dat dInbox)), copy 32 (lit Out.oName) (dat dVault)] ++ (List.range mostBelow).map (fun i => to i (into i)) ++ [
+    Crossing.next 1273 Out.dI 1, put Out.dI (w1 (at_ Out.dI)), must 1273 (le (at_ Out.dI) 1), .call Crossing.fAccount,
+    -- What its holder signs names the ledger that it is in.
+    put Out.oPaid 0, put xVault (lit Out.oName - lit aKey), put xKey (dat dTo - lit aKey), put xAmount 0, zero 64 (lit Out.oVk), put Out.oSys (acct 4),
+    .ite (eq by_ (lit Out.kSelf)) (itself (at_ Out.dI) (acct 4)) <| .all [.ite (eq (at_ Out.dI) 0) Out.account (unmade (at_ Out.dI)), .call Out.fTakes],
+    putName 1 "SSQEBELO", hash (lit bItem) [(lit (nameAt 1), 8), (lit Out.oName, 32), (lit Out.oKey, 32)], shared_ (acct 5)] ++
+    (List.range mostBelow).map (fun i => .unless (eq (at_ bSeen) 1) <| to i (counted i (acct (6 + i)))) ++ [
+    begun, become .skip]
 
 /-- One update of a treasury's circuit, on from the count that the steps before left. Its owner signs in the transaction for the counts and for whether it is the last. Account: the instructions sysvar. -/
 def update : Stm := .all [
@@ -332,7 +399,7 @@ def shut : Stm := .all [
 
 /-! ## The program -/
 
-def handlers : List (Nat × Stm) := [(opClose, shut), (opOpen, open_), (opItems, items), (opCertify, certify), (opAccount, account_), (opStep, step),
+def handlers : List (Nat × Stm) := [(opClose, shut), (opOpen, open_), (opItems, items), (opCertify, certify), (opAccount, account_), (opStep, step), (opBelow, below),
   (Consent.opOpen, consent), (Consent.opItems, Consent.items), (Consent.opClose, Consent.shut)]
 
 /-- Those that are not the vault's: the entry and these. They call functions of the vault's by the numbers these have there. -/

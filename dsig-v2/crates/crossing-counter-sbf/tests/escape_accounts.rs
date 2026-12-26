@@ -6,8 +6,8 @@
 
 use dsig_field::keccak::digest50_framed;
 use dsig_solana_wire::bridge_vault as v;
-use dsig_solana_wire::claim_run::{BRIDGE, book_vk, bytes, dg};
-use dsig_solana_wire::crossing::{BELOW, marked};
+use dsig_solana_wire::claim_run::{BRIDGE, book_vk, bytes, child, dg};
+use dsig_solana_wire::crossing::{BELOW, marked, name_along};
 use dsig_solana_wire::escape_item::{self as item, ACCOUNT_SEED, Account as Leaves, GUEST, PINS, account_id, exit_tx, pinned_name};
 use dsig_solana_wire::keccak::{HostKeccak256 as H, Keccak256Oracle};
 use dsig_solana_wire::ledger_run::{Dg, EMPTY_DATA, KEY_PATH, LAST_KEY, SHOWN, SIG_SUM, ZERO, chain_from, compress, digit_sum, salted, start_of, wide};
@@ -481,4 +481,128 @@ fn ids_are_apart() {
     let k = bytes(&KEY);
     let ids = [account_id(&H, &KEY), H.keccak256_slices(&[b"SSQEPNDM", k]), *k];
     assert!(ids[0] != ids[1] && ids[0] != ids[2]);
+}
+
+/// An account of a ledger inside another, where a child's own record has so many lamports.
+struct Child {
+    key: Dg,
+    /// What the ledger above holds for it.
+    port: u64,
+    root: [u8; 32],
+    opened: Vec<Vec<u8>>,
+}
+const STEPS: (Dg, Dg) = ([51, 5, 5, 5], [52, 5, 5, 5]);
+
+impl Child {
+    fn new(n: u64, port: u64, records: &[[Dg; 6]]) -> Self {
+        let (root, opened) = state_of(records);
+        Child { key: [90 + n, 6, 6, 6], port, root, opened }
+    }
+    fn record(&self) -> [Dg; 6] {
+        [self.key, child::vk(&STEPS.0, &STEPS.1), [5, 3, 0, 0], ZERO, dg(&self.root), [1, self.port, 0, 0]]
+    }
+    fn down<'a>(&self, opening: &'a [u8]) -> item::Down<'a> {
+        item::Down { opening, program: STEPS.0, tree: STEPS.1, inbox: INBOX }
+    }
+}
+
+/// Who asks, for an account that `way` leads to.
+struct Asked<'a> {
+    way: Vec<item::Down<'a>>,
+    keys: Vec<Dg>,
+    opening: &'a [u8],
+    by: u8,
+    to: Address,
+    shows: Vec<u8>,
+}
+
+impl Net {
+    fn name(&self, keys: &[Dg]) -> [u8; 32] { name_along(self.vault.as_array(), &keys.iter().map(|k| *bytes(k)).collect::<Vec<_>>()) }
+
+    fn below(&mut self, a: &Asked<'_>, key: &Dg, first: Vec<Instruction>, shown: AccountMeta, extra: &[&Keypair]) -> Result<Address, Option<u32>> {
+        self.salt += 1;
+        let (me, p) = (self.payer.pubkey(), pins());
+        let find = |seeds: &[&[u8]]| Address::find_program_address(seeds, &PROGRAM).0;
+        let at = find(&[ACCOUNT_SEED, me.as_ref(), &self.salt.to_le_bytes()]);
+        let id = item::below_id(&H, &self.name(&a.keys), key);
+        let ask = Leaves { by: a.by, vault: self.vault.as_array(), root: &self.root, inbox: INBOX, pins: &p, to: a.to.as_array(), opening: a.opening, unmade: None };
+        let all = ask.below(&a.way, &a.shows);
+        let mut from = SYSTEM;
+        let data = if a.way.len() == 1 { ask.below_data(self.salt, 1, Ok(&all)) } else {
+            from = Address::new_from_array([0xBB; 32]);
+            self.svm.set_account(from, Account { lamports: 1 << 30, data: [&[9; 5][..], &all].concat(), owner: SYSTEM, executable: false, rent_epoch: u64::MAX }).unwrap();
+            ask.below_data(self.salt, a.way.len() as u8, Err((5, all.len() as u32)))
+        };
+        let mut accounts = vec![signer(me), rw(at), ro(SYSTEM), ro(from), shown, rw(find(&[item::SHARE_SEED, self.vault.as_ref(), &self.root, &id]))];
+        accounts.extend((1..=a.keys.len()).map(|n| rw(find(&[item::COUNT_SEED, self.vault.as_ref(), &self.root, &self.name(&a.keys[..n])]))));
+        println!("BELOW, {} deep: {} units", a.way.len(), self.send(first, PROGRAM, accounts, data, extra)?);
+        Ok(at)
+    }
+}
+
+/// Whoever has an account in a ledger below leaves with it, one ledger down or three, by a key that signs for that ledger. The account that holds for them is no item.
+#[test]
+fn an_account_of_a_ledger_below_leaves() {
+    let ann = Keypair::new_from_array([1; 32]);
+    let hers = dg(ann.pubkey().as_ref());
+    let (vk_, tag, cm, _) = kind(SIGNER);
+    let third = Child::new(3, 2 * HELD, &[keyed(vk_, tag, cm)]);
+    let second = Child::new(2, 3 * HELD, &[third.record()]);
+    let first = Child::new(1, 4 * HELD, &[bare(hers, HELD), second.record(), keyed(vk_, tag, cm)]);
+    let mut n = Net::frozen(&[first.record(), notes(), keyed(vk_, tag, cm)]);
+    let top = n.opened[0].clone();
+    let signs = AccountMeta::new_readonly(ann.pubkey(), true);
+    let one = |to| Asked { way: vec![first.down(&top)], keys: vec![first.key], opening: &first.opened[0], by: SELF, to, shows: vec![] };
+    let at = n.below(&one(TO), &hers, vec![], signs.clone(), &[&ann]).unwrap();
+    let id = item::below_id(&H, &n.name(&[first.key]), &hers);
+    // A receipt that was lost can be had again, for the same recipient, and is counted once.
+    n.close(at);
+    assert_eq!(n.below(&one(EVE), &hers, vec![], signs.clone(), &[&ann]), Err(Some(1333)));
+    let at = n.below(&one(TO), &hers, vec![], signs.clone(), &[&ann]).unwrap();
+    n.pays(at, &id, &TO, HELD);
+
+    // Two ledgers further, under a key whose account has the same address in all of them: what is signed for one is for no other.
+    let keys = vec![first.key, second.key, third.key];
+    let deep = Asked { way: vec![first.down(&top), second.down(&first.opened[1]), third.down(&second.opened[0])], keys: keys.clone(), opening: &third.opened[0], by: SIGNER, to: TO, shows: vec![0] };
+    let name = n.name(&keys);
+    for other in [*n.vault.as_array(), n.name(&keys[..1]), n.name(&keys[..2])] {
+        assert_eq!(n.below(&deep, &KEY, vec![signed(&holder(), &consent(&other, &KEY, TO.as_array()))], ro(SYSVAR), &[]), Err(Some(707)));
+    }
+    let at = n.below(&deep, &KEY, vec![signed(&holder(), &consent(&name, &KEY, TO.as_array()))], ro(SYSVAR), &[]).unwrap();
+    n.pays(at, &item::below_id(&H, &name, &KEY), &TO, HELD);
+
+    // The ledger's own account is under a key that nobody signs for, and an account of a key is no ledger, whatever its commitment.
+    let p = pins();
+    let m = vec![signed(&holder(), &consent(n.vault.as_array(), &first.key, EVE.as_array()))];
+    assert_eq!(n.open(m, |n, s| n.asks(0, SIGNER, &p, &EVE, None).data(s, &[0]), Some(ro(SYSVAR)), &[]), Err(Some(707)));
+    let theirs = n.opened[2].clone();
+    let not = Asked { way: vec![first.down(&theirs)], keys: vec![KEY], ..one(TO) };
+    assert_eq!(n.below(&not, &hers, vec![], signs, &[&ann]), Err(Some(1322)));
+}
+
+/// Whoever begins a ledger says what is in it. One whose accounts have more than the ledger above holds for it pays that much out and no more: the rest of the vault is others'.
+#[test]
+fn a_ledger_below_pays_no_more_than_is_held_for_it() {
+    let keys: Vec<Keypair> = (1..4).map(|i| Keypair::new_from_array([i; 32])).collect();
+    let recs: Vec<_> = keys.iter().map(|k| bare(dg(k.pubkey().as_ref()), HELD)).collect();
+    for outer in [false, true] {
+        // Outside, the ledger that is too poor is the one between; inside, the one that they are in.
+        let inner = Child::new(2, if outer { 9 * HELD } else { 2 * HELD + 1 }, &recs);
+        let top_ = Child::new(1, if outer { 2 * HELD + 1 } else { 9 * HELD }, &[inner.record()]);
+        let mut n = Net::frozen(&[top_.record()]);
+        let top = n.opened[0].clone();
+        let ask = |n: &mut Net, i: usize| {
+            let key = dg(keys[i].pubkey().as_ref());
+            let a = Asked { way: vec![top_.down(&top), inner.down(&top_.opened[0])], keys: vec![top_.key, inner.key], opening: &inner.opened[i], by: SELF, to: TO, shows: vec![] };
+            n.below(&a, &key, vec![], AccountMeta::new_readonly(keys[i].pubkey(), true), &[&keys[i]]).map(|at| (at, item::below_id(&H, &n.name(&a.keys), &key)))
+        };
+        for i in [0, 1] {
+            let (at, id) = ask(&mut n, i).unwrap();
+            n.pays(at, &id, &TO, HELD);
+        }
+        assert_eq!(ask(&mut n, 2), Err(Some(1331)));
+        // The first again is the receipt that is there, which the vault has paid.
+        let (at, id) = ask(&mut n, 0).unwrap();
+        assert_eq!(n.escape(at, &id, &TO), Err(Some(22)));
+    }
 }
