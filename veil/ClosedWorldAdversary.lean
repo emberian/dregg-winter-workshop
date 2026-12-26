@@ -3,7 +3,7 @@ import ClosedWorld.AdversarialVault
 
 /-! `closed-world-adversary TOKEN.so MODE ...`: a vault among people who send anything (`ClosedWorld.AdversarialVault`), on the program that Lean writes. `TOKEN.so` is the token program that stakes are held with.
 
-* `answers`: what the program says to each thing that mallory could send in three states, as it is; `answers:N`, what it says without its check `N`.
+* `answers`: what the program says to each thing that mallory could send in five states, as it is; `answers:N`, what it says without its check `N`.
 * `sweep`: each of those with each change to its accounts and its words; `far` puts every account that there is in the place of each, and not mallory's alone. `sweep:N` is on the program without its check `N`.
 * `faults`: the sweep on each program of `planted`, in all of which something has to be found; and on a vault that was opened without an end.
 * `census:N,N,...`: the same for these checks, one line each.
@@ -39,10 +39,10 @@ def told (r : Option (Nat × String × List String) × Lived) : IO Unit := do
 /-- What the program says to each thing that mallory could send in some states, sent as it is. An attack that is refused elsewhere than it is meant to be tells nothing. -/
 def answers (elf token : ByteArray) : IO Unit := do
   let w ← IO.ofExcept ((begin_ elf token terms).mapError IO.userError)
-  for (says, w) in ← IO.ofExcept ((states terms w).mapError IO.userError) do
+  for (says, kinds, w) in ← IO.ofExcept ((states terms w).mapError IO.userError) do
     IO.println s!"{says}:"
     for (_, f) in plans terms w 1000 do
-      for p in f () do
+      for p in (f ()).filter fun p => kinds.any (p.what.startsWith ·) do
         let said := match p.txs.foldlM Vault.Sent_.go p.c with
           | .error e => e
           | .ok c => match taken terms ⟨w, false⟩ p c with | .ok _ => "taken" | .error e => s!"TAKEN, {e}"
@@ -54,7 +54,7 @@ def sweep (elf token : ByteArray) (t : Vault.Terms) (far : Bool) : Nat × List S
   let w ← match begin_ elf token t with | .ok w => w | .error e => return (0, [e])
   let l ← match states t w with | .ok l => l | .error e => return (0, [e])
   let had := hadBy w
-  let all := l.flatMap fun (says, w) => (plans t w 1000).flatMap fun (_, f) => (f ()).map fun p => (says, w, p)
+  let all := l.flatMap fun (says, kinds, w) => (plans t w 1000).flatMap fun (_, f) => ((f ()).filter fun p => kinds.any (p.what.startsWith ·)).map fun p => (says, w, p)
   let one (says : String) (w : World) (p : Plan) : Option String := (wrongs t had w p).map fun e => s!"{says}; {p.what}: {(e.take 300).toString}"
   let whose (w : World) := if far then strangers w else hers
   -- What is sent of each: as it is, in the first round, and changed in the second.
@@ -75,7 +75,7 @@ def sweep (elf token : ByteArray) (t : Vault.Terms) (far : Bool) : Nat × List S
 /-- Checks without which somebody gets what is not theirs, or the vault what it may not have, and what each is for. -/
 def planted : List (Nat × String) := [
   (131, "a quorum signed"), (121, "the roster is the committee's"), (122, "the signatures were the runtime's to check"), (270, "the batch is this vault's"), (275, "an exit is claimed once"),
-  (341, "the account is in the settled state"), (352, "a place is paid once"), (553, "the entry is this vault's"), (592, "what a batch took does not go back"), (583, "the lease is over")]
+  (341, "the account is in the settled state"), (352, "a place is paid once"), (553, "the entry is this vault's"), (592, "what a batch took does not go back"), (14, "a vault that lives gives nothing back"), (276, "who paid for a record has it back"), (476, "the proof is of the state after"), (478, "the proof is of the total"), (479, "the proof is of the exits"), (728, "a stake is its owner's to change"), (743, "a stake is its owner's to take out"), (754, "a stake goes where its owner said"), (758, "a stake waits"), (583, "the lease is over")]
 
 /-- The program with one check less, and what is found in it. -/
 def swept (n : Nat) (token : ByteArray) : Nat × List String := match buildWithout n with

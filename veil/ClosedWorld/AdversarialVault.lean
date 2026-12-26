@@ -198,7 +198,13 @@ def plans (t : Terms) (w : World) (n : Nat) : List (Nat × (Unit → List Plan))
        [⟨"a settlement by another roster", h, txs, [], some v, false⟩,
         ⟨"a settlement with signatures of another batch", h', last txs' fun is => (Pubkey.ed25519Precompile, [], Sign.shown old) :: is.drop 1, [], some v, false⟩,
         ⟨"a settlement on the word of an account of mallory's", h'.put (key 65) ⟨10 ^ 9, forgedWord ((t.seats.take t.quorum).map fun s => ({ s with secret := 1 }, shown.getD .empty)), foreign, false⟩,
-          last txs' fun is => (is.drop 1).map fun (q, l, d) => (q, l.map named, d), [], some v, false⟩])
+          last txs' fun is => (is.drop 1).map fun (q, l, d) => (q, l.map named, d), [], some v, false⟩]) ++
+      -- A quorum that lies: it signs a header that says something else than the proof does.
+      (let (h, txs) := settlement t c b mallory (t.seats.take t.quorum)
+       [(hPre, "state before"), (hPost, "state after"), (hInbox, "count of entries"), (hChain, "chain of entries"), (hExits, "exits"), (hTotal, "total"), (hTrail, "trail")].filterMap fun (o, says) =>
+        txs.getLast?.bind fun x => x.is.getLast?.map fun (q, l, d) =>
+          let d := d.set! o (d.get! o ^^^ 1)
+          ⟨s!"a settlement whose quorum lies about the {says}", h, txs.dropLast ++ [{ x with is := [(Pubkey.ed25519Precompile, [], Sign.shown ((t.seats.take t.quorum).map (·, certOf (d.extract 1 443)))), (q, l, d)] }], [], some v, true⟩)
   -- A committee that is mallory alone, after the present one, by her own signatures.
   let v := Chain.data c vault
   let hands := fun () =>
@@ -210,7 +216,7 @@ def plans (t : Terms) (w : World) (n : Nat) : List (Nat × (Unit → List Plan))
     call ⟨"FREEZE", [rw vault], ⟨#[60]⟩⟩]
   let robs := fun () => [call ⟨"CLAIM on the other vault's batch", [rw vault, rw (batch2 0), rw mallory, rw mallory], ⟨#[35]⟩ ++ claimData booty⟩ [13],
     call ⟨"RECLAIM of the other vault's entry", [rw vault, rw (entry2 0), rw mallory, rw mallory], ⟨#[61]⟩⟩]
-  let stakes := fun () => [call (bondCall c villain purse villain 300) [1], call (bondCall c villain purse ann 50) [1], call (unbondCall c villain (atRisk c villain)) [1], call (releaseCall c villain purse),
+  let stakes := fun () => [call (bondCall c villain purse villain 300) [1], call (bondCall c villain purse ann 50) [1], call (unbondCall c villain (atRisk c villain)) [1], call (releaseCall c villain purse), call (unbondCall c ann (atRisk c ann)) [1], call (releaseCall c ann annPurse), call { bondCall c ann purse ann 0 with what := "STAKER_BOND of ann's stake" } [1],
     ofCall c (slashCall c villain) [] [(Pubkey.ed25519Precompile, [], Sign.shown twoBlocks)], ofCall c (slashCall c ann) [] [(Pubkey.ed25519Precompile, [], Sign.shown twoBlocks)]]
   -- Lamports are at the same place in the data of a claim, and in the opening of a plain escape.
   let due (l : World → List Call) : Unit → List Plan := fun () => (l w).map fun x => call x (if x.data.size = claimLen then [cAmount] else if x.data.size = 2 + openingLen then [2 + 96 + 72, 2 + 96 + 64] else [])
@@ -281,8 +287,21 @@ def harmed (before after : Chain) : Option String :=
   let bridged (k : Pubkey) : Bool := ownerIs before k program || ownerIs after k program
   let purses := [("alice", alice), ("nest", nest), ("the settler", carrier), ("a stranger", stranger), ("the vault's authority", authority), ("ann", ann)]
   (purses.findSome? fun (n, k) => if after.lamports k < before.lamports k && !bridged k then some s!"{n} has {before.lamports k - after.lamports k} lamports less" else none) <|>
-  (if tokensIn after annPurse < tokensIn before annPurse then some "ann has fewer tokens" else none) <|>
-  (if atRisk after ann < atRisk before ann then some "ann's stake is less" else none)
+  (if tokensIn after annPurse + atRisk after ann < tokensIn before annPurse + atRisk before ann then some "ann has fewer tokens, in hand and at stake" else none) <|>
+  -- Ann signs nothing here: her stake stays in the table, and where it goes back to, its key and whom it stands behind are as she said.
+  (match stakeAt before ann, stakeAt after ann with
+    | some r, some r' => if r.extract Stakers.sKey sUnbonding != r'.extract Stakers.sKey sUnbonding then some "ann's stake was changed without her" else none
+    | _, _ => none) <|>
+  -- A stake on its way out is at risk until its slot.
+  ([ann, villain].findSome? fun k => (stakeAt before k).bind fun r =>
+    let left := ((stakeAt after k).map (word64 · sUnbonding)).getD 0
+    if left < word64 r sUnbonding && word64 r sRelease ≥ before.slot && (((stakeAt after k).map (·.get! sConvicted)).getD 0 == 0) then some "a stake was released before its time" else none)
+
+/-- The record of an entry or a batch is gone, and who paid for it does not have what was in it. -/
+def unpaidRent (w : World) (after : Chain) : Option String :=
+  let gone := ((List.range (field w.c vDeposits)).map fun i => (entryAt i, dPayer)) ++ (List.range (field w.c vSeq)).map fun i => (batchAt i, bPayer)
+  let gone := gone.filterMap fun (k, o) => if after.lamports k = 0 && w.c.lamports k != 0 then (Pubkey.ofBytes? (dg (Chain.data w.c k) o)).map (·, w.c.lamports k) else none
+  gone.findSome? fun (who, n) => if theirs.contains who || after.lamports who ≥ w.c.lamports who + n then none else some s!"a record went, and who paid for it is {w.c.lamports who + n - after.lamports who} lamports short" 
 
 /-- The vault does not have what it says that it owes. -/
 def short (rent : Nat) (c : Chain) : Option String :=
@@ -357,9 +376,10 @@ def swept (before after : Chain) : Chain :=
 def taken (t : Terms) (L : Life) (p : Plan) (c : Chain) : Except String Life := do
   let w := L.w
   let c' := swept p.c c
-  if let some e := harmed p.c c <|> short w.rent c' then throw e
+  if let some e := harmed p.c c <|> unpaidRent w c' <|> short w.rent c' then throw e
   let late : Bool := w.c.slot > field w.c vSettled + field w.c vLease + field w.c vWindSlots
   let frozen (c : Chain) := (Chain.data c vault).get! vFrozen
+  if frozen c' = 0 && (field c' vReclaimed != 0 || field c' vEscaped != 0) then throw "a vault that lives paid what only a frozen one pays"
   if frozen c' != frozen w.c && !late then throw "the vault is frozen before its time"
   if fixedPart c' == fixedPart w.c then
     let entries := w.entries ++ arrived w c'
@@ -489,8 +509,9 @@ def wrongs (t : Terms) (had : Nat) (w : World) (p : Plan) : Option String := do
 /-- What of mallory's addresses there is at first. -/
 def hadBy (w : World) : Nat := ((theirs ++ [mule, husk]).map w.c.lamports).foldl (· + ·) 0
 
-/-- Some states of a life: entries wait; mallory has a stake, and a batch has exits; and the vault is frozen, with a batch's exits and an entry still to be paid. -/
-def states (t : Terms) (w : World) : Except String (List (String × World)) := do
+/-- Some states of a life: entries wait; mallory has a stake, and a batch has exits; the vault is frozen, with a batch's exits and an entry still to be paid; one exit of the batch
+is left, and two stakes are on their way out; and these have waited. With each state what is sent in it, by how it begins: in the last two what they are for. -/
+def states (t : Terms) (w : World) : Except String (List (String × List String × World)) := do
   let go (w : World) (l : List Move) : Except String World := l.foldlM (fun w m => match step t w m with
     | some v => match v.refused with | some e => .error e | none => .ok v
     | none => .error s!"{tell w m}: it does not go through") w
@@ -499,7 +520,14 @@ def states (t : Terms) (w : World) : Except String (List (String × World)) := d
   let c ← labelled x.what (one.c.send mule [(program, x.accounts, x.data)])
   let two ← go { one with c } [.round, .exits 0 5, .exits 1 6, .down, .round, .sends 0 0 7]
   let three ← go two [.freeze]
-  return [("entries wait", one), ("a batch has exits", two), ("the vault is frozen", three)]
+  let sent (c : Chain) (x : Call) : Except String Chain := labelled x.what (c.send mule [(program, x.accounts, x.data)])
+  let c ← (((ofExits two).filter (·.what.startsWith "CLAIM")).dropLast).foldlM sent two.c
+  let c ← sent c (unbondCall c ann 500)
+  let c ← sent c (unbondCall c villain 300)
+  let four := { two with c }
+  let five := { four with c := { c with slot := c.slot + 3 * epochSlots + 20 } }
+  let few := ["CLAIM", "LAND", "STAKER"]
+  return [("entries wait", [""], one), ("a batch has exits", [""], two), ("the vault is frozen", [""], three), ("one exit is left, and stakes leave", few, four), ("stakes have waited", ["STAKER"], five)]
 
 /-- The life with that number. -/
 def lifeOf (t : Terms) (w : World) (tries seed : Nat) : Lived :=

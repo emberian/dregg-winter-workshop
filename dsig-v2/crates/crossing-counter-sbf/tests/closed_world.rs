@@ -16,7 +16,7 @@ fn whatever_is_sent_nobody_else_has_less() {
     ends_well("sweep");
 }
 
-/// The same finds what is wrong with the program when one of its checks is taken out, for ten of them, and with a vault that was opened without an end.
+/// The same finds what is wrong with the program when one of its checks is taken out, for nineteen of them, and with a vault that was opened without an end.
 #[test]
 #[ignore = "needs the program that lake builds"]
 fn a_check_that_is_missing_is_found() {
