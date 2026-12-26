@@ -50,7 +50,7 @@
 //! `dsig_solana_wire::note_out` says, pays what the spend moves out, and keeps the two nullifiers.
 
 use dsig_solana_wire::ledger_run::Crossing;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::OnceLock;
 
 use dreggference_wire::pool_spend::{QuadStep, quad_node_hash};
@@ -643,7 +643,9 @@ pub fn clear_on(key: &ShieldedKey, venue: PublicVenue<'_>, offers: &[Offer], fee
 fn clear_words(key: &ShieldedKey, m: [i64; 2], rate: &Rate, back: &Hash, slots: &[(Hash, Hash)]) -> Vec<u64> {
     let [a, b] = m;
     let side = |d: i64, slack: u64| [d.max(0) as u64, d.min(0).unsigned_abs(), slack];
-    let mut p = [words(&note_asset(NATIVE)), words(&note_asset(key.asset))].concat();
+    let mut p = Vec::with_capacity(23 + 8 * key.slots());
+    p.extend(words(&note_asset(NATIVE)));
+    p.extend(words(&note_asset(key.asset)));
     p.extend(rate);
     p.extend(side(a, key.slack[0]));
     p.extend(side(b, key.slack[1]));
@@ -651,7 +653,8 @@ fn clear_words(key: &ShieldedKey, m: [i64; 2], rate: &Rate, back: &Hash, slots: 
     p.extend(words(back));
     for i in 0..key.slots() {
         let (x, y) = slots.get(i).copied().unwrap_or(([0; 32], [0; 32]));
-        p.extend([words(&x), words(&y)].concat());
+        p.extend(words(&x));
+        p.extend(words(&y));
     }
     p
 }
@@ -689,7 +692,7 @@ fn clear_witness(key: &ShieldedKey, m: [i64; 2], rate: &Rate, slots: &[(Offer, u
             t.at_most(worth, most);
             let paid = t.divide(taken, num, den)?;
             let give = t.select(o.sell, b, a);
-            t.sponge(NOTE_TAG, &[&give[..], &[left], &owner, &none, &salt_in].concat());
+            t.sponge_parts(NOTE_TAG, &[&give, &[left], &owner, &none, &salt_in]);
             paid
         } else {
             t.word(mask(live != fill));
@@ -699,9 +702,9 @@ fn clear_witness(key: &ShieldedKey, m: [i64; 2], rate: &Rate, slots: &[(Offer, u
         // `lotM`.
         let taken = if i == 0 && fill { take } else { o.amount };
         let (give, want) = (t.select(o.sell, b, a), t.select(o.sell, a, b));
-        let tag = t.sponge(TERMS_TAG, &[&owner[..], &[o.least], &salt_out, &want].concat());
-        t.sponge(NOTE_TAG, &[&give[..], &[o.amount], &owner, &tag, &salt_in].concat());
-        t.sponge(NOTE_TAG, &[&want[..], &[paid], &owner, &none, &salt_out].concat());
+        let tag = t.sponge_parts(TERMS_TAG, &[&owner, &[o.least], &salt_out, &want]);
+        t.sponge_parts(NOTE_TAG, &[&give, &[o.amount], &owner, &tag, &salt_in]);
+        t.sponge_parts(NOTE_TAG, &[&want, &[paid], &owner, &none, &salt_out]);
         let [gives] = t.select(fill, [taken], [0]);
         let [gets] = t.select(fill, [paid], [0]);
         let moved = [t.select(o.sell, [0], [gives]), t.select(o.sell, [gives], [0]), t.select(o.sell, [gets], [0]), t.select(o.sell, [0], [gets])];
@@ -1039,6 +1042,18 @@ pub struct ShieldedLeg {
 }
 
 impl Op {
+    /// Nullifiers and new commitments in ledger order, for construction and replay.
+    fn changes(&self) -> (Vec<Hash>, Vec<Hash>) {
+        match self {
+            Op::Shield { notes, .. } => (vec![], notes.iter().map(DrgPool5Note::commitment).collect()),
+            Op::Swap(s) => (s.intents.iter().flat_map(|x| x.nullifiers).collect(), s.made()),
+            Op::Flow(f) => (f.nullifiers(), f.made()),
+            Op::Bought(buys) => (vec![], buys.iter().map(|(b, paid)| b.note(*paid).commitment()).collect()),
+            Op::Exit { spend, .. } | Op::Pay { spend, .. } | Op::Renew { spend, .. } => (spend.nullifiers.to_vec(), spend.made.to_vec()),
+            Op::Consolidate { consolidation, .. } => (consolidation.active_nullifiers(), vec![consolidation.out_cm]),
+        }
+    }
+
     /// Carry it out on `view`, with its proofs checked: what the account moves.
     #[allow(clippy::too_many_arguments)]
     fn apply(
@@ -1415,8 +1430,8 @@ pub struct Shielded {
     inst: Root,
     address: Root,
     tree: SparsePool5Tree,
-    /// The notes' commitments, in the tree's order.
-    leaves: Vec<Hash>,
+    /// The first position for each commitment. The tree retains every occurrence.
+    first: HashMap<Hash, u32>,
     view: View,
     /// Every nullifier block's full tree, for the openings and insertions of legs.
     archive: RoutedArchive,
@@ -1444,7 +1459,7 @@ impl Shielded {
         let mut view = View::new(born);
         view.close();
         let tree = SparsePool5Tree::new(POOL5_QUAD_DEPTH).expect("the pool's depth");
-        Shielded { key, inst, address, tree, leaves: Vec::new(), view, archive: RoutedArchive::starting(LADDER, born) }
+        Shielded { key, inst, address, tree, first: HashMap::new(), view, archive: RoutedArchive::starting(LADDER, born) }
     }
 
     /// The current note root from the append frontier, including the empty tree.
@@ -1468,9 +1483,7 @@ impl Shielded {
             return Err("more roots than the account keeps".into());
         }
         let mut s = Self::new(key, inst, address, slot);
-        s.view.add(leaves.iter().copied())?;
-        leaves.iter().try_for_each(|c| s.tree.insert(*c).map(|_| ()).ok_or("a note the tree does not take"))?;
-        s.leaves = leaves.to_vec();
+        s.add_notes(leaves)?;
         s.view.anchors = anchors;
         let born = s.view.nullifiers.start();
         for (nf, at) in spent {
@@ -1515,7 +1528,18 @@ impl Shielded {
 
     /// Where the note with this commitment is.
     pub fn find(&self, cm: &Hash) -> Option<u32> {
-        self.leaves.iter().position(|l| l == cm).map(|i| i as u32)
+        self.first.get(cm).copied()
+    }
+
+    fn add_notes(&mut self, cms: &[Hash]) -> Result<(), String> {
+        self.view.add(cms.iter().copied())?;
+        self.first.reserve(cms.len());
+        for &cm in cms {
+            let (at, _) = self.tree.insert(cm).ok_or("a note the tree does not take")?;
+            self.first.entry(cm).or_insert(at);
+        }
+        debug_assert_eq!(self.tree.root(), self.view.notes.root());
+        Ok(())
     }
 
     /// Prove that `owned`, a note of this account, becomes `made` and `out` lamports.
@@ -1539,7 +1563,11 @@ impl Shielded {
 
     /// The part of the state that answers for the closed nullifier blocks `blocks`.
     fn part(&self, blocks: &[Block]) -> View {
-        View { nullifiers: self.view.nullifiers.prune(blocks), ..self.view.clone() }
+        View {
+            notes: self.view.notes.clone(),
+            anchors: self.view.anchors.clone(),
+            nullifiers: self.view.nullifiers.prune(blocks),
+        }
     }
 
     /// Close every nullifier epoch before the one of `slot`.
@@ -1550,62 +1578,66 @@ impl Shielded {
         Ok(())
     }
 
-    /// The history of each of `nfs` in a leg at `slot`, and the closed blocks that leg reads or writes: those of the rollover to
-    /// its epoch and the covers. `Err` if a note was spent before.
-    fn history(&self, nfs: &[Hash], slot: u64) -> Result<(Vec<Routed>, Vec<Block>), String> {
-        // Routing changes only the view and archive. The sparse tree and
-        // previous commitments stay with the account.
+    /// Advance and record the spends once, retaining both their witnesses and the resulting state.
+    fn stage(&self, nfs: &[Hash], slot: u64) -> Result<(Self, Vec<Routed>, Vec<Block>), String> {
         let (mut view, mut archive) = (self.view.clone(), self.archive.clone());
         let epoch = self.key.epoch(slot);
         let mut blocks = closing(LADDER.levels, self.view.nullifiers.epoch(), epoch);
         view.advance(epoch)?;
         archive.advance_to(epoch);
         let (born, now) = (view.nullifiers.start(), view.nullifiers.epoch());
-        let mut out = Vec::new();
+        // Every locally generated spend has the same birth and horizon.
+        if !nfs.is_empty() {
+            blocks.extend(cover(LADDER.levels, born, now));
+        }
+        let mut out = Vec::with_capacity(nfs.len());
         for nf in nfs {
             let tx = archive.spend(nf, born, now).ok_or("a note spent before")?;
-            blocks.extend(cover(LADDER.levels, tx.born, tx.horizon));
             view.nullifiers.accept(&tx).map_err(|e| format!("a note spent before, or its history: {e:?}"))?;
             let inserts = archive.insert(&tx).map_err(|e| format!("a nullifier's insertion: {e:?}"))?;
-            let r = Routed { inserts, tx };
-            view.spend(&[*nf], core::slice::from_ref(&r))?;
-            out.push(r);
+            view.nullifiers.commit(&tx, &inserts).map_err(|e| format!("a nullifier's insertion: {e:?}"))?;
+            out.push(Routed { inserts, tx });
         }
-        Ok((out, blocks))
+        // Copy the note state only once all spends have succeeded.
+        let next = Self {
+            key: self.key,
+            inst: self.inst,
+            address: self.address,
+            tree: self.tree.clone(),
+            first: self.first.clone(),
+            view,
+            archive,
+        };
+        Ok((next, out, blocks))
+    }
+
+    #[cfg(test)]
+    fn history(&self, nfs: &[Hash], slot: u64) -> Result<(Vec<Routed>, Vec<Block>), String> {
+        self.stage(nfs, slot).map(|(_, routed, blocks)| (routed, blocks))
     }
 
     /// Follow a leg the ledger took at `slot`: what every operator does with a leg it reads.
     pub fn follow(&self, op: &Op, routed: &[Routed], slot: u64) -> Result<Shielded, String> {
-        let (nfs, cms): (Vec<Hash>, Vec<Hash>) = match op {
-            Op::Shield { notes, .. } => (vec![], notes.iter().map(DrgPool5Note::commitment).collect()),
-            Op::Swap(s) => (s.intents.iter().flat_map(|x| x.nullifiers).collect(), s.made()),
-            Op::Flow(f) => (f.nullifiers(), f.made()),
-            Op::Bought(buys) => (vec![], buys.iter().map(|(b, paid)| b.note(*paid).commitment()).collect()),
-            Op::Exit { spend, .. } | Op::Pay { spend, .. } | Op::Renew { spend, .. } => (spend.nullifiers.to_vec(), spend.made.to_vec()),
-            Op::Consolidate { consolidation, .. } => (consolidation.active_nullifiers(), vec![consolidation.out_cm]),
-        };
-        self.took(&nfs, routed, cms, slot)
-    }
-
-    /// The account after a leg at `slot` that spends `nfs`, whose histories are `routed`, and makes the notes `cms`.
-    fn took(&self, nfs: &[Hash], routed: &[Routed], cms: Vec<Hash>, slot: u64) -> Result<Shielded, String> {
+        let (nfs, cms) = op.changes();
         let mut next = self.clone();
         next.advance(slot)?;
-        next.view.spend(nfs, routed)?;
+        next.view.spend(&nfs, routed)?;
         for r in routed {
             next.archive.insert(&r.tx).map_err(|e| format!("a nullifier's insertion: {e:?}"))?;
         }
-        next.view.add(cms.iter().copied())?;
-        cms.iter().try_for_each(|c| next.tree.insert(*c).map(|_| ()).ok_or("a note the tree does not take"))?;
-        next.leaves.extend(cms);
-        next.view.close();
-        debug_assert_eq!(next.tree.root(), next.view.notes.root());
-        Ok(next)
+        next.finish(&cms)
     }
 
-    fn made(&self, op: Op, nfs: &[Hash], moved: [i64; 2], slot: u64) -> Result<Made, String> {
-        let (routed, blocks) = self.history(nfs, slot)?;
-        let after = self.follow(&op, &routed, slot)?;
+    fn finish(mut self, cms: &[Hash]) -> Result<Self, String> {
+        self.add_notes(cms)?;
+        self.view.close();
+        Ok(self)
+    }
+
+    fn made(&self, op: Op, moved: [i64; 2], slot: u64) -> Result<Made, String> {
+        let (nfs, cms) = op.changes();
+        let (next, routed, blocks) = self.stage(&nfs, slot)?;
+        let after = next.finish(&cms)?;
         Ok(Made { after, leg: ShieldedLeg { key: self.key, before: self.part(&blocks), op, routed }, moved })
     }
 
@@ -1613,20 +1645,20 @@ impl Shielded {
     pub fn shield(&self, notes: Vec<DrgPool5Note>, nonce: u64, opening: Opening, slot: u64) -> Result<Made, String> {
         let sum = |a| notes.iter().filter(|n| n.asset_id == note_asset(a)).map(|n| n.amount as i64).sum::<i64>();
         let moved = [sum(NATIVE), sum(self.key.asset)];
-        self.made(Op::Shield { notes, nonce, opening }, &[], moved, slot)
+        self.made(Op::Shield { notes, nonce, opening }, moved, slot)
     }
 
     /// The notes of children's orders, each with what it was paid, at `slot`.
     pub fn bought(&self, buys: Vec<(Buy, u64)>, slot: u64) -> Result<Made, String> {
         let got = buys.iter().map(|b| b.1 as i64).sum();
-        self.made(Op::Bought(buys), &[], [0, got], slot)
+        self.made(Op::Bought(buys), [0, got], slot)
     }
 
     /// The account after a swap of `intents` cleared as `c` at `slot`, before anything is proved, and what the leg moves.
     pub fn swapped(&self, intents: &[Intent], c: &Clearing, slot: u64) -> Result<(Shielded, [i64; 2]), String> {
         let nfs = Self::spent_by(intents, c);
-        let (routed, _) = self.history(&nfs, slot)?;
-        let next = self.took(&nfs, &routed, self.made_by(intents, c), slot)?;
+        let (next, _, _) = self.stage(&nfs, slot)?;
+        let next = next.finish(&self.made_by(intents, c))?;
         Ok((next, moves(&self.key, &c.ask, c.paid, c.fee).ok_or("a swap that moves nothing")?))
     }
 
@@ -1651,8 +1683,8 @@ impl Shielded {
 
     /// Pay the orders of a flow curve, at `slot`.
     pub fn flowed(&self, f: FlowBatch, slot: u64) -> Result<Made, String> {
-        let (nfs, m) = (f.nullifiers(), f.paid.moves(&self.key)?.1);
-        self.made(Op::Flow(Box::new(f)), &nfs, m, slot)
+        let m = f.paid.moves(&self.key)?.1;
+        self.made(Op::Flow(Box::new(f)), m, slot)
     }
 
     /// The owner's part of an order of a flow curve: `owned` becomes the escrow note, change and an empty note.
@@ -1681,7 +1713,7 @@ impl Shielded {
         if c.fills.is_empty() || intents.len() > self.key.slots() || c.fills.len() + c.passed.len() != intents.len() || c.fills.iter().any(|f| f.at >= intents.len()) {
             return Err("a clearing of other intents".into());
         }
-        let (payouts, back, nfs) = (self.payouts(&intents, c), self.back(&intents, c), Self::spent_by(&intents, c));
+        let (payouts, back) = (self.payouts(&intents, c), self.back(&intents, c));
         let passed: Vec<Hash> = c.passed.iter().map(|i| intents[*i].spend.made[0]).collect();
         let filled = c.fills.iter().map(|f| intents[f.at].spend.made[0]).zip(payouts.iter().copied());
         let slots: Vec<_> = filled.chain(passed.iter().map(|x| (*x, [0; 32]))).collect();
@@ -1700,7 +1732,7 @@ impl Shielded {
         };
         let (spends, until) = c.fills.iter().map(|f| (intents[f.at].spend.clone(), intents[f.at].until)).unzip();
         let swap = Swap { ask: c.ask, paid: c.paid, fee: c.fee, rate: c.rate, intents: spends, until, payouts, back, passed, proof };
-        self.made(Op::Swap(Box::new(swap)), &nfs, m, st.slot)
+        self.made(Op::Swap(Box::new(swap)), m, st.slot)
     }
 
     /// Spend `owned` into a note of `amount` under `keep` and one of the rest under `rest`, both in this account, in a transaction of its own
@@ -1716,8 +1748,7 @@ impl Shielded {
 
     /// The renewal that the owner proved as `spend`, elsewhere, at `slot`.
     pub fn renewed(&self, spend: Spend, salt: Root, slot: u64) -> Result<Made, String> {
-        let nfs = spend.nullifiers;
-        self.made(Op::Renew { spend: Box::new(spend), salt }, &nfs, [0, 0], slot)
+        self.made(Op::Renew { spend: Box::new(spend), salt }, [0, 0], slot)
     }
 
     /// Consolidate `2..=8` owned notes into one fresh standard note under `(out_guard, out_salt)`, at `slot`.
@@ -1747,11 +1778,10 @@ impl Shielded {
 
     /// The `8-to-1` consolidation that the owner proved as `consolidation`, elsewhere, at `slot`.
     pub fn consolidated(&self, consolidation: Consolidation, salt: Root, slot: u64) -> Result<Made, String> {
-        let nfs = consolidation.active_nullifiers();
-        if nfs.len() < 2 {
+        if consolidation.nullifiers.iter().filter(|&&nf| nf != [0; 32]).count() < 2 {
             return Err("a consolidation must merge at least two notes".into());
         }
-        self.made(Op::Consolidate { consolidation: Box::new(consolidation), salt }, &nfs, [0, 0], slot)
+        self.made(Op::Consolidate { consolidation: Box::new(consolidation), salt }, [0, 0], slot)
     }
 
     /// Spend `owned` to the address `to` above, in the transaction of this account alone with the salt `salt`, at `slot`.
@@ -1777,14 +1807,12 @@ impl Shielded {
     /// The exit that the owner proved as `spend`, elsewhere, at `slot`.
     pub fn exited(&self, spend: Spend, to: Root, lamports: u64, fee: u64, salt: Root, slot: u64) -> Result<Made, String> {
         let out = lamports.checked_add(fee).ok_or("an amount")?;
-        let nfs = spend.nullifiers;
-        self.made(Op::Exit { spend: Box::new(spend), to, lamports, fee, salt }, &nfs, [-(out as i64), 0], slot)
+        self.made(Op::Exit { spend: Box::new(spend), to, lamports, fee, salt }, [-(out as i64), 0], slot)
     }
 
     /// The payment of `out` lamports to other accounts that the owner proved as `spend`, elsewhere, at `slot`.
     pub fn paid(&self, spend: Spend, out: u64, salt: Root, opening: Opening, slot: u64) -> Result<Made, String> {
-        let nfs = spend.nullifiers;
-        self.made(Op::Pay { spend: Box::new(spend), out, salt, opening }, &nfs, [-i64::try_from(out).map_err(|_| "an amount")?, 0], slot)
+        self.made(Op::Pay { spend: Box::new(spend), out, salt, opening }, [-i64::try_from(out).map_err(|_| "an amount")?, 0], slot)
     }
 
     /// Prove the payment of `out` lamports of `owned` in the transaction `tx`.
@@ -1949,6 +1977,44 @@ mod tests {
     fn account() -> Shielded {
         let key = ShieldedKey { asset: 7, pool: [0; 50], slack: [0; 2], floor: 1, epoch_slots: 2, out: Some(WAY) };
         Shielded::new(key, [1, 2, 3, 4], [5, 6, 7, 8], 0)
+    }
+
+    fn assert_replay(before: &Shielded, made: &Made, slot: u64) {
+        let replay = before.follow(&made.leg.op, &made.leg.routed, slot).unwrap();
+        assert_eq!(replay.commitment(), made.after.commitment());
+        assert_eq!(replay.view.to_bytes(), made.after.view.to_bytes());
+        assert_eq!(replay.tree.root(), made.after.tree.root());
+        assert_eq!(replay.notes(), made.after.notes());
+        assert_eq!(replay.first, made.after.first);
+    }
+
+    #[test]
+    fn note_index_keeps_the_first_position_through_replay_and_restore() {
+        let before = account();
+        let (a, b) = (note(NATIVE, 7, 1), note(NATIVE, 11, 2));
+        let deposit = before.shield(vec![a.note, b.note, a.note], 0, Opening { exits: vec![], keys: vec![] }, 0).unwrap();
+        assert_replay(&before, &deposit, 0);
+        let s = deposit.after;
+        let (x, y, z) = (a.note.commitment(), b.note.commitment(), note(NATIVE, 18, 3).note.commitment());
+        let spend = unproved(&s, &a, [z, y, z]);
+        let spent = spend.nullifiers.map(|nf| (nf, s.key.epoch(13)));
+        let made = s.renewed(spend, [0; 4], 13).unwrap();
+        assert_replay(&s, &made, 13);
+        assert!(s.find(&z).is_none());
+        let after = made.after;
+        let leaves = [x, y, x, z, y, z];
+        let restored = Shielded::restore(s.key, s.inst, s.address, 0, &leaves, after.anchors().to_vec(), &spent, s.key.epoch(13)).unwrap();
+        assert_eq!(restored.view.to_bytes(), after.view.to_bytes());
+        assert_eq!(restored.commitment(), after.commitment());
+        assert_eq!(restored.shown_unspent(&[[8; 32], [9; 32]]).unwrap(), after.shown_unspent(&[[8; 32], [9; 32]]).unwrap());
+        for cm in [x, y, z, [0; 32]] {
+            let expected = leaves.iter().position(|v| v == &cm).map(|i| i as u32);
+            assert_eq!(after.find(&cm), expected);
+            assert_eq!(restored.find(&cm), expected);
+        }
+        for i in 0..leaves.len() as u32 {
+            assert_eq!(restored.tree.opening(i), after.tree.opening(i));
+        }
     }
 
     /// What an operator does with a leg that spends `nfs` at `slot`.
@@ -2410,13 +2476,14 @@ mod tests {
                     let offers: Vec<Offer> = intents.iter().map(|x| x.offer).collect();
                     let c = clear(&key, &PoolKey { terms: TERMS, asset: 7 }, &POOL, &offers, 5_000).expect("a price");
                     asked = Some((c.ask, c.paid));
-                    let (payouts, back, nfs) = (s.payouts(&intents, &c), s.back(&intents, &c), Shielded::spent_by(&intents, &c));
+                    let (payouts, back) = (s.payouts(&intents, &c), s.back(&intents, &c));
                     let (intents, until) = c.fills.iter().map(|f| (intents[f.at].spend.clone(), intents[f.at].until)).unzip();
                     let swap = Swap { ask: c.ask, paid: c.paid, fee: c.fee, rate: c.rate, intents, until, payouts, back, passed: vec![[turn as u8 + 1; 32]; turn as usize % 3], proof: Proven::OnL1(b"SLAB".to_vec()) };
                     let m = moves(&key, &c.ask, c.paid, c.fee).unwrap();
-                    s.made(Op::Swap(Box::new(swap)), &nfs, m, slot).unwrap()
+                    s.made(Op::Swap(Box::new(swap)), m, slot).unwrap()
                 }
             };
+            assert_replay(&s, &made, slot);
             let st = state(&made, before, slot);
             each(turn, kind, &made.leg.on_l1(&INST, &st, profile).unwrap(), &st, asked, rng);
             s = made.after;
@@ -2810,6 +2877,7 @@ mod tests {
             assert_eq!((&rt.clear, &rt.notes, &rt.pool_paid, rt.runs.len()), (&paid.clear, &paid.notes, &paid.pool_paid, 1));
             let batch = FlowBatch { orders: vec![fs0, fs1], paid };
             let made = s.flowed(batch, 10).unwrap();
+            assert_replay(&s, &made, 10);
             let st = LegStatement {
                 tx: wide(&[6; 4]),
                 key: wide(&NOTES),
@@ -2870,6 +2938,7 @@ mod tests {
         let out_salt = [0xAA; 24];
         let salt = [7, 8, 9, 10];
         let made = s.consolidate(&[&owned[0], &owned[1], &owned[2]], out_guard, out_salt, salt, 10, profile, [0x55; 32]).unwrap();
+        assert_replay(&s, &made, 10);
         assert_eq!(made.moved, [0, 0]);
         let st = state(&made, s.commitment(), 10);
         made.leg.verify(&INST, &st, &Book::default(), profile).unwrap();
