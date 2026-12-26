@@ -5,8 +5,9 @@
 //! [`BountyHunterService::tick`] is one look at a [`Board`]. An offer leaves only in an envelope that the committee opens once its place in the ledger is
 //! fixed: a circuit that goes out in the open is anybody's. So a board that gives no ticket for one gets no offer, and the find stays here.
 //!
-//! What a node serves. A contract whose circuit is `SLBC` is listed in `/state` under `contracts` with `slbc`, `slrn` (hex), `given`, `reward`, `bounty` and `weights`; those without
-//! an `slbc` have circuits of another kind and are passed over. A ticket is asked for at `/ggm/ticket`. A node that has neither has nothing to hunt.
+//! Look for public Word64 kernels on `/bounties`, or in `/state` under `contracts` and `brains`.
+//! Each has `slbc`, `slrn` (hex), `given`, `reward`, `bounty` and `weights`. Other contracts
+//! are passed over. Only a checked offer worth sending needs a ticket from `/ggm/ticket`.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -245,14 +246,23 @@ struct Node(Desk, NetworkManifest);
 
 fn listings(state: &Value) -> Result<Vec<Listing>, String> {
     let mut out = Vec::new();
-    for (i, contract) in state["contracts"].as_array().ok_or("no contracts array in /state")?.iter().enumerate() {
+    let contracts = state.as_array().or_else(|| state["contracts"].as_array()).ok_or("no bounty listings")?;
+    let brains = state.get("brains").and_then(Value::as_array).into_iter().flatten();
+    for (i, contract) in contracts.iter().chain(brains).enumerate() {
         match Listing::read(contract) {
             Ok(Some(l)) => out.push(l),
             Ok(None) => (),
-            Err(e) => eprintln!("skipping /state contract {i}: {e}"),
+            Err(e) => eprintln!("skipping bounty listing {i}: {e}"),
         }
     }
     Ok(out)
+}
+
+fn discover(get: impl Fn(&str) -> Result<Value, String>) -> Result<Vec<Listing>, String> {
+    match get("/bounties").and_then(|v| listings(&v)) {
+        Ok(found) => Ok(found),
+        Err(_) => listings(&get("/state")?),
+    }
 }
 
 // A queued envelope has no result yet. A failed or missing opening must
@@ -266,7 +276,7 @@ fn opened(receipt: &Value, ticket: u32) -> Result<(), String> {
 
 impl Board for Node {
     fn listings(&self) -> Result<Vec<Listing>, String> {
-        listings(&self.0.ask("/state", None)?)
+        discover(|path| self.0.ask(path, None))
     }
 
     fn place(&self) -> Result<Place, String> {
@@ -334,6 +344,22 @@ fn here(slbc: &Path, slrn: &Path, out: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Report every outcome before failing a one-shot hunt. A monitoring
+/// process keeps polling, with failed listings still eligible to retry.
+fn report(found: Vec<Found>) -> Result<(), String> {
+    let mut failed = 0;
+    for f in found {
+        println!("{f:?}");
+        if matches!(f, Found::Failed { .. }) {
+            failed += 1;
+        }
+    }
+    if failed > 0 {
+        return Err(format!("could not confirm {failed} bounty offer(s)"));
+    }
+    Ok(())
+}
+
 pub fn run(a: HuntArgs) -> Result<(), String> {
     if let (Some(c), Some(o), Some(out)) = (&a.slbc, &a.slrn, &a.out) {
         return here(c, o, out);
@@ -343,8 +369,8 @@ pub fn run(a: HuntArgs) -> Result<(), String> {
     let manifest = NetworkManifest::load(&at.network)?;
     let mut service = BountyHunterService::new(Node(Desk::new(&at)?, manifest), finder, a.least);
     loop {
-        match service.tick() {
-            Ok(found) => found.iter().for_each(|f| println!("{f:?}")),
+        match service.tick().and_then(report) {
+            Ok(()) => (),
             Err(e) if a.every.is_some() => eprintln!("{e}"),
             Err(e) => return Err(e),
         }
@@ -467,7 +493,9 @@ mod tests {
         assert_eq!(BountyHunterService::new(&hall, [8; 32], 1).tick().unwrap(), [Found::Nothing { address: [9; 32] }]);
 
         let hall = Hall::new(false);
-        assert!(matches!(&BountyHunterService::new(&hall, [7; 32], 1).tick().unwrap()[..], [Found::Failed { .. }]) && hall.paid.borrow().is_empty());
+        let failed = BountyHunterService::new(&hall, [7; 32], 1).tick().unwrap();
+        assert!(matches!(&failed[..], [Found::Failed { .. }]) && hall.paid.borrow().is_empty());
+        assert!(report(failed).is_err());
         assert_eq!(BountyHunterService::new(&hall, [7; 32], 101).tick().unwrap(), [Found::TooLittle { address: [9; 32], prize: 100 }]);
     }
 
@@ -502,6 +530,34 @@ mod tests {
         assert!(matches!(&service.tick().unwrap()[..], [Found::Offered { prize: 160, .. }]));
         assert_eq!(hall.listing.borrow().bounty, 840);
         assert_eq!(*hall.paid.borrow(), [([7; 32], 160)]);
+    }
+
+    #[test]
+    fn hunter_discovers_contracts_and_agent_brains_on_either_board() {
+        let [slbc, slrn] = two_products();
+        let contract = json!({
+            "kind": "kernel", "address": hex::encode([1; 32]), "slbc": hex::encode(slbc), "slrn": hex::encode(slrn),
+            "given": 3, "weights": { "mul": 16, "and": 4, "shifted": 1, "shout": 8 },
+            "reward": 10, "bounty": 100, "maxNodes": 64, "maxSteps": 3
+        });
+        let mut brain = contract.clone();
+        brain["kind"] = json!("brain");
+        brain["address"] = json!(hex::encode([2; 32]));
+        brain.as_object_mut().unwrap().remove("maxSteps");
+        brain.as_object_mut().unwrap().remove("maxNodes");
+        let direct = discover(|path| {
+            assert_eq!(path, "/bounties");
+            Ok(json!([contract, brain]))
+        }).unwrap();
+        let fallback = discover(|path| match path {
+            "/bounties" => Err("no such route".into()),
+            "/state" => Ok(json!({ "contracts": [contract], "brains": [brain] })),
+            _ => unreachable!(),
+        }).unwrap();
+        assert_eq!(direct, fallback);
+        assert_eq!(direct.iter().map(|l| l.address).collect::<Vec<_>>(), [[1; 32], [2; 32]]);
+        assert_eq!(direct[1].max_nodes, u64::MAX);
+        assert!(discover(|_| Err("offline".into())).is_err());
     }
 
     #[test]
