@@ -526,15 +526,96 @@ open PanZk.Pool.Pool5Spend (note5Tag)
 /-- What a payment into one note is to the account of notes (`shielded_amm::Op::Shield`): it spends none, makes that one, and takes its amount in. -/
 def shieldOf (d : Nat) (scope : List PanZk.Pool.NoteLedger.Word) (n : Note) : Act d scope := ⟨[], [n], fun a => ((total a [n] : Nat) : Int), fun _ => 0⟩
 
+open PanZk.Pool.PoolSpend (QuadStep StepWF climb treeNode treeNode_length poolLeaf poolLeaf_length pathRoot pathIdx)
+open PanZk.Pool.Pool5Spend (QuadMemberAt pool5Root)
+
+/-- Follow the base-four digits of the index down from its ancestor at height
+`d`. Each sibling is the actual node of the same tree at the next height. -/
+theorem path_to_index (lf : Nat → List PanZk.Pool.NoteLedger.Word) (width : ∀ i, (lf i).length = 4)
+    (i : Nat) (d : Nat) : ∃ ps : List QuadStep, ps.length = d ∧ (∀ s ∈ ps, StepWF s) ∧
+      pathRoot ps (lf i) = treeNode lf d (i / 4 ^ d) ∧ pathIdx ps (i / 4 ^ d) = i := by
+  induction d with
+  | zero => exact ⟨[], rfl, by simp, by simp [pathRoot, treeNode], by simp [pathIdx]⟩
+  | succ d ih =>
+    obtain ⟨ps, len, wf, root, idx⟩ := ih
+    let j := i / 4 ^ (d+1)
+    have parent : i / 4 ^ d / 4 = j := by rw [Nat.div_div_eq_div_mul, ← Nat.pow_succ]
+    let child := treeNode lf d
+    have w : ∀ k, (child k).length = 4 := treeNode_length lf width d
+    have step : ∃ s : QuadStep, StepWF s ∧ 4 * j + s.1 = i / 4 ^ d ∧
+        climb s (child (i / 4 ^ d)) = treeNode lf (d+1) j := by
+      have cases4 : i / 4 ^ d = 4*j ∨ i / 4 ^ d = 4*j+1 ∨ i / 4 ^ d = 4*j+2 ∨ i / 4 ^ d = 4*j+3 := by omega
+      rcases cases4 with e | e | e | e <;> rw [e]
+      · exact ⟨(0, child (4*j+1), child (4*j+2), child (4*j+3)), ⟨by simp, w _, w _, w _⟩, rfl, rfl⟩
+      · exact ⟨(1, child (4*j), child (4*j+2), child (4*j+3)), ⟨by simp, w _, w _, w _⟩, rfl, rfl⟩
+      · exact ⟨(2, child (4*j), child (4*j+1), child (4*j+3)), ⟨by simp, w _, w _, w _⟩, rfl, rfl⟩
+      · exact ⟨(3, child (4*j), child (4*j+1), child (4*j+2)), ⟨by simp, w _, w _, w _⟩, rfl, rfl⟩
+    obtain ⟨s, good, pos, up⟩ := step
+    refine ⟨s :: ps, by simp [len], List.forall_mem_cons.2 ⟨good, wf⟩, ?_, ?_⟩
+    · rw [pathRoot, root]; exact up
+    · change pathIdx ps (4*j + s.1) = i
+      rwa [pos]
+
+/-- The complete made list fits under a retained root. -/
+structure Retained (d : Nat) (L : Notes) : Prop where
+  capacity : L.made.length ≤ 4 ^ d
+  rooted : pool5Root d (leavesOf L.made) ∈ L.anchors
+
+theorem Retained.member {d : Nat} {L : Notes} (r : Retained d L) {j : Nat} {n : Note}
+    (atIndex : L.made[j]? = some n) : QuadMemberAt d (pool5Root d (leavesOf L.made)) n.cm j := by
+  have lt := Nat.lt_of_lt_of_le (List.getElem?_eq_some_iff.mp atIndex).1 r.capacity
+  obtain ⟨ps, len, wf, root, idx⟩ :=
+    path_to_index _ (poolLeaf_length (leavesOf L.made) (leaves_length _)) j d
+  have leafAt : poolLeaf (leavesOf L.made) j = n.cm := by simp [poolLeaf, leavesOf, atIndex]
+  rw [Nat.div_eq_of_lt lt, leafAt] at root
+  rw [Nat.div_eq_of_lt lt] at idx
+  exact ⟨ps, len, wf, root, idx⟩
+
+/-- Receiver admission checks the entire output batch before applying the
+accounting transition, including when the leg is unrelated to an order. -/
+structure Admits {d : Nat} {scope : List PanZk.Pool.NoteLedger.Word} (L : Notes) (t : Act d scope) (M : Notes) : Prop where
+  room : L.made.length + t.outs.length ≤ 4 ^ d
+  applied : L.act t = some M
+
+/-- In particular a full tree refuses every nonempty output batch, even
+when the accounting transition alone would still append it. -/
+theorem full_tree_refuses_outputs {d : Nat} {scope : List PanZk.Pool.NoteLedger.Word}
+    {L M : Notes} {t : Act d scope} (full : 4 ^ d ≤ L.made.length) (more : t.outs ≠ []) :
+    ¬ Admits L t M := by
+  intro step
+  have := step.room
+  exact more (List.eq_nil_of_length_eq_zero (by omega))
+
+theorem spendAll_made {d : Nat} {scope : List PanZk.Pool.NoteLedger.Word} : ∀ (l : List (Input d scope)) {L M : Notes}, L.spendAll l = some M → M.made = L.made
+  | [], _, _, h => by obtain rfl := Option.some.inj h; rfl
+  | x :: l, L, M, h => by
+    simp only [Notes.spendAll] at h
+    split at h
+    · exact (spendAll_made l (L := L.spend x) h).trans rfl
+    · cases h
+
+/-- A leg adds its notes at the end of the tree, and keeps the root after it. -/
+theorem act_made {d : Nat} {scope : List PanZk.Pool.NoteLedger.Word} {L M : Notes} {t : Act d scope} (h : Admits L t M) :
+    M.made = L.made ++ t.outs ∧ Retained d M := by
+  obtain ⟨room, h⟩ := h
+  simp only [Notes.act, Option.map_eq_some_iff] at h
+  obtain ⟨S, hS, rfl⟩ := h
+  have e := spendAll_made _ hS
+  exact ⟨congrArg (· ++ t.outs) e, ⟨by simpa only [List.length_append, e] using room, List.mem_cons_self⟩⟩
+
 /-- **The note lands.** The account of notes takes the payment; what it takes in is what the note is worth; the note is the last of its tree, under a root
 that is kept, and unspent; and the private balance grows by its amount and by nothing else. -/
-theorem note_lands {Q : Asked} {d : Nat} {scope : List PanZk.Pool.NoteLedger.Word} {L : Notes} {n : Note} (g : PanZk.Pool.NoteLedger.Good Q d scope L) (shaped : n.Shaped) (hashed : Q note5Tag n.block) :
-    (shieldOf d scope n).Even ∧ ∃ L', L.act (shieldOf d scope n) = some L' ∧ PanZk.Pool.NoteLedger.Good Q d scope L' ∧ L'.made[L.made.length]? = some n ∧
-      L.made.length ∉ L'.used ∧ PanZk.Pool.Pool5Spend.pool5Root d (leavesOf L'.made) ∈ L'.anchors ∧ ∀ a, L'.live a = L.live a + total a [n] := by
+theorem note_lands {Q : Asked} {d : Nat} {scope : List PanZk.Pool.NoteLedger.Word} {L : Notes} {n : Note} (g : PanZk.Pool.NoteLedger.Good Q d scope L) (shaped : n.Shaped) (hashed : Q note5Tag n.block)
+    (room : L.made.length < 4 ^ d) :
+    (shieldOf d scope n).Even ∧ ∃ L', Admits L (shieldOf d scope n) L' ∧ PanZk.Pool.NoteLedger.Good Q d scope L' ∧ L'.made[L.made.length]? = some n ∧
+      L.made.length ∉ L'.used ∧ Retained d L' ∧ QuadMemberAt d (pool5Root d (leavesOf L'.made)) n.cm L.made.length ∧
+      ∀ a, L'.live a = L.live a + total a [n] := by
   have q : (shieldOf d scope n).Hashed Q := ⟨fun _ h => (List.not_mem_nil h).elim, fun m h => (List.mem_singleton.1 h) ▸ ⟨shaped, hashed⟩⟩
-  refine ⟨fun a => by simp [shieldOf, taken], _, rfl, ?_⟩
-  rcases act_ok g q (L' := _) rfl with ⟨g', v⟩ | ⟨_, h, _⟩
-  · refine ⟨g', List.getElem?_concat_length, fun h => ?_, List.mem_cons_self, fun a => ?_⟩
+  have did : Admits L (shieldOf d scope n) _ := ⟨room, rfl⟩
+  have kept := (act_made did).2
+  refine ⟨fun a => by simp [shieldOf, taken], _, did, ?_⟩
+  rcases act_ok g q did.applied with ⟨g', v⟩ | ⟨_, h, _⟩
+  · refine ⟨g', List.getElem?_concat_length, fun h => ?_, kept, kept.member List.getElem?_concat_length, fun a => ?_⟩
     · have := g.used_lt _ h; omega
     · have := v a
       simpa [shieldOf, taken] using this
@@ -563,37 +644,22 @@ structure Fits (here : Book.Dg) (t : Bytes) (n : Note) : Prop where
 /-- One instruction at `now`. **A fill makes the note and the record together**: whoever sends it pays the note's lamports, as in any payment into a note. -/
 inductive Fills (Q : Asked) (d : Nat) (scope : List PanZk.Pool.NoteLedger.Word) (here : Book.Dg) (terms : Book.Dg → Bytes) (now : Nat) : NoteDesk → NoteDesk → Prop where
   | fill (D : NoteDesk) (k payee : Book.Dg) (n : Note) (L : Notes) (fits : Fits here (terms k) n) (shaped : n.Shaped) (hashed : Q note5Tag n.block)
-      (paid : payee ≠ Book.Dg.zero) (time : now ≤ (asks (terms k)).expiry) (fresh : k ∉ D.records.map (·.1)) (made : D.notes.act (shieldOf d scope n) = some L) :
+      (paid : payee ≠ Book.Dg.zero) (time : now ≤ (asks (terms k)).expiry) (fresh : k ∉ D.records.map (·.1)) (made : Admits D.notes (shieldOf d scope n) L) :
       Fills Q d scope here terms now D ⟨L, (k, .filled payee now D.notes.made.length) :: D.records⟩
   | expire (D : NoteDesk) (k : Book.Dg) (order : (asks (terms k)).scope = here) (time : (asks (terms k)).expiry < now) (fresh : k ∉ D.records.map (·.1)) :
       Fills Q d scope here terms now D ⟨D.notes, (k, .expired now) :: D.records⟩
   /-- Everything else that is done with notes. -/
-  | rest (D : NoteDesk) (t : Act d scope) (L : Notes) (did : D.notes.act t = some L) : Fills Q d scope here terms now D ⟨L, D.records⟩
+  | rest (D : NoteDesk) (t : Act d scope) (L : Notes) (did : Admits D.notes t L) : Fills Q d scope here terms now D ⟨L, D.records⟩
 
 /-- From one desk to another by some instructions. -/
 inductive NoteRuns (Q : Asked) (d : Nat) (scope : List PanZk.Pool.NoteLedger.Word) (here : Book.Dg) (terms : Book.Dg → Bytes) : NoteDesk → NoteDesk → Prop where
   | same (D : NoteDesk) : NoteRuns Q d scope here terms D D
   | step {A B C : NoteDesk} (now : Nat) (h : NoteRuns Q d scope here terms A B) (m : Fills Q d scope here terms now B C) : NoteRuns Q d scope here terms A C
 
-theorem spendAll_made {d : Nat} {scope : List PanZk.Pool.NoteLedger.Word} : ∀ (l : List (Input d scope)) {L M : Notes}, L.spendAll l = some M → M.made = L.made
-  | [], _, _, h => by obtain rfl := Option.some.inj h; rfl
-  | x :: l, L, M, h => by
-    simp only [Notes.spendAll] at h
-    split at h
-    · exact (spendAll_made l (L := L.spend x) h).trans rfl
-    · cases h
-
-/-- A leg adds its notes at the end of the tree, and keeps the root after it. -/
-theorem act_made {d : Nat} {scope : List PanZk.Pool.NoteLedger.Word} {L M : Notes} {t : Act d scope} (h : L.act t = some M) :
-    M.made = L.made ++ t.outs ∧ PanZk.Pool.Pool5Spend.pool5Root d (leavesOf M.made) ∈ M.anchors := by
-  simp only [Notes.act, Option.map_eq_some_iff] at h
-  obtain ⟨S, hS, rfl⟩ := h
-  exact ⟨congrArg (· ++ t.outs) (spendAll_made _ hS), List.mem_cons_self⟩
-
 /-- What every instruction keeps. -/
 structure NotesKept (d : Nat) (here : Book.Dg) (terms : Book.Dg → Bytes) (D : NoteDesk) : Prop where
   once : (D.records.map (·.1)).Nodup
-  rooted : PanZk.Pool.Pool5Spend.pool5Root d (leavesOf D.notes.made) ∈ D.notes.anchors
+  retained : Retained d D.notes
   filled : ∀ k p t j, (k, Book.Outcome.filled p t j) ∈ D.records →
     p ≠ Book.Dg.zero ∧ t ≤ (asks (terms k)).expiry ∧ ∃ n, D.notes.made[j]? = some n ∧ Fits here (terms k) n
   expired : ∀ k t, (k, Book.Outcome.expired t) ∈ D.records → (asks (terms k)).expiry < t
@@ -601,7 +667,7 @@ structure NotesKept (d : Nat) (here : Book.Dg) (terms : Book.Dg → Bytes) (D : 
 section
 variable {Q : Asked} {d : Nat} {scope : List PanZk.Pool.NoteLedger.Word} {here : Book.Dg} {terms : Book.Dg → Bytes} {A B D : NoteDesk}
 
-theorem runs_kept (start : A.records = []) (rooted : PanZk.Pool.Pool5Spend.pool5Root d (leavesOf A.notes.made) ∈ A.notes.anchors)
+theorem runs_kept (start : A.records = []) (rooted : Retained d A.notes)
     (h : NoteRuns Q d scope here terms A D) : NotesKept d here terms D := by
   induction h with
   | same => exact ⟨by simp [start], rooted, by simp [start], by simp [start]⟩
@@ -624,7 +690,7 @@ theorem runs_kept (start : A.records = []) (rooted : PanZk.Pool.Pool5Spend.pool5
         · simp at q
         · exact ih.expired k' t m
     | expire k order time fresh =>
-      refine ⟨List.nodup_cons.2 ⟨fresh, ih.once⟩, ih.rooted, fun k' p t j m => ?_, fun k' t m => ?_⟩
+      refine ⟨List.nodup_cons.2 ⟨fresh, ih.once⟩, ih.retained, fun k' p t j m => ?_, fun k' t m => ?_⟩
       · rcases List.mem_cons.1 m with q | m
         · simp at q
         · exact ih.filled k' p t j m
@@ -662,12 +728,13 @@ theorem one_record : ∀ {l : List (Book.Dg × Book.Outcome)}, (l.map (·.1)).No
 
 /-- **A fresh order in time can be filled by whoever has its note's opening**, and the note is then in the tree, unspent, under a root that is kept. -/
 theorem direct_fill_lands (g : PanZk.Pool.NoteLedger.Good Q d scope D.notes) {k payee : Book.Dg} {n : Note} {now : Nat} (fits : Fits here (terms k) n)
-    (shaped : n.Shaped) (hashed : Q note5Tag n.block) (paid : payee ≠ Book.Dg.zero) (time : now ≤ (asks (terms k)).expiry) (fresh : k ∉ D.records.map (·.1)) :
+    (shaped : n.Shaped) (hashed : Q note5Tag n.block) (paid : payee ≠ Book.Dg.zero) (time : now ≤ (asks (terms k)).expiry) (fresh : k ∉ D.records.map (·.1))
+    (room : D.notes.made.length < 4 ^ d) :
     ∃ L, Fills Q d scope here terms now D ⟨L, (k, .filled payee now D.notes.made.length) :: D.records⟩ ∧ PanZk.Pool.NoteLedger.Good Q d scope L ∧
-      L.made[D.notes.made.length]? = some n ∧ D.notes.made.length ∉ L.used ∧ PanZk.Pool.Pool5Spend.pool5Root d (leavesOf L.made) ∈ L.anchors ∧
-      ∀ a, L.live a = D.notes.live a + total a [n] :=
-  let ⟨_, L, did, good, there, unspent, root, more⟩ := note_lands g shaped hashed
-  ⟨L, .fill D k payee n L fits shaped hashed paid time fresh did, good, there, unspent, root, more⟩
+      L.made[D.notes.made.length]? = some n ∧ D.notes.made.length ∉ L.used ∧ Retained d L ∧
+      QuadMemberAt d (pool5Root d (leavesOf L.made)) n.cm D.notes.made.length ∧ ∀ a, L.live a = D.notes.live a + total a [n] :=
+  let ⟨_, L, did, good, there, unspent, root, path, more⟩ := note_lands g shaped hashed room
+  ⟨L, .fill D k payee n L fits shaped hashed paid time fresh did, good, there, unspent, root, path, more⟩
 end
 
 /-- The lamports that the terms ask for. -/
@@ -690,12 +757,13 @@ theorem one_step_direct_note_onboarding_atomic {pg : WhirOrderGate.Params} {pe :
     {bank : Nat → Nat → Option Entry} {said : Book.Dg → Bytes} {Q : Asked} {d : Nat} {scope : List PanZk.Pool.NoteLedger.Word} {here : Book.Dg} {A D : NoteDesk}
     (o : OrderEscrow.Outcome pe ctx w w') (was : slot ctx w (orderId ctx) = 1) (dep : Deployed pg ctx w pe.gate)
     (hG : c.recipient = (Nat.toU256 pe.gate).toAddress) (new : ∀ k, slot c w₀ k = 0) (hist : Calls pg c w₀ log w) (means : Means pg pe D.records bank log)
-    (tm : Terms said D.records) (start : A.records = []) (rooted : PanZk.Pool.Pool5Spend.pool5Root d (leavesOf A.notes.made) ∈ A.notes.anchors)
+    (tm : Terms said D.records) (start : A.records = []) (rooted : Retained d A.notes)
     (desk : NoteRuns Q d scope here said A D) :
     Broke pe bank said log ctx ∨ ∃ (w1 : World) (k : Book.Dg), slot ctx w1 (orderId ctx) = 2 ∧ Bytes.toNat (raw k) = orderId ctx ∧
       ((∃ p t j n, Ran ctx false w1 w' (payee ctx) (amount ctx) [] [] ∧ payee ctx = Bytes.toNat ((raw p).take 20) ∧ (k, .filled p t j) ∈ D.records ∧
           D.notes.made[j]? = some n ∧ cmBytes n = noteOf ctx ∧ n.asset = List.replicate 4 0#64 ∧ n.amount.toNat = lamportsOf ctx ∧
-          leavesOf D.notes.made j = some n.cm ∧ PanZk.Pool.Pool5Spend.pool5Root d (leavesOf D.notes.made) ∈ D.notes.anchors) ∨
+          leavesOf D.notes.made j = some n.cm ∧ Retained d D.notes ∧
+          QuadMemberAt d (pool5Root d (leavesOf D.notes.made)) n.cm j) ∨
         ∃ t, Ran ctx false w1 w' (maker ctx) (amount ctx) [] [] ∧ (k, .expired t) ∈ D.records ∧
           ∀ D', NoteRuns Q d scope here said D D' → ∀ p t' j, (k, .filled p t' j) ∉ D'.records) := by
   cases o with
@@ -720,7 +788,7 @@ theorem one_step_direct_note_onboarding_atomic {pg : WhirOrderGate.Params} {pe :
           show (BitVec.ofNat 64 (Bytes.toNat (((cdRange ctx 18 376).drop 184).take 8))).toNat = _
           rw [terms_part (a := 184) (b := 8) (c := 184) rfl, BitVec.toNat_ofNat]
           exact Nat.mod_eq_of_lt (by rw [show (2 : Nat) ^ 64 = 256 ^ 8 by decide]; exact lt)
-        exact .inl ⟨p, t, j, n, paid, py, mem, there, name, f.native, worth, by simp only [leavesOf, there, Option.map_some], kept.rooted⟩
+        exact .inl ⟨p, t, j, n, paid, py, mem, there, name, f.native, worth, by simp only [leavesOf, there, Option.map_some], kept.retained, kept.retained.member there⟩
     · rw [k2] at kd
       cases o with
       | filled p t j => exact absurd (show (2 : UInt8) = 1 from kd) (by decide)
@@ -769,11 +837,11 @@ def Boxed.publish (S : Boxed) (sent : Option DiscoveryRecord) : List (Nat × Dis
 inductive Lands (Q : Asked) (d : Nat) (scope : List PanZk.Pool.NoteLedger.Word) (b : Box) : Nat → Nat → Boxed → Boxed → Prop where
   | comes (S : Boxed) (n : Nat) : Lands Q d scope b n 0 S ⟨S.has + n, S.notes, S.published⟩
   | land (S : Boxed) (n : Note) (L : Notes) (shaped : n.Shaped) (hashed : Q note5Tag n.block) (native : n.asset = List.replicate 4 0#64)
-      (named : cmBytes n = b.note) (worth : n.amount.toNat = b.lamports) (enough : b.lamports + b.fee ≤ S.has) (made : S.notes.act (shieldOf d scope n) = some L)
+      (named : cmBytes n = b.note) (worth : n.amount.toNat = b.lamports) (enough : b.lamports + b.fee ≤ S.has) (made : Admits S.notes (shieldOf d scope n) L)
       (sent : Option DiscoveryRecord) (publication : b.accepts sent) :
       Lands Q d scope b 0 1 S ⟨S.has - (b.lamports + b.fee), L, S.publish sent⟩
   /-- Everything else that is done with notes. -/
-  | rest (S : Boxed) (t : Act d scope) (L : Notes) (did : S.notes.act t = some L) : Lands Q d scope b 0 0 S ⟨S.has, L, S.published⟩
+  | rest (S : Boxed) (t : Act d scope) (L : Notes) (did : Admits S.notes t L) : Lands Q d scope b 0 0 S ⟨S.has, L, S.published⟩
 
 /-- Instructions, with all that came and how often a note was landed. -/
 inductive Landed (Q : Asked) (d : Nat) (scope : List PanZk.Pool.NoteLedger.Word) (b : Box) : Nat → Nat → Boxed → Boxed → Prop where
@@ -785,39 +853,50 @@ variable {Q : Asked} {d : Nat} {scope : List PanZk.Pool.NoteLedger.Word} {b : Bo
 
 /-- **A box pays for its note and nothing else.** All that it had and got is what it has and, each time it paid, the lamports of its note and the fee; and there are as
 many notes of its own, at different places of the tree, as times that it paid. -/
-theorem box_only_into_note {n k : Nat} {A S : Boxed} (h : Landed Q d scope b n k A S) :
+theorem box_only_into_note {n k : Nat} {A S : Boxed} (h : Landed Q d scope b n k A S)
+    (start : Retained d A.notes) :
+    Retained d S.notes ∧
     S.has + k * (b.lamports + b.fee) = A.has + n ∧ ∃ places : List Nat, places.length = k ∧ places.Nodup ∧
-      ∀ j ∈ places, ∃ m, S.notes.made[j]? = some m ∧ cmBytes m = b.note ∧ m.amount.toNat = b.lamports ∧ m.asset = List.replicate 4 0#64 := by
+      ∀ j ∈ places, ∃ m, S.notes.made[j]? = some m ∧ cmBytes m = b.note ∧ m.amount.toNat = b.lamports ∧ m.asset = List.replicate 4 0#64 ∧
+        QuadMemberAt d (pool5Root d (leavesOf S.notes.made)) m.cm j := by
   induction h with
-  | same => exact ⟨by simp, [], rfl, List.nodup_nil, fun _ h => (List.not_mem_nil h).elim⟩
+  | same => exact ⟨start, by simp, [], rfl, List.nodup_nil, fun _ h => (List.not_mem_nil h).elim⟩
   | @step n k n' k' A B C _ m ih =>
-    obtain ⟨sum, places, len, apart, there⟩ := ih
-    have stays : ∀ {L : Notes} {l : List Note}, L.made = B.notes.made ++ l → ∀ j ∈ places,
-        ∃ m, L.made[j]? = some m ∧ cmBytes m = b.note ∧ m.amount.toNat = b.lamports ∧ m.asset = List.replicate 4 0#64 := by
-      intro L l e j hj
-      obtain ⟨m, h, r⟩ := there j hj
-      exact ⟨m, by rw [e]; exact (List.getElem?_append_left (List.getElem?_eq_some_iff.1 h).1).trans h, r⟩
+    obtain ⟨prior, sum, places, len, apart, there⟩ := ih start
+    have stays : ∀ {L : Notes} {l : List Note}, L.made = B.notes.made ++ l → Retained d L → ∀ j ∈ places,
+        ∃ m, L.made[j]? = some m ∧ cmBytes m = b.note ∧ m.amount.toNat = b.lamports ∧ m.asset = List.replicate 4 0#64 ∧
+          QuadMemberAt d (pool5Root d (leavesOf L.made)) m.cm j := by
+      intro L l e kept j hj
+      obtain ⟨m, h, name, worth, native, _⟩ := there j hj
+      have atIndex : L.made[j]? = some m := by
+        rw [e]; exact (List.getElem?_append_left (List.getElem?_eq_some_iff.1 h).1).trans h
+      exact ⟨m, atIndex, name, worth, native, kept.member atIndex⟩
     cases m with
-    | comes _ x => exact ⟨by simp only [Nat.add_zero]; omega, places, len, apart, there⟩
-    | rest _ t L did => exact ⟨by simpa using sum, places, len, apart, stays (act_made did).1⟩
+    | comes _ x => exact ⟨prior, by simp only [Nat.add_zero]; omega, places, len, apart, there⟩
+    | rest _ t L did =>
+      obtain ⟨e, kept⟩ := act_made did
+      exact ⟨kept, by simpa using sum, places, len, apart, stays e kept⟩
     | land _ m L _ _ native named worth enough made _ _ =>
       have e : L.made = B.notes.made ++ [m] := (act_made made).1
-      refine ⟨by simp only [Nat.add_mul, Nat.one_mul, Nat.add_zero]; omega, B.notes.made.length :: places, by simp [len],
+      have kept := (act_made made).2
+      refine ⟨kept, by simp only [Nat.add_mul, Nat.one_mul, Nat.add_zero]; omega, B.notes.made.length :: places, by simp [len],
         List.nodup_cons.2 ⟨fun hj => ?_, apart⟩, fun j hj => ?_⟩
       · obtain ⟨_, h, _⟩ := there _ hj
         exact absurd (List.getElem?_eq_some_iff.1 h).1 (Nat.lt_irrefl _)
       · rcases List.mem_cons.1 hj with rfl | hj
-        · exact ⟨m, by show L.made[_]? = _; rw [e]; exact List.getElem?_concat_length, named, worth, native⟩
-        · exact stays e j hj
+        · have atIndex : L.made[B.notes.made.length]? = some m := by rw [e]; exact List.getElem?_concat_length
+          exact ⟨m, atIndex, named, worth, native, kept.member atIndex⟩
+        · exact stays e kept j hj
 
 /-- **Whoever has the opening lands the note** once the box has what it takes: it is in the tree, unspent, under a root that is kept. -/
 theorem box_lands {S : Boxed} (g : PanZk.Pool.NoteLedger.Good Q d scope S.notes) {n : Note} (shaped : n.Shaped) (hashed : Q note5Tag n.block)
     (native : n.asset = List.replicate 4 0#64) (named : cmBytes n = b.note) (worth : n.amount.toNat = b.lamports) (enough : b.lamports + b.fee ≤ S.has)
-    {sent : Option DiscoveryRecord} (publication : b.accepts sent) :
+    (room : S.notes.made.length < 4 ^ d) {sent : Option DiscoveryRecord} (publication : b.accepts sent) :
     ∃ L, Lands Q d scope b 0 1 S ⟨S.has - (b.lamports + b.fee), L, S.publish sent⟩ ∧ PanZk.Pool.NoteLedger.Good Q d scope L ∧ L.made[S.notes.made.length]? = some n ∧
-      S.notes.made.length ∉ L.used ∧ PanZk.Pool.Pool5Spend.pool5Root d (leavesOf L.made) ∈ L.anchors :=
-  let ⟨_, L, did, good, there, unspent, root, _⟩ := note_lands g shaped hashed
-  ⟨L, .land S n L shaped hashed native named worth enough did sent publication, good, there, unspent, root⟩
+      S.notes.made.length ∉ L.used ∧ Retained d L ∧
+        QuadMemberAt d (pool5Root d (leavesOf L.made)) n.cm S.notes.made.length :=
+  let ⟨_, L, did, good, there, unspent, root, path, _⟩ := note_lands g shaped hashed room
+  ⟨L, .land S n L shaped hashed native named worth enough did sent publication, good, there, unspent, root, path⟩
 end
 
 /-- **The ether is paid once, and either for a deposit that can only become the maker's note, or back to the maker.** As
@@ -837,20 +916,22 @@ theorem keyless_box_onboarding {pg : WhirOrderGate.Params} {pe : OrderEscrow.Par
     Broke pe bank said log ctx ∨ Book.Broken H q ∨ ∃ (w1 : World) (k : Book.Dg), slot ctx w1 (orderId ctx) = 2 ∧ Bytes.toNat (raw k) = orderId ctx ∧
       ((∃ p t j, Ran ctx false w1 w' (payee ctx) (amount ctx) [] [] ∧ payee ctx = Bytes.toNat ((raw p).take 20) ∧ (k, .filled p t j) ∈ v.records ∧
           (j, i) ∈ v.made ∧ v.v.deposits[j]? = some (i.back, i.amount.toNat) ∧
-          ∀ S : Boxed, PanZk.Pool.NoteLedger.Good Q d scope S.notes → i.amount.toNat ≤ S.has →
+          ∀ S : Boxed, PanZk.Pool.NoteLedger.Good Q d scope S.notes → i.amount.toNat ≤ S.has → S.notes.made.length < 4 ^ d →
             ∃ L, Lands Q d scope b 0 1 S ⟨S.has - i.amount.toNat, L, S.publish sent⟩ ∧ L.made[S.notes.made.length]? = some n ∧ cmBytes n = noteOf ctx ∧
-              S.notes.made.length ∉ L.used ∧ PanZk.Pool.Pool5Spend.pool5Root d (leavesOf L.made) ∈ L.anchors) ∨
+              S.notes.made.length ∉ L.used ∧ Retained d L ∧
+              QuadMemberAt d (pool5Root d (leavesOf L.made)) n.cm S.notes.made.length) ∨
         ∃ t, Ran ctx false w1 w' (maker ctx) (amount ctx) [] [] ∧ (k, .expired t) ∈ v.records ∧
           ∀ v', Book.Then H q N vault here (fun k => asks (said k)) (Book.program H) v v' → ∀ p t' j, (k, .filled p t' j) ∉ v'.records) := by
   refine (zero_sol_shielded_onboarding_atomic_conservation o was dep hG new hist means tm op desk names hashed).imp_right (Or.imp_right ?_)
   rintro ⟨w1, k, closed, id, ⟨p, t, j, paid, py, mem, made, dp⟩ | back⟩
-  · refine ⟨w1, k, closed, id, .inl ⟨p, t, j, paid, py, mem, made, dp, fun S g enough => ?_⟩⟩
+  · refine ⟨w1, k, closed, id, .inl ⟨p, t, j, paid, py, mem, made, dp, fun S g enough room => ?_⟩⟩
     rw [takes] at enough ⊢
-    obtain ⟨L, did, _, there, unspent, root⟩ := box_lands g shaped asked native named worth enough publication
-    exact ⟨L, did, there, named.trans mine, unspent, root⟩
+    obtain ⟨L, did, _, there, unspent, root, path⟩ := box_lands g shaped asked native named worth enough room publication
+    exact ⟨L, did, there, named.trans mine, unspent, root, path⟩
   · exact ⟨w1, k, closed, id, .inr back⟩
 end
 
+#assert_std_axioms path_to_index Retained.member full_tree_refuses_outputs
 #assert_std_axioms climbs_tree raw_inj num_inj calls_shown shown_entry record_shown zero_sol_shielded_onboarding_atomic_conservation settled_once
   never_double_settled one_note_an_order one_plan_an_order note_lands same_or Clash.mono word_inj pair_words be_length le_length raw_length le_inj payeeOf_length
   leafOf_lt at_top cut shown_parts spendAll_made act_made runs_kept runs_trans note_record_stays one_record direct_fill_lands terms_part

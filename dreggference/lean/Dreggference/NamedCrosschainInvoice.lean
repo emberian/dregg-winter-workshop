@@ -273,10 +273,11 @@ theorem named_crosschain_fill_atomic_or_refund
           payee ctx = Bytes.toNat ((raw p).take 20) ∧ (k, .filled p t j) ∈ v.records ∧
           (j, x.deposit home) ∈ v.made ∧ v.v.deposits[j]? = some (x.back, x.lamports + x.fee) ∧
           LandNote x.state x.noteCm (some r) ∧ ¬ LandNote x.state x.noteCm none ∧
-          ∀ S : Boxed, PanZk.Pool.NoteLedger.Good Q d scope S.notes → x.lamports + x.fee ≤ S.has →
+          ∀ S : Boxed, PanZk.Pool.NoteLedger.Good Q d scope S.notes → x.lamports + x.fee ≤ S.has → S.notes.made.length < 4 ^ d →
             ∃ L, Lands Q d scope x.box 0 1 S ⟨S.has - (x.lamports + x.fee), L, S.publish (some r)⟩ ∧
               L.made[S.notes.made.length]? = some n ∧ cmBytes n = x.noteCm.toList ∧
-              S.notes.made.length ∉ L.used ∧ PanZk.Pool.Pool5Spend.pool5Root d (leavesOf L.made) ∈ L.anchors) ∨
+              S.notes.made.length ∉ L.used ∧ Retained d L ∧
+              PanZk.Pool.Pool5Spend.QuadMemberAt d (PanZk.Pool.Pool5Spend.pool5Root d (leavesOf L.made)) n.cm S.notes.made.length) ∨
         ∃ t, Ran ctx false w1 w' (Bytes.toNat x.payer.toList) x.amount [] [] ∧ (k, .expired t) ∈ v.records ∧
           ∀ v', Book.Then H q N vault here (fun k => asks (said k)) (Book.program H) v v' →
             ∀ p t' j, (k, .filled p t' j) ∉ v'.records) := by
