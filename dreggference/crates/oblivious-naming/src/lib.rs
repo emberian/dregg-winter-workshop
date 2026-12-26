@@ -24,7 +24,7 @@
 
 use core::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use dark_pouw::bonsai_ternary_pouw::IntWeight;
 use dark_pouw::stream_reinspire::{
@@ -170,6 +170,7 @@ pub enum NamingError {
     ActionDigestMismatch,
     RegisterOwnerMismatch,
     FeeNullifierAlreadySpent,
+    StaleDirectory,
     NameAlreadyRegistered,
     NameNotRegistered,
     OwnerAuthMismatch,
@@ -929,6 +930,11 @@ impl ZeroRevealTx {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static PROOF_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Verify a 1-Step Zero-Reveal Registration or Unlinkable Update proof against the pinned Lean
 /// [`OBLIVIOUS_NAME_SLBC`] circuit.
 /// The proof says at which tier it was made, and whoever made it chose that: `accepts` has the tiers that the verifier takes.
@@ -961,6 +967,8 @@ pub fn verify_zero_reveal_action(
     let pub_io = stmt.to_pub_io();
     let ctx = stmt.context_bytes();
 
+    #[cfg(test)]
+    PROOF_CHECKS.set(PROOF_CHECKS.get() + 1);
     match proof {
         ZeroRevealProof::MicroVoleith { profile, proof } => {
             let sys = circuit.word_system();
@@ -2196,10 +2204,22 @@ impl SlotRecordMerkleTree {
     }
 }
 
+/// A verified operation for one snapshot of a directory. Own only what will be
+/// installed, so neither the proof nor a borrow of the directory survives validation.
+pub struct CheckedZeroRevealTx {
+    generation: Arc<()>,
+    entry: SealedDirectoryEntry,
+    fee_nullifier: [u8; 32],
+    register: bool,
+}
+
 /// Coordinator-free Oblivious Naming Directory backed by [`SortedGapTree`], a slot-aligned record
 /// Merkle tree, single-use fee nullifiers, and an L1 forced-inclusion anti-censorship queue.
 #[derive(Clone, Debug)]
 pub struct ObliviousDirectory {
+    // Clones share this identity until a write. The public root omits spent fees
+    // and computing it here would also rehash the entire forced queue.
+    generation: Arc<()>,
     directory_scope: [u8; 32],
     gap_tree: SortedGapTree,
     record_tree: SlotRecordMerkleTree,
@@ -2226,6 +2246,7 @@ impl ObliviousDirectory {
         let gap_tree = SortedGapTree::new(depth)?;
         let record_tree = SlotRecordMerkleTree::new(depth);
         Ok(Self {
+            generation: Arc::new(()),
             directory_scope,
             gap_tree,
             record_tree,
@@ -2321,6 +2342,12 @@ impl ObliviousDirectory {
     /// Permissionlessly apply a 1-step zero-reveal [`ZeroRevealTx`] (register OR unlinkable update).
     /// Zero privileged coordinator signature is checked or required.
     pub fn apply_tx(&mut self, tx: &ZeroRevealTx, accepts: &[ZeroRevealProofBackend]) -> Result<u64, NamingError> {
+        let checked = self.validate_tx(tx, accepts)?;
+        self.apply_checked(checked)
+    }
+
+    /// Verify the proof and all directory preconditions before copying a shared directory.
+    pub fn validate_tx(&self, tx: &ZeroRevealTx, accepts: &[ZeroRevealProofBackend]) -> Result<CheckedZeroRevealTx, NamingError> {
         // enforce exact fixed ciphertext width BEFORE proof verification or state mutation.
         if tx.sealed_record.ciphertext.len() != RECORD_PLAINTEXT_BYTES {
             return Err(NamingError::MalformedRecord(
@@ -2339,7 +2366,7 @@ impl ObliviousDirectory {
         }
         verify_zero_reveal_action(stmt, &tx.proof, accepts)?;
 
-        match stmt.action_kind {
+        let (slot_idx, record_seq) = match stmt.action_kind {
             ACTION_REGISTER => {
                 if !ct_eq_32(&stmt.new_owner_auth_root, &stmt.auth_root) {
                     return Err(NamingError::RegisterOwnerMismatch);
@@ -2355,22 +2382,14 @@ impl ObliviousDirectory {
                 {
                     return Err(NamingError::NameAlreadyRegistered);
                 }
-                let new_slot = self.gap_tree.next_free_idx();
-                let _witness = self.gap_tree.apply_batch(&[stmt.name_key])?;
-                let entry = SealedDirectoryEntry {
-                    slot_idx: new_slot,
-                    name_key: stmt.name_key,
-                    controller: [0u8; 32],
-                    owner_auth_root: stmt.auth_root,
-                    lease_era: stmt.lease_era,
-                    record_seq: 0,
-                    sealed_record: tx.sealed_record.clone(),
-                };
-                self.record_tree.set_leaf(new_slot, entry.leaf_hash());
-                self.entries_by_slot.insert(new_slot, entry);
-                self.slot_by_name_key.insert(stmt.name_key, new_slot);
-                self.spent_fee_nullifiers.insert(stmt.fee_nullifier);
-                Ok(new_slot)
+                if stmt.name_key == KEY_MIN || stmt.name_key == KEY_MAX {
+                    return Err(GapNftError::OutOfRange.into());
+                }
+                let slot = self.gap_tree.next_free_idx();
+                if slot >= self.gap_tree.capacity() {
+                    return Err(GapNftError::TreeFull.into());
+                }
+                (slot, 0)
             }
             ACTION_UPDATE => {
                 let &slot_idx = self
@@ -2394,22 +2413,47 @@ impl ObliviousDirectory {
                     .record_seq
                     .checked_add(1)
                     .ok_or(NamingError::RecordSeqOverflow)?;
-                let updated = SealedDirectoryEntry {
-                    slot_idx,
-                    name_key: stmt.name_key,
-                    controller: [0u8; 32],
-                    owner_auth_root: stmt.new_owner_auth_root,
-                    lease_era: stmt.lease_era,
-                    record_seq: next_seq,
-                    sealed_record: tx.sealed_record.clone(),
-                };
-                self.record_tree.set_leaf(slot_idx, updated.leaf_hash());
-                self.entries_by_slot.insert(slot_idx, updated);
-                self.spent_fee_nullifiers.insert(stmt.fee_nullifier);
-                Ok(slot_idx)
+                (slot_idx, next_seq)
             }
-            other => Err(NamingError::InvalidActionKind(other)),
+            other => return Err(NamingError::InvalidActionKind(other)),
+        };
+        Ok(CheckedZeroRevealTx {
+            generation: self.generation.clone(),
+            entry: SealedDirectoryEntry {
+                slot_idx,
+                name_key: stmt.name_key,
+                controller: [0u8; 32],
+                owner_auth_root: stmt.new_owner_auth_root,
+                lease_era: stmt.lease_era,
+                record_seq,
+                sealed_record: tx.sealed_record.clone(),
+            },
+            fee_nullifier: stmt.fee_nullifier,
+            register: stmt.action_kind == ACTION_REGISTER,
+        })
+    }
+
+    /// Consume a checked operation on the validated snapshot or its unchanged clone.
+    pub fn apply_checked(&mut self, checked: CheckedZeroRevealTx) -> Result<u64, NamingError> {
+        if !Arc::ptr_eq(&self.generation, &checked.generation) {
+            return Err(NamingError::StaleDirectory);
         }
+        let entry = checked.entry;
+        let slot = entry.slot_idx;
+        if checked.register {
+            self.gap_tree.apply_batch(&[entry.name_key])?;
+            self.slot_by_name_key.insert(entry.name_key, slot);
+        }
+        self.record_tree.set_leaf(slot, entry.leaf_hash());
+        self.entries_by_slot.insert(slot, entry);
+        self.spent_fee_nullifiers.insert(checked.fee_nullifier);
+        self.advance_generation();
+        Ok(slot)
+    }
+
+    // Every successful mutation must detach from outstanding checks and sibling snapshots.
+    fn advance_generation(&mut self) {
+        self.generation = Arc::new(());
     }
 
     /// Replace the record of a registered scoped name on the authority of its controller.
@@ -2517,6 +2561,7 @@ impl ObliviousDirectory {
         };
         self.record_tree.set_leaf(slot_idx, updated.leaf_hash());
         self.entries_by_slot.insert(slot_idx, updated);
+        self.advance_generation();
         if let Some(kem_ct) = update.reader_kem_ct {
             self.scoped_public_kem_ct.insert(slot_idx, kem_ct);
         }
@@ -2562,6 +2607,7 @@ impl ObliviousDirectory {
         self.entries_by_slot.insert(new_slot, entry);
         self.slot_by_name_key.insert(name_key, new_slot);
         self.spent_fee_nullifiers.insert(nullifier);
+        self.advance_generation();
         Ok(new_slot)
     }
 
@@ -2668,12 +2714,14 @@ impl ObliviousDirectory {
             enqueued_slot: self.current_slot,
             deadline_slot,
         });
+        self.advance_generation();
         Ok(deadline_slot)
     }
 
     /// Permissionlessly drain and execute the oldest item in the L1 forced-inclusion box (`O(1)` pop).
     pub fn drain_forced_one(&mut self, accepts: &[ZeroRevealProofBackend]) -> Result<ForcedDrainOutcome, NamingError> {
         let item = self.forced_box.pop_front().ok_or(NamingError::ForcedBoxEmpty)?;
+        self.advance_generation();
         let name_key = item.tx.statement.name_key;
         let action_kind = item.tx.statement.action_kind;
         match self.apply_tx(&item.tx, accepts) {
@@ -2722,6 +2770,7 @@ impl ObliviousDirectory {
         self.epoch = self.epoch.saturating_add(1);
         let root = self.directory_root();
         self.last_finalized_root = Some(root);
+        self.advance_generation();
         Ok(root)
     }
 }
@@ -4444,9 +4493,28 @@ mod tests {
         let other = [ZeroRevealProofBackend::MicroVoleith(MicroVoleithProfile::Fast128), ZeroRevealProofBackend::UniformPlan(BinZkProfile::Standard128)];
         assert!(matches!(dir.apply_tx(&tx_alice, &other), Err(NamingError::ProofVerificationFailed(e)) if e.contains("Qrom128")));
 
+        // The proof is checked once across the copy-on-write boundary, and only
+        // that snapshot (or its unchanged clone) can consume the result.
+        let stale = dir.validate_tx(&tx_alice, ANY).unwrap();
+        let mut fork = dir.clone();
+        fork.finalize_epoch(1).unwrap();
+        let root = fork.directory_root();
+        assert_eq!(fork.apply_checked(stale), Err(NamingError::StaleDirectory));
+        assert_eq!(fork.directory_root(), root);
+        let replay = dir.validate_tx(&tx_alice, ANY).unwrap();
+        let snapshot = Arc::new(dir);
+        let mut next = snapshot.clone();
+        PROOF_CHECKS.set(0);
         let t1 = Instant::now();
-        let slot_alice = dir.apply_tx(&tx_alice, ANY).expect("register alice");
+        let checked = next.validate_tx(&tx_alice, ANY).unwrap();
+        let slot_alice = Arc::make_mut(&mut next).apply_checked(checked).expect("register alice");
         let mv_verify_ms = t1.elapsed().as_secs_f64() * 1e3;
+        assert_eq!(PROOF_CHECKS.get(), 1);
+        assert_eq!(snapshot.registered_count(), 0);
+        let mut dir = Arc::try_unwrap(next).unwrap();
+        let root = dir.directory_root();
+        assert_eq!(dir.apply_checked(replay), Err(NamingError::StaleDirectory));
+        assert_eq!(dir.directory_root(), root);
         assert_eq!(slot_alice, 1);
 
         // 2. Duplicate registration of `"alice"` (even with fresh fee_nonce & different owner) fails.

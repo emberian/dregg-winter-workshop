@@ -361,6 +361,7 @@ impl ObliviousDirectory {
             new_slot
         };
         self.spent_fee_nullifiers.insert(escrow_nullifier);
+        self.advance_generation();
         Ok((slot_idx, self.directory_root()))
     }
 
