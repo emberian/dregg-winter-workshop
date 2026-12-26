@@ -1,0 +1,24 @@
+% Which replacement verifiers are admitted, and the cost ratchet on the wallet of the introduction.
+\begin{tikzpicture}[x=1cm,y=1cm]
+\tikzset{no/.style={bx,densely dashed,draw=black!55,text=black!75,fill=white},
+  v/.style={bx,fill=white,line width=0.9pt,minimum width=1.3cm,minimum height=0.62cm}}
+% safe
+\draw (0,0) rectangle (8.2,6.1);
+\node[lbl,anchor=north west] at (0.12,5.98) {\textbf{safe:} accepts only what the floor permits};
+\node[no,anchor=east] (dead) at (8.02,5.08) {accepts nothing, $c = 0$};
+\node[lbl,anchor=east] at ($(dead.west)+(-0.15,0)$) {refused, not live};
+% live
+\draw (0.18,0.18) rectangle (8.02,4.62);
+\node[lbl,anchor=north west] at (0.3,4.5) {\textbf{and live:} every live state has an accepted exit};
+\node[no,anchor=east] (lock) at (7.84,3.6) {646-step verifier with $(m_8{+}2)(m_9{+}2)=n$};
+\node[lbl,anchor=east] at ($(lock.west)+(-0.15,0)$) {refused};
+% witness-computable
+\draw[fill=black!8] (0.36,0.36) rectangle (7.84,3.12);
+\node[lbl,anchor=north west] at (0.48,3.0) {\textbf{and witness-computable:} a public program gives the witness};
+\node[v] (a) at (1.3,2.1) {chain\\$c = 650$};
+\node[v] (b) at (4.1,1.45) {tree\\$c = 646$};
+\node[bx,fill=white,densely dotted,minimum width=1.3cm,minimum height=0.62cm] (c) at (6.9,0.85) {any next\\$c \le 645$};
+\draw[->] (a.east) -| node[lbl,above=1.5pt,pos=0.25] {$\Delta c = 4$, prize $4r$} (b.north);
+\draw[->,densely dotted] (b.east) -| node[lbl,above=1.5pt,pos=0.25] {$\Delta c \ge 1$} (c.north);
+\node[lbl,anchor=south west] at (0.48,0.44) {cost is a natural number: at most 650 replacements};
+\end{tikzpicture}

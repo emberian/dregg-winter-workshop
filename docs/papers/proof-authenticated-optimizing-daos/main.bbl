@@ -1,0 +1,161 @@
+\begin{thebibliography}{10}
+
+\bibitem{eip1967}
+S.~Palladino, F.~Giordano, and H.~Croubois.
+\newblock {ERC}-1967: Proxy storage slots.
+\newblock Ethereum Improvement Proposals, no.~1967,
+  \url{https://eips.ethereum.org/EIPS/eip-1967}, 2019.
+
+\bibitem{salehi2022immutable}
+M.~Salehi, J.~Clark, and M.~Mannan.
+\newblock Not so immutable: Upgradeability of smart contracts on {E}thereum.
+\newblock arXiv:2206.00716. In \emph{Financial Cryptography and Data Security
+  Workshops}, 2022.
+
+\bibitem{bodell2023proxy}
+W.~E. {Bodell III}, S.~Meisami, and Y.~Duan.
+\newblock Proxy hunting: Understanding and characterizing proxy-based
+  upgradeable smart contracts in blockchains.
+\newblock In {\em Proceedings of the 32nd USENIX Security Symposium}, pages
+  1829--1846, 2023.
+
+\bibitem{feichtinger2023daos}
+R.~Feichtinger, R.~Fritsch, Y.~Vonlanthen, and R.~Wattenhofer.
+\newblock The hidden shortcomings of {(D)AOs}: An empirical study of on-chain
+  governance.
+\newblock arXiv:2302.12125. In \emph{Financial Cryptography and Data Security
+  Workshops}, 2023.
+
+\bibitem{necula1997pcc}
+G.~C. Necula.
+\newblock Proof-carrying code.
+\newblock In {\em Proceedings of the 24th ACM SIGPLAN-SIGACT Symposium on
+  Principles of Programming Languages (POPL)}, pages 106--119, 1997.
+
+\bibitem{appel1999pca}
+A.~W. Appel and E.~W. Felten.
+\newblock Proof-carrying authentication.
+\newblock In {\em Proceedings of the 6th ACM Conference on Computer and
+  Communications Security (CCS)}, pages 52--62, 1999.
+
+\bibitem{demoura2021lean4}
+L.~de~Moura and S.~Ullrich.
+\newblock The {L}ean 4 theorem prover and programming language.
+\newblock In {\em Automated Deduction -- CADE 28}, volume 12699 of {\em LNCS},
+  pages 625--635, 2021.
+
+\bibitem{alpern1985liveness}
+B.~Alpern and F.~B. Schneider.
+\newblock Defining liveness.
+\newblock {\em Information Processing Letters}, 21(4):181--185, 1985.
+
+\bibitem{abadi1991refinement}
+M.~Abadi and L.~Lamport.
+\newblock The existence of refinement mappings.
+\newblock {\em Theoretical Computer Science}, 82(2):253--284, 1991.
+
+\bibitem{arlynx2026silent}
+E.~Arlynx.
+\newblock Threshold release without a ceremony: Committed {ML-KEM} key
+  schedules, and their secrecy when corruption follows the ciphertext.
+\newblock \texttt{doi:10.5281/zenodo.25568605}, 2026.
+
+\bibitem{werner1997sets}
+B.~Werner.
+\newblock Sets in types, types in sets.
+\newblock In {\em Theoretical Aspects of Computer Software (TACS)}, volume 1281
+  of {\em LNCS}, pages 530--546, 1997.
+
+\bibitem{carneiro2019type}
+M.~Carneiro.
+\newblock The type theory of {L}ean.
+\newblock Master's thesis, Carnegie Mellon University, 2019.
+
+\bibitem{klein2009sel4}
+G.~Klein, K.~Elphinstone, G.~Heiser, J.~Andronick, D.~Cock, P.~Derrin,
+  D.~Elkaduwe, K.~Engelhardt, R.~Kolanski, M.~Norrish, T.~Sewell, H.~Tuch, and
+  S.~Winwood.
+\newblock {seL4}: Formal verification of an {OS} kernel.
+\newblock In {\em Proceedings of the 22nd ACM Symposium on Operating Systems
+  Principles (SOSP)}, pages 207--220, 2009.
+
+\bibitem{leroy2009compcert}
+X.~Leroy.
+\newblock Formal verification of a realistic compiler.
+\newblock {\em Communications of the ACM}, 52(7):107--115, 2009.
+
+\bibitem{turchin1986supercompiler}
+V.~F. Turchin.
+\newblock The concept of a supercompiler.
+\newblock {\em ACM Transactions on Programming Languages and Systems},
+  8(3):292--325, 1986.
+
+\bibitem{massalin1987superoptimizer}
+H.~Massalin.
+\newblock Superoptimizer: A look at the smallest program.
+\newblock In {\em Proceedings of the 2nd International Conference on
+  Architectural Support for Programming Languages and Operating Systems
+  (ASPLOS)}, pages 122--126, 1987.
+
+\bibitem{schkufza2013stoke}
+E.~Schkufza, R.~Sharma, and A.~Aiken.
+\newblock Stochastic superoptimization.
+\newblock In {\em Proceedings of the 18th International Conference on
+  Architectural Support for Programming Languages and Operating Systems
+  (ASPLOS)}, pages 305--316, 2013.
+
+\bibitem{tate2009eqsat}
+R.~Tate, M.~Stepp, Z.~Tatlock, and S.~Lerner.
+\newblock Equality saturation: A new approach to optimization.
+\newblock In {\em Proceedings of the 36th ACM SIGPLAN-SIGACT Symposium on
+  Principles of Programming Languages (POPL)}, pages 264--276, 2009.
+
+\bibitem{willsey2021egg}
+M.~Willsey, C.~Nandi, Y.~R. Wang, O.~Flatt, Z.~Tatlock, and P.~Panchekha.
+\newblock egg: Fast and extensible equality saturation.
+\newblock {\em Proceedings of the ACM on Programming Languages},
+  5(POPL):23:1--23:29, 2021.
+
+\bibitem{pnueli1998translation}
+A.~Pnueli, M.~Siegel, and E.~Singerman.
+\newblock Translation validation.
+\newblock In {\em Tools and Algorithms for the Construction and Analysis of
+  Systems (TACAS)}, volume 1384 of {\em LNCS}, pages 151--166, 1998.
+
+\bibitem{necula2000translation}
+G.~C. Necula.
+\newblock Translation validation for an optimizing compiler.
+\newblock In {\em Proceedings of the ACM SIGPLAN Conference on Programming
+  Language Design and Implementation (PLDI)}, pages 83--94, 2000.
+
+\bibitem{valiant2008ivc}
+P.~Valiant.
+\newblock Incrementally verifiable computation or proofs of knowledge imply
+  time/space efficiency.
+\newblock In {\em Theory of Cryptography Conference (TCC)}, volume 4948 of {\em
+  LNCS}, pages 1--18, 2008.
+
+\bibitem{chiesa2010pcd}
+A.~Chiesa and E.~Tromer.
+\newblock Proof-carrying data and hearsay arguments from signature cards.
+\newblock In {\em Innovations in Computer Science (ICS)}, pages 310--331, 2010.
+
+\bibitem{bitansky2013recursive}
+N.~Bitansky, R.~Canetti, A.~Chiesa, and E.~Tromer.
+\newblock Recursive composition and bootstrapping for {SNARKs} and
+  proof-carrying data.
+\newblock In {\em Proceedings of the 45th ACM Symposium on Theory of Computing
+  (STOC)}, pages 111--120, 2013.
+
+\bibitem{carneiro2024lean4lean}
+M.~Carneiro.
+\newblock {Lean4Lean}: Verifying a typechecker for {L}ean, in {L}ean.
+\newblock arXiv:2403.14064, 2024.
+
+\bibitem{bertoni2023turboshake}
+G.~Bertoni, J.~Daemen, S.~Hoffert, M.~Peeters, G.~{Van Assche}, R.~{Van Keer},
+  and B.~Viguier.
+\newblock {TurboSHAKE}.
+\newblock IACR ePrint 2023/342, 2023.
+
+\end{thebibliography}

@@ -1,0 +1,130 @@
+\section{Machine-checked statements}\label{app:statements}
+
+This appendix reproduces the 39 Lean~4 statements behind Results~\ref{res:floor} to~\ref{res:migrate}. They were not
+typed by hand. A Lean program imports the compiled modules, checks for each theorem that it is defined in the module
+named and that its axioms are among \texttt{propext}, \texttt{Classical.choice} and \texttt{Quot.sound}, and prints
+its signature with Lean's own printer; the text between two rules is that output. Table~\ref{tab:sources} gives the
+Git blob identifier (SHA-1) of each source file, at commit \texttt{06de34318} of the development repository, where
+the modules were compiled on 26 December 2026. Hypotheses are printed with their names, and proofs are omitted.
+
+\begin{table*}[t]
+\caption{Source files of the statements, with their Git blob identifiers and the number of statements taken from
+each. Module \texttt{A.B} is the file \texttt{panzk/lean/PanZk/A/B.lean}.}\label{tab:sources}
+\centering\footnotesize\setlength{\tabcolsep}{8pt}
+\begin{tabular}{@{}llr@{}}
+\toprule
+Module (under \texttt{PanZk}) & Git blob identifier (SHA-1) & Statements \\
+\midrule
+\texttt{Bushel.Meta} & \texttt{aeab45e245ac6f2b95939ba8ff2c9ec1c6496edc} & 4 \\
+\texttt{ZkLean.AgileVerifierChain} & \texttt{5fcbb416c9a648b7c768b4449377b568d87f3206} & 3 \\
+\texttt{ZkLean.ReflectiveSkewRatchet} & \texttt{3b475ab73c53cb53aeb3d955313b98261366ff9f} & 9 \\
+\texttt{ZkLean.SkewRatchetBounty} & \texttt{4a2fe2b33f2034763c7c90072afb0ac112a8479e} & 10 \\
+\texttt{ZkLean.AutonomousBountyLoop} & \texttt{5c223ec21971f13f4ea7bddea42c4e152321bf2a} & 4 \\
+\texttt{ZkLean.HolographicEnv} & \texttt{d268e8a1290fedbc760f5889c3cb43a260efb083} & 1 \\
+\texttt{ZkLean.KernelConsistencyBook} & \texttt{787cefc1af17ca5da22676f9259032447988c471} & 2 \\
+\texttt{ZkLean.AgileVerifierConsistency} & \texttt{eabe0331adc172e1ea52c60341c8d613e3afb29a} & 1 \\
+\texttt{ZkLean.ProofCompiler} & \texttt{de8e7bf7f3258605ce1dbb7cb80694a74eb8e3a5} & 1 \\
+\texttt{ZkLean.AgileVerifierPending} & \texttt{4ce264e7765e120a572df995f25f4becde243f66} & 4 \\
+
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\para{Names.} The Lean development uses its own names, which the body of the paper replaces by standard terms.
+\begin{itemize}
+\item \lean{Kernel} (in \lean{SkewRatchetBounty}): a word circuit with its number of given public words, its input
+  words and its schedule. It is not Lean's kernel. \lean{Kernel.direct} is the schedule check, \lean{Same} is
+  acceptance of the same public statements, and \lean{Kernel.cost} is the cost $c$.
+\item \lean{Impl}, \lean{Mig}, \lean{Translation}: an account verifier, a migration verifier, and the six translator
+  programs. \lean{Admits}, \lean{Carries} and \lean{Equivalent} are conditions (i), (iv) and (ii) of
+  Section~\ref{sec:protocol}. \lean{directImpl}, \lean{treeImpl} and \lean{lockedImpl n} are the 650-step verifier,
+  the 646-step verifier and $V_n$; \lean{chainToTree} and \lean{toTree} are the translators and the migration
+  verifier between the first two.
+\item \lean{Acc} and \lean{Took}: a verifier accepts a message, or a transcript. \lean{Interp} gives the hash
+  \lean{H}, the arithmetic unit \lean{alu}, the signature check \lean{sg} and external verifiers \lean{ex}; every
+  statement holds for all of them.
+\item \lean{Cell'} and \lean{Run'}: an account with the verifier in force (\lean{impl}), the verifier its root is
+  written for (\lean{written}) and its root, and its histories under the rules of Section~\ref{sec:protocol}.
+\item \lean{Contract}, \lean{Leg}, \lean{Run} (in \lean{SkewRatchetBounty}): the account of
+  Result~\ref{res:ratchet}(c) with principal and bounty, one move of it, and a sequence of moves with the prizes
+  paid. \lean{finder} is the optimizer.
+\item \lean{Brain}, \lean{World}, \lean{Turn}: the policy circuit, the state and one turn of the keyless account of
+  Result~\ref{res:loop}.
+\item \lean{MetaBushel}, \lean{MetaState}, \lean{FloorTheory}: a contract class, its state, and an abstract theory
+  of floors with a certificate check. \lean{ratchetOptimize} is the \rn{Ratchet} rule.
+\item \lean{AcceptedRun.Event}, \lean{HashEvent}: a hash event among the blocks named.
+\end{itemize}
+
+\subsection{Safety without liveness (Result~\ref{res:floor})}
+A verifier without behaviours refines every floor and is live for none that has a live situation; no history of
+upgrades and ratchets removes the exit.
+\LeanDeadRefines
+\LeanDeadLive
+\LeanNeverBricks
+
+\subsection{Witness ransom (Result~\ref{res:ransom})}
+The verifier $V_n$ is admitted, carries the layout, and every message it accepts has the factors at words 8 and 9.
+The factor circuit ratchets against a four-row payment and fails the schedule check.
+\LeanRansom
+\LeanLocked
+\LeanLockedNever
+
+\subsection{Witness-computable circuits (Result~\ref{res:direct})}
+The schedule computes the witness; the witness is unique; the property survives every improvement.
+\LeanOwnerRuns
+\LeanOutputs
+\LeanRansomFree
+\LeanOwnerExit
+
+\subsection{Equivalence with translators (Result~\ref{res:translate})}
+A message for the old verifier is carried to one for the new by the published program; an equivalence to $V_n$
+publishes the factors; the wallet's forward translators are 14 copies.
+\LeanEliminates
+\LeanLockPublic
+\LeanCopies
+
+\subsection{Cost ratchet (Result~\ref{res:ratchet})}
+Replay of a checked rewrite and of circuit passes; the two-lot circuits; the budget of the holder's program; the
+worked replacement; conservation of the principal; the bound on prizes; the statement on refunds; the length of a chain of ratchets.
+\LeanReplay
+\LeanCompact
+\LeanBudget
+\LeanUpgrade
+\LeanPrincipal
+\LeanPrizes
+\LeanRefund
+\LeanChainLength
+
+\subsection{Payment to the named optimizer (Result~\ref{res:finder})}
+An accepted claim is a move that pays its optimizer, or a collision of keys; one certificate has one claim; a
+resubmitted offer is refused; a circuit earns once.
+\LeanFinder
+\LeanFrontRun
+\LeanLoopFrontRun
+\LeanNoSecond
+
+\subsection{Self-funded optimization (Result~\ref{res:loop})}
+\LeanLoop
+\LeanSettles
+
+\subsection{The receiver's statement (Result~\ref{res:receiver})}
+\LeanReceiver
+\LeanCycle
+
+\subsection{Accepted runs and shards (Result~\ref{res:kernel})}
+Typing from an accepted run; no accepted run at \texttt{False}; adequacy of the encoded equivalence; the cost of a
+compiled certificate; the deferral from linked shards.
+\LeanTyped
+\LeanFalse
+\LeanPareto
+\LeanCompile
+\LeanWallet
+
+\subsection{Deferral, migration and exit (Result~\ref{res:migrate})}
+A deferral for every root; the exit under the verifier the root is written for; one accepted move; the sweep with
+exit; the exit without inflow.
+\LeanDeferAnyRoot
+\LeanWayOut
+\LeanPending
+\LeanSweep
+\LeanExit

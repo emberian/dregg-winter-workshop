@@ -1,0 +1,21 @@
+% The run of the introduction: who sends what, and what the ledger holds.
+\begin{tikzpicture}[x=1cm,y=1cm]
+\def\xb{0.8}\def\xl{4.1}\def\xa{7.4}
+\foreach \x/\t in {\xb/Bob,\xl/Ledger,\xa/Alice} {
+  \node[draw,font=\scriptsize\bfseries,inner sep=3pt,fill=white] at (\x,0.1) {\t};
+  \draw[black!40] (\x,-0.13) -- (\x,-10.75);}
+\tikzset{m/.style={lbl,above=0.5pt,align=center},self/.style={draw,fill=white,align=center,font=\scriptsize,inner sep=2.5pt}}
+\node[self] at (\xl,-0.85) {in force: chain, 650 steps\\root $\hat C_0$, bounty $10^6$};
+\draw[->] (\xa,-1.95) -- node[m] {hidden deposit $(1991, 77)$} (\xl,-1.95);
+\node[self] at (\xl,-2.45) {root $\hat C$};
+\draw[densely dashed,fill=white] (\xa-0.32,-3.05) rectangle (\xa+0.32,-8.35);
+\node[lbl,rotate=90] at (\xa,-5.7) {offline};
+\draw[->] (\xb,-4.65) -- node[m] {deferred upgrade to tree\\8 shards, 7.52\,MB:\\admission 2, equivalence 5,\\migration 1} (\xl,-4.65);
+\node[self] at (\xl,-5.3) {in force: tree, 646 steps\\root $\hat C$, written for chain};
+\draw[->] (\xl,-6.3) -- node[m] {prize $4r = 400$} (\xb,-6.3);
+\node[self,faint] (payer) at (1.55,-7.2) {payer};
+\draw[->] (payer.east) -- node[m] {payment $(7, 2)$} (\xl,-7.2);
+\node[self] at (\xl,-7.7) {inbox $(7, 2)$};
+\draw[->] (\xa,-9.35) -- node[m] {one proof, 147\,kB:\\$C \to M \to N$,\\in $(7, 2)$, out $(1998, 79)$} (\xl,-9.35);
+\node[self,line width=0.9pt] at (\xl,-10.15) {root $\hat N$, written for tree\\inbox $(0, 0)$; verified in 10.6\,ms};
+\end{tikzpicture}

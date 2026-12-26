@@ -1,0 +1,652 @@
+% Generated from .olean files by docs/papers/proof-authenticated-optimizing-daos/ExtractTheorems.lean
+% source panzk/lean/PanZk/Bushel/Meta.lean aeab45e245ac6f2b95939ba8ff2c9ec1c6496edc
+% source panzk/lean/PanZk/ZkLean/AgileVerifierChain.lean 5fcbb416c9a648b7c768b4449377b568d87f3206
+% source panzk/lean/PanZk/ZkLean/ReflectiveSkewRatchet.lean 3b475ab73c53cb53aeb3d955313b98261366ff9f
+% source panzk/lean/PanZk/ZkLean/SkewRatchetBounty.lean 4a2fe2b33f2034763c7c90072afb0ac112a8479e
+% source panzk/lean/PanZk/ZkLean/AutonomousBountyLoop.lean 5c223ec21971f13f4ea7bddea42c4e152321bf2a
+% source panzk/lean/PanZk/ZkLean/HolographicEnv.lean d268e8a1290fedbc760f5889c3cb43a260efb083
+% source panzk/lean/PanZk/ZkLean/KernelConsistencyBook.lean 787cefc1af17ca5da22676f9259032447988c471
+% source panzk/lean/PanZk/ZkLean/AgileVerifierConsistency.lean eabe0331adc172e1ea52c60341c8d613e3afb29a
+% source panzk/lean/PanZk/ZkLean/ProofCompiler.lean de8e7bf7f3258605ce1dbb7cb80694a74eb8e3a5
+% source panzk/lean/PanZk/ZkLean/AgileVerifierPending.lean 4ce264e7765e120a572df995f25f4becde243f66
+% declaration DeadRefines PanZk.Bushel.Meta PanZk.Bushel.dead_code_refines_every_floor
+% axioms DeadRefines []
+\newcommand{\LeanDeadRefines}{\begin{leanbox}
+theorem\ PanZk.\allowbreak{}Bushel.\allowbreak{}dead\_\allowbreak{}code\_\allowbreak{}refines\_\allowbreak{}every\_\allowbreak{}floor\ (T\ :\ FloorTheory)\\
+\ \ (vk\ floor\ :\ PanZk.\allowbreak{}Bushel.\allowbreak{}Digest50)\ (h\ :\ T.\allowbreak{}Dead\ vk)\ :\\
+\ \ T.\allowbreak{}Refines\ vk\ floor
+\end{leanbox}}
+% declaration DeadLive PanZk.Bushel.Meta PanZk.Bushel.dead_code_not_live
+% axioms DeadLive []
+\newcommand{\LeanDeadLive}{\begin{leanbox}
+theorem\ PanZk.\allowbreak{}Bushel.\allowbreak{}dead\_\allowbreak{}code\_\allowbreak{}not\_\allowbreak{}live\ (T\ :\ FloorTheory)\\
+\ \ (vk\ floor\ :\ PanZk.\allowbreak{}Bushel.\allowbreak{}Digest50)\ (h\ :\ T.\allowbreak{}Dead\ vk)\\
+\ \ (\ensuremath{\sigma}\ :\ T.\allowbreak{}Situation)\ (h\ensuremath{\sigma}\ :\ T.\allowbreak{}liveAt\ floor\ \ensuremath{\sigma})\ :\\
+\ \ \ensuremath{\neg}T.\allowbreak{}FloorLive\ vk\ floor
+\end{leanbox}}
+% declaration NeverBricks PanZk.Bushel.Meta PanZk.Bushel.upgrade_never_bricks
+% axioms NeverBricks [propext, Classical.choice]
+\newcommand{\LeanNeverBricks}{\begin{leanbox}
+theorem\ PanZk.\allowbreak{}Bushel.\allowbreak{}upgrade\_\allowbreak{}never\_\allowbreak{}bricks\ (T\ :\ FloorTheory)\\
+\ \ (g\ :\ MetaGenesis\ T)\ (os\ :\ List\ (MetaBushel\ T).\allowbreak{}Call)\\
+\ \ (s\textquotesingle{}\ :\ MetaState)\ (ds\ :\ DeltaVec)\\
+\ \ (h\ :\\
+\ \ \ \ (MetaBushel\ T).\allowbreak{}run\ g\ ((MetaBushel\ T).\allowbreak{}init\ g)\ os\ =\\
+\ \ \ \ \ \ some\ (s\textquotesingle{},\ ds))\\
+\ \ (\ensuremath{\sigma}\ :\ T.\allowbreak{}Situation)\ (h\ensuremath{\sigma}\ :\ T.\allowbreak{}liveAt\ g.\allowbreak{}state.\allowbreak{}floorSpec\ \ensuremath{\sigma})\ :\\
+\ \ T.\allowbreak{}canExit\ s\textquotesingle{}.\allowbreak{}vk\ \ensuremath{\sigma}
+\end{leanbox}}
+% declaration ChainLength PanZk.Bushel.Meta PanZk.Bushel.ratchet_chain_length_le_initial_measure
+% axioms ChainLength [propext, Classical.choice, Quot.sound]
+\newcommand{\LeanChainLength}{\begin{leanbox}
+theorem\ PanZk.\allowbreak{}Bushel.\allowbreak{}ratchet\_\allowbreak{}chain\_\allowbreak{}length\_\allowbreak{}le\_\allowbreak{}initial\_\allowbreak{}measure\\
+\ \ (T\ :\ FloorTheory)\ (g\ :\ MetaGenesis\ T)\\
+\ \ (os\ :\ List\ (MetaBushel\ T).\allowbreak{}Call)\ (s\ s\textquotesingle{}\ :\ MetaState)\\
+\ \ (ds\ :\ DeltaVec)\\
+\ \ (hall\ :\\
+\ \ \ \ \ensuremath{\forall}\ (p\ :\ (MetaBushel\ T).\allowbreak{}Call),\\
+\ \ \ \ \ \ p\ \ensuremath{\in}\ os\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ensuremath{\exists}\ newTable\ newLayout\ cert,\\
+\ \ \ \ \ \ \ \ \ \ p.\allowbreak{}snd\ =\\
+\ \ \ \ \ \ \ \ \ \ \ \ MetaOp.\allowbreak{}ratchetOptimize\ newTable\ newLayout\ cert)\\
+\ \ (h\ :\ (MetaBushel\ T).\allowbreak{}run\ g\ s\ os\ =\ some\ (s\textquotesingle{},\ ds))\ :\\
+\ \ os.\allowbreak{}length\ \ensuremath{\le}\ s.\allowbreak{}currentMeasure
+\end{leanbox}}
+% declaration Ransom PanZk.ZkLean.AgileVerifierChain PanZk.ZkLean.AgileVerifier.existential_exit_ransom_counterexample
+% axioms Ransom [propext]
+\newcommand{\LeanRansom}{\begin{leanbox}
+theorem\ PanZk.\allowbreak{}ZkLean.\allowbreak{}AgileVerifier.\allowbreak{}existential\_\allowbreak{}exit\_\allowbreak{}ransom\_\allowbreak{}counterexample\\
+\ \ (n\ :\ Bits)\ (x\ y\ :\ Nat)\ (hf\ :\ (x\ +\ 2)\ *\ (y\ +\ 2)\ =\ num\ n)\ :\\
+\ \ Admits\ wallet\ (lockedImpl\ n)\ \ensuremath{\land}\\
+\ \ \ \ Carries\ stay\ treeImpl\ (lockedImpl\ n)\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ensuremath{\forall}\ (I\ :\ Interp)\ (vk\ hd\ inn\ out\ m\ :\ Nat\ \ensuremath{\to}\ Nat),\\
+\ \ \ \ \ \ \ \ AgileVerifier.\allowbreak{}Acc\ I.\allowbreak{}H\ I.\allowbreak{}alu\ I.\allowbreak{}sg\ I.\allowbreak{}ex\\
+\ \ \ \ \ \ \ \ \ \ \ \ (lockedImpl\ n).\allowbreak{}code\ vk\ hd\ inn\ out\ (single\ m)\\
+\ \ \ \ \ \ \ \ \ \ \ \ zeros\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ (m\ 8\ +\ 2)\ *\ (m\ 9\ +\ 2)\ =\ num\ n
+\end{leanbox}}
+% declaration Locked PanZk.ZkLean.ReflectiveSkewRatchet PanZk.ZkLean.ReflectiveSkewRatchet.ransom_refused
+% axioms Locked [propext, Classical.choice, Quot.sound]
+\newcommand{\LeanLocked}{\begin{leanbox}
+theorem\ PanZk.\allowbreak{}ZkLean.\allowbreak{}ReflectiveSkewRatchet.\allowbreak{}ransom\_\allowbreak{}refused\ :\\
+\ \ Ratchets\\
+\ \ \ \ \ \ (Step.\allowbreak{}mk\ DirectCircuit.\allowbreak{}fourPays\\
+\ \ \ \ \ \ \ \ (DirectCircuit.\allowbreak{}lockedPay\ 15))\ \ensuremath{\land}\\
+\ \ \ \ DirectCircuit.\allowbreak{}direct\ (DirectCircuit.\allowbreak{}lockedPay\ 15)\ =\ false
+\end{leanbox}}
+% declaration LockedNever PanZk.ZkLean.SkewRatchetBounty PanZk.ZkLean.SkewRatchetBounty.lockedPay_never_direct
+% axioms LockedNever [propext, Classical.choice, Quot.sound]
+\newcommand{\LeanLockedNever}{\begin{leanbox}
+theorem\ PanZk.\allowbreak{}ZkLean.\allowbreak{}SkewRatchetBounty.\allowbreak{}lockedPay\_\allowbreak{}never\_\allowbreak{}direct\\
+\ \ (fns\ :\ Fns)\ (g\ :\ Nat)\ (inputs\ :\ List\ Nat)\\
+\ \ (order\ :\ List\ Def)\ :\\
+\ \ Kernel.\allowbreak{}direct\ fns\ (lockedPay\ g\ inputs\ order)\ =\ false
+\end{leanbox}}
+% declaration OwnerRuns PanZk.ZkLean.SkewRatchetBounty PanZk.ZkLean.SkewRatchetBounty.owner_runs
+% axioms OwnerRuns [propext, Classical.choice, Quot.sound]
+\newcommand{\LeanOwnerRuns}{\begin{leanbox}
+theorem\ PanZk.\allowbreak{}ZkLean.\allowbreak{}SkewRatchetBounty.\allowbreak{}owner\_\allowbreak{}runs\ \{k\ :\ Kernel\}\\
+\ \ \{fns\ :\ Fns\}\ (hfn\ :\ FnOk\ k.\allowbreak{}circuit\ fns)\\
+\ \ (hd\ :\ Kernel.\allowbreak{}direct\ fns\ k\ =\ true)\ \{pubIo\ :\ List\ (BitVec\ 64)\}\\
+\ \ \{w\ w0\ :\ Nat\ \ensuremath{\to}\ BitVec\ 64\}\ (hs\ :\ k.\allowbreak{}circuit.\allowbreak{}Sat\ pubIo\ w)\\
+\ \ (h0\ :\ k.\allowbreak{}Given\ pubIo\ w0)\ (i\ :\ Nat)\ :\\
+\ \ i\ \ensuremath{<}\ k.\allowbreak{}circuit.\allowbreak{}base.\allowbreak{}numWords\ \ensuremath{\to}\\
+\ \ \ \ k.\allowbreak{}circuit.\allowbreak{}run\ fns\ k.\allowbreak{}order\ w0\ i\ =\ w\ i
+\end{leanbox}}
+% declaration Outputs PanZk.ZkLean.SkewRatchetBounty PanZk.ZkLean.SkewRatchetBounty.outputs_determined
+% axioms Outputs [propext, Classical.choice, Quot.sound]
+\newcommand{\LeanOutputs}{\begin{leanbox}
+theorem\ PanZk.\allowbreak{}ZkLean.\allowbreak{}SkewRatchetBounty.\allowbreak{}outputs\_\allowbreak{}determined\ \{k\ :\ Kernel\}\\
+\ \ \{fns\ :\ Fns\}\ (hfn\ :\ FnOk\ k.\allowbreak{}circuit\ fns)\\
+\ \ (hd\ :\ Kernel.\allowbreak{}direct\ fns\ k\ =\ true)\ \{p\ p\textquotesingle{}\ :\ List\ (BitVec\ 64)\}\\
+\ \ \{w\ w\textquotesingle{}\ :\ Nat\ \ensuremath{\to}\ BitVec\ 64\}\ (hs\ :\ k.\allowbreak{}circuit.\allowbreak{}Sat\ p\ w)\\
+\ \ (hs\textquotesingle{}\ :\ k.\allowbreak{}circuit.\allowbreak{}Sat\ p\textquotesingle{}\ w\textquotesingle{})\\
+\ \ (same\ :\ \ensuremath{\forall}\ (j\ :\ Nat),\ j\ \ensuremath{<}\ k.\allowbreak{}given\ \ensuremath{\to}\ p[j]?\ =\ p\textquotesingle{}[j]?)\ :\\
+\ \ p\ =\ p\textquotesingle{}\ \ensuremath{\land}\\
+\ \ \ \ \ensuremath{\forall}\ (i\ :\ Nat),\ i\ \ensuremath{<}\ k.\allowbreak{}circuit.\allowbreak{}base.\allowbreak{}numWords\ \ensuremath{\to}\ w\ i\ =\ w\textquotesingle{}\ i
+\end{leanbox}}
+% declaration RansomFree PanZk.ZkLean.SkewRatchetBounty PanZk.ZkLean.SkewRatchetBounty.ransom_free_exit
+% axioms RansomFree [propext, Classical.choice, Quot.sound]
+\newcommand{\LeanRansomFree}{\begin{leanbox}
+theorem\ PanZk.\allowbreak{}ZkLean.\allowbreak{}SkewRatchetBounty.\allowbreak{}ransom\_\allowbreak{}free\_\allowbreak{}exit\ \{W\ :\ Weights\}\\
+\ \ \{fns\ :\ Fns\}\ \{budgets\ :\ Budgets\}\ \{old\ new\ :\ Kernel\}\\
+\ \ (cert\ :\ ReifiedSkewRatchetCert\ W\ fns\ budgets\ old\ new)\\
+\ \ (hfn\ :\ FnOk\ new.\allowbreak{}circuit\ fns)\ \{pubIo\ :\ List\ (BitVec\ 64)\}\\
+\ \ (took\ :\ \ensuremath{\exists}\ w,\ old.\allowbreak{}circuit.\allowbreak{}Sat\ pubIo\ w)\ \{w0\ :\ Nat\ \ensuremath{\to}\ BitVec\ 64\}\\
+\ \ (h0\ :\ new.\allowbreak{}Given\ pubIo\ w0)\ :\\
+\ \ \ensuremath{\exists}\ w,\\
+\ \ \ \ new.\allowbreak{}circuit.\allowbreak{}Sat\ pubIo\ w\ \ensuremath{\land}\\
+\ \ \ \ \ \ (\ensuremath{\forall}\ (i\ :\ Nat),\\
+\ \ \ \ \ \ \ \ \ \ i\ \ensuremath{<}\ new.\allowbreak{}circuit.\allowbreak{}base.\allowbreak{}numWords\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ new.\allowbreak{}circuit.\allowbreak{}run\ fns\ new.\allowbreak{}order\ w0\ i\ =\ w\ i)\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ new.\allowbreak{}steps\ \ensuremath{\le}\ budgets.\allowbreak{}maxSteps
+\end{leanbox}}
+% declaration OwnerExit PanZk.ZkLean.SkewRatchetBounty PanZk.ZkLean.SkewRatchetBounty.owner_exit_after
+% axioms OwnerExit [propext, Classical.choice, Quot.sound]
+\newcommand{\LeanOwnerExit}{\begin{leanbox}
+theorem\ PanZk.\allowbreak{}ZkLean.\allowbreak{}SkewRatchetBounty.\allowbreak{}owner\_\allowbreak{}exit\_\allowbreak{}after\ \{W\ :\ Weights\}\\
+\ \ \{fns\ :\ Fns\}\ \{budgets\ :\ Budgets\}\ \{reward\ :\ Nat\}\\
+\ \ \{s\ s\textquotesingle{}\ :\ Contract\}\ \{ms\ :\ List\ SkewRatchetBounty.\allowbreak{}Move\}\\
+\ \ \{n\ :\ Nat\}\\
+\ \ (h\ :\ SkewRatchetBounty.\allowbreak{}Run\ W\ fns\ budgets\ reward\ s\ ms\ n\ s\textquotesingle{})\\
+\ \ (d\ :\ Kernel.\allowbreak{}direct\ fns\ s.\allowbreak{}kernel\ =\ true)\\
+\ \ (hfn\ :\ FnOk\ s\textquotesingle{}.\allowbreak{}kernel.\allowbreak{}circuit\ fns)\\
+\ \ \{pubIo\ :\ List\ (BitVec\ 64)\}\\
+\ \ (took\ :\ \ensuremath{\exists}\ w,\ s.\allowbreak{}kernel.\allowbreak{}circuit.\allowbreak{}Sat\ pubIo\ w)\\
+\ \ \{w0\ :\ Nat\ \ensuremath{\to}\ BitVec\ 64\}\ (h0\ :\ s\textquotesingle{}.\allowbreak{}kernel.\allowbreak{}Given\ pubIo\ w0)\ :\\
+\ \ \ensuremath{\exists}\ w,\\
+\ \ \ \ s\textquotesingle{}.\allowbreak{}kernel.\allowbreak{}circuit.\allowbreak{}Sat\ pubIo\ w\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ensuremath{\forall}\ (i\ :\ Nat),\\
+\ \ \ \ \ \ \ \ i\ \ensuremath{<}\ s\textquotesingle{}.\allowbreak{}kernel.\allowbreak{}circuit.\allowbreak{}base.\allowbreak{}numWords\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ s\textquotesingle{}.\allowbreak{}kernel.\allowbreak{}circuit.\allowbreak{}run\ fns\ s\textquotesingle{}.\allowbreak{}kernel.\allowbreak{}order\ w0\ i\ =\ w\ i
+\end{leanbox}}
+% declaration Eliminates PanZk.ZkLean.AgileVerifierChain PanZk.ZkLean.AgileVerifier.paretoEquiv_eliminates_ransom
+% axioms Eliminates []
+\newcommand{\LeanEliminates}{\begin{leanbox}
+theorem\ PanZk.\allowbreak{}ZkLean.\allowbreak{}AgileVerifier.\allowbreak{}paretoEquiv\_\allowbreak{}eliminates\_\allowbreak{}ransom\\
+\ \ \{I\ :\ Interp\}\ (hl\ :\ Lawful\ I.\allowbreak{}alu)\ \{id\ :\ Identity\}\\
+\ \ \{a\ b\ :\ Impl\}\ \{t\ :\ Translation\}\ (he\ :\ Equivalent\ id\ a\ b\ t)\\
+\ \ \{s\ :\ Nat\ \ensuremath{\to}\ Nat\}\ (hi\ :\ holds\ I.\allowbreak{}H\ I.\allowbreak{}alu\ I.\allowbreak{}sg\ I.\allowbreak{}ex\ a.\allowbreak{}inv\ s)\\
+\ \ \{post\ ctx\ :\ Nat\}\ \{inn\ out\ m\ :\ Nat\ \ensuremath{\to}\ Nat\}\\
+\ \ (took\ :\\
+\ \ \ \ AgileVerifier.\allowbreak{}Acc\ I.\allowbreak{}H\ I.\allowbreak{}alu\ I.\allowbreak{}sg\ I.\allowbreak{}ex\ a.\allowbreak{}code\ (vkOf\ I\ a.\allowbreak{}vk)\\
+\ \ \ \ \ \ (head\ (root\ I.\allowbreak{}H\ I.\allowbreak{}alu\ I.\allowbreak{}sg\ I.\allowbreak{}ex\ a.\allowbreak{}com\ s)\ post\ ctx)\ inn\\
+\ \ \ \ \ \ out\ (single\ m)\ zeros)\ :\\
+\ \ (\ensuremath{\forall}\ (g\ :\ Nat\ \ensuremath{\to}\ Nat),\\
+\ \ \ \ \ \ Resigned\ I.\allowbreak{}H\ I.\allowbreak{}alu\ I.\allowbreak{}sg\ I.\allowbreak{}ex\ id.\allowbreak{}ports\ a.\allowbreak{}view\ s\\
+\ \ \ \ \ \ \ \ \ \ (dig\ I.\allowbreak{}H\ id.\allowbreak{}ports\ ctx\\
+\ \ \ \ \ \ \ \ \ \ \ \ (root\ I.\allowbreak{}H\ I.\allowbreak{}alu\ I.\allowbreak{}sg\ I.\allowbreak{}ex\ a.\allowbreak{}com\ s)\ post\ inn\ out)\\
+\ \ \ \ \ \ \ \ \ \ (dig\ I.\allowbreak{}H\ id.\allowbreak{}ports\ ctx\\
+\ \ \ \ \ \ \ \ \ \ \ \ (root\ I.\allowbreak{}H\ I.\allowbreak{}alu\ I.\allowbreak{}sg\ I.\allowbreak{}ex\ b.\allowbreak{}com\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ (look\ I.\allowbreak{}H\ I.\allowbreak{}alu\ I.\allowbreak{}sg\ I.\allowbreak{}ex\ t.\allowbreak{}to\ s))\\
+\ \ \ \ \ \ \ \ \ \ \ \ (root\ I.\allowbreak{}H\ I.\allowbreak{}alu\ I.\allowbreak{}sg\ I.\allowbreak{}ex\ b.\allowbreak{}com\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ (landed\ I.\allowbreak{}H\ I.\allowbreak{}alu\ I.\allowbreak{}sg\ I.\allowbreak{}ex\ a.\allowbreak{}com\ t.\allowbreak{}nxt\ s\ post\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ ctx\ inn\ out\ m))\\
+\ \ \ \ \ \ \ \ \ \ \ \ inn\ out)\\
+\ \ \ \ \ \ \ \ \ \ g\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ AgileVerifier.\allowbreak{}Acc\ I.\allowbreak{}H\ I.\allowbreak{}alu\ I.\allowbreak{}sg\ I.\allowbreak{}ex\ b.\allowbreak{}code\\
+\ \ \ \ \ \ \ \ \ \ (vkOf\ I\ b.\allowbreak{}vk)\\
+\ \ \ \ \ \ \ \ \ \ (head\\
+\ \ \ \ \ \ \ \ \ \ \ \ (root\ I.\allowbreak{}H\ I.\allowbreak{}alu\ I.\allowbreak{}sg\ I.\allowbreak{}ex\ b.\allowbreak{}com\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ (look\ I.\allowbreak{}H\ I.\allowbreak{}alu\ I.\allowbreak{}sg\ I.\allowbreak{}ex\ t.\allowbreak{}to\ s))\\
+\ \ \ \ \ \ \ \ \ \ \ \ (root\ I.\allowbreak{}H\ I.\allowbreak{}alu\ I.\allowbreak{}sg\ I.\allowbreak{}ex\ b.\allowbreak{}com\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ (landed\ I.\allowbreak{}H\ I.\allowbreak{}alu\ I.\allowbreak{}sg\ I.\allowbreak{}ex\ a.\allowbreak{}com\ t.\allowbreak{}nxt\ s\ post\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ ctx\ inn\ out\ m))\\
+\ \ \ \ \ \ \ \ \ \ \ \ ctx)\\
+\ \ \ \ \ \ \ \ \ \ inn\ out\\
+\ \ \ \ \ \ \ \ \ \ (single\\
+\ \ \ \ \ \ \ \ \ \ \ \ (tab\ I.\allowbreak{}H\ I.\allowbreak{}alu\ I.\allowbreak{}sg\ I.\allowbreak{}ex\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ (seen\ s\ (root\ I.\allowbreak{}H\ I.\allowbreak{}alu\ I.\allowbreak{}sg\ I.\allowbreak{}ex\ a.\allowbreak{}com\ s)\ post\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ ctx\ inn\ out\ g\ m)\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ t.\allowbreak{}wit\ zeros))\\
+\ \ \ \ \ \ \ \ \ \ zeros)\ \ensuremath{\lor}\\
+\ \ \ \ AgileVerifier.\allowbreak{}Clash\ I.\allowbreak{}H\ I.\allowbreak{}alu\ I.\allowbreak{}sg\ I.\allowbreak{}ex\ a.\allowbreak{}com\ s
+\end{leanbox}}
+% declaration LockPublic PanZk.ZkLean.AgileVerifierChain PanZk.ZkLean.AgileVerifier.pareto_lock_is_public
+% axioms LockPublic [propext, Classical.choice, Quot.sound]
+\newcommand{\LeanLockPublic}{\begin{leanbox}
+theorem\ PanZk.\allowbreak{}ZkLean.\allowbreak{}AgileVerifier.\allowbreak{}pareto\_\allowbreak{}lock\_\allowbreak{}is\_\allowbreak{}public\ (n\ :\ Bits)\\
+\ \ (t\ :\ Translation)\\
+\ \ (he\ :\ Equivalent\ wallet\ treeImpl\ (lockedImpl\ n)\ t)\ :\\
+\ \ (tab\ hashInj\ alu64\ (fun\ x\ x\_\allowbreak{}1\ x\_\allowbreak{}2\ x\_\allowbreak{}3\ \ensuremath{\mapsto}\ 0)\ (fun\ x\ x\_\allowbreak{}1\ \ensuremath{\mapsto}\ 0)\\
+\ \ \ \ \ \ \ \ \ \ (seen\ zeros\ (hashInj\ (hashInj\ 0\ 0)\ 0)\\
+\ \ \ \ \ \ \ \ \ \ \ \ (hashInj\ (hashInj\ 0\ 0)\ 0)\ 0\ zeros\ zeros\ zeros\\
+\ \ \ \ \ \ \ \ \ \ \ \ zeros)\\
+\ \ \ \ \ \ \ \ \ \ t.\allowbreak{}wit\ zeros\ 8\ +\\
+\ \ \ \ \ \ \ \ 2)\ *\\
+\ \ \ \ \ \ (tab\ hashInj\ alu64\ (fun\ x\ x\_\allowbreak{}1\ x\_\allowbreak{}2\ x\_\allowbreak{}3\ \ensuremath{\mapsto}\ 0)\\
+\ \ \ \ \ \ \ \ \ \ (fun\ x\ x\_\allowbreak{}1\ \ensuremath{\mapsto}\ 0)\\
+\ \ \ \ \ \ \ \ \ \ (seen\ zeros\ (hashInj\ (hashInj\ 0\ 0)\ 0)\\
+\ \ \ \ \ \ \ \ \ \ \ \ (hashInj\ (hashInj\ 0\ 0)\ 0)\ 0\ zeros\ zeros\ zeros\\
+\ \ \ \ \ \ \ \ \ \ \ \ zeros)\\
+\ \ \ \ \ \ \ \ \ \ t.\allowbreak{}wit\ zeros\ 9\ +\\
+\ \ \ \ \ \ \ \ 2)\ =\\
+\ \ \ \ num\ n
+\end{leanbox}}
+% declaration Copies PanZk.ZkLean.ReflectiveSkewRatchet PanZk.ZkLean.ReflectiveSkewRatchet.wallet_copies
+% axioms Copies [propext, Classical.choice, Quot.sound]
+\newcommand{\LeanCopies}{\begin{leanbox}
+theorem\ PanZk.\allowbreak{}ZkLean.\allowbreak{}ReflectiveSkewRatchet.\allowbreak{}wallet\_\allowbreak{}copies\ (I\ :\ Interp)\\
+\ \ (tp\ :\ Nat\ \ensuremath{\to}\ Nat\ \ensuremath{\to}\ Nat)\ :\\
+\ \ copy\ tp\ stateCopies\ =\\
+\ \ \ \ \ \ tab\ I.\allowbreak{}H\ I.\allowbreak{}alu\ I.\allowbreak{}sg\ I.\allowbreak{}ex\ tp\ chainToTree.\allowbreak{}to\ zeros\ \ensuremath{\land}\\
+\ \ \ \ copy\ tp\ nextCopies\ =\\
+\ \ \ \ \ \ \ \ tab\ I.\allowbreak{}H\ I.\allowbreak{}alu\ I.\allowbreak{}sg\ I.\allowbreak{}ex\ tp\ chainToTree.\allowbreak{}nxt\ zeros\ \ensuremath{\land}\\
+\ \ \ \ \ \ copy\ tp\ witnessCopies\ =\\
+\ \ \ \ \ \ \ \ \ \ tab\ I.\allowbreak{}H\ I.\allowbreak{}alu\ I.\allowbreak{}sg\ I.\allowbreak{}ex\ tp\ chainToTree.\allowbreak{}wit\ zeros\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ walletSteps\ =\ 14
+\end{leanbox}}
+% declaration Replay PanZk.ZkLean.ReflectiveSkewRatchet PanZk.ZkLean.ReflectiveSkewRatchet.replay_sound
+% axioms Replay [propext, Classical.choice, Quot.sound]
+\newcommand{\LeanReplay}{\begin{leanbox}
+theorem\ PanZk.\allowbreak{}ZkLean.\allowbreak{}ReflectiveSkewRatchet.\allowbreak{}replay\_\allowbreak{}sound\\
+\ \ \{tables\ :\ List\ (List\ Word64)\}\ \{pins\ :\ List\ Nat\}\\
+\ \ \{src\ dst\ :\ RvsdgRegion\ Word64\}\ \{eqc\ :\ EqSatCert\ Word64\}\\
+\ \ \{a\ b\ :\ SlabCircuit\}\ \{passes\ :\ List\ Pass\}\ \{out\ :\ Circuit\}\\
+\ \ (ha\ :\ RvsdgSlab.\allowbreak{}ofRegion\ tables\ pins\ src\ =\ some\ a)\\
+\ \ (hb\ :\ RvsdgSlab.\allowbreak{}ofRegion\ tables\ pins\ dst\ =\ some\ b)\\
+\ \ (he\ :\ checkEqSatCert\ (wordEnv\ tables)\ src\ dst\ eqc\ =\ true)\\
+\ \ (flat\ :\ b.\allowbreak{}blocks\ =\ [])\\
+\ \ (hp\ :\ replay\ \{\ base\ :=\ b\ \}\ passes\ =\ some\ out)\ :\\
+\ \ SlabSupercompile.\allowbreak{}Same\ \{\ base\ :=\ a\ \}\ out
+\end{leanbox}}
+% declaration Compact PanZk.ZkLean.ReflectiveSkewRatchet PanZk.ZkLean.ReflectiveSkewRatchet.realize_sat
+% axioms Compact [propext, Classical.choice, Quot.sound]
+\newcommand{\LeanCompact}{\begin{leanbox}
+theorem\ PanZk.\allowbreak{}ZkLean.\allowbreak{}ReflectiveSkewRatchet.\allowbreak{}realize\_\allowbreak{}sat\ (q\ :\ Quote)\ :\\
+\ \ (\ensuremath{\exists}\ w,\ separate.\allowbreak{}circuit.\allowbreak{}Sat\ (statement\ q)\ w)\ \ensuremath{\land}\\
+\ \ \ \ combined.\allowbreak{}circuit.\allowbreak{}Sat\ (statement\ q)\ (realize\ (pack\ q))
+\end{leanbox}}
+% declaration Budget PanZk.ZkLean.ReflectiveSkewRatchet PanZk.ZkLean.ReflectiveSkewRatchet.book_budget
+% axioms Budget [propext, Classical.choice, Quot.sound]
+\newcommand{\LeanBudget}{\begin{leanbox}
+theorem\ PanZk.\allowbreak{}ZkLean.\allowbreak{}ReflectiveSkewRatchet.\allowbreak{}book\_\allowbreak{}budget\ \{mem\ :\ Heap\}\\
+\ \ \{sponge\ :\ List\ Word64\ \ensuremath{\to}\ Prop\}\ \{r\ :\ SRec\}\ \{budget\ :\ Nat\}\\
+\ \ (run\ :\ BookSem\ reflectiveTacticsSemBook\ mem\ sponge\ r)\\
+\ \ (entry\ :\ r.\allowbreak{}region\ =\ 5\#64)\ (ok\ :\ r.\allowbreak{}status\ =\ 0\#64)\\
+\ \ (col\ :\ r.\allowbreak{}arg0\ =\ 0\#64)\\
+\ \ (data\ :\ LinSysAt\ mem\ r.\allowbreak{}arg1\ 1\ 2\ (overrun\ budget))\ :\\
+\ \ (overrun\ budget).\allowbreak{}Unsat
+\end{leanbox}}
+% declaration Upgrade PanZk.ZkLean.ReflectiveSkewRatchet PanZk.ZkLean.ReflectiveSkewRatchet.upgrade_sound
+% axioms Upgrade [propext, Classical.choice, Quot.sound]
+\newcommand{\LeanUpgrade}{\begin{leanbox}
+theorem\ PanZk.\allowbreak{}ZkLean.\allowbreak{}ReflectiveSkewRatchet.\allowbreak{}upgrade\_\allowbreak{}sound\ (q\ :\ Quote)\\
+\ \ (pos\ :\ 0\ \ensuremath{<}\ ReflectiveSkewRatchet.\allowbreak{}amount\ q)\ \{budget\ :\ Nat\}\\
+\ \ (checked\ :\ (overrun\ budget).\allowbreak{}Unsat)\ :\\
+\ \ Ratchets\ (Step.\allowbreak{}mk\ (before\ q)\ (after\ q))\ \ensuremath{\land}\\
+\ \ \ \ VaultAdmits\\
+\ \ \ \ \ \ \ \ (VaultFloor.\allowbreak{}Claim.\allowbreak{}mk\\
+\ \ \ \ \ \ \ \ \ \ (FloorSpec.\allowbreak{}mk\ 1\ (ReflectiveSkewRatchet.\allowbreak{}amount\ q))\\
+\ \ \ \ \ \ \ \ \ \ (after\ q))\ \ensuremath{\land}\\
+\ \ \ \ \ \ Admits\ (treasury\ (ReflectiveSkewRatchet.\allowbreak{}amount\ q))\\
+\ \ \ \ \ \ \ \ \ \ (ofCircuit\ (after\ q))\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ SkewParetoRatchet\ flagshipWeights\ noFns\ separate\\
+\ \ \ \ \ \ \ \ \ \ \ \ combined\ 8\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ realizeSteps\ \ensuremath{\le}\ budget\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ensuremath{\forall}\ (i\ :\ Nat),\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ CircuitSat\ (after\ q)\ i\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (i\ +\ ReflectiveSkewRatchet.\allowbreak{}amount\ q)\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (wires\ (pack\ q))
+\end{leanbox}}
+% declaration Principal PanZk.ZkLean.SkewRatchetBounty PanZk.ZkLean.SkewRatchetBounty.principal_conservation_under_any_ratchet_sequence
+% axioms Principal [propext, Classical.choice, Quot.sound]
+\newcommand{\LeanPrincipal}{\begin{leanbox}
+theorem\ PanZk.\allowbreak{}ZkLean.\allowbreak{}SkewRatchetBounty.\allowbreak{}principal\_\allowbreak{}conservation\_\allowbreak{}under\_\allowbreak{}any\_\allowbreak{}ratchet\_\allowbreak{}sequence\\
+\ \ \{W\ :\ Weights\}\ \{fns\ :\ Fns\}\ \{budgets\ :\ Budgets\}\ \{reward\ :\ Nat\}\\
+\ \ \{s\ s\textquotesingle{}\ :\ Contract\}\ \{ms\ :\ List\ SkewRatchetBounty.\allowbreak{}Move\}\\
+\ \ \{n\ :\ Nat\}\\
+\ \ (h\ :\ SkewRatchetBounty.\allowbreak{}Run\ W\ fns\ budgets\ reward\ s\ ms\ n\ s\textquotesingle{})\\
+\ \ (only\ :\\
+\ \ \ \ \ensuremath{\forall}\ (m\ :\ SkewRatchetBounty.\allowbreak{}Move),\\
+\ \ \ \ \ \ m\ \ensuremath{\in}\ ms\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ (\ensuremath{\exists}\ next\ finder\ drop,\\
+\ \ \ \ \ \ \ \ \ \ \ \ m\ =\ Move.\allowbreak{}improve\ next\ finder\ drop)\ \ensuremath{\lor}\\
+\ \ \ \ \ \ \ \ \ \ \ensuremath{\exists}\ k,\ m\ =\ Move.\allowbreak{}refund\ k)\ :\\
+\ \ s\textquotesingle{}.\allowbreak{}principal\ =\ s.\allowbreak{}principal
+\end{leanbox}}
+% declaration Prizes PanZk.ZkLean.SkewRatchetBounty PanZk.ZkLean.SkewRatchetBounty.prizes_bounded
+% axioms Prizes [propext, Classical.choice, Quot.sound]
+\newcommand{\LeanPrizes}{\begin{leanbox}
+theorem\ PanZk.\allowbreak{}ZkLean.\allowbreak{}SkewRatchetBounty.\allowbreak{}prizes\_\allowbreak{}bounded\ \{W\ :\ Weights\}\\
+\ \ \{fns\ :\ Fns\}\ \{budgets\ :\ Budgets\}\ \{reward\ :\ Nat\}\\
+\ \ \{s\ s\textquotesingle{}\ :\ Contract\}\ \{ms\ :\ List\ SkewRatchetBounty.\allowbreak{}Move\}\\
+\ \ \{n\ :\ Nat\}\\
+\ \ (h\ :\ SkewRatchetBounty.\allowbreak{}Run\ W\ fns\ budgets\ reward\ s\ ms\ n\ s\textquotesingle{})\ :\\
+\ \ n\ +\ reward\ *\ Kernel.\allowbreak{}cost\ W\ s\textquotesingle{}.\allowbreak{}kernel\ \ensuremath{\le}\\
+\ \ \ \ \ \ reward\ *\ Kernel.\allowbreak{}cost\ W\ s.\allowbreak{}kernel\ \ensuremath{\land}\\
+\ \ \ \ (\ensuremath{\forall}\ (finder\ :\ SkewRatchetBounty.\allowbreak{}Digest),\\
+\ \ \ \ \ \ \ \ n\ \ensuremath{\le}\\
+\ \ \ \ \ \ \ \ \ \ Move.\allowbreak{}won\ reward\\
+\ \ \ \ \ \ \ \ \ \ \ \ \{\ kernel\ :=\ s.\allowbreak{}kernel,\ principal\ :=\ s.\allowbreak{}principal,\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ bounty\ :=\ s.\allowbreak{}bounty\ +\ sumOf\ Move.\allowbreak{}toBounty\ ms\ \}\\
+\ \ \ \ \ \ \ \ \ \ \ \ (Move.\allowbreak{}improve\ s\textquotesingle{}.\allowbreak{}kernel\ finder\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ (Kernel.\allowbreak{}cost\ W\ s.\allowbreak{}kernel\ {-}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ Kernel.\allowbreak{}cost\ W\ s\textquotesingle{}.\allowbreak{}kernel)))\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ensuremath{\forall}\ (finder\ :\ SkewRatchetBounty.\allowbreak{}Digest)\ (drop\ :\ Nat)\\
+\ \ \ \ \ \ \ \ (t\ :\ Contract),\\
+\ \ \ \ \ \ \ \ SkewRatchetBounty.\allowbreak{}Leg\ W\ fns\ budgets\ reward\ s\\
+\ \ \ \ \ \ \ \ \ \ \ \ (Move.\allowbreak{}improve\ s\textquotesingle{}.\allowbreak{}kernel\ finder\ drop)\ t\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ Kernel.\allowbreak{}cost\ W\ s\textquotesingle{}.\allowbreak{}kernel\ +\ drop\ =\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ Kernel.\allowbreak{}cost\ W\ s.\allowbreak{}kernel\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ sumOf\ Move.\allowbreak{}toBounty\ ms\ =\ 0\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ n\ \ensuremath{\le}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ Move.\allowbreak{}won\ reward\ s\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (Move.\allowbreak{}improve\ s\textquotesingle{}.\allowbreak{}kernel\ finder\ drop)
+\end{leanbox}}
+% declaration Refund PanZk.ZkLean.SkewRatchetBounty PanZk.ZkLean.SkewRatchetBounty.refund_leaves_prizes
+% axioms Refund [propext, Classical.choice, Quot.sound]
+\newcommand{\LeanRefund}{\begin{leanbox}
+theorem\ PanZk.\allowbreak{}ZkLean.\allowbreak{}SkewRatchetBounty.\allowbreak{}refund\_\allowbreak{}leaves\_\allowbreak{}prizes\\
+\ \ \{W\ :\ Weights\}\ \{fns\ :\ Fns\}\ \{budgets\ :\ Budgets\}\ \{reward\ :\ Nat\}\\
+\ \ \{s\ s\textquotesingle{}\ :\ Contract\}\ \{ms\ :\ List\ SkewRatchetBounty.\allowbreak{}Move\}\\
+\ \ \{n\ k\ :\ Nat\}\\
+\ \ (spare\ :\ reward\ *\ Kernel.\allowbreak{}cost\ W\ s.\allowbreak{}kernel\ +\ k\ \ensuremath{\le}\ s.\allowbreak{}bounty)\\
+\ \ (run\ :\\
+\ \ \ \ SkewRatchetBounty.\allowbreak{}Run\ W\ fns\ budgets\ reward\\
+\ \ \ \ \ \ \{\ kernel\ :=\ s.\allowbreak{}kernel,\ principal\ :=\ s.\allowbreak{}principal,\\
+\ \ \ \ \ \ \ \ bounty\ :=\ s.\allowbreak{}bounty\ {-}\ k\ \}\\
+\ \ \ \ \ \ ms\ n\ s\textquotesingle{})\ :\\
+\ \ SkewRatchetBounty.\allowbreak{}Run\ W\ fns\ budgets\ reward\ s\ ms\ n\\
+\ \ \ \ \ \ \{\ kernel\ :=\ s\textquotesingle{}.\allowbreak{}kernel,\ principal\ :=\ s\textquotesingle{}.\allowbreak{}principal,\\
+\ \ \ \ \ \ \ \ bounty\ :=\ s\textquotesingle{}.\allowbreak{}bounty\ +\ k\ \}\ \ensuremath{\land}\\
+\ \ \ \ SamePayments\ W\ fns\ budgets\ reward\\
+\ \ \ \ \ \ \ \ \{\ kernel\ :=\ s.\allowbreak{}kernel,\ principal\ :=\ s.\allowbreak{}principal,\\
+\ \ \ \ \ \ \ \ \ \ bounty\ :=\ s.\allowbreak{}bounty\ {-}\ k\ \}\\
+\ \ \ \ \ \ \ \ s\ ms\ \ensuremath{\land}\\
+\ \ \ \ \ \ reward\ *\ Kernel.\allowbreak{}cost\ W\ s\textquotesingle{}.\allowbreak{}kernel\ \ensuremath{\le}\ s\textquotesingle{}.\allowbreak{}bounty
+\end{leanbox}}
+% declaration Finder PanZk.ZkLean.SkewRatchetBounty PanZk.ZkLean.SkewRatchetBounty.taken_is_leg_or_collision
+% axioms Finder [propext, Classical.choice, Quot.sound]
+\newcommand{\LeanFinder}{\begin{leanbox}
+theorem\ PanZk.\allowbreak{}ZkLean.\allowbreak{}SkewRatchetBounty.\allowbreak{}taken\_\allowbreak{}is\_\allowbreak{}leg\_\allowbreak{}or\_\allowbreak{}collision\\
+\ \ \{W\ :\ Weights\}\ \{fns\ :\ Fns\}\ \{budgets\ :\ Budgets\}\ \{reward\ :\ Nat\}\\
+\ \ \{s\ :\ Contract\}\ \{old\ new\ :\ Kernel\}\\
+\ \ \{vk\ :\ Kernel\ \ensuremath{\to}\ SkewRatchetBounty.\allowbreak{}Digest\}\ \{next\ :\ Kernel\}\\
+\ \ \{finder\ :\ SkewRatchetBounty.\allowbreak{}Digest\}\ \{drop\ :\ Nat\}\\
+\ \ \{cert\ :\ ReifiedSkewRatchetCert\ W\ fns\ budgets\ old\ new\}\\
+\ \ (t\ :\\
+\ \ \ \ Taken\ (fun\ c\ \ensuremath{\mapsto}\ checks\ vk\ cert\ c\ =\ true)\ vk\ s\ next\ finder\\
+\ \ \ \ \ \ drop)\ :\\
+\ \ (\ensuremath{\exists}\ s\textquotesingle{},\\
+\ \ \ \ \ \ SkewRatchetBounty.\allowbreak{}Leg\ W\ fns\ budgets\ reward\ s\\
+\ \ \ \ \ \ \ \ (Move.\allowbreak{}improve\ next\ finder\ drop)\ s\textquotesingle{})\ \ensuremath{\lor}\\
+\ \ \ \ \ensuremath{\exists}\ a\ b,\ a\ \ensuremath{\ne}\ b\ \ensuremath{\land}\ vk\ a\ =\ vk\ b\ \ensuremath{\land}\ (a\ =\ s.\allowbreak{}kernel\ \ensuremath{\lor}\ a\ =\ next)
+\end{leanbox}}
+% declaration FrontRun PanZk.ZkLean.SkewRatchetBounty PanZk.ZkLean.SkewRatchetBounty.front_run_refused
+% axioms FrontRun [propext, Classical.choice, Quot.sound]
+\newcommand{\LeanFrontRun}{\begin{leanbox}
+theorem\ PanZk.\allowbreak{}ZkLean.\allowbreak{}SkewRatchetBounty.\allowbreak{}front\_\allowbreak{}run\_\allowbreak{}refused\ \{W\ :\ Weights\}\\
+\ \ \{fns\ :\ Fns\}\ \{budgets\ :\ Budgets\}\ \{old\ new\ :\ Kernel\}\\
+\ \ \{vk\ :\ Kernel\ \ensuremath{\to}\ SkewRatchetBounty.\allowbreak{}Digest\}\\
+\ \ \{cert\ :\ ReifiedSkewRatchetCert\ W\ fns\ budgets\ old\ new\}\\
+\ \ \{a\ b\ :\ SkewRatchetBounty.\allowbreak{}Claim\}\\
+\ \ (first\ :\ checks\ vk\ cert\ a\ =\ true)\\
+\ \ (second\ :\ checks\ vk\ cert\ b\ =\ true)\ :\\
+\ \ a.\allowbreak{}finder\ =\ b.\allowbreak{}finder\ \ensuremath{\land}\ a\ =\ b
+\end{leanbox}}
+% declaration Loop PanZk.ZkLean.AutonomousBountyLoop PanZk.ZkLean.AutonomousBountyLoop.self_optimizing_agent_ratchet_converges_and_preserves_floor
+% axioms Loop [propext, Classical.choice, Quot.sound]
+\newcommand{\LeanLoop}{\begin{leanbox}
+theorem\ PanZk.\allowbreak{}ZkLean.\allowbreak{}AutonomousBountyLoop.\allowbreak{}self\_\allowbreak{}optimizing\_\allowbreak{}agent\_\allowbreak{}ratchet\_\allowbreak{}converges\_\allowbreak{}and\_\allowbreak{}preserves\_\allowbreak{}floor\\
+\ \ \{M\ P\ :\ Type\}\ \{S\ :\ Setting\ M\ P\}\ \{u\ v\ :\ World\ M\}\\
+\ \ (h\ :\ Turns\ S\ u\ v)\ (good\ :\ Good\ S.\allowbreak{}terms\ u.\allowbreak{}agent)\\
+\ \ (thinks\ :\ Thinks\ S\ u)\\
+\ \ (runs\ :\ Brain.\allowbreak{}runs\ S.\allowbreak{}asks.\allowbreak{}given\ u.\allowbreak{}brain\ =\ true)\\
+\ \ \{tables\ :\ List\ (List\ Word)\}\ \{spec\ :\ BushelMembraneSpec\}\\
+\ \ \{policy\ :\ List\ Word\}\\
+\ \ (membrane\ :\ IsMembrane\ tables\ spec\ policy\ u.\allowbreak{}brain)\ :\\
+\ \ (Brain.\allowbreak{}weight\ S.\allowbreak{}asks.\allowbreak{}weights\ v.\allowbreak{}brain\ +\ (v.\allowbreak{}taken\ {-}\ u.\allowbreak{}taken)\ \ensuremath{\le}\\
+\ \ \ \ \ \ \ \ Brain.\allowbreak{}weight\ S.\allowbreak{}asks.\allowbreak{}weights\ u.\allowbreak{}brain\ \ensuremath{\land}\\
+\ \ \ \ \ \ (v.\allowbreak{}taken\ \ensuremath{\ne}\ u.\allowbreak{}taken\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ Brain.\allowbreak{}weight\ S.\allowbreak{}asks.\allowbreak{}weights\ v.\allowbreak{}brain\ \ensuremath{<}\\
+\ \ \ \ \ \ \ \ \ \ Brain.\allowbreak{}weight\ S.\allowbreak{}asks.\allowbreak{}weights\ u.\allowbreak{}brain))\ \ensuremath{\land}\\
+\ \ \ \ (v.\allowbreak{}paid\ {-}\ u.\allowbreak{}paid\ \ensuremath{\le}\ u.\allowbreak{}escrow\ +\ (v.\allowbreak{}posted\ {-}\ u.\allowbreak{}posted)\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ v.\allowbreak{}paid\ +\\
+\ \ \ \ \ \ \ \ \ \ \ \ S.\allowbreak{}asks.\allowbreak{}reward\ *\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ Brain.\allowbreak{}weight\ S.\allowbreak{}asks.\allowbreak{}weights\ v.\allowbreak{}brain\ \ensuremath{\le}\\
+\ \ \ \ \ \ \ \ \ \ u.\allowbreak{}paid\ +\\
+\ \ \ \ \ \ \ \ \ \ \ \ S.\allowbreak{}asks.\allowbreak{}reward\ *\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ Brain.\allowbreak{}weight\ S.\allowbreak{}asks.\allowbreak{}weights\ u.\allowbreak{}brain)\ \ensuremath{\land}\\
+\ \ \ \ \ \ (min\ u.\allowbreak{}agent.\allowbreak{}treasury\ S.\allowbreak{}terms.\allowbreak{}reserve\ \ensuremath{\le}\\
+\ \ \ \ \ \ \ \ \ \ \ \ v.\allowbreak{}agent.\allowbreak{}treasury\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ v.\allowbreak{}agent.\allowbreak{}spent\ \ensuremath{\le}\ S.\allowbreak{}terms.\allowbreak{}epochCap\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ Good\ S.\allowbreak{}terms\ v.\allowbreak{}agent)\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ (\ensuremath{\forall}\ (pub\ :\ List\ Word),\\
+\ \ \ \ \ \ \ \ \ \ \ \ v.\allowbreak{}brain.\allowbreak{}Accepts\ pub\ \ensuremath{\leftrightarrow}\ u.\allowbreak{}brain.\allowbreak{}Accepts\ pub)\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ Brain.\allowbreak{}runs\ S.\allowbreak{}asks.\allowbreak{}given\ v.\allowbreak{}brain\ =\ true\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ IsMembrane\ tables\ spec\ policy\ v.\allowbreak{}brain\ \ensuremath{\land}\ Thinks\ S\ v
+\end{leanbox}}
+% declaration Settles PanZk.ZkLean.AutonomousBountyLoop PanZk.ZkLean.AutonomousBountyLoop.settles
+% axioms Settles [propext, Classical.choice, Quot.sound]
+\newcommand{\LeanSettles}{\begin{leanbox}
+theorem\ PanZk.\allowbreak{}ZkLean.\allowbreak{}AutonomousBountyLoop.\allowbreak{}settles\ \{M\ P\ :\ Type\}\\
+\ \ \{S\ :\ Setting\ M\ P\}\ (f\ :\ Nat\ \ensuremath{\to}\ World\ M)\\
+\ \ (h\ :\ \ensuremath{\forall}\ (n\ :\ Nat),\ Turn\ S\ (f\ n)\ (f\ (n\ +\ 1)))\ :\\
+\ \ \ensuremath{\exists}\ N,\ \ensuremath{\forall}\ (n\ :\ Nat),\ N\ \ensuremath{\le}\ n\ \ensuremath{\to}\ (f\ n).\allowbreak{}brain\ =\ (f\ N).\allowbreak{}brain
+\end{leanbox}}
+% declaration LoopFrontRun PanZk.ZkLean.AutonomousBountyLoop PanZk.ZkLean.AutonomousBountyLoop.front_run_refused
+% axioms LoopFrontRun [propext, Classical.choice, Quot.sound]
+\newcommand{\LeanLoopFrontRun}{\begin{leanbox}
+theorem\ PanZk.\allowbreak{}ZkLean.\allowbreak{}AutonomousBountyLoop.\allowbreak{}front\_\allowbreak{}run\_\allowbreak{}refused\\
+\ \ \{M\ P\ :\ Type\}\ \{S\ :\ Setting\ M\ P\}\ \{v\ w\ :\ World\ M\}\ \{x\ :\ Offer\ P\}\\
+\ \ (accepted\ :\ Takes\ S\ w\ x)\ :\\
+\ \ (\ensuremath{\forall}\ (c\ :\ AutonomousBountyLoop.\allowbreak{}Claim),\\
+\ \ \ \ \ \ S.\allowbreak{}checker.\allowbreak{}accepts\ c\ x.\allowbreak{}proof\ =\ true\ \ensuremath{\to}\ c\ =\ x.\allowbreak{}claim)\ \ensuremath{\land}\\
+\ \ \ \ (\ensuremath{\forall}\ (y\ :\ Offer\ P),\\
+\ \ \ \ \ \ \ \ y.\allowbreak{}proof\ =\ x.\allowbreak{}proof\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ Takes\ S\ v\ y\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ y.\allowbreak{}owner\ =\ x.\allowbreak{}owner\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ y.\allowbreak{}claim.\allowbreak{}finder\ =\ x.\allowbreak{}claim.\allowbreak{}finder)\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ensuremath{\forall}\ (thief\ :\ Key),\\
+\ \ \ \ \ \ \ \ thief\ \ensuremath{\ne}\ x.\allowbreak{}claim.\allowbreak{}finder\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ensuremath{\neg}Takes\ S\ v\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \{\ owner\ :=\ thief,\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ claim\ :=\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ have\ \_\allowbreak{}\_\allowbreak{}src\ :=\ x.\allowbreak{}claim;\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \{\ old\ :=\ \_\allowbreak{}\_\allowbreak{}src.\allowbreak{}old,\ new\ :=\ \_\allowbreak{}\_\allowbreak{}src.\allowbreak{}new,\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ finder\ :=\ thief\ \},\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ proof\ :=\ x.\allowbreak{}proof\ \}
+\end{leanbox}}
+% declaration NoSecond PanZk.ZkLean.AutonomousBountyLoop PanZk.ZkLean.AutonomousBountyLoop.no_second_prize
+% axioms NoSecond [propext, Classical.choice, Quot.sound]
+\newcommand{\LeanNoSecond}{\begin{leanbox}
+theorem\ PanZk.\allowbreak{}ZkLean.\allowbreak{}AutonomousBountyLoop.\allowbreak{}no\_\allowbreak{}second\_\allowbreak{}prize\ \{M\ P\ :\ Type\}\\
+\ \ \{S\ :\ Setting\ M\ P\}\ \{v\ w\ :\ World\ M\}\ \{next\ :\ Brain\}\\
+\ \ \{finder\ :\ Key\}\ (h\ :\ Turns\ S\ (World.\allowbreak{}after\ S\ w\ next\ finder)\ v)\\
+\ \ \{heavy\ :\ Brain\}\\
+\ \ (as\_\allowbreak{}\ :\\
+\ \ \ \ Brain.\allowbreak{}weight\ S.\allowbreak{}asks.\allowbreak{}weights\ next\ \ensuremath{\le}\\
+\ \ \ \ \ \ Brain.\allowbreak{}weight\ S.\allowbreak{}asks.\allowbreak{}weights\ heavy)\\
+\ \ (who\ :\ Key)\ (p\ :\ P)\ :\\
+\ \ S.\allowbreak{}checker.\allowbreak{}accepts\\
+\ \ \ \ \ \ \{\ old\ :=\ v.\allowbreak{}brain,\ new\ :=\ heavy,\ finder\ :=\ who\ \}\ p\ =\\
+\ \ \ \ false
+\end{leanbox}}
+% declaration Receiver PanZk.ZkLean.HolographicEnv PanZk.ZkLean.HolographicEnv.receiver_sound
+% axioms Receiver [propext, Classical.choice, Quot.sound]
+\newcommand{\LeanReceiver}{\begin{leanbox}
+theorem\ PanZk.\allowbreak{}ZkLean.\allowbreak{}HolographicEnv.\allowbreak{}receiver\_\allowbreak{}sound\\
+\ \ \{H\ :\ SemVmBook.\allowbreak{}Sponge64\}\ \{mem\ :\ Heap\}\ \{rec\ :\ SRec\}\\
+\ \ (hsem\ :\ BookSem\ zkLeanSemBook\ mem\ (SemSponge\ H)\ rec)\\
+\ \ (hentry\ :\ rec.\allowbreak{}region\ =\ 0\#64)\ (hok\ :\ rec.\allowbreak{}status\ =\ 0\#64)\\
+\ \ (env\ env\ensuremath{{}_0}\ env\ensuremath{{}_1}\ :\ Env)\ (entries\ :\ List\ EnvEntry)\\
+\ \ (hE\ :\ entriesOk\ env\ entries\ =\ true)\ (goal\ :\ Expr)\\
+\ \ (hb\ :\ exprBounded64\ goal)\\
+\ \ (hS\ :\\
+\ \ \ \ readHash4\ mem\ rec.\allowbreak{}ret\ =\\
+\ \ \ \ \ \ settledRoot\ H\ (holographicEnvRoot\ H\ env\ensuremath{{}_0}\ entries)\\
+\ \ \ \ \ \ \ \ (tableDepth\ entries.\allowbreak{}length)\\
+\ \ \ \ \ \ \ \ (holographicGoalHash\ H\ env\ensuremath{{}_1}\ goal)\ rec.\allowbreak{}arg1)\ :\\
+\ \ \ensuremath{\exists}\ blocks,\\
+\ \ \ \ (\ensuremath{\forall}\ (x\ :\ SemVmBook.\allowbreak{}Block64),\\
+\ \ \ \ \ \ \ \ x\ \ensuremath{\in}\ blocks\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ TraceQueriedSponge\ zkLeanSemBook\ mem\ H\ x\ rec)\ \ensuremath{\land}\\
+\ \ \ \ \ \ ((HashEvent\ H\ fun\ x\ \ensuremath{\mapsto}\\
+\ \ \ \ \ \ \ \ \ \ x\ \ensuremath{\in}\ blocks\ \ensuremath{\lor}\\
+\ \ \ \ \ \ \ \ \ \ \ \ x\ \ensuremath{\in}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ statementBlocks\ H\ env\ensuremath{{}_0}\ env\ensuremath{{}_1}\ entries\ goal\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ rec.\allowbreak{}arg1)\ \ensuremath{\lor}\\
+\ \ \ \ \ \ \ \ \ensuremath{\exists}\ pf,\ LowTyped\ \{\ env\ :=\ env,\ lps\ :=\ []\ \}\ []\ pf\ goal)
+\end{leanbox}}
+% declaration Cycle PanZk.ZkLean.ReflectiveSkewRatchet PanZk.ZkLean.ReflectiveSkewRatchet.cyclic_level_refused
+% axioms Cycle [propext, Classical.choice, Quot.sound]
+\newcommand{\LeanCycle}{\begin{leanbox}
+theorem\ PanZk.\allowbreak{}ZkLean.\allowbreak{}ReflectiveSkewRatchet.\allowbreak{}cyclic\_\allowbreak{}level\_\allowbreak{}refused\\
+\ \ \{H\ :\ SemVmBook.\allowbreak{}Sponge64\}\ \{Q\ :\ SemVmBook.\allowbreak{}Block64\ \ensuremath{\to}\ Prop\}\\
+\ \ \{op\ :\ BitVec\ 64\ \ensuremath{\to}\ BitVec\ 64\ \ensuremath{\to}\ Prop\}\ \{mem\ :\ Heap\}\ \{i\ :\ Nat\}\\
+\ \ \{d\ h\ :\ SemVmBook.\allowbreak{}Hash256\}\ :\\
+\ \ d.\allowbreak{}fst\ \&\&\&\ 255\#64\ =\ 1\#64\ \ensuremath{\to}\\
+\ \ \ \ (lo32\ d.\allowbreak{}snd.\allowbreak{}snd.\allowbreak{}fst).\allowbreak{}toNat\ =\ i\ \ensuremath{\to}\ \ensuremath{\neg}LvlRow\ H\ Q\ op\ mem\ i\ d\ h
+\end{leanbox}}
+% declaration Typed PanZk.ZkLean.KernelConsistencyBook PanZk.ZkLean.KernelConsistencyBook.AcceptedRun.typed
+% axioms Typed [propext, Classical.choice, Quot.sound]
+\newcommand{\LeanTyped}{\begin{leanbox}
+theorem\ PanZk.\allowbreak{}ZkLean.\allowbreak{}KernelConsistencyBook.\allowbreak{}AcceptedRun.\allowbreak{}typed\\
+\ \ \{H\ :\ SemVmBook.\allowbreak{}Sponge64\}\ \{V\ :\ Env\}\ \{goal\ :\ Expr\}\\
+\ \ (r\ :\ AcceptedRun\ H\ V\ goal)\ :\\
+\ \ r.\allowbreak{}Event\ \ensuremath{\lor}\\
+\ \ \ \ \ensuremath{\exists}\ pf,\ EqIn\ (Below\ 3)\ \{\ env\ :=\ V,\ lps\ :=\ []\ \}\ []\ pf\ pf\ goal
+\end{leanbox}}
+% declaration False PanZk.ZkLean.KernelConsistencyBook PanZk.ZkLean.KernelConsistencyBook.run_not_false
+% axioms False [propext, Classical.choice, Quot.sound]
+\newcommand{\LeanFalse}{\begin{leanbox}
+theorem\ PanZk.\allowbreak{}ZkLean.\allowbreak{}KernelConsistencyBook.\allowbreak{}run\_\allowbreak{}not\_\allowbreak{}false\\
+\ \ \{H\ :\ SemVmBook.\allowbreak{}Sponge64\}\ (r\ :\ AcceptedRun\ H\ E\ falseE)\ :\\
+\ \ r.\allowbreak{}Event
+\end{leanbox}}
+% declaration Pareto PanZk.ZkLean.AgileVerifierConsistency PanZk.ZkLean.AgileVerifierConsistency.agile_pareto_below_three
+% axioms Pareto [propext, Classical.choice, Quot.sound]
+\newcommand{\LeanPareto}{\begin{leanbox}
+theorem\ PanZk.\allowbreak{}ZkLean.\allowbreak{}AgileVerifierConsistency.\allowbreak{}agile\_\allowbreak{}pareto\_\allowbreak{}below\_\allowbreak{}three\\
+\ \ \{lps\ :\ List\ Nat\}\ \{ports\ :\ AgileVerifier.\allowbreak{}Ports\}\ \{code\ :\ Code\}\\
+\ \ \{vk\ :\ Tms\}\ \{com\ :\ Tm\}\ \{view\ :\ Tms\}\ \{inv\ :\ Fm\}\ \{pf\ :\ Expr\}\\
+\ \ \{code\textquotesingle{}\ :\ Code\}\ \{vk\textquotesingle{}\ :\ Tms\}\ \{com\textquotesingle{}\ :\ Tm\}\ \{view\textquotesingle{}\ :\ Tms\}\\
+\ \ \{inv\textquotesingle{}\ :\ Fm\}\ \{to\ nxt\ wit\ back\ nxt\textquotesingle{}\ wit\textquotesingle{}\ :\ Tms\}\\
+\ \ (h\ :\\
+\ \ \ \ EqIn\ (Below\ 3)\ \{\ env\ :=\ env,\ lps\ :=\ lps\ \}\ []\ pf\ pf\\
+\ \ \ \ \ \ (goalParetoE\ ports\ code\ vk\ com\ view\ inv\ code\textquotesingle{}\ vk\textquotesingle{}\ com\textquotesingle{}\\
+\ \ \ \ \ \ \ \ view\textquotesingle{}\ inv\textquotesingle{}\ to\ nxt\ wit\ back\ nxt\textquotesingle{}\ wit\textquotesingle{}))\ :\\
+\ \ ParetoEquiv\ ports\ code\ vk\ com\ view\ inv\ code\textquotesingle{}\ vk\textquotesingle{}\ com\textquotesingle{}\ view\textquotesingle{}\\
+\ \ \ \ inv\textquotesingle{}\ to\ nxt\ wit\ back\ nxt\textquotesingle{}\ wit\textquotesingle{}
+\end{leanbox}}
+% declaration Compile PanZk.ZkLean.ProofCompiler PanZk.ZkLean.ProofCompiler.compileTyCertWith_cost_le
+% axioms Compile [propext, Classical.choice, Quot.sound]
+\newcommand{\LeanCompile}{\begin{leanbox}
+theorem\ PanZk.\allowbreak{}ZkLean.\allowbreak{}ProofCompiler.\allowbreak{}compileTyCertWith\_\allowbreak{}cost\_\allowbreak{}le\\
+\ \ (env\ :\ TCtx)\ (cuts\ :\ ReflectionCutTable\ env)\ (c\ :\ TyCert)\\
+\ \ (pf\ T\ :\ Expr)\ (hc\ :\ checkTy\ env\ []\ c\ =\ some\ (pf,\ T))\ :\\
+\ \ compiledCertCost\ (compileTyCertWith\ env\ cuts\ c\ T)\ \ensuremath{\le}\\
+\ \ \ \ tyCertCost\ c
+\end{leanbox}}
+% declaration Wallet PanZk.ZkLean.ReflectiveSkewRatchet PanZk.ZkLean.ReflectiveSkewRatchet.wallet_defer
+% axioms Wallet [propext, Classical.choice, Quot.sound]
+\newcommand{\LeanWallet}{\begin{leanbox}
+theorem\ PanZk.\allowbreak{}ZkLean.\allowbreak{}ReflectiveSkewRatchet.\allowbreak{}wallet\_\allowbreak{}defer\\
+\ \ \{H\ :\ SemVmBook.\allowbreak{}Sponge64\}\ (bundle\ :\ WalletBundle\ H)\\
+\ \ (I\ :\ Interp)\ :\\
+\ \ (\ensuremath{\exists}\ s\ hs,\ (bundle.\allowbreak{}runs\ s\ hs).\allowbreak{}Event)\ \ensuremath{\lor}\\
+\ \ \ \ (\ensuremath{\forall}\ (r\ :\ Nat),\\
+\ \ \ \ \ \ \ \ Run\textquotesingle{}\ I\ wallet\\
+\ \ \ \ \ \ \ \ \ \ \{\ impl\ :=\ directImpl,\ written\ :=\ directImpl,\\
+\ \ \ \ \ \ \ \ \ \ \ \ root\ :=\ r\ \}\\
+\ \ \ \ \ \ \ \ \ \ []\\
+\ \ \ \ \ \ \ \ \ \ \{\ impl\ :=\ treeImpl,\ written\ :=\ directImpl,\\
+\ \ \ \ \ \ \ \ \ \ \ \ root\ :=\ r\ \})\ \ensuremath{\land}\\
+\ \ \ \ \ \ Equivalent\ wallet\ directImpl\ treeImpl\ chainToTree\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ walletSteps\ =\ 14
+\end{leanbox}}
+% declaration DeferAnyRoot PanZk.ZkLean.AgileVerifierPending PanZk.ZkLean.AgileVerifier.defer_any_root
+% axioms DeferAnyRoot []
+\newcommand{\LeanDeferAnyRoot}{\begin{leanbox}
+theorem\ PanZk.\allowbreak{}ZkLean.\allowbreak{}AgileVerifier.\allowbreak{}defer\_\allowbreak{}any\_\allowbreak{}root\ \{I\ :\ Interp\}\\
+\ \ \{id\ :\ Identity\}\ \{im\ w\ new\ :\ Impl\}\ \{t\ :\ Translation\}\\
+\ \ \{mg\ :\ Mig\}\ (ha\ :\ Admits\ id\ new)\ (he\ :\ Equivalent\ id\ w\ new\ t)\\
+\ \ (h0\ :\ w.\allowbreak{}rounds\ =\ 0)\ (h1\ :\ new.\allowbreak{}rounds\ =\ 0)\\
+\ \ (hc\ :\ Carries\ mg\ w\ new)\ (r\ :\ Nat)\ :\\
+\ \ Run\textquotesingle{}\ I\ id\ \{\ impl\ :=\ im,\ written\ :=\ w,\ root\ :=\ r\ \}\ []\\
+\ \ \ \ \{\ impl\ :=\ new,\ written\ :=\ w,\ root\ :=\ r\ \}
+\end{leanbox}}
+% declaration WayOut PanZk.ZkLean.AgileVerifierPending PanZk.ZkLean.AgileVerifier.deferred_way_out
+% axioms WayOut []
+\newcommand{\LeanWayOut}{\begin{leanbox}
+theorem\ PanZk.\allowbreak{}ZkLean.\allowbreak{}AgileVerifier.\allowbreak{}deferred\_\allowbreak{}way\_\allowbreak{}out\ \{I\ :\ Interp\}\\
+\ \ (hl\ :\ Lawful\ I.\allowbreak{}alu)\ \{id\ :\ Identity\}\ \{start\ c\ :\ Cell\textquotesingle{}\}\\
+\ \ \{es\ :\ List\ Event\}\ (run\ :\ Run\textquotesingle{}\ I\ id\ start\ es\ c)\\
+\ \ (adm\ :\ Admits\ id\ c.\allowbreak{}written)\\
+\ \ (lbl\ :\\
+\ \ \ \ AgileVerifier.\allowbreak{}Holds\ I.\allowbreak{}H\ I.\allowbreak{}alu\ I.\allowbreak{}sg\ I.\allowbreak{}ex\\
+\ \ \ \ \ \ (vkOf\ I\ c.\allowbreak{}written.\allowbreak{}vk)\ c.\allowbreak{}written.\allowbreak{}labels)\\
+\ \ \{s\ :\ Nat\ \ensuremath{\to}\ Nat\}\\
+\ \ (opens\ :\ c.\allowbreak{}root\ =\ root\ I.\allowbreak{}H\ I.\allowbreak{}alu\ I.\allowbreak{}sg\ I.\allowbreak{}ex\ c.\allowbreak{}written.\allowbreak{}com\ s)\\
+\ \ (hi\ :\ holds\ I.\allowbreak{}H\ I.\allowbreak{}alu\ I.\allowbreak{}sg\ I.\allowbreak{}ex\ c.\allowbreak{}written.\allowbreak{}inv\ s)\ :\\
+\ \ \ensuremath{\exists}\ inn\ out\ post,\\
+\ \ \ \ Leaves\ I.\allowbreak{}H\ I.\allowbreak{}alu\ I.\allowbreak{}sg\ I.\allowbreak{}ex\ id.\allowbreak{}ports\ id.\allowbreak{}exit\ c.\allowbreak{}written.\allowbreak{}view\\
+\ \ \ \ \ \ \ \ s\ inn\ out\ \ensuremath{\land}\\
+\ \ \ \ \ \ (Authd\ I.\allowbreak{}H\ I.\allowbreak{}alu\ I.\allowbreak{}sg\ I.\allowbreak{}ex\ id.\allowbreak{}ports\ id.\allowbreak{}exit\\
+\ \ \ \ \ \ \ \ \ \ c.\allowbreak{}written.\allowbreak{}view\\
+\ \ \ \ \ \ \ \ \ \ (dig\ I.\allowbreak{}H\ id.\allowbreak{}ports\ es.\allowbreak{}length\ c.\allowbreak{}root\ post\ inn\ out)\ s\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ensuremath{\forall}\ (chals\ :\ Nat\ \ensuremath{\to}\ Nat),\\
+\ \ \ \ \ \ \ \ \ \ \ensuremath{\exists}\ msgs,\\
+\ \ \ \ \ \ \ \ \ \ \ \ Run\textquotesingle{}\ I\ id\ start\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ (es\ ++\ [Event.\allowbreak{}step\ post\ inn\ out\ msgs\ chals])\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \{\ impl\ :=\ c.\allowbreak{}impl,\ written\ :=\ c.\allowbreak{}written,\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ root\ :=\ post\ \})
+\end{leanbox}}
+% declaration Pending PanZk.ZkLean.AgileVerifierPending PanZk.ZkLean.AgileVerifier.PendingMigration.one_move_sound
+% axioms Pending []
+\newcommand{\LeanPending}{\begin{leanbox}
+theorem\ PanZk.\allowbreak{}ZkLean.\allowbreak{}AgileVerifier.\allowbreak{}PendingMigration.\allowbreak{}one\_\allowbreak{}move\_\allowbreak{}sound\\
+\ \ (I\ :\ Interp)\ (blind\ :\ Nat\ \ensuremath{\to}\ Nat\ \ensuremath{\to}\ Nat)\\
+\ \ \{p\ :\ PendingMigration\}\ (accepted\ :\ Accepted\ I\ blind\ p)\ :\\
+\ \ \ensuremath{\exists}\ w\ msg,\\
+\ \ \ \ have\ s\ :=\ w.\allowbreak{}before\ p.\allowbreak{}guard;\\
+\ \ \ \ have\ next\ :=\ w.\allowbreak{}after\ p.\allowbreak{}guard;\\
+\ \ \ \ have\ moved\ :=\ look\ I.\allowbreak{}H\ I.\allowbreak{}alu\ I.\allowbreak{}sg\ I.\allowbreak{}ex\ chainToTree.\allowbreak{}to\ s;\\
+\ \ \ \ have\ old\ :=\ root\ I.\allowbreak{}H\ I.\allowbreak{}alu\ I.\allowbreak{}sg\ I.\allowbreak{}ex\ chainCom\ s;\\
+\ \ \ \ have\ mid\ :=\ root\ I.\allowbreak{}H\ I.\allowbreak{}alu\ I.\allowbreak{}sg\ I.\allowbreak{}ex\ treeCom\ moved;\\
+\ \ \ \ have\ post\ :=\ root\ I.\allowbreak{}H\ I.\allowbreak{}alu\ I.\allowbreak{}sg\ I.\allowbreak{}ex\ treeCom\ next;\\
+\ \ \ \ p.\allowbreak{}oldRoot\ =\ wrap\ blind\ w.\allowbreak{}prior\ old\ \ensuremath{\land}\\
+\ \ \ \ \ \ p.\allowbreak{}newRoot\ =\ blind\ w.\allowbreak{}fresh\ post\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ (\ensuremath{\forall}\ (i\ :\ Nat),\\
+\ \ \ \ \ \ \ \ \ \ \ \ look\ I.\allowbreak{}H\ I.\allowbreak{}alu\ I.\allowbreak{}sg\ I.\allowbreak{}ex\ chainView\ s\ i\ =\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ look\ I.\allowbreak{}H\ I.\allowbreak{}alu\ I.\allowbreak{}sg\ I.\allowbreak{}ex\ treeView\ moved\ i)\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ Took\ I\ toTree.\allowbreak{}code\ toTree.\allowbreak{}vk\ 0\ (pair\ old\ mid)\ zeros\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ zeros\ (fun\ x\ \ensuremath{\mapsto}\ s)\ zeros\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ Took\ I\ treeImpl.\allowbreak{}code\ treeImpl.\allowbreak{}vk\ 0\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (head\ mid\ post\ (I.\allowbreak{}H\ w.\allowbreak{}fresh\ p.\allowbreak{}ctx))\ p.\allowbreak{}inn\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ p.\allowbreak{}out\ (fun\ x\ \ensuremath{\mapsto}\ msg)\ zeros\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ Floor\ I.\allowbreak{}H\ I.\allowbreak{}alu\ I.\allowbreak{}sg\ I.\allowbreak{}ex\ wallet.\allowbreak{}ports\ treeView\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ p.\allowbreak{}signedDigest\ moved\ next\ p.\allowbreak{}inn\ p.\allowbreak{}out
+\end{leanbox}}
+% declaration Sweep PanZk.ZkLean.ReflectiveSkewRatchet PanZk.ZkLean.ReflectiveSkewRatchet.sweep_exit
+% axioms Sweep [propext, Classical.choice, Quot.sound]
+\newcommand{\LeanSweep}{\begin{leanbox}
+theorem\ PanZk.\allowbreak{}ZkLean.\allowbreak{}ReflectiveSkewRatchet.\allowbreak{}sweep\_\allowbreak{}exit\ (I\ :\ Interp)\\
+\ \ (blind\ :\ Nat\ \ensuremath{\to}\ Nat\ \ensuremath{\to}\ Nat)\ (a\ b\ u\ v\ k\ ctx\ fresh\ :\ Nat)\\
+\ \ (prior\ :\ Option\ Nat)\ (r\ s\ :\ Nat)\ :\\
+\ \ have\ mid\ :=\ I.\allowbreak{}H\ (I.\allowbreak{}H\ a\ b)\ k;\\
+\ \ have\ post\ :=\ I.\allowbreak{}H\ (I.\allowbreak{}H\ 0\ 0)\ k;\\
+\ \ have\ inn\ :=\ pair\ u\ v;\\
+\ \ have\ out\ :=\ pair\ (a\ +\ u)\ (b\ +\ v);\\
+\ \ have\ d\ :=\\
+\ \ \ \ dig\ I.\allowbreak{}H\ wallet.\allowbreak{}ports\ (I.\allowbreak{}H\ fresh\ ctx)\ mid\ post\ inn\ out;\\
+\ \ have\ w\ :=\\
+\ \ \ \ \{\ a\ :=\ a,\ b\ :=\ b,\ a\textquotesingle{}\ :=\ 0,\ b\textquotesingle{}\ :=\ 0,\ prior\ :=\ prior,\\
+\ \ \ \ \ \ fresh\ :=\ fresh\ \};\\
+\ \ have\ tp\ :=\\
+\ \ \ \ seen\ (w.\allowbreak{}before\ k)\ 0\ 0\ ctx\ inn\ out\\
+\ \ \ \ \ \ (push\ 0\ (push\ 0\ (push\ 0\ (push\ 0\ (pair\ r\ s)))))\\
+\ \ \ \ \ \ (push\ a\\
+\ \ \ \ \ \ \ \ (push\ b\ (push\ k\ (push\ 0\ (push\ 0\ (push\ k\ zeros))))));\\
+\ \ I.\allowbreak{}sg\ k\ d\ r\ s\ =\ 1\ \ensuremath{\to}\\
+\ \ \ \ Accepted\ I\ blind\\
+\ \ \ \ \ \ \ \ \{\\
+\ \ \ \ \ \ \ \ \ \ oldRoot\ :=\\
+\ \ \ \ \ \ \ \ \ \ \ \ wrap\ blind\ prior\ (I.\allowbreak{}H\ a\ (I.\allowbreak{}H\ b\ (I.\allowbreak{}H\ k\ 0))),\\
+\ \ \ \ \ \ \ \ \ \ newRoot\ :=\ blind\ fresh\ post,\ guard\ :=\ k,\ ctx\ :=\ ctx,\\
+\ \ \ \ \ \ \ \ \ \ inn\ :=\ inn,\ out\ :=\ out,\ signedDigest\ :=\ d\ \}\ \ensuremath{\land}\\
+\ \ \ \ \ \ copy\ tp\ stateCopies\ =\ push\ k\ (pair\ a\ b)\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ copy\ tp\ nextCopies\ =\ w.\allowbreak{}after\ k\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ Took\ I\ treeImpl.\allowbreak{}code\ treeImpl.\allowbreak{}vk\ 0\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ (head\ mid\ post\ (I.\allowbreak{}H\ fresh\ ctx))\ inn\ out\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ (fun\ x\ \ensuremath{\mapsto}\ copy\ tp\ witnessCopies)\ zeros\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ walletSteps\ \ensuremath{\le}\ 14
+\end{leanbox}}
+% declaration Exit PanZk.ZkLean.AgileVerifierPending PanZk.ZkLean.AgileVerifier.PendingMigration.exit_available
+% axioms Exit []
+\newcommand{\LeanExit}{\begin{leanbox}
+theorem\ PanZk.\allowbreak{}ZkLean.\allowbreak{}AgileVerifier.\allowbreak{}PendingMigration.\allowbreak{}exit\_\allowbreak{}available\\
+\ \ (I\ :\ Interp)\ (blind\ :\ Nat\ \ensuremath{\to}\ Nat\ \ensuremath{\to}\ Nat)\\
+\ \ (a\ b\ k\ ctx\ fresh\ :\ Nat)\ (prior\ :\ Option\ Nat)\ :\\
+\ \ have\ d\ :=\\
+\ \ \ \ dig\ I.\allowbreak{}H\ wallet.\allowbreak{}ports\ (I.\allowbreak{}H\ fresh\ ctx)\ (I.\allowbreak{}H\ (I.\allowbreak{}H\ a\ b)\ k)\\
+\ \ \ \ \ \ (I.\allowbreak{}H\ (I.\allowbreak{}H\ 0\ 0)\ k)\ zeros\ (pair\ a\ b);\\
+\ \ Signed\ I.\allowbreak{}sg\ k\ d\ \ensuremath{\to}\\
+\ \ \ \ Accepted\ I\ blind\\
+\ \ \ \ \ \ \{\ oldRoot\ :=\ wrap\ blind\ prior\ (I.\allowbreak{}H\ a\ (I.\allowbreak{}H\ b\ (I.\allowbreak{}H\ k\ 0))),\\
+\ \ \ \ \ \ \ \ newRoot\ :=\ blind\ fresh\ (I.\allowbreak{}H\ (I.\allowbreak{}H\ 0\ 0)\ k),\ guard\ :=\ k,\\
+\ \ \ \ \ \ \ \ ctx\ :=\ ctx,\ inn\ :=\ zeros,\ out\ :=\ pair\ a\ b,\\
+\ \ \ \ \ \ \ \ signedDigest\ :=\ d\ \}
+\end{leanbox}}
+% boxes 39 of 39 from 10 modules

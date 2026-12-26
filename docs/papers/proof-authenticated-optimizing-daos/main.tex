@@ -1,0 +1,734 @@
+\documentclass[10pt,twocolumn,letterpaper]{article}
+\usepackage[top=0.95in,bottom=1.0in,left=0.82in,right=0.82in,columnsep=0.3in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{amsmath,amsthm}
+\usepackage{newtxtext,newtxmath}
+\usepackage{textcomp}
+\usepackage{microtype}
+\usepackage{booktabs,array,tabularx}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage{titlesec}
+\usepackage{caption}
+\usepackage[hyphens]{url}
+\definecolor{linkc}{rgb}{0.0,0.36,0.52}
+\usepackage[colorlinks=true,linkcolor=linkc,citecolor=linkc,urlcolor=linkc,
+  pdftitle={Proof-Authenticated Optimizing DAOs: Immutable specification floors, witness-computable upgrades, and self-funding cost ratchets},
+  pdfauthor={Ember Arlynx},
+  pdfsubject={Release 1 (2026-12-26)}]{hyperref}
+\input{figures/preamble}
+
+\titleformat{\section}{\Large\bfseries}{\thesection}{0.8em}{}
+\titleformat{\subsection}{\large\bfseries}{\thesubsection}{0.7em}{}
+\titlespacing*{\section}{0pt}{2.2ex plus .6ex minus .2ex}{1.1ex}
+\titlespacing*{\subsection}{0pt}{1.7ex plus .5ex minus .2ex}{0.8ex}
+\captionsetup{font=small,labelfont=bf,labelsep=colon}
+\setlist{nosep,leftmargin=1.6em}
+\setlength{\emergencystretch}{2em}
+\raggedbottom
+
+\newtheoremstyle{result}{0.9ex}{0.6ex}{}{}{\bfseries}{.}{0.5em}{}
+\theoremstyle{result}
+\newtheorem{res}{Result}
+
+\newcommand{\Sat}{\mathsf{Sat}}
+\newcommand{\Acc}{\mathcal{A}}
+\newcommand{\N}{\mathbb{N}}
+\newcommand{\hC}{\hat{C}}
+\newcommand{\hN}{\hat{N}}
+\newcommand{\zo}{\texttt{.zolean}}
+\newcommand{\kB}{\,kB}
+\newcommand{\MB}{\,MB}
+\newcommand{\lean}[1]{{\small\ttfamily\begingroup\def\_{\char`\_\allowbreak}#1\endgroup}}
+\newcommand{\tl}[1]{{\ttfamily\begingroup\def\_{\char`\_\allowbreak}\def\.{.\allowbreak}#1\endgroup}}
+\newcommand{\para}[1]{\smallskip\noindent\textbf{#1}\quad}
+\newcommand{\RR}{\raggedright\arraybackslash}
+\newcommand{\rpart}[1]{\par\smallskip\noindent\emph{#1}\ }
+\newcommand{\rn}[1]{\textsc{#1}}
+\newenvironment{leanbox}{\par\smallskip\noindent\begin{minipage}{\linewidth}\hrule height .3pt
+  \vskip3pt\fontsize{6.6}{8.0}\selectfont\ttfamily\raggedright\parindent=0pt
+  \hyphenpenalty=10000\relax\noindent\ignorespaces}
+  {\par\vskip3pt\hrule height .3pt\end{minipage}\par\smallskip}
+\input{zolean-theorems}
+
+\begin{document}
+
+\twocolumn[{%
+\begin{center}
+{\LARGE\bfseries Proof-Authenticated Optimizing DAOs\par}
+\vspace{0.6ex}
+{\large Immutable specification floors, witness-computable upgrades, and self-funding cost ratchets\par}
+\vspace{1.6ex}
+{\large Ember Arlynx\par}
+\vspace{0.3ex}
+{\small \texttt{ember@ember.software} \quad$\cdot$\quad ORCID 0009-0002-3750-9516\par}
+\vspace{0.2ex}
+{\small 26 December 2026 \quad$\cdot$\quad \emph{IACR AI Policy: Predominantly AI-generated work}\par}
+\vspace{0.2ex}
+{\small \href{https://doi.org/10.5281/zenodo.25664476}{\texttt{doi:10.5281/zenodo.25664476}}\par}
+\end{center}
+\vspace{0.6ex}
+{\small\noindent\textbf{Abstract.}\quad
+A contract that holds assets either keeps its verifier fixed, and with it its proving cost, or lets a key or a vote
+replace it. We present a contract whose verifier any party may replace by submitting a proof, and which pays from an
+escrow for the cost removed. Two natural admission conditions fail: refinement of a safety specification admits a
+verifier that accepts nothing, and equivalence of the accepted public relations admits a verifier whose witness only
+its author can compute, under no computational assumption. Admission therefore also requires liveness and a public,
+bounded program computing the holder's next witness. Any sequence of replacements then preserves the specification
+and the holder's exit, decreases a natural-number cost and hence terminates, and pays at most the reward rate times
+the cost removed, to the party named in the proved statement. Proofs are Lean~4 terms, checked in a circuit against
+an environment and a goal that the receiver hashes. All ten results are machine-checked in Lean~4. In a Rust
+implementation, an eight-part upgrade certificate of 7.52\MB{} is verified in 530\,ms, and a holder who was offline
+during the upgrade migrates and withdraws in one 147\kB{} proof verified in 10.6\,ms.\par}
+\vspace{2.5ex}
+}]
+
+\section{Introduction}\label{sec:problem}
+
+Alice keeps two assets in a shielded account: balances $(a, b) = (1991, 77)$ under her key $k$. The ledger stores no
+balance. It stores a blinded commitment $\hC$ to the root $C = H(a, H(b, H(k, 0)))$ and a verifier, which accepts a
+change of the root when it is shown a proof that each balance changed by the public inflow and outflow and that $k$
+signed the change. One run of this verifier takes at most 650 steps of the ledger's proof-checking machine. A sponsor
+has funded the account with a bounty of $10^6$ units that pays $r = 100$ units for each step by which anybody makes
+the verifier cheaper. Bob notices that the commitment $M = H(H(a, b), k)$ needs one hash less, and that a verifier for
+it takes 646 steps. Bob knows none of $a$, $b$ and $k$. He submits the new verifier with a proof about it; the ledger
+puts it in force and pays him $4r = 400$. Alice is offline while this happens, and a payment of $(7, 2)$ from a third
+party arrives in her account's inbox. When she returns she makes one move: a single proof that opens the old root,
+rewrites it in the new layout, collects the $(7, 2)$ and withdraws $(1998, 79)$. She asks nobody for anything, and
+Bob holds nothing that she needs.
+
+Deployed contracts do not behave this way. A contract whose code is immutable keeps the 650 steps for as long as it
+exists. A contract that can be upgraded delegates to an implementation that an administrator key or a token vote can
+replace~\cite{eip1967,salehi2022immutable,bodell2023proxy}, and its users then depend on the holder of that key or on
+the majority of that vote, whose power measurement finds concentrated in few addresses~\cite{feichtinger2023daos}. The choice is
+between a cost that cannot fall and a party that must be trusted.
+
+We study a third rule: the verifier is replaced when a proof is verified, and by nothing else. We call a contract
+with this rule, a specification fixed at genesis, and an escrow that pays for certified reductions of cost a
+\emph{proof-authenticated optimizing DAO} (PrAOD). Its only act of governance is a proof check, in the way that
+proof-carrying code replaces trust in the producer of a program~\cite{necula1997pcc} and proof-carrying
+authentication replaces an access-control decision~\cite{appel1999pca}. What the proof has to establish is the
+subject of this paper. We require four properties.
+\begin{itemize}
+\item \emph{Specification safety and liveness.} Every transition that the verifier in force accepts is one that the
+  genesis specification permits, and from every state in which the account holds something, the verifier accepts a
+  transition by which its holders leave.
+\item \emph{Witness and state computability.} After a replacement by anybody, the holders compute the private input
+  of their next proof, and their state in the new layout, by a public program of bounded length from what they
+  already hold.
+\item \emph{Sound proof verification.} The ledger accepts a replacement only on a proof of a statement that the
+  ledger formed itself, and acceptance implies the statement.
+\item \emph{Bounded, terminating, attributable payment.} Every replacement lowers a natural-number cost. The escrow
+  pays at most the reward rate times the reduction, to the party that the proved statement names, and never from the
+  principal.
+\end{itemize}
+
+Section~\ref{sec:floor} derives the first two properties from two failures: refinement of a specification admits a
+verifier that accepts nothing, and equivalence of public behaviour admits a verifier whose witness only its author
+has. Section~\ref{sec:protocol} gives the complete protocol and derives termination, the bound on payments and
+their attribution. Section~\ref{sec:kernel} describes how the ledger checks a Lean~4~\cite{demoura2021lean4} proof
+inside a circuit of fixed size and why an accepted check implies the statement. Section~\ref{sec:proved} states the
+ten formal results, all machine-checked in Lean~4, with their assumptions, their scope, and what binds them to the
+Rust implementation. Sections~\ref{sec:cost} to~\ref{sec:limits} give measured costs, related work and limitations.
+
+\section{Specification floors, liveness, and witness computability}\label{sec:floor}
+
+\para{Verifiers and floors.} A \emph{verifier} $V$ is a relation $\Sat_V(x, w)$ between a public statement $x$ and
+a private witness $w$. For an account, $x = (\rho, \rho', \mathit{in}, \mathit{out})$ is a change of the root from
+$\rho$ to $\rho'$ with its public inflows and outflows. $V$ \emph{accepts} $x$ if a witness exists, and we write
+$\Acc_V = \{x : \exists w.\ \Sat_V(x, w)\}$. A \emph{specification floor} $F$ is a set of permitted statements
+together with a set of \emph{live} states, those in which the account holds something that its holders must be able
+to move. The floor is fixed at genesis and no rule of the protocol changes it. Alice's floor permits a change of
+root if each of the two balances changes by its inflow minus its outflow and $k$ signed a digest of the change;
+every state of her account is live.
+
+\para{Refinement admits a verifier that accepts nothing.} The natural condition on a replacement $V'$ is
+\emph{refinement}, $\Acc_{V'} \subseteq F$: the new verifier accepts nothing that the floor forbids. Refinement is
+an upper bound on a set, and the empty set is below every bound. The verifier $V_\emptyset$ without a single gate
+accepts no statement, so $\Acc_{V_\emptyset} = \emptyset \subseteq F$ for every floor $F$. It is also the cheapest
+verifier that exists, so a bounty that pays for cost under refinement alone is maximized by installing it, and after
+that no balance moves again. Refinement is a safety property, and safety properties are satisfied by a system that
+does nothing~\cite{alpern1985liveness,abadi1991refinement}.
+
+\para{Liveness.} The floor therefore has a second clause. $V'$ is \emph{live} for $F$ if from every live state
+$\sigma$ it accepts a statement that makes progress out of $\sigma$; for an account, a change of root in which every
+balance leaves. $V_\emptyset$ is not live for any floor with one live state (Result~\ref{res:floor}). We call $V'$
+\emph{admitted} for $F$ if it refines $F$ and is live for $F$. Since the floor never changes and every replacement
+is admitted against it, admission is an invariant: after any history of replacements, the verifier in force refines
+the genesis floor and is live for it.
+
+\para{Equal public behaviour admits a withheld witness.} Admission does not make it safe to take a replacement from
+a stranger. Liveness has the form $\forall \sigma\ \exists x\ \exists w.\ \Sat_{V'}(x, w)$: an exit has a witness.
+It does not say who can find one. The strongest condition on public behaviour, $\Acc_{V'} = \Acc_V$, has the same
+form, since it unfolds to
+\[
+  \forall x.\ \bigl(\exists w'.\ \Sat_{V'}(x, w')\bigr) \leftrightarrow \bigl(\exists w.\ \Sat_V(x, w)\bigr),
+\]
+and a proof of the left side may use a witness $w'$ that its author knows without giving a way to compute $w'$
+from $w$. Let $V_n$ be the 646-step verifier of Alice's account with one more constraint, on two coordinates of
+its witness that it does not otherwise use: $(m_8 + 2)(m_9 + 2) = n$. For every $n$ that has such a factorization,
+$V_n$ is admitted for Alice's floor and commits to her state exactly as the 646-step verifier does, and every
+witness that it accepts contains a factorization of $n$ (Result~\ref{res:ransom}). Bob, who chose $n$ as a product,
+can prove the first two facts, and a checked proof of them shows that factors exist and not what they are. After
+such a replacement Bob is the only party who can move Alice's balances. We call this a \emph{witness ransom}. The
+argument assumes nothing about the hardness of factoring. It is a statement about the order of two quantifiers, and
+it applies to every admission rule that is a condition on $\Acc$, however the condition is proved.
+
+\para{Witness-computable circuits.} The remedy is to ask for the witness as the output of a program that the
+replacement itself publishes. For a circuit over 64-bit words this program is a \emph{schedule}: a number $g$ of
+public words that are \emph{given} from outside, and an order of the circuit's rows in which each row determines
+new words from words already known, starting from the given words and from nothing else. We call a circuit
+\emph{witness-computable} if it has a schedule that reaches every one of its words; one pass over the circuit
+decides it. Two consequences follow by induction along the schedule (Result~\ref{res:direct}). Whoever holds the
+given words of an accepted statement computes its witness by running the schedule. And that witness is the only
+one, so the remaining public words are a function of the given ones. A circuit that asks for two factors of $15$
+has the witnesses $3 \cdot 5$ and $5 \cdot 3$, hence is witness-computable for no choice of given words and no order
+of rows, and is refused.
+
+The example without state is a payment for two lots. Lots of sizes $a$ and $b$ clear at one price $p$, and the
+circuit outputs the payment. A first circuit computes $ap$, $bp$ and their sum in eight words. The identity
+$ap + bp = (a + b)\,p \pmod{2^{64}}$ gives a circuit of six words whose schedule has two rows, $s \gets a + b$ and
+$(\mathit{lo}, \mathit{hi}) \gets s \cdot p$, from the three given words. For $(a, b, p) = (7, 11, 3)$ a holder of
+the inputs computes $s = 18$ and the payment $54$ by these two rows and needs nothing from whoever found the
+identity.
+
+\para{Translators for committed state.} Alice's account adds state. The witness of her next step contains an
+opening of the root, and after Bob's replacement the root has to open in another layout. The requirement is the
+same, for programs on states and messages. An \emph{equivalence with translators} between $V$ and $V'$ is three
+public programs $\mathit{to}$, $\mathit{nxt}$ and $\mathit{wit}$, and three for the reverse direction, such that
+for every state $s$ of the old layout and every message $m$ that $V$ accepts for a step from $s$, the verifier
+$V'$ accepts the message computed by $\mathit{wit}$ for the same step from $\mathit{to}(s)$. The programs read the
+old state, the old message, the public statement and a fresh signature of the holders, and nothing else. Whoever
+could prove a step before the replacement can then prove it afterwards, by programs that are part of the replacement
+(Result~\ref{res:translate}). For Alice the layout changes from $(a, b, k)$ to $(k, a, b)$ and the forward programs
+are index permutations: three copies give the state, three the next state and eight the message, two of which read
+her new signature, 14 copies in all. For $V_n$ the requirement exposes the ransom: the program $\mathit{wit}$ of
+any equivalence between the 646-step verifier and $V_n$, run on public inputs, writes a factorization of $n$.
+
+\section{The protocol}\label{sec:protocol}
+
+\para{State.} An account is a tuple $(F, r;\ V, W, \rho, B)$. The floor $F$ and the reward rate $r$ are fixed at
+genesis. $V$ is the verifier \emph{in force}, $W$ the verifier whose layout the root is \emph{written for}, $\rho$
+the root (for a shielded account, a blinded commitment), and $B$ the bounty. The principal is what $\rho$ opens to.
+A cost function $c$ assigns every verifier a natural number that is computed from its text: for an account
+verifier, the greatest number of steps that a run of it takes on the ledger's machine; for a word circuit, a
+weighted count of its rows. A \emph{certificate} of a statement is a proof of it that the ledger checks as
+described in Section~\ref{sec:kernel}.
+
+\para{Rules.} The protocol has five rules. The first three are open to anybody.
+\begin{description}[leftmargin=1.2em,itemsep=2pt,font=\normalfont]
+\item[\rn{Establish}.] Create an account with a verifier $V_0$ and a certificate that $V_0$ is admitted for $F$,
+  with $V = W = V_0$. Anybody may add to $B$ at any time.
+\item[\rn{Ratchet}.] Submit a verifier $V'$, a \emph{claim} $(o, \mathrm{id}(V), \mathrm{id}(V'), \Delta)$ that
+  names an optimizer $o$, the keys of the two verifiers and a reduction $\Delta \ge 1$, and a certificate of the
+  claim's statement:
+  (i)~$V'$ is admitted for $F$;
+  (ii)~$V'$ is equivalent to $V$ with published translators or, for a circuit without state, $\Acc_{V'} = \Acc_V$
+  with the same given words and $V'$ is witness-computable within published bounds on the length of its schedule
+  and the size of its text;
+  (iii)~$c(V') + \Delta \le c(V)$.
+  The ledger sets $V \gets V'$, pays $\min(B, r\Delta)$ to $o$ and subtracts it from $B$. If the state is public,
+  the ledger also rewrites the root by $\mathit{to}$ and sets $W \gets V'$.
+\item[\rn{Defer}.] If the state is committed, nobody but its holders can rewrite the root. The ratchet then
+  carries one more certificate, (iv)~a migration verifier $G$ accepts a pair of roots only if the first opens in
+  the layout of $W$ and the second in that of $V'$ to states that read the same at every port. The ledger sets
+  $V \gets V'$, pays as above, and leaves $W$ and $\rho$ as they are.
+\item[\rn{Transact}.] The holders take a step under $W$, the verifier that the root is written for, whatever $V$
+  is. If $W \ne V$ they may instead make one move from $\rho$ to $\rho'$ that proves, for a root $\mu$ which is not
+  revealed, that $G$ accepts $(\rho, \mu)$ and $V$ accepts the step from $\mu$ to $\rho'$; the ledger then sets
+  $W \gets V$.
+\item[\rn{Refund}.] The sponsor withdraws $n$ from the bounty if $r\,c(V) + n \le B$.
+\end{description}
+
+\begin{figure}[t]
+\centering
+\input{figures/ratchet}
+\caption{Verifiers that may replace the 650-step verifier of Alice's account. Each region adds one condition of the
+\rn{Ratchet} rule. The verifier that accepts nothing is safe and not live; a verifier with a constraint on two
+unused witness words is safe and live and not witness-computable. Inside the innermost region every replacement
+lowers the cost by at least one, so at most 650 replacements can follow one another.}\label{fig:ratchet}
+\end{figure}
+
+Figure~\ref{fig:ratchet} places the verifiers of Section~\ref{sec:floor} against these conditions. In the
+example, \rn{Establish} creates Alice's account under the 650-step verifier, the sponsor funds $B = 10^6$, and
+Alice's deposit is a step under it. Bob's submission is a \rn{Defer} with claim
+$(\mathrm{Bob}, \mathrm{id}(V_{650}), \mathrm{id}(V_{646}), 4)$: the root stays $\hC$, which Bob could not have
+rewritten, and $W$ stays the 650-step verifier. Alice's return is the second form of \rn{Transact}.
+
+\para{Termination and the bound on payments.} The cost is a natural number and every accepted replacement lowers it
+by $\Delta \ge 1$, so a sequence of replacements from $V_0$ has length at most $c(V_0)$, whoever submits them and
+however they are interleaved with other rules. The same sum bounds what is paid: over any run, the prizes are at
+most $r\,(c(V_0) - c(V))$ for the verifier $V$ in force at the end, and cutting one reduction into several
+smaller ones earns no more than submitting it at once. A reduction that is not there earns nothing, since (iii) is
+part of the certified statement. Because prizes come out of $B$ and \rn{Refund} leaves $r\,c(V)$ in it, a refund
+changes no prize that is paid afterwards, and neither rule touches the principal (Result~\ref{res:ratchet}).
+
+\para{Attribution of the prize.} The optimizer is a field of the claim, and the certificate is a proof of that
+claim's statement. The ledger compares the whole claim with the certificate before it acts, so a certificate pays
+the optimizer it names and no other: a copy of Bob's submission with another name in it is refused. This binds a
+proof to a name and does not hide the idea. The proof of an equivalence is a list of rewriting steps that anybody
+can write down again. On a ledger where a submission can be read before its order is fixed, a party that is ahead
+of Bob in the batch submits the same replacement under its own name and takes the whole prize, and Bob's
+submission is then of a verifier that is no longer in force. Submissions are therefore sealed: each travels
+encrypted under a single-use ticket of the ledger's validators, who release their keys of a ticket only after a
+quorum has locked the batch that contains it~\cite{arlynx2026silent}. If the encryption hides the submission from
+fewer than the threshold of validators, a front-runner is paid no more often than it would be ahead of an
+unrelated decoy, that is, for what it finds by itself (Result~\ref{res:finder}).
+
+\para{Deferral and the holders' exit.} None of the four conditions of \rn{Defer} mentions the root, so a deferral
+is possible for every root and needs no opening of it. Until the holders migrate, \rn{Transact} checks their
+steps under $W$, so every step that they could take before the deferral, the exit included, they can still take
+after it; a deferral that nobody can use costs the holders nothing but the improvement
+(Result~\ref{res:migrate}).
+
+\para{An account that funds its own optimization.} The bounty need not come from a sponsor. An account without any
+key, whose every act is the output of a policy circuit on a public prompt, can pay a bounty on that circuit out of
+its own treasury under the same rules, and adopt the cheaper circuit by its own act after a public delay. Each
+accepted offer makes the circuit lighter, so their number is bounded by the weight of the first circuit; the prizes
+stay within what the account posted; its treasury does not go below its reserve; and the circuit in force answers
+every prompt as the first one did (Result~\ref{res:loop}).
+
+\section{Verifying Lean 4 proofs in a circuit}\label{sec:kernel}
+
+\para{The statements are those of a proof assistant.} Conditions (i) to (iv) quantify over every state of the
+account, every message, and every interpretation of the hash and the signature scheme. No circuit of fixed purpose
+decides them. They are propositions of Lean~4, and their proofs are terms that Lean's kernel type-checks. The ledger
+therefore has to check kernel typing. It does so with one fixed program, the \emph{kernel checker}, whose accepted
+executions are proved with a succinct argument; a \zo{} certificate is such a proof. The checker follows a
+certificate through a fragment of the calculus of inductive constructions: expressions, universe levels, contexts
+and rule premises are entries of tables, and each step checks one judgment against earlier entries. Proof search
+and elaboration happen outside. Three things have to hold for an accepted certificate to mean that the condition is
+true, and each paragraph below supplies one.
+
+\begin{figure}[t]
+\centering
+\input{figures/migration}
+\caption{The run of the introduction. Boxes on the ledger's line are what it holds; a hat marks a blinded
+commitment. Bob's deferral changes the verifier in force and leaves the root. Alice's one proof shows that the
+migration verifier accepts $(C, M)$ and the 646-step verifier accepts the step from $M$ to $N$, with public inflow
+$(7, 2)$ and outflow $(1998, 79)$; $M$ is not revealed. Sizes and times are those of
+Table~\ref{tab:cost}.}\label{fig:migration}
+\end{figure}
+
+\para{The receiver forms the statement.} A correct checker proves the wrong thing if the party that exports the
+proof chooses the environment or the goal. The receiver therefore starts from its own environment $E$, a list of
+entries that it has checked against $E$, and its own closed goal $G$, and computes from them two 48-byte digests
+and one settled root. It accepts only a certificate whose public output is that root. If it does, then $G$ has a
+proof term over $E$, or a hash event (a collision, or a preimage of a reserved value) occurs among the blocks that
+the checker's execution and the statement hashed (Result~\ref{res:receiver}). No separately assembled header is
+trusted.
+
+\para{Tables are well founded.} A table entry refers to earlier entries by index, and soundness needs ``earlier''
+to be enforced. A universe-level entry at index $j$ that names $j$ as its own predecessor would stand for a level
+that is its own successor, which a checker that only tests that references lie inside the table would accept. The
+checker's row predicate requires a strictly smaller child index and refuses this entry
+(Result~\ref{res:receiver}).
+
+\para{An accepted run implies the statement.} The checker types the sorts \texttt{Prop}, \texttt{Type} and
+\texttt{Type~1} and no others. An accepted run without imports therefore yields a derivation of the goal's typing
+with sorts below three, and such derivations have a model in sets with three
+universes~\cite{werner1997sets,carneiro2019type}: over the reference environment of the development, no accepted
+run has the goal \texttt{False}, short of a hash event. Consistency alone is not enough, since the goal is an encoded
+statement about a verifier. For the environment in which the conditions of Section~\ref{sec:protocol} are exported,
+a derivation of the encoded equivalence of two verifiers makes the equivalence of those verifiers true, and
+likewise for admission, refinement and migration (Result~\ref{res:kernel}). The receiver trusts this one kernel
+permanently, by the model, which is an argument from outside the kernel. A new verifier is a new statement for
+the same kernel, so no replacement asks the kernel to prove anything about itself.
+
+\para{Certificates are compiled and cut into shards.} A proof term that converts the same subterm many times makes
+a long certificate. A compiler lowers a checked certificate to a table of judgments, merges equal judgments, shares
+proofs of one proposition and replaces a subproof by a call of a checked decision procedure where one applies; its
+output never costs more than its input (Result~\ref{res:kernel}). A certificate may still exceed what one
+execution of the fixed checker holds. It is then cut into \emph{shards}: closed propositions linked by
+implication, $A_1 \to \dots \to A_n \to G$, each proved by its own execution from the goals of earlier shards.
+Bob's deferral consists of eight shards, two for the admission of the 646-step verifier, five for its equivalence
+with the 650-step verifier, and one for the migration verifier (Figure~\ref{fig:migration}).
+
+\para{The holder's single move.} When Alice returns, the ledger holds a blinded commitment $\hC$ to
+$C = H(a, H(b, H(k, 0)))$ and the 646-step verifier is in force. Her proof has the public statement
+$(\hC, \hN, \mathit{in}, \mathit{out})$ and shows that she knows openings such that the migration verifier accepts
+$(C, M)$ for $M = H(H(a, b), k)$, the 646-step verifier accepts the step from $M$ to $N = H(H(a', b'), k)$, both
+balance equations $a + \mathit{in}_1 = a' + \mathit{out}_1$ and $b + \mathit{in}_2 = b' + \mathit{out}_2$ hold, and
+$k$ signed a digest of $M$, $N$, the flows and a context that is mixed with the fresh blinding. The same $a$, $b$
+and $k$ occur in $C$ and in $M$, so one opening serves both. With $\mathit{in} = (7, 2)$,
+$\mathit{out} = (1998, 79)$ and $a' = b' = 0$ the equations read $1991 + 7 = 0 + 1998$ and $77 + 2 = 0 + 79$. Alice
+builds the message for the new verifier by the 14 copies of Section~\ref{sec:floor} from her old opening and her
+new signature, and an accepted move of this form is a migration followed by a step within the floor
+(Result~\ref{res:migrate}).
+
+\section{Formal results}\label{sec:proved}
+
+Table~\ref{tab:status} lists the ten results. All are machine-checked in Lean~4, in the modules
+\texttt{PanZk.Bushel.Meta} and \texttt{PanZk.ZkLean.*}, without \texttt{sorry}; the axioms of each are named in the
+table and are among the three of Lean's standard library (\texttt{propext}, \texttt{Classical.choice},
+\texttt{Quot.sound}). No result of this paper is proved on paper only. Appendix~\ref{app:statements} reproduces the
+39 Lean statements, printed from the compiled modules. The last column of the table and the list at the end of
+this section state where the Rust implementation departs from what is proved.
+
+\begin{table*}[t]
+\caption{Formal results, their Lean~4 declarations, and the boundary to the implementation. Axioms: $\emptyset$ none;
+P \texttt{propext}; C \texttt{Classical.choice}; Q \texttt{Quot.sound}. Declarations are in the namespace
+\texttt{PanZk.ZkLean} unless they begin with \texttt{Bushel}; a name without a prefix continues the namespace of the name before it.}\label{tab:status}
+\footnotesize\setlength{\tabcolsep}{4pt}
+\begin{tabularx}{\textwidth}{@{}r>{\RR}p{2.8cm}>{\RR}p{6.2cm}l>{\RR}X@{}}
+\toprule
+ & Result & Machine-checked declarations & Axioms & What the Rust implementation has in its place \\
+\midrule
+\ref{res:floor} & Safety without liveness; admission as an invariant &
+  \tl{Bushel\.dead\_code\_refines\_every\_floor}, \tl{Bushel\.dead\_code\_not\_live}, \tl{Bushel\.upgrade\_never\_bricks} &
+  $\emptyset$; P, C & The floor of the wallet is the exported statement \tl{AdmitsVerifier}; the abstract floor theory is not instantiated for it \\
+\addlinespace[2pt]
+\ref{res:ransom} & Witness ransom under admission and under equal public behaviour &
+  \tl{AgileVerifier\.existential\_exit\_ransom\_counterexample}, \tl{ReflectiveSkewRatchet\.ransom\_refused}, \tl{SkewRatchetBounty\.lockedPay\_never\_direct} &
+  P; P, C, Q & A counterexample of the model; nothing to implement \\
+\addlinespace[2pt]
+\ref{res:direct} & Witness-computable circuits &
+  \tl{SkewRatchetBounty\.owner\_runs}, \tl{outputs\_determined}, \tl{ransom\_free\_exit}, \tl{owner\_exit\_after} &
+  P, C, Q & \texttt{bounty\_hunter::run\_ok} for word circuits and \texttt{CircuitDesc::is\_direct} for counters are hand transcriptions of the check, compared by tests \\
+\addlinespace[2pt]
+\ref{res:translate} & Equivalence with translators &
+  \tl{AgileVerifier\.paretoEquiv\_eliminates\_ransom}, \tl{pareto\_lock\_is\_public}; \tl{ReflectiveSkewRatchet\.wallet\_copies} &
+  $\emptyset$; P, C, Q & The test runs the forward state translator on the measured state and compares the readings at every port \\
+\addlinespace[2pt]
+\ref{res:ratchet} & Ratchet: equal statements, lower cost, termination, bounded prizes &
+  \tl{ReflectiveSkewRatchet\.replay\_sound}, \tl{realize\_sat}, \tl{book\_budget}, \tl{upgrade\_sound}; \tl{SkewRatchetBounty\.prizes\_bounded}, \tl{refund\_leaves\_prizes}, \tl{refund\_takes\_nothing\_from\_finders}, \tl{principal\_conservation\_under\_any\_ratchet\_sequence}; \tl{Bushel\.ratchet\_chain\_length\_le\_initial\_measure} &
+  P, C, Q & \texttt{bounty\_hunter::check} replays the passes and weighs both circuits in Rust. The wallet ledger pays $\min(B, r\Delta)$ on its step meter. No \zo{} certificate exists for the two-lot circuit \\
+\addlinespace[2pt]
+\ref{res:finder} & Payment to the named optimizer &
+  \tl{SkewRatchetBounty\.taken\_is\_leg\_or\_collision}, \tl{certificate\_names\_one\_finder}; \tl{AutonomousBountyLoop\.proof\_names\_one\_finder}, \tl{no\_second\_prize}; \tl{SealedBounty\.Skew\.open\_offer\_is\_front\_run}, \tl{sealed\_offer\_is\_paid} &
+  P, C, Q & For word circuits the offer names its optimizer in the checked statement and is sealed (\texttt{bounty\_hunter::seal}). The wallet deferral of the measured run names nobody. Hiding is assumed \\
+\addlinespace[2pt]
+\ref{res:loop} & Self-funded optimization of a keyless account &
+  \tl{AutonomousBountyLoop\.self\_optimizing\_agent\_ratchet\_converges\_and\_preserves\_floor}, \tl{settles} &
+  P, C, Q & Lean model only \\
+\addlinespace[2pt]
+\ref{res:receiver} & The receiver's statement; well-founded tables &
+  \tl{HolographicEnv\.receiver\_sound}, \tl{ReflectiveSkewRatchet\.cyclic\_level\_refused} &
+  P, C, Q & The theorem starts at an execution of the checker program; the succinct argument for that execution is assumed sound \\
+\addlinespace[2pt]
+\ref{res:kernel} & Accepted runs, adequacy, compiled certificates, shards &
+  \tl{KernelConsistencyBook\.AcceptedRun\.typed}, \tl{run\_not\_false}; \tl{AgileVerifierConsistency\.agile\_pareto\_below\_three}; \tl{ProofCompiler\.compileTyCertWith\_cost\_le}; \tl{ReflectiveSkewRatchet\.wallet\_defer} &
+  P, C, Q & Shards are sent with import and export commitments; that such a trace is a chain of closed implications is not proved \\
+\addlinespace[2pt]
+\ref{res:migrate} & Deferral, migration in one move, sweep and exit &
+  \tl{AgileVerifier\.defer\_any\_root}, \tl{deferred\_way\_out}, \tl{PendingMigration\.one\_move\_sound}, \tl{exit\_available}; \tl{ReflectiveSkewRatchet\.sweep\_exit} &
+  $\emptyset$; P, C, Q & The hidden-move circuit uses four-limb cells and its own blinding domain; it is tested against the relation and not derived from it \\
+\bottomrule
+\end{tabularx}
+\end{table*}
+
+\begin{res}[safety without liveness]\label{res:floor}
+For every floor theory, a verifier that accepts no behaviour refines every floor, and is not live for any floor
+that has one live situation. In every state that a contract class reaches from its genesis by accepted upgrades and
+ratchets, in any order and by any callers, the floor is the genesis floor, and from every situation that the
+genesis floor counts as live the code in force accepts a behaviour that makes progress.
+\rpart{Assumes.} A floor theory whose certificate check is sound for refinement and for liveness; a genesis whose
+code refines its floor and is live for it.
+\rpart{Does not cover.} What a behaviour, a situation and progress are, which the theory leaves abstract. That
+some party can compute the behaviour that makes progress, which is Results~\ref{res:direct}
+and~\ref{res:translate}.
+\end{res}
+
+\begin{res}[witness ransom]\label{res:ransom}
+For every $n$ and every $x$, $y$ with $(x + 2)(y + 2) = n$: the verifier $V_n$ is admitted for the wallet's floor;
+the identity migration carries the layout of the 646-step verifier to it; and under every interpretation of hash,
+arithmetic unit and signature, every message $m$ that $V_n$ accepts satisfies $(m_8 + 2)(m_9 + 2) = n$. For
+counters, a circuit that makes a payment and asks for two factors of $15$ accepts exactly the updates of a four-row
+payment circuit at a strictly lower cost, and is not witness-computable; nor is the corresponding word circuit, for
+any given words and any order.
+\rpart{Assumes.} Nothing.
+\rpart{Does not cover.} That finding the factors is hard. The result says that a certificate of these conditions
+does not contain them.
+\end{res}
+
+\begin{res}[witness-computable circuits]\label{res:direct}
+Let a word circuit pass the schedule check. For every statement that it accepts with a witness $w$, the run of the
+schedule from any assignment that has the given public words equals $w$ on every word of the circuit. Two accepted
+statements with the same given words are equal and have the same witness. After any run of the account's rules
+from a witness-computable circuit, whoever has the given words of a statement that the first circuit accepted
+computes a witness of the circuit in force for that statement by its schedule, within the published bound on steps.
+\rpart{Assumes.} Functions of call blocks, if the circuit has any, compute what the blocks constrain.
+\rpart{Does not cover.} The cost of producing a proof from the witness. Circuits whose witness is meant to carry
+information that the given words do not determine, such as a secret key: for these the schedule's given words must
+include it, or the translators of Result~\ref{res:translate} are used.
+\end{res}
+
+\begin{res}[equivalence with translators]\label{res:translate}
+Let $V$ and $V'$ be equivalent with translators. For every state $s$ with the invariant of $V$ and every message
+that $V$ accepts for a step from $s$, the message computed by $\mathit{wit}$ is accepted by $V'$ for the same step
+from $\mathit{to}(s)$, once the holders who signed the first step have signed the digest of the second; or a block
+that the commitment of $V$ hashed has a second preimage. For the wallet, the programs $\mathit{to}$,
+$\mathit{nxt}$ and $\mathit{wit}$ from the 650-step to the 646-step verifier are 3, 3 and 8 copies of fixed tape
+positions. For every equivalence with translators between the 646-step verifier and $V_n$, the program
+$\mathit{wit}$, run on the step of the empty wallet in which nothing moves, writes $m_8$, $m_9$ with
+$(m_8 + 2)(m_9 + 2) = n$.
+\rpart{Assumes.} An arithmetic unit that satisfies the laws of the 64-bit unit of the machine, which that unit
+does. The last statement is for that unit, an injective hash and no signature check, all of which anybody can run.
+\rpart{Does not cover.} Verifiers with more than one message; a bound on the length of translators in general, which
+the published programs make visible and the protocol's budget limits.
+\end{res}
+
+\begin{res}[cost ratchet]\label{res:ratchet}
+(a)~If two regions lower to two word circuits at the same public positions, a checked equality-saturation
+certificate relates the regions, and a list of circuit passes replays from the second circuit to a third, then the
+first and third circuits accept the same public statements. (b)~For the two-lot payment, the six-word circuit
+replaces the eight-word circuit with a reduction of 8 in weighted cost (24 to 16); for every quote with positive
+amount it keeps the treasury floor, and a holder computes its witness from one packed state word in 6 instructions.
+(c)~Over every run of funding, payments by the owner, improvements and refunds: improvements and refunds leave the
+principal unchanged; the prizes $n$ satisfy $n + r\,c(V) \le r\,c(V_0)$; they are at most the prize of the single
+improvement from the first circuit to the last with all funding of the run available at its start, which is itself
+admitted if the circuit changed; a run after a refund pays the same prize at every step as the run without the
+refund, and every run without refunds that was possible before a refund is possible after it. (d)~A sequence of accepted ratchets of a contract class is no longer than its initial cost.
+\rpart{Assumes.} For (b), lot sizes and price below 64, so that the payment is below $2^{64}$ and the modular
+identity holds over the natural numbers.
+\rpart{Does not cover.} Any relation between the cost measure and proving time. That the six instructions include a
+hash, a load or the generation of a proof, which they do not.
+\end{res}
+
+\begin{res}[payment to the named optimizer]\label{res:finder}
+(a)~If a receiver accepts an improvement to $V'$ that pays $o$ on a certificate whose whole claim it compared, then
+the account has a move that puts $V'$ in force and pays $o$, or two different circuits have one key and one of
+them is the circuit in force or $V'$. Two claims accepted on one certificate are equal. In the keyless account of
+Result~\ref{res:loop}, an accepted offer resubmitted with another owner or another optimizer is refused, and after
+an offer was taken no offer of the same circuit, or of one as heavy, is accepted under any name.
+(b)~For every admitted improvement of the circuit in force and every other party, there is an admitted improvement
+between the same two circuits that names that party, and if it is placed before the original in a batch it earns
+the whole prize and the original earns nothing.
+(c)~Let the improvement be sent sealed under a ticket; let the sealing hide it from every set of fewer than $t$
+validators, up to $\varepsilon$ of its equally likely coin sequences; and let the ticket be unopened: at most
+$f < t$ validators are corrupt, the others release a key of a ticket only for a locked batch that contains it, and
+no locked batch contains this one. Then the number of coin sequences on which the front-runner's submissions pay a
+given other party is at most that number ahead of a decoy, plus $\varepsilon$; and the number on which the named
+optimizer does not receive the whole prize with its circuit in force is at most the number on which the
+front-runner's submissions ahead of a decoy change the circuit, plus $\varepsilon$. Once the optimizer is paid,
+every later improvement, after any moves, is of a strictly cheaper circuit.
+\rpart{Assumes.} For (c), the hiding property, which is a hypothesis on the encryption for the front-runners and
+events it is stated for; and that the envelope opens to what was sealed.
+\rpart{Does not cover.} A proof of the hiding property for the lattice-based envelope of the
+implementation~\cite{arlynx2026silent}. A submission whose base circuit was replaced earlier in its own batch: it
+is opened, earns nothing, and is public from then on.
+\end{res}
+
+\begin{res}[self-funded optimization]\label{res:loop}
+For a keyless account that posts a bounty on its own policy circuit, after any number of turns by anybody: the
+number of offers taken is at most the reduction of the circuit's weight; the prizes are at most the escrow and
+what the account posted, and at most $r$ per unit of weight removed; the treasury is at least the smaller of its
+initial value and its reserve, and spending in an epoch is within its cap; the circuit in force accepts exactly
+the public words that the first accepted, is witness-computable from the prompt, and is the residual of the same
+policy. In every infinite sequence of turns the circuit changes finitely often.
+\rpart{Assumes.} The account starts in a state that satisfies its own terms and thinks with a circuit that answers
+as the one in force does; the first circuit is witness-computable from the prompt and is the residual of a policy.
+\rpart{Does not cover.} That the account's policy chooses to adopt the circuit in force; the bounds on money hold
+either way.
+\end{res}
+
+\begin{res}[the receiver's statement]\label{res:receiver}
+Let a receiver compute the settled root from entries that pass its check against an environment $E$, from a goal
+$G$ whose expression is within the checker's size bound, and from a mode. If an accepted execution of the kernel
+checker has that root as its public output, then $G$ has a proof term over $E$ that types with sorts below three, or
+a hash event occurs among the blocks that the execution queried and the blocks of the statement. A level row whose
+tag is ``successor'' and whose child index is its own index does not satisfy the checker's row predicate.
+\rpart{Assumes.} An execution of the checker program in the semantics of the machine.
+\rpart{Does not cover.} The succinct argument that links proof bytes to such an execution. That the second
+statement covers every table invariant; it rules out one concrete defect.
+\end{res}
+
+\begin{res}[accepted runs and shards]\label{res:kernel}
+An accepted run of the kernel checker without imports derives the typing of its goal with sorts below three, or
+exhibits a hash event; at the goal \texttt{False} over the reference environment \lean{Teeth.E} it exhibits a hash
+event. Over the
+environment of the verifier statements, a derivation of the encoded equivalence with translators makes the
+equivalence true. The compiled form of a checked certificate costs at most what the certificate costs. Given
+accepted runs for a list of closed shards linked in topological order whose terminal goals are admission of the
+646-step verifier, its equivalence with the 650-step verifier, and migration between them, the deferral is a
+transition of the wallet for every root, or one of the runs exhibits a hash event.
+\rpart{Assumes.} Certificates without import ports.
+\rpart{Does not cover.} An asymptotic bound on the checker's time. Environments with other axioms or more
+universes. The conversion of a transmitted shard graph into closed implication shards.
+\end{res}
+
+\begin{res}[deferral, migration and exit]\label{res:migrate}
+A deferral whose three certificates are valid is a transition of the account for every root; none of its conditions
+mentions the root. After
+any run with deferrals, from the state that the root opens to there is a step under the verifier that the root is
+written for in which every balance leaves, once the holders have signed it. Every accepted move of a pending
+migration has an opening such that: the old and new roots are the blinded commitments of the 650-step layout before
+and of the 646-step layout after; the migration verifier accepts the pair of the old root and a middle root whose
+state reads the same at every port; the 646-step verifier accepts the step from the middle root; and that step is
+within the floor. For all balances $a$, $b$, inflows $u$, $v$ and every key, the move with outflow $(a + u, b + v)$
+to the empty state is accepted when the key has signed its digest, and its states and message are computed by
+the 14 copies; the same holds with no inflow.
+\rpart{Assumes.} Single-message verifiers before and after a deferral. Hash, blinding function and signature are
+uninterpreted functions.
+\rpart{Does not cover.} Hiding of the openings, which rests on the zero-knowledge property of the proof and on
+fresh blinding. An inbox: the relation takes the inflows as numbers.
+\end{res}
+
+\para{Correspondence between model and code.} The ledger, the certificate checker and the hidden-move prover are
+Rust (crate \texttt{panzk-zkvm}, module \texttt{solana\_squared::agile}). None of it is extracted from Lean. The
+following binds the two.
+\begin{itemize}
+\item \emph{Statements.} The statements that the ledger asks certificates for are exported from the Lean
+  development, and the receiver hashes environment and goal itself, as in Result~\ref{res:receiver}. The proofs
+  are Lean's own terms for the theorems of Table~\ref{tab:status}, lowered and compiled.
+\item \emph{Shard links.} The implementation sends a shard graph with import and export commitments and checks the
+  links and the closed terminal goals. Result~\ref{res:kernel} is about closed implication shards. No theorem takes
+  a trace with ports to such a chain.
+\item \emph{The hidden move.} The Rust relation enforces the two balance equations and recomputes the old, the
+  middle and the new commitment, over four-limb cells with a separate hashing domain for blinding. The Lean relation
+  is over natural numbers with uninterpreted functions. The test of Section~\ref{sec:cost} checks both asset
+  deltas, an empty inbox, an unchanged bounty and a cleared pending layout after the move, and that a wrong
+  context, a corrupted proof and a deferral without its migration certificate are rejected.
+\item \emph{The inbox.} The ledger subtracts a swept amount from the inbox with a checked subtraction. The Lean
+  relation has no inbox.
+\item \emph{The prize.} The ledger computes $\min(B, r \cdot (c(V) - c(V')))$ on its step meter. The Lean accounts
+  of Results~\ref{res:ratchet} to~\ref{res:loop} use the same formula on weighted rows of word circuits.
+\item \emph{Attribution.} For improvements of word circuits, the module \texttt{bounty\_hunter} puts the
+  optimizer into the statement that is checked, refuses a certificate that names another, and seals the offer
+  under a single-use ticket. The \rn{Defer} of the measured wallet run carries certificates of conditions (i),
+  (ii) and (iv) only, which name nobody: its prize is an outflow of the transaction that carries them and goes to
+  whoever assembles that transaction.
+\end{itemize}
+
+\section{Measured costs}\label{sec:cost}
+
+\begin{table}[t]
+\caption{One run of the example on Linux, one thread, one sample per row. Proof bytes exclude the framing of the
+transaction. The last row repeats Alice's move in a process that checks no certificate.}\label{tab:cost}
+\centering\footnotesize\setlength{\tabcolsep}{3.2pt}
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+ & Shards & Proof (B) & Prove (ms) & Verify (ms) \\
+\midrule
+Genesis certificate & 2 & 1,630,080 & & 140.5 \\
+Deferral & 8 & 7,517,512 & & 529.8 \\
+Alice's move & & 147,152 & 140.1 & 10.57 \\
+\midrule
+Alice's move, alone & & 146,336 & 96.5 & 17.78 \\
+\bottomrule
+\end{tabular}
+
+\smallskip
+\begin{tabular}{@{}lr@{}}
+\toprule
+Peak resident memory & KiB \\
+\midrule
+Receiver, new process, whole run & 213,704 \\
+Sender assembling the certificates & 157,516 \\
+Alice's move, alone & 55,880 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\para{The run.} The run is the example, as one test of the Rust library on Linux with one thread
+(Table~\ref{tab:cost}). A sender process reads the proved shards from files, checks the four terminal
+certificates against goals that it forms locally, and sends the genesis and the deferral over a pipe to a new
+process, which therefore shares no cache with it. The receiver verifies the genesis certificate (2 shards),
+funds the bounty, makes Alice's deposit of $(1991, 77)$, verifies the deferral (8 shards) and pays the prize of
+$400$, accepts the third party's $(7, 2)$, and proves and verifies Alice's move. Verifying both certificates takes
+$670$\,ms in total. The deferral as a transaction is 7,518,931\,B and Alice's move 148,815\,B. The receiver's peak
+of 213,704\,KiB (208.7\,MiB) covers decoding, both certificate checks, proving and verifying the hidden steps, and
+the rejected variants. The sender assembles the certificates in 689.4\,ms. Alice's move alone, from a pending root
+and without any certificate, peaks at 55,880\,KiB (54.6\,MiB). The measured verifier costs are 650 and 646 steps.
+
+\begin{table}[t]
+\caption{Static counts of the two-lot payment. Weights of the word circuit: 8 for a product, 1 for an AND row, 1
+for a shifted term, 4 for a table read. The counter model counts 2 rows for a sum and 1 for a
+product.}\label{tab:lots}
+\centering\footnotesize\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}lrr@{}}
+\toprule
+ & $ap + bp$ & $(a + b)\,p$ \\
+\midrule
+Words of the circuit & 8 & 6 \\
+Products & 2 & 1 \\
+Rows of the schedule & 3 & 2 \\
+Weighted cost $c$ & 24 & 16 \\
+\midrule
+Counter model: gate rows & 6 & 5 \\
+Counter model: gate evaluations & 4 & 3 \\
+Counter model: private reads & 6 & 4 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\para{The two-lot circuit.} Table~\ref{tab:lots} gives the counts behind Result~\ref{res:ratchet}(b). Each circuit
+has one adder row with seven shifted terms, so the reduction of 8 is the product that the identity removes. The
+holder's state is one word that packs $a$, $b$ and $p$ in three six-bit lanes, $12999$ for $(7, 11, 3)$, and the
+six instructions are one unpacking, three lane extractions and the two rows of the schedule. A certificate that the
+bound is met is a Farkas certificate for the system $x \le 6$, $x \ge B + 1$ with multipliers $(1, 1)$: it exists
+for $B = 6$ and not for $B = 5$.
+
+\section{Related work}\label{sec:related}
+
+\emph{Proof-carrying code and authentication.} Necula's proof-carrying code~\cite{necula1997pcc} lets a host run
+untrusted code that comes with a proof of a safety policy, and Appel and Felten~\cite{appel1999pca} make an access
+decision the check of a proof in higher-order logic. Our admission rule is of this kind, with two differences that
+the setting forces. The policy has a liveness clause, because a contract that refuses every call is a loss to its
+holders where a program that does nothing is harmless to its host. And the consumer of the code is not the party
+that must run it afterwards, which is why existence of a witness is not enough.
+\emph{Refinement.} That refinement preserves safety and needs a separate argument for liveness is
+classical~\cite{alpern1985liveness,abadi1991refinement}; the verified kernel seL4~\cite{klein2009sel4} and the
+verified compiler CompCert~\cite{leroy2009compcert} prove refinement once, for one implementation. Here the
+implementation is replaced without bound and by adversaries, so the proof obligation is checked by the system
+itself at every replacement.
+\emph{Program optimization.} Supercompilation~\cite{turchin1986supercompiler},
+superoptimization~\cite{massalin1987superoptimizer}, stochastic search~\cite{schkufza2013stoke} and equality
+saturation~\cite{tate2009eqsat,willsey2021egg} find cheaper equivalent programs; translation
+validation~\cite{pnueli1998translation,necula2000translation} checks each result instead of the optimizer. We use
+checked equality-saturation certificates and replayed passes in this way and take no position on the search. What
+is new in this setting is the adversarial optimizer: equivalence of the accepted relation is the usual criterion of
+validation, and Result~\ref{res:ransom} shows that it does not protect the party that must produce the next
+witness.
+\emph{Upgradeable contracts.} Proxy patterns~\cite{eip1967} put the implementation under an administrator;
+studies of deployed proxies examine how common they are and who holds that
+authority~\cite{salehi2022immutable,bodell2023proxy}, and a study of on-chain governance finds voting power
+concentrated in few addresses~\cite{feichtinger2023daos}. We know of no deployed or proposed contract whose implementation any party may
+replace against a fixed specification.
+\emph{Checking proofs inside proofs.} Incrementally verifiable computation and proof-carrying
+data~\cite{valiant2008ivc,chiesa2010pcd,bitansky2013recursive} verify a proof system's own verifier inside a
+proof. We verify the type checker of a proof assistant, in the line of Lean4Lean~\cite{carneiro2024lean4lean},
+which implements and specifies Lean's kernel in Lean; the consistency argument follows the set models of
+Werner~\cite{werner1997sets} and Carneiro~\cite{carneiro2019type}, restricted to three universes. Sealed submission
+uses the threshold release of~\cite{arlynx2026silent}; the hash of the checker is one block of
+TurboSHAKE~\cite{bertoni2023turboshake}.
+In summary, the two counterexamples and the requirement of witness computability are new; the cost ratchet with its
+payment bound and attribution is new in this setting; refinement with liveness, certificate-checked optimization
+and set models of type theory are known and are used as such.
+
+\section{Limitations, reproducibility, and disclosure}\label{sec:limits}
+
+\para{Limitations.} (1)~\emph{No certificate for the two-lot circuit.} Result~\ref{res:ratchet}(b) is a Lean
+theorem. No \zo{} certificate has been issued for it, and it was not run on the ledger. (2)~\emph{Proof generation
+is not measured.} The times of Table~\ref{tab:cost} are for verifying certificates whose shards had been proved
+before and were read from files. Producing the kernel proofs of the ten shards from nothing is a larger job
+that this paper does not time. (3)~\emph{Model and code.} The Rust ledger and its circuits are related to the Lean
+relations by the tests listed in Section~\ref{sec:proved} and by no proof, and the link from transmitted shards to
+closed implication shards is open. (4)~\emph{Soundness of the argument system.} Every result starts from an
+execution of the checker or from the hidden relation; the succinct arguments that stand for them are assumed sound,
+and the hidden move is assumed zero-knowledge. (5)~\emph{What is public.} Inflows, outflows, the fact and the time
+of a migration, and every deferral are public; only the openings of the roots are hidden. (6)~\emph{Attribution.} Result~\ref{res:finder}(c) assumes that the envelope hides its content; this is not
+proved for the implemented envelope. The wallet deferral that we measured pays the sender of its transaction and
+is not sealed, so by Result~\ref{res:finder}(b) a faster party could have taken its prize. (7)~\emph{Measurements.} One sample per operation on one machine; the cost that the ratchet lowers is a count of
+verifier steps and says nothing about prover time.
+
+\para{Reproducibility and disclosure.} The companion archive contains the Lean sources of the ten modules with the
+Git blob identifiers of Appendix~\ref{app:statements}, the program that printed the statements of that appendix
+from the compiled modules, the Rust test \texttt{certified\_packed\_escrow\_upgrade} and its recorded output
+\texttt{benchmark.txt}, and this paper's source. Under the IACR Policy on the Use of Artificial Intelligence
+Tools, this article is designated \textbf{Predominantly AI-generated work}: AI systems (Anthropic Claude and OpenAI
+GPT models) performed the bulk of the technical derivations, the Lean~4 proofs, the Rust implementation and the
+drafting of the manuscript under Ember Arlynx's problem formulation, architectural direction and critique. Ember
+Arlynx takes full responsibility for the work's content and integrity. This preprint has not undergone external
+peer review or an audit, and the software must not be used to protect anything of value.
+
+{\footnotesize
+\bibliographystyle{abbrvunsrt}
+\bibliography{refs}
+}
+
+\appendix
+\input{appendix}
+
+\end{document}
