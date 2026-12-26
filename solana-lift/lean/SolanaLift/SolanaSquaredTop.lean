@@ -26,7 +26,7 @@ Lean semantics of the Solana runtime.
 * `ledgers_in_ledgers`: a ledger settled in this one makes nothing here. Of the kernel at any depth that is `PanZk.Zkvm.LedgersAtAnyDepth.ledgers_at_any_depth`; the last clause here is of a tree of
   balances (`FractalSolanaSquared.Inst`), in which a child may also report what it likes.
 
-**What is assumed**, as hypotheses and by name: the book's hash has no collision among the blocks it was asked (`Broken`, or `SomeBroken` for a run's own), and that a finished check is of a proof whose run exists
+**What is assumed**, as hypotheses and by name: the book's hash has no collision among the blocks it was asked (`Broken`, or `RequiredClash` in every sufficient subset of a transaction's evidence), and that a finished check is of a proof whose run exists
 (`BookStep`, `BookRun`), which is the soundness of the proof system. What L1 reads itself is a function in `Native`, and that the program computes it is not proved here.
 
 **Who has `Checks`.** A receiver of a batch that comes with its bundle: a committee's member, a light client, or whoever checks one proof folded over the bundle. The L1 program as it is
@@ -80,10 +80,11 @@ theorem settled_batch_is_the_runtimes {cfg : Config} {env : ExecEnv} {r : Readin
         acts.flatMap exitsOf = es.map (fun e => (native, e.n.toNat)) ∧
         (∀ a, supply s' a - supply s a = net s'.vault a - net s.vault a) ∧ (Backed s → Backed s') ∧
         (∀ before e after, acts = before ++ .exec e :: after → e.writes ≠ [] →
-          ∃ m, applyAll cfg (l1WithRuns K env r H Q N inst) s before = some m ∧
+          (∃ m, applyAll cfg (l1WithRuns K env r H Q N inst) s before = some m) ∧
             (∃ runs, (e.evidence = .bytecode (.inr runs) ∨ e.evidence = .ordered (.inr runs)) ∧ runs ≠ []) ∧
-            ∀ runs, e.evidence = .bytecode (.inr runs) ∨ e.evidence = .ordered (.inr runs) →
-              Ran env r m e runs ∨ SomeBroken runs) ∧
+            ∀ m, applyAll cfg (l1WithRuns K env r H Q N inst) s before = some m →
+              ∀ runs, e.evidence = .bytecode (.inr runs) ∨ e.evidence = .ordered (.inr runs) →
+                Ran env r m e runs ∨ RequiredClash env r (statementOf m e) runs) ∧
         ∀ before a after m m', acts = before ++ a :: after → applyAll cfg (l1WithRuns K env r H Q N inst) s before = some m →
           PanZk.Zkvm.SolanaSquared.apply cfg (l1WithRuns K env r H Q N inst) m a = some m' → ∀ k v, get k m.accounts = some (.vk v) →
           ∃ v', get k m'.accounts = some (.vk v') ∧ v'.floor = v.floor ∧
@@ -129,8 +130,8 @@ theorem settled_batch_is_the_runtimes {cfg : Config} {env : ExecEnv} {r : Readin
       rw [ev] at acc
       cases p <;> simp [PanZk.Zkvm.SolanaSquared.evidenceOk, withRuns, l1Backend] at acc
   obtain ⟨p, ev⟩ := kind
-  obtain ⟨m, at_, ⟨runs, rfl, nonempty⟩, ran⟩ := applyAll_ran run before x after p q ev some_
-  refine ⟨m, at_, ⟨runs, ev, nonempty⟩, fun rs signed => ran rs ?_⟩
+  obtain ⟨preRan, ⟨runs, rfl, nonempty⟩, ran⟩ := applyAll_ran run before x after p q ev some_
+  refine ⟨preRan, ⟨runs, ev, nonempty⟩, fun m at_ rs signed => ran m at_ rs ?_⟩
   exact congrArg Sum.inr (Classical.byContradiction fun different =>
     cannot_substitute_runs ev (Ne.symm different) signed)
 
@@ -392,10 +393,11 @@ theorem solana_squared (nb : ¬ PanZk.Zkvm.SolanaSquared.Book.Broken H Q) (bc : 
       (∀ post ds es, Checks K env r H Q N inst v.root post ds es → NextDeposits H Q cfg v.inbox ds →
         ∃ (acts : List (Action (Seen M ⊕ List (BookRun K)))) (s' : L2State), applyAll cfg (l1WithRuns K env r H Q N inst) s acts = some s' ∧ rootOf H s' = post ∧
           ∀ before e after, acts = before ++ .exec e :: after → e.writes ≠ [] →
-            ∃ m, applyAll cfg (l1WithRuns K env r H Q N inst) s before = some m ∧
+            (∃ m, applyAll cfg (l1WithRuns K env r H Q N inst) s before = some m) ∧
               (∃ runs, (e.evidence = .bytecode (.inr runs) ∨ e.evidence = .ordered (.inr runs)) ∧ runs ≠ []) ∧
-              ∀ runs, e.evidence = .bytecode (.inr runs) ∨ e.evidence = .ordered (.inr runs) →
-                Ran env r m e runs ∨ SomeBroken runs) ∧
+              ∀ m, applyAll cfg (l1WithRuns K env r H Q N inst) s before = some m →
+                ∀ runs, e.evidence = .bytecode (.inr runs) ∨ e.evidence = .ordered (.inr runs) →
+                  Ran env r m e runs ∨ RequiredClash env r (statementOf m e) runs) ∧
       (v.frozen = false → v.settledAt + v.lease + v.wind < now → Moves H Q N vault now v [] { v with frozen := true }) ∧
       (v.frozen = true →
         (∀ i to n, v.inbox ≤ i → v.deposits[i]? = some (to, n) → i ∉ v.reclaimed → ∃ v', Moves H Q N vault now v [(to, n)] v') ∧

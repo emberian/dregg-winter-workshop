@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import SolanaLift.SolanaSquared
+import Dsig.Tooth
 import SolanaLift.SbpfZkExec.CallBookJoin
 
 /-!
@@ -102,6 +103,15 @@ theorem Answered.discharged' {env : ExecEnv} {sts : List Stmt} (pf : ∀ st ∈ 
   | run mem _ states push noSysvar prog plain dep good ih =>
     obtain ⟨_, _, d⟩ := proved_invoking_discharged push noSysvar prog plain dep (states ih) (pf _ mem) good
     exact discharged_own d
+
+/-- Every recursively answered call still has its answer when more proofs are supplied. -/
+theorem Answered.mono {env : ExecEnv} {sts more : List Stmt} {free : Nat} {c : Callee}
+    (a : Answered env sts free c) (sub : sts ⊆ more) : Answered env more free c := by
+  induction a with
+  | step sat moves sent push noSysvar => exact .step sat moves sent push noSysvar
+  | discharged d => exact .discharged d
+  | run mem _ states push noSysvar prog plain dep good ih =>
+    exact .run (sub mem) ih states push noSysvar prog plain dep good
 
 /-! ## The transaction's table beside the ledger -/
 
@@ -496,11 +506,70 @@ inductive Received (H : SbpfWordSem.Dig → SbpfWordSem.Dig → SbpfWordSem.Dig)
       Received H env r sv runs name ws t₀
         (bpfExecute (executeInstrN (free + 1) env) env t instr cu ⟨rc.loaded, rc.loaded.toProgram env.features⟩ false)
 
+/-- Retain the chosen instruction and its answers in the larger bundle. -/
+theorem Received.mono {env : ExecEnv} {r : Reading} {sv : PanZk.Zkvm.SolanaSquared.SvmStatement}
+    {runs more : List (BookRun H)} {name ws t₀ o} (rec : Received H env r sv runs name ws t₀ o)
+    (sub : runs ⊆ more) : Received H env r sv more name ws t₀ o := by
+  cases rec with
+  | mk mem callees states charged before after =>
+    refine .mk (sub mem) (fun x hx => (callees x hx).mono ?_) states charged before after
+    intro st h
+    obtain ⟨b, hb, rfl⟩ := List.mem_map.1 h
+    exact List.mem_map_of_mem (sub hb)
+
+/-- The receiver checked this statement. Every subset still supplying the instruction
+and its recursively answered calls contains a clash, even after dropping unused proofs. -/
+structure RequiredClash (env : ExecEnv) (r : Reading) (sv : PanZk.Zkvm.SolanaSquared.SvmStatement)
+    (runs : List (BookRun H)) : Prop where
+  received : ∃ name ws t₀ o, Received H env r sv runs name ws t₀ o
+  unavoidable : ∀ used : List (BookRun H), used ⊆ runs → ∀ name ws t₀ o,
+    Received H env r sv used name ws t₀ o → SomeBroken used
+
+theorem RequiredClash.broken {env : ExecEnv} {r : Reading} {sv} {runs : List (BookRun H)}
+    (h : RequiredClash env r sv runs) : SomeBroken runs := by
+  obtain ⟨name, ws, t₀, o, rec⟩ := h.received
+  exact h.unavoidable runs (fun _ hx => hx) name ws t₀ o rec
+
+/-- If the instruction stands on its own, a clash in a different run cannot excuse a bad write. -/
+#tooth no_blame_from_padding : ∀ {env : ExecEnv} {r : Reading} {sv} {runs : List (BookRun H)} {b : BookRun H}
+    {name ws t₀ o}, b ∈ runs → Received H env r sv [b] name ws t₀ o →
+    ¬ Clash H b.sponge (SbpfSparseSound.sparseBlocks b.st H b.salt) → ¬ RequiredClash env r sv runs := by
+  intro env r sv runs b name ws t₀ o mem checked clean blamed
+  obtain ⟨a, ha, clash⟩ := blamed.unavoidable [b] (by simpa using mem) name ws t₀ o checked
+  cases List.mem_singleton.1 ha
+  exact clean clash
+
+/-- If the runtime and the accepted writes disagree, every sub-bundle that
+supplies this instruction and its callees contains a colliding execution. -/
+theorem requiredClash_of_mismatch {env : ExecEnv} {r : Reading} {s : L2State} {e : Exec P}
+    {runs : List (BookRun H)}
+    (checked : ∃ name ws t₀ o, Received H env r (statementOf s e) runs name ws t₀ o)
+    (never : ¬ ∃ name ws t₀ o, Received H env r (statementOf s e) runs name ws t₀ o ∧ o.result = .ok () ∧
+      e.writes = writesOf r (changes name t₀ o.txn ws) ∧ ∀ i ∈ ws, get (name i) s.accounts = some (r.account (acct t₀ i))) :
+    RequiredClash env r (statementOf s e) runs := by
+  refine ⟨checked, ?_⟩
+  intro used sub name ws t₀ o rec
+  rcases all_proved used with pf | broken
+  · exfalso
+    apply never
+    refine ⟨name, ws, t₀, o, rec.mono sub, ?_⟩
+    cases rec with
+    | mk mem callees states charged before after =>
+      obtain ⟨s₁, run, ends⟩ := proved_invoking_refines (states fun x hx => (callees x hx).discharged' pf) (pf _ (List.mem_map_of_mem mem))
+      obtain ⟨ok, w⟩ := after s₁ ends
+      rw [← run] at ok w
+      refine ⟨ok, w, fun i hi => ?_⟩
+      have at_ : ∀ x ∈ (statementOf s e).before, x.2 = get x.1 s.accounts := fun x hx => by
+        obtain ⟨y, _, rfl⟩ := List.mem_map.1 hx; rfl
+      rw [before] at at_
+      exact (at_ _ (List.mem_map_of_mem hi)).symm
+  · exact broken
+
 /-- **The writes of an applied action are the runtime's.** `runsOf` are the executions a proof consists of, and `receives`
 what the receiver of this one checks. Then for any action the kernel took on it as evidence of runs, of a message signed here or of one that an entry of the
 queue ordered, there is a table `t₀` whose accounts at
 the written positions the ledger held, and an outcome of `Svm.bpfExecute` started from it once the fee was charged, a
-success, whose accounts there are the ones written; or a block of the proof's executions is broken. -/
+success, whose accounts there are the ones written, or every sufficient subset of the evidence contains a clash. -/
 theorem applied_bytecode_is_run {cfg : Config} {be : Backend P} {env : ExecEnv} {r : Reading} (runsOf : P → List (BookRun H))
     {s s' : L2State} {e : Exec P} {proof : P}
     (receives : ∀ sv, be.bytecode sv proof = true ∨ be.ordered sv proof = true → ∃ name ws t₀ o, Received H env r sv (runsOf proof) name ws t₀ o)
@@ -508,27 +577,18 @@ theorem applied_bytecode_is_run {cfg : Config} {be : Backend P} {env : ExecEnv} 
     (h : PanZk.Zkvm.SolanaSquared.apply cfg be s (.exec e) = some s') :
     (∃ name ws t₀ o, Received H env r (statementOf s e) (runsOf proof) name ws t₀ o ∧ o.result = .ok () ∧
       e.writes = writesOf r (changes name t₀ o.txn ws) ∧ ∀ i ∈ ws, get (name i) s.accounts = some (r.account (acct t₀ i))) ∨
-      SomeBroken (runsOf proof) := by
+      RequiredClash env r (statementOf s e) (runsOf proof) := by
   obtain ⟨_, evid, _⟩ := PanZk.Zkvm.SolanaSquared.clear_some (PanZk.Zkvm.SolanaSquared.exec_clears h).2
   have acc := evid.resolve_left some_
-  obtain ⟨name, ws, t₀, o, rec⟩ := receives _ (ev.imp (fun q => by rw [q] at acc; exact acc) fun q => by rw [q] at acc; exact acc)
-  refine (all_proved (runsOf proof)).imp_left fun pf => ⟨name, ws, t₀, o, rec, ?_⟩
-  cases rec with
-  | mk mem callees states charged before after =>
-    obtain ⟨s₁, run, ends⟩ := proved_invoking_refines (states fun x hx => (callees x hx).discharged' pf) (pf _ (List.mem_map_of_mem mem))
-    obtain ⟨ok, w⟩ := after s₁ ends
-    rw [← run] at ok w
-    have keys : ws.map name = e.writes.map (·.1) := by
-      rw [show e.writes = _ from w]; simp [writesOf, changes, List.map_map, Function.comp_def]
-    refine ⟨ok, w, fun i hi => ?_⟩
-    have at_ : ∀ x ∈ (statementOf s e).before, x.2 = get x.1 s.accounts := fun x hx => by
-      obtain ⟨y, _, rfl⟩ := List.mem_map.1 hx; rfl
-    rw [before] at at_
-    exact (at_ _ (List.mem_map_of_mem hi)).symm
+  have checked := receives _ (ev.imp (fun q => by rw [q] at acc; exact acc) fun q => by rw [q] at acc; exact acc)
+  exact Classical.or_iff_not_imp_left.mpr (requiredClash_of_mismatch checked)
 
 end SolanaLift.SolanaSquared
 
 #assert_std_axioms SolanaLift.SolanaSquared.step_discharged SolanaLift.SolanaSquared.close_needs_mapped
+  SolanaLift.SolanaSquared.Answered.mono SolanaLift.SolanaSquared.Received.mono
+  SolanaLift.SolanaSquared.RequiredClash.broken SolanaLift.SolanaSquared.no_blame_from_padding
+  SolanaLift.SolanaSquared.requiredClash_of_mismatch
   SolanaLift.SolanaSquared.Answered.discharged' SolanaLift.SolanaSquared.enters_applies
   SolanaLift.SolanaSquared.proved_bytecode_applies SolanaLift.SolanaSquared.bookRun_applies
   SolanaLift.SolanaSquared.step_call_applies SolanaLift.SolanaSquared.applied_bytecode_is_run

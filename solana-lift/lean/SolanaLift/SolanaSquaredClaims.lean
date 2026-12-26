@@ -59,12 +59,14 @@ def Ran (env : ExecEnv) (r : Reading) (m : L2State) (e : Exec (P ⊕ List (BookR
   rintro ev rs rs' (rfl | rfl) ne (eq | eq) <;> cases eq <;> exact ne rfl
 
 /-- Every transaction of an accepted batch with writes by bytecode has a nonempty
-list of runs. Only the list carried by that transaction can supply the exception. -/
+list of runs and a unique prefix state. A clash must persist in every subset of
+the transaction's own runs that suffices to check its writes at that state. -/
 theorem applyAll_ran {cfg : Config} {env : ExecEnv} {r : Reading} {be : Backend P} : ∀ {acts : List (Action (P ⊕ List (BookRun K)))}
     {s s' : L2State}, applyAll cfg (withRuns K env r be) s acts = some s' →
     ∀ pre e post p, acts = pre ++ .exec e :: post → e.evidence = .bytecode p ∨ e.evidence = .ordered p → e.writes ≠ [] →
-      ∃ m, applyAll cfg (withRuns K env r be) s pre = some m ∧ (∃ runs, p = .inr runs ∧ runs ≠ []) ∧
-        ∀ runs, p = .inr runs → Ran env r m e runs ∨ SomeBroken runs
+      (∃ m, applyAll cfg (withRuns K env r be) s pre = some m) ∧ (∃ runs, p = .inr runs ∧ runs ≠ []) ∧
+        ∀ m, applyAll cfg (withRuns K env r be) s pre = some m → ∀ runs, p = .inr runs →
+          Ran env r m e runs ∨ RequiredClash env r (statementOf m e) runs
   | [], _, _, _, pre, _, _, _, q, _, _ => by simp at q
   | a :: acts, s, s', h, pre, e, post, p, q, ev, some_ => by
     simp only [applyAll] at h
@@ -82,24 +84,29 @@ theorem applyAll_ran {cfg : Config} {env : ExecEnv} {r : Reading} {be : Backend 
         have acc := evid.resolve_left some_
         rcases ev with ev | ev <;> (rw [ev] at acc; cases acc)
       | inr runs =>
-        have ran : Ran env r s e runs ∨ SomeBroken runs :=
+        have ran : Ran env r s e runs ∨ RequiredClash env r (statementOf s e) runs :=
           applied_bytecode_is_run (H := K) (env := env) (r := r)
             (fun p : P ⊕ List (BookRun K) => p.elim (fun _ => []) id)
             (fun sv hp => by classical rcases hp with hp | hp <;> exact of_decide_eq_true hp) ev some_ e₁
-        refine ⟨s, rfl, ⟨runs, rfl, ?_⟩, fun _ eq => by cases eq; exact ran⟩
-        rintro rfl
-        rcases ran with ⟨_, _, _, _, rec, _⟩ | ⟨_, mem, _⟩
-        · cases rec with | mk mem => cases mem
-        · cases mem
+        refine ⟨⟨s, rfl⟩, ⟨runs, rfl, ?_⟩, fun m at_ _ eq => ?_⟩
+        · rintro rfl
+          rcases ran with ⟨_, _, _, _, rec, _⟩ | clash
+          · cases rec with | mk mem => cases mem
+          · obtain ⟨_, mem, _⟩ := clash.broken
+            cases mem
+        · cases Option.some.inj (show some s = some m from at_)
+          cases eq
+          exact ran
     | cons b pre =>
       simp only [List.cons_append, List.cons.injEq] at q
       obtain ⟨rfl, q⟩ := q
-      obtain ⟨m, run, ep, ran⟩ := applyAll_ran h pre e post p q ev some_
-      exact ⟨m, by simp only [applyAll, e₁]; exact run, ep, ran⟩
+      obtain ⟨⟨m, run⟩, ep, ran⟩ := applyAll_ran h pre e post p q ev some_
+      refine ⟨⟨m, by simpa only [applyAll, e₁] using run⟩, ep, fun m' at_ => ran m' ?_⟩
+      simpa only [applyAll, e₁] using at_
 
 /-- **A batch whose claims are discharged, those of writes by executions of the sBPF book.** What `settles_with_claims` says, and
 of the batch it gives: in every transaction with evidence of runs, the accounts written are the runtime's, from the accounts
-the ledger held when the transaction came; or blocks its executions hashed are broken. -/
+the ledger held when the transaction came, or every sufficient subset of those executions contains a clash. -/
 theorem settles_with_callbook [Nonempty P] {H : Comp} {Q : Asked} {cfg : Config} {env : ExecEnv} {r : Reading} {be : Backend P}
     (bc : BookCfg H Q cfg) {pre inst post : Dg} {x : Left} (sigs : TakesSigs H Q be inst) (h : BookStep H Q pre inst post x)
     (hin : zeroAc.In H Q x) {n : Word} {bundle : List (Discharge (P ⊕ List (BookRun K)))} {ds es : List Crossing}
@@ -113,8 +120,9 @@ theorem settles_with_callbook [Nonempty P] {H : Comp} {Q : Asked} {cfg : Config}
       ∃ (acts : List (Action (P ⊕ List (BookRun K)))) (s' : L2State), applyAll cfg (withRuns K env r be) s acts = some s' ∧
         rootOf H s' = post ∧ w64 acts.length = n ∧ acts.flatMap exitsOf = es.map (fun e => (native, e.n.toNat)) ∧
         ∀ before e after p, acts = before ++ .exec e :: after → e.evidence = .bytecode p ∨ e.evidence = .ordered p → e.writes ≠ [] →
-          ∃ m, applyAll cfg (withRuns K env r be) s before = some m ∧ (∃ runs, p = .inr runs ∧ runs ≠ []) ∧
-            ∀ runs, p = .inr runs → Ran env r m e runs ∨ SomeBroken runs := by
+          (∃ m, applyAll cfg (withRuns K env r be) s before = some m) ∧ (∃ runs, p = .inr runs ∧ runs ≠ []) ∧
+            ∀ m, applyAll cfg (withRuns K env r be) s before = some m → ∀ runs, p = .inr runs →
+              Ran env r m e runs ∨ RequiredClash env r (statementOf m e) runs := by
   haveI : Nonempty (P ⊕ List (BookRun K)) := ⟨.inr []⟩
   refine (PanZk.Zkvm.SolanaSquared.Book.settles_with_claims bc (withRuns_sigs sigs) h hin ok hb hc hd he outs g w ri e nd).imp id ?_
   rintro ⟨_, acts, s', run, _, _, _, e', len, ex⟩
